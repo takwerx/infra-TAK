@@ -79,6 +79,35 @@ def test_pins_are_exactly_the_table_security_posted():
     assert B.WAZUH_VERSION == '4.14.11'
 
 
+def test_every_pin_is_for_the_one_pinned_version_so_an_old_agent_never_stays_installable():
+    """Security, ops #1422 change 2: when the pin moves, the old hashes leave in the same PR."""
+    assert B.WAZUH_PKG_PINS and all(B.WAZUH_VERSION in name for name in B.WAZUH_PKG_PINS)
+    assert len({n for n in B.WAZUH_PKG_PINS}) == 4
+
+
+def test_install_never_asks_apt_to_downgrade():
+    """Security, ops #1422 change 2: no --allow-downgrades anywhere in the Wazuh install path."""
+    import inspect
+    assert 'allow-downgrades' not in re.sub(r'#.*', '', inspect.getsource(B._wazuh_install))
+
+
+def test_an_update_from_a_newer_agent_is_not_a_downgrade_we_allow(tmp_path, monkeypatch):
+    """apt-get must be called with the plain install argv, so an installed agent newer than the pin
+    makes apt refuse rather than step down."""
+    monkeypatch.setattr(B, 'WAZUH_HOME', str(tmp_path / 'x'))
+    monkeypatch.setattr(B, 'WAZUH_MARK', str(tmp_path / 'marked'))
+    (tmp_path / 'marked').write_text('x')
+    monkeypatch.setattr(B, '_wazuh_family', lambda: 'debian')
+    monkeypatch.setattr(B, '_wazuh_arch', lambda: 'amd64')
+    monkeypatch.setattr(B, '_wazuh_pkg_installed', lambda f: True)
+    monkeypatch.setattr(B, '_wazuh_run', lambda argv, timeout=120: (types.SimpleNamespace(returncode=0, stdout='', stderr=''), ''))
+    execs = []
+    monkeypatch.setattr(B, '_do_exec', lambda req: execs.append(req) or {'ok': True, 'returncode': 0, 'stdout_b64': '', 'stderr_b64': ''})
+    B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'upgrade': True,
+                       'file': '/x/wazuh-agent_4.14.11-1_amd64.deb'})
+    assert execs[0]['argv'] == ['apt-get', 'install', '-y', '/x/wazuh-agent_4.14.11-1_amd64.deb']
+
+
 def test_a_pinned_file_passes_and_one_changed_byte_is_refused(tmp_path, monkeypatch):
     good = tmp_path / 'wazuh-agent_4.14.11-1_amd64.deb'
     good.write_bytes(b'pretend package bytes')
@@ -483,12 +512,79 @@ def test_install_runs_the_checked_file_then_stops_and_disables_whatever_the_pack
 
 def test_uninstall_purges_on_debian_and_removes_var_ossec_and_the_drop_in(tree):
     (tree.dropin).mkdir(parents=True)
+    (tree.home / 'etc' / '.infratak-managed').write_text('managed by infra-TAK\n')
     r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'uninstall'})
     assert ['apt-get', 'purge', '-y', 'wazuh-agent'] in tree.calls
     assert not tree.home.exists() and not tree.dropin.exists()
 
 
+def _tree_digest(root):
+    out = {}
+    for p in sorted(root.rglob('*')):
+        out[str(p.relative_to(root))] = p.read_bytes() if p.is_file() else None
+    return out
+
+
+def test_uninstall_refuses_an_agent_infra_tak_did_not_install_and_leaves_it_byte_identical(tree):
+    """Security, ops #1422 change 1: an operator's own hand-installed agent has no mark file.
+    The op ends with rm -rf /var/ossec, so it must do nothing here: no stop, no purge, no rm."""
+    (tree.home / 'etc' / 'ossec.conf').write_text('<ossec_config>operator own</ossec_config>\n')
+    (tree.home / 'etc' / 'client.keys').write_text('001 their-agent any theirkey\n')
+    (tree.dropin).mkdir(parents=True)
+    (tree.dropin / 'infratak.conf').write_text('[Service]\n')
+    before = _tree_digest(tree.home)
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'uninstall'})
+    assert r['ok'] is False and 'not an agent infra-TAK installed' in r['error']
+    assert _tree_digest(tree.home) == before and tree.dropin.exists()
+    assert tree.calls == []                      # not even systemctl stop
+
+
+def test_uninstall_refuses_a_mark_that_is_a_link(tree):
+    victim = tree.tmp / 'elsewhere'
+    victim.write_text('x')
+    os.symlink(victim, tree.home / 'etc' / '.infratak-managed')
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'uninstall'})
+    assert r['ok'] is False and tree.home.exists() and tree.calls == []
+
+
+def test_uninstall_may_finish_a_half_done_uninstall_of_ours(tree, monkeypatch):
+    """The package is gone but our mark and /var/ossec are left (a dnf remove that worked, then an
+    rm that failed): the console must be able to press Uninstall again."""
+    (tree.home / 'etc' / '.infratak-managed').write_text('managed by infra-TAK\n')
+    monkeypatch.setattr(B, '_wazuh_pkg_installed', lambda f: False)
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'uninstall'})
+    assert r['ok'] is True and not tree.home.exists()
+
+
+def test_a_fresh_install_marks_the_agent_as_ours_but_an_upgrade_does_not_write_a_mark(tmp_path, monkeypatch):
+    """The mark is written at install (not only at configure), so an install whose configure failed can
+    still be uninstalled. Written only after we checked nothing Wazuh was on the box."""
+    home = tmp_path / 'var' / 'ossec'
+    (home / 'etc').mkdir(parents=True)
+    mark = home / 'etc' / '.infratak-managed'
+    monkeypatch.setattr(B, 'WAZUH_HOME', str(tmp_path / 'absent'))        # fresh: nothing there to refuse
+    monkeypatch.setattr(B, 'WAZUH_MARK', str(mark))
+    monkeypatch.setattr(B, '_wazuh_family', lambda: 'debian')
+    monkeypatch.setattr(B, '_wazuh_arch', lambda: 'amd64')
+    monkeypatch.setattr(B, '_wazuh_existing_wazuh', lambda fam: '')
+    monkeypatch.setattr(B, '_wazuh_run', lambda argv, timeout=120: (types.SimpleNamespace(returncode=0, stdout='', stderr=''), ''))
+    monkeypatch.setattr(B, '_do_exec', lambda req: {'ok': True, 'returncode': 0, 'stdout_b64': '', 'stderr_b64': ''})
+    monkeypatch.setattr(B, '_wazuh_home_ok', lambda: True)
+    monkeypatch.setattr(B.os, 'fchown', lambda *a, **k: None)
+    monkeypatch.setattr(B.grp, 'getgrnam', lambda n: types.SimpleNamespace(gr_gid=os.getgid()))
+    f = '/x/wazuh-agent_4.14.11-1_amd64.deb'
+    assert B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': f})['ok']
+    assert mark.read_text() == 'managed by infra-TAK\n'
+    mark.unlink()
+    monkeypatch.setattr(B, '_wazuh_pkg_installed', lambda fam: True)
+    (tmp_path / 'm2').write_text('x')
+    monkeypatch.setattr(B, 'WAZUH_MARK', str(tmp_path / 'm2'))
+    assert B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': f, 'upgrade': True})['ok']
+    assert (tmp_path / 'm2').read_text() == 'x'            # an upgrade leaves the mark as it was
+
+
 def test_uninstall_on_rpm_removes_the_package_the_selinux_module_and_var_ossec(tree, monkeypatch):
+    (tree.home / 'etc' / '.infratak-managed').write_text('managed by infra-TAK\n')
     monkeypatch.setattr(B, '_wazuh_family', lambda: 'rhel')
     calls = []
 

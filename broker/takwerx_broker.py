@@ -7243,9 +7243,9 @@ def _wazuh_install(req, family):
     if upgrade:
         r0, _ = _wazuh_run(['systemctl', 'is-enabled', WAZUH_UNIT], 30)
         was_enabled = bool(r0 and (r0.stdout or '').strip() == 'enabled')
+    # No --allow-downgrades (Security, ops #1422): the pin is one version, so an update is
+    # always an upgrade, and an older agent with known holes can never be put back.
     tool = ['apt-get', 'install', '-y'] if family == 'debian' else ['dnf', 'install', '-y']
-    if upgrade and family == 'debian':
-        tool.append('--allow-downgrades')
     try:
         res = _do_exec({'op': 'exec', 'argv': tool + [req['file']], 'timeout': 900, 'cwd': '/'})
     except Denied as d:
@@ -7260,6 +7260,11 @@ def _wazuh_install(req, family):
     if upgrade and was_enabled and rc == 0:
         # an update must not turn off start-at-boot (found on the reboot test, Nov 27)
         _wazuh_run(['systemctl', 'enable', WAZUH_UNIT], 60)
+    if rc == 0 and not upgrade and _wazuh_home_ok():
+        # We just checked nothing Wazuh was on this box, so this agent is ours: mark it now.
+        # Uninstall refuses an agent without this mark (Security, ops #1422), so a failed
+        # configure after a good install can still be uninstalled.
+        _wazuh_write(WAZUH_MARK, 'managed by infra-TAK\n', 0o640)
     return {'ok': rc == 0, 'rc': rc, **({} if rc == 0 else {'error': out or f'rc={rc}'})}
 
 
@@ -7337,6 +7342,13 @@ def _wazuh_service(req):
 
 
 def _wazuh_uninstall(family):
+    # Security, ops #1422: this op ends with rm -rf /var/ossec, so it works only on an agent
+    # infra-TAK installed (the mark file is written at install, inside /var/ossec). An operator's
+    # own hand-installed agent has no mark and is left byte-identical. A mark with no package
+    # is a half-finished uninstall of ours: it may be cleaned up again.
+    if not (_wazuh_root_dir(WAZUH_HOME) and os.path.isfile(WAZUH_MARK) and not os.path.islink(WAZUH_MARK)):
+        return {'ok': False, 'error': 'uninstall refused: this is not an agent infra-TAK installed, '
+                                      'so infra-TAK leaves it alone'}
     for verb in ('stop', 'disable'):
         _wazuh_run(['systemctl', verb, WAZUH_UNIT], 60)
     if family == 'debian':
