@@ -92,7 +92,9 @@ CARD_WARNING = ('The Wazuh server you name can read the logs you pick and can re
                 'server. Only enter a server you run.')
 TRANSPORT_NOTE = ('Events travel on port 1514 with AES and the agent key, not TLS. '
                   'FIPS validation of this channel has not been checked. If the server address '
-                  'is on the public internet, send it over a private path (NetBird).')
+                  'is on the public internet, send it over a private path (NetBird). '
+                  'infra-TAK changes no firewall rule: the agent opens no port on this server. If this server '
+                  'filters outgoing traffic, allow 1514/tcp and 1515/tcp to the Wazuh server yourself.')
 
 SCOPE_NOTE = ('The log files listed are where a TAK Server installed as a package on this server writes them. '
               'A Docker TAK Server, or a TAK Server on a second server, keeps its logs elsewhere and is not covered yet.')

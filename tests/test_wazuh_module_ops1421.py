@@ -558,6 +558,7 @@ def test_the_card_says_the_two_things_security_asked_it_to_say():
     assert 'Only enter a server you run.' in W.CARD_WARNING
     assert 'can read the logs you pick and can reach this server' in W.CARD_WARNING
     assert 'not TLS' in W.TRANSPORT_NOTE and 'private path' in W.TRANSPORT_NOTE
+    assert 'changes no firewall rule' in W.TRANSPORT_NOTE and '1514/tcp and 1515/tcp' in W.TRANSPORT_NOTE
     assert 'wz_warning' in TEMPLATE and 'wz_transport' in TEMPLATE
     assert 'lock-down intact' in TEMPLATE
 
