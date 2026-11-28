@@ -87352,7 +87352,8 @@ CORE_DUMPS_SYSCTL_PATH = '/etc/sysctl.d/99-infra-tak-nocore.conf'
 CORE_DUMPS_LIMITS_TEXT = (
     '# Written by infra-TAK (ops #1103, Lynis KRNL-5820). Core dumps off for logins.\n'
     '# Delete this file to allow core dumps; infra-TAK writes it again at the next console start.\n'
-    '* hard core 0\n')
+    '* hard core 0\n'
+    'root hard core 0\n')   # limits.d wildcards skip root: it needs its own line
 CORE_DUMPS_SYSCTL_TEXT = (
     '# Written by infra-TAK (ops #1103, Lynis KRNL-5820). A setuid program never dumps core.\n'
     '# Delete this file to allow it; infra-TAK writes it again at the next console start.\n'
