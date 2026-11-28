@@ -272,6 +272,186 @@ const FN_KML_PARSE_FIELDS = [
 ].join('\n');
 
 // ════════════════════════════════════════════════════════════════
+//  GeoJSON link feeds (ops #1366, infra-TAK #771)
+//  One converter, used by BOTH the configurator Fetch route and the engine tab, so the field list
+//  the operator sees is exactly what the engine will feed to Parse & build CoT.
+//  Output shape = the ArcGIS-style feature the shared parse function already understands:
+//    { attributes: {...}, geometry: {x,y} | {rings:[[x,y]...]} | {paths:[[x,y]...]} }
+//  A GeoJSON feature that holds a point AND an area (the NSW RFS shape: Point + nested
+//  GeometryCollection with a Polygon) becomes one record per kind. The records after the first
+//  carry _uidSuffix so their CoT UIDs stay distinct and stable.
+//  Written as a real function and embedded with toString(): no require(), no async, no network.
+// ════════════════════════════════════════════════════════════════
+function gjConvert(input) {
+  var MAX_DEPTH = 8;
+  var BAD_KEYS = { '__proto__': 1, 'constructor': 1, 'prototype': 1 };
+  var doc = input;
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(doc)) doc = doc.toString('utf8');
+  if (typeof doc === 'string') {
+    var txt = doc.replace(/^﻿/, '').trim();
+    if (!txt) return { error: 'Empty response: no GeoJSON found at this link' };
+    if (txt.charAt(0) !== '{' && txt.charAt(0) !== '[') {
+      return { error: 'Not GeoJSON: the link did not return JSON (is it a web page or an XML/KML file?)' };
+    }
+    try { doc = JSON.parse(txt); } catch (e) { return { error: 'Not valid JSON: ' + e.message }; }
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return { error: 'Not GeoJSON: expected a FeatureCollection, a Feature or a geometry object' };
+  }
+  var GEOM = { Point: 1, MultiPoint: 1, LineString: 1, MultiLineString: 1, Polygon: 1, MultiPolygon: 1, GeometryCollection: 1 };
+  var feats;
+  if (doc.type === 'FeatureCollection' && Array.isArray(doc.features)) feats = doc.features;
+  else if (doc.type === 'Feature') feats = [doc];
+  else if (GEOM[doc.type]) feats = [{ type: 'Feature', properties: {}, geometry: doc }];
+  else return { error: 'Not GeoJSON: expected a FeatureCollection, a Feature or a geometry object (found "' + String(doc.type || 'no type') + '")' };
+
+  var stats = { badCoords: 0 };
+
+  function cleanText(s) {
+    s = String(s);
+    if (!/<\/?[a-zA-Z][^>]*>|&(?:amp|lt|gt|quot|nbsp|#39);/.test(s)) return s;
+    s = s.replace(/<\s*br\s*\/?\s*>/gi, ' | ').replace(/<\/?[a-zA-Z][^>]*>/g, ' ');
+    s = s.replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+    s = s.replace(/\s+/g, ' ').replace(/^(\s*\|\s*)+|(\s*\|\s*)+$/g, '').trim();
+    return s;
+  }
+  // "KEY: value <br />KEY2: value2" description blobs (NSW RFS) -> one attribute per line.
+  function expandPairs(raw, out) {
+    if (!/<\s*br\s*\/?\s*>/i.test(raw)) return;
+    var lines = raw.split(/<\s*br\s*\/?\s*>/i), pairs = [], i;
+    for (i = 0; i < lines.length; i++) {
+      var ln = cleanText(lines[i]);
+      if (!ln) continue;
+      var m = ln.match(/^([^:|]{1,40}?)\s*:\s*(.*)$/);
+      if (!m) return;
+      pairs.push([m[1].trim(), m[2].trim()]);
+    }
+    if (pairs.length < 2) return;
+    for (i = 0; i < pairs.length; i++) {
+      if (pairs[i][0] && !BAD_KEYS[pairs[i][0]] && !Object.prototype.hasOwnProperty.call(out, pairs[i][0])) out[pairs[i][0]] = pairs[i][1];
+    }
+  }
+  function flatten(obj, prefix, out, depth) {
+    Object.keys(obj).forEach(function (k) {
+      if (BAD_KEYS[k]) return;
+      var v = obj[k], key = prefix ? prefix + '.' + k : k;
+      if (v === null || v === undefined) { out[key] = ''; }
+      else if (typeof v === 'string') { out[key] = cleanText(v); }
+      else if (typeof v === 'number' || typeof v === 'boolean') { out[key] = v; }
+      else if (Array.isArray(v)) {
+        out[key] = v.map(function (x) { return (x && typeof x === 'object') ? JSON.stringify(x) : String(x); }).join(', ');
+      } else if (depth < 3) { flatten(v, key, out, depth + 1); }
+      else { out[key] = JSON.stringify(v); }
+    });
+  }
+
+  function pos(p) {
+    if (!Array.isArray(p) || p.length < 2) return null;
+    var lon = Number(p[0]), lat = Number(p[1]);
+    if (typeof p[0] === 'boolean' || typeof p[1] === 'boolean' || !isFinite(lon) || !isFinite(lat) || p[0] === null || p[1] === null) { stats.badCoords++; return null; }
+    if (lon < -180 || lon > 180 || lat < -90 || lat > 90) { stats.badCoords++; return null; }
+    return [lon, lat];
+  }
+  function area2x(r) {
+    var a = 0;
+    for (var k = 0; k < r.length - 1; k++) a += r[k][0] * r[k + 1][1] - r[k + 1][0] * r[k][1];
+    return a;
+  }
+  // Shared parse function: outer rings are clockwise (area2x <= 0). GeoJSON (RFC 7946) outer rings
+  // run the other way, so normalise. Holes are left out: the shared parse function already keeps
+  // only outer rings (the same for ArcGIS), so a hole could only turn into a stray extra shape.
+  function ringOf(coords) {
+    if (!Array.isArray(coords)) return null;
+    var r = [];
+    coords.forEach(function (p) { var q = pos(p); if (q) r.push(q); });
+    if (r.length < 3) return null;
+    var f = r[0], l = r[r.length - 1];
+    if (f[0] !== l[0] || f[1] !== l[1]) r.push([f[0], f[1]]);
+    if (r.length < 4) return null;
+    if (area2x(r) > 0) r.reverse();
+    return r;
+  }
+  function addPoly(c, acc) {
+    if (!Array.isArray(c) || !c.length) return;
+    var outer = ringOf(c[0]);
+    if (outer) acc.rings.push(outer);
+  }
+  function addLine(c, acc) {
+    if (!Array.isArray(c)) return;
+    var p = [];
+    c.forEach(function (x) { var q = pos(x); if (q) p.push(q); });
+    if (p.length >= 2) acc.lines.push(p);
+  }
+  function collect(g, acc, depth) {
+    if (!g || typeof g !== 'object' || depth > MAX_DEPTH) return;
+    var c = g.coordinates;
+    if (g.type === 'Point') { var q = pos(c); if (q) acc.points.push(q); }
+    else if (g.type === 'MultiPoint' && Array.isArray(c)) c.forEach(function (x) { var q2 = pos(x); if (q2) acc.points.push(q2); });
+    else if (g.type === 'LineString') addLine(c, acc);
+    else if (g.type === 'MultiLineString' && Array.isArray(c)) c.forEach(function (x) { addLine(x, acc); });
+    else if (g.type === 'Polygon') addPoly(c, acc);
+    else if (g.type === 'MultiPolygon' && Array.isArray(c)) c.forEach(function (x) { addPoly(x, acc); });
+    else if (g.type === 'GeometryCollection' && Array.isArray(g.geometries)) g.geometries.forEach(function (x) { collect(x, acc, depth + 1); });
+  }
+
+  var records = [], keyObj = {}, samples = [], nWithGeom = 0, nNoGeom = 0, nPt = 0, nArea = 0, nLine = 0;
+  feats.forEach(function (f, idx) {
+    if (!f || typeof f !== 'object' || f.type !== 'Feature') return;
+    var attrs = {};
+    var props = (f.properties && typeof f.properties === 'object' && !Array.isArray(f.properties)) ? f.properties : {};
+    flatten(props, '', attrs, 0);
+    Object.keys(props).forEach(function (k) { if (typeof props[k] === 'string') expandPairs(props[k], attrs); });
+    if (f.id !== undefined && f.id !== null && !Object.prototype.hasOwnProperty.call(attrs, 'id')) attrs.id = f.id;
+    if (!Object.prototype.hasOwnProperty.call(attrs, 'OBJECTID')) attrs.OBJECTID = idx;
+    var acc = { points: [], lines: [], rings: [] };
+    collect(f.geometry, acc, 0);
+    var hasPt = acc.points.length > 0, hasArea = acc.rings.length > 0, hasLine = acc.lines.length > 0;
+    if (!hasPt && !hasArea && !hasLine) { nNoGeom++; return; }
+    nWithGeom++;
+    Object.keys(attrs).forEach(function (k) { keyObj[k] = true; });
+    if (samples.length < 15) samples.push(attrs);
+    function copy() { var o = {}; Object.keys(attrs).forEach(function (k) { o[k] = attrs[k]; }); return o; }
+    acc.points.forEach(function (p, k) {
+      var rec = { attributes: copy(), geometry: { x: p[0], y: p[1] } };
+      if (acc.points.length > 1) rec._uidSuffix = '-pt' + k;
+      records.push(rec); nPt++;
+    });
+    if (hasArea) {
+      var ra = { attributes: copy(), geometry: { rings: acc.rings } };
+      if (hasPt) ra._uidSuffix = '-area';
+      records.push(ra); nArea++;
+    }
+    if (hasLine) {
+      var rl = { attributes: copy(), geometry: { paths: acc.lines } };
+      if (hasPt || hasArea) rl._uidSuffix = '-line';
+      records.push(rl); nLine++;
+    }
+  });
+  return {
+    ok: true, features: records, keys: Object.keys(keyObj).sort(), samples: samples,
+    totalFeatures: feats.length, withGeometry: nWithGeom, noGeometry: nNoGeom,
+    points: nPt, areas: nArea, lines: nLine, badCoords: stats.badCoords
+  };
+}
+const GJ_CONVERT_SRC = gjConvert.toString();
+
+/** Configurator POST /arcgis-tak/geojson/fetch — runs after the http request node has fetched the text. */
+const FN_GEOJSON_PARSE_FIELDS = [
+  "var sc = msg.statusCode || 200;",
+  "if (sc >= 400) { msg.payload = { error: 'HTTP ' + sc }; return msg; }",
+  GJ_CONVERT_SRC,
+  "var r = gjConvert(msg.payload);",
+  "if (r.error) { msg.payload = { error: r.error }; return msg; }",
+  "if (!r.features.length) {",
+  "  msg.payload = { error: 'No features with usable geometry found in this GeoJSON (' + r.totalFeatures + ' feature(s), ' + r.noGeometry + ' without geometry' + (r.badCoords ? ', ' + r.badCoords + ' coordinate(s) outside longitude/latitude range' : '') + ')' };",
+  "  return msg;",
+  "}",
+  "msg.payload = { ok: true, keys: r.keys, sample: r.samples[0] || {}, samples: r.samples, featureCount: r.totalFeatures,",
+  "  featuresWithGeometry: r.withGeometry, points: r.points, areas: r.areas, lines: r.lines, badCoords: r.badCoords };",
+  "return msg;"
+].join('\n');
+
+// ════════════════════════════════════════════════════════════════
 //  Configurator tab — shared UI + persistence (global context)
 // ════════════════════════════════════════════════════════════════
 
@@ -897,6 +1077,55 @@ const configFlows = [
     x: 1220, y: 580, wires: []
   },
 
+  // ── GeoJSON field discovery (Fetch button) — ops #1366 ─────────────
+  // Flow: POST → check URL → GET (text) → parse GeoJSON → respond.
+  // The http request node (not a function with require()) does the fetch, same as the KML route.
+  {
+    id: 'hi_geojson_fetch', type: 'http in', z: CFG_TAB,
+    name: 'POST /arcgis-tak/geojson/fetch',
+    url: '/arcgis-tak/geojson/fetch', method: 'post',
+    upload: false, swaggerDoc: '',
+    x: 200, y: 1220, wires: [['fn_geojson_prep']]
+  },
+  {
+    id: 'fn_geojson_prep', type: 'function', z: CFG_TAB,
+    name: 'Set GeoJSON URL',
+    func: [
+      "var u = String((msg.payload && msg.payload.url) || '').trim();",
+      "if (!u) { msg.payload = { error: 'Missing url' }; return [null, msg]; }",
+      "if (!/^https?:\\/\\/[^\\s]+$/i.test(u)) { msg.payload = { error: 'The link must start with http:// or https://' }; return [null, msg]; }",
+      "msg.url = u;",
+      "msg.method = 'GET';",
+      "msg.headers = { Accept: 'application/geo+json, application/json, */*' };",
+      "return [msg, null];"
+    ].join('\n'),
+    outputs: 2, timeout: '', noerr: 0,
+    initialize: '', finalize: '', libs: [],
+    x: 400, y: 1220, wires: [['hr_geojson_main'], ['ho_geojson_fetch']]
+  },
+  {
+    id: 'hr_geojson_main', type: 'http request', z: CFG_TAB,
+    name: 'GET GeoJSON',
+    method: 'use', ret: 'txt', paytoqs: 'ignore',
+    url: '', tls: '', persist: false, proxy: '',
+    insecureHTTPParser: false, authType: '',
+    senderr: false, headers: [],
+    x: 600, y: 1220, wires: [['fn_geojson_parse']]
+  },
+  {
+    id: 'fn_geojson_parse', type: 'function', z: CFG_TAB,
+    name: 'Parse GeoJSON → attribute keys',
+    func: FN_GEOJSON_PARSE_FIELDS,
+    outputs: 1, timeout: '', noerr: 0,
+    initialize: '', finalize: '', libs: [],
+    x: 820, y: 1220, wires: [['ho_geojson_fetch']]
+  },
+  {
+    id: 'ho_geojson_fetch', type: 'http response', z: CFG_TAB,
+    name: '', statusCode: '', headers: {},
+    x: 1040, y: 1220, wires: []
+  },
+
   // ── Config persistence (global context) ──
   {
     id: 'c_save', type: 'comment', z: CFG_TAB,
@@ -920,6 +1149,7 @@ const configFlows = [
       "var idx = configs.findIndex(function(c) {",
       "  if (config.sourceType === 'faa_tfr') return c.configName === config.configName && c.sourceType === 'faa_tfr';",
       "  if (config.sourceType === 'kml') return c.configName === config.configName && c.sourceType === 'kml';",
+      "  if (config.sourceType === 'geojson') return c.configName === config.configName && c.sourceType === 'geojson';",
       "  return c.source && config.source && c.source.serviceUrl === config.source.serviceUrl",
       "      && c.source.layerId === config.source.layerId;",
       "});",
@@ -1327,6 +1557,7 @@ const configFlows = [
       "    arcgis_count: ac.filter(function(c){return c.sourceType==='arcgis'||!c.sourceType;}).length,",
       "    tfr_count:    ac.filter(function(c){return c.sourceType==='faa_tfr';}).length,",
       "    kml_count:    ac.filter(function(c){return c.sourceType==='kml';}).length,",
+      "    geojson_count: ac.filter(function(c){return c.sourceType==='geojson';}).length,",
       "    tc_count: tc.length,",
       "    has_tak: !!(d.tak_settings && Object.keys(d.tak_settings||{}).length),",
       "    has_ipaws: !!(d.ipaws_config && d.ipaws_config.activated),",
@@ -2092,7 +2323,7 @@ const FN_PARSE_COT = [
   "    if (!isNaN(_eT) && _eT > 0) idVal += '-' + new Date(_eT).getUTCFullYear();",
   "  }",
   "  var layerTag = layerClass ? layerClass.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' : '';",
-  "  var uid = (cfg.uidPrefix || 'arcgis') + layerTag + String(idVal).replace(/[^a-zA-Z0-9_.-]/g, '_');",
+  "  var uid = (cfg.uidPrefix || 'arcgis') + layerTag + String(idVal).replace(/[^a-zA-Z0-9_.-]/g, '_') + (f._uidSuffix ? String(f._uidSuffix) : '');",
   "",
   "  var kind = geomKind(g);",
   "  var classVal = classField === '_layer' ? layerClass : (classField ? String(a[classField] || '') : (layerClass || ''));",
@@ -3602,6 +3833,121 @@ function makeKmlEngineTab(feed) {
     }
   ];
   nodes.splice(iq, 2, kmlChain[0], kmlChain[1], kmlChain[2], kmlChain[3], kmlChain[4]);
+  return nodes;
+}
+
+// ════════════════════════════════════════════════════════════════
+//  GeoJSON link engine tab (ops #1366) — same downstream as ArcGIS/KML
+//  (Parse & build CoT, reconcile, TCP stream, mission PUT/DELETE). Only the source half differs:
+//  Build GeoJSON URL → GET (text) → GeoJSON to Feature JSON → shared Parse & build CoT.
+// ════════════════════════════════════════════════════════════════
+const FN_GEOJSON_BUILD_URL = [
+  "var cfg = msg.payload;",
+  "if (!cfg || cfg.sourceType !== 'geojson') { return null; }",
+  "msg._config = cfg;",
+  "msg.takSettings = msg.takSettings || {};",
+  "var u = (cfg.source && cfg.source.geojsonUrl) ? String(cfg.source.geojsonUrl).trim() : '';",
+  "if (!u) { node.warn((cfg.configName || 'GeoJSON') + ': No GeoJSON link'); return null; }",
+  "msg.url = u;",
+  "msg.method = 'GET';",
+  "msg.headers = { Accept: 'application/geo+json, application/json, */*' };",
+  "return msg;"
+].join('\n');
+
+/** Pure synchronous GeoJSON text → ArcGIS-style Feature JSON. A bad answer must NEVER read as
+ *  "the feed is now empty" (that would delete the mission contents): errors set statusCode 502, and
+ *  the shared reconcile skips deletes for any non-200 status or for 0 features. */
+const FN_GEOJSON_TO_FEATURES = [
+  "var cfg = msg._config;",
+  "var sc = msg.statusCode || 200;",
+  "if (sc >= 400) {",
+  "  node.warn((cfg && cfg.configName || 'GeoJSON') + ': HTTP ' + sc + ' fetching GeoJSON');",
+  "  msg.payload = { features: [] };",
+  "  msg._arcgisStatus = sc;",
+  "  return msg;",
+  "}",
+  GJ_CONVERT_SRC,
+  "var r = gjConvert(msg.payload);",
+  "if (r.error) {",
+  "  node.warn((cfg && cfg.configName || 'GeoJSON') + ': ' + r.error);",
+  "  msg.payload = { features: [] };",
+  "  msg.statusCode = 502;",
+  "  msg._arcgisStatus = 502;",
+  "  return msg;",
+  "}",
+  "if (r.badCoords) node.warn((cfg && cfg.configName || 'GeoJSON') + ': ' + r.badCoords + ' coordinate(s) outside longitude/latitude range were skipped');",
+  "msg.payload = { features: r.features };",
+  "msg._arcgisStatus = 200;",
+  "msg._layerName = '';",
+  "return msg;"
+].join('\n');
+
+/** ArcGIS engine tab, then swap query chain for GeoJSON GET + convert (shared parse_cot / reconcile). */
+function makeGeoJsonEngineTab(feed) {
+  const nodes = makeEngineTab(feed);
+  const P = feed.id + '_';
+  const FID = 'flow_eng_' + feed.id;
+  const tab = nodes.find(function(n) { return n.type === 'tab'; });
+  if (tab) {
+    tab.info = 'GeoJSON link engine for ' + feed.configName + '. Fetch GeoJSON, stream CoT via TCP, sync to mission.';
+  }
+  nodes.forEach(function(n) {
+    if (n.id !== P + 'load') return;
+    n.func = [
+      "var configs = global.get('arcgis_configs') || [];",
+      "var tak = global.get('tak_settings') || {};",
+      "var cfg = null;",
+      "for (var i = 0; i < configs.length; i++) {",
+      "  if (configs[i].configName === '" + feed.configName + "') { cfg = configs[i]; break; }",
+      "}",
+      "if (!cfg) { return null; }",
+      "if (cfg.sourceType !== 'geojson') { return null; }",
+      "if (!tak.serverUrl) { tak = Object.assign({}, tak, { serverUrl: tak.takHost || 'host.docker.internal' }); }",
+      "var gl = (cfg.source && cfg.source.geojsonUrl) ? String(cfg.source.geojsonUrl).trim() : '';",
+      "if (!gl) { node.warn('" + feed.configName + ": No GeoJSON link'); return null; }",
+      "var pollKey = '_lastPoll_' + String(cfg.configName || '').replace(/[^A-Za-z0-9]/g, '_');",
+      "var lastPoll = global.get(pollKey) || 0;",
+      "var now = Date.now();",
+      "var intervalMs = ((cfg.pollInterval || 5) * 60000);",
+      "if (now - lastPoll < intervalMs) return null;",
+      "global.set(pollKey, now);",
+      "node.warn('Polling GeoJSON: " + feed.configName + "');",
+      "return { payload: cfg, takSettings: tak, topic: '" + feed.configName + "' };"
+    ].join('\n');
+    n.wires = [[P + 'build_gj']];
+  });
+  const iq = nodes.findIndex(function(n) { return n.id === P + 'build_q'; });
+  if (iq < 0) return nodes;
+  const gjChain = [
+    {
+      id: P + 'build_gj', type: 'function', z: FID,
+      name: 'Build GeoJSON URL',
+      _templateKey: 'geojson.build_url',
+      func: FN_GEOJSON_BUILD_URL,
+      outputs: 1, timeout: '', noerr: 0,
+      initialize: '', finalize: '', libs: [],
+      x: 180, y: 200, wires: [[P + 'http_gj']]
+    },
+    {
+      id: P + 'http_gj', type: 'http request', z: FID,
+      name: 'GET GeoJSON',
+      method: 'use', ret: 'txt', paytoqs: 'ignore',
+      url: '', tls: '', persist: false, proxy: '',
+      insecureHTTPParser: false, authType: '',
+      senderr: false, headers: [],
+      x: 380, y: 200, wires: [[P + 'parse_gj']]
+    },
+    {
+      id: P + 'parse_gj', type: 'function', z: FID,
+      name: 'GeoJSON to Feature JSON',
+      _templateKey: 'geojson.to_features',
+      func: FN_GEOJSON_TO_FEATURES,
+      outputs: 1, timeout: '', noerr: 0,
+      initialize: '', finalize: '', libs: [],
+      x: 600, y: 200, wires: [[P + 'parse']]
+    }
+  ];
+  nodes.splice(iq, 2, gjChain[0], gjChain[1], gjChain[2]);
   return nodes;
 }
 
@@ -5907,6 +6253,9 @@ const tfrEngineTabTemplate = JSON.stringify(tfrTemplateNodes);
 const kmlTemplateNodes = makeKmlEngineTab(templateFeed);
 const kmlEngineTabTemplate = JSON.stringify(kmlTemplateNodes);
 
+const geojsonTemplateNodes = makeGeoJsonEngineTab(templateFeed);
+const geojsonEngineTabTemplate = JSON.stringify(geojsonTemplateNodes);
+
 const tcTemplateNodes = makeTCEngineTab(templateFeed);
 const tcEngineTabTemplate = JSON.stringify(tcTemplateNodes);
 
@@ -5932,7 +6281,7 @@ console.log('flows.json generated  (' + allFlows.length + ' nodes, ' + FEEDS.len
 // Write template function map (ArcGIS + TFR + KML + TC) for deploy.sh dynamic-tab sync
 // Format: { key: { func, libs } } — deploy.sh syncs both func and libs
 const templateFuncMap = {};
-[...templateNodes, ...tfrTemplateNodes, ...kmlTemplateNodes, ...tcTemplateNodes, ...ppTemplateNodes].forEach(n => {
+[...templateNodes, ...tfrTemplateNodes, ...kmlTemplateNodes, ...geojsonTemplateNodes, ...tcTemplateNodes, ...ppTemplateNodes].forEach(n => {
   if (n._templateKey) templateFuncMap[n._templateKey] = { func: n.func, libs: n.libs || [] };
 });
 fs.writeFileSync(path.join(__dirname, 'template-functions.json'), JSON.stringify(templateFuncMap));
@@ -6006,6 +6355,27 @@ try {
     );
   }
 
+  // GeoJSON template (ops #1366)
+  const gjStart = '/* __GEOJSON_ENGINE_TAB_TEMPLATE_START__ */';
+  const gjEnd   = '/* __GEOJSON_ENGINE_TAB_TEMPLATE_END__ */';
+  const gjB64 = Buffer.from(geojsonEngineTabTemplate, 'utf8').toString('base64');
+  const gjBlock = gjStart + '\n'
+    + 'var GEOJSON_ENGINE_TAB_TEMPLATE = decodeURIComponent(escape(atob("' + gjB64 + '")));\n'
+    + gjEnd;
+  if (htmlContent.includes(gjStart)) {
+    const reGj = new RegExp(
+      gjStart.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      + '[\\s\\S]*?'
+      + gjEnd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    );
+    htmlContent = htmlContent.replace(reGj, gjBlock);
+  } else {
+    htmlContent = htmlContent.replace(
+      kmlEnd,
+      kmlEnd + '\n' + gjBlock
+    );
+  }
+
   // TC template
   const tcStart = '/* __TC_ENGINE_TAB_TEMPLATE_START__ */';
   const tcEnd   = '/* __TC_ENGINE_TAB_TEMPLATE_END__ */';
@@ -6046,7 +6416,7 @@ try {
   }
 
   fs.writeFileSync(htmlPath, htmlContent);
-  console.log('Engine tab templates injected into configurator.html (ArcGIS + TFR + KML + TC + PP)');
+  console.log('Engine tab templates injected into configurator.html (ArcGIS + TFR + KML + GeoJSON + TC + PP)');
 } catch(e) {
   console.log('Skipped configurator.html template injection (' + e.code + ')');
 }
