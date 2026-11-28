@@ -381,7 +381,11 @@ def tree(tmp_path, monkeypatch):
     monkeypatch.setattr(B, '_wazuh_run', lambda argv, timeout=120: (calls.append(list(argv)) or
                                                                      types.SimpleNamespace(returncode=0, stdout='', stderr=''), ''))
     monkeypatch.setattr(B, '_wazuh_family', lambda: 'debian')
-    return types.SimpleNamespace(home=home, dropin=dropin, calls=calls, tmp=tmp_path)
+    # the real etc lock needs root; its own tests below run it on a scratch folder
+    locks = []
+    monkeypatch.setattr(B, '_wazuh_lock_etc', lambda: locks.append(1))
+    monkeypatch.setattr(B, '_wazuh_etc_unlocked', lambda: '')
+    return types.SimpleNamespace(home=home, dropin=dropin, calls=calls, tmp=tmp_path, locks=locks)
 
 
 @pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
@@ -570,6 +574,7 @@ def test_a_fresh_install_marks_the_agent_as_ours_but_an_upgrade_does_not_write_a
     monkeypatch.setattr(B, '_wazuh_run', lambda argv, timeout=120: (types.SimpleNamespace(returncode=0, stdout='', stderr=''), ''))
     monkeypatch.setattr(B, '_do_exec', lambda req: {'ok': True, 'returncode': 0, 'stdout_b64': '', 'stderr_b64': ''})
     monkeypatch.setattr(B, '_wazuh_home_ok', lambda: True)
+    monkeypatch.setattr(B, '_wazuh_lock_etc', lambda: None)
     monkeypatch.setattr(B.os, 'fchown', lambda *a, **k: None)
     monkeypatch.setattr(B.grp, 'getgrnam', lambda n: types.SimpleNamespace(gr_gid=os.getgid()))
     f = '/x/wazuh-agent_4.14.11-1_amd64.deb'
@@ -720,3 +725,135 @@ def test_an_upgrade_keeps_start_at_boot_as_it_was_and_a_fresh_install_never_enab
     monkeypatch.setattr(B, '_wazuh_existing_wazuh', lambda fam: '')
     B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': f})
     assert ['systemctl', 'enable', 'wazuh-agent'] not in runs
+
+
+# ── Security, ops #1422: /var/ossec/etc is root:wazuh 750, so agentd cannot swap its own config ──
+
+def test_etc_check_accepts_root_750_and_names_every_other_state(monkeypatch):
+    import stat as st
+    t = {B.WAZUH_ETC: (st.S_IFDIR | 0o750, 0)}
+    monkeypatch.setattr(B.os, 'lstat', _fake_lstat(t))
+    assert B._wazuh_etc_unlocked() == ''
+    t[B.WAZUH_ETC] = (st.S_IFDIR | 0o770, 0)           # root-owned but group-writable: wazuh could write
+    assert 'not root:wazuh 750' in B._wazuh_etc_unlocked()
+    t[B.WAZUH_ETC] = (st.S_IFDIR | 0o750, 114)         # the package default owner: wazuh owns it
+    assert 'not root:wazuh 750' in B._wazuh_etc_unlocked()
+    t[B.WAZUH_ETC] = (st.S_IFDIR | 0o770, 114)         # the package default
+    assert B._wazuh_etc_unlocked()
+    t[B.WAZUH_ETC] = (st.S_IFDIR | 0o757, 0)           # anyone can write
+    assert B._wazuh_etc_unlocked()
+    t[B.WAZUH_ETC] = (st.S_IFLNK | 0o750, 0)           # a link
+    assert B._wazuh_etc_unlocked()
+    monkeypatch.setattr(B.os, 'lstat', lambda p: (_ for _ in ()).throw(FileNotFoundError(p)))
+    assert 'missing' in B._wazuh_etc_unlocked()
+
+
+def test_an_unlocked_etc_is_a_lock_down_problem_and_blocks_start(tree, monkeypatch):
+    """The package default (wazuh:wazuh 770) must show as 'lock-down not intact' on the card and refuse start."""
+    (tree.home / 'etc' / 'ossec.conf').write_text(_good_render())
+    (tree.home / 'etc' / 'local_internal_options.conf').write_text(B.WAZUH_LOCAL_OPTS_TEXT)
+    (tree.home / 'etc' / 'infratak-server-ca.pem').write_text('x')
+    tree.dropin.mkdir(parents=True)
+    (tree.dropin / 'infratak.conf').write_text(B.WAZUH_DROPIN_TEXT)
+    assert B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'verify'})['problems'] == []
+    monkeypatch.setattr(B, '_wazuh_etc_unlocked', lambda: 'the agent account can change its own configuration folder')
+    v = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'verify'})
+    assert any('configuration folder' in p for p in v['problems'])
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'service', 'verb': 'start'})
+    assert r['ok'] is False and 'lock-down' in r['error']
+    assert ['systemctl', 'start', 'wazuh-agent'] not in tree.calls
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_every_configure_locks_etc_first_and_a_failed_lock_stops_it(tree, monkeypatch):
+    pem = _make_cert(tree.tmp)
+    assert B._do_wazuh_agent(dict(GOOD, ca_pem=pem))['ok']
+    assert tree.locks == [1]                        # a plain re-assert (Update Now, console start) locks too
+    B._do_wazuh_agent(dict(GOOD, ca_pem=pem, password='pw'))
+    assert tree.locks == [1, 1]
+    def boom():
+        raise OSError('read-only file system')
+    monkeypatch.setattr(B, '_wazuh_lock_etc', boom)
+    (tree.home / 'etc' / 'ossec.conf').unlink()
+    r = B._do_wazuh_agent(dict(GOOD, ca_pem=pem))
+    assert r['ok'] is False and 'could not lock' in r['error']
+    assert not (tree.home / 'etc' / 'ossec.conf').exists()      # nothing written after a failed lock
+
+
+def test_install_and_upgrade_lock_etc_after_the_package_gave_it_back(tmp_path, monkeypatch):
+    """Both paths: the package postinst hands etc to wazuh, so lock again before anything starts."""
+    home = tmp_path / 'var' / 'ossec'
+    (home / 'etc').mkdir(parents=True)
+    monkeypatch.setattr(B, 'WAZUH_HOME', str(tmp_path / 'absent'))
+    monkeypatch.setattr(B, 'WAZUH_MARK', str(home / 'etc' / '.infratak-managed'))
+    monkeypatch.setattr(B, '_wazuh_family', lambda: 'debian')
+    monkeypatch.setattr(B, '_wazuh_arch', lambda: 'amd64')
+    monkeypatch.setattr(B, '_wazuh_existing_wazuh', lambda fam: '')
+    monkeypatch.setattr(B, '_wazuh_pkg_installed', lambda f: True)
+    monkeypatch.setattr(B, '_wazuh_run', lambda argv, timeout=120: (types.SimpleNamespace(returncode=0, stdout='', stderr=''), ''))
+    monkeypatch.setattr(B, '_do_exec', lambda req: {'ok': True, 'returncode': 0, 'stdout_b64': '', 'stderr_b64': ''})
+    monkeypatch.setattr(B, '_wazuh_home_ok', lambda: True)
+    monkeypatch.setattr(B.os, 'fchown', lambda *a, **k: None)
+    monkeypatch.setattr(B.grp, 'getgrnam', lambda n: types.SimpleNamespace(gr_gid=os.getgid()))
+    locks = []
+    monkeypatch.setattr(B, '_wazuh_lock_etc', lambda: locks.append(1))
+    f = '/x/wazuh-agent_4.14.11-1_amd64.deb'
+    assert B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': f})['ok']
+    (home / 'etc' / '.infratak-managed').write_text('x')
+    assert B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': f, 'upgrade': True})['ok']
+    assert locks == [1, 1]
+    monkeypatch.setattr(B, '_wazuh_lock_etc', lambda: (_ for _ in ()).throw(OSError('nope')))
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': f, 'upgrade': True})
+    assert r['ok'] is False and 'could not lock' in r['error']
+
+
+def test_the_lock_sets_750_keeps_client_keys_writable_and_never_follows_a_link(tmp_path, monkeypatch):
+    """Runs the real function on a scratch folder (chown is the only thing faked)."""
+    etc = tmp_path / 'etc'
+    etc.mkdir()
+    etc.chmod(0o770)
+    monkeypatch.setattr(B, 'WAZUH_ETC', str(etc))
+    chowns = []
+    monkeypatch.setattr(B.os, 'fchown', lambda fd, u, g: chowns.append((u, g)))
+    monkeypatch.setattr(B.grp, 'getgrnam', lambda n: types.SimpleNamespace(gr_gid=4242))
+    me = os.getuid()                                                # the scratch folder is ours, not root's
+    monkeypatch.setattr(B.pwd, 'getpwnam', lambda n: types.SimpleNamespace(pw_uid=me))
+    B._wazuh_lock_etc()                                             # no client.keys yet: made empty
+    assert oct(etc.stat().st_mode & 0o777) == '0o750'
+    keys = etc / 'client.keys'
+    assert keys.exists() and keys.read_text() == '' and oct(keys.stat().st_mode & 0o777) == '0o660'
+    assert chowns[0] == (0, 4242) and chowns[1] == (me, 4242)       # etc root:wazuh, keys wazuh:wazuh
+    keys.write_text('001 name any key\n')
+    keys.chmod(0o640)
+    B._wazuh_lock_etc()                                             # existing keys kept, mode made 660
+    assert keys.read_text() == '001 name any key\n' and oct(keys.stat().st_mode & 0o777) == '0o660'
+    # client.keys is a link: it is never followed
+    keys.unlink()
+    victim = tmp_path / 'victim'
+    victim.write_text('keep')
+    victim.chmod(0o600)
+    os.symlink(victim, keys)
+    with pytest.raises(OSError):
+        B._wazuh_lock_etc()
+    assert victim.read_text() == 'keep' and oct(victim.stat().st_mode & 0o777) == '0o600'
+    # etc itself is a link: refused
+    keys.unlink()
+    real, link = tmp_path / 'real', tmp_path / 'link'
+    real.mkdir()
+    os.symlink(real, link)
+    monkeypatch.setattr(B, 'WAZUH_ETC', str(link))
+    with pytest.raises(OSError):
+        B._wazuh_lock_etc()
+    assert oct(real.stat().st_mode & 0o777) != '0o750'
+
+
+def test_the_lock_refuses_a_folder_somebody_else_owns(tmp_path, monkeypatch):
+    etc = tmp_path / 'etc'
+    etc.mkdir()
+    monkeypatch.setattr(B, 'WAZUH_ETC', str(etc))
+    monkeypatch.setattr(B.grp, 'getgrnam', lambda n: types.SimpleNamespace(gr_gid=4242))
+    monkeypatch.setattr(B.pwd, 'getpwnam', lambda n: types.SimpleNamespace(pw_uid=os.getuid() + 1))
+    if os.getuid() == 0:
+        pytest.skip('root owns every folder here')
+    with pytest.raises(OSError):
+        B._wazuh_lock_etc()

@@ -7020,6 +7020,55 @@ def _wazuh_home_ok():
             and stat.S_ISDIR(etc.st_mode) and etc.st_uid in (0, wazuh_uid))
 
 
+def _wazuh_etc_unlocked():
+    """Why /var/ossec/etc can still be changed by the agent's own account, or '' when it cannot.
+    The package makes it `wazuh:wazuh 770` (read on a real box, ops #1421). The network-facing
+    `wazuh-agentd` runs as `wazuh`, so it could swap ossec.conf, local_internal_options.conf or
+    wpk_root.pem there and the root daemons would read the swap at the next start (Security,
+    ops #1422). We make it `root:wazuh 750`; this reports whether that still holds."""
+    try:
+        st = os.lstat(WAZUH_ETC)
+    except OSError:
+        return 'the agent configuration folder (/var/ossec/etc) is missing'
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022):
+        return ('the agent account can change its own configuration folder '
+                '(/var/ossec/etc is not root:wazuh 750)')
+    return ''
+
+
+def _wazuh_lock_etc():
+    """Make /var/ossec/etc root:wazuh 750 and keep client.keys an existing file the agent can
+    write in place (wazuh:wazuh 660). Tested on Ubuntu x86, Rocky 9 SELinux and ARM: enrollment,
+    re-enrollment, update, reboot and uninstall all still work with this (ops #1421).
+    Works through a directory file descriptor opened with O_NOFOLLOW, so a link is never followed.
+    Raises OSError."""
+    gid = grp.getgrnam(WAZUH_GROUP).gr_gid
+    try:
+        uid = pwd.getpwnam(WAZUH_GROUP).pw_uid
+    except KeyError:
+        uid = 0
+    dfd = os.open(WAZUH_ETC, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+            raise OSError(f'{WAZUH_ETC} is not a directory root or the agent account owns')
+        os.fchown(dfd, 0, gid)
+        os.fchmod(dfd, 0o750)
+        try:
+            kfd = os.open('client.keys', os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+        except FileNotFoundError:
+            kfd = os.open('client.keys', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                          | os.O_NONBLOCK | os.O_CLOEXEC, 0o660, dir_fd=dfd)
+        try:
+            if stat.S_ISREG(os.fstat(kfd).st_mode):
+                os.fchown(kfd, uid, gid)
+                os.fchmod(kfd, 0o660)
+        finally:
+            os.close(kfd)
+    finally:
+        os.close(dfd)
+
+
 def _wazuh_write(path, data, mode):
     """Atomic write of one of OUR exact paths, root:wazuh `mode`. Never follows a symlink."""
     if path not in (WAZUH_OSSEC_CONF, WAZUH_LOCAL_OPTS, WAZUH_CA_PEM, WAZUH_PASS, WAZUH_MARK):
@@ -7195,6 +7244,10 @@ def _wazuh_state():
         problems.append('systemd drop-in is missing')
     if ossec is not None and _wazuh_read(WAZUH_CA_PEM) is None:
         problems.append('server certificate file is missing')
+    if ossec is not None:
+        why = _wazuh_etc_unlocked()
+        if why:
+            problems.append(why)
     return {'enrolled': keys > 0, 'problems': problems,
             'password_file': os.path.lexists(WAZUH_PASS), 'managed': os.path.lexists(WAZUH_MARK)}
 
@@ -7265,12 +7318,23 @@ def _wazuh_install(req, family):
         # Uninstall refuses an agent without this mark (Security, ops #1422), so a failed
         # configure after a good install can still be uninstalled.
         _wazuh_write(WAZUH_MARK, 'managed by infra-TAK\n', 0o640)
+    if rc == 0 and _wazuh_home_ok():
+        # The package (install and upgrade) hands /var/ossec/etc to the agent's account:
+        # take it back before anything starts (Security, ops #1422).
+        try:
+            _wazuh_lock_etc()
+        except OSError as e:
+            return {'ok': False, 'rc': rc, 'error': f'could not lock /var/ossec/etc: {e}'}
     return {'ok': rc == 0, 'rc': rc, **({} if rc == 0 else {'error': out or f'rc={rc}'})}
 
 
 def _wazuh_configure(req, family):
     if not _wazuh_home_ok():
         return {'ok': False, 'error': 'the Wazuh agent is not installed (no /var/ossec)'}
+    try:
+        _wazuh_lock_etc()        # every configure (install, re-enroll, Update Now, console start) re-asserts it
+    except OSError as e:
+        return {'ok': False, 'error': f'could not lock /var/ossec/etc: {e}'}
     if 'ca_pem' in req:
         pem, why = _wazuh_clean_pem(req['ca_pem'])
         if why:
