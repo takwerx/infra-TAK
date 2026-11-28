@@ -491,3 +491,28 @@ def test_page_lists_and_reopens_a_saved_geojson_config():
     out = _page(steps)
     assert out['type'] == 'geojson' and out['url'] == 'https://e.example/x.geojson'
     assert str(out['poll']) == '7' and out['prefix'] == 'geojson-' and out['panel'] == 'block' and out['idFields'] == ['guid']
+
+
+def test_page_shows_hostile_geojson_field_names_and_values_as_text():
+    """A GeoJSON file is somebody else's data: its property names and values must reach the page as text."""
+    steps = r'''
+      var bad = '<img src=x onerror=pwn()>';
+      var bad2 = "x');pwn();//";
+      __fetch['/arcgis-tak/geojson/fetch'] = { ok: true, keys: [bad, bad2, 'guid'],
+        samples: [{}], featureCount: 1, points: 1, areas: 0, lines: 0 };
+      __fetch['/arcgis-tak/geojson/fetch'].samples[0][bad] = bad;
+      __fetch['/arcgis-tak/geojson/fetch'].samples[0][bad2] = '"><script>pwn()</script>';
+      __fetch['/arcgis-tak/geojson/fetch'].samples[0].guid = 'g1';
+      pickSourceType('geojson');
+      document.getElementById('kmlNetworkLinkUrl').value = 'https://e.example/x.geojson';
+      await fetchKmlFields();
+      __out({ pwned: __pwned });
+    '''
+    out = _page(steps)
+    assert out['pwned'] == 0
+    blob = ' '.join(out['html'].values()) + ' '.join(out['made'])
+    assert 'kml_idFieldsAvailable' in out['html'] and 'kmlSampleData' in out['html']
+    assert '<img' not in blob and '<script' not in blob, blob[:400]
+    assert '&lt;img' in blob
+    assert "onclick=\"addIdField(&quot;" in out['html']['kml_idFieldsAvailable'] or 'addIdField(&quot;' in out['html']['kml_idFieldsAvailable']
+
