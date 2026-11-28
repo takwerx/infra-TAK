@@ -129,7 +129,8 @@ def test_the_two_files_say_what_lynis_and_the_kernel_need():
     ns = Box().ns()
     limits = [l for l in ns['CORE_DUMPS_LIMITS_TEXT'].splitlines() if l and not l.startswith('#')]
     sysctl = [l for l in ns['CORE_DUMPS_SYSCTL_TEXT'].splitlines() if l and not l.startswith('#')]
-    assert limits == ['* hard core 0']
+    # limits.d wildcards skip root, so root has its own line (box check, test12: a root ssh login stayed unlimited)
+    assert limits == ['* hard core 0', 'root hard core 0']
     assert sysctl == ['fs.suid_dumpable = 0']
 
 
