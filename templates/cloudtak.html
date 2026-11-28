@@ -176,6 +176,15 @@
     <div id="ct-connect-result" style="display:none;margin-top:10px;font-size:12px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;padding:10px 14px"></div>
   </div>
 
+  <!-- ops #1441: the CloudTAK API token TAK Portal uses to install plugins. Shown only when TAK Portal is
+       installed. The token is never shown here. -->
+  <div class="card" id="ct-tptoken-card" style="margin-bottom:20px;display:none">
+    <div class="card-title">TAK Portal plugin access</div>
+    <div id="ct-tptoken-state" style="font-size:13px;color:var(--text-secondary);margin-bottom:10px"></div>
+    <button class="btn btn-primary" id="ct-tptoken-btn" onclick="ctRemintTpToken(this)" style="font-size:12px">Make a new TAK Portal token</button>
+    <div id="ct-tptoken-result" style="display:none;margin-top:10px;font-size:12px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;padding:10px 14px"></div>
+  </div>
+
   <!-- Manual connection (bootstrap) guide: the by-hand fallback for the button above, for a first
        install or after TAK Server's CA changed -->
   <details style="margin-bottom:20px;border:1px solid rgba(16,185,129,0.25);border-radius:12px;overflow:hidden" id="cloudtak-setup-guide">

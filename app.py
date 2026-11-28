@@ -51319,6 +51319,10 @@ def _takportal_setup_ssh(log_fn=None):
         # was in. A box that cannot carry the grant (remote/containerized TAK)
         # reports a skip, not a failure.
         _takportal_install_sudoers(log_fn=log_fn)
+        try:
+            _cloudtak_api_kick_safe('takportal install')    # ops #1441: token for the Marketplace API
+        except Exception:
+            pass
 
         # ops #298: Marketplace Deploy To Caddy validates as this user.
         _takportal_install_caddy_validate_shim(log_fn=log_fn)
@@ -52202,6 +52206,13 @@ def takportal_uninstall():
     _sud_ok, _sud_msg = _takportal_remove_sudoers()
     steps.append('Removed TAK Portal sudo grant' if _sud_ok
                  else f'TAK Portal sudo grant not removed (non-fatal): {_sud_msg}')
+    try:
+        # ops #1441: the CloudTAK token and its file were made for this portal; they go with it.
+        _ct_ok, _ct_msg = _cloudtak_api_remove('takportal uninstall')
+        steps.append('Removed the CloudTAK API token for TAK Portal' if _ct_ok
+                     else f'CloudTAK API token for TAK Portal not removed (non-fatal): {_ct_msg}')
+    except Exception:
+        pass
     takportal_deploy_log.clear()
     takportal_deploy_status.update({'running': False, 'complete': False, 'error': False})
     # v0.9.31: regenerate Caddyfile so the takportal.<fqdn> vhost is removed.
@@ -55700,6 +55711,32 @@ def cloudtak_connect_tak_api():
         _CLOUDTAK_CONNECT_LOCK.release()
 
 
+@app.route('/api/cloudtak/takportal-token', methods=['GET'])
+@login_required
+def cloudtak_takportal_token_status_api():
+    """ops #1441: what the Console page shows about the TAK Portal API token. Never the token,
+    never a hash of it: who owns it, where it points, when it was made and the last check."""
+    s = load_settings()
+    st = s.get(_CLOUDTAK_API_STATE_KEY) if isinstance(s.get(_CLOUDTAK_API_STATE_KEY), dict) else {}
+    last = s.get(_CLOUDTAK_API_LAST_KEY) if isinstance(s.get(_CLOUDTAK_API_LAST_KEY), dict) else {}
+    return jsonify({'minted': bool(st), 'owner': st.get('owner', ''), 'url': st.get('url', ''),
+                    'version': st.get('version', ''), 'minted_at': st.get('minted_at', 0),
+                    'status': last.get('status', ''), 'reason': last.get('reason', ''),
+                    'checked_at': last.get('at', 0)})
+
+
+@app.route('/api/cloudtak/takportal-token/remint', methods=['POST'])
+@login_required
+def cloudtak_takportal_token_remint_api():
+    """ops #1441 (Security condition 7): rotate the TAK Portal token on demand, for example after a
+    suspected leak. The old one is deleted in CloudTAK once the new one is saved."""
+    r = _cloudtak_api_ensure('button', force=True)
+    ok = r.get('status') == 'minted'
+    return jsonify({'success': ok, 'status': r.get('status'),
+                    'message': ('A new TAK Portal token was made. The old one is gone.' if ok
+                                else (r.get('reason') or 'No token was made.'))}), (200 if ok else 409)
+
+
 @app.route('/api/cloudtak/make-admin', methods=['POST'])
 @login_required
 def cloudtak_make_admin_api():
@@ -56018,6 +56055,273 @@ def _cloudtak_signing_secret():
         if line.strip().startswith('SigningSecret='):
             return line.split('=', 1)[1].strip()
     return ''
+
+
+# ── ops #1441: the CloudTAK API token TAK Portal needs ────────────────────────
+# TAK Portal's CloudTAK Marketplace installs plugins through CloudTAK's own admin API and
+# needs a token for it. The admin used to paste one in. Here the console mints it and hands it
+# to the broker, which writes ONE fixed root-only file that a `cloudtak-api` verb of TAK
+# Portal's root helper reads (broker op `cloudtak_api`). Security verdict, conditions 1-9:
+#   * The token goes from CloudTAK's reply into the broker call and nowhere else: not a log,
+#     not an exception text, not a status JSON, not settings.json (only a sha256 of it, so
+#     "is the stored one still good" can be told without reading the file).
+#   * The token belongs to a real CloudTAK system admin (CloudTAK re-reads that profile on
+#     every use, so a deleted or demoted owner makes the token stop working at once). The
+#     console signs the short-lived JWT with that admin's email. No password, no /api/login.
+#   * Only while TAK Portal has the helper grant, CloudTAK is local, 14.2 or newer, and has
+#     an https name whose certificate is valid. Otherwise no token, no file.
+#   * The token has its own name. A token an operator made by hand is never touched.
+CLOUDTAK_API_TOKEN_NAME = 'TAK Portal (infra-TAK)'
+CLOUDTAK_API_MIN_VERSION = (14, 2, 0)
+_CLOUDTAK_API_BASE = 'http://127.0.0.1:5000'
+_CLOUDTAK_API_SSL_MODES = ('fqdn', 'letsencrypt', 'custom')
+_CLOUDTAK_API_STATE_KEY = 'cloudtak_api_state'
+_CLOUDTAK_API_LAST_KEY = 'cloudtak_api_last'
+_CLOUDTAK_API_FP_RE = re.compile(r'[0-9a-f]{64}')
+_CLOUDTAK_API_LOCK = threading.Lock()
+
+
+def _cloudtak_api_fp(text, salt=''):
+    return hashlib.sha256((salt + text).encode()).hexdigest()
+
+
+def _cloudtak_api_cert_problem(host):
+    """'' unless the name's certificate fails verification (self-signed, expired, wrong
+    name). DNS, routing or hairpin trouble is not a certificate problem: it returns ''."""
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, 443), timeout=6) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host):
+                return ''
+    except ssl.SSLCertVerificationError as e:
+        return f"The certificate for {host} is not valid ({str(getattr(e, 'verify_message', '') or 'verification failed')[:80]})."
+    except Exception:
+        return ''
+
+
+def _cloudtak_api_broker(req):
+    """(ok, error text). The error text never carries any part of the request."""
+    if _broker_should_route() and _broker_available():
+        try:
+            r = _broker_request(req, timeout=60)
+        except BrokerError:
+            return False, 'broker unreachable'
+        except Exception as e:
+            return False, f'broker request failed ({type(e).__name__})'
+        if r.get('ok'):
+            return True, ''
+        err = str(r.get('error') or 'broker refused the request')[:200]
+        if 'unknown op' in err:
+            err = 'the broker on this box is not updated yet'
+        return False, err
+    if os.getuid() != 0:
+        return False, 'console is neither root nor broker-routed'
+    try:
+        m = _broker_module()
+        m._check_cloudtak_api(req)
+        r = m._do_cloudtak_api(req)
+    except Exception as e:
+        return False, f'{type(e).__name__}: {str(e)[:150]}'
+    return bool(r.get('ok')), ('' if r.get('ok') else str(r.get('error') or 'write failed')[:200])
+
+
+def _cloudtak_api_headers(secret, owner):
+    return {'Authorization': 'Bearer ' + _cloudtak_admin_token(secret, email=owner, ttl=120)}
+
+
+def _cloudtak_api_plan(settings):
+    """(ctx, reason, final). ctx is None when no token should exist. final=True: waiting will
+    not change it (the file is taken away); final=False: CloudTAK is not answering right now
+    (an existing file stays)."""
+    ok, grant = _takportal_sudoers('status')
+    if not (ok and isinstance(grant, dict) and grant.get('present') and (grant.get('helper') or {}).get('granted')):
+        return None, 'TAK Portal is not installed with the CloudTAK helper.', True
+    cfg = _get_cloudtak_deployment_config(settings)
+    if (cfg.get('target_mode') or 'local').strip().lower() == 'remote':
+        return None, 'CloudTAK runs on another host: the token is not handed over there yet.', True
+    secret = _cloudtak_signing_secret()
+    if not secret:
+        return None, 'CloudTAK is not installed on this box, or its signing secret is not readable.', True
+    m = re.match(r'(\d+)\.(\d+)\.(\d+)', _cloudtak_running_version(os.path.expanduser('~/CloudTAK')) or '')
+    if not m:
+        return None, 'The CloudTAK version could not be read yet.', False
+    ver = tuple(int(x) for x in m.groups())
+    if ver < CLOUDTAK_API_MIN_VERSION:
+        return None, f'CloudTAK {".".join(m.groups())} is older than 14.2.0: it has no plugin API.', True
+    fqdn = (settings.get('fqdn') or '').strip().lower()
+    if (settings.get('ssl_mode') or '').strip().lower() not in _CLOUDTAK_API_SSL_MODES or not fqdn:
+        return None, ('CloudTAK has no https name with a valid certificate on this box, so no token is made. '
+                      'Set up a domain name first.'), True
+    host = 'map.' + fqdn
+    problem = _cloudtak_api_cert_problem(host)
+    if problem:
+        return None, problem, True
+    ok, code, srv = _cloudtak_request_json('GET', _CLOUDTAK_API_BASE + '/api/server', timeout=20,
+                                           headers={'Authorization': 'Bearer ' + _cloudtak_admin_token(secret)})
+    if not ok or not isinstance(srv, dict):
+        return None, f'CloudTAK API not answering (HTTP {code}).', False
+    admins = _cloudtak_admin_users()
+    if admins is None:
+        return None, "CloudTAK's user list could not be read.", False
+    if not admins:
+        return None, 'CloudTAK has no admin user to own the token.', True
+    state = settings.get(_CLOUDTAK_API_STATE_KEY)
+    prev = state.get('owner') if isinstance(state, dict) else None
+    return {'secret': secret, 'url': 'https://' + host, 'version': '.'.join(m.groups()),
+            'owner': prev if prev in admins else admins[0]}, '', False
+
+
+def _cloudtak_api_rows(sql_where):
+    rows = _cloudtak_postgis_json(
+        "select coalesce(json_agg(json_build_object('id', id, 'username', username)), '[]') "
+        "from profile_tokens where name = '" + CLOUDTAK_API_TOKEN_NAME + "'" + sql_where)
+    return [r for r in rows if isinstance(r, dict) and isinstance(r.get('id'), int)
+            and isinstance(r.get('username'), str)] if isinstance(rows, list) else None
+
+
+def _cloudtak_api_delete_rows(secret, sql_where=''):
+    """Delete this feature's token rows in CloudTAK (through its API, as each row's owner).
+    Returns how many went. Only rows with exactly our token name; never an operator's token."""
+    gone = 0
+    for r in (_cloudtak_api_rows(sql_where) or []):
+        ok, _c, _b = _cloudtak_request_json('DELETE', f"{_CLOUDTAK_API_BASE}/api/profile/token/{r['id']}",
+                                            timeout=20, headers=_cloudtak_api_headers(secret, r['username']))
+        gone += 1 if ok else 0
+    return gone
+
+
+def _cloudtak_api_is_good(state, ctx):
+    """The token made earlier is still the right one: same owner, address, CloudTAK version
+    and signing secret, and CloudTAK still holds a token row that hashes to the one we wrote."""
+    if not isinstance(state, dict):
+        return False
+    fp = state.get('token_fp')
+    if not (isinstance(fp, str) and _CLOUDTAK_API_FP_RE.fullmatch(fp)):
+        return False
+    if (state.get('owner') != ctx['owner'] or state.get('url') != ctx['url']
+            or state.get('version') != ctx['version']
+            or state.get('secret_fp') != _cloudtak_api_fp(ctx['secret'], 'infratak-cloudtak-api:')):
+        return False
+    rows = _cloudtak_api_rows(" and encode(sha256(convert_to(token, 'UTF8')), 'hex') = '" + fp + "'")
+    if rows is None:
+        return True       # CloudTAK's table could not be read: cannot tell, so keep (never pile up tokens)
+    return [r['username'] for r in rows] == [ctx['owner']]
+
+
+def _cloudtak_api_set(state=None, drop_state=False, last=None):
+    """Save our small state in settings.json: owner, address, versions and a SHA-256 of the
+    token. Never the token. `last` is the status line the Console page shows."""
+    try:
+        s = load_settings()
+        if drop_state:
+            s.pop(_CLOUDTAK_API_STATE_KEY, None)
+        elif state is not None:
+            s[_CLOUDTAK_API_STATE_KEY] = state
+        if last is not None:
+            s[_CLOUDTAK_API_LAST_KEY] = last
+        save_settings(s)
+    except Exception:
+        pass
+
+
+def _cloudtak_api_mint(ctx):
+    secret, owner = ctx['secret'], ctx['owner']
+    ok, code, body = _cloudtak_request_json('POST', _CLOUDTAK_API_BASE + '/api/profile/token',
+                                            payload={'name': CLOUDTAK_API_TOKEN_NAME}, timeout=30,
+                                            headers=_cloudtak_api_headers(secret, owner))
+    token = body.get('token') if ok and isinstance(body, dict) else None
+    if not (isinstance(token, str) and token.startswith('etl.')):
+        return {'status': 'error', 'reason': f'CloudTAK refused to make the token (HTTP {code}).'}
+    fp = _cloudtak_api_fp(token)
+    wok, werr = _cloudtak_api_broker({'op': 'cloudtak_api', 'action': 'write', 'url': ctx['url'],
+                                      'token': token, 'version': ctx['version']})
+    token = body = None
+    if not wok:
+        _cloudtak_api_delete_rows(secret, " and encode(sha256(convert_to(token, 'UTF8')), 'hex') = '" + fp + "'")
+        return {'status': 'error', 'reason': f'The token could not be saved: {werr}'}
+    _cloudtak_api_set(state={'owner': owner, 'url': ctx['url'], 'version': ctx['version'], 'token_fp': fp,
+                             'secret_fp': _cloudtak_api_fp(secret, 'infratak-cloudtak-api:'),
+                             'minted_at': int(time.time())})
+    # The new one is saved; now the earlier one of ours goes (a bad one is replaced, not piled up).
+    _cloudtak_api_delete_rows(secret, " and encode(sha256(convert_to(token, 'UTF8')), 'hex') <> '" + fp + "'")
+    audit('cloudtak:takportal-token', 'minted')
+    return {'status': 'minted', 'reason': ''}
+
+
+def _cloudtak_api_ensure(why='', force=False):
+    """Make sure TAK Portal has a good CloudTAK token (or, when it should have none, that no
+    token and no file exist). Cheap when nothing changed. Never raises; the answer never holds
+    the token. {'status': minted|kept|skipped|removed|error|busy, 'reason', 'final'}."""
+    if not _CLOUDTAK_API_LOCK.acquire(blocking=False):
+        return {'status': 'busy', 'reason': 'Another token check is running.', 'final': False}
+    try:
+        settings = load_settings()
+        state = settings.get(_CLOUDTAK_API_STATE_KEY)
+        ctx, reason, final = _cloudtak_api_plan(settings)
+        if ctx is None:
+            if final and state:
+                ok, err = _cloudtak_api_broker({'op': 'cloudtak_api', 'action': 'remove'})
+                secret = _cloudtak_signing_secret()
+                if secret:
+                    _cloudtak_api_delete_rows(secret)
+                if ok:
+                    _cloudtak_api_set(drop_state=True)
+                    audit('cloudtak:takportal-token', 'removed')
+                    res = {'status': 'removed', 'reason': reason, 'final': True}
+                else:
+                    res = {'status': 'error', 'reason': f'The token file could not be removed: {err}', 'final': False}
+            else:
+                res = {'status': 'skipped', 'reason': reason, 'final': final}
+        elif not force and _cloudtak_api_is_good(state, ctx):
+            res = {'status': 'kept', 'reason': '', 'final': True}
+        else:
+            res = _cloudtak_api_mint(ctx)
+            res['final'] = res['status'] == 'minted'
+        last = {'status': res['status'], 'reason': res['reason'], 'why': str(why)[:40],
+                'at': int(time.time())}
+        old = settings.get(_CLOUDTAK_API_LAST_KEY) or {}
+        if (old.get('status'), old.get('reason')) != (last['status'], last['reason']):
+            _cloudtak_api_set(last=last)
+        return res
+    except Exception as e:
+        return {'status': 'error', 'reason': f'Unexpected {type(e).__name__}.', 'final': False}
+    finally:
+        _CLOUDTAK_API_LOCK.release()
+
+
+def _cloudtak_api_remove(why=''):
+    """TAK Portal or CloudTAK is going away: the file and the token go with it."""
+    try:
+        with _CLOUDTAK_API_LOCK:
+            ok, err = _cloudtak_api_broker({'op': 'cloudtak_api', 'action': 'remove'})
+            secret = _cloudtak_signing_secret()
+            if secret and why != 'cloudtak uninstall':
+                _cloudtak_api_delete_rows(secret)
+            if ok:
+                _cloudtak_api_set(drop_state=True)
+                audit('cloudtak:takportal-token', 'removed')
+            return ok, err
+    except Exception as e:
+        return False, f'Unexpected {type(e).__name__}.'
+
+
+def _cloudtak_api_kick(why, tries=20):
+    """Run the check off the caller's path, and again every 30 s while CloudTAK is still
+    starting. For the end of a CloudTAK deploy or update and for a new TAK Portal install."""
+    def _run():
+        for _i in range(tries):
+            r = _cloudtak_api_ensure(why)
+            if r.get('final'):
+                return
+            threading.Event().wait(30)
+    threading.Thread(target=_run, daemon=True, name='cloudtak-api-token').start()
+
+
+def _cloudtak_api_kick_safe(why):
+    try:
+        _cloudtak_api_kick(why)
+    except Exception:
+        pass
 
 
 def _tak_ca_bundle(cert_dir='/opt/tak/certs/files'):
@@ -56756,6 +57060,10 @@ def cloudtak_uninstall():
             cfg['deployed'] = False
             settings['cloudtak_deployment'] = _normalize_cloudtak_deployment_config(cfg)
             save_settings(settings)
+            try:
+                _cloudtak_api_remove('cloudtak uninstall')   # ops #1441: the file goes; the tokens died with the database
+            except Exception:
+                pass
             # ops #797: take the remote host's read entry out of this console's MediaMTX.
             try:
                 if (cfg.get('target_mode') or '').strip().lower() == 'remote':
@@ -63549,6 +63857,10 @@ def run_cloudtak_deploy(cfg=None):
             _mediamtx_converge_cloudtak_read(plog)
         except Exception as _ct_rd_e:
             plog(f"  ⚠ MediaMTX: could not set CloudTAK read access: {_ct_rd_e}")
+        try:
+            _cloudtak_api_kick_safe('cloudtak deploy')   # ops #1441: re-check the TAK Portal API token
+        except Exception:
+            pass
         cloudtak_deploy_status.update({'running': False, 'complete': True, 'error': False})
 
     except Exception as e:
@@ -65284,6 +65596,10 @@ def run_cloudtak_update():
         plog("")
         plog(f"✓ CloudTAK updated to {release_tag}")
         plog("Update finished — CloudTAK is running.")
+        try:
+            _cloudtak_api_kick_safe('cloudtak update')   # ops #1441: re-check the TAK Portal API token
+        except Exception:
+            pass
         plog("")
         plog("⚠ Service worker note: a refresh (even Cmd/Ctrl+Shift+R) will NOT show the new")
         plog("  version — CloudTAK's service worker serves a cached copy. To force it:")
@@ -73978,7 +74294,52 @@ window.ctMakeAdmin = function(btn) {
     if (out) { out.style.display = 'block'; out.innerHTML = '<span style="color:var(--red)">✗ Request failed: ' + esc(e && e.message ? e.message : String(e)) + '</span>'; }
   });
 };
-document.addEventListener('DOMContentLoaded', function() { window.ctLoadConnectState(); });
+// ops #1441: TAK Portal's CloudTAK API token. The console makes it and hands it over; the page only
+// shows who owns it and lets the operator replace it (after a suspected leak). The token itself never
+// reaches the browser.
+window.ctLoadTpToken = function() {
+  var card = document.getElementById('ct-tptoken-card');
+  var st = document.getElementById('ct-tptoken-state');
+  if (!card || !st) return;
+  var esc = function(s) { return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); };
+  fetch('/api/cloudtak/takportal-token', { credentials: 'same-origin' })
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      var notInstalled = !d.status || /^TAK Portal is not installed/.test(d.reason || '');
+      card.style.display = (d.minted || !notInstalled) ? '' : 'none';
+      if (d.minted) {
+        var when = d.minted_at ? new Date(d.minted_at * 1000).toLocaleString() : '';
+        st.innerHTML = '<span style="color:var(--green)">● TAK Portal can install CloudTAK plugins through the API.</span>' +
+          '<div style="margin-top:6px;color:var(--text-dim)">Owner: ' + esc(d.owner) + ' · made ' + esc(when) + ' · CloudTAK ' + esc(d.version) + '</div>';
+      } else {
+        st.innerHTML = '<span style="color:var(--yellow)">● No token. ' + esc(d.reason || '') + '</span>';
+      }
+    })
+    .catch(function() { card.style.display = 'none'; });
+};
+window.ctRemintTpToken = function(btn) {
+  var out = document.getElementById('ct-tptoken-result');
+  var esc = function(s) { return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); };
+  var orig = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Working…';
+  fetch('/api/cloudtak/takportal-token/remint', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', credentials: 'same-origin' })
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      btn.disabled = false; btn.textContent = orig;
+      if (out) {
+        out.style.display = 'block';
+        out.innerHTML = d && d.success
+          ? '<span style="color:var(--green)">✓ ' + esc(d.message) + '</span>'
+          : '<span style="color:var(--red)">✗ ' + esc((d && (d.message || d.error)) || 'No token was made.') + '</span>';
+      }
+      window.ctLoadTpToken();
+    })
+    .catch(function(e) {
+      btn.disabled = false; btn.textContent = orig;
+      if (out) { out.style.display = 'block'; out.innerHTML = '<span style="color:var(--red)">✗ Request failed: ' + esc(e && e.message ? e.message : String(e)) + '</span>'; }
+    });
+};
+document.addEventListener('DOMContentLoaded', function() { window.ctLoadConnectState(); window.ctLoadTpToken(); });
 
 // v10.1.43 W2: surface which cert identity CloudTAK's TAK connection uses, so
 // pre-10.1.18 boxes still on a legacy cert (user.p12/admin.p12) get told to run
@@ -123951,6 +124312,27 @@ def _startup_heal_cloudtak_etl_layer():
     threading.Thread(target=_run, daemon=True, name='cloudtak-etl-heal').start()
 
 _startup_heal_cloudtak_etl_layer()
+
+
+def _startup_cloudtak_api_token():
+    """ops #1441: on console start, and every 10 minutes after, make sure TAK Portal has a good
+    CloudTAK API token (or none, when it should have none). Cheap when nothing changed: one
+    CloudTAK admin lookup and one hash lookup. This is what catches a CloudTAK rebuild, a changed
+    SigningSecret, a demoted owner or a token an operator deleted, whichever path caused it.
+    Off the start path. Waits on an Event, not time.sleep, so a test that patches sleep sees nothing."""
+    def _run():
+        try:
+            gate = threading.Event()
+            gate.wait(90)
+            while True:
+                _cloudtak_api_ensure('console start' if not gate.is_set() else 'periodic')
+                gate.set()
+                threading.Event().wait(600)
+        except Exception as _e:
+            print(f"Startup self-heal: CloudTAK API token error (non-fatal): {type(_e).__name__}", flush=True)
+    threading.Thread(target=_run, daemon=True, name='cloudtak-api-token-watch').start()
+
+_startup_cloudtak_api_token()
 
 
 # ops #197: Guard Dog repairs CloudTAK by itself after a compose run that skipped our override.
