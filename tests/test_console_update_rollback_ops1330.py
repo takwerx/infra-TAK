@@ -252,10 +252,14 @@ _ROUTE_FUNCS = ['verify_password', 'hash_password', '_hash_method_error', 'store
                 '_rollback_current_ref', '_console_release_const', '_console_release_editor_ref',
                 '_console_release_has_file', '_rollback_pin_short', '_rollback_pin_changes',
                 '_rollback_pin_message', '_rollback_redis_hazard', '_rollback_redis_hazard_here',
-                '_console_release_app_has', 'console_rollback_api', 'console_rollback_preview_api']
+                '_console_release_app_has', 'console_rollback_api', 'console_rollback_preview_api',
+                # ops #1468: the Print warning (absent from the code before it, so _have() skips them)
+                '_rollback_print_hazard', '_rollback_print_hazard_here',
+                '_cloudtak_print_file_needs_expansion']
 _ROUTE_ASSIGNS = ['PASSWORD_HASH_METHOD', '_HASH_METHOD_ERRORS', 'check_password_hash',
                   'generate_password_hash', '_ROLLBACK_REPO_URL', '_ROLLBACK_REF_RE',
-                  '_ROLLBACK_SHA_RE', '_ROLLBACK_PIN_WATCH']
+                  '_ROLLBACK_SHA_RE', '_ROLLBACK_PIN_WATCH',
+                  '_CLOUDTAK_PRINT_PLUGIN_COMPOSE', 'CLOUDTAK_PRINT_SERVICE']
 
 
 def _route(repo, record, editor='ok', channel='main', lacks_hashing=True, atlas_raises=False):
@@ -304,6 +308,9 @@ def _route(repo, record, editor='ok', channel='main', lacks_hashing=True, atlas_
         'AUTHENTIK_REDIS_IMAGE': 'docker.io/library/redis:8.10.3-alpine',
         # what Docker says the redis ran (REDIS_VERSION); '' = not on this box
         '_authentik_redis_seen_version': lambda image: state.get('redis_seen', ''),
+        # ops #1468: does infra-TAK route /print-api on this box today (the top-level snippet lines)
+        '_cloudtak_print_caddy': lambda settings: ((['(cloudtak_print) {', '}'], ['    import cloudtak_print'])
+                                                   if state.get('print_routed') else ([], [])),
     }
     parts = [_src(n) for n in _ROUTE_FUNCS + _ROUTE_ASSIGNS if n not in g and _have(n)]
     exec('\n\n'.join(parts), g)
@@ -651,3 +658,170 @@ def test_preview_and_answer_carry_the_redis_warning(boxrepo, tmp_path, monkeypat
     st = _route(boxrepo, {'available': True, 'tag': 'v10.4.8-alpha'})
     st['redis_seen'] = '8.12.0'
     assert st['client'].get('/api/console/rollback/preview').get_json()['hazards'] == []
+
+
+# --------------------------------------------------------------------------- #
+# 3c. A rollback to a release that cannot read TAK Portal's Print file (ops #1468)
+# --------------------------------------------------------------------------- #
+# Release 10.2.30 reads depends_on names as they stand. TAK Portal's Print file now says
+# ${PRINT_API_SERVICE:-api} and so on, so 10.2.30 decides "Print can't be started" at its start,
+# removes infra-TAK's Print settings and the /print-api route, and the CloudTAK map site answers
+# /print-api with its own web page. Seen on a real box (run fi-20261128-110622, 13:11:31): the
+# older code cannot be changed, so the Rollback says it first.
+
+PRINT_FILE_NEW = textwrap.dedent('''\
+    services:
+      cloudtak-print:
+        image: cloudtak-print
+        depends_on:
+          - ${PRINT_API_SERVICE:-api}
+          - ${PRINT_STORE_SERVICE:-store}
+          - ${PRINT_TILES_SERVICE:-tiles}
+    ''')
+PRINT_FILE_PLAIN = PRINT_FILE_NEW.replace('${PRINT_API_SERVICE:-api}', 'api') \
+    .replace('${PRINT_STORE_SERVICE:-store}', 'store').replace('${PRINT_TILES_SERVICE:-tiles}', 'tiles')
+
+
+def _print_file(home, text, name='docker-compose.plugin-print.yml'):
+    (home / 'CloudTAK').mkdir(parents=True, exist_ok=True)
+    (home / 'CloudTAK' / name).write_text(text)
+
+
+def _needs(ct_dir):
+    g = _ns('_cloudtak_print_file_needs_expansion',
+            _CLOUDTAK_PRINT_PLUGIN_COMPOSE='docker-compose.plugin-print.yml',
+            CLOUDTAK_PRINT_SERVICE='cloudtak-print')
+    return g['_cloudtak_print_file_needs_expansion'](str(ct_dir))
+
+
+def test_print_file_with_variable_names_needs_expansion(tmp_path):
+    _print_file(tmp_path, PRINT_FILE_NEW)
+    assert _needs(tmp_path / 'CloudTAK') is True
+
+
+def test_print_file_with_variable_names_in_a_depends_on_map_needs_expansion(tmp_path):
+    _print_file(tmp_path, 'services:\n  cloudtak-print:\n    depends_on:\n'
+                          '      ${PRINT_API_SERVICE:-api}:\n        condition: service_started\n')
+    assert _needs(tmp_path / 'CloudTAK') is True
+
+
+@pytest.mark.parametrize('text', [
+    PRINT_FILE_PLAIN,                                                     # the older plugin file
+    'services:\n  cloudtak-print:\n    image: x\n',                       # no depends_on
+    'services:\n  cloudtak-print:\n    image: x\n    environment:\n      - A=${B:-c}\n',   # $ outside depends_on
+    'services:\n  other:\n    depends_on: [${X:-y}]\n',                  # not the Print service
+    'services: [ not a map',                                              # unreadable
+    '',                                                                   # empty file
+])
+def test_print_file_that_the_older_release_can_read_does_not_need_expansion(tmp_path, text):
+    _print_file(tmp_path, text)
+    assert _needs(tmp_path / 'CloudTAK') is False
+
+
+def test_no_print_file_does_not_need_expansion(tmp_path):
+    assert _needs(tmp_path / 'CloudTAK') is False
+
+
+def _print_hazard(routed, needs, ref_reads_names, label='Version v10.2.30-alpha'):
+    g = _ns('_rollback_print_hazard', _console_release_app_has=lambda d, r, needle: ref_reads_names)
+    return g['_rollback_print_hazard']('/x', 'ref', label, routed, needs)
+
+
+def test_print_warning_when_the_older_release_cannot_read_the_names():
+    msg = _print_hazard(True, True, False)
+    assert msg.startswith('Version v10.2.30-alpha cannot read the Print plugin file that TAK Portal put on this server.')
+    assert '/print-api' in msg and 'CloudTAK web page instead of Print' in msg
+    assert 'press Update Now again' in msg and '<' not in msg
+
+
+@pytest.mark.parametrize('case', [
+    (False, True, False),    # infra-TAK does not route /print-api here (no Print, remote CloudTAK, operator's own)
+    (True, False, False),    # Print's file has plain names: the older release reads it
+    (True, True, True),      # that release has the code that reads ${NAME:-default}
+    (True, True, None),      # git cannot say: no guess
+])
+def test_no_print_warning_when_there_is_nothing_to_lose(case):
+    assert _print_hazard(*case) == ''
+
+
+def _release_that_reads_names(repo):
+    """A second release in origin whose app.py holds the code that reads ${NAME:-default}."""
+    box = repo['box']
+    _git(box, 'checkout', '-q', '--detach', repo['old'])
+    (box / 'app.py').write_text(OLD_APP + 'def _cloudtak_compose_interpolate(text, env):\n    return text\n')
+    _git(box, 'commit', '-q', '-a', '-m', 'release that reads the names')
+    _git(box, 'tag', '-a', 'v10.5.0-alpha', '-m', 'reads')
+    _git(box, 'push', '-q', 'origin', 'refs/tags/v10.5.0-alpha')
+    _on_new_release(repo)
+
+
+def test_preview_and_answer_carry_the_print_warning(boxrepo, tmp_path, monkeypatch):
+    home = tmp_path / 'home'
+    _print_file(home, PRINT_FILE_NEW)
+    monkeypatch.setenv('HOME', str(home))
+    st = _route(boxrepo, {'available': True, 'tag': 'v10.4.8-alpha'})
+    st['print_routed'] = True
+    d = st['client'].get('/api/console/rollback/preview').get_json()
+    assert len(d['hazards']) == 1 and 'v10.4.8-alpha cannot read the Print plugin file' in d['message']
+    r = _post(st)
+    assert r.status_code == 200
+    assert 'CloudTAK web page instead of Print' in r.get_json()['message']
+    assert _head(boxrepo['box']) == boxrepo['old']          # the rollback itself is the same
+
+
+def test_print_warning_and_the_redis_warning_can_stand_together(boxrepo, tmp_path, monkeypatch):
+    home = tmp_path / 'home'
+    _print_file(home, PRINT_FILE_NEW)
+    (home / 'authentik').mkdir(parents=True)
+    (home / 'authentik' / 'docker-compose.yml').write_text('services:\n  redis:\n    image: redis:alpine\n')
+    monkeypatch.setenv('HOME', str(home))
+    st = _route(boxrepo, {'available': True, 'tag': 'v10.4.8-alpha'})
+    st['print_routed'] = True
+    st['redis_seen'] = '8.12.0'
+    d = st['client'].get('/api/console/rollback/preview').get_json()
+    assert len(d['hazards']) == 2
+    assert 'floating redis back to 8.10.3-alpine' in d['message'] and 'CloudTAK web page instead of Print' in d['message']
+
+
+@pytest.mark.parametrize('print_file,routed', [
+    (PRINT_FILE_PLAIN, True),    # the older Print file: that release reads it
+    (PRINT_FILE_NEW, False),     # infra-TAK does not route /print-api on this box
+    (None, True),                # no Print file at all
+])
+def test_no_print_warning_on_a_box_that_loses_nothing(boxrepo, tmp_path, monkeypatch, print_file, routed):
+    home = tmp_path / 'home'
+    home.mkdir()
+    if print_file is not None:
+        _print_file(home, print_file)
+    monkeypatch.setenv('HOME', str(home))
+    st = _route(boxrepo, {'available': True, 'tag': 'v10.4.8-alpha'})
+    st['print_routed'] = routed
+    d = st['client'].get('/api/console/rollback/preview').get_json()
+    assert d['hazards'] == [] and 'Print' not in d['message']
+    r = _post(st)
+    assert r.status_code == 200 and 'Print' not in r.get_json()['message']
+
+
+def test_no_print_warning_when_the_older_release_reads_the_names(boxrepo, tmp_path, monkeypatch):
+    home = tmp_path / 'home'
+    _print_file(home, PRINT_FILE_NEW)
+    monkeypatch.setenv('HOME', str(home))
+    _release_that_reads_names(boxrepo)
+    st = _route(boxrepo, {'available': True, 'tag': 'v10.5.0-alpha'})
+    st['print_routed'] = True
+    d = st['client'].get('/api/console/rollback/preview').get_json()
+    assert d['hazards'] == [] and 'Print' not in d['message']
+
+
+def test_a_print_check_that_raises_never_stops_the_preview_or_the_rollback(boxrepo, tmp_path, monkeypatch):
+    home = tmp_path / 'home'
+    _print_file(home, PRINT_FILE_NEW)
+    monkeypatch.setenv('HOME', str(home))
+    st = _route(boxrepo, {'available': True, 'tag': 'v10.4.8-alpha'})
+
+    def boom(settings):
+        raise RuntimeError('docker not answering')
+    st['g']['_cloudtak_print_caddy'] = boom
+    assert st['client'].get('/api/console/rollback/preview').get_json()['hazards'] == []
+    r = _post(st)
+    assert r.status_code == 200 and _head(boxrepo['box']) == boxrepo['old']
