@@ -214,6 +214,24 @@ def test_probe_reports_a_closed_port_and_a_server_that_is_not_tls(tmp_path):
     assert r['ok'] is False and 'host name or an IP' in r['error']
 
 
+def test_a_failed_call_shows_a_fixed_phrase_never_the_exceptions_own_text(tmp_path):
+    """CodeQL py/stack-trace-exposure (PR check): the page must not carry text from an exception
+    (a path, a stack line, a host detail). Only a fixed phrase per error kind reaches a response."""
+    secret = '/opt/secret/path/Traceback (most recent call last)'
+
+    def boom(req, timeout):
+        raise PermissionError(13, secret)
+    c, _ = _ctx(tmp_path, _wazuh_agent_op=boom)
+    r = W.op(c, {'action': 'verify'})
+    assert r['ok'] is False
+    assert secret not in r['error'] and '/opt/' not in r['error'] and 'Traceback' not in r['error']
+    assert 'permission was refused' in r['error']
+    for exc, phrase in ((ConnectionRefusedError('x'), 'it refused the connection'),
+                        (FileNotFoundError('/etc/x'), 'a file is missing'),
+                        (ValueError('/etc/y'), 'an unexpected error')):
+        assert W._kind(exc) == phrase and '/etc/' not in W._kind(exc)
+
+
 # ── the download ─────────────────────────────────────────────────────────────────
 
 class _Resp:

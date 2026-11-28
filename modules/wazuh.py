@@ -198,6 +198,22 @@ def deploy_validate(data):
             'sources': list(src), 'ca_sha256': fp}, ''
 
 
+def _kind(e):
+    """A fixed phrase for an error type. Nothing from the exception itself reaches a page (the
+    journal gets the type name), so no stack text or path can leak into a response."""
+    if isinstance(e, ConnectionRefusedError):
+        return 'it refused the connection'
+    if isinstance(e, (ConnectionError, BrokenPipeError)):
+        return 'the connection was cut'
+    if isinstance(e, FileNotFoundError):
+        return 'a file is missing'
+    if isinstance(e, PermissionError):
+        return 'permission was refused'
+    if isinstance(e, OSError):
+        return 'a network or file error'
+    return 'an unexpected error'
+
+
 def probe_server(server, pem, port=ENROLL_PORT, timeout=10):
     """C3/C4: open a TLS connection to host:1515 and check it against the pasted certificate and
     the typed address. Sends NO password. Returns a dict with ok, and either the facts to show
@@ -229,7 +245,8 @@ def probe_server(server, pem, port=ENROLL_PORT, timeout=10):
         return {'ok': False, 'error': f'{server} did not answer on port {port} within {timeout} seconds. '
                                        'Check the address and that this box may reach it.'}
     except OSError as e:
-        return {'ok': False, 'error': f'Could not reach {server} on port {port}: {e.__class__.__name__}.'}
+        print(f'[wazuh] probe of {server}:{port} failed: {e.__class__.__name__}', flush=True)
+        return {'ok': False, 'error': f'Could not reach {server} on port {port}: {_kind(e)}.'}
     subj = ', '.join('='.join(x) for rdn in (leaf.get('subject') or ()) for x in rdn)
     h = hashlib.sha256(der).hexdigest().upper()
     return {'ok': True, 'server': server, 'port': port, 'subject': subj[:200],
@@ -273,7 +290,8 @@ def op(ctx, req, timeout=900):
     try:
         r = ctx['_wazuh_agent_op'](dict(req, op='wazuh_agent'), timeout)
     except Exception as e:      # noqa: BLE001 — the page shows the reason, the journal keeps the type
-        return {'ok': False, 'error': f'The broker could not be reached ({e.__class__.__name__}).'}
+        print(f'[wazuh] broker call failed: {e.__class__.__name__}', flush=True)
+        return {'ok': False, 'error': f'The broker could not be reached ({_kind(e)}).'}
     return r if isinstance(r, dict) else {'ok': False, 'error': 'The broker gave no answer.'}
 
 

@@ -341,7 +341,7 @@ def test_the_audit_line_never_holds_the_password_or_the_certificate(tmp_path, mo
     r = B._dispatch(dict(GOOD, password='Sup3rS3cret!', ca_pem=pem), (0, 0, 0))
     assert r == {'ok': True}
     flat = ' | '.join(' '.join(map(str, x)) for x in seen)
-    assert 'wazuh_agent' in flat and 'configure' in flat and 'wazuh.example.org' in flat
+    assert 'wazuh_agent' in flat and 'configure' in flat and re.search(r'wazuh\.example\.org', flat)
     assert 'Sup3rS3cret' not in flat and 'BEGIN CERTIFICATE' not in flat and pem[40:80] not in flat
 
 
@@ -402,7 +402,7 @@ def test_configure_writes_exactly_the_five_files_and_reports_the_lock_down_intac
     assert (etc / 'authd.pass').read_text() == 'pw-123\n'
     assert (etc / 'local_internal_options.conf').read_text() == B.WAZUH_LOCAL_OPTS_TEXT
     assert (tree.dropin / 'infratak.conf').read_text() == B.WAZUH_DROPIN_TEXT
-    assert 'wazuh.example.org' in (etc / 'ossec.conf').read_text()
+    assert re.search(r'wazuh\.example\.org', (etc / 'ossec.conf').read_text())
     assert ['systemctl', 'daemon-reload'] in tree.calls
     # nothing is started by configure
     assert not [c for c in tree.calls if c[:2] in (['systemctl', 'start'], ['systemctl', 'enable'])]
