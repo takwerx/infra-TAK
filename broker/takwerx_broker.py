@@ -6646,6 +6646,7 @@ def _do_caddy_reload(req):
 #                  start, restart and enable are refused while the lock-down is not intact
 #   verify         lock-down problems, enrolled yes/no, last log lines (capped)
 #   drop_password  delete the enrollment password file
+#   lock           set /var/ossec/etc root:wazuh 750 once the agent holds a key (770 only while it has none)
 #   uninstall      purge (Debian) or remove + rm /var/ossec (RPM), drop-in, SELinux module
 WAZUH_VERSION = '4.14.11'
 WAZUH_HOME = '/var/ossec'
@@ -6705,6 +6706,7 @@ _WAZUH_ACTIONS = {
     'service': ({'verb'}, set()),
     'verify': (set(), set()),
     'drop_password': (set(), set()),
+    'lock': (set(), set()),
     'uninstall': (set(), set()),
 }
 _WAZUH_VERBS = ('start', 'stop', 'restart', 'enable', 'disable')
@@ -7020,28 +7022,46 @@ def _wazuh_home_ok():
             and stat.S_ISDIR(etc.st_mode) and etc.st_uid in (0, wazuh_uid))
 
 
+def _wazuh_keys_size():
+    """Bytes in client.keys (0 when it is empty, missing or not a plain file)."""
+    try:
+        st = os.lstat(WAZUH_KEYS)
+    except OSError:
+        return 0
+    return st.st_size if stat.S_ISREG(st.st_mode) else 0
+
+
 def _wazuh_etc_unlocked():
-    """Why /var/ossec/etc can still be changed by the agent's own account, or '' when it cannot.
+    """Why /var/ossec/etc can still be changed by the agent's own account, or '' when it is fine.
     The package makes it `wazuh:wazuh 770` (read on a real box, ops #1421). The network-facing
     `wazuh-agentd` runs as `wazuh`, so it could swap ossec.conf, local_internal_options.conf or
     wpk_root.pem there and the root daemons would read the swap at the next start (Security,
-    ops #1422). We make it `root:wazuh 750`; this reports whether that still holds."""
+    ops #1422). So once the agent holds a key the folder must be `root:wazuh 750`.
+    While client.keys is EMPTY the folder is root:wazuh 770 on purpose: enrollment is the one thing
+    agentd needs to write there (it creates client.keys.XXXXXX and renames it; plain 750 gave
+    EACCES and no key on Ubuntu, Rocky and ARM, Nov 28, ops #1421)."""
     try:
         st = os.lstat(WAZUH_ETC)
     except OSError:
         return 'the agent configuration folder (/var/ossec/etc) is missing'
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022):
+    if not stat.S_ISDIR(st.st_mode):
+        return 'the agent configuration folder (/var/ossec/etc) is not a real folder'
+    if st.st_mode & 0o002:
+        return 'everyone can change the agent configuration folder (/var/ossec/etc)'
+    if _wazuh_keys_size() > 0 and (st.st_uid != 0 or (st.st_mode & 0o022)):
         return ('the agent account can change its own configuration folder '
-                '(/var/ossec/etc is not root:wazuh 750)')
+                '(/var/ossec/etc is not root:wazuh 750 although the agent is enrolled)')
     return ''
 
 
 def _wazuh_lock_etc():
-    """Make /var/ossec/etc root:wazuh 750 and keep client.keys an existing file the agent can
-    write in place (wazuh:wazuh 660). Tested on Ubuntu x86, Rocky 9 SELinux and ARM: enrollment,
-    re-enrollment, update, reboot and uninstall all still work with this (ops #1421).
-    Works through a directory file descriptor opened with O_NOFOLLOW, so a link is never followed.
-    Raises OSError."""
+    """Set /var/ossec/etc by the enrollment state and keep client.keys an existing file the agent
+    can write (wazuh:wazuh 660):
+      client.keys has content  -> root:wazuh 750   (the agent is enrolled: nothing to write there)
+      client.keys is empty     -> root:wazuh 770   (the enrollment window: agentd writes a temp file)
+    Called on install, upgrade, every configure and after every enrollment, so the open state
+    lasts only from the start of an enrollment until the key is stored. Works through a directory
+    file descriptor opened with O_NOFOLLOW, so a link is never followed. Raises OSError."""
     gid = grp.getgrnam(WAZUH_GROUP).gr_gid
     try:
         uid = pwd.getpwnam(WAZUH_GROUP).pw_uid
@@ -7052,19 +7072,22 @@ def _wazuh_lock_etc():
         st = os.fstat(dfd)
         if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
             raise OSError(f'{WAZUH_ETC} is not a directory root or the agent account owns')
-        os.fchown(dfd, 0, gid)
-        os.fchmod(dfd, 0o750)
         try:
             kfd = os.open('client.keys', os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
         except FileNotFoundError:
             kfd = os.open('client.keys', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                           | os.O_NONBLOCK | os.O_CLOEXEC, 0o660, dir_fd=dfd)
         try:
-            if stat.S_ISREG(os.fstat(kfd).st_mode):
-                os.fchown(kfd, uid, gid)
-                os.fchmod(kfd, 0o660)
+            kst = os.fstat(kfd)
+            if not stat.S_ISREG(kst.st_mode):
+                raise OSError('client.keys is not a plain file')
+            os.fchown(kfd, uid, gid)
+            os.fchmod(kfd, 0o660)
+            enrolled = kst.st_size > 0
         finally:
             os.close(kfd)
+        os.fchown(dfd, 0, gid)
+        os.fchmod(dfd, 0o750 if enrolled else 0o770)
     finally:
         os.close(dfd)
 
@@ -7268,6 +7291,15 @@ def _do_wazuh_agent(req):
         window = _wazuh_read_log(WAZUH_LOG)
         st.update(ok=True, log='\n'.join(window.splitlines()[-40:])[-4096:], connected=_wazuh_connected(window))
         return st
+    if action == 'lock':
+        # Called by the console right after an enrollment ends: closes the folder as soon as the key is stored.
+        if not _wazuh_home_ok():
+            return {'ok': False, 'error': 'the Wazuh agent is not installed (no /var/ossec)'}
+        try:
+            _wazuh_lock_etc()
+        except OSError as e:
+            return {'ok': False, 'error': f'could not set /var/ossec/etc: {e}'}
+        return {'ok': True, 'locked': not _wazuh_etc_unlocked(), 'enrolled': _wazuh_keys_size() > 0}
     if action == 'drop_password':
         try:
             os.unlink(WAZUH_PASS)
@@ -7360,6 +7392,10 @@ def _wazuh_configure(req, family):
             pass
         except OSError as e:
             return {'ok': False, 'error': f'could not reset the old agent keys: {e}'}
+        try:
+            _wazuh_lock_etc()       # keys are empty now: open the folder for this enrollment only
+        except OSError as e:
+            return {'ok': False, 'error': f'could not set /var/ossec/etc: {e}'}
         _wazuh_write(WAZUH_PASS, req['password'] + '\n', 0o640)
     _wazuh_write(WAZUH_OSSEC_CONF, _wazuh_render_ossec(req['server'], req['agent_name'],
                                                        req['sources'], family), 0o640)

@@ -729,20 +729,26 @@ def test_an_upgrade_keeps_start_at_boot_as_it_was_and_a_fresh_install_never_enab
 
 # ── Security, ops #1422: /var/ossec/etc is root:wazuh 750, so agentd cannot swap its own config ──
 
-def test_etc_check_accepts_root_750_and_names_every_other_state(monkeypatch):
+def test_etc_check_by_enrollment_state_and_every_unsafe_shape(monkeypatch):
+    """Security, ops #1422: once the agent holds a key, /var/ossec/etc must be root-owned and not
+    group-writable. While client.keys is empty it may be root:wazuh 770 (enrollment writes a temp file there)."""
     import stat as st
     t = {B.WAZUH_ETC: (st.S_IFDIR | 0o750, 0)}
     monkeypatch.setattr(B.os, 'lstat', _fake_lstat(t))
+    keys = {'n': 82}
+    monkeypatch.setattr(B, '_wazuh_keys_size', lambda: keys['n'])
+    assert B._wazuh_etc_unlocked() == ''                     # enrolled, locked
+    for mode, uid in ((0o770, 0), (0o750, 114), (0o770, 114), (0o757, 0)):
+        t[B.WAZUH_ETC] = (st.S_IFDIR | mode, uid)
+        assert B._wazuh_etc_unlocked(), (oct(mode), uid)      # enrolled and open: a problem
+    keys['n'] = 0                                            # the enrollment window
+    t[B.WAZUH_ETC] = (st.S_IFDIR | 0o770, 0)
     assert B._wazuh_etc_unlocked() == ''
-    t[B.WAZUH_ETC] = (st.S_IFDIR | 0o770, 0)           # root-owned but group-writable: wazuh could write
-    assert 'not root:wazuh 750' in B._wazuh_etc_unlocked()
-    t[B.WAZUH_ETC] = (st.S_IFDIR | 0o750, 114)         # the package default owner: wazuh owns it
-    assert 'not root:wazuh 750' in B._wazuh_etc_unlocked()
-    t[B.WAZUH_ETC] = (st.S_IFDIR | 0o770, 114)         # the package default
-    assert B._wazuh_etc_unlocked()
-    t[B.WAZUH_ETC] = (st.S_IFDIR | 0o757, 0)           # anyone can write
-    assert B._wazuh_etc_unlocked()
-    t[B.WAZUH_ETC] = (st.S_IFLNK | 0o750, 0)           # a link
+    t[B.WAZUH_ETC] = (st.S_IFDIR | 0o770, 114)               # the package default before the first lock
+    assert B._wazuh_etc_unlocked() == ''
+    t[B.WAZUH_ETC] = (st.S_IFDIR | 0o757, 0)                 # anyone can write: never fine
+    assert 'everyone' in B._wazuh_etc_unlocked()
+    t[B.WAZUH_ETC] = (st.S_IFLNK | 0o750, 0)                 # a link
     assert B._wazuh_etc_unlocked()
     monkeypatch.setattr(B.os, 'lstat', lambda p: (_ for _ in ()).throw(FileNotFoundError(p)))
     assert 'missing' in B._wazuh_etc_unlocked()
@@ -770,7 +776,7 @@ def test_every_configure_locks_etc_first_and_a_failed_lock_stops_it(tree, monkey
     assert B._do_wazuh_agent(dict(GOOD, ca_pem=pem))['ok']
     assert tree.locks == [1]                        # a plain re-assert (Update Now, console start) locks too
     B._do_wazuh_agent(dict(GOOD, ca_pem=pem, password='pw'))
-    assert tree.locks == [1, 1]
+    assert tree.locks == [1, 1, 1]                  # a new enrollment sets it again once the old keys are emptied
     def boom():
         raise OSError('read-only file system')
     monkeypatch.setattr(B, '_wazuh_lock_etc', boom)
@@ -807,7 +813,7 @@ def test_install_and_upgrade_lock_etc_after_the_package_gave_it_back(tmp_path, m
     assert r['ok'] is False and 'could not lock' in r['error']
 
 
-def test_the_lock_sets_750_keeps_client_keys_writable_and_never_follows_a_link(tmp_path, monkeypatch):
+def test_the_lock_is_750_with_a_key_770_without_and_never_follows_a_link(tmp_path, monkeypatch):
     """Runs the real function on a scratch folder (chown is the only thing faked)."""
     etc = tmp_path / 'etc'
     etc.mkdir()
@@ -818,15 +824,19 @@ def test_the_lock_sets_750_keeps_client_keys_writable_and_never_follows_a_link(t
     monkeypatch.setattr(B.grp, 'getgrnam', lambda n: types.SimpleNamespace(gr_gid=4242))
     me = os.getuid()                                                # the scratch folder is ours, not root's
     monkeypatch.setattr(B.pwd, 'getpwnam', lambda n: types.SimpleNamespace(pw_uid=me))
-    B._wazuh_lock_etc()                                             # no client.keys yet: made empty
-    assert oct(etc.stat().st_mode & 0o777) == '0o750'
+    B._wazuh_lock_etc()                                             # no client.keys yet: made empty, folder open
     keys = etc / 'client.keys'
     assert keys.exists() and keys.read_text() == '' and oct(keys.stat().st_mode & 0o777) == '0o660'
-    assert chowns[0] == (0, 4242) and chowns[1] == (me, 4242)       # etc root:wazuh, keys wazuh:wazuh
-    keys.write_text('001 name any key\n')
-    keys.chmod(0o640)
-    B._wazuh_lock_etc()                                             # existing keys kept, mode made 660
+    assert oct(etc.stat().st_mode & 0o777) == '0o770'               # the enrollment window
+    assert (me, 4242) in chowns and (0, 4242) in chowns             # keys wazuh:wazuh, folder root:wazuh
+    keys.write_text('001 name any key\n')                           # the agent enrolled
+    keys.chmod(0o600)                                               # agentd's renamed temp file is 0600
+    B._wazuh_lock_etc()
+    assert oct(etc.stat().st_mode & 0o777) == '0o750'               # closed as soon as a key is there
     assert keys.read_text() == '001 name any key\n' and oct(keys.stat().st_mode & 0o777) == '0o660'
+    keys.write_text('')                                             # a re-enrollment empties the keys
+    B._wazuh_lock_etc()
+    assert oct(etc.stat().st_mode & 0o777) == '0o770'
     # client.keys is a link: it is never followed
     keys.unlink()
     victim = tmp_path / 'victim'
@@ -840,11 +850,25 @@ def test_the_lock_sets_750_keeps_client_keys_writable_and_never_follows_a_link(t
     keys.unlink()
     real, link = tmp_path / 'real', tmp_path / 'link'
     real.mkdir()
+    real.chmod(0o700)
     os.symlink(real, link)
     monkeypatch.setattr(B, 'WAZUH_ETC', str(link))
     with pytest.raises(OSError):
         B._wazuh_lock_etc()
-    assert oct(real.stat().st_mode & 0o777) != '0o750'
+    assert oct(real.stat().st_mode & 0o777) == '0o700'
+
+
+def test_the_lock_action_closes_the_folder_and_says_so(tree, monkeypatch):
+    """Called by the console right after an enrollment ends."""
+    B._check_wazuh_agent({'op': 'wazuh_agent', 'action': 'lock'})
+    with pytest.raises(B.Denied):
+        B._check_wazuh_agent({'op': 'wazuh_agent', 'action': 'lock', 'path': '/etc'})
+    (tree.home / 'etc' / 'client.keys').write_text('001 a any k\n')
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'lock'})
+    assert r == {'ok': True, 'locked': True, 'enrolled': True} and tree.locks == [1]
+    monkeypatch.setattr(B, '_wazuh_lock_etc', lambda: (_ for _ in ()).throw(OSError('read-only')))
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'lock'})
+    assert r['ok'] is False and 'could not set' in r['error']
 
 
 def test_the_lock_refuses_a_folder_somebody_else_owns(tmp_path, monkeypatch):

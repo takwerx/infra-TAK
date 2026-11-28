@@ -434,6 +434,7 @@ def _enroll(ctx, params, plog):
     plog('Waiting for the agent to enroll and connect (up to 2 minutes) …')
     ok, why = _wait_connected(ctx, plog)
     op(ctx, {'action': 'drop_password'}, 30)       # the password is never kept, success or not
+    op(ctx, {'action': 'lock'}, 30)                # the folder is open only while the agent has no key
     if not ok:
         raise RuntimeError(why + ' The agent is installed but not connected. Use "Change server" to try again, '
                                   'or uninstall.')

@@ -307,7 +307,7 @@ def test_deploy_installs_configures_enrolls_then_deletes_the_password(tmp_path, 
     ctx, store = _wire(monkeypatch, tmp_path, broker)
     job = {}
     W.deploy(ctx, job, _deploy_params())
-    assert broker.actions() == ['install', 'configure', 'service:enable', 'service:restart', 'verify', 'drop_password']
+    assert broker.actions() == ['install', 'configure', 'service:enable', 'service:restart', 'verify', 'drop_password', 'lock']
     assert job['complete'] is True
     cfg = [c for c in broker.calls if c['action'] == 'configure'][0]
     assert cfg['password'] == 'S3cret-pw' and cfg['ca_pem'] == 'PEM' and cfg['sources'] == ['ssh_auth']
@@ -334,6 +334,7 @@ def test_a_wrong_password_names_the_reason_and_still_deletes_the_password_file(t
         W.deploy(ctx, {}, _deploy_params())
     assert 'refused the enrollment password' in str(e.value)
     assert 'drop_password' in broker.actions()
+    assert 'lock' in broker.actions()           # also after a failed enrollment: nothing may stay open on a path that ended
     assert 'wazuh' not in store
 
 
