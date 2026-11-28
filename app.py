@@ -134410,6 +134410,16 @@ def _post_update_auto_deploy():
                     _atlas_pg(mod_registry.get_ctx(), lambda m: print(f"Post-update: ATLAS {m}", flush=True))
             except Exception as _ape:
                 print(f"Post-update: ATLAS database refresh error (non-fatal): {_ape}", flush=True)
+            # GH #826: a MeshRelay installed before the Whisper folder fix has a unit with no
+            # MESHRELAY_TRANSCRIBE_DIR, so its speech-to-text Install fails. One line, one restart.
+            try:
+                _mr_heal = (mod_registry.MODULES.get('meshrelay') or {}).get('heal_unit')
+                if _mr_heal:
+                    _mr_msg = _mr_heal(mod_registry.get_ctx())
+                    if _mr_msg:
+                        print(f"Post-update: {_mr_msg}", flush=True)
+            except Exception as _mre:
+                print(f"Post-update: MeshRelay unit check error (non-fatal): {_mre}", flush=True)
 
             # Final orphan postgres kill — _auto_authentik() runs run_authentik_deploy()
             # which recreates containers AGAIN after _auto_harden_containers() already ran,
