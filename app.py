@@ -23353,6 +23353,10 @@ PORT_EXPOSURE_POLICY = [
     {'module': 'mediamtx',   'label': 'MediaMTX HLS',       'port': 8888, 'tier': 3, 'why': 'Reached via Caddy 443'},
     {'module': 'mediamtx',   'label': 'MediaMTX web-editor','port': 5080, 'tier': 3, 'why': 'Reached via Caddy 443'},
     {'module': 'remote_assist', 'label': 'CoTURN STUN/TURN', 'port': 3479, 'tier': 1, 'why': 'WebRTC NAT traversal — peers connect directly (public by design)'},
+    # ops #1474: ATLAS's device channel (Caddy, mutual TLS). The Firewall page listed it under
+    # "not in the standard catalog — review" on every box with ATLAS, and turned the dashboard
+    # badge yellow. All ATLAS deployments (plain + agencies) share this one port.
+    {'module': 'atlas',      'label': 'ATLAS MDM device channel', 'port': ATLAS_DEVICE_PORT, 'tier': 1, 'why': 'Enrolled tablets (mutual TLS) — public by design'},
     {'module': 'guarddog',   'label': 'Guard Dog health agent', 'port': 8080, 'tier': 5, 'why': 'Reachable from console only (two-server)'},
     # v10.1.27 — host ports the stack CLAIMS at deploy time but that the exposure
     # auditor deliberately never rated. preflight_only=True keeps them out of
@@ -23595,6 +23599,15 @@ def _exposure_report(force=False):
     # enabled host firewall to stop them.
     known = set(_KNOWN_PUBLIC_PORTS) | {console_port, 22, coturn_port,
                                         _caddy_https_port(settings), _caddy_http_port(settings)}
+    # ops #1474: a tier-1 row (public by design) of a module that IS installed is expected,
+    # so its port is never "undeclared". Follows the module: with ATLAS removed, an open 8449
+    # is flagged again. Every tier-1 port that exists today is already in the set above, so
+    # this adds only ATLAS's.
+    for ent in PORT_EXPOSURE_POLICY:
+        if ent.get('preflight_only') or ent.get('tier') != 1:
+            continue
+        if ent['module'] is not None and ent['module'] in installed:
+            known.add(_policy_port(ent, settings, console_port))
     fw_enabled = bool(fwstatus.get('enabled'))
     blocked = 0
     undeclared = []
@@ -23689,6 +23702,8 @@ _PREFLIGHT_OWN = {
     'cloudtak':      ((), ('cloudtak',), ()),
     'mediamtx':      ((), ('mediamtx',), ('mediamtx',)),
     'remote_assist': (('turnserver',), ('coturn', 'remote-assist'), ('coturn',)),
+    # ops #1474: ATLAS's device port 8449 is a listener of the host Caddy.
+    'atlas':         (('caddy',), ('caddy',), ('caddy',)),
     'guarddog':      (('python3',), ('guarddog',), ('takwerx-health-agent',)),
 }
 
