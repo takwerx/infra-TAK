@@ -139,8 +139,8 @@ body{display:flex;flex-direction:row;min-height:100vh}
    both accounts exist in Authentik. It reads live state from /api/authentik/admin-accounts and
    saves through the same route as the Authentik page (/api/authentik/admin-email). It stores
    nothing and gates nothing: deploys and updates never wait for it. #}
-<div class="card" id="recovery-email-step" style="display:none;border-color:rgba(245,158,11,.4);background:rgba(245,158,11,.06);margin-bottom:24px">
-<div class="card-title">&#9993; Set a recovery email for akadmin and webadmin</div>
+<div id="recovery-email-step" style="display:none;border:1px solid rgba(245,158,11,.4);background:rgba(245,158,11,.06);border-radius:12px;padding:16px 20px;margin-bottom:24px">
+<div style="font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:600;color:var(--text-primary);margin-bottom:8px">&#9993; Set a recovery email for akadmin and webadmin</div>
 <p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:14px">infra-TAK made up the email on each admin account, and nobody receives mail there. If you forget a password, &quot;Forgot password?&quot; cannot reach you. Enter an address you read, and type it a second time. A green check shows when the two match.</p>
 <div id="re-rows"></div>
 <div id="re-smtp-note" style="display:none;margin-top:8px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);line-height:1.5">Authentik cannot send email yet. Set up <a href="/emailrelay" style="color:var(--cyan)">Email Relay</a> too, or the reset email is not sent.</div>
