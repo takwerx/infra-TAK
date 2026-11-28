@@ -56719,6 +56719,7 @@ def _cloudtak_api_cert_problem(host):
     name). DNS, routing or hairpin trouble is not a certificate problem: it returns ''."""
     try:
         ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2   # CodeQL: never TLS 1.0 or 1.1
         with socket.create_connection((host, 443), timeout=6) as raw:
             with ctx.wrap_socket(raw, server_hostname=host):
                 return ''
@@ -56750,7 +56751,7 @@ def _cloudtak_api_broker(req):
         m._check_cloudtak_api(req)
         r = m._do_cloudtak_api(req)
     except Exception as e:
-        return False, f'{type(e).__name__}: {str(e)[:150]}'
+        return False, f'broker call failed ({type(e).__name__})'     # never the exception text: it can echo a field
     return bool(r.get('ok')), ('' if r.get('ok') else str(r.get('error') or 'write failed')[:200])
 
 

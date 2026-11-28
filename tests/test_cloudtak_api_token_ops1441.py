@@ -766,3 +766,46 @@ def test_every_hook_call_in_an_existing_flow_is_inside_a_try():
     for needle in ("_cloudtak_api_remove('takportal uninstall')", "_cloudtak_api_remove('cloudtak uninstall')"):
         i = next(j for j, l in enumerate(lines) if needle in l)
         assert before(i) == 'try:', needle
+
+
+# ── CodeQL on the first PR run (ops #1441): two real findings in the console side ──────────
+
+def test_the_certificate_check_never_allows_tls_1_0_or_1_1():
+    """CodeQL: ssl.create_default_context() alone allows TLS 1.0 and 1.1 on an older Python."""
+    src = next(ast.get_source_segment(APP, n) for n in TREE.body
+               if isinstance(n, ast.FunctionDef) and n.name == '_cloudtak_api_cert_problem')
+    made = []
+
+    class Ctx:
+        minimum_version = None
+
+    def create_default_context():
+        made.append(Ctx())
+        return made[-1]
+
+    def refuse(*a, **k):
+        raise OSError('no network in this test')
+
+    fake_ssl = types.SimpleNamespace(create_default_context=create_default_context,
+                                     SSLCertVerificationError=type('SSLCertVerificationError', (Exception,), {}),
+                                     TLSVersion=types.SimpleNamespace(TLSv1_2='TLS 1.2'))
+    ns = {'ssl': fake_ssl, 'socket': types.SimpleNamespace(create_connection=refuse)}
+    exec(src, ns)
+    assert ns['_cloudtak_api_cert_problem']('map.example.org') == ''
+    assert len(made) == 1 and made[0].minimum_version == 'TLS 1.2'
+
+
+def test_a_root_console_never_returns_the_text_of_a_broker_exception(box):
+    """CodeQL: an exception text can reach the page. It can also echo a field of the request."""
+    b = box()
+    ns = b.ns()
+
+    def boom(req):
+        raise ValueError('bad field ' + MARK)
+
+    ns['_broker_should_route'] = lambda: False
+    ns['os'] = types.SimpleNamespace(getuid=lambda: 0, path=os.path)
+    ns['_broker_module'] = lambda: types.SimpleNamespace(_check_cloudtak_api=boom, _do_cloudtak_api=boom)
+    ok, err = ns['_cloudtak_api_broker']({'op': 'cloudtak_api', 'action': 'write', 'url': 'https://map.example.org',
+                                          'token': TOKEN, 'version': '14.4.1'})
+    assert not ok and MARK not in err and TOKEN not in err and 'ValueError' in err
