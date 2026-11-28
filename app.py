@@ -56133,8 +56133,8 @@ def _cloudtak_api_plan(settings):
     """(ctx, reason, final). ctx is None when no token should exist. final=True: waiting will
     not change it (the file is taken away); final=False: CloudTAK is not answering right now
     (an existing file stays)."""
-    ok, grant = _takportal_sudoers('status')
-    if not (ok and isinstance(grant, dict) and grant.get('present') and (grant.get('helper') or {}).get('granted')):
+    # Cheap local checks first: a box without TAK Portal or CloudTAK makes no broker call every 10 minutes.
+    if not os.path.isdir(_takportal_dir()):
         return None, 'TAK Portal is not installed with the CloudTAK helper.', True
     cfg = _get_cloudtak_deployment_config(settings)
     if (cfg.get('target_mode') or 'local').strip().lower() == 'remote':
@@ -56142,6 +56142,9 @@ def _cloudtak_api_plan(settings):
     secret = _cloudtak_signing_secret()
     if not secret:
         return None, 'CloudTAK is not installed on this box, or its signing secret is not readable.', True
+    ok, grant = _takportal_sudoers('status')
+    if not (ok and isinstance(grant, dict) and grant.get('present') and (grant.get('helper') or {}).get('granted')):
+        return None, 'TAK Portal is not installed with the CloudTAK helper.', True
     m = re.match(r'(\d+)\.(\d+)\.(\d+)', _cloudtak_running_version(os.path.expanduser('~/CloudTAK')) or '')
     if not m:
         return None, 'The CloudTAK version could not be read yet.', False

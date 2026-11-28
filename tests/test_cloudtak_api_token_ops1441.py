@@ -349,6 +349,8 @@ class Box:
         self.broker_reqs = []
         self.saves = []
         self.operator_token = 'etl.OPERATORS.OWN'
+        self.sudoers_calls = 0
+        self.portal_dir = str(broker.file.parent.parent.parent)       # a directory that exists
         self.rows[0] = {'username': 'alice', 'token': self.operator_token, 'name': 'my own'}
 
     # -- fakes ---------------------------------------------------------------------------
@@ -415,8 +417,8 @@ class Box:
             'save_settings': self._save,
             'audit': lambda ev, detail='', force=False: self.audits.append((ev, detail)),
             'print': lambda *a, **k: self.printed.append(' '.join(str(x) for x in a)),
-            '_takportal_sudoers': lambda action: (True, {
-                'present': self.grant, 'helper': {'granted': self.grant}, 'supported': True}),
+            '_takportal_sudoers': self._sudoers,
+            '_takportal_dir': lambda: self.portal_dir,
             '_get_cloudtak_deployment_config': lambda s: {'target_mode': 'remote' if self.remote else 'local'},
             '_cloudtak_signing_secret': lambda: self.secret,
             '_cloudtak_running_version': lambda d: self.version,
@@ -436,6 +438,10 @@ class Box:
                 exec(ast.get_source_segment(APP, n), ns)
         ns['_cloudtak_api_cert_problem'] = lambda host: self.cert_problem
         return ns
+
+    def _sudoers(self, action):
+        self.sudoers_calls += 1
+        return True, {'present': self.grant, 'helper': {'granted': self.grant}, 'supported': True}
 
     def _save(self, s):
         self.saves.append(json.dumps(s))
@@ -601,6 +607,16 @@ def test_a_box_that_loses_its_grant_or_cloudtak_loses_the_file_and_the_token(box
     assert b.file_json() is None and not b.ours() and 'cloudtak_api_state' not in b.settings
 
 
+def test_a_box_without_tak_portal_or_cloudtak_makes_no_broker_call_at_all(box):
+    b = box()
+    b.portal_dir = '/nonexistent/TAK-Portal'
+    r = b.ns()['_cloudtak_api_ensure']('periodic')
+    assert r['status'] == 'skipped' and b.sudoers_calls == 0 and b.broker_reqs == []
+    b = box(secret='')
+    b.ns()['_cloudtak_api_ensure']('periodic')
+    assert b.sudoers_calls == 0 and b.broker_reqs == [] and b.calls == []
+
+
 def test_a_box_that_never_made_a_token_makes_no_broker_call_when_skipping(box):
     b = box(grant=False)
     b.ns()['_cloudtak_api_ensure']('start')
@@ -736,11 +752,17 @@ def test_every_hook_call_in_an_existing_flow_is_inside_a_try():
     """A new name used inside an old flow broke older tests that run those flows with a small
     namespace (NameError, the 10.4.x lesson). Each call site is wrapped so a missing name can never
     stop TAK Portal setup, a CloudTAK deploy or a CloudTAK update."""
-    lines = APP.splitlines()
+    lines = [l for l in APP.splitlines()]
+
+    def before(i):
+        j = i - 1
+        while lines[j].lstrip().startswith('#'):
+            j -= 1
+        return lines[j].strip()
     sites = [i for i, l in enumerate(lines) if '_cloudtak_api_kick_safe(' in l and not l.lstrip().startswith('def ')]
     assert len(sites) == 3
     for i in sites:
-        assert lines[i - 1].strip() == 'try:', lines[i]
+        assert before(i) == 'try:', lines[i]
     for needle in ("_cloudtak_api_remove('takportal uninstall')", "_cloudtak_api_remove('cloudtak uninstall')"):
         i = next(j for j, l in enumerate(lines) if needle in l)
-        assert lines[i - 1].strip() == 'try:', needle
+        assert before(i) == 'try:', needle
