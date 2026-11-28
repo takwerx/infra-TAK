@@ -293,11 +293,19 @@ def _deploy_params():
             'sources': ['ssh_auth'], 'ca_sha256': 'AA:BB'}
 
 
+def _own_time(monkeypatch, clock=None):
+    """Give the module its own `time` (no sleeping, a clock we choose). Never patch the shared time module:
+    another test's thread would write its sleeps into ours (ops #1446, .github/ci/shared_sleep_check.py)."""
+    import time as _t
+    import types as _types
+    monkeypatch.setattr(W, 'time', _types.SimpleNamespace(sleep=lambda s: None, time=clock or _t.time))
+
+
 def _wire(monkeypatch, tmp_path, broker, **kw):
     ctx, store = _ctx(tmp_path, _wazuh_agent_op=broker, **kw)
     monkeypatch.setattr(W, 'download', lambda c, n, plog, opener=None: '/cfg/wazuh/' + n)
     monkeypatch.setattr(W, 'installed_info', lambda c: (True, '4.14.11-1'))
-    monkeypatch.setattr(W.time, 'sleep', lambda s: None)
+    _own_time(monkeypatch)
     W.job_state(W.KEY)['log'].clear()
     return ctx, store
 
@@ -343,9 +351,8 @@ def test_wait_connected_needs_enrolled_and_a_connection_newer_than_the_last_loss
     assert W._connected(log) is False and W._connected('Lost connection\nConnected to the server (x)') is True
     assert W._connected('') is False
     ctx, _s = _ctx(tmp_path, _wazuh_agent_op=FakeBroker(enrolled_log=log))
-    monkeypatch.setattr(W.time, 'sleep', lambda s: None)
     ticks = iter([0, 0, 1000])
-    monkeypatch.setattr(W.time, 'time', lambda: next(ticks))
+    _own_time(monkeypatch, lambda: next(ticks))
     ok, why = W._wait_connected(ctx, lambda m: None, seconds=10)
     assert ok is False and why
 
