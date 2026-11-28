@@ -7450,6 +7450,8 @@ def _wazuh_uninstall(family):
     # infra-TAK installed (the mark file is written at install, inside /var/ossec). An operator's
     # own hand-installed agent has no mark and is left byte-identical. A mark with no package
     # is a half-finished uninstall of ours: it may be cleaned up again.
+    if not os.path.lexists(WAZUH_HOME) and not _wazuh_pkg_installed(family):
+        return {'ok': True, 'nothing': True}        # already gone: a second press of Uninstall is not an error
     if not (_wazuh_root_dir(WAZUH_HOME) and os.path.isfile(WAZUH_MARK) and not os.path.islink(WAZUH_MARK)):
         return {'ok': False, 'error': 'uninstall refused: this is not an agent infra-TAK installed, '
                                       'so infra-TAK leaves it alone'}

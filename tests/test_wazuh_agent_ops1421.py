@@ -543,6 +543,13 @@ def test_uninstall_refuses_an_agent_infra_tak_did_not_install_and_leaves_it_byte
     assert tree.calls == []                      # not even systemctl stop
 
 
+def test_uninstall_when_nothing_is_installed_is_ok_and_runs_nothing(tree):
+    """A second press of Uninstall, or one after a hand removal, is not an error and touches nothing."""
+    shutil.rmtree(tree.home)
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'uninstall'})
+    assert r['ok'] is True and not [c for c in tree.calls if c[0] in ('apt-get', 'dnf', 'systemctl')]
+
+
 def test_uninstall_refuses_a_mark_that_is_a_link(tree):
     victim = tree.tmp / 'elsewhere'
     victim.write_text('x')
