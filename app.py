@@ -87340,6 +87340,75 @@ def _ensure_authentik_pgbouncer_pool_size(plog, target=None, target_reserve=None
     return True
 
 
+# ops #1103 (Lynis KRNL-5820): core dumps off for logins and setuid programs.
+# Two small files, both on the broker's allowlist (/etc/security/, /etc/sysctl.d/):
+#   limits.d  `* hard core 0`        every PAM session (ssh, sudo, su, cron) gets a core limit of 0
+#   sysctl.d  `fs.suid_dumpable = 0` a setuid program never dumps
+# Deliberately NOT here: `kernel.core_pattern`. The broker refuses it (a `|cmd` value runs a
+# command as root on every crash) and `sysctl --system`. Containers keep Docker's own core
+# limit; closing that needs `default-ulimits` in daemon.json, which needs a Docker restart.
+CORE_DUMPS_LIMITS_PATH = '/etc/security/limits.d/99-infra-tak-nocore.conf'
+CORE_DUMPS_SYSCTL_PATH = '/etc/sysctl.d/99-infra-tak-nocore.conf'
+CORE_DUMPS_LIMITS_TEXT = (
+    '# Written by infra-TAK (ops #1103, Lynis KRNL-5820). Core dumps off for logins.\n'
+    '# Delete this file to allow core dumps; infra-TAK writes it again at the next console start.\n'
+    '* hard core 0\n')
+CORE_DUMPS_SYSCTL_TEXT = (
+    '# Written by infra-TAK (ops #1103, Lynis KRNL-5820). A setuid program never dumps core.\n'
+    '# Delete this file to allow it; infra-TAK writes it again at the next console start.\n'
+    'fs.suid_dumpable = 0\n')
+
+
+def _ensure_core_dumps_off(plog=None):
+    """ops #1103: write the two core-dump files and set fs.suid_dumpable=0 now.
+
+    Idempotent: a file that already holds the target text is not rewritten, and a kernel that
+    already reports 0 is not touched. Fleet-uniform: the target is always written, never a
+    "keep what an operator typed" max(). Best effort: never raises. Returns the list of what
+    changed (empty when the box was already right)."""
+    log = plog or (lambda m: print(m, flush=True))
+    changed = []
+    if not _sys.platform.startswith('linux'):
+        return changed
+    try:
+        for path, text, label in ((CORE_DUMPS_LIMITS_PATH, CORE_DUMPS_LIMITS_TEXT, 'limits'),
+                                  (CORE_DUMPS_SYSCTL_PATH, CORE_DUMPS_SYSCTL_TEXT, 'sysctl')):
+            parent = os.path.dirname(path)
+            # /etc/security (or /etc/sysctl.d) missing means that part of the OS is not there:
+            # do not invent it. Only limits.d itself may be created, and only under /etc/security.
+            if not os.path.isdir(parent) and not os.path.isdir(os.path.dirname(parent)):
+                continue
+            try:
+                if _read_priv(path) == text:
+                    continue
+            except Exception:
+                pass
+            if not os.path.isdir(parent):
+                _makedirs_priv(parent, exist_ok=True)
+            _write_priv(path, text, perm=0o644)
+            changed.append(label)
+        proc = '/proc/sys/fs/suid_dumpable'
+        try:
+            with open(proc) as f:
+                cur = (f.read() or '').strip()
+        except Exception:
+            cur = None
+        if cur is not None and cur != '0':
+            r = subprocess.run(_sudo_wrap(['sysctl', '-w', 'fs.suid_dumpable=0']),
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode != 0:
+                log(f"Startup migration: core dumps: sysctl -w fs.suid_dumpable=0 failed "
+                    f"(rc={r.returncode}): {((r.stderr or '') + (r.stdout or ''))[:160]}")
+            else:
+                changed.append('suid_dumpable')
+        if changed:
+            log('Startup migration: ✓ core dumps off for logins and setuid programs (%s) (ops #1103)'
+                % ', '.join(changed))
+    except Exception as e:
+        log(f'Startup migration: core dumps off skipped (non-fatal): {str(e)[:160]}')
+    return changed
+
+
 def _ensure_vm_overcommit_memory(plog):
     """v0.9.26-alpha hotfix #4: Persist `vm.overcommit_memory = 1` on the host.
 
@@ -132129,6 +132198,10 @@ def _startup_migrations():
         except Exception as _sh_err:
             print(f"Startup migration: security headers converge error (non-fatal): {_sh_err}",
                   flush=True)
+        try:
+            _ensure_core_dumps_off()   # ops #1103 (Lynis KRNL-5820)
+        except Exception as _cd_err:
+            print(f"Startup migration: core dumps off error (non-fatal): {_cd_err}", flush=True)
         try:
             _ensure_docker_live_restore()   # ops #1103 (docker-bench 2.15): a reload, no restart
         except Exception as _lr_err:
