@@ -5514,10 +5514,32 @@ async function seedGhostSweep(idx) {
   }
 }
 
-async function deleteConfig(idx) {
-  var name = _savedConfigs[idx].configName || 'this config';
+// ops #1475: one Delete at a time. The guard below compares the saved-config counts before and after the
+// tab is removed, so a second Delete finishing in between would look like a wiped context.
+var _deleteConfigQueue = Promise.resolve();
+function deleteConfig(idx) {
+  var cfg = _savedConfigs[idx];
+  if (!cfg) return Promise.resolve();
+  var run = _deleteConfigQueue.then(function() { return _deleteConfigNow(cfg); });
+  _deleteConfigQueue = run.catch(function() {});
+  return run;
+}
+
+async function _deleteConfigNow(cfg) {
+  var name = cfg.configName || 'this config';
   if (!confirm('Delete "' + name + '"?')) return;
-  removeEngineTab(name);
+  // ops #1475: take the engine tab out FIRST and wait for it. Removing a tab makes Node-RED deploy, and
+  // configs live only in its volatile context (SACRED, CLAUDE.md), so: remember the counts, remove the
+  // tab, and if the deploy shrank them restore as the create path does. save-all below is then always the
+  // last write, so it and its latest.json backup describe the list the operator sees.
+  if (cfg.configName) {
+    var _expected = await _liveConfigCounts();
+    var removedTabs = await removeEngineTab(cfg.configName);
+    if (removedTabs > 0 && !(await _restoreContextIfWiped(_expected, 'saveStatus'))) return;
+  }
+  // The list may have changed while we waited (an earlier Delete): find the config again.
+  var idx = _savedConfigs.indexOf(cfg);
+  if (idx < 0) return;
   _savedConfigs.splice(idx, 1);
   if (_activeConfigIdx === idx) _activeConfigIdx = -1;
   else if (_activeConfigIdx > idx) _activeConfigIdx--;
@@ -6092,17 +6114,46 @@ async function ensureEngineTab(configName, templateStr, statusId) {
   }
 }
 
-async function removeEngineTab(configName) {
-  if (!configName || !configName.trim()) return;
-  var feedId = feedIdFromName(configName);
-  var tabId = 'flow_eng_' + feedId;
+// ops #1475: is this node a tab OUR build made for this feed? Same label as the feed, and either the
+// template stamp (v10.1.77 and later) or the first words of the engine template's own `info`
+// ("DataSync engine for X", "FAA TFR engine for X", "KML Network Link engine for X": older tabs have no
+// stamp). A tab an operator made by hand with the same name has neither, and is never removed.
+function _isOurEngineTab(n, label) {
+  if (!n || n.type !== 'tab' || n.label !== label) return false;
+  var info = String(n.info || '');
+  return TPL_STAMP_RE.test(info) || / engine for /.test(info);
+}
 
+// Remove the engine tab of a deleted feed. Node-RED gives a tab made with POST /flow its OWN random
+// id (for example 5598f74435b1b8f6), whatever id we asked for, so the old DELETE of
+// /flow/flow_eng_<feed> never matched and the tab stayed behind. Find it by label, the way
+// _tabIsCurrent() does. Returns how many tabs it removed; never throws, so a Node-RED hiccup cannot
+// block the config delete that called it.
+async function removeEngineTab(configName) {
+  if (!configName || !configName.trim()) return 0;
+  var ids = [];
   try {
-    var res = await fetch('/flow/' + tabId, { method: 'DELETE' });
-    if (res.ok) {
-      console.log('Engine tab removed: ' + configName);
+    var allFlows = await fetch('/flows').then(function(r) { return r.json(); });
+    allFlows.forEach(function(n) { if (_isOurEngineTab(n, configName)) ids.push(n.id); });
+  } catch(e) {
+    console.warn('Engine tab lookup failed for "' + configName + '": ' + e.message);
+    return 0;
+  }
+  var removed = 0;
+  for (var i = 0; i < ids.length; i++) {
+    try {
+      var res = await fetch('/flow/' + encodeURIComponent(ids[i]), { method: 'DELETE' });
+      if (res.ok) {
+        removed++;
+        console.log('Engine tab removed: ' + configName);
+      } else {
+        console.warn('Engine tab removal returned ' + res.status + ' for "' + configName + '"');
+      }
+    } catch(e) {
+      console.warn('Engine tab removal failed for "' + configName + '": ' + e.message);
     }
-  } catch(e) {}
+  }
+  return removed;
 }
 
 
