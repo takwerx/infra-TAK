@@ -163,7 +163,8 @@ def test_failure_to_remove_answers_json_not_a_500(tmp_path, monkeypatch):
     monkeypatch.setattr(shutil, 'rmtree', boom)
     res = delete('locked set')
     assert res['success'] is False
-    assert 'Permission denied' in res['error']
+    assert res['error'].startswith('Could not delete')
+    assert 'Permission' not in res['error'] and str(tmp_path) not in res['error']
     assert d.exists()
 
 
