@@ -307,18 +307,25 @@ function gjConvert(input) {
 
   var stats = { badCoords: 0 };
 
+  // Property text comes from somebody else's server: every pattern here is bounded or linear, so a
+  // hostile string (a million "<a", or a long run of " | ") cannot stall the Node-RED event loop.
+  function trimBars(t) {
+    var a = 0, b = t.length;
+    while (a < b && (t.charAt(a) === '|' || t.charAt(a) === ' ')) a++;
+    while (b > a && (t.charAt(b - 1) === '|' || t.charAt(b - 1) === ' ')) b--;
+    return t.substring(a, b);
+  }
   function cleanText(s) {
     s = String(s);
-    if (!/<\/?[a-zA-Z][^>]*>|&(?:amp|lt|gt|quot|nbsp|#39);/.test(s)) return s;
-    s = s.replace(/<\s*br\s*\/?\s*>/gi, ' | ').replace(/<\/?[a-zA-Z][^>]*>/g, ' ');
+    if (!/<\/?[a-zA-Z][^>]{0,500}>|&(?:amp|lt|gt|quot|nbsp|#39);/.test(s)) return s;
+    s = s.replace(/<\s{0,20}br\s{0,20}\/?\s{0,20}>/gi, ' | ').replace(/<\/?[a-zA-Z][^>]{0,500}>/g, ' ');
     s = s.replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
-    s = s.replace(/\s+/g, ' ').replace(/^(\s*\|\s*)+|(\s*\|\s*)+$/g, '').trim();
-    return s;
+    return trimBars(s.replace(/\s+/g, ' ').trim());
   }
   // "KEY: value <br />KEY2: value2" description blobs (NSW RFS) -> one attribute per line.
   function expandPairs(raw, out) {
-    if (!/<\s*br\s*\/?\s*>/i.test(raw)) return;
-    var lines = raw.split(/<\s*br\s*\/?\s*>/i), pairs = [], i;
+    if (!/<\s{0,20}br\s{0,20}\/?\s{0,20}>/i.test(raw)) return;
+    var lines = raw.split(/<\s{0,20}br\s{0,20}\/?\s{0,20}>/i), pairs = [], i;
     for (i = 0; i < lines.length; i++) {
       var ln = cleanText(lines[i]);
       if (!ln) continue;

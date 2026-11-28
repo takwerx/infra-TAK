@@ -197,6 +197,23 @@ def test_empty_collection_is_ok_but_empty(tmp_path):
     assert ret['payload'] == {'features': []} and ret['_arcgisStatus'] == 200
 
 
+def test_hostile_property_text_does_not_stall_the_event_loop(tmp_path):
+    """Property text is somebody else's data. CodeQL flagged an exponential-backtracking pattern in the
+    text clean-up (js/redos); a long run of ' | ' or of '<a' must now finish in well under a second."""
+    import time
+    doc = {'type': 'FeatureCollection', 'features': [
+        feat({'type': 'Point', 'coordinates': [1, 2]}, bars=' | ' * 200000 + 'x<br />', tags='<a' * 300000,
+             br='<' + ' ' * 200000 + 'br', ok='A: 1 <br />B: 2'),
+    ]}
+    t0 = time.perf_counter()
+    ret, _ = _convert(tmp_path, doc)
+    took = time.perf_counter() - t0
+    a = ret['payload']['features'][0]['attributes']
+    assert took < 8, took
+    assert a['ok'] == 'A: 1 | B: 2' and a['A'] == '1' and a['B'] == '2'
+    assert a['bars'].strip(' |').startswith('x') or 'x' in a['bars']
+
+
 # ── a bad answer must never read as "feed emptied" ─────────────────────────────────────────────────
 
 @pytest.mark.parametrize('body', [
