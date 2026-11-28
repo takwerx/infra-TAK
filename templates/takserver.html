@@ -133,112 +133,6 @@ body{display:flex;flex-direction:row;min-height:100vh}
 <div id="ca-rotation-banner" style="display:none;background:rgba(234,179,8,0.08);border:1px solid rgba(234,179,8,0.35);border-radius:12px;padding:12px 20px;margin:-12px 0 24px;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.6;color:var(--text-secondary)"></div>
 <div id="tak-signer-row" style="display:none;background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:12px 20px;margin:-12px 0 24px;font-family:'JetBrains Mono',monospace;font-size:13px;line-height:1.5"></div>
 {% endif %}
-
-{% if tak.installed %}
-<div class="section-title" style="margin-top:20px">Controls</div>
-<div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:16px 20px;margin-bottom:24px">
-<div class="controls" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">{% if tak.running %}<button class="control-btn" onclick="takControl('restart')">↻ Restart</button>{% if two_server_mode %}<button class="control-btn" onclick="takControl('restart','database')" title="Restart PostgreSQL on Server One ({{ s1_host }})">↻ Restart DB ({{ s1_host }})</button><button class="control-btn" onclick="takControl('restart','both')" title="Restart both TAK Server and remote PostgreSQL">↻ Restart Both</button><button class="control-btn" onclick="syncTakDbPassword()" title="Patch CoreConfig with DB password and restart (use field below or saved password)">🔑 Sync DB password</button>{% endif %}<button class="control-btn" onclick="takUpdateConfig()" id="tak-update-config-btn" title="Patch CoreConfig.xml with current LDAP/DB settings and restart TAK Server">🔧 Patch CoreConfig</button><button class="control-btn btn-stop" onclick="takControl('stop')">■ Stop</button><button class="control-btn btn-stop" onclick="document.getElementById('tak-uninstall-modal').classList.add('open')">🗑 Remove</button>{% else %}<button class="control-btn btn-start" onclick="takControl('start')">▶ Start</button>{% if two_server_mode %}<button class="control-btn btn-start" onclick="takControl('start','database')" title="Start PostgreSQL on Server One ({{ s1_host }})">▶ Start DB ({{ s1_host }})</button><button class="control-btn btn-start" onclick="takControl('start','both')" title="Start both TAK Server and remote PostgreSQL">▶ Start Both</button><button class="control-btn" onclick="syncTakDbPassword()" title="Patch CoreConfig with DB password and restart (use field below or saved password)">🔑 Sync DB password</button>{% endif %}<button class="control-btn" onclick="takUpdateConfig()" id="tak-update-config-btn">🔄 Update config</button><button class="control-btn btn-stop" onclick="document.getElementById('tak-uninstall-modal').classList.add('open')">🗑 Remove</button>{% endif %}</div>
-{% if two_server_mode %}
-<div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);display:flex;align-items:center;flex-wrap:wrap;gap:8px">
-<label for="sync-db-password-input" style="font-size:12px;color:var(--text-secondary)">DB password (from Server One):</label>
-<input type="password" id="sync-db-password-input" placeholder="Paste or leave blank to use saved" autocomplete="off" style="width:200px;padding:6px 10px;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:'JetBrains Mono',monospace;font-size:12px" />
-<span style="font-size:11px;color:var(--text-dim)">Paste from Server One if 8443/8446 fail; leave blank to use saved.</span>
-</div>
-{% endif %}
-<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:11px;color:var(--text-dim)">Unattended-upgrades (each host) are controlled on the <a href="/" style="color:var(--cyan);text-decoration:none">main dashboard</a>.</div>
-<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
-<div style="font-size:12px;color:var(--text-secondary);margin-bottom:6px">JVM heap</div>
-<p style="font-size:11px;color:var(--text-dim);margin-bottom:10px;line-height:1.5">If CloudTAK or 8446 return HTTP 500 with <code style="font-size:10px">OutOfMemoryError: Java heap space</code>, TAK Server's JVM heap may be too small. <span id="heap-why" style="display:none">TAK Server runs 5 Java processes (API, Messaging, Config, Plugin Manager, Retention), each with its own heap limit. This button distributes your chosen total across all 5 processes proportionally (same ratios as the TAK Server defaults) via /etc/default/takserver, then restarts TAK Server.</span><button type="button" onclick="var e=document.getElementById('heap-why');e.style.display=e.style.display?'none':'block'" style="background:none;border:none;color:var(--cyan);cursor:pointer;font-size:11px;padding:0;margin-left:4px">Why?</button></p>
-<div style="margin-bottom:10px;font-family:'JetBrains Mono',monospace;font-size:12px">Current: <span id="heap-current-display" style="color:var(--green)">{% if current_heap_gb %}{{ current_heap_gb }} GB <span style="color:var(--text-dim);font-weight:400">(total across 5 processes)</span>{% else %}<span style="color:var(--text-dim)">Not set (package default)</span>{% endif %}</span></div>
-<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
-<button type="button" id="set-heap-btn" onclick="setTakHeap()" class="control-btn">Set recommended ({{ recommended_heap_gb }} GB)</button>
-<label style="font-size:11px;color:var(--text-dim);margin-left:8px">or set to:</label>
-<input type="number" id="heap-custom-gb" min="2" max="32" value="{{ current_heap_gb or recommended_heap_gb }}" style="width:52px;padding:6px 8px;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:12px" />
-<span style="font-size:11px;color:var(--text-dim)">GB</span>
-<button type="button" id="set-heap-apply-btn" onclick="setTakHeapCustom()" class="control-btn">Apply</button>
-</div>
-<span id="set-heap-msg" style="font-size:12px;color:var(--text-dim);display:block;margin-top:4px"></span>
-</div>
-</div>
-{% endif %}
-
-{% if deploying or deploy_done or deploy_error %}
-<div class="section-title">Deployment Log</div>
-<div id="deploy-log" style="background:#0c0f1a;border:1px solid var(--border);border-radius:12px;padding:20px;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-secondary);max-height:500px;overflow-y:auto;line-height:1.7;white-space:pre-wrap">Reconnecting to deployment log...</div>
-<div id="deploy-log-area" style="display:block"></div>
-{% if deploy_error %}
-<div style="margin-top:16px;padding:16px 20px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.3);border-radius:10px">
-<div style="font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--red);font-weight:600;margin-bottom:8px">✗ Deployment failed</div>
-<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:12px">The install left a broken package state on disk. Click <strong>Clean up &amp; retry</strong> to purge it — any corrupted uploads will be deleted automatically. Then re-upload a fresh copy from <a href="https://tak.gov/products/tak-server" target="_blank" style="color:var(--cyan)">tak.gov</a> and deploy again.</p>
-<button type="button" id="tak-purge-btn" onclick="takPurgeFailed()" style="padding:10px 22px;background:linear-gradient(135deg,#7f1d1d,#b91c1c);color:#fff;border:none;border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:600;cursor:pointer">🧹 Clean up &amp; retry</button>
-<span id="tak-purge-msg" style="margin-left:12px;font-size:13px;color:var(--text-dim)"></span>
-</div>
-<script>
-function takPurgeFailed(){
-  var btn=document.getElementById('tak-purge-btn');
-  var msg=document.getElementById('tak-purge-msg');
-  var pw=prompt('Enter infra-TAK admin password to confirm — this deletes /opt/tak:');
-  if(!pw){return}
-  if(btn){btn.disabled=true;btn.textContent='Cleaning up…';}
-  fetch('/api/takserver/purge-failed-install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw})})
-    .then(function(r){return r.json();})
-    .then(function(d){
-      if(d.success){
-        if(msg) msg.textContent='Done — page reloading…';
-        setTimeout(function(){window.location.reload();},1200);
-      } else {
-        if(btn){btn.disabled=false;btn.textContent='🧹 Clean up & retry';}
-        if(msg) msg.textContent=d.error||'Cleanup failed.';
-      }
-    })
-    .catch(function(){
-      if(btn){btn.disabled=false;btn.textContent='🧹 Clean up & retry';}
-      if(msg) msg.textContent='Request failed.';
-    });
-}
-</script>
-{% elif deploy_done %}
-<div id="cert-download-area" style="margin-top:20px"><div class="section-title">Download Certificates</div><div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px"><div class="cert-downloads"><a href="/api/download/admin-cert" class="cert-btn cert-btn-secondary">⬇ admin.p12</a><a href="/api/download/user-cert" class="cert-btn cert-btn-secondary">⬇ user.p12</a><a href="/api/download/truststore" class="cert-btn cert-btn-secondary">⬇ truststore.p12</a></div><div style="font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-dim);margin-top:12px">Certificate password: <span id="deploy-cert-password-inline" style="color:var(--cyan)">{{ settings.get('tak_cert_password','atakatak') }}</span></div></div></div>
-{% endif %}
-{% elif tak.installed %}
-{% if show_connect_ldap %}
-<div class="card" style="border-color:rgba(59,130,246,.35);background:rgba(59,130,246,.06);margin-bottom:24px">
-<div class="card-title">🔗 Connect TAK Server to LDAP</div>
-<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:16px">Authentik is deployed. Connect TAK Server to the same LDAP so users can sign in with their Authentik accounts. This patches CoreConfig.xml and restarts TAK Server once.</p>
-<button type="button" id="connect-ldap-btn" onclick="connectLdap()" style="padding:12px 24px;background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff;border:none;border-radius:10px;font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:600;cursor:pointer">Connect TAK Server to LDAP</button>
-<div id="connect-ldap-msg" style="margin-top:12px;font-size:13px;color:var(--text-secondary)"></div>
-</div>
-{% elif ldap_connected and modules.get('authentik', {}).get('installed') %}
-<div class="card" style="border-color:rgba(16,185,129,.35);background:rgba(16,185,129,.06);margin-bottom:24px">
-<div style="display:flex;align-items:center;gap:12px">
-<span style="color:var(--green);font-size:18px">✓</span><span style="font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--green);font-weight:600">LDAP Connected to Authentik</span>
-</div>
-<div style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-top:8px">CoreConfig.xml patched · Service account: adm_ldapservice · Base DN: DC=takldap · Port 389</div>
-<div id="ldap-drift-banner" style="display:none;margin-top:8px;padding:10px 14px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.5);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;color:#f87171">⚠ <span id="ldap-drift-msg"></span></div>
-<div style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-top:4px">webadmin superuser in Authentik: <span id="webadmin-superuser-status" style="color:var(--text-dim)">Checking...</span></div>
-<div style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-<button type="button" id="resync-ldap-btn" onclick="resyncLdap()" style="padding:8px 16px;background:rgba(16,185,129,.2);color:var(--green);border:1px solid var(--border);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;cursor:pointer">Resync LDAP to TAK Server</button>
-<button type="button" id="sync-webadmin-btn" onclick="syncWebadmin()" style="padding:8px 16px;background:rgba(59,130,246,.2);color:var(--cyan);border:1px solid var(--border);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;cursor:pointer">Sync webadmin to Authentik</button>
-<button type="button" id="fix-webadmin-admin-btn" onclick="fixWebadminAdmin()" style="padding:8px 16px;background:transparent;color:var(--text-secondary);border:1px solid var(--border);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;cursor:pointer">Fix webadmin admin access</button>
-<span id="sync-webadmin-msg" style="font-size:12px;color:var(--text-dim)"></span><span id="resync-ldap-msg" style="font-size:12px;color:var(--text-dim)"></span>
-</div>
-<pre id="fix-webadmin-admin-log" style="display:none;margin-top:8px;padding:10px 12px;background:var(--bg-deep,rgba(0,0,0,.25));border:1px solid var(--border);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-secondary);white-space:pre-wrap;max-height:220px;overflow:auto"></pre>
-<p style="font-size:11px;color:var(--text-dim);margin-top:6px;margin-bottom:4px"><strong>Resync LDAP</strong> — Re-runs the full flow (fix blueprint if needed, restart Authentik worker, ensure service account &amp; webadmin, sync CoreConfig). Use after pulling console updates or if QR/login fails.</p>
-<p style="font-size:11px;color:var(--text-dim);margin-top:0;margin-bottom:4px"><strong>Fix webadmin admin access</strong> — Use when webadmin logs in on 8446 but lands on WebTAK instead of the admin dashboard. Checks webadmin in Authentik and the LDAP service account, then restarts TAK Server (about 2 minutes; clients reconnect on their own) unless TAK already treats webadmin as admin.</p>
-<p style="font-size:11px;color:var(--text-dim);margin-top:0;margin-bottom:4px"><strong>Sync webadmin</strong> — Pushes the 8446 password from settings into Authentik and recreates the LDAP outpost so the new password is honored immediately (flushes bind cache). Use after changing the webadmin password.</p>
-<div style="margin-top:14px;padding:12px 14px;background:rgba(59,130,246,.06);border:1px solid var(--border);border-radius:8px">
-<div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px"><strong>Change webadmin password</strong> (for 8446 login)</div>
-<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">
-<input type="password" id="set-webadmin-pw" placeholder="New password" style="max-width:180px;padding:8px 12px;background:var(--bg-surface);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:12px">
-<input type="password" id="set-webadmin-pw-confirm" placeholder="Confirm" style="max-width:180px;padding:8px 12px;background:var(--bg-surface);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:12px">
-<button type="button" id="set-webadmin-pw-btn" onclick="setWebadminPassword()" style="padding:8px 16px;background:rgba(59,130,246,.25);color:var(--cyan);border:1px solid var(--border);border-radius:8px;font-size:12px;font-weight:600;cursor:pointer">Save password</button>
-<span id="set-webadmin-pw-msg" style="font-size:12px;color:var(--text-dim)"></span>
-</div>
-<div style="font-size:11px;color:var(--text-dim);margin-top:6px">Saving updates TAK Server flat-file (8446 login). Click <strong>Sync webadmin</strong> to also update Authentik and recreate the LDAP outpost.</div>
-</div>
-<div id="resync-notice" style="display:none;margin-top:8px;padding:10px 14px;background:rgba(234,179,8,0.12);border:1px solid rgba(234,179,8,0.35);border-radius:8px;font-size:12px;color:var(--yellow)">TAK Portal user list may take a short moment to repopulate.</div>
-</div>
-{% endif %}
 {% if modules.get('authentik', {}).get('installed') %}
 {# ops #1473: fresh-install step. akadmin and webadmin are born with made-up emails, so "Forgot
    password?" reaches nobody. This card asks for a real address for each (typed twice) as soon as
@@ -352,6 +246,112 @@ function reRowsHtml(users){
   load();
 })();
 </script>
+{% endif %}
+
+{% if tak.installed %}
+<div class="section-title" style="margin-top:20px">Controls</div>
+<div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:16px 20px;margin-bottom:24px">
+<div class="controls" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">{% if tak.running %}<button class="control-btn" onclick="takControl('restart')">↻ Restart</button>{% if two_server_mode %}<button class="control-btn" onclick="takControl('restart','database')" title="Restart PostgreSQL on Server One ({{ s1_host }})">↻ Restart DB ({{ s1_host }})</button><button class="control-btn" onclick="takControl('restart','both')" title="Restart both TAK Server and remote PostgreSQL">↻ Restart Both</button><button class="control-btn" onclick="syncTakDbPassword()" title="Patch CoreConfig with DB password and restart (use field below or saved password)">🔑 Sync DB password</button>{% endif %}<button class="control-btn" onclick="takUpdateConfig()" id="tak-update-config-btn" title="Patch CoreConfig.xml with current LDAP/DB settings and restart TAK Server">🔧 Patch CoreConfig</button><button class="control-btn btn-stop" onclick="takControl('stop')">■ Stop</button><button class="control-btn btn-stop" onclick="document.getElementById('tak-uninstall-modal').classList.add('open')">🗑 Remove</button>{% else %}<button class="control-btn btn-start" onclick="takControl('start')">▶ Start</button>{% if two_server_mode %}<button class="control-btn btn-start" onclick="takControl('start','database')" title="Start PostgreSQL on Server One ({{ s1_host }})">▶ Start DB ({{ s1_host }})</button><button class="control-btn btn-start" onclick="takControl('start','both')" title="Start both TAK Server and remote PostgreSQL">▶ Start Both</button><button class="control-btn" onclick="syncTakDbPassword()" title="Patch CoreConfig with DB password and restart (use field below or saved password)">🔑 Sync DB password</button>{% endif %}<button class="control-btn" onclick="takUpdateConfig()" id="tak-update-config-btn">🔄 Update config</button><button class="control-btn btn-stop" onclick="document.getElementById('tak-uninstall-modal').classList.add('open')">🗑 Remove</button>{% endif %}</div>
+{% if two_server_mode %}
+<div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);display:flex;align-items:center;flex-wrap:wrap;gap:8px">
+<label for="sync-db-password-input" style="font-size:12px;color:var(--text-secondary)">DB password (from Server One):</label>
+<input type="password" id="sync-db-password-input" placeholder="Paste or leave blank to use saved" autocomplete="off" style="width:200px;padding:6px 10px;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:'JetBrains Mono',monospace;font-size:12px" />
+<span style="font-size:11px;color:var(--text-dim)">Paste from Server One if 8443/8446 fail; leave blank to use saved.</span>
+</div>
+{% endif %}
+<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:11px;color:var(--text-dim)">Unattended-upgrades (each host) are controlled on the <a href="/" style="color:var(--cyan);text-decoration:none">main dashboard</a>.</div>
+<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
+<div style="font-size:12px;color:var(--text-secondary);margin-bottom:6px">JVM heap</div>
+<p style="font-size:11px;color:var(--text-dim);margin-bottom:10px;line-height:1.5">If CloudTAK or 8446 return HTTP 500 with <code style="font-size:10px">OutOfMemoryError: Java heap space</code>, TAK Server's JVM heap may be too small. <span id="heap-why" style="display:none">TAK Server runs 5 Java processes (API, Messaging, Config, Plugin Manager, Retention), each with its own heap limit. This button distributes your chosen total across all 5 processes proportionally (same ratios as the TAK Server defaults) via /etc/default/takserver, then restarts TAK Server.</span><button type="button" onclick="var e=document.getElementById('heap-why');e.style.display=e.style.display?'none':'block'" style="background:none;border:none;color:var(--cyan);cursor:pointer;font-size:11px;padding:0;margin-left:4px">Why?</button></p>
+<div style="margin-bottom:10px;font-family:'JetBrains Mono',monospace;font-size:12px">Current: <span id="heap-current-display" style="color:var(--green)">{% if current_heap_gb %}{{ current_heap_gb }} GB <span style="color:var(--text-dim);font-weight:400">(total across 5 processes)</span>{% else %}<span style="color:var(--text-dim)">Not set (package default)</span>{% endif %}</span></div>
+<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+<button type="button" id="set-heap-btn" onclick="setTakHeap()" class="control-btn">Set recommended ({{ recommended_heap_gb }} GB)</button>
+<label style="font-size:11px;color:var(--text-dim);margin-left:8px">or set to:</label>
+<input type="number" id="heap-custom-gb" min="2" max="32" value="{{ current_heap_gb or recommended_heap_gb }}" style="width:52px;padding:6px 8px;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:12px" />
+<span style="font-size:11px;color:var(--text-dim)">GB</span>
+<button type="button" id="set-heap-apply-btn" onclick="setTakHeapCustom()" class="control-btn">Apply</button>
+</div>
+<span id="set-heap-msg" style="font-size:12px;color:var(--text-dim);display:block;margin-top:4px"></span>
+</div>
+</div>
+{% endif %}
+
+{% if deploying or deploy_done or deploy_error %}
+<div class="section-title">Deployment Log</div>
+<div id="deploy-log" style="background:#0c0f1a;border:1px solid var(--border);border-radius:12px;padding:20px;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-secondary);max-height:500px;overflow-y:auto;line-height:1.7;white-space:pre-wrap">Reconnecting to deployment log...</div>
+<div id="deploy-log-area" style="display:block"></div>
+{% if deploy_error %}
+<div style="margin-top:16px;padding:16px 20px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.3);border-radius:10px">
+<div style="font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--red);font-weight:600;margin-bottom:8px">✗ Deployment failed</div>
+<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:12px">The install left a broken package state on disk. Click <strong>Clean up &amp; retry</strong> to purge it — any corrupted uploads will be deleted automatically. Then re-upload a fresh copy from <a href="https://tak.gov/products/tak-server" target="_blank" style="color:var(--cyan)">tak.gov</a> and deploy again.</p>
+<button type="button" id="tak-purge-btn" onclick="takPurgeFailed()" style="padding:10px 22px;background:linear-gradient(135deg,#7f1d1d,#b91c1c);color:#fff;border:none;border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:600;cursor:pointer">🧹 Clean up &amp; retry</button>
+<span id="tak-purge-msg" style="margin-left:12px;font-size:13px;color:var(--text-dim)"></span>
+</div>
+<script>
+function takPurgeFailed(){
+  var btn=document.getElementById('tak-purge-btn');
+  var msg=document.getElementById('tak-purge-msg');
+  var pw=prompt('Enter infra-TAK admin password to confirm — this deletes /opt/tak:');
+  if(!pw){return}
+  if(btn){btn.disabled=true;btn.textContent='Cleaning up…';}
+  fetch('/api/takserver/purge-failed-install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw})})
+    .then(function(r){return r.json();})
+    .then(function(d){
+      if(d.success){
+        if(msg) msg.textContent='Done — page reloading…';
+        setTimeout(function(){window.location.reload();},1200);
+      } else {
+        if(btn){btn.disabled=false;btn.textContent='🧹 Clean up & retry';}
+        if(msg) msg.textContent=d.error||'Cleanup failed.';
+      }
+    })
+    .catch(function(){
+      if(btn){btn.disabled=false;btn.textContent='🧹 Clean up & retry';}
+      if(msg) msg.textContent='Request failed.';
+    });
+}
+</script>
+{% elif deploy_done %}
+<div id="cert-download-area" style="margin-top:20px"><div class="section-title">Download Certificates</div><div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px"><div class="cert-downloads"><a href="/api/download/admin-cert" class="cert-btn cert-btn-secondary">⬇ admin.p12</a><a href="/api/download/user-cert" class="cert-btn cert-btn-secondary">⬇ user.p12</a><a href="/api/download/truststore" class="cert-btn cert-btn-secondary">⬇ truststore.p12</a></div><div style="font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-dim);margin-top:12px">Certificate password: <span id="deploy-cert-password-inline" style="color:var(--cyan)">{{ settings.get('tak_cert_password','atakatak') }}</span></div></div></div>
+{% endif %}
+{% elif tak.installed %}
+{% if show_connect_ldap %}
+<div class="card" style="border-color:rgba(59,130,246,.35);background:rgba(59,130,246,.06);margin-bottom:24px">
+<div class="card-title">🔗 Connect TAK Server to LDAP</div>
+<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:16px">Authentik is deployed. Connect TAK Server to the same LDAP so users can sign in with their Authentik accounts. This patches CoreConfig.xml and restarts TAK Server once.</p>
+<button type="button" id="connect-ldap-btn" onclick="connectLdap()" style="padding:12px 24px;background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff;border:none;border-radius:10px;font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:600;cursor:pointer">Connect TAK Server to LDAP</button>
+<div id="connect-ldap-msg" style="margin-top:12px;font-size:13px;color:var(--text-secondary)"></div>
+</div>
+{% elif ldap_connected and modules.get('authentik', {}).get('installed') %}
+<div class="card" style="border-color:rgba(16,185,129,.35);background:rgba(16,185,129,.06);margin-bottom:24px">
+<div style="display:flex;align-items:center;gap:12px">
+<span style="color:var(--green);font-size:18px">✓</span><span style="font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--green);font-weight:600">LDAP Connected to Authentik</span>
+</div>
+<div style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-top:8px">CoreConfig.xml patched · Service account: adm_ldapservice · Base DN: DC=takldap · Port 389</div>
+<div id="ldap-drift-banner" style="display:none;margin-top:8px;padding:10px 14px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.5);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;color:#f87171">⚠ <span id="ldap-drift-msg"></span></div>
+<div style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-top:4px">webadmin superuser in Authentik: <span id="webadmin-superuser-status" style="color:var(--text-dim)">Checking...</span></div>
+<div style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+<button type="button" id="resync-ldap-btn" onclick="resyncLdap()" style="padding:8px 16px;background:rgba(16,185,129,.2);color:var(--green);border:1px solid var(--border);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;cursor:pointer">Resync LDAP to TAK Server</button>
+<button type="button" id="sync-webadmin-btn" onclick="syncWebadmin()" style="padding:8px 16px;background:rgba(59,130,246,.2);color:var(--cyan);border:1px solid var(--border);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;cursor:pointer">Sync webadmin to Authentik</button>
+<button type="button" id="fix-webadmin-admin-btn" onclick="fixWebadminAdmin()" style="padding:8px 16px;background:transparent;color:var(--text-secondary);border:1px solid var(--border);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;cursor:pointer">Fix webadmin admin access</button>
+<span id="sync-webadmin-msg" style="font-size:12px;color:var(--text-dim)"></span><span id="resync-ldap-msg" style="font-size:12px;color:var(--text-dim)"></span>
+</div>
+<pre id="fix-webadmin-admin-log" style="display:none;margin-top:8px;padding:10px 12px;background:var(--bg-deep,rgba(0,0,0,.25));border:1px solid var(--border);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-secondary);white-space:pre-wrap;max-height:220px;overflow:auto"></pre>
+<p style="font-size:11px;color:var(--text-dim);margin-top:6px;margin-bottom:4px"><strong>Resync LDAP</strong> — Re-runs the full flow (fix blueprint if needed, restart Authentik worker, ensure service account &amp; webadmin, sync CoreConfig). Use after pulling console updates or if QR/login fails.</p>
+<p style="font-size:11px;color:var(--text-dim);margin-top:0;margin-bottom:4px"><strong>Fix webadmin admin access</strong> — Use when webadmin logs in on 8446 but lands on WebTAK instead of the admin dashboard. Checks webadmin in Authentik and the LDAP service account, then restarts TAK Server (about 2 minutes; clients reconnect on their own) unless TAK already treats webadmin as admin.</p>
+<p style="font-size:11px;color:var(--text-dim);margin-top:0;margin-bottom:4px"><strong>Sync webadmin</strong> — Pushes the 8446 password from settings into Authentik and recreates the LDAP outpost so the new password is honored immediately (flushes bind cache). Use after changing the webadmin password.</p>
+<div style="margin-top:14px;padding:12px 14px;background:rgba(59,130,246,.06);border:1px solid var(--border);border-radius:8px">
+<div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px"><strong>Change webadmin password</strong> (for 8446 login)</div>
+<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">
+<input type="password" id="set-webadmin-pw" placeholder="New password" style="max-width:180px;padding:8px 12px;background:var(--bg-surface);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:12px">
+<input type="password" id="set-webadmin-pw-confirm" placeholder="Confirm" style="max-width:180px;padding:8px 12px;background:var(--bg-surface);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:12px">
+<button type="button" id="set-webadmin-pw-btn" onclick="setWebadminPassword()" style="padding:8px 16px;background:rgba(59,130,246,.25);color:var(--cyan);border:1px solid var(--border);border-radius:8px;font-size:12px;font-weight:600;cursor:pointer">Save password</button>
+<span id="set-webadmin-pw-msg" style="font-size:12px;color:var(--text-dim)"></span>
+</div>
+<div style="font-size:11px;color:var(--text-dim);margin-top:6px">Saving updates TAK Server flat-file (8446 login). Click <strong>Sync webadmin</strong> to also update Authentik and recreate the LDAP outpost.</div>
+</div>
+<div id="resync-notice" style="display:none;margin-top:8px;padding:10px 14px;background:rgba(234,179,8,0.12);border:1px solid rgba(234,179,8,0.35);border-radius:8px;font-size:12px;color:var(--yellow)">TAK Portal user list may take a short moment to repopulate.</div>
+</div>
 {% endif %}
 <div class="section-title">Access</div>
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">

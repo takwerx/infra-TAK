@@ -335,11 +335,14 @@ def test_rows_html_holds_two_boxes_per_account_and_nothing_hostile():
 
 # ---- page: wiring ---------------------------------------------------------------------------------
 
-def test_the_card_sits_in_the_installed_branch_behind_the_authentik_check():
+def test_the_card_sits_at_the_top_of_the_installed_view_behind_the_authentik_check():
+    # Top of the page (above Controls), not below the long LDAP card where a new user would
+    # not scroll to it, and only when Authentik is installed.
     card = PAGE.index('id="recovery-email-step"')
-    assert PAGE.rfind("{% if modules.get('authentik', {}).get('installed') %}", 0, card) > PAGE.rfind('{% elif tak.installed %}', 0, card)
-    assert card < PAGE.index('<div class="section-title">Access</div>')
-    assert card > PAGE.index('LDAP Connected to Authentik')
+    gate = PAGE.rfind("{% if modules.get('authentik', {}).get('installed') %}", 0, card)
+    assert gate > PAGE.index('id="tak-signer-row"')
+    assert card < PAGE.index('<div class="section-title" style="margin-top:20px">Controls</div>')
+    assert card < PAGE.index('LDAP Connected to Authentik')
 
 
 def test_the_card_starts_hidden_and_the_save_button_starts_off():
