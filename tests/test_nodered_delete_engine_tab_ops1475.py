@@ -17,7 +17,6 @@ Skipped when node is not installed (the template-JS gate covers syntax).
 """
 import json
 import pathlib
-import re
 import shutil
 import subprocess
 
@@ -108,10 +107,12 @@ function __tab(label, info){ var id = __rid(); __nr.flows.push({id: id, type: 't
 def _page_script():
     """The page's main script: the block that holds the configurator's functions."""
     html = PAGE.read_text(encoding='utf-8')
-    blocks = re.findall(r'<script(?:\s[^>]*)?>(.*?)</script>', html, flags=re.S)
-    main = [b for b in blocks if 'function renderClassMappings' in b]
-    assert len(main) == 1
-    return main[0]
+    at = html.index('function renderClassMappings')
+    start = html.rindex('<script', 0, at)
+    start = html.index('>', start) + 1
+    end = html.index('</script>', at)
+    assert html.count('function renderClassMappings') == 1
+    return html[start:end]
 
 
 def _run(setup, steps):
