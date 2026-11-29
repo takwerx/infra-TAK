@@ -566,7 +566,8 @@ _CONSOLE_FUNCS = ('_conn_forget_relay_key', '_run_connectivity_join_inner', '_co
                   'connectivity_anchor_boxes_api', 'connectivity_anchor_boxes_remove_api', '_conn_wg_conf_path', '_conn_box_wg_ip', '_conn_validate_join_inputs', '_conn_relay_error',
                   '_conn_relay_remove_box', '_run_connectivity_join', '_conn_prov_log',
                   '_ct_video_bind_addrs', 'connectivity_anchor_disconnect_api',
-                  '_conn_validate_anchor_inputs', '_conn_reassert_relay')
+                  '_conn_validate_anchor_inputs', '_conn_reassert_relay',
+                  '_rollback_relay_slot_hazard', '_rollback_relay_slot_hazard_here')
 
 
 def _console():
@@ -903,3 +904,64 @@ def test_box_tunnel_config_refuses_an_address_outside_the_tunnel_network():
     for bad in ('10.0.0.3', '172.31.99.3/24\nPostUp = id', '172.31.99.', 'x'):
         res, conf = _tunnel_conf(box_wg_ip=bad)
         assert res[0] is False and conf == '', bad
+
+
+# ── found on the first cloud relay (Azure, Ubuntu 22.04): rules gone after a reboot ─────────────
+
+def _persist_env(relay, with_netfilter):
+    """PATH holds only the fakes, so a netfilter-persistent on the machine running the test is not seen."""
+    bindir = relay.tmp / 'bin'
+    log = relay.tmp / 'apt.log'
+    apt = bindir / 'apt-get'
+    apt.write_text('#!/bin/sh\necho "$@" >> %s\n' % log)
+    apt.chmod(apt.stat().st_mode | stat.S_IEXEC)
+    if not with_netfilter:
+        (bindir / 'netfilter-persistent').unlink()
+    relay.env['PATH'] = '%s:/usr/bin:/bin' % bindir
+    return log
+
+
+def test_setup_refreshes_the_package_list_before_it_installs_iptables_persistent(relay):
+    """A fresh image had no list for universe: the install failed unseen and the rules were gone
+    after the first reboot. The list is refreshed first, then the package is asked for."""
+    log = _persist_env(relay, with_netfilter=False)
+    relay.run('ensure_persistence')
+    calls = log.read_text().splitlines()
+    assert calls[0].startswith('update'), calls
+    assert any(c.startswith('install') and c.endswith('iptables-persistent') for c in calls[1:]), calls
+
+
+def test_setup_leaves_the_package_list_alone_when_the_rules_can_already_be_saved(relay):
+    log = _persist_env(relay, with_netfilter=True)
+    relay.run('ensure_persistence')
+    assert not log.exists() or log.read_text() == ''
+
+
+def test_setup_says_so_when_the_rules_cannot_be_saved(relay):
+    _persist_env(relay, with_netfilter=False)         # the fake apt-get installs nothing
+    r = relay.run('ensure_persistence')
+    assert 'gone after a reboot' in r.stdout and r.returncode == 0
+
+
+# ── Rollback of a box that shares a relay as box 2 or later ───────────────────────────────────
+
+def test_rollback_warns_a_box_that_shares_a_relay_as_box_2():
+    f = _console()['_rollback_relay_slot_hazard']
+    msg = f({'connectivity_anchor': {'anchor_ip': '203.0.113.9', 'slot': 2, 'box_wg_ip': '172.31.99.3'}}, 'Version v10.4.10-alpha')
+    assert 'box 2' in msg and 'Version v10.4.10-alpha' in msg and 'Update Now' in msg and '9997' in msg
+    assert 'box 3' in f({'connectivity_anchor': {'anchor_ip': '203.0.113.9', 'slot': 3}}, 'x')
+
+
+def test_rollback_says_nothing_to_a_box_that_is_alone_on_its_relay_or_has_no_relay():
+    f = _console()['_rollback_relay_slot_hazard']
+    assert f({}, 'x') == '' and f(None, 'x') == ''
+    assert f({'connectivity_anchor': {'anchor_ip': '203.0.113.9'}}, 'x') == ''                      # an older box: no slot field
+    assert f({'connectivity_anchor': {'anchor_ip': '203.0.113.9', 'slot': 1}}, 'x') == ''
+    assert f({'connectivity_anchor': {'slot': 2}}, 'x') == ''                                       # no relay set
+    assert f({'connectivity_anchor': {'anchor_ip': '203.0.113.9', 'slot': 'x'}}, 'x') == ''
+
+
+def test_the_rollback_screen_and_the_rollback_itself_both_carry_the_relay_warning():
+    assert '_rollback_relay_slot_hazard_here(label)) if h]' in APP                                    # the preview
+    assert 'relay_hazard = _rollback_relay_slot_hazard_here(f\'Version {label}\')' in APP
+    assert '[redis_hazard, print_hazard, relay_hazard])' in APP                                       # the message after the rollback

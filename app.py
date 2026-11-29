@@ -14203,6 +14203,32 @@ def _rollback_print_hazard_here(console_dir, ref, label):
         return ''
 
 
+def _rollback_relay_slot_hazard(settings, label):
+    """A box that shares a relay as box 2 or later: the older release only knows box 1 (ops #1495).
+    Its tunnel address and its place stay as they are, the older release never changes them. What it
+    does get wrong is the CloudTAK video port (9997): when it rewrites Caddy it binds box 1's tunnel
+    address, so that port stops answering through the relay until Update Now puts it right."""
+    a = (settings or {}).get('connectivity_anchor') or {}
+    try:
+        slot = int(a.get('slot') or 1)
+    except (TypeError, ValueError):
+        slot = 1
+    if slot < 2 or not a.get('anchor_ip'):
+        return ''
+    return (f'This server shares a relay as box {slot}, with its own public IP. {label} only knows the first '
+            'box on a relay. The tunnel and the place on the relay stay as they are. But CloudTAK video '
+            '(port 9997) can stop answering through the relay the next time that version rewrites Caddy, '
+            'and Verify then checks the first box. Press Update Now again to put it right.')
+
+
+def _rollback_relay_slot_hazard_here(label):
+    """_rollback_relay_slot_hazard with this box's own settings. Never raises: no answer, no warning."""
+    try:
+        return _rollback_relay_slot_hazard(load_settings(), label)
+    except Exception:
+        return ''
+
+
 def _rollback_pin_message(label, changes, hazards=()):
     """Plain words for the operator: what the older release puts back by itself, and what it
     would break on this server."""
@@ -14235,7 +14261,8 @@ def console_rollback_preview_api():
     except Exception:
         changes = []
     hazards = [h for h in (_rollback_redis_hazard_here(console_dir, ref, label),
-                           _rollback_print_hazard_here(console_dir, ref, label)) if h]
+                           _rollback_print_hazard_here(console_dir, ref, label),
+                           _rollback_relay_slot_hazard_here(label)) if h]
     return jsonify({'ok': True, 'available': True, 'label': label,
                     'changes': [{'name': n, 'now': a, 'then': b} for n, a, b in changes],
                     'hazards': hazards,
@@ -14279,6 +14306,7 @@ def console_rollback_api():
         orig_ref = _rollback_current_ref(console_dir)
         redis_hazard = _rollback_redis_hazard_here(console_dir, target, f'Version {label}')
         print_hazard = _rollback_print_hazard_here(console_dir, target, f'Version {label}')   # ops #1468
+        relay_hazard = _rollback_relay_slot_hazard_here(f'Version {label}')   # ops #1495
         # 2. Check out FIRST. If this fails nothing else has been touched.
         checkout_r = _rollback_git(console_dir, ['checkout', '--force', target])
         if checkout_r.returncode != 0:
@@ -14346,7 +14374,7 @@ def console_rollback_api():
                 f'Version {label}',
                 _rollback_pin_changes(console_dir, target,
                                       (s.get('update_channel') or 'main').strip().lower(), globals()),
-                [redis_hazard, print_hazard])
+                [redis_hazard, print_hazard, relay_hazard])
         except Exception:
             pin_note = ''
         _detached_console_restart()
@@ -18940,8 +18968,8 @@ def connectivity_anchor_disconnect_api():
 # remote code (CLAUDE.md supply-chain rule). WHEN YOU EDIT connectivity-anchor-
 # bootstrap.sh: commit it, then update BOTH the commit SHA in the URL and the digest
 # below (`git show <sha>:scripts/connectivity-anchor-bootstrap.sh | shasum -a 256`).
-_CONN_ANCHOR_BOOTSTRAP_COMMIT = '988d80075dde4158f983aba8980d154d64a52707'
-_CONN_ANCHOR_BOOTSTRAP_SHA256 = '6e0b773e0145e0e481ddf7003212db118f6a12383fb43ff4196eab5ce8f4aab2'
+_CONN_ANCHOR_BOOTSTRAP_COMMIT = 'ea629e97992a8ef01e2d094bb5c05fbbe6699dee'
+_CONN_ANCHOR_BOOTSTRAP_SHA256 = 'f087a78bc4161a69ddc74e2646e1c3f8e614d0d2d5d981429c0c472527ea0c03'
 _CONN_ANCHOR_BOOTSTRAP_RAW = ('https://raw.githubusercontent.com/takwerx/infra-TAK/'
                               + _CONN_ANCHOR_BOOTSTRAP_COMMIT
                               + '/scripts/connectivity-anchor-bootstrap.sh')
