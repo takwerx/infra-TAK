@@ -2261,6 +2261,9 @@ MEDIAMTX_EDITOR_SHA = "af22db792889a0c93c24e52d6f69099afd676490"  # COMMIT of ta
 MEDIAMTX_EDITOR_LDAP_BRANCH = None  # LDAP behavior comes from mediamtx_ldap_overlay.py in this repo; use repo default branch
 # The local editor unit's pre-start line that runs the script below (dash: best-effort).
 _MEDIAMTX_EDITOR_PRESTART = 'ExecStartPre=-/usr/bin/python3 /opt/mediamtx-webeditor/ensure_overlay.py'
+# ops #1504: a REMOTE host's editor unit also sets this, so ensure_overlay.py keeps its listen
+# address (the console's Caddy reaches it over the network) while it re-applies port and API.
+_MEDIAMTX_EDITOR_REMOTE_ENV = 'Environment=MEDIAMTX_EDITOR_REMOTE=1'
 # Fail-safe overlay script: never exits failure so ExecStartPre cannot block the web editor from starting
 MEDIAMTX_ENSURE_OVERLAY_SCRIPT = r'''#!/usr/bin/env python3
 """Pre-start hook: ensure infra-TAK LDAP overlay is injected into the editor.
@@ -2300,10 +2303,14 @@ def main():
     # RHEL, so it showed EXPOSED (red) in the Service Exposure panel. Runs every
     # start, so it also survives a mediamtx update that re-clones the editor
     # (fresh 0.0.0.0) after the deploy-time sed.
-    for _pub in ("host='0.0.0.0'", 'host="0.0.0.0"'):
-        if _pub in src:
-            src = src.replace(_pub, _pub.replace('0.0.0.0', '127.0.0.1'))
-            changed = True
+    # ops #1504: a REMOTE host's editor must stay reachable from the console (Caddy there
+    # proxies over the network), so its unit sets MEDIAMTX_EDITOR_REMOTE=1 and this step is
+    # skipped. The host= value is never touched there, so an operator's own address stays.
+    if os.environ.get('MEDIAMTX_EDITOR_REMOTE') != '1':
+        for _pub in ("host='0.0.0.0'", 'host="0.0.0.0"'):
+            if _pub in src:
+                src = src.replace(_pub, _pub.replace('0.0.0.0', '127.0.0.1'))
+                changed = True
 
     # 2. API port patch: 9997 -> 9898
     if '9997' in src:
@@ -53660,13 +53667,14 @@ def mediamtx_recovery(_try_guarded=False):
             raise _MtxReclaimNeeded('editor refresh')    # ops #1387: the refresh writes the file
         _refreshed, _note, _installed = _mediamtx_editor_refresh(deploy_cfg, bool(_is_remote))
         if _is_remote:
-            # v0.9.12: also bind webedit Flask app to 127.0.0.1 (Tier 3 — Caddy
-            # is the only legitimate consumer; upstream defaults to 0.0.0.0).
+            # ops #1504: port and API only. This used to force host='127.0.0.1' here too, but the
+            # remote deploy leaves the editor on every address on purpose: Caddy on the console
+            # reaches it over the network (firewalled to the console, Step 6). Loopback made that
+            # editor unreachable.
             _module_run_root(
                 deploy_cfg,
                 "sed -i 's/port=5000/port=5080/' /opt/mediamtx-webeditor/mediamtx_config_editor.py 2>/dev/null; "
-                "sed -i 's/9997/9898/g' /opt/mediamtx-webeditor/mediamtx_config_editor.py 2>/dev/null; "
-                "sed -i \"s/host='0\\.0\\.0\\.0'/host='127.0.0.1'/\" /opt/mediamtx-webeditor/mediamtx_config_editor.py 2>/dev/null",
+                "sed -i 's/9997/9898/g' /opt/mediamtx-webeditor/mediamtx_config_editor.py 2>/dev/null",
                 timeout=10,
             )
         # 2) Apply endpoint patch only (keep core External Sources rendering unchanged)
@@ -53764,6 +53772,9 @@ def mediamtx_recovery(_try_guarded=False):
         cmd = (
             (('mv /tmp/ensure_overlay.py /opt/mediamtx-webeditor/ensure_overlay.py && chmod 755 /opt/mediamtx-webeditor/ensure_overlay.py && '
               "sed -i 's|^ExecStartPre=/usr/bin/python3|ExecStartPre=-/usr/bin/python3|' /etc/systemd/system/mediamtx-webeditor.service 2>/dev/null; "
+              # ops #1504: a remote unit had no pre-start, so the editor's own Update left it on port 5000
+              # and the old API port. Add the pre-start and the remote flag when missing.
+              + _mediamtx_remote_unit_prestart_sh(_tp_unit) +
               f"if grep -q '^Environment={_MEDIAMTX_TRUSTED_PROXIES_KEY}=' {_tp_unit} 2>/dev/null; then "
               f"sed -i 's|^Environment={_MEDIAMTX_TRUSTED_PROXIES_KEY}=.*|{_tp_line}|' {_tp_unit}; "
               f"else sed -i '/^\\[Service\\]/a {_tp_line}' {_tp_unit} 2>/dev/null; fi; ")
@@ -54802,7 +54813,24 @@ paths:
             f'{_mediamtx_editor_trusted_proxies(settings, deploy_cfg)}\n'
             f'{_MEDIAMTX_EDITOR_ENVFILE_LINE}\n'
         )
-    editor_svc = f"[Unit]\nDescription=MediaMTX Web Configuration Editor\nAfter=network.target mediamtx.service\n\n[Service]\nType=simple\nExecStart=/usr/bin/python3 /opt/mediamtx-webeditor/mediamtx_config_editor.py\nWorkingDirectory=/opt/mediamtx-webeditor\nEnvironment=PORT=5080\nEnvironment=MEDIAMTX_API_URL=http://127.0.0.1:9898\n{ldap_env_lines}Restart=always\nRestartSec=5\nUser=takwerx\n\n[Install]\nWantedBy=multi-user.target\n"
+    # ops #1504: ship the pre-start script and run it before every start, so the editor's own
+    # Update (which brings back upstream's port 5000 and API 9997) cannot move it off 5080/9898.
+    _ov_staged = False
+    try:
+        with open('/tmp/mtx_ensure_overlay_remote.py', 'w') as _ef:
+            _ef.write(MEDIAMTX_ENSURE_OVERLAY_SCRIPT)
+        _ov_staged = bool(_module_copy(deploy_cfg, '/tmp/mtx_ensure_overlay_remote.py', '/tmp/ensure_overlay.py', log_fn=plog)[0])
+    finally:
+        try:
+            os.remove('/tmp/mtx_ensure_overlay_remote.py')
+        except OSError:
+            pass
+    if _ov_staged:
+        _ov_staged = bool(_module_run_root(deploy_cfg, 'install -m 755 -o root -g root /tmp/ensure_overlay.py /opt/mediamtx-webeditor/ensure_overlay.py && rm -f /tmp/ensure_overlay.py', timeout=10)[0])
+    else:
+        plog("⚠ Could not copy the editor's pre-start script to the remote host: Patch web editor adds it later")
+    _prestart_line = (_MEDIAMTX_EDITOR_PRESTART + '\n') if _ov_staged else ''
+    editor_svc = f"[Unit]\nDescription=MediaMTX Web Configuration Editor\nAfter=network.target mediamtx.service\n\n[Service]\nType=simple\n{_prestart_line}ExecStart=/usr/bin/python3 /opt/mediamtx-webeditor/mediamtx_config_editor.py\nWorkingDirectory=/opt/mediamtx-webeditor\nEnvironment=PORT=5080\n{_MEDIAMTX_EDITOR_REMOTE_ENV}\nEnvironment=MEDIAMTX_API_URL=http://127.0.0.1:9898\n{ldap_env_lines}Restart=always\nRestartSec=5\nUser=takwerx\n\n[Install]\nWantedBy=multi-user.target\n"
     if remote_secret_env:
         # 0600 mkstemp here; scp carries the mode to the remote /tmp copy, and install
         # puts it in place root:root 600 before the unit that reads it.
@@ -129968,6 +129996,17 @@ def _mediamtx_editor_unit_with_prestart(txt):
             done = True
         out.append(ln)
     return '\n'.join(out) if done else txt
+
+
+def _mediamtx_remote_unit_prestart_sh(unit):
+    """ops #1504: shell (GNU sed, run as root on the REMOTE MediaMTX host) that gives its editor
+    unit `unit` the pre-start script and the remote flag, each only when missing. A unit from a
+    deploy before this had neither: the editor's own Update then left it on upstream's port 5000
+    and API 9997. The flag keeps ensure_overlay.py from binding the editor to loopback, which the
+    console's Caddy could not reach. Idempotent; best effort (never fails the caller)."""
+    u = shlex.quote(unit)
+    return (f"grep -q 'ensure_overlay.py' {u} 2>/dev/null || sed -i '/^ExecStart=/i {_MEDIAMTX_EDITOR_PRESTART}' {u} 2>/dev/null; "
+            f"grep -q '^{_MEDIAMTX_EDITOR_REMOTE_ENV}' {u} 2>/dev/null || sed -i '/^\\[Service\\]/a {_MEDIAMTX_EDITOR_REMOTE_ENV}' {u} 2>/dev/null; ")
 
 
 def _mediamtx_editor_unit_for_patch(txt, tp_line):
