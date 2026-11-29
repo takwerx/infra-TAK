@@ -18903,16 +18903,10 @@ def connectivity_anchor_configure_api():
 def connectivity_anchor_disconnect_api():
     # ops #1495: a box that shares a relay (slot 2+) frees its slot and address there first,
     # so the same public IP can be given to a box again. Box 1 and older boxes: unchanged.
-    freed = None
     _a = load_settings().get('connectivity_anchor') or {}
-    if (_a.get('slot') or 1) > 1 and _a.get('anchor_ip') and _a.get('box_pubkey'):
-        _su = _a.get('ssh_user') or 'ubuntu'
-        if not _CONN_SSH_USER_RE.fullmatch(_su):
-            _su = 'ubuntu'
-        try:
-            freed, _why = _conn_relay_remove_box(_a['anchor_ip'], _su, _a['box_pubkey'])
-        except Exception as _e:
-            freed, _why = False, str(_e)[:120]
+    _shared = (_a.get('slot') or 1) > 1
+    if _shared:
+        _conn_forget_relay_key()
     _run_priv_chain([
         ['systemctl', 'disable', 'wg-quick@%s' % _CONN_WG_IF],
         ['systemctl', 'stop', 'wg-quick@%s' % _CONN_WG_IF],
@@ -18922,11 +18916,15 @@ def connectivity_anchor_disconnect_api():
     settings.pop('connectivity_anchor', None)
     save_settings(settings)
     _resp = {'success': True}
-    if freed is not None:
-        _resp['relay_slot_freed'] = bool(freed)
-        if not freed:
-            _resp['relay_note'] = ('This box was disconnected, but its slot on the relay could not be '
-                                   'freed: %s. Free it on the relay with remove-box before reusing its IP.' % _why)
+    if _shared:
+        # This box has no login to the relay by design, so its place there is still held.
+        # The relay's first box answers for any address that reaches the relay and has no
+        # box of its own, so a public IP left attached would show box 1 under this box's name.
+        _resp['relay_slot_freed'] = False
+        _resp['relay_note'] = ('This box has no login to the relay (by design), so its place on the relay is '
+                               'still held. Free it on the relay\'s first box (Connectivity page, Boxes on this '
+                               'relay), then release this box\'s extra public IP in your cloud console. '
+                               'Until then that address answers with the relay\'s first box.')
     return jsonify(_resp)
 
 
@@ -19141,7 +19139,30 @@ def _conn_relay_remove_box(anchor_ip, ssh_user, box_pub):
     return ok, ('' if ok else _conn_relay_error(out))
 
 
+def _conn_forget_relay_key():
+    """Delete the relay login (the uploaded .key) from this box. Never raises."""
+    try:
+        if os.path.exists(_CONN_ANCHOR_KEY_PATH):
+            os.remove(_CONN_ANCHOR_KEY_PATH)
+    except Exception:
+        pass
+
+
 def _run_connectivity_join(anchor_ip, ssh_user, public_ip, private_addr):
+    """Add THIS box to a relay that already carries another box.
+
+    The relay login is a general key (the cloud's own login for the relay VM). A box that
+    only shares the relay must not keep it: a compromised box 2 could rewrite the relay and
+    cut off box 1 (and trap 2: each box re-asserting the relay from its own view). So it is
+    used for this one run and deleted at the end, whether the run worked or not. Only the
+    first box keeps its key; it is the one that re-asserts and frees places."""
+    try:
+        _run_connectivity_join_inner(anchor_ip, ssh_user, public_ip, private_addr)
+    finally:
+        _conn_forget_relay_key()
+
+
+def _run_connectivity_join_inner(anchor_ip, ssh_user, public_ip, private_addr):
     st = _connectivity_provision_status
     held_slot_key = None      # box key the relay holds a slot for, until this box is fully set up
     try:
@@ -19214,8 +19235,7 @@ def _run_connectivity_join(anchor_ip, ssh_user, public_ip, private_addr):
             'anchor_ip': anchor_ip, 'anchor_pubkey': anchor_pubkey,
             'wg_port': wg_port, 'box_pubkey': box_pub, 'provisioned': True,
             'bootstrap_sha': _CONN_ANCHOR_BOOTSTRAP_SHA256,
-            'ssh_user': ssh_user,
-            # ops #1495: boxes 2..N on a shared relay.
+            # ops #1495: boxes 2..N on a shared relay. No ssh_user: this box keeps no relay login.
             'slot': int(ms.group(1)), 'box_wg_ip': tun,
             'public_ip': public_ip, 'relay_private_addr': private_addr,
         }
@@ -19230,6 +19250,54 @@ def _run_connectivity_join(anchor_ip, ssh_user, public_ip, private_addr):
             except Exception:
                 pass
         st.update({'running': False, 'complete': True, 'error': str(ex)[:300]})
+
+
+_CONN_BOX_LINE_RE = re.compile(r'^BOX\t(\d{1,2})\t(172\.31\.99\.\d{1,3})\t([0-9.]{7,15})\t([A-Za-z0-9+/]{8})$', re.M)
+
+
+def _conn_relay_admin(cmd):
+    """Run one fixed relay-script command as the first box. Returns (ok, output, error)."""
+    a = load_settings().get('connectivity_anchor') or {}
+    if (a.get('slot') or 1) > 1 or not a.get('anchor_ip'):
+        return False, '', 'Only the first box on a relay manages its places.'
+    if not os.path.exists(_CONN_ANCHOR_KEY_PATH):
+        return False, '', 'The relay login is not on this box. Use Set Up Relay with the .key file again.'
+    su = a.get('ssh_user') or 'ubuntu'
+    if not _CONN_SSH_USER_RE.fullmatch(su):
+        su = 'ubuntu'
+    ok, out = _conn_anchor_ssh(a['anchor_ip'], su, 'sudo bash ~/connectivity-anchor-bootstrap.sh %s' % cmd, timeout=60)
+    if not ok:
+        if 'Usage:' in (out or '') or 'No such file' in (out or ''):
+            return False, '', 'The relay needs updating first (Update Relay).'
+        return False, '', _conn_relay_error(out)
+    return True, out or '', ''
+
+
+@app.route('/api/connectivity/anchor/boxes')
+@login_required
+def connectivity_anchor_boxes_api():
+    ok, out, err = _conn_relay_admin('list-boxes')
+    if not ok:
+        return jsonify({'success': False, 'error': err}), 400
+    boxes = [{'slot': int(m.group(1)), 'tunnel_ip': m.group(2), 'relay_private_ip': m.group(3)}
+             for m in _CONN_BOX_LINE_RE.finditer(out)]
+    return jsonify({'success': True, 'boxes': boxes})
+
+
+@app.route('/api/connectivity/anchor/boxes/remove', methods=['POST'])
+@login_required
+def connectivity_anchor_boxes_remove_api():
+    data = request.get_json(silent=True) or {}
+    try:
+        slot = int(data.get('slot'))
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'error': 'The place must be a whole number.'}), 400
+    if not (2 <= slot <= 16):
+        return jsonify({'success': False, 'error': 'The place must be a whole number from 2 to 16.'}), 400
+    ok, out, err = _conn_relay_admin('remove-slot %d' % slot)
+    if not ok:
+        return jsonify({'success': False, 'error': err}), 400
+    return jsonify({'success': True, 'note': 'Place %d is free. Release that box\'s extra public IP in your cloud console.' % slot})
 
 
 @app.route('/api/connectivity/anchor/join', methods=['POST'])

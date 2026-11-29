@@ -18,6 +18,8 @@
 #   ./connectivity-anchor-bootstrap.sh add-box <box-wireguard-public-key>
 #   ./connectivity-anchor-bootstrap.sh add-box <key> --public-ip-private-addr <relay private IP>
 #   ./connectivity-anchor-bootstrap.sh remove-box <box-wireguard-public-key>
+#   ./connectivity-anchor-bootstrap.sh remove-slot <n>      (free a place by number)
+#   ./connectivity-anchor-bootstrap.sh list-boxes
 #   ./connectivity-anchor-bootstrap.sh status
 #
 # One relay can carry MORE THAN ONE box (v10.4.9, ops #1495). The first box is "slot 1"
@@ -256,17 +258,34 @@ forward_rules_for_box() {
     ipt_ensure filter FORWARD -s "$box_ip" -m state --state ESTABLISHED,RELATED -j ACCEPT
 }
 
+# Once a relay carries a second box, no box may reach another box THROUGH the relay.
+# Each peer's AllowedIPs is only its own tunnel /32, but a compromised box that rewrites
+# its own config could still send to another box's tunnel address, and the per-box FORWARD
+# accepts below match any source. This DROP (traffic in on wg0 and out on wg0) is kept as
+# the FIRST FORWARD rule: later `ipt_ensure` inserts go above older rules, so it is
+# removed and put back on top after every change. Replies to inbound traffic go
+# eth0 -> wg0 and wg0 -> eth0, never wg0 -> wg0, so they are not affected. A relay
+# with one box never gets this rule (its dump stays exactly what it was).
+ensure_wg_isolation() {
+    while iptables -t filter -C FORWARD -i "$WG_IF" -o "$WG_IF" -j DROP 2>/dev/null; do
+        iptables -t filter -D FORWARD -i "$WG_IF" -o "$WG_IF" -j DROP
+    done
+    iptables -t filter -I FORWARD 1 -i "$WG_IF" -o "$WG_IF" -j DROP
+}
+
 # Every box after the first, from SLOTS_FILE. Called AFTER slot 1's rules on purpose:
 # `ipt_ensure` inserts at the top, so a slot's `-d <its IP>` rule lands above slot 1's
 # catch-all for the same port and wins for that address.
 apply_slot_rules() {
     [ -s "$SLOTS_FILE" ] || return 0
-    local slot tip pip key
+    local slot tip pip key any=0
     while IFS=$'\t' read -r slot tip pip key; do
         [ -n "$slot" ] && [ -n "$tip" ] && [ -n "$pip" ] || continue
         forward_rules_for_box "$tip" "$pip"
         ensure_nic_ip "$pip"
+        any=1
     done < "$SLOTS_FILE"
+    [ "$any" = 0 ] || ensure_wg_isolation
 }
 
 apply_forward_rules() {
@@ -502,6 +521,8 @@ cmd_add_box() {
         esac
     done
     [ -n "$box_pub" ] || { echo "Usage: $0 add-box <box-wireguard-public-key> [--public-ip-private-addr <relay private IP>]"; exit 1; }
+    # Nothing a box sends reaches a shell or a file as text before this check.
+    [[ "$box_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "✗ That is not a WireGuard public key."; exit 1; }
     local pub_ip; pub_ip=$(public_ip)
     # An empty value after the flag is an error, never a quiet fall-back to slot 1: that
     # would re-point box 1's tunnel address at the new key.
@@ -523,7 +544,6 @@ EOF
         return 0
     fi
     # Slot 2+: this box owns the relay private IP $priv_ip (its own public IP).
-    [[ "$box_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "✗ That is not a WireGuard public key."; exit 1; }
     slot_ip_ok "$priv_ip" || exit 1
     local slot="" tip="" s t i k used=" " n tab
     tab=$(printf '\t')
@@ -566,6 +586,7 @@ EOF
     fi
     ensure_nic_ip "$priv_ip"
     forward_rules_for_box "$tip" "$priv_ip"
+    ensure_wg_isolation
     persist_iptables
     print_box_conf "$tip" "$pub_ip" "$slot" "$priv_ip"
 }
@@ -597,6 +618,7 @@ print_box_conf() {
 cmd_remove_box() {
     local box_pub="${1:-}"
     [ -n "$box_pub" ] || { echo "Usage: $0 remove-box <box-wireguard-public-key>"; exit 1; }
+    [[ "$box_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "✗ That is not a WireGuard public key."; exit 1; }
     local s t i k found=0 keep tab
     tab=$(printf '\t')
     keep=$(mktemp "${SLOTS_FILE}.XXXXXX")
@@ -616,6 +638,12 @@ cmd_remove_box() {
     fi
     if [ "$found" = 1 ]; then
         chmod 600 "$keep"; mv "$keep" "$SLOTS_FILE"
+        # Back to one box: take the extra FORWARD drop away too, so the relay is what it was.
+        if [ ! -s "$SLOTS_FILE" ]; then
+            while iptables -t filter -C FORWARD -i "$WG_IF" -o "$WG_IF" -j DROP 2>/dev/null; do
+                iptables -t filter -D FORWARD -i "$WG_IF" -o "$WG_IF" -j DROP
+            done
+        fi
         persist_iptables
     else
         rm -f "$keep"
@@ -661,6 +689,32 @@ remove_peer_from_conf() {
     chmod 600 "$tmp"; mv "$tmp" "$conf"
 }
 
+# One line per extra box: BOX <TAB> slot <TAB> tunnel IP <TAB> relay private IP <TAB> key start.
+cmd_list_boxes() {
+    local s t i k tab
+    tab=$(printf '\t')
+    [ -s "$SLOTS_FILE" ] || return 0
+    while IFS="$tab" read -r s t i k; do
+        [ -n "$s" ] || continue
+        printf 'BOX\t%s\t%s\t%s\t%s\n' "$s" "$t" "$i" "${k:0:8}"
+    done < "$SLOTS_FILE"
+}
+
+# Free a place by number (the first box's page shows numbers, not keys).
+cmd_remove_slot() {
+    local n="${1:-}" s t i k tab key=""
+    [[ "$n" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$n))" -ge 2 ] && [ "$((10#$n))" -le "$MAX_SLOT" ] \
+        || { echo "✗ The place must be a whole number from 2 to ${MAX_SLOT}."; exit 1; }
+    tab=$(printf '\t')
+    if [ -s "$SLOTS_FILE" ]; then
+        while IFS="$tab" read -r s t i k; do
+            [ "$s" = "$((10#$n))" ] && key="$k"
+        done < "$SLOTS_FILE"
+    fi
+    [ -n "$key" ] || { echo "✗ No box has place $n on this relay."; exit 1; }
+    cmd_remove_box "$key"
+}
+
 cmd_status() {
     wg show "$WG_IF" || true
     echo ""
@@ -680,8 +734,10 @@ main() {
         setup)      cmd_setup ;;
         add-box)    shift; cmd_add_box "$@" ;;
         remove-box) cmd_remove_box "${2:-}" ;;
+        remove-slot) cmd_remove_slot "${2:-}" ;;
+        list-boxes) cmd_list_boxes ;;
         status)     cmd_status ;;
-        *)          echo "Usage: $0 {setup|add-box <pubkey> [--public-ip-private-addr IP]|remove-box <pubkey>|status}"; exit 1 ;;
+        *)          echo "Usage: $0 {setup|add-box <pubkey> [--public-ip-private-addr IP]|remove-box <pubkey>|remove-slot <n>|list-boxes|status}"; exit 1 ;;
     esac
 }
 

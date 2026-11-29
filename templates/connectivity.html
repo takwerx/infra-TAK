@@ -137,6 +137,12 @@ textarea.form-input{resize:vertical}
         </div>
         <div id="relay-reassert-msg" style="display:none;font-size:12px;color:var(--text-secondary);margin-top:10px"></div>
       </div>
+      <div id="relay-boxes" style="display:none;margin-top:14px;font-size:12px;color:var(--text-secondary)">
+        <div style="margin-bottom:6px">Other boxes on this relay
+          <a href="#" onclick="loadRelayBoxes(event)" style="color:var(--accent);text-decoration:none;margin-left:8px">refresh</a></div>
+        <div id="relay-boxes-list" style="font-family:'JetBrains Mono',monospace"></div>
+        <div id="relay-boxes-msg" style="margin-top:6px"></div>
+      </div>
       <div style="margin-top:14px;display:flex;gap:16px;align-items:center">
         <a href="#" onclick="reconfigureRelay(event)" style="font-size:12px;color:var(--accent);text-decoration:none">Reconfigure / use a different relay</a>
         <a href="#" onclick="disconnectRelay(event)" style="font-size:12px;color:var(--red);text-decoration:none">Disconnect</a>
@@ -458,6 +464,14 @@ async function refreshAnchorStatus(){
       // v10.1.10: relays built by an older console keep that version's setup. The
       // boot-time re-assert normally clears this before the operator ever sees it;
       // the banner is the fallback for a relay that was unreachable at startup.
+      // The first box keeps the relay login and manages the places on the relay; a box that only
+      // shares the relay has no login (by design) and shows nothing here.
+      const rb = document.getElementById('relay-boxes');
+      if(rb){
+        const admin = !!(d.can_reassert && (d.slot || 1) === 1);
+        if(admin && rb.style.display === 'none'){ rb.style.display = 'block'; loadRelayBoxes(); }
+        if(!admin){ rb.style.display = 'none'; }
+      }
       const stale = document.getElementById('relay-stale-banner');
       if(stale) stale.style.display = (d.can_reassert && !d.bootstrap_current) ? 'block' : 'none';
     } else if(!d.configured && !anchorReconfiguring){
@@ -472,6 +486,36 @@ async function refreshAnchorStatus(){
       el.innerHTML = '<span style="color:var(--text-dim)">Not connected to a relay yet.</span>';
     }
   }catch(e){}
+}
+async function loadRelayBoxes(ev){
+  if(ev) ev.preventDefault();
+  const list = document.getElementById('relay-boxes-list');
+  const msg = document.getElementById('relay-boxes-msg');
+  try{
+    const r = await fetch('/api/connectivity/anchor/boxes');
+    const d = await r.json();
+    if(!d.success){ list.textContent = ''; msg.innerHTML = '<span style="color:var(--yellow)">' + esc(d.error || 'Could not read the relay.') + '</span>'; return; }
+    msg.textContent = '';
+    if(!d.boxes.length){ list.textContent = 'No other boxes.'; return; }
+    list.innerHTML = d.boxes.map(function(b){
+      return '<div style="margin-bottom:4px">Place ' + esc(b.slot) + ' · relay address ' + esc(b.relay_private_ip) + ' · tunnel ' + esc(b.tunnel_ip)
+        + ' <a href="#" class="free-place" data-slot="' + esc(b.slot) + '" style="color:var(--red);text-decoration:none;margin-left:8px">Free this place</a></div>';
+    }).join('');
+    list.querySelectorAll('.free-place').forEach(function(a){
+      a.addEventListener('click', function(e){ freeRelayBox(e, parseInt(a.getAttribute('data-slot'), 10)); });
+    });
+  }catch(e){ msg.textContent = 'Could not read the relay.'; }
+}
+async function freeRelayBox(ev, slot){
+  if(ev) ev.preventDefault();
+  if(!confirm('Free place ' + slot + ' on the relay? That box loses its connection. Afterwards, release its extra public IP in your cloud console.')) return;
+  const msg = document.getElementById('relay-boxes-msg');
+  try{
+    const r = await fetch('/api/connectivity/anchor/boxes/remove', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({slot: slot})});
+    const d = await r.json();
+    msg.innerHTML = d.success ? '<span style="color:var(--green)">' + esc(d.note) + '</span>' : '<span style="color:var(--red)">' + esc(d.error || 'Failed.') + '</span>';
+    if(d.success) loadRelayBoxes();
+  }catch(e){ msg.textContent = 'Failed: ' + e; }
 }
 async function reassertRelay(){
   const btn = document.getElementById('relay-reassert-btn');

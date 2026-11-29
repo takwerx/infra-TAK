@@ -437,6 +437,118 @@ def test_status_lists_the_extra_boxes(relay):
     assert 'slot 2  172.31.99.3  %s' % IP2 in r.stdout
 
 
+# ══ security conditions from the lead (ops #1495, Sun Nov 29, 8:03 AM PT) ═════════
+
+ISOLATION = '-i wg0 -o wg0 -j DROP'
+
+
+def test_no_box_can_reach_another_box_through_the_relay(relay):
+    """Condition 1: traffic in on wg0 and out on wg0 is dropped, and the drop stays FIRST."""
+    relay.ready()
+    assert ISOLATION not in relay.rules('filter', 'FORWARD')      # a one-box relay is unchanged
+    relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_B, IP2))
+    assert relay.rules('filter', 'FORWARD')[0] == ISOLATION
+    relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_C, IP3))
+    fwd = relay.rules('filter', 'FORWARD')
+    assert fwd[0] == ISOLATION and fwd.count(ISOLATION) == 1      # still first, not doubled
+    relay.run('apply_forward_rules')                                # setup again
+    fwd = relay.rules('filter', 'FORWARD')
+    assert fwd[0] == ISOLATION and fwd.count(ISOLATION) == 1
+
+
+def test_the_isolation_drop_goes_when_the_last_extra_box_goes(relay):
+    relay.ready()
+    base = relay.dump()
+    relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_B, IP2))
+    relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_C, IP3))
+    relay.run('cmd_remove_box %s' % KEY_B)
+    assert relay.rules('filter', 'FORWARD')[0] == ISOLATION         # box C is still extra
+    relay.run('cmd_remove_box %s' % KEY_C)
+    assert relay.dump() == base
+
+
+def test_setup_restores_the_isolation_drop_with_the_slot_rules(relay):
+    relay.ready()
+    relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_B, IP2))
+    relay.reset_rules()
+    relay.run('apply_forward_rules')
+    assert relay.rules('filter', 'FORWARD')[0] == ISOLATION
+
+
+def test_each_peer_may_only_use_its_own_tunnel_address(relay):
+    """Condition 1, part 2: the relay's wg peer for box B is its own /32, never a range."""
+    relay.ready()
+    relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_B, IP2))
+    relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_C, IP3))
+    peers = [c for c in relay.wg_calls() if c.startswith('set wg0 peer')]
+    assert peers == ['set wg0 peer %s allowed-ips 172.31.99.3/32' % KEY_B,
+                     'set wg0 peer %s allowed-ips 172.31.99.4/32' % KEY_C]
+    conf = (relay.wgdir / 'wg0.conf').read_text()
+    assert conf.count('AllowedIPs = 172.31.99.3/32') == 1 and conf.count('AllowedIPs = 172.31.99.4/32') == 1
+    assert '/24' not in conf.split('[Peer]', 1)[1]
+
+
+def test_masquerade_and_forward_rules_name_only_the_boxs_own_tunnel_address(relay):
+    """Condition 2: nothing a box 2+ owns matches another box's address."""
+    relay.ready()
+    relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_B, IP2))
+    own = [r for r in relay.rules('nat', 'POSTROUTING') + relay.rules('filter', 'FORWARD') if '172.31.99.3' in r]
+    assert own
+    assert not [r for r in own if '172.31.99.2' in r or '172.31.99.4' in r]
+    assert all('-d %s ' % IP2 in r for r in relay.rules('nat', 'PREROUTING') if 'DNAT' in r and '172.31.99.3' in r)
+
+
+@pytest.mark.parametrize('bad', [
+    'short', 'A' * 43, 'A' * 44, 'A' * 43 + '==', 'A' * 42 + ';=', 'A' * 43 + '=; touch /tmp/pwned',
+    '$(touch /tmp/pwned)' + 'A' * 24 + '=', 'A' * 20 + '\n' + 'A' * 22 + '=', '../' + 'A' * 40 + '=',
+])
+def test_a_key_that_is_not_a_wireguard_key_never_reaches_a_command_or_a_file(relay, bad):
+    """Condition 4: checked on both add-box paths and on remove-box, before anything is used."""
+    relay.ready()
+    before = relay.dump()
+    for call in ("cmd_add_box '%s'" % bad,
+                 "cmd_add_box '%s' --public-ip-private-addr %s" % (bad, IP2),
+                 "cmd_remove_box '%s'" % bad):
+        r = relay.run(call, check=False)
+        assert r.returncode != 0 and 'WireGuard public key' in r.stdout, call
+    assert relay.dump() == before and not relay.slots.exists()
+    assert not [c for c in relay.wg_calls() if 'pwned' in c]
+    assert 'pwned' not in (relay.wgdir / 'wg0.conf').read_text()
+    assert not pathlib.Path('/tmp/pwned').exists()
+
+
+@pytest.mark.parametrize('bad', ['', '0', '1', '17', '99', 'x', '2; id', '-3', '2 3', '$(id)', '１２'])
+def test_a_place_number_must_be_a_whole_number_in_range(relay, bad):
+    relay.ready()
+    relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_B, IP2))
+    before = relay.dump()
+    r = relay.run("cmd_remove_slot '%s'" % bad, check=False)
+    assert r.returncode != 0 and 'whole number from 2 to 16' in r.stdout
+    assert relay.dump() == before
+
+
+def test_address_option_cannot_smuggle_a_command(relay):
+    relay.ready()
+    for bad in ('10.0.0.60; touch /tmp/pwned2', '10.0.0.60 && id', '$(id)', '`id`', '10.0.0.60\n10.0.0.61'):
+        r = relay.run("cmd_add_box %s --public-ip-private-addr '%s'" % (KEY_B, bad), check=False)
+        assert r.returncode != 0, bad
+    assert not pathlib.Path('/tmp/pwned2').exists() and not relay.slots.exists()
+
+
+def test_list_boxes_and_remove_slot_work_by_number(relay):
+    relay.ready()
+    relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_B, IP2))
+    relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_C, IP3))
+    out = relay.run('cmd_list_boxes').stdout.splitlines()
+    assert out == ['BOX\t2\t172.31.99.3\t%s\t%s' % (IP2, KEY_B[:8]), 'BOX\t3\t172.31.99.4\t%s\t%s' % (IP3, KEY_C[:8])]
+    assert KEY_B not in '\n'.join(out)                  # only the start of a key is ever listed
+    r = relay.run('cmd_remove_slot 2')
+    assert 'Removed box slot 2' in r.stdout
+    assert relay.run('cmd_list_boxes').stdout.splitlines() == ['BOX\t3\t172.31.99.4\t%s\t%s' % (IP3, KEY_C[:8])]
+    r = relay.run('cmd_remove_slot 2', check=False)
+    assert r.returncode != 0 and 'No box has place 2' in r.stdout
+
+
 # ══ the console side: a box joins a relay that already has a box ═══════════════
 import ast
 import ipaddress
@@ -449,11 +561,12 @@ APP = (REPO / 'app.py').read_text(encoding='utf-8')
 _CONSOLE_CONSTS = ('_CONN_WG_IF', '_CONN_BOX_WG_IP', '_CONN_ANCHOR_WG_IP', '_CONN_WG_KEY_RE', '_CONN_TUNNEL_IP_RE',
                    '_CONN_RELAY_ERR_RE', '_CONN_ANCHOR_BOOTSTRAP_COMMIT', '_CONN_ANCHOR_BOOTSTRAP_SHA256',
                    '_CONN_ANCHOR_BOOTSTRAP_RAW', '_CONN_ANCHOR_KEY_PATH', '_CONN_SSH_USER_RE',
-                   '_connectivity_provision_status')
-_CONSOLE_FUNCS = ('_conn_wg_conf_path', '_conn_box_wg_ip', '_conn_validate_join_inputs', '_conn_relay_error',
+                   '_connectivity_provision_status', '_CONN_BOX_LINE_RE')
+_CONSOLE_FUNCS = ('_conn_forget_relay_key', '_run_connectivity_join_inner', '_conn_relay_admin',
+                  'connectivity_anchor_boxes_api', 'connectivity_anchor_boxes_remove_api', '_conn_wg_conf_path', '_conn_box_wg_ip', '_conn_validate_join_inputs', '_conn_relay_error',
                   '_conn_relay_remove_box', '_run_connectivity_join', '_conn_prov_log',
                   '_ct_video_bind_addrs', 'connectivity_anchor_disconnect_api',
-                  '_conn_validate_anchor_inputs')
+                  '_conn_validate_anchor_inputs', '_conn_reassert_relay')
 
 
 def _console():
@@ -470,6 +583,8 @@ def _console():
         'app': types.SimpleNamespace(route=lambda *a, **k: (lambda f: f)),
         'login_required': lambda f: f,
         'jsonify': lambda d: d,
+        'request': types.SimpleNamespace(get_json=lambda silent=True: ns['_posted']),
+        '_posted': {},
         'load_settings': lambda: dict(saved.get('settings', {})),
         'save_settings': lambda s: saved.__setitem__('settings', dict(s)),
         '_run_priv_chain': lambda *a, **k: None,
@@ -536,6 +651,89 @@ def test_join_gets_its_address_from_the_relay_and_saves_it():
                                box_wg_ip='172.31.99.3', keypair=(BOX_PRIV, BOX_PUB))]
     assert any('add-box %s --public-ip-private-addr 10.0.0.60' % BOX_PUB in x for x in calls)
     assert not any('remove-box' in x for x in calls)
+
+
+def _key_after(replies, configure_ok=True):
+    """Run a join and report whether the relay login is still on this box afterwards."""
+    holder = {}
+    calls, configured = [], []
+    c = _console()
+    keyfile = pathlib.Path(c['_CONN_ANCHOR_KEY_PATH'])
+    assert keyfile.exists()
+    c['_conn_anchor_ssh'] = _fake_relay(replies, calls)
+    c['_conn_gen_box_keypair'] = lambda: (True, BOX_PRIV, BOX_PUB, '')
+    c['_conn_configure_box_tunnel'] = (lambda *a, **k: (True, BOX_PUB, '')) if configure_ok else (lambda *a, **k: (False, '', 'wg-quick failed'))
+    c['_connectivity_provision_status'].update({'running': True, 'complete': False, 'error': '', 'log': []})
+    c['_run_connectivity_join']('203.0.113.9', 'ubuntu', '203.0.113.50', '10.0.0.60')
+    return keyfile.exists(), c, calls
+
+
+def test_a_box_that_joins_keeps_no_login_to_the_relay():
+    """Condition 3: the relay login is a general key. Box 2+ uses it once and deletes it,
+    so a compromised box 2 cannot rewrite the relay or cut off box 1."""
+    still_there, c, calls = _key_after(HAPPY)
+    assert c['_connectivity_provision_status']['error'] == ''
+    assert still_there is False
+    assert 'ssh_user' not in c['saved']['settings']['connectivity_anchor']
+
+
+def test_the_login_is_deleted_also_when_the_join_fails():
+    for replies, ok in ((HAPPY, False),
+                        (HAPPY[:3] + [('add-box', (False, '✗ nope'))], True),
+                        ([HAPPY[0], ('listen-port', (False, 'x'))], True),
+                        (HAPPY[:3] + [('add-box', (True, 'Slot: 1\nTunnel IP: 172.31.99.2\n'))], True)):
+        still_there, c, calls = _key_after(replies, configure_ok=ok)
+        assert still_there is False
+        assert c['_connectivity_provision_status']['error']
+
+
+def test_a_box_with_no_relay_login_cannot_reach_the_relay_at_all():
+    """A box 2+ (no key file) cannot list or free places, and a re-assert is not offered."""
+    c = _console()
+    c['saved']['settings'] = {'connectivity_anchor': {'anchor_ip': '203.0.113.9', 'slot': 2, 'box_wg_ip': '172.31.99.3'}}
+    c['_conn_anchor_ssh'] = lambda *a, **k: (_ for _ in ()).throw(AssertionError('ssh must not be tried'))
+    ok, out, err = c['_conn_relay_admin']('list-boxes')
+    assert ok is False and 'Only the first box' in err
+    c['saved']['settings'] = {'connectivity_anchor': {'anchor_ip': '203.0.113.9'}}      # box 1 but key gone
+    pathlib.Path(c['_CONN_ANCHOR_KEY_PATH']).unlink()
+    ok, out, err = c['_conn_relay_admin']('list-boxes')
+    assert ok is False and 'login is not on this box' in err
+
+
+def test_the_first_box_lists_and_frees_places_with_fixed_commands_only():
+    c = _console()
+    c['saved']['settings'] = {'connectivity_anchor': {'anchor_ip': '203.0.113.9', 'ssh_user': 'opc'}}
+    calls = []
+    out = 'BOX\t2\t172.31.99.3\t10.0.0.60\tBBBBBBBB\nBOX\t3\t172.31.99.4\t10.0.0.61\tCCCCCCCC\ngarbage line\n'
+    c['_conn_anchor_ssh'] = lambda ip, user, cmd, timeout=180: (calls.append((user, cmd)) or (True, out))
+    r = c['connectivity_anchor_boxes_api']()
+    assert r == {'success': True, 'boxes': [
+        {'slot': 2, 'tunnel_ip': '172.31.99.3', 'relay_private_ip': '10.0.0.60'},
+        {'slot': 3, 'tunnel_ip': '172.31.99.4', 'relay_private_ip': '10.0.0.61'}]}
+    assert calls == [('opc', 'sudo bash ~/connectivity-anchor-bootstrap.sh list-boxes')]
+    calls.clear()
+    c['_posted'] = {'slot': '3'}
+    r = c['connectivity_anchor_boxes_remove_api']()
+    assert r['success'] is True and 'Release that box' in r['note']
+    assert calls == [('opc', 'sudo bash ~/connectivity-anchor-bootstrap.sh remove-slot 3')]
+
+
+def test_freeing_a_place_takes_only_a_whole_number_from_2_to_16():
+    c = _console()
+    c['saved']['settings'] = {'connectivity_anchor': {'anchor_ip': '203.0.113.9'}}
+    c['_conn_anchor_ssh'] = lambda *a, **k: (_ for _ in ()).throw(AssertionError('ssh must not be tried'))
+    for bad in ('1', '17', '0', '-2', 'x', '2; id', '', None, 2.5e9, '$(id)'):
+        c['_posted'] = {'slot': bad}
+        r, status = c['connectivity_anchor_boxes_remove_api']()
+        assert status == 400 and r['success'] is False, bad
+
+
+def test_an_old_relay_script_is_reported_as_needing_an_update():
+    c = _console()
+    c['saved']['settings'] = {'connectivity_anchor': {'anchor_ip': '203.0.113.9'}}
+    c['_conn_anchor_ssh'] = lambda *a, **k: (False, 'Usage: x {setup|add-box <pubkey>|status}')
+    r, status = c['connectivity_anchor_boxes_api']()
+    assert status == 400 and 'needs updating' in r['error']
 
 
 def test_join_runs_setup_on_the_relays_own_port_not_one_the_operator_typed():
@@ -631,33 +829,25 @@ def test_caddy_video_listener_binds_this_boxs_own_tunnel_address():
     assert f({'connectivity_anchor': {'anchor_ip': '203.0.113.9'}}, '10.10.10.51') == '10.10.10.51 172.31.99.2'
 
 
-def test_disconnect_frees_the_relay_slot_only_for_boxes_after_the_first():
-    removed = []
+def test_disconnect_of_a_shared_box_says_how_to_free_its_place_and_its_ip():
     c = _console()
-    c['_conn_relay_remove_box'] = lambda ip, user, key: (removed.append((ip, user, key)) or (True, ''))
+    c['_conn_anchor_ssh'] = lambda *a, **k: (_ for _ in ()).throw(AssertionError('a box 2+ must not use ssh'))
     c['saved']['settings'] = {'connectivity_anchor': {
-        'anchor_ip': '203.0.113.9', 'slot': 2, 'box_pubkey': BOX_PUB, 'ssh_user': 'opc'}}
-    r = c['connectivity_anchor_disconnect_api']()
-    assert removed == [('203.0.113.9', 'opc', BOX_PUB)]
-    assert r['success'] is True and r['relay_slot_freed'] is True
-    assert 'connectivity_anchor' not in c['saved']['settings']
-
-    removed.clear()
-    c['saved']['settings'] = {'connectivity_anchor': {
-        'anchor_ip': '203.0.113.9', 'box_pubkey': BOX_PUB, 'ssh_user': 'ubuntu'}}   # box 1 / older box
-    r = c['connectivity_anchor_disconnect_api']()
-    assert removed == [] and r == {'success': True}
-
-
-def test_disconnect_says_so_when_the_relay_slot_could_not_be_freed():
-    c = _console()
-    c['_conn_relay_remove_box'] = lambda ip, user, key: (False, 'the relay SSH key is not on this box')
-    c['saved']['settings'] = {'connectivity_anchor': {
-        'anchor_ip': '203.0.113.9', 'slot': 3, 'box_pubkey': BOX_PUB, 'ssh_user': 'ubuntu'}}
+        'anchor_ip': '203.0.113.9', 'slot': 2, 'box_pubkey': BOX_PUB, 'box_wg_ip': '172.31.99.3'}}
     r = c['connectivity_anchor_disconnect_api']()
     assert r['success'] is True and r['relay_slot_freed'] is False
-    assert 'remove-box' in r['relay_note'] and 'not on this box' in r['relay_note']
-    assert 'connectivity_anchor' not in c['saved']['settings']        # the box itself is still disconnected
+    assert 'first box' in r['relay_note'] and 'release this box' in r['relay_note']
+    assert 'connectivity_anchor' not in c['saved']['settings']
+
+
+def test_disconnect_of_box_1_or_an_older_box_is_unchanged():
+    c = _console()
+    c['_conn_anchor_ssh'] = lambda *a, **k: (_ for _ in ()).throw(AssertionError('no relay call on disconnect'))
+    c['saved']['settings'] = {'connectivity_anchor': {
+        'anchor_ip': '203.0.113.9', 'box_pubkey': BOX_PUB, 'ssh_user': 'ubuntu'}}
+    r = c['connectivity_anchor_disconnect_api']()
+    assert r == {'success': True}
+    assert pathlib.Path(c['_CONN_ANCHOR_KEY_PATH']).exists()       # box 1 keeps its login, as before
 
 
 def test_verify_probes_this_boxs_own_public_address():
@@ -670,3 +860,46 @@ def test_join_route_refuses_when_a_relay_is_already_set():
     body = body.split('\n\n\n', 1)[0]
     assert "load_settings().get('connectivity_anchor')" in body and '409' in body
     assert before.rstrip().endswith('@login_required')
+
+
+def _tunnel_conf(**kw):
+    """Run the real _conn_configure_box_tunnel against fakes and return (result, conf text)."""
+    parts = []
+    for n in ast.parse(APP).body:
+        if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in (
+                '_CONN_WG_IF', '_CONN_BOX_WG_IP', '_CONN_ANCHOR_WG_IP', '_CONN_WG_KEY_RE', '_CONN_TUNNEL_IP_RE')
+                for t in n.targets):
+            parts.append(ast.get_source_segment(APP, n))
+        if isinstance(n, ast.FunctionDef) and n.name in ('_conn_wg_conf_path', '_conn_gen_box_keypair',
+                                                         '_conn_configure_box_tunnel'):
+            parts.append(ast.get_source_segment(APP, n))
+    written = {}
+
+    def priv_chain(chains, mode='and'):
+        if chains and chains[0][0] == 'install':
+            written['conf'] = pathlib.Path(chains[0][-2]).read_text()
+        return types.SimpleNamespace(returncode=0, stderr='')
+    ns = {'re': re, 'os': os, 'shutil': types.SimpleNamespace(which=lambda n: '/usr/bin/wg'),
+          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None}
+    exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
+    res = ns['_conn_configure_box_tunnel']('203.0.113.9', RELAY_PUB, 443, keypair=(BOX_PRIV, BOX_PUB), **kw)
+    return res, written.get('conf', '')
+
+
+def test_box_tunnel_config_uses_the_address_the_relay_gave():
+    res, conf = _tunnel_conf(box_wg_ip='172.31.99.3')
+    assert res == (True, BOX_PUB, '')
+    assert 'Address = 172.31.99.3/24' in conf and 'Address = 172.31.99.2' not in conf
+    assert 'AllowedIPs = 172.31.99.1/32' in conf             # the box can only reach the relay's tunnel address
+    assert 'Endpoint = 203.0.113.9:443' in conf and 'MTU = 1280' in conf and 'PersistentKeepalive = 25' in conf
+
+
+def test_box_tunnel_config_default_is_box_1s_address():
+    res, conf = _tunnel_conf()
+    assert res[0] is True and 'Address = 172.31.99.2/24' in conf
+
+
+def test_box_tunnel_config_refuses_an_address_outside_the_tunnel_network():
+    for bad in ('10.0.0.3', '172.31.99.3/24\nPostUp = id', '172.31.99.', 'x'):
+        res, conf = _tunnel_conf(box_wg_ip=bad)
+        assert res[0] is False and conf == '', bad
