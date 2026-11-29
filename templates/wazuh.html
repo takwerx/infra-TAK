@@ -56,7 +56,7 @@ textarea.t{height:120px}
 <input class="t" id="{{ prefix }}name" autocomplete="off" value="{{ wz_default_name }}">
 <label class="f">Log sources to send (none are sent unless you tick them)</label>
 {{ sources_box(prefix) }}
-<div class="row"><button class="btn btn-secondary" onclick="checkServer('{{ prefix }}')">Check server</button></div>
+<div class="row"><button class="btn btn-secondary" onclick="checkServer({{ prefix|tojson|forceescape }})">Check server</button></div>
 <div id="{{ prefix }}probe" style="margin-top:12px"></div>
 {% endmacro %}
 
