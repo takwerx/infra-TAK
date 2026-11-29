@@ -165,9 +165,24 @@ textarea.form-input{resize:vertical}
     <textarea class="form-input" id="anchor-ssh-key" rows="4" placeholder="Paste the private key text here" style="display:none;margin-bottom:16px;font-family:'JetBrains Mono',monospace;font-size:11px"></textarea>
     <label class="form-label">SSH username</label>
     <input class="form-input" id="anchor-ssh-user" value="ubuntu" style="margin-bottom:18px;max-width:200px">
+    <label style="display:flex;align-items:center;gap:8px;margin:0 0 12px;font-size:13px;color:var(--text-secondary);cursor:pointer">
+      <input type="checkbox" id="anchor-shared" onchange="toggleSharedRelay()">
+      This relay already carries another box. This box gets its own public IP on it.
+    </label>
+    <div id="anchor-shared-fields" style="display:none;margin-bottom:18px;background:rgba(6,182,212,.06);border:1px solid rgba(6,182,212,.25);border-radius:10px;padding:12px 16px">
+      <p style="font-size:12px;line-height:1.6;color:var(--text-secondary);margin:0 0 12px">
+        Clients tell the boxes apart by the address they dial, so each box needs its own public IP on the relay.
+        In your cloud console: add a <b>second private IP</b> to the relay's network card, then attach a new <b>public IP</b> to that private IP.
+        Enter both here. The box that is already on the relay is not changed.
+      </p>
+      <label class="form-label">This box's new public IP</label>
+      <input class="form-input" id="anchor-pub-ip" placeholder="e.g. 129.146.3.150" style="margin-bottom:14px;max-width:260px">
+      <label class="form-label">The relay's second private IP (the one that public IP points to)</label>
+      <input class="form-input" id="anchor-priv-ip" placeholder="e.g. 10.0.0.60" style="max-width:260px">
+    </div>
     <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
       <button class="btn btn-primary" id="anchor-provision-btn" onclick="provisionAnchor()">Set Up Relay</button>
-      <span style="font-size:11px;color:var(--text-dim)">port <input id="anchor-port" value="51820" style="width:64px;background:var(--bg-deep);border:1px solid var(--border);border-radius:6px;padding:5px 8px;color:var(--text-primary);font-size:12px;font-family:'JetBrains Mono',monospace"> · 51820 = carrier-safe default; 443 for restrictive venue firewalls. The relay serves both — but your cloud firewall must allow BOTH udp/51820 and udp/443, or switching strands the tunnel.</span>
+      <span id="anchor-port-note" style="font-size:11px;color:var(--text-dim)">port <input id="anchor-port" value="51820" style="width:64px;background:var(--bg-deep);border:1px solid var(--border);border-radius:6px;padding:5px 8px;color:var(--text-primary);font-size:12px;font-family:'JetBrains Mono',monospace"> · 51820 = carrier-safe default; 443 for restrictive venue firewalls. The relay serves both — but your cloud firewall must allow BOTH udp/51820 and udp/443, or switching strands the tunnel.</span>
     </div>
     <div class="log-box" id="anchor-provision-log" style="display:none"></div>
     </div>
@@ -411,9 +426,11 @@ function reconfigureRelay(ev){ if(ev) ev.preventDefault(); anchorReconfiguring =
 async function disconnectRelay(ev){
   if(ev) ev.preventDefault();
   if(!confirm('Disconnect this box from the relay? Friends will lose access until you reconnect.')) return;
-  try{ await fetch('/api/connectivity/anchor/disconnect', {method:'POST'}); }catch(e){}
+  let note = '';
+  try{ const dr = await fetch('/api/connectivity/anchor/disconnect', {method:'POST'}); const dd = await dr.json(); note = dd.relay_note || ''; }catch(e){}
   anchorReconfiguring = true; showRelayForm(true);
-  document.getElementById('anchor-status-line').innerHTML = '<span style="color:var(--text-dim)">Disconnected.</span>';
+  document.getElementById('anchor-status-line').innerHTML = '<span style="color:var(--text-dim)">Disconnected.</span>'
+    + (note ? ' <span style="color:var(--yellow)">' + esc(note) + '</span>' : '');
   refreshAnchorStatus();
 }
 async function refreshAnchorStatus(){
@@ -436,7 +453,8 @@ async function refreshAnchorStatus(){
       const detail = (connected ? 'Tunnel up · ' : 'Configured, waiting for handshake · ')
         + (d.endpoint || (d.anchor_ip ? d.anchor_ip + ':' + (d.wg_port||51820) : ''))
         + (d.handshake_secs != null ? ' · last handshake ' + fmtAge(d.handshake_secs) : '');
-      document.getElementById('anchor-connected-detail').textContent = detail;
+      document.getElementById('anchor-connected-detail').textContent = detail
+        + ((d.slot && d.slot > 1) ? ' · box ' + d.slot + ' on this relay — point your DNS names at ' + d.public_ip : '');
       // v10.1.10: relays built by an older console keep that version's setup. The
       // boot-time re-assert normally clears this before the operator ever sees it;
       // the banner is the fallback for a relay that was unreachable at startup.
@@ -493,6 +511,13 @@ function togglePaste(ev){
   if(ta.style.display === 'block') ta.focus();
 }
 let provPollTimer = null;
+function toggleSharedRelay(){
+  const on = document.getElementById('anchor-shared').checked;
+  document.getElementById('anchor-shared-fields').style.display = on ? 'block' : 'none';
+  // A box joining a relay uses the port that relay already runs; there is nothing to choose.
+  document.getElementById('anchor-port-note').style.display = on ? 'none' : 'inline';
+  document.getElementById('anchor-provision-btn').textContent = on ? 'Add This Box To The Relay' : 'Set Up Relay';
+}
 async function provisionAnchor(){
   const btn = document.getElementById('anchor-provision-btn');
   const log = document.getElementById('anchor-provision-log');
@@ -500,12 +525,18 @@ async function provisionAnchor(){
   const user = document.getElementById('anchor-ssh-user').value.trim() || 'ubuntu';
   const key = document.getElementById('anchor-ssh-key').value;
   const port = document.getElementById('anchor-port').value.trim() || '51820';
+  const shared = document.getElementById('anchor-shared').checked;
+  const pubIp = document.getElementById('anchor-pub-ip').value.trim();
+  const privIp = document.getElementById('anchor-priv-ip').value.trim();
   if(!ip || !key.trim()){ log.style.display='block'; log.textContent = 'Enter the relay IP and paste the SSH key first.'; return; }
+  if(shared && (!pubIp || !privIp)){ log.style.display='block'; log.textContent = 'Enter this box\'s new public IP and the relay\'s second private IP first.'; return; }
   btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Setting up…';
   log.style.display = 'block'; log.textContent = 'Starting…';
   try{
-    const r = await fetch('/api/connectivity/anchor/provision', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({anchor_ip: ip, ssh_user: user, ssh_private_key: key, wg_port: parseInt(port,10)})});
+    const r = await fetch(shared ? '/api/connectivity/anchor/join' : '/api/connectivity/anchor/provision', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(shared
+        ? {anchor_ip: ip, ssh_user: user, ssh_private_key: key, public_ip: pubIp, private_addr: privIp}
+        : {anchor_ip: ip, ssh_user: user, ssh_private_key: key, wg_port: parseInt(port,10)})});
     const d = await r.json();
     if(!d.success){ log.textContent = d.error || 'Failed to start.'; btn.disabled=false; btn.textContent='Set Up Relay Automatically'; return; }
     provPollTimer = setInterval(pollProvision, 1500);
