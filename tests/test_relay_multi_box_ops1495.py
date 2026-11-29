@@ -304,6 +304,45 @@ def test_refuses_an_address_that_would_break_box_1_or_does_not_exist(relay, bad,
     assert not relay.slots.exists()
 
 
+@pytest.mark.parametrize('bad, why', [
+    ('10.0.0.1', 'gateway'),                  # the subnet's gateway (also the default route's "via")
+    ('10.0.0.0', 'network or broadcast'),
+    ('10.0.0.255', 'network or broadcast'),
+    ('10.0.1.60', 'outside the relay card'),  # private, but another subnet
+    ('192.168.1.50', 'outside the relay card'),
+    ('172.20.4.4', 'outside the relay card'),
+])
+def test_refuses_the_gateway_the_network_or_broadcast_address_and_other_subnets(relay, bad, why):
+    """Security change a (ops #1495): the address is put on the relay's card. The gateway would
+    cut the relay off from its route and every box behind it would go offline."""
+    relay.ready()
+    before = relay.dump()
+    r = relay.run('cmd_add_box %s --public-ip-private-addr "%s"' % (KEY_B, bad), check=False)
+    assert r.returncode != 0
+    assert why in r.stdout
+    assert relay.dump() == before
+    assert not relay.slots.exists()
+    assert relay.addrs() == []
+
+
+def test_refuses_when_the_cards_subnet_cannot_be_read(relay):
+    """Fail closed: if the relay's card cannot be read, nothing is added."""
+    relay.ready()
+    before = relay.dump()
+    broken = relay.tmp / 'bin' / 'ip'
+    broken.write_text('#!/bin/sh\nexit 1\n')
+    r = relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_B, IP2), check=False)
+    assert r.returncode != 0 and 'cannot be checked' in r.stdout
+    assert relay.dump() == before and not relay.slots.exists()
+
+
+def test_a_normal_second_ip_in_the_cards_subnet_is_still_accepted(relay):
+    relay.ready()
+    for ip in ('10.0.0.2', '10.0.0.60', '10.0.0.254'):
+        r = relay.run('slot_ip_ok %s' % ip, check=False)
+        assert r.returncode == 0, r.stdout
+
+
 def test_refuses_an_ip_that_belongs_to_another_box(relay):
     relay.ready()
     relay.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_B, IP2))
@@ -331,7 +370,7 @@ def test_a_full_relay_says_so(relay):
     relay.ready()
     lines = ''.join('%d\t172.31.99.%d\t10.1.%d.5\tKEY%d\n' % (n, n + 1, n, n) for n in range(2, 17))
     relay.slots.write_text(lines)
-    r = relay.run('cmd_add_box %s --public-ip-private-addr 10.9.9.9' % KEY_B, check=False)
+    r = relay.run('cmd_add_box %s --public-ip-private-addr 10.0.0.9' % KEY_B, check=False)
     assert r.returncode != 0 and 'already carries 16 boxes' in r.stdout
 
 
@@ -562,7 +601,7 @@ _CONSOLE_CONSTS = ('_CONN_WG_IF', '_CONN_BOX_WG_IP', '_CONN_ANCHOR_WG_IP', '_CON
                    '_CONN_RELAY_ERR_RE', '_CONN_ANCHOR_BOOTSTRAP_COMMIT', '_CONN_ANCHOR_BOOTSTRAP_SHA256',
                    '_CONN_ANCHOR_BOOTSTRAP_RAW', '_CONN_ANCHOR_KEY_PATH', '_CONN_SSH_USER_RE',
                    '_connectivity_provision_status', '_CONN_BOX_LINE_RE')
-_CONSOLE_FUNCS = ('_conn_forget_relay_key', '_run_connectivity_join_inner', '_conn_relay_admin',
+_CONSOLE_FUNCS = ('_conn_forget_relay_key', '_startup_forget_relay_key_on_extra_box', '_run_connectivity_join_inner', '_conn_relay_admin',
                   'connectivity_anchor_boxes_api', 'connectivity_anchor_boxes_remove_api', '_conn_wg_conf_path', '_conn_box_wg_ip', '_conn_validate_join_inputs', '_conn_relay_error',
                   '_conn_relay_remove_box', '_run_connectivity_join', '_conn_prov_log',
                   '_ct_video_bind_addrs', 'connectivity_anchor_disconnect_api',
@@ -595,6 +634,7 @@ def _console():
     keyfile = pathlib.Path(tempfile.mkdtemp(prefix='relaykey-')) / 'infratak_anchor'
     keyfile.write_text('key')
     ns['_CONN_ANCHOR_KEY_PATH'] = str(keyfile)
+    ns['_CONN_JOIN_MARKER_PATH'] = str(keyfile) + '.join-pending'
     return ns
 
 
@@ -686,6 +726,52 @@ def test_the_login_is_deleted_also_when_the_join_fails():
         still_there, c, calls = _key_after(replies, configure_ok=ok)
         assert still_there is False
         assert c['_connectivity_provision_status']['error']
+
+
+def _startup_with(settings, marker=False):
+    c = _console()
+    c['saved']['settings'] = settings
+    keyfile = pathlib.Path(c['_CONN_ANCHOR_KEY_PATH'])
+    if marker:
+        pathlib.Path(c['_CONN_JOIN_MARKER_PATH']).write_text('join in progress\n')
+    c['_startup_forget_relay_key_on_extra_box']()
+    return keyfile.exists(), pathlib.Path(c['_CONN_JOIN_MARKER_PATH']).exists()
+
+
+def test_startup_deletes_the_relay_login_of_a_box_in_slot_2_or_more():
+    """Security change b (ops #1495): a restart or power loss in the middle of a join skips the
+    `finally`; the next start-up must still remove the general relay login from box 2+."""
+    for slot in (2, 3, 16, '2'):
+        key_there, _ = _startup_with({'connectivity_anchor': {'anchor_ip': '203.0.113.9', 'slot': slot}})
+        assert key_there is False, 'slot %r kept the relay login' % (slot,)
+
+
+def test_startup_deletes_the_login_when_a_join_was_cut_off_before_the_slot_was_saved():
+    key_there, marker = _startup_with({}, marker=True)
+    assert key_there is False and marker is False
+
+
+def test_startup_keeps_the_login_of_box_1_and_of_a_box_with_no_relay_yet():
+    """Box 1 (slot 1, or no slot as on every old release) re-asserts the relay and needs its key."""
+    for settings in ({'connectivity_anchor': {'anchor_ip': '203.0.113.9'}},
+                     {'connectivity_anchor': {'anchor_ip': '203.0.113.9', 'slot': 1}},
+                     {'connectivity_anchor': {'anchor_ip': '203.0.113.9', 'slot': 'junk'}},
+                     {}):
+        key_there, _ = _startup_with(settings)
+        assert key_there is True, settings
+
+
+def test_a_finished_join_leaves_no_marker_behind():
+    still_there, c, calls = _key_after(HAPPY)
+    assert not pathlib.Path(c['_CONN_JOIN_MARKER_PATH']).exists()
+    still_there, c, calls = _key_after(HAPPY, configure_ok=False)
+    assert not pathlib.Path(c['_CONN_JOIN_MARKER_PATH']).exists()
+
+
+def test_the_console_runs_the_key_cleanup_at_start_up_before_the_relay_re_assert():
+    i = APP.index('_startup_forget_relay_key_on_extra_box()\n')
+    j = APP.index('target=_startup_reassert_relay')
+    assert 0 < i < j
 
 
 def test_a_box_with_no_relay_login_cannot_reach_the_relay_at_all():

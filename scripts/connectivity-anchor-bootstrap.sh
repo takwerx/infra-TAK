@@ -515,6 +515,57 @@ slot_ip_ok() {
         echo "✗ ${addr} is the relay's MAIN address, which belongs to box 1. Use the second private IP."
         return 1
     fi
+    slot_ip_in_card_subnet "$addr" || return 1
+    return 0
+}
+
+# Dotted IPv4 -> integer (the caller has already checked the format).
+ip_to_int() {
+    local a b c d
+    IFS=. read -r a b c d <<<"$1"
+    echo $(( (10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d ))
+}
+
+# The address must sit inside the relay card's own subnet and must not be that subnet's
+# network address, broadcast address or gateway. A typo like the gateway would be put on
+# the card and the relay would lose its route out (every box behind it goes offline).
+# If the card's subnet cannot be read, refuse: a wrong address here is worse than a retry.
+slot_ip_in_card_subnet() {
+    local addr="$1" pip nic cidr plen gw mask net bcast v
+    pip=$(primary_ip); nic=$(nic_name)
+    if [ -z "$pip" ] || [ -z "$nic" ]; then
+        echo "✗ Cannot read the relay's network card, so ${addr} cannot be checked. Nothing was changed."
+        return 1
+    fi
+    cidr=$(ip -o -4 addr show dev "$nic" 2>/dev/null | awk -v p="$pip" '{for(i=1;i<NF;i++) if($i=="inet"){split($(i+1),a,"/"); if(a[1]==p){print $(i+1); exit}}}')
+    plen="${cidr#*/}"
+    if ! [[ "$cidr" == */* && "$plen" =~ ^[0-9]{1,2}$ ]] || [ "$plen" -lt 8 ] || [ "$plen" -gt 30 ]; then
+        echo "✗ Cannot read the relay card's subnet, so ${addr} cannot be checked. Nothing was changed."
+        return 1
+    fi
+    mask=$(( (0xFFFFFFFF << (32 - plen)) & 0xFFFFFFFF ))
+    net=$(( $(ip_to_int "$pip") & mask ))
+    bcast=$(( net | (~mask & 0xFFFFFFFF) ))
+    v=$(ip_to_int "$addr")
+    if [ "$v" -lt "$net" ] || [ "$v" -gt "$bcast" ]; then
+        echo "✗ ${addr} is outside the relay card's own subnet (${cidr}). Use the second private IP you gave the card in the cloud console."
+        return 1
+    fi
+    if [ "$v" -eq "$net" ] || [ "$v" -eq "$bcast" ]; then
+        echo "✗ ${addr} is the subnet's network or broadcast address. Use the second private IP you gave the card."
+        return 1
+    fi
+    gw=$(ip -o -4 route show to default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="via"){print $(i+1); exit}}')
+    if [ -n "$gw" ] && [ "$addr" = "$gw" ]; then
+        echo "✗ ${addr} is the subnet's gateway. Adding it to the card would cut the relay off. Use the second private IP you gave the card."
+        return 1
+    fi
+    # The first usable address is the gateway on every major cloud even when no default
+    # route names it (OCI, AWS, Azure all reserve .1 in the subnet).
+    if [ "$v" -eq $((net + 1)) ]; then
+        echo "✗ ${addr} is the first address of the subnet, which the cloud keeps for its gateway. Use the second private IP you gave the card."
+        return 1
+    fi
     return 0
 }
 

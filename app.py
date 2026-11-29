@@ -19167,6 +19167,32 @@ def _conn_relay_remove_box(anchor_ip, ssh_user, box_pub):
     return ok, ('' if ok else _conn_relay_error(out))
 
 
+_CONN_JOIN_MARKER_PATH = _CONN_ANCHOR_KEY_PATH + '.join-pending'
+
+
+def _startup_forget_relay_key_on_extra_box():
+    """Boot-time: a box that only shares a relay (slot 2 or more) must not hold the relay login.
+
+    The join deletes the key in a `finally`, which a console restart or power loss skips.
+    So at start-up: if settings say slot >= 2, or a join was in progress when the console
+    stopped, delete the key. Box 1 (slot 1 or no slot) keeps its key. Never raises."""
+    try:
+        a = (load_settings().get('connectivity_anchor') or {})
+        try:
+            slot = int(a.get('slot') or 1)
+        except (TypeError, ValueError):
+            slot = 1
+        pending = os.path.exists(_CONN_JOIN_MARKER_PATH)
+        if (slot >= 2 or pending) and os.path.exists(_CONN_ANCHOR_KEY_PATH):
+            _conn_forget_relay_key()
+            print("Startup migration: deleted the relay login from a box that only shares a relay",
+                  flush=True)
+        if pending:
+            os.remove(_CONN_JOIN_MARKER_PATH)
+    except Exception as e:
+        print("Startup migration: relay key cleanup error (non-fatal): %s" % e, flush=True)
+
+
 def _conn_forget_relay_key():
     """Delete the relay login (the uploaded .key) from this box. Never raises."""
     try:
@@ -19183,11 +19209,24 @@ def _run_connectivity_join(anchor_ip, ssh_user, public_ip, private_addr):
     only shares the relay must not keep it: a compromised box 2 could rewrite the relay and
     cut off box 1 (and trap 2: each box re-asserting the relay from its own view). So it is
     used for this one run and deleted at the end, whether the run worked or not. Only the
-    first box keeps its key; it is the one that re-asserts and frees places."""
+    first box keeps its key; it is the one that re-asserts and frees places.
+
+    A restart or power loss in the middle of the run skips the `finally`. The marker file
+    tells the next start-up that this key belonged to a join (see
+    _startup_forget_relay_key_on_extra_box)."""
     try:
+        try:
+            with open(_CONN_JOIN_MARKER_PATH, 'w') as _mf:
+                _mf.write('join in progress\n')
+        except Exception:
+            pass
         _run_connectivity_join_inner(anchor_ip, ssh_user, public_ip, private_addr)
     finally:
         _conn_forget_relay_key()
+        try:
+            os.remove(_CONN_JOIN_MARKER_PATH)
+        except OSError:
+            pass
 
 
 def _run_connectivity_join_inner(anchor_ip, ssh_user, public_ip, private_addr):
@@ -132545,6 +132584,9 @@ def _startup_migrations():
         # (console-path delivery — relay-side fixes can't require the operator to
         # SSH). Threaded: an unreachable relay must not delay startup. No-op once
         # the stamped SHA matches, so this is one SSH on the upgrade boot only.
+        # ops #1495: a box that only shares a relay (slot 2+) holds no relay login. Runs
+        # first, and is two file checks, so it is not threaded.
+        _startup_forget_relay_key_on_extra_box()
         try:
             threading.Thread(target=_startup_reassert_relay, daemon=True,
                              name='relay-reassert').start()

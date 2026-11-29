@@ -347,6 +347,7 @@ One relay can carry more than one box, up to 16. Each extra box needs **its own 
 What to know:
 
 - **The new box keeps no login to the relay.** The relay key is a general login for the VM. The new box uses it once and deletes it. Only the first box keeps its key; it is the one that updates the relay and frees places (*Connectivity* > *Other boxes on this relay*).
+- **Share one relay only between boxes of the same operator.** The first box's operator has root on the relay, so they can cut off or redirect every other box on it. Boxes that belong to different organisations need their own relays.
 - **Boxes cannot reach each other through the relay.** Each box can only use its own tunnel address, and the relay drops traffic that comes in on the tunnel and goes out on it.
 - **Removing a box:** *Disconnect* on that box, then *Free this place* on the first box, then release the extra public IP in your cloud console. Until you release it, that address answers with the relay's first box.
 - **Every client of every box shows up on the box as the relay** (`172.31.99.1`), as for one box. A fail2ban ban of that address blocks everyone behind that box.
