@@ -66901,17 +66901,30 @@ def cesium_tiles_upload_folder():
 @login_required
 def cesium_tiles_delete(name):
     import shutil
-    import re as _re_ctd
-    if not _re_ctd.match(r'^[A-Za-z0-9_\-]+$', name):
+    # The page lists every folder that holds a tileset.json, including ones made by hand with
+    # spaces, dots or quotes in the name (ops #1483), so Delete accepts any ONE folder name.
+    # It refuses an empty name, '.', '..', a path separator and a NUL byte. The target is
+    # joined to the real path of the tiles folder, normalised, and must be its direct child.
+    if (not name or name in ('.', '..') or '/' in name or os.sep in name
+            or '\x00' in name or os.path.basename(name) != name):
         return jsonify({'success': False, 'error': 'Invalid dataset name'})
-    ct_dir = _cesium_dir()
-    target = os.path.join(ct_dir, name)
+    ct_dir = os.path.realpath(_cesium_dir())
+    target = os.path.normpath(os.path.join(ct_dir, name))
     # Prevent path traversal
-    if not os.path.abspath(target).startswith(os.path.abspath(ct_dir)):
+    if not target.startswith(ct_dir + os.sep) or os.path.dirname(target) != ct_dir:
         return jsonify({'success': False, 'error': 'Invalid path'})
-    if not os.path.isdir(target):
-        return jsonify({'success': False, 'error': 'Dataset not found'})
-    shutil.rmtree(target)
+    try:
+        if os.path.islink(target):
+            # Never follow a link: remove the link only, not what it points to.
+            os.unlink(target)
+        elif os.path.isdir(target):
+            shutil.rmtree(target)
+        else:
+            return jsonify({'success': False, 'error': 'Dataset not found'})
+    except OSError as e:
+        # The reason goes to the console log, not to the page.
+        print('[cesium-tiles] delete of a dataset folder failed: %s' % (e.strerror or 'error'), flush=True)
+        return jsonify({'success': False, 'error': 'Could not delete the dataset folder (see the console log)'})
     settings = load_settings()
     return jsonify({'success': True, 'datasets': _cesium_list_datasets(settings)})
 
