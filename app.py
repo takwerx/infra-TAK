@@ -15177,6 +15177,20 @@ def takserver_external_db_provision():
             return jsonify({'success': False, 'log': log, 'error': f'Could not create user {app_user}: {out}'}), 500
         plog(f'  ✓ Created user {app_user}')
 
+    # Step 2b: the app user OWNS the database, as TAK's own takserver-setup-db.sh makes it
+    # (`createdb --owner=martiuser`). Step 1b creates it as the admin, and only the owner
+    # (or a superuser) may DROP DATABASE - so Uninstall, which can only connect with the
+    # stored app-user credentials, failed with "must be owner of database" and left the
+    # database behind. Also applied to an existing database, so re-running Provision fixes
+    # a box provisioned before this. Non-fatal: TAK runs either way; only cleanup needs it.
+    ok, out = run_sql(f'ALTER DATABASE {db_name} OWNER TO {app_user};', 'db owner', use_db='postgres')
+    if ok:
+        plog(f'  ✓ {db_name} is owned by {app_user}')
+    else:
+        plog(f'  △ Could not make {app_user} the owner of {db_name} ({out}). TAK Server is '
+             f'unaffected, but Uninstall will not be able to drop the database - an admin '
+             f'will have to.')
+
     # Step 3: Grant database privileges (connect to postgres to issue GRANT ON DATABASE)
     plog(f'  Granting privileges on database {db_name} to {app_user}...')
     ok, out = run_sql(f'GRANT ALL PRIVILEGES ON DATABASE {db_name} TO {app_user};', 'grant db', use_db='postgres')
@@ -105845,8 +105859,31 @@ def takserver_uninstall():
     # signal-anything primitive). `loginctl` is, and terminate-user is the correct
     # systemd answer anyway: it takes down the user's manager and every session scope,
     # which is exactly where those orphans live. disable-linger stops it coming back.
-    _run_priv_chain([['loginctl', 'terminate-user', 'tak'],
-                     ['loginctl', 'disable-linger', 'tak']], 'seq', timeout=60)
+    #
+    # terminate-user is not enough on its own. TAK's init script starts its JVMs via
+    # `su tak`, so each lives in a login-session scope; when that su session ends logind
+    # marks the scope `abandoned` (state `closing`) and leaves the process running, and
+    # terminate-user skips abandoned scopes. `systemctl stop takserver` does not stop
+    # takserver-retention.sh either, so every restart leaks one more retention JVM into
+    # an abandoned scope. Measured on Ubuntu 24.04 / systemd 255, TAK 5.8-RELEASE105,
+    # 2026-11-29: two survived terminate-user for 60 s+. Stopping the user's slice stops
+    # every scope in it, abandoned or not. The SIGKILL goes first because a JVM can sit
+    # out the 90 s stop timeout; the kill exits 1 on recent systemd ("Failed to send
+    # signal ... to auxiliary processes") even though every process is gone, so its
+    # return code is not used - the `stop` is the guarantee, and is instant after it.
+    _tak_slice_chain = [['loginctl', 'terminate-user', 'tak'],
+                        ['loginctl', 'disable-linger', 'tak']]
+    try:
+        import pwd as _pwd_u
+        _tak_slice = f'user-{_pwd_u.getpwnam("tak").pw_uid}.slice'
+        _tak_slice_chain += [['systemctl', 'kill', '--signal=SIGKILL', _tak_slice],
+                             ['systemctl', 'stop', _tak_slice]]
+    except KeyError:
+        pass  # no tak user: nothing of theirs can be running
+    try:
+        _run_priv_chain(_tak_slice_chain, 'seq', timeout=150)
+    except subprocess.TimeoutExpired:
+        pass  # the process count below reports what is left
     subprocess.run('pkill -9 -f takserver 2>/dev/null; true', shell=True, capture_output=True)
     time.sleep(3)
     _tak_left = subprocess.run("ps -u tak -o pid= 2>/dev/null | wc -l",
@@ -105937,6 +105974,7 @@ def takserver_uninstall():
         # External / managed DB: use stored martiuser credentials to drop the cot database.
         # martiuser was granted azure_pg_admin (Azure) or rds_superuser (AWS) during provisioning
         # so it has permission to drop databases it doesn't own.
+        # On a self-hosted PostgreSQL it has neither, so Provision makes martiuser the owner.
         edb = tak_cfg.get('external_db', {})
         edb_host = (edb.get('host') or '').strip()
         edb_port = int(edb.get('port') or 5432)
