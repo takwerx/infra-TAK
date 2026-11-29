@@ -387,6 +387,26 @@ def test_a_failed_enrollment_says_not_enrolled_and_stopped_and_an_enrolled_one_s
         assert broker.actions()[-2:] == ['drop_password', 'lock'] and 'wazuh' not in store
 
 
+def test_the_card_never_says_connected_for_an_agent_with_no_key(tmp_path, monkeypatch):
+    """Box test, Nov 28 (ops #1421): after a refused enrollment on the old code the card said
+    connected=True with enrolled=False, because an older 'Connected to the server' line was still in the log."""
+    class Broker(FakeBroker):
+        enrolled = False
+
+        def __call__(self, req, timeout=900):
+            r = super().__call__(req, timeout)
+            if req.get('action') == 'verify':
+                r['enrolled'] = self.enrolled
+            return r
+    for enrolled in (False, True):
+        broker = Broker()                       # the log holds 'Connected to the server' in both cases
+        broker.enrolled = enrolled
+        ctx, _store = _wire(monkeypatch, tmp_path, broker)
+        monkeypatch.setattr(W, 'unit_active', lambda c: True)
+        st = W.status(ctx)
+        assert st['enrolled'] is enrolled and st['connected'] is enrolled
+
+
 def test_wait_connected_needs_enrolled_and_a_connection_newer_than_the_last_loss(tmp_path, monkeypatch):
     log = 'Connected to the server\nLost connection with manager'
     assert W._connected(log) is False and W._connected('Lost connection\nConnected to the server (x)') is True

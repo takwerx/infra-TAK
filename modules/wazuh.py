@@ -322,7 +322,8 @@ def status(ctx):
         out['enrolled'] = bool(v.get('enrolled'))
         out['problems'] = list(v.get('problems') or [])
         out['lockdown_ok'] = not out['problems']
-        out['connected'] = bool(out['running'] and v.get('connected'))
+        # an agent with no key is not connected, whatever an old "Connected" line in the log still says
+        out['connected'] = bool(out['running'] and out['enrolled'] and v.get('connected'))
         out['log'] = v.get('log', '')[-2000:]
     return out
 
