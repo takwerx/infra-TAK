@@ -18942,8 +18942,8 @@ def connectivity_anchor_disconnect_api():
 # remote code (CLAUDE.md supply-chain rule). WHEN YOU EDIT connectivity-anchor-
 # bootstrap.sh: commit it, then update BOTH the commit SHA in the URL and the digest
 # below (`git show <sha>:scripts/connectivity-anchor-bootstrap.sh | shasum -a 256`).
-_CONN_ANCHOR_BOOTSTRAP_COMMIT = 'ff8c12efd2a3a710f50f602d9ebc3cc173b0ffe5'
-_CONN_ANCHOR_BOOTSTRAP_SHA256 = '6f51526762ed0ab4133772d49ca30bc2a84c5c39f47bf5f42ab233c18a70b741'
+_CONN_ANCHOR_BOOTSTRAP_COMMIT = '6caa9c24cd123f74ac6ef84577c9fbf035cd36a8'
+_CONN_ANCHOR_BOOTSTRAP_SHA256 = '1312bdecef0df2af1a2a4691df73407ded37144179e837b9c394c252eabf1360'
 _CONN_ANCHOR_BOOTSTRAP_RAW = ('https://raw.githubusercontent.com/takwerx/infra-TAK/'
                               + _CONN_ANCHOR_BOOTSTRAP_COMMIT
                               + '/scripts/connectivity-anchor-bootstrap.sh')
