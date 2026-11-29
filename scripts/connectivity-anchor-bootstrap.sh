@@ -153,6 +153,22 @@ ipt_ensure() {
     fi
 }
 
+# Make the rules survive a reboot. A fresh cloud image can hold no package list for "universe",
+# where iptables-persistent lives: the install then failed with the error hidden, and every rule
+# was gone after the first reboot (ops #1495 box test on a fresh Ubuntu 22.04 relay). So refresh
+# the list first, and say so when the package still cannot be had.
+ensure_persistence() {
+    command -v netfilter-persistent >/dev/null 2>&1 && return 0
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq >/dev/null 2>&1 || true
+    fi
+    DEBIAN_FRONTEND=noninteractive pkg_install iptables-persistent >/dev/null 2>&1 || true
+    if ! command -v netfilter-persistent >/dev/null 2>&1 && [ ! -f /etc/sysconfig/iptables ]; then
+        echo "! The relay rules cannot be saved here (no iptables-persistent), so they are gone after a reboot. Run the relay re-assert, or install iptables-persistent by hand."
+    fi
+    return 0
+}
+
 persist_iptables() {
     if command -v netfilter-persistent >/dev/null 2>&1; then
         netfilter-persistent save >/dev/null 2>&1 || true
@@ -460,9 +476,7 @@ EOF
     apply_forward_rules
     write_prober
     # Persist the DNAT/forward/INPUT rules across reboots (Oracle images don't by default).
-    if ! command -v netfilter-persistent >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive pkg_install iptables-persistent >/dev/null 2>&1 || true
-    fi
+    ensure_persistence
     persist_iptables
     local pub_ip; pub_ip=$(public_ip)
     echo ""
