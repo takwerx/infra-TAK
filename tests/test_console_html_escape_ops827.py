@@ -320,7 +320,9 @@ document.querySelector = function(sel){
 
 def _mfa_row_html(user):
     src = _read('templates/authentik.html')
-    program = (BROWSER + _function(src, 'escapeHtml') + '\n' + _function(src, 'renderMfaRow') + '\n'
+    # ops #897: renderMfaRow() makes the user number a number with mfaPk() first.
+    program = (BROWSER + _function(src, 'escapeHtml') + '\n' + _function(src, 'mfaPk') + '\n'
+               + _function(src, 'renderMfaRow') + '\n'
                + '__out({row: renderMfaRow(%s)});\n' % json.dumps(user))
     return _run(program)['row']
 

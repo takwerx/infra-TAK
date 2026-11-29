@@ -14190,6 +14190,36 @@ def _rollback_redis_hazard_here(console_dir, ref, label):
         return ''
 
 
+def _rollback_print_hazard(console_dir, ref, label, print_routed, file_needs_expansion):
+    """Plain words when the older release `ref` would drop this box's /print-api route, else ''.
+    ops #1468: TAK Portal's Print file names its depends_on services as ${PRINT_API_SERVICE:-api}
+    and so on. A release before 10.3.0 (no `_cloudtak_compose_interpolate`) reads those names as
+    they stand, decides Print "can't be started" at its start, removes infra-TAK's Print settings
+    and the /print-api route from the Caddyfile. The Print container keeps running, but the
+    CloudTAK map site answers /print-api with its own web page until Update Now. The older code
+    cannot be changed, so say it first. `print_routed`: infra-TAK routes /print-api on this box
+    today; `file_needs_expansion`: TAK Portal's Print file holds such entries."""
+    if not (print_routed and file_needs_expansion):
+        return ''
+    if _console_release_app_has(console_dir, ref, 'def _cloudtak_compose_interpolate(') is not False:
+        return ''              # that release reads those names (True), or git cannot say (None)
+    return (f'{label} cannot read the Print plugin file that TAK Portal put on this server. After the '
+            'rollback, the /print-api address on the CloudTAK map shows the CloudTAK web page instead '
+            'of Print, until you press Update Now again.')
+
+
+def _rollback_print_hazard_here(console_dir, ref, label):
+    """_rollback_print_hazard with this box's own answers. Never raises: no answer, no warning."""
+    try:
+        routed = bool(_cloudtak_print_caddy(load_settings())[0])
+        if not routed:
+            return ''
+        return _rollback_print_hazard(console_dir, ref, label, routed,
+                                      _cloudtak_print_file_needs_expansion(os.path.expanduser('~/CloudTAK')))
+    except Exception:
+        return ''
+
+
 def _rollback_pin_message(label, changes, hazards=()):
     """Plain words for the operator: what the older release puts back by itself, and what it
     would break on this server."""
@@ -14221,7 +14251,8 @@ def console_rollback_preview_api():
         changes = _rollback_pin_changes(console_dir, ref, channel, globals())
     except Exception:
         changes = []
-    hazards = [h for h in (_rollback_redis_hazard_here(console_dir, ref, label),) if h]
+    hazards = [h for h in (_rollback_redis_hazard_here(console_dir, ref, label),
+                           _rollback_print_hazard_here(console_dir, ref, label)) if h]
     return jsonify({'ok': True, 'available': True, 'label': label,
                     'changes': [{'name': n, 'now': a, 'then': b} for n, a, b in changes],
                     'hazards': hazards,
@@ -14264,6 +14295,7 @@ def console_rollback_api():
         # What the older release will need (read from git, before anything moves).
         orig_ref = _rollback_current_ref(console_dir)
         redis_hazard = _rollback_redis_hazard_here(console_dir, target, f'Version {label}')
+        print_hazard = _rollback_print_hazard_here(console_dir, target, f'Version {label}')   # ops #1468
         # 2. Check out FIRST. If this fails nothing else has been touched.
         checkout_r = _rollback_git(console_dir, ['checkout', '--force', target])
         if checkout_r.returncode != 0:
@@ -14331,7 +14363,7 @@ def console_rollback_api():
                 f'Version {label}',
                 _rollback_pin_changes(console_dir, target,
                                       (s.get('update_channel') or 'main').strip().lower(), globals()),
-                [redis_hazard])
+                [redis_hazard, print_hazard])
         except Exception:
             pin_note = ''
         _detached_console_restart()
@@ -60851,6 +60883,23 @@ def _cloudtak_print_problem(ct_dir):
     return ''
 
 
+def _cloudtak_print_file_needs_expansion(ct_dir):
+    """True when TAK Portal's Print file names a depends_on service as a ${NAME:-default} entry
+    (the Print plugin since clptak/cloudtak-plugin-print PRs #3/#4, ops #235). A console release
+    before 10.3.0 cannot read those (ops #1468). False when there is no file, it can't be read,
+    or every name is plain. Reads only."""
+    try:
+        import yaml as _yaml
+        with open(os.path.join(ct_dir, _CLOUDTAK_PRINT_PLUGIN_COMPOSE), encoding='utf-8') as f:
+            plug = _yaml.safe_load(f) or {}
+        svcs = plug.get('services') if isinstance(plug, dict) else None
+        svc = svcs.get(CLOUDTAK_PRINT_SERVICE) if isinstance(svcs, dict) else None
+        deps = svc.get('depends_on') if isinstance(svc, dict) else None
+        return any('$' in str(n) for n in (list(deps) if isinstance(deps, (list, dict)) else []))
+    except Exception:
+        return False
+
+
 def _cloudtak_print_containers(ct_dir):
     """[(name, [config files], ports)] for the running cloudtak-print containers of the CloudTAK
     project (`ports` is docker's own published-ports text), or None when CloudTAK isn't running
@@ -66875,17 +66924,30 @@ def cesium_tiles_upload_folder():
 @login_required
 def cesium_tiles_delete(name):
     import shutil
-    import re as _re_ctd
-    if not _re_ctd.match(r'^[A-Za-z0-9_\-]+$', name):
+    # The page lists every folder that holds a tileset.json, including ones made by hand with
+    # spaces, dots or quotes in the name (ops #1483), so Delete accepts any ONE folder name.
+    # It refuses an empty name, '.', '..', a path separator and a NUL byte. The target is
+    # joined to the real path of the tiles folder, normalised, and must be its direct child.
+    if (not name or name in ('.', '..') or '/' in name or os.sep in name
+            or '\x00' in name or os.path.basename(name) != name):
         return jsonify({'success': False, 'error': 'Invalid dataset name'})
-    ct_dir = _cesium_dir()
-    target = os.path.join(ct_dir, name)
+    ct_dir = os.path.realpath(_cesium_dir())
+    target = os.path.normpath(os.path.join(ct_dir, name))
     # Prevent path traversal
-    if not os.path.abspath(target).startswith(os.path.abspath(ct_dir)):
+    if not target.startswith(ct_dir + os.sep) or os.path.dirname(target) != ct_dir:
         return jsonify({'success': False, 'error': 'Invalid path'})
-    if not os.path.isdir(target):
-        return jsonify({'success': False, 'error': 'Dataset not found'})
-    shutil.rmtree(target)
+    try:
+        if os.path.islink(target):
+            # Never follow a link: remove the link only, not what it points to.
+            os.unlink(target)
+        elif os.path.isdir(target):
+            shutil.rmtree(target)
+        else:
+            return jsonify({'success': False, 'error': 'Dataset not found'})
+    except OSError as e:
+        # The reason goes to the console log, not to the page.
+        print('[cesium-tiles] delete of a dataset folder failed: %s' % (e.strerror or 'error'), flush=True)
+        return jsonify({'success': False, 'error': 'Could not delete the dataset folder (see the console log)'})
     settings = load_settings()
     return jsonify({'success': True, 'datasets': _cesium_list_datasets(settings)})
 
@@ -134414,6 +134476,16 @@ def _post_update_auto_deploy():
                     _atlas_pg(mod_registry.get_ctx(), lambda m: print(f"Post-update: ATLAS {m}", flush=True))
             except Exception as _ape:
                 print(f"Post-update: ATLAS database refresh error (non-fatal): {_ape}", flush=True)
+            # GH #826: a MeshRelay installed before the Whisper folder fix has a unit with no
+            # MESHRELAY_TRANSCRIBE_DIR, so its speech-to-text Install fails. One line, one restart.
+            try:
+                _mr_heal = (mod_registry.MODULES.get('meshrelay') or {}).get('heal_unit')
+                if _mr_heal:
+                    _mr_msg = _mr_heal(mod_registry.get_ctx())
+                    if _mr_msg:
+                        print(f"Post-update: {_mr_msg}", flush=True)
+            except Exception as _mre:
+                print(f"Post-update: MeshRelay unit check error (non-fatal): {_mre}", flush=True)
 
             # Final orphan postgres kill — _auto_authentik() runs run_authentik_deploy()
             # which recreates containers AGAIN after _auto_harden_containers() already ran,
