@@ -14899,10 +14899,13 @@ def takserver_external_db_provision():
     # scripts for schema versions 7-12". The old Azure list created all five and hard
     # -failed provisioning if the tenant had not whitelisted them, i.e. it demanded
     # operators whitelist extensions TAK deletes.
-    if is_rds or is_azure:
+    #
+    # A self-hosted PostgreSQL needs them too: without them TAK 5.8 fails at V7
+    # (addgeometrycolumn) and the deploy aborts with schema_version 0.
+    if db_host:  # every external database: Azure, RDS and self-hosted
         _req_ext = 'postgis'
         _opt_ext = ['pgcrypto']
-        _provider = 'Azure' if is_azure else 'AWS RDS'
+        _provider = 'Azure' if is_azure else ('AWS RDS' if is_rds else 'PostgreSQL')
         plog(f'  {_provider}: creating the extensions TAK needs, as {admin_user}...')
         ok, out = run_sql(f'CREATE EXTENSION IF NOT EXISTS {_req_ext};',
                           f'create ext {_req_ext}', use_db=db_name)
