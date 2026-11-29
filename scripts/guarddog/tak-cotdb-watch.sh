@@ -88,7 +88,7 @@ elif [ "$MANAGED" = "1" ]; then
       127)  MANAGED_WHY="no PostgreSQL client (psql) on this server" ;;
       90)   MANAGED_WHY="CoreConfig.xml has no usable database host or password" ;;
       124)  MANAGED_WHY="the connection timed out" ;;
-      2)    MANAGED_WHY="could not connect or log in (wrong password, or the database is not reachable)" ;;
+      2)    MANAGED_WHY="could not connect or log in (wrong password, database not reachable, or its TLS certificate was not accepted)" ;;
       1000) MANAGED_WHY="the database answered with something this script cannot read" ;;
       *)    MANAGED_WHY="psql failed (exit ${_managed_rc})" ;;
     esac

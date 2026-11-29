@@ -72,7 +72,9 @@ host = argv[argv.index('-h') + 1] if '-h' in argv else ''
 which = 'remote' if host else 'local'
 with open(os.environ['FAKE_CALLS'], 'a') as fh:
     fh.write(json.dumps({'which': which, 'argv': argv,
-                         'pgpassword': os.environ.get('PGPASSWORD')}) + '\n')
+                         'pgpassword': os.environ.get('PGPASSWORD'),
+                         'sslmode': os.environ.get('PGSSLMODE'),
+                         'sslrootcert': os.environ.get('PGSSLROOTCERT')}) + '\n')
 model = json.load(open(os.environ['FAKE_MODEL']))[which]
 if model.get('fail'):
     sys.stderr.write(model['fail'] + '\n')
@@ -153,10 +155,10 @@ def box(tmp_path):
     policy.write_text('dataRetentionMap:\n  cot: 2592000\n  geochat: null\n')   # 30 days, as CORAZ
     (tmp_path / 'sid').write_text('coraz\n')
 
-    def set_core(host, password=PASSWORD_XML, port='5432', user='martiuser'):
+    def set_core(host, password=PASSWORD_XML, port='5432', user='martiuser', extra=''):
         core.write_text('<Configuration><connection url="jdbc:postgresql://%s:%s/cot" '
-                        'username="%s" password="%s"/></Configuration>\n'
-                        % (host, port, user, password))
+                        'username="%s" password="%s"%s/></Configuration>\n'
+                        % (host, port, user, password, extra))
     set_core(MANAGED_HOST)
 
     def render(text):
@@ -249,6 +251,35 @@ def test_managed_db_is_read_with_the_credentials_tak_uses(box):
         assert a[a.index('-d') + 1] == 'cot'
         assert '-X' in a                           # never read root's ~/.psqlrc
         assert c['pgpassword'] == PASSWORD         # XML-unescaped, byte for byte
+
+
+def test_tls_follows_what_tak_is_told_on_the_connection(box):
+    """infra-TAK pins verify-full on a split box (TAK Server Config Guide, Appendix D). The
+    read must be at least as strict as TAK's own link."""
+    box.set_core(MANAGED_HOST, extra=' sslEnabled="true" sslMode="verify-full" '
+                                     'sslRootCert="/opt/tak/certs/files/takdb-root.crt"')
+    res = box()
+    remote = _which(res, 'remote')
+    assert remote, res
+    for c in remote:
+        assert c['sslmode'] == 'verify-full'
+        assert c['sslrootcert'] == '/opt/tak/certs/files/takdb-root.crt'
+
+
+def test_without_tls_attributes_psql_keeps_its_default(box):
+    # Azure / RDS CoreConfig has none: psql's default (prefer), as TAK's JDBC driver does.
+    res = box()
+    for c in _which(res, 'remote'):
+        assert c['sslmode'] is None and c['sslrootcert'] is None
+
+
+def test_odd_tls_values_in_coreconfig_are_not_passed_on(box):
+    box.set_core(MANAGED_HOST, extra=' sslMode="bogus; reboot" sslRootCert="/x y;z"')
+    res = box()
+    remote = _which(res, 'remote')
+    assert remote, res
+    for c in remote:
+        assert c['sslmode'] is None and c['sslrootcert'] is None
 
 
 def test_password_never_reaches_argv_logs_or_output(box):

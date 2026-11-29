@@ -740,8 +740,12 @@ gd_psql_client() {
 # The host, port, database, user and password come from the <connection> element of the live
 # CoreConfig.xml: what the TAK JVM authenticates with, so it is right on a managed endpoint that
 # has no local postgres at all. The password goes to psql through the environment, never argv
-# (ps) and never a log; it is XML-unescaped the way TAK's JDBC reads it. TLS is psql's default
-# (sslmode=prefer), which every managed provider requires and a plain remote host does not.
+# (ps) and never a log; it is XML-unescaped the way TAK's JDBC reads it. TLS follows what TAK
+# itself is told on that <connection>: sslMode and sslRootCert (TAK Server Config Guide,
+# Appendix D; infra-TAK pins verify-full on a split box) go to psql as PGSSLMODE and
+# PGSSLROOTCERT, so this read is never weaker than TAK's own link. With neither attribute it is
+# psql's default (sslmode=prefer), as TAK's JDBC driver does: every managed provider requires TLS
+# and a plain remote host may not offer it.
 # The caller sends console-authored, fixed SQL only. Return codes: 0 ok, 90 CoreConfig has no
 # usable host/password, 127 no psql client, otherwise psql's own (124 = timed out, 1 = psql
 # failed, 2 = the connection or login failed). 90 is NOT 2 on purpose: psql itself exits 2 when
@@ -751,7 +755,7 @@ gd_psql_client() {
 # bash 3.2 (the Studio, where these scripts are tested) mis-scans quotes in that shape.
 read -r -d '' _GD_CC_CONN_PY <<'PY' || true
 import html, re, sys
-host = port = db = user = pw = ""
+host = port = db = user = pw = sslmode = sslroot = ""
 try:
     cc = open(sys.argv[1], encoding="utf-8", errors="replace").read()
     m = re.search(r'<connection\b[^>]*\burl\s*=\s*["\']jdbc:postgresql://[^"\']*["\'][^>]*>', cc)
@@ -764,22 +768,37 @@ try:
         pm = re.search(r'\bpassword\s*=\s*["\']([^"\']*)["\']', el)
         user = html.unescape(un.group(1)) if un else ""
         pw = html.unescape(pm.group(1)) if pm else ""
+        sm = re.search(r'\bsslMode\s*=\s*["\']([^"\']*)["\']', el)
+        sr = re.search(r'\bsslRootCert\s*=\s*["\']([^"\']*)["\']', el)
+        if sm and sm.group(1) in ("disable", "allow", "prefer", "require", "verify-ca", "verify-full"):
+            sslmode = sm.group(1)
+        if sr and re.fullmatch(r'[A-Za-z0-9_./-]+', sr.group(1)):
+            sslroot = sr.group(1)
 except Exception:
     pass
-for v in (host, port or "5432", db or "cot", user or "martiuser", pw):
+for v in (host, port or "5432", db or "cot", user or "martiuser", pw, sslmode, sslroot):
     print(v.replace("\n", " ").replace("\r", " "))
 PY
 gd_remote_psql_scalar() {
-  local _sql="$1" _h="" _p="" _d="" _u="" _pw="" _psql
+  local _sql="$1" _h="" _p="" _d="" _u="" _pw="" _ssl="" _root="" _psql
   {
     IFS= read -r _h
     IFS= read -r _p
     IFS= read -r _d
     IFS= read -r _u
     IFS= read -r _pw
+    IFS= read -r _ssl
+    IFS= read -r _root
   } < <(python3 -I -c "$_GD_CC_CONN_PY" /opt/tak/CoreConfig.xml)
   [ -n "$_h" ] && [ -n "$_pw" ] || return 90
   case "$_p" in ''|*[!0-9]*) _p=5432 ;; esac
   _psql="$(gd_psql_client)" || return 127
-  PGPASSWORD="$_pw" PGCONNECT_TIMEOUT=10 timeout 30 "$_psql" -X -h "$_h" -p "$_p" -U "$_u" -d "$_d" -t -A -c "$_sql" 2>/dev/null
+  # A subshell: the password and the TLS settings reach psql through ITS environment only, and
+  # never leak into the calling script's.
+  (
+    export PGPASSWORD="$_pw" PGCONNECT_TIMEOUT=10
+    [ -n "$_ssl" ] && export PGSSLMODE="$_ssl"
+    [ -n "$_root" ] && export PGSSLROOTCERT="$_root"
+    exec timeout 30 "$_psql" -X -h "$_h" -p "$_p" -U "$_u" -d "$_d" -t -A -c "$_sql"
+  ) 2>/dev/null
 }
