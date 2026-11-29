@@ -255,6 +255,7 @@ _ROUTE_FUNCS = ['verify_password', 'hash_password', '_hash_method_error', 'store
                 '_console_release_app_has', 'console_rollback_api', 'console_rollback_preview_api',
                 # ops #1468: the Print warning (absent from the code before it, so _have() skips them)
                 '_rollback_print_hazard', '_rollback_print_hazard_here',
+                '_rollback_relay_slot_hazard', '_rollback_relay_slot_hazard_here',
                 '_cloudtak_print_file_needs_expansion']
 _ROUTE_ASSIGNS = ['PASSWORD_HASH_METHOD', '_HASH_METHOD_ERRORS', 'check_password_hash',
                   'generate_password_hash', '_ROLLBACK_REPO_URL', '_ROLLBACK_REF_RE',
