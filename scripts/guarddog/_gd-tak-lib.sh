@@ -711,12 +711,21 @@ gd_heal_compose_strays() {
 # evidence order as gd_db_running(): a running database container is the database whatever
 # CoreConfig's hostname looks like (a docker alias reads as remote), and a stopped one is a
 # real outage, not a managed database.
+# A host NAME that resolves to an address of THIS box is this box too: a database that is local
+# but named by the box's own FQDN or a CNAME must not stand the maintenance scripts down. (A
+# public address the box only reaches through NAT is not on an interface and still reads as
+# remote, as it already does in gd_db_is_remote for tak-retention-guard.sh.)
 gd_db_is_managed() {
-  local _st
+  local _st _h _a
   _st="$(gd_db_container_state)"
   [ "$_st" = "true" ] && return 1
   [ "$_st" = "false" ] && gd_is_container && return 1
-  gd_db_is_remote
+  gd_db_is_remote || return 1
+  _h="$(gd_db_host)"
+  for _a in $(getent ahosts "$_h" 2>/dev/null | awk '{print $1}' | sort -u); do
+    ip -o addr show 2>/dev/null | grep -qwF -- "$_a" && return 1
+  done
+  return 0
 }
 
 # gd_psql_client  -> path of a REAL psql client for a TCP connection, or rc 1 when there is none.
@@ -740,12 +749,15 @@ gd_psql_client() {
 # The host, port, database, user and password come from the <connection> element of the live
 # CoreConfig.xml: what the TAK JVM authenticates with, so it is right on a managed endpoint that
 # has no local postgres at all. The password goes to psql through the environment, never argv
-# (ps) and never a log; it is XML-unescaped the way TAK's JDBC reads it. TLS follows what TAK
-# itself is told on that <connection>: sslMode and sslRootCert (TAK Server Config Guide,
-# Appendix D; infra-TAK pins verify-full on a split box) go to psql as PGSSLMODE and
-# PGSSLROOTCERT, so this read is never weaker than TAK's own link. With neither attribute it is
-# psql's default (sslmode=prefer), as TAK's JDBC driver does: every managed provider requires TLS
-# and a plain remote host may not offer it.
+# (ps) and never a log. The element is read with a real XML parser (a quote or a > inside a
+# password, an &apos; escape and a commented-out old <connection> all read the way TAK reads them).
+# TLS follows what TAK itself is told on that <connection>: the sslMode and sslRootCert
+# attributes (TAK Server Config Guide, Appendix D; infra-TAK pins verify-full on a split box) or
+# the sslmode / sslrootcert parameters of the JDBC URL go to psql as PGSSLMODE and PGSSLROOTCERT,
+# so this read is never weaker than TAK's own link. When TAK is told nothing the read still
+# requires TLS (sslmode=require): every managed provider insists on it, and a root-run job must
+# not send a database password in the clear to a host across a network. It does not verify the
+# certificate unless TAK is told to.
 # The caller sends console-authored, fixed SQL only. Return codes: 0 ok, 90 CoreConfig has no
 # usable host/password, 127 no psql client, otherwise psql's own (124 = timed out, 1 = psql
 # failed, 2 = the connection or login failed). 90 is NOT 2 on purpose: psql itself exits 2 when
@@ -754,28 +766,31 @@ gd_psql_client() {
 # The reader is kept in a variable and run with `python3 -c`, not as a heredoc inside <( ):
 # bash 3.2 (the Studio, where these scripts are tested) mis-scans quotes in that shape.
 read -r -d '' _GD_CC_CONN_PY <<'PY' || true
-import html, re, sys
+import re, sys
+import xml.etree.ElementTree as ET
+MODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
 host = port = db = user = pw = sslmode = sslroot = ""
 try:
     cc = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-    m = re.search(r'<connection\b[^>]*\burl\s*=\s*["\']jdbc:postgresql://[^"\']*["\'][^>]*>', cc)
-    if m:
-        el = m.group(0)
-        u = re.search(r'jdbc:postgresql://([^:/"\'?]+)(?::(\d+))?/([A-Za-z0-9_]+)', el)
-        if u:
-            host, port, db = u.group(1), u.group(2) or "", u.group(3)
-        un = re.search(r'\busername\s*=\s*["\']([^"\']*)["\']', el)
-        pm = re.search(r'\bpassword\s*=\s*["\']([^"\']*)["\']', el)
-        user = html.unescape(un.group(1)) if un else ""
-        pw = html.unescape(pm.group(1)) if pm else ""
-        sm = re.search(r'\bsslMode\s*=\s*["\']([^"\']*)["\']', el)
-        sr = re.search(r'\bsslRootCert\s*=\s*["\']([^"\']*)["\']', el)
-        if sm and sm.group(1) in ("disable", "allow", "prefer", "require", "verify-ca", "verify-full"):
-            sslmode = sm.group(1)
-        if sr and re.fullmatch(r'[A-Za-z0-9_./-]+', sr.group(1)):
-            sslroot = sr.group(1)
+    cc = re.sub(r"<!--.*?-->", "", cc, flags=re.S)
+    for m in re.finditer(r"<connection\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>", cc):
+        tag = m.group(0)
+        a = ET.fromstring(tag if tag.endswith("/>") else tag + "</connection>").attrib
+        u = re.match(r"jdbc:postgresql://([^:/?]+)(?::(\d+))?/([A-Za-z0-9_]+)(?:\?(.*))?$", a.get("url", ""))
+        if not u:
+            continue
+        host, port, db = u.group(1), u.group(2) or "", u.group(3)
+        user, pw = a.get("username", ""), a.get("password", "")
+        q = dict(kv.partition("=")[::2] for kv in (u.group(4) or "").split("&") if kv)
+        sslmode = a.get("sslMode", "") or q.get("sslmode", "")
+        sslroot = a.get("sslRootCert", "") or q.get("sslrootcert", "")
+        break
 except Exception:
     pass
+if sslmode not in MODES:
+    sslmode = "require"
+if not re.fullmatch(r"[A-Za-z0-9_./-]+", sslroot or ""):
+    sslroot = ""
 for v in (host, port or "5432", db or "cot", user or "martiuser", pw, sslmode, sslroot):
     print(v.replace("\n", " ").replace("\r", " "))
 PY

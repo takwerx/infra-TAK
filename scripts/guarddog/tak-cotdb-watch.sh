@@ -64,7 +64,8 @@ MANAGED_READ_OK=0
 MANAGED_WHY=""
 if ! gd_remote_db && type gd_db_is_managed >/dev/null 2>&1 && gd_db_is_managed; then
   MANAGED=1
-  MANAGED_HOST="$(gd_db_host)"
+  # The name goes into alert mail (echo -e) and the log: host-name characters only.
+  MANAGED_HOST="$(gd_db_host | tr -cd 'A-Za-z0-9._:-')"
 fi
 
 # Get size of 'cot' database (TAK Server CoT data). Use postgres user on DB host, or SSH to Server One in two-server mode.
@@ -172,8 +173,8 @@ This server's TAK database is a managed or remote one (${MANAGED_HOST}), not a d
   else
     COT_SIZE_TEXT="unknown (could not be read)"
     if cot_latch_ready "$MANAGED_NOTE_FILE"; then
+      mkdir -p /var/lib/takguard /var/log/takguard
       touch "$MANAGED_NOTE_FILE"
-      mkdir -p /var/log/takguard
       echo "$(date): COTDB-WATCH: TAK's database is on ${MANAGED_HOST} (managed or remote, Guard Dog has no SSH access to it); could not read it: ${MANAGED_WHY}. Size and retention checks skipped; nothing was read from this server's own PostgreSQL." >> /var/log/takguard/restarts.log
     fi
   fi

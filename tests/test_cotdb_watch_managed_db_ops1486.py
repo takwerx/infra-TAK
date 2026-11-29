@@ -134,7 +134,10 @@ def box(tmp_path):
     (stubs / 'sudo').write_text('#!/bin/sh\nshift; shift\nexec "$@"\n')
     (stubs / 'id').write_text('#!/bin/sh\n[ "$*" = "-u postgres" ] && { echo 26; exit 0; }\n'
                               'exec /usr/bin/id "$@"\n')
-    (stubs / 'ip').write_text('#!/bin/sh\nexit 0\n')
+    # `ip -o addr show` lists FAKE_LOCAL_IP when the test says this box owns an address
+    (stubs / 'ip').write_text('#!/bin/sh\n[ -n "$FAKE_LOCAL_IP" ] && echo "2: eth0    inet $FAKE_LOCAL_IP/24 scope global eth0"\nexit 0\n')
+    # `getent ahosts NAME` answers FAKE_RESOLVES_TO when the test says the name points somewhere
+    (stubs / 'getent').write_text('#!/bin/sh\n[ -n "$FAKE_RESOLVES_TO" ] && echo "$FAKE_RESOLVES_TO      STREAM $2"\nexit 0\n')
     (stubs / 'ssh').write_text('#!/bin/sh\necho "ssh $*" >> %s\nexit 1\n' % other)
     (stubs / 'docker').write_text(
         '#!/bin/sh\n'
@@ -155,10 +158,11 @@ def box(tmp_path):
     policy.write_text('dataRetentionMap:\n  cot: 2592000\n  geochat: null\n')   # 30 days, as CORAZ
     (tmp_path / 'sid').write_text('coraz\n')
 
-    def set_core(host, password=PASSWORD_XML, port='5432', user='martiuser', extra=''):
-        core.write_text('<Configuration><connection url="jdbc:postgresql://%s:%s/cot" '
+    def set_core(host, password=PASSWORD_XML, port='5432', user='martiuser', extra='', query='',
+                 before=''):
+        core.write_text('<Configuration>%s<connection url="jdbc:postgresql://%s:%s/cot%s" '
                         'username="%s" password="%s"%s/></Configuration>\n'
-                        % (host, port, user, password, extra))
+                        % (before, host, port, query, user, password, extra))
     set_core(MANAGED_HOST)
 
     def render(text):
@@ -266,11 +270,14 @@ def test_tls_follows_what_tak_is_told_on_the_connection(box):
         assert c['sslrootcert'] == '/opt/tak/certs/files/takdb-root.crt'
 
 
-def test_without_tls_attributes_psql_keeps_its_default(box):
-    # Azure / RDS CoreConfig has none: psql's default (prefer), as TAK's JDBC driver does.
+def test_without_tls_settings_the_read_still_requires_tls(box):
+    # Azure / RDS CoreConfig often has none. A root-run job must not send a database password
+    # in the clear across a network, and every managed provider insists on TLS anyway.
     res = box()
-    for c in _which(res, 'remote'):
-        assert c['sslmode'] is None and c['sslrootcert'] is None
+    remote = _which(res, 'remote')
+    assert remote, res
+    for c in remote:
+        assert c['sslmode'] == 'require' and c['sslrootcert'] is None
 
 
 def test_odd_tls_values_in_coreconfig_are_not_passed_on(box):
@@ -279,7 +286,45 @@ def test_odd_tls_values_in_coreconfig_are_not_passed_on(box):
     remote = _which(res, 'remote')
     assert remote, res
     for c in remote:
-        assert c['sslmode'] is None and c['sslrootcert'] is None
+        assert c['sslmode'] == 'require' and c['sslrootcert'] is None
+
+
+def test_tls_settings_in_the_jdbc_url_are_honoured_too(box):
+    # Azure / RDS operators often write TLS into the URL: ...?sslmode=verify-ca&sslrootcert=...
+    box.set_core(MANAGED_HOST, query='?sslmode=verify-ca&amp;sslrootcert=/opt/tak/certs/files/azure-root.crt')
+    res = box()
+    remote = _which(res, 'remote')
+    assert remote, res
+    for c in remote:
+        assert c['sslmode'] == 'verify-ca'
+        assert c['sslrootcert'] == '/opt/tak/certs/files/azure-root.crt'
+        assert c['argv'][c['argv'].index('-d') + 1] == 'cot'      # the query string is not part of the database name
+
+
+def test_a_quote_or_angle_bracket_inside_the_password_is_read_whole(box):
+    box.set_core(MANAGED_HOST, password="a'b>c&amp;d")
+    res = box()
+    remote = _which(res, 'remote')
+    assert remote, res
+    assert all(c['pgpassword'] == "a'b>c&d" for c in remote)
+
+
+def test_a_commented_out_old_connection_is_ignored(box):
+    box.set_core(MANAGED_HOST, before='<!-- <connection url="jdbc:postgresql://old.example:5432/cot" '
+                                      'username="old" password="oldpw"/> -->')
+    res = box()
+    remote = _which(res, 'remote')
+    assert remote, res
+    for c in remote:
+        assert c['argv'][c['argv'].index('-h') + 1] == MANAGED_HOST
+        assert c['pgpassword'] == PASSWORD
+
+
+def test_odd_characters_in_the_host_do_not_reach_the_log(box):
+    box.set_core('a\\cb' + MANAGED_HOST)
+    res = box(remote=_remote(fail='could not translate host name'))
+    assert res['mail'] == ''
+    assert 'a\\cb' not in res['log'] and 'could not read' in res['log']
 
 
 def test_password_never_reaches_argv_logs_or_output(box):
@@ -421,6 +466,21 @@ def test_container_tak_on_an_external_managed_db_is_managed(box):
     box.set_core(MANAGED_HOST)
     res = box(conf_obj={'tak_mode': 'container'})   # no db container on this box
     assert _which(res, 'remote') and _which(res, 'local') == []
+
+
+def test_a_name_that_resolves_to_this_box_is_this_box_not_a_managed_database(box):
+    # A local database named by the box's own FQDN or a CNAME: auto-vacuum must still run on it.
+    box.set_core('tak.example.org')
+    env = {'FAKE_RESOLVES_TO': '10.1.2.3', 'FAKE_LOCAL_IP': '10.1.2.3'}
+    res = box(script=VACUUM, env=env, fix={'DB_HOST_PLACEHOLDER': '', 'SSH_KEY_PLACEHOLDER': '/nonexistent',
+                                          'SSH_USER_PLACEHOLDER': 'root'})
+    local_calls = len(_which(res, 'local'))
+    assert local_calls and 'dead tuples found' in res['log']
+    # control: the same name pointing at a machine this box does not own IS managed
+    res = box(script=VACUUM, env={'FAKE_RESOLVES_TO': '10.9.9.9', 'FAKE_LOCAL_IP': '10.1.2.3'},
+              fix={'DB_HOST_PLACEHOLDER': '', 'SSH_KEY_PLACEHOLDER': '/nonexistent', 'SSH_USER_PLACEHOLDER': 'root'})
+    assert len(_which(res, 'local')) == local_calls          # no new call on the local cluster
+    assert 'nothing was checked or vacuumed' in res['log']
 
 
 def test_older_lib_without_the_new_functions_keeps_todays_behaviour(box):

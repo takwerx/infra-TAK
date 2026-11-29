@@ -148,7 +148,7 @@ fi
 # wrong cluster. Stand down like tak-retention-guard.sh does. The `type` guard keeps this
 # script working next to an older lib during an update.
 if [ "$TWO_SERVER_MODE" != "1" ] && type gd_db_is_managed >/dev/null 2>&1 && gd_db_is_managed; then
-  log_line "Auto-VACUUM: TAK's database is on $(gd_db_host), not this box, and Guard Dog has no SSH access to it; nothing was checked or vacuumed, skipped (clean)"
+  log_line "Auto-VACUUM: TAK's database is on $(gd_db_host | tr -cd 'A-Za-z0-9._:-'), not this box, and Guard Dog has no SSH access to it; nothing was checked or vacuumed, skipped (clean)"
   exit 0
 fi
 
