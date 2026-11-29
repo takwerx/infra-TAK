@@ -50,13 +50,48 @@ if [ -f "$GD_CONF" ]; then
   DB_HOST=$(python3 -c "import json; d=json.load(open('$GD_CONF')); print(d.get('db_host',''))" 2>/dev/null || echo "")
 fi
 
+gd_remote_db() { [ "$TWO_SERVER" = "true" ] && [ -n "$DB_HOST" ] && [ -n "$SSH_KEY" ] && [ -f "$SSH_KEY" ]; }
+
+# ops #1486: TAK's database is on another machine that Guard Dog has no SSH path to (Azure /
+# RDS managed PostgreSQL). The local PostgreSQL on this box, if there is one, is a leftover TAK
+# does not use: asking it measured the wrong database (CORAZ: a false "retention is not
+# deleting" every day). Read the real database over TCP instead, and when that cannot be read
+# stay silent and say so, never fall back to the local cluster. The `type` guard keeps a new
+# script working next to an older lib during an update.
+MANAGED=0
+MANAGED_HOST=""
+MANAGED_READ_OK=0
+MANAGED_WHY=""
+if ! gd_remote_db && type gd_db_is_managed >/dev/null 2>&1 && gd_db_is_managed; then
+  MANAGED=1
+  MANAGED_HOST="$(gd_db_host)"
+fi
+
 # Get size of 'cot' database (TAK Server CoT data). Use postgres user on DB host, or SSH to Server One in two-server mode.
 COT_SIZE=0
-if [ "$TWO_SERVER" = "true" ] && [ -n "$DB_HOST" ] && [ -n "$SSH_KEY" ] && [ -f "$SSH_KEY" ]; then
+if gd_remote_db; then
   COT_SIZE=$(ssh -i "$SSH_KEY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/opt/tak-guarddog/known_hosts -o ConnectTimeout=10 \
     "${SSH_USER}@${DB_HOST}" \
     "sudo -u postgres psql -t -A -c \"SELECT COALESCE(pg_database_size('cot'), 0);\"" \
     2>/dev/null || echo "0")
+elif [ "$MANAGED" = "1" ]; then
+  COT_SIZE=$(gd_remote_psql_scalar "SELECT COALESCE(pg_database_size('cot'), 0);")
+  _managed_rc=$?
+  case "$(printf '%s' "$COT_SIZE" | tr -d '[:space:]')" in
+    ''|*[!0-9]*) COT_SIZE=0; [ "$_managed_rc" -eq 0 ] && _managed_rc=1000 ;;
+  esac
+  if [ "$_managed_rc" -eq 0 ]; then
+    MANAGED_READ_OK=1
+  else
+    COT_SIZE=0
+    case "$_managed_rc" in
+      127)  MANAGED_WHY="no PostgreSQL client (psql) on this server" ;;
+      2)    MANAGED_WHY="CoreConfig.xml has no usable database host or password" ;;
+      124)  MANAGED_WHY="the connection timed out" ;;
+      1000) MANAGED_WHY="the database answered with something this script cannot read" ;;
+      *)    MANAGED_WHY="the connection or login failed (psql exit ${_managed_rc})" ;;
+    esac
+  fi
 elif gd_psql_present; then
   COT_SIZE=$(gd_psql_scalar "SELECT COALESCE(pg_database_size('cot'), 0);" || echo "0")
 fi
@@ -82,12 +117,15 @@ gd_ssh_db() {
     "${SSH_USER}@${DB_HOST}" "$1" 2>/dev/null
 }
 
-gd_remote_db() { [ "$TWO_SERVER" = "true" ] && [ -n "$DB_HOST" ] && [ -n "$SSH_KEY" ] && [ -f "$SSH_KEY" ]; }
-
 cotdb_scalar() {
   local sql="$1"; local db="${2:-}"
   if gd_remote_db; then
     gd_ssh_db "cd / && sudo -u postgres psql -t -A ${db:+-d $db} -c $(printf '%q' "$sql")"
+  elif [ "$MANAGED" = "1" ]; then
+    # ops #1486: TAK's own database, over TCP. `db` is ignored: the application database is
+    # the only one a managed role may reach. An unreadable answer is empty, never local data.
+    # Once the first read failed (MANAGED_READ_OK=0) none of the later ones is attempted.
+    [ "$MANAGED_READ_OK" = "1" ] && gd_remote_psql_scalar "$sql"
   elif gd_psql_present; then
     gd_psql_scalar "$sql" "$db"
   fi
@@ -118,10 +156,39 @@ cot_latch_ready() { [ ! -f "$1" ] || [ -n "$(find "$1" -mtime +1 2>/dev/null)" ]
 
 TS_NOW="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
+# ops #1486: say once a day that a managed database could not be read, and why. The line has
+# the host and the reason, never the password. No email: an alert about a database this
+# script cannot see would be the same kind of false alarm this change removes.
+MANAGED_NOTE_FILE="/var/lib/takguard/cotdb_managed_unreadable"
+MANAGED_NOTE=""
+COT_SIZE_TEXT="$((COT_SIZE / 1024 / 1024)) MB"
+if [ "$MANAGED" = "1" ]; then
+  MANAGED_NOTE="
+This server's TAK database is a managed or remote one (${MANAGED_HOST}), not a database on this server. Guard Dog read it directly.
+"
+  if [ "$MANAGED_READ_OK" = "1" ]; then
+    rm -f "$MANAGED_NOTE_FILE"
+  else
+    COT_SIZE_TEXT="unknown (could not be read)"
+    if cot_latch_ready "$MANAGED_NOTE_FILE"; then
+      touch "$MANAGED_NOTE_FILE"
+      mkdir -p /var/log/takguard
+      echo "$(date): COTDB-WATCH: TAK's database is on ${MANAGED_HOST} (managed or remote, Guard Dog has no SSH access to it); could not read it: ${MANAGED_WHY}. Size and retention checks skipped; nothing was read from this server's own PostgreSQL." >> /var/log/takguard/restarts.log
+    fi
+  fi
+fi
+
 # ── Condition A: free space on the DB data directory ──────────────────────
-DATA_DIR=$(cotdb_scalar "SHOW data_directory;" | tr -d '[:space:]')
-[ -z "$DATA_DIR" ] && DATA_DIR="/"
-FS_LINE=$(cotdb_shell "df -P '$DATA_DIR' 2>/dev/null | tail -1")
+# A managed database's disk is the provider's, not this server's: nothing to measure here.
+if [ "$MANAGED" = "1" ]; then
+  DATA_DIR=""
+  FS_LINE=""
+  rm -f "$FS_ALERT_FILE"
+else
+  DATA_DIR=$(cotdb_scalar "SHOW data_directory;" | tr -d '[:space:]')
+  [ -z "$DATA_DIR" ] && DATA_DIR="/"
+  FS_LINE=$(cotdb_shell "df -P '$DATA_DIR' 2>/dev/null | tail -1")
+fi
 FS_TOTAL=$(cotdb_numeric "$(echo "$FS_LINE" | awk '{print $2}')")
 FS_AVAIL=$(cotdb_numeric "$(echo "$FS_LINE" | awk '{print $4}')")
 if [ -n "$FS_TOTAL" ] && [ -n "$FS_AVAIL" ] && [ "$FS_TOTAL" -gt 0 ]; then
@@ -209,6 +276,31 @@ if [ "$RETENTION_SET" = "1" ]; then
   fi
 fi
 
+OLDEST_TEXT="$(( ${OLDEST_SECS:-0} / 86400 )) days old"
+[ "$MANAGED" = "1" ] && [ -z "$OLDEST_SECS" ] && OLDEST_TEXT="unknown (could not be read)"
+
+# What to do about it. On a managed database the console refuses Run Retention Now, Purge Old
+# CoT and Online Compact, and Guard Dog's retention guard stands down: TAK Server's own
+# retention is the only thing that deletes there (ops #668).
+if [ "$MANAGED" = "1" ]; then
+  RET_GUARD_LINE="TAK Server's own retention deletes from a managed database (Guard Dog's retention guard stands down there)."
+  RET_CAUSES=" - TAK Server's retention process is not running (systemctl status takserver).
+ - The retention TTL is not actually set in TAK Server's Web Admin (:8443 ->
+   Data Retention Policies)."
+  RET_FIX="Fix: check the CoT retention period in TAK Server's Web Admin (:8443 -> Data
+Retention Policies) and that TAK Server's retention is running. The console's retention
+run and Online Compact buttons are not available on a managed database."
+else
+  RET_GUARD_LINE="Guard Dog's 15-minute retention guard enforces whatever TTL you set there."
+  RET_CAUSES=" - TAK Server's retention process is not running.
+ - Guard Dog's takretentionguard.timer is not enabled (it was written but never
+   enabled on consoles installed before v10.1.1).
+ - The retention TTL is not actually set in TAK Server's Web Admin (:8443 ->
+   Data Retention Policies)."
+  RET_FIX="Fix from the console: Guard Dog -> Database maintenance (CoT) -> Diagnose, then
+Run Retention Now (it also re-arms the timer)."
+fi
+
 if [ "$RETENTION_SET" = "0" ]; then
   # ── Condition B1: no retention policy AT ALL ──────────────────────────────
   # Not a footnote: with no TTL, TAK Server never deletes a CoT row, so the
@@ -222,9 +314,9 @@ if [ "$RETENTION_SET" = "0" ]; then
 
 Server: $SERVER_IDENTIFIER
 Time (UTC): $TS_NOW
-CoT database: $((COT_SIZE / 1024 / 1024)) MB
-Oldest CoT row: $(( ${OLDEST_SECS:-0} / 86400 )) days old
-
+CoT database: ${COT_SIZE_TEXT}
+Oldest CoT row: ${OLDEST_TEXT}
+${MANAGED_NOTE}
 Nothing is deleting old position reports, so this database grows for as long as
 the server runs. Neither VACUUM nor Online Compact can help — they reclaim space
 from DELETED rows, and no rows are being deleted. The end state is a full disk,
@@ -234,7 +326,7 @@ Fix (takes a minute): TAK Server Web Admin at :8443 -> Data Retention Policies,
 set a CoT (non-chat) retention period. infra-TAK reads this setting but
 deliberately does not write it — the policy is TAK Server's to own.
 
-Guard Dog's 15-minute retention guard enforces whatever TTL you set there."
+${RET_GUARD_LINE}"
     echo "$(date): CoT no-retention-policy alert sent (db $((COT_SIZE / 1024 / 1024))MB)" >> /var/log/takguard/restarts.log
   fi
 elif [ -n "$STALL_AGE_SECS" ] && [ "$STALL_AGE_SECS" -gt "$STALL_SECS" ]; then
@@ -263,19 +355,14 @@ Time (UTC): $TS_NOW
 Configured retention: ${RETENTION_HOURS} hours
 Oldest CoT row retention should have deleted: ${OLDEST_DAYS} days old (alert fires past ${RETENTION_STALE_FACTOR}x the retention window;
 mission content and GeoChat are kept on purpose and do not count)
-
+${MANAGED_NOTE}
 The database is therefore growing from LIVE rows, not from reclaimable bloat —
 VACUUM and Online Compact will free nothing here. Left alone this fills the disk.
 
 Likely causes:
- - TAK Server's retention process is not running.
- - Guard Dog's takretentionguard.timer is not enabled (it was written but never
-   enabled on consoles installed before v10.1.1).
- - The retention TTL is not actually set in TAK Server's Web Admin (:8443 ->
-   Data Retention Policies).
+${RET_CAUSES}
 
-Fix from the console: Guard Dog -> Database maintenance (CoT) -> Diagnose, then
-Run Retention Now (it also re-arms the timer)."
+${RET_FIX}"
     echo "$(date): CoT retention-stalled alert sent (oldest row ${OLDEST_DAYS}d, retention ${RETENTION_HOURS}h)" >> /var/log/takguard/restarts.log
   fi
 else
@@ -310,7 +397,7 @@ Server: $SERVER_IDENTIFIER
 Time (UTC): $TS
 Database: cot
 Size: ${COT_GB}GB (threshold: ${SIZE_THRESHOLD_GB}GB warning, ${CRITICAL_THRESHOLD_GB}GB critical)
-
+${MANAGED_NOTE}
 Common causes:
 - Data retention is set but PostgreSQL does not free disk when rows are deleted;
   you must run VACUUM (and optionally REINDEX) to reclaim space.

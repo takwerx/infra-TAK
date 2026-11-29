@@ -694,3 +694,89 @@ gd_heal_compose_strays() {
     fi
   done < <(gd_compose_strays "$_project")
 }
+
+# ---------------------------------------------------------------------------
+# ops #1486: TAK's database is a MANAGED / external one (Azure Flexible Server, RDS, or any
+# host named in CoreConfig.xml) and Guard Dog has no SSH path to it.
+#
+# Field (CORAZ, 10.4.10-alpha): TAK ran on an Azure managed PostgreSQL, the box still had an
+# old local PostgreSQL 15 cluster online that TAK does not use, and tak-cotdb-watch.sh asked
+# THAT cluster. Its one old row read as "retention is not deleting" and a false email went out
+# every day; the real database, 30 days old at most, was never looked at. tak-retention-guard.sh
+# already stood down on this shape (GH #98) and the console's CoT card reads it over TCP
+# (ops #668). These helpers give the other CoT scripts the same two answers.
+#
+# gd_db_is_managed  -> 0 when the database TAK uses is on another machine and is not a database
+# container on this box. Callers ask their OWN ssh path first (two-server keeps SSH). Same
+# evidence order as gd_db_running(): a running database container is the database whatever
+# CoreConfig's hostname looks like (a docker alias reads as remote), and a stopped one is a
+# real outage, not a managed database.
+gd_db_is_managed() {
+  local _st
+  _st="$(gd_db_container_state)"
+  [ "$_st" = "true" ] && return 1
+  [ "$_st" = "false" ] && gd_is_container && return 1
+  gd_db_is_remote
+}
+
+# gd_psql_client  -> path of a REAL psql client for a TCP connection, or rc 1 when there is none.
+# Versioned binaries first, the bare `psql` last. On Debian/Ubuntu /usr/bin/psql is pg_wrapper:
+# it picks the version from the default LOCAL cluster and dies on a box whose database lives
+# elsewhere ("Invalid data directory for cluster 15 main", CORAZ 2026-09-18). On RHEL the PGDG
+# client is /usr/pgsql-<v>/bin/psql and is not on a systemd unit's PATH. Same lookup as the
+# console's _psql_client_bin(). GD_PSQL_CANDIDATES is a variable only so a test can point it.
+GD_PSQL_CANDIDATES="${GD_PSQL_CANDIDATES:-/usr/lib/postgresql/*/bin/psql /usr/pgsql-*/bin/psql}"
+gd_psql_client() {
+  local c
+  for c in $(ls -d $GD_PSQL_CANDIDATES 2>/dev/null | sort -V -r); do
+    [ -x "$c" ] && { echo "$c"; return 0; }
+  done
+  c="$(command -v psql 2>/dev/null)" || return 1
+  case "$(readlink -f "$c" 2>/dev/null)" in *pg_wrapper*) return 1 ;; esac
+  echo "$c"
+}
+
+# gd_remote_psql_scalar "<sql>"  -> -t -A scalar from the database TAK Server itself uses, over TCP.
+# The host, port, database, user and password come from the <connection> element of the live
+# CoreConfig.xml: what the TAK JVM authenticates with, so it is right on a managed endpoint that
+# has no local postgres at all. The password goes to psql through the environment, never argv
+# (ps) and never a log; it is XML-unescaped the way TAK's JDBC reads it. TLS is psql's default
+# (sslmode=prefer), which every managed provider requires and a plain remote host does not.
+# The caller sends console-authored, fixed SQL only. Return codes: 0 ok, 2 CoreConfig has no
+# usable host/password, 127 no psql client, otherwise psql's own (124 = timed out).
+# The reader is kept in a variable and run with `python3 -c`, not as a heredoc inside <( ):
+# bash 3.2 (the Studio, where these scripts are tested) mis-scans quotes in that shape.
+read -r -d '' _GD_CC_CONN_PY <<'PY' || true
+import html, re, sys
+host = port = db = user = pw = ""
+try:
+    cc = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+    m = re.search(r'<connection\b[^>]*\burl\s*=\s*["\']jdbc:postgresql://[^"\']*["\'][^>]*>', cc)
+    if m:
+        el = m.group(0)
+        u = re.search(r'jdbc:postgresql://([^:/"\'?]+)(?::(\d+))?/([A-Za-z0-9_]+)', el)
+        if u:
+            host, port, db = u.group(1), u.group(2) or "", u.group(3)
+        un = re.search(r'\busername\s*=\s*["\']([^"\']*)["\']', el)
+        pm = re.search(r'\bpassword\s*=\s*["\']([^"\']*)["\']', el)
+        user = html.unescape(un.group(1)) if un else ""
+        pw = html.unescape(pm.group(1)) if pm else ""
+except Exception:
+    pass
+for v in (host, port or "5432", db or "cot", user or "martiuser", pw):
+    print(v.replace("\n", " ").replace("\r", " "))
+PY
+gd_remote_psql_scalar() {
+  local _sql="$1" _h="" _p="" _d="" _u="" _pw="" _psql
+  {
+    IFS= read -r _h
+    IFS= read -r _p
+    IFS= read -r _d
+    IFS= read -r _u
+    IFS= read -r _pw
+  } < <(python3 -I -c "$_GD_CC_CONN_PY" /opt/tak/CoreConfig.xml)
+  [ -n "$_h" ] && [ -n "$_pw" ] || return 2
+  case "$_p" in ''|*[!0-9]*) _p=5432 ;; esac
+  _psql="$(gd_psql_client)" || return 127
+  PGPASSWORD="$_pw" PGCONNECT_TIMEOUT=10 timeout 30 "$_psql" -X -h "$_h" -p "$_p" -U "$_u" -d "$_d" -t -A -c "$_sql" 2>/dev/null
+}

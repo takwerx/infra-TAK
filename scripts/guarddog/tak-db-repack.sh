@@ -141,6 +141,16 @@ if [ "$TWO_SERVER_MODE" = "1" ]; then
   fi
 fi
 
+# ops #1486: TAK's database is on a managed / external host (Azure, RDS) and Guard Dog has no
+# SSH path to it. A leftover local PostgreSQL on this box is not the database TAK uses, and
+# pg_repack here would measure (and could install into and repack) the wrong cluster. Stand
+# down like tak-retention-guard.sh does; the console refuses Online Compact there too. The
+# `type` guard keeps this script working next to an older lib during an update.
+if [ "$TWO_SERVER_MODE" != "1" ] && type gd_db_is_managed >/dev/null 2>&1 && gd_db_is_managed; then
+  log_line "DB-REPACK: TAK's database is on $(gd_db_host), not this box, and Guard Dog has no SSH access to it; nothing was repacked, skipped (clean)"
+  exit 0
+fi
+
 # Check database size — skip repack if below threshold
 COT_SIZE_RAW=$(psql_scalar "$SIZE_SQL")
 if [ -z "$COT_SIZE_RAW" ]; then
