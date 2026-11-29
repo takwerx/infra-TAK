@@ -85,7 +85,7 @@ elif [ "$MANAGED" = "1" ]; then
   else
     COT_SIZE=0
     case "$_managed_rc" in
-      127)  MANAGED_WHY="no PostgreSQL client (psql) on this server" ;;
+      127)  MANAGED_WHY="no PostgreSQL client (psql) on this server; install postgresql-client (Debian/Ubuntu) or postgresql (RHEL/Rocky) to turn the check on" ;;
       90)   MANAGED_WHY="CoreConfig.xml has no usable database host or password" ;;
       124)  MANAGED_WHY="the connection timed out" ;;
       2)    MANAGED_WHY="could not connect or log in (wrong password, database not reachable, or its TLS certificate was not accepted)" ;;
