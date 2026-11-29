@@ -76,7 +76,7 @@ with open(os.environ['FAKE_CALLS'], 'a') as fh:
 model = json.load(open(os.environ['FAKE_MODEL']))[which]
 if model.get('fail'):
     sys.stderr.write(model['fail'] + '\n')
-    sys.exit(2)
+    sys.exit(model.get('fail_rc', 2))      # real psql: 2 = the connection or login went bad
 sql = argv[argv.index('-c') + 1]
 rows = model['rows']
 if 'pg_database_size' in sql:
@@ -307,10 +307,22 @@ def test_unreadable_managed_db_sends_no_mail_and_logs_it_once(box):
     assert r1['mail'] == ''                        # not even the stale local row speaks
     assert _which(r1, 'local') == []
     assert MANAGED_HOST in r1['log'] and 'could not read' in r1['log']
+    # psql itself exits 2 when the login fails. The first version of the fix read that as
+    # "CoreConfig has no credentials" (found on a real server, ops #1486 box test).
+    assert 'could not connect or log in' in r1['log']
+    assert 'no usable database host or password' not in r1['log']
     n = r1['log'].count('could not read')
     r2 = box(remote=down)
     assert r2['log'].count('could not read') == n  # once a day, not every run
     assert r2['mail'] == ''
+
+
+@pytest.mark.parametrize('rc, reason', [(124, 'timed out'), (1, 'psql failed (exit 1)')])
+def test_other_read_failures_are_named_as_what_they_are(box, rc, reason):
+    res = box(remote=_remote(fail='boom', fail_rc=rc))
+    assert res['mail'] == ''
+    assert reason in res['log']
+    assert 'no usable database host or password' not in res['log']
 
 
 def test_unreadable_managed_db_never_leaks_the_password_into_the_log(box):
@@ -335,6 +347,7 @@ def test_missing_password_is_silent_and_says_why(box):
     assert res['rc'] == 0, res
     assert res['mail'] == '' and res['calls'] == []
     assert 'could not read' in res['log']
+    assert 'no usable database host or password' in res['log']
 
 
 # ── What must not change ───────────────────────────────────────────────────────

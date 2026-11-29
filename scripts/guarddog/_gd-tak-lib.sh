@@ -742,8 +742,11 @@ gd_psql_client() {
 # has no local postgres at all. The password goes to psql through the environment, never argv
 # (ps) and never a log; it is XML-unescaped the way TAK's JDBC reads it. TLS is psql's default
 # (sslmode=prefer), which every managed provider requires and a plain remote host does not.
-# The caller sends console-authored, fixed SQL only. Return codes: 0 ok, 2 CoreConfig has no
-# usable host/password, 127 no psql client, otherwise psql's own (124 = timed out).
+# The caller sends console-authored, fixed SQL only. Return codes: 0 ok, 90 CoreConfig has no
+# usable host/password, 127 no psql client, otherwise psql's own (124 = timed out, 1 = psql
+# failed, 2 = the connection or login failed). 90 is NOT 2 on purpose: psql itself exits 2 when
+# the connection goes bad (wrong password, server down), and a first version that used 2 for
+# "no credentials" told the operator their CoreConfig was empty when the server was just down.
 # The reader is kept in a variable and run with `python3 -c`, not as a heredoc inside <( ):
 # bash 3.2 (the Studio, where these scripts are tested) mis-scans quotes in that shape.
 read -r -d '' _GD_CC_CONN_PY <<'PY' || true
@@ -775,7 +778,7 @@ gd_remote_psql_scalar() {
     IFS= read -r _u
     IFS= read -r _pw
   } < <(python3 -I -c "$_GD_CC_CONN_PY" /opt/tak/CoreConfig.xml)
-  [ -n "$_h" ] && [ -n "$_pw" ] || return 2
+  [ -n "$_h" ] && [ -n "$_pw" ] || return 90
   case "$_p" in ''|*[!0-9]*) _p=5432 ;; esac
   _psql="$(gd_psql_client)" || return 127
   PGPASSWORD="$_pw" PGCONNECT_TIMEOUT=10 timeout 30 "$_psql" -X -h "$_h" -p "$_p" -U "$_u" -d "$_d" -t -A -c "$_sql" 2>/dev/null

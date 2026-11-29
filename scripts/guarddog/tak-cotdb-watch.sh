@@ -86,10 +86,11 @@ elif [ "$MANAGED" = "1" ]; then
     COT_SIZE=0
     case "$_managed_rc" in
       127)  MANAGED_WHY="no PostgreSQL client (psql) on this server" ;;
-      2)    MANAGED_WHY="CoreConfig.xml has no usable database host or password" ;;
+      90)   MANAGED_WHY="CoreConfig.xml has no usable database host or password" ;;
       124)  MANAGED_WHY="the connection timed out" ;;
+      2)    MANAGED_WHY="could not connect or log in (wrong password, or the database is not reachable)" ;;
       1000) MANAGED_WHY="the database answered with something this script cannot read" ;;
-      *)    MANAGED_WHY="the connection or login failed (psql exit ${_managed_rc})" ;;
+      *)    MANAGED_WHY="psql failed (exit ${_managed_rc})" ;;
     esac
   fi
 elif gd_psql_present; then
