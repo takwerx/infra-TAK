@@ -878,6 +878,61 @@ def test_the_lock_action_closes_the_folder_and_says_so(tree, monkeypatch):
     assert r['ok'] is False and 'could not set' in r['error']
 
 
+def test_a_failed_enrollment_stops_the_agent_and_closes_the_folder_then_a_retry_opens_it_again(tmp_path, monkeypatch):
+    """Security condition, ops #1422 (Sat Nov 28, 2:07 PM PT). Rogue certificate or wrong password: the
+    enrollment ends with client.keys empty. The folder was left root:wazuh 770 and the agent kept
+    running and retrying for as long as the operator left it. Now `lock` stops the agent (and keeps it
+    from starting at boot) and sets the folder to 750. The retry (`configure` with a password)
+    opens it again. Runs the real folder code on a scratch folder (chown is the only thing faked)."""
+    etc = tmp_path / 'etc'
+    etc.mkdir()
+    etc.chmod(0o770)
+    monkeypatch.setattr(B, 'WAZUH_ETC', str(etc))
+    monkeypatch.setattr(B, 'WAZUH_KEYS', str(etc / 'client.keys'))
+    monkeypatch.setattr(B, '_wazuh_home_ok', lambda: True)
+    monkeypatch.setattr(B, '_wazuh_family', lambda: 'debian')
+    monkeypatch.setattr(B.os, 'fchown', lambda fd, u, g: None)
+    monkeypatch.setattr(B.grp, 'getgrnam', lambda n: types.SimpleNamespace(gr_gid=4242))
+    me = os.getuid()                                                # the scratch folder is ours, not root's
+    monkeypatch.setattr(B.pwd, 'getpwnam', lambda n: types.SimpleNamespace(pw_uid=me))
+    calls = []
+    monkeypatch.setattr(B, '_wazuh_run', lambda argv, timeout=120: (calls.append(list(argv)) or
+                                                                     types.SimpleNamespace(returncode=0, stdout='', stderr=''), ''))
+    B._wazuh_lock_etc()                                             # the retry opened it: keys empty, 770
+    assert oct(etc.stat().st_mode & 0o777) == '0o770'
+    # the enrollment ends and nothing was stored (rogue certificate, wrong password, timeout)
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'lock'})
+    assert r == {'ok': True, 'locked': True, 'enrolled': False, 'stopped': True}
+    assert oct(etc.stat().st_mode & 0o777) == '0o750'
+    assert ['systemctl', 'stop', 'wazuh-agent'] in calls and ['systemctl', 'disable', 'wazuh-agent'] in calls
+    # a second press changes nothing and still says the same
+    assert B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'lock'})['stopped'] is True
+    # the card must not call this a lock-down problem (a closed folder with no key is fine)
+    assert B._wazuh_etc_unlocked() == ''
+    # the retry opens it again through configure's lock, and an enrolled agent is never stopped by `lock`
+    B._wazuh_lock_etc()
+    assert oct(etc.stat().st_mode & 0o777) == '0o770'
+    (etc / 'client.keys').write_text('001 name any key\n')
+    calls.clear()
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'lock'})
+    assert r['ok'] is True and r['enrolled'] is True and 'stopped' not in r   # (`locked` needs root's own folder)
+    assert oct(etc.stat().st_mode & 0o777) == '0o750' and calls == []
+
+
+def test_closing_the_folder_never_follows_a_link(tmp_path, monkeypatch):
+    real, link = tmp_path / 'real', tmp_path / 'link'
+    real.mkdir()
+    real.chmod(0o700)
+    os.symlink(real, link)
+    monkeypatch.setattr(B, 'WAZUH_ETC', str(link))
+    monkeypatch.setattr(B.os, 'fchown', lambda fd, u, g: None)
+    monkeypatch.setattr(B.grp, 'getgrnam', lambda n: types.SimpleNamespace(gr_gid=4242))
+    monkeypatch.setattr(B.pwd, 'getpwnam', lambda n: types.SimpleNamespace(pw_uid=os.getuid()))
+    with pytest.raises(OSError):
+        B._wazuh_close_etc()
+    assert oct(real.stat().st_mode & 0o777) == '0o700'
+
+
 def test_the_lock_refuses_a_folder_somebody_else_owns(tmp_path, monkeypatch):
     etc = tmp_path / 'etc'
     etc.mkdir()

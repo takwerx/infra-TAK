@@ -454,8 +454,13 @@ def _enroll(ctx, params, plog):
     plog('Waiting for the agent to enroll and connect (up to 2 minutes) …')
     ok, why = _wait_connected(ctx, plog)
     op(ctx, {'action': 'drop_password'}, 30)       # the password is never kept, success or not
-    op(ctx, {'action': 'lock'}, 30)                # the folder is open only while the agent has no key
+    # The folder is open only while an enrollment runs. When it ended with no key, the broker also
+    # stops the agent and closes the folder (Security condition, ops #1422).
+    locked = op(ctx, {'action': 'lock'}, 30)
     if not ok:
+        if locked.get('ok') and locked.get('enrolled') is False:
+            raise RuntimeError(why + ' The agent is installed but not enrolled, and it is stopped. '
+                                      'Use "Change server" to try again, or uninstall.')
         raise RuntimeError(why + ' The agent is installed but not connected. Use "Change server" to try again, '
                                   'or uninstall.')
     plog('✓ Enrolled and connected. The enrollment password file was deleted.')

@@ -364,6 +364,29 @@ def test_a_wrong_password_names_the_reason_and_still_deletes_the_password_file(t
     assert 'wazuh' not in store
 
 
+def test_a_failed_enrollment_says_not_enrolled_and_stopped_and_an_enrolled_one_says_not_connected(tmp_path, monkeypatch):
+    """Security condition, ops #1422: the broker stops the agent when the enrollment ended with no key,
+    so the page must not claim a running agent. An agent that holds a key keeps running and says 'not connected'."""
+    class Broker(FakeBroker):
+        enrolled = False
+
+        def __call__(self, req, timeout=900):
+            r = super().__call__(req, timeout)
+            if req.get('action') == 'lock':
+                return {'ok': True, 'locked': True, 'enrolled': self.enrolled, **({} if self.enrolled else {'stopped': True})}
+            return r
+    for enrolled, want, never in ((False, 'not enrolled, and it is stopped', 'not connected'),
+                                  (True, 'not connected', 'stopped')):
+        broker = Broker(enrolled_log='ERROR: Invalid password')
+        broker.enrolled = enrolled
+        ctx, store = _wire(monkeypatch, tmp_path, broker)
+        monkeypatch.setattr(W, '_wait_connected', lambda c, p, seconds=120: (False, W._why_not('Invalid password')))
+        with pytest.raises(RuntimeError) as e:
+            W.deploy(ctx, {}, _deploy_params())
+        assert want in str(e.value) and never not in str(e.value)
+        assert broker.actions()[-2:] == ['drop_password', 'lock'] and 'wazuh' not in store
+
+
 def test_wait_connected_needs_enrolled_and_a_connection_newer_than_the_last_loss(tmp_path, monkeypatch):
     log = 'Connected to the server\nLost connection with manager'
     assert W._connected(log) is False and W._connected('Lost connection\nConnected to the server (x)') is True

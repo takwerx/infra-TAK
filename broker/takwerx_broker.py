@@ -7096,6 +7096,27 @@ def _wazuh_lock_etc():
         os.close(dfd)
 
 
+def _wazuh_close_etc():
+    """Set /var/ossec/etc to root:wazuh 750 whether or not the agent holds a key. Used when an
+    enrollment ended with no key: nothing is enrolling, so the folder must not stay open
+    (Security condition, ops #1422, Sat Nov 28, 2:07 PM PT). Same fd-based, no-link walk as
+    _wazuh_lock_etc. Raises OSError."""
+    gid = grp.getgrnam(WAZUH_GROUP).gr_gid
+    try:
+        uid = pwd.getpwnam(WAZUH_GROUP).pw_uid
+    except KeyError:
+        uid = 0
+    dfd = os.open(WAZUH_ETC, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+            raise OSError(f'{WAZUH_ETC} is not a directory root or the agent account owns')
+        os.fchown(dfd, 0, gid)
+        os.fchmod(dfd, 0o750)
+    finally:
+        os.close(dfd)
+
+
 def _wazuh_write(path, data, mode):
     """Atomic write of one of OUR exact paths, root:wazuh `mode`. Never follows a symlink."""
     if path not in (WAZUH_OSSEC_CONF, WAZUH_LOCAL_OPTS, WAZUH_CA_PEM, WAZUH_PASS, WAZUH_MARK):
@@ -7299,6 +7320,18 @@ def _do_wazuh_agent(req):
         # Called by the console right after an enrollment ends: closes the folder as soon as the key is stored.
         if not _wazuh_home_ok():
             return {'ok': False, 'error': 'the Wazuh agent is not installed (no /var/ossec)'}
+        if _wazuh_keys_size() == 0:
+            # The enrollment ended and no key was stored (certificate refused, wrong password, timeout).
+            # Nothing is enrolling now, so the agent must not keep running and retrying with the
+            # folder open: stop it (and keep it from starting at boot) and close the folder. The
+            # next Deploy or Re-enroll opens it again through `configure` (Security, ops #1422).
+            for verb in ('stop', 'disable'):
+                _wazuh_run(['systemctl', verb, WAZUH_UNIT], 60)
+            try:
+                _wazuh_close_etc()
+            except OSError as e:
+                return {'ok': False, 'error': f'could not close /var/ossec/etc: {e}'}
+            return {'ok': True, 'locked': not _wazuh_etc_unlocked(), 'enrolled': False, 'stopped': True}
         try:
             _wazuh_lock_etc()
         except OSError as e:
