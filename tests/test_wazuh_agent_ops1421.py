@@ -878,6 +878,64 @@ def test_the_lock_action_closes_the_folder_and_says_so(tree, monkeypatch):
     assert r['ok'] is False and 'could not set' in r['error']
 
 
+_REAL_LOCK_ETC, _REAL_ETC_UNLOCKED = B._wazuh_lock_etc, B._wazuh_etc_unlocked
+
+
+def _systemd_says(active, calls):
+    """A fake `_wazuh_run` that records every call and answers `systemctl is-active` with `active`."""
+    def run(argv, timeout=120):
+        calls.append(list(argv))
+        if argv[:2] == ['systemctl', 'is-active']:
+            return types.SimpleNamespace(returncode=0 if active == 'active' else 3, stdout=active + '\n', stderr=''), ''
+        return types.SimpleNamespace(returncode=0, stdout='', stderr=''), ''
+    return run
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_a_configure_that_never_started_the_agent_is_cleaned_up_by_drop_password_then_lock(tree, monkeypatch):
+    """Security condition, ops #1422 (Sat Nov 28, 7:40 PM PT). The console now runs drop_password and lock after ANY
+    failure past `configure`. This is the broker half: `configure` with a password and NO start leaves the
+    folder open (770) and authd.pass on disk; then drop_password and lock must leave no authd.pass, the
+    folder at 750 and the agent stopped. Real folder code on a scratch folder (chown is the only thing faked)."""
+    monkeypatch.setattr(B, '_wazuh_lock_etc', _REAL_LOCK_ETC)
+    monkeypatch.setattr(B, '_wazuh_etc_unlocked', _REAL_ETC_UNLOCKED)
+    monkeypatch.setattr(B.pwd, 'getpwnam', lambda n: types.SimpleNamespace(pw_uid=os.getuid()))
+    etc = tree.home / 'etc'
+    r = B._do_wazuh_agent(dict(GOOD, password='pw-123', ca_pem=_make_cert(tree.tmp)))
+    assert r['ok'] is True and r['enrolled'] is False
+    assert (etc / 'authd.pass').exists() and oct(etc.stat().st_mode & 0o777) == '0o770'     # the open window
+    calls = []
+    monkeypatch.setattr(B, '_wazuh_run', _systemd_says('inactive', calls))
+    assert B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'drop_password'}) == {'ok': True}
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'lock'})
+    assert r == {'ok': True, 'locked': True, 'enrolled': False, 'stopped': True}
+    assert not (etc / 'authd.pass').exists()
+    assert oct(etc.stat().st_mode & 0o777) == '0o750'
+    assert ['systemctl', 'stop', 'wazuh-agent'] in calls and ['systemctl', 'disable', 'wazuh-agent'] in calls
+    assert not [c for c in calls if c[:2] in (['systemctl', 'start'], ['systemctl', 'restart'], ['systemctl', 'enable'])]
+
+
+@pytest.mark.parametrize('active,stopped', [('inactive', True), ('failed', True), ('active', False),
+                                            ('activating', False), ('', False)])
+def test_lock_says_stopped_only_when_systemd_says_so(tmp_path, monkeypatch, active, stopped):
+    """Security, ops #1422 (small item): `stopped: True` used to be claimed without a check, and the card says
+    'it is stopped'. Now it is what `systemctl is-active` answers after the stop."""
+    etc = tmp_path / 'etc'
+    etc.mkdir()
+    etc.chmod(0o770)
+    monkeypatch.setattr(B, 'WAZUH_ETC', str(etc))
+    monkeypatch.setattr(B, 'WAZUH_KEYS', str(etc / 'client.keys'))
+    monkeypatch.setattr(B, '_wazuh_home_ok', lambda: True)
+    monkeypatch.setattr(B, '_wazuh_family', lambda: 'debian')
+    monkeypatch.setattr(B.os, 'fchown', lambda fd, u, g: None)
+    monkeypatch.setattr(B.grp, 'getgrnam', lambda n: types.SimpleNamespace(gr_gid=4242))
+    monkeypatch.setattr(B.pwd, 'getpwnam', lambda n: types.SimpleNamespace(pw_uid=os.getuid()))
+    monkeypatch.setattr(B, '_wazuh_run', _systemd_says(active, []))
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'lock'})
+    assert r['ok'] is True and r['enrolled'] is False and r['stopped'] is stopped
+    assert oct(etc.stat().st_mode & 0o777) == '0o750'          # the folder is closed whatever systemd says
+
+
 def test_a_failed_enrollment_stops_the_agent_and_closes_the_folder_then_a_retry_opens_it_again(tmp_path, monkeypatch):
     """Security condition, ops #1422 (Sat Nov 28, 2:07 PM PT). Rogue certificate or wrong password: the
     enrollment ends with client.keys empty. The folder was left root:wazuh 770 and the agent kept
@@ -896,8 +954,7 @@ def test_a_failed_enrollment_stops_the_agent_and_closes_the_folder_then_a_retry_
     me = os.getuid()                                                # the scratch folder is ours, not root's
     monkeypatch.setattr(B.pwd, 'getpwnam', lambda n: types.SimpleNamespace(pw_uid=me))
     calls = []
-    monkeypatch.setattr(B, '_wazuh_run', lambda argv, timeout=120: (calls.append(list(argv)) or
-                                                                     types.SimpleNamespace(returncode=0, stdout='', stderr=''), ''))
+    monkeypatch.setattr(B, '_wazuh_run', _systemd_says('inactive', calls))
     B._wazuh_lock_etc()                                             # the retry opened it: keys empty, 770
     assert oct(etc.stat().st_mode & 0o777) == '0o770'
     # the enrollment ends and nothing was stored (rogue certificate, wrong password, timeout)

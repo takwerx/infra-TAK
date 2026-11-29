@@ -387,6 +387,76 @@ def test_a_failed_enrollment_says_not_enrolled_and_stopped_and_an_enrolled_one_s
         assert broker.actions()[-2:] == ['drop_password', 'lock'] and 'wazuh' not in store
 
 
+class _FailAt(FakeBroker):
+    """A broker that refuses (or cannot be reached for) one named step; `lock` answers like the real one."""
+    def __init__(self, fail, how='refuse', lock_ok=True, **kw):
+        super().__init__(**kw)
+        self.fail, self.how, self.lock_ok = fail, how, lock_ok
+
+    def __call__(self, req, timeout=900):
+        key = req['action'] + (':' + req['verb'] if 'verb' in req else '')
+        if key == self.fail and self.how == 'timeout':
+            self.calls.append(dict(req))
+            raise TimeoutError('the broker did not answer')
+        r = super().__call__(req, timeout)
+        if key == self.fail:
+            return {'ok': False, 'error': 'boom-' + key}
+        if key == 'lock':
+            return ({'ok': True, 'locked': True, 'enrolled': False, 'stopped': True} if self.lock_ok
+                    else {'ok': False, 'error': 'could not close /var/ossec/etc: read-only'})
+        return r
+
+
+@pytest.mark.parametrize('fail,how', [('configure', 'refuse'), ('service:enable', 'refuse'),
+                                      ('service:restart', 'refuse'), ('service:restart', 'timeout')])
+def test_a_failure_before_the_wait_still_deletes_the_password_and_closes_the_folder(tmp_path, monkeypatch, fail, how):
+    """Security condition, ops #1422 (Sat Nov 28, 7:40 PM PT). `configure` with a password empties client.keys,
+    opens the folder (770) and writes authd.pass. If configure itself is refused, or enable or restart fails
+    or times out, the old code never reached drop_password and lock: the folder stayed open and the
+    enrollment password stayed on disk, and the console-start re-assert does not see a folder with an empty key."""
+    broker = _FailAt(fail, how)
+    ctx, store = _wire(monkeypatch, tmp_path, broker)
+    waited = []
+    monkeypatch.setattr(W, '_wait_connected', lambda c, p, seconds=120: waited.append(1) or (True, ''))
+    with pytest.raises(RuntimeError) as e:
+        W.deploy(ctx, {}, _deploy_params())
+    assert broker.actions()[-2:] == ['drop_password', 'lock'] and not waited
+    # the first error is the one the page shows
+    assert ('boom-' + fail in str(e.value)) if how == 'refuse' else ('could not be reached' in str(e.value))
+    assert 'wazuh' not in store and 'S3cret-pw' not in str(e.value)
+
+
+def test_a_failed_close_is_added_to_the_first_error_not_swapped_for_it(tmp_path, monkeypatch):
+    broker = _FailAt('service:restart', lock_ok=False)
+    ctx, _store = _wire(monkeypatch, tmp_path, broker)
+    with pytest.raises(RuntimeError) as e:
+        W.enroll_job(ctx, {}, _deploy_params())
+    msg = str(e.value)
+    assert 'boom-service:restart' in msg and 'agent folder could not be closed' in msg and 'read-only' in msg
+    assert broker.actions()[-2:] == ['drop_password', 'lock']
+
+
+def test_the_page_says_stopped_only_when_the_broker_checked_that_it_stopped(tmp_path, monkeypatch):
+    """The broker answers `stopped` from `systemctl is-active` now. Without it the page must not claim it."""
+    class Broker(FakeBroker):
+        stopped = False
+
+        def __call__(self, req, timeout=900):
+            r = super().__call__(req, timeout)
+            if req.get('action') == 'lock':
+                return {'ok': True, 'locked': True, 'enrolled': False, 'stopped': self.stopped}
+            return r
+    for stopped, want, never in ((True, 'and it is stopped', 'could not confirm'),
+                                 (False, 'could not confirm that it stopped', 'and it is stopped')):
+        broker = Broker(enrolled_log='ERROR: Invalid password')
+        broker.stopped = stopped
+        ctx, _store = _wire(monkeypatch, tmp_path, broker)
+        monkeypatch.setattr(W, '_wait_connected', lambda c, p, seconds=120: (False, W._why_not('Invalid password')))
+        with pytest.raises(RuntimeError) as e:
+            W.deploy(ctx, {}, _deploy_params())
+        assert want in str(e.value) and never not in str(e.value)
+
+
 def test_the_card_never_says_connected_for_an_agent_with_no_key(tmp_path, monkeypatch):
     """Box test, Nov 28 (ops #1421): after a refused enrollment on the old code the card said
     connected=True with enrolled=False, because an older 'Connected to the server' line was still in the log."""

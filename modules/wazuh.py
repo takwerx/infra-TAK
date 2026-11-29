@@ -442,29 +442,60 @@ def _wait_connected(ctx, plog, seconds=120):
     return False, _why_not(last.get('log', ''))
 
 
+def _end_enrollment(ctx):
+    """Delete the password file, then close the folder. Always both, in this order, each tried even when the
+    other fails. Returns (the `lock` answer, what went wrong in plain words or '').
+    The folder is open, and the password is on disk, only while an enrollment runs. When the enrollment
+    ended with no key, the broker also stops the agent (Security conditions, ops #1422)."""
+    problems, locked = [], {}
+    for action in ('drop_password', 'lock'):
+        r = op(ctx, {'action': action}, 30)
+        if action == 'lock':
+            locked = r
+        if not r.get('ok'):
+            what = ('The enrollment password file could not be deleted' if action == 'drop_password'
+                    else 'The agent folder could not be closed')
+            problems.append(f"{what}: {r.get('error') or 'refused'}.")
+    return locked, ' '.join(problems)
+
+
 def _enroll(ctx, params, plog):
-    """configure, start, wait, then delete the password file. Shared by install and 'change server'."""
-    plog('Writing the locked-down agent configuration …')
-    r = _need_ok(op(ctx, {'action': 'configure', 'server': params['server'], 'agent_name': params['agent_name'],
-                          'sources': params['sources'], 'ca_pem': params['ca_pem'],
-                          'password': params['password']}, 120), 'Configuration')
-    plog('✓ Lock-down intact (active response off, remote commands off, remote config off, '
-         'server certificate required)')
-    _need_ok(op(ctx, {'action': 'service', 'verb': 'enable'}, 90), 'Enable at boot')
-    _need_ok(op(ctx, {'action': 'service', 'verb': 'restart'}, 90), 'Start')
-    plog('Waiting for the agent to enroll and connect (up to 2 minutes) …')
-    ok, why = _wait_connected(ctx, plog)
-    op(ctx, {'action': 'drop_password'}, 30)       # the password is never kept, success or not
-    # The folder is open only while an enrollment runs. When it ended with no key, the broker also
-    # stops the agent and closes the folder (Security condition, ops #1422).
-    locked = op(ctx, {'action': 'lock'}, 30)
+    """configure, start, wait, then delete the password file. Shared by install and 'change server'.
+    Whatever happens after `configure` is sent (a refusal, a failed start, a timeout), the password file is
+    deleted and the folder is closed again, and the first error is the one the page shows (Security,
+    ops #1422, Sat Nov 28, 7:40 PM PT: a failure before the wait used to leave the folder open)."""
+    err, r, ok, why = None, None, False, ''
+    try:
+        plog('Writing the locked-down agent configuration …')
+        r = _need_ok(op(ctx, {'action': 'configure', 'server': params['server'], 'agent_name': params['agent_name'],
+                              'sources': params['sources'], 'ca_pem': params['ca_pem'],
+                              'password': params['password']}, 120), 'Configuration')
+        plog('✓ Lock-down intact (active response off, remote commands off, remote config off, '
+             'server certificate required)')
+        _need_ok(op(ctx, {'action': 'service', 'verb': 'enable'}, 90), 'Enable at boot')
+        _need_ok(op(ctx, {'action': 'service', 'verb': 'restart'}, 90), 'Start')
+        plog('Waiting for the agent to enroll and connect (up to 2 minutes) …')
+        ok, why = _wait_connected(ctx, plog)
+    except Exception as e:      # noqa: BLE001 — the cleanup below runs for every failure; the first error is re-raised
+        err = e
+    finally:
+        locked, problem = _end_enrollment(ctx)
+    if err is not None:
+        raise RuntimeError(f'{err} {problem}'.strip() if problem else str(err)) from err
     if not ok:
         if locked.get('ok') and locked.get('enrolled') is False:
-            raise RuntimeError(why + ' The agent is installed but not enrolled, and it is stopped. '
-                                      'Use "Change server" to try again, or uninstall.')
-        raise RuntimeError(why + ' The agent is installed but not connected. Use "Change server" to try again, '
-                                  'or uninstall.')
-    plog('✓ Enrolled and connected. The enrollment password file was deleted.')
+            if locked.get('stopped') is True:
+                state = 'The agent is installed but not enrolled, and it is stopped.'
+            else:
+                state = ('The agent is installed but not enrolled. infra-TAK asked it to stop and could not '
+                         'confirm that it stopped.')
+            raise RuntimeError(f'{why} {state} Use "Change server" to try again, or uninstall. {problem}'.strip())
+        raise RuntimeError(f'{why} The agent is installed but not connected. Use "Change server" to try again, '
+                           f'or uninstall. {problem}'.strip())
+    if problem:
+        plog('⚠ ' + problem + ' The agent is enrolled, and the next console start closes the folder again.')
+    else:
+        plog('✓ Enrolled and connected. The enrollment password file was deleted.')
     s = ctx['load_settings']()
     s[SETTINGS_KEY] = {'server': params['server'], 'agent_name': params['agent_name'],
                        'sources': params['sources'], 'ca_sha256': params['ca_sha256'],

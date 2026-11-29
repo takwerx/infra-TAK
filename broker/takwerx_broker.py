@@ -7331,7 +7331,10 @@ def _do_wazuh_agent(req):
                 _wazuh_close_etc()
             except OSError as e:
                 return {'ok': False, 'error': f'could not close /var/ossec/etc: {e}'}
-            return {'ok': True, 'locked': not _wazuh_etc_unlocked(), 'enrolled': False, 'stopped': True}
+            # `stopped` is what systemd says now, not what we asked for (Security, ops #1422).
+            r, _ = _wazuh_run(['systemctl', 'is-active', WAZUH_UNIT], 30)
+            stopped = bool(r and (r.stdout or '').strip() in ('inactive', 'failed', 'dead'))
+            return {'ok': True, 'locked': not _wazuh_etc_unlocked(), 'enrolled': False, 'stopped': stopped}
         try:
             _wazuh_lock_etc()
         except OSError as e:
