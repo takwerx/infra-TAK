@@ -132585,8 +132585,12 @@ def _startup_migrations():
         # SSH). Threaded: an unreachable relay must not delay startup. No-op once
         # the stamped SHA matches, so this is one SSH on the upgrade boot only.
         # ops #1495: a box that only shares a relay (slot 2+) holds no relay login. Runs
-        # first, and is two file checks, so it is not threaded.
-        _startup_forget_relay_key_on_extra_box()
+        # first, and is two file checks, so it is not threaded. Own try: one error here must
+        # not skip the migration steps after it (test_update_path_hardening_ops1343).
+        try:
+            _startup_forget_relay_key_on_extra_box()
+        except Exception as _rk_err:
+            print(f"Startup migration: relay key forget error (non-fatal): {_rk_err}", flush=True)
         try:
             threading.Thread(target=_startup_reassert_relay, daemon=True,
                              name='relay-reassert').start()
