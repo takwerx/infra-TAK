@@ -1449,6 +1449,61 @@ def _authentik_tighten_env_backups(folder):
     return changed
 
 
+def _authentik_tighten_compose_copies(folder, priv_chmod=None):
+    """ops #1530: make every copy of the Authentik compose file private (0600). Returns how many it changed.
+
+    docker-compose.yml holds the LDAP outpost token in plain text, and so does each copy the
+    console made beside it (`docker-compose.yml.bak.*`, `.bak-pool-*`, `.poolsize-bak-*`,
+    `.pre-v0912.bak`). All were written 0644, so every local user could read the token.
+    Only the mode changes. A link or a non-regular file is skipped. A copy another account
+    owns (a root-era copy in a takwerx home) cannot be changed directly: those paths go to
+    `priv_chmod(paths)`, which returns how many it changed. Idempotent."""
+    changed, other = 0, []
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return 0
+    for name in names:
+        if not name.startswith('docker-compose.yml.'):
+            continue
+        fp = os.path.join(folder, name)
+        try:
+            if os.path.islink(fp) or not os.path.isfile(fp):
+                continue
+            if not os.stat(fp).st_mode & 0o077:
+                continue
+            try:
+                os.chmod(fp, 0o600)
+                changed += 1
+            except PermissionError:
+                other.append(fp)
+        except OSError:
+            continue
+    if other and priv_chmod is not None:
+        try:
+            changed += int(priv_chmod(other) or 0)
+        except Exception:
+            pass
+    return changed
+
+
+# ops #1530 — module files, beside the `.env`, that hold a secret in plain text. The console
+# wrote them 0644 in a 0755 folder under a 0755 home, so every local account (tak, postgres,
+# mediamtx, caddy, a process that got out of a container) could read them. Docker Compose
+# reads a compose file as the user who runs it (the owner, or root through the broker), and
+# netbird-server runs as root, so 0600 owned by the console user is enough for each.
+#   authentik/docker-compose.yml             AUTHENTIK_TOKEN of the LDAP outpost
+#   tak-video-restreamer/docker-compose.yml  ADMIN_PASSWORD and the session SECRET_KEY
+#   webodm/docker-compose.yml                WO_SECRET_KEY
+#   netbird/config.yaml                      authSecret and store.encryptionKey
+MODULE_SECRET_FILES = (
+    'authentik/docker-compose.yml',
+    'tak-video-restreamer/docker-compose.yml',
+    'webodm/docker-compose.yml',
+    'netbird/config.yaml',
+)
+
+
 AUTHENTIK_ENV_BACKUPS_KEEP = 20   # ops #1379: newest copies kept per tag (fleet constant)
 _AK_ENV_BACKUP_RE = re.compile(r'^\.env\.(?:bak\.(?P<tag>.+)|(?P<dmg>damaged))\.(?P<ts>\d+)$')
 
@@ -16502,6 +16557,8 @@ def _harden_sensitive_permissions(plog=None):
         for mod in ('authentik', 'CloudTAK', 'TAK-Portal', 'node-red', 'nodered',
                     'netbird', 'eud-remote-assist', 'webodm', 'emailrelay'):
             targets.append((f'{home}/{mod}/.env', '600'))
+        for rel in MODULE_SECRET_FILES:          # ops #1530: secrets outside the .env
+            targets.append((f'{home}/{rel}', '600'))
     targets.append(('/opt/tak/CoreConfig.xml', '640'))
 
     fixed, blocked = [], []
@@ -16563,6 +16620,22 @@ def _harden_sensitive_permissions(plog=None):
                     blocked.append(f'{path} ({cur}->{want} REVERTED)')
                     continue
                 fixed.append(f'{path} {cur}->{want}')
+        except Exception:
+            continue
+    # ops #1530 — old copies of the Authentik compose file hold the outpost token too.
+    def _chmod_not_ours(paths):
+        done = 0
+        for i in range(0, len(paths), 40):
+            batch = paths[i:i + 40]
+            c = subprocess.run(_sudo_wrap(['chmod', '600'] + batch), capture_output=True, timeout=30)
+            if c.returncode == 0:
+                done += len(batch)
+        return done
+    for home in ('/home/takwerx', '/root'):
+        try:
+            _n = _authentik_tighten_compose_copies(f'{home}/authentik', priv_chmod=_chmod_not_ours)
+            if _n:
+                fixed.append(f'{home}/authentik: {_n} copy(ies) of docker-compose.yml ->600')
         except Exception:
             continue
     if fixed:
@@ -39020,7 +39093,7 @@ def _authentik_sync_all_domain_refs(fqdn, settings, plog=None):
                 comp
             )
             if comp != comp_orig:
-                with open(compose_path, 'w') as _f:
+                with _open_secret_w(compose_path) as _f:
                     _f.write(comp)
                 _log(f"✓ docker-compose.yml: LDAP AUTHENTIK_HOST → {_ldap_internal} (internal)")
                 with _authentik_compose_lock('ldap-internal-host', plog=_log) as _locked:  # v10.1.55 W3
@@ -42564,7 +42637,8 @@ def _get_tak_cert_password(settings):
             seen.add(cand)
             for extra in (['-legacy'], []):
                 try:
-                    r = subprocess.run(['openssl', 'pkcs12', '-in', _p12_probe, '-passin', 'pass:' + cand,
+                    _probe_in, _probe_env = _openssl_pass_env(cand)   # ops #1530: not argv
+                    r = subprocess.run(['openssl', 'pkcs12', '-in', _p12_probe, '-passin', _probe_in,
                                         '-noout'] + extra, capture_output=True, timeout=10)
                     if r.returncode == 0:
                         result = cand
@@ -43726,7 +43800,7 @@ def _patch_authentik_compose_network():
             f"    external: true\n"
         )
         content = content.rstrip() + '\n' + networks_block
-        with open(compose_path, 'w') as f:
+        with _open_secret_w(compose_path) as f:
             f.write(content)
         return True
     except Exception:
@@ -47477,13 +47551,17 @@ CERT_KEY={shlex.quote(cert_key)}
 P12={p12}
 JKS={jks}
 LOG=/var/log/takserver-cert-renewal.log
+# ops #1530: the keystore password reaches keytool and openssl through the environment
+# (-storepass:env, -password env:, docker exec -e NAME), never the command line, which
+# every local account can read in `ps`.
+export {LE_RENEW_PASS_ENV}={shlex.quote(cert_pass)}
 log(){{ echo "[$(date -Is)] $*" | tee -a "$LOG"; }}
 [ -f "$CERT_CRT" ] && [ -f "$CERT_KEY" ] || {{ log "ERROR: Caddy cert files not found for $TAK_DOMAIN"; exit 1; }}
 CADDY_FP=$(openssl x509 -in "$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
-TAK_FP=$(docker exec {TAK_CONTAINER} keytool -list -rfc -keystore "$JKS" -storepass {shlex.quote(cert_pass)} 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)
+TAK_FP=$(docker exec -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} keytool -list -rfc -keystore "$JKS" -storepass:env {LE_RENEW_PASS_ENV} 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)
 [ -n "$TAK_FP" ] && [ "$TAK_FP" = "$CADDY_FP" ] && {{ log "TAK keystore already current."; exit 0; }}
 log "Refreshing TAK keystore from Caddy's current cert..."
-openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$P12" -name "$TAK_DOMAIN" -password pass:{shlex.quote(cert_pass)}
+openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$P12" -name "$TAK_DOMAIN" -password env:{LE_RENEW_PASS_ENV}
 # The container must be able to READ the p12 before keytool runs, so set ownership FIRST and
 # take the uid/gid from the container rather than assuming 1000. The hardened TAK image runs as
 # uid 1001 (tak:0); a hardcoded 1000 left the p12 at mode 0640 owned by a uid the container is
@@ -47497,7 +47575,7 @@ chmod 0640 "$P12" 2>/dev/null || true
 # box was left with no keystore at all and TAK's entire API refused to start at the next restart
 # ("APPLICATION FAILED TO START / connector ... port 8446 failed to start"). set -e means a
 # failed import exits here with the working keystore still in place and TAK untouched.
-docker exec {TAK_CONTAINER} bash -c "cd /opt/tak/certs/files && rm -f takserver-le.jks.new && keytool -importkeystore -srcstorepass {shlex.quote(cert_pass)} -deststorepass {shlex.quote(cert_pass)} -destkeystore takserver-le.jks.new -srckeystore takserver-le.p12 -srcstoretype pkcs12 -noprompt && mv -f takserver-le.jks.new takserver-le.jks"
+docker exec -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} bash -c "cd /opt/tak/certs/files && rm -f takserver-le.jks.new && keytool -importkeystore -srcstorepass:env {LE_RENEW_PASS_ENV} -deststorepass:env {LE_RENEW_PASS_ENV} -destkeystore takserver-le.jks.new -srckeystore takserver-le.p12 -srcstoretype pkcs12 -noprompt && mv -f takserver-le.jks.new takserver-le.jks"
 chown "$TAK_UID:$TAK_GID" "$JKS" 2>/dev/null || true
 chmod 0640 "$JKS" 2>/dev/null || true
 docker restart {TAK_CONTAINER}
@@ -47532,6 +47610,72 @@ log "TAK keystore refreshed and container restarted."
 LE_RENEW_SCRIPT = '/usr/local/sbin/takserver-renew-letsencrypt.sh'
 LE_RENEW_SCRIPT_OLD = '/opt/tak/renew-letsencrypt.sh'
 LE_RENEW_UNIT = '/etc/systemd/system/takserver-cert-renewal.service'
+
+
+LE_RENEW_PASS_ENV = 'INFRATAK_STOREPASS'
+# One word as shlex.quote() writes it: bare safe characters, or '...' pieces joined by "'".
+_LE_RENEW_TOK = r"""(?:'[^']*'|"'"|[A-Za-z0-9_@%+=:,./-])+"""
+
+
+def _le_renew_text_pass_from_env(src):
+    """An installed renewal script with the keystore password moved off the command line.
+
+    ops #1530. Scripts written before this fix run, every day as root,
+        keytool ... -storepass <password>      openssl pkcs12 ... -password pass:<password>
+    and every local account can read a command line in `ps`. The same script, changed in
+    place: one `export INFRATAK_STOREPASS=<the same quoted word>` near the top, then
+    `-storepass:env`, `-srcstorepass:env`, `-deststorepass:env`, `-password env:` and, for a
+    TAK Server in Docker, `docker exec -e INFRATAK_STOREPASS` so the value reaches keytool in
+    the container. Nothing else changes. Returns `src` unchanged when it has no password on
+    a command line (already changed), or when its shape is not one we wrote: every password
+    word must be the same word, and none may be left afterwards."""
+    import re as _re
+    env = LE_RENEW_PASS_ENV
+    flag_re = _re.compile(r'(-(?:src|dest)?storepass) (' + _LE_RENEW_TOK + r')(?=[ \n\\"])')
+    pass_re = _re.compile(r'(-password) pass:(' + _LE_RENEW_TOK + r')(?=[ \n\\"]|$)', _re.M)
+    words = {m.group(2) for m in flag_re.finditer(src)} | {m.group(2) for m in pass_re.finditer(src)}
+    if len(words) != 1 or not src.startswith('#!'):
+        return src
+    word = words.pop()
+    out = flag_re.sub(lambda m: f'{m.group(1)}:env {env}', src)
+    out = pass_re.sub(lambda m: f'{m.group(1)} env:{env}', out)
+    out = _re.sub(r'\bdocker exec (?!-e ' + env + r' )(\S+) (keytool |bash -c )',
+                  lambda m: f'docker exec -e {env} {m.group(1)} {m.group(2)}', out)
+    export = f'export {env}={word}\n'
+    lines = out.split('\n')
+    at = next((i for i, ln in enumerate(lines) if ln.strip() == 'set -euo pipefail'), 0)
+    lines.insert(at + 1, export.rstrip('\n'))
+    out = '\n'.join(lines)
+    if _re.search(r'-(?:src|dest)?storepass \S|-pass(?:word|in|out) pass:', out.replace(export, '')):
+        return src                       # a shape we do not know: leave the script alone
+    return out
+
+
+def _startup_le_renewal_pass_off_argv():
+    """ops #1530: change an existing box's daily renewal script so the keystore password is
+    not on a command line. This boot path does not regenerate the script (that needs the
+    certificate paths), so it edits the installed text with _le_renew_text_pass_from_env and
+    checks the copy. Idempotent and non-fatal: on any doubt the script stays as it is."""
+    path = LE_RENEW_SCRIPT if os.path.exists(LE_RENEW_SCRIPT) else LE_RENEW_SCRIPT_OLD
+    try:
+        if not os.path.exists(path):
+            return
+        src = _read_priv(path) or ''
+        out = _le_renew_text_pass_from_env(src)
+        if out == src:
+            return
+        if path == LE_RENEW_SCRIPT:
+            _le_renew_write(out)
+        else:
+            _write_priv(path, out)
+            subprocess.run(_sudo_wrap(['chmod', '+x', path]), capture_output=True)
+        if (_read_priv(path) or '') != out:
+            print('Startup migration: ⚠ LE renewal script: the password change did not verify', flush=True)
+            return
+        print('Startup migration: LE renewal script no longer puts the keystore password on a '
+              'command line (it goes through the environment)', flush=True)
+    except Exception as _e:
+        print(f'Startup migration: LE renewal password change error (non-fatal): {_e}', flush=True)
 
 
 def _le_renew_write(content):
@@ -47763,6 +47907,10 @@ CERT_CRT={shlex.quote(cert_crt)}
 CERT_KEY={shlex.quote(cert_key)}
 JKS="/opt/tak/certs/files/takserver-le.jks"
 LOG_FILE="/var/log/takserver-cert-renewal.log"
+# ops #1530: the keystore password reaches keytool and openssl through the environment
+# (-storepass:env, -password env:), never the command line, which every local account
+# can read in `ps`.
+export {LE_RENEW_PASS_ENV}={shlex.quote(cert_pass)}
 
 log() {{ echo "[$(date -Is)] $*" | tee -a "$LOG_FILE"; }}
 
@@ -47777,7 +47925,7 @@ fi
 CADDY_FP=$(openssl x509 -in "$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
 TAK_FP=""
 if [ -f "$JKS" ]; then
-  TAK_FP=$(keytool -list -rfc -keystore "$JKS" -storepass {shlex.quote(cert_pass)} 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
+  TAK_FP=$(keytool -list -rfc -keystore "$JKS" -storepass:env {LE_RENEW_PASS_ENV} 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
 fi
 
 if [ -n "$TAK_FP" ] && [ "$TAK_FP" = "$CADDY_FP" ]; then
@@ -47790,9 +47938,9 @@ WORK=$(mktemp -d /tmp/le8446-renew-XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 
 openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" \\
-  -out "$WORK/takserver-le.p12" -name "$TAK_DOMAIN" -password pass:{shlex.quote(cert_pass)}
+  -out "$WORK/takserver-le.p12" -name "$TAK_DOMAIN" -password env:{LE_RENEW_PASS_ENV}
 
-keytool -importkeystore -srcstorepass {shlex.quote(cert_pass)} -deststorepass {shlex.quote(cert_pass)} \\
+keytool -importkeystore -srcstorepass:env {LE_RENEW_PASS_ENV} -deststorepass:env {LE_RENEW_PASS_ENV} \\
   -destkeystore "$WORK/takserver-le.jks" -srckeystore "$WORK/takserver-le.p12" \\
   -srcstoretype pkcs12
 
@@ -68191,14 +68339,24 @@ def _webodm_compose(wo_dir, action, timeout=300, cfg=None):
 
 
 def _webodm_put_file(cfg, path, content):
-    """Write a file on the WebODM host (the remote host over scp for a remote deploy)."""
+    """Write a file on the WebODM host (the remote host over scp for a remote deploy).
+
+    ops #1530: every caller writes the compose text, which holds WO_SECRET_KEY, so the file is
+    600 from the first byte. Local: a new 600 file renamed into place, as the console user; a
+    root-era folder the console cannot write goes through the broker. Remote: an empty 600
+    file is made first (scp keeps the mode of a file that exists), then the copy."""
     if not _webodm_remote(cfg):
-        _write_priv(path, content)
+        try:
+            with _open_secret_w(path) as f:
+                f.write(content)
+        except OSError:
+            _write_priv(path, content, perm=0o600)
         return
     with tempfile.NamedTemporaryFile(mode='w', suffix='.yml', delete=False) as tf:
         tf.write(content)
         tmp = tf.name
     try:
+        _module_run(cfg, _remote_private_file_cmd(path), timeout=30)
         ok, _ = _module_copy(cfg, tmp, path)
     finally:
         try:
@@ -68207,6 +68365,14 @@ def _webodm_put_file(cfg, path, content):
             pass
     if not ok:
         raise RuntimeError(f'could not write {path} on the remote host')
+
+
+def _remote_private_file_cmd(path):
+    """Shell text for a remote host: make `path` exist with mode 600 before a secret is copied
+    into it (ops #1530). scp writes into a file that exists and keeps its mode, so the secret
+    never sits in a 644 file. `umask 077` covers the moment `touch` makes a new file."""
+    q = shlex.quote(path)
+    return f'(umask 077; touch {q}) && chmod 600 {q}'
 
 
 def _webodm_db_sh(cmd, timeout=60, cfg=None):
@@ -71633,10 +71799,10 @@ def _ensure_netbird_store_key(plog=None):
                 out.append(f'    encryptionKey: "{key}"')
         new = '\n'.join(out) + '\n'
         try:
-            with open(cfg_path, 'w') as f:
+            with _open_secret_w(cfg_path) as f:      # ops #1530: holds authSecret and the store key
                 f.write(new)
         except Exception:
-            _write_priv(cfg_path, new)
+            _write_priv(cfg_path, new, perm=0o600)
         subprocess.run(_sudo_wrap(['docker', 'compose', 'up', '-d', '--force-recreate', 'netbird-server']),
                        capture_output=True, text=True, cwd=nb_dir, timeout=120)
         _log('  ✓ netbird: persisted store.encryptionKey in config.yaml + recreated server '
@@ -72291,7 +72457,9 @@ server:
         max-file: "5"
 """
 
-    with open(config_path, 'w') as f:
+    # ops #1530: config.yaml holds authSecret and the store key: 600 from the first byte
+    # (a plain open() made it 644, readable by every local account).
+    with _open_secret_w(config_path) as f:
         f.write(config_content)
     with open(compose_path, 'w') as f:
         f.write(compose_content)
@@ -75913,7 +76081,7 @@ def authentik_control():
             restored = []
             try:
                 if _pin_orig['compose_changed'] and _pin_orig['compose'] is not None:
-                    _write_priv(cp, _pin_orig['compose'])
+                    _write_priv(cp, _pin_orig['compose'], perm=0o600)
                     restored.append('compose')
                 if _pin_orig['env_prev']:
                     _ak_env_pin_tag(_pin_orig['env_prev'], ak_dir)
@@ -76230,6 +76398,35 @@ def authentik_error_log():
         return send_file(error_log_path, as_attachment=True, download_name='authentik_error.log', mimetype='text/plain')
     return jsonify({'error': 'No error log found'}), 404
 
+_AUTHENTIK_REMOTE_COMPOSE_STAGE = 'authentik/.docker-compose.yml.new'   # relative to the SSH user's home
+
+
+def _authentik_put_remote_compose(deploy_cfg, text, plog=None):
+    """Put the Authentik compose text on the remote host with no world-readable copy on the way.
+
+    ops #1530: the text can hold the LDAP outpost token. It used to go to the fixed name
+    /tmp/authentik_remote_compose.yml on this box (0644) and to /tmp/docker-compose.yml on the
+    remote host (0644), and the final file was 0644 too. Now: a private temp file here (mkstemp,
+    0600), an empty 0600 file made first in ~/authentik on the remote host (scp keeps the mode
+    of a file that exists), the copy into it, and a rename onto docker-compose.yml. Returns ok."""
+    stage = _AUTHENTIK_REMOTE_COMPOSE_STAGE
+    fd, tmp = tempfile.mkstemp(prefix='authentik-compose-', suffix='.yml')
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+        _module_run(deploy_cfg, 'cd ~ && ' + _remote_private_file_cmd(stage), timeout=15)
+        ok, _ = _module_copy(deploy_cfg, tmp, stage, log_fn=plog)
+        if ok:
+            ok, _ = _module_run(deploy_cfg, f'cd ~ && chmod 600 {stage} && '
+                                            f'mv -f {stage} authentik/docker-compose.yml', timeout=15)
+        return bool(ok)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 # Script run on remote host to fix LDAP outpost token (reads .env, calls localhost:9090, patches compose, restarts ldap)
 _AUTHENTIK_FIX_LDAP_REMOTE_SCRIPT = r'''
 import os, sys, json, urllib.request, urllib.error, subprocess, time
@@ -76308,8 +76505,12 @@ elif _re.search(r"(?m)^[ \t]+AUTHENTIK_TOKEN:[ \t]*.+$", content):
 else:
     print("ERROR: docker-compose.yml has no AUTHENTIK_TOKEN line to patch", file=sys.stderr)
     sys.exit(6)
-with open("docker-compose.yml", "w") as f:
+# ops #1530: the file holds the outpost token. A new 0600 file, renamed into place.
+_fd = os.open(".docker-compose.yml.new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(_fd, "w") as f:
+    os.fchmod(f.fileno(), 0o600)
     f.write(content)
+os.replace(".docker-compose.yml.new", "docker-compose.yml")
 subprocess.run("docker compose stop ldap 2>/dev/null; docker compose rm -f ldap 2>/dev/null; docker compose up -d ldap", shell=True, timeout=90, cwd=os.path.expanduser("~/authentik"))
 print("OK")
 '''
@@ -76327,16 +76528,22 @@ def authentik_fix_ldap_token():
         if not host:
             return jsonify({'success': False, 'error': 'Remote host not configured'}), 400
         try:
-            with open('/tmp/authentik_fix_ldap_token.py', 'w') as f:
-                f.write(_AUTHENTIK_FIX_LDAP_REMOTE_SCRIPT)
-            ok, out = _module_copy(deploy_cfg, '/tmp/authentik_fix_ldap_token.py', '/tmp/fix_ldap_token.py')
+            # ops #1530: no fixed names in /tmp on either host (another account could put its
+            # own script there first). A private temp file here, a file in ~/authentik there.
+            _fd, _local = tempfile.mkstemp(prefix='authentik-fix-ldap-', suffix='.py')
+            try:
+                with os.fdopen(_fd, 'w') as f:
+                    f.write(_AUTHENTIK_FIX_LDAP_REMOTE_SCRIPT)
+                ok, out = _module_copy(deploy_cfg, _local, 'authentik/.fix_ldap_token.py')
+            finally:
+                try:
+                    os.remove(_local)
+                except Exception:
+                    pass
             if not ok:
                 return jsonify({'success': False, 'error': 'Could not copy script to remote'}), 500
-            ok, out = _module_run(deploy_cfg, 'python3 /tmp/fix_ldap_token.py 2>&1; rm -f /tmp/fix_ldap_token.py', timeout=120)
-            try:
-                os.remove('/tmp/authentik_fix_ldap_token.py')
-            except Exception:
-                pass
+            ok, out = _module_run(deploy_cfg, 'python3 ~/authentik/.fix_ldap_token.py 2>&1; '
+                                              'rm -f ~/authentik/.fix_ldap_token.py', timeout=120)
             if not ok:
                 return jsonify({'success': False, 'error': (out or 'Script failed').strip()[:500]}), 500
             if 'OK' not in (out or ''):
@@ -78378,14 +78585,7 @@ networks:
         '      - "127.0.0.1:${COMPOSE_PORT_HTTP:-9000}:9000"',
         '      - "0.0.0.0:${COMPOSE_PORT_HTTP:-9090}:9000"',
     )
-    with open('/tmp/authentik_remote_compose.yml', 'w') as f:
-        f.write(compose_content)
-    ok, _ = _module_copy(deploy_cfg, '/tmp/authentik_remote_compose.yml', '/tmp/docker-compose.yml', log_fn=plog)
-    _module_run(deploy_cfg, 'mv /tmp/docker-compose.yml ~/authentik/docker-compose.yml', timeout=10)
-    try:
-        os.remove('/tmp/authentik_remote_compose.yml')
-    except Exception:
-        pass
+    ok = _authentik_put_remote_compose(deploy_cfg, compose_content, plog)
     plog("✓ docker-compose.yml created")
 
     # ops #631: limit 9090 and LDAP 389/636 to the console BEFORE the containers start
@@ -78512,18 +78712,11 @@ networks:
                 _set_ldap_outpost_token_in_compose(compose_content, ldap_token_key)
             if not _rtok_changed:
                 plog(f"  ℹ LDAP token unchanged on remote ({_rtok_detail})")
-            with open('/tmp/authentik_remote_compose.yml', 'w') as f:
-                f.write(patched_compose)
-            ok, _ = _module_copy(deploy_cfg, '/tmp/authentik_remote_compose.yml', '/tmp/docker-compose.yml', log_fn=plog)
-            _module_run(deploy_cfg, 'mv /tmp/docker-compose.yml ~/authentik/docker-compose.yml', timeout=10)
+            ok = _authentik_put_remote_compose(deploy_cfg, patched_compose, plog)
             plog("  ✓ Injected LDAP token into docker-compose on remote")
             plog("  Recreating LDAP container...")
             _module_run(deploy_cfg, 'cd ~/authentik && docker compose stop ldap 2>&1; docker compose rm -f ldap 2>&1; docker compose up -d ldap 2>&1', timeout=90, log_fn=plog)
             plog("  ✓ LDAP container recreated with correct token")
-            try:
-                os.remove('/tmp/authentik_remote_compose.yml')
-            except Exception:
-                pass
         except Exception as e:
             plog(f"  ⚠ Token inject failed: {str(e)[:150]}")
     else:
@@ -79207,7 +79400,7 @@ def _ensure_authentik_compose_patches_legacy(compose_path, plog=None):
                 plog("  ✓ Removed the Docker socket mount [legacy patcher] (ops #1103)")
 
         if changed:
-            with open(compose_path, 'w') as f:
+            with _open_secret_w(compose_path) as f:
                 f.writelines(lines)
         return changed
     except Exception as e:
@@ -79427,7 +79620,7 @@ def _ensure_authentik_compose_patches(compose_path, plog=None):
         return False
 
     try:
-        with open(compose_path, 'w') as f:
+        with _open_secret_w(compose_path) as f:
             _yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False, allow_unicode=True, width=200)
         return True
     except Exception as e:
@@ -79774,7 +79967,7 @@ def _apply_authentik_ldap_routing_repair(ak_dir, plog):
 
         import time as _t
         backup_path = f'{compose_path}.bak.routing-repair.{int(_t.time())}'
-        with open(backup_path, 'w') as _f:
+        with _open_secret_w(backup_path) as _f:
             _f.write(compose_text)
         plog(f"  routing repair: backed up compose to {backup_path}")
 
@@ -79783,7 +79976,7 @@ def _apply_authentik_ldap_routing_repair(ak_dir, plog):
             plog("  routing repair: LDAP image line not found in compose — aborting (no changes)")
             return
 
-        with open(compose_path, 'w') as _f:
+        with _open_secret_w(compose_path) as _f:
             _f.write(new_text)
         plog(f"  routing repair: rewrote LDAP service → AUTHENTIK_HOST=https://{_pub_hostport(fqdn)} + extra_hosts:host-gateway")
 
@@ -79795,13 +79988,13 @@ def _apply_authentik_ldap_routing_repair(ak_dir, plog):
         if _r.returncode == _AK_COMPOSE_LOCK_BUSY_RC:
             # Nothing was recreated: put the compose back and try again later. Not a failed
             # repair, so no failure record and no rollback recreate.
-            with open(compose_path, 'w') as _f:
+            with _open_secret_w(compose_path) as _f:
                 _f.write(compose_text)
             plog(f"  routing repair: LDAP recreate {_r.stdout} — compose restored, no changes applied")
             return
         if _r.returncode != 0:
             plog(f"  ⚠ routing repair: LDAP recreate failed, restoring backup: {(_r.stdout or '')[-300:]}")
-            with open(compose_path, 'w') as _f:
+            with _open_secret_w(compose_path) as _f:
                 _f.write(compose_text)
             _ak_compose_subprocess(_sudo_wrap(['docker', 'compose', 'up', '-d', '--no-deps', '--force-recreate', 'ldap']), 'ldap-routing-repair-rollback', plog,
                                    cwd=ak_dir, capture_output=True, text=True, timeout=90)
@@ -79830,7 +80023,7 @@ def _apply_authentik_ldap_routing_repair(ak_dir, plog):
             return
 
         plog(f"  ⚠ routing repair: validation failed (connected={connected}, tls_err={has_tls_err}, route_err={has_route_err}) — restoring backup")
-        with open(compose_path, 'w') as _f:
+        with _open_secret_w(compose_path) as _f:
             _f.write(compose_text)
         _ak_compose_subprocess(_sudo_wrap(['docker', 'compose', 'up', '-d', '--no-deps', '--force-recreate', 'ldap']), 'ldap-routing-repair-rollback', plog,
                                cwd=ak_dir, capture_output=True, text=True, timeout=90)
@@ -80072,7 +80265,7 @@ def _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=True, force=False, 
 
         import time as _t
         backup_path = f'{compose_path}.bak.proactive-routing.{int(_t.time())}'
-        with open(backup_path, 'w') as _f:
+        with _open_secret_w(backup_path) as _f:
             _f.write(compose_text)
         plog(f"  proactive routing: backed up compose to {backup_path}")
 
@@ -80081,7 +80274,7 @@ def _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=True, force=False, 
             plog("  proactive routing: LDAP image line not found in compose — aborting (no changes)")
             return
 
-        with open(compose_path, 'w') as _f:
+        with _open_secret_w(compose_path) as _f:
             _f.write(new_text)
         plog(f"  proactive routing: rewrote LDAP service → AUTHENTIK_HOST=https://{_pub_hostport(fqdn)} + extra_hosts:host-gateway")
 
@@ -80093,13 +80286,13 @@ def _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=True, force=False, 
         if _r.returncode == _AK_COMPOSE_LOCK_BUSY_RC:
             # Nothing was recreated: put the compose back and try again later. Not a failed
             # move, so no back-off and no rollback recreate.
-            with open(compose_path, 'w') as _f:
+            with _open_secret_w(compose_path) as _f:
                 _f.write(compose_text)
             plog(f"  proactive routing: LDAP recreate {_r.stdout} — compose restored, no changes applied")
             return
         if _r.returncode != 0:
             plog(f"  ⚠ proactive routing: LDAP recreate failed, restoring backup: {(_r.stdout or '')[-300:]}")
-            with open(compose_path, 'w') as _f:
+            with _open_secret_w(compose_path) as _f:
                 _f.write(compose_text)
             _ak_compose_subprocess(_sudo_wrap(['docker', 'compose', 'up', '-d', '--no-deps', '--force-recreate', 'ldap']), 'ldap-fqdn-move-rollback', plog,
                                    cwd=ak_dir, capture_output=True, text=True, timeout=90)
@@ -80138,7 +80331,7 @@ def _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=True, force=False, 
             return
 
         plog(f"  ⚠ proactive routing: validation failed (connected={connected}, tls_err={has_tls_err}, route_err={has_route_err}) — restoring backup")
-        with open(compose_path, 'w') as _f:
+        with _open_secret_w(compose_path) as _f:
             _f.write(compose_text)
         _ak_compose_subprocess(_sudo_wrap(['docker', 'compose', 'up', '-d', '--no-deps', '--force-recreate', 'ldap']), 'ldap-fqdn-move-rollback', plog,
                                cwd=ak_dir, capture_output=True, text=True, timeout=90)
@@ -83442,7 +83635,7 @@ def _ensure_authentik_pgbouncer(plog):
     compose_bak = f"{compose_path}.bak.before-pgbouncer.{ts}"
     env_bak = f"{env_path}.bak.before-pgbouncer.{ts}"
     try:
-        with open(compose_bak, 'w') as f:
+        with _open_secret_w(compose_bak) as f:
             f.write(raw_compose)
         with _open_secret_w(env_bak) as f:
             f.write(env_content)
@@ -83535,12 +83728,12 @@ def _ensure_authentik_pgbouncer(plog):
                  f"AUTHENTIK_POSTGRESQL__HOST → 'pgbouncer'")
 
     try:
-        with open(compose_path, 'w') as f:
+        with _open_secret_w(compose_path) as f:
             _yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False, allow_unicode=True, width=200)
     except Exception as e:
         plog(f"  ✗ pgbouncer install: compose write error (rolling back): {e}")
         try:
-            with open(compose_path, 'w') as f:
+            with _open_secret_w(compose_path) as f:
                 f.write(raw_compose)
         except Exception:
             pass
@@ -83609,7 +83802,7 @@ def _ensure_authentik_pgbouncer(plog):
     except Exception as e:
         plog(f"  ✗ pgbouncer install: .env write error (rolling back compose + .env): {e}")
         try:
-            with open(compose_path, 'w') as f:
+            with _open_secret_w(compose_path) as f:
                 f.write(raw_compose)
             with _open_secret_w(env_path) as f:
                 f.write(env_content)
@@ -83636,7 +83829,7 @@ def _ensure_authentik_pgbouncer(plog):
     def _rollback_compose_env(reason, started=True):
         plog(f"  pgbouncer install: rolling back compose + .env ({reason}), leaving Authentik on direct PG")
         try:
-            with open(compose_path, 'w') as f:
+            with _open_secret_w(compose_path) as f:
                 f.write(raw_compose)
             with _open_secret_w(env_path) as f:
                 f.write(env_content)
@@ -83935,14 +84128,14 @@ def _ensure_authentik_worker_direct_pg(plog):
             plog("  worker direct-pg: compose lock busy — skipped, next console boot retries")
             return None
         try:
-            with open(compose_bak, 'w') as f:
+            with _open_secret_w(compose_bak) as f:
                 f.write(raw_compose)
-            with open(compose_path, 'w') as f:
+            with _open_secret_w(compose_path) as f:
                 _yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False, allow_unicode=True, width=200)
         except Exception as e:
             plog(f"  ✗ worker direct-pg: compose write failed ({e}) — restoring")
             try:
-                with open(compose_path, 'w') as f:
+                with _open_secret_w(compose_path) as f:
                     f.write(raw_compose)
             except Exception:
                 pass
@@ -83951,7 +84144,7 @@ def _ensure_authentik_worker_direct_pg(plog):
         r = _compose_up_worker()
         if r.returncode != 0:
             plog(f"  ✗ worker direct-pg: worker recreate failed: {((r.stderr or '') + (r.stdout or ''))[:300]}")
-            with open(compose_path, 'w') as f:
+            with _open_secret_w(compose_path) as f:
                 f.write(raw_compose)
             _compose_up_worker()
             _record('recreate-failed')
@@ -83979,7 +84172,7 @@ def _ensure_authentik_worker_direct_pg(plog):
              f"rolling back to PgBouncer")
         with _authentik_compose_lock('worker-direct-pg-rollback', plog=plog) as _locked:
             if _locked:
-                with open(compose_path, 'w') as f:
+                with _open_secret_w(compose_path) as f:
                     f.write(raw_compose)
                 _compose_up_worker()
             else:
@@ -84329,7 +84522,7 @@ def _ensure_authentik_pgbouncer_image(plog):
         plog(f"  ✗ pgbouncer image: {why} — rolling back to {cur}")
         with _authentik_compose_lock('pgbouncer-image-rollback', plog=plog) as _locked:
             if _locked:
-                with open(compose_path, 'w') as f:
+                with _open_secret_w(compose_path) as f:
                     f.write(raw_compose)
                 _compose_up_pgbouncer()
             else:
@@ -84392,14 +84585,14 @@ def _ensure_authentik_pgbouncer_image(plog):
             plog("  pgbouncer image: compose lock busy — skipped, next console boot retries")
             return None
         try:
-            with open(compose_bak, 'w') as f:
+            with _open_secret_w(compose_bak) as f:
                 f.write(raw_compose)
-            with open(compose_path, 'w') as f:
+            with _open_secret_w(compose_path) as f:
                 f.write(new_compose)
         except Exception as e:
             plog(f"  ✗ pgbouncer image: compose write failed ({e}) — restoring")
             try:
-                with open(compose_path, 'w') as f:
+                with _open_secret_w(compose_path) as f:
                     f.write(raw_compose)
             except Exception:
                 pass
@@ -87330,7 +87523,7 @@ def _ensure_authentik_pgbouncer_pool_size(plog, target=None, target_reserve=None
 
     backup_path = compose_path + f'.poolsize-bak-{int(time.time())}'
     try:
-        with open(backup_path, 'w') as f:
+        with _open_secret_w(backup_path) as f:
             f.write(raw)
     except Exception as e:
         plog(f"  pgbouncer pool-size: backup failed (refusing to mutate): {e}")
@@ -87342,7 +87535,7 @@ def _ensure_authentik_pgbouncer_pool_size(plog, target=None, target_reserve=None
     env['MAX_CLIENT_CONN'] = target_max_client
 
     try:
-        with open(compose_path, 'w') as f:
+        with _open_secret_w(compose_path) as f:
             _yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False)
         # Direction-aware log line — operators see whether we grew or shrunk.
         if cur_default is not None and cur_default < target:
@@ -87361,7 +87554,7 @@ def _ensure_authentik_pgbouncer_pool_size(plog, target=None, target_reserve=None
     except Exception as e:
         plog(f"  pgbouncer pool-size: compose write failed: {e} — rolling back")
         try:
-            with open(compose_path, 'w') as f:
+            with _open_secret_w(compose_path) as f:
                 f.write(raw)
         except Exception:
             pass
@@ -87379,7 +87572,7 @@ def _ensure_authentik_pgbouncer_pool_size(plog, target=None, target_reserve=None
         # of finding the compose already "at target" with the container never recreated.
         plog(f"  pgbouncer pool-size: recreate {r.stdout} — compose restored, next run retries")
         try:
-            with open(compose_path, 'w') as f:
+            with _open_secret_w(compose_path) as f:
                 f.write(raw)
         except Exception:
             pass
@@ -90319,7 +90512,7 @@ def _authentik_docker_socket_converge(plog):
     acted = False
     if _authentik_strip_docker_socket(data.get('services'), plog):
         try:
-            with open(compose_path, 'w') as f:
+            with _open_secret_w(compose_path) as f:
                 _yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False,
                                 allow_unicode=True, width=200)
             acted = True
@@ -91240,7 +91433,7 @@ def _authentik_fix_pg_idle_timeout(plog):
             # The compose is already patched. Put it back, or the next run would find no
             # drift and never recreate Postgres with the new settings.
             try:
-                with open(compose_path, 'w') as f:
+                with _open_secret_w(compose_path) as f:
                     f.write(compose_content)
             except Exception:
                 pass
@@ -92310,7 +92503,7 @@ entries:
                         plog(f"  Updated LDAP image to use AUTHENTIK_TAG (default {ak_tag})")
                     break
         if needs_write:
-            with open(compose_path, 'w') as f:
+            with _open_secret_w(compose_path) as f:
                 f.writelines(lines)
             plog("\u2713 Docker Compose patched")
         else:
@@ -92840,7 +93033,7 @@ entries:
                                             # whose token had rotated, which then rebuilt the outpost onto the
                                             # same dead token and reported it as done.
                                             if _tok_changed:
-                                                with open(compose_path, 'w') as f:
+                                                with _open_secret_w(compose_path) as f:
                                                     f.write(compose_text)
                                                 plog(f"  ✓ LDAP outpost token injected into docker-compose.yml ({_tok_detail})")
                                             else:
@@ -94754,7 +94947,7 @@ def _repair_ldap_outpost_token(plog_fn=None):
         new_text, changed, detail = _set_ldap_outpost_token_in_compose(compose_text, key)
         if not changed:
             return False, f'compose not updated ({detail})'
-        with open(compose_path, 'w') as _f:
+        with _open_secret_w(compose_path) as _f:
             _f.write(new_text)
         _log(f'LDAP outpost token rewritten in compose ({detail})')
         _r = _ak_compose_subprocess(_sudo_wrap(['docker', 'compose', 'up', '-d', '--force-recreate', 'ldap']),
@@ -94762,7 +94955,7 @@ def _repair_ldap_outpost_token(plog_fn=None):
         if _r.returncode == _AK_COMPOSE_LOCK_BUSY_RC:
             # Put the old token back, or the next repair finds the compose already
             # "updated" and never recreates the outpost onto it.
-            with open(compose_path, 'w') as _f:
+            with _open_secret_w(compose_path) as _f:
                 _f.write(compose_text)
             return False, f'LDAP outpost token NOT repaired (compose restored): recreate {_r.stdout.decode()}'
         return True, f'LDAP outpost token repaired ({detail}); container recreated'
@@ -114300,7 +114493,9 @@ def run_takserver_deploy(config):
         if webadmin_pass:
             log_step(f"  WebGUI (password): https://{ip}:8446")
             log_step(f"  Username: webadmin")
-        log_step(f"  Certificate Password: {cert_pass}")
+        # ops #1530: log_step also prints to the console journal (read by the adm and
+        # systemd-journal groups, and copied into support bundles), so no password here.
+        log_step("  Certificate Password: shown on this page, under Certificates")
         log_step(f"  Admin cert: /opt/tak/certs/files/admin.p12")
         log_deploy_warning_summary()
         deploy_status.update({'complete': True, 'running': False})
@@ -126686,6 +126881,44 @@ def _startup_guard_remote_authentik_cloudtak_ports():
 threading.Thread(target=_startup_guard_remote_authentik_cloudtak_ports, daemon=True).start()
 
 
+def _remote_tighten_secret_files_cmd(paths, copies_of=()):
+    """Shell text for a remote module host: take group and other access off each file in
+    `paths`, and off each `<name>.*` copy of the files in `copies_of` (ops #1530). Paths
+    are relative to the SSH user's home. Regular files only, never through a link; a
+    missing file is not an error. Only the mode changes."""
+    globs = [shlex.quote(p) for p in paths] + [shlex.quote(p) + '.*' for p in copies_of]
+    return ('cd ~ && for f in ' + ' '.join(globs) + '; do '
+            'if [ -f "$f" ] && [ ! -L "$f" ]; then chmod go-rwx "$f"; fi; done; true')
+
+
+def _startup_tighten_remote_module_secret_files():
+    """ops #1530: on every console boot (Update Now restarts it), make the secret-bearing
+    module files on a remote Authentik or WebODM host private, as _harden_sensitive_permissions
+    does on this box. Daemon thread: an unreachable host never blocks boot."""
+    try:
+        settings = load_settings()
+    except Exception as _e:
+        print(f"Startup migration: remote secret file modes error (non-fatal): {_e}")
+        return
+    for _label, _key, _paths, _copies in (
+            ('Authentik', 'authentik_deployment',
+             ['authentik/docker-compose.yml'], ['authentik/docker-compose.yml']),
+            ('WebODM', 'webodm_deployment', ['webodm/docker-compose.yml'], [])):
+        try:
+            cfg = _get_module_deployment_config(settings, _key)
+            if not (cfg.get('deployed') and cfg.get('target_mode') == 'remote'
+                    and (cfg.get('remote', {}).get('host') or '').strip()):
+                continue
+            ok, out = _module_run(cfg, _remote_tighten_secret_files_cmd(_paths, _copies), timeout=30)
+            if not ok:
+                print(f"Startup migration: ⚠ could not make the remote {_label} compose file private "
+                      f"(mode 600): {(out or '').strip()[:160]}")
+        except Exception as _e:
+            print(f"Startup migration: remote {_label} secret file modes error (non-fatal): {_e}")
+
+threading.Thread(target=_startup_tighten_remote_module_secret_files, daemon=True).start()
+
+
 def _startup_ensure_metrics_collector():
     """v0.9.47: ensure the Guard Dog network/fanout metrics collector is installed + running
     whenever Guard Dog is already deployed — on EVERY console boot, so a plain pull+restart
@@ -127393,7 +127626,7 @@ def _startup_authentik_idle_load_converge(log=None):
                     _l(f'W1: removed broker.py patch mount from {_svc_name}')
 
             if compose_changed:
-                with open(compose_path, 'w') as f:
+                with _open_secret_w(compose_path) as f:
                     _yaml.safe_dump(compose_data, f, default_flow_style=False, sort_keys=False,
                                     allow_unicode=True, width=200)
 
@@ -131278,9 +131511,9 @@ def _startup_migrations():
                     _wo_ole_changed = (_wo_patched != _wo_before_ole)
                     if _wo_patched != _wo_txt:
                         if _wo_priv:
-                            _write_priv(_wo_compose, _wo_patched)
+                            _write_priv(_wo_compose, _wo_patched, perm=0o600)
                         else:
-                            with open(_wo_compose, 'w') as _f:
+                            with _open_secret_w(_wo_compose) as _f:
                                 _f.write(_wo_patched)
                         print(f"Startup migration: hardened {_wo_compose} port bindings + WO_DB_HOST (Tier 3/4)")
                         if _wo_cap_changed:
@@ -132344,6 +132577,10 @@ def _startup_migrations():
             _startup_heal_le_renewal_script()
         except Exception as _lr_err:
             print(f"Startup migration: LE renewal heal error (non-fatal): {_lr_err}", flush=True)
+        try:
+            _startup_le_renewal_pass_off_argv()      # ops #1530
+        except Exception as _lr_arg_err:
+            print(f"Startup migration: LE renewal password change error (non-fatal): {_lr_arg_err}", flush=True)
 
         # v10.1.67: and revive a box the OLD script already emptied — healing the script
         # does nothing for a keystore that is already gone, and those boxes are down hard.
@@ -132912,7 +133149,7 @@ def _post_update_auto_deploy():
                             _fixed = _re.sub(r'(AUTHENTIK_HOST:\s*)\S+', r'\1http://authentik-server-1:9000', _comp)
                             _fixed = _re.sub(r'\n    extra_hosts:\n(?:      - "[^h][^"]*:host-gateway"\n)+', '\n', _fixed)
                             if _fixed != _comp:
-                                with open(ak_compose, 'w') as _f:
+                                with _open_secret_w(ak_compose) as _f:
                                     _f.write(_fixed)
                                 _r_ldap = _ak_compose_subprocess(_sudo_wrap(['docker', 'compose', 'up', '-d', 'ldap']), 'post-update-ldap-internal-host', None,
                                                                  cwd=os.path.expanduser('~/authentik'), capture_output=True, text=True, timeout=60)
@@ -133493,7 +133730,7 @@ def _post_update_auto_deploy():
                                 )
                                 _ak = _ak_orig
                             else:
-                                with open(ak_compose, 'w') as _f:
+                                with _open_secret_w(ak_compose) as _f:
                                     _f.write(_ak)
                                 # v0.9.25 hotfix: log heal-action lines only AFTER the
                                 # validator confirms the result actually parses and the
@@ -133875,7 +134112,7 @@ def _post_update_auto_deploy():
                                 patched = True
                         if patched:
                             print("Post-update: hardening Authentik port bindings to 127.0.0.1")
-                            with open(compose_path, 'w') as f:
+                            with _open_secret_w(compose_path) as f:
                                 f.write(content)
                         _patch_authentik_compose_network()
                         needs_recreate = patched
