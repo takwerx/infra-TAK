@@ -2343,8 +2343,15 @@ AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.10.3-alpine'
 # ships nginx 1.30.7 (v2.96.0 had 1.30.6, without the Nov 18 nginx fixes). Rollback: re-pin the dev
 # pair to 0.82.1 / v2.96.0; the pin-restore heal converges boxes back (0.82.1 on a 0.83-migrated
 # store is a T&E row, ops #1088).
-NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.83.2"  # UNDER TRIAL (ops #427, #819, #1088)
-NETBIRD_DASHBOARD_DEV_IMAGE = "netbirdio/dashboard:v2.98.0"
+# ops #1522: 0.84.0 / v2.100.0 UNDER TRIAL on dev (T&E only, not promoted; 0.83.2 / v2.98.0 passed its
+# gated T&E, ops #1088, and stays the fallback). 0.84.0 adds one peer column (meta_system_hardware_uuid,
+# AutoMigrate; no config.yaml, port or env change upstream), stops sending peers with an expired login
+# to other peers, makes a peer ACL drop rule act before DNAT (it now blocks a published Docker port on a
+# peer), and cleans up the client CLI flags (client only). Rollback: re-pin the dev pair to
+# 0.83.2 / v2.98.0; the pin-restore heal converges boxes back, and 0.83.2 on a 0.84-migrated store is
+# a T&E row (ops #1522).
+NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.84.0"  # UNDER TRIAL (ops #427, #819, #1088, #1522)
+NETBIRD_DASHBOARD_DEV_IMAGE = "netbirdio/dashboard:v2.100.0"
 
 
 def _get_netbird_target_images(settings=None):
