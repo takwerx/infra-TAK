@@ -675,3 +675,39 @@ def test_the_converge_is_the_only_writer_of_oauth_and_never_logs_the_secret():
 def test_docker_and_native_restart_go_through_the_one_helper():
     sect = _slice(SECTION_START, SECTION_END)
     assert sect.count('_tak_restart_and_wait(') == 2 and 'systemctl' not in sect and 'docker restart' not in sect
+
+
+def _boot_ns(results, enabled=True):
+    box = Box(enabled=enabled)
+    ns = box.namespace()
+    calls, sleeps = [], []
+    seq = iter(results)
+
+    class _T:
+        def __init__(self, target=None, **kw):
+            self.target = target
+
+        def start(self):
+            self.target()      # run the thread body inline
+    ns['threading'] = types.SimpleNamespace(Thread=_T, Lock=__import__('threading').Lock)
+    ns['time'] = types.SimpleNamespace(sleep=lambda s: sleeps.append(s), time=__import__('time').time)
+    ns['_tak_sso_converge'] = lambda say, trigger='boot', turn_on=False: calls.append(trigger) or next(seq)
+    return ns, calls, sleeps
+
+
+def test_boot_converge_asks_again_while_authentik_is_late_then_stops():
+    ns, calls, sleeps = _boot_ns([{'ok': False, 'message': 'Authentik: down'}, {'ok': False, 'message': 'Authentik: down'}, {'ok': True, 'message': 'on'}])
+    ns['_tak_sso_boot_converge']()
+    assert calls == ['boot'] * 3 and sleeps[0] == 90 and sleeps[1:] == [120, 120]
+
+
+def test_boot_converge_does_not_loop_on_a_problem_retrying_cannot_fix():
+    ns, calls, _ = _boot_ns([{'ok': False, 'message': 'The Authentik address does not have a certificate that browsers trust'}])
+    ns['_tak_sso_boot_converge']()
+    assert calls == ['boot'], 'only an Authentik that is not ready is retried'
+
+
+def test_boot_converge_is_silent_when_the_button_is_off():
+    ns, calls, sleeps = _boot_ns([], enabled=False)
+    ns['_tak_sso_boot_converge']()
+    assert calls == [] and sleeps == []

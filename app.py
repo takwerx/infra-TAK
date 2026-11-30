@@ -94098,13 +94098,20 @@ def _tak_sso_authentik_removed(plog):
 
 def _tak_sso_boot_converge():
     """Console start (Update Now ends here): put CoreConfig.xml and Authentik back to the saved setting.
-    A daemon thread, because a restart takes minutes and must never delay the console."""
+    A daemon thread, because a restart takes minutes and must never delay the console. When Authentik is
+    not ready yet (a reboot starts it after TAK Server), it asks again a few times instead of giving up."""
     def run():
         try:
             if not _tak_sso_setting().get('enabled'):
                 return
+            say = lambda m: print(f'Startup migration: single sign-on: {m}', flush=True)
             time.sleep(90)          # Authentik and TAK Server are still starting at boot
-            _tak_sso_converge(lambda m: print(f'Startup migration: single sign-on: {m}', flush=True), trigger='boot')
+            for attempt in range(8):
+                res = _tak_sso_converge(say, trigger='boot')
+                if res.get('ok') or not str(res.get('message', '')).startswith('Authentik'):
+                    return          # done, or something retrying cannot fix (no certificate, unreadable file, ...)
+                say(f'Authentik not ready yet ({attempt + 1}/8); asking again in 2 minutes')
+                time.sleep(120)
         except Exception as e:
             print(f'Startup migration: single sign-on error (non-fatal): {str(e)[:120]}', flush=True)
     threading.Thread(target=run, daemon=True, name='tak-sso-converge').start()
