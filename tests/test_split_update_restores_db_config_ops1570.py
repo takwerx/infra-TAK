@@ -14,7 +14,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""TAK Server Update on RHEL, two-server and the 5.8 migrations (ops #1336).
 """Split pair TAK Server Update must leave TAK with its database (ops #1570).
 
 T&E ops #1544 (split pair, 5.8-RELEASE84 to 5.8-RELEASE105): the takserver-database package rewrote
@@ -103,9 +102,9 @@ def _update(fn, tak_connections='3/3', restore=None, tls_cfg=None):
 
     def handler(cmd):
         c = cmd if isinstance(cmd, str) else ' '.join(cmd)
-        if c.endswith('stop') or 'systemctl stop takserver' in c:
+        if 'systemctl stop takserver' in c:
             events.append('tak-stop')
-        if c.endswith('start') or c.endswith('restart') or 'systemctl start takserver' in c:
+        if 'systemctl start takserver' in c or 'systemctl restart takserver' in c:
             events.append('tak-start')
         if c.startswith('rpm -qp --qf') or c.startswith('rpm -q --qf'):
             return '5.8-RELEASE105'
