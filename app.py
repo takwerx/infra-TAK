@@ -94006,6 +94006,9 @@ def _tak_sso_converge(plog, trigger='boot', turn_on=False):
             _tak_sso_save(enabled=True, key_fp=ak['fingerprint'])
             plog('  ✓ single sign-on: CoreConfig.xml already right, TAK Server not restarted')
             return {'ok': True, 'changed': False, 'message': 'already on'}
+        # Saved BEFORE the write: ownership comes from our setting, so a crash between the write and the save
+        # must never leave a block that looks like the operator's.
+        _tak_sso_save(enabled=True, key_fp=ak['fingerprint'], enabled_at=int(time.time()), trigger=trigger)
         if not same:
             new = _sso.insert_block(cc, _sso.build_block(features, tak_host, ak_host, ak['client_id'], ak['client_secret']))
             _write_priv(CORECONFIG_PATH, new)
@@ -94013,11 +94016,12 @@ def _tak_sso_converge(plog, trigger='boot', turn_on=False):
             if not back or not _sso.auth_stays_ldap(_read_coreconfig()):
                 plog('  ✗ single sign-on: the file read back wrong; restoring')
                 _write_priv(CORECONFIG_PATH, cc)
+                if not st.get('enabled'):
+                    _tak_sso_save(enabled=False, key_fp='')
                 return {'ok': False, 'changed': False, 'message': 'CoreConfig.xml check after the write failed'}
             plog('  ✓ wrote the <oauth> block into CoreConfig.xml')
         elif key_changed:
             plog('  ✓ the Authentik signing key changed: TAK Server must restart to learn it')
-        _tak_sso_save(enabled=True, key_fp=ak['fingerprint'], enabled_at=int(time.time()), trigger=trigger)
         plog('  Restarting TAK Server once (about 2 minutes; clients drop and reconnect) ...')
         if not _tak_restart_and_wait(plog, 'single sign-on'):
             return {'ok': False, 'changed': True, 'message': 'TAK Server did not come back; see the log'}

@@ -463,6 +463,23 @@ def test_a_bad_read_back_restores_the_file():
     ns['_write_priv'] = bad_write
     r = ns['_tak_sso_converge'](plog_to(box), turn_on=True)
     assert not r['ok'] and box.cc == CC and box.restarts == 0
+    assert not box.settings.get('tak_sso', {}).get('enabled'), 'a first-time enable that was undone must not stay on'
+
+
+def test_the_setting_is_saved_before_the_write_so_a_crash_never_leaves_an_operator_looking_block():
+    box = Box()
+    ns = box.namespace()
+    real = ns['_write_priv']
+
+    def crash(path, text, **kw):
+        real(path, text)          # the block lands on disk ...
+        raise RuntimeError('console killed right after the write')
+    ns['_write_priv'] = crash
+    r = ns['_tak_sso_converge'](plog_to(box), turn_on=True)
+    assert not r['ok'] and sso.has_oauth(box.cc)
+    assert box.settings['tak_sso']['enabled'] is True, 'ours, so Turn off can still remove it'
+    ns['_write_priv'] = real
+    assert ns['_tak_sso_turn_off'](plog_to(box))['ok'] and box.cc == CC
 
 
 def test_turn_off_removes_block_scrubs_every_copy_restarts_once():
