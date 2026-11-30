@@ -94018,6 +94018,25 @@ def _tak_sso_scrub_copies(plog):
     return changed
 
 
+def _tak_sso_keep_private(plog):
+    """The client secret is in CoreConfig.xml, so the live file and every copy of it are 640 (never wider).
+
+    TAK Server 5.7's package ships CoreConfig.xml at 674 (world readable); 5.8 ships 640. Seen on a 5.7 box
+    (ops #1550): the live file and TAK's own `.backup` were 674 after the block went in. Never raises."""
+    try:
+        st = os.stat(CORECONFIG_PATH)
+        if _stat.S_IMODE(st.st_mode) & ~0o640:
+            r = subprocess.run(_sudo_wrap(['chmod', '640', CORECONFIG_PATH]), capture_output=True, text=True, timeout=15)
+            plog('  ✓ set CoreConfig.xml to 640 (it held the sign-in secret and was readable by every local user)' if r.returncode == 0
+                 else '  ⚠ could not set CoreConfig.xml to 640')
+    except OSError:
+        pass
+    try:
+        _tighten_coreconfig_copies(lambda m: plog(f'  {m}'))
+    except Exception as e:
+        _tak_sso_why(e)
+
+
 def _tak_sso_converge(plog, trigger='boot', turn_on=False):
     """Make CoreConfig.xml and Authentik match the saved setting. Idempotent; restarts TAK Server only when the
     block, the secret or the signing key really changed. Returns a dict {ok, changed, message}.
@@ -94066,6 +94085,7 @@ def _tak_sso_converge(plog, trigger='boot', turn_on=False):
         same = _sso.block_matches(cc, features, tak_host, ak_host, ak['client_id'], ak['client_secret'])
         if same and not needs_restart:
             _tak_sso_save(enabled=True, key_fp=ak['fingerprint'])
+            _tak_sso_keep_private(plog)
             plog('  ✓ single sign-on: CoreConfig.xml already right, TAK Server not restarted')
             return {'ok': True, 'changed': False, 'message': 'already on'}
         new = None
@@ -94105,12 +94125,14 @@ def _tak_sso_converge(plog, trigger='boot', turn_on=False):
             if wrote_ok is None:
                 return {'ok': False, 'changed': True, 'message': 'the block was written but the write reported an error; press Turn off to remove it'}
             plog('  ✓ wrote the <oauth> block into CoreConfig.xml')
+            _tak_sso_keep_private(plog)
         elif needs_restart:
             plog('  ✓ the Authentik signing key changed (or a restart is still owed): TAK Server must restart')
         plog('  Restarting TAK Server once (about 2 minutes; clients drop and reconnect) ...')
         if not _tak_restart_and_wait(plog, 'single sign-on'):
             return {'ok': False, 'changed': True, 'message': 'TAK Server did not come back; see the log'}
         _tak_sso_save(restart_pending=False)
+        _tak_sso_keep_private(plog)          # TAK Server just made its own copy (.backup) of the file
         link_ok = _tak_sso_check_link(plog, ak_host)
         return {'ok': link_ok, 'changed': True,
                 'message': 'on' if link_ok else "TAK Server's sign-in link did not answer; press Turn off if it stays this way"}

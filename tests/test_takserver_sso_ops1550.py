@@ -331,6 +331,7 @@ class Box:
         self.reads = 0
         self.ak_calls = []
         self.link_ok, self.restart_ok = True, True
+        self.private_calls = []
 
     def namespace(self):
         box = self
@@ -378,6 +379,7 @@ class Box:
         ns['_tak_sso_features'] = lambda: box.features
         ns['_tak_sso_cert_ok'] = lambda h, s: box.cert_ok
         ns['_tak_sso_check_link'] = lambda p, h: box.link_ok
+        ns['_tak_sso_keep_private'] = lambda plog: box.private_calls.append(1)
         ns['os'] = types.SimpleNamespace(**{k: getattr(__import__('os'), k) for k in ('path', 'listdir', 'getuid')})
         ns['os'].listdir = lambda d: (sorted({p.rsplit('/', 1)[1] for p in box.copies if p.rsplit('/', 1)[0] == d})
                                       if d != '/opt/tak/snapshots' else [])
@@ -878,3 +880,29 @@ def test_no_exception_text_reaches_an_answer_and_the_tls_check_has_a_floor():
         assert 'str(e)' not in line and 'str(_e)' not in line and 'e.read(' not in line, line
     assert 'ssl.TLSVersion.TLSv1_2' in rest
     assert "str(_sso_e)" not in APP and "str(_sso_res" not in APP
+
+
+def test_the_file_and_its_copies_are_kept_at_640_while_the_block_is_on():
+    """TAK 5.7's package ships CoreConfig.xml at 674 (seen on a 5.7 box): with the sign-in secret in it that is world readable."""
+    box = Box()
+    ns = box.namespace()
+    ns['_tak_sso_converge'](plog_to(box), turn_on=True)
+    assert len(box.private_calls) >= 2, 'after the write and after the restart'
+    n = len(box.private_calls)
+    ns['_tak_sso_converge'](plog_to(box), trigger='boot')
+    assert len(box.private_calls) == n + 1, 'also on the no-change path'
+    # the helper itself, against a real file
+    import os as _os, stat as _st, tempfile
+    d = tempfile.mkdtemp()
+    live = _os.path.join(d, 'CoreConfig.xml')
+    open(live, 'w').write(CC)
+    _os.chmod(live, 0o674)
+    src = _slice('def _tak_sso_keep_private(', "def _tak_sso_converge(")
+    ran = []
+    ns2 = _ns(CORECONFIG_PATH=live, _stat=_st, _sudo_wrap=lambda c: c,
+              _tighten_coreconfig_copies=lambda log: ran.append('copies'),
+              _tak_sso_why=lambda e: 'x')
+    ns2['subprocess'] = types.SimpleNamespace(run=lambda cmd, **k: (_os.chmod(cmd[-1], 0o640), types.SimpleNamespace(returncode=0))[1])
+    exec(src, ns2)
+    ns2['_tak_sso_keep_private'](lambda m: None)
+    assert _st.S_IMODE(_os.stat(live).st_mode) == 0o640 and ran == ['copies']
