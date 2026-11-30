@@ -31,6 +31,37 @@ type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown ta
 CT_DIR="$(gd_find_stack_dir CloudTAK cloudtak-api-1)"
 [ -z "$CT_DIR" ] && exit 0
 
+# ops #1273: the operator set CloudTAK to "hands off" in the console. Look, mail, change nothing:
+# no drift repair, no ETL Runner start, no restart. Same 3 failures and cooldown as a restart.
+if type gd_hands_off >/dev/null 2>&1 && gd_hands_off cloudtak; then
+  if docker ps --filter name=cloudtak-api --format "{{.Status}}" 2>/dev/null | grep -q "Up"; then
+    echo 0 > "$FAIL_FILE"
+    exit 0
+  fi
+  FAILS=$(( $(cat "$FAIL_FILE" 2>/dev/null || echo 0) + 1 ))
+  echo "$FAILS" > "$FAIL_FILE"
+  [ "$FAILS" -lt "$MAX_FAILS" ] && exit 0
+  if [ -f "$COOLDOWN_FILE" ] && [ $(( $(date +%s) - $(cat "$COOLDOWN_FILE") )) -lt $COOLDOWN_SECS ]; then
+    exit 0
+  fi
+  TS="$(_ts)"
+  _log "hands-off | CloudTAK container not up for $FAILS checks — hands off is ON, changed nothing"
+  SUBJ="Guard Dog: CloudTAK is down on $SERVER_IDENTIFIER (hands off, not restarted)"
+  BODY="CloudTAK container was not running for $FAILS consecutive checks.
+
+Server: $SERVER_IDENTIFIER
+Time (UTC): $TS
+Action: none. CloudTAK is set to hands off in the infra-TAK console, so Guard Dog did not restart it.
+To let Guard Dog restart it again, turn hands off OFF for CloudTAK on the CloudTAK page.
+
+Check /var/log/takguard/restarts.log for history.
+"
+  echo -e "$BODY" | /opt/tak-guarddog/send-alert-email.sh "$SUBJ" "ALERT_EMAIL_PLACEHOLDER"
+  echo 0 > "$FAIL_FILE"
+  date +%s > "$COOLDOWN_FILE"
+  exit 0
+fi
+
 # NOTE (v10.1.55 W6): the media-patch drift check below runs BEFORE the health check
 # on purpose. The health path exits 0 as soon as cloudtak-api is Up, so anything placed
 # after it only runs when CloudTAK is already failing — which is precisely NOT the case

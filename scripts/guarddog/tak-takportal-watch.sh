@@ -107,6 +107,26 @@ fi
 TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 mkdir -p /var/log/takguard
 
+# ops #1273: the operator switched TAK Portal to "hands off" in the console. Look, tell them,
+# change nothing: no `up -d`, no start. Same fail count, cooldown and mail as a recovery.
+if type gd_hands_off >/dev/null 2>&1 && gd_hands_off takportal; then
+  echo "$TS | hands-off | TAK Portal service(s) not running: ${DOWN}— hands off is ON, Guard Dog changed nothing" >> /var/log/takguard/restarts.log
+  SUBJ="Guard Dog: TAK Portal is down on $SERVER_IDENTIFIER (hands off, not restarted)"
+  BODY="TAK Portal service(s) not running for $FAILS consecutive checks: ${DOWN}
+
+Server: $SERVER_IDENTIFIER
+Time (UTC): $TS
+Action: none. TAK Portal is set to hands off in the infra-TAK console, so Guard Dog did not restart it.
+To let Guard Dog restart it again, turn hands off OFF for TAK Portal on the TAK Portal page.
+
+Check /var/log/takguard/restarts.log for history.
+"
+  echo -e "$BODY" | /opt/tak-guarddog/send-alert-email.sh "$SUBJ" "ALERT_EMAIL_PLACEHOLDER"
+  echo 0 > "$FAIL_FILE"
+  date +%s > "$COOLDOWN_FILE"
+  exit 0
+fi
+
 # Recover the WHOLE project. `up -d` starts whatever is missing (web, worker, Postgres)
 # and leaves running services and every volume alone.
 ACTION="docker compose up -d (in $PORTAL_DIR)"

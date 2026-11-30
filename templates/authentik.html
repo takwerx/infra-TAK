@@ -109,6 +109,7 @@
 <div id="ak-update-status" style="display:none;margin-top:10px;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-secondary)"></div>
 {% from '_module_result.html' import last_update_result %}{{ last_update_result('authentik') }}
 </div>
+{% include '_hands_off_card.html' %}
 {% endif %}
 
 {% if deploying %}

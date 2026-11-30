@@ -1,0 +1,294 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# infra-TAK — TAK Infrastructure Platform
+# Copyright (C) 2026 Andreas Johansson (TAKWERX)
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""A module switched to "hands off" is left alone by infra-TAK itself (GH #739, ops #1273).
+
+Authentik, TAK Portal and CloudTAK each get a switch. While it is on, nothing runs on that module
+unasked: no post-update auto-deploy, no start-up heal or converge step for it, and Guard Dog does not
+restart it (tests/test_guarddog_hands_off_ops1273.py). A button the operator presses still works.
+
+app.py cannot be imported in a test. The helpers are cut out of it and run with stand-ins; the
+"nothing runs unguarded" rule is checked on its syntax tree: every call to a step that changes a
+module must sit under a hands-off check.
+"""
+
+import ast
+import pathlib
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from modules import hands_off as ho  # noqa: E402
+
+APP = (ROOT / 'app.py').read_text()
+TREE = ast.parse(APP)
+
+
+def _func(name, within=None):
+    root = within or TREE
+    for n in ast.walk(root):
+        if isinstance(n, ast.FunctionDef) and n.name == name:
+            return n
+    raise AssertionError(f'{name} not found')
+
+
+def _src(name):
+    return ast.get_source_segment(APP, _func(name))
+
+
+# ── the settings helpers ─────────────────────────────────────────────────────
+
+def test_default_is_nothing_hands_off_and_junk_is_ignored():
+    assert ho.current({}) == set() and ho.current(None) == set()
+    assert ho.current({'hands_off_modules': 'cloudtak'}) == set()               # wrong type
+    assert ho.current({'hands_off_modules': ['cloudtak', 'nope', 3, None]}) == {'cloudtak'}
+    assert ho.guarddog_file_text({}) == ''
+
+
+def test_switching_a_module_on_and_off_keeps_the_others():
+    s = {}
+    s['hands_off_modules'] = ho.with_state(s, 'cloudtak', True)
+    s['hands_off_modules'] = ho.with_state(s, 'authentik', True)
+    assert s['hands_off_modules'] == ['authentik', 'cloudtak']
+    s['hands_off_modules'] = ho.with_state(s, 'cloudtak', False)
+    assert s['hands_off_modules'] == ['authentik']
+    assert ho.is_on(s, 'authentik') and not ho.is_on(s, 'cloudtak')
+    with pytest.raises(KeyError):
+        ho.with_state(s, 'takserver', True)
+
+
+def test_the_file_guard_dog_reads_is_one_name_per_line():
+    assert ho.guarddog_file_text({'hands_off_modules': ['takportal', 'authentik']}) == 'authentik\ntakportal\n'
+
+
+# ── the app.py helpers ───────────────────────────────────────────────────────
+
+def _helpers(settings):
+    out = []
+    ns = {'_ho': ho, 'load_settings': lambda: settings, 'print': lambda *a, **k: out.append(' '.join(map(str, a)))}
+    for n in ('_module_hands_off', '_hands_off_skip'):
+        exec(compile(_src(n), 'app.py', 'exec'), ns)
+    return ns, out
+
+
+def test_skip_is_false_by_default_and_true_with_a_journal_line_when_on():
+    ns, out = _helpers({})
+    assert ns['_hands_off_skip']('authentik', 'x') is False and out == []
+    ns, out = _helpers({'hands_off_modules': ['authentik']})
+    assert ns['_hands_off_skip']('authentik', 'the tuning') is True
+    assert ns['_hands_off_skip']('cloudtak', 'x') is False
+    assert out == ['Hands off: Authentik is set to hands off, skipping the tuning']
+
+
+def test_an_unreadable_settings_file_reads_as_not_hands_off():
+    def boom():
+        raise OSError('gone')
+    ns = {'_ho': ho, 'load_settings': boom}
+    exec(compile(_src('_module_hands_off'), 'app.py', 'exec'), ns)
+    assert ns['_module_hands_off']('cloudtak') is False
+
+
+def _sync(settings, files):
+    wrote = []
+    ns = {'_ho': ho, 'os': type('O', (), {'path': type('P', (), {
+              'isdir': staticmethod(lambda p: True), 'dirname': staticmethod(lambda p: '/var/lib/takguard'),
+              'exists': staticmethod(lambda p: p in files)})}),
+          'load_settings': lambda: settings,
+          '_read_priv': lambda p: files[p] if p in files else (_ for _ in ()).throw(FileNotFoundError(p)),
+          '_write_priv': lambda p, c, perm=None: (wrote.append((p, c, perm)), files.__setitem__(p, c)),
+          'print': lambda *a, **k: None}
+    exec(compile(_src('_hands_off_sync_guarddog'), 'app.py', 'exec'), ns)
+    return ns['_hands_off_sync_guarddog'], wrote
+
+
+def test_guard_dog_file_is_not_created_on_a_box_that_never_used_the_switch():
+    sync, wrote = _sync({}, {})
+    assert sync() is True and wrote == []
+
+
+def test_guard_dog_file_follows_the_switch_and_is_cleared_when_all_are_off():
+    files = {}
+    s = {'hands_off_modules': ['cloudtak']}
+    sync, wrote = _sync(s, files)
+    sync()
+    assert files[ho.GUARDDOG_FILE] == 'cloudtak\n' and wrote[0][2] == 0o644
+    n = len(wrote)
+    sync()
+    assert len(wrote) == n                                   # already in step: no second write
+    s['hands_off_modules'] = []
+    sync()
+    assert files[ho.GUARDDOG_FILE] == ''                     # a stale list must not outlive the switch
+
+
+def test_no_guard_dog_state_folder_means_nothing_to_write():
+    wrote = []
+    ns = {'_ho': ho, 'os': type('O', (), {'path': type('P', (), {
+              'isdir': staticmethod(lambda p: False), 'dirname': staticmethod(lambda p: '/x'),
+              'exists': staticmethod(lambda p: False)})}),
+          'load_settings': lambda: {'hands_off_modules': ['cloudtak']}, '_write_priv': lambda *a, **k: wrote.append(a),
+          '_read_priv': lambda p: '', 'print': lambda *a, **k: None}
+    exec(compile(_src('_hands_off_sync_guarddog'), 'app.py', 'exec'), ns)
+    assert ns['_hands_off_sync_guarddog']() is False and wrote == []
+
+
+# ── the routes ───────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('fn', ['hands_off_get_api', 'hands_off_set_api'])
+def test_routes_need_a_login(fn):
+    assert 'login_required' in {getattr(d, 'id', None) for d in _func(fn).decorator_list}
+
+
+def test_set_route_takes_only_the_three_modules_and_a_real_boolean():
+    s = _src('hands_off_set_api')
+    assert 'not in _ho.MODULES' in s and "isinstance(body.get('on'), bool)" in s
+    assert set(ho.MODULES) == {'authentik', 'takportal', 'cloudtak'}
+    assert s.index('save_settings(settings)') < s.index('_hands_off_sync_guarddog(settings)')
+
+
+# ── nothing runs unguarded: post-update ──────────────────────────────────────
+
+def _first_stmt_is_guard(fn, key):
+    body = [n for n in fn.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))]   # skip docstring
+    node = body[0]
+    return (isinstance(node, ast.If) and 'hands_off_skip' in ast.get_source_segment(APP, node.test)
+            and f"'{key}'" in ast.get_source_segment(APP, node.test)
+            and isinstance(node.body[0], ast.Return))
+
+
+@pytest.mark.parametrize('fn,key', [
+    ('_auto_authentik', 'authentik'), ('_auto_takportal', 'takportal'), ('_auto_cloudtak', 'cloudtak'),
+    ('_auto_harden_cloudtak', 'cloudtak'), ('_auto_authentik_ports', 'authentik'),
+    ('_auto_authentik_ports_remote', 'authentik'),
+    ('_startup_harden_tak_portal_ports', 'takportal'), ('_startup_harden_cloudtak_ports', 'cloudtak'),
+    ('_startup_heal_cloudtak_media_hls', 'cloudtak'), ('_startup_heal_cloudtak_etl_layer', 'cloudtak'),
+    ('_startup_authentik_idle_load_converge', 'authentik'), ('_startup_app_access_policy_converge', 'authentik'),
+    ('_selfheal_cloudtak_corrupt_icons', 'cloudtak'),
+])
+def test_each_automatic_step_starts_with_the_hands_off_check(fn, key):
+    assert _first_stmt_is_guard(_func(fn), key), f'{fn} does not start with a hands-off check for {key}'
+
+
+def _ancestors_with_guard(tree_root, call):
+    """True when `call` sits inside an `if ... _hands_off_skip(...)` (either branch) or an `if` that
+    names it."""
+    parents = {}
+    for p in ast.walk(tree_root):
+        for c in ast.iter_child_nodes(p):
+            parents[c] = p
+    n = call
+    while n in parents:
+        n = parents[n]
+        if isinstance(n, ast.If) and 'hands_off_skip' in ast.get_source_segment(APP, n.test):
+            return True
+    return False
+
+
+# Steps in `_startup_migrations` and in the post-update body that change a hands-off-able module.
+GATED_STARTUP = {
+    'authentik': ['_authentik_apply_official_tunings', '_authentik_fix_pg_idle_timeout', '_ensure_authentik_gunicorn_timeout',
+                  '_ensure_authentik_pg_persistent_connections', '_patch_authentik_conn_max_age_60_to_10',
+                  '_patch_authentik_web_max_requests_to_1000', '_ensure_authentik_pgbouncer',
+                  '_ensure_authentik_worker_direct_pg', '_ensure_authentik_server_direct_listen',
+                  '_ensure_authentik_pgbouncer_image', '_ensure_authentik_pgbouncer_pool_size',
+                  '_patch_authentik_max_requests_snap_to_baseline_if_pgbouncer', '_authentik_fix_ldap_flow_recursion',
+                  '_authentik_fix_trusted_proxy_cidrs', '_authentik_docker_socket_converge',
+                  '_ensure_embedded_outpost_authentik_host', '_ensure_authentik_proxy_external_hosts_canonical',
+                  '_ensure_authentik_proxy_session_length', '_heal_authentik_proxy_chain_all_services',
+                  '_authentik_webadmin_role_check_and_heal', '_authentik_setup_reputation_policy',
+                  '_ensure_authentik_login_copy', '_ensure_authentik_event_retention', '_ensure_authentik_recovery_flow',
+                  '_authentik_reap_ghost_channels_conns', '_ensure_authentik_tasklog_purge_script',
+                  '_auto_authentik_tasklog_purge', '_auto_authentik_channel_purge',
+                  '_heal_takauthentik_tasklog_purge_stale_failed_state'],
+    'takportal': ['_heal_takportal_authentik_token', '_takportal_install_caddy_validate_shim',
+                  '_takportal_harden_logout_file', '_heal_takportal_ssh_key', '_takportal_admin_guardrail',
+                  '_takportal_sync_map_channels', '_start_takportal_mapsync_watchdog'],
+    'cloudtak': ['_selfheal_cloudtak_stream_route'],
+}
+
+
+def test_every_start_up_step_that_changes_a_module_is_under_a_hands_off_check():
+    fn = _func('_startup_migrations')
+    seen = {}
+    for call in ast.walk(fn):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+            for key, names in GATED_STARTUP.items():
+                if call.func.id in names:
+                    seen.setdefault(call.func.id, []).append((key, _ancestors_with_guard(fn, call)))
+    missing = [n for ns in GATED_STARTUP.values() for n in ns if n not in seen]
+    assert not missing, f'start-up no longer calls {missing}: update this list'
+    unguarded = [n for n, hits in seen.items() if not all(g for _, g in hits)]
+    assert not unguarded, f'start-up calls these with no hands-off check: {unguarded}'
+    # and the guard names the right module for each
+    for n, hits in seen.items():
+        for key, _ in hits:
+            assert n in GATED_STARTUP[key]
+
+
+def test_the_post_update_authentik_blocks_and_compose_heals_are_guarded():
+    s = _src('_post_update_auto_deploy')
+    for needle in ("_hands_off_skip('authentik', 'the post-update Authentik fixes and tunings')",
+                   "_hands_off_skip('authentik', 'the post-update reputation policy')",
+                   "_hands_off_skip('authentik', 'the Authentik container hardening')",
+                   "_hands_off_skip('takportal', 'the TAK Portal override rewrite')",
+                   "_hands_off_skip('cloudtak', 'the CloudTAK certificate heal')",
+                   "_hands_off_skip('authentik', 'the compose YAML self-heal')"):
+        assert needle in s, needle
+    # the self-heal is skipped by NOT calling it, not by an error
+    assert "None if _hands_off_skip('authentik', 'the compose YAML self-heal') else _self_heal_authentik_compose()" in s
+    assert "None if _hands_off_skip('authentik', 'the startup compose YAML self-heal') else _self_heal_authentik_compose()" in _src('_startup_migrations')
+
+
+def test_post_update_tunings_run_for_other_modules_and_for_a_box_with_no_switch():
+    # The guard only skips; with the switch off the very same call runs. (The skip helper is the only
+    # new branch point, and test_skip_is_false_by_default... proves it answers False.)
+    s = _src('_post_update_auto_deploy')
+    assert 'if not _hands_off_skip(' in s and s.count('_ensure_authentik_gunicorn_timeout(') == 1
+
+
+def test_a_hands_off_cloudtak_answers_guard_dogs_repair_request_without_repairing():
+    s = _src('_cloudtak_autorepair_request')
+    i = s.index("if _module_hands_off('cloudtak'):")
+    assert i < s.index('_cloudtak_autorepair_lock')
+    assert "'state': 'ok'" in s[i:i + 200]
+
+
+def test_guard_dog_deploy_writes_the_hands_off_file():
+    assert '_hands_off_sync_guarddog()' in _src('run_guarddog_deploy')
+
+
+# ── the pages ────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('page,route,key,name', [
+    ('cloudtak.html', 'cloudtak_page', 'cloudtak', 'CloudTAK'),
+    ('takportal.html', 'takportal_page', 'takportal', 'TAK Portal'),
+    ('authentik.html', 'authentik_page', 'authentik', 'Authentik'),
+])
+def test_each_page_has_the_switch_and_its_route_passes_the_state(page, route, key, name):
+    t = (ROOT / 'templates' / page).read_text()
+    assert "{% include '_hands_off_card.html' %}" in t
+    s = _src(route)
+    assert f"ho_module='{key}'" in s and f"ho_name='{name}'" in s and f"_ho.is_on(settings, '{key}')" in s
+
+
+def test_the_card_posts_to_the_route_and_says_what_it_skips():
+    card = (ROOT / 'templates' / '_hands_off_card.html').read_text()
+    assert '/api/hands-off' in card and 'hands-off-toggle' in card
+    assert 'security fixes included' in card.replace('\n', ' ').replace('  ', ' ')
+    assert 'Buttons you press' in card
+    assert 'onclick=' not in card
