@@ -105,6 +105,10 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             .github/ci/requirements-test.txt
+      # Before the install: a package pinned in both files (packaging, colorama) must hold one version in
+      # both. Dependabot moves one file per PR, and pip's own error for that (ResolutionImpossible) names
+      # no file. This step names the package and the file to bump (ops #1538).
+      - run: python .github/ci/shared_pins_check.py
       # By hash (ops #1014), from the console's own requirements.txt plus the test tools (ops #1113).
       # There is no second lock: a Dependabot bump of a pin in either file is the whole change, and these
       # tests run on exactly the packages a customer box installs.
