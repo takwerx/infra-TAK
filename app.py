@@ -922,7 +922,14 @@ def _tighten_coreconfig_copies(log=None, folder='/opt/tak', listdir=None, lstat=
     .bak-w1test ...). The live file is 640. Only the mode changes, never the content or the
     owner, and a file that is already 640 or tighter is not touched. Links and anything that is
     not a plain file are skipped: chmod follows a link, and tak owns the folder. Returns how
-    many it changed."""
+    many it changed.
+
+    Known, accepted race (Security review of infra-TAK #838, low): between the `lstat` below
+    and the `chmod 640`, a link swapped in at that name would make the chmod (run as root)
+    land on the link's target. It can only ever make a file narrower (640), and it needs a
+    hijacked `tak` account (the TAK Server service user, owner of /opt/tak) and exact timing.
+    Closing it needs `chmod` to open the file with O_NOFOLLOW, which the broker's argv `chmod`
+    cannot do, so it is left as is on purpose."""
     log = log or (lambda m: print(m, flush=True))
     listdir = listdir or os.listdir
     lstat = lstat or os.lstat
@@ -1059,6 +1066,10 @@ def _atomic_replace_local(path, data, perm=None):
             os.close(dfd)
     except OSError:
         pass
+    # ops #1511: this used to fall off the end and return None, which _write_priv read as
+    # "refused" and so wrote the file a second time, in place (every atomic write on a root
+    # console, ops #666 included). True is the documented success value.
+    return True
 
 
 # ops #645 W2 part 2a: Guard Dog scripts are root-run, so on a broker that runs from its
@@ -1180,6 +1191,14 @@ def _write_priv(path, content, mode='w', perm=None, atomic=None):
     BEFORE the content goes in, and a planted symlink is replaced, never written through).
     `atomic=None` keeps the prefix rule.
 
+    `atomic=True` is a requirement, not a hint (ops #1511 follow-up, Security review of
+    infra-TAK #838): on the root console, when the temp file + rename is refused (a link or
+    non-regular file at the target, extra hard links, a mount point) the write raises and
+    changes nothing. It never falls back to the in-place write, because tak owns /opt/tak and
+    that write, made as root, would follow a link planted at the target. The prefix rule
+    (`atomic=None`) keeps its old fallback: those files are root-owned folders and a running
+    script must still be updated when its path is a mount or link.
+
     Full-file writes under _ATOMIC_WRITE_PREFIXES (Guard Dog scripts, systemd units) go
     by temp file + rename so a running script is never rewritten under itself (ops #666).
     The legacy sudo-tee path still writes in place.
@@ -1187,6 +1206,7 @@ def _write_priv(path, content, mode='w', perm=None, atomic=None):
     Full-file writes of CoreConfig.xml first stash the previous version as
     `.infratak-prev` — see _backup_coreconfig_before_write()."""
     _backup_coreconfig_before_write(path, content, mode)
+    atomic_required = atomic is True and 'a' not in mode
     atomic = (_priv_write_wants_atomic(path, mode) if atomic is None
               else bool(atomic) and 'a' not in mode)
     if _broker_should_route() and _broker_available():
@@ -1215,6 +1235,9 @@ def _write_priv(path, content, mode='w', perm=None, atomic=None):
         if atomic and _atomic_replace_local(
                 path, bytes(content) if is_bytes else str(content).encode(), perm):
             return
+        if atomic_required:
+            raise OSError(f"atomic write of {path} refused (a link, a non-regular file, extra "
+                          f"hard links or a mount point at the target); not writing in place")
         if str(path).startswith(_MEDIAMTX_NOFOLLOW_PREFIXES):
             # ops #643: MediaMTX's own account can plant links in these dirs; a root
             # console must not write through one (the broker does the same, O_NOFOLLOW).
