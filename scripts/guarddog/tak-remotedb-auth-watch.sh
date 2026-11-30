@@ -50,10 +50,14 @@ RESYNC_COOLDOWN_FILE="/var/lib/takguard/remotedb_auth_last_resync"
 # ops #1511: a copy of CoreConfig.xml holds passwords, so it is 640 and owned like the live file.
 # A plain `cp` gave the copy the live file's mode (a wide mode stayed wide) and the default
 # umask let it be created readable by every local user. $1 = source, $2 = copy.
+# `--remove-destination` unlinks the target and creates a new file in the same cp run, so a link
+# that the tak account plants at the copy's name (tak owns /opt/tak), even one planted just
+# before this line, is replaced and never written through (a separate `rm` first left a gap).
+# The chmod and chown after it still resolve the name; that needs a hijacked tak account and
+# exact timing, and the chown is `-h`.
 cc_private_copy() {
   local src="$1" dst="$2"
-  [ -L "$dst" ] && sudo rm -f "$dst" 2>/dev/null
-  ( umask 077; sudo cp "$src" "$dst" ) 2>/dev/null || return 1
+  ( umask 077; sudo cp --remove-destination "$src" "$dst" ) 2>/dev/null || return 1
   sudo chmod 640 "$dst" 2>/dev/null
   sudo chown -h --reference="$src" "$dst" 2>/dev/null
   return 0
