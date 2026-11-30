@@ -350,8 +350,8 @@ def _images(compose):
 
 def test_webodm_update_keeps_a_webapp_and_worker_newer_than_the_pin():
     pin = NS['_webodm_pin_images']
-    out = _images(pin(_compose(webapp='webodm/webodm_webapp:4.1.0')))
-    assert out['wo_webapp'] == out['wo_worker'] == 'webodm/webodm_webapp:4.1.0'
+    out = _images(pin(_compose(webapp='webodm/webodm_webapp:4.2.0')))
+    assert out['wo_webapp'] == out['wo_worker'] == 'webodm/webodm_webapp:4.2.0'
     # what is not tied to the migrated database still moves to its pin
     assert out['wo_broker'] == NS['WEBODM_IMAGES']['wo_broker']
     assert out['wo_nodeodm'] == NS['WEBODM_IMAGES']['wo_nodeodm']
@@ -379,9 +379,9 @@ def test_webodm_update_keeps_a_newer_postgres_major():
 def test_webodm_update_reports_what_it_kept():
     pin = NS['_webodm_pin_images']
     kept = []
-    pin(_compose(webapp='webodm/webodm_webapp:4.1.0', db='webodm/webodm_db:19'), kept=kept)
-    assert kept == [('wo_db', 'webodm/webodm_db:19'), ('wo_webapp', 'webodm/webodm_webapp:4.1.0'),
-                    ('wo_worker', 'webodm/webodm_webapp:4.1.0')]
+    pin(_compose(webapp='webodm/webodm_webapp:4.2.0', db='webodm/webodm_db:19'), kept=kept)
+    assert kept == [('wo_db', 'webodm/webodm_db:19'), ('wo_webapp', 'webodm/webodm_webapp:4.2.0'),
+                    ('wo_worker', 'webodm/webodm_webapp:4.2.0')]
 
 
 def test_webodm_old_installs_still_converge_on_the_pins_and_it_is_idempotent():
@@ -395,13 +395,13 @@ def test_webodm_old_installs_still_converge_on_the_pins_and_it_is_idempotent():
 
 def test_webodm_startup_migration_still_moves_only_the_broker():
     pin = NS['_webodm_pin_images']
-    got = _images(pin(_compose(webapp='webodm/webodm_webapp:4.1.0'), services=('wo_broker',)))
+    got = _images(pin(_compose(webapp='webodm/webodm_webapp:4.2.0'), services=('wo_broker',)))
     assert got['wo_broker'] == NS['WEBODM_IMAGES']['wo_broker']
-    assert got['wo_webapp'] == 'webodm/webodm_webapp:4.1.0' and got['wo_db'] == 'webodm/webodm_db'
+    assert got['wo_webapp'] == 'webodm/webodm_webapp:4.2.0' and got['wo_db'] == 'webodm/webodm_db'
 
 
 def test_the_real_webodm_update_does_not_write_an_older_webapp_over_a_newer_one():
-    """Run _run_webodm_update itself, with the box stubbed out, on a compose that runs WebODM 4.1.0.
+    """Run _run_webodm_update itself, with the box stubbed out, on a compose that runs WebODM 4.2.0.
 
     Since ops #1328 the update hands the compose to the shared _webodm_move_to_new_images, which
     writes it through _webodm_put_file. This test loads that real helper too (not a stub of it), so
@@ -412,7 +412,7 @@ def test_the_real_webodm_update_does_not_write_an_older_webapp_over_a_newer_one(
     const = {t.id: n for n in TREE.body if isinstance(n, ast.Assign) for t in n.targets
              if isinstance(t, ast.Name) and t.id == 'WEBODM_PENDING_COMPOSE'}
     written, log = {}, []
-    compose = _compose(webapp='webodm/webodm_webapp:4.1.0', db='webodm/webodm_db:18',
+    compose = _compose(webapp='webodm/webodm_webapp:4.2.0', db='webodm/webodm_db:18',
                        broker='redis:8.10.3-alpine', nodeodm='webodm/nodeodx:2.4.0')
     status = {}
     ns = _ns(
@@ -428,10 +428,10 @@ def test_the_real_webodm_update_does_not_write_an_older_webapp_over_a_newer_one(
     ns['_webodm_update_status'] = status
     ns['_run_webodm_update']()
     final = written.get('/home/takwerx/webodm/docker-compose.yml', compose)
-    assert _images(final)['wo_webapp'] == 'webodm/webodm_webapp:4.1.0', status
-    assert _images(final)['wo_worker'] == 'webodm/webodm_webapp:4.1.0'
+    assert _images(final)['wo_webapp'] == 'webodm/webodm_webapp:4.2.0', status
+    assert _images(final)['wo_worker'] == 'webodm/webodm_webapp:4.2.0'
     assert status.get('complete') is True, status
-    assert any('Kept wo_webapp on webodm/webodm_webapp:4.1.0' in line for line in status.get('log', [])), status
+    assert any('Kept wo_webapp on webodm/webodm_webapp:4.2.0' in line for line in status.get('log', [])), status
 
 
 # ---------------------------------------------------------------------------------------------
