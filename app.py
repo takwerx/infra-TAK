@@ -110954,6 +110954,141 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
         fail(f'Unexpected error: {str(e)[:400]}')
 
 
+def _split_db_restore_after_db_package(s1_cfg, tak_cfg, ulog):
+    """ops #1570: put back what infra-TAK keeps in Server One's PostgreSQL config after the
+    takserver-database package was installed over it, BEFORE TAK Server starts.
+
+    MEASURED (T&E ops #1544, split pair 5.8-RELEASE84 to 5.8-RELEASE105): the database package
+    rewrote postgresql.conf and pg_hba.conf (timestamped backups beside them) and dropped
+    `ssl = on` with its cert and key lines, the three tcp_keepalives_* lines and the
+    `hostssl all all <core ip>/32 scram-sha-256` rule. CoreConfig uses sslMode=verify-full, so
+    TAK had no database connection, /Marti/api/subscriptions/all answered 500, and the update
+    still said "complete".
+
+    `_tak58_s1_carry_db_tls` cannot do this: it looks for the `# infra-TAK-dbtls` marker, and the
+    package already removed it ("nothing to carry"). `_enable_server_one_db_tls` is the
+    idempotent writer for the same lines (delete-then-insert), so it is reused here:
+      * TLS is restored only when the box was on TLS before (a saved cert or `sslEnabled="true"`
+        in CoreConfig). A box that never had it is left to the boot retrofit, never switched
+        here.
+      * If the cert had to be made again, the new cert is saved and CoreConfig is re-stamped,
+        or verify-full would pin the old cert and refuse the new one.
+      * Keepalives are converged by reload only (fleet constants, same helper as the migration).
+    Returns (tls_expected, tls_ok, core_ip). Never raises."""
+    tls_expected, tls_ok, core_ip = False, True, None
+    try:
+        settings = load_settings()
+        cfg = _get_tak_deployment_config(settings)
+        saved_pem = (cfg.get('database', {}).get('ssl_root_cert_pem')
+                     or (tak_cfg or {}).get('database', {}).get('ssl_root_cert_pem') or '').strip()
+        try:
+            cc_now = _read_priv('/opt/tak/CoreConfig.xml') or ''
+        except Exception:
+            cc_now = ''
+        tls_expected = saved_pem.startswith('-----BEGIN CERTIFICATE-----') or 'sslEnabled="true"' in cc_now
+        ulog("")
+        ulog("Restoring the database settings the package may have rewritten on Server One…")
+        if tls_expected:
+            core_ip = _resolve_core_ip(settings, cfg)
+            if not core_ip:
+                tls_ok = False
+                ulog("  ✗ Could not work out this server's address for the database access rule.")
+            else:
+                ok, lines, pem = _enable_server_one_db_tls(s1_cfg, core_ip)
+                for ln in lines:
+                    ulog('  ' + ln)
+                tls_ok = bool(ok and pem)
+                if tls_ok and pem != saved_pem:
+                    ulog("  The database certificate was made again: saving it and updating CoreConfig.xml.")
+                    settings = load_settings()
+                    cfg = _get_tak_deployment_config(settings)
+                    cfg.setdefault('database', {})['ssl_root_cert_pem'] = pem
+                    settings['tak_deployment'] = cfg
+                    save_settings(settings)
+                    cc_old = _read_priv('/opt/tak/CoreConfig.xml') or ''
+                    cc_new = _coreconfig_db_tls_converge(cc_old, settings)
+                    if cc_new != cc_old:
+                        _write_priv('/opt/tak/CoreConfig.xml', cc_new)
+                if tls_ok:
+                    ulog("  ✓ Database TLS is in place on Server One (ssl on, access rule for this server).")
+                else:
+                    ulog("  ✗ Could not put the database TLS back on Server One. TAK Server needs it "
+                         '(CoreConfig uses sslMode="verify-full").')
+        else:
+            ulog("  This box does not use database TLS yet, so none is added here.")
+        ka_status, ka_out = _split_db_keepalives_converge(s1_cfg)
+        ka_live = re.search(r'APPLIED=(\S+)', ka_out or '')
+        if ka_status == 'ok' and ka_live and ka_live.group(1) == '60/applied':
+            ulog("  ✓ Database keepalives are set (tcp_keepalives_idle=60, applied by the running server).")
+            try:
+                _st = load_settings()
+                _st['split_db_keepalives_state'] = f'done:{SPLIT_DB_KEEPALIVE_FIX_VERSION}'
+                save_settings(_st)
+            except Exception:
+                pass
+        else:
+            ulog("  ⚠ Could not confirm the database keepalive setting. The console will retry it "
+                 "the next time it starts.")
+            try:   # re-arm the boot retrofit so the retry is guaranteed
+                _st = load_settings()
+                _st['split_db_keepalives_state'] = ''
+                save_settings(_st)
+            except Exception:
+                pass
+    except Exception as e:
+        tls_ok = False
+        ulog(f"  ✗ Restoring the database settings failed: {str(e)[:200]}")
+    return tls_expected, tls_ok, core_ip
+
+
+def _split_db_confirm_tak_connected(s1_cfg, ulog, tls_expected, tls_ok, core_ip,
+                                    wait_s=360, step_s=15):
+    """ops #1570: ask the DATABASE whether TAK Server connected, after a two-server update.
+
+    An open port or a running service is not proof (the update said "complete" with TAK holding
+    zero database connections). Stray psql sessions are excluded by application_name; TAK's pool
+    is 'PostgreSQL JDBC Driver'. When the box uses TLS and every TAK connection is encrypted, the
+    plaintext rules a package may have put back (`host ... 0.0.0.0/0`) are removed again, the
+    same step as the TLS retrofit (only after a live encrypted connection was seen).
+    Returns True when TAK is connected."""
+    q = ("select count(*) || '/' || count(*) filter (where s.ssl) "
+         "from pg_stat_activity a left join pg_stat_ssl s on s.pid = a.pid "
+         "where a.datname = 'cot' and a.client_addr is not null "
+         "and coalesce(a.application_name, '') not like 'psql%' "
+         "and coalesce(a.application_name, '') not like 'pg_dump%'")
+    total, enc, waited = 0, 0, 0
+    while True:
+        val = _tak58_s1_sql(s1_cfg, q, db='cot')
+        m = re.fullmatch(r'(\d+)/(\d+)', val or '')
+        if m:
+            total, enc = int(m.group(1)), int(m.group(2))
+            if total > 0:
+                break
+        if waited >= wait_s:
+            break
+        time.sleep(step_s)
+        waited += step_s
+    if total <= 0:
+        ulog("✗ TAK Server started but has NOT connected to its database on Server One "
+             f"within {wait_s // 60} minutes. An open port is not a working server.")
+        ulog("  The packages are installed. Check Server One: the database TLS settings "
+             "(postgresql.conf, pg_hba.conf, with timestamped backups beside them) and "
+             "`journalctl -u takserver` here. Your database backup from Step 0 is on Server One.")
+        return False
+    ulog(f"✓ TAK Server is connected to its database ({total} connection(s), {enc} encrypted).")
+    if tls_expected and tls_ok and core_ip and enc == total:
+        try:
+            _ok, rm_log, _pem = _enable_server_one_db_tls(s1_cfg, core_ip, remove_plaintext=True)
+            for ln in rm_log:
+                ulog('  ' + ln)
+        except Exception as e:
+            ulog(f"  ⚠ Could not close leftover plaintext database rules: {str(e)[:160]}")
+    elif tls_expected and enc < total:
+        ulog("  ⚠ Some TAK connections to the database are not encrypted. Check CoreConfig.xml "
+             "(sslEnabled, sslMode) and Server One's pg_hba.conf.")
+    return True
+
+
 def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg):
     """Two-server upgrade: core first (local), then database (SSH to Server One)."""
     def ulog(msg):
@@ -111118,6 +111253,10 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
             else:
                 ulog(f"⚠ DB credential check failed after upgrade: {pw_msg}")
 
+        # ops #1570: the database package rewrote postgresql.conf and pg_hba.conf on Server One
+        # (TLS, keepalives, the hostssl rule). Put them back before TAK starts.
+        _tls_expected, _tls_ok, _core_ip = _split_db_restore_after_db_package(s1_cfg, tak_cfg, ulog)
+
         # Step 4: Start TAK Server
         ulog("")
         ulog("━━━ Step 4/4: Starting TAK Server ━━━")
@@ -111157,6 +111296,9 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         generate_caddyfile(settings)
         _caddy_reload()
 
+        if not _split_db_confirm_tak_connected(s1_cfg, ulog, _tls_expected, _tls_ok, _core_ip):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
         if not _verify_takserver_dpkg_ok(ulog):
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
             return
@@ -111388,6 +111530,10 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         else:
             ulog("⚠ No DB password available — cannot run SchemaManager on Server One. Schema NOT upgraded.")
 
+        # ops #1570: the database package rewrote postgresql.conf and pg_hba.conf on Server One
+        # (TLS, keepalives, the hostssl rule). Put them back before TAK starts.
+        _tls_expected, _tls_ok, _core_ip = _split_db_restore_after_db_package(s1_cfg, tak_cfg, ulog)
+
         # ━━━ Step 5/5: Start TAK Server ━━━
         ulog(""); ulog("━━━ Step 5/5: Starting TAK Server ━━━")
         if heap_backup and heap_backup.strip():
@@ -111415,6 +111561,8 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
             ulog("✓ webadmin synced to Authentik" if ok_wa else f"⚠ webadmin sync: {err_wa or 'failed'} — use Sync webadmin if 8446 login fails")
         generate_caddyfile(settings)
         _caddy_reload()
+        if not _split_db_confirm_tak_connected(s1_cfg, ulog, _tls_expected, _tls_ok, _core_ip):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
         _rq = subprocess.run('rpm -q takserver-core 2>/dev/null', shell=True, capture_output=True, text=True).stdout.strip()
         ulog(f"✓ Installed: {_rq}" if _rq.startswith('takserver-core') else "⚠ rpm -q takserver-core did not report installed — verify manually")
         ulog(""); ulog("=" * 50)
