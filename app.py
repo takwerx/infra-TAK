@@ -53694,6 +53694,29 @@ def _mediamtx_editor_remote_fetch_cmd(dest='/opt/mediamtx-webeditor/mediamtx_con
             f'&& cat "$t" > {shlex.quote(dest)}; rc=$?; rm -f "$t"; exit $rc; }}')
 
 
+def _mediamtx_editor_fetch_pinned():
+    """Local host: download the pinned editor, check it is a whole editor and apply the
+    bind-hardening replacements. Returns (content, note); `content` is None, with one plain
+    sentence in `note`, when nothing usable came back. Writes nothing (ops #1555: the quiet pass
+    of Patch web editor needs the text without touching the file)."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(MEDIAMTX_EDITOR_RAW_URL, timeout=60) as r:
+            content = r.read().decode('utf-8')
+    except Exception as e:
+        return None, ('The web editor could not be downloaded (' + type(e).__name__ +
+                      '), so the file on the box was kept. ')
+    problem = _mediamtx_editor_body_problem(content)
+    if problem:
+        return None, f'The web editor was not refreshed: {problem}. The file on the box was kept. '
+    # v10.0.5 non-root: apply the bind-hardening patches in Python, then write via the
+    # broker (/opt/mediamtx-webeditor is root-owned on root-era installs; the old
+    # open('w') + `sed -i` failed as takwerx, leaving the editor bound to 0.0.0.0).
+    return (content.replace('port=5000', 'port=5080')
+                   .replace('9997', '9898')
+                   .replace("host='0.0.0.0'", "host='127.0.0.1'")), ''
+
+
 def _mediamtx_editor_refresh(deploy_cfg, is_remote):
     """Step 1 of Patch web editor (ops #1341): put the pinned editor on the box.
 
@@ -53703,7 +53726,6 @@ def _mediamtx_editor_refresh(deploy_cfg, is_remote):
       * the download is checked as a whole editor before it replaces anything (the old code
         wrote a 404 page into the editor file on a remote host, and kept going on a local
         failure without saying so)."""
-    import urllib.request
     editor_path = '/opt/mediamtx-webeditor/mediamtx_config_editor.py'
     installed = _mediamtx_editor_installed_version(deploy_cfg)
     pin = MEDIAMTX_EDITOR_REF.lstrip('vV')
@@ -53717,23 +53739,63 @@ def _mediamtx_editor_refresh(deploy_cfg, is_remote):
         why = ' '.join((out or '').split())[-120:]
         return False, ('The web editor could not be downloaded and checked, so the file on the box '
                        'was kept' + (f' ({why})' if why else '') + '. '), installed
+    content, note = _mediamtx_editor_fetch_pinned()
+    if content is None:
+        return False, note, installed
     try:
-        with urllib.request.urlopen(MEDIAMTX_EDITOR_RAW_URL, timeout=60) as r:
-            content = r.read().decode('utf-8')
-        problem = _mediamtx_editor_body_problem(content)
-        if problem:
-            return False, f'The web editor was not refreshed: {problem}. The file on the box was kept. ', installed
-        # v10.0.5 non-root: apply the bind-hardening patches in Python, then write via the
-        # broker (/opt/mediamtx-webeditor is root-owned on root-era installs; the old
-        # open('w') + `sed -i` failed as takwerx, leaving the editor bound to 0.0.0.0).
-        content = (content.replace('port=5000', 'port=5080')
-                          .replace('9997', '9898')
-                          .replace("host='0.0.0.0'", "host='127.0.0.1'"))
         _write_priv(editor_path, content)
         return True, '', installed
     except Exception as e:
         return False, ('The web editor could not be downloaded (' + type(e).__name__ +
                        '), so the file on the box was kept. '), installed
+
+
+def _mediamtx_editor_preview(deploy_cfg):
+    """Quiet pass of Patch web editor (ops #1555): what step 1 WOULD put in the editor file, with
+    nothing written. Returns (content, note, installed_version). `content` is None when step 1
+    would leave the file alone (an editor newer than the pin, a download that failed or was not
+    a whole editor): the quiet pass then goes on with the file that is on the box, which is
+    what the full pass does too."""
+    installed = _mediamtx_editor_installed_version(deploy_cfg)
+    pin = MEDIAMTX_EDITOR_REF.lstrip('vV')
+    if _mediamtx_editor_newer_than_pin(installed):
+        return None, (f'The web editor was left at v{installed}: it is newer than the v{pin} that '
+                      'this console ships, and refreshing it would take it back. '), installed
+    content, note = _mediamtx_editor_fetch_pinned()
+    return content, note, installed
+
+
+def _mediamtx_editor_after_prestart(src):
+    """ops #1555: the editor file as it reads once mediamtx-webeditor has started on `src`: the
+    unit's ExecStartPre (ensure_overlay.py, MEDIAMTX_ENSURE_OVERLAY_SCRIPT) adds the overlay
+    hook and the no-cache header to every editor file it starts. So an editor that Patch web
+    editor left on the box never equals the text the console wrote: it equals this.
+
+    Runs the very script the box runs, as a separate Python (-I) on a COPY in a private temp
+    folder, so the answer cannot drift from the real script and /opt is never touched. Raises
+    when it cannot tell (the caller then takes the full path)."""
+    import sys as _sys
+    if os.environ.get('MEDIAMTX_EDITOR_REMOTE') == '1':
+        raise RuntimeError('remote editor flag is set')    # the script would skip the bind step
+    d = tempfile.mkdtemp(prefix='mtx-preview-')
+    try:
+        editor = os.path.join(d, 'mediamtx_config_editor.py')
+        script = os.path.join(d, 'ensure_overlay.py')
+        with open(editor, 'w', encoding='utf-8') as f:
+            f.write(src)
+        with open(os.path.join(d, 'mediamtx_ldap_overlay.py'), 'w') as f:
+            f.write('')                       # the script only checks that the file exists
+        with open(script, 'w', encoding='utf-8') as f:
+            f.write(MEDIAMTX_ENSURE_OVERLAY_SCRIPT.replace('/opt/mediamtx-webeditor', d))
+        env = {k: v for k, v in os.environ.items() if k != 'MEDIAMTX_EDITOR_REMOTE'}
+        r = subprocess.run([_sys.executable, '-I', '-X', 'utf8', script], env=env,
+                           capture_output=True, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError('start-up script preview failed')
+        with open(editor, encoding='utf-8') as f:
+            return f.read()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def _mediamtx_patch_try_quiet_first(view):
@@ -53792,9 +53854,17 @@ def mediamtx_recovery(_try_guarded=False):
         # still run either way: this button is also how a box missing Flask is repaired.
         if _is_remote:
             _mediamtx_remote_clear_staging(deploy_cfg)   # ops #890: before any scp into /tmp
-        if _guarded and not _mediamtx_editor_newer_than_pin(_mediamtx_editor_installed_version(deploy_cfg)):
-            raise _MtxReclaimNeeded('editor refresh')    # ops #1387: the refresh writes the file
-        _refreshed, _note, _installed = _mediamtx_editor_refresh(deploy_cfg, bool(_is_remote))
+        _pending = None      # quiet pass only: the editor text step 1 WOULD write (ops #1555)
+        if _guarded:
+            # ops #1387, #1555: the refresh writes the file, so the quiet pass never runs it. It
+            # works out what the refresh would leave on the box and goes on with that text; step 2
+            # then ends the pass at the first file that does not already match. (Until ops #1555
+            # this raised here for any editor that was not newer than the pin, so a press with the
+            # editor at the pin stopped MediaMTX every time.)
+            _pending, _note, _installed = _mediamtx_editor_preview(deploy_cfg)
+            _refreshed = _pending is not None
+        else:
+            _refreshed, _note, _installed = _mediamtx_editor_refresh(deploy_cfg, bool(_is_remote))
         if _is_remote:
             # ops #1504: port and API only. This used to force host='127.0.0.1' here too, but the
             # remote deploy leaves the editor on every address on purpose: Caddy on the console
@@ -53823,11 +53893,22 @@ def mediamtx_recovery(_try_guarded=False):
                     _module_run_root(deploy_cfg, f'python3 /tmp/{name}.py && rm -f /tmp/{name}.py', timeout=15)
         else:
             try:
-                src = _read_priv(editor_path)   # v10.0.5 non-root: broker (root-owned dir)
+                # ops #1555: the quiet pass starts from the text step 1 would have written
+                src = _pending if _pending is not None else _read_priv(editor_path)   # v10.0.5 non-root: broker (root-owned dir)
                 if src:
                     src = _mediamtx_editor_endpoint_patch(src)
                     src = _mediamtx_editor_broker_deps_patch(src)   # v10.1.65 W3 (GH #67)
                     src = _mediamtx_editor_logstream_patch(src)     # v10.1.68 Live Logs
+                    if _pending is not None:
+                        # ops #1555: the editor's own start-up script has since added the overlay
+                        # hook to the file on the box. That file is what this Patch leaves after
+                        # the restart, so it is the one to compare with. Cannot tell: compare as is.
+                        try:
+                            _after = _mediamtx_editor_after_prestart(src)
+                            if _read_priv(editor_path) == _after:
+                                src = _after
+                        except Exception:
+                            pass
                     _put(editor_path, src)
             except Exception:
                 pass
