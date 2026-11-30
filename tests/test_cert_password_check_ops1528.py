@@ -45,6 +45,8 @@ HTML = (REPO / 'templates' / 'takserver.html').read_text(encoding='utf-8')
 BAD = ['Ab$x', 'Ab`id`', 'Ab$(id)', 'has space', 'a<b', 'a&b', 'a"b', "a'b", 'a;b', 'a|b', 'a\\b', 'a*b', 'a(b)']
 # on the safe list, including every symbol it allows
 GOOD = ['Takserver#atak!', 'Good_pw-1', 'a1!@#%^+=_.,:-z']
+# safe characters but under 6: the key tool that makes the certificates refuses these
+SHORT = ['abcde', 'Ab1$x'.replace('$', '!'), 'x']
 
 
 def _node(name, kinds):
@@ -71,7 +73,7 @@ def _assign(name):
 def _helpers(ns):
     """The password helpers as app.py has them (a fix adds _cert_password_error and its text)."""
     ns.setdefault('re', re)
-    for name in ('_CERT_PASS_SAFE_RE', '_CERT_PASS_RULE_MSG'):
+    for name in ('_CERT_PASS_SAFE_RE', '_CERT_PASS_RULE_MSG', '_CERT_PASS_MIN_LEN', '_CERT_PASS_SHORT_MSG'):
         src = _assign(name)
         if src:
             exec(compile(src, 'app.py', 'exec'), ns)
@@ -139,7 +141,7 @@ def _deploy_body(**extra):
     return body
 
 
-@pytest.mark.parametrize('pw', BAD)
+@pytest.mark.parametrize('pw', BAD + SHORT)
 @pytest.mark.parametrize('field', ['cert_password', 'tak_cert_password'])
 def test_deploy_refuses_a_bad_password_and_saves_nothing(tmp_path, pw, field):
     saved = Saved({'tak_cert_password': 'Keep_me-1'})
@@ -204,7 +206,7 @@ ROTATE = [('takserver_rotate_intca', {'new_ca_name': 'INT-CA-NEW'}),
           ('takserver_rotate_rootca', {'new_root_name': 'ROOT-NEW', 'new_int_name': 'INT-NEW'})]
 
 
-@pytest.mark.parametrize('pw', BAD)
+@pytest.mark.parametrize('pw', BAD + SHORT)
 @pytest.mark.parametrize('view,body', ROTATE)
 def test_rotate_refuses_a_bad_password_and_saves_nothing(view, body, pw):
     saved = Saved({'tak_cert_password': 'Keep_me-1'})
@@ -253,6 +255,15 @@ def test_the_message_names_the_allowed_characters():
     msg = ns['_cert_password_error']('Ab$x')
     assert msg and '! @ # % ^ + = _ . , : -' in msg and 'letters' in msg and 'digits' in msg
     assert ns['_cert_password_error']('') is None and ns['_cert_password_error']('Good_pw-1') is None
+
+
+def test_a_short_password_gets_its_own_plain_message():
+    ns = {}
+    _helpers(ns)
+    for pw in SHORT:
+        msg = ns['_cert_password_error'](pw)
+        assert msg and 'at least 6 characters' in msg, pw
+    assert ns['_cert_password_error']('abcdef') is None
 
 
 def test_the_existing_cert_password_route_gives_the_same_message():
@@ -319,3 +330,58 @@ def test_the_three_password_fields_show_the_allowed_characters():
     rotate = [l for l in HTML.splitlines() if 'rotate-ca-new-password' in l or 'rotate-root-new-password' in l]
     assert len(rotate) == 2
     assert all(hint in l for l in rotate), 'both rotate fields need the hint'
+
+
+# ── Rotate saves what the certificates really open with (never a typed value they do not use) ───
+
+def _post_rotate(box, name, new_pw):
+    import time
+    r = box.client.post('/rotate', json={'new_ca_name': name, 'password': 'console-pw', 'new_cert_password': new_pw})
+    if r.status_code == 200:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            st = box.ns['rotate_intca_status']
+            if not st['running'] and st['complete']:
+                break
+            time.sleep(0.1)
+    return r
+
+
+@pytest.fixture
+def rot_box(tmp_path):
+    import test_rotate_intca_existing_name_ops942 as ops942
+    return ops942.Box(tmp_path)
+
+
+def test_a_typed_password_the_certificates_do_not_use_is_not_saved(rot_box):
+    """A box on the default password: the typed one opens nothing. Settings must end holding the
+    password the certificates open with, and the rotation log must say the typed one was not applied."""
+    saved = Saved({'tak_cert_password': 'Typed_before-1'})        # an earlier unchecked save
+    rot_box.ns['load_settings'], rot_box.ns['save_settings'] = saved.load, saved.save
+    rot_box.ns['_get_tak_cert_password'] = lambda s: 'atakatak'   # what admin.p12 opens with
+    r = _post_rotate(rot_box, 'INT-CA-B3', 'Good_pw-1')
+    assert r.status_code == 200, r.get_data(as_text=True)[:200]
+    assert saved.settings['tak_cert_password'] == 'atakatak'
+    assert all(sv['tak_cert_password'] != 'Good_pw-1' for sv in saved.saves), 'the typed value was saved'
+    log = '\n'.join(rot_box.ns['rotate_intca_log'])
+    assert 'new certificate password was not applied' in log
+
+
+def test_a_typed_password_a_custom_box_takes_is_saved_and_not_flagged(rot_box):
+    """The certificates open with neither the typed nor the default password (a custom-password box):
+    _get_tak_cert_password offers the typed one, and Rotate uses and saves it as before."""
+    saved = Saved({'tak_cert_password': 'Old_custom-1'})
+    rot_box.ns['load_settings'], rot_box.ns['save_settings'] = saved.load, saved.save
+    rot_box.ns['_get_tak_cert_password'] = lambda s: s.get('tak_cert_password') or 'atakatak'
+    r = _post_rotate(rot_box, 'INT-CA-B3', 'Good_pw-1')
+    assert r.status_code == 200, r.get_data(as_text=True)[:200]
+    assert saved.settings['tak_cert_password'] == 'Good_pw-1'
+    assert 'not applied' not in '\n'.join(rot_box.ns['rotate_intca_log'])
+
+
+def test_a_rotation_without_a_new_password_saves_nothing_on_a_default_box(rot_box):
+    saved = Saved()
+    rot_box.ns['load_settings'], rot_box.ns['save_settings'] = saved.load, saved.save
+    rot_box.ns['_get_tak_cert_password'] = lambda s: 'atakatak'
+    r = _post_rotate(rot_box, 'INT-CA-B3', '')
+    assert r.status_code == 200 and saved.saves == []

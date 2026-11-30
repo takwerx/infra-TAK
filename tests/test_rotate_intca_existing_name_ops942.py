@@ -198,7 +198,7 @@ class Box:
         ns['datetime'] = __import__('datetime').datetime
         ns['html'] = __import__('html')
         # ops #1528: the route checks a new certificate password before it saves it
-        for name in ('_CERT_PASS_SAFE_RE', '_CERT_PASS_RULE_MSG'):
+        for name in ('_CERT_PASS_SAFE_RE', '_CERT_PASS_RULE_MSG', '_CERT_PASS_MIN_LEN', '_CERT_PASS_SHORT_MSG'):
             for node in TREE.body:
                 if isinstance(node, ast.Assign) and any(getattr(t, 'id', None) == name for t in node.targets):
                     exec(compile(ast.get_source_segment(APP, node), 'app.py', 'exec'), ns)

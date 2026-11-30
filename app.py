@@ -42671,14 +42671,25 @@ _CERT_PASS_RULE_MSG = ('The certificate password has a character TAK Server cann
                        '(no spaces, quotes, $, `, <, > or &). Nothing was changed.')
 
 
+# ops #1528: the key tool TAK's certificate scripts call refuses a keystore password under 6 characters
+# ("New password must be at least 6 characters", seen on a Docker TAK Server box).
+_CERT_PASS_MIN_LEN = 6
+_CERT_PASS_SHORT_MSG = ('The certificate password must be at least 6 characters (the key tool that makes the '
+                        'certificates refuses a shorter one). Nothing was changed.')
+
+
 def _cert_password_error(pw):
     """ops #1528: None when there is no new password or it is safe, else the message for a 400.
     Every route that SAVES a new certificate password calls this before it saves anything.
     A password already saved is never checked here: a blank new password keeps it."""
     pw = (pw or '').strip()
-    if not pw or _validate_cert_password(pw):
+    if not pw:
         return None
-    return _CERT_PASS_RULE_MSG
+    if not _validate_cert_password(pw):
+        return _CERT_PASS_RULE_MSG
+    if len(pw) < _CERT_PASS_MIN_LEN:
+        return _CERT_PASS_SHORT_MSG
+    return None
 
 
 def _sh_single_quote(val):
@@ -101343,13 +101354,17 @@ def takserver_rotate_intca():
                                  f'folder, choose another name (for example the next number after '
                                  f'your earlier CAs).'}), 400
 
-    # Optional new cert password (save so thread uses it for new keystores)
+    # Optional new cert password. ops #1528: _get_tak_cert_password answers with the password the
+    # current certificates really open with, and offers the typed one only when neither the typed nor
+    # the default password opens them. Save what it answers, never the typed value on its own: a typed
+    # password the certificates do not use used to be saved and then shown as the certificate password.
     new_cert_password = (data.get('new_cert_password') or '').strip()
-    if new_cert_password:
-        settings = load_settings()
-        settings['tak_cert_password'] = new_cert_password
+    settings = load_settings()
+    cert_pass = _get_tak_cert_password(dict(settings, tak_cert_password=new_cert_password) if new_cert_password else settings)
+    if cert_pass != (settings.get('tak_cert_password') or 'atakatak'):
+        settings['tak_cert_password'] = cert_pass
         save_settings(settings)
-    cert_pass = _get_tak_cert_password(load_settings())
+    _pw_not_applied = bool(new_cert_password) and cert_pass != new_cert_password
 
     # Root CA days left — cap new intermediate validity to this
     root_days_left = None
@@ -101404,6 +101419,9 @@ def takserver_rotate_intca():
             log(f"━━━ Rotating Intermediate CA ━━━")
             log(f"  Old CA: {old_ca_name}")
             log(f"  New CA: {new_ca_name}")
+            if _pw_not_applied:
+                log("  ⚠ The new certificate password was not applied: the certificates in use still open "
+                    "with the current password, and this rotation keeps it.")
             log("")
 
             # ops #941: files an old restore re-owned to uid 1000 stop makeCert.sh's chmod in
@@ -101936,13 +101954,7 @@ def takserver_rotate_rootca():
     if _pw_err:
         return jsonify({'error': _pw_err}), 400
 
-    # Optional new cert password (save so thread uses it for new keystores)
     new_cert_password = (data.get('new_cert_password') or '').strip()
-    if new_cert_password:
-        settings = load_settings()
-        settings['tak_cert_password'] = new_cert_password
-        save_settings(settings)
-    cert_pass = _get_tak_cert_password(load_settings())
 
     cert_dir = '/opt/tak/certs/files'
     if not os.path.exists(os.path.join(cert_dir, 'root-ca.pem')):
@@ -101974,6 +101986,15 @@ def takserver_rotate_rootca():
     if not old_root_name:
         return jsonify({'error': 'Could not detect current Root CA name'}), 500
 
+    # Optional new cert password; same rule as Rotate Intermediate CA (ops #1528): save what the
+    # current certificates really open with, not a typed value they do not use.
+    settings = load_settings()
+    cert_pass = _get_tak_cert_password(dict(settings, tak_cert_password=new_cert_password) if new_cert_password else settings)
+    if cert_pass != (settings.get('tak_cert_password') or 'atakatak'):
+        settings['tak_cert_password'] = cert_pass
+        save_settings(settings)
+    _pw_not_applied = bool(new_cert_password) and cert_pass != new_cert_password
+
     rotate_rootca_log.clear()
     rotate_rootca_status.update({'running': True, 'complete': False, 'error': False})
 
@@ -102000,6 +102021,9 @@ def takserver_rotate_rootca():
             # Read before Step 1 clears the cert dir: a root-signed box stays root-signed (by the new root).
             server_signer = _tak_server_cert_signer_or_default(cert_dir)
             log("━━━ Rotating Root CA ━━━")
+            if _pw_not_applied:
+                log("  ⚠ The new certificate password was not applied: the certificates in use still open "
+                    "with the current password, and this rotation keeps it.")
             log(f"  Old Root CA: {old_root_name}")
             log(f"  Old Intermediate CA: {old_int_name}")
             log(f"  New Root CA: {new_root_name}")
