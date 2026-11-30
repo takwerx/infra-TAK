@@ -133899,71 +133899,6 @@ def _post_update_auto_deploy():
                     except Exception as e:
                         print(f"Post-update: Authentik port hardening error: {e}")
 
-            def _auto_authentik_ports_remote():
-                """v0.9.12 — apply the same Authentik port hardening over SSH for
-                remote Authentik installs. Idempotent: no-op when Authentik is
-                deployed locally or not at all.
-
-                Patches `~/authentik/docker-compose.yml` on the remote so:
-                  * 9000/9443 (Authentik HTTP/HTTPS) → bound to 127.0.0.1 (Caddy
-                    proxies via the public FQDN; raw ports never need external).
-                  * 389/636 (LDAP outpost) → STAY on 0.0.0.0 (TAK Server on
-                    console host reaches them at remote_host:389).
-                Then source-scopes UFW 389/636 to the console source IP and
-                denies 9090/9443 publicly.
-                """
-                try:
-                    _settings = load_settings()
-                    _ak_cfg = _get_module_deployment_config(_settings, 'authentik_deployment')
-                    if not _ak_cfg or _ak_cfg.get('target_mode') != 'remote':
-                        return
-                    _rhost = (_ak_cfg.get('remote', {}).get('host') or '').strip()
-                    if not _rhost:
-                        return
-                    print("Post-update: hardening remote Authentik port bindings...")
-
-                    # Patch the remote compose. We sed-replace the server's
-                    # 9000/9443 mappings to 127.0.0.1 in-place, then docker
-                    # compose up -d to apply. LDAP outpost is intentionally
-                    # left on 0.0.0.0 (Tier 5 — see compose-template comment).
-                    _ssh_cmd = (
-                        'cd ~/authentik && '
-                        'cp -n docker-compose.yml docker-compose.yml.pre-v0912.bak 2>/dev/null; '
-                        # 9000 server HTTP
-                        'sed -i \'s|^\\(\\s\\+-\\s\\+\\)"${COMPOSE_PORT_HTTP:-9000}:9000"|\\1"127.0.0.1:${COMPOSE_PORT_HTTP:-9000}:9000"|\' docker-compose.yml 2>/dev/null; '
-                        'sed -i \'s|^\\(\\s\\+-\\s\\+\\)"9000:9000"|\\1"127.0.0.1:9000:9000"|\' docker-compose.yml 2>/dev/null; '
-                        # 9443 server HTTPS
-                        'sed -i \'s|^\\(\\s\\+-\\s\\+\\)"${COMPOSE_PORT_HTTPS:-9443}:9443"|\\1"127.0.0.1:${COMPOSE_PORT_HTTPS:-9443}:9443"|\' docker-compose.yml 2>/dev/null; '
-                        'sed -i \'s|^\\(\\s\\+-\\s\\+\\)"9443:9443"|\\1"127.0.0.1:9443:9443"|\' docker-compose.yml 2>/dev/null; '
-                        # Detect 0.0.0.0:9000/9443 publish state for recreate decision
-                        'CHANGED=0; '
-                        'ss -tln 2>/dev/null | grep -qE "0\\.0\\.0\\.0:(9000|9443) " && CHANGED=1; '
-                        'if [ $CHANGED -eq 1 ]; then docker compose up -d --force-recreate 2>&1 | tail -5; '
-                        'else echo "[remote-ak] ports already secure — no recreate needed"; fi'
-                    )
-                    _ok, _out = _ssh_probe(_ak_cfg, _ssh_cmd, timeout=180)
-                    for _line in (_out or '').strip().splitlines()[:20]:
-                        print(f"  remote-ak: {_line}")
-
-                    # UFW source-scope for 389/636 + deny 9090/9443 publicly
-                    _csrc = _fedhub_caddy_source_ip(_settings)
-                    if _csrc:
-                        _ufw_cmd = (
-                            'command -v ufw >/dev/null 2>&1 && ('
-                            f'sudo ufw allow from {_csrc} to any port 389 proto tcp 2>/dev/null; '
-                            f'sudo ufw allow from {_csrc} to any port 636 proto tcp 2>/dev/null; '
-                            'sudo ufw deny 389/tcp 2>/dev/null; sudo ufw deny 636/tcp 2>/dev/null; '
-                            'sudo ufw deny 9090/tcp 2>/dev/null; sudo ufw deny 9443/tcp 2>/dev/null; '
-                            'sudo ufw reload 2>/dev/null); true'
-                        )
-                        _ssh_probe(_ak_cfg, _ufw_cmd, timeout=20)
-                        print(f"  remote-ak UFW: 389/636 → console {_csrc} only; 9090/9443 denied")
-                    else:
-                        print("  remote-ak UFW skipped — Settings → Server IP not set")
-                    print("Post-update: remote Authentik port hardening complete")
-                except Exception as _rake:
-                    print(f"Post-update: remote Authentik hardening error (non-fatal): {_rake}")
-
             def _auto_nodered_image_remote():
                 """Move a remote Node-RED onto NODERED_IMAGE, same as _auto_nodered does
                 locally. No-op unless Node-RED is deployed remote, and no recreate when
@@ -133984,8 +133919,11 @@ def _post_update_auto_deploy():
                 except Exception as _rnre:
                     print(f"Post-update: remote Node-RED image error (non-fatal): {_rnre}")
 
+            # No post-update pass for an Authentik on a second server (ops #1536). The old one passed
+            # the whole deployment config to `_ssh_probe`, which answered "host not set", so it never
+            # ran, and its `ufw deny 9090` would have cut the console off from that Authentik.
+            # The port lock limits those ports at every console start.
             _auto_authentik_ports()
-            _auto_authentik_ports_remote()
             _auto_nodered()
             _auto_nodered_image_remote()
             _auto_harden_containers()
