@@ -63190,6 +63190,10 @@ def _cloudtak_plugin_owning_route(route_filename, cloudtak_dir=None):
     return None
 
 
+# ops #1532: the step line of a failed-build hint that names a plugin; the footer looks for it.
+_CT_PLUGIN_STEP_PREFIX = 'To update:'
+
+
 def _cloudtak_lint_files_from_plugins(lint_files, cloudtak_dir):
     """GH #628: which api lint findings sit in files CloudTAK itself does not ship.
 
@@ -63390,9 +63394,17 @@ def _cloudtak_build_failure_hint(lines, cloudtak_dir=None):
                     out.append('  CloudTAK itself is not the problem. Update or remove that plugin on '
                                'the CloudTAK page, then run Update again.')
                 else:
-                    out.append('  CloudTAK itself is not the problem. In TAK Portal, open the CloudTAK '
-                               'Marketplace and update that plugin, or uninstall it until it supports '
-                               'this CloudTAK. Then run Update again.')
+                    # ops #1532: same shape as the ops #1262 message, with the plugin's name in the
+                    # step. "Update that plugin" is no way out for a plugin its author has not
+                    # updated yet (Replay v1.5.4 on CloudTAK 14.1 or newer), so only uninstall is named.
+                    _mp = [n for n in _pn if n not in ours]
+                    _own = [n for n in _pn if n in ours]
+                    out.append('  CloudTAK itself is not the problem.')
+                    out.append('  %s open TAK Portal → CloudTAK Marketplace, uninstall %s, then press Update again.'
+                               % (_CT_PLUGIN_STEP_PREFIX, ', '.join(_mp) if _mp else 'the plugin that added these files'))
+                    if _own:
+                        out.append('  %s: remove it on the CloudTAK page.' % ', '.join(_own))
+                    out.append('  Install it again when its author supports this CloudTAK version.')
             if lint_plugins:
                 out.append('  Errors are in CloudTAK plugin folder(s): %s (app/plugins/)'
                            % ', '.join(lint_plugins))
@@ -65093,6 +65105,135 @@ def _run_cloudtak_prebuild_hooks(cloudtak_dir, phase, plog, tag='', prev_sha='')
     return True, ''
 
 
+# ops #1532: the edits a plugin made to CloudTAK's own (tracked) files must survive a failed update.
+# Replay (and any plugin that patches CloudTAK itself) edits tracked files and adds untracked ones.
+# The update checks the new tag out with `-f` and a failed build checks the old commit out with `-f`:
+# both throw the edits away, the untracked files stay. The box then held half of the plugin.
+# Before the checkout we keep `git diff HEAD` inside ~/CloudTAK/.git (never in the work tree, so no
+# build or image sees it). After a revert we put back only the files that are clean again: files
+# that infra-TAK's own patches or an operator hook already re-made are left as they now are, so
+# nothing is applied twice.
+_CT_EDITS_PATCH_MAX = 8 * 1024 * 1024
+_CT_EDITS_PREFIX = 'infratak-pre-update-'
+_CT_SHA_RE = re.compile(r'[0-9a-f]{40}')
+
+
+def _cloudtak_git_at(cloudtak_dir, remote_cfg, args, timeout=300):
+    """(ok, text) for one git command in the CloudTAK checkout: here, or over ssh on the remote
+    host. ok False carries stdout and stderr; ok True only stdout (a list of names must stay clean)."""
+    if remote_cfg is not None:
+        ok, out = _ssh_probe(remote_cfg, 'cd ~/CloudTAK && git ' + ' '.join(shlex.quote(a) for a in args),
+                             timeout=timeout)
+        return bool(ok), out or ''
+    r = subprocess.run(['git', '-c', f'safe.directory={cloudtak_dir}', '-C', cloudtak_dir] + list(args),
+                       capture_output=True, text=True, timeout=timeout)
+    if r.returncode == 0:
+        return True, r.stdout or ''
+    return False, (r.stdout or '') + (r.stderr or '')
+
+
+def _cloudtak_save_tracked_edits(cloudtak_dir, prev_sha, plog, remote_cfg=None):
+    """ops #1532: keep the edits to tracked files (`git diff --binary HEAD`) in .git, named for the
+    commit, just before an update's checkout throws them away. Deletes any older copy first, so a
+    copy is always from THIS update. Returns the number of edited files kept (0 = none or failed).
+    Never raises: the update must go on without it."""
+    try:
+        if not _CT_SHA_RE.fullmatch(prev_sha or ''):
+            return 0
+        stem = f'{_CT_EDITS_PREFIX}{prev_sha}'
+        if remote_cfg is not None:
+            cmd = (f"cd ~/CloudTAK && umask 077 && rm -f .git/{_CT_EDITS_PREFIX}* && "
+                   f"git -c core.quotepath=false diff --name-only HEAD > .git/{stem}.files && "
+                   f"if [ -s .git/{stem}.files ]; then "
+                   f"git diff --binary --no-ext-diff HEAD > .git/{stem}.patch && "
+                   f"[ \"$(wc -c < .git/{stem}.patch)\" -le {_CT_EDITS_PATCH_MAX} ] || "
+                   f"{{ rm -f .git/{_CT_EDITS_PREFIX}*; exit 3; }}; "
+                   f"else rm -f .git/{stem}.files; fi; "
+                   f"[ -s .git/{stem}.files ] && wc -l < .git/{stem}.files")
+            ok, out = _ssh_probe(remote_cfg, cmd, timeout=180)
+            m = re.search(r'(\d+)\s*$', out or '')
+            n = int(m.group(1)) if ok and m else 0
+        else:
+            gd = os.path.join(cloudtak_dir, '.git')
+            for f in os.listdir(gd):
+                if f.startswith(_CT_EDITS_PREFIX):
+                    try:
+                        os.unlink(os.path.join(gd, f))
+                    except OSError:
+                        pass
+            ok, names = _cloudtak_git_at(cloudtak_dir, None, ['-c', 'core.quotepath=false', 'diff', '--name-only', 'HEAD'])
+            files = [x for x in names.splitlines() if x] if ok else []
+            if not files:
+                return 0
+            patch = os.path.join(gd, f'{stem}.patch')
+            fd = os.open(patch, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'wb') as fh:
+                r = subprocess.run(['git', '-c', f'safe.directory={cloudtak_dir}', '-C', cloudtak_dir,
+                                    'diff', '--binary', '--no-ext-diff', 'HEAD'],
+                                   stdout=fh, stderr=subprocess.PIPE, timeout=300)
+            if r.returncode != 0 or os.path.getsize(patch) > _CT_EDITS_PATCH_MAX or os.path.getsize(patch) == 0:
+                os.unlink(patch)
+                return 0
+            fd = os.open(os.path.join(gd, f'{stem}.files'), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as fh:
+                fh.write('\n'.join(files) + '\n')
+            n = len(files)
+        if n:
+            plog(f"  Kept a copy of {n} edited CloudTAK file(s) (plugin or operator edits), "
+                 f"so a failed update can put them back")
+        return n
+    except Exception as e:
+        plog(f"  ⚠ Could not keep a copy of the edited CloudTAK files (non-fatal): {str(e)[:160]}")
+        return 0
+
+
+def _cloudtak_restore_tracked_edits(cloudtak_dir, prev_sha, plog, remote_cfg=None):
+    """ops #1532: after a revert, put back the saved edits to files that are clean again. A file
+    that is already edited (infra-TAK's port patch, an operator hook) keeps what it holds now.
+    Returns the number of files put back. Never raises."""
+    try:
+        if not _CT_SHA_RE.fullmatch(prev_sha or ''):
+            return 0
+        rel = f'.git/{_CT_EDITS_PREFIX}{prev_sha}'
+        if remote_cfg is not None:
+            ok, txt = _ssh_probe(remote_cfg, f"cd ~/CloudTAK && cat {rel}.files 2>/dev/null; "
+                                 f"[ -s {rel}.patch ] || echo '#nopatch'", timeout=60)
+            saved = [x for x in (txt or '').splitlines() if x and x != '#nopatch'] if ok and '#nopatch' not in (txt or '') else []
+        else:
+            try:
+                with open(os.path.join(cloudtak_dir, rel + '.files'), encoding='utf-8') as fh:
+                    saved = [x for x in fh.read().splitlines() if x]
+                if not os.path.isfile(os.path.join(cloudtak_dir, rel + '.patch')):
+                    saved = []
+            except OSError:
+                saved = []
+        if not saved:
+            return 0
+        ok, now = _cloudtak_git_at(cloudtak_dir, remote_cfg, ['-c', 'core.quotepath=false', 'diff', '--name-only', 'HEAD'])
+        if not ok:
+            plog("  ⚠ Could not read which CloudTAK files are edited, so the saved plugin edits were not put back")
+            return 0
+        have = set(x for x in now.splitlines() if x)
+        lost = [x for x in saved if x not in have]
+        if not lost:
+            return 0
+        args = ['apply', '--whitespace=nowarn']
+        if len(lost) < len(saved):
+            args += ['--include=' + re.sub(r'([*?\[\\])', r'\\\1', x) for x in lost]
+        args.append(rel + '.patch')
+        ok, out = _cloudtak_git_at(cloudtak_dir, remote_cfg, args)
+        if not ok:
+            plog(f"  ⚠ Could not put back the edited CloudTAK files ({len(lost)}): {(out or '').strip()[:160]}. "
+                 f"The tree is clean; reinstall the plugin in TAK Portal → CloudTAK Marketplace.")
+            return 0
+        plog(f"  ↩ Put back {len(lost)} edited CloudTAK file(s) the revert had reset "
+             f"(a plugin or the operator changed them): {', '.join(lost[:6])}{' …' if len(lost) > 6 else ''}")
+        return len(lost)
+    except Exception as e:
+        plog(f"  ⚠ Could not put back the edited CloudTAK files (non-fatal): {str(e)[:160]}")
+        return 0
+
+
 def _cloudtak_revert_hooks(cloudtak_dir, prev_sha, plog):
     """#150: a revert's checkout -f wipes the operator's patch too — put it back, or the next
     plugin rebuild bakes stock source. Never fails the caller."""
@@ -65101,6 +65242,8 @@ def _cloudtak_revert_hooks(cloudtak_dir, prev_sha, plog):
     if not _hok:
         plog(f"  ⚠ Pre-build hook {_hname} failed on the reverted tree — the running "
              f"containers are unchanged, but fix it before the next plugin install")
+    # ops #1532: after infra-TAK's patches and the hooks, what a plugin edited is still gone
+    _cloudtak_restore_tracked_edits(cloudtak_dir, prev_sha, plog)
 
 
 def _cloudtak_revert_checkout(prev_sha, plog, cloudtak_dir=None, remote_cfg=None, run_hooks=True):
@@ -65121,6 +65264,7 @@ def _cloudtak_revert_checkout(prev_sha, plog, cloudtak_dir=None, remote_cfg=None
             ok, out = _ssh_probe(remote_cfg, f"cd ~/CloudTAK && git checkout -f {prev_sha}", timeout=120)
             if ok:
                 _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_MEDIA_PERL, timeout=30)
+                _cloudtak_restore_tracked_edits(None, prev_sha, plog, remote_cfg=remote_cfg)   # ops #1532
         else:
             r = subprocess.run(['git', '-c', f'safe.directory={cloudtak_dir}', '-C', cloudtak_dir,
                                 'checkout', '-f', prev_sha],
@@ -65483,7 +65627,10 @@ def _cloudtak_update_db_moved_lines(guard):
 
 def _cloudtak_update_failed_note(plog, hints=None):
     plog("  CloudTAK is still running on the previous build — nothing was removed.")
-    if any(str(h).strip().startswith(_CT_REPEATABLE_CAUSES) for h in (hints or ())):
+    if any(str(h).strip().startswith(_CT_PLUGIN_STEP_PREFIX) for h in (hints or ())):
+        # ops #1532: the hint above named the plugin and the way out; end on that, not on "fix the cause".
+        plog("  Do the step above, then press Update again. Pressing Update again without it will fail the same way.")
+    elif any(str(h).strip().startswith(_CT_REPEATABLE_CAUSES) for h in (hints or ())):
         plog("  Fix the cause above first. Running Update again will fail the same way: this error "
              "is in the code that is being built, it is not a one-off network problem.")
     else:
@@ -66015,6 +66162,7 @@ def run_cloudtak_update():
                 return
             _okp, _outp = _ssh_probe(remote_cfg, "cd ~/CloudTAK && git rev-parse HEAD", timeout=30)
             prev_sha = (_outp or '').strip() if _okp else ''
+            _cloudtak_save_tracked_edits(None, prev_sha, plog, remote_cfg=remote_cfg)   # ops #1532
             # v10.2.7: before the checkout recreates anything, note the MinIO image that can still
             # read .docker-store (MinIO can no longer be downloaded from any registry).
             legacy_minio_img = _cloudtak_remote_legacy_image(remote_cfg)
@@ -66062,6 +66210,9 @@ def run_cloudtak_update():
                                     'rev-parse', 'HEAD'], capture_output=True, text=True, timeout=30)
             prev_sha = (_prev.stdout or '').strip() if _prev.returncode == 0 else ''
             _cloudtak_git_prep(cloudtak_dir, plog)
+            # ops #1532: the -f checkout below throws away edits to tracked files (a plugin like
+            # Replay patches CloudTAK itself). Keep them, so a failed update can put them back.
+            _cloudtak_save_tracked_edits(cloudtak_dir, prev_sha, plog)
             if release_tag:
                 r = subprocess.run(
                     f'cd {cloudtak_dir} && '
