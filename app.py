@@ -72705,7 +72705,7 @@ def _atlas_signed_identity_converge(log=None):
         _say(f'  ⚠ ATLAS signed sign-in check: {str(_e)[:120]}')
 
 
-def _reload_embedded_outpost(plog=None):
+def _reload_embedded_outpost(plog=None, deploy_cfg=None):
     """Force the Authentik embedded outpost to reload its provider/host list by
     restarting the authentik-server container (the embedded proxy outpost runs
     INSIDE that process).
@@ -72717,23 +72717,50 @@ def _reload_embedded_outpost(plog=None):
     container (not worker/db/redis/ldap) to keep the SSO blip minimal, then wait
     for the API to come back so the caller's subsequent Authentik calls don't fail.
     Best-effort; idempotent caller-gated (only invoked when the outpost actually
-    changed). NON-ROOT-COMMANDS: docker."""
+    changed).
+
+    ops #1537: when Authentik runs on a remote host (authentik_deployment target_mode
+    'remote') the container is on THAT host, so the docker steps go there through
+    _module_run (SSH), never through the console's own docker. deploy_cfg is read from
+    settings when the caller does not pass it.
+    NON-ROOT-COMMANDS: docker."""
     _log = plog or (lambda m: None)
     try:
-        names = subprocess.run(_sudo_wrap(['docker', 'ps', '--filter', 'name=authentik-server', '--format', '{{.Names}}']), capture_output=True, text=True, timeout=10).stdout.strip().splitlines()
-        name = names[0].strip() if names else ''
-        if not name:
-            _log("  ⚠ embedded-outpost reload: authentik-server container not found")
+        if deploy_cfg is None:
+            deploy_cfg = _get_module_deployment_config(load_settings(), 'authentik_deployment')
+        _remote = deploy_cfg.get('target_mode') == 'remote'
+        _where = f" on {(deploy_cfg.get('remote') or {}).get('host') or 'the remote host'}" if _remote else ''
+
+        def _docker(args, timeout):
+            """(ok, stdout) for `docker ARGS` on the host that runs Authentik."""
+            if _remote:
+                return _module_run(deploy_cfg, ' '.join(shlex.quote(a) for a in ['docker'] + list(args)), timeout=timeout)
+            r = subprocess.run(_sudo_wrap(['docker'] + list(args)), capture_output=True, text=True, timeout=timeout)
+            return True, r.stdout
+
+        ok_ps, ps_out = _docker(['ps', '--filter', 'name=authentik-server', '--format', '{{.Names}}'], 10)
+        if not ok_ps:
+            _log(f"  ⚠ embedded-outpost reload: could not list containers{_where} ({(ps_out or 'no answer').strip()[:80]})")
             return False
-        subprocess.run(_sudo_wrap(['docker', 'restart', name]), capture_output=True, text=True, timeout=90)
+        # A remote answer can carry ssh/docker warnings: keep only real container names.
+        names = [n.strip() for n in (ps_out or '').strip().splitlines()
+                 if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', n.strip()) and 'authentik-server' in n]
+        name = names[0] if names else ''
+        if not name:
+            _log(f"  ⚠ embedded-outpost reload: authentik-server container not found{_where}")
+            return False
+        ok_rs, rs_out = _docker(['restart', name], 90)
+        if not ok_rs:
+            _log(f"  ⚠ embedded-outpost reload: could not restart {name}{_where} ({(rs_out or 'no answer').strip()[:80]})")
+            return False
         # Wait until authentik-server is back so the caller's later API calls don't
         # fail. Use the container's own healthcheck — Authentik's HTTP health probes
         # 400 on a 127.0.0.1 Host (host validation), so an HTTP poll never confirms.
         ready = False
         for _ in range(60):  # up to ~120s — server restart can run blueprints/migrations
             time.sleep(2)
-            h = subprocess.run(_sudo_wrap(['docker', 'inspect', '-f', '{{.State.Health.Status}}', name]),
-                               capture_output=True, text=True, timeout=10).stdout.strip()
+            _okh, h = _docker(['inspect', '-f', '{{.State.Health.Status}}', name], 10)
+            h = (h or '').strip().splitlines()[-1].strip() if (h or '').strip() else ''
             if h == 'healthy':
                 ready = True
                 break
@@ -72742,9 +72769,9 @@ def _reload_embedded_outpost(plog=None):
                 ready = True
                 break
         if ready:
-            _log(f"  ✓ Authentik embedded outpost reloaded (restarted {name})")
+            _log(f"  ✓ Authentik embedded outpost reloaded (restarted {name}{_where})")
         else:
-            _log(f"  ✓ Authentik embedded outpost restart issued ({name}) — not confirmed healthy in 120s (proceeding)")
+            _log(f"  ✓ Authentik embedded outpost restart issued ({name}{_where}) — not confirmed healthy in 120s (proceeding)")
         return True
     except Exception as e:
         _log(f"  ⚠ embedded-outpost reload error: {str(e)[:80]}")
