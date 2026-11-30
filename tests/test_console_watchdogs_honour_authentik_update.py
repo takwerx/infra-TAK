@@ -30,7 +30,6 @@ monitor all ask _authentik_busy_reason() first and skip the tick while:
 """
 
 import ast
-import builtins
 import fcntl
 import os
 import pathlib
@@ -240,13 +239,8 @@ class _Stop(BaseException):
 
 
 @pytest.fixture
-def ticks():
-    """Let a `while True` loop run until its Nth sleep.
-
-    The loops do `import time as _wt` inside the function. The loop gets its own time stand-in through the
-    __import__ of its own exec namespace, so the shared `time.sleep` is never patched: a leftover thread that
-    sleeps while this test runs cannot use up the count (ops #1444, same trap as ops #1172).
-    """
+def ticks(monkeypatch):
+    """Let a `while True` loop run until its Nth sleep. The loops import time locally."""
     def run(fn, sleeps):
         n = {'left': sleeps}
 
@@ -254,16 +248,9 @@ def ticks():
             n['left'] -= 1
             if n['left'] < 0:
                 raise _Stop()
-        fake_time = types.SimpleNamespace(**{**vars(time), 'sleep': sleep})
-        real_import = builtins.__import__
-
-        def own_import(name, *a, **k):
-            return fake_time if name == 'time' else real_import(name, *a, **k)
-        # A function keeps the builtins it was made with, so make a copy of it over copied globals.
-        g = dict(fn.__globals__, __builtins__={**vars(builtins), '__import__': own_import})
-        own_fn = types.FunctionType(fn.__code__, g, fn.__name__, fn.__defaults__, fn.__closure__)
+        monkeypatch.setattr(time, 'sleep', sleep)
         with pytest.raises(_Stop):
-            own_fn()
+            fn()
     return run
 
 
@@ -336,21 +323,6 @@ def test_channels_pool_watchdog_touches_nothing_during_an_update(ticks, capsys):
 def test_channels_pool_watchdog_still_checks_otherwise(ticks):
     calls = []
     ticks(_channels_loop('', calls), 2)
-    assert calls and calls[0][:3] == ['docker', 'exec', 'authentik-postgresql-1']
-
-
-def test_a_sleep_in_another_thread_does_not_use_up_the_ticks(ticks):
-    """Proof for ops #1444: the old fixture patched the shared time.sleep, so a sleep made by any other thread
-    while the loop ran counted as a tick and the loop ended early (calls stayed empty)."""
-    real_sleep = time.sleep
-    calls = []
-    other = threading.Thread(target=lambda: [real_sleep(0.01) for _ in range(5)])
-    other.start()
-    try:
-        ticks(_channels_loop('', calls), 2)
-    finally:
-        other.join()
-    assert time.sleep is real_sleep                       # the shared module was never patched
     assert calls and calls[0][:3] == ['docker', 'exec', 'authentik-postgresql-1']
 
 

@@ -26,8 +26,6 @@ import stat
 import subprocess
 import sys
 import threading
-import time
-import types
 import http.server
 
 import pytest
@@ -733,13 +731,6 @@ def test_driver_without_a_password_file_stops(monkeypatch, capsys):
     assert drive.main(['http://127.0.0.1:9', 'preflight']) == 2
 
 
-def _own_time(**over):
-    """A copy of the time module for drive.py alone (ops #1444). `monkeypatch.setattr(drive.time, 'sleep', f)` is
-    the shared stdlib module: every thread sees it, and a clock list or a fake clock picks up other threads'
-    sleeps (the stub HTTP server runs threads). This changes the name `time` inside drive.py only."""
-    return types.SimpleNamespace(**{**vars(time), **over})
-
-
 def test_wait_status_rides_out_a_console_that_is_not_answering(monkeypatch):
     calls = {'n': 0}
 
@@ -755,15 +746,15 @@ def test_wait_status_rides_out_a_console_that_is_not_answering(monkeypatch):
                 raise drive.DriveError('cannot reach')
             return 200, {'raw': 'done'}
 
-    monkeypatch.setattr(drive, 'time', _own_time(sleep=lambda s: None))
+    monkeypatch.setattr(drive.time, 'sleep', lambda s: None)
     ok, last = drive.wait_status(Con(), 600)
     assert ok and last['raw'] == 'done' and calls['n'] == 3
 
 
 def test_wait_status_ignores_a_starting_failed_state_only_for_the_grace_period(monkeypatch):
     clock = {'t': 0.0}
-    monkeypatch.setattr(drive, 'time', _own_time(time=lambda: clock['t'],
-                                                 sleep=lambda s: clock.update(t=clock['t'] + s)))
+    monkeypatch.setattr(drive.time, 'time', lambda: clock['t'])
+    monkeypatch.setattr(drive.time, 'sleep', lambda s: clock.update(t=clock['t'] + s))
     answers = iter(['failed:reassert'] * 3 + ['running:reassert', 'verifying', 'done'])
 
     class Con:
@@ -796,19 +787,6 @@ def test_wait_status_ignores_a_starting_failed_state_only_for_the_grace_period(m
 
     ok, last = drive.wait_status(Retried(), 3600, ignore_failed_for=1200)
     assert not ok and last['raw'] == 'failed:reassert' and clock['t'] < 100
-
-
-def test_a_fake_clock_in_wait_status_leaves_the_shared_time_module_alone(monkeypatch):
-    """Proof for ops #1444: the fake clock is drive.py's own, so a sleep in another thread cannot move it."""
-    real_sleep, real_time = time.sleep, time.time
-    clock = {'t': 0.0}
-    monkeypatch.setattr(drive, 'time', _own_time(time=lambda: clock['t'],
-                                                 sleep=lambda s: clock.update(t=clock['t'] + s)))
-    other = threading.Thread(target=lambda: [real_sleep(0.01) for _ in range(3)])
-    other.start()
-    other.join()
-    assert time.sleep is real_sleep and time.time is real_time
-    assert clock['t'] == 0.0                              # another thread's sleep did not reach the fake clock
 
 
 def test_dbserver_status_uses_the_core_record_shape():

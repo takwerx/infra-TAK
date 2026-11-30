@@ -70,7 +70,6 @@ _FUNCS = (
     '_client_ip', '_rate_limit_ip_key', '_is_rate_limited', '_effective_request_host',
     '_same_origin_ok', 'ensure_session_valid', 'verify_password',
     '_safe_next_path', '_console_note_failed_password_check', '_console_log_failed_login',
-    '_console_log_login_ok',
     'login', 'logout', 'index', '_enforce_session_idle_lock', 'hardening_apply',
     'console_restart_safe', 'console_power_api',
     'guarddog_send_alert_email', 'guarddog_send_sms',
@@ -197,9 +196,7 @@ def console(tmp_path):
 
 
 def _log_lines(console):
-    # failed-login lines only: a good login adds a `login ok` line for the Guard Dog watch (ops #1406)
-    lines = console.log.read_text().splitlines() if console.log.exists() else []
-    return [ln for ln in lines if 'failed login' in ln]
+    return console.log.read_text().splitlines() if console.log.exists() else []
 
 
 def _login(console, client, path='/login', **kw):

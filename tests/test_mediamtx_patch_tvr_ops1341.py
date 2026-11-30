@@ -140,7 +140,6 @@ class Host:
             '_mediamtx_editor_broker_deps_patch': lambda s: s,
             '_mediamtx_editor_logstream_patch': lambda s: s,
             '_mediamtx_editor_unit_with_prestart': lambda t: t,
-            '_mediamtx_remote_unit_prestart_sh': lambda u: '',     # ops #1504 (own test file)
             '_mediamtx_editor_trusted_proxies': lambda s, c: '',
             '_MEDIAMTX_TRUSTED_PROXIES_KEY': 'K', 'MEDIAMTX_ENSURE_OVERLAY_SCRIPT': '# overlay\n',
             'MEDIAMTX_REMOTE_EP_PATCH_SCRIPT': '# patch\n', '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask',),

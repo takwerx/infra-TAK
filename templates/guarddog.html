@@ -197,7 +197,7 @@ load();
       {% for svc in guarddog_services %}
       {% if svc.monitored %}
       <div class="guard-service-row" id="gd-svc-{{ svc.id }}" data-service-id="{{ svc.id }}">
-        <div class="guard-service-header" onclick="gdToggleService({{ (svc.id or '')|string|tojson|forceescape }})">
+        <div class="guard-service-header" onclick="gdToggleService('{{ svc.id }}')">
           <span class="guard-service-health pending" id="gd-health-{{ svc.id }}" title="Health"></span>
           <span>{{ svc.name }}</span>
           <span class="guard-service-expand material-symbols-outlined" style="font-size:20px">expand_more</span>

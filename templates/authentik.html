@@ -211,7 +211,7 @@
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">
 <div class="svc-grid">
 {% for c in container_info.containers %}
-<div class="svc-card" onclick="filterLogs({{ (c.name or '')|string|tojson|forceescape }})" style="cursor:pointer;border-color:{{ 'var(--red)' if 'unhealthy' in c.status else 'var(--green)' if 'healthy' in c.status else 'var(--border)' }}" id="svc-{{ c.name }}"><div class="svc-name">{{ c.name }}</div><div class="svc-status" style="color:{{ 'var(--red)' if 'unhealthy' in c.status else 'var(--green)' }}">● {{ c.status }}</div><div id="svc-metrics-{{ c.name }}" style="font-size:10px;margin-top:4px;line-height:1.5"><span class="svc-cpu" style="color:var(--text-dim)">…</span><span class="svc-mem" style="color:var(--text-dim);margin-left:6px"></span></div></div>
+<div class="svc-card" onclick="filterLogs('{{ c.name }}')" style="cursor:pointer;border-color:{{ 'var(--red)' if 'unhealthy' in c.status else 'var(--green)' if 'healthy' in c.status else 'var(--border)' }}" id="svc-{{ c.name }}"><div class="svc-name">{{ c.name }}</div><div class="svc-status" style="color:{{ 'var(--red)' if 'unhealthy' in c.status else 'var(--green)' }}">● {{ c.status }}</div><div id="svc-metrics-{{ c.name }}" style="font-size:10px;margin-top:4px;line-height:1.5"><span class="svc-cpu" style="color:var(--text-dim)">…</span><span class="svc-mem" style="color:var(--text-dim);margin-left:6px"></span></div></div>
 {% endfor %}
 <div class="svc-card" onclick="filterLogs('')" style="cursor:pointer" id="svc-all"><div class="svc-name">all containers</div><div class="svc-status" style="color:var(--text-dim)">● combined</div></div>
 </div>
@@ -449,7 +449,7 @@ async function refreshAdminAccounts(){
         var rows = '';
         (d.accounts || []).forEach(function(a){
             var pill, btnHtml = '';
-            var reactivateBtn = ` <button type="button" id="reactivate-${escapeHtml(a.username)}-btn" onclick="reactivateAdmin(${jsArg(a.username)})" style="margin-left:10px;background:rgba(16,185,129,.15);border:1px solid var(--green);color:var(--green);padding:2px 14px;border-radius:4px;font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:600;cursor:pointer">Reactivate</button>`;
+            var reactivateBtn = ` <button type="button" id="reactivate-${escapeHtml(a.username)}-btn" onclick="reactivateAdmin('${escapeHtml(a.username)}')" style="margin-left:10px;background:rgba(16,185,129,.15);border:1px solid var(--green);color:var(--green);padding:2px 14px;border-radius:4px;font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:600;cursor:pointer">Reactivate</button>`;
             if (a.error) {
                 pill = '<span style="color:var(--text-dim)">? ' + escapeHtml(a.error) + '</span>';
                 btnHtml = reactivateBtn;
@@ -479,7 +479,7 @@ async function refreshAdminAccounts(){
 function adminEmailRow(a, smtp){
     var u = escapeHtml(a.username);
     var inp = '<input type="email" id="admin-email-' + u + '" value="' + (a.email_placeholder ? '' : escapeHtml(a.email)) + '" placeholder="you@example.com" autocomplete="off" style="flex:1;min-width:200px;background:var(--bg-dark);border:1px solid var(--border);color:var(--text);padding:4px 10px;border-radius:4px;font-family:\'JetBrains Mono\',monospace;font-size:11px">'
-        + '<button type="button" id="admin-email-' + u + '-btn" onclick="saveAdminEmail(' + jsArg(a.username) + ')" style="background:rgba(16,185,129,.15);border:1px solid var(--green);color:var(--green);padding:3px 14px;border-radius:4px;font-family:\'JetBrains Mono\',monospace;font-size:11px;font-weight:600;cursor:pointer">Save</button>';
+        + '<button type="button" id="admin-email-' + u + '-btn" onclick="saveAdminEmail(\'' + u + '\')" style="background:rgba(16,185,129,.15);border:1px solid var(--green);color:var(--green);padding:3px 14px;border-radius:4px;font-family:\'JetBrains Mono\',monospace;font-size:11px;font-weight:600;cursor:pointer">Save</button>';
     var html = '<div style="margin:2px 0 8px 120px">';
     if (a.email_placeholder) {
         html += '<div style="padding:8px 10px;border:1px solid var(--yellow,#f59e0b);border-radius:6px;background:rgba(245,158,11,.08)">'
@@ -622,8 +622,7 @@ function renderMfaPosture(p){
 }
 
 function renderMfaRow(u){
-    var pk = mfaPk(u.pk);
-    var id = 'mfa-u-' + pk;
+    var id = 'mfa-u-' + u.pk;
     var devs = (u.devices || []).map(function(d){
         return '<span style="background:var(--bg-dark);border:1px solid var(--border);border-radius:3px;padding:1px 7px;margin-right:5px">' +
                escapeHtml(d.label) + '</span>';
@@ -632,7 +631,7 @@ function renderMfaRow(u){
     if (!u.device_count) {
         right = '<span style="color:var(--text-dim)">no devices — will enroll at next sign-in</span>';
     } else {
-        right = devs + '<button type="button" onclick="mfaConfirm(' + pk + ')" id="' + id + '-btn" ' +
+        right = devs + '<button type="button" onclick="mfaConfirm(' + u.pk + ')" id="' + id + '-btn" ' +
                 'style="margin-left:8px;background:rgba(239,68,68,.12);border:1px solid var(--red);color:var(--red);padding:2px 12px;border-radius:4px;font-family:\'JetBrains Mono\',monospace;font-size:11px;font-weight:600;cursor:pointer">Revoke MFA devices</button>';
     }
     return '<div id="' + id + '" data-username="' + escapeHtml(u.username) + '" style="border:1px solid var(--border);border-radius:6px;padding:8px 10px">' +
@@ -646,7 +645,6 @@ function renderMfaRow(u){
 }
 
 function mfaConfirm(pk){
-    pk = mfaPk(pk);
     var row = document.getElementById('mfa-u-' + pk);
     var box = document.getElementById('mfa-u-' + pk + '-confirm');
     if (!row || !box) { return; }
@@ -666,7 +664,6 @@ function mfaConfirm(pk){
 }
 
 async function mfaReset(pk, confirmNoForceEnroll){
-    pk = mfaPk(pk);
     var row = document.getElementById('mfa-u-' + pk);
     if (!row) { return; }
     var uname = row.getAttribute('data-username') || '';
@@ -841,11 +838,6 @@ async function reconfigureAk(){
 
 /* ops #827: escapes & < > " ' so the result is safe in text and in a quoted attribute */
 function escapeHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
-// ops #897: a value for an inline handler goes in as a JSON string, then HTML-escaped. The
-// browser decodes the attribute first, so escapeHtml() alone inside '...' is not enough there.
-function jsArg(v){return escapeHtml(JSON.stringify(v==null?'':String(v)));}
-// ops #897: an Authentik user number, as a number and nothing else, before it goes into HTML.
-function mfaPk(v){var n=parseInt(v,10);return (isFinite(n)&&n>=0)?n:0;}
 async function runDomainAudit(){
     var btn = document.getElementById('domain-audit-btn');
     var res = document.getElementById('domain-audit-result');
@@ -1496,7 +1488,7 @@ document.addEventListener('DOMContentLoaded', function() {
     // until they dismiss it.
     holdRender=true;
     el.style.display='block';
-    el.innerHTML='<button onclick="idpbHideIn('+jsArg(slug)+')" style="float:right;background:none;border:1px solid var(--border);color:var(--text-dim);border-radius:6px;padding:2px 10px;cursor:pointer;font-size:11px">Hide</button>'+html;
+    el.innerHTML='<button onclick="idpbHideIn(&quot;'+escAttr(slug)+'&quot;)" style="float:right;background:none;border:1px solid var(--border);color:var(--text-dim);border-radius:6px;padding:2px 10px;cursor:pointer;font-size:11px">Hide</button>'+html;
   }
   window.idpbHideIn=function(slug){
     var el=document.getElementById('idpb-out-'+slug);
