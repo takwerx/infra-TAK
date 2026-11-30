@@ -668,7 +668,8 @@ def test_allowlist_adds_only_the_new_slug_and_takes_the_wrong_binding_off(monkey
 
 
 def test_allowlist_is_not_a_wildcard():
-    m = APP.index("user_visible_slugs = ['tak-portal', 'stream', 'mediamtx', 'ldap', _sso.SLUG]")
+    m = APP.index("user_visible_slugs = ['tak-portal', 'stream', 'mediamtx', 'ldap', 'tak-server-sso']")
+    assert sso.SLUG == 'tak-server-sso' and "app_slug == 'tak-server-sso'" in APP
     assert m > 0
     assert "'*'" not in APP[m:m + 400] and 'all apps' not in APP[m:m + 200].lower()
 
@@ -865,3 +866,15 @@ def test_the_sign_in_link_check_waits_for_a_slow_tak_start_and_stops_on_a_real_r
     assert check(lambda m: None, AK_HOST, wait_s=30, run=lambda: '000 ', sleep=sleeps.append) is False and len(sleeps) == 3
     # a redirect that does not go to Authentik is not a pass
     assert check(lambda m: None, AK_HOST, run=lambda: '302 https://elsewhere.example.org/', sleep=sleeps.append) is False
+
+
+def test_no_exception_text_reaches_an_answer_and_the_tls_check_has_a_floor():
+    """CodeQL (PR 859): exception text put in a JSON answer or the job log the page shows is a stack-trace exposure.
+    The converge code describes an exception with fixed words (_tak_sso_why) and keeps the detail in the journal."""
+    sect = _slice(SECTION_START, SECTION_END)
+    why = sect[sect.index('def _tak_sso_why('):sect.index('def _tak_sso_setting(')]
+    rest = sect.replace(why, '')
+    for line in rest.splitlines():
+        assert 'str(e)' not in line and 'str(_e)' not in line and '.read()' not in line.replace('.read().decode()', ''), line
+    assert 'ssl.TLSVersion.TLSv1_2' in rest
+    assert "str(_sso_e)" not in APP and "str(_sso_res" not in APP

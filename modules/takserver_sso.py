@@ -361,12 +361,6 @@ def self_service_off(settings_obj):
     return patch
 
 
-def wrong_binding(binding, policy_name):
-    """True for a binding of the `Allow authentik Admins` policy: it must not sit on the TAK sign-in app."""
-    pol = (binding or {}).get('policy_obj') or {}
-    return pol.get('name') == policy_name
-
-
 def key_fingerprint(cert_pem):
     import hashlib
     return hashlib.sha256((cert_pem or '').strip().encode()).hexdigest()
