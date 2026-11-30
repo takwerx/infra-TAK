@@ -841,3 +841,27 @@ def test_uninstall_waits_for_a_busy_lock_but_a_click_does_not():
     src = _slice('def _tak_sso_turn_off(', 'def _tak_sso_authentik_removed(')
     assert 'acquire(timeout=lock_wait)' in src and 'acquire(blocking=False)' in src
     assert "lock_wait=300" in _slice('def _tak_sso_authentik_removed(', 'def _tak_sso_boot_converge(')
+
+
+def test_the_sign_in_link_check_waits_for_a_slow_tak_start_and_stops_on_a_real_refusal():
+    box = Box()
+    ns = box.namespace()
+    chk = ns['_tak_sso_check_link_real'] if '_tak_sso_check_link_real' in ns else None
+    src = _slice('def _tak_sso_check_link(', 'def _tak_sso_scrub_copies(')
+    ns2 = _ns()
+    exec(src, ns2)
+    check = ns2['_tak_sso_check_link']
+    logs, sleeps = [], []
+    # Docker TAK: no answer for a while (ports open, Java not up), then the redirect
+    answers = iter(['000 '] * 6 + ['302 https://' + AK_HOST + '/application/o/authorize/'])
+    assert check(logs.append, AK_HOST, run=lambda: next(answers), sleep=sleeps.append) is True
+    assert len(sleeps) == 6 and 'after 60 s' in logs[-1]
+    # TAK refusing the address: 500 three times in a row ends the wait at once
+    logs.clear(); sleeps.clear()
+    assert check(logs.append, AK_HOST, run=lambda: '500 ', sleep=sleeps.append) is False
+    assert len(sleeps) == 2 and 'HTTP 500' in logs[-1]
+    # never up: gives up after wait_s
+    sleeps.clear()
+    assert check(lambda m: None, AK_HOST, wait_s=30, run=lambda: '000 ', sleep=sleeps.append) is False and len(sleeps) == 3
+    # a redirect that does not go to Authentik is not a pass
+    assert check(lambda m: None, AK_HOST, run=lambda: '302 https://elsewhere.example.org/', sleep=sleeps.append) is False

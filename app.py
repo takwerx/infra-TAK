@@ -93921,18 +93921,33 @@ def _tak_sso_ensure_authentik(settings, features, plog):
             'fingerprint': _sso.key_fingerprint(cert), 'provider_pk': pk, 'keypair_pk': kp['pk']}
 
 
-def _tak_sso_check_link(plog, ak_host):
-    """After the restart: does TAK's own sign-in link send the browser to Authentik? (302, not 500.)"""
-    try:
-        r = subprocess.run(['curl', '-sk', '-o', '/dev/null', '-w', '%{http_code} %{redirect_url}', '--max-time', '20',
-                            f'https://127.0.0.1:8446/login/auth?server={_sso.OAUTH_NAME}'],
-                           capture_output=True, text=True, timeout=40)
-        code, _, loc = (r.stdout or '').partition(' ')
-    except Exception as e:
-        plog(f'  ⚠ could not test the sign-in link: {str(e)[:100]}')
-        return False
+def _tak_sso_check_link(plog, ak_host, wait_s=300, sleep=None, run=None):
+    """After the restart: does TAK's own sign-in link send the browser to Authentik? (302, not 500.)
+
+    It asks again for up to `wait_s`: a Docker TAK Server reports its ports open (the published-port proxy
+    answers) about two minutes before the Java process does, so the first answers are "no answer" (000) or
+    a 5xx. A 500 that stays for three asks in a row is TAK refusing the address, and ends the wait."""
+    sleep = sleep or time.sleep
+    run = run or (lambda: subprocess.run(['curl', '-sk', '-o', '/dev/null', '-w', '%{http_code} %{redirect_url}', '--max-time', '20',
+                                          f'https://127.0.0.1:8446/login/auth?server={_sso.OAUTH_NAME}'],
+                                         capture_output=True, text=True, timeout=40).stdout)
+    waited, code, loc, fives = 0, '', '', 0
+    while True:
+        try:
+            code, _, loc = (run() or '').partition(' ')
+        except Exception as e:
+            plog(f'  ⚠ could not test the sign-in link: {str(e)[:100]}')
+            return False
+        if code.startswith('30'):
+            break
+        fives = fives + 1 if code == '500' else 0
+        if fives >= 3 or waited >= wait_s:
+            break
+        sleep(10)
+        waited += 10
     ok = code.startswith('30') and ak_host in loc
     plog(f"  {'✓' if ok else '✗'} TAK Server's sign-in link answers HTTP {code}"
+         + (f' (after {waited} s)' if ok and waited else '')
          + ('' if ok else ' (expected a redirect to Authentik). TAK Server may not trust the Authentik certificate.'))
     return ok
 
