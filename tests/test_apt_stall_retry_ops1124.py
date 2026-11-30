@@ -76,6 +76,10 @@ NAMES = (
     '_APT_PROBE_FILE_RE', '_apt_current_host', '_apt_rewrite_hosts', '_apt_probe_file',
     '_apt_probe_kbs', '_apt_mirror_ok', '_apt_pick_mirror', '_apt_switch_ubuntu_hosts',
     '_apt_restore_sources', '_apt_stalled', '_APT_TRANSIENT_RE', '_apt_failure_is_transient', '_apt_broker_env', '_apt_chain_run', '_apt_retry_stalled', '_pkg_install',
+    # ops #1545: the check before an install and the read of the restore update
+    '_APT_LISTS_DIR', '_APT_INDEX_RE', '_APT_ENSURE_STATE', '_APT_ENSURE_RECHECK_S',
+    '_apt_active_ubuntu_host', '_apt_lists_missing', '_apt_update_tries',
+    '_apt_refresh_after_restore', '_apt_ensure_lists',
 )
 
 
@@ -96,6 +100,7 @@ class Box:
         self.envs = []                       # the env of each apt call
         ns = {
             're': re, 'os': __import__('os'), 'shutil': shutil, 'tempfile': tempfile,
+            'time': __import__('time'),
             '_pkg_mgr': lambda: 'apt', '_sudo_wrap': lambda c: list(c),
             '_apt_codename': lambda: 'jammy', '_host_arch': lambda: arch,
             '_apt_is_ubuntu': lambda: ubuntu,
@@ -108,6 +113,13 @@ class Box:
         }
         for n in NAMES:
             exec(_segment(n), ns)
+        # ops #1545: a healthy box holds package lists for the host its sources name, so the check
+        # before an install adds no step here (the real /var/lib/apt/lists is never read)
+        lists = self.dir / 'lists'
+        lists.mkdir()
+        for m in ns['_APT_UBUNTU_HOST_RE'].finditer(self.src.read_text()):
+            (lists / (m.group(2) + '_ubuntu_dists_jammy_main_binary-amd64_Packages')).write_text('x')
+        ns['_APT_LISTS_DIR'] = str(lists)
         self.ns = ns
 
     def _chain(self, cmds, mode='and', timeout=120, **kw):

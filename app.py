@@ -4571,6 +4571,8 @@ def _pkg_install(pkgs, repo=None, log_fn=None, timeout=1800):
                 except subprocess.TimeoutExpired:
                     return subprocess.CompletedProcess(
                         cmd, 124, '', f"timed out after {timeout} seconds (slow package mirror or a stuck package manager)")
+            # ops #1545: a box with no package list for its own host says "Unable to locate package"
+            _apt_ensure_lists(log_fn)
             r = _apt_retry_stalled(_apt_once, log_fn)
     except Exception as e:
         if log_fn:
@@ -39938,6 +39940,7 @@ def _apt_run_waiting(argv, timeout=300, max_wait=300, log_fn=None, **kw):
     # ops #1124: only an INSTALL that timed out is run again (on another host on Ubuntu);
     # `apt-get update` keeps its own handling.
     if 'install' in argv:
+        _apt_ensure_lists(log_fn)   # ops #1545
         return _apt_retry_stalled(_once, log_fn)
     return _once()
 
@@ -112318,6 +112321,109 @@ def _apt_chain_run(cmds, timeout, **kw):
             cmds, 124, '', f"timed out after {timeout} seconds (slow package mirror or a stuck package manager)")
 
 
+# ops #1545: fresh-install run fi-20261130-120630 (Ubuntu 22.04, 10.4.11 dev). The MediaMTX apt step
+# stalled, the second try ran on another host, and the console put the sources back and ran
+# `apt-get update` with nobody reading the result. That update went to the host that had stalled.
+# apt drops the list files of a host that is no longer in the sources, so when the update failed
+# the box had NO package list for its own Ubuntu host (the PGDG, Docker and Caddy lists stay, they
+# did not change). Every later install then said "Unable to locate package" (postfix 20 minutes
+# later, fail2ban 13 seconds after that). Now the update after the restore is checked and tried
+# twice, and an install first refreshes the lists when the box's own Ubuntu host has none.
+_APT_LISTS_DIR = '/var/lib/apt/lists'
+_APT_INDEX_RE = re.compile(r'_Packages(?:\.[A-Za-z0-9]+)?$')
+_APT_ENSURE_STATE = {'skip_until': 0.0}
+_APT_ENSURE_RECHECK_S = 600
+
+
+def _apt_active_ubuntu_host():
+    """The first Ubuntu host in a source line that is switched on ('' when none). Commented lines
+    (Ubuntu's default sources.list carries `# deb-src http://archive.ubuntu.com/...`) do not count."""
+    for p in _apt_ubuntu_source_files():
+        try:
+            with open(p, 'r', errors='replace') as f:
+                lines = f.read().splitlines()
+        except Exception:
+            continue
+        for line in lines:
+            if line.lstrip().startswith('#'):
+                continue
+            m = _APT_UBUNTU_HOST_RE.search(line)
+            if m:
+                return m.group(2)
+    return ''
+
+
+def _apt_lists_missing(lists_dir=None):
+    """True when apt holds no package index for this box's own package host, so an install of an
+    archive package would say "Unable to locate package". Looks at apt's list files (readable by
+    every user, nothing is written). On Ubuntu the box's own host is the one its sources name; a
+    third-party repo's list (PGDG, Docker, Caddy) does not count for it. Elsewhere, or when the
+    host cannot be read, any package index counts. False when the folder cannot be read."""
+    try:
+        names = os.listdir(lists_dir or _APT_LISTS_DIR)
+    except OSError:
+        return False
+    indexes = [n for n in names if _APT_INDEX_RE.search(n)]
+    if not indexes:
+        return True
+    if _apt_is_ubuntu():
+        host = _apt_active_ubuntu_host()
+        if host and not any(n.startswith(host + '_') for n in indexes):
+            return True
+    return False
+
+
+def _apt_update_tries(tries=2, timeout=180):
+    """`apt-get update` up to `tries` times; True as soon as one run exits 0. Never raises."""
+    for _ in range(tries):
+        try:
+            if _apt_chain_run([['apt-get', 'update', '-qq']], timeout).returncode == 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _apt_refresh_after_restore(log_fn=None):
+    """The `apt-get update` that follows putting the operator's sources back (ops #1545). Its result
+    is read: one more try on a failure, and when the box is left with no package list for its own
+    host the log says so in plain words. Never raises."""
+    log = log_fn or (lambda m: None)
+    try:
+        if _apt_update_tries(2, 180):
+            return True
+        if _apt_lists_missing():
+            log("  ⚠ The package lists are empty: apt-get update failed twice after the apt sources were "
+                "put back. The next package install refreshes them first.")
+        else:
+            log("  ⚠ apt-get update failed twice after the apt sources were put back. "
+                "The package lists may be out of date.")
+    except Exception:
+        pass
+    return False
+
+
+def _apt_ensure_lists(log_fn=None):
+    """Before an apt install: when apt has no package index for the box's own host, run
+    `apt-get update` once first (ops #1545). A failed update never stops the install, which then
+    reports its own error as before. When the update worked but the check still says missing (a
+    source layout this check does not read), it is not repeated for 10 minutes. Never raises."""
+    try:
+        if time.time() < _APT_ENSURE_STATE['skip_until'] or not _apt_lists_missing():
+            return True
+        if log_fn:
+            log_fn("  The apt package lists are empty. Refreshing them before the install.")
+        if not _apt_update_tries(1, 180):
+            if log_fn:
+                log_fn("  ⚠ apt-get update failed. The install may say it cannot find the package.")
+            return False
+        if _apt_lists_missing():
+            _APT_ENSURE_STATE['skip_until'] = time.time() + _APT_ENSURE_RECHECK_S
+        return True
+    except Exception:
+        return False
+
+
 def _apt_retry_stalled(run_once, log_fn=None):
     """Run one apt step; if it TIMES OUT, run it once more (ops #1124). `run_once()` returns a
     CompletedProcess (returncode 124 for a timeout). Any other failure is returned as it is: it
@@ -112349,10 +112455,8 @@ def _apt_retry_stalled(run_once, log_fn=None):
     finally:
         if saved:
             _apt_restore_sources(saved, log_fn)
-            try:
-                _apt_chain_run([['apt-get', 'update', '-qq']], 180)
-            except Exception:
-                pass
+            # ops #1545: read the result of this update (it used to be thrown away)
+            _apt_refresh_after_restore(log_fn)
     if r2.returncode != 0:
         note = ('[infra-TAK] The first try stalled or timed out. The second try ran on '
                 f"{host or 'the box own host'} and failed too. ")
