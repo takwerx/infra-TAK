@@ -875,6 +875,6 @@ def test_no_exception_text_reaches_an_answer_and_the_tls_check_has_a_floor():
     why = sect[sect.index('def _tak_sso_why('):sect.index('def _tak_sso_setting(')]
     rest = sect.replace(why, '')
     for line in rest.splitlines():
-        assert 'str(e)' not in line and 'str(_e)' not in line and '.read()' not in line.replace('.read().decode()', ''), line
+        assert 'str(e)' not in line and 'str(_e)' not in line and 'e.read(' not in line, line
     assert 'ssl.TLSVersion.TLSv1_2' in rest
     assert "str(_sso_e)" not in APP and "str(_sso_res" not in APP
