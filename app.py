@@ -93839,7 +93839,8 @@ def _tak_sso_page_state(settings=None, fresh=False):
             authentik_installed=bool(mods.get('authentik', {}).get('installed')),
             ldap_connected=bool(cc and _coreconfig_has_ldap()), two_server=two, has_domain=has_domain,
             cert_ok=cert_ok, features=features, cc_text=cc, enabled=bool(st.get('enabled')),
-            admin_group_present=_tak_sso_admin_group_present(settings))
+            admin_group_present=_tak_sso_admin_group_present(settings),
+            standard_port=(_caddy_https_port(settings) == 443))
         if not cc and not st.get('enabled'):
             out = {'state': 'unavailable', 'reason': 'unreadable', 'reason_text': _sso.REASONS['unreadable'], 'admin_note': ''}
         out['tak_host'], out['authentik_host'] = tak_host, ak_host
@@ -93984,6 +93985,9 @@ def _tak_sso_converge(plog, trigger='boot', turn_on=False):
         if not (features.get('discovery') and _sso.is_public_host(tak_host) and _sso.is_public_host(ak_host)):
             plog('  ✗ single sign-on: this TAK Server or these host names do not allow it; nothing written')
             return {'ok': False, 'changed': False, 'message': 'not allowed here'}
+        if _caddy_https_port(settings) != 443:
+            plog('  ✗ single sign-on: Caddy is not on port 443 here; nothing written')
+            return {'ok': False, 'changed': False, 'message': _sso.REASONS['odd-port']}
         if not _tak_sso_cert_ok(ak_host, settings):
             plog(f'  ✗ single sign-on: {ak_host} has no certificate TAK Server trusts; nothing written')
             return {'ok': False, 'changed': False, 'message': _sso.REASONS['no-cert']}

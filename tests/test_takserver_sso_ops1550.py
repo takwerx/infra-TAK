@@ -242,7 +242,8 @@ def test_page_state_reasons():
     for kw, reason in (({'tak_installed': False}, 'no-takserver'), ({'authentik_installed': False}, 'no-authentik'),
                        ({'ldap_connected': False}, 'no-ldap'), ({'has_domain': False}, 'no-domain'),
                        ({'cert_ok': False}, 'no-cert'), ({'features': {'discovery': False, 'admin_group': False}}, 'no-schema'),
-                       ({'two_server': True}, 'two-server'), ({'admin_group_present': False}, 'no-admin-group')):
+                       ({'two_server': True}, 'two-server'), ({'admin_group_present': False}, 'no-admin-group'),
+                       ({'standard_port': False}, 'odd-port')):
         r = _page(**kw)
         assert r['state'] == 'unavailable' and r['reason'] == reason and r['reason_text'], kw
 

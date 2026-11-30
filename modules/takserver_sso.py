@@ -68,6 +68,7 @@ REASONS = {
     'operator-oauth': ('TAK Server already has an OAuth sign-in block that infra-TAK did not write. '
                        'infra-TAK leaves it alone and writes nothing.'),
     'two-server': 'TAK Server runs on another host here. Single sign-on is not offered for that layout yet.',
+    'odd-port': 'Caddy on this box does not use the standard HTTPS port (443). Single sign-on is not offered for that setup yet.',
     'unreadable': 'infra-TAK could not read the TAK Server configuration file.',
 }
 
@@ -349,7 +350,7 @@ def key_fingerprint(cert_pem):
 # --------------------------------------------------------------------------------------------------
 
 def page_state(tak_installed, authentik_installed, ldap_connected, two_server, has_domain, cert_ok, features,
-               cc_text, enabled, admin_group_present=True):
+               cc_text, enabled, admin_group_present=True, standard_port=True):
     """{'state', 'reason', 'reason_text', 'admin_note'} for the TAK Server page and the status route.
 
     state: 'unavailable' (no button; reason says why), 'off' (button: turn on), 'on' (button: turn off),
@@ -377,6 +378,8 @@ def page_state(tak_installed, authentik_installed, ldap_connected, two_server, h
         return out('unavailable', 'no-ldap')
     if not has_domain:
         return out('unavailable', 'no-domain')
+    if not standard_port:
+        return out('unavailable', 'odd-port')
     if not features.get('discovery'):
         return out('unavailable', 'no-schema')
     if not cert_ok:
