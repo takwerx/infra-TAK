@@ -622,7 +622,9 @@ def test_installed_renewal_script_stops_putting_the_password_in_argv(tmp_path, o
     assert 'TAK keystore refreshed' in r_new.stdout
     strip = lambda rec: [re.sub(r'ARGV:.*', '', ln) for ln in rec.splitlines() if ' ARGV:' in ln]
     if not old_broken:
-        assert strip(rec_new) == strip(rec_old)                         # the same commands, in order
+        # The same commands, the same number of times. Not the order: the two sides of a
+        # pipe (keytool | openssl) start at once and write their record lines in either order.
+        assert sorted(strip(rec_new)) == sorted(strip(rec_old))
 
 
 def test_renewal_script_of_an_unknown_shape_is_left_alone():
