@@ -17,8 +17,10 @@
 """A new certificate password is checked the same way in every route that saves one (ops #1528).
 
 POST /api/takserver/cert-password already refused a password outside the safe list. TAK Server
-deploy, Rotate Intermediate CA and Rotate Root CA now do the same, with the same message, before
-anything is saved. A saved password is never re-checked: a blank new password keeps it.
+deploy now does the same, with the same message, before anything is saved. Rotate Intermediate CA
+and Rotate Root CA cannot change the certificate password (on a box with its own password the
+typed one made the rotation fail; on a default box it did nothing), so they refuse a typed one
+and keep the one in use. A saved password is never re-checked.
 
 These tests run the real routes (taken from app.py) in a Flask test client.
 """
@@ -73,7 +75,8 @@ def _assign(name):
 def _helpers(ns):
     """The password helpers as app.py has them (a fix adds _cert_password_error and its text)."""
     ns.setdefault('re', re)
-    for name in ('_CERT_PASS_SAFE_RE', '_CERT_PASS_RULE_MSG', '_CERT_PASS_MIN_LEN', '_CERT_PASS_SHORT_MSG'):
+    for name in ('_CERT_PASS_SAFE_RE', '_CERT_PASS_RULE_MSG', '_CERT_PASS_MIN_LEN', '_CERT_PASS_SHORT_MSG',
+                 '_ROTATE_CERT_PASSWORD_MSG'):
         src = _assign(name)
         if src:
             exec(compile(src, 'app.py', 'exec'), ns)
@@ -206,31 +209,20 @@ ROTATE = [('takserver_rotate_intca', {'new_ca_name': 'INT-CA-NEW'}),
           ('takserver_rotate_rootca', {'new_root_name': 'ROOT-NEW', 'new_int_name': 'INT-NEW'})]
 
 
-@pytest.mark.parametrize('pw', BAD + SHORT)
+@pytest.mark.parametrize('pw', BAD + SHORT + GOOD)
 @pytest.mark.parametrize('view,body', ROTATE)
-def test_rotate_refuses_a_bad_password_and_saves_nothing(view, body, pw):
+def test_rotate_refuses_any_typed_password_and_saves_nothing(view, body, pw):
     saved = Saved({'tak_cert_password': 'Keep_me-1'})
     client, ns = _rotate_client(view, saved)
     r = client.post('/rotate', json=dict(body, new_cert_password=pw))
     assert r.status_code == 400, f'{view} {pw!r}: HTTP {r.status_code} {r.get_data(as_text=True)[:200]}'
-    assert 'password' in r.get_json()['error'].lower()
+    assert 'cannot change the certificate password' in r.get_json()['error']
     assert saved.saves == [], 'a refused password must not be saved'
     assert saved.settings['tak_cert_password'] == 'Keep_me-1'
 
 
-@pytest.mark.parametrize('pw', GOOD)
 @pytest.mark.parametrize('view,body', ROTATE)
-def test_rotate_does_not_refuse_a_good_password(view, body, pw):
-    """No Root CA on this scratch machine, so the route stops at that check: not at the password."""
-    saved = Saved()
-    client, ns = _rotate_client(view, saved)
-    r = client.post('/rotate', json=dict(body, new_cert_password=pw))
-    assert 'password' not in (r.get_json().get('error') or '').lower().replace('console password', ''), \
-        f'{view} {pw!r}: {r.get_data(as_text=True)[:200]}'
-
-
-@pytest.mark.parametrize('view,body', ROTATE)
-def test_rotate_with_a_blank_new_password_never_checks_the_saved_one(view, body):
+def test_rotate_with_no_new_password_is_not_refused_whatever_is_saved(view, body):
     """A box that saved 'Ab$x' before this fix must still be able to rotate (blank = keep current)."""
     saved = Saved({'tak_cert_password': 'Ab$x'})
     client, ns = _rotate_client(view, saved)
@@ -324,19 +316,27 @@ def test_the_deploy_writers_single_quote_the_password_too():
 
 # ── the form tells the operator what is allowed ──────────────────────────────────────────────────
 
-def test_the_three_password_fields_show_the_allowed_characters():
+def test_the_deploy_field_shows_the_allowed_characters_and_rotate_has_no_password_field():
     hint = '! @ # % ^ + = _ . , : -'
     assert hint in JS, 'deploy form (static/takserver.js) needs the hint next to Keystore / truststore password'
-    rotate = [l for l in HTML.splitlines() if 'rotate-ca-new-password' in l or 'rotate-root-new-password' in l]
-    assert len(rotate) == 2
-    assert all(hint in l for l in rotate), 'both rotate fields need the hint'
+    assert 'new_cert_password' not in JS, 'the Rotate cards must not send a new password'
+    assert 'rotate-ca-new-password' not in HTML and 'rotate-root-new-password' not in HTML
 
 
-# ── Rotate saves what the certificates really open with (never a typed value they do not use) ───
+# ── a whole rotation (the ops #942 harness): the typed password is refused, a plain rotation still runs ──
 
-def _post_rotate(box, name, new_pw):
+@pytest.fixture
+def rot_box(tmp_path):
+    import test_rotate_intca_existing_name_ops942 as ops942
+    return ops942.Box(tmp_path)
+
+
+def _post_rotate(box, name, new_pw=None):
     import time
-    r = box.client.post('/rotate', json={'new_ca_name': name, 'password': 'console-pw', 'new_cert_password': new_pw})
+    body = {'new_ca_name': name, 'password': 'console-pw'}
+    if new_pw is not None:
+        body['new_cert_password'] = new_pw
+    r = box.client.post('/rotate', json=body)
     if r.status_code == 200:
         deadline = time.time() + 60
         while time.time() < deadline:
@@ -347,41 +347,23 @@ def _post_rotate(box, name, new_pw):
     return r
 
 
-@pytest.fixture
-def rot_box(tmp_path):
-    import test_rotate_intca_existing_name_ops942 as ops942
-    return ops942.Box(tmp_path)
-
-
-def test_a_typed_password_the_certificates_do_not_use_is_not_saved(rot_box):
-    """A box on the default password: the typed one opens nothing. Settings must end holding the
-    password the certificates open with, and the rotation log must say the typed one was not applied."""
-    saved = Saved({'tak_cert_password': 'Typed_before-1'})        # an earlier unchecked save
-    rot_box.ns['load_settings'], rot_box.ns['save_settings'] = saved.load, saved.save
-    rot_box.ns['_get_tak_cert_password'] = lambda s: 'atakatak'   # what admin.p12 opens with
-    r = _post_rotate(rot_box, 'INT-CA-B3', 'Good_pw-1')
-    assert r.status_code == 200, r.get_data(as_text=True)[:200]
-    assert saved.settings['tak_cert_password'] == 'atakatak'
-    assert all(sv['tak_cert_password'] != 'Good_pw-1' for sv in saved.saves), 'the typed value was saved'
-    log = '\n'.join(rot_box.ns['rotate_intca_log'])
-    assert 'new certificate password was not applied' in log
-
-
-def test_a_typed_password_a_custom_box_takes_is_saved_and_not_flagged(rot_box):
-    """The certificates open with neither the typed nor the default password (a custom-password box):
-    _get_tak_cert_password offers the typed one, and Rotate uses and saves it as before."""
+def test_a_typed_password_changes_nothing_on_a_box_with_its_own_password(rot_box):
     saved = Saved({'tak_cert_password': 'Old_custom-1'})
     rot_box.ns['load_settings'], rot_box.ns['save_settings'] = saved.load, saved.save
     rot_box.ns['_get_tak_cert_password'] = lambda s: s.get('tak_cert_password') or 'atakatak'
+    before = {p.name: p.read_bytes() for p in rot_box.files.iterdir()}
     r = _post_rotate(rot_box, 'INT-CA-B3', 'Good_pw-1')
-    assert r.status_code == 200, r.get_data(as_text=True)[:200]
-    assert saved.settings['tak_cert_password'] == 'Good_pw-1'
-    assert 'not applied' not in '\n'.join(rot_box.ns['rotate_intca_log'])
+    assert r.status_code == 400 and 'cannot change the certificate password' in r.get_json()['error']
+    assert saved.saves == [] and saved.settings['tak_cert_password'] == 'Old_custom-1'
+    assert {p.name: p.read_bytes() for p in rot_box.files.iterdir()} == before
+    assert rot_box.steps_after_ca == [] and rot_box.ns['rotate_intca_status']['running'] is False
 
 
-def test_a_rotation_without_a_new_password_saves_nothing_on_a_default_box(rot_box):
-    saved = Saved()
+def test_a_rotation_with_no_new_password_still_runs_and_saves_nothing(rot_box):
+    saved = Saved({'tak_cert_password': 'Old_custom-1'})
     rot_box.ns['load_settings'], rot_box.ns['save_settings'] = saved.load, saved.save
-    rot_box.ns['_get_tak_cert_password'] = lambda s: 'atakatak'
-    r = _post_rotate(rot_box, 'INT-CA-B3', '')
-    assert r.status_code == 200 and saved.saves == []
+    rot_box.ns['_get_tak_cert_password'] = lambda s: s.get('tak_cert_password') or 'atakatak'
+    r = _post_rotate(rot_box, 'INT-CA-B3')
+    assert r.status_code == 200, r.get_data(as_text=True)[:200]
+    assert rot_box.working_ca() == 'INT-CA-B3'
+    assert saved.saves == [] and saved.settings['tak_cert_password'] == 'Old_custom-1'

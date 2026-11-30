@@ -42692,6 +42692,12 @@ def _cert_password_error(pw):
     return None
 
 
+# ops #1528: Rotate CA cannot change the certificate password. On a box with its own password the typed
+# one made the rotation fail and left ca.pem on the Root CA; on a box on the default password it did nothing.
+_ROTATE_CERT_PASSWORD_MSG = ('Rotating a CA cannot change the certificate password, so a new one is not accepted '
+                             'here. Leave it out. Nothing was changed.')
+
+
 def _sh_single_quote(val):
     """ops #1528: val as one single-quoted shell word."""
     return "'" + str(val).replace("'", "'\"'\"'") + "'"
@@ -101321,11 +101327,9 @@ def takserver_rotate_intca():
         _validate_ca_name(new_ca_name, 'New CA name')
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
-    # ops #1528: a new password with a character TAK cannot take is refused before anything changes.
-    # A blank new password keeps the saved one, whatever it holds (no lock-out for an older box).
-    _pw_err = _cert_password_error(data.get('new_cert_password'))
-    if _pw_err:
-        return jsonify({'error': _pw_err}), 400
+    # ops #1528: no new password here (see _ROTATE_CERT_PASSWORD_MSG). Blank keeps the one in use.
+    if (data.get('new_cert_password') or '').strip():
+        return jsonify({'error': _ROTATE_CERT_PASSWORD_MSG}), 400
 
     cert_dir = '/opt/tak/certs/files'
     if not os.path.exists(os.path.join(cert_dir, 'root-ca.pem')):
@@ -101354,17 +101358,7 @@ def takserver_rotate_intca():
                                  f'folder, choose another name (for example the next number after '
                                  f'your earlier CAs).'}), 400
 
-    # Optional new cert password. ops #1528: _get_tak_cert_password answers with the password the
-    # current certificates really open with, and offers the typed one only when neither the typed nor
-    # the default password opens them. Save what it answers, never the typed value on its own: a typed
-    # password the certificates do not use used to be saved and then shown as the certificate password.
-    new_cert_password = (data.get('new_cert_password') or '').strip()
-    settings = load_settings()
-    cert_pass = _get_tak_cert_password(dict(settings, tak_cert_password=new_cert_password) if new_cert_password else settings)
-    if cert_pass != (settings.get('tak_cert_password') or 'atakatak'):
-        settings['tak_cert_password'] = cert_pass
-        save_settings(settings)
-    _pw_not_applied = bool(new_cert_password) and cert_pass != new_cert_password
+    cert_pass = _get_tak_cert_password(load_settings())
 
     # Root CA days left — cap new intermediate validity to this
     root_days_left = None
@@ -101419,9 +101413,6 @@ def takserver_rotate_intca():
             log(f"━━━ Rotating Intermediate CA ━━━")
             log(f"  Old CA: {old_ca_name}")
             log(f"  New CA: {new_ca_name}")
-            if _pw_not_applied:
-                log("  ⚠ The new certificate password was not applied: the certificates in use still open "
-                    "with the current password, and this rotation keeps it.")
             log("")
 
             # ops #941: files an old restore re-owned to uid 1000 stop makeCert.sh's chmod in
@@ -101949,12 +101940,10 @@ def takserver_rotate_rootca():
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
 
-    # ops #1528: refuse a new password TAK cannot take before it is saved (blank keeps the saved one).
-    _pw_err = _cert_password_error(data.get('new_cert_password'))
-    if _pw_err:
-        return jsonify({'error': _pw_err}), 400
-
-    new_cert_password = (data.get('new_cert_password') or '').strip()
+    # ops #1528: no new password here (see _ROTATE_CERT_PASSWORD_MSG). Blank keeps the one in use.
+    if (data.get('new_cert_password') or '').strip():
+        return jsonify({'error': _ROTATE_CERT_PASSWORD_MSG}), 400
+    cert_pass = _get_tak_cert_password(load_settings())
 
     cert_dir = '/opt/tak/certs/files'
     if not os.path.exists(os.path.join(cert_dir, 'root-ca.pem')):
@@ -101986,15 +101975,6 @@ def takserver_rotate_rootca():
     if not old_root_name:
         return jsonify({'error': 'Could not detect current Root CA name'}), 500
 
-    # Optional new cert password; same rule as Rotate Intermediate CA (ops #1528): save what the
-    # current certificates really open with, not a typed value they do not use.
-    settings = load_settings()
-    cert_pass = _get_tak_cert_password(dict(settings, tak_cert_password=new_cert_password) if new_cert_password else settings)
-    if cert_pass != (settings.get('tak_cert_password') or 'atakatak'):
-        settings['tak_cert_password'] = cert_pass
-        save_settings(settings)
-    _pw_not_applied = bool(new_cert_password) and cert_pass != new_cert_password
-
     rotate_rootca_log.clear()
     rotate_rootca_status.update({'running': True, 'complete': False, 'error': False})
 
@@ -102021,9 +102001,6 @@ def takserver_rotate_rootca():
             # Read before Step 1 clears the cert dir: a root-signed box stays root-signed (by the new root).
             server_signer = _tak_server_cert_signer_or_default(cert_dir)
             log("━━━ Rotating Root CA ━━━")
-            if _pw_not_applied:
-                log("  ⚠ The new certificate password was not applied: the certificates in use still open "
-                    "with the current password, and this rotation keeps it.")
             log(f"  Old Root CA: {old_root_name}")
             log(f"  Old Intermediate CA: {old_int_name}")
             log(f"  New Root CA: {new_root_name}")
