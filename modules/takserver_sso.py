@@ -81,25 +81,38 @@ class SsoConfigError(Exception):
 # TAK Server version gate
 # --------------------------------------------------------------------------------------------------
 
+_NEEDED_OAUTH_ATTRS = ('usernameClaim', 'groupprefix', 'groupNameExtractorRegex', 'useTakServerLoginPage')
+
+
 def schema_features(xsd_text):
     """What this TAK Server's CoreConfig.xsd allows: {'discovery': bool, 'admin_group': bool}.
 
     Reads the top-level `oauth` element of the schema only (the `ldap` element also has an `adminGroup`
-    attribute, which says nothing about `<oauth>`). Anything unreadable gives both False: write nothing."""
+    attribute, which says nothing about `<oauth>`). 'discovery' is True only when the element has
+    `openIdDiscoveryConfiguration` AND every attribute we write on `<oauth>` (a schema without one of them
+    would stop TAK Server at start). Anything unreadable gives both False: write nothing."""
     out = {'discovery': False, 'admin_group': False}
     try:
         root = ET.fromstring(xsd_text)
     except (ET.ParseError, TypeError, ValueError):
         return out
+    local = lambda el: el.tag.rsplit('}', 1)[-1]
+    types = {el.get('name'): el for el in root if local(el) == 'complexType'}
     for el in root:
-        if el.tag.rsplit('}', 1)[-1] != 'element' or el.get('name') != 'oauth':
+        if local(el) != 'element' or el.get('name') != 'oauth':
             continue
-        for sub in el.iter():
-            tag = sub.tag.rsplit('}', 1)[-1]
-            if tag == 'element' and sub.get('name') == 'openIdDiscoveryConfiguration':
-                out['discovery'] = True
-            if tag == 'attribute' and sub.get('name') == 'adminGroup':
-                out['admin_group'] = True
+        scope = [el]
+        if el.get('type') and el.get('type').rsplit(':', 1)[-1] in types:
+            scope.append(types[el.get('type').rsplit(':', 1)[-1]])
+        has_disc, attrs = False, set()
+        for top in scope:
+            for sub in top.iter():
+                if local(sub) == 'element' and sub.get('name') == 'openIdDiscoveryConfiguration':
+                    has_disc = True
+                if local(sub) == 'attribute' and sub.get('name'):
+                    attrs.add(sub.get('name'))
+        out['discovery'] = has_disc and all(a in attrs for a in _NEEDED_OAUTH_ATTRS)
+        out['admin_group'] = 'adminGroup' in attrs
         break
     return out
 
@@ -165,8 +178,9 @@ def build_block(features, tak_host, authentik_host, client_id, client_secret):
 # --------------------------------------------------------------------------------------------------
 
 _COMMENT_RE = re.compile(r'<!--.*?-->', re.S)
-# <oauth ...>...</oauth> or <oauth .../>, with or without a namespace prefix (TAK 5.7 can write ns0:)
-_OAUTH_RE = re.compile(r'[ \t]*<(?P<p>[A-Za-z][\w-]*:)?oauth(?=[\s/>])[^>]*?(?:/>|>.*?</(?P=p)?oauth\s*>)[ \t]*\n?', re.S)
+# <oauth ...>...</oauth> or <oauth .../>, with or without a namespace prefix (TAK 5.7 can write ns0:).
+# The tag head walks quoted values whole, so a ">" inside an attribute value does not end it early.
+_OAUTH_RE = re.compile(r'<(?P<p>[A-Za-z][\w-]*:)?oauth(?=[\s/>])(?:"[^"]*"|\'[^\']*\'|[^>"\'])*?(?:/>|>.*?</(?P=p)?oauth\s*>)', re.S)
 _AUTH_CLOSE_RE = re.compile(r'</(?:[A-Za-z][\w-]*:)?auth\s*>')
 
 
@@ -175,10 +189,23 @@ def _mask_comments(text):
     return _COMMENT_RE.sub(lambda m: ' ' * len(m.group(0)), text)
 
 
+def _widen(text, s, e):
+    """Take the element's own line with it, but only when the line holds nothing else.
+
+    A comment or other text on the same line stays where it is."""
+    ls = text.rfind('\n', 0, s) + 1
+    if not text[ls:s].strip():
+        le = text.find('\n', e)
+        le = len(text) if le < 0 else le
+        if not text[e:le].strip():
+            return ls, min(le + 1, len(text))
+    return s, e
+
+
 def find_blocks(cc_text):
-    """[(start, end)] of every real `<oauth>` element in the text."""
+    """[(start, end)] of every real `<oauth>` element in the text (widened to its own line when it has one)."""
     masked = _mask_comments(cc_text)
-    return [(m.start(), m.end()) for m in _OAUTH_RE.finditer(masked)]
+    return [_widen(cc_text, m.start(), m.end()) for m in _OAUTH_RE.finditer(masked)]
 
 
 def has_oauth(cc_text):

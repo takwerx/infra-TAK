@@ -77,6 +77,9 @@ XSD_58 = '''<?xml version="1.0"?>
       </xs:complexType></xs:element>
     </xs:sequence>
     <xs:attribute name="groupprefix" type="xs:string"/>
+    <xs:attribute name="groupNameExtractorRegex" type="xs:string"/>
+    <xs:attribute name="usernameClaim" type="xs:string"/>
+    <xs:attribute name="useTakServerLoginPage" type="xs:boolean"/>
     <xs:attribute name="adminGroup" type="xs:string"/>
     </xs:complexType>
   </xs:element>
@@ -85,6 +88,9 @@ XSD_58 = '''<?xml version="1.0"?>
 # 5.7: the same, but <oauth> has no adminGroup (the <ldap> element still does: that must not fool the reader)
 XSD_57 = XSD_58.replace('    <xs:attribute name="adminGroup" type="xs:string"/>\n    </xs:complexType>\n  </xs:element>\n</xs:schema>',
                         '    </xs:complexType>\n  </xs:element>\n</xs:schema>')
+XSD_NO_REGEX_ATTR = XSD_58.replace('    <xs:attribute name="groupNameExtractorRegex" type="xs:string"/>\n', '')
+XSD_NAMED_TYPE = XSD_58.replace('<xs:element name="oauth">\n    <xs:complexType>', '<xs:element name="oauth" type="oauthType"/>\n  <xs:complexType name="oauthType">', 1).replace(
+    '    </xs:complexType>\n  </xs:element>\n</xs:schema>', '    </xs:complexType>\n</xs:schema>')
 XSD_OLD = XSD_57.replace('openIdDiscoveryConfiguration', 'somethingElse')
 
 
@@ -729,3 +735,109 @@ def test_boot_converge_is_silent_when_the_button_is_off():
     ns, calls, sleeps = _boot_ns([], enabled=False)
     ns['_tak_sso_boot_converge']()
     assert calls == [] and sleeps == []
+
+
+# ── review findings (independent read of the diff, Nov 30) ───────────────────────────────────────
+
+def test_schema_gate_needs_every_attribute_we_write_and_follows_a_named_type():
+    assert sso.schema_features(XSD_NO_REGEX_ATTR)['discovery'] is False, 'a schema without groupNameExtractorRegex would stop TAK at start'
+    assert sso.schema_features(XSD_NAMED_TYPE) == {'discovery': True, 'admin_group': True}
+
+
+def test_removing_the_block_keeps_a_comment_on_the_same_line_and_other_text():
+    mine = block()
+    one_line = CC.replace('<File location="UserAuthenticationFile.xml"/>', '<File location="UserAuthenticationFile.xml"/>\n        <!-- keep me -->' + mine.replace('\n            ', '').replace('\n        ', '') + '<!-- and me -->')
+    assert sso.has_oauth(one_line)
+    out = sso.remove_blocks(one_line)
+    assert '<!-- keep me -->' in out and '<!-- and me -->' in out and '<oauth' not in out
+    # a block alone on its line takes its line with it (so insert and remove round-trip)
+    assert sso.remove_blocks(sso.insert_block(CC, mine)) == CC
+
+
+def test_a_greater_than_sign_inside_an_attribute_value_does_not_hide_a_block():
+    tricky = CC.replace('</auth>', '<oauth secret="a>b" x=\'c>d\'/>\n    </auth>')
+    assert sso.has_oauth(tricky)
+    assert sso.insert_block(tricky, block()).count('<oauth') == 1, 'the operator block is replaced, never doubled'
+    open_form = CC.replace('</auth>', '<oauth secret="a>b"><authServer n="1"/></oauth>\n    </auth>')
+    assert len(sso.find_blocks(open_form)) == 1 and sso.remove_blocks(open_form) == CC
+
+
+def test_crlf_files_keep_their_line_endings_around_the_block():
+    crlf = CC.replace('\n', '\r\n')
+    out = sso.insert_block(crlf, block())
+    assert sso.has_oauth(out) and sso.remove_blocks(out).replace('\r\n', '\n') == CC
+
+
+def test_a_failed_restart_is_owed_and_done_at_the_next_converge():
+    box = Box()
+    ns = box.namespace()
+    box.restart_ok = False
+    r = ns['_tak_sso_converge'](plog_to(box), turn_on=True)
+    assert not r['ok'] and box.restarts == 1 and box.settings['tak_sso']['restart_pending'] is True
+    box.restart_ok = True
+    r = ns['_tak_sso_converge'](plog_to(box), trigger='boot')
+    assert r['ok'] and box.restarts == 2 and len(box.writes) == 1, 'restart again, no second write'
+    assert box.settings['tak_sso']['restart_pending'] is False
+    r = ns['_tak_sso_converge'](plog_to(box), trigger='boot')
+    assert not r['changed'] and box.restarts == 2
+
+
+def test_a_file_that_cannot_take_the_block_changes_nothing_and_leaves_no_setting_behind():
+    box = Box(cc='<Configuration><network/><auth default="ldap"/></Configuration>')
+    ns = box.namespace()
+    r = ns['_tak_sso_converge'](plog_to(box), turn_on=True)
+    assert not r['ok'] and box.writes == [] and box.restarts == 0
+    assert not box.settings.get('tak_sso', {}).get('enabled'), 'no drift state: the button is still on offer'
+
+
+def test_the_file_is_read_again_after_the_authentik_calls():
+    box = Box()
+    ns = box.namespace()
+    other_writer = sso.insert_block(CC, block(secret='x')).replace('<network ', '<network note="changed by another writer" ')
+    first = {'n': 0}
+    real_read = ns['_read_coreconfig']
+
+    def read(path=None):
+        first['n'] += 1
+        return real_read(path)
+    ns['_read_coreconfig'] = read
+    ens = ns['_tak_sso_ensure_authentik']
+
+    def ens_and_other_writer(settings, features, plog):
+        box.cc = CC.replace('<network ', '<network note="changed by another writer" ')   # another writer ran meanwhile
+        return ens(settings, features, plog)
+    ns['_tak_sso_ensure_authentik'] = ens_and_other_writer
+    r = ns['_tak_sso_converge'](plog_to(box), turn_on=True)
+    assert r['ok'] and 'changed by another writer' in box.cc and sso.has_oauth(box.cc), 'the other writer\'s change must survive'
+
+
+def test_turn_off_still_cleans_authentik_when_tak_does_not_come_back():
+    mine = sso.insert_block(CC, block())
+    box = Box(cc=mine, enabled=True)
+    ns = box.namespace()
+    box.restart_ok = False
+    deleted = []
+    ns['_tak_sso_ak'] = lambda s: ('http://ak', {})
+    ns['_tak_sso_api'] = lambda u, h, m, p, b=None, timeout=20: (deleted.append((m, p)) or ({'results': [{'name': 'TAK Server SSO', 'pk': 3}]} if m == 'GET' else {}))
+    r = ns['_tak_sso_turn_off'](plog_to(box))
+    assert not r['ok'] and r['changed'] and box.cc == CC
+    assert ('DELETE', 'core/applications/tak-server-sso/') in deleted and ('DELETE', 'providers/oauth2/3/') in deleted
+    assert box.settings['tak_sso']['enabled'] is False
+
+
+def test_two_quick_clicks_start_one_job():
+    box = Box()
+    ns = box.namespace()
+    started = []
+    ns['threading'] = types.SimpleNamespace(Thread=lambda target=None, **kw: types.SimpleNamespace(start=lambda: started.append(target)),
+                                            Lock=__import__('threading').Lock)
+    ns['_tak_sso_job_lock'] = __import__('threading').Lock()
+    assert ns['_tak_sso_run_job']('enable') is True
+    assert ns['_tak_sso_run_job']('enable') is False and len(started) == 1
+    assert ns['_tak_sso_job']['running'] is True
+
+
+def test_uninstall_waits_for_a_busy_lock_but_a_click_does_not():
+    src = _slice('def _tak_sso_turn_off(', 'def _tak_sso_authentik_removed(')
+    assert 'acquire(timeout=lock_wait)' in src and 'acquire(blocking=False)' in src
+    assert "lock_wait=300" in _slice('def _tak_sso_authentik_removed(', 'def _tak_sso_boot_converge(')

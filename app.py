@@ -73357,15 +73357,15 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             # binding on the TAK sign-in app (the converge never removes a binding it made earlier).
             # Take it off this one app, so a regular user can sign in to TAK Server.
             if app_slug == _sso.SLUG:
-                for _b in _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']:
-                    if _sso.wrong_binding(_b, policy_name):
-                        try:
+                try:
+                    for _b in _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']:
+                        if _sso.wrong_binding(_b, policy_name):
                             _api_delete(f'policies/bindings/{_b["pk"]}/')
                             _log(f"  ✓ {app_name}: removed {policy_name!r}, the TAK sign-in is for every user")
-                        except Exception as _e:
-                            ok = False
-                            _log(f"  ✗ {app_name}: could NOT remove {policy_name!r} ({str(_e)[:60]}) — "
-                                 f"regular users cannot sign in to TAK Server")
+                except Exception as _e:
+                    ok = False
+                    _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
+                         f"regular users may not be able to sign in to TAK Server")
 
             # LDAP apps are matched by provider (above), so keep them out of default-deny
             # even when the slug is not the literal 'ldap'.
@@ -76532,7 +76532,7 @@ def authentik_uninstall():
     try:
         _sso_res = _tak_sso_authentik_removed(lambda m: steps.append(str(m).strip()[:160]))
         if _sso_res:
-            steps.append('Single sign-on for TAK Server: ' + ('turned off, TAK Server restarted once' if _sso_res.get('ok') else 'could not be turned off (' + str(_sso_res.get('message'))[:80] + ')'))
+            steps.append('Single sign-on for TAK Server: ' + (('turned off, TAK Server restarted once' if _sso_res.get('changed') else 'was already off') if _sso_res.get('ok') else 'could not be turned off (' + str(_sso_res.get('message'))[:80] + ')'))
     except Exception as _sso_e:
         steps.append(f'Single sign-on clean-up warning (non-fatal): {str(_sso_e)[:80]}')
     authentik_deploy_log.clear()
@@ -93940,28 +93940,37 @@ def _tak_sso_check_link(plog, ak_host):
 def _tak_sso_scrub_copies(plog):
     """Take the <oauth> block (and so the client secret) out of every copy of CoreConfig.xml beside the live file.
 
-    Turning single sign-on off leaves `.infratak-prev` and older `.bak` copies that still hold the secret.
-    Never touches the live file. Returns how many copies were changed."""
+    Turning single sign-on off leaves `.infratak-prev`, TAK Server's own `.backup` and older `.bak` copies that
+    still hold the secret. Never touches the live file. Says so when a folder cannot be listed or a copy cannot
+    be read: the secret may still be there. Returns how many copies were changed."""
     folder = os.path.dirname(CORECONFIG_PATH)
     paths = []
     try:
         paths += [os.path.join(folder, n) for n in sorted(os.listdir(folder)) if n.startswith('CoreConfig.xml.')]
-        snaps = os.path.join(folder, 'snapshots')
+    except OSError as e:
+        plog(f'  ⚠ could not list {folder} to clean old copies ({str(e)[:80]})')
+    snaps = os.path.join(folder, 'snapshots')
+    try:
         paths += [os.path.join(snaps, d, 'CoreConfig.xml') for d in sorted(os.listdir(snaps))]
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError as e:
+        plog(f'  ⚠ could not list {snaps} to clean old copies ({str(e)[:80]})')
     changed = 0
     for p in paths:
         try:
-            if os.path.islink(p) or not os.path.isfile(p):
+            if os.path.islink(p):
                 continue
-            txt = _read_priv(p)
+            try:
+                txt = _read_priv(p)
+            except FileNotFoundError:
+                continue
             if not _sso.has_oauth(txt):
                 continue
             _write_coreconfig_copy(p, _sso.remove_blocks(txt))
             changed += 1
         except Exception as e:
-            plog(f'  ⚠ could not scrub {p}: {str(e)[:100]}')
+            plog(f'  ⚠ could not clean {p}: {str(e)[:100]} (it may still hold the sign-in secret)')
     if changed:
         plog(f'  ✓ took the sign-in secret out of {changed} older copy(ies) of CoreConfig.xml')
     return changed
@@ -94005,30 +94014,61 @@ def _tak_sso_converge(plog, trigger='boot', turn_on=False):
             plog(f'  ✗ single sign-on: Authentik side failed ({str(e)[:160]}); CoreConfig.xml not touched')
             return {'ok': False, 'changed': False, 'message': f'Authentik: {str(e)[:120]}'}
         key_changed = bool(st.get('key_fp')) and st.get('key_fp') != ak['fingerprint']
+        needs_restart = key_changed or bool(st.get('restart_pending'))
+        # Read the file again NOW: the Authentik calls above took a while and another writer may have run.
+        try:
+            cc = _read_coreconfig()
+        except Exception as e:
+            plog(f'  ✗ single sign-on: cannot read CoreConfig.xml ({str(e)[:100]})')
+            return {'ok': False, 'changed': False, 'message': _sso.REASONS['unreadable']}
         same = _sso.block_matches(cc, features, tak_host, ak_host, ak['client_id'], ak['client_secret'])
-        if same and not key_changed:
+        if same and not needs_restart:
             _tak_sso_save(enabled=True, key_fp=ak['fingerprint'])
             plog('  ✓ single sign-on: CoreConfig.xml already right, TAK Server not restarted')
             return {'ok': True, 'changed': False, 'message': 'already on'}
-        # Saved BEFORE the write: ownership comes from our setting, so a crash between the write and the save
-        # must never leave a block that looks like the operator's.
-        _tak_sso_save(enabled=True, key_fp=ak['fingerprint'], enabled_at=int(time.time()), trigger=trigger)
+        new = None
         if not same:
-            new = _sso.insert_block(cc, _sso.build_block(features, tak_host, ak_host, ak['client_id'], ak['client_secret']))
-            _write_priv(CORECONFIG_PATH, new)
-            back = _sso.parse_block(_read_coreconfig())
-            if not back or not _sso.auth_stays_ldap(_read_coreconfig()):
-                plog('  ✗ single sign-on: the file read back wrong; restoring')
-                _write_priv(CORECONFIG_PATH, cc)
+            try:
+                new = _sso.insert_block(cc, _sso.build_block(features, tak_host, ak_host, ak['client_id'], ak['client_secret']))
+            except _sso.SsoConfigError as e:
+                plog(f'  ✗ single sign-on: CoreConfig.xml cannot take the block ({str(e)[:140]}); nothing written')
+                return {'ok': False, 'changed': False, 'message': 'CoreConfig.xml cannot take the sign-in block'}
+        # Saved BEFORE the write: ownership comes from our setting, so a crash between the write and the save
+        # must never leave a block that looks like the operator's. restart_pending stays until TAK is back.
+        _tak_sso_save(enabled=True, key_fp=ak['fingerprint'], enabled_at=int(time.time()), trigger=trigger, restart_pending=True)
+        if new is not None:
+            try:
+                _write_priv(CORECONFIG_PATH, new)
+                back = _read_coreconfig()
+                wrote_ok = bool(_sso.parse_block(back)) and _sso.auth_stays_ldap(back)
+            except Exception as e:
+                plog(f'  ✗ single sign-on: writing CoreConfig.xml failed ({str(e)[:120]})')
+                wrote_ok = False
+                try:
+                    if _sso.has_oauth(_read_coreconfig()):
+                        wrote_ok = None          # the block did land: ours, keep it and let Turn off remove it
+                except Exception:
+                    pass
+            if wrote_ok is False:
+                plog('  ✗ single sign-on: the file did not read back right; restoring')
+                try:
+                    _write_priv(CORECONFIG_PATH, cc)
+                except Exception as e:
+                    plog(f'  ✗ could not restore CoreConfig.xml: {str(e)[:100]}')
                 if not st.get('enabled'):
-                    _tak_sso_save(enabled=False, key_fp='')
+                    _tak_sso_save(enabled=False, key_fp='', restart_pending=False)
+                else:
+                    _tak_sso_save(restart_pending=bool(st.get('restart_pending')))
                 return {'ok': False, 'changed': False, 'message': 'CoreConfig.xml check after the write failed'}
+            if wrote_ok is None:
+                return {'ok': False, 'changed': True, 'message': 'the block was written but the write reported an error; press Turn off to remove it'}
             plog('  ✓ wrote the <oauth> block into CoreConfig.xml')
-        elif key_changed:
-            plog('  ✓ the Authentik signing key changed: TAK Server must restart to learn it')
+        elif needs_restart:
+            plog('  ✓ the Authentik signing key changed (or a restart is still owed): TAK Server must restart')
         plog('  Restarting TAK Server once (about 2 minutes; clients drop and reconnect) ...')
         if not _tak_restart_and_wait(plog, 'single sign-on'):
             return {'ok': False, 'changed': True, 'message': 'TAK Server did not come back; see the log'}
+        _tak_sso_save(restart_pending=False)
         link_ok = _tak_sso_check_link(plog, ak_host)
         return {'ok': link_ok, 'changed': True,
                 'message': 'on' if link_ok else "TAK Server's sign-in link did not answer; press Turn off if it stays this way"}
@@ -94039,10 +94079,14 @@ def _tak_sso_converge(plog, trigger='boot', turn_on=False):
         _tak_sso_lock.release()
 
 
-def _tak_sso_turn_off(plog, reason='button', restart=True):
+def _tak_sso_turn_off(plog, reason='button', restart=True, lock_wait=0):
     """Remove our <oauth> block (only when the saved setting says we wrote it), scrub the copies, restart TAK
-    Server once, then remove the Authentik app, provider and key pair. Returns {ok, changed, message}."""
-    if not _tak_sso_lock.acquire(blocking=False):
+    Server once, then remove the Authentik app, provider and key pair (also when the restart failed: nothing
+    could remove them later, because the setting is off by then). Returns {ok, changed, message}.
+
+    lock_wait: seconds to wait for another sign-in change that holds the lock (the Authentik uninstall waits)."""
+    got = _tak_sso_lock.acquire(timeout=lock_wait) if lock_wait else _tak_sso_lock.acquire(blocking=False)
+    if not got:
         return {'ok': False, 'changed': False, 'message': 'another sign-in change is running'}
     try:
         settings = load_settings()
@@ -94060,20 +94104,19 @@ def _tak_sso_turn_off(plog, reason='button', restart=True):
             plog(f'  ✗ could not edit CoreConfig.xml: {str(e)[:120]}')
             return {'ok': False, 'changed': False, 'message': 'could not edit CoreConfig.xml; still on'}
         _tak_sso_scrub_copies(plog)
-        _tak_sso_save(enabled=False, key_fp='', disabled_at=int(time.time()), disabled_reason=reason)
+        _tak_sso_save(enabled=False, key_fp='', restart_pending=False, disabled_at=int(time.time()), disabled_reason=reason)
+        restarted_ok = True
         if changed and restart:
             plog('  Restarting TAK Server once (about 2 minutes) ...')
-            if not _tak_restart_and_wait(plog, 'single sign-on off'):
-                return {'ok': False, 'changed': True, 'message': 'TAK Server did not come back; see the log'}
+            restarted_ok = _tak_restart_and_wait(plog, 'single sign-on off')
         ak_url, headers = _tak_sso_ak(settings)
         if ak_url:
             try:
-                for path in (f'core/applications/{_sso.SLUG}/',):
-                    try:
-                        _tak_sso_api(ak_url, headers, 'DELETE', path)
-                    except urllib.error.HTTPError as e:
-                        if e.code != 404:
-                            raise
+                try:
+                    _tak_sso_api(ak_url, headers, 'DELETE', f'core/applications/{_sso.SLUG}/')
+                except urllib.error.HTTPError as e:
+                    if e.code != 404:
+                        raise
                 found = _tak_sso_api(ak_url, headers, 'GET', 'providers/oauth2/?page_size=100&search=' + urllib.parse.quote(_sso.PROVIDER_NAME)).get('results', [])
                 for p in found:
                     if p.get('name') == _sso.PROVIDER_NAME:
@@ -94085,6 +94128,8 @@ def _tak_sso_turn_off(plog, reason='button', restart=True):
                 plog('  ✓ removed the Authentik application, provider and key pair')
             except Exception as e:
                 plog(f'  ⚠ Authentik clean-up incomplete ({str(e)[:100]}); nothing in TAK Server depends on it')
+        if not restarted_ok:
+            return {'ok': False, 'changed': True, 'message': 'TAK Server did not come back; see the log'}
         return {'ok': True, 'changed': changed, 'message': 'off'}
     except Exception as e:
         plog(f'  ✗ turn off error: {str(e)[:160]}')
@@ -94098,7 +94143,7 @@ def _tak_sso_authentik_removed(plog):
     try:
         if _tak_sso_setting().get('enabled'):
             plog('Single sign-on was on: removing the TAK Server sign-in block (Authentik is gone) ...')
-            return _tak_sso_turn_off(plog, reason='authentik uninstalled')
+            return _tak_sso_turn_off(plog, reason='authentik uninstalled', lock_wait=300)
     except Exception as e:
         plog(f'single sign-on clean-up error (non-fatal): {str(e)[:120]}')
     return None
@@ -94137,8 +94182,12 @@ def _tak_sso_reassert_async(reason):
         pass
 
 
+_tak_sso_job_lock = threading.Lock()
+
+
 def _tak_sso_run_job(action):
-    """Run enable/disable in a thread; the page polls /api/takserver/sso/status for the log."""
+    """Run enable/disable in a thread; the page polls /api/takserver/sso/status for the log.
+    Returns False when a job is already running (the check and the claim are one step)."""
     def plog(m):
         _tak_sso_job['log'].append(str(m).rstrip()[:300])
         del _tak_sso_job['log'][:-200]
@@ -94151,16 +94200,22 @@ def _tak_sso_run_job(action):
             _tak_sso_job.update({'ok': False, 'message': str(e)[:120]})
         finally:
             _tak_sso_job['running'] = False
-    _tak_sso_job.update({'running': True, 'log': [], 'ok': None, 'message': '', 'action': action, 'started': time.time()})
+    with _tak_sso_job_lock:
+        if _tak_sso_job['running']:
+            return False
+        _tak_sso_job.update({'running': True, 'log': [], 'ok': None, 'message': '', 'action': action, 'started': time.time()})
     threading.Thread(target=run, daemon=True, name='tak-sso-' + action).start()
+    return True
 
 
 @app.route('/api/takserver/sso/status')
 @login_required
 def takserver_sso_status():
+    # the job is read FIRST: a job that ends between the two reads then shows its final state, never a stale "off"
+    job = {k: _tak_sso_job[k] for k in ('running', 'ok', 'message', 'action')}
+    job['log'] = list(_tak_sso_job['log'][-40:])
     st = _tak_sso_page_state()
-    st['job'] = {k: _tak_sso_job[k] for k in ('running', 'ok', 'message', 'action')}
-    st['job']['log'] = list(_tak_sso_job['log'][-40:])
+    st['job'] = job
     return jsonify(st)
 
 
@@ -94172,7 +94227,8 @@ def takserver_sso_enable():
     st = _tak_sso_page_state()
     if st.get('state') != 'off':
         return jsonify({'ok': False, 'error': st.get('reason_text') or 'Single sign-on cannot be turned on here.'}), 400
-    _tak_sso_run_job('enable')
+    if not _tak_sso_run_job('enable'):
+        return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
     return jsonify({'ok': True, 'started': True})
 
 
@@ -94183,7 +94239,8 @@ def takserver_sso_disable():
         return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
     if not _tak_sso_setting().get('enabled'):
         return jsonify({'ok': False, 'error': 'Single sign-on is not turned on by infra-TAK.'}), 400
-    _tak_sso_run_job('disable')
+    if not _tak_sso_run_job('disable'):
+        return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
     return jsonify({'ok': True, 'started': True})
 
 
