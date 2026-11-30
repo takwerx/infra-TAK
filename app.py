@@ -4571,6 +4571,8 @@ def _pkg_install(pkgs, repo=None, log_fn=None, timeout=1800):
                 except subprocess.TimeoutExpired:
                     return subprocess.CompletedProcess(
                         cmd, 124, '', f"timed out after {timeout} seconds (slow package mirror or a stuck package manager)")
+            # ops #1545: a box with no package list for its own host says "Unable to locate package"
+            _apt_ensure_lists(log_fn)
             r = _apt_retry_stalled(_apt_once, log_fn)
     except Exception as e:
         if log_fn:
@@ -39938,6 +39940,7 @@ def _apt_run_waiting(argv, timeout=300, max_wait=300, log_fn=None, **kw):
     # ops #1124: only an INSTALL that timed out is run again (on another host on Ubuntu);
     # `apt-get update` keeps its own handling.
     if 'install' in argv:
+        _apt_ensure_lists(log_fn)   # ops #1545
         return _apt_retry_stalled(_once, log_fn)
     return _once()
 
@@ -112318,6 +112321,110 @@ def _apt_chain_run(cmds, timeout, **kw):
             cmds, 124, '', f"timed out after {timeout} seconds (slow package mirror or a stuck package manager)")
 
 
+# ops #1545: fresh-install run fi-20261130-120630 (Ubuntu 22.04, 10.4.11 dev). The MediaMTX apt step
+# stalled, the second try ran on another host, and the console put the sources back and ran
+# `apt-get update` with nobody reading the result. That update went to the host that had stalled.
+# apt drops the list files of a host that is no longer in the sources, so when the update failed
+# the box had NO package list for its own Ubuntu host (the PGDG, Docker and Caddy lists stay, they
+# did not change). Every later install then said "Unable to locate package" (postfix 20 minutes
+# later, fail2ban 13 seconds after that). Now the update after the restore is checked and tried
+# twice, and an install first refreshes the lists when the box's own Ubuntu host has none.
+_APT_LISTS_DIR = '/var/lib/apt/lists'
+_APT_INDEX_RE = re.compile(r'_Packages(?:\.[A-Za-z0-9]+)?$')
+_APT_SOURCE_URI_RE = re.compile(r'^\s*(?:deb(?:-src)?\s+(?:\[[^\]]*\]\s*)?|URIs:\s*)https?://([A-Za-z0-9.-]+)(?::(\d+))?')
+
+
+def _apt_primary_host():
+    """The list-file prefix of the box's own package host: the first source line that is switched on in
+    /etc/apt/sources.list, else in an ubuntu*/debian*.sources file ('' when none can be read). It is
+    whatever mirror the box uses (archive.ubuntu.com, a cloud mirror, mirrors.edge.kernel.org, a
+    cache with a port), not only Ubuntu's own names. Third-party files (PGDG, Docker, Caddy) are
+    never read for it. apt writes a port as %3a in a list file name."""
+    for p in _apt_ubuntu_source_files():
+        base = os.path.basename(p)
+        if not (base == 'sources.list' or (base.endswith('.sources') and base.startswith(('ubuntu', 'debian')))):
+            continue
+        try:
+            with open(p, 'r', errors='replace') as f:
+                lines = f.read().splitlines()
+        except Exception:
+            continue
+        for line in lines:
+            if line.lstrip().startswith('#'):
+                continue
+            m = _APT_SOURCE_URI_RE.match(line)
+            if m:
+                return m.group(1) + ('%3a' + m.group(2) if m.group(2) else '')
+    return ''
+
+
+def _apt_lists_missing(lists_dir=None):
+    """True when apt holds no package index for this box's own package host, so an install of an
+    archive package would say "Unable to locate package". Looks at apt's list files (readable by
+    every user, nothing is written). A third-party repo's list (PGDG, Docker, Caddy) does not count
+    for the box's own host. When the host cannot be read, any package index counts. False when the
+    folder cannot be read."""
+    try:
+        names = os.listdir(lists_dir or _APT_LISTS_DIR)
+    except OSError:
+        return False
+    indexes = [n for n in names if _APT_INDEX_RE.search(n)]
+    if not indexes:
+        return True
+    host = _apt_primary_host()
+    return bool(host) and not any(n.startswith(host + '_') for n in indexes)
+
+
+def _apt_update_once(timeout=180):
+    """One `apt-get update`; True when it exited 0. Never raises. The exit code alone proves
+    nothing: apt 2.4 (Ubuntu 22.04) exits 0 when every host refused the connection and only prints
+    warnings (seen in a container, ops #1545). Callers also look at the list files."""
+    try:
+        return _apt_chain_run([['apt-get', 'update', '-qq']], timeout).returncode == 0
+    except Exception:
+        return False
+
+
+def _apt_refresh_after_restore(log_fn=None):
+    """The `apt-get update` that follows putting the operator's sources back (ops #1545). A try
+    counts only when it exited 0 AND the box has a package list for its own host. One more try on
+    a failure; when the box is still left with no list, the log says so in plain words. Never raises."""
+    log = log_fn or (lambda m: None)
+    try:
+        for _ in range(2):
+            if _apt_update_once(180) and not _apt_lists_missing():
+                return True
+        if _apt_lists_missing():
+            log("  ⚠ The package lists are empty: apt-get update did not bring them back after the apt "
+                "sources were put back. The next package install refreshes them first.")
+        else:
+            log("  ⚠ apt-get update failed twice after the apt sources were put back. "
+                "The package lists may be out of date.")
+    except Exception:
+        pass
+    return False
+
+
+def _apt_ensure_lists(log_fn=None):
+    """Before an apt install: when apt has no package index for the box's own host, run
+    `apt-get update` once first (ops #1545). A failed refresh never stops the install, which then
+    reports its own error as before. True when the box has its lists afterwards. Never raises."""
+    try:
+        if not _apt_lists_missing():
+            return True
+        if log_fn:
+            log_fn("  The apt package lists are empty. Refreshing them before the install.")
+        _apt_update_once(180)
+        if _apt_lists_missing():
+            if log_fn:
+                log_fn("  ⚠ apt-get update did not bring the package lists back. "
+                       "The install may say it cannot find the package.")
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def _apt_retry_stalled(run_once, log_fn=None):
     """Run one apt step; if it TIMES OUT, run it once more (ops #1124). `run_once()` returns a
     CompletedProcess (returncode 124 for a timeout). Any other failure is returned as it is: it
@@ -112349,10 +112456,8 @@ def _apt_retry_stalled(run_once, log_fn=None):
     finally:
         if saved:
             _apt_restore_sources(saved, log_fn)
-            try:
-                _apt_chain_run([['apt-get', 'update', '-qq']], 180)
-            except Exception:
-                pass
+            # ops #1545: read the result of this update (it used to be thrown away)
+            _apt_refresh_after_restore(log_fn)
     if r2.returncode != 0:
         note = ('[infra-TAK] The first try stalled or timed out. The second try ran on '
                 f"{host or 'the box own host'} and failed too. ")
