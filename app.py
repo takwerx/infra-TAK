@@ -112331,12 +112331,19 @@ def _apt_chain_run(cmds, timeout, **kw):
 # twice, and an install first refreshes the lists when the box's own Ubuntu host has none.
 _APT_LISTS_DIR = '/var/lib/apt/lists'
 _APT_INDEX_RE = re.compile(r'_Packages(?:\.[A-Za-z0-9]+)?$')
+_APT_SOURCE_URI_RE = re.compile(r'^\s*(?:deb(?:-src)?\s+(?:\[[^\]]*\]\s*)?|URIs:\s*)https?://([A-Za-z0-9.-]+)(?::(\d+))?')
 
 
-def _apt_active_ubuntu_host():
-    """The first Ubuntu host in a source line that is switched on ('' when none). Commented lines
-    (Ubuntu's default sources.list carries `# deb-src http://archive.ubuntu.com/...`) do not count."""
+def _apt_primary_host():
+    """The list-file prefix of the box's own package host: the first source line that is switched on in
+    /etc/apt/sources.list, else in an ubuntu*/debian*.sources file ('' when none can be read). It is
+    whatever mirror the box uses (archive.ubuntu.com, a cloud mirror, mirrors.edge.kernel.org, a
+    cache with a port), not only Ubuntu's own names. Third-party files (PGDG, Docker, Caddy) are
+    never read for it. apt writes a port as %3a in a list file name."""
     for p in _apt_ubuntu_source_files():
+        base = os.path.basename(p)
+        if not (base == 'sources.list' or (base.endswith('.sources') and base.startswith(('ubuntu', 'debian')))):
+            continue
         try:
             with open(p, 'r', errors='replace') as f:
                 lines = f.read().splitlines()
@@ -112345,18 +112352,18 @@ def _apt_active_ubuntu_host():
         for line in lines:
             if line.lstrip().startswith('#'):
                 continue
-            m = _APT_UBUNTU_HOST_RE.search(line)
+            m = _APT_SOURCE_URI_RE.match(line)
             if m:
-                return m.group(2)
+                return m.group(1) + ('%3a' + m.group(2) if m.group(2) else '')
     return ''
 
 
 def _apt_lists_missing(lists_dir=None):
     """True when apt holds no package index for this box's own package host, so an install of an
     archive package would say "Unable to locate package". Looks at apt's list files (readable by
-    every user, nothing is written). On Ubuntu the box's own host is the one its sources name; a
-    third-party repo's list (PGDG, Docker, Caddy) does not count for it. Elsewhere, or when the
-    host cannot be read, any package index counts. False when the folder cannot be read."""
+    every user, nothing is written). A third-party repo's list (PGDG, Docker, Caddy) does not count
+    for the box's own host. When the host cannot be read, any package index counts. False when the
+    folder cannot be read."""
     try:
         names = os.listdir(lists_dir or _APT_LISTS_DIR)
     except OSError:
@@ -112364,11 +112371,8 @@ def _apt_lists_missing(lists_dir=None):
     indexes = [n for n in names if _APT_INDEX_RE.search(n)]
     if not indexes:
         return True
-    if _apt_is_ubuntu():
-        host = _apt_active_ubuntu_host()
-        if host and not any(n.startswith(host + '_') for n in indexes):
-            return True
-    return False
+    host = _apt_primary_host()
+    return bool(host) and not any(n.startswith(host + '_') for n in indexes)
 
 
 def _apt_update_once(timeout=180):

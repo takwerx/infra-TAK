@@ -72,8 +72,8 @@ NAMES = (
     '_apt_probe_kbs', '_apt_mirror_ok', '_apt_pick_mirror', '_apt_switch_ubuntu_hosts',
     '_apt_restore_sources', '_apt_stalled', '_APT_TRANSIENT_RE', '_apt_failure_is_transient',
     '_apt_broker_env', '_apt_chain_run', '_apt_retry_stalled', '_pkg_install',
-    '_APT_LISTS_DIR', '_APT_INDEX_RE',
-    '_apt_active_ubuntu_host', '_apt_lists_missing', '_apt_update_once',
+    '_APT_LISTS_DIR', '_APT_INDEX_RE', '_APT_SOURCE_URI_RE',
+    '_apt_primary_host', '_apt_lists_missing', '_apt_update_once',
     '_apt_refresh_after_restore', '_apt_ensure_lists', '_apt_run_waiting',
 )
 
@@ -147,7 +147,7 @@ class Box:
         return res
 
     def _have_lists_for_own_host(self):
-        host = self.ns['_apt_active_ubuntu_host']()      # the first host the sources name (apt's main host)
+        host = self.ns['_apt_primary_host']()      # the first host the sources name (apt's main host)
         return any(p.name.startswith(host + '_') and p.name.endswith('_Packages') for p in self.lists.iterdir())
 
     def _run(self, argv, **kw):
@@ -323,15 +323,63 @@ def test_compressed_index_names_count():
         box.close()
 
 
-def test_commented_ubuntu_lines_do_not_name_the_boxs_host():
-    # Ubuntu's own sources.list has "# deb-src http://archive.ubuntu.com/..." lines
-    src = ('deb http://mirror.example.net/ubuntu jammy main\n'
-           '# deb-src http://archive.ubuntu.com/ubuntu jammy main\n')
+def test_the_boxs_own_host_is_whatever_mirror_its_sources_name_not_only_ubuntus_own_names():
+    # seen on a fresh-install box: sources.list names mirrors.edge.kernel.org, PGDG and Docker lists sit beside it
+    src = ('deb http://mirrors.edge.kernel.org/ubuntu/ jammy main restricted\n'
+           'deb http://mirrors.edge.kernel.org/ubuntu/ jammy-updates main restricted\n')
     box = Box(installs=['auto'], lists=False, sources=src)
     try:
-        assert box.ns['_apt_active_ubuntu_host']() == ''
-        # no Ubuntu host in an active line: any index counts, so a box with a PGDG index is not "missing"
+        assert box.ns['_apt_primary_host']() == 'mirrors.edge.kernel.org'
+        assert box.ns['_apt_lists_missing']() is True                  # only the PGDG list is there
+        (box.lists / 'mirrors.edge.kernel.org_ubuntu_dists_jammy_main_binary-amd64_Packages').write_text('x')
         assert box.ns['_apt_lists_missing']() is False
+    finally:
+        box.close()
+
+
+def test_commented_lines_and_third_party_files_do_not_name_the_boxs_host():
+    # Ubuntu's own sources.list has "# deb-src http://archive.ubuntu.com/..." lines; PGDG/Docker files are never read
+    src = ('# deb-src http://archive.ubuntu.com/ubuntu jammy main\n'
+           '  # deb http://security.ubuntu.com/ubuntu jammy-security main\n'
+           'deb [arch=amd64 signed-by=/x.gpg] http://mirror.example.net/ubuntu jammy main\n')
+    box = Box(installs=['auto'], lists=False, sources=src)
+    try:
+        assert box.ns['_apt_primary_host']() == 'mirror.example.net'
+        assert not (box.dir / 'pgdg.list').read_text().startswith('#')   # the PGDG file has an active https line...
+        assert box.ns['_apt_primary_host']() != 'apt.postgresql.org'     # ...and is still not the box's host
+    finally:
+        box.close()
+
+
+def test_a_deb822_ubuntu_sources_file_names_the_host_when_sources_list_is_empty():
+    box = Box(installs=['auto'], lists=False, sources='# see ubuntu.sources\n')
+    try:
+        deb822 = box.dir / 'ubuntu.sources'
+        deb822.write_text('Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: jammy\nComponents: main\n')
+        box.ns['_apt_ubuntu_source_files'] = lambda: [str(box.src), str(box.other), str(deb822)]
+        assert box.ns['_apt_primary_host']() == 'archive.ubuntu.com'
+    finally:
+        box.close()
+
+
+def test_a_cache_with_a_port_is_matched_the_way_apt_names_its_list_files():
+    box = Box(installs=['auto'], lists=False, sources='deb http://cache.lan:3142/ubuntu jammy main\n')
+    try:
+        assert box.ns['_apt_primary_host']() == 'cache.lan%3a3142'
+        (box.lists / 'cache.lan%3a3142_ubuntu_dists_jammy_main_binary-amd64_Packages').write_text('x')
+        assert box.ns['_apt_lists_missing']() is False
+    finally:
+        box.close()
+
+
+def test_when_no_source_names_a_host_any_index_counts():
+    # a cdrom or mirror:// box: the host cannot be read, so the check must not invent a missing list
+    box = Box(installs=['auto'], lists=False, sources='deb cdrom:[Ubuntu 22.04]/ jammy main\ndeb mirror://mirrors.ubuntu.com/mirrors.txt jammy main\n')
+    try:
+        assert box.ns['_apt_primary_host']() == ''
+        assert box.ns['_apt_lists_missing']() is False                 # the PGDG index is there
+        (box.lists / PGDG_INDEX).unlink()
+        assert box.ns['_apt_lists_missing']() is True                  # no index at all
     finally:
         box.close()
 
@@ -344,11 +392,10 @@ def test_an_unreadable_lists_folder_adds_no_step():
         box.close()
 
 
-def test_a_box_that_is_not_ubuntu_only_asks_for_any_index():
-    box = Box(installs=['auto'], ubuntu=False, lists=False)
+def test_a_debian_style_box_is_checked_the_same_way():
+    box = Box(installs=['auto'], ubuntu=False, lists=False, sources='deb http://deb.debian.org/debian bookworm main\n')
     try:
-        assert box.ns['_apt_lists_missing']() is False                 # the PGDG index is there
-        (box.lists / PGDG_INDEX).unlink()
+        assert box.ns['_apt_primary_host']() == 'deb.debian.org'
         assert box.ns['_apt_lists_missing']() is True
     finally:
         box.close()
