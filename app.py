@@ -853,9 +853,109 @@ def _backup_coreconfig_before_write(path, content, mode):
         new = content.decode('utf-8', 'replace') if isinstance(content, (bytes, bytearray)) else str(content)
         if not (cur or '').strip() or cur == new:
             return                      # empty, or an identical rewrite — keep the older copy
-        _write_priv(CORECONFIG_BACKUP, cur, perm=0o640)
+        _write_coreconfig_copy(CORECONFIG_BACKUP, cur)
     except Exception:
         pass
+
+
+# ops #1511: every copy of CoreConfig.xml (it holds the keystore, LDAP service and database
+# passwords, and since the one-sign-in work an OAuth client secret) is 640 and owned like
+# the live file. /opt/tak is 0755, so a copy at the default 644 was readable by every local
+# user while the live file is 640 tak:tak. CoreConfig.xml.bak-le (644), .pre-ldap.bak
+# (the live file's mode, seen 654), .infratak-prev (root-owned) and Guard Dog's
+# .pre-resync.bak all did it. One writer for the copies, and one startup repair for the
+# copies older releases left behind. tests/test_coreconfig_copies_private_ops1511.py
+CORECONFIG_COPY_MODE = 0o640
+
+
+def _coreconfig_copy_owner(path):
+    """Give `path` the live CoreConfig.xml's owner and group. Never raises; True when done.
+
+    `chown -h`: never through a link, so a link planted in /opt/tak (tak owns the folder)
+    cannot move a root file to tak. If the live file cannot be read there is nothing to
+    copy the owner from, and the copy keeps what the write gave it (root, 640)."""
+    try:
+        st = os.stat(CORECONFIG_PATH)
+        r = subprocess.run(_sudo_wrap(['chown', '-h', f'{st.st_uid}:{st.st_gid}', path]),
+                           capture_output=True, text=True, timeout=15)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _write_coreconfig_copy(dst, data):
+    """Write `data` (str or bytes) to `dst`, a copy of CoreConfig.xml: 640, live file's owner.
+
+    Same errors as _write_priv, so a caller that needs the copy before it patches the live
+    file (the Let's Encrypt wire-up) still stops when the copy cannot be written. Only the
+    owner step is best effort. Temp file + rename: the copy is made 0600 and set to 640 before
+    the passwords go into it, never created wide and tightened afterwards.
+
+    A link at `dst` is removed first. tak owns /opt/tak, so a link planted there would
+    otherwise make the root write (and the chmod after it) land on whatever it points at."""
+    try:
+        if os.path.islink(dst):
+            subprocess.run(_sudo_wrap(['rm', '-f', dst]), capture_output=True, text=True, timeout=15)
+    except Exception:
+        pass
+    _write_priv(dst, data, perm=CORECONFIG_COPY_MODE, atomic=True)
+    _coreconfig_copy_owner(dst)
+
+
+def _copy_coreconfig(dst, src=None):
+    """Copy CoreConfig.xml (or `src`) to `dst` as a private copy. Never raises; True when written.
+
+    Replaces `cp src dst`, which gave the copy the source's mode (whatever it was that day)."""
+    try:
+        _write_coreconfig_copy(dst, _read_priv_bytes(src or CORECONFIG_PATH))
+        return True
+    except Exception as e:
+        print(f"[coreconfig] copy to {dst} failed: {str(e)[:160]}", flush=True)
+        return False
+
+
+def _tighten_coreconfig_copies(log=None, folder='/opt/tak', listdir=None, lstat=None, chmod=None):
+    """ops #1511: set every CoreConfig.xml.* beside the live file, and each snapshot's
+    CoreConfig.xml, to 640 when it is wider. Runs at console start; safe to repeat.
+
+    Older releases and people left copies at 644/654/674 (CoreConfig.xml.bak-le, .pre-ldap.bak,
+    .bak-w1test ...). The live file is 640. Only the mode changes, never the content or the
+    owner, and a file that is already 640 or tighter is not touched. Links and anything that is
+    not a plain file are skipped: chmod follows a link, and tak owns the folder. Returns how
+    many it changed."""
+    log = log or (lambda m: print(m, flush=True))
+    listdir = listdir or os.listdir
+    lstat = lstat or os.lstat
+
+    def _chmod(p):
+        r = subprocess.run(_sudo_wrap(['chmod', '640', p]), capture_output=True, text=True, timeout=15)
+        return r.returncode == 0
+    chmod = chmod or _chmod
+    paths = []
+    try:
+        paths += [os.path.join(folder, n) for n in sorted(listdir(folder))
+                  if n.startswith('CoreConfig.xml.')]
+        snaps = os.path.join(folder, 'snapshots')
+        paths += [os.path.join(snaps, d, 'CoreConfig.xml') for d in sorted(listdir(snaps))]
+    except OSError:
+        pass                  # no /opt/tak (module not installed), or a folder we cannot list
+    changed = 0
+    for p in paths:
+        try:
+            st = lstat(p)
+        except OSError:
+            continue
+        if not _stat.S_ISREG(st.st_mode):
+            continue
+        if _stat.S_IMODE(st.st_mode) & ~CORECONFIG_COPY_MODE == 0:
+            continue
+        if chmod(p):
+            changed += 1
+        else:
+            log(f"could not set {p} to 640 (a copy of CoreConfig.xml that other users can read)")
+    if changed:
+        log(f"set {changed} copy(ies) of CoreConfig.xml to 640 (they were readable by every local user)")
+    return changed
 
 
 # Paths the console must never ASK the broker to write. /etc/logrotate.d/ is off
@@ -1070,10 +1170,15 @@ def _gd_install_script(name, template, values, perm=0o755):
     return True
 
 
-def _write_priv(path, content, mode='w', perm=None):
+def _write_priv(path, content, mode='w', perm=None, atomic=None):
     """Write to a privileged path. Routes through the broker when active;
     otherwise direct (root) or 'sudo tee' (legacy non-root). When `perm` is
     given (octal int), the file is chmod'd to it after the write.
+
+    `atomic=True` asks for temp file + rename for this one write even outside
+    _ATOMIC_WRITE_PREFIXES (ops #1511: a secret-bearing copy is created 0600 and moded
+    BEFORE the content goes in, and a planted symlink is replaced, never written through).
+    `atomic=None` keeps the prefix rule.
 
     Full-file writes under _ATOMIC_WRITE_PREFIXES (Guard Dog scripts, systemd units) go
     by temp file + rename so a running script is never rewritten under itself (ops #666).
@@ -1082,7 +1187,8 @@ def _write_priv(path, content, mode='w', perm=None):
     Full-file writes of CoreConfig.xml first stash the previous version as
     `.infratak-prev` — see _backup_coreconfig_before_write()."""
     _backup_coreconfig_before_write(path, content, mode)
-    atomic = _priv_write_wants_atomic(path, mode)
+    atomic = (_priv_write_wants_atomic(path, mode) if atomic is None
+              else bool(atomic) and 'a' not in mode)
     if _broker_should_route() and _broker_available():
         data = content if isinstance(content, (bytes, bytearray)) else str(content).encode()
         req = {'op': 'write', 'path': path, 'mode': mode,
@@ -47316,7 +47422,7 @@ def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=Tru
         # non-root console hit [Errno 13] and the 8446 connector was never patched →
         # 8446 served the wrong keystore → WebGUI 403.
         content = _read_priv(core_config)
-        _write_priv(core_config + '.bak-le', content)
+        _write_coreconfig_copy(core_config + '.bak-le', content)
         new_connector = (
             '<connector port="8446" clientAuth="false" _name="LetsEncrypt" '
             'keystore="JKS" keystoreFile="certs/files/takserver-le.jks" '
@@ -47566,7 +47672,7 @@ def install_le_cert_on_8446(takserver_host, log_fn, wait_for_cert=True):
         # non-root console hit [Errno 13] ('/opt/tak/CoreConfig.xml.bak-le') and the
         # 8446 connector was never patched → 8446 served the wrong keystore → WebGUI 403.
         content = _read_priv(core_config)
-        _write_priv(core_config + '.bak-le', content)
+        _write_coreconfig_copy(core_config + '.bak-le', content)
         # v0.9.29 — defense-in-depth: if CoreConfig has ns0: prefixes (leftover from a
         # prior buggy _apply_coreconfig_ldap_auth_et run on an older release), strip
         # them BEFORE patching the connector. The original regex below only matched
@@ -78409,7 +78515,7 @@ networks:
             backup_path = coreconfig_path + '.pre-ldap.bak'
             if not os.path.exists(backup_path):
                 # v10.0.5 non-root: /opt/tak is tak-owned — copy via the broker.
-                subprocess.run(_sudo_wrap(['cp', coreconfig_path, backup_path]), capture_output=True, timeout=10)
+                _copy_coreconfig(backup_path, coreconfig_path)   # ops #1511: 640, not the live mode
                 plog("  Backed up CoreConfig.xml")
 
             # v0.9.21: use ElementTree parse-and-mutate (prevents duplicate <ldap> elements — Issue #6)
@@ -92312,7 +92418,7 @@ entries:
                 backup_path = coreconfig_path + '.pre-ldap.bak'
                 if not os.path.exists(backup_path):
                     # v10.0.5 non-root: /opt/tak is tak-owned — copy via the broker.
-                    subprocess.run(_sudo_wrap(['cp', coreconfig_path, backup_path]), capture_output=True, timeout=10)
+                    _copy_coreconfig(backup_path, coreconfig_path)   # ops #1511: 640, not the live mode
                     plog(f"  Backed up CoreConfig.xml")
 
                 # v0.9.21: use ElementTree parse-and-mutate (prevents duplicate <ldap> elements — Issue #6)
@@ -94921,7 +95027,7 @@ def _apply_ldap_to_coreconfig():
     backup_path = coreconfig_path + '.pre-ldap.bak'
     if not os.path.exists(backup_path):
         # v10.0.5 non-root: /opt/tak is tak-owned; takwerx has no sudo — copy via broker.
-        subprocess.run(_sudo_wrap(['cp', coreconfig_path, backup_path]), capture_output=True, timeout=10)
+        _copy_coreconfig(backup_path, coreconfig_path)   # ops #1511: 640, not the live mode
     # v0.9.21: use ElementTree parse-and-mutate (prevents duplicate <ldap> elements — Issue #6)
     # Use remote LDAP host if Authentik deployed remotely
     ak_cfg = _get_module_deployment_config(settings, 'authentik_deployment')
@@ -107007,7 +107113,9 @@ def _tak_snapshot(label, plog=None):
     cc_src = '/opt/tak/CoreConfig.xml'
     if os.path.exists(cc_src):
         try:
-            subprocess.run(_sudo_wrap(['cp','-p',cc_src, os.path.join(snap_path,'CoreConfig.xml')]), capture_output=True, check=True)
+            # ops #1511: 640 and the live owner, whatever the live file's mode is that day
+            # (this used to be `cp -p`, which copies a wide mode as it finds it).
+            _write_coreconfig_copy(os.path.join(snap_path, 'CoreConfig.xml'), _read_priv_bytes(cc_src))
             plog("  snapshot: CoreConfig.xml copied")
         except Exception as e:
             plog(f"  snapshot: CoreConfig copy failed: {e}")
@@ -131707,6 +131815,13 @@ def _startup_migrations():
             _startup_heal_coreconfig_owner(lambda m: print(f"Startup migration: {m}", flush=True))
         except Exception as cc_own_err:
             print(f"Startup migration: CoreConfig owner heal error (non-fatal): {cc_own_err}")
+
+        # ops #1511 — copies of CoreConfig.xml that older releases left at 644/654/674 are
+        # readable by every local user (it holds passwords). Set them to 640; safe to repeat.
+        try:
+            _tighten_coreconfig_copies(lambda m: print(f"Startup migration: {m}", flush=True))
+        except Exception as cc_copy_err:
+            print(f"Startup migration: CoreConfig copies mode fix error (non-fatal): {cc_copy_err}")
 
         # v0.9.44 — re-sync TAK Server's 8446 Let's Encrypt cert if it drifted from
         # Caddy's current cert. Caddy auto-renews independently; the keystore used to
