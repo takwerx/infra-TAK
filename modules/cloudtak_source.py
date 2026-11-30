@@ -26,9 +26,11 @@ Never reached by a default box: with no `cloudtak_source` setting, `resolve()` s
 and app.py takes the code path it always took.
 """
 
+import os
 import re
 import shlex
 import subprocess
+import time
 
 UPSTREAM_URL = 'https://github.com/dfpc-coe/CloudTAK.git'
 SETTINGS_KEY = 'cloudtak_source'
@@ -125,6 +127,32 @@ def clone_cmd(src, dest):
     """Fresh clone of the fork's branch (shallow)."""
     return (f'GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch {shlex.quote(src["branch"])} '
             f'{shlex.quote(src["url"])} {shlex.quote(dest)}')
+
+
+def run_switch(src, cwd, timeout=300, run=subprocess.run):
+    """Local twin of switch_cmd: the same three git steps as argument lists, no shell, so nothing the
+    operator typed is ever parsed by one. Stops at the first step that fails and returns that result;
+    returns the last result when all pass. `timeout` is the budget for all three together."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+    g = ['git', '-c', f'safe.directory={cwd}']
+    steps = [g + ['remote', 'set-url', 'origin', src['url']],
+             g + ['fetch', '--depth', '1', 'origin', 'refs/heads/' + src['branch']],
+             g + ['checkout', '-f', 'FETCH_HEAD']]
+    deadline = time.time() + timeout
+    r = None
+    for argv in steps:
+        r = run(argv, cwd=cwd, capture_output=True, text=True, env=env,
+                timeout=max(1, deadline - time.time()))
+        if r.returncode != 0:
+            return r
+    return r
+
+
+def run_clone(src, dest, timeout=600, run=subprocess.run):
+    """Local twin of clone_cmd (argument list, no shell)."""
+    return run(['git', 'clone', '--depth', '1', '--branch', src['branch'], src['url'], dest],
+               capture_output=True, text=True, timeout=timeout,
+               env=dict(os.environ, GIT_TERMINAL_PROMPT='0'))
 
 
 def tip_sha(url, branch, timeout=30, run=subprocess.run):

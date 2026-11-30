@@ -189,6 +189,53 @@ def test_remote_command_puts_origin_back_when_a_fork_was_applied_before():
     assert 'git remote set-url origin https://github.com/dfpc-coe/CloudTAK.git && git fetch --depth 1 origin tag v13.127.0' in sh
 
 
+def test_local_switch_runs_three_argument_lists_with_no_shell_and_stops_at_the_first_failure():
+    src = cts.resolve({'cloudtak_source': FORK})
+    calls = []
+
+    class R:
+        def __init__(self, rc):
+            self.returncode, self.stdout, self.stderr = rc, '', ''
+
+    def fake(argv, **kw):
+        calls.append((argv, kw))
+        return R(0)
+
+    r = cts.run_switch(src, '/home/takwerx/CloudTAK', run=fake)
+    assert r.returncode == 0 and len(calls) == 3
+    for argv, kw in calls:
+        assert isinstance(argv, list) and not kw.get('shell')              # never parsed by a shell
+        assert kw['cwd'] == '/home/takwerx/CloudTAK' and kw['env']['GIT_TERMINAL_PROMPT'] == '0'
+    assert calls[0][0][-4:] == ['remote', 'set-url', 'origin', 'https://github.com/dfndr13/CloudTAK.git']
+    assert calls[1][0][-5:] == ['fetch', '--depth', '1', 'origin', 'refs/heads/feature/fork-1']
+    assert calls[2][0][-3:] == ['checkout', '-f', 'FETCH_HEAD']
+    # the fetch fails (wrong branch name): the checkout never runs and the caller sees the failure
+    seen = []
+
+    def failing(argv, **kw):
+        seen.append(argv)
+        return R(1 if 'fetch' in argv else 0)
+
+    assert cts.run_switch(src, '/x', run=failing).returncode == 1
+    assert len(seen) == 2
+
+
+def test_local_clone_is_an_argument_list_with_the_branch_and_no_shell():
+    src = cts.resolve({'cloudtak_source': FORK})
+    got = {}
+    cts.run_clone(src, '/home/takwerx/CloudTAK', run=lambda argv, **kw: got.update(argv=argv, kw=kw))
+    assert got['argv'] == ['git', 'clone', '--depth', '1', '--branch', 'feature/fork-1',
+                           'https://github.com/dfndr13/CloudTAK.git', '/home/takwerx/CloudTAK']
+    assert not got['kw'].get('shell') and got['kw']['env']['GIT_TERMINAL_PROMPT'] == '0'
+
+
+def test_deploy_and_update_run_the_fork_git_steps_without_a_shell():
+    for fn in ('run_cloudtak_deploy', 'run_cloudtak_update'):
+        s = _src(fn)
+        assert '_cts.run_switch(_src' in s or '_cts.run_clone(_src' in s
+        assert "subprocess.run(f'cd {shlex.quote(cloudtak_dir)} && ' + _cts.switch_cmd" not in s
+
+
 # ── app.py: Deploy and Update use the setting ────────────────────────────────
 
 @pytest.mark.parametrize('fn', ['run_cloudtak_deploy', 'run_cloudtak_update'])
@@ -196,7 +243,7 @@ def test_deploy_and_update_resolve_the_source_and_never_look_up_a_release_for_a_
     s = _src(fn)
     assert '_src = _cts.resolve(settings)' in s
     assert "if _src['custom']" in s or "_src['custom']" in s
-    assert '_cts.switch_cmd(_src' in s
+    assert '_cts.run_switch(_src' in s or '_cts.switch_cmd(_src' in s   # local: no shell; remote: over SSH
     assert '_cloudtak_note_source_applied(_src' in s
 
 

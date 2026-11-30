@@ -64011,8 +64011,7 @@ def run_cloudtak_deploy(cfg=None):
                 plog(f"  ~/CloudTAK exists — updating in place to {_src['label'] if _src['custom'] else (release_tag or 'latest')} (preserving data)...")
                 _cloudtak_git_prep(cloudtak_dir, plog)
                 if _src['custom']:
-                    r = subprocess.run(f'cd {shlex.quote(cloudtak_dir)} && ' + _cts.switch_cmd(_src, cloudtak_dir),
-                                       shell=True, capture_output=True, text=True, timeout=300)
+                    r = _cts.run_switch(_src, cloudtak_dir, timeout=300)   # no shell
                 elif release_tag:
                     r = subprocess.run(
                         f'cd {cloudtak_dir} && '
@@ -64076,11 +64075,13 @@ def run_cloudtak_deploy(cfg=None):
             plog(f"  Cloning from GitHub (shallow, {tag_label})...")
             clone_timeout = 600  # 10 min — VPS→GitHub can be slow
             branch_flag = f' --branch {release_tag}' if release_tag else ''
-            clone_cmd = (_cts.clone_cmd(_src, cloudtak_dir) if _src['custom'] else
-                         f'git clone --depth 1{branch_flag} https://github.com/dfpc-coe/CloudTAK.git {cloudtak_dir}')
+            clone_cmd = f'git clone --depth 1{branch_flag} https://github.com/dfpc-coe/CloudTAK.git {cloudtak_dir}'
             for attempt in range(2):
                 try:
-                    r = subprocess.run(clone_cmd, shell=True, capture_output=True, text=True, timeout=clone_timeout)
+                    if _src['custom']:
+                        r = _cts.run_clone(_src, cloudtak_dir, timeout=clone_timeout)   # ops #1273: no shell
+                    else:
+                        r = subprocess.run(clone_cmd, shell=True, capture_output=True, text=True, timeout=clone_timeout)
                     if r.returncode == 0:
                         break
                     plog(f"✗ Clone failed: {r.stderr.strip()[:200]}")
@@ -64133,7 +64134,7 @@ def run_cloudtak_deploy(cfg=None):
             _keep = _cloudtak_keep_aside(cloudtak_dir)
             subprocess.run(f'rm -rf {cloudtak_dir}', shell=True, capture_output=True, timeout=30)
             if _src['custom']:
-                r = subprocess.run(_cts.clone_cmd(_src, cloudtak_dir), shell=True, capture_output=True, text=True, timeout=600)
+                r = _cts.run_clone(_src, cloudtak_dir, timeout=600)   # no shell
             else:
                 _rclone_tag = release_tag if 'release_tag' in dir() else _get_cloudtak_target_release_tag()
                 _rclone_branch = f' --branch {_rclone_tag}' if _rclone_tag else ''
@@ -66339,8 +66340,7 @@ def run_cloudtak_update():
             prev_sha = (_prev.stdout or '').strip() if _prev.returncode == 0 else ''
             _cloudtak_git_prep(cloudtak_dir, plog)
             if _src['custom']:
-                r = subprocess.run(f'cd {shlex.quote(cloudtak_dir)} && ' + _cts.switch_cmd(_src, cloudtak_dir),
-                                   shell=True, capture_output=True, text=True, timeout=300)
+                r = _cts.run_switch(_src, cloudtak_dir, timeout=300)   # no shell
             elif release_tag:
                 r = subprocess.run(
                     f'cd {cloudtak_dir} && '
