@@ -3488,6 +3488,41 @@ def _mod_results_failing(prefix):
 # Every module page can show its last failure: {{ module_last_result('authentik') }}.
 app.jinja_env.globals['module_last_result'] = _mod_result_last
 app.jinja_env.globals['module_results_failing'] = _mod_results_failing
+
+
+def _remote_link_address_kind(host):
+    """ops #1529: what kind of address a module's remote host is: 'public', 'private',
+    'name' (a host name: this box cannot tell without a lookup) or '' (none).
+
+    The link between the console and a module on a remote host is meant for a private
+    network (docs/INSTALL.md, "Remote deployment and firewalls"). 'public' is an address the
+    internet routes (ipaddress.is_global). RFC 1918, loopback, link-local, unique-local IPv6
+    and the 100.64.0.0/10 range VPN overlays use (Tailscale, NetBird) are 'private'."""
+    h = (host or '').strip().strip('[]')
+    if not h:
+        return ''
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return 'name'
+    return 'public' if addr.is_global else 'private'
+
+
+def _remote_link_public_host(deployment_key):
+    """ops #1529: the remote host of a module (settings key, e.g. 'authentik_deployment')
+    when that module runs on a remote host with a PUBLIC address, else ''. The module page
+    shows a warning for it (templates/_remote_link_notice.html). Never raises."""
+    try:
+        cfg = _get_module_deployment_config(load_settings(), deployment_key)
+        if cfg.get('target_mode') != 'remote':
+            return ''
+        host = (cfg.get('remote', {}).get('host') or '').strip()
+        return host if _remote_link_address_kind(host) == 'public' else ''
+    except Exception:
+        return ''
+
+
+app.jinja_env.globals['remote_link_public_host'] = _remote_link_public_host
 # This process just started, so nothing can still be running: an entry left `running` was cut off
 # by a console restart (the 24 h recycle, Update Now, a module's own restart). Say so on its card.
 _mod_results_mark_interrupted()
@@ -73958,6 +73993,85 @@ def _remote_module_peer_ips(settings, own_key):
     return sorted(out)
 
 
+def _remote_console_allow_ips(deploy_cfg, settings, extra_allow=()):
+    """ops #1529: IPv4s that may reach the console-only ports of a remote module host, for its
+    HOST firewall (ufw / firewalld). The same list the port guard uses
+    (_remote_docker_port_guard): the console as the remote box sees it over SSH ($SSH_CLIENT,
+    right for a console that reaches it on a private address), Settings → Server IP, and
+    `extra_allow` (peer module hosts). Sorted, no repeats; anything that is not an IPv4
+    address is left out, so nothing but digits and dots reaches a shell line."""
+    allow = []
+    _ok, _out = _module_run(deploy_cfg, 'echo "SSHSRC ${SSH_CLIENT%% *}"', timeout=20)
+    for _ln in (_out or '').splitlines():
+        if _ln.startswith('SSHSRC '):
+            allow.append(_ln[7:].strip())
+    allow.append(_fedhub_caddy_source_ip(settings) or '')
+    allow.extend(extra_allow or ())
+    _ips = set()
+    for _a in allow:
+        try:
+            _ips.add(str(ipaddress.IPv4Address(_a)))
+        except ValueError:
+            pass
+    return sorted(_ips)
+
+
+# ops #1529: the ports of a remote Authentik that only the console (and a peer module host)
+# may reach through the remote box's own firewall. 9443 is refused for everyone (v0.9.12).
+REMOTE_AUTHENTIK_HOST_FW_PORTS = (389, 636, 9090)
+
+
+def _remote_authentik_host_fw_sh(allow_ips, enable=True):
+    """ops #1529: shell for the remote Authentik box's own firewall (ufw or firewalld).
+
+    This firewall is the second gate behind the DOCKER-USER port guard (ops #631) and gets the
+    same kinds of sources as the port guard (_remote_console_allow_ips):
+      * each address in `allow_ips` may reach 389, 636 and 9090;
+      * a port rule for those ports that names no source is removed;
+      * no address at all: no allow rule, same as the port guard.
+    enable=True (the deploy, as before): ufw is turned on, with SSH on 22 allowed first.
+    enable=False (Update config): the rules are written and ufw is left on or off as it is.
+    `allow_ips` are re-checked as IPv4 here. NON-ROOT-COMMANDS: ufw, firewall-cmd."""
+    ips = sorted({str(ipaddress.IPv4Address(ip)) for ip in allow_ips})
+    ports = REMOTE_AUTHENTIK_HOST_FW_PORTS
+    # ufw takes the first rule that matches. A deny left by an earlier deploy would sit above
+    # an allow added now (a new console or peer address), so each deny is removed first and
+    # put back after the allow rules.
+    ufw = ['sudo ufw allow 22/tcp 2>/dev/null'] if enable else []
+    ufw += [f'sudo ufw delete allow {p}/tcp 2>/dev/null' for p in ports]
+    ufw += [f'sudo ufw delete deny {p}/tcp 2>/dev/null' for p in ports]
+    ufw += [f'sudo ufw allow from {ip} to any port {p} proto tcp 2>/dev/null'
+            for ip in ips for p in ports]
+    ufw += [f'sudo ufw deny {p}/tcp 2>/dev/null' for p in ports + (9443,)]
+    ufw += ['sudo ufw --force enable 2>/dev/null'] if enable else []
+    ufw += ['sudo ufw reload 2>/dev/null']
+    fwd = [f'sudo firewall-cmd --permanent --remove-port={p}/tcp 2>/dev/null' for p in ports]
+    fwd += [f'sudo firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address={ip} '
+            f'port port={p} protocol=tcp accept" 2>/dev/null' for ip in ips for p in ports]
+    fwd += ['sudo firewall-cmd --reload 2>/dev/null']
+    return ('command -v ufw >/dev/null 2>&1 && (' + '; '.join(ufw) + '); '
+            'command -v firewall-cmd >/dev/null 2>&1 && (' + '; '.join(fwd) + '); true')
+
+
+def _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=True):
+    """ops #1529: write the remote Authentik box's host firewall rules
+    (_remote_authentik_host_fw_sh) for the console and the peer module hosts, and say what
+    happened. Returns the addresses when the rules were written, None when the run failed."""
+    ips = _remote_console_allow_ips(
+        deploy_cfg, settings, extra_allow=_remote_module_peer_ips(settings, 'authentik_deployment'))
+    # One ufw call takes up to about a second on a small box, and there are 13 or more.
+    ok, out = _module_run(deploy_cfg, _remote_authentik_host_fw_sh(ips, enable=enable), timeout=120)
+    if not ok:
+        plog(f"⚠ Could not write the remote host's firewall rules for 389/636/9090: {(out or '').strip()[-200:]}")
+        return None
+    if ips:
+        plog(f"✓ Firewall hardened: 389/636/9090 source-scoped to {', '.join(ips)}; 9443 denied")
+    else:
+        plog("⚠ No console address found (SSH session or Settings → Server IP): 389/636/9090 stay "
+             "closed in the remote host's firewall. Fill Settings → Server IP.")
+    return ips
+
+
 def _remote_authentik_port_guard(deploy_cfg, settings, log_fn=None):
     """ops #631: lock a remote Authentik's published ports to the console (+ peer module hosts)."""
     return _remote_docker_port_guard(deploy_cfg, settings, 'authentik', REMOTE_AUTHENTIK_GUARD_PORTS,
@@ -78578,48 +78692,13 @@ networks:
     _caddy_apply_and_verify(plog, 'Authentik', (), settings)
 
     # v0.9.12 — remote Authentik firewall (security-hardened):
-    #   * 9090/9443 (Authentik HTTP/HTTPS): NOT opened publicly. Compose
-    #     binds these to 127.0.0.1 on the remote; Caddy on the remote
-    #     proxies them via the public FQDN (Authentik admin UI is reachable
-    #     at https://authentik.example.com → Caddy → loopback 9000).
-    #   * 389/636 (LDAP outpost): SOURCE-SCOPED to the console source IP
-    #     only. TAK Server on the console host queries the LDAP outpost
-    #     directly via `ldap://{remote_host}:389`, so we keep these reachable
-    #     from exactly that one IP — not from the general internet.
-    #   * Fallback (no source IP detected): legacy public-open behaviour,
-    #     so existing installs that don't have settings.server_ip filled
-    #     in keep working until the operator sets it.
-    _console_src_ip = _fedhub_caddy_source_ip(settings)
-    if _console_src_ip:
-        _ufw_block = (
-            'command -v ufw >/dev/null 2>&1 && (sudo ufw allow 22/tcp 2>/dev/null; '
-            f'sudo ufw allow from {_console_src_ip} to any port 389 proto tcp 2>/dev/null; '
-            f'sudo ufw allow from {_console_src_ip} to any port 636 proto tcp 2>/dev/null; '
-            f'sudo ufw allow from {_console_src_ip} to any port 9090 proto tcp 2>/dev/null; '
-            'sudo ufw deny 389/tcp 2>/dev/null; sudo ufw deny 636/tcp 2>/dev/null; '
-            'sudo ufw deny 9443/tcp 2>/dev/null; '
-            'sudo ufw --force enable 2>/dev/null; sudo ufw reload 2>/dev/null); '
-            'command -v firewall-cmd >/dev/null 2>&1 && ('
-            f'sudo firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address={_console_src_ip} port port=389 protocol=tcp accept" 2>/dev/null; '
-            f'sudo firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address={_console_src_ip} port port=636 protocol=tcp accept" 2>/dev/null; '
-            f'sudo firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address={_console_src_ip} port port=9090 protocol=tcp accept" 2>/dev/null; '
-            'sudo firewall-cmd --reload 2>/dev/null); true'
-        )
-        plog(f"✓ Firewall hardened: 389/636/9090 source-scoped to console IP {_console_src_ip}; 9443 denied")
-    else:
-        _ufw_block = (
-            'command -v ufw >/dev/null 2>&1 && (sudo ufw allow 22/tcp 2>/dev/null; '
-            'sudo ufw allow 389/tcp 2>/dev/null; sudo ufw allow 636/tcp 2>/dev/null; '
-            'sudo ufw allow 9090/tcp 2>/dev/null; '
-            'sudo ufw deny 9443/tcp 2>/dev/null; '
-            'sudo ufw --force enable 2>/dev/null; sudo ufw reload 2>/dev/null); '
-            'command -v firewall-cmd >/dev/null 2>&1 && (sudo firewall-cmd --permanent --add-port=389/tcp 2>/dev/null; '
-            'sudo firewall-cmd --permanent --add-port=636/tcp 2>/dev/null; '
-            'sudo firewall-cmd --permanent --add-port=9090/tcp 2>/dev/null; '
-            'sudo firewall-cmd --reload 2>/dev/null); true'
-        )
-        plog("⚠ No console source IP set (Settings → Server IP) — 389/636/9090 left public. Fill Server IP to enable source-scoping.")
-    _module_run(deploy_cfg, _ufw_block, timeout=20)
+    #   * 9443 (Authentik HTTPS): NOT opened. Compose binds it to 127.0.0.1 on the remote.
+    #   * 9090 (Caddy's upstream and the console's API calls) and 389/636 (LDAP outpost;
+    #     TAK Server on the console host binds `ldap://{remote_host}:389`): SOURCE-SCOPED
+    #     to the console (and a peer module host), never the general internet.
+    #   * ops #1529: the addresses are the port guard's kinds of sources (the console as
+    #     this box sees it over SSH, Settings → Server IP, peer module hosts).
+    _remote_authentik_host_fw(deploy_cfg, settings, plog)
 
     # v0.9.30: stamp settings.authentik_trusted_proxy_cidrs_fix so the fail2ban
     # Marketplace install can pass its prereq guard in the same session as this
@@ -78673,6 +78752,9 @@ def _run_authentik_reconfigure_remote(settings, deploy_cfg, plog, issues=None, n
     plog(f"  Target: {host}")
     # ops #631: (re)lock 9090 and LDAP 389/636 to the console before compose up.
     _remote_authentik_port_guard(deploy_cfg, settings, log_fn=plog)
+    # ops #1529: and give the box's own firewall the same sources. This is the road for a box
+    # deployed earlier (a new Deploy starts Authentik from empty). ufw stays on or off as it is.
+    _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=False)
     _module_run(deploy_cfg, 'cd ~/authentik && docker compose up -d 2>&1', timeout=120, log_fn=plog)
     plog("  Ensured containers are up on remote")
     fqdn = settings.get('fqdn', '')

@@ -1,0 +1,22 @@
+{# ops #1529: notes about the link between this console and a module on a remote host.
+   Both are server-rendered, no script:
+   remote_link_note()             the standing note inside a module's "On a remote host (SSH)"
+                                  fields: use a private network.
+   remote_link_warning(key, name) a banner at the top of the module page when the saved remote
+                                  host is a PUBLIC address (remote_link_public_host, a Jinja
+                                  global from app.py; key is the settings key). #}
+{% macro remote_link_note() %}
+<div class="remote-link-note" style="margin:12px 0;padding:10px 14px;border:1px solid rgba(245,158,11,0.5);border-radius:8px;background:rgba(245,158,11,0.08);font-size:12px;line-height:1.6;color:var(--text-secondary)">
+<strong style="color:#f59e0b">&#9888; The link between this server and the remote host is not encrypted.</strong>
+Use it only on a private network: put both servers on the same LAN or VPC, or on a VPN, and type the private address of the remote host above.
+</div>
+{% endmacro %}
+{% macro remote_link_warning(key, name) %}
+{% set _rl_host = remote_link_public_host(key) if remote_link_public_host is defined else '' %}
+{% if _rl_host %}
+<div class="remote-link-warning" style="background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.5);border-radius:12px;padding:14px 20px;margin-bottom:16px;font-family:'JetBrains Mono',monospace">
+<div style="font-size:13px;font-weight:600;color:var(--red)">&#9888; {{ name }} runs on {{ _rl_host }}, a public address</div>
+<div style="font-size:11px;color:var(--text-secondary);margin-top:6px;line-height:1.6">The link between this server and that host is not encrypted. Put both servers on the same private network (LAN, VPC or VPN) and use the private address of the remote host. See <strong>Remote deployment and firewalls</strong> in the install guide.</div>
+</div>
+{% endif %}
+{% endmacro %}
