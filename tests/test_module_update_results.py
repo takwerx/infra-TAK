@@ -108,7 +108,7 @@ def test_versions_filled_in_after_start_survive_the_finish(h):
 def test_cloudtak_update_records_from_and_to():
     body = APP[APP.index('def run_cloudtak_update('):]
     body = body[:body.index('\ndef ', 1)]
-    assert "_mod_result_versions('cloudtak', frm=from_ver, to=(release_tag or '').lstrip('vV'))" in body
+    assert "_mod_result_versions('cloudtak', frm=from_ver, to=(release_tag if _src['custom'] else (release_tag or '').lstrip('vV')))" in body
     assert body.index('_mod_result_versions(') < body.index('Step 2/3')
 
 

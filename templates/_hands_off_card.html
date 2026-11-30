@@ -1,4 +1,5 @@
 {# ops #1273: per-module "hands off" switch. Needs ho_module, ho_name, ho_on from the page route. #}
+{% if ho_name is defined %}
 <div class="card" id="hands-off-card" data-module="{{ ho_module }}" style="margin-top:16px">
   <div class="card-title">Hands off</div>
   <p style="font-size:13px;color:var(--text-secondary);margin:0 0 10px 0">
@@ -36,3 +37,4 @@
   });
 })();
 </script>
+{% endif %}
