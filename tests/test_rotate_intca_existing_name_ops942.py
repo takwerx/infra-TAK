@@ -197,6 +197,15 @@ class Box:
                 exec(compile(src, 'app.py', 'exec'), ns)
         ns['datetime'] = __import__('datetime').datetime
         ns['html'] = __import__('html')
+        # ops #1528: the route checks a new certificate password before it saves it
+        for name in ('_CERT_PASS_SAFE_RE', '_CERT_PASS_RULE_MSG'):
+            for node in TREE.body:
+                if isinstance(node, ast.Assign) and any(getattr(t, 'id', None) == name for t in node.targets):
+                    exec(compile(ast.get_source_segment(APP, node), 'app.py', 'exec'), ns)
+        for name in ('_validate_cert_password', '_cert_password_error'):
+            src = _func(name, required=False)
+            if src:
+                exec(compile(src, 'app.py', 'exec'), ns)
         src = _func('takserver_rotate_intca').replace("'/opt/tak/certs/files'", '_CERT_FILES_DIR')
         exec(compile(src, 'app.py', 'exec'), ns)
         self.ns = ns
