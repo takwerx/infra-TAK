@@ -70690,7 +70690,11 @@ def _ensure_authentik_fedhub_proxy_app(fqdn, ak_token, plog=None, flow_pk=None, 
 def _ensure_authentik_console_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_pk=None, ak_url=None):
     """Create infra-TAK Console proxy providers (infratak + console) and applications in Authentik, add to embedded outpost.
     When flow_pk/inv_flow_pk are provided (e.g. from Step 12), use them. Otherwise wait for flows (e.g. when called from Caddy save).
-    ak_url overrides the default 127.0.0.1:9090 — pass the remote host URL for remote Authentik deployments."""
+    ak_url overrides the address of the Authentik API. When it is not passed, the address comes from the
+    saved Authentik deployment (the remote host for a remote Authentik, 127.0.0.1:9090 otherwise), the
+    same as every sibling step (_get_authentik_api_url). ops #1535: with a fixed 127.0.0.1:9090 default,
+    Update config on a remote Authentik asked the console box for the flows, waited 3 minutes and ended
+    "No authorization/invalidation flow ... 1 step(s) did not complete"."""
     if not fqdn or not ak_token:
         return False
     def log(msg):
@@ -70698,6 +70702,11 @@ def _ensure_authentik_console_app(fqdn, ak_token, plog=None, flow_pk=None, inv_f
             plog(msg)
     import urllib.request as _urlreq
     _ak_headers = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
+    if not ak_url:
+        try:
+            ak_url = _get_authentik_api_url(load_settings())
+        except Exception:
+            ak_url = None
     _ak_url = ak_url or 'http://127.0.0.1:9090'
 
     try:
