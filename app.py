@@ -112331,8 +112331,6 @@ def _apt_chain_run(cmds, timeout, **kw):
 # twice, and an install first refreshes the lists when the box's own Ubuntu host has none.
 _APT_LISTS_DIR = '/var/lib/apt/lists'
 _APT_INDEX_RE = re.compile(r'_Packages(?:\.[A-Za-z0-9]+)?$')
-_APT_ENSURE_STATE = {'skip_until': 0.0}
-_APT_ENSURE_RECHECK_S = 600
 
 
 def _apt_active_ubuntu_host():
@@ -112373,28 +112371,28 @@ def _apt_lists_missing(lists_dir=None):
     return False
 
 
-def _apt_update_tries(tries=2, timeout=180):
-    """`apt-get update` up to `tries` times; True as soon as one run exits 0. Never raises."""
-    for _ in range(tries):
-        try:
-            if _apt_chain_run([['apt-get', 'update', '-qq']], timeout).returncode == 0:
-                return True
-        except Exception:
-            pass
-    return False
+def _apt_update_once(timeout=180):
+    """One `apt-get update`; True when it exited 0. Never raises. The exit code alone proves
+    nothing: apt 2.4 (Ubuntu 22.04) exits 0 when every host refused the connection and only prints
+    warnings (seen in a container, ops #1545). Callers also look at the list files."""
+    try:
+        return _apt_chain_run([['apt-get', 'update', '-qq']], timeout).returncode == 0
+    except Exception:
+        return False
 
 
 def _apt_refresh_after_restore(log_fn=None):
-    """The `apt-get update` that follows putting the operator's sources back (ops #1545). Its result
-    is read: one more try on a failure, and when the box is left with no package list for its own
-    host the log says so in plain words. Never raises."""
+    """The `apt-get update` that follows putting the operator's sources back (ops #1545). A try
+    counts only when it exited 0 AND the box has a package list for its own host. One more try on
+    a failure; when the box is still left with no list, the log says so in plain words. Never raises."""
     log = log_fn or (lambda m: None)
     try:
-        if _apt_update_tries(2, 180):
-            return True
+        for _ in range(2):
+            if _apt_update_once(180) and not _apt_lists_missing():
+                return True
         if _apt_lists_missing():
-            log("  ⚠ The package lists are empty: apt-get update failed twice after the apt sources were "
-                "put back. The next package install refreshes them first.")
+            log("  ⚠ The package lists are empty: apt-get update did not bring them back after the apt "
+                "sources were put back. The next package install refreshes them first.")
         else:
             log("  ⚠ apt-get update failed twice after the apt sources were put back. "
                 "The package lists may be out of date.")
@@ -112405,20 +112403,19 @@ def _apt_refresh_after_restore(log_fn=None):
 
 def _apt_ensure_lists(log_fn=None):
     """Before an apt install: when apt has no package index for the box's own host, run
-    `apt-get update` once first (ops #1545). A failed update never stops the install, which then
-    reports its own error as before. When the update worked but the check still says missing (a
-    source layout this check does not read), it is not repeated for 10 minutes. Never raises."""
+    `apt-get update` once first (ops #1545). A failed refresh never stops the install, which then
+    reports its own error as before. True when the box has its lists afterwards. Never raises."""
     try:
-        if time.time() < _APT_ENSURE_STATE['skip_until'] or not _apt_lists_missing():
+        if not _apt_lists_missing():
             return True
         if log_fn:
             log_fn("  The apt package lists are empty. Refreshing them before the install.")
-        if not _apt_update_tries(1, 180):
-            if log_fn:
-                log_fn("  ⚠ apt-get update failed. The install may say it cannot find the package.")
-            return False
+        _apt_update_once(180)
         if _apt_lists_missing():
-            _APT_ENSURE_STATE['skip_until'] = time.time() + _APT_ENSURE_RECHECK_S
+            if log_fn:
+                log_fn("  ⚠ apt-get update did not bring the package lists back. "
+                       "The install may say it cannot find the package.")
+            return False
         return True
     except Exception:
         return False

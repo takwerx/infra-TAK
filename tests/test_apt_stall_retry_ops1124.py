@@ -77,8 +77,8 @@ NAMES = (
     '_apt_probe_kbs', '_apt_mirror_ok', '_apt_pick_mirror', '_apt_switch_ubuntu_hosts',
     '_apt_restore_sources', '_apt_stalled', '_APT_TRANSIENT_RE', '_apt_failure_is_transient', '_apt_broker_env', '_apt_chain_run', '_apt_retry_stalled', '_pkg_install',
     # ops #1545: the check before an install and the read of the restore update
-    '_APT_LISTS_DIR', '_APT_INDEX_RE', '_APT_ENSURE_STATE', '_APT_ENSURE_RECHECK_S',
-    '_apt_active_ubuntu_host', '_apt_lists_missing', '_apt_update_tries',
+    '_APT_LISTS_DIR', '_APT_INDEX_RE',
+    '_apt_active_ubuntu_host', '_apt_lists_missing', '_apt_update_once',
     '_apt_refresh_after_restore', '_apt_ensure_lists',
 )
 

@@ -72,8 +72,8 @@ NAMES = (
     '_apt_probe_kbs', '_apt_mirror_ok', '_apt_pick_mirror', '_apt_switch_ubuntu_hosts',
     '_apt_restore_sources', '_apt_stalled', '_APT_TRANSIENT_RE', '_apt_failure_is_transient',
     '_apt_broker_env', '_apt_chain_run', '_apt_retry_stalled', '_pkg_install',
-    '_APT_LISTS_DIR', '_APT_INDEX_RE', '_APT_ENSURE_STATE', '_APT_ENSURE_RECHECK_S',
-    '_apt_active_ubuntu_host', '_apt_lists_missing', '_apt_update_tries',
+    '_APT_LISTS_DIR', '_APT_INDEX_RE',
+    '_apt_active_ubuntu_host', '_apt_lists_missing', '_apt_update_once',
     '_apt_refresh_after_restore', '_apt_ensure_lists', '_apt_run_waiting',
 )
 
@@ -82,7 +82,7 @@ class Box:
     """A fake Ubuntu box. `down` is the number of apt-get update calls that fail while the box's
     sources name STALLED (the host that stalled); every other host answers."""
 
-    def __init__(self, installs, down=0, ubuntu=True, pkg_mgr='apt', lists=True, sources=None):
+    def __init__(self, installs, down=0, ubuntu=True, pkg_mgr='apt', lists=True, sources=None, down_rc=100):
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix='ops1545-'))
         self.src = self.dir / 'sources.list'
         self.src.write_text(JAMMY_LIST if sources is None else sources)
@@ -97,6 +97,7 @@ class Box:
             self._write_lists(STALLED)
         self.installs = list(installs)       # 'timeout' or 'auto' (apt decides from the lists), in turn
         self.down = down
+        self.down_rc = down_rc               # 100, or 0: apt 2.4 on Ubuntu 22.04 exits 0 when every host refused
         self.events = []
         self.logs = []
         ns = {
@@ -129,7 +130,7 @@ class Box:
         hosts = self.hosts()
         if STALLED in hosts and self.down > 0:
             self.down -= 1
-            return subprocess.CompletedProcess([], 100, '', 'E: Failed to fetch ... Connection timed out')
+            return subprocess.CompletedProcess([], self.down_rc, '', 'W: Failed to fetch ... Connection timed out')
         for p in self.lists.iterdir():                       # a good update cleans lists of hosts no longer used
             if p.name.endswith('_Packages') and not p.name.startswith(tuple(h + '_' for h in hosts)) \
                     and p.name != PGDG_INDEX:
@@ -277,7 +278,7 @@ def test_empty_lists_before_an_install_are_refreshed_first_and_a_failed_refresh_
         ok, out = box.install()
         assert ok is False and 'Unable to locate package' in out       # same error as before, from apt itself
         assert box.events == ['update', 'install']                     # the install still ran
-        assert any('apt-get update failed' in m for m in box.logs), box.logs
+        assert any('did not bring the package lists back' in m for m in box.logs), box.logs
     finally:
         box.close()
 
@@ -353,15 +354,21 @@ def test_a_box_that_is_not_ubuntu_only_asks_for_any_index():
         box.close()
 
 
-def test_when_the_check_stays_wrong_after_a_good_update_it_is_not_repeated_for_ten_minutes():
-    # a source layout the check cannot read: the update works, the check still says missing
-    box = Box(installs=['auto'], lists=False)
+def test_an_update_that_exits_zero_but_brings_no_lists_back_counts_as_failed():
+    # apt 2.4 on Ubuntu 22.04, seen in a container: every host refused the connection, apt printed
+    # warnings and exited 0, and the box had no lists. The exit code alone must not count as a refresh.
+    box = Box(installs=['timeout', 'auto'], down=2, down_rc=0)
     try:
-        box.ns['_apt_update_tries'] = lambda tries=2, timeout=180: box.events.append('update') or True
-        box.ns['_apt_ensure_lists'](box.logs.append)
-        box.ns['_apt_ensure_lists'](box.logs.append)
-        assert box.events.count('update') == 1
-        assert box.ns['_APT_ENSURE_STATE']['skip_until'] > time.time()
+        box.install(['wget'])
+        assert box.events.count('update') == 3                         # swap, restore, restore again
+        assert any('package lists are empty' in m for m in box.logs), box.logs
+        box.down = 2
+        box.logs.clear()
+        assert box.ns['_apt_ensure_lists'](box.logs.append) is False   # still down: update exits 0, still no lists
+        assert any('did not bring the package lists back' in m for m in box.logs), box.logs
+        box.down = 0
+        assert box.ns['_apt_ensure_lists'](box.logs.append) is True
+        assert box._have_lists_for_own_host()
     finally:
         box.close()
 
@@ -398,7 +405,7 @@ def test_the_check_never_raises():
             raise RuntimeError('boom')
         box.ns['_apt_lists_missing'] = boom
         assert box.ns['_apt_ensure_lists'](box.logs.append) is False
-        box.ns['_apt_update_tries'] = boom
+        box.ns['_apt_update_once'] = boom
         assert box.ns['_apt_refresh_after_restore'](box.logs.append) is False
     finally:
         box.close()
