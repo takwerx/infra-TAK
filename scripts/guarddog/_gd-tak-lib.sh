@@ -694,3 +694,126 @@ gd_heal_compose_strays() {
     fi
   done < <(gd_compose_strays "$_project")
 }
+
+# ---------------------------------------------------------------------------
+# ops #1486: TAK's database is a MANAGED / external one (Azure Flexible Server, RDS, or any
+# host named in CoreConfig.xml) and Guard Dog has no SSH path to it.
+#
+# Field (CORAZ, 10.4.10-alpha): TAK ran on an Azure managed PostgreSQL, the box still had an
+# old local PostgreSQL 15 cluster online that TAK does not use, and tak-cotdb-watch.sh asked
+# THAT cluster. Its one old row read as "retention is not deleting" and a false email went out
+# every day; the real database, 30 days old at most, was never looked at. tak-retention-guard.sh
+# already stood down on this shape (GH #98) and the console's CoT card reads it over TCP
+# (ops #668). These helpers give the other CoT scripts the same two answers.
+#
+# gd_db_is_managed  -> 0 when the database TAK uses is on another machine and is not a database
+# container on this box. Callers ask their OWN ssh path first (two-server keeps SSH). Same
+# evidence order as gd_db_running(): a running database container is the database whatever
+# CoreConfig's hostname looks like (a docker alias reads as remote), and a stopped one is a
+# real outage, not a managed database.
+# A host NAME that resolves to an address of THIS box is this box too: a database that is local
+# but named by the box's own FQDN or a CNAME must not stand the maintenance scripts down. (A
+# public address the box only reaches through NAT is not on an interface and still reads as
+# remote, as it already does in gd_db_is_remote for tak-retention-guard.sh.)
+gd_db_is_managed() {
+  local _st _h _a
+  _st="$(gd_db_container_state)"
+  [ "$_st" = "true" ] && return 1
+  [ "$_st" = "false" ] && gd_is_container && return 1
+  gd_db_is_remote || return 1
+  _h="$(gd_db_host)"
+  for _a in $(getent ahosts "$_h" 2>/dev/null | awk '{print $1}' | sort -u); do
+    ip -o addr show 2>/dev/null | grep -qwF -- "$_a" && return 1
+  done
+  return 0
+}
+
+# gd_psql_client  -> path of a REAL psql client for a TCP connection, or rc 1 when there is none.
+# Versioned binaries first, the bare `psql` last. On Debian/Ubuntu /usr/bin/psql is pg_wrapper:
+# it picks the version from the default LOCAL cluster and dies on a box whose database lives
+# elsewhere ("Invalid data directory for cluster 15 main", CORAZ 2026-09-18). On RHEL the PGDG
+# client is /usr/pgsql-<v>/bin/psql and is not on a systemd unit's PATH. Same lookup as the
+# console's _psql_client_bin(). GD_PSQL_CANDIDATES is a variable only so a test can point it.
+GD_PSQL_CANDIDATES="${GD_PSQL_CANDIDATES:-/usr/lib/postgresql/*/bin/psql /usr/pgsql-*/bin/psql}"
+gd_psql_client() {
+  local c
+  for c in $(ls -d $GD_PSQL_CANDIDATES 2>/dev/null | sort -V -r); do
+    [ -x "$c" ] && { echo "$c"; return 0; }
+  done
+  c="$(command -v psql 2>/dev/null)" || return 1
+  case "$(readlink -f "$c" 2>/dev/null)" in *pg_wrapper*) return 1 ;; esac
+  echo "$c"
+}
+
+# gd_remote_psql_scalar "<sql>"  -> -t -A scalar from the database TAK Server itself uses, over TCP.
+# The host, port, database, user and password come from the <connection> element of the live
+# CoreConfig.xml: what the TAK JVM authenticates with, so it is right on a managed endpoint that
+# has no local postgres at all. The password goes to psql through the environment, never argv
+# (ps) and never a log. The element is read with a real XML parser (a quote or a > inside a
+# password, an &apos; escape and a commented-out old <connection> all read the way TAK reads them).
+# TLS follows what TAK itself is told on that <connection>: the sslMode and sslRootCert
+# attributes (TAK Server Config Guide, Appendix D; infra-TAK pins verify-full on a split box) or
+# the sslmode / sslrootcert parameters of the JDBC URL go to psql as PGSSLMODE and PGSSLROOTCERT,
+# so this read is never weaker than TAK's own link. When TAK is told nothing the read still
+# requires TLS (sslmode=require): every managed provider insists on it, and a root-run job must
+# not send a database password in the clear to a host across a network. It does not verify the
+# certificate unless TAK is told to.
+# The caller sends console-authored, fixed SQL only. Return codes: 0 ok, 90 CoreConfig has no
+# usable host/password, 127 no psql client, otherwise psql's own (124 = timed out, 1 = psql
+# failed, 2 = the connection or login failed). 90 is NOT 2 on purpose: psql itself exits 2 when
+# the connection goes bad (wrong password, server down), and a first version that used 2 for
+# "no credentials" told the operator their CoreConfig was empty when the server was just down.
+# The reader is kept in a variable and run with `python3 -c`, not as a heredoc inside <( ):
+# bash 3.2 (the Studio, where these scripts are tested) mis-scans quotes in that shape.
+read -r -d '' _GD_CC_CONN_PY <<'PY' || true
+import re, sys
+import xml.etree.ElementTree as ET
+MODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
+host = port = db = user = pw = sslmode = sslroot = ""
+try:
+    cc = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+    cc = re.sub(r"<!--.*?-->", "", cc, flags=re.S)
+    for m in re.finditer(r"<connection\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>", cc):
+        tag = m.group(0)
+        a = ET.fromstring(tag if tag.endswith("/>") else tag + "</connection>").attrib
+        u = re.match(r"jdbc:postgresql://([^:/?]+)(?::(\d+))?/([A-Za-z0-9_]+)(?:\?(.*))?$", a.get("url", ""))
+        if not u:
+            continue
+        host, port, db = u.group(1), u.group(2) or "", u.group(3)
+        user, pw = a.get("username", ""), a.get("password", "")
+        q = dict(kv.partition("=")[::2] for kv in (u.group(4) or "").split("&") if kv)
+        sslmode = a.get("sslMode", "") or q.get("sslmode", "")
+        sslroot = a.get("sslRootCert", "") or q.get("sslrootcert", "")
+        break
+except Exception:
+    pass
+if sslmode not in MODES:
+    sslmode = "require"
+if not re.fullmatch(r"[A-Za-z0-9_./-]+", sslroot or ""):
+    sslroot = ""
+for v in (host, port or "5432", db or "cot", user or "martiuser", pw, sslmode, sslroot):
+    print(v.replace("\n", " ").replace("\r", " "))
+PY
+gd_remote_psql_scalar() {
+  local _sql="$1" _h="" _p="" _d="" _u="" _pw="" _ssl="" _root="" _psql
+  {
+    IFS= read -r _h
+    IFS= read -r _p
+    IFS= read -r _d
+    IFS= read -r _u
+    IFS= read -r _pw
+    IFS= read -r _ssl
+    IFS= read -r _root
+  } < <(python3 -I -c "$_GD_CC_CONN_PY" /opt/tak/CoreConfig.xml)
+  [ -n "$_h" ] && [ -n "$_pw" ] || return 90
+  case "$_p" in ''|*[!0-9]*) _p=5432 ;; esac
+  _psql="$(gd_psql_client)" || return 127
+  # A subshell: the password and the TLS settings reach psql through ITS environment only, and
+  # never leak into the calling script's.
+  (
+    export PGPASSWORD="$_pw" PGCONNECT_TIMEOUT=10
+    [ -n "$_ssl" ] && export PGSSLMODE="$_ssl"
+    [ -n "$_root" ] && export PGSSLROOTCERT="$_root"
+    exec timeout 30 "$_psql" -X -h "$_h" -p "$_p" -U "$_u" -d "$_d" -t -A -c "$_sql"
+  ) 2>/dev/null
+}
