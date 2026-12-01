@@ -50,6 +50,7 @@ def _ns(cap=14):
     assert '_cloudtak_tag_for_minio_store' in {n.name for n in body}, 'the hop helper is missing from app.py'
     ns = {'re': re, 'subprocess': subprocess, 'json': json, 'os': os,
           'CLOUDTAK_MAX_MAJOR': cap, 'CLOUDTAK_MINIO_HOP_MAJOR': 13,
+          'CLOUDTAK_MAX_VERSION': '99.0.0',  # the ceiling (ops #1523) has its own test file
           '_cloudtak_release_cache': {'tag': None, 'ts': 0}}
     exec(compile(ast.Module(body=body, type_ignores=[]), 'app.py', 'exec'), ns)
     return ns
