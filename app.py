@@ -51977,6 +51977,46 @@ def _heal_takportal_ssh_key(plog=None):
         return False
 
 
+# ops #1571 (infra-TAK #861): the portal reaches the host's sshd from its Docker networks. The TAK
+# Server deploy opens 22 to everyone, but an operator may narrow it to their admin addresses (ufw: default
+# deny, 22 only from Tailscale and admin IPs). Then the portal's SSH times out, and TAK Portal says
+# "SSH connected but privileged commands are not available" for a connection that never opened:
+# enrollment data packages fail and a new handshake changes nothing. Same shape as Email Relay's port 25
+# rule and the Node-RED datafeed rule (ops #1079), but source-scoped to the networks the portal is on
+# (the same CIDRs the portal key's from= allows), not all of 172.16.0.0/12.
+_TAKPORTAL_SSH_PORT = 22
+
+
+def _heal_takportal_ssh_firewall(plog=None):
+    """ops #1571: let TAK Portal's Docker networks (and only those) reach the host's sshd through the host
+    firewall. Runs where the portal is on this box with its key trusted; idempotent (ufw says "Skipping
+    adding existing rule"; firewalld says ALREADY_ENABLED), at every console start and after the portal's
+    SSH setup. Never adds trust (the key line is `_heal_takportal_ssh_key`'s), only opens the path the key
+    already limits. Returns the networks it asked the firewall to open. Never raises."""
+    def _say(m):
+        (plog or (lambda x: print(f"TAK Portal SSH firewall heal: {x}", flush=True)))(m)
+
+    opened = []
+    try:
+        pub = os.path.expanduser('~/TAK-Portal/data/ssh/tak_ssh_ed25519.pub')
+        if not os.path.isdir('/opt/tak') or not os.path.exists(pub) or not _takportal_web_running():
+            return opened
+        if _fw_backend() is None:
+            return opened
+        for src in _takportal_ssh_from_sources():
+            ok, msg = _fw_allow_from(src, _TAKPORTAL_SSH_PORT, 'tcp')
+            if ok:
+                opened.append(src)
+                _say(f'TAK Portal network {src} may reach SSH ({_TAKPORTAL_SSH_PORT}/tcp) on this host '
+                     f'(the portal builds enrollment data packages over it; the host firewall may have dropped it)')
+            else:
+                _say(f'⚠ could not open SSH ({_TAKPORTAL_SSH_PORT}/tcp) for TAK Portal network {src}: '
+                     f'{(msg or "").strip()[:120]}')
+    except Exception as _e:
+        _say(f'⚠ skipped: {str(_e)[:120]}')
+    return opened
+
+
 def _takportal_setup_ssh(log_fn=None):
     """Generate an ed25519 keypair, install it on the host, and copy it into the TAK Portal container.
 
@@ -52015,6 +52055,7 @@ def _takportal_setup_ssh(log_fn=None):
         with open(pub_key, 'r') as f:
             pub_content = f.read().strip()
         _takportal_trust_portal_key(pub_content, log_fn=log_fn)
+        _heal_takportal_ssh_firewall(log_fn)   # ops #1571: and the host firewall must let the portal's networks reach sshd
 
         # Copy keypair into running container
         _web = _takportal_ref()  # v10.1.59: the WEB service's container, resolved — not a name guess
@@ -86792,10 +86833,19 @@ _TAK_MESSAGING_WAIT_S = 600
 _TAK_MESSAGING_BACK_WAIT_S = 120
 _TAK_GROUPLESS_FUTILE_S = 21600
 # streak per connection uid; dropped: cn (lower case) → (epoch, uid) of our one drop; refused: uids TAK
-# would not drop (a ghost it still lists), never judged again; futile: cn → epoch of a messaging restart that
-# did not give that client its groups (not repeated for it within `_TAK_GROUPLESS_FUTILE_S`: one phone TAK
-# cannot look up must not restart messaging for everybody every 30 minutes).
-_tak_groupless = {'tak_start': None, 'seen': {}, 'dropped': {}, 'refused': set(), 'futile': {}}
+# would not drop (a ghost it still lists), never judged again. A messaging restart that did not give a client
+# its groups is kept in settings.json (`tak_messaging_heal.futile`, see `_tak_futile_update`): one phone TAK
+# cannot look up must not restart messaging for everybody every 30 minutes.
+#
+# ops #1571 (infra-TAK #861, 10.4.10, Nov 26-30): a Node-RED integration user stayed groupless after every
+# messaging restart, and the 6-hour retry restarted messaging for it for ever (8089 down ~30 s each time;
+# the in-memory record was also lost at every console update, so each update added a try 30 min later).
+# A restart that was followed by the SAME client reconnecting with no groups has proved that restarting
+# messaging does not fix that client. That record is now kept in settings.json (survives a console restart),
+# and for such a client the check gives up until it is seen WITH groups, or TAK Server itself restarts
+# (a new TAK start is new evidence: one more try). A client that had not reconnected 120 s after 8089 came
+# back (it may be offline: no proof) keeps the old 6-hour wait.
+_tak_groupless = {'tak_start': None, 'seen': {}, 'dropped': {}, 'refused': set()}
 
 
 def _tak_messaging_only_restart(plog, tag):
@@ -86857,6 +86907,56 @@ def _tak_messaging_restart_unclaim(prev):
         save_settings(s)
     except Exception:
         pass
+
+
+def _tak_futile_get():
+    """ops #1571: {cn (lower case): {'t': epoch of the messaging restart that did not give it its groups,
+    'back': True when the client had reconnected and was still groupless, 'tak_start': TAK Server's start
+    epoch then}} from settings.json. {} when there is none or it can't be read."""
+    try:
+        fut = (load_settings().get('tak_messaging_heal') or {}).get('futile')
+        return {str(k): v for k, v in fut.items() if isinstance(v, dict)} if isinstance(fut, dict) else {}
+    except Exception:
+        return {}
+
+
+def _tak_futile_update(add=None, clear=()):
+    """ops #1571: add and remove entries of `_tak_futile_get`. Writes settings.json only when something
+    changes. Never raises."""
+    try:
+        s = load_settings()
+        st = dict(s.get('tak_messaging_heal') or {})
+        raw = st.get('futile')
+        fut = {str(k): v for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+        before = dict(fut)
+        for cn in clear:
+            fut.pop(cn, None)
+        fut.update(add or {})
+        if fut == before and (raw is None or isinstance(raw, dict)):
+            return                        # nothing changed (a damaged value is replaced, below)
+        if fut:
+            st['futile'] = fut
+        else:
+            st.pop('futile', None)
+        s['tak_messaging_heal'] = st
+        save_settings(s)
+    except Exception:
+        pass
+
+
+def _tak_futile_skip(entry, now, tak_start):
+    """ops #1571: True when a messaging restart is not to be tried again for a client with this record.
+    'back' (it reconnected and was still groupless: restarting messaging is proven not to help it): until
+    it is seen with groups (the check clears the record) or TAK Server itself restarted. Not back (maybe
+    offline, no proof): `_TAK_GROUPLESS_FUTILE_S`."""
+    if not entry:
+        return False
+    try:
+        if entry.get('back'):
+            return abs(float(entry.get('tak_start') or 0) - float(tak_start)) <= 1
+        return now - float(entry.get('t') or 0) < _TAK_GROUPLESS_FUTILE_S
+    except (TypeError, ValueError):
+        return False
 
 
 def _tak_messaging_alert(plog, kind, detail, minutes_ago=None):
@@ -86958,6 +87058,7 @@ def _tak_groupless_clients_check(plog):
     if any(not s['cn'] and s['client'] for s in sessions):
         sessions = _tak_client_sessions(_tak_device_usernames()) or sessions
     file_users = _tak_file_users()
+    futile = _tak_futile_get()    # ops #1571: clients a messaging restart did not fix (kept across console restarts)
     by_cn = {}
     for s in sessions:
         if s['cn'] and s['cn'].lower() not in file_users:
@@ -86967,13 +87068,19 @@ def _tak_groupless_clients_check(plog):
     # client's real connection (nuc Nov 25: the emulator's old socket was still listed with its groups while the new
     # one sat on __ANON__). A user whose newest connection has its groups starts over for the next time.
     empty = []
+    healed = []
     for cn, ss in by_cn.items():
         nums = [_subscription_num(x['uid']) for x in ss]
         newest_ok = max((_subscription_num(x['uid']) for x in ss if x['groups']), default=-1)
         if newest_ok == max(nums):
             st['dropped'].pop(cn, None)
+            if cn in futile:
+                healed.append(cn)         # it has its groups: the next time it is judged from scratch
         empty += [x for x in ss if not x['groups'] and _subscription_num(x['uid']) > newest_ok
                   and x['uid'] not in st['refused']]
+    if healed:
+        _tak_futile_update(clear=healed)
+        futile = {k: v for k, v in futile.items() if k not in healed}
     if not empty:
         _reset()
         return None
@@ -86994,7 +87101,7 @@ def _tak_groupless_clients_check(plog):
             ripe.remove(s)
     if not ripe:
         return None
-    ripe = [s for s in ripe if now - st['futile'].get(s['cn'].lower(), 0) >= _TAK_GROUPLESS_FUTILE_S]
+    ripe = [s for s in ripe if not _tak_futile_skip(futile.get(s['cn'].lower()), now, tak_start)]
     if not ripe:
         return None
     again = [s for s in ripe if s['cn'].lower() in st['dropped']
@@ -87050,10 +87157,22 @@ def _tak_groupless_escalate(plog, stuck):
             _tak_messaging_alert(plog, 'failed', f"{detail}; {summary}")
             return 'alert'
         _tak_groupless['seen'] = {}
-        back, not_back = _tak_wait_groups_back(plog, tag, names)
-        for n in not_back:
-            _tak_groupless['futile'][n.lower()] = time.time()
-        _tak_messaging_alert(plog, 'still' if not_back else 'restarted', f"{detail}; {summary}; {back}")
+        back, not_back, reconnected = _tak_wait_groups_back(plog, tag, names)
+        tak_start = _tak_started_epoch()
+        now = time.time()
+        _tak_futile_update(add={n.lower(): {'t': now, 'tak_start': tak_start or 0,
+                                            'back': n.lower() in reconnected} for n in not_back})
+        gave_up = sorted(n for n in not_back if n.lower() in reconnected)
+        if gave_up:
+            plog(f"  {tag}: {_ak_log_names(gave_up, 5)} came back from the messaging restart with no groups, so "
+                 f"restarting messaging does not fix it: not restarting again for it until it has its groups "
+                 f"or TAK Server restarts")
+            detail_end = (f"; Guard Dog will not restart TAK's messaging again for "
+                          f"{_ak_log_names(gave_up, 5)} until it has its groups or TAK Server is restarted")
+        else:
+            detail_end = ''
+        _tak_messaging_alert(plog, 'still' if not_back else 'restarted',
+                             f"{detail}; {summary}; {back}{detail_end}")
         return 'restart'
     finally:
         _tak_ldap_recycle_lock.release()
@@ -87062,23 +87181,26 @@ def _tak_groupless_escalate(plog, stuck):
 def _tak_wait_groups_back(plog, tag, names):
     """After a messaging-only restart: wait up to `_TAK_MESSAGING_BACK_WAIT_S` for these users'
     connections to be back with their groups. Returns (one plain sentence for the log and the mail, the
-    names that are not back)."""
+    names that are not back, those of them that are connected again with no groups: restarting
+    messaging has not fixed them, ops #1571)."""
     t0 = time.time()
     want = {n.lower() for n in names}
     back = set()
+    empty = set()
     while True:
         sessions = _tak_client_sessions()
         if sessions is not None:
             back = {s['cn'].lower() for s in sessions if s['groups'] and s['cn'].lower() in want}
+            empty = {s['cn'].lower() for s in sessions if s['cn'].lower() in want} - back
             if want <= back:
                 msg = f"all {len(want)} client(s) were back with their groups {int(time.time() - t0)}s after 8089 came up"
                 plog(f"  ✓ {tag}: {msg}")
-                return msg, set()
+                return msg, set(), set()
         if time.time() - t0 >= _TAK_MESSAGING_BACK_WAIT_S:
             msg = (f"{len(want - back)} client(s) were not back with groups "
                    f"{_TAK_MESSAGING_BACK_WAIT_S}s after 8089 came up (they may be offline)")
             plog(f"  {tag}: {msg}")
-            return msg, want - back
+            return msg, want - back, empty
         time.sleep(5)
 
 
@@ -132493,6 +132615,13 @@ def _startup_migrations():
             _heal_takportal_ssh_key(lambda m: print(f"Startup migration: {m}", flush=True))
         except Exception as _step_e:
             print(f'Startup migration: step "_heal_takportal_ssh_key(lambda m print(fStartup mi" failed, next steps still run (ops #1343): {_step_e}', flush=True)
+
+        # ops #1571 — the portal's SSH path through a host firewall that narrows port 22 to admin
+        # addresses: allow the portal's Docker networks only. Idempotent, every boot.
+        try:
+            _heal_takportal_ssh_firewall(lambda m: print(f"Startup migration: {m}", flush=True))
+        except Exception as _step_e:
+            print(f'Startup migration: step "_heal_takportal_ssh_firewall" failed, next steps still run (ops #1343): {_step_e}', flush=True)
 
         # v10.1.4 (WS2): persist NetBird's store-encryption key BEFORE any image converge —
         # a 0.73+ server booted without server.store.encryptionKey mints an ephemeral key
