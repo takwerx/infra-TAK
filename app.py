@@ -74649,11 +74649,14 @@ def _remote_authentik_host_fw_sh(allow_ips, enable=True):
     # of the published one (seen on a two-VM cell with Docker 29: HTTP 200 on 9090 with the old
     # rule that named no source, no answer once that rule was gone), and on older Docker, whose
     # nat DOCKER chain returns for every bridge, each container on the box (assumed, not seen
-    # on a box). The rule names the interface, not an address range: a packet that comes in on
-    # the box's network card never matches it. `br-+` is iptables' own wildcard; ufw 0.36.1
-    # writes it as `-A ufw-user-input -i br-+ ...` (checked with `ufw --dry-run` on Ubuntu
-    # 22.04). https://docs.docker.com/engine/network/packet-filtering-firewalls/
-    ufw += [f'sudo ufw allow in on {i} to any port {",".join(str(p) for p in ports)} proto tcp 2>/dev/null'
+    # on a box). The rule names the interface, not an address range, so a packet that comes in
+    # on the box's network card does not match it (one exception, the same as in the port
+    # guard: a bridge an operator made and named br-something). `br-+` is iptables' own
+    # wildcard. `to 0.0.0.0/0` keeps the rule to IPv4: over IPv6 the ports stay refused for
+    # every interface, as before. Checked with `ufw --dry-run` on Ubuntu 22.04 (ufw 0.36.1):
+    # one line, `-A ufw-user-input -i br-+ -p tcp -m multiport --dports ... -j ACCEPT`, and
+    # none for ufw6-user-input. https://docs.docker.com/engine/network/packet-filtering-firewalls/
+    ufw += [f'sudo ufw allow in on {i} to 0.0.0.0/0 port {",".join(str(p) for p in ports)} proto tcp 2>/dev/null'
             for i in ('docker0', 'br-+')]
     ufw += [f'sudo ufw deny {p}/tcp 2>/dev/null' for p in ports + (9443,)]
     ufw += ['sudo ufw --force enable 2>/dev/null'] if enable else []

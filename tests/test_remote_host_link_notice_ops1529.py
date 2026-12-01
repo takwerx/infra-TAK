@@ -154,8 +154,9 @@ def test_firewall_shell_refuses_what_is_not_an_ipv4_address(bad):
 
 
 # The box's own Docker bridges, by the interface match of the port guard (-i docker0, -i br-+).
-_BRIDGE_RULES = ['ufw allow in on docker0 to any port 389,636,9090 proto tcp',
-                 'ufw allow in on br-+ to any port 389,636,9090 proto tcp']
+# `to 0.0.0.0/0` makes ufw write the IPv4 rule only: over IPv6 the ports stay refused.
+_BRIDGE_RULES = ['ufw allow in on docker0 to 0.0.0.0/0 port 389,636,9090 proto tcp',
+                 'ufw allow in on br-+ to 0.0.0.0/0 port 389,636,9090 proto tcp']
 
 
 def _run_sh_with_stand_ins(tmp_path, sh, tools, state='on'):
@@ -252,6 +253,7 @@ def test_bridge_rules_name_an_interface_and_nothing_from_the_box_or_the_console(
         assert lines == [f'sudo {r} 2>/dev/null' for r in _BRIDGE_RULES], lines
         assert 'docker network' not in sh and 'docker inspect' not in sh
         assert '9443' not in ''.join(lines), '9443 stays refused for everyone'
+        assert all(' to 0.0.0.0/0 port ' in ln for ln in lines), 'IPv4 only: no rule for IPv6'
 
 
 def test_bridge_rules_are_in_the_ufw_part_only():
