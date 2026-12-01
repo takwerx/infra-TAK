@@ -59,6 +59,10 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-11-26 on nuc (Rocky 9, non-root console, Authentik compose `--save 60 1`): Redis 8.12.0 saves an 89-byte RDB v17 `dump.rdb` on stop even with no keys. Redis 8.10.3 started on that volume exits at once with `Can't handle RDB format version 17` and restarts in a loop. Moving `dump.rdb` aside starts 8.10.3 empty and healthy. Authentik server, worker and LDAP stay healthy the whole time.
 - ✅ verified 2026-11-26 on nuc: with a file other than `dump.rdb` in `/data`, the image's entrypoint logs `Unknown file ... found in data dir. Permissions will not be modified.` Redis starts normally.
 - So infra-TAK never pins a floating Redis tag to a version older than the one the box ran (ops #1306, infra-TAK #759).
+- ✅ verified 2026-11-30 on nuc (Rocky 9.9, SELinux Enforcing, non-root console): a box on the exact old pin `redis:8.10.3-alpine` holding an RDB v15 dump (REDIS0015) moves to `redis:8.12.0-alpine` when the console starts on the 8.12.0 pin (ops #1525). Redis recreates in about a minute, is healthy, and the key written by 8.10.3 is still there.
+- ✅ verified 2026-11-30 on test6 (Ubuntu 24.04), nuc and aws-arm (aarch64): a floating `redis:alpine` that already runs 8.12.0 (RDB v17) is set to `redis:8.12.0-alpine` with its keys kept. `redis:8.12.0-alpine` has linux/arm64 and runs on aws-arm.
+- ✅ verified 2026-11-30 on test6 and aws-arm: the WebODM broker (`wo_broker`) has no volume. Its `/data` is in the container's own layer, so a recreate on a new image starts with no dump. Rolling the console back to a release that pins 8.10.3 recreates `wo_broker` on 8.10.3 and it starts clean; the worker reconnects (`celery inspect ping` answers). `docker restart` keeps the same container and its dump.
+- ✅ verified 2026-11-30 on test6: rolling the console back to 10.4.10 leaves Authentik's redis on the exact `8.12.0-alpine` tag (that release leaves a newer exact tag alone) and keeps its data.
 
 ## TAK Server Docker bundle: database volume layout and the update order (ops #1326)
 
