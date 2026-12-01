@@ -41,8 +41,8 @@ TREE = ast.parse(APP)
 TEMPLATES = REPO / 'templates'
 
 _CONSTS = ('REMOTE_AUTHENTIK_HOST_FW_PORTS',)
-_FUNCS = ('_remote_console_allow_ips', '_remote_authentik_host_fw_sh', '_remote_authentik_host_fw',
-          '_remote_link_address_kind', '_remote_link_public_host')
+_FUNCS = ('_remote_console_ssh_ip', '_remote_console_allow_ips', '_remote_authentik_host_fw_sh',
+          '_remote_authentik_host_fw', '_remote_link_address_kind', '_remote_link_public_host')
 _SH = '/bin/sh'
 
 
@@ -252,6 +252,106 @@ def test_wrapper_passes_enable_through():
     sent = []
     _ns(_remote_box(sent))['_remote_authentik_host_fw']({'target_mode': 'remote'}, {}, lambda m: None, enable=False)
     assert 'ufw --force enable' not in sent[-1][0]
+
+
+# ── a console that reaches the remote host on a private address ──────────────
+# Settings → Server IP is the console's PUBLIC address. A rule made from it alone would shut
+# out a console that reaches the remote host on a private address (same VPC, a VPN).
+
+_PRIVATE, _PUBLIC = '10.0.0.9', '198.51.100.7'
+
+
+@pytest.mark.parametrize('answer,ip', [
+    ((True, f'SSHSRC {_PRIVATE}'), _PRIVATE),
+    ((True, f'Welcome to the box\nSSHSRC {_PRIVATE}'), _PRIVATE),     # a login banner first
+    ((True, 'SSHSRC'), ''),                                           # $SSH_CLIENT is empty
+    ((True, 'SSHSRC 2001:db8::5'), ''),                               # the session went over IPv6
+    ((True, 'SSHSRC 10.0.0.9; reboot'), ''),
+    ((False, 'ssh: connect to host 10.0.0.15 port 22: Connection timed out'), ''),
+    ((False, ''), ''), ((True, None), ''),
+])
+def test_ssh_ip_is_the_address_the_remote_host_sees_or_nothing(answer, ip):
+    ns = _ns(lambda cfg, cmd, timeout=120, log_fn=None: answer)
+    assert ns['_remote_console_ssh_ip']({'target_mode': 'remote'}) == ip
+
+
+def test_ssh_and_the_module_traffic_go_to_the_same_remote_host():
+    """Why the SSH source is the right one: Caddy's upstream, the console's API calls and the
+    SSH run all take `remote.host` of the same deployment config."""
+    assert "cfg.get('remote', {}).get('host')" in _func_src('_get_authentik_upstream')
+    assert '_get_authentik_upstream(settings)' in _func_src('_get_authentik_api_url')
+    assert "_ssh_probe(remote, cmd, timeout=timeout)" in _func_src('_module_run')
+    assert "host_cfg.get('host')" in _func_src('_ssh_probe')
+
+
+@pytest.mark.parametrize('enable', [True, False])
+def test_console_on_a_private_address_keeps_its_way_in(enable):
+    """The lead's case (ops #1529): the rule names the private address the remote host sees,
+    beside Server IP, and each allow sits above the deny for its port."""
+    sent, log = [], []
+    ips = _ns(_remote_box(sent, ssh_src=_PRIVATE), server_ip=_PUBLIC)['_remote_authentik_host_fw'](
+        {'target_mode': 'remote'}, {}, log.append, enable=enable)
+    assert ips == [_PRIVATE, _PUBLIC]
+    cmd = sent[-1][0]
+    for p in (389, 636, 9090):
+        allow = cmd.index(f'ufw allow from {_PRIVATE} to any port {p} proto tcp')
+        assert cmd.index(f'ufw delete deny {p}/tcp') < allow < cmd.index(f'ufw deny {p}/tcp'), p
+        assert (f'--add-rich-rule="rule family=ipv4 source address={_PRIVATE} '
+                f'port port={p} protocol=tcp accept"') in cmd
+    assert len(log) == 1 and log[0].startswith('✓') and _PRIVATE in log[0]
+
+
+@pytest.mark.skipif(not os.path.exists(_SH), reason='needs /bin/sh')
+def test_console_on_a_private_address_on_a_ufw_box(tmp_path):
+    """Run for real against a stand-in ufw: the private address gets its allow rules, and no
+    deny for a port runs before them."""
+    sent = []
+    _ns(_remote_box(sent, ssh_src=_PRIVATE), server_ip=_PUBLIC)['_remote_authentik_host_fw'](
+        {'target_mode': 'remote'}, {}, lambda m: None, enable=False)
+    calls = _run_with_stand_ins(tmp_path, sent[-1][0], ['ufw'])
+    for p in (389, 636, 9090):
+        assert calls.index(f'ufw allow from {_PRIVATE} to any port {p} proto tcp') < calls.index(f'ufw deny {p}/tcp')
+
+
+@pytest.mark.parametrize('ssh_answer', [
+    (True, 'SSHSRC'),                      # no $SSH_CLIENT in the session
+    (True, 'SSHSRC 2001:db8::5'),          # the session went over IPv6
+    (False, 'ssh: connect to host 10.0.0.15 port 22: Connection timed out'),
+])
+@pytest.mark.parametrize('server_ip', [_PUBLIC, None])
+def test_update_config_leaves_the_firewall_alone_when_ssh_does_not_show_the_console(ssh_answer, server_ip):
+    """Proof test (ops #1529, private-address console): a box in service never gets a rule set
+    made from Server IP alone. Nothing is written, nothing is removed, one line says so."""
+    sent, log = [], []
+
+    def run(cfg, cmd, timeout=120, log_fn=None):
+        sent.append(cmd)
+        return ssh_answer if cmd.startswith('echo "SSHSRC') else (True, '')
+
+    out = _ns(run, server_ip=server_ip, peers=['10.0.0.20'])['_remote_authentik_host_fw'](
+        {'target_mode': 'remote'}, {}, log.append, enable=False)
+    assert out is None
+    assert [c for c in sent if not c.startswith('echo "SSHSRC')] == [], 'no firewall command was sent'
+    assert len(log) == 1 and log[0].startswith('⚠') and 'left as they are' in log[0]
+    assert 'hardened' not in log[0]
+
+
+def test_deploy_with_no_ssh_address_stays_closed_to_everyone_but_server_ip():
+    """A Deploy starts Authentik from empty and turns ufw on, so there is no rule to keep: it
+    never opens the ports to everyone (the old fallback). Server IP alone is what dev wrote."""
+    sent, log = [], []
+    ips = _ns(_remote_box(sent, ssh_src=''), server_ip=_PUBLIC)['_remote_authentik_host_fw'](
+        {'target_mode': 'remote'}, {}, log.append)
+    assert ips == [_PUBLIC]
+    for p in (389, 636, 9090):
+        assert f'ufw allow {p}/tcp' not in sent[-1][0]
+        assert f'ufw allow from {_PUBLIC} to any port {p} proto tcp' in sent[-1][0]
+
+
+def test_the_wrapper_asks_the_ssh_session_once():
+    sent = []
+    _ns(_remote_box(sent))['_remote_authentik_host_fw']({'target_mode': 'remote'}, {}, lambda m: None)
+    assert len([c for c, _t in sent if c.startswith('echo "SSHSRC')]) == 1
 
 
 # ── the deploy uses it ───────────────────────────────────────────────────────

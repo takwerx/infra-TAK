@@ -74391,18 +74391,33 @@ def _remote_module_peer_ips(settings, own_key):
     return sorted(out)
 
 
-def _remote_console_allow_ips(deploy_cfg, settings, extra_allow=()):
+def _remote_console_ssh_ip(deploy_cfg):
+    """ops #1529: this console's IPv4 as the remote module host sees it over SSH ($SSH_CLIENT),
+    or '' when the session does not show one (the SSH run failed, or it went over IPv6).
+
+    SSH, Caddy's upstream, the console's API calls and TAK Server's LDAP bind all go to the same
+    `remote.host`, so they leave this box from the same address. For a console that reaches the
+    remote host on a private address this is that private address, where Settings → Server IP
+    is the public one. It is the one source that is proved to reach the remote host."""
+    _ok, _out = _module_run(deploy_cfg, 'echo "SSHSRC ${SSH_CLIENT%% *}"', timeout=20)
+    for _ln in (_out or '').splitlines():
+        if _ln.startswith('SSHSRC '):
+            try:
+                return str(ipaddress.IPv4Address(_ln[7:].strip()))
+            except ValueError:
+                pass
+    return ''
+
+
+def _remote_console_allow_ips(deploy_cfg, settings, extra_allow=(), ssh_ip=None):
     """ops #1529: IPv4s that may reach the console-only ports of a remote module host, for its
     HOST firewall (ufw / firewalld). The same list the port guard uses
     (_remote_docker_port_guard): the console as the remote box sees it over SSH ($SSH_CLIENT,
     right for a console that reaches it on a private address), Settings → Server IP, and
     `extra_allow` (peer module hosts). Sorted, no repeats; anything that is not an IPv4
-    address is left out, so nothing but digits and dots reaches a shell line."""
-    allow = []
-    _ok, _out = _module_run(deploy_cfg, 'echo "SSHSRC ${SSH_CLIENT%% *}"', timeout=20)
-    for _ln in (_out or '').splitlines():
-        if _ln.startswith('SSHSRC '):
-            allow.append(_ln[7:].strip())
+    address is left out, so nothing but digits and dots reaches a shell line.
+    `ssh_ip`: the answer of _remote_console_ssh_ip when the caller already has it."""
+    allow = [_remote_console_ssh_ip(deploy_cfg) if ssh_ip is None else ssh_ip]
     allow.append(_fedhub_caddy_source_ip(settings) or '')
     allow.extend(extra_allow or ())
     _ips = set()
@@ -74454,9 +74469,21 @@ def _remote_authentik_host_fw_sh(allow_ips, enable=True):
 def _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=True):
     """ops #1529: write the remote Authentik box's host firewall rules
     (_remote_authentik_host_fw_sh) for the console and the peer module hosts, and say what
-    happened. Returns the addresses when the rules were written, None when the run failed."""
+    happened. Returns the addresses when the rules were written, None when nothing was written.
+
+    enable=False is a box that is already in service. There the rules are only replaced when
+    the SSH session shows this console's address (_remote_console_ssh_ip), the one source that
+    is proved to reach the box. Without it the list could be Settings → Server IP alone, the
+    public address, and a console that reaches the box on a private address would be shut out
+    of a firewall that let it in before. So: no change, and a line that says so."""
+    ssh_ip = _remote_console_ssh_ip(deploy_cfg)
+    if not enable and not ssh_ip:
+        plog("⚠ The SSH session did not show this console's IPv4 address: the remote host's "
+             "firewall rules for 389/636/9090 are left as they are.")
+        return None
     ips = _remote_console_allow_ips(
-        deploy_cfg, settings, extra_allow=_remote_module_peer_ips(settings, 'authentik_deployment'))
+        deploy_cfg, settings, extra_allow=_remote_module_peer_ips(settings, 'authentik_deployment'),
+        ssh_ip=ssh_ip)
     # One ufw call takes up to about a second on a small box, and there are 13 or more.
     ok, out = _module_run(deploy_cfg, _remote_authentik_host_fw_sh(ips, enable=enable), timeout=120)
     if not ok:
