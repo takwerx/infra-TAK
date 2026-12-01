@@ -320,10 +320,16 @@ def test_bundled_catalog_carries_the_signed_ops911_bumps():
         'etl-wildweb': ('4.16.0', 'acec1934aa5b31fc040eb9be5993bc9903549634'),
     }
     assert len(want) == 37
+    def _v(x):
+        return tuple(int(p) for p in x.split('.'))
     for prefix, (ver, sha) in want.items():
         e = by[prefix]
-        assert (e['version'], e['sha'], e['ref']) == (ver, sha, 'v' + ver), prefix
-        assert e.get('reviewed', '').startswith('2026-11-17'), prefix
+        # "at least X", never an exact pin (ops #975, #1588): a newer signed bump must not turn
+        # this red. The sha, ref and review date are only checked while the version is still X.
+        assert _v(e['version']) >= _v(ver), prefix
+        if e['version'] == ver:
+            assert (e['sha'], e['ref']) == (sha, 'v' + ver), prefix
+            assert e.get('reviewed', '').startswith('2026-11-17'), prefix
     arc = by['etl-arcgis']
     assert (arc['version'], arc['sha'], arc['ref']) == (
         '7.36.0', '910fc609a3f6e60735351e3c83d76870a14e1400', 'v7.36.0')
@@ -332,6 +338,18 @@ def test_bundled_catalog_carries_the_signed_ops911_bumps():
 
 # v10.4.0 T&E (test12, nuc): "Check now" failed with "HTTP Error 403: rate limit exceeded".
 # The commit now comes from git's smart-HTTP endpoint, which is not in the REST API quota.
+def test_bundled_catalog_has_first_due_1_6_0_serial_202611240417():
+    """ops #1588: the signed bump etl-first-due 1.5.0 to 1.6.0 (serial 202611240417, ops #1170) went
+    live on Nov 24 but was never copied here, so a box that cannot fetch the live catalog would
+    still build 1.5.0 (no MaxAgeHours, old open calls written as Events). At least, never exact."""
+    d = etl.bundled_catalog()
+    assert etl.catalog_serial(d) >= 202611240417
+    e = {x['prefix']: x for x in d['entries']}['etl-first-due']
+    assert tuple(int(p) for p in e['version'].split('.')) >= (1, 6, 0)
+    if e['version'] == '1.6.0':
+        assert (e['sha'], e['ref']) == ('ce1d4552a70ee8c2d90584f06360c9bdae0f7bdc', 'v1.6.0')
+
+
 def test_refresh_takes_the_commit_from_git_ls_remote_and_skips_the_api(keys, tmp_path):
     b = Box(tmp_path, keys)
     raw = _cat(160)

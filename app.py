@@ -2137,7 +2137,7 @@ def clear_legacy_session_cookie(response):
     return response
 
 
-VERSION = "10.4.11-alpha"
+VERSION = "10.4.12-alpha"
 GITHUB_REPO = "takwerx/infra-TAK"
 
 # --- AGPL section 13: offer the Corresponding Source to network users ---------
@@ -2355,8 +2355,11 @@ NETBIRD_DASHBOARD_IMAGE = "netbirdio/dashboard:v2.96.0"
 # Authentik's redis service (legacy: Authentik itself stopped needing Redis in 2025.10, but the compose
 # keeps the service). ops #637: the tag used to be the bare `alpine` one, which jumps majors
 # whenever Docker Hub moves it. Pinned to the same tested release WebODM's broker runs (WEBODM_IMAGES).
-# ops #1089: 8.10.2 -> 8.10.3 (Oct 26): a cluster-bus fix; we run no cluster. Rollback: re-pin both to 8.10.2.
-AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.10.3-alpine'
+# ops #1089: 8.10.2 -> 8.10.3 (Oct 26): a cluster-bus fix; we run no cluster.
+# ops #1525: 8.10.3 -> 8.12.0 (Nov 22, new minor). 8.12.0 saves its dump in RDB format v17, which 8.10.3 cannot
+# read, and boxes on the floating `alpine` tag already hold it (ops #1306). Pinning 8.12.0 ends that mismatch.
+# Rollback of this pin is one-way for a box that already ran 8.12.0: the direction checks leave it on 8.12.0.
+AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.12.0-alpine'
 # ops #819: 0.82.0 -> 0.82.1 (Nov 10): the account id is enforced on a proxy update (an account-scope
 # check). No config or store change. Rollback: re-pin the dev server image to 0.82.0.
 # ops #1088: 0.83.2 / v2.98.0 UNDER TRIAL on dev (T&E only, not promoted). 0.83.0 moves a peer's
@@ -4571,6 +4574,8 @@ def _pkg_install(pkgs, repo=None, log_fn=None, timeout=1800):
                 except subprocess.TimeoutExpired:
                     return subprocess.CompletedProcess(
                         cmd, 124, '', f"timed out after {timeout} seconds (slow package mirror or a stuck package manager)")
+            # ops #1545: a box with no package list for its own host says "Unable to locate package"
+            _apt_ensure_lists(log_fn)
             r = _apt_retry_stalled(_apt_once, log_fn)
     except Exception as e:
         if log_fn:
@@ -14283,12 +14288,17 @@ def _rollback_redis_hazard(console_dir, ref, label, compose_image, seen_version)
     tag = m.group(1) or 'latest'
     if not (tag in ('alpine', 'latest') or re.fullmatch(r'\d+(?:\.\d+)?(?:-alpine)?', tag)):
         return ''              # an exact version or another image: the older release leaves it alone
+    # ops #1525: the pin the OLDER release sets, not this console's. This console pins 8.12.0 now, so
+    # a floating tag that ran 8.12.0 is "no newer than the pin" here, but 10.4.8 still sets it back to
+    # 8.10.3 and 8.10.3 cannot read what 8.12.0 saved. This console's pin is only the fallback.
+    older_pin = _console_release_const(console_dir, ref, 'AUTHENTIK_REDIS_IMAGE') or AUTHENTIK_REDIS_IMAGE
+    older_tag = older_pin.rsplit(':', 1)[-1]
     sv = re.match(r'(\d+)\.(\d+)\.(\d+)', str(seen_version or ''))
-    pin = re.match(r'.*?(\d+)\.(\d+)\.(\d+)', AUTHENTIK_REDIS_IMAGE.rsplit(':', 1)[-1])
+    pin = re.match(r'.*?(\d+)\.(\d+)\.(\d+)', older_tag)
     if not sv or not pin or tuple(int(x) for x in sv.groups()) <= tuple(int(x) for x in pin.groups()):
         return ''
     return (f'Authentik redis on this server runs {".".join(sv.groups())} on the floating tag "{tag}". '
-            f'{label} sets a floating redis back to {AUTHENTIK_REDIS_IMAGE.rsplit(":", 1)[-1]}, which '
+            f'{label} sets a floating redis back to {older_tag}, which '
             f'cannot read what {".".join(sv.groups())} saved, so redis would stop and Authentik '
             'sign-in would fail until you press Update Now again.')
 
@@ -18346,6 +18356,7 @@ def netbird_control_api():
             if _s.get('netbird_finalize_pending') and _netbird_finalize_account_store():
                 _s.pop('netbird_finalize_pending', None)
                 save_settings(_s)
+            _heal_netbird_account_domain()  # ops #1534 (never raises)
         except Exception as ex:
             if not _same:
                 _netbird_revert_compose(nb_dir, _old_txt, lambda _m: None)
@@ -39938,6 +39949,7 @@ def _apt_run_waiting(argv, timeout=300, max_wait=300, log_fn=None, **kw):
     # ops #1124: only an INSTALL that timed out is run again (on another host on Ubuntu);
     # `apt-get update` keeps its own handling.
     if 'install' in argv:
+        _apt_ensure_lists(log_fn)   # ops #1545
         return _apt_retry_stalled(_once, log_fn)
     return _once()
 
@@ -53732,6 +53744,29 @@ def _mediamtx_editor_remote_fetch_cmd(dest='/opt/mediamtx-webeditor/mediamtx_con
             f'&& cat "$t" > {shlex.quote(dest)}; rc=$?; rm -f "$t"; exit $rc; }}')
 
 
+def _mediamtx_editor_fetch_pinned():
+    """Local host: download the pinned editor, check it is a whole editor and apply the
+    bind-hardening replacements. Returns (content, note); `content` is None, with one plain
+    sentence in `note`, when nothing usable came back. Writes nothing (ops #1555: the quiet pass
+    of Patch web editor needs the text without touching the file)."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(MEDIAMTX_EDITOR_RAW_URL, timeout=60) as r:
+            content = r.read().decode('utf-8')
+    except Exception as e:
+        return None, ('The web editor could not be downloaded (' + type(e).__name__ +
+                      '), so the file on the box was kept. ')
+    problem = _mediamtx_editor_body_problem(content)
+    if problem:
+        return None, f'The web editor was not refreshed: {problem}. The file on the box was kept. '
+    # v10.0.5 non-root: apply the bind-hardening patches in Python, then write via the
+    # broker (/opt/mediamtx-webeditor is root-owned on root-era installs; the old
+    # open('w') + `sed -i` failed as takwerx, leaving the editor bound to 0.0.0.0).
+    return (content.replace('port=5000', 'port=5080')
+                   .replace('9997', '9898')
+                   .replace("host='0.0.0.0'", "host='127.0.0.1'")), ''
+
+
 def _mediamtx_editor_refresh(deploy_cfg, is_remote):
     """Step 1 of Patch web editor (ops #1341): put the pinned editor on the box.
 
@@ -53741,7 +53776,6 @@ def _mediamtx_editor_refresh(deploy_cfg, is_remote):
       * the download is checked as a whole editor before it replaces anything (the old code
         wrote a 404 page into the editor file on a remote host, and kept going on a local
         failure without saying so)."""
-    import urllib.request
     editor_path = '/opt/mediamtx-webeditor/mediamtx_config_editor.py'
     installed = _mediamtx_editor_installed_version(deploy_cfg)
     pin = MEDIAMTX_EDITOR_REF.lstrip('vV')
@@ -53755,23 +53789,63 @@ def _mediamtx_editor_refresh(deploy_cfg, is_remote):
         why = ' '.join((out or '').split())[-120:]
         return False, ('The web editor could not be downloaded and checked, so the file on the box '
                        'was kept' + (f' ({why})' if why else '') + '. '), installed
+    content, note = _mediamtx_editor_fetch_pinned()
+    if content is None:
+        return False, note, installed
     try:
-        with urllib.request.urlopen(MEDIAMTX_EDITOR_RAW_URL, timeout=60) as r:
-            content = r.read().decode('utf-8')
-        problem = _mediamtx_editor_body_problem(content)
-        if problem:
-            return False, f'The web editor was not refreshed: {problem}. The file on the box was kept. ', installed
-        # v10.0.5 non-root: apply the bind-hardening patches in Python, then write via the
-        # broker (/opt/mediamtx-webeditor is root-owned on root-era installs; the old
-        # open('w') + `sed -i` failed as takwerx, leaving the editor bound to 0.0.0.0).
-        content = (content.replace('port=5000', 'port=5080')
-                          .replace('9997', '9898')
-                          .replace("host='0.0.0.0'", "host='127.0.0.1'"))
         _write_priv(editor_path, content)
         return True, '', installed
     except Exception as e:
         return False, ('The web editor could not be downloaded (' + type(e).__name__ +
                        '), so the file on the box was kept. '), installed
+
+
+def _mediamtx_editor_preview(deploy_cfg):
+    """Quiet pass of Patch web editor (ops #1555): what step 1 WOULD put in the editor file, with
+    nothing written. Returns (content, note, installed_version). `content` is None when step 1
+    would leave the file alone (an editor newer than the pin, a download that failed or was not
+    a whole editor): the quiet pass then goes on with the file that is on the box, which is
+    what the full pass does too."""
+    installed = _mediamtx_editor_installed_version(deploy_cfg)
+    pin = MEDIAMTX_EDITOR_REF.lstrip('vV')
+    if _mediamtx_editor_newer_than_pin(installed):
+        return None, (f'The web editor was left at v{installed}: it is newer than the v{pin} that '
+                      'this console ships, and refreshing it would take it back. '), installed
+    content, note = _mediamtx_editor_fetch_pinned()
+    return content, note, installed
+
+
+def _mediamtx_editor_after_prestart(src):
+    """ops #1555: the editor file as it reads once mediamtx-webeditor has started on `src`: the
+    unit's ExecStartPre (ensure_overlay.py, MEDIAMTX_ENSURE_OVERLAY_SCRIPT) adds the overlay
+    hook and the no-cache header to every editor file it starts. So an editor that Patch web
+    editor left on the box never equals the text the console wrote: it equals this.
+
+    Runs the very script the box runs, as a separate Python (-I) on a COPY in a private temp
+    folder, so the answer cannot drift from the real script and /opt is never touched. Raises
+    when it cannot tell (the caller then takes the full path)."""
+    import sys as _sys
+    if os.environ.get('MEDIAMTX_EDITOR_REMOTE') == '1':
+        raise RuntimeError('remote editor flag is set')    # the script would skip the bind step
+    d = tempfile.mkdtemp(prefix='mtx-preview-')
+    try:
+        editor = os.path.join(d, 'mediamtx_config_editor.py')
+        script = os.path.join(d, 'ensure_overlay.py')
+        with open(editor, 'w', encoding='utf-8') as f:
+            f.write(src)
+        with open(os.path.join(d, 'mediamtx_ldap_overlay.py'), 'w') as f:
+            f.write('')                       # the script only checks that the file exists
+        with open(script, 'w', encoding='utf-8') as f:
+            f.write(MEDIAMTX_ENSURE_OVERLAY_SCRIPT.replace('/opt/mediamtx-webeditor', d))
+        env = {k: v for k, v in os.environ.items() if k != 'MEDIAMTX_EDITOR_REMOTE'}
+        r = subprocess.run([_sys.executable, '-I', '-X', 'utf8', script], env=env,
+                           capture_output=True, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError('start-up script preview failed')
+        with open(editor, encoding='utf-8') as f:
+            return f.read()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def _mediamtx_patch_try_quiet_first(view):
@@ -53830,9 +53904,17 @@ def mediamtx_recovery(_try_guarded=False):
         # still run either way: this button is also how a box missing Flask is repaired.
         if _is_remote:
             _mediamtx_remote_clear_staging(deploy_cfg)   # ops #890: before any scp into /tmp
-        if _guarded and not _mediamtx_editor_newer_than_pin(_mediamtx_editor_installed_version(deploy_cfg)):
-            raise _MtxReclaimNeeded('editor refresh')    # ops #1387: the refresh writes the file
-        _refreshed, _note, _installed = _mediamtx_editor_refresh(deploy_cfg, bool(_is_remote))
+        _pending = None      # quiet pass only: the editor text step 1 WOULD write (ops #1555)
+        if _guarded:
+            # ops #1387, #1555: the refresh writes the file, so the quiet pass never runs it. It
+            # works out what the refresh would leave on the box and goes on with that text; step 2
+            # then ends the pass at the first file that does not already match. (Until ops #1555
+            # this raised here for any editor that was not newer than the pin, so a press with the
+            # editor at the pin stopped MediaMTX every time.)
+            _pending, _note, _installed = _mediamtx_editor_preview(deploy_cfg)
+            _refreshed = _pending is not None
+        else:
+            _refreshed, _note, _installed = _mediamtx_editor_refresh(deploy_cfg, bool(_is_remote))
         if _is_remote:
             # ops #1504: port and API only. This used to force host='127.0.0.1' here too, but the
             # remote deploy leaves the editor on every address on purpose: Caddy on the console
@@ -53861,11 +53943,22 @@ def mediamtx_recovery(_try_guarded=False):
                     _module_run_root(deploy_cfg, f'python3 /tmp/{name}.py && rm -f /tmp/{name}.py', timeout=15)
         else:
             try:
-                src = _read_priv(editor_path)   # v10.0.5 non-root: broker (root-owned dir)
+                # ops #1555: the quiet pass starts from the text step 1 would have written
+                src = _pending if _pending is not None else _read_priv(editor_path)   # v10.0.5 non-root: broker (root-owned dir)
                 if src:
                     src = _mediamtx_editor_endpoint_patch(src)
                     src = _mediamtx_editor_broker_deps_patch(src)   # v10.1.65 W3 (GH #67)
                     src = _mediamtx_editor_logstream_patch(src)     # v10.1.68 Live Logs
+                    if _pending is not None:
+                        # ops #1555: the editor's own start-up script has since added the overlay
+                        # hook to the file on the box. That file is what this Patch leaves after
+                        # the restart, so it is the one to compare with. Cannot tell: compare as is.
+                        try:
+                            _after = _mediamtx_editor_after_prestart(src)
+                            if _read_priv(editor_path) == _after:
+                                src = _after
+                        except Exception:
+                            pass
                     _put(editor_path, src)
             except Exception:
                 pass
@@ -63228,6 +63321,10 @@ def _cloudtak_plugin_owning_route(route_filename, cloudtak_dir=None):
     return None
 
 
+# ops #1532: the step line of a failed-build hint that names a plugin; the footer looks for it.
+_CT_PLUGIN_STEP_PREFIX = 'To update:'
+
+
 def _cloudtak_lint_files_from_plugins(lint_files, cloudtak_dir):
     """GH #628: which api lint findings sit in files CloudTAK itself does not ship.
 
@@ -63428,9 +63525,17 @@ def _cloudtak_build_failure_hint(lines, cloudtak_dir=None):
                     out.append('  CloudTAK itself is not the problem. Update or remove that plugin on '
                                'the CloudTAK page, then run Update again.')
                 else:
-                    out.append('  CloudTAK itself is not the problem. In TAK Portal, open the CloudTAK '
-                               'Marketplace and update that plugin, or uninstall it until it supports '
-                               'this CloudTAK. Then run Update again.')
+                    # ops #1532: same shape as the ops #1262 message, with the plugin's name in the
+                    # step. "Update that plugin" is no way out for a plugin its author has not
+                    # updated yet (Replay v1.5.4 on CloudTAK 14.1 or newer), so only uninstall is named.
+                    _mp = [n for n in _pn if n not in ours]
+                    _own = [n for n in _pn if n in ours]
+                    out.append('  CloudTAK itself is not the problem.')
+                    out.append('  %s open TAK Portal → CloudTAK Marketplace, uninstall %s, then press Update again.'
+                               % (_CT_PLUGIN_STEP_PREFIX, ', '.join(_mp) if _mp else 'the plugin that added these files'))
+                    if _own:
+                        out.append('  %s: remove it on the CloudTAK page.' % ', '.join(_own))
+                    out.append('  Install it again when its author supports this CloudTAK version.')
             if lint_plugins:
                 out.append('  Errors are in CloudTAK plugin folder(s): %s (app/plugins/)'
                            % ', '.join(lint_plugins))
@@ -65131,6 +65236,135 @@ def _run_cloudtak_prebuild_hooks(cloudtak_dir, phase, plog, tag='', prev_sha='')
     return True, ''
 
 
+# ops #1532: the edits a plugin made to CloudTAK's own (tracked) files must survive a failed update.
+# Replay (and any plugin that patches CloudTAK itself) edits tracked files and adds untracked ones.
+# The update checks the new tag out with `-f` and a failed build checks the old commit out with `-f`:
+# both throw the edits away, the untracked files stay. The box then held half of the plugin.
+# Before the checkout we keep `git diff HEAD` inside ~/CloudTAK/.git (never in the work tree, so no
+# build or image sees it). After a revert we put back only the files that are clean again: files
+# that infra-TAK's own patches or an operator hook already re-made are left as they now are, so
+# nothing is applied twice.
+_CT_EDITS_PATCH_MAX = 8 * 1024 * 1024
+_CT_EDITS_PREFIX = 'infratak-pre-update-'
+_CT_SHA_RE = re.compile(r'[0-9a-f]{40}')
+
+
+def _cloudtak_git_at(cloudtak_dir, remote_cfg, args, timeout=300):
+    """(ok, text) for one git command in the CloudTAK checkout: here, or over ssh on the remote
+    host. ok False carries stdout and stderr; ok True only stdout (a list of names must stay clean)."""
+    if remote_cfg is not None:
+        ok, out = _ssh_probe(remote_cfg, 'cd ~/CloudTAK && git ' + ' '.join(shlex.quote(a) for a in args),
+                             timeout=timeout)
+        return bool(ok), out or ''
+    r = subprocess.run(['git', '-c', f'safe.directory={cloudtak_dir}', '-C', cloudtak_dir] + list(args),
+                       capture_output=True, text=True, timeout=timeout)
+    if r.returncode == 0:
+        return True, r.stdout or ''
+    return False, (r.stdout or '') + (r.stderr or '')
+
+
+def _cloudtak_save_tracked_edits(cloudtak_dir, prev_sha, plog, remote_cfg=None):
+    """ops #1532: keep the edits to tracked files (`git diff --binary HEAD`) in .git, named for the
+    commit, just before an update's checkout throws them away. Deletes any older copy first, so a
+    copy is always from THIS update. Returns the number of edited files kept (0 = none or failed).
+    Never raises: the update must go on without it."""
+    try:
+        if not _CT_SHA_RE.fullmatch(prev_sha or ''):
+            return 0
+        stem = f'{_CT_EDITS_PREFIX}{prev_sha}'
+        if remote_cfg is not None:
+            cmd = (f"cd ~/CloudTAK && umask 077 && rm -f .git/{_CT_EDITS_PREFIX}* && "
+                   f"git -c core.quotepath=false diff --name-only HEAD > .git/{stem}.files && "
+                   f"if [ -s .git/{stem}.files ]; then "
+                   f"git diff --binary --no-ext-diff HEAD > .git/{stem}.patch && "
+                   f"[ \"$(wc -c < .git/{stem}.patch)\" -le {_CT_EDITS_PATCH_MAX} ] || "
+                   f"{{ rm -f .git/{_CT_EDITS_PREFIX}*; exit 3; }}; "
+                   f"else rm -f .git/{stem}.files; fi; "
+                   f"[ -s .git/{stem}.files ] && wc -l < .git/{stem}.files")
+            ok, out = _ssh_probe(remote_cfg, cmd, timeout=180)
+            m = re.search(r'(\d+)\s*$', out or '')
+            n = int(m.group(1)) if ok and m else 0
+        else:
+            gd = os.path.join(cloudtak_dir, '.git')
+            for f in os.listdir(gd):
+                if f.startswith(_CT_EDITS_PREFIX):
+                    try:
+                        os.unlink(os.path.join(gd, f))
+                    except OSError:
+                        pass
+            ok, names = _cloudtak_git_at(cloudtak_dir, None, ['-c', 'core.quotepath=false', 'diff', '--name-only', 'HEAD'])
+            files = [x for x in names.splitlines() if x] if ok else []
+            if not files:
+                return 0
+            patch = os.path.join(gd, f'{stem}.patch')
+            fd = os.open(patch, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'wb') as fh:
+                r = subprocess.run(['git', '-c', f'safe.directory={cloudtak_dir}', '-C', cloudtak_dir,
+                                    'diff', '--binary', '--no-ext-diff', 'HEAD'],
+                                   stdout=fh, stderr=subprocess.PIPE, timeout=300)
+            if r.returncode != 0 or os.path.getsize(patch) > _CT_EDITS_PATCH_MAX or os.path.getsize(patch) == 0:
+                os.unlink(patch)
+                return 0
+            fd = os.open(os.path.join(gd, f'{stem}.files'), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as fh:
+                fh.write('\n'.join(files) + '\n')
+            n = len(files)
+        if n:
+            plog(f"  Kept a copy of {n} edited CloudTAK file(s) (plugin or operator edits), "
+                 f"so a failed update can put them back")
+        return n
+    except Exception as e:
+        plog(f"  ⚠ Could not keep a copy of the edited CloudTAK files (non-fatal): {str(e)[:160]}")
+        return 0
+
+
+def _cloudtak_restore_tracked_edits(cloudtak_dir, prev_sha, plog, remote_cfg=None):
+    """ops #1532: after a revert, put back the saved edits to files that are clean again. A file
+    that is already edited (infra-TAK's port patch, an operator hook) keeps what it holds now.
+    Returns the number of files put back. Never raises."""
+    try:
+        if not _CT_SHA_RE.fullmatch(prev_sha or ''):
+            return 0
+        rel = f'.git/{_CT_EDITS_PREFIX}{prev_sha}'
+        if remote_cfg is not None:
+            ok, txt = _ssh_probe(remote_cfg, f"cd ~/CloudTAK && cat {rel}.files 2>/dev/null; "
+                                 f"[ -s {rel}.patch ] || echo '#nopatch'", timeout=60)
+            saved = [x for x in (txt or '').splitlines() if x and x != '#nopatch'] if ok and '#nopatch' not in (txt or '') else []
+        else:
+            try:
+                with open(os.path.join(cloudtak_dir, rel + '.files'), encoding='utf-8') as fh:
+                    saved = [x for x in fh.read().splitlines() if x]
+                if not os.path.isfile(os.path.join(cloudtak_dir, rel + '.patch')):
+                    saved = []
+            except OSError:
+                saved = []
+        if not saved:
+            return 0
+        ok, now = _cloudtak_git_at(cloudtak_dir, remote_cfg, ['-c', 'core.quotepath=false', 'diff', '--name-only', 'HEAD'])
+        if not ok:
+            plog("  ⚠ Could not read which CloudTAK files are edited, so the saved plugin edits were not put back")
+            return 0
+        have = set(x for x in now.splitlines() if x)
+        lost = [x for x in saved if x not in have]
+        if not lost:
+            return 0
+        args = ['apply', '--whitespace=nowarn']
+        if len(lost) < len(saved):
+            args += ['--include=' + re.sub(r'([*?\[\\])', r'\\\1', x) for x in lost]
+        args.append(rel + '.patch')
+        ok, out = _cloudtak_git_at(cloudtak_dir, remote_cfg, args)
+        if not ok:
+            plog(f"  ⚠ Could not put back the edited CloudTAK files ({len(lost)}): {(out or '').strip()[:160]}. "
+                 f"The tree is clean; reinstall the plugin in TAK Portal → CloudTAK Marketplace.")
+            return 0
+        plog(f"  ↩ Put back {len(lost)} edited CloudTAK file(s) the revert had reset "
+             f"(a plugin or the operator changed them): {', '.join(lost[:6])}{' …' if len(lost) > 6 else ''}")
+        return len(lost)
+    except Exception as e:
+        plog(f"  ⚠ Could not put back the edited CloudTAK files (non-fatal): {str(e)[:160]}")
+        return 0
+
+
 def _cloudtak_revert_hooks(cloudtak_dir, prev_sha, plog):
     """#150: a revert's checkout -f wipes the operator's patch too — put it back, or the next
     plugin rebuild bakes stock source. Never fails the caller."""
@@ -65139,6 +65373,8 @@ def _cloudtak_revert_hooks(cloudtak_dir, prev_sha, plog):
     if not _hok:
         plog(f"  ⚠ Pre-build hook {_hname} failed on the reverted tree — the running "
              f"containers are unchanged, but fix it before the next plugin install")
+    # ops #1532: after infra-TAK's patches and the hooks, what a plugin edited is still gone
+    _cloudtak_restore_tracked_edits(cloudtak_dir, prev_sha, plog)
 
 
 def _cloudtak_revert_checkout(prev_sha, plog, cloudtak_dir=None, remote_cfg=None, run_hooks=True):
@@ -65159,6 +65395,7 @@ def _cloudtak_revert_checkout(prev_sha, plog, cloudtak_dir=None, remote_cfg=None
             ok, out = _ssh_probe(remote_cfg, f"cd ~/CloudTAK && git checkout -f {prev_sha}", timeout=120)
             if ok:
                 _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_MEDIA_PERL, timeout=30)
+                _cloudtak_restore_tracked_edits(None, prev_sha, plog, remote_cfg=remote_cfg)   # ops #1532
         else:
             r = subprocess.run(['git', '-c', f'safe.directory={cloudtak_dir}', '-C', cloudtak_dir,
                                 'checkout', '-f', prev_sha],
@@ -65521,7 +65758,10 @@ def _cloudtak_update_db_moved_lines(guard):
 
 def _cloudtak_update_failed_note(plog, hints=None):
     plog("  CloudTAK is still running on the previous build — nothing was removed.")
-    if any(str(h).strip().startswith(_CT_REPEATABLE_CAUSES) for h in (hints or ())):
+    if any(str(h).strip().startswith(_CT_PLUGIN_STEP_PREFIX) for h in (hints or ())):
+        # ops #1532: the hint above named the plugin and the way out; end on that, not on "fix the cause".
+        plog("  Do the step above, then press Update again. Pressing Update again without it will fail the same way.")
+    elif any(str(h).strip().startswith(_CT_REPEATABLE_CAUSES) for h in (hints or ())):
         plog("  Fix the cause above first. Running Update again will fail the same way: this error "
              "is in the code that is being built, it is not a one-off network problem.")
     else:
@@ -66053,6 +66293,7 @@ def run_cloudtak_update():
                 return
             _okp, _outp = _ssh_probe(remote_cfg, "cd ~/CloudTAK && git rev-parse HEAD", timeout=30)
             prev_sha = (_outp or '').strip() if _okp else ''
+            _cloudtak_save_tracked_edits(None, prev_sha, plog, remote_cfg=remote_cfg)   # ops #1532
             # v10.2.7: before the checkout recreates anything, note the MinIO image that can still
             # read .docker-store (MinIO can no longer be downloaded from any registry).
             legacy_minio_img = _cloudtak_remote_legacy_image(remote_cfg)
@@ -66100,6 +66341,9 @@ def run_cloudtak_update():
                                     'rev-parse', 'HEAD'], capture_output=True, text=True, timeout=30)
             prev_sha = (_prev.stdout or '').strip() if _prev.returncode == 0 else ''
             _cloudtak_git_prep(cloudtak_dir, plog)
+            # ops #1532: the -f checkout below throws away edits to tracked files (a plugin like
+            # Replay patches CloudTAK itself). Keep them, so a failed update can put them back.
+            _cloudtak_save_tracked_edits(cloudtak_dir, prev_sha, plog)
             if release_tag:
                 r = subprocess.run(
                     f'cd {cloudtak_dir} && '
@@ -67184,7 +67428,7 @@ WEBODM_OVERLAY_REF = 'v0.8.9'
 WEBODM_OVERLAY_SHA = '3f0efb383a9f1bd022eac15ac4b3da83e643fccc'  # commit of tag v0.8.9 (was the default branch's tip)
 WEBODM_IMAGES = {
     'wo_db':      'webodm/webodm_db:18@sha256:6d43e32ec24c388c5d5975bf6462d21abd6959af3c43d146a2473c1db4d5019c',
-    'wo_broker':  'redis:8.10.3-alpine',
+    'wo_broker':  'redis:8.12.0-alpine',   # ops #1525: same release as AUTHENTIK_REDIS_IMAGE
     'wo_webapp':  'webodm/webodm_webapp:' + WEBODM_VERSION,
     'wo_worker':  'webodm/webodm_webapp:' + WEBODM_VERSION,
     'wo_nodeodm': 'webodm/nodeodx:2.4.0',
@@ -70728,7 +70972,11 @@ def _ensure_authentik_fedhub_proxy_app(fqdn, ak_token, plog=None, flow_pk=None, 
 def _ensure_authentik_console_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_pk=None, ak_url=None):
     """Create infra-TAK Console proxy providers (infratak + console) and applications in Authentik, add to embedded outpost.
     When flow_pk/inv_flow_pk are provided (e.g. from Step 12), use them. Otherwise wait for flows (e.g. when called from Caddy save).
-    ak_url overrides the default 127.0.0.1:9090 — pass the remote host URL for remote Authentik deployments."""
+    ak_url overrides the address of the Authentik API. When it is not passed, the address comes from the
+    saved Authentik deployment (the remote host for a remote Authentik, 127.0.0.1:9090 otherwise), the
+    same as every sibling step (_get_authentik_api_url). ops #1535: with a fixed 127.0.0.1:9090 default,
+    Update config on a remote Authentik asked the console box for the flows, waited 3 minutes and ended
+    "No authorization/invalidation flow ... 1 step(s) did not complete"."""
     if not fqdn or not ak_token:
         return False
     def log(msg):
@@ -70736,6 +70984,11 @@ def _ensure_authentik_console_app(fqdn, ak_token, plog=None, flow_pk=None, inv_f
             plog(msg)
     import urllib.request as _urlreq
     _ak_headers = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
+    if not ak_url:
+        try:
+            ak_url = _get_authentik_api_url(load_settings())
+        except Exception:
+            ak_url = None
     _ak_url = ak_url or 'http://127.0.0.1:9090'
 
     try:
@@ -71998,6 +72251,71 @@ def _netbird_finalize_account_store(plog=None):
         return False
 
 
+# ops #1534: the account domain NetBird's embedded server groups every sign-in under
+# (management/server DefaultSelfHostedDomain, hard-wired by the combined server: no setting).
+NETBIRD_SELFHOSTED_DOMAIN = 'netbird.selfhosted'
+
+
+def _heal_netbird_account_domain(plog=None):
+    """ops #1534: give a NetBird account made by 0.80.0 or older the domain newer versions give it.
+
+    The owner account the console makes at Deploy has an EMPTY domain on 0.80.0 and older (0.82.1
+    sets `netbird.selfhosted`, private, primary). With an empty domain, the first person to sign in
+    with "Continue with Authentik" is not matched to it: NetBird makes a second, empty account for
+    them (the "Get started" wizard, none of the peers; its log says "embedded IdP requires a single
+    account, found 2"). With the domain set, that person joins the one account as a normal user,
+    the same as on a box built on 0.82.1. NetBird finds the account by `domain` + `domain_category =
+    'private'` + `is_domain_primary_account`, so all three are written.
+
+    Narrow on purpose: it writes only when the store holds exactly ONE account and that account's
+    domain is empty. Two or more accounts (someone already signed in) are never merged or touched,
+    and a domain that is set is never changed. Read-only first, so a healthy box is not chowned or
+    written. Idempotent, best-effort, never raises. Returns True only when it wrote the domain.
+
+    Non-root: the store is root:root 644 (made by the container); hand it to the console user
+    through the broker before the write, the same step _netbird_finalize_account_store takes."""
+    import sqlite3
+    _log = plog or (lambda m: None)
+    try:
+        db_path = os.path.join(NETBIRD_INSTALL_DIR, 'data', 'store.db')
+        if not os.path.isfile(db_path):
+            return False
+        ro = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5)
+        try:
+            _rows = ro.execute('SELECT id, domain FROM accounts').fetchall()
+        finally:
+            ro.close()
+        if len(_rows) > 1:
+            _log(f'  ⚠ NetBird has {len(_rows)} accounts (someone signed in with Authentik before the '
+                 'account domain was set); left as it is')
+            return False
+        if len(_rows) != 1 or (_rows[0][1] or '').strip():
+            return False
+        if os.getuid() != 0 and not os.access(db_path, os.W_OK):
+            _owner = f'{os.getuid()}:{os.getgid()}'
+            for _f in (db_path, db_path + '-journal', db_path + '-wal', db_path + '-shm'):
+                if os.path.exists(_f):
+                    subprocess.run(_sudo_wrap(['chown', _owner, _f]),
+                                   capture_output=True, text=True, timeout=30)
+        conn = sqlite3.connect(db_path, timeout=5)
+        try:
+            cur = conn.execute(
+                "UPDATE accounts SET domain=?, domain_category='private', is_domain_primary_account=1 "
+                "WHERE (domain IS NULL OR domain='') AND (SELECT COUNT(*) FROM accounts)=1",
+                (NETBIRD_SELFHOSTED_DOMAIN,))
+            conn.commit()
+            _wrote = cur.rowcount == 1
+        finally:
+            conn.close()
+        if _wrote:
+            _log(f'  ✓ NetBird account domain set to {NETBIRD_SELFHOSTED_DOMAIN} '
+                 '(people who sign in with Authentik now join this account)')
+        return _wrote
+    except Exception as ex:
+        _log(f'  ⚠ NetBird account domain heal skipped: {str(ex)[:120]}')
+        return False
+
+
 def _netbird_admin_credentials(settings):
     """Initial setup owner mirrors Authentik administrator (akadmin)."""
     fqdn = (settings.get('fqdn') or '').strip()
@@ -72561,6 +72879,7 @@ def _run_netbird_deploy(settings):
                 save_settings(settings)
         else:
             plog('  ✓ Account approval settings left as they are')
+        _heal_netbird_account_domain(plog)  # ops #1534
         plog('✓ Click Authentik on the NetBird login page to sign in')
 
         plog('')
@@ -110903,6 +111222,141 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
         fail(f'Unexpected error: {str(e)[:400]}')
 
 
+def _split_db_restore_after_db_package(s1_cfg, tak_cfg, ulog):
+    """ops #1570: put back what infra-TAK keeps in Server One's PostgreSQL config after the
+    takserver-database package was installed over it, BEFORE TAK Server starts.
+
+    MEASURED (T&E ops #1544, split pair 5.8-RELEASE84 to 5.8-RELEASE105): the database package
+    rewrote postgresql.conf and pg_hba.conf (timestamped backups beside them) and dropped
+    `ssl = on` with its cert and key lines, the three tcp_keepalives_* lines and the
+    `hostssl all all <core ip>/32 scram-sha-256` rule. CoreConfig uses sslMode=verify-full, so
+    TAK had no database connection, /Marti/api/subscriptions/all answered 500, and the update
+    still said "complete".
+
+    `_tak58_s1_carry_db_tls` cannot do this: it looks for the `# infra-TAK-dbtls` marker, and the
+    package already removed it ("nothing to carry"). `_enable_server_one_db_tls` is the
+    idempotent writer for the same lines (delete-then-insert), so it is reused here:
+      * TLS is restored only when the box was on TLS before (a saved cert or `sslEnabled="true"`
+        in CoreConfig). A box that never had it is left to the boot retrofit, never switched
+        here.
+      * If the cert had to be made again, the new cert is saved and CoreConfig is re-stamped,
+        or verify-full would pin the old cert and refuse the new one.
+      * Keepalives are converged by reload only (fleet constants, same helper as the migration).
+    Returns (tls_expected, tls_ok, core_ip). Never raises."""
+    tls_expected, tls_ok, core_ip = False, True, None
+    try:
+        settings = load_settings()
+        cfg = _get_tak_deployment_config(settings)
+        saved_pem = (cfg.get('database', {}).get('ssl_root_cert_pem')
+                     or (tak_cfg or {}).get('database', {}).get('ssl_root_cert_pem') or '').strip()
+        try:
+            cc_now = _read_priv('/opt/tak/CoreConfig.xml') or ''
+        except Exception:
+            cc_now = ''
+        tls_expected = saved_pem.startswith('-----BEGIN CERTIFICATE-----') or 'sslEnabled="true"' in cc_now
+        ulog("")
+        ulog("Restoring the database settings the package may have rewritten on Server One…")
+        if tls_expected:
+            core_ip = _resolve_core_ip(settings, cfg)
+            if not core_ip:
+                tls_ok = False
+                ulog("  ✗ Could not work out this server's address for the database access rule.")
+            else:
+                ok, lines, pem = _enable_server_one_db_tls(s1_cfg, core_ip)
+                for ln in lines:
+                    ulog('  ' + ln)
+                tls_ok = bool(ok and pem)
+                if tls_ok and pem != saved_pem:
+                    ulog("  The database certificate was made again: saving it and updating CoreConfig.xml.")
+                    settings = load_settings()
+                    cfg = _get_tak_deployment_config(settings)
+                    cfg.setdefault('database', {})['ssl_root_cert_pem'] = pem
+                    settings['tak_deployment'] = cfg
+                    save_settings(settings)
+                    cc_old = _read_priv('/opt/tak/CoreConfig.xml') or ''
+                    cc_new = _coreconfig_db_tls_converge(cc_old, settings)
+                    if cc_new != cc_old:
+                        _write_priv('/opt/tak/CoreConfig.xml', cc_new)
+                if tls_ok:
+                    ulog("  ✓ Database TLS is in place on Server One (ssl on, access rule for this server).")
+                else:
+                    ulog("  ✗ Could not put the database TLS back on Server One. TAK Server needs it "
+                         '(CoreConfig uses sslMode="verify-full").')
+        else:
+            ulog("  This box does not use database TLS yet, so none is added here.")
+        ka_status, ka_out = _split_db_keepalives_converge(s1_cfg)
+        ka_live = re.search(r'APPLIED=(\S+)', ka_out or '')
+        if ka_status == 'ok' and ka_live and ka_live.group(1) == '60/applied':
+            ulog("  ✓ Database keepalives are set (tcp_keepalives_idle=60, applied by the running server).")
+            try:
+                _st = load_settings()
+                _st['split_db_keepalives_state'] = f'done:{SPLIT_DB_KEEPALIVE_FIX_VERSION}'
+                save_settings(_st)
+            except Exception:
+                pass
+        else:
+            ulog("  ⚠ Could not confirm the database keepalive setting. The console will retry it "
+                 "the next time it starts.")
+            try:   # re-arm the boot retrofit so the retry is guaranteed
+                _st = load_settings()
+                _st['split_db_keepalives_state'] = ''
+                save_settings(_st)
+            except Exception:
+                pass
+    except Exception as e:
+        tls_ok = False
+        ulog(f"  ✗ Restoring the database settings failed: {str(e)[:200]}")
+    return tls_expected, tls_ok, core_ip
+
+
+def _split_db_confirm_tak_connected(s1_cfg, ulog, tls_expected, tls_ok, core_ip,
+                                    wait_s=360, step_s=15):
+    """ops #1570: ask the DATABASE whether TAK Server connected, after a two-server update.
+
+    An open port or a running service is not proof (the update said "complete" with TAK holding
+    zero database connections). Stray psql sessions are excluded by application_name; TAK's pool
+    is 'PostgreSQL JDBC Driver'. When the box uses TLS and every TAK connection is encrypted, the
+    plaintext rules a package may have put back (`host ... 0.0.0.0/0`) are removed again, the
+    same step as the TLS retrofit (only after a live encrypted connection was seen).
+    Returns True when TAK is connected."""
+    q = ("select count(*) || '/' || count(*) filter (where s.ssl) "
+         "from pg_stat_activity a left join pg_stat_ssl s on s.pid = a.pid "
+         "where a.datname = 'cot' and a.client_addr is not null "
+         "and coalesce(a.application_name, '') not like 'psql%' "
+         "and coalesce(a.application_name, '') not like 'pg_dump%'")
+    total, enc, waited = 0, 0, 0
+    while True:
+        val = _tak58_s1_sql(s1_cfg, q, db='cot')
+        m = re.fullmatch(r'(\d+)/(\d+)', val or '')
+        if m:
+            total, enc = int(m.group(1)), int(m.group(2))
+            if total > 0:
+                break
+        if waited >= wait_s:
+            break
+        time.sleep(step_s)
+        waited += step_s
+    if total <= 0:
+        ulog("✗ TAK Server started but has NOT connected to its database on Server One "
+             f"within {wait_s // 60} minutes. An open port is not a working server.")
+        ulog("  The packages are installed. Check Server One: the database TLS settings "
+             "(postgresql.conf, pg_hba.conf, with timestamped backups beside them) and "
+             "`journalctl -u takserver` here. Your database backup from Step 0 is on Server One.")
+        return False
+    ulog(f"✓ TAK Server is connected to its database ({total} connection(s), {enc} encrypted).")
+    if tls_expected and tls_ok and core_ip and enc == total:
+        try:
+            _ok, rm_log, _pem = _enable_server_one_db_tls(s1_cfg, core_ip, remove_plaintext=True)
+            for ln in rm_log:
+                ulog('  ' + ln)
+        except Exception as e:
+            ulog(f"  ⚠ Could not close leftover plaintext database rules: {str(e)[:160]}")
+    elif tls_expected and enc < total:
+        ulog("  ⚠ Some TAK connections to the database are not encrypted. Check CoreConfig.xml "
+             "(sslEnabled, sslMode) and Server One's pg_hba.conf.")
+    return True
+
+
 def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg):
     """Two-server upgrade: core first (local), then database (SSH to Server One)."""
     def ulog(msg):
@@ -111067,6 +111521,10 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
             else:
                 ulog(f"⚠ DB credential check failed after upgrade: {pw_msg}")
 
+        # ops #1570: the database package rewrote postgresql.conf and pg_hba.conf on Server One
+        # (TLS, keepalives, the hostssl rule). Put them back before TAK starts.
+        _tls_expected, _tls_ok, _core_ip = _split_db_restore_after_db_package(s1_cfg, tak_cfg, ulog)
+
         # Step 4: Start TAK Server
         ulog("")
         ulog("━━━ Step 4/4: Starting TAK Server ━━━")
@@ -111106,6 +111564,9 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         generate_caddyfile(settings)
         _caddy_reload()
 
+        if not _split_db_confirm_tak_connected(s1_cfg, ulog, _tls_expected, _tls_ok, _core_ip):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
         if not _verify_takserver_dpkg_ok(ulog):
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
             return
@@ -111337,6 +111798,10 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         else:
             ulog("⚠ No DB password available — cannot run SchemaManager on Server One. Schema NOT upgraded.")
 
+        # ops #1570: the database package rewrote postgresql.conf and pg_hba.conf on Server One
+        # (TLS, keepalives, the hostssl rule). Put them back before TAK starts.
+        _tls_expected, _tls_ok, _core_ip = _split_db_restore_after_db_package(s1_cfg, tak_cfg, ulog)
+
         # ━━━ Step 5/5: Start TAK Server ━━━
         ulog(""); ulog("━━━ Step 5/5: Starting TAK Server ━━━")
         if heap_backup and heap_backup.strip():
@@ -111364,6 +111829,8 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
             ulog("✓ webadmin synced to Authentik" if ok_wa else f"⚠ webadmin sync: {err_wa or 'failed'} — use Sync webadmin if 8446 login fails")
         generate_caddyfile(settings)
         _caddy_reload()
+        if not _split_db_confirm_tak_connected(s1_cfg, ulog, _tls_expected, _tls_ok, _core_ip):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
         _rq = subprocess.run('rpm -q takserver-core 2>/dev/null', shell=True, capture_output=True, text=True).stdout.strip()
         ulog(f"✓ Installed: {_rq}" if _rq.startswith('takserver-core') else "⚠ rpm -q takserver-core did not report installed — verify manually")
         ulog(""); ulog("=" * 50)
@@ -112356,6 +112823,110 @@ def _apt_chain_run(cmds, timeout, **kw):
             cmds, 124, '', f"timed out after {timeout} seconds (slow package mirror or a stuck package manager)")
 
 
+# ops #1545: fresh-install run fi-20261130-120630 (Ubuntu 22.04, 10.4.11 dev). The MediaMTX apt step
+# stalled, the second try ran on another host, and the console put the sources back and ran
+# `apt-get update` with nobody reading the result. That update went to the host that had stalled.
+# apt drops the list files of a host that is no longer in the sources, so when the update failed
+# the box had NO package list for its own Ubuntu host (the PGDG, Docker and Caddy lists stay, they
+# did not change). Every later install then said "Unable to locate package" (postfix 20 minutes
+# later, fail2ban 13 seconds after that). Now the update after the restore is checked and tried
+# twice, and an install first refreshes the lists when the box's own Ubuntu host has none.
+_APT_LISTS_DIR = '/var/lib/apt/lists'
+_APT_INDEX_RE = re.compile(r'_Packages(?:\.[A-Za-z0-9]+)?$')
+_APT_SOURCE_URI_RE = re.compile(r'^\s*(?:deb(?:-src)?\s+(?:\[[^\]]*\]\s*)?|URIs:\s*)https?://([A-Za-z0-9.-]+)(?::(\d+))?')
+
+
+def _apt_primary_host():
+    """The list-file prefix of the box's own package host: the first source line that is switched on in
+    /etc/apt/sources.list, else in an ubuntu*/debian*.sources file ('' when none can be read). It is
+    whatever mirror the box uses (archive.ubuntu.com, a cloud mirror, mirrors.edge.kernel.org, a
+    cache with a port), not only Ubuntu's own names. Third-party files (PGDG, Docker, Caddy) are
+    never read for it. apt writes a port as %3a in a list file name."""
+    for p in _apt_ubuntu_source_files():
+        base = os.path.basename(p)
+        if not (base == 'sources.list' or (base.endswith('.sources') and base.startswith(('ubuntu', 'debian')))):
+            continue
+        try:
+            with open(p, 'r', errors='replace') as f:
+                lines = f.read().splitlines()
+        except Exception:
+            continue
+        for line in lines:
+            if line.lstrip().startswith('#'):
+                continue
+            m = _APT_SOURCE_URI_RE.match(line)
+            if m:
+                return m.group(1) + ('%3a' + m.group(2) if m.group(2) else '')
+    return ''
+
+
+def _apt_lists_missing(lists_dir=None):
+    """True when apt holds no package index for this box's own package host, so an install of an
+    archive package would say "Unable to locate package". Looks at apt's list files (readable by
+    every user, nothing is written). A third-party repo's list (PGDG, Docker, Caddy) does not count
+    for the box's own host. When the host cannot be read, any package index counts. False when the
+    folder cannot be read."""
+    try:
+        names = os.listdir(lists_dir or _APT_LISTS_DIR)
+    except OSError:
+        return False
+    indexes = [n for n in names if _APT_INDEX_RE.search(n)]
+    if not indexes:
+        return True
+    host = _apt_primary_host()
+    return bool(host) and not any(n.startswith(host + '_') for n in indexes)
+
+
+def _apt_update_once(timeout=180):
+    """One `apt-get update`; True when it exited 0. Never raises. The exit code alone proves
+    nothing: apt 2.4 (Ubuntu 22.04) exits 0 when every host refused the connection and only prints
+    warnings (seen in a container, ops #1545). Callers also look at the list files."""
+    try:
+        return _apt_chain_run([['apt-get', 'update', '-qq']], timeout).returncode == 0
+    except Exception:
+        return False
+
+
+def _apt_refresh_after_restore(log_fn=None):
+    """The `apt-get update` that follows putting the operator's sources back (ops #1545). A try
+    counts only when it exited 0 AND the box has a package list for its own host. One more try on
+    a failure; when the box is still left with no list, the log says so in plain words. Never raises."""
+    log = log_fn or (lambda m: None)
+    try:
+        for _ in range(2):
+            if _apt_update_once(180) and not _apt_lists_missing():
+                return True
+        if _apt_lists_missing():
+            log("  ⚠ The package lists are empty: apt-get update did not bring them back after the apt "
+                "sources were put back. The next package install refreshes them first.")
+        else:
+            log("  ⚠ apt-get update failed twice after the apt sources were put back. "
+                "The package lists may be out of date.")
+    except Exception:
+        pass
+    return False
+
+
+def _apt_ensure_lists(log_fn=None):
+    """Before an apt install: when apt has no package index for the box's own host, run
+    `apt-get update` once first (ops #1545). A failed refresh never stops the install, which then
+    reports its own error as before. True when the box has its lists afterwards. Never raises."""
+    try:
+        if not _apt_lists_missing():
+            return True
+        if log_fn:
+            log_fn("  The apt package lists are empty. Refreshing them before the install.")
+        _apt_update_once(180)
+        if _apt_lists_missing():
+            if log_fn:
+                log_fn("  ⚠ apt-get update did not bring the package lists back. "
+                       "The install may say it cannot find the package.")
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def _apt_retry_stalled(run_once, log_fn=None):
     """Run one apt step; if it TIMES OUT, run it once more (ops #1124). `run_once()` returns a
     CompletedProcess (returncode 124 for a timeout). Any other failure is returned as it is: it
@@ -112387,10 +112958,8 @@ def _apt_retry_stalled(run_once, log_fn=None):
     finally:
         if saved:
             _apt_restore_sources(saved, log_fn)
-            try:
-                _apt_chain_run([['apt-get', 'update', '-qq']], 180)
-            except Exception:
-                pass
+            # ops #1545: read the result of this update (it used to be thrown away)
+            _apt_refresh_after_restore(log_fn)
     if r2.returncode != 0:
         note = ('[infra-TAK] The first try stalled or timed out. The second try ran on '
                 f"{host or 'the box own host'} and failed too. ")
@@ -131990,6 +132559,13 @@ def _startup_migrations():
         except Exception as nb_pin_err:
             print(f"Startup migration: netbird pin-restore error (non-fatal): {nb_pin_err}")
 
+        # ops #1534 — a NetBird account made by 0.80.0 or older has an empty domain, so the first
+        # Authentik sign-in gets a second empty account. Set the domain on the one account (only).
+        try:
+            _heal_netbird_account_domain(lambda m: print(f"Startup migration: {m}", flush=True))
+        except Exception as nb_dom_err:
+            print(f"Startup migration: netbird account domain error (non-fatal): {nb_dom_err}")
+
         # ops #202 — NetBird server trusts the host CA bundle, not its image's frozen one.
         try:
             _heal_netbird_ca_trust(lambda m: print(f"Startup migration: {m}", flush=True))
@@ -133943,71 +134519,6 @@ def _post_update_auto_deploy():
                     except Exception as e:
                         print(f"Post-update: Authentik port hardening error: {e}")
 
-            def _auto_authentik_ports_remote():
-                """v0.9.12 — apply the same Authentik port hardening over SSH for
-                remote Authentik installs. Idempotent: no-op when Authentik is
-                deployed locally or not at all.
-
-                Patches `~/authentik/docker-compose.yml` on the remote so:
-                  * 9000/9443 (Authentik HTTP/HTTPS) → bound to 127.0.0.1 (Caddy
-                    proxies via the public FQDN; raw ports never need external).
-                  * 389/636 (LDAP outpost) → STAY on 0.0.0.0 (TAK Server on
-                    console host reaches them at remote_host:389).
-                Then source-scopes UFW 389/636 to the console source IP and
-                denies 9090/9443 publicly.
-                """
-                try:
-                    _settings = load_settings()
-                    _ak_cfg = _get_module_deployment_config(_settings, 'authentik_deployment')
-                    if not _ak_cfg or _ak_cfg.get('target_mode') != 'remote':
-                        return
-                    _rhost = (_ak_cfg.get('remote', {}).get('host') or '').strip()
-                    if not _rhost:
-                        return
-                    print("Post-update: hardening remote Authentik port bindings...")
-
-                    # Patch the remote compose. We sed-replace the server's
-                    # 9000/9443 mappings to 127.0.0.1 in-place, then docker
-                    # compose up -d to apply. LDAP outpost is intentionally
-                    # left on 0.0.0.0 (Tier 5 — see compose-template comment).
-                    _ssh_cmd = (
-                        'cd ~/authentik && '
-                        'cp -n docker-compose.yml docker-compose.yml.pre-v0912.bak 2>/dev/null; '
-                        # 9000 server HTTP
-                        'sed -i \'s|^\\(\\s\\+-\\s\\+\\)"${COMPOSE_PORT_HTTP:-9000}:9000"|\\1"127.0.0.1:${COMPOSE_PORT_HTTP:-9000}:9000"|\' docker-compose.yml 2>/dev/null; '
-                        'sed -i \'s|^\\(\\s\\+-\\s\\+\\)"9000:9000"|\\1"127.0.0.1:9000:9000"|\' docker-compose.yml 2>/dev/null; '
-                        # 9443 server HTTPS
-                        'sed -i \'s|^\\(\\s\\+-\\s\\+\\)"${COMPOSE_PORT_HTTPS:-9443}:9443"|\\1"127.0.0.1:${COMPOSE_PORT_HTTPS:-9443}:9443"|\' docker-compose.yml 2>/dev/null; '
-                        'sed -i \'s|^\\(\\s\\+-\\s\\+\\)"9443:9443"|\\1"127.0.0.1:9443:9443"|\' docker-compose.yml 2>/dev/null; '
-                        # Detect 0.0.0.0:9000/9443 publish state for recreate decision
-                        'CHANGED=0; '
-                        'ss -tln 2>/dev/null | grep -qE "0\\.0\\.0\\.0:(9000|9443) " && CHANGED=1; '
-                        'if [ $CHANGED -eq 1 ]; then docker compose up -d --force-recreate 2>&1 | tail -5; '
-                        'else echo "[remote-ak] ports already secure — no recreate needed"; fi'
-                    )
-                    _ok, _out = _ssh_probe(_ak_cfg, _ssh_cmd, timeout=180)
-                    for _line in (_out or '').strip().splitlines()[:20]:
-                        print(f"  remote-ak: {_line}")
-
-                    # UFW source-scope for 389/636 + deny 9090/9443 publicly
-                    _csrc = _fedhub_caddy_source_ip(_settings)
-                    if _csrc:
-                        _ufw_cmd = (
-                            'command -v ufw >/dev/null 2>&1 && ('
-                            f'sudo ufw allow from {_csrc} to any port 389 proto tcp 2>/dev/null; '
-                            f'sudo ufw allow from {_csrc} to any port 636 proto tcp 2>/dev/null; '
-                            'sudo ufw deny 389/tcp 2>/dev/null; sudo ufw deny 636/tcp 2>/dev/null; '
-                            'sudo ufw deny 9090/tcp 2>/dev/null; sudo ufw deny 9443/tcp 2>/dev/null; '
-                            'sudo ufw reload 2>/dev/null); true'
-                        )
-                        _ssh_probe(_ak_cfg, _ufw_cmd, timeout=20)
-                        print(f"  remote-ak UFW: 389/636 → console {_csrc} only; 9090/9443 denied")
-                    else:
-                        print("  remote-ak UFW skipped — Settings → Server IP not set")
-                    print("Post-update: remote Authentik port hardening complete")
-                except Exception as _rake:
-                    print(f"Post-update: remote Authentik hardening error (non-fatal): {_rake}")
-
             def _auto_nodered_image_remote():
                 """Move a remote Node-RED onto NODERED_IMAGE, same as _auto_nodered does
                 locally. No-op unless Node-RED is deployed remote, and no recreate when
@@ -134028,8 +134539,11 @@ def _post_update_auto_deploy():
                 except Exception as _rnre:
                     print(f"Post-update: remote Node-RED image error (non-fatal): {_rnre}")
 
+            # No post-update pass for an Authentik on a second server (ops #1536). The old one passed
+            # the whole deployment config to `_ssh_probe`, which answered "host not set", so it never
+            # ran, and its `ufw deny 9090` would have cut the console off from that Authentik.
+            # The port lock limits those ports at every console start.
             _auto_authentik_ports()
-            _auto_authentik_ports_remote()
             _auto_nodered()
             _auto_nodered_image_remote()
             _auto_harden_containers()

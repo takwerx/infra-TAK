@@ -445,11 +445,19 @@ function doConsoleRollback(){
   var modal=document.getElementById('gd-rollback-modal');
   var pw=document.getElementById('gd-rollback-password');
   var msg=document.getElementById('gd-rollback-msg');
+  var warn=document.getElementById('gd-rollback-warn');
   if(!modal)return;
   if(pw)pw.value='';
   if(msg)msg.textContent='';
+  if(warn){warn.textContent='';warn.style.display='none';}
   modal.classList.add('open');
   setTimeout(function(){if(pw)pw.focus();},100);
+  /* ops #1564: say first what the older release would break (same preview as the Console page).
+     Text only: the answer is server text and never goes in as HTML. */
+  fetch('/api/console/rollback/preview',{credentials:'same-origin',cache:'no-store'})
+    .then(function(r){return r.json();})
+    .then(function(d){if(warn&&d&&d.message){warn.textContent=d.message;warn.style.display='block';}})
+    .catch(function(){});
 }
 function doConsoleRollbackSubmit(){
   var pw=document.getElementById('gd-rollback-password');
