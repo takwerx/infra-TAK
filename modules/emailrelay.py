@@ -124,6 +124,14 @@ def strip_main_cf_block(text):
     return '\n'.join(out)
 
 
+def drop_stock_banner(cf):
+    """main.cf without the package's own stock `smtpd_banner` line. Our banner line replaces it, and
+    leaving both makes every `postconf` and every Postfix start warn "overriding earlier entry".
+    A banner an operator wrote is not the stock one and stays."""
+    return re.sub(r'(?m)^[ \t]*smtpd_banner[ \t]*=[ \t]*\$myhostname ESMTP \$mail_name'
+                  r'(?: \([^)]*\))?[ \t]*\n', '', cf or '')
+
+
 def harden_lines(cf):
     """The lines ops #1103 adds to our block, for a main.cf with our block already taken
     out (Lynis MAIL-8818, MAIL-8820). The banner line is added when main.cf has none or only
@@ -153,10 +161,11 @@ def with_harden_lines(cf):
         end += 1
     present = {re.sub(r'\s+', ' ', ln.strip()) for ln in lines[start + 1:end]}
     add = [ln for ln in harden_lines(strip_main_cf_block(cf)) if ln not in present]
-    if not add:
-        return cf, False
     lines[end:end] = add
-    return '\n'.join(lines), True
+    new = '\n'.join(lines)
+    if HARDEN_BANNER in present or HARDEN_BANNER in add:
+        new = drop_stock_banner(new)
+    return new, new != cf
 
 
 def ensure_hardening(ctx, plog=None):
@@ -586,8 +595,11 @@ def deploy(ctx, job, params):
             existing = re.sub(r'^\s*mydestination\s*=.*$', '', existing, flags=re.MULTILINE)
             existing = existing.rstrip()
         # ops #1103: banner and VRFY lines, worked out from main.cf without our block.
+        harden = harden_lines(existing)
+        if HARDEN_BANNER in harden:
+            existing = drop_stock_banner(existing + '\n').rstrip()
         main_cf_additions = render_main_cf_block(relay_host, relay_port, smtp_auth, smtp_tls,
-                                                 harden=harden_lines(existing))
+                                                 harden=harden)
         ctx['_write_priv'](main_cf_path, existing + '\n' + main_cf_additions)
         plog("✓ main.cf configured")
 

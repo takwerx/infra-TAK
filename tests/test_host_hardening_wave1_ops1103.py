@@ -508,7 +508,9 @@ def test_a_block_from_before_gets_the_lines_once():
     # the lines sit inside our block, so a redeploy strips and rewrites them with it
     stripped = er.strip_main_cf_block(new)
     assert 'disable_vrfy_command' not in stripped and 'TAKWERX' not in stripped
-    assert stripped.count('smtpd_banner') == 1                      # only the stock line is left
+    # the package's stock banner line is gone: two banner lines make every postconf warn
+    # "overriding earlier entry" (seen on the box)
+    assert 'smtpd_banner' not in stripped and 'smtpd_banner' not in new.split('# TAKWERX')[0]
 
 
 def test_main_cf_without_our_block_is_not_ours_to_edit():
@@ -522,6 +524,7 @@ def test_an_operator_line_with_our_key_under_our_block_is_not_stripped_as_ours()
     assert 'smtpd_banner = my own banner' in stripped
     new, changed = er.with_harden_lines(cf)
     assert 'disable_vrfy_command = yes' in new and new.count('smtpd_banner') == 2   # stock + operator, ours not added
+    assert new.count('smtpd_banner = $myhostname ESMTP\n') == 0
 
 
 class Ctx:
@@ -581,4 +584,56 @@ def test_ensure_hardening_never_raises(monkeypatch):
 def test_the_update_path_calls_the_postfix_converge_and_the_deploy_uses_the_helper():
     assert re.search(r'_emailrelay_sync_root_alias\(\)\n\s+_emailrelay_ensure_hardening\(\)', APP)
     src = (REPO / 'modules' / 'emailrelay.py').read_text()
-    assert 'harden=harden_lines(existing)' in src
+    assert 'harden = harden_lines(existing)' in src and 'harden=harden)' in src
+
+
+# ── deploy() end to end, and the stock banner line ───────────────────────────
+
+import subprocess  # noqa: E402
+
+
+def _deploy_cf(monkeypatch, tmp_path, existing_cf, times=1):
+    def run(cmd, *a, **kw):
+        return subprocess.CompletedProcess(cmd, 0, stdout='tak-host\n' if list(cmd)[:1] == ['hostname'] else '', stderr='')
+    monkeypatch.setattr(er.subprocess, 'run', run)
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(er, '_read_name_file', lambda p: '', raising=False)
+    disk = {'/etc/postfix/main.cf': existing_cf}
+    ctx = {
+        'load_settings': lambda: {'fqdn': 'tak.example.org'}, 'save_settings': lambda s: None,
+        'os_type': lambda: 'debian', 'wait_for_apt_lock': lambda plog, log: None,
+        '_pkg_install': lambda pkgs, log_fn=None, timeout=0: (True, ''),
+        '_sudo_wrap': lambda c: list(c), '_read_priv': lambda p: disk.get(p, ''),
+        '_write_priv': lambda p, text, perm=None, **k: disk.__setitem__(p, text),
+        '_safe_alert_emails': lambda v: [t for t in (v or '').replace(',', ' ').split() if '@' in t],
+        '_takportal_push_settings': lambda plog: False,
+    }
+    params, err = er.deploy_validate({'provider': 'custom', 'custom_host': 'relay.example.org',
+                                      'custom_port': '25', 'from_addr': 'noreply@example.org',
+                                      'from_name': 'TAK', 'smtp_auth': False})
+    assert err is None, err
+    for _ in range(times):
+        job = {'log': [], 'running': True}
+        er.deploy(ctx, job, params)
+        assert job.get('complete') is True, job
+    return disk['/etc/postfix/main.cf']
+
+
+def test_a_new_deploy_on_a_stock_ubuntu_main_cf_leaves_one_banner_and_one_vrfy_line(monkeypatch, tmp_path):
+    cf = _deploy_cf(monkeypatch, tmp_path, STOCK)
+    banners = [ln for ln in cf.splitlines() if ln.startswith('smtpd_banner')]
+    assert banners == ['smtpd_banner = $myhostname ESMTP']
+    assert cf.count('disable_vrfy_command = yes') == 1
+
+
+def test_deploying_twice_does_not_stack_lines(monkeypatch, tmp_path):
+    cf = _deploy_cf(monkeypatch, tmp_path, STOCK, times=2)
+    assert cf.count('smtpd_banner') == 1 and cf.count('disable_vrfy_command') == 1
+    assert cf.count('# TAKWERX Email Relay') == 1
+
+
+def test_a_deploy_keeps_a_banner_and_a_vrfy_setting_the_operator_wrote(monkeypatch, tmp_path):
+    mine = 'smtpd_banner = $myhostname mail\ndisable_vrfy_command = no\n'
+    cf = _deploy_cf(monkeypatch, tmp_path, STOCK.replace('smtpd_banner = $myhostname ESMTP $mail_name (Ubuntu)\n', '') + mine)
+    assert cf.count('smtpd_banner') == 1 and 'smtpd_banner = $myhostname mail' in cf
+    assert cf.count('disable_vrfy_command') == 1 and 'disable_vrfy_command = no' in cf
