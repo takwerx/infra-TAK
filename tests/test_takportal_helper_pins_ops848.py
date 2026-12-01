@@ -140,4 +140,4 @@ def test_console_note_does_not_say_2_0_32_is_the_newest():
     src = (REPO / 'app.py').read_text()
     assert 'On a Portal newer than 2.0.32 they wait' not in src
     # The newest pinned Portal moves with each review; ops #1043 moved it to 2.0.39.
-    assert 'On a Portal newer than 2.1.1 they wait' in src
+    assert 'On a Portal newer than 2.0.39 they wait' in src

@@ -5685,15 +5685,6 @@ TAKPORTAL_DOCKER_FEATURE_FILE = os.path.join('services', 'takServerMode.service.
 #             separately, not blockers): `reclaim` does `mkdir -p` and `chown -R` below a checkout
 #             the portal user owns (accepted in ops #295), and `rebuild` lets the portal user build
 #             from compose files it owns.
-#   52bf1a50… 2.1.0 and 2.1.1 (the same file, prints version 10): 11b953ad… plus the read-only
-#             `cloudtak-api` verb (prints /etc/infratak/cloudtak-api.json, the file this console
-#             writes, only when it is a regular file owned by root, mode 0600 or tighter, under
-#             a chain of root-owned directories with no links; ops #1441). Versions 6 and 7 carried
-#             `self-install` (replace the helper with a staged copy), which is why they were NOT
-#             pinned; version 8 removed it, and this file has no such verb. Also: `reclaim` no
-#             longer creates root-owned folders (it creates missing ones owned by the user, only
-#             below an existing parent, and skips links), and `rm-plugin` keeps files that are
-#             part of CloudTAK. Pinned only after Security's review of ops #1441.
 TAKPORTAL_HELPER_SHA256 = frozenset({
     'c240a12aa8978e106c94c0303a0e116f3e08dff0ba7c6a9273c0422ad92e3bb4',
     '4d093f4b834bda8ad712c5df4155929dd9b40f4d14ecded0cdd01b84d14c4559',
@@ -5702,7 +5693,6 @@ TAKPORTAL_HELPER_SHA256 = frozenset({
     'd6e9238bbc09f6dda594f5e365b3daaf32a225a42f1bf0ad46201a4dc794ac04',
     '4dfeacd03abfb6c3b41add51936255e48fdf370988891d0b65f66ac5db4234e3',
     '11b953ada3cfe5dad8c37ec599fa759449841e8afef9ff7de7aeef025e00bd30',
-    '52bf1a5060bdc6aca862a9cc0c8afe6d4e7ece9f99d3dc1f4078bb280688499a',
 })
 # 'status' is read-only and exists because the console CANNOT read the grant
 # itself: /etc/sudoers.d/ is deny-listed for reads as well as writes, and on a
