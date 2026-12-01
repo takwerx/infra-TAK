@@ -30,6 +30,7 @@ import ast
 import ipaddress
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 
@@ -47,7 +48,7 @@ _SH = '/bin/sh'
 
 
 def _ns(module_run=None, server_ip=None, settings=None, peers=()):
-    ns = {'ipaddress': ipaddress,
+    ns = {'ipaddress': ipaddress, 'AK_ACTION_NEEDED': 'Action needed:',
           '_module_run': module_run or (lambda *a, **k: (True, '')),
           '_fedhub_caddy_source_ip': lambda s: server_ip,
           '_remote_module_peer_ips': lambda s, own: list(peers),
@@ -152,22 +153,37 @@ def test_firewall_shell_refuses_what_is_not_an_ipv4_address(bad):
         _ns()['_remote_authentik_host_fw_sh']([bad])
 
 
-def _run_with_stand_ins(tmp_path, sh, tools):
-    """Run the shell with stand-in `sudo` and firewall tools that log what they are asked."""
+def _run_sh_with_stand_ins(tmp_path, sh, tools, state='on'):
+    """Run the shell with stand-in `sudo` and firewall tools. Returns (calls, stdout): the
+    rule commands `sudo` was asked to run, and what the shell printed. `sudo ufw status` and
+    `systemctl is-active firewalld` (the two state questions) answer as `state` says."""
     bindir = tmp_path / 'bin'
     bindir.mkdir()
     log = tmp_path / 'calls.log'
     sudo = bindir / 'sudo'
-    sudo.write_text(f'#!{_SH}\necho "$@" >> "{log}"\n')
+    sudo.write_text(
+        f'#!{_SH}\n'
+        'case "$1 $2" in\n'
+        f'  "ufw status") [ "{state}" = on ] && echo "Status: active" || echo "Status: inactive"; exit 0;;\n'
+        'esac\n'
+        f'echo "$@" >> "{log}"\n')
     sudo.chmod(sudo.stat().st_mode | stat.S_IEXEC)
     for tool in tools:
         f = bindir / tool
         f.write_text(f'#!{_SH}\nexit 0\n')
         f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    systemctl = bindir / 'systemctl'
+    systemctl.write_text(f'#!{_SH}\n[ "{state}" = on ] && exit 0 || exit 3\n')
+    systemctl.chmod(systemctl.stat().st_mode | stat.S_IEXEC)
+    os.symlink(shutil.which('grep'), bindir / 'grep')
     r = subprocess.run([_SH, '-c', sh], capture_output=True, text=True, timeout=30,
                        env={'PATH': str(bindir)})   # stand-ins only: a real ufw on this box is not found
     assert r.returncode == 0, r.stderr
-    return log.read_text().splitlines() if log.exists() else []
+    return (log.read_text().splitlines() if log.exists() else []), r.stdout.splitlines()
+
+
+def _run_with_stand_ins(tmp_path, sh, tools):
+    return _run_sh_with_stand_ins(tmp_path, sh, tools)[0]
 
 
 @pytest.mark.skipif(not os.path.exists(_SH), reason='needs /bin/sh')
@@ -209,12 +225,14 @@ def test_update_config_shell_leaves_ufw_on_or_off_as_it_is():
     assert 'ufw --force enable' in on and 'ufw allow 22/tcp' in on, 'the deploy turns ufw on, as before'
 
 
-def _remote_box(sent, ssh_src='10.0.0.9', fw_ok=True):
+def _remote_box(sent, ssh_src='10.0.0.9', fw_ok=True, fw_out='Rule added\nINFRATAK_FW ufw on'):
+    """A stand-in remote host. `fw_out` is what the firewall shell prints there: by default a
+    box with ufw turned on."""
     def run(cfg, cmd, timeout=120, log_fn=None):
         sent.append((cmd, timeout))
         if cmd.startswith('echo "SSHSRC'):
             return True, f'SSHSRC {ssh_src}'
-        return fw_ok, '' if fw_ok else 'sudo: a password is required'
+        return fw_ok, fw_out if fw_ok else 'ssh: connect to host 10.0.0.15 port 22: Connection timed out'
     return run
 
 
@@ -252,6 +270,60 @@ def test_wrapper_passes_enable_through():
     sent = []
     _ns(_remote_box(sent))['_remote_authentik_host_fw']({'target_mode': 'remote'}, {}, lambda m: None, enable=False)
     assert 'ufw --force enable' not in sent[-1][0]
+
+
+# ── the log line says what is true on the remote host ───────────────────────
+
+@pytest.mark.skipif(not os.path.exists(_SH), reason='needs /bin/sh')
+@pytest.mark.parametrize('tools,state,said', [
+    (['ufw'], 'on', ['INFRATAK_FW ufw on']),
+    (['ufw'], 'off', ['INFRATAK_FW ufw off']),
+    (['firewall-cmd'], 'on', ['INFRATAK_FW firewalld on']),
+    (['firewall-cmd'], 'off', ['INFRATAK_FW firewalld off']),
+    (['ufw', 'firewall-cmd'], 'on', ['INFRATAK_FW ufw on', 'INFRATAK_FW firewalld on']),
+    ([], 'on', []),
+])
+def test_firewall_shell_says_which_tool_it_found_and_if_it_is_on(tmp_path, tools, state, said):
+    for enable in (True, False):
+        sub = tmp_path / str(enable)
+        sub.mkdir()
+        _calls, out = _run_sh_with_stand_ins(
+            sub, _ns()['_remote_authentik_host_fw_sh'](['10.0.0.9'], enable=enable), tools, state=state)
+        assert [ln for ln in out if ln.startswith('INFRATAK_FW')] == said
+
+
+def _wrapper_log(fw_out, enable=True, ssh_src='10.0.0.9'):
+    sent, log = [], []
+    out = _ns(_remote_box(sent, ssh_src=ssh_src, fw_out=fw_out), server_ip=None)['_remote_authentik_host_fw'](
+        {'target_mode': 'remote'}, {}, log.append, enable=enable)
+    assert len(log) == 1
+    return out, log[0]
+
+
+def test_wrapper_says_hardened_only_when_a_firewall_is_on():
+    out, line = _wrapper_log('Rule added\nINFRATAK_FW ufw on')
+    assert out == ['10.0.0.9'] and line.startswith('✓ Firewall hardened (ufw)')
+    out, line = _wrapper_log('success\nINFRATAK_FW firewalld on')
+    assert out == ['10.0.0.9'] and line.startswith('✓ Firewall hardened (firewalld)')
+
+
+@pytest.mark.parametrize('fw_out', ['', 'bash: line 1: something else', 'INFRATAK_FW iptables on',
+                                    'INFRATAK_FW ufw maybe'])
+def test_wrapper_on_a_box_with_no_firewall_tool_does_not_say_hardened(fw_out):
+    out, line = _wrapper_log(fw_out)
+    assert out is None
+    assert 'No ufw or firewalld' in line and 'port lock' in line
+    assert '✓' not in line and 'hardened' not in line
+    assert '⚠' not in line and '✗' not in line, 'a state of the box, not a failed step of Update config'
+
+
+@pytest.mark.parametrize('fw_out,name', [('INFRATAK_FW ufw off', 'ufw'), ('INFRATAK_FW firewalld off', 'firewalld')])
+def test_wrapper_says_when_the_firewall_is_off(fw_out, name):
+    """Update config leaves ufw off if it was off: the rules are there, but nothing applies them."""
+    out, line = _wrapper_log(fw_out, enable=False)
+    assert out == ['10.0.0.9']
+    assert f'{name} is off' in line and '10.0.0.9' in line
+    assert '✓' not in line and 'hardened' not in line and '⚠' not in line
 
 
 # ── a console that reaches the remote host on a private address ──────────────
@@ -332,8 +404,10 @@ def test_update_config_leaves_the_firewall_alone_when_ssh_does_not_show_the_cons
         {'target_mode': 'remote'}, {}, log.append, enable=False)
     assert out is None
     assert [c for c in sent if not c.startswith('echo "SSHSRC')] == [], 'no firewall command was sent'
-    assert len(log) == 1 and log[0].startswith('⚠') and 'left as they are' in log[0]
-    assert 'hardened' not in log[0]
+    assert len(log) == 1 and 'left as they are' in log[0] and 'hardened' not in log[0]
+    # Update config counts a ⚠ line as a failed step unless it is tagged as a note
+    # (run_authentik_deploy.plog). No retry clears SSH over IPv6, so this one is a note.
+    assert '⚠' in log[0] and 'Action needed:' in log[0]
 
 
 def test_deploy_with_no_ssh_address_stays_closed_to_everyone_but_server_ip():
@@ -376,7 +450,9 @@ def test_update_config_gives_an_earlier_box_the_same_rules_without_turning_ufw_o
     src = _func_src('_run_authentik_reconfigure_remote')
     guard = src.index('_remote_authentik_port_guard(deploy_cfg, settings')
     fw = src.index('_remote_authentik_host_fw(deploy_cfg, settings, plog, enable=False)')
-    assert guard < fw < src.index('docker compose up -d')
+    # The host firewall step ends with a firewall reload. The port guard is written after it,
+    # so the guard has the last word; both are done before the containers come up.
+    assert fw < guard < src.index('docker compose up -d')
 
 
 def test_remote_authentik_deploy_still_locks_ports_before_the_containers_start():

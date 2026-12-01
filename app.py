@@ -74629,6 +74629,8 @@ def _remote_authentik_host_fw_sh(allow_ips, enable=True):
       * no address at all: no allow rule, same as the port guard.
     enable=True (the deploy, as before): ufw is turned on, with SSH on 22 allowed first.
     enable=False (Update config): the rules are written and ufw is left on or off as it is.
+    Each tool that is on the box prints one line, `INFRATAK_FW <ufw|firewalld> <on|off>`, so
+    the caller can say what is true: a box with no firewall tool prints none.
     `allow_ips` are re-checked as IPv4 here. NON-ROOT-COMMANDS: ufw, firewall-cmd."""
     ips = sorted({str(ipaddress.IPv4Address(ip)) for ip in allow_ips})
     ports = REMOTE_AUTHENTIK_HOST_FW_PORTS
@@ -74643,10 +74645,14 @@ def _remote_authentik_host_fw_sh(allow_ips, enable=True):
     ufw += [f'sudo ufw deny {p}/tcp 2>/dev/null' for p in ports + (9443,)]
     ufw += ['sudo ufw --force enable 2>/dev/null'] if enable else []
     ufw += ['sudo ufw reload 2>/dev/null']
+    ufw += ['if sudo ufw status 2>/dev/null | grep -q "^Status: active"; '
+            'then echo "INFRATAK_FW ufw on"; else echo "INFRATAK_FW ufw off"; fi']
     fwd = [f'sudo firewall-cmd --permanent --remove-port={p}/tcp 2>/dev/null' for p in ports]
     fwd += [f'sudo firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address={ip} '
             f'port port={p} protocol=tcp accept" 2>/dev/null' for ip in ips for p in ports]
     fwd += ['sudo firewall-cmd --reload 2>/dev/null']
+    fwd += ['if systemctl is-active --quiet firewalld 2>/dev/null; '
+            'then echo "INFRATAK_FW firewalld on"; else echo "INFRATAK_FW firewalld off"; fi']
     return ('command -v ufw >/dev/null 2>&1 && (' + '; '.join(ufw) + '); '
             'command -v firewall-cmd >/dev/null 2>&1 && (' + '; '.join(fwd) + '); true')
 
@@ -74654,7 +74660,8 @@ def _remote_authentik_host_fw_sh(allow_ips, enable=True):
 def _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=True):
     """ops #1529: write the remote Authentik box's host firewall rules
     (_remote_authentik_host_fw_sh) for the console and the peer module hosts, and say what
-    happened. Returns the addresses when the rules were written, None when nothing was written.
+    happened. Returns the addresses when the rules were written, None when nothing was written
+    (the run failed, the box has no ufw and no firewalld, or the case below).
 
     enable=False is a box that is already in service. There the rules are only replaced when
     the SSH session shows this console's address (_remote_console_ssh_ip), the one source that
@@ -74663,8 +74670,10 @@ def _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=True):
     of a firewall that let it in before. So: no change, and a line that says so."""
     ssh_ip = _remote_console_ssh_ip(deploy_cfg)
     if not enable and not ssh_ip:
-        plog("⚠ The SSH session did not show this console's IPv4 address: the remote host's "
-             "firewall rules for 389/636/9090 are left as they are.")
+        plog(f"  ⚠ {AK_ACTION_NEEDED} the SSH session did not show this console's IPv4 address, so "
+             "the remote host's firewall rules for 389/636/9090 are left as they are (a rule that "
+             "names no source can remain). Reach the remote host over IPv4, then press Update "
+             "config again.")
         return None
     ips = _remote_console_allow_ips(
         deploy_cfg, settings, extra_allow=_remote_module_peer_ips(settings, 'authentik_deployment'),
@@ -74674,11 +74683,25 @@ def _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=True):
     if not ok:
         plog(f"⚠ Could not write the remote host's firewall rules for 389/636/9090: {(out or '').strip()[-200:]}")
         return None
-    if ips:
-        plog(f"✓ Firewall hardened: 389/636/9090 source-scoped to {', '.join(ips)}; 9443 denied")
-    else:
+    # What the box said it has: {'ufw': 'on'}, {'firewalld': 'off'}, or {} for no firewall tool.
+    tools = {}
+    for _ln in (out or '').splitlines():
+        _w = _ln.split()
+        if len(_w) == 3 and _w[0] == 'INFRATAK_FW' and _w[1] in ('ufw', 'firewalld') and _w[2] in ('on', 'off'):
+            tools[_w[1]] = _w[2]
+    if not tools:
+        plog("  No ufw or firewalld on the remote host: no host firewall rule was written. "
+             "The port lock alone limits 389/636/9090.")
+        return None
+    names = ', '.join(sorted(tools))
+    if not ips:
         plog("⚠ No console address found (SSH session or Settings → Server IP): 389/636/9090 stay "
              "closed in the remote host's firewall. Fill Settings → Server IP.")
+    elif 'on' in tools.values():
+        plog(f"✓ Firewall hardened ({names}): 389/636/9090 source-scoped to {', '.join(ips)}; 9443 denied")
+    else:
+        plog(f"  Rules for 389/636/9090 (source-scoped to {', '.join(ips)}) are written, but {names} is "
+             "off on the remote host: they apply when it is turned on. The port lock limits the ports now.")
     return ips
 
 
@@ -79360,11 +79383,14 @@ def _run_authentik_reconfigure_remote(settings, deploy_cfg, plog, issues=None, n
         return
     plog("\u2501\u2501\u2501 Reconfigure: Remote Authentik (no local ~/authentik) \u2501\u2501\u2501")
     plog(f"  Target: {host}")
+    # ops #1529: give the box's own firewall the port guard's sources. This is the road for a box
+    # deployed earlier (a new Deploy starts Authentik from empty). ufw stays on or off as it is.
+    # It runs BEFORE the port guard: it ends with a firewall reload, and on a firewalld that
+    # uses the iptables backend a reload can clear DOCKER-USER (not seen on a box). The guard is
+    # written after it, so the guard has the last word.
+    _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=False)
     # ops #631: (re)lock 9090 and LDAP 389/636 to the console before compose up.
     _remote_authentik_port_guard(deploy_cfg, settings, log_fn=plog)
-    # ops #1529: and give the box's own firewall the same sources. This is the road for a box
-    # deployed earlier (a new Deploy starts Authentik from empty). ufw stays on or off as it is.
-    _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=False)
     _module_run(deploy_cfg, 'cd ~/authentik && docker compose up -d 2>&1', timeout=120, log_fn=plog)
     plog("  Ensured containers are up on remote")
     fqdn = settings.get('fqdn', '')
