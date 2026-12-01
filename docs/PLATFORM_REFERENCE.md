@@ -59,6 +59,10 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-11-26 on nuc (Rocky 9, non-root console, Authentik compose `--save 60 1`): Redis 8.12.0 saves an 89-byte RDB v17 `dump.rdb` on stop even with no keys. Redis 8.10.3 started on that volume exits at once with `Can't handle RDB format version 17` and restarts in a loop. Moving `dump.rdb` aside starts 8.10.3 empty and healthy. Authentik server, worker and LDAP stay healthy the whole time.
 - ✅ verified 2026-11-26 on nuc: with a file other than `dump.rdb` in `/data`, the image's entrypoint logs `Unknown file ... found in data dir. Permissions will not be modified.` Redis starts normally.
 - So infra-TAK never pins a floating Redis tag to a version older than the one the box ran (ops #1306, infra-TAK #759).
+- ✅ verified 2026-11-30 on nuc (Rocky 9.9, SELinux Enforcing, non-root console): a box on the exact old pin `redis:8.10.3-alpine` holding an RDB v15 dump (REDIS0015) moves to `redis:8.12.0-alpine` when the console starts on the 8.12.0 pin (ops #1525). Redis recreates in about a minute, is healthy, and the key written by 8.10.3 is still there.
+- ✅ verified 2026-11-30 on test6 (Ubuntu 24.04), nuc and aws-arm (aarch64): a floating `redis:alpine` that already runs 8.12.0 (RDB v17) is set to `redis:8.12.0-alpine` with its keys kept. `redis:8.12.0-alpine` has linux/arm64 and runs on aws-arm.
+- ✅ verified 2026-11-30 on test6 and aws-arm: the WebODM broker (`wo_broker`) has no volume. Its `/data` is in the container's own layer, so a recreate on a new image starts with no dump. Rolling the console back to a release that pins 8.10.3 recreates `wo_broker` on 8.10.3 and it starts clean; the worker reconnects (`celery inspect ping` answers). `docker restart` keeps the same container and its dump.
+- ✅ verified 2026-11-30 on test6: rolling the console back to 10.4.10 leaves Authentik's redis on the exact `8.12.0-alpine` tag (that release leaves a newer exact tag alone) and keeps its data.
 
 ## TAK Server Docker bundle: database volume layout and the update order (ops #1326)
 
@@ -79,6 +83,16 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - Why: infra-TAK pins `stream.<fqdn>` to the box in the media container (`_cloudtak_stream_host_pin`, ops #560) and the standalone MediaMTX lets only the CloudTAK Docker network read without a password. The bare `<fqdn>` leaves the box and comes back from another address (401) or not at all.
 - Rule for our code: any video link infra-TAK writes for CloudTAK or ATAK uses the media server's name from `_get_service_domain(settings, 'mediamtx')` (or `tak_video_restreamer`), never `settings['fqdn']`. The TAK Simulator wrote the bare name until ops #1424.
 - Not verified: a link that uses the box's IP address instead of a name (no-domain boxes), pulled by CloudTAK. The exact reason the bare name fails (401 or no return) was not separated; the symptom and the cure were.
+
+## CloudTAK 14.6.0: "Go Live" (personal stream) and why infra-TAK stops at 14.5.2 (ops #1523)
+
+**Source (official):** CloudTAK 14.6.0 release notes (Nov 30, 2026) and `api/stateless/routes/video-lease.ts` (`POST /api/video/lease`, personal stream leases with a read login and a publish login).
+
+- ✅ verified 2026-12-01 on fresh-install ubuntu-22.04 with real headless Chrome and a fake camera: the lease answer gives the browser `https://video.<domain>:8889/<path>` as the WHIP address. Nothing listens on 8889 on an infra-TAK box (the media container publishes 8888, 9997, 11935, 18554 and UDP 18890; Caddy has no 8889 host; upstream's compose file does not publish it either). The green "Go Live" button shows "Retrying: media server did not answer in time". A phone can still publish over RTSP, RTMP or SRT.
+- ✅ verified 2026-12-01 (4 runs, also after a page reload): after "Stop Streaming" the lease is deleted, but the user's position report keeps `<__video url="rtsp://USER:PASS@host:18554/PATH"/>` every 5 s (read in TAK Server's database). Other users keep seeing a dead camera link on that marker. A phone that dies without Stop leaves its lease for 12 hours. Cause read in the code, not proven: the saved self position keeps its old `video` field.
+- ✅ verified 2026-12-01: the read login of a personal lease is the only login that reads (no login, a wrong password and the publish login all get nothing), and an infra-TAK camera still plays in CloudTAK after the `video/lease` change.
+- Our code: `CLOUDTAK_MAX_VERSION` (`app.py`) keeps Deploy and the Update button on 14.5.2. A box that already runs 14.6.0 is not moved back (it holds migration 0234): the console shows no update, and Update and Deploy end with "newer than the version we test". Raise the ceiling only after upstream fixes the Stop bug and the Go Live port is decided.
+- Not verified: a phone on the Android or iOS CloudTAK app (only Chrome was used).
 
 ## CloudTAK: documentation site
 
