@@ -125,7 +125,8 @@ def _ns(box):
     ns = {'os': _Os(), 'subprocess': fake_subprocess, 'open': fake_open,
           'load_settings': lambda: settings, 'save_settings': lambda s: None,
           '_sudo_wrap': lambda cmd: list(cmd),
-          '_apt_failure_is_transient': lambda out: False}   # ops #1124
+          '_apt_failure_is_transient': lambda out: False,   # ops #1124
+          '_apt_ensure_lists': lambda log_fn=None: True}   # ops #1545: tested in test_apt_lists_after_stall_ops1545
     for name in ('_distro_family', '_pkg_mgr', '_apt_stalled', '_apt_retry_stalled',
                  '_pkg_install', '_pkg_ensure_epel', '_fail2ban_install_and_configure'):
         src = _func(name, required=(name != '_pkg_ensure_epel'))

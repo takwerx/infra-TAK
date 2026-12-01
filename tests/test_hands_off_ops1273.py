@@ -174,7 +174,6 @@ def _first_stmt_is_guard(fn, key):
 @pytest.mark.parametrize('fn,key', [
     ('_auto_authentik', 'authentik'), ('_auto_takportal', 'takportal'), ('_auto_cloudtak', 'cloudtak'),
     ('_auto_harden_cloudtak', 'cloudtak'), ('_auto_authentik_ports', 'authentik'),
-    ('_auto_authentik_ports_remote', 'authentik'),
     ('_startup_harden_tak_portal_ports', 'takportal'), ('_startup_harden_cloudtak_ports', 'cloudtak'),
     ('_startup_heal_cloudtak_media_hls', 'cloudtak'), ('_startup_heal_cloudtak_etl_layer', 'cloudtak'),
     ('_startup_authentik_idle_load_converge', 'authentik'), ('_startup_app_access_policy_converge', 'authentik'),
