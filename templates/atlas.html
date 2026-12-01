@@ -1057,7 +1057,7 @@ function instanceRow(i){
                             function(){ toggleAuthentikAdmins(i); }));
   if (i.authentik_admins_problem) {
     const warn = document.createElement('div');
-    warn.className = 'banner-bad';
+    warn.className = 'chan-warn';
     warn.style.marginTop = '8px';
     warn.textContent = i.authentik_admins_problem;
     row.appendChild(warn);
