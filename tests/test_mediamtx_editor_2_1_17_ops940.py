@@ -21,12 +21,14 @@ oldest segment of the playlist after MediaMTX had dropped it (404, no video). me
 PR 54 (ops #900) fixed that in the editor itself (hls_live_sync_count), in v2.1.17. The console
 installs the pinned editor, so until the pin moved the fix never reached a console box.
 
-1. The pin is v2.1.17 and its COMMIT (not the annotated tag object).
+1. The pin is v2.1.17 or newer and is a COMMIT (not the annotated tag object). It moved to v2.1.22
+   in ops #1467 (tests/test_mediamtx_editor_pin_ops1467.py); the fix stays in every newer editor.
 2. The editor at that pin has the fix (fetched from GitHub; skipped when offline) and the
    console's endpoint patch still stamps it exactly once.
 """
 import ast
 import pathlib
+import re
 import urllib.error
 import urllib.request
 
@@ -68,15 +70,18 @@ def _editor_at_pin():
         pytest.skip('cannot reach raw.githubusercontent.com: %s' % e)
 
 
-def test_editor_pin_is_v2_1_17_and_its_commit_ops940():
-    assert _const('MEDIAMTX_EDITOR_REF') == 'v2.1.17'
-    assert _const('MEDIAMTX_EDITOR_SHA') == V2_1_17_COMMIT
+def test_editor_pin_is_v2_1_17_or_newer_and_a_commit_ops940():
+    ref = _const('MEDIAMTX_EDITOR_REF')
+    assert tuple(int(x) for x in ref.lstrip('v').split('.')) >= (2, 1, 17), ref
+    assert re.fullmatch(r'[0-9a-f]{40}', _const('MEDIAMTX_EDITOR_SHA'))
     assert _const('MEDIAMTX_EDITOR_SHA') != V2_1_17_TAG_OBJECT
+    if ref == 'v2.1.17':
+        assert _const('MEDIAMTX_EDITOR_SHA') == V2_1_17_COMMIT
 
 
 def test_pinned_editor_has_the_share_link_start_fix_ops940():
     src = _editor_at_pin()
-    assert 'CURRENT_VERSION = "v2.1.17"' in src
+    assert 'CURRENT_VERSION = "%s"' % _const('MEDIAMTX_EDITOR_REF') in src
     # the player settings the share page, /watch and the Watch popup all use
     assert 'def hls_live_sync_count():' in src
     assert "'liveSyncDurationCount:%d,liveMaxLatencyDurationCount:7,'" in src
@@ -85,7 +90,6 @@ def test_pinned_editor_has_the_share_link_start_fix_ops940():
 
 
 def test_endpoint_patch_stamps_the_real_pinned_editor_once_ops940():
-    import re
     src = _editor_at_pin()
     patch = _patch_fn()
     once = patch(src)

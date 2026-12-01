@@ -2404,8 +2404,8 @@ MEDIAMTX_EDITOR_PATH = "config-editor"  # subdir containing mediamtx_config_edit
 # The tag picks the release; MEDIAMTX_EDITOR_SHA is what every fetch is checked against.
 # Bump both together, only after the editor release is box-tested. tests/test_pinned_third_party_ops637.py
 # fails if either goes back to a branch name.
-MEDIAMTX_EDITOR_REF = "v2.1.17"
-MEDIAMTX_EDITOR_SHA = "af22db792889a0c93c24e52d6f69099afd676490"  # COMMIT of tag v2.1.17 (git rev-parse v2.1.17^{commit}; v2.1.17 is an annotated tag, so rev-parse v2.1.17 gives the tag object abf1281 and raw.githubusercontent answers 404 for it). v2.1.17 adds the share-link player start fix (mediamtx-installer PR 54, ops #900/#940); v2.1.15 added hashed passwords + a random first login (ops #877)
+MEDIAMTX_EDITOR_REF = "v2.1.22"
+MEDIAMTX_EDITOR_SHA = "45b80931a27c56d7a1dd157987f468b746beda45"  # COMMIT of tag v2.1.22 (git rev-parse v2.1.22^{commit}; v2.1.22 is an annotated tag, so rev-parse v2.1.22 gives the tag object 1592cd8 and raw.githubusercontent answers 404 for it). v2.1.22 (T&E mediamtx-installer ops #1429) brings the share-link viewer limits and 24 hour cap (v2.1.21), the settings file for editor address and port (ops #1501), safer rollback and a version check that survives GitHub rate limits; v2.1.17 added the share-link player start fix (ops #900/#940); v2.1.15 added hashed passwords + a random first login (ops #877)
 MEDIAMTX_EDITOR_LDAP_BRANCH = None  # LDAP behavior comes from mediamtx_ldap_overlay.py in this repo; use repo default branch
 # The local editor unit's pre-start line that runs the script below (dash: best-effort).
 _MEDIAMTX_EDITOR_PRESTART = 'ExecStartPre=-/usr/bin/python3 /opt/mediamtx-webeditor/ensure_overlay.py'
