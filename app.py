@@ -74414,22 +74414,30 @@ def _docker_port_guard_files(name, ports, allow_ips):
         f'C={chain}',
     ]
     # ops #1628: the docker0 / br-* interfaces that are NOT a bridge of a Docker network, in
-    # $NOTDOCKER. Worked out before the chain is flushed, so the old rules hold meanwhile.
-    # Docker lists a bridge under its own name (`com.docker.network.bridge.name`, docker0 for
-    # the default network) or as br-<first 12 of the network id>. A bridge Docker is just
-    # making may not be listed yet: look a second time after 2 s before anything is refused.
-    # Docker gives no answer (no CLI on PATH, daemon not up): go by the name alone, docker0 and
-    # br-<12 hex> are Docker's and any other br-* is refused. The guard is built either way.
+    # $NOTDOCKER. Docker lists a bridge under its own name (`com.docker.network.bridge.name`:
+    # docker0 for the default network, br-cloudtak-etl for the ETL runner) or as br-<first 12
+    # of the network id>. Asked on the daemon's own socket, with a time limit.
+    # A bridge Docker is just making may not be listed yet, so there are two looks 2 s apart
+    # and only a name both give is refused. Docker gives no answer: go by the name alone,
+    # Docker's own names stay and any other br-* is refused.
+    # The guard never waits for this. First run after boot (no chain yet): the chain is built
+    # at once and the refusals are put in afterwards (end of the script). Later runs: the
+    # looks come first and the chain is rebuilt after them, so the old rules hold meanwhile.
     lines += r'''NETDIR=/sys/class/net
+dk() {
+  if command -v timeout >/dev/null 2>&1; then timeout 10 docker -H unix:///var/run/docker.sock "$@"
+  else docker -H unix:///var/run/docker.sock "$@"; fi
+}
 docker_bridges() {
-  _ids=$(docker network ls -q --no-trunc --filter driver=bridge 2>/dev/null) || return 1
+  _ids=$(dk network ls -q --no-trunc --filter driver=bridge 2>/dev/null) || return 1
   [ -n "$_ids" ] || return 0
-  _out=$(docker network inspect -f '{{.Id}} {{index .Options "com.docker.network.bridge.name"}}' $_ids 2>/dev/null) || return 1
+  _out=$(dk network inspect -f '{{.Id}} {{index .Options "com.docker.network.bridge.name"}}' $_ids 2>/dev/null) || return 1
   printf '%s\n' "$_out" | while read -r _id _nm; do
-    case "$_nm" in ""|"<no value>") echo "br-$(printf %.12s "$_id")";; *) echo "$_nm";; esac
+    case "$_nm" in ""|"<no value>") printf 'br-%.12s\n' "$_id";; *) printf '%s\n' "$_nm";; esac
   done
 }
 not_docker() {
+  set +f
   _named=""
   for _d in "$NETDIR"/docker0 "$NETDIR"/br-*; do
     [ -e "$_d" ] && _named="$_named ${_d##*/}"
@@ -74437,9 +74445,10 @@ not_docker() {
   [ -n "$_named" ] || return 0
   _listed=no; _real=""; _try=0
   if command -v docker >/dev/null 2>&1; then
-    while [ "$_try" -lt 3 ]; do
+    while :; do
       if _real=$(docker_bridges); then _listed=yes; break; fi
-      _try=$((_try + 1)); sleep 2
+      _try=$((_try + 1)); [ "$_try" -lt 3 ] || break
+      sleep 2
     done
   fi
   [ "$_listed" = yes ] || echo "infratak-port-guard: Docker did not list its networks, going by interface names" >&2
@@ -74449,17 +74458,27 @@ not_docker() {
     if [ "$_listed" = yes ]; then
       case "$_real" in *" $_n "*) continue;; esac
     else
-      [ "$_n" = docker0 ] && continue
+      case "$_n" in docker0|br-cloudtak-etl) continue;; esac
       printf '%s\n' "$_n" | grep -Eq '^br-[0-9a-f]{12}$' && continue
     fi
+    # iptables reads a last + as "any name that starts so": such a rule would take Docker's bridges too
+    case "$_n" in *+) echo "infratak-port-guard: interface name ends in +, left as it is" >&2; continue;; esac
     printf '%s\n' "$_n"
   done
-  set +f
 }
-NOTDOCKER=$(not_docker)
-[ -z "$NOTDOCKER" ] || { sleep 2; NOTDOCKER=$(not_docker); }
-set -f
-for i in $NOTDOCKER; do echo "infratak-port-guard: $i is not a Docker bridge, refused" >&2; done'''.splitlines()
+look_twice() {
+  _a=$(not_docker)
+  [ -n "$_a" ] || return 0
+  sleep 2
+  _b=" $(not_docker 2>/dev/null | tr '\n' ' ') "
+  set -f
+  for _n in $_a; do
+    case "$_b" in *" $_n "*) printf '%s\n' "$_n"; printf 'infratak-port-guard: %s is not a Docker bridge, refused\n' "$_n" >&2;; esac
+  done
+}
+FIRST=""; iptables -w -S "$C" >/dev/null 2>&1 || FIRST=1
+NOTDOCKER=""; [ -n "$FIRST" ] || NOTDOCKER=$(look_twice)
+set -f'''.splitlines()
     lines += ['iptables -w -N "$C" 2>/dev/null || iptables -w -F "$C" || exit 1']
     lines += [f'iptables -w -A "$C" -s {ip} -j RETURN || exit 1' for ip in _ips]
     lines += [
@@ -74519,6 +74538,19 @@ for i in $NOTDOCKER; do echo "infratak-port-guard: $i is not a Docker bridge, re
         '  done',
         'fi',
     ]
+    # ops #1628: first run after boot. The guard above stands; now look, and put each refusal
+    # in at the place the rebuild gives it (after the allowed addresses; IPv6: after lo).
+    lines += [
+        'if [ -n "$FIRST" ]; then',
+        '  NOTDOCKER=$(look_twice)',
+        f'  n={len(_ips) + 1}',
+        '  for i in $NOTDOCKER; do iptables -w -I "$C" "$n" -i "$i" -j DROP || exit 1; n=$((n + 1)); done',
+        '  if [ -e /proc/net/if_inet6 ]; then',
+        '    n=2',
+        '    for i in $NOTDOCKER; do ip6tables -w -I "$C" "$n" -i "$i" -p tcp -j REJECT --reject-with tcp-reset || exit 1; n=$((n + 1)); done',
+        '  fi',
+        'fi',
+    ]
     script = '\n'.join(lines) + '\n'
     unit = (
         '[Unit]\n'
@@ -74574,9 +74606,10 @@ def _remote_docker_port_guard(deploy_cfg, settings, name, ports, log_fn=None, ex
         f'$S iptables -w -C DOCKER-USER -p tcp -m conntrack --ctorigdstport {_p0} --ctdir ORIGINAL -j {_chain} && '
         # ops #672: and the IPv6 jump, on a kernel that has IPv6 (the script skips it otherwise)
         f'{{ [ ! -e /proc/net/if_inet6 ] || $S ip6tables -w -C INPUT -p tcp --dport {_p0} -j {_chain}; }} && '
-        'echo "GUARD_OK had=$had"; '
-        # ops #1628: name the interfaces the guard refused because they are not Docker's
-        f"$S iptables -w -S {_chain} 2>/dev/null | sed -n 's/^-A [^ ]* -i \\([^ ]*\\) -j DROP$/NOTDOCKER \\1/p'"
+        # ops #1628: after the OK line, name the interfaces the guard refused because they are
+        # not Docker's. Inside the && chain, so a failed step still ends non-zero with its reason.
+        '{ echo "GUARD_OK had=$had"; '
+        f"$S iptables -w -S {_chain} 2>/dev/null | sed -n 's/^-A [^ ]* -i \\([^ ]*\\) -j DROP$/NOTDOCKER \\1/p'; true; }}"
     )
     ok, out = _module_run(deploy_cfg, cmd, timeout=60)
     good = ok and 'GUARD_OK' in (out or '')

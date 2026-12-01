@@ -41,9 +41,16 @@ NET_A = 'a1b2c3d4e5f6' + '0' * 52          # a Docker network id; its bridge is 
 NET_B = '0123456789ab' + 'f' * 52
 NET_DEFAULT = 'dddddddddddd' + '1' * 52     # the default network: bridge name docker0
 
+# iptables / ip6tables: log the call. `-S <guard chain>` fails while the chain was never made
+# (a file "$STATE.nochain" says the box just booted; -N takes it away).
 _FAKE_FW = r'''#!/bin/sh
 echo "$(basename "$0") $*" >> "$LOG"
-case "$*" in *" -S "*) exit 0;; *" -C "*) exit 1;; esac
+case "$*" in
+  *" -S INFRATAK-GUARD") [ -f "$STATE.nochain" ] && exit 1; exit 0;;
+  *" -N INFRATAK-GUARD") rm -f "$STATE.nochain"; exit 0;;
+  *" -S "*) exit 0;;
+  *" -C "*) exit 1;;
+esac
 exit 0
 '''
 # docker: `network ls` prints the ids, `network inspect` prints "<id> <bridge name or nothing>".
@@ -51,9 +58,12 @@ exit 0
 _FAKE_DOCKER = r'''#!/bin/sh
 echo "docker $*" >> "$LOG"
 [ -f "$STATE.fail" ] && exit 1
+[ "$1 $2" = "-H unix:///var/run/docker.sock" ] || exit 1
+shift 2
 case "$1 $2" in
   "network ls") cat "$STATE.ls"; exit 0;;
   "network inspect")
+    [ -f "$STATE.inspectfail" ] && exit 1
     if [ -f "$STATE.inspect.first" ] && [ ! -f "$STATE.inspect.seen" ]; then
       touch "$STATE.inspect.seen"; cat "$STATE.inspect.first"
     else cat "$STATE.inspect"; fi
@@ -61,7 +71,12 @@ case "$1 $2" in
 esac
 exit 1
 '''
-_FAKE_SLEEP = '#!/bin/sh\necho "sleep $*" >> "$LOG"\n'
+# sleep: no wait. A file "$STATE.late" names an interface that turns up during the pause.
+_FAKE_SLEEP = '''#!/bin/sh
+echo "sleep $*" >> "$LOG"
+[ -f "$STATE.late" ] && mkdir -p "$(cat "$STATE.late")"
+exit 0
+'''
 
 
 def _ns(module_run=None):
@@ -78,13 +93,13 @@ def _ns(module_run=None):
     return ns
 
 
-def _run(tmp_path, *, ifaces, networks=None, docker='ok', first_inspect=None):
+def _run(tmp_path, *, ifaces, networks=None, docker='ok', first_inspect=None, booted=False, late=None):
     """Run the guard for port 9090 with console 203.0.113.10. `ifaces`: names in /sys/class/net.
     `networks`: [(id, bridge name or '')] Docker lists. docker: 'ok', 'fails' or 'missing'.
     Returns (CompletedProcess, [logged calls])."""
     bindir = tmp_path / 'bin'
     bindir.mkdir()
-    for tool in ('sed', 'grep', 'tr', 'cat', 'basename', 'touch'):
+    for tool in ('sed', 'grep', 'tr', 'cat', 'basename', 'touch', 'rm', 'mkdir'):
         (bindir / tool).symlink_to(shutil.which(tool))
     fakes = {'iptables': _FAKE_FW, 'ip6tables': _FAKE_FW, 'sleep': _FAKE_SLEEP}
     if docker != 'missing':
@@ -107,6 +122,12 @@ def _run(tmp_path, *, ifaces, networks=None, docker='ok', first_inspect=None):
         (tmp_path / 'state.inspect.first').write_text(_inspect(first_inspect))
     if docker == 'fails':
         (tmp_path / 'state.fail').write_text('')
+    if docker == 'inspect fails':
+        (tmp_path / 'state.inspectfail').write_text('')
+    if booted:
+        (tmp_path / 'state.nochain').write_text('')
+    if late:
+        (tmp_path / 'state.late').write_text(str(net / late))
     marker = tmp_path / 'if_inet6'
     marker.write_text('')
     script = _ns()['_docker_port_guard_files']('guard', [9090], ['203.0.113.10'])[0]
@@ -119,9 +140,18 @@ def _run(tmp_path, *, ifaces, networks=None, docker='ok', first_inspect=None):
 
 
 def _chain(log, tool):
-    """The rules appended to the guard chain, in order, without the common prefix."""
-    pre = f'{tool} -w -A INFRATAK-GUARD '
-    return [c[len(pre):] for c in log if c.startswith(pre)]
+    """The guard chain as the calls leave it: -F empties it, -A appends, -I <n> puts a rule at
+    place n. Rules without the common prefix."""
+    rules = []
+    for c in log:
+        if c == f'{tool} -w -F INFRATAK-GUARD':
+            rules = []
+        elif c.startswith(f'{tool} -w -A INFRATAK-GUARD '):
+            rules.append(c.split('INFRATAK-GUARD ', 1)[1])
+        elif c.startswith(f'{tool} -w -I INFRATAK-GUARD '):
+            n, rule = c.split('INFRATAK-GUARD ', 1)[1].split(' ', 1)
+            rules.insert(int(n) - 1, rule)
+    return rules
 
 
 _V4_AS_BEFORE = ['-s 203.0.113.10 -j RETURN', '-i docker0 -j RETURN', '-i br-+ -j RETURN', '-j DROP']
@@ -182,23 +212,74 @@ def test_a_bridge_docker_has_not_listed_yet_gets_a_second_look(tmp_path):
     assert r.returncode == 0, r.stderr
     assert _chain(log, 'iptables') == _V4_AS_BEFORE
     assert log.count('sleep 2') == 1
-    # the chain is made (or flushed) only after both looks: the old rules hold meanwhile
-    first_fw = next(i for i, c in enumerate(log) if c.startswith('iptables '))
-    assert first_fw > max(i for i, c in enumerate(log) if c.startswith('docker '))
+    # a chain that exists is flushed only after both looks: the old rules hold meanwhile
+    flush = next(i for i, c in enumerate(log) if c.startswith('iptables -w -N '))
+    assert flush > max(i for i, c in enumerate(log) if c.startswith('docker '))
+
+
+def test_an_interface_that_turns_up_between_the_two_looks_is_not_refused(tmp_path):
+    """Only a name both looks give is refused: br-late may be a bridge Docker is just making."""
+    r, log = _run(tmp_path, ifaces=['docker0', 'br-lan'], networks=[(NET_DEFAULT, 'docker0')], late='br-late')
+    assert r.returncode == 0, r.stderr
+    v4 = _chain(log, 'iptables')
+    assert '-i br-lan -j DROP' in v4 and '-i br-late -j DROP' not in v4
+
+
+def test_first_run_after_boot_builds_the_guard_before_it_asks_docker(tmp_path):
+    """No chain yet: the ports are already published, so the guard and its jumps go in first and
+    the refusals after. The chain ends the same as on a later run."""
+    r, log = _run(tmp_path, ifaces=['docker0', 'br-a1b2c3d4e5f6', 'br-lan', 'br-ex'], networks=_STOCK, booted=True)
+    assert r.returncode == 0, r.stderr
+    first_docker = next(i for i, c in enumerate(log) if c.startswith('docker '))
+    built = [i for i, c in enumerate(log) if c == 'iptables -w -A INFRATAK-GUARD -j DROP'
+             or ' -I DOCKER-USER ' in c or ' -I INPUT ' in c
+             or c == 'ip6tables -w -A INFRATAK-GUARD -p tcp -j REJECT --reject-with tcp-reset']
+    assert len(built) >= 4
+    assert built and max(built) < first_docker
+    assert _chain(log, 'iptables') == ['-s 203.0.113.10 -j RETURN', '-i br-ex -j DROP', '-i br-lan -j DROP',
+                                       '-i docker0 -j RETURN', '-i br-+ -j RETURN', '-j DROP']
+    assert _chain(log, 'ip6tables') == ['-i lo -j RETURN', '-i br-ex -p tcp -j REJECT --reject-with tcp-reset',
+                                        '-i br-lan -p tcp -j REJECT --reject-with tcp-reset',
+                                        '-i docker0 -j RETURN', '-i br-+ -j RETURN',
+                                        '-p tcp -j REJECT --reject-with tcp-reset']
+    later = tmp_path / 'later'
+    later.mkdir()
+    _, log2 = _run(later, ifaces=['docker0', 'br-a1b2c3d4e5f6', 'br-lan', 'br-ex'], networks=_STOCK)
+    assert _chain(log2, 'iptables') == _chain(log, 'iptables')
+    assert _chain(log2, 'ip6tables') == _chain(log, 'ip6tables')
+
+
+def test_first_run_after_boot_on_a_host_with_only_docker_bridges(tmp_path):
+    r, log = _run(tmp_path, ifaces=['docker0', 'br-a1b2c3d4e5f6'], networks=_STOCK, booted=True)
+    assert r.returncode == 0, r.stderr
+    assert _chain(log, 'iptables') == _V4_AS_BEFORE
+    assert _chain(log, 'ip6tables') == _V6_AS_BEFORE
 
 
 def test_docker_gives_no_answer_then_the_name_decides(tmp_path):
     """Docker's own names (docker0, br- and 12 hex) stay, any other br-* is refused. The guard is
     built either way."""
-    for docker in ('fails', 'missing'):
-        d = tmp_path / docker
+    for docker in ('fails', 'missing', 'inspect fails'):
+        d = tmp_path / docker.replace(' ', '-')
         d.mkdir()
-        r, log = _run(d, ifaces=['docker0', 'br-a1b2c3d4e5f6', 'br-lan', 'br-a1b2c3d4e5fg'], docker=docker)
+        r, log = _run(d, ifaces=['docker0', 'br-a1b2c3d4e5f6', 'br-lan', 'br-a1b2c3d4e5fg', 'br-cloudtak-etl'],
+                      networks=_STOCK, docker=docker)
         assert r.returncode == 0, r.stderr
         v4 = _chain(log, 'iptables')
         assert v4[0] == '-s 203.0.113.10 -j RETURN' and v4[-3:] == _V4_AS_BEFORE[-3:]
         assert sorted(v4[1:-3]) == ['-i br-a1b2c3d4e5fg -j DROP', '-i br-lan -j DROP']
         assert 'Docker did not list its networks' in r.stderr
+        if docker != 'missing':
+            assert sum(c.startswith('docker ') for c in log) >= 3, 'three tries before the name decides'
+
+
+def test_a_name_that_ends_in_plus_gets_no_rule(tmp_path):
+    """iptables reads a last + as a wildcard: `-i br-a+ -j DROP` would take Docker's br-a1b2... too."""
+    r, log = _run(tmp_path, ifaces=['docker0', 'br-a1b2c3d4e5f6', 'br-a+', 'br-lan'], networks=_STOCK)
+    assert r.returncode == 0, r.stderr
+    v4 = _chain(log, 'iptables')
+    assert '-i br-lan -j DROP' in v4 and not any('br-a+' in rule for rule in v4)
+    assert 'ends in +' in r.stderr
 
 
 def test_no_such_interface_then_docker_is_not_asked(tmp_path):
@@ -222,7 +303,16 @@ def test_the_console_log_names_what_was_refused():
     ok, first = _ns(module_run)['_remote_docker_port_guard'](
         {'target_mode': 'remote'}, {}, 'authentik', [9090], log_fn=logged.append)
     assert (ok, first) == (True, False)
-    assert "iptables -w -S INFRATAK-AUTHENTIK 2>/dev/null | sed -n 's/^-A [^ ]* -i \\([^ ]*\\) -j DROP$/NOTDOCKER \\1/p'" in sent[-1]
+    # the listing sits inside the && chain, after the OK line: a failed step still ends non-zero
+    m = re.search(r"&& \{ echo \"GUARD_OK had=\$had\"; \$S (iptables -w -S INFRATAK-AUTHENTIK 2>/dev/null \| sed -n '[^']+'); true; \}$", sent[-1])
+    assert m, sent[-1][-300:]
+    # and it reads real `iptables -S` output: only this guard's own per-interface DROP lines
+    listing = ('-N INFRATAK-AUTHENTIK\n-A INFRATAK-AUTHENTIK -s 203.0.113.10/32 -j RETURN\n'
+               '-A INFRATAK-AUTHENTIK -i br-lan -j DROP\n-A INFRATAK-AUTHENTIK -i docker0 -j RETURN\n'
+               '-A INFRATAK-AUTHENTIK -i br-+ -j RETURN\n-A INFRATAK-AUTHENTIK -j DROP\n')
+    sed = m.group(1).split('| ', 1)[1]
+    out = subprocess.run([shutil.which('sh'), '-c', sed], input=listing, capture_output=True, text=True)
+    assert out.stdout == 'NOTDOCKER br-lan\n'
     warn = [m for m in logged if 'not a Docker bridge' in m]
     assert len(warn) == 1 and 'br-lan' in warn[0]
     assert 'reboot' not in warn[0] and '<b>' not in warn[0]
@@ -233,3 +323,17 @@ def test_no_refused_interface_no_extra_log_line():
     _ns(lambda cfg, cmd, timeout=None: (True, 'SSHSRC 203.0.113.10\nGUARD_OK had=yes\n'))[
         '_remote_docker_port_guard']({'target_mode': 'remote'}, {}, 'authentik', [9090], log_fn=logged.append)
     assert len(logged) == 1 and 'locked to the console' in logged[0]
+
+
+def test_a_failed_install_still_reports_failure_with_its_reason():
+    logged = []
+
+    def module_run(cfg, cmd, timeout=None):
+        if 'SSHSRC' in cmd:
+            return True, 'SSHSRC 203.0.113.10\n'
+        return False, 'sudo: a password is required'
+
+    ok, first = _ns(module_run)['_remote_docker_port_guard'](
+        {'target_mode': 'remote'}, {}, 'authentik', [9090], log_fn=logged.append)
+    assert (ok, first) == (False, False)
+    assert any('Could not lock' in m and 'a password is required' in m for m in logged)
