@@ -18348,6 +18348,7 @@ def netbird_control_api():
             if _s.get('netbird_finalize_pending') and _netbird_finalize_account_store():
                 _s.pop('netbird_finalize_pending', None)
                 save_settings(_s)
+            _heal_netbird_account_domain()  # ops #1534 (never raises)
         except Exception as ex:
             if not _same:
                 _netbird_revert_compose(nb_dir, _old_txt, lambda _m: None)
@@ -72044,6 +72045,71 @@ def _netbird_finalize_account_store(plog=None):
         return False
 
 
+# ops #1534: the account domain NetBird's embedded server groups every sign-in under
+# (management/server DefaultSelfHostedDomain, hard-wired by the combined server: no setting).
+NETBIRD_SELFHOSTED_DOMAIN = 'netbird.selfhosted'
+
+
+def _heal_netbird_account_domain(plog=None):
+    """ops #1534: give a NetBird account made by 0.80.0 or older the domain newer versions give it.
+
+    The owner account the console makes at Deploy has an EMPTY domain on 0.80.0 and older (0.82.1
+    sets `netbird.selfhosted`, private, primary). With an empty domain, the first person to sign in
+    with "Continue with Authentik" is not matched to it: NetBird makes a second, empty account for
+    them (the "Get started" wizard, none of the peers; its log says "embedded IdP requires a single
+    account, found 2"). With the domain set, that person joins the one account as a normal user,
+    the same as on a box built on 0.82.1. NetBird finds the account by `domain` + `domain_category =
+    'private'` + `is_domain_primary_account`, so all three are written.
+
+    Narrow on purpose: it writes only when the store holds exactly ONE account and that account's
+    domain is empty. Two or more accounts (someone already signed in) are never merged or touched,
+    and a domain that is set is never changed. Read-only first, so a healthy box is not chowned or
+    written. Idempotent, best-effort, never raises. Returns True only when it wrote the domain.
+
+    Non-root: the store is root:root 644 (made by the container); hand it to the console user
+    through the broker before the write, the same step _netbird_finalize_account_store takes."""
+    import sqlite3
+    _log = plog or (lambda m: None)
+    try:
+        db_path = os.path.join(NETBIRD_INSTALL_DIR, 'data', 'store.db')
+        if not os.path.isfile(db_path):
+            return False
+        ro = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5)
+        try:
+            _rows = ro.execute('SELECT id, domain FROM accounts').fetchall()
+        finally:
+            ro.close()
+        if len(_rows) > 1:
+            _log(f'  ⚠ NetBird has {len(_rows)} accounts (someone signed in with Authentik before the '
+                 'account domain was set); left as it is')
+            return False
+        if len(_rows) != 1 or (_rows[0][1] or '').strip():
+            return False
+        if os.getuid() != 0 and not os.access(db_path, os.W_OK):
+            _owner = f'{os.getuid()}:{os.getgid()}'
+            for _f in (db_path, db_path + '-journal', db_path + '-wal', db_path + '-shm'):
+                if os.path.exists(_f):
+                    subprocess.run(_sudo_wrap(['chown', _owner, _f]),
+                                   capture_output=True, text=True, timeout=30)
+        conn = sqlite3.connect(db_path, timeout=5)
+        try:
+            cur = conn.execute(
+                "UPDATE accounts SET domain=?, domain_category='private', is_domain_primary_account=1 "
+                "WHERE (domain IS NULL OR domain='') AND (SELECT COUNT(*) FROM accounts)=1",
+                (NETBIRD_SELFHOSTED_DOMAIN,))
+            conn.commit()
+            _wrote = cur.rowcount == 1
+        finally:
+            conn.close()
+        if _wrote:
+            _log(f'  ✓ NetBird account domain set to {NETBIRD_SELFHOSTED_DOMAIN} '
+                 '(people who sign in with Authentik now join this account)')
+        return _wrote
+    except Exception as ex:
+        _log(f'  ⚠ NetBird account domain heal skipped: {str(ex)[:120]}')
+        return False
+
+
 def _netbird_admin_credentials(settings):
     """Initial setup owner mirrors Authentik administrator (akadmin)."""
     fqdn = (settings.get('fqdn') or '').strip()
@@ -72607,6 +72673,7 @@ def _run_netbird_deploy(settings):
                 save_settings(settings)
         else:
             plog('  ✓ Account approval settings left as they are')
+        _heal_netbird_account_domain(plog)  # ops #1534
         plog('✓ Click Authentik on the NetBird login page to sign in')
 
         plog('')
@@ -132279,6 +132346,13 @@ def _startup_migrations():
             )
         except Exception as nb_pin_err:
             print(f"Startup migration: netbird pin-restore error (non-fatal): {nb_pin_err}")
+
+        # ops #1534 — a NetBird account made by 0.80.0 or older has an empty domain, so the first
+        # Authentik sign-in gets a second empty account. Set the domain on the one account (only).
+        try:
+            _heal_netbird_account_domain(lambda m: print(f"Startup migration: {m}", flush=True))
+        except Exception as nb_dom_err:
+            print(f"Startup migration: netbird account domain error (non-fatal): {nb_dom_err}")
 
         # ops #202 — NetBird server trusts the host CA bundle, not its image's frozen one.
         try:
