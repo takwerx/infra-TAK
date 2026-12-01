@@ -70068,8 +70068,130 @@ def _boot_stagger_unit_text(all_containers, steps, stop_timeout=_BOOT_STAGGER_ST
     )
 
 
+# ops #1103 (docker-bench 2.15): `live-restore` keeps containers running while the Docker daemon
+# restarts (a package patch update, our own log-limits step). It is one of the daemon options Docker
+# reloads without a restart (docs.docker.com/reference/cli/dockerd, "Configuration reload behavior"),
+# so turning it on stops nothing. Docker's own limits (docs.docker.com/engine/daemon/live-restore):
+# not with Swarm; patch-release daemon upgrades only; if the daemon options changed the containers may
+# not come back. So we skip Swarm, skip a box whose dockerd command line already carries the flag (flag
+# plus file would stop the daemon starting at the next boot), and trust `docker info`, not the file.
+DOCKER_DAEMON_JSON = '/etc/docker/daemon.json'
+
+
+def _docker_info_live_restore():
+    """(live_restore, swarm_active) from `docker info`; (None, None) when the daemon does not answer."""
+    try:
+        r = subprocess.run(_sudo_wrap(['docker', 'info', '--format',
+                                       '{{.LiveRestoreEnabled}}|{{.Swarm.LocalNodeState}}']),
+                           capture_output=True, text=True, timeout=20)
+    except Exception:
+        return None, None
+    if r.returncode != 0:
+        return None, None
+    parts = (r.stdout or '').strip().split('|')
+    live = parts[0].strip().lower() == 'true'
+    swarm = len(parts) > 1 and parts[1].strip().lower() not in ('', 'inactive')
+    return live, swarm
+
+
+def _docker_unit_has_live_restore_flag():
+    """True when the docker unit (or a drop-in) starts dockerd with a live-restore flag."""
+    try:
+        r = subprocess.run(_sudo_wrap(['systemctl', 'cat', 'docker']),
+                           capture_output=True, text=True, timeout=15)
+    except Exception:
+        return False
+    return r.returncode == 0 and 'live-restore' in (r.stdout or '').lower()
+
+
+def _docker_reload_daemon():
+    """Ask dockerd to re-read daemon.json without a restart (SIGHUP). True on success."""
+    for cmd in (['systemctl', 'reload', 'docker'], ['systemctl', 'kill', '-s', 'HUP', 'docker']):
+        try:
+            r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=30)
+        except Exception:
+            continue
+        if r.returncode == 0:
+            return True
+    return False
+
+
+def _ensure_docker_live_restore(log_fn=None, wait_s=20):
+    """ops #1103: turn on Docker live-restore with a reload, never a restart.
+
+    Returns one of: 'already', 'enabled', 'skipped:<why>', 'reverted:<why>', 'failed:<why>'.
+    Best effort, never raises. Keeps every other key an operator put in daemon.json, never
+    rewrites a file that is not valid JSON, and puts the old file back if `docker info` does
+    not report LiveRestoreEnabled after the reload."""
+    log = log_fn or (lambda m: print(m, flush=True))
+    try:
+        if not shutil.which('docker') or not os.path.isdir('/etc/docker'):
+            return 'skipped:no docker'
+        live, swarm = _docker_info_live_restore()
+        if live is None:
+            log('Docker live-restore: Docker does not answer, skipped (retried at the next console start)')
+            return 'skipped:daemon not answering'
+        if live:
+            return 'already'
+        if swarm:
+            log('Docker live-restore: skipped, Docker Swarm is active (Docker does not allow both)')
+            return 'skipped:swarm'
+        if _docker_unit_has_live_restore_flag():
+            log('Docker live-restore: skipped, the dockerd command line already has a live-restore '
+                'flag (a flag plus the file would stop Docker starting)')
+            return 'skipped:unit flag'
+        old_text, existed = '', False
+        try:
+            old_text = _read_priv(DOCKER_DAEMON_JSON)
+            existed = True
+        except Exception:
+            pass
+        data = {}
+        if old_text.strip():
+            try:
+                data = json.loads(old_text)
+            except Exception:
+                data = None
+            if not isinstance(data, dict):
+                log('Docker live-restore: skipped, /etc/docker/daemon.json is not valid JSON; not touching it')
+                return 'skipped:invalid daemon.json'
+        if data.get('live-restore') is False:
+            log('Docker live-restore: daemon.json had live-restore false; setting true (fleet setting)')
+        data['live-restore'] = True
+        _makedirs_priv('/etc/docker', exist_ok=True)
+        _write_priv(DOCKER_DAEMON_JSON, json.dumps(data, indent=2) + '\n')
+        ok = _docker_reload_daemon()
+        got = None
+        deadline = time.time() + wait_s
+        while ok and time.time() < deadline:
+            got, _sw = _docker_info_live_restore()
+            if got:
+                break
+            time.sleep(2)
+        if got:
+            log('Docker live-restore: ✓ on (reloaded, no container restarted) (ops #1103)')
+            return 'enabled'
+        # Not on: put the old file back so the next Docker start cannot hit a bad config.
+        why = 'reload failed' if not ok else 'docker info does not report it after the reload'
+        try:
+            if existed:
+                _write_priv(DOCKER_DAEMON_JSON, old_text)
+            else:
+                subprocess.run(_sudo_wrap(['rm', '-f', DOCKER_DAEMON_JSON]), capture_output=True, timeout=15)
+            _docker_reload_daemon()
+        except Exception as e:
+            log(f'Docker live-restore: ⚠ could not put daemon.json back: {str(e)[:120]}')
+            return f'failed:{why}; restore failed'
+        log(f'Docker live-restore: not enabled ({why}); daemon.json put back as it was')
+        return f'reverted:{why}'
+    except Exception as e:
+        log(f'Docker live-restore: skipped (non-fatal): {str(e)[:160]}')
+        return f'failed:{str(e)[:80]}'
+
+
 def _ensure_docker_log_limits(log_fn=None):
     """Ensure /etc/docker/daemon.json has log-opts (max-size 50m, max-file 3). If we write or change it, restart Docker.
+    Then turn on live-restore (a reload, ops #1103).
     Returns (docker_restarted: bool, error: str or None)."""
     daemon_json = '/etc/docker/daemon.json'
     if not os.path.isdir('/etc/docker'):
@@ -70083,6 +70205,7 @@ def _ensure_docker_log_limits(log_fn=None):
         if opts.get('max-size') == '50m' and opts.get('max-file') == '3':
             if log_fn:
                 log_fn("✓ Docker log limits already set.")
+            _ensure_docker_live_restore(log_fn)
             return False, None
         data['log-driver'] = 'json-file'
         data['log-opts'] = {'max-size': '50m', 'max-file': '3'}
@@ -70092,6 +70215,7 @@ def _ensure_docker_log_limits(log_fn=None):
         time.sleep(5)
         if log_fn:
             log_fn("✓ Docker log limits set (50 MB × 3 per container). Docker was restarted; other containers may need starting from their pages.")
+        _ensure_docker_live_restore(log_fn)
         return True, None
     except Exception as e:
         err = str(e)
@@ -133052,6 +133176,10 @@ def _startup_migrations():
         except Exception as _sh_err:
             print(f"Startup migration: security headers converge error (non-fatal): {_sh_err}",
                   flush=True)
+        try:
+            _ensure_docker_live_restore()   # ops #1103 (docker-bench 2.15): a reload, no restart
+        except Exception as _lr_err:
+            print(f"Startup migration: Docker live-restore error (non-fatal): {_lr_err}", flush=True)
         try:
             _startup_caddy_nodered_login_converge()
         except Exception as _nl_err:
