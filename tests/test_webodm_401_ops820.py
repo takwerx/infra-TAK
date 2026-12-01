@@ -38,27 +38,29 @@ def _on_400():
     return box
 
 
-def test_pin_is_4_0_1():
+def test_pin_is_4_0_1_or_newer():
     _, ns = wo579._run(wo579.Box(pg='18'))
-    assert ns['WEBODM_VERSION'] == '4.0.1'
-    assert ns['WEBODM_IMAGES']['wo_webapp'] == ns['WEBODM_IMAGES']['wo_worker'] == 'webodm/webodm_webapp:4.0.1'
+    assert tuple(int(x) for x in ns['WEBODM_VERSION'].split('.')) >= (4, 0, 1)   # 4.1.0 since ops #1526
+    pin = 'webodm/webodm_webapp:' + ns['WEBODM_VERSION']
+    assert ns['WEBODM_IMAGES']['wo_webapp'] == ns['WEBODM_IMAGES']['wo_worker'] == pin
     # the database image is unchanged: upstream has no newer webodm_db:18 (ops #755 watches it)
     assert re.fullmatch(r'webodm/webodm_db:18@sha256:[0-9a-f]{64}', ns['WEBODM_IMAGES']['wo_db'])
 
 
-def test_box_on_400_updates_to_401_without_backup_or_database_stop():
+def test_box_on_400_updates_to_the_pin_without_backup_or_database_stop():
     box = _on_400()
     status, ns = wo579._run(box)
     assert status['complete'] and not status['error'], status['log']
     imgs = wo579._images(box.running_images)
-    assert imgs['wo_webapp'] == imgs['wo_worker'] == 'webodm/webodm_webapp:4.0.1'
+    pin = 'webodm/webodm_webapp:' + ns['WEBODM_VERSION']
+    assert imgs['wo_webapp'] == imgs['wo_worker'] == pin
     flat = ' '.join(' '.join(map(str, c[1])) for c in box.calls)
     assert 'pg_dumpall' not in flat and 'docker stop' not in flat and 'du -sk' not in flat
 
 
 def test_box_on_331_reaches_401_through_the_upgrade_path():
     box = wo579.Box()
-    status, _ = wo579._run(box)
+    status, ns = wo579._run(box)
     assert status['complete'] and not status['error'], status['log']
-    assert wo579._images(box.running_images)['wo_webapp'] == 'webodm/webodm_webapp:4.0.1'
+    assert wo579._images(box.running_images)['wo_webapp'] == 'webodm/webodm_webapp:' + ns['WEBODM_VERSION']
     assert any('pg_dumpall' in ' '.join(c[1]) for c in box.calls if c[0] == 'run')
