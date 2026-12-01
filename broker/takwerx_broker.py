@@ -6628,94 +6628,6 @@ def _do_caddy_reload(req):
             **({} if r.returncode == 0 else {'error': out or f'rc={r.returncode}'})}
 
 
-# ── CloudTAK API token file for TAK Portal (ops #1441) ───────────────────────
-# TAK Portal installs CloudTAK plugins through CloudTAK's own admin API and needs
-# a token. The console mints it (it signs a short-lived JWT from CloudTAK's
-# SigningSecret) and hands it to the BROKER, which writes ONE fixed file that a
-# `cloudtak-api` verb of TAK Portal's root helper reads (Security verdict, ops #1441).
-#   * The request carries an action and, for `write`, exactly three fields: url,
-#     token, version. No path, no mode, no free text.
-#   * The broker checks each field and writes json.dumps of ITS OWN dict plus one
-#     newline. It never writes the console's bytes as they came.
-#   * The path is a constant here. /etc/infratak/ is on the generic write op's deny
-#     list on purpose, so the file can only come through this op.
-#   * The token is never put in the audit line, a Denied message or an error text.
-CLOUDTAK_API_FILE = ROOT_CONF_DIR + '/cloudtak-api.json'
-_CLOUDTAK_API_ACTIONS = ('write', 'remove')
-_CLOUDTAK_API_HOST_RE = re.compile(
-    r'(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z][A-Za-z0-9-]{0,61}[A-Za-z0-9]')
-_CLOUDTAK_API_TOKEN_RE = re.compile(r'etl\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*')
-_CLOUDTAK_API_VERSION_RE = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
-
-
-def _cloudtak_api_url_host(url):
-    """The host of a good `url`, else None. Good = `https://<dns name>` with an
-    optional :port (1 to 65535) and nothing else: no userinfo, no path, no query,
-    no spaces or control characters, 253 characters at most. A bare IP, `localhost`
-    or a one-label name is not good: the portal must reach CloudTAK over https with
-    a certificate that names it (Security condition 9)."""
-    if not isinstance(url, str) or not url.isascii() or len(url) > 253 or not url.startswith('https://'):
-        return None
-    rest = url[len('https://'):]
-    host, sep, port = rest.partition(':')
-    if sep:
-        if not (port.isdigit() and port.isascii() and 1 <= int(port) <= 65535 and len(port) <= 5):
-            return None
-    if not _CLOUDTAK_API_HOST_RE.fullmatch(host):
-        return None
-    return host
-
-
-def _check_cloudtak_api(req):
-    action = req.get('action')
-    if action not in _CLOUDTAK_API_ACTIONS:
-        raise Denied(f'cloudtak_api: action must be one of {_CLOUDTAK_API_ACTIONS}')
-    if action == 'remove':
-        if set(req) - {'op', 'action'}:
-            raise Denied('cloudtak_api: remove takes no fields')
-        return
-    if set(req) - {'op', 'action', 'url', 'token', 'version'}:
-        raise Denied('cloudtak_api: write takes only url, token and version')
-    if _cloudtak_api_url_host(req.get('url')) is None:
-        raise Denied('cloudtak_api: url must be https://<dns name> with an optional port and nothing else')
-    token = req.get('token')
-    if not (isinstance(token, str) and token.isascii() and len(token) <= 4096
-            and _CLOUDTAK_API_TOKEN_RE.fullmatch(token)):
-        raise Denied('cloudtak_api: token is not an etl. token')
-    version = req.get('version')
-    if not (isinstance(version, str) and version.isascii() and len(version) <= 32
-            and _CLOUDTAK_API_VERSION_RE.fullmatch(version)):
-        raise Denied('cloudtak_api: version must be digits and dots, like 14.4.1')
-
-
-def _cloudtak_api_summary(req):
-    """Audit text: the action and the host only. Never the token, never the raw url."""
-    host = _cloudtak_api_url_host(req.get('url')) if req.get('action') == 'write' else None
-    return f"action={str(req.get('action'))[:16]} host={host or '-'}"
-
-
-def _do_cloudtak_api(req):
-    if req['action'] == 'remove':
-        try:
-            st = os.lstat(CLOUDTAK_API_FILE)
-        except FileNotFoundError:
-            return {'ok': True, 'changed': False}
-        if stat.S_ISDIR(st.st_mode):
-            return {'ok': False, 'code': 'DENIED', 'error': f'{CLOUDTAK_API_FILE} is a directory'}
-        os.unlink(CLOUDTAK_API_FILE)       # a link is removed itself, never its target
-        return {'ok': True, 'changed': True}
-    body = json.dumps({'url': req['url'], 'token': req['token'], 'version': req['version']}) + '\n'
-    data = body.encode()
-    _write_root_file(CLOUDTAK_API_FILE, data, 0o600)
-    if not _root_file_ok(CLOUDTAK_API_FILE, want_bytes=data):
-        try:
-            os.unlink(CLOUDTAK_API_FILE)
-        except OSError:
-            pass
-        return {'ok': False, 'error': 'cloudtak_api: the file did not verify (not root-owned or writable), removed it'}
-    return {'ok': True, 'changed': True}
-
-
 # ── Leftover PostgreSQL 15 cluster after the TAK 5.8 migration (GH #273) ──────
 # upgrade-db.sh runs pg_upgrade in COPY mode, so the 15 cluster stays on disk,
 # stopped, as the rollback. Nothing ever removes it: the reporter's sat at 15 GB for
@@ -7608,8 +7520,6 @@ def _evaluate(req):
             _check_gd_remove(req)           # ops #645 W2 part 2b
         elif op == 'caddy_reload':
             _check_caddy_reload(req)        # ops #814
-        elif op == 'cloudtak_api':
-            _check_cloudtak_api(req)        # ops #1441
         else:
             return ('DENY', f'unknown op: {op}')
         return ('ALLOW', '')
@@ -7722,8 +7632,7 @@ def _dispatch(req, peer):
         return {'ok': True, 'verdict': verdict, 'reason': reason, 'enforce': ENFORCE}
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'java_cacerts_sync', 'certifi_upgrade',
-              'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'cloudtak_api'):
+              'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
             summary = req.get('container', '')
@@ -7755,8 +7664,6 @@ def _dispatch(req, peer):
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]}"
         elif op == 'caddy_reload':
             summary = CADDY_RELOAD_FILE
-        elif op == 'cloudtak_api':
-            summary = _cloudtak_api_summary(req)     # ops #1441: never the token
         else:
             summary = _summary(req)
         if verdict == 'DENY':
@@ -7801,8 +7708,6 @@ def _dispatch(req, peer):
             return _do_gd_remove(req)
         if op == 'caddy_reload':
             return _do_caddy_reload(req)
-        if op == 'cloudtak_api':
-            return _do_cloudtak_api(req)
         return _do_pgminer_scan(req)
     if op == 'etl':
         # The console reaches the same verb on the main socket (status, uninstall
