@@ -79190,6 +79190,16 @@ networks:
     else:
         plog("  ⚠ FQDN or token missing — skipping console app registration")
 
+    # ops #1613: the compose above ships the LDAP outpost on the inside route, which fails every
+    # password bind on Authentik 2026.x. Caddy now serves the name (Step 8), so move it. No TAK
+    # needed yet (require_tak=False): the deploy's own bind checks and a TAK deploy after it
+    # need the move. A name with no DNS/certificate yet is skipped and retried by the TAK
+    # deploy, Connect LDAP and the 10-minute monitor.
+    try:
+        _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=False)
+    except Exception as _rte:
+        plog(f"  ⚠ LDAP routing move on {host} skipped (non-fatal): {str(_rte)[:120]}")
+
     plog("")
     plog("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
     plog(f"🎉 Authentik deployed on remote host {host}!")
@@ -80159,10 +80169,14 @@ def _detect_authentik_ldap_spiral(plog=None):
     return spiraling, evidence
 
 
-def _rewrite_ldap_compose_to_fqdn(compose_text, fqdn):
+def _rewrite_ldap_compose_to_fqdn(compose_text, fqdn, host_gateway=True):
     """Rewrite the `ldap:` service block in docker-compose.yml so the LDAP outpost
     routes via Caddy/FQDN: sets `AUTHENTIK_HOST: https://<fqdn>` and ensures
     `extra_hosts: - "<fqdn>:host-gateway"` is present. Returns (new_text, image_seen).
+
+    host_gateway=False (ops #1613, Authentik on a second server): only the AUTHENTIK_HOST
+    line changes. Caddy runs on the console, not on that host, so mapping the name to
+    that host's own docker gateway would send the outpost to nothing.
 
     Crash-safe and idempotent:
       - Pre-scans the LDAP block in one pass to detect (a) block boundaries,
@@ -80214,7 +80228,7 @@ def _rewrite_ldap_compose_to_fqdn(compose_text, fqdn):
             continue
         if 'image: ghcr.io/goauthentik/ldap' in line:
             new_lines.append(line)
-            if not ldap_has_extra_hosts and not extra_hosts_inserted:
+            if host_gateway and not ldap_has_extra_hosts and not extra_hosts_inserted:
                 new_lines.append('    extra_hosts:\n')
                 new_lines.append(f'      - "{fqdn}:host-gateway"\n')
                 extra_hosts_inserted = True
@@ -80491,6 +80505,217 @@ def _ldap_fqdn_move_failed(fqdn, cert_sha256, outcome, now=None):
         return 0
 
 
+_LDAP_INTERNAL_ROUTE_LINE = 'AUTHENTIK_HOST: http://authentik-server-1:9000'
+
+
+def _remote_authentik_cfg():
+    """The Authentik deployment config when Authentik runs on a SECOND server (ops #1613),
+    else None. The same test `_test_ldap_bind` and `_get_authentik_upstream` use."""
+    try:
+        cfg = _get_module_deployment_config(load_settings(), 'authentik_deployment')
+    except Exception:
+        return None
+    if cfg.get('target_mode') == 'remote' and (cfg.get('remote', {}).get('host') or '').strip():
+        return cfg
+    return None
+
+
+def _remote_ldap_route_hint(ak_cfg=None):
+    """One plain sentence for a failed LDAP sign-in check: '' unless Authentik is on a second
+    server and its LDAP outpost still runs on the inside route (ops #1613). On Authentik
+    2026.x that route fails every password bind ('exceeded stage recursion depth') while
+    certificate clients, which only need the service account, keep working."""
+    ak_cfg = ak_cfg or _remote_authentik_cfg()
+    if not ak_cfg:
+        return ''
+    try:
+        ok, out = _module_run(ak_cfg, 'cat ~/authentik/docker-compose.yml', timeout=20)
+    except Exception:
+        return ''
+    if not ok or _LDAP_INTERNAL_ROUTE_LINE not in (out or ''):
+        return ''
+    host = (ak_cfg.get('remote', {}).get('host') or '').strip()
+    name = _get_authentik_host(load_settings()) or 'the Authentik name'
+    return (f"The LDAP part of Authentik on {host} still uses the inside route (http://authentik-server-1:9000), "
+            f"which fails every password sign-in. The console moves it to https://{name} when that name has a "
+            f"DNS record and a valid certificate and {host} can reach it on port 443. "
+            f"Fix those, then press Resync LDAP to TAK Server.")
+
+
+def _ensure_remote_authentik_ldap_outpost_on_fqdn(plog, ak_cfg, require_tak=True, force=False, quiet_repeats=False):
+    """ops #1613: `_ensure_authentik_ldap_outpost_on_fqdn` for Authentik on a SECOND server.
+
+    The remote compose is written with the outpost on the inside route
+    (`AUTHENTIK_HOST: http://authentik-server-1:9000`). On Authentik 2026.x that route fails
+    every password bind with 'exceeded stage recursion depth', so nobody can sign in to TAK
+    Server with a password and QR enrollment fails; certificate clients keep working. The
+    one-server move never ran here: `~/authentik` does not exist on the console.
+
+    Same steps as the one-server move, run over SSH, with the same checks, wait and way back:
+      - only the exact inside-route line moves; an operator's own https line is left alone;
+      - the name needs a DNS A record and a valid certificate on the console's Caddy
+        (`_ldap_outpost_fqdn_precheck`) and the second server must reach it on 443;
+      - a failed move backs off (`_ldap_fqdn_move_backoff`); force skips the back-off only;
+      - the outpost must connect its websocket within 2 minutes, else the old compose is put
+        back and the container recreated.
+    No `extra_hosts` line: Caddy is on the console, not on that host.
+    After any recreate TAK Server is healed the way the one-server monitor does (a recreated
+    outpost leaves TAK's 8443 side without groups, ops #1000)."""
+    import tempfile
+    _skip_state = _ensure_remote_authentik_ldap_outpost_on_fqdn
+
+    def _skip(msg):
+        if quiet_repeats:
+            if getattr(_skip_state, '_last_skip', None) == msg:
+                return
+            _skip_state._last_skip = msg
+        plog(msg)
+
+    host = (ak_cfg.get('remote', {}).get('host') or '').strip()
+    compose_rel = '~/authentik/docker-compose.yml'
+
+    def _put_compose(text):
+        """Write `text` to the compose on the second server (0600 temp file, `cat >` keeps
+        the target's owner and mode). Returns (ok, output)."""
+        fd, tmp = tempfile.mkstemp(prefix='infratak-ldap-move-', suffix='.yml')
+        try:
+            with os.fdopen(fd, 'w') as _f:
+                _f.write(text if text.endswith('\n') else text + '\n')
+            _rtmp = f'/tmp/{os.path.basename(tmp)}'
+            _ok, _out = _module_copy(ak_cfg, tmp, _rtmp)
+            if not _ok:
+                return False, _out
+            return _module_run(ak_cfg, f'cat {_rtmp} > {compose_rel} && rm -f {_rtmp}', timeout=30)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    def _recreate(holder):
+        return _ak_module_compose(ak_cfg, 'cd ~/authentik && docker compose up -d --no-deps --force-recreate ldap 2>&1',
+                                  holder, plog, timeout=90)
+
+    def _tak_heal(why):
+        # The outpost was recreated (a move, or a move plus its rollback): TAK clients that
+        # connected meanwhile hold no groups. Ask for the heal and carry it out now unless a
+        # console update is running (its own last step does it).
+        if not os.path.exists('/opt/tak'):
+            return
+        try:
+            _tak_ldap_recycle_request(f'remote LDAP routing {why}', need_groups=True)
+            _tak_recycle_after_ldap_outage(plog, f'remote LDAP routing {why}', check_outpost=False)
+        except Exception as _e:
+            plog(f"  TAK LDAP recycle error (non-fatal): {_e}")
+
+    try:
+        if require_tak and not os.path.exists('/opt/tak'):
+            _skip("  proactive routing (remote): TAK Server not installed — leaving outpost on internal routing (light-load profile)")
+            return
+        fqdn = (_get_authentik_host(load_settings()) or '').strip()
+        if not fqdn:
+            _skip("  proactive routing (remote): no public name for Authentik — skipping (no migration target)")
+            return
+        ok, compose_text = _module_run(ak_cfg, f'cat {compose_rel}', timeout=30)
+        if not ok or 'ldap:' not in (compose_text or ''):
+            _skip(f"  proactive routing (remote): could not read {compose_rel} on {host} — skipping")
+            return
+        if _LDAP_INTERNAL_ROUTE_LINE not in compose_text:
+            _skip("  proactive routing (remote): outpost already on FQDN — skipping (already correct)")
+            return
+
+        ok, problem, cert_sha = _ldap_outpost_fqdn_precheck(fqdn)
+        if not ok:
+            _skip(f"  proactive routing (remote): {problem} — leaving the outpost on {host} on internal routing, not "
+                  f"recreating it (the move would fail TLS and roll back); retried once DNS/certificate are fixed")
+            return
+        if not force:
+            left, st = _ldap_fqdn_move_backoff(fqdn, cert_sha)
+            if left:
+                _skip(f"  proactive routing (remote): moving the outpost to {_pub_url(fqdn)} failed {st.get('fails')}x with "
+                      f"this certificate — backing off until "
+                      f"{time.strftime('%a %H:%M %Z', time.localtime(float(st.get('retry_after') or 0)))} "
+                      f"('Resync LDAP to TAK Server' tries now)")
+                return
+        # The outpost reaches Caddy on the console by its public name, so the second server
+        # must resolve and reach that name on 443. Checked before anything is restarted.
+        _pok, _pout = _module_run(
+            ak_cfg, f"curl -sk -o /dev/null -m 8 -w '%{{http_code}}' {shlex.quote(_pub_url(fqdn) + '/-/health/live/')}",
+            timeout=20)
+        _code = ((_pout or '').strip().splitlines() or [''])[-1].strip()
+        if not _pok or _code in ('', '000'):
+            _skip(f"  proactive routing (remote): {host} cannot reach {_pub_url(fqdn)} (DNS or port 443 from that server) — "
+                  f"leaving the outpost on internal routing; retried later")
+            return
+        _skip_state._last_skip = None  # an attempt: log the next skip again
+
+        plog(f"  proactive routing (remote): {host} reaches {_pub_url(fqdn)} (HTTP {_code}) — migrating outpost to FQDN")
+        _stamp = int(time.time())
+        _bok, _bout = _module_run(ak_cfg, f'cp -p {compose_rel} {compose_rel}.bak.proactive-routing.{_stamp}', timeout=20)
+        if not _bok:
+            plog(f"  ⚠ proactive routing (remote): could not back up the compose on {host} ({(_bout or '')[-120:]}) — no changes applied")
+            return
+        plog(f"  proactive routing (remote): backed up compose on {host} to {compose_rel}.bak.proactive-routing.{_stamp}")
+
+        new_text, ldap_image_seen = _rewrite_ldap_compose_to_fqdn(compose_text, fqdn, host_gateway=False)
+        if not ldap_image_seen:
+            plog("  proactive routing (remote): LDAP image line not found in compose — aborting (no changes)")
+            return
+        _wok, _wout = _put_compose(new_text)
+        if not _wok:
+            plog(f"  ⚠ proactive routing (remote): could not write the compose on {host} ({(_wout or '')[-120:]}) — no changes applied")
+            return
+        plog(f"  proactive routing (remote): rewrote LDAP service on {host} → AUTHENTIK_HOST={_pub_url(fqdn)}")
+
+        plog("  proactive routing (remote): recreating LDAP container only (server/worker/db untouched)...")
+        _rok, _rout = _recreate('ldap-fqdn-move')
+        if not _rok:
+            plog(f"  ⚠ proactive routing (remote): LDAP recreate failed, restoring backup: {(_rout or '')[-300:]}")
+            _put_compose(compose_text)
+            _recreate('ldap-fqdn-move-rollback')
+            _wait = _ldap_fqdn_move_failed(fqdn, cert_sha, 'recreate_failed')
+            plog(f"  proactive routing (remote): next automatic try in {_wait // 3600}h")
+            _tak_heal('move rolled back')
+            return
+
+        # Same wait as one server: up to 2 minutes for the websocket; a hard TLS or routing
+        # error ends it early; only a confirmed websocket passes.
+        connected = has_tls_err = has_route_err = False
+        for _val_i in range(8):
+            time.sleep(15)
+            _vok, _vout = _module_run(ak_cfg, 'docker logs authentik-ldap-1 --since 150s 2>&1', timeout=20)
+            _val_out = (_vout or '').lower()
+            connected = 'successfully connected websocket' in _val_out
+            has_tls_err = 'remote error: tls' in _val_out or 'tls: internal error' in _val_out
+            has_route_err = '503 service unavailable' in _val_out or '502 bad gateway' in _val_out
+            if connected or has_tls_err or has_route_err:
+                break
+
+        if connected and not has_tls_err and not has_route_err:
+            plog(f"  ✓ proactive routing (remote): LDAP outpost on {host} healthy on {_pub_url(fqdn)} via Caddy")
+            try:
+                s = load_settings()
+                s['authentik_proactive_routing_migration'] = {
+                    'ts': int(time.time()), 'outcome': 'success', 'fqdn': fqdn, 'remote': True,
+                }
+                save_settings(s)
+            except Exception:
+                pass
+            _tak_heal('move')
+            return
+
+        plog(f"  ⚠ proactive routing (remote): validation failed (connected={connected}, tls_err={has_tls_err}, "
+             f"route_err={has_route_err}) — restoring backup")
+        _put_compose(compose_text)
+        _recreate('ldap-fqdn-move-rollback')
+        _wait = _ldap_fqdn_move_failed(fqdn, cert_sha, 'validation_failed')
+        plog(f"  proactive routing (remote): restored LDAP routing on {host} to internal direct (FQDN path not viable; "
+             f"next automatic try in {_wait // 3600}h)")
+        _tak_heal('move rolled back')
+    except Exception as e:
+        plog(f"  ⚠ proactive routing (remote) error (no changes applied): {e}")
+
+
 def _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=True, force=False, quiet_repeats=False):
     """v0.8.5 PROACTIVE routing migration. Complements _apply_authentik_ldap_routing_repair
     (reactive) by migrating any box where the LDAP outpost is on internal direct routing
@@ -80531,6 +80756,12 @@ def _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=True, force=False, 
                 return
             _ensure_authentik_ldap_outpost_on_fqdn._last_skip = msg
         plog(msg)
+
+    # ops #1613: Authentik on a second server has no ~/authentik here; the same move runs over SSH.
+    _remote_cfg = _remote_authentik_cfg()
+    if _remote_cfg:
+        return _ensure_remote_authentik_ldap_outpost_on_fqdn(
+            plog, _remote_cfg, require_tak=require_tak, force=force, quiet_repeats=quiet_repeats)
 
     ak_dir = os.path.expanduser('~/authentik')
     compose_path = os.path.join(ak_dir, 'docker-compose.yml')
@@ -92071,7 +92302,11 @@ def _authentik_spiral_monitor():
         try:
             _t.sleep(600)
             ak_dir = os.path.expanduser('~/authentik')
-            if not os.path.exists(os.path.join(ak_dir, 'docker-compose.yml')):
+            # ops #1613: Authentik on a second server has no ~/authentik here, so there is
+            # nothing local to watch, but its LDAP outpost still needs the move to the public
+            # name (once, then a no-op). That is the only pass such a box gets, below.
+            _remote_only = not os.path.exists(os.path.join(ak_dir, 'docker-compose.yml'))
+            if _remote_only and not _remote_authentik_cfg():
                 continue
 
             # v10.0.1: stand down while a deploy is in progress (or just finished).
@@ -92085,6 +92320,14 @@ def _authentik_spiral_monitor():
             if _busy:
                 print(f"[spiral monitor] {_busy} — standing down this cycle "
                       "(avoids concurrent docker compose on the authentik project)", flush=True)
+                continue
+
+            if _remote_only:
+                try:
+                    _ensure_authentik_ldap_outpost_on_fqdn(
+                        lambda m: print(f"[spiral monitor] {m}", flush=True), quiet_repeats=True)
+                except Exception as _remote_e:
+                    print(f"[spiral monitor] remote routing pass error (non-fatal): {_remote_e}", flush=True)
                 continue
 
             # v10.1.1 (F4): PERIODIC channels reaper — the boot-only self-heal let
@@ -94834,6 +95077,12 @@ def _authentik_deploy_final_verify_ldap_sa(ldap_svc_pass, plog, attempts=12, del
     plog("  ✗ Final LDAP SA bind FAILED — live ldapsearch never returned 0, even after routing + password heals.")
     plog("     Do NOT trust an 8446 login yet: TAK enrollment will reject users (LDAP err 49) until this binds.")
     plog("     Inspect: docker logs authentik-ldap-1 (flow spiral / outpost error), then 'Resync LDAP to TAK Server'.")
+    try:
+        _rh = _remote_ldap_route_hint()
+    except Exception:
+        _rh = ''
+    if _rh:
+        plog(f"     Cause (Authentik on a second server): {_rh}")
     return False
 
 
@@ -96820,6 +97069,22 @@ def _ensure_authentik_webadmin(skip_bind_verify=False, reset_password=True):
             except Exception:
                 pass
             return True, None
+        if verdict == 'fail' and ak_cfg.get('target_mode') == 'remote':
+            # ops #1613: Authentik on a second server with the outpost on the inside route fails
+            # EVERY password bind, whatever the password. Deleting and recreating webadmin
+            # cannot help; move the outpost first and look again.
+            try:
+                _ensure_authentik_ldap_outpost_on_fqdn(lambda m: print(f"[webadmin sync] {m}", flush=True))
+                for _ in range(5):
+                    time.sleep(6)
+                    verdict = _test_ldap_bind_dn_verdict('cn=webadmin,ou=users,dc=takldap', webadmin_pass)
+                    if verdict == 'ok':
+                        return True, None
+            except Exception:
+                pass
+            _hint = _remote_ldap_route_hint(ak_cfg)
+            if _hint:
+                return False, f'webadmin LDAP bind fails on every password: {_hint}'
         if verdict == 'fail':
             try:
                 req_del = _req.Request(f'{url}/api/v3/core/users/{webadmin_pk}/', headers=headers, method='DELETE')
@@ -96882,6 +97147,9 @@ def _ensure_authentik_webadmin(skip_bind_verify=False, reset_password=True):
                     break
                 last_verdict2 = _v2
             if last_verdict2 == 'fail':
+                _hint2 = _remote_ldap_route_hint(ak_cfg)
+                if _hint2:
+                    return False, f'webadmin LDAP bind fails on every password: {_hint2}'
                 return False, f'webadmin exists but LDAP bind verification failed (DN/password). Outpost status: {ready_status2}'
         return True, None
     except urllib.error.HTTPError as e:
@@ -98738,6 +99006,13 @@ def takserver_connect_ldap():
                     '"stage recursion" line means the bind-flow spiral, "invalid credentials" means a password mismatch)')
     else:
         overall_ok = bool(ok and verify.get('ready', True))
+        if not overall_ok:
+            try:
+                _rh = _remote_ldap_route_hint()
+            except Exception:
+                _rh = ''
+            if _rh:
+                diag.append(f'Cause (Authentik on a second server): {_rh}')
         diag.append('Final: READY' if overall_ok else 'Final: NOT READY (verification failed)')
     # ops #126: the webadmin/FQDN steps above can recreate the LDAP outpost under a TAK
     # Server that _apply_ldap_to_coreconfig left running (CoreConfig already correct). If
