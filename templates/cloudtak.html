@@ -234,7 +234,7 @@
     <div class="card-title">Services</div>
     <div class="svc-grid">
       {% for c in container_info.containers %}
-      <div class="svc-card" onclick="filterLogs('{{ c.name }}')" style="cursor:pointer;border-color:{{ 'var(--red)' if 'unhealthy' in c.status else 'var(--green)' if 'Up' in c.status else 'var(--border)' }}" id="svc-{{ c.name }}"><div class="svc-name">{{ c.name }}</div><div class="svc-status" style="color:{{ 'var(--red)' if 'unhealthy' in c.status else 'var(--green)' }}">● {{ c.status }}</div></div>
+      <div class="svc-card" onclick="filterLogs({{ (c.name or '')|string|tojson|forceescape }})" style="cursor:pointer;border-color:{{ 'var(--red)' if 'unhealthy' in c.status else 'var(--green)' if 'Up' in c.status else 'var(--border)' }}" id="svc-{{ c.name }}"><div class="svc-name">{{ c.name }}</div><div class="svc-status" style="color:{{ 'var(--red)' if 'unhealthy' in c.status else 'var(--green)' }}">● {{ c.status }}</div></div>
       {% endfor %}
       <div class="svc-card" onclick="filterLogs('')" style="cursor:pointer" id="svc-all"><div class="svc-name">all containers</div><div class="svc-status" style="color:var(--text-dim)">● combined</div></div>
     </div>
@@ -291,11 +291,11 @@
           <div style="display:flex;flex-direction:column;align-items:flex-end;gap:8px;flex-shrink:0">
             {% if p.installed %}
             <span style="font-size:11px;font-weight:600;color:var(--green);background:rgba(16,185,129,.1);border:1px solid rgba(16,185,129,.3);border-radius:5px;padding:3px 9px">INSTALLED</span>
-            <button class="btn btn-ghost" id="ct-plugin-update-btn-{{ p.key }}" style="font-size:12px;padding:7px 14px;{% if p.update_available %}border-color:var(--cyan);box-shadow:0 0 0 1px var(--cyan);{% endif %}" onclick="ctPluginAction('{{ p.key }}','update')">⬆ Update{% if p.update_available %} <span style="color:var(--cyan)" title="Update available">●</span>{% endif %}</button>
-            <button class="btn" id="ct-plugin-remove-btn-{{ p.key }}" style="font-size:12px;padding:7px 14px;background:rgba(239,68,68,.1);color:var(--red);border:1px solid rgba(239,68,68,.3)" onclick="ctPluginAction('{{ p.key }}','remove')">Remove</button>
+            <button class="btn btn-ghost" id="ct-plugin-update-btn-{{ p.key }}" style="font-size:12px;padding:7px 14px;{% if p.update_available %}border-color:var(--cyan);box-shadow:0 0 0 1px var(--cyan);{% endif %}" onclick="ctPluginAction({{ (p.key or '')|string|tojson|forceescape }},'update')">⬆ Update{% if p.update_available %} <span style="color:var(--cyan)" title="Update available">●</span>{% endif %}</button>
+            <button class="btn" id="ct-plugin-remove-btn-{{ p.key }}" style="font-size:12px;padding:7px 14px;background:rgba(239,68,68,.1);color:var(--red);border:1px solid rgba(239,68,68,.3)" onclick="ctPluginAction({{ (p.key or '')|string|tojson|forceescape }},'remove')">Remove</button>
             {% else %}
             <span style="font-size:11px;font-weight:600;color:var(--text-dim);background:var(--bg-card);border:1px solid var(--border);border-radius:5px;padding:3px 9px">NOT INSTALLED</span>
-            <button class="btn btn-primary" id="ct-plugin-install-btn-{{ p.key }}" style="font-size:12px;padding:7px 14px" onclick="ctPluginAction('{{ p.key }}','install')">Install</button>
+            <button class="btn btn-primary" id="ct-plugin-install-btn-{{ p.key }}" style="font-size:12px;padding:7px 14px" onclick="ctPluginAction({{ (p.key or '')|string|tojson|forceescape }},'install')">Install</button>
             {% endif %}
           </div>
         </div>

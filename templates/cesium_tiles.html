@@ -200,12 +200,12 @@ This cannot be undone. Back up any datasets you want to keep before continuing.
 <td style="font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-dim)">{{ ds.tile_count }}</td>
 <td>
 {% if ds.url %}
-<span class="url-chip" onclick="copyUrl('{{ ds.url }}')" title="Click to copy">{{ ds.url }}</span>
+<span class="url-chip" onclick="copyUrl({{ (ds.url or '')|string|tojson|forceescape }})" title="Click to copy">{{ ds.url }}</span>
 {% else %}
 <span style="font-size:11px;color:var(--text-dim)">Configure domain first</span>
 {% endif %}
 </td>
-<td><button class="btn btn-danger btn-sm" onclick="deleteDataset('{{ ds.name }}')">Delete</button></td>
+<td><button class="btn btn-danger btn-sm" onclick="deleteDataset({{ (ds.name or '')|string|tojson|forceescape }})">Delete</button></td>
 </tr>
 {% endfor %}
 </tbody>
