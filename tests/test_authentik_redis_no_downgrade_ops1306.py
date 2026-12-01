@@ -20,6 +20,11 @@
 box where that tag had already pulled 8.12.0, the 8.12.0 container saved an RDB v17 dump on stop,
 8.10.3 could not read it ("Can't handle RDB format version 17") and redis crash-looped.
 
+ops #1525: the pin moved from 8.10.3 to 8.12.0, the version those boxes already held. No redis is
+newer than 8.12.0 yet, so the "a newer redis already ran here" cases below use a made-up 8.14.0:
+the check compares version numbers, and the real-Docker proof is test_authentik_redis_newer_data_
+real_docker_ops1306.py.
+
 Two parts: the pin asks Docker which redis the floating tag really ran, and the boot converge
 un-sticks boxes already in the loop by moving the unreadable dump aside.
 
@@ -40,7 +45,8 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
 
-PIN = 'docker.io/library/redis:8.10.3-alpine'
+PIN = 'docker.io/library/redis:8.12.0-alpine'
+NEWER = '8.14.0'          # a redis newer than the pin (made up: 8.12.0 is the newest today)
 PG_CMD = 'postgres -c max_connections=300 -c shared_buffers=2GB -c effective_cache_size=6GB'
 FATAL = "# Can't handle RDB format version 17\n# Fatal error loading the DB, check server logs. Exiting.\n"
 
@@ -154,29 +160,29 @@ def _target(docker, image):
     return ns['_authentik_redis_image_target'](image)
 
 
-# ---- the proof: the reporter's box. `alpine` ran 8.12.0, so the pin (8.10.3) is a downgrade
+# ---- the proof: the reporter's box. `alpine` ran a redis newer than the pin, so the pin is a downgrade
 
 def test_floating_alpine_that_ran_a_newer_redis_is_not_pinned_back():
-    d = FakeDocker(container='8.12.0', images={'docker.io/library/redis:alpine': '8.12.0'})
+    d = FakeDocker(container=NEWER, images={'docker.io/library/redis:alpine': NEWER})
     assert _target(d, 'docker.io/library/redis:alpine') is None
 
 
 def test_newer_local_image_alone_blocks_the_pin():
-    # the tag was pulled to 8.12.0 but the container still runs 8.10.2: a recreate would
-    # start 8.12.0, and the pin must not undo that later either
-    d = FakeDocker(container='8.10.2', images={'redis:alpine': '8.12.0'})
+    # the tag was pulled to a newer redis but the container still runs 8.10.2: a recreate would
+    # start the newer one, and the pin must not undo that later either
+    d = FakeDocker(container='8.10.2', images={'redis:alpine': NEWER})
     assert _target(d, 'redis:alpine') is None
 
 
 def test_newer_container_alone_blocks_the_pin():
     # the container (which wrote the dump) is newer than what the tag points at now
-    d = FakeDocker(container='8.12.0', images={'redis:alpine': '8.10.1'})
+    d = FakeDocker(container=NEWER, images={'redis:alpine': '8.10.1'})
     assert _target(d, 'redis:alpine') is None
 
 
 @pytest.mark.parametrize('image', ['redis:8-alpine', 'redis:8.10-alpine', 'redis:latest', 'redis'])
 def test_every_floating_form_checks_the_version(image):
-    d = FakeDocker(container='8.10.4', images={image: '8.10.4'})
+    d = FakeDocker(container=NEWER, images={image: NEWER})
     assert _target(d, image) is None, image
 
 
@@ -184,7 +190,8 @@ def test_every_floating_form_checks_the_version(image):
 
 @pytest.mark.parametrize('container, local', [
     ('8.10.2', '8.10.2'),      # older: the pin is an upgrade
-    ('8.10.3', '8.10.3'),      # the same redis: only the tag text changes
+    ('8.10.3', '8.10.3'),      # the pin before ops #1525 (every 10.4.9 / 10.4.10 box): an upgrade
+    ('8.12.0', '8.12.0'),      # the same redis (a floating tag that already pulled it): only the tag text changes
     (None, '7.4.1'),           # no container yet
     (None, 'absent'),          # nothing on the box at all
 ])
@@ -205,7 +212,9 @@ def test_an_image_that_does_not_say_its_version_is_unknown():
 def test_exact_tags_never_ask_docker():
     d = FakeDocker(broken=True)
     assert _target(d, 'redis:8.10.2-alpine') == PIN       # older exact: upgrade, no lookup needed
-    assert _target(d, 'redis:8.12.0-alpine') is None
+    assert _target(d, 'redis:8.10.3-alpine') == PIN       # the pin before ops #1525: upgrade
+    assert _target(d, f'redis:{NEWER}-alpine') is None    # newer exact tag: never a downgrade
+    assert _target(d, 'redis:8.12.0-alpine') is None      # the pin in the short form
     assert _target(d, PIN) is None
     assert d.calls == []
 
@@ -274,8 +283,8 @@ volumes:
 """
 
 
-def test_yaml_patcher_keeps_the_floating_tag_that_ran_8_12(tmp_path):
-    d = FakeDocker(container='8.12.0', images={'docker.io/library/redis:alpine': '8.12.0'})
+def test_yaml_patcher_keeps_the_floating_tag_that_ran_a_newer_redis(tmp_path):
+    d = FakeDocker(container=NEWER, images={'docker.io/library/redis:alpine': NEWER})
     ns = _ns(d, '_yaml_duplicate_keys', '_authentik_redis_image_target',
              '_ensure_authentik_compose_patches', '_authentik_loopback_port',
              '_authentik_volume_is_docker_socket', '_authentik_strip_docker_socket',
@@ -289,8 +298,8 @@ def test_yaml_patcher_keeps_the_floating_tag_that_ran_8_12(tmp_path):
     assert not any('Pinned redis image' in l for l in log), log
 
 
-def test_legacy_patcher_keeps_the_floating_tag_that_ran_8_12(tmp_path):
-    d = FakeDocker(container='8.12.0', images={'docker.io/library/redis:alpine': '8.12.0'})
+def test_legacy_patcher_keeps_the_floating_tag_that_ran_a_newer_redis(tmp_path):
+    d = FakeDocker(container=NEWER, images={'docker.io/library/redis:alpine': NEWER})
     ns = _ns(d, '_ensure_authentik_compose_patches_legacy', '_authentik_redis_image_target',
              optional=('_authentik_redis_seen_version',))
     f = tmp_path / 'docker-compose.yml'
