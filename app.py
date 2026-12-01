@@ -10440,9 +10440,9 @@ def _hardening_control_w1():
             'apply': apply_, 'verify': verify, 'revert': revert}
 
 # ============================================================================
-# W8 — host kernel settings, unused file systems and protocols, apport (ops #1103, wave 1)
-# Hardened posture only. Lynis KRNL-6000, NETW-3200, OpenSCAP CIS sysctl, kernel_module and
-# apport rules. Two small files, plus the crash reporter off:
+# W8 — host kernel settings, unused file systems and protocols (ops #1103, wave 1)
+# Hardened posture only. Lynis KRNL-6000, NETW-3200, OpenSCAP CIS sysctl and kernel_module
+# rules. Two small files:
 #   /etc/sysctl.d/99-infra-tak-hardened.conf   network and memory settings from the CIS profile
 #   /etc/modprobe.d/99-infra-tak-hardened.conf `install NAME /bin/true` for 9 modules nothing
 #                                              of ours uses (the broker accepts no other line)
@@ -10451,6 +10451,10 @@ def _hardening_control_w1():
 # at the target). Deliberately NOT here: ip_forward and both rp_filter keys (Docker, NetBird
 # and TURN need them), kernel.core_pattern (the broker refuses it).
 # The three IPv6 keys are written only when this box does not live on router advertisements.
+# Deliberately NOT here: apport off. With apport on, a crash writes a report under /var/crash;
+# with it off the kernel falls back to core_pattern `core` and a crashed container program
+# writes a core file into its folder (box test, Ubuntu 22.04, Dec 1 2026). The broker refuses
+# kernel.core_pattern, so the console cannot close that. The row stays accepted.
 # ============================================================================
 HOST_HARDEN_SYSCTL_PATH = '/etc/sysctl.d/99-infra-tak-hardened.conf'
 HOST_HARDEN_MODPROBE_PATH = '/etc/modprobe.d/99-infra-tak-hardened.conf'
@@ -10473,7 +10477,6 @@ HOST_HARDEN_SYSCTL = (
 HOST_HARDEN_SYSCTL_RA = (('net.ipv6.conf.all.accept_ra', '0'),
                          ('net.ipv6.conf.default.accept_ra', '0'))
 HOST_HARDEN_SYSCTL_FWD = ('net.ipv6.conf.all.forwarding', '0')
-HOST_HARDEN_APPORT = True    # Ubuntu crash reporter; no unit on Rocky
 
 
 def _hh_read(key):
@@ -10551,17 +10554,6 @@ def _hh_modprobe_text():
             + ''.join('install %s /bin/true\n' % m for m in HOST_HARDEN_MODULES))
 
 
-def _hh_apport_state():
-    """`systemctl is-enabled apport` word (enabled, disabled, masked ...), or None with no unit."""
-    try:
-        r = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', 'apport']),
-                           capture_output=True, text=True, timeout=15)
-        word = (r.stdout or '').strip().split('\n')[0]
-        return word or None
-    except Exception:
-        return None
-
-
 def _hh_rm(path):
     try:
         if os.path.exists(path):
@@ -10571,8 +10563,8 @@ def _hh_rm(path):
 
 
 def _hh_apply(h, log):
-    """Write the two files, set the live net. values, turn apport off, record what was there
-    before. Idempotent; on any error it removes what it wrote and returns False."""
+    """Write the two files, set the live net. values, record what was there before.
+    Idempotent; on any error it removes what it wrote and returns False."""
     if not _sys.platform.startswith('linux'):
         log('W8: not Linux, nothing to do')
         return True
@@ -10582,10 +10574,8 @@ def _hh_apply(h, log):
     for k, _v in items:
         if k not in before:                 # keep the first answer: a second apply must not
             before[k] = _hh_read(k)         # record our own value as the original
-    apport_before = prev['apport_before'] if 'apport_before' in prev else _hh_apport_state()
     state = {'sysctl_keys': [k for k, _ in items], 'before': before, 'notes': notes,
-             'modules': list(HOST_HARDEN_MODULES), 'apport_before': apport_before,
-             'apport_off': False}
+             'modules': list(HOST_HARDEN_MODULES)}
     try:
         if os.path.isdir('/etc/sysctl.d'):
             _write_priv(HOST_HARDEN_SYSCTL_PATH, _hh_sysctl_text(items), perm=0o644)
@@ -10601,18 +10591,9 @@ def _hh_apply(h, log):
             _write_priv(HOST_HARDEN_MODPROBE_PATH, _hh_modprobe_text(), perm=0o644)
         else:
             notes.append('/etc/modprobe.d is missing: module file not written')
-        if HOST_HARDEN_APPORT and apport_before == 'enabled':
-            r = subprocess.run(_sudo_wrap(['systemctl', 'disable', '--now', 'apport']),
-                               capture_output=True, text=True, timeout=60)
-            if r.returncode != 0:
-                raise RuntimeError('apport off failed: %s' % ((r.stderr or r.stdout or '')[:160]))
-            state['apport_off'] = True
-        elif apport_before == 'disabled' or apport_before is None:
-            state['apport_off'] = apport_before == 'disabled'
         h.setdefault('applied', {})['W8_host'] = state
-        log('W8: %d kernel settings, %d unused modules blocked, apport %s%s' % (
+        log('W8: %d kernel settings, %d unused modules blocked%s' % (
             len(items), len(HOST_HARDEN_MODULES),
-            'off' if state['apport_off'] else 'not on this box',
             ('; left out: ' + '; '.join(notes)) if notes else ''))
         return True
     except Exception as e:
@@ -10623,8 +10604,8 @@ def _hh_apply(h, log):
 
 
 def _hh_revert(h, log):
-    """Take both files away, put the live net. values back as they were, and turn apport
-    back on when it was on before. Safe on a box that never had W8."""
+    """Take both files away and put the live net. values back as they were. Safe on a box
+    that never had W8."""
     st = (h.get('applied') or {}).pop('W8_host', None) or {}
     before = st.get('before') or {}
     back = ['%s=%s' % (k, before[k]) for k in (st.get('sysctl_keys') or [])
@@ -10636,13 +10617,7 @@ def _hh_revert(h, log):
             subprocess.run(_sudo_wrap(['sysctl', '-w'] + back), capture_output=True, text=True, timeout=30)
         except Exception:
             log('W8: could not put some live values back; they return at the next boot')
-    if st.get('apport_before') == 'enabled' and st.get('apport_off'):
-        try:
-            subprocess.run(_sudo_wrap(['systemctl', 'enable', '--now', 'apport']),
-                           capture_output=True, text=True, timeout=60)
-        except Exception:
-            log('W8: could not turn apport back on')
-    log('W8: reverted: files removed, live values and apport as they were')
+    log('W8: reverted: files removed, live values as they were')
     return True
 
 
@@ -10670,22 +10645,20 @@ def _hh_verify(h):
                 problems.append('module file differs')
         except Exception:
             problems.append('module file missing')
-    if st.get('apport_off') and _hh_apport_state() == 'enabled':
-        problems.append('apport is on again')
     if problems:
         return (False, '; '.join(problems)[:300])
-    return (True, '%d kernel settings, %d unused modules blocked, apport %s%s' % (
-        len(keys), len(st.get('modules') or []), 'off' if st.get('apport_off') else 'not on this box',
+    return (True, '%d kernel settings, %d unused modules blocked%s' % (
+        len(keys), len(st.get('modules') or []),
         ('; left out: ' + '; '.join(st.get('notes') or [])) if st.get('notes') else ''))
 
 
 def _hardening_control_w8():
-    """W8 — host kernel settings, unused file systems and protocols off, apport off."""
+    """W8 — host kernel settings, unused file systems and protocols off."""
     return {'key': 'W8_host', 'title': 'Host kernel hardening',
             'desc': 'Network and memory settings from the CIS profile, rarely used file systems '
-                    '(cramfs, hfs, jffs2 and others) and protocols (dccp, sctp, rds, tipc) blocked, '
-                    'and the Ubuntu crash reporter off. Docker, TAK Server and VPN settings are not '
-                    'touched. Turning Hardened off puts everything back.',
+                    '(cramfs, hfs, jffs2 and others) and protocols (dccp, sctp, rds, tipc) blocked. '
+                    'Docker, TAK Server and VPN settings are not touched. Turning Hardened off '
+                    'puts everything back.',
             'apply': _hh_apply, 'verify': _hh_verify, 'revert': _hh_revert}
 
 
@@ -10697,9 +10670,10 @@ def _ensure_host_hardening(plog=None):
         if not is_hardened():
             return False
         h = load_hardening()
-        if _hh_verify(h)[0]:
+        verdict = _hh_verify(h)
+        if verdict[0]:
             return False
-        lines = []
+        lines = ['was: %s' % verdict[1]]
         done = _hh_apply(h, lines.append)
         if done:
             save_hardening(h)

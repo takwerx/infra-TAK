@@ -14,7 +14,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""ops #1103 wave 1: host kernel settings, unused file systems and protocols, apport (Hardened
+"""ops #1103 wave 1: host kernel settings, unused file systems and protocols (Hardened
 posture only, control W8_host), and the Postfix banner and VRFY lines (every Email Relay).
 
 The W8 functions run from the shipped app.py text against a fake box. The broker rule is read from
@@ -51,11 +51,10 @@ def _broker():
 B = _broker()
 
 _FUNCS = ('_hh_read', '_hh_ipv6_on_ra', '_hh_docker_ipv6', '_hh_sysctl_items', '_hh_sysctl_text',
-          '_hh_modprobe_text', '_hh_apport_state', '_hh_rm', '_hh_apply', '_hh_revert',
+          '_hh_modprobe_text', '_hh_rm', '_hh_apply', '_hh_revert',
           '_hh_verify', '_hardening_control_w8', '_ensure_host_hardening')
 _CONSTS = ('HOST_HARDEN_SYSCTL_PATH', 'HOST_HARDEN_MODPROBE_PATH', 'HOST_HARDEN_MODULES',
-           'HOST_HARDEN_SYSCTL', 'HOST_HARDEN_SYSCTL_RA', 'HOST_HARDEN_SYSCTL_FWD',
-           'HOST_HARDEN_APPORT')
+           'HOST_HARDEN_SYSCTL', 'HOST_HARDEN_SYSCTL_RA', 'HOST_HARDEN_SYSCTL_FWD')
 
 SYSCTL_FILE = '/etc/sysctl.d/99-infra-tak-hardened.conf'
 MODPROBE_FILE = '/etc/modprobe.d/99-infra-tak-hardened.conf'
@@ -91,18 +90,16 @@ LOOP_ADDR = '00000000000000000000000000000001 01 80 10 80 lo\n'
 
 class Box:
     def __init__(self, proc=None, files=None, dirs=('/etc/sysctl.d', '/etc/modprobe.d'),
-                 route='', addrs=LOOP_ADDR, apport='enabled', hardened=True, sysctl_rc=0,
-                 platform='linux', docker_json=None, apport_rc=0):
+                 route='', addrs=LOOP_ADDR, hardened=True, sysctl_rc=0,
+                 platform='linux', docker_json=None):
         self.proc = dict(UBUNTU if proc is None else proc)
         self.files = dict(files or {})
         self.dirs = set(dirs)
         self.route = route
         self.addrs = addrs
-        self.apport = apport
         self.hardened = hardened
         self.sysctl_rc = sysctl_rc
         self.platform = platform
-        self.apport_rc = apport_rc
         if docker_json is not None:
             self.files['/etc/docker/daemon.json'] = docker_json
         self.commands = []
@@ -148,15 +145,6 @@ class Box:
                         k, v = pair.split('=', 1)
                         box.proc[k] = v
                 rc = box.sysctl_rc
-            elif c[:3] == ['systemctl', 'is-enabled', 'apport']:
-                out = (box.apport or '') + '\n'
-                rc = 0 if box.apport == 'enabled' else 1
-            elif c[:4] == ['systemctl', 'disable', '--now', 'apport']:
-                if box.apport_rc == 0:
-                    box.apport = 'disabled'
-                rc = box.apport_rc
-            elif c[:4] == ['systemctl', 'enable', '--now', 'apport']:
-                box.apport = 'enabled'
             elif c[:2] == ['rm', '-f']:
                 box.files.pop(c[2], None)
             return types.SimpleNamespace(returncode=rc, stdout=out, stderr='boom' if rc else '')
@@ -207,7 +195,7 @@ def sysctl_pairs(box):
 
 # ── Hardened: what lands on a stock Ubuntu cloud box ─────────────────────────
 
-def test_hardened_box_gets_the_sysctl_file_the_modprobe_file_and_apport_off():
+def test_hardened_box_gets_the_sysctl_file_and_the_modprobe_file():
     box = Box()
     ns, h, ok, _ = apply(box)
     assert ok
@@ -216,8 +204,6 @@ def test_hardened_box_gets_the_sysctl_file_the_modprobe_file_and_apport_off():
     assert len(pairs) == 15 and pairs['net.ipv4.conf.all.log_martians'] == '1'
     assert pairs['kernel.dmesg_restrict'] == '1' and pairs['kernel.randomize_va_space'] == '2'
     assert box.files[MODPROBE_FILE] == ns['_hh_modprobe_text']()
-    assert box.apport == 'disabled'
-    assert h['applied']['W8_host']['apport_off'] is True
 
 
 def test_live_values_go_through_sysctl_w_and_never_for_kernel_keys():
@@ -360,15 +346,7 @@ def test_second_apply_changes_nothing_and_keeps_the_first_before_values():
     assert h['applied']['W8_host']['before'] == before          # not overwritten with our own values
     assert before['net.ipv4.conf.all.send_redirects'] == '1'
     assert not any(c[1:3] == ['sysctl', '-w'] for c in box.commands)
-    assert h['applied']['W8_host']['apport_before'] == 'enabled'
     assert ns2['_hh_verify'](h)[0] is True
-
-
-def test_no_apport_on_rocky_and_no_apport_command():
-    box = Box(apport=None)
-    _ns, h, ok, _ = apply(box)
-    assert ok and h['applied']['W8_host']['apport_off'] is False
-    assert not any('disable' in c for c in box.commands)
 
 
 def test_missing_etc_folders_are_not_invented():
@@ -389,15 +367,8 @@ def test_a_failed_sysctl_removes_what_was_written_and_says_no():
     _ns, h, ok, logs = apply(box)
     assert ok is False
     assert box.files == {}
-    assert box.apport == 'enabled'
     assert 'W8_host' not in h['applied']
     assert any('failed' in m for m in logs)
-
-
-def test_a_failed_apport_off_removes_both_files():
-    box = Box(apport_rc=1)
-    _ns, h, ok, _ = apply(box)
-    assert ok is False and box.files == {}
 
 
 # ── verify and revert ────────────────────────────────────────────────────────
@@ -408,7 +379,7 @@ def test_verify_says_no_before_apply_and_yes_after():
     assert ns['_hh_verify']({})[0] is False
     ns, h, _ok, _ = apply(box)
     ok, detail = ns['_hh_verify'](h)
-    assert ok and '15 kernel settings' in detail and '9 unused modules' in detail and 'apport off' in detail
+    assert ok and '15 kernel settings' in detail and '9 unused modules' in detail
 
 
 def test_verify_catches_a_file_an_operator_removed_and_a_value_that_moved():
@@ -421,8 +392,7 @@ def test_verify_catches_a_file_an_operator_removed_and_a_value_that_moved():
     ok, detail = ns['_hh_verify'](h)
     assert not ok and 'send_redirects' in detail
     box.proc['net.ipv4.conf.all.send_redirects'] = '0'
-    box.apport = 'enabled'
-    assert ns['_hh_verify'](h)[0] is False
+    assert ns['_hh_verify'](h)[0] is True
 
 
 def test_revert_puts_everything_back_as_it_was():
@@ -434,15 +404,7 @@ def test_revert_puts_everything_back_as_it_was():
     assert box.proc['net.ipv4.conf.all.send_redirects'] == '1'
     assert box.proc['net.ipv4.conf.all.log_martians'] == '0'
     assert box.proc['net.ipv6.conf.all.accept_ra'] == '1'
-    assert box.apport == 'enabled'
     assert 'W8_host' not in (h.get('applied') or {})
-
-
-def test_revert_leaves_apport_off_when_it_was_off_before():
-    box = Box(apport='disabled')
-    ns, h, _ok, _ = apply(box)
-    ns['_hh_revert'](h, lambda m: None)
-    assert box.apport == 'disabled'
 
 
 def test_revert_on_a_box_that_never_had_w8_is_safe():
@@ -451,6 +413,18 @@ def test_revert_on_a_box_that_never_had_w8_is_safe():
     h = {}
     assert ns['_hh_revert'](h, lambda m: None) is True
     assert box.files == {} and not any(c[1:3] == ['sysctl', '-w'] for c in box.commands)
+
+
+def test_apport_is_never_touched_because_off_means_core_files_in_container_folders():
+    """Box test, Ubuntu 22.04: with apport off at boot core_pattern is `core`, and a crashed
+    container program writes core.PID into its folder. The broker refuses core_pattern, so the
+    console cannot close that: apport stays as the OS has it."""
+    box = Box()
+    apply(box)
+    assert not any('apport' in ' '.join(c) for c in box.commands)
+    assert 'apport' not in ' '.join(box.files.values())
+    body = re.search(r'def _hh_apply\(.*?\ndef _hh_revert', APP, re.S).group(0)
+    assert "'apport'" not in body
 
 
 # ── Hardened only ────────────────────────────────────────────────────────────
