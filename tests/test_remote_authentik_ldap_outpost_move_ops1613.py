@@ -34,6 +34,7 @@ import pathlib
 import shlex
 import ssl
 import subprocess
+import threading
 import time
 import types
 
@@ -65,7 +66,8 @@ SPIRAL_LOG = 'level=warning event="failed to execute flow" error="exceeded stage
 NAMES = ('_LDAP_FQDN_MOVE_BACKOFF_S', '_LDAP_FQDN_MOVE_BACKOFF_MAX_S', '_LDAP_UNTRUSTED_CHAIN_CODES',
          '_LDAP_INTERNAL_ROUTE_LINE', '_ldap_outpost_skips_tls_verify', '_ldap_outpost_fqdn_precheck',
          '_ldap_fqdn_move_backoff', '_ldap_fqdn_move_failed', '_rewrite_ldap_compose_to_fqdn',
-         '_remote_authentik_cfg', '_remote_ldap_route_hint', '_ensure_remote_authentik_ldap_outpost_on_fqdn',
+         '_remote_authentik_cfg', '_remote_ldap_route_hint', '_REMOTE_LDAP_MOVE_LOCK', '_FQDN_SAFE_RE',
+         '_ensure_remote_authentik_ldap_outpost_on_fqdn',
          '_ensure_authentik_ldap_outpost_on_fqdn')
 
 
@@ -124,34 +126,48 @@ class SecondServer:
     """The second server (SSH target) plus the console's own state."""
 
     def __init__(self, tmp_path, dns='ok', tls='ok', reach='200', logs=GOOD_LOG, tak=True,
-                 compose=COMPOSE, recreate_ok=True, remote=True):
+                 compose=COMPOSE, recreate_ok=True, remote=True, fqdn=FQDN):
         self.tmp = tmp_path
         self.files = {COMPOSE_PATH: compose}
         self.dns, self.tls, self.reach, self.logs = dns, tls, reach, logs
         self.tak, self.recreate_ok = tak, recreate_ok
         self.settings = {'fqdn': FQDN}
+        self.fqdn = fqdn
         if remote:
             self.settings['authentik_deployment'] = {'target_mode': 'remote', 'remote': {'host': HOST}}
         self.now = 1_800_000_000.0
         self.cmds, self.recreates, self.log, self.heals, self.tmpfiles = [], [], [], [], {}
+        self.backup_modes, self.removed_tmp, self.pruned, self.write_breaks = [], [], False, False
 
-    # ssh side
+    # the second server, reached over the console's SSH helpers
     def run(self, cfg, cmd, timeout=120, log_fn=None):
         self.cmds.append(cmd)
         if cmd == f'cat {COMPOSE_PATH}':
             return True, self.files[COMPOSE_PATH].strip()
-        if cmd.startswith('curl -sk'):
+        if cmd.startswith('curl -s '):
+            assert ' -k' not in cmd and '-sk' not in cmd, cmd      # the certificate must be checked
             return (self.reach != '000'), self.reach
-        if cmd.startswith(f'cp -p {COMPOSE_PATH} '):
-            self.files[cmd.split()[-1]] = self.files[COMPOSE_PATH]
+        if cmd.startswith(f'(umask 077; cp {COMPOSE_PATH} '):
+            self.files[cmd.split()[-1].rstrip(')')] = self.files[COMPOSE_PATH]
+            self.backup_modes.append('600')
+            return True, ''
+        if cmd.startswith('cp -p ') and cmd.endswith(COMPOSE_PATH):
+            self.files[COMPOSE_PATH] = self.files[cmd.split()[2]]
             return True, ''
         if cmd.startswith('cat /tmp/') and f'> {COMPOSE_PATH}' in cmd:
             tmp = cmd.split()[1]
-            self.files[COMPOSE_PATH] = self.tmpfiles.pop(tmp)
+            text = self.tmpfiles.pop(tmp)
+            self.removed_tmp.append(tmp)
+            if self.write_breaks:
+                text = text[:20]                                    # a full disk: half the file
+            self.files[COMPOSE_PATH] = text
+            return True, ''
+        if cmd.startswith('ls -1t '):
+            self.pruned = True
             return True, ''
         if cmd.startswith('docker logs authentik-ldap-1'):
             return True, self.logs
-        raise AssertionError(f'unexpected ssh command {cmd!r}')
+        raise AssertionError(f'unexpected command on the second server {cmd!r}')
 
     def copy(self, cfg, local, remote, timeout=30, log_fn=None):
         self.tmpfiles[remote] = pathlib.Path(local).read_text()
@@ -199,7 +215,7 @@ def load(tmp_path, monkeypatch):
             '_pub_hostport': lambda h, s=None: h,
             'load_settings': lambda: box.settings,
             'save_settings': lambda s: box.settings.update(s),
-            '_get_authentik_host': lambda s: FQDN,
+            '_get_authentik_host': lambda s: box.fqdn, 'threading': threading,
             '_get_module_deployment_config': lambda s, key: s.get(key) or {},
             '_module_run': box.run, '_module_copy': box.copy, '_ak_module_compose': box.compose_run,
             '_tak_ldap_recycle_request': lambda reason, **k: box.heals.append(('request', reason)),
@@ -230,22 +246,32 @@ def test_second_server_outpost_moves_to_the_public_name(load):
     assert _state(box)['outcome'] == 'success'
 
 
-def test_only_the_host_line_changes_and_no_extra_hosts_line(load):
+def test_only_the_host_and_verify_lines_change_and_no_extra_hosts_line(load):
     # Caddy is on the console, not on that host: a `<name>:host-gateway` mapping would send the
-    # outpost to the second server's own docker gateway, where nothing listens on 443.
+    # outpost to the second server's own docker gateway, where nothing listens on 443. The hop
+    # now crosses the network, so the outpost checks Caddy's certificate.
     box = load()
     box.move()
     before, after = COMPOSE.splitlines(), box.files[COMPOSE_PATH].splitlines()
     assert 'extra_hosts' not in box.files[COMPOSE_PATH]
-    assert [a for a, b in zip(after, before) if a != b] == [f'      AUTHENTIK_HOST: https://{FQDN}']
+    assert [a for a, b in zip(after, before) if a != b] == [f'      AUTHENTIK_HOST: https://{FQDN}',
+                                                            '      AUTHENTIK_INSECURE: "false"']
     assert len(after) == len(before)
 
 
-def test_a_backup_of_the_old_compose_stays_on_the_second_server(load):
+def test_a_private_backup_of_the_old_compose_stays_on_the_second_server(load):
+    # The compose holds the outpost token: the backup is made with umask 077 (mode 600).
     box = load()
     box.move()
     backups = [k for k in box.files if '.bak.proactive-routing.' in k]
     assert len(backups) == 1 and box.files[backups[0]] == COMPOSE
+    assert box.backup_modes == ['600'] and box.pruned           # older backups are pruned after a success
+
+
+def test_the_temp_copy_of_the_new_compose_is_gone_afterwards(load):
+    box = load()
+    box.move()
+    assert len(box.removed_tmp) == 1 and box.tmpfiles == {}
 
 
 def test_the_move_heals_tak_clients_afterwards(load):
@@ -290,7 +316,7 @@ def test_a_second_server_that_cannot_reach_the_name_restarts_nothing(load):
     box = load(reach='000')
     box.move()
     assert box.recreates == [] and box.files[COMPOSE_PATH] == COMPOSE
-    assert any('cannot reach' in l and HOST in l for l in box.log)
+    assert any('cannot reach' in l and HOST in l and 'trusted certificate' in l for l in box.log)
 
 
 def test_without_tak_installed_the_automatic_pass_waits(load):
@@ -329,6 +355,40 @@ def test_back_off_after_a_failed_move_and_force_skips_it(load):
     assert len(box.recreates) == n + 2
 
 
+def test_a_truncated_write_is_not_accepted_and_the_old_compose_comes_back(load):
+    box = load()
+    box.write_breaks = True
+    box.move()
+    assert box.recreates == []                          # the half file never reached a container
+    assert box.files[COMPOSE_PATH].strip() == COMPOSE.strip()
+    assert any('does not match what was written' in l for l in box.log)
+
+
+def test_a_failed_rollback_is_said_out_loud_with_the_way_back_by_hand(load):
+    box = load()
+    box.ns['_ak_module_compose'] = lambda *a, **k: (False, 'still down')
+    box.move()
+    assert any('did not start' in l and 'docker compose up -d --no-deps --force-recreate ldap' in l for l in box.log)
+
+
+def test_a_host_name_with_a_newline_or_space_is_refused(load):
+    box = load(fqdn=f'{FQDN}\n      AUTHENTIK_TOKEN: x')
+    box.move()
+    assert box.recreates == [] and box.files[COMPOSE_PATH] == COMPOSE
+    assert any('not a plain host name' in l for l in box.log)
+
+
+def test_two_moves_at_once_do_not_overlap(load):
+    box = load()
+    lock = box.ns['_REMOTE_LDAP_MOVE_LOCK']
+    assert lock.acquire(blocking=False)
+    try:
+        box.move()
+    finally:
+        lock.release()
+    assert box.recreates == [] and any('another LDAP move is running' in l for l in box.log)
+
+
 # ── one server and the callers ──
 
 def test_a_one_server_box_never_touches_ssh(load):
@@ -344,7 +404,10 @@ def test_rewrite_adds_the_host_gateway_line_only_when_asked():
     one_server, _ = ns['_rewrite_ldap_compose_to_fqdn'](COMPOSE, FQDN)
     assert f'"{FQDN}:host-gateway"' in one_server
     second_server, seen = ns['_rewrite_ldap_compose_to_fqdn'](COMPOSE, FQDN, host_gateway=False)
-    assert seen and 'host-gateway' not in second_server
+    assert seen and 'host-gateway' not in second_server and 'AUTHENTIK_INSECURE: "true"' in second_server
+    verified, _ = ns['_rewrite_ldap_compose_to_fqdn'](COMPOSE, FQDN, host_gateway=False, verify_tls=True)
+    assert 'AUTHENTIK_INSECURE: "false"' in verified and 'AUTHENTIK_INSECURE: "true"' not in verified
+    assert verified.split('  ldap:')[0] == COMPOSE.split('  ldap:')[0]       # only the ldap service is touched
 
 
 def test_the_monitor_runs_the_move_for_a_second_server_after_the_busy_check():
