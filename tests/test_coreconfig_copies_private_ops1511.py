@@ -371,6 +371,20 @@ def test_snapshot_copy_is_private():
 
 # --- Guard Dog's own copy ------------------------------------------------------------------
 
+def _cp_is_gnu():
+    """The script runs on Linux (GNU cp). macOS cp has no --remove-destination, so the
+    behaviour tests below skip on the Studio and run in CI and on the boxes."""
+    try:
+        r = subprocess.run(['cp', '--remove-destination', '/dev/null', os.devnull + '.x'],
+                           capture_output=True, text=True)
+        return 'unrecognized option' not in r.stderr and 'illegal option' not in r.stderr
+    except OSError:
+        return False
+
+
+needs_gnu_cp = pytest.mark.skipif(not _cp_is_gnu(), reason='needs GNU cp (--remove-destination)')
+
+
 def _gd_function():
     m = re.search(r'^cc_private_copy\(\) \{.*?^\}\n', GD_SCRIPT, re.S | re.M)
     assert m, 'cc_private_copy is gone from tak-remotedb-auth-watch.sh'
@@ -382,6 +396,7 @@ def _gd_run(tmp_path, body):
     return subprocess.run(['bash', '-c', script], capture_output=True, text=True, cwd=str(tmp_path))
 
 
+@needs_gnu_cp
 def test_guard_dog_copy_is_640_from_a_wide_live_file(tmp_path):
     src = tmp_path / 'CoreConfig.xml'
     src.write_text('password="p"')
@@ -392,6 +407,7 @@ def test_guard_dog_copy_is_640_from_a_wide_live_file(tmp_path):
     assert pathlib.Path(str(src) + '.pre-resync.bak').read_text() == 'password="p"'
 
 
+@needs_gnu_cp
 def test_guard_dog_copy_fixes_an_older_wide_copy(tmp_path):
     src = tmp_path / 'CoreConfig.xml'
     src.write_text('new')
@@ -403,6 +419,7 @@ def test_guard_dog_copy_fixes_an_older_wide_copy(tmp_path):
     assert dst.read_text() == 'new' and _mode(dst) == 0o640
 
 
+@needs_gnu_cp
 def test_guard_dog_copy_replaces_a_link_and_leaves_its_target_alone(tmp_path):
     src = tmp_path / 'CoreConfig.xml'
     src.write_text('data')
@@ -426,3 +443,138 @@ def test_guard_dog_script_uses_it_and_keeps_no_plain_cp():
     assert 'cc_private_copy "$CORE_CONFIG" "${CORE_CONFIG}.pre-resync.bak"' in GD_SCRIPT
     assert not re.search(r'sudo cp "\$CORE_CONFIG"', GD_SCRIPT.replace(
         '( umask 077; sudo cp "$src" "$dst" )', ''))
+
+
+# --- follow-up to Security's review of #838 (ops #1511) --------------------------------------
+
+def test_required_atomic_write_raises_for_a_link_instead_of_writing_through_it(live, tmp_path):
+    """Security point 1: atomic=True is a requirement. A link at the target is refused, and the
+    root write must not fall back to the in-place write that follows it."""
+    ns = _ns(live)
+    victim = tmp_path / 'victim'
+    victim.write_text('root file')
+    victim.chmod(0o600)
+    dst = tmp_path / 'CoreConfig.xml.bak-le'
+    os.symlink(str(victim), str(dst))
+    with pytest.raises(OSError):
+        ns['_write_priv'](str(dst), 'passwords', perm=0o640, atomic=True)
+    assert dst.is_symlink()
+    assert victim.read_text() == 'root file' and _mode(victim) == 0o600
+
+
+def test_required_atomic_write_raises_for_a_hard_linked_file(live, tmp_path):
+    ns = _ns(live)
+    dst = tmp_path / 'x.bak'
+    dst.write_text('one')
+    os.link(str(dst), str(tmp_path / 'other-name'))
+    with pytest.raises(OSError):
+        ns['_write_priv'](str(dst), 'two', perm=0o640, atomic=True)
+    assert dst.read_text() == 'one'
+
+
+def test_a_link_planted_after_the_copy_writers_own_check_is_refused(live, tmp_path):
+    """The window Security named: `rm` of the link ran (or the link was not there yet), then a
+    link appears before the write. Simulated by making the rm do nothing."""
+    victim = tmp_path / 'victim'
+    victim.write_text('root file')
+    victim.chmod(0o600)
+    dst = tmp_path / 'CoreConfig.xml.bak-le'
+    os.symlink(str(victim), str(dst))
+
+    def run(argv, **kw):
+        if argv[0] == 'rm':
+            return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+        return subprocess.run(argv, **kw)
+    ns = _ns(live, run=run)
+    with pytest.raises(OSError):
+        ns['_write_coreconfig_copy'](str(dst), 'passwords')
+    assert victim.read_text() == 'root file' and _mode(victim) == 0o600
+
+
+def test_the_copy_helper_that_never_raises_still_never_raises_for_a_link(live, tmp_path):
+    def run(argv, **kw):
+        if argv[0] == 'rm':
+            return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+        return subprocess.run(argv, **kw)
+    ns = _ns(live, run=run)
+    victim = tmp_path / 'victim'
+    victim.write_text('root file')
+    dst = tmp_path / 'CoreConfig.xml.pre-ldap.bak'
+    os.symlink(str(victim), str(dst))
+    assert ns['_copy_coreconfig'](str(dst), str(live)) is False
+    assert victim.read_text() == 'root file'
+
+
+def test_prefix_writes_keep_their_old_fallback_for_a_link(live, tmp_path):
+    """Only an explicit atomic=True is strict. Guard Dog scripts and systemd units (the prefix
+    rule, atomic=None) are still written in place when temp file + rename is refused."""
+    ns = _ns(live)
+    ns['_ATOMIC_WRITE_PREFIXES'] = (str(tmp_path) + '/',)
+    target = tmp_path / 'real-script.sh'
+    target.write_text('old')
+    link = tmp_path / 'tak-x.sh'
+    os.symlink(str(target), str(link))
+    ns['_write_priv'](str(link), 'new', perm=0o755)
+    assert target.read_text() == 'new'
+
+
+def test_a_plain_atomic_write_still_works(live, tmp_path):
+    ns = _ns(live)
+    dst = tmp_path / 'fresh.bak'
+    ns['_write_priv'](str(dst), 'data', perm=0o640, atomic=True)
+    assert dst.read_text() == 'data' and _mode(dst) == 0o640
+    ns['_write_priv'](str(dst), 'data2', perm=0o640, atomic=True)
+    assert dst.read_text() == 'data2' and _mode(dst) == 0o640
+
+
+def test_atomic_append_is_not_strict(live, tmp_path):
+    """Append never goes atomic, so a refused atomic write cannot apply to it."""
+    ns = _ns(live)
+    dst = tmp_path / 'log.txt'
+    dst.write_text('a')
+    ns['_write_priv'](str(dst), 'b', mode='a', atomic=True)
+    assert dst.read_text() == 'ab'
+
+
+def test_guard_dog_copy_uses_remove_destination_and_no_separate_rm():
+    """Security point 2: cp --remove-destination unlinks and creates in one step, so a link planted
+    after a separate rm is never written through."""
+    fn = _gd_function()
+    assert 'cp --remove-destination "$src" "$dst"' in fn
+    assert not re.search(r'^\s*[^#\n]*\brm\b', fn, re.M), 'a separate rm leaves a gap before the cp'
+
+
+@needs_gnu_cp
+def test_guard_dog_copy_replaces_a_link_it_never_saw_first(tmp_path):
+    """The link is there when cp runs (no earlier check to catch it): replaced, target untouched."""
+    src = tmp_path / 'CoreConfig.xml'
+    src.write_text('data')
+    victim = tmp_path / 'victim'
+    victim.write_text('keep')
+    victim.chmod(0o600)
+    dst = tmp_path / 'CoreConfig.xml.pre-resync.bak'
+    os.symlink(str(victim), str(dst))
+    r = _gd_run(tmp_path, 'umask 0; cc_private_copy %s %s\n' % (src, dst))
+    assert r.returncode == 0, r.stderr
+    assert not dst.is_symlink() and dst.read_text() == 'data' and _mode(dst) == 0o640
+    assert victim.read_text() == 'keep' and _mode(victim) == 0o600
+
+
+def test_the_accepted_chmod_race_is_written_down_in_the_repair_docstring():
+    """Security point 3: the lstat to chmod window stays, on purpose, and says so."""
+    doc = _slice('def _tighten_coreconfig_copies(', 'chmod = chmod or _chmod')
+    assert 'accepted race' in doc and 'hijacked `tak` account' in doc
+
+
+def test_atomic_replace_local_says_true_when_it_wrote_and_false_when_refused(live, tmp_path):
+    """It used to return None on success, which _write_priv read as 'refused': every atomic
+    write on a root console was then written a second time, in place. Found while making
+    atomic=True strict (ops #1511)."""
+    ns = _ns(live)
+    f = tmp_path / 'a.bak'
+    assert ns['_atomic_replace_local'](str(f), b'one', 0o640) is True
+    assert f.read_bytes() == b'one' and _mode(f) == 0o640
+    link = tmp_path / 'l.bak'
+    os.symlink(str(f), str(link))
+    assert ns['_atomic_replace_local'](str(link), b'two', 0o640) is False
+    assert f.read_bytes() == b'one'

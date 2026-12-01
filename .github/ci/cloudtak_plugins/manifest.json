@@ -29,6 +29,13 @@
           "path": "/api/basemap/:p/tiles",
           "why": "CloudTAK 14.0.0 removed it; trails.ts catches the failure and uses the basemap's own zoom levels (ops #1074)"
         }
+      ],
+      "other_host": [
+        {
+          "file": "lib/wisar.ts",
+          "path": "/api/v1",
+          "why": "the WiSAR client: its base address is the Incident Manager wisarUrl setting or the default https://wisar.clpdevtak.com, a separate service, not CloudTAK (ops #1543)"
+        }
       ]
     },
     {
