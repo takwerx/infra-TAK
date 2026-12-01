@@ -2231,7 +2231,16 @@ CLOUDTAK_VETTED_RELEASE = "13.127.0"    # OFFLINE FALLBACK ONLY since v10.1.17 �
 # A box that still has the old MinIO folder stops at the newest 13.x first: _cloudtak_tag_for_minio_store().
 # tests/test_cloudtak_major_cap_ops1074.py
 CLOUDTAK_MAX_MAJOR = 14
-CADDYFILE_PATH = "/etc/caddy/Caddyfile"
+# ops #1523: a ceiling inside the tested major. CloudTAK 14.6.0 (Nov 30, 2026) was tested on Ubuntu,
+# Rocky 9 and ARM and everything we run works, but two things are not ready: "Go Live" cannot publish
+# on our stack (nothing listens on port 8889) and after "Stop Streaming" the user's position report
+# keeps the camera link, so other users see a dead camera on the map. Deploy and the CloudTAK Update
+# button stay on 14.5.2 until upstream fixes the Stop bug and we decide the Go Live port.
+# A box that already runs a newer CloudTAK is never downgraded (it holds database migration 0234): the
+# never-downgrade guards in Update and Deploy (ops #1134, #1334) end with "newer than the version we test".
+# Raise this only after the same tests pass for the next version. tests/test_cloudtak_max_version_ops1523.py
+CLOUDTAK_MAX_VERSION = "14.5.2"
+CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
 CADDYFILE_FIRST_COPY_PATH = CADDYFILE_PATH + ".infratak-prev"
@@ -2369,8 +2378,15 @@ AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.12.0-alpine'
 # ships nginx 1.30.7 (v2.96.0 had 1.30.6, without the Nov 18 nginx fixes). Rollback: re-pin the dev
 # pair to 0.82.1 / v2.96.0; the pin-restore heal converges boxes back (0.82.1 on a 0.83-migrated
 # store is a T&E row, ops #1088).
-NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.83.2"  # UNDER TRIAL (ops #427, #819, #1088)
-NETBIRD_DASHBOARD_DEV_IMAGE = "netbirdio/dashboard:v2.98.0"
+# ops #1522: 0.84.0 / v2.100.0 UNDER TRIAL on dev (T&E only, not promoted; 0.83.2 / v2.98.0 passed its
+# gated T&E, ops #1088, and stays the fallback). 0.84.0 adds one peer column (meta_system_hardware_uuid,
+# AutoMigrate; no config.yaml, port or env change upstream), stops sending peers with an expired login
+# to other peers, makes a peer ACL drop rule act before DNAT (it now blocks a published Docker port on a
+# peer), and cleans up the client CLI flags (client only). Rollback: re-pin the dev pair to
+# 0.83.2 / v2.98.0; the pin-restore heal converges boxes back, and 0.83.2 on a 0.84-migrated store is
+# a T&E row (ops #1522).
+NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.84.0"  # UNDER TRIAL (ops #427, #819, #1088, #1522)
+NETBIRD_DASHBOARD_DEV_IMAGE = "netbirdio/dashboard:v2.100.0"
 
 
 def _get_netbird_target_images(settings=None):
@@ -14934,10 +14950,13 @@ def takserver_external_db_provision():
     # scripts for schema versions 7-12". The old Azure list created all five and hard
     # -failed provisioning if the tenant had not whitelisted them, i.e. it demanded
     # operators whitelist extensions TAK deletes.
-    if is_rds or is_azure:
+    #
+    # A self-hosted PostgreSQL needs them too: without them TAK 5.8 fails at V7
+    # (addgeometrycolumn) and the deploy aborts with schema_version 0.
+    if db_host:  # every external database: Azure, RDS and self-hosted
         _req_ext = 'postgis'
         _opt_ext = ['pgcrypto']
-        _provider = 'Azure' if is_azure else 'AWS RDS'
+        _provider = 'Azure' if is_azure else ('AWS RDS' if is_rds else 'PostgreSQL')
         plog(f'  {_provider}: creating the extensions TAK needs, as {admin_user}...')
         ok, out = run_sql(f'CREATE EXTENSION IF NOT EXISTS {_req_ext};',
                           f'create ext {_req_ext}', use_db=db_name)
@@ -14952,12 +14971,25 @@ def takserver_external_db_provision():
                     + _AZURE_EXTENSIONS_RECOMMENDED + ' → '
                     'Save, then re-run Provision Database. Reported: %s'
                     % (out or 'unknown error'))
-            else:
+            elif is_rds:
                 msg = (
                     'PostGIS could not be created in the database and TAK\'s schema cannot be '
                     'built without it. Confirm the instance offers PostGIS for this engine '
                     'version and that the admin user may create extensions. Reported: %s'
                     % (out or 'unknown error'))
+            else:
+                # Self-hosted PostgreSQL: PostGIS is not a "trusted" extension, so the admin
+                # must be a superuser, and the server needs the PostGIS package for ITS
+                # PostgreSQL major (names as in the console's own DB install: Ubuntu
+                # postgresql-NN-postgis-3, Rocky/RHEL postgisXX_NN).
+                msg = (
+                    'PostGIS could not be created in the database and TAK\'s schema cannot be '
+                    'built without it. On a self-hosted PostgreSQL the server needs the PostGIS '
+                    'package for its PostgreSQL version (for example postgresql-18-postgis-3 on '
+                    'Ubuntu, postgis36_18 on Rocky Linux / RHEL), and the admin user must be a '
+                    'superuser. Install it, or run CREATE EXTENSION postgis; once in the %s '
+                    'database as a superuser, then re-run Provision Database. Reported: %s'
+                    % (db_name, out or 'unknown error'))
             plog(f'  ✗ {msg}')
             return jsonify({'success': False, 'error': msg, 'log': log,
                             'extensions_not_whitelisted': True}), 400
@@ -49386,15 +49418,17 @@ _cloudtak_release_cache = {'tag': None, 'ts': 0}
 def _cloudtak_newest_allowed_tag(tags, max_major=None):
     """Newest plain-version CloudTAK tag ('v13.128.0') whose major is at or under
     CLOUDTAK_MAX_MAJOR (or the lower `max_major` when given), or None. Pre-releases
-    ('v14.0.0-rc.1') and other names never match (ops #1074)."""
+    ('v14.0.0-rc.1') and other names never match (ops #1074). Never above CLOUDTAK_MAX_VERSION
+    either (ops #1523)."""
     _cap = CLOUDTAK_MAX_MAJOR if max_major is None else min(max_major, CLOUDTAK_MAX_MAJOR)
+    _ceiling = tuple(int(x) for x in CLOUDTAK_MAX_VERSION.split('.'))
     best = None
     for t in tags or []:
         m = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', (t or '').strip())
         if not m:
             continue
         key = tuple(int(x) for x in m.groups())
-        if key[0] > _cap:
+        if key[0] > _cap or key > _ceiling:
             continue
         if best is None or key > best[0]:
             best = (key, m.group(0))
@@ -70096,8 +70130,130 @@ def _boot_stagger_unit_text(all_containers, steps, stop_timeout=_BOOT_STAGGER_ST
     )
 
 
+# ops #1103 (docker-bench 2.15): `live-restore` keeps containers running while the Docker daemon
+# restarts (a package patch update, our own log-limits step). It is one of the daemon options Docker
+# reloads without a restart (docs.docker.com/reference/cli/dockerd, "Configuration reload behavior"),
+# so turning it on stops nothing. Docker's own limits (docs.docker.com/engine/daemon/live-restore):
+# not with Swarm; patch-release daemon upgrades only; if the daemon options changed the containers may
+# not come back. So we skip Swarm, skip a box whose dockerd command line already carries the flag (flag
+# plus file would stop the daemon starting at the next boot), and trust `docker info`, not the file.
+DOCKER_DAEMON_JSON = '/etc/docker/daemon.json'
+
+
+def _docker_info_live_restore():
+    """(live_restore, swarm_active) from `docker info`; (None, None) when the daemon does not answer."""
+    try:
+        r = subprocess.run(_sudo_wrap(['docker', 'info', '--format',
+                                       '{{.LiveRestoreEnabled}}|{{.Swarm.LocalNodeState}}']),
+                           capture_output=True, text=True, timeout=20)
+    except Exception:
+        return None, None
+    if r.returncode != 0:
+        return None, None
+    parts = (r.stdout or '').strip().split('|')
+    live = parts[0].strip().lower() == 'true'
+    swarm = len(parts) > 1 and parts[1].strip().lower() not in ('', 'inactive')
+    return live, swarm
+
+
+def _docker_unit_has_live_restore_flag():
+    """True when the docker unit (or a drop-in) starts dockerd with a live-restore flag."""
+    try:
+        r = subprocess.run(_sudo_wrap(['systemctl', 'cat', 'docker']),
+                           capture_output=True, text=True, timeout=15)
+    except Exception:
+        return False
+    return r.returncode == 0 and 'live-restore' in (r.stdout or '').lower()
+
+
+def _docker_reload_daemon():
+    """Ask dockerd to re-read daemon.json without a restart (SIGHUP). True on success."""
+    for cmd in (['systemctl', 'reload', 'docker'], ['systemctl', 'kill', '-s', 'HUP', 'docker']):
+        try:
+            r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=30)
+        except Exception:
+            continue
+        if r.returncode == 0:
+            return True
+    return False
+
+
+def _ensure_docker_live_restore(log_fn=None, wait_s=20):
+    """ops #1103: turn on Docker live-restore with a reload, never a restart.
+
+    Returns one of: 'already', 'enabled', 'skipped:<why>', 'reverted:<why>', 'failed:<why>'.
+    Best effort, never raises. Keeps every other key an operator put in daemon.json, never
+    rewrites a file that is not valid JSON, and puts the old file back if `docker info` does
+    not report LiveRestoreEnabled after the reload."""
+    log = log_fn or (lambda m: print(m, flush=True))
+    try:
+        if not shutil.which('docker') or not os.path.isdir('/etc/docker'):
+            return 'skipped:no docker'
+        live, swarm = _docker_info_live_restore()
+        if live is None:
+            log('Docker live-restore: Docker does not answer, skipped (retried at the next console start)')
+            return 'skipped:daemon not answering'
+        if live:
+            return 'already'
+        if swarm:
+            log('Docker live-restore: skipped, Docker Swarm is active (Docker does not allow both)')
+            return 'skipped:swarm'
+        if _docker_unit_has_live_restore_flag():
+            log('Docker live-restore: skipped, the dockerd command line already has a live-restore '
+                'flag (a flag plus the file would stop Docker starting)')
+            return 'skipped:unit flag'
+        old_text, existed = '', False
+        try:
+            old_text = _read_priv(DOCKER_DAEMON_JSON)
+            existed = True
+        except Exception:
+            pass
+        data = {}
+        if old_text.strip():
+            try:
+                data = json.loads(old_text)
+            except Exception:
+                data = None
+            if not isinstance(data, dict):
+                log('Docker live-restore: skipped, /etc/docker/daemon.json is not valid JSON; not touching it')
+                return 'skipped:invalid daemon.json'
+        if data.get('live-restore') is False:
+            log('Docker live-restore: daemon.json had live-restore false; setting true (fleet setting)')
+        data['live-restore'] = True
+        _makedirs_priv('/etc/docker', exist_ok=True)
+        _write_priv(DOCKER_DAEMON_JSON, json.dumps(data, indent=2) + '\n')
+        ok = _docker_reload_daemon()
+        got = None
+        deadline = time.time() + wait_s
+        while ok and time.time() < deadline:
+            got, _sw = _docker_info_live_restore()
+            if got:
+                break
+            time.sleep(2)
+        if got:
+            log('Docker live-restore: ✓ on (reloaded, no container restarted) (ops #1103)')
+            return 'enabled'
+        # Not on: put the old file back so the next Docker start cannot hit a bad config.
+        why = 'reload failed' if not ok else 'docker info does not report it after the reload'
+        try:
+            if existed:
+                _write_priv(DOCKER_DAEMON_JSON, old_text)
+            else:
+                subprocess.run(_sudo_wrap(['rm', '-f', DOCKER_DAEMON_JSON]), capture_output=True, timeout=15)
+            _docker_reload_daemon()
+        except Exception as e:
+            log(f'Docker live-restore: ⚠ could not put daemon.json back: {str(e)[:120]}')
+            return f'failed:{why}; restore failed'
+        log(f'Docker live-restore: not enabled ({why}); daemon.json put back as it was')
+        return f'reverted:{why}'
+    except Exception as e:
+        log(f'Docker live-restore: skipped (non-fatal): {str(e)[:160]}')
+        return f'failed:{str(e)[:80]}'
+
+
 def _ensure_docker_log_limits(log_fn=None):
     """Ensure /etc/docker/daemon.json has log-opts (max-size 50m, max-file 3). If we write or change it, restart Docker.
+    Then turn on live-restore (a reload, ops #1103).
     Returns (docker_restarted: bool, error: str or None)."""
     daemon_json = '/etc/docker/daemon.json'
     if not os.path.isdir('/etc/docker'):
@@ -70111,6 +70267,7 @@ def _ensure_docker_log_limits(log_fn=None):
         if opts.get('max-size') == '50m' and opts.get('max-file') == '3':
             if log_fn:
                 log_fn("✓ Docker log limits already set.")
+            _ensure_docker_live_restore(log_fn)
             return False, None
         data['log-driver'] = 'json-file'
         data['log-opts'] = {'max-size': '50m', 'max-file': '3'}
@@ -70120,6 +70277,7 @@ def _ensure_docker_log_limits(log_fn=None):
         time.sleep(5)
         if log_fn:
             log_fn("✓ Docker log limits set (50 MB × 3 per container). Docker was restarted; other containers may need starting from their pages.")
+        _ensure_docker_live_restore(log_fn)
         return True, None
     except Exception as e:
         err = str(e)
@@ -73138,7 +73296,7 @@ def _atlas_signed_identity_converge(log=None):
         _say(f'  ⚠ ATLAS signed sign-in check: {str(_e)[:120]}')
 
 
-def _reload_embedded_outpost(plog=None):
+def _reload_embedded_outpost(plog=None, deploy_cfg=None):
     """Force the Authentik embedded outpost to reload its provider/host list by
     restarting the authentik-server container (the embedded proxy outpost runs
     INSIDE that process).
@@ -73150,23 +73308,50 @@ def _reload_embedded_outpost(plog=None):
     container (not worker/db/redis/ldap) to keep the SSO blip minimal, then wait
     for the API to come back so the caller's subsequent Authentik calls don't fail.
     Best-effort; idempotent caller-gated (only invoked when the outpost actually
-    changed). NON-ROOT-COMMANDS: docker."""
+    changed).
+
+    ops #1537: when Authentik runs on a remote host (authentik_deployment target_mode
+    'remote') the container is on THAT host, so the docker steps go there through
+    _module_run (SSH), never through the console's own docker. deploy_cfg is read from
+    settings when the caller does not pass it.
+    NON-ROOT-COMMANDS: docker."""
     _log = plog or (lambda m: None)
     try:
-        names = subprocess.run(_sudo_wrap(['docker', 'ps', '--filter', 'name=authentik-server', '--format', '{{.Names}}']), capture_output=True, text=True, timeout=10).stdout.strip().splitlines()
-        name = names[0].strip() if names else ''
-        if not name:
-            _log("  ⚠ embedded-outpost reload: authentik-server container not found")
+        if deploy_cfg is None:
+            deploy_cfg = _get_module_deployment_config(load_settings(), 'authentik_deployment')
+        _remote = deploy_cfg.get('target_mode') == 'remote'
+        _where = f" on {(deploy_cfg.get('remote') or {}).get('host') or 'the remote host'}" if _remote else ''
+
+        def _docker(args, timeout):
+            """(ok, stdout) for `docker ARGS` on the host that runs Authentik."""
+            if _remote:
+                return _module_run(deploy_cfg, ' '.join(shlex.quote(a) for a in ['docker'] + list(args)), timeout=timeout)
+            r = subprocess.run(_sudo_wrap(['docker'] + list(args)), capture_output=True, text=True, timeout=timeout)
+            return True, r.stdout
+
+        ok_ps, ps_out = _docker(['ps', '--filter', 'name=authentik-server', '--format', '{{.Names}}'], 10)
+        if not ok_ps:
+            _log(f"  ⚠ embedded-outpost reload: could not list containers{_where} ({(ps_out or 'no answer').strip()[:80]})")
             return False
-        subprocess.run(_sudo_wrap(['docker', 'restart', name]), capture_output=True, text=True, timeout=90)
+        # A remote answer can carry ssh/docker warnings: keep only real container names.
+        names = [n.strip() for n in (ps_out or '').strip().splitlines()
+                 if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', n.strip()) and 'authentik-server' in n]
+        name = names[0] if names else ''
+        if not name:
+            _log(f"  ⚠ embedded-outpost reload: authentik-server container not found{_where}")
+            return False
+        ok_rs, rs_out = _docker(['restart', name], 90)
+        if not ok_rs:
+            _log(f"  ⚠ embedded-outpost reload: could not restart {name}{_where} ({(rs_out or 'no answer').strip()[:80]})")
+            return False
         # Wait until authentik-server is back so the caller's later API calls don't
         # fail. Use the container's own healthcheck — Authentik's HTTP health probes
         # 400 on a 127.0.0.1 Host (host validation), so an HTTP poll never confirms.
         ready = False
         for _ in range(60):  # up to ~120s — server restart can run blueprints/migrations
             time.sleep(2)
-            h = subprocess.run(_sudo_wrap(['docker', 'inspect', '-f', '{{.State.Health.Status}}', name]),
-                               capture_output=True, text=True, timeout=10).stdout.strip()
+            _okh, h = _docker(['inspect', '-f', '{{.State.Health.Status}}', name], 10)
+            h = (h or '').strip().splitlines()[-1].strip() if (h or '').strip() else ''
             if h == 'healthy':
                 ready = True
                 break
@@ -73175,9 +73360,9 @@ def _reload_embedded_outpost(plog=None):
                 ready = True
                 break
         if ready:
-            _log(f"  ✓ Authentik embedded outpost reloaded (restarted {name})")
+            _log(f"  ✓ Authentik embedded outpost reloaded (restarted {name}{_where})")
         else:
-            _log(f"  ✓ Authentik embedded outpost restart issued ({name}) — not confirmed healthy in 120s (proceeding)")
+            _log(f"  ✓ Authentik embedded outpost restart issued ({name}{_where}) — not confirmed healthy in 120s (proceeding)")
         return True
     except Exception as e:
         _log(f"  ⚠ embedded-outpost reload error: {str(e)[:80]}")
@@ -133154,6 +133339,10 @@ def _startup_migrations():
         except Exception as _sh_err:
             print(f"Startup migration: security headers converge error (non-fatal): {_sh_err}",
                   flush=True)
+        try:
+            _ensure_docker_live_restore()   # ops #1103 (docker-bench 2.15): a reload, no restart
+        except Exception as _lr_err:
+            print(f"Startup migration: Docker live-restore error (non-fatal): {_lr_err}", flush=True)
         try:
             _startup_caddy_nodered_login_converge()
         except Exception as _nl_err:
