@@ -127170,8 +127170,10 @@ def _cloudtak_autorepair_wait_reason(ct_dir, settle_s=None, db_down=False):
     build alone took ~20 min on test6). An api that is not running is not busy: nothing is
     moving, so that wait counts. settle_s (ops #850): the api age to wait for; the job-end hook
     passes a short one, because it already knows TAK Portal's job is over.
-    db_down (ops #1615): the database refuses the .env password. The api then restarts for ever, so
-    "restarting" is the fault, not a stack that is still starting: the repair must not wait for it."""
+    db_down (ops #1615): the database refuses the .env password. The api then restarts for ever (about
+    every 30 s, so docker shows it as "running" and young most of the time), which is the fault, not a stack
+    that is still starting: the repair must not wait for the api to settle. Compose/build runs and console
+    jobs still count: someone is working on the stack."""
     if settle_s is None:
         settle_s = CLOUDTAK_AUTOREPAIR_SETTLE_S
     busy = _console_busy_reason()
@@ -127181,7 +127183,7 @@ def _cloudtak_autorepair_wait_reason(ct_dir, settle_s=None, db_down=False):
     if run:
         return f'a compose/build run is still going ({run[0][:120]})', True
     st = (_ct_docker_out(['inspect', 'cloudtak-api-1', '--format', '{{.State.Status}} {{.State.StartedAt}}']) or '').split()
-    if db_down and st and st[0] == 'restarting':
+    if db_down:
         return None, False
     if len(st) < 2 or st[0] != 'running':
         return f"cloudtak-api-1 is not running ({st[0] if st else 'not found'})", False

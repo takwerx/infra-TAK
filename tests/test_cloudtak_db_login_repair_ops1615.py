@@ -245,6 +245,28 @@ def test_a_database_only_fault_is_repaired_without_a_recreate(pg):
     assert pg.request()['state'] == 'ok'
 
 
+def test_a_crash_looping_api_that_docker_shows_as_young_and_running_is_repaired(pg):
+    # nuc, Dec 1: the api restarts about every 30 s, so docker says "running" with an age under the
+    # 90 s settle time almost every time the repair looks. It waited for ever ("started 21s ago").
+    pg.fixed_stack()
+    pg.api_status = 'running'
+    pg.api_started = time.time() - 21
+    r = pg.request()
+    assert r['state'] == 'repairing', r
+    pg.finish()
+    assert pg.db_pw == STRONG
+    assert pg.record()['last']['result'] == 'repaired'
+
+
+def test_a_compose_run_still_holds_the_repair_back_while_the_database_is_refusing(pg):
+    # someone is working on the stack (a TAK Portal job): the repair must not fight it
+    pg.fixed_stack()
+    pg.procs.append('docker compose -f docker-compose.yml -f docker-compose.marketplace.yml up -d --force-recreate api')
+    r = pg.request()
+    assert r['state'] == 'waiting' and r.get('busy') is True, r
+    assert pg.alters() == []
+
+
 def test_a_restarting_api_with_a_good_database_still_waits(pg):
     # unchanged behaviour: an api that is restarting for another reason is not a database repair
     pg.fixed_stack()
