@@ -62,6 +62,7 @@ def _load(held, results):
         '_sudo_wrap': lambda c: c,
         '_run_priv_chain': chain,
         '_apt_failure_is_transient': lambda out: False,   # ops #1124: the stall wording is tested in test_apt_stall_retry_ops1124
+        '_apt_ensure_lists': lambda log_fn=None: True,   # ops #1545: tested in test_apt_lists_after_stall_ops1545
     }
     real_run = subprocess.run
     ns['subprocess'] = SimpleNamespace(run=lsof_run, CompletedProcess=subprocess.CompletedProcess)
