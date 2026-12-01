@@ -57673,6 +57673,18 @@ def _hands_off_skip(key, what):
     return False
 
 
+class _HandsOffSkipped(Exception):
+    """Raised by _hands_off_gate; the `except _HandsOffSkipped: pass` of the same try ends the block."""
+
+
+def _hands_off_gate(key, what):
+    """First line of a `try:` that changes a hands-off module on its own. When the module is hands off,
+    logs one line and raises _HandsOffSkipped, so the rest of the try body does not run. (ops #1273:
+    this form keeps the old code where it was, instead of indenting it under an `if`.)"""
+    if _hands_off_skip(key, what):
+        raise _HandsOffSkipped()
+
+
 def _hands_off_sync_guarddog(settings=None):
     """Write the module list Guard Dog's shell scripts read. Nothing to do without Guard Dog's state
     folder. Idempotent. Returns True when the file is in step with settings."""
@@ -132071,44 +132083,46 @@ def _startup_migrations():
         # the v1 stamp set, so without a new key the recovery-flow change below (reset now
         # ends SIGNED OUT on every box, not just W1-hardened ones) would never reach them —
         # the exact "new code, still-broken flow" trap this block exists to prevent.
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik recovery flow'):
-            try:
-                if not s.get('ak_cookie_recovery_converge_v2'):
-                    _akc_done = False
-                    _akc_err = None
-                    try:
-                        _ak_tok = (_get_authentik_env_value(s, 'AUTHENTIK_BOOTSTRAP_TOKEN')
-                                   or _get_authentik_env_value(s, 'AUTHENTIK_TOKEN') or '').strip()
-                    except Exception:
-                        _ak_tok = ''
-                    if not _ak_tok:
-                        # No Authentik on this box (or no token yet) → nothing to converge. Stamp:
-                        # a later Authentik deploy runs both ensures itself as part of its own flow.
-                        _akc_done = True
-                    else:
-                        _ak_hdr = {'Authorization': f'Bearer {_ak_tok}', 'Content-Type': 'application/json'}
-                        for _akc_try in range(3):
-                            try:
-                                _ensure_proxy_providers_cookie_domain(
-                                    'http://127.0.0.1:9090', _ak_hdr, (s.get('fqdn') or '').strip())
-                                _ensure_authentik_recovery_flow('http://127.0.0.1:9090', _ak_hdr)
-                                _akc_done = True
-                                break
-                            except Exception as _akc_e:
-                                _akc_err = str(_akc_e)[:160]
-                            time.sleep(5)
-                    if _akc_done:
-                        s['ak_cookie_recovery_converge_v2'] = True
-                        save_settings(s)
-                        s = load_settings()
-                        print("Startup migration: Authentik proxy cookie_domain normalized + recovery flow "
-                              "converged (reset now ends signed-out on every box)", flush=True)
-                    else:
-                        # Authentik containers may still be starting on a fresh boot — leave the flag
-                        # unset so the next restart retries rather than silently skipping forever.
-                        print(f"Startup migration: Authentik converge deferred (retries next restart): {_akc_err}", flush=True)
-            except Exception as _step_e:
-                print(f'Startup migration: step "if not s.get(ak_cookie_recovery_converge_v2)" failed, next steps still run (ops #1343): {_step_e}', flush=True)
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik recovery flow')
+            if not s.get('ak_cookie_recovery_converge_v2'):
+                _akc_done = False
+                _akc_err = None
+                try:
+                    _ak_tok = (_get_authentik_env_value(s, 'AUTHENTIK_BOOTSTRAP_TOKEN')
+                               or _get_authentik_env_value(s, 'AUTHENTIK_TOKEN') or '').strip()
+                except Exception:
+                    _ak_tok = ''
+                if not _ak_tok:
+                    # No Authentik on this box (or no token yet) → nothing to converge. Stamp:
+                    # a later Authentik deploy runs both ensures itself as part of its own flow.
+                    _akc_done = True
+                else:
+                    _ak_hdr = {'Authorization': f'Bearer {_ak_tok}', 'Content-Type': 'application/json'}
+                    for _akc_try in range(3):
+                        try:
+                            _ensure_proxy_providers_cookie_domain(
+                                'http://127.0.0.1:9090', _ak_hdr, (s.get('fqdn') or '').strip())
+                            _ensure_authentik_recovery_flow('http://127.0.0.1:9090', _ak_hdr)
+                            _akc_done = True
+                            break
+                        except Exception as _akc_e:
+                            _akc_err = str(_akc_e)[:160]
+                        time.sleep(5)
+                if _akc_done:
+                    s['ak_cookie_recovery_converge_v2'] = True
+                    save_settings(s)
+                    s = load_settings()
+                    print("Startup migration: Authentik proxy cookie_domain normalized + recovery flow "
+                          "converged (reset now ends signed-out on every box)", flush=True)
+                else:
+                    # Authentik containers may still be starting on a fresh boot — leave the flag
+                    # unset so the next restart retries rather than silently skipping forever.
+                    print(f"Startup migration: Authentik converge deferred (retries next restart): {_akc_err}", flush=True)
+        except _HandsOffSkipped:
+            pass
+        except Exception as _step_e:
+            print(f'Startup migration: step "if not s.get(ak_cookie_recovery_converge_v2)" failed, next steps still run (ops #1343): {_step_e}', flush=True)
 
         # v10.1.28: arm the Setup AP's offline dependencies on boxes that were already
         # configured before this fix. tak-setup-ap.sh installed hostapd/dnsmasq lazily at
@@ -132487,24 +132501,30 @@ def _startup_migrations():
         #   2. _auto_authentik_tasklog_purge — inline purge from Python.
         #      Runs immediately on every console boot, doesn't depend on
         #      the on-disk script. Idempotent + silent if size < 100 MB.
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik tasklog purge script'):
-            try:
-                _ensure_authentik_tasklog_purge_script(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as _atl_s_err:
-                print(f"Startup migration: tasklog script update error (non-fatal): {_atl_s_err}", flush=True)
-        if not _hands_off_skip('authentik', 'the startup step: auto authentik tasklog purge'):
-            try:
-                _auto_authentik_tasklog_purge(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as _atl_e:
-                print(f"Startup migration: tasklog purge error (non-fatal): {_atl_e}", flush=True)
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik tasklog purge script')
+            _ensure_authentik_tasklog_purge_script(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as _atl_s_err:
+            print(f"Startup migration: tasklog script update error (non-fatal): {_atl_s_err}", flush=True)
+        try:
+            _hands_off_gate('authentik', 'the startup step: auto authentik tasklog purge')
+            _auto_authentik_tasklog_purge(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as _atl_e:
+            print(f"Startup migration: tasklog purge error (non-fatal): {_atl_e}", flush=True)
         # v0.9.57 (B2) / v10.1.1 (F1–F3): self-heal a ballooned Channels-over-Postgres
         # backlog (django_channels_postgres_message). Size-gated (O(1)), TRUNCATE
         # fast-paths reclaim disk, every exit logs. Silent no-op when healthy.
-        if not _hands_off_skip('authentik', 'the startup step: auto authentik channel purge'):
-            try:
-                _auto_authentik_channel_purge(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as _ach_e:
-                print(f"Startup migration: channel purge error (non-fatal): {_ach_e}", flush=True)
+        try:
+            _hands_off_gate('authentik', 'the startup step: auto authentik channel purge')
+            _auto_authentik_channel_purge(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as _ach_e:
+            print(f"Startup migration: channel purge error (non-fatal): {_ach_e}", flush=True)
 
         # v10.1.1 (F6): remove the NE-TAK temporary channels-reaper cron. The
         # 2026-07-08 field remediation installed /etc/cron.d/authentik-channels-reaper
@@ -132551,57 +132571,65 @@ def _startup_migrations():
         # accounting so audits / dashboards stop showing a spurious failure.
         # Idempotent: only acts if state IS currently failed AND the on-disk
         # script contains the `v0.9.26 multi-tier` marker.
-        if not _hands_off_skip('authentik', 'the startup step: heal takauthentik tasklog purge stale failed state'):
-            try:
-                _heal_takauthentik_tasklog_purge_stale_failed_state(
-                    lambda m: print(f"Startup migration: {m}", flush=True)
-                )
-            except Exception as _atl_h_err:
-                print(f"Startup migration: tasklog stale-failed heal error (non-fatal): {_atl_h_err}", flush=True)
+        try:
+            _hands_off_gate('authentik', 'the startup step: heal takauthentik tasklog purge stale failed state')
+            _heal_takauthentik_tasklog_purge_stale_failed_state(
+                lambda m: print(f"Startup migration: {m}", flush=True)
+            )
+        except _HandsOffSkipped:
+            pass
+        except Exception as _atl_h_err:
+            print(f"Startup migration: tasklog stale-failed heal error (non-fatal): {_atl_h_err}", flush=True)
 
         # v0.8.7: Apply Authentik official tunings (env var name fix + cache + log level).
         # The function is idempotent: returns False if no changes needed (every startup
         # after the first), so the recreate only fires once per box. Migrates the v0.8.2
         # AUTHENTIK_WEB_WORKERS=4 (single underscore — silently ignored by Authentik 2026.x)
         # to AUTHENTIK_WEB__WORKERS=4 (correct double-underscore name).
-        if not _hands_off_skip('authentik', 'the startup step: authentik apply official tunings'):
-            try:
-                if os.path.exists(os.path.expanduser('~/authentik/.env')):
-                    changed = _authentik_apply_official_tunings(lambda m: print(f"Startup migration: {m}", flush=True))
-                    if changed:
-                        print("Startup migration: authentik .env updated — recreating server+worker to apply", flush=True)
-                        _recreate_authentik_server_worker(
-                            lambda m: print(f"Startup migration: {m}", flush=True),
-                            reason='official-tunings-migration'
-                        )
-                        time.sleep(15)
-                        _authentik_verify_runtime_config(lambda m: print(f"Startup migration: {m}", flush=True))
-                    else:
-                        # Run verifier even when no changes — closes the audit loop on every startup.
-                        _authentik_verify_runtime_config(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_tune_err:
-                print(f"Startup migration: authentik tunings error (non-fatal): {ak_tune_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: authentik apply official tunings')
+            if os.path.exists(os.path.expanduser('~/authentik/.env')):
+                changed = _authentik_apply_official_tunings(lambda m: print(f"Startup migration: {m}", flush=True))
+                if changed:
+                    print("Startup migration: authentik .env updated — recreating server+worker to apply", flush=True)
+                    _recreate_authentik_server_worker(
+                        lambda m: print(f"Startup migration: {m}", flush=True),
+                        reason='official-tunings-migration'
+                    )
+                    time.sleep(15)
+                    _authentik_verify_runtime_config(lambda m: print(f"Startup migration: {m}", flush=True))
+                else:
+                    # Run verifier even when no changes — closes the audit loop on every startup.
+                    _authentik_verify_runtime_config(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_tune_err:
+            print(f"Startup migration: authentik tunings error (non-fatal): {ak_tune_err}")
 
         # v0.9.55: login/MFA copy — replace the stock "Welcome to authentik!" /
         # "TOTP Device" / "WebAuthn device" wording with plain-English text. Seeded once
         # (#151: re-applying it every boot reverted operator edits daily); gated on
         # Authentik being present + reachable.
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik login copy'):
-            try:
-                if os.path.exists(os.path.expanduser('~/authentik/.env')):
-                    _ensure_authentik_login_copy(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_copy_err:
-                print(f"Startup migration: authentik login copy error (non-fatal): {ak_copy_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik login copy')
+            if os.path.exists(os.path.expanduser('~/authentik/.env')):
+                _ensure_authentik_login_copy(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_copy_err:
+            print(f"Startup migration: authentik login copy error (non-fatal): {ak_copy_err}")
 
         # v0.9.56 W8: Pin Authentik event retention to the fleet constant (stock 365-day default
         # grows authentik_events_event unbounded → periodic sweep spikes authentik-postgresql CPU).
         # Idempotent no-op once pinned; gated on Authentik present; never restarts Postgres.
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik event retention'):
-            try:
-                if os.path.exists(os.path.expanduser('~/authentik/.env')):
-                    _ensure_authentik_event_retention(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_evt_err:
-                print(f"Startup migration: authentik event retention error (non-fatal): {ak_evt_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik event retention')
+            if os.path.exists(os.path.expanduser('~/authentik/.env')):
+                _ensure_authentik_event_retention(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_evt_err:
+            print(f"Startup migration: authentik event retention error (non-fatal): {ak_evt_err}")
 
         # v0.8.8: Bump idle_in_transaction_session_timeout 30s → 300s. MUST run before
         # the recursion fix below, because the recursion fix restarts authentik-server,
@@ -132609,16 +132637,18 @@ def _startup_migrations():
         # migrations would get killed mid-flight and crash-loop the box. Idempotent:
         # no-op on already-300s boxes, and on first-fire it force-recreates Postgres
         # which kills any stale advisory locks left by previous crash loops.
-        if not _hands_off_skip('authentik', 'the startup step: authentik fix pg idle timeout'):
-            try:
-                _pg_changed = _authentik_fix_pg_idle_timeout(lambda m: print(f"Startup migration: {m}", flush=True))
-                if _pg_changed:
-                    # The verifier above ran with the pre-migration 30s/600s value and recorded
-                    # last_outcome=fail. Re-run it now that Postgres has the new 300s so the
-                    # operator audit reflects current truth instead of stale "fail".
-                    _authentik_verify_runtime_config(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_pg_err:
-                print(f"Startup migration: pg idle timeout fix error (non-fatal): {ak_pg_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: authentik fix pg idle timeout')
+            _pg_changed = _authentik_fix_pg_idle_timeout(lambda m: print(f"Startup migration: {m}", flush=True))
+            if _pg_changed:
+                # The verifier above ran with the pre-migration 30s/600s value and recorded
+                # last_outcome=fail. Re-run it now that Postgres has the new 300s so the
+                # operator audit reflects current truth instead of stale "fail".
+                _authentik_verify_runtime_config(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_pg_err:
+            print(f"Startup migration: pg idle timeout fix error (non-fatal): {ak_pg_err}")
 
         # v0.8.5 / v0.9.20 wiring-gap fix: gunicorn timeout + PG persistent connections
         # also run as startup migrations, not just post-update. Discovered during v0.9.20
@@ -132630,16 +132660,20 @@ def _startup_migrations():
         # boot, idempotently, regardless of version changes. Both helpers are no-ops when
         # their env vars are already set or ~/authentik isn't installed — they're safe to
         # call unconditionally on every restart.
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik gunicorn timeout'):
-            try:
-                _ensure_authentik_gunicorn_timeout(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_gt_err:
-                print(f"Startup migration: gunicorn timeout fix error (non-fatal): {ak_gt_err}")
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik pg persistent connections'):
-            try:
-                _ensure_authentik_pg_persistent_connections(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_pc_err:
-                print(f"Startup migration: pg persistent connections fix error (non-fatal): {ak_pc_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik gunicorn timeout')
+            _ensure_authentik_gunicorn_timeout(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_gt_err:
+            print(f"Startup migration: gunicorn timeout fix error (non-fatal): {ak_gt_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik pg persistent connections')
+            _ensure_authentik_pg_persistent_connections(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_pc_err:
+            print(f"Startup migration: pg persistent connections fix error (non-fatal): {ak_pc_err}")
         # v0.9.21: Downgrade CONN_MAX_AGE 60→10 on boxes deployed under v0.9.20.
         # Root cause: enterprise license cache miss (~1 DB hit/req) + CONN_MAX_AGE=60
         # → ~30 idle connections steady-state → exhausts max_connections=500 in ~20 min.
@@ -132650,11 +132684,13 @@ def _startup_migrations():
         # CONN_MAX_AGE entirely. The real fix is below
         # (_patch_authentik_web_max_requests_to_1000). See
         # docs/UPSTREAM-AUTHENTIK-PG-LEAK-20714.md.
-        if not _hands_off_skip('authentik', 'the startup step: patch authentik conn max age 60 to 10'):
-            try:
-                _patch_authentik_conn_max_age_60_to_10(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_cma_err:
-                print(f"Startup migration: conn_max_age 60→10 patch error (non-fatal): {ak_cma_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: patch authentik conn max age 60 to 10')
+            _patch_authentik_conn_max_age_60_to_10(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_cma_err:
+            print(f"Startup migration: conn_max_age 60→10 patch error (non-fatal): {ak_cma_err}")
         # v0.9.23: Re-enable gunicorn worker recycling (MAX_REQUESTS 0→1000) on
         # boxes deployed under v0.8.7+ that explicitly disabled it. The disable
         # was correct at the time (pre-leak era), but upstream Authentik 2026.2.x
@@ -132663,11 +132699,13 @@ def _startup_migrations():
         # the channels_pool_watchdog should rarely or never fire — see Tom
         # Andersen's 91-min × 1056-sample anchortak forensic analysis at
         # docs/UPSTREAM-AUTHENTIK-PG-LEAK-20714.md.
-        if not _hands_off_skip('authentik', 'the startup step: patch authentik web max requests to 1000'):
-            try:
-                _patch_authentik_web_max_requests_to_1000(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_mr_err:
-                print(f"Startup migration: max_requests 0→1000 patch error (non-fatal): {ak_mr_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: patch authentik web max requests to 1000')
+            _patch_authentik_web_max_requests_to_1000(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_mr_err:
+            print(f"Startup migration: max_requests 0→1000 patch error (non-fatal): {ak_mr_err}")
 
         # v0.9.23 Phase 6: Install PgBouncer between Authentik and Postgres.
         # Architectural fix for the upstream Authentik 2026.2.x cache-pool
@@ -132681,44 +132719,52 @@ def _startup_migrations():
         # never fail → no zombies. Idempotent — re-running on a box that
         # already has pgbouncer in compose AND .env is a fast no-op.
         # Reference: docs.goauthentik.io/install-config/configuration/#using-a-postgresql-connection-pooler
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik pgbouncer'):
-            try:
-                _pgb_changed = _ensure_authentik_pgbouncer(lambda m: print(f"Startup migration: {m}", flush=True))
-                if _pgb_changed is True:
-                    # The pgbouncer install function already recreated server+worker
-                    # so .env changes are live. Re-run runtime verify to record
-                    # current state with PgBouncer in the loop.
-                    _authentik_verify_runtime_config(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_pgb_err:
-                print(f"Startup migration: pgbouncer install error (non-fatal): {ak_pgb_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik pgbouncer')
+            _pgb_changed = _ensure_authentik_pgbouncer(lambda m: print(f"Startup migration: {m}", flush=True))
+            if _pgb_changed is True:
+                # The pgbouncer install function already recreated server+worker
+                # so .env changes are live. Re-run runtime verify to record
+                # current state with PgBouncer in the loop.
+                _authentik_verify_runtime_config(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_pgb_err:
+            print(f"Startup migration: pgbouncer install error (non-fatal): {ak_pgb_err}")
 
         # v10.2.1: the worker's task broker needs LISTEN/NOTIFY and session advisory
         # locks, which PgBouncer's transaction pooling cannot carry — every Authentik
         # task (password-reset email included) waited up to 30s for pickup. Existing
         # boxes have the worker on pgbouncer; move it (worker only) to Postgres.
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik worker direct pg'):
-            try:
-                _ensure_authentik_worker_direct_pg(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_wd_err:
-                print(f"Startup migration: worker direct-pg error (non-fatal): {ak_wd_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik worker direct pg')
+            _ensure_authentik_worker_direct_pg(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_wd_err:
+            print(f"Startup migration: worker direct-pg error (non-fatal): {ak_wd_err}")
 
         # ops #177: the server's channel layer LISTEN has the same problem, so no outpost
         # got a config push (LDAP waited for its 5-min refresh). Authentik 2026.8's
         # postgresql.direct.* moves that LISTEN off PgBouncer; recreates the server only.
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik server direct listen'):
-            try:
-                _ensure_authentik_server_direct_listen(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_sdl_err:
-                print(f"Startup migration: server direct-listen error (non-fatal): {ak_sdl_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik server direct listen')
+            _ensure_authentik_server_direct_listen(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_sdl_err:
+            print(f"Startup migration: server direct-listen error (non-fatal): {ak_sdl_err}")
 
         # v10.2.21: the install step above only writes the PgBouncer image when it first
         # adds the service, so existing boxes never left v1.25.1-p0. Converge them onto
         # _AUTHENTIK_PGBOUNCER_IMAGE (PgBouncer security fixes); recreates pgbouncer only.
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik pgbouncer image'):
-            try:
-                _ensure_authentik_pgbouncer_image(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_pgb_img_err:
-                print(f"Startup migration: pgbouncer image error (non-fatal): {ak_pgb_img_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik pgbouncer image')
+            _ensure_authentik_pgbouncer_image(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_pgb_img_err:
+            print(f"Startup migration: pgbouncer image error (non-fatal): {ak_pgb_img_err}")
 
         # v0.9.26-alpha hotfix #4 (2026-05-17, Tom Endress's anchortak incident
         # report): set `vm.overcommit_memory = 1` on the host kernel so Redis
@@ -132752,11 +132798,13 @@ def _startup_migrations():
         # same: more pool headroom. We ship 75/15 (90-ceiling) which
         # exceeds Tom's 80/5 recommendation; operator overrides above
         # this (e.g. tak-10's 150/30) are preserved.
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik pgbouncer pool size'):
-            try:
-                _ensure_authentik_pgbouncer_pool_size(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_pgb_pool_err:
-                print(f"Startup migration: pgbouncer pool-size bump error (non-fatal): {ak_pgb_pool_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik pgbouncer pool size')
+            _ensure_authentik_pgbouncer_pool_size(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_pgb_pool_err:
+            print(f"Startup migration: pgbouncer pool-size bump error (non-fatal): {ak_pgb_pool_err}")
 
         # v0.9.29: short-circuit the v0.9.23 MAX_REQUESTS tune-UP cascade for
         # boxes that were stuck at the autotune floor (100) before PgBouncer
@@ -132767,13 +132815,15 @@ def _startup_migrations():
         # no-op on boxes already at baseline. Only fires when PgBouncer is
         # installed AND no fires in last 6h AND no autotune in last 30min.
         # See `_patch_authentik_max_requests_snap_to_baseline_if_pgbouncer`.
-        if not _hands_off_skip('authentik', 'the startup step: patch authentik max requests snap to baseline if pgbouncer'):
-            try:
-                _patch_authentik_max_requests_snap_to_baseline_if_pgbouncer(
-                    lambda m: print(f"Startup migration: {m}", flush=True)
-                )
-            except Exception as ak_snap_err:
-                print(f"Startup migration: max-requests snap-to-baseline error (non-fatal): {ak_snap_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: patch authentik max requests snap to baseline if pgbouncer')
+            _patch_authentik_max_requests_snap_to_baseline_if_pgbouncer(
+                lambda m: print(f"Startup migration: {m}", flush=True)
+            )
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_snap_err:
+            print(f"Startup migration: max-requests snap-to-baseline error (non-fatal): {ak_snap_err}")
 
         # v0.9.29: auto-correct settings.server_ip on cloud VMs where start.sh
         # had previously written the private interface IP (hostname -I) at
@@ -132864,13 +132914,15 @@ def _startup_migrations():
         # until something regenerates it — do it here. Idempotent: fires only while
         # the stale pattern exists in the generated section. See
         # `_selfheal_cloudtak_stream_route`. Field: TN box 2026-07-10, CloudTAK#1570.
-        if not _hands_off_skip('cloudtak', 'the startup step: selfheal cloudtak stream route'):
-            try:
-                _selfheal_cloudtak_stream_route(
-                    lambda m: print(f"Startup migration: {m}", flush=True)
-                )
-            except Exception as ct_stream_err:
-                print(f"Startup migration: CloudTAK /stream route self-heal error (non-fatal): {ct_stream_err}")
+        try:
+            _hands_off_gate('cloudtak', 'the startup step: selfheal cloudtak stream route')
+            _selfheal_cloudtak_stream_route(
+                lambda m: print(f"Startup migration: {m}", flush=True)
+            )
+        except _HandsOffSkipped:
+            pass
+        except Exception as ct_stream_err:
+            print(f"Startup migration: CloudTAK /stream route self-heal error (non-fatal): {ct_stream_err}")
 
         # v0.9.44 — silently clear a `takserver` dpkg half-configured state left by the
         # non-idempotent 5.7 .deb postinstall. TAK Server keeps running fine, but the
@@ -132942,44 +132994,52 @@ def _startup_migrations():
         # 'Missing AUTHENTIK_TOKEN in settings.json'). Re-pushes a valid token now that the
         # .env is readable. Idempotent: skips when the token is already present.
         # v10.2.18 (ops #71): also heals TAK Portal template placeholders left by GH #158.
-        if not _hands_off_skip('takportal', 'the startup step: heal takportal authentik token'):
-            try:
-                _heal_takportal_authentik_token(
-                    lambda m: print(f"Startup migration: {m}", flush=True)
-                )
-            except Exception as tp_tok_err:
-                print(f"Startup migration: takportal token heal error (non-fatal): {tp_tok_err}")
+        try:
+            _hands_off_gate('takportal', 'the startup step: heal takportal authentik token')
+            _heal_takportal_authentik_token(
+                lambda m: print(f"Startup migration: {m}", flush=True)
+            )
+        except _HandsOffSkipped:
+            pass
+        except Exception as tp_tok_err:
+            print(f"Startup migration: takportal token heal error (non-fatal): {tp_tok_err}")
 
         # ops #298 — boxes that already run TAK Portal get the Caddy validate helper on the
         # next console start, not only on a Portal update or a Repair click. Idempotent.
-        if not _hands_off_skip('takportal', 'the startup step: takportal install caddy validate shim'):
-            try:
-                if os.path.isdir(os.path.expanduser('~/TAK-Portal')):
-                    _takportal_install_caddy_validate_shim(
-                        lambda m: print(f"Startup migration: {m}", flush=True)
-                    )
-            except Exception as tp_shim_err:
-                print(f"Startup migration: takportal caddy validate helper error (non-fatal): {tp_shim_err}")
+        try:
+            _hands_off_gate('takportal', 'the startup step: takportal install caddy validate shim')
+            if os.path.isdir(os.path.expanduser('~/TAK-Portal')):
+                _takportal_install_caddy_validate_shim(
+                    lambda m: print(f"Startup migration: {m}", flush=True)
+                )
+        except _HandsOffSkipped:
+            pass
+        except Exception as tp_shim_err:
+            print(f"Startup migration: takportal caddy validate helper error (non-fatal): {tp_shim_err}")
 
         # ops #879 — same for the console user's ~/.bash_logout: boxes that already run TAK Portal
         # get `set +e` on the next console start, so Marketplace "Deploy To Caddy" stops saying
         # failed after it worked. Idempotent; touches only an existing file.
-        if not _hands_off_skip('takportal', 'the startup step: takportal harden logout file'):
-            try:
-                if os.path.isdir(os.path.expanduser('~/TAK-Portal')):
-                    _takportal_harden_logout_file(
-                        lambda m: print(f"Startup migration: {m}", flush=True)
-                    )
-            except Exception as tp_logout_err:
-                print(f"Startup migration: takportal logout file error (non-fatal): {tp_logout_err}")
+        try:
+            _hands_off_gate('takportal', 'the startup step: takportal harden logout file')
+            if os.path.isdir(os.path.expanduser('~/TAK-Portal')):
+                _takportal_harden_logout_file(
+                    lambda m: print(f"Startup migration: {m}", flush=True)
+                )
+        except _HandsOffSkipped:
+            pass
+        except Exception as tp_logout_err:
+            print(f"Startup migration: takportal logout file error (non-fatal): {tp_logout_err}")
 
         # ops #644 — restrict TAK Portal's SSH key line (written with no options before this
         # release) and keep its from= in step with the portal's Docker networks. Never adds trust.
-        if not _hands_off_skip('takportal', 'the startup step: heal takportal ssh key'):
-            try:
-                _heal_takportal_ssh_key(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as _step_e:
-                print(f'Startup migration: step "_heal_takportal_ssh_key(lambda m print(fStartup mi" failed, next steps still run (ops #1343): {_step_e}', flush=True)
+        try:
+            _hands_off_gate('takportal', 'the startup step: heal takportal ssh key')
+            _heal_takportal_ssh_key(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as _step_e:
+            print(f'Startup migration: step "_heal_takportal_ssh_key(lambda m print(fStartup mi" failed, next steps still run (ops #1343): {_step_e}', flush=True)
 
         # ops #1571 — the portal's SSH path through a host firewall that narrows port 22 to admin
         # addresses: allow the portal's Docker networks only. Idempotent, every boot.
@@ -133100,23 +133160,27 @@ def _startup_migrations():
         # test8's 290-ghost pattern → pool full → server-1 health check
         # fails → "v0.9.27 broke my Authentik." With it, the very first
         # Update Now self-heals.
-        if not _hands_off_skip('authentik', 'the startup step: authentik reap ghost channels conns'):
-            try:
-                _authentik_reap_ghost_channels_conns(
-                    lambda m: print(f"Startup migration: {m}", flush=True)
-                )
-            except Exception as ak_ghost_err:
-                print(f"Startup migration: ghost-channels-reaper error (non-fatal): {ak_ghost_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: authentik reap ghost channels conns')
+            _authentik_reap_ghost_channels_conns(
+                lambda m: print(f"Startup migration: {m}", flush=True)
+            )
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_ghost_err:
+            print(f"Startup migration: ghost-channels-reaper error (non-fatal): {ak_ghost_err}")
 
         # v0.8.8: Fix LDAP flow stage-binding recursion (evaluate_on_plan=true + re_evaluate_policies=true).
         # Idempotent — only fires the SQL UPDATE + server restart on boxes where the bug
         # is still present (i.e. boxes deployed before v0.8.8). On already-fixed boxes
         # this is a single COUNT query and a settings.json audit write.
-        if not _hands_off_skip('authentik', 'the startup step: authentik fix ldap flow recursion'):
-            try:
-                _authentik_fix_ldap_flow_recursion(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_recursion_err:
-                print(f"Startup migration: ldap flow recursion fix error (non-fatal): {ak_recursion_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: authentik fix ldap flow recursion')
+            _authentik_fix_ldap_flow_recursion(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_recursion_err:
+            print(f"Startup migration: ldap flow recursion fix error (non-fatal): {ak_recursion_err}")
 
         # v0.8.9: Fix Authentik recording Docker bridge IP (172.18.0.1) instead of real
         # client IP. Every infra-TAK install since the Caddy→Authentik wiring went in has
@@ -133124,20 +133188,22 @@ def _startup_migrations():
         # AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS=172.16.0.0/12,127.0.0.1/32,::1/128 in
         # ~/authentik/.env and recreates server+worker (LDAP outpost untouched).
         # Runs AFTER the recursion fix so only one server restart is needed on old boxes.
-        if not _hands_off_skip('authentik', 'the startup step: authentik fix trusted proxy cidrs'):
-            try:
-                if os.path.exists(os.path.expanduser('~/authentik/.env')):
-                    _proxy_changed = _authentik_fix_trusted_proxy_cidrs(lambda m: print(f"Startup migration: {m}", flush=True))
-                    if _proxy_changed:
-                        print("Startup migration: trusted proxy CIDRs applied — recreating server+worker", flush=True)
-                        _recreate_authentik_server_worker(
-                            lambda m: print(f"Startup migration: {m}", flush=True),
-                            reason='trusted-proxy-cidrs-migration'
-                        )
-                        time.sleep(15)
-                        _authentik_verify_runtime_config(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_proxy_err:
-                print(f"Startup migration: trusted proxy CIDRs fix error (non-fatal): {ak_proxy_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: authentik fix trusted proxy cidrs')
+            if os.path.exists(os.path.expanduser('~/authentik/.env')):
+                _proxy_changed = _authentik_fix_trusted_proxy_cidrs(lambda m: print(f"Startup migration: {m}", flush=True))
+                if _proxy_changed:
+                    print("Startup migration: trusted proxy CIDRs applied — recreating server+worker", flush=True)
+                    _recreate_authentik_server_worker(
+                        lambda m: print(f"Startup migration: {m}", flush=True),
+                        reason='trusted-proxy-cidrs-migration'
+                    )
+                    time.sleep(15)
+                    _authentik_verify_runtime_config(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_proxy_err:
+            print(f"Startup migration: trusted proxy CIDRs fix error (non-fatal): {ak_proxy_err}")
 
         # v0.9.21 wiring-gap defense: docker.sock orphan cleanup.
         # _auto_remove_stale_docker_service_connections was added in v0.9.16 but only wired
@@ -133154,42 +133220,50 @@ def _startup_migrations():
         # ops #1103: the Authentik worker has no Docker socket mount. Fresh deploys and the
         # compose patcher strip it; this converges a box that already has it (an old deploy,
         # a hand edit, a stock compose that came back).
-        if not _hands_off_skip('authentik', 'the startup step: authentik docker socket converge'):
-            try:
-                if os.path.exists(os.path.expanduser('~/authentik/docker-compose.yml')):
-                    _authentik_docker_socket_converge(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_sock_err:
-                print(f"Startup migration: docker socket strip error (non-fatal): {ak_sock_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: authentik docker socket converge')
+            if os.path.exists(os.path.expanduser('~/authentik/docker-compose.yml')):
+                _authentik_docker_socket_converge(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_sock_err:
+            print(f"Startup migration: docker socket strip error (non-fatal): {ak_sock_err}")
 
         # v0.9.21: Re-assert embedded outpost authentik_host to current public URL.
         # Catches FQDN changes after first install and boxes where the one-time
         # bootstrap never ran the assertion (e.g. pure proxy installs, manual edits).
-        if not _hands_off_skip('authentik', 'the startup step: ensure embedded outpost authentik host'):
-            try:
-                _ensure_embedded_outpost_authentik_host(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as ak_eo_err:
-                print(f"Startup migration: embedded outpost host check error (non-fatal): {ak_eo_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure embedded outpost authentik host')
+            _ensure_embedded_outpost_authentik_host(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_eo_err:
+            print(f"Startup migration: embedded outpost host check error (non-fatal): {ak_eo_err}")
 
         # v0.9.21: Ensure proxy provider external_hosts are canonical (e.g. nodered.<fqdn>,
         # not taktical.<fqdn>). Closes tak-10 brand-prefix drift and generalizes to all boxes.
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik proxy external hosts canonical'):
-            try:
-                _ensure_authentik_proxy_external_hosts_canonical(
-                    lambda m: print(f"Startup migration: {m}", flush=True),
-                    max_attempts=12,
-                    retry_delay_s=5
-                )
-            except Exception as ak_ph_err:
-                print(f"Startup migration: proxy external_hosts canonical check error (non-fatal): {ak_ph_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik proxy external hosts canonical')
+            _ensure_authentik_proxy_external_hosts_canonical(
+                lambda m: print(f"Startup migration: {m}", flush=True),
+                max_attempts=12,
+                retry_delay_s=5
+            )
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_ph_err:
+            print(f"Startup migration: proxy external_hosts canonical check error (non-fatal): {ak_ph_err}")
 
         # ops #1159: the sign-in length infra-TAK always asked for (24 hours) never
         # reached Authentik, so existing providers sit on its one-hour default.
-        if not _hands_off_skip('authentik', 'the startup step: ensure authentik proxy session length'):
-            try:
-                _ensure_authentik_proxy_session_length(
-                    lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as _step_e:
-                print(f'Startup migration: step "_ensure_authentik_proxy_session_length(" failed, next steps still run (ops #1343): {_step_e}', flush=True)
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik proxy session length')
+            _ensure_authentik_proxy_session_length(
+                lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as _step_e:
+            print(f'Startup migration: step "_ensure_authentik_proxy_session_length(" failed, next steps still run (ops #1343): {_step_e}', flush=True)
 
         # v0.9.31: Fleet-uniform self-heal for the FULL Authentik forward_auth chain
         # (proxy provider + application + embedded-outpost membership) for every
@@ -133204,13 +133278,15 @@ def _startup_migrations():
         #   - chain healer creates missing providers + apps + outpost membership
         # On a healthy box both are no-ops; on a half-built box, canonicalizer fixes
         # what it can and chain healer fills in everything else.
-        if not _hands_off_skip('authentik', 'the startup step: heal authentik proxy chain all services'):
-            try:
-                _heal_authentik_proxy_chain_all_services(
-                    plog=lambda m: print(f"Startup migration: {m}", flush=True)
-                )
-            except Exception as ak_chain_err:
-                print(f"Startup migration: proxy chain heal error (non-fatal): {ak_chain_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: heal authentik proxy chain all services')
+            _heal_authentik_proxy_chain_all_services(
+                plog=lambda m: print(f"Startup migration: {m}", flush=True)
+            )
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_chain_err:
+            print(f"Startup migration: proxy chain heal error (non-fatal): {ak_chain_err}")
 
         # v0.9.21: Start PG connection watchdog — auto-restart authentik-server-1 when
         # total idle connections exceed threshold (default 150).
@@ -133229,19 +133305,23 @@ def _startup_migrations():
         # so USERS_HIDDEN_PREFIXES / USERS_ACTIONS_HIDDEN_PREFIXES drift between Update
         # Now clicks gets bounded recovery on the next console restart. Idempotent —
         # no-op on already-hardened boxes. See PLAN-v0.9.23-alpha.md (Item 3).
-        if not _hands_off_skip('takportal', 'the startup step: takportal admin guardrail'):
-            try:
-                _takportal_admin_guardrail(plog_fn=lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as _tge:
-                print(f"Startup migration: takportal admin guardrail error (non-fatal): {_tge}", flush=True)
+        try:
+            _hands_off_gate('takportal', 'the startup step: takportal admin guardrail')
+            _takportal_admin_guardrail(plog_fn=lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as _tge:
+            print(f"Startup migration: takportal admin guardrail error (non-fatal): {_tge}", flush=True)
 
         # v10.1.x (PLAN-v10.1.4 item 3): assert the portal map bridge's TAK channel
         # membership at boot so /map isn't empty for one watchdog cycle after a restart.
-        if not _hands_off_skip('takportal', 'the startup step: takportal sync map channels'):
-            try:
-                _takportal_sync_map_channels(plog=lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as _mce:
-                print(f"Startup migration: takportal map-channel sync error (non-fatal): {_mce}", flush=True)
+        try:
+            _hands_off_gate('takportal', 'the startup step: takportal sync map channels')
+            _takportal_sync_map_channels(plog=lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as _mce:
+            print(f"Startup migration: takportal map-channel sync error (non-fatal): {_mce}", flush=True)
 
         # v10.1.5 (PLAN W1): converge the x509 group cache's active flags at boot —
         # UAF membership alone is defeated where x509useGroupCache pins sessions to
@@ -133263,13 +133343,15 @@ def _startup_migrations():
         # UI at :8446. Heals via _ensure_authentik_webadmin (skip_bind_verify=True for
         # speed; the LDAP outpost already gets reloaded by Item 1 on the same tick).
         # See PLAN-v0.9.23-alpha.md (Item 2).
-        if not _hands_off_skip('authentik', 'the startup step: authentik webadmin role check and heal'):
-            try:
-                _authentik_webadmin_role_check_and_heal(
-                    plog_fn=lambda m: print(f"Startup migration: {m}", flush=True)
-                )
-            except Exception as _wae:
-                print(f"Startup migration: webadmin role check error (non-fatal): {_wae}", flush=True)
+        try:
+            _hands_off_gate('authentik', 'the startup step: authentik webadmin role check and heal')
+            _authentik_webadmin_role_check_and_heal(
+                plog_fn=lambda m: print(f"Startup migration: {m}", flush=True)
+            )
+        except _HandsOffSkipped:
+            pass
+        except Exception as _wae:
+            print(f"Startup migration: webadmin role check error (non-fatal): {_wae}", flush=True)
 
         # v0.9.23: Continuous LDAP SA bind + webadmin role watchdog.
         # Boot-time _startup_resync_ldap_service_account() and the two checks above
@@ -133287,12 +133369,14 @@ def _startup_migrations():
             print(f"Startup: LDAP SA bind watchdog start failed (non-fatal): {_lwe}", flush=True)
 
         # v10.1.x (PLAN-v10.1.4 item 4): TAK Portal map-channel self-heal (10-min tick).
-        if not _hands_off_skip('takportal', 'the startup step: start takportal mapsync watchdog'):
-            try:
-                _start_takportal_mapsync_watchdog()
-                print("Startup: TAK Portal map-channel watchdog started (channel check 1 min, full sync 10 min)", flush=True)
-            except Exception as _mwe:
-                print(f"Startup: TAK Portal map-channel watchdog start failed (non-fatal): {_mwe}", flush=True)
+        try:
+            _hands_off_gate('takportal', 'the startup step: start takportal mapsync watchdog')
+            _start_takportal_mapsync_watchdog()
+            print("Startup: TAK Portal map-channel watchdog started (channel check 1 min, full sync 10 min)", flush=True)
+        except _HandsOffSkipped:
+            pass
+        except Exception as _mwe:
+            print(f"Startup: TAK Portal map-channel watchdog start failed (non-fatal): {_mwe}", flush=True)
 
         # v0.9.23 Phase 1 (FORENSIC): seed the Authentik audit-log scraper. On
         # first-ever run per box this sets the high-water mark silently (no log
@@ -133325,12 +133409,14 @@ def _startup_migrations():
 
         # v0.9.2: Create Authentik ReputationPolicy and bind to ldap-authentication-flow.
         # Idempotent — only runs the API calls on first startup per box.
-        if not _hands_off_skip('authentik', 'the startup step: authentik setup reputation policy'):
-            try:
-                if os.path.exists(os.path.expanduser('~/authentik/.env')):
-                    _authentik_setup_reputation_policy(lambda m: print(f"Startup migration: {m}", flush=True))
-            except Exception as _ak_rep_err:
-                print(f"Startup migration: authentik reputation policy error (non-fatal): {_ak_rep_err}")
+        try:
+            _hands_off_gate('authentik', 'the startup step: authentik setup reputation policy')
+            if os.path.exists(os.path.expanduser('~/authentik/.env')):
+                _authentik_setup_reputation_policy(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as _ak_rep_err:
+            print(f"Startup migration: authentik reputation policy error (non-fatal): {_ak_rep_err}")
 
         # v10.0.6: snapshot scheduling moved in-process — this call now just removes the
         # legacy (never-functional) systemd units and clears their failed state. Runs
@@ -133967,151 +134053,176 @@ def _post_update_auto_deploy():
             # v10.2.8 W11d — CloudTAK whose cert came from a CA this TAK no longer has (a
             # container upgrade or CA replacement) cannot log anyone in; re-issue it from the
             # current CA. Own thread: it waits ~2 min to be sure the connection is really dead.
-            if not _hands_off_skip('cloudtak', 'the CloudTAK certificate heal'):
-                threading.Thread(target=_cloudtak_heal_after_ca_change,
-                                 args=(lambda m: print(f"Post-update:{m}", flush=True),),
-                                 daemon=True, name='ct-cert-heal').start()
+            _hands_off_skip('cloudtak', 'the CloudTAK certificate heal') or threading.Thread(target=_cloudtak_heal_after_ca_change,
+                             args=(lambda m: print(f"Post-update:{m}", flush=True),),
+                             daemon=True, name='ct-cert-heal').start()
 
             # ops #1273: hands off — the operator asked infra-TAK not to change Authentik on its own.
-            if not _hands_off_skip('authentik', 'the post-update Authentik fixes and tunings'):
-                # Fix LDAP outpost AUTHENTIK_HOST if it was set to external HTTPS URL AND the outpost is
-                # confirmed broken with `tls: internal error` (the original v0.8.0 use case — Caddy ACME
-                # not yet completed when LDAP outpost tried to dial https://<fqdn>). DO NOT patch on
-                # ambiguous states like "no connect-success line in log yet" — that's just a fresh
-                # restart that hasn't finished its TLS handshake, and clobbering a working FQDN config
-                # IS the v0.8.4 regression we're fixing. Conservative rule: only patch on positive
-                # evidence of TLS failure. Look at a wide log window (--tail=400) so we don't miss the
-                # original error after the outpost has been running for a while.
-                try:
-                    ak_compose = os.path.expanduser('~/authentik/docker-compose.yml')
-                    if os.path.exists(ak_compose):
-                        with open(ak_compose) as _f:
-                            _comp = _f.read()
-                        if 'AUTHENTIK_HOST:' in _comp and 'http://authentik-server-1:9000' not in _comp:
-                            _log_r = subprocess.run(_sudo_wrap(['docker', 'logs', 'authentik-ldap-1', '--tail=400']), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
-                            _log = (_log_r.stdout or '').lower()
-                            _has_tls_error = ('remote error: tls: internal error' in _log
-                                              or 'x509: certificate' in _log
-                                              or 'certificate signed by unknown authority' in _log)
-                            if _has_tls_error:
-                                import re as _re
-                                _fixed = _re.sub(r'(AUTHENTIK_HOST:\s*)\S+', r'\1http://authentik-server-1:9000', _comp)
-                                _fixed = _re.sub(r'\n    extra_hosts:\n(?:      - "[^h][^"]*:host-gateway"\n)+', '\n', _fixed)
-                                if _fixed != _comp:
-                                    with open(ak_compose, 'w') as _f:
-                                        _f.write(_fixed)
-                                    _r_ldap = _ak_compose_subprocess(_sudo_wrap(['docker', 'compose', 'up', '-d', 'ldap']), 'post-update-ldap-internal-host', None,
-                                                                     cwd=os.path.expanduser('~/authentik'), capture_output=True, text=True, timeout=60)
-                                    if _r_ldap.returncode == _AK_COMPOSE_LOCK_BUSY_RC:
-                                        print(f"Post-update: patched LDAP AUTHENTIK_HOST → internal Docker URL; ldap restart {_r_ldap.stdout}", flush=True)
-                                    else:
-                                        print("Post-update: patched LDAP AUTHENTIK_HOST → internal Docker URL, restarted ldap (confirmed TLS error)", flush=True)
-                            else:
-                                print("Post-update: LDAP outpost on FQDN with no TLS errors — leaving routing alone (v0.8.0 migration skipped)", flush=True)
-                except Exception as _e:
-                    print(f"Post-update: LDAP AUTHENTIK_HOST fix skipped: {_e}", flush=True)
+            # Fix LDAP outpost AUTHENTIK_HOST if it was set to external HTTPS URL AND the outpost is
+            # confirmed broken with `tls: internal error` (the original v0.8.0 use case — Caddy ACME
+            # not yet completed when LDAP outpost tried to dial https://<fqdn>). DO NOT patch on
+            # ambiguous states like "no connect-success line in log yet" — that's just a fresh
+            # restart that hasn't finished its TLS handshake, and clobbering a working FQDN config
+            # IS the v0.8.4 regression we're fixing. Conservative rule: only patch on positive
+            # evidence of TLS failure. Look at a wide log window (--tail=400) so we don't miss the
+            # original error after the outpost has been running for a while.
+            try:
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                ak_compose = os.path.expanduser('~/authentik/docker-compose.yml')
+                if os.path.exists(ak_compose):
+                    with open(ak_compose) as _f:
+                        _comp = _f.read()
+                    if 'AUTHENTIK_HOST:' in _comp and 'http://authentik-server-1:9000' not in _comp:
+                        _log_r = subprocess.run(_sudo_wrap(['docker', 'logs', 'authentik-ldap-1', '--tail=400']), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
+                        _log = (_log_r.stdout or '').lower()
+                        _has_tls_error = ('remote error: tls: internal error' in _log
+                                          or 'x509: certificate' in _log
+                                          or 'certificate signed by unknown authority' in _log)
+                        if _has_tls_error:
+                            import re as _re
+                            _fixed = _re.sub(r'(AUTHENTIK_HOST:\s*)\S+', r'\1http://authentik-server-1:9000', _comp)
+                            _fixed = _re.sub(r'\n    extra_hosts:\n(?:      - "[^h][^"]*:host-gateway"\n)+', '\n', _fixed)
+                            if _fixed != _comp:
+                                with open(ak_compose, 'w') as _f:
+                                    _f.write(_fixed)
+                                _r_ldap = _ak_compose_subprocess(_sudo_wrap(['docker', 'compose', 'up', '-d', 'ldap']), 'post-update-ldap-internal-host', None,
+                                                                 cwd=os.path.expanduser('~/authentik'), capture_output=True, text=True, timeout=60)
+                                if _r_ldap.returncode == _AK_COMPOSE_LOCK_BUSY_RC:
+                                    print(f"Post-update: patched LDAP AUTHENTIK_HOST → internal Docker URL; ldap restart {_r_ldap.stdout}", flush=True)
+                                else:
+                                    print("Post-update: patched LDAP AUTHENTIK_HOST → internal Docker URL, restarted ldap (confirmed TLS error)", flush=True)
+                        else:
+                            print("Post-update: LDAP outpost on FQDN with no TLS errors — leaving routing alone (v0.8.0 migration skipped)", flush=True)
+            except _HandsOffSkipped:
+                pass
+            except Exception as _e:
+                print(f"Post-update: LDAP AUTHENTIK_HOST fix skipped: {_e}", flush=True)
 
-                # v0.8.5: PROACTIVE routing migration — if outpost is on internal direct routing
-                # AND TAK Server is installed AND FQDN+Caddy are reachable, migrate to FQDN now.
-                # Doesn't wait for spiral signature. This is the primary defense for the responder-
-                # class bug (latent misroute hidden by cached service-account session, exploded on
-                # fresh webadmin bind). No-ops on FQDN-routed boxes and on light-load boxes.
-                try:
-                    _ensure_authentik_ldap_outpost_on_fqdn(lambda m: print(f"Post-update: {m}"))
-                except Exception as _e:
-                    print(f"Post-update: proactive routing migration skipped: {_e}")
+            # v0.8.5: PROACTIVE routing migration — if outpost is on internal direct routing
+            # AND TAK Server is installed AND FQDN+Caddy are reachable, migrate to FQDN now.
+            # Doesn't wait for spiral signature. This is the primary defense for the responder-
+            # class bug (latent misroute hidden by cached service-account session, exploded on
+            # fresh webadmin bind). No-ops on FQDN-routed boxes and on light-load boxes.
+            try:
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                _ensure_authentik_ldap_outpost_on_fqdn(lambda m: print(f"Post-update: {m}"))
+            except _HandsOffSkipped:
+                pass
+            except Exception as _e:
+                print(f"Post-update: proactive routing migration skipped: {_e}")
 
-                # v0.8.5: Gunicorn worker timeout bump (30s → 120s) — closes the SIGABRT cascade
-                # observed on heavy-LDAP-load boxes (3+ binds/sec) where Authentik 2026.2.2's flow
-                # planner exceeds 30s and gunicorn kills the worker mid-request, dropping in-flight
-                # connections and triggering 502→outpost-retry→stage-recursion. Idempotent no-op
-                # on boxes where the env var is already set or ~/authentik isn't installed.
-                try:
-                    _ensure_authentik_gunicorn_timeout(lambda m: print(f"Post-update: {m}"))
-                except Exception as _e:
-                    print(f"Post-update: gunicorn timeout migration skipped: {_e}")
+            # v0.8.5: Gunicorn worker timeout bump (30s → 120s) — closes the SIGABRT cascade
+            # observed on heavy-LDAP-load boxes (3+ binds/sec) where Authentik 2026.2.2's flow
+            # planner exceeds 30s and gunicorn kills the worker mid-request, dropping in-flight
+            # connections and triggering 502→outpost-retry→stage-recursion. Idempotent no-op
+            # on boxes where the env var is already set or ~/authentik isn't installed.
+            try:
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                _ensure_authentik_gunicorn_timeout(lambda m: print(f"Post-update: {m}"))
+            except _HandsOffSkipped:
+                pass
+            except Exception as _e:
+                print(f"Post-update: gunicorn timeout migration skipped: {_e}")
 
-                # v0.9.20: Django persistent DB connections (CONN_MAX_AGE=60 + CONN_HEALTH_CHECKS=true).
-                # Cuts handshake churn ~95% on heavy-LDAP-load boxes where Authentik default
-                # CONN_MAX_AGE=0 + Authentik 2026.2.x's combination of django_channels_postgres,
-                # django_postgres_cache, dramatiq workers, and outpost flows saturates a 300-slot
-                # PG pool (FATAL: sorry, too many clients already). Refs: goauthentik/authentik#20714,
-                # #20644. Pairs with max_connections=500 bumped in _ensure_authentik_compose_patches.
-                # Idempotent no-op on boxes where both env vars are already set.
-                try:
-                    _ensure_authentik_pg_persistent_connections(lambda m: print(f"Post-update: {m}"))
-                except Exception as _e:
-                    print(f"Post-update: pg persistent connections migration skipped: {_e}")
+            # v0.9.20: Django persistent DB connections (CONN_MAX_AGE=60 + CONN_HEALTH_CHECKS=true).
+            # Cuts handshake churn ~95% on heavy-LDAP-load boxes where Authentik default
+            # CONN_MAX_AGE=0 + Authentik 2026.2.x's combination of django_channels_postgres,
+            # django_postgres_cache, dramatiq workers, and outpost flows saturates a 300-slot
+            # PG pool (FATAL: sorry, too many clients already). Refs: goauthentik/authentik#20714,
+            # #20644. Pairs with max_connections=500 bumped in _ensure_authentik_compose_patches.
+            # Idempotent no-op on boxes where both env vars are already set.
+            try:
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                _ensure_authentik_pg_persistent_connections(lambda m: print(f"Post-update: {m}"))
+            except _HandsOffSkipped:
+                pass
+            except Exception as _e:
+                print(f"Post-update: pg persistent connections migration skipped: {_e}")
 
-                # v0.8.4: Reactive routing repair — for boxes already actively spiraling on the
-                # direct path. Spiral-signature gated (postgres + outpost log dual signal),
-                # validated, with automatic rollback. Runs after the proactive pass so a
-                # successful proactive migration short-circuits this. No-ops on healthy boxes.
-                try:
-                    _ak_dir_v084 = os.path.expanduser('~/authentik')
-                    if os.path.exists(os.path.join(_ak_dir_v084, 'docker-compose.yml')):
-                        _apply_authentik_ldap_routing_repair(_ak_dir_v084, lambda m: print(f"Post-update: {m}"))
-                except Exception as _e:
-                    print(f"Post-update: v0.8.4 LDAP routing repair skipped: {_e}")
+            # v0.8.4: Reactive routing repair — for boxes already actively spiraling on the
+            # direct path. Spiral-signature gated (postgres + outpost log dual signal),
+            # validated, with automatic rollback. Runs after the proactive pass so a
+            # successful proactive migration short-circuits this. No-ops on healthy boxes.
+            try:
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                _ak_dir_v084 = os.path.expanduser('~/authentik')
+                if os.path.exists(os.path.join(_ak_dir_v084, 'docker-compose.yml')):
+                    _apply_authentik_ldap_routing_repair(_ak_dir_v084, lambda m: print(f"Post-update: {m}"))
+            except _HandsOffSkipped:
+                pass
+            except Exception as _e:
+                print(f"Post-update: v0.8.4 LDAP routing repair skipped: {_e}")
 
-                # v0.8.7 SUPERSEDES v0.8.2 worker count migration.
-                # The v0.8.2 migration wrote AUTHENTIK_WEB_WORKERS (single underscore), but
-                # Authentik 2026.x requires AUTHENTIK_WEB__WORKERS (double underscore). The
-                # value was silently ignored on every box for ~5 releases. Apr 30 2026 dump_config
-                # on tak-10 confirmed: 2 actual gunicorn workers despite "=4" in .env.
-                # _authentik_apply_official_tunings handles the rename + applies cache/log tunings.
-                try:
-                    if os.path.exists(os.path.expanduser('~/authentik/.env')):
-                        changed = _authentik_apply_official_tunings(lambda m: print(f"Post-update: {m}", flush=True))
-                        if changed:
-                            _recreate_authentik_server_worker(
-                                lambda m: print(f"Post-update: {m}", flush=True),
-                                reason='official-tunings-migration'
-                            )
-                            time.sleep(15)
-                            _authentik_verify_runtime_config(lambda m: print(f"Post-update: {m}", flush=True))
-                except Exception as _e:
-                    print(f"Post-update: authentik tunings migration skipped: {_e}")
+            # v0.8.7 SUPERSEDES v0.8.2 worker count migration.
+            # The v0.8.2 migration wrote AUTHENTIK_WEB_WORKERS (single underscore), but
+            # Authentik 2026.x requires AUTHENTIK_WEB__WORKERS (double underscore). The
+            # value was silently ignored on every box for ~5 releases. Apr 30 2026 dump_config
+            # on tak-10 confirmed: 2 actual gunicorn workers despite "=4" in .env.
+            # _authentik_apply_official_tunings handles the rename + applies cache/log tunings.
+            try:
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                if os.path.exists(os.path.expanduser('~/authentik/.env')):
+                    changed = _authentik_apply_official_tunings(lambda m: print(f"Post-update: {m}", flush=True))
+                    if changed:
+                        _recreate_authentik_server_worker(
+                            lambda m: print(f"Post-update: {m}", flush=True),
+                            reason='official-tunings-migration'
+                        )
+                        time.sleep(15)
+                        _authentik_verify_runtime_config(lambda m: print(f"Post-update: {m}", flush=True))
+            except _HandsOffSkipped:
+                pass
+            except Exception as _e:
+                print(f"Post-update: authentik tunings migration skipped: {_e}")
 
-                # v0.8.8: Bump idle_in_transaction_session_timeout 30s → 300s. MUST run before
-                # the recursion fix below — see _startup_migrations comment for rationale.
-                # On a stuck crash-looping box this also unsticks the box by force-recreating
-                # Postgres (kills stale advisory locks) and restarting server+worker.
-                try:
-                    if os.path.exists(os.path.expanduser('~/authentik/docker-compose.yml')):
-                        _pg_changed = _authentik_fix_pg_idle_timeout(lambda m: print(f"Post-update: {m}", flush=True))
-                        if _pg_changed:
-                            # Re-run the verifier so the post-migration 300s value lands in the
-                            # operator audit instead of the stale pre-migration value.
-                            _authentik_verify_runtime_config(lambda m: print(f"Post-update: {m}", flush=True))
-                except Exception as _e:
-                    print(f"Post-update: pg idle timeout fix skipped: {_e}")
+            # v0.8.8: Bump idle_in_transaction_session_timeout 30s → 300s. MUST run before
+            # the recursion fix below — see _startup_migrations comment for rationale.
+            # On a stuck crash-looping box this also unsticks the box by force-recreating
+            # Postgres (kills stale advisory locks) and restarting server+worker.
+            try:
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                if os.path.exists(os.path.expanduser('~/authentik/docker-compose.yml')):
+                    _pg_changed = _authentik_fix_pg_idle_timeout(lambda m: print(f"Post-update: {m}", flush=True))
+                    if _pg_changed:
+                        # Re-run the verifier so the post-migration 300s value lands in the
+                        # operator audit instead of the stale pre-migration value.
+                        _authentik_verify_runtime_config(lambda m: print(f"Post-update: {m}", flush=True))
+            except _HandsOffSkipped:
+                pass
+            except Exception as _e:
+                print(f"Post-update: pg idle timeout fix skipped: {_e}")
 
-                # v0.8.8: Fix LDAP flow stage-binding recursion bug. Idempotent — only fixes
-                # bindings that still have evaluate_on_plan=true (boxes deployed before v0.8.8).
-                # If fixes were applied, restarts authentik-server-1 only (LDAP outpost untouched).
-                try:
-                    if os.path.exists(os.path.expanduser('~/authentik/docker-compose.yml')):
-                        _authentik_fix_ldap_flow_recursion(lambda m: print(f"Post-update: {m}", flush=True))
-                except Exception as _e:
-                    print(f"Post-update: ldap flow recursion fix skipped: {_e}")
+            # v0.8.8: Fix LDAP flow stage-binding recursion bug. Idempotent — only fixes
+            # bindings that still have evaluate_on_plan=true (boxes deployed before v0.8.8).
+            # If fixes were applied, restarts authentik-server-1 only (LDAP outpost untouched).
+            try:
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                if os.path.exists(os.path.expanduser('~/authentik/docker-compose.yml')):
+                    _authentik_fix_ldap_flow_recursion(lambda m: print(f"Post-update: {m}", flush=True))
+            except _HandsOffSkipped:
+                pass
+            except Exception as _e:
+                print(f"Post-update: ldap flow recursion fix skipped: {_e}")
 
-                # v0.8.9: Fix Authentik recording Docker bridge IP instead of real client IP.
-                # Runs after the recursion fix so any server+worker recreate is batched. The
-                # recreate here is lightweight (env-var change only; no Postgres touch).
-                try:
-                    if os.path.exists(os.path.expanduser('~/authentik/.env')):
-                        _proxy_changed = _authentik_fix_trusted_proxy_cidrs(lambda m: print(f"Post-update: {m}", flush=True))
-                        if _proxy_changed:
-                            print("Post-update: trusted proxy CIDRs applied — recreating server+worker", flush=True)
-                            _recreate_authentik_server_worker(
-                                lambda m: print(f"Post-update: {m}", flush=True),
-                                reason='trusted-proxy-cidrs-migration'
-                            )
-                            time.sleep(15)
-                            _authentik_verify_runtime_config(lambda m: print(f"Post-update: {m}", flush=True))
-                except Exception as _e:
-                    print(f"Post-update: trusted proxy CIDRs fix skipped: {_e}")
+            # v0.8.9: Fix Authentik recording Docker bridge IP instead of real client IP.
+            # Runs after the recursion fix so any server+worker recreate is batched. The
+            # recreate here is lightweight (env-var change only; no Postgres touch).
+            try:
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                if os.path.exists(os.path.expanduser('~/authentik/.env')):
+                    _proxy_changed = _authentik_fix_trusted_proxy_cidrs(lambda m: print(f"Post-update: {m}", flush=True))
+                    if _proxy_changed:
+                        print("Post-update: trusted proxy CIDRs applied — recreating server+worker", flush=True)
+                        _recreate_authentik_server_worker(
+                            lambda m: print(f"Post-update: {m}", flush=True),
+                            reason='trusted-proxy-cidrs-migration'
+                        )
+                        time.sleep(15)
+                        _authentik_verify_runtime_config(lambda m: print(f"Post-update: {m}", flush=True))
+            except _HandsOffSkipped:
+                pass
+            except Exception as _e:
+                print(f"Post-update: trusted proxy CIDRs fix skipped: {_e}")
 
             # v0.9.0: fail2ban post-install config migrations (only if already installed by operator).
             try:
@@ -134124,13 +134235,15 @@ def _post_update_auto_deploy():
                 print(f"Post-update: fail2ban takserver filter error (non-fatal): {_f2b_tak_err}")
 
             # ops #1273: hands off — the operator asked infra-TAK not to change Authentik on its own.
-            if not _hands_off_skip('authentik', 'the post-update reputation policy'):
-                # v0.9.2: Set up Authentik ReputationPolicy on ldap-authentication-flow.
-                try:
-                    if os.path.exists(os.path.expanduser('~/authentik/.env')):
-                        _authentik_setup_reputation_policy(lambda m: print(f"Post-update: {m}", flush=True))
-                except Exception as _ak_rep_err:
-                    print(f"Post-update: authentik reputation policy error (non-fatal): {_ak_rep_err}")
+            # v0.9.2: Set up Authentik ReputationPolicy on ldap-authentication-flow.
+            try:
+                _hands_off_gate('authentik', 'the post-update reputation policy')
+                if os.path.exists(os.path.expanduser('~/authentik/.env')):
+                    _authentik_setup_reputation_policy(lambda m: print(f"Post-update: {m}", flush=True))
+            except _HandsOffSkipped:
+                pass
+            except Exception as _ak_rep_err:
+                print(f"Post-update: authentik reputation policy error (non-fatal): {_ak_rep_err}")
 
             # GH #756: only a deploy, an uninstall or the TAK Portal step rewrote the boot
             # sequencer, so a box without a running TAK Portal kept `Requires=docker.service`
@@ -134450,316 +134563,320 @@ def _post_update_auto_deploy():
                 recreates only the affected containers.
                 """
                 # ops #1273: hands off: the operator asked infra-TAK not to change this module on its own.
-                if not _hands_off_skip('authentik', 'the Authentik container hardening'):
-                    # Authentik
-                    try:
-                        ak_compose = os.path.expanduser('~/authentik/docker-compose.yml')
-                        if os.path.exists(ak_compose):
-                            with open(ak_compose) as _f:
-                                _ak = _f.read()
-                            _ak_orig = _ak
-                            # v0.9.25 hotfix (2026-05-16, after field test on tak-10): PyYAML
-                            # round-trip canonicalizes the compose file and resolves any
-                            # duplicate mapping keys via last-wins semantics. This is the same
-                            # strategy v0.9.21 already shipped in `_ensure_authentik_compose_patches`
-                            # (parse-and-mutate). The earlier-on-the-same-day substring-based
-                            # `_dedupe_authentik_capdrop` was brittle: tak-10 had a `server:`
-                            # block with TWO duplicate cap_drop blocks written in DIFFERENT
-                            # indentation styles ("- ALL" at 4-space vs 6-space dash indent),
-                            # both valid YAML but only one matched the literal substring. The
-                            # substring pass mis-stripped, the validator correctly rejected
-                            # the malformed result, the file stayed broken, and Sync webadmin
-                            # kept failing. PyYAML's safe_load treats both indent dialects as
-                            # equivalent and drops duplicate keys on load. The substring dedupe
-                            # below is now a defensive second pass for hosts without PyYAML.
-                            _yaml_normalized = False
-                            try:
-                                import yaml as _yaml_norm
-                                _ak_loaded = _yaml_norm.safe_load(_ak)
-                                if _ak_loaded is not None:
-                                    _ak_renormalized = _yaml_norm.safe_dump(
-                                        _ak_loaded, default_flow_style=False, sort_keys=False
-                                    )
-                                    if _ak_renormalized != _ak:
-                                        _ak = _ak_renormalized
-                                        _yaml_normalized = True
-                            except Exception as _norm_e:
-                                print(f"Post-update: Authentik — YAML normalize skipped ({str(_norm_e)[:200]}); falling back to substring dedupe")
-                            # Defensive substring dedupe (belt-and-suspenders for hosts where
-                            # the PyYAML round-trip above didn't fire). Log lines for both
-                            # the normalize and the dedupe are deferred until after the
-                            # validator confirms the result actually parses — see the
-                            # validate-then-write gate below. This was the second bug surfaced
-                            # by the tak-10 field test: the old code logged "removed duplicate
-                            # cap_drop" optimistically before validate, so operators saw a
-                            # success message even when the heal had been rejected.
-                            _ak, _deduped = _dedupe_authentik_capdrop(_ak)
-                            if '/var/run/docker.sock' in _ak:
-                                # Line-filter removal — handles any indentation level
-                                _ak = ''.join(
-                                    l for l in _ak.splitlines(keepends=True)
-                                    if '/var/run/docker.sock' not in l
+                # Authentik
+                try:
+                    _hands_off_gate('authentik', 'the Authentik container hardening')
+                    ak_compose = os.path.expanduser('~/authentik/docker-compose.yml')
+                    if os.path.exists(ak_compose):
+                        with open(ak_compose) as _f:
+                            _ak = _f.read()
+                        _ak_orig = _ak
+                        # v0.9.25 hotfix (2026-05-16, after field test on tak-10): PyYAML
+                        # round-trip canonicalizes the compose file and resolves any
+                        # duplicate mapping keys via last-wins semantics. This is the same
+                        # strategy v0.9.21 already shipped in `_ensure_authentik_compose_patches`
+                        # (parse-and-mutate). The earlier-on-the-same-day substring-based
+                        # `_dedupe_authentik_capdrop` was brittle: tak-10 had a `server:`
+                        # block with TWO duplicate cap_drop blocks written in DIFFERENT
+                        # indentation styles ("- ALL" at 4-space vs 6-space dash indent),
+                        # both valid YAML but only one matched the literal substring. The
+                        # substring pass mis-stripped, the validator correctly rejected
+                        # the malformed result, the file stayed broken, and Sync webadmin
+                        # kept failing. PyYAML's safe_load treats both indent dialects as
+                        # equivalent and drops duplicate keys on load. The substring dedupe
+                        # below is now a defensive second pass for hosts without PyYAML.
+                        _yaml_normalized = False
+                        try:
+                            import yaml as _yaml_norm
+                            _ak_loaded = _yaml_norm.safe_load(_ak)
+                            if _ak_loaded is not None:
+                                _ak_renormalized = _yaml_norm.safe_dump(
+                                    _ak_loaded, default_flow_style=False, sort_keys=False
                                 )
-                                print("Post-update: Authentik — removed docker.sock from worker")
-                            # shm_size: 256m for the postgresql service specifically.
-                            # Anchor on the postgres image line (not the whole file — other services
-                            # such as server/worker may already have their own shm_size values, which
-                            # would cause a whole-file 'shm_size:' check to false-positive).
-                            _shm_added = False
-                            _pg_img_token = '    image: docker.io/library/postgres:16-alpine\n'
-                            if _pg_img_token in _ak:
-                                _pg_img_pos = _ak.index(_pg_img_token)
-                                # Find the end of the postgresql service block (next top-level service key)
-                                import re as _re_shm
-                                _pg_svc_end_m = _re_shm.search(r'\n  \w', _ak[_pg_img_pos + 1:])
-                                _pg_svc_end = _pg_img_pos + 1 + (_pg_svc_end_m.start() if _pg_svc_end_m else len(_ak))
-                                _pg_block = _ak[_pg_img_pos:_pg_svc_end]
-                                if 'shm_size:' not in _pg_block:
-                                    _ak = _ak[:_pg_img_pos] + _pg_img_token + '    shm_size: 256m\n' + _ak[_pg_img_pos + len(_pg_img_token):]
-                                    _shm_added = True
-                                    print("Post-update: Authentik — added shm_size: 256m to postgresql service")
-                            # v0.9.25: section-bounded check, mirroring the LDAP pattern below.
-                            # The prior whole-file substring guard (`if _new not in _ak`) was the
-                            # root cause of duplicate cap_drop injections: any drift in the
-                            # existing server-block layout vs the literal `_new` substring caused
-                            # the guard to fail open and inject a second block. Now we look only
-                            # inside the `server:` section.
-                            _srv_start = _ak.find('\n  server:\n')
-                            if _srv_start != -1:
-                                import re as _re_srv
-                                _srv_end_m = _re_srv.search(
-                                    r'\n  [A-Za-z_][\w-]*:\n|\nvolumes:\n|\nnetworks:\n',
-                                    _ak[_srv_start + 1:]
+                                if _ak_renormalized != _ak:
+                                    _ak = _ak_renormalized
+                                    _yaml_normalized = True
+                        except Exception as _norm_e:
+                            print(f"Post-update: Authentik — YAML normalize skipped ({str(_norm_e)[:200]}); falling back to substring dedupe")
+                        # Defensive substring dedupe (belt-and-suspenders for hosts where
+                        # the PyYAML round-trip above didn't fire). Log lines for both
+                        # the normalize and the dedupe are deferred until after the
+                        # validator confirms the result actually parses — see the
+                        # validate-then-write gate below. This was the second bug surfaced
+                        # by the tak-10 field test: the old code logged "removed duplicate
+                        # cap_drop" optimistically before validate, so operators saw a
+                        # success message even when the heal had been rejected.
+                        _ak, _deduped = _dedupe_authentik_capdrop(_ak)
+                        if '/var/run/docker.sock' in _ak:
+                            # Line-filter removal — handles any indentation level
+                            _ak = ''.join(
+                                l for l in _ak.splitlines(keepends=True)
+                                if '/var/run/docker.sock' not in l
+                            )
+                            print("Post-update: Authentik — removed docker.sock from worker")
+                        # shm_size: 256m for the postgresql service specifically.
+                        # Anchor on the postgres image line (not the whole file — other services
+                        # such as server/worker may already have their own shm_size values, which
+                        # would cause a whole-file 'shm_size:' check to false-positive).
+                        _shm_added = False
+                        _pg_img_token = '    image: docker.io/library/postgres:16-alpine\n'
+                        if _pg_img_token in _ak:
+                            _pg_img_pos = _ak.index(_pg_img_token)
+                            # Find the end of the postgresql service block (next top-level service key)
+                            import re as _re_shm
+                            _pg_svc_end_m = _re_shm.search(r'\n  \w', _ak[_pg_img_pos + 1:])
+                            _pg_svc_end = _pg_img_pos + 1 + (_pg_svc_end_m.start() if _pg_svc_end_m else len(_ak))
+                            _pg_block = _ak[_pg_img_pos:_pg_svc_end]
+                            if 'shm_size:' not in _pg_block:
+                                _ak = _ak[:_pg_img_pos] + _pg_img_token + '    shm_size: 256m\n' + _ak[_pg_img_pos + len(_pg_img_token):]
+                                _shm_added = True
+                                print("Post-update: Authentik — added shm_size: 256m to postgresql service")
+                        # v0.9.25: section-bounded check, mirroring the LDAP pattern below.
+                        # The prior whole-file substring guard (`if _new not in _ak`) was the
+                        # root cause of duplicate cap_drop injections: any drift in the
+                        # existing server-block layout vs the literal `_new` substring caused
+                        # the guard to fail open and inject a second block. Now we look only
+                        # inside the `server:` section.
+                        _srv_start = _ak.find('\n  server:\n')
+                        if _srv_start != -1:
+                            import re as _re_srv
+                            _srv_end_m = _re_srv.search(
+                                r'\n  [A-Za-z_][\w-]*:\n|\nvolumes:\n|\nnetworks:\n',
+                                _ak[_srv_start + 1:]
+                            )
+                            _srv_end = _srv_start + 1 + (_srv_end_m.start() if _srv_end_m else len(_ak))
+                            _srv_block = _ak[_srv_start:_srv_end]
+                            if 'cap_drop:' not in _srv_block and 'restart: unless-stopped' in _srv_block:
+                                _srv_new = _srv_block.replace(
+                                    '    restart: unless-stopped\n',
+                                    '    restart: unless-stopped\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n',
+                                    1
                                 )
-                                _srv_end = _srv_start + 1 + (_srv_end_m.start() if _srv_end_m else len(_ak))
-                                _srv_block = _ak[_srv_start:_srv_end]
-                                if 'cap_drop:' not in _srv_block and 'restart: unless-stopped' in _srv_block:
-                                    _srv_new = _srv_block.replace(
-                                        '    restart: unless-stopped\n',
-                                        '    restart: unless-stopped\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n',
-                                        1
-                                    )
-                                    _ak = _ak[:_srv_start] + _srv_new + _ak[_srv_end:]
-                            # Remove any previous worker hardening — worker must run as root (upstream design)
-                            for _bad in (
-                                'cap_drop:\n      - ALL\n    cap_add:\n      - CHOWN\n      - SETUID\n      - SETGID\n    security_opt:\n      - no-new-privileges:true\n    command: worker\n',
-                                'cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    command: worker\n',
-                            ):
-                                if _bad in _ak:
-                                    _ak = _ak.replace(_bad, 'command: worker\n', 1)
-                            # LDAP cap_drop — section-based (anchor: ldap image line, not the token value)
-                            _ldap_start = _ak.find('\n  ldap:\n')
-                            if _ldap_start != -1:
-                                import re as _re_harden
-                                _ldap_end_m = _re_harden.search(r'\n(volumes:|networks:)', _ak[_ldap_start + 1:])
-                                _ldap_end = _ldap_start + 1 + (_ldap_end_m.start() if _ldap_end_m else len(_ak))
-                                _ldap_block = _ak[_ldap_start:_ldap_end]
-                                if 'cap_drop:' not in _ldap_block and 'restart: unless-stopped' in _ldap_block:
-                                    _ldap_new = _ldap_block.replace(
-                                        '    restart: unless-stopped\n',
-                                        '    restart: unless-stopped\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n',
-                                        1
-                                    )
-                                    _ak = _ak[:_ldap_start] + _ldap_new + _ak[_ldap_end:]
-                            # Detect if the running postgresql container needs a recreate to pick up
-                            # shm_size: 256m. Check the running container directly — do not rely on
-                            # compose file content, which may have been patched in a prior run without
-                            # the container being recreated (v0.9.5/v0.9.6 regression).
-                            _shm_needs_pg_recreate = _shm_added
-                            if not _shm_needs_pg_recreate:
-                                _pg_insp = subprocess.run(
-                                    _sudo_wrap(['docker', 'inspect', '--format', '{{.HostConfig.ShmSize}}', 'authentik-postgresql-1']),
-                                    capture_output=True, text=True, timeout=10
+                                _ak = _ak[:_srv_start] + _srv_new + _ak[_srv_end:]
+                        # Remove any previous worker hardening — worker must run as root (upstream design)
+                        for _bad in (
+                            'cap_drop:\n      - ALL\n    cap_add:\n      - CHOWN\n      - SETUID\n      - SETGID\n    security_opt:\n      - no-new-privileges:true\n    command: worker\n',
+                            'cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    command: worker\n',
+                        ):
+                            if _bad in _ak:
+                                _ak = _ak.replace(_bad, 'command: worker\n', 1)
+                        # LDAP cap_drop — section-based (anchor: ldap image line, not the token value)
+                        _ldap_start = _ak.find('\n  ldap:\n')
+                        if _ldap_start != -1:
+                            import re as _re_harden
+                            _ldap_end_m = _re_harden.search(r'\n(volumes:|networks:)', _ak[_ldap_start + 1:])
+                            _ldap_end = _ldap_start + 1 + (_ldap_end_m.start() if _ldap_end_m else len(_ak))
+                            _ldap_block = _ak[_ldap_start:_ldap_end]
+                            if 'cap_drop:' not in _ldap_block and 'restart: unless-stopped' in _ldap_block:
+                                _ldap_new = _ldap_block.replace(
+                                    '    restart: unless-stopped\n',
+                                    '    restart: unless-stopped\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n',
+                                    1
                                 )
-                                _pg_shm_val = int(_pg_insp.stdout.strip() or '0')
-                                if _pg_insp.returncode == 0 and _pg_shm_val != 268435456:
-                                    _shm_needs_pg_recreate = True
-                                    print(f"Post-update: Authentik postgresql ShmSize is {_pg_shm_val // (1024*1024)} MB — recreating to apply shm_size: 256m")
-                            # v0.9.25: pre-flight YAML/compose validation. Refuse to overwrite
-                            # ~/authentik/docker-compose.yml if our edited string doesn't parse —
-                            # past releases shipped silent breakage that surfaced hours later as
-                            # "LDAP restart failed" in the Sync webadmin UI.
-                            if _ak != _ak_orig:
-                                _valid, _verr = _validate_authentik_compose(_ak)
-                                if not _valid:
-                                    print(
-                                        'Post-update: Authentik compose validation FAILED — '
-                                        'refusing to overwrite ~/authentik/docker-compose.yml. '
-                                        f'Error: {_verr[:600]}'
+                                _ak = _ak[:_ldap_start] + _ldap_new + _ak[_ldap_end:]
+                        # Detect if the running postgresql container needs a recreate to pick up
+                        # shm_size: 256m. Check the running container directly — do not rely on
+                        # compose file content, which may have been patched in a prior run without
+                        # the container being recreated (v0.9.5/v0.9.6 regression).
+                        _shm_needs_pg_recreate = _shm_added
+                        if not _shm_needs_pg_recreate:
+                            _pg_insp = subprocess.run(
+                                _sudo_wrap(['docker', 'inspect', '--format', '{{.HostConfig.ShmSize}}', 'authentik-postgresql-1']),
+                                capture_output=True, text=True, timeout=10
+                            )
+                            _pg_shm_val = int(_pg_insp.stdout.strip() or '0')
+                            if _pg_insp.returncode == 0 and _pg_shm_val != 268435456:
+                                _shm_needs_pg_recreate = True
+                                print(f"Post-update: Authentik postgresql ShmSize is {_pg_shm_val // (1024*1024)} MB — recreating to apply shm_size: 256m")
+                        # v0.9.25: pre-flight YAML/compose validation. Refuse to overwrite
+                        # ~/authentik/docker-compose.yml if our edited string doesn't parse —
+                        # past releases shipped silent breakage that surfaced hours later as
+                        # "LDAP restart failed" in the Sync webadmin UI.
+                        if _ak != _ak_orig:
+                            _valid, _verr = _validate_authentik_compose(_ak)
+                            if not _valid:
+                                print(
+                                    'Post-update: Authentik compose validation FAILED — '
+                                    'refusing to overwrite ~/authentik/docker-compose.yml. '
+                                    f'Error: {_verr[:600]}'
+                                )
+                                _ak = _ak_orig
+                            else:
+                                with open(ak_compose, 'w') as _f:
+                                    _f.write(_ak)
+                                # v0.9.25 hotfix: log heal-action lines only AFTER the
+                                # validator confirms the result actually parses and the
+                                # file is written. Previously these fired optimistically
+                                # before validate, so operators saw "removed duplicate
+                                # cap_drop" success messages even when the heal was
+                                # rejected and the broken file stayed in place.
+                                if _yaml_normalized:
+                                    print("Post-update: Authentik — normalized compose YAML (resolved any duplicate mapping keys via PyYAML last-wins)")
+                                for _svc in _deduped:
+                                    print(f"Post-update: Authentik — removed duplicate cap_drop in {_svc} section")
+                        if _shm_needs_pg_recreate:
+                            # Record all UID-70 postgres PIDs before stopping so we can kill
+                            # any that survive the container recreate (docker's default 10s stop
+                            # timeout is too short for a loaded postgres checkpoint — the process
+                            # can outlive the container and continue pegging CPU as an orphan).
+                            _old_pg_pids_r = subprocess.run(
+                                "ps -eo uid,pid,comm | awk '$1==70 && $3~/postgres/ {print $2}'",
+                                shell=True, capture_output=True, text=True, timeout=5
+                            )
+                            _old_pg_pids = set(_old_pg_pids_r.stdout.split()) if _old_pg_pids_r.returncode == 0 else set()
+                            # Stop with a longer timeout so postgres can finish its checkpoint cleanly.
+                            # ops #178: stop + up in one compose-lock hold, so Guard Dog cannot
+                            # land a down+up between them.
+                            with _authentik_compose_lock('post-update-pg-shm-recreate') as _locked:
+                                if _locked:
+                                    subprocess.run(
+                                        _sudo_wrap(['docker', 'stop', '-t', '30', 'authentik-postgresql-1']), capture_output=True, text=True, timeout=35
                                     )
-                                    _ak = _ak_orig
+                                    subprocess.run(
+                                        _sudo_wrap(['docker', 'compose', 'up', '-d', 'postgresql']), cwd=os.path.expanduser('~/authentik'), capture_output=True, text=True, timeout=60
+                                    )
                                 else:
-                                    with open(ak_compose, 'w') as _f:
-                                        _f.write(_ak)
-                                    # v0.9.25 hotfix: log heal-action lines only AFTER the
-                                    # validator confirms the result actually parses and the
-                                    # file is written. Previously these fired optimistically
-                                    # before validate, so operators saw "removed duplicate
-                                    # cap_drop" success messages even when the heal was
-                                    # rejected and the broken file stayed in place.
-                                    if _yaml_normalized:
-                                        print("Post-update: Authentik — normalized compose YAML (resolved any duplicate mapping keys via PyYAML last-wins)")
-                                    for _svc in _deduped:
-                                        print(f"Post-update: Authentik — removed duplicate cap_drop in {_svc} section")
-                            if _shm_needs_pg_recreate:
-                                # Record all UID-70 postgres PIDs before stopping so we can kill
-                                # any that survive the container recreate (docker's default 10s stop
-                                # timeout is too short for a loaded postgres checkpoint — the process
-                                # can outlive the container and continue pegging CPU as an orphan).
-                                _old_pg_pids_r = subprocess.run(
+                                    print("Post-update: Postgres shm recreate skipped — compose lock busy; it applies on the next stack recreate", flush=True)
+                            import time as _shm_t
+                            _shm_t.sleep(5)
+                            # Kill any postgres processes that survived the container stop.
+                            # Only after a stop that actually ran: skipped, every one of these
+                            # PIDs is the LIVE postgres.
+                            if _locked and _old_pg_pids:
+                                _surviving_r = subprocess.run(
                                     "ps -eo uid,pid,comm | awk '$1==70 && $3~/postgres/ {print $2}'",
                                     shell=True, capture_output=True, text=True, timeout=5
                                 )
-                                _old_pg_pids = set(_old_pg_pids_r.stdout.split()) if _old_pg_pids_r.returncode == 0 else set()
-                                # Stop with a longer timeout so postgres can finish its checkpoint cleanly.
-                                # ops #178: stop + up in one compose-lock hold, so Guard Dog cannot
-                                # land a down+up between them.
-                                with _authentik_compose_lock('post-update-pg-shm-recreate') as _locked:
-                                    if _locked:
-                                        subprocess.run(
-                                            _sudo_wrap(['docker', 'stop', '-t', '30', 'authentik-postgresql-1']), capture_output=True, text=True, timeout=35
-                                        )
-                                        subprocess.run(
-                                            _sudo_wrap(['docker', 'compose', 'up', '-d', 'postgresql']), cwd=os.path.expanduser('~/authentik'), capture_output=True, text=True, timeout=60
-                                        )
-                                    else:
-                                        print("Post-update: Postgres shm recreate skipped — compose lock busy; it applies on the next stack recreate", flush=True)
-                                import time as _shm_t
-                                _shm_t.sleep(5)
-                                # Kill any postgres processes that survived the container stop.
-                                # Only after a stop that actually ran: skipped, every one of these
-                                # PIDs is the LIVE postgres.
-                                if _locked and _old_pg_pids:
-                                    _surviving_r = subprocess.run(
-                                        "ps -eo uid,pid,comm | awk '$1==70 && $3~/postgres/ {print $2}'",
-                                        shell=True, capture_output=True, text=True, timeout=5
-                                    )
-                                    _surviving = set(_surviving_r.stdout.split()) if _surviving_r.returncode == 0 else set()
-                                    for _orphan_pid in (_old_pg_pids & _surviving):
-                                        subprocess.run(['kill', '-9', _orphan_pid], capture_output=True, timeout=5)
-                                        print(f"Post-update: killed orphaned postgres process PID {_orphan_pid}")
-                            # ops #123: recreate only when the compose MEANS something different.
-                            # A formatting-only diff (v10.2.22's width=200 dump re-wrapped long
-                            # lines) recreated worker/server/ldap on every updating box: each LDAP
-                            # outage was followed by seconds of memberOf=0, and TAK users who
-                            # reconnected then got no groups. The normalized text is still written.
-                            _ak_recreate = _ak != _ak_orig
-                            if _ak_recreate:
-                                try:
-                                    import yaml as _yaml_cmp
-                                    if _yaml_cmp.safe_load(_ak) == _yaml_cmp.safe_load(_ak_orig):
-                                        _ak_recreate = False
-                                        print("Post-update: Authentik compose — formatting-only change, no container recreate")
-                                except Exception:
-                                    pass
-                            if _ak_recreate:
-                                print("Post-update: Authentik compose hardened — recreating worker/server, then ldap")
-                                # ops #30: LDAP after the server is healthy, never in the same
-                                # `up` (an outpost that starts against the old server panics
-                                # when that server goes away mid start-up).
-                                # ops #178: one compose-lock hold across server/worker, the health
-                                # wait and ldap, so Guard Dog cannot restart the stack in between.
-                                with _authentik_compose_lock('post-update-hardening-recreate') as _locked:
-                                    if _locked:
-                                        subprocess.run(
-                                            _sudo_wrap(['docker', 'compose', 'up', '-d', '--force-recreate', 'worker', 'server']), cwd=os.path.expanduser('~/authentik'), capture_output=True, text=True, timeout=120
-                                        )
-                                        _wait_for_authentik_stack_healthy(lambda m: print(f"Post-update: {m}"), timeout=180)
-                                        subprocess.run(
-                                            _sudo_wrap(['docker', 'compose', 'up', '-d', '--force-recreate', '--no-deps', 'ldap']), cwd=os.path.expanduser('~/authentik'), capture_output=True, text=True, timeout=90
-                                        )
-                                    else:
-                                        print("Post-update: Authentik hardening recreate skipped — compose lock busy; "
-                                              "the hardened compose applies on the next stack recreate", flush=True)
-                                # Verify CapDrop was applied to server and ldap (worker is intentionally excluded)
-                                import time as _harden_t
-                                _harden_t.sleep(3)
-                                for _svc_name in ('authentik-server-1', 'authentik-ldap-1'):
-                                    try:
-                                        _ins = subprocess.run(
-                                            _sudo_wrap(['docker', 'inspect', '--format', '{{.HostConfig.CapDrop}}', _svc_name]),
-                                            capture_output=True, text=True, timeout=10
-                                        )
-                                        _cap = _ins.stdout.strip()
-                                        if 'ALL' in _cap:
-                                            print(f"Post-update: {_svc_name} CapDrop verified: ALL")
-                                        else:
-                                            print(f"Post-update: WARNING {_svc_name} CapDrop={_cap!r} — hardening may not have applied")
-                                    except Exception as _ie:
-                                        print(f"Post-update: {_svc_name} inspect error: {_ie}")
-                            elif not _shm_needs_pg_recreate:
-                                print("Post-update: Authentik compose already hardened — no changes needed")
-                            # Kill any UID-70 postgres processes whose cgroup doesn't match ANY currently
-                            # running container — those are true orphans (the container that owned them
-                            # is gone). Critical: do NOT kill processes belonging to *other* running
-                            # postgres containers (e.g. cloudtak-postgis-1) — they share UID 70 with
-                            # authentik-postgresql-1 but live in their own container, and killing them
-                            # restarts CloudTAK on every update.
+                                _surviving = set(_surviving_r.stdout.split()) if _surviving_r.returncode == 0 else set()
+                                for _orphan_pid in (_old_pg_pids & _surviving):
+                                    subprocess.run(['kill', '-9', _orphan_pid], capture_output=True, timeout=5)
+                                    print(f"Post-update: killed orphaned postgres process PID {_orphan_pid}")
+                        # ops #123: recreate only when the compose MEANS something different.
+                        # A formatting-only diff (v10.2.22's width=200 dump re-wrapped long
+                        # lines) recreated worker/server/ldap on every updating box: each LDAP
+                        # outage was followed by seconds of memberOf=0, and TAK users who
+                        # reconnected then got no groups. The normalized text is still written.
+                        _ak_recreate = _ak != _ak_orig
+                        if _ak_recreate:
                             try:
-                                _running_r = subprocess.run(
-                                    _sudo_wrap(['docker', 'ps', '-q', '--no-trunc']),
-                                    capture_output=True, text=True, timeout=10
-                                )
-                                _running_ids = {c[:12] for c in _running_r.stdout.split() if c}
-                                if _running_ids:
-                                    _all_pg_r = subprocess.run(
-                                        "ps -eo uid,pid,comm | awk '$1==70 && $3~/postgres/ {print $2}'",
-                                        shell=True, capture_output=True, text=True, timeout=5
+                                import yaml as _yaml_cmp
+                                if _yaml_cmp.safe_load(_ak) == _yaml_cmp.safe_load(_ak_orig):
+                                    _ak_recreate = False
+                                    print("Post-update: Authentik compose — formatting-only change, no container recreate")
+                            except Exception:
+                                pass
+                        if _ak_recreate:
+                            print("Post-update: Authentik compose hardened — recreating worker/server, then ldap")
+                            # ops #30: LDAP after the server is healthy, never in the same
+                            # `up` (an outpost that starts against the old server panics
+                            # when that server goes away mid start-up).
+                            # ops #178: one compose-lock hold across server/worker, the health
+                            # wait and ldap, so Guard Dog cannot restart the stack in between.
+                            with _authentik_compose_lock('post-update-hardening-recreate') as _locked:
+                                if _locked:
+                                    subprocess.run(
+                                        _sudo_wrap(['docker', 'compose', 'up', '-d', '--force-recreate', 'worker', 'server']), cwd=os.path.expanduser('~/authentik'), capture_output=True, text=True, timeout=120
                                     )
-                                    for _pid in _all_pg_r.stdout.split():
-                                        try:
-                                            _cg = open(f'/proc/{_pid}/cgroup').read()
-                                            if not any(_rid in _cg for _rid in _running_ids):
-                                                subprocess.run(['kill', '-9', _pid], capture_output=True, timeout=5)
-                                                print(f"Post-update: killed orphaned postgres PID {_pid} (cgroup matches no running container)")
-                                        except Exception:
-                                            pass
-                            except Exception as _orp_e:
-                                print(f"Post-update: orphan postgres check error (non-fatal): {_orp_e}")
-                    except Exception as _e:
-                        print(f"Post-update: Authentik hardening error (non-fatal): {_e}")
+                                    _wait_for_authentik_stack_healthy(lambda m: print(f"Post-update: {m}"), timeout=180)
+                                    subprocess.run(
+                                        _sudo_wrap(['docker', 'compose', 'up', '-d', '--force-recreate', '--no-deps', 'ldap']), cwd=os.path.expanduser('~/authentik'), capture_output=True, text=True, timeout=90
+                                    )
+                                else:
+                                    print("Post-update: Authentik hardening recreate skipped — compose lock busy; "
+                                          "the hardened compose applies on the next stack recreate", flush=True)
+                            # Verify CapDrop was applied to server and ldap (worker is intentionally excluded)
+                            import time as _harden_t
+                            _harden_t.sleep(3)
+                            for _svc_name in ('authentik-server-1', 'authentik-ldap-1'):
+                                try:
+                                    _ins = subprocess.run(
+                                        _sudo_wrap(['docker', 'inspect', '--format', '{{.HostConfig.CapDrop}}', _svc_name]),
+                                        capture_output=True, text=True, timeout=10
+                                    )
+                                    _cap = _ins.stdout.strip()
+                                    if 'ALL' in _cap:
+                                        print(f"Post-update: {_svc_name} CapDrop verified: ALL")
+                                    else:
+                                        print(f"Post-update: WARNING {_svc_name} CapDrop={_cap!r} — hardening may not have applied")
+                                except Exception as _ie:
+                                    print(f"Post-update: {_svc_name} inspect error: {_ie}")
+                        elif not _shm_needs_pg_recreate:
+                            print("Post-update: Authentik compose already hardened — no changes needed")
+                        # Kill any UID-70 postgres processes whose cgroup doesn't match ANY currently
+                        # running container — those are true orphans (the container that owned them
+                        # is gone). Critical: do NOT kill processes belonging to *other* running
+                        # postgres containers (e.g. cloudtak-postgis-1) — they share UID 70 with
+                        # authentik-postgresql-1 but live in their own container, and killing them
+                        # restarts CloudTAK on every update.
+                        try:
+                            _running_r = subprocess.run(
+                                _sudo_wrap(['docker', 'ps', '-q', '--no-trunc']),
+                                capture_output=True, text=True, timeout=10
+                            )
+                            _running_ids = {c[:12] for c in _running_r.stdout.split() if c}
+                            if _running_ids:
+                                _all_pg_r = subprocess.run(
+                                    "ps -eo uid,pid,comm | awk '$1==70 && $3~/postgres/ {print $2}'",
+                                    shell=True, capture_output=True, text=True, timeout=5
+                                )
+                                for _pid in _all_pg_r.stdout.split():
+                                    try:
+                                        _cg = open(f'/proc/{_pid}/cgroup').read()
+                                        if not any(_rid in _cg for _rid in _running_ids):
+                                            subprocess.run(['kill', '-9', _pid], capture_output=True, timeout=5)
+                                            print(f"Post-update: killed orphaned postgres PID {_pid} (cgroup matches no running container)")
+                                    except Exception:
+                                        pass
+                        except Exception as _orp_e:
+                            print(f"Post-update: orphan postgres check error (non-fatal): {_orp_e}")
+                except _HandsOffSkipped:
+                    pass
+                except Exception as _e:
+                    print(f"Post-update: Authentik hardening error (non-fatal): {_e}")
                 # ops #1273: hands off: the operator asked infra-TAK not to change this module on its own.
-                if not _hands_off_skip('takportal', 'the TAK Portal override rewrite'):
-                    # TAK Portal — write/refresh override file (infratak network only)
-                    # v0.9.2+: override file instead of patching the git-tracked
-                    # docker-compose.yml, which caused stash conflicts on git pull.
-                    # No cap_drop — TAK Portal reads cert files owned by uid 889;
-                    # cap_drop:ALL removes CAP_DAC_OVERRIDE and breaks cert access.
-                    try:
-                        tp_dir = os.path.expanduser('~/TAK-Portal')
-                        if os.path.isdir(tp_dir):
-                            changed = _write_takportal_override()
-                            # Also strip any old cap_drop lines we injected directly into docker-compose.yml
-                            tp_compose = os.path.join(tp_dir, 'docker-compose.yml')
-                            if os.path.exists(tp_compose):
-                                with open(tp_compose) as _f:
-                                    _tp = _f.read()
-                                _tp_orig = _tp
-                                for _old_injection in (
-                                    '\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true',
-                                    '\n    networks:\n      - default\n      - infratak',
-                                ):
-                                    _tp = _tp.replace(_old_injection, '', 1)
-                                # Remove stale trailing networks block we may have appended
-                                import re as _re_tp
-                                _tp = _re_tp.sub(
-                                    r'\nnetworks:\n  default:\n  infratak:\n    external: true\n?$',
-                                    '', _tp
-                                )
-                                if _tp != _tp_orig:
-                                    with open(tp_compose, 'w') as _f:
-                                        _f.write(_tp)
-                                    changed = True
-                                    print("Post-update: TAK Portal docker-compose.yml cleaned (moved hardening to override)")
-                            if changed:
-                                print("Post-update: TAK Portal override written — recreating container")
-                                subprocess.run(
-                                    _sudo_wrap(['docker', 'compose', 'up', '-d', '--force-recreate']), cwd=os.path.expanduser('~/TAK-Portal'), capture_output=True, text=True, timeout=120
-                                )
-                            else:
-                                print("Post-update: TAK Portal override already current — no changes needed")
-                    except Exception as _e:
-                        print(f"Post-update: TAK Portal hardening error (non-fatal): {_e}")
+                # TAK Portal — write/refresh override file (infratak network only)
+                # v0.9.2+: override file instead of patching the git-tracked
+                # docker-compose.yml, which caused stash conflicts on git pull.
+                # No cap_drop — TAK Portal reads cert files owned by uid 889;
+                # cap_drop:ALL removes CAP_DAC_OVERRIDE and breaks cert access.
+                try:
+                    _hands_off_gate('takportal', 'the TAK Portal override rewrite')
+                    tp_dir = os.path.expanduser('~/TAK-Portal')
+                    if os.path.isdir(tp_dir):
+                        changed = _write_takportal_override()
+                        # Also strip any old cap_drop lines we injected directly into docker-compose.yml
+                        tp_compose = os.path.join(tp_dir, 'docker-compose.yml')
+                        if os.path.exists(tp_compose):
+                            with open(tp_compose) as _f:
+                                _tp = _f.read()
+                            _tp_orig = _tp
+                            for _old_injection in (
+                                '\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true',
+                                '\n    networks:\n      - default\n      - infratak',
+                            ):
+                                _tp = _tp.replace(_old_injection, '', 1)
+                            # Remove stale trailing networks block we may have appended
+                            import re as _re_tp
+                            _tp = _re_tp.sub(
+                                r'\nnetworks:\n  default:\n  infratak:\n    external: true\n?$',
+                                '', _tp
+                            )
+                            if _tp != _tp_orig:
+                                with open(tp_compose, 'w') as _f:
+                                    _f.write(_tp)
+                                changed = True
+                                print("Post-update: TAK Portal docker-compose.yml cleaned (moved hardening to override)")
+                        if changed:
+                            print("Post-update: TAK Portal override written — recreating container")
+                            subprocess.run(
+                                _sudo_wrap(['docker', 'compose', 'up', '-d', '--force-recreate']), cwd=os.path.expanduser('~/TAK-Portal'), capture_output=True, text=True, timeout=120
+                            )
+                        else:
+                            print("Post-update: TAK Portal override already current — no changes needed")
+                except _HandsOffSkipped:
+                    pass
+                except Exception as _e:
+                    print(f"Post-update: TAK Portal hardening error (non-fatal): {_e}")
 
             def _auto_nodered_settings(nr_dir):
                 """Ensure Node-RED settings.js has required keys (editorTheme, httpStatic, functionGlobalContext, contextStorage)."""

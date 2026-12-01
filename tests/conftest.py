@@ -116,6 +116,14 @@ builtins._cts = _cloudtak_source_default
 builtins._ho = _hands_off_default
 builtins._module_hands_off = lambda key, settings=None: False
 builtins._hands_off_skip = lambda key, what: False
+builtins._hands_off_gate = lambda key, what: None
+
+
+class _HandsOffSkippedStub(Exception):
+    pass
+
+
+builtins._HandsOffSkipped = _HandsOffSkippedStub
 builtins._hands_off_sync_guarddog = lambda settings=None: True
 builtins._cloudtak_note_source_applied = lambda src, held=None: None
 builtins._cloudtak_fork_tip_cached = lambda url, branch, ttl=0: None

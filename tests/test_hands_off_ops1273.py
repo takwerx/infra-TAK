@@ -183,17 +183,33 @@ def test_each_automatic_step_starts_with_the_hands_off_check(fn, key):
     assert _first_stmt_is_guard(_func(fn), key), f'{fn} does not start with a hands-off check for {key}'
 
 
+def _is_gate_try(node):
+    """A `try:` whose first statement is `_hands_off_gate(...)` and whose first handler is
+    `except _HandsOffSkipped: pass` (ops #1273: the old code stays where it was, no `if` around it)."""
+    if not isinstance(node, ast.Try) or not node.body or not node.handlers:
+        return False
+    first = node.body[0]
+    h = node.handlers[0]
+    return (isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)
+            and getattr(first.value.func, 'id', '') == '_hands_off_gate'
+            and isinstance(h.type, ast.Name) and h.type.id == '_HandsOffSkipped'
+            and len(h.body) == 1 and isinstance(h.body[0], ast.Pass))
+
+
 def _ancestors_with_guard(tree_root, call):
-    """True when `call` sits inside an `if ... _hands_off_skip(...)` (either branch) or an `if` that
-    names it."""
+    """True when `call` sits inside a gate `try` (see _is_gate_try), or inside an
+    `if ... _hands_off_skip(...)` (either branch) or an `if` that names it. The gate itself must not
+    count the gate call's own try body only: the call has to come AFTER the gate line."""
     parents = {}
     for p in ast.walk(tree_root):
         for c in ast.iter_child_nodes(p):
             parents[c] = p
     n = call
     while n in parents:
-        n = parents[n]
+        child, n = n, parents[n]
         if isinstance(n, ast.If) and 'hands_off_skip' in ast.get_source_segment(APP, n.test):
+            return True
+        if _is_gate_try(n) and child in n.body[1:]:
             return True
     return False
 
@@ -241,23 +257,59 @@ def test_every_start_up_step_that_changes_a_module_is_under_a_hands_off_check():
 
 def test_the_post_update_authentik_blocks_and_compose_heals_are_guarded():
     s = _src('_post_update_auto_deploy')
-    for needle in ("_hands_off_skip('authentik', 'the post-update Authentik fixes and tunings')",
-                   "_hands_off_skip('authentik', 'the post-update reputation policy')",
-                   "_hands_off_skip('authentik', 'the Authentik container hardening')",
-                   "_hands_off_skip('takportal', 'the TAK Portal override rewrite')",
-                   "_hands_off_skip('cloudtak', 'the CloudTAK certificate heal')",
-                   "_hands_off_skip('authentik', 'the compose YAML self-heal')"):
-        assert needle in s, needle
+    for key, what in (('authentik', 'the post-update Authentik fixes and tunings'),
+                      ('authentik', 'the post-update reputation policy'),
+                      ('authentik', 'the Authentik container hardening'),
+                      ('takportal', 'the TAK Portal override rewrite'),
+                      ('cloudtak', 'the CloudTAK certificate heal'),
+                      ('authentik', 'the compose YAML self-heal')):
+        args = f"('{key}', '{what}')"
+        assert f'_hands_off_skip{args}' in s or f'_hands_off_gate{args}' in s, (key, what)
     # the self-heal is skipped by NOT calling it, not by an error
     assert "None if _hands_off_skip('authentik', 'the compose YAML self-heal') else _self_heal_authentik_compose()" in s
     assert "None if _hands_off_skip('authentik', 'the startup compose YAML self-heal') else _self_heal_authentik_compose()" in _src('_startup_migrations')
 
 
 def test_post_update_tunings_run_for_other_modules_and_for_a_box_with_no_switch():
-    # The guard only skips; with the switch off the very same call runs. (The skip helper is the only
+    # The gate only skips; with the switch off the very same call runs. (The skip helper is the only
     # new branch point, and test_skip_is_false_by_default... proves it answers False.)
     s = _src('_post_update_auto_deploy')
-    assert 'if not _hands_off_skip(' in s and s.count('_ensure_authentik_gunicorn_timeout(') == 1
+    assert '_hands_off_gate(' in s and s.count('_ensure_authentik_gunicorn_timeout(') == 1
+
+
+def test_every_gate_is_the_first_line_of_a_try_that_ends_on_the_skip_exception():
+    """Proof of the additive form: all gate calls sit first in a try, with `except _HandsOffSkipped:
+    pass` ahead of the old handlers, so a skip ends only that block and nothing else."""
+    tree = ast.parse(APP)
+    gates = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, 'id', '') == '_hands_off_gate']
+    assert len(gates) >= 40
+    tries = [n for n in ast.walk(tree) if isinstance(n, ast.Try) and n.body
+             and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Call)
+             and getattr(n.body[0].value.func, 'id', '') == '_hands_off_gate']
+    assert len(tries) == len(gates), 'a _hands_off_gate call is not the first line of its try'
+    bad = [t.lineno for t in tries if not _is_gate_try(t)]
+    assert not bad, f'try at lines {bad} has no `except _HandsOffSkipped: pass` as its first handler'
+
+
+def test_the_gate_raises_only_when_the_module_is_hands_off():
+    ns, out = _helpers({'hands_off_modules': ['authentik']})
+    cls = next(n for n in ast.walk(TREE) if isinstance(n, ast.ClassDef) and n.name == '_HandsOffSkipped')
+    exec(compile(ast.get_source_segment(APP, cls), 'app.py', 'exec'), ns)
+    exec(compile(_src('_hands_off_gate'), 'app.py', 'exec'), ns)
+    ran = []
+
+    def block(key):
+        try:
+            ns['_hands_off_gate'](key, 'the step')
+            ran.append(key)
+        except ns['_HandsOffSkipped']:
+            pass
+        except Exception:
+            ran.append('old handler ' + key)
+    block('authentik')
+    block('cloudtak')
+    assert ran == ['cloudtak']
+    assert out == ['Hands off: Authentik is set to hands off, skipping the step']
 
 
 def test_a_hands_off_cloudtak_answers_guard_dogs_repair_request_without_repairing():
