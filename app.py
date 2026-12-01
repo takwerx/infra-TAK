@@ -94955,8 +94955,12 @@ def _test_ldap_bind_dn_verdict(bind_dn, bind_pass):
     spiral_markers = ('exceeded stage recursion depth', 'nil pointer dereference', 'eof')
 
     # Try to install ldapsearch once at the top — best chance of getting a decisive result.
+    # ops #1613: ldapsearch runs from the console to ldap_host (the second server when Authentik
+    # runs there). It was skipped for a remote Authentik and the verdict then came only from the
+    # outpost log, where a good bind on Authentik 2026.x has no success line: the webadmin check
+    # said FAIL while webadmin signed in on 8446 and Connect LDAP ended NOT READY.
     has_ldapsearch = shutil.which('ldapsearch') is not None
-    if not has_ldapsearch and not is_remote:
+    if not has_ldapsearch:
         try:
             _ensure_ldapsearch()
             has_ldapsearch = shutil.which('ldapsearch') is not None
@@ -94965,7 +94969,7 @@ def _test_ldap_bind_dn_verdict(bind_dn, bind_pass):
 
     saw_spiral = False
     for _ in range(3):
-        if has_ldapsearch and not is_remote:
+        if has_ldapsearch:
             try:
                 # Search ou=users (not dc= root) so the search itself also succeeds.
                 # Authentik doesn't expose a root object at dc=takldap, so a base-scope
