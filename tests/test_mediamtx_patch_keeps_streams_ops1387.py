@@ -22,8 +22,11 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import stat
+import subprocess
 import sys
+import tempfile
 import types
 import urllib.request
 
@@ -68,7 +71,7 @@ class Box:
 
     def __init__(self, tmp_path, monkeypatch, *, editor_version='2.1.20', overlay=OVERLAY_SRC, ensure=ENSURE,
                  ensure_mode=0o755, patch_changes=False, remote=False, migrated=True, deps_ok=True,
-                 run_root_ok=True):
+                 run_root_ok=True, pinned_download=None):
         self.ed = tmp_path / 'ed'
         self.ed.mkdir()
         self.events = []
@@ -96,6 +99,8 @@ class Box:
 
         def run(argv, **kw):
             argv = list(argv)
+            if any('mtx-preview-' in a for a in argv):      # ops #1555: the start-up script preview is real
+                return subprocess.run(argv, **kw)
             box.events.append(('run', ' '.join(argv)))
             return types.SimpleNamespace(stdout='active\n', returncode=0)
 
@@ -121,9 +126,24 @@ class Box:
         def run_plain(cfg, cmd, timeout=0, log_fn=None):
             return True, 'active\n'
 
-        def urlopen(url, timeout=0):          # a download must never be needed on the kept path
+        class _Resp:
+            def __init__(self, text):
+                self.text = text
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return self.text.encode('utf-8')
+
+        def urlopen(url, timeout=0):          # offline unless a test hands in the pinned editor text
             box.events.append(('download',))
-            raise OSError('offline')
+            if pinned_download is None:
+                raise OSError('offline')
+            return _Resp(pinned_download)
 
         monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
 
@@ -131,7 +151,7 @@ class Box:
             return s + '# patched\n' if patch_changes else s
 
         ns = {
-            'os': os, 're': re, 'shlex': shlex, '_stat': stat, '__file__': self.app_file, 'wraps': functools.wraps,
+            'os': os, 're': re, 'shlex': shlex, 'tempfile': tempfile, 'shutil': shutil, '_stat': stat, '__file__': self.app_file, 'wraps': functools.wraps,
             'subprocess': types.SimpleNamespace(run=run), 'jsonify': lambda d: d,
             'load_settings': lambda: {}, '_get_module_deployment_config': lambda s, k: box.cfg,
             '_MEDIAMTX_EDITOR_DIR': str(self.ed), '_MEDIAMTX_CONF_DIR': str(tmp_path / 'etc'),
@@ -162,10 +182,16 @@ class Box:
         exec(compile(_cls('_MtxReclaimNeeded'), 'app.py', 'exec'), ns)
         for name in ('_mediamtx_version_tuple', '_mediamtx_editor_newer_than_pin', '_mediamtx_editor_body_problem',
                      '_mediamtx_editor_remote_fetch_cmd', '_mediamtx_editor_refresh',
+                     '_mediamtx_editor_fetch_pinned', '_mediamtx_editor_preview',
+                     '_mediamtx_editor_after_prestart',
                      '_mediamtx_editor_installed_version', '_mediamtx_editor_reclaim_applies',
                      '_mediamtx_editor_dir_has_links', '_mediamtx_editor_put',
                      '_mediamtx_patch_try_quiet_first', 'mediamtx_recovery'):
-            exec(compile(swap(_fn(name)), 'app.py', 'exec'), ns)
+            body = _fn(name)
+            if body is None:                 # a helper a later fix adds: absent on an older app.py
+                continue
+            # the preview helper names /opt/mediamtx-webeditor as text to replace, not as a path to use
+            exec(compile(body if name == '_mediamtx_editor_after_prestart' else swap(body), 'app.py', 'exec'), ns)
         # as app.py decorates it: the first pass leaves MediaMTX running, the retry is the old path
         ns['mediamtx_recovery'] = ns['_mediamtx_patch_try_quiet_first'](ns['mediamtx_recovery'])
         self.ns = ns
@@ -237,9 +263,9 @@ def test_nothing_in_the_kept_path_needs_a_download(tmp_path, monkeypatch):
     ({'ensure': None}, 'ensure_overlay.py'),
     ({'ensure_mode': 0o644}, 'ensure_overlay.py'),       # same text, lost +x: still a write
     ({'patch_changes': True}, 'mediamtx_config_editor.py'),   # the patch chain would change the editor
-    ({'editor_version': '2.1.17'}, 'mediamtx_config_editor.py'),   # equal to the pin: refreshed, as always
-    ({'editor_version': '2.1.14'}, 'mediamtx_config_editor.py'),   # older than the pin
-    ({'editor_version': None}, 'mediamtx_config_editor.py'),       # version unreadable: not "newer", refreshed
+    # (an editor AT the pin whose file already matches is quiet since ops #1555: its own test file)
+    ({'editor_version': '2.1.14', 'pinned_download': editor_text('2.1.17')}, 'mediamtx_config_editor.py'),   # older than the pin
+    ({'editor_version': None, 'pinned_download': editor_text('2.1.17')}, 'mediamtx_config_editor.py'),   # unreadable: not "newer", refreshed
 ])
 def test_a_needed_write_takes_the_old_path(tmp_path, monkeypatch, kw, what):
     box = Box(tmp_path, monkeypatch, **kw)
@@ -458,8 +484,8 @@ def test_the_retry_runs_the_full_path_and_is_not_swallowed():
     assert dec.index('view(_try_guarded=True)') < dec.index('view(_try_guarded=False)')
     # the route's own `except Exception` comes after the signal can leave it (it is no Exception)
     assert 'except _MtxReclaimNeeded' not in rec
-    # the refresh (which writes the editor file) is never reached on the quiet pass unless the editor is newer
-    assert rec.index('raise _MtxReclaimNeeded') < rec.index('_mediamtx_editor_refresh(')
+    # the refresh (which writes the editor file) is never run on the quiet pass: it asks for a preview instead (ops #1555)
+    assert 'if _guarded:' in rec and rec.index('_mediamtx_editor_preview(') < rec.index('_mediamtx_editor_refresh(')
     # decorator order: the route is login-protected, the quiet-first wrapper sits directly on the view
     assert re.search(r"@app\.route\('/api/mediamtx/recovery', methods=\['POST'\]\)\n@login_required\n"
                      r"@_mediamtx_patch_try_quiet_first\ndef mediamtx_recovery\(_try_guarded=False\):", APP)
