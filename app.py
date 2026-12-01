@@ -126721,6 +126721,72 @@ def _cloudtak_containers_without_override(ct_dir):
     return bad
 
 
+# ops #1615: the database must accept the password in ~/CloudTAK/.env.
+# Postgres reads POSTGRES_PASSWORD only when it first makes its data volume. Who starts postgis
+# first decides that password. infra-TAK's override file puts the .env value in; CloudTAK's own
+# compose file says `docker`. A Deploy that fails while it pulls images never makes the database.
+# TAK Portal's Marketplace job then starts the stack with its own compose command (no override),
+# so the database is made with `docker`, .env still holds the strong password, and the api
+# restarts for ever on 28P01. The recreate in the repair below cannot change a database that
+# already exists, so the repair has to set the role password itself.
+_CT_DB_LOGIN_SH = (
+    'IFS= read -r PGPASSWORD; export PGPASSWORD; '
+    'pg_isready -h "$(hostname -i)" -U docker -q || exit 3; '
+    'psql -h "$(hostname -i)" -U docker -d gis -tAc "SELECT 1"')
+_CT_DB_LOGIN_WAIT_S = 120      # after a recreate, postgis may need this long before it takes connections
+_CT_DB_CLIENTS = ('cloudtak-api-1', 'cloudtak-events-1', 'cloudtak-retention-1')
+
+
+def _cloudtak_db_login(ct_dir, wait_s=0):
+    """Does postgis accept the .env POSTGRES_PASSWORD over the network path the api uses?
+    True: yes. False: it refused it (password authentication failed). None: cannot tell (no .env
+    or password, a password we will not pass through a shell, no postgis container, postgis not
+    ready within wait_s, any other error) and None is never counted as drift (same rule as ops
+    #161). The password goes over stdin, never argv (ops #632)."""
+    try:
+        pw = _cloudtak_env_read(os.path.join(ct_dir, '.env')).get('POSTGRES_PASSWORD', '').strip()
+        if not pw or "'" in pw or '"' in pw or '\n' in pw:
+            return None
+        cid = ((_ct_docker_out(['ps', '-q', '-f', 'name=postgis']) or '').split() or [''])[0]
+        if not cid:
+            return None
+        deadline = time.time() + max(wait_s, 0)
+        while True:
+            r = subprocess.run(_sudo_wrap(['docker', 'exec', '-i', cid, 'sh', '-c', _CT_DB_LOGIN_SH]),
+                               input=pw + '\n', capture_output=True, text=True, timeout=30)
+            if r.returncode == 0 and (r.stdout or '').strip() == '1':
+                return True
+            if r.returncode == 3 and time.time() < deadline:      # not ready yet
+                time.sleep(5)
+                continue
+            if r.returncode not in (0, 3) and 'password authentication failed' in (r.stderr or ''):
+                return False
+            return None
+    except Exception:
+        return None
+
+
+def _cloudtak_db_login_heal(ct_dir, log):
+    """Set the database role to the .env password when postgis refuses it, then restart the
+    containers that hold a failed login (ops #1615). True when nothing was wrong or it is fixed,
+    False when the sync did not take. Check-before-apply: a database that accepts the password is
+    not touched."""
+    if _cloudtak_db_login(ct_dir, wait_s=_CT_DB_LOGIN_WAIT_S) is not False:
+        return True
+    log("CloudTAK's database refuses the password in .env — setting the database login to it")
+    if not _cloudtak_sync_postgis_password(ct_dir, plog=log):
+        return False
+    have = set((_ct_docker_out(['ps', '-a', '--filter', 'name=cloudtak-', '--format', '{{.Names}}']) or '').split())
+    for name in _CT_DB_CLIENTS:
+        if name in have:
+            try:
+                subprocess.run(_sudo_wrap(['docker', 'restart', name]), capture_output=True, timeout=120)
+            except Exception as e:
+                log(f"  ⚠ could not restart {name}: {e}")
+    log("✓ CloudTAK's database accepts the password in .env again; api restarted")
+    return True
+
+
 def _cloudtak_write_override_file(ct_dir):
     """Rewrite ~/CloudTAK/docker-compose.override.yml from current settings. True when it
     changed. The console-start hardening and Guard Dog's auto-repair (ops #197) both write
@@ -126745,7 +126811,7 @@ def _cloudtak_write_override_file(ct_dir):
         return False
 
 
-def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0):
+def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0, db_heal=False):
     """Force-recreate the whole CloudTAK stack, then re-apply the media patches the recreate
     wiped. A bare `docker compose` in the stack dir, so COMPOSE_FILE in .env decides the files:
     base + infra-TAK's override + TAK Portal's marketplace file + the operator's
@@ -126758,7 +126824,10 @@ def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0):
     minutes later. With wait_s > 0 a timeout is not a failure: wait up to that long for the
     running compose to end, then carry on to the heals, and let the caller's fresh drift check
     judge. 0 (the console-start path, which runs before the web server is up) keeps the old
-    behaviour: the timeout is raised."""
+    behaviour: the timeout is raised.
+    db_heal (ops #1615): after the recreate, make the database accept the .env password BEFORE the
+    heals below (they need a working api). Returns 'db' when that did not work. Guard Dog's
+    auto-repair asks for it; the console-start path leaves it to its own postgis sync."""
     if pull:
         # ops #110: an override change can carry a new postgis pin (POSTGIS_IMAGE).
         # Download it before the recreate so `up -d` doesn't spend its 240 s budget
@@ -126782,6 +126851,8 @@ def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0):
         log(f"CloudTAK recreate warning: {(r.stdout or '')[:200]}")
         return 'recreate'
     log("CloudTAK recreated with hardened port bindings")
+    if db_heal and not _cloudtak_db_login_heal(ct_dir, log):
+        return 'db'
     # v0.9.48 (Part B+C/D): recreate reverted cloudtak-media to image default —
     # re-apply the self-heal (HLS config + ephemeral-aware reaper).
     _cloudtak_etl_layer_heal(plog=log, wait=True)   # ops #969
@@ -127004,9 +127075,12 @@ def _cloudtak_stack_busy_procs():
 
 def _cloudtak_drift(ct_dir):
     """What a compose run without infra-TAK's override left behind. Returns
-    {'kind': 'recreate'|'print'|'media'|'upload'|'etl'|'', 'no_override': [names], 'print': [names],
+    {'kind': 'recreate'|'db'|'print'|'media'|'upload'|'etl'|'', 'no_override': [names], 'print': [names],
      'hls': True|False|None, 'upload': True|False|None, 'etl': True|False|None, 'media_image': str,
-     'api_ca': True|False|None}.
+     'api_ca': True|False|None, 'db_login': True|False|None}.
+    'db' (ops #1615): postgis refuses the POSTGRES_PASSWORD in .env (a database a TAK Portal job made
+    from CloudTAK's own compose file holds `docker`); the api restarts for ever. db_login None = could
+    not tell (no postgis, not ready, any other error): not drift.
     'recreate': a running CloudTAK container was created without docker-compose.override.yml
     (its compose config_files label) — image pins, console CA and the HLS profile all need the
     recreate. 'print' (ops #222): only TAK Portal's Print runs without infra-TAK's Print overlay
@@ -127021,7 +127095,8 @@ def _cloudtak_drift(ct_dir):
     file that differs from what the patch expects: not drift."""
     out = {'kind': '', 'no_override': _cloudtak_containers_without_override(ct_dir),
            'print': _cloudtak_print_drift(ct_dir),
-           'hls': None, 'upload': None, 'etl': None, 'media_image': '', 'api_ca': None}
+           'hls': None, 'upload': None, 'etl': None, 'media_image': '', 'api_ca': None,
+           'db_login': _cloudtak_db_login(ct_dir)}
     media = ((_ct_docker_out(['ps', '--filter', 'name=cloudtak-media', '--format', '{{.Names}}']) or '').split() or [''])[0]
     if media:
         chk = _ct_docker_out(['exec', '-i', media, 'sh'], timeout=25, stdin=_CT_MEDIA_CHECK_SH)
@@ -127050,6 +127125,8 @@ def _cloudtak_drift(ct_dir):
             pass
     if out['no_override']:
         out['kind'] = 'recreate'
+    elif out['db_login'] is False:
+        out['kind'] = 'db'
     elif out['print']:
         out['kind'] = 'print'
     elif out['hls'] is False:
@@ -127068,6 +127145,8 @@ def _cloudtak_drift_summary(d):
         parts.append("created without infra-TAK's compose override: " + ', '.join(d['no_override']))
     if d.get('print'):
         parts.append("Print started without infra-TAK's /print-api settings: " + ', '.join(d['print']))
+    if d.get('db_login') is False:
+        parts.append('database refuses the password in .env')
     if d.get('hls') is False:
         parts.append('HLS profile missing')
     if d.get('upload') is False:
@@ -127081,7 +127160,7 @@ def _cloudtak_drift_summary(d):
     return '; '.join(parts) or 'nothing'
 
 
-def _cloudtak_autorepair_wait_reason(ct_dir, settle_s=None):
+def _cloudtak_autorepair_wait_reason(ct_dir, settle_s=None, db_down=False):
     """Why the stack has not settled yet (so a repair now would fight whoever is changing it),
     as (reason, busy), or (None, False). TAK Portal's install is build → up --force-recreate api
     → wait for the api → image prune, all as separate commands, so: any compose/build process on
@@ -127090,7 +127169,9 @@ def _cloudtak_autorepair_wait_reason(ct_dir, settle_s=None):
     Guard Dog does not run its 30-min clock while they do (ops #230 — TAK Portal's --no-cache
     build alone took ~20 min on test6). An api that is not running is not busy: nothing is
     moving, so that wait counts. settle_s (ops #850): the api age to wait for; the job-end hook
-    passes a short one, because it already knows TAK Portal's job is over."""
+    passes a short one, because it already knows TAK Portal's job is over.
+    db_down (ops #1615): the database refuses the .env password. The api then restarts for ever, so
+    "restarting" is the fault, not a stack that is still starting: the repair must not wait for it."""
     if settle_s is None:
         settle_s = CLOUDTAK_AUTOREPAIR_SETTLE_S
     busy = _console_busy_reason()
@@ -127100,6 +127181,8 @@ def _cloudtak_autorepair_wait_reason(ct_dir, settle_s=None):
     if run:
         return f'a compose/build run is still going ({run[0][:120]})', True
     st = (_ct_docker_out(['inspect', 'cloudtak-api-1', '--format', '{{.State.Status}} {{.State.StartedAt}}']) or '').split()
+    if db_down and st and st[0] == 'restarting':
+        return None, False
     if len(st) < 2 or st[0] != 'running':
         return f"cloudtak-api-1 is not running ({st[0] if st else 'not found'})", False
     try:
@@ -127180,7 +127263,7 @@ def _cloudtak_autorepair_request(settle_s=None, job=False):
                                   f"paused repairs; it tries again by itself at {time.strftime('%H:%M', time.gmtime(_free))} UTC"}
             return {'state': 'rate_limited',
                     'detail': f'{len(tries)} automatic repairs in the last hour, so Guard Dog stopped trying'}
-        wait, busy = _cloudtak_autorepair_wait_reason(ct_dir, settle_s)
+        wait, busy = _cloudtak_autorepair_wait_reason(ct_dir, settle_s, db_down=drift.get('db_login') is False)
         if wait:
             return {'state': 'waiting', 'detail': wait, 'busy': busy}
         rec[_key] = tries + [now]
@@ -127243,7 +127326,18 @@ def _cloudtak_autorepair_run(ct_dir, drift):
     try:
         first = drift
         for _pass in range(CLOUDTAK_AUTOREPAIR_PASSES):
-            if drift['kind'] == 'recreate':
+            if drift['kind'] == 'db' or (drift.get('db_login') is False and drift['kind'] != 'recreate'):
+                # ops #1615: the database refuses the .env password (a TAK Portal job made it with
+                # CloudTAK's own `docker`). No recreate changes that; set the role, restart the api,
+                # then put back what an api restart rewrites.
+                if not _cloudtak_db_login_heal(ct_dir, _log):
+                    why = 'the database did not take the password in .env'
+                else:
+                    _cloudtak_etl_layer_heal(plog=_log, wait=True)
+                    _cloudtak_upload_limit_heal(plog=_log, wait=True)
+            if why:
+                pass
+            elif drift['kind'] == 'recreate':
                 _p = _ct_recreate_pending()
                 _ct_recreate_arm(tries=int((_p or {}).get('tries') or 0) + 1)   # ops #175: survives a kill
                 if _cloudtak_write_override_file(ct_dir):
@@ -127251,8 +127345,10 @@ def _cloudtak_autorepair_run(ct_dir, drift):
                 _cloudtak_ensure_custom_compose(ct_dir, _log)
                 _patch_cloudtak_minio_registry(ct_dir)
                 _patch_cloudtak_compose_ports(ct_dir)
-                stage = _cloudtak_recreate_and_heal(ct_dir, _log, pull=True, wait_s=CLOUDTAK_AUTOREPAIR_COMPOSE_WAIT_S)
+                stage = _cloudtak_recreate_and_heal(ct_dir, _log, pull=True, wait_s=CLOUDTAK_AUTOREPAIR_COMPOSE_WAIT_S,
+                                                    db_heal=True)   # ops #1615
                 why = {'recreate': 'docker compose up --force-recreate failed',
+                       'db': 'the database did not take the password in .env',
                        'heal': 'the HLS profile did not re-apply'}.get(stage, '')
             elif drift['kind'] == 'media' or drift.get('hls') is False:
                 why = '' if _cloudtak_media_hls_heal(plog=_log, wait=True) else 'the HLS profile did not re-apply'
@@ -127310,11 +127406,14 @@ def _cloudtak_autorepair_notify(before, after):
         done = {'recreate': "rewrote infra-TAK's compose override and recreated CloudTAK with it (TAK "
                             "Portal's compose file and docker-compose.custom.yml kept), then re-applied "
                             "the HLS profile",
+                'db': "set the CloudTAK database login to the password in .env and restarted the api",
                 'print': "restarted TAK Portal's Print (cloudtak-print) on 127.0.0.1:5010 for /print-api",
                 'upload': "re-applied the 25G tileset upload limit to the CloudTAK api's nginx",
                 'etl': "re-applied the fix that lets an admin save the schedule and login of a server-wide "
                        "ETL layer (restarted the CloudTAK api once)"
                 }.get(before['kind'], 're-applied the HLS profile to cloudtak-media')
+        if before.get('db_login') is False and before['kind'] != 'db':
+            done += "; set the CloudTAK database login to the password in .env and restarted the api"   # ops #1615
         line = (f"{datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')} | cloudtak-watch | repaired automatically, "
                 f"nothing to do (likely a TAK Portal marketplace install) | "
                 f"Found: {_cloudtak_drift_summary(before)} | Done: {done} | "
