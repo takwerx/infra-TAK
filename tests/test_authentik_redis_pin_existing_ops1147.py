@@ -40,7 +40,7 @@ _WANT = {'_yaml_duplicate_keys', '_ensure_authentik_compose_patches', '_authenti
          '_authentik_volume_is_docker_socket', '_authentik_strip_docker_socket'}   # the last two: ops #1103, called by the patcher
 _HELPER = '_authentik_redis_image_target'   # added by the fix; optional here so the base branch fails on behaviour
 
-PIN = 'docker.io/library/redis:8.10.3-alpine'
+PIN = 'docker.io/library/redis:8.12.0-alpine'    # ops #1525: was 8.10.3
 PG_CMD = 'postgres -c max_connections=300 -c shared_buffers=2GB -c effective_cache_size=6GB'
 
 
@@ -180,6 +180,8 @@ def test_second_run_changes_nothing(tmp_path):
     'docker.io/library/redis:alpine', 'library/redis:alpine', '"redis:alpine"',
     'docker.io/library/redis:7.0.10', 'docker.io/library/redis:8.10.2-alpine', 'redis:8.10.2-alpine',
     'redis:7.4.1-alpine', 'redis:8.9.9',
+    'docker.io/library/redis:8.10.3-alpine', 'redis:8.10.3-alpine',   # the pin before ops #1525: every 10.4.9 / 10.4.10 box
+    'redis:8.10.4', 'redis:8.11.0-alpine',
 ])
 def test_floating_tags_and_older_pins_move_to_the_pin(image):
     assert TARGET(image) == PIN, image
@@ -187,10 +189,10 @@ def test_floating_tags_and_older_pins_move_to_the_pin(image):
 
 @pytest.mark.parametrize('image', [
     PIN,                                   # already the pin
-    'redis:8.10.3-alpine',                 # the pin in the short form: no pointless recreate
-    'redis:8.12.0-alpine',                 # newer than the pin: never a downgrade
+    'redis:8.12.0-alpine',                 # the pin in the short form: no pointless recreate
+    'redis:8.14.0-alpine',                 # newer than the pin (made up, none exists yet): never a downgrade
     'redis:9.0.0-alpine',
-    'redis:8.10.4',
+    'redis:8.12.1',
     'valkey/valkey:8-alpine',              # not the redis image: the operator's choice
     'registry.example.com/mirror/redis:alpine',
     'redis@sha256:' + 'a' * 64,            # a digest pin is exact
@@ -213,10 +215,10 @@ def test_a_compose_already_on_the_pin_is_not_rewritten(tmp_path):
 
 def test_a_newer_redis_is_not_downgraded(tmp_path):
     f = tmp_path / 'docker-compose.yml'
-    f.write_text(_compose('docker.io/library/redis:8.12.0-alpine'))
+    f.write_text(_compose('docker.io/library/redis:8.14.0-alpine'))
     changed, log = _patch(f)
     assert not changed, log
-    assert yaml.safe_load(f.read_text())['services']['redis']['image'] == 'docker.io/library/redis:8.12.0-alpine'
+    assert yaml.safe_load(f.read_text())['services']['redis']['image'] == 'docker.io/library/redis:8.14.0-alpine'
 
 
 def test_a_compose_with_no_redis_service_still_gets_the_pin(tmp_path):
