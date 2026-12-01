@@ -374,7 +374,7 @@ body{display:flex;flex-direction:row;min-height:100vh}
 {% endif %}
 </div>
 {% if host.id == 'tak_db' %}<button type="button" id="dbs-card-pg-btn" onclick="event.stopPropagation();dbsUpdatePostgres()" title="Install the PostgreSQL security update on this server and restart PostgreSQL. TAK Server is briefly without its database and reconnects by itself" style="display:none;margin-top:8px;margin-right:6px;padding:4px 10px;background:rgba(234,179,8,0.12);color:var(--yellow);border:1px solid rgba(234,179,8,0.35);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">&#9888; Update PostgreSQL</button><button type="button" id="dbs-card-updates-btn" data-dbs-updates-btn="1" onclick="event.stopPropagation();dbsCardInstallUpdates()" title="Install this server's updates — does not upgrade Ubuntu, and TAK Server stays up" style="display:none;margin-top:8px;margin-right:6px;padding:4px 10px;background:rgba(234,179,8,0.12);color:var(--yellow);border:1px solid rgba(234,179,8,0.35);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">&#9888; Updates needed</button><button type="button" id="dbs-card-reboot-btn" onclick="event.stopPropagation();dbsOpenReboot()" title="Reboot this server any time — TAK Server stays up and reconnects by itself" style="margin-top:8px;margin-right:6px;padding:4px 10px;background:rgba(234,179,8,0.12);color:var(--yellow);border:1px solid rgba(234,179,8,0.35);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">Reboot&hellip;</button>{% endif %}
-<button type="button" onclick="event.stopPropagation();toggleResourceBreakdown('{{ host.id }}')" style="margin-top:8px;padding:4px 10px;background:rgba(59,130,246,0.15);color:var(--cyan);border:1px solid var(--border);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">What&#39;s using CPU/RAM?</button>
+<button type="button" onclick="event.stopPropagation();toggleResourceBreakdown({{ (host.id or '')|string|tojson|forceescape }})" style="margin-top:8px;padding:4px 10px;background:rgba(59,130,246,0.15);color:var(--cyan);border:1px solid var(--border);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">What&#39;s using CPU/RAM?</button>
 <div id="resource-breakdown-{{ host.id }}" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid var(--border);background:var(--bg-card);font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--text-dim)"></div>
 </div>
 {% endfor %}
@@ -536,13 +536,15 @@ async function toggleUU(cb){
 }
 /* ops #827: escapes & < > " ' so the result is safe in text and in a quoted attribute */
 function escapeHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+// ops #897: a value for an inline handler goes in as a JSON string, then HTML-escaped.
+function jsArg(v){return escapeHtml(JSON.stringify(v==null?'':String(v)));}
 function formatRamGb(memPct,totalRamGb){if(totalRamGb==null)return '';var gb=(Number(memPct||0)/100)*totalRamGb;return gb.toFixed(2)+' GB';}
 function cpuColor(pct){var n=Number(pct||0);if(n>=80)return 'var(--red)';if(n>=50)return '#eab308';return 'var(--green)';}
 function normCpu(rawPct,vcpus){return vcpus>1?rawPct/vcpus:rawPct;}
 function diskIoColor(mbs){var m=Number(mbs||0);if(m>=200)return 'var(--green)';if(m>=80)return '#eab308';return 'var(--red)';}
 function renderResourceBreakdown(div,data,hostId){
     var err=data.error,cpuTop=data.cpu_top,memTop=data.mem_top,totalRamGb=data.total_ram_gb,processor=data.processor,vcpuCount=data.vcpu_count,diskWrite=data.disk_io_write_mbs,diskSrc=data.disk_io_source,speedWrite=data.disk_speed_test_write_mbs,speedErr=data.disk_speed_test_error;
-    var refreshBtn=`<button onclick="refreshResourceBreakdown('${hostId}')" style="margin-bottom:8px;padding:3px 10px;background:rgba(59,130,246,0.15);color:var(--cyan);border:1px solid var(--border);border-radius:6px;font-size:10px;cursor:pointer">&#8635; Refresh</button>`;
+    var refreshBtn=`<button onclick="refreshResourceBreakdown(${jsArg(hostId)})" style="margin-bottom:8px;padding:3px 10px;background:rgba(59,130,246,0.15);color:var(--cyan);border:1px solid var(--border);border-radius:6px;font-size:10px;cursor:pointer">&#8635; Refresh</button>`;
     if(err){div.innerHTML=refreshBtn+'<br><span style="color:var(--red)">'+escapeHtml(err)+'</span>';return;}
     var tbl='width:100%;border-collapse:collapse;font-size:10px;text-align:left',th='padding:2px 8px 2px 0;color:var(--cyan);font-weight:600;border-bottom:1px solid var(--border)',td='padding:2px 8px 2px 0;border-bottom:1px solid rgba(255,255,255,0.06)',r='text-align:right';
     var html=refreshBtn;

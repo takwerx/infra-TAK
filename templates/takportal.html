@@ -140,7 +140,7 @@
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">
 <div class="svc-grid">
 {% for c in container_info.containers %}
-<div class="svc-card" onclick="filterLogs('{{ c.service }}')" style="cursor:pointer;border-color:{{ 'var(--red)' if ('unhealthy' in c.status or 'Up' not in c.status) else 'var(--green)' }}" id="svc-{{ c.name }}" title="compose service: {{ c.service }}"><div class="svc-name">{{ c.name }}</div><div class="svc-status" style="color:{{ 'var(--red)' if ('unhealthy' in c.status or 'Up' not in c.status) else 'var(--green)' }}">● {{ c.status or 'not running' }}</div></div>
+<div class="svc-card" onclick="filterLogs({{ (c.service or '')|string|tojson|forceescape }})" style="cursor:pointer;border-color:{{ 'var(--red)' if ('unhealthy' in c.status or 'Up' not in c.status) else 'var(--green)' }}" id="svc-{{ c.name }}" title="compose service: {{ c.service }}"><div class="svc-name">{{ c.name }}</div><div class="svc-status" style="color:{{ 'var(--red)' if ('unhealthy' in c.status or 'Up' not in c.status) else 'var(--green)' }}">● {{ c.status or 'not running' }}</div></div>
 {% endfor %}
 <div class="svc-card" onclick="filterLogs('')" style="cursor:pointer" id="svc-all"><div class="svc-name">all containers</div><div class="svc-status" style="color:var(--text-dim)">● combined</div></div>
 </div>

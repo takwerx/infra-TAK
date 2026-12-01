@@ -232,6 +232,7 @@ class Box:
                 'CLOUDTAK_AUTOREPAIR_COMPOSE_WAIT_S', '_CLOUDTAK_COMPOSE_UP_RE',   # ops #889
                 'CLOUDTAK_JOBEND_POLL_S', *_present('CLOUDTAK_AUTOREPAIR_PASSES', 'CLOUDTAK_AUTOREPAIR_RECHECK_S',
                                                     'CLOUDTAK_AUTOREPAIR_JOB_MAX_PER_HOUR'),   # ops #1358   # ops #1018
+                *_present('_CT_DB_LOGIN_SH', '_CT_DB_LOGIN_WAIT_S', '_CT_DB_CLIENTS'),   # ops #1615
                 '_CLOUDTAK_AUTOREPAIR_RECORD', '_CLOUDTAK_COMPOSE_BUSY_RE',
                 '_CLOUDTAK_PORTAL_JOB_RE',   # ops #850: TAK Portal's helper counts as a stack change
                 'cloudtak_autorepair_status', '_cloudtak_autorepair_lock')]
@@ -242,6 +243,8 @@ class Box:
                 '_ct_recreate_pending', '_ct_recreate_arm', '_ct_recreate_clear', '_ct_etl_stale',   # ops #969
                 '_ct_docker_out', '_ct_wait_compose_idle', '_cloudtak_override_services', '_cloudtak_containers_without_override',
                 '_cloudtak_write_override_file', '_cloudtak_recreate_and_heal',
+                *_present('_cloudtak_db_login', '_cloudtak_db_login_heal',      # ops #1615
+                          '_cloudtak_sync_postgis_password'),
                 '_cloudtak_drift', '_cloudtak_drift_summary', '_cloudtak_stack_busy_procs',
                 '_cloudtak_autorepair_wait_reason',
                 '_cloudtak_autorepair_record', '_cloudtak_autorepair_record_save',
