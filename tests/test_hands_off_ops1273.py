@@ -295,6 +295,62 @@ def test_the_watchdog_that_restarts_authentik_server_does_nothing_for_a_hands_of
     assert src.index("_module_hands_off('authentik'") < src.index("'docker', 'restart', 'authentik-server-1'")
 
 
+def _container_ns(hands_off):
+    ns, out = _helpers({'hands_off_modules': hands_off})
+    exec(compile(_src('_hands_off_container'), 'app.py', 'exec'), ns)
+    return ns, out
+
+
+def test_a_container_belongs_to_its_module_by_name():
+    ns, _ = _container_ns(['authentik', 'cloudtak', 'takportal'])
+    f = ns['_hands_off_container']
+    assert all(f(n) for n in ('authentik-server-1', 'authentik-ldap-1', 'cloudtak-api-1', 'tak-portal', 'tak-portal-postgres'))
+    assert not any(f(n) for n in ('nodered', 'mediamtx', 'caddy', '', None))
+    ns, _ = _container_ns(['cloudtak'])
+    assert ns['_hands_off_container']('cloudtak-api-1') and not ns['_hands_off_container']('authentik-server-1')
+
+
+def _run_sweep(hands_off):
+    """Run _post_update_service_recovery_sweep against a fake Docker with four stopped containers."""
+    ns, _ = _container_ns(hands_off)
+    started, said = [], []
+
+    class R:
+        def __init__(self, out='', rc=0):
+            self.stdout, self.stderr, self.returncode = out, '', rc
+
+    class FakeSub:
+        TimeoutExpired = type('TimeoutExpired', (Exception,), {})
+
+        @staticmethod
+        def run(cmd, **k):
+            if cmd[:3] == ['docker', 'ps', '-a']:
+                return R('authentik-server-1\texited\ncloudtak-api-1\texited\ntak-portal\texited\nnodered\texited\n')
+            if cmd[:2] == ['docker', 'start']:
+                started.append(cmd[2])
+                return R()
+            return R('disabled', 1)    # systemctl: nothing enabled
+    ns.update({'subprocess': FakeSub, '_sudo_wrap': lambda c: c})
+    exec(compile(_src('_post_update_service_recovery_sweep'), 'app.py', 'exec'), ns)
+    ns['_post_update_service_recovery_sweep'](said.append)
+    return started, said
+
+
+def test_the_post_update_sweep_starts_every_stopped_module_when_nothing_is_hands_off():
+    started, _ = _run_sweep([])
+    assert sorted(started) == ['authentik-server-1', 'cloudtak-api-1', 'nodered', 'tak-portal']
+
+
+def test_the_post_update_sweep_leaves_a_stopped_hands_off_module_stopped():
+    started, said = _run_sweep(['authentik', 'takportal'])
+    assert sorted(started) == ['cloudtak-api-1', 'nodered']
+    assert sum('Hands off: not starting' in l for l in said) == 2
+
+
+def test_boot_recovery_reports_a_stopped_hands_off_module_but_does_not_start_it():
+    assert "'repair': not _hands_off_container(name)" in _src('_boot_recovery_probe')
+
+
 def test_the_post_update_authentik_blocks_and_compose_heals_are_guarded():
     s = _src('_post_update_auto_deploy')
     for key, what in (('authentik', 'the post-update Authentik fixes and tunings'),

@@ -57732,6 +57732,15 @@ def _hands_off_pg_stacks(stacks=None, what='the post-update PostgreSQL security 
                  if not _hands_off_skip(st[0], what))
 
 
+def _hands_off_container(name):
+    """ops #1273: True when `name` is a container of a module that is set to hands off (by name prefix:
+    authentik-*, cloudtak-*, tak-portal*/takportal*). Never raises."""
+    n = name or ''
+    key = ('authentik' if n.startswith('authentik-') else 'cloudtak' if n.startswith('cloudtak-')
+           else 'takportal' if n.startswith(('tak-portal', 'takportal')) else '')
+    return bool(key) and _module_hands_off(key)
+
+
 def _hands_off_sync_guarddog(settings=None):
     """Write the module list Guard Dog's shell scripts read. Nothing to do without Guard Dog's state
     folder. Idempotent. Returns True when the file is in step with settings."""
@@ -119488,7 +119497,7 @@ def _boot_recovery_probe(run=None):
                 if policy not in ('always', 'unless-stopped'):
                     continue
                 if state in ('exited', 'created', 'dead', 'paused'):
-                    down.append({'kind': 'container', 'name': name, 'detail': state, 'repair': True})
+                    down.append({'kind': 'container', 'name': name, 'detail': state, 'repair': not _hands_off_container(name)})
                 elif state == 'restarting':
                     down.append({'kind': 'container', 'name': name, 'detail': 'restarting', 'repair': False})
     except Exception:
@@ -133889,6 +133898,9 @@ def _post_update_service_recovery_sweep(plog):
                 if not name or not any(name.startswith(p) for p in infra_prefixes):
                     continue
                 if state in ('exited', 'created', 'dead'):
+                    if _hands_off_container(name):
+                        plog(f"  Hands off: not starting {name} (its module is set to hands off)")
+                        continue
                     start_r = subprocess.run(
                         _sudo_wrap(['docker', 'start', name]), capture_output=True, text=True, timeout=60
                     )
