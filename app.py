@@ -88057,6 +88057,8 @@ def _ak_ldap_cache_watch_tick(plog):
     st = _ak_ldap_cache_watch
     if _console_update_in_progress():
         return False
+    if _module_hands_off('authentik'):   # ops #1273: the flush changes the outpost's bind mode
+        return False
     left = (load_settings().get('ak_ldap_cache_flush') or {}).get('restore')
     if left:
         settings = load_settings()
@@ -89785,6 +89787,9 @@ def _authentik_channels_pool_watchdog_loop():
             if _settings.get('channels_pool_watchdog_disabled'):
                 _wt.sleep(120)
                 continue
+            if _module_hands_off('authentik', _settings):   # ops #1273: it restarts Authentik's server
+                _wt.sleep(120)
+                continue
             if not os.path.exists(os.path.expanduser('~/authentik/docker-compose.yml')):
                 _wt.sleep(120)
                 continue
@@ -90567,6 +90572,9 @@ def _authentik_ldap_sa_bind_watchdog_loop():
             if _settings.get('ldap_sa_watchdog_disabled'):
                 _wt.sleep(300)
                 continue
+            if _module_hands_off('authentik', _settings):   # ops #1273: it recreates Authentik's LDAP outpost
+                _wt.sleep(300)
+                continue
             if not os.path.exists(os.path.expanduser('~/authentik/.env')):
                 _wt.sleep(300)
                 continue
@@ -91032,7 +91040,7 @@ def _takportal_mapsync_watchdog_loop():
     _last_channels = None
     while True:
         try:
-            if not load_settings().get('takportal_mapsync_disabled'):
+            if not load_settings().get('takportal_mapsync_disabled') and not _module_hands_off('takportal'):   # ops #1273
                 _items = _tak_channel_items()
                 _now = None if _items is None else frozenset(g['name'] for g in _items)
                 if _tick % _full_every == 0 or (_now is not None and _now != _last_channels):

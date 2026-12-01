@@ -265,6 +265,36 @@ def test_the_mediamtx_converge_does_not_refresh_a_hands_off_cloudtaks_override()
     assert _ancestors_with_guard(fn, calls[0]), 'the CloudTAK override refresh runs for a hands-off CloudTAK'
 
 
+# The console's own background watchdogs (found by the Guard Dog box test on Dec 1: Guard Dog changed
+# nothing for a hands-off Authentik, but the console's pool watchdog restarted authentik-server-1 21 s
+# later). A watchdog thread keeps running, so the check is made on EVERY tick, not once at start.
+WATCHDOGS = {
+    '_authentik_channels_pool_watchdog_loop': 'authentik',   # restarts authentik-server-1, resizes the pool
+    '_authentik_ldap_sa_bind_watchdog_loop': 'authentik',    # re-sets the service account, recreates the LDAP outpost
+    '_takportal_mapsync_watchdog_loop': 'takportal',         # re-writes the portal's map channels
+    '_ak_ldap_cache_watch_tick': 'authentik',                # flips the LDAP outpost's bind mode
+}
+
+
+@pytest.mark.parametrize('fn_name,key', sorted(WATCHDOGS.items()))
+def test_each_background_watchdog_checks_hands_off_on_every_tick(fn_name, key):
+    fn = _func(fn_name)
+    calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call) and getattr(c.func, 'id', '') == '_module_hands_off'
+             and c.args and isinstance(c.args[0], ast.Constant) and c.args[0].value == key]
+    assert calls, f'{fn_name} never asks whether {key} is hands off'
+    loops = [n for n in ast.walk(fn) if isinstance(n, ast.While)]
+    if loops:   # a thread loop: the question has to sit inside the loop, so a switch turned on later is seen
+        inside = {id(c) for w in loops for c in ast.walk(w)}
+        assert any(id(c) in inside for c in calls), f'{fn_name} asks only once, outside its loop'
+
+
+def test_the_watchdog_that_restarts_authentik_server_does_nothing_for_a_hands_off_authentik():
+    # the check comes BEFORE the first restart in the loop body
+    fn = _func('_authentik_channels_pool_watchdog_loop')
+    src = ast.get_source_segment(APP, fn)
+    assert src.index("_module_hands_off('authentik'") < src.index("'docker', 'restart', 'authentik-server-1'")
+
+
 def test_the_post_update_authentik_blocks_and_compose_heals_are_guarded():
     s = _src('_post_update_auto_deploy')
     for key, what in (('authentik', 'the post-update Authentik fixes and tunings'),
