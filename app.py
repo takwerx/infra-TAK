@@ -85363,8 +85363,18 @@ _PGB_SWAP_LDAP_STABLE_S = 45
 _PGB_SWAP_LDAP_EVERY_S = 5
 
 
+def _ldap_outpost_url():
+    """Where TAK Server (this console's box) reaches the LDAP outpost: this box, or the second
+    server when Authentik runs there (ops #1613). Before, every probe below read 127.0.0.1 and
+    could never pass on a second-server layout, so the TAK client heal after an outpost
+    recreate waited out its 120 s and gave up."""
+    cfg = _remote_authentik_cfg()
+    host = (cfg.get('remote', {}).get('host') or '').strip() if cfg else ''
+    return f'ldap://{host or "127.0.0.1"}:389'
+
+
 def _authentik_ldap_sa_group_probe(ldap_pass):
-    """One live LDAP check through the LOCAL outpost, the way TAK Server uses it: bind as
+    """One live LDAP check through the outpost, the way TAK Server uses it: bind as
     adm_ldapservice and read every user's memberOf. Password is never logged.
 
     Returns (bound, tak_groups, detail): `bound` is a real bind + search (rc 0, or 4 =
@@ -85373,7 +85383,7 @@ def _authentik_ldap_sa_group_probe(ldap_pass):
     """
     try:
         r = subprocess.run(
-            ['ldapsearch', '-x', '-H', 'ldap://127.0.0.1:389',
+            ['ldapsearch', '-x', '-H', _ldap_outpost_url(),
              '-D', 'cn=adm_ldapservice,ou=users,dc=takldap', '-w', ldap_pass,
              '-b', 'ou=users,dc=takldap', '-s', 'one', '-z', '500', '(objectClass=*)', 'memberOf'],
             capture_output=True, text=True, timeout=20)
@@ -85640,7 +85650,7 @@ def _ldap_users_tak_groups(ldap_pass, cns=None):
     for search in searches:
         try:
             r = subprocess.run(
-                ['ldapsearch', '-LLL', '-x', '-o', 'ldif-wrap=no', '-H', 'ldap://127.0.0.1:389',
+                ['ldapsearch', '-LLL', '-x', '-o', 'ldif-wrap=no', '-H', _ldap_outpost_url(),
                  '-D', 'cn=adm_ldapservice,ou=users,dc=takldap', '-w', ldap_pass,
                  '-b', 'ou=users,dc=takldap', '-s', 'one'] + search + ['memberOf'],
                 capture_output=True, text=True, timeout=20)

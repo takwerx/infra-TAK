@@ -441,6 +441,18 @@ def test_the_failure_text_is_empty_for_a_one_server_box(load):
     assert load(remote=False).ns['_remote_ldap_route_hint']() == ''
 
 
+def test_the_tak_heal_probes_the_second_server_not_loopback(load):
+    # `_authentik_ldap_sa_group_probe` and `_ldap_users_tak_groups` read ldap://127.0.0.1:389, so on a
+    # second-server layout the TAK client heal after an outpost recreate could never pass.
+    for remote, url in ((True, f'ldap://{HOST}:389'), (False, 'ldap://127.0.0.1:389')):
+        box = load(remote=remote)
+        exec(compile(_segment('_ldap_outpost_url'), 'app.py', 'exec'), box.ns)
+        assert box.ns['_ldap_outpost_url']() == url
+    for fn in ('_authentik_ldap_sa_group_probe', '_ldap_users_tak_groups'):
+        src = _segment(fn)
+        assert '_ldap_outpost_url()' in src and 'ldap://127.0.0.1:389' not in src
+
+
 @pytest.mark.parametrize('fn, needle', [
     ('_ensure_authentik_webadmin', "_remote_ldap_route_hint(ak_cfg)"),
     ('_authentik_deploy_final_verify_ldap_sa', '_remote_ldap_route_hint()'),
