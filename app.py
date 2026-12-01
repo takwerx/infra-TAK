@@ -61480,6 +61480,36 @@ def _cloudtak_compose_run(cloudtak_dir, args, timeout=600):
         return 1, str(e)[:300]
 
 
+# ops #1614: `docker compose up -d` can lose a container it has just recreated. Seen on test12
+# (Ubuntu 24.04, Compose v5.8.0, CloudTAK 14.5.1 -> 14.6.0, Dec 1, 2026): "Container cloudtak-api-1
+# Recreated", then "Error response from daemon: No such container: <id>", exit 1. The Update rolled
+# back and the customer saw "failed, undone". Pressed again a minute later with nothing changed, it
+# worked. `up -d` converges: the second call creates or starts whatever the first one lost. So
+# this one daemon message gets one more try before the Update gives up and rolls back.
+_COMPOSE_LOST_CONTAINER_RE = re.compile(r'No such container: [0-9a-f]{12,64}', re.I)
+
+
+def _compose_up_lost_container(out):
+    """True when `docker compose up -d` output shows the daemon lost a container mid-start."""
+    return bool(out) and bool(_COMPOSE_LOST_CONTAINER_RE.search(str(out)))
+
+
+def _compose_up_with_retry(run_up, plog, wait=5, sleep=None):
+    """Run `run_up()` -> (rc, out). If it fails with the lost-container message, log it and run it
+    once more. Any other failure, and a second failure, is returned as it is so the caller's
+    rollback runs exactly as before. Returns (rc, out)."""
+    rc, out = run_up()
+    if rc != 0 and _compose_up_lost_container(out):
+        plog("  The Docker daemon lost a container while docker compose was starting it "
+             f"({_update_error_line(out)[:160]}). Trying docker compose up -d once more.")
+        (sleep or time.sleep)(wait)
+        rc2, out2 = run_up()
+        if rc2 == 0:
+            plog("  ✓ The second docker compose up -d worked.")
+        return rc2, out2
+    return rc, out
+
+
 def _cloudtak_legacy_minio_image(cloudtak_dir):
     """A LOCAL image that can still read .docker-store, or ''.
 
@@ -66640,7 +66670,11 @@ def run_cloudtak_update():
             _migrated_now = _had_minio_store and not _ssh_probe(remote_cfg, _r_store_sh, timeout=20)[0]
             plog("")
             plog("━━━ Restarting on the new build ━━━")
-            ok, out = _ssh_probe(remote_cfg, f"cd ~/CloudTAK && {dcc} up -d", timeout=1800)
+            def _remote_up():   # ops #1614: (rc, out) so the retry helper is shared with the local branch
+                _ok, _o = _ssh_probe(remote_cfg, f"cd ~/CloudTAK && {dcc} up -d", timeout=1800)
+                return (0 if _ok else 1), _o
+            _rrc, out = _compose_up_with_retry(_remote_up, plog)
+            ok = (_rrc == 0)
             if not ok:
                 # ops #133: same rollback as the local branch (ops #129), over SSH.
                 _why = _update_error_line(out) or 'docker compose up -d failed'
@@ -66784,7 +66818,8 @@ def run_cloudtak_update():
             _migrated_now = _had_minio_store and not os.path.isdir(os.path.join(cloudtak_dir, '.docker-store'))
             plog("")
             plog("━━━ Restarting on the new build ━━━")
-            _urc, _uout = _cloudtak_compose_run(cloudtak_dir, ['up', '-d'], timeout=1800)
+            _urc, _uout = _compose_up_with_retry(
+                lambda: _cloudtak_compose_run(cloudtak_dir, ['up', '-d'], timeout=1800), plog)   # ops #1614
             for _l in _uout.strip().splitlines()[-12:]:
                 plog(f"  {_l}")
             if _urc != 0:
