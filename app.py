@@ -57511,8 +57511,9 @@ const trim = (u) => String(u || '').trim().replace(/\/+$/, '');
   const url = trim(s.CLOUDTAK_API_URL);
   const fps = Array.isArray(inp.ours_fps) ? inp.ours_fps.map(String) : [];
   const ours = !!cur && fps.includes(sha(cur));
+  const current = !!cur && !!inp.fp && sha(cur) === String(inp.fp);
   const url_ours = !!url && (url === trim(inp.url) || (!!inp.old_url && url === trim(inp.old_url)));
-  const info = { ok: true, supported: true, has_token: !!stored, readable, ours, url_set: !!url, url_ours, url_is: !!url && url === trim(inp.url) };
+  const info = { ok: true, supported: true, has_token: !!stored, readable, ours, current, url_set: !!url, url_ours, url_is: !!url && url === trim(inp.url) };
   if (inp.action === 'probe') return out(info);
   const tokenOk = !stored || ours;
   const urlOk = !url || url_ours;
@@ -57612,9 +57613,10 @@ def _cloudtak_api_ours_fps(state):
     our token name. TAK Portal's saved token is ours only when its hash is in this list, so a state
     lost in a rollback or a restore does not turn our own token into a stranger's."""
     fps = []
-    fp = state.get('token_fp') if isinstance(state, dict) else None
-    if isinstance(fp, str) and _CLOUDTAK_API_FP_RE.fullmatch(fp):
-        fps.append(fp)
+    mine = ([state.get('token_fp')] + list(state.get('prev_fps') or [])) if isinstance(state, dict) else []
+    for fp in mine:       # prev_fps: tokens of ours already deleted in CloudTAK, so a restored old portal file is still ours
+        if isinstance(fp, str) and _CLOUDTAK_API_FP_RE.fullmatch(fp) and fp not in fps:
+            fps.append(fp)
     for r in (_cloudtak_api_rows('') or []):
         if isinstance(r.get('fp'), str) and _CLOUDTAK_API_FP_RE.fullmatch(r['fp']) and r['fp'] not in fps:
             fps.append(r['fp'])
@@ -57623,7 +57625,8 @@ def _cloudtak_api_ours_fps(state):
 
 def _cloudtak_api_portal_req(action, state, url, **extra):
     old_url = state.get('url') if isinstance(state, dict) and isinstance(state.get('url'), str) else ''
-    req = {'action': action, 'url': url, 'old_url': old_url, 'ours_fps': _cloudtak_api_ours_fps(state)}
+    cur = state.get('token_fp') if isinstance(state, dict) and isinstance(state.get('token_fp'), str) else ''
+    req = {'action': action, 'url': url, 'old_url': old_url, 'fp': cur, 'ours_fps': _cloudtak_api_ours_fps(state)}
     req.update(extra)
     return req
 
@@ -57697,7 +57700,7 @@ def _cloudtak_api_is_good(state, ctx):
             or state.get('secret_fp') != _cloudtak_api_fp(ctx['secret'], 'infratak-cloudtak-api:')):
         return False
     probe = ctx.get('probe') or {}
-    if not (probe.get('ours') and probe.get('url_is')):
+    if not (probe.get('current') and probe.get('url_is')):       # the portal holds THIS token, not an older one of ours
         return False
     rows = _cloudtak_api_rows(" and encode(sha256(convert_to(token, 'UTF8')), 'hex') = '" + fp + "'")
     if rows is None:
@@ -57750,9 +57753,13 @@ def _cloudtak_api_mint(ctx, state=None):
         if saved.get('foreign'):
             return {'status': 'skipped', 'reason': _CLOUDTAK_API_FOREIGN, 'foreign': True}
         return {'status': 'error', 'reason': 'The token could not be saved in TAK Portal.'}
+    prev = []
+    if isinstance(state, dict):
+        prev = [f for f in ([state.get('token_fp')] + list(state.get('prev_fps') or []))
+                if isinstance(f, str) and _CLOUDTAK_API_FP_RE.fullmatch(f) and f != fp][:5]
     _cloudtak_api_set(state={'owner': owner, 'url': ctx['url'], 'version': ctx['version'], 'token_fp': fp,
                              'secret_fp': _cloudtak_api_fp(secret, 'infratak-cloudtak-api:'),
-                             'minted_at': int(time.time())})
+                             'prev_fps': prev, 'minted_at': int(time.time())})
     # The new one is saved and checked; now the earlier one of ours goes (never piled up).
     _cloudtak_api_delete_rows(secret, " and encode(sha256(convert_to(token, 'UTF8')), 'hex') <> '" + fp + "'")
     audit('cloudtak:takportal-token', 'saved in TAK Portal')

@@ -17,28 +17,26 @@
 """The CloudTAK API token TAK Portal needs (ops #1441).
 
 TAK Portal installs CloudTAK plugins through CloudTAK's admin API and needs a token. The console
-mints it (a short-lived JWT of a real CloudTAK admin makes CloudTAK create an `etl.` token) and
-hands it to the broker, which writes one fixed root-only file that a `cloudtak-api` verb of TAK
-Portal's helper reads. Security's conditions 1 to 9 are the tests below:
+mints it (a short-lived JWT of a real CloudTAK admin makes CloudTAK create an `etl.` token) and puts
+it into TAK Portal's own CloudTAK setting by running the portal's OWN `saveToken` inside its
+container. Security's conditions (Nov 28: 1 to 9; Dec 1: S1 to S8) are the tests below.
 
-  (a) the broker op takes only the checked fields and refuses every bad shape
-  (b) the file is root-only 0600 and an interrupted write leaves the old file whole
-  (c) the token never reaches an audit line, a Denied text, a console log or any API answer
-  (d) TAK Portal and CloudTAK uninstall remove the file and the token
-  (e) infra-TAK never writes `proxy::whitelist` or `/api/plugin` (the handoff's must-not-undo list)
-  + the console side: owner is a real admin, a good token is kept, a bad one is replaced, nothing
-    is minted for CloudTAK < 14.2, a remote CloudTAK, no https name, no TAK Portal grant.
+The script that runs in the portal container is the shipped one (`_CLOUDTAK_API_PORTAL_JS`), run
+with node against a stand-in TAK Portal tree built in a temp folder. The stand-in has the same
+contract as TAK Portal 2.1.x (verified on its source): settings.json with a `v1:` AES-256-GCM
+key in the same file, `saveToken` that checks the `etl.` shape and encrypts, an atomic
+`saveSettings`, and an outbound guard that lets only configured or explicitly allowed hosts through.
+CloudTAK and the console's settings are faked.
 """
 
 import ast
 import hashlib
-import importlib.util
 import json
-import logging
 import os
 import pathlib
 import re
-import stat
+import shutil
+import subprocess
 import types
 
 import pytest
@@ -47,310 +45,159 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
 
+pytestmark = pytest.mark.skipif(shutil.which('node') is None, reason='these tests run the shipped script with node')
+
 MARK = 'MARKERTOKEN1441'
-TOKEN = f'etl.{MARK}.abc_DEF-123.xyz'
 URL = 'https://map.example.org'
+OPERATOR = 'etl.OPERATORS.PASTED.TOKEN'
+
+# ── a stand-in for TAK Portal 2.1.x (the parts the script touches) ───────────────────────────
+_SETTINGS_SERVICE = r"""
+const fs = require('fs'), path = require('path');
+const SETTINGS_PATH = path.join(__dirname, '..', 'data', 'settings.json');
+function getSettings() { return JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8')); }
+function saveSettings(s) { const tmp = SETTINGS_PATH + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(s, null, 2)); fs.renameSync(tmp, SETTINGS_PATH); }
+module.exports = { SETTINGS_PATH, getSettings, saveSettings };
+"""
+_CRYPTO = r"""
+const crypto = require('crypto'), fs = require('fs'); const S = require('./settings.service');
+function key() { return Buffer.from(JSON.parse(fs.readFileSync(S.SETTINGS_PATH, 'utf8')).MUTUAL_AID_ENCRYPTION_KEY, 'hex'); }
+function encryptSecret(t) { if (!t) return ''; const iv = crypto.randomBytes(12); const c = crypto.createCipheriv('aes-256-gcm', key(), iv);
+  const e = Buffer.concat([c.update(String(t), 'utf8'), c.final()]); return 'v1:' + iv.toString('base64') + ':' + c.getAuthTag().toString('base64') + ':' + e.toString('base64'); }
+function decryptSecret(s) { s = String(s || ''); if (!s) return ''; if (!s.startsWith('v1:')) return s; const p = s.split(':');
+  const d = crypto.createDecipheriv('aes-256-gcm', key(), Buffer.from(p[1], 'base64')); d.setAuthTag(Buffer.from(p[2], 'base64'));
+  return Buffer.concat([d.update(Buffer.from(p[3], 'base64')), d.final()]).toString('utf8'); }
+module.exports = { encryptSecret, decryptSecret };
+"""
+_API = r"""
+const S = require('./settings.service'), C = require('./cryptoSecrets'), fs = require('fs'), path = require('path');
+function saveToken(token) {
+  const clean = String(token || '').trim().replace(/^Bearer\s+/i, '');
+  if (fs.existsSync(path.join(__dirname, '..', 'data', 'refuse-save'))) throw new Error('refused ' + clean);
+  if (clean && !/^etl\.[A-Za-z0-9._-]+$/.test(clean)) { const e = new Error('That does not look like a CloudTAK API token'); e.name = 'CloudtakApiError'; throw e; }
+  S.saveSettings({ ...S.getSettings(), CLOUDTAK_API_TOKEN: clean ? C.encryptSecret(clean) : '' });
+}
+module.exports = { saveToken };
+"""
+_OUTBOUND = r"""
+const fs = require('fs'), path = require('path');
+const d = path.join(__dirname, '..', 'data');
+async function guardedFetch(url, init, opts) {
+  const calls = path.join(d, 'reach-calls.json');
+  const list = fs.existsSync(calls) ? JSON.parse(fs.readFileSync(calls, 'utf8')) : [];
+  list.push({ url, allowHosts: (opts && opts.allowHosts) || [], method: init && init.method });
+  fs.writeFileSync(calls, JSON.stringify(list));
+  const r = JSON.parse(fs.readFileSync(path.join(d, 'reach.json'), 'utf8'));
+  if (!r.ok) { const e = new Error('connect failed to ' + url); e.code = r.code; throw e; }
+  return { status: r.status };
+}
+module.exports = { guardedFetch };
+"""
 
 
-def _broker():
-    spec = importlib.util.spec_from_file_location('takwerx_broker_t1441', REPO / 'broker' / 'takwerx_broker.py')
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+def _node(portal, js, stdin=''):
+    r = subprocess.run(['node', '-e', js], input=stdin, capture_output=True, text=True, timeout=60, cwd=portal)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
 
 
-B = _broker()
+class Portal:
+    """A stand-in TAK Portal folder: services/ + data/settings.json."""
 
+    def __init__(self, root, supported=True):
+        self.dir = str(root)
+        os.makedirs(os.path.join(self.dir, 'services'))
+        os.makedirs(os.path.join(self.dir, 'data'))
+        for name, src in (('settings.service.js', _SETTINGS_SERVICE), ('cryptoSecrets.js', _CRYPTO),
+                          ('outboundUrl.js', _OUTBOUND)) + ((('cloudtakApi.service.js', _API),) if supported else ()):
+            (root / 'services' / name).write_text(src)
+        self.write_settings({'MUTUAL_AID_ENCRYPTION_KEY': 'ab' * 32, 'CLOUDTAK_API_URL': '', 'CLOUDTAK_API_TOKEN': '',
+                             'CLOUDTAK_URL': 'https://map.example.org', 'AUTHENTIK_TOKEN': 'keep-me', 'OTHER': 'keep'})
+        self.reach(True)
 
-class _Audit:
-    """The broker's audit logger, captured."""
+    def settings(self):
+        return json.loads(pathlib.Path(self.dir, 'data', 'settings.json').read_text())
 
-    def __init__(self):
-        self.lines = []
-        h = logging.Handler()
-        h.emit = lambda rec: self.lines.append(rec.getMessage())
-        self.logger = logging.getLogger('t1441-audit-%d' % id(self))
-        self.logger.handlers = [h]
-        self.logger.setLevel(logging.DEBUG)
-        self.logger.propagate = False
+    def raw_settings(self):
+        return pathlib.Path(self.dir, 'data', 'settings.json').read_text()
+
+    def write_settings(self, s):
+        pathlib.Path(self.dir, 'data', 'settings.json').write_text(json.dumps(s, indent=2))
+
+    def reach(self, ok, code='ENOTFOUND'):
+        pathlib.Path(self.dir, 'data', 'reach.json').write_text(json.dumps({'ok': ok, 'status': 200, 'code': code}))
+
+    def reach_calls(self):
+        p = pathlib.Path(self.dir, 'data', 'reach-calls.json')
+        return json.loads(p.read_text()) if p.exists() else []
+
+    def refuse_saves(self, on=True):
+        p = pathlib.Path(self.dir, 'data', 'refuse-save')
+        p.write_text('1') if on else p.unlink()
+
+    def token(self):
+        """The saved token, decrypted by the stand-in's own code."""
+        return _node(self.dir, "const c=require('./services/cryptoSecrets'),s=require('./services/settings.service');"
+                               "process.stdout.write(c.decryptSecret(s.getSettings().CLOUDTAK_API_TOKEN||''))")
+
+    def paste(self, token, url=None):
+        """An admin pastes a token (and maybe an address) in TAK Portal's own settings page."""
+        js = ("const a=require('./services/cloudtakApi.service'),s=require('./services/settings.service');"
+              "const i=JSON.parse(require('fs').readFileSync(0,'utf8'));if(i.token)a.saveToken(i.token);"
+              "if(i.url)s.saveSettings({...s.getSettings(),CLOUDTAK_API_URL:i.url});")
+        _node(self.dir, js, json.dumps({'token': token, 'url': url or ''}))
 
 
 @pytest.fixture
-def broker(tmp_path, monkeypatch):
-    """The broker with the token file in tmp_path (tests are not root: chown is a no-op, the root
-    directory check is replaced by a plain mkdir, the owner check by the mode check)."""
-    f = tmp_path / 'etc' / 'infratak' / 'cloudtak-api.json'
-    monkeypatch.setattr(B, 'CLOUDTAK_API_FILE', str(f))
-    monkeypatch.setattr(B.os, 'chown', lambda *a, **k: None)
-    monkeypatch.setattr(B.os, 'fchown', lambda *a, **k: None)
-    monkeypatch.setattr(B, '_ensure_root_dir', lambda p: os.makedirs(p, exist_ok=True))
-
-    def ok(path, want_sha256=None, want_bytes=None):
-        st = os.lstat(path)
-        return (stat.S_ISREG(st.st_mode) and not (st.st_mode & 0o077)
-                and (want_bytes is None or pathlib.Path(path).read_bytes() == want_bytes))
-    monkeypatch.setattr(B, '_root_file_ok', ok)
-    a = _Audit()
-    monkeypatch.setattr(B, 'AUDIT', a.logger)
-    return types.SimpleNamespace(file=f, audit=a)
+def portal(tmp_path):
+    return Portal(tmp_path / 'portal')
 
 
-def W(**kw):
-    req = {'op': 'cloudtak_api', 'action': 'write', 'url': URL, 'token': TOKEN, 'version': '14.4.1'}
-    req.update(kw)
-    return req
-
-
-PEER = (1, 1000, 1000)
-
-
-# ── (a) the op takes only the checked fields ────────────────────────────────────────────────
-
-@pytest.mark.parametrize('bad', [
-    {'url': 'http://map.example.org'},                 # not https
-    {'url': 'https://127.0.0.1'},                      # an address, no certificate name
-    {'url': 'https://localhost'},                      # one label
-    {'url': 'https://example'},                        # one label
-    {'url': 'https://map.example.org/'},               # a path
-    {'url': 'https://map.example.org/x'},
-    {'url': 'https://map.example.org?x=1'},            # a query
-    {'url': 'https://map.example.org#x'},              # a fragment
-    {'url': 'https://u:p@map.example.org'},            # userinfo
-    {'url': 'https://u@map.example.org'},
-    {'url': 'https://map.example.org:0'},              # port 0
-    {'url': 'https://map.example.org:65536'},
-    {'url': 'https://map.example.org:abc'},
-    {'url': 'https://map.example.org:'},
-    {'url': 'https://map.exa mple.org'},               # a space
-    {'url': 'https://map.example.org\n'},              # a control character
-    {'url': 'https://map.example.org\x00'},
-    {'url': 'https://-map.example.org'},               # label starts with a dash
-    {'url': 'https://map..example.org'},
-    {'url': 'https://map.example.org.'},
-    {'url': 'https://map.123'},                        # a number is not a name
-    {'url': 'https://mäp.example.org'},                # non-ASCII
-    {'url': 'https://' + 'a' * 250 + '.org'},          # too long
-    {'url': 'HTTPS://map.example.org'},
-    {'url': ' https://map.example.org'},
-    {'url': ''}, {'url': None}, {'url': 5}, {'url': ['https://map.example.org']},
-    {'token': 'abc.def.ghi'},                          # not an etl token
-    {'token': 'etl.'},
-    {'token': 'etl..x'},
-    {'token': 'etl.a b'},
-    {'token': 'etl.a\nb'},
-    {'token': 'etl.a"b'},
-    {'token': 'etl.a;b'},
-    {'token': 'etl.' + 'a' * 4100},                    # too long
-    {'token': 'ETL.abc'},
-    {'token': ''}, {'token': None}, {'token': 5}, {'token': {'x': 1}},
-    {'version': '14.4'}, {'version': '14.4.1-rc1'}, {'version': 'v14.4.1'}, {'version': '14.4.1\n'},
-    {'version': '14.4.1.2'}, {'version': ''}, {'version': None}, {'version': 14}, {'version': '1' * 40 + '.1.1'},
-])
-def test_a_bad_field_is_refused_and_writes_nothing(broker, bad):
-    req = W(**bad)
-    verdict, reason = B._evaluate(req)
-    assert verdict == 'DENY', bad
-    assert not broker.file.exists()
-    # The refusal says which field, never the value.
-    assert MARK not in reason and 'abc_DEF' not in reason
-
-
-@pytest.mark.parametrize('extra', [
-    {'path': '/etc/shadow'}, {'mode': '0644'}, {'content': 'x'}, {'content_b64': 'eA=='},
-    {'owner': 'root'}, {'argv': ['id']}, {'timeout': 5}, {'name': 'x'}, {'dest': '/tmp/x'},
-])
-def test_any_extra_field_is_refused(broker, extra):
-    assert B._evaluate(W(**extra))[0] == 'DENY'
-    assert B._evaluate({'op': 'cloudtak_api', 'action': 'remove', **extra})[0] == 'DENY'
-
-
-@pytest.mark.parametrize('action', [None, '', 'read', 'WRITE', 'write ', 'rm', 5, ['write']])
-def test_only_write_and_remove_are_actions(broker, action):
-    assert B._evaluate({'op': 'cloudtak_api', 'action': action})[0] == 'DENY'
-
-
-def test_remove_takes_no_fields(broker):
-    assert B._evaluate({'op': 'cloudtak_api', 'action': 'remove'})[0] == 'ALLOW'
-    assert B._evaluate({'op': 'cloudtak_api', 'action': 'remove', 'url': URL})[0] == 'DENY'
-
-
-@pytest.mark.parametrize('url', [
-    'https://map.example.org', 'https://map.example.org:8443', 'https://a.b.c.example.co.uk',
-    'https://tak-1.example.com:443',
-])
-def test_a_good_https_name_is_allowed(broker, url):
-    assert B._evaluate(W(url=url))[0] == 'ALLOW'
-
-
-def test_a_missing_field_is_refused(broker):
-    for k in ('url', 'token', 'version'):
-        req = W()
-        del req[k]
-        assert B._evaluate(req)[0] == 'DENY', k
-
-
-# ── (b) the file: its own dict, 0600, never half-written ────────────────────────────────────
-
-def test_write_makes_the_file_from_the_brokers_own_dict_with_mode_0600(broker):
-    r = B._dispatch(W(), PEER)
-    assert r == {'ok': True, 'changed': True}
-    st = broker.file.stat()
-    assert stat.S_IMODE(st.st_mode) == 0o600
-    text = broker.file.read_text()
-    assert text.endswith('\n') and text.count('\n') == 1
-    # Exactly the three fields, in the shape the handoff names, as one JSON line.
-    assert json.loads(text) == {'url': URL, 'token': TOKEN, 'version': '14.4.1'}
-    assert list(json.loads(text)) == ['url', 'token', 'version']
-
-
-def test_an_interrupted_write_leaves_the_old_file_whole(broker, monkeypatch):
-    assert B._dispatch(W(), PEER)['ok']
-    before = broker.file.read_bytes()
-
-    def boom(src, dst, *a, **k):
-        raise OSError('disk went away')
-    monkeypatch.setattr(B.os, 'replace', boom)
-    with pytest.raises(OSError):
-        B._dispatch(W(token='etl.NEWTOKEN.x', version='14.5.0'), PEER)
-    assert broker.file.read_bytes() == before
-    leftovers = [p.name for p in broker.file.parent.iterdir() if p.name != broker.file.name]
-    assert leftovers == []                 # the temp file is gone too
-
-
-def test_write_replaces_a_link_at_the_path_instead_of_following_it(broker, tmp_path):
-    victim = tmp_path / 'victim'
-    victim.write_text('keep me')
-    broker.file.parent.mkdir(parents=True)
-    os.symlink(victim, broker.file)
-    assert B._dispatch(W(), PEER)['ok']
-    assert victim.read_text() == 'keep me'
-    assert not broker.file.is_symlink() and json.loads(broker.file.read_text())['token'] == TOKEN
-
-
-def test_a_file_that_does_not_verify_is_removed(broker, monkeypatch):
-    monkeypatch.setattr(B, '_root_file_ok', lambda *a, **k: False)
-    r = B._dispatch(W(), PEER)
-    assert r['ok'] is False and not broker.file.exists()
-    assert MARK not in json.dumps(r)
-
-
-def test_remove_deletes_the_file_a_link_is_removed_itself(broker, tmp_path):
-    assert B._dispatch(W(), PEER)['ok']
-    assert B._dispatch({'op': 'cloudtak_api', 'action': 'remove'}, PEER) == {'ok': True, 'changed': True}
-    assert not broker.file.exists()
-    assert B._dispatch({'op': 'cloudtak_api', 'action': 'remove'}, PEER) == {'ok': True, 'changed': False}
-    victim = tmp_path / 'victim'
-    victim.write_text('keep me')
-    os.symlink(victim, broker.file)
-    assert B._dispatch({'op': 'cloudtak_api', 'action': 'remove'}, PEER)['ok']
-    assert victim.read_text() == 'keep me' and not os.path.lexists(broker.file)
-
-
-def test_the_generic_write_op_still_cannot_reach_the_file():
-    """/etc/infratak is on the broker's deny list on purpose: the file only comes through this op."""
-    req = {'op': 'write', 'path': '/etc/infratak/cloudtak-api.json', 'mode': 'w', 'content_b64': 'eA=='}
-    assert B._evaluate(req)[0] == 'DENY'
-
-
-def test_the_path_is_a_constant_in_the_broker():
-    assert B.CLOUDTAK_API_FILE == '/etc/infratak/cloudtak-api.json'
-    src = (REPO / 'broker' / 'takwerx_broker.py').read_text()
-    body = src[src.index('def _check_cloudtak_api'):src.index('# ── Leftover PostgreSQL 15 cluster')]
-    assert "req.get('path')" not in body and "req['path']" not in body
-
-
-# ── (c) the token never reaches a log ───────────────────────────────────────────────────────
-
-def _all_text(broker, *extra):
-    return '\n'.join(broker.audit.lines) + '\n' + '\n'.join(str(x) for x in extra)
-
-
-def test_the_marker_token_is_in_no_audit_line_on_any_path(broker, monkeypatch):
-    out = []
-    out.append(B._dispatch(W(), PEER))                                           # allowed
-    out.append(B._dispatch(W(url='http://x.example.org'), PEER))                 # bad url
-    out.append(B._dispatch(W(version='x'), PEER))                                # bad version
-    out.append(B._dispatch(W(token=MARK + ' bad token'), PEER))                  # bad token
-    out.append(B._dispatch(W(path='/etc/shadow'), PEER))                         # extra field
-    out.append(B._dispatch(W(action='rm'), PEER))                                # bad action
-    out.append(B._dispatch({'op': 'cloudtak_api', 'action': 'remove'}, PEER))    # remove
-    # dry run through the `check` op reports a verdict and a reason, nothing of the request
-    out.append(B._dispatch({'op': 'check', 'req': W(url='nope')}, PEER))
-    # a failing write: the OSError text is what the handler logs ("Type: text")
-    monkeypatch.setattr(B, '_write_root_file', lambda *a, **k: (_ for _ in ()).throw(OSError(13, 'denied')))
-    with pytest.raises(OSError) as ei:
-        B._dispatch(W(), PEER)
-    out.append(f'{type(ei.value).__name__}: {ei.value}')
-    text = _all_text(broker, *out)
-    assert MARK not in text and TOKEN not in text
-    assert broker.audit.lines, 'the op must be audited'
-    # What the audit does say: the action and the host.
-    allowed = [json.loads(x) for x in broker.audit.lines if json.loads(x)['verdict'] == 'ALLOW']
-    assert allowed[0]['op'] == 'cloudtak_api' and allowed[0]['summary'] == 'action=write host=map.example.org'
-    assert any(json.loads(x)['verdict'] == 'DENY' and json.loads(x)['summary'] == 'action=write host=-'
-               for x in broker.audit.lines)
-
-
-def test_the_handler_error_paths_cannot_echo_the_request(broker):
-    """_Handler logs `_summary_safe(req)` on its exception paths: for this op that is not the token."""
-    req = W()
-    assert MARK not in B._summary_safe(req) and MARK not in B._summary_safe(req, 'op')
-    assert B._summary_safe(req, 'op') == 'cloudtak_api'
-
-
-def test_a_denied_text_never_holds_a_value(broker):
-    for bad in ({'token': 'etl.' + MARK + ' x'}, {'url': 'https://u:' + MARK + '@map.example.org'},
-                {'version': MARK}, {MARK: 1}):
-        try:
-            B._check_cloudtak_api(W(**bad))
-        except B.Denied as d:
-            assert MARK not in str(d), bad
-        else:
-            raise AssertionError(bad)
-
-
-# ── the console side ───────────────────────────────────────────────────────────────────────
+# ── the console side, faked CloudTAK and settings, the real script on the stand-in portal ─────
 
 CONSOLE_NAMES = (
-    '_cloudtak_api_fp', '_cloudtak_api_cert_problem', '_cloudtak_api_broker', '_cloudtak_api_headers',
-    '_cloudtak_api_plan', '_cloudtak_api_rows', '_cloudtak_api_delete_rows', '_cloudtak_api_is_good',
-    '_cloudtak_api_set', '_cloudtak_api_mint', '_cloudtak_api_ensure', '_cloudtak_api_remove',
+    '_cloudtak_api_fp', '_cloudtak_api_cert_problem', '_cloudtak_api_portal', '_cloudtak_api_headers',
+    '_cloudtak_api_rows', '_cloudtak_api_delete_rows', '_cloudtak_api_ours_fps', '_cloudtak_api_portal_req',
+    '_cloudtak_api_plan', '_cloudtak_api_foreign', '_cloudtak_api_is_good', '_cloudtak_api_set',
+    '_cloudtak_api_mint', '_cloudtak_api_take_back', '_cloudtak_api_ensure', '_cloudtak_api_remove',
     '_cloudtak_admin_token',
 )
 CONSOLE_CONSTS = ('CLOUDTAK_API_TOKEN_NAME', 'CLOUDTAK_API_MIN_VERSION', '_CLOUDTAK_API_BASE',
                   '_CLOUDTAK_API_SSL_MODES', '_CLOUDTAK_API_STATE_KEY', '_CLOUDTAK_API_LAST_KEY',
-                  '_CLOUDTAK_API_FP_RE', '_CLOUDTAK_API_LOCK')
+                  '_CLOUDTAK_API_FP_RE', '_CLOUDTAK_API_LOCK', '_CLOUDTAK_API_FOREIGN', '_CLOUDTAK_API_PORTAL_JS')
 
 
 class Box:
-    """CloudTAK, TAK Portal's grant, the broker and settings.json, faked, with a log of everything
-    printed, audited and saved so the marker-token test can read it all."""
+    """CloudTAK and the console's settings, faked, with a log of everything printed, audited, saved,
+    run and read, so the marker-token test can read all of it. TAK Portal is the stand-in folder."""
 
-    def __init__(self, broker, admins=('alice', 'bob'), version='14.4.1', fqdn='example.org',
-                 ssl_mode='fqdn', grant=True, remote=False, secret='SIGNINGSECRET', cert_problem='',
-                 api_up=True, mint_ok=True, write_ok=True):
-        self.broker = broker
+    def __init__(self, portal, admins=('alice', 'bob'), version='14.4.1', fqdn='example.org',
+                 ssl_mode='fqdn', remote=False, secret='SIGNINGSECRET', cert_problem='',
+                 api_up=True, mint_ok=True, verify_ok=True, portal_running=True):
+        self.portal = portal
         self.admins = list(admins)
         self.version = version
         self.settings = {'fqdn': fqdn, 'ssl_mode': ssl_mode}
-        self.grant = grant
         self.remote = remote
         self.secret = secret
         self.cert_problem = cert_problem
         self.api_up = api_up
         self.mint_ok = mint_ok
-        self.write_ok = write_ok
+        self.verify_ok = verify_ok
+        self.portal_running = portal_running
         self.rows = {}                    # id -> {'username', 'token', 'name'}
         self.next_id = 1
         self.seq = 0
-        self.calls = []                   # (method, path, email-of-jwt)
+        self.calls = []                   # (method, path, who)
+        self.events = []                  # ordered: mint, verify, portal:<action>, delete:<id>
         self.printed = []
         self.audits = []
-        self.broker_reqs = []
         self.saves = []
+        self.argvs = []                   # every command line handed to the portal container
+        self.child_out = []               # everything the portal script printed
+        self.crash = None
         self.operator_token = 'etl.OPERATORS.OWN'
-        self.sudoers_calls = 0
-        self.portal_dir = str(broker.file.parent.parent.parent)       # a directory that exists
+        self.portal_dir = str(pathlib.Path(portal.dir).parent)            # a directory that exists
         self.rows[0] = {'username': 'alice', 'token': self.operator_token, 'name': 'my own'}
 
     # -- fakes ---------------------------------------------------------------------------
@@ -361,6 +208,13 @@ class Box:
 
     def request(self, method, url, payload=None, timeout=25, headers=None):
         path = url.split('127.0.0.1:5000', 1)[1]
+        bearer = headers['Authorization'].split(' ', 1)[1]
+        if bearer.startswith('etl.'):                       # the new token itself, as TAK Portal would use it
+            self.calls.append((method, path, 'token'))
+            assert method == 'GET' and path == '/api/user?limit=1', (method, path)
+            self.events.append('verify')
+            good = self.verify_ok and any(r['token'] == bearer for r in self.rows.values())
+            return (True, 200, {'items': []}) if good else (False, 401, {'message': 'bad token'})
         email = self.jwt_email(headers)
         self.calls.append((method, path, email))
         if not self.api_up:
@@ -370,6 +224,7 @@ class Box:
         if method == 'POST' and path == '/api/profile/token':
             assert email in self.admins, 'a token is made for a real admin profile'
             assert payload == {'name': 'TAK Portal (infra-TAK)'}
+            self.events.append('mint')
             if not self.mint_ok:
                 return False, 500, {'message': 'broken'}
             self.seq += 1
@@ -383,6 +238,7 @@ class Box:
             row = self.rows.get(int(m.group(1)))
             if not row or row['username'] != email:
                 return False, 403, {'message': 'only your own'}
+            self.events.append(f'delete:{m.group(1)}')
             del self.rows[int(m.group(1))]
             return True, 200, {'status': 200}
         raise AssertionError((method, path))
@@ -397,27 +253,33 @@ class Box:
         m = re.search(r"<> '([0-9a-f]{64})'", sql)
         if m:
             rows = [(i, r) for i, r in rows if hashlib.sha256(r['token'].encode()).hexdigest() != m.group(1)]
-        return [{'id': i, 'username': r['username']} for i, r in rows]
+        return [{'id': i, 'username': r['username'], 'fp': hashlib.sha256(r['token'].encode()).hexdigest()}
+                for i, r in rows]
 
-    def broker_request(self, req, timeout=600):
-        self.broker_reqs.append(dict(req))
-        verdict, reason = B._evaluate(req)
-        if verdict == 'DENY':
-            return {'ok': False, 'code': 'DENIED', 'error': reason}
-        if not self.write_ok and req.get('action') == 'write':
-            return {'ok': False, 'error': 'write failed'}
-        return B._dispatch(req, PEER)
+    def run(self, argv, input=None, capture_output=True, text=True, timeout=60):
+        """The `docker exec -i ... node -e SCRIPT` call: run SCRIPT with node on the stand-in portal."""
+        self.argvs.append(list(argv))
+        if self.crash:
+            raise OSError(self.crash)
+        assert argv[:3] == ['docker', 'exec', '-i'] and argv[-3] == 'node' and argv[-2] == '-e', argv
+        self.events.append('portal:' + json.loads(input or '{}').get('action', '?'))
+        r = subprocess.run(['node', '-e', argv[-1]], input=input, capture_output=True, text=True, timeout=60,
+                           cwd=self.portal.dir)
+        self.child_out.append(r.stdout + r.stderr)
+        return r
 
     def ns(self):
         ns = {
             'os': os, 're': re, 'json': json, 'hashlib': hashlib, 'hmac': __import__('hmac'),
             'time': __import__('time'), 'ssl': __import__('ssl'), 'socket': __import__('socket'),
             'threading': __import__('threading'), '_b64': __import__('base64'),
+            'subprocess': types.SimpleNamespace(run=self.run),
             'load_settings': lambda: json.loads(json.dumps(self.settings)),
             'save_settings': self._save,
             'audit': lambda ev, detail='', force=False: self.audits.append((ev, detail)),
             'print': lambda *a, **k: self.printed.append(' '.join(str(x) for x in a)),
-            '_takportal_sudoers': self._sudoers,
+            '_sudo_wrap': lambda cmd: list(cmd),
+            '_takportal_web_container': lambda: {'id': 'webid'} if self.portal_running else None,
             '_takportal_dir': lambda: self.portal_dir,
             '_get_cloudtak_deployment_config': lambda s: {'target_mode': 'remote' if self.remote else 'local'},
             '_cloudtak_signing_secret': lambda: self.secret,
@@ -425,9 +287,6 @@ class Box:
             '_cloudtak_admin_users': lambda: list(self.admins),
             '_cloudtak_request_json': self.request,
             '_cloudtak_postgis_json': self.postgis,
-            '_broker_should_route': lambda: True, '_broker_available': lambda: True,
-            '_broker_request': self.broker_request,
-            'BrokerError': type('BrokerError', (Exception,), {}),
         }
         consts = [n for n in TREE.body if isinstance(n, ast.Assign)
                   and any(isinstance(t, ast.Name) and t.id in CONSOLE_CONSTS for t in n.targets)]
@@ -439,125 +298,342 @@ class Box:
         ns['_cloudtak_api_cert_problem'] = lambda host: self.cert_problem
         return ns
 
-    def _sudoers(self, action):
-        self.sudoers_calls += 1
-        return True, {'present': self.grant, 'helper': {'granted': self.grant}, 'supported': True}
-
     def _save(self, s):
         self.saves.append(json.dumps(s))
         self.settings = json.loads(json.dumps(s))
-
-    def file_json(self):
-        return json.loads(self.broker.file.read_text()) if self.broker.file.exists() else None
 
     def ours(self):
         return {i: r for i, r in self.rows.items() if r['name'] == 'TAK Portal (infra-TAK)'}
 
     def everything(self, *extra):
+        """Every place the console could leak a token: its log, audit lines, saved settings, the
+        command lines and the script's own output, and the answers. (The portal's own settings.json is
+        separate: it holds the token, encrypted.)"""
         return '\n'.join([json.dumps(self.settings), *self.saves, *self.printed,
-                          *[f'{a}|{b}' for a, b in self.audits], *self.broker.audit.lines,
-                          *[str(x) for x in extra]])
+                          *[f'{a}|{b}' for a, b in self.audits], *[' '.join(a) for a in self.argvs],
+                          *self.child_out, *[str(x) for x in extra]])
 
 
 @pytest.fixture
-def box(broker):
-    return lambda **kw: Box(broker, **kw)
+def box(portal):
+    return lambda **kw: Box(portal, **kw)
 
 
-def test_the_token_is_made_for_a_real_admin_and_handed_to_the_broker(box):
+def _ensure(b, why='test', **kw):
+    return b.ns()['_cloudtak_api_ensure'](why, **kw)
+
+
+# ── the script that runs inside the portal container (S1, S2, S3, S4) ────────────────────────
+
+JS = ast.literal_eval(next(ast.get_source_segment(APP, n).split('=', 1)[1].strip()
+                           for n in TREE.body if isinstance(n, ast.Assign)
+                           and any(isinstance(t, ast.Name) and t.id == '_CLOUDTAK_API_PORTAL_JS' for t in n.targets)))
+
+
+def _js(portal, **req):
+    r = subprocess.run(['node', '-e', JS], input=json.dumps(req), capture_output=True, text=True, timeout=60,
+                       cwd=portal.dir)
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.strip().splitlines()
+    assert len(lines) == 1, r.stdout
+    return json.loads(lines[0]), r.stdout + r.stderr
+
+
+def _fp(t):
+    return hashlib.sha256(t.encode()).hexdigest()
+
+
+def test_the_script_saves_through_the_portals_own_code_encrypted(portal):
+    """S3: saveToken checks and encrypts; the value on disk is `v1:`, not the token, and reads back."""
+    token = f'etl.{MARK}.abc.xyz'
+    before = portal.settings()
+    ans, out = _js(portal, action='save', token=token, url=URL, ours_fps=[])
+    assert ans == {'ok': True, 'saved': True, 'error': ''}
+    after = portal.settings()
+    assert after['CLOUDTAK_API_TOKEN'].startswith('v1:') and token not in portal.raw_settings()
+    assert portal.token() == token and after['CLOUDTAK_API_URL'] == URL
+    # S1: nothing but the two keys moved
+    assert {k for k in after if after[k] != before.get(k)} == {'CLOUDTAK_API_URL', 'CLOUDTAK_API_TOKEN'}
+    assert MARK not in out                                           # S2: the script printed no token
+
+
+def test_the_script_answers_with_yes_or_no_never_the_token(portal):
+    portal.paste(OPERATOR, 'https://elsewhere.example.com')
+    for action in ('probe', 'save', 'clear'):
+        ans, out = _js(portal, action=action, token=f'etl.{MARK}.x', url=URL, ours_fps=[])
+        assert OPERATOR not in out and MARK not in out and 'v1:' not in out
+        assert all(isinstance(v, (bool, str)) for v in ans.values()), ans
+
+
+def test_a_token_that_does_not_look_like_one_is_refused_by_the_portals_check(portal):
+    ans, _ = _js(portal, action='save', token='not-a-token', url=URL, ours_fps=[])
+    assert ans['ok'] is False and 'CloudtakApiError' in ans['error'] and portal.settings()['CLOUDTAK_API_TOKEN'] == ''
+
+
+def test_a_pasted_token_is_never_replaced_or_cleared(portal):
+    """S4: the saved token is ours only when its hash is in ours_fps (compared inside the container)."""
+    portal.paste(OPERATOR)
+    before = portal.raw_settings()
+    ans, _ = _js(portal, action='save', token=f'etl.{MARK}.x', url=URL, ours_fps=[_fp('etl.something.else')])
+    assert ans == {'ok': True, 'foreign': True}
+    ans, _ = _js(portal, action='clear', url=URL, ours_fps=[_fp('etl.something.else')])
+    assert ans['cleared'] is False and ans['foreign'] is True
+    assert portal.raw_settings() == before and portal.token() == OPERATOR
+    # and with its hash on the list it IS ours
+    ans, _ = _js(portal, action='probe', url=URL, ours_fps=[_fp(OPERATOR)])
+    assert ans['ours'] is True and ans['has_token'] is True
+
+
+def test_a_pasted_address_is_never_replaced_even_with_no_token(portal):
+    portal.paste('', 'https://my-own-cloudtak.example.com')
+    ans, _ = _js(portal, action='save', token=f'etl.{MARK}.x', url=URL, ours_fps=[])
+    assert ans == {'ok': True, 'foreign': True}
+    assert portal.settings()['CLOUDTAK_API_URL'] == 'https://my-own-cloudtak.example.com' and portal.token() == ''
+
+
+def test_an_address_we_set_earlier_may_move_with_the_name(portal):
+    portal.paste(f'etl.{MARK}.old', 'https://map.old-name.org')
+    ans, _ = _js(portal, action='save', token=f'etl.{MARK}.new', url=URL, old_url='https://map.old-name.org',
+                 ours_fps=[_fp(f'etl.{MARK}.old')])
+    assert ans['saved'] is True and portal.token() == f'etl.{MARK}.new' and portal.settings()['CLOUDTAK_API_URL'] == URL
+
+
+def test_a_token_the_portal_cannot_decrypt_is_left_alone(portal):
+    s = portal.settings()
+    s['CLOUDTAK_API_TOKEN'] = 'v1:AAAA:BBBB:CCCC'
+    portal.write_settings(s)
+    ans, _ = _js(portal, action='probe', url=URL, ours_fps=[_fp('x')])
+    assert ans['has_token'] is True and ans['readable'] is False and ans['ours'] is False
+    ans, _ = _js(portal, action='save', token=f'etl.{MARK}.x', url=URL, ours_fps=[_fp('x')])
+    assert ans.get('foreign') is True and portal.settings()['CLOUDTAK_API_TOKEN'] == 'v1:AAAA:BBBB:CCCC'
+
+
+def test_a_portal_without_the_api_connection_says_unsupported_and_changes_nothing(tmp_path):
+    p = Portal(tmp_path / 'old', supported=False)
+    before = p.raw_settings()
+    ans, _ = _js(p, action='save', token=f'etl.{MARK}.x', url=URL, ours_fps=[])
+    assert ans == {'ok': True, 'supported': False} and p.raw_settings() == before
+
+
+def test_the_reach_check_allows_only_the_name_it_checks(portal):
+    ans, _ = _js(portal, action='reach', url=URL, ours_fps=[])
+    assert ans['reach'] is True
+    call = portal.reach_calls()[-1]
+    assert call['url'] == URL + '/api/server' and call['allowHosts'] == ['map.example.org'] and call['method'] == 'GET'
+    portal.reach(False, 'CERT_HAS_EXPIRED')
+    ans, _ = _js(portal, action='reach', url=URL, ours_fps=[])
+    assert ans['reach'] is False and ans['code'] == 'CERT_HAS_EXPIRED'
+    assert portal.token() == '' and portal.settings()['CLOUDTAK_API_URL'] == ''           # a probe saves nothing
+
+
+# ── the console flow ────────────────────────────────────────────────────────────────────────────
+
+def test_the_token_is_made_for_a_real_admin_and_saved_in_the_portal(box, portal):
     b = box()
-    ns = b.ns()
-    r = ns['_cloudtak_api_ensure']('test')
+    r = _ensure(b)
     assert r['status'] == 'minted'
-    # One token row of ours, owned by a real enabled admin, and the file holds the same token.
     ours = b.ours()
     assert len(ours) == 1 and next(iter(ours.values()))['username'] == 'alice'
-    f = b.file_json()
-    assert f == {'url': 'https://map.example.org', 'token': next(iter(ours.values()))['token'],
-                 'version': '14.4.1'}
-    assert stat.S_IMODE(b.broker.file.stat().st_mode) == 0o600
-    # Settings hold a hash of the token, never the token.
+    tok = next(iter(ours.values()))['token']
+    assert portal.token() == tok and portal.settings()['CLOUDTAK_API_URL'] == URL
+    assert portal.settings()['CLOUDTAK_API_TOKEN'].startswith('v1:') and tok not in portal.raw_settings()
     st = b.settings['cloudtak_api_state']
-    assert st['owner'] == 'alice' and st['token_fp'] == hashlib.sha256(f['token'].encode()).hexdigest()
-    assert f['token'] not in json.dumps(b.settings)
-    assert ('cloudtak:takportal-token', 'minted') in b.audits
-    # No password and no login call: only the console-signed JWT.
-    assert not [c for c in b.calls if 'login' in c[1]]
+    assert st['owner'] == 'alice' and st['token_fp'] == _fp(tok) and tok not in json.dumps(b.settings)
+    assert ('cloudtak:takportal-token', 'saved in TAK Portal') in b.audits
+    assert not [c for c in b.calls if 'login' in c[1]]                  # no password and no login call
+    # S1: every other portal key is untouched
+    s = portal.settings()
+    assert s['AUTHENTIK_TOKEN'] == 'keep-me' and s['OTHER'] == 'keep' and s['MUTUAL_AID_ENCRYPTION_KEY'] == 'ab' * 32
 
 
-def test_the_operators_own_token_is_never_touched(box):
+def test_the_new_token_is_checked_against_cloudtak_before_it_is_saved(box, portal):
+    b = box(verify_ok=False)
+    r = _ensure(b)
+    assert r['status'] == 'error' and 'did not accept' in r['reason']
+    assert not b.ours() and portal.token() == '' and 'portal:save' not in b.events
+    assert 'cloudtak_api_state' not in b.settings
+
+
+def test_the_operators_own_cloudtak_token_is_never_touched(box):
     b = box()
-    ns = b.ns()
-    ns['_cloudtak_api_ensure']('test')
-    ns['_cloudtak_api_ensure']('button', force=True)
-    ns['_cloudtak_api_remove']('takportal uninstall')
+    _ensure(b)
+    _ensure(b, 'button', force=True)
+    b.ns()['_cloudtak_api_remove']('takportal uninstall')
     assert [r['token'] for r in b.rows.values() if r['name'] == 'my own'] == [b.operator_token]
     assert not [c for c in b.calls if c[0] == 'DELETE' and c[1].endswith('/0')]
 
 
-def test_a_good_token_is_kept_no_second_mint(box):
+def test_a_good_token_is_kept_no_second_mint(box, portal):
     b = box()
-    ns = b.ns()
-    assert ns['_cloudtak_api_ensure']('start')['status'] == 'minted'
-    first = b.file_json()
-    posts = len([c for c in b.calls if c[0] == 'POST'])
+    assert _ensure(b, 'start')['status'] == 'minted'
+    first = portal.raw_settings()
+    posts = b.events.count('mint')
     for why in ('periodic', 'cloudtak update', 'cloudtak deploy'):
-        assert ns['_cloudtak_api_ensure'](why)['status'] == 'kept'
-    assert len([c for c in b.calls if c[0] == 'POST']) == posts
-    assert b.file_json() == first and len(b.ours()) == 1
+        assert _ensure(b, why)['status'] == 'kept'
+    assert b.events.count('mint') == posts and portal.raw_settings() == first and len(b.ours()) == 1
 
 
-def test_a_changed_signing_secret_replaces_the_token_and_deletes_the_old_one(box):
+def test_a_changed_signing_secret_replaces_the_token_and_deletes_the_old_one(box, portal):
     b = box()
-    ns = b.ns()
-    ns['_cloudtak_api_ensure']('start')
-    old = b.file_json()['token']
+    _ensure(b, 'start')
+    old = portal.token()
     b.secret = 'A-NEW-SECRET'
-    assert ns['_cloudtak_api_ensure']('periodic')['status'] == 'minted'
-    new = b.file_json()['token']
+    assert _ensure(b, 'periodic')['status'] == 'minted'
+    new = portal.token()
     assert new != old and [r['token'] for r in b.ours().values()] == [new]
 
 
-def test_a_token_an_operator_deleted_is_made_again(box):
+def test_a_token_an_operator_deleted_in_cloudtak_is_made_again(box, portal):
     b = box()
-    ns = b.ns()
-    ns['_cloudtak_api_ensure']('start')
+    _ensure(b, 'start')
     for i in list(b.ours()):
         del b.rows[i]
-    assert ns['_cloudtak_api_ensure']('periodic')['status'] == 'minted'
-    assert len(b.ours()) == 1 and b.file_json()['token'] == next(iter(b.ours().values()))['token']
+    assert _ensure(b, 'periodic')['status'] == 'minted'
+    assert len(b.ours()) == 1 and portal.token() == next(iter(b.ours().values()))['token']
 
 
-def test_a_demoted_or_deleted_owner_moves_the_token_to_another_admin(box):
+def test_a_demoted_or_deleted_owner_moves_the_token_to_another_admin(box, portal):
     b = box()
-    ns = b.ns()
-    ns['_cloudtak_api_ensure']('start')
+    _ensure(b, 'start')
     assert next(iter(b.ours().values()))['username'] == 'alice'
     b.admins = ['bob']
-    r = ns['_cloudtak_api_ensure']('periodic')
-    assert r['status'] == 'minted'
+    assert _ensure(b, 'periodic')['status'] == 'minted'
     ours = b.ours()
-    assert len(ours) == 1 and next(iter(ours.values()))['username'] == 'bob'
+    assert len(ours) == 1 and next(iter(ours.values()))['username'] == 'bob' and portal.token() == next(iter(ours.values()))['token']
 
 
-def test_a_new_cloudtak_version_re_makes_the_token_so_the_file_names_it(box):
+def test_a_new_cloudtak_version_re_makes_the_token(box, portal):
     b = box()
-    ns = b.ns()
-    ns['_cloudtak_api_ensure']('start')
+    _ensure(b, 'start')
     b.version = '14.5.0'
-    assert ns['_cloudtak_api_ensure']('cloudtak update')['status'] == 'minted'
-    assert b.file_json()['version'] == '14.5.0' and len(b.ours()) == 1
+    assert _ensure(b, 'cloudtak update')['status'] == 'minted'
+    assert b.settings['cloudtak_api_state']['version'] == '14.5.0' and len(b.ours()) == 1
 
 
-def test_the_button_forces_a_new_token_and_the_old_one_is_gone(box):
+# S5: the 10-minute check looks at the portal side too
+
+def test_a_wiped_portal_setting_is_written_again(box, portal):
     b = box()
-    ns = b.ns()
-    ns['_cloudtak_api_ensure']('start')
-    old = b.file_json()['token']
-    assert ns['_cloudtak_api_ensure']('button', force=True)['status'] == 'minted'
-    new = b.file_json()['token']
-    assert new != old and [r['token'] for r in b.ours().values()] == [new]
+    _ensure(b, 'start')
+    s = portal.settings()
+    s.update(CLOUDTAK_API_TOKEN='', CLOUDTAK_API_URL='')              # a settings wipe, restore or reset
+    portal.write_settings(s)
+    r = _ensure(b, 'periodic')
+    assert r['status'] == 'minted'
+    assert portal.token() == next(iter(b.ours().values()))['token'] and len(b.ours()) == 1
+    assert portal.settings()['CLOUDTAK_API_URL'] == URL
 
+
+def test_a_restored_older_settings_file_with_our_old_token_is_replaced(box, portal):
+    b = box()
+    _ensure(b, 'start')
+    stale = portal.raw_settings()
+    _ensure(b, 'button', force=True)                                  # token 2 now; the portal file is rolled back to token 1's
+    pathlib.Path(portal.dir, 'data', 'settings.json').write_text(stale)
+    r = _ensure(b, 'periodic')
+    assert r['status'] == 'minted'
+    assert portal.token() == next(iter(b.ours().values()))['token'] and len(b.ours()) == 1
+
+
+def test_our_state_lost_but_the_portal_holds_our_token_it_is_still_ours(box, portal):
+    """A rollback or a restore of the console's settings drops our state; the token row in CloudTAK still
+    names it, so it is ours, and it is replaced, not mistaken for an admin's own."""
+    b = box()
+    _ensure(b, 'start')
+    b.settings.pop('cloudtak_api_state')
+    r = _ensure(b, 'periodic')
+    assert r['status'] == 'minted'
+    assert len(b.ours()) == 1 and portal.token() == next(iter(b.ours().values()))['token']
+
+
+# S4 on the console side
+
+def test_a_token_an_admin_pasted_is_never_overwritten_and_nothing_is_made(box, portal):
+    portal.paste(OPERATOR)
+    b = box()
+    for why, kw in (('start', {}), ('periodic', {}), ('button', {'force': True})):
+        r = _ensure(b, why, **kw)
+        assert r['status'] == 'skipped' and r['final'] is True and 'its own' in r['reason']
+    assert portal.token() == OPERATOR and not b.ours() and b.events.count('mint') == 0
+    assert 'portal:save' not in b.events and 'cloudtak_api_state' not in b.settings
+
+
+def test_an_address_an_admin_set_is_never_overwritten(box, portal):
+    portal.paste('', 'https://my-own-cloudtak.example.com')
+    b = box()
+    r = _ensure(b)
+    assert r['status'] == 'skipped' and 'its own' in r['reason'] and not b.ours()
+    assert portal.settings()['CLOUDTAK_API_URL'] == 'https://my-own-cloudtak.example.com'
+
+
+def test_an_admin_who_pastes_his_own_token_later_wins_and_ours_is_deleted(box, portal):
+    b = box()
+    _ensure(b, 'start')
+    portal.paste(OPERATOR)                                             # the admin takes over
+    r = _ensure(b, 'periodic')
+    assert r['status'] == 'skipped' and 'its own' in r['reason']
+    assert portal.token() == OPERATOR and not b.ours() and 'cloudtak_api_state' not in b.settings
+
+
+# S6: the order, and what a failure leaves behind
+
+def test_rotation_saves_and_checks_the_new_token_before_the_old_one_goes(box, portal):
+    b = box()
+    _ensure(b, 'start')
+    old_id = next(iter(b.ours()))
+    old_tok = portal.token()
+    b.events.clear()
+    r = _ensure(b, 'button', force=True)
+    assert r['status'] == 'minted'
+    ev = b.events
+    assert ev.index('mint') < ev.index('verify') < ev.index('portal:save') < ev.index(f'delete:{old_id}'), ev
+    assert portal.token() != old_tok and [r['token'] for r in b.ours().values()] == [portal.token()]
+
+
+def test_a_save_the_portal_refuses_deletes_the_new_token_and_keeps_the_old_one_everywhere(box, portal):
+    b = box()
+    _ensure(b, 'start')
+    old_tok, old_state = portal.token(), dict(b.settings['cloudtak_api_state'])
+    portal.refuse_saves()
+    r = _ensure(b, 'button', force=True)
+    assert r['status'] == 'error' and 'could not be saved' in r['reason']
+    assert [x['token'] for x in b.ours().values()] == [old_tok] and portal.token() == old_tok
+    assert b.settings['cloudtak_api_state'] == old_state
+    assert MARK not in r['reason']                                     # the portal's error text had the token in it
+
+
+def test_cloudtak_uninstall_clears_the_portal_setting_only_if_it_holds_ours(box, portal):
+    b = box()
+    _ensure(b, 'start')
+    ok, _e = b.ns()['_cloudtak_api_remove']('cloudtak uninstall')
+    assert ok and portal.token() == '' and portal.settings()['CLOUDTAK_API_URL'] == ''
+    assert 'cloudtak_api_state' not in b.settings
+    # an admin's own token and address stay
+    portal.paste(OPERATOR, 'https://my-own-cloudtak.example.com')
+    ok, _e = b.ns()['_cloudtak_api_remove']('cloudtak uninstall')
+    assert ok and portal.token() == OPERATOR and portal.settings()['CLOUDTAK_API_URL'] == 'https://my-own-cloudtak.example.com'
+
+
+def test_when_the_token_must_go_the_portal_setting_and_our_rows_go_with_it(box, portal):
+    b = box()
+    _ensure(b, 'start')
+    b.admins = []                                                      # no admin left to own a token
+    r = _ensure(b, 'periodic')
+    assert r['status'] == 'removed'
+    assert portal.token() == '' and portal.settings()['CLOUDTAK_API_URL'] == '' and not b.ours()
+    assert 'cloudtak_api_state' not in b.settings
+
+
+def test_tak_portal_uninstall_deletes_our_rows_and_state_and_needs_no_portal(box, portal):
+    b = box()
+    _ensure(b, 'start')
+    b.portal_running = False                                           # the container is gone
+    b.argvs.clear()
+    ok, _e = b.ns()['_cloudtak_api_remove']('takportal uninstall')
+    assert ok and not b.ours() and 'cloudtak_api_state' not in b.settings and b.argvs == []
+
+
+# S7: the gates
 
 @pytest.mark.parametrize('kw,why', [
     ({'version': '14.1.9'}, 'older than 14.2.0'),
@@ -566,119 +642,136 @@ def test_the_button_forces_a_new_token_and_the_old_one_is_gone(box):
     ({'ssl_mode': 'self-signed'}, 'no https name'),
     ({'fqdn': ''}, 'no https name'),
     ({'cert_problem': 'The certificate for map.example.org is not valid (self-signed).'}, 'not valid'),
-    ({'grant': False}, 'not installed'),
     ({'admins': ()}, 'no admin'),
     ({'secret': ''}, 'not installed'),
 ])
-def test_no_token_and_no_file_when_it_must_not_exist(box, kw, why):
+def test_no_token_when_it_must_not_exist(box, portal, kw, why):
     b = box(**kw)
-    r = b.ns()['_cloudtak_api_ensure']('start')
+    r = _ensure(b, 'start')
     assert r['status'] == 'skipped' and r['final'] is True and why.lower() in r['reason'].lower()
-    assert b.file_json() is None and not b.ours() and not b.broker_reqs
-    assert [c for c in b.calls if c[0] == 'POST'] == []
+    assert not b.ours() and b.events.count('mint') == 0 and portal.token() == ''
+    assert portal.settings()['CLOUDTAK_API_URL'] == ''
 
 
-def test_a_cloudtak_that_is_down_keeps_the_existing_file(box):
+def test_a_portal_older_than_2_1_0_gets_nothing(tmp_path):
+    p = Portal(tmp_path / 'old', supported=False)
+    b = Box(p)
+    r = _ensure(b, 'start')
+    assert r['status'] == 'skipped' and r['final'] is True and 'older than 2.1.0' in r['reason']
+    assert not b.ours() and b.events.count('mint') == 0 and json.loads(p.raw_settings())['CLOUDTAK_API_TOKEN'] == ''
+
+
+def test_a_portal_that_cannot_reach_the_name_gets_no_token_and_is_tried_again(box, portal):
+    portal.reach(False, 'ENOTFOUND')
     b = box()
-    ns = b.ns()
-    ns['_cloudtak_api_ensure']('start')
-    before = b.file_json()
+    r = _ensure(b, 'start')
+    assert r['status'] == 'skipped' and r['final'] is False and 'cannot reach https://map.example.org' in r['reason']
+    assert 'ENOTFOUND' in r['reason'] and b.events.count('mint') == 0 and not b.ours() and portal.token() == ''
+    assert portal.reach_calls()[-1]['url'] == 'https://map.example.org/api/server'
+    portal.reach(True)
+    assert _ensure(b, 'periodic')['status'] == 'minted'
+
+
+def test_the_address_handed_over_is_the_https_name_never_the_local_one(box, portal):
+    b = box()
+    _ensure(b)
+    assert portal.settings()['CLOUDTAK_API_URL'] == 'https://map.example.org'
+    assert '127.0.0.1' not in portal.raw_settings() and 'http://' not in portal.settings()['CLOUDTAK_API_URL']
+
+
+def test_a_cloudtak_that_is_down_changes_nothing(box, portal):
+    b = box()
+    _ensure(b, 'start')
+    before = portal.raw_settings()
     b.api_up = False
-    r = ns['_cloudtak_api_ensure']('periodic')
+    r = _ensure(b, 'periodic')
     assert r['status'] == 'skipped' and r['final'] is False
-    assert b.file_json() == before and b.settings['cloudtak_api_state']
+    assert portal.raw_settings() == before and b.settings['cloudtak_api_state']
 
 
-def test_http_is_never_handed_over(box):
-    for mode in ('self-signed', ''):
-        b = box(ssl_mode=mode)
-        b.ns()['_cloudtak_api_ensure']('start')
-        assert b.file_json() is None
-
-
-def test_a_box_that_loses_its_grant_or_cloudtak_loses_the_file_and_the_token(box):
+def test_a_portal_that_is_not_running_changes_nothing_and_is_tried_again(box, portal):
     b = box()
-    ns = b.ns()
-    ns['_cloudtak_api_ensure']('start')
-    assert b.file_json() and b.ours()
-    b.grant = False                                    # TAK Portal's grant went away
-    r = ns['_cloudtak_api_ensure']('periodic')
-    assert r['status'] == 'removed'
-    assert b.file_json() is None and not b.ours() and 'cloudtak_api_state' not in b.settings
+    _ensure(b, 'start')
+    b.portal_running = False
+    r = _ensure(b, 'periodic')
+    assert r['status'] == 'skipped' and r['final'] is False and b.settings['cloudtak_api_state']
 
 
-def test_a_box_without_tak_portal_or_cloudtak_makes_no_broker_call_at_all(box):
+def test_a_box_without_tak_portal_or_cloudtak_makes_no_portal_call_at_all(box):
     b = box()
     b.portal_dir = '/nonexistent/TAK-Portal'
-    r = b.ns()['_cloudtak_api_ensure']('periodic')
-    assert r['status'] == 'skipped' and b.sudoers_calls == 0 and b.broker_reqs == []
+    r = _ensure(b, 'periodic')
+    assert r['status'] == 'skipped' and b.argvs == [] and b.calls == []
     b = box(secret='')
-    b.ns()['_cloudtak_api_ensure']('periodic')
-    assert b.sudoers_calls == 0 and b.broker_reqs == [] and b.calls == []
+    _ensure(b, 'periodic')
+    assert b.argvs == [] and b.calls == []
 
 
-def test_a_box_that_never_made_a_token_makes_no_broker_call_when_skipping(box):
-    b = box(grant=False)
-    b.ns()['_cloudtak_api_ensure']('start')
-    b.ns()['_cloudtak_api_ensure']('periodic')
-    assert b.broker_reqs == []
-
-
-def test_a_broker_that_is_not_updated_yet_says_so_and_cleans_up(box):
-    b = box(write_ok=False)
-    r = b.ns()['_cloudtak_api_ensure']('start')
-    assert r['status'] == 'error' and 'could not be saved' in r['reason']
-    assert not b.ours() and b.file_json() is None       # the token it just made is deleted again
-    assert 'cloudtak_api_state' not in b.settings
-
-
-def test_an_old_broker_answers_unknown_op(box):
-    b = box()
-    b.broker_request = lambda req, timeout=600: {'ok': False, 'code': 'DENIED', 'error': 'unknown op: cloudtak_api'}
-    ns = b.ns()
-    ns['_broker_request'] = b.broker_request
-    r = ns['_cloudtak_api_ensure']('start')
-    assert r['status'] == 'error' and 'not updated yet' in r['reason'] and not b.ours()
-
-
-def test_cloudtak_refusing_the_mint_is_reported_with_the_status_only(box):
+def test_cloudtak_refusing_the_mint_is_reported_with_the_status_only(box, portal):
     b = box(mint_ok=False)
-    r = b.ns()['_cloudtak_api_ensure']('start')
-    assert r['status'] == 'error' and 'HTTP 500' in r['reason'] and b.file_json() is None
+    r = _ensure(b, 'start')
+    assert r['status'] == 'error' and 'HTTP 500' in r['reason'] and portal.token() == ''
 
 
-def test_uninstall_of_tak_portal_removes_file_and_token_and_cloudtak_uninstall_the_file(box):
-    b = box()
-    ns = b.ns()
-    ns['_cloudtak_api_ensure']('start')
-    ok, _err = ns['_cloudtak_api_remove']('takportal uninstall')
-    assert ok and b.file_json() is None and not b.ours()
-    assert 'cloudtak_api_state' not in b.settings
-    ns['_cloudtak_api_ensure']('start')
-    ok, _err = ns['_cloudtak_api_remove']('cloudtak uninstall')
-    assert ok and b.file_json() is None
-    # CloudTAK's database went with CloudTAK: no delete calls were made for this path
-    assert not [c for c in b.calls if c[0] == 'DELETE' and c[2] == 'alice' and False]
+# S2: the token is nowhere it must not be
 
-
-# ── (c) again, on the console side ─────────────────────────────────────────────────────────
-
-def test_the_marker_token_is_in_no_console_log_audit_setting_or_answer(box):
+def test_the_marker_token_is_in_no_console_log_audit_setting_argv_output_or_answer(box, portal):
     answers = []
-    for kw in ({}, {'write_ok': False}, {'mint_ok': False}, {'api_up': False}, {'version': '14.0.0'},
-               {'grant': False}):
+    for kw in ({}, {'mint_ok': False}, {'api_up': False}, {'version': '14.0.0'}, {'verify_ok': False}):
         b = box(**kw)
-        ns = b.ns()
-        answers.append(ns['_cloudtak_api_ensure']('start'))
-        answers.append(ns['_cloudtak_api_ensure']('periodic'))
-        answers.append(ns['_cloudtak_api_ensure']('button', force=True))
-        b.grant = False
-        answers.append(ns['_cloudtak_api_ensure']('periodic'))
-        answers.append(ns['_cloudtak_api_remove']('takportal uninstall'))
-        text = b.everything(*answers)
-        assert MARK not in text, kw
-    # And on the broker's side of the same runs (the audit lines are part of everything()).
+        answers += [_ensure(b, 'start'), _ensure(b, 'periodic'), _ensure(b, 'button', force=True)]
+        portal.refuse_saves()
+        answers.append(_ensure(b, 'button', force=True))
+        portal.refuse_saves(False)
+        answers += [b.ns()['_cloudtak_api_remove']('cloudtak uninstall')]
+        assert MARK not in b.everything(*answers), kw
+    # the portal's own file holds it encrypted only
+    b = box()
+    _ensure(b)
+    assert MARK not in portal.raw_settings() and 'v1:' in portal.raw_settings()
 
+
+def test_the_token_goes_in_on_stdin_only(box, portal):
+    seen = []
+    b = box()
+    real = b.run
+
+    def spy(argv, input=None, **kw):
+        seen.append((list(argv), input))
+        return real(argv, input=input, **kw)
+
+    ns = b.ns()
+    ns['subprocess'] = types.SimpleNamespace(run=spy)
+    assert ns['_cloudtak_api_ensure']('test')['status'] == 'minted'
+    saves = [(a, i) for a, i in seen if json.loads(i or '{}').get('action') == 'save']
+    assert len(saves) == 1
+    argv, stdin = saves[0]
+    token = portal.token()
+    assert MARK in stdin and token in stdin
+    assert all(token not in a for a in argv) and not [a for a in argv if a.startswith('-e') and '=' in a]
+    assert argv[:5] == ['docker', 'exec', '-i', '-w', '/usr/src/app']            # no -e KEY=value, no env
+
+
+def test_a_portal_call_that_crashes_or_prints_garbage_never_echoes_its_text(box, portal):
+    b = box()
+    b.crash = 'boom ' + MARK
+    ns = b.ns()
+    r = ns['_cloudtak_api_ensure']('test')
+    assert r['status'] == 'skipped' and MARK not in json.dumps(r) and 'OSError' in r['reason']
+    ans, why = ns['_cloudtak_api_portal']({'action': 'probe'})
+    assert ans is None and MARK not in why
+    b.crash = None
+    ns['subprocess'] = types.SimpleNamespace(run=lambda argv, **kw: types.SimpleNamespace(
+        stdout='garbage ' + MARK + '\n', stderr='', returncode=1))
+    ans, why = ns['_cloudtak_api_portal']({'action': 'probe'})
+    assert ans is None and MARK not in why and 'exit 1' in why
+    ns['subprocess'] = types.SimpleNamespace(run=lambda argv, **kw: types.SimpleNamespace(
+        stdout=json.dumps({'ok': False, 'error': 'TAK Portal refused: CloudtakApiError'}) + '\n', stderr='', returncode=0))
+    ans, why = ns['_cloudtak_api_portal']({'action': 'save'})
+    assert ans is None and why == 'TAK Portal refused: CloudtakApiError'
+
+
+# ── routes and source guards ────────────────────────────────────────────────────────────────────
 
 def test_the_status_route_returns_no_token_and_no_hash():
     src = APP[APP.index('def cloudtak_takportal_token_status_api'):]
@@ -686,7 +779,7 @@ def test_the_status_route_returns_no_token_and_no_hash():
     assert 'token_fp' not in src and "'token'" not in src and 'secret' not in src.lower()
 
 
-def test_the_remint_route_answers_only_a_message(box):
+def test_the_remint_route_answers_only_a_message():
     src = APP[APP.index('def cloudtak_takportal_token_remint_api'):]
     src = src[:src.index('@app.route')]
     assert '@login_required' in APP[APP.index("'/api/cloudtak/takportal-token/remint'"):][:200]
@@ -700,10 +793,8 @@ def test_every_new_route_needs_a_login():
         assert APP[i:i + 200].count('@login_required') == 1, route
 
 
-# ── (e) and condition 9: what infra-TAK must not do ────────────────────────────────────────
-
 def _repo_py():
-    for base in ('modules', 'scripts'):
+    for base in ('modules', 'scripts', 'broker'):
         for p in (REPO / base).rglob('*'):
             if p.is_file() and p.suffix in ('.py', '.sh'):
                 yield p
@@ -721,16 +812,31 @@ def test_infra_tak_never_writes_the_plugin_list_or_the_proxy_allowlist():
     assert bad == []
 
 
-def test_the_token_file_is_known_to_nothing_but_the_broker():
-    """Condition 9: not in a backup, a support bundle or a diagnostics export, and the console
-    never opens it. app.py, modules and scripts have no reference to the path."""
+def test_there_is_no_root_file_and_no_broker_op_for_the_token():
+    """S8: no file without a reader. The broker op and /etc/infratak/cloudtak-api.json are not in this release;
+    they come back only with a reviewed helper that reads them."""
     bad = []
     for p in _repo_py():
         text = p.read_text(encoding='utf-8', errors='replace')
-        for needle in ('/etc/infratak', 'cloudtak-api.json'):
+        for needle in ('cloudtak-api.json', "'cloudtak_api'", '"cloudtak_api"', '_check_cloudtak_api', '_do_cloudtak_api'):
             if needle in text:
                 bad.append(f'{p.relative_to(REPO)}: {needle}')
     assert bad == []
+
+
+def test_the_two_portal_keys_are_written_only_by_the_script_never_by_a_second_writer():
+    """S1: infra-TAK's settings writer (`_takportal_write_settings_json`) is the one `docker cp` of
+    settings.json; the token script uses the portal's own code. The keys are in no settings dict,
+    so no other push can seed, overwrite or clear them."""
+    code = '\n'.join(l for l in APP.splitlines() if not l.lstrip().startswith('#'))
+    start = code.index("_CLOUDTAK_API_PORTAL_JS = r'''")
+    end = code.index("'''", start + 40) + 3
+    outside = code[:start] + code[end:]
+    assert not re.search(r'CLOUDTAK_API_(TOKEN|URL)\b', outside)
+    body = next(ast.get_source_segment(APP, n) for n in TREE.body
+                if isinstance(n, ast.FunctionDef) and n.name == '_cloudtak_api_portal')
+    assert 'docker\', \'cp' not in body and 'settings.json' not in body
+    assert JS.count('saveToken(') == 2 and 'writeFileSync' not in JS and 'renameSync' not in JS
 
 
 def test_the_console_signs_with_a_real_admin_email_and_never_logs_in():
@@ -739,13 +845,7 @@ def test_the_console_signs_with_a_real_admin_email_and_never_logs_in():
     assert '/api/login' not in code and 'password' not in code.lower()
     assert "email=owner" in block
     assert 'infra-tak-console' not in block
-    # the one token name: nothing else is ever deleted
-    assert block.count("CLOUDTAK_API_TOKEN_NAME") >= 3
-
-
-def test_the_broker_security_level_is_unchanged_by_a_new_op():
-    """A new op adds capacity, it does not close a hole, so BROKER_SECURITY_LEVEL stays (see its comment)."""
-    assert B.BROKER_SECURITY_LEVEL == 3
+    assert block.count("CLOUDTAK_API_TOKEN_NAME") >= 3        # the one token name: nothing else is ever deleted
 
 
 def test_every_hook_call_in_an_existing_flow_is_inside_a_try():
@@ -767,8 +867,6 @@ def test_every_hook_call_in_an_existing_flow_is_inside_a_try():
         i = next(j for j, l in enumerate(lines) if needle in l)
         assert before(i) == 'try:', needle
 
-
-# ── CodeQL on the first PR run (ops #1441): two real findings in the console side ──────────
 
 def test_the_certificate_check_never_allows_tls_1_0_or_1_1():
     """CodeQL: ssl.create_default_context() alone allows TLS 1.0 and 1.1 on an older Python."""
@@ -793,19 +891,3 @@ def test_the_certificate_check_never_allows_tls_1_0_or_1_1():
     exec(src, ns)
     assert ns['_cloudtak_api_cert_problem']('map.example.org') == ''
     assert len(made) == 1 and made[0].minimum_version == 'TLS 1.2'
-
-
-def test_a_root_console_never_returns_the_text_of_a_broker_exception(box):
-    """CodeQL: an exception text can reach the page. It can also echo a field of the request."""
-    b = box()
-    ns = b.ns()
-
-    def boom(req):
-        raise ValueError('bad field ' + MARK)
-
-    ns['_broker_should_route'] = lambda: False
-    ns['os'] = types.SimpleNamespace(getuid=lambda: 0, path=os.path)
-    ns['_broker_module'] = lambda: types.SimpleNamespace(_check_cloudtak_api=boom, _do_cloudtak_api=boom)
-    ok, err = ns['_cloudtak_api_broker']({'op': 'cloudtak_api', 'action': 'write', 'url': 'https://map.example.org',
-                                          'token': TOKEN, 'version': '14.4.1'})
-    assert not ok and MARK not in err and TOKEN not in err and 'ValueError' in err
