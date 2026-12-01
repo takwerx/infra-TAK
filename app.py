@@ -74619,7 +74619,7 @@ def _remote_console_allow_ips(deploy_cfg, settings, extra_allow=(), ssh_ip=None)
 REMOTE_AUTHENTIK_HOST_FW_PORTS = (389, 636, 9090)
 
 
-def _remote_authentik_host_fw_sh(allow_ips, enable=True):
+def _remote_authentik_host_fw_sh(allow_ips):
     """ops #1529: shell for the remote Authentik box's own firewall (ufw or firewalld).
 
     This firewall is the second gate behind the DOCKER-USER port guard (ops #631) and gets the
@@ -74627,8 +74627,11 @@ def _remote_authentik_host_fw_sh(allow_ips, enable=True):
       * each address in `allow_ips` may reach 389, 636 and 9090;
       * a port rule for those ports that names no source is removed;
       * no address at all: no allow rule, same as the port guard.
-    enable=True (the deploy, as before): ufw is turned on, with SSH on 22 allowed first.
-    enable=False (Update config): the rules are written and ufw is left on or off as it is.
+    The rules are written and ufw / firewalld is left on or off as it is. This shell never
+    turns a firewall on and never opens SSH: ops #1621, it used to allow only 22/tcp before
+    `ufw --force enable`, which shut the console out of a box whose sshd listens on another
+    port. The deploy turns the firewall on first with _module_fw_ensure_active (it allows
+    the configured SSH port and the port the session came in on), then calls this.
     Each tool that is on the box prints one line, `INFRATAK_FW <ufw|firewalld> <on|off>`, so
     the caller can say what is true: a box with no firewall tool prints none.
     `allow_ips` are re-checked as IPv4 here. NON-ROOT-COMMANDS: ufw, firewall-cmd."""
@@ -74637,13 +74640,11 @@ def _remote_authentik_host_fw_sh(allow_ips, enable=True):
     # ufw takes the first rule that matches. A deny left by an earlier deploy would sit above
     # an allow added now (a new console or peer address), so each deny is removed first and
     # put back after the allow rules.
-    ufw = ['sudo ufw allow 22/tcp 2>/dev/null'] if enable else []
-    ufw += [f'sudo ufw delete allow {p}/tcp 2>/dev/null' for p in ports]
+    ufw = [f'sudo ufw delete allow {p}/tcp 2>/dev/null' for p in ports]
     ufw += [f'sudo ufw delete deny {p}/tcp 2>/dev/null' for p in ports]
     ufw += [f'sudo ufw allow from {ip} to any port {p} proto tcp 2>/dev/null'
             for ip in ips for p in ports]
     ufw += [f'sudo ufw deny {p}/tcp 2>/dev/null' for p in ports + (9443,)]
-    ufw += ['sudo ufw --force enable 2>/dev/null'] if enable else []
     ufw += ['sudo ufw reload 2>/dev/null']
     ufw += ['if sudo ufw status 2>/dev/null | grep -q "^Status: active"; '
             'then echo "INFRATAK_FW ufw on"; else echo "INFRATAK_FW ufw off"; fi']
@@ -74663,6 +74664,13 @@ def _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=True):
     happened. Returns the addresses when the rules were written, None when nothing was written
     (the run failed, the box has no ufw and no firewalld, or the case below).
 
+    enable=True (the deploy): the box's firewall is turned on first, with the shared helper
+    _module_fw_ensure_active (ops #630). It allows the SSH port from the module's settings AND
+    the port this session came in on before it turns the firewall on (ops #1621: the old step
+    allowed only 22 and shut the console out of a box with sshd on another port). If it cannot
+    turn the firewall on, the rules are still written, the log says the firewall is off, and
+    nothing is enabled by hand.
+
     enable=False is a box that is already in service. There the rules are only replaced when
     the SSH session shows this console's address (_remote_console_ssh_ip), the one source that
     is proved to reach the box. Without it the list could be Settings → Server IP alone, the
@@ -74678,8 +74686,13 @@ def _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=True):
     ips = _remote_console_allow_ips(
         deploy_cfg, settings, extra_allow=_remote_module_peer_ips(settings, 'authentik_deployment'),
         ssh_ip=ssh_ip)
+    if enable:
+        _act_ok, _be, _act_msg = _module_fw_ensure_active(deploy_cfg, log_fn=plog)
+        if not _act_ok:
+            plog(f"  ⚠ The firewall on the remote host is not on: {_act_msg}. The rules are written "
+                 "anyway and apply when it is turned on. The port lock limits 389/636/9090 now.")
     # One ufw call takes up to about a second on a small box, and there are 13 or more.
-    ok, out = _module_run(deploy_cfg, _remote_authentik_host_fw_sh(ips, enable=enable), timeout=120)
+    ok, out = _module_run(deploy_cfg, _remote_authentik_host_fw_sh(ips), timeout=120)
     if not ok:
         plog(f"⚠ Could not write the remote host's firewall rules for 389/636/9090: {(out or '').strip()[-200:]}")
         return None
@@ -79332,6 +79345,15 @@ networks:
     #   * ops #1529: the addresses are the port guard's kinds of sources (the console as
     #     this box sees it over SSH, Settings → Server IP, peer module hosts).
     _remote_authentik_host_fw(deploy_cfg, settings, plog)
+    # ops #1621: the step above ends with a firewall reload (and may have just started
+    # firewalld). On a firewalld that uses the iptables backend a reload can clear DOCKER-USER,
+    # and the port lock's service starts again only with Docker. The lock was written before the
+    # containers started; write it once more, so it has the last word, as Update config does.
+    # Safe to repeat: the guard rewrites its own chain.
+    _ak_guard2_ok, _ = _remote_authentik_port_guard(deploy_cfg, settings, log_fn=plog)
+    if not _ak_guard2_ok:
+        plog("  ⚠ The port lock for 389/636/9090/9443 could not be written again after the "
+             "firewall step. Press Update config on the Authentik page to write it.")
 
     # v0.9.30: stamp settings.authentik_trusted_proxy_cidrs_fix so the fail2ban
     # Marketplace install can pass its prereq guard in the same session as this
