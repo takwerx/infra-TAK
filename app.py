@@ -74642,6 +74642,26 @@ def _remote_authentik_host_fw_sh(allow_ips, enable=True):
     ufw += [f'sudo ufw delete deny {p}/tcp 2>/dev/null' for p in ports]
     ufw += [f'sudo ufw allow from {ip} to any port {p} proto tcp 2>/dev/null'
             for ip in ips for p in ports]
+    # The box's OWN Docker bridge networks keep access, as in the port guard (`-i docker0` and
+    # `-i br-+` RETURN in _docker_port_guard_files). Without it ufw is stricter than the guard:
+    # a call from a container to the box's own address that Docker does not DNAT enters through
+    # INPUT, where ufw decides. That is a container on the network of the published one (seen
+    # on a two-VM cell with Docker 29: HTTP 200 on 9090 with the old rule that named no source,
+    # no answer once that rule was gone), and on older Docker, whose nat DOCKER chain returns
+    # for every bridge, each container on the box (assumed, not seen on a box).
+    # ufw has no rule for "any bridge interface", so the sources are the IPv4 subnets Docker
+    # reports for its bridge networks when the shell runs. Skipped: what is not an a.b.c.d/n
+    # of digits (an IPv6 subnet, text that is no subnet) and a prefix shorter than /8. No
+    # Docker, or no answer from it: no rule, and the rest runs as before. One rule per subnet
+    # for all the ports. https://docs.docker.com/engine/network/packet-filtering-firewalls/
+    # NON-ROOT-COMMANDS: docker.
+    ufw += ['for _n in $(sudo docker network ls -q --filter driver=bridge 2>/dev/null); do '
+            'for _s in $(sudo docker network inspect -f "{{range .IPAM.Config}}{{.Subnet}} {{end}}" "$_n" '
+            '2>/dev/null); do '
+            'case "$_s" in *[!0-9./]*|*/*/*|0.*|*/[0-7]) continue;; '
+            '[0-9]*.[0-9]*.[0-9]*.[0-9]*/[0-9]*) ;; *) continue;; esac; '
+            f'sudo ufw allow from "$_s" to any port {",".join(str(p) for p in ports)} proto tcp 2>/dev/null; '
+            'done; done']
     ufw += [f'sudo ufw deny {p}/tcp 2>/dev/null' for p in ports + (9443,)]
     ufw += ['sudo ufw --force enable 2>/dev/null'] if enable else []
     ufw += ['sudo ufw reload 2>/dev/null']
