@@ -42674,7 +42674,45 @@ def _merge_fedhub_cert_request_into_settings(settings, fc):
 
 def _validate_cert_password(pw):
     """Return True if password is safe for shell interpolation (no metacharacters like $, `, ;, &, |, etc.)."""
-    return bool(pw) and bool(_CERT_PASS_SAFE_RE.match(pw))
+    return bool(pw) and bool(_CERT_PASS_SAFE_RE.fullmatch(pw))
+
+
+# ops #1528: the one plain message every route that saves a certificate password gives.
+_CERT_PASS_RULE_MSG = ('The certificate password has a character TAK Server cannot use. '
+                       'Use only letters, digits and these symbols: ! @ # % ^ + = _ . , : - '
+                       '(no spaces, quotes, $, `, <, > or &). Nothing was changed.')
+
+
+# ops #1528: the key tool TAK's certificate scripts call refuses a keystore password under 6 characters
+# ("New password must be at least 6 characters", seen on a Docker TAK Server box).
+_CERT_PASS_MIN_LEN = 6
+_CERT_PASS_SHORT_MSG = ('The certificate password must be at least 6 characters (the key tool that makes the '
+                        'certificates refuses a shorter one). Nothing was changed.')
+
+
+def _cert_password_error(pw):
+    """ops #1528: None when there is no new password or it is safe, else the message for a 400.
+    Every route that SAVES a new certificate password calls this before it saves anything.
+    A password already saved is never checked here: a blank new password keeps it."""
+    pw = (pw or '').strip()
+    if not pw:
+        return None
+    if not _validate_cert_password(pw):
+        return _CERT_PASS_RULE_MSG
+    if len(pw) < _CERT_PASS_MIN_LEN:
+        return _CERT_PASS_SHORT_MSG
+    return None
+
+
+# ops #1528: Rotate CA cannot change the certificate password. On a box with its own password the typed
+# one made the rotation fail and left ca.pem on the Root CA; on a box on the default password it did nothing.
+_ROTATE_CERT_PASSWORD_MSG = ('Rotating a CA cannot change the certificate password, so a new one is not accepted '
+                             'here. Leave it out. Nothing was changed.')
+
+
+def _sh_single_quote(val):
+    """ops #1528: val as one single-quoted shell word."""
+    return "'" + str(val).replace("'", "'\"'\"'") + "'"
 
 
 def _patch_cert_metadata_password(cert_pass):
@@ -42699,7 +42737,7 @@ def _patch_cert_metadata_password(cert_pass):
         for var in ('CAPASS', 'PASS', 'CERT_PASS', 'PASSWORD', 'KEYSTORE_PASS', 'CA_PASS', 'JKS_PASS'):
             for i, line in enumerate(lines):
                 if line.strip().startswith(var + '='):
-                    lines[i] = f'{var}="{cert_pass.replace(chr(34), chr(92)+chr(34))}"\n'
+                    lines[i] = f'{var}={_sh_single_quote(cert_pass)}\n'   # ops #1528: written as plain text
                     changed = True
                     break
         if changed:
@@ -98343,8 +98381,9 @@ def takserver_set_cert_password():
     pw = (data.get('password') or '').strip()
     if not pw:
         return jsonify({'success': False, 'error': 'Password required'}), 400
-    if not _validate_cert_password(pw):
-        return jsonify({'success': False, 'error': 'Password contains unsupported characters (avoid $, `, ;, &, |, quotes, spaces, etc.)'}), 400
+    _pw_err = _cert_password_error(pw)
+    if _pw_err:
+        return jsonify({'success': False, 'error': _pw_err}), 400
     settings = load_settings()
     settings['tak_cert_password'] = pw
     # v0.9.29: if operator picks a non-default password, clear the dismiss flag
@@ -101729,6 +101768,9 @@ def takserver_rotate_intca():
         _validate_ca_name(new_ca_name, 'New CA name')
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
+    # ops #1528: no new password here (see _ROTATE_CERT_PASSWORD_MSG). Blank keeps the one in use.
+    if (data.get('new_cert_password') or '').strip():
+        return jsonify({'error': _ROTATE_CERT_PASSWORD_MSG}), 400
 
     cert_dir = '/opt/tak/certs/files'
     if not os.path.exists(os.path.join(cert_dir, 'root-ca.pem')):
@@ -101757,12 +101799,6 @@ def takserver_rotate_intca():
                                  f'folder, choose another name (for example the next number after '
                                  f'your earlier CAs).'}), 400
 
-    # Optional new cert password (save so thread uses it for new keystores)
-    new_cert_password = (data.get('new_cert_password') or '').strip()
-    if new_cert_password:
-        settings = load_settings()
-        settings['tak_cert_password'] = new_cert_password
-        save_settings(settings)
     cert_pass = _get_tak_cert_password(load_settings())
 
     # Root CA days left — cap new intermediate validity to this
@@ -102345,12 +102381,9 @@ def takserver_rotate_rootca():
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
 
-    # Optional new cert password (save so thread uses it for new keystores)
-    new_cert_password = (data.get('new_cert_password') or '').strip()
-    if new_cert_password:
-        settings = load_settings()
-        settings['tak_cert_password'] = new_cert_password
-        save_settings(settings)
+    # ops #1528: no new password here (see _ROTATE_CERT_PASSWORD_MSG). Blank keeps the one in use.
+    if (data.get('new_cert_password') or '').strip():
+        return jsonify({'error': _ROTATE_CERT_PASSWORD_MSG}), 400
     cert_pass = _get_tak_cert_password(load_settings())
 
     cert_dir = '/opt/tak/certs/files'
@@ -112217,6 +112250,11 @@ def deploy_takserver():
         _validate_ca_name(data.get('intermediate_ca_name', 'INTERMEDIATE-CA-01'), 'Intermediate CA Name')
     except ValueError as e:
         return jsonify({'error': str(e)[:200]}), 400
+    # ops #1528: refuse a certificate password TAK cannot take before anything is saved or started.
+    # Checked here, above the Docker branch, so the Docker and the native deploy both get it.
+    _pw_err = _cert_password_error(data.get('cert_password') or data.get('tak_cert_password'))
+    if _pw_err:
+        return jsonify({'error': _pw_err}), 400
     # v10.0.5: TAK's makeRootCa.sh REFUSES to run (cert-gen exit 255) unless these are set,
     # and they're NOT persisted — so they reset to blank on a redeploy after Remove. Refuse
     # up front with a clear message instead of failing mid-cert-gen.
@@ -113559,7 +113597,10 @@ def _deploy_takserver_container(config):
                     if stripped.startswith(var + '='):
                         indent = line[:len(line) - len(stripped)]
                         safe = str(val).replace('"', '\\"')
-                        lines[i] = f'{indent}{var}="{safe}"\n'
+                        if var in ('CAPASS', 'PASS'):   # ops #1528: the password is written as plain text
+                            lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
+                        else:
+                            lines[i] = f'{indent}{var}="{safe}"\n'
                         break
             _write_priv(cm_path, ''.join(lines))
             # The hardened 5.8 image runs as tak:0 (uid 1001), not root, so a 0600
@@ -114442,7 +114483,10 @@ def run_takserver_deploy(config):
                     if stripped.startswith(var + '='):
                         indent = line[:len(line) - len(stripped)]
                         safe = str(val).replace('"', '\\"')
-                        lines[i] = f'{indent}{var}="{safe}"\n'
+                        if var in ('CAPASS', 'PASS'):   # ops #1528: the password is written as plain text
+                            lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
+                        else:
+                            lines[i] = f'{indent}{var}="{safe}"\n'
                         break
             _write_priv(cm_path, ''.join(lines), perm=0o600)
             run_cmd('chown tak:tak /opt/tak/certs/cert-metadata.sh /opt/tak/certs/cert-metadata.sh.original', check=False)
