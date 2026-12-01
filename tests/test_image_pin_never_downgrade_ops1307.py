@@ -112,10 +112,12 @@ assert PIN == 'nodered/node-red:4.1.18-22', PIN
     ('ghcr.io/x/node-red:9.0.0', PIN, (9, 0, 0), False),
     ('nodered/node-red-docker:9.0.0', PIN, None, False),
     # the redis broker, written the three ways compose files carry it
-    ('redis:8.12.0-alpine', 'redis:8.10.3-alpine', None, True),
-    ('docker.io/library/redis:8.12.0-alpine', 'redis:8.10.3-alpine', None, True),
-    ('redis:8.10.3-alpine', 'redis:8.10.3-alpine', None, False),
-    ('redis:7.0.10', 'redis:8.10.3-alpine', None, False),
+    # (ops #1525: the pin is 8.12.0; 8.14.0 stands for the next redis, none exists yet)
+    ('redis:8.14.0-alpine', 'redis:8.12.0-alpine', None, True),
+    ('docker.io/library/redis:8.14.0-alpine', 'redis:8.12.0-alpine', None, True),
+    ('redis:8.12.0-alpine', 'redis:8.12.0-alpine', None, False),
+    ('redis:8.10.3-alpine', 'redis:8.12.0-alpine', None, False),    # the pin before ops #1525: an upgrade
+    ('redis:7.0.10', 'redis:8.12.0-alpine', None, False),
     # WebODM
     ('webodm/webodm_webapp:4.1.0', 'webodm/webodm_webapp:4.0.1', None, True),
     ('webodm/webodm_webapp:4.0.1', 'webodm/webodm_webapp:4.0.1', None, False),
@@ -413,7 +415,7 @@ def test_the_real_webodm_update_does_not_write_an_older_webapp_over_a_newer_one(
              if isinstance(t, ast.Name) and t.id == 'WEBODM_PENDING_COMPOSE'}
     written, log = {}, []
     compose = _compose(webapp='webodm/webodm_webapp:4.2.0', db='webodm/webodm_db:18',
-                       broker='redis:8.10.3-alpine', nodeodm='webodm/nodeodx:2.4.0')
+                       broker='redis:8.12.0-alpine', nodeodm='webodm/nodeodx:2.4.0')
     status = {}
     ns = _ns(
         shlex=shlex, _webodm_update_status=status, _webodm_dir=lambda: '/home/takwerx/webodm',
