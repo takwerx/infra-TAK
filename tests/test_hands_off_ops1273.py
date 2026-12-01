@@ -291,6 +291,113 @@ def test_every_gate_is_the_first_line_of_a_try_that_ends_on_the_skip_exception()
     assert not bad, f'try at lines {bad} has no `except _HandsOffSkipped: pass` as its first handler'
 
 
+# Every step of the post-update body that changes one of the three modules, by module (ops #1273,
+# found by the box test on Tue Dec 1: four steps still ran for a hands-off module). When someone adds
+# a post-update step for one of these modules, this list and the check below make them gate it.
+GATED_POST_UPDATE = {
+    'authentik': ['_auto_remove_stale_docker_service_connections', '_authentik_tasklog_cleanup',
+                  '_authentik_webadmin_role_check_and_heal', '_ensure_authentik_ldap_outpost_on_fqdn',
+                  '_ensure_authentik_gunicorn_timeout', '_ensure_authentik_pg_persistent_connections',
+                  '_apply_authentik_ldap_routing_repair', '_authentik_apply_official_tunings',
+                  '_authentik_fix_pg_idle_timeout', '_authentik_fix_ldap_flow_recursion',
+                  '_authentik_fix_trusted_proxy_cidrs', '_authentik_setup_reputation_policy',
+                  '_ensure_authentik_proxy_external_hosts_canonical', '_heal_authentik_proxy_chain_all_services',
+                  '_ensure_authentik_proxy_session_length', '_ensure_authentik_ldap_service_account',
+                  '_dedupe_authentik_capdrop', '_auto_authentik', '_auto_authentik_ports'],
+    'takportal': ['_auto_harden_takportal', '_takportal_admin_guardrail', '_auto_takportal', '_takportal_setup_ssh',
+                  '_write_takportal_override'],
+    'cloudtak': ['_auto_harden_cloudtak', '_auto_cloudtak', '_cloudtak_media_hls_heal'],
+}
+
+
+def _post_update_guarded(fn, call):
+    """True when `call` in `fn` is skipped for a hands-off module: under a gate `try`, under an `if`
+    or `x or call()` / `a if b else call()` that names _hands_off_skip, or inside a nested function
+    whose first statement is the `if _hands_off_skip(...): return` check."""
+    parents = {}
+    for p in ast.walk(fn):
+        for c in ast.iter_child_nodes(p):
+            parents[c] = p
+    n = call
+    while n in parents:
+        child, n = n, parents[n]
+        if isinstance(n, (ast.If, ast.IfExp, ast.BoolOp)):
+            test = n.test if not isinstance(n, ast.BoolOp) else n
+            if 'hands_off_skip' in ast.get_source_segment(APP, test):
+                return True
+        if _is_gate_try(n) and child in n.body[1:]:
+            return True
+        # a `try` whose first statement is the hands-off skip (it leaves the later steps nothing to
+        # act on: the same-version compose self-heal sets `_heal_msg = None` and every step below
+        # is under `if _heal_msg`)
+        if (isinstance(n, ast.Try) and n.body and child in n.body[1:]
+                and 'hands_off_skip' in ast.get_source_segment(APP, n.body[0])):
+            return True
+        if isinstance(n, ast.FunctionDef) and n is not fn and n.name != call.func.id:
+            src = ast.get_source_segment(APP, n)
+            if "_hands_off_skip('" in src and _first_stmt_is_guard(n, src.split("_hands_off_skip('", 1)[1].split("'", 1)[0]):
+                return True
+    return False
+
+
+def test_every_post_update_step_for_a_module_sits_under_a_hands_off_check():
+    fn = _func('_post_update_auto_deploy')
+    seen = {}
+    for call in ast.walk(fn):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+            for key, names in GATED_POST_UPDATE.items():
+                if call.func.id in names:
+                    seen.setdefault(call.func.id, []).append((key, call))
+    # A step that is defined inside the post-update body (def ...) and called there is guarded by its
+    # own first line; one defined at module level is guarded at the call.
+    nested = {n.name: n for n in ast.walk(fn) if isinstance(n, ast.FunctionDef) and n is not fn}
+    unguarded = []
+    for name, hits in seen.items():
+        for key, call in hits:
+            if name in nested:
+                if not _first_stmt_is_guard(nested[name], key):
+                    unguarded.append(f'{name} (line {call.lineno}): its first line is not the {key} hands-off check')
+            elif not _post_update_guarded(fn, call):
+                unguarded.append(f'{name} (line {call.lineno}): call is not under a {key} hands-off check')
+    assert not unguarded, 'post-update steps that still run for a hands-off module:\n' + '\n'.join(unguarded)
+    # The four the box test caught, by name, so a rename cannot hide them from this check.
+    for name in ('_auto_remove_stale_docker_service_connections', '_authentik_tasklog_cleanup',
+                 '_takportal_admin_guardrail', '_auto_harden_takportal', '_authentik_webadmin_role_check_and_heal'):
+        assert name in seen, f'post-update no longer calls {name}: update GATED_POST_UPDATE'
+
+
+def test_the_database_security_update_leaves_a_hands_off_module_alone():
+    fn = _func('_post_update_auto_deploy')
+    calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call) and getattr(c.func, 'id', '') == '_postgres_compose_converge']
+    assert len(calls) == 2
+    for c in calls:
+        assert '_hands_off_pg_stacks' in ast.get_source_segment(APP, c), f'line {c.lineno}: converge not filtered'
+    # and the filter does what it says: a hands-off module's stack is dropped, the others stay
+    ns, out = _helpers({'hands_off_modules': ['authentik', 'cloudtak']})
+    ns['POSTGRES_COMPOSE_STACKS'] = (('authentik', 'Authentik', '~/a', 'p'), ('cloudtak', 'CloudTAK', '~/c', 'q'),
+                                     ('takportal', 'TAK Portal', '~/t', 'r'), ('remote_assist', 'Remote Assist', '~/e', 's'))
+    exec(compile(_src('_hands_off_pg_stacks'), 'app.py', 'exec'), ns)
+    assert [st[0] for st in ns['_hands_off_pg_stacks']()] == ['takportal', 'remote_assist']
+    assert len(out) == 2 and all('skipping the post-update PostgreSQL security update' in l for l in out)
+
+
+def test_the_post_update_skip_line_prints_once_for_the_authentik_tunings_group():
+    s = _src('_post_update_auto_deploy')
+    what = "'the post-update Authentik fixes and tunings'"
+    assert s.count(f"_hands_off_gate('authentik', {what})") == 1
+    assert s.count(f"_hands_off_gate('authentik', {what}, quiet=True)") == 8
+    ns, out = _helpers({'hands_off_modules': ['authentik']})
+    cls = next(n for n in ast.walk(TREE) if isinstance(n, ast.ClassDef) and n.name == '_HandsOffSkipped')
+    exec(compile(ast.get_source_segment(APP, cls), 'app.py', 'exec'), ns)
+    exec(compile(_src('_hands_off_gate'), 'app.py', 'exec'), ns)
+    for quiet in (False, True, True, True):
+        with pytest.raises(ns['_HandsOffSkipped']):
+            ns['_hands_off_gate']('authentik', 'the group', quiet=quiet)
+    assert len(out) == 1
+    ns['_hands_off_gate']('cloudtak', 'the group', quiet=True)   # another module: no raise, no line
+    assert len(out) == 1
+
+
 def test_the_gate_raises_only_when_the_module_is_hands_off():
     ns, out = _helpers({'hands_off_modules': ['authentik']})
     cls = next(n for n in ast.walk(TREE) if isinstance(n, ast.ClassDef) and n.name == '_HandsOffSkipped')

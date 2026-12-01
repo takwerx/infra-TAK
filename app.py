@@ -57677,12 +57677,25 @@ class _HandsOffSkipped(Exception):
     """Raised by _hands_off_gate; the `except _HandsOffSkipped: pass` of the same try ends the block."""
 
 
-def _hands_off_gate(key, what):
+def _hands_off_gate(key, what, quiet=False):
     """First line of a `try:` that changes a hands-off module on its own. When the module is hands off,
     logs one line and raises _HandsOffSkipped, so the rest of the try body does not run. (ops #1273:
-    this form keeps the old code where it was, instead of indenting it under an `if`.)"""
+    this form keeps the old code where it was, instead of indenting it under an `if`.)
+    quiet=True skips without a journal line: for the 2nd..Nth gate of a group that shares one `what`."""
+    if quiet:
+        if _module_hands_off(key):
+            raise _HandsOffSkipped()
+        return
     if _hands_off_skip(key, what):
         raise _HandsOffSkipped()
+
+
+def _hands_off_pg_stacks(stacks=None, what='the post-update PostgreSQL security update'):
+    """ops #1273: the Docker-database stacks _postgres_compose_converge may touch, without the ones
+    whose module is hands off (one journal line each). A hands-off module's database keeps its build
+    until the operator turns the switch off."""
+    return tuple(st for st in (POSTGRES_COMPOSE_STACKS if stacks is None else stacks)
+                 if not _hands_off_skip(st[0], what))
 
 
 def _hands_off_sync_guarddog(settings=None):
@@ -134104,7 +134117,7 @@ def _post_update_auto_deploy():
             # class bug (latent misroute hidden by cached service-account session, exploded on
             # fresh webadmin bind). No-ops on FQDN-routed boxes and on light-load boxes.
             try:
-                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings', quiet=True)
                 _ensure_authentik_ldap_outpost_on_fqdn(lambda m: print(f"Post-update: {m}"))
             except _HandsOffSkipped:
                 pass
@@ -134117,7 +134130,7 @@ def _post_update_auto_deploy():
             # connections and triggering 502→outpost-retry→stage-recursion. Idempotent no-op
             # on boxes where the env var is already set or ~/authentik isn't installed.
             try:
-                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings', quiet=True)
                 _ensure_authentik_gunicorn_timeout(lambda m: print(f"Post-update: {m}"))
             except _HandsOffSkipped:
                 pass
@@ -134132,7 +134145,7 @@ def _post_update_auto_deploy():
             # #20644. Pairs with max_connections=500 bumped in _ensure_authentik_compose_patches.
             # Idempotent no-op on boxes where both env vars are already set.
             try:
-                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings', quiet=True)
                 _ensure_authentik_pg_persistent_connections(lambda m: print(f"Post-update: {m}"))
             except _HandsOffSkipped:
                 pass
@@ -134144,7 +134157,7 @@ def _post_update_auto_deploy():
             # validated, with automatic rollback. Runs after the proactive pass so a
             # successful proactive migration short-circuits this. No-ops on healthy boxes.
             try:
-                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings', quiet=True)
                 _ak_dir_v084 = os.path.expanduser('~/authentik')
                 if os.path.exists(os.path.join(_ak_dir_v084, 'docker-compose.yml')):
                     _apply_authentik_ldap_routing_repair(_ak_dir_v084, lambda m: print(f"Post-update: {m}"))
@@ -134160,7 +134173,7 @@ def _post_update_auto_deploy():
             # on tak-10 confirmed: 2 actual gunicorn workers despite "=4" in .env.
             # _authentik_apply_official_tunings handles the rename + applies cache/log tunings.
             try:
-                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings', quiet=True)
                 if os.path.exists(os.path.expanduser('~/authentik/.env')):
                     changed = _authentik_apply_official_tunings(lambda m: print(f"Post-update: {m}", flush=True))
                     if changed:
@@ -134180,7 +134193,7 @@ def _post_update_auto_deploy():
             # On a stuck crash-looping box this also unsticks the box by force-recreating
             # Postgres (kills stale advisory locks) and restarting server+worker.
             try:
-                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings', quiet=True)
                 if os.path.exists(os.path.expanduser('~/authentik/docker-compose.yml')):
                     _pg_changed = _authentik_fix_pg_idle_timeout(lambda m: print(f"Post-update: {m}", flush=True))
                     if _pg_changed:
@@ -134196,7 +134209,7 @@ def _post_update_auto_deploy():
             # bindings that still have evaluate_on_plan=true (boxes deployed before v0.8.8).
             # If fixes were applied, restarts authentik-server-1 only (LDAP outpost untouched).
             try:
-                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings', quiet=True)
                 if os.path.exists(os.path.expanduser('~/authentik/docker-compose.yml')):
                     _authentik_fix_ldap_flow_recursion(lambda m: print(f"Post-update: {m}", flush=True))
             except _HandsOffSkipped:
@@ -134208,7 +134221,7 @@ def _post_update_auto_deploy():
             # Runs after the recursion fix so any server+worker recreate is batched. The
             # recreate here is lightweight (env-var change only; no Postgres touch).
             try:
-                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings')
+                _hands_off_gate('authentik', 'the post-update Authentik fixes and tunings', quiet=True)
                 if os.path.exists(os.path.expanduser('~/authentik/.env')):
                     _proxy_changed = _authentik_fix_trusted_proxy_cidrs(lambda m: print(f"Post-update: {m}", flush=True))
                     if _proxy_changed:
@@ -135153,9 +135166,12 @@ def _post_update_auto_deploy():
             # 8446 hit lands on the admin UI. skip_bind_verify=True skips a
             # second LDAP recreate (the harden step already did it).
             try:
+                _hands_off_gate('authentik', 'the post-update webadmin role re-assert')
                 _authentik_webadmin_role_check_and_heal(
                     plog_fn=lambda m: print(f"Post-update: {m}", flush=True)
                 )
+            except _HandsOffSkipped:
+                pass
             except Exception as _wre:
                 print(f"Post-update: webadmin role re-assert error (non-fatal): {_wre}")
 
@@ -135171,6 +135187,8 @@ def _post_update_auto_deploy():
                 small — the DELETE matches nothing and returns instantly. The weekly timer
                 (takauthentiktasklogpurge.timer) keeps them clean going forward.
                 """
+                if _hands_off_skip('authentik', 'the post-update Authentik task log cleanup'):
+                    return
                 try:
                     # Only run if Authentik postgres container is up
                     _pg_up = subprocess.run(
@@ -135246,7 +135264,7 @@ def _post_update_auto_deploy():
             try:
                 _ak_pg_log = lambda m: print(f"Post-update: {m}", flush=True)
                 _ak_pg = _postgres_compose_converge(
-                    _ak_pg_log, stacks=[(k, l, d, sv) for k, l, d, sv in POSTGRES_COMPOSE_STACKS if k == 'authentik'])
+                    _ak_pg_log, stacks=_hands_off_pg_stacks([(k, l, d, sv) for k, l, d, sv in POSTGRES_COMPOSE_STACKS if k == 'authentik']))
                 if (_ak_pg or {}).get('authentik') in ('fixed', 'failed'):
                     _ak_ldap_path_wait_settled(_ak_pg_log)
             except Exception as _akpge:
@@ -135270,7 +135288,7 @@ def _post_update_auto_deploy():
                     print("Post-update: Authentik not healthy after 5 min, proceeding anyway")
 
             # Run after Authentik is confirmed healthy — outposts API requires a fully-loaded server
-            _auto_remove_stale_docker_service_connections()
+            _hands_off_skip('authentik', 'the post-update Authentik Docker service connection cleanup') or _auto_remove_stale_docker_service_connections()
 
             _auto_takportal()
             cloudtak_t.join(timeout=600)
@@ -135585,6 +135603,8 @@ def _post_update_auto_deploy():
                 Idempotent — only force-recreates the tak-portal container if the
                 override changed or the port is currently published on 0.0.0.0.
                 """
+                if _hands_off_skip('takportal', 'the post-update TAK Portal security hardening'):
+                    return
                 try:
                     _portal_dir = os.path.expanduser('~/TAK-Portal')
                     if not os.path.isdir(_portal_dir):
@@ -135658,9 +135678,13 @@ def _post_update_auto_deploy():
             # v0.9.23: nested _auto_harden_takportal_settings (v0.9.15) extracted
             # to module-level _takportal_admin_guardrail so the same logic also
             # runs in _startup_migrations (every console boot) — see PLAN-v0.9.23-alpha.md Item 3.
-            print("Post-update: TAK Portal admin-account guardrail (v0.9.15)...")
-            _takportal_admin_guardrail(plog_fn=lambda m: print(f"Post-update: {m}", flush=True))
-            print("Post-update: TAK Portal admin-account guardrail complete")
+            try:
+                _hands_off_gate('takportal', 'the post-update TAK Portal admin-account guardrail')
+                print("Post-update: TAK Portal admin-account guardrail (v0.9.15)...")
+                _takportal_admin_guardrail(plog_fn=lambda m: print(f"Post-update: {m}", flush=True))
+                print("Post-update: TAK Portal admin-account guardrail complete")
+            except _HandsOffSkipped:
+                pass
 
             def _auto_harden_mediamtx():
                 """v0.9.12 — MediaMTX port hardening for existing local installs.
@@ -135746,7 +135770,7 @@ def _post_update_auto_deploy():
             # Portal, Remote Assist) keep the build they were created from. Pull and recreate only
             # a database whose PostgreSQL is below the newest security fix; a fixed box does nothing.
             try:
-                _postgres_compose_converge(lambda m: print(f"Post-update: {m}", flush=True))
+                _postgres_compose_converge(lambda m: print(f"Post-update: {m}", flush=True), stacks=_hands_off_pg_stacks())
             except Exception as _pge:
                 print(f"Post-update: PostgreSQL security converge error (non-fatal): {_pge}", flush=True)
             # ops #755: ATLAS's database container (compose project takmdm, agencies takmdm-<slug>)
