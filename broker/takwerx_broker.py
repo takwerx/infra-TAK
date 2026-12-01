@@ -541,6 +541,8 @@ PATH_ALLOW_READONLY = (
 PATH_ALLOW_EXACT = (
     '/etc/fstab',
     '/etc/sysctl.conf',        # vm.overcommit_memory persistence (Redis BGSAVE fix)
+    '/etc/modprobe.d/99-infra-tak-hardened.conf',   # ops #1103 W8: nine `install NAME /bin/true`
+                                                    # lines and nothing else (_check_modprobe_write)
     '/etc/docker/daemon.json',
     '/swapfile',
     '/usr/sbin/ufw',            # ufw->firewalld shim (RHEL); see _check_install
@@ -785,6 +787,7 @@ PATH_CLASS = {
     '/var/lib/infratak-os-upgrade.sh': DEST_ASSET,
     '/etc/default/takserver': DEST_VALIDATED,
     '/etc/wireguard/wg0.conf': DEST_VALIDATED,
+    '/etc/modprobe.d/99-infra-tak-hardened.conf': DEST_VALIDATED,   # enforced: _check_modprobe_write
 }
 PATH_CLASS.update({d: DEST_DATA for d in ROOT_MODULE_DIRS + HOME_MODULE_DIRS})   # until W3
 # Classed, but the class rule is not enforced yet: W2 part 2 = verified assets
@@ -1266,10 +1269,37 @@ def _check_unit_write(path, content, mode):
                 raise Denied('unit: debug-shell not allowed')
 
 
+# ops #1103 W8: modprobe reads /etc/modprobe.d as root, and an `install NAME COMMAND` line
+# RUNS the command as root the next time something loads NAME. So the console may write exactly
+# one file there, and every line in it is either a comment or `install NAME /bin/true` for a
+# module on this list (file systems and protocols nothing of ours uses). Nothing else.
+MODPROBE_HARDEN_PATH = '/etc/modprobe.d/99-infra-tak-hardened.conf'
+MODPROBE_HARDEN_MODULES = frozenset({
+    'cramfs', 'freevxfs', 'hfs', 'hfsplus', 'jffs2', 'dccp', 'sctp', 'rds', 'tipc'})
+_MODPROBE_HARDEN_LINE_RE = re.compile(r'^install ([a-z0-9_]+) /bin/true$')
+
+
+def _check_modprobe_write(content):
+    text = content.decode('utf-8', 'replace') if isinstance(content, (bytes, bytearray)) else str(content)
+    if len(text) > 4096:
+        raise Denied('modprobe: file too long')
+    for ln in text.split('\n'):
+        t = ln.strip()
+        if not t or t.startswith('#'):
+            continue
+        m = _MODPROBE_HARDEN_LINE_RE.fullmatch(ln)
+        if not m or m.group(1) not in MODPROBE_HARDEN_MODULES:
+            raise Denied('modprobe: only `install NAME /bin/true` for the hardening list: %r' % t[:60])
+
+
 def _check_validated_write(req):
     """ops #645 W2: the `write` op into a validated destination whose parser is
     built. Others pass for now (PATH_CLASS_PENDING says which part brings them)."""
     p = _abs(req.get('path'))
+    if p == MODPROBE_HARDEN_PATH:
+        if req.get('mode', 'w') not in ('w', 'wb'):
+            raise Denied('modprobe: write (not append) only')
+        _check_modprobe_write(base64.b64decode(req.get('content_b64') or ''))
     if _in_unit_dir(p):
         _check_unit_write(p, base64.b64decode(req.get('content_b64') or ''),
                           req.get('mode', 'w'))
