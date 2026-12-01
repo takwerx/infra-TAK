@@ -2231,7 +2231,16 @@ CLOUDTAK_VETTED_RELEASE = "13.127.0"    # OFFLINE FALLBACK ONLY since v10.1.17 â
 # A box that still has the old MinIO folder stops at the newest 13.x first: _cloudtak_tag_for_minio_store().
 # tests/test_cloudtak_major_cap_ops1074.py
 CLOUDTAK_MAX_MAJOR = 14
-CADDYFILE_PATH = "/etc/caddy/Caddyfile"
+# ops #1523: a ceiling inside the tested major. CloudTAK 14.6.0 (Nov 30, 2026) was tested on Ubuntu,
+# Rocky 9 and ARM and everything we run works, but two things are not ready: "Go Live" cannot publish
+# on our stack (nothing listens on port 8889) and after "Stop Streaming" the user's position report
+# keeps the camera link, so other users see a dead camera on the map. Deploy and the CloudTAK Update
+# button stay on 14.5.2 until upstream fixes the Stop bug and we decide the Go Live port.
+# A box that already runs a newer CloudTAK is never downgraded (it holds database migration 0234): the
+# never-downgrade guards in Update and Deploy (ops #1134, #1334) end with "newer than the version we test".
+# Raise this only after the same tests pass for the next version. tests/test_cloudtak_max_version_ops1523.py
+CLOUDTAK_MAX_VERSION = "14.5.2"
+CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
 CADDYFILE_FIRST_COPY_PATH = CADDYFILE_PATH + ".infratak-prev"
@@ -49358,15 +49367,17 @@ _cloudtak_release_cache = {'tag': None, 'ts': 0}
 def _cloudtak_newest_allowed_tag(tags, max_major=None):
     """Newest plain-version CloudTAK tag ('v13.128.0') whose major is at or under
     CLOUDTAK_MAX_MAJOR (or the lower `max_major` when given), or None. Pre-releases
-    ('v14.0.0-rc.1') and other names never match (ops #1074)."""
+    ('v14.0.0-rc.1') and other names never match (ops #1074). Never above CLOUDTAK_MAX_VERSION
+    either (ops #1523)."""
     _cap = CLOUDTAK_MAX_MAJOR if max_major is None else min(max_major, CLOUDTAK_MAX_MAJOR)
+    _ceiling = tuple(int(x) for x in CLOUDTAK_MAX_VERSION.split('.'))
     best = None
     for t in tags or []:
         m = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', (t or '').strip())
         if not m:
             continue
         key = tuple(int(x) for x in m.groups())
-        if key[0] > _cap:
+        if key[0] > _cap or key > _ceiling:
             continue
         if best is None or key > best[0]:
             best = (key, m.group(0))
