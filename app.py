@@ -14915,10 +14915,13 @@ def takserver_external_db_provision():
     # scripts for schema versions 7-12". The old Azure list created all five and hard
     # -failed provisioning if the tenant had not whitelisted them, i.e. it demanded
     # operators whitelist extensions TAK deletes.
-    if is_rds or is_azure:
+    #
+    # A self-hosted PostgreSQL needs them too: without them TAK 5.8 fails at V7
+    # (addgeometrycolumn) and the deploy aborts with schema_version 0.
+    if db_host:  # every external database: Azure, RDS and self-hosted
         _req_ext = 'postgis'
         _opt_ext = ['pgcrypto']
-        _provider = 'Azure' if is_azure else 'AWS RDS'
+        _provider = 'Azure' if is_azure else ('AWS RDS' if is_rds else 'PostgreSQL')
         plog(f'  {_provider}: creating the extensions TAK needs, as {admin_user}...')
         ok, out = run_sql(f'CREATE EXTENSION IF NOT EXISTS {_req_ext};',
                           f'create ext {_req_ext}', use_db=db_name)
@@ -14933,12 +14936,25 @@ def takserver_external_db_provision():
                     + _AZURE_EXTENSIONS_RECOMMENDED + ' → '
                     'Save, then re-run Provision Database. Reported: %s'
                     % (out or 'unknown error'))
-            else:
+            elif is_rds:
                 msg = (
                     'PostGIS could not be created in the database and TAK\'s schema cannot be '
                     'built without it. Confirm the instance offers PostGIS for this engine '
                     'version and that the admin user may create extensions. Reported: %s'
                     % (out or 'unknown error'))
+            else:
+                # Self-hosted PostgreSQL: PostGIS is not a "trusted" extension, so the admin
+                # must be a superuser, and the server needs the PostGIS package for ITS
+                # PostgreSQL major (names as in the console's own DB install: Ubuntu
+                # postgresql-NN-postgis-3, Rocky/RHEL postgisXX_NN).
+                msg = (
+                    'PostGIS could not be created in the database and TAK\'s schema cannot be '
+                    'built without it. On a self-hosted PostgreSQL the server needs the PostGIS '
+                    'package for its PostgreSQL version (for example postgresql-18-postgis-3 on '
+                    'Ubuntu, postgis36_18 on Rocky Linux / RHEL), and the admin user must be a '
+                    'superuser. Install it, or run CREATE EXTENSION postgis; once in the %s '
+                    'database as a superuser, then re-run Provision Database. Reported: %s'
+                    % (db_name, out or 'unknown error'))
             plog(f'  ✗ {msg}')
             return jsonify({'success': False, 'error': msg, 'log': log,
                             'extensions_not_whitelisted': True}), 400
