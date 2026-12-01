@@ -37,6 +37,7 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 FIX = REPO / 'tests' / 'fixtures'
 
 SHA_2039 = '11b953ada3cfe5dad8c37ec599fa759449841e8afef9ff7de7aeef025e00bd30'
+SHA_2110 = '52bf1a5060bdc6aca862a9cc0c8afe6d4e7ece9f99d3dc1f4078bb280688499a'   # ops #1441
 OLDER_PINNED = (
     'c240a12aa8978e106c94c0303a0e116f3e08dff0ba7c6a9273c0422ad92e3bb4',   # 2.0.19-2.0.22
     '4d093f4b834bda8ad712c5df4155929dd9b40f4d14ecded0cdd01b84d14c4559',   # 2.0.29/2.0.30
@@ -88,7 +89,7 @@ def test_unreviewed_older_helpers_stay_unpinned(b):
 
 
 def test_nothing_else_got_pinned(b):
-    assert set(b.TAKPORTAL_HELPER_SHA256) == set(OLDER_PINNED) | {SHA_2039}
+    assert set(b.TAKPORTAL_HELPER_SHA256) == set(OLDER_PINNED) | {SHA_2039, SHA_2110}
 
 
 def test_portal_2_0_39_with_the_real_helper_gets_the_grant(b, tmp_path, monkeypatch):
@@ -141,4 +142,4 @@ def test_the_only_change_from_2_0_38_is_a_stricter_check():
 
 def test_console_note_names_2_0_39_as_the_newest_pinned():
     src = (REPO / 'app.py').read_text()
-    assert 'On a Portal newer than 2.0.39 they wait' in src
+    assert 'On a Portal newer than 2.1.1 they wait' in src
