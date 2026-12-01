@@ -124803,7 +124803,7 @@ def _mediamtx_converge_cloudtak_read(log=None, cfg=None, probe=True):
     # ops #560: the media container's stream-name pin follows the standalone MediaMTX (installed
     # after CloudTAK, or CloudTAK updated from a release without the pin). A no-op when current.
     # (A remote CloudTAK has no local media container to pin.)
-    if not remote_mode:
+    if not remote_mode and not _hands_off_skip('cloudtak', 'the CloudTAK media override refresh'):
         try:
             _cloudtak_refresh_override(_log)
         except Exception as e:
@@ -131896,7 +131896,10 @@ def _startup_migrations():
         except Exception as _f2b_e8b:
             print(f"Startup migration: Authentik log cap error (non-fatal): {_f2b_e8b}", flush=True)
         try:
+            _hands_off_gate('authentik', 'the startup step: authentik log level heal')
             _f2b_selfheal_authentik_log_level(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
         except Exception as _f2b_e9:
             print(f"Startup migration: Authentik log-level self-heal error (non-fatal): {_f2b_e9}", flush=True)
 
@@ -132550,14 +132553,17 @@ def _startup_migrations():
         # Ensure the shared infratak Docker network exists and containers are connected
         # (cheap idempotent check — runs every startup so restarts/recreates don't break Portal→Authentik)
         try:
+            _hands_off_gate('takportal', 'the startup step: infratak network for the portal and authentik')
             portal_up = _takportal_web_running()
             ak_up = subprocess.run(_sudo_wrap(['docker', 'ps', '-q', '--filter', 'name=authentik-server-1']), capture_output=True, text=True, timeout=5)
-            if portal_up and (ak_up.stdout or '').strip():
+            if portal_up and (ak_up.stdout or '').strip() and not _hands_off_skip('authentik', 'the startup step: infratak network for the portal and authentik'):
                 _patch_takportal_compose_network()
                 _patch_authentik_compose_network()
                 _ensure_infratak_network_for_authentik()
                 _ensure_infratak_network_for_portal()
                 print("Startup migration: infratak Docker network ensured (Portal ↔ Authentik)")
+        except _HandsOffSkipped:
+            pass
         except Exception as net_err:
             print(f"Startup migration: infratak network error: {net_err}")
 
@@ -133215,7 +133221,10 @@ def _startup_migrations():
         # ops #1571 — the portal's SSH path through a host firewall that narrows port 22 to admin
         # addresses: allow the portal's Docker networks only. Idempotent, every boot.
         try:
+            _hands_off_gate('takportal', 'the startup step: heal takportal portal firewall')
             _heal_takportal_ssh_firewall(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
         except Exception as _step_e:
             print(f'Startup migration: step "_heal_takportal_ssh_firewall" failed, next steps still run (ops #1343): {_step_e}', flush=True)
 
@@ -133383,8 +133392,11 @@ def _startup_migrations():
         # Result: outpost_service_connection_monitor retries the dead /var/run/docker.sock
         # every 30s → ~26% sustained CPU on the worker. Idempotent: no-ops on clean boxes.
         try:
+            _hands_off_gate('authentik', 'the startup step: authentik Docker service connection cleanup')
             if os.path.exists(os.path.expanduser('~/authentik/.env')):
                 _auto_remove_stale_docker_service_connections(label='Startup migration')
+        except _HandsOffSkipped:
+            pass
         except Exception as ak_dock_err:
             print(f"Startup migration: docker.sock orphan cleanup error (non-fatal): {ak_dock_err}")
 

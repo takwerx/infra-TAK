@@ -229,10 +229,13 @@ GATED_STARTUP = {
                   '_ensure_authentik_login_copy', '_ensure_authentik_event_retention', '_ensure_authentik_recovery_flow',
                   '_authentik_reap_ghost_channels_conns', '_ensure_authentik_tasklog_purge_script',
                   '_auto_authentik_tasklog_purge', '_auto_authentik_channel_purge',
-                  '_heal_takauthentik_tasklog_purge_stale_failed_state'],
+                  '_heal_takauthentik_tasklog_purge_stale_failed_state', '_auto_remove_stale_docker_service_connections',
+                  '_f2b_selfheal_authentik_log_level', '_patch_authentik_compose_network',
+                  '_ensure_infratak_network_for_authentik'],
     'takportal': ['_heal_takportal_authentik_token', '_takportal_install_caddy_validate_shim',
                   '_takportal_harden_logout_file', '_heal_takportal_ssh_key', '_takportal_admin_guardrail',
-                  '_takportal_sync_map_channels', '_start_takportal_mapsync_watchdog'],
+                  '_takportal_sync_map_channels', '_start_takportal_mapsync_watchdog', '_heal_takportal_ssh_firewall',
+                  '_patch_takportal_compose_network', '_ensure_infratak_network_for_portal'],
     'cloudtak': ['_selfheal_cloudtak_stream_route'],
 }
 
@@ -253,6 +256,13 @@ def test_every_start_up_step_that_changes_a_module_is_under_a_hands_off_check():
     for n, hits in seen.items():
         for key, _ in hits:
             assert n in GATED_STARTUP[key]
+
+
+def test_the_mediamtx_converge_does_not_refresh_a_hands_off_cloudtaks_override():
+    fn = _func('_mediamtx_converge_cloudtak_read')
+    calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call) and getattr(c.func, 'id', '') == '_cloudtak_refresh_override']
+    assert len(calls) == 1
+    assert _ancestors_with_guard(fn, calls[0]), 'the CloudTAK override refresh runs for a hands-off CloudTAK'
 
 
 def test_the_post_update_authentik_blocks_and_compose_heals_are_guarded():
