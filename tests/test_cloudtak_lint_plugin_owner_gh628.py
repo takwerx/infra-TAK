@@ -67,7 +67,9 @@ def _hint(plugins=()):
     if '_cloudtak_lint_files_from_plugins' not in found:
         parts.append('def _cloudtak_lint_files_from_plugins(lint_files, cloudtak_dir):\n'
                      '    raise AssertionError("_cloudtak_lint_files_from_plugins is missing")\n')
-    ns ={'re': re, 'os': os, 'subprocess': subprocess, 'CLOUDTAK_PLUGINS': list(plugins)}
+    ns ={'re': re, 'os': os, 'subprocess': subprocess, 'CLOUDTAK_PLUGINS': list(plugins),
+         # ops #1532: the prefix of the step line; the footer reads it too
+         '_CT_PLUGIN_STEP_PREFIX': 'To update:'}
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     return ns
 
@@ -105,7 +107,10 @@ def test_replay_lint_failure_names_the_plugin_and_the_way_out(tmp_path):
     out = _text(_tree(tmp_path))
     assert 'Likely cause: the CloudTAK lint check (OXLint) failed.' in out
     assert 'These 4 files are not part of CloudTAK: a plugin added them (plugin: replay).' in out, out
-    assert 'open the CloudTAK Marketplace and update that plugin, or uninstall it' in out, out
+    # ops #1532: the step names the plugin; "update that plugin" is no way out for Replay
+    assert 'To update: open TAK Portal \u2192 CloudTAK Marketplace, uninstall replay, then press Update again.' in out, out
+    assert 'Install it again when its author supports this CloudTAK version.' in out
+    assert 'update that plugin, or uninstall it' not in out
     assert 'search-containment' not in out
 
 
@@ -121,6 +126,7 @@ def test_a_plugin_file_with_no_matching_folder_is_still_called_a_plugin_file(tmp
     out = _text(_tree(tmp_path, plugin_dirs=()))
     assert 'These 4 files are not part of CloudTAK: a plugin added them.' in out, out
     assert '(plugin:' not in out
+    assert 'uninstall the plugin that added these files, then press Update again.' in out, out
     assert 'CloudTAK Marketplace' in out
 
 
@@ -133,6 +139,7 @@ def test_two_plugins_are_both_named(tmp_path):
              '#58 Found 0 warnings and 2 errors.', STEP_API]
     out = '\n'.join(_hint()['_cloudtak_build_failure_hint'](lines, str(ct)))
     assert 'These 2 files are not part of CloudTAK: a plugin added them (plugins: replay, livewx-radar).' in out, out
+    assert 'uninstall replay, livewx-radar, then press Update again.' in out, out
 
 
 def test_an_infra_tak_plugin_points_to_the_cloudtak_page(tmp_path):
