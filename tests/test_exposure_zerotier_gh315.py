@@ -32,7 +32,7 @@ import time
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
-_WANT = {'PORT_EXPOSURE_POLICY', '_KNOWN_PUBLIC_PORTS', '_EXPOSURE_TTL',
+_WANT = {'ATLAS_DEVICE_PORT', 'PORT_EXPOSURE_POLICY', '_KNOWN_PUBLIC_PORTS', '_EXPOSURE_TTL',
          '_exposure_bind_of', '_exposure_fw_states', '_exposure_verdict', '_exposure_report'}
 
 

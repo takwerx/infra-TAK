@@ -14,6 +14,10 @@
 # relock (ops #1113). The job console-deps in pr-checks.yml installs requirements.txt on Python 3.9,
 # 3.10 and 3.12, so a bump that needs a newer Python than RHEL/Rocky 9 has goes red there. If a bump
 # needs a new transitive pin, run tools/relock-console-requirements.sh on the PR branch.
+#
+# A package pinned in BOTH pip folders (packaging, colorama) is bumped by two separate Dependabot PRs,
+# each moving one file. The pytest job installs both files in one run, so the first PR goes red on its
+# own. .github/ci/shared_pins_check.py runs before that install and names the file to bump (ops #1538).
 version: 2
 updates:
   - package-ecosystem: "pip"
@@ -30,6 +34,13 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      # These two releases need Python 3.10 or newer (PyPI Requires-Python), and the console installs on
+      # Python 3.9 (RHEL/Rocky 9). Dependabot proposed both (PR 847) and the console-deps (3.9) check went
+      # red, as it should. Remove each line when the console floor moves to Python 3.10 (ops #1538).
+      - dependency-name: "packaging"
+        versions: [">=26.4"]
+      - dependency-name: "pyyaml"
+        versions: [">=6.0.4"]
   - package-ecosystem: "pip"
     directory: "/.github/ci"
     schedule:
@@ -44,6 +55,10 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      # packaging is pinned in BOTH pip folders and both files go into one pip run, so it must match
+      # the console's pin (PR 846 moved only this file and went red). Same Python 3.9 reason as above.
+      - dependency-name: "packaging"
+        versions: [">=26.4"]
   - package-ecosystem: "docker"
     directory: "/simulator"
     schedule:
