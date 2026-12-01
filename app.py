@@ -130016,9 +130016,37 @@ def _login_events(now, config_dir):
     return out
 
 
-def _ignored_networks():
+STARLINK_STATE = 'fail2ban-starlink.json'   # written by the console's "Never ban Starlink" switch
+
+
+def _starlink_ranges(config_dir):
+    """infra-TAK #736 / ops #1269: the ranges the "Never ban Starlink" switch puts in every
+    jail's ignoreip (current list plus ranges a later feed dropped). They are strangers
+    sharing one address, not the operator's own, so a good login after failed guesses from
+    one is still news: with bans off for them, this mail is the only warning left."""
+    try:
+        with open(os.path.join(config_dir, STARLINK_STATE)) as f:
+            st = json.load(f)
+    except Exception:
+        return set()
+    if not isinstance(st, dict):
+        return set()
+    out = set()
+    for key in ('cidrs', 'retired'):
+        vals = st.get(key)
+        for c in (vals if isinstance(vals, list) else []):
+            try:
+                out.add(ipaddress.ip_network(str(c), strict=False))
+            except ValueError:
+                pass
+    return out
+
+
+def _ignored_networks(config_dir=None):
     """Addresses fail2ban never bans (the operator's own, local subnets, containers): read
-    from the ignoreip lines of the jail files. A login from one of those is not news."""
+    from the ignoreip lines of the jail files. A login from one of those is not news.
+    Starlink's published ranges are left out (see _starlink_ranges)."""
+    skip = _starlink_ranges(config_dir) if config_dir else set()
     nets = []
     try:
         names = sorted(os.listdir(JAIL_DIR))
@@ -130035,9 +130063,11 @@ def _ignored_networks():
         for m in re.finditer(r'^\s*ignoreip\s*=\s*(.+)$', text, re.M):
             for tok in re.split(r'[,\s]+', m.group(1).strip()):
                 try:
-                    nets.append(ipaddress.ip_network(tok, strict=False))
+                    net = ipaddress.ip_network(tok, strict=False)
                 except ValueError:
-                    pass
+                    continue
+                if net not in skip:
+                    nets.append(net)
     return nets
 
 
@@ -130228,7 +130258,7 @@ def watch():
         headline, text = problems[cause]
         items.append((cause, headline, text))
     try:
-        nets = _ignored_networks()
+        nets = _ignored_networks(os.path.dirname(settings_path))
         events = _login_events(now, os.path.dirname(settings_path))
         for svc, ip, who, nfail, t in _logins_after_failures(events, now, nets):
             items.append(_login_mail(svc, ip, who, nfail, t))
