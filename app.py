@@ -74389,6 +74389,14 @@ def _docker_port_guard_files(name, ports, allow_ips):
     Containers on the box's own Docker bridges keep access. The unit is WantedBy + PartOf
     docker.service, so the rules come back on every boot and every Docker restart.
     ops #672: IPv6 is covered too (INPUT, where Docker's [::] proxy traffic enters).
+    ops #1628: the bridge rules match by interface name. Each run asks Docker for the bridges
+    of its networks (https://docs.docker.com/reference/cli/docker/network/ls/ and
+    .../network/inspect/; bridge name option:
+    https://docs.docker.com/engine/network/drivers/bridge/#options) and refuses a docker0 /
+    br-* interface that is not one of them, before the name rules. The name rules stay for
+    Docker's own bridges: with bridge netfilter on, traffic between two containers of one
+    network also passes DOCKER-USER, so a network Docker makes after this script ran (the
+    guard is written before `compose up`) must work at once.
     """
     if not _PORT_GUARD_NAME_RE.match(name or ''):
         raise ValueError(f'bad port guard name: {name!r}')
@@ -74404,10 +74412,58 @@ def _docker_port_guard_files(name, ports, allow_ips):
         '# Docker port publishing skips ufw/firewalld; DOCKER-USER does not. Managed by infra-TAK, re-written on update.',
         'command -v iptables >/dev/null 2>&1 || { echo "infratak-port-guard: iptables not found" >&2; exit 1; }',
         f'C={chain}',
-        'iptables -w -N "$C" 2>/dev/null || iptables -w -F "$C" || exit 1',
     ]
+    # ops #1628: the docker0 / br-* interfaces that are NOT a bridge of a Docker network, in
+    # $NOTDOCKER. Worked out before the chain is flushed, so the old rules hold meanwhile.
+    # Docker lists a bridge under its own name (`com.docker.network.bridge.name`, docker0 for
+    # the default network) or as br-<first 12 of the network id>. A bridge Docker is just
+    # making may not be listed yet: look a second time after 2 s before anything is refused.
+    # Docker gives no answer (no CLI on PATH, daemon not up): go by the name alone, docker0 and
+    # br-<12 hex> are Docker's and any other br-* is refused. The guard is built either way.
+    lines += r'''NETDIR=/sys/class/net
+docker_bridges() {
+  _ids=$(docker network ls -q --no-trunc --filter driver=bridge 2>/dev/null) || return 1
+  [ -n "$_ids" ] || return 0
+  _out=$(docker network inspect -f '{{.Id}} {{index .Options "com.docker.network.bridge.name"}}' $_ids 2>/dev/null) || return 1
+  printf '%s\n' "$_out" | while read -r _id _nm; do
+    case "$_nm" in ""|"<no value>") echo "br-$(printf %.12s "$_id")";; *) echo "$_nm";; esac
+  done
+}
+not_docker() {
+  _named=""
+  for _d in "$NETDIR"/docker0 "$NETDIR"/br-*; do
+    [ -e "$_d" ] && _named="$_named ${_d##*/}"
+  done
+  [ -n "$_named" ] || return 0
+  _listed=no; _real=""; _try=0
+  if command -v docker >/dev/null 2>&1; then
+    while [ "$_try" -lt 3 ]; do
+      if _real=$(docker_bridges); then _listed=yes; break; fi
+      _try=$((_try + 1)); sleep 2
+    done
+  fi
+  [ "$_listed" = yes ] || echo "infratak-port-guard: Docker did not list its networks, going by interface names" >&2
+  _real=" $(printf '%s' "$_real" | tr '\n' ' ') "
+  set -f
+  for _n in $_named; do
+    if [ "$_listed" = yes ]; then
+      case "$_real" in *" $_n "*) continue;; esac
+    else
+      [ "$_n" = docker0 ] && continue
+      printf '%s\n' "$_n" | grep -Eq '^br-[0-9a-f]{12}$' && continue
+    fi
+    printf '%s\n' "$_n"
+  done
+  set +f
+}
+NOTDOCKER=$(not_docker)
+[ -z "$NOTDOCKER" ] || { sleep 2; NOTDOCKER=$(not_docker); }
+set -f
+for i in $NOTDOCKER; do echo "infratak-port-guard: $i is not a Docker bridge, refused" >&2; done'''.splitlines()
+    lines += ['iptables -w -N "$C" 2>/dev/null || iptables -w -F "$C" || exit 1']
     lines += [f'iptables -w -A "$C" -s {ip} -j RETURN || exit 1' for ip in _ips]
     lines += [
+        'for i in $NOTDOCKER; do iptables -w -A "$C" -i "$i" -j DROP || exit 1; done',
         'iptables -w -A "$C" -i docker0 -j RETURN || exit 1',
         'iptables -w -A "$C" -i br-+ -j RETURN || exit 1',
         'iptables -w -A "$C" -j DROP || exit 1',
@@ -74439,6 +74495,7 @@ def _docker_port_guard_files(name, ports, allow_ips):
         '  command -v ip6tables >/dev/null 2>&1 || { echo "infratak-port-guard: ip6tables not found" >&2; exit 1; }',
         '  ip6tables -w -N "$C" 2>/dev/null || ip6tables -w -F "$C" || exit 1',
         '  ip6tables -w -A "$C" -i lo -j RETURN || exit 1',
+        '  for i in $NOTDOCKER; do ip6tables -w -A "$C" -i "$i" -p tcp -j REJECT --reject-with tcp-reset || exit 1; done',
         '  ip6tables -w -A "$C" -i docker0 -j RETURN || exit 1',
         '  ip6tables -w -A "$C" -i br-+ -j RETURN || exit 1',
         '  ip6tables -w -A "$C" -p tcp -j REJECT --reject-with tcp-reset || exit 1',
@@ -74517,7 +74574,9 @@ def _remote_docker_port_guard(deploy_cfg, settings, name, ports, log_fn=None, ex
         f'$S iptables -w -C DOCKER-USER -p tcp -m conntrack --ctorigdstport {_p0} --ctdir ORIGINAL -j {_chain} && '
         # ops #672: and the IPv6 jump, on a kernel that has IPv6 (the script skips it otherwise)
         f'{{ [ ! -e /proc/net/if_inet6 ] || $S ip6tables -w -C INPUT -p tcp --dport {_p0} -j {_chain}; }} && '
-        'echo "GUARD_OK had=$had"'
+        'echo "GUARD_OK had=$had"; '
+        # ops #1628: name the interfaces the guard refused because they are not Docker's
+        f"$S iptables -w -S {_chain} 2>/dev/null | sed -n 's/^-A [^ ]* -i \\([^ ]*\\) -j DROP$/NOTDOCKER \\1/p'"
     )
     ok, out = _module_run(deploy_cfg, cmd, timeout=60)
     good = ok and 'GUARD_OK' in (out or '')
@@ -74527,6 +74586,12 @@ def _remote_docker_port_guard(deploy_cfg, settings, name, ports, log_fn=None, ex
             _log(f"  ✓ Port {ports_txt} locked to the console ({', '.join(_ips)}) in DOCKER-USER, IPv6 refused (kept across reboot)")
         else:
             _log(f"  ⚠ Port {ports_txt} dropped for every source: no console IP found. Set Settings → Server IP.")
+        # the names come from the remote box: show only what an interface name can hold
+        _refused = sorted({_ln[10:].strip() for _ln in (out or '').splitlines()
+                           if _ln.startswith('NOTDOCKER ') and re.match(r'^[A-Za-z0-9_.@+-]{1,15}$', _ln[10:].strip())})[:8]
+        if _refused:
+            _log(f"  ⚠ {', '.join(_refused)} on this host is not a Docker bridge: port {ports_txt} is refused for "
+                 "what comes in on it, except from the console and your other module hosts.")
     else:
         _log(f"  ✗ Could not lock port {ports_txt} to the console: {(out or '').strip()[-300:]}")
     return good, good and 'had=no' in (out or '')
