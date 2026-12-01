@@ -110,6 +110,12 @@ mkdir -p /var/log/takguard
 # ops #1273: the operator switched TAK Portal to "hands off" in the console. Look, tell them,
 # change nothing: no `up -d`, no start. Same fail count, cooldown and mail as a recovery.
 if type gd_hands_off >/dev/null 2>&1 && gd_hands_off takportal; then
+  # Its own mail-spacing file (the restart cooldown above is only for real restarts): a mail must not use
+  # up the restart cooldown, or turning hands off OFF would leave a down TAK Portal waiting up to 15 minutes.
+  HO_MAILED="$STATE_DIR/takportal_handsoff_mailed"
+  if [ -f "$HO_MAILED" ] && [ $(( $(date +%s) - $(cat "$HO_MAILED" 2>/dev/null || echo 0) )) -lt $COOLDOWN_SECS ]; then
+    exit 0
+  fi
   echo "$TS | hands-off | TAK Portal service(s) not running: ${DOWN}— hands off is ON, Guard Dog changed nothing" >> /var/log/takguard/restarts.log
   SUBJ="Guard Dog: TAK Portal is down on $SERVER_IDENTIFIER (hands off, not restarted)"
   BODY="TAK Portal service(s) not running for $FAILS consecutive checks: ${DOWN}
@@ -123,7 +129,7 @@ Check /var/log/takguard/restarts.log for history.
 "
   echo -e "$BODY" | /opt/tak-guarddog/send-alert-email.sh "$SUBJ" "ALERT_EMAIL_PLACEHOLDER"
   echo 0 > "$FAIL_FILE"
-  date +%s > "$COOLDOWN_FILE"
+  date +%s > "$HO_MAILED"
   exit 0
 fi
 

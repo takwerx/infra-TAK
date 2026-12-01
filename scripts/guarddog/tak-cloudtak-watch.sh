@@ -32,7 +32,7 @@ CT_DIR="$(gd_find_stack_dir CloudTAK cloudtak-api-1)"
 [ -z "$CT_DIR" ] && exit 0
 
 # ops #1273: the operator set CloudTAK to "hands off" in the console. Look, mail, change nothing:
-# no drift repair, no ETL Runner start, no restart. Same 3 failures and cooldown as a restart.
+# no drift repair, no ETL Runner start, no restart. Same 3 failures and mail spacing as a restart, but its own spacing file.
 if type gd_hands_off >/dev/null 2>&1 && gd_hands_off cloudtak; then
   if docker ps --filter name=cloudtak-api --format "{{.Status}}" 2>/dev/null | grep -q "Up"; then
     echo 0 > "$FAIL_FILE"
@@ -41,7 +41,10 @@ if type gd_hands_off >/dev/null 2>&1 && gd_hands_off cloudtak; then
   FAILS=$(( $(cat "$FAIL_FILE" 2>/dev/null || echo 0) + 1 ))
   echo "$FAILS" > "$FAIL_FILE"
   [ "$FAILS" -lt "$MAX_FAILS" ] && exit 0
-  if [ -f "$COOLDOWN_FILE" ] && [ $(( $(date +%s) - $(cat "$COOLDOWN_FILE") )) -lt $COOLDOWN_SECS ]; then
+  # Its own mail-spacing file: a mail must not use up the restart cooldown, or turning hands off OFF
+  # would leave a down CloudTAK waiting up to 15 minutes for Guard Dog.
+  HO_MAILED="$STATE_DIR/cloudtak_handsoff_mailed"
+  if [ -f "$HO_MAILED" ] && [ $(( $(date +%s) - $(cat "$HO_MAILED" 2>/dev/null || echo 0) )) -lt $COOLDOWN_SECS ]; then
     exit 0
   fi
   TS="$(_ts)"
@@ -58,7 +61,7 @@ Check /var/log/takguard/restarts.log for history.
 "
   echo -e "$BODY" | /opt/tak-guarddog/send-alert-email.sh "$SUBJ" "ALERT_EMAIL_PLACEHOLDER"
   echo 0 > "$FAIL_FILE"
-  date +%s > "$COOLDOWN_FILE"
+  date +%s > "$HO_MAILED"
   exit 0
 fi
 

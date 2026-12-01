@@ -222,6 +222,18 @@ def test_cloudtak_hands_off_for_another_module_still_restarts(box):
     assert 'docker compose restart' in _lines(calls)
 
 
+@pytest.mark.parametrize('which,pre', [('takportal', 'takportal'), ('cloudtak', 'cloudtak')])
+def test_a_hands_off_mail_does_not_use_up_the_restart_cooldown(box, which, pre):
+    """Found on a real box (ops #1273, Dec 1): the mail wrote the restart cooldown, so after the operator turned
+    hands off OFF a down module waited up to 15 minutes. The mail keeps its own spacing file."""
+    calls = box(which, modules=[which])
+    assert 'alert' in calls
+    assert not list(box.state.glob('*_last_restart')), 'the mail used up the restart cooldown'
+    assert (box.state / f'{pre}_handsoff_mailed').exists()
+    again = box(which, modules=[which], fails=2)
+    assert 'alert' not in again, 'a second mail inside the spacing window'
+
+
 # ── Authentik ────────────────────────────────────────────────────────────────
 
 def test_authentik_control_restarts_without_the_switch(box):
