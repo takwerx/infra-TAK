@@ -80,6 +80,16 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - Rule for our code: any video link infra-TAK writes for CloudTAK or ATAK uses the media server's name from `_get_service_domain(settings, 'mediamtx')` (or `tak_video_restreamer`), never `settings['fqdn']`. The TAK Simulator wrote the bare name until ops #1424.
 - Not verified: a link that uses the box's IP address instead of a name (no-domain boxes), pulled by CloudTAK. The exact reason the bare name fails (401 or no return) was not separated; the symptom and the cure were.
 
+## CloudTAK 14.6.0: "Go Live" (personal stream) and why infra-TAK stops at 14.5.2 (ops #1523)
+
+**Source (official):** CloudTAK 14.6.0 release notes (Nov 30, 2026) and `api/stateless/routes/video-lease.ts` (`POST /api/video/lease`, personal stream leases with a read login and a publish login).
+
+- ✅ verified 2026-12-01 on fresh-install ubuntu-22.04 with real headless Chrome and a fake camera: the lease answer gives the browser `https://video.<domain>:8889/<path>` as the WHIP address. Nothing listens on 8889 on an infra-TAK box (the media container publishes 8888, 9997, 11935, 18554 and UDP 18890; Caddy has no 8889 host; upstream's compose file does not publish it either). The green "Go Live" button shows "Retrying: media server did not answer in time". A phone can still publish over RTSP, RTMP or SRT.
+- ✅ verified 2026-12-01 (4 runs, also after a page reload): after "Stop Streaming" the lease is deleted, but the user's position report keeps `<__video url="rtsp://USER:PASS@host:18554/PATH"/>` every 5 s (read in TAK Server's database). Other users keep seeing a dead camera link on that marker. A phone that dies without Stop leaves its lease for 12 hours. Cause read in the code, not proven: the saved self position keeps its old `video` field.
+- ✅ verified 2026-12-01: the read login of a personal lease is the only login that reads (no login, a wrong password and the publish login all get nothing), and an infra-TAK camera still plays in CloudTAK after the `video/lease` change.
+- Our code: `CLOUDTAK_MAX_VERSION` (`app.py`) keeps Deploy and the Update button on 14.5.2. A box that already runs 14.6.0 is not moved back (it holds migration 0234): the console shows no update, and Update and Deploy end with "newer than the version we test". Raise the ceiling only after upstream fixes the Stop bug and the Go Live port is decided.
+- Not verified: a phone on the Android or iOS CloudTAK app (only Chrome was used).
+
 ## CloudTAK: documentation site
 
 **Source (official):** https://docs.cloudtak.io/ ("Get started with CloudTAK | CloudTAK Documentation"). The same site holds the integrations (ETL) pages at https://docs.cloudtak.io/integrations/, which the CloudTAK page already links.
