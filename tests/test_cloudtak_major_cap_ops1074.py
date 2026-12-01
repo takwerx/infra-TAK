@@ -58,6 +58,7 @@ def _ns():
     ns = {'re': re, 'subprocess': subprocess, 'json': json, 'os': os,
           'CLOUDTAK_VETTED_RELEASE': _top_level('CLOUDTAK_VETTED_RELEASE'),
           'CLOUDTAK_MAX_MAJOR': _top_level('CLOUDTAK_MAX_MAJOR') if 'CLOUDTAK_MAX_MAJOR' in APP else 13,
+          'CLOUDTAK_MAX_VERSION': _top_level('CLOUDTAK_MAX_VERSION'),
           '_cloudtak_release_cache': {'tag': None, 'ts': 0}}
     exec(compile(ast.Module(body=body, type_ignores=[]), 'app.py', 'exec'), ns)
     return ns

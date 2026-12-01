@@ -45,6 +45,7 @@ def _ns(**extra):
     import json, os, time
     ns = {'re': re, 'subprocess': subprocess, 'json': json, 'os': os,
           'CLOUDTAK_VETTED_RELEASE': '13.54.3', 'CLOUDTAK_MAX_MAJOR': 13,
+          'CLOUDTAK_MAX_VERSION': '99.0.0',  # the ceiling (ops #1523) has its own test file
           '_cloudtak_release_cache': {'tag': None, 'ts': 0}}
     ns.update(extra)
     exec(compile(ast.Module(body=body, type_ignores=[]), 'app.py', 'exec'), ns)

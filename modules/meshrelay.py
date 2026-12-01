@@ -63,7 +63,14 @@ DATA_DIR = '/var/lib/meshrelay'           # `ptt`-owned: config, users, recordin
 WEB_DIR = INSTALL_DIR + '/web'
 WEB_LINK = DATA_DIR + '/web'
 CONFIG_PATH = DATA_DIR + '/config.json'
-PTT_PORT = 5000                           # UDP, public: the phones connect here
+# Speech-to-text (Whisper) models and helper. MeshRelay's own default is a folder next to its
+# binary, which is root-owned and read-only to `ptt` here, so the Install button failed with
+# "read-only file system" (GH #826). The variable below is the upstream hook (infratak.go,
+# MESHRELAY_TRANSCRIBE_DIR); it wins over config.json when set. The unit stays closed to the
+# install folder: only the data folder is writable.
+TRANSCRIBE_DIR = DATA_DIR + '/transcribe'
+TRANSCRIBE_ENV = 'MESHRELAY_TRANSCRIBE_DIR'
+PTT_PORT = 5000                          # UDP, public: the phones connect here
 # Not Ryan's default 8080: Guard Dog's health agent and Fed Hub already use 8080 on a
 # console box. Loopback behind Caddy; closed to the outside by a firewall rule.
 WEB_PORT = 8187
@@ -195,8 +202,20 @@ def config_problem(text):
     return ''
 
 
-def unit_text(selinux=False):
-    """The systemd unit (Security condition 5). Only keys the broker allows (ops #645)."""
+def config_sets_transcribe_dir(text):
+    """True when the operator's config.json names its own transcribe_dir. We never overrule
+    it (config.json is the operator's), so the unit then leaves the variable out."""
+    try:
+        cfg = json.loads(text or '')
+    except ValueError:
+        return False
+    return isinstance(cfg, dict) and bool(str(cfg.get('transcribe_dir') or '').strip())
+
+
+def unit_text(selinux=False, transcribe_env=True):
+    """The systemd unit (Security condition 5). Only keys the broker allows (ops #645).
+    `transcribe_env` False leaves out the Whisper folder variable (the operator's config.json
+    names its own folder)."""
     lines = [
         '[Unit]',
         'Description=MeshRelay PTT server (managed by infra-TAK)',
@@ -218,6 +237,8 @@ def unit_text(selinux=False):
         'StandardOutput=journal',
         'StandardError=journal',
     ]
+    if transcribe_env:
+        lines.insert(lines.index(f'ReadWritePaths={DATA_DIR}') + 1, f'Environment={TRANSCRIBE_ENV}={TRANSCRIBE_DIR}')
     if selinux:
         lines.append('SELinuxContext=system_u:system_r:unconfined_service_t:s0')
     lines += ['', '[Install]', 'WantedBy=multi-user.target', '']
@@ -622,7 +643,9 @@ def deploy(ctx, job, params):
         if prob:
             raise RuntimeError(prob)
         plog("📡 Step 4/7 — Service")
-        ctx['_write_priv'](UNIT_PATH, unit_text(_selinux_enforcing()), perm=0o644)
+        ctx['_write_priv'](UNIT_PATH, unit_text(_selinux_enforcing(),
+                                                transcribe_env=not config_sets_transcribe_dir(read_config(ctx))),
+                           perm=0o644)
         _priv(ctx, ['systemctl', 'daemon-reload'])
         _priv(ctx, ['systemctl', 'enable', UNIT])
         plog("📡 Step 5/7 — Firewall")
@@ -755,6 +778,70 @@ def update(ctx, plog=None):
             shutil.rmtree(stage, ignore_errors=True)
 
 
+def unit_with_transcribe_env(text):
+    """An installed unit with the Whisper folder line added, or None when it cannot be added
+    safely. One line is inserted; every other line, including an operator's own, stays."""
+    lines = (text or '').split('\n')
+    anchors = [i for i, ln in enumerate(lines) if ln.strip().startswith('ReadWritePaths=')]
+    if not anchors:
+        anchors = [i for i, ln in enumerate(lines) if ln.strip() == '[Service]']
+    if not anchors:
+        return None
+    lines.insert(anchors[0] + 1, f'Environment={TRANSCRIBE_ENV}={TRANSCRIBE_DIR}')
+    return '\n'.join(lines)
+
+
+def heal_transcribe_dir(ctx, log=None):
+    """After an infra-TAK update: a MeshRelay installed before GH #826 has a unit with no
+    Whisper folder, so its Install button fails. Add the one line, reload, restart once, check
+    health, and put the old unit back if the check fails. Nothing to do (returns '') when the
+    module is not installed, the line is there, config.json names its own folder, or a deploy
+    or update holds the module. A stopped service is left stopped. Returns a one-line message."""
+    log = log or _plog
+    try:
+        if not detect(ctx)['installed']:
+            return ''
+        if job_state(KEY).get('running') or not _BUSY.acquire(blocking=False):
+            return 'MeshRelay is busy, unit check left for the next update'
+    except Exception:
+        return ''
+    try:
+        old = ctx['_read_priv'](UNIT_PATH)
+        if TRANSCRIBE_ENV in old:
+            return ''
+        if config_sets_transcribe_dir(read_config(ctx)):
+            return ''
+        new = unit_with_transcribe_env(old)
+        if new is None:
+            return 'MeshRelay unit has no [Service] section, left as it is'
+        was_active = _active(ctx)
+        ctx['_write_priv'](UNIT_PATH, new, perm=0o644)
+        _priv(ctx, ['systemctl', 'daemon-reload'])
+        if not was_active:
+            _audit(ctx, 'meshrelay_unit_heal', 'transcribe folder; service was stopped, not started')
+            return 'MeshRelay unit now sets the Whisper folder (service was stopped, left stopped)'
+        _priv(ctx, ['systemctl', 'restart', UNIT])
+        ok, why = False, ''
+        for _ in range(15):
+            ok, why = health(ctx)
+            if ok:
+                break
+            time.sleep(2)
+        if not ok:
+            ctx['_write_priv'](UNIT_PATH, old, perm=0o644)
+            _priv(ctx, ['systemctl', 'daemon-reload'], check=False)
+            _priv(ctx, ['systemctl', 'restart', UNIT], check=False)
+            _LOG.error('MeshRelay unit heal put the old unit back: %s', why)
+            return 'MeshRelay unit change put back (health check failed), Whisper Install still needs the folder'
+        _audit(ctx, 'meshrelay_unit_heal', 'transcribe folder set')
+        return 'MeshRelay unit now sets the Whisper folder (one restart)'
+    except Exception as e:
+        _LOG.error('MeshRelay unit heal failed: %s', e, exc_info=True)
+        return 'MeshRelay unit check failed, see the console log'
+    finally:
+        _BUSY.release()
+
+
 def _have_backup():
     return os.path.exists(BACKUP_DIR + '/ptt-server')
 
@@ -875,6 +962,7 @@ def register(ctx):
         'deploy': deploy,
         'deploy_validate': deploy_validate,
         'uninstall': uninstall,
+        'heal_unit': heal_transcribe_dir,       # called after an infra-TAK update (GH #826)
         'control_map': {
             'restart': ['systemctl', 'restart', UNIT],
             'stop':    ['systemctl', 'stop', UNIT],

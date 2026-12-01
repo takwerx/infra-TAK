@@ -3,7 +3,9 @@
 # locally with your own gitleaks:   GITLEAKS_BIN=$(command -v gitleaks) bash .github/ci/test_secret_scan.sh
 #
 # It builds throw-away git repos in a temp folder, with made-up credentials created at run time
-# (never written in this file, so no scanner flags this file). It checks that the check:
+# (never written in this file, so no scanner flags this file). The made-up key is drawn until the
+# real check flags it, because gitleaks skips some random values (ops #1577, see pick_fake below).
+# It checks that the check:
 #   1. fails when a commit adds a key, and does not print the key;
 #   2. still fails when the NEXT commit removes the key (git history keeps it);
 #   3. fails for a private-key block too;
@@ -33,13 +35,41 @@ newrepo() {
   git -C "$r" branch base
 }
 
-# A made-up value with enough randomness for the scanner. Never printed, never written to this file.
-fake=$(python3 -I -c "import secrets; print(secrets.token_urlsafe(30))")
-
 scan() { # scan REPO RANGE -> sets $out and $rc
   out=$(cd "$tmp/$1" && bash .github/ci/secret_scan.sh "$2" 2>&1)
   rc=$?
 }
+
+# A made-up value the scanner really flags. Never printed, never written to this file.
+# A random token is NOT always flagged (ops #1577): gitleaks' generic-api-key rule skips a value that
+# holds a word from its stopword list (seen: "vpn", "math") and a value with no digit (it reads that
+# as a variable name). About 1 random 40-character token in 70 hits one of those, and this test then
+# failed at random on 4 cases. So draw values until the real check flags one; fail if none is.
+# SECRET_SCAN_TEST_FIRST_FAKES="v1 v2" tries those first (the test of this picker uses it).
+pick_fake() { # sets $fake and $skipped
+  local forced=() cand try
+  read -r -a forced <<< "${SECRET_SCAN_TEST_FIRST_FAKES:-}"
+  newrepo pick
+  skipped=0
+  for ((try = 0; try < 30; try++)); do
+    if [ "$try" -lt "${#forced[@]}" ]; then
+      cand=${forced[$try]}
+    else
+      cand=$(python3 -I -c "import secrets; print(secrets.token_urlsafe(30))")
+    fi
+    printf 'ors_api_key = "%s"\n' "$cand" > "$tmp/pick/plugin.py"
+    git -C "$tmp/pick" add -A && git -C "$tmp/pick" commit -q -m "try $try"
+    scan pick "base..HEAD"
+    if [ "$rc" -eq 1 ]; then fake=$cand; return 0; fi
+    if [ "$rc" -ne 0 ]; then echo "FAIL - the check could not run while picking a made-up value (exit $rc)"; exit 1; fi
+    skipped=$((skipped + 1))
+    git -C "$tmp/pick" reset -q --hard base
+  done
+  echo "FAIL - none of 30 made-up values was flagged by the check: the scanner no longer sees a key like this"
+  exit 1
+}
+pick_fake
+ok "picked a made-up value the scanner flags (skipped $skipped it ignores)"
 
 # 1 + 2: a key is added, then removed in the next commit.
 newrepo add-remove

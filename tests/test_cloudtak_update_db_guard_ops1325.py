@@ -47,9 +47,9 @@ TREE = ast.parse(APP)
 _REAL = {
     'run_cloudtak_update', '_cloudtak_psql', '_cloudtak_db_fingerprint', '_cloudtak_update_dumps_prune_local',
     '_cloudtak_update_db_dump', '_cloudtak_update_db_guard', '_cloudtak_update_db_moved',
-    '_cloudtak_update_db_moved_lines',
+    '_cloudtak_update_db_moved_lines', '_compose_up_with_retry', '_compose_up_lost_container',
 }
-_CONSTS = {'_STACK_BACKUP_LABEL_RE', 'STACK_BACKUP_DIR'}
+_CONSTS = {'_STACK_BACKUP_LABEL_RE', 'STACK_BACKUP_DIR', '_COMPOSE_LOST_CONTAINER_RE'}
 REMOTE = {'host': '203.0.113.7', 'ssh_user': 'root'}
 SCHEMA_OLD, SCHEMA_NEW = 'a' * 32, 'b' * 32
 DUMP_RE = re.compile(r'/var/lib/infratak-backups/cloudtak-update-\d{8}-\d{6}/cloudtak\.pgdump')
