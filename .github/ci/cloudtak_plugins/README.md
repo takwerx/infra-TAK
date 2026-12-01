@@ -25,6 +25,11 @@ with that method. It needs no TAK Server and no login. Reading the result:
 - `note` a call passes a variable instead of a literal path, so it was not compared. It is shown, never skipped silently.
 - `known` a route the plugin knows is gone and copes with. It is listed in `manifest.json` under `allow_missing`, with a
   required `why`. A NEW missing route next to it is still `FAIL`.
+- `other` a call that goes to another service, not CloudTAK, so it is not compared. It is listed in `manifest.json` under
+  `other_host` as `{file, path, why}` (one source file, one path, a required `why`). Use it only when the call really goes
+  to a different host (Search Containment's WiSAR client, `lib/wisar.ts`, `/api/v1`). Any other call in that file, or a
+  call to the same path from another file, is still `FAIL`.
+- Files named `*.test.*` or `*.spec.*` and folders named `test`, `tests` or `__tests__` are not read: they are not in the built app.
 - `skip` a private plugin (see below).
 - A path the plugin builds at run time (`${BASE}${path}`) is checked as a prefix: CloudTAK must have routes under it.
 - A canary step adds a route that cannot exist and requires the check to go red, so the check cannot go blind unseen.

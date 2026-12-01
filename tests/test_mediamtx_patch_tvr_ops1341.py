@@ -71,7 +71,8 @@ class Host:
 
     HELPERS = ('_mediamtx_editor_installed_version', '_mediamtx_version_tuple',
                '_mediamtx_editor_newer_than_pin', '_mediamtx_editor_body_problem',
-               '_mediamtx_editor_remote_fetch_cmd', '_mediamtx_editor_refresh')
+               '_mediamtx_editor_remote_fetch_cmd', '_mediamtx_editor_fetch_pinned',   # ops #1555: refresh calls it
+               '_mediamtx_editor_refresh')
 
     def __init__(self, monkeypatch, editor=None, remote=False, download=PINNED, download_error=None):
         self.files = {} if editor is None else {EDITOR_PATH: editor}
@@ -140,6 +141,7 @@ class Host:
             '_mediamtx_editor_broker_deps_patch': lambda s: s,
             '_mediamtx_editor_logstream_patch': lambda s: s,
             '_mediamtx_editor_unit_with_prestart': lambda t: t,
+            '_mediamtx_remote_unit_prestart_sh': lambda u: '',     # ops #1504 (own test file)
             '_mediamtx_editor_trusted_proxies': lambda s, c: '',
             '_MEDIAMTX_TRUSTED_PROXIES_KEY': 'K', 'MEDIAMTX_ENSURE_OVERLAY_SCRIPT': '# overlay\n',
             'MEDIAMTX_REMOTE_EP_PATCH_SCRIPT': '# patch\n', '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask',),
