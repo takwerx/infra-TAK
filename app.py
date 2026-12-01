@@ -2355,8 +2355,11 @@ NETBIRD_DASHBOARD_IMAGE = "netbirdio/dashboard:v2.96.0"
 # Authentik's redis service (legacy: Authentik itself stopped needing Redis in 2025.10, but the compose
 # keeps the service). ops #637: the tag used to be the bare `alpine` one, which jumps majors
 # whenever Docker Hub moves it. Pinned to the same tested release WebODM's broker runs (WEBODM_IMAGES).
-# ops #1089: 8.10.2 -> 8.10.3 (Oct 26): a cluster-bus fix; we run no cluster. Rollback: re-pin both to 8.10.2.
-AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.10.3-alpine'
+# ops #1089: 8.10.2 -> 8.10.3 (Oct 26): a cluster-bus fix; we run no cluster.
+# ops #1525: 8.10.3 -> 8.12.0 (Nov 22, new minor). 8.12.0 saves its dump in RDB format v17, which 8.10.3 cannot
+# read, and boxes on the floating `alpine` tag already hold it (ops #1306). Pinning 8.12.0 ends that mismatch.
+# Rollback of this pin is one-way for a box that already ran 8.12.0: the direction checks leave it on 8.12.0.
+AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.12.0-alpine'
 # ops #819: 0.82.0 -> 0.82.1 (Nov 10): the account id is enforced on a proxy update (an account-scope
 # check). No config or store change. Rollback: re-pin the dev server image to 0.82.0.
 # ops #1088: 0.83.2 / v2.98.0 UNDER TRIAL on dev (T&E only, not promoted). 0.83.0 moves a peer's
@@ -14285,12 +14288,17 @@ def _rollback_redis_hazard(console_dir, ref, label, compose_image, seen_version)
     tag = m.group(1) or 'latest'
     if not (tag in ('alpine', 'latest') or re.fullmatch(r'\d+(?:\.\d+)?(?:-alpine)?', tag)):
         return ''              # an exact version or another image: the older release leaves it alone
+    # ops #1525: the pin the OLDER release sets, not this console's. This console pins 8.12.0 now, so
+    # a floating tag that ran 8.12.0 is "no newer than the pin" here, but 10.4.8 still sets it back to
+    # 8.10.3 and 8.10.3 cannot read what 8.12.0 saved. This console's pin is only the fallback.
+    older_pin = _console_release_const(console_dir, ref, 'AUTHENTIK_REDIS_IMAGE') or AUTHENTIK_REDIS_IMAGE
+    older_tag = older_pin.rsplit(':', 1)[-1]
     sv = re.match(r'(\d+)\.(\d+)\.(\d+)', str(seen_version or ''))
-    pin = re.match(r'.*?(\d+)\.(\d+)\.(\d+)', AUTHENTIK_REDIS_IMAGE.rsplit(':', 1)[-1])
+    pin = re.match(r'.*?(\d+)\.(\d+)\.(\d+)', older_tag)
     if not sv or not pin or tuple(int(x) for x in sv.groups()) <= tuple(int(x) for x in pin.groups()):
         return ''
     return (f'Authentik redis on this server runs {".".join(sv.groups())} on the floating tag "{tag}". '
-            f'{label} sets a floating redis back to {AUTHENTIK_REDIS_IMAGE.rsplit(":", 1)[-1]}, which '
+            f'{label} sets a floating redis back to {older_tag}, which '
             f'cannot read what {".".join(sv.groups())} saved, so redis would stop and Authentik '
             'sign-in would fail until you press Update Now again.')
 
@@ -67382,7 +67390,7 @@ WEBODM_OVERLAY_REF = 'v0.8.9'
 WEBODM_OVERLAY_SHA = '3f0efb383a9f1bd022eac15ac4b3da83e643fccc'  # commit of tag v0.8.9 (was the default branch's tip)
 WEBODM_IMAGES = {
     'wo_db':      'webodm/webodm_db:18@sha256:6d43e32ec24c388c5d5975bf6462d21abd6959af3c43d146a2473c1db4d5019c',
-    'wo_broker':  'redis:8.10.3-alpine',
+    'wo_broker':  'redis:8.12.0-alpine',   # ops #1525: same release as AUTHENTIK_REDIS_IMAGE
     'wo_webapp':  'webodm/webodm_webapp:' + WEBODM_VERSION,
     'wo_worker':  'webodm/webodm_webapp:' + WEBODM_VERSION,
     'wo_nodeodm': 'webodm/nodeodx:2.4.0',
