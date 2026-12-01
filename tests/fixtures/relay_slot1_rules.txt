@@ -1,0 +1,50 @@
+# nat
+-A PREROUTING -p udp --dport 51820 -j REDIRECT --to-ports 443
+-A PREROUTING -p udp --dport 50000:50050 -j DNAT --to-destination 172.31.99.2
+-A PREROUTING -p udp --dport 5000 -j DNAT --to-destination 172.31.99.2:5000
+-A PREROUTING -p udp --dport 18890 -j DNAT --to-destination 172.31.99.2:18890
+-A PREROUTING -p udp --dport 3479 -j DNAT --to-destination 172.31.99.2:3479
+-A PREROUTING -p udp --dport 8890 -j DNAT --to-destination 172.31.99.2:8890
+-A PREROUTING -p tcp --dport 5001 -j DNAT --to-destination 172.31.99.2:5001
+-A PREROUTING -p tcp --dport 9997 -j DNAT --to-destination 172.31.99.2:9997
+-A PREROUTING -p tcp --dport 11935 -j DNAT --to-destination 172.31.99.2:11935
+-A PREROUTING -p tcp --dport 18554 -j DNAT --to-destination 172.31.99.2:18554
+-A PREROUTING -p tcp --dport 1935 -j DNAT --to-destination 172.31.99.2:1935
+-A PREROUTING -p tcp --dport 8555 -j DNAT --to-destination 172.31.99.2:8555
+-A PREROUTING -p tcp --dport 8449 -j DNAT --to-destination 172.31.99.2:8449
+-A PREROUTING -p tcp --dport 8448 -j DNAT --to-destination 172.31.99.2:8448
+-A PREROUTING -p tcp --dport 3479 -j DNAT --to-destination 172.31.99.2:3479
+-A PREROUTING -p tcp --dport 8322 -j DNAT --to-destination 172.31.99.2:8322
+-A PREROUTING -p tcp --dport 8554 -j DNAT --to-destination 172.31.99.2:8554
+-A PREROUTING -p tcp --dport 8446 -j DNAT --to-destination 172.31.99.2:8446
+-A PREROUTING -p tcp --dport 8443 -j DNAT --to-destination 172.31.99.2:8443
+-A PREROUTING -p tcp --dport 8089 -j DNAT --to-destination 172.31.99.2:8089
+-A PREROUTING -p tcp --dport 443 -j DNAT --to-destination 172.31.99.2:443
+-A PREROUTING -p tcp --dport 80 -j DNAT --to-destination 172.31.99.2:80
+-A POSTROUTING -o wg0 -d 172.31.99.2 -j MASQUERADE
+# filter
+-A FORWARD -s 172.31.99.2 -m state --state ESTABLISHED,RELATED -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p udp --dport 50000:50050 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p udp --dport 5000 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p udp --dport 18890 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p udp --dport 3479 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p udp --dport 8890 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 5001 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 9997 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 11935 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 18554 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 1935 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 8555 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 8449 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 8448 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 3479 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 8322 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 8554 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 8446 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 8443 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 8089 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 443 -j ACCEPT
+-A FORWARD -d 172.31.99.2 -p tcp --dport 80 -j ACCEPT
+-A INPUT -p udp --dport 51820 -j ACCEPT
+-A INPUT -i wg0 -p tcp --dport 5099 -j ACCEPT
+-A INPUT -p udp --dport 443 -j ACCEPT

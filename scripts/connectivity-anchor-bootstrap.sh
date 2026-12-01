@@ -16,7 +16,21 @@
 # Usage:
 #   ./connectivity-anchor-bootstrap.sh setup
 #   ./connectivity-anchor-bootstrap.sh add-box <box-wireguard-public-key>
+#   ./connectivity-anchor-bootstrap.sh add-box <key> --public-ip-private-addr <relay private IP>
+#   ./connectivity-anchor-bootstrap.sh remove-box <box-wireguard-public-key>
+#   ./connectivity-anchor-bootstrap.sh remove-slot <n>      (free a place by number)
+#   ./connectivity-anchor-bootstrap.sh list-boxes
 #   ./connectivity-anchor-bootstrap.sh status
+#
+# One relay can carry MORE THAN ONE box (v10.4.9, ops #1495). The first box is "slot 1"
+# exactly as before: tunnel 172.31.99.2, forwards that match ANY destination address on
+# the relay. A second box needs its OWN public IP on the relay (TAK's streaming port
+# 8089 carries no SNI, so the relay cannot tell two boxes apart by name; the only thing
+# that differs is the address the client dialled). In the cloud console you give the
+# relay's network card a second private IP with its own public IP; then
+# `add-box <key> --public-ip-private-addr <that private IP>` makes slot 2, 3, ...:
+# tunnel 172.31.99.3, 172.31.99.4, ... and forwards that match only `-d <that IP>`.
+# Slot rules are inserted ABOVE slot 1's catch-all, so they win for their own address.
 #
 # Cloud-side reminder (the script cannot do this for you): open ingress in the
 # provider firewall (OCI Security List / NSG) for BOTH udp/51820 and udp/443 (the
@@ -105,7 +119,15 @@ UDP_FWD_PORTS="${UDP_FWD_PORTS:-8890 3479 18890 5000}"   # 8890 SRT · 3479 CoTU
 PROBER_PORT="5099"
 PROBER_DIR="/opt/takwerx-prober"
 PROBER_TOKEN_FILE="/etc/takwerx-prober.token"
-WG_DIR="/etc/wireguard"
+WG_DIR="${WG_DIR:-/etc/wireguard}"
+# v10.4.9 (ops #1495): boxes 2..N on the same relay, one line per box:
+#   <slot> TAB <box tunnel IP> TAB <relay private IP the box owns> TAB <box WireGuard key>
+# Slot 1 is never in this file (it keeps today's no-`-d` rules), so a relay built before
+# this release has no file and behaves exactly as it did.
+SLOTS_FILE="${SLOTS_FILE:-/etc/takwerx-relay-slots}"
+MAX_SLOT=16
+IPS_HELPER="${IPS_HELPER:-/usr/local/sbin/takwerx-relay-ips}"
+SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 
 [ "$(id -u)" = "0" ] || { echo "Run as root (sudo)."; exit 1; }
 
@@ -131,6 +153,22 @@ ipt_ensure() {
     fi
 }
 
+# Make the rules survive a reboot. A fresh cloud image can hold no package list for "universe",
+# where iptables-persistent lives: the install then failed with the error hidden, and every rule
+# was gone after the first reboot (ops #1495 box test on a fresh Ubuntu 22.04 relay). So refresh
+# the list first, and say so when the package still cannot be had.
+ensure_persistence() {
+    command -v netfilter-persistent >/dev/null 2>&1 && return 0
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq >/dev/null 2>&1 || true
+    fi
+    DEBIAN_FRONTEND=noninteractive pkg_install iptables-persistent >/dev/null 2>&1 || true
+    if ! command -v netfilter-persistent >/dev/null 2>&1 && [ ! -f /etc/sysconfig/iptables ]; then
+        echo "! The relay rules cannot be saved here (no iptables-persistent), so they are gone after a reboot. Run the relay re-assert, or install iptables-persistent by hand."
+    fi
+    return 0
+}
+
 persist_iptables() {
     if command -v netfilter-persistent >/dev/null 2>&1; then
         netfilter-persistent save >/dev/null 2>&1 || true
@@ -139,14 +177,78 @@ persist_iptables() {
     fi
 }
 
-apply_forward_rules() {
-    # DNAT the TAK ports to the box's overlay IP. MASQUERADE on the tunnel so the
-    # return path works without policy routing on the box. Known v1 tradeoff: TAK
-    # sees the anchor's overlay IP as the client source, not the client's real IP.
+# The relay's default-route network card and its primary address (used to refuse a
+# second box that names the relay's own main address, which would hijack slot 1).
+nic_name() {
+    ip -o -4 route show to default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
+primary_ip() {
+    ip -o -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}'
+}
+
+# Put a slot's private IP on the network card so the relay owns it, now and after a
+# reboot (a small unit re-adds every address in SLOTS_FILE). Never fatal: DNAT does not
+# need the address on the card, and a failure here must not stop the relay setup.
+ensure_nic_ip() {
+    local addr="$1" nic
+    nic=$(nic_name)
+    if [ -z "$nic" ]; then
+        echo "  ⚠ could not find the relay's network card — add ${addr} to it by hand if the box is unreachable"
+        return 0
+    fi
+    ip -o -4 addr show dev "$nic" 2>/dev/null | grep -qw "$addr" || ip addr add "${addr}/32" dev "$nic" 2>/dev/null \
+        || echo "  ⚠ could not add ${addr} to ${nic}"
+    write_ips_unit
+}
+
+write_ips_unit() {
+    [ -w "$(dirname "$IPS_HELPER")" ] || return 0
+    cat > "$IPS_HELPER" <<IPSEOF
+#!/bin/sh
+# takwerx: re-add the relay private IPs of boxes 2..N after a reboot (written by the
+# connectivity-anchor bootstrap; reads ${SLOTS_FILE}).
+nic=\$(ip -o -4 route show to default | awk '{for(i=1;i<NF;i++) if(\$i=="dev"){print \$(i+1); exit}}')
+[ -n "\$nic" ] || exit 0
+[ -s ${SLOTS_FILE} ] || exit 0
+while IFS="$(printf '\t')" read -r slot tip pip key; do
+    [ -n "\$pip" ] || continue
+    ip -o -4 addr show dev "\$nic" | grep -qw "\$pip" || ip addr add "\$pip/32" dev "\$nic"
+done < ${SLOTS_FILE}
+exit 0
+IPSEOF
+    chmod 755 "$IPS_HELPER"
+    if [ -d "$SYSTEMD_DIR" ] && [ -w "$SYSTEMD_DIR" ]; then
+        cat > "$SYSTEMD_DIR/takwerx-relay-ips.service" <<UNITEOF
+[Unit]
+Description=takwerx relay: extra private IPs for boxes 2..N
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${IPS_HELPER}
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable takwerx-relay-ips >/dev/null 2>&1 || true
+    fi
+}
+
+# The forward rules for ONE box. $1 = the box's tunnel IP. $2 (optional) = the relay
+# private IP that box owns: with it every DNAT rule also matches `-d <that IP>`, so two
+# boxes on one relay are told apart by the address the client dialled (slot 2+). With no
+# $2 the rules match any destination address, byte for byte as before (slot 1).
+forward_rules_for_box() {
+    local box_ip="$1" dst_ip="${2:-}"
+    local d=()
+    [ -z "$dst_ip" ] || d=(-d "$dst_ip")
     for p in $FWD_PORTS; do
-        ipt_ensure nat PREROUTING -p tcp --dport "$p" -j DNAT --to-destination "${BOX_WG_IP}:${p}"
+        ipt_ensure nat PREROUTING ${d[@]+"${d[@]}"} -p tcp --dport "$p" -j DNAT --to-destination "${box_ip}:${p}"
         # Oracle images ship a FORWARD chain ending in REJECT — insert, don't append.
-        ipt_ensure filter FORWARD -d "$BOX_WG_IP" -p tcp --dport "$p" -j ACCEPT
+        ipt_ensure filter FORWARD -d "$box_ip" -p tcp --dport "$p" -j ACCEPT
     done
     # UDP forwards (SRT). Guarded against the WireGuard ports: DNAT'ing the port the
     # tunnel itself listens on would send the dial-in down the tunnel it is trying to
@@ -156,8 +258,8 @@ apply_forward_rules() {
             echo "  ⚠ skipping UDP $p — that is the WireGuard tunnel port"
             continue
         fi
-        ipt_ensure nat PREROUTING -p udp --dport "$p" -j DNAT --to-destination "${BOX_WG_IP}:${p}"
-        ipt_ensure filter FORWARD -d "$BOX_WG_IP" -p udp --dport "$p" -j ACCEPT
+        ipt_ensure nat PREROUTING ${d[@]+"${d[@]}"} -p udp --dport "$p" -j DNAT --to-destination "${box_ip}:${p}"
+        ipt_ensure filter FORWARD -d "$box_ip" -p udp --dport "$p" -j ACCEPT
     done
     # UDP RANGE forwards (CoTURN relayed media). A range needs a PORT-LESS DNAT
     # target: `--to-destination IP:min-max` remaps to an arbitrary port inside the
@@ -165,11 +267,49 @@ apply_forward_rules() {
     # out in its allocation. `--to-destination IP` with no port preserves the
     # original destination port, which is what a media relay requires.
     for r in $RA_UDP_RANGE; do
-        ipt_ensure nat PREROUTING -p udp --dport "$r" -j DNAT --to-destination "$BOX_WG_IP"
-        ipt_ensure filter FORWARD -d "$BOX_WG_IP" -p udp --dport "$r" -j ACCEPT
+        ipt_ensure nat PREROUTING ${d[@]+"${d[@]}"} -p udp --dport "$r" -j DNAT --to-destination "$box_ip"
+        ipt_ensure filter FORWARD -d "$box_ip" -p udp --dport "$r" -j ACCEPT
     done
-    ipt_ensure nat POSTROUTING -o "$WG_IF" -d "$BOX_WG_IP" -j MASQUERADE
-    ipt_ensure filter FORWARD -s "$BOX_WG_IP" -m state --state ESTABLISHED,RELATED -j ACCEPT
+    ipt_ensure nat POSTROUTING -o "$WG_IF" -d "$box_ip" -j MASQUERADE
+    ipt_ensure filter FORWARD -s "$box_ip" -m state --state ESTABLISHED,RELATED -j ACCEPT
+}
+
+# Once a relay carries a second box, no box may reach another box THROUGH the relay.
+# Each peer's AllowedIPs is only its own tunnel /32, but a compromised box that rewrites
+# its own config could still send to another box's tunnel address, and the per-box FORWARD
+# accepts below match any source. This DROP (traffic in on wg0 and out on wg0) is kept as
+# the FIRST FORWARD rule: later `ipt_ensure` inserts go above older rules, so it is
+# removed and put back on top after every change. Replies to inbound traffic go
+# eth0 -> wg0 and wg0 -> eth0, never wg0 -> wg0, so they are not affected. A relay
+# with one box never gets this rule (its dump stays exactly what it was).
+ensure_wg_isolation() {
+    while iptables -t filter -C FORWARD -i "$WG_IF" -o "$WG_IF" -j DROP 2>/dev/null; do
+        iptables -t filter -D FORWARD -i "$WG_IF" -o "$WG_IF" -j DROP
+    done
+    iptables -t filter -I FORWARD 1 -i "$WG_IF" -o "$WG_IF" -j DROP
+}
+
+# Every box after the first, from SLOTS_FILE. Called AFTER slot 1's rules on purpose:
+# `ipt_ensure` inserts at the top, so a slot's `-d <its IP>` rule lands above slot 1's
+# catch-all for the same port and wins for that address.
+apply_slot_rules() {
+    [ -s "$SLOTS_FILE" ] || return 0
+    local slot tip pip key any=0
+    while IFS=$'\t' read -r slot tip pip key; do
+        [ -n "$slot" ] && [ -n "$tip" ] && [ -n "$pip" ] || continue
+        forward_rules_for_box "$tip" "$pip"
+        ensure_nic_ip "$pip"
+        any=1
+    done < "$SLOTS_FILE"
+    [ "$any" = 0 ] || ensure_wg_isolation
+}
+
+apply_forward_rules() {
+    # DNAT the TAK ports to the box's overlay IP. MASQUERADE on the tunnel so the
+    # return path works without policy routing on the box. Known v1 tradeoff: TAK
+    # sees the anchor's overlay IP as the client source, not the client's real IP.
+    forward_rules_for_box "$BOX_WG_IP"
+    apply_slot_rules
     # Anchor-local inbound: WireGuard dial-in (Oracle INPUT chain also ends in REJECT).
     ipt_ensure filter INPUT -p udp --dport "$WG_PORT" -j ACCEPT
     # v10.1.3: the prober is reachable ONLY over the tunnel (it binds the wg0 overlay
@@ -336,9 +476,7 @@ EOF
     apply_forward_rules
     write_prober
     # Persist the DNAT/forward/INPUT rules across reboots (Oracle images don't by default).
-    if ! command -v netfilter-persistent >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive pkg_install iptables-persistent >/dev/null 2>&1 || true
-    fi
+    ensure_persistence
     persist_iptables
     local pub_ip; pub_ip=$(public_ip)
     echo ""
@@ -355,23 +493,176 @@ EOF
     echo "      2) on the infra-TAK box: wg genkey, then run:  $0 add-box <box-public-key>"
 }
 
+# Validate the relay private IP a second box owns. Returns 0 if usable.
+slot_ip_ok() {
+    local addr="$1" o o1 o2 o3 o4
+    if ! [[ "$addr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        echo "✗ '$addr' is not an IPv4 address."; return 1
+    fi
+    o1=$((10#${BASH_REMATCH[1]})); o2=$((10#${BASH_REMATCH[2]})); o3=$((10#${BASH_REMATCH[3]})); o4=$((10#${BASH_REMATCH[4]}))
+    for o in $o1 $o2 $o3 $o4; do
+        [ "$o" -le 255 ] || { echo "✗ '$addr' is not an IPv4 address."; return 1; }
+    done
+    if ! { [ "$o1" = 10 ] || { [ "$o1" = 172 ] && [ "$o2" -ge 16 ] && [ "$o2" -le 31 ]; } || { [ "$o1" = 192 ] && [ "$o2" = 168 ]; }; }; then
+        echo "✗ ${addr} is not a private address. Use the SECOND PRIVATE IP you gave the relay's network card in the cloud console."
+        return 1
+    fi
+    if [ "$o1.$o2.$o3" = "172.31.99" ]; then
+        echo "✗ ${addr} is inside the tunnel network (${WG_NET})."
+        return 1
+    fi
+    if [ "$addr" = "$(primary_ip)" ]; then
+        echo "✗ ${addr} is the relay's MAIN address, which belongs to box 1. Use the second private IP."
+        return 1
+    fi
+    slot_ip_in_card_subnet "$addr" || return 1
+    return 0
+}
+
+# Dotted IPv4 -> integer (the caller has already checked the format).
+ip_to_int() {
+    local a b c d
+    IFS=. read -r a b c d <<<"$1"
+    echo $(( (10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d ))
+}
+
+# The address must sit inside the relay card's own subnet and must not be that subnet's
+# network address, broadcast address or gateway. A typo like the gateway would be put on
+# the card and the relay would lose its route out (every box behind it goes offline).
+# If the card's subnet cannot be read, refuse: a wrong address here is worse than a retry.
+slot_ip_in_card_subnet() {
+    local addr="$1" pip nic cidr plen gw mask net bcast v
+    pip=$(primary_ip); nic=$(nic_name)
+    if [ -z "$pip" ] || [ -z "$nic" ]; then
+        echo "✗ Cannot read the relay's network card, so ${addr} cannot be checked. Nothing was changed."
+        return 1
+    fi
+    cidr=$(ip -o -4 addr show dev "$nic" 2>/dev/null | awk -v p="$pip" '{for(i=1;i<NF;i++) if($i=="inet"){split($(i+1),a,"/"); if(a[1]==p){print $(i+1); exit}}}')
+    plen="${cidr#*/}"
+    if ! [[ "$cidr" == */* && "$plen" =~ ^[0-9]{1,2}$ ]] || [ "$plen" -lt 8 ] || [ "$plen" -gt 30 ]; then
+        echo "✗ Cannot read the relay card's subnet, so ${addr} cannot be checked. Nothing was changed."
+        return 1
+    fi
+    mask=$(( (0xFFFFFFFF << (32 - plen)) & 0xFFFFFFFF ))
+    net=$(( $(ip_to_int "$pip") & mask ))
+    bcast=$(( net | (~mask & 0xFFFFFFFF) ))
+    v=$(ip_to_int "$addr")
+    if [ "$v" -lt "$net" ] || [ "$v" -gt "$bcast" ]; then
+        echo "✗ ${addr} is outside the relay card's own subnet (${cidr}). Use the second private IP you gave the card in the cloud console."
+        return 1
+    fi
+    if [ "$v" -eq "$net" ] || [ "$v" -eq "$bcast" ]; then
+        echo "✗ ${addr} is the subnet's network or broadcast address. Use the second private IP you gave the card."
+        return 1
+    fi
+    gw=$(ip -o -4 route show to default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="via"){print $(i+1); exit}}')
+    if [ -n "$gw" ] && [ "$addr" = "$gw" ]; then
+        echo "✗ ${addr} is the subnet's gateway. Adding it to the card would cut the relay off. Use the second private IP you gave the card."
+        return 1
+    fi
+    # The first usable address is the gateway on every major cloud even when no default
+    # route names it (OCI, AWS, Azure all reserve .1 in the subnet).
+    if [ "$v" -eq $((net + 1)) ]; then
+        echo "✗ ${addr} is the first address of the subnet, which the cloud keeps for its gateway. Use the second private IP you gave the card."
+        return 1
+    fi
+    return 0
+}
+
+peer_in_conf() {
+    grep -qF -- "$1" "$WG_DIR/$WG_IF.conf"
+}
+
 cmd_add_box() {
-    local box_pub="${1:-}"
-    [ -n "$box_pub" ] || { echo "Usage: $0 add-box <box-wireguard-public-key>"; exit 1; }
-    wg set "$WG_IF" peer "$box_pub" allowed-ips "${BOX_WG_IP}/32"
-    if ! grep -q "$box_pub" "$WG_DIR/$WG_IF.conf"; then
-        cat >> "$WG_DIR/$WG_IF.conf" <<EOF
+    local box_pub="" priv_ip="" want_slot=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --public-ip-private-addr)
+                [ $# -ge 2 ] || { echo "✗ --public-ip-private-addr needs the relay private IP."; exit 1; }
+                priv_ip="$2"; want_slot=1; shift 2 ;;
+            --public-ip-private-addr=*) priv_ip="${1#*=}"; want_slot=1; shift ;;
+            -*) echo "✗ Unknown option: $1"; exit 1 ;;
+            *) [ -z "$box_pub" ] || { echo "✗ Only one box key per call."; exit 1; }; box_pub="$1"; shift ;;
+        esac
+    done
+    [ -n "$box_pub" ] || { echo "Usage: $0 add-box <box-wireguard-public-key> [--public-ip-private-addr <relay private IP>]"; exit 1; }
+    # Nothing a box sends reaches a shell or a file as text before this check.
+    [[ "$box_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "✗ That is not a WireGuard public key."; exit 1; }
+    local pub_ip; pub_ip=$(public_ip)
+    # An empty value after the flag is an error, never a quiet fall-back to slot 1: that
+    # would re-point box 1's tunnel address at the new key.
+    if [ "$want_slot" = 1 ] && [ -z "$priv_ip" ]; then
+        echo "✗ --public-ip-private-addr needs the relay private IP."; exit 1
+    fi
+    if [ "$want_slot" = 0 ]; then
+        # Slot 1: unchanged from every earlier release.
+        wg set "$WG_IF" peer "$box_pub" allowed-ips "${BOX_WG_IP}/32"
+        if ! peer_in_conf "$box_pub"; then
+            cat >> "$WG_DIR/$WG_IF.conf" <<EOF
 
 [Peer]
 PublicKey = ${box_pub}
 AllowedIPs = ${BOX_WG_IP}/32
 EOF
+        fi
+        print_box_conf "$BOX_WG_IP" "$pub_ip" 1
+        return 0
     fi
-    local pub_ip; pub_ip=$(public_ip)
+    # Slot 2+: this box owns the relay private IP $priv_ip (its own public IP).
+    slot_ip_ok "$priv_ip" || exit 1
+    local slot="" tip="" s t i k used=" " n tab
+    tab=$(printf '\t')
+    if [ -s "$SLOTS_FILE" ]; then
+        while IFS="$tab" read -r s t i k; do
+            [ -n "$s" ] || continue
+            used="$used$s "
+            if [ "$k" = "$box_pub" ]; then
+                if [ "$i" != "$priv_ip" ]; then
+                    echo "✗ This box already has slot $s with relay IP $i. Run remove-box for it first to change the IP."
+                    exit 1
+                fi
+                slot="$s"; tip="$t"
+            elif [ "$i" = "$priv_ip" ]; then
+                echo "✗ ${priv_ip} already belongs to another box on this relay (slot $s). Run remove-box for that box first, or give this box its own IP."
+                exit 1
+            fi
+        done < "$SLOTS_FILE"
+    fi
+    if [ -z "$slot" ]; then
+        for ((n = 2; n <= MAX_SLOT; n++)); do
+            case "$used" in *" $n "*) continue ;; esac
+            slot="$n"; break
+        done
+        [ -n "$slot" ] || { echo "✗ This relay already carries ${MAX_SLOT} boxes."; exit 1; }
+        tip="172.31.99.$((slot + 1))"
+        local tmp; tmp=$(mktemp "${SLOTS_FILE}.XXXXXX")
+        [ ! -s "$SLOTS_FILE" ] || cat "$SLOTS_FILE" > "$tmp"
+        printf '%s\t%s\t%s\t%s\n' "$slot" "$tip" "$priv_ip" "$box_pub" >> "$tmp"
+        chmod 600 "$tmp"; mv "$tmp" "$SLOTS_FILE"
+    fi
+    wg set "$WG_IF" peer "$box_pub" allowed-ips "${tip}/32"
+    if ! peer_in_conf "$box_pub"; then
+        cat >> "$WG_DIR/$WG_IF.conf" <<EOF
+
+[Peer]
+PublicKey = ${box_pub}
+AllowedIPs = ${tip}/32
+EOF
+    fi
+    ensure_nic_ip "$priv_ip"
+    forward_rules_for_box "$tip" "$priv_ip"
+    ensure_wg_isolation
+    persist_iptables
+    print_box_conf "$tip" "$pub_ip" "$slot" "$priv_ip"
+}
+
+# Print the box's WireGuard config and the lines the console reads.
+print_box_conf() {
+    local tip="$1" pub_ip="$2" slot="$3" priv_ip="${4:-}"
     echo "✓ Box peer added. Paste this on the infra-TAK box as /etc/wireguard/wg0.conf:"
     echo ""
     echo "[Interface]"
-    echo "Address = ${BOX_WG_IP}/24"
+    echo "Address = ${tip}/24"
     echo "PrivateKey = <the box private key — never leaves the box>"
     echo ""
     echo "[Peer]"
@@ -381,6 +672,112 @@ EOF
     echo "PersistentKeepalive = 25"
     echo ""
     echo "then:  systemctl enable --now wg-quick@wg0   (on the box)"
+    echo ""
+    echo "Slot: ${slot}"
+    echo "Tunnel IP: ${tip}"
+    [ -z "$priv_ip" ] || echo "Relay private IP: ${priv_ip}"
+}
+
+# Take a box 2..N off the relay: its forwards, its tunnel peer and its slot line.
+# Slot 1 is never removed here (it has no slot line, and its rules are the relay's base).
+cmd_remove_box() {
+    local box_pub="${1:-}"
+    [ -n "$box_pub" ] || { echo "Usage: $0 remove-box <box-wireguard-public-key>"; exit 1; }
+    [[ "$box_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "✗ That is not a WireGuard public key."; exit 1; }
+    local s t i k found=0 keep tab
+    tab=$(printf '\t')
+    keep=$(mktemp "${SLOTS_FILE}.XXXXXX")
+    if [ -s "$SLOTS_FILE" ]; then
+        while IFS="$tab" read -r s t i k; do
+            [ -n "$s" ] || continue
+            if [ "$k" = "$box_pub" ]; then
+                found=1
+                remove_rules_for_box "$t" "$i"
+                wg set "$WG_IF" peer "$box_pub" remove 2>/dev/null || true
+                remove_peer_from_conf "$box_pub"
+                echo "✓ Removed box slot $s (tunnel $t, relay IP $i)."
+            else
+                printf '%s\t%s\t%s\t%s\n' "$s" "$t" "$i" "$k" >> "$keep"
+            fi
+        done < "$SLOTS_FILE"
+    fi
+    if [ "$found" = 1 ]; then
+        chmod 600 "$keep"; mv "$keep" "$SLOTS_FILE"
+        # Back to one box: take the extra FORWARD drop away too, so the relay is what it was.
+        if [ ! -s "$SLOTS_FILE" ]; then
+            while iptables -t filter -C FORWARD -i "$WG_IF" -o "$WG_IF" -j DROP 2>/dev/null; do
+                iptables -t filter -D FORWARD -i "$WG_IF" -o "$WG_IF" -j DROP
+            done
+        fi
+        persist_iptables
+    else
+        rm -f "$keep"
+        echo "No box with that key is in slots 2..N on this relay (nothing changed)."
+    fi
+}
+
+# Mirror of forward_rules_for_box: delete the same rules.
+remove_rules_for_box() {
+    local box_ip="$1" dst_ip="$2" p r nic
+    for p in $FWD_PORTS; do
+        iptables -t nat -D PREROUTING -d "$dst_ip" -p tcp --dport "$p" -j DNAT --to-destination "${box_ip}:${p}" 2>/dev/null || true
+        iptables -t filter -D FORWARD -d "$box_ip" -p tcp --dport "$p" -j ACCEPT 2>/dev/null || true
+    done
+    for p in $UDP_FWD_PORTS; do
+        if [ "$p" = "$WG_PORT" ] || [ "$p" = "$WG_ALT_PORT" ]; then continue; fi
+        iptables -t nat -D PREROUTING -d "$dst_ip" -p udp --dport "$p" -j DNAT --to-destination "${box_ip}:${p}" 2>/dev/null || true
+        iptables -t filter -D FORWARD -d "$box_ip" -p udp --dport "$p" -j ACCEPT 2>/dev/null || true
+    done
+    for r in $RA_UDP_RANGE; do
+        iptables -t nat -D PREROUTING -d "$dst_ip" -p udp --dport "$r" -j DNAT --to-destination "$box_ip" 2>/dev/null || true
+        iptables -t filter -D FORWARD -d "$box_ip" -p udp --dport "$r" -j ACCEPT 2>/dev/null || true
+    done
+    iptables -t nat -D POSTROUTING -o "$WG_IF" -d "$box_ip" -j MASQUERADE 2>/dev/null || true
+    iptables -t filter -D FORWARD -s "$box_ip" -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+    nic=$(nic_name)
+    if [ -n "$nic" ]; then ip addr del "${dst_ip}/32" dev "$nic" 2>/dev/null || true; fi
+}
+
+# Drop one [Peer] block from wg0.conf (header line plus its lines).
+remove_peer_from_conf() {
+    local key="$1" conf="$WG_DIR/$WG_IF.conf" tmp
+    peer_in_conf "$key" || return 0
+    tmp=$(mktemp "${conf}.XXXXXX")
+    awk -v key="$key" '
+        function flush() { if (n > 0 && !drop) printf "%s", buf; buf = ""; n = 0; drop = 0 }
+        /^\[Peer\]/ { flush(); buf = $0 "\n"; n = 1; next }
+        n > 0 && /^\[/ { flush() }
+        n > 0 { buf = buf $0 "\n"; if ($1 == "PublicKey" && index($0, key) > 0) drop = 1; next }
+        { print }
+        END { flush() }
+    ' "$conf" | cat -s > "$tmp"
+    chmod 600 "$tmp"; mv "$tmp" "$conf"
+}
+
+# One line per extra box: BOX <TAB> slot <TAB> tunnel IP <TAB> relay private IP <TAB> key start.
+cmd_list_boxes() {
+    local s t i k tab
+    tab=$(printf '\t')
+    [ -s "$SLOTS_FILE" ] || return 0
+    while IFS="$tab" read -r s t i k; do
+        [ -n "$s" ] || continue
+        printf 'BOX\t%s\t%s\t%s\t%s\n' "$s" "$t" "$i" "${k:0:8}"
+    done < "$SLOTS_FILE"
+}
+
+# Free a place by number (the first box's page shows numbers, not keys).
+cmd_remove_slot() {
+    local n="${1:-}" s t i k tab key=""
+    [[ "$n" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$n))" -ge 2 ] && [ "$((10#$n))" -le "$MAX_SLOT" ] \
+        || { echo "✗ The place must be a whole number from 2 to ${MAX_SLOT}."; exit 1; }
+    tab=$(printf '\t')
+    if [ -s "$SLOTS_FILE" ]; then
+        while IFS="$tab" read -r s t i k; do
+            [ "$s" = "$((10#$n))" ] && key="$k"
+        done < "$SLOTS_FILE"
+    fi
+    [ -n "$key" ] || { echo "✗ No box has place $n on this relay."; exit 1; }
+    cmd_remove_box "$key"
 }
 
 cmd_status() {
@@ -389,12 +786,27 @@ cmd_status() {
     echo "DNAT forwards:"
     iptables -t nat -S PREROUTING | grep DNAT || echo "  (none)"
     echo ""
+    if [ -s "$SLOTS_FILE" ]; then
+        echo "Boxes 2..N (slot, tunnel IP, relay private IP):"
+        awk -F'\t' '{print "  slot " $1 "  " $2 "  " $3}' "$SLOTS_FILE"
+        echo ""
+    fi
     echo "prober: $(systemctl is-active takwerx-prober 2>/dev/null)"
 }
 
-case "${1:-}" in
-    setup)   cmd_setup ;;
-    add-box) cmd_add_box "${2:-}" ;;
-    status)  cmd_status ;;
-    *)       echo "Usage: $0 {setup|add-box <pubkey>|status}"; exit 1 ;;
-esac
+main() {
+    case "${1:-}" in
+        setup)      cmd_setup ;;
+        add-box)    shift; cmd_add_box "$@" ;;
+        remove-box) cmd_remove_box "${2:-}" ;;
+        remove-slot) cmd_remove_slot "${2:-}" ;;
+        list-boxes) cmd_list_boxes ;;
+        status)     cmd_status ;;
+        *)          echo "Usage: $0 {setup|add-box <pubkey> [--public-ip-private-addr IP]|remove-box <pubkey>|remove-slot <n>|list-boxes|status}"; exit 1 ;;
+    esac
+}
+
+# Run only when executed, not when a test sources the functions.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

@@ -14365,6 +14365,32 @@ def _rollback_print_hazard_here(console_dir, ref, label):
         return ''
 
 
+def _rollback_relay_slot_hazard(settings, label):
+    """A box that shares a relay as box 2 or later: the older release only knows box 1 (ops #1495).
+    Its tunnel address and its place stay as they are, the older release never changes them. What it
+    does get wrong is the CloudTAK video port (9997): when it rewrites Caddy it binds box 1's tunnel
+    address, so that port stops answering through the relay until Update Now puts it right."""
+    a = (settings or {}).get('connectivity_anchor') or {}
+    try:
+        slot = int(a.get('slot') or 1)
+    except (TypeError, ValueError):
+        slot = 1
+    if slot < 2 or not a.get('anchor_ip'):
+        return ''
+    return (f'This server shares a relay as box {slot}, with its own public IP. {label} only knows the first '
+            'box on a relay. The tunnel and the place on the relay stay as they are. But CloudTAK video '
+            '(port 9997) can stop answering through the relay the next time that version rewrites Caddy, '
+            'and Verify then checks the first box. Press Update Now again to put it right.')
+
+
+def _rollback_relay_slot_hazard_here(label):
+    """_rollback_relay_slot_hazard with this box's own settings. Never raises: no answer, no warning."""
+    try:
+        return _rollback_relay_slot_hazard(load_settings(), label)
+    except Exception:
+        return ''
+
+
 def _rollback_pin_message(label, changes, hazards=()):
     """Plain words for the operator: what the older release puts back by itself, and what it
     would break on this server."""
@@ -14397,7 +14423,8 @@ def console_rollback_preview_api():
     except Exception:
         changes = []
     hazards = [h for h in (_rollback_redis_hazard_here(console_dir, ref, label),
-                           _rollback_print_hazard_here(console_dir, ref, label)) if h]
+                           _rollback_print_hazard_here(console_dir, ref, label),
+                           _rollback_relay_slot_hazard_here(label)) if h]
     return jsonify({'ok': True, 'available': True, 'label': label,
                     'changes': [{'name': n, 'now': a, 'then': b} for n, a, b in changes],
                     'hazards': hazards,
@@ -14441,6 +14468,7 @@ def console_rollback_api():
         orig_ref = _rollback_current_ref(console_dir)
         redis_hazard = _rollback_redis_hazard_here(console_dir, target, f'Version {label}')
         print_hazard = _rollback_print_hazard_here(console_dir, target, f'Version {label}')   # ops #1468
+        relay_hazard = _rollback_relay_slot_hazard_here(f'Version {label}')   # ops #1495
         # 2. Check out FIRST. If this fails nothing else has been touched.
         checkout_r = _rollback_git(console_dir, ['checkout', '--force', target])
         if checkout_r.returncode != 0:
@@ -14508,7 +14536,7 @@ def console_rollback_api():
                 f'Version {label}',
                 _rollback_pin_changes(console_dir, target,
                                       (s.get('update_channel') or 'main').strip().lower(), globals()),
-                [redis_hazard, print_hazard])
+                [redis_hazard, print_hazard, relay_hazard])
         except Exception:
             pin_note = ''
         _detached_console_restart()
@@ -18861,6 +18889,21 @@ _CONN_WG_IF = 'wg0'
 _CONN_BOX_WG_IP = '172.31.99.2'
 _CONN_ANCHOR_WG_IP = '172.31.99.1'
 _CONN_WG_KEY_RE = re.compile(r'^[A-Za-z0-9+/]{43}=$')  # 32-byte base64 WireGuard key
+# ops #1495: one relay can carry up to 16 boxes. Box 1 is .2 (every relay ever built); box N
+# is .(N+1). The relay picks the slot and tells us the address; nothing else is trusted.
+_CONN_TUNNEL_IP_RE = re.compile(r'^172\.31\.99\.(\d{1,3})$')
+
+
+def _conn_box_wg_ip(anchor):
+    """This box's tunnel address: the one the relay gave it, else the original .2.
+
+    Never returns an address outside 172.31.99.2-17 (a hand-edited settings file must not
+    put an arbitrary address into the Caddy bind line)."""
+    ip = ((anchor or {}).get('box_wg_ip') or '').strip()
+    m = _CONN_TUNNEL_IP_RE.fullmatch(ip)
+    if m and 2 <= int(m.group(1)) <= 17:
+        return ip
+    return _CONN_BOX_WG_IP
 
 
 def _ct_video_bind_addrs(settings, lan_ip):
@@ -18873,9 +18916,12 @@ def _ct_video_bind_addrs(settings, lan_ip):
     container's own publish, and a wildcard bind would collide with it.
     net.ipv4.ip_nonlocal_bind=1 (set at deploy) lets Caddy bind it before wg0 is up."""
     addrs = [lan_ip]
-    if ((settings or {}).get('connectivity_anchor') or {}).get('anchor_ip') \
-            and _CONN_BOX_WG_IP != lan_ip:
-        addrs.append(_CONN_BOX_WG_IP)
+    _anchor = ((settings or {}).get('connectivity_anchor') or {})
+    # ops #1495: a box that shares a relay with other boxes has its own tunnel address
+    # (.3, .4, ...). Boxes set up before that release have none saved and keep .2.
+    _tun = _conn_box_wg_ip(_anchor)
+    if _anchor.get('anchor_ip') and _tun != lan_ip:
+        addrs.append(_tun)
     return ' '.join(addrs)
 
 
@@ -18894,6 +18940,10 @@ def _conn_anchor_status():
         out['anchor_ip'] = anchor.get('anchor_ip')
         out['wg_port'] = anchor.get('wg_port')
         out['box_pubkey'] = anchor.get('box_pubkey', '')
+        # ops #1495: a box that shares the relay has its own public address and slot.
+        out['slot'] = anchor.get('slot') or 1
+        out['public_ip'] = anchor.get('public_ip') or anchor.get('anchor_ip')
+        out['box_wg_ip'] = _conn_box_wg_ip(anchor)
         # v10.1.10: is the relay running the bootstrap we currently ship? Relays
         # provisioned by an older console keep whatever that version wrote — e.g.
         # the pre-hardening prober that bound 0.0.0.0 instead of the tunnel IP
@@ -18950,23 +19000,42 @@ def _conn_validate_anchor_inputs(anchor_ip, anchor_pubkey, wg_port):
     return True, wg_port
 
 
-def _conn_configure_box_tunnel(anchor_ip, anchor_pubkey, wg_port):
-    """Generate the box keypair, write /etc/wireguard/wg0.conf, bring up the tunnel.
-    Callers must have validated inputs already. Returns (ok, box_pubkey, error)."""
+def _conn_gen_box_keypair():
+    """Install wireguard-tools if needed and make a box keypair. Returns (ok, priv, pub, error)."""
     if not shutil.which('wg'):
         try:
             _pkg_install(['wireguard-tools'])
         except Exception as ex:
-            return False, '', 'Could not install wireguard-tools: %s' % str(ex)[:160]
+            return False, '', '', 'Could not install wireguard-tools: %s' % str(ex)[:160]
         if not shutil.which('wg'):
-            return False, '', 'wireguard-tools unavailable after install.'
+            return False, '', '', 'wireguard-tools unavailable after install.'
     try:
         priv = subprocess.run(['wg', 'genkey'], capture_output=True, text=True, timeout=10).stdout.strip()
         pub = subprocess.run(['wg', 'pubkey'], input=priv + '\n', capture_output=True, text=True, timeout=10).stdout.strip()
     except Exception as ex:
-        return False, '', 'Key generation failed: %s' % str(ex)[:160]
+        return False, '', '', 'Key generation failed: %s' % str(ex)[:160]
     if not (_CONN_WG_KEY_RE.fullmatch(priv) and _CONN_WG_KEY_RE.fullmatch(pub)):
-        return False, '', 'Generated key looked malformed — aborting.'
+        return False, '', '', 'Generated key looked malformed — aborting.'
+    return True, priv, pub, ''
+
+
+def _conn_configure_box_tunnel(anchor_ip, anchor_pubkey, wg_port, box_wg_ip=None, keypair=None):
+    """Generate the box keypair, write /etc/wireguard/wg0.conf, bring up the tunnel.
+    Callers must have validated inputs already. Returns (ok, box_pubkey, error).
+
+    ops #1495: `box_wg_ip` is this box's tunnel address (box 1 is .2, the default);
+    `keypair` is an (priv, pub) made earlier when the relay had to hear the public key first."""
+    if keypair:
+        priv, pub = keypair
+        if not (_CONN_WG_KEY_RE.fullmatch(priv or '') and _CONN_WG_KEY_RE.fullmatch(pub or '')):
+            return False, '', 'Box key looked malformed — aborting.'
+    else:
+        _ok, priv, pub, _err = _conn_gen_box_keypair()
+        if not _ok:
+            return False, '', _err
+    box_wg_ip = box_wg_ip or _CONN_BOX_WG_IP
+    if not _CONN_TUNNEL_IP_RE.fullmatch(box_wg_ip):
+        return False, '', 'Tunnel address looked malformed — aborting.'
     conf = (
         '[Interface]\n'
         'Address = %s/24\n'
@@ -18983,7 +19052,7 @@ def _conn_configure_box_tunnel(anchor_ip, anchor_pubkey, wg_port):
         'Endpoint = %s:%d\n'
         'AllowedIPs = %s/32\n'
         'PersistentKeepalive = 25\n'
-    ) % (_CONN_BOX_WG_IP, priv, anchor_pubkey, anchor_ip, wg_port, _CONN_ANCHOR_WG_IP)
+    ) % (box_wg_ip, priv, anchor_pubkey, anchor_ip, wg_port, _CONN_ANCHOR_WG_IP)
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix='wg-', suffix='.conf')
@@ -19039,6 +19108,12 @@ def connectivity_anchor_configure_api():
 @app.route('/api/connectivity/anchor/disconnect', methods=['POST'])
 @login_required
 def connectivity_anchor_disconnect_api():
+    # ops #1495: a box that shares a relay (slot 2+) frees its slot and address there first,
+    # so the same public IP can be given to a box again. Box 1 and older boxes: unchanged.
+    _a = load_settings().get('connectivity_anchor') or {}
+    _shared = (_a.get('slot') or 1) > 1
+    if _shared:
+        _conn_forget_relay_key()
     _run_priv_chain([
         ['systemctl', 'disable', 'wg-quick@%s' % _CONN_WG_IF],
         ['systemctl', 'stop', 'wg-quick@%s' % _CONN_WG_IF],
@@ -19047,7 +19122,17 @@ def connectivity_anchor_disconnect_api():
     settings = load_settings()
     settings.pop('connectivity_anchor', None)
     save_settings(settings)
-    return jsonify({'success': True})
+    _resp = {'success': True}
+    if _shared:
+        # This box has no login to the relay by design, so its place there is still held.
+        # The relay's first box answers for any address that reaches the relay and has no
+        # box of its own, so a public IP left attached would show box 1 under this box's name.
+        _resp['relay_slot_freed'] = False
+        _resp['relay_note'] = ('This box has no login to the relay (by design), so its place on the relay is '
+                               'still held. Free it on the relay\'s first box (Connectivity page, Boxes on this '
+                               'relay), then release this box\'s extra public IP in your cloud console. '
+                               'Until then that address answers with the relay\'s first box.')
+    return jsonify(_resp)
 
 
 # ── Leg 4 (full) — PROVISION ANCHOR OVER SSH (upload the .key, console does it all) ──
@@ -19062,8 +19147,8 @@ def connectivity_anchor_disconnect_api():
 # remote code (CLAUDE.md supply-chain rule). WHEN YOU EDIT connectivity-anchor-
 # bootstrap.sh: commit it, then update BOTH the commit SHA in the URL and the digest
 # below (`git show <sha>:scripts/connectivity-anchor-bootstrap.sh | shasum -a 256`).
-_CONN_ANCHOR_BOOTSTRAP_COMMIT = 'ff8c12efd2a3a710f50f602d9ebc3cc173b0ffe5'
-_CONN_ANCHOR_BOOTSTRAP_SHA256 = '6f51526762ed0ab4133772d49ca30bc2a84c5c39f47bf5f42ab233c18a70b741'
+_CONN_ANCHOR_BOOTSTRAP_COMMIT = 'ba745abe9b6d69e08447e21d02439c319dfeb9b5'
+_CONN_ANCHOR_BOOTSTRAP_SHA256 = '9dc65a31dcf8a9f34c2cb2204b621dc1197e1bc536dfb7d95a54b1878c3078ea'
 _CONN_ANCHOR_BOOTSTRAP_RAW = ('https://raw.githubusercontent.com/takwerx/infra-TAK/'
                               + _CONN_ANCHOR_BOOTSTRAP_COMMIT
                               + '/scripts/connectivity-anchor-bootstrap.sh')
@@ -19210,6 +19295,283 @@ def connectivity_anchor_provision_status_api():
     st = _connectivity_provision_status
     return jsonify({'running': st.get('running', False), 'complete': st.get('complete', False),
                     'error': st.get('error', ''), 'log': st.get('log', [])})
+
+
+# ── ops #1495 — add this box to a relay that already carries another box ─────────
+# Two boxes on one relay: TAK's streaming port 8089 sends no SNI, so the relay tells the
+# boxes apart by the address the client dialled. This box therefore needs its OWN public IP
+# on the relay: in the cloud console the operator gives the relay's network card a second
+# private IP and attaches a public IP to it. They enter both here. The relay (bootstrap
+# `add-box <key> --public-ip-private-addr <private IP>`) picks the slot and the tunnel
+# address (.3, .4, ...); box 1 on the same relay is not touched.
+_CONN_RELAY_ERR_RE = re.compile(r'^✗ (.{1,300})$', re.M)
+
+
+def _conn_validate_join_inputs(public_ip, private_addr):
+    """Strict check of the two addresses a joining box needs. Returns (ok, (pub, priv) | error).
+
+    Both come back as the normalised dotted form, which is what reaches the remote shell."""
+    try:
+        pub = ipaddress.ip_address((public_ip or '').strip())
+    except ValueError:
+        return False, 'This box\'s public IP is not a valid IPv4 address.'
+    if pub.version != 4 or not pub.is_global:
+        return False, 'This box\'s public IP must be a public IPv4 address.'
+    try:
+        priv = ipaddress.ip_address((private_addr or '').strip())
+    except ValueError:
+        return False, 'The relay\'s second private IP is not a valid IPv4 address.'
+    if (priv.version != 4 or not priv.is_private or priv.is_loopback or priv.is_link_local
+            or priv in ipaddress.ip_network('172.31.99.0/24')):
+        return False, ('The relay\'s second private IP must be a private address '
+                       '(10.x, 172.16-31.x or 192.168.x), not the tunnel network.')
+    return True, (str(pub), str(priv))
+
+
+def _conn_relay_error(out):
+    """The relay script's own `✗ ...` line, else the first 200 characters of the output."""
+    m = _CONN_RELAY_ERR_RE.search(out or '')
+    return m.group(1) if m else (out or '')[:200]
+
+
+def _conn_relay_remove_box(anchor_ip, ssh_user, box_pub):
+    """Best effort: free this box's slot on the relay. Returns (ok, message)."""
+    if not _CONN_WG_KEY_RE.fullmatch(box_pub or ''):
+        return False, 'no valid box key'
+    if not os.path.exists(_CONN_ANCHOR_KEY_PATH):
+        return False, 'the relay SSH key is not on this box'
+    ok, out = _conn_anchor_ssh(anchor_ip, ssh_user,
+                               'sudo bash ~/connectivity-anchor-bootstrap.sh remove-box %s' % box_pub,
+                               timeout=60)
+    return ok, ('' if ok else _conn_relay_error(out))
+
+
+_CONN_JOIN_MARKER_PATH = _CONN_ANCHOR_KEY_PATH + '.join-pending'
+
+
+def _startup_forget_relay_key_on_extra_box():
+    """Boot-time: a box that only shares a relay (slot 2 or more) must not hold the relay login.
+
+    The join deletes the key in a `finally`, which a console restart or power loss skips.
+    So at start-up: if settings say slot >= 2, or a join was in progress when the console
+    stopped, delete the key. Box 1 (slot 1 or no slot) keeps its key. Never raises."""
+    try:
+        a = (load_settings().get('connectivity_anchor') or {})
+        try:
+            slot = int(a.get('slot') or 1)
+        except (TypeError, ValueError):
+            slot = 1
+        pending = os.path.exists(_CONN_JOIN_MARKER_PATH)
+        if (slot >= 2 or pending) and os.path.exists(_CONN_ANCHOR_KEY_PATH):
+            _conn_forget_relay_key()
+            print("Startup migration: deleted the relay login from a box that only shares a relay",
+                  flush=True)
+        if pending:
+            os.remove(_CONN_JOIN_MARKER_PATH)
+    except Exception as e:
+        print("Startup migration: relay key cleanup error (non-fatal): %s" % e, flush=True)
+
+
+def _conn_forget_relay_key():
+    """Delete the relay login (the uploaded .key) from this box. Never raises."""
+    try:
+        if os.path.exists(_CONN_ANCHOR_KEY_PATH):
+            os.remove(_CONN_ANCHOR_KEY_PATH)
+    except Exception:
+        pass
+
+
+def _run_connectivity_join(anchor_ip, ssh_user, public_ip, private_addr):
+    """Add THIS box to a relay that already carries another box.
+
+    The relay login is a general key (the cloud's own login for the relay VM). A box that
+    only shares the relay must not keep it: a compromised box 2 could rewrite the relay and
+    cut off box 1 (and trap 2: each box re-asserting the relay from its own view). So it is
+    used for this one run and deleted at the end, whether the run worked or not. Only the
+    first box keeps its key; it is the one that re-asserts and frees places.
+
+    A restart or power loss in the middle of the run skips the `finally`. The marker file
+    tells the next start-up that this key belonged to a join (see
+    _startup_forget_relay_key_on_extra_box)."""
+    try:
+        try:
+            with open(_CONN_JOIN_MARKER_PATH, 'w') as _mf:
+                _mf.write('join in progress\n')
+        except Exception:
+            pass
+        _run_connectivity_join_inner(anchor_ip, ssh_user, public_ip, private_addr)
+    finally:
+        _conn_forget_relay_key()
+        try:
+            os.remove(_CONN_JOIN_MARKER_PATH)
+        except OSError:
+            pass
+
+
+def _run_connectivity_join_inner(anchor_ip, ssh_user, public_ip, private_addr):
+    st = _connectivity_provision_status
+    held_slot_key = None      # box key the relay holds a slot for, until this box is fully set up
+    try:
+        _conn_prov_log('Connecting to relay %s as %s…' % (anchor_ip, ssh_user))
+        ok, out = _conn_anchor_ssh(anchor_ip, ssh_user, 'echo relay-reachable', timeout=25)
+        if not ok:
+            st.update({'running': False, 'complete': True, 'error': 'Cannot SSH to the relay: %s' % out[:200]})
+            return
+        # The relay already runs a tunnel: use ITS port. Re-running setup with another port
+        # would redirect the alternate port to the wrong one and strand the box already there.
+        ok, out = _conn_anchor_ssh(anchor_ip, ssh_user, 'sudo wg show wg0 listen-port', timeout=25)
+        m = re.fullmatch(r'\s*(\d{1,5})\s*', out or '') if ok else None
+        if not m or not (1 <= int(m.group(1)) <= 65535):
+            st.update({'running': False, 'complete': True,
+                       'error': 'This relay has no running tunnel yet. Use Set Up Relay for the first box on a new relay.'})
+            return
+        wg_port = int(m.group(1))
+        _conn_prov_log('Updating the relay script (it carries the multi-box support)…')
+        setup_cmd = ("curl -fsSL '%s' -o ~/connectivity-anchor-bootstrap.sh && "
+                     "echo '%s  '$HOME'/connectivity-anchor-bootstrap.sh' | sha256sum -c - && "
+                     "chmod +x ~/connectivity-anchor-bootstrap.sh && "
+                     "sudo WG_PORT=%d bash ~/connectivity-anchor-bootstrap.sh setup"
+                     ) % (_CONN_ANCHOR_BOOTSTRAP_RAW, _CONN_ANCHOR_BOOTSTRAP_SHA256, wg_port)
+        ok, out = _conn_anchor_ssh(anchor_ip, ssh_user, setup_cmd, timeout=240)
+        if not ok:
+            _err = out[:300]
+            if 'sha256sum' in out.lower() or 'FAILED' in out:
+                _err = 'Anchor bootstrap integrity check failed (unexpected script contents) — aborted before running. %s' % _err
+            st.update({'running': False, 'complete': True, 'error': 'Anchor bootstrap failed: %s' % _err})
+            return
+        m = re.search(r'WireGuard public key\s*:\s*([A-Za-z0-9+/]{43}=)', out)
+        if not m:
+            st.update({'running': False, 'complete': True, 'error': 'Could not read the relay WireGuard key from the setup output.'})
+            return
+        anchor_pubkey = m.group(1)
+        kp_ok, priv, pub, kp_err = _conn_gen_box_keypair()
+        if not kp_ok:
+            st.update({'running': False, 'complete': True, 'error': kp_err})
+            return
+        _conn_prov_log('Asking the relay for this box\'s own address (%s)…' % public_ip)
+        # pub is a validated base64 WG key; private_addr is the normalised dotted form.
+        ok, out = _conn_anchor_ssh(
+            anchor_ip, ssh_user,
+            'sudo bash ~/connectivity-anchor-bootstrap.sh add-box %s --public-ip-private-addr %s' % (pub, private_addr),
+            timeout=60)
+        if not ok:
+            st.update({'running': False, 'complete': True,
+                       'error': 'The relay would not add this box: %s' % _conn_relay_error(out)})
+            return
+        held_slot_key = pub
+        mt = re.search(r'^Tunnel IP:\s*(172\.31\.99\.\d{1,3})\s*$', out, re.M)
+        ms = re.search(r'^Slot:\s*(\d{1,2})\s*$', out, re.M)
+        tun = mt.group(1) if mt else ''
+        if not (mt and ms) or _conn_box_wg_ip({'box_wg_ip': tun}) != tun or tun == _CONN_BOX_WG_IP:
+            # An older relay script ignores the new option and gives out .2: that is box 1's
+            # address, and using it would take box 1's place. Stop and free what was added.
+            _conn_relay_remove_box(anchor_ip, ssh_user, pub)
+            st.update({'running': False, 'complete': True,
+                       'error': 'The relay did not give this box its own tunnel address. Nothing was changed on this box.'})
+            return
+        _conn_prov_log('Relay gave this box slot %s (tunnel %s). Configuring the tunnel…' % (ms.group(1), tun))
+        cfg_ok, box_pub, err = _conn_configure_box_tunnel(anchor_ip, anchor_pubkey, wg_port,
+                                                          box_wg_ip=tun, keypair=(priv, pub))
+        if not cfg_ok:
+            _conn_relay_remove_box(anchor_ip, ssh_user, pub)
+            st.update({'running': False, 'complete': True, 'error': err})
+            return
+        settings = load_settings()
+        settings['connectivity_anchor'] = {
+            'anchor_ip': anchor_ip, 'anchor_pubkey': anchor_pubkey,
+            'wg_port': wg_port, 'box_pubkey': box_pub, 'provisioned': True,
+            'bootstrap_sha': _CONN_ANCHOR_BOOTSTRAP_SHA256,
+            # ops #1495: boxes 2..N on a shared relay. No ssh_user: this box keeps no relay login.
+            'slot': int(ms.group(1)), 'box_wg_ip': tun,
+            'public_ip': public_ip, 'relay_private_addr': private_addr,
+        }
+        save_settings(settings)
+        held_slot_key = None
+        _conn_prov_log('Done. Point this box\'s DNS names at %s. The tunnel is dialing — status will show connected shortly.' % public_ip)
+        st.update({'running': False, 'complete': True, 'error': ''})
+    except Exception as ex:
+        if held_slot_key:
+            try:
+                _conn_relay_remove_box(anchor_ip, ssh_user, held_slot_key)
+            except Exception:
+                pass
+        st.update({'running': False, 'complete': True, 'error': str(ex)[:300]})
+
+
+_CONN_BOX_LINE_RE = re.compile(r'^BOX\t(\d{1,2})\t(172\.31\.99\.\d{1,3})\t([0-9.]{7,15})\t([A-Za-z0-9+/]{8})$', re.M)
+
+
+def _conn_relay_admin(cmd):
+    """Run one fixed relay-script command as the first box. Returns (ok, output, error)."""
+    a = load_settings().get('connectivity_anchor') or {}
+    if (a.get('slot') or 1) > 1 or not a.get('anchor_ip'):
+        return False, '', 'Only the first box on a relay manages its places.'
+    if not os.path.exists(_CONN_ANCHOR_KEY_PATH):
+        return False, '', 'The relay login is not on this box. Use Set Up Relay with the .key file again.'
+    su = a.get('ssh_user') or 'ubuntu'
+    if not _CONN_SSH_USER_RE.fullmatch(su):
+        su = 'ubuntu'
+    ok, out = _conn_anchor_ssh(a['anchor_ip'], su, 'sudo bash ~/connectivity-anchor-bootstrap.sh %s' % cmd, timeout=60)
+    if not ok:
+        if 'Usage:' in (out or '') or 'No such file' in (out or ''):
+            return False, '', 'The relay needs updating first (Update Relay).'
+        return False, '', _conn_relay_error(out)
+    return True, out or '', ''
+
+
+@app.route('/api/connectivity/anchor/boxes')
+@login_required
+def connectivity_anchor_boxes_api():
+    ok, out, err = _conn_relay_admin('list-boxes')
+    if not ok:
+        return jsonify({'success': False, 'error': err}), 400
+    boxes = [{'slot': int(m.group(1)), 'tunnel_ip': m.group(2), 'relay_private_ip': m.group(3)}
+             for m in _CONN_BOX_LINE_RE.finditer(out)]
+    return jsonify({'success': True, 'boxes': boxes})
+
+
+@app.route('/api/connectivity/anchor/boxes/remove', methods=['POST'])
+@login_required
+def connectivity_anchor_boxes_remove_api():
+    data = request.get_json(silent=True) or {}
+    try:
+        slot = int(data.get('slot'))
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'error': 'The place must be a whole number.'}), 400
+    if not (2 <= slot <= 16):
+        return jsonify({'success': False, 'error': 'The place must be a whole number from 2 to 16.'}), 400
+    ok, out, err = _conn_relay_admin('remove-slot %d' % slot)
+    if not ok:
+        return jsonify({'success': False, 'error': err}), 400
+    return jsonify({'success': True, 'note': 'Place %d is free. Release that box\'s extra public IP in your cloud console.' % slot})
+
+
+@app.route('/api/connectivity/anchor/join', methods=['POST'])
+@login_required
+def connectivity_anchor_join_api():
+    if _connectivity_provision_status.get('running'):
+        return jsonify({'success': False, 'error': 'A provisioning run is already in progress.'}), 409
+    if (load_settings().get('connectivity_anchor') or {}).get('anchor_ip'):
+        return jsonify({'success': False, 'error': 'This box already has a relay. Disconnect it first.'}), 409
+    data = request.get_json(silent=True) or {}
+    anchor_ip = (data.get('anchor_ip') or '').strip()
+    ssh_user = (data.get('ssh_user') or 'ubuntu').strip()
+    ssh_key = data.get('ssh_private_key') or ''
+    ok, _p = _conn_validate_anchor_inputs(anchor_ip, None, 51820)
+    if not ok:
+        return jsonify({'success': False, 'error': _p}), 400
+    ok, addrs = _conn_validate_join_inputs(data.get('public_ip'), data.get('private_addr'))
+    if not ok:
+        return jsonify({'success': False, 'error': addrs}), 400
+    if not _CONN_SSH_USER_RE.fullmatch(ssh_user):
+        return jsonify({'success': False, 'error': 'SSH username has invalid characters.'}), 400
+    key_ok, key_err = _conn_write_anchor_key(ssh_key)
+    if not key_ok:
+        return jsonify({'success': False, 'error': key_err}), 400
+    _connectivity_provision_status.update({'running': True, 'complete': False, 'error': '', 'log': []})
+    threading.Thread(target=_run_connectivity_join,
+                     args=(anchor_ip, ssh_user, addrs[0], addrs[1]), daemon=True).start()
+    return jsonify({'success': True})
 
 
 # ── v10.1.10 — relay re-assert (console-path delivery for relay-side fixes) ────
@@ -19441,7 +19803,10 @@ def _run_connectivity_verify(settings):
         anchor = settings.get('connectivity_anchor') or {}
         result = {'ports': {}, 'target': '', 'mode': '', 'vantage': '', 'ts': int(time.time())}
         if anchor.get('anchor_ip'):
-            result['target'] = anchor['anchor_ip']
+            # ops #1495: with boxes sharing a relay, clients reach THIS box on its own
+            # public IP (the relay tells boxes apart by it); box 1 and older boxes keep
+            # the relay's main address.
+            result['target'] = anchor.get('public_ip') or anchor['anchor_ip']
             result['mode'] = 'relay'
             result['vantage'] = ("this box → the relay's public address — the exact path clients take "
                                  "(internet → cloud firewall/NSG → relay forward → tunnel → this box)")
@@ -133470,6 +133835,13 @@ def _startup_migrations():
         # (console-path delivery — relay-side fixes can't require the operator to
         # SSH). Threaded: an unreachable relay must not delay startup. No-op once
         # the stamped SHA matches, so this is one SSH on the upgrade boot only.
+        # ops #1495: a box that only shares a relay (slot 2+) holds no relay login. Runs
+        # first, and is two file checks, so it is not threaded. Own try: one error here must
+        # not skip the migration steps after it (test_update_path_hardening_ops1343).
+        try:
+            _startup_forget_relay_key_on_extra_box()
+        except Exception as _rk_err:
+            print(f"Startup migration: relay key forget error (non-fatal): {_rk_err}", flush=True)
         try:
             threading.Thread(target=_startup_reassert_relay, daemon=True,
                              name='relay-reassert').start()
