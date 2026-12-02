@@ -80,6 +80,10 @@ def test_no_container_is_privileged_and_each_one_drops_every_capability_first():
         assert 'SYS_ADMIN' not in s.get('cap_add', []) and 'NET_ADMIN' not in s.get('cap_add', []), name
         # the three images come from one pinned table
         assert '@sha256:' in s['image'], name
+    # box test, Dec 2, 2026: these two start with no capability at all; the manager needs exactly nine
+    assert 'cap_add' not in svcs['wazuh.indexer'] and 'cap_add' not in svcs['wazuh.dashboard']
+    assert sorted(svcs['wazuh.manager']['cap_add']) == sorted(
+        ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'NET_BIND_SERVICE', 'SETGID', 'SETUID', 'SYS_CHROOT'])
 
 
 def test_no_host_path_except_this_modules_own_folder_and_never_the_docker_socket():
@@ -640,3 +644,33 @@ def test_the_guard_removal_undoes_exactly_the_jumps_the_guard_made(tree):
 def test_the_console_side_of_this_op_exists_in_the_dispatch_lists():
     src = (REPO / 'broker' / 'takwerx_broker.py').read_text()
     assert src.count("'wazuh_server'") >= 4      # gate, ops list, audit summary, dispatch
+
+# ── found on a real box: a plain restart does not re-read the mounted files ─────
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_a_new_enrollment_password_recreates_the_manager_never_just_restarts_it(tree, monkeypatch):
+    """Red on a real box before this: `docker restart` left the OLD password in force (the image's
+    init script fails at its second start), and the agent was told the password was wrong."""
+    assert _install()['ok']
+    tree.state['containers'] = ('infratak-wazuh-manager|running|Up 1 hour\n'
+                                'infratak-wazuh-indexer|running|Up 1 hour\n'
+                                'infratak-wazuh-dashboard|running|Up 1 hour\n')
+    monkeypatch.setattr(B, '_wsrv_manager_ready', lambda seconds=150: True)
+    tree.calls.clear()
+    r = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'enroll_open', 'addresses': ['10.0.0.5']})
+    assert r['ok']
+    flat = [' '.join(c) for c in tree.calls]
+    assert any('compose' in c and '--force-recreate' in c and '--no-deps' in c and c.endswith('wazuh.manager') for c in flat)
+    assert not any(c.startswith('docker restart') for c in flat)
+    # and only the manager is touched, never the indexer (a recreate of the indexer is a data migration)
+    assert not any('--force-recreate' in c and ('wazuh.indexer' in c or 'wazuh.dashboard' in c) for c in flat)
+
+
+def test_a_changed_template_recreates_only_the_container_it_belongs_to():
+    text = B._wsrv_compose_text()
+    labels = {n: s['labels']['com.infratak.config'] for n, s in yaml.safe_load(text)['services'].items()}
+    assert len(set(labels.values())) == 3 and all(re.fullmatch(r'[0-9a-f]{16}', v) for v in labels.values())
+    # the label follows the file: a different manager config gives the manager a new label and nobody else
+    import hashlib
+    assert labels['wazuh.manager'] == hashlib.sha256(B._wsrv_ossec_conf().encode()).hexdigest()[:16]
+    assert labels['wazuh.indexer'] == hashlib.sha256(B._wsrv_opensearch_yml().encode()).hexdigest()[:16]

@@ -7645,7 +7645,9 @@ def _check_wazuh_server(req):
 # ---- the one compose template. Nothing in it comes from a request. ------------------------
 # Hardening (Security Q1): no privileged, no host network, no host PID, no docker.sock, no host
 # bind except folders this op makes, no-new-privileges, cap_drop ALL with only the caps a box
-# test proved are needed, memory and CPU limits. Passwords are NOT in the compose file, in
+# test proved are needed (box test, Dec 2, 2026: the indexer and the dashboard need NONE; the
+# manager needs all nine it lists, each removed alone made it fail to start), memory and CPU
+# limits. Passwords are NOT in the compose file, in
 # `environment:` or in `env_file:` (docker inspect shows all three): each container starts through
 # a small wrapper that reads a mode-600 file mounted at /run/infratak/env and then runs the
 # image's own entrypoint (Security Q2.2). Ports: only 1514 and 1515 reach the host (IPv4
@@ -7670,7 +7672,6 @@ services:
     labels: {{com.infratak.config: "{hx}"}}
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
-    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID", "SYS_CHROOT"]
     mem_limit: 3g
     cpus: 2
     environment:
@@ -7740,7 +7741,6 @@ services:
     depends_on: [wazuh.indexer, wazuh.manager]
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
-    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
     mem_limit: 1g
     cpus: 1
     entrypoint: ["/bin/bash", "-c", "set -a; . /run/infratak/env; set +a; exec /entrypoint.sh"]
