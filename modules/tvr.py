@@ -40,10 +40,10 @@ TVR_BRANCH = 'main'
 # downloads its own (v1.19.2 at TVR_SHA); patch_dockerfile() replaces that step with this
 # release, for the host's arch, and checks the tarball against these hashes (from the
 # release's checksums.sha256) before unpacking it.
-TVR_MEDIAMTX_VERSION = 'v1.21.4'  # ops #817: was v1.21.2
+TVR_MEDIAMTX_VERSION = 'v1.22.0'  # ops #1643: was v1.21.4 (ops #817: v1.21.2)
 TVR_MEDIAMTX_SHA256 = {
-    'amd64': 'be0c05d9c8af8338116977e7f1c3fcb409fbf882075e5ab075cf8baad76a59d2',
-    'arm64': '47784081da54c0608ea4dc359f5cfb19880209434769c532b3ed3a67ea99c29d',
+    'amd64': '48a22c9e14fce39f7f4fe8082c4a6a02b3e323e245335e30d14bda0a96ed8174',
+    'arm64': '3de0883559baaaecbe7054eda57821c5ebb4ed2e55eb938645a82d2b91c8f6ae',
 }
 
 # Security update — the Python packages inside the TVR image. Upstream's requirements.txt
