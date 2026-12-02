@@ -609,6 +609,16 @@ def test_the_watch_costs_a_box_without_the_module_nothing_and_starts_once_with_t
     assert B._wsrv_watch_start() is False
 
 
+def test_every_capability_the_manager_keeps_has_its_failure_line_or_its_open_question_in_the_reference():
+    """Security W3: a capability in the list with no recorded reason is a capability nobody can judge."""
+    ref = (REPO / 'PLATFORM_REFERENCE.md').read_text()
+    sec = ref[ref.index('## Wazuh server: manager, indexer, dashboard as containers'):]
+    caps = _compose()['services']['wazuh.manager']['cap_add']
+    assert len(caps) == 9
+    for cap in caps:
+        assert f'`{cap}`' in sec, f'PLATFORM_REFERENCE.md says nothing about the manager capability {cap}'
+
+
 # ── G1: alerts.json is written by a container ───────────────────────────────────
 
 def _alerts_dir(tree):
