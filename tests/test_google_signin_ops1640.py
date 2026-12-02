@@ -44,7 +44,7 @@ _NAMES = {
     '_GsiError', '_gsi_names', '_gsi_version_ok', '_gsi_normalize_domains', '_gsi_gate_expression',
     '_gsi_ak_client', '_gsi_list', '_gsi_get_or_none', '_gsi_first', '_gsi_authentik_version',
     '_gsi_redirect_base', '_gsi_preflight', '_gsi_ptr', '_gsi_set_policy_binding', '_gsi_set_stage_binding',
-    '_gsi_id_stage', '_gsi_connect', '_gsi_disconnect', '_gsi_agency_state',
+    '_gsi_id_stage', '_gsi_patch_id_stage', '_gsi_connect', '_gsi_disconnect', '_gsi_agency_state',
     'GSI_SUFFIX_RE', 'GSI_DOMAIN_RE', 'GSI_CLIENT_ID_RE', 'GSI_SECRET_RE', 'GSI_MFA_STAGE',
     'GSI_LOGIN_STAGE', 'GSI_ID_STAGE', 'GSI_MAX_DOMAINS',
 }
@@ -90,7 +90,8 @@ class FakeAk:
         self.mfa = self._add('stages/authenticator/validate', {'name': 'default-authentication-mfa-validation'})
         self.login = self._add('stages/user_login', {'name': 'default-source-authentication-login'})
         self.idstage = self._add('stages/identification', {
-            'name': 'default-authentication-identification', 'sources': [], 'show_source_labels': False})
+            'name': 'default-authentication-identification', 'sources': [], 'show_source_labels': False,
+            'user_fields': ['email', 'username']})
         for u in (users or []):
             self._add('core/users', u)
 
@@ -165,6 +166,8 @@ class FakeAk:
         if method == 'GET':
             return self._view(kind, obj)
         if method in ('PATCH', 'PUT'):
+            if kind == 'stages/identification' and not body.get('user_fields') and not body.get('sources'):
+                raise self.err(400)      # Authentik validates only what is sent (test6, 2026.8.7)
             if method == 'PUT':
                 keep = {key: obj[key], 'pk': obj['pk']}
                 obj.clear()

@@ -81242,6 +81242,18 @@ def _gsi_id_stage(ak):
     return st
 
 
+def _gsi_patch_id_stage(ak, idst, sources=None, labels=None):
+    """Change the login page's source list or labels. A PATCH must carry `user_fields` and `sources`
+    every time: Authentik checks only what is sent and answers HTTP 400 "When no user fields are
+    selected, at least one source must be selected" for a PATCH of the labels alone or of the last
+    source (test6, Authentik 2026.8.7)."""
+    body = {'user_fields': list(idst.get('user_fields') or []),
+            'sources': list(idst.get('sources') or [] if sources is None else sources)}
+    if labels is not None:
+        body['show_source_labels'] = bool(labels)
+    return ak('PATCH', 'stages/identification/%s/' % idst['pk'], body)
+
+
 def _gsi_connect(ak, base, agency, domains, client_id, client_secret, cfg):
     """Make (or repair) the agency's Google sign-in. Returns (summary, new cfg). The caller already
     checked the inputs and the https address. Objects made by THIS call are removed again when a later
@@ -81304,16 +81316,12 @@ def _gsi_connect(ak, base, agency, domains, client_id, client_secret, cfg):
         src_pk = back.get('pk') or src.get('pk')
         idst = _gsi_id_stage(ak)
         sources = [s for s in (idst.get('sources') or [])]
-        patch = {}
-        if src_pk not in sources:
-            patch['sources'] = sources + [src_pk]
         login_page = dict(cfg.get('login_page') or {})
         if 'prev_show_source_labels' not in login_page:
             login_page['prev_show_source_labels'] = bool(idst.get('show_source_labels'))
-        if not idst.get('show_source_labels'):
-            patch['show_source_labels'] = True     # two agencies means two buttons: show which is which
-        if patch:
-            ak('PATCH', 'stages/identification/%s/' % idst['pk'], patch)
+        if src_pk not in sources or not idst.get('show_source_labels'):
+            # two agencies means two buttons: show which is which
+            _gsi_patch_id_stage(ak, idst, sources + ([src_pk] if src_pk not in sources else []), True)
     except Exception:
         for kind, ident in reversed(made):
             try:
@@ -81352,8 +81360,8 @@ def _gsi_disconnect(ak, agency, cfg):
     except _GsiError:
         pass
     if idst and src and src.get('pk') in (idst.get('sources') or []):
-        ak('PATCH', 'stages/identification/%s/' % idst['pk'],
-           {'sources': [s for s in idst['sources'] if s != src.get('pk')]})
+        _gsi_patch_id_stage(ak, idst, [s for s in idst['sources'] if s != src.get('pk')])
+        idst = dict(idst, sources=[s for s in idst['sources'] if s != src.get('pk')])
     if src:
         ak('DELETE', 'sources/oauth/%s/' % names['source'])
     flow = _gsi_first(ak, 'flows/instances/', 'slug', names['flow'])
@@ -81371,9 +81379,8 @@ def _gsi_disconnect(ak, agency, cfg):
     if not new.get('agencies') and idst:
         prev = (new.get('login_page') or {}).get('prev_show_source_labels')
         if prev is False and idst.get('show_source_labels'):
-            others = [s for s in (idst.get('sources') or []) if not src or s != src.get('pk')]
-            if not others:       # only put the labels back when no other source needs them
-                ak('PATCH', 'stages/identification/%s/' % idst['pk'], {'show_source_labels': False})
+            if not (idst.get('sources') or []):   # only put the labels back when no other source needs them
+                _gsi_patch_id_stage(ak, idst, None, False)
         new.pop('login_page', None)
     return new
 
