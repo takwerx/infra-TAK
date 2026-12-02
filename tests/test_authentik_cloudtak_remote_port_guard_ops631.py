@@ -38,7 +38,7 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
 
-_CONSTS = ('_PORT_GUARD_NAME_RE', 'REMOTE_AUTHENTIK_GUARD_PORTS', 'REMOTE_CLOUDTAK_GUARD_PORTS',
+_CONSTS = ('_PORT_GUARD_NAME_RE', '_DOCKER_NOT_BRIDGE_SH', 'REMOTE_AUTHENTIK_GUARD_PORTS', 'REMOTE_CLOUDTAK_GUARD_PORTS',
            '_REMOTE_MODULE_DEPLOYMENT_KEYS', 'SERVICE_DOMAIN_DEFAULTS', '_DOCKER_SOCKET_PATHS',
            'AUTHENTIK_REDIS_IMAGE')
 _FUNCS = ('_docker_port_guard_files', '_remote_docker_port_guard', '_remote_module_peer_ips',

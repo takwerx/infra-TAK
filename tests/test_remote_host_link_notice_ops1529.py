@@ -41,7 +41,7 @@ APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
 TEMPLATES = REPO / 'templates'
 
-_CONSTS = ('REMOTE_AUTHENTIK_HOST_FW_PORTS',)
+_CONSTS = ('REMOTE_AUTHENTIK_HOST_FW_PORTS', '_DOCKER_NOT_BRIDGE_SH')
 _FUNCS = ('_remote_console_ssh_ip', '_remote_console_allow_ips', '_remote_authentik_host_fw_sh',
           '_remote_authentik_host_fw', '_remote_link_address_kind', '_remote_link_public_host')
 _SH = '/bin/sh'
@@ -181,7 +181,12 @@ def _run_sh_with_stand_ins(tmp_path, sh, tools, state='on'):
     systemctl = bindir / 'systemctl'
     systemctl.write_text(f'#!{_SH}\n[ "{state}" = on ] && exit 0 || exit 3\n')
     systemctl.chmod(systemctl.stat().st_mode | stat.S_IEXEC)
-    os.symlink(shutil.which('grep'), bindir / 'grep')
+    for tool in ('grep', 'sed', 'tr', 'sleep'):     # ops #1638: the look at the box's interfaces
+        os.symlink(shutil.which(tool), bindir / tool)
+    # no docker0 / br-* on this stand-in box (the real /sys/class/net of the machine that runs the
+    # test could have them): the look finds nothing to refuse, so the calls are the old ones
+    (tmp_path / 'net').mkdir()
+    sh = sh.replace('/sys/class/net', str(tmp_path / 'net'))
     r = subprocess.run([_SH, '-c', sh], capture_output=True, text=True, timeout=30,
                        env={'PATH': str(bindir)})   # stand-ins only: a real ufw on this box is not found
     assert r.returncode == 0, r.stderr
@@ -246,12 +251,15 @@ def test_firewall_shell_lets_the_box_own_docker_bridges_in(tmp_path, enable, ips
 def test_bridge_rules_name_an_interface_and_nothing_from_the_box_or_the_console():
     """The rule is tied to the Docker bridge interface, not to an address range: a packet that
     comes in on the box's network card cannot match it. The two lines are constants: nothing
-    read from the box (no `docker` call, no shell variable) and no console address is in them."""
+    read from the box (no shell variable) and no console address is in them."""
     for ips in (['10.0.0.9'], []):
         sh = _ns()['_remote_authentik_host_fw_sh'](ips)
         lines = [ln.strip() for ln in sh.replace('(', ';').split(';') if ' allow in on ' in ln]
-        assert lines == [f'sudo {r} 2>/dev/null' for r in _BRIDGE_RULES], lines
-        assert 'docker network' not in sh and 'docker inspect' not in sh
+        # ops #1638: each allow line has a delete line above it (so the allow comes back below the
+        # `deny in on` rules); the allow lines themselves are still the two constants
+        adds = [ln for ln in lines if ' delete allow ' not in ln]
+        assert adds == [f'sudo {r} 2>/dev/null' for r in _BRIDGE_RULES], lines
+        assert len(lines) == 2 * len(adds)
         assert '9443' not in ''.join(lines), '9443 stays refused for everyone'
         assert all(' to 0.0.0.0/0 port ' in ln for ln in lines), 'IPv4 only: no rule for IPv6'
 
@@ -260,7 +268,7 @@ def test_bridge_rules_are_in_the_ufw_part_only():
     """firewalld is not changed: Docker keeps its bridges in its own `docker` zone there."""
     sh = _ns()['_remote_authentik_host_fw_sh'](['10.0.0.9'])
     ufw_part, fwd_part = sh.split('command -v firewall-cmd', 1)
-    assert ufw_part.count(' allow in on ') == 2
+    assert ufw_part.count(' allow in on ') == 4, 'two deletes and two adds (ops #1638)'
     assert ' in on ' not in fwd_part and 'docker0' not in fwd_part and 'br-+' not in fwd_part
 
 

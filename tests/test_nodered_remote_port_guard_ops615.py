@@ -48,7 +48,7 @@ def _ns(module_run=None, server_ip=None):
     for node in TREE.body:
         if isinstance(node, ast.FunctionDef) and node.name in _NAMES:
             exec(ast.get_source_segment(APP, node), ns)
-        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') == '_PORT_GUARD_NAME_RE':
+        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') in ('_PORT_GUARD_NAME_RE', '_DOCKER_NOT_BRIDGE_SH'):
             exec(ast.get_source_segment(APP, node), ns)
     missing = [n for n in _NAMES if n not in ns]
     assert not missing, f'ops #615 port guard helpers missing from app.py: {missing}'
