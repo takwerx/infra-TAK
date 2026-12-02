@@ -13978,6 +13978,156 @@ def update_apply():
     except Exception as e:
         return _fail_release_lock({'success': False, 'error': str(e)[:200]})
 
+
+# Issue #905: Update Now runs in the background.
+# /api/update/apply does all its work (fetch, pre-check, checkout, restart) before it answers.
+# That took ~20 s on a field box, and the reverse proxy in front of it (Azure Application
+# Gateway, default backend timeout 20 s; nginx 60 s; Cloudflare 100 s) cut the request and sent
+# its own HTML error page. The update installed, but the page said
+# "Unexpected token '<' ... is not valid JSON". A release that changes pinned libraries runs
+# pip inside the same request and can take minutes.
+# /start answers at once and runs the same update_apply body in a thread. The page polls
+# /status. The restart can kill this process before the thread writes its result, so /status
+# in the NEW process works the result out from git HEAD against the HEAD the job started on.
+_UPDATE_JOB_FILE = '/var/lib/takwerx-console/update-now-job.json'
+_UPDATE_JOB_STALE_S = 1200          # same as the Update Now lock TTL
+_update_job_mem = {}
+_update_job_threads = {}
+
+
+def _update_job_read():
+    try:
+        with open(_UPDATE_JOB_FILE) as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            return d
+    except Exception:
+        pass
+    return dict(_update_job_mem)
+
+
+def _update_job_write(job):
+    _update_job_mem.clear()
+    _update_job_mem.update(job)
+    try:
+        os.makedirs(os.path.dirname(_UPDATE_JOB_FILE), exist_ok=True)
+        tmp = _UPDATE_JOB_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(job, f)
+        os.replace(tmp, _UPDATE_JOB_FILE)
+    except Exception as e:
+        print(f"Update Now: could not write the job record (kept in memory): {e}", flush=True)
+
+
+def _update_console_head(console_dir):
+    try:
+        r = subprocess.run(['git', '-c', f'safe.directory={console_dir}', 'rev-parse', 'HEAD'],
+                           cwd=console_dir, capture_output=True, text=True, timeout=10)
+        return (r.stdout or '').strip() if r.returncode == 0 else ''
+    except Exception:
+        return ''
+
+
+def _update_response_payload(resp):
+    """(payload dict, http status) from what a Flask view returned."""
+    code = None
+    if isinstance(resp, tuple):
+        resp, code = resp[0], (resp[1] if len(resp) > 1 else None)
+    payload = None
+    try:
+        payload = resp.get_json(silent=True)
+    except Exception:
+        payload = None
+    if code is None:
+        code = getattr(resp, 'status_code', 200)
+    if not isinstance(payload, dict):
+        payload = {'success': False,
+                   'error': 'Update Now gave no result. Refresh the page to see the version that is running.'}
+    return payload, int(code)
+
+
+def _update_job_status(job, job_id, pid, thread_alive, head, version, now=None):
+    """What /status reports for job_id. Pure: the caller reads the job, HEAD and the thread.
+
+    Returns (status dict, job to save or None)."""
+    now = time.time() if now is None else now
+    if not job_id or not isinstance(job, dict) or job.get('id') != job_id:
+        return {'state': 'unknown'}, None
+    restarted = job.get('pid') != pid
+    out = {'job': job_id, 'restarted': restarted, 'from_version': job.get('from_version')}
+    if job.get('state') == 'done':
+        out.update(state='done', result=job.get('result'))
+        return out, None
+    # Still 'running'. In this process with a live thread, or young enough, it is running.
+    if not restarted and thread_alive and now - float(job.get('started') or 0) < _UPDATE_JOB_STALE_S:
+        out['state'] = 'running'
+        return out, None
+    # The thread is gone without a result: the restart killed it, or it died. HEAD says
+    # whether the new release went in.
+    from_head = job.get('from_head') or ''
+    if head and from_head and head != from_head:
+        result = {'success': True, 'output': f'Updated to v{version}', 'inferred': True}
+    elif restarted:
+        result = {'success': False,
+                  'error': ('The console restarted before the update finished. Nothing was installed. '
+                            'Click Update Now again.')}
+    else:
+        result = {'success': False,
+                  'error': 'Update Now stopped without a result. Nothing was installed. Click Update Now again.'}
+    job = dict(job, state='done', result=result, finished=now, inferred=True)
+    out.update(state='done', result=result)
+    return out, job
+
+
+def _update_job_run(job_id):
+    try:
+        with app.test_request_context('/api/update/apply', method='POST'):
+            payload, code = _update_response_payload(update_apply.__wrapped__())
+    except Exception as e:
+        payload, code = {'success': False, 'error': str(e)[:200]}, 500
+    job = _update_job_read()
+    if job.get('id') != job_id:
+        return
+    job.update(state='done', result=payload, http_status=code, finished=time.time())
+    _update_job_write(job)
+
+
+@app.route('/api/update/apply/start', methods=['POST'])
+@login_required
+def update_apply_start():
+    """Issue #905: start Update Now and answer at once. Poll /api/update/apply/status."""
+    console_dir = os.path.dirname(os.path.abspath(__file__))
+    cur = _update_job_read()
+    _t = _update_job_threads.get(cur.get('id'))
+    if (cur.get('state') == 'running' and cur.get('pid') == os.getpid() and _t is not None
+            and _t.is_alive()):
+        # A second tab joins the update that is running instead of starting another one.
+        return jsonify({'success': True, 'job': cur['id'], 'already_running': True}), 202
+    job_id = secrets.token_hex(8)
+    _update_job_write({'id': job_id, 'state': 'running', 'started': time.time(), 'pid': os.getpid(),
+                       'from_version': VERSION, 'from_head': _update_console_head(console_dir)})
+    t = threading.Thread(target=_update_job_run, args=(job_id,), daemon=True, name='update-now')
+    _update_job_threads.clear()
+    _update_job_threads[job_id] = t
+    t.start()
+    return jsonify({'success': True, 'job': job_id}), 202
+
+
+@app.route('/api/update/apply/status')
+@login_required
+def update_apply_status():
+    job_id = (request.args.get('job') or '').strip()
+    job = _update_job_read()
+    _t = _update_job_threads.get(job_id)
+    head = ''
+    if isinstance(job, dict) and job.get('id') == job_id and job.get('state') != 'done':
+        head = _update_console_head(os.path.dirname(os.path.abspath(__file__)))
+    out, save = _update_job_status(job, job_id, os.getpid(), bool(_t and _t.is_alive()), head, VERSION)
+    if save:
+        _update_job_write(save)
+    out['running_version'] = VERSION
+    return jsonify(out)
+
 # Issue #113: the daily restart's idle gate — what counts as "busy".
 # A module record left `running` longer than this is a thread that died without
 # finishing, not work in flight; past it the record stops holding the restart off.
