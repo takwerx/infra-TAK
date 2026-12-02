@@ -75444,9 +75444,11 @@ def _remote_authentik_host_fw_sh(allow_ips, enable=True):
     # earlier run are removed (the interface may be gone, or may be a Docker bridge now) and the
     # two bridge allow rules are removed so they come back BELOW the denies: a box that has them
     # already (ops #1529) would keep them above a deny added now. `ufw show added` prints each
-    # rule as the command that makes it. Only a rule for exactly these ports is touched.
-    ufw += ['set -f; for _r in $(sudo ufw show added 2>/dev/null | sed -n '
-            f"'s/^ufw deny in on \\([^ ]*\\) to 0\\.0\\.0\\.0\\/0 port {ports_csv} proto tcp$/\\1/p'); "
+    # rule as the command that makes it, with one change: a rule added `to 0.0.0.0/0` is printed
+    # `to any` (seen on Ubuntu 22.04, ufw 0.36.1, ops #1638), and `ufw delete ... to 0.0.0.0/0`
+    # takes that rule out. Only a rule for exactly these ports is touched.
+    ufw += ['set -f; for _r in $(sudo ufw show added 2>/dev/null | sed -nE '
+            f"'s/^ufw deny in on ([^ ]+) to (any|0\\.0\\.0\\.0\\/0) port {ports_csv} proto tcp$/\\1/p'); "
             f'do sudo ufw delete deny in on "$_r" {_on_ports} 2>/dev/null; done']
     ufw += [f'sudo ufw delete allow in on {i} {_on_ports} 2>/dev/null' for i in ('docker0', 'br-+')]
     ufw += [f'sudo ufw allow from {ip} to any port {p} proto tcp 2>/dev/null'

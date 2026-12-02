@@ -53,17 +53,21 @@ NET_A = 'a1b2c3d4e5f6' + '0' * 52           # its bridge is br-a1b2c3d4e5f6
 CONSOLE = '10.0.0.9'
 PEER = '10.0.0.20'
 PORTS = 'port 389,636,9090 proto tcp'
+PRINTED = 'to any ' + PORTS      # how `ufw show added` prints a rule that was added `to 0.0.0.0/0`
 
 # ufw stand-in. State: one rule per line in $UFWSTATE, in the order ufw checks them.
 _FAKE_UFW = r'''#!/bin/sh
 echo "ufw $*" >> "$LOG"
 touch "$UFWSTATE"
+# Real ufw (0.36.1, seen on a box, ops #1638) prints a rule added `to 0.0.0.0/0` as `to any`, and
+# takes the `0.0.0.0/0` form again in `delete`. The state keeps the printed form.
+canon() { printf '%s\n' "ufw $*" | sed 's# to 0\.0\.0\.0/0 # to any #'; }
 case "$1" in
   allow|deny)
-    grep -qxF -- "ufw $*" "$UFWSTATE" || echo "ufw $*" >> "$UFWSTATE"; exit 0;;
+    r=$(canon "$@"); grep -qxF -- "$r" "$UFWSTATE" || echo "$r" >> "$UFWSTATE"; exit 0;;
   delete)
     shift
-    grep -vxF -- "ufw $*" "$UFWSTATE" > "$UFWSTATE.new"; cat "$UFWSTATE.new" > "$UFWSTATE"; exit 0;;
+    r=$(canon "$@"); grep -vxF -- "$r" "$UFWSTATE" > "$UFWSTATE.new"; cat "$UFWSTATE.new" > "$UFWSTATE"; exit 0;;
   show) echo "Added user rules (see 'ufw status' for running firewall):"; cat "$UFWSTATE"; exit 0;;
   status) echo "Status: active"; exit 0;;
 esac
@@ -172,7 +176,7 @@ def _first_match(rules, iface, src, port):
             hit = int(m2.group(1)) == port
         elif (m2 := re.match(r'^from (\S+) to any port (\d+) proto tcp$', rest)):
             hit = src == m2.group(1) and port == int(m2.group(2))
-        elif (m2 := re.match(r'^in on (\S+) to 0\.0\.0\.0/0 port ([\d,]+) proto tcp$', rest)):
+        elif (m2 := re.match(r'^in on (\S+) to any port ([\d,]+) proto tcp$', rest)):
             name = m2.group(1)
             on_if = iface.startswith(name[:-1]) if name.endswith('+') else iface == name
             hit = on_if and str(port) in m2.group(2).split(',')
@@ -187,7 +191,7 @@ STOCK = [(NET_DEFAULT, 'docker0'), (NET_A, '')]
 # What a box has after ops #1529 (PR 843): the rules before the fix, in the order that script wrote them.
 OLD_843_RULES = (['ufw allow 22/tcp']
                  + [f'ufw allow from {CONSOLE} to any port {p} proto tcp' for p in (389, 636, 9090)]
-                 + [f'ufw allow in on docker0 to 0.0.0.0/0 {PORTS}', f'ufw allow in on br-+ to 0.0.0.0/0 {PORTS}']
+                 + [f'ufw allow in on docker0 {PRINTED}', f'ufw allow in on br-+ {PRINTED}']
                  + [f'ufw deny {p}/tcp' for p in (389, 636, 9090, 9443)])
 
 
@@ -239,13 +243,13 @@ def test_the_deny_rule_sits_above_the_bridge_rules_and_below_the_consoles(tmp_pa
     box = Box(tmp_path, ['docker0', 'br-a1b2c3d4e5f6', 'br-lan', 'eth0'], STOCK)
     box.run(ips=[CONSOLE, PEER])
     rules = box.rules()
-    deny = rules.index(f'ufw deny in on br-lan to 0.0.0.0/0 {PORTS}')
+    deny = rules.index(f'ufw deny in on br-lan {PRINTED}')
     for ip in (CONSOLE, PEER):
         for p in (389, 636, 9090):
             assert rules.index(f'ufw allow from {ip} to any port {p} proto tcp') < deny
-    assert deny < rules.index(f'ufw allow in on docker0 to 0.0.0.0/0 {PORTS}')
-    assert deny < rules.index(f'ufw allow in on br-+ to 0.0.0.0/0 {PORTS}')
-    assert rules.index(f'ufw allow in on br-+ to 0.0.0.0/0 {PORTS}') < rules.index('ufw deny 9090/tcp')
+    assert deny < rules.index(f'ufw allow in on docker0 {PRINTED}')
+    assert deny < rules.index(f'ufw allow in on br-+ {PRINTED}')
+    assert rules.index(f'ufw allow in on br-+ {PRINTED}') < rules.index('ufw deny 9090/tcp')
 
 
 @pytest.mark.skipif(not os.path.exists(_SH), reason='needs /bin/sh')
@@ -258,7 +262,7 @@ def test_a_box_that_already_has_the_old_rules_ends_in_the_right_order(tmp_path):
     assert _first_match(rules, 'br-lan', '203.0.113.5', 9090) == 'deny'
     _assert_stock_access(rules)
     assert not [c for c in box.calls() if 'enable' in c], 'Update config leaves ufw on or off as it is'
-    assert rules.count(f'ufw allow in on br-+ to 0.0.0.0/0 {PORTS}') == 1
+    assert rules.count(f'ufw allow in on br-+ {PRINTED}') == 1
 
 
 @pytest.mark.skipif(not os.path.exists(_SH), reason='needs /bin/sh')
@@ -272,7 +276,7 @@ def test_a_second_run_leaves_the_same_rules_in_the_same_order(tmp_path):
 
 @pytest.mark.skipif(not os.path.exists(_SH), reason='needs /bin/sh')
 def test_a_deny_rule_for_an_interface_that_is_gone_is_removed(tmp_path):
-    stale = f'ufw deny in on br-gone to 0.0.0.0/0 {PORTS}'
+    stale = f'ufw deny in on br-gone {PRINTED}'
     box = Box(tmp_path, ['docker0', 'br-a1b2c3d4e5f6', 'eth0'], STOCK, rules=OLD_843_RULES[:5] + [stale])
     box.run()
     assert stale not in box.rules()
@@ -283,7 +287,7 @@ def test_a_deny_rule_for_an_interface_that_is_gone_is_removed(tmp_path):
 def test_a_deny_rule_for_an_interface_that_is_a_docker_bridge_now_is_removed(tmp_path):
     """br-a1b2c3d4e5f6 was refused when Docker did not list it (an older run, a name guess); Docker
     lists it now, so the box's own containers on it must get in again."""
-    stale = f'ufw deny in on br-a1b2c3d4e5f6 to 0.0.0.0/0 {PORTS}'
+    stale = f'ufw deny in on br-a1b2c3d4e5f6 {PRINTED}'
     box = Box(tmp_path, ['docker0', 'br-a1b2c3d4e5f6', 'eth0'], STOCK, rules=OLD_843_RULES[:3] + [stale])
     box.run()
     assert stale not in box.rules()
@@ -337,7 +341,7 @@ def test_a_name_ufw_cannot_take_safely_gets_no_rule_and_the_run_goes_on(tmp_path
     box = Box(tmp_path, ['docker0', 'br-a+', 'br-lan', 'br-x;y', 'eth0'], STOCK)
     r = box.run()
     rules = box.rules()
-    assert f'ufw deny in on br-lan to 0.0.0.0/0 {PORTS}' in rules
+    assert f'ufw deny in on br-lan {PRINTED}' in rules
     assert not [x for x in rules if 'br-a+' in x or ';' in x]
     assert 'INFRATAK_FWDENY br-lan' in r.stdout
     assert r.stdout.strip().splitlines()[-1] == 'INFRATAK_FW ufw on', 'the run ended its normal way'
