@@ -76,6 +76,17 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-01 on both: iptables rules are gone after a reboot, and Docker has published its ports before a unit ordered `After=docker.service` runs. The port guard unit ran 3 to 4 s after Docker became active.
 - ✅ verified 2026-12-01 on the Ubuntu 22.04 host: Docker published the Authentik LDAP ports 389 and 636 on IPv4 and on `[::]`, and 9090, 1880 and 8765 on IPv4 only.
 
+## ufw: rules that go by interface, and Docker with its `iptables` setting off (ops #1638)
+
+**Source (official):** https://manpages.ubuntu.com/manpages/jammy/en/man8/ufw.8.html (rule syntax, `ufw show`, `ufw delete`), https://docs.docker.com/engine/network/packet-filtering-firewalls/ (what Docker does to iptables, and what changes with `"iptables": false`).
+
+- ✅ verified 2026-12-01 on a fresh-install remote host, Ubuntu 22.04, ufw 0.36.1, Docker 29.10.1: ufw checks its rules in the order they were added, and a new rule goes to the END of the list. A rule that is already there is skipped (`Skipping adding existing rule`), so it keeps its old place. To move a rule below another one, delete it and add it again.
+- ✅ verified, same host: `ufw delete deny in on NAME to 0.0.0.0/0 port 389,636,9090 proto tcp` takes the rule out. `ufw show added` prints that rule as `ufw deny in on NAME to any port 389,636,9090 proto tcp` (`to any`, not `to 0.0.0.0/0`), so a reader of `ufw show added` must match `to any`. `ufw status` lists it once, with no `(v6)` twin.
+- ✅ verified, same host: `ufw allow in on br-+ ...` becomes `-A ufw-user-input -i br-+ -p tcp -m multiport --dports ... -j ACCEPT`, and `ufw deny in on br-test ...` becomes the same line with `-j DROP`. The DROP line sits above the ACCEPT lines when the deny was added after the allow rules were deleted and added again.
+- ✅ verified, same host, with `"iptables": false` in `/etc/docker/daemon.json` and `systemctl restart docker`: Docker's published ports (9090, 389, 636) are still bound on `0.0.0.0`. A host on a Linux bridge `br-test` that has an address on the box reached them, and only the ufw rules decided it: open with `allow in on br-+`, refused with `deny in on br-test` above it. The port lock (DOCKER-USER) did not take part. With Docker's normal setting the same packet is NATed to the container and the port lock decides (it refused the stranger, after its unit had run once more so it knew the bridge). Not checked: whether Docker removes the rules it wrote before the restart (the DOCKER-USER chain and its jumps from the earlier run were still there).
+- ✅ verified, same host, with `"iptables": false`: the Authentik containers start and a container calling the box's own address on 9090 reaches it through `-i br-+` (HTTP 200).
+- The port lock lists the bridges when its script runs (boot, `systemctl restart infratak-port-guard-NAME`, Update config). A bridge an operator makes later is not refused by the lock until the script runs again. The ufw rules have the same limit: they are written by Deploy and Update config.
+
 ## TAK Server Docker bundle: database volume layout and the update order (ops #1326)
 
 **Source (official):** the TAK Server docker bundle itself: `docker/Dockerfile.hardened-takserver-db` (5.8: `postgresql18-server`, `VOLUME /var/lib/postgresql/data`, `ENV PGDATA=/var/lib/postgresql/data`) and the older `docker/Dockerfile.takserver-db` (`FROM postgres:15.1`, cluster under `/var/lib/postgresql/<N>/data`).
