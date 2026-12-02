@@ -44,7 +44,7 @@ APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
 _SH = '/bin/sh'
 
-_CONSTS = ('REMOTE_AUTHENTIK_HOST_FW_PORTS', '_DOCKER_NOT_BRIDGE_SH')
+_CONSTS = ('REMOTE_AUTHENTIK_HOST_FW_PORTS', '_DOCKER_NOT_BRIDGE_SH', '_REMOTE_SUDO_SH')
 _FUNCS = ('_remote_console_ssh_ip', '_remote_console_allow_ips', '_remote_authentik_host_fw_sh',
           '_remote_authentik_host_fw')
 
@@ -107,7 +107,8 @@ def _ns(module_run=None):
     ns = {'ipaddress': ipaddress, 're': re, 'AK_ACTION_NEEDED': 'Action needed:',
           '_module_run': module_run or (lambda *a, **k: (True, '')),
           '_fedhub_caddy_source_ip': lambda s: None,
-          '_remote_module_peer_ips': lambda s, own: []}
+          '_remote_module_peer_ips': lambda s, own: [],
+          '_module_fw_ensure_active': lambda cfg, log_fn=None: (True, 'ufw', 'active')}
     for node in TREE.body:
         if isinstance(node, ast.FunctionDef) and node.name in _FUNCS:
             exec(ast.get_source_segment(APP, node), ns)
@@ -149,8 +150,8 @@ class Box:
         self.rule_file.write_text(''.join(f'{r}\n' for r in rules))
         self.log = tmp_path / 'log'
 
-    def run(self, ips=(CONSOLE,), enable=True):
-        sh = _ns()['_remote_authentik_host_fw_sh'](list(ips), enable=enable)
+    def run(self, ips=(CONSOLE,)):
+        sh = _ns()['_remote_authentik_host_fw_sh'](list(ips))
         sh = sh.replace('/sys/class/net', str(self.net))
         env = {'PATH': str(self.tmp / 'bin'), 'LOG': str(self.log), 'STATE': str(self.state),
                'UFWSTATE': str(self.rule_file)}
@@ -257,11 +258,11 @@ def test_a_box_that_already_has_the_old_rules_ends_in_the_right_order(tmp_path):
     """Update config on a box deployed with ops #1529: the bridge rules are already there, above
     where a new deny would go. They are taken out and put back below it."""
     box = Box(tmp_path, ['docker0', 'br-a1b2c3d4e5f6', 'br-lan', 'eth0'], STOCK, rules=OLD_843_RULES)
-    box.run(enable=False)
+    box.run()
     rules = box.rules()
     assert _first_match(rules, 'br-lan', '203.0.113.5', 9090) == 'deny'
     _assert_stock_access(rules)
-    assert not [c for c in box.calls() if 'enable' in c], 'Update config leaves ufw on or off as it is'
+    assert not [c for c in box.calls() if 'enable' in c], 'the shell leaves ufw on or off as it is'
     assert rules.count(f'ufw allow in on br-+ {PRINTED}') == 1
 
 
@@ -351,7 +352,7 @@ def test_a_name_ufw_cannot_take_safely_gets_no_rule_and_the_run_goes_on(tmp_path
 def test_the_look_comes_before_the_first_ufw_change(tmp_path):
     """No gap with the bridge rules out of the list while the shell waits for Docker."""
     box = Box(tmp_path, ['docker0', 'br-a1b2c3d4e5f6', 'br-lan', 'eth0'], STOCK, rules=OLD_843_RULES)
-    box.run(enable=False)
+    box.run()
     calls = box.calls()
     first_ufw = next(i for i, c in enumerate(calls) if c.startswith('sudo ufw') or c.startswith('ufw'))
     assert all(not c.startswith('ufw') for c in calls[:first_ufw])

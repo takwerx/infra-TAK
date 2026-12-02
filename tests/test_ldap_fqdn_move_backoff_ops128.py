@@ -164,6 +164,7 @@ def load(tmp_path, monkeypatch):
                                          SSLError=ssl.SSLError),
             'socket': types.SimpleNamespace(create_connection=box.connect),
             '_sudo_wrap': lambda c: c,
+            '_remote_authentik_cfg': lambda: None,   # ops #1613: Authentik is on this box
             '_dns_resolve_ipv4': box.resolve,
             '_caddy_https_port': lambda s=None: 443,
             '_pub_url': lambda h, s=None: f'https://{h}' if h else '',
