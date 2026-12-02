@@ -108401,16 +108401,38 @@ def _tak_upgrade_apt_install(cwd, pkg_name, upgrade_log, timeout_sec=600):
     # get past it — without the flag apt refuses with "Held packages were changed and -y was
     # used without --allow-change-held-packages" (exit 100) and unpacks nothing (field,
     # 5.8-R92 -> R105, Dec 1). The broker allows the flag (#761). apt clears the hold as it
-    # upgrades, so a hold that was there before is put back below.
-    _pkgs = _tak_deb_package_names(cwd, pkg_name)
-    _held = [p for p in _pkgs if _tak_dpkg_is_held(p)]
+    # upgrades, so a hold that was there before is put back in the finally below.
+    _held = [p for p in _tak_deb_package_names(cwd, pkg_name) if _tak_dpkg_is_held(p)]
     if _held:
         upgrade_log.append('  ' + ', '.join(_held) + ' is on hold (apt-mark hold); this update '
                            'gets past the hold and puts it back afterwards.')
-    cmd = (f'stdbuf -oL -eL apt-get install -y --allow-downgrades '
-           f'--allow-change-held-packages ./{qn} 2>&1')
+    cmd = f'stdbuf -oL -eL apt-get install -y --allow-downgrades --allow-change-held-packages ./{qn} 2>&1'
     try:
-        return _tak_upgrade_apt_install_run(cmd, cwd, _aenv, upgrade_log, timeout_sec)
+        proc = subprocess.Popen(
+            cmd, shell=True, cwd=cwd, env=_aenv,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        if proc.stdout is None:
+            return 1
+
+        def _drain():
+            for line in iter(proc.stdout.readline, ''):
+                if line and 'NEEDRESTART' not in line:
+                    upgrade_log.append('  ' + line.rstrip('\n'))
+
+        t = threading.Thread(target=_drain, daemon=True)
+        t.start()
+        try:
+            proc.wait(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=15)
+            except Exception:
+                pass
+            t.join(timeout=5)
+            raise
+        t.join(timeout=5)
+        return proc.returncode if proc.returncode is not None else 1
     finally:
         for p in _held:
             try:
@@ -108443,35 +108465,6 @@ def _tak_dpkg_is_held(pkg):
         return r.returncode == 0 and (r.stdout or '').startswith('hold ')
     except Exception:
         return False
-
-
-def _tak_upgrade_apt_install_run(cmd, cwd, _aenv, upgrade_log, timeout_sec):
-    """Run the apt command for _tak_upgrade_apt_install, streaming its output to upgrade_log."""
-    proc = subprocess.Popen(
-        cmd, shell=True, cwd=cwd, env=_aenv,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    if proc.stdout is None:
-        return 1
-
-    def _drain():
-        for line in iter(proc.stdout.readline, ''):
-            if line and 'NEEDRESTART' not in line:
-                upgrade_log.append('  ' + line.rstrip('\n'))
-
-    t = threading.Thread(target=_drain, daemon=True)
-    t.start()
-    try:
-        proc.wait(timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        try:
-            proc.wait(timeout=15)
-        except Exception:
-            pass
-        t.join(timeout=5)
-        raise
-    t.join(timeout=5)
-    return proc.returncode if proc.returncode is not None else 1
 
 
 # takserver .postinst chmod/chown targets; fallbacks if postinst is unreadable.

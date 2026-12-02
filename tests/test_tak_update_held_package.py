@@ -92,8 +92,7 @@ def _load(held, deb_pkg='takserver', apt_rc=0):
 
     ns = {'subprocess': _SP, 'os': os, 're': re, 'shlex': shlex, 'threading': threading,
           '_sudo_wrap': lambda c: c, '_pgdg_gis_pin_ensure': lambda log: None}
-    for n in ('_tak_deb_package_names', '_tak_dpkg_is_held',
-              '_tak_upgrade_apt_install_run', '_tak_upgrade_apt_install'):
+    for n in ('_tak_deb_package_names', '_tak_dpkg_is_held', '_tak_upgrade_apt_install'):
         exec(_segment(n), ns)
     return ns, calls
 
