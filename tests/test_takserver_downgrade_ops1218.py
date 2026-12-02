@@ -71,10 +71,15 @@ def test_apt_install_of_an_older_deb_passes_allow_downgrades():
                                                       TimeoutExpired=Exception),
         'shlex': __import__('shlex'), 'threading': __import__('threading'),
         '_pgdg_gis_pin_ensure': lambda log_fn=None: True,
+        # The held-package helpers (field, Dec 1) are tested in test_tak_update_held_package.py.
+        '_tak_deb_package_names': lambda cwd, name: ['takserver'],
+        '_tak_dpkg_is_held': lambda pkg: False,
     }
+    exec(compile(_cut('_tak_upgrade_apt_install_run'), 'app.py:apt_run', 'exec'), n)
     exec(compile(_cut('_tak_upgrade_apt_install'), 'app.py:apt', 'exec'), n)
     assert n['_tak_upgrade_apt_install']('/tmp', 'takserver_5.8-RELEASE104_all.deb', []) == 0
-    assert 'apt-get install -y --allow-downgrades ./takserver_5.8-RELEASE104_all.deb' in seen['cmd']
+    assert 'apt-get install -y --allow-downgrades ' in seen['cmd']
+    assert seen['cmd'].rstrip().endswith('./takserver_5.8-RELEASE104_all.deb 2>&1')
 
 
 def test_two_server_database_install_also_allows_downgrades():

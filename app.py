@@ -108394,7 +108394,59 @@ def _tak_upgrade_apt_install(cwd, pkg_name, upgrade_log, timeout_sec=600):
     # downgraded and -y was used without --allow-downgrades" (exit 100) and the customer has no
     # way back from a bad release. A cross-major.minor downgrade is refused in takserver_update()
     # before this runs; the caller logs the downgrade warning.
-    cmd = f'stdbuf -oL -eL apt-get install -y --allow-downgrades ./{qn} 2>&1'
+    #
+    # --allow-change-held-packages: the same reason as the 5.8 migration (#117). The OS patch
+    # job holds takserver so patching can never sweep in a TAK upgrade, and keeps any hold it
+    # finds already there. This IS the operator-driven upgrade that hold protects, so it must
+    # get past it — without the flag apt refuses with "Held packages were changed and -y was
+    # used without --allow-change-held-packages" (exit 100) and unpacks nothing (field,
+    # 5.8-R92 -> R105, Dec 1). The broker allows the flag (#761). apt clears the hold as it
+    # upgrades, so a hold that was there before is put back below.
+    _pkgs = _tak_deb_package_names(cwd, pkg_name)
+    _held = [p for p in _pkgs if _tak_dpkg_is_held(p)]
+    if _held:
+        upgrade_log.append('  ' + ', '.join(_held) + ' is on hold (apt-mark hold); this update '
+                           'gets past the hold and puts it back afterwards.')
+    cmd = (f'stdbuf -oL -eL apt-get install -y --allow-downgrades '
+           f'--allow-change-held-packages ./{qn} 2>&1')
+    try:
+        return _tak_upgrade_apt_install_run(cmd, cwd, _aenv, upgrade_log, timeout_sec)
+    finally:
+        for p in _held:
+            try:
+                subprocess.run(_sudo_wrap(['dpkg', '--set-selections']), input=f'{p} hold\n',
+                               capture_output=True, text=True, timeout=30)
+            except Exception:
+                upgrade_log.append(f'  ⚠ Could not put the hold on {p} back. Run: apt-mark hold {p}')
+
+
+def _tak_deb_package_names(cwd, pkg_name):
+    """The package a local .deb installs (takserver, takserver-core, …), plus takserver.
+    Read from the .deb's control file; takserver alone if that read fails."""
+    names = ['takserver']
+    try:
+        r = subprocess.run(['dpkg-deb', '-f', os.path.join(cwd, pkg_name), 'Package'],
+                           capture_output=True, text=True, timeout=30)
+        n = (r.stdout or '').strip()
+        if r.returncode == 0 and re.fullmatch(r'[a-z0-9][a-z0-9.+-]+', n) and n not in names:
+            names.append(n)
+    except Exception:
+        pass
+    return names
+
+
+def _tak_dpkg_is_held(pkg):
+    """True when dpkg has the package installed with the selection 'hold'."""
+    try:
+        r = subprocess.run(['dpkg-query', '-W', '-f=${Status}', pkg],
+                           capture_output=True, text=True, timeout=30)
+        return r.returncode == 0 and (r.stdout or '').startswith('hold ')
+    except Exception:
+        return False
+
+
+def _tak_upgrade_apt_install_run(cmd, cwd, _aenv, upgrade_log, timeout_sec):
+    """Run the apt command for _tak_upgrade_apt_install, streaming its output to upgrade_log."""
     proc = subprocess.Popen(
         cmd, shell=True, cwd=cwd, env=_aenv,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
