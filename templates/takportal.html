@@ -164,6 +164,7 @@
 <span class="portal-collapse-toggle" style="transform:rotate(180deg)">&#9662;</span>
 </div>
 <div class="portal-collapse-body open" id="portal-container-logs-body">
+<div id="container-log-meta" style="font-size:11px;color:var(--text-dim);margin:0 0 4px 2px"></div>
 <div class="deploy-log" id="container-log">Loading logs...</div>
 </div>
 </div>
@@ -644,6 +645,7 @@ async function loadContainerLogs(){
         var r=await fetch('/api/takportal/logs?lines=80'+(logService?('&service='+encodeURIComponent(logService)):''));
         var d=await r.json();
         el.textContent='';
+        if(window.showLastLogLine)showLastLogLine('container-log-meta',d.last_line_at);
         if(d.entries&&d.entries.length>0){
             d.entries.forEach(function(e){
                 var l=document.createElement('div');

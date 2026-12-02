@@ -243,3 +243,29 @@
     return handle;
   };
 })();
+
+/* ops #1679 — "Last log line: <your time> (13 h ago)" over a container log pane.
+ * A quiet, healthy container leaves its last errors at the bottom of the pane for ever;
+ * this line says how old the newest line is, so an old error does not read as a live one.
+ *   showLastLogLine('container-log-meta', d.last_line_at)   // d from /api/*logs
+ * `iso` is the UTC time the server found in the newest log line (2026-12-02T02:34:50Z). */
+(function () {
+  'use strict';
+  function _ago(ms) {
+    var s = Math.max(0, Math.round(ms / 1000));
+    if (s < 90) return s + ' s ago';
+    var m = Math.round(s / 60);
+    if (m < 90) return m + ' min ago';
+    var h = Math.round(m / 60);
+    if (h < 48) return h + ' h ago';
+    return Math.round(h / 24) + ' days ago';
+  }
+  window.showLastLogLine = function (metaId, iso) {
+    var el = document.getElementById(metaId);
+    if (!el) return;
+    var t = iso ? Date.parse(iso) : NaN;
+    if (isNaN(t)) { el.textContent = ''; return; }
+    el.textContent = 'Last log line: ' + new Date(t).toLocaleString() + ' (' + _ago(Date.now() - t) +
+      '). Line times are UTC.';
+  };
+})();

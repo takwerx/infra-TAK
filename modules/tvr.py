@@ -24,6 +24,7 @@ import subprocess
 import threading
 
 from . import register_module, job_log, job_state
+from .logtimes import LOG_TIMESTAMPS_FLAG, format_lines
 
 TVR_REPO = "https://github.com/raytheonbbn/tak-video-restreamer.git"
 TVR_INSTALL_DIR = os.path.expanduser("~/tak-video-restreamer")
@@ -773,10 +774,11 @@ def register(ctx):
 
     def logs_view():
         try:
-            r = subprocess.run(ctx['_sudo_wrap'](['docker', 'logs', '--tail', '200', 'tak-video-restreamer']),
+            r = subprocess.run(ctx['_sudo_wrap'](['docker', 'logs', LOG_TIMESTAMPS_FLAG, '--tail', '200', 'tak-video-restreamer']),
                                capture_output=True, text=True, timeout=15)
             raw = (r.stdout + r.stderr).splitlines()
-            return jsonify({'lines': raw[-200:]})
+            shown = format_lines(raw[-200:])      # ops #1679: every line shows its time
+            return jsonify({'lines': shown['entries'], 'last_line_at': shown['last_line_at']})
         except Exception as e:
             return jsonify({'lines': [], 'error': str(e)})
 

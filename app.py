@@ -100,6 +100,7 @@ from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
 from modules import takserver_sso as _sso
+from modules import logtimes as _logtimes   # ops #1679: times on every module log panel
 
 # v10.2.23 (ops #109): a client that reset TCP before its TLS handshake killed the
 # whole gunicorn worker (gthread wraps TLS on its event loop with nothing catching),
@@ -18856,9 +18857,9 @@ def netbird_logs_api():
         return jsonify({'lines': ['NetBird is not deployed.']})
     
     import subprocess as _sp
-    r = _sp.run(_sudo_wrap(['docker', 'compose', 'logs', '--tail=100']), capture_output=True, text=True, cwd=nb_dir)
-    lines = (r.stdout or r.stderr or '').split('\n')
-    return jsonify({'lines': lines})
+    r = _sp.run(_sudo_wrap(['docker', 'compose', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, '--tail=100']), capture_output=True, text=True, cwd=nb_dir)
+    shown = _logtimes.format_text(r.stdout or r.stderr or '')
+    return jsonify({'lines': shown['entries'], 'last_line_at': shown['last_line_at']})
 
 _netbird_uninstall_status = {'running': False, 'complete': False, 'error': False}
 
@@ -23179,10 +23180,10 @@ def remote_assist_logs_api():
     import subprocess as _sp
     ra_dir = REMOTE_ASSIST_INSTALL_DIR
     try:
-        r = _sp.run(_remote_assist_compose_cmd(ra_dir, 'logs', '--tail', '150', 'server'),
+        r = _sp.run(_remote_assist_compose_cmd(ra_dir, 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, '--tail', '150', 'server'),
                     capture_output=True, text=True, timeout=20, cwd=ra_dir)
         raw = (r.stdout + r.stderr).splitlines()
-        return jsonify({'entries': raw[-150:]})
+        return jsonify(_logtimes.format_lines(raw[-150:]))
     except Exception as e:
         return jsonify({'entries': [], 'error': str(e)})
 
@@ -54002,18 +54003,19 @@ def takportal_container_logs():
     r = None
     if os.path.exists(os.path.join(_takportal_dir(), 'docker-compose.yml')):
         try:
-            r = _takportal_compose(['logs', '--no-color', '--tail', str(lines)] + ([service] if service else []),
+            r = _takportal_compose(['logs', '--no-color', _logtimes.LOG_TIMESTAMPS_FLAG, '--tail', str(lines)] + ([service] if service else []),
                                    timeout=15, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         except Exception:
             r = None
     if r is None or r.returncode != 0 or not (r.stdout or '').strip():
-        r = subprocess.run(_sudo_wrap(['docker', 'logs', _takportal_ref(), '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+        r = subprocess.run(_sudo_wrap(['docker', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, _takportal_ref(), '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
     entries = []
     skip_lines = {'npm error', 'npm ERR', 'signal SIGTERM', 'command failed', 'A complete log of this run'}
     for line in (r.stdout.strip().split('\n') if r.stdout.strip() else []):
         if not any(s in line for s in skip_lines):
             entries.append(line)
-    return jsonify({'entries': entries})
+    # ops #1679: every line shows its time; `last_line_at` lets the page say how old the newest line is
+    return jsonify(_logtimes.format_lines(entries))
 
 @app.route('/api/takportal/ssh-status')
 @login_required
@@ -59462,29 +59464,29 @@ def cloudtak_container_logs():
         if not (rcfg.get('host') or '').strip():
             return jsonify({'entries': ['Remote host not configured']})
         if container:
-            cmd = f"docker logs {container} --tail {lines} 2>&1"
+            cmd = f"docker logs {_logtimes.LOG_TIMESTAMPS_FLAG} {container} --tail {lines} 2>&1"
         else:
-            cmd = "cd ~/CloudTAK && docker compose logs --tail " + str(lines) + " 2>&1"
+            cmd = "cd ~/CloudTAK && docker compose logs " + _logtimes.LOG_TIMESTAMPS_FLAG + " --tail " + str(lines) + " 2>&1"
         ok, out = _ssh_probe(rcfg, cmd, timeout=20)
         entries = [l for l in ((out or '').strip().split('\n') if (out or '').strip() else []) if l.strip()]
         if not ok and not entries:
             entries = ['Could not fetch remote logs']
-        return jsonify({'entries': entries})
+        return jsonify(_logtimes.format_lines(entries))
     cloudtak_dir = os.path.expanduser('~/CloudTAK')
     compose_yml = os.path.join(cloudtak_dir, 'docker-compose.yml')
     if not os.path.exists(compose_yml):
         compose_yml = os.path.join(cloudtak_dir, 'compose.yaml')
     if container:
-        r = subprocess.run(_sudo_wrap(['docker', 'logs', container, '--tail', str(lines)]),
+        r = subprocess.run(_sudo_wrap(['docker', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, container, '--tail', str(lines)]),
             capture_output=True, text=True, timeout=15)
     else:
         if os.path.exists(compose_yml):
             # No `-f`: COMPOSE_FILE in .env adds the operator's services' logs (GH #261).
-            r = subprocess.run(_sudo_wrap(['docker', 'compose', 'logs', '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15, cwd=cloudtak_dir)
+            r = subprocess.run(_sudo_wrap(['docker', 'compose', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15, cwd=cloudtak_dir)
         else:
-            r = subprocess.run(_sudo_wrap(['docker', 'logs', 'cloudtak-api-1', '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
+            r = subprocess.run(_sudo_wrap(['docker', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, 'cloudtak-api-1', '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
     entries = [l for l in (r.stdout.strip().split('\n') if r.stdout.strip() else []) if l.strip()]
-    return jsonify({'entries': entries})
+    return jsonify(_logtimes.format_lines(entries))
 
 # Remote CloudTAK removal (ops #740). The Garage store container writes ~/CloudTAK/.docker-garage
 # as ROOT, so on a host whose SSH user is not root (ubuntu, ec2-user) a plain `rm -rf ~/CloudTAK`
@@ -72357,9 +72359,9 @@ def nodered_logs():
     compose = os.path.join(nr_dir, 'docker-compose.yml')
     if not os.path.exists(compose):
         return jsonify({'entries': []})
-    r = subprocess.run(_sudo_wrap(['docker', 'compose', '-f', compose, 'logs', f'--tail={lines}']), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15, cwd=nr_dir)
+    r = subprocess.run(_sudo_wrap(['docker', 'compose', '-f', compose, 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, f'--tail={lines}']), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15, cwd=nr_dir)
     entries = [l for l in (r.stdout.strip().split('\n') if r.stdout else []) if l.strip()]
-    return jsonify({'entries': entries})
+    return jsonify(_logtimes.format_lines(entries))
 
 
 @app.route('/api/nodered/remote-metrics')
@@ -77907,6 +77909,7 @@ function loadContainerLogs() {
   var url = activeContainer ? "/api/cloudtak/logs?lines=80&container=" + encodeURIComponent(activeContainer) : "/api/cloudtak/logs?lines=80";
   fetch(url).then(function(r) { return r.json(); }).then(function(d) {
     el.textContent = (d.entries && d.entries.length) ? d.entries.join("\\n") : "(no log output)";
+    if (window.showLastLogLine) showLastLogLine("container-logs-meta", d.last_line_at);
     el.scrollTop = el.scrollHeight;
   }).catch(function() { if (el) el.textContent = "Failed to load logs"; });
 }
@@ -79173,17 +79176,23 @@ def authentik_container_logs():
     deploy_cfg = _get_module_deployment_config(settings, 'authentik_deployment')
     if deploy_cfg.get('target_mode') == 'remote' and (deploy_cfg.get('remote', {}).get('host') or '').strip():
         if container:
-            ok, out = _ssh_probe(deploy_cfg['remote'], f'docker logs {container} --tail {lines} 2>&1', timeout=15)
+            ok, out = _ssh_probe(deploy_cfg['remote'], f'docker logs {_logtimes.LOG_TIMESTAMPS_FLAG} {container} --tail {lines} 2>&1', timeout=15)
         else:
-            ok, out = _ssh_probe(deploy_cfg['remote'], f'cd ~/authentik && docker compose logs --tail {lines} 2>&1', timeout=15)
+            ok, out = _ssh_probe(deploy_cfg['remote'], f'cd ~/authentik && docker compose logs {_logtimes.LOG_TIMESTAMPS_FLAG} --tail {lines} 2>&1', timeout=15)
         entries = [l for l in (out.strip().split('\n') if out and out.strip() else []) if l.strip()] if ok else []
-        return jsonify({'entries': entries})
+        return jsonify(_logtimes.format_lines(entries))
     if container:
-        r = subprocess.run(_sudo_wrap(['docker', 'logs', container, '--tail', str(lines)]), capture_output=True, text=True, timeout=10)
+        r = subprocess.run(_sudo_wrap(['docker', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, container, '--tail', str(lines)]), capture_output=True, text=True, timeout=10)
     else:
-        r = subprocess.run('cd ~/authentik && docker compose logs --tail ' + str(lines) + ' 2>&1', shell=True, capture_output=True, text=True, timeout=10)
+        # ops #1679: an argv list in ~/authentik (was `cd ~/authentik && docker compose logs ... 2>&1` through a shell)
+        try:
+            r = subprocess.run(_sudo_wrap(['docker', 'compose', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, '--tail', str(lines)]),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10,
+                               cwd=os.path.expanduser('~/authentik'))
+        except OSError:      # no ~/authentik folder: nothing to show, as before
+            return jsonify(_logtimes.format_lines([]))
     entries = r.stdout.strip().split('\n') if r.stdout.strip() else []
-    return jsonify({'entries': entries})
+    return jsonify(_logtimes.format_lines(entries))
 
 @app.route('/api/authentik/password')
 @login_required
