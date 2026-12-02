@@ -98121,6 +98121,11 @@ def authentik_admin_email_api():
     email = (data.get('email') or '').strip()
     if username not in _AUTHENTIK_RECOVERABLE_USERS:
         return jsonify({'success': False, 'message': 'Only akadmin or webadmin.'}), 400
+    # ops #1473: the "Set recovery emails" card on the TAK Server page types the address
+    # twice and sends the second copy. When it is sent, the two must match; callers that
+    # do not send it (the Authentik page) behave as before.
+    if 'email_confirm' in data and str(data.get('email_confirm') or '').strip() != email:
+        return jsonify({'success': False, 'message': 'The two email entries do not match.'}), 400
     if len(email) > 254 or not _AK_ADMIN_EMAIL_RE.fullmatch(email):
         return jsonify({'success': False, 'message': 'That is not a valid email address.'}), 400
     if _ak_admin_email_is_placeholder(username, email):
@@ -98133,6 +98138,15 @@ def authentik_admin_email_api():
         u = next((x for x in res if x.get('username') == username), None)
         if not u:
             return jsonify({'success': False, 'message': f'{username} does not exist in Authentik.'}), 404
+        if 'email_confirm' in data:
+            # The set-up card only fills in a made-up address. A stale tab, or a second operator,
+            # must not replace one that is already real (or that the operator said receives
+            # mail); the Authentik page is the place to change those.
+            _cur = (u.get('email') or '').strip()
+            if (not _ak_admin_email_is_placeholder(username, _cur, _settings)
+                    or (username == 'webadmin' and _cur and (_settings.get('webadmin_email_ack') or '') == _cur)):
+                return jsonify({'success': False,
+                                'message': f'{username} already has a recovery email. Change it on the Authentik page.'}), 409
         _ak_api_call(f"{ak_url}/api/v3/core/users/{u['pk']}/", headers=ak_headers,
                      data=json.dumps({'email': email}).encode(), method='PATCH')
     except Exception as e:
@@ -98315,6 +98329,12 @@ def _get_authentik_admin_accounts_status():
                     entry['email'] = user_obj.get('email') or ''
                     entry['email_placeholder'] = _ak_admin_email_is_placeholder(
                         username, entry['email'], settings)
+                    # ops #1473: webadmin whose operator said "this address does receive mail"
+                    # (webadmin_email_ack == the current address): the TAK Server page card
+                    # must not ask for it again. The ack is tied to the address, so a later
+                    # change re-arms it.
+                    entry['email_ack'] = bool(username == 'webadmin' and entry['email']
+                                              and (settings.get('webadmin_email_ack') or '') == entry['email'])
             except _err.HTTPError as e:
                 entry['error'] = f'Authentik API {e.code}'
                 if e.code in (401, 403):
