@@ -154,6 +154,12 @@ def test_firewall_shell_refuses_what_is_not_an_ipv4_address(bad):
         _ns()['_remote_authentik_host_fw_sh']([bad])
 
 
+# The box's own Docker bridges, by the interface match of the port guard (-i docker0, -i br-+).
+# `to 0.0.0.0/0` makes ufw write the IPv4 rule only: over IPv6 the ports stay refused.
+_BRIDGE_RULES = ['ufw allow in on docker0 to 0.0.0.0/0 port 389,636,9090 proto tcp',
+                 'ufw allow in on br-+ to 0.0.0.0/0 port 389,636,9090 proto tcp']
+
+
 def _run_sh_with_stand_ins(tmp_path, sh, tools, state='on'):
     """Run the shell with stand-in `sudo` and firewall tools. Returns (calls, stdout): the
     rule commands `sudo` was asked to run, and what the shell printed. `sudo ufw status` and
@@ -196,8 +202,9 @@ def test_firewall_shell_runs_on_a_ufw_box(tmp_path):
     assert 'ufw allow from 10.0.0.9 to any port 9090 proto tcp' in calls
     assert calls[-1] == 'ufw reload'
     assert not [c for c in calls if c.startswith('firewall-cmd')], 'no firewalld on this box'
-    assert not [c for c in calls if c.startswith('ufw allow') and ' from ' not in c], \
-        'every allow rule names a source'
+    assert not [c for c in calls if c.startswith('ufw allow') and ' from ' not in c
+                and c not in _BRIDGE_RULES], \
+        'every allow rule names a source, or one of the box own Docker bridges'
 
 
 @pytest.mark.skipif(not os.path.exists(_SH), reason='needs /bin/sh')
@@ -224,6 +231,47 @@ def test_shell_leaves_ufw_on_or_off_as_it_is():
     assert 'ufw --force enable' not in sh and 'ufw allow 22/tcp' not in sh
     assert 'ufw allow from 10.0.0.9 to any port 389 proto tcp' in sh
     assert 'ufw delete allow 9090/tcp' in sh and 'ufw deny 9090/tcp' in sh
+
+
+@pytest.mark.skipif(not os.path.exists(_SH), reason='needs /bin/sh')
+@pytest.mark.parametrize('ips', [['10.0.0.9'], ['10.0.0.9', '198.51.100.7'], []])
+def test_firewall_shell_lets_the_box_own_docker_bridges_in(tmp_path, ips):
+    """Box result 8 (two-VM cell, Tue Dec 1, 2026): with the old rule that named no source, a
+    container on the second server reached Authentik on that box's own address through ufw.
+    Update config removed that rule and added the denies, and the container got no answer.
+    The port guard lets the box's own Docker bridges in; ufw must do the same, above the deny,
+    also when no console address is known (the guard does it then too)."""
+    calls = _run_with_stand_ins(tmp_path, _ns()['_remote_authentik_host_fw_sh'](ips), ['ufw'])
+    for rule in _BRIDGE_RULES:
+        assert calls.count(rule) == 1, (rule, calls)
+        for p in (389, 636, 9090):
+            assert calls.index(f'ufw delete deny {p}/tcp') < calls.index(rule) < calls.index(f'ufw deny {p}/tcp'), p
+    # the console's own rules are the same lines as before, and above the bridge rules
+    for ip in ips:
+        for p in (389, 636, 9090):
+            assert calls.index(f'ufw allow from {ip} to any port {p} proto tcp') < calls.index(_BRIDGE_RULES[0])
+    assert [c for c in calls if c.startswith('ufw deny ')] == [f'ufw deny {p}/tcp' for p in (389, 636, 9090, 9443)]
+
+
+def test_bridge_rules_name_an_interface_and_nothing_from_the_box_or_the_console():
+    """The rule is tied to the Docker bridge interface, not to an address range: a packet that
+    comes in on the box's network card cannot match it. The two lines are constants: nothing
+    read from the box (no `docker` call, no shell variable) and no console address is in them."""
+    for ips in (['10.0.0.9'], []):
+        sh = _ns()['_remote_authentik_host_fw_sh'](ips)
+        lines = [ln.strip() for ln in sh.replace('(', ';').split(';') if ' allow in on ' in ln]
+        assert lines == [f'sudo {r} 2>/dev/null' for r in _BRIDGE_RULES], lines
+        assert 'docker network' not in sh and 'docker inspect' not in sh
+        assert '9443' not in ''.join(lines), '9443 stays refused for everyone'
+        assert all(' to 0.0.0.0/0 port ' in ln for ln in lines), 'IPv4 only: no rule for IPv6'
+
+
+def test_bridge_rules_are_in_the_ufw_part_only():
+    """firewalld is not changed: Docker keeps its bridges in its own `docker` zone there."""
+    sh = _ns()['_remote_authentik_host_fw_sh'](['10.0.0.9'])
+    ufw_part, fwd_part = sh.split('command -v firewall-cmd', 1)
+    assert ufw_part.count(' allow in on ') == 2
+    assert ' in on ' not in fwd_part and 'docker0' not in fwd_part and 'br-+' not in fwd_part
 
 
 def _remote_box(sent, ssh_src='10.0.0.9', fw_ok=True, fw_out='Rule added\nINFRATAK_FW ufw on'):
