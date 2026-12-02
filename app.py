@@ -10491,6 +10491,252 @@ def _hardening_control_w1():
                     'TAK Server, CloudTAK and TAK clients use their own native auth (not behind Authentik).',
             'apply': apply_, 'verify': verify, 'revert': revert}
 
+# ============================================================================
+# W8 — host kernel settings, unused file systems and protocols (ops #1103, wave 1)
+# Hardened posture only. Lynis KRNL-6000, NETW-3200, OpenSCAP CIS sysctl and kernel_module
+# rules. Two small files:
+#   /etc/sysctl.d/99-infra-tak-hardened.conf   network and memory settings from the CIS profile
+#   /etc/modprobe.d/99-infra-tak-hardened.conf `install NAME /bin/true` for 9 modules nothing
+#                                              of ours uses (the broker accepts no other line)
+# `sysctl -w` goes through the broker, which allows net., vm., fs. and dev. only: a kernel.
+# value is written to the file and takes effect at the next boot (Ubuntu already runs both
+# at the target). Deliberately NOT here: ip_forward and both rp_filter keys (Docker, NetBird
+# and TURN need them), kernel.core_pattern (the broker refuses it).
+# The three IPv6 keys are written only when this box does not live on router advertisements.
+# Deliberately NOT here: apport off. With apport on, a crash writes a report under /var/crash;
+# with it off the kernel falls back to core_pattern `core` and a crashed container program
+# writes a core file into its folder (box test, Ubuntu 22.04, Dec 1 2026). The broker refuses
+# kernel.core_pattern, so the console cannot close that. The row stays accepted.
+# ============================================================================
+HOST_HARDEN_SYSCTL_PATH = '/etc/sysctl.d/99-infra-tak-hardened.conf'
+HOST_HARDEN_MODPROBE_PATH = '/etc/modprobe.d/99-infra-tak-hardened.conf'
+HOST_HARDEN_MODULES = ('cramfs', 'freevxfs', 'hfs', 'hfsplus', 'jffs2',   # file systems
+                       'dccp', 'sctp', 'rds', 'tipc')                    # protocols
+HOST_HARDEN_SYSCTL = (
+    ('net.ipv4.conf.all.accept_source_route', '0'),
+    ('net.ipv6.conf.all.accept_source_route', '0'),
+    ('net.ipv6.conf.default.accept_source_route', '0'),
+    ('net.ipv4.conf.all.secure_redirects', '0'),
+    ('net.ipv4.conf.default.secure_redirects', '0'),
+    ('net.ipv4.conf.all.send_redirects', '0'),
+    ('net.ipv4.conf.default.send_redirects', '0'),
+    ('net.ipv4.conf.all.log_martians', '1'),
+    ('net.ipv4.conf.default.log_martians', '1'),
+    ('net.ipv4.tcp_syncookies', '1'),
+    ('kernel.randomize_va_space', '2'),
+    ('kernel.dmesg_restrict', '1'),
+)
+HOST_HARDEN_SYSCTL_RA = (('net.ipv6.conf.all.accept_ra', '0'),
+                         ('net.ipv6.conf.default.accept_ra', '0'))
+HOST_HARDEN_SYSCTL_FWD = ('net.ipv6.conf.all.forwarding', '0')
+
+
+def _hh_read(key):
+    """Live kernel value of a sysctl key, or None when this kernel has no such key."""
+    try:
+        with open('/proc/sys/' + key.replace('.', '/')) as f:
+            return f.read().strip()
+    except Exception:
+        return None
+
+
+def _hh_ipv6_on_ra():
+    """True when this box gets IPv6 from router advertisements: a route or a global address that
+    came from one (cloud boxes do). `accept_ra = 0` would let those expire. A box with static
+    IPv6, or none, is False."""
+    try:
+        with open('/proc/net/ipv6_route') as f:
+            for ln in f:
+                p = ln.split()
+                if len(p) >= 10 and p[9] != 'lo' and int(p[8], 16) & 0x00040000:   # RTF_ADDRCONF
+                    return True
+        with open('/proc/net/if_inet6') as f:
+            for ln in f:
+                p = ln.split()
+                if len(p) >= 6 and p[5] != 'lo' and p[3] == '00' and not int(p[4], 16) & 0x80:
+                    return True    # global scope, not permanent: SLAAC or DHCPv6
+    except Exception:
+        return True    # cannot tell: treat the box as living on RA
+    return False
+
+
+def _hh_docker_ipv6():
+    """True when Docker's IPv6 is on in daemon.json, or the file cannot be read as JSON."""
+    try:
+        txt = _read_priv('/etc/docker/daemon.json')
+    except Exception:
+        return False
+    try:
+        return bool((json.loads(txt or '{}') or {}).get('ipv6'))
+    except Exception:
+        return True
+
+
+def _hh_sysctl_items():
+    """(key, value) pairs this box gets, and a list of what was left out and why."""
+    items, notes = [], []
+    for k, v in HOST_HARDEN_SYSCTL:
+        if _hh_read(k) is None:
+            notes.append('%s: not on this kernel' % k)
+        else:
+            items.append((k, v))
+    if _hh_read(HOST_HARDEN_SYSCTL_RA[0][0]) is not None:
+        if _hh_ipv6_on_ra():
+            notes.append('IPv6 router-advertisement keys left out: this box gets IPv6 from router advertisements')
+        elif _hh_docker_ipv6():
+            notes.append('IPv6 keys left out: Docker IPv6 is on')
+        else:
+            items.extend(HOST_HARDEN_SYSCTL_RA)
+            if _hh_read(HOST_HARDEN_SYSCTL_FWD[0]) == HOST_HARDEN_SYSCTL_FWD[1]:
+                items.append(HOST_HARDEN_SYSCTL_FWD)
+            else:
+                notes.append('net.ipv6.conf.all.forwarding left as it is: it is on now')
+    return items, notes
+
+
+def _hh_sysctl_text(items):
+    return ('# Written by infra-TAK (ops #1103, Hardened posture). Kernel settings from the CIS profile.\n'
+            '# Turn Hardened off in the console to remove this file.\n'
+            + ''.join('%s = %s\n' % kv for kv in items))
+
+
+def _hh_modprobe_text():
+    return ('# Written by infra-TAK (ops #1103, Hardened posture). File systems and protocols\n'
+            '# nothing here uses stay unloadable. Turn Hardened off in the console to remove this file.\n'
+            + ''.join('install %s /bin/true\n' % m for m in HOST_HARDEN_MODULES))
+
+
+def _hh_rm(path):
+    try:
+        if os.path.exists(path):
+            subprocess.run(_sudo_wrap(['rm', '-f', path]), capture_output=True, text=True, timeout=15)
+    except Exception:
+        pass
+
+
+def _hh_apply(h, log):
+    """Write the two files, set the live net. values, record what was there before.
+    Idempotent; on any error it removes what it wrote and returns False."""
+    if not _sys.platform.startswith('linux'):
+        log('W8: not Linux, nothing to do')
+        return True
+    prev = (h.get('applied') or {}).get('W8_host') or {}
+    items, notes = _hh_sysctl_items()
+    before = dict(prev.get('before') or {})
+    for k, _v in items:
+        if k not in before:                 # keep the first answer: a second apply must not
+            before[k] = _hh_read(k)         # record our own value as the original
+    state = {'sysctl_keys': [k for k, _ in items], 'before': before, 'notes': notes,
+             'modules': list(HOST_HARDEN_MODULES)}
+    try:
+        if os.path.isdir('/etc/sysctl.d'):
+            _write_priv(HOST_HARDEN_SYSCTL_PATH, _hh_sysctl_text(items), perm=0o644)
+        else:
+            notes.append('/etc/sysctl.d is missing: sysctl file not written')
+        live = ['%s=%s' % (k, v) for k, v in items if k.startswith('net.') and _hh_read(k) != v]
+        if live:
+            r = subprocess.run(_sudo_wrap(['sysctl', '-w'] + live), capture_output=True,
+                               text=True, timeout=30)
+            if r.returncode != 0:
+                raise RuntimeError('sysctl -w failed: %s' % ((r.stderr or r.stdout or '')[:160]))
+        if os.path.isdir('/etc/modprobe.d'):
+            _write_priv(HOST_HARDEN_MODPROBE_PATH, _hh_modprobe_text(), perm=0o644)
+        else:
+            notes.append('/etc/modprobe.d is missing: module file not written')
+        h.setdefault('applied', {})['W8_host'] = state
+        log('W8: %d kernel settings, %d unused modules blocked%s' % (
+            len(items), len(HOST_HARDEN_MODULES),
+            ('; left out: ' + '; '.join(notes)) if notes else ''))
+        return True
+    except Exception as e:
+        log('W8: failed (%s); putting back what it wrote' % str(e)[:200])
+        h.setdefault('applied', {})['W8_host'] = state
+        _hh_revert(h, log)
+        return False
+
+
+def _hh_revert(h, log):
+    """Take both files away and put the live net. values back as they were. Safe on a box
+    that never had W8."""
+    st = (h.get('applied') or {}).pop('W8_host', None) or {}
+    before = st.get('before') or {}
+    back = ['%s=%s' % (k, before[k]) for k in (st.get('sysctl_keys') or [])
+            if k.startswith('net.') and before.get(k) not in (None, '') and _hh_read(k) != before[k]]
+    _hh_rm(HOST_HARDEN_SYSCTL_PATH)
+    _hh_rm(HOST_HARDEN_MODPROBE_PATH)
+    if back:
+        try:
+            subprocess.run(_sudo_wrap(['sysctl', '-w'] + back), capture_output=True, text=True, timeout=30)
+        except Exception:
+            log('W8: could not put some live values back; they return at the next boot')
+    log('W8: reverted: files removed, live values as they were')
+    return True
+
+
+def _hh_verify(h):
+    st = (h.get('applied') or {}).get('W8_host')
+    if not st:
+        return (False, 'host kernel hardening not applied')
+    want = dict(HOST_HARDEN_SYSCTL + HOST_HARDEN_SYSCTL_RA + (HOST_HARDEN_SYSCTL_FWD,))
+    keys = st.get('sysctl_keys') or []
+    problems = []
+    try:
+        txt = _read_priv(HOST_HARDEN_SYSCTL_PATH)
+    except Exception:
+        txt = None
+    if keys and txt is None:
+        problems.append('sysctl file missing')
+    for k in keys:
+        if txt is not None and ('%s = %s' % (k, want[k])) not in txt:
+            problems.append('%s not in the sysctl file' % k)
+        if k.startswith('net.') and _hh_read(k) != want[k]:
+            problems.append('%s is %s now' % (k, _hh_read(k)))
+    if st.get('modules'):
+        try:
+            if _read_priv(HOST_HARDEN_MODPROBE_PATH) != _hh_modprobe_text():
+                problems.append('module file differs')
+        except Exception:
+            problems.append('module file missing')
+    if problems:
+        return (False, '; '.join(problems)[:300])
+    return (True, '%d kernel settings, %d unused modules blocked%s' % (
+        len(keys), len(st.get('modules') or []),
+        ('; left out: ' + '; '.join(st.get('notes') or [])) if st.get('notes') else ''))
+
+
+def _hardening_control_w8():
+    """W8 — host kernel settings, unused file systems and protocols off."""
+    return {'key': 'W8_host', 'title': 'Host kernel hardening',
+            'desc': 'Network and memory settings from the CIS profile, rarely used file systems '
+                    '(cramfs, hfs, jffs2 and others) and protocols (dccp, sctp, rds, tipc) blocked. '
+                    'Docker, TAK Server and VPN settings are not touched. Turning Hardened off '
+                    'puts everything back.',
+            'apply': _hh_apply, 'verify': _hh_verify, 'revert': _hh_revert}
+
+
+def _ensure_host_hardening(plog=None):
+    """Update Now: a box that is already Hardened gets W8 at console start. Standard: nothing.
+    Idempotent (a box that verifies is left alone). Best effort: never raises."""
+    log = plog or (lambda m: print(m, flush=True))
+    try:
+        if not is_hardened():
+            return False
+        h = load_hardening()
+        verdict = _hh_verify(h)
+        if verdict[0]:
+            return False
+        lines = ['was: %s' % verdict[1]]
+        done = _hh_apply(h, lines.append)
+        if done:
+            save_hardening(h)
+        log('Startup migration: host kernel hardening %s (ops #1103): %s' % (
+            'applied' if done else 'NOT applied', '; '.join(lines)[:300]))
+        return bool(done)
+    except Exception as e:
+        log('Startup migration: host kernel hardening skipped (non-fatal): %s' % str(e)[:160])
+        return False
+
+
 def _hardening_registry():
     """Ordered control list. Apply runs in order; revert runs in reverse.
     W1 (the risky auth flip) is always LAST so a working revert exists before it."""
@@ -10500,6 +10746,7 @@ def _hardening_registry():
         _hardening_control_w3(),
         _hardening_control_w7(),
         _hardening_control_w4(),
+        _hardening_control_w8(),
         _hardening_control_w1(),
     ]
 
@@ -23109,6 +23356,22 @@ def _alert_email_rejects(value):
     """Non-empty tokens in `value` that are NOT valid addresses — for error messages."""
     return [t for t in re.split(r'[,;\s]+', (value or '').strip())
             if t and not _safe_alert_email(t)]
+
+
+def _emailrelay_ensure_hardening(settings=None):
+    """ops #1103 (Lynis MAIL-8818, MAIL-8820): a relay deployed before this fix gets the quiet
+    banner and VRFY off. Idempotent; no-op without a relay. Best effort: never fails the caller."""
+    try:
+        settings = settings if settings is not None else load_settings()
+        if not settings.get('email_relay'):
+            return None
+        if subprocess.run(['which', 'postfix'], capture_output=True, timeout=10).returncode != 0:
+            return None
+        return mod_registry.emailrelay.ensure_hardening(
+            _MODULE_CTX, lambda m: print(f"[emailrelay] {m}", flush=True))
+    except Exception as e:
+        print(f"[emailrelay] banner and VRFY skipped: {e}", flush=True)
+        return None
 
 
 def _emailrelay_sync_root_alias(settings=None):
@@ -133956,6 +134219,12 @@ def _startup_migrations():
         except Exception as vm_oc_err:
             print(f"Startup migration: vm.overcommit_memory error (non-fatal): {vm_oc_err}")
 
+        # ops #1103 wave 1: a box that is already Hardened gets the host kernel control.
+        try:
+            _ensure_host_hardening()
+        except Exception as _hh_err:
+            print(f"Startup migration: host kernel hardening error (non-fatal): {_hh_err}")
+
         # v0.9.24 Item 3 + v0.9.26-alpha hotfix #3: Bump PgBouncer pool sizing
         # on existing installs. v0.9.23 shipped 25/5 (30-conn ceiling); v0.9.24
         # bumped to 35/5 (40-conn) after sv_active=29/sv_idle=1 saturation.
@@ -135190,6 +135459,7 @@ def _post_update_auto_deploy():
             # GH #667: a relay deployed before this fix sends mail for root nowhere.
             # Idempotent; no-op without a relay.
             _emailrelay_sync_root_alias()
+            _emailrelay_ensure_hardening()   # ops #1103: quiet Postfix banner, VRFY off
 
             # v10.2.8 W11d — CloudTAK whose cert came from a CA this TAK no longer has (a
             # container upgrade or CA replacement) cannot log anyone in; re-issue it from the
