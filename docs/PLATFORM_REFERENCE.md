@@ -64,6 +64,18 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-11-30 on test6 and aws-arm: the WebODM broker (`wo_broker`) has no volume. Its `/data` is in the container's own layer, so a recreate on a new image starts with no dump. Rolling the console back to a release that pins 8.10.3 recreates `wo_broker` on 8.10.3 and it starts clean; the worker reconnects (`celery inspect ping` answers). `docker restart` keeps the same container and its dump.
 - ✅ verified 2026-11-30 on test6: rolling the console back to 10.4.10 leaves Authentik's redis on the exact `8.12.0-alpine` tag (that release leaves a newer exact tag alone) and keeps its data.
 
+## Docker: bridge interface names, and what the DOCKER-USER chain sees (ops #1628)
+
+**Source (official):** https://docs.docker.com/engine/network/packet-filtering-firewalls/ (the DOCKER-USER chain), https://docs.docker.com/engine/network/drivers/bridge/#options (`com.docker.network.bridge.name`), https://docs.docker.com/reference/cli/docker/network/inspect/.
+
+- The bridge of the default network is `docker0`. The bridge of any other bridge network is `br-` plus the first 12 characters of the network id, unless the network sets `com.docker.network.bridge.name` (infra-TAK's ETL runner does: `br-cloudtak-etl`).
+- ✅ verified 2026-12-01 on fresh-install remote hosts, Ubuntu 22.04 and Rocky 9.9, Docker 29.10.1: `docker network inspect -f '{{.Id}} {{index .Options "com.docker.network.bridge.name"}}' <ids>` prints the id and the name for the default network and for a network made with `-o com.docker.network.bridge.name=...`, and the id alone for the others. Each `br-<12>` built from an id was a real interface.
+- An iptables rule `-i br-+` takes every interface whose name starts with `br-`. A bridge an operator made has such a name too. Only Docker can say which bridges are its own, so the port guard asks it (`_docker_port_guard_files`).
+- ✅ verified 2026-12-01, same hosts: Docker 29.10.1 does not turn bridge netfilter on (`/proc/sys/net/bridge/bridge-nf-call-iptables` does not exist), so traffic between two containers of one network does not pass DOCKER-USER there. Not checked on an older Docker; treat it as passing DOCKER-USER there until someone looks.
+- ✅ verified 2026-12-01 on the Rocky 9.9 host with firewalld running: `firewall-cmd --reload` leaves a chain that DOCKER-USER jumps to, and the jumps, in place.
+- ✅ verified 2026-12-01 on both: iptables rules are gone after a reboot, and Docker has published its ports before a unit ordered `After=docker.service` runs. The port guard unit ran 3 to 4 s after Docker became active.
+- ✅ verified 2026-12-01 on the Ubuntu 22.04 host: Docker published the Authentik LDAP ports 389 and 636 on IPv4 and on `[::]`, and 9090, 1880 and 8765 on IPv4 only.
+
 ## TAK Server Docker bundle: database volume layout and the update order (ops #1326)
 
 **Source (official):** the TAK Server docker bundle itself: `docker/Dockerfile.hardened-takserver-db` (5.8: `postgresql18-server`, `VOLUME /var/lib/postgresql/data`, `ENV PGDATA=/var/lib/postgresql/data`) and the older `docker/Dockerfile.takserver-db` (`FROM postgres:15.1`, cluster under `/var/lib/postgresql/<N>/data`).

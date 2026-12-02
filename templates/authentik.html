@@ -88,6 +88,7 @@
 {% block body_attrs %}{% endblock %}
 {% block content %}<div class="main">
 {% from '_webadmin_email_banner.html' import webadmin_email_banner %}{{ webadmin_email_banner() }}
+{% from '_remote_link_notice.html' import remote_link_note, remote_link_warning %}{{ remote_link_warning('authentik_deployment', 'Authentik') }}
 <div class="status-banner">
 {% if deploying %}
 <div class="status-info"><div class="status-icon running" style="background:rgba(59,130,246,0.1)">🔄</div><div><div class="status-text" style="color:var(--accent)">Deploying...</div><div class="status-detail">Authentik installation in progress</div></div></div>
@@ -267,6 +268,7 @@ It provides centralized user authentication and management for all your services
       </select>
     </div>
     <div id="authentik-remote-fields" style="display:{% if authentik_deploy_cfg.target_mode == 'remote' %}block{% else %}none{% endif %}">
+      {{ remote_link_note() }}
       <div class="grid-2">
         <div class="form-group">
           <label class="form-label">Remote Host/IP</label>

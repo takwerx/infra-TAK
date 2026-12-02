@@ -1004,9 +1004,25 @@ ensure_docker_nonroot() {
             apt-get -o DPkg::Lock::Timeout=300 -qq update >/dev/null 2>&1
             apt-get -o DPkg::Lock::Timeout=300 -qq install -y ca-certificates curl gnupg >/dev/null 2>&1
             install -m 0755 -d /etc/apt/keyrings
-            curl -fsSL "https://download.docker.com/linux/$_dk_d/gpg" -o /etc/apt/keyrings/docker.asc 2>/dev/null
-            _dk_fpr=$(gpg --batch --with-colons --show-keys /etc/apt/keyrings/docker.asc 2>/dev/null | awk -F: '$1=="fpr"{print $10; exit}')
-            if [ "$_dk_fpr" = "$DOCKER_APT_KEY_FPR" ]; then
+            # ops #1633: one failed key download (curl exit 35, SSL connect error) used to end start.sh
+            # under `set -e` before the console was up, with no message. Try 3 times, then warn and carry
+            # on: the console still comes up and the next start.sh run tries Docker again. A key that
+            # downloads but fails the fingerprint check below is NOT retried (that is not a network blip).
+            _dk_got=0; _dk_rc=0; _dk_fpr=""
+            for _dk_try in 1 2 3; do
+                _dk_rc=0
+                curl -fsSL --connect-timeout 20 --max-time 60 "https://download.docker.com/linux/$_dk_d/gpg" -o /etc/apt/keyrings/docker.asc 2>/dev/null || _dk_rc=$?
+                if [ "$_dk_rc" = "0" ]; then _dk_got=1; break; fi
+                rm -f /etc/apt/keyrings/docker.asc
+                if [ "$_dk_try" -lt 3 ]; then sleep 3; fi
+            done
+            if [ "$_dk_got" = "1" ]; then
+                _dk_fpr=$(gpg --batch --with-colons --show-keys /etc/apt/keyrings/docker.asc 2>/dev/null | awk -F: '$1=="fpr"{print $10; exit}')
+            fi
+            if [ "$_dk_got" != "1" ]; then
+                echo -e "${YELLOW}  ⚠ Docker signing key download failed after 3 tries (curl exit $_dk_rc); Docker was not installed${NC}"
+                echo -e "${YELLOW}    Check that this box can reach download.docker.com, then run start.sh again.${NC}"
+            elif [ "$_dk_fpr" = "$DOCKER_APT_KEY_FPR" ]; then
                 chmod a+r /etc/apt/keyrings/docker.asc
                 echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$_dk_d $_dk_c stable" > /etc/apt/sources.list.d/docker.list
                 apt-get -o DPkg::Lock::Timeout=300 -qq update >/dev/null 2>&1

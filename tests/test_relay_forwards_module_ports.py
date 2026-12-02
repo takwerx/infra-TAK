@@ -284,11 +284,13 @@ def test_blocked_9997_says_what_breaks_in_plain_words():
 def _bind_addrs(settings, lan_ip):
     src = ''
     for n in ast.parse(APP).body:
-        if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) == '_CONN_BOX_WG_IP' for t in n.targets):
+        # ops #1495: the box's own tunnel address comes from _conn_box_wg_ip (box 1 still .2).
+        if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in ('_CONN_BOX_WG_IP', '_CONN_TUNNEL_IP_RE')
+                                             for t in n.targets):
             src += ast.get_source_segment(APP, n) + '\n'
-        if isinstance(n, ast.FunctionDef) and n.name == '_ct_video_bind_addrs':
+        if isinstance(n, ast.FunctionDef) and n.name in ('_ct_video_bind_addrs', '_conn_box_wg_ip'):
             src += ast.get_source_segment(APP, n) + '\n'
-    ns = {}
+    ns = {'re': re}
     exec(compile(src, 'app.py', 'exec'), ns)
     return ns['_ct_video_bind_addrs'](settings, lan_ip)
 

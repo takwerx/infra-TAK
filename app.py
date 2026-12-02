@@ -99,6 +99,7 @@ from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
+from modules import takserver_sso as _sso
 
 # v10.2.23 (ops #109): a client that reset TCP before its TLS handshake killed the
 # whole gunicorn worker (gthread wraps TLS on its event loop with nothing catching),
@@ -2406,8 +2407,8 @@ MEDIAMTX_EDITOR_PATH = "config-editor"  # subdir containing mediamtx_config_edit
 # The tag picks the release; MEDIAMTX_EDITOR_SHA is what every fetch is checked against.
 # Bump both together, only after the editor release is box-tested. tests/test_pinned_third_party_ops637.py
 # fails if either goes back to a branch name.
-MEDIAMTX_EDITOR_REF = "v2.1.17"
-MEDIAMTX_EDITOR_SHA = "af22db792889a0c93c24e52d6f69099afd676490"  # COMMIT of tag v2.1.17 (git rev-parse v2.1.17^{commit}; v2.1.17 is an annotated tag, so rev-parse v2.1.17 gives the tag object abf1281 and raw.githubusercontent answers 404 for it). v2.1.17 adds the share-link player start fix (mediamtx-installer PR 54, ops #900/#940); v2.1.15 added hashed passwords + a random first login (ops #877)
+MEDIAMTX_EDITOR_REF = "v2.1.22"
+MEDIAMTX_EDITOR_SHA = "45b80931a27c56d7a1dd157987f468b746beda45"  # COMMIT of tag v2.1.22 (git rev-parse v2.1.22^{commit}; v2.1.22 is an annotated tag, so rev-parse v2.1.22 gives the tag object 1592cd8 and raw.githubusercontent answers 404 for it). v2.1.22 (T&E mediamtx-installer ops #1429) brings the share-link viewer limits and 24 hour cap (v2.1.21), the settings file for editor address and port (ops #1501), safer rollback and a version check that survives GitHub rate limits; v2.1.17 added the share-link player start fix (ops #900/#940); v2.1.15 added hashed passwords + a random first login (ops #877)
 MEDIAMTX_EDITOR_LDAP_BRANCH = None  # LDAP behavior comes from mediamtx_ldap_overlay.py in this repo; use repo default branch
 # The local editor unit's pre-start line that runs the script below (dash: best-effort).
 _MEDIAMTX_EDITOR_PRESTART = 'ExecStartPre=-/usr/bin/python3 /opt/mediamtx-webeditor/ensure_overlay.py'
@@ -3509,6 +3510,41 @@ def _mod_results_failing(prefix):
 # Every module page can show its last failure: {{ module_last_result('authentik') }}.
 app.jinja_env.globals['module_last_result'] = _mod_result_last
 app.jinja_env.globals['module_results_failing'] = _mod_results_failing
+
+
+def _remote_link_address_kind(host):
+    """ops #1529: what kind of address a module's remote host is: 'public', 'private',
+    'name' (a host name: this box cannot tell without a lookup) or '' (none).
+
+    The link between the console and a module on a remote host is meant for a private
+    network (docs/INSTALL.md, "Remote deployment and firewalls"). 'public' is an address the
+    internet routes (ipaddress.is_global). RFC 1918, loopback, link-local, unique-local IPv6
+    and the 100.64.0.0/10 range VPN overlays use (Tailscale, NetBird) are 'private'."""
+    h = (host or '').strip().strip('[]')
+    if not h:
+        return ''
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return 'name'
+    return 'public' if addr.is_global else 'private'
+
+
+def _remote_link_public_host(deployment_key):
+    """ops #1529: the remote host of a module (settings key, e.g. 'authentik_deployment')
+    when that module runs on a remote host with a PUBLIC address, else ''. The module page
+    shows a warning for it (templates/_remote_link_notice.html). Never raises."""
+    try:
+        cfg = _get_module_deployment_config(load_settings(), deployment_key)
+        if cfg.get('target_mode') != 'remote':
+            return ''
+        host = (cfg.get('remote', {}).get('host') or '').strip()
+        return host if _remote_link_address_kind(host) == 'public' else ''
+    except Exception:
+        return ''
+
+
+app.jinja_env.globals['remote_link_public_host'] = _remote_link_public_host
 # This process just started, so nothing can still be running: an entry left `running` was cut off
 # by a console restart (the 24 h recycle, Update Now, a module's own restart). Say so on its card.
 _mod_results_mark_interrupted()
@@ -10457,6 +10493,252 @@ def _hardening_control_w1():
                     'TAK Server, CloudTAK and TAK clients use their own native auth (not behind Authentik).',
             'apply': apply_, 'verify': verify, 'revert': revert}
 
+# ============================================================================
+# W8 — host kernel settings, unused file systems and protocols (ops #1103, wave 1)
+# Hardened posture only. Lynis KRNL-6000, NETW-3200, OpenSCAP CIS sysctl and kernel_module
+# rules. Two small files:
+#   /etc/sysctl.d/99-infra-tak-hardened.conf   network and memory settings from the CIS profile
+#   /etc/modprobe.d/99-infra-tak-hardened.conf `install NAME /bin/true` for 9 modules nothing
+#                                              of ours uses (the broker accepts no other line)
+# `sysctl -w` goes through the broker, which allows net., vm., fs. and dev. only: a kernel.
+# value is written to the file and takes effect at the next boot (Ubuntu already runs both
+# at the target). Deliberately NOT here: ip_forward and both rp_filter keys (Docker, NetBird
+# and TURN need them), kernel.core_pattern (the broker refuses it).
+# The three IPv6 keys are written only when this box does not live on router advertisements.
+# Deliberately NOT here: apport off. With apport on, a crash writes a report under /var/crash;
+# with it off the kernel falls back to core_pattern `core` and a crashed container program
+# writes a core file into its folder (box test, Ubuntu 22.04, Dec 1 2026). The broker refuses
+# kernel.core_pattern, so the console cannot close that. The row stays accepted.
+# ============================================================================
+HOST_HARDEN_SYSCTL_PATH = '/etc/sysctl.d/99-infra-tak-hardened.conf'
+HOST_HARDEN_MODPROBE_PATH = '/etc/modprobe.d/99-infra-tak-hardened.conf'
+HOST_HARDEN_MODULES = ('cramfs', 'freevxfs', 'hfs', 'hfsplus', 'jffs2',   # file systems
+                       'dccp', 'sctp', 'rds', 'tipc')                    # protocols
+HOST_HARDEN_SYSCTL = (
+    ('net.ipv4.conf.all.accept_source_route', '0'),
+    ('net.ipv6.conf.all.accept_source_route', '0'),
+    ('net.ipv6.conf.default.accept_source_route', '0'),
+    ('net.ipv4.conf.all.secure_redirects', '0'),
+    ('net.ipv4.conf.default.secure_redirects', '0'),
+    ('net.ipv4.conf.all.send_redirects', '0'),
+    ('net.ipv4.conf.default.send_redirects', '0'),
+    ('net.ipv4.conf.all.log_martians', '1'),
+    ('net.ipv4.conf.default.log_martians', '1'),
+    ('net.ipv4.tcp_syncookies', '1'),
+    ('kernel.randomize_va_space', '2'),
+    ('kernel.dmesg_restrict', '1'),
+)
+HOST_HARDEN_SYSCTL_RA = (('net.ipv6.conf.all.accept_ra', '0'),
+                         ('net.ipv6.conf.default.accept_ra', '0'))
+HOST_HARDEN_SYSCTL_FWD = ('net.ipv6.conf.all.forwarding', '0')
+
+
+def _hh_read(key):
+    """Live kernel value of a sysctl key, or None when this kernel has no such key."""
+    try:
+        with open('/proc/sys/' + key.replace('.', '/')) as f:
+            return f.read().strip()
+    except Exception:
+        return None
+
+
+def _hh_ipv6_on_ra():
+    """True when this box gets IPv6 from router advertisements: a route or a global address that
+    came from one (cloud boxes do). `accept_ra = 0` would let those expire. A box with static
+    IPv6, or none, is False."""
+    try:
+        with open('/proc/net/ipv6_route') as f:
+            for ln in f:
+                p = ln.split()
+                if len(p) >= 10 and p[9] != 'lo' and int(p[8], 16) & 0x00040000:   # RTF_ADDRCONF
+                    return True
+        with open('/proc/net/if_inet6') as f:
+            for ln in f:
+                p = ln.split()
+                if len(p) >= 6 and p[5] != 'lo' and p[3] == '00' and not int(p[4], 16) & 0x80:
+                    return True    # global scope, not permanent: SLAAC or DHCPv6
+    except Exception:
+        return True    # cannot tell: treat the box as living on RA
+    return False
+
+
+def _hh_docker_ipv6():
+    """True when Docker's IPv6 is on in daemon.json, or the file cannot be read as JSON."""
+    try:
+        txt = _read_priv('/etc/docker/daemon.json')
+    except Exception:
+        return False
+    try:
+        return bool((json.loads(txt or '{}') or {}).get('ipv6'))
+    except Exception:
+        return True
+
+
+def _hh_sysctl_items():
+    """(key, value) pairs this box gets, and a list of what was left out and why."""
+    items, notes = [], []
+    for k, v in HOST_HARDEN_SYSCTL:
+        if _hh_read(k) is None:
+            notes.append('%s: not on this kernel' % k)
+        else:
+            items.append((k, v))
+    if _hh_read(HOST_HARDEN_SYSCTL_RA[0][0]) is not None:
+        if _hh_ipv6_on_ra():
+            notes.append('IPv6 router-advertisement keys left out: this box gets IPv6 from router advertisements')
+        elif _hh_docker_ipv6():
+            notes.append('IPv6 keys left out: Docker IPv6 is on')
+        else:
+            items.extend(HOST_HARDEN_SYSCTL_RA)
+            if _hh_read(HOST_HARDEN_SYSCTL_FWD[0]) == HOST_HARDEN_SYSCTL_FWD[1]:
+                items.append(HOST_HARDEN_SYSCTL_FWD)
+            else:
+                notes.append('net.ipv6.conf.all.forwarding left as it is: it is on now')
+    return items, notes
+
+
+def _hh_sysctl_text(items):
+    return ('# Written by infra-TAK (ops #1103, Hardened posture). Kernel settings from the CIS profile.\n'
+            '# Turn Hardened off in the console to remove this file.\n'
+            + ''.join('%s = %s\n' % kv for kv in items))
+
+
+def _hh_modprobe_text():
+    return ('# Written by infra-TAK (ops #1103, Hardened posture). File systems and protocols\n'
+            '# nothing here uses stay unloadable. Turn Hardened off in the console to remove this file.\n'
+            + ''.join('install %s /bin/true\n' % m for m in HOST_HARDEN_MODULES))
+
+
+def _hh_rm(path):
+    try:
+        if os.path.exists(path):
+            subprocess.run(_sudo_wrap(['rm', '-f', path]), capture_output=True, text=True, timeout=15)
+    except Exception:
+        pass
+
+
+def _hh_apply(h, log):
+    """Write the two files, set the live net. values, record what was there before.
+    Idempotent; on any error it removes what it wrote and returns False."""
+    if not _sys.platform.startswith('linux'):
+        log('W8: not Linux, nothing to do')
+        return True
+    prev = (h.get('applied') or {}).get('W8_host') or {}
+    items, notes = _hh_sysctl_items()
+    before = dict(prev.get('before') or {})
+    for k, _v in items:
+        if k not in before:                 # keep the first answer: a second apply must not
+            before[k] = _hh_read(k)         # record our own value as the original
+    state = {'sysctl_keys': [k for k, _ in items], 'before': before, 'notes': notes,
+             'modules': list(HOST_HARDEN_MODULES)}
+    try:
+        if os.path.isdir('/etc/sysctl.d'):
+            _write_priv(HOST_HARDEN_SYSCTL_PATH, _hh_sysctl_text(items), perm=0o644)
+        else:
+            notes.append('/etc/sysctl.d is missing: sysctl file not written')
+        live = ['%s=%s' % (k, v) for k, v in items if k.startswith('net.') and _hh_read(k) != v]
+        if live:
+            r = subprocess.run(_sudo_wrap(['sysctl', '-w'] + live), capture_output=True,
+                               text=True, timeout=30)
+            if r.returncode != 0:
+                raise RuntimeError('sysctl -w failed: %s' % ((r.stderr or r.stdout or '')[:160]))
+        if os.path.isdir('/etc/modprobe.d'):
+            _write_priv(HOST_HARDEN_MODPROBE_PATH, _hh_modprobe_text(), perm=0o644)
+        else:
+            notes.append('/etc/modprobe.d is missing: module file not written')
+        h.setdefault('applied', {})['W8_host'] = state
+        log('W8: %d kernel settings, %d unused modules blocked%s' % (
+            len(items), len(HOST_HARDEN_MODULES),
+            ('; left out: ' + '; '.join(notes)) if notes else ''))
+        return True
+    except Exception as e:
+        log('W8: failed (%s); putting back what it wrote' % str(e)[:200])
+        h.setdefault('applied', {})['W8_host'] = state
+        _hh_revert(h, log)
+        return False
+
+
+def _hh_revert(h, log):
+    """Take both files away and put the live net. values back as they were. Safe on a box
+    that never had W8."""
+    st = (h.get('applied') or {}).pop('W8_host', None) or {}
+    before = st.get('before') or {}
+    back = ['%s=%s' % (k, before[k]) for k in (st.get('sysctl_keys') or [])
+            if k.startswith('net.') and before.get(k) not in (None, '') and _hh_read(k) != before[k]]
+    _hh_rm(HOST_HARDEN_SYSCTL_PATH)
+    _hh_rm(HOST_HARDEN_MODPROBE_PATH)
+    if back:
+        try:
+            subprocess.run(_sudo_wrap(['sysctl', '-w'] + back), capture_output=True, text=True, timeout=30)
+        except Exception:
+            log('W8: could not put some live values back; they return at the next boot')
+    log('W8: reverted: files removed, live values as they were')
+    return True
+
+
+def _hh_verify(h):
+    st = (h.get('applied') or {}).get('W8_host')
+    if not st:
+        return (False, 'host kernel hardening not applied')
+    want = dict(HOST_HARDEN_SYSCTL + HOST_HARDEN_SYSCTL_RA + (HOST_HARDEN_SYSCTL_FWD,))
+    keys = st.get('sysctl_keys') or []
+    problems = []
+    try:
+        txt = _read_priv(HOST_HARDEN_SYSCTL_PATH)
+    except Exception:
+        txt = None
+    if keys and txt is None:
+        problems.append('sysctl file missing')
+    for k in keys:
+        if txt is not None and ('%s = %s' % (k, want[k])) not in txt:
+            problems.append('%s not in the sysctl file' % k)
+        if k.startswith('net.') and _hh_read(k) != want[k]:
+            problems.append('%s is %s now' % (k, _hh_read(k)))
+    if st.get('modules'):
+        try:
+            if _read_priv(HOST_HARDEN_MODPROBE_PATH) != _hh_modprobe_text():
+                problems.append('module file differs')
+        except Exception:
+            problems.append('module file missing')
+    if problems:
+        return (False, '; '.join(problems)[:300])
+    return (True, '%d kernel settings, %d unused modules blocked%s' % (
+        len(keys), len(st.get('modules') or []),
+        ('; left out: ' + '; '.join(st.get('notes') or [])) if st.get('notes') else ''))
+
+
+def _hardening_control_w8():
+    """W8 — host kernel settings, unused file systems and protocols off."""
+    return {'key': 'W8_host', 'title': 'Host kernel hardening',
+            'desc': 'Network and memory settings from the CIS profile, rarely used file systems '
+                    '(cramfs, hfs, jffs2 and others) and protocols (dccp, sctp, rds, tipc) blocked. '
+                    'Docker, TAK Server and VPN settings are not touched. Turning Hardened off '
+                    'puts everything back.',
+            'apply': _hh_apply, 'verify': _hh_verify, 'revert': _hh_revert}
+
+
+def _ensure_host_hardening(plog=None):
+    """Update Now: a box that is already Hardened gets W8 at console start. Standard: nothing.
+    Idempotent (a box that verifies is left alone). Best effort: never raises."""
+    log = plog or (lambda m: print(m, flush=True))
+    try:
+        if not is_hardened():
+            return False
+        h = load_hardening()
+        verdict = _hh_verify(h)
+        if verdict[0]:
+            return False
+        lines = ['was: %s' % verdict[1]]
+        done = _hh_apply(h, lines.append)
+        if done:
+            save_hardening(h)
+        log('Startup migration: host kernel hardening %s (ops #1103): %s' % (
+            'applied' if done else 'NOT applied', '; '.join(lines)[:300]))
+        return bool(done)
+    except Exception as e:
+        log('Startup migration: host kernel hardening skipped (non-fatal): %s' % str(e)[:160])
+        return False
+
+
 def _hardening_registry():
     """Ordered control list. Apply runs in order; revert runs in reverse.
     W1 (the risky auth flip) is always LAST so a working revert exists before it."""
@@ -10466,6 +10748,7 @@ def _hardening_registry():
         _hardening_control_w3(),
         _hardening_control_w7(),
         _hardening_control_w4(),
+        _hardening_control_w8(),
         _hardening_control_w1(),
     ]
 
@@ -14367,6 +14650,32 @@ def _rollback_print_hazard_here(console_dir, ref, label):
         return ''
 
 
+def _rollback_relay_slot_hazard(settings, label):
+    """A box that shares a relay as box 2 or later: the older release only knows box 1 (ops #1495).
+    Its tunnel address and its place stay as they are, the older release never changes them. What it
+    does get wrong is the CloudTAK video port (9997): when it rewrites Caddy it binds box 1's tunnel
+    address, so that port stops answering through the relay until Update Now puts it right."""
+    a = (settings or {}).get('connectivity_anchor') or {}
+    try:
+        slot = int(a.get('slot') or 1)
+    except (TypeError, ValueError):
+        slot = 1
+    if slot < 2 or not a.get('anchor_ip'):
+        return ''
+    return (f'This server shares a relay as box {slot}, with its own public IP. {label} only knows the first '
+            'box on a relay. The tunnel and the place on the relay stay as they are. But CloudTAK video '
+            '(port 9997) can stop answering through the relay the next time that version rewrites Caddy, '
+            'and Verify then checks the first box. Press Update Now again to put it right.')
+
+
+def _rollback_relay_slot_hazard_here(label):
+    """_rollback_relay_slot_hazard with this box's own settings. Never raises: no answer, no warning."""
+    try:
+        return _rollback_relay_slot_hazard(load_settings(), label)
+    except Exception:
+        return ''
+
+
 def _rollback_pin_message(label, changes, hazards=()):
     """Plain words for the operator: what the older release puts back by itself, and what it
     would break on this server."""
@@ -14399,7 +14708,8 @@ def console_rollback_preview_api():
     except Exception:
         changes = []
     hazards = [h for h in (_rollback_redis_hazard_here(console_dir, ref, label),
-                           _rollback_print_hazard_here(console_dir, ref, label)) if h]
+                           _rollback_print_hazard_here(console_dir, ref, label),
+                           _rollback_relay_slot_hazard_here(label)) if h]
     return jsonify({'ok': True, 'available': True, 'label': label,
                     'changes': [{'name': n, 'now': a, 'then': b} for n, a, b in changes],
                     'hazards': hazards,
@@ -14443,6 +14753,7 @@ def console_rollback_api():
         orig_ref = _rollback_current_ref(console_dir)
         redis_hazard = _rollback_redis_hazard_here(console_dir, target, f'Version {label}')
         print_hazard = _rollback_print_hazard_here(console_dir, target, f'Version {label}')   # ops #1468
+        relay_hazard = _rollback_relay_slot_hazard_here(f'Version {label}')   # ops #1495
         # 2. Check out FIRST. If this fails nothing else has been touched.
         checkout_r = _rollback_git(console_dir, ['checkout', '--force', target])
         if checkout_r.returncode != 0:
@@ -14510,7 +14821,7 @@ def console_rollback_api():
                 f'Version {label}',
                 _rollback_pin_changes(console_dir, target,
                                       (s.get('update_channel') or 'main').strip().lower(), globals()),
-                [redis_hazard, print_hazard])
+                [redis_hazard, print_hazard, relay_hazard])
         except Exception:
             pin_note = ''
         _detached_console_restart()
@@ -18863,6 +19174,21 @@ _CONN_WG_IF = 'wg0'
 _CONN_BOX_WG_IP = '172.31.99.2'
 _CONN_ANCHOR_WG_IP = '172.31.99.1'
 _CONN_WG_KEY_RE = re.compile(r'^[A-Za-z0-9+/]{43}=$')  # 32-byte base64 WireGuard key
+# ops #1495: one relay can carry up to 16 boxes. Box 1 is .2 (every relay ever built); box N
+# is .(N+1). The relay picks the slot and tells us the address; nothing else is trusted.
+_CONN_TUNNEL_IP_RE = re.compile(r'^172\.31\.99\.(\d{1,3})$')
+
+
+def _conn_box_wg_ip(anchor):
+    """This box's tunnel address: the one the relay gave it, else the original .2.
+
+    Never returns an address outside 172.31.99.2-17 (a hand-edited settings file must not
+    put an arbitrary address into the Caddy bind line)."""
+    ip = ((anchor or {}).get('box_wg_ip') or '').strip()
+    m = _CONN_TUNNEL_IP_RE.fullmatch(ip)
+    if m and 2 <= int(m.group(1)) <= 17:
+        return ip
+    return _CONN_BOX_WG_IP
 
 
 def _ct_video_bind_addrs(settings, lan_ip):
@@ -18875,9 +19201,12 @@ def _ct_video_bind_addrs(settings, lan_ip):
     container's own publish, and a wildcard bind would collide with it.
     net.ipv4.ip_nonlocal_bind=1 (set at deploy) lets Caddy bind it before wg0 is up."""
     addrs = [lan_ip]
-    if ((settings or {}).get('connectivity_anchor') or {}).get('anchor_ip') \
-            and _CONN_BOX_WG_IP != lan_ip:
-        addrs.append(_CONN_BOX_WG_IP)
+    _anchor = ((settings or {}).get('connectivity_anchor') or {})
+    # ops #1495: a box that shares a relay with other boxes has its own tunnel address
+    # (.3, .4, ...). Boxes set up before that release have none saved and keep .2.
+    _tun = _conn_box_wg_ip(_anchor)
+    if _anchor.get('anchor_ip') and _tun != lan_ip:
+        addrs.append(_tun)
     return ' '.join(addrs)
 
 
@@ -18896,6 +19225,10 @@ def _conn_anchor_status():
         out['anchor_ip'] = anchor.get('anchor_ip')
         out['wg_port'] = anchor.get('wg_port')
         out['box_pubkey'] = anchor.get('box_pubkey', '')
+        # ops #1495: a box that shares the relay has its own public address and slot.
+        out['slot'] = anchor.get('slot') or 1
+        out['public_ip'] = anchor.get('public_ip') or anchor.get('anchor_ip')
+        out['box_wg_ip'] = _conn_box_wg_ip(anchor)
         # v10.1.10: is the relay running the bootstrap we currently ship? Relays
         # provisioned by an older console keep whatever that version wrote — e.g.
         # the pre-hardening prober that bound 0.0.0.0 instead of the tunnel IP
@@ -18952,23 +19285,42 @@ def _conn_validate_anchor_inputs(anchor_ip, anchor_pubkey, wg_port):
     return True, wg_port
 
 
-def _conn_configure_box_tunnel(anchor_ip, anchor_pubkey, wg_port):
-    """Generate the box keypair, write /etc/wireguard/wg0.conf, bring up the tunnel.
-    Callers must have validated inputs already. Returns (ok, box_pubkey, error)."""
+def _conn_gen_box_keypair():
+    """Install wireguard-tools if needed and make a box keypair. Returns (ok, priv, pub, error)."""
     if not shutil.which('wg'):
         try:
             _pkg_install(['wireguard-tools'])
         except Exception as ex:
-            return False, '', 'Could not install wireguard-tools: %s' % str(ex)[:160]
+            return False, '', '', 'Could not install wireguard-tools: %s' % str(ex)[:160]
         if not shutil.which('wg'):
-            return False, '', 'wireguard-tools unavailable after install.'
+            return False, '', '', 'wireguard-tools unavailable after install.'
     try:
         priv = subprocess.run(['wg', 'genkey'], capture_output=True, text=True, timeout=10).stdout.strip()
         pub = subprocess.run(['wg', 'pubkey'], input=priv + '\n', capture_output=True, text=True, timeout=10).stdout.strip()
     except Exception as ex:
-        return False, '', 'Key generation failed: %s' % str(ex)[:160]
+        return False, '', '', 'Key generation failed: %s' % str(ex)[:160]
     if not (_CONN_WG_KEY_RE.fullmatch(priv) and _CONN_WG_KEY_RE.fullmatch(pub)):
-        return False, '', 'Generated key looked malformed — aborting.'
+        return False, '', '', 'Generated key looked malformed — aborting.'
+    return True, priv, pub, ''
+
+
+def _conn_configure_box_tunnel(anchor_ip, anchor_pubkey, wg_port, box_wg_ip=None, keypair=None):
+    """Generate the box keypair, write /etc/wireguard/wg0.conf, bring up the tunnel.
+    Callers must have validated inputs already. Returns (ok, box_pubkey, error).
+
+    ops #1495: `box_wg_ip` is this box's tunnel address (box 1 is .2, the default);
+    `keypair` is an (priv, pub) made earlier when the relay had to hear the public key first."""
+    if keypair:
+        priv, pub = keypair
+        if not (_CONN_WG_KEY_RE.fullmatch(priv or '') and _CONN_WG_KEY_RE.fullmatch(pub or '')):
+            return False, '', 'Box key looked malformed — aborting.'
+    else:
+        _ok, priv, pub, _err = _conn_gen_box_keypair()
+        if not _ok:
+            return False, '', _err
+    box_wg_ip = box_wg_ip or _CONN_BOX_WG_IP
+    if not _CONN_TUNNEL_IP_RE.fullmatch(box_wg_ip):
+        return False, '', 'Tunnel address looked malformed — aborting.'
     conf = (
         '[Interface]\n'
         'Address = %s/24\n'
@@ -18985,7 +19337,7 @@ def _conn_configure_box_tunnel(anchor_ip, anchor_pubkey, wg_port):
         'Endpoint = %s:%d\n'
         'AllowedIPs = %s/32\n'
         'PersistentKeepalive = 25\n'
-    ) % (_CONN_BOX_WG_IP, priv, anchor_pubkey, anchor_ip, wg_port, _CONN_ANCHOR_WG_IP)
+    ) % (box_wg_ip, priv, anchor_pubkey, anchor_ip, wg_port, _CONN_ANCHOR_WG_IP)
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix='wg-', suffix='.conf')
@@ -19041,6 +19393,12 @@ def connectivity_anchor_configure_api():
 @app.route('/api/connectivity/anchor/disconnect', methods=['POST'])
 @login_required
 def connectivity_anchor_disconnect_api():
+    # ops #1495: a box that shares a relay (slot 2+) frees its slot and address there first,
+    # so the same public IP can be given to a box again. Box 1 and older boxes: unchanged.
+    _a = load_settings().get('connectivity_anchor') or {}
+    _shared = (_a.get('slot') or 1) > 1
+    if _shared:
+        _conn_forget_relay_key()
     _run_priv_chain([
         ['systemctl', 'disable', 'wg-quick@%s' % _CONN_WG_IF],
         ['systemctl', 'stop', 'wg-quick@%s' % _CONN_WG_IF],
@@ -19049,7 +19407,17 @@ def connectivity_anchor_disconnect_api():
     settings = load_settings()
     settings.pop('connectivity_anchor', None)
     save_settings(settings)
-    return jsonify({'success': True})
+    _resp = {'success': True}
+    if _shared:
+        # This box has no login to the relay by design, so its place there is still held.
+        # The relay's first box answers for any address that reaches the relay and has no
+        # box of its own, so a public IP left attached would show box 1 under this box's name.
+        _resp['relay_slot_freed'] = False
+        _resp['relay_note'] = ('This box has no login to the relay (by design), so its place on the relay is '
+                               'still held. Free it on the relay\'s first box (Connectivity page, Boxes on this '
+                               'relay), then release this box\'s extra public IP in your cloud console. '
+                               'Until then that address answers with the relay\'s first box.')
+    return jsonify(_resp)
 
 
 # ── Leg 4 (full) — PROVISION ANCHOR OVER SSH (upload the .key, console does it all) ──
@@ -19064,8 +19432,8 @@ def connectivity_anchor_disconnect_api():
 # remote code (CLAUDE.md supply-chain rule). WHEN YOU EDIT connectivity-anchor-
 # bootstrap.sh: commit it, then update BOTH the commit SHA in the URL and the digest
 # below (`git show <sha>:scripts/connectivity-anchor-bootstrap.sh | shasum -a 256`).
-_CONN_ANCHOR_BOOTSTRAP_COMMIT = 'ff8c12efd2a3a710f50f602d9ebc3cc173b0ffe5'
-_CONN_ANCHOR_BOOTSTRAP_SHA256 = '6f51526762ed0ab4133772d49ca30bc2a84c5c39f47bf5f42ab233c18a70b741'
+_CONN_ANCHOR_BOOTSTRAP_COMMIT = 'ba745abe9b6d69e08447e21d02439c319dfeb9b5'
+_CONN_ANCHOR_BOOTSTRAP_SHA256 = '9dc65a31dcf8a9f34c2cb2204b621dc1197e1bc536dfb7d95a54b1878c3078ea'
 _CONN_ANCHOR_BOOTSTRAP_RAW = ('https://raw.githubusercontent.com/takwerx/infra-TAK/'
                               + _CONN_ANCHOR_BOOTSTRAP_COMMIT
                               + '/scripts/connectivity-anchor-bootstrap.sh')
@@ -19212,6 +19580,283 @@ def connectivity_anchor_provision_status_api():
     st = _connectivity_provision_status
     return jsonify({'running': st.get('running', False), 'complete': st.get('complete', False),
                     'error': st.get('error', ''), 'log': st.get('log', [])})
+
+
+# ── ops #1495 — add this box to a relay that already carries another box ─────────
+# Two boxes on one relay: TAK's streaming port 8089 sends no SNI, so the relay tells the
+# boxes apart by the address the client dialled. This box therefore needs its OWN public IP
+# on the relay: in the cloud console the operator gives the relay's network card a second
+# private IP and attaches a public IP to it. They enter both here. The relay (bootstrap
+# `add-box <key> --public-ip-private-addr <private IP>`) picks the slot and the tunnel
+# address (.3, .4, ...); box 1 on the same relay is not touched.
+_CONN_RELAY_ERR_RE = re.compile(r'^✗ (.{1,300})$', re.M)
+
+
+def _conn_validate_join_inputs(public_ip, private_addr):
+    """Strict check of the two addresses a joining box needs. Returns (ok, (pub, priv) | error).
+
+    Both come back as the normalised dotted form, which is what reaches the remote shell."""
+    try:
+        pub = ipaddress.ip_address((public_ip or '').strip())
+    except ValueError:
+        return False, 'This box\'s public IP is not a valid IPv4 address.'
+    if pub.version != 4 or not pub.is_global:
+        return False, 'This box\'s public IP must be a public IPv4 address.'
+    try:
+        priv = ipaddress.ip_address((private_addr or '').strip())
+    except ValueError:
+        return False, 'The relay\'s second private IP is not a valid IPv4 address.'
+    if (priv.version != 4 or not priv.is_private or priv.is_loopback or priv.is_link_local
+            or priv in ipaddress.ip_network('172.31.99.0/24')):
+        return False, ('The relay\'s second private IP must be a private address '
+                       '(10.x, 172.16-31.x or 192.168.x), not the tunnel network.')
+    return True, (str(pub), str(priv))
+
+
+def _conn_relay_error(out):
+    """The relay script's own `✗ ...` line, else the first 200 characters of the output."""
+    m = _CONN_RELAY_ERR_RE.search(out or '')
+    return m.group(1) if m else (out or '')[:200]
+
+
+def _conn_relay_remove_box(anchor_ip, ssh_user, box_pub):
+    """Best effort: free this box's slot on the relay. Returns (ok, message)."""
+    if not _CONN_WG_KEY_RE.fullmatch(box_pub or ''):
+        return False, 'no valid box key'
+    if not os.path.exists(_CONN_ANCHOR_KEY_PATH):
+        return False, 'the relay SSH key is not on this box'
+    ok, out = _conn_anchor_ssh(anchor_ip, ssh_user,
+                               'sudo bash ~/connectivity-anchor-bootstrap.sh remove-box %s' % box_pub,
+                               timeout=60)
+    return ok, ('' if ok else _conn_relay_error(out))
+
+
+_CONN_JOIN_MARKER_PATH = _CONN_ANCHOR_KEY_PATH + '.join-pending'
+
+
+def _startup_forget_relay_key_on_extra_box():
+    """Boot-time: a box that only shares a relay (slot 2 or more) must not hold the relay login.
+
+    The join deletes the key in a `finally`, which a console restart or power loss skips.
+    So at start-up: if settings say slot >= 2, or a join was in progress when the console
+    stopped, delete the key. Box 1 (slot 1 or no slot) keeps its key. Never raises."""
+    try:
+        a = (load_settings().get('connectivity_anchor') or {})
+        try:
+            slot = int(a.get('slot') or 1)
+        except (TypeError, ValueError):
+            slot = 1
+        pending = os.path.exists(_CONN_JOIN_MARKER_PATH)
+        if (slot >= 2 or pending) and os.path.exists(_CONN_ANCHOR_KEY_PATH):
+            _conn_forget_relay_key()
+            print("Startup migration: deleted the relay login from a box that only shares a relay",
+                  flush=True)
+        if pending:
+            os.remove(_CONN_JOIN_MARKER_PATH)
+    except Exception as e:
+        print("Startup migration: relay key cleanup error (non-fatal): %s" % e, flush=True)
+
+
+def _conn_forget_relay_key():
+    """Delete the relay login (the uploaded .key) from this box. Never raises."""
+    try:
+        if os.path.exists(_CONN_ANCHOR_KEY_PATH):
+            os.remove(_CONN_ANCHOR_KEY_PATH)
+    except Exception:
+        pass
+
+
+def _run_connectivity_join(anchor_ip, ssh_user, public_ip, private_addr):
+    """Add THIS box to a relay that already carries another box.
+
+    The relay login is a general key (the cloud's own login for the relay VM). A box that
+    only shares the relay must not keep it: a compromised box 2 could rewrite the relay and
+    cut off box 1 (and trap 2: each box re-asserting the relay from its own view). So it is
+    used for this one run and deleted at the end, whether the run worked or not. Only the
+    first box keeps its key; it is the one that re-asserts and frees places.
+
+    A restart or power loss in the middle of the run skips the `finally`. The marker file
+    tells the next start-up that this key belonged to a join (see
+    _startup_forget_relay_key_on_extra_box)."""
+    try:
+        try:
+            with open(_CONN_JOIN_MARKER_PATH, 'w') as _mf:
+                _mf.write('join in progress\n')
+        except Exception:
+            pass
+        _run_connectivity_join_inner(anchor_ip, ssh_user, public_ip, private_addr)
+    finally:
+        _conn_forget_relay_key()
+        try:
+            os.remove(_CONN_JOIN_MARKER_PATH)
+        except OSError:
+            pass
+
+
+def _run_connectivity_join_inner(anchor_ip, ssh_user, public_ip, private_addr):
+    st = _connectivity_provision_status
+    held_slot_key = None      # box key the relay holds a slot for, until this box is fully set up
+    try:
+        _conn_prov_log('Connecting to relay %s as %s…' % (anchor_ip, ssh_user))
+        ok, out = _conn_anchor_ssh(anchor_ip, ssh_user, 'echo relay-reachable', timeout=25)
+        if not ok:
+            st.update({'running': False, 'complete': True, 'error': 'Cannot SSH to the relay: %s' % out[:200]})
+            return
+        # The relay already runs a tunnel: use ITS port. Re-running setup with another port
+        # would redirect the alternate port to the wrong one and strand the box already there.
+        ok, out = _conn_anchor_ssh(anchor_ip, ssh_user, 'sudo wg show wg0 listen-port', timeout=25)
+        m = re.fullmatch(r'\s*(\d{1,5})\s*', out or '') if ok else None
+        if not m or not (1 <= int(m.group(1)) <= 65535):
+            st.update({'running': False, 'complete': True,
+                       'error': 'This relay has no running tunnel yet. Use Set Up Relay for the first box on a new relay.'})
+            return
+        wg_port = int(m.group(1))
+        _conn_prov_log('Updating the relay script (it carries the multi-box support)…')
+        setup_cmd = ("curl -fsSL '%s' -o ~/connectivity-anchor-bootstrap.sh && "
+                     "echo '%s  '$HOME'/connectivity-anchor-bootstrap.sh' | sha256sum -c - && "
+                     "chmod +x ~/connectivity-anchor-bootstrap.sh && "
+                     "sudo WG_PORT=%d bash ~/connectivity-anchor-bootstrap.sh setup"
+                     ) % (_CONN_ANCHOR_BOOTSTRAP_RAW, _CONN_ANCHOR_BOOTSTRAP_SHA256, wg_port)
+        ok, out = _conn_anchor_ssh(anchor_ip, ssh_user, setup_cmd, timeout=240)
+        if not ok:
+            _err = out[:300]
+            if 'sha256sum' in out.lower() or 'FAILED' in out:
+                _err = 'Anchor bootstrap integrity check failed (unexpected script contents) — aborted before running. %s' % _err
+            st.update({'running': False, 'complete': True, 'error': 'Anchor bootstrap failed: %s' % _err})
+            return
+        m = re.search(r'WireGuard public key\s*:\s*([A-Za-z0-9+/]{43}=)', out)
+        if not m:
+            st.update({'running': False, 'complete': True, 'error': 'Could not read the relay WireGuard key from the setup output.'})
+            return
+        anchor_pubkey = m.group(1)
+        kp_ok, priv, pub, kp_err = _conn_gen_box_keypair()
+        if not kp_ok:
+            st.update({'running': False, 'complete': True, 'error': kp_err})
+            return
+        _conn_prov_log('Asking the relay for this box\'s own address (%s)…' % public_ip)
+        # pub is a validated base64 WG key; private_addr is the normalised dotted form.
+        ok, out = _conn_anchor_ssh(
+            anchor_ip, ssh_user,
+            'sudo bash ~/connectivity-anchor-bootstrap.sh add-box %s --public-ip-private-addr %s' % (pub, private_addr),
+            timeout=60)
+        if not ok:
+            st.update({'running': False, 'complete': True,
+                       'error': 'The relay would not add this box: %s' % _conn_relay_error(out)})
+            return
+        held_slot_key = pub
+        mt = re.search(r'^Tunnel IP:\s*(172\.31\.99\.\d{1,3})\s*$', out, re.M)
+        ms = re.search(r'^Slot:\s*(\d{1,2})\s*$', out, re.M)
+        tun = mt.group(1) if mt else ''
+        if not (mt and ms) or _conn_box_wg_ip({'box_wg_ip': tun}) != tun or tun == _CONN_BOX_WG_IP:
+            # An older relay script ignores the new option and gives out .2: that is box 1's
+            # address, and using it would take box 1's place. Stop and free what was added.
+            _conn_relay_remove_box(anchor_ip, ssh_user, pub)
+            st.update({'running': False, 'complete': True,
+                       'error': 'The relay did not give this box its own tunnel address. Nothing was changed on this box.'})
+            return
+        _conn_prov_log('Relay gave this box slot %s (tunnel %s). Configuring the tunnel…' % (ms.group(1), tun))
+        cfg_ok, box_pub, err = _conn_configure_box_tunnel(anchor_ip, anchor_pubkey, wg_port,
+                                                          box_wg_ip=tun, keypair=(priv, pub))
+        if not cfg_ok:
+            _conn_relay_remove_box(anchor_ip, ssh_user, pub)
+            st.update({'running': False, 'complete': True, 'error': err})
+            return
+        settings = load_settings()
+        settings['connectivity_anchor'] = {
+            'anchor_ip': anchor_ip, 'anchor_pubkey': anchor_pubkey,
+            'wg_port': wg_port, 'box_pubkey': box_pub, 'provisioned': True,
+            'bootstrap_sha': _CONN_ANCHOR_BOOTSTRAP_SHA256,
+            # ops #1495: boxes 2..N on a shared relay. No ssh_user: this box keeps no relay login.
+            'slot': int(ms.group(1)), 'box_wg_ip': tun,
+            'public_ip': public_ip, 'relay_private_addr': private_addr,
+        }
+        save_settings(settings)
+        held_slot_key = None
+        _conn_prov_log('Done. Point this box\'s DNS names at %s. The tunnel is dialing — status will show connected shortly.' % public_ip)
+        st.update({'running': False, 'complete': True, 'error': ''})
+    except Exception as ex:
+        if held_slot_key:
+            try:
+                _conn_relay_remove_box(anchor_ip, ssh_user, held_slot_key)
+            except Exception:
+                pass
+        st.update({'running': False, 'complete': True, 'error': str(ex)[:300]})
+
+
+_CONN_BOX_LINE_RE = re.compile(r'^BOX\t(\d{1,2})\t(172\.31\.99\.\d{1,3})\t([0-9.]{7,15})\t([A-Za-z0-9+/]{8})$', re.M)
+
+
+def _conn_relay_admin(cmd):
+    """Run one fixed relay-script command as the first box. Returns (ok, output, error)."""
+    a = load_settings().get('connectivity_anchor') or {}
+    if (a.get('slot') or 1) > 1 or not a.get('anchor_ip'):
+        return False, '', 'Only the first box on a relay manages its places.'
+    if not os.path.exists(_CONN_ANCHOR_KEY_PATH):
+        return False, '', 'The relay login is not on this box. Use Set Up Relay with the .key file again.'
+    su = a.get('ssh_user') or 'ubuntu'
+    if not _CONN_SSH_USER_RE.fullmatch(su):
+        su = 'ubuntu'
+    ok, out = _conn_anchor_ssh(a['anchor_ip'], su, 'sudo bash ~/connectivity-anchor-bootstrap.sh %s' % cmd, timeout=60)
+    if not ok:
+        if 'Usage:' in (out or '') or 'No such file' in (out or ''):
+            return False, '', 'The relay needs updating first (Update Relay).'
+        return False, '', _conn_relay_error(out)
+    return True, out or '', ''
+
+
+@app.route('/api/connectivity/anchor/boxes')
+@login_required
+def connectivity_anchor_boxes_api():
+    ok, out, err = _conn_relay_admin('list-boxes')
+    if not ok:
+        return jsonify({'success': False, 'error': err}), 400
+    boxes = [{'slot': int(m.group(1)), 'tunnel_ip': m.group(2), 'relay_private_ip': m.group(3)}
+             for m in _CONN_BOX_LINE_RE.finditer(out)]
+    return jsonify({'success': True, 'boxes': boxes})
+
+
+@app.route('/api/connectivity/anchor/boxes/remove', methods=['POST'])
+@login_required
+def connectivity_anchor_boxes_remove_api():
+    data = request.get_json(silent=True) or {}
+    try:
+        slot = int(data.get('slot'))
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'error': 'The place must be a whole number.'}), 400
+    if not (2 <= slot <= 16):
+        return jsonify({'success': False, 'error': 'The place must be a whole number from 2 to 16.'}), 400
+    ok, out, err = _conn_relay_admin('remove-slot %d' % slot)
+    if not ok:
+        return jsonify({'success': False, 'error': err}), 400
+    return jsonify({'success': True, 'note': 'Place %d is free. Release that box\'s extra public IP in your cloud console.' % slot})
+
+
+@app.route('/api/connectivity/anchor/join', methods=['POST'])
+@login_required
+def connectivity_anchor_join_api():
+    if _connectivity_provision_status.get('running'):
+        return jsonify({'success': False, 'error': 'A provisioning run is already in progress.'}), 409
+    if (load_settings().get('connectivity_anchor') or {}).get('anchor_ip'):
+        return jsonify({'success': False, 'error': 'This box already has a relay. Disconnect it first.'}), 409
+    data = request.get_json(silent=True) or {}
+    anchor_ip = (data.get('anchor_ip') or '').strip()
+    ssh_user = (data.get('ssh_user') or 'ubuntu').strip()
+    ssh_key = data.get('ssh_private_key') or ''
+    ok, _p = _conn_validate_anchor_inputs(anchor_ip, None, 51820)
+    if not ok:
+        return jsonify({'success': False, 'error': _p}), 400
+    ok, addrs = _conn_validate_join_inputs(data.get('public_ip'), data.get('private_addr'))
+    if not ok:
+        return jsonify({'success': False, 'error': addrs}), 400
+    if not _CONN_SSH_USER_RE.fullmatch(ssh_user):
+        return jsonify({'success': False, 'error': 'SSH username has invalid characters.'}), 400
+    key_ok, key_err = _conn_write_anchor_key(ssh_key)
+    if not key_ok:
+        return jsonify({'success': False, 'error': key_err}), 400
+    _connectivity_provision_status.update({'running': True, 'complete': False, 'error': '', 'log': []})
+    threading.Thread(target=_run_connectivity_join,
+                     args=(anchor_ip, ssh_user, addrs[0], addrs[1]), daemon=True).start()
+    return jsonify({'success': True})
 
 
 # ── v10.1.10 — relay re-assert (console-path delivery for relay-side fixes) ────
@@ -19443,7 +20088,10 @@ def _run_connectivity_verify(settings):
         anchor = settings.get('connectivity_anchor') or {}
         result = {'ports': {}, 'target': '', 'mode': '', 'vantage': '', 'ts': int(time.time())}
         if anchor.get('anchor_ip'):
-            result['target'] = anchor['anchor_ip']
+            # ops #1495: with boxes sharing a relay, clients reach THIS box on its own
+            # public IP (the relay tells boxes apart by it); box 1 and older boxes keep
+            # the relay's main address.
+            result['target'] = anchor.get('public_ip') or anchor['anchor_ip']
             result['mode'] = 'relay'
             result['vantage'] = ("this box → the relay's public address — the exact path clients take "
                                  "(internet → cloud firewall/NSG → relay forward → tunnel → this box)")
@@ -22710,6 +23358,22 @@ def _alert_email_rejects(value):
     """Non-empty tokens in `value` that are NOT valid addresses — for error messages."""
     return [t for t in re.split(r'[,;\s]+', (value or '').strip())
             if t and not _safe_alert_email(t)]
+
+
+def _emailrelay_ensure_hardening(settings=None):
+    """ops #1103 (Lynis MAIL-8818, MAIL-8820): a relay deployed before this fix gets the quiet
+    banner and VRFY off. Idempotent; no-op without a relay. Best effort: never fails the caller."""
+    try:
+        settings = settings if settings is not None else load_settings()
+        if not settings.get('email_relay'):
+            return None
+        if subprocess.run(['which', 'postfix'], capture_output=True, timeout=10).returncode != 0:
+            return None
+        return mod_registry.emailrelay.ensure_hardening(
+            _MODULE_CTX, lambda m: print(f"[emailrelay] {m}", flush=True))
+    except Exception as e:
+        print(f"[emailrelay] banner and VRFY skipped: {e}", flush=True)
+        return None
 
 
 def _emailrelay_sync_root_alias(settings=None):
@@ -61702,6 +62366,36 @@ def _cloudtak_compose_run(cloudtak_dir, args, timeout=600):
         return 1, str(e)[:300]
 
 
+# ops #1614: `docker compose up -d` can lose a container it has just recreated. Seen on test12
+# (Ubuntu 24.04, Compose v5.8.0, CloudTAK 14.5.1 -> 14.6.0, Dec 1, 2026): "Container cloudtak-api-1
+# Recreated", then "Error response from daemon: No such container: <id>", exit 1. The Update rolled
+# back and the customer saw "failed, undone". Pressed again a minute later with nothing changed, it
+# worked. `up -d` converges: the second call creates or starts whatever the first one lost. So
+# this one daemon message gets one more try before the Update gives up and rolls back.
+_COMPOSE_LOST_CONTAINER_RE = re.compile(r'No such container: [0-9a-f]{12,64}', re.I)
+
+
+def _compose_up_lost_container(out):
+    """True when `docker compose up -d` output shows the daemon lost a container mid-start."""
+    return bool(out) and bool(_COMPOSE_LOST_CONTAINER_RE.search(str(out)))
+
+
+def _compose_up_with_retry(run_up, plog, wait=5, sleep=None):
+    """Run `run_up()` -> (rc, out). If it fails with the lost-container message, log it and run it
+    once more. Any other failure, and a second failure, is returned as it is so the caller's
+    rollback runs exactly as before. Returns (rc, out)."""
+    rc, out = run_up()
+    if rc != 0 and _compose_up_lost_container(out):
+        plog("  The Docker daemon lost a container while docker compose was starting it "
+             f"({_update_error_line(out)[:160]}). Trying docker compose up -d once more.")
+        (sleep or time.sleep)(wait)
+        rc2, out2 = run_up()
+        if rc2 == 0:
+            plog("  ✓ The second docker compose up -d worked.")
+        return rc2, out2
+    return rc, out
+
+
 def _cloudtak_legacy_minio_image(cloudtak_dir):
     """A LOCAL image that can still read .docker-store, or ''.
 
@@ -66955,7 +67649,11 @@ def run_cloudtak_update():
             _migrated_now = _had_minio_store and not _ssh_probe(remote_cfg, _r_store_sh, timeout=20)[0]
             plog("")
             plog("━━━ Restarting on the new build ━━━")
-            ok, out = _ssh_probe(remote_cfg, f"cd ~/CloudTAK && {dcc} up -d", timeout=1800)
+            def _remote_up():   # ops #1614: (rc, out) so the retry helper is shared with the local branch
+                _ok, _o = _ssh_probe(remote_cfg, f"cd ~/CloudTAK && {dcc} up -d", timeout=1800)
+                return (0 if _ok else 1), _o
+            _rrc, out = _compose_up_with_retry(_remote_up, plog)
+            ok = (_rrc == 0)
             if not ok:
                 # ops #133: same rollback as the local branch (ops #129), over SSH.
                 _why = _update_error_line(out) or 'docker compose up -d failed'
@@ -67099,7 +67797,8 @@ def run_cloudtak_update():
             _migrated_now = _had_minio_store and not os.path.isdir(os.path.join(cloudtak_dir, '.docker-store'))
             plog("")
             plog("━━━ Restarting on the new build ━━━")
-            _urc, _uout = _cloudtak_compose_run(cloudtak_dir, ['up', '-d'], timeout=1800)
+            _urc, _uout = _compose_up_with_retry(
+                lambda: _cloudtak_compose_run(cloudtak_dir, ['up', '-d'], timeout=1800), plog)   # ops #1614
             for _l in _uout.strip().splitlines()[-12:]:
                 plog(f"  {_l}")
             if _urc != 0:
@@ -74121,7 +74820,12 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
         #
         # LDAP MUST stay open: QR registration and EUD device bind authenticate non-admin
         # users against it (see the removal loop below, and HANDOFF-LDAP-AUTHENTIK).
-        user_visible_slugs = ['tak-portal', 'stream', 'mediamtx', 'ldap']
+        # ops #1550: the TAK Server sign-in application (the one Authentik sign-in for the admin page and
+        # WebTAK) must be open to every authenticated user: its policy is TAK's own group check
+        # (tak_ROLE_ADMIN gives the admin page, any other user gets WebTAK). Default-deny bound
+        # "Allow authentik Admins" to it after any console restart and locked regular users out (P0, Nov 29).
+        # Only this one slug is added; no wildcard, never "all apps".
+        user_visible_slugs = ['tak-portal', 'stream', 'mediamtx', 'ldap', 'tak-server-sso']   # = takserver_sso.SLUG (tests/test_takserver_sso_ops1550.py pins that)
         # Known admin-only slugs — kept only so the log says "restricted" rather than
         # "default-deny" for the ones we ship deliberately. Not a gate: the gate is the
         # allowlist above.
@@ -74244,6 +74948,20 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             app_slug = app.get('slug', '')
             app_pk = app.get('pk', '')
             app_name = app.get('name', '')
+
+            # ops #1550: a box that already ran the old default-deny holds a wrong "Allow authentik Admins"
+            # binding on the TAK sign-in app (the converge never removes a binding it made earlier).
+            # Take it off this one app, so a regular user can sign in to TAK Server.
+            if app_slug == 'tak-server-sso':
+                try:
+                    for _b in _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']:
+                        if ((_b.get('policy_obj') or {}).get('name') == policy_name):
+                            _api_delete(f'policies/bindings/{_b["pk"]}/')
+                            _log(f"  ✓ {app_name}: removed {policy_name!r}, the TAK sign-in is for every user")
+                except Exception as _e:
+                    ok = False
+                    _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
+                         f"regular users may not be able to sign in to TAK Server")
 
             # LDAP apps are matched by provider (above), so keep them out of default-deny
             # even when the slug is not the literal 'ldap'.
@@ -74669,6 +75387,14 @@ def _docker_port_guard_files(name, ports, allow_ips):
     Containers on the box's own Docker bridges keep access. The unit is WantedBy + PartOf
     docker.service, so the rules come back on every boot and every Docker restart.
     ops #672: IPv6 is covered too (INPUT, where Docker's [::] proxy traffic enters).
+    ops #1628: the bridge rules match by interface name. Each run asks Docker for the bridges
+    of its networks (https://docs.docker.com/reference/cli/docker/network/ls/ and
+    .../network/inspect/; bridge name option:
+    https://docs.docker.com/engine/network/drivers/bridge/#options) and refuses a docker0 /
+    br-* interface that is not one of them, before the name rules. The name rules stay for
+    Docker's own bridges: with bridge netfilter on, traffic between two containers of one
+    network also passes DOCKER-USER, so a network Docker makes after this script ran (the
+    guard is written before `compose up`) must work at once.
     """
     if not _PORT_GUARD_NAME_RE.match(name or ''):
         raise ValueError(f'bad port guard name: {name!r}')
@@ -74684,10 +75410,77 @@ def _docker_port_guard_files(name, ports, allow_ips):
         '# Docker port publishing skips ufw/firewalld; DOCKER-USER does not. Managed by infra-TAK, re-written on update.',
         'command -v iptables >/dev/null 2>&1 || { echo "infratak-port-guard: iptables not found" >&2; exit 1; }',
         f'C={chain}',
-        'iptables -w -N "$C" 2>/dev/null || iptables -w -F "$C" || exit 1',
     ]
+    # ops #1628: the docker0 / br-* interfaces that are NOT a bridge of a Docker network, in
+    # $NOTDOCKER. Docker lists a bridge under its own name (`com.docker.network.bridge.name`:
+    # docker0 for the default network, br-cloudtak-etl for the ETL runner) or as br-<first 12
+    # of the network id>. Asked on the daemon's own socket, with a time limit.
+    # A bridge Docker is just making may not be listed yet, so there are two looks 2 s apart
+    # and only a name both give is refused. Docker gives no answer: go by the name alone,
+    # Docker's own names stay and any other br-* is refused.
+    # The guard never waits for this. First run after boot (no chain yet): the chain is built
+    # at once and the refusals are put in afterwards (end of the script). Later runs: the
+    # looks come first and the chain is rebuilt after them, so the old rules hold meanwhile.
+    lines += r'''NETDIR=/sys/class/net
+dk() {
+  if command -v timeout >/dev/null 2>&1; then timeout 10 docker -H unix:///var/run/docker.sock "$@"
+  else docker -H unix:///var/run/docker.sock "$@"; fi
+}
+docker_bridges() {
+  _ids=$(dk network ls -q --no-trunc --filter driver=bridge 2>/dev/null) || return 1
+  [ -n "$_ids" ] || return 0
+  _out=$(dk network inspect -f '{{.Id}} {{index .Options "com.docker.network.bridge.name"}}' $_ids 2>/dev/null) || return 1
+  printf '%s\n' "$_out" | while read -r _id _nm; do
+    case "$_nm" in ""|"<no value>") printf 'br-%.12s\n' "$_id";; *) printf '%s\n' "$_nm";; esac
+  done
+}
+not_docker() {
+  set +f
+  _named=""
+  for _d in "$NETDIR"/docker0 "$NETDIR"/br-*; do
+    [ -e "$_d" ] && _named="$_named ${_d##*/}"
+  done
+  [ -n "$_named" ] || return 0
+  _listed=no; _real=""; _try=0
+  if command -v docker >/dev/null 2>&1; then
+    while :; do
+      if _real=$(docker_bridges); then _listed=yes; break; fi
+      _try=$((_try + 1)); [ "$_try" -lt 3 ] || break
+      sleep 2
+    done
+  fi
+  [ "$_listed" = yes ] || echo "infratak-port-guard: Docker did not list its networks, going by interface names" >&2
+  _real=" $(printf '%s' "$_real" | tr '\n' ' ') "
+  set -f
+  for _n in $_named; do
+    if [ "$_listed" = yes ]; then
+      case "$_real" in *" $_n "*) continue;; esac
+    else
+      case "$_n" in docker0|br-cloudtak-etl) continue;; esac
+      printf '%s\n' "$_n" | grep -Eq '^br-[0-9a-f]{12}$' && continue
+    fi
+    # iptables reads a last + as "any name that starts so": such a rule would take Docker's bridges too
+    case "$_n" in *+) echo "infratak-port-guard: interface name ends in +, left as it is" >&2; continue;; esac
+    printf '%s\n' "$_n"
+  done
+}
+look_twice() {
+  _a=$(not_docker)
+  [ -n "$_a" ] || return 0
+  sleep 2
+  _b=" $(not_docker 2>/dev/null | tr '\n' ' ') "
+  set -f
+  for _n in $_a; do
+    case "$_b" in *" $_n "*) printf '%s\n' "$_n"; printf 'infratak-port-guard: %s is not a Docker bridge, refused\n' "$_n" >&2;; esac
+  done
+}
+FIRST=""; iptables -w -S "$C" >/dev/null 2>&1 || FIRST=1
+NOTDOCKER=""; [ -n "$FIRST" ] || NOTDOCKER=$(look_twice)
+set -f'''.splitlines()
+    lines += ['iptables -w -N "$C" 2>/dev/null || iptables -w -F "$C" || exit 1']
     lines += [f'iptables -w -A "$C" -s {ip} -j RETURN || exit 1' for ip in _ips]
     lines += [
+        'for i in $NOTDOCKER; do iptables -w -A "$C" -i "$i" -j DROP || exit 1; done',
         'iptables -w -A "$C" -i docker0 -j RETURN || exit 1',
         'iptables -w -A "$C" -i br-+ -j RETURN || exit 1',
         'iptables -w -A "$C" -j DROP || exit 1',
@@ -74719,6 +75512,7 @@ def _docker_port_guard_files(name, ports, allow_ips):
         '  command -v ip6tables >/dev/null 2>&1 || { echo "infratak-port-guard: ip6tables not found" >&2; exit 1; }',
         '  ip6tables -w -N "$C" 2>/dev/null || ip6tables -w -F "$C" || exit 1',
         '  ip6tables -w -A "$C" -i lo -j RETURN || exit 1',
+        '  for i in $NOTDOCKER; do ip6tables -w -A "$C" -i "$i" -p tcp -j REJECT --reject-with tcp-reset || exit 1; done',
         '  ip6tables -w -A "$C" -i docker0 -j RETURN || exit 1',
         '  ip6tables -w -A "$C" -i br-+ -j RETURN || exit 1',
         '  ip6tables -w -A "$C" -p tcp -j REJECT --reject-with tcp-reset || exit 1',
@@ -74740,6 +75534,19 @@ def _docker_port_guard_files(name, ports, allow_ips):
         '  for p in $(ip6tables -w -S INPUT | sed -n "/ -j $C\\$/s/.*--dport \\([0-9][0-9]*\\).*/\\1/p"); do',
         '    case "$KEEP" in *" $p "*) ;; *) ip6tables -w -D INPUT -p tcp --dport "$p" -j "$C" || exit 1;; esac',
         '  done',
+        'fi',
+    ]
+    # ops #1628: first run after boot. The guard above stands; now look, and put each refusal
+    # in at the place the rebuild gives it (after the allowed addresses; IPv6: after lo).
+    lines += [
+        'if [ -n "$FIRST" ]; then',
+        '  NOTDOCKER=$(look_twice)',
+        f'  n={len(_ips) + 1}',
+        '  for i in $NOTDOCKER; do iptables -w -I "$C" "$n" -i "$i" -j DROP || exit 1; n=$((n + 1)); done',
+        '  if [ -e /proc/net/if_inet6 ]; then',
+        '    n=2',
+        '    for i in $NOTDOCKER; do ip6tables -w -I "$C" "$n" -i "$i" -p tcp -j REJECT --reject-with tcp-reset || exit 1; n=$((n + 1)); done',
+        '  fi',
         'fi',
     ]
     script = '\n'.join(lines) + '\n'
@@ -74797,7 +75604,10 @@ def _remote_docker_port_guard(deploy_cfg, settings, name, ports, log_fn=None, ex
         f'$S iptables -w -C DOCKER-USER -p tcp -m conntrack --ctorigdstport {_p0} --ctdir ORIGINAL -j {_chain} && '
         # ops #672: and the IPv6 jump, on a kernel that has IPv6 (the script skips it otherwise)
         f'{{ [ ! -e /proc/net/if_inet6 ] || $S ip6tables -w -C INPUT -p tcp --dport {_p0} -j {_chain}; }} && '
-        'echo "GUARD_OK had=$had"'
+        # ops #1628: after the OK line, name the interfaces the guard refused because they are
+        # not Docker's. Inside the && chain, so a failed step still ends non-zero with its reason.
+        '{ echo "GUARD_OK had=$had"; '
+        f"$S iptables -w -S {_chain} 2>/dev/null | sed -n 's/^-A [^ ]* -i \\([^ ]*\\) -j DROP$/NOTDOCKER \\1/p'; true; }}"
     )
     ok, out = _module_run(deploy_cfg, cmd, timeout=60)
     good = ok and 'GUARD_OK' in (out or '')
@@ -74807,6 +75617,12 @@ def _remote_docker_port_guard(deploy_cfg, settings, name, ports, log_fn=None, ex
             _log(f"  ✓ Port {ports_txt} locked to the console ({', '.join(_ips)}) in DOCKER-USER, IPv6 refused (kept across reboot)")
         else:
             _log(f"  ⚠ Port {ports_txt} dropped for every source: no console IP found. Set Settings → Server IP.")
+        # the names come from the remote box: show only what an interface name can hold
+        _refused = sorted({_ln[10:].strip() for _ln in (out or '').splitlines()
+                           if _ln.startswith('NOTDOCKER ') and re.match(r'^[A-Za-z0-9_.@+-]{1,15}$', _ln[10:].strip())})[:8]
+        if _refused:
+            _log(f"  ⚠ {', '.join(_refused)} on this host is not a Docker bridge: port {ports_txt} is refused for "
+                 "what comes in on it, except from the console and your other module hosts.")
     else:
         _log(f"  ✗ Could not lock port {ports_txt} to the console: {(out or '').strip()[-300:]}")
     return good, good and 'had=no' in (out or '')
@@ -74854,6 +75670,165 @@ def _remote_module_peer_ips(settings, own_key):
             except (OSError, ValueError):
                 pass
     return sorted(out)
+
+
+def _remote_console_ssh_ip(deploy_cfg):
+    """ops #1529: this console's IPv4 as the remote module host sees it over SSH ($SSH_CLIENT),
+    or '' when the session does not show one (the SSH run failed, or it went over IPv6).
+
+    SSH, Caddy's upstream, the console's API calls and TAK Server's LDAP bind all go to the same
+    `remote.host`, so they leave this box from the same address. For a console that reaches the
+    remote host on a private address this is that private address, where Settings → Server IP
+    is the public one. It is the one source that is proved to reach the remote host."""
+    _ok, _out = _module_run(deploy_cfg, 'echo "SSHSRC ${SSH_CLIENT%% *}"', timeout=20)
+    for _ln in (_out or '').splitlines():
+        if _ln.startswith('SSHSRC '):
+            try:
+                return str(ipaddress.IPv4Address(_ln[7:].strip()))
+            except ValueError:
+                pass
+    return ''
+
+
+def _remote_console_allow_ips(deploy_cfg, settings, extra_allow=(), ssh_ip=None):
+    """ops #1529: IPv4s that may reach the console-only ports of a remote module host, for its
+    HOST firewall (ufw / firewalld). The same list the port guard uses
+    (_remote_docker_port_guard): the console as the remote box sees it over SSH ($SSH_CLIENT,
+    right for a console that reaches it on a private address), Settings → Server IP, and
+    `extra_allow` (peer module hosts). Sorted, no repeats; anything that is not an IPv4
+    address is left out, so nothing but digits and dots reaches a shell line.
+    `ssh_ip`: the answer of _remote_console_ssh_ip when the caller already has it."""
+    allow = [_remote_console_ssh_ip(deploy_cfg) if ssh_ip is None else ssh_ip]
+    allow.append(_fedhub_caddy_source_ip(settings) or '')
+    allow.extend(extra_allow or ())
+    _ips = set()
+    for _a in allow:
+        try:
+            _ips.add(str(ipaddress.IPv4Address(_a)))
+        except ValueError:
+            pass
+    return sorted(_ips)
+
+
+# ops #1529: the ports of a remote Authentik that only the console (and a peer module host)
+# may reach through the remote box's own firewall. 9443 is refused for everyone (v0.9.12).
+REMOTE_AUTHENTIK_HOST_FW_PORTS = (389, 636, 9090)
+
+
+def _remote_authentik_host_fw_sh(allow_ips):
+    """ops #1529: shell for the remote Authentik box's own firewall (ufw or firewalld).
+
+    This firewall is the second gate behind the DOCKER-USER port guard (ops #631) and gets the
+    same kinds of sources as the port guard (_remote_console_allow_ips):
+      * each address in `allow_ips` may reach 389, 636 and 9090;
+      * a port rule for those ports that names no source is removed;
+      * no address at all: no allow rule, same as the port guard.
+    The rules are written and ufw / firewalld is left on or off as it is. This shell never
+    turns a firewall on and never opens SSH: ops #1621, it used to allow only 22/tcp before
+    `ufw --force enable`, which shut the console out of a box whose sshd listens on another
+    port. The deploy turns the firewall on first with _module_fw_ensure_active (it allows
+    the configured SSH port and the port the session came in on), then calls this.
+    Each tool that is on the box prints one line, `INFRATAK_FW <ufw|firewalld> <on|off>`, so
+    the caller can say what is true: a box with no firewall tool prints none.
+    `allow_ips` are re-checked as IPv4 here. NON-ROOT-COMMANDS: ufw, firewall-cmd."""
+    ips = sorted({str(ipaddress.IPv4Address(ip)) for ip in allow_ips})
+    ports = REMOTE_AUTHENTIK_HOST_FW_PORTS
+    # ufw takes the first rule that matches. A deny left by an earlier deploy would sit above
+    # an allow added now (a new console or peer address), so each deny is removed first and
+    # put back after the allow rules.
+    ufw = [f'sudo ufw delete allow {p}/tcp 2>/dev/null' for p in ports]
+    ufw += [f'sudo ufw delete deny {p}/tcp 2>/dev/null' for p in ports]
+    ufw += [f'sudo ufw allow from {ip} to any port {p} proto tcp 2>/dev/null'
+            for ip in ips for p in ports]
+    # The box's OWN Docker bridges keep access, by the same interface match the port guard uses
+    # (`-i docker0` and `-i br-+` RETURN in _docker_port_guard_files). Without it ufw is
+    # stricter than the guard: a call from a container to the box's own address that Docker
+    # does not DNAT enters through INPUT, where ufw decides. That is a container on the network
+    # of the published one (seen on a two-VM cell with Docker 29: HTTP 200 on 9090 with the old
+    # rule that named no source, no answer once that rule was gone), and on older Docker, whose
+    # nat DOCKER chain returns for every bridge, each container on the box (assumed, not seen
+    # on a box). The rule names the interface, not an address range, so a packet that comes in
+    # on the box's network card does not match it (one exception: a bridge an operator made
+    # and named br-something; the port guard looks at that case by itself, ops #1628, this
+    # rule does not). `br-+` is iptables' own
+    # wildcard. `to 0.0.0.0/0` keeps the rule to IPv4: over IPv6 the ports stay refused for
+    # every interface, as before. Checked with `ufw --dry-run` on Ubuntu 22.04 (ufw 0.36.1):
+    # one line, `-A ufw-user-input -i br-+ -p tcp -m multiport --dports ... -j ACCEPT`, and
+    # none for ufw6-user-input. https://docs.docker.com/engine/network/packet-filtering-firewalls/
+    ufw += [f'sudo ufw allow in on {i} to 0.0.0.0/0 port {",".join(str(p) for p in ports)} proto tcp 2>/dev/null'
+            for i in ('docker0', 'br-+')]
+    ufw += [f'sudo ufw deny {p}/tcp 2>/dev/null' for p in ports + (9443,)]
+    ufw += ['sudo ufw reload 2>/dev/null']
+    ufw += ['if sudo ufw status 2>/dev/null | grep -q "^Status: active"; '
+            'then echo "INFRATAK_FW ufw on"; else echo "INFRATAK_FW ufw off"; fi']
+    fwd = [f'sudo firewall-cmd --permanent --remove-port={p}/tcp 2>/dev/null' for p in ports]
+    fwd += [f'sudo firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address={ip} '
+            f'port port={p} protocol=tcp accept" 2>/dev/null' for ip in ips for p in ports]
+    fwd += ['sudo firewall-cmd --reload 2>/dev/null']
+    fwd += ['if systemctl is-active --quiet firewalld 2>/dev/null; '
+            'then echo "INFRATAK_FW firewalld on"; else echo "INFRATAK_FW firewalld off"; fi']
+    return ('command -v ufw >/dev/null 2>&1 && (' + '; '.join(ufw) + '); '
+            'command -v firewall-cmd >/dev/null 2>&1 && (' + '; '.join(fwd) + '); true')
+
+
+def _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=True):
+    """ops #1529: write the remote Authentik box's host firewall rules
+    (_remote_authentik_host_fw_sh) for the console and the peer module hosts, and say what
+    happened. Returns the addresses when the rules were written, None when nothing was written
+    (the run failed, the box has no ufw and no firewalld, or the case below).
+
+    enable=True (the deploy): the box's firewall is turned on first, with the shared helper
+    _module_fw_ensure_active (ops #630). It allows the SSH port from the module's settings AND
+    the port this session came in on before it turns the firewall on (ops #1621: the old step
+    allowed only 22 and shut the console out of a box with sshd on another port). If it cannot
+    turn the firewall on, the rules are still written, the log says the firewall is off, and
+    nothing is enabled by hand.
+
+    enable=False is a box that is already in service. There the rules are only replaced when
+    the SSH session shows this console's address (_remote_console_ssh_ip), the one source that
+    is proved to reach the box. Without it the list could be Settings → Server IP alone, the
+    public address, and a console that reaches the box on a private address would be shut out
+    of a firewall that let it in before. So: no change, and a line that says so."""
+    ssh_ip = _remote_console_ssh_ip(deploy_cfg)
+    if not enable and not ssh_ip:
+        plog(f"  ⚠ {AK_ACTION_NEEDED} the SSH session did not show this console's IPv4 address, so "
+             "the remote host's firewall rules for 389/636/9090 are left as they are (a rule that "
+             "names no source can remain). Reach the remote host over IPv4, then press Update "
+             "config again.")
+        return None
+    ips = _remote_console_allow_ips(
+        deploy_cfg, settings, extra_allow=_remote_module_peer_ips(settings, 'authentik_deployment'),
+        ssh_ip=ssh_ip)
+    if enable:
+        _act_ok, _be, _act_msg = _module_fw_ensure_active(deploy_cfg, log_fn=plog)
+        if not _act_ok:
+            plog(f"  ⚠ The firewall on the remote host is not on: {_act_msg}. The rules are written "
+                 "anyway and apply when it is turned on. The port lock limits 389/636/9090 now.")
+    # One ufw call takes up to about a second on a small box, and there are 13 or more.
+    ok, out = _module_run(deploy_cfg, _remote_authentik_host_fw_sh(ips), timeout=120)
+    if not ok:
+        plog(f"⚠ Could not write the remote host's firewall rules for 389/636/9090: {(out or '').strip()[-200:]}")
+        return None
+    # What the box said it has: {'ufw': 'on'}, {'firewalld': 'off'}, or {} for no firewall tool.
+    tools = {}
+    for _ln in (out or '').splitlines():
+        _w = _ln.split()
+        if len(_w) == 3 and _w[0] == 'INFRATAK_FW' and _w[1] in ('ufw', 'firewalld') and _w[2] in ('on', 'off'):
+            tools[_w[1]] = _w[2]
+    if not tools:
+        plog("  No ufw or firewalld on the remote host: no host firewall rule was written. "
+             "The port lock alone limits 389/636/9090.")
+        return None
+    names = ', '.join(sorted(tools))
+    if not ips:
+        plog("⚠ No console address found (SSH session or Settings → Server IP): 389/636/9090 stay "
+             "closed in the remote host's firewall. Fill Settings → Server IP.")
+    elif 'on' in tools.values():
+        plog(f"✓ Firewall hardened ({names}): 389/636/9090 source-scoped to {', '.join(ips)}; 9443 denied")
+    else:
+        plog(f"  Rules for 389/636/9090 (source-scoped to {', '.join(ips)}) are written, but {names} is "
+             "off on the remote host: they apply when it is turned on. The port lock limits the ports now.")
+    return ips
 
 
 def _remote_authentik_port_guard(deploy_cfg, settings, log_fn=None):
@@ -77407,6 +78382,13 @@ def authentik_uninstall():
             steps.append('Regenerated Caddyfile + reloaded Caddy')
         except Exception as caddy_err:
             steps.append(f'Caddy regen warning (non-fatal): {caddy_err}')
+    # ops #1550: the sign-in block for TAK Server points at an Authentik that no longer exists.
+    try:
+        _sso_res = _tak_sso_authentik_removed(lambda m: steps.append(str(m).strip()[:160]))
+        if _sso_res:
+            steps.append('Single sign-on for TAK Server: ' + (('turned off, TAK Server restarted once' if _sso_res.get('changed') else 'was already off') if _sso_res.get('ok') else 'could not be turned off (see the console log)'))
+    except Exception as _sso_e:
+        steps.append(f'Single sign-on clean-up warning (non-fatal): {_tak_sso_why(_sso_e)}')
     authentik_deploy_log.clear()
     authentik_deploy_status.update({'running': False, 'complete': False, 'error': False})
     _update_boot_stagger_service()
@@ -79477,48 +80459,22 @@ networks:
     _caddy_apply_and_verify(plog, 'Authentik', (), settings)
 
     # v0.9.12 — remote Authentik firewall (security-hardened):
-    #   * 9090/9443 (Authentik HTTP/HTTPS): NOT opened publicly. Compose
-    #     binds these to 127.0.0.1 on the remote; Caddy on the remote
-    #     proxies them via the public FQDN (Authentik admin UI is reachable
-    #     at https://authentik.example.com → Caddy → loopback 9000).
-    #   * 389/636 (LDAP outpost): SOURCE-SCOPED to the console source IP
-    #     only. TAK Server on the console host queries the LDAP outpost
-    #     directly via `ldap://{remote_host}:389`, so we keep these reachable
-    #     from exactly that one IP — not from the general internet.
-    #   * Fallback (no source IP detected): legacy public-open behaviour,
-    #     so existing installs that don't have settings.server_ip filled
-    #     in keep working until the operator sets it.
-    _console_src_ip = _fedhub_caddy_source_ip(settings)
-    if _console_src_ip:
-        _ufw_block = (
-            'command -v ufw >/dev/null 2>&1 && (sudo ufw allow 22/tcp 2>/dev/null; '
-            f'sudo ufw allow from {_console_src_ip} to any port 389 proto tcp 2>/dev/null; '
-            f'sudo ufw allow from {_console_src_ip} to any port 636 proto tcp 2>/dev/null; '
-            f'sudo ufw allow from {_console_src_ip} to any port 9090 proto tcp 2>/dev/null; '
-            'sudo ufw deny 389/tcp 2>/dev/null; sudo ufw deny 636/tcp 2>/dev/null; '
-            'sudo ufw deny 9443/tcp 2>/dev/null; '
-            'sudo ufw --force enable 2>/dev/null; sudo ufw reload 2>/dev/null); '
-            'command -v firewall-cmd >/dev/null 2>&1 && ('
-            f'sudo firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address={_console_src_ip} port port=389 protocol=tcp accept" 2>/dev/null; '
-            f'sudo firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address={_console_src_ip} port port=636 protocol=tcp accept" 2>/dev/null; '
-            f'sudo firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address={_console_src_ip} port port=9090 protocol=tcp accept" 2>/dev/null; '
-            'sudo firewall-cmd --reload 2>/dev/null); true'
-        )
-        plog(f"✓ Firewall hardened: 389/636/9090 source-scoped to console IP {_console_src_ip}; 9443 denied")
-    else:
-        _ufw_block = (
-            'command -v ufw >/dev/null 2>&1 && (sudo ufw allow 22/tcp 2>/dev/null; '
-            'sudo ufw allow 389/tcp 2>/dev/null; sudo ufw allow 636/tcp 2>/dev/null; '
-            'sudo ufw allow 9090/tcp 2>/dev/null; '
-            'sudo ufw deny 9443/tcp 2>/dev/null; '
-            'sudo ufw --force enable 2>/dev/null; sudo ufw reload 2>/dev/null); '
-            'command -v firewall-cmd >/dev/null 2>&1 && (sudo firewall-cmd --permanent --add-port=389/tcp 2>/dev/null; '
-            'sudo firewall-cmd --permanent --add-port=636/tcp 2>/dev/null; '
-            'sudo firewall-cmd --permanent --add-port=9090/tcp 2>/dev/null; '
-            'sudo firewall-cmd --reload 2>/dev/null); true'
-        )
-        plog("⚠ No console source IP set (Settings → Server IP) — 389/636/9090 left public. Fill Server IP to enable source-scoping.")
-    _module_run(deploy_cfg, _ufw_block, timeout=20)
+    #   * 9443 (Authentik HTTPS): NOT opened. Compose binds it to 127.0.0.1 on the remote.
+    #   * 9090 (Caddy's upstream and the console's API calls) and 389/636 (LDAP outpost;
+    #     TAK Server on the console host binds `ldap://{remote_host}:389`): SOURCE-SCOPED
+    #     to the console (and a peer module host), never the general internet.
+    #   * ops #1529: the addresses are the port guard's kinds of sources (the console as
+    #     this box sees it over SSH, Settings → Server IP, peer module hosts).
+    _remote_authentik_host_fw(deploy_cfg, settings, plog)
+    # ops #1621: the step above ends with a firewall reload (and may have just started
+    # firewalld). On a firewalld that uses the iptables backend a reload can clear DOCKER-USER,
+    # and the port lock's service starts again only with Docker. The lock was written before the
+    # containers started; write it once more, so it has the last word, as Update config does.
+    # Safe to repeat: the guard rewrites its own chain.
+    _ak_guard2_ok, _ = _remote_authentik_port_guard(deploy_cfg, settings, log_fn=plog)
+    if not _ak_guard2_ok:
+        plog("  ⚠ The port lock for 389/636/9090/9443 could not be written again after the "
+             "firewall step. Press Update config on the Authentik page to write it.")
 
     # v0.9.30: stamp settings.authentik_trusted_proxy_cidrs_fix so the fail2ban
     # Marketplace install can pass its prereq guard in the same session as this
@@ -79549,6 +80505,16 @@ networks:
     else:
         plog("  ⚠ FQDN or token missing — skipping console app registration")
 
+    # ops #1613: the compose above ships the LDAP outpost on the inside route, which fails every
+    # password bind on Authentik 2026.x. Caddy now serves the name (Step 8), so move it. No TAK
+    # needed yet (require_tak=False): the deploy's own bind checks and a TAK deploy after it
+    # need the move. A name with no DNS/certificate yet is skipped and retried by the TAK
+    # deploy, Connect LDAP and the 10-minute monitor.
+    try:
+        _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=False)
+    except Exception as _rte:
+        plog(f"  ⚠ LDAP routing move on {host} skipped (non-fatal): {str(_rte)[:120]}")
+
     plog("")
     plog("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
     plog(f"🎉 Authentik deployed on remote host {host}!")
@@ -79570,6 +80536,12 @@ def _run_authentik_reconfigure_remote(settings, deploy_cfg, plog, issues=None, n
         return
     plog("\u2501\u2501\u2501 Reconfigure: Remote Authentik (no local ~/authentik) \u2501\u2501\u2501")
     plog(f"  Target: {host}")
+    # ops #1529: give the box's own firewall the port guard's sources. This is the road for a box
+    # deployed earlier (a new Deploy starts Authentik from empty). ufw stays on or off as it is.
+    # It runs BEFORE the port guard: it ends with a firewall reload, and on a firewalld that
+    # uses the iptables backend a reload can clear DOCKER-USER (not seen on a box). The guard is
+    # written after it, so the guard has the last word.
+    _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=False)
     # ops #631: (re)lock 9090 and LDAP 389/636 to the console before compose up.
     _remote_authentik_port_guard(deploy_cfg, settings, log_fn=plog)
     _module_run(deploy_cfg, 'cd ~/authentik && docker compose up -d 2>&1', timeout=120, log_fn=plog)
@@ -80518,10 +81490,16 @@ def _detect_authentik_ldap_spiral(plog=None):
     return spiraling, evidence
 
 
-def _rewrite_ldap_compose_to_fqdn(compose_text, fqdn):
+def _rewrite_ldap_compose_to_fqdn(compose_text, fqdn, host_gateway=True, verify_tls=False):
     """Rewrite the `ldap:` service block in docker-compose.yml so the LDAP outpost
     routes via Caddy/FQDN: sets `AUTHENTIK_HOST: https://<fqdn>` and ensures
     `extra_hosts: - "<fqdn>:host-gateway"` is present. Returns (new_text, image_seen).
+
+    host_gateway=False (ops #1613, Authentik on a second server): only the AUTHENTIK_HOST
+    line changes. Caddy runs on the console, not on that host, so mapping the name to
+    that host's own docker gateway would send the outpost to nothing. verify_tls=True also
+    sets `AUTHENTIK_INSECURE: "false"` in that block, so the outpost checks the certificate
+    of the name it now reaches over the network (one server: loopback, no need).
 
     Crash-safe and idempotent:
       - Pre-scans the LDAP block in one pass to detect (a) block boundaries,
@@ -80573,7 +81551,7 @@ def _rewrite_ldap_compose_to_fqdn(compose_text, fqdn):
             continue
         if 'image: ghcr.io/goauthentik/ldap' in line:
             new_lines.append(line)
-            if not ldap_has_extra_hosts and not extra_hosts_inserted:
+            if host_gateway and not ldap_has_extra_hosts and not extra_hosts_inserted:
                 new_lines.append('    extra_hosts:\n')
                 new_lines.append(f'      - "{fqdn}:host-gateway"\n')
                 extra_hosts_inserted = True
@@ -80581,6 +81559,10 @@ def _rewrite_ldap_compose_to_fqdn(compose_text, fqdn):
         if 'AUTHENTIK_HOST:' in line:
             indent = line[:len(line) - len(line.lstrip())]
             new_lines.append(f'{indent}AUTHENTIK_HOST: {_pub_url(fqdn)}\n')
+            continue
+        if verify_tls and 'AUTHENTIK_INSECURE:' in line:
+            indent = line[:len(line) - len(line.lstrip())]
+            new_lines.append(f'{indent}AUTHENTIK_INSECURE: "false"\n')
             continue
         new_lines.append(line)
     return ''.join(new_lines), True
@@ -80850,6 +81832,278 @@ def _ldap_fqdn_move_failed(fqdn, cert_sha256, outcome, now=None):
         return 0
 
 
+_LDAP_INTERNAL_ROUTE_LINE = 'AUTHENTIK_HOST: http://authentik-server-1:9000'
+
+
+def _remote_authentik_cfg():
+    """The Authentik deployment config when Authentik runs on a SECOND server (ops #1613),
+    else None. The same test `_test_ldap_bind` and `_get_authentik_upstream` use."""
+    try:
+        cfg = _get_module_deployment_config(load_settings(), 'authentik_deployment')
+    except Exception:
+        return None
+    if cfg.get('target_mode') == 'remote' and (cfg.get('remote', {}).get('host') or '').strip():
+        return cfg
+    return None
+
+
+def _remote_ldap_route_hint(ak_cfg=None):
+    """One plain sentence for a failed LDAP sign-in check: '' unless Authentik is on a second
+    server and its LDAP outpost still runs on the inside route (ops #1613). On Authentik
+    2026.x that route fails every password bind ('exceeded stage recursion depth') while
+    certificate clients, which only need the service account, keep working."""
+    ak_cfg = ak_cfg or _remote_authentik_cfg()
+    if not ak_cfg:
+        return ''
+    try:
+        ok, out = _module_run(ak_cfg, 'cat ~/authentik/docker-compose.yml', timeout=20)
+    except Exception:
+        return ''
+    if not ok or _LDAP_INTERNAL_ROUTE_LINE not in (out or ''):
+        return ''
+    host = (ak_cfg.get('remote', {}).get('host') or '').strip()
+    name = _get_authentik_host(load_settings()) or 'the Authentik name'
+    return (f"The LDAP part of Authentik on {host} still uses the inside route (http://authentik-server-1:9000), "
+            f"which fails every password sign-in. The console moves it to https://{name} when that name has a "
+            f"DNS record and a valid certificate and {host} can reach it on port 443. "
+            f"Fix those, then press Resync LDAP to TAK Server.")
+
+
+_REMOTE_LDAP_MOVE_LOCK = threading.Lock()
+_FQDN_SAFE_RE = re.compile(r'^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$')
+
+
+def _ensure_remote_authentik_ldap_outpost_on_fqdn(plog, ak_cfg, require_tak=True, force=False, quiet_repeats=False):
+    """ops #1613: `_ensure_authentik_ldap_outpost_on_fqdn` for Authentik on a SECOND server.
+
+    The remote compose is written with the outpost on the inside route
+    (`AUTHENTIK_HOST: http://authentik-server-1:9000`). On Authentik 2026.x that route fails
+    every password bind with 'exceeded stage recursion depth', so nobody can sign in to TAK
+    Server with a password and QR enrollment fails; certificate clients keep working. The
+    one-server move never ran here: `~/authentik` does not exist on the console.
+
+    Same steps as the one-server move, run over SSH, with the same checks, wait and way back:
+      - only the exact inside-route line moves; an operator's own https line is left alone;
+      - the name needs a DNS A record and a valid certificate on the console's Caddy
+        (`_ldap_outpost_fqdn_precheck`), and the second server must reach it on 443 and
+        trust that certificate (curl without -k, run on that server);
+      - a failed move backs off (`_ldap_fqdn_move_backoff`); force skips the back-off only;
+      - the outpost must connect its websocket within 2 minutes, else the old compose is put
+        back and the container recreated.
+    Differences, each because the hop now crosses the network: no `extra_hosts` line (Caddy is
+    on the console, not on that host) and the outpost verifies Caddy's certificate
+    (`AUTHENTIK_INSECURE: "false"`; its token and every password bind travel that hop).
+    One move at a time in this console (monitor, deploy and Connect LDAP can overlap).
+    After any recreate TAK Server is healed the way the one-server monitor does (a recreated
+    outpost leaves TAK's 8443 side without groups, ops #1000)."""
+    import tempfile
+    _skip_state = _ensure_remote_authentik_ldap_outpost_on_fqdn
+
+    def _skip(msg):
+        if quiet_repeats:
+            if getattr(_skip_state, '_last_skip', None) == msg:
+                return
+            _skip_state._last_skip = msg
+        plog(msg)
+
+    host = (ak_cfg.get('remote', {}).get('host') or '').strip()
+    compose_rel = '~/authentik/docker-compose.yml'
+
+    def _put_compose(text):
+        """Write `text` to the compose on the second server through a 0600 temp file (`cat >`
+        keeps the target's owner and mode; the temp copy is removed whatever happens), then
+        read it back: a truncated write (full disk) is not accepted. Returns (ok, output)."""
+        fd, tmp = tempfile.mkstemp(prefix='infratak-ldap-move-', suffix='.yml')
+        _rtmp = f'/tmp/{os.path.basename(tmp)}'
+        try:
+            with os.fdopen(fd, 'w') as _f:
+                _f.write(text if text.endswith('\n') else text + '\n')
+            _ok, _out = _module_copy(ak_cfg, tmp, _rtmp)
+            if not _ok:
+                return False, _out
+            _ok, _out = _module_run(ak_cfg, f'cat {_rtmp} > {compose_rel}; rc=$?; rm -f {_rtmp}; exit $rc', timeout=30)
+            if not _ok:
+                return False, _out
+            _ok, _back = _module_run(ak_cfg, f'cat {compose_rel}', timeout=30)
+            if not _ok or (_back or '').strip() != text.strip():
+                return False, 'the compose on the second server does not match what was written'
+            return True, ''
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    def _recreate(holder):
+        return _ak_module_compose(ak_cfg, 'cd ~/authentik && docker compose up -d --no-deps --force-recreate ldap 2>&1',
+                                  holder, plog, timeout=90)
+
+    def _tak_heal(why):
+        # The outpost was recreated (a move, or a move plus its rollback): TAK clients that
+        # connected meanwhile hold no groups. Ask for the heal and carry it out now unless a
+        # console update is running (its own last step does it).
+        if not os.path.exists('/opt/tak'):
+            return
+        try:
+            _tak_ldap_recycle_request(f'remote LDAP routing {why}', need_groups=True)
+            _tak_recycle_after_ldap_outage(plog, f'remote LDAP routing {why}', check_outpost=False)
+        except Exception as _e:
+            plog(f"  TAK LDAP recycle error (non-fatal): {_e}")
+
+    def _rollback(old_text, backup, recreate=True):
+        """Put the old compose back and (recreate=True) recreate the outpost; every step's result
+        is checked and a failure is said out loud with the way back by hand. recreate=False when
+        the container was never touched: a restart for nothing is an LDAP outage for nothing."""
+        _ok, _out = _put_compose(old_text)
+        if not _ok:
+            _bok, _bout = _module_run(ak_cfg, f'cp -p {backup} {compose_rel}', timeout=20)
+            if not _bok:
+                plog(f"  ✗ proactive routing (remote): could NOT restore the old compose on {host} ({(_out or _bout or '')[-120:]}). "
+                     f"By hand on {host}: cp -p {backup} {compose_rel} && cd ~/authentik && "
+                     f"docker compose up -d --no-deps --force-recreate ldap")
+                return False
+        if not recreate:
+            return True
+        _rok, _rout = _recreate('ldap-fqdn-move-rollback')
+        if not _rok:
+            plog(f"  ✗ proactive routing (remote): old compose is back on {host} but the LDAP container did not start "
+                 f"({(_rout or '')[-200:]}). By hand: cd ~/authentik && docker compose up -d --no-deps --force-recreate ldap")
+            return False
+        return True
+
+    if not _REMOTE_LDAP_MOVE_LOCK.acquire(blocking=False):
+        _skip("  proactive routing (remote): another LDAP move is running — skipping this call")
+        return
+    moved = {'old': None, 'backup': None, 'done': False}
+    try:
+        if require_tak and not os.path.exists('/opt/tak'):
+            _skip("  proactive routing (remote): TAK Server not installed — leaving outpost on internal routing (light-load profile)")
+            return
+        fqdn = (_get_authentik_host(load_settings()) or '').strip()
+        if not fqdn:
+            _skip("  proactive routing (remote): no public name for Authentik — skipping (no migration target)")
+            return
+        if not _FQDN_SAFE_RE.match(fqdn):
+            _skip("  proactive routing (remote): the Authentik name is not a plain host name — skipping")
+            return
+        ok, compose_text = _module_run(ak_cfg, f'cat {compose_rel}', timeout=30)
+        if not ok or 'ldap:' not in (compose_text or ''):
+            _skip(f"  proactive routing (remote): could not read {compose_rel} on {host} — skipping")
+            return
+        if _LDAP_INTERNAL_ROUTE_LINE not in compose_text:
+            _skip("  proactive routing (remote): outpost already on FQDN — skipping (already correct)")
+            return
+
+        ok, problem, cert_sha = _ldap_outpost_fqdn_precheck(fqdn)
+        if not ok:
+            _skip(f"  proactive routing (remote): {problem} — leaving the outpost on {host} on internal routing, not "
+                  f"recreating it (the move would fail TLS and roll back); retried once DNS/certificate are fixed")
+            return
+        if not force:
+            left, st = _ldap_fqdn_move_backoff(fqdn, cert_sha)
+            if left:
+                _skip(f"  proactive routing (remote): moving the outpost to {_pub_url(fqdn)} failed {st.get('fails')}x with "
+                      f"this certificate — backing off until "
+                      f"{time.strftime('%a %H:%M %Z', time.localtime(float(st.get('retry_after') or 0)))} "
+                      f"('Resync LDAP to TAK Server' tries now)")
+                return
+        # The outpost reaches Caddy on the console by its public name, so the second server
+        # must resolve it, reach it on 443 AND trust its certificate (no -k: the outpost will
+        # verify it too). Checked before anything is restarted.
+        _pok, _pout = _module_run(
+            ak_cfg, f"curl -s -o /dev/null -m 8 -w '%{{http_code}}' {shlex.quote(_pub_url(fqdn) + '/-/health/live/')}",
+            timeout=20)
+        _code = ((_pout or '').strip().splitlines() or [''])[-1].strip()
+        if not _pok or _code in ('', '000'):
+            _skip(f"  proactive routing (remote): {host} cannot reach {_pub_url(fqdn)} with a trusted certificate "
+                  f"(DNS, port 443 or the certificate, checked from that server) — leaving the outpost on internal routing; retried later")
+            return
+        _skip_state._last_skip = None  # an attempt: log the next skip again
+
+        plog(f"  proactive routing (remote): {host} reaches {_pub_url(fqdn)} with a trusted certificate (HTTP {_code}) — migrating outpost to FQDN")
+        _stamp = int(time.time())
+        backup = f'{compose_rel}.bak.proactive-routing.{_stamp}'
+        _bok, _bout = _module_run(ak_cfg, f'(umask 077; cp {compose_rel} {backup})', timeout=20)
+        if not _bok:
+            plog(f"  ⚠ proactive routing (remote): could not back up the compose on {host} ({(_bout or '')[-120:]}) — no changes applied")
+            return
+        plog(f"  proactive routing (remote): backed up compose on {host} to {backup} (mode 600)")
+
+        new_text, ldap_image_seen = _rewrite_ldap_compose_to_fqdn(compose_text, fqdn, host_gateway=False, verify_tls=True)
+        if not ldap_image_seen:
+            plog("  proactive routing (remote): LDAP image line not found in compose — aborting (no changes)")
+            return
+        moved['old'], moved['backup'] = compose_text, backup
+        _wok, _wout = _put_compose(new_text)
+        if not _wok:
+            plog(f"  ⚠ proactive routing (remote): could not write the compose on {host} ({(_wout or '')[-120:]}) — restoring")
+            _rollback(compose_text, backup, recreate=False)
+            moved['old'] = None
+            return
+        plog(f"  proactive routing (remote): rewrote LDAP service on {host} → AUTHENTIK_HOST={_pub_url(fqdn)}, certificate checked")
+
+        plog("  proactive routing (remote): recreating LDAP container only (server/worker/db untouched)...")
+        _rok, _rout = _recreate('ldap-fqdn-move')
+        if not _rok:
+            plog(f"  ⚠ proactive routing (remote): LDAP recreate failed, restoring backup: {(_rout or '')[-300:]}")
+            _rollback(compose_text, backup)
+            moved['old'] = None
+            _wait = _ldap_fqdn_move_failed(fqdn, cert_sha, 'recreate_failed')
+            plog(f"  proactive routing (remote): next automatic try in {_wait // 3600}h")
+            _tak_heal('move rolled back')
+            return
+
+        # Same wait as one server: up to 2 minutes for the websocket; a hard TLS or routing
+        # error ends it early; only a confirmed websocket passes.
+        connected = has_tls_err = has_route_err = False
+        for _val_i in range(8):
+            time.sleep(15)
+            _vok, _vout = _module_run(ak_cfg, 'docker logs authentik-ldap-1 --since 150s 2>&1', timeout=20)
+            _val_out = (_vout or '').lower()
+            connected = 'successfully connected websocket' in _val_out
+            has_tls_err = ('remote error: tls' in _val_out or 'tls: internal error' in _val_out
+                           or 'x509' in _val_out)
+            has_route_err = '503 service unavailable' in _val_out or '502 bad gateway' in _val_out
+            if connected or has_tls_err or has_route_err:
+                break
+
+        if connected and not has_tls_err and not has_route_err:
+            plog(f"  ✓ proactive routing (remote): LDAP outpost on {host} healthy on {_pub_url(fqdn)} via Caddy")
+            moved['done'] = True
+            try:
+                s = load_settings()
+                s['authentik_proactive_routing_migration'] = {
+                    'ts': int(time.time()), 'outcome': 'success', 'fqdn': fqdn, 'remote': True,
+                }
+                save_settings(s)
+            except Exception:
+                pass
+            # Keep the newest backups only: each one holds the outpost token.
+            _module_run(ak_cfg, f'ls -1t {compose_rel}.bak.proactive-routing.* 2>/dev/null | tail -n +4 | xargs -r rm -f', timeout=20)
+            _tak_heal('move')
+            return
+
+        plog(f"  ⚠ proactive routing (remote): validation failed (connected={connected}, tls_err={has_tls_err}, "
+             f"route_err={has_route_err}) — restoring backup")
+        _rollback(compose_text, backup)
+        moved['old'] = None
+        _wait = _ldap_fqdn_move_failed(fqdn, cert_sha, 'validation_failed')
+        plog(f"  proactive routing (remote): restored LDAP routing on {host} to internal direct (FQDN path not viable; "
+             f"next automatic try in {_wait // 3600}h)")
+        _tak_heal('move rolled back')
+    except Exception as e:
+        if moved['old'] is not None and not moved['done']:
+            plog(f"  ⚠ proactive routing (remote) error after the compose was changed: {e} — restoring backup")
+            try:
+                _rollback(moved['old'], moved['backup'])
+            except Exception as _re:
+                plog(f"  ✗ proactive routing (remote): restore failed too: {_re}")
+        else:
+            plog(f"  ⚠ proactive routing (remote) error (no changes applied): {e}")
+    finally:
+        _REMOTE_LDAP_MOVE_LOCK.release()
+
+
 def _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=True, force=False, quiet_repeats=False):
     """v0.8.5 PROACTIVE routing migration. Complements _apply_authentik_ldap_routing_repair
     (reactive) by migrating any box where the LDAP outpost is on internal direct routing
@@ -80890,6 +82144,12 @@ def _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=True, force=False, 
                 return
             _ensure_authentik_ldap_outpost_on_fqdn._last_skip = msg
         plog(msg)
+
+    # ops #1613: Authentik on a second server has no ~/authentik here; the same move runs over SSH.
+    _remote_cfg = _remote_authentik_cfg()
+    if _remote_cfg:
+        return _ensure_remote_authentik_ldap_outpost_on_fqdn(
+            plog, _remote_cfg, require_tak=require_tak, force=force, quiet_repeats=quiet_repeats)
 
     ak_dir = os.path.expanduser('~/authentik')
     compose_path = os.path.join(ak_dir, 'docker-compose.yml')
@@ -85424,8 +86684,18 @@ _PGB_SWAP_LDAP_STABLE_S = 45
 _PGB_SWAP_LDAP_EVERY_S = 5
 
 
+def _ldap_outpost_url():
+    """Where TAK Server (this console's box) reaches the LDAP outpost: this box, or the second
+    server when Authentik runs there (ops #1613). Before, every probe below read 127.0.0.1 and
+    could never pass on a second-server layout, so the TAK client heal after an outpost
+    recreate waited out its 120 s and gave up."""
+    cfg = _remote_authentik_cfg()
+    host = (cfg.get('remote', {}).get('host') or '').strip() if cfg else ''
+    return f'ldap://{host or "127.0.0.1"}:389'
+
+
 def _authentik_ldap_sa_group_probe(ldap_pass):
-    """One live LDAP check through the LOCAL outpost, the way TAK Server uses it: bind as
+    """One live LDAP check through the outpost, the way TAK Server uses it: bind as
     adm_ldapservice and read every user's memberOf. Password is never logged.
 
     Returns (bound, tak_groups, detail): `bound` is a real bind + search (rc 0, or 4 =
@@ -85434,7 +86704,7 @@ def _authentik_ldap_sa_group_probe(ldap_pass):
     """
     try:
         r = subprocess.run(
-            ['ldapsearch', '-x', '-H', 'ldap://127.0.0.1:389',
+            ['ldapsearch', '-x', '-H', _ldap_outpost_url(),
              '-D', 'cn=adm_ldapservice,ou=users,dc=takldap', '-w', ldap_pass,
              '-b', 'ou=users,dc=takldap', '-s', 'one', '-z', '500', '(objectClass=*)', 'memberOf'],
             capture_output=True, text=True, timeout=20)
@@ -85701,7 +86971,7 @@ def _ldap_users_tak_groups(ldap_pass, cns=None):
     for search in searches:
         try:
             r = subprocess.run(
-                ['ldapsearch', '-LLL', '-x', '-o', 'ldif-wrap=no', '-H', 'ldap://127.0.0.1:389',
+                ['ldapsearch', '-LLL', '-x', '-o', 'ldif-wrap=no', '-H', _ldap_outpost_url(),
                  '-D', 'cn=adm_ldapservice,ou=users,dc=takldap', '-w', ldap_pass,
                  '-b', 'ou=users,dc=takldap', '-s', 'one'] + search + ['memberOf'],
                 capture_output=True, text=True, timeout=20)
@@ -88430,6 +89700,76 @@ def _ensure_authentik_pgbouncer_pool_size(plog, target=None, target_reserve=None
     # target_reserve)` call right after the pgbouncer recreate above.
 
     return True
+
+
+# ops #1103 (Lynis KRNL-5820): core dumps off for logins and setuid programs.
+# Two small files, both on the broker's allowlist (/etc/security/, /etc/sysctl.d/):
+#   limits.d  `* hard core 0`        every PAM session (ssh, sudo, su, cron) gets a core limit of 0
+#   sysctl.d  `fs.suid_dumpable = 0` a setuid program never dumps
+# Deliberately NOT here: `kernel.core_pattern`. The broker refuses it (a `|cmd` value runs a
+# command as root on every crash) and `sysctl --system`. Containers keep Docker's own core
+# limit; closing that needs `default-ulimits` in daemon.json, which needs a Docker restart.
+CORE_DUMPS_LIMITS_PATH = '/etc/security/limits.d/99-infra-tak-nocore.conf'
+CORE_DUMPS_SYSCTL_PATH = '/etc/sysctl.d/99-infra-tak-nocore.conf'
+CORE_DUMPS_LIMITS_TEXT = (
+    '# Written by infra-TAK (ops #1103, Lynis KRNL-5820). Core dumps off for logins.\n'
+    '# Delete this file to allow core dumps; infra-TAK writes it again at the next console start.\n'
+    '* hard core 0\n'
+    'root hard core 0\n')   # limits.d wildcards skip root: it needs its own line
+CORE_DUMPS_SYSCTL_TEXT = (
+    '# Written by infra-TAK (ops #1103, Lynis KRNL-5820). A setuid program never dumps core.\n'
+    '# Delete this file to allow it; infra-TAK writes it again at the next console start.\n'
+    'fs.suid_dumpable = 0\n')
+
+
+def _ensure_core_dumps_off(plog=None):
+    """ops #1103: write the two core-dump files and set fs.suid_dumpable=0 now.
+
+    Idempotent: a file that already holds the target text is not rewritten, and a kernel that
+    already reports 0 is not touched. Fleet-uniform: the target is always written, never a
+    "keep what an operator typed" max(). Best effort: never raises. Returns the list of what
+    changed (empty when the box was already right)."""
+    log = plog or (lambda m: print(m, flush=True))
+    changed = []
+    if not _sys.platform.startswith('linux'):
+        return changed
+    try:
+        for path, text, label in ((CORE_DUMPS_LIMITS_PATH, CORE_DUMPS_LIMITS_TEXT, 'limits'),
+                                  (CORE_DUMPS_SYSCTL_PATH, CORE_DUMPS_SYSCTL_TEXT, 'sysctl')):
+            parent = os.path.dirname(path)
+            # /etc/security (or /etc/sysctl.d) missing means that part of the OS is not there:
+            # do not invent it. Only limits.d itself may be created, and only under /etc/security.
+            if not os.path.isdir(parent) and not os.path.isdir(os.path.dirname(parent)):
+                continue
+            try:
+                if _read_priv(path) == text:
+                    continue
+            except Exception:
+                pass
+            if not os.path.isdir(parent):
+                _makedirs_priv(parent, exist_ok=True)
+            _write_priv(path, text, perm=0o644)
+            changed.append(label)
+        proc = '/proc/sys/fs/suid_dumpable'
+        try:
+            with open(proc) as f:
+                cur = (f.read() or '').strip()
+        except Exception:
+            cur = None
+        if cur is not None and cur != '0':
+            r = subprocess.run(_sudo_wrap(['sysctl', '-w', 'fs.suid_dumpable=0']),
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode != 0:
+                log(f"Startup migration: core dumps: sysctl -w fs.suid_dumpable=0 failed "
+                    f"(rc={r.returncode}): {((r.stderr or '') + (r.stdout or ''))[:160]}")
+            else:
+                changed.append('suid_dumpable')
+        if changed:
+            log('Startup migration: ✓ core dumps off for logins and setuid programs (%s) (ops #1103)'
+                % ', '.join(changed))
+    except Exception as e:
+        log(f'Startup migration: core dumps off skipped (non-fatal): {str(e)[:160]}')
+    return changed
 
 
 def _ensure_vm_overcommit_memory(plog):
@@ -92438,7 +93778,11 @@ def _authentik_spiral_monitor():
         try:
             _t.sleep(600)
             ak_dir = os.path.expanduser('~/authentik')
-            if not os.path.exists(os.path.join(ak_dir, 'docker-compose.yml')):
+            # ops #1613: Authentik on a second server has no ~/authentik here, so there is
+            # nothing local to watch, but its LDAP outpost still needs the move to the public
+            # name (once, then a no-op). That is the only pass such a box gets, below.
+            _remote_only = not os.path.exists(os.path.join(ak_dir, 'docker-compose.yml'))
+            if _remote_only and not _remote_authentik_cfg():
                 continue
 
             # v10.0.1: stand down while a deploy is in progress (or just finished).
@@ -92452,6 +93796,14 @@ def _authentik_spiral_monitor():
             if _busy:
                 print(f"[spiral monitor] {_busy} — standing down this cycle "
                       "(avoids concurrent docker compose on the authentik project)", flush=True)
+                continue
+
+            if _remote_only:
+                try:
+                    _ensure_authentik_ldap_outpost_on_fqdn(
+                        lambda m: print(f"[spiral monitor] {m}", flush=True), quiet_repeats=True)
+                except Exception as _remote_e:
+                    print(f"[spiral monitor] remote routing pass error (non-fatal): {_remote_e}", flush=True)
                 continue
 
             # v10.1.1 (F4): PERIODIC channels reaper — the boot-only self-heal let
@@ -94662,6 +96014,17 @@ def _apply_coreconfig_ldap_auth_text(coreconfig_path, ldap_host, ldap_pass, plog
     instead of patching. Same fix class as the v0.9.29 verifier fix.
     """
     import re as _re
+    # ops #1550: this fallback replaces the WHOLE <auth> block with a fixed text, so an <oauth> child (the
+    # one Authentik sign-in for TAK Server) would be thrown away without a word. Refuse, and say so.
+    try:
+        if _sso.has_oauth(_read_coreconfig(coreconfig_path)):
+            _msg = ('CoreConfig.xml has an <oauth> sign-in block and the text patcher would delete it; '
+                    'refusing to rewrite <auth> that way (nothing was changed)')
+            if plog:
+                plog(f"  ✗ {_msg}")
+            return False, _msg
+    except Exception:
+        pass
     auth_block = (
         '    <auth default="ldap" x509groups="true" x509addAnonymous="false" x509useGroupCache="true"'
         ' x509useGroupCacheDefaultActive="true" x509checkRevocation="true" x509useGroupCacheRequiresExtKeyUsage="false">\n'
@@ -94685,6 +96048,577 @@ def _apply_coreconfig_ldap_auth_text(coreconfig_path, ldap_host, ldap_pass, plog
         return True, f'CoreConfig.xml LDAP auth updated (text patcher, ldap://{ldap_host}:389)'
     except Exception as e:
         return False, f'CoreConfig.xml text patcher error: {e}'
+
+
+# ═══ One Authentik sign-in for the TAK Server admin page and WebTAK (ops #1550; plan in ops #1506) ═══════════
+# A button on the TAK Server page writes ONE <oauth> block into CoreConfig.xml and restarts TAK Server once.
+# Off by default: Update Now changes nothing by itself. Facts, names and the file text live in
+# modules/takserver_sso.py (no box needed); this section does the Authentik calls, the write and the restart.
+# Ownership comes from our saved setting (settings['tak_sso']['enabled']), never from the XML. A block the
+# operator wrote is left alone. The client secret is only in CoreConfig.xml (640) and Authentik, never in
+# settings.json. tests/test_takserver_sso_ops1550.py
+_tak_sso_lock = threading.Lock()
+_tak_sso_job = {'running': False, 'log': [], 'ok': None, 'message': '', 'action': '', 'started': 0.0}
+
+
+class _TakSsoFail(Exception):
+    """A step the Authentik side could not do. Its text goes to the journal only (see _tak_sso_why)."""
+
+
+def _tak_sso_why(e):
+    """A short fixed description of an exception for the page and the job log.
+
+    The exception's own text (it can name paths, hosts or the answer of another service) goes to the console
+    journal, never into an answer the browser sees."""
+    try:
+        print(f'single sign-on: {e!r}'[:400], flush=True)
+    except Exception:
+        pass
+    if isinstance(e, _TakSsoFail):
+        return 'Authentik is not ready (see the console log)'
+    if isinstance(e, urllib.error.HTTPError):
+        return 'Authentik answered an error (see the console log)'
+    if isinstance(e, (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError)):
+        return 'could not reach it'
+    if isinstance(e, PermissionError):
+        return 'permission denied'
+    if isinstance(e, FileNotFoundError):
+        return 'file not found'
+    return 'unexpected error (see the console log)'
+
+
+def _tak_sso_setting(settings=None):
+    return dict((settings if settings is not None else load_settings()).get(_sso.SETTING) or {})
+
+
+def _tak_sso_save(**kw):
+    s = load_settings()
+    cur = dict(s.get(_sso.SETTING) or {})
+    cur.update(kw)
+    s[_sso.SETTING] = cur
+    save_settings(s)
+
+
+def _tak_sso_features():
+    """What this TAK Server's CoreConfig.xsd allows (see _sso.schema_features). Both False when unreadable."""
+    xsd_path = os.path.join(os.path.dirname(CORECONFIG_PATH), 'CoreConfig.xsd')
+    try:
+        with open(xsd_path, encoding='utf-8', errors='replace') as f:
+            return _sso.schema_features(f.read())
+    except OSError:
+        pass
+    try:
+        return _sso.schema_features(_read_priv(xsd_path))
+    except Exception:
+        return {'discovery': False, 'admin_group': False}
+
+
+def _tak_sso_cert_ok(host, settings):
+    """True when the local Caddy serves `host` with a certificate this box's trust store accepts for that name.
+
+    TAK Server refuses a self-signed or private-CA address (HTTP 500 on /login/auth; ops #1506), so the button
+    is only offered when this passes. The check is made with full verification on purpose: custom-certificate
+    mode (where _caddy_serves_cert accepts any certificate) is exactly the case that must NOT pass."""
+    if not _sso.is_public_host(host):
+        return False
+    try:
+        ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        with socket.create_connection(('127.0.0.1', _caddy_https_port(settings)), timeout=5) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as tls:
+                return bool(tls.getpeercert())
+    except Exception:
+        return False
+
+
+def _tak_sso_ak(settings):
+    """(ak_url, headers) for the local Authentik API, or (None, None)."""
+    token = (_get_authentik_env_value(settings, 'AUTHENTIK_BOOTSTRAP_TOKEN')
+             or _get_authentik_env_value(settings, 'AUTHENTIK_TOKEN'))
+    if not token:
+        return None, None
+    return _get_authentik_api_url(settings), {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}
+
+
+def _tak_sso_api(ak_url, headers, method, path, body=None, timeout=20):
+    req = urllib.request.Request(f'{ak_url}/api/v3/{path}', method=method, headers=headers,
+                                 data=json.dumps(body).encode() if body is not None else None)
+    raw = urllib.request.urlopen(req, timeout=timeout).read()
+    return json.loads(raw.decode()) if raw else {}
+
+
+def _tak_sso_admin_group_present(settings):
+    """True when Authentik has the group TAK reads as admin (tak_ROLE_ADMIN). True when it cannot be asked."""
+    ak_url, headers = _tak_sso_ak(settings)
+    if not ak_url:
+        return True
+    try:
+        res = _tak_sso_api(ak_url, headers, 'GET', 'core/groups/?page_size=20&name=' + urllib.parse.quote(_sso.GROUP_PREFIX + _sso.ADMIN_GROUP))
+        return any(g.get('name') == _sso.GROUP_PREFIX + _sso.ADMIN_GROUP for g in res.get('results', []))
+    except Exception:
+        return True
+
+
+def _tak_sso_page_state(settings=None, fresh=False):
+    """The status the TAK Server page shows (see _sso.page_state). Never raises."""
+    settings = settings if settings is not None else load_settings()
+    st = _tak_sso_setting(settings)
+    try:
+        mods = detect_modules()
+        tak_host, ak_host = _get_takserver_host(settings), _get_authentik_host(settings)
+        try:
+            cc = _read_coreconfig()
+        except Exception:
+            cc = ''
+        features = _tak_sso_features()
+        two = (_get_tak_deployment_config(settings).get('mode') == 'two_server')
+        has_domain = _sso.is_public_host(tak_host) and _sso.is_public_host(ak_host)
+        cert_ok = bool(has_domain and _tak_sso_cert_ok(ak_host, settings))
+        out = _sso.page_state(
+            tak_installed=bool(mods.get('takserver', {}).get('installed')),
+            authentik_installed=bool(mods.get('authentik', {}).get('installed')),
+            ldap_connected=bool(cc and _coreconfig_has_ldap()), two_server=two, has_domain=has_domain,
+            cert_ok=cert_ok, features=features, cc_text=cc, enabled=bool(st.get('enabled')),
+            admin_group_present=_tak_sso_admin_group_present(settings),
+            standard_port=(_caddy_https_port(settings) == 443))
+        if not cc and not st.get('enabled'):
+            out = {'state': 'unavailable', 'reason': 'unreadable', 'reason_text': _sso.REASONS['unreadable'], 'admin_note': ''}
+        out['tak_host'], out['authentik_host'] = tak_host, ak_host
+        return out
+    except Exception as e:
+        _tak_sso_why(e)
+        return {'state': 'unavailable', 'reason': 'unreadable', 'reason_text': _sso.REASONS['unreadable'], 'admin_note': ''}
+
+
+def _tak_sso_ensure_authentik(settings, features, plog):
+    """Make the Authentik side exactly as wanted. Returns {client_id, client_secret, fingerprint} or raises.
+
+    Own key pair (shared with no other app: TAK checks the token's signature only), the provider written whole
+    every time (one exact redirect address, confidential, authorization_code + refresh_token), the hidden
+    application, self-rename off, then the access converge (adds only this slug; takes a wrong
+    "Allow authentik Admins" binding off it)."""
+    ak_url, headers = _tak_sso_ak(settings)
+    if not ak_url:
+        raise _TakSsoFail('no Authentik API token on this box')
+    tak_host = _get_takserver_host(settings)
+    api = lambda m, p, b=None: _tak_sso_api(ak_url, headers, m, p, b)
+    flows = api('GET', 'flows/instances/?designation=authorization&ordering=slug').get('results', [])
+    flow_pk = next((f['pk'] for f in flows if 'implicit' in f.get('slug', '')), flows[0]['pk'] if flows else None)
+    inv = api('GET', 'flows/instances/?designation=invalidation&ordering=slug').get('results', [])
+    inv_pk = inv[0]['pk'] if inv else None
+    if not flow_pk or not inv_pk:
+        raise _TakSsoFail('Authentik has no authorization or invalidation flow yet')
+    maps = api('GET', 'propertymappings/provider/scope/?ordering=scope_name&page_size=100').get('results', [])
+    scope_pks = [m['pk'] for m in maps if m.get('scope_name') in _sso.SCOPES]
+    if len(scope_pks) < len(_sso.SCOPES):
+        raise _TakSsoFail('Authentik is missing the openid/profile/email scopes')
+
+    def keypair():
+        res = api('GET', 'crypto/certificatekeypairs/?page_size=100&has_key=true&name=' + urllib.parse.quote(_sso.KEYPAIR_NAME))
+        return next((k for k in res.get('results', []) if k.get('name') == _sso.KEYPAIR_NAME), None)
+    kp = keypair()
+    if not kp:
+        api('POST', 'crypto/certificatekeypairs/generate/',
+            {'common_name': _sso.KEYPAIR_NAME, 'subject_alt_name': '', 'validity_days': 3650})
+        kp = keypair()
+        if not kp:
+            raise _TakSsoFail('could not make the signing key pair in Authentik')
+        plog('  ✓ made a signing key pair of its own for TAK Server sign-in')
+    payload = _sso.provider_payload(tak_host, flow_pk, inv_pk, kp['pk'], scope_pks)
+    found = api('GET', 'providers/oauth2/?page_size=100&search=' + urllib.parse.quote(_sso.PROVIDER_NAME)).get('results', [])
+    prov = next((p for p in found if p.get('name') == _sso.PROVIDER_NAME), None)
+    if prov:
+        api('PATCH', f"providers/oauth2/{prov['pk']}/", payload)
+        pk = prov['pk']
+    else:
+        pk = api('POST', 'providers/oauth2/', payload)['pk']
+    app_body = _sso.app_payload(pk)
+    try:
+        api('POST', 'core/applications/', app_body)
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        api('PATCH', f'core/applications/{_sso.SLUG}/', {'provider': pk, 'meta_launch_url': 'blank://blank'})
+    detail = api('GET', f'providers/oauth2/{pk}/')
+    if not detail.get('client_id') or not detail.get('client_secret'):
+        raise _TakSsoFail('Authentik gave the provider no client id or secret')
+    cert = api('GET', f"crypto/certificatekeypairs/{kp['pk']}/view_certificate/").get('data', '')
+    # Self-rename off: a user who may change their own username could become another TAK user.
+    try:
+        cur = api('GET', 'admin/settings/')
+        patch = _sso.self_service_off(cur)
+        if patch:
+            api('PATCH', 'admin/settings/', patch)
+            plog('  ✓ turned off "users may change their own username/email" in Authentik (TAK matches on the username)')
+    except Exception as e:
+        plog(f'  ⚠ could not read or set the Authentik rename settings: {_tak_sso_why(e)}')
+    _ensure_app_access_policies(ak_url, headers, plog)
+    try:
+        _w1_reassert_app_mfa(plog)
+    except Exception:
+        pass
+    return {'client_id': detail['client_id'], 'client_secret': detail['client_secret'],
+            'fingerprint': _sso.key_fingerprint(cert), 'provider_pk': pk, 'keypair_pk': kp['pk']}
+
+
+def _tak_sso_check_link(plog, ak_host, wait_s=300, sleep=None, run=None):
+    """After the restart: does TAK's own sign-in link send the browser to Authentik? (302, not 500.)
+
+    It asks again for up to `wait_s`: a Docker TAK Server reports its ports open (the published-port proxy
+    answers) about two minutes before the Java process does, so the first answers are "no answer" (000) or
+    a 5xx. A 500 that stays for three asks in a row is TAK refusing the address, and ends the wait."""
+    sleep = sleep or time.sleep
+    run = run or (lambda: subprocess.run(['curl', '-sk', '-o', '/dev/null', '-w', '%{http_code} %{redirect_url}', '--max-time', '20',
+                                          f'https://127.0.0.1:8446/login/auth?server={_sso.OAUTH_NAME}'],
+                                         capture_output=True, text=True, timeout=40).stdout)
+    waited, code, loc, fives = 0, '', '', 0
+    while True:
+        try:
+            code, _, loc = (run() or '').partition(' ')
+        except Exception as e:
+            plog(f'  ⚠ could not test the sign-in link: {_tak_sso_why(e)}')
+            return False
+        if code.startswith('30'):
+            break
+        fives = fives + 1 if code == '500' else 0
+        if fives >= 3 or waited >= wait_s:
+            break
+        sleep(10)
+        waited += 10
+    ok = code.startswith('30') and ak_host in loc
+    plog(f"  {'✓' if ok else '✗'} TAK Server's sign-in link answers HTTP {code}"
+         + (f' (after {waited} s)' if ok and waited else '')
+         + ('' if ok else ' (expected a redirect to Authentik). TAK Server may not trust the Authentik certificate.'))
+    return ok
+
+
+def _tak_sso_scrub_copies(plog):
+    """Take the <oauth> block (and so the client secret) out of every copy of CoreConfig.xml beside the live file.
+
+    Turning single sign-on off leaves `.infratak-prev`, TAK Server's own `.backup` and older `.bak` copies that
+    still hold the secret. Never touches the live file. Says so when a folder cannot be listed or a copy cannot
+    be read: the secret may still be there. Returns how many copies were changed."""
+    folder = os.path.dirname(CORECONFIG_PATH)
+    paths = []
+    try:
+        paths += [os.path.join(folder, n) for n in sorted(os.listdir(folder)) if n.startswith('CoreConfig.xml.')]
+    except OSError as e:
+        plog(f'  ⚠ could not list {folder} to clean old copies ({_tak_sso_why(e)})')
+    snaps = os.path.join(folder, 'snapshots')
+    try:
+        paths += [os.path.join(snaps, d, 'CoreConfig.xml') for d in sorted(os.listdir(snaps))]
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        plog(f'  ⚠ could not list {snaps} to clean old copies ({_tak_sso_why(e)})')
+    changed = 0
+    for p in paths:
+        try:
+            if os.path.islink(p):
+                continue
+            try:
+                txt = _read_priv(p)
+            except FileNotFoundError:
+                continue
+            if not _sso.has_oauth(txt):
+                continue
+            _write_coreconfig_copy(p, _sso.remove_blocks(txt))
+            changed += 1
+        except Exception as e:
+            plog(f'  ⚠ could not clean {p}: {_tak_sso_why(e)} (it may still hold the sign-in secret)')
+    if changed:
+        plog(f'  ✓ took the sign-in secret out of {changed} older copy(ies) of CoreConfig.xml')
+    return changed
+
+
+def _tak_sso_keep_private(plog):
+    """The client secret is in CoreConfig.xml, so the live file and every copy of it are 640 (never wider).
+
+    TAK Server 5.7's package ships CoreConfig.xml at 674 (world readable); 5.8 ships 640. Seen on a 5.7 box
+    (ops #1550): the live file and TAK's own `.backup` were 674 after the block went in. Never raises."""
+    try:
+        st = os.stat(CORECONFIG_PATH)
+        if _stat.S_IMODE(st.st_mode) & ~0o640:
+            r = subprocess.run(_sudo_wrap(['chmod', '640', CORECONFIG_PATH]), capture_output=True, text=True, timeout=15)
+            plog('  ✓ set CoreConfig.xml to 640 (it held the sign-in secret and was readable by every local user)' if r.returncode == 0
+                 else '  ⚠ could not set CoreConfig.xml to 640')
+    except OSError:
+        pass
+    try:
+        _tighten_coreconfig_copies(lambda m: plog(f'  {m}'))
+    except Exception as e:
+        _tak_sso_why(e)
+
+
+def _tak_sso_converge(plog, trigger='boot', turn_on=False):
+    """Make CoreConfig.xml and Authentik match the saved setting. Idempotent; restarts TAK Server only when the
+    block, the secret or the signing key really changed. Returns a dict {ok, changed, message}.
+
+    Runs at console start (Update Now ends in one), after an LDAP resync, and from the button. Off = nothing:
+    a box that never pressed the button is never touched (no read-modify-write of CoreConfig.xml)."""
+    if not _tak_sso_lock.acquire(blocking=False):
+        return {'ok': False, 'changed': False, 'message': 'another sign-in change is running'}
+    try:
+        settings = load_settings()
+        st = _tak_sso_setting(settings)
+        if not (st.get('enabled') or turn_on):
+            return {'ok': True, 'changed': False, 'message': 'off'}
+        features = _tak_sso_features()
+        tak_host, ak_host = _get_takserver_host(settings), _get_authentik_host(settings)
+        if not (features.get('discovery') and _sso.is_public_host(tak_host) and _sso.is_public_host(ak_host)):
+            plog('  ✗ single sign-on: this TAK Server or these host names do not allow it; nothing written')
+            return {'ok': False, 'changed': False, 'message': 'not allowed here'}
+        if _caddy_https_port(settings) != 443:
+            plog('  ✗ single sign-on: Caddy is not on port 443 here; nothing written')
+            return {'ok': False, 'changed': False, 'message': _sso.REASONS['odd-port']}
+        if not _tak_sso_cert_ok(ak_host, settings):
+            plog(f'  ✗ single sign-on: {ak_host} has no certificate TAK Server trusts; nothing written')
+            return {'ok': False, 'changed': False, 'message': _sso.REASONS['no-cert']}
+        try:
+            cc = _read_coreconfig()
+        except Exception as e:
+            plog(f'  ✗ single sign-on: cannot read CoreConfig.xml ({_tak_sso_why(e)})')
+            return {'ok': False, 'changed': False, 'message': _sso.REASONS['unreadable']}
+        if turn_on and not st.get('enabled') and _sso.has_oauth(cc):
+            plog('  ✗ single sign-on: TAK Server already has an <oauth> block that infra-TAK did not write; leaving it alone')
+            return {'ok': False, 'changed': False, 'message': _sso.REASONS['operator-oauth']}
+        try:
+            ak = _tak_sso_ensure_authentik(settings, features, plog)
+        except Exception as e:
+            plog(f'  ✗ single sign-on: Authentik side failed ({_tak_sso_why(e)}); CoreConfig.xml not touched')
+            return {'ok': False, 'changed': False, 'message': f'Authentik: {_tak_sso_why(e)}'}
+        key_changed = bool(st.get('key_fp')) and st.get('key_fp') != ak['fingerprint']
+        needs_restart = key_changed or bool(st.get('restart_pending'))
+        # Read the file again NOW: the Authentik calls above took a while and another writer may have run.
+        try:
+            cc = _read_coreconfig()
+        except Exception as e:
+            plog(f'  ✗ single sign-on: cannot read CoreConfig.xml ({_tak_sso_why(e)})')
+            return {'ok': False, 'changed': False, 'message': _sso.REASONS['unreadable']}
+        same = _sso.block_matches(cc, features, tak_host, ak_host, ak['client_id'], ak['client_secret'])
+        if same and not needs_restart:
+            _tak_sso_save(enabled=True, key_fp=ak['fingerprint'])
+            _tak_sso_keep_private(plog)
+            plog('  ✓ single sign-on: CoreConfig.xml already right, TAK Server not restarted')
+            return {'ok': True, 'changed': False, 'message': 'already on'}
+        new = None
+        if not same:
+            try:
+                new = _sso.insert_block(cc, _sso.build_block(features, tak_host, ak_host, ak['client_id'], ak['client_secret']))
+            except _sso.SsoConfigError as e:
+                plog(f'  ✗ single sign-on: CoreConfig.xml cannot take the block ({_tak_sso_why(e)}); nothing written')
+                return {'ok': False, 'changed': False, 'message': 'CoreConfig.xml cannot take the sign-in block'}
+        # Saved BEFORE the write: ownership comes from our setting, so a crash between the write and the save
+        # must never leave a block that looks like the operator's. restart_pending stays until TAK is back.
+        _tak_sso_save(enabled=True, key_fp=ak['fingerprint'], enabled_at=int(time.time()), trigger=trigger, restart_pending=True)
+        if new is not None:
+            try:
+                _write_priv(CORECONFIG_PATH, new)
+                back = _read_coreconfig()
+                wrote_ok = bool(_sso.parse_block(back)) and _sso.auth_stays_ldap(back)
+            except Exception as e:
+                plog(f'  ✗ single sign-on: writing CoreConfig.xml failed ({_tak_sso_why(e)})')
+                wrote_ok = False
+                try:
+                    if _sso.has_oauth(_read_coreconfig()):
+                        wrote_ok = None          # the block did land: ours, keep it and let Turn off remove it
+                except Exception:
+                    pass
+            if wrote_ok is False:
+                plog('  ✗ single sign-on: the file did not read back right; restoring')
+                try:
+                    _write_priv(CORECONFIG_PATH, cc)
+                except Exception as e:
+                    plog(f'  ✗ could not restore CoreConfig.xml: {_tak_sso_why(e)}')
+                if not st.get('enabled'):
+                    _tak_sso_save(enabled=False, key_fp='', restart_pending=False)
+                else:
+                    _tak_sso_save(restart_pending=bool(st.get('restart_pending')))
+                return {'ok': False, 'changed': False, 'message': 'CoreConfig.xml check after the write failed'}
+            if wrote_ok is None:
+                return {'ok': False, 'changed': True, 'message': 'the block was written but the write reported an error; press Turn off to remove it'}
+            plog('  ✓ wrote the <oauth> block into CoreConfig.xml')
+            _tak_sso_keep_private(plog)
+        elif needs_restart:
+            plog('  ✓ the Authentik signing key changed (or a restart is still owed): TAK Server must restart')
+        plog('  Restarting TAK Server once (about 2 minutes; clients drop and reconnect) ...')
+        if not _tak_restart_and_wait(plog, 'single sign-on'):
+            return {'ok': False, 'changed': True, 'message': 'TAK Server did not come back; see the log'}
+        _tak_sso_save(restart_pending=False)
+        _tak_sso_keep_private(plog)          # TAK Server just made its own copy (.backup) of the file
+        link_ok = _tak_sso_check_link(plog, ak_host)
+        return {'ok': link_ok, 'changed': True,
+                'message': 'on' if link_ok else "TAK Server's sign-in link did not answer; press Turn off if it stays this way"}
+    except Exception as e:
+        plog(f'  ✗ single sign-on error: {_tak_sso_why(e)}')
+        return {'ok': False, 'changed': False, 'message': _tak_sso_why(e)}
+    finally:
+        _tak_sso_lock.release()
+
+
+def _tak_sso_turn_off(plog, reason='button', restart=True, lock_wait=0):
+    """Remove our <oauth> block (only when the saved setting says we wrote it), scrub the copies, restart TAK
+    Server once, then remove the Authentik app, provider and key pair (also when the restart failed: nothing
+    could remove them later, because the setting is off by then). Returns {ok, changed, message}.
+
+    lock_wait: seconds to wait for another sign-in change that holds the lock (the Authentik uninstall waits)."""
+    got = _tak_sso_lock.acquire(timeout=lock_wait) if lock_wait else _tak_sso_lock.acquire(blocking=False)
+    if not got:
+        return {'ok': False, 'changed': False, 'message': 'another sign-in change is running'}
+    try:
+        settings = load_settings()
+        st = _tak_sso_setting(settings)
+        if not st.get('enabled'):
+            return {'ok': True, 'changed': False, 'message': 'was off'}
+        changed = False
+        try:
+            cc = _read_coreconfig()
+            if _sso.has_oauth(cc):
+                _write_priv(CORECONFIG_PATH, _sso.remove_blocks(cc))
+                changed = True
+                plog('  ✓ took the <oauth> block out of CoreConfig.xml')
+        except Exception as e:
+            plog(f'  ✗ could not edit CoreConfig.xml: {_tak_sso_why(e)}')
+            return {'ok': False, 'changed': False, 'message': 'could not edit CoreConfig.xml; still on'}
+        _tak_sso_scrub_copies(plog)
+        _tak_sso_save(enabled=False, key_fp='', restart_pending=False, disabled_at=int(time.time()), disabled_reason=reason)
+        restarted_ok = True
+        if changed and restart:
+            plog('  Restarting TAK Server once (about 2 minutes) ...')
+            restarted_ok = _tak_restart_and_wait(plog, 'single sign-on off')
+        ak_url, headers = _tak_sso_ak(settings)
+        if ak_url:
+            try:
+                try:
+                    _tak_sso_api(ak_url, headers, 'DELETE', f'core/applications/{_sso.SLUG}/')
+                except urllib.error.HTTPError as e:
+                    if e.code != 404:
+                        raise
+                found = _tak_sso_api(ak_url, headers, 'GET', 'providers/oauth2/?page_size=100&search=' + urllib.parse.quote(_sso.PROVIDER_NAME)).get('results', [])
+                for p in found:
+                    if p.get('name') == _sso.PROVIDER_NAME:
+                        _tak_sso_api(ak_url, headers, 'DELETE', f"providers/oauth2/{p['pk']}/")
+                kps = _tak_sso_api(ak_url, headers, 'GET', 'crypto/certificatekeypairs/?page_size=100&name=' + urllib.parse.quote(_sso.KEYPAIR_NAME)).get('results', [])
+                for k in kps:
+                    if k.get('name') == _sso.KEYPAIR_NAME:
+                        _tak_sso_api(ak_url, headers, 'DELETE', f"crypto/certificatekeypairs/{k['pk']}/")
+                plog('  ✓ removed the Authentik application, provider and key pair')
+            except Exception as e:
+                plog(f'  ⚠ Authentik clean-up incomplete ({_tak_sso_why(e)}); nothing in TAK Server depends on it')
+        if not restarted_ok:
+            return {'ok': False, 'changed': True, 'message': 'TAK Server did not come back; see the log'}
+        return {'ok': True, 'changed': changed, 'message': 'off'}
+    except Exception as e:
+        plog(f'  ✗ turn off error: {_tak_sso_why(e)}')
+        return {'ok': False, 'changed': False, 'message': _tak_sso_why(e)}
+    finally:
+        _tak_sso_lock.release()
+
+
+def _tak_sso_authentik_removed(plog):
+    """Authentik was uninstalled: its database (and our provider) is gone. Take the block out of TAK Server."""
+    try:
+        if _tak_sso_setting().get('enabled'):
+            plog('Single sign-on was on: removing the TAK Server sign-in block (Authentik is gone) ...')
+            return _tak_sso_turn_off(plog, reason='authentik uninstalled', lock_wait=300)
+    except Exception as e:
+        plog(f'single sign-on clean-up error (non-fatal): {_tak_sso_why(e)}')
+    return None
+
+
+def _tak_sso_boot_converge():
+    """Console start (Update Now ends here): put CoreConfig.xml and Authentik back to the saved setting.
+    A daemon thread, because a restart takes minutes and must never delay the console. When Authentik is
+    not ready yet (a reboot starts it after TAK Server), it asks again a few times instead of giving up."""
+    def run():
+        try:
+            if not _tak_sso_setting().get('enabled'):
+                return
+            say = lambda m: print(f'Startup migration: single sign-on: {m}', flush=True)
+            time.sleep(90)          # Authentik and TAK Server are still starting at boot
+            for attempt in range(8):
+                res = _tak_sso_converge(say, trigger='boot')
+                if res.get('ok') or not str(res.get('message', '')).startswith('Authentik'):
+                    return          # done, or something retrying cannot fix (no certificate, unreadable file, ...)
+                say(f'Authentik not ready yet ({attempt + 1}/8); asking again in 2 minutes')
+                time.sleep(120)
+        except Exception as e:
+            print(f'Startup migration: single sign-on error (non-fatal): {_tak_sso_why(e)}', flush=True)
+    threading.Thread(target=run, daemon=True, name='tak-sso-converge').start()
+
+
+def _tak_sso_reassert_async(reason):
+    """After a CoreConfig writer ran (LDAP connect or resync): when the button is on, check the block is still
+    there and put it back if a writer dropped it. A thread, so the writer's caller never waits. No-op when off."""
+    try:
+        if not _tak_sso_setting().get('enabled'):
+            return
+        threading.Thread(target=lambda: _tak_sso_converge(lambda m: print(f'single sign-on ({reason}): {m}', flush=True), trigger=reason),
+                         daemon=True, name='tak-sso-reassert').start()
+    except Exception:
+        pass
+
+
+_tak_sso_job_lock = threading.Lock()
+
+
+def _tak_sso_run_job(action):
+    """Run enable/disable in a thread; the page polls /api/takserver/sso/status for the log.
+    Returns False when a job is already running (the check and the claim are one step)."""
+    def plog(m):
+        _tak_sso_job['log'].append(str(m).rstrip()[:300])
+        del _tak_sso_job['log'][:-200]
+
+    def run():
+        try:
+            res = _tak_sso_converge(plog, trigger='button', turn_on=True) if action == 'enable' else _tak_sso_turn_off(plog)
+            _tak_sso_job.update({'ok': bool(res.get('ok')), 'message': res.get('message', '')})
+        except Exception as e:
+            _tak_sso_job.update({'ok': False, 'message': _tak_sso_why(e)})
+        finally:
+            _tak_sso_job['running'] = False
+    with _tak_sso_job_lock:
+        if _tak_sso_job['running']:
+            return False
+        _tak_sso_job.update({'running': True, 'log': [], 'ok': None, 'message': '', 'action': action, 'started': time.time()})
+    threading.Thread(target=run, daemon=True, name='tak-sso-' + action).start()
+    return True
+
+
+@app.route('/api/takserver/sso/status')
+@login_required
+def takserver_sso_status():
+    # the job is read FIRST: a job that ends between the two reads then shows its final state, never a stale "off"
+    job = {k: _tak_sso_job[k] for k in ('running', 'ok', 'message', 'action')}
+    job['log'] = list(_tak_sso_job['log'][-40:])
+    st = _tak_sso_page_state()
+    st['job'] = job
+    return jsonify(st)
+
+
+@app.route('/api/takserver/sso/enable', methods=['POST'])
+@login_required
+def takserver_sso_enable():
+    if _tak_sso_job['running']:
+        return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
+    st = _tak_sso_page_state()
+    if st.get('state') != 'off':
+        return jsonify({'ok': False, 'error': st.get('reason_text') or 'Single sign-on cannot be turned on here.'}), 400
+    if not _tak_sso_run_job('enable'):
+        return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
+    return jsonify({'ok': True, 'started': True})
+
+
+@app.route('/api/takserver/sso/disable', methods=['POST'])
+@login_required
+def takserver_sso_disable():
+    if _tak_sso_job['running']:
+        return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
+    if not _tak_sso_setting().get('enabled'):
+        return jsonify({'ok': False, 'error': 'Single sign-on is not turned on by infra-TAK.'}), 400
+    if not _tak_sso_run_job('disable'):
+        return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
+    return jsonify({'ok': True, 'started': True})
 
 
 def _heal_coreconfig_updateinterval_ms(log=None):
@@ -95002,8 +96936,12 @@ def _test_ldap_bind_dn_verdict(bind_dn, bind_pass):
     spiral_markers = ('exceeded stage recursion depth', 'nil pointer dereference', 'eof')
 
     # Try to install ldapsearch once at the top — best chance of getting a decisive result.
+    # ops #1613: ldapsearch runs from the console to ldap_host (the second server when Authentik
+    # runs there). It was skipped for a remote Authentik and the verdict then came only from the
+    # outpost log, where a good bind on Authentik 2026.x has no success line: the webadmin check
+    # said FAIL while webadmin signed in on 8446 and Connect LDAP ended NOT READY.
     has_ldapsearch = shutil.which('ldapsearch') is not None
-    if not has_ldapsearch and not is_remote:
+    if not has_ldapsearch:
         try:
             _ensure_ldapsearch()
             has_ldapsearch = shutil.which('ldapsearch') is not None
@@ -95012,7 +96950,7 @@ def _test_ldap_bind_dn_verdict(bind_dn, bind_pass):
 
     saw_spiral = False
     for _ in range(3):
-        if has_ldapsearch and not is_remote:
+        if has_ldapsearch:
             try:
                 # Search ou=users (not dc= root) so the search itself also succeeds.
                 # Authentik doesn't expose a root object at dc=takldap, so a base-scope
@@ -95201,6 +97139,12 @@ def _authentik_deploy_final_verify_ldap_sa(ldap_svc_pass, plog, attempts=12, del
     plog("  ✗ Final LDAP SA bind FAILED — live ldapsearch never returned 0, even after routing + password heals.")
     plog("     Do NOT trust an 8446 login yet: TAK enrollment will reject users (LDAP err 49) until this binds.")
     plog("     Inspect: docker logs authentik-ldap-1 (flow spiral / outpost error), then 'Resync LDAP to TAK Server'.")
+    try:
+        _rh = _remote_ldap_route_hint()
+    except Exception:
+        _rh = ''
+    if _rh:
+        plog(f"     Cause (Authentik on a second server): {_rh}")
     return False
 
 
@@ -96077,6 +98021,7 @@ def _apply_ldap_to_coreconfig():
         r = subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, text=True, timeout=240)
     if r.returncode != 0:
         return False, f'CoreConfig patched but TAK Server restart failed: {r.stderr.strip()[:120]}'
+    _tak_sso_reassert_async('ldap-apply')   # ops #1550: a writer just ran; keep the sign-in block
     return True, 'LDAP connected — CoreConfig patched and TAK Server restarted.'
 
 
@@ -97187,6 +99132,22 @@ def _ensure_authentik_webadmin(skip_bind_verify=False, reset_password=True):
             except Exception:
                 pass
             return True, None
+        if verdict == 'fail' and ak_cfg.get('target_mode') == 'remote':
+            # ops #1613: Authentik on a second server with the outpost on the inside route fails
+            # EVERY password bind, whatever the password. Deleting and recreating webadmin
+            # cannot help; move the outpost first and look again.
+            try:
+                _ensure_authentik_ldap_outpost_on_fqdn(lambda m: print(f"[webadmin sync] {m}", flush=True))
+                for _ in range(5):
+                    time.sleep(6)
+                    verdict = _test_ldap_bind_dn_verdict('cn=webadmin,ou=users,dc=takldap', webadmin_pass)
+                    if verdict == 'ok':
+                        return True, None
+            except Exception:
+                pass
+            _hint = _remote_ldap_route_hint(ak_cfg)
+            if _hint:
+                return False, f'webadmin LDAP bind fails on every password: {_hint}'
         if verdict == 'fail':
             try:
                 req_del = _req.Request(f'{url}/api/v3/core/users/{webadmin_pk}/', headers=headers, method='DELETE')
@@ -97249,6 +99210,9 @@ def _ensure_authentik_webadmin(skip_bind_verify=False, reset_password=True):
                     break
                 last_verdict2 = _v2
             if last_verdict2 == 'fail':
+                _hint2 = _remote_ldap_route_hint(ak_cfg)
+                if _hint2:
+                    return False, f'webadmin LDAP bind fails on every password: {_hint2}'
                 return False, f'webadmin exists but LDAP bind verification failed (DN/password). Outpost status: {ready_status2}'
         return True, None
     except urllib.error.HTTPError as e:
@@ -97894,6 +99858,11 @@ def authentik_admin_email_api():
     email = (data.get('email') or '').strip()
     if username not in _AUTHENTIK_RECOVERABLE_USERS:
         return jsonify({'success': False, 'message': 'Only akadmin or webadmin.'}), 400
+    # ops #1473: the "Set recovery emails" card on the TAK Server page types the address
+    # twice and sends the second copy. When it is sent, the two must match; callers that
+    # do not send it (the Authentik page) behave as before.
+    if 'email_confirm' in data and str(data.get('email_confirm') or '').strip() != email:
+        return jsonify({'success': False, 'message': 'The two email entries do not match.'}), 400
     if len(email) > 254 or not _AK_ADMIN_EMAIL_RE.fullmatch(email):
         return jsonify({'success': False, 'message': 'That is not a valid email address.'}), 400
     if _ak_admin_email_is_placeholder(username, email):
@@ -97906,6 +99875,15 @@ def authentik_admin_email_api():
         u = next((x for x in res if x.get('username') == username), None)
         if not u:
             return jsonify({'success': False, 'message': f'{username} does not exist in Authentik.'}), 404
+        if 'email_confirm' in data:
+            # The set-up card only fills in a made-up address. A stale tab, or a second operator,
+            # must not replace one that is already real (or that the operator said receives
+            # mail); the Authentik page is the place to change those.
+            _cur = (u.get('email') or '').strip()
+            if (not _ak_admin_email_is_placeholder(username, _cur, _settings)
+                    or (username == 'webadmin' and _cur and (_settings.get('webadmin_email_ack') or '') == _cur)):
+                return jsonify({'success': False,
+                                'message': f'{username} already has a recovery email. Change it on the Authentik page.'}), 409
         _ak_api_call(f"{ak_url}/api/v3/core/users/{u['pk']}/", headers=ak_headers,
                      data=json.dumps({'email': email}).encode(), method='PATCH')
     except Exception as e:
@@ -98088,6 +100066,12 @@ def _get_authentik_admin_accounts_status():
                     entry['email'] = user_obj.get('email') or ''
                     entry['email_placeholder'] = _ak_admin_email_is_placeholder(
                         username, entry['email'], settings)
+                    # ops #1473: webadmin whose operator said "this address does receive mail"
+                    # (webadmin_email_ack == the current address): the TAK Server page card
+                    # must not ask for it again. The ack is tied to the address, so a later
+                    # change re-arms it.
+                    entry['email_ack'] = bool(username == 'webadmin' and entry['email']
+                                              and (settings.get('webadmin_email_ack') or '') == entry['email'])
             except _err.HTTPError as e:
                 entry['error'] = f'Authentik API {e.code}'
                 if e.code in (401, 403):
@@ -99105,6 +101089,13 @@ def takserver_connect_ldap():
                     '"stage recursion" line means the bind-flow spiral, "invalid credentials" means a password mismatch)')
     else:
         overall_ok = bool(ok and verify.get('ready', True))
+        if not overall_ok:
+            try:
+                _rh = _remote_ldap_route_hint()
+            except Exception:
+                _rh = ''
+            if _rh:
+                diag.append(f'Cause (Authentik on a second server): {_rh}')
         diag.append('Final: READY' if overall_ok else 'Final: NOT READY (verification failed)')
     # ops #126: the webadmin/FQDN steps above can recreate the LDAP outpost under a TAK
     # Server that _apply_ldap_to_coreconfig left running (CoreConfig already correct). If
@@ -107467,32 +109458,91 @@ def _tak_upgrade_apt_install(cwd, pkg_name, upgrade_log, timeout_sec=600):
     # downgraded and -y was used without --allow-downgrades" (exit 100) and the customer has no
     # way back from a bad release. A cross-major.minor downgrade is refused in takserver_update()
     # before this runs; the caller logs the downgrade warning.
+    #
+    # GH #880: --allow-change-held-packages, or a takserver on apt hold stops every update
+    # with "Held packages were changed and -y was used without --allow-change-held-packages"
+    # (exit 100, nothing unpacked). The OS patch and release-upgrade jobs hold takserver and
+    # keep any hold they find, so a hold that outlived one of them stays for good. GH #761
+    # gave only the 5.7 -> 5.8 migration this flag; this is the same-major update (single
+    # server and two-server core). apt drops the hold as it upgrades, so a hold that was
+    # there before is put back below, as the migration does.
+    pkg = _tak_deb_package_name(pkg_name)
+    held_before = _dpkg_pkg_is_held(pkg)
+    if held_before:
+        upgrade_log.append(f'  {pkg} is on apt hold. Installing past the hold; the hold is put back after.')
     cmd = f'stdbuf -oL -eL apt-get install -y --allow-downgrades ./{qn} 2>&1'
-    proc = subprocess.Popen(
-        cmd, shell=True, cwd=cwd, env=_aenv,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    if proc.stdout is None:
-        return 1
-
-    def _drain():
-        for line in iter(proc.stdout.readline, ''):
-            if line and 'NEEDRESTART' not in line:
-                upgrade_log.append('  ' + line.rstrip('\n'))
-
-    t = threading.Thread(target=_drain, daemon=True)
-    t.start()
+    cmd = cmd.replace(' ./', ' --allow-change-held-packages ./', 1)     # GH #880, see above
     try:
-        proc.wait(timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+        proc = subprocess.Popen(
+            cmd, shell=True, cwd=cwd, env=_aenv,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        if proc.stdout is None:
+            return 1
+
+        def _drain():
+            for line in iter(proc.stdout.readline, ''):
+                if line and 'NEEDRESTART' not in line:
+                    upgrade_log.append('  ' + line.rstrip('\n'))
+
+        t = threading.Thread(target=_drain, daemon=True)
+        t.start()
         try:
-            proc.wait(timeout=15)
-        except Exception:
-            pass
+            proc.wait(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=15)
+            except Exception:
+                pass
+            t.join(timeout=5)
+            raise
         t.join(timeout=5)
-        raise
-    t.join(timeout=5)
-    return proc.returncode if proc.returncode is not None else 1
+        return proc.returncode if proc.returncode is not None else 1
+    finally:
+        if held_before:
+            _dpkg_pkg_hold(pkg, upgrade_log)
+
+
+# A Debian package name (Debian Policy 5.6.7): lowercase letters, digits, + - . ; 2+ chars.
+_DEB_PKG_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9+.-]+$')
+
+
+def _tak_deb_package_name(deb_file_name):
+    """The package a TAK .deb file installs, from its file name (GH #880).
+
+    TAK.gov names them <package>_<version>_<arch>.deb (takserver_5.8-RELEASE105_all.deb,
+    takserver-core_..., takserver-database_...). Returns '' when the name has no such
+    package part, so a caller asks dpkg about nothing rather than about a made-up name."""
+    name = (deb_file_name or '').rsplit('/', 1)[-1].split('_', 1)[0]
+    return name if _DEB_PKG_NAME_RE.fullmatch(name) else ''
+
+
+def _dpkg_pkg_is_held(pkg):
+    """True when dpkg's selection for `pkg` is hold (`apt-mark hold`). False on any doubt."""
+    if not pkg:
+        return False
+    try:
+        r = subprocess.run(['dpkg-query', '-W', '-f=${Status}', pkg],
+                           capture_output=True, text=True, timeout=30)
+        return r.returncode == 0 and (r.stdout or '').startswith('hold ')
+    except Exception:
+        return False
+
+
+def _dpkg_pkg_hold(pkg, upgrade_log):
+    """Put an apt hold back on `pkg` (GH #880). Logs, never raises: the update result stands
+    whether or not the hold could be put back."""
+    try:
+        r = subprocess.run(_sudo_wrap(['dpkg', '--set-selections']), input=f'{pkg} hold\n',
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode == 0 and _dpkg_pkg_is_held(pkg):
+            upgrade_log.append(f'  ✓ {pkg} is on apt hold again, as it was before the update.')
+            return True
+        upgrade_log.append(f'  ⚠ Could not put the apt hold back on {pkg}. The update itself is '
+                           f'not affected, and OS patching still holds {pkg} while it runs.')
+    except Exception as e:
+        upgrade_log.append(f'  ⚠ Could not put the apt hold back on {pkg} ({str(e)[:120]}).')
+    return False
 
 
 # takserver .postinst chmod/chown targets; fallbacks if postinst is unreadable.
@@ -127090,6 +129140,72 @@ def _cloudtak_containers_without_override(ct_dir):
     return bad
 
 
+# ops #1615: the database must accept the password in ~/CloudTAK/.env.
+# Postgres reads POSTGRES_PASSWORD only when it first makes its data volume. Who starts postgis
+# first decides that password. infra-TAK's override file puts the .env value in; CloudTAK's own
+# compose file says `docker`. A Deploy that fails while it pulls images never makes the database.
+# TAK Portal's Marketplace job then starts the stack with its own compose command (no override),
+# so the database is made with `docker`, .env still holds the strong password, and the api
+# restarts for ever on 28P01. The recreate in the repair below cannot change a database that
+# already exists, so the repair has to set the role password itself.
+_CT_DB_LOGIN_SH = (
+    'IFS= read -r PGPASSWORD; export PGPASSWORD; '
+    'pg_isready -h "$(hostname -i)" -U docker -q || exit 3; '
+    'psql -h "$(hostname -i)" -U docker -d gis -tAc "SELECT 1"')
+_CT_DB_LOGIN_WAIT_S = 120      # after a recreate, postgis may need this long before it takes connections
+_CT_DB_CLIENTS = ('cloudtak-api-1', 'cloudtak-events-1', 'cloudtak-retention-1')
+
+
+def _cloudtak_db_login(ct_dir, wait_s=0):
+    """Does postgis accept the .env POSTGRES_PASSWORD over the network path the api uses?
+    True: yes. False: it refused it (password authentication failed). None: cannot tell (no .env
+    or password, a password we will not pass through a shell, no postgis container, postgis not
+    ready within wait_s, any other error) and None is never counted as drift (same rule as ops
+    #161). The password goes over stdin, never argv (ops #632)."""
+    try:
+        pw = _cloudtak_env_read(os.path.join(ct_dir, '.env')).get('POSTGRES_PASSWORD', '').strip()
+        if not pw or "'" in pw or '"' in pw or '\n' in pw:
+            return None
+        cid = ((_ct_docker_out(['ps', '-q', '-f', 'name=postgis']) or '').split() or [''])[0]
+        if not cid:
+            return None
+        deadline = time.time() + max(wait_s, 0)
+        while True:
+            r = subprocess.run(_sudo_wrap(['docker', 'exec', '-i', cid, 'sh', '-c', _CT_DB_LOGIN_SH]),
+                               input=pw + '\n', capture_output=True, text=True, timeout=30)
+            if r.returncode == 0 and (r.stdout or '').strip() == '1':
+                return True
+            if r.returncode == 3 and time.time() < deadline:      # not ready yet
+                time.sleep(5)
+                continue
+            if r.returncode not in (0, 3) and 'password authentication failed' in (r.stderr or ''):
+                return False
+            return None
+    except Exception:
+        return None
+
+
+def _cloudtak_db_login_heal(ct_dir, log):
+    """Set the database role to the .env password when postgis refuses it, then restart the
+    containers that hold a failed login (ops #1615). True when nothing was wrong or it is fixed,
+    False when the sync did not take. Check-before-apply: a database that accepts the password is
+    not touched."""
+    if _cloudtak_db_login(ct_dir, wait_s=_CT_DB_LOGIN_WAIT_S) is not False:
+        return True
+    log("CloudTAK's database refuses the password in .env — setting the database login to it")
+    if not _cloudtak_sync_postgis_password(ct_dir, plog=log):
+        return False
+    have = set((_ct_docker_out(['ps', '-a', '--filter', 'name=cloudtak-', '--format', '{{.Names}}']) or '').split())
+    for name in _CT_DB_CLIENTS:
+        if name in have:
+            try:
+                subprocess.run(_sudo_wrap(['docker', 'restart', name]), capture_output=True, timeout=120)
+            except Exception as e:
+                log(f"  ⚠ could not restart {name}: {e}")
+    log("✓ CloudTAK's database accepts the password in .env again; api restarted")
+    return True
+
+
 def _cloudtak_write_override_file(ct_dir):
     """Rewrite ~/CloudTAK/docker-compose.override.yml from current settings. True when it
     changed. The console-start hardening and Guard Dog's auto-repair (ops #197) both write
@@ -127114,7 +129230,7 @@ def _cloudtak_write_override_file(ct_dir):
         return False
 
 
-def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0):
+def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0, db_heal=False):
     """Force-recreate the whole CloudTAK stack, then re-apply the media patches the recreate
     wiped. A bare `docker compose` in the stack dir, so COMPOSE_FILE in .env decides the files:
     base + infra-TAK's override + TAK Portal's marketplace file + the operator's
@@ -127127,7 +129243,10 @@ def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0):
     minutes later. With wait_s > 0 a timeout is not a failure: wait up to that long for the
     running compose to end, then carry on to the heals, and let the caller's fresh drift check
     judge. 0 (the console-start path, which runs before the web server is up) keeps the old
-    behaviour: the timeout is raised."""
+    behaviour: the timeout is raised.
+    db_heal (ops #1615): after the recreate, make the database accept the .env password BEFORE the
+    heals below (they need a working api). Returns 'db' when that did not work. Guard Dog's
+    auto-repair asks for it; the console-start path leaves it to its own postgis sync."""
     if pull:
         # ops #110: an override change can carry a new postgis pin (POSTGIS_IMAGE).
         # Download it before the recreate so `up -d` doesn't spend its 240 s budget
@@ -127151,6 +129270,8 @@ def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0):
         log(f"CloudTAK recreate warning: {(r.stdout or '')[:200]}")
         return 'recreate'
     log("CloudTAK recreated with hardened port bindings")
+    if db_heal and not _cloudtak_db_login_heal(ct_dir, log):
+        return 'db'
     # v0.9.48 (Part B+C/D): recreate reverted cloudtak-media to image default —
     # re-apply the self-heal (HLS config + ephemeral-aware reaper).
     _cloudtak_etl_layer_heal(plog=log, wait=True)   # ops #969
@@ -127379,9 +129500,12 @@ def _cloudtak_stack_busy_procs():
 
 def _cloudtak_drift(ct_dir):
     """What a compose run without infra-TAK's override left behind. Returns
-    {'kind': 'recreate'|'print'|'media'|'upload'|'etl'|'', 'no_override': [names], 'print': [names],
+    {'kind': 'recreate'|'db'|'print'|'media'|'upload'|'etl'|'', 'no_override': [names], 'print': [names],
      'hls': True|False|None, 'upload': True|False|None, 'etl': True|False|None, 'media_image': str,
-     'api_ca': True|False|None}.
+     'api_ca': True|False|None, 'db_login': True|False|None}.
+    'db' (ops #1615): postgis refuses the POSTGRES_PASSWORD in .env (a database a TAK Portal job made
+    from CloudTAK's own compose file holds `docker`); the api restarts for ever. db_login None = could
+    not tell (no postgis, not ready, any other error): not drift.
     'recreate': a running CloudTAK container was created without docker-compose.override.yml
     (its compose config_files label) — image pins, console CA and the HLS profile all need the
     recreate. 'print' (ops #222): only TAK Portal's Print runs without infra-TAK's Print overlay
@@ -127396,7 +129520,8 @@ def _cloudtak_drift(ct_dir):
     file that differs from what the patch expects: not drift."""
     out = {'kind': '', 'no_override': _cloudtak_containers_without_override(ct_dir),
            'print': _cloudtak_print_drift(ct_dir),
-           'hls': None, 'upload': None, 'etl': None, 'media_image': '', 'api_ca': None}
+           'hls': None, 'upload': None, 'etl': None, 'media_image': '', 'api_ca': None,
+           'db_login': _cloudtak_db_login(ct_dir)}
     media = ((_ct_docker_out(['ps', '--filter', 'name=cloudtak-media', '--format', '{{.Names}}']) or '').split() or [''])[0]
     if media:
         chk = _ct_docker_out(['exec', '-i', media, 'sh'], timeout=25, stdin=_CT_MEDIA_CHECK_SH)
@@ -127425,6 +129550,8 @@ def _cloudtak_drift(ct_dir):
             pass
     if out['no_override']:
         out['kind'] = 'recreate'
+    elif out['db_login'] is False:
+        out['kind'] = 'db'
     elif out['print']:
         out['kind'] = 'print'
     elif out['hls'] is False:
@@ -127443,6 +129570,8 @@ def _cloudtak_drift_summary(d):
         parts.append("created without infra-TAK's compose override: " + ', '.join(d['no_override']))
     if d.get('print'):
         parts.append("Print started without infra-TAK's /print-api settings: " + ', '.join(d['print']))
+    if d.get('db_login') is False:
+        parts.append('database refuses the password in .env')
     if d.get('hls') is False:
         parts.append('HLS profile missing')
     if d.get('upload') is False:
@@ -127456,7 +129585,7 @@ def _cloudtak_drift_summary(d):
     return '; '.join(parts) or 'nothing'
 
 
-def _cloudtak_autorepair_wait_reason(ct_dir, settle_s=None):
+def _cloudtak_autorepair_wait_reason(ct_dir, settle_s=None, db_down=False):
     """Why the stack has not settled yet (so a repair now would fight whoever is changing it),
     as (reason, busy), or (None, False). TAK Portal's install is build → up --force-recreate api
     → wait for the api → image prune, all as separate commands, so: any compose/build process on
@@ -127465,7 +129594,11 @@ def _cloudtak_autorepair_wait_reason(ct_dir, settle_s=None):
     Guard Dog does not run its 30-min clock while they do (ops #230 — TAK Portal's --no-cache
     build alone took ~20 min on test6). An api that is not running is not busy: nothing is
     moving, so that wait counts. settle_s (ops #850): the api age to wait for; the job-end hook
-    passes a short one, because it already knows TAK Portal's job is over."""
+    passes a short one, because it already knows TAK Portal's job is over.
+    db_down (ops #1615): the database refuses the .env password. The api then restarts for ever (about
+    every 30 s, so docker shows it as "running" and young most of the time), which is the fault, not a stack
+    that is still starting: the repair must not wait for the api to settle. Compose/build runs and console
+    jobs still count: someone is working on the stack."""
     if settle_s is None:
         settle_s = CLOUDTAK_AUTOREPAIR_SETTLE_S
     busy = _console_busy_reason()
@@ -127475,6 +129608,8 @@ def _cloudtak_autorepair_wait_reason(ct_dir, settle_s=None):
     if run:
         return f'a compose/build run is still going ({run[0][:120]})', True
     st = (_ct_docker_out(['inspect', 'cloudtak-api-1', '--format', '{{.State.Status}} {{.State.StartedAt}}']) or '').split()
+    if db_down:
+        return None, False
     if len(st) < 2 or st[0] != 'running':
         return f"cloudtak-api-1 is not running ({st[0] if st else 'not found'})", False
     try:
@@ -127558,7 +129693,7 @@ def _cloudtak_autorepair_request(settle_s=None, job=False):
                                   f"paused repairs; it tries again by itself at {time.strftime('%H:%M', time.gmtime(_free))} UTC"}
             return {'state': 'rate_limited',
                     'detail': f'{len(tries)} automatic repairs in the last hour, so Guard Dog stopped trying'}
-        wait, busy = _cloudtak_autorepair_wait_reason(ct_dir, settle_s)
+        wait, busy = _cloudtak_autorepair_wait_reason(ct_dir, settle_s, db_down=drift.get('db_login') is False)
         if wait:
             return {'state': 'waiting', 'detail': wait, 'busy': busy}
         rec[_key] = tries + [now]
@@ -127621,7 +129756,18 @@ def _cloudtak_autorepair_run(ct_dir, drift):
     try:
         first = drift
         for _pass in range(CLOUDTAK_AUTOREPAIR_PASSES):
-            if drift['kind'] == 'recreate':
+            if drift['kind'] == 'db' or (drift.get('db_login') is False and drift['kind'] != 'recreate'):
+                # ops #1615: the database refuses the .env password (a TAK Portal job made it with
+                # CloudTAK's own `docker`). No recreate changes that; set the role, restart the api,
+                # then put back what an api restart rewrites.
+                if not _cloudtak_db_login_heal(ct_dir, _log):
+                    why = 'the database did not take the password in .env'
+                else:
+                    _cloudtak_etl_layer_heal(plog=_log, wait=True)
+                    _cloudtak_upload_limit_heal(plog=_log, wait=True)
+            if why:
+                pass
+            elif drift['kind'] == 'recreate':
                 _p = _ct_recreate_pending()
                 _ct_recreate_arm(tries=int((_p or {}).get('tries') or 0) + 1)   # ops #175: survives a kill
                 if _cloudtak_write_override_file(ct_dir):
@@ -127629,8 +129775,10 @@ def _cloudtak_autorepair_run(ct_dir, drift):
                 _cloudtak_ensure_custom_compose(ct_dir, _log)
                 _patch_cloudtak_minio_registry(ct_dir)
                 _patch_cloudtak_compose_ports(ct_dir)
-                stage = _cloudtak_recreate_and_heal(ct_dir, _log, pull=True, wait_s=CLOUDTAK_AUTOREPAIR_COMPOSE_WAIT_S)
+                stage = _cloudtak_recreate_and_heal(ct_dir, _log, pull=True, wait_s=CLOUDTAK_AUTOREPAIR_COMPOSE_WAIT_S,
+                                                    db_heal=True)   # ops #1615
                 why = {'recreate': 'docker compose up --force-recreate failed',
+                       'db': 'the database did not take the password in .env',
                        'heal': 'the HLS profile did not re-apply'}.get(stage, '')
             elif drift['kind'] == 'media' or drift.get('hls') is False:
                 why = '' if _cloudtak_media_hls_heal(plog=_log, wait=True) else 'the HLS profile did not re-apply'
@@ -127688,11 +129836,14 @@ def _cloudtak_autorepair_notify(before, after):
         done = {'recreate': "rewrote infra-TAK's compose override and recreated CloudTAK with it (TAK "
                             "Portal's compose file and docker-compose.custom.yml kept), then re-applied "
                             "the HLS profile",
+                'db': "set the CloudTAK database login to the password in .env and restarted the api",
                 'print': "restarted TAK Portal's Print (cloudtak-print) on 127.0.0.1:5010 for /print-api",
                 'upload': "re-applied the 25G tileset upload limit to the CloudTAK api's nginx",
                 'etl': "re-applied the fix that lets an admin save the schedule and login of a server-wide "
                        "ETL layer (restarted the CloudTAK api once)"
                 }.get(before['kind'], 're-applied the HLS profile to cloudtak-media')
+        if before.get('db_login') is False and before['kind'] != 'db':
+            done += "; set the CloudTAK database login to the password in .env and restarted the api"   # ops #1615
         line = (f"{datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')} | cloudtak-watch | repaired automatically, "
                 f"nothing to do (likely a TAK Portal marketplace install) | "
                 f"Found: {_cloudtak_drift_summary(before)} | Done: {done} | "
@@ -133000,6 +135151,12 @@ def _startup_migrations():
         except Exception as vm_oc_err:
             print(f"Startup migration: vm.overcommit_memory error (non-fatal): {vm_oc_err}")
 
+        # ops #1103 wave 1: a box that is already Hardened gets the host kernel control.
+        try:
+            _ensure_host_hardening()
+        except Exception as _hh_err:
+            print(f"Startup migration: host kernel hardening error (non-fatal): {_hh_err}")
+
         # v0.9.24 Item 3 + v0.9.26-alpha hotfix #3: Bump PgBouncer pool sizing
         # on existing installs. v0.9.23 shipped 25/5 (30-conn ceiling); v0.9.24
         # bumped to 35/5 (40-conn) after sv_active=29/sv_idle=1 saturation.
@@ -133351,6 +135508,15 @@ def _startup_migrations():
         except Exception as _cp_err:
             print(f"Startup migration: CoreConfig LDAP connection-pool error (non-fatal): {_cp_err}")
 
+        # ops #1550 — one Authentik sign-in for TAK Server. Does nothing on a box where the button was
+        # never pressed (no read, no write, no restart). On a box that pressed it, puts the <oauth> block,
+        # the Authentik provider and the allowlist back to the saved setting; TAK Server restarts only if
+        # something really changed. Runs in a thread: a restart takes minutes.
+        try:
+            _tak_sso_boot_converge()
+        except Exception as _sso_err:
+            print(f"Startup migration: single sign-on error (non-fatal): {_sso_err}")
+
         # v0.9.29 — self-heal mediamtx-webeditor writable paths on existing installs
         # that pre-date the deploy-time chown. The upstream mediamtx_config_editor.py
         # hard-codes BACKUP_DIR=/usr/local/etc/mediamtx_backups and call os.makedirs()
@@ -133693,6 +135859,10 @@ def _startup_migrations():
             print(f"Startup migration: security headers converge error (non-fatal): {_sh_err}",
                   flush=True)
         try:
+            _ensure_core_dumps_off()   # ops #1103 (Lynis KRNL-5820)
+        except Exception as _cd_err:
+            print(f"Startup migration: core dumps off error (non-fatal): {_cd_err}", flush=True)
+        try:
             _ensure_docker_live_restore()   # ops #1103 (docker-bench 2.15): a reload, no restart
         except Exception as _lr_err:
             print(f"Startup migration: Docker live-restore error (non-fatal): {_lr_err}", flush=True)
@@ -133796,6 +135966,13 @@ def _startup_migrations():
         # (console-path delivery — relay-side fixes can't require the operator to
         # SSH). Threaded: an unreachable relay must not delay startup. No-op once
         # the stamped SHA matches, so this is one SSH on the upgrade boot only.
+        # ops #1495: a box that only shares a relay (slot 2+) holds no relay login. Runs
+        # first, and is two file checks, so it is not threaded. Own try: one error here must
+        # not skip the migration steps after it (test_update_path_hardening_ops1343).
+        try:
+            _startup_forget_relay_key_on_extra_box()
+        except Exception as _rk_err:
+            print(f"Startup migration: relay key forget error (non-fatal): {_rk_err}", flush=True)
         try:
             threading.Thread(target=_startup_reassert_relay, daemon=True,
                              name='relay-reassert').start()
@@ -134283,6 +136460,7 @@ def _post_update_auto_deploy():
             # GH #667: a relay deployed before this fix sends mail for root nowhere.
             # Idempotent; no-op without a relay.
             _emailrelay_sync_root_alias()
+            _emailrelay_ensure_hardening()   # ops #1103: quiet Postfix banner, VRFY off
 
             # v10.2.8 W11d — CloudTAK whose cert came from a CA this TAK no longer has (a
             # container upgrade or CA replacement) cannot log anyone in; re-issue it from the
