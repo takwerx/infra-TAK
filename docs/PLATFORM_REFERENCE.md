@@ -117,6 +117,18 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - Our code: `CLOUDTAK_MAX_VERSION` (`app.py`) keeps Deploy and the Update button on 14.5.2. A box that already runs 14.6.0 is not moved back (it holds migration 0234): the console shows no update, and Update and Deploy end with "newer than the version we test". Raise the ceiling only after upstream fixes the Stop bug and the Go Live port is decided.
 - Not verified: a phone on the Android or iOS CloudTAK app (only Chrome was used).
 
+## MediaMTX 1.22.0: what a customer's config and our readers meet (ops #1643)
+
+**Source (official):** the v1.22.0 release notes (https://github.com/bluenviron/mediamtx/releases/tag/v1.22.0) and the source at the v1.21.4 and v1.22.0 tags (`internal/conf/conf.go`, `internal/conf/path.go`, `internal/core/path.go`, `api/openapi.yaml`).
+
+- ✅ verified 2026-12-01 on fresh-install ubuntu-22.04, rocky-9 (SELinux Enforcing) and ubuntu-22.04-arm64 (editor v2.1.22, infra-TAK config): the editor's Upgrade button installs upstream's newest release, not our pin (`upgrade_mediamtx` reads `releases/latest`). A box on 1.21.4, 1.21.1, 1.20.0 or 1.19.3 went to 1.22.0 with a stream running; RTSP, HLS and SRT viewers got frames and the config file was byte for byte unchanged. Our pin (`MEDIAMTX_VETTED_RELEASE`) only decides what a FRESH install and the TVR image get.
+- ✅ verified 2026-12-01: `apiAllowOrigins`, `metricsAllowOrigins` and `pprofAllowOrigins` are deprecated but still read; 1.22.0 logs a warning only when the list is NOT empty (`conf.go`: `len(*conf.APIAllowOrigins) != 0`). Our `apiAllowOrigins: []` is silent. `hlsAllowOrigins` and `webrtcAllowOrigins` are not deprecated.
+- ✅ verified 2026-12-01: `readers` in `/v3/paths/list` and `/v3/paths/get` is deprecated in the OpenAPI file but still returned in 1.22.0, next to the new `readerCount`. The MediaMTX web editor (viewer counts) and TAK Video Restreamer (`app/api/streams.py`) read `readers`; both still work. They must move to `readerCount` (or `/v3/paths/readers/list`) before upstream removes the field. The Authentik overlay (`mediamtx_ldap_overlay.py`) reads only `items`, `name`, `ready`, `available`.
+- ✅ verified 2026-12-01 (23 config variants, each started in its own network namespace with both binaries): 1.22.0 REJECTS three configs that 1.21.4 accepted: a `sourceRedirect` with `user:password@`, a `sourceRedirect` with an UPPERCASE scheme, and a `fallback` with `user:password@`. Everything else tried behaved the same (our generated configs, `apiAllowOrigin` (singular), `["*"]` origins, recordPath variants, an empty `srtReadPassphrase`). Neither the console nor the editor writes a redirect or a fallback, so only a hand edit is affected.
+- ✅ verified 2026-12-01: when 1.22.0 rejects the config, the editor's Upgrade rolls back by itself ("did not stay running ... Rolled back to v1.21.4, which is running again"), the config file is as it was, and the old version runs.
+- The `recordPath without '%z'` warning also appears in 1.21.4 (same lines in `internal/conf/path.go`); the editor's recordPath has no `%z`. It is a log line, not an error.
+- On a box with Guard Dog's boot sequencer, MediaMTX is stopped about 35 seconds after boot on purpose (`tak-boot-sequencer.sh`) and is back about 5 minutes later; a check right after a reboot sees it inactive.
+
 ## CloudTAK: documentation site
 
 **Source (official):** https://docs.cloudtak.io/ ("Get started with CloudTAK | CloudTAK Documentation"). The same site holds the integrations (ETL) pages at https://docs.cloudtak.io/integrations/, which the CloudTAK page already links.
