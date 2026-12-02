@@ -117,6 +117,15 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - Our code: `CLOUDTAK_MAX_VERSION` (`app.py`) keeps Deploy and the Update button on 14.5.2. A box that already runs 14.6.0 is not moved back (it holds migration 0234): the console shows no update, and Update and Deploy end with "newer than the version we test". Raise the ceiling only after upstream fixes the Stop bug and the Go Live port is decided.
 - Not verified: a phone on the Android or iOS CloudTAK app (only Chrome was used).
 
+## TAK Server 5.8 two-server database move: what TAK's scripts do to PostgreSQL's config (ops #1645, infra-TAK #886)
+
+**Source (official):** the 5.8 `takserver-database` package itself: `/opt/tak/db-utils/upgrade-db.sh` and `/opt/tak/db-utils/takserver-setup-db.sh` (TAK Server 5.8 Configuration Guide, database upgrade). https://www.postgresql.org/docs/current/app-pgupgrade.html
+
+- On Debian `upgrade-db.sh` runs `pg_upgradecluster -m upgrade 15 main`. That alone KEEPS non-default settings, including infra-TAK's `# infra-TAK-dbtls` lines. Then `takserver-setup-db.sh` moves the new cluster's `postgresql.conf` and `pg_hba.conf` aside (`*.backup-<time>`), copies TAK's own two files over them, and sets both to `postgres:postgres` mode 0600. That is what removes the TLS lines and puts TAK's `host all martiuser 0.0.0.0/0 md5` rule back. ✅ verified 2026-12-01 on an Azure Ubuntu 22.04 box (PostgreSQL 15.x to 18.7, TAK 5.8-RELEASE105 package files).
+- The old cluster's files (`/etc/postgresql/15/main/postgresql.conf`, data directory 0700) stay readable by `postgres` and root only. A console that reaches Server One as a sudo user (not root) must read them with `sudo`; a plain `grep -l ... 2>/dev/null` prints nothing and looks like "no TLS to carry". ✅ verified 2026-12-01 (same box, user with `NOPASSWD: ALL`).
+- `psql "sslmode=require"` against the new cluster before the TLS lines return answers `server does not support SSL, but SSL was required`, which is what TAK logs. ✅ verified 2026-12-01.
+- Not tested: the RHEL layout (`/var/lib/pgsql/N/data`), which uses `pg_upgrade` directly and the same file modes, and a full 5.7 to 5.8 two-server update through the console (no 5.7 core and database split packages in the package cache).
+
 ## CloudTAK: documentation site
 
 **Source (official):** https://docs.cloudtak.io/ ("Get started with CloudTAK | CloudTAK Documentation"). The same site holds the integrations (ETL) pages at https://docs.cloudtak.io/integrations/, which the CloudTAK page already links.
