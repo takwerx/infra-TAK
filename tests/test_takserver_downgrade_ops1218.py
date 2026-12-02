@@ -71,10 +71,16 @@ def test_apt_install_of_an_older_deb_passes_allow_downgrades():
                                                       TimeoutExpired=Exception),
         'shlex': __import__('shlex'), 'threading': __import__('threading'),
         '_pgdg_gis_pin_ensure': lambda log_fn=None: True,
+        # GH #880: the hold check runs first; this box has no hold.
+        '_tak_deb_package_name': lambda f: 'takserver',
+        '_dpkg_pkg_is_held': lambda p: False,
     }
     exec(compile(_cut('_tak_upgrade_apt_install'), 'app.py:apt', 'exec'), n)
     assert n['_tak_upgrade_apt_install']('/tmp', 'takserver_5.8-RELEASE104_all.deb', []) == 0
-    assert 'apt-get install -y --allow-downgrades ./takserver_5.8-RELEASE104_all.deb' in seen['cmd']
+    words = seen['cmd'].split()
+    assert words[words.index('apt-get'):words.index('apt-get') + 3] == ['apt-get', 'install', '-y']
+    assert '--allow-downgrades' in words
+    assert './takserver_5.8-RELEASE104_all.deb' in words
 
 
 def test_two_server_database_install_also_allows_downgrades():

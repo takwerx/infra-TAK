@@ -51,6 +51,7 @@
 </style>{% endblock %}
 {% block body_attrs %}{% endblock %}
 {% block content %}<div class="main">
+{% from '_remote_link_notice.html' import remote_link_note, remote_link_warning %}{{ remote_link_warning('nodered_deployment', 'Node-RED') }}
   <div class="page-header"><h1 style="display:flex;flex-direction:column;align-items:flex-start;gap:6px"><img src="{{ nodered_logo_url }}" alt="" style="height:32px;width:auto;object-fit:contain"><span>Node-RED</span></h1><p>Flow-based automation and integrations</p></div>
   {% if nr.running %}<div class="status-banner running"><div class="dot"></div>Node-RED is running</div>
   {% elif nr.installed %}<div class="status-banner stopped"><div class="dot"></div>Node-RED is installed but stopped</div>
@@ -70,6 +71,7 @@
       </select>
     </div>
     <div id="nodered-remote-fields" style="display:{% if nodered_deploy_cfg.target_mode == 'remote' %}block{% else %}none{% endif %}">
+      {{ remote_link_note() }}
       <div class="info-grid" style="margin-top:12px">
         <div class="form-group"><label class="form-label">Remote Host/IP</label><input id="nodered-remote-host" class="form-input" type="text" placeholder="10.0.0.15" value="{{ nodered_deploy_cfg.remote.host or '' }}"></div>
         <div class="form-group"><label class="form-label">SSH Port</label><input id="nodered-remote-port" class="form-input" type="number" min="1" max="65535" value="{{ nodered_deploy_cfg.remote.port or 22 }}"></div>

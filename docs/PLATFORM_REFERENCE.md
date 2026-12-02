@@ -64,6 +64,18 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-11-30 on test6 and aws-arm: the WebODM broker (`wo_broker`) has no volume. Its `/data` is in the container's own layer, so a recreate on a new image starts with no dump. Rolling the console back to a release that pins 8.10.3 recreates `wo_broker` on 8.10.3 and it starts clean; the worker reconnects (`celery inspect ping` answers). `docker restart` keeps the same container and its dump.
 - ✅ verified 2026-11-30 on test6: rolling the console back to 10.4.10 leaves Authentik's redis on the exact `8.12.0-alpine` tag (that release leaves a newer exact tag alone) and keeps its data.
 
+## Docker: bridge interface names, and what the DOCKER-USER chain sees (ops #1628)
+
+**Source (official):** https://docs.docker.com/engine/network/packet-filtering-firewalls/ (the DOCKER-USER chain), https://docs.docker.com/engine/network/drivers/bridge/#options (`com.docker.network.bridge.name`), https://docs.docker.com/reference/cli/docker/network/inspect/.
+
+- The bridge of the default network is `docker0`. The bridge of any other bridge network is `br-` plus the first 12 characters of the network id, unless the network sets `com.docker.network.bridge.name` (infra-TAK's ETL runner does: `br-cloudtak-etl`).
+- ✅ verified 2026-12-01 on fresh-install remote hosts, Ubuntu 22.04 and Rocky 9.9, Docker 29.10.1: `docker network inspect -f '{{.Id}} {{index .Options "com.docker.network.bridge.name"}}' <ids>` prints the id and the name for the default network and for a network made with `-o com.docker.network.bridge.name=...`, and the id alone for the others. Each `br-<12>` built from an id was a real interface.
+- An iptables rule `-i br-+` takes every interface whose name starts with `br-`. A bridge an operator made has such a name too. Only Docker can say which bridges are its own, so the port guard asks it (`_docker_port_guard_files`).
+- ✅ verified 2026-12-01, same hosts: Docker 29.10.1 does not turn bridge netfilter on (`/proc/sys/net/bridge/bridge-nf-call-iptables` does not exist), so traffic between two containers of one network does not pass DOCKER-USER there. Not checked on an older Docker; treat it as passing DOCKER-USER there until someone looks.
+- ✅ verified 2026-12-01 on the Rocky 9.9 host with firewalld running: `firewall-cmd --reload` leaves a chain that DOCKER-USER jumps to, and the jumps, in place.
+- ✅ verified 2026-12-01 on both: iptables rules are gone after a reboot, and Docker has published its ports before a unit ordered `After=docker.service` runs. The port guard unit ran 3 to 4 s after Docker became active.
+- ✅ verified 2026-12-01 on the Ubuntu 22.04 host: Docker published the Authentik LDAP ports 389 and 636 on IPv4 and on `[::]`, and 9090, 1880 and 8765 on IPv4 only.
+
 ## TAK Server Docker bundle: database volume layout and the update order (ops #1326)
 
 **Source (official):** the TAK Server docker bundle itself: `docker/Dockerfile.hardened-takserver-db` (5.8: `postgresql18-server`, `VOLUME /var/lib/postgresql/data`, `ENV PGDATA=/var/lib/postgresql/data`) and the older `docker/Dockerfile.takserver-db` (`FROM postgres:15.1`, cluster under `/var/lib/postgresql/<N>/data`).
@@ -83,6 +95,16 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - Why: infra-TAK pins `stream.<fqdn>` to the box in the media container (`_cloudtak_stream_host_pin`, ops #560) and the standalone MediaMTX lets only the CloudTAK Docker network read without a password. The bare `<fqdn>` leaves the box and comes back from another address (401) or not at all.
 - Rule for our code: any video link infra-TAK writes for CloudTAK or ATAK uses the media server's name from `_get_service_domain(settings, 'mediamtx')` (or `tak_video_restreamer`), never `settings['fqdn']`. The TAK Simulator wrote the bare name until ops #1424.
 - Not verified: a link that uses the box's IP address instead of a name (no-domain boxes), pulled by CloudTAK. The exact reason the bare name fails (401 or no return) was not separated; the symptom and the cure were.
+
+## CloudTAK 14.6.0: "Go Live" (personal stream) and why infra-TAK stops at 14.5.2 (ops #1523)
+
+**Source (official):** CloudTAK 14.6.0 release notes (Nov 30, 2026) and `api/stateless/routes/video-lease.ts` (`POST /api/video/lease`, personal stream leases with a read login and a publish login).
+
+- ✅ verified 2026-12-01 on fresh-install ubuntu-22.04 with real headless Chrome and a fake camera: the lease answer gives the browser `https://video.<domain>:8889/<path>` as the WHIP address. Nothing listens on 8889 on an infra-TAK box (the media container publishes 8888, 9997, 11935, 18554 and UDP 18890; Caddy has no 8889 host; upstream's compose file does not publish it either). The green "Go Live" button shows "Retrying: media server did not answer in time". A phone can still publish over RTSP, RTMP or SRT.
+- ✅ verified 2026-12-01 (4 runs, also after a page reload): after "Stop Streaming" the lease is deleted, but the user's position report keeps `<__video url="rtsp://USER:PASS@host:18554/PATH"/>` every 5 s (read in TAK Server's database). Other users keep seeing a dead camera link on that marker. A phone that dies without Stop leaves its lease for 12 hours. Cause read in the code, not proven: the saved self position keeps its old `video` field.
+- ✅ verified 2026-12-01: the read login of a personal lease is the only login that reads (no login, a wrong password and the publish login all get nothing), and an infra-TAK camera still plays in CloudTAK after the `video/lease` change.
+- Our code: `CLOUDTAK_MAX_VERSION` (`app.py`) keeps Deploy and the Update button on 14.5.2. A box that already runs 14.6.0 is not moved back (it holds migration 0234): the console shows no update, and Update and Deploy end with "newer than the version we test". Raise the ceiling only after upstream fixes the Stop bug and the Go Live port is decided.
+- Not verified: a phone on the Android or iOS CloudTAK app (only Chrome was used).
 
 ## CloudTAK: documentation site
 

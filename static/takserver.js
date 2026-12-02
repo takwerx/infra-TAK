@@ -702,12 +702,9 @@ async function rotateIntCA(){
   var validityEl=document.getElementById('rotate-ca-validity-days');
   var validityDays=validityEl&&validityEl.value.trim()!==''?parseInt(validityEl.value,10):730;
   if(isNaN(validityDays)||validityDays<1)validityDays=730;
-  var newPwEl=document.getElementById('rotate-ca-new-password');
-  var newPw=(newPwEl&&newPwEl.value)?newPwEl.value.trim():'';
   var noticeEl=document.getElementById('rotate-ca-notice'),emailEl=document.getElementById('rotate-ca-email-users');
   var payload={new_ca_name:newName,intermediate_validity_days:validityDays,password:adminPw,
     notice:noticeEl?noticeEl.value.trim():'',email_users:!!(emailEl&&emailEl.checked&&!emailEl.disabled)};
-  if(newPw)payload.new_cert_password=newPw;
   var btn=document.getElementById('rotate-ca-btn');
   var msg=document.getElementById('rotate-ca-msg');
   var logEl=document.getElementById('rotate-ca-log');
@@ -987,10 +984,7 @@ async function rotateRootCA(){
   var btn=document.getElementById('rotate-root-btn');
   var msg=document.getElementById('rotate-root-msg');
   var logEl=document.getElementById('rotate-root-log');
-  var newPwEl=document.getElementById('rotate-root-new-password');
-  var newPw=(newPwEl&&newPwEl.value)?newPwEl.value.trim():'';
   var payload={new_root_name:newRoot,new_int_name:newInt,password:adminPw};
-  if(newPw)payload.new_cert_password=newPw;
   if(btn)btn.disabled=true;
   if(msg){msg.textContent='Starting Root CA rotation...';msg.style.color='var(--text-dim)';}
   if(logEl){logEl.style.display='block';logEl.textContent='Starting...\n';}
@@ -1522,7 +1516,7 @@ function showDeployConfig(){
       '<div class="form-field"><label>Issued cert validity (days)</label><input type="number" id="issued_cert_validity_days" placeholder="Same as intermediate" min="1" max="3652" style="width:120px"> <span style="font-size:11px;color:var(--text-dim)">Blank = same. Shorten anytime in Certificate signing.</span></div>',
       '</div>',
       '<div style="font-family:\'JetBrains Mono\',monospace;font-size:13px;color:var(--text-dim);margin:24px 0 20px;text-transform:uppercase;letter-spacing:1px;font-weight:600">Certificate password</div>',
-      '<div class="form-field" style="margin-bottom:8px"><label>Keystore / truststore password</label><div style="position:relative;display:inline-block"><input type="password" id="cert_password" placeholder="atakatak (default)" autocomplete="new-password" style="width:240px;padding:8px 56px 8px 12px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;color:var(--text-primary);font-family:\'JetBrains Mono\',monospace;font-size:12px"><button type="button" id="cert-password-toggle" onclick="toggleSinglePassword(\'cert_password\',\'cert-password-toggle\')" style="position:absolute;right:10px;top:50%;transform:translateY(-50%);background:none;border:none;color:var(--text-dim);cursor:pointer;font-size:12px;font-family:JetBrains Mono,monospace">show</button></div> <span style="font-size:11px;color:var(--text-dim)">Leave blank to use default atakatak. Used for CA keystores and CoreConfig.</span></div>',
+      '<div class="form-field" style="margin-bottom:8px"><label>Keystore / truststore password</label><div style="position:relative;display:inline-block"><input type="password" id="cert_password" placeholder="atakatak (default)" autocomplete="new-password" style="width:240px;padding:8px 56px 8px 12px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;color:var(--text-primary);font-family:\'JetBrains Mono\',monospace;font-size:12px"><button type="button" id="cert-password-toggle" onclick="toggleSinglePassword(\'cert_password\',\'cert-password-toggle\')" style="position:absolute;right:10px;top:50%;transform:translateY(-50%);background:none;border:none;color:var(--text-dim);cursor:pointer;font-size:12px;font-family:JetBrains Mono,monospace">show</button></div> <span style="font-size:11px;color:var(--text-dim)">Leave blank to use default atakatak. Used for CA keystores and CoreConfig. Allowed: letters, digits and ! @ # % ^ + = _ . , : -.</span></div>',
       '<div style="font-family:\'JetBrains Mono\',monospace;font-size:13px;color:var(--text-dim);margin:24px 0 20px;text-transform:uppercase;letter-spacing:1px;font-weight:600">WebTAK Options (Port 8446)</div>',
       '<div style="display:flex;flex-direction:column;gap:14px">',
       '<label style="display:flex;align-items:center;gap:10px;color:var(--text-secondary);cursor:pointer;font-size:14px"><input type="checkbox" id="enable_admin_ui" onchange="toggleWebadminPassword()" style="width:18px;height:18px;accent-color:var(--accent)"> Enable Admin UI <span style="color:var(--text-dim);font-size:12px">- Browser admin (no cert needed)</span></label>',

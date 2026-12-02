@@ -59,6 +59,8 @@ Deploy services in this order — each step auto-configures the next:
 
 Authentik, CloudTAK, MediaMTX, and Node-RED can be deployed to a **remote host** (separate from the infra-TAK console). You configure the target in each module's "Deployment target" (e.g. "On another server via SSH") and deploy from the console; the console SSHs to the remote and runs Docker/scripts there.
 
+**The link between the two servers is not encrypted. Use a private network.** The console talks to a module on a remote host over plain HTTP, and TAK Server talks to a remote Authentik over plain LDAP. Put both servers on the same private network (the same LAN or VPC, or a VPN between them) and use the remote host's **private** address in "Deployment target". The Authentik, CloudTAK and Node-RED pages show a warning when the remote host is a public address. The ports the console uses on the remote host answer only the console and your other module hosts. That keeps other machines out, but it does not encrypt the traffic.
+
 TAK Server supports a **two-server split**: Server One (PostgreSQL database) and Server Two (TAK Server core) on separate hosts. Configure both hosts in the TAK Server settings and deploy from the console.
 
 **Firewall:** Depending on how you deploy, the infra-TAK host and remote host may need to reach each other for the automation to work. For example:
