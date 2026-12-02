@@ -78,7 +78,12 @@ def test_apt_install_of_an_older_deb_passes_allow_downgrades():
 
 
 def test_two_server_database_install_also_allows_downgrades():
-    assert re.search(r'apt-get install -y --allow-downgrades \./\{db_name\}', APP)
+    # GH #1639: the Server One command lives in one helper (it also passes the apt hold); both the
+    # two-server update and the 5.8 two-server migration send it.
+    helper = _cut('_s1_db_apt_install_cmd')
+    assert helper and 'apt-get install -y --allow-downgrades ' in helper
+    assert '_s1_db_apt_install_cmd(db_name)' in _cut('run_takserver_upgrade_two_server')
+    assert '_s1_db_apt_install_cmd(db_name)' in _cut('run_takserver_58_two_server_migration')
 
 
 def test_older_release_in_same_minor_is_a_warned_downgrade_not_a_refusal():

@@ -112902,8 +112902,7 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
             if db_name.endswith('.rpm'):
                 inst = f'cd /tmp && sudo dnf -y install ./{shlex.quote(db_name)} 2>&1'
             else:
-                inst = (f'cd /tmp && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y '
-                        f'--allow-downgrades ./{shlex.quote(db_name)} 2>&1')
+                inst = _s1_db_apt_install_cmd(db_name)   # GH #1639: past an apt hold, hold put back
             ok, out = _ssh_probe(s1_cfg, inst + '; echo RC=$?', timeout=1800)
             for line in (out or '').strip().splitlines()[-10:]:
                 if line.strip():
@@ -113178,6 +113177,43 @@ def _split_db_confirm_tak_connected(s1_cfg, ulog, tls_expected, tls_ok, core_ip,
     return True
 
 
+def _s1_db_apt_install_cmd(db_name):
+    """The shell line that installs the takserver-database .deb on Server One (Ubuntu), GH #1639.
+
+    `sh -c '<script>'`, so the login shell of the SSH user does not matter. The script:
+    - reads the hold first (`apt-mark showhold`, no root needed),
+    - installs with --allow-change-held-packages, or a takserver-database on apt hold stops the
+      install with "Held packages were changed and -y was used without
+      --allow-change-held-packages" (exit 100, nothing unpacked). The OS-upgrade job holds this
+      package on Server One and keeps any hold it finds, so a hold that outlived one job stays for
+      good (same cause as GH #880 on the core). apt drops the hold as it upgrades,
+    - puts a hold that was there before back (`sudo apt-mark hold`, the command those jobs use),
+      also when the install failed, and says so; a put-back that fails is said, never an error,
+    - exits with apt's own exit code, so the caller's success test is unchanged.
+    The core is already upgraded when this runs, so a refused install here leaves TAK stopped."""
+    pkg = 'takserver-database'
+    deb = './' + shlex.quote(db_name)
+    script = (
+        'cd /tmp || exit 1\n'
+        f'PKG={pkg}\n'
+        'HELD=no\n'
+        'apt-mark showhold 2>/dev/null | grep -qx "$PKG" && HELD=yes\n'
+        '[ "$HELD" = yes ] && echo "$PKG is on apt hold. Installing past the hold; the hold is put back after."\n'
+        'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades '
+        f'--allow-change-held-packages {deb} 2>&1\n'
+        'RC=$?\n'
+        'if [ "$HELD" = yes ]; then\n'
+        '  if sudo apt-mark hold "$PKG" >/dev/null 2>&1; then\n'
+        '    echo "$PKG is on apt hold again, as it was before the update."\n'
+        '  else\n'
+        '    echo "Could not put the apt hold back on $PKG. The update itself is not affected."\n'
+        '  fi\n'
+        'fi\n'
+        'exit $RC\n'
+    )
+    return 'sh -c ' + shlex.quote(script)
+
+
 def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg):
     """Two-server upgrade: core first (local), then database (SSH to Server One)."""
     def ulog(msg):
@@ -113282,9 +113318,7 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
             return
         ulog("✓ Package copied to Server One")
 
-        install_cmd = (
-            f'cd /tmp && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades ./{db_name} 2>&1'
-        )
+        install_cmd = _s1_db_apt_install_cmd(db_name)   # GH #1639: past an apt hold, hold put back
         ulog(f"Installing {db_name} on Server One...")
         ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
         if install_out:

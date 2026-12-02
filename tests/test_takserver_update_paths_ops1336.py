@@ -340,7 +340,7 @@ def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
 
     n = _load(
         ['_tak_release_key', '_tak_fmt_release', '_tak_remote_db_pkg_matches', '_tak_rpm_installed_matches',
-         fn],
+         '_s1_db_apt_install_cmd', fn],
         consts=('_TAK_RELEASE_RE',),
         extra={
             'subprocess': types.SimpleNamespace(run=_Run(handler), TimeoutExpired=TimeoutError),
