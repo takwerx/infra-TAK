@@ -81017,6 +81017,8 @@ def _gsi_version_ok(ver):
 def _gsi_normalize_domains(raw):
     if isinstance(raw, str):
         raw = re.split(r'[\s,;]+', raw)
+    if raw is not None and not isinstance(raw, (list, tuple)):
+        raise _GsiError("Enter the agency's Google domain (example: agency.gov)")
     out = []
     for d in (raw or []):
         d = str(d or '').strip().lower().lstrip('@')
@@ -81163,8 +81165,11 @@ def _gsi_preflight(ak, agency, domains):
     try:
         st = ak('GET', 'admin/settings/') or {}
     except _GsiError:
-        st = {}
-    if st.get('default_user_change_email') is True:
+        st = None
+    if st is None:
+        blockers.append('Authentik settings could not be read, so the check that users cannot change their '
+                        'own email could not run. Try again in a minute.')
+    elif st.get('default_user_change_email') is True:
         blockers.append('Authentik lets users change their own email (Authentik Settings, "Allow users '
                         'to change email"). Turn it off first: the Google sign-in trusts the email.')
     users = _gsi_list(ak, 'core/users/?include_groups=false')
@@ -81380,7 +81385,10 @@ def _gsi_disconnect(ak, agency, cfg):
         prev = (new.get('login_page') or {}).get('prev_show_source_labels')
         if prev is False and idst.get('show_source_labels'):
             if not (idst.get('sources') or []):   # only put the labels back when no other source needs them
-                _gsi_patch_id_stage(ak, idst, None, False)
+                try:
+                    _gsi_patch_id_stage(ak, idst, None, False)
+                except _GsiError:
+                    pass    # cosmetic: everything is already removed, so never report a failure for it
         new.pop('login_page', None)
     return new
 
@@ -81406,6 +81414,13 @@ def _gsi_agency_state(ak, suffix, rec):
             problems.append('the source does not use the gate flow')
     if not pol:
         problems.append('the gate policy is missing')
+    elif (rec or {}).get('domains'):
+        try:
+            want = _gsi_gate_expression(suffix, list(rec['domains']))
+        except _GsiError:
+            want = None
+        if want is not None and str(pol.get('expression') or '').strip() != want.strip():
+            problems.append('the gate policy was changed in Authentik (press Connect to rewrite it)')
     if flow:
         if not any(b.get('policy') == (pol or {}).get('pk') and b.get('enabled') and not b.get('negate')
                    and not b.get('failure_result') for b in _gsi_list(ak, 'policies/bindings/?target=%s' % _gsi_ptr(flow))):
@@ -81475,7 +81490,8 @@ def _gsi_read_agency(d, agencies):
 @login_required
 def google_signin_check_api():
     """Read-only look before Connect: users, emails, the one-email-per-user rule. Changes nothing."""
-    d = request.get_json(silent=True) or {}
+    d = request.get_json(silent=True)
+    d = d if isinstance(d, dict) else {}
     ak_url, ak_headers, settings = _w1_ak_ctx()
     if not ak_url:
         return jsonify({'ok': False, 'error': 'Authentik token unavailable (is Authentik installed?)'}), 400
@@ -81496,7 +81512,8 @@ def google_signin_check_api():
 def google_signin_connect_api():
     """Connect one agency's Google sign-in. The client secret is sent once, passed to Authentik, and
     never stored, logged, audited or returned by the console."""
-    d = request.get_json(silent=True) or {}
+    d = request.get_json(silent=True)
+    d = d if isinstance(d, dict) else {}
     ak_url, ak_headers, settings = _w1_ak_ctx()
     if not ak_url:
         return jsonify({'ok': False, 'error': 'Authentik token unavailable (is Authentik installed?)'}), 400
@@ -81533,7 +81550,8 @@ def google_signin_connect_api():
 @login_required
 def google_signin_disconnect_api():
     """Take one agency's Google sign-in out of Authentik. Nobody loses a way in they had before."""
-    d = request.get_json(silent=True) or {}
+    d = request.get_json(silent=True)
+    d = d if isinstance(d, dict) else {}
     ak_url, ak_headers, settings = _w1_ak_ctx()
     if not ak_url:
         return jsonify({'ok': False, 'error': 'Authentik token unavailable (is Authentik installed?)'}), 400

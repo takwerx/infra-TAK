@@ -641,3 +641,57 @@ def test_the_card_talks_only_to_routes_that_exist_and_never_stores_the_secret():
     assert 'type="password"' in card and 'autocomplete="new-password"' in card
     assert 'localStorage' not in card and 'sessionStorage' not in card
     assert 'login_required' in APP[APP.index("@app.route('/api/authentik/google-signin/connect'"):][:120]
+
+
+# ---------------------------------------------------------------------------------------------
+# Security read of the draft (ops #1640, Dec 2): each case below fails on the first draft
+# ---------------------------------------------------------------------------------------------
+
+def test_connect_stops_when_authentik_settings_cannot_be_read():
+    """The 'users can change their own email' check must fail closed: a read error is a blocker."""
+    fake = FakeAk(users=[_user()])
+    fake.fail = ('GET', 'admin/settings/')
+    ak, ns = _client(fake)
+    with pytest.raises(ns['_GsiError']) as e:
+        ns['_gsi_connect'](ak, 'https://a.example.org', 'cacor', ['takps.org'], CLIENT, SECRET, {'agencies': {}})
+    assert 'could not be read' in e.value.msg
+    assert not any(m != 'GET' for m, _p in fake.calls)      # nothing was made
+
+
+def test_status_says_broken_when_the_gate_policy_was_edited_in_authentik():
+    fake = FakeAk(users=[_user()])
+    ak, ns, (summary, cfg) = _connect(fake)
+    rec = cfg['agencies']['cacor']
+    assert ns['_gsi_agency_state'](ak, 'cacor', rec)['state'] == 'on'
+    next(iter(fake.store['policies/expression'].values()))['expression'] = 'return True'
+    st = ns['_gsi_agency_state'](ak, 'cacor', rec)
+    assert st['state'] == 'broken' and any('gate policy was changed' in p for p in st['problems'])
+
+
+def test_disconnect_succeeds_when_only_the_label_restore_is_refused():
+    """Everything is already removed when the cosmetic label PATCH fails: no error, no stuck state."""
+    fake = FakeAk(users=[_user()])
+    ak, ns, (summary, cfg) = _connect(fake)
+
+    def picky(method, path, body=None):
+        if method == 'PATCH' and path.startswith('stages/identification/') and 'show_source_labels' in (body or {}):
+            raise ns['_GsiError']('Authentik refused PATCH (HTTP 400)', 502, 400)
+        return ak(method, path, body)
+    cfg2 = ns['_gsi_disconnect'](picky, 'cacor', cfg)
+    assert cfg2 == {'agencies': {}}
+    assert fake.store['sources/oauth'] == {} and fake.store['flows/instances'] == {}
+    assert fake.store['policies/expression'] == {}
+
+
+@pytest.mark.parametrize('raw', [5, {'a': 'b.org'}, 12.5, True])
+def test_domains_of_the_wrong_type_are_a_clean_refusal_not_a_crash(raw):
+    ns = _ns()
+    with pytest.raises(ns['_GsiError']):
+        ns['_gsi_normalize_domains'](raw)
+
+
+def test_the_routes_accept_only_a_json_object_body():
+    for name in ('google_signin_check_api', 'google_signin_connect_api', 'google_signin_disconnect_api'):
+        m = re.search(r'def %s\(\):.*?(?=\n@app\.route|\Z)' % name, APP, re.S)
+        assert m, name
+        assert 'd = d if isinstance(d, dict) else {}' in m.group(0), name
