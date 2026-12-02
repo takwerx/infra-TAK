@@ -41,10 +41,12 @@ def relay_configured(relay):
     return bool(relay.get('smtp_user')) or relay.get('smtp_auth') is False
 
 
-def render_main_cf_block(relay_host, relay_port, smtp_auth=True, tls='may'):
+def render_main_cf_block(relay_host, relay_port, smtp_auth=True, tls='may', harden=()):
     """The TAKWERX block appended to main.cf. With smtp_auth False there is no SASL map, so
     Postfix never looks for credentials. TLS is its own setting and does not depend on the
-    login (ops #1200). Access control is unchanged: mynetworks stays local plus Docker."""
+    login (ops #1200). Access control is unchanged: mynetworks stays local plus Docker.
+    `harden` is the list harden_lines() returns for this main.cf (ops #1103, Lynis MAIL-8818
+    and MAIL-8820): a banner that does not name the software, and VRFY off."""
     tls = tls if tls in TLS_MODES else 'may'
     lines = [
         '',
@@ -68,6 +70,7 @@ def render_main_cf_block(relay_host, relay_port, smtp_auth=True, tls='may'):
         lines += ['smtp_use_tls = yes']
     lines += ['header_size_limit = 4096000',
               'smtp_generic_maps = hash:/etc/postfix/generic']
+    lines += list(harden or ())
     return '\n'.join(lines) + '\n'
 
 
@@ -79,6 +82,14 @@ _BLOCK_KEYS = frozenset((
     'smtp_sasl_password_maps', 'smtp_sasl_security_options', 'smtp_tls_security_level',
     'smtp_use_tls', 'header_size_limit', 'smtp_generic_maps', 'smtp_sasl_mechanism_filter',
     'smtp_tls_note_starttls_offer'))
+# ops #1103: these two are ours only when the line is exactly what we write. An operator line
+# with the same key and another value, even directly under our block, is theirs and stays.
+HARDEN_BANNER = 'smtpd_banner = $myhostname ESMTP'
+HARDEN_VRFY = 'disable_vrfy_command = yes'
+_HARDEN_EXACT = {'smtpd_banner': HARDEN_BANNER, 'disable_vrfy_command': HARDEN_VRFY}
+# The banner the Postfix package writes into a stock main.cf ("... ESMTP $mail_name (Ubuntu)").
+_STOCK_BANNER_RE = re.compile(
+    r'[ \t]*smtpd_banner[ \t]*=[ \t]*\$myhostname ESMTP \$mail_name(?: \([^)]*\))?[ \t]*')
 _BLOCK_COMMENT_PREFIXES = ('# Send-only smarthost', '# (default mydestination', '# recipient table')
 
 
@@ -91,6 +102,8 @@ def _is_block_line(line):
     if re.fullmatch(r'virtual_alias_maps\s*=\s*hash:' + re.escape(ROOT_ALIAS_MAP), t):
         return True
     m = re.match(r'([A-Za-z_][A-Za-z0-9_]*)\s*=', t)
+    if m and m.group(1) in _HARDEN_EXACT:
+        return re.sub(r'\s+', ' ', t) == _HARDEN_EXACT[m.group(1)]
     return bool(m) and m.group(1) in _BLOCK_KEYS
 
 
@@ -109,6 +122,76 @@ def strip_main_cf_block(text):
         out.append(lines[i])
         i += 1
     return '\n'.join(out)
+
+
+def drop_stock_banner(cf):
+    """main.cf without the package's own stock `smtpd_banner` line. Our banner line replaces it, and
+    leaving both makes every `postconf` and every Postfix start warn "overriding earlier entry".
+    A banner an operator wrote is not the stock one and stays."""
+    return re.sub(r'(?m)^[ \t]*smtpd_banner[ \t]*=[ \t]*\$myhostname ESMTP \$mail_name'
+                  r'(?: \([^)]*\))?[ \t]*\n', '', cf or '')
+
+
+def harden_lines(cf):
+    """The lines ops #1103 adds to our block, for a main.cf with our block already taken
+    out (Lynis MAIL-8818, MAIL-8820). The banner line is added when main.cf has none or only
+    the package's own stock banner; a banner an operator wrote is left alone. VRFY off is added
+    unless main.cf already says something about it. Postfix takes the last line of a key, and
+    our block is last, so a stock banner above it needs no edit."""
+    cf = cf or ''
+    out = []
+    banners = re.findall(r'(?m)^[ \t]*smtpd_banner[ \t]*=.*$', cf)
+    if not banners or _STOCK_BANNER_RE.fullmatch(banners[-1]):
+        out.append(HARDEN_BANNER)
+    if not re.search(r'(?m)^[ \t]*disable_vrfy_command[ \t]*=', cf):
+        out.append(HARDEN_VRFY)
+    return out
+
+
+def with_harden_lines(cf):
+    """main.cf text with the two lines inside our block. Returns (text, changed). Text
+    without our block is not ours to edit: unchanged."""
+    cf = cf or ''
+    lines = cf.split('\n')
+    start = next((i for i, ln in enumerate(lines) if ln.startswith(MAIN_CF_MARKER)), None)
+    if start is None:
+        return cf, False
+    end = start + 1
+    while end < len(lines) and _is_block_line(lines[end]):
+        end += 1
+    present = {re.sub(r'\s+', ' ', ln.strip()) for ln in lines[start + 1:end]}
+    add = [ln for ln in harden_lines(strip_main_cf_block(cf)) if ln not in present]
+    lines[end:end] = add
+    new = '\n'.join(lines)
+    if HARDEN_BANNER in present or HARDEN_BANNER in add:
+        new = drop_stock_banner(new)
+    return new, new != cf
+
+
+def ensure_hardening(ctx, plog=None):
+    """ops #1103: put the two lines into an Email Relay main.cf that was deployed before.
+    Safe to repeat, never raises. Checks the new file with `postconf -n` and puts the old
+    one back if Postfix cannot read it. Returns True when it changed main.cf."""
+    plog = plog or (lambda m: None)
+    try:
+        cf = ctx['_read_priv'](MAIN_CF)
+        new_cf, changed = with_harden_lines(cf)
+        if not changed:
+            return False
+        ctx['_write_priv'](MAIN_CF, new_cf)
+        chk = subprocess.run(ctx['_sudo_wrap'](['postconf', '-n']), capture_output=True,
+                             text=True, timeout=30)
+        if chk.returncode != 0 or 'disable_vrfy_command' not in (chk.stdout or ''):
+            ctx['_write_priv'](MAIN_CF, cf)
+            plog('⚠ Postfix banner and VRFY: main.cf not accepted by postconf, put back as it was')
+            return False
+        subprocess.run(ctx['_sudo_wrap'](['systemctl', 'reload', 'postfix']),
+                       capture_output=True, text=True, timeout=60)
+        plog('✓ Postfix banner no longer names the software, VRFY off (ops #1103)')
+        return True
+    except Exception as e:
+        plog(f'⚠ Postfix banner and VRFY skipped: {str(e)[:160]}')
+        return False
 
 
 def merge_generic_map(existing, ours):
@@ -491,7 +574,6 @@ def deploy(ctx, job, params):
         plog("✓ Postfix installed")
 
         plog("📧 Step 2/5 — Configuring main.cf...")
-        main_cf_additions = render_main_cf_block(relay_host, relay_port, smtp_auth, smtp_tls)
         # Read existing main.cf and strip any previous TAKWERX block. v10.0.5
         # non-root: /etc/postfix is root-owned — read+write via the broker (raw
         # open(...,'w') EPERM'd as the takwerx console: [Errno 13] /etc/postfix/main.cf).
@@ -512,6 +594,12 @@ def deploy(ctx, job, params):
             # which makes same-domain mail bounce locally — GH #48; ours wins)
             existing = re.sub(r'^\s*mydestination\s*=.*$', '', existing, flags=re.MULTILINE)
             existing = existing.rstrip()
+        # ops #1103: banner and VRFY lines, worked out from main.cf without our block.
+        harden = harden_lines(existing)
+        if HARDEN_BANNER in harden:
+            existing = drop_stock_banner(existing + '\n').rstrip()
+        main_cf_additions = render_main_cf_block(relay_host, relay_port, smtp_auth, smtp_tls,
+                                                 harden=harden)
         ctx['_write_priv'](main_cf_path, existing + '\n' + main_cf_additions)
         plog("✓ main.cf configured")
 

@@ -334,6 +334,24 @@ public address and you're done.
 Two relays in one VCN don't interfere: each gets its own private and public address, and each one's
 WireGuard overlay (`172.31.99.x`) exists only on its own machine.
 
+### Adding a second box to the same relay
+
+One relay can carry more than one box, up to 16. Each extra box needs **its own public IP address on the relay**. This is not a style choice: TAK's streaming port 8089 sends no server name, so the relay cannot tell two boxes apart by name. The only thing that differs is the address the client dialled. Every port still works for every box (web, TAK, video, Remote Assist, ATLAS), at the standard port numbers, and the clients, QR codes and data packages of each box do not change.
+
+1. **In your cloud console**, give the relay's network card a **second private IP**, then attach a **new public IP** to that private IP. Write down both. (Oracle: the relay's *Attached VNICs* > *IPv4 addresses* > *Assign secondary private IP*, then attach a **reserved** public IP to that address. An *ephemeral* public IP can only go on the first private IP, so it will not do. The wording of the console changes; the two things you need are a second private IP and a public IP that points to it.)
+2. **Check what it costs.** Oracle allows up to 50 reserved public IPs per region (*Governance > Limits, Quotas and Usage*). Oracle's Always Free page names one public IP per Micro VM and does not say whether extra reserved public IPs are free; Oracle's price list has no line for public IPs, but check your own limits before you rely on it. On AWS an extra public IPv4 address costs money.
+3. **The port rules you already made cover the new address.** They sit on the subnet (or the network card), not on one IP, so there is nothing to open again.
+4. **On the new box**, open *Connectivity*, tick **This relay already carries another box**, enter the relay IP and its key, the box's new public IP and the relay's second private IP, and press **Add This Box To The Relay**. The relay gives the box a place (tunnel address `172.31.99.3`, `.4`, and so on). The first box on the relay is not changed.
+5. **Point this box's DNS names at its new public IP**, not at the relay's first address.
+
+What to know:
+
+- **The new box keeps no login to the relay.** The relay key is a general login for the VM. The new box uses it once and deletes it. Only the first box keeps its key; it is the one that updates the relay and frees places (*Connectivity* > *Other boxes on this relay*).
+- **Share one relay only between boxes of the same operator.** The first box's operator has root on the relay, so they can cut off or redirect every other box on it. Boxes that belong to different organisations need their own relays.
+- **Boxes cannot reach each other through the relay.** Each box can only use its own tunnel address, and the relay drops traffic that comes in on the tunnel and goes out on it.
+- **Removing a box:** *Disconnect* on that box, then *Free this place* on the first box, then release the extra public IP in your cloud console. Until you release it, that address answers with the relay's first box.
+- **Every client of every box shows up on the box as the relay** (`172.31.99.1`), as for one box. A fail2ban ban of that address blocks everyone behind that box.
+
 ## 4. Point your domain at the relay
 
 **Do this before you deploy Caddy.** Everything with a web UI is reached by name, not by address, and

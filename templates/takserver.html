@@ -133,6 +133,120 @@ body{display:flex;flex-direction:row;min-height:100vh}
 <div id="ca-rotation-banner" style="display:none;background:rgba(234,179,8,0.08);border:1px solid rgba(234,179,8,0.35);border-radius:12px;padding:12px 20px;margin:-12px 0 24px;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.6;color:var(--text-secondary)"></div>
 <div id="tak-signer-row" style="display:none;background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:12px 20px;margin:-12px 0 24px;font-family:'JetBrains Mono',monospace;font-size:13px;line-height:1.5"></div>
 {% endif %}
+{% if modules.get('authentik', {}).get('installed') %}
+{# ops #1473: fresh-install step. akadmin and webadmin are born with made-up emails, so "Forgot
+   password?" reaches nobody. This card asks for a real address for each (typed twice) as soon as
+   both accounts exist in Authentik. It reads live state from /api/authentik/admin-accounts and
+   saves through the same route as the Authentik page (/api/authentik/admin-email). It stores
+   nothing and gates nothing: deploys and updates never wait for it. #}
+<div id="recovery-email-step" style="display:none;border:1px solid rgba(245,158,11,.4);background:rgba(245,158,11,.06);border-radius:12px;padding:16px 20px;margin-bottom:24px">
+<div style="font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:600;color:var(--text-primary);margin-bottom:8px">&#9993; Set a recovery email for akadmin and webadmin</div>
+<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:14px">infra-TAK made up the email on each admin account, and nobody receives mail there. If you forget a password, &quot;Forgot password?&quot; cannot reach you. Enter an address you read, and type it a second time. A green check shows when the two match.</p>
+<div id="re-rows"></div>
+<div id="re-smtp-note" style="display:none;margin-top:8px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);line-height:1.5">Authentik cannot send email yet. Set up <a href="/emailrelay" style="color:var(--cyan)">Email Relay</a> too, or the reset email is not sent.</div>
+<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:14px">
+<button type="button" id="re-save-btn" disabled style="padding:10px 22px;background:linear-gradient(135deg,#059669,#10b981);color:#fff;border:none;border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:13px;font-weight:600;cursor:not-allowed;opacity:.4">Save recovery emails</button>
+<span id="re-msg" style="font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-dim)"></span>
+</div>
+</div>
+<script id="recovery-email-step-js">
+/*RE-PURE-START*/
+var RE_USERS = ['akadmin', 'webadmin'];
+var RE_EMAIL_RE = /^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?)*\.[A-Za-z]{2,63}$/;
+function reEsc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+function reValid(e){ e = String(e == null ? '' : e).trim(); return e.length <= 254 && RE_EMAIL_RE.test(e); }
+function reMatch(a, b){ a = String(a == null ? '' : a).trim(); b = String(b == null ? '' : b).trim(); return a !== '' && a === b; }
+function reRowOk(a, b){ return reMatch(a, b) && reValid(a); }
+// Which accounts the card asks about: they exist, the read had no error, the email is made up,
+// and (webadmin) the operator has not said the current address receives mail.
+function reNeeds(d){
+  if(!d || d.available === false || !Array.isArray(d.accounts)) return [];
+  var out = [];
+  d.accounts.forEach(function(a){
+    if(a && RE_USERS.indexOf(a.username) >= 0 && a.exists === true && !a.error &&
+       a.email_placeholder === true && a.email_ack !== true) out.push(a.username);
+  });
+  return out;
+}
+function reRowsHtml(users){
+  return users.filter(function(u){ return RE_USERS.indexOf(u) >= 0; }).map(function(u){
+    var id = reEsc(u);
+    var inp = 'type="email" autocomplete="off" spellcheck="false" style="flex:1;min-width:190px;max-width:280px;background:var(--bg-dark);border:1px solid var(--border);color:var(--text-primary);padding:6px 10px;border-radius:6px;font-family:\'JetBrains Mono\',monospace;font-size:12px"';
+    return '<div style="margin-bottom:10px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+      + '<span style="color:var(--cyan);min-width:84px;font-family:\'JetBrains Mono\',monospace;font-size:12px">' + id + '</span>'
+      + '<input ' + inp + ' id="re-' + id + '-1" data-re-user="' + id + '" placeholder="you@example.com">'
+      + '<input ' + inp + ' id="re-' + id + '-2" data-re-user="' + id + '" placeholder="Type it again">'
+      + '<span id="re-' + id + '-ok" style="min-width:150px;font-family:\'JetBrains Mono\',monospace;font-size:12px"></span>'
+      + '</div><div id="re-' + id + '-msg" style="display:none;margin:3px 0 0 92px;font-family:\'JetBrains Mono\',monospace;font-size:11px"></div></div>';
+  }).join('');
+}
+/*RE-PURE-END*/
+(function(){
+  var card = document.getElementById('recovery-email-step');
+  if(!card) return;
+  var rows = document.getElementById('re-rows'), saveBtn = document.getElementById('re-save-btn'), msg = document.getElementById('re-msg');
+  var users = [];
+  function val(id){ var el = document.getElementById(id); return el ? el.value : ''; }
+  function refreshRows(){
+    var all = users.length > 0;
+    users.forEach(function(u){
+      var a = val('re-' + u + '-1'), b = val('re-' + u + '-2'), ok = reRowOk(a, b), mark = document.getElementById('re-' + u + '-ok');
+      if(!ok) all = false;
+      if(!mark) return;
+      if(ok){ mark.style.color = 'var(--green)'; mark.textContent = '✓ matches'; }
+      else if(String(b).trim() !== '' && !reMatch(a, b)){ mark.style.color = 'var(--red)'; mark.textContent = '✗ does not match'; }
+      else if(reMatch(a, b)){ mark.style.color = 'var(--red)'; mark.textContent = '✗ not a valid email'; }
+      else { mark.style.color = 'var(--text-dim)'; mark.textContent = ''; }
+    });
+    saveBtn.disabled = !all;
+    saveBtn.style.opacity = all ? '1' : '.4';
+    saveBtn.style.cursor = all ? 'pointer' : 'not-allowed';
+  }
+  async function load(){
+    try{
+      var r = await fetch('/api/authentik/admin-accounts', {credentials: 'same-origin', cache: 'no-store'});
+      if(!r.ok) return;
+      var d = await r.json();
+      users = reNeeds(d);
+      if(!users.length){ card.style.display = 'none'; return; }
+      rows.innerHTML = reRowsHtml(users);
+      document.getElementById('re-smtp-note').style.display = (d.smtp_configured === false) ? 'block' : 'none';
+      card.style.display = 'block';
+      refreshRows();
+    }catch(e){ card.style.display = 'none'; }
+  }
+  rows.addEventListener('input', refreshRows);
+  saveBtn.addEventListener('click', async function(){
+    if(saveBtn.disabled) return;
+    saveBtn.disabled = true; saveBtn.style.opacity = '.4'; saveBtn.style.cursor = 'wait';
+    msg.style.color = 'var(--text-dim)'; msg.textContent = 'Saving…';
+    var failed = 0;
+    for(var i = 0; i < users.length; i++){
+      var u = users[i], note = document.getElementById('re-' + u + '-msg');
+      try{
+        var r = await fetch('/api/authentik/admin-email', {method: 'POST', credentials: 'same-origin',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({user: u, email: val('re-' + u + '-1').trim(), email_confirm: val('re-' + u + '-2').trim()})});
+        var d = await r.json();
+        if(!d.success) failed++;
+        if(note){ note.style.display = 'block'; note.style.color = d.success ? 'var(--green)' : 'var(--red)'; note.textContent = (d.success ? '✓ ' : '✗ ') + (d.message || ''); }
+      }catch(e){
+        failed++;
+        if(note){ note.style.display = 'block'; note.style.color = 'var(--red)'; note.textContent = '✗ Error: ' + e.message; }
+      }
+    }
+    if(!failed){
+      msg.style.color = 'var(--green)'; msg.textContent = '✓ Recovery emails saved.';
+      setTimeout(load, 1500);
+    } else {
+      msg.style.color = 'var(--red)'; msg.textContent = 'Some emails were not saved. Fix the lines in red and save again.';
+      refreshRows();
+    }
+  });
+  load();
+})();
+</script>
+{% endif %}
 
 {% if tak.installed %}
 <div class="section-title" style="margin-top:20px">Controls</div>
@@ -239,6 +353,49 @@ function takPurgeFailed(){
 <div id="resync-notice" style="display:none;margin-top:8px;padding:10px 14px;background:rgba(234,179,8,0.12);border:1px solid rgba(234,179,8,0.35);border-radius:8px;font-size:12px;color:var(--yellow)">TAK Portal user list may take a short moment to repopulate.</div>
 </div>
 {% endif %}
+<div id="sso-card" class="card" style="display:none;margin-bottom:24px;border-color:rgba(59,130,246,.35);background:rgba(59,130,246,.06)">
+<div class="card-title">🔑 One Authentik sign-in for TAK Server</div>
+<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:10px">One Authentik sign-in opens WebTAK for regular users and the TAK Server admin page for Authentik admins. It is off until you turn it on. Turning it on or off restarts TAK Server once (about 2 minutes; clients drop and reconnect). Certificate login, password login, ATAK enrolment and TAK Portal sign-in stay as they are.</p>
+<div id="sso-status" style="font-family:'JetBrains Mono',monospace;font-size:13px;margin-bottom:10px"></div>
+<div id="sso-note" style="font-size:12px;color:var(--text-dim);margin-bottom:10px"></div>
+<button type="button" id="sso-btn" style="display:none;padding:10px 20px;background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff;border:none;border-radius:10px;font-family:'JetBrains Mono',monospace;font-size:13px;font-weight:600;cursor:pointer"></button>
+<pre id="sso-log" style="display:none;margin-top:10px;padding:10px 12px;background:var(--bg-deep,rgba(0,0,0,.25));border:1px solid var(--border);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-secondary);white-space:pre-wrap;max-height:220px;overflow:auto"></pre>
+<p style="font-size:11px;color:var(--text-dim);margin-top:8px">Someone you disable in Authentik can stay signed in here for up to one hour (the length of the sign-in token). The admin page sign-in works on TAK Server 5.8 only.</p>
+</div>
+<script>
+(function(){
+  var card=document.getElementById("sso-card"),st=document.getElementById("sso-status"),note=document.getElementById("sso-note"),
+      btn=document.getElementById("sso-btn"),log=document.getElementById("sso-log"),timer=null,last=null;
+  if(!card){return;}
+  function paint(d){
+    last=d; card.style.display="block"; var job=d.job||{}, busy=!!job.running;
+    var color="var(--text-dim)", text="";
+    if(d.state==="on"){color="var(--green)";text="✓ On: sign in with Authentik at "+(d.tak_host||"your TAK Server name");}
+    else if(d.state==="drift"){color="var(--yellow)";text="⚠ On, but the sign-in block is missing from TAK Server's file. It is put back at the next console start, or turn it off and on.";}
+    else if(d.state==="off"){text="Off";}
+    else if(d.state==="operator"){text="Not changed: "+(d.reason_text||"");}
+    else {text="Not available: "+(d.reason_text||"");}
+    st.style.color=color; st.textContent=text; note.textContent=d.admin_note||"";
+    btn.style.display="none";
+    if(!busy&&d.state==="off"){btn.textContent="Turn on (restarts TAK Server once)";btn.style.display="inline-block";btn.dataset.act="enable";}
+    if(!busy&&(d.state==="on"||d.state==="drift")){btn.textContent="Turn off (restarts TAK Server once)";btn.style.display="inline-block";btn.dataset.act="disable";}
+    if(busy||(job.log&&job.log.length)){log.style.display="block";log.textContent=(job.log||[]).join("\n")+(busy?"\n… working (about 2 to 4 minutes)":(job.message?"\n"+job.message:""));}
+    if(busy&&!timer){timer=setInterval(load,4000);} if(!busy&&timer){clearInterval(timer);timer=null;}
+  }
+  function load(){fetch("/api/takserver/sso/status",{credentials:"same-origin"}).then(function(r){return r.json();}).then(paint).catch(function(){});}
+  btn.addEventListener("click",function(){
+    var act=btn.dataset.act; if(!act){return;}
+    if(act==="disable"&&!confirm("Turn off Authentik sign-in for TAK Server? TAK Server restarts once.")){return;}
+    if(act==="enable"&&!confirm("Turn on Authentik sign-in for TAK Server? TAK Server restarts once (about 2 minutes) and clients reconnect.")){return;}
+    btn.style.display="none";
+    fetch("/api/takserver/sso/"+act,{method:"POST",credentials:"same-origin"}).then(function(r){return r.json();}).then(function(d){
+      if(!d.ok){note.textContent=d.error||"Could not start.";}
+      load();
+    }).catch(function(){note.textContent="Request failed.";});
+  });
+  load();
+})();
+</script>
 <div class="section-title">Access</div>
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">
 <div class="btn-row" style="gap:10px">
