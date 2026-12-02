@@ -78,6 +78,8 @@ def _run_startup(tmp_path, monkeypatch, capsys, settings, on_box):
         '_safe_alert_email_list': lambda e: e or '',
         '_get_tak_cert_password': lambda s: 'atakatak',
         '_broker_should_route': lambda: False,
+        '_gd_arm_remotedb_auth_timer': lambda *a: 'skipped: not under test here',   # ops #1659: runs before the identifier step
+        '_GD_REMOTEDB_AUTH_TIMER': 'takremotedbauthguard.timer',
     }
     monkeypatch.undo()    # STARTUP_SRC ends with a call of its own: run it on the real filesystem
     exec(GD_HELPER_SRC, ns)
