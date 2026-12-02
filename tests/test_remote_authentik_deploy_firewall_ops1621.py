@@ -45,7 +45,7 @@ _SH = '/bin/sh'
 
 _FUNCS = ('_remote_console_ssh_ip', '_remote_console_allow_ips', '_remote_authentik_host_fw_sh',
           '_remote_authentik_host_fw', '_remote_fw_ensure_sh')
-_CONSTS = ('REMOTE_AUTHENTIK_HOST_FW_PORTS', '_REMOTE_SUDO_SH')
+_CONSTS = ('REMOTE_AUTHENTIK_HOST_FW_PORTS', '_REMOTE_SUDO_SH', '_DOCKER_NOT_BRIDGE_SH')
 
 
 def _ns(module_run=None, fw_active=None):

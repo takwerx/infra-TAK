@@ -15179,6 +15179,20 @@ def takserver_external_db_provision():
             return jsonify({'success': False, 'log': log, 'error': f'Could not create user {app_user}: {out}'}), 500
         plog(f'  ✓ Created user {app_user}')
 
+    # Step 2b: the app user OWNS the database, as TAK's own takserver-setup-db.sh makes it
+    # (`createdb --owner=martiuser`). Step 1b creates it as the admin, and only the owner
+    # (or a superuser) may DROP DATABASE - so Uninstall, which can only connect with the
+    # stored app-user credentials, failed with "must be owner of database" and left the
+    # database behind. Also applied to an existing database, so re-running Provision fixes
+    # a box provisioned before this. Non-fatal: TAK runs either way; only cleanup needs it.
+    ok, out = run_sql(f'ALTER DATABASE {db_name} OWNER TO {app_user};', 'db owner', use_db='postgres')
+    if ok:
+        plog(f'  ✓ {db_name} is owned by {app_user}')
+    else:
+        plog(f'  △ Could not make {app_user} the owner of {db_name} ({out}). TAK Server is '
+             f'unaffected, but Uninstall will not be able to drop the database - an admin '
+             f'will have to.')
+
     # Step 3: Grant database privileges (connect to postgres to issue GRANT ON DATABASE)
     plog(f'  Granting privileges on database {db_name} to {app_user}...')
     ok, out = run_sql(f'GRANT ALL PRIVILEGES ON DATABASE {db_name} TO {app_user};', 'grant db', use_db='postgres')
@@ -75662,56 +75676,21 @@ def _docker_compose_pull(compose_yml, cwd, plog, timeout=1800, label='image', se
 _PORT_GUARD_NAME_RE = re.compile(r'^[a-z0-9]{1,16}$')
 
 
-def _docker_port_guard_files(name, ports, allow_ips):
-    """(script, unit) that let only `allow_ips` reach the Docker-published `ports` of a remote box.
-
-    ops #615: Docker publishes a port with its own nat + FORWARD rules, so `ufw deny <port>`
-    (and firewalld) never sees that traffic. A remote Node-RED behind `ufw deny 1880/tcp`
-    answered from any address (proved on Azure Ubuntu 22.04, 2026-11-10).
-    DOCKER-USER is the chain Docker keeps for this and evaluates before its own rules; match
-    the host port with --ctorigdstport (the port before DNAT):
-    https://docs.docker.com/engine/network/packet-filtering-firewalls/
-    Containers on the box's own Docker bridges keep access. The unit is WantedBy + PartOf
-    docker.service, so the rules come back on every boot and every Docker restart.
-    ops #672: IPv6 is covered too (INPUT, where Docker's [::] proxy traffic enters).
-    ops #1628: the bridge rules match by interface name. Each run asks Docker for the bridges
-    of its networks (https://docs.docker.com/reference/cli/docker/network/ls/ and
-    .../network/inspect/; bridge name option:
-    https://docs.docker.com/engine/network/drivers/bridge/#options) and refuses a docker0 /
-    br-* interface that is not one of them, before the name rules. The name rules stay for
-    Docker's own bridges: with bridge netfilter on, traffic between two containers of one
-    network also passes DOCKER-USER, so a network Docker makes after this script ran (the
-    guard is written before `compose up`) must work at once.
-    """
-    if not _PORT_GUARD_NAME_RE.match(name or ''):
-        raise ValueError(f'bad port guard name: {name!r}')
-    _ports = [int(p) for p in ports]
-    if not _ports or not all(0 < p < 65536 for p in _ports):
-        raise ValueError(f'bad port list: {ports!r}')
-    _ips = sorted({str(ipaddress.IPv4Address(ip)) for ip in allow_ips})
-    chain = f'INFRATAK-{name.upper()}'
-    lines = [
-        '#!/bin/sh',
-        f'# infra-TAK port guard ({name}): only the console may reach Docker-published port(s) '
-        + ' '.join(str(p) for p in _ports) + '.',
-        '# Docker port publishing skips ufw/firewalld; DOCKER-USER does not. Managed by infra-TAK, re-written on update.',
-        'command -v iptables >/dev/null 2>&1 || { echo "infratak-port-guard: iptables not found" >&2; exit 1; }',
-        f'C={chain}',
-    ]
-    # ops #1628: the docker0 / br-* interfaces that are NOT a bridge of a Docker network, in
-    # $NOTDOCKER. Docker lists a bridge under its own name (`com.docker.network.bridge.name`:
-    # docker0 for the default network, br-cloudtak-etl for the ETL runner) or as br-<first 12
-    # of the network id>. Asked on the daemon's own socket, with a time limit.
-    # A bridge Docker is just making may not be listed yet, so there are two looks 2 s apart
-    # and only a name both give is refused. Docker gives no answer: go by the name alone,
-    # Docker's own names stay and any other br-* is refused.
-    # The guard never waits for this. First run after boot (no chain yet): the chain is built
-    # at once and the refusals are put in afterwards (end of the script). Later runs: the
-    # looks come first and the chain is rebuilt after them, so the old rules hold meanwhile.
-    lines += r'''NETDIR=/sys/class/net
+# ops #1628 / ops #1638: shell (POSIX sh) that finds the docker0 / br-* interfaces that are NOT a bridge
+# of a Docker network. Shared by the port guard (_docker_port_guard_files, DOCKER-USER) and by the remote
+# Authentik host's ufw rules (_remote_authentik_host_fw_sh), so both refuse the same interfaces.
+# It defines look_twice: it prints each such interface name, one per line, and says why on stderr.
+# Set $DKS to `sudo -n` first when the caller may not talk to Docker's socket.
+# Docker lists a bridge under its own name (`com.docker.network.bridge.name`: docker0 for the default
+# network, br-cloudtak-etl for the ETL runner) or as br-<first 12 of the network id>. Asked on the
+# daemon's own socket, with a time limit.
+# A bridge Docker is just making may not be listed yet, so there are two looks 2 s apart and only a
+# name both give is refused. Docker gives no answer: go by the name alone, Docker's own names stay
+# and any other br-* is refused.
+_DOCKER_NOT_BRIDGE_SH = r'''NETDIR=/sys/class/net
 dk() {
-  if command -v timeout >/dev/null 2>&1; then timeout 10 docker -H unix:///var/run/docker.sock "$@"
-  else docker -H unix:///var/run/docker.sock "$@"; fi
+  if command -v timeout >/dev/null 2>&1; then timeout 10 ${DKS:-} docker -H unix:///var/run/docker.sock "$@"
+  else ${DKS:-} docker -H unix:///var/run/docker.sock "$@"; fi
 }
 docker_bridges() {
   _ids=$(dk network ls -q --no-trunc --filter driver=bridge 2>/dev/null) || return 1
@@ -75760,8 +75739,51 @@ look_twice() {
   for _n in $_a; do
     case "$_b" in *" $_n "*) printf '%s\n' "$_n"; printf 'infratak-port-guard: %s is not a Docker bridge, refused\n' "$_n" >&2;; esac
   done
-}
-FIRST=""; iptables -w -S "$C" >/dev/null 2>&1 || FIRST=1
+}'''
+
+
+def _docker_port_guard_files(name, ports, allow_ips):
+    """(script, unit) that let only `allow_ips` reach the Docker-published `ports` of a remote box.
+
+    ops #615: Docker publishes a port with its own nat + FORWARD rules, so `ufw deny <port>`
+    (and firewalld) never sees that traffic. A remote Node-RED behind `ufw deny 1880/tcp`
+    answered from any address (proved on Azure Ubuntu 22.04, 2026-11-10).
+    DOCKER-USER is the chain Docker keeps for this and evaluates before its own rules; match
+    the host port with --ctorigdstport (the port before DNAT):
+    https://docs.docker.com/engine/network/packet-filtering-firewalls/
+    Containers on the box's own Docker bridges keep access. The unit is WantedBy + PartOf
+    docker.service, so the rules come back on every boot and every Docker restart.
+    ops #672: IPv6 is covered too (INPUT, where Docker's [::] proxy traffic enters).
+    ops #1628: the bridge rules match by interface name. Each run asks Docker for the bridges
+    of its networks (https://docs.docker.com/reference/cli/docker/network/ls/ and
+    .../network/inspect/; bridge name option:
+    https://docs.docker.com/engine/network/drivers/bridge/#options) and refuses a docker0 /
+    br-* interface that is not one of them, before the name rules. The name rules stay for
+    Docker's own bridges: with bridge netfilter on, traffic between two containers of one
+    network also passes DOCKER-USER, so a network Docker makes after this script ran (the
+    guard is written before `compose up`) must work at once.
+    """
+    if not _PORT_GUARD_NAME_RE.match(name or ''):
+        raise ValueError(f'bad port guard name: {name!r}')
+    _ports = [int(p) for p in ports]
+    if not _ports or not all(0 < p < 65536 for p in _ports):
+        raise ValueError(f'bad port list: {ports!r}')
+    _ips = sorted({str(ipaddress.IPv4Address(ip)) for ip in allow_ips})
+    chain = f'INFRATAK-{name.upper()}'
+    lines = [
+        '#!/bin/sh',
+        f'# infra-TAK port guard ({name}): only the console may reach Docker-published port(s) '
+        + ' '.join(str(p) for p in _ports) + '.',
+        '# Docker port publishing skips ufw/firewalld; DOCKER-USER does not. Managed by infra-TAK, re-written on update.',
+        'command -v iptables >/dev/null 2>&1 || { echo "infratak-port-guard: iptables not found" >&2; exit 1; }',
+        f'C={chain}',
+    ]
+    # ops #1628: the interfaces that are NOT a bridge of a Docker network: see _DOCKER_NOT_BRIDGE_SH.
+    # The guard never waits for this. First run after boot (no chain yet): the chain is built
+    # at once and the refusals are put in afterwards (end of the script). Later runs: the
+    # looks come first and the chain is rebuilt after them, so the old rules hold meanwhile.
+    lines += _DOCKER_NOT_BRIDGE_SH.splitlines()
+    lines += r'''FIRST=""; iptables -w -S "$C" >/dev/null 2>&1 || FIRST=1
 NOTDOCKER=""; [ -n "$FIRST" ] || NOTDOCKER=$(look_twice)
 set -f'''.splitlines()
     lines += ['iptables -w -N "$C" 2>/dev/null || iptables -w -F "$C" || exit 1']
@@ -76015,18 +76037,46 @@ def _remote_authentik_host_fw_sh(allow_ips):
     `ufw --force enable`, which shut the console out of a box whose sshd listens on another
     port. The deploy turns the firewall on first with _module_fw_ensure_active (it allows
     the configured SSH port and the port the session came in on), then calls this.
+    ops #1638: ufw refuses a docker0 / br-* interface that is not a bridge of a Docker network
+    (`deny in on <name>`, found the way the port guard finds them, _DOCKER_NOT_BRIDGE_SH) ABOVE
+    the two `allow in on` bridge rules. Each such name is printed as `INFRATAK_FWDENY <name>`.
     Each tool that is on the box prints one line, `INFRATAK_FW <ufw|firewalld> <on|off>`, so
     the caller can say what is true: a box with no firewall tool prints none.
-    `allow_ips` are re-checked as IPv4 here. NON-ROOT-COMMANDS: ufw, firewall-cmd."""
+    `allow_ips` are re-checked as IPv4 here. NON-ROOT-COMMANDS: ufw, firewall-cmd, docker."""
     ips = sorted({str(ipaddress.IPv4Address(ip)) for ip in allow_ips})
     ports = REMOTE_AUTHENTIK_HOST_FW_PORTS
+    ports_csv = ','.join(str(p) for p in ports)
+    _on_ports = f'to 0.0.0.0/0 port {ports_csv} proto tcp'
+    # ops #1638: look at the box's interfaces BEFORE the first ufw call, so the rules are
+    # changed in one run with no wait between them (the look waits 2 s when it finds a name).
+    # The shell is the port guard's (_DOCKER_NOT_BRIDGE_SH). DKS: the SSH user may not be in the
+    # docker group yet, then `sudo -n docker` asks the daemon (the sudo that runs ufw is the same).
+    ufw = ['DKS=\n' + _DOCKER_NOT_BRIDGE_SH + '\n'
+           'dk version >/dev/null 2>&1 || DKS="sudo -n"; NOTDOCKER=$(look_twice)']
     # ufw takes the first rule that matches. A deny left by an earlier deploy would sit above
     # an allow added now (a new console or peer address), so each deny is removed first and
     # put back after the allow rules.
-    ufw = [f'sudo ufw delete allow {p}/tcp 2>/dev/null' for p in ports]
+    ufw += [f'sudo ufw delete allow {p}/tcp 2>/dev/null' for p in ports]
     ufw += [f'sudo ufw delete deny {p}/tcp 2>/dev/null' for p in ports]
+    # ops #1638: the same for the rules that go by interface. The `deny in on` rules of an
+    # earlier run are removed (the interface may be gone, or may be a Docker bridge now) and the
+    # two bridge allow rules are removed so they come back BELOW the denies: a box that has them
+    # already (ops #1529) would keep them above a deny added now. `ufw show added` prints each
+    # rule as the command that makes it, with one change: a rule added `to 0.0.0.0/0` is printed
+    # `to any` (seen on Ubuntu 22.04, ufw 0.36.1, ops #1638), and `ufw delete ... to 0.0.0.0/0`
+    # takes that rule out. Only a rule for exactly these ports is touched.
+    ufw += ['set -f; for _r in $(sudo ufw show added 2>/dev/null | sed -nE '
+            f"'s/^ufw deny in on ([^ ]+) to (any|0\\.0\\.0\\.0\\/0) port {ports_csv} proto tcp$/\\1/p'); "
+            f'do sudo ufw delete deny in on "$_r" {_on_ports} 2>/dev/null; done']
+    ufw += [f'sudo ufw delete allow in on {i} {_on_ports} 2>/dev/null' for i in ('docker0', 'br-+')]
     ufw += [f'sudo ufw allow from {ip} to any port {p} proto tcp 2>/dev/null'
             for ip in ips for p in ports]
+    # The interfaces that are not Docker's: nothing comes in on them but from the console and the
+    # peer hosts (the rules above). A name with a character outside the usual set gets no rule:
+    # it is written on the command line of ufw.
+    ufw += ['set -f; for i in $NOTDOCKER; do case "$i" in ""|*[!A-Za-z0-9_.-]*) '
+            'echo "infratak-fw: interface $i left as it is (unusual name)" >&2; continue;; esac; '
+            f'sudo ufw deny in on "$i" {_on_ports} 2>/dev/null; echo "INFRATAK_FWDENY $i"; done']
     # The box's OWN Docker bridges keep access, by the same interface match the port guard uses
     # (`-i docker0` and `-i br-+` RETURN in _docker_port_guard_files). Without it ufw is
     # stricter than the guard: a call from a container to the box's own address that Docker
@@ -76035,10 +76085,11 @@ def _remote_authentik_host_fw_sh(allow_ips):
     # rule that named no source, no answer once that rule was gone), and on older Docker, whose
     # nat DOCKER chain returns for every bridge, each container on the box (assumed, not seen
     # on a box). The rule names the interface, not an address range, so a packet that comes in
-    # on the box's network card does not match it (one exception: a bridge an operator made
-    # and named br-something; the port guard looks at that case by itself, ops #1628, this
-    # rule does not). `br-+` is iptables' own
-    # wildcard. `to 0.0.0.0/0` keeps the rule to IPv4: over IPv6 the ports stay refused for
+    # on the box's network card does not match it. One case does match: a bridge an operator
+    # made and named br-something (the network card can be a member of it). ops #1638: that
+    # case is closed above, by the `deny in on <name>` rules for every docker0 / br-* interface
+    # that Docker does not list as its own bridge; they sit before these two rules. `br-+` is
+    # iptables' own wildcard. `to 0.0.0.0/0` keeps the rule to IPv4: over IPv6 the ports stay refused for
     # every interface, as before. Checked with `ufw --dry-run` on Ubuntu 22.04 (ufw 0.36.1):
     # one line, `-A ufw-user-input -i br-+ -p tcp -m multiport --dports ... -j ACCEPT`, and
     # none for ufw6-user-input. https://docs.docker.com/engine/network/packet-filtering-firewalls/
@@ -76091,8 +76142,9 @@ def _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=True):
         if not _act_ok:
             plog(f"  ⚠ The firewall on the remote host is not on: {_act_msg}. The rules are written "
                  "anyway and apply when it is turned on. The port lock limits 389/636/9090 now.")
-    # One ufw call takes up to about a second on a small box, and there are 13 or more.
-    ok, out = _module_run(deploy_cfg, _remote_authentik_host_fw_sh(ips), timeout=120)
+    # One ufw call takes up to about a second on a small box, and there are 13 or more. ops #1638:
+    # asking Docker for its bridges has a 10 s limit per call, three tries, two looks.
+    ok, out = _module_run(deploy_cfg, _remote_authentik_host_fw_sh(ips), timeout=300)
     if not ok:
         plog(f"⚠ Could not write the remote host's firewall rules for 389/636/9090: {(out or '').strip()[-200:]}")
         return None
@@ -76107,6 +76159,15 @@ def _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=True):
              "The port lock alone limits 389/636/9090.")
         return None
     names = ', '.join(sorted(tools))
+    # ops #1638: the names come from the remote box: show only what an interface name can hold
+    _denied = sorted({_ln.split(None, 1)[1].strip() for _ln in (out or '').splitlines()
+                      if _ln.startswith('INFRATAK_FWDENY ')
+                      and re.match(r'^[A-Za-z0-9_.-]{1,15}$', _ln.split(None, 1)[1].strip())})[:8]
+    if _denied:
+        # No ⚠ here: the run would end "partial" for a refusal that is the protection working (seen on a
+        # box, Update config, ops #1638). The port lock's own line, one step later, is the warning.
+        plog(f"  ℹ {', '.join(_denied)} on this host is not a Docker bridge: the host firewall refuses "
+             "389/636/9090 for what comes in on it, except from the console and your other module hosts.")
     if not ips:
         plog("⚠ No console address found (SSH session or Settings → Server IP): 389/636/9090 stay "
              "closed in the remote host's firewall. Fill Settings → Server IP.")
@@ -106456,8 +106517,31 @@ def takserver_uninstall():
     # signal-anything primitive). `loginctl` is, and terminate-user is the correct
     # systemd answer anyway: it takes down the user's manager and every session scope,
     # which is exactly where those orphans live. disable-linger stops it coming back.
-    _run_priv_chain([['loginctl', 'terminate-user', 'tak'],
-                     ['loginctl', 'disable-linger', 'tak']], 'seq', timeout=60)
+    #
+    # terminate-user is not enough on its own. TAK's init script starts its JVMs via
+    # `su tak`, so each lives in a login-session scope; when that su session ends logind
+    # marks the scope `abandoned` (state `closing`) and leaves the process running, and
+    # terminate-user skips abandoned scopes. `systemctl stop takserver` does not stop
+    # takserver-retention.sh either, so every restart leaks one more retention JVM into
+    # an abandoned scope. Measured on Ubuntu 24.04 / systemd 255, TAK 5.8-RELEASE105,
+    # 2026-11-29: two survived terminate-user for 60 s+. Stopping the user's slice stops
+    # every scope in it, abandoned or not. The SIGKILL goes first because a JVM can sit
+    # out the 90 s stop timeout; the kill exits 1 on recent systemd ("Failed to send
+    # signal ... to auxiliary processes") even though every process is gone, so its
+    # return code is not used - the `stop` is the guarantee, and is instant after it.
+    _tak_slice_chain = [['loginctl', 'terminate-user', 'tak'],
+                        ['loginctl', 'disable-linger', 'tak']]
+    try:
+        import pwd as _pwd_u
+        _tak_slice = f'user-{_pwd_u.getpwnam("tak").pw_uid}.slice'
+        _tak_slice_chain += [['systemctl', 'kill', '--signal=SIGKILL', _tak_slice],
+                             ['systemctl', 'stop', _tak_slice]]
+    except KeyError:
+        pass  # no tak user: nothing of theirs can be running
+    try:
+        _run_priv_chain(_tak_slice_chain, 'seq', timeout=150)
+    except subprocess.TimeoutExpired:
+        pass  # the process count below reports what is left
     subprocess.run('pkill -9 -f takserver 2>/dev/null; true', shell=True, capture_output=True)
     time.sleep(3)
     _tak_left = subprocess.run("ps -u tak -o pid= 2>/dev/null | wc -l",
@@ -106548,6 +106632,7 @@ def takserver_uninstall():
         # External / managed DB: use stored martiuser credentials to drop the cot database.
         # martiuser was granted azure_pg_admin (Azure) or rds_superuser (AWS) during provisioning
         # so it has permission to drop databases it doesn't own.
+        # On a self-hosted PostgreSQL it has neither, so Provision makes martiuser the owner.
         edb = tak_cfg.get('external_db', {})
         edb_host = (edb.get('host') or '').strip()
         edb_port = int(edb.get('port') or 5432)

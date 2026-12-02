@@ -67,7 +67,7 @@ def _guard_script(name, ports, ips):
     for node in TREE.body:
         if isinstance(node, ast.FunctionDef) and node.name == '_docker_port_guard_files':
             exec(ast.get_source_segment(APP, node), ns)
-        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') == '_PORT_GUARD_NAME_RE':
+        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') in ('_PORT_GUARD_NAME_RE', '_DOCKER_NOT_BRIDGE_SH'):
             exec(ast.get_source_segment(APP, node), ns)
     return ns['_docker_port_guard_files'](name, ports, ips)[0]
 
