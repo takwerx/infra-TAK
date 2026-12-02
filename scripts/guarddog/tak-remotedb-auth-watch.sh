@@ -183,7 +183,9 @@ if [ -n "$FRESH_PW" ] && [ "$FRESH_PW" != "$DB_PASSWORD" ]; then
     # Patch CoreConfig.xml with the fresh password
     cc_private_copy "$CORE_CONFIG" "${CORE_CONFIG}.pre-resync.bak" || true
     ESCAPED_PW=$(printf '%s\n' "$FRESH_PW" | sed 's/[&/\]/\\&/g')
-    sudo sed -i "s|<connection\([^>]*\)password=\"[^\"]*\"|<connection\1password=\"${ESCAPED_PW}\"|g" "$CORE_CONFIG" 2>/dev/null
+    # ops #1530: the sed program holds the new password, so sed reads it from stdin
+    # (-f /dev/stdin). On its command line every local account could read it in `ps`.
+    printf '%s\n' "s|<connection\([^>]*\)password=\"[^\"]*\"|<connection\1password=\"${ESCAPED_PW}\"|g" | sudo sed -i -f /dev/stdin "$CORE_CONFIG" 2>/dev/null
 
     if [ $? -eq 0 ]; then
       sudo systemctl restart takserver 2>/dev/null

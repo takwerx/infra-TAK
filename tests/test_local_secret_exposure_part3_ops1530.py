@@ -797,6 +797,43 @@ def test_remote_db_password_reaches_psql_by_stdin_not_by_the_ssh_command(tmp_pat
     assert f'psql ENV:{pw}' in lines                        # a single quote no longer breaks it
 
 
+@pytest.mark.parametrize('pw', ['plain-Pw-1', "p w'x$z\\q&r/s"], ids=['plain', 'hostile'])
+def test_remote_db_password_repair_keeps_the_new_password_off_the_sed_command_line(tmp_path, pw):
+    """The repair step patches CoreConfig.xml with the password it fetched. Found on a two-server
+    pair (Wed Dec 2, 2026): `sudo sed -i "s|...password=\"<new password>\"|g"` showed it in `ps`."""
+    src = REMOTEDB_AUTH.splitlines()
+    i = next(n for n, ln in enumerate(src) if ln.strip().startswith('ESCAPED_PW='))
+    j = next(n for n in range(i, len(src)) if '"$CORE_CONFIG" 2>/dev/null' in src[n] and 'sed' in src[n])
+    shipped = '\n'.join(ln.strip() for ln in src[i:j + 1])
+    bindir = tmp_path / 'bin'
+    bindir.mkdir()
+    rec = tmp_path / 'rec'
+    rec.write_text('')
+    # sudo: run the command as it is. sed: record argv, then run the real sed.
+    _stub_bin(bindir, 'sudo', 'exec "$@"\n')
+    real_sed = shutil.which('sed')
+    if 'GNU' not in subprocess.run([real_sed, '--version'], capture_output=True, text=True).stdout:
+        pytest.skip('needs GNU sed, as on every server we install on (macOS sed reads -i differently)')
+    _stub_bin(bindir, 'sed', r'''
+        printf 'sed ARGV:%s\n' "$*" >> "@REC@"
+        exec "@SED@" "$@"
+    '''.replace('@REC@', str(rec)).replace('@SED@', real_sed))
+    cc = tmp_path / 'CoreConfig.xml'
+    cc.write_text('<repository>\n  <connection url="jdbc:postgresql://db1:5432/cot" username="martiuser" '
+                  'password="old-wrong" />\n</repository>\n<tls keystorePass="keep-me"/>\n')
+    snippet = f'FRESH_PW={shlex.quote(pw)}\nCORE_CONFIG={shlex.quote(str(cc))}\n{shipped}\necho "rc=$?"\n'
+    env = dict(os.environ)
+    env['PATH'] = f'{bindir}{os.pathsep}{env["PATH"]}'
+    r = subprocess.run(['bash', '-c', snippet], capture_output=True, text=True, env=env)
+    assert r.stdout.strip() == 'rc=0', (r.stdout, r.stderr)
+    text = cc.read_text()
+    assert f'username="martiuser" password="{pw}" />' in text       # the right password is in, whole
+    assert 'keystorePass="keep-me"' in text                          # nothing else changed
+    lines = rec.read_text().splitlines()
+    assert any('CoreConfig.xml' in ln for ln in lines)               # the patch really went through sed
+    assert [ln for ln in lines if pw in ln] == []                    # and never showed the password
+
+
 # ══ 4. deploy logs ══════════════════════════════════════════════════════════════════
 
 LOG_CALL = re.compile(r"""\b(?:plog|log_step|_log|log_fn|print)\(\s*f?(['"]).*?\{\s*(\w*)\s*[!:}]""")
