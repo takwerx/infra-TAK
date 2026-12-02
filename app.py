@@ -80931,6 +80931,611 @@ def idp_bridge_delete_api():
     return jsonify({'ok': True, 'source_deleted': src_deleted})
 
 
+# ═══ ops #1640 — Google sign-in for deputies (Authentik Google source, one per agency) ═══════════
+# A deputy signs in with the agency's own Google account and lands on the SAME Authentik user the
+# agency already has (TAK Portal or the Identity Bridge made it), with the same username and groups.
+# Off by default: nothing is made until an admin presses Connect on the Authentik page.
+#
+# What Connect makes in Authentik, per agency (all named from the agency suffix):
+#   - a Google OAuth source with user_matching_mode `email_link` and NO enrollment flow. The default
+#     mode (`identifier`) makes a NEW user for every Google sign-in; the email modes compare with
+#     email__exact. Read from Authentik 2026.8.7 source (core/sources/matcher.py) and run on test6.
+#   - a sign-in flow for that source with a GATE policy bound to it. The gate runs on EVERY sign-in
+#     (a user linked yesterday and promoted to admin today is refused today) and fails closed.
+#   - the existing `default-authentication-mfa-validation` stage before the login stage, so a Google
+#     user also gets Authentik's own second step. Google's 2-Step cannot be seen by Authentik, and the
+#     Hardened rule (an authenticator on every login app) would otherwise lock a Google-only user out.
+#   - the source on the Authentik login page (identification stage).
+# Security conditions N1 to N8 are the Security lead's review of the plan (ops #1640).
+# The Google client secret goes to Authentik and nowhere else: not to .config, a log, an audit line
+# or any answer of these routes.
+GSI_PATH = os.path.join(CONFIG_DIR, 'google-signin.json')
+GSI_SUFFIX_RE = re.compile(r'^[a-zA-Z0-9_-]{1,32}$')
+GSI_DOMAIN_RE = re.compile(r'^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$')
+GSI_CLIENT_ID_RE = re.compile(r'^[A-Za-z0-9._-]{8,200}\.apps\.googleusercontent\.com$')
+GSI_SECRET_RE = re.compile(r'^[\x21-\x7e]{8,256}$')
+GSI_MFA_STAGE = 'default-authentication-mfa-validation'
+GSI_LOGIN_STAGE = 'default-source-authentication-login'
+GSI_ID_STAGE = 'default-authentication-identification'
+GSI_MAX_DOMAINS = 5
+_gsi_write_lock = threading.Lock()
+_gsi_write_lock_op = threading.Lock()   # one Connect or Disconnect at a time
+
+
+class _GsiError(Exception):
+    def __init__(self, msg, status=400, http=None):
+        super().__init__(msg)
+        self.msg, self.status, self.http = msg, status, http
+
+
+def _gsi_load():
+    try:
+        with open(GSI_PATH) as f:
+            d = json.loads(f.read())
+        if isinstance(d, dict) and isinstance(d.get('agencies'), dict):
+            return d
+    except Exception:
+        pass
+    return {'agencies': {}}
+
+
+def _gsi_save(data):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with _gsi_write_lock:
+        tmp = GSI_PATH + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, GSI_PATH)
+
+
+def _gsi_names(suffix):
+    s = str(suffix).lower()
+    return {'source': f'google-{s}'[:50], 'flow': f'google-signin-{s}'[:50],
+            'policy': f'infratak-google-gate-{s}'}
+
+
+def _gsi_version_ok(ver):
+    """Security gate (GHSA-jw8g-8f5p-9pwm, critical, Nov 25 2026): on an older Authentik a policy
+    that raises can let a flow stage be skipped, which is exactly the control this feature uses.
+    Fixed in 2026.8.7 and in 2026.5.9. Anything we cannot read is refused."""
+    m = re.match(r'^v?(\d{4})\.(\d{1,2})\.(\d{1,3})', str(ver or '').strip())
+    if not m:
+        return False
+    series, patch = (int(m.group(1)), int(m.group(2))), int(m.group(3))
+    if series > (2026, 8):
+        return True
+    if series == (2026, 8):
+        return patch >= 7
+    if series == (2026, 5):
+        return patch >= 9
+    return False
+
+
+def _gsi_normalize_domains(raw):
+    if isinstance(raw, str):
+        raw = re.split(r'[\s,;]+', raw)
+    out = []
+    for d in (raw or []):
+        d = str(d or '').strip().lower().lstrip('@')
+        if not d:
+            continue
+        if not GSI_DOMAIN_RE.match(d):
+            raise _GsiError(f'"{d[:60]}" is not a domain name (example: agency.gov)')
+        if d not in out:
+            out.append(d)
+    if not out:
+        raise _GsiError("Enter the agency's Google domain (example: agency.gov)")
+    if len(out) > GSI_MAX_DOMAINS:
+        raise _GsiError(f'At most {GSI_MAX_DOMAINS} domains')
+    return out
+
+
+def _gsi_gate_expression(agency, domains):
+    """The text of the gate policy. Every refusal returns False; an error in the policy refuses too
+    (the binding has failure_result False). No email address goes into a log line."""
+    if not GSI_SUFFIX_RE.match(str(agency)):
+        raise _GsiError('invalid agency')
+    doms = [d for d in domains if GSI_DOMAIN_RE.match(d)]
+    if not doms or len(doms) != len(domains):
+        raise _GsiError('invalid domain')
+    return (
+        "# Written by infra-TAK (ops #1640). Do not edit: Connect rewrites it.\n"
+        f"AGENCY = {json.dumps(str(agency))}\n"
+        f"DOMAINS = {json.dumps(list(doms))}\n"
+        "from authentik.core.models import User, UserTypes\n"
+        "info = request.context.get('oauth_userinfo') or {}\n"
+        "u = request.user\n"
+        "def deny(why):\n"
+        "    ak_logger.info('google-signin-refused', agency=AGENCY, why=why)\n"
+        "    ak_message('Sign-in refused: ' + why)\n"
+        "    return False\n"
+        "if u is None or getattr(u, 'pk', None) is None:\n"
+        "    return deny('no matching user')\n"
+        "if u.type != UserTypes.INTERNAL or not u.is_active:\n"
+        "    return deny('user type or inactive')\n"
+        "if u.is_superuser:\n"
+        "    return deny('administrator')\n"
+        "names, read = set(), 0\n"
+        "for rel in ('ak_groups', 'groups'):\n"
+        "    try:\n"
+        "        names |= set(getattr(u, rel).values_list('name', flat=True))\n"
+        "        read += 1\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "if read == 0:\n"
+        "    return deny('cannot read the groups of the user')\n"
+        "if names & {'authentik Admins', 'tak_ROLE_ADMIN'}:\n"
+        "    return deny('administrator group')\n"
+        "if (u.attributes or {}).get('agency') != AGENCY:\n"
+        "    return deny('user belongs to another agency')\n"
+        "if info.get('verified_email') is not True:\n"
+        "    return deny('Google says the email is not verified')\n"
+        "if (info.get('hd') or '').lower() not in DOMAINS:\n"
+        "    return deny('not a Google Workspace account of this agency')\n"
+        "email = info.get('email') or ''\n"
+        "if not email or email != u.email:\n"
+        "    return deny('email differs from the one on the user (case counts)')\n"
+        "if email.rsplit('@', 1)[-1].lower() not in DOMAINS:\n"
+        "    return deny('email domain is not this agency')\n"
+        "if User.objects.filter(email__iexact=email).count() != 1:\n"
+        "    return deny('the email is on more than one user')\n"
+        "return True\n"
+    )
+
+
+def _gsi_ak_client(ak_url, ak_headers):
+    """ak(method, path, body=None) -> parsed JSON. A refusal raises _GsiError with the HTTP code only:
+    an Authentik 400 body can echo what was sent, and one of the things sent is the client secret."""
+    def ak(method, path, body=None):
+        try:
+            resp = _ak_api_call(f'{ak_url}/api/v3/{path}',
+                                data=json.dumps(body).encode() if body is not None else None,
+                                method=method, headers=ak_headers)
+            raw = resp.read().decode() or '{}'
+        except urllib.error.HTTPError as e:
+            raise _GsiError(f'Authentik refused {method} {path.split("?")[0]} (HTTP {e.code})', 502, e.code)
+        except Exception as e:
+            raise _GsiError(f'Authentik is not answering ({type(e).__name__})', 502)
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {}
+    return ak
+
+
+def _gsi_list(ak, path):
+    out, page = [], 1
+    while page < 500:
+        sep = '&' if '?' in path else '?'
+        res = ak('GET', f'{path}{sep}page={page}&page_size=100')
+        out.extend(res.get('results') or [])
+        nxt = int((res.get('pagination') or {}).get('next') or 0)
+        if nxt <= page:
+            break
+        page = nxt
+    return out
+
+
+def _gsi_get_or_none(ak, path):
+    try:
+        return ak('GET', path)
+    except _GsiError as e:
+        if e.http == 404:
+            return None
+        raise
+
+
+def _gsi_first(ak, path, key, value):
+    for row in _gsi_list(ak, f'{path}?{key}={urllib.parse.quote(value)}'):
+        if row.get(key) == value:
+            return row
+    return None
+
+
+def _gsi_authentik_version(ak):
+    try:
+        v = (ak('GET', 'admin/version/') or {}).get('version_current') or ''
+        if v:
+            return str(v)
+    except _GsiError:
+        pass
+    try:
+        return str(_get_authentik_version_info().get('version') or '')
+    except Exception:
+        return ''
+
+
+def _gsi_redirect_base(settings):
+    """The address Authentik serves the sign-in on. Google needs https and a name, not an IP."""
+    base = (_get_authentik_base_url(settings) or '').rstrip('/')
+    host = re.sub(r'^https?://', '', base).split('/')[0].split(':')[0]
+    ok = (base.startswith('https://') and bool(host) and not re.match(r'^\d{1,3}(\.\d{1,3}){3}$', host)
+          and host != 'localhost' and '.' in host)
+    return base, ok
+
+
+def _gsi_preflight(ak, agency, domains):
+    """Read-only checks before Connect (Security N1, N3). `blockers` stop Connect, `warnings` do not."""
+    blockers, warnings = [], []
+    try:
+        st = ak('GET', 'admin/settings/') or {}
+    except _GsiError:
+        st = {}
+    if st.get('default_user_change_email') is True:
+        blockers.append('Authentik lets users change their own email (Authentik Settings, "Allow users '
+                        'to change email"). Turn it off first: the Google sign-in trusts the email.')
+    users = _gsi_list(ak, 'core/users/?include_groups=false')
+    by_email = {}
+    for u in users:
+        em = (u.get('email') or '').strip().lower()
+        if em:
+            by_email.setdefault(em, []).append(u.get('username') or str(u.get('pk')))
+    mine = [u for u in users if (u.get('attributes') or {}).get('agency') == agency]
+    no_email, wrong_domain, upper = [], [], []
+    for u in mine:
+        em = (u.get('email') or '').strip()
+        name = u.get('username') or str(u.get('pk'))
+        if not em:
+            no_email.append(name)
+        elif em.rsplit('@', 1)[-1].lower() not in domains:
+            wrong_domain.append(name)
+        elif em != em.lower():
+            upper.append(name)
+    dups = {em: names for em, names in by_email.items()
+            if len(names) > 1 and em.rsplit('@', 1)[-1] in domains}
+    if dups:
+        blockers.append('The same email is on more than one Authentik user (%s). Google would link to '
+                        'the wrong one. Give each user their own email first: %s' % (
+                            ', '.join(sorted(dups)[:5]),
+                            '; '.join('%s: %s' % (e, ', '.join(n[:5])) for e, n in sorted(dups.items())[:5])))
+    if not mine:
+        warnings.append('No user in Authentik has agency "%s" yet. Nobody can sign in with Google until '
+                        'TAK Portal or the Identity Bridge makes users for this agency.' % agency)
+    if no_email:
+        warnings.append('%d user(s) have no email, so they cannot sign in with Google: %s' % (
+            len(no_email), ', '.join(no_email[:10])))
+    if wrong_domain:
+        warnings.append('%d user(s) have an email outside %s, so they cannot sign in with Google: %s' % (
+            len(wrong_domain), ', '.join(domains), ', '.join(wrong_domain[:10])))
+    if upper:
+        warnings.append('%d user(s) have capital letters in the email. Google sends lower case, so they '
+                        'are refused until the email is lower case: %s' % (len(upper), ', '.join(upper[:10])))
+    return {'agency_users': len(mine), 'blockers': blockers, 'warnings': warnings}
+
+
+def _gsi_set_policy_binding(ak, flow_pk, policy_pk):
+    rows = _gsi_list(ak, f'policies/bindings/?target={flow_pk}')
+    want = {'target': flow_pk, 'policy': policy_pk, 'order': 0, 'enabled': True, 'negate': False,
+            'timeout': 30, 'failure_result': False}
+    mine = [b for b in rows if b.get('policy') == policy_pk]
+    if mine:
+        ak('PUT', f"policies/bindings/{mine[0]['pk']}/", want)
+        return mine[0]['pk']
+    return ak('POST', 'policies/bindings/', want).get('pk')
+
+
+def _gsi_set_stage_binding(ak, flow_pk, stage_pk, order):
+    rows = _gsi_list(ak, f'flows/bindings/?target={flow_pk}')
+    want = {'target': flow_pk, 'stage': stage_pk, 'order': order, 'evaluate_on_plan': True,
+            're_evaluate_policies': False, 'policy_engine_mode': 'any', 'invalid_response_action': 'retry'}
+    mine = [b for b in rows if b.get('stage') == stage_pk]
+    if mine:
+        ak('PUT', f"flows/bindings/{mine[0]['pk']}/", want)
+        return mine[0]['pk']
+    return ak('POST', 'flows/bindings/', want).get('pk')
+
+
+def _gsi_id_stage(ak):
+    st = _gsi_first(ak, 'stages/identification/', 'name', GSI_ID_STAGE)
+    if not st:
+        raise _GsiError('The Authentik login page stage "%s" was not found' % GSI_ID_STAGE, 502)
+    return st
+
+
+def _gsi_connect(ak, base, agency, domains, client_id, client_secret, cfg):
+    """Make (or repair) the agency's Google sign-in. Returns (summary, new cfg). The caller already
+    checked the inputs and the https address. Objects made by THIS call are removed again when a later
+    step fails, so a failed Connect leaves nothing half made; objects that were there before are kept."""
+    suffix = str(agency)
+    names = _gsi_names(suffix)
+    ver = _gsi_authentik_version(ak)
+    if not _gsi_version_ok(ver):
+        raise _GsiError('Google sign-in needs Authentik 2026.8.7 or newer (or 2026.5.9 on the 2026.5 line). '
+                        'This box has %s. Update Authentik first: an older one has a security hole that '
+                        'lets a failed check be skipped.' % (ver or 'an unreadable version'))
+    pre = _gsi_preflight(ak, suffix, domains)
+    if pre['blockers']:
+        raise _GsiError(' '.join(pre['blockers']))
+    recorded = (cfg.get('agencies') or {}).get(suffix)
+    old_src = _gsi_get_or_none(ak, 'sources/oauth/%s/' % names['source'])
+    if old_src and not recorded:
+        raise _GsiError('Authentik already has a source called "%s" that this console did not make. '
+                        'Rename or delete it in Authentik first.' % names['source'])
+    mfa = _gsi_first(ak, 'stages/authenticator/validate/', 'name', GSI_MFA_STAGE)
+    login = _gsi_first(ak, 'stages/user_login/', 'name', GSI_LOGIN_STAGE)
+    if not mfa or not login:
+        raise _GsiError('The Authentik stage "%s" is missing, so the second step cannot be added. '
+                        'Google sign-in is not connected.' % (GSI_MFA_STAGE if not mfa else GSI_LOGIN_STAGE), 502)
+    made = []   # (kind, ident), undone in reverse when a step fails
+    flow_pk = None
+    try:
+        expr = _gsi_gate_expression(suffix, domains)
+        pol = _gsi_first(ak, 'policies/expression/', 'name', names['policy'])
+        if pol:
+            ak('PATCH', 'policies/expression/%s/' % pol['pk'], {'expression': expr, 'execution_logging': True})
+            pol_pk = pol['pk']
+        else:
+            pol_pk = ak('POST', 'policies/expression/', {'name': names['policy'], 'expression': expr,
+                                                         'execution_logging': True})['pk']
+            made.append(('policy', pol_pk))
+        flow = _gsi_first(ak, 'flows/instances/', 'slug', names['flow'])
+        if not flow:
+            flow = ak('POST', 'flows/instances/', {
+                'name': 'Google sign-in (%s)' % suffix, 'slug': names['flow'], 'title': 'Google sign-in',
+                'designation': 'authentication', 'authentication': 'none', 'policy_engine_mode': 'all',
+                'denied_action': 'message_continue', 'layout': 'stacked', 'compatibility_mode': False})
+            made.append(('flow', names['flow']))
+        flow_pk = flow['pk']
+        _gsi_set_policy_binding(ak, flow_pk, pol_pk)
+        _gsi_set_stage_binding(ak, flow_pk, mfa['pk'], 30)
+        _gsi_set_stage_binding(ak, flow_pk, login['pk'], 100)
+        body = {'name': 'Google (%s)' % suffix, 'slug': names['source'], 'enabled': True,
+                'provider_type': 'google', 'consumer_key': client_id, 'consumer_secret': client_secret,
+                'user_matching_mode': 'email_link', 'authentication_flow': flow_pk, 'enrollment_flow': None}
+        if old_src:
+            src = ak('PATCH', 'sources/oauth/%s/' % names['source'], body)
+        else:
+            src = ak('POST', 'sources/oauth/', body)
+            made.append(('source', names['source']))
+        back = ak('GET', 'sources/oauth/%s/' % names['source'])
+        if (back.get('user_matching_mode') != 'email_link' or back.get('enrollment_flow')
+                or back.get('authentication_flow') != flow_pk):
+            raise _GsiError('Authentik did not keep the safe settings on the Google source. Not connected.', 502)
+        src_pk = back.get('pk') or src.get('pk')
+        idst = _gsi_id_stage(ak)
+        sources = [s for s in (idst.get('sources') or [])]
+        patch = {}
+        if src_pk not in sources:
+            patch['sources'] = sources + [src_pk]
+        login_page = dict(cfg.get('login_page') or {})
+        if 'prev_show_source_labels' not in login_page:
+            login_page['prev_show_source_labels'] = bool(idst.get('show_source_labels'))
+        if not idst.get('show_source_labels'):
+            patch['show_source_labels'] = True     # two agencies means two buttons: show which is which
+        if patch:
+            ak('PATCH', 'stages/identification/%s/' % idst['pk'], patch)
+    except Exception:
+        for kind, ident in reversed(made):
+            try:
+                if kind == 'source':
+                    ak('DELETE', 'sources/oauth/%s/' % ident)
+                elif kind == 'flow':
+                    for b in (_gsi_list(ak, 'flows/bindings/?target=%s' % flow_pk) if flow_pk else []):
+                        ak('DELETE', 'flows/bindings/%s/' % b['pk'])
+                    for b in (_gsi_list(ak, 'policies/bindings/?target=%s' % flow_pk) if flow_pk else []):
+                        ak('DELETE', 'policies/bindings/%s/' % b['pk'])
+                    ak('DELETE', 'flows/instances/%s/' % ident)
+                elif kind == 'policy':
+                    ak('DELETE', 'policies/expression/%s/' % ident)
+            except Exception:
+                pass
+        raise
+    new = json.loads(json.dumps(cfg))
+    new.setdefault('agencies', {})[suffix] = {
+        'source_slug': names['source'], 'flow_slug': names['flow'], 'policy_name': names['policy'],
+        'domains': list(domains), 'connected_at': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}
+    new['login_page'] = login_page
+    return {'redirect_uri': '%s/source/oauth/callback/%s/' % (base, names['source']),
+            'agency_users': pre['agency_users'], 'warnings': pre['warnings'], 'version': ver}, new
+
+
+def _gsi_disconnect(ak, agency, cfg):
+    """Remove the agency's Google sign-in from Authentik. Users, their passwords and their groups are
+    never touched: everyone keeps the sign-in they had before Connect. Every step tolerates 'already
+    gone', so a half-made or half-removed one can be finished by pressing Disconnect again."""
+    suffix = str(agency)
+    names = _gsi_names(suffix)
+    src = _gsi_get_or_none(ak, 'sources/oauth/%s/' % names['source'])
+    idst = None
+    try:
+        idst = _gsi_id_stage(ak)
+    except _GsiError:
+        pass
+    if idst and src and src.get('pk') in (idst.get('sources') or []):
+        ak('PATCH', 'stages/identification/%s/' % idst['pk'],
+           {'sources': [s for s in idst['sources'] if s != src.get('pk')]})
+    if src:
+        ak('DELETE', 'sources/oauth/%s/' % names['source'])
+    flow = _gsi_first(ak, 'flows/instances/', 'slug', names['flow'])
+    if flow:
+        for b in _gsi_list(ak, 'flows/bindings/?target=%s' % flow['pk']):
+            ak('DELETE', 'flows/bindings/%s/' % b['pk'])
+        for b in _gsi_list(ak, 'policies/bindings/?target=%s' % flow['pk']):
+            ak('DELETE', 'policies/bindings/%s/' % b['pk'])
+        ak('DELETE', 'flows/instances/%s/' % names['flow'])
+    pol = _gsi_first(ak, 'policies/expression/', 'name', names['policy'])
+    if pol:
+        ak('DELETE', 'policies/expression/%s/' % pol['pk'])
+    new = json.loads(json.dumps(cfg))
+    (new.get('agencies') or {}).pop(suffix, None)
+    if not new.get('agencies') and idst:
+        prev = (new.get('login_page') or {}).get('prev_show_source_labels')
+        if prev is False and idst.get('show_source_labels'):
+            others = [s for s in (idst.get('sources') or []) if not src or s != src.get('pk')]
+            if not others:       # only put the labels back when no other source needs them
+                ak('PATCH', 'stages/identification/%s/' % idst['pk'], {'show_source_labels': False})
+        new.pop('login_page', None)
+    return new
+
+
+def _gsi_agency_state(ak, suffix, rec):
+    """What Authentik really holds for one agency (never trust the file alone). `ok` means the gate
+    and every safe setting are in place; anything else is `broken` and the card says so."""
+    names = _gsi_names(suffix)
+    src = _gsi_get_or_none(ak, 'sources/oauth/%s/' % names['source'])
+    flow = _gsi_first(ak, 'flows/instances/', 'slug', names['flow'])
+    pol = _gsi_first(ak, 'policies/expression/', 'name', names['policy'])
+    if not src and not flow and not pol:
+        return {'state': 'off', 'problems': []}
+    problems = []
+    if not src:
+        problems.append('the Google source is missing')
+    else:
+        if src.get('user_matching_mode') != 'email_link':
+            problems.append('the source does not link by email')
+        if src.get('enrollment_flow'):
+            problems.append('the source can make new users')
+        if not flow or src.get('authentication_flow') != flow.get('pk'):
+            problems.append('the source does not use the gate flow')
+    if not pol:
+        problems.append('the gate policy is missing')
+    if flow:
+        if not any(b.get('policy') == (pol or {}).get('pk') and b.get('enabled') and not b.get('negate')
+                   and not b.get('failure_result') for b in _gsi_list(ak, 'policies/bindings/?target=%s' % flow['pk'])):
+            problems.append('the gate is not bound to the flow')
+        stages = {b.get('stage_obj', {}).get('name') for b in _gsi_list(ak, 'flows/bindings/?target=%s' % flow['pk'])}
+        if GSI_MFA_STAGE not in stages:
+            problems.append('the second step is missing')
+    elif src:
+        problems.append('the gate flow is missing')
+    on_page = False
+    try:
+        on_page = bool(src) and src.get('pk') in (_gsi_id_stage(ak).get('sources') or [])
+    except _GsiError:
+        pass
+    return {'state': 'broken' if problems else 'on', 'problems': problems, 'on_login_page': on_page,
+            'domains': list((rec or {}).get('domains') or []),
+            'connected_at': (rec or {}).get('connected_at') or ''}
+
+
+def _gsi_agencies_or_error():
+    agencies, _templates = _idp_bridge_portal_lists()
+    if not isinstance(agencies, list):
+        return None
+    return [a for a in agencies if isinstance(a, dict) and a.get('suffix')]
+
+
+@app.route('/api/authentik/google-signin/status')
+@login_required
+def google_signin_status_api():
+    """Per agency: is Google sign-in on, the address to give the agency's IT, and what Authentik really holds."""
+    ak_url, ak_headers, settings = _w1_ak_ctx()
+    if not ak_url:
+        return jsonify({'ok': False, 'error': 'Authentik token unavailable (is Authentik installed?)'}), 400
+    agencies = _gsi_agencies_or_error()
+    if agencies is None:
+        return jsonify({'ok': False, 'error': 'TAK Portal not reachable (is it installed and running?)'}), 400
+    ak = _gsi_ak_client(ak_url, ak_headers)
+    base, https_ok = _gsi_redirect_base(settings)
+    cfg = _gsi_load()
+    try:
+        ver = _gsi_authentik_version(ak)
+        out = []
+        for a in agencies:
+            sfx = str(a.get('suffix'))
+            if not GSI_SUFFIX_RE.match(sfx):
+                continue
+            st = _gsi_agency_state(ak, sfx, (cfg.get('agencies') or {}).get(sfx))
+            st.update({'suffix': sfx, 'name': a.get('name') or sfx,
+                       'redirect_uri': '%s/source/oauth/callback/%s/' % (base, _gsi_names(sfx)['source'])})
+            out.append(st)
+    except _GsiError as e:
+        return jsonify({'ok': False, 'error': e.msg}), e.status
+    return jsonify({'ok': True, 'authentik_version': ver, 'version_ok': _gsi_version_ok(ver),
+                    'https_ok': https_ok, 'redirect_base': base, 'agencies': out})
+
+
+def _gsi_read_agency(d, agencies):
+    suffix = str(d.get('agency_suffix') or '').strip()
+    if not GSI_SUFFIX_RE.match(suffix):
+        raise _GsiError('invalid agency')
+    if suffix not in [str(a.get('suffix')) for a in agencies]:
+        raise _GsiError('agency %s not found in TAK Portal' % suffix, 404)
+    return suffix
+
+
+@app.route('/api/authentik/google-signin/check', methods=['POST'])
+@login_required
+def google_signin_check_api():
+    """Read-only look before Connect: users, emails, the one-email-per-user rule. Changes nothing."""
+    d = request.get_json(silent=True) or {}
+    ak_url, ak_headers, settings = _w1_ak_ctx()
+    if not ak_url:
+        return jsonify({'ok': False, 'error': 'Authentik token unavailable (is Authentik installed?)'}), 400
+    agencies = _gsi_agencies_or_error()
+    if agencies is None:
+        return jsonify({'ok': False, 'error': 'TAK Portal not reachable (is it installed and running?)'}), 400
+    try:
+        suffix = _gsi_read_agency(d, agencies)
+        domains = _gsi_normalize_domains(d.get('domains'))
+        res = _gsi_preflight(_gsi_ak_client(ak_url, ak_headers), suffix, domains)
+    except _GsiError as e:
+        return jsonify({'ok': False, 'error': e.msg}), e.status
+    return jsonify({'ok': True, **res})
+
+
+@app.route('/api/authentik/google-signin/connect', methods=['POST'])
+@login_required
+def google_signin_connect_api():
+    """Connect one agency's Google sign-in. The client secret is sent once, passed to Authentik, and
+    never stored, logged, audited or returned by the console."""
+    d = request.get_json(silent=True) or {}
+    ak_url, ak_headers, settings = _w1_ak_ctx()
+    if not ak_url:
+        return jsonify({'ok': False, 'error': 'Authentik token unavailable (is Authentik installed?)'}), 400
+    agencies = _gsi_agencies_or_error()
+    if agencies is None:
+        return jsonify({'ok': False, 'error': 'TAK Portal not reachable (is it installed and running?)'}), 400
+    try:
+        suffix = _gsi_read_agency(d, agencies)
+        domains = _gsi_normalize_domains(d.get('domains'))
+        client_id = str(d.get('client_id') or '').strip()
+        client_secret = str(d.get('client_secret') or '').strip()
+        if not GSI_CLIENT_ID_RE.match(client_id):
+            raise _GsiError('The Google client ID looks wrong. It ends in .apps.googleusercontent.com')
+        if not GSI_SECRET_RE.match(client_secret):
+            raise _GsiError('The Google client secret looks wrong (no spaces, 8 to 256 characters)')
+        base, https_ok = _gsi_redirect_base(settings)
+        if not https_ok:
+            raise _GsiError('Google needs Authentik on an https address with a domain name (not an IP '
+                            'address). Set up the domain and SSL for Authentik first.')
+        busy = _authentik_busy_reason()
+        if busy:
+            raise _GsiError('Authentik is busy (%s). Try again in a few minutes.' % busy, 409)
+        ak = _gsi_ak_client(ak_url, ak_headers)
+        with _gsi_write_lock_op:
+            summary, new_cfg = _gsi_connect(ak, base, suffix, domains, client_id, client_secret, _gsi_load())
+            _gsi_save(new_cfg)
+    except _GsiError as e:
+        return jsonify({'ok': False, 'error': e.msg}), e.status
+    audit('google-signin:connect', 'agency=%s domains=%s' % (suffix, ','.join(domains)))
+    return jsonify({'ok': True, **summary})
+
+
+@app.route('/api/authentik/google-signin/disconnect', methods=['POST'])
+@login_required
+def google_signin_disconnect_api():
+    """Take one agency's Google sign-in out of Authentik. Nobody loses a way in they had before."""
+    d = request.get_json(silent=True) or {}
+    ak_url, ak_headers, settings = _w1_ak_ctx()
+    if not ak_url:
+        return jsonify({'ok': False, 'error': 'Authentik token unavailable (is Authentik installed?)'}), 400
+    suffix = str(d.get('agency_suffix') or '').strip()
+    if not GSI_SUFFIX_RE.match(suffix):
+        return jsonify({'ok': False, 'error': 'invalid agency'}), 400
+    try:
+        with _gsi_write_lock_op:
+            new_cfg = _gsi_disconnect(_gsi_ak_client(ak_url, ak_headers), suffix, _gsi_load())
+            _gsi_save(new_cfg)
+    except _GsiError as e:
+        return jsonify({'ok': False, 'error': e.msg}), e.status
+    audit('google-signin:disconnect', 'agency=%s' % suffix)
+    return jsonify({'ok': True})
+
+
 def _run_authentik_deploy_remote(settings, deploy_cfg, plog):
     """Deploy Authentik on a remote host via SSH (Docker Compose)."""
     import secrets as _sec
@@ -90379,13 +90984,20 @@ def _ak_user_credential_snapshot():
 
 
 def _ak_ldap_cache_changed_users(old, new):
-    """Names the outpost may hold a stale refusal for: a user that was inactive and is active
-    now, or an active user whose password changed. New users are left out (nobody tried a
-    password for a name that did not exist), and so are users that were removed."""
+    """Names the outpost may hold a stale bind result for: a user that was inactive and is active
+    now, an active user whose password changed, or (ops #1640) a user that was active and is
+    switched off now. The outpost keeps a GOOD bind for a user it already saw, so without the last
+    case a switched-off deputy keeps signing in to TAK 8446, 8089 and every LDAP client (still
+    HTTP 200 two minutes after the switch-off on test6, Authentik 2026.8.7). New users are left out
+    (nobody tried a password for a name that did not exist), and so are users that were removed."""
     out = set()
     for u, (active, pw_date) in new.items():
         prev = old.get(u)
-        if prev is None or not active:
+        if prev is None:
+            continue
+        if not active:
+            if prev[0]:
+                out.add(u)          # just switched off: forget the good bind
             continue
         if not prev[0] or prev[1] != pw_date:
             out.add(u)
@@ -90531,8 +91143,9 @@ def _ak_ldap_cache_watch_tick(plog):
     st['last_flush'] = time.time()
     if _ak_flush_ldap_bind_cache(plog):
         st['tries'] = 0
-        plog(f"  LDAP sign-in cache flushed (user enabled or password set: {_ak_log_names(users)}); "
-             f"an earlier refused sign-in with the right password works now")
+        plog(f"  LDAP sign-in cache flushed (user enabled, switched off or password set: "
+             f"{_ak_log_names(users)}); a switched-off user is refused now and an earlier refused "
+             f"sign-in with the right password works now")
         return True
     st['tries'] += 1
     if st['tries'] >= _AK_LDAP_CACHE_FLUSH_TRIES:
