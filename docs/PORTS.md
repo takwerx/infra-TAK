@@ -65,5 +65,6 @@ Reached only through Caddy on 443 via the public FQDN. Raw ports are NOT reachab
 |---------|------|--------|-------------|
 | Server One PostgreSQL | 5432 (default) | Server Two IP | Two-server TAK Server DB (was unconditional `allow 5432/tcp` pre-v0.9.12) |
 | Guard Dog health agent | 8080 | Console IP (`settings.server_ip`) | Two-server DB health endpoint on Server One |
-| LDAP Outpost | 389/636 | Console IP | Reachable only when Authentik is deployed remotely; consumed by TAK Server's LDAP auth block |
+| LDAP Outpost | 389/636 | Console IP | Reachable only when Authentik is deployed remotely; consumed by TAK Server's LDAP auth block. Plain LDAP on 389: not encrypted, use a private network between the two servers |
+| Authentik (remote host) | 9090 | Console IP | Caddy's upstream and the console's API calls when Authentik is deployed remotely. Plain HTTP: not encrypted, use a private network between the two servers |
 | Email Relay | 25 | localhost | Local Postfix relay (apps send here) |
