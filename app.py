@@ -57539,6 +57539,17 @@ const trim = (u) => String(u || '').trim().replace(/\/+$/, '');
 '''
 
 
+def _cloudtak_api_hands_off(settings):
+    """True when the operator switched TAK Portal or CloudTAK to hands off (settings.json
+    `hands_off_modules`, the list ops #1273 writes). Reads the list itself so this works whether or
+    not that switch is on this box yet; a missing or odd value reads as "not hands off"."""
+    try:
+        raw = (settings or {}).get('hands_off_modules')
+        return isinstance(raw, (list, tuple, set)) and bool({'takportal', 'cloudtak'} & {k for k in raw if isinstance(k, str)})
+    except Exception:
+        return False
+
+
 def _cloudtak_api_fp(text, salt=''):
     return hashlib.sha256((salt + text).encode()).hexdigest()
 
@@ -57789,8 +57800,14 @@ def _cloudtak_api_ensure(why='', force=False):
     try:
         settings = load_settings()
         state = settings.get(_CLOUDTAK_API_STATE_KEY)
-        ctx, reason, final = _cloudtak_api_plan(settings)
-        if ctx is None:
+        # Hands off (ops #1273): an operator who switched TAK Portal or CloudTAK to "leave this module alone"
+        # gets nothing made, saved or deleted on its own. The button (force) is the operator asking, so it runs.
+        hands = (not force) and _cloudtak_api_hands_off(settings)
+        ctx, reason, final = (None, '', True) if hands else _cloudtak_api_plan(settings)
+        if hands:
+            res = {'status': 'skipped', 'final': True,
+                   'reason': 'TAK Portal or CloudTAK is set to hands off, so no token is made or changed.'}
+        elif ctx is None:
             if final and state:
                 ok, err = _cloudtak_api_take_back(state, why)
                 if ok:

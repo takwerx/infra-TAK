@@ -156,7 +156,7 @@ def portal(tmp_path):
 # ── the console side, faked CloudTAK and settings, the real script on the stand-in portal ─────
 
 CONSOLE_NAMES = (
-    '_cloudtak_api_fp', '_cloudtak_api_cert_problem', '_cloudtak_api_portal', '_cloudtak_api_headers',
+    '_cloudtak_api_hands_off', '_cloudtak_api_fp', '_cloudtak_api_cert_problem', '_cloudtak_api_portal', '_cloudtak_api_headers',
     '_cloudtak_api_rows', '_cloudtak_api_delete_rows', '_cloudtak_api_ours_fps', '_cloudtak_api_portal_req',
     '_cloudtak_api_plan', '_cloudtak_api_foreign', '_cloudtak_api_is_good', '_cloudtak_api_set',
     '_cloudtak_api_mint', '_cloudtak_api_take_back', '_cloudtak_api_ensure', '_cloudtak_api_remove',
@@ -452,6 +452,58 @@ def test_the_new_token_is_checked_against_cloudtak_before_it_is_saved(box, porta
     assert r['status'] == 'error' and 'did not accept' in r['reason']
     assert not b.ours() and portal.token() == '' and 'portal:save' not in b.events
     assert 'cloudtak_api_state' not in b.settings
+
+
+def test_a_refused_new_token_keeps_the_old_token_the_state_and_says_why(box, portal):
+    """Lead gap 2 (ops #1441): a CloudTAK that refuses the new token (a fork with another token format)
+    leaves the saved token, our row and our state as they were, and shows one plain line."""
+    b = box()
+    assert _ensure(b, 'start')['status'] == 'minted'
+    old, old_state, raw = portal.token(), json.dumps(b.settings['cloudtak_api_state']), portal.raw_settings()
+    old_rows = {i: r['token'] for i, r in b.ours().items()}
+    saves = b.events.count('portal:save')
+    b.secret = 'A-NEW-SECRET'          # a re-make is due ...
+    b.verify_ok = False                # ... and CloudTAK refuses what it made
+    r = _ensure(b, 'periodic')
+    assert r['status'] == 'error' and 'did not accept' in r['reason'] and r['final'] is False
+    assert portal.token() == old and portal.raw_settings() == raw and b.events.count('portal:save') == saves
+    assert {i: x['token'] for i, x in b.ours().items()} == old_rows                       # only the new row went
+    assert json.dumps(b.settings['cloudtak_api_state']) == old_state
+    last = b.settings['cloudtak_api_last']
+    assert last['status'] == 'error' and 'did not accept' in last['reason'] and '\n' not in last['reason']
+
+
+@pytest.mark.parametrize('modules', [['takportal'], ['cloudtak'], ['authentik', 'cloudtak', 'takportal']])
+def test_hands_off_means_nothing_is_made_saved_or_deleted_on_its_own(box, portal, modules):
+    """Lead gap 1 (ops #1441, ops #1273): with TAK Portal or CloudTAK switched to hands off, the periodic
+    check, the start hook and the kicks make no token, write no portal setting and delete nothing, even
+    when the portal's setting was wiped. The button still works (the operator asked)."""
+    b = box()
+    assert _ensure(b, 'start')['status'] == 'minted'
+    portal.write_settings({**portal.settings(), 'CLOUDTAK_API_URL': '', 'CLOUDTAK_API_TOKEN': ''})   # wiped
+    b.settings['hands_off_modules'] = modules
+    wiped, rows, mints, events = portal.raw_settings(), dict(b.ours()), b.events.count('mint'), len(b.events)
+    for why in ('periodic', 'console start', 'cloudtak update', 'cloudtak deploy', 'takportal install'):
+        r = _ensure(b, why)
+        assert r['status'] == 'skipped' and r['final'] is True and 'hands off' in r['reason']
+    assert portal.raw_settings() == wiped and b.ours() == rows and b.events.count('mint') == mints
+    assert len(b.events) == events                                   # no portal call, no CloudTAK write, nothing
+    assert 'hands off' in b.settings['cloudtak_api_last']['reason']  # the Console card says why
+    assert _ensure(b, 'button', force=True)['status'] == 'minted'    # the button is the operator asking
+    assert portal.token() != ''
+
+
+def test_authentik_alone_hands_off_does_not_stop_the_token(box, portal):
+    b = box()
+    b.settings['hands_off_modules'] = ['authentik']
+    assert _ensure(b, 'start')['status'] == 'minted'
+
+
+@pytest.mark.parametrize('junk', ['takportal', {'takportal': True}, [7, None], None, 5])
+def test_a_wrong_hands_off_value_reads_as_not_hands_off(box, portal, junk):
+    b = box()
+    b.settings['hands_off_modules'] = junk
+    assert _ensure(b, 'start')['status'] == 'minted'
 
 
 def test_the_operators_own_cloudtak_token_is_never_touched(box):
