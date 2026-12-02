@@ -546,3 +546,12 @@ def test_the_card_posts_to_the_route_and_says_what_it_skips():
     assert 'security fixes included' in card.replace('\n', ' ').replace('  ', ' ')
     assert 'Buttons you press' in card
     assert 'onclick=' not in card
+
+
+def test_the_cloudtak_card_says_docker_may_start_it_at_a_reboot():
+    # Real reboot on a box (ops #1273): Authentik and TAK Portal (restart: unless-stopped) stayed stopped,
+    # but CloudTAK's own compose says restart: always, so Docker started the stopped container itself.
+    card = ' '.join((ROOT / 'templates' / '_hands_off_card.html').read_text().split())
+    assert "{% if ho_module == 'cloudtak' %}" in card
+    assert 'restart: always' in card and 'reboots' in card
+    assert 'does not start it again' in card

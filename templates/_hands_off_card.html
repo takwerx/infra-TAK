@@ -5,7 +5,8 @@
   <p style="font-size:13px;color:var(--text-secondary);margin:0 0 10px 0">
     When this is on, infra-TAK does not change {{ ho_name }} by itself. It will not rebuild or re-configure it after an
     Update Now, at start-up, or when Guard Dog sees a problem. Guard Dog still checks it and emails you, but it does not restart it.
-    Buttons you press on this page still work.
+    Buttons you press on this page still work. If you stop {{ ho_name }} yourself, infra-TAK does not start it again.
+    {% if ho_module == 'cloudtak' %}One limit: CloudTAK's own Docker setting is "restart: always", so Docker itself starts a stopped CloudTAK container when the server reboots.{% endif %}
   </p>
   <p style="font-size:12px;color:var(--yellow);margin:0 0 12px 0">
     While this is on, fixes that infra-TAK would normally apply to {{ ho_name }} on its own, security fixes included, are not applied.
