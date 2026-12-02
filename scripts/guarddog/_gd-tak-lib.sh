@@ -548,6 +548,23 @@ gd_stack_restore_standdown() {
   return 0
 }
 
+# ops #1273 (public #739): the operator's "hands off" switch for a module (authentik, takportal,
+# cloudtak). The console writes the module names, one per line, to /var/lib/takguard/hands-off
+# (mode 644, root-written through the same _write_priv the stand-down files use). A module on
+# that list is the operator's to run: no watcher restarts, recreates or repairs it. A watcher
+# still looks and still mails, and says "hands off" in the mail. Unlike the stand-downs this has
+# no expiry: only the operator ends it. Absent, unreadable or no match -> return 1 (act as before).
+gd_hands_off() {
+  local f="${GD_HANDS_OFF_FILE:-/var/lib/takguard/hands-off}" want="${1:-}" line
+  [ -n "$want" ] && [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  # Same trust rule as stack_owner: written by root, writable by nobody else.
+  [ -n "$(find "$f" -maxdepth 0 -uid "$GD_ROOT_UID" ! -perm -0002 ! -perm -0020 -print 2>/dev/null)" ] || return 1
+  while IFS= read -r line; do
+    [ "$line" = "$want" ] && return 0
+  done < <(head -c 512 "$f" 2>/dev/null | tr -d '\r')
+  return 1
+}
+
 gd_dbserver_standdown() {
   local f=/var/lib/takguard/dbserver-maintenance name="${1:-guarddog}" until now seen
   [ -f "$f" ] || return 1

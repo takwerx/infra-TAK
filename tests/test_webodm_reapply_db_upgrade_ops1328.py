@@ -56,6 +56,21 @@ DEPLOY_WANT = wo579.WANT | {
 }
 
 
+def _fake_open_secret_w(box):
+    """ops #1530: the WebODM compose file is written through _open_secret_w (0600 from the
+    first byte). Here it lands in the same fake box the broker write does."""
+    import contextlib
+    import io
+
+    @contextlib.contextmanager
+    def _w(path):
+        buf = io.StringIO()
+        yield buf
+        box.write(path, buf.getvalue())
+    return _w
+
+
+
 def _load(want):
     ns = {'re': re, 'os': os, 'shlex': shlex, 'tempfile': __import__('tempfile'),
           'time': types.SimpleNamespace(time=lambda: 0, sleep=lambda s: None,
@@ -77,6 +92,7 @@ def _common_stubs(ns, box):
         '_sudo_wrap': lambda a: a,
         '_webodm_compose': box.compose_cmd,
         '_write_priv': box.write,
+        '_open_secret_w': _fake_open_secret_w(box),
         '_read_priv': lambda p: box.compose,
         '_chmod_priv': lambda *a, **k: None,
         '_webodm_odm_limits': lambda cores, cfg: (4, 8),

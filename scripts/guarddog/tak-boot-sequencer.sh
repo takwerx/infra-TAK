@@ -87,7 +87,11 @@ elif [ "$_uptime_sec" -lt 600 ]; then
   _log "Boot detected (uptime ${_uptime_sec}s) — stopping Docker containers and MediaMTX to give TAK Server full CPU..."
 
   _ak_d="$(gd_find_stack_dir authentik authentik-server-1)"
-  if [ -n "$_ak_d" ]; then
+  # ops #1273: a module the operator set to "hands off" is neither stopped here nor started by tak-post-start.sh
+  # after TAK: Docker's own restart policy decides, as on a box without infra-TAK.
+  if type gd_hands_off >/dev/null 2>&1 && gd_hands_off authentik; then
+    _log "Authentik is set to hands off — not stopping it"
+  elif [ -n "$_ak_d" ]; then
     # ops #180: under the console's compose lock. Busy means the console is mid-compose
     # on Authentik; stopping under it is the race, and Authentik running alongside TAK's
     # start only costs CPU. 60s, not the usual 180: this is an ExecStartPre inside
@@ -107,10 +111,16 @@ elif [ "$_uptime_sec" -lt 600 ]; then
       && _log "Authentik containers stopped (by name — no compose dir found)"
   fi
 
-  docker stop tak-portal 2>/dev/null && _log "TAK Portal stopped"
+  if type gd_hands_off >/dev/null 2>&1 && gd_hands_off takportal; then
+    _log "TAK Portal is set to hands off — not stopping it"
+  else
+    docker stop tak-portal 2>/dev/null && _log "TAK Portal stopped"
+  fi
 
   _ct_d="$(gd_find_stack_dir CloudTAK cloudtak-api-1)"
-  if [ -n "$_ct_d" ]; then
+  if type gd_hands_off >/dev/null 2>&1 && gd_hands_off cloudtak; then
+    _log "CloudTAK is set to hands off — not stopping it"
+  elif [ -n "$_ct_d" ]; then
     cd "$_ct_d" && docker compose stop -t 10 2>/dev/null && _log "CloudTAK stopped"
   fi
 

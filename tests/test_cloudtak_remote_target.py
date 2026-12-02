@@ -328,7 +328,7 @@ def test_remote_deploy_stops_the_old_stack_before_deleting_its_tree():
     """A running Garage store (restart: always) re-created ~/CloudTAK/.docker-garage during the
     rm -rf and initialized it with the old key, so the new stack crash-looped on a key mismatch."""
     body = re.search(r'^def run_cloudtak_deploy\(.*?(?=^def )', APP, re.S | re.M).group(0)
-    assert 'prep_cmd = _cloudtak_remote_reclone_sh(remote_release_tag)' in body
+    assert 'prep_cmd = _cloudtak_remote_reclone_sh(remote_release_tag, _src)' in body
     # GH #261: the repo prep moved into one helper; its tagged branch is the re-clone
     helper = re.search(r'^def _cloudtak_remote_reclone_sh\(.*?(?=^def )', APP, re.S | re.M).group(0)
     helper = re.sub(r'#.*', '', helper)

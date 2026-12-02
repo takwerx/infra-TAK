@@ -55,6 +55,14 @@ def test_mediamtx_fresh_install_pin_is_1_21_4_ops817():
     assert _v(pin) >= (1, 21, 4)
 
 
+def test_mediamtx_fresh_install_pin_is_1_22_0_ops1643():
+    # ops #1643: 1.22.0 drops control characters from the Location header (open redirect), allows requests
+    # with no Origin when all origins are allowed, and deprecates (still reads) apiAllowOrigins.
+    # Component check: fresh install, editor Upgrade/Rollback from 1.21.4 and older, video in CloudTAK (ops #1643).
+    pin = re.search(r'^MEDIAMTX_VETTED_RELEASE = "([^"]+)"', APP, re.M).group(1)
+    assert _v(pin) >= (1, 22, 0)
+
+
 def test_mediamtx_checksum_grep_matches_upstream_line_format_ops428():
     # The remote deploy greps checksums.sha256 for `<64 hex> [ *]<tarball>` and fails closed;
     # upstream writes the binary-mode `<hash> *<file>` form (seen in the real 1.21.3 file).
