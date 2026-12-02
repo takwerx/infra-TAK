@@ -388,6 +388,9 @@ def test_the_console_log_names_what_was_refused():
     assert len(warn) == 1 and 'br-ex, br-lan' in warn[0]
     assert 'reboot' not in warn[0] and '<b>' not in warn[0]
     assert any(m.startswith('✓ Firewall hardened') for m in log)
+    # An Update config run ends "partial" when a line has a warning sign (seen on a box): the
+    # refusal is the protection working, the port lock's own line is the warning.
+    assert '⚠' not in warn[0] and '✗' not in warn[0]
 
 
 def test_no_refused_interface_no_extra_log_line():

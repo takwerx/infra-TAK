@@ -75535,8 +75535,10 @@ def _remote_authentik_host_fw(deploy_cfg, settings, plog, enable=True):
                       if _ln.startswith('INFRATAK_FWDENY ')
                       and re.match(r'^[A-Za-z0-9_.-]{1,15}$', _ln.split(None, 1)[1].strip())})[:8]
     if _denied:
-        plog(f"  ⚠ {', '.join(_denied)} on this host is not a Docker bridge: 389/636/9090 are refused for "
-             "what comes in on it, except from the console and your other module hosts.")
+        # No ⚠ here: the run would end "partial" for a refusal that is the protection working (seen on a
+        # box, Update config, ops #1638). The port lock's own line, one step later, is the warning.
+        plog(f"  ℹ {', '.join(_denied)} on this host is not a Docker bridge: the host firewall refuses "
+             "389/636/9090 for what comes in on it, except from the console and your other module hosts.")
     if not ips:
         plog("⚠ No console address found (SSH session or Settings → Server IP): 389/636/9090 stay "
              "closed in the remote host's firewall. Fill Settings → Server IP.")
