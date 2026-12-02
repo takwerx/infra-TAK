@@ -291,7 +291,8 @@ def tree(tmp_path, monkeypatch):
     monkeypatch.setattr(B.os, 'chown', lambda *a, **k: None)
     calls = []
     state = {'containers': '', 'hash_fail': False, 'rules_missing': False, 'rules_stuck': False,
-             'fw_backend': 'iptables', 'no_iptables': False}
+             'fw_backend': 'iptables', 'no_iptables': False, 'login_ok': set(), 'no_curl': False}
+    monkeypatch.setitem(B._WSRV_PROBE, 'at', 0.0)           # the default-login result is cached; start clean
     real_which = shutil.which
     monkeypatch.setattr(B.shutil, 'which', lambda name, *a, **k: (None if state['no_iptables'] else '/usr/sbin/iptables')
                         if name == 'iptables' else real_which(name, *a, **k))
@@ -307,6 +308,12 @@ def tree(tmp_path, monkeypatch):
         elif argv[:3] == ['systemctl', 'restart', B.WSRV_GUARD_UNIT_NAME]:   # the guard script runs again
             if not state['rules_stuck']:
                 state['rules_missing'] = False
+        elif argv[:2] == ['docker', 'exec'] and 'curl' in argv:      # a default-login probe, run inside a container
+            if state['no_curl']:
+                rc = 126
+            else:
+                pair = argv[argv.index('-u') + 1]
+                out = '200' if pair in state['login_ok'] else '401'
         elif argv[0] == 'docker' and argv[1] == 'ps':
             out = state['containers']
         elif argv[0] == 'docker' and argv[1] == 'run':          # the hash tool
@@ -617,6 +624,41 @@ def test_every_capability_the_manager_keeps_has_its_failure_line_or_its_open_que
     assert len(caps) == 9
     for cap in caps:
         assert f'`{cap}`' in sec, f'PLATFORM_REFERENCE.md says nothing about the manager capability {cap}'
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_status_tries_every_shipped_default_login_inside_the_containers_and_fails_loudly(tree):
+    """Security W1: the file check only reads our files; this asks the services themselves."""
+    assert _install()['ok']
+    tree.state['containers'] = RUNNING
+    st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
+    assert st['default_logins_working'] == [] and st['default_logins_unchecked'] == [] and st['problems'] == []
+    probes = [c for c in tree.calls if c[:2] == ['docker', 'exec'] and 'curl' in c]
+    tried = {c[c.index('-u') + 1] for c in probes}
+    assert {'wazuh:wazuh', 'wazuh-wui:wazuh-wui', 'wazuh-wui:MyS3cr37P450r.*-', 'admin:admin',
+            'admin:SecretPassword', 'kibanaserver:kibanaserver'} <= tried
+    assert {c[2] for c in probes} == {'infratak-wazuh-manager', 'infratak-wazuh-indexer'}
+    # one default login that works is a problem, named
+    tree.state['login_ok'] = {'wazuh:wazuh'}
+    B._WSRV_PROBE['at'] = 0.0
+    st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
+    assert st['default_logins_working'] == ['manager API wazuh']
+    assert st['problems'] and 'default login still works: manager API wazuh' in st['problems'][0]
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_a_login_that_could_not_be_tried_is_unchecked_not_passed_and_is_tried_again_next_time(tree):
+    assert _install()['ok']
+    tree.state.update(containers=RUNNING, no_curl=True)
+    st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
+    assert st['default_logins_working'] == [] and len(st['default_logins_unchecked']) == 6
+    assert B._WSRV_PROBE['at'] == 0.0, 'a half answer was cached for ten minutes'
+    tree.state['no_curl'] = False
+    st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
+    assert st['default_logins_unchecked'] == [] and B._WSRV_PROBE['at'] > 0
+    n = len([c for c in tree.calls if c[:2] == ['docker', 'exec'] and 'curl' in c])
+    B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})            # cached: no new probes inside ten minutes
+    assert len([c for c in tree.calls if c[:2] == ['docker', 'exec'] and 'curl' in c]) == n
 
 
 # ── G1: alerts.json is written by a container ───────────────────────────────────

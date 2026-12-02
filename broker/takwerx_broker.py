@@ -8451,6 +8451,46 @@ def _wsrv_guard_repair(cont, window_open, enr):
     return again, not again
 
 
+# Security W1: the logins Wazuh ships. Each is tried from INSIDE the container that serves it (the API
+# and the indexer are never published). A 401 is the answer we want; a 200 is a finding. These are the
+# public vendor defaults, not secrets, so they may appear in a command line.
+WSRV_DEFAULT_LOGINS = (
+    ('manager', 'manager API', 'wazuh', 'wazuh', ['-X', 'POST', 'https://localhost:55000/security/user/authenticate']),
+    ('manager', 'manager API', 'wazuh-wui', 'wazuh-wui', ['-X', 'POST', 'https://localhost:55000/security/user/authenticate']),
+    ('manager', 'manager API', 'wazuh-wui', 'MyS3cr37P450r.*-', ['-X', 'POST', 'https://localhost:55000/security/user/authenticate']),
+    ('indexer', 'indexer', 'admin', 'admin', ['https://localhost:9200/']),
+    ('indexer', 'indexer', 'admin', 'SecretPassword', ['https://localhost:9200/']),
+    ('indexer', 'indexer', 'kibanaserver', 'kibanaserver', ['https://localhost:9200/']),
+)
+WSRV_PROBE_EVERY = 600                 # seconds between two probes; status is read every few seconds
+_WSRV_PROBE = {'at': 0.0, 'accepted': [], 'unchecked': []}
+
+
+def _wsrv_default_logins(cont, force=False):
+    """(accepted, unchecked): the default logins that WORK, and the ones that could not be tried
+    (container not running, no curl). Cached for WSRV_PROBE_EVERY seconds. A login counts as
+    refused only on a real HTTP answer other than 200: no answer is "unchecked", never a pass."""
+    now = time.time()
+    if not force and _WSRV_PROBE['at'] and now - _WSRV_PROBE['at'] < WSRV_PROBE_EVERY:
+        return list(_WSRV_PROBE['accepted']), list(_WSRV_PROBE['unchecked'])
+    accepted, unchecked = [], []
+    for key, label, user, pw, tail in WSRV_DEFAULT_LOGINS:
+        name = WSRV_CONTAINERS[key]
+        if (cont.get(name) or {}).get('state') != 'running':
+            unchecked.append(f'{label} {user}')
+            continue
+        r, _ = _wsrv_docker(['exec', name, 'curl', '-sk', '-o', '/dev/null', '-w', '%{http_code}',
+                             '--max-time', '15', '-u', f'{user}:{pw}'] + tail, 40)
+        code = (r.stdout or '').strip() if (r is not None and r.returncode == 0) else ''
+        if code == '200':
+            accepted.append(f'{label} {user}')
+        elif not re.fullmatch(r'[1-5]\d\d', code):
+            unchecked.append(f'{label} {user}')
+    if not unchecked:          # a half answer is not cached for ten minutes: try again next time
+        _WSRV_PROBE.update(at=now, accepted=list(accepted), unchecked=[])
+    return accepted, unchecked
+
+
 def _wsrv_status():
     ev, enr, started = _wsrv_state_lists()
     now = int(time.time())
@@ -8481,6 +8521,12 @@ def _wsrv_status():
                 leaked.append(rel)
     if leaked:
         problems.append('a Wazuh default password is in use: ' + ', '.join(sorted(set(leaked))))
+    running = [n for n in WSRV_CONTAINERS.values() if (cont.get(n) or {}).get('state') == 'running']
+    default_ok, default_unchecked = [], []
+    if running:
+        default_ok, default_unchecked = _wsrv_default_logins(cont)
+    if default_ok:
+        problems.append('a Wazuh default login still works: ' + ', '.join(default_ok))
     try:
         sysctl_ok = open('/proc/sys/vm/max_map_count').read().strip() == '262144' or \
             int(open('/proc/sys/vm/max_map_count').read().strip()) >= 262144
@@ -8494,7 +8540,8 @@ def _wsrv_status():
             'containers': cont, 'allow': ev, 'enroll_open': window_open, 'enroll_addresses': enr,
             'enroll_seconds_left': max(0, WSRV_WINDOW_SECONDS - (now - started)) if window_open else 0,
             'enroll_closed_now': closed_now, 'guard': guard, 'guard_rules_missing': guard_missing,
-            'guard_repaired': guard_repaired, 'sysctl_ok': sysctl_ok,
+            'guard_repaired': guard_repaired, 'default_logins_working': default_ok,
+            'default_logins_unchecked': default_unchecked, 'sysctl_ok': sysctl_ok,
             'disk_free_gb': _wsrv_free_gb('/opt'), 'ram_free_mb': _wsrv_meminfo_mb(),
             'problems': problems}
 
