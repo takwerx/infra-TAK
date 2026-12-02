@@ -77369,6 +77369,13 @@ def authentik_control():
                 return jsonify({'error': f'Update did not take on {remote.get("host")}: '
                                          f'authentik-server is running v{_rtag}, expected '
                                          f'v{latest}.'}), 500
+            # ops #1611: the remote `down` and `up -d` recreated the LDAP outpost under TAK Server too.
+            # Nothing here can read the remote start times, so the heal request is always made.
+            try:
+                threading.Thread(target=_authentik_update_heal_tak_clients, args=(None,),
+                                 daemon=True, name='authentik-update-tak-heal').start()
+            except Exception as _hl_e:
+                print(f'[authentik update] TAK client heal not started (non-fatal): {str(_hl_e)[:120]}', flush=True)
             return jsonify({'success': True, 'running': True, 'action': action,
                             'version': _rtag})
         else:
@@ -77466,6 +77473,12 @@ def authentik_control():
         # ops #167: Guard Dog's watcher skips while this is set. Success hands it to a thread
         # that clears it after the migrations; every other exit clears it in the finally.
         _gd_marker = {'set': False, 'handed_off': False}
+        # ops #1611: when the outpost and the server started, before anything below recreates them.
+        # The heal at the end of the button compares against it. A failed read is not an error.
+        try:
+            _ak_heal_before = _ak_ldap_path_starts()
+        except Exception:
+            _ak_heal_before = None
 
         def _restore_pin():
             restored = []
@@ -77600,6 +77613,14 @@ def authentik_control():
             # this image still carries the typo). Background: it waits for the server.
             threading.Thread(target=_startup_authentik_idle_load_converge, daemon=True,
                              name='authentik-idle-load-converge-post-update').start()
+            # ops #1611: the recreate above took the LDAP outpost down under a running TAK Server.
+            # Ask for the same TAK client heal Reconfigure and Update Now ask for, at once, instead of
+            # waiting for the console's 10-minute monitor. Never fails the update.
+            try:
+                threading.Thread(target=_authentik_update_heal_tak_clients, args=(_ak_heal_before,),
+                                 daemon=True, name='authentik-update-tak-heal').start()
+            except Exception as _hl_e:
+                print(f'[authentik update] TAK client heal not started (non-fatal): {str(_hl_e)[:120]}', flush=True)
             if _gd_marker['set']:
                 threading.Thread(target=_guarddog_authentik_update_end_when_healthy, daemon=True,
                                  name='guarddog-authentik-update-marker').start()
@@ -87819,7 +87840,7 @@ def _ak_ldap_path_wait_settled(plog):
         time.sleep(10)
 
 
-def _authentik_reconfigure_heal_tak_clients(plog, before=None):
+def _authentik_reconfigure_heal_tak_clients(plog, before=None, what='Authentik Reconfigure'):
     """End of an Authentik Reconfigure (ops #184): heal TAK's clients that connected while it
     had LDAP down. Every Reconfigure takes the LDAP path down under TAK: the LDAP flow fix
     recreates the outpost, and with an FQDN the domain sync restarts server/worker and then
@@ -87835,13 +87856,30 @@ def _authentik_reconfigure_heal_tak_clients(plog, before=None):
     outpost and the server both still run from then (nothing changed, so nothing was
     restarted), LDAP never went down and there is nothing to heal or check."""
     if before is not None and None not in before and _ak_ldap_path_starts() == before:
-        plog("  LDAP outpost and Authentik server not restarted by this Reconfigure — TAK clients unaffected")
+        plog(f"  LDAP outpost and Authentik server not restarted by this {what.replace('Authentik ', '')} — TAK clients unaffected")
     else:
-        _tak_ldap_recycle_request('Authentik Reconfigure recreated the LDAP outpost')
+        _tak_ldap_recycle_request(f'{what} recreated the LDAP outpost')
     try:
-        _tak_recycle_after_ldap_outage(plog, 'end of Authentik Reconfigure', check_outpost=True)
+        _tak_recycle_after_ldap_outage(plog, f'end of {what}', check_outpost=True)
     except Exception as e:
         plog(f"  TAK LDAP recycle error (non-fatal): {str(e)[:120]}")
+
+
+def _authentik_update_heal_tak_clients(before=None):
+    """End of the Authentik Update button (ops #1611): the same TAK client heal Reconfigure and
+    Update Now ask for. The button's `docker compose down` and `up -d` recreate the LDAP outpost
+    under a running TAK Server, and TAK's HTTPS side then sometimes keeps a dead LDAP connection
+    (no groups: empty mission lists and data feeds in CloudTAK and ATAK, about 1 recreate in 3).
+    Until now only the 10-minute spiral monitor noticed, 0 to 10 minutes late. Runs in a thread
+    after Authentik answered; `before` = `_ak_ldap_path_starts()` taken before the recreate (None
+    for a remote Authentik, where the request is always made). Never raises."""
+    def plog(m):
+        print(f"[authentik update] {m}", flush=True)
+    try:
+        _ak_ldap_path_wait_settled(plog)
+        _authentik_reconfigure_heal_tak_clients(plog, before=before, what='Authentik Update')
+    except Exception as e:
+        plog(f"  TAK client heal error (non-fatal): {str(e)[:160]}")
 
 
 # ops #565: the heal above runs only when something shows LDAP was down under TAK (an outpost
