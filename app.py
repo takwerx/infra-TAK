@@ -75431,8 +75431,9 @@ def _remote_authentik_host_fw_sh(allow_ips, enable=True):
     # rule that named no source, no answer once that rule was gone), and on older Docker, whose
     # nat DOCKER chain returns for every bridge, each container on the box (assumed, not seen
     # on a box). The rule names the interface, not an address range, so a packet that comes in
-    # on the box's network card does not match it (one exception, the same as in the port
-    # guard: a bridge an operator made and named br-something). `br-+` is iptables' own
+    # on the box's network card does not match it (one exception: a bridge an operator made
+    # and named br-something; the port guard looks at that case by itself, ops #1628, this
+    # rule does not). `br-+` is iptables' own
     # wildcard. `to 0.0.0.0/0` keeps the rule to IPv4: over IPv6 the ports stay refused for
     # every interface, as before. Checked with `ufw --dry-run` on Ubuntu 22.04 (ufw 0.36.1):
     # one line, `-A ufw-user-input -i br-+ -p tcp -m multiport --dports ... -j ACCEPT`, and
