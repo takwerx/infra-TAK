@@ -47,11 +47,12 @@ _FUNCS = ('_remote_console_ssh_ip', '_remote_console_allow_ips', '_remote_authen
 _SH = '/bin/sh'
 
 
-def _ns(module_run=None, server_ip=None, settings=None, peers=()):
+def _ns(module_run=None, server_ip=None, settings=None, peers=(), fw_active=None):
     ns = {'ipaddress': ipaddress, 'AK_ACTION_NEEDED': 'Action needed:',
           '_module_run': module_run or (lambda *a, **k: (True, '')),
           '_fedhub_caddy_source_ip': lambda s: server_ip,
           '_remote_module_peer_ips': lambda s, own: list(peers),
+          '_module_fw_ensure_active': fw_active or (lambda cfg, log_fn=None: (True, 'ufw', 'active')),
           'load_settings': lambda: settings or {},
           '_get_module_deployment_config': lambda s, k: {
               'target_mode': (s.get(k) or {}).get('target_mode', 'local'),
@@ -120,7 +121,7 @@ def test_firewall_shell_names_a_source_in_every_allow_rule(ips):
     for p in (389, 636, 9090, 9443):
         assert f'ufw allow {p}/tcp' not in sh, p
         assert f'--add-port={p}/tcp' not in sh, p
-    assert 'ufw allow 22/tcp' in sh, 'SSH stays open before ufw is enabled'
+    assert 'ufw allow 22/tcp' not in sh, 'ops #1621: SSH is the shared helper\'s job, not this shell\'s'
 
 
 def test_firewall_shell_with_no_address_adds_no_allow_rule():
@@ -195,13 +196,14 @@ def _run_with_stand_ins(tmp_path, sh, tools):
 @pytest.mark.skipif(not os.path.exists(_SH), reason='needs /bin/sh')
 def test_firewall_shell_runs_on_a_ufw_box(tmp_path):
     calls = _run_with_stand_ins(tmp_path, _ns()['_remote_authentik_host_fw_sh'](['10.0.0.9']), ['ufw'])
-    assert calls[0] == 'ufw allow 22/tcp'
+    assert not [c for c in calls if 'allow 22' in c or c == 'ufw --force enable'], \
+        'ops #1621: this shell never opens SSH and never turns ufw on'
     assert 'ufw allow from 10.0.0.9 to any port 389 proto tcp' in calls
     assert 'ufw allow from 10.0.0.9 to any port 9090 proto tcp' in calls
-    assert calls[-2:] == ['ufw --force enable', 'ufw reload']
+    assert calls[-1] == 'ufw reload'
     assert not [c for c in calls if c.startswith('firewall-cmd')], 'no firewalld on this box'
     assert not [c for c in calls if c.startswith('ufw allow') and ' from ' not in c
-                and c != 'ufw allow 22/tcp' and c not in _BRIDGE_RULES], \
+                and c not in _BRIDGE_RULES], \
         'every allow rule names a source, or one of the box own Docker bridges'
 
 
@@ -222,16 +224,24 @@ def test_firewall_shell_is_harmless_on_a_box_with_no_firewall(tmp_path):
     assert _run_with_stand_ins(tmp_path, _ns()['_remote_authentik_host_fw_sh'](['10.0.0.9']), []) == []
 
 
+def test_shell_leaves_ufw_on_or_off_as_it_is():
+    """Rules only: no `ufw enable`, no SSH rule (ops #1621; the deploy turns the firewall on
+    with _module_fw_ensure_active before it calls this)."""
+    sh = _ns()['_remote_authentik_host_fw_sh'](['10.0.0.9'])
+    assert 'ufw --force enable' not in sh and 'ufw allow 22/tcp' not in sh
+    assert 'ufw allow from 10.0.0.9 to any port 389 proto tcp' in sh
+    assert 'ufw delete allow 9090/tcp' in sh and 'ufw deny 9090/tcp' in sh
+
+
 @pytest.mark.skipif(not os.path.exists(_SH), reason='needs /bin/sh')
-@pytest.mark.parametrize('enable', [True, False])
 @pytest.mark.parametrize('ips', [['10.0.0.9'], ['10.0.0.9', '198.51.100.7'], []])
-def test_firewall_shell_lets_the_box_own_docker_bridges_in(tmp_path, enable, ips):
+def test_firewall_shell_lets_the_box_own_docker_bridges_in(tmp_path, ips):
     """Box result 8 (two-VM cell, Tue Dec 1, 2026): with the old rule that named no source, a
     container on the second server reached Authentik on that box's own address through ufw.
     Update config removed that rule and added the denies, and the container got no answer.
     The port guard lets the box's own Docker bridges in; ufw must do the same, above the deny,
     also when no console address is known (the guard does it then too)."""
-    calls = _run_with_stand_ins(tmp_path, _ns()['_remote_authentik_host_fw_sh'](ips, enable=enable), ['ufw'])
+    calls = _run_with_stand_ins(tmp_path, _ns()['_remote_authentik_host_fw_sh'](ips), ['ufw'])
     for rule in _BRIDGE_RULES:
         assert calls.count(rule) == 1, (rule, calls)
         for p in (389, 636, 9090):
@@ -262,16 +272,6 @@ def test_bridge_rules_are_in_the_ufw_part_only():
     ufw_part, fwd_part = sh.split('command -v firewall-cmd', 1)
     assert ufw_part.count(' allow in on ') == 2
     assert ' in on ' not in fwd_part and 'docker0' not in fwd_part and 'br-+' not in fwd_part
-
-
-def test_update_config_shell_leaves_ufw_on_or_off_as_it_is():
-    """enable=False (Update config on a box deployed earlier): rules only, no `ufw enable`."""
-    sh = _ns()['_remote_authentik_host_fw_sh'](['10.0.0.9'], enable=False)
-    assert 'ufw --force enable' not in sh and 'ufw allow 22/tcp' not in sh
-    assert 'ufw allow from 10.0.0.9 to any port 389 proto tcp' in sh
-    assert 'ufw delete allow 9090/tcp' in sh and 'ufw deny 9090/tcp' in sh
-    on = _ns()['_remote_authentik_host_fw_sh'](['10.0.0.9'])
-    assert 'ufw --force enable' in on and 'ufw allow 22/tcp' in on, 'the deploy turns ufw on, as before'
 
 
 def _remote_box(sent, ssh_src='10.0.0.9', fw_ok=True, fw_out='Rule added\nINFRATAK_FW ufw on'):
@@ -315,10 +315,12 @@ def test_wrapper_says_when_the_rules_were_not_written():
     assert len(log) == 1 and log[0].startswith('⚠') and 'hardened' not in log[0]
 
 
-def test_wrapper_passes_enable_through():
-    sent = []
-    _ns(_remote_box(sent))['_remote_authentik_host_fw']({'target_mode': 'remote'}, {}, lambda m: None, enable=False)
-    assert 'ufw --force enable' not in sent[-1][0]
+def test_wrapper_never_sends_a_command_that_turns_the_firewall_on():
+    for enable in (True, False):
+        sent = []
+        _ns(_remote_box(sent))['_remote_authentik_host_fw'](
+            {'target_mode': 'remote'}, {}, lambda m: None, enable=enable)
+        assert 'ufw --force enable' not in sent[-1][0] and 'ufw allow 22/tcp' not in sent[-1][0]
 
 
 # ── the log line says what is true on the remote host ───────────────────────
@@ -333,12 +335,9 @@ def test_wrapper_passes_enable_through():
     ([], 'on', []),
 ])
 def test_firewall_shell_says_which_tool_it_found_and_if_it_is_on(tmp_path, tools, state, said):
-    for enable in (True, False):
-        sub = tmp_path / str(enable)
-        sub.mkdir()
-        _calls, out = _run_sh_with_stand_ins(
-            sub, _ns()['_remote_authentik_host_fw_sh'](['10.0.0.9'], enable=enable), tools, state=state)
-        assert [ln for ln in out if ln.startswith('INFRATAK_FW')] == said
+    _calls, out = _run_sh_with_stand_ins(
+        tmp_path, _ns()['_remote_authentik_host_fw_sh'](['10.0.0.9']), tools, state=state)
+    assert [ln for ln in out if ln.startswith('INFRATAK_FW')] == said
 
 
 def _wrapper_log(fw_out, enable=True, ssh_src='10.0.0.9'):
@@ -490,7 +489,7 @@ def test_remote_authentik_deploy_scopes_ldap_and_admin_ports_to_the_console():
     assert '_remote_authentik_host_fw(deploy_cfg, settings, plog)' in src
     wrapper = _func_src('_remote_authentik_host_fw')
     assert "_remote_module_peer_ips(settings, 'authentik_deployment')" in wrapper
-    assert '_remote_authentik_host_fw_sh(ips, enable=enable)' in wrapper
+    assert '_remote_authentik_host_fw_sh(ips)' in wrapper
 
 
 def test_update_config_gives_an_earlier_box_the_same_rules_without_turning_ufw_on():
