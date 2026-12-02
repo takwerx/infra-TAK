@@ -66999,6 +66999,9 @@ def _cloudtak_sync_postgis_password(cloudtak_dir=None, plog=None, remote_cfg=Non
                 "PW=$(grep -E '^POSTGRES_PASSWORD=' .env 2>/dev/null | head -1 | cut -d= -f2-) && "
                 "CID=$(docker ps -q -f name=postgis | head -1) && "
                 "[ -n \"$PW\" ] && [ -n \"$CID\" ] || { echo SKIP; exit 0; }; "
+                # ops #1660: the statement below reaches psql on stdin, where a quote in the
+                # value would end the SQL literal. The local branch refuses such a value too.
+                "case \"$PW\" in *\\'*) echo UNSAFE; exit 0;; esac; "
                 "for i in $(seq 1 24); do docker exec \"$CID\" sh -c 'pg_isready -h \"$(hostname -i)\" -U docker -q' 2>/dev/null && break; sleep 5; done; "
                 # ops #1660: `$PW` in a docker argument is on that host's command line for
                 # every local account (same as ops #632 on this box). printf is the shell's
@@ -67015,6 +67018,9 @@ def _cloudtak_sync_postgis_password(cloudtak_dir=None, plog=None, remote_cfg=Non
             if verdict == 'SYNCED':
                 _log("  ✓ postgis role password converged to .env value (was out of sync)")
                 return True
+            if verdict == 'UNSAFE':
+                _log("  ⚠ postgis password in the remote .env holds a quote character — not synced")
+                return False
             _log(f"  ⚠ postgis password sync inconclusive ({verdict or 'no output'})")
             return False
         cloudtak_dir = cloudtak_dir or os.path.expanduser('~/CloudTAK')
