@@ -67,7 +67,10 @@ ODD_PASSWORDS = [
 
 
 def _fn(name):
-    node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    # A top-level function, or (ops #1664) a top-level `NAME = ...` constant it reads.
+    node = next(n for n in TREE.body
+                if (isinstance(n, ast.FunctionDef) and n.name == name)
+                or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) == name for t in n.targets)))
     return ast.get_source_segment(APP, node)
 
 
@@ -259,9 +262,12 @@ def test_ssh_probe_passes_stdin_on_this_box_and_over_ssh(box):
 
 # ══ 3. the database move's restore ══════════════════════════════════════════════════
 
+RESTORE_HELPERS = ('_COT_FINGERPRINT_SQL', '_cot_fingerprint_sh', '_two_server_restore_sh')
+
+
 @pytest.mark.parametrize('pw', [MARKER] + ODD_PASSWORDS)
 def test_restore_script_reads_the_password_from_stdin(box, pw):
-    script = _load('_two_server_restore_sh')['_two_server_restore_sh'](
+    script = _load(*RESTORE_HELPERS)['_two_server_restore_sh'](
         '/tmp/cot_migrate_infra_tak.dump', 5432, 'martiuser', 'cot')
     ns = _load('_ssh_probe_error_text', '_ssh_probe')
     ok, out = ns['_ssh_probe'](REMOTE, script, timeout=30, stdin_data=pw + '\n')
@@ -273,16 +279,17 @@ def test_restore_script_reads_the_password_from_stdin(box, pw):
     # Only the martiuser check over TCP gets the password. The `postgres` commands do not,
     # and pg_restore finds nothing left on stdin.
     argvs, pws = _records(box, 'psql.argv.*'), _records(box, 'psql.pgpassword.*')
-    assert len(argvs) == 4
+    assert len(argvs) == 5           # ops #1664 added the count of the new database
     for argv, got in zip(argvs, pws):
         assert got == (pw if '-h\n127.0.0.1' in argv else '<unset>'), argv
     assert (box / 'rec' / 'pg_restore.stdin').read_text() == ''
-    assert '--role=martiuser' in (box / 'rec' / 'pg_restore.argv').read_text()
+    # ops #1664: pg_restore runs as postgres and keeps the dump's owners (PostGIS needs it).
+    assert '--role' not in (box / 'rec' / 'pg_restore.argv').read_text()
 
 
 def test_restore_script_says_fail_when_the_password_is_wrong(box, monkeypatch):
     monkeypatch.setenv('PSQL_SAYS', 'psql: error: FATAL:  password authentication failed')
-    script = _load('_two_server_restore_sh')['_two_server_restore_sh']('/tmp/x.dump', 5432, 'martiuser', 'cot')
+    script = _load(*RESTORE_HELPERS)['_two_server_restore_sh']('/tmp/x.dump', 5432, 'martiuser', 'cot')
     ns = _load('_ssh_probe_error_text', '_ssh_probe')
     _, out = ns['_ssh_probe'](REMOTE, script, timeout=30, stdin_data=MARKER + '\n')
     assert out.splitlines()[-1] == 'RESTORE_FAIL'
