@@ -109134,32 +109134,91 @@ def _tak_upgrade_apt_install(cwd, pkg_name, upgrade_log, timeout_sec=600):
     # downgraded and -y was used without --allow-downgrades" (exit 100) and the customer has no
     # way back from a bad release. A cross-major.minor downgrade is refused in takserver_update()
     # before this runs; the caller logs the downgrade warning.
+    #
+    # GH #880: --allow-change-held-packages, or a takserver on apt hold stops every update
+    # with "Held packages were changed and -y was used without --allow-change-held-packages"
+    # (exit 100, nothing unpacked). The OS patch and release-upgrade jobs hold takserver and
+    # keep any hold they find, so a hold that outlived one of them stays for good. GH #761
+    # gave only the 5.7 -> 5.8 migration this flag; this is the same-major update (single
+    # server and two-server core). apt drops the hold as it upgrades, so a hold that was
+    # there before is put back below, as the migration does.
+    pkg = _tak_deb_package_name(pkg_name)
+    held_before = _dpkg_pkg_is_held(pkg)
+    if held_before:
+        upgrade_log.append(f'  {pkg} is on apt hold. Installing past the hold; the hold is put back after.')
     cmd = f'stdbuf -oL -eL apt-get install -y --allow-downgrades ./{qn} 2>&1'
-    proc = subprocess.Popen(
-        cmd, shell=True, cwd=cwd, env=_aenv,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    if proc.stdout is None:
-        return 1
-
-    def _drain():
-        for line in iter(proc.stdout.readline, ''):
-            if line and 'NEEDRESTART' not in line:
-                upgrade_log.append('  ' + line.rstrip('\n'))
-
-    t = threading.Thread(target=_drain, daemon=True)
-    t.start()
+    cmd = cmd.replace(' ./', ' --allow-change-held-packages ./', 1)     # GH #880, see above
     try:
-        proc.wait(timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+        proc = subprocess.Popen(
+            cmd, shell=True, cwd=cwd, env=_aenv,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        if proc.stdout is None:
+            return 1
+
+        def _drain():
+            for line in iter(proc.stdout.readline, ''):
+                if line and 'NEEDRESTART' not in line:
+                    upgrade_log.append('  ' + line.rstrip('\n'))
+
+        t = threading.Thread(target=_drain, daemon=True)
+        t.start()
         try:
-            proc.wait(timeout=15)
-        except Exception:
-            pass
+            proc.wait(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=15)
+            except Exception:
+                pass
+            t.join(timeout=5)
+            raise
         t.join(timeout=5)
-        raise
-    t.join(timeout=5)
-    return proc.returncode if proc.returncode is not None else 1
+        return proc.returncode if proc.returncode is not None else 1
+    finally:
+        if held_before:
+            _dpkg_pkg_hold(pkg, upgrade_log)
+
+
+# A Debian package name (Debian Policy 5.6.7): lowercase letters, digits, + - . ; 2+ chars.
+_DEB_PKG_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9+.-]+$')
+
+
+def _tak_deb_package_name(deb_file_name):
+    """The package a TAK .deb file installs, from its file name (GH #880).
+
+    TAK.gov names them <package>_<version>_<arch>.deb (takserver_5.8-RELEASE105_all.deb,
+    takserver-core_..., takserver-database_...). Returns '' when the name has no such
+    package part, so a caller asks dpkg about nothing rather than about a made-up name."""
+    name = (deb_file_name or '').rsplit('/', 1)[-1].split('_', 1)[0]
+    return name if _DEB_PKG_NAME_RE.fullmatch(name) else ''
+
+
+def _dpkg_pkg_is_held(pkg):
+    """True when dpkg's selection for `pkg` is hold (`apt-mark hold`). False on any doubt."""
+    if not pkg:
+        return False
+    try:
+        r = subprocess.run(['dpkg-query', '-W', '-f=${Status}', pkg],
+                           capture_output=True, text=True, timeout=30)
+        return r.returncode == 0 and (r.stdout or '').startswith('hold ')
+    except Exception:
+        return False
+
+
+def _dpkg_pkg_hold(pkg, upgrade_log):
+    """Put an apt hold back on `pkg` (GH #880). Logs, never raises: the update result stands
+    whether or not the hold could be put back."""
+    try:
+        r = subprocess.run(_sudo_wrap(['dpkg', '--set-selections']), input=f'{pkg} hold\n',
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode == 0 and _dpkg_pkg_is_held(pkg):
+            upgrade_log.append(f'  ✓ {pkg} is on apt hold again, as it was before the update.')
+            return True
+        upgrade_log.append(f'  ⚠ Could not put the apt hold back on {pkg}. The update itself is '
+                           f'not affected, and OS patching still holds {pkg} while it runs.')
+    except Exception as e:
+        upgrade_log.append(f'  ⚠ Could not put the apt hold back on {pkg} ({str(e)[:120]}).')
+    return False
 
 
 # takserver .postinst chmod/chown targets; fallbacks if postinst is unreadable.
