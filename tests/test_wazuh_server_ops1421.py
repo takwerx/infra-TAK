@@ -109,7 +109,12 @@ def test_no_password_in_the_compose_file_or_the_environment_lines():
     text = B._wsrv_compose_text()
     low = text.lower()
     for word in ('password', 'secretpassword', 'wazuh-wui', 'kibanaserver'):
-        assert word not in low.replace('env_file', ''), word
+        assert word not in low, word
+    assert 'env_file' not in low, 'docker inspect shows env_file values; use the mounted file and the wrapper'
+    svcs = _compose()['services']
+    for n in ('wazuh.manager', 'wazuh.dashboard'):
+        assert svcs[n]['entrypoint'][:2] == ['/bin/bash', '-c'] and '/run/infratak/env' in svcs[n]['entrypoint'][2]
+        assert any(v.endswith(':/run/infratak/env:ro') for v in svcs[n]['volumes'])
     for s in _compose()['services'].values():
         env = s.get('environment') or {}
         assert not [k for k in env if 'PASSWORD' in k.upper() or 'PASS' in k.upper() or 'KEY' == k.upper()]
@@ -332,9 +337,10 @@ def test_install_makes_its_own_certificates_and_passwords_and_keeps_no_ca_key(tr
     for key in ('indexer-key.pem', 'admin-key.pem', 'manager-key.pem', 'dashboard-key.pem'):
         assert oct((h / 'certs' / key).stat().st_mode & 0o777) == '0o400'
     modes = _modes(h)
-    for secret in ('secrets/manager.env', 'secrets/dashboard.env', 'secrets/admin.pw',
+    for secret in ('secrets/manager.env', 'secrets/admin.pw',
                    'config/manager/etc/authd.pass', 'config/manager/etc/sslmanager.key'):
         assert modes[secret] == '0o600', secret
+    assert modes['secrets/dashboard.env'] == '0o400'     # read only, by the dashboard's own user
     assert oct((h / 'secrets').stat().st_mode & 0o777) == '0o700'
     envs = (h / 'secrets' / 'manager.env').read_text() + (h / 'secrets' / 'dashboard.env').read_text()
     for d in DEFAULTS:
@@ -411,9 +417,9 @@ def test_install_refuses_a_box_that_is_too_small_or_not_x86_and_changes_nothing(
     r = _install()
     assert r['ok'] is False and 'Use another server' in r['error'] and not tree.home.exists()
     monkeypatch.setattr(B, '_wsrv_meminfo_mb', lambda: 16000)
-    monkeypatch.setattr(B, '_wsrv_free_gb', lambda p: 20)
+    monkeypatch.setattr(B, '_wsrv_free_gb', lambda p: 12)
     r = _install()
-    assert r['ok'] is False and '50 GB' in r['error'] and not tree.home.exists()
+    assert r['ok'] is False and '30 GB' in r['error'] and not tree.home.exists()
     monkeypatch.setattr(B, '_wsrv_free_gb', lambda p: 200)
     monkeypatch.setattr(B.os, 'uname', lambda: types.SimpleNamespace(machine='aarch64'))
     r = _install()

@@ -7546,7 +7546,7 @@ WSRV_GUARD_UNIT = '/etc/systemd/system/' + WSRV_GUARD_UNIT_NAME
 WSRV_ALERTS = WSRV_HOME + '/logs/alerts/alerts.json'
 WSRV_ARCHES = ('x86_64',)            # arm64 images exist but no box has run them: not offered yet
 WSRV_MIN_RAM_MB = 8192               # Wazuh's table for server + indexer + dashboard on one host
-WSRV_MIN_DISK_GB = 50
+WSRV_MIN_DISK_GB = 30               # free; the indexer stops writing at 10 GB free, so at least 20 GB to work in
 WSRV_WINDOW_SECONDS = 15 * 60        # port 1515 stays open this long after enroll_open
 WSRV_LOG_KEEP_DAYS = 14
 WSRV_MAX_ALLOW = 64
@@ -7645,11 +7645,20 @@ def _check_wazuh_server(req):
 # ---- the one compose template. Nothing in it comes from a request. ------------------------
 # Hardening (Security Q1): no privileged, no host network, no host PID, no docker.sock, no host
 # bind except folders this op makes, no-new-privileges, cap_drop ALL with only the caps a box
-# test proved are needed, memory and CPU limits. Ports: only 1514 and 1515 reach the host (IPv4
+# test proved are needed, memory and CPU limits. Passwords are NOT in the compose file, in
+# `environment:` or in `env_file:` (docker inspect shows all three): each container starts through
+# a small wrapper that reads a mode-600 file mounted at /run/infratak/env and then runs the
+# image's own entrypoint (Security Q2.2). Ports: only 1514 and 1515 reach the host (IPv4
 # only, so Docker makes no IPv6 listener); the dashboard listens on 127.0.0.1; 9200, 55000 and
 # 514 are never published.
 def _wsrv_compose_text():
     H = WSRV_HOME
+    # A label holding a hash of the config files a container reads makes `compose up` recreate that
+    # container (and only that one) when a release changes its template. The enrollment password
+    # is left out on purpose: it changes through an explicit recreate.
+    hx = hashlib.sha256(_wsrv_opensearch_yml().encode()).hexdigest()[:16]
+    hm = hashlib.sha256(_wsrv_ossec_conf().encode()).hexdigest()[:16]
+    hd = hashlib.sha256(_wsrv_dashboard_yml().encode()).hexdigest()[:16]
     return f"""# Written by infra-TAK from one fixed template. Edits are overwritten at every Install and Start.
 name: {WSRV_PROJECT}
 services:
@@ -7658,6 +7667,7 @@ services:
     container_name: {WSRV_CONTAINERS['indexer']}
     hostname: wazuh.indexer
     restart: unless-stopped
+    labels: {{com.infratak.config: "{hx}"}}
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID", "SYS_CHROOT"]
@@ -7683,13 +7693,14 @@ services:
     container_name: {WSRV_CONTAINERS['manager']}
     hostname: wazuh.manager
     restart: unless-stopped
+    labels: {{com.infratak.config: "{hm}"}}
     depends_on: [wazuh.indexer]
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
-    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETGID", "SETUID"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETGID", "SETUID", "SYS_CHROOT"]
     mem_limit: 2g
     cpus: 2
-    env_file: [{H}/secrets/manager.env]
+    entrypoint: ["/bin/bash", "-c", "set -a; . /run/infratak/env; set +a; exec /init"]
     environment:
       INDEXER_URL: "https://wazuh.indexer:9200"
       FILEBEAT_SSL_VERIFICATION_MODE: full
@@ -7703,6 +7714,7 @@ services:
       - "0.0.0.0:1514:1514/tcp"
       - "0.0.0.0:1515:1515/tcp"
     volumes:
+      - {H}/secrets/manager.env:/run/infratak/env:ro
       - {H}/logs:/var/ossec/logs
       - {H}/certs/root-ca.pem:/etc/ssl/root-ca.pem:ro
       - {H}/certs/manager.pem:/etc/ssl/filebeat.pem:ro
@@ -7724,18 +7736,20 @@ services:
     container_name: {WSRV_CONTAINERS['dashboard']}
     hostname: wazuh.dashboard
     restart: unless-stopped
+    labels: {{com.infratak.config: "{hd}"}}
     depends_on: [wazuh.indexer, wazuh.manager]
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
     mem_limit: 1g
     cpus: 1
-    env_file: [{H}/secrets/dashboard.env]
+    entrypoint: ["/bin/bash", "-c", "set -a; . /run/infratak/env; set +a; exec /entrypoint.sh"]
     environment:
       WAZUH_API_URL: "https://wazuh.manager"
     ports:
       - "127.0.0.1:5601:5601/tcp"
     volumes:
+      - {H}/secrets/dashboard.env:/run/infratak/env:ro
       - {H}/certs/dashboard.pem:/usr/share/wazuh-dashboard/certs/wazuh-dashboard.pem:ro
       - {H}/certs/dashboard-key.pem:/usr/share/wazuh-dashboard/certs/wazuh-dashboard-key.pem:ro
       - {H}/certs/root-ca.pem:/usr/share/wazuh-dashboard/certs/root-ca.pem:ro
@@ -8308,9 +8322,10 @@ def _wsrv_first_time(server):
         _wsrv_write('config/manager/etc/authd.pass', pw_enroll + '\n', 0o600)
         _wsrv_write('secrets/manager.env',
                     f'INDEXER_USERNAME=admin\nINDEXER_PASSWORD={pw_admin}\nAPI_USERNAME=wazuh-wui\nAPI_PASSWORD={pw_api}\n', 0o600)
+        # the dashboard runs as uid 1000, so it must be able to read its own file; no one else can
         _wsrv_write('secrets/dashboard.env',
                     f'INDEXER_USERNAME=admin\nINDEXER_PASSWORD={pw_admin}\nDASHBOARD_USERNAME=kibanaserver\n'
-                    f'DASHBOARD_PASSWORD={pw_kibana}\nAPI_USERNAME=wazuh-wui\nAPI_PASSWORD={pw_api}\n', 0o600)
+                    f'DASHBOARD_PASSWORD={pw_kibana}\nAPI_USERNAME=wazuh-wui\nAPI_PASSWORD={pw_api}\n', 0o400, 1000, 1000)
         _wsrv_write('secrets/admin.pw', pw_admin + '\n', 0o600)
         _wsrv_write('secrets/server', server + '\n', 0o600)
         _wsrv_write('secrets/.complete', 'ok\n', 0o600)
@@ -8356,9 +8371,30 @@ def _wsrv_down(req):
                                          {'error': ((r.stderr or '') + (r.stdout or '')).strip()[-400:]})}
 
 
+def _wsrv_manager_ready(seconds=150):
+    """True when the manager's enrollment service (authd) and event service (remoted) run."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        r, _ = _wsrv_docker(['exec', WSRV_CONTAINERS['manager'], '/var/ossec/bin/wazuh-control', 'status'], 30)
+        out = (r.stdout or '') if r is not None else ''
+        if 'wazuh-authd is running' in out and 'wazuh-remoted is running' in out:
+            return True
+        time.sleep(3)
+    return False
+
+
 def _wsrv_restart_manager():
-    r, err = _wsrv_docker(['restart', '--time', '30', WSRV_CONTAINERS['manager']], 180)
-    return r is not None and r.returncode == 0, err or ((r.stderr or '').strip()[-200:] if r else '')
+    """RECREATE the manager container. A plain `docker restart` is not enough: the image's init
+    script deletes its own data_tmp folder on the first start and then fails at the next start,
+    so the files we mount (the enrollment password) are not copied again (found on a real box,
+    Dec 1, 2026). A new container runs the whole init again; the data is in volumes."""
+    r, err = _wsrv_compose(['up', '-d', '--no-build', '--pull', 'never', '--force-recreate', '--no-deps',
+                            'wazuh.manager'], 300)
+    if r is None or r.returncode != 0:
+        return False, err or ((r.stderr or '').strip()[-200:] if r else '')
+    if not _wsrv_manager_ready():
+        return False, 'the manager did not come back in 150 seconds'
+    return True, ''
 
 
 def _wsrv_status():
