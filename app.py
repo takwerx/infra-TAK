@@ -108669,8 +108669,8 @@ def _tak_upgrade_apt_install(cwd, pkg_name, upgrade_log, timeout_sec=600):
     held_before = _dpkg_pkg_is_held(pkg)
     if held_before:
         upgrade_log.append(f'  {pkg} is on apt hold. Installing past the hold; the hold is put back after.')
-    cmd = (f'stdbuf -oL -eL apt-get install -y --allow-downgrades '
-           f'--allow-change-held-packages ./{qn} 2>&1')
+    cmd = f'stdbuf -oL -eL apt-get install -y --allow-downgrades ./{qn} 2>&1'
+    cmd = cmd.replace(' ./', ' --allow-change-held-packages ./', 1)     # GH #880, see above
     try:
         proc = subprocess.Popen(
             cmd, shell=True, cwd=cwd, env=_aenv,
