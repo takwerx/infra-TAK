@@ -32334,6 +32334,9 @@ def _guarddog_timer_list():
             'takprocessguard.timer', 'takcertguard.timer', 'takintcaguard.timer',
             'takauthentikguard.timer', 'takauthentiktasklogpurge.timer',
             'takdbrepack.timer', 'takretentionguard.timer',
+            # ops #1659: now enabled for good on two-server boxes, so Disable must stop it and
+            # Uninstall must remove it (it restarts TAK Server when it repairs a password).
+            'takremotedbauthguard.timer',
             'takmediamtxguard.timer', 'taknoderedguard.timer', 'takfeedsourceguard.timer', 'takcloudtakguard.timer',
             'taktakportalguard.timer', 'takfedhubguard.timer']
 
@@ -32623,7 +32626,7 @@ def guarddog_uninstall():
     subprocess.run(_sudo_wrap(['systemctl', 'disable', 'tak-health.service']), capture_output=True, timeout=5)
     services_extra = ['tak8089guard.service', 'takoomguard.service', 'takdiskguard.service', 'takdiskioguard.service', 'takdbguard.service',
                       'takcotdbguard.service', 'taknetguard.service', 'takprocessguard.service', 'takcertguard.service',
-                      'takintcaguard.service',
+                      'takintcaguard.service', 'takremotedbauthguard.service',
                       'takauthentikguard.service', 'takmediamtxguard.service', 'taknoderedguard.service', 'takfeedsourceguard.service', 'takcloudtakguard.service', 'taktakportalguard.service', 'tak-health.service']
     for name in timers + services_extra:
         # v10.0.5 non-root: /etc/systemd/system is root-owned — remove via broker.
@@ -36686,6 +36689,10 @@ def run_guarddog_deploy(alert_email):
                   'takjvmguard.timer']
         if is_two_server and s1_host:
             timers.append('takremotedbguard.timer')
+            # ops #1659: the unit files for this one were written above but the timer was never
+            # listed here, so a fresh deploy left it disabled and a reboot switched it off (the
+            # check that repairs a drifted database password ran only until the next reboot).
+            timers.append('takremotedbauthguard.timer')
             timers.append('takcotdbguard.timer')
         else:
             timers.extend(['takdbguard.timer', 'takcotdbguard.timer'])
@@ -125682,6 +125689,45 @@ def _gd_stamp_console_version():
         print(f"Guard Dog: console version stamp not written (non-fatal): {_e}", flush=True)
 
 
+_GD_REMOTEDB_AUTH_TIMER = 'takremotedbauthguard.timer'
+
+
+def _gd_arm_remotedb_auth_timer(is_two_server, s1_host):
+    """Make sure the database-password check runs on a two-server box (ops #1659).
+
+    takremotedbauthguard.timer tests the martiuser password every 2 minutes and repairs it when it
+    no longer matches Server One. Its unit files were always written, but the timer was never in
+    the deploy's enable list, so it ran only until the next reboot (and after a console start that
+    updated a script). Every console start enables and starts it when ALL of these hold: the box is
+    two-server (an external managed database has no Server One to ask), its unit file and script
+    are on the box, and Guard Dog is not switched off on the Guard Dog page. Idempotent: a timer
+    that is enabled and active is left alone. Returns a short reason string; never raises."""
+    unit = _GD_REMOTEDB_AUTH_TIMER
+    try:
+        if not (is_two_server and s1_host):
+            return 'skipped: not a two-server box'
+        if not (os.path.exists('/etc/systemd/system/' + unit)
+                and os.path.exists('/opt/tak-guarddog/tak-remotedb-auth-watch.sh')):
+            return 'skipped: not installed'
+        if not _guarddog_is_enabled():
+            return 'skipped: Guard Dog is switched off'
+        en = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', unit]),
+                            capture_output=True, text=True, timeout=5)
+        ac = subprocess.run(_sudo_wrap(['systemctl', 'is-active', unit]),
+                            capture_output=True, text=True, timeout=5)
+        was_enabled = (en.stdout or '').strip()
+        was_active = (ac.stdout or '').strip()
+        if was_enabled in ('enabled', 'enabled-runtime') and was_active == 'active':
+            return 'already running'
+        r = subprocess.run(_sudo_wrap(['systemctl', 'enable', '--now', unit]),
+                           capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            return f"failed: {((r.stderr or r.stdout or 'unknown').strip())[:160]}"
+        return f"enabled and started (was {was_enabled or 'disabled'}, {was_active or 'inactive'})"
+    except Exception as e:
+        return f'failed: {e}'
+
+
 def _auto_update_guarddog():
     """If Guard Dog is installed, re-copy scripts and reload timers so updates take effect on console restart."""
     if not os.path.exists('/opt/tak-guarddog'):
@@ -125896,6 +125942,10 @@ def _auto_update_guarddog():
             print(f"Guard Dog: {updated} script(s) updated on console startup.")
         else:
             print("Guard Dog: scripts up to date.")
+        # ops #1659: `restart` above starts the database-password timer but never enables it.
+        _gd_ra = _gd_arm_remotedb_auth_timer(is_two_server, s1_host)
+        if not _gd_ra.startswith(('skipped', 'already')):
+            print(f"Guard Dog: {_GD_REMOTEDB_AUTH_TIMER} {_gd_ra}", flush=True)
         # Keep server_identifier in sync (nickname / IP / FQDN)
         ident = _guarddog_server_identifier(settings)
         _write_priv('/opt/tak-guarddog/server_identifier', ident)
