@@ -227,7 +227,9 @@ def _folder(tmp_path):
              'CoreConfig.xml.infratak-prev': 0o640,
              'CoreConfig.xml.backup': 0o640,
              'CoreConfig.xml.tight': 0o600,
-             'CoreConfig.example.xml': 0o674,          # TAK's own example, no passwords of ours
+             'CoreConfig.example.xml': 0o674,          # TAK's own example: not a copy, so not done
+                                                       # here; _coreconfig_keep_private and the
+                                                       # console start do it (ops #1530)
              'snapshots/pre-upgrade-1/CoreConfig.xml': 0o644,
              'snapshots/stack-2/CoreConfig.xml': 0o640}
     for name, mode in files.items():
@@ -250,7 +252,7 @@ def test_repair_sets_wide_copies_to_640_and_leaves_the_rest(live, tmp_path):
     assert after['snapshots/pre-upgrade-1/CoreConfig.xml'] == 0o640
     assert after['CoreConfig.xml'] == 0o640                                  # live file untouched
     assert after['CoreConfig.xml.tight'] == 0o600                            # tighter stays tighter
-    assert after['CoreConfig.example.xml'] == 0o674                          # not a copy of ours
+    assert after['CoreConfig.example.xml'] == 0o674                          # not a copy: see ops #1530
     assert (f / 'CoreConfig.xml.bak-le').read_text() == '<x password="p"/>'  # content unchanged
     assert logs and '4 copy' in logs[0] and 'readable by every local user' in logs[0]
 

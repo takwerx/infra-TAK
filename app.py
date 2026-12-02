@@ -826,6 +826,10 @@ def _detached_power_action(verb, delay=2):
 
 
 CORECONFIG_PATH = '/opt/tak/CoreConfig.xml'
+# ops #1530: TAK's installer (db-utils/setupDefaultPassword.sh, run by the package at every
+# install and upgrade) writes the database password into this file too, and the package
+# ships it at mode 674. It is kept as private as the live file.
+CORECONFIG_EXAMPLE_PATH = '/opt/tak/CoreConfig.example.xml'
 CORECONFIG_BACKUP = CORECONFIG_PATH + '.infratak-prev'
 
 
@@ -966,6 +970,103 @@ def _tighten_coreconfig_copies(log=None, folder='/opt/tak', listdir=None, lstat=
     if changed:
         log(f"set {changed} copy(ies) of CoreConfig.xml to 640 (they were readable by every local user)")
     return changed
+
+
+def _coreconfig_keep_private(log=None, paths=None):
+    """ops #1530: CoreConfig.xml, TAK's CoreConfig.example.xml and every copy are 640, now.
+
+    The console start already does this (_harden_sensitive_permissions, _tighten_coreconfig_copies),
+    but a TAK Server package ships both files at 674 on some versions (the example on every
+    version seen, 5.8 included), and the installer writes the database password into both. So a
+    fresh deploy, and every TAK Server update, left that password readable by every local
+    account until the next console restart. This runs at the end of a deploy and of an update.
+
+    Only the mode changes, and only to take access away: a file at 640 or tighter is not
+    touched. A link or anything that is not a plain file is skipped (chmod follows a link, and
+    tak owns the folder; same accepted race as _tighten_coreconfig_copies). Never raises.
+    Returns the paths it changed."""
+    log = log or (lambda m: print(m, flush=True))
+    changed = []
+    for p in (paths or (CORECONFIG_PATH, CORECONFIG_EXAMPLE_PATH)):
+        try:
+            st = os.lstat(p)
+            if not _stat.S_ISREG(st.st_mode) or _stat.S_IMODE(st.st_mode) & ~CORECONFIG_COPY_MODE == 0:
+                continue
+            r = subprocess.run(_sudo_wrap(['chmod', '640', p]), capture_output=True, text=True, timeout=15)
+        except OSError:
+            continue                  # not on this box
+        except Exception:
+            r = None
+        if r is not None and r.returncode == 0:
+            changed.append(p)
+            log(f"set {p} to 640 (it holds the database password and was readable by every local user)")
+        else:
+            log(f"⚠ could not set {p} to 640 (it holds the database password and other users can read it)")
+    try:
+        _tighten_coreconfig_copies(log)
+    except Exception as e:
+        log(f"⚠ CoreConfig copies mode fix error: {str(e)[:160]}")
+    return changed
+
+
+def _coreconfig_remote_private_cmd():
+    """Shell text for the database server of a two-server install (ops #1530): take access for
+    "other" off the two files that hold the database password there. takserver-database ships
+    CoreConfig.example.xml at 674 and writes the generated password into it.
+
+    Only removes access (never a numeric mode: the owner differs between versions). Plain files
+    only, never through a link; a missing file is not an error. Prints `NOSUDO` when the SSH
+    user is not root and sudo asks for a password, `FAILED <file>` for a chmod that failed, and
+    `DONE` at the end. Every reader we ship uses `sudo cat` on these files."""
+    return ('S=""; [ "$(id -u)" = 0 ] || S="sudo -n"; '
+            'if ! $S true 2>/dev/null; then echo NOSUDO; exit 0; fi; '
+            'for f in /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml; do '
+            'if [ -f "$f" ] && [ ! -L "$f" ]; then $S chmod o-rwx "$f" 2>/dev/null || echo "FAILED $f"; fi; '
+            'done; echo DONE')
+
+
+def _coreconfig_remote_keep_private(log=None, settings=None):
+    """ops #1530: two-server install only: run _coreconfig_remote_private_cmd() on the database
+    server over the saved SSH login. None when there is no database server of ours (one server,
+    RDS, Azure), else True/False. Never raises; an unreachable server is a logged warning."""
+    log = log or (lambda m: print(m, flush=True))
+    try:
+        tak_cfg = _get_tak_deployment_config(settings if settings is not None else load_settings())
+        s1_cfg = tak_cfg.get('server_one', {}) or {}
+        host = (s1_cfg.get('host') or '').strip()
+        if tak_cfg.get('mode') != 'two_server' or not host:
+            return None
+        if s1_cfg.get('use_localhost') or host in ('127.0.0.1', 'localhost', '::1'):
+            return None               # the same machine: the local step covers it
+        ok, out = _ssh_probe(s1_cfg, _coreconfig_remote_private_cmd(), timeout=20)
+        out = (out or '').strip()
+        if ok and 'DONE' in out and 'FAILED' not in out:
+            return True
+        why = ('sudo asks for a password there' if 'NOSUDO' in out
+               else 'chmod failed there' if 'FAILED' in out else out[:160] or 'no answer')
+        log(f"⚠ could not make the CoreConfig files on the database server private ({why}). "
+            "They hold the database password: on that server run "
+            "`sudo chmod o-rwx /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml`")
+        return False
+    except Exception as e:
+        log(f"⚠ CoreConfig files on the database server: mode fix error: {str(e)[:160]}")
+        return False
+
+
+def _coreconfig_private_after_tak_change(log):
+    """ops #1530: the end of every TAK Server deploy and update: the CoreConfig files are
+    private on this server and, for a two-server install, on the database server. Says
+    something only when it changed a file or could not. Never raises."""
+    def _say(m):
+        try:
+            log(f"  {m}")
+        except Exception:
+            pass
+    try:
+        _coreconfig_keep_private(_say)
+        _coreconfig_remote_keep_private(_say)
+    except Exception as e:
+        _say(f"⚠ CoreConfig file modes: {str(e)[:160]}")
 
 
 # Paths the console must never ASK the broker to write. /etc/logrotate.d/ is off
@@ -16941,6 +17042,9 @@ def _harden_sensitive_permissions(plog=None):
         for rel in MODULE_SECRET_FILES:          # ops #1530: secrets outside the .env
             targets.append((f'{home}/{rel}', '600'))
     targets.append(('/opt/tak/CoreConfig.xml', '640'))
+    # ops #1530: TAK's installer writes the same database password into its example file,
+    # and the package ships that file at 674. Same guard as the live file below.
+    targets.append(('/opt/tak/CoreConfig.example.xml', '640'))
 
     fixed, blocked = [], []
     for path, want in targets:
@@ -107247,6 +107351,11 @@ def _tak_update_job(kind, target, log, status):
             exc = e
             raise
         finally:
+            # ops #1530: a TAK Server package puts CoreConfig.example.xml back at its packaged
+            # mode (674) with the database password in it. After every update, also a failed
+            # one (the package may be on the box already). Before the record is saved, so its
+            # lines are in the saved log.
+            _coreconfig_private_after_tak_change(log.append)
             with ck_lock:
                 stop.set()
             try:
@@ -117104,6 +117213,8 @@ def _deploy_takserver_container(config):
                 if _guarddog_is_enabled():
                     log_step("✓ Guard Dog enabled. Configure notifications on the Guard Dog page.")
 
+        _coreconfig_private_after_tak_change(log_step)     # ops #1530
+
         ip = settings.get('server_ip', 'YOUR-IP')
         log_step(""); log_step("=" * 50)
         log_step("✓ TAK Server (container) deployment complete")
@@ -117601,8 +117712,9 @@ def run_takserver_deploy(config):
             if _edb_host_early and not os.path.exists('/opt/tak/CoreConfig.xml') \
                     and os.path.exists('/opt/tak/CoreConfig.example.xml'):
                 try:
-                    _seed = subprocess.run(['cat', '/opt/tak/CoreConfig.example.xml'],
-                                           capture_output=True, text=True, timeout=5).stdout or ''
+                    # ops #1530: through the privileged read. The example is 640 tak:tak
+                    # once it is tightened, and a non-root console is not in that group.
+                    _seed = _read_priv(CORECONFIG_EXAMPLE_PATH) or ''
                     if _seed.strip():
                         _write_priv('/opt/tak/CoreConfig.xml', _seed)
                         # The broker creates a new file as root — TAK (user `tak`) could then
@@ -118244,6 +118356,10 @@ def run_takserver_deploy(config):
                 log_step(f"  {'✓' if _tp_ok else '⚠'} TAK Portal cert sync: {_tp_msg}")
         except Exception as _tpe:
             log_step(f"  ⚠ TAK Portal cert sync skipped (non-fatal): {str(_tpe)[:120]}")
+
+        # ops #1530: the package made CoreConfig.example.xml (and on some versions
+        # CoreConfig.xml) readable by every local account, with the database password in it.
+        _coreconfig_private_after_tak_change(log_step)
 
         log_step(""); log_step("=" * 50); log_step("✓ DEPLOYMENT COMPLETE!"); log_step("=" * 50); log_step("")
         log_step(f"  WebGUI (cert):     https://{ip}:8443")
@@ -130786,6 +130902,16 @@ def _startup_tighten_remote_module_secret_files():
             print(f"Startup migration: remote {_label} secret file modes error (non-fatal): {_e}")
 
 threading.Thread(target=_startup_tighten_remote_module_secret_files, daemon=True).start()
+
+
+def _startup_coreconfig_remote_private():
+    """ops #1530: on every console boot, a two-server install's database server gets its
+    CoreConfig files (they hold the database password) closed to "other", as
+    _harden_sensitive_permissions does for this server. Daemon thread: an unreachable
+    database server never blocks boot."""
+    _coreconfig_remote_keep_private(lambda m: print(f"Startup migration: {m}", flush=True))
+
+threading.Thread(target=_startup_coreconfig_remote_private, daemon=True).start()
 
 
 def _startup_ensure_metrics_collector():
