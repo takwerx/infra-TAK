@@ -117,6 +117,16 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - Our code: `CLOUDTAK_MAX_VERSION` (`app.py`) keeps Deploy and the Update button on 14.5.2. A box that already runs 14.6.0 is not moved back (it holds migration 0234): the console shows no update, and Update and Deploy end with "newer than the version we test". Raise the ceiling only after upstream fixes the Stop bug and the Go Live port is decided.
 - Not verified: a phone on the Android or iOS CloudTAK app (only Chrome was used).
 
+## TAK Server 5.8 two-server database move: what TAK's scripts do to PostgreSQL's config (ops #1645, infra-TAK #886)
+
+**Source (official):** the 5.8 `takserver-database` package itself: `/opt/tak/db-utils/upgrade-db.sh` and `/opt/tak/db-utils/takserver-setup-db.sh` (TAK Server 5.8 Configuration Guide, database upgrade). https://www.postgresql.org/docs/current/app-pgupgrade.html
+
+- On Debian `upgrade-db.sh` runs `pg_upgradecluster -m upgrade 15 main`. That alone KEEPS non-default settings, including infra-TAK's `# infra-TAK-dbtls` lines. Then `takserver-setup-db.sh` moves the new cluster's `postgresql.conf` and `pg_hba.conf` aside (`*.backup-<time>`), copies TAK's own two files over them, and sets both to `postgres:postgres` mode 0600. That is what removes the TLS lines and puts TAK's `host all martiuser 0.0.0.0/0 md5` rule back. ✅ verified 2026-12-01 on an Azure Ubuntu 22.04 box (PostgreSQL 15.x to 18.7, TAK 5.8-RELEASE105 package files).
+- The old cluster's files (`/etc/postgresql/15/main/postgresql.conf`, data directory 0700) stay readable by `postgres` and root only. A console that reaches Server One as a sudo user (not root) must read them with `sudo`; a plain `grep -l ... 2>/dev/null` prints nothing and looks like "no TLS to carry". ✅ verified 2026-12-01 (same box, user with `NOPASSWD: ALL`).
+- `psql "sslmode=require"` against the new cluster before the TLS lines return answers `server does not support SSL, but SSL was required`, which is what TAK logs. ✅ verified 2026-12-01.
+- ✅ verified 2026-12-02 on a fresh-install two-VM pair (AWS Ubuntu 22.04, TAK 5.7-RELEASE43 core and database; Server One's SSH user a non-root user with `NOPASSWD: ALL`): the console's Update TAK Server with the 5.8-RELEASE105 core and database packages took the guided two-server migration; the new PostgreSQL 18 cluster ended with `ssl = on` and TAK Server held 4 TLS connections to it.
+- Not tested: the RHEL layout (`/var/lib/pgsql/N/data`), which uses `pg_upgrade` directly and the same file modes.
+
 ## MediaMTX 1.22.0: what a customer's config and our readers meet (ops #1643)
 
 **Source (official):** the v1.22.0 release notes (https://github.com/bluenviron/mediamtx/releases/tag/v1.22.0) and the source at the v1.21.4 and v1.22.0 tags (`internal/conf/conf.go`, `internal/conf/path.go`, `internal/core/path.go`, `api/openapi.yaml`).
