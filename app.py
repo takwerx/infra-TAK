@@ -110634,18 +110634,21 @@ def _tak58_s1_carry_db_tls(s1, say):
     # "md5hostssl", which made PostgreSQL refuse to start (agent error, same day).
     script = r'''
 set -u
-OLDCONF=$(grep -l '# infra-TAK-dbtls' /etc/postgresql/*/main/postgresql.conf \
-                                      /var/lib/pgsql/*/data/postgresql.conf 2>/dev/null | head -1)
+# Read the old cluster as root: takserver-setup-db.sh leaves postgresql.conf 0600 postgres, and a
+# RHEL data directory is 0700, so a non-root SSH user can read neither, and the glob below has to
+# expand as root as well (gh #886).
+OLDCONF=$(sudo sh -c "grep -l '# infra-TAK-dbtls' /etc/postgresql/*/main/postgresql.conf \
+                                      /var/lib/pgsql/*/data/postgresql.conf 2>/dev/null" | head -1)
 if [ -z "$OLDCONF" ]; then echo "TLSCARRY: no infra-TAK-dbtls block anywhere — nothing to carry"; exit 0; fi
-OLDCRT=$(grep -E "^ssl_cert_file.*# infra-TAK-dbtls" "$OLDCONF" | sed -E "s/.*=\s*'([^']+)'.*/\1/")
-OLDKEY=$(grep -E "^ssl_key_file.*# infra-TAK-dbtls"  "$OLDCONF" | sed -E "s/.*=\s*'([^']+)'.*/\1/")
+OLDCRT=$(sudo grep -E "^ssl_cert_file.*# infra-TAK-dbtls" "$OLDCONF" | sed -E "s/.*=\s*'([^']+)'.*/\1/")
+OLDKEY=$(sudo grep -E "^ssl_key_file.*# infra-TAK-dbtls"  "$OLDCONF" | sed -E "s/.*=\s*'([^']+)'.*/\1/")
 OLDHBA=$(dirname "$OLDCONF")/pg_hba.conf
 NEWCONF=$(sudo -u postgres psql -tAX -c 'SHOW config_file' 2>/dev/null | tail -1)
 NEWHBA=$(sudo -u postgres psql -tAX -c 'SHOW hba_file' 2>/dev/null | tail -1)
 NEWDATA=$(sudo -u postgres psql -tAX -c 'SHOW data_directory' 2>/dev/null | tail -1)
 [ -n "$NEWCONF" ] && [ -n "$NEWDATA" ] || { echo "TLSCARRY-FAIL: could not ask the new cluster where its config lives"; exit 1; }
 [ "$NEWCONF" = "$OLDCONF" ] && { echo "TLSCARRY: new cluster already carries the block"; exit 0; }
-[ -f "$OLDCRT" ] && [ -f "$OLDKEY" ] || { echo "TLSCARRY-FAIL: cert/key missing at $OLDCRT / $OLDKEY"; exit 1; }
+sudo test -f "$OLDCRT" && sudo test -f "$OLDKEY" || { echo "TLSCARRY-FAIL: cert/key missing at $OLDCRT / $OLDKEY"; exit 1; }
 sudo install -o postgres -g postgres -m 644 "$OLDCRT" "$NEWDATA/$(basename "$OLDCRT")"
 sudo install -o postgres -g postgres -m 600 "$OLDKEY" "$NEWDATA/$(basename "$OLDKEY")"
 sudo test -s "$NEWDATA/$(basename "$OLDCRT")" && sudo test -s "$NEWDATA/$(basename "$OLDKEY")" \
@@ -110690,6 +110693,17 @@ echo "TLSCARRY-SSL=$SSLNOW"
         say('  ✓ Database TLS restored on the new cluster.')
         return True
     if 'nothing to carry' in (out or ''):
+        # CoreConfig is the authority on whether TAK needs TLS. If it does, finding nothing to
+        # carry means the new cluster will refuse TAK, so say so instead of reporting success.
+        try:
+            cc_now = _read_priv('/opt/tak/CoreConfig.xml') or ''
+        except Exception:
+            cc_now = ''
+        if 'sslEnabled="true"' in cc_now:
+            say('  ✗ TAK Server connects to the database with TLS (CoreConfig sslEnabled="true"), '
+                'but no infra-TAK TLS configuration was found on Server One to carry to the new '
+                'cluster, so it will NOT be able to connect.')
+            return False
         say('  This deployment does not use infra-TAK database TLS — nothing to carry.')
         return True
     say('  ✗ Could not restore the database TLS on the new cluster. TAK Server requires it '
