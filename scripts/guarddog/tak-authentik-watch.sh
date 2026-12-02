@@ -70,6 +70,25 @@ _cooldown_ok() {
   [ $(( now - last )) -ge "$secs" ]
 }
 
+# ops #1273: the operator set Authentik to "hands off" in the console. This script still looks
+# and still mails (once an hour), but it never restarts, recreates or repairs Authentik.
+HANDSOFF_MAILED="$STATE_DIR/authentik_handsoff_alerted"
+_ak_hands_off() { type gd_hands_off >/dev/null 2>&1 && gd_hands_off authentik; }
+_ak_hands_off_alert() {
+  _log "hands-off | $1 — hands off is ON, changed nothing"
+  if _cooldown_ok "$HANDSOFF_MAILED" 3600; then
+    _alert "Guard Dog: Authentik needs attention on $SERVER_IDENTIFIER (hands off, not restarted)" \
+"$1
+
+Server: $SERVER_IDENTIFIER
+Time (UTC): $(_ts)
+Action: none. Authentik is set to hands off in the infra-TAK console, so Guard Dog did not restart it.
+To let Guard Dog restart it again, turn hands off OFF for Authentik on the Authentik page.
+"
+    date +%s > "$HANDSOFF_MAILED"
+  fi
+}
+
 # ── Restart backoff (GH #111) ────────────────────────────────────────────────
 # A fixed 15-min cooldown turned a CPU-starved host into a restart every ~20 min, all
 # night: each cold start burns ~1.5 cores for 2 min and drops the LDAP outpost's cache,
@@ -480,6 +499,11 @@ else
   RECENT=$(_recent_restarts)
   HTTP_COOLDOWN=$(_backoff_secs "$RECENT")
 
+  if [ "$FAILS" -ge "$MAX_FAILS" ] && _ak_hands_off; then
+    _ak_hands_off_alert "Authentik server failed its HTTP health check ($PROBE_DESC) for $FAILS consecutive checks."
+    exit 0
+  fi
+
   if [ "$FAILS" -ge "$MAX_FAILS" ] && _cooldown_ok "$COOLDOWN_HTTP" "$HTTP_COOLDOWN"; then
     NOW=$(date +%s)
     HOLD_START=$(cat "$HOLD_SINCE" 2>/dev/null)
@@ -550,7 +574,9 @@ if [ "$HTTP_OK" -eq 1 ]; then
     LDAP_FAILS=$(( $(cat "$FAIL_LDAP" 2>/dev/null || echo 0) + 1 ))
     echo "$LDAP_FAILS" > "$FAIL_LDAP"
 
-    if [ "$LDAP_FAILS" -ge "$MAX_FAILS" ] && _cooldown_ok "$COOLDOWN_LDAP"; then
+    if [ "$LDAP_FAILS" -ge "$MAX_FAILS" ] && _ak_hands_off; then
+      _ak_hands_off_alert "The Authentik LDAP outpost (port 389) failed its health check for $LDAP_FAILS consecutive checks. Authentik server HTTP is healthy."
+    elif [ "$LDAP_FAILS" -ge "$MAX_FAILS" ] && _cooldown_ok "$COOLDOWN_LDAP"; then
       _log "restart | LDAP outpost down for $LDAP_FAILS checks — recreating LDAP container"
       SUBJ="Guard Dog: Authentik LDAP restarted on $SERVER_IDENTIFIER"
       BODY="Authentik LDAP outpost (port 389) failed health check for $LDAP_FAILS consecutive checks.
@@ -600,7 +626,7 @@ fi
 # check's cooldown and 6h backoff, so the two triggers can never stack restarts. There
 # is no CPU-starvation hold here (GH #111): the herd IS Authentik's own load, and a
 # server+worker restart does not touch the outpost's bind cache.
-if [ "$HTTP_OK" -eq 1 ] && [ "${LDAP_OK:-0}" -eq 1 ]; then
+if [ "$HTTP_OK" -eq 1 ] && [ "${LDAP_OK:-0}" -eq 1 ] && ! _ak_hands_off; then
   RECENT=$(_recent_restarts)
   HTTP_COOLDOWN=$(_backoff_secs "$RECENT")
   if _cooldown_ok "$COOLDOWN_HTTP" "$HTTP_COOLDOWN"; then

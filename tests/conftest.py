@@ -97,6 +97,38 @@ def _read_text(self, *args, **kwargs):
 pathlib.Path.read_text = _read_text
 
 
+# Hands-off and CloudTAK-source names (ops #1273). About 25 older test files run single functions of app.py
+# in a namespace they build by hand, naming each global the function uses. The hands-off check and the
+# CloudTAK source helper are new globals of those functions, and none of those files sets them. Python looks a
+# missing global up in builtins last, so these defaults serve a hand-built namespace and nothing else: the
+# real app.py and any test that sets its own name are untouched. Default = "hands off is not set, the
+# source is upstream", which is what each of those tests already assumed.
+import builtins  # noqa: E402
+import sys  # noqa: E402
+
+_ROOT = str(pathlib.Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from modules import cloudtak_source as _cloudtak_source_default  # noqa: E402
+from modules import hands_off as _hands_off_default  # noqa: E402
+
+builtins._cts = _cloudtak_source_default
+builtins._ho = _hands_off_default
+builtins._module_hands_off = lambda key, settings=None: False
+builtins._hands_off_skip = lambda key, what: False
+builtins._hands_off_gate = lambda key, what: None
+
+
+class _HandsOffSkippedStub(Exception):
+    pass
+
+
+builtins._HandsOffSkipped = _HandsOffSkippedStub
+builtins._hands_off_sync_guarddog = lambda settings=None: True
+builtins._cloudtak_note_source_applied = lambda src, held=None: None
+builtins._cloudtak_fork_tip_cached = lambda url, branch, ttl=0: None
+
+
 # Memory guard (ops #1152): a runner out of memory froze 5 PR-check jobs for 35 minutes with no log.
 # These hooks make every pytest process (controller and xdist workers) end itself with a report that names
 # the running test. See tests/ci_guard.py.

@@ -247,7 +247,8 @@ def test_a_bar_tells_the_operator_the_old_install_was_left_alone():
 _SAFE_CALLS = {'get', 'print', 'str', 'int', 'bool', 'len', 'strip', 'expanduser', 'exists', 'isdir',
                'isfile', 'join', 'format', 'items', 'keys', 'values', 'lower', 'startswith',
                'endswith', 'isinstance', 'dict', 'list', 'set', 'float', 'split', 'append', 'pop',
-               'setdefault', 'copy', '_distro_family'}
+               'setdefault', 'copy', '_distro_family',
+               '_hands_off_skip'}   # ops #1273: reads settings inside its own try, never raises
 
 
 def _broad(h):
