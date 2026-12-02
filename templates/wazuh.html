@@ -155,14 +155,16 @@ details.more p{font-size:12px;color:var(--text-dim);line-height:1.6;margin-top:1
 <div class="section-title">Recent Agent Log</div>
 <div class="deploy-log" id="agentLog" style="max-height:200px;margin-top:0"></div>
 
-<div class="section-title">Change Server or Log Sources</div>
-<div class="card-box">
+<details class="more" style="margin-top:24px"{% if deploying %} open{% endif %}>
+<summary>Change server or log sources</summary>
+<div class="card-box" style="margin-top:16px">
   <div class="help" style="margin:0 0 16px 0">Signs the agent up again. You need the sign-up password once more.</div>
   {{ server_form('c_') }}
   <div style="margin-top:16px"><label style="font-size:13px;color:var(--text-secondary);display:flex;gap:8px;align-items:center"><input type="checkbox" id="c_confirm" disabled>
     <span id="c_confirmText">Run "Check server" first.</span></label></div>
   <div style="margin-top:16px"><button class="control-btn" id="enrollBtn" onclick="startEnroll()" disabled>Sign up again</button></div>
 </div>
+</details>
 <div id="logCard" style="{% if not deploying %}display:none{% endif %}">
   <div class="section-title">Log</div>
   <div class="deploy-log" id="logBox">Starting …</div>
