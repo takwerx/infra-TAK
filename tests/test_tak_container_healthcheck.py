@@ -29,7 +29,9 @@ shared /opt/tak mount; these tests run its real bash snippets against a fake con
 
 import ast
 import os
+import hashlib
 import pathlib
+import re
 import subprocess
 
 import pytest
@@ -129,18 +131,26 @@ class FakeDocker:
             self.writes.append(rest[-1])
         # Map only path ARGUMENTS, never a file body passed through to printf.
         mapped = [self._to_host(name, a) if a.startswith('/') and '\n' not in a else a for a in rest]
+        if rest[:2] == ['sha256sum', '-c']:
+            # The baseline NAMES container paths; point a copy of it at the host files.
+            copy = pathlib.Path(mapped[2] + '.host')
+            copy.write_text(''.join(
+                re.sub(r'(\*)(/.+)$', lambda m: m.group(1) + self._to_host(name, m.group(2)), l) + '\n'
+                for l in pathlib.Path(mapped[2]).read_text().splitlines()))
+            mapped[2] = str(copy)
         r = subprocess.run(mapped, capture_output=True, text=True)
         return subprocess.CompletedProcess(argv, r.returncode,
                                            self._from_host(name, r.stdout), r.stderr)
 
 
 def _load(fake):
-    ns = {'os': os, '_sudo_wrap': lambda cmd: list(cmd),
+    ns = {'os': os, 're': re, '_sudo_wrap': lambda cmd: list(cmd),
           'subprocess': type('sp', (), {'run': staticmethod(fake.run)})}
     for name in ('TAK_CONTAINER', 'TAK_DB_CONTAINER', '_TAK_HEALTH_DIRS', '_TAK_HEALTH_P12_ARGS',
                  '_TAK_HEALTH_PEM_ARGS', '_TAK_HEALTH_CERT_DEFAULTS'):
         exec(_const(name), ns)
     exec(_func('_tak_container_running'), ns)
+    exec(_func('_tak_rebaseline_image_files'), ns)
     exec(_func('_tak_repair_container_healthchecks'), ns)
     return ns['_tak_repair_container_healthchecks']
 
@@ -227,3 +237,99 @@ def test_runs_after_deploy_upgrade_and_console_update():
     assert '_tak_repair_container_healthchecks(log_step)' in _func('_deploy_takserver_container')
     assert '_tak_repair_container_healthchecks(ulog)' in _func('run_takserver_upgrade_container')
     assert APP.count('_tak_repair_container_healthchecks(') >= 4  # def + 3 call sites
+
+
+# ── ops #1676: the bundle's checksum baseline does not match the image we built ──────
+#
+# aws-arm, RHEL 10.3 image: `sha256sum: WARNING: 8 computed checksums did NOT match`
+# (9 for the DB) - all /usr/share/crypto-policies files, because the local image build
+# runs `dnf update`. Files under /opt/tak all matched.
+
+def _sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _baseline(fake, name, hdir, entries):
+    """Write a baseline in the integrity script's `sha256sum -b` format. entries:
+    [(path, content_the_baseline_was_taken_from)]."""
+    lines = ''.join(f'{_sha(c)} *{p}\n' for p, c in entries)
+    fake.put(f'/opt/tak/health/{hdir}/critical_file_checksums.txt', lines)
+
+
+@pytest.fixture
+def stale(tmp_path):
+    """A baseline taken from the bundle's image: configure.sh and config.cfg match,
+    the image's crypto-policies java.config is newer than what the baseline saw."""
+    fake = FakeDocker(tmp_path)
+    fake.put('/opt/tak/health/takserver/health_check.sh', STOCK_HEALTH)
+    for hdir in ('takserver', 'takserver-db'):
+        fake.put(f'/opt/tak/health/{hdir}/critical_file_list.txt', STOCK_LIST)
+        _baseline(fake, hdir, hdir, [(SHIPPED[0], 'x'), (SHIPPED[1], 'x'),
+                                     (SHIPPED[2], 'older crypto-policies')])
+    return fake
+
+
+def _verify(fake, name, hdir):
+    """Run the real `sha256sum -c` the image's integrity script runs."""
+    r = fake.run(['docker', 'exec', name, 'sha256sum', '-c',
+                  f'/opt/tak/health/{hdir}/critical_file_checksums.txt'])
+    return r.returncode, r.stdout
+
+
+def test_stale_image_hashes_fail_before_the_repair(stale):
+    # The proof test's red half: this is what the image's own health check sees today.
+    for c in ('takserver', 'takserver-db'):
+        rc, out = _verify(stale, c, c)
+        assert rc != 0
+        assert f'{SHIPPED[2]}: FAILED' in out
+
+
+def test_stale_image_hashes_are_re_measured(stale):
+    logs = []
+    assert _load(stale)(logs.append) is True
+    for c in ('takserver', 'takserver-db'):
+        rc, out = _verify(stale, c, c)
+        assert rc == 0, out
+        assert out.count(': OK') == len(SHIPPED)
+    assert any('integrity baseline: 1 image file(s) re-measured' in l for l in logs)
+
+
+def test_only_the_failing_lines_change(stale):
+    before = stale.get('/opt/tak/health/takserver/critical_file_checksums.txt').splitlines()
+    _load(stale)(None)
+    after = stale.get('/opt/tak/health/takserver/critical_file_checksums.txt').splitlines()
+    assert len(after) == len(before)
+    assert after[:2] == before[:2]          # /opt/tak entries untouched
+    assert after[2] != before[2]            # the crypto-policies line is re-measured
+    assert after[2].endswith(' *' + SHIPPED[2]) and after[2].startswith(_sha('x'))
+
+
+def test_opt_tak_mismatch_still_fails(stale):
+    # A changed /opt/tak file is a real change: never re-baselined.
+    stale.put('/opt/tak/configure.sh', 'edited by hand')
+    _load(stale)(None)
+    rc, out = _verify(stale, 'takserver', 'takserver')
+    assert rc != 0
+    assert '/opt/tak/configure.sh: FAILED' in out
+    assert f'{SHIPPED[2]}: OK' in out       # the OS-layer line was still fixed
+    assert _sha('x') in stale.get('/opt/tak/health/takserver/critical_file_checksums.txt')
+
+
+def test_baseline_second_run_is_a_no_op(stale):
+    repair = _load(stale)
+    assert repair(None) is True
+    stale.writes.clear()
+    assert repair(None) is False
+    assert stale.writes == []
+
+
+def test_no_baseline_file_is_left_alone(stock):
+    # The integrity script builds its own baseline from the real files when there is none.
+    _load(stock)(None)
+    for c in ('takserver', 'takserver-db'):
+        assert not (stock.tak / 'health' / c / 'critical_file_checksums.txt').exists()
+
+
+def test_rebaseline_is_wired_into_the_repair():
+    body = _func('_tak_repair_container_healthchecks')
+    assert '_tak_rebaseline_image_files(' in body

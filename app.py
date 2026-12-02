@@ -117067,6 +117067,44 @@ _TAK_HEALTH_CERT_DEFAULTS = (
     'fi\n\n')
 
 
+def _tak_rebaseline_image_files(name, baseline, _cx, _cread, _cwrite, _say):
+    """Re-measure the baseline lines of image OS-layer files that no longer match. Idempotent.
+
+    `baseline` is the integrity script's `sha256sum -b` list (`<hash> *<path>`). Lines are
+    rewritten ONLY when `sha256sum -c` reports the file FAILED, the file is readable and it
+    lives outside /opt/tak (the OS packages of the image we built; a hash from the bundle's
+    own build can never match them after `dnf update`). A FAILED file under /opt/tak
+    (configure.sh, the xsd files) is a real change and stays failing. No baseline file
+    (the script makes its own from the real files) or nothing failing: no-op.
+    Returns True when the baseline was rewritten."""
+    cur = _cread(name, baseline)
+    if not cur:
+        return False
+    chk = _cx(name, ['sha256sum', '-c', baseline])
+    if chk.returncode == 0:
+        return False
+    stale = [l[:-len(': FAILED')] for l in (chk.stdout or '').splitlines() if l.endswith(': FAILED')]
+    fresh = {}
+    for path in stale:
+        if path.startswith('/opt/tak/') or not path.startswith('/'):
+            continue
+        r = _cx(name, ['sha256sum', '-b', path])
+        got = (r.stdout or '').strip()
+        if r.returncode == 0 and got.endswith(' *' + path) and re.fullmatch(r'[0-9a-f]{64} \*.+', got):
+            fresh[path] = got
+    if not fresh:
+        return False
+    out = []
+    for line in cur.splitlines():
+        m = re.fullmatch(r'[0-9a-f]{64} [ *](.+)', line)
+        out.append(fresh.get(m.group(1), line) if m else line)
+    if not _cwrite(name, baseline, '\n'.join(out) + '\n'):
+        return False
+    _say(f"  ✓ {name} integrity baseline: {len(fresh)} image file(s) re-measured "
+         f"(the image's OS packages are newer than the bundle's list)")
+    return True
+
+
 def _tak_repair_container_healthchecks(log=None):
     """Make the hardened 5.8 containers' own HEALTHCHECKs able to pass. Idempotent.
 
@@ -117083,6 +117121,13 @@ def _tak_repair_container_healthchecks(log=None):
                     openssl.config, which the UBI 10 base does not ship. The integrity
                     script fails on the first unreadable file, deletes its baseline and
                     exits 1, so no file was ever integrity-checked at all.
+      both          critical_file_checksums.txt (tak.gov's baseline) holds the hashes of the
+                    crypto-policies files of the bundle's build, but we build the image
+                    ourselves and its `dnf update` pulls a newer crypto-policies package,
+                    so 8-9 image files "did NOT match" and the check fails every 30 s
+                    (ops #1676, aws-arm, RHEL 10.3). Only image OS-layer files (outside
+                    /opt/tak) are re-measured, and only the lines that fail; a mismatch
+                    in /opt/tak (configure.sh and friends) still fails.
 
     The fix lives in the health files on the shared /opt/tak mount, NOT in the container's
     run flags, so an installed box is repaired on the next console update without
@@ -117129,24 +117174,22 @@ def _tak_repair_container_healthchecks(log=None):
                         _say(f"  ✓ {name} healthcheck: admin cert named, PEM cert/key instead of legacy .p12")
             lst = f'{hdir}/critical_file_list.txt'
             body = _cread(name, lst)
-            if not body:
-                continue
-            paths = [l.strip() for l in body.splitlines() if l.strip() and not l.strip().startswith('#')]
-            if not paths:
-                continue
-            r = _cx(name, ['bash', '-c', 'for f; do [ -r "$f" ] || echo "$f"; done', '_'] + paths)
-            if r.returncode != 0:
-                continue
-            missing = {l for l in r.stdout.splitlines() if l}
-            if not missing:
-                continue
-            new = ''.join(
-                f'# not in this image, skipped by infra-TAK: {l.strip()}\n' if l.strip() in missing else l
-                for l in body.splitlines(keepends=True))
-            if _cwrite(name, lst, new):
+            if body:
+                paths = [l.strip() for l in body.splitlines() if l.strip() and not l.strip().startswith('#')]
+                r = _cx(name, ['bash', '-c', 'for f; do [ -r "$f" ] || echo "$f"; done', '_'] + paths) \
+                    if paths else None
+                missing = {l for l in r.stdout.splitlines() if l} if (r is not None and r.returncode == 0) else set()
+                if missing:
+                    new = ''.join(
+                        f'# not in this image, skipped by infra-TAK: {l.strip()}\n' if l.strip() in missing else l
+                        for l in body.splitlines(keepends=True))
+                    if _cwrite(name, lst, new):
+                        changed = True
+                        _say(f"  ✓ {name} integrity list: {len(missing)} file(s) the image does not ship skipped "
+                             f"({', '.join(sorted(missing))[:200]})")
+            # ops #1676: the baseline was measured on the bundle's image, ours is newer.
+            if _tak_rebaseline_image_files(name, f'{hdir}/critical_file_checksums.txt', _cx, _cread, _cwrite, _say):
                 changed = True
-                _say(f"  ✓ {name} integrity list: {len(missing)} file(s) the image does not ship skipped "
-                     f"({', '.join(sorted(missing))[:200]})")
         except Exception as e:
             _say(f"  ⚠ {name} healthcheck repair failed: {str(e)[:160]}")
     return changed
