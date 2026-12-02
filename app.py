@@ -97,6 +97,7 @@ from modules import atlas_access as _atlas_access
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
+from modules import takserver_sso as _sso
 
 # v10.2.23 (ops #109): a client that reset TCP before its TLS handshake killed the
 # whole gunicorn worker (gthread wraps TLS on its event loop with nothing catching),
@@ -74241,7 +74242,12 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
         #
         # LDAP MUST stay open: QR registration and EUD device bind authenticate non-admin
         # users against it (see the removal loop below, and HANDOFF-LDAP-AUTHENTIK).
-        user_visible_slugs = ['tak-portal', 'stream', 'mediamtx', 'ldap']
+        # ops #1550: the TAK Server sign-in application (the one Authentik sign-in for the admin page and
+        # WebTAK) must be open to every authenticated user: its policy is TAK's own group check
+        # (tak_ROLE_ADMIN gives the admin page, any other user gets WebTAK). Default-deny bound
+        # "Allow authentik Admins" to it after any console restart and locked regular users out (P0, Nov 29).
+        # Only this one slug is added; no wildcard, never "all apps".
+        user_visible_slugs = ['tak-portal', 'stream', 'mediamtx', 'ldap', 'tak-server-sso']   # = takserver_sso.SLUG (tests/test_takserver_sso_ops1550.py pins that)
         # Known admin-only slugs — kept only so the log says "restricted" rather than
         # "default-deny" for the ones we ship deliberately. Not a gate: the gate is the
         # allowlist above.
@@ -74364,6 +74370,20 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             app_slug = app.get('slug', '')
             app_pk = app.get('pk', '')
             app_name = app.get('name', '')
+
+            # ops #1550: a box that already ran the old default-deny holds a wrong "Allow authentik Admins"
+            # binding on the TAK sign-in app (the converge never removes a binding it made earlier).
+            # Take it off this one app, so a regular user can sign in to TAK Server.
+            if app_slug == 'tak-server-sso':
+                try:
+                    for _b in _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']:
+                        if ((_b.get('policy_obj') or {}).get('name') == policy_name):
+                            _api_delete(f'policies/bindings/{_b["pk"]}/')
+                            _log(f"  ✓ {app_name}: removed {policy_name!r}, the TAK sign-in is for every user")
+                except Exception as _e:
+                    ok = False
+                    _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
+                         f"regular users may not be able to sign in to TAK Server")
 
             # LDAP apps are matched by provider (above), so keep them out of default-deny
             # even when the slug is not the literal 'ldap'.
@@ -77671,6 +77691,13 @@ def authentik_uninstall():
             steps.append('Regenerated Caddyfile + reloaded Caddy')
         except Exception as caddy_err:
             steps.append(f'Caddy regen warning (non-fatal): {caddy_err}')
+    # ops #1550: the sign-in block for TAK Server points at an Authentik that no longer exists.
+    try:
+        _sso_res = _tak_sso_authentik_removed(lambda m: steps.append(str(m).strip()[:160]))
+        if _sso_res:
+            steps.append('Single sign-on for TAK Server: ' + (('turned off, TAK Server restarted once' if _sso_res.get('changed') else 'was already off') if _sso_res.get('ok') else 'could not be turned off (see the console log)'))
+    except Exception as _sso_e:
+        steps.append(f'Single sign-on clean-up warning (non-fatal): {_tak_sso_why(_sso_e)}')
     authentik_deploy_log.clear()
     authentik_deploy_status.update({'running': False, 'complete': False, 'error': False})
     _update_boot_stagger_service()
@@ -94959,6 +94986,17 @@ def _apply_coreconfig_ldap_auth_text(coreconfig_path, ldap_host, ldap_pass, plog
     instead of patching. Same fix class as the v0.9.29 verifier fix.
     """
     import re as _re
+    # ops #1550: this fallback replaces the WHOLE <auth> block with a fixed text, so an <oauth> child (the
+    # one Authentik sign-in for TAK Server) would be thrown away without a word. Refuse, and say so.
+    try:
+        if _sso.has_oauth(_read_coreconfig(coreconfig_path)):
+            _msg = ('CoreConfig.xml has an <oauth> sign-in block and the text patcher would delete it; '
+                    'refusing to rewrite <auth> that way (nothing was changed)')
+            if plog:
+                plog(f"  ✗ {_msg}")
+            return False, _msg
+    except Exception:
+        pass
     auth_block = (
         '    <auth default="ldap" x509groups="true" x509addAnonymous="false" x509useGroupCache="true"'
         ' x509useGroupCacheDefaultActive="true" x509checkRevocation="true" x509useGroupCacheRequiresExtKeyUsage="false">\n'
@@ -94982,6 +95020,577 @@ def _apply_coreconfig_ldap_auth_text(coreconfig_path, ldap_host, ldap_pass, plog
         return True, f'CoreConfig.xml LDAP auth updated (text patcher, ldap://{ldap_host}:389)'
     except Exception as e:
         return False, f'CoreConfig.xml text patcher error: {e}'
+
+
+# ═══ One Authentik sign-in for the TAK Server admin page and WebTAK (ops #1550; plan in ops #1506) ═══════════
+# A button on the TAK Server page writes ONE <oauth> block into CoreConfig.xml and restarts TAK Server once.
+# Off by default: Update Now changes nothing by itself. Facts, names and the file text live in
+# modules/takserver_sso.py (no box needed); this section does the Authentik calls, the write and the restart.
+# Ownership comes from our saved setting (settings['tak_sso']['enabled']), never from the XML. A block the
+# operator wrote is left alone. The client secret is only in CoreConfig.xml (640) and Authentik, never in
+# settings.json. tests/test_takserver_sso_ops1550.py
+_tak_sso_lock = threading.Lock()
+_tak_sso_job = {'running': False, 'log': [], 'ok': None, 'message': '', 'action': '', 'started': 0.0}
+
+
+class _TakSsoFail(Exception):
+    """A step the Authentik side could not do. Its text goes to the journal only (see _tak_sso_why)."""
+
+
+def _tak_sso_why(e):
+    """A short fixed description of an exception for the page and the job log.
+
+    The exception's own text (it can name paths, hosts or the answer of another service) goes to the console
+    journal, never into an answer the browser sees."""
+    try:
+        print(f'single sign-on: {e!r}'[:400], flush=True)
+    except Exception:
+        pass
+    if isinstance(e, _TakSsoFail):
+        return 'Authentik is not ready (see the console log)'
+    if isinstance(e, urllib.error.HTTPError):
+        return 'Authentik answered an error (see the console log)'
+    if isinstance(e, (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError)):
+        return 'could not reach it'
+    if isinstance(e, PermissionError):
+        return 'permission denied'
+    if isinstance(e, FileNotFoundError):
+        return 'file not found'
+    return 'unexpected error (see the console log)'
+
+
+def _tak_sso_setting(settings=None):
+    return dict((settings if settings is not None else load_settings()).get(_sso.SETTING) or {})
+
+
+def _tak_sso_save(**kw):
+    s = load_settings()
+    cur = dict(s.get(_sso.SETTING) or {})
+    cur.update(kw)
+    s[_sso.SETTING] = cur
+    save_settings(s)
+
+
+def _tak_sso_features():
+    """What this TAK Server's CoreConfig.xsd allows (see _sso.schema_features). Both False when unreadable."""
+    xsd_path = os.path.join(os.path.dirname(CORECONFIG_PATH), 'CoreConfig.xsd')
+    try:
+        with open(xsd_path, encoding='utf-8', errors='replace') as f:
+            return _sso.schema_features(f.read())
+    except OSError:
+        pass
+    try:
+        return _sso.schema_features(_read_priv(xsd_path))
+    except Exception:
+        return {'discovery': False, 'admin_group': False}
+
+
+def _tak_sso_cert_ok(host, settings):
+    """True when the local Caddy serves `host` with a certificate this box's trust store accepts for that name.
+
+    TAK Server refuses a self-signed or private-CA address (HTTP 500 on /login/auth; ops #1506), so the button
+    is only offered when this passes. The check is made with full verification on purpose: custom-certificate
+    mode (where _caddy_serves_cert accepts any certificate) is exactly the case that must NOT pass."""
+    if not _sso.is_public_host(host):
+        return False
+    try:
+        ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        with socket.create_connection(('127.0.0.1', _caddy_https_port(settings)), timeout=5) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as tls:
+                return bool(tls.getpeercert())
+    except Exception:
+        return False
+
+
+def _tak_sso_ak(settings):
+    """(ak_url, headers) for the local Authentik API, or (None, None)."""
+    token = (_get_authentik_env_value(settings, 'AUTHENTIK_BOOTSTRAP_TOKEN')
+             or _get_authentik_env_value(settings, 'AUTHENTIK_TOKEN'))
+    if not token:
+        return None, None
+    return _get_authentik_api_url(settings), {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}
+
+
+def _tak_sso_api(ak_url, headers, method, path, body=None, timeout=20):
+    req = urllib.request.Request(f'{ak_url}/api/v3/{path}', method=method, headers=headers,
+                                 data=json.dumps(body).encode() if body is not None else None)
+    raw = urllib.request.urlopen(req, timeout=timeout).read()
+    return json.loads(raw.decode()) if raw else {}
+
+
+def _tak_sso_admin_group_present(settings):
+    """True when Authentik has the group TAK reads as admin (tak_ROLE_ADMIN). True when it cannot be asked."""
+    ak_url, headers = _tak_sso_ak(settings)
+    if not ak_url:
+        return True
+    try:
+        res = _tak_sso_api(ak_url, headers, 'GET', 'core/groups/?page_size=20&name=' + urllib.parse.quote(_sso.GROUP_PREFIX + _sso.ADMIN_GROUP))
+        return any(g.get('name') == _sso.GROUP_PREFIX + _sso.ADMIN_GROUP for g in res.get('results', []))
+    except Exception:
+        return True
+
+
+def _tak_sso_page_state(settings=None, fresh=False):
+    """The status the TAK Server page shows (see _sso.page_state). Never raises."""
+    settings = settings if settings is not None else load_settings()
+    st = _tak_sso_setting(settings)
+    try:
+        mods = detect_modules()
+        tak_host, ak_host = _get_takserver_host(settings), _get_authentik_host(settings)
+        try:
+            cc = _read_coreconfig()
+        except Exception:
+            cc = ''
+        features = _tak_sso_features()
+        two = (_get_tak_deployment_config(settings).get('mode') == 'two_server')
+        has_domain = _sso.is_public_host(tak_host) and _sso.is_public_host(ak_host)
+        cert_ok = bool(has_domain and _tak_sso_cert_ok(ak_host, settings))
+        out = _sso.page_state(
+            tak_installed=bool(mods.get('takserver', {}).get('installed')),
+            authentik_installed=bool(mods.get('authentik', {}).get('installed')),
+            ldap_connected=bool(cc and _coreconfig_has_ldap()), two_server=two, has_domain=has_domain,
+            cert_ok=cert_ok, features=features, cc_text=cc, enabled=bool(st.get('enabled')),
+            admin_group_present=_tak_sso_admin_group_present(settings),
+            standard_port=(_caddy_https_port(settings) == 443))
+        if not cc and not st.get('enabled'):
+            out = {'state': 'unavailable', 'reason': 'unreadable', 'reason_text': _sso.REASONS['unreadable'], 'admin_note': ''}
+        out['tak_host'], out['authentik_host'] = tak_host, ak_host
+        return out
+    except Exception as e:
+        _tak_sso_why(e)
+        return {'state': 'unavailable', 'reason': 'unreadable', 'reason_text': _sso.REASONS['unreadable'], 'admin_note': ''}
+
+
+def _tak_sso_ensure_authentik(settings, features, plog):
+    """Make the Authentik side exactly as wanted. Returns {client_id, client_secret, fingerprint} or raises.
+
+    Own key pair (shared with no other app: TAK checks the token's signature only), the provider written whole
+    every time (one exact redirect address, confidential, authorization_code + refresh_token), the hidden
+    application, self-rename off, then the access converge (adds only this slug; takes a wrong
+    "Allow authentik Admins" binding off it)."""
+    ak_url, headers = _tak_sso_ak(settings)
+    if not ak_url:
+        raise _TakSsoFail('no Authentik API token on this box')
+    tak_host = _get_takserver_host(settings)
+    api = lambda m, p, b=None: _tak_sso_api(ak_url, headers, m, p, b)
+    flows = api('GET', 'flows/instances/?designation=authorization&ordering=slug').get('results', [])
+    flow_pk = next((f['pk'] for f in flows if 'implicit' in f.get('slug', '')), flows[0]['pk'] if flows else None)
+    inv = api('GET', 'flows/instances/?designation=invalidation&ordering=slug').get('results', [])
+    inv_pk = inv[0]['pk'] if inv else None
+    if not flow_pk or not inv_pk:
+        raise _TakSsoFail('Authentik has no authorization or invalidation flow yet')
+    maps = api('GET', 'propertymappings/provider/scope/?ordering=scope_name&page_size=100').get('results', [])
+    scope_pks = [m['pk'] for m in maps if m.get('scope_name') in _sso.SCOPES]
+    if len(scope_pks) < len(_sso.SCOPES):
+        raise _TakSsoFail('Authentik is missing the openid/profile/email scopes')
+
+    def keypair():
+        res = api('GET', 'crypto/certificatekeypairs/?page_size=100&has_key=true&name=' + urllib.parse.quote(_sso.KEYPAIR_NAME))
+        return next((k for k in res.get('results', []) if k.get('name') == _sso.KEYPAIR_NAME), None)
+    kp = keypair()
+    if not kp:
+        api('POST', 'crypto/certificatekeypairs/generate/',
+            {'common_name': _sso.KEYPAIR_NAME, 'subject_alt_name': '', 'validity_days': 3650})
+        kp = keypair()
+        if not kp:
+            raise _TakSsoFail('could not make the signing key pair in Authentik')
+        plog('  ✓ made a signing key pair of its own for TAK Server sign-in')
+    payload = _sso.provider_payload(tak_host, flow_pk, inv_pk, kp['pk'], scope_pks)
+    found = api('GET', 'providers/oauth2/?page_size=100&search=' + urllib.parse.quote(_sso.PROVIDER_NAME)).get('results', [])
+    prov = next((p for p in found if p.get('name') == _sso.PROVIDER_NAME), None)
+    if prov:
+        api('PATCH', f"providers/oauth2/{prov['pk']}/", payload)
+        pk = prov['pk']
+    else:
+        pk = api('POST', 'providers/oauth2/', payload)['pk']
+    app_body = _sso.app_payload(pk)
+    try:
+        api('POST', 'core/applications/', app_body)
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        api('PATCH', f'core/applications/{_sso.SLUG}/', {'provider': pk, 'meta_launch_url': 'blank://blank'})
+    detail = api('GET', f'providers/oauth2/{pk}/')
+    if not detail.get('client_id') or not detail.get('client_secret'):
+        raise _TakSsoFail('Authentik gave the provider no client id or secret')
+    cert = api('GET', f"crypto/certificatekeypairs/{kp['pk']}/view_certificate/").get('data', '')
+    # Self-rename off: a user who may change their own username could become another TAK user.
+    try:
+        cur = api('GET', 'admin/settings/')
+        patch = _sso.self_service_off(cur)
+        if patch:
+            api('PATCH', 'admin/settings/', patch)
+            plog('  ✓ turned off "users may change their own username/email" in Authentik (TAK matches on the username)')
+    except Exception as e:
+        plog(f'  ⚠ could not read or set the Authentik rename settings: {_tak_sso_why(e)}')
+    _ensure_app_access_policies(ak_url, headers, plog)
+    try:
+        _w1_reassert_app_mfa(plog)
+    except Exception:
+        pass
+    return {'client_id': detail['client_id'], 'client_secret': detail['client_secret'],
+            'fingerprint': _sso.key_fingerprint(cert), 'provider_pk': pk, 'keypair_pk': kp['pk']}
+
+
+def _tak_sso_check_link(plog, ak_host, wait_s=300, sleep=None, run=None):
+    """After the restart: does TAK's own sign-in link send the browser to Authentik? (302, not 500.)
+
+    It asks again for up to `wait_s`: a Docker TAK Server reports its ports open (the published-port proxy
+    answers) about two minutes before the Java process does, so the first answers are "no answer" (000) or
+    a 5xx. A 500 that stays for three asks in a row is TAK refusing the address, and ends the wait."""
+    sleep = sleep or time.sleep
+    run = run or (lambda: subprocess.run(['curl', '-sk', '-o', '/dev/null', '-w', '%{http_code} %{redirect_url}', '--max-time', '20',
+                                          f'https://127.0.0.1:8446/login/auth?server={_sso.OAUTH_NAME}'],
+                                         capture_output=True, text=True, timeout=40).stdout)
+    waited, code, loc, fives = 0, '', '', 0
+    while True:
+        try:
+            code, _, loc = (run() or '').partition(' ')
+        except Exception as e:
+            plog(f'  ⚠ could not test the sign-in link: {_tak_sso_why(e)}')
+            return False
+        if code.startswith('30'):
+            break
+        fives = fives + 1 if code == '500' else 0
+        if fives >= 3 or waited >= wait_s:
+            break
+        sleep(10)
+        waited += 10
+    ok = code.startswith('30') and ak_host in loc
+    plog(f"  {'✓' if ok else '✗'} TAK Server's sign-in link answers HTTP {code}"
+         + (f' (after {waited} s)' if ok and waited else '')
+         + ('' if ok else ' (expected a redirect to Authentik). TAK Server may not trust the Authentik certificate.'))
+    return ok
+
+
+def _tak_sso_scrub_copies(plog):
+    """Take the <oauth> block (and so the client secret) out of every copy of CoreConfig.xml beside the live file.
+
+    Turning single sign-on off leaves `.infratak-prev`, TAK Server's own `.backup` and older `.bak` copies that
+    still hold the secret. Never touches the live file. Says so when a folder cannot be listed or a copy cannot
+    be read: the secret may still be there. Returns how many copies were changed."""
+    folder = os.path.dirname(CORECONFIG_PATH)
+    paths = []
+    try:
+        paths += [os.path.join(folder, n) for n in sorted(os.listdir(folder)) if n.startswith('CoreConfig.xml.')]
+    except OSError as e:
+        plog(f'  ⚠ could not list {folder} to clean old copies ({_tak_sso_why(e)})')
+    snaps = os.path.join(folder, 'snapshots')
+    try:
+        paths += [os.path.join(snaps, d, 'CoreConfig.xml') for d in sorted(os.listdir(snaps))]
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        plog(f'  ⚠ could not list {snaps} to clean old copies ({_tak_sso_why(e)})')
+    changed = 0
+    for p in paths:
+        try:
+            if os.path.islink(p):
+                continue
+            try:
+                txt = _read_priv(p)
+            except FileNotFoundError:
+                continue
+            if not _sso.has_oauth(txt):
+                continue
+            _write_coreconfig_copy(p, _sso.remove_blocks(txt))
+            changed += 1
+        except Exception as e:
+            plog(f'  ⚠ could not clean {p}: {_tak_sso_why(e)} (it may still hold the sign-in secret)')
+    if changed:
+        plog(f'  ✓ took the sign-in secret out of {changed} older copy(ies) of CoreConfig.xml')
+    return changed
+
+
+def _tak_sso_keep_private(plog):
+    """The client secret is in CoreConfig.xml, so the live file and every copy of it are 640 (never wider).
+
+    TAK Server 5.7's package ships CoreConfig.xml at 674 (world readable); 5.8 ships 640. Seen on a 5.7 box
+    (ops #1550): the live file and TAK's own `.backup` were 674 after the block went in. Never raises."""
+    try:
+        st = os.stat(CORECONFIG_PATH)
+        if _stat.S_IMODE(st.st_mode) & ~0o640:
+            r = subprocess.run(_sudo_wrap(['chmod', '640', CORECONFIG_PATH]), capture_output=True, text=True, timeout=15)
+            plog('  ✓ set CoreConfig.xml to 640 (it held the sign-in secret and was readable by every local user)' if r.returncode == 0
+                 else '  ⚠ could not set CoreConfig.xml to 640')
+    except OSError:
+        pass
+    try:
+        _tighten_coreconfig_copies(lambda m: plog(f'  {m}'))
+    except Exception as e:
+        _tak_sso_why(e)
+
+
+def _tak_sso_converge(plog, trigger='boot', turn_on=False):
+    """Make CoreConfig.xml and Authentik match the saved setting. Idempotent; restarts TAK Server only when the
+    block, the secret or the signing key really changed. Returns a dict {ok, changed, message}.
+
+    Runs at console start (Update Now ends in one), after an LDAP resync, and from the button. Off = nothing:
+    a box that never pressed the button is never touched (no read-modify-write of CoreConfig.xml)."""
+    if not _tak_sso_lock.acquire(blocking=False):
+        return {'ok': False, 'changed': False, 'message': 'another sign-in change is running'}
+    try:
+        settings = load_settings()
+        st = _tak_sso_setting(settings)
+        if not (st.get('enabled') or turn_on):
+            return {'ok': True, 'changed': False, 'message': 'off'}
+        features = _tak_sso_features()
+        tak_host, ak_host = _get_takserver_host(settings), _get_authentik_host(settings)
+        if not (features.get('discovery') and _sso.is_public_host(tak_host) and _sso.is_public_host(ak_host)):
+            plog('  ✗ single sign-on: this TAK Server or these host names do not allow it; nothing written')
+            return {'ok': False, 'changed': False, 'message': 'not allowed here'}
+        if _caddy_https_port(settings) != 443:
+            plog('  ✗ single sign-on: Caddy is not on port 443 here; nothing written')
+            return {'ok': False, 'changed': False, 'message': _sso.REASONS['odd-port']}
+        if not _tak_sso_cert_ok(ak_host, settings):
+            plog(f'  ✗ single sign-on: {ak_host} has no certificate TAK Server trusts; nothing written')
+            return {'ok': False, 'changed': False, 'message': _sso.REASONS['no-cert']}
+        try:
+            cc = _read_coreconfig()
+        except Exception as e:
+            plog(f'  ✗ single sign-on: cannot read CoreConfig.xml ({_tak_sso_why(e)})')
+            return {'ok': False, 'changed': False, 'message': _sso.REASONS['unreadable']}
+        if turn_on and not st.get('enabled') and _sso.has_oauth(cc):
+            plog('  ✗ single sign-on: TAK Server already has an <oauth> block that infra-TAK did not write; leaving it alone')
+            return {'ok': False, 'changed': False, 'message': _sso.REASONS['operator-oauth']}
+        try:
+            ak = _tak_sso_ensure_authentik(settings, features, plog)
+        except Exception as e:
+            plog(f'  ✗ single sign-on: Authentik side failed ({_tak_sso_why(e)}); CoreConfig.xml not touched')
+            return {'ok': False, 'changed': False, 'message': f'Authentik: {_tak_sso_why(e)}'}
+        key_changed = bool(st.get('key_fp')) and st.get('key_fp') != ak['fingerprint']
+        needs_restart = key_changed or bool(st.get('restart_pending'))
+        # Read the file again NOW: the Authentik calls above took a while and another writer may have run.
+        try:
+            cc = _read_coreconfig()
+        except Exception as e:
+            plog(f'  ✗ single sign-on: cannot read CoreConfig.xml ({_tak_sso_why(e)})')
+            return {'ok': False, 'changed': False, 'message': _sso.REASONS['unreadable']}
+        same = _sso.block_matches(cc, features, tak_host, ak_host, ak['client_id'], ak['client_secret'])
+        if same and not needs_restart:
+            _tak_sso_save(enabled=True, key_fp=ak['fingerprint'])
+            _tak_sso_keep_private(plog)
+            plog('  ✓ single sign-on: CoreConfig.xml already right, TAK Server not restarted')
+            return {'ok': True, 'changed': False, 'message': 'already on'}
+        new = None
+        if not same:
+            try:
+                new = _sso.insert_block(cc, _sso.build_block(features, tak_host, ak_host, ak['client_id'], ak['client_secret']))
+            except _sso.SsoConfigError as e:
+                plog(f'  ✗ single sign-on: CoreConfig.xml cannot take the block ({_tak_sso_why(e)}); nothing written')
+                return {'ok': False, 'changed': False, 'message': 'CoreConfig.xml cannot take the sign-in block'}
+        # Saved BEFORE the write: ownership comes from our setting, so a crash between the write and the save
+        # must never leave a block that looks like the operator's. restart_pending stays until TAK is back.
+        _tak_sso_save(enabled=True, key_fp=ak['fingerprint'], enabled_at=int(time.time()), trigger=trigger, restart_pending=True)
+        if new is not None:
+            try:
+                _write_priv(CORECONFIG_PATH, new)
+                back = _read_coreconfig()
+                wrote_ok = bool(_sso.parse_block(back)) and _sso.auth_stays_ldap(back)
+            except Exception as e:
+                plog(f'  ✗ single sign-on: writing CoreConfig.xml failed ({_tak_sso_why(e)})')
+                wrote_ok = False
+                try:
+                    if _sso.has_oauth(_read_coreconfig()):
+                        wrote_ok = None          # the block did land: ours, keep it and let Turn off remove it
+                except Exception:
+                    pass
+            if wrote_ok is False:
+                plog('  ✗ single sign-on: the file did not read back right; restoring')
+                try:
+                    _write_priv(CORECONFIG_PATH, cc)
+                except Exception as e:
+                    plog(f'  ✗ could not restore CoreConfig.xml: {_tak_sso_why(e)}')
+                if not st.get('enabled'):
+                    _tak_sso_save(enabled=False, key_fp='', restart_pending=False)
+                else:
+                    _tak_sso_save(restart_pending=bool(st.get('restart_pending')))
+                return {'ok': False, 'changed': False, 'message': 'CoreConfig.xml check after the write failed'}
+            if wrote_ok is None:
+                return {'ok': False, 'changed': True, 'message': 'the block was written but the write reported an error; press Turn off to remove it'}
+            plog('  ✓ wrote the <oauth> block into CoreConfig.xml')
+            _tak_sso_keep_private(plog)
+        elif needs_restart:
+            plog('  ✓ the Authentik signing key changed (or a restart is still owed): TAK Server must restart')
+        plog('  Restarting TAK Server once (about 2 minutes; clients drop and reconnect) ...')
+        if not _tak_restart_and_wait(plog, 'single sign-on'):
+            return {'ok': False, 'changed': True, 'message': 'TAK Server did not come back; see the log'}
+        _tak_sso_save(restart_pending=False)
+        _tak_sso_keep_private(plog)          # TAK Server just made its own copy (.backup) of the file
+        link_ok = _tak_sso_check_link(plog, ak_host)
+        return {'ok': link_ok, 'changed': True,
+                'message': 'on' if link_ok else "TAK Server's sign-in link did not answer; press Turn off if it stays this way"}
+    except Exception as e:
+        plog(f'  ✗ single sign-on error: {_tak_sso_why(e)}')
+        return {'ok': False, 'changed': False, 'message': _tak_sso_why(e)}
+    finally:
+        _tak_sso_lock.release()
+
+
+def _tak_sso_turn_off(plog, reason='button', restart=True, lock_wait=0):
+    """Remove our <oauth> block (only when the saved setting says we wrote it), scrub the copies, restart TAK
+    Server once, then remove the Authentik app, provider and key pair (also when the restart failed: nothing
+    could remove them later, because the setting is off by then). Returns {ok, changed, message}.
+
+    lock_wait: seconds to wait for another sign-in change that holds the lock (the Authentik uninstall waits)."""
+    got = _tak_sso_lock.acquire(timeout=lock_wait) if lock_wait else _tak_sso_lock.acquire(blocking=False)
+    if not got:
+        return {'ok': False, 'changed': False, 'message': 'another sign-in change is running'}
+    try:
+        settings = load_settings()
+        st = _tak_sso_setting(settings)
+        if not st.get('enabled'):
+            return {'ok': True, 'changed': False, 'message': 'was off'}
+        changed = False
+        try:
+            cc = _read_coreconfig()
+            if _sso.has_oauth(cc):
+                _write_priv(CORECONFIG_PATH, _sso.remove_blocks(cc))
+                changed = True
+                plog('  ✓ took the <oauth> block out of CoreConfig.xml')
+        except Exception as e:
+            plog(f'  ✗ could not edit CoreConfig.xml: {_tak_sso_why(e)}')
+            return {'ok': False, 'changed': False, 'message': 'could not edit CoreConfig.xml; still on'}
+        _tak_sso_scrub_copies(plog)
+        _tak_sso_save(enabled=False, key_fp='', restart_pending=False, disabled_at=int(time.time()), disabled_reason=reason)
+        restarted_ok = True
+        if changed and restart:
+            plog('  Restarting TAK Server once (about 2 minutes) ...')
+            restarted_ok = _tak_restart_and_wait(plog, 'single sign-on off')
+        ak_url, headers = _tak_sso_ak(settings)
+        if ak_url:
+            try:
+                try:
+                    _tak_sso_api(ak_url, headers, 'DELETE', f'core/applications/{_sso.SLUG}/')
+                except urllib.error.HTTPError as e:
+                    if e.code != 404:
+                        raise
+                found = _tak_sso_api(ak_url, headers, 'GET', 'providers/oauth2/?page_size=100&search=' + urllib.parse.quote(_sso.PROVIDER_NAME)).get('results', [])
+                for p in found:
+                    if p.get('name') == _sso.PROVIDER_NAME:
+                        _tak_sso_api(ak_url, headers, 'DELETE', f"providers/oauth2/{p['pk']}/")
+                kps = _tak_sso_api(ak_url, headers, 'GET', 'crypto/certificatekeypairs/?page_size=100&name=' + urllib.parse.quote(_sso.KEYPAIR_NAME)).get('results', [])
+                for k in kps:
+                    if k.get('name') == _sso.KEYPAIR_NAME:
+                        _tak_sso_api(ak_url, headers, 'DELETE', f"crypto/certificatekeypairs/{k['pk']}/")
+                plog('  ✓ removed the Authentik application, provider and key pair')
+            except Exception as e:
+                plog(f'  ⚠ Authentik clean-up incomplete ({_tak_sso_why(e)}); nothing in TAK Server depends on it')
+        if not restarted_ok:
+            return {'ok': False, 'changed': True, 'message': 'TAK Server did not come back; see the log'}
+        return {'ok': True, 'changed': changed, 'message': 'off'}
+    except Exception as e:
+        plog(f'  ✗ turn off error: {_tak_sso_why(e)}')
+        return {'ok': False, 'changed': False, 'message': _tak_sso_why(e)}
+    finally:
+        _tak_sso_lock.release()
+
+
+def _tak_sso_authentik_removed(plog):
+    """Authentik was uninstalled: its database (and our provider) is gone. Take the block out of TAK Server."""
+    try:
+        if _tak_sso_setting().get('enabled'):
+            plog('Single sign-on was on: removing the TAK Server sign-in block (Authentik is gone) ...')
+            return _tak_sso_turn_off(plog, reason='authentik uninstalled', lock_wait=300)
+    except Exception as e:
+        plog(f'single sign-on clean-up error (non-fatal): {_tak_sso_why(e)}')
+    return None
+
+
+def _tak_sso_boot_converge():
+    """Console start (Update Now ends here): put CoreConfig.xml and Authentik back to the saved setting.
+    A daemon thread, because a restart takes minutes and must never delay the console. When Authentik is
+    not ready yet (a reboot starts it after TAK Server), it asks again a few times instead of giving up."""
+    def run():
+        try:
+            if not _tak_sso_setting().get('enabled'):
+                return
+            say = lambda m: print(f'Startup migration: single sign-on: {m}', flush=True)
+            time.sleep(90)          # Authentik and TAK Server are still starting at boot
+            for attempt in range(8):
+                res = _tak_sso_converge(say, trigger='boot')
+                if res.get('ok') or not str(res.get('message', '')).startswith('Authentik'):
+                    return          # done, or something retrying cannot fix (no certificate, unreadable file, ...)
+                say(f'Authentik not ready yet ({attempt + 1}/8); asking again in 2 minutes')
+                time.sleep(120)
+        except Exception as e:
+            print(f'Startup migration: single sign-on error (non-fatal): {_tak_sso_why(e)}', flush=True)
+    threading.Thread(target=run, daemon=True, name='tak-sso-converge').start()
+
+
+def _tak_sso_reassert_async(reason):
+    """After a CoreConfig writer ran (LDAP connect or resync): when the button is on, check the block is still
+    there and put it back if a writer dropped it. A thread, so the writer's caller never waits. No-op when off."""
+    try:
+        if not _tak_sso_setting().get('enabled'):
+            return
+        threading.Thread(target=lambda: _tak_sso_converge(lambda m: print(f'single sign-on ({reason}): {m}', flush=True), trigger=reason),
+                         daemon=True, name='tak-sso-reassert').start()
+    except Exception:
+        pass
+
+
+_tak_sso_job_lock = threading.Lock()
+
+
+def _tak_sso_run_job(action):
+    """Run enable/disable in a thread; the page polls /api/takserver/sso/status for the log.
+    Returns False when a job is already running (the check and the claim are one step)."""
+    def plog(m):
+        _tak_sso_job['log'].append(str(m).rstrip()[:300])
+        del _tak_sso_job['log'][:-200]
+
+    def run():
+        try:
+            res = _tak_sso_converge(plog, trigger='button', turn_on=True) if action == 'enable' else _tak_sso_turn_off(plog)
+            _tak_sso_job.update({'ok': bool(res.get('ok')), 'message': res.get('message', '')})
+        except Exception as e:
+            _tak_sso_job.update({'ok': False, 'message': _tak_sso_why(e)})
+        finally:
+            _tak_sso_job['running'] = False
+    with _tak_sso_job_lock:
+        if _tak_sso_job['running']:
+            return False
+        _tak_sso_job.update({'running': True, 'log': [], 'ok': None, 'message': '', 'action': action, 'started': time.time()})
+    threading.Thread(target=run, daemon=True, name='tak-sso-' + action).start()
+    return True
+
+
+@app.route('/api/takserver/sso/status')
+@login_required
+def takserver_sso_status():
+    # the job is read FIRST: a job that ends between the two reads then shows its final state, never a stale "off"
+    job = {k: _tak_sso_job[k] for k in ('running', 'ok', 'message', 'action')}
+    job['log'] = list(_tak_sso_job['log'][-40:])
+    st = _tak_sso_page_state()
+    st['job'] = job
+    return jsonify(st)
+
+
+@app.route('/api/takserver/sso/enable', methods=['POST'])
+@login_required
+def takserver_sso_enable():
+    if _tak_sso_job['running']:
+        return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
+    st = _tak_sso_page_state()
+    if st.get('state') != 'off':
+        return jsonify({'ok': False, 'error': st.get('reason_text') or 'Single sign-on cannot be turned on here.'}), 400
+    if not _tak_sso_run_job('enable'):
+        return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
+    return jsonify({'ok': True, 'started': True})
+
+
+@app.route('/api/takserver/sso/disable', methods=['POST'])
+@login_required
+def takserver_sso_disable():
+    if _tak_sso_job['running']:
+        return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
+    if not _tak_sso_setting().get('enabled'):
+        return jsonify({'ok': False, 'error': 'Single sign-on is not turned on by infra-TAK.'}), 400
+    if not _tak_sso_run_job('disable'):
+        return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
+    return jsonify({'ok': True, 'started': True})
 
 
 def _heal_coreconfig_updateinterval_ms(log=None):
@@ -96374,6 +96983,7 @@ def _apply_ldap_to_coreconfig():
         r = subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, text=True, timeout=240)
     if r.returncode != 0:
         return False, f'CoreConfig patched but TAK Server restart failed: {r.stderr.strip()[:120]}'
+    _tak_sso_reassert_async('ldap-apply')   # ops #1550: a writer just ran; keep the sign-in block
     return True, 'LDAP connected — CoreConfig patched and TAK Server restarted.'
 
 
@@ -133672,6 +134282,15 @@ def _startup_migrations():
             )
         except Exception as _cp_err:
             print(f"Startup migration: CoreConfig LDAP connection-pool error (non-fatal): {_cp_err}")
+
+        # ops #1550 — one Authentik sign-in for TAK Server. Does nothing on a box where the button was
+        # never pressed (no read, no write, no restart). On a box that pressed it, puts the <oauth> block,
+        # the Authentik provider and the allowlist back to the saved setting; TAK Server restarts only if
+        # something really changed. Runs in a thread: a restart takes minutes.
+        try:
+            _tak_sso_boot_converge()
+        except Exception as _sso_err:
+            print(f"Startup migration: single sign-on error (non-fatal): {_sso_err}")
 
         # v0.9.29 — self-heal mediamtx-webeditor writable paths on existing installs
         # that pre-date the deploy-time chown. The upstream mediamtx_config_editor.py
