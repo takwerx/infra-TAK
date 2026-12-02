@@ -114714,6 +114714,22 @@ def _tak58_s1_run_upgrade_db(s1, say, timeout=6 * 3600):
     return int(m.group(1)) if m else None
 
 
+def _tak58_db_tls_expected():
+    """Does this deployment use database TLS? True when CoreConfig says sslEnabled="true" or a
+    database certificate is saved (the same two signals `_split_db_restore_after_db_package`
+    uses). Never raises; unknown reads as False so a box that never had TLS is not failed."""
+    try:
+        cfg = _get_tak_deployment_config(load_settings())
+        if (cfg.get('database', {}).get('ssl_root_cert_pem') or '').strip().startswith('-----BEGIN CERTIFICATE-----'):
+            return True
+    except Exception:
+        pass
+    try:
+        return 'sslEnabled="true"' in (_read_priv('/opt/tak/CoreConfig.xml') or '')
+    except Exception:
+        return False
+
+
 def _tak58_s1_carry_db_tls(s1, say):
     """Carry infra-TAK's database TLS from the OLD cluster onto the freshly upgraded one.
 
@@ -114743,7 +114759,11 @@ def _tak58_s1_carry_db_tls(s1, say):
 set -u
 OLDCONF=$(grep -l '# infra-TAK-dbtls' /etc/postgresql/*/main/postgresql.conf \
                                       /var/lib/pgsql/*/data/postgresql.conf 2>/dev/null | head -1)
-if [ -z "$OLDCONF" ]; then echo "TLSCARRY: no infra-TAK-dbtls block anywhere — nothing to carry"; exit 0; fi
+if [ -z "$OLDCONF" ]; then
+  echo "TLSCARRY: no infra-TAK-dbtls block anywhere — nothing to carry"
+  echo "TLSCARRY-NEWSSL=$(sudo -u postgres psql -tAX -c "select current_setting('ssl')" 2>/dev/null | tail -1)"
+  exit 0
+fi
 OLDCRT=$(grep -E "^ssl_cert_file.*# infra-TAK-dbtls" "$OLDCONF" | sed -E "s/.*=\s*'([^']+)'.*/\1/")
 OLDKEY=$(grep -E "^ssl_key_file.*# infra-TAK-dbtls"  "$OLDCONF" | sed -E "s/.*=\s*'([^']+)'.*/\1/")
 OLDHBA=$(dirname "$OLDCONF")/pg_hba.conf
@@ -114751,7 +114771,12 @@ NEWCONF=$(sudo -u postgres psql -tAX -c 'SHOW config_file' 2>/dev/null | tail -1
 NEWHBA=$(sudo -u postgres psql -tAX -c 'SHOW hba_file' 2>/dev/null | tail -1)
 NEWDATA=$(sudo -u postgres psql -tAX -c 'SHOW data_directory' 2>/dev/null | tail -1)
 [ -n "$NEWCONF" ] && [ -n "$NEWDATA" ] || { echo "TLSCARRY-FAIL: could not ask the new cluster where its config lives"; exit 1; }
-[ "$NEWCONF" = "$OLDCONF" ] && { echo "TLSCARRY: new cluster already carries the block"; exit 0; }
+if [ "$NEWCONF" = "$OLDCONF" ]; then
+  # a retry: the new cluster already has the block. Say what the running server says.
+  echo "TLSCARRY: new cluster already carries the block"
+  echo "TLSCARRY-SSL=$(sudo -u postgres psql -tAX -c "select current_setting('ssl')" 2>/dev/null | tail -1)"
+  exit 0
+fi
 [ -f "$OLDCRT" ] && [ -f "$OLDKEY" ] || { echo "TLSCARRY-FAIL: cert/key missing at $OLDCRT / $OLDKEY"; exit 1; }
 sudo install -o postgres -g postgres -m 644 "$OLDCRT" "$NEWDATA/$(basename "$OLDCRT")"
 sudo install -o postgres -g postgres -m 600 "$OLDKEY" "$NEWDATA/$(basename "$OLDKEY")"
@@ -114789,7 +114814,12 @@ if [ -z "$SSLNOW" ]; then
 fi
 echo "TLSCARRY-SSL=$SSLNOW"
 '''
-    ok, out = _ssh_probe(s1, script, timeout=300)
+    # ops #1645: the WHOLE script runs as root. The old config and the cert/key sit in
+    # postgres-only (0600 / 0700) places, so a plain `grep -l ... 2>/dev/null` and `[ -f ]` as a
+    # sudo SSH user found nothing, and "nothing to carry" was counted as success. `sudo` is
+    # only added when the SSH user is not already root.
+    ok, out = _ssh_probe(s1, 'SU=; [ "$(id -u)" = 0 ] || SU=sudo; $SU bash -c %s' % shlex.quote(script),
+                         timeout=300)
     for line in (out or '').strip().splitlines():
         if line.strip().startswith('TLSCARRY'):
             say('    ' + line.strip()[:170])
@@ -114797,6 +114827,16 @@ echo "TLSCARRY-SSL=$SSLNOW"
         say('  ✓ Database TLS restored on the new cluster.')
         return True
     if 'nothing to carry' in (out or ''):
+        _newssl = re.search(r'TLSCARRY-NEWSSL=(\S*)', out or '')
+        if _newssl and _newssl.group(1) == 'on':
+            say('  ✓ The new cluster already has TLS on — nothing to carry.')
+            return True
+        if _tak58_db_tls_expected():
+            say('  ✗ The old cluster shows no infra-TAK database TLS block, but TAK Server is set up '
+                'to use database TLS (CoreConfig sslEnabled="true" or a saved certificate) and the '
+                'new cluster has ssl off. That is not "nothing to carry": TAK Server would not be '
+                'able to connect.')
+            return False
         say('  This deployment does not use infra-TAK database TLS — nothing to carry.')
         return True
     say('  ✗ Could not restore the database TLS on the new cluster. TAK Server requires it '
