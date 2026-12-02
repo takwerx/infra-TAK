@@ -205,6 +205,75 @@ def test_console_start_tightens_each_secret_file_in_both_homes():
     assert 'if could_read and not _console_can_read(path):' in src
 
 
+def _run_harden(tmp_path, foreign=()):
+    """Run the console-start hardening on a made-up pair of homes. `foreign` holds paths that
+    behave like a file another account owns: the console's own open() works only while the
+    file is world-readable, the chown is refused, and a read through the broker works."""
+    import builtins
+    home, root = tmp_path / 'home', tmp_path / 'root'
+    src = _fn('_harden_sensitive_permissions')
+    homes = "('/home/takwerx', '/root')"
+    assert src.count(homes) >= 2
+    src = src.replace(homes, repr((str(home), str(root))))
+    foreign = {str(p) for p in foreign}
+
+    def fake_open(path, *a, **k):
+        if str(path) in foreign and not _mode(path) & 0o004:
+            raise PermissionError(13, 'Permission denied', str(path))
+        return builtins.open(path, *a, **k)
+
+    def fake_run(cmd, **k):
+        done = types.SimpleNamespace(returncode=0, stdout='', stderr='')
+        if cmd[0] == 'stat':
+            if os.path.exists(cmd[-1]):
+                done.stdout = '%o\n' % _mode(cmd[-1])
+            else:
+                done.returncode = 1
+        elif cmd[0] == 'chown':
+            done.returncode = 1
+        elif cmd[0] == 'chmod':
+            for p in cmd[2:]:
+                os.chmod(p, int(cmd[1], 8))
+        return done
+
+    said = []
+    ns = {'os': os, 'subprocess': types.SimpleNamespace(run=fake_run), 'open': fake_open,
+          '_sudo_wrap': lambda c: c, '_read_priv': lambda p: 'bytes through the broker',
+          'MODULE_SECRET_FILES': ast.literal_eval(_assign('MODULE_SECRET_FILES').split('=', 1)[1].strip()),
+          '_authentik_tighten_compose_copies': lambda d, priv_chmod=None: 0}
+    exec(compile(src, 'app.py:_harden_sensitive_permissions', 'exec'), ns)
+    fixed = ns['_harden_sensitive_permissions'](plog=said.append)
+    return fixed, said
+
+
+def test_console_start_tightens_a_secret_file_the_console_owns(tmp_path):
+    cfg = tmp_path / 'home' / 'netbird' / 'config.yaml'
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('authSecret: "abc"\n')
+    os.chmod(cfg, 0o644)
+    fixed, said = _run_harden(tmp_path)
+    assert _mode(cfg) == 0o600
+    assert fixed == [f'{cfg} 644->600']
+    assert not any('NOT hardened' in s for s in said)
+
+
+def test_a_secret_file_the_console_can_no_longer_open_gets_its_old_mode_back(tmp_path):
+    # The console reads these four files with a plain open() (NetBird's authSecret on a
+    # redeploy: unreadable there means a new secret). A file another account owns, where the
+    # chown did not take, would be 600 and readable only through the broker.
+    cfg = tmp_path / 'home' / 'netbird' / 'config.yaml'
+    compose = tmp_path / 'home' / 'webodm' / 'docker-compose.yml'
+    for p in (cfg, compose):
+        p.parent.mkdir(parents=True)
+        p.write_text('secret\n')
+        os.chmod(p, 0o644)
+    fixed, said = _run_harden(tmp_path, foreign=[cfg])
+    assert _mode(cfg) == 0o644                      # put back: the console still reads it
+    assert _mode(compose) == 0o600                  # the console's own file is tightened
+    assert fixed == [f'{compose} 644->600']
+    assert any('NOT hardened' in s and str(cfg) in s and 'REVERTED' in s for s in said)
+
+
 def test_netbird_config_is_0600_from_the_first_byte(tmp_path):
     ns = _load('_open_secret_w', '_netbird_write_compose',
                _netbird_write_ca_override=lambda d: None,

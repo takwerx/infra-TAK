@@ -16877,17 +16877,29 @@ def _harden_sensitive_permissions(plog=None):
         different questions and only the read answers the second one. Contents
         are discarded immediately — these are secret files, nothing is logged.
         """
-        try:
-            with open(path, 'rb') as f:
-                f.read(1)
+        if _console_reads_directly(path):
             return True
-        except OSError:
-            pass
         try:
             _read_priv(path)
             return True
         except Exception:
             return False
+
+    def _console_reads_directly(path):
+        """A plain open() by this process, no broker. ops #1530: the module secret files
+        are read that way (NetBird's authSecret on a redeploy, the compose rewrites)."""
+        try:
+            with open(path, 'rb') as f:
+                f.read(1)
+            return True
+        except OSError:
+            return False
+
+    # ops #1530: for these a broker read is not enough. If the console itself read the file
+    # before the chmod and cannot after it (a file another account owns, and the chown below
+    # did not take), the mode goes back.
+    direct_readers = {f'{home}/{rel}' for home in ('/home/takwerx', '/root')
+                      for rel in MODULE_SECRET_FILES}
 
     targets = []
     # ── /opt/tak/certs is DELIBERATELY NOT hardened ───────────────────────────
@@ -16946,16 +16958,23 @@ def _harden_sensitive_permissions(plog=None):
                 my_home = os.path.realpath(_me.pw_dir)
                 if os.path.realpath(path).startswith(my_home + os.sep) \
                         and os.stat(path).st_uid != _me.pw_uid:
-                    subprocess.run(_sudo_wrap(['chown', f'{_me.pw_name}:{_me.pw_name}', path]),
-                                   capture_output=True, timeout=15)
-                    fixed.append(f'{path} owner->{_me.pw_name}')
+                    _co = subprocess.run(_sudo_wrap(['chown', f'{_me.pw_name}:{_me.pw_name}', path]),
+                                         capture_output=True, timeout=15)
+                    if _co.returncode == 0:      # ops #1530: say it only when it happened
+                        fixed.append(f'{path} owner->{_me.pw_name}')
             except Exception:
                 pass
             # Only tighten. Never widen a mode an operator deliberately narrowed.
             if int(cur, 8) & ~int(want, 8):
                 could_read = _console_can_read(path)
+                read_direct = path in direct_readers and _console_reads_directly(path)
                 c = subprocess.run(_sudo_wrap(['chmod', want, path]), capture_output=True, timeout=15)
                 if c.returncode != 0:
+                    continue
+                if read_direct and not _console_reads_directly(path):
+                    subprocess.run(_sudo_wrap(['chmod', cur, path]), capture_output=True, timeout=15)
+                    blocked.append(f'{path} ({cur}->{want} REVERTED: the console reads this file '
+                                   f'itself and another account owns it)')
                     continue
                 # ── The guard ────────────────────────────────────────────────
                 # W7 has now twice tightened a path something legitimately reads:
