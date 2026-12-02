@@ -58449,6 +58449,10 @@ def hands_off_set_api():
     settings[_ho.SETTINGS_KEY] = _ho.with_state(settings, key, body['on'])
     save_settings(settings)
     synced = _hands_off_sync_guarddog(settings)
+    try:
+        _update_boot_stagger_service()   # the boot unit leaves a hands-off module out (and puts it back when OFF)
+    except Exception as e:
+        print(f"Hands off: could not refresh the boot sequencer: {e}", flush=True)
     print(f"Hands off: {_ho.MODULES[key]} {'ON' if body['on'] else 'OFF'} (operator)", flush=True)
     return jsonify({'success': True, 'module': key, 'on': body['on'], 'guarddog_synced': bool(synced)})
 
@@ -71036,6 +71040,13 @@ def _update_boot_stagger_service():
             ('CloudTAK DB', ['cloudtak-postgis-1'], 5),
             ('CloudTAK', ['cloudtak-api-1', 'cloudtak-tiles-1', 'cloudtak-events-1', 'cloudtak-store-1', 'cloudtak-media-1'], 0),
         ]
+        # ops #1273: this unit stops and starts these containers at every boot. For a module the operator set to
+        # "hands off" that is the automatic work the switch promises not to do (found on a real reboot: all three
+        # stopped modules were running again 65 s after boot), so such a module is left out of the unit. Docker's
+        # own restart policy then decides, as on a box without infra-TAK. The hands-off switch rewrites this unit.
+        _BOOT_GROUP_MODULE = {'Authentik DB': 'authentik', 'Authentik': 'authentik', 'Authentik LDAP': 'authentik',
+                              'TAK Portal': 'takportal', 'CloudTAK DB': 'cloudtak', 'CloudTAK': 'cloudtak'}
+        BOOT_ORDER = [g for g in BOOT_ORDER if not _module_hands_off(_BOOT_GROUP_MODULE.get(g[0], ''))]
         existing = set()
         r = subprocess.run(_sudo_wrap(['docker', 'ps', '-a', '--format', '{{.Names}}']), capture_output=True, text=True, timeout=10)
         if r.returncode == 0:
