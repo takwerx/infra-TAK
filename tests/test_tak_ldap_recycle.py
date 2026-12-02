@@ -417,6 +417,7 @@ class Box:
             'TAK_CONTAINER': 'takserver',
             '_coreconfig_has_ldap': lambda: box.coreconfig,
             'load_settings': lambda: box.settings,
+            '_remote_authentik_cfg': lambda: None,       # ops #1613: Authentik is on this box
             'save_settings': lambda s: box.settings.update(s),
             '_get_authentik_env_value': lambda s, k: SA_PASS if k == 'AUTHENTIK_BOOTSTRAP_LDAPSERVICE_PASSWORD' else None,
             '_ensure_ldapsearch': lambda: True,
@@ -456,7 +457,7 @@ class Box:
         ns['_tak_ldap_recycle_lock'] = threading.Lock()
         for name in ('_epoch_from_rfc3339', '_docker_started_epoch', '_tak_started_epoch', '_tak_wait_ready', '_tak_api_only_restart',
                      '_tak_ldap_recycle_request', '_tak_recycle_after_ldap_outage',
-                     '_authentik_ldap_sa_group_probe', '_authentik_ldap_sa_groups_settle',
+                     '_ldap_outpost_url', '_authentik_ldap_sa_group_probe', '_authentik_ldap_sa_groups_settle',
                      '_ldap_filter_escape', '_ldap_users_tak_groups', '_ldap_users_tak_group_counts',
                      '_tak_file_users', '_subscription_num',
                      '_tak_device_usernames', '_tak_client_sessions', '_tak_client_sessions_wait',
