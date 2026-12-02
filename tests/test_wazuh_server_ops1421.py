@@ -583,9 +583,9 @@ def test_prune_removes_only_old_rotated_wazuh_logs_and_follows_no_link(tree):
     old = time.time() - 20 * 86400
     keep = {'ossec-alerts-30.json.gz', 'ossec-alerts-30.log.gz'}
     gone = {'ossec-alerts-01.json.gz', 'ossec-alerts-01.log.gz', 'ossec-alerts-01.json.sum'}
-    for n in gone | keep | {'notes.txt', 'ossec-alerts-01.txt'}:
+    for n in gone | keep | {'notes.txt', 'ossec-alerts-01.txt', 'ossec-alerts-01.json.gz\n'}:
         (month / n).write_text('x' * 100)
-    for n in gone | {'notes.txt', 'ossec-alerts-01.txt'}:
+    for n in gone | {'notes.txt', 'ossec-alerts-01.txt', 'ossec-alerts-01.json.gz\n'}:
         os.utime(month / n, (old, old))
     outside = tree.tmp / 'outside'
     outside.mkdir()
@@ -596,7 +596,7 @@ def test_prune_removes_only_old_rotated_wazuh_logs_and_follows_no_link(tree):
     r = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'prune'})
     assert r['ok'] and r['files'] == 3
     left = {p.name for p in month.iterdir()}
-    assert left == keep | {'notes.txt', 'ossec-alerts-01.txt'}
+    assert left == keep | {'notes.txt', 'ossec-alerts-01.txt', 'ossec-alerts-01.json.gz\n'}   # a name with a trailing newline is not Wazuh's
     assert victim.exists()
 
 

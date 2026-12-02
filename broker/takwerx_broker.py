@@ -8523,7 +8523,7 @@ def _wsrv_read_alerts():
     return {'ok': True, 'lines': keep[-200:], 'dropped': len(lines) - len(keep)}
 
 
-_WSRV_LOG_RE = re.compile(r'^ossec-(alerts|archive|firewall)-\d\d\.(json|log)(\.gz|\.sum)?$')
+_WSRV_LOG_RE = re.compile(r'ossec-(alerts|archive|firewall)-\d\d\.(json|log)(\.gz|\.sum)?')    # used with fullmatch
 
 
 def _wsrv_prune_dir(dfd, cutoff, depth, counts):
@@ -8541,7 +8541,7 @@ def _wsrv_prune_dir(dfd, cutoff, depth, counts):
                 _wsrv_prune_dir(sub, cutoff, depth + 1, counts)
             finally:
                 os.close(sub)
-        elif stat.S_ISREG(st.st_mode) and _WSRV_LOG_RE.match(name) and st.st_mtime < cutoff:
+        elif stat.S_ISREG(st.st_mode) and _WSRV_LOG_RE.fullmatch(name) and st.st_mtime < cutoff:
             try:
                 os.unlink(name, dir_fd=dfd)
                 counts[0] += 1
