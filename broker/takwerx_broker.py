@@ -7548,6 +7548,8 @@ WSRV_ARCHES = ('x86_64',)            # arm64 images exist but no box has run the
 WSRV_MIN_RAM_MB = 8192               # Wazuh's table for server + indexer + dashboard on one host
 WSRV_MIN_DISK_GB = 30               # free; the indexer stops writing at 10 GB free, so at least 20 GB to work in
 WSRV_WINDOW_SECONDS = 15 * 60        # port 1515 stays open this long after enroll_open
+WSRV_WATCH_SECONDS = 60              # the broker checks the open window and the guard rules this often (Security W2, W6)
+WSRV_GUARD_CHAINS = ((1514, 'INFRATAK-WAZUHEV'), (1515, 'INFRATAK-WAZUHENR'))
 WSRV_LOG_KEEP_DAYS = 14
 WSRV_MAX_ALLOW = 64
 WSRV_ALERTS_MAX_BYTES = 256 * 1024
@@ -8057,6 +8059,18 @@ def _wsrv_preflight():
     docker_ok = bool(r and r.returncode == 0 and (r.stdout or '').strip())
     if not docker_ok:
         problems.append('Docker is not installed or not running on this server')
+    # Security W2: the port guard is iptables rules in DOCKER-USER. Without iptables, or with Docker's
+    # nftables firewall backend (that chain is not used there), the guard would do nothing and the
+    # ports would be open to everybody. Refuse in plain words instead of installing a guard that guards nothing.
+    if not shutil.which('iptables', path=BROKER_TRUSTED_PATH):
+        problems.append('the iptables command is missing; the Wazuh server needs it to keep ports 1514 and 1515 '
+                        'closed to other computers')
+    elif docker_ok:
+        fb, _ = _wsrv_docker(['info', '--format', '{{.FirewallBackend.Driver}}'], 30)
+        driver = (fb.stdout or '').strip().lower() if (fb is not None and fb.returncode == 0) else ''
+        if driver.startswith('nft'):
+            problems.append('Docker on this server uses the nftables firewall; the Wazuh server port guard needs '
+                            'the iptables one, so it would not protect ports 1514 and 1515')
     have = _wsrv_containers() if docker_ok else {}
     for port in (1514, 1515):
         if _wsrv_port_busy(port) and not have:
@@ -8399,17 +8413,61 @@ def _wsrv_restart_manager():
     return True, ''
 
 
+def _wsrv_guard_missing():
+    """Ports whose guard is NOT in force right now (Security W2). `systemctl is-active` is no proof:
+    the guard unit is a one-shot, so it stays "active" after a firewall reload wiped its rules.
+    So ask iptables itself: the jump in DOCKER-USER and the closing DROP of each chain."""
+    missing = []
+    for port, chain in WSRV_GUARD_CHAINS:
+        jump = ['iptables', '-w', '-C', 'DOCKER-USER', '-p', 'tcp', '-m', 'conntrack',
+                '--ctorigdstport', str(port), '--ctdir', 'ORIGINAL', '-j', chain]
+        drop = ['iptables', '-w', '-C', chain, '-j', 'DROP']
+        ok = True
+        for argv in (jump, drop):
+            r, _ = _wazuh_run(argv, 30)
+            if r is None or r.returncode != 0:
+                ok = False
+        if not ok:
+            missing.append(port)
+    return missing
+
+
+def _wsrv_guard_repair(cont, window_open, enr):
+    """Put the guard back when rules are missing, from the lists the guard script holds. Only for a
+    server that is installed and has containers; after Remove the guard is gone on purpose.
+    Returns (still_missing, repaired). A box with no Wazuh containers pays nothing: no iptables call."""
+    if not cont or not os.path.isfile(os.path.join(WSRV_HOME, 'secrets', '.complete')):
+        return [], False
+    missing = _wsrv_guard_missing()
+    if not missing:
+        return [], False
+    ev, _, _ = _wsrv_state_lists()
+    ok, _why = _wsrv_apply_guard(ev, enr if window_open else [])
+    again = _wsrv_guard_missing() if ok else missing
+    if AUDIT:
+        AUDIT.info(json.dumps({'op': 'wazuh_server', 'verdict': 'INFO' if not again else 'ERROR',
+                               'summary': f'port guard rules were missing for {missing}; '
+                                          f'{"put back" if not again else "could NOT be put back"}'}))
+    return again, not again
+
+
 def _wsrv_status():
     ev, enr, started = _wsrv_state_lists()
     now = int(time.time())
     window_open = bool(enr) and started > 0 and now - started <= WSRV_WINDOW_SECONDS
     closed_now = False
     if enr and not window_open:          # the window ran out (or the console never closed it)
-        res = _wsrv_enroll_close({})
+        with _WSRV_LOCK:
+            res = _wsrv_enroll_close({})
         closed_now = bool(res.get('ok'))
         enr = [] if closed_now else enr
     cont = _wsrv_containers()
     problems = []
+    guard_missing, guard_repaired = _wsrv_guard_repair(cont, window_open, enr)
+    if guard_missing:
+        problems.append('the port guard is not in force for port ' +
+                        ' and '.join(str(p) for p in guard_missing) +
+                        ' (a firewall reload or a Docker restart removed it, and it could not be put back)')
     if not _wsrv_home_ok():
         problems.append('the Wazuh server folder is missing or not owned by root')
     leaked = []
@@ -8435,7 +8493,8 @@ def _wsrv_status():
             'complete': os.path.isfile(os.path.join(WSRV_HOME, 'secrets', '.complete')),
             'containers': cont, 'allow': ev, 'enroll_open': window_open, 'enroll_addresses': enr,
             'enroll_seconds_left': max(0, WSRV_WINDOW_SECONDS - (now - started)) if window_open else 0,
-            'enroll_closed_now': closed_now, 'guard': guard, 'sysctl_ok': sysctl_ok,
+            'enroll_closed_now': closed_now, 'guard': guard, 'guard_rules_missing': guard_missing,
+            'guard_repaired': guard_repaired, 'sysctl_ok': sysctl_ok,
             'disk_free_gb': _wsrv_free_gb('/opt'), 'ram_free_mb': _wsrv_meminfo_mb(),
             'problems': problems}
 
@@ -8629,6 +8688,47 @@ def _wsrv_uninstall(req):
     return {'ok': True, 'steps': steps}
 
 
+_WSRV_LOCK = threading.RLock()          # one enroll_open, enroll_close or watch pass at a time
+_WSRV_WATCH = {'started': False}
+
+
+def _wsrv_watch_once():
+    """One pass of the broker's own watch (Security W2 and W6). Reading status closes a sign-up window
+    that ran out and puts missing port-guard rules back, so a console that is stopped, crashed or
+    slow never leaves port 1515 open past 15 minutes, and a firewall reload never leaves a port
+    unguarded for long. A box with no Wazuh server pays one file check."""
+    if not os.path.isfile(os.path.join(WSRV_HOME, 'secrets', '.complete')):
+        return None
+    with _WSRV_LOCK:
+        st = _wsrv_status()
+    if AUDIT and (st.get('enroll_closed_now') or st.get('guard_repaired')):
+        AUDIT.info(json.dumps({'op': 'wazuh_server', 'verdict': 'INFO',
+                               'summary': 'broker watch: ' + ('closed the sign-up window that ran out; '
+                                                              if st.get('enroll_closed_now') else '') +
+                                          ('put the port guard rules back' if st.get('guard_repaired') else '')}))
+    return st
+
+
+def _wsrv_watch():
+    while True:
+        try:
+            _wsrv_watch_once()
+        except Exception as e:  # noqa: BLE001 — the watch must outlive one bad pass
+            if AUDIT:
+                AUDIT.info(json.dumps({'op': 'wazuh_server', 'verdict': 'ERROR',
+                                       'summary': f'broker watch failed: {e}'[:300]}))
+        time.sleep(WSRV_WATCH_SECONDS)
+
+
+def _wsrv_watch_start():
+    with _WSRV_LOCK:
+        if _WSRV_WATCH['started']:
+            return False
+        _WSRV_WATCH['started'] = True
+    threading.Thread(target=_wsrv_watch, daemon=True, name='wazuh-server-watch').start()
+    return True
+
+
 def _do_wazuh_server(req):
     action = req['action']
     if action == 'preflight':
@@ -8644,9 +8744,11 @@ def _do_wazuh_server(req):
     if action == 'status':
         return _wsrv_status()
     if action == 'enroll_open':
-        return _wsrv_enroll_open(req)
+        with _WSRV_LOCK:
+            return _wsrv_enroll_open(req)
     if action == 'enroll_close':
-        return _wsrv_enroll_close(req)
+        with _WSRV_LOCK:
+            return _wsrv_enroll_close(req)
     if action == 'allow':
         return _wsrv_allow(req)
     if action == 'read_alerts':
@@ -11411,6 +11513,7 @@ def serve():
     _audit_clean_window_cached()   # warm the readiness cache so the first ping is fast
     _etl_listener_start()          # no-op unless the ETL Runner created its user (v10.4.0)
     _etl_egress_watch_start()      # re-asserts the ETL egress block while it is configured (W5)
+    _wsrv_watch_start()            # closes a Wazuh sign-up window that ran out, re-asserts its port guard (ops #1421)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

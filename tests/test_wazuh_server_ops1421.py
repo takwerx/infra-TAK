@@ -290,14 +290,23 @@ def tree(tmp_path, monkeypatch):
     monkeypatch.setattr(B.os, 'fchown', lambda *a, **k: None)
     monkeypatch.setattr(B.os, 'chown', lambda *a, **k: None)
     calls = []
-    state = {'containers': '', 'hash_fail': False}
+    state = {'containers': '', 'hash_fail': False, 'rules_missing': False, 'rules_stuck': False,
+             'fw_backend': 'iptables', 'no_iptables': False}
+    real_which = shutil.which
+    monkeypatch.setattr(B.shutil, 'which', lambda name, *a, **k: (None if state['no_iptables'] else '/usr/sbin/iptables')
+                        if name == 'iptables' else real_which(name, *a, **k))
 
     def fake_run(argv, timeout=120):
         calls.append(list(argv))
         out = ''
         rc = 0
         if argv[0] == 'docker' and argv[1] == 'info':
-            out = '27.3.1\n'
+            out = (state['fw_backend'] + '\n') if any('FirewallBackend' in a for a in argv) else '27.3.1\n'
+        elif argv[0] == 'iptables' and '-C' in argv:           # is the guard rule in force right now?
+            rc = 1 if state['rules_missing'] else 0
+        elif argv[:3] == ['systemctl', 'restart', B.WSRV_GUARD_UNIT_NAME]:   # the guard script runs again
+            if not state['rules_stuck']:
+                state['rules_missing'] = False
         elif argv[0] == 'docker' and argv[1] == 'ps':
             out = state['containers']
         elif argv[0] == 'docker' and argv[1] == 'run':          # the hash tool
@@ -510,6 +519,94 @@ def test_status_names_a_file_that_holds_a_wazuh_default_password(tree):
     p.write_text(p.read_text() + 'API_PASSWORD=MyS3cr37P450r.*-\n')
     st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
     assert st['problems'] and 'secrets/manager.env' in st['problems'][0]
+
+
+# ── Security W2 and W6 (ops #1422, Dec 2): the guard is checked live; the broker closes a window itself ──
+
+RUNNING = ''.join(f'infratak-wazuh-{n}|running|Up 5 minutes\n' for n in ('indexer', 'manager', 'dashboard'))
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_status_asks_iptables_not_systemd_and_puts_back_rules_a_firewall_reload_removed(tree):
+    assert _install()['ok']
+    tree.state['containers'] = RUNNING
+    st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
+    assert st['guard_rules_missing'] == [] and st['guard_repaired'] is False and st['problems'] == []
+    checks = [c for c in tree.calls if c[:1] == ['iptables'] and '-C' in c]
+    assert any('--ctorigdstport' in c and '1514' in c for c in checks), 'no live check of the 1514 rule'
+    assert any('--ctorigdstport' in c and '1515' in c for c in checks), 'no live check of the 1515 rule'
+    assert any(c[-2:] == ['-j', 'DROP'] for c in checks), 'the closing DROP of the chain is not checked'
+    # a firewall reload wipes the rules; the unit still says "active" (it is a one-shot)
+    tree.state['rules_missing'] = True
+    n = len([c for c in tree.calls if c[:3] == ['systemctl', 'restart', B.WSRV_GUARD_UNIT_NAME]])
+    st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
+    assert st['guard'] == 'active' and st['guard_repaired'] is True and st['guard_rules_missing'] == []
+    assert len([c for c in tree.calls if c[:3] == ['systemctl', 'restart', B.WSRV_GUARD_UNIT_NAME]]) == n + 1
+    assert st['problems'] == []
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_status_fails_loudly_when_the_guard_cannot_be_put_back(tree):
+    assert _install()['ok']
+    tree.state.update(containers=RUNNING, rules_missing=True, rules_stuck=True)
+    st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
+    assert st['guard_rules_missing'] == [1514, 1515] and st['guard_repaired'] is False
+    assert st['problems'] and 'port guard is not in force for port 1514 and 1515' in st['problems'][0]
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_a_box_with_no_wazuh_containers_pays_no_iptables_call_and_gets_no_guard(tree):
+    assert _install()['ok']
+    tree.state['rules_missing'] = True                  # no containers: the guard is gone on purpose after Remove
+    n = len([c for c in tree.calls if c[:1] == ['iptables']])
+    st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
+    assert st['guard_rules_missing'] == [] and st['guard_repaired'] is False
+    assert len([c for c in tree.calls if c[:1] == ['iptables']]) == n
+
+
+def test_install_is_refused_without_iptables_or_on_dockers_nftables_firewall(tree):
+    tree.state['no_iptables'] = True
+    r = _install()
+    assert r['ok'] is False and 'iptables command is missing' in r['error'] and not tree.home.exists()
+    tree.state.update(no_iptables=False, fw_backend='nftables')
+    r = _install()
+    assert r['ok'] is False and 'nftables' in r['error'] and not tree.home.exists()
+    tree.state['fw_backend'] = 'iptables'
+    assert B._do_wazuh_server({'op': 'wazuh_server', 'action': 'preflight'})['ok'] is True
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_the_broker_closes_an_expired_window_with_no_console_call_at_all(tree, monkeypatch):
+    monkeypatch.setattr(B, '_wsrv_restart_manager', lambda: (True, ''))     # the real one waits up to 150 s
+    assert _install()['ok']
+    tree.state['containers'] = RUNNING
+    B._do_wazuh_server({'op': 'wazuh_server', 'action': 'enroll_open', 'addresses': ['10.0.0.5']})
+    g = pathlib.Path(tree.paths['WSRV_GUARD_SCRIPT'])
+    assert 'WAZUHENR -s 10.0.0.5' in g.read_text()
+    # still inside the 15 minutes: the watch leaves the window alone
+    assert B._wsrv_watch_once()['enroll_open'] is True and 'WAZUHENR -s 10.0.0.5' in g.read_text()
+    # the console is gone; 16 minutes later the broker's own pass closes it
+    (tree.home / 'secrets' / 'enroll-window').write_text(f'{int(time.time()) - 16 * 60}\n')
+    st = B._wsrv_watch_once()
+    assert st['enroll_closed_now'] is True and 'WAZUHENR -s' not in g.read_text()
+    assert not (tree.home / 'secrets' / 'enroll-window').exists()
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_the_broker_watch_puts_the_guard_back_without_the_console(tree):
+    assert _install()['ok']
+    tree.state.update(containers=RUNNING, rules_missing=True)
+    st = B._wsrv_watch_once()
+    assert st['guard_repaired'] is True and tree.state['rules_missing'] is False
+
+
+def test_the_watch_costs_a_box_without_the_module_nothing_and_starts_once_with_the_broker(tree):
+    n = len(tree.calls)
+    assert B._wsrv_watch_once() is None and len(tree.calls) == n
+    src = (REPO / 'broker' / 'takwerx_broker.py').read_text()
+    assert re.search(r'^    _wsrv_watch_start\(\)', src, re.M), 'serve() does not start the Wazuh server watch'
+    B._WSRV_WATCH['started'] = True
+    assert B._wsrv_watch_start() is False
 
 
 # ── G1: alerts.json is written by a container ───────────────────────────────────
