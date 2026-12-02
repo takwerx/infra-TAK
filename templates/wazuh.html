@@ -1,132 +1,171 @@
 {% extends 'base.html' %}
-{% block title %}Wazuh agent — infra-TAK{% endblock %}
+{% block title %}Wazuh Agent — infra-TAK{% endblock %}
 {% block page_css %}<style>
-*{box-sizing:border-box;margin:0;padding:0}
-.main{flex:1;padding:32px;overflow-y:auto;min-height:100vh}
-.card{background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:22px 24px;margin-bottom:20px}
-.card-title{font-size:11px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--text-dim);margin-bottom:16px}
-.btn{display:inline-flex;align-items:center;gap:6px;padding:9px 18px;border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;cursor:pointer;border:none;transition:all .2s;text-transform:none;letter-spacing:normal}
-.btn-primary{background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff}.btn-primary:hover{opacity:.9}.btn-primary:disabled{opacity:.4;cursor:not-allowed}
-.btn-danger{background:rgba(239,68,68,.1);color:var(--red);border:1px solid rgba(239,68,68,.2)}.btn-danger:hover{background:rgba(239,68,68,.2)}
-.btn-secondary{background:var(--border);color:var(--text-secondary);border:1px solid var(--border)}.btn-secondary:hover{background:#253040}
-.mono{font-family:'JetBrains Mono',monospace}
-.log-box{background:#050810;border:1px solid var(--border);border-radius:8px;padding:14px;height:260px;overflow-y:auto;font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.6;color:#94a3b8;white-space:pre-wrap}
-.url-box{background:#050810;border:1px solid var(--border);border-radius:8px;padding:12px 14px;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--cyan);word-break:break-all;line-height:1.6}
-.warn-box{background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.25);border-radius:8px;padding:12px 14px;font-size:12px;color:#f59e0b;line-height:1.6;margin-bottom:16px}
-.ok-box{background:rgba(34,197,94,.08);border:1px solid rgba(34,197,94,.25);border-radius:8px;padding:12px 14px;font-size:12px;color:#22c55e;line-height:1.6;margin-bottom:16px}
-.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
-label.f{display:block;font-size:12px;color:var(--text-secondary);margin:14px 0 6px}
-input.t,textarea.t{width:100%;background:#050810;border:1px solid var(--border);border-radius:8px;padding:10px 12px;color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:12px}
-textarea.t{height:120px}
-.src{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--border);font-size:12px;color:var(--text-secondary);line-height:1.5}
-.src small{display:block;color:var(--text-dim)}
+*{margin:0;padding:0;box-sizing:border-box}
+.section-title{font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;color:var(--text-dim);letter-spacing:2px;text-transform:uppercase;margin-bottom:16px;margin-top:24px}
+.status-banner{background:var(--bg-card);border:1px solid var(--border);border-top:none;border-radius:12px;padding:24px;margin-bottom:24px;display:flex;align-items:center;justify-content:space-between}
+.status-info{display:flex;align-items:center;gap:16px}
+.status-logo-wrap{display:flex;align-items:center;gap:10px}
+.status-name{font-family:'JetBrains Mono',monospace;font-weight:600;font-size:18px;color:var(--text-primary)}
+.status-text{font-family:'JetBrains Mono',monospace;font-size:18px;font-weight:600}
+.status-detail{font-size:13px;color:var(--text-dim);margin-top:4px}
+.controls{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.control-btn{padding:10px 20px;border:1px solid var(--border);border-radius:8px;background:var(--bg-card);color:var(--text-secondary);font-family:'JetBrains Mono',monospace;font-size:13px;cursor:pointer;transition:all 0.2s}
+.control-btn:hover{border-color:var(--border-hover);color:var(--text-primary)}
+.control-btn:disabled{opacity:.4;cursor:not-allowed}
+.control-btn.btn-stop{border-color:rgba(239,68,68,0.3)}.control-btn.btn-stop:hover{background:rgba(239,68,68,0.1);color:var(--red)}
+.control-btn.btn-start{border-color:rgba(16,185,129,0.3)}.control-btn.btn-start:hover{background:rgba(16,185,129,0.1);color:var(--green)}
+.control-btn.btn-remove{border-color:rgba(239,68,68,0.2)}.control-btn.btn-remove:hover{background:rgba(239,68,68,0.1);color:var(--red)}
+.deploy-log{background:#0c0f1a;border:1px solid var(--border);border-radius:12px;padding:20px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);max-height:400px;overflow-y:auto;line-height:1.6;white-space:pre-wrap;margin-top:16px}
+.input-field{width:100%;padding:12px 16px;background:var(--bg-surface);border:1px solid var(--border);border-radius:8px;color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:14px;outline:none;transition:border-color 0.2s}
+.input-field:focus{border-color:var(--accent)}
+textarea.input-field{height:110px;font-size:12px}
+.input-label{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-dim);margin-bottom:8px;display:block}
+.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px}
+.form-group{display:flex;flex-direction:column}
+.form-group.full{grid-column:1/-1}
+.help{font-size:12px;color:var(--text-dim);margin-top:6px;line-height:1.5}
+.card-box{background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px}
+.info-box{background:rgba(59,130,246,0.07);border:1px solid rgba(59,130,246,0.2);border-radius:10px;padding:16px;font-size:13px;color:var(--text-secondary);line-height:1.6;margin-bottom:16px}
+.warn-box{background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.25);border-radius:10px;padding:14px 16px;font-size:13px;color:#f59e0b;line-height:1.6;margin-bottom:16px}
+.ok-box{background:rgba(34,197,94,.08);border:1px solid rgba(34,197,94,.25);border-radius:10px;padding:14px 16px;font-size:13px;color:#22c55e;line-height:1.6;margin-bottom:16px}
+.config-table{width:100%;border-collapse:collapse;font-family:'JetBrains Mono',monospace;font-size:12px}
+.config-table td{padding:10px 14px;border-bottom:1px solid var(--border)}
+.config-table td:first-child{color:var(--text-dim);width:140px}
+.config-table td:last-child{color:var(--cyan)}
+.src{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px;color:var(--text-secondary);line-height:1.5;cursor:pointer}
+.src small{display:block;color:var(--text-dim);font-family:'JetBrains Mono',monospace;font-size:11px}
 .src .w{color:#f59e0b}
-.pill{display:inline-block;padding:2px 10px;border-radius:99px;font-size:11px;font-weight:600;font-family:'JetBrains Mono',monospace;margin-right:6px}
-.pill.g{background:rgba(34,197,94,.12);color:#22c55e}.pill.r{background:rgba(239,68,68,.12);color:var(--red)}.pill.y{background:rgba(245,158,11,.12);color:#f59e0b}
+.tag{display:inline-block;padding:3px 8px;border-radius:4px;font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:600;margin-right:6px}
+.tag-green{background:rgba(16,185,129,0.1);color:var(--green);border:1px solid rgba(16,185,129,0.2)}
+.tag-red{background:rgba(239,68,68,0.1);color:var(--red);border:1px solid rgba(239,68,68,0.2)}
+.tag-yellow{background:rgba(245,158,11,.12);color:#f59e0b;border:1px solid rgba(245,158,11,.25)}
+.deploy-big{padding:14px 40px;background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff;border:none;border-radius:10px;font-family:'JetBrains Mono',monospace;font-size:16px;font-weight:600;cursor:pointer}
+.deploy-big:disabled{opacity:.4;cursor:not-allowed}
+details.more{margin-bottom:16px}
+details.more summary{cursor:pointer;font-size:13px;color:var(--accent)}
+details.more p{font-size:12px;color:var(--text-dim);line-height:1.6;margin-top:10px}
+.material-symbols-outlined{font-family:'Material Symbols Outlined';font-weight:400;font-style:normal;font-size:20px;line-height:1;letter-spacing:normal;white-space:nowrap;direction:ltr;-webkit-font-smoothing:antialiased}
+.main{flex:1;min-width:0;overflow-y:auto;padding:32px}
+@media(max-width:700px){.form-grid{grid-template-columns:1fr}.status-banner{flex-direction:column;align-items:flex-start;gap:16px}}
 </style>{% endblock %}
 {% block content %}<div class="main">
-
-<div style="display:flex;align-items:center;gap:16px;margin-bottom:28px;padding-bottom:20px;border-bottom:1px solid var(--border)">
-  <span style="font-size:34px">&#128737;</span>
-  <div>
-    <div class="mono" style="font-size:20px;font-weight:700;color:var(--text-primary);letter-spacing:.04em">WAZUH AGENT</div>
-    <div style="font-size:12px;color:var(--text-dim);margin-top:4px">Sends this server's security logs to your Wazuh server</div>
-  </div>
-</div>
-
-<div class="warn-box">{{ wz_warning }}</div>
 
 {% macro sources_box(prefix) %}
 {% for s in wz_sources %}
 <label class="src"><input type="checkbox" class="{{ prefix }}src" value="{{ s.key }}">
   <span>{{ s.label }}
-    <small class="mono">{{ s.files.get(wz_family) or s.files.get('*') }}</small>
+    <small>{{ s.files.get(wz_family) or s.files.get('*') }}</small>
     {% if s.warn %}<small class="w">{{ s.warn }}</small>{% endif %}</span></label>
 {% endfor %}
 {% endmacro %}
 
 {% macro server_form(prefix) %}
-<label class="f" for="{{ prefix }}server">Wazuh server (host name or IP address)</label>
-<input class="t" id="{{ prefix }}server" autocomplete="off" spellcheck="false" placeholder="wazuh.example.org">
-<label class="f" for="{{ prefix }}ca">Wazuh server certificate (PEM, the CA that signed the enrollment service on port 1515)</label>
-<textarea class="t" id="{{ prefix }}ca" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
-<label class="f" for="{{ prefix }}pw">Enrollment password (typed here, used once, never saved)</label>
-<input class="t" id="{{ prefix }}pw" type="password" autocomplete="off">
-<label class="f" for="{{ prefix }}name">Agent name on the Wazuh server</label>
-<input class="t" id="{{ prefix }}name" autocomplete="off" value="{{ wz_default_name }}">
-<label class="f">Log sources to send (none are sent unless you tick them)</label>
+<div class="form-grid">
+  <div class="form-group">
+    <label class="input-label" for="{{ prefix }}server">Wazuh server (host name or IP address)</label>
+    <input class="input-field" id="{{ prefix }}server" autocomplete="off" spellcheck="false" placeholder="wazuh.example.org">
+  </div>
+  <div class="form-group">
+    <label class="input-label" for="{{ prefix }}name">Name for this server in Wazuh</label>
+    <input class="input-field" id="{{ prefix }}name" autocomplete="off" value="{{ wz_default_name }}">
+  </div>
+  <div class="form-group full">
+    <label class="input-label" for="{{ prefix }}ca">Wazuh server certificate (PEM)</label>
+    <textarea class="input-field" id="{{ prefix }}ca" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+    <div class="help">The certificate of the Wazuh server's sign-up service (port 1515). It makes sure this server talks to your real Wazuh server and not a fake one. Your Wazuh admin can give it to you.</div>
+  </div>
+  <div class="form-group full">
+    <label class="input-label" for="{{ prefix }}pw">Sign-up password</label>
+    <input class="input-field" id="{{ prefix }}pw" type="password" autocomplete="off">
+    <div class="help">From your Wazuh admin. Used once to sign up. It is never saved.</div>
+  </div>
+</div>
+<div class="input-label">Logs to send (none are sent unless you tick them)</div>
 {{ sources_box(prefix) }}
-<div class="row"><button class="btn btn-secondary" onclick="checkServer({{ prefix|tojson|forceescape }})">Check server</button></div>
+<div style="margin-top:16px"><button class="control-btn" onclick="checkServer({{ prefix|tojson|forceescape }})">Check server</button></div>
 <div id="{{ prefix }}probe" style="margin-top:12px"></div>
 {% endmacro %}
 
+<!-- Status Banner -->
+<div class="status-banner">
+{% if wazuh.get('installed') %}
+<div class="status-info"><div class="status-logo-wrap"><span class="material-symbols-outlined" style="font-size:36px">shield</span><span class="status-name">Wazuh Agent</span></div><div>
+<div class="status-text" id="bannerState" style="color:{% if wazuh.get('running') %}var(--green){% else %}var(--red){% endif %}">{% if wazuh.get('running') %}Running{% else %}Stopped{% endif %}</div>
+<div class="status-detail" id="bannerDetail">Sends this server's security logs to your Wazuh server</div>
+</div></div>
+<div id="pills"><span class="tag tag-yellow">reading status…</span></div>
+{% else %}
+<div class="status-info"><div class="status-logo-wrap"><span class="material-symbols-outlined" style="font-size:36px">shield</span><span class="status-name">Wazuh Agent</span></div><div>
+<div class="status-text" style="color:var(--text-dim)">Not Installed</div>
+<div class="status-detail">Sends this server's security logs to your Wazuh server</div>
+</div></div>
+{% endif %}
+</div>
+
 {% if not wazuh.get('installed') %}
-<div class="card">
-  <div class="card-title">Install</div>
-  <p style="font-size:13px;color:var(--text-secondary);line-height:1.7;margin-bottom:6px">
-    Installs the Wazuh agent {{ wz_pin }} from one checked file. No Wazuh package source is added to this server.
-    The agent opens no port on this server; it only connects out to your Wazuh server (ports 1514 and 1515).
-    Wazuh cannot run commands here, change this server's firewall or push settings to the agent: those are turned off and checked again at every start.
-  </p>
-  <p style="font-size:12px;color:var(--text-dim);line-height:1.6;margin-bottom:6px">{{ wz_transport }}</p>
-  <p style="font-size:12px;color:var(--text-dim);line-height:1.6;margin-bottom:6px">{{ wz_scope }}</p>
+<div class="section-title">Deploy</div>
+<div class="card-box">
+  <div class="warn-box">{{ wz_warning }}</div>
   {% if wz_pin_problem %}<div class="warn-box">{{ wz_pin_problem }}</div>{% endif %}
   {{ server_form('i_') }}
-  <div class="row">
-    <label style="font-size:12px;color:var(--text-secondary);display:flex;gap:8px;align-items:center"><input type="checkbox" id="i_confirm" disabled>
-      <span id="i_confirmText">Run "Check server" first.</span></label>
-  </div>
-  <div class="row"><button class="btn btn-primary" id="deployBtn" onclick="startInstall()" disabled>Install Wazuh agent</button></div>
+  <div style="margin-top:16px"><label style="font-size:13px;color:var(--text-secondary);display:flex;gap:8px;align-items:center"><input type="checkbox" id="i_confirm" disabled>
+    <span id="i_confirmText">Run "Check server" first.</span></label></div>
+  <div style="margin-top:20px"><button class="deploy-big" id="deployBtn" onclick="startInstall()" disabled>Deploy Wazuh Agent</button></div>
+  <details class="more" style="margin-top:20px">
+    <summary>What this installs</summary>
+    <p>Installs the Wazuh agent {{ wz_pin }} from one checked file. No Wazuh package source is added to this server.
+    The agent opens no port on this server; it only connects out to your Wazuh server (ports 1514 and 1515).
+    Wazuh cannot run commands here, change this server's firewall or push settings to the agent: those are turned off and checked again at every start.</p>
+    <p>{{ wz_transport }}</p>
+    <p>{{ wz_scope }}</p>
+  </details>
 </div>
-<div class="card" id="logCard" style="{% if not deploying %}display:none{% endif %}">
-  <div class="card-title">Log</div>
-  <div class="log-box" id="logBox"></div>
+<div id="logCard" style="{% if not deploying %}display:none{% endif %}">
+  <div class="section-title">Deployment Log</div>
+  <div class="deploy-log" id="logBox">Starting deployment...</div>
 </div>
 {% else %}
-<div class="card">
-  <div class="card-title">Agent</div>
-  <div id="pills"><span class="pill y">reading status…</span></div>
-  <table class="mono" style="font-size:12px;color:var(--text-secondary);margin-top:14px;line-height:1.9">
-    <tr><td style="padding-right:18px">Version</td><td id="v_ver">…</td></tr>
+<div class="section-title" style="margin-top:20px">Controls</div>
+<div class="card-box" style="padding:16px 20px">
+  <div class="controls">
+    {% if wazuh.get('running') %}<button class="control-btn" onclick="svc('restart')">↻ Restart</button><button class="control-btn btn-stop" onclick="svc('stop')">■ Stop</button>{% else %}<button class="control-btn btn-start" onclick="svc('start')">▶ Start</button>{% endif %}
+    <button class="control-btn" id="updBtn" onclick="doUpdate()" disabled>Update to {{ wz_pin }}</button>
+    <button class="control-btn btn-remove" onclick="doUninstall()">🗑 Remove</button>
+  </div>
+</div>
+
+<div class="section-title">Current Configuration</div>
+<div class="card-box">
+  <table class="config-table">
+    <tr><td>Version</td><td id="v_ver">…</td></tr>
     <tr><td>Server</td><td id="v_server">…</td></tr>
     <tr><td>Agent name</td><td id="v_name">…</td></tr>
     <tr><td>Log sources</td><td id="v_src">…</td></tr>
   </table>
-  <div id="v_problems" style="margin-top:12px"></div>
-  <div class="row">
-    <button class="btn btn-secondary" onclick="svc('start')">Start</button>
-    <button class="btn btn-secondary" onclick="svc('restart')">Restart</button>
-    <button class="btn btn-secondary" onclick="svc('stop')">Stop</button>
-    <button class="btn btn-primary" id="updBtn" onclick="doUpdate()" disabled>Update to {{ wz_pin }}</button>
-  </div>
+  <div id="v_problems" style="margin-top:16px"></div>
+  <details class="more" style="margin-top:16px">
+    <summary>What this installs</summary>
+    <p>{{ wz_warning }}</p>
+    <p>{{ wz_transport }}</p>
+    <p>{{ wz_scope }}</p>
+  </details>
 </div>
 
-<div class="card">
-  <div class="card-title">Recent agent log</div>
-  <div class="log-box" id="agentLog" style="height:160px"></div>
-</div>
+<div class="section-title">Recent Agent Log</div>
+<div class="deploy-log" id="agentLog" style="max-height:200px;margin-top:0"></div>
 
-<div class="card">
-  <div class="card-title">Change server or log sources</div>
-  <p style="font-size:12px;color:var(--text-dim);line-height:1.6">Enrolls the agent again. You need the enrollment password once more.</p>
+<div class="section-title">Change Server or Log Sources</div>
+<div class="card-box">
+  <div class="help" style="margin:0 0 16px 0">Signs the agent up again. You need the sign-up password once more.</div>
   {{ server_form('c_') }}
-  <div class="row">
-    <label style="font-size:12px;color:var(--text-secondary);display:flex;gap:8px;align-items:center"><input type="checkbox" id="c_confirm" disabled>
-      <span id="c_confirmText">Run "Check server" first.</span></label>
-  </div>
-  <div class="row"><button class="btn btn-primary" id="enrollBtn" onclick="startEnroll()" disabled>Enroll again</button></div>
+  <div style="margin-top:16px"><label style="font-size:13px;color:var(--text-secondary);display:flex;gap:8px;align-items:center"><input type="checkbox" id="c_confirm" disabled>
+    <span id="c_confirmText">Run "Check server" first.</span></label></div>
+  <div style="margin-top:16px"><button class="control-btn" id="enrollBtn" onclick="startEnroll()" disabled>Sign up again</button></div>
 </div>
-<div class="card" id="logCard" style="{% if not deploying %}display:none{% endif %}">
-  <div class="card-title">Log</div>
-  <div class="log-box" id="logBox"></div>
-</div>
-
-<div class="card">
-  <div class="card-title">Remove</div>
-  <p style="font-size:13px;color:var(--text-secondary);line-height:1.7;margin-bottom:14px">
-    Stops the agent and removes it completely: its folder, keys, settings and the downloaded file. The Wazuh server keeps the events it already has.
-  </p>
-  <button class="btn btn-danger" onclick="doUninstall()">Uninstall Wazuh agent</button>
+<div id="logCard" style="{% if not deploying %}display:none{% endif %}">
+  <div class="section-title">Log</div>
+  <div class="deploy-log" id="logBox">Starting …</div>
 </div>
 {% endif %}
 
@@ -173,23 +212,23 @@ function followLog(btn, doneText){
 }
 
 async function startInstall(){
-  const btn = el('deployBtn'); btn.disabled = true; btn.textContent = 'Installing …';
+  const btn = el('deployBtn'); btn.disabled = true; btn.textContent = 'Deploying …';
   const d = await (await fetch('/api/wazuh/deploy', {method:'POST', headers:J, body: formBody('i_')})).json().catch(()=>({}));
   el('i_pw').value = '';
-  if(d.error){ alert(d.error); btn.textContent = 'Install Wazuh agent'; btn.disabled = false; return; }
+  if(d.error){ alert(d.error); btn.textContent = 'Deploy Wazuh Agent'; btn.disabled = false; return; }
   followLog(btn);
 }
 async function startEnroll(){
   const btn = el('enrollBtn'); btn.disabled = true; btn.textContent = 'Working …';
   const d = await (await fetch('/api/wazuh/enroll', {method:'POST', headers:J, body: formBody('c_')})).json().catch(()=>({}));
   el('c_pw').value = '';
-  if(!d.success){ alert(d.error || 'failed'); btn.textContent = 'Enroll again'; btn.disabled = false; return; }
+  if(!d.success){ alert(d.error || 'failed'); btn.textContent = 'Sign up again'; btn.disabled = false; return; }
   followLog(btn);
 }
 async function svc(v){
   const d = await (await fetch('/api/wazuh/service', {method:'POST', headers:J, body: JSON.stringify({verb:v})})).json().catch(()=>({}));
   if(!d.success) alert(d.error || 'failed');
-  setTimeout(loadStatus, 800);
+  setTimeout(()=>location.reload(), 1200);
 }
 async function doUpdate(){
   const btn = el('updBtn'); btn.disabled = true; btn.textContent = 'Updating …';
@@ -206,16 +245,16 @@ async function doUninstall(){
   setTimeout(()=>location.reload(), 1500);
 }
 
-function pill(text, cls){ const s = document.createElement('span'); s.className = 'pill ' + cls; s.textContent = text; return s; }
+function pill(text, cls){ const s = document.createElement('span'); s.className = 'tag ' + cls; s.textContent = text; return s; }
 async function loadStatus(){
   if(!el('pills')) return;
   const d = await (await fetch('/api/wazuh/status')).json().catch(()=>null);
   if(!d) return;
   const p = el('pills'); p.textContent = '';
-  p.appendChild(pill(d.running ? 'running' : 'stopped', d.running ? 'g' : 'r'));
-  p.appendChild(pill(d.enrolled ? 'enrolled' : 'not enrolled', d.enrolled ? 'g' : 'y'));
-  p.appendChild(pill(d.connected ? 'connected' : 'not connected', d.connected ? 'g' : 'y'));
-  p.appendChild(pill(d.lockdown_ok ? 'lock-down intact: yes' : 'lock-down intact: NO', d.lockdown_ok ? 'g' : 'r'));
+  p.appendChild(pill(d.running ? 'running' : 'stopped', d.running ? 'tag-green' : 'tag-red'));
+  p.appendChild(pill(d.enrolled ? 'enrolled' : 'not enrolled', d.enrolled ? 'tag-green' : 'tag-yellow'));
+  p.appendChild(pill(d.connected ? 'connected' : 'not connected', d.connected ? 'tag-green' : 'tag-yellow'));
+  p.appendChild(pill(d.lockdown_ok ? 'lock-down intact: yes' : 'lock-down intact: NO', d.lockdown_ok ? 'tag-green' : 'tag-red'));
   el('v_ver').textContent = (d.version || 'unknown') + (d.update_available ? '  (pinned: ' + d.pinned + ')' : '');
   el('v_server').textContent = d.server || '-';
   el('v_name').textContent = d.agent_name || '-';
