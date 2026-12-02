@@ -43,7 +43,7 @@ _TREE = ast.parse(APP)
 _NAMES = {
     '_GsiError', '_gsi_names', '_gsi_version_ok', '_gsi_normalize_domains', '_gsi_gate_expression',
     '_gsi_ak_client', '_gsi_list', '_gsi_get_or_none', '_gsi_first', '_gsi_authentik_version',
-    '_gsi_redirect_base', '_gsi_preflight', '_gsi_set_policy_binding', '_gsi_set_stage_binding',
+    '_gsi_redirect_base', '_gsi_preflight', '_gsi_ptr', '_gsi_set_policy_binding', '_gsi_set_stage_binding',
     '_gsi_id_stage', '_gsi_connect', '_gsi_disconnect', '_gsi_agency_state',
     'GSI_SUFFIX_RE', 'GSI_DOMAIN_RE', 'GSI_CLIENT_ID_RE', 'GSI_SECRET_RE', 'GSI_MFA_STAGE',
     'GSI_LOGIN_STAGE', 'GSI_ID_STAGE', 'GSI_MAX_DOMAINS',
@@ -98,6 +98,8 @@ class FakeAk:
         self.n += 1
         obj = dict(obj)
         obj.setdefault('pk', f'{kind.split("/")[-1][:3]}-{self.n}')
+        if kind == 'flows/instances':
+            obj['policybindingmodel_ptr_id'] = 'ptr-' + obj['pk']      # what Authentik 2026.8.7 returns
         self.store[kind][obj[self.KEYS[kind]]] = obj
         return obj
 
@@ -138,6 +140,8 @@ class FakeAk:
                 if fk in ('page', 'page_size', 'include_groups'):
                     continue
                 fv = __import__('urllib.parse', fromlist=['x']).unquote(fv)
+                if kind == 'policies/bindings' and fk == 'target' and not fv.startswith('ptr-'):
+                    raise self.err(400)      # Authentik: "Select a valid choice" for a flow pk (test6)
                 res = [r for r in res if str(r.get(fk)) == fv or r.get(fk) == fv]
             return {'results': [self._view(kind, r) for r in res], 'pagination': {'next': 0}}
         if method == 'POST' and not rest:
@@ -147,6 +151,8 @@ class FakeAk:
                 body.setdefault('pk', f'src-{self.n + 1}')
             if kind in ('flows/instances', 'sources/oauth') and body.get(key) in rows:
                 raise self.err(400)
+            if kind == 'policies/bindings' and not str(body.get('target')).startswith('ptr-'):
+                body['target'] = 'ptr-' + str(body['target'])      # a POST takes either and stores the id
             return self._view(kind, self._add(kind, body))
         ident = rest[0] if rest else None
         obj = rows.get(ident)
@@ -168,8 +174,8 @@ class FakeAk:
         if method == 'DELETE':
             del rows[obj[key]]
             if kind == 'flows/instances':           # Authentik removes the bindings with the flow
-                for k2 in ('flows/bindings', 'policies/bindings'):
-                    for pk in [p for p, b in self.store[k2].items() if b.get('target') == obj['pk']]:
+                for k2, tgt in (('flows/bindings', obj['pk']), ('policies/bindings', obj['policybindingmodel_ptr_id'])):
+                    for pk in [p for p, b in self.store[k2].items() if b.get('target') == tgt]:
                         del self.store[k2][pk]
             return {}
         raise AssertionError((method, path))
@@ -369,7 +375,7 @@ def test_connect_makes_the_safe_source_gate_flow_and_second_step():
     assert src['authentik_flow' if False else 'authentication_flow'] == flow['pk']
     assert src['provider_type'] == 'google' and src['enabled'] is True
     # the gate: bound to the flow, deny on error, denies when the policy is false
-    pb = [b for b in fake.store['policies/bindings'].values() if b['target'] == flow['pk']]
+    pb = [b for b in fake.store['policies/bindings'].values() if b['target'] == flow['policybindingmodel_ptr_id']]
     assert len(pb) == 1 and pb[0]['policy'] == pol['pk']
     assert pb[0]['failure_result'] is False and pb[0]['negate'] is False and pb[0]['enabled'] is True
     assert pol['execution_logging'] is True

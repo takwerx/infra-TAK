@@ -81206,9 +81206,16 @@ def _gsi_preflight(ak, agency, domains):
     return {'agency_users': len(mine), 'blockers': blockers, 'warnings': warnings}
 
 
-def _gsi_set_policy_binding(ak, flow_pk, policy_pk):
-    rows = _gsi_list(ak, f'policies/bindings/?target={flow_pk}')
-    want = {'target': flow_pk, 'policy': policy_pk, 'order': 0, 'enabled': True, 'negate': False,
+def _gsi_ptr(flow):
+    """policies/bindings is filtered by the flow's policy-binding id, not by the flow pk: the pk
+    answers HTTP 400 "Select a valid choice" (test6, Authentik 2026.8.7). flows/bindings takes the pk."""
+    return (flow or {}).get('policybindingmodel_ptr_id') or (flow or {}).get('pk')
+
+
+def _gsi_set_policy_binding(ak, flow, policy_pk):
+    ptr = _gsi_ptr(flow)
+    rows = _gsi_list(ak, f'policies/bindings/?target={ptr}')
+    want = {'target': ptr, 'policy': policy_pk, 'order': 0, 'enabled': True, 'negate': False,
             'timeout': 30, 'failure_result': False}
     mine = [b for b in rows if b.get('policy') == policy_pk]
     if mine:
@@ -81260,7 +81267,7 @@ def _gsi_connect(ak, base, agency, domains, client_id, client_secret, cfg):
         raise _GsiError('The Authentik stage "%s" is missing, so the second step cannot be added. '
                         'Google sign-in is not connected.' % (GSI_MFA_STAGE if not mfa else GSI_LOGIN_STAGE), 502)
     made = []   # (kind, ident), undone in reverse when a step fails
-    flow_pk = None
+    flow_pk, flow = None, None
     try:
         expr = _gsi_gate_expression(suffix, domains)
         pol = _gsi_first(ak, 'policies/expression/', 'name', names['policy'])
@@ -81279,7 +81286,7 @@ def _gsi_connect(ak, base, agency, domains, client_id, client_secret, cfg):
                 'denied_action': 'message_continue', 'layout': 'stacked', 'compatibility_mode': False})
             made.append(('flow', names['flow']))
         flow_pk = flow['pk']
-        _gsi_set_policy_binding(ak, flow_pk, pol_pk)
+        _gsi_set_policy_binding(ak, flow, pol_pk)
         _gsi_set_stage_binding(ak, flow_pk, mfa['pk'], 30)
         _gsi_set_stage_binding(ak, flow_pk, login['pk'], 100)
         body = {'name': 'Google (%s)' % suffix, 'slug': names['source'], 'enabled': True,
@@ -81315,7 +81322,7 @@ def _gsi_connect(ak, base, agency, domains, client_id, client_secret, cfg):
                 elif kind == 'flow':
                     for b in (_gsi_list(ak, 'flows/bindings/?target=%s' % flow_pk) if flow_pk else []):
                         ak('DELETE', 'flows/bindings/%s/' % b['pk'])
-                    for b in (_gsi_list(ak, 'policies/bindings/?target=%s' % flow_pk) if flow_pk else []):
+                    for b in (_gsi_list(ak, 'policies/bindings/?target=%s' % _gsi_ptr(flow)) if flow else []):
                         ak('DELETE', 'policies/bindings/%s/' % b['pk'])
                     ak('DELETE', 'flows/instances/%s/' % ident)
                 elif kind == 'policy':
@@ -81353,7 +81360,7 @@ def _gsi_disconnect(ak, agency, cfg):
     if flow:
         for b in _gsi_list(ak, 'flows/bindings/?target=%s' % flow['pk']):
             ak('DELETE', 'flows/bindings/%s/' % b['pk'])
-        for b in _gsi_list(ak, 'policies/bindings/?target=%s' % flow['pk']):
+        for b in _gsi_list(ak, 'policies/bindings/?target=%s' % _gsi_ptr(flow)):
             ak('DELETE', 'policies/bindings/%s/' % b['pk'])
         ak('DELETE', 'flows/instances/%s/' % names['flow'])
     pol = _gsi_first(ak, 'policies/expression/', 'name', names['policy'])
@@ -81394,7 +81401,7 @@ def _gsi_agency_state(ak, suffix, rec):
         problems.append('the gate policy is missing')
     if flow:
         if not any(b.get('policy') == (pol or {}).get('pk') and b.get('enabled') and not b.get('negate')
-                   and not b.get('failure_result') for b in _gsi_list(ak, 'policies/bindings/?target=%s' % flow['pk'])):
+                   and not b.get('failure_result') for b in _gsi_list(ak, 'policies/bindings/?target=%s' % _gsi_ptr(flow))):
             problems.append('the gate is not bound to the flow')
         stages = {b.get('stage_obj', {}).get('name') for b in _gsi_list(ak, 'flows/bindings/?target=%s' % flow['pk'])}
         if GSI_MFA_STAGE not in stages:
