@@ -32488,6 +32488,60 @@ def _guarddog_is_enabled():
     r = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', 'tak8089guard.timer']), capture_output=True, text=True, timeout=5)
     return r.returncode == 0 and r.stdout.strip() == 'enabled'
 
+
+# ops #1665: a console start must not undo the Disable button. The start-up steps used to
+# `systemctl enable --now` a Guard Dog timer with no check that Guard Dog is switched on, so after
+# Disable the next console start (Update Now, a reboot, any restart) turned some timers back on.
+# Timers a start-up step may still turn on while Guard Dog is switched off: the 8089 gate release
+# is not a monitor. The boot sequencer closes port 8089 at every boot and this timer is what opens
+# it again, so a Disabled box that reboots must keep it.
+_GD_STARTUP_ALWAYS_ON_TIMERS = ('takclientgate.timer',)
+
+
+def _gd_startup_may_enable(unit):
+    """True when a console start may turn this Guard Dog timer on (ops #1665).
+    False when Guard Dog is switched off, or when that cannot be read: a start that wrongly
+    skips an enable is repaired by the next start (or the Enable button), a start that wrongly
+    enables undoes a Disable. Never raises."""
+    if unit in _GD_STARTUP_ALWAYS_ON_TIMERS:
+        return True
+    try:
+        return bool(_guarddog_is_enabled())
+    except Exception:
+        return False
+
+
+def _gd_startup_enable_timer(unit, changed=False):
+    """Console-start step: enable and start one Guard Dog timer, unless Guard Dog is switched off.
+
+    `changed` is True when this start just wrote the unit text (new or changed), as before: then the
+    timer is enabled and started. When the unit text did not change, the timer is enabled only if it
+    is not enabled yet, so a start that skipped the enable (the check said Guard Dog is off, or could
+    not be read) catches up on the next start. Returns a short reason; never raises."""
+    try:
+        if not _gd_startup_may_enable(unit):
+            return 'skipped: Guard Dog is switched off'
+        if not changed:
+            en = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', unit]),
+                                capture_output=True, text=True, timeout=5)
+            if (en.stdout or '').strip() in ('enabled', 'enabled-runtime'):
+                return 'already enabled'
+        r = subprocess.run(_sudo_wrap(['systemctl', 'enable', '--now', unit]),
+                           capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            return f"failed: {((r.stderr or r.stdout or 'unknown').strip())[:160]}"
+        return 'enabled and started'
+    except Exception as e:
+        return f'failed: {e}'
+
+
+def _gd_startup_log(unit, result, changed=False):
+    """One line in the console log for a start-up timer step (ops #1665). Quiet when nothing
+    happened: a timer that is already on, and a skip on a start that wrote nothing."""
+    if result == 'already enabled' or (result.startswith('skipped') and not changed):
+        return
+    print(f"Guard Dog: startup: {unit} {result}", flush=True)
+
 @app.route('/api/guarddog/disable', methods=['POST'])
 @login_required
 def guarddog_disable():
@@ -126569,7 +126623,8 @@ def _auto_update_guarddog():
                     pass
             if _bc_reload:
                 subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=10)
-                subprocess.run(_sudo_wrap(['systemctl', 'enable', '--now', 'takbuildcachereclaim.timer']), capture_output=True, timeout=10)
+            # ops #1665: not while Guard Dog is switched off (Disable must hold across a restart).
+            _gd_startup_log('takbuildcachereclaim.timer', _gd_startup_enable_timer('takbuildcachereclaim.timer', _bc_reload), _bc_reload)
         # v10.1.63 W4: same treatment for the JVM watcher — a fix that needed someone to
         # click "Update Guard Dog" would protect nobody (memory feedback-console-path-delivery).
         if os.path.isfile('/opt/tak-guarddog/tak-jvm-watch.sh'):
@@ -126585,9 +126640,9 @@ def _auto_update_guarddog():
                 _jv_reload = True
             if _jv_reload:
                 subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=10)
-                subprocess.run(_sudo_wrap(['systemctl', 'enable', '--now', 'takjvmguard.timer']),
-                               capture_output=True, timeout=15)
                 print("Guard Dog: installed takjvmguard units on startup.")
+            # ops #1665: not while Guard Dog is switched off (Disable must hold across a restart).
+            _gd_startup_log('takjvmguard.timer', _gd_startup_enable_timer('takjvmguard.timer', _jv_reload), _jv_reload)
         # v10.1.46 (W1/W2): install the client-gate backstop and the session watcher
         # on a plain pull+restart. Fixes ride the console update — an operator must
         # never have to click "Update Guard Dog" to get the safety net under a gate
@@ -126605,9 +126660,11 @@ def _auto_update_guarddog():
                 _cg_reload = True
             if _cg_reload:
                 subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=10)
-                for _t in ('takclientgate.timer', 'taksessionguard.timer'):
-                    subprocess.run(_sudo_wrap(['systemctl', 'enable', '--now', _t]), capture_output=True, timeout=10)
                 print("Guard Dog: installed takclientgate/taksessionguard units on startup.")
+            # ops #1665: the session watcher is a monitor, so it waits while Guard Dog is switched
+            # off; the gate release is not (_GD_STARTUP_ALWAYS_ON_TIMERS) and always converges.
+            for _t in ('takclientgate.timer', 'taksessionguard.timer'):
+                _gd_startup_log(_t, _gd_startup_enable_timer(_t, _cg_reload), _cg_reload)
             # v10.1.46 (W6): grant the boot sequencer real privileges on boxes whose
             # drop-in predates this release. Without it the sequencer runs as `tak` on
             # RHEL and the gate — plus 10.1.44's container-stop logic — silently does
@@ -126642,7 +126699,9 @@ def _auto_update_guarddog():
                 print(f"Guard Dog: client-gate sweep skipped: {_e}")
         if updated > 0:
             subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=10)
-            subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takremotedbauthguard.timer']), capture_output=True, timeout=10)
+            # ops #1665: `restart` starts a stopped timer, so it waits while Guard Dog is switched off.
+            if _gd_startup_may_enable('takremotedbauthguard.timer'):
+                subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takremotedbauthguard.timer']), capture_output=True, timeout=10)
             print(f"Guard Dog: {updated} script(s) updated on console startup.")
         else:
             print("Guard Dog: scripts up to date.")
@@ -136204,6 +136263,12 @@ def _startup_migrations():
         try:
             for _gd_t in ('takdbrepack.timer', 'takretentionguard.timer'):
                 if not os.path.exists(f'/etc/systemd/system/{_gd_t}'):
+                    continue
+                # ops #1665: not while Guard Dog is switched off. The Disable button stops and
+                # disables every timer; this step used to turn these two back on at the next
+                # console start. A box with Guard Dog on still gets them (checked every start).
+                if not _gd_startup_may_enable(_gd_t):
+                    print(f"Startup migration: {_gd_t} left off: Guard Dog is switched off", flush=True)
                     continue
                 _en = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', _gd_t]),
                                      capture_output=True, text=True, timeout=5)
