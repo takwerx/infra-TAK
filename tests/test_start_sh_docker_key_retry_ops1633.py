@@ -23,7 +23,14 @@ START_SH = (REPO / 'start.sh').read_text(encoding='utf-8')
 BASH = shutil.which('bash')
 DOCKER_KEY_FPR = '9DC858229FC7DD38854AE2D88D81803C0EBFCD88'
 
-pytestmark = pytest.mark.skipif(BASH is None, reason='bash not available')
+# The plain tools the function and the fake tools need. They are linked into the test's own bin
+# folder, and PATH holds ONLY that folder: a real `docker` anywhere else on the machine (GitHub's
+# Ubuntu runners have /usr/bin/docker) would make the function stop at "Docker already present".
+# Looked up once, at import (another test may change PATH later).
+REAL_TOOLS = {name: shutil.which(name) for name in ('awk', 'install', 'rm', 'chmod', 'cat', 'mkdir')}
+
+pytestmark = pytest.mark.skipif(
+    BASH is None or None in REAL_TOOLS.values(), reason='bash or a basic tool not available')
 
 
 def _function():
@@ -61,6 +68,8 @@ def _run(tmp_path, *, curl_fails=0, key_fpr=DOCKER_KEY_FPR):
         'systemctl': 'echo "systemctl $*" >> "$STATE/calls.log"\nexit 0\n',
         'sleep': 'echo "sleep $*" >> "$STATE/calls.log"\n',
     }
+    for name, real in REAL_TOOLS.items():
+        (bindir / name).symlink_to(real)
     for name, body in fakes.items():
         f = bindir / name
         f.write_text('#!/bin/sh\n' + body)
@@ -75,7 +84,7 @@ def _run(tmp_path, *, curl_fails=0, key_fpr=DOCKER_KEY_FPR):
         'echo "START_SH_CARRIED_ON"\n'
     )
     env = {
-        'PATH': f'{bindir}:/usr/bin:/bin', 'FAKE_ETC': str(etc), 'STATE': str(state),
+        'PATH': str(bindir), 'FAKE_ETC': str(etc), 'STATE': str(state),
         'BINDIR': str(bindir), 'CURL_FAILS': str(curl_fails),
     }
     r = subprocess.run([BASH, str(script)], env=env, capture_output=True, text=True, timeout=60)
@@ -93,6 +102,12 @@ def test_the_function_under_test_is_the_shipped_one():
     body = _function()
     assert 'Installing Docker Engine' in body and 'docker.asc' in body
     assert body.rstrip().endswith('}')
+
+
+def test_the_test_path_has_no_real_docker(tmp_path):
+    """The proof tests need `docker` absent until the fake apt-get installs it."""
+    r, out, calls, etc = _run(tmp_path, curl_fails=0)
+    assert 'Docker already present' not in out, out
 
 
 def test_one_failed_key_download_is_retried_and_docker_installs(tmp_path):
