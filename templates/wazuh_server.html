@@ -107,6 +107,7 @@ details.more p{font-size:12px;color:var(--text-dim);line-height:1.6;margin-top:1
     <button class="control-btn" onclick="doPrune()">Delete old log files</button>
     <button class="control-btn btn-remove" onclick="showRemove()">🗑 Remove</button>
   </div>
+  <div id="busyNote" class="warn-box" style="display:none;margin:16px 0 0 0"></div>
   <div id="removeBox" style="display:none;margin-top:16px">
     <div class="warn-box">Removing stops the three containers and closes the ports. By default the alert history, certificates and passwords stay on this server, so a later install finds everything as it was.</div>
     <label style="font-size:13px;color:var(--text-secondary);display:flex;gap:8px;align-items:center;margin-bottom:12px"><input type="checkbox" id="r_purge" onchange="el('r_confirm_wrap').style.display = this.checked ? 'block' : 'none'">
@@ -186,13 +187,18 @@ async function startInstall(){
   if(!d.success){ alert(d.error || 'failed'); btn.textContent = 'Deploy Wazuh Server'; btn.disabled = false; return; }
   followLog(btn);
 }
+function busy(text){
+  document.querySelectorAll('.controls button').forEach(b => { b.disabled = true; });
+  const n = el('busyNote'); if(n){ n.textContent = text; n.style.display = 'block'; }
+}
 async function svc(v){
+  busy(v === 'stop' ? 'Stopping. This can take about 90 seconds: the three parts get time to finish writing.' : 'Starting. This can take a minute or two.');
   const d = await post('/api/wazuh-server/service', {verb:v});
   if(!d.success) alert(d.error || 'failed');
   setTimeout(()=>location.reload(), 1200);
 }
 async function doUpdate(){
-  const btn = el('updBtn'); btn.disabled = true; btn.textContent = 'Updating …';
+  busy('Updating. This can take several minutes.');
   const d = await post('/api/wazuh-server/update', {});
   if(!d.success) alert(d.error || 'failed');
   location.reload();
@@ -208,8 +214,9 @@ async function doUninstall(){
   if(!confirm(purge ? 'Remove the Wazuh server AND delete all its alert history, certificates and passwords?' : 'Remove the Wazuh server? The alert history stays on this server.')) return;
   const pw = prompt('Confirm with your infra-TAK admin password:');
   if(!pw) return;
+  busy('Removing. This can take about two minutes.');
   const d = await post('/api/wazuh-server/uninstall', {password: pw, purge: purge, confirm: el('r_confirm').value});
-  if(d.error && !d.success){ alert(d.error); return; }
+  if(d.error && !d.success){ alert(d.error); location.reload(); return; }
   setTimeout(()=>location.reload(), 1500);
 }
 async function connectAgent(){
