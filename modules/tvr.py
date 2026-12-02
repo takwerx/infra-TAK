@@ -16,6 +16,7 @@ IO, sudo wrap, broker compose/git, docker install, Authentik proxy app hooks)
 arrives through the ctx dict handed to register(ctx).
 """
 import os
+import tempfile
 import re
 import base64
 import hashlib
@@ -346,6 +347,36 @@ def checkout_pin(git, plog):
     return head
 
 
+TVR_ADMIN_HINT = 'password on the TAK Video Restreamer page'
+
+
+def _write_private(path, text):
+    """Write a file that holds a secret: mode 600 from its first byte (ops #1530).
+
+    A plain open() made docker-compose.yml 644, so every local account could read the
+    admin password and the session key in it. The text goes into a new 600 file beside
+    the target and is renamed into place, so no wider copy ever exists and a handle
+    another account opened on an older copy never sees the new text."""
+    folder = os.path.dirname(path) or '.'
+    fd, tmp = tempfile.mkstemp(prefix='.' + os.path.basename(path) + '.', suffix='.tmp', dir=folder)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            data = text.encode('utf-8')
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def tvr_dir(ctx):
     """Resolve the real TAK Video Restreamer install dir. Fresh born-non-root installs live at
     ~/tak-video-restreamer; a box FLIPPED from root keeps it at /root/tak-video-restreamer (TVR is
@@ -522,8 +553,7 @@ def deploy(ctx, job, params):
             secret_key=secret_key,
             cors_origins=cors_origins,
         )
-        with open(compose_path, 'w') as f:
-            f.write(compose_content)
+        _write_private(compose_path, compose_content)   # ops #1530: holds the admin password
         plog('✓ docker-compose.yml written')
 
         with open(mtx_yml_path, 'w') as f:
@@ -602,8 +632,10 @@ def deploy(ctx, job, params):
         except Exception:
             tvr_host = ''
         _ph = ctx.get('_pub_hostport')
-        plog(f'  Web UI: https://{_ph(tvr_host, s) if _ph else tvr_host}/  (admin / {admin_pass})' if tvr_host else
-             f'  Web UI: http://localhost:3100/  (admin / {admin_pass})')
+        # ops #1530: the deploy log also goes to the console journal, which other accounts
+        # and support bundles read. The password is on the module page (Show button).
+        plog(f'  Web UI: https://{_ph(tvr_host, s) if _ph else tvr_host}/  (user admin, {TVR_ADMIN_HINT})' if tvr_host else
+             f'  Web UI: http://localhost:3100/  (user admin, {TVR_ADMIN_HINT})')
         plog(f'  Publishing needs a login: user {TVR_PUBLISH_USER}, password on the TAK Video Restreamer page')
         plog(f'  RTSP:   rtsp://{TVR_PUBLISH_USER}:<password>@<host>:8554/<stream>')
         plog(f'  RTSPS:  rtsps://{TVR_PUBLISH_USER}:<password>@<host>:8555/<stream>')
@@ -695,7 +727,8 @@ def _run_update(ctx):
         cors_origins = f'https://{fqdn}' if fqdn else 'http://localhost:3100'
         ctx['_write_priv'](os.path.join(dirpath, 'docker-compose.yml'),
                            TVR_DOCKER_COMPOSE.format(tvr_dir=dirpath, admin_pass=admin_pass,
-                                                     secret_key=secret_key, cors_origins=cors_origins))
+                                                     secret_key=secret_key, cors_origins=cors_origins),
+                           perm=0o600)                  # ops #1530: holds the admin password
         ctx['_write_priv'](os.path.join(dirpath, 'mediaMTX.yml'), mediamtx_yml(publish_pass))
         plog('✓ docker-compose.yml + mediaMTX.yml regenerated (loopback binds, admin password preserved, '
              'publishing needs a login)')
@@ -771,7 +804,7 @@ def register(ctx):
                 # backslash escapes in the password (`\1`, `\g<0>` corrupt the write).
                 content = _re.sub(r'(- ADMIN_PASSWORD=).*',
                                   lambda m: m.group(1) + new_password, content)
-                ctx['_write_priv'](compose_path, content)
+                ctx['_write_priv'](compose_path, content, perm=0o600)   # ops #1530
                 _compose(ctx, dirpath, 'up -d', timeout=60)
             except Exception as e:
                 return jsonify({'error': str(e)}), 500

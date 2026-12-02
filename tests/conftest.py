@@ -134,3 +134,22 @@ builtins._cloudtak_fork_tip_cached = lambda url, branch, ttl=0: None
 # the running test. See tests/ci_guard.py.
 from ci_guard import (  # noqa: E402,F401
     pytest_configure, pytest_collectstart, pytest_runtest_logstart, pytest_runtest_logfinish)
+
+
+# ops #1530 — many tests cut one function out of app.py and exec it in a small namespace of
+# stubs. The compose-file writers in app.py now go through _open_secret_w (0600 from the
+# first byte) where they used open(p, 'w'). A cut-out that does not carry the helper finds
+# the real one here (Python looks a global name up in builtins last), so those tests keep
+# writing their temp files exactly as the console does. A test that puts its own
+# `_open_secret_w` in its namespace still wins.
+def _install_open_secret_w():
+    import builtins
+    import os
+    src = (pathlib.Path(__file__).resolve().parent.parent / 'app.py').read_text(encoding='utf-8')
+    m = re.search(r'^def _open_secret_w\(path\):\n(?:(?:    .*)?\n)+', src, re.M)
+    ns = {'os': os}
+    exec(compile(m.group(0), 'app.py:_open_secret_w', 'exec'), ns)
+    builtins._open_secret_w = ns['_open_secret_w']
+
+
+_install_open_secret_w()

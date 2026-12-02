@@ -123,12 +123,13 @@ def test_cert_password_never_in_openssl_argv(name):
 
 
 def test_no_console_run_openssl_puts_the_password_in_argv():
-    # The two remaining `pass:` hits are root-run renewal SCRIPTS (separate follow-up);
-    # every openssl the console runs itself must use the environment.
+    # Every openssl the console runs itself must use the environment. The two root-run
+    # renewal SCRIPTS that still had `-password pass:` were the follow-up: ops #1530 moved
+    # them to `-password env:` (tests/test_local_secret_exposure_part3_ops1530.py).
     hits = [m.start() for m in re.finditer(r'-pass(in|out)? pass:\{', APP)]
     assert hits == []
     lines = [ln for ln in APP.splitlines() if '-password pass:{' in ln]
-    assert len(lines) == 2 and all('"$' in ln for ln in lines), lines   # shell-script text only
+    assert lines == [], lines
 
 
 def test_p12_to_pem_password_reaches_openssl_only_through_env(tmp_path):
