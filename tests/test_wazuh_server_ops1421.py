@@ -127,6 +127,8 @@ def test_the_indexer_config_turns_the_disk_watermarks_on_with_absolute_numbers()
     assert cfg['cluster.routing.allocation.disk.watermark.high'] == '15gb'
     assert cfg['cluster.routing.allocation.disk.watermark.low'] == '20gb'
     assert cfg['plugins.security.allow_default_init_securityindex'] is True
+    # OpenSearch ignores every watermark on a one-node cluster unless this is on (found on a real box)
+    assert cfg['cluster.routing.allocation.disk.watermark.enable_for_single_data_node'] is True
 
 
 def test_the_manager_config_needs_the_enrollment_password_and_has_no_active_response():
@@ -136,6 +138,8 @@ def test_the_manager_config_needs_the_enrollment_password_and_has_no_active_resp
     for never in ('<active-response', '<command>', 'firewall-drop', 'disable-account', '<cluster>'):
         assert never not in conf
     assert '<port>1514</port>' in conf and '<port>1515</port>' in conf
+    # the CVE database is about 11 GB on disk: off until the lead decides how to offer it
+    assert re.search(r'<vulnerability-detection>\s*<enabled>no</enabled>\s*</vulnerability-detection>', conf)
 
 
 # ── passwords ────────────────────────────────────────────────────────────────────

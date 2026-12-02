@@ -7809,6 +7809,7 @@ plugins.security.restapi.roles_enabled:
 plugins.security.system_indices.enabled: true
 plugins.security.allow_default_init_securityindex: true
 cluster.routing.allocation.disk.threshold_enabled: true
+cluster.routing.allocation.disk.watermark.enable_for_single_data_node: true
 cluster.routing.allocation.disk.watermark.low: 20gb
 cluster.routing.allocation.disk.watermark.high: 15gb
 cluster.routing.allocation.disk.watermark.flood_stage: 10gb
@@ -7840,7 +7841,10 @@ def _wsrv_ossec_conf():
     image default, each on purpose: enrollment needs the password (use_password yes); no active
     response commands at all (Security: active response stays off); no rootcheck or file
     integrity of the container itself (the agents do that on the servers); the container-local
-    cluster section is left out."""
+    cluster section is left out. Vulnerability detection is OFF: its content database is about
+    11 GB on disk (queue/vd, measured on a real box, Dec 1, 2026) and is unpacked again at every
+    manager start (about 4 minutes). It comes back as a separate, opt-in step with its own disk
+    line, decided by the lead."""
     return """<!-- Written by infra-TAK. Edits are overwritten at every Install and Start. -->
 <ossec_config>
   <global>
@@ -7874,9 +7878,7 @@ def _wsrv_ossec_conf():
     <enabled>no</enabled>
   </sca>
   <vulnerability-detection>
-    <enabled>yes</enabled>
-    <index-status>yes</index-status>
-    <feed-update-interval>60m</feed-update-interval>
+    <enabled>no</enabled>
   </vulnerability-detection>
   <indexer>
     <enabled>yes</enabled>
