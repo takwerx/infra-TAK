@@ -660,6 +660,9 @@ def test_cloudtak_uninstall_clears_the_portal_setting_only_if_it_holds_ours(box,
     ok, _e = b.ns()['_cloudtak_api_remove']('cloudtak uninstall')
     assert ok and portal.token() == '' and portal.settings()['CLOUDTAK_API_URL'] == ''
     assert 'cloudtak_api_state' not in b.settings
+    # box test, Tue Dec 1: the Console card kept saying "kept" after the uninstall. It now says removed.
+    last = b.settings['cloudtak_api_last']
+    assert last['status'] == 'removed' and 'taken away' in last['reason'] and last['why'] == 'cloudtak uninstall'
     # an admin's own token and address stay
     portal.paste(OPERATOR, 'https://my-own-cloudtak.example.com')
     ok, _e = b.ns()['_cloudtak_api_remove']('cloudtak uninstall')

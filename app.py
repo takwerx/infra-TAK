@@ -57858,7 +57858,9 @@ def _cloudtak_api_remove(why=''):
             state = load_settings().get(_CLOUDTAK_API_STATE_KEY)
             ok, err = _cloudtak_api_take_back(state, why)
             if ok:
-                _cloudtak_api_set(drop_state=True)
+                _cloudtak_api_set(drop_state=True, last={
+                    'status': 'removed', 'why': str(why)[:40], 'at': int(time.time()),
+                    'reason': 'TAK Portal or CloudTAK was removed, so the token made for TAK Portal was taken away.'})
                 audit('cloudtak:takportal-token', 'removed')
             return ok, err
     except Exception as e:
