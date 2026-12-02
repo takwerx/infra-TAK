@@ -143,7 +143,7 @@ details.more p{font-size:12px;color:var(--text-dim);line-height:1.6;margin-top:1
 
 <div class="section-title">Add an agent on another server</div>
 <div class="card-box">
-  <div class="help" style="margin:0 0 16px 0">Opens the sign-up window (port 1515) for the addresses you name, for 15 minutes at most. You get a one-time password and the server certificate to paste into the Wazuh agent page of that server. The password is shown once, here. The window closes when you press the button below, or by itself.</div>
+  <div class="help" style="margin:0 0 16px 0">Opens the sign-up window (port 1515) for the addresses you name, for 15 minutes at most. You get a one-time password and the server certificate to paste into the Wazuh agent page of that server. The password is shown once, here. The window closes when you press the button below, or by itself. Opening and closing it restarts the Wazuh manager, so connected agents are quiet for about a minute each time and then reconnect by themselves.</div>
   <div class="form-group"><label class="input-label" for="e_list">Addresses that may sign up (IPv4, one per line)</label><textarea class="input-field" id="e_list" spellcheck="false"></textarea></div>
   <div class="controls"><button class="control-btn" onclick="openWindow()">Open the sign-up window</button><button class="control-btn" id="closeBtn" onclick="closeWindow()">Close it now</button></div>
   <div id="e_out" style="margin-top:16px"></div>
