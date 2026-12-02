@@ -6798,12 +6798,15 @@ def _no_retention_bar(settings):
     # FQDN, Caddy fronts the username/password WebGUI (proxied to 8446) and the
     # link takes NO port; without one there is no proxy and the only admin surface
     # is the cert-auth port 8443. Same pair the TAK Server page already offers.
+    # WebTAK off closes 8446 to the browser, so the proxied link would only give a
+    # 403: send those boxes to 8443 too.
     try:
         host = _get_takserver_host(s)
         admin = _get_takserver_base_url(s) or ''
+        proxied = bool(host) and _tak_8446_webtak_on()
     except Exception:
-        host, admin = '', ''
-    href = (admin if host else f'{admin}:8443') if admin.startswith('https://') else '/guarddog'
+        proxied, admin = False, ''
+    href = (admin if proxied else f'{admin}:8443') if admin.startswith('https://') else '/guarddog'
     body = ('⚠ TAK Server has no CoT retention policy — old position reports are never '
             'deleted and this database will grow until the disk is full. '
             f'<a href="{html.escape(href)}" target="_blank" rel="noopener" '
@@ -47831,6 +47834,65 @@ def _tak_8446_connector_has_le(content):
     return bool(m and '_name="LetsEncrypt"' in m.group(0) and 'takserver-le.jks' in m.group(0))
 
 
+# The browser switches on the 8446 connector, with the value the LE install wrote before
+# this was read back. An attribute that is absent keeps that old value.
+_TAK_8446_UI_DEFAULTS = (('enableAdminUI', 'true'), ('enableWebtak', 'true'),
+                         ('enableNonAdminUI', 'false'))
+
+
+def _tak_8446_ui_flags(content):
+    """The enableAdminUI / enableWebtak / enableNonAdminUI values the 8446 connector has now.
+
+    The operator picks Admin UI and WebTAK at TAK Server deploy, and the deploy writes them
+    onto the connector. The LE install rewrites the whole connector, and it used to hardcode
+    both to "true": a box deployed with WebTAK off had 8446 opened to the browser again the
+    moment its Let's Encrypt cert landed. It now carries the deploy's values over."""
+    m = _TAK_8446_CONNECTOR_RE.search(content or '')
+    tag = m.group(0) if m else ''
+    out = {}
+    for k, default in _TAK_8446_UI_DEFAULTS:
+        a = re.search(r'\b' + k + r'="([^"]*)"', tag)
+        v = (a.group(1).strip().lower() if a else default)
+        out[k] = v if v in ('true', 'false') else default
+    return out
+
+
+def _tak_8446_le_connector(content, cert_pass):
+    """The LE 8446 connector, with the browser switches the current connector already has."""
+    f = _tak_8446_ui_flags(content)
+    return ('<connector port="8446" clientAuth="false" _name="LetsEncrypt" '
+            'keystore="JKS" keystoreFile="certs/files/takserver-le.jks" '
+            f'keystorePass="{cert_pass}" enableAdminUI="{f["enableAdminUI"]}" '
+            f'enableWebtak="{f["enableWebtak"]}" enableNonAdminUI="{f["enableNonAdminUI"]}"/>')
+
+
+_TAK_8446_WEBTAK_CACHE = {'mtime': None, 'on': True}
+
+
+def _tak_8446_webtak_on():
+    """False only when the local 8446 connector says enableWebtak="false".
+
+    With WebTAK off, 8446 (and the Caddy route that proxies to it) answers 403 to a
+    browser, so links must send people to the cert-auth 8443 instead. Called on every
+    page render, so the CoreConfig read is cached on its mtime: a stat per call, and a
+    read only when the file changed. Unknown (no file, read refused) counts as on —
+    the link behavior from before this check existed."""
+    p = '/opt/tak/CoreConfig.xml'
+    try:
+        mt = os.stat(p).st_mtime
+    except OSError:
+        return True
+    c = _TAK_8446_WEBTAK_CACHE
+    if c['mtime'] != mt:
+        try:
+            content = _read_priv(p)
+        except Exception:
+            return c['on']
+        c['on'] = _tak_8446_ui_flags(content)['enableWebtak'] != 'false'
+        c['mtime'] = mt
+    return c['on']
+
+
 def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=True):
     """v10.0.1 — container variant of install_le_cert_on_8446. Same outcome (wire
     the Caddy LE / custom cert onto TAK's 8446 enrollment connector so clients
@@ -47929,11 +47991,7 @@ def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=Tru
         # 8446 served the wrong keystore → WebGUI 403.
         content = _read_priv(core_config)
         _write_coreconfig_copy(core_config + '.bak-le', content)
-        new_connector = (
-            '<connector port="8446" clientAuth="false" _name="LetsEncrypt" '
-            'keystore="JKS" keystoreFile="certs/files/takserver-le.jks" '
-            f'keystorePass="{cert_pass}" enableAdminUI="true" enableWebtak="true" '
-            'enableNonAdminUI="false"/>')
+        new_connector = _tak_8446_le_connector(content, cert_pass)
         patched = _TAK_8446_CONNECTOR_RE.sub(lambda _m: new_connector, content, count=1)
         if patched != content and _tak_8446_connector_has_le(patched):
             _write_priv(core_config, patched)
@@ -48196,12 +48254,7 @@ def install_le_cert_on_8446(takserver_host, log_fn, wait_for_cert=True):
                     '\\1 xmlns="http://bbn.com/marti/xml/config"',
                     content, count=1
                 )
-        new_connector = (
-            '<connector port="8446" clientAuth="false" _name="LetsEncrypt" '
-            'keystore="JKS" keystoreFile="certs/files/takserver-le.jks" '
-            f'keystorePass="{cert_pass}" enableAdminUI="true" enableWebtak="true" '
-            'enableNonAdminUI="false"/>'
-        )
+        new_connector = _tak_8446_le_connector(content, cert_pass)
         # Namespace-tolerant regex: matches `<connector ...>` AND `<ns0:connector ...>`
         # (or any other prefix). The (?:[A-Za-z][\w-]*:)? group accepts an optional
         # XML namespace prefix before the element name. Also accept `/ >` (with space)
