@@ -103,7 +103,8 @@ def test_script_runs_and_is_idempotent(tmp_path):
     script, _ = _ns()['_docker_port_guard_files']('nodered', [1880], ['203.0.113.10'])
     # this test is about the IPv4 rules: take the kernel's IPv6 marker out of the picture
     # (the IPv6 half is covered in test_docker_port_guard_ipv6_ops672.py)
-    (tmp_path / 'guard.sh').write_text(script.replace('/proc/net/if_inet6', str(tmp_path / 'no-ipv6')))
+    (tmp_path / 'guard.sh').write_text(script.replace('/proc/net/if_inet6', str(tmp_path / 'no-ipv6'))
+                                     .replace('/sys/class/net', str(tmp_path / 'no-net')))  # ops #1628: not this host's interfaces
     fake = tmp_path / 'bin' / 'iptables'
     fake.parent.mkdir()
     fake.write_text('#!/bin/sh\n'
