@@ -93,11 +93,12 @@ class _Box:
 def _install_helpers(ns):
     """Put the product's Guard Dog helpers into ns. Absent on the base commit: then the startup
     code does not use them either."""
-    for const in ('_GD_STARTUP_ALWAYS_ON_TIMERS',):
+    for const in ('_GD_STARTUP_ALWAYS_ON_TIMERS', '_GD_REMOTEDB_AUTH_TIMER'):   # the 2nd: PR 892, once it lands
         src = _top_assign(const)
         if src:
             exec(src, ns)
-    for fn in ('_guarddog_is_enabled', '_gd_startup_may_enable', '_gd_startup_enable_timer', '_gd_startup_log'):
+    for fn in ('_guarddog_is_enabled', '_gd_startup_may_enable', '_gd_startup_enable_timer', '_gd_startup_log',
+               '_gd_arm_remotedb_auth_timer'):
         src = _func_source(fn)
         if src:
             exec(src, ns)
