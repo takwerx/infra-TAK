@@ -32535,6 +32535,23 @@ def _gd_startup_enable_timer(unit, changed=False):
         return f'failed: {e}'
 
 
+def _gd_is_switched_off(settings=None):
+    """True when Guard Dog was deployed on this box and its timers are now switched off (the Disable
+    button), so an update must not turn them on (ops #1665). A box where Guard Dog was never
+    deployed to the end (no deployed version saved: a failed or half-finished install) is NOT
+    switched off: the update's re-deploy finishes it, as before. When the state cannot be read:
+    switched off (an update that skips an enable is repaired by the Enable button, one that enables
+    undoes a Disable). Never raises."""
+    try:
+        if not os.path.exists('/opt/tak-guarddog'):
+            return False
+        if not ((settings if settings is not None else load_settings()).get('guarddog_deployed_version') or '').strip():
+            return False
+        return not _guarddog_is_enabled()
+    except Exception:
+        return True
+
+
 def _gd_startup_log(unit, result, changed=False):
     """One line in the console log for a start-up timer step (ops #1665). Quiet when nothing
     happened: a timer that is already on, and a skip on a start that wrote nothing."""
@@ -36419,8 +36436,12 @@ _CLIENT_GATE_UNITS = [
     ('takclientgatesweep.service', '[Unit]\nDescription=Guard Dog TAK client gate stale sweep (console startup)\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/tak-client-gate.sh sweep\n'),
 ]
 
-def run_guarddog_deploy(alert_email):
-    """Deploy Guard Dog: monitors + health endpoint. Requires TAK Server at /opt/tak. Alert email optional (alerts only when set)."""
+def run_guarddog_deploy(alert_email, keep_off=False):
+    """Deploy Guard Dog: monitors + health endpoint. Requires TAK Server at /opt/tak. Alert email optional (alerts only when set).
+
+    keep_off=True (ops #1665, the post-update re-deploy of a box whose Guard Dog is switched off): scripts and unit
+    files are still refreshed so Enable finds them, but no timer or the health service is turned on, except the
+    8089 gate release (_GD_STARTUP_ALWAYS_ON_TIMERS). The Guard Dog page's Update and Deploy buttons never set it."""
     def plog(msg):
         entry = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
         guarddog_deploy_log.append(entry)
@@ -36862,6 +36883,10 @@ def run_guarddog_deploy(alert_email):
         # gate and a locked-out fleet.
         timers.append('takclientgate.timer')
         timers.append('taksessionguard.timer')
+        if keep_off:
+            # ops #1665: Disable must hold across an update. Only the gate release is turned on.
+            timers = [t for t in timers if t in _GD_STARTUP_ALWAYS_ON_TIMERS]
+            plog("Guard Dog is switched off: monitor timers left off (Enable on the Guard Dog page turns them on)")
         for t in timers:
             re = subprocess.run(_sudo_wrap(['systemctl', 'enable', t]), capture_output=True, text=True, timeout=5)
             if re.returncode != 0:
@@ -36873,12 +36898,13 @@ def run_guarddog_deploy(alert_email):
                 plog(f"⚠ systemctl start {t} failed (continuing): {rs.stderr or rs.stdout or 'unknown'}")
         _guarddog_apply_diskio_timer(settings)
         _guarddog_sync_diskio_email_off_file(settings)
-        re = subprocess.run(_sudo_wrap(['systemctl', 'enable', 'tak-health.service']), capture_output=True, text=True, timeout=5)
-        if re.returncode != 0:
-            plog(f"✗ systemctl enable tak-health.service failed: {re.stderr or re.stdout or 'unknown'}")
-            guarddog_deploy_status.update({'running': False, 'error': True})
-            return
-        subprocess.run(_sudo_wrap(['systemctl', 'start', 'tak-health.service']), capture_output=True, timeout=5)
+        if not keep_off:
+            re = subprocess.run(_sudo_wrap(['systemctl', 'enable', 'tak-health.service']), capture_output=True, text=True, timeout=5)
+            if re.returncode != 0:
+                plog(f"✗ systemctl enable tak-health.service failed: {re.stderr or re.stdout or 'unknown'}")
+                guarddog_deploy_status.update({'running': False, 'error': True})
+                return
+            subprocess.run(_sudo_wrap(['systemctl', 'start', 'tak-health.service']), capture_output=True, timeout=5)
         if _GD_HEALTH_SCRIPT in changed:
             _gd_restart_health_endpoint()   # ops #815: `start` leaves a running one on the old code
         # v0.9.47: network/fanout metrics collector (always-on, like tak-health). Best-effort
@@ -36899,11 +36925,14 @@ def run_guarddog_deploy(alert_email):
         for f in ['process_alert_sent', 'disk_alert_sent', 'db_alert_sent', 'cotdb_alert_sent', 'network_alert_sent', 'cert_alert_sent']:
             p = os.path.join('/var/lib/takguard', f)
             subprocess.run(_sudo_wrap(['touch', p]), capture_output=True)
-        if not _guarddog_is_enabled():
+        if keep_off:
+            plog("✓ Scripts and unit files updated; Guard Dog stays switched off")
+        elif not _guarddog_is_enabled():
             plog("✗ Timers did not end up enabled; run Enable on the Guard Dog page or retry deploy.")
             guarddog_deploy_status.update({'running': False, 'error': True})
             return
-        plog("✓ Timers and health endpoint started")
+        else:
+            plog("✓ Timers and health endpoint started")
 
         # Two-server: deploy health agent to Server One via SSH/SCP
         if is_two_server and s1_host and os.path.exists(ssh_key_path):
@@ -138023,12 +138052,15 @@ def _post_update_auto_deploy():
             if os.path.exists('/opt/tak-guarddog') and os.path.exists('/opt/tak'):
                 if not guarddog_deploy_status.get('running'):
                     alert_email = (load_settings().get('guarddog_alert_email') or '').strip()
+                    _gd_off = _gd_is_switched_off()   # ops #1665: Disable must hold across an update
                     print("Post-update: auto-deploying Guard Dog")
+                    if _gd_off:
+                        print("Post-update: Guard Dog is switched off: scripts refreshed, timers stay off", flush=True)
                     _auto_deploy_active['guarddog'] = True
                     guarddog_deploy_status.update({'running': True, 'complete': False, 'error': False})
                     guarddog_deploy_log.clear()
                     try:
-                        run_guarddog_deploy(alert_email)
+                        run_guarddog_deploy(alert_email, keep_off=_gd_off)
                         for _gd_line in list(guarddog_deploy_log):
                             if 'Scripts installed' in _gd_line:
                                 print(f"Post-update: Guard Dog {_gd_line}", flush=True)

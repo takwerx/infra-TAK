@@ -281,3 +281,135 @@ def test_no_startup_step_enables_a_guard_dog_timer_without_the_guard():
     assert '_gd_startup_may_enable(_gd_t)' in F8_SRC, 'the F8 step enables without the Guard Dog check'
     assert re.search(r"if _gd_startup_may_enable\('takremotedbauthguard\.timer'\):\s*\n\s*subprocess\.run\(_sudo_wrap\(\['systemctl', 'restart', 'takremotedbauthguard\.timer'\]",
                      STARTUP_SRC), 'the database-password timer is restarted without the Guard Dog check'
+
+
+# ---------------------------------------------------------------- the post-update re-deploy (Update Now)
+
+DEPLOY_SRC = _func_source('run_guarddog_deploy')
+SERVICES = ('tak-health.service', 'tak-metrics-collector.service', 'tak-post-start.service', 'takrestartwatch.service')
+
+
+def _run_deploy(tmp_path, monkeypatch, keep_off=None):
+    """Run the real run_guarddog_deploy to its end on a single-server box with the systemd and file
+    helpers faked. Returns (units enabled, units started, deploy log, unit files written)."""
+    scripts = tmp_path / 'repo' / 'scripts' / 'guarddog'
+    scripts.mkdir(parents=True)
+    box = tmp_path / 'box'
+    box.mkdir()
+    written, enabled, started, log, saved = {}, [], [], [], {}
+    for n in set(re.findall(r"'((?:_gd-|gd-|send-|tak-)[\w.-]+\.(?:sh|py))'", DEPLOY_SRC)):
+        (scripts / n).write_text(f'#!/bin/bash\n# {n}\n')
+
+    def _read_priv(path):
+        if path.startswith(GD + '/'):
+            return (box / path[len(GD) + 1:]).read_text()
+        return ''
+
+    def _write_priv(path, content, mode='w', perm=None, atomic=None):
+        if path.startswith(GD + '/'):
+            (box / path[len(GD) + 1:]).write_text(content)
+        elif path.startswith(UNIT_DIR + '/'):
+            written[os.path.basename(path)] = content
+
+    def fake_run(argv, **kw):
+        if argv[:2] == ['systemctl', 'enable']:
+            enabled.append(argv[2])
+        if argv[:2] == ['systemctl', 'start']:
+            started.append(argv[2])
+        out = '10\n' if argv[0] == 'sysctl' else '/swapfile\n'
+        return types.SimpleNamespace(returncode=0, stdout=out, stderr='')
+
+    status = {}
+    ns = {
+        'os': os, 're': re, 'datetime': datetime, 'BASE_DIR': str(tmp_path / 'repo'), 'VERSION': '10.4.99-alpha',
+        'AUTHENTIK_VETTED_RELEASE': '2025.10', 'TAK_CONTAINER': 'takserver', 'TAK_DB_CONTAINER': 'takserver-db',
+        'guarddog_deploy_log': log, 'guarddog_deploy_status': status,
+        'subprocess': types.SimpleNamespace(run=fake_run, TimeoutExpired=TimeoutError),
+        '_sudo_wrap': lambda a: list(a), '_makedirs_priv': lambda d: None,
+        '_read_priv': _read_priv, '_write_priv': _write_priv, '_chmod_priv': lambda p, m: None,
+        '_tak_is_container': lambda: True, '_hands_off_sync_guarddog': lambda: None,
+        'load_settings': lambda: {'guarddog_alert_email': 'ops@example.com'},
+        'save_settings': lambda s: saved.update(s),
+        '_get_tak_deployment_config': lambda s: {'mode': 'single_server'},
+        '_find_ssh_key_for_server_one': lambda s1: '',
+        '_get_fedhub_deployment_config': lambda s: {},
+        '_guarddog_alert_recipient_warning': lambda s: '', '_safe_alert_email_list': lambda e: e or '',
+        '_get_tak_cert_password': lambda s: 'atakatak', '_write_guarddog_conf': lambda s, extra=None: (True, 'written'),
+        '_guarddog_server_identifier': lambda s: 'test-box', '_broker_should_route': lambda: False,
+        '_PG_SVC_AFTER': 'postgresql.service', '_AUTHENTIK_TASKLOG_PURGE_SCRIPT': '#!/bin/bash\n',
+        '_guarddog_apply_diskio_timer': lambda s=None: None, '_guarddog_sync_diskio_email_off_file': lambda s=None: None,
+        '_auto_harden_guarddog_8080': lambda s=None, plog=None: None, '_gd_restart_health_endpoint': lambda: None,
+        '_guarddog_is_enabled': lambda: True,      # the real check reads systemd; not under test in this harness
+    }
+    for const in ('_GD_OPTIONAL_SCRIPTS', '_GD_HEALTH_SCRIPT', '_METRICS_COLLECTOR_UNIT', '_CLIENT_GATE_UNITS',
+                  '_TAK_JVM_GUARD_UNITS', '_GD_STARTUP_ALWAYS_ON_TIMERS'):
+        src = _top_assign(const)
+        if src:
+            exec(src, ns)
+    exec(GD_HELPER_SRC, ns)
+    exec(DEPLOY_SRC, ns)
+    monkeypatch.setattr(os.path, 'exists', lambda p: True)
+    if keep_off is None:
+        ns['run_guarddog_deploy']('ops@example.com')
+    else:
+        ns['run_guarddog_deploy']('ops@example.com', keep_off=keep_off)
+    assert status.get('complete') and not status.get('error'), f'deploy did not finish: {status} {log[-3:]}'
+    return enabled, started, log, written
+
+
+def test_the_deploy_still_enables_every_timer_by_default(tmp_path, monkeypatch):
+    """The Guard Dog page's Update and Deploy buttons, and a first install, enable everything."""
+    enabled, started, log, written = _run_deploy(tmp_path, monkeypatch)
+    assert CORE in enabled and ALWAYS_ON in enabled and 'taksessionguard.timer' in enabled
+    assert 'tak-health.service' in enabled and 'tak-health.service' in started
+
+
+def test_a_post_update_deploy_of_a_switched_off_box_leaves_the_timers_and_health_off(tmp_path, monkeypatch):
+    """Update Now re-deploys Guard Dog after the restart. Disable must hold across it."""
+    enabled, started, log, written = _run_deploy(tmp_path, monkeypatch, keep_off=True)
+    timers = [u for u in enabled if u.endswith('.timer')]
+    assert timers == [ALWAYS_ON], f'a switched-off Guard Dog got timers turned on by the update: {timers}'
+    assert 'tak-health.service' not in enabled and 'tak-health.service' not in started
+    for t in ('tak8089guard.timer', 'takjvmguard.timer', 'taksessionguard.timer'):
+        assert t in written, f'{t} unit file must still be written so Enable finds it'
+    assert any('switched off' in l for l in log)
+
+
+# ---------------------------------------------------------------- the decision, and the call site
+
+def _switched_off(settings, enabled, monkeypatch, installed=True, state_readable=True):
+    ns = {'os': os, 'load_settings': lambda: settings}
+    box = _Box(enabled=enabled, guard_state_unreadable=not state_readable)
+    ns['subprocess'] = types.SimpleNamespace(run=box.run, TimeoutExpired=TimeoutError)
+    ns['_sudo_wrap'] = lambda a: list(a)
+    _install_helpers(ns)
+    exec(_func_source('_gd_is_switched_off'), ns)
+    monkeypatch.setattr(os.path, 'exists', lambda p: installed if p == GD else True)
+    return ns['_gd_is_switched_off']()
+
+
+def test_switched_off_means_deployed_before_and_timers_off(monkeypatch):
+    deployed = {'guarddog_deployed_version': '10.4.11-alpha'}
+    assert _switched_off(deployed, (), monkeypatch) is True
+    assert _switched_off(deployed, (CORE,), monkeypatch) is False        # Guard Dog is on
+
+
+def test_a_box_that_never_finished_its_install_is_not_switched_off(monkeypatch):
+    """A failed or half-finished install has no deployed version: the update's re-deploy still finishes it."""
+    assert _switched_off({}, (), monkeypatch) is False
+    assert _switched_off({'guarddog_deployed_version': ''}, (), monkeypatch) is False
+
+
+def test_no_guard_dog_installed_is_not_switched_off(monkeypatch):
+    assert _switched_off({'guarddog_deployed_version': '10.4.11-alpha'}, (), monkeypatch, installed=False) is False
+
+
+def test_unreadable_state_counts_as_switched_off(monkeypatch):
+    """Never undo a Disable on a guess: the Enable button repairs a skipped enable."""
+    assert _switched_off({'guarddog_deployed_version': '10.4.11-alpha'}, (), monkeypatch, state_readable=False) is True
+
+
+def test_the_post_update_step_hands_the_decision_to_the_deploy():
+    src = _func_source('_post_update_auto_deploy')
+    assert 'run_guarddog_deploy(alert_email, keep_off=_gd_off)' in src
+    assert '_gd_off = _gd_is_switched_off()' in src
