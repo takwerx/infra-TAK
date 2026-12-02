@@ -318,6 +318,58 @@ def test_the_operators_own_trusted_address_is_never_mailed(tmp_path):
     assert box.sent == []
 
 
+def _starlink_box(tmp_path, state):
+    """A box with "Never ban Starlink" on: the Starlink ranges sit in the jail's ignoreip
+    next to the operator's own network, and the console's list file is beside settings.json."""
+    box = _Box(tmp_path)
+    (box.jail_dir / 'infratak-sshd.conf').write_text(
+        '[sshd]\nenabled = true\n'
+        'ignoreip = 127.0.0.1/8 192.168.50.0/24 203.0.113.0/24 2001:db8::/32 198.18.0.0/24\n')
+    (tmp_path / 'fail2ban-starlink.json').write_text(
+        state if isinstance(state, str) else json.dumps(state))
+    return box
+
+
+def test_a_starlink_address_is_still_mailed_when_never_ban_starlink_is_on(tmp_path):
+    """infra-TAK #736 / ops #1269: never-ban-Starlink takes bans away for Starlink addresses;
+    the login-after-failed-guesses mail must stay, or a guessed password there goes unseen."""
+    box = _starlink_box(tmp_path, {'cidrs': ['203.0.113.0/24', '2001:db8::/32'],
+                                   'retired': ['198.18.0.0/24']})
+    for i in range(4):
+        box.ssh('fail', 'jsmith', '203.0.113.9', 300 - i * 10)
+    box.ssh('ok', 'jsmith', '203.0.113.9', 200)
+    for i in range(4):
+        box.ssh('fail', 'jsmith', '192.168.50.10', 300 - i)   # the operator's own network
+    box.ssh('ok', 'jsmith', '192.168.50.10', 100)
+    box.run()
+    assert len(box.sent) == 1
+    assert '203.0.113.9' in _text(box.sent[0][2])
+    assert '192.168.50.10' not in _text(box.sent[0][2])
+
+
+def test_a_retired_starlink_range_and_ipv6_are_still_mailed(tmp_path):
+    box = _starlink_box(tmp_path, {'cidrs': ['203.0.113.0/24', '2001:db8::/32'],
+                                   'retired': ['198.18.0.0/24']})
+    for i in range(3):
+        box.console('fail', '198.18.0.7', 300 - i)
+        box.authentik('fail', '2001:db8::7', 300 - i)
+    box.console('ok', '198.18.0.7', 100)
+    box.authentik('ok', '2001:db8::7', 100)
+    box.run()
+    texts = ' '.join(_text(s[2]) for s in box.sent)
+    assert len(box.sent) == 2 and '198.18.0.7' in texts and '2001:db8::7' in texts
+
+
+def test_no_or_damaged_starlink_list_keeps_every_ignoreip_address_quiet(tmp_path):
+    for i, state in enumerate(['{not json', '[]', {'cidrs': 'x', 'retired': None}]):
+        box = _starlink_box(tmp_path / str(i), state)
+        for j in range(4):
+            box.ssh('fail', 'jsmith', '203.0.113.9', 300 - j * 10)
+        box.ssh('ok', 'jsmith', '203.0.113.9', 200)
+        box.run()
+        assert box.sent == [], state
+
+
 def test_fail2ban_switched_off_on_purpose_or_not_installed_sends_nothing(tmp_path):
     for state in ('disabled', 'masked', 'not-found', ''):
         box = _Box(tmp_path / state.replace('-', '_') if state else tmp_path / 'blank')
