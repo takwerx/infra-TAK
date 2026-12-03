@@ -21,7 +21,7 @@ Back to the [README](../README.md).
 | CloudTAK Media | 18554 | RTSP | CloudTAK video tab — RTSP clients |
 | CloudTAK Media | 11935 | RTMP | CloudTAK video tab — RTMP publishers |
 | CloudTAK Media | 18890 | SRT | CloudTAK video tab — SRT clients |
-| CloudTAK Media | 9997 | HTTPS | Video control — CloudTAK puts this port on every media URL; Caddy answers it (TLS, auth-gated). Blocked, videos opened from a map marker fail with "Failed to generate proxy stream" |
+| CloudTAK Media | 9997 | HTTPS | Video control — CloudTAK puts this port on every media URL; Caddy terminates TLS and forwards it to CloudTAK's media service with no login of its own. The media service checks the auth: control calls need a token signed with CloudTAK's SigningSecret, and stream URLs use a random ID per video lease. Blocked, videos opened from a map marker fail with "Failed to generate proxy stream" |
 | TAK Video Restreamer *(when deployed)* | 8555 | RTSPS | TLS-wrapped RTSP (its RTSP and SRT use MediaMTX's 8554 and 8890) |
 | TAK Video Restreamer *(when deployed)* | 1935 | RTMP | RTMP publishers |
 | MeshRelay *(when deployed)* | 5000 | UDP | Push-to-talk phones (the dashboard is Caddy-only, behind Authentik; its own web port 8187 listens on 127.0.0.1 only and stays closed in the firewall) |
