@@ -34,6 +34,7 @@ Back to the [README](README.md).
 - Node-RED GeoJSON link feeds, MediaMTX 1.22.0, Redis 8.12.0, WebODM 4.1.0, PostGIS on a self-hosted database, and one relay for more than one box.
 
 **Known issues.**
+- If "Never ban Starlink addresses" is on, turn it off before you roll back. An older release keeps Starlink addresses never-banned until you update again.
 - Do not roll back to 10.4.8 or older on a server with newer Authentik data: Authentik's Redis keeps restarting. The rollback screen warns about it.
 - Adding a data feed to a mission fails on TAK Server 5.8. This is a TAK Server bug, not changed by this release.
 
