@@ -55,6 +55,9 @@ def ns(tmp_path):
     n['_mod_result_start'] = lambda *a, **k: n['w10'].append(('start',) + a)
     n['_tracked_finish'] = lambda module, status, log, exc=None, kind='update': n['w10'].append(
         ('finish', module, bool(status.get('error')) or exc is not None))
+    # ops #1530: every update ends by making the CoreConfig files private again
+    n['cc_private'] = []
+    n['_coreconfig_private_after_tak_change'] = lambda log: n['cc_private'].append(log)
     for f in ('_tak_update_history', '_tak_update_record', '_tak_update_job', '_diag_tak_update_history'):
         exec(compile(_cut(f), 'app.py:' + f, 'exec'), n)
     return n
@@ -86,6 +89,23 @@ def test_failed_update_is_saved_with_its_log_and_mode_600(ns):
     assert h[0]['package'] == 'takserver_5.8-RELEASE84_all.deb'
     assert 'pg_dump FAILED (exit 1)' in h[0]['lines'][1]
     assert stat.S_IMODE(os.stat(ns['TAK_UPDATE_HISTORY']).st_mode) == 0o600
+
+
+def test_every_update_ends_with_the_coreconfig_modes_step_and_its_lines_are_saved(ns):
+    """ops #1530: a TAK Server package puts CoreConfig.example.xml back at 674 with the database
+    password in it. The step runs after a good update, a failed one and a crashed one, once
+    each, and what it says is in the saved record. It does not change the result."""
+    ns['_coreconfig_private_after_tak_change'] = lambda log: (
+        ns['cc_private'].append(1), log('  set /opt/tak/CoreConfig.example.xml to 640'))
+    h = run(ns, ['Upgrade complete'], end={'running': False, 'complete': True})
+    assert h[0]['result'] == 'ok' and h[0]['lines'][-1].endswith('CoreConfig.example.xml to 640')
+    h = run(ns, ['dpkg failed'], end={'running': False, 'error': True})
+    assert h[0]['result'] == 'FAILED' and h[0]['lines'][-1].endswith('CoreConfig.example.xml to 640')
+    with pytest.raises(RuntimeError):
+        run(ns, ['y'], raises=RuntimeError('boom'))
+    h = ns['_tak_update_history']()
+    assert h[0]['result'].startswith('CRASHED') and h[0]['lines'][-1].endswith('CoreConfig.example.xml to 640')
+    assert len(ns['cc_private']) == 3
 
 
 def test_mid_upgrade_and_crash_and_success_are_told_apart(ns):
