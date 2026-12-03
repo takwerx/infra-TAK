@@ -111,7 +111,7 @@ def test_a_second_click_during_the_update_is_told_it_is_already_in_progress(box)
 
 
 def test_a_restart_that_cannot_start_ends_as_failed_not_restarting(box):
-    box.restart_argv = ['/bin/false']
+    box.restart_argv = ['sh', '-c', 'echo "Failed to connect to bus" >&2; exit 1']
     n = box.ns()
     _post(n, box._flask)
     n['_UPDATE_JOB']['thread'].join(timeout=60)
