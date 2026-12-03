@@ -31,7 +31,11 @@ These pin:
   3. the counts (tables, extensions, cot_router rows) the move compares, read from the
      lines a real box printed;
   4. the move counts the old database before the dump, and compares before it points Core
-     (or anything else) at the new host.
+     (or anything else) at the new host;
+  5. the database user name never runs as a command on Server One: the restore script put
+     it inside a double-quoted psql command, where shlex quoting does not stop `$(...)`.
+     A name that is not a plain identifier is refused when the settings are saved, when the
+     move starts, and where the script is built.
 
 Helpers are cut out of app.py and run here (app.py cannot be imported in a test).
 """
@@ -56,7 +60,7 @@ TREE = ast.parse(APP)
 
 HELPERS = ('_COT_FINGERPRINT_SQL', '_cot_fingerprint_sh', '_cot_fingerprint_parse',
            '_cot_fingerprint_problems', '_ssh_probe_error_text', '_ssh_probe',
-           '_two_server_restore_sh')
+           '_PG_IDENT_RE', '_tak_db_ident_error', '_two_server_restore_sh')
 LOCAL = {'host': '127.0.0.1'}      # _ssh_probe runs the script with /bin/sh on this machine
 PW = 'Mv7pw1664 x$y'
 
@@ -344,4 +348,79 @@ def test_the_move_counts_first_and_compares_before_it_points_anything_at_the_new
     seg = src[i('_cot_fingerprint_problems(old_fp, new_fp)'):i('_setup_server_one(new_s1_cfg')]
     assert "'error': True" in seg and 'return' in seg
     seg = src[i('old_fp = _cot_fingerprint_parse('):i('pg_dump -Fc')]
+    assert "'error': True" in seg and 'return' in seg
+
+
+# ══ 5. the database user name never runs as a command ═════════════════════════════════
+
+def test_a_db_user_with_command_substitution_is_refused_not_run(stubbed, tmp_path):
+    """Red on the old builder: it quoted the name with shlex and put it inside
+    "CREATE DATABASE cot OWNER ...", so the shell ran the $(...) on the new Server One."""
+    ns = _load(*HELPERS)
+    marker = tmp_path / 'ran'
+    evil = f'martiuser$(touch {marker})'
+    try:
+        script = ns['_two_server_restore_sh']('/tmp/cot_migrate_infra_tak.dump', 5432, evil, 'cot')
+    except ValueError as e:
+        assert 'letters, digits and underscore' in str(e)
+    else:
+        ns['_ssh_probe'](LOCAL, script, timeout=30, stdin_data=PW + '\n')
+    assert not marker.exists(), 'the database user name ran as a shell command'
+    for bad in (evil, 'x`id`', 'a b', 'x;id', "x'y", 'x"y', '1abc', 'a-b', 'a' * 64):
+        with pytest.raises(ValueError):
+            ns['_two_server_restore_sh']('/tmp/d.dump', 5432, bad, 'cot')
+        with pytest.raises(ValueError):
+            ns['_two_server_restore_sh']('/tmp/d.dump', 5432, 'martiuser', bad)
+
+
+def test_plain_names_pass_and_everything_else_is_named():
+    ns = _load(*HELPERS)
+    err = ns['_tak_db_ident_error']
+    for good in ('martiuser', 'cot', '_x1', 'TAK_user', 'a' * 63):
+        assert err({'database': {'user': good, 'name': good}}) is None, good
+    assert err({}) is None and err({'database': {}}) is None     # unset = the defaults
+    assert 'database user' in err({'database': {'user': '$(id)', 'name': 'cot'}})
+    assert 'database name' in err({'database': {'user': 'martiuser', 'name': 'c-o-t'}})
+
+
+def _save_client(saved):
+    import flask
+    ns = _load('_PG_IDENT_RE', '_tak_db_ident_error', 'takserver_save_deployment_config')
+    ns.update({'jsonify': flask.jsonify, 'request': flask.request,
+               '_normalize_tak_deployment_config': lambda c: c,
+               'load_settings': lambda: dict(saved), 'save_settings': saved.update})
+    app = flask.Flask('ops1664')
+    app.add_url_rule('/save', view_func=ns['takserver_save_deployment_config'], methods=['POST'])
+    return app.test_client()
+
+
+def test_saving_the_settings_refuses_a_name_that_is_not_plain():
+    pytest.importorskip('flask')
+    saved = {}
+    c = _save_client(saved)
+    r = c.post('/save', json={'config': {'mode': 'two_server',
+                                          'database': {'user': 'martiuser$(id)', 'name': 'cot'}}})
+    assert r.status_code == 400 and 'letters, digits and underscore' in r.get_json()['error']
+    assert 'tak_deployment' not in saved
+    r = c.post('/save', json={'config': {'mode': 'two_server',
+                                          'database': {'user': 'martiuser', 'name': 'cot'}}})
+    assert r.status_code == 200 and saved['tak_deployment']['database']['user'] == 'martiuser'
+
+
+def test_every_route_that_saves_the_two_server_config_checks_the_name_first():
+    for fn in ('takserver_save_deployment_config', 'takserver_two_server_ensure_ssh_key',
+               'takserver_two_server_upload_ssh_key', 'takserver_two_server_open_db_firewall',
+               'takserver_two_server_deploy_server_one', 'takserver_two_server_deploy_server_two'):
+        src = ast.get_source_segment(APP, _node(fn))
+        assert '_tak_db_ident_error(cfg)' in src, fn
+        assert src.index('_tak_db_ident_error(cfg)') < src.index('save_settings('), fn
+
+
+def test_the_move_checks_the_name_before_it_stops_tak_or_starts():
+    src = ast.get_source_segment(APP, _node('takserver_two_server_migrate_database_start'))
+    assert src.index('_tak_db_ident_error(') < src.index('threading.Thread(')
+    src = ast.get_source_segment(APP, _node('run_takserver_two_server_db_migrate'))
+    i = src.index
+    assert i('_tak_db_ident_error(') < i("['systemctl', 'stop', 'takserver']")
+    seg = src[i('_tak_db_ident_error('):i("['systemctl', 'stop', 'takserver']")]
     assert "'error': True" in seg and 'return' in seg

@@ -14979,6 +14979,9 @@ def takserver_save_deployment_config():
     data = request.get_json() or {}
     incoming = data.get('config', data)
     cfg = _normalize_tak_deployment_config(incoming)
+    ident_err = _tak_db_ident_error(cfg)
+    if ident_err:
+        return jsonify({'success': False, 'error': ident_err}), 400
     settings = load_settings()
     settings['tak_deployment'] = cfg
     save_settings(settings)
@@ -15056,6 +15059,21 @@ def takserver_two_server_preflight():
     })
 
 _PG_IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,62}$')
+
+
+def _tak_db_ident_error(cfg):
+    """ops #1664: the two-server database user and database name go into shell scripts that
+    run on Server One (the database move's restore script puts the user inside a
+    double-quoted psql command, where shlex quoting does not stop `$(...)`). Both must be
+    plain Postgres identifiers (letters, digits, underscore). Returns a plain-words error,
+    or None when both are fine."""
+    db = (cfg or {}).get('database') or {}
+    for label, val in (('database user', db.get('user')), ('database name', db.get('name'))):
+        val = (val or '').strip()
+        if val and not _PG_IDENT_RE.fullmatch(val):
+            return (f'Invalid {label} "{val[:64]}": use only letters, digits and underscore, '
+                    'starting with a letter or underscore (for example martiuser).')
+    return None
 
 # The value we tell an operator to put in Azure's `azure.extensions` server parameter.
 # It is deliberately the SAME string static/takserver.js has displayed since the Azure
@@ -15633,6 +15651,11 @@ def takserver_two_server_ensure_ssh_key():
     cfg = _get_tak_deployment_config(settings)
     if isinstance(data.get('config'), dict):
         cfg = _normalize_tak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
+    # ops #1664: this route saves the config; refuse a database user/name that is not a
+    # plain identifier (it reaches shell scripts on Server One).
+    _ident_err = _tak_db_ident_error(cfg)
+    if _ident_err:
+        return jsonify({'success': False, 'error': _ident_err}), 400
     s1 = cfg.get('server_one', {})
     key_path = (s1.get('ssh_key_path') or '').strip() or os.path.expanduser('~/.ssh/id_rsa')
     key_path = os.path.expanduser(key_path)
@@ -15778,6 +15801,11 @@ def takserver_two_server_upload_ssh_key():
     cfg = _get_tak_deployment_config(settings)
     if isinstance(data.get('config'), dict):
         cfg = _normalize_tak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
+    # ops #1664: this route saves the config; refuse a database user/name that is not a
+    # plain identifier (it reaches shell scripts on Server One).
+    _ident_err = _tak_db_ident_error(cfg)
+    if _ident_err:
+        return jsonify({'success': False, 'error': _ident_err}), 400
     cfg['server_one'] = cfg.get('server_one') or {}
     cfg['server_one']['ssh_key_path'] = key_path
     cfg['server_one']['auth_method'] = 'ssh_key'
@@ -17696,6 +17724,11 @@ def takserver_two_server_open_db_firewall():
     cfg = _get_tak_deployment_config(settings)
     if isinstance(data.get('config'), dict):
         cfg = _normalize_tak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
+    # ops #1664: this route saves the config; refuse a database user/name that is not a
+    # plain identifier (it reaches shell scripts on Server One).
+    _ident_err = _tak_db_ident_error(cfg)
+    if _ident_err:
+        return jsonify({'success': False, 'error': _ident_err}), 400
     if cfg.get('mode') != 'two_server':
         return jsonify({'success': False, 'error': 'Deployment mode is not two_server'}), 400
     s1 = cfg.get('server_one', {})
@@ -17829,6 +17862,11 @@ def takserver_two_server_deploy_server_one():
     cfg = _get_tak_deployment_config(settings)
     if isinstance(data.get('config'), dict):
         cfg = _normalize_tak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
+    # ops #1664: this route saves the config; refuse a database user/name that is not a
+    # plain identifier (it reaches shell scripts on Server One).
+    _ident_err = _tak_db_ident_error(cfg)
+    if _ident_err:
+        return jsonify({'success': False, 'error': _ident_err}), 400
     if cfg.get('mode') != 'two_server':
         return jsonify({'success': False, 'error': 'Deployment mode is not two_server'}), 400
     s1_saved = dict(cfg.get('server_one', {}))
@@ -17939,6 +17977,11 @@ def takserver_two_server_deploy_server_two():
     cfg = _get_tak_deployment_config(settings)
     if isinstance(data.get('config'), dict):
         cfg = _normalize_tak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
+    # ops #1664: this route saves the config; refuse a database user/name that is not a
+    # plain identifier (it reaches shell scripts on Server One).
+    _ident_err = _tak_db_ident_error(cfg)
+    if _ident_err:
+        return jsonify({'success': False, 'error': _ident_err}), 400
     if cfg.get('mode') != 'two_server':
         return jsonify({'success': False, 'error': 'Deployment mode is not two_server'}), 400
     s1 = cfg.get('server_one', {})
@@ -18184,6 +18227,9 @@ def takserver_two_server_migrate_database_start():
     db_port = int(cfg.get('database', {}).get('port') or 5432)
     db_user = (cfg.get('database', {}).get('user') or 'martiuser').strip() or 'martiuser'
     db_name = (cfg.get('database', {}).get('name') or 'cot').strip() or 'cot'
+    ident_err = _tak_db_ident_error({'database': {'user': db_user, 'name': db_name}})
+    if ident_err:
+        return jsonify({'error': ident_err + ' Fix it in the two-server settings, then start the move again.'}), 400
     uploaded_m = [f for f in os.listdir(UPLOAD_DIR) if f.endswith('.deb') or f.endswith('.rpm')]
     db_pkg_m = next((f for f in uploaded_m if 'database' in f.lower()), '')
     if not db_pkg_m:
@@ -115907,10 +115953,19 @@ def _two_server_restore_sh(remote_dump, db_port, db_user, db_name):
     - --single-transaction: any error rolls the whole restore back, and pg_restore exits
       non-zero. RESTORE_OK now needs exit 0 and a martiuser login.
     - The script ends with the ITK_FP line for the new `cot`; the move compares it with the
-      old Server One's before it points Core at the new host."""
+      old Server One's before it points Core at the new host.
+
+    ops #1664: db_user and db_name must be plain identifiers. The user goes into a
+    double-quoted psql command (CREATE DATABASE ... OWNER), where shlex quoting does not stop
+    `$(...)`, so anything else is refused here with ValueError, not quoted."""
+    # Same rule as _PG_IDENT_RE / _tak_db_ident_error, written out so this builder stands alone.
+    for label, val in (('database user', db_user), ('database name', db_name)):
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,62}', val or ''):
+            raise ValueError(f'Invalid {label}: use only letters, digits and underscore, '
+                             'starting with a letter or underscore (for example martiuser).')
     usr_q = shlex.quote(db_user)
     dbn_q = shlex.quote(db_name)
-    owner_sql = db_user if re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', db_user or '') else usr_q
+    owner_sql = db_user
     return (
         'IFS= read -r _ITK_DBPW; '
         'sudo -u postgres psql -tAc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = \'cot\' AND pid <> pg_backend_pid();" </dev/null >/dev/null 2>&1 || true; '
@@ -115959,6 +116014,14 @@ def run_takserver_two_server_db_migrate(
             tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
             return
         mlog('✓ SSH to current Server One OK')
+
+        # ops #1664: the user and name reach the restore script on the new Server One; stop
+        # before TAK Server is stopped if they are not plain identifiers.
+        ident_err = _tak_db_ident_error({'database': {'user': db_user, 'name': db_name}})
+        if ident_err:
+            mlog(f'✗ {ident_err} Fix it in the two-server settings, then retry.')
+            tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
+            return
 
         ok, out = _ssh_probe(new_s1_cfg, 'echo NEW_SSH_OK', timeout=20)
         if not ok:
