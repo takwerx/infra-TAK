@@ -336,7 +336,11 @@ def test_update_and_rollback_never_chown_the_web_files_to_ptt(box, monkeypatch):
     monkeypatch.setattr(M, '_have_web_backup', lambda: True)
     assert M.update(box.ctx(), plog=box.logs.append)['success'] is True
     M.rollback(box.ctx(), plog=box.logs.append)
-    assert not [e for e in box.cmds() if e[0] == 'chown']
+    # the only chown is the rollback giving the saved account files back to `ptt` (ops #1737);
+    # nothing under the root-owned web or binary folders is ever chowned to it
+    chowns = [e for e in box.cmds() if e[0] == 'chown']
+    assert {e[-1] for e in chowns} <= {f'{M.DATA_DIR}/{n}' for n in M.DATA_BACKUP_FILES}
+    assert not [e for e in chowns if M.WEB_DIR in e or M.INSTALL_DIR in e]
     # the backup is read from the root-owned folder, after the stop
     cmds = box.cmds()
     stop = next(i for i, e in enumerate(cmds) if e[:3] == ['systemctl', 'stop', M.UNIT])
@@ -742,16 +746,16 @@ def test_an_empty_pin_fails_closed():
     assert M.pin_problem(empty) != ''
 
 
-def test_the_shipped_pin_is_ryans_public_v491_with_the_hashes_of_its_files():
+def test_the_shipped_pin_is_ryans_public_v4150_with_the_hashes_of_its_files():
     """The values come from files downloaded from the public release and equal its
-    SHA256SUMS (ops #973, Thu Nov 26, 2026). A drifted value would refuse every install."""
-    assert M.RELEASE['tag'] == 'v4.9.1'
+    SHA256SUMS (ops #1737, Thu Dec 3, 2026). A drifted value would refuse every install."""
+    assert M.RELEASE['tag'] == 'v4.15.0'
     assert M.RELEASE['assets']['amd64'] == (
-        'ptt-server-linux', '739384e98d4af43661b25b39e7f4248319e04f4c8faee31b04043ebc001f6923')
+        'ptt-server-linux', 'c74751f4142bbd41fc57a5b980199dfd30ecf17ef80a3a5c03513f3b856fff2b')
     assert M.RELEASE['assets']['arm64'] == (
-        'ptt-server-linux-arm64', '39d5ba1841b002925e5cafaf10303170583a3b81373a3b3ab23f6035c1aaf557')
+        'ptt-server-linux-arm64', '344052ed24db47e60dbc8fc89d024db8cb080a00a567006ab7c9dd17511c2e56')
     assert M.RELEASE['web'] == (
-        'web.tar.gz', '5383582cd29a3bba51201646ac1a59ab4dd692cf00f7a2a5a0e6c7fbc13f2298')
+        'web.tar.gz', 'ff3e4f6bba0a3e6aa484871dd2e1b480fa0747dc45a739403e369deec592eb1b')
     assert M.pin_problem(arch='amd64') == '' and M.pin_problem(arch='arm64') == ''
 
 
@@ -1070,7 +1074,7 @@ def _render_page(**ctx):
         'base.html': '{% block page_css %}{% endblock %}{% block content %}{% endblock %}',
         'meshrelay.html': page}))
     base = dict(mr_notice=M.NOTICE, mr_source=M.NOTICE_SOURCE, mr_ptt_port=5000, mr_pin_problem='',
-                mr_pinned='v4.9.1', mr_version='v4.9.1', mr_url='', mr_first_password='', deploying=False,
+                mr_pinned='v4.15.0', mr_version='v4.15.0', mr_url='', mr_first_password='', deploying=False,
                 meshrelay={})
     base.update(ctx)
     return env.get_template('meshrelay.html').render(**base)
@@ -1172,6 +1176,28 @@ def test_phone_login_filter_matches_failures_and_takes_the_real_address(line, ho
 def test_phone_login_filter_ignores_success_and_trailing_text(line):
     _, rxs = _jail_regexes()
     assert not [r for r in rxs if r.search(line)]
+
+
+@pytest.mark.parametrize('line,host', [
+    # v4.15.0 (secure.go): only the secure forms are written, and they end in " (secure)" (ops #1737)
+    ('Dec 03 12:00:00 box ptt-server[1]: 2026/12/03 12:00:00 Auth failed: unknown user "bob" from 203.0.113.9:40001 (secure)', '203.0.113.9'),
+    ('Dec 03 12:00:00 box ptt-server[1]: 2026/12/03 12:00:00 Auth failed: wrong password for user "alice" from 203.0.113.9:40001 (secure)', '203.0.113.9'),
+    # a hostile name that looks like the end of a line: the address is still the LAST one
+    ('2026/12/03 12:00:00 Auth failed: unknown user "x from 8.8.8.8:1 (secure)" from 203.0.113.9:40001 (secure)', '203.0.113.9'),
+])
+def test_phone_login_filter_reads_the_v4150_secure_failure_lines(line, host):
+    """v4.15.0 removed the plain sign-in lines; without the optional " (secure)" the jail would
+    see no failed login at all and the alert would never come (ops #1737, found in the diff)."""
+    _, rxs = _jail_regexes()
+    hits = [m.group('host') for r in rxs for m in [r.search(line)] if m]
+    assert hits == [host]
+
+
+def test_phone_login_filter_still_ignores_the_lockout_summary_and_success_lines():
+    _, rxs = _jail_regexes()
+    for line in ('2026/12/03 12:00:00 Auth lockout: too many wrong passwords (user "bob" from 203.0.113.9:40001)',
+                 '2026/12/03 12:00:00 Auth failed: unknown user "bob" from 203.0.113.9:40001 (secure) and more'):
+        assert not [r for r in rxs if r.search(line)], line
 
 
 def _jail_body():
@@ -1484,3 +1510,104 @@ def test_the_module_offers_the_heal_and_the_post_update_run_calls_it_guarded():
     i = APP.index("get('meshrelay') or {}).get('heal_unit')")
     block = APP[APP.rindex('try:', 0, i):APP.index('Post-update: MeshRelay unit check error', i)]
     assert '_mr_heal(mod_registry.get_ctx())' in block and 'except Exception' in APP[i:i + 600]
+
+
+# ── ops #1737: v4.15.0 converts users.json and an older server cannot read it back ───────────
+
+class _CpBox(Box):
+    """A box whose `cp` fails with a chosen message for chosen source paths."""
+
+    def __init__(self, *a, fail=None, **k):
+        super().__init__(*a, **k)
+        self.fail = fail or {}
+
+    def sudo(self, argv):
+        self.events.append(list(argv))
+        a = list(argv)
+        if a[:1] == ['cp'] and a[1] in self.fail:
+            return ['sh', '-c', 'echo "%s" >&2; exit 1' % self.fail[a[1]]]
+        return ['true']
+
+
+@pytest.fixture
+def cbox(monkeypatch):
+    web = _pin(monkeypatch)
+    monkeypatch.setattr(M, '_active', lambda ctx: True)
+    monkeypatch.setattr(M, 'web_up', lambda timeout=5: True)
+    monkeypatch.setattr(M, 'time', types.SimpleNamespace(sleep=lambda s: None))
+    monkeypatch.setattr(M, '_selinux_enforcing', lambda: False)
+    b = _CpBox(web, config=M.seed_config_text())
+    b.settings['meshrelay'] = {'tag': 'v4.9.1', 'arch': 'amd64'}
+    return b
+
+
+def _idx(cmds, pred):
+    return next(i for i, e in enumerate(cmds) if pred(e))
+
+
+def test_update_saves_the_account_files_after_the_stop_and_before_the_swap(cbox):
+    res = M.update(cbox.ctx(), plog=cbox.logs.append)
+    assert res['success'] is True, cbox.logs
+    cmds = cbox.cmds()
+    stop = _idx(cmds, lambda e: e[:3] == ['systemctl', 'stop', M.UNIT])
+    swap = _idx(cmds, lambda e: e[:1] == ['cp'] and e[2] == M.BIN_PATH)
+    for name in M.DATA_BACKUP_FILES:
+        i = _idx(cmds, lambda e, n=name: e[:1] == ['cp'] and e[1:] == [f'{M.DATA_DIR}/{n}', f'{M.DATA_BACKUP}/{n}'])
+        assert stop < i < swap, name
+        assert ['chmod', '600', f'{M.DATA_BACKUP}/{name}'] in cmds
+    assert ['chmod', '700', M.DATA_BACKUP] in cmds
+    assert not [e for e in cbox.events if e[0] == 'WRITE']          # config.json still never written
+
+
+def test_rollback_puts_the_account_files_back_before_it_starts_the_old_server(cbox, monkeypatch):
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: True)
+    cbox.settings['meshrelay'] = {'tag': 'v4.15.0', 'arch': 'amd64', 'previous': 'v4.9.1'}
+    M.rollback(cbox.ctx(), plog=cbox.logs.append)
+    cmds = cbox.cmds()
+    start = _idx(cmds, lambda e: e[:3] == ['systemctl', 'start', M.UNIT])
+    binary = _idx(cmds, lambda e: e[:1] == ['cp'] and e[2] == M.BIN_PATH)
+    for name in M.DATA_BACKUP_FILES:
+        i = _idx(cmds, lambda e, n=name: e[:1] == ['cp'] and e[1:] == [f'{M.DATA_BACKUP}/{n}', f'{M.DATA_DIR}/{n}'])
+        assert binary < i < start, name
+        assert ['chown', '-h', f'{M.RUN_USER}:{M.RUN_USER}', f'{M.DATA_DIR}/{name}'] in cmds
+        assert ['chmod', '600', f'{M.DATA_DIR}/{name}'] in cmds
+    assert cbox.settings['meshrelay']['tag'] == 'v4.9.1'
+    assert any('Accounts made after the update' in m for m in cbox.logs)
+
+
+def test_a_failed_health_check_after_the_update_also_puts_the_account_files_back(cbox, monkeypatch):
+    monkeypatch.setattr(M, 'health', lambda ctx: (False, 'dashboard down'))
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: True)
+    res = M.update(cbox.ctx(), plog=cbox.logs.append)
+    assert res['success'] is False and 'rolled back' in res['error']
+    assert ['cp', f'{M.DATA_BACKUP}/users.json', f'{M.DATA_DIR}/users.json'] in cbox.cmds()
+
+
+def test_a_missing_account_file_is_skipped_but_any_other_copy_failure_stops_the_update(cbox):
+    cbox.fail = {f'{M.DATA_DIR}/agencies.json': 'cp: cannot stat: No such file or directory'}
+    assert M.update(cbox.ctx(), plog=cbox.logs.append)['success'] is True
+    assert any('users.json' in m and 'agencies.json' not in m for m in cbox.logs if 'saved for a rollback' in m)
+
+
+def test_an_account_file_that_cannot_be_saved_stops_the_update_before_any_swap(cbox):
+    cbox.fail = {f'{M.DATA_DIR}/users.json': 'cp: cannot open: Permission denied'}
+    res = M.update(cbox.ctx(), plog=cbox.logs.append)
+    assert res['success'] is False
+    cmds = cbox.cmds()
+    assert not [e for e in cmds if e[:1] == ['cp'] and e[2] == M.BIN_PATH]   # old binary stays
+    assert cmds[-1][:3] == ['systemctl', 'start', M.UNIT]                  # and runs again
+
+
+def test_update_writes_the_phone_login_filter_again_and_never_fails_on_it(cbox):
+    box_calls = []
+    ctx = cbox.ctx()
+    ctx['_f2b_arm_meshrelay_jail'] = lambda plog=None: (box_calls.append(1) or (True, 'armed'))
+    assert M.update(ctx, plog=cbox.logs.append)['success'] is True
+    assert box_calls == [1]
+    cbox.settings['meshrelay'] = {'tag': 'v4.9.1', 'arch': 'amd64'}
+    def boom(plog=None):
+        raise RuntimeError('fail2ban gone')
+    ctx['_f2b_arm_meshrelay_jail'] = boom
+    assert M.update(ctx, plog=cbox.logs.append)['success'] is True
