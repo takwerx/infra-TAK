@@ -58602,6 +58602,11 @@ _CLOUDTAK_API_BASE = 'http://127.0.0.1:5000'
 _CLOUDTAK_API_SSL_MODES = ('fqdn', 'letsencrypt', 'custom')
 _CLOUDTAK_API_STATE_KEY = 'cloudtak_api_state'
 _CLOUDTAK_API_LAST_KEY = 'cloudtak_api_last'
+# ops #1705: what we remember of a token of ours after we took it back. A TAK Portal rolled back to a
+# version older than 2.1.0 cannot be cleared (it has no API connection), so its settings keep the token text
+# while we delete the row in CloudTAK and drop our state. When the portal comes forward again that text must
+# still read as ours (dead, ours to replace), never as an admin's own. Only hashes and the address; never a token.
+_CLOUDTAK_API_GONE_KEY = 'cloudtak_api_gone'
 _CLOUDTAK_API_FP_RE = re.compile(r'[0-9a-f]{64}')
 _CLOUDTAK_API_LOCK = threading.Lock()
 _CLOUDTAK_API_FOREIGN = ('TAK Portal already has its own CloudTAK token or address (an admin set it), '
@@ -58750,6 +58755,33 @@ def _cloudtak_api_delete_rows(secret, sql_where=''):
     return gone
 
 
+def _cloudtak_api_gone(state):
+    """What to remember when our state is dropped because the token was taken back (ops #1705):
+    the hashes of our tokens (already deleted in CloudTAK) and the address we set. None when there is nothing."""
+    if not isinstance(state, dict):
+        return None
+    fps = []
+    for fp in [state.get('token_fp')] + list(state.get('prev_fps') or []):
+        if isinstance(fp, str) and _CLOUDTAK_API_FP_RE.fullmatch(fp) and fp not in fps:
+            fps.append(fp)
+    if not fps:
+        return None
+    url = state.get('url') if isinstance(state.get('url'), str) else ''
+    return {'fps': fps[:5], 'url': url}
+
+
+def _cloudtak_api_gone_saved():
+    """The remembered {'fps': [...], 'url': ''} from a token taken back earlier, checked for shape."""
+    try:
+        g = load_settings().get(_CLOUDTAK_API_GONE_KEY)
+    except Exception:
+        return {'fps': [], 'url': ''}
+    if not isinstance(g, dict):
+        return {'fps': [], 'url': ''}
+    fps = [f for f in (g.get('fps') or []) if isinstance(f, str) and _CLOUDTAK_API_FP_RE.fullmatch(f)][:5]
+    return {'fps': fps, 'url': g.get('url') if isinstance(g.get('url'), str) else ''}
+
+
 def _cloudtak_api_ours_fps(state):
     """Hashes of every token that is ours: the one in our state and every row CloudTAK holds under
     our token name. TAK Portal's saved token is ours only when its hash is in this list, so a state
@@ -58759,6 +58791,9 @@ def _cloudtak_api_ours_fps(state):
     for fp in mine:       # prev_fps: tokens of ours already deleted in CloudTAK, so a restored old portal file is still ours
         if isinstance(fp, str) and _CLOUDTAK_API_FP_RE.fullmatch(fp) and fp not in fps:
             fps.append(fp)
+    for fp in _cloudtak_api_gone_saved()['fps']:     # ops #1705: taken back while the portal could not be cleared
+        if fp not in fps:
+            fps.append(fp)
     for r in (_cloudtak_api_rows('') or []):
         if isinstance(r.get('fp'), str) and _CLOUDTAK_API_FP_RE.fullmatch(r['fp']) and r['fp'] not in fps:
             fps.append(r['fp'])
@@ -58767,6 +58802,7 @@ def _cloudtak_api_ours_fps(state):
 
 def _cloudtak_api_portal_req(action, state, url, **extra):
     old_url = state.get('url') if isinstance(state, dict) and isinstance(state.get('url'), str) else ''
+    old_url = old_url or _cloudtak_api_gone_saved()['url']
     cur = state.get('token_fp') if isinstance(state, dict) and isinstance(state.get('token_fp'), str) else ''
     req = {'action': action, 'url': url, 'old_url': old_url, 'fp': cur, 'ours_fps': _cloudtak_api_ours_fps(state)}
     req.update(extra)
@@ -58850,7 +58886,7 @@ def _cloudtak_api_is_good(state, ctx):
     return [r['username'] for r in rows] == [ctx['owner']]
 
 
-def _cloudtak_api_set(state=None, drop_state=False, last=None):
+def _cloudtak_api_set(state=None, drop_state=False, last=None, gone=None):
     """Save our small state in settings.json: owner, address, versions and a SHA-256 of the
     token. Never the token. `last` is the status line the Console page shows."""
     try:
@@ -58861,6 +58897,11 @@ def _cloudtak_api_set(state=None, drop_state=False, last=None):
             s[_CLOUDTAK_API_STATE_KEY] = state
         if last is not None:
             s[_CLOUDTAK_API_LAST_KEY] = last
+        if gone is not None:          # a dict to remember, or {} to forget (ops #1705)
+            if gone:
+                s[_CLOUDTAK_API_GONE_KEY] = gone
+            else:
+                s.pop(_CLOUDTAK_API_GONE_KEY, None)
         save_settings(s)
     except Exception:
         pass
@@ -58899,7 +58940,10 @@ def _cloudtak_api_mint(ctx, state=None):
     if isinstance(state, dict):
         prev = [f for f in ([state.get('token_fp')] + list(state.get('prev_fps') or []))
                 if isinstance(f, str) and _CLOUDTAK_API_FP_RE.fullmatch(f) and f != fp][:5]
-    _cloudtak_api_set(state={'owner': owner, 'url': ctx['url'], 'version': ctx['version'], 'token_fp': fp,
+    for f in _cloudtak_api_gone_saved()['fps']:       # ops #1705: a token of ours that a portal rollback left behind is replaced now
+        if f != fp and f not in prev and len(prev) < 5:
+            prev.append(f)
+    _cloudtak_api_set(gone={}, state={'owner': owner, 'url': ctx['url'], 'version': ctx['version'], 'token_fp': fp,
                              'secret_fp': _cloudtak_api_fp(secret, 'infratak-cloudtak-api:'),
                              'prev_fps': prev, 'minted_at': int(time.time())})
     # The new one is saved and checked; now the earlier one of ours goes (never piled up).
@@ -58942,7 +58986,7 @@ def _cloudtak_api_ensure(why='', force=False):
             if final and state:
                 ok, err = _cloudtak_api_take_back(state, why)
                 if ok:
-                    _cloudtak_api_set(drop_state=True)
+                    _cloudtak_api_set(drop_state=True, gone=_cloudtak_api_gone(state))
                     audit('cloudtak:takportal-token', 'removed')
                     res = {'status': 'removed', 'reason': reason, 'final': True}
                 else:
@@ -58989,7 +59033,7 @@ def _cloudtak_api_remove(why=''):
             state = load_settings().get(_CLOUDTAK_API_STATE_KEY)
             ok, err = _cloudtak_api_take_back(state, why)
             if ok:
-                _cloudtak_api_set(drop_state=True, last={
+                _cloudtak_api_set(drop_state=True, gone=_cloudtak_api_gone(state), last={
                     'status': 'removed', 'why': str(why)[:40], 'at': int(time.time()),
                     'reason': 'TAK Portal or CloudTAK was removed, so the token made for TAK Portal was taken away.'})
                 audit('cloudtak:takportal-token', 'removed')
