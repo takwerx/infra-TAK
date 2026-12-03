@@ -735,21 +735,35 @@ def deploy(ctx, job, params):
             shutil.rmtree(stage, ignore_errors=True)
 
 
+def _file_kind(ctx, path):
+    """What `path` is, without following a link: 'regular file', 'symbolic link', ... or '' when
+    it does not exist. Any other failure raises (the caller stops before it changes anything)."""
+    r = _priv(ctx, ['stat', '-c', '%F', path], check=False)
+    if r.returncode != 0:
+        err = ((r.stderr or '') + (r.stdout or '')).strip()
+        if 'No such file' in err:
+            return ''
+        raise RuntimeError(f'could not look at {os.path.basename(path)}: {err[-200:]}')
+    return (r.stdout or '').strip()
+
+
 def _snapshot_data(ctx, plog):
     """Copy the account files next to the binary backup (root-only). The service is stopped.
-    A file that does not exist yet (a fresh install with no accounts) is skipped; any other
-    failure stops the update before anything is replaced."""
+    `ptt` owns the data folder and can leave a link there, so a file that is not a plain file is
+    refused (root never copies through a link, Security review, ops #1737). A file that does not
+    exist yet (a fresh install with no accounts) is skipped; any other failure stops the update
+    before anything is replaced."""
     _priv(ctx, ['mkdir', '-p', DATA_BACKUP])
     _priv(ctx, ['chmod', '700', DATA_BACKUP])
     kept = []
     for name in DATA_BACKUP_FILES:
-        dst = f'{DATA_BACKUP}/{name}'
-        r = _priv(ctx, ['cp', f'{DATA_DIR}/{name}', dst], check=False)
-        if r.returncode != 0:
-            err = ((r.stderr or '') + (r.stdout or '')).strip()
-            if 'No such file' in err:
-                continue
-            raise RuntimeError(f'could not back up {name}: {err[-200:]}')
+        src, dst = f'{DATA_DIR}/{name}', f'{DATA_BACKUP}/{name}'
+        kind = _file_kind(ctx, src)
+        if not kind:
+            continue
+        if kind not in ('regular file', 'regular empty file'):
+            raise RuntimeError(f'{name} is a {kind}, not a plain file: not backing it up')
+        _priv(ctx, ['cp', '-P', src, dst])
         _priv(ctx, ['chmod', '600', dst])
         kept.append(name)
     plog("💾 Account files saved for a rollback: %s" % (', '.join(kept) if kept else 'none yet'))
@@ -757,15 +771,19 @@ def _snapshot_data(ctx, plog):
 
 def _restore_data(ctx, plog):
     """Put the saved account files back (service stopped). Accounts made after the update are
-    lost, which is the price of an older server that cannot read the newer files."""
+    lost, which is the price of an older server that cannot read the newer files. Each file goes
+    to a new name and is renamed over the old one: a link `ptt` left at the old name is replaced,
+    never written through."""
     restored = []
     for name in DATA_BACKUP_FILES:
-        src = f'{DATA_BACKUP}/{name}'
-        r = _priv(ctx, ['cp', src, f'{DATA_DIR}/{name}'], check=False)
-        if r.returncode != 0:
+        src, dst, tmp = f'{DATA_BACKUP}/{name}', f'{DATA_DIR}/{name}', f'{DATA_DIR}/.{name}.restore'
+        if _file_kind(ctx, src) not in ('regular file', 'regular empty file'):
             continue                      # no copy of this file was saved
-        _priv(ctx, ['chown', '-h', f'{RUN_USER}:{RUN_USER}', f'{DATA_DIR}/{name}'])
-        _priv(ctx, ['chmod', '600', f'{DATA_DIR}/{name}'])
+        _priv(ctx, ['rm', '-f', tmp])
+        _priv(ctx, ['cp', '-P', src, tmp])
+        _priv(ctx, ['chown', '-h', f'{RUN_USER}:{RUN_USER}', tmp])
+        _priv(ctx, ['chmod', '600', tmp])
+        _priv(ctx, ['mv', '-f', tmp, dst])
         restored.append(name)
     if restored:
         plog("↩ Account files put back as they were before the update (%s). "

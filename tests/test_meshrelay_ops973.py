@@ -98,6 +98,8 @@ class Box:
         self.events.append(list(argv))
         if self.still_active and list(argv)[:2] == ['systemctl', 'is-active']:
             return ['echo', 'active']
+        if list(argv)[:3] == ['stat', '-c', '%F']:
+            return ['echo', 'regular file']
         return ['true']
 
     def read(self, path):
@@ -339,7 +341,7 @@ def test_update_and_rollback_never_chown_the_web_files_to_ptt(box, monkeypatch):
     # the only chown is the rollback giving the saved account files back to `ptt` (ops #1737);
     # nothing under the root-owned web or binary folders is ever chowned to it
     chowns = [e for e in box.cmds() if e[0] == 'chown']
-    assert {e[-1] for e in chowns} <= {f'{M.DATA_DIR}/{n}' for n in M.DATA_BACKUP_FILES}
+    assert {e[-1] for e in chowns} <= {f'{M.DATA_DIR}/.{n}.restore' for n in M.DATA_BACKUP_FILES}
     assert not [e for e in chowns if M.WEB_DIR in e or M.INSTALL_DIR in e]
     # the backup is read from the root-owned folder, after the stop
     cmds = box.cmds()
@@ -1515,17 +1517,23 @@ def test_the_module_offers_the_heal_and_the_post_update_run_calls_it_guarded():
 # ── ops #1737: v4.15.0 converts users.json and an older server cannot read it back ───────────
 
 class _CpBox(Box):
-    """A box whose `cp` fails with a chosen message for chosen source paths."""
+    """A box whose `stat` says what each path is: 'missing', 'symbolic link', 'denied' or the default
+    'regular file'."""
 
-    def __init__(self, *a, fail=None, **k):
+    def __init__(self, *a, kinds=None, **k):
         super().__init__(*a, **k)
-        self.fail = fail or {}
+        self.kinds = kinds or {}
 
     def sudo(self, argv):
         self.events.append(list(argv))
         a = list(argv)
-        if a[:1] == ['cp'] and a[1] in self.fail:
-            return ['sh', '-c', 'echo "%s" >&2; exit 1' % self.fail[a[1]]]
+        if a[:3] == ['stat', '-c', '%F']:
+            kind = self.kinds.get(a[3], 'regular file')
+            if kind == 'missing':
+                return ['sh', '-c', 'echo "stat: cannot statx: No such file or directory" >&2; exit 1']
+            if kind == 'denied':
+                return ['sh', '-c', 'echo "stat: cannot statx: Permission denied" >&2; exit 1']
+            return ['echo', kind]
         return ['true']
 
 
@@ -1552,7 +1560,7 @@ def test_update_saves_the_account_files_after_the_stop_and_before_the_swap(cbox)
     stop = _idx(cmds, lambda e: e[:3] == ['systemctl', 'stop', M.UNIT])
     swap = _idx(cmds, lambda e: e[:1] == ['cp'] and e[2] == M.BIN_PATH)
     for name in M.DATA_BACKUP_FILES:
-        i = _idx(cmds, lambda e, n=name: e[:1] == ['cp'] and e[1:] == [f'{M.DATA_DIR}/{n}', f'{M.DATA_BACKUP}/{n}'])
+        i = _idx(cmds, lambda e, n=name: e[:2] == ['cp', '-P'] and e[2:] == [f'{M.DATA_DIR}/{n}', f'{M.DATA_BACKUP}/{n}'])
         assert stop < i < swap, name
         assert ['chmod', '600', f'{M.DATA_BACKUP}/{name}'] in cmds
     assert ['chmod', '700', M.DATA_BACKUP] in cmds
@@ -1568,10 +1576,12 @@ def test_rollback_puts_the_account_files_back_before_it_starts_the_old_server(cb
     start = _idx(cmds, lambda e: e[:3] == ['systemctl', 'start', M.UNIT])
     binary = _idx(cmds, lambda e: e[:1] == ['cp'] and e[2] == M.BIN_PATH)
     for name in M.DATA_BACKUP_FILES:
-        i = _idx(cmds, lambda e, n=name: e[:1] == ['cp'] and e[1:] == [f'{M.DATA_BACKUP}/{n}', f'{M.DATA_DIR}/{n}'])
-        assert binary < i < start, name
-        assert ['chown', '-h', f'{M.RUN_USER}:{M.RUN_USER}', f'{M.DATA_DIR}/{name}'] in cmds
-        assert ['chmod', '600', f'{M.DATA_DIR}/{name}'] in cmds
+        tmp = f'{M.DATA_DIR}/.{name}.restore'
+        cp = _idx(cmds, lambda e, n=name, t=tmp: e[:2] == ['cp', '-P'] and e[2:] == [f'{M.DATA_BACKUP}/{n}', t])
+        mv = _idx(cmds, lambda e, n=name, t=tmp: e == ['mv', '-f', t, f'{M.DATA_DIR}/{n}'])
+        assert binary < cp < mv < start, name
+        assert ['chown', '-h', f'{M.RUN_USER}:{M.RUN_USER}', tmp] in cmds
+        assert ['chmod', '600', tmp] in cmds
     assert cbox.settings['meshrelay']['tag'] == 'v4.9.1'
     assert any('Accounts made after the update' in m for m in cbox.logs)
 
@@ -1582,22 +1592,50 @@ def test_a_failed_health_check_after_the_update_also_puts_the_account_files_back
     monkeypatch.setattr(M, '_have_web_backup', lambda: True)
     res = M.update(cbox.ctx(), plog=cbox.logs.append)
     assert res['success'] is False and 'rolled back' in res['error']
-    assert ['cp', f'{M.DATA_BACKUP}/users.json', f'{M.DATA_DIR}/users.json'] in cbox.cmds()
+    assert ['mv', '-f', f'{M.DATA_DIR}/.users.json.restore', f'{M.DATA_DIR}/users.json'] in cbox.cmds()
 
 
-def test_a_missing_account_file_is_skipped_but_any_other_copy_failure_stops_the_update(cbox):
-    cbox.fail = {f'{M.DATA_DIR}/agencies.json': 'cp: cannot stat: No such file or directory'}
+def test_a_missing_account_file_is_skipped(cbox):
+    cbox.kinds = {f'{M.DATA_DIR}/agencies.json': 'missing'}
     assert M.update(cbox.ctx(), plog=cbox.logs.append)['success'] is True
-    assert any('users.json' in m and 'agencies.json' not in m for m in cbox.logs if 'saved for a rollback' in m)
+    saved = [m for m in cbox.logs if 'saved for a rollback' in m][0]
+    assert 'users.json' in saved and 'agencies.json' not in saved
 
 
-def test_an_account_file_that_cannot_be_saved_stops_the_update_before_any_swap(cbox):
-    cbox.fail = {f'{M.DATA_DIR}/users.json': 'cp: cannot open: Permission denied'}
+@pytest.mark.parametrize('kind', ['symbolic link', 'denied', 'directory'])
+def test_an_account_file_that_is_a_link_or_cannot_be_looked_at_stops_the_update_before_any_swap(cbox, kind):
+    """`ptt` owns the data folder and can leave a link there: root never copies through one."""
+    cbox.kinds = {f'{M.DATA_DIR}/users.json': kind}
     res = M.update(cbox.ctx(), plog=cbox.logs.append)
     assert res['success'] is False
     cmds = cbox.cmds()
-    assert not [e for e in cmds if e[:1] == ['cp'] and e[2] == M.BIN_PATH]   # old binary stays
-    assert cmds[-1][:3] == ['systemctl', 'start', M.UNIT]                  # and runs again
+    assert not [e for e in cmds if e[:1] == ['cp'] and e[-1] == M.BIN_PATH]     # old binary stays
+    assert not [e for e in cmds if e[:1] == ['cp'] and M.DATA_DIR + '/users.json' in e]  # nothing copied through it
+    assert cmds[-1][:3] == ['systemctl', 'start', M.UNIT]                        # and runs again
+
+
+def test_root_never_follows_a_link_when_it_copies_the_account_files(cbox, monkeypatch):
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: True)
+    cbox.settings['meshrelay'] = {'tag': 'v4.9.1', 'arch': 'amd64'}
+    M.update(cbox.ctx(), plog=cbox.logs.append)
+    M.rollback(cbox.ctx(), plog=cbox.logs.append)
+    for e in cbox.cmds():
+        if e[:1] == ['cp'] and any(a.startswith(M.DATA_DIR) or a.startswith(M.DATA_BACKUP) for a in e):
+            assert e[1] == '-P', e                     # never dereference a source
+        if e[:1] == ['cp'] and e[-1].startswith(M.DATA_DIR):
+            assert '.restore' in e[-1], e              # never write straight onto a name `ptt` controls
+        if e[:1] == ['mv']:
+            assert e[1] == '-f' and e[2].endswith('.restore')
+
+
+def test_a_saved_file_that_is_not_there_is_not_restored_and_nothing_is_deleted(cbox, monkeypatch):
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: True)
+    cbox.settings['meshrelay'] = {'tag': 'v4.15.0', 'arch': 'amd64', 'previous': 'v4.9.1'}
+    cbox.kinds = {f'{M.DATA_BACKUP}/{n}': 'missing' for n in M.DATA_BACKUP_FILES}   # a backup from before this change
+    M.rollback(cbox.ctx(), plog=cbox.logs.append)
+    assert not [e for e in cbox.cmds() if e[0] in ('mv',) or (e[0] == 'rm' and any(M.DATA_DIR in a for a in e))]
 
 
 def test_update_writes_the_phone_login_filter_again_and_never_fails_on_it(cbox):
