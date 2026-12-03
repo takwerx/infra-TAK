@@ -115267,6 +115267,21 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
                else '')
             + f'. {int(time.time() - t_down)} s of downtime, '
               f'{int(time.time() - t_all)} s end to end.')
+        # ops #1647: the carry above appends infra-TAK's `hostssl` rule at the END of TAK's own
+        # pg_hba.conf, below TAK's stock plaintext `host all martiuser` any-address md5 rule. That
+        # rule matches first, so a `martiuser` login with sslmode=disable still worked after the migration (TAK
+        # itself used TLS only because CoreConfig demands it). The same-version update closes it
+        # once the database has shown an encrypted TAK connection; do the same step here, now that
+        # TAK is connected. Only on a box that used database TLS before, and only when every TAK
+        # connection is encrypted (checked inside the step). A failure never fails the migration.
+        _tls_expected, _core_ip = _tak58_db_tls_expected_and_core_ip(tak_cfg)
+        if _tls_expected and _tls_ok and _core_ip:
+            say('')
+            say('Closing the plaintext database rule on Server One…')
+            try:
+                _split_db_confirm_tak_connected(s1_cfg, say, _tls_expected, _tls_ok, _core_ip)
+            except Exception as e:
+                say(f'  ⚠ Could not close the plaintext database rule: {str(e)[:160]}')
         say('')
         say('Migration complete. On Server One the PostgreSQL 15 cluster is still on disk and '
             'is your rollback until you remove it.')
@@ -115275,6 +115290,27 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
         _status.update({'running': False, 'complete': True, 'error': False})
     except Exception as e:
         fail(f'Unexpected error: {str(e)[:400]}')
+
+
+def _tak58_db_tls_expected_and_core_ip(tak_cfg):
+    """ops #1647: did this two-server box use database TLS before the 5.8 migration, and what
+    address does Server One see this core arrive from? Same test as
+    `_split_db_restore_after_db_package` (a saved database certificate, or `sslEnabled="true"`
+    in CoreConfig). Returns (tls_expected, core_ip); (False, None) on any error, so the caller
+    leaves pg_hba alone. Never raises."""
+    try:
+        settings = load_settings()
+        cfg = _get_tak_deployment_config(settings)
+        saved_pem = (cfg.get('database', {}).get('ssl_root_cert_pem')
+                     or (tak_cfg or {}).get('database', {}).get('ssl_root_cert_pem') or '').strip()
+        try:
+            cc_now = _read_priv('/opt/tak/CoreConfig.xml') or ''
+        except Exception:
+            cc_now = ''
+        tls_expected = saved_pem.startswith('-----BEGIN CERTIFICATE-----') or 'sslEnabled="true"' in cc_now
+        return tls_expected, (_resolve_core_ip(settings, cfg) if tls_expected else None)
+    except Exception:
+        return False, None
 
 
 def _split_db_restore_after_db_package(s1_cfg, tak_cfg, ulog):
