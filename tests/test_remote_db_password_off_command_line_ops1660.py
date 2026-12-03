@@ -420,6 +420,36 @@ def test_remote_postgis_password_sync_keeps_the_password_out_of_docker_argv(box,
     assert _records(box, 'psql.pgpassword.*') == [MARKER]
 
 
+def test_remote_postgis_password_sync_refuses_a_value_with_a_quote(box, monkeypatch):
+    """The statement goes to psql on stdin, so a quote in the value must stop the script before
+    anything is sent (the local branch refuses the same value)."""
+    sent, logs = [], []
+    ns = _load('_cloudtak_sync_postgis_password',
+               _ssh_probe=lambda cfg, cmd, timeout=15, **kw: sent.append(cmd) or (True, 'UNSAFE'))
+    assert ns['_cloudtak_sync_postgis_password'](remote_cfg=REMOTE, plog=logs.append) is False
+    assert any('quote character' in l for l in logs) and MARKER not in ''.join(logs)
+    script = sent[0]
+
+    home = box / 'home'
+    (home / 'CloudTAK').mkdir(parents=True)
+    (home / 'CloudTAK' / '.env').write_text(f"POSTGRES_PASSWORD={MARKER}'x\n")
+    monkeypatch.setenv('HOME', str(home))
+    _stub(box / 'bin', 'docker', '''
+        n=$(ls "$REC" | grep -c '^docker\\.argv') || true
+        printf '%s\\n' "$@" > "$REC/docker.argv.$n"
+        [ "$1" = "ps" ] && { echo c0ffee; exit 0; }
+        if [ "$2" = "-i" ] && [ "$4" = "psql" ]; then cat > "$REC/docker.alter.stdin"; exit 0; fi
+        exit 0
+    ''')
+    _stub(box / 'bin', 'hostname', 'echo 172.18.0.2\n')
+    for shell in ('bash', 'sh'):
+        r = subprocess.run([shell, '-c', script], capture_output=True, text=True, timeout=60)
+        assert r.stdout.strip().splitlines()[-1] == 'UNSAFE', r.stdout + r.stderr
+    assert not (box / 'rec' / 'docker.alter.stdin').exists()
+    assert all(a.splitlines()[0] == 'ps' for a in _records(box, 'docker.argv.*'))
+    assert MARKER not in _everything_on_a_command_line(box)
+
+
 # ══ 7. the shape does not come back ═════════════════════════════════════════════════
 
 def _code_lines():
