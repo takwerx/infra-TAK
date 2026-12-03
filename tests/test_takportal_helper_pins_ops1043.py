@@ -87,8 +87,10 @@ def test_unreviewed_older_helpers_stay_unpinned(b):
     assert 'ba749885c92e9ea097012438a98cc0b45f3fabf4d46252d1bac54ef1720123cd' not in b.TAKPORTAL_HELPER_SHA256
 
 
-def test_nothing_else_got_pinned(b):
-    assert set(b.TAKPORTAL_HELPER_SHA256) == set(OLDER_PINNED) | {SHA_2039}
+def test_all_reviewed_hashes_stay_pinned(b):
+    # The exact-set check ("nothing else got pinned") moved to tests/test_takportal_helper_pins_ops1631.py,
+    # which knows the newest pin (helper version 11).
+    assert set(OLDER_PINNED) | {SHA_2039} <= set(b.TAKPORTAL_HELPER_SHA256)
 
 
 def test_portal_2_0_39_with_the_real_helper_gets_the_grant(b, tmp_path, monkeypatch):

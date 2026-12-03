@@ -5715,6 +5715,25 @@ TAKPORTAL_DOCKER_FEATURE_FILE = os.path.join('services', 'takServerMode.service.
 #             separately, not blockers): `reclaim` does `mkdir -p` and `chown -R` below a checkout
 #             the portal user owns (accepted in ops #295), and `rebuild` lets the portal user build
 #             from compose files it owns.
+#   77220d3a… TAK Portal main 2b21127 (prints version 11; no TAK Portal release carries it yet).
+#             Helper version 10 (52bf1a50…, TAK Portal 2.1.0 and 2.1.1) stays UNPINNED: its
+#             `rm-plugin` runs `git` as root in the CloudTAK checkout the portal user owns, so a
+#             core.fsmonitor the user planted in .git/config ran as root (shown on a box; TAK Portal
+#             advisory GHSA-7wjj-vv5r-f949). The first draft that printed version 11 (d81cc43c…) is
+#             not pinned either. Diff v5 to v11 read in full by the ops worker Wed Dec 2, 2026
+#             (ops #1631): (1) git now only runs through run_as_owner_of (setpriv to the owner of
+#             .git, env -i), never as root in a user-owned repo; (2) reclaim, rm-plugin and
+#             install-plugin never act on a checkout path by name: they resolve the checkout, cd into
+#             each folder with enter_dir_below (refuses links, checks where it landed) and then act
+#             on "./name"; install-plugin copies with tar from inside the staging folder to inside
+#             the target; (3) rm-plugin keeps folders CloudTAK itself tracks; (4) new verb
+#             `cloudtak-api` (fixed path, root-owned chain, mode 0600 or tighter, opens once then
+#             checks the open file; infra-TAK does not use it, the token goes in through the portal's
+#             own settings). No new caller input or privilege. Box test on Ubuntu 24.04: the helper
+#             test fails on v10 (git ran as root, links followed) and v5 (links followed, CloudTAK
+#             folders deleted) and passes on v11. Residual, not an infra-TAK state: a root-owned .git
+#             holding a config file the portal user can write still runs git as root; reported to
+#             TAK Portal. Security review: pending (ops #1631).
 TAKPORTAL_HELPER_SHA256 = frozenset({
     'c240a12aa8978e106c94c0303a0e116f3e08dff0ba7c6a9273c0422ad92e3bb4',
     '4d093f4b834bda8ad712c5df4155929dd9b40f4d14ecded0cdd01b84d14c4559',
@@ -5723,6 +5742,7 @@ TAKPORTAL_HELPER_SHA256 = frozenset({
     'd6e9238bbc09f6dda594f5e365b3daaf32a225a42f1bf0ad46201a4dc794ac04',
     '4dfeacd03abfb6c3b41add51936255e48fdf370988891d0b65f66ac5db4234e3',
     '11b953ada3cfe5dad8c37ec599fa759449841e8afef9ff7de7aeef025e00bd30',
+    '77220d3afaaabef5bbbf31a716afc8372438fa84fd06bc2fb993e4ae4aa58c77',
 })
 # 'status' is read-only and exists because the console CANNOT read the grant
 # itself: /etc/sudoers.d/ is deny-listed for reads as well as writes, and on a

@@ -826,6 +826,10 @@ def _detached_power_action(verb, delay=2):
 
 
 CORECONFIG_PATH = '/opt/tak/CoreConfig.xml'
+# ops #1530: TAK's installer (db-utils/setupDefaultPassword.sh, run by the package at every
+# install and upgrade) writes the database password into this file too, and the package
+# ships it at mode 674. It is kept as private as the live file.
+CORECONFIG_EXAMPLE_PATH = '/opt/tak/CoreConfig.example.xml'
 CORECONFIG_BACKUP = CORECONFIG_PATH + '.infratak-prev'
 
 
@@ -966,6 +970,103 @@ def _tighten_coreconfig_copies(log=None, folder='/opt/tak', listdir=None, lstat=
     if changed:
         log(f"set {changed} copy(ies) of CoreConfig.xml to 640 (they were readable by every local user)")
     return changed
+
+
+def _coreconfig_keep_private(log=None, paths=None):
+    """ops #1530: CoreConfig.xml, TAK's CoreConfig.example.xml and every copy are 640, now.
+
+    The console start already does this (_harden_sensitive_permissions, _tighten_coreconfig_copies),
+    but a TAK Server package ships both files at 674 on some versions (the example on every
+    version seen, 5.8 included), and the installer writes the database password into both. So a
+    fresh deploy, and every TAK Server update, left that password readable by every local
+    account until the next console restart. This runs at the end of a deploy and of an update.
+
+    Only the mode changes, and only to take access away: a file at 640 or tighter is not
+    touched. A link or anything that is not a plain file is skipped (chmod follows a link, and
+    tak owns the folder; same accepted race as _tighten_coreconfig_copies). Never raises.
+    Returns the paths it changed."""
+    log = log or (lambda m: print(m, flush=True))
+    changed = []
+    for p in (paths or (CORECONFIG_PATH, CORECONFIG_EXAMPLE_PATH)):
+        try:
+            st = os.lstat(p)
+            if not _stat.S_ISREG(st.st_mode) or _stat.S_IMODE(st.st_mode) & ~CORECONFIG_COPY_MODE == 0:
+                continue
+            r = subprocess.run(_sudo_wrap(['chmod', '640', p]), capture_output=True, text=True, timeout=15)
+        except OSError:
+            continue                  # not on this box
+        except Exception:
+            r = None
+        if r is not None and r.returncode == 0:
+            changed.append(p)
+            log(f"set {p} to 640 (it holds the database password and was readable by every local user)")
+        else:
+            log(f"⚠ could not set {p} to 640 (it holds the database password and other users can read it)")
+    try:
+        _tighten_coreconfig_copies(log)
+    except Exception as e:
+        log(f"⚠ CoreConfig copies mode fix error: {str(e)[:160]}")
+    return changed
+
+
+def _coreconfig_remote_private_cmd():
+    """Shell text for the database server of a two-server install (ops #1530): take access for
+    "other" off the two files that hold the database password there. takserver-database ships
+    CoreConfig.example.xml at 674 and writes the generated password into it.
+
+    Only removes access (never a numeric mode: the owner differs between versions). Plain files
+    only, never through a link; a missing file is not an error. Prints `NOSUDO` when the SSH
+    user is not root and sudo asks for a password, `FAILED <file>` for a chmod that failed, and
+    `DONE` at the end. Every reader we ship uses `sudo cat` on these files."""
+    return ('S=""; [ "$(id -u)" = 0 ] || S="sudo -n"; '
+            'if ! $S true 2>/dev/null; then echo NOSUDO; exit 0; fi; '
+            'for f in /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml; do '
+            'if [ -f "$f" ] && [ ! -L "$f" ]; then $S chmod o-rwx "$f" 2>/dev/null || echo "FAILED $f"; fi; '
+            'done; echo DONE')
+
+
+def _coreconfig_remote_keep_private(log=None, settings=None):
+    """ops #1530: two-server install only: run _coreconfig_remote_private_cmd() on the database
+    server over the saved SSH login. None when there is no database server of ours (one server,
+    RDS, Azure), else True/False. Never raises; an unreachable server is a logged warning."""
+    log = log or (lambda m: print(m, flush=True))
+    try:
+        tak_cfg = _get_tak_deployment_config(settings if settings is not None else load_settings())
+        s1_cfg = tak_cfg.get('server_one', {}) or {}
+        host = (s1_cfg.get('host') or '').strip()
+        if tak_cfg.get('mode') != 'two_server' or not host:
+            return None
+        if s1_cfg.get('use_localhost') or host in ('127.0.0.1', 'localhost', '::1'):
+            return None               # the same machine: the local step covers it
+        ok, out = _ssh_probe(s1_cfg, _coreconfig_remote_private_cmd(), timeout=20)
+        out = (out or '').strip()
+        if ok and 'DONE' in out and 'FAILED' not in out:
+            return True
+        why = ('sudo asks for a password there' if 'NOSUDO' in out
+               else 'chmod failed there' if 'FAILED' in out else out[:160] or 'no answer')
+        log(f"⚠ could not make the CoreConfig files on the database server private ({why}). "
+            "They hold the database password: on that server run "
+            "`sudo chmod o-rwx /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml`")
+        return False
+    except Exception as e:
+        log(f"⚠ CoreConfig files on the database server: mode fix error: {str(e)[:160]}")
+        return False
+
+
+def _coreconfig_private_after_tak_change(log):
+    """ops #1530: the end of every TAK Server deploy and update: the CoreConfig files are
+    private on this server and, for a two-server install, on the database server. Says
+    something only when it changed a file or could not. Never raises."""
+    def _say(m):
+        try:
+            log(f"  {m}")
+        except Exception:
+            pass
+    try:
+        _coreconfig_keep_private(_say)
+        _coreconfig_remote_keep_private(_say)
+    except Exception as e:
+        _say(f"⚠ CoreConfig file modes: {str(e)[:160]}")
 
 
 # Paths the console must never ASK the broker to write. /etc/logrotate.d/ is off
@@ -2195,7 +2296,7 @@ def clear_legacy_session_cookie(response):
     return response
 
 
-VERSION = "10.4.12-alpha"
+VERSION = "10.4.13-alpha"
 GITHUB_REPO = "takwerx/infra-TAK"
 
 # --- AGPL section 13: offer the Corresponding Source to network users ---------
@@ -16992,6 +17093,9 @@ def _harden_sensitive_permissions(plog=None):
         for rel in MODULE_SECRET_FILES:          # ops #1530: secrets outside the .env
             targets.append((f'{home}/{rel}', '600'))
     targets.append(('/opt/tak/CoreConfig.xml', '640'))
+    # ops #1530: TAK's installer writes the same database password into its example file,
+    # and the package ships that file at 674. Same guard as the live file below.
+    targets.append(('/opt/tak/CoreConfig.example.xml', '640'))
 
     fixed, blocked = [], []
     for path, want in targets:
@@ -17365,7 +17469,7 @@ def _split_db_tls_state(value=None):
     return str(value).strip()
 
 
-def _migrate_split_db_tls():
+def _migrate_split_db_tls_run(settle_s=90):
     """v10.1.9 W1 retrofit: encrypt an EXISTING split-box core↔DB link via the normal console
     update path (no operator SSH/start.sh — console-path delivery rule). Runs in a background
     thread from _startup_migrations. Ordered so a failure can never sever a working DB link:
@@ -17374,35 +17478,41 @@ def _migrate_split_db_tls():
       3. VERIFY live: pg_stat_ssl shows the martiuser connection encrypted
       4. only then remove the plaintext pg_hba line and mark split_db_tls_state=enabled
     On verify failure: CoreConfig rolled back, takserver restarted on the plaintext path,
-    attempt recorded (held after 3 — clear split_db_tls_attempts in settings to re-arm)."""
+    attempt recorded (held after 3 — clear split_db_tls_attempts in settings to re-arm).
+
+    Returns a word the caller can act on (ops #1661): 'done' (finished, or nothing to do),
+    'retry' (stopped for a reason that can pass by itself — SSH, TLS enable, TAK not up — with
+    the link left as it was), 'held' (3 failed attempts) or 'rolled-back' (verify failed; the
+    caller must NOT loop on this, it restarts takserver)."""
     _p = lambda m: print(f"Split DB TLS retrofit: {m}", flush=True)
     try:
-        time.sleep(90)  # let boot settle: broker, takserver autostart, network
+        if settle_s:
+            time.sleep(settle_s)  # let boot settle: broker, takserver autostart, network
         s = load_settings()
         cfg = _get_tak_deployment_config(s)
         if cfg.get('mode') != 'two_server':
-            return
+            return 'done'
         _state = _split_db_tls_state()
         if _split_db_tls_complete(_state):
-            return
+            return 'done'
         if _state.startswith('enabled'):
             _p(f"re-running: marker is {_state or 'enabled'} (fix v1), current fix version is "
                f"v{SPLIT_DB_TLS_FIX_VERSION} — applying the newer pass once")
         attempts = int(_state.split(':', 1)[1]) if _state.startswith('attempts:') else 0
         if attempts >= 3:
             _p("held after 3 failed attempts — investigate, then clear split_db_tls_attempts in settings to re-arm")
-            return
+            return 'held'
         s1 = cfg.get('server_one', {})
         if not (s1.get('host') or '').strip() or not os.path.exists('/opt/tak/CoreConfig.xml'):
-            return
+            return 'retry'
         core_ip = _resolve_core_ip(s, cfg)
         if not core_ip:
             _p("core IP unresolved — will retry next boot")
-            return
+            return 'retry'
         ok, out = _ssh_probe(s1, 'echo SSH_OK', timeout=20)
         if not ok or 'SSH_OK' not in (out or ''):
             _p("Server One SSH unreachable — will retry next boot: " + (out or '')[:200])
-            return
+            return 'retry'
 
         db_password = (cfg.get('database', {}).get('password') or '').strip()
         tls_ok, tls_log, pem = _enable_server_one_db_tls(s1, core_ip, db_password=db_password)
@@ -17410,7 +17520,7 @@ def _migrate_split_db_tls():
             _p(line)
         if not tls_ok or not pem:
             _p("server-side TLS enable failed — plaintext path untouched; will retry next boot")
-            return
+            return 'retry'
         s = load_settings()
         cfg = _get_tak_deployment_config(s)
         cfg.setdefault('database', {})['ssl_root_cert_pem'] = pem
@@ -17420,7 +17530,7 @@ def _migrate_split_db_tls():
         cc_orig = _read_priv('/opt/tak/CoreConfig.xml') or ''
         if not cc_orig.strip():
             _p("could not read CoreConfig — will retry next boot")
-            return
+            return 'retry'
         cc_new = _coreconfig_db_tls_converge(cc_orig, s)
         r_act = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'takserver']),
                                capture_output=True, text=True, timeout=15)
@@ -17432,14 +17542,14 @@ def _migrate_split_db_tls():
                 _p("CoreConfig stamped; takserver not active — TLS verify + plaintext removal deferred")
             else:
                 _p("takserver not active — TLS verify deferred to a boot where it runs")
-            return
+            return 'retry'
         if cc_new != cc_orig:
             _write_priv('/opt/tak/CoreConfig.xml', cc_new)
             _p("CoreConfig stamped (sslEnabled, sslMode=verify-full) — restarting takserver")
             subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, timeout=180)
         elif 'sslEnabled="true"' not in cc_orig:
             _p("no CoreConfig change and no ssl attrs present — will retry next boot")
-            return
+            return 'retry'
 
         # Verify the live link is actually TLS (TAK's pool comes up over ~1-3 min).
         q = ('sudo -u postgres psql -tAc "SELECT (bool_or(s.ssl))::text || \'/\' || count(*)::text '
@@ -17479,15 +17589,49 @@ def _migrate_split_db_tls():
                    "residual path is the operator's to close.")
             else:
                 _p("✓ COMPLETE — core↔DB link is TLS (verify-full pinned) and no cleartext path remains")
-            return
+            return 'done'
         _p("✗ TLS link did NOT verify (%s) — rolling CoreConfig back to the plaintext path"
            % ("connections still plaintext" if saw_plain else "no martiuser connection observed"))
         _write_priv('/opt/tak/CoreConfig.xml', cc_orig)
         subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, timeout=180)
         _split_db_tls_state(f'attempts:{attempts + 1}')
         _p(f"rolled back and takserver restarted; attempt {attempts + 1}/3 recorded — will retry next boot")
+        return 'rolled-back'
     except Exception as e:
         _p(f"error (non-fatal, will retry next boot): {e}")
+        return 'retry'
+
+
+# ops #1661: a FRESH two-server deploy starts the pass above once, 90 s after the deploy ends. One
+# failed try (Server One busy or rebooting, SSH refused, TAK not up yet) used to end it until the
+# next console restart, which can be days, and TAK's own `host all martiuser 0.0.0.0/0 md5` rule
+# stayed open beside the TLS rule. Seen on the ops #1647 test pair: the fresh-install harness
+# rebooted Server One at minute 1.5 and the pass logged "SSH unreachable — will retry next boot".
+SPLIT_DB_TLS_POST_DEPLOY_TRIES = 4
+SPLIT_DB_TLS_POST_DEPLOY_GAP_S = 180
+_SPLIT_DB_TLS_LOCK = threading.Lock()
+
+
+def _migrate_split_db_tls(settle_s=90, tries=1, gap_s=SPLIT_DB_TLS_POST_DEPLOY_GAP_S):
+    """Run the split-DB TLS pass, one at a time. `tries` > 1 (the fresh-deploy kick) repeats it
+    every `gap_s` seconds, but ONLY while it says 'retry' (a stop that left the link untouched).
+    'rolled-back' and 'held' are never repeated here: those restart takserver and have their own
+    3-attempt cap. The console-boot launch keeps tries=1. Returns the last word."""
+    if not _SPLIT_DB_TLS_LOCK.acquire(blocking=False):
+        print("Split DB TLS retrofit: another pass is already running — skipping this one", flush=True)
+        return 'busy'
+    try:
+        res = 'retry'
+        for n in range(max(1, int(tries))):
+            res = _migrate_split_db_tls_run(settle_s if n == 0 else 0)
+            if res != 'retry' or n + 1 >= tries:
+                break
+            print(f"Split DB TLS retrofit: pass {n + 1}/{tries} stopped early — trying again in "
+                  f"{gap_s // 60} min", flush=True)
+            time.sleep(gap_s)
+        return res
+    finally:
+        _SPLIT_DB_TLS_LOCK.release()
 
 
 def _split_db_keepalives_state():
@@ -107897,6 +108041,11 @@ def _tak_update_job(kind, target, log, status):
             exc = e
             raise
         finally:
+            # ops #1530: a TAK Server package puts CoreConfig.example.xml back at its packaged
+            # mode (674) with the database password in it. After every update, also a failed
+            # one (the package may be on the box already). Before the record is saved, so its
+            # lines are in the saved log.
+            _coreconfig_private_after_tak_change(log.append)
             with ck_lock:
                 stop.set()
             try:
@@ -115204,6 +115353,21 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
                else '')
             + f'. {int(time.time() - t_down)} s of downtime, '
               f'{int(time.time() - t_all)} s end to end.')
+        # ops #1647: the carry above appends infra-TAK's `hostssl` rule at the END of TAK's own
+        # pg_hba.conf, below TAK's stock plaintext `host all martiuser` any-address md5 rule. That
+        # rule matches first, so a `martiuser` login with sslmode=disable still worked after the migration (TAK
+        # itself used TLS only because CoreConfig demands it). The same-version update closes it
+        # once the database has shown an encrypted TAK connection; do the same step here, now that
+        # TAK is connected. Only on a box that used database TLS before, and only when every TAK
+        # connection is encrypted (checked inside the step). A failure never fails the migration.
+        _tls_expected, _core_ip = _tak58_db_tls_expected_and_core_ip(tak_cfg)
+        if _tls_expected and _tls_ok and _core_ip:
+            say('')
+            say('Closing the plaintext database rule on Server One…')
+            try:
+                _split_db_confirm_tak_connected(s1_cfg, say, _tls_expected, _tls_ok, _core_ip)
+            except Exception as e:
+                say(f'  ⚠ Could not close the plaintext database rule: {str(e)[:160]}')
         say('')
         say('Migration complete. On Server One the PostgreSQL 15 cluster is still on disk and '
             'is your rollback until you remove it.')
@@ -115212,6 +115376,27 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
         _status.update({'running': False, 'complete': True, 'error': False})
     except Exception as e:
         fail(f'Unexpected error: {str(e)[:400]}')
+
+
+def _tak58_db_tls_expected_and_core_ip(tak_cfg):
+    """ops #1647: did this two-server box use database TLS before the 5.8 migration, and what
+    address does Server One see this core arrive from? Same test as
+    `_split_db_restore_after_db_package` (a saved database certificate, or `sslEnabled="true"`
+    in CoreConfig). Returns (tls_expected, core_ip); (False, None) on any error, so the caller
+    leaves pg_hba alone. Never raises."""
+    try:
+        settings = load_settings()
+        cfg = _get_tak_deployment_config(settings)
+        saved_pem = (cfg.get('database', {}).get('ssl_root_cert_pem')
+                     or (tak_cfg or {}).get('database', {}).get('ssl_root_cert_pem') or '').strip()
+        try:
+            cc_now = _read_priv('/opt/tak/CoreConfig.xml') or ''
+        except Exception:
+            cc_now = ''
+        tls_expected = saved_pem.startswith('-----BEGIN CERTIFICATE-----') or 'sslEnabled="true"' in cc_now
+        return tls_expected, (_resolve_core_ip(settings, cfg) if tls_expected else None)
+    except Exception:
+        return False, None
 
 
 def _split_db_restore_after_db_package(s1_cfg, tak_cfg, ulog):
@@ -117941,6 +118126,8 @@ def _deploy_takserver_container(config):
                 if _guarddog_is_enabled():
                     log_step("✓ Guard Dog enabled. Configure notifications on the Guard Dog page.")
 
+        _coreconfig_private_after_tak_change(log_step)     # ops #1530
+
         ip = settings.get('server_ip', 'YOUR-IP')
         log_step(""); log_step("=" * 50)
         log_step("✓ TAK Server (container) deployment complete")
@@ -118438,8 +118625,9 @@ def run_takserver_deploy(config):
             if _edb_host_early and not os.path.exists('/opt/tak/CoreConfig.xml') \
                     and os.path.exists('/opt/tak/CoreConfig.example.xml'):
                 try:
-                    _seed = subprocess.run(['cat', '/opt/tak/CoreConfig.example.xml'],
-                                           capture_output=True, text=True, timeout=5).stdout or ''
+                    # ops #1530: through the privileged read. The example is 640 tak:tak
+                    # once it is tightened, and a non-root console is not in that group.
+                    _seed = _read_priv(CORECONFIG_EXAMPLE_PATH) or ''
                     if _seed.strip():
                         _write_priv('/opt/tak/CoreConfig.xml', _seed)
                         # The broker creates a new file as root — TAK (user `tak`) could then
@@ -119082,6 +119270,10 @@ def run_takserver_deploy(config):
         except Exception as _tpe:
             log_step(f"  ⚠ TAK Portal cert sync skipped (non-fatal): {str(_tpe)[:120]}")
 
+        # ops #1530: the package made CoreConfig.example.xml (and on some versions
+        # CoreConfig.xml) readable by every local account, with the database password in it.
+        _coreconfig_private_after_tak_change(log_step)
+
         log_step(""); log_step("=" * 50); log_step("✓ DEPLOYMENT COMPLETE!"); log_step("=" * 50); log_step("")
         log_step(f"  WebGUI (cert):     https://{ip}:8443")
         if webadmin_pass:
@@ -119103,10 +119295,14 @@ def run_takserver_deploy(config):
         # console restart — could be days. TAK is up and connected by here, so kick
         # the retrofit now: it verifies TLS live, then removes the rule. It is
         # idempotent and self-skipping, so this is safe even if nothing needs doing.
+        # ops #1661: if the first try stops early (Server One busy, SSH refused, TAK not up
+        # yet) it tries again every 3 minutes, 4 tries in all, instead of waiting for a restart.
         try:
             if (_get_tak_deployment_config(load_settings()).get('mode') == 'two_server'
                     and not _split_db_tls_complete()):
-                threading.Thread(target=_migrate_split_db_tls, daemon=True).start()
+                threading.Thread(target=_migrate_split_db_tls,
+                                 kwargs={'tries': SPLIT_DB_TLS_POST_DEPLOY_TRIES},
+                                 daemon=True).start()
                 log_step("Split DB TLS: verifying the core↔DB link and closing any cleartext path "
                          "(runs in the background; see the console log).")
         except Exception as _sdt_e:
@@ -131365,8 +131561,17 @@ def _cloudtak_autorepair_run(ct_dir, drift):
                 break
             if not _cloudtak_autorepair_await_quiet(_log):
                 break
-            _log(f'another job changed CloudTAK during the repair — repairing again (pass {_pass + 2})')
+            # ops #1716: `after` was read before the wait, and the wait can last minutes (a Marketplace
+            # rebuild took 8 min on the 10.4.12 candidate and left the stack on TAK Portal's own compose
+            # file). Repair what the job left, not what was there before it. A failed read keeps `after`.
+            try:
+                after = _cloudtak_drift(ct_dir)
+            except Exception:
+                pass
             drift, why = after, ''
+            if not after['kind']:
+                break    # the job left the stack clean: nothing more to repair
+            _log(f'another job changed CloudTAK during the repair — repairing again (pass {_pass + 2})')
         if not why:
             result = 'repaired'
             if first['kind'] == 'recreate' or drift['kind'] == 'recreate':
@@ -131687,6 +131892,16 @@ def _startup_tighten_remote_module_secret_files():
             print(f"Startup migration: remote {_label} secret file modes error (non-fatal): {_e}")
 
 threading.Thread(target=_startup_tighten_remote_module_secret_files, daemon=True).start()
+
+
+def _startup_coreconfig_remote_private():
+    """ops #1530: on every console boot, a two-server install's database server gets its
+    CoreConfig files (they hold the database password) closed to "other", as
+    _harden_sensitive_permissions does for this server. Daemon thread: an unreachable
+    database server never blocks boot."""
+    _coreconfig_remote_keep_private(lambda m: print(f"Startup migration: {m}", flush=True))
+
+threading.Thread(target=_startup_coreconfig_remote_private, daemon=True).start()
 
 
 def _startup_ensure_metrics_collector():

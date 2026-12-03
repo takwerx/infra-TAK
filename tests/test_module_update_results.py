@@ -296,7 +296,8 @@ def _tak_job_ns(h, version):
     with only the installed-version probe and the checkpoint writer replaced."""
     import time
     src = APP[APP.index('def _tak_update_job('):APP.index('plugin_install_log = []')]
-    h.update(time=time, _tak_update_record=lambda *a, **k: None, _get_takserver_version_info=version)
+    h.update(time=time, _tak_update_record=lambda *a, **k: None, _get_takserver_version_info=version,
+             _coreconfig_private_after_tak_change=lambda log: None)      # ops #1530, tested on its own
     exec(compile(src, 'app.py', 'exec'), h)
     return h['_tak_update_job']
 
