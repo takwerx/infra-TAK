@@ -154,6 +154,7 @@ def _client(name, ns, rule, view=None):
     ns.setdefault('login_required', lambda f: f)
     ns.setdefault('re', re)
     ns.setdefault('_logtimes', logtimes)
+    ns.setdefault('_tak_restart_windows', lambda: [])      # part 2 (test_log_panel_status_ops1679.py) covers the labels
     ns.setdefault('_sudo_wrap', lambda cmd: list(cmd))
     exec(compile(_src(view or name), 'app.py', 'exec'), ns)
     app.add_url_rule(rule, view_func=ns[view or name], methods=['GET'])

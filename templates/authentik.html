@@ -231,6 +231,7 @@
 </div>
 {% endif %}
 <div class="section-title" data-collapse="container-logs" data-collapsed="1">Container Logs <span id="log-filter-label" style="font-size:11px;color:var(--cyan);margin-left:8px"></span></div>
+<div id="authentik-status-row"></div>
 <div id="container-log-meta" style="font-size:11px;color:var(--text-dim);margin:0 0 4px 2px"></div>
 <div class="deploy-log" id="container-log">Loading logs...</div>
 <div class="card" id="ak-log-card" style="display:none;margin-top:24px">
@@ -1017,7 +1018,7 @@ async function loadContainerLogs(){
         }else{el.textContent='No logs available yet.';}
     }catch(e){el.textContent='Failed to load logs';}
 }
-if(document.getElementById('container-log')){loadContainerLogs();setInterval(loadContainerLogs,10000)}
+if(document.getElementById('container-log')){loadContainerLogs();setInterval(loadContainerLogs,10000);if(window.watchStatusRow)watchStatusRow('authentik-status-row','/api/authentik/status')}
 
 async function refreshContainerStats(){
     try{

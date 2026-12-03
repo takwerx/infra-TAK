@@ -100,7 +100,8 @@ from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
 from modules import takserver_sso as _sso
-from modules import logtimes as _logtimes   # ops #1679: times on every module log panel
+from modules import logtimes as _logtimes     # ops #1679: times on every module log panel
+from modules import logstatus as _logstatus   # ops #1679 part 2: live status rows above the panes
 
 # v10.2.23 (ops #109): a client that reset TCP before its TLS handshake killed the
 # whole gunicorn worker (gthread wraps TLS on its event loop with nothing catching),
@@ -54014,8 +54015,81 @@ def takportal_container_logs():
     for line in (r.stdout.strip().split('\n') if r.stdout.strip() else []):
         if not any(s in line for s in skip_lines):
             entries.append(line)
-    # ops #1679: every line shows its time; `last_line_at` lets the page say how old the newest line is
-    return jsonify(_logtimes.format_lines(entries))
+    # ops #1679: every line shows its time; `last_line_at` lets the page say how old the newest line is.
+    # Part 2: repeats collapse to one line, and an error written while TAK Server was being
+    # updated or restarted by Guard Dog carries a gray "Expected" note (`tags`).
+    return jsonify(_logtimes.format_lines(entries, windows=_tak_restart_windows()))
+
+
+# ── ops #1679 part 2: what is true NOW, shown above the log panes ─────────────────────────────
+_RESTART_WINDOWS_TTL_S = 30
+_GUARDDOG_RESTARTS_LOG = '/var/log/takguard/restarts.log'
+_restart_windows_cache = [0.0, []]
+
+
+def _tak_restart_windows():
+    """Times TAK Server was away on purpose: console TAK Server updates (takserver_update_history.json)
+    and Guard Dog restarts of TAK Server (restarts.log). Read-only, cached 30 s (the log panes
+    refresh every 10 s). Never raises: no history, no Guard Dog or an unreadable file gives no windows."""
+    now = time.time()
+    if now - _restart_windows_cache[0] < _RESTART_WINDOWS_TTL_S:
+        return list(_restart_windows_cache[1])
+    wins = []
+    try:
+        wins += _logtimes.windows_from_update_history(_tak_update_history(), now=now)
+    except Exception:
+        pass
+    try:
+        lines = _diag_tail(_GUARDDOG_RESTARTS_LOG, 256 * 1024)
+        if lines is None and os.path.exists('/opt/tak-guarddog'):
+            lines = (_read_priv(_GUARDDOG_RESTARTS_LOG) or '').splitlines()[-3000:]
+        wins += _logtimes.windows_from_guarddog_log(lines or [])
+    except Exception:
+        pass
+    _restart_windows_cache[0], _restart_windows_cache[1] = now, wins
+    return list(wins)
+
+
+_LOGSTATUS_TTL_S = 3
+_logstatus_locks = {}
+_logstatus_cache = {}
+
+
+def _logstatus_once(key, check):
+    """One check per row at a time, and an answer under 3 s old is reused: many browsers on one
+    page cost one `docker exec`, not one each. A check that raises is a gray row, never a 500."""
+    lock = _logstatus_locks.setdefault(key, threading.Lock())
+    with lock:
+        hit = _logstatus_cache.get(key)
+        if hit and time.time() - hit[0] < _LOGSTATUS_TTL_S:
+            return hit[1]
+        try:
+            res = check()
+        except Exception:
+            res = _logstatus.row('unknown', 'Could not run the check.')
+        _logstatus_cache[key] = (time.time(), res)
+        return res
+
+
+@app.route('/api/takportal/reach')
+@login_required
+def takportal_reach_status():
+    """Row above the TAK Portal log: can the Portal open 8089 and 8443 on TAK Server right now?
+    A connection test from INSIDE the Portal container (read-only: one file read, two TCP connects)."""
+    def check():
+        c = _takportal_web_container()
+        if not c:
+            return _logstatus.row('unknown', 'TAK Portal is not running.')
+        try:
+            r = subprocess.run(_sudo_wrap(['docker', 'exec', c['id'], 'node', '-e', _logstatus.PORTAL_REACH_SCRIPT,
+                                           _TAKPORTAL_SETTINGS_PATH] + [str(p) for p in _logstatus.TAK_PORTS]),
+                               capture_output=True, text=True, timeout=10)
+        except Exception:
+            return _logstatus.row('unknown', 'Could not check whether TAK Portal reaches TAK Server.')
+        if r.returncode != 0:
+            return _logstatus.row('unknown', 'Could not check whether TAK Portal reaches TAK Server.')
+        return _logstatus.portal_reach_row(r.stdout)
+    return jsonify(_logstatus_once('takportal', check))
 
 @app.route('/api/takportal/ssh-status')
 @login_required
@@ -59471,7 +59545,7 @@ def cloudtak_container_logs():
         entries = [l for l in ((out or '').strip().split('\n') if (out or '').strip() else []) if l.strip()]
         if not ok and not entries:
             entries = ['Could not fetch remote logs']
-        return jsonify(_logtimes.format_lines(entries))
+        return jsonify(_logtimes.format_lines(entries, windows=_tak_restart_windows()))
     cloudtak_dir = os.path.expanduser('~/CloudTAK')
     compose_yml = os.path.join(cloudtak_dir, 'docker-compose.yml')
     if not os.path.exists(compose_yml):
@@ -59486,7 +59560,25 @@ def cloudtak_container_logs():
         else:
             r = subprocess.run(_sudo_wrap(['docker', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, 'cloudtak-api-1', '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
     entries = [l for l in (r.stdout.strip().split('\n') if r.stdout.strip() else []) if l.strip()]
-    return jsonify(_logtimes.format_lines(entries))
+    return jsonify(_logtimes.format_lines(entries, windows=_tak_restart_windows()))
+
+
+@app.route('/api/cloudtak/status')
+@login_required
+def cloudtak_live_status():
+    """ops #1679: row above the CloudTAK log: are its containers up right now? Read-only `docker ps`.
+    A CloudTAK on another host shows no row (its logs come over SSH; nothing here checks it)."""
+    def check():
+        cfg = _get_cloudtak_deployment_config(load_settings())
+        if cfg.get('target_mode') == 'remote':
+            return _logstatus.no_row()
+        r = subprocess.run(_sudo_wrap(['docker', 'ps', '-a', '--filter', 'name=cloudtak-',
+                                       '--format', '{{.Names}}|{{.Status}}']),
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            return _logstatus.row('unknown', 'Could not read the container list.')
+        return _logstatus.cloudtak_row(r.stdout)
+    return jsonify(_logstatus_once('cloudtak', check))
 
 # Remote CloudTAK removal (ops #740). The Garage store container writes ~/CloudTAK/.docker-garage
 # as ROOT, so on a host whose SSH user is not root (ubuntu, ec2-user) a plain `rm -rf ~/CloudTAK`
@@ -77908,12 +78000,12 @@ function loadContainerLogs() {
   if (!el) return;
   var url = activeContainer ? "/api/cloudtak/logs?lines=80&container=" + encodeURIComponent(activeContainer) : "/api/cloudtak/logs?lines=80";
   fetch(url).then(function(r) { return r.json(); }).then(function(d) {
-    el.textContent = (d.entries && d.entries.length) ? d.entries.join("\\n") : "(no log output)";
+    el.textContent = (d.entries && d.entries.length) ? d.entries.map(function(e, i) { return (d.tags && d.tags[i]) ? e + "\\n    \u21b3 " + d.tags[i] : e; }).join("\\n") : "(no log output)";
     if (window.showLastLogLine) showLastLogLine("container-logs-meta", d.last_line_at);
     el.scrollTop = el.scrollHeight;
   }).catch(function() { if (el) el.textContent = "Failed to load logs"; });
 }
-if (document.getElementById("container-logs")) { filterLogs(""); setInterval(loadContainerLogs, 8000); }
+if (document.getElementById("container-logs")) { filterLogs(""); setInterval(loadContainerLogs, 8000); if (window.watchStatusRow) watchStatusRow("cloudtak-status-row", "/api/cloudtak/status"); }
 
 window.doUninstall = function() {
   var password = document.getElementById("uninstall-password").value;
@@ -79193,6 +79285,26 @@ def authentik_container_logs():
             return jsonify(_logtimes.format_lines([]))
     entries = r.stdout.strip().split('\n') if r.stdout.strip() else []
     return jsonify(_logtimes.format_lines(entries))
+
+
+@app.route('/api/authentik/status')
+@login_required
+def authentik_live_status():
+    """ops #1679: row above the Authentik log: does Authentik's own readiness check answer right now?
+    `/-/health/ready/` answers 2xx only when its database does. Read-only GET on the loopback port;
+    an Authentik on another host shows no row."""
+    def check():
+        deploy_cfg = _get_module_deployment_config(load_settings(), 'authentik_deployment')
+        if deploy_cfg.get('target_mode') == 'remote' and (deploy_cfg.get('remote', {}).get('host') or '').strip():
+            return _logstatus.no_row()
+        try:
+            with urllib.request.urlopen(_AK_LOCAL_HEALTH_URL.replace('/live/', '/ready/'), timeout=4) as r:
+                return _logstatus.authentik_row(r.status)
+        except urllib.error.HTTPError as e:
+            return _logstatus.authentik_row(e.code)
+        except Exception as e:
+            return _logstatus.authentik_row(None, type(e).__name__)
+    return jsonify(_logstatus_once('authentik', check))
 
 @app.route('/api/authentik/password')
 @login_required
