@@ -17441,7 +17441,7 @@ def _split_db_tls_state(value=None):
     return str(value).strip()
 
 
-def _migrate_split_db_tls():
+def _migrate_split_db_tls_run(settle_s=90):
     """v10.1.9 W1 retrofit: encrypt an EXISTING split-box core↔DB link via the normal console
     update path (no operator SSH/start.sh — console-path delivery rule). Runs in a background
     thread from _startup_migrations. Ordered so a failure can never sever a working DB link:
@@ -17450,35 +17450,41 @@ def _migrate_split_db_tls():
       3. VERIFY live: pg_stat_ssl shows the martiuser connection encrypted
       4. only then remove the plaintext pg_hba line and mark split_db_tls_state=enabled
     On verify failure: CoreConfig rolled back, takserver restarted on the plaintext path,
-    attempt recorded (held after 3 — clear split_db_tls_attempts in settings to re-arm)."""
+    attempt recorded (held after 3 — clear split_db_tls_attempts in settings to re-arm).
+
+    Returns a word the caller can act on (ops #1661): 'done' (finished, or nothing to do),
+    'retry' (stopped for a reason that can pass by itself — SSH, TLS enable, TAK not up — with
+    the link left as it was), 'held' (3 failed attempts) or 'rolled-back' (verify failed; the
+    caller must NOT loop on this, it restarts takserver)."""
     _p = lambda m: print(f"Split DB TLS retrofit: {m}", flush=True)
     try:
-        time.sleep(90)  # let boot settle: broker, takserver autostart, network
+        if settle_s:
+            time.sleep(settle_s)  # let boot settle: broker, takserver autostart, network
         s = load_settings()
         cfg = _get_tak_deployment_config(s)
         if cfg.get('mode') != 'two_server':
-            return
+            return 'done'
         _state = _split_db_tls_state()
         if _split_db_tls_complete(_state):
-            return
+            return 'done'
         if _state.startswith('enabled'):
             _p(f"re-running: marker is {_state or 'enabled'} (fix v1), current fix version is "
                f"v{SPLIT_DB_TLS_FIX_VERSION} — applying the newer pass once")
         attempts = int(_state.split(':', 1)[1]) if _state.startswith('attempts:') else 0
         if attempts >= 3:
             _p("held after 3 failed attempts — investigate, then clear split_db_tls_attempts in settings to re-arm")
-            return
+            return 'held'
         s1 = cfg.get('server_one', {})
         if not (s1.get('host') or '').strip() or not os.path.exists('/opt/tak/CoreConfig.xml'):
-            return
+            return 'retry'
         core_ip = _resolve_core_ip(s, cfg)
         if not core_ip:
             _p("core IP unresolved — will retry next boot")
-            return
+            return 'retry'
         ok, out = _ssh_probe(s1, 'echo SSH_OK', timeout=20)
         if not ok or 'SSH_OK' not in (out or ''):
             _p("Server One SSH unreachable — will retry next boot: " + (out or '')[:200])
-            return
+            return 'retry'
 
         db_password = (cfg.get('database', {}).get('password') or '').strip()
         tls_ok, tls_log, pem = _enable_server_one_db_tls(s1, core_ip, db_password=db_password)
@@ -17486,7 +17492,7 @@ def _migrate_split_db_tls():
             _p(line)
         if not tls_ok or not pem:
             _p("server-side TLS enable failed — plaintext path untouched; will retry next boot")
-            return
+            return 'retry'
         s = load_settings()
         cfg = _get_tak_deployment_config(s)
         cfg.setdefault('database', {})['ssl_root_cert_pem'] = pem
@@ -17496,7 +17502,7 @@ def _migrate_split_db_tls():
         cc_orig = _read_priv('/opt/tak/CoreConfig.xml') or ''
         if not cc_orig.strip():
             _p("could not read CoreConfig — will retry next boot")
-            return
+            return 'retry'
         cc_new = _coreconfig_db_tls_converge(cc_orig, s)
         r_act = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'takserver']),
                                capture_output=True, text=True, timeout=15)
@@ -17508,14 +17514,14 @@ def _migrate_split_db_tls():
                 _p("CoreConfig stamped; takserver not active — TLS verify + plaintext removal deferred")
             else:
                 _p("takserver not active — TLS verify deferred to a boot where it runs")
-            return
+            return 'retry'
         if cc_new != cc_orig:
             _write_priv('/opt/tak/CoreConfig.xml', cc_new)
             _p("CoreConfig stamped (sslEnabled, sslMode=verify-full) — restarting takserver")
             subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, timeout=180)
         elif 'sslEnabled="true"' not in cc_orig:
             _p("no CoreConfig change and no ssl attrs present — will retry next boot")
-            return
+            return 'retry'
 
         # Verify the live link is actually TLS (TAK's pool comes up over ~1-3 min).
         q = ('sudo -u postgres psql -tAc "SELECT (bool_or(s.ssl))::text || \'/\' || count(*)::text '
@@ -17555,15 +17561,49 @@ def _migrate_split_db_tls():
                    "residual path is the operator's to close.")
             else:
                 _p("✓ COMPLETE — core↔DB link is TLS (verify-full pinned) and no cleartext path remains")
-            return
+            return 'done'
         _p("✗ TLS link did NOT verify (%s) — rolling CoreConfig back to the plaintext path"
            % ("connections still plaintext" if saw_plain else "no martiuser connection observed"))
         _write_priv('/opt/tak/CoreConfig.xml', cc_orig)
         subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, timeout=180)
         _split_db_tls_state(f'attempts:{attempts + 1}')
         _p(f"rolled back and takserver restarted; attempt {attempts + 1}/3 recorded — will retry next boot")
+        return 'rolled-back'
     except Exception as e:
         _p(f"error (non-fatal, will retry next boot): {e}")
+        return 'retry'
+
+
+# ops #1661: a FRESH two-server deploy starts the pass above once, 90 s after the deploy ends. One
+# failed try (Server One busy or rebooting, SSH refused, TAK not up yet) used to end it until the
+# next console restart, which can be days, and TAK's own `host all martiuser 0.0.0.0/0 md5` rule
+# stayed open beside the TLS rule. Seen on the ops #1647 test pair: the fresh-install harness
+# rebooted Server One at minute 1.5 and the pass logged "SSH unreachable — will retry next boot".
+SPLIT_DB_TLS_POST_DEPLOY_TRIES = 4
+SPLIT_DB_TLS_POST_DEPLOY_GAP_S = 180
+_SPLIT_DB_TLS_LOCK = threading.Lock()
+
+
+def _migrate_split_db_tls(settle_s=90, tries=1, gap_s=SPLIT_DB_TLS_POST_DEPLOY_GAP_S):
+    """Run the split-DB TLS pass, one at a time. `tries` > 1 (the fresh-deploy kick) repeats it
+    every `gap_s` seconds, but ONLY while it says 'retry' (a stop that left the link untouched).
+    'rolled-back' and 'held' are never repeated here: those restart takserver and have their own
+    3-attempt cap. The console-boot launch keeps tries=1. Returns the last word."""
+    if not _SPLIT_DB_TLS_LOCK.acquire(blocking=False):
+        print("Split DB TLS retrofit: another pass is already running — skipping this one", flush=True)
+        return 'busy'
+    try:
+        res = 'retry'
+        for n in range(max(1, int(tries))):
+            res = _migrate_split_db_tls_run(settle_s if n == 0 else 0)
+            if res != 'retry' or n + 1 >= tries:
+                break
+            print(f"Split DB TLS retrofit: pass {n + 1}/{tries} stopped early — trying again in "
+                  f"{gap_s // 60} min", flush=True)
+            time.sleep(gap_s)
+        return res
+    finally:
+        _SPLIT_DB_TLS_LOCK.release()
 
 
 def _split_db_keepalives_state():
@@ -119074,10 +119114,14 @@ def run_takserver_deploy(config):
         # console restart — could be days. TAK is up and connected by here, so kick
         # the retrofit now: it verifies TLS live, then removes the rule. It is
         # idempotent and self-skipping, so this is safe even if nothing needs doing.
+        # ops #1661: if the first try stops early (Server One busy, SSH refused, TAK not up
+        # yet) it tries again every 3 minutes, 4 tries in all, instead of waiting for a restart.
         try:
             if (_get_tak_deployment_config(load_settings()).get('mode') == 'two_server'
                     and not _split_db_tls_complete()):
-                threading.Thread(target=_migrate_split_db_tls, daemon=True).start()
+                threading.Thread(target=_migrate_split_db_tls,
+                                 kwargs={'tries': SPLIT_DB_TLS_POST_DEPLOY_TRIES},
+                                 daemon=True).start()
                 log_step("Split DB TLS: verifying the core↔DB link and closing any cleartext path "
                          "(runs in the background; see the console log).")
         except Exception as _sdt_e:
