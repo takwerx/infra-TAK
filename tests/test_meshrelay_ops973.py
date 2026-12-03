@@ -1071,7 +1071,9 @@ def _render_page(**ctx):
         'meshrelay.html': page}))
     base = dict(mr_notice=M.NOTICE, mr_source=M.NOTICE_SOURCE, mr_ptt_port=5000, mr_pin_problem='',
                 mr_pinned='v4.9.1', mr_version='v4.9.1', mr_url='', mr_first_password='', deploying=False,
-                meshrelay={})
+                meshrelay={}, mr_channel={'vetted_tag': 'v4.9.1', 'available_tag': '', 'state': 'none',
+                                          'newer': False, 'on_unvetted': False},
+                mr_can_install_unvetted=False, mr_update_ok=False)   # ops #1739: what the page route passes
     base.update(ctx)
     return env.get_template('meshrelay.html').render(**base)
 

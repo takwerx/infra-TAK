@@ -142475,9 +142475,17 @@ def meshrelay_page():
     state = modules.get('meshrelay', {})
     host = _get_service_domain(settings, 'meshrelay')
     _job = mod_registry.job_state('meshrelay')
+    # ops #1739: Vetted (the pin) and Available (Ryan's newest release), like TAK Portal. Only this page
+    # asks GitHub for Available; the badge, Update and Guard Dog compare with Vetted alone.
+    _mr_installed = (settings.get('meshrelay') or {}).get('tag', '')
+    _mr_channel = mr.channel_info(_mr_installed)
     return render_template('meshrelay.html', settings=settings, modules=modules, meshrelay=state,
                            mr_host=host, mr_url=(f'https://{_pub_hostport(host)}' if host else ''),
-                           mr_version=(settings.get('meshrelay') or {}).get('tag', ''),
+                           mr_version=_mr_installed,
+                           mr_channel=_mr_channel,
+                           mr_can_install_unvetted=bool(_mr_channel['newer'] and _mr_installed
+                                                        and state.get('installed') and not _job.get('running')),
+                           mr_update_ok=bool(mr.get_version_info(mod_registry.get_ctx())['update_available']),
                            mr_pinned=mr.RELEASE['tag'], mr_pin_problem=mr.pin_problem(arch=_host_arch()),
                            mr_ptt_port=mr.PTT_PORT, mr_first_password=settings.get(mr.FIRST_PW_KEY, ''),
                            mr_notice=mr.NOTICE, mr_source=mr.NOTICE_SOURCE,
