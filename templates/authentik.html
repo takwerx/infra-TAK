@@ -403,6 +403,33 @@ Additional admins: Authentik → Groups → authentik Admins → Users.
 <div id="idpb-token-panel" style="display:none;margin-top:10px;padding:14px;border:1px solid rgba(16,185,129,0.4);border-radius:8px;background:rgba(16,185,129,0.06)"></div>
 <div id="idpb-list" style="margin-top:14px"><div style="font-size:12px;color:var(--text-dim)">Loading...</div></div>
 </div>
+<div class="section-title" data-collapse="google-signin" data-collapsed="1" style="margin-top:24px">Google sign-in <span style="font-size:11px;color:var(--text-dim);font-weight:400;text-transform:none;letter-spacing:0">Deputies sign in with their agency Google account</span></div>
+<div class="card" id="gsi-card">
+<div style="font-size:12px;color:var(--text-dim);margin-bottom:14px">An agency on Google Workspace can let its deputies sign in to TAK Portal with their agency Google account. Google never makes users here: each person must already exist (TAK Portal or the Identity Bridge) with the same email as their Google account, and they keep the same username and groups. Admins and other agencies are always refused. Authentik still asks for its own second step after Google. Nothing changes until you connect an agency, and Disconnect puts everything back.</div>
+<div id="gsi-banner" style="display:none;margin-bottom:12px;padding:10px 12px;border-left:3px solid var(--yellow);background:rgba(245,158,11,0.08);font-size:12px;color:var(--text-primary)"></div>
+<div id="gsi-list"><div style="font-size:12px;color:var(--text-dim)">Loading...</div></div>
+<div id="gsi-setup" style="display:none;margin-top:14px;padding:14px;border:1px solid var(--border);border-radius:8px">
+  <div style="font-size:13px;font-weight:600;margin-bottom:10px" id="gsi-setup-title"></div>
+  <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px">Step 1. Give the agency's IT this address. In Google Cloud Console they make an OAuth client of type "Web application", set the consent screen to <strong>Internal</strong>, and paste this as the Authorized redirect URI:</div>
+  <div id="gsi-redirect" style="font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--cyan);word-break:break-all;margin-bottom:12px"></div>
+  <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px">Step 2. The agency's Google domain (more than one: separate with a comma).</div>
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+    <input class="form-input" id="gsi-domains" placeholder="agency.gov" style="width:280px" autocomplete="off">
+    <button class="btn btn-ghost" id="gsi-check-btn" data-gsi-act="check" type="button">Check users</button>
+  </div>
+  <div id="gsi-check-out" style="font-size:12px;margin-bottom:12px"></div>
+  <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px">Step 3. Paste the key Google gives them. The secret goes to Authentik and is never shown again.</div>
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+    <input class="form-input" id="gsi-client-id" placeholder="Client ID (ends in .apps.googleusercontent.com)" style="width:360px" autocomplete="off">
+    <input class="form-input" id="gsi-client-secret" type="password" placeholder="Client secret" style="width:240px" autocomplete="new-password">
+  </div>
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <button class="btn-primary" id="gsi-connect-btn" data-gsi-act="connect" type="button">Connect Google sign-in</button>
+    <button class="btn btn-ghost" data-gsi-act="cancel" type="button">Cancel</button>
+  </div>
+  <div id="gsi-connect-out" style="font-size:12px;margin-top:10px"></div>
+</div>
+</div>
 {% endif %}
 
 </div>
@@ -1589,6 +1616,113 @@ document.addEventListener('DOMContentLoaded', function() {
   };
   load(true);
   setInterval(function(){load(false);},30000);
+})();
+
+// ── Google sign-in (ops #1640) ──────────────────────────────────────────────
+(function(){
+  var D=null,cur=null;
+  function esc(s){return escapeHtml(String(s==null?'':s));}
+  function el(id){return document.getElementById(id);}
+  function toast(msg,type){
+    var t=el('gsi-toast');
+    if(!t){t=document.createElement('div');t.id='gsi-toast';t.style.cssText='position:fixed;bottom:24px;right:24px;z-index:9999;padding:10px 16px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .3s';document.body.appendChild(t);}
+    t.textContent=msg;t.style.background=type==='success'?'rgba(16,185,129,0.15)':'rgba(239,68,68,0.15)';t.style.border='1px solid '+(type==='success'?'rgba(16,185,129,0.4)':'rgba(239,68,68,0.4)');t.style.color=type==='success'?'var(--green)':'var(--red)';t.style.opacity='1';setTimeout(function(){t.style.opacity='0';},4500);
+  }
+  function post(url,body){
+    return fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(r){return r.json();});
+  }
+  function badge(a){
+    if(a.state==='on')return '<span style="color:var(--green)">On</span>';
+    if(a.state==='broken')return '<span style="color:var(--red)">Needs repair</span>';
+    return '<span style="color:var(--text-dim)">Off</span>';
+  }
+  function render(){
+    var list=el('gsi-list'),ban=el('gsi-banner');
+    if(!list||!D)return;
+    var msgs=[];
+    if(!D.version_ok){msgs.push('Authentik '+esc(D.authentik_version||'(unknown version)')+' is too old for Google sign-in. It needs 2026.8.7 or newer (or 2026.5.9 on the 2026.5 line). Update Authentik first.');}
+    if(!D.https_ok){msgs.push('Google needs Authentik on an https address with a domain name, not an IP address. Set up the domain and SSL for Authentik first.');}
+    ban.style.display=msgs.length?'block':'none';ban.innerHTML=msgs.join('<br>');
+    var ag=D.agencies||[];
+    if(!ag.length){list.innerHTML='<div style="font-size:12px;color:var(--text-dim)">No agencies in TAK Portal yet.</div>';return;}
+    var can=D.version_ok&&D.https_ok;
+    list.innerHTML=ag.map(function(a){
+      var btns='';
+      if(a.state==='off'){btns='<button class="btn-primary" data-gsi-act="setup" data-gsi-sfx="'+esc(a.suffix)+'"'+(can?'':' disabled')+' type="button">Set up</button>';}
+      else{btns='<button class="btn btn-ghost" data-gsi-act="setup" data-gsi-sfx="'+esc(a.suffix)+'"'+(can?'':' disabled')+' type="button">'+(a.state==='broken'?'Repair':'Change key')+'</button> '
+        +'<button class="btn btn-danger" data-gsi-act="disconnect" data-gsi-sfx="'+esc(a.suffix)+'" type="button">Disconnect</button>';}
+      var more=a.state==='on'?'<div style="font-size:11px;color:var(--text-dim);margin-top:2px">Google domain: '+esc((a.domains||[]).join(', '))+(a.on_login_page?' &middot; button is on the login page':' &middot; button is NOT on the login page')+'</div>':'';
+      if(a.problems&&a.problems.length){more+='<div style="font-size:11px;color:var(--red);margin-top:2px">'+esc(a.problems.join('; '))+'. Press Repair, or Disconnect.</div>';}
+      return '<div style="display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--border)"><div><strong>'+esc(a.name)+'</strong> &middot; '+badge(a)+more+'</div><div>'+btns+'</div></div>';
+    }).join('');
+  }
+  function load(){
+    fetch('/api/authentik/google-signin/status').then(function(r){
+      if(!r.ok){throw new Error('HTTP '+r.status);}return r.json();
+    }).then(function(d){
+      if(!d||!d.ok){var l=el('gsi-list');if(l){l.innerHTML='<div style="font-size:12px;color:var(--red)">&#9888; '+esc((d&&d.error)||'Google sign-in status unavailable.')+'</div>';}return;}
+      D=d;render();
+    }).catch(function(e){var l=el('gsi-list');if(l){l.innerHTML='<div style="font-size:12px;color:var(--red)">&#9888; Could not load Google sign-in status ('+esc(e&&e.message)+').</div>';}});
+  }
+  function openSetup(sfx){
+    var a=((D&&D.agencies)||[]).filter(function(x){return x.suffix===sfx;})[0];
+    if(!a)return;
+    cur=a;
+    el('gsi-setup').style.display='block';
+    el('gsi-setup-title').textContent='Google sign-in for '+a.name;
+    el('gsi-redirect').textContent=a.redirect_uri;
+    el('gsi-domains').value=(a.domains||[]).join(', ');
+    el('gsi-client-id').value='';el('gsi-client-secret').value='';
+    el('gsi-check-out').innerHTML='';el('gsi-connect-out').innerHTML='';
+    el('gsi-setup').scrollIntoView({behavior:'smooth',block:'nearest'});
+  }
+  function check(){
+    if(!cur)return;
+    var out=el('gsi-check-out');out.innerHTML='<span style="color:var(--text-dim)">Checking users...</span>';
+    post('/api/authentik/google-signin/check',{agency_suffix:cur.suffix,domains:el('gsi-domains').value}).then(function(d){
+      if(!d.ok){out.innerHTML='<span style="color:var(--red)">'+esc(d.error||'Check failed')+'</span>';return;}
+      var h='<div>'+esc(d.agency_users)+' user(s) in this agency.</div>';
+      (d.blockers||[]).forEach(function(b){h+='<div style="color:var(--red);margin-top:4px">&#9888; '+esc(b)+'</div>';});
+      (d.warnings||[]).forEach(function(w){h+='<div style="color:var(--yellow);margin-top:4px">'+esc(w)+'</div>';});
+      if(!(d.blockers||[]).length&&!(d.warnings||[]).length){h+='<div style="color:var(--green)">Looks good.</div>';}
+      out.innerHTML=h;
+    }).catch(function(){out.innerHTML='<span style="color:var(--red)">Network error</span>';});
+  }
+  function connect(){
+    if(!cur)return;
+    var btn=el('gsi-connect-btn'),out=el('gsi-connect-out');
+    btn.disabled=true;btn.textContent='Connecting...';
+    var body={agency_suffix:cur.suffix,domains:el('gsi-domains').value,client_id:el('gsi-client-id').value,client_secret:el('gsi-client-secret').value};
+    post('/api/authentik/google-signin/connect',body).then(function(d){
+      btn.disabled=false;btn.textContent='Connect Google sign-in';
+      el('gsi-client-secret').value='';body=null;
+      if(!d.ok){out.innerHTML='<span style="color:var(--red)">'+esc(d.error||'Failed')+'</span>';return;}
+      var h='<div style="color:var(--green);font-weight:600">Connected. Deputies of '+esc(cur.name)+' now see a Google button on the Authentik login page.</div>'
+        +'<div style="color:var(--text-dim);margin-top:4px">The agency also turns on 2-Step Verification for their deputies in the Google Admin console. A deputy still sets up Authentik\'s own second step the first time.</div>';
+      (d.warnings||[]).forEach(function(w){h+='<div style="color:var(--yellow);margin-top:4px">'+esc(w)+'</div>';});
+      out.innerHTML=h;toast('Google sign-in connected.','success');load();
+    }).catch(function(){btn.disabled=false;btn.textContent='Connect Google sign-in';el('gsi-client-secret').value='';out.innerHTML='<span style="color:var(--red)">Network error</span>';});
+  }
+  function disconnect(sfx){
+    var a=((D&&D.agencies)||[]).filter(function(x){return x.suffix===sfx;})[0];
+    if(!a||!confirm('Disconnect Google sign-in for '+a.name+'? Their users keep their Authentik password and groups. Only the Google button goes away.'))return;
+    post('/api/authentik/google-signin/disconnect',{agency_suffix:sfx}).then(function(d){
+      if(!d.ok){toast(d.error||'Failed','error');return;}
+      toast('Google sign-in disconnected.','success');el('gsi-setup').style.display='none';cur=null;load();
+    }).catch(function(){toast('Network error','error');});
+  }
+  var card=el('gsi-card');
+  if(card){card.addEventListener('click',function(e){
+    var t=e.target;
+    while(t&&t!==card&&!t.getAttribute('data-gsi-act')){t=t.parentElement;}
+    if(!t||t===card)return;
+    var act=t.getAttribute('data-gsi-act'),sfx=t.getAttribute('data-gsi-sfx');
+    if(act==='setup'){openSetup(sfx);}
+    else if(act==='check'){check();}
+    else if(act==='connect'){connect();}
+    else if(act==='cancel'){el('gsi-setup').style.display='none';cur=null;}
+    else if(act==='disconnect'){disconnect(sfx);}
+  });load();}
 })();
 {% endif %}
 // ── Collapsible sections ────────────────────────────────────────────────────
