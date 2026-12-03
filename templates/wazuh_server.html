@@ -122,6 +122,7 @@ details.more p{font-size:12px;color:var(--text-dim);line-height:1.6;margin-top:1
   <table class="config-table">
     <tr><td>Version</td><td id="v_ver">…</td></tr>
     <tr><td>Containers</td><td id="v_cont">…</td></tr>
+    <tr><td>Image digests (fixed)</td><td id="v_images" style="font-family:monospace;font-size:12px">…</td></tr>
     <tr><td>Server name</td><td id="v_server">…</td></tr>
     <tr><td>Disk free</td><td id="v_disk">…</td></tr>
     <tr><td>Memory free</td><td id="v_ram">…</td></tr>
@@ -285,6 +286,9 @@ async function loadStatus(){
   if(d.enroll_open) p.appendChild(pill('sign-up window open', 'tag-yellow'));
   el('v_ver').textContent = (d.version || 'unknown') + (d.update_available ? '  (pinned: ' + d.pinned + ', update ready)' : '');
   el('v_cont').textContent = Object.keys(d.containers || {}).map(k => k.replace('infratak-wazuh-', '') + ': ' + d.containers[k].state).join(', ') || 'none';
+  const im = el('v_images'); im.textContent = '';
+  Object.keys(d.images || {}).forEach(k => { const row = document.createElement('div'); row.textContent = k + ': ' + d.images[k]; im.appendChild(row); });
+  if(!im.childNodes.length) im.textContent = '-';
   el('v_server').textContent = d.server || '-';
   el('v_disk').textContent = (d.disk_free_gb != null ? d.disk_free_gb + ' GB' : '-') + '  (the data store stops writing at 10 GB)';
   el('v_ram').textContent = d.ram_free_mb != null ? Math.floor(d.ram_free_mb/1024) + ' GiB' : '-';

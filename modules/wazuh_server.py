@@ -244,6 +244,7 @@ def status(ctx):
            'enroll_seconds_left': r.get('enroll_seconds_left', 0), 'guard': r.get('guard', ''),
            'sysctl_ok': r.get('sysctl_ok'), 'disk_free_gb': r.get('disk_free_gb'),
            'ram_free_mb': r.get('ram_free_mb'), 'problems': list(r.get('problems') or []),
+           'images': r.get('images') or {},
            'server': s.get('server', ''), 'version': s.get('version', ''), 'pinned': PIN_VERSION,
            'update_available': get_version_info(ctx)['update_available'],
            'min_ram_gb': MIN_RAM_MB // 1024, 'min_disk_gb': MIN_DISK_GB}

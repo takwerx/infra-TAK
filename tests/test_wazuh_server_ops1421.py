@@ -80,10 +80,12 @@ def test_no_container_is_privileged_and_each_one_drops_every_capability_first():
         assert 'SYS_ADMIN' not in s.get('cap_add', []) and 'NET_ADMIN' not in s.get('cap_add', []), name
         # the three images come from one pinned table
         assert '@sha256:' in s['image'], name
-    # box test, Dec 2, 2026: these two start with no capability at all; the manager needs exactly nine
+    # box test, Dec 2, 2026: these two start with no capability at all; the manager needs exactly seven
+    # (Security W3, Dec 3: FSETID and NET_BIND_SERVICE are dropped: removing them broke nothing we could name)
     assert 'cap_add' not in svcs['wazuh.indexer'] and 'cap_add' not in svcs['wazuh.dashboard']
     assert sorted(svcs['wazuh.manager']['cap_add']) == sorted(
-        ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'NET_BIND_SERVICE', 'SETGID', 'SETUID', 'SYS_CHROOT'])
+        ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'KILL', 'SETGID', 'SETUID', 'SYS_CHROOT'])
+    assert 'FSETID' not in svcs['wazuh.manager']['cap_add'] and 'NET_BIND_SERVICE' not in svcs['wazuh.manager']['cap_add']
 
 
 def test_no_host_path_except_this_modules_own_folder_and_never_the_docker_socket():
@@ -254,6 +256,9 @@ def test_the_guard_lets_only_the_listed_addresses_through_and_drops_the_rest():
     assert '10.0.0.7' not in ''.join(l for l in script.splitlines() if 'WAZUHEV' in l)
     assert '--ctorigdstport 1514' in script and '--ctorigdstport 1515' in script
     assert 'DOCKER-USER' in script and ev
+    # Security W2: the same chains guard the INPUT path (the docker-proxy path while firewalld reloads); lo is exempt
+    assert 'iptables -w -I INPUT -p tcp --dport 1514 ! -i lo -j INFRATAK-WAZUHEV' in script
+    assert 'iptables -w -I INPUT -p tcp --dport 1515 ! -i lo -j INFRATAK-WAZUHENR' in script
     # closed enrollment window: nothing listed, everything dropped
     script2, _ = B._wsrv_guard_files(['10.0.0.5'], [])
     assert 'WAZUHENR -s' not in script2 and '-A INFRATAK-WAZUHENR -j DROP' in script2
@@ -304,10 +309,11 @@ def tree(tmp_path, monkeypatch):
         if argv[0] == 'docker' and argv[1] == 'info':
             out = (state['fw_backend'] + '\n') if any('FirewallBackend' in a for a in argv) else '27.3.1\n'
         elif argv[0] == 'iptables' and '-C' in argv:           # is the guard rule in force right now?
-            rc = 1 if state['rules_missing'] else 0
+            rc = 1 if (state['rules_missing'] or (state.get('input_missing') and 'INPUT' in argv)) else 0
         elif argv[:3] == ['systemctl', 'restart', B.WSRV_GUARD_UNIT_NAME]:   # the guard script runs again
             if not state['rules_stuck']:
                 state['rules_missing'] = False
+                state['input_missing'] = False
         elif argv[:2] == ['docker', 'exec'] and 'curl' in argv:      # a default-login probe, run inside a container
             if state['no_curl']:
                 rc = 126
@@ -539,10 +545,15 @@ def test_status_asks_iptables_not_systemd_and_puts_back_rules_a_firewall_reload_
     tree.state['containers'] = RUNNING
     st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
     assert st['guard_rules_missing'] == [] and st['guard_repaired'] is False and st['problems'] == []
+    # Security W4 condition 2: status carries the pinned digests so the page can show them
+    assert st['images'] == DIGESTS
     checks = [c for c in tree.calls if c[:1] == ['iptables'] and '-C' in c]
     assert any('--ctorigdstport' in c and '1514' in c for c in checks), 'no live check of the 1514 rule'
     assert any('--ctorigdstport' in c and '1515' in c for c in checks), 'no live check of the 1515 rule'
     assert any(c[-2:] == ['-j', 'DROP'] for c in checks), 'the closing DROP of the chain is not checked'
+    for port in ('1514', '1515'):
+        assert any(c[:5] == ['iptables', '-w', '-C', 'INPUT', '-p'] and '--dport' in c and port in c for c in checks), \
+            f'no live check of the INPUT jump for {port}'
     # a firewall reload wipes the rules; the unit still says "active" (it is a one-shot)
     tree.state['rules_missing'] = True
     n = len([c for c in tree.calls if c[:3] == ['systemctl', 'restart', B.WSRV_GUARD_UNIT_NAME]])
@@ -550,6 +561,18 @@ def test_status_asks_iptables_not_systemd_and_puts_back_rules_a_firewall_reload_
     assert st['guard'] == 'active' and st['guard_repaired'] is True and st['guard_rules_missing'] == []
     assert len([c for c in tree.calls if c[:3] == ['systemctl', 'restart', B.WSRV_GUARD_UNIT_NAME]]) == n + 1
     assert st['problems'] == []
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_a_missing_input_jump_alone_counts_as_a_missing_guard_and_is_put_back(tree):
+    """Security W2 (ops #1422, Dec 3): the DOCKER-USER jumps can be in place while the INPUT ones are gone.
+    That is the docker-proxy path while firewalld reloads, so it must be seen and repaired too."""
+    assert _install()['ok']
+    tree.state.update(containers=RUNNING, input_missing=True)
+    st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
+    assert st['guard_repaired'] is True and st['guard_rules_missing'] == [] and st['problems'] == []
+    script = open(B.WSRV_GUARD_SCRIPT).read()
+    assert '-I INPUT -p tcp --dport 1514 ! -i lo -j INFRATAK-WAZUHEV' in script
 
 
 @pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
@@ -621,8 +644,8 @@ def test_every_capability_the_manager_keeps_has_its_failure_line_or_its_open_que
     ref = (REPO / 'PLATFORM_REFERENCE.md').read_text()
     sec = ref[ref.index('## Wazuh server: manager, indexer, dashboard as containers'):]
     caps = _compose()['services']['wazuh.manager']['cap_add']
-    assert len(caps) == 9
-    for cap in caps:
+    assert len(caps) == 7
+    for cap in caps + ['FSETID', 'NET_BIND_SERVICE']:       # the two dropped on Dec 3 keep their line (why they went)
         assert f'`{cap}`' in sec, f'PLATFORM_REFERENCE.md says nothing about the manager capability {cap}'
 
 
@@ -785,6 +808,7 @@ def test_the_guard_removal_undoes_exactly_the_jumps_the_guard_made(tree):
     flat = [' '.join(c) for c in tree.calls]
     for chain, port in (('INFRATAK-WAZUHEV', 1514), ('INFRATAK-WAZUHENR', 1515)):
         assert any(f'-D DOCKER-USER -p tcp -m conntrack --ctorigdstport {port} --ctdir ORIGINAL -j {chain}' in c for c in flat)
+        assert any(f'-D INPUT -p tcp --dport {port} ! -i lo -j {chain}' in c for c in flat)
         assert any(f'-F {chain}' in c for c in flat) and any(f'-X {chain}' in c for c in flat)
 
 

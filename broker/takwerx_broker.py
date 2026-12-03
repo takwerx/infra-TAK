@@ -7700,7 +7700,7 @@ services:
     depends_on: [wazuh.indexer]
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
-    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETGID", "SETUID", "SYS_CHROOT"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID", "SYS_CHROOT"]
     mem_limit: 2g
     cpus: 2
     entrypoint: ["/bin/bash", "-c", "set -a; . /run/infratak/env; set +a; exec /init"]
@@ -8080,6 +8080,13 @@ def _wsrv_preflight():
             'containers': sorted(have)}
 
 
+def _wsrv_input_rule(port, chain):
+    """The INPUT-path jump (a string for the script, split for a direct iptables call). Same chains as
+    the DOCKER-USER jump. `! -i lo`: the agent on this server, and anything else that starts on the box,
+    comes in on lo and is exempt, as it always was (DOCKER-USER never saw it)."""
+    return f'-p tcp --dport {int(port)} ! -i lo -j {chain}'
+
+
 def _wsrv_guard_files(ev_ips, enr_ips):
     """(script, unit): only the listed IPv4 addresses reach the Docker-published ports 1514
     (events) and 1515 (enrollment). Docker publishes around ufw and firewalld, so the rule goes in
@@ -8101,6 +8108,11 @@ def _wsrv_guard_files(ev_ips, enr_ips):
         lines.append(f'iptables -w -A {chain} -j DROP || exit 1')
         m = f'-p tcp -m conntrack --ctorigdstport {port} --ctdir ORIGINAL -j {chain}'
         lines.append(f'iptables -w -C DOCKER-USER {m} 2>/dev/null || iptables -w -I DOCKER-USER {m} || exit 1')
+        # Security W2 (ops #1422): while firewalld reloads, Docker's NAT rules are gone for a moment and a
+        # packet for the port lands on docker-proxy through INPUT, where DOCKER-USER never sees it. The same
+        # allow-list guards that path. Traffic that starts on the box itself arrives on lo and is not touched.
+        i = _wsrv_input_rule(port, chain)
+        lines.append(f'iptables -w -C INPUT {i} 2>/dev/null || iptables -w -I INPUT {i} || exit 1')
     script = '\n'.join(lines) + '\n'
     unit = ('[Unit]\n'
             'Description=infra-TAK Wazuh server port guard: only listed addresses reach ports 1514 and 1515\n'
@@ -8416,14 +8428,15 @@ def _wsrv_restart_manager():
 def _wsrv_guard_missing():
     """Ports whose guard is NOT in force right now (Security W2). `systemctl is-active` is no proof:
     the guard unit is a one-shot, so it stays "active" after a firewall reload wiped its rules.
-    So ask iptables itself: the jump in DOCKER-USER and the closing DROP of each chain."""
+    So ask iptables itself: the jump in DOCKER-USER, the jump in INPUT and the closing DROP of each chain."""
     missing = []
     for port, chain in WSRV_GUARD_CHAINS:
         jump = ['iptables', '-w', '-C', 'DOCKER-USER', '-p', 'tcp', '-m', 'conntrack',
                 '--ctorigdstport', str(port), '--ctdir', 'ORIGINAL', '-j', chain]
         drop = ['iptables', '-w', '-C', chain, '-j', 'DROP']
+        inp = ['iptables', '-w', '-C', 'INPUT'] + _wsrv_input_rule(port, chain).split()
         ok = True
-        for argv in (jump, drop):
+        for argv in (jump, inp, drop):
             r, _ = _wazuh_run(argv, 30)
             if r is None or r.returncode != 0:
                 ok = False
@@ -8543,6 +8556,7 @@ def _wsrv_status():
             'guard_repaired': guard_repaired, 'default_logins_working': default_ok,
             'default_logins_unchecked': default_unchecked, 'sysctl_ok': sysctl_ok,
             'disk_free_gb': _wsrv_free_gb('/opt'), 'ram_free_mb': _wsrv_meminfo_mb(),
+            'images': {k: v.split('@', 1)[1] for k, v in WSRV_IMAGES.items()},   # Security W4: the pinned digests
             'problems': problems}
 
 
@@ -8690,6 +8704,7 @@ def _wsrv_remove_guard():
     for chain, port in (('INFRATAK-WAZUHEV', 1514), ('INFRATAK-WAZUHENR', 1515)):
         m = ['-p', 'tcp', '-m', 'conntrack', '--ctorigdstport', str(port), '--ctdir', 'ORIGINAL', '-j', chain]
         _wazuh_run(['iptables', '-w', '-D', 'DOCKER-USER'] + m, 30)
+        _wazuh_run(['iptables', '-w', '-D', 'INPUT'] + _wsrv_input_rule(port, chain).split(), 30)
         _wazuh_run(['iptables', '-w', '-F', chain], 30)
         _wazuh_run(['iptables', '-w', '-X', chain], 30)
     for verb in ('stop', 'disable'):

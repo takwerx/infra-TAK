@@ -367,3 +367,9 @@ def test_the_server_bridge_runs_the_same_gate_as_the_broker_when_there_is_no_soc
     body = APP[APP.index('def _wazuh_server_op'):APP.index('_BROKER_SOURCE = ')]
     assert '_check_wazuh_server(req)' in body and '_do_wazuh_server(req)' in body
     assert body.index('_check_wazuh_server') < body.index('_do_wazuh_server')
+
+
+def test_the_page_shows_the_pinned_image_digests_and_the_module_passes_them_on():
+    """Security W4 condition 2 (ops #1422, Dec 3): an operator can tell a pinned image from a re-pushed tag."""
+    assert 'id="v_images"' in TEMPLATE and "d.images" in TEMPLATE
+    assert "'images': r.get('images') or {}" in (REPO / 'modules' / 'wazuh_server.py').read_text(encoding='utf-8')
