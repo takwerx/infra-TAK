@@ -497,12 +497,25 @@ def detect(ctx):
 
 
 _PW_RE = re.compile(r'INITIAL ADMIN PASSWORD[^\n]*\n[^\n]*?admin / (\S+)')
+# v4.15.0 no longer prints the password: it writes `admin\n<password>\n` to this file in the data
+# folder (mode 600, owner `ptt`, deleted at the first sign-in) and logs only the notice line
+# (ops #1737). The file is read only when the journal since this start holds the notice, so a second
+# Deploy never shows an old password again.
+INITIAL_PW_FILE = DATA_DIR + '/initial_admin_password.txt'
+_PW_NOTICE = 'Initial dashboard login: admin'
+_PW_FILE_RE = re.compile(r'\Aadmin\n([0-9A-Za-z]{8,128})\s*\Z')
 
 
 def parse_initial_password(journal_text):
     """The one-time admin password the app prints at its first start (server.go), or ''.
     Ryan's README says admin/admin; that is wrong, the real one is random and forced to change."""
     m = _PW_RE.search(journal_text or '')
+    return m.group(1) if m else ''
+
+
+def parse_initial_password_file(text):
+    """The one-time admin password from `initial_admin_password.txt` (v4.15.0 and later), or ''."""
+    m = _PW_FILE_RE.match(text or '')
     return m.group(1) if m else ''
 
 
@@ -546,7 +559,14 @@ def capture_initial_password(ctx, since=None):
     if since:
         argv += ['--since', since]
     r = subprocess.run(ctx['_sudo_wrap'](argv), capture_output=True, text=True, timeout=30)
-    return parse_initial_password(r.stdout)
+    pw = parse_initial_password(r.stdout)
+    if not pw and _PW_NOTICE in (r.stdout or ''):
+        try:
+            pw = parse_initial_password_file(ctx['_read_priv'](INITIAL_PW_FILE))
+        except Exception as e:
+            _LOG.error('MeshRelay: could not read the first admin password file: %s', e)
+            pw = ''
+    return pw
 
 
 def get_version_info(ctx):

@@ -1611,3 +1611,46 @@ def test_update_writes_the_phone_login_filter_again_and_never_fails_on_it(cbox):
         raise RuntimeError('fail2ban gone')
     ctx['_f2b_arm_meshrelay_jail'] = boom
     assert M.update(ctx, plog=cbox.logs.append)['success'] is True
+
+
+# ── ops #1737: v4.15.0 keeps the first admin password in a file, not in the journal ───────────
+
+V4150_JOURNAL = ("2026/12/03 12:00:00 ==============================================================\n"
+                 "2026/12/03 12:00:00 Initial dashboard login: admin, with the one-time password in "
+                 "/var/lib/meshrelay/initial_admin_password.txt\n")
+
+
+def _capture(box, journal, pw_file=None):
+    box.files = dict(box.files)
+    if pw_file is not None:
+        box.files[M.INITIAL_PW_FILE] = pw_file
+    ctx = dict(box.ctx(), _sudo_wrap=lambda argv: list(argv))
+    return ctx
+
+
+def test_first_admin_password_is_read_from_the_v4150_file_when_the_journal_has_the_notice(box, monkeypatch):
+    ctx = _capture(box, V4150_JOURNAL, 'admin\n0123456789abcdef0123456789abcdef\n')
+    monkeypatch.setattr(M.subprocess, 'run', lambda argv, **kw: types.SimpleNamespace(stdout=V4150_JOURNAL, returncode=0))
+    assert M.capture_initial_password(ctx, since='2026-12-03 11:59:00') == '0123456789abcdef0123456789abcdef'
+
+
+def test_the_v4150_password_file_is_not_read_without_the_notice_of_this_start(box, monkeypatch):
+    """A second Deploy while the file still exists (nobody signed in yet) must not show it again."""
+    reads = []
+    ctx = dict(box.ctx(), _sudo_wrap=lambda argv: list(argv),
+               _read_priv=lambda p: (reads.append(p) or 'admin\n0123456789abcdef\n'))
+    monkeypatch.setattr(M.subprocess, 'run', lambda argv, **kw: types.SimpleNamespace(stdout='listening\n', returncode=0))
+    assert M.capture_initial_password(ctx, since='2026-12-03 12:05:00') == '' and reads == []
+
+
+@pytest.mark.parametrize('text', ['', 'admin\n', 'root\nabcdefgh1234\n', 'admin\nshort\n', 'admin\nab cd ef gh ij\n', 'admin\n' + 'a' * 200 + '\n'])
+def test_a_password_file_that_does_not_look_right_gives_nothing(text):
+    assert M.parse_initial_password_file(text) == ''
+
+
+def test_a_password_file_that_cannot_be_read_gives_nothing_and_never_raises(box, monkeypatch):
+    def deny(p):
+        raise PermissionError(p)
+    ctx = dict(box.ctx(), _sudo_wrap=lambda argv: list(argv), _read_priv=deny)
+    monkeypatch.setattr(M.subprocess, 'run', lambda argv, **kw: types.SimpleNamespace(stdout=V4150_JOURNAL, returncode=0))
+    assert M.capture_initial_password(ctx, since='x') == ''
