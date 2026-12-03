@@ -95,6 +95,7 @@
 <div id="update-status" style="display:none;margin-top:12px;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-secondary)"></div>
 {% from '_module_result.html' import last_update_result %}{{ last_update_result('takportal') }}
 </div>
+{% include '_hands_off_card.html' %}
 <div id="portal-auth-card" style="display:none;background:var(--bg-card);border:1px solid var(--red);border-radius:12px;padding:16px 20px;margin-bottom:24px">
 <div style="font-weight:600;color:var(--red);margin-bottom:8px">&#9888; TAK Portal login is turned off: every signed-in user is a Global admin</div>
 <div style="font-size:13px;color:var(--text-secondary);margin-bottom:12px">TAK Portal's "Portal authentication" setting is off. With it off, TAK Portal gives full Global admin access to anyone who signs in through Authentik. This usually happens when TAK Portal's settings were reset to its defaults. <b>Press the button</b> to turn it back on. TAK Portal restarts (about 30 seconds); nothing else in it changes.</div>

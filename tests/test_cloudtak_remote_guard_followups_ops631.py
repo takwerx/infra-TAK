@@ -67,7 +67,7 @@ def _guard_script(name, ports, ips):
     for node in TREE.body:
         if isinstance(node, ast.FunctionDef) and node.name == '_docker_port_guard_files':
             exec(ast.get_source_segment(APP, node), ns)
-        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') == '_PORT_GUARD_NAME_RE':
+        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') in ('_PORT_GUARD_NAME_RE', '_DOCKER_NOT_BRIDGE_SH'):
             exec(ast.get_source_segment(APP, node), ns)
     return ns['_docker_port_guard_files'](name, ports, ips)[0]
 
@@ -105,7 +105,8 @@ def fake_iptables(tmp_path):
         # these tests are about the IPv4 rules: take the kernel's IPv6 marker out of the picture
         # (the IPv6 half is covered in test_docker_port_guard_ipv6_ops672.py)
         script.write_text(_guard_script(name, ports, ['203.0.113.10']).replace(
-            '/proc/net/if_inet6', str(tmp_path / 'no-ipv6')))
+            '/proc/net/if_inet6', str(tmp_path / 'no-ipv6')).replace(
+            '/sys/class/net', str(tmp_path / 'no-net')))  # ops #1628: not this host's interfaces
         r = subprocess.run(['sh', str(script)], env=env, capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
         return state.read_text().splitlines()

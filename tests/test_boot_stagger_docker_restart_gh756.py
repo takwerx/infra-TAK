@@ -153,6 +153,7 @@ def _run_writer(write_priv, BrokerError=Exception):
           '_sudo_wrap': lambda a: a, '_takportal_dir': lambda: '/root/TAK-Portal',
           '_takportal_project_containers': lambda all_states=True: [{'name': n} for n in CONTAINERS if 'portal' in n],
           '_write_priv': write_priv, 'BrokerError': BrokerError,
+          '_module_hands_off': lambda key, settings=None: False,   # ops #1273: no module is hands off here
           '_run_priv_chain': lambda *a, **k: chains.append(a)}
     names = [n for n in UNIT_NAMES if re.search(rf'^(def )?{n}\b', APP, re.M)]
     exec(_cut(*names, '_update_boot_stagger_service'), ns)

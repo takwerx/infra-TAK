@@ -59,6 +59,33 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-11-26 on nuc (Rocky 9, non-root console, Authentik compose `--save 60 1`): Redis 8.12.0 saves an 89-byte RDB v17 `dump.rdb` on stop even with no keys. Redis 8.10.3 started on that volume exits at once with `Can't handle RDB format version 17` and restarts in a loop. Moving `dump.rdb` aside starts 8.10.3 empty and healthy. Authentik server, worker and LDAP stay healthy the whole time.
 - ✅ verified 2026-11-26 on nuc: with a file other than `dump.rdb` in `/data`, the image's entrypoint logs `Unknown file ... found in data dir. Permissions will not be modified.` Redis starts normally.
 - So infra-TAK never pins a floating Redis tag to a version older than the one the box ran (ops #1306, infra-TAK #759).
+- ✅ verified 2026-11-30 on nuc (Rocky 9.9, SELinux Enforcing, non-root console): a box on the exact old pin `redis:8.10.3-alpine` holding an RDB v15 dump (REDIS0015) moves to `redis:8.12.0-alpine` when the console starts on the 8.12.0 pin (ops #1525). Redis recreates in about a minute, is healthy, and the key written by 8.10.3 is still there.
+- ✅ verified 2026-11-30 on test6 (Ubuntu 24.04), nuc and aws-arm (aarch64): a floating `redis:alpine` that already runs 8.12.0 (RDB v17) is set to `redis:8.12.0-alpine` with its keys kept. `redis:8.12.0-alpine` has linux/arm64 and runs on aws-arm.
+- ✅ verified 2026-11-30 on test6 and aws-arm: the WebODM broker (`wo_broker`) has no volume. Its `/data` is in the container's own layer, so a recreate on a new image starts with no dump. Rolling the console back to a release that pins 8.10.3 recreates `wo_broker` on 8.10.3 and it starts clean; the worker reconnects (`celery inspect ping` answers). `docker restart` keeps the same container and its dump.
+- ✅ verified 2026-11-30 on test6: rolling the console back to 10.4.10 leaves Authentik's redis on the exact `8.12.0-alpine` tag (that release leaves a newer exact tag alone) and keeps its data.
+
+## Docker: bridge interface names, and what the DOCKER-USER chain sees (ops #1628)
+
+**Source (official):** https://docs.docker.com/engine/network/packet-filtering-firewalls/ (the DOCKER-USER chain), https://docs.docker.com/engine/network/drivers/bridge/#options (`com.docker.network.bridge.name`), https://docs.docker.com/reference/cli/docker/network/inspect/.
+
+- The bridge of the default network is `docker0`. The bridge of any other bridge network is `br-` plus the first 12 characters of the network id, unless the network sets `com.docker.network.bridge.name` (infra-TAK's ETL runner does: `br-cloudtak-etl`).
+- ✅ verified 2026-12-01 on fresh-install remote hosts, Ubuntu 22.04 and Rocky 9.9, Docker 29.10.1: `docker network inspect -f '{{.Id}} {{index .Options "com.docker.network.bridge.name"}}' <ids>` prints the id and the name for the default network and for a network made with `-o com.docker.network.bridge.name=...`, and the id alone for the others. Each `br-<12>` built from an id was a real interface.
+- An iptables rule `-i br-+` takes every interface whose name starts with `br-`. A bridge an operator made has such a name too. Only Docker can say which bridges are its own, so the port guard asks it (`_docker_port_guard_files`).
+- ✅ verified 2026-12-01, same hosts: Docker 29.10.1 does not turn bridge netfilter on (`/proc/sys/net/bridge/bridge-nf-call-iptables` does not exist), so traffic between two containers of one network does not pass DOCKER-USER there. Not checked on an older Docker; treat it as passing DOCKER-USER there until someone looks.
+- ✅ verified 2026-12-01 on the Rocky 9.9 host with firewalld running: `firewall-cmd --reload` leaves a chain that DOCKER-USER jumps to, and the jumps, in place.
+- ✅ verified 2026-12-01 on both: iptables rules are gone after a reboot, and Docker has published its ports before a unit ordered `After=docker.service` runs. The port guard unit ran 3 to 4 s after Docker became active.
+- ✅ verified 2026-12-01 on the Ubuntu 22.04 host: Docker published the Authentik LDAP ports 389 and 636 on IPv4 and on `[::]`, and 9090, 1880 and 8765 on IPv4 only.
+
+## ufw: rules that go by interface, and Docker with its `iptables` setting off (ops #1638)
+
+**Source (official):** https://manpages.ubuntu.com/manpages/jammy/en/man8/ufw.8.html (rule syntax, `ufw show`, `ufw delete`), https://docs.docker.com/engine/network/packet-filtering-firewalls/ (what Docker does to iptables, and what changes with `"iptables": false`).
+
+- ✅ verified 2026-12-01 on a fresh-install remote host, Ubuntu 22.04, ufw 0.36.1, Docker 29.10.1: ufw checks its rules in the order they were added, and a new rule goes to the END of the list. A rule that is already there is skipped (`Skipping adding existing rule`), so it keeps its old place. To move a rule below another one, delete it and add it again.
+- ✅ verified, same host: `ufw delete deny in on NAME to 0.0.0.0/0 port 389,636,9090 proto tcp` takes the rule out. `ufw show added` prints that rule as `ufw deny in on NAME to any port 389,636,9090 proto tcp` (`to any`, not `to 0.0.0.0/0`), so a reader of `ufw show added` must match `to any`. `ufw status` lists it once, with no `(v6)` twin.
+- ✅ verified, same host: `ufw allow in on br-+ ...` becomes `-A ufw-user-input -i br-+ -p tcp -m multiport --dports ... -j ACCEPT`, and `ufw deny in on br-test ...` becomes the same line with `-j DROP`. The DROP line sits above the ACCEPT lines when the deny was added after the allow rules were deleted and added again.
+- ✅ verified, same host, with `"iptables": false` in `/etc/docker/daemon.json` and `systemctl restart docker`: Docker's published ports (9090, 389, 636) are still bound on `0.0.0.0`. A host on a Linux bridge `br-test` that has an address on the box reached them, and only the ufw rules decided it: open with `allow in on br-+`, refused with `deny in on br-test` above it. The port lock (DOCKER-USER) did not take part. With Docker's normal setting the same packet is NATed to the container and the port lock decides (it refused the stranger, after its unit had run once more so it knew the bridge). Not checked: whether Docker removes the rules it wrote before the restart (the DOCKER-USER chain and its jumps from the earlier run were still there).
+- ✅ verified, same host, with `"iptables": false`: the Authentik containers start and a container calling the box's own address on 9090 reaches it through `-i br-+` (HTTP 200).
+- The port lock lists the bridges when its script runs (boot, `systemctl restart infratak-port-guard-NAME`, Update config). A bridge an operator makes later is not refused by the lock until the script runs again. The ufw rules have the same limit: they are written by Deploy and Update config.
 
 ## TAK Server Docker bundle: database volume layout and the update order (ops #1326)
 
@@ -79,6 +106,38 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - Why: infra-TAK pins `stream.<fqdn>` to the box in the media container (`_cloudtak_stream_host_pin`, ops #560) and the standalone MediaMTX lets only the CloudTAK Docker network read without a password. The bare `<fqdn>` leaves the box and comes back from another address (401) or not at all.
 - Rule for our code: any video link infra-TAK writes for CloudTAK or ATAK uses the media server's name from `_get_service_domain(settings, 'mediamtx')` (or `tak_video_restreamer`), never `settings['fqdn']`. The TAK Simulator wrote the bare name until ops #1424.
 - Not verified: a link that uses the box's IP address instead of a name (no-domain boxes), pulled by CloudTAK. The exact reason the bare name fails (401 or no return) was not separated; the symptom and the cure were.
+
+## CloudTAK 14.6.0: "Go Live" (personal stream) and why infra-TAK stops at 14.5.2 (ops #1523)
+
+**Source (official):** CloudTAK 14.6.0 release notes (Nov 30, 2026) and `api/stateless/routes/video-lease.ts` (`POST /api/video/lease`, personal stream leases with a read login and a publish login).
+
+- ✅ verified 2026-12-01 on fresh-install ubuntu-22.04 with real headless Chrome and a fake camera: the lease answer gives the browser `https://video.<domain>:8889/<path>` as the WHIP address. Nothing listens on 8889 on an infra-TAK box (the media container publishes 8888, 9997, 11935, 18554 and UDP 18890; Caddy has no 8889 host; upstream's compose file does not publish it either). The green "Go Live" button shows "Retrying: media server did not answer in time". A phone can still publish over RTSP, RTMP or SRT.
+- ✅ verified 2026-12-01 (4 runs, also after a page reload): after "Stop Streaming" the lease is deleted, but the user's position report keeps `<__video url="rtsp://USER:PASS@host:18554/PATH"/>` every 5 s (read in TAK Server's database). Other users keep seeing a dead camera link on that marker. A phone that dies without Stop leaves its lease for 12 hours. Cause read in the code, not proven: the saved self position keeps its old `video` field.
+- ✅ verified 2026-12-01: the read login of a personal lease is the only login that reads (no login, a wrong password and the publish login all get nothing), and an infra-TAK camera still plays in CloudTAK after the `video/lease` change.
+- Our code: `CLOUDTAK_MAX_VERSION` (`app.py`) keeps Deploy and the Update button on 14.5.2. A box that already runs 14.6.0 is not moved back (it holds migration 0234): the console shows no update, and Update and Deploy end with "newer than the version we test". Raise the ceiling only after upstream fixes the Stop bug and the Go Live port is decided.
+- Not verified: a phone on the Android or iOS CloudTAK app (only Chrome was used).
+
+## TAK Server 5.8 two-server database move: what TAK's scripts do to PostgreSQL's config (ops #1645, infra-TAK #886)
+
+**Source (official):** the 5.8 `takserver-database` package itself: `/opt/tak/db-utils/upgrade-db.sh` and `/opt/tak/db-utils/takserver-setup-db.sh` (TAK Server 5.8 Configuration Guide, database upgrade). https://www.postgresql.org/docs/current/app-pgupgrade.html
+
+- On Debian `upgrade-db.sh` runs `pg_upgradecluster -m upgrade 15 main`. That alone KEEPS non-default settings, including infra-TAK's `# infra-TAK-dbtls` lines. Then `takserver-setup-db.sh` moves the new cluster's `postgresql.conf` and `pg_hba.conf` aside (`*.backup-<time>`), copies TAK's own two files over them, and sets both to `postgres:postgres` mode 0600. That is what removes the TLS lines and puts TAK's `host all martiuser 0.0.0.0/0 md5` rule back. ✅ verified 2026-12-01 on an Azure Ubuntu 22.04 box (PostgreSQL 15.x to 18.7, TAK 5.8-RELEASE105 package files).
+- The old cluster's files (`/etc/postgresql/15/main/postgresql.conf`, data directory 0700) stay readable by `postgres` and root only. A console that reaches Server One as a sudo user (not root) must read them with `sudo`; a plain `grep -l ... 2>/dev/null` prints nothing and looks like "no TLS to carry". ✅ verified 2026-12-01 (same box, user with `NOPASSWD: ALL`).
+- `psql "sslmode=require"` against the new cluster before the TLS lines return answers `server does not support SSL, but SSL was required`, which is what TAK logs. ✅ verified 2026-12-01.
+- ✅ verified 2026-12-02 on a fresh-install two-VM pair (AWS Ubuntu 22.04, TAK 5.7-RELEASE43 core and database; Server One's SSH user a non-root user with `NOPASSWD: ALL`): the console's Update TAK Server with the 5.8-RELEASE105 core and database packages took the guided two-server migration; the new PostgreSQL 18 cluster ended with `ssl = on` and TAK Server held 4 TLS connections to it.
+- Not tested: the RHEL layout (`/var/lib/pgsql/N/data`), which uses `pg_upgrade` directly and the same file modes.
+
+## MediaMTX 1.22.0: what a customer's config and our readers meet (ops #1643)
+
+**Source (official):** the v1.22.0 release notes (https://github.com/bluenviron/mediamtx/releases/tag/v1.22.0) and the source at the v1.21.4 and v1.22.0 tags (`internal/conf/conf.go`, `internal/conf/path.go`, `internal/core/path.go`, `api/openapi.yaml`).
+
+- ✅ verified 2026-12-01 on fresh-install ubuntu-22.04, rocky-9 (SELinux Enforcing) and ubuntu-22.04-arm64 (editor v2.1.22, infra-TAK config): the editor's Upgrade button installs upstream's newest release, not our pin (`upgrade_mediamtx` reads `releases/latest`). A box on 1.21.4, 1.21.1, 1.20.0 or 1.19.3 went to 1.22.0 with a stream running; RTSP, HLS and SRT viewers got frames and the config file was byte for byte unchanged. Our pin (`MEDIAMTX_VETTED_RELEASE`) only decides what a FRESH install and the TVR image get.
+- ✅ verified 2026-12-01: `apiAllowOrigins`, `metricsAllowOrigins` and `pprofAllowOrigins` are deprecated but still read; 1.22.0 logs a warning only when the list is NOT empty (`conf.go`: `len(*conf.APIAllowOrigins) != 0`). Our `apiAllowOrigins: []` is silent. `hlsAllowOrigins` and `webrtcAllowOrigins` are not deprecated.
+- ✅ verified 2026-12-01: `readers` in `/v3/paths/list` and `/v3/paths/get` is deprecated in the OpenAPI file but still returned in 1.22.0, next to the new `readerCount`. The MediaMTX web editor (viewer counts) and TAK Video Restreamer (`app/api/streams.py`) read `readers`; both still work. They must move to `readerCount` (or `/v3/paths/readers/list`) before upstream removes the field. The Authentik overlay (`mediamtx_ldap_overlay.py`) reads only `items`, `name`, `ready`, `available`.
+- ✅ verified 2026-12-01 (23 config variants, each started in its own network namespace with both binaries): 1.22.0 REJECTS three configs that 1.21.4 accepted: a `sourceRedirect` with `user:password@`, a `sourceRedirect` with an UPPERCASE scheme, and a `fallback` with `user:password@`. Everything else tried behaved the same (our generated configs, `apiAllowOrigin` (singular), `["*"]` origins, recordPath variants, an empty `srtReadPassphrase`). Neither the console nor the editor writes a redirect or a fallback, so only a hand edit is affected.
+- ✅ verified 2026-12-01: when 1.22.0 rejects the config, the editor's Upgrade rolls back by itself ("did not stay running ... Rolled back to v1.21.4, which is running again"), the config file is as it was, and the old version runs.
+- The `recordPath without '%z'` warning also appears in 1.21.4 (same lines in `internal/conf/path.go`); the editor's recordPath has no `%z`. It is a log line, not an error.
+- On a box with Guard Dog's boot sequencer, MediaMTX is stopped about 35 seconds after boot on purpose (`tak-boot-sequencer.sh`) and is back about 5 minutes later; a check right after a reboot sees it inactive.
 
 ## CloudTAK: documentation site
 

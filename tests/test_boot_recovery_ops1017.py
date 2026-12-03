@@ -79,7 +79,8 @@ class Sys:
 
 def load(**extra):
     ns = {'subprocess': subprocess, 'time': time, 'datetime': datetime.datetime, 'socket': socket,
-          'threading': threading, '_sudo_wrap': lambda c: c, 're': re}
+          'threading': threading, '_sudo_wrap': lambda c: c, 're': re,
+          '_hands_off_container': lambda n: False}     # ops #1273: no module is hands off here
     ns.update(extra)
     exec(compile(_block(), 'app-block', 'exec'), ns)
     return ns

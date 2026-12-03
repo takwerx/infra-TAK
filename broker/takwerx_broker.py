@@ -541,6 +541,8 @@ PATH_ALLOW_READONLY = (
 PATH_ALLOW_EXACT = (
     '/etc/fstab',
     '/etc/sysctl.conf',        # vm.overcommit_memory persistence (Redis BGSAVE fix)
+    '/etc/modprobe.d/99-infra-tak-hardened.conf',   # ops #1103 W8: nine `install NAME /bin/true`
+                                                    # lines and nothing else (_check_modprobe_write)
     '/etc/docker/daemon.json',
     '/swapfile',
     '/usr/sbin/ufw',            # ufw->firewalld shim (RHEL); see _check_install
@@ -785,6 +787,7 @@ PATH_CLASS = {
     '/var/lib/infratak-os-upgrade.sh': DEST_ASSET,
     '/etc/default/takserver': DEST_VALIDATED,
     '/etc/wireguard/wg0.conf': DEST_VALIDATED,
+    '/etc/modprobe.d/99-infra-tak-hardened.conf': DEST_VALIDATED,   # enforced: _check_modprobe_write
 }
 PATH_CLASS.update({d: DEST_DATA for d in ROOT_MODULE_DIRS + HOME_MODULE_DIRS})   # until W3
 # Classed, but the class rule is not enforced yet: W2 part 2 = verified assets
@@ -1266,10 +1269,37 @@ def _check_unit_write(path, content, mode):
                 raise Denied('unit: debug-shell not allowed')
 
 
+# ops #1103 W8: modprobe reads /etc/modprobe.d as root, and an `install NAME COMMAND` line
+# RUNS the command as root the next time something loads NAME. So the console may write exactly
+# one file there, and every line in it is either a comment or `install NAME /bin/true` for a
+# module on this list (file systems and protocols nothing of ours uses). Nothing else.
+MODPROBE_HARDEN_PATH = '/etc/modprobe.d/99-infra-tak-hardened.conf'
+MODPROBE_HARDEN_MODULES = frozenset({
+    'cramfs', 'freevxfs', 'hfs', 'hfsplus', 'jffs2', 'dccp', 'sctp', 'rds', 'tipc'})
+_MODPROBE_HARDEN_LINE_RE = re.compile(r'^install ([a-z0-9_]+) /bin/true$')
+
+
+def _check_modprobe_write(content):
+    text = content.decode('utf-8', 'replace') if isinstance(content, (bytes, bytearray)) else str(content)
+    if len(text) > 4096:
+        raise Denied('modprobe: file too long')
+    for ln in text.split('\n'):
+        t = ln.strip()
+        if not t or t.startswith('#'):
+            continue
+        m = _MODPROBE_HARDEN_LINE_RE.fullmatch(ln)
+        if not m or m.group(1) not in MODPROBE_HARDEN_MODULES:
+            raise Denied('modprobe: only `install NAME /bin/true` for the hardening list: %r' % t[:60])
+
+
 def _check_validated_write(req):
     """ops #645 W2: the `write` op into a validated destination whose parser is
     built. Others pass for now (PATH_CLASS_PENDING says which part brings them)."""
     p = _abs(req.get('path'))
+    if p == MODPROBE_HARDEN_PATH:
+        if req.get('mode', 'w') not in ('w', 'wb'):
+            raise Denied('modprobe: write (not append) only')
+        _check_modprobe_write(base64.b64decode(req.get('content_b64') or ''))
     if _in_unit_dir(p):
         _check_unit_write(p, base64.b64decode(req.get('content_b64') or ''),
                           req.get('mode', 'w'))
@@ -5685,6 +5715,25 @@ TAKPORTAL_DOCKER_FEATURE_FILE = os.path.join('services', 'takServerMode.service.
 #             separately, not blockers): `reclaim` does `mkdir -p` and `chown -R` below a checkout
 #             the portal user owns (accepted in ops #295), and `rebuild` lets the portal user build
 #             from compose files it owns.
+#   77220d3a… TAK Portal main 2b21127 (prints version 11; no TAK Portal release carries it yet).
+#             Helper version 10 (52bf1a50…, TAK Portal 2.1.0 and 2.1.1) stays UNPINNED: its
+#             `rm-plugin` runs `git` as root in the CloudTAK checkout the portal user owns, so a
+#             core.fsmonitor the user planted in .git/config ran as root (shown on a box; TAK Portal
+#             advisory GHSA-7wjj-vv5r-f949). The first draft that printed version 11 (d81cc43c…) is
+#             not pinned either. Diff v5 to v11 read in full by the ops worker Wed Dec 2, 2026
+#             (ops #1631): (1) git now only runs through run_as_owner_of (setpriv to the owner of
+#             .git, env -i), never as root in a user-owned repo; (2) reclaim, rm-plugin and
+#             install-plugin never act on a checkout path by name: they resolve the checkout, cd into
+#             each folder with enter_dir_below (refuses links, checks where it landed) and then act
+#             on "./name"; install-plugin copies with tar from inside the staging folder to inside
+#             the target; (3) rm-plugin keeps folders CloudTAK itself tracks; (4) new verb
+#             `cloudtak-api` (fixed path, root-owned chain, mode 0600 or tighter, opens once then
+#             checks the open file; infra-TAK does not use it, the token goes in through the portal's
+#             own settings). No new caller input or privilege. Box test on Ubuntu 24.04: the helper
+#             test fails on v10 (git ran as root, links followed) and v5 (links followed, CloudTAK
+#             folders deleted) and passes on v11. Residual, not an infra-TAK state: a root-owned .git
+#             holding a config file the portal user can write still runs git as root; reported to
+#             TAK Portal. Security review: pending (ops #1631).
 TAKPORTAL_HELPER_SHA256 = frozenset({
     'c240a12aa8978e106c94c0303a0e116f3e08dff0ba7c6a9273c0422ad92e3bb4',
     '4d093f4b834bda8ad712c5df4155929dd9b40f4d14ecded0cdd01b84d14c4559',
@@ -5693,6 +5742,7 @@ TAKPORTAL_HELPER_SHA256 = frozenset({
     'd6e9238bbc09f6dda594f5e365b3daaf32a225a42f1bf0ad46201a4dc794ac04',
     '4dfeacd03abfb6c3b41add51936255e48fdf370988891d0b65f66ac5db4234e3',
     '11b953ada3cfe5dad8c37ec599fa759449841e8afef9ff7de7aeef025e00bd30',
+    '77220d3afaaabef5bbbf31a716afc8372438fa84fd06bc2fb993e4ae4aa58c77',
 })
 # 'status' is read-only and exists because the console CANNOT read the grant
 # itself: /etc/sudoers.d/ is deny-listed for reads as well as writes, and on a

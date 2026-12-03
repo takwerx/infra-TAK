@@ -483,4 +483,4 @@ def test_6_the_guard_runs_before_anything_is_checked_out():
     local = src.index('_cloudtak_version_is_newer(_dv_now, release_tag)')
     assert local < src.index('if os.path.exists(cloudtak_dir):')
     remote = src.index('_cloudtak_version_is_newer(_rv_now, remote_release_tag)')
-    assert remote < src.index('prep_cmd = _cloudtak_remote_reclone_sh(remote_release_tag)')
+    assert remote < src.index('prep_cmd = _cloudtak_remote_reclone_sh(remote_release_tag, _src)')

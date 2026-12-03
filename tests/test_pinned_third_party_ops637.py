@@ -262,7 +262,7 @@ def test_the_ratchet_catches_each_kind_of_floating_reference():
     for name, line in bad.items():
         assert re.search(_PATTERNS[name], line, re.I if name != 'ref-const' else 0), name
     good = ["git clone --depth 1 --branch v1.2.3 https://x/y.git", 'EDITOR_REF = "v2.1.14"',
-            "    image: docker.io/library/redis:8.10.2-alpine", "pip3 install Flask==3.1.3",
+            "    image: docker.io/library/redis:8.12.0-alpine", "pip3 install Flask==3.1.3",
             "url = 'https://raw.githubusercontent.com/o/r/8d39e26d81601e107873ca8c81b4a8076bb2e028/a.py'"]
     for line in good:
         assert not any(re.search(p, line, re.I) for n, p in _PATTERNS.items() if n != 'ref-const'), line
