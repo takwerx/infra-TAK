@@ -20,9 +20,11 @@ MEDIAMTX_ENSURE_OVERLAY_SCRIPT, run by a test-side runner that does not use the 
 import ast
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
+import types
 
 import pytest
 
@@ -276,11 +278,47 @@ def test_after_prestart_equals_what_the_unit_script_leaves(tmp_path):
     assert fn(want) == want, 'the start-up script is a no-op on a file it already patched'
 
 
+def _prestart_fn_in_private_tmp(tmp_path):
+    """ops #1735: the same function, but its temp folders are made inside a folder only this test
+    owns. CI runs pytest with -n 2, so a test beside this one can make its own mtx-preview-* folder
+    in the shared system temp folder at any moment; a before/after listing of that shared folder
+    then differs for a reason that has nothing to do with this function. The stand-in is local to
+    the function's own globals, so no other test sees it (no process-wide tempfile patch)."""
+    fn, ns = _prestart_fn()
+    private = tmp_path / 'private-tmp'
+    private.mkdir()
+    ns['tempfile'] = types.SimpleNamespace(
+        mkdtemp=lambda prefix='tmp': tempfile.mkdtemp(prefix=prefix, dir=str(private)))
+    return fn, ns, private
+
+
 def test_after_prestart_touches_nothing_outside_its_own_folder(tmp_path):
-    fn, _ = _prestart_fn()
-    before = set(pathlib.Path(tempfile.gettempdir()).glob('mtx-preview-*'))
+    fn, _, private = _prestart_fn_in_private_tmp(tmp_path)
     fn(FETCHED)
-    assert set(pathlib.Path(tempfile.gettempdir()).glob('mtx-preview-*')) == before, 'the temp folder is removed'
+    assert list(private.iterdir()) == [], 'the temp folder is removed'
+
+
+def test_after_prestart_ignores_a_preview_folder_another_test_makes_at_the_same_time(tmp_path):
+    """ops #1735 proof: a second test makes its own mtx-preview-* folder in the shared system temp
+    folder while the function runs (here from inside the start-up script run, the worst moment).
+    The old check listed the shared folder before and after and failed on that stranger. This one
+    looks only at its own folder, so it passes, and the stranger's folder is left untouched."""
+    fn, ns, private = _prestart_fn_in_private_tmp(tmp_path)
+    stranger = []
+    real_run = subprocess.run
+
+    def run_while_a_stranger_works(*a, **kw):
+        stranger.append(pathlib.Path(tempfile.mkdtemp(prefix='mtx-preview-x')))
+        return real_run(*a, **kw)
+
+    ns['subprocess'] = types.SimpleNamespace(run=run_while_a_stranger_works)
+    try:
+        assert fn(FETCHED)
+        assert list(private.iterdir()) == [], 'the temp folder is removed'
+        assert stranger and stranger[0].is_dir(), 'the other test\'s folder is not touched'
+    finally:
+        for p in stranger:
+            shutil.rmtree(p, ignore_errors=True)
 
 
 def test_after_prestart_refuses_when_the_remote_flag_is_set(monkeypatch):
