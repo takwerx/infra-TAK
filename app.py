@@ -32978,6 +32978,18 @@ def guarddog_uninstall():
         subprocess.run(_sudo_wrap(['systemctl', 'disable', t]), capture_output=True, timeout=5)
     subprocess.run(_sudo_wrap(['systemctl', 'stop', 'tak-health.service']), capture_output=True, timeout=5)
     subprocess.run(_sudo_wrap(['systemctl', 'disable', 'tak-health.service']), capture_output=True, timeout=5)
+    # ops #1667: units the deploy writes that Disable and Enable do not manage. Left behind, each one
+    # points at a script this route deletes: tak-metrics-collector has Restart=always and restarts every
+    # few seconds for ever; tak-post-start and takrestartwatch are enabled boot oneshots and show `failed`
+    # at every boot; takwerx-setup-ap is the Setup AP start/stop handle (its ExecStop gives the box its
+    # wifi back, so it is stopped here, while the scripts still exist); takremotedbauthguard.timer is
+    # written on two-server boxes and restarted by every console update. Stopped and disabled here, their
+    # files removed below, the scripts last. Nothing else is touched: Disable and Enable leave these alone.
+    extra_units = ['tak-metrics-collector.service', 'tak-post-start.service', 'takrestartwatch.service',
+                   'takwerx-setup-ap.service', 'takremotedbauthguard.timer']
+    for u in extra_units:
+        subprocess.run(_sudo_wrap(['systemctl', 'stop', u]), capture_output=True, timeout=30)
+        subprocess.run(_sudo_wrap(['systemctl', 'disable', u]), capture_output=True, timeout=5)
     services_extra = ['tak8089guard.service', 'takoomguard.service', 'takdiskguard.service', 'takdiskioguard.service', 'takdbguard.service',
                       'takcotdbguard.service', 'taknetguard.service', 'takprocessguard.service', 'takcertguard.service',
                       'takintcaguard.service', 'takremotedbauthguard.service',
@@ -32986,9 +32998,10 @@ def guarddog_uninstall():
     # service file goes too (taken from the timer name, so a timer added to the list is never left
     # behind), plus the client-gate sweep service, which has no timer.
     services_extra = sorted(set(services_extra)
-                            | {t[:-len('.timer')] + '.service' for t in timers}
+                            | {t[:-len('.timer')] + '.service' for t in timers + extra_units if t.endswith('.timer')}
+                            | {u for u in extra_units if u.endswith('.service')}
                             | {'takclientgatesweep.service'})
-    for name in timers + services_extra:
+    for name in timers + [u for u in extra_units if u.endswith('.timer')] + services_extra:
         # v10.0.5 non-root: /etc/systemd/system is root-owned — remove via broker.
         subprocess.run(_sudo_wrap(['rm', '-f', os.path.join('/etc/systemd/system', name)]), capture_output=True)
     if os.path.exists('/opt/tak-guarddog'):
