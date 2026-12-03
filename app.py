@@ -32679,6 +32679,77 @@ def _guarddog_is_enabled():
     r = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', 'tak8089guard.timer']), capture_output=True, text=True, timeout=5)
     return r.returncode == 0 and r.stdout.strip() == 'enabled'
 
+
+# ops #1665: a console start must not undo the Disable button. The start-up steps used to
+# `systemctl enable --now` a Guard Dog timer with no check that Guard Dog is switched on, so after
+# Disable the next console start (Update Now, a reboot, any restart) turned some timers back on.
+# Timers a start-up step may still turn on while Guard Dog is switched off: the 8089 gate release
+# is not a monitor. The boot sequencer closes port 8089 at every boot and this timer is what opens
+# it again, so a Disabled box that reboots must keep it.
+_GD_STARTUP_ALWAYS_ON_TIMERS = ('takclientgate.timer',)
+
+
+def _gd_startup_may_enable(unit):
+    """True when a console start may turn this Guard Dog timer on (ops #1665).
+    False when Guard Dog is switched off, or when that cannot be read: a start that wrongly
+    skips an enable is repaired by the next start (or the Enable button), a start that wrongly
+    enables undoes a Disable. Never raises."""
+    if unit in _GD_STARTUP_ALWAYS_ON_TIMERS:
+        return True
+    try:
+        return bool(_guarddog_is_enabled())
+    except Exception:
+        return False
+
+
+def _gd_startup_enable_timer(unit, changed=False):
+    """Console-start step: enable and start one Guard Dog timer, unless Guard Dog is switched off.
+
+    `changed` is True when this start just wrote the unit text (new or changed), as before: then the
+    timer is enabled and started. When the unit text did not change, the timer is enabled only if it
+    is not enabled yet, so a start that skipped the enable (the check said Guard Dog is off, or could
+    not be read) catches up on the next start. Returns a short reason; never raises."""
+    try:
+        if not _gd_startup_may_enable(unit):
+            return 'skipped: Guard Dog is switched off'
+        if not changed:
+            en = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', unit]),
+                                capture_output=True, text=True, timeout=5)
+            if (en.stdout or '').strip() in ('enabled', 'enabled-runtime'):
+                return 'already enabled'
+        r = subprocess.run(_sudo_wrap(['systemctl', 'enable', '--now', unit]),
+                           capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            return f"failed: {((r.stderr or r.stdout or 'unknown').strip())[:160]}"
+        return 'enabled and started'
+    except Exception as e:
+        return f'failed: {e}'
+
+
+def _gd_is_switched_off(settings=None):
+    """True when Guard Dog was deployed on this box and its timers are now switched off (the Disable
+    button), so an update must not turn them on (ops #1665). A box where Guard Dog was never
+    deployed to the end (no deployed version saved: a failed or half-finished install) is NOT
+    switched off: the update's re-deploy finishes it, as before. When the state cannot be read:
+    switched off (an update that skips an enable is repaired by the Enable button, one that enables
+    undoes a Disable). Never raises."""
+    try:
+        if not os.path.exists('/opt/tak-guarddog'):
+            return False
+        if not ((settings if settings is not None else load_settings()).get('guarddog_deployed_version') or '').strip():
+            return False
+        return not _guarddog_is_enabled()
+    except Exception:
+        return True
+
+
+def _gd_startup_log(unit, result, changed=False):
+    """One line in the console log for a start-up timer step (ops #1665). Quiet when nothing
+    happened: a timer that is already on, and a skip on a start that wrote nothing."""
+    if result == 'already enabled' or (result.startswith('skipped') and not changed):
+        return
+    print(f"Guard Dog: startup: {unit} {result}", flush=True)
+
 @app.route('/api/guarddog/disable', methods=['POST'])
 @login_required
 def guarddog_disable():
@@ -36565,8 +36636,12 @@ _CLIENT_GATE_UNITS = [
     ('takclientgatesweep.service', '[Unit]\nDescription=Guard Dog TAK client gate stale sweep (console startup)\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/tak-client-gate.sh sweep\n'),
 ]
 
-def run_guarddog_deploy(alert_email):
-    """Deploy Guard Dog: monitors + health endpoint. Requires TAK Server at /opt/tak. Alert email optional (alerts only when set)."""
+def run_guarddog_deploy(alert_email, keep_off=False):
+    """Deploy Guard Dog: monitors + health endpoint. Requires TAK Server at /opt/tak. Alert email optional (alerts only when set).
+
+    keep_off=True (ops #1665, the post-update re-deploy of a box whose Guard Dog is switched off): scripts and unit
+    files are still refreshed so Enable finds them, but no timer or the health service is turned on, except the
+    8089 gate release (_GD_STARTUP_ALWAYS_ON_TIMERS). The Guard Dog page's Update and Deploy buttons never set it."""
     def plog(msg):
         entry = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
         guarddog_deploy_log.append(entry)
@@ -37012,6 +37087,10 @@ def run_guarddog_deploy(alert_email):
         # gate and a locked-out fleet.
         timers.append('takclientgate.timer')
         timers.append('taksessionguard.timer')
+        if keep_off:
+            # ops #1665: Disable must hold across an update. Only the gate release is turned on.
+            timers = [t for t in timers if t in _GD_STARTUP_ALWAYS_ON_TIMERS]
+            plog("Guard Dog is switched off: monitor timers left off (Enable on the Guard Dog page turns them on)")
         for t in timers:
             re = subprocess.run(_sudo_wrap(['systemctl', 'enable', t]), capture_output=True, text=True, timeout=5)
             if re.returncode != 0:
@@ -37023,12 +37102,13 @@ def run_guarddog_deploy(alert_email):
                 plog(f"⚠ systemctl start {t} failed (continuing): {rs.stderr or rs.stdout or 'unknown'}")
         _guarddog_apply_diskio_timer(settings)
         _guarddog_sync_diskio_email_off_file(settings)
-        re = subprocess.run(_sudo_wrap(['systemctl', 'enable', 'tak-health.service']), capture_output=True, text=True, timeout=5)
-        if re.returncode != 0:
-            plog(f"✗ systemctl enable tak-health.service failed: {re.stderr or re.stdout or 'unknown'}")
-            guarddog_deploy_status.update({'running': False, 'error': True})
-            return
-        subprocess.run(_sudo_wrap(['systemctl', 'start', 'tak-health.service']), capture_output=True, timeout=5)
+        if not keep_off:
+            re = subprocess.run(_sudo_wrap(['systemctl', 'enable', 'tak-health.service']), capture_output=True, text=True, timeout=5)
+            if re.returncode != 0:
+                plog(f"✗ systemctl enable tak-health.service failed: {re.stderr or re.stdout or 'unknown'}")
+                guarddog_deploy_status.update({'running': False, 'error': True})
+                return
+            subprocess.run(_sudo_wrap(['systemctl', 'start', 'tak-health.service']), capture_output=True, timeout=5)
         if _GD_HEALTH_SCRIPT in changed:
             _gd_restart_health_endpoint()   # ops #815: `start` leaves a running one on the old code
         # v0.9.47: network/fanout metrics collector (always-on, like tak-health). Best-effort
@@ -37049,11 +37129,14 @@ def run_guarddog_deploy(alert_email):
         for f in ['process_alert_sent', 'disk_alert_sent', 'db_alert_sent', 'cotdb_alert_sent', 'network_alert_sent', 'cert_alert_sent']:
             p = os.path.join('/var/lib/takguard', f)
             subprocess.run(_sudo_wrap(['touch', p]), capture_output=True)
-        if not _guarddog_is_enabled():
+        if keep_off:
+            plog("✓ Scripts and unit files updated; Guard Dog stays switched off")
+        elif not _guarddog_is_enabled():
             plog("✗ Timers did not end up enabled; run Enable on the Guard Dog page or retry deploy.")
             guarddog_deploy_status.update({'running': False, 'error': True})
             return
-        plog("✓ Timers and health endpoint started")
+        else:
+            plog("✓ Timers and health endpoint started")
 
         # Two-server: deploy health agent to Server One via SSH/SCP
         if is_two_server and s1_host and os.path.exists(ssh_key_path):
@@ -126945,7 +127028,8 @@ def _auto_update_guarddog():
                     pass
             if _bc_reload:
                 subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=10)
-                subprocess.run(_sudo_wrap(['systemctl', 'enable', '--now', 'takbuildcachereclaim.timer']), capture_output=True, timeout=10)
+            # ops #1665: not while Guard Dog is switched off (Disable must hold across a restart).
+            _gd_startup_log('takbuildcachereclaim.timer', _gd_startup_enable_timer('takbuildcachereclaim.timer', _bc_reload), _bc_reload)
         # v10.1.63 W4: same treatment for the JVM watcher — a fix that needed someone to
         # click "Update Guard Dog" would protect nobody (memory feedback-console-path-delivery).
         if os.path.isfile('/opt/tak-guarddog/tak-jvm-watch.sh'):
@@ -126961,9 +127045,9 @@ def _auto_update_guarddog():
                 _jv_reload = True
             if _jv_reload:
                 subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=10)
-                subprocess.run(_sudo_wrap(['systemctl', 'enable', '--now', 'takjvmguard.timer']),
-                               capture_output=True, timeout=15)
                 print("Guard Dog: installed takjvmguard units on startup.")
+            # ops #1665: not while Guard Dog is switched off (Disable must hold across a restart).
+            _gd_startup_log('takjvmguard.timer', _gd_startup_enable_timer('takjvmguard.timer', _jv_reload), _jv_reload)
         # v10.1.46 (W1/W2): install the client-gate backstop and the session watcher
         # on a plain pull+restart. Fixes ride the console update — an operator must
         # never have to click "Update Guard Dog" to get the safety net under a gate
@@ -126981,9 +127065,11 @@ def _auto_update_guarddog():
                 _cg_reload = True
             if _cg_reload:
                 subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=10)
-                for _t in ('takclientgate.timer', 'taksessionguard.timer'):
-                    subprocess.run(_sudo_wrap(['systemctl', 'enable', '--now', _t]), capture_output=True, timeout=10)
                 print("Guard Dog: installed takclientgate/taksessionguard units on startup.")
+            # ops #1665: the session watcher is a monitor, so it waits while Guard Dog is switched
+            # off; the gate release is not (_GD_STARTUP_ALWAYS_ON_TIMERS) and always converges.
+            for _t in ('takclientgate.timer', 'taksessionguard.timer'):
+                _gd_startup_log(_t, _gd_startup_enable_timer(_t, _cg_reload), _cg_reload)
             # v10.1.46 (W6): grant the boot sequencer real privileges on boxes whose
             # drop-in predates this release. Without it the sequencer runs as `tak` on
             # RHEL and the gate — plus 10.1.44's container-stop logic — silently does
@@ -127018,7 +127104,9 @@ def _auto_update_guarddog():
                 print(f"Guard Dog: client-gate sweep skipped: {_e}")
         if updated > 0:
             subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=10)
-            subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takremotedbauthguard.timer']), capture_output=True, timeout=10)
+            # ops #1665: `restart` starts a stopped timer, so it waits while Guard Dog is switched off.
+            if _gd_startup_may_enable('takremotedbauthguard.timer'):
+                subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takremotedbauthguard.timer']), capture_output=True, timeout=10)
             print(f"Guard Dog: {updated} script(s) updated on console startup.")
         else:
             print("Guard Dog: scripts up to date.")
@@ -136604,6 +136692,12 @@ def _startup_migrations():
             for _gd_t in ('takdbrepack.timer', 'takretentionguard.timer'):
                 if not os.path.exists(f'/etc/systemd/system/{_gd_t}'):
                     continue
+                # ops #1665: not while Guard Dog is switched off. The Disable button stops and
+                # disables every timer; this step used to turn these two back on at the next
+                # console start. A box with Guard Dog on still gets them (checked every start).
+                if not _gd_startup_may_enable(_gd_t):
+                    print(f"Startup migration: {_gd_t} left off: Guard Dog is switched off", flush=True)
+                    continue
                 _en = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', _gd_t]),
                                      capture_output=True, text=True, timeout=5)
                 if (_en.stdout or '').strip() != 'enabled':
@@ -138357,12 +138451,15 @@ def _post_update_auto_deploy():
             if os.path.exists('/opt/tak-guarddog') and os.path.exists('/opt/tak'):
                 if not guarddog_deploy_status.get('running'):
                     alert_email = (load_settings().get('guarddog_alert_email') or '').strip()
+                    _gd_off = _gd_is_switched_off()   # ops #1665: Disable must hold across an update
                     print("Post-update: auto-deploying Guard Dog")
+                    if _gd_off:
+                        print("Post-update: Guard Dog is switched off: scripts refreshed, timers stay off", flush=True)
                     _auto_deploy_active['guarddog'] = True
                     guarddog_deploy_status.update({'running': True, 'complete': False, 'error': False})
                     guarddog_deploy_log.clear()
                     try:
-                        run_guarddog_deploy(alert_email)
+                        run_guarddog_deploy(alert_email, keep_off=_gd_off)
                         for _gd_line in list(guarddog_deploy_log):
                             if 'Scripts installed' in _gd_line:
                                 print(f"Post-update: Guard Dog {_gd_line}", flush=True)
