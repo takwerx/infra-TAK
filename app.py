@@ -55409,10 +55409,13 @@ def _mediamtx_editor_clone_cmd(dest):
 
 
 def _mediamtx_version_tuple(v):
-    """'v2.1.17', '2.1.17' -> (2, 1, 17). None when it is not a plain x.y.z (a branch name,
-    an empty string, a text we cannot read)."""
-    m = re.fullmatch(r'\s*[vV]?(\d+)\.(\d+)\.(\d+)\s*', str(v or ''))
-    return tuple(int(x) for x in m.groups()) if m else None
+    """'v2.1.17', '2.1.17' -> (2, 1, 17, 1). None when it is not x.y.z or x.y.z-dev (a branch
+    name, an empty string, a text we cannot read, any other suffix).
+
+    ops #1703: the last number is 0 for a "-dev" build and 1 for the release, the same order the
+    editor itself uses (mediamtx_config_editor.py): 2.1.21-dev < 2.1.21 < 2.1.22-dev."""
+    m = re.fullmatch(r'\s*[vV]?(\d+)\.(\d+)\.(\d+)(-dev)?\s*', str(v or ''))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) else 1) if m else None
 
 
 def _mediamtx_editor_newer_than_pin(installed):
@@ -55771,6 +55774,16 @@ def mediamtx_recovery(_try_guarded=False):
                    'Click **Web editor logs** on this page to see why.')
         # ops #1341: say what was NOT done. A kept newer editor or a failed download is a
         # success of the other steps, but the operator must not read "patched" as "refreshed".
+        # ops #1703: name what is on the box NOW, not what was there before the write. A failed
+        # read must never fail the patch, and falls back to the version read before.
+        _before = _installed
+        try:
+            _installed = _mediamtx_editor_installed_version(deploy_cfg)
+        except Exception:
+            _installed = _before
+        if _refreshed and (_before or '').endswith('-dev') and _installed and _installed != _before:
+            _note = (f'The web editor was a dev build (v{_before}) and was replaced by v{_installed}, '
+                     'the release this console ships. ' + (_note or ''))
         if _note:
             msg = (_note + msg).strip()
         if _guarded:
