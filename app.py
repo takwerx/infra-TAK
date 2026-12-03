@@ -16012,6 +16012,30 @@ def _pg_ctl_cmd(action, db_port=5432):
     return _PG_CTL_SH + 'pgctl %s %d' % (action, port)
 
 
+def _schema_manager_upgrade_sh(db_port, db_password, tail=8):
+    """ops #1660: the Server One command that runs TAK's SchemaManager `upgrade`, and what to
+    hand it on stdin. Returns (command, stdin_text or None).
+
+    SchemaManager takes the password only as the `-password` argument (TAK 5.8 release 105:
+    CommonOptions has no environment or prompt form), and an argument is on the command line
+    of the shell, sudo and java for as long as the schema build runs. Its argument parser
+    (JCommander) reads more arguments from `@file`, one per line, so the two lines
+    `-password` / `<password>` arrive on stdin as `@/dev/stdin`. `cat |` makes java's stdin
+    a pipe whatever sshd handed the session, so /dev/stdin can be opened as a file.
+
+    JCommander drops a line that starts with `#` and trims each line, so a password it could
+    not carry whole (a `#` first, any white space, a line break) keeps the old argument form."""
+    pw = db_password or ''
+    head = ('if [ -f /opt/tak/db-utils/SchemaManager.jar ]; then '
+            'cd /opt/tak/db-utils && ')
+    java = (f'sudo java -jar SchemaManager.jar '
+            f'-url jdbc:postgresql://127.0.0.1:{db_port}/cot -user martiuser ')
+    end = f'upgrade 2>&1 | tail -{int(tail)}; else echo NO_SCHEMA_MANAGER; fi'
+    if not pw or pw.startswith('#') or re.search(r'\s', pw):
+        return head + java + f'-password {shlex.quote(pw)} ' + end, None
+    return head + 'cat | ' + java + '@/dev/stdin ' + end, '-password\n' + pw + '\n'
+
+
 def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=None):
     """RHEL/Rocky Server One (DB box) setup — the dnf/PGDG/.noarch.rpm/systemctl/firewalld/
     /var/lib/pgsql mirror of the Debian _setup_server_one, per TAK Server Config Guide 5.7
@@ -16240,14 +16264,8 @@ def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=N
     # (idempotent 'upgrade' — reports "up to date" on re-runs; java + SchemaManager.jar both ship
     # with takserver-database). Field-validated on aws-rocky1: 93 updates, cot 0→60 tables.
     if db_pkg_path and db_password:
-        schema_cmd = (
-            'if [ -f /opt/tak/db-utils/SchemaManager.jar ]; then '
-            'cd /opt/tak/db-utils && sudo java -jar SchemaManager.jar '
-            f'-url jdbc:postgresql://127.0.0.1:{db_port}/cot -user martiuser '
-            f'-password {shlex.quote(db_password)} upgrade 2>&1 | tail -8; '
-            'else echo NO_SCHEMA_MANAGER; fi'
-        )
-        _, scout = _ssh_probe(s1, schema_cmd, timeout=240)
+        schema_cmd, schema_stdin = _schema_manager_upgrade_sh(db_port, db_password, tail=8)
+        _, scout = _ssh_probe(s1, schema_cmd, timeout=240, stdin_data=schema_stdin)
         if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
             log.append('TAK schema built on Server One (SchemaManager upgrade).')
         else:
@@ -16662,8 +16680,13 @@ def _enable_server_one_db_tls(s1, core_ip, db_password=None, remove_plaintext=Fa
                    % (core_ips[0], core_ips[-1]))
 
     if db_password:
-        sql = "ALTER USER martiuser WITH PASSWORD '" + db_password.replace("'", "''") + "'"
-        rok, rout = _ssh_probe(s1, 'sudo -u postgres psql -qc ' + shlex.quote(sql) + ' && echo REHASHED', timeout=30)
+        # ops #1660: the statement goes to psql on stdin. As `psql -c <sql>` it was on Server
+        # One's command line three times over (the shell, sudo and psql), for every local
+        # account to read with ps. ON_ERROR_STOP because psql reading stdin exits 0 after a
+        # failed statement, and REHASHED must mean the statement ran.
+        sql = "ALTER USER martiuser WITH PASSWORD '" + db_password.replace("'", "''") + "';\n"
+        rok, rout = _ssh_probe(s1, 'sudo -u postgres psql -q -v ON_ERROR_STOP=1 && echo REHASHED',
+                               timeout=30, stdin_data=sql)
         if rok and 'REHASHED' in (rout or ''):
             log.append('DB TLS: martiuser re-hashed to SCRAM.')
         else:
@@ -17626,23 +17649,32 @@ def _verify_server_one_db_password(s1_cfg, db_password, db_port=5432, db_user='m
         port = int(db_port or 5432)
     except Exception:
         port = 5432
-    pw_q = shlex.quote((db_password or '').strip())
+    pw = (db_password or '').strip()
+    if '\n' in pw or '\r' in pw:
+        return False, 'DB password has a line break in it'
     user_q = shlex.quote((db_user or 'martiuser').strip() or 'martiuser')
     db_q = shlex.quote((db_name or 'cot').strip() or 'cot')
     # v0.9.46: capture psql's real error (was 2>/dev/null) so a failure reports WHY —
     # password-auth-failed vs no-pg_hba-entry vs missing-db — instead of a blanket "rejected".
+    # ops #1660: the password is the first line of stdin, never part of this text. The text is
+    # the shell's argument list on Server One, readable by every local account there with ps,
+    # and this check also runs each time the Guard Dog page asks for the DB Auth status.
     cmd = (
+        "IFS= read -r PGPASSWORD; export PGPASSWORD; "
+        "[ -n \"$PGPASSWORD\" ] || { echo NO_STDIN_PW; exit 0; }; "
         "if ! command -v psql >/dev/null 2>&1; then echo NO_PSQL; exit 0; fi; "
-        f"ERR=$(PGPASSWORD={pw_q} psql -h 127.0.0.1 -p {port} -U {user_q} -d {db_q} -tAc \"select 1\" 2>&1); "
+        f"ERR=$(psql -h 127.0.0.1 -p {port} -U {user_q} -d {db_q} -tAc \"select 1\" </dev/null 2>&1); "
         "if echo \"$ERR\" | tr -d '[:space:]' | grep -qx 1; then echo AUTH_OK; "
         "else echo \"AUTH_FAIL: $(echo \"$ERR\" | head -1)\"; fi"
     )
-    ok, out = _ssh_probe(s1_cfg, cmd, timeout=15)
+    ok, out = _ssh_probe(s1_cfg, cmd, timeout=15, stdin_data=pw + '\n')
     out_s = (out or '').strip()
     if not ok:
         return False, (out_s[:200] or 'SSH validation failed')
     if 'AUTH_OK' in out_s:
         return True, 'DB auth verified on Server One'
+    if 'NO_STDIN_PW' in out_s:
+        return False, 'the DB password did not reach the check on Server One (nothing arrived on its standard input)'
     if 'NO_PSQL' in out_s:
         return False, 'psql not available on Server One for credential validation'
     low = out_s.lower()
@@ -45094,8 +45126,24 @@ def _validate_ssh_target(host, user, port):
     return True, ''
 
 
-def _ssh_probe(host_cfg, cmd='echo ok', timeout=15):
-    """Run a non-interactive SSH probe command. Returns (ok, output)."""
+def _ssh_probe_error_text(e, timeout):
+    """ops #1660: what _ssh_probe returns for an exception. A fixed text, never str(e): for a
+    timeout Python's own text is the whole command, and callers print this text to deploy
+    logs, the journal and the console page."""
+    if isinstance(e, subprocess.TimeoutExpired):
+        return f'SSH command timed out after {timeout} seconds'
+    if isinstance(e, OSError) and e.strerror:
+        return f'{type(e).__name__}: {e.strerror}'
+    return type(e).__name__
+
+
+def _ssh_probe(host_cfg, cmd='echo ok', timeout=15, stdin_data=None):
+    """Run a non-interactive SSH probe command. Returns (ok, output).
+
+    stdin_data (ops #1660): text handed to the remote command on its standard input. A secret
+    goes here, never into `cmd`: on the remote host `cmd` is the argument list of the login
+    shell, which every local account there reads with `ps` for as long as the command runs.
+    The remote command reads it first (`IFS= read -r NAME; ...`)."""
     host = (host_cfg.get('host') or '').strip()
     user = (host_cfg.get('ssh_user') or 'root').strip() or 'root'
     port = int(host_cfg.get('ssh_port') or 22)
@@ -45108,12 +45156,13 @@ def _ssh_probe(host_cfg, cmd='echo ok', timeout=15):
             return False, f'SSH target validation failed: {_err}'
     if is_local:
         try:
-            r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+            # input=None (no stdin_data) is subprocess's own default: stdin is left as it was.
+            r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout, input=stdin_data)
             if r.returncode == 0:
                 return True, (r.stdout or '').strip()
             return False, ((r.stderr or '') + '\n' + (r.stdout or '')).strip()
         except Exception as e:
-            return False, str(e)
+            return False, _ssh_probe_error_text(e, timeout)
     auth_method = (host_cfg.get('auth_method') or 'ssh_key').strip().lower()
     batch_mode = 'no' if auth_method == 'password' else 'yes'
     ssh_cmd = [
@@ -45140,7 +45189,8 @@ def _ssh_probe(host_cfg, cmd='echo ok', timeout=15):
             return False, f'ssh key not found: {expanded}'
     ssh_cmd.extend([f'{user}@{host}', cmd])
     try:
-        run_kw = dict(capture_output=True, text=True, timeout=timeout)
+        # input=None (no stdin_data) is subprocess's own default: stdin is left as it was.
+        run_kw = dict(capture_output=True, text=True, timeout=timeout, input=stdin_data)
         if auth_method == 'password':
             run_kw['env'] = ssh_run_env
         r = subprocess.run(ssh_cmd, **run_kw)
@@ -45148,11 +45198,13 @@ def _ssh_probe(host_cfg, cmd='echo ok', timeout=15):
             return True, (r.stdout or '').strip()
         combined = ((r.stderr or '') + '\n' + (r.stdout or '')).strip()
         if not combined:
-            safe_cmd = ' '.join(ssh_cmd[:ssh_cmd.index(f'{user}@{host}') + 1]) + ' <cmd>'
+            # ops #1660: built from the target only, never cut out of ssh_cmd (the command
+            # text is its last element).
+            safe_cmd = f'ssh -p {port} {user}@{host} <cmd>'
             combined = f'exit {r.returncode}, no output. cmd: {safe_cmd}'
         return False, combined
     except Exception as e:
-        return False, str(e)
+        return False, _ssh_probe_error_text(e, timeout)
 
 
 def _remote_takserver_database_version(host_cfg):
@@ -66947,9 +66999,15 @@ def _cloudtak_sync_postgis_password(cloudtak_dir=None, plog=None, remote_cfg=Non
                 "PW=$(grep -E '^POSTGRES_PASSWORD=' .env 2>/dev/null | head -1 | cut -d= -f2-) && "
                 "CID=$(docker ps -q -f name=postgis | head -1) && "
                 "[ -n \"$PW\" ] && [ -n \"$CID\" ] || { echo SKIP; exit 0; }; "
+                # ops #1660: the statement below reaches psql on stdin, where a quote in the
+                # value would end the SQL literal. The local branch refuses such a value too.
+                "case \"$PW\" in *\\'*) echo UNSAFE; exit 0;; esac; "
                 "for i in $(seq 1 24); do docker exec \"$CID\" sh -c 'pg_isready -h \"$(hostname -i)\" -U docker -q' 2>/dev/null && break; sleep 5; done; "
-                "docker exec \"$CID\" psql -U docker -d gis -c \"ALTER USER docker WITH PASSWORD '$PW'\" >/dev/null 2>&1; "
-                "if docker exec -e PGPASSWORD=\"$PW\" \"$CID\" sh -c 'psql -h \"$(hostname -i)\" -U docker -d gis -tAc \"SELECT 1\"' >/dev/null 2>&1; then echo SYNCED; "
+                # ops #1660: `$PW` in a docker argument is on that host's command line for
+                # every local account (same as ops #632 on this box). printf is the shell's
+                # own builtin, so the value goes down a pipe and is in no argument list.
+                "printf \"ALTER USER docker WITH PASSWORD '%s';\\n\" \"$PW\" | docker exec -i \"$CID\" psql -U docker -d gis >/dev/null 2>&1; "
+                "if printf '%s\\n' \"$PW\" | docker exec -i \"$CID\" sh -c 'IFS= read -r PGPASSWORD; export PGPASSWORD; psql -h \"$(hostname -i)\" -U docker -d gis -tAc \"SELECT 1\"' >/dev/null 2>&1; then echo SYNCED; "
                 "else echo FAILED; fi"
             )
             ok, out = _ssh_probe(remote_cfg, script, timeout=90)
@@ -66960,6 +67018,9 @@ def _cloudtak_sync_postgis_password(cloudtak_dir=None, plog=None, remote_cfg=Non
             if verdict == 'SYNCED':
                 _log("  ✓ postgis role password converged to .env value (was out of sync)")
                 return True
+            if verdict == 'UNSAFE':
+                _log("  ⚠ postgis password in the remote .env holds a quote character — not synced")
+                return False
             _log(f"  ⚠ postgis password sync inconclusive ({verdict or 'no output'})")
             return False
         cloudtak_dir = cloudtak_dir or os.path.expanduser('~/CloudTAK')
@@ -115701,14 +115762,8 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         # core 500s on /oauth/token. Idempotent 'upgrade' (mirrors _setup_server_one_rhel Step 7).
         ulog(""); ulog("━━━ Step 4/5: Applying TAK schema on Server One (SchemaManager) ━━━")
         if db_password:
-            schema_cmd = (
-                'if [ -f /opt/tak/db-utils/SchemaManager.jar ]; then '
-                'cd /opt/tak/db-utils && sudo java -jar SchemaManager.jar '
-                f'-url jdbc:postgresql://127.0.0.1:{db_port}/cot -user martiuser '
-                f'-password {shlex.quote(db_password)} upgrade 2>&1 | tail -12; '
-                'else echo NO_SCHEMA_MANAGER; fi'
-            )
-            _, scout = _ssh_probe(s1_cfg, schema_cmd, timeout=300)
+            schema_cmd, schema_stdin = _schema_manager_upgrade_sh(db_port, db_password, tail=12)
+            _, scout = _ssh_probe(s1_cfg, schema_cmd, timeout=300, stdin_data=schema_stdin)
             for line in (scout or '').strip().split('\n')[-12:]:
                 if line.strip(): upgrade_log.append("  " + line)
             if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
@@ -115764,6 +115819,28 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
     except Exception as e:
         ulog(f"✗ Error: {str(e)}")
         upgrade_status.update({'running': False, 'complete': False, 'error': True})
+
+
+def _two_server_restore_sh(remote_dump, db_port, db_user, db_name):
+    """ops #1660: the script that replaces the cot database on the new Server One.
+
+    The martiuser password is the first line of its stdin and never part of this text. On
+    Server One this text is the shell's argument list, which every local account reads with
+    `ps`, and it stays there for as long as pg_restore runs (minutes on a big database).
+    Every later command gets </dev/null, so nothing else can take the password line."""
+    usr_q = shlex.quote(db_user)
+    dbn_q = shlex.quote(db_name)
+    owner_sql = db_user if re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', db_user or '') else usr_q
+    return (
+        'IFS= read -r _ITK_DBPW; '
+        'sudo -u postgres psql -tAc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = \'cot\' AND pid <> pg_backend_pid();" </dev/null >/dev/null 2>&1 || true; '
+        'sudo -u postgres psql -c "DROP DATABASE IF EXISTS cot WITH (FORCE);" </dev/null 2>/dev/null || '
+        'sudo -u postgres psql -c "DROP DATABASE IF EXISTS cot;" </dev/null 2>/dev/null || true; '
+        f'sudo -u postgres psql -c "CREATE DATABASE cot OWNER {owner_sql};" </dev/null && '
+        f'sudo -u postgres pg_restore --no-privileges -d cot --no-owner --role={usr_q} {remote_dump} </dev/null 2>&1 | tail -40; '
+        f'if PGPASSWORD="$_ITK_DBPW" psql -h 127.0.0.1 -p {int(db_port)} -U {usr_q} -d {dbn_q} -tAc "select 1" </dev/null 2>/dev/null | tr -d "[:space:]" | grep -qx 1; '
+        'then echo RESTORE_OK; else echo RESTORE_FAIL; fi'
+    )
 
 
 def run_takserver_two_server_db_migrate(
@@ -115837,6 +115914,12 @@ def run_takserver_two_server_db_migrate(
             mlog('✗ Could not determine DB password (saved settings or CoreConfig). Set DB password in TAK deployment settings or use Sync DB password, then retry.')
             tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
             return
+        if '\n' in db_pass or '\r' in db_pass:
+            # ops #1660: the restore reads the password as one line of stdin. Stop here,
+            # before TAK Server is stopped and before anything is dumped or copied.
+            mlog('✗ The saved DB password has a line break in it. Set the DB password again, then retry.')
+            tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
+            return
 
         mlog('')
         mlog('━━━ Stopping TAK Server (this host) ━━━')
@@ -115882,20 +115965,8 @@ def run_takserver_two_server_db_migrate(
 
         mlog('')
         mlog('━━━ Replacing cot database on new Server One ━━━')
-        pw_q = shlex.quote(db_pass)
-        usr_q = shlex.quote(db_user)
-        dbn_q = shlex.quote(db_name)
-        owner_sql = db_user if re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', db_user or '') else usr_q
-        restore_script = (
-            'sudo -u postgres psql -tAc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = \'cot\' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true; '
-            'sudo -u postgres psql -c "DROP DATABASE IF EXISTS cot WITH (FORCE);" 2>/dev/null || '
-            'sudo -u postgres psql -c "DROP DATABASE IF EXISTS cot;" 2>/dev/null || true; '
-            f'sudo -u postgres psql -c "CREATE DATABASE cot OWNER {owner_sql};" && '
-            f'sudo -u postgres pg_restore --no-privileges -d cot --no-owner --role={usr_q} {remote_dump} 2>&1 | tail -40; '
-            f'if PGPASSWORD={pw_q} psql -h 127.0.0.1 -p {int(db_port)} -U {usr_q} -d {dbn_q} -tAc "select 1" 2>/dev/null | tr -d "[:space:]" | grep -qx 1; '
-            'then echo RESTORE_OK; else echo RESTORE_FAIL; fi'
-        )
-        ok, rout = _ssh_probe(new_s1_cfg, restore_script, timeout=7200)
+        restore_script = _two_server_restore_sh(remote_dump, db_port, db_user, db_name)
+        ok, rout = _ssh_probe(new_s1_cfg, restore_script, timeout=7200, stdin_data=db_pass + '\n')
         if rout:
             for line in (rout or '').strip().split('\n')[-45:]:
                 if line.strip():
@@ -123148,8 +123219,8 @@ def console_os_upgrade_log_api():
 #
 # Proof is read on the database server as `postgres` (peer auth, no password): TAK's martiuser
 # sessions in pg_stat_activity, encrypted per pg_stat_ssl. The martiuser password never leaves
-# the core — _verify_server_one_db_password() puts it on Server One's command line, so it is
-# deliberately not used here.
+# the core for this proof (_verify_server_one_db_password() hands it to Server One on stdin
+# since ops #1660; before that it was on Server One's command line).
 _DBSERVER_ACK = 'I have a snapshot of the database server'
 _DBSERVER_RECORD = os.path.join(CONFIG_DIR, 'dbserver-job.json')
 _DBSERVER_JOBS = {
