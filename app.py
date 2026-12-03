@@ -15206,6 +15206,9 @@ def takserver_save_deployment_config():
     data = request.get_json() or {}
     incoming = data.get('config', data)
     cfg = _normalize_tak_deployment_config(incoming)
+    ident_err = _tak_db_ident_error(cfg)
+    if ident_err:
+        return jsonify({'success': False, 'error': ident_err}), 400
     settings = load_settings()
     settings['tak_deployment'] = cfg
     save_settings(settings)
@@ -15283,6 +15286,21 @@ def takserver_two_server_preflight():
     })
 
 _PG_IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,62}$')
+
+
+def _tak_db_ident_error(cfg):
+    """ops #1664: the two-server database user and database name go into shell scripts that
+    run on Server One (the database move's restore script puts the user inside a
+    double-quoted psql command, where shlex quoting does not stop `$(...)`). Both must be
+    plain Postgres identifiers (letters, digits, underscore). Returns a plain-words error,
+    or None when both are fine."""
+    db = (cfg or {}).get('database') or {}
+    for label, val in (('database user', db.get('user')), ('database name', db.get('name'))):
+        val = (val or '').strip()
+        if val and not _PG_IDENT_RE.fullmatch(val):
+            return (f'Invalid {label} "{val[:64]}": use only letters, digits and underscore, '
+                    'starting with a letter or underscore (for example martiuser).')
+    return None
 
 # The value we tell an operator to put in Azure's `azure.extensions` server parameter.
 # It is deliberately the SAME string static/takserver.js has displayed since the Azure
@@ -15860,6 +15878,11 @@ def takserver_two_server_ensure_ssh_key():
     cfg = _get_tak_deployment_config(settings)
     if isinstance(data.get('config'), dict):
         cfg = _normalize_tak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
+    # ops #1664: this route saves the config; refuse a database user/name that is not a
+    # plain identifier (it reaches shell scripts on Server One).
+    _ident_err = _tak_db_ident_error(cfg)
+    if _ident_err:
+        return jsonify({'success': False, 'error': _ident_err}), 400
     s1 = cfg.get('server_one', {})
     key_path = (s1.get('ssh_key_path') or '').strip() or os.path.expanduser('~/.ssh/id_rsa')
     key_path = os.path.expanduser(key_path)
@@ -16005,6 +16028,11 @@ def takserver_two_server_upload_ssh_key():
     cfg = _get_tak_deployment_config(settings)
     if isinstance(data.get('config'), dict):
         cfg = _normalize_tak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
+    # ops #1664: this route saves the config; refuse a database user/name that is not a
+    # plain identifier (it reaches shell scripts on Server One).
+    _ident_err = _tak_db_ident_error(cfg)
+    if _ident_err:
+        return jsonify({'success': False, 'error': _ident_err}), 400
     cfg['server_one'] = cfg.get('server_one') or {}
     cfg['server_one']['ssh_key_path'] = key_path
     cfg['server_one']['auth_method'] = 'ssh_key'
@@ -17966,6 +17994,11 @@ def takserver_two_server_open_db_firewall():
     cfg = _get_tak_deployment_config(settings)
     if isinstance(data.get('config'), dict):
         cfg = _normalize_tak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
+    # ops #1664: this route saves the config; refuse a database user/name that is not a
+    # plain identifier (it reaches shell scripts on Server One).
+    _ident_err = _tak_db_ident_error(cfg)
+    if _ident_err:
+        return jsonify({'success': False, 'error': _ident_err}), 400
     if cfg.get('mode') != 'two_server':
         return jsonify({'success': False, 'error': 'Deployment mode is not two_server'}), 400
     s1 = cfg.get('server_one', {})
@@ -18099,6 +18132,11 @@ def takserver_two_server_deploy_server_one():
     cfg = _get_tak_deployment_config(settings)
     if isinstance(data.get('config'), dict):
         cfg = _normalize_tak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
+    # ops #1664: this route saves the config; refuse a database user/name that is not a
+    # plain identifier (it reaches shell scripts on Server One).
+    _ident_err = _tak_db_ident_error(cfg)
+    if _ident_err:
+        return jsonify({'success': False, 'error': _ident_err}), 400
     if cfg.get('mode') != 'two_server':
         return jsonify({'success': False, 'error': 'Deployment mode is not two_server'}), 400
     s1_saved = dict(cfg.get('server_one', {}))
@@ -18209,6 +18247,11 @@ def takserver_two_server_deploy_server_two():
     cfg = _get_tak_deployment_config(settings)
     if isinstance(data.get('config'), dict):
         cfg = _normalize_tak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
+    # ops #1664: this route saves the config; refuse a database user/name that is not a
+    # plain identifier (it reaches shell scripts on Server One).
+    _ident_err = _tak_db_ident_error(cfg)
+    if _ident_err:
+        return jsonify({'success': False, 'error': _ident_err}), 400
     if cfg.get('mode') != 'two_server':
         return jsonify({'success': False, 'error': 'Deployment mode is not two_server'}), 400
     s1 = cfg.get('server_one', {})
@@ -18454,6 +18497,9 @@ def takserver_two_server_migrate_database_start():
     db_port = int(cfg.get('database', {}).get('port') or 5432)
     db_user = (cfg.get('database', {}).get('user') or 'martiuser').strip() or 'martiuser'
     db_name = (cfg.get('database', {}).get('name') or 'cot').strip() or 'cot'
+    ident_err = _tak_db_ident_error({'database': {'user': db_user, 'name': db_name}})
+    if ident_err:
+        return jsonify({'error': ident_err + ' Fix it in the two-server settings, then start the move again.'}), 400
     uploaded_m = [f for f in os.listdir(UPLOAD_DIR) if f.endswith('.deb') or f.endswith('.rpm')]
     db_pkg_m = next((f for f in uploaded_m if 'database' in f.lower()), '')
     if not db_pkg_m:
@@ -116940,24 +116986,119 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         upgrade_status.update({'running': False, 'complete': False, 'error': True})
 
 
+# ops #1664: what a `cot` database holds, counted the same way on the old and the new Server
+# One, so the move can prove the copy arrived whole before Core is pointed at it. One line:
+#   ITK_FP|<tables>|<extensions, comma-separated, sorted>|<cot_router rows, -1 = no such table>
+# The cot_router count goes through query_to_xml so the query still runs (and says -1) on a
+# database that has lost the table; a plain `count(*) FROM cot_router` would just error.
+_COT_FINGERPRINT_SQL = (
+    "SELECT 'ITK_FP|' || "
+    "(SELECT count(*) FROM pg_catalog.pg_tables "
+    "WHERE schemaname NOT IN ('pg_catalog', 'information_schema')) || '|' || "
+    "coalesce((SELECT string_agg(extname, ',' ORDER BY extname) FROM pg_catalog.pg_extension), '') || '|' || "
+    "CASE WHEN to_regclass('public.cot_router') IS NULL THEN '-1' ELSE "
+    "(xpath('/row/n/text()', query_to_xml('SELECT count(*) AS n FROM public.cot_router', false, true, '')))[1]::text "
+    "END"
+)
+
+
+def _cot_fingerprint_sh():
+    """Shell command (run on a Server One over SSH) that prints the ITK_FP line for `cot`,
+    read as `postgres` over the local socket (peer auth, no password)."""
+    return f'sudo -u postgres psql -d cot -tAX -c {shlex.quote(_COT_FINGERPRINT_SQL)} </dev/null 2>&1'
+
+
+def _cot_fingerprint_parse(text):
+    """The ITK_FP line in `text` as {'tables', 'extensions', 'cot_router_rows'}, or None."""
+    for line in (text or '').splitlines():
+        line = line.strip()
+        if not line.startswith('ITK_FP|'):
+            continue
+        parts = line.split('|')
+        if len(parts) != 4:
+            return None
+        try:
+            return {
+                'tables': int(parts[1]),
+                'extensions': sorted(x for x in parts[2].split(',') if x),
+                'cot_router_rows': int(parts[3]),
+            }
+        except ValueError:
+            return None
+    return None
+
+
+def _cot_fingerprint_problems(old, new):
+    """ops #1664: plain-words reasons the new `cot` is not a whole copy of the old one.
+    Empty list = it is. Fewer of anything is a loss; more is not (the new database is made
+    from template0, so it has nothing of its own to add)."""
+    if not old:
+        return ['could not count the tables on the old Server One']
+    if not new:
+        return ['could not count the tables on the new Server One after the restore']
+    problems = []
+    if new['tables'] < old['tables']:
+        problems.append(f"the new database has {new['tables']} tables, the old one has {old['tables']}")
+    missing = [e for e in old['extensions'] if e not in new['extensions']]
+    if missing:
+        problems.append('extensions missing on the new Server One: ' + ', '.join(missing))
+    if old['cot_router_rows'] >= 0:
+        if new['cot_router_rows'] < 0:
+            problems.append('the cot_router table (stored positions) is missing on the new Server One')
+        elif new['cot_router_rows'] < old['cot_router_rows']:
+            problems.append(f"cot_router has {new['cot_router_rows']} rows on the new Server One, "
+                            f"{old['cot_router_rows']} on the old one")
+    return problems
+
+
 def _two_server_restore_sh(remote_dump, db_port, db_user, db_name):
     """ops #1660: the script that replaces the cot database on the new Server One.
 
     The martiuser password is the first line of its stdin and never part of this text. On
     Server One this text is the shell's argument list, which every local account reads with
     `ps`, and it stays there for as long as pg_restore runs (minutes on a big database).
-    Every later command gets </dev/null, so nothing else can take the password line."""
+    Every later command gets </dev/null, so nothing else can take the password line.
+
+    ops #1664: pg_restore runs as `postgres` and keeps the owners the dump names. It used to
+    run `--no-owner --role=martiuser`, and martiuser is not a superuser, so the dump's
+    `CREATE EXTENSION postgis` was refused, every table that needs PostGIS (cot_router, where
+    each position is stored) failed with it, and the script still said RESTORE_OK. PostGIS
+    is not a trusted extension: only a superuser may create it
+    (https://www.postgresql.org/docs/current/sql-createextension.html), and pg_restore can only
+    give each object its owner when it connects as a superuser
+    (https://www.postgresql.org/docs/current/app-pgrestore.html, --no-owner).
+    - The new `cot` is made from template0, so nothing local to template1 collides with the
+      dump (what the pg_dump docs ask for).
+    - --single-transaction: any error rolls the whole restore back, and pg_restore exits
+      non-zero. RESTORE_OK now needs exit 0 and a martiuser login.
+    - The script ends with the ITK_FP line for the new `cot`; the move compares it with the
+      old Server One's before it points Core at the new host.
+
+    ops #1664: db_user and db_name must be plain identifiers. The user goes into a
+    double-quoted psql command (CREATE DATABASE ... OWNER), where shlex quoting does not stop
+    `$(...)`, so anything else is refused here with ValueError, not quoted."""
+    # Same rule as _PG_IDENT_RE / _tak_db_ident_error, written out so this builder stands alone.
+    for label, val in (('database user', db_user), ('database name', db_name)):
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,62}', val or ''):
+            raise ValueError(f'Invalid {label}: use only letters, digits and underscore, '
+                             'starting with a letter or underscore (for example martiuser).')
     usr_q = shlex.quote(db_user)
     dbn_q = shlex.quote(db_name)
-    owner_sql = db_user if re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', db_user or '') else usr_q
+    owner_sql = db_user
     return (
         'IFS= read -r _ITK_DBPW; '
         'sudo -u postgres psql -tAc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = \'cot\' AND pid <> pg_backend_pid();" </dev/null >/dev/null 2>&1 || true; '
         'sudo -u postgres psql -c "DROP DATABASE IF EXISTS cot WITH (FORCE);" </dev/null 2>/dev/null || '
         'sudo -u postgres psql -c "DROP DATABASE IF EXISTS cot;" </dev/null 2>/dev/null || true; '
-        f'sudo -u postgres psql -c "CREATE DATABASE cot OWNER {owner_sql};" </dev/null && '
-        f'sudo -u postgres pg_restore --no-privileges -d cot --no-owner --role={usr_q} {remote_dump} </dev/null 2>&1 | tail -40; '
-        f'if PGPASSWORD="$_ITK_DBPW" psql -h 127.0.0.1 -p {int(db_port)} -U {usr_q} -d {dbn_q} -tAc "select 1" </dev/null 2>/dev/null | tr -d "[:space:]" | grep -qx 1; '
+        '_ITK_LOG=$(mktemp /tmp/itk-restore.XXXXXX) || _ITK_LOG=/dev/null; '
+        '_ITK_RC=create; '
+        f'if sudo -u postgres psql -c "CREATE DATABASE cot OWNER {owner_sql} TEMPLATE template0;" </dev/null >"$_ITK_LOG" 2>&1; then '
+        f'sudo -u postgres pg_restore --no-privileges --single-transaction -d cot {remote_dump} </dev/null >"$_ITK_LOG" 2>&1; '
+        '_ITK_RC=$?; fi; '
+        'tail -40 "$_ITK_LOG"; [ "$_ITK_LOG" = /dev/null ] || rm -f "$_ITK_LOG"; '
+        'echo "ITK_RESTORE_RC=$_ITK_RC"; '
+        f'{_cot_fingerprint_sh()}; '
+        f'if [ "$_ITK_RC" = 0 ] && PGPASSWORD="$_ITK_DBPW" psql -h 127.0.0.1 -p {int(db_port)} -U {usr_q} -d {dbn_q} -tAc "select 1" </dev/null 2>/dev/null | tr -d "[:space:]" | grep -qx 1; '
         'then echo RESTORE_OK; else echo RESTORE_FAIL; fi'
     )
 
@@ -116992,6 +117133,14 @@ def run_takserver_two_server_db_migrate(
             tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
             return
         mlog('✓ SSH to current Server One OK')
+
+        # ops #1664: the user and name reach the restore script on the new Server One; stop
+        # before TAK Server is stopped if they are not plain identifiers.
+        ident_err = _tak_db_ident_error({'database': {'user': db_user, 'name': db_name}})
+        if ident_err:
+            mlog(f'✗ {ident_err} Fix it in the two-server settings, then retry.')
+            tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
+            return
 
         ok, out = _ssh_probe(new_s1_cfg, 'echo NEW_SSH_OK', timeout=20)
         if not ok:
@@ -117046,6 +117195,24 @@ def run_takserver_two_server_db_migrate(
         stopped_tak = True
         mlog('✓ TAK Server stopped')
 
+        # ops #1664: count what the old database holds (TAK is stopped, so nothing is writing),
+        # so the move can prove the copy on the new host is whole before Core is pointed at it.
+        mlog('')
+        mlog('━━━ Counting the database on old Server One ━━━')
+        _ok_fp, fp_out = _ssh_probe(old_s1_cfg, _cot_fingerprint_sh(), timeout=1800)
+        old_fp = _cot_fingerprint_parse(fp_out)
+        if not old_fp:
+            mlog(f'✗ Could not count the cot database on old Server One: {(fp_out or "")[:400]}')
+            tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
+            return
+        mlog(f"✓ Old Server One: {old_fp['tables']} tables, extensions "
+             f"{', '.join(old_fp['extensions']) or 'none'}, "
+             + (f"{old_fp['cot_router_rows']} stored positions (cot_router rows)" if old_fp['cot_router_rows'] >= 0
+                else 'NO cot_router table'))
+        if old_fp['cot_router_rows'] < 0:
+            mlog('⚠ The old database has no cot_router table, so it holds no stored positions to move. '
+                 'If this server came from an earlier database move, its positions may have been lost then.')
+
         mlog('')
         mlog('━━━ Dumping database on old Server One ━━━')
         dump_cmd = f'sudo rm -f {remote_dump} && sudo -u postgres pg_dump -Fc cot -f {remote_dump} && test -s {remote_dump} && echo DUMP_OK'
@@ -117091,10 +117258,24 @@ def run_takserver_two_server_db_migrate(
                 if line.strip():
                     tak_migrate_log.append('  ' + line[:500])
         if 'RESTORE_OK' not in (rout or ''):
-            mlog('✗ Restore or post-restore DB check failed (see lines above). Old Server One unchanged.')
+            mlog('✗ Restore or post-restore DB check failed (see lines above). Old Server One unchanged; '
+                 'TAK Server starts again on it.')
             tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
             return
-        mlog('✓ Database restored and verified on new Server One')
+        # ops #1664: a restore that "worked" is not enough: the new cot must hold everything
+        # the old one did (the tables, PostGIS, every stored position).
+        new_fp = _cot_fingerprint_parse(rout)
+        fp_problems = _cot_fingerprint_problems(old_fp, new_fp)
+        if fp_problems:
+            for p in fp_problems:
+                mlog(f'✗ {p}')
+            mlog('✗ The copy on the new Server One is not complete. Nothing was pointed at it. '
+                 'Old Server One unchanged; TAK Server starts again on it.')
+            tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
+            return
+        mlog(f"✓ Database restored and verified on new Server One: {new_fp['tables']} tables, "
+             f"extensions {', '.join(new_fp['extensions']) or 'none'}"
+             + (f", {new_fp['cot_router_rows']} stored positions" if new_fp['cot_router_rows'] >= 0 else ''))
 
         mlog('')
         mlog('━━━ PostgreSQL remote access on new Server One ━━━')

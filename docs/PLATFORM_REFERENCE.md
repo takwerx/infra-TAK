@@ -154,6 +154,14 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - `docker cp CONTAINER:/var/lib/postgresql/data/PG_VERSION -` (or `.../18/docker/PG_VERSION`) reads the data's major from a running, stopped or restarting container; it needs no running server. ✅ verified 2026-11-27 on a Studio colima VM with real `postgres:17-alpine` and `postgres:18-alpine` containers, including a `postgres:17-alpine` container restarting on PostgreSQL 18 data.
 - So infra-TAK's postgis pin (`POSTGIS_IMAGE`) is forced only when the data is on the pin's major or older, or cannot be read; newer data keeps the image the container already runs, else no image line (ops #1335).
 
+## PostgreSQL: restoring a TAK `cot` dump (PostGIS needs a superuser) (ops #1664)
+
+**Source (official):** https://www.postgresql.org/docs/current/sql-createextension.html (an extension that is not marked trusted can only be created by a superuser). https://www.postgresql.org/docs/current/app-pgrestore.html (`--no-owner`, `--role`, `--single-transaction`; pg_restore can only set each object's owner when it connects as a superuser). https://www.postgresql.org/docs/current/app-pgdump.html (restore into a database made from `template0`).
+
+- TAK Server's `cot` holds PostGIS, and `cot_router` (each stored position) and other tables need it. A dump of `cot` starts with `CREATE EXTENSION IF NOT EXISTS postgis`.
+- `pg_restore --no-owner --role=martiuser` (martiuser is not a superuser) is refused at `CREATE EXTENSION postgis` (`permission denied to create extension`), and every table that needs PostGIS fails with it. Without `--single-transaction` pg_restore goes on, so a check that only logs in afterwards sees a working database. ✅ verified 2026-12-02 on a split pair, Ubuntu 22.04, TAK 5.8 RELEASE105, PostgreSQL 18, PostGIS 3.7.0: 66 tables before, 61 after, no `cot_router`.
+- `pg_restore --no-privileges --single-transaction` run as `postgres` (owners kept from the dump) into a `cot` made `OWNER martiuser TEMPLATE template0` brings back all 66 tables, PostGIS and every row, with `cot_router` owned by martiuser. With the PostGIS package missing on the target it fails at once (`extension "postgis" is not available`), exits 1 and leaves no tables. ✅ verified 2026-12-02 on the same pair, and through the console's full move to a third Ubuntu 22.04 VM.
+
 ## ETL shim state file (`/data/stacks.json`)
 
 - Our own file, not an outside contract. It holds `"__format": 1` (a key no CloudFormation stack name can have; `CreateStack` names start with a letter). The shim refuses to serve on a higher or unreadable format, keeps entries it cannot run instead of dropping them, and copies the file aside (`.bak-pre-format`, `.bak-<time>` at most 5, `.corrupt-<time>`). Shims before this change drop an entry they cannot run and rewrite the file without it (ops #1335).
