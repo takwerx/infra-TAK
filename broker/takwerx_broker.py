@@ -8080,19 +8080,26 @@ def _wsrv_preflight():
             'containers': sorted(have)}
 
 
-def _wsrv_input_rule(port, chain):
-    """The INPUT-path jump (a string for the script, split for a direct iptables call). Same chains as
-    the DOCKER-USER jump. `! -i lo`: the agent on this server, and anything else that starts on the box,
-    comes in on lo and is exempt, as it always was (DOCKER-USER never saw it)."""
-    return f'-p tcp --dport {int(port)} ! -i lo -j {chain}'
+def _wsrv_raw_chain(chain):
+    """The raw-table twin of a guard chain (a chain belongs to one table)."""
+    return f'{chain}-RAW'
+
+
+def _wsrv_raw_rule(port, chain):
+    """The raw PREROUTING jump (a string for the script, split for a direct iptables call). `raw` PREROUTING
+    runs before NAT and before Docker's FORWARD rules, on the port the stranger asked for. `! -i lo`: the agent
+    on this server, and anything else that starts on the box, comes in on lo and is exempt, as it always was
+    (DOCKER-USER never saw it)."""
+    return f'-p tcp --dport {int(port)} ! -i lo -j {_wsrv_raw_chain(chain)}'
 
 
 def _wsrv_guard_files(ev_ips, enr_ips):
     """(script, unit): only the listed IPv4 addresses reach the Docker-published ports 1514
     (events) and 1515 (enrollment). Docker publishes around ufw and firewalld, so the rule goes in
     DOCKER-USER, matched on the port before NAT (ops #615, same method as the other modules'
-    port guards; https://docs.docker.com/engine/network/packet-filtering-firewalls/). The ports
-    are published on 0.0.0.0 (IPv4 only), so Docker makes no IPv6 listener. The unit runs before
+    port guards; https://docs.docker.com/engine/network/packet-filtering-firewalls/), and again in
+    `raw` PREROUTING (Security W2: a firewalld reload makes Docker skip DOCKER-USER for about 0.65 s).
+    The ports are published on 0.0.0.0 (IPv4 only), so Docker makes no IPv6 listener. The unit runs before
     Docker starts, so no connection is accepted between a boot and the rules. Every address was
     validated by _wsrv_valid_ipv4 before it gets here."""
     for ip in list(ev_ips) + list(enr_ips):
@@ -8108,11 +8115,15 @@ def _wsrv_guard_files(ev_ips, enr_ips):
         lines.append(f'iptables -w -A {chain} -j DROP || exit 1')
         m = f'-p tcp -m conntrack --ctorigdstport {port} --ctdir ORIGINAL -j {chain}'
         lines.append(f'iptables -w -C DOCKER-USER {m} 2>/dev/null || iptables -w -I DOCKER-USER {m} || exit 1')
-        # Security W2 (ops #1422): while firewalld reloads, Docker's NAT rules are gone for a moment and a
-        # packet for the port lands on docker-proxy through INPUT, where DOCKER-USER never sees it. The same
-        # allow-list guards that path. Traffic that starts on the box itself arrives on lo and is not touched.
-        i = _wsrv_input_rule(port, chain)
-        lines.append(f'iptables -w -C INPUT {i} 2>/dev/null || iptables -w -I INPUT {i} || exit 1')
+        # Security W2 (ops #1422, Dec 3, measured on Rocky 9 with Docker 29): while firewalld reloads, Docker puts
+        # its own FORWARD jump ahead of DOCKER-USER for about 0.65 s, so DOCKER-USER sees nothing then. The same
+        # allow-list sits in `raw` PREROUTING too, which runs before NAT and before any FORWARD rule.
+        rc = _wsrv_raw_chain(chain)
+        lines.append(f'iptables -w -t raw -N {rc} 2>/dev/null || iptables -w -t raw -F {rc} || exit 1')
+        lines += [f'iptables -w -t raw -A {rc} -s {ip} -j RETURN || exit 1' for ip in ips]
+        lines.append(f'iptables -w -t raw -A {rc} -j DROP || exit 1')
+        r = _wsrv_raw_rule(port, chain)
+        lines.append(f'iptables -w -t raw -C PREROUTING {r} 2>/dev/null || iptables -w -t raw -I PREROUTING {r} || exit 1')
     script = '\n'.join(lines) + '\n'
     unit = ('[Unit]\n'
             'Description=infra-TAK Wazuh server port guard: only listed addresses reach ports 1514 and 1515\n'
@@ -8428,15 +8439,16 @@ def _wsrv_restart_manager():
 def _wsrv_guard_missing():
     """Ports whose guard is NOT in force right now (Security W2). `systemctl is-active` is no proof:
     the guard unit is a one-shot, so it stays "active" after a firewall reload wiped its rules.
-    So ask iptables itself: the jump in DOCKER-USER, the jump in INPUT and the closing DROP of each chain."""
+    So ask iptables itself: the jump in DOCKER-USER and the jump in raw PREROUTING, and the closing DROP of each of the two chains."""
     missing = []
     for port, chain in WSRV_GUARD_CHAINS:
         jump = ['iptables', '-w', '-C', 'DOCKER-USER', '-p', 'tcp', '-m', 'conntrack',
                 '--ctorigdstport', str(port), '--ctdir', 'ORIGINAL', '-j', chain]
         drop = ['iptables', '-w', '-C', chain, '-j', 'DROP']
-        inp = ['iptables', '-w', '-C', 'INPUT'] + _wsrv_input_rule(port, chain).split()
+        raw_jump = ['iptables', '-w', '-t', 'raw', '-C', 'PREROUTING'] + _wsrv_raw_rule(port, chain).split()
+        raw_drop = ['iptables', '-w', '-t', 'raw', '-C', _wsrv_raw_chain(chain), '-j', 'DROP']
         ok = True
-        for argv in (jump, inp, drop):
+        for argv in (jump, drop, raw_jump, raw_drop):
             r, _ = _wazuh_run(argv, 30)
             if r is None or r.returncode != 0:
                 ok = False
@@ -8704,7 +8716,9 @@ def _wsrv_remove_guard():
     for chain, port in (('INFRATAK-WAZUHEV', 1514), ('INFRATAK-WAZUHENR', 1515)):
         m = ['-p', 'tcp', '-m', 'conntrack', '--ctorigdstport', str(port), '--ctdir', 'ORIGINAL', '-j', chain]
         _wazuh_run(['iptables', '-w', '-D', 'DOCKER-USER'] + m, 30)
-        _wazuh_run(['iptables', '-w', '-D', 'INPUT'] + _wsrv_input_rule(port, chain).split(), 30)
+        _wazuh_run(['iptables', '-w', '-t', 'raw', '-D', 'PREROUTING'] + _wsrv_raw_rule(port, chain).split(), 30)
+        _wazuh_run(['iptables', '-w', '-t', 'raw', '-F', _wsrv_raw_chain(chain)], 30)
+        _wazuh_run(['iptables', '-w', '-t', 'raw', '-X', _wsrv_raw_chain(chain)], 30)
         _wazuh_run(['iptables', '-w', '-F', chain], 30)
         _wazuh_run(['iptables', '-w', '-X', chain], 30)
     for verb in ('stop', 'disable'):

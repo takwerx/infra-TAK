@@ -256,9 +256,13 @@ def test_the_guard_lets_only_the_listed_addresses_through_and_drops_the_rest():
     assert '10.0.0.7' not in ''.join(l for l in script.splitlines() if 'WAZUHEV' in l)
     assert '--ctorigdstport 1514' in script and '--ctorigdstport 1515' in script
     assert 'DOCKER-USER' in script and ev
-    # Security W2: the same chains guard the INPUT path (the docker-proxy path while firewalld reloads); lo is exempt
-    assert 'iptables -w -I INPUT -p tcp --dport 1514 ! -i lo -j INFRATAK-WAZUHEV' in script
-    assert 'iptables -w -I INPUT -p tcp --dport 1515 ! -i lo -j INFRATAK-WAZUHENR' in script
+    # Security W2: the same allow-list sits in raw PREROUTING (a firewalld reload makes Docker skip DOCKER-USER); lo is exempt
+    assert 'iptables -w -t raw -I PREROUTING -p tcp --dport 1514 ! -i lo -j INFRATAK-WAZUHEV-RAW' in script
+    assert 'iptables -w -t raw -I PREROUTING -p tcp --dport 1515 ! -i lo -j INFRATAK-WAZUHENR-RAW' in script
+    assert 'iptables -w -t raw -A INFRATAK-WAZUHEV-RAW -s 10.0.0.5 -j RETURN' in script
+    assert 'iptables -w -t raw -A INFRATAK-WAZUHENR-RAW -s 10.0.0.7 -j RETURN' in script
+    assert 'iptables -w -t raw -A INFRATAK-WAZUHEV-RAW -j DROP' in script and 'iptables -w -t raw -A INFRATAK-WAZUHENR-RAW -j DROP' in script
+    assert ' INPUT ' not in script, 'the INPUT path was tried first and did not close the gap (measured Dec 3)'
     # closed enrollment window: nothing listed, everything dropped
     script2, _ = B._wsrv_guard_files(['10.0.0.5'], [])
     assert 'WAZUHENR -s' not in script2 and '-A INFRATAK-WAZUHENR -j DROP' in script2
@@ -309,11 +313,11 @@ def tree(tmp_path, monkeypatch):
         if argv[0] == 'docker' and argv[1] == 'info':
             out = (state['fw_backend'] + '\n') if any('FirewallBackend' in a for a in argv) else '27.3.1\n'
         elif argv[0] == 'iptables' and '-C' in argv:           # is the guard rule in force right now?
-            rc = 1 if (state['rules_missing'] or (state.get('input_missing') and 'INPUT' in argv)) else 0
+            rc = 1 if (state['rules_missing'] or (state.get('raw_missing') and 'raw' in argv)) else 0
         elif argv[:3] == ['systemctl', 'restart', B.WSRV_GUARD_UNIT_NAME]:   # the guard script runs again
             if not state['rules_stuck']:
                 state['rules_missing'] = False
-                state['input_missing'] = False
+                state['raw_missing'] = False
         elif argv[:2] == ['docker', 'exec'] and 'curl' in argv:      # a default-login probe, run inside a container
             if state['no_curl']:
                 rc = 126
@@ -552,8 +556,10 @@ def test_status_asks_iptables_not_systemd_and_puts_back_rules_a_firewall_reload_
     assert any('--ctorigdstport' in c and '1515' in c for c in checks), 'no live check of the 1515 rule'
     assert any(c[-2:] == ['-j', 'DROP'] for c in checks), 'the closing DROP of the chain is not checked'
     for port in ('1514', '1515'):
-        assert any(c[:5] == ['iptables', '-w', '-C', 'INPUT', '-p'] and '--dport' in c and port in c for c in checks), \
-            f'no live check of the INPUT jump for {port}'
+        assert any(c[:6] == ['iptables', '-w', '-t', 'raw', '-C', 'PREROUTING'] and '--dport' in c and port in c for c in checks), \
+            f'no live check of the raw PREROUTING jump for {port}'
+    assert any(c[:5] == ['iptables', '-w', '-t', 'raw', '-C'] and c[-2:] == ['-j', 'DROP'] for c in checks), \
+        'the closing DROP of the raw chain is not checked'
     # a firewall reload wipes the rules; the unit still says "active" (it is a one-shot)
     tree.state['rules_missing'] = True
     n = len([c for c in tree.calls if c[:3] == ['systemctl', 'restart', B.WSRV_GUARD_UNIT_NAME]])
@@ -564,15 +570,15 @@ def test_status_asks_iptables_not_systemd_and_puts_back_rules_a_firewall_reload_
 
 
 @pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
-def test_a_missing_input_jump_alone_counts_as_a_missing_guard_and_is_put_back(tree):
-    """Security W2 (ops #1422, Dec 3): the DOCKER-USER jumps can be in place while the INPUT ones are gone.
-    That is the docker-proxy path while firewalld reloads, so it must be seen and repaired too."""
+def test_a_missing_raw_jump_alone_counts_as_a_missing_guard_and_is_put_back(tree):
+    """Security W2 (ops #1422, Dec 3): the DOCKER-USER jumps can be in place while the raw PREROUTING ones are gone
+    (that is the guard that holds while a firewalld reload makes Docker skip DOCKER-USER), so it must be seen and repaired too."""
     assert _install()['ok']
-    tree.state.update(containers=RUNNING, input_missing=True)
+    tree.state.update(containers=RUNNING, raw_missing=True)
     st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
     assert st['guard_repaired'] is True and st['guard_rules_missing'] == [] and st['problems'] == []
     script = open(B.WSRV_GUARD_SCRIPT).read()
-    assert '-I INPUT -p tcp --dport 1514 ! -i lo -j INFRATAK-WAZUHEV' in script
+    assert '-t raw -I PREROUTING -p tcp --dport 1514 ! -i lo -j INFRATAK-WAZUHEV-RAW' in script
 
 
 @pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
@@ -808,7 +814,8 @@ def test_the_guard_removal_undoes_exactly_the_jumps_the_guard_made(tree):
     flat = [' '.join(c) for c in tree.calls]
     for chain, port in (('INFRATAK-WAZUHEV', 1514), ('INFRATAK-WAZUHENR', 1515)):
         assert any(f'-D DOCKER-USER -p tcp -m conntrack --ctorigdstport {port} --ctdir ORIGINAL -j {chain}' in c for c in flat)
-        assert any(f'-D INPUT -p tcp --dport {port} ! -i lo -j {chain}' in c for c in flat)
+        assert any(f'-t raw -D PREROUTING -p tcp --dport {port} ! -i lo -j {chain}-RAW' in c for c in flat)
+        assert any(f'-t raw -F {chain}-RAW' in c for c in flat) and any(f'-t raw -X {chain}-RAW' in c for c in flat)
         assert any(f'-F {chain}' in c for c in flat) and any(f'-X {chain}' in c for c in flat)
 
 
