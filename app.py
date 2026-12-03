@@ -32606,7 +32606,19 @@ def _guarddog_timer_list():
             # Uninstall must remove it (it restarts TAK Server when it repairs a password).
             'takremotedbauthguard.timer',
             'takmediamtxguard.timer', 'taknoderedguard.timer', 'takfeedsourceguard.timer', 'takcloudtakguard.timer',
-            'taktakportalguard.timer', 'takfedhubguard.timer']
+            'taktakportalguard.timer', 'takfedhubguard.timer',
+            # ops #1663: the deploy enables these, so Disable must stop them and Uninstall must
+            # remove them. takremotedbguard restarts PostgreSQL on Server One; before this it kept
+            # running after Disable (and after Uninstall, with its script gone).
+            'takremotedbguard.timer', 'takautovacuum.timer', 'takswapreclaim.timer',
+            'takbuildcachereclaim.timer', 'takjvmguard.timer', 'takclientgate.timer',
+            'taksessionguard.timer']
+
+# Timers Disable leaves running (Uninstall still removes them). takclientgate is not a monitor: the
+# boot sequencer closes port 8089 at every boot (a TAK Server start-up step Disable does not touch)
+# and this timer is the release that does not depend on tak-post-start. Stopping it would let a
+# Disabled box that reboots keep every ATAK client out (ops #1663).
+GUARDDOG_ALWAYS_ON_TIMERS = ('takclientgate.timer',)
 
 GUARDDOG_DISKIO_TIMER = 'takdiskioguard.timer'
 
@@ -32670,10 +32682,13 @@ def _guarddog_is_enabled():
 @app.route('/api/guarddog/disable', methods=['POST'])
 @login_required
 def guarddog_disable():
-    """Stop and disable all Guard Dog timers and health service. Scripts stay installed; user can enable again."""
+    """Stop and disable all Guard Dog timers and health service. Scripts stay installed; user can enable again.
+    The 8089 gate release timer stays on (GUARDDOG_ALWAYS_ON_TIMERS): it is a safety net, not a monitor."""
     if not os.path.exists('/opt/tak-guarddog'):
         return jsonify({'error': 'Guard Dog is not installed'}), 400
     for t in _guarddog_timer_list():
+        if t in GUARDDOG_ALWAYS_ON_TIMERS:
+            continue
         subprocess.run(_sudo_wrap(['systemctl', 'stop', t]), capture_output=True, timeout=5)
         subprocess.run(_sudo_wrap(['systemctl', 'disable', t]), capture_output=True, timeout=5)
     subprocess.run(_sudo_wrap(['systemctl', 'stop', 'tak-health.service']), capture_output=True, timeout=5)
@@ -32896,6 +32911,12 @@ def guarddog_uninstall():
                       'takcotdbguard.service', 'taknetguard.service', 'takprocessguard.service', 'takcertguard.service',
                       'takintcaguard.service', 'takremotedbauthguard.service',
                       'takauthentikguard.service', 'takmediamtxguard.service', 'taknoderedguard.service', 'takfeedsourceguard.service', 'takcloudtakguard.service', 'taktakportalguard.service', 'tak-health.service']
+    # ops #1663: the list above is hand-kept and had fallen behind the timers. Every timer's own
+    # service file goes too (taken from the timer name, so a timer added to the list is never left
+    # behind), plus the client-gate sweep service, which has no timer.
+    services_extra = sorted(set(services_extra)
+                            | {t[:-len('.timer')] + '.service' for t in timers}
+                            | {'takclientgatesweep.service'})
     for name in timers + services_extra:
         # v10.0.5 non-root: /etc/systemd/system is root-owned — remove via broker.
         subprocess.run(_sudo_wrap(['rm', '-f', os.path.join('/etc/systemd/system', name)]), capture_output=True)
