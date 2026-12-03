@@ -131113,8 +131113,17 @@ def _cloudtak_autorepair_run(ct_dir, drift):
                 break
             if not _cloudtak_autorepair_await_quiet(_log):
                 break
-            _log(f'another job changed CloudTAK during the repair — repairing again (pass {_pass + 2})')
+            # ops #1716: `after` was read before the wait, and the wait can last minutes (a Marketplace
+            # rebuild took 8 min on the 10.4.12 candidate and left the stack on TAK Portal's own compose
+            # file). Repair what the job left, not what was there before it. A failed read keeps `after`.
+            try:
+                after = _cloudtak_drift(ct_dir)
+            except Exception:
+                pass
             drift, why = after, ''
+            if not after['kind']:
+                break    # the job left the stack clean: nothing more to repair
+            _log(f'another job changed CloudTAK during the repair — repairing again (pass {_pass + 2})')
         if not why:
             result = 'repaired'
             if first['kind'] == 'recreate' or drift['kind'] == 'recreate':
