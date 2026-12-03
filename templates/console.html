@@ -2172,34 +2172,83 @@ function toggleUpdateDetails(){
     if(el.style.display==='none'){el.textContent=updateBody;el.style.display='block'}
     else{el.style.display='none'}
 }
+/* ops #905: Update Now answers at once and runs in the background; this page follows it. The reply
+   to the click is only read when it really is JSON: a proxy in front of the console (Azure Application
+   Gateway cuts a request at 20 s) answers with its own HTML page, and a dropped connection throws.
+   Neither means the update failed, so both go to the same follow-up: poll the status route until the
+   job ends or the console comes back on a new start (boot). */
+function _updateReset(btn){btn.disabled=false;btn.textContent='Update Now';btn.style.opacity='1';}
+function _updateFail(btn,status,text,workaround){
+    status.style.color='var(--red)';status.textContent='Error: '+text;
+    if(workaround){status.innerHTML=escapeHtml(status.textContent)+'<br><small style="opacity:0.9">'+escapeHtml(workaround)+'</small>';}
+    _updateReset(btn);
+}
+async function followUpdate(btn,status,bootAtStart){
+    var deadline=Date.now()+20*60*1000, idle=0, sawJob=false;
+    while(Date.now()<deadline){
+        await new Promise(function(res){setTimeout(res,3000)});
+        var s=null;
+        try{
+            var r=await fetch('/api/update/status',{credentials:'same-origin',cache:'no-store'});
+            if((r.headers.get('content-type')||'').indexOf('application/json')>=0){s=await r.json();}
+        }catch(e){s=null;}
+        if(!s||!s.state){continue;}   /* console down or restarting: keep waiting */
+        if(s.state==='failed'){
+            var res=s.result||{};
+            _updateFail(btn,status,res.error||'The update failed. Nothing was changed.',res.workaround);
+            return;
+        }
+        if(s.state==='interrupted'){_updateFail(btn,status,s.error||'The console restarted before the update finished. Click Update Now again.');return;}
+        if(s.state==='done'||(bootAtStart&&s.boot!==bootAtStart&&s.state!=='running')){
+            status.style.color='var(--green)';
+            status.textContent='OK Updated to v'+s.version+'. Reloading...';
+            setTimeout(function(){window.location.reload()},2000);
+            return;
+        }
+        if(s.state==='idle'){
+            /* the click never reached the console (a proxy dropped it): give it a few polls, then say so */
+            if(!sawJob&&++idle>=4){_updateFail(btn,status,'The update did not start. Click Update Now again.');return;}
+            continue;
+        }
+        sawJob=true;
+        status.style.color='var(--cyan)';
+        status.textContent=(s.state==='restarting')?'Installed. Restarting the console...':(s.step||'Updating...');
+    }
+    status.style.color='var(--yellow)';
+    status.textContent='The update is taking longer than expected. Reload this page in a few minutes and check the version at the top.';
+    _updateReset(btn);
+}
 async function applyUpdate(){
     var btn=document.getElementById('update-apply-btn');
     var status=document.getElementById('update-status');
     btn.disabled=true;btn.textContent='Updating...';btn.style.opacity='0.7';
-    status.style.display='block';status.style.color='var(--cyan)';status.textContent='Pulling latest from GitHub...';
+    status.style.display='block';status.style.color='var(--cyan)';status.textContent='Starting the update...';
+    var d=null;
     try{
-        var r=await fetch('/api/update/apply',{method:'POST'});var d=await r.json();
-        if(d.success){
-            status.style.color='var(--green)';
-            status.textContent='OK Updated! Restarting console...';
-            if(d.restart_message){status.innerHTML=status.textContent+'<br><small style="opacity:0.9;display:block;margin-top:6px">'+escapeHtml(d.restart_message)+'</small>';}
-            setTimeout(function(){window.location.reload()},12000);
-        }else if(d.in_progress){
-            // v0.9.24 Item 1: server-side single-flight lock detected an
-            // in-progress update (e.g. clicked from a second tab). Keep
-            // button disabled, show a friendlier waiting message, and
-            // auto-reload after a longer delay so the user lands on the
-            // post-update page once the deploy is done.
-            status.style.color='var(--cyan)';
-            status.textContent=d.error||'Update is already running on this server.';
-            btn.textContent='Update in progress…';
-            setTimeout(function(){window.location.reload()},30000);
-        }else{
-            status.style.color='var(--red)';status.textContent='Error: '+d.error;
-            if(d.workaround){status.innerHTML=status.textContent+'<br><small style="opacity:0.9">'+escapeHtml(d.workaround)+'</small>';}
-            btn.disabled=false;btn.textContent='Update Now';btn.style.opacity='1';
-        }
-    }catch(e){status.style.color='var(--red)';status.textContent='Error: '+e.message;btn.disabled=false;btn.textContent='Update Now';btn.style.opacity='1'}
+        var r=await fetch('/api/update/apply',{method:'POST'});
+        if((r.headers.get('content-type')||'').indexOf('application/json')>=0){d=await r.json();}
+    }catch(e){d=null;}
+    if(d===null){
+        /* not JSON (a proxy's own error page) or the connection dropped: the update may well be running */
+        status.textContent='Waiting for the update to report back...';
+        await followUpdate(btn,status,null);
+    }else if(d.started){
+        await followUpdate(btn,status,d.boot||null);
+    }else if(d.in_progress){
+        // v0.9.24 Item 1: server-side single-flight lock detected an
+        // in-progress update (e.g. clicked from a second tab). Keep
+        // button disabled, show a friendlier waiting message, and
+        // auto-reload after a longer delay so the user lands on the
+        // post-update page once the deploy is done.
+        status.style.color='var(--cyan)';
+        status.textContent=d.error||'Update is already running on this server.';
+        btn.textContent='Update in progress…';
+        setTimeout(function(){window.location.reload()},30000);
+    }else{
+        status.style.color='var(--red)';status.textContent='Error: '+(d.error||'The update was refused.');
+        if(d.workaround){status.innerHTML=escapeHtml(status.textContent)+'<br><small style="opacity:0.9">'+escapeHtml(d.workaround)+'</small>';}
+        _updateReset(btn);
+    }
 }
 // --- Update channel toggle ---
 var _currentChannel = '{{ settings.get("update_channel", "main") }}';

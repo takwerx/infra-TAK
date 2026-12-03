@@ -46,7 +46,8 @@ APP = (REPO / 'app.py').read_text(encoding='utf-8')
 OLD, NEW = 'v1.0.0-alpha', 'v1.0.1-alpha'
 
 _FUNCS = [
-    'update_apply', '_git_fetch_retry', '_update_console_python', '_update_safe_extract',
+    'update_apply', '_update_apply_start', '_update_apply_job', '_update_apply_run', '_update_status_write',
+    '_update_status_read', '_update_set_step', 'update_status', '_git_fetch_retry', '_update_console_python', '_update_safe_extract',
     '_update_preflight_tree', '_update_clear_stale_git_locks', '_update_plain_git_error',
     '_update_rollback_snapshot', '_console_rollback_snapshot', '_post_update_in_progress', '_detached_console_restart',
     '_tag_version_tuple', '_main_commit_shas', '_select_latest_release_tag',
@@ -54,7 +55,7 @@ _FUNCS = [
 ]
 _ASSIGNS = ['_UPDATE_PIP_TIMEOUT_S', '_UPDATE_RESTART_DELAY_S', '_UPDATE_RESTART_WAIT_S', '_UPDATE_REQ_CHECK_PY',
             '_UPDATE_TREE_CHECK_PY', '_UPDATE_TREE_CHECK_TIMEOUT_S', '_GIT_FETCH_TIMEOUTS_S', '_GIT_FETCH_PAUSE_S',
-            '_GIT_TRANSIENT_RE', '_ROLLBACK_SHA_RE']
+            '_GIT_TRANSIENT_RE', '_ROLLBACK_SHA_RE', '_UPDATE_STATUS_PATH', '_UPDATE_BOOT_ID', '_UPDATE_JOB']
 
 
 def _lift(names=None, assigns=None):
@@ -181,7 +182,7 @@ class Box:
         n = {
             '__file__': str(self.console / 'app.py'),
             'os': os, 're': re, 'json': json, 'time': time, 'subprocess': subprocess,
-            'threading': threading, 'shutil': shutil, 'tempfile': tempfile, '_sys': sys,
+            'threading': threading, 'secrets': __import__('secrets'), 'shutil': shutil, 'tempfile': tempfile, '_sys': sys,
             'datetime': __import__('datetime').datetime, 'urllib': urllib,
             'jsonify': flask.jsonify, 'VERSION': '1.0.0-alpha', 'GITHUB_REPO': 'takwerx/infra-TAK',
             'load_settings': load_settings, 'save_settings': save_settings,
@@ -203,6 +204,7 @@ class Box:
         n['_fetch_latest_tag_name'] = lambda: NEW
         n['_UPDATE_RESTART_DELAY_S'] = 0.1
         n['_UPDATE_RESTART_WAIT_S'] = 3
+        n['_UPDATE_STATUS_PATH'] = str(self.root / 'update-now-status.json')
         n.update(over)
         self._flask = flask_app
         return n
@@ -214,7 +216,15 @@ class Box:
         status = 200
         if isinstance(resp, tuple):
             resp, status = resp
-        return resp.get_json(), status, n
+        out = resp.get_json()
+        if status == 202:
+            # ops #905: the click answers at once and the update runs in a thread; wait for it and
+            # return what it came to, the same shape these tests always read.
+            assert out.get('started') and out.get('job'), out
+            n['_UPDATE_JOB']['thread'].join(timeout=120)
+            assert not n['_UPDATE_JOB']['thread'].is_alive(), 'the update thread never finished'
+            out, status = n['_update_status_read']()['result'], 200
+        return out, status, n
 
 
 @pytest.fixture
