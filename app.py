@@ -31042,6 +31042,8 @@ def fail2ban_install_api():
                   else f"never-ban list: not seeded ({_why})")
             ok1 = _fail2ban_install_and_configure(_plog)
             if not ok1 and not _f2b_is_available():
+                _plog("Install failed: the fail2ban package is not installed. "
+                      "The line above this one says which step stopped.")   # ops #1718
                 _f2b_install_status.update({'running': False, 'done': True, 'ok': False})
                 return
             _fail2ban_add_guarddog_hook(_plog)
@@ -132419,10 +132421,19 @@ def _fail2ban_install_and_configure(plog):
         plog("fail2ban migration: SKIPPED — Authentik not installed on this host")
         return False
 
-    # Idempotency check
+    # Idempotency check. The saved outcome only counts while the package is really on the
+    # box: a hand removal or an apt purge leaves it behind (only the console's own Uninstall
+    # clears it), and then Install ended "failed" with no package and no reason (ops #1718).
     if s.get('fail2ban_setup', {}).get('last_outcome') == 'applied':
-        plog("fail2ban migration: idempotent-noop (already applied)")
-        return False
+        if _f2b_installed():
+            plog("fail2ban migration: idempotent-noop (already applied)")
+            return False
+        plog("fail2ban migration: the console remembers a fail2ban setup, but the fail2ban "
+             "package is not on this box (removed by hand?). Installing it again.")
+        s2 = load_settings()
+        s2.pop('fail2ban_setup', None)   # also drops the hook/filter markers: files are rewritten
+        save_settings(s2)
+        s = s2
 
     # Step 1: Install fail2ban. On RHEL/Rocky it lives in EPEL, which a console-only
     # box (no TAK Server yet) does not have: enable it first (ops #1006).
