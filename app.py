@@ -13781,6 +13781,122 @@ def update_apply():
         # double-deploy than a wedged Update Now button on a misconfigured box.
         print(f"Update Now: lock-file IO error (non-blocking, continuing): {_le}", flush=True)
 
+    # ops #905: everything below (fetch, pre-check, checkout, restart) runs in a background thread.
+    # This request answers at once. It used to BE the update: 20 s or more of fetch + pre-check +
+    # restart wait, so a proxy with a 20 s limit (Azure Application Gateway's default) cut it and
+    # the page tried to read the proxy's HTML error page as JSON, although the update had worked.
+    # The page polls /api/update/status for the result.
+    return _update_apply_start(_update_lock)
+
+
+# ops #905: Update Now's progress, kept in a file because the console restarts in the middle of
+# the job: the NEW console reads it to say how the job ended. One job at a time (the lock above).
+_UPDATE_STATUS_PATH = '/var/lib/takwerx-console/update-now-status.json'
+_UPDATE_BOOT_ID = f'{os.getpid()}-{int(time.time())}'   # changes when the console restarts
+_UPDATE_JOB = {'rec': None, 'thread': None}
+
+
+def _update_status_write(rec):
+    """Save the job record: memory first, then the file (best effort, atomic)."""
+    _UPDATE_JOB['rec'] = dict(rec)
+    try:
+        os.makedirs(os.path.dirname(_UPDATE_STATUS_PATH), exist_ok=True)
+        tmp = _UPDATE_STATUS_PATH + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(rec, f)
+        os.replace(tmp, _UPDATE_STATUS_PATH)
+    except Exception as e:
+        print(f"Update Now: could not save the status file (non-fatal): {e}", flush=True)
+
+
+def _update_status_read():
+    try:
+        with open(_UPDATE_STATUS_PATH) as f:
+            rec = json.load(f)
+        if isinstance(rec, dict):
+            return rec
+    except Exception:
+        pass
+    return dict(_UPDATE_JOB['rec']) if _UPDATE_JOB.get('rec') else None
+
+
+def _update_apply_start(update_lock):
+    """Start the update job in the background and answer 202 with its id."""
+    job_id = secrets.token_hex(6)
+    _update_status_write({
+        'job': job_id, 'state': 'running', 'step': 'Checking the new release...',
+        'boot': _UPDATE_BOOT_ID, 'from_version': VERSION,
+        'started_utc': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'), 'result': None})
+    t = threading.Thread(target=_update_apply_job, args=(update_lock, job_id),
+                         name='update-now', daemon=True)
+    _UPDATE_JOB['thread'] = t
+    t.start()
+    return jsonify({'success': True, 'started': True, 'job': job_id, 'boot': _UPDATE_BOOT_ID,
+                    'message': 'Update started. This page follows it.'}), 202
+
+
+def _update_apply_job(update_lock, job_id):
+    """Thread target: run the update and record how it ended (the restart may kill us first)."""
+    try:
+        payload, _code = _update_apply_run(update_lock, job_id)
+    except Exception as e:
+        payload = {'success': False, 'error': str(e)[:200]}
+        try:
+            os.remove(update_lock)
+        except Exception:
+            pass
+    rec = _update_status_read() or {}
+    if rec.get('job') != job_id:
+        return
+    if payload.get('success'):
+        # The restart was scheduled and 'restarting' is saved already; keep it.
+        if rec.get('state') != 'restarting':
+            rec.update({'state': 'restarting', 'step': 'Restarting the console...', 'result': payload})
+            _update_status_write(rec)
+        return
+    rec.update({'state': 'failed', 'step': '', 'result': payload})
+    _update_status_write(rec)
+
+
+def _update_set_step(job_id, step):
+    rec = _update_status_read() or {}
+    if rec.get('job') == job_id and rec.get('state') == 'running':
+        rec['step'] = step
+        _update_status_write(rec)
+
+
+@app.route('/api/update/status')
+@login_required
+def update_status():
+    """ops #905: where Update Now is, for the page to poll.
+
+    state: idle (no job on record), running, restarting (installed, console restarting),
+    done (the console came back on the new release), failed (nothing changed, or the restart
+    could not start: `result.error` says why), interrupted (the console restarted mid-job).
+    `boot` changes when the console restarts: that is how the page knows the new one is up.
+    """
+    rec = _update_status_read() or {}
+    state = rec.get('state') or 'idle'
+    if rec.get('boot') != _UPDATE_BOOT_ID:
+        if state == 'restarting':
+            state = 'done'
+        elif state == 'running':
+            state = 'interrupted'
+    out = {'success': True, 'state': state, 'job': rec.get('job'), 'boot': _UPDATE_BOOT_ID,
+           'version': VERSION, 'from_version': rec.get('from_version'), 'step': rec.get('step') or '',
+           'result': rec.get('result')}
+    if state == 'interrupted':
+        out['error'] = 'The console restarted before the update finished. Click Update Now again.'
+    resp = jsonify(out)
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+def _update_apply_run(_update_lock, _job_id):
+    """The update itself (ops #905: it runs in the thread started by update_apply).
+
+    Returns (payload, http_status); `payload.success` says whether the update was installed.
+    """
     console_dir = os.path.dirname(os.path.abspath(__file__))
     git_env = {'GIT_TERMINAL_PROMPT': '0'}
     git_cfg = ['git', '-c', f'safe.directory={console_dir}']
@@ -13835,7 +13951,7 @@ def update_apply():
             os.remove(_update_lock)
         except Exception:
             pass
-        return jsonify(payload)
+        return payload, 200
 
     # v0.9.3: the record for one-step rollback is saved before HEAD moves; see the save just
     # before the checkout below (ops #1427: it used to be saved here, at the start of every click,
@@ -13893,6 +14009,7 @@ def update_apply():
 
         # ops #1329 (items 1-3): with HEAD still where it was, read the new tree, install the
         # libraries it pins and compile-check it. A verdict of "no" stops here, nothing changed.
+        _update_set_step(_job_id, 'Checking the new release before installing it...')
         _pf_ok, _pf_msg = _update_preflight_tree(console_dir, target_ref, git_cfg=git_cfg)
         if not _pf_ok:
             return _fail_release_lock({'success': False, 'error': _pf_msg})
@@ -13923,6 +14040,7 @@ def update_apply():
         except Exception:
             pass
 
+        _update_set_step(_job_id, 'Installing the new release...')
         checkout = _git(['checkout', '--force', target_ref], timeout=30)
         if checkout.returncode != 0 and '.lock' in _git_err(checkout).lower():
             if _update_clear_stale_git_locks(console_dir):
@@ -13961,6 +14079,14 @@ def update_apply():
         # ops #1329 (item 7): learn whether the restart command itself failed. A restart that
         # works kills this process first, so waiting here costs a few seconds and nothing else.
         _restart = {'event': threading.Event(), 'ok': None, 'error': ''}
+        # ops #905: say "installed, restarting" BEFORE the restart starts: it can kill this thread
+        # at once, and the new console reads this record to tell the page how the job ended.
+        _rec = _update_status_read() or {}
+        if _rec.get('job') == _job_id:
+            _rec.update({'state': 'restarting', 'step': 'Restarting the console...',
+                         'result': {'success': True, 'output': f'Updated to {target_label}',
+                                    'restart_required': True}})
+            _update_status_write(_rec)
         _detached_console_restart(delay=_UPDATE_RESTART_DELAY_S, result=_restart)
         if _restart['event'].wait(timeout=_UPDATE_RESTART_WAIT_S) and _restart['ok'] is False:
             return _fail_release_lock({
@@ -13969,12 +14095,12 @@ def update_apply():
                 'error': (f'The update to {target_label} is installed, but this console could not restart '
                           f'itself ({_restart["error"]}). Click Update Now again to retry the restart, or '
                           'use the Reboot button on the Console page.')})
-        return jsonify({
+        return {
             'success': True,
             'output': f'Updated to {target_label}',
             'restart_required': True,
             'restart_message': 'Console is restarting. You may see 502 briefly — wait 10–15 seconds then refresh the page.'
-        })
+        }, 200
     except Exception as e:
         return _fail_release_lock({'success': False, 'error': str(e)[:200]})
 
