@@ -100,6 +100,8 @@ from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
 from modules import takserver_sso as _sso
+from modules import logtimes as _logtimes     # ops #1679: times on every module log panel
+from modules import logstatus as _logstatus   # ops #1679 part 2: live status rows above the panes
 
 # v10.2.23 (ops #109): a client that reset TCP before its TLS handshake killed the
 # whole gunicorn worker (gthread wraps TLS on its event loop with nothing catching),
@@ -2353,7 +2355,7 @@ AUTHENTIK_VETTED_RELEASE = "2026.8.7"   # ops #1276: SECURITY, PENDING gated T&E
 # 2026-08-14).  There is deliberately NO startup converge that moves existing boxes:
 # MediaMTX exits hard on a bad cert/config, so an unattended version move on a live
 # streaming box is a crash-loop, not a warning.
-MEDIAMTX_VETTED_RELEASE = "1.22.0"      # ops #1643: 1.21.4 → 1.22.0 (Location header drops control characters, open redirect #6520; HTTP requests with no Origin allowed when all origins are allowed; stricter config checks; apiAllowOrigins/metricsAllowOrigins/pprofAllowOrigins deprecated but still read, our apiAllowOrigins: [] is unchanged and silent; `readers` in /v3/paths is deprecated, still returned). Previous 1.21.4 — ops #817: 1.21.3 → 1.21.4 (RTSP-over-WebSocket messages capped at 1 MiB and an idle timeout during tunnel detection, both pre-login; passwords/tokens no longer in the debug log; API hides more secrets; exits on a fatal UDP listener error). Component check on ops #818: fresh install + editor Upgrade/Rollback on Ubuntu 22.04 and Rocky 9 SELinux, RTSP/HLS/SRT+KLV, video in CloudTAK. Previous 1.21.3 — ops #428: 1.21.1 → 1.21.3 (recording/JWT/camera fixes, Go net/quic-go advisories; now exits on a fatal listen error such as a taken port). Previous 1.21.1 — v10.2.8 W7: SECURITY — GHSA-w334-5mp5-h897 (CRITICAL, 2026-10-08): CSRF on the Control API → runOnInit command execution, fixed in 1.21.1 (plus RTMP publisher panics GHSA-7498/-5jgv, fixed 1.21.0). FRESH installs only — existing boxes are told by the upstream badge and update in the web editor. Previous 1.20.0 — v10.1.34: pinned. Validated on test6 + test12 (Ubuntu x86) in the 10.1.33 fleet check with `moq: no` neutralising the fatal QUIC listener. Rocky/ARM coverage is a 10.1.34 T&E item — nuc ran 1.19.3 and aws-arm 1.19.2 at pin time.
+MEDIAMTX_VETTED_RELEASE = "1.22.1"      # ops #1743: 1.22.0 → 1.22.1 (WebRTC audio reorder buffer 5 → 4, a power of two: a publisher or viewer whose audio packets arrive out of order or are lost no longer panics the server; no other change). Previous 1.22.0 — ops #1643: 1.21.4 → 1.22.0 (Location header drops control characters, open redirect #6520; HTTP requests with no Origin allowed when all origins are allowed; stricter config checks; apiAllowOrigins/metricsAllowOrigins/pprofAllowOrigins deprecated but still read, our apiAllowOrigins: [] is unchanged and silent; `readers` in /v3/paths is deprecated, still returned). Previous 1.21.4 — ops #817: 1.21.3 → 1.21.4 (RTSP-over-WebSocket messages capped at 1 MiB and an idle timeout during tunnel detection, both pre-login; passwords/tokens no longer in the debug log; API hides more secrets; exits on a fatal UDP listener error). Component check on ops #818: fresh install + editor Upgrade/Rollback on Ubuntu 22.04 and Rocky 9 SELinux, RTSP/HLS/SRT+KLV, video in CloudTAK. Previous 1.21.3 — ops #428: 1.21.1 → 1.21.3 (recording/JWT/camera fixes, Go net/quic-go advisories; now exits on a fatal listen error such as a taken port). Previous 1.21.1 — v10.2.8 W7: SECURITY — GHSA-w334-5mp5-h897 (CRITICAL, 2026-10-08): CSRF on the Control API → runOnInit command execution, fixed in 1.21.1 (plus RTMP publisher panics GHSA-7498/-5jgv, fixed 1.21.0). FRESH installs only — existing boxes are told by the upstream badge and update in the web editor. Previous 1.20.0 — v10.1.34: pinned. Validated on test6 + test12 (Ubuntu x86) in the 10.1.33 fleet check with `moq: no` neutralising the fatal QUIC listener. Rocky/ARM coverage is a 10.1.34 T&E item — nuc ran 1.19.3 and aws-arm 1.19.2 at pin time.
 # Authentik 2026.8+ refuses to start on a database more than one release family behind it
 # (upstream lifecycle/migrate.py ensure_allowed_version: "Major version skips are not
 # allowed") — server and worker crash-loop before migrations, and TAK's LDAP goes with
@@ -2544,7 +2546,11 @@ AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.12.0-alpine'
 # peer), and cleans up the client CLI flags (client only). Rollback: re-pin the dev pair to
 # 0.83.2 / v2.98.0; the pin-restore heal converges boxes back, and 0.83.2 on a 0.84-migrated store is
 # a T&E row (ops #1522).
-NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.84.0"  # UNDER TRIAL (ops #427, #819, #1088, #1522)
+# ops #1522: 0.84.0 -> 0.84.1 (Dec 1): two management-only fixes (unique IDs for generated proxy-access
+# policies; group resources kept on the network-map fallback path; the store engine is read from the open
+# connection). No table, migration or config key changes (upstream compare v0.84.0...v0.84.1); the
+# dashboard has no newer tag than v2.100.0. Rollback: re-pin the dev server image to 0.84.0.
+NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.84.1"  # UNDER TRIAL (ops #427, #819, #1088, #1522)
 NETBIRD_DASHBOARD_DEV_IMAGE = "netbirdio/dashboard:v2.100.0"
 
 
@@ -19221,9 +19227,9 @@ def netbird_logs_api():
         return jsonify({'lines': ['NetBird is not deployed.']})
     
     import subprocess as _sp
-    r = _sp.run(_sudo_wrap(['docker', 'compose', 'logs', '--tail=100']), capture_output=True, text=True, cwd=nb_dir)
-    lines = (r.stdout or r.stderr or '').split('\n')
-    return jsonify({'lines': lines})
+    r = _sp.run(_sudo_wrap(['docker', 'compose', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, '--tail=100']), capture_output=True, text=True, cwd=nb_dir)
+    shown = _logtimes.format_text(r.stdout or r.stderr or '')
+    return jsonify({'lines': shown['entries'], 'last_line_at': shown['last_line_at']})
 
 _netbird_uninstall_status = {'running': False, 'complete': False, 'error': False}
 
@@ -23544,10 +23550,10 @@ def remote_assist_logs_api():
     import subprocess as _sp
     ra_dir = REMOTE_ASSIST_INSTALL_DIR
     try:
-        r = _sp.run(_remote_assist_compose_cmd(ra_dir, 'logs', '--tail', '150', 'server'),
+        r = _sp.run(_remote_assist_compose_cmd(ra_dir, 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, '--tail', '150', 'server'),
                     capture_output=True, text=True, timeout=20, cwd=ra_dir)
         raw = (r.stdout + r.stderr).splitlines()
-        return jsonify({'entries': raw[-150:]})
+        return jsonify(_logtimes.format_lines(raw[-150:]))
     except Exception as e:
         return jsonify({'entries': [], 'error': str(e)})
 
@@ -50455,11 +50461,13 @@ def _get_authentik_latest_release_tag(use_cache=True):
         return _authentik_release_cache.get('tag')
 
 
-def _get_authentik_target_release(settings=None, installed=None):
+def _get_authentik_target_release(settings=None, installed=None, hop=True):
     """Return the Authentik version this box's channel is allowed to update to.
 
     Pass `installed` (the running version) for an EXISTING install: the answer is then the
     next safe hop toward the channel target, never a family skip (_ak_upgrade_hop).
+    `hop=False` still lets `installed` steer the dev-channel cap (ops #1742) but returns the
+    channel target itself, which the version badge compares on its own.
 
     Dev channel (update_channel='dev'): whatever Authentik has shipped LATEST upstream.
     Dev simply tracks the newest release — an update shows up the moment upstream ships
@@ -50483,9 +50491,21 @@ def _get_authentik_target_release(settings=None, installed=None):
             _fi, _ft = _ak_ver_tuple(installed)[:2], _ak_ver_tuple(target)[:2]
             if len(_fi) == 2 and len(_ft) == 2 and _fi < _ak_ver_tuple(AUTHENTIK_VETTED_RELEASE)[:2] < _ft:
                 target = AUTHENTIK_VETTED_RELEASE
+        # ops #1742: dev does not jump to a NEW release family that has not passed the gated test
+        # (2026.11 migrates the database one way and the LDAP outpost image lost wget). The cap is
+        # the family of AUTHENTIK_VETTED_RELEASE, so it lifts by itself in the PR that moves the pin.
+        # It never touches a box that already runs a newer family (final or rc: 2026.11.0-rc2 reads
+        # as family 2026.11): that box keeps seeing upstream-latest, and is never offered a downgrade.
+        # A fresh install (installed=None) is capped too: its database starts on the vetted family.
+        _vfam = _ak_ver_tuple(AUTHENTIK_VETTED_RELEASE)[:2]
+        _ifam = _ak_ver_tuple(installed)[:2] if installed else ()
+        if _ak_ver_tuple(target)[:2] > _vfam and _ifam <= _vfam:
+            target = AUTHENTIK_VETTED_RELEASE
+            if installed and _ak_ver_tuple(installed) > _ak_ver_tuple(target):
+                target = installed   # a newer patch of the vetted family is already running
     else:
         target = AUTHENTIK_VETTED_RELEASE
-    return _ak_upgrade_hop(installed, target) if installed else target
+    return _ak_upgrade_hop(installed, target) if (installed and hop) else target
 
 
 def _ak_tag_is_sane(tag):
@@ -50783,7 +50803,7 @@ def _ak_family_move(cur_tuple, target_tuple):
     return len(cur_tuple) >= 2 and len(target_tuple) >= 2 and tuple(target_tuple[:2]) > tuple(cur_tuple[:2])
 
 
-def _ak_premove_dump(plog=None):
+def _ak_premove_dump(plog=None, from_tag='', to_tag=''):
     """Dump the Authentik database before a family move (ops #1331). (True, path) or (False, why).
 
     The move runs migrations the old image cannot read, so the rollback of a failed move is the
@@ -50814,7 +50834,79 @@ def _ak_premove_dump(plog=None):
     if not _size:
         return False, 'the database dump came out empty'
     _log('  Authentik database dumped before the family move: %s/authentik.pgdump (%d KB)' % (_dest, _size // 1024))
+    # ops #1751: say which version wrote this dump, next to it, so the restore command can put the
+    # tag back by itself. Best effort: a dump without it still restores with `--tag`.
+    try:
+        _write_priv(os.path.join(_dest, 'premove.json'),
+                    json.dumps({'from': from_tag, 'to': to_tag, 'taken': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+                                'infratak_version': VERSION}) + '\n', perm=0o600)
+    except Exception as _we:
+        _log('  could not write premove.json next to the dump (non-fatal): %s' % str(_we)[:120])
     return True, os.path.join(_dest, 'authentik.pgdump')
+
+
+# ops #1751: the dump a family move takes is the ONLY way back, so a retry must not replace it.
+# Pressing Update again after a move that already started would dump the migrated database,
+# and that dump is useless as a restore point. The settings key remembers the first one.
+AK_PREMOVE_KEY = 'authentik_premove'
+
+
+def _ak_premove_reusable(marker, from_tag, to_tag, restored=False):
+    """The dump path of an earlier press of THIS move that is still the restore point, or ''.
+
+    Reusable when the earlier press went as far as starting the new image (the database may have
+    been migrated since), it is the same move (same version to same version), and nobody has
+    restored it since. A press that failed before the new image started changed nothing, so a
+    fresh dump is better than an old one."""
+    if not isinstance(marker, dict) or restored:
+        return ''
+    if not (marker.get('dump') and marker.get('started')):
+        return ''
+    if marker.get('from') != from_tag or marker.get('to') != to_tag:
+        return ''
+    return str(marker['dump'])
+
+
+def _ak_premove_record(dump, from_tag, to_tag, started=False):
+    """Remember the restore point of this move. Never fails the update."""
+    try:
+        _s = load_settings()
+        _s[AK_PREMOVE_KEY] = {'dump': dump, 'from': from_tag, 'to': to_tag, 'started': bool(started),
+                              'at': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}
+        save_settings(_s)
+    except Exception as _e:
+        print('[authentik update] could not remember the restore point (non-fatal): %s' % str(_e)[:120], flush=True)
+
+
+def _ak_premove_set_started(started):
+    try:
+        _s = load_settings()
+        if isinstance(_s.get(AK_PREMOVE_KEY), dict):
+            _s[AK_PREMOVE_KEY]['started'] = bool(started)
+            save_settings(_s)
+    except Exception as _e:
+        print('[authentik update] could not update the restore point (non-fatal): %s' % str(_e)[:120], flush=True)
+
+
+def _ak_premove_was_restored(dump):
+    """True when the restore command already put this dump back (it leaves restored.json beside it)."""
+    try:
+        return bool(_read_priv(os.path.join(os.path.dirname(dump), 'restored.json')))
+    except Exception:
+        return False
+
+
+def _ak_restore_hint(dump, from_tag, to_tag):
+    """What to tell the operator after a family move failed (ops #1751). Names the dump taken
+    BEFORE the move and the one command that goes back. Plain words: the reader is mid-outage."""
+    _script = os.path.join(globals().get('BASE_DIR') or '/opt/infratak', 'scripts', 'authentik-restore-dump.sh')
+    return (f'The database may already have been changed by v{to_tag}, so v{from_tag or "the previous version"} '
+            f'may not start. The restore point from before the move is {dump}. '
+            f'To go back, drop the database and make it again from that dump. '
+            f'Do not restore over the changed database: the new tables stay behind and the next Update fails. '
+            f'As root on this box run: bash {_script} {dump}. '
+            f'It asks before it changes anything and keeps a copy of the current database. '
+            f'More: docs/RECOVERY.md')
 
 
 # ops #1322: ONE read-only SSH call that says which Authentik a REMOTE host has. Constant text, no
@@ -50957,7 +51049,7 @@ def _get_authentik_version_info():
         out['version'] = re.sub(r'^[vV\$\{AUTHENTIK_TAG:-]*', '', out['version']).rstrip('}').strip()
     # v10.2.25: an install a whole family behind is offered the intermediate step, not the
     # channel target — 2026.8 will not start on a database that skipped 2026.5.
-    out['final_target'] = _get_authentik_target_release(_s)
+    out['final_target'] = _get_authentik_target_release(_s, installed=out['version'] or None, hop=False)
     target = _ak_upgrade_hop(out['version'], out['final_target']) if out['version'] else out['final_target']
     out['upgrade_step'] = target != out['final_target']
     out['latest'] = target
@@ -54517,18 +54609,92 @@ def takportal_container_logs():
     r = None
     if os.path.exists(os.path.join(_takportal_dir(), 'docker-compose.yml')):
         try:
-            r = _takportal_compose(['logs', '--no-color', '--tail', str(lines)] + ([service] if service else []),
+            r = _takportal_compose(['logs', '--no-color', _logtimes.LOG_TIMESTAMPS_FLAG, '--tail', str(lines)] + ([service] if service else []),
                                    timeout=15, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         except Exception:
             r = None
     if r is None or r.returncode != 0 or not (r.stdout or '').strip():
-        r = subprocess.run(_sudo_wrap(['docker', 'logs', _takportal_ref(), '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+        r = subprocess.run(_sudo_wrap(['docker', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, _takportal_ref(), '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
     entries = []
     skip_lines = {'npm error', 'npm ERR', 'signal SIGTERM', 'command failed', 'A complete log of this run'}
     for line in (r.stdout.strip().split('\n') if r.stdout.strip() else []):
         if not any(s in line for s in skip_lines):
             entries.append(line)
-    return jsonify({'entries': entries})
+    # ops #1679: every line shows its time; `last_line_at` lets the page say how old the newest line is.
+    # Part 2: repeats collapse to one line, and an error written while TAK Server was being
+    # updated or restarted by Guard Dog carries a gray "Expected" note (`tags`).
+    return jsonify(_logtimes.format_lines(entries, windows=_tak_restart_windows()))
+
+
+# ── ops #1679 part 2: what is true NOW, shown above the log panes ─────────────────────────────
+_RESTART_WINDOWS_TTL_S = 30
+_GUARDDOG_RESTARTS_LOG = '/var/log/takguard/restarts.log'
+_restart_windows_cache = [0.0, []]
+
+
+def _tak_restart_windows():
+    """Times TAK Server was away on purpose: console TAK Server updates (takserver_update_history.json)
+    and Guard Dog restarts of TAK Server (restarts.log). Read-only, cached 30 s (the log panes
+    refresh every 10 s). Never raises: no history, no Guard Dog or an unreadable file gives no windows."""
+    now = time.time()
+    if now - _restart_windows_cache[0] < _RESTART_WINDOWS_TTL_S:
+        return list(_restart_windows_cache[1])
+    wins = []
+    try:
+        wins += _logtimes.windows_from_update_history(_tak_update_history(), now=now)
+    except Exception:
+        pass
+    try:
+        lines = _diag_tail(_GUARDDOG_RESTARTS_LOG, 256 * 1024)
+        if lines is None and os.path.exists('/opt/tak-guarddog'):
+            lines = (_read_priv(_GUARDDOG_RESTARTS_LOG) or '').splitlines()[-3000:]
+        wins += _logtimes.windows_from_guarddog_log(lines or [])
+    except Exception:
+        pass
+    _restart_windows_cache[0], _restart_windows_cache[1] = now, wins
+    return list(wins)
+
+
+_LOGSTATUS_TTL_S = 3
+_logstatus_locks = {}
+_logstatus_cache = {}
+
+
+def _logstatus_once(key, check):
+    """One check per row at a time, and an answer under 3 s old is reused: many browsers on one
+    page cost one `docker exec`, not one each. A check that raises is a gray row, never a 500."""
+    lock = _logstatus_locks.setdefault(key, threading.Lock())
+    with lock:
+        hit = _logstatus_cache.get(key)
+        if hit and time.time() - hit[0] < _LOGSTATUS_TTL_S:
+            return hit[1]
+        try:
+            res = check()
+        except Exception:
+            res = _logstatus.row('unknown', 'Could not run the check.')
+        _logstatus_cache[key] = (time.time(), res)
+        return res
+
+
+@app.route('/api/takportal/reach')
+@login_required
+def takportal_reach_status():
+    """Row above the TAK Portal log: can the Portal open 8089 and 8443 on TAK Server right now?
+    A connection test from INSIDE the Portal container (read-only: one file read, two TCP connects)."""
+    def check():
+        c = _takportal_web_container()
+        if not c:
+            return _logstatus.row('unknown', 'TAK Portal is not running.')
+        try:
+            r = subprocess.run(_sudo_wrap(['docker', 'exec', c['id'], 'node', '-e', _logstatus.PORTAL_REACH_SCRIPT,
+                                           _TAKPORTAL_SETTINGS_PATH] + [str(p) for p in _logstatus.TAK_PORTS]),
+                               capture_output=True, text=True, timeout=10)
+        except Exception:
+            return _logstatus.row('unknown', 'Could not check whether TAK Portal reaches TAK Server.')
+        if r.returncode != 0:
+            return _logstatus.row('unknown', 'Could not check whether TAK Portal reaches TAK Server.')
+        return _logstatus.portal_reach_row(r.stdout)
+    return jsonify(_logstatus_once('takportal', check))
 
 @app.route('/api/takportal/ssh-status')
 @login_required
@@ -60034,29 +60200,47 @@ def cloudtak_container_logs():
         if not (rcfg.get('host') or '').strip():
             return jsonify({'entries': ['Remote host not configured']})
         if container:
-            cmd = f"docker logs {container} --tail {lines} 2>&1"
+            cmd = f"docker logs {_logtimes.LOG_TIMESTAMPS_FLAG} {container} --tail {lines} 2>&1"
         else:
-            cmd = "cd ~/CloudTAK && docker compose logs --tail " + str(lines) + " 2>&1"
+            cmd = "cd ~/CloudTAK && docker compose logs " + _logtimes.LOG_TIMESTAMPS_FLAG + " --tail " + str(lines) + " 2>&1"
         ok, out = _ssh_probe(rcfg, cmd, timeout=20)
         entries = [l for l in ((out or '').strip().split('\n') if (out or '').strip() else []) if l.strip()]
         if not ok and not entries:
             entries = ['Could not fetch remote logs']
-        return jsonify({'entries': entries})
+        return jsonify(_logtimes.format_lines(entries, windows=_tak_restart_windows()))
     cloudtak_dir = os.path.expanduser('~/CloudTAK')
     compose_yml = os.path.join(cloudtak_dir, 'docker-compose.yml')
     if not os.path.exists(compose_yml):
         compose_yml = os.path.join(cloudtak_dir, 'compose.yaml')
     if container:
-        r = subprocess.run(_sudo_wrap(['docker', 'logs', container, '--tail', str(lines)]),
+        r = subprocess.run(_sudo_wrap(['docker', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, container, '--tail', str(lines)]),
             capture_output=True, text=True, timeout=15)
     else:
         if os.path.exists(compose_yml):
             # No `-f`: COMPOSE_FILE in .env adds the operator's services' logs (GH #261).
-            r = subprocess.run(_sudo_wrap(['docker', 'compose', 'logs', '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15, cwd=cloudtak_dir)
+            r = subprocess.run(_sudo_wrap(['docker', 'compose', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15, cwd=cloudtak_dir)
         else:
-            r = subprocess.run(_sudo_wrap(['docker', 'logs', 'cloudtak-api-1', '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
+            r = subprocess.run(_sudo_wrap(['docker', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, 'cloudtak-api-1', '--tail', str(lines)]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
     entries = [l for l in (r.stdout.strip().split('\n') if r.stdout.strip() else []) if l.strip()]
-    return jsonify({'entries': entries})
+    return jsonify(_logtimes.format_lines(entries, windows=_tak_restart_windows()))
+
+
+@app.route('/api/cloudtak/status')
+@login_required
+def cloudtak_live_status():
+    """ops #1679: row above the CloudTAK log: are its containers up right now? Read-only `docker ps`.
+    A CloudTAK on another host shows no row (its logs come over SSH; nothing here checks it)."""
+    def check():
+        cfg = _get_cloudtak_deployment_config(load_settings())
+        if cfg.get('target_mode') == 'remote':
+            return _logstatus.no_row()
+        r = subprocess.run(_sudo_wrap(['docker', 'ps', '-a', '--filter', 'name=cloudtak-',
+                                       '--format', '{{.Names}}|{{.Status}}']),
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            return _logstatus.row('unknown', 'Could not read the container list.')
+        return _logstatus.cloudtak_row(r.stdout)
+    return jsonify(_logstatus_once('cloudtak', check))
 
 # Remote CloudTAK removal (ops #740). The Garage store container writes ~/CloudTAK/.docker-garage
 # as ROOT, so on a host whose SSH user is not root (ubuntu, ec2-user) a plain `rm -rf ~/CloudTAK`
@@ -70045,7 +70229,7 @@ def _webodm_odm_limits(detected_cores, cfg):
 #                db/18. A 4.x database cannot be opened by 3.x, so Update dumps the 9.5 database
 #                first and puts 3.x back by itself if the upgrade fails (_run_webodm_update).
 #                https://github.com/OpenDroneMap/WebODM/blob/v4.0.0/db/db-upgrade-9-to-18
-WEBODM_VERSION = '4.1.0'   # 4.1.0 (ops #1526): new 3D viewer, plugin settings and admin menu, NodeMicMac removed; no DB migration, no compose change. 4.0.1 (ops #820): project permission checks hardened
+WEBODM_VERSION = '4.1.1'   # 4.1.1 (ops #1526): streaming meshes (NXT) in the 3D viewer, cache headers, undo/redo fix; no DB migration, no compose change. 4.1.0 (ops #1526): new 3D viewer, plugin settings and admin menu, NodeMicMac removed; no DB migration, no compose change. 4.0.1 (ops #820): project permission checks hardened
 # TAK overlay plugin (a personal GitHub account's repo, loaded INTO the WebODM container). ops #637:
 # pinned to a release tag and its commit. The clone is refused unless HEAD is exactly
 # WEBODM_OVERLAY_SHA. Reviewed whole-tree at this ref (module-scan). Bump both together after a
@@ -72568,6 +72752,128 @@ def _ensure_docker_log_limits_remote(remote_cfg, log_fn=None):
     return False, False
 
 
+# ops #1747: a remote module host deployed before ops #736 has no /etc/docker/daemon.json log
+# limits, and nothing set them again until an operator ran a module Deploy on that host. The console
+# start now does it, one host at a time, after the post-update deploy has ended.
+_REMOTE_LOG_LIMITS_DOCKER_CMD = 'command -v docker >/dev/null 2>&1 && echo HAS_DOCKER || echo NO_DOCKER'
+_REMOTE_CONTAINER_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
+
+
+def _remote_docker_run_cmd(docker_args):
+    """Remote shell text: `docker <args>` as the SSH user, then through `sudo -n` when the user is not
+    in the docker group. Output of the first one that works; never fails the SSH command itself.
+    `docker_args` is built here from constants and names that passed _REMOTE_CONTAINER_NAME_RE."""
+    return (f'(docker {docker_args} 2>/dev/null || sudo -n docker {docker_args} 2>/dev/null); true')
+
+
+def _remote_running_containers(remote_cfg):
+    """Names of the containers running on the remote host, or None when that could not be read."""
+    try:
+        ok, out = _ssh_probe(remote_cfg, _remote_docker_run_cmd("ps --format '{{.Names}}'"), timeout=30)
+    except Exception:
+        return None
+    if not ok:
+        return None
+    return [n for n in (out or '').split() if _REMOTE_CONTAINER_NAME_RE.match(n)]
+
+
+def _remote_containers_without_log_cap(remote_cfg):
+    """Names of running json-file containers on the remote host that have no max-size. Docker gives a
+    container its log settings when it is created, so these keep unlimited logs after daemon.json
+    changes, until their module is updated or deployed again. Empty list when none or unreadable."""
+    fmt = '{{.Name}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}'
+    cmd = ("(ids=$(docker ps -q 2>/dev/null) && [ -n \"$ids\" ] && docker inspect --format '" + fmt + "' $ids 2>/dev/null) "
+           "|| (ids=$(sudo -n docker ps -q 2>/dev/null) && [ -n \"$ids\" ] && sudo -n docker inspect --format '" + fmt + "' $ids 2>/dev/null); true")
+    try:
+        ok, out = _ssh_probe(remote_cfg, cmd, timeout=30)
+    except Exception:
+        return []
+    names = []
+    for line in (out or '').splitlines():
+        parts = line.strip().split('|')
+        if len(parts) == 3 and parts[1] == 'json-file' and not parts[2]:
+            n = parts[0].lstrip('/')
+            if _REMOTE_CONTAINER_NAME_RE.match(n):
+                names.append(n)
+    return names
+
+
+def _remote_docker_log_limits_for_host(remote_cfg, log_fn=print, sleep=None):
+    """Set the Docker log limits on one remote module host that does not have them (ops #1747).
+    Returns one of 'no-docker', 'unreachable', 'already', 'set', 'failed'.
+    Docker is restarted only when the file changes (a restart stops the containers for a few
+    seconds, and the ones with restart policy `no` stay down), so the running containers are listed
+    first and any that did not come back are started again. Never raises."""
+    sleep = sleep or time.sleep
+    try:
+        ok, out = _ssh_probe(remote_cfg, _REMOTE_LOG_LIMITS_DOCKER_CMD, timeout=30)
+        if not ok:
+            log_fn(f"  ⚠ remote host {remote_cfg.get('host')}: could not check Docker log limits: {(out or '')[-120:]}")
+            return 'unreachable'
+        if 'HAS_DOCKER' not in (out or ''):
+            return 'no-docker'
+        before = _remote_running_containers(remote_cfg)
+        ok, restarted = _ensure_docker_log_limits_remote(remote_cfg, log_fn=log_fn)
+        if not ok:
+            return 'failed'
+        if not restarted:
+            return 'already'
+        sleep(20)
+        after = _remote_running_containers(remote_cfg)
+        down = [n for n in (before or []) if n not in (after or [])]
+        if before is None or after is None:
+            log_fn("  ⚠ Docker was restarted on the remote host and its containers could not be listed. "
+                   "Check them from their module pages.")
+        for n in down:
+            try:
+                _ssh_probe(remote_cfg, _remote_docker_run_cmd(f'start {n}'), timeout=60)
+            except Exception:
+                pass
+        if down:
+            log_fn(f"  Started again after the Docker restart: {', '.join(down)}")
+        left = _remote_containers_without_log_cap(remote_cfg)
+        if left:
+            log_fn("  These containers were created before the limit and keep unlimited logs until their "
+                   f"module is updated or deployed again: {', '.join(left)}")
+        return 'set'
+    except Exception as e:
+        try:
+            log_fn(f"  ⚠ Docker log limits on remote host: {str(e)[:120]}")
+        except Exception:
+            pass
+        return 'failed'
+
+
+def _startup_remote_docker_log_limits(wait_first_s=120, poll_s=15, max_wait_s=2400, log_fn=print, sleep=None):
+    """ops #1747: on every console boot (Update Now restarts it), give each remote module host
+    that has no Docker log limits the same limits a Deploy sets (ops #736). Idempotent: a host that
+    has them is only read. It waits for the post-update deploy to end first, because that deploy
+    may be recreating containers on the same host, then goes one host at a time. Daemon thread:
+    an unreachable host never blocks boot."""
+    sleep = sleep or time.sleep
+    try:
+        hosts = [h for h in _remote_hosts(load_settings()) if not h.get('excluded')]
+        if not hosts:
+            return {}
+        sleep(wait_first_s)
+        waited = 0
+        while waited < max_wait_s and (_POST_UPDATE_ACTIVE['on'] or _post_update_in_progress() is not None
+                                       or _stack_job_running()):
+            sleep(poll_s)
+            waited += poll_s
+        results = {}
+        for h in hosts:
+            res = _remote_docker_log_limits_for_host(h['ssh'], log_fn=log_fn, sleep=sleep)
+            results[h['host']] = res
+            if res == 'set':
+                log_fn(f"Startup migration: Docker log limits (50 MB × 3) are now set on the remote host "
+                       f"{h['host']} ({', '.join(h.get('labels') or [])}).")
+        return results
+    except Exception as _e:
+        log_fn(f"Startup migration: remote Docker log limits error (non-fatal): {_e}")
+        return {}
+
+
 def _update_boot_stagger_service():
     """Create/update a systemd service that staggers Docker container startup on boot.
     Called after any module deploy or uninstall so it always reflects current state.
@@ -72938,9 +73244,9 @@ def nodered_logs():
     compose = os.path.join(nr_dir, 'docker-compose.yml')
     if not os.path.exists(compose):
         return jsonify({'entries': []})
-    r = subprocess.run(_sudo_wrap(['docker', 'compose', '-f', compose, 'logs', f'--tail={lines}']), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15, cwd=nr_dir)
+    r = subprocess.run(_sudo_wrap(['docker', 'compose', '-f', compose, 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, f'--tail={lines}']), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15, cwd=nr_dir)
     entries = [l for l in (r.stdout.strip().split('\n') if r.stdout else []) if l.strip()]
-    return jsonify({'entries': entries})
+    return jsonify(_logtimes.format_lines(entries))
 
 
 @app.route('/api/nodered/remote-metrics')
@@ -77047,6 +77353,17 @@ def _docker_port_guard_files(name, ports, allow_ips):
     Docker's own bridges: with bridge netfilter on, traffic between two containers of one
     network also passes DOCKER-USER, so a network Docker makes after this script ran (the
     guard is written before `compose up`) must work at once.
+    ops #1741: the same IPv4 allow-list sits in the `raw` table too (chain INFRATAK-<NAME>-RAW,
+    jumped from PREROUTING for a new connection to each port). On Rocky/RHEL 9 with Docker 29 a
+    `firewall-cmd --reload` makes Docker put its own FORWARD jump ahead of DOCKER-USER for 0.6 to
+    2 s (longer with more Docker networks), and in that time DOCKER-USER sees nothing (measured,
+    20 of 20 reloads open). `raw` PREROUTING runs before NAT and before every FORWARD rule
+    (https://man7.org/linux/man-pages/man8/iptables.8.html, "raw"), so the reload does not
+    change what it sees. A jump in INPUT does not close the gap: the packet is forwarded.
+    A host with no `raw` table keeps the DOCKER-USER guard alone and the script says so.
+    On Docker's nftables backend (set by hand, experimental) DOCKER-USER is not used at all
+    (https://docs.docker.com/engine/network/firewall-nftables/); the raw twin still applies
+    there (measured). See PLATFORM_REFERENCE.md, Docker.
     """
     if not _PORT_GUARD_NAME_RE.match(name or ''):
         raise ValueError(f'bad port guard name: {name!r}')
@@ -77055,6 +77372,10 @@ def _docker_port_guard_files(name, ports, allow_ips):
         raise ValueError(f'bad port list: {ports!r}')
     _ips = sorted({str(ipaddress.IPv4Address(ip)) for ip in allow_ips})
     chain = f'INFRATAK-{name.upper()}'
+    raw_chain = f'{chain}-RAW'
+    if len(raw_chain) > 28:
+        # iptables takes a chain name of 28 characters at most
+        raise ValueError(f'port guard name too long for its raw chain: {name!r}')
     lines = [
         '#!/bin/sh',
         f'# infra-TAK port guard ({name}): only the console may reach Docker-published port(s) '
@@ -77093,6 +77414,43 @@ set -f'''.splitlines()
         'for p in $(iptables -w -S DOCKER-USER | sed -n "/ -j $C\\$/s/.*--ctorigdstport \\([0-9][0-9]*\\).*/\\1/p"); do',
         '  case "$KEEP" in *" $p "*) ;; *) iptables -w -D DOCKER-USER -p tcp -m conntrack --ctorigdstport "$p" --ctdir ORIGINAL -j "$C" || exit 1;; esac',
         'done',
+    ]
+    # ops #1741: the raw twin (see the docstring). Same rules in the same order as the chain
+    # above: the allowed addresses, the interfaces that are not Docker's, Docker's own bridges
+    # (a container on this box that calls a published port comes in on one), then DROP.
+    # The filter chain above is whole again before this one is emptied, and the other way round
+    # on the next run, so one of the two holds at every moment of a rewrite.
+    # A jump for a port that left the list is removed, as in DOCKER-USER.
+    lines += [
+        f'CR={raw_chain}',
+        'RAW=""; iptables -w -t raw -S PREROUTING >/dev/null 2>&1 && RAW=1',
+        'if [ -n "$RAW" ]; then',
+        '  iptables -w -t raw -N "$CR" 2>/dev/null || iptables -w -t raw -F "$CR" || exit 1',
+    ]
+    lines += [f'  iptables -w -t raw -A "$CR" -s {ip} -j RETURN || exit 1' for ip in _ips]
+    lines += [
+        '  for i in $NOTDOCKER; do iptables -w -t raw -A "$CR" -i "$i" -j DROP || exit 1; done',
+        '  iptables -w -t raw -A "$CR" -i docker0 -j RETURN || exit 1',
+        '  iptables -w -t raw -A "$CR" -i br-+ -j RETURN || exit 1',
+        '  iptables -w -t raw -A "$CR" -j DROP || exit 1',
+    ]
+    # The jump: a packet that asks for a new connection (SYN set, ACK and RST not set; FIN is not
+    # looked at, so SYN+FIN is taken too). `raw` runs before connection tracking, so a match on the
+    # port alone would also take the REPLY packets of an outgoing connection whose source port is
+    # this number (DOCKER-USER never did: it matches the original direction only). No connection
+    # starts without such a packet. `! -i lo`: what starts on the box itself is not touched, as
+    # before. https://man7.org/linux/man-pages/man8/iptables-extensions.8.html (tcp, --tcp-flags)
+    raw_jump = '-p tcp --dport {} --tcp-flags SYN,RST,ACK SYN ! -i lo -j "$CR"'
+    for p in _ports:
+        m = raw_jump.format(p)
+        lines.append(f'  iptables -w -t raw -C PREROUTING {m} 2>/dev/null || iptables -w -t raw -I PREROUTING {m} || exit 1')
+    lines += [
+        '  for p in $(iptables -w -t raw -S PREROUTING | sed -n "/ -j $CR\\$/s/.*--dport \\([0-9][0-9]*\\).*/\\1/p"); do',
+        '    case "$KEEP" in *" $p "*) ;; *) iptables -w -t raw -D PREROUTING ' + raw_jump.format('"$p"') + ' || exit 1;; esac',
+        '  done',
+        'else',
+        '  echo "infratak-port-guard: this host has no raw table (iptables -t raw), the guard is in DOCKER-USER only" >&2',
+        'fi',
     ]
     # ops #672: Docker also publishes each port on IPv6 ([::]:PORT, through docker-proxy). That
     # traffic enters through INPUT, not DOCKER-USER, so the IPv4 rules above do not apply to it.
@@ -77137,6 +77495,10 @@ set -f'''.splitlines()
         '  NOTDOCKER=$(look_twice)',
         f'  n={len(_ips) + 1}',
         '  for i in $NOTDOCKER; do iptables -w -I "$C" "$n" -i "$i" -j DROP || exit 1; n=$((n + 1)); done',
+        '  if [ -n "$RAW" ]; then',
+        f'    n={len(_ips) + 1}',
+        '    for i in $NOTDOCKER; do iptables -w -t raw -I "$CR" "$n" -i "$i" -j DROP || exit 1; n=$((n + 1)); done',
+        '  fi',
         '  if [ -e /proc/net/if_inet6 ]; then',
         '    n=2',
         '    for i in $NOTDOCKER; do ip6tables -w -I "$C" "$n" -i "$i" -p tcp -j REJECT --reject-with tcp-reset || exit 1; n=$((n + 1)); done',
@@ -77188,6 +77550,11 @@ def _remote_docker_port_guard(deploy_cfg, settings, name, ports, log_fn=None, ex
     _unit = f'infratak-port-guard-{name}.service'
     _chain = f'INFRATAK-{name.upper()}'
     _p0 = int(list(ports)[0])
+    # ops #1741: the raw jumps to check are read from the script itself, so the check asks for
+    # exactly what the script wrote.
+    _raw_jumps = re.findall(r'^ *(iptables -w -t raw -C PREROUTING [^"|]+ -j) "\$CR" 2>/dev/null \|\|', script, re.M)
+    if len(_raw_jumps) != len(list(ports)):
+        raise ValueError('port guard script has no raw jump for each port')
     cmd = (
         'S=""; [ "$(id -u)" = 0 ] || S="sudo -n"; '
         f'had=no; [ -f /etc/systemd/system/{_unit} ] && had=yes; '
@@ -77198,6 +77565,11 @@ def _remote_docker_port_guard(deploy_cfg, settings, name, ports, log_fn=None, ex
         f'$S iptables -w -C DOCKER-USER -p tcp -m conntrack --ctorigdstport {_p0} --ctdir ORIGINAL -j {_chain} && '
         # ops #672: and the IPv6 jump, on a kernel that has IPv6 (the script skips it otherwise)
         f'{{ [ ! -e /proc/net/if_inet6 ] || $S ip6tables -w -C INPUT -p tcp --dport {_p0} -j {_chain}; }} && '
+        # ops #1741: and the raw twin: the jump of every port and the chain's closing DROP. A host
+        # with no raw table (the script's own test) has none: say so, the DOCKER-USER guard stands.
+        '{ if $S iptables -w -t raw -S PREROUTING >/dev/null 2>&1; then '
+        + ' && '.join(f'$S {_j} {_chain}-RAW' for _j in _raw_jumps)
+        + f' && $S iptables -w -t raw -C {_chain}-RAW -j DROP; else echo "GUARD_NORAW"; fi; }} && '
         # ops #1628: after the OK line, name the interfaces the guard refused because they are
         # not Docker's. Inside the && chain, so a failed step still ends non-zero with its reason.
         '{ echo "GUARD_OK had=$had"; '
@@ -77211,6 +77583,12 @@ def _remote_docker_port_guard(deploy_cfg, settings, name, ports, log_fn=None, ex
             _log(f"  ✓ Port {ports_txt} locked to the console ({', '.join(_ips)}) in DOCKER-USER, IPv6 refused (kept across reboot)")
         else:
             _log(f"  ⚠ Port {ports_txt} dropped for every source: no console IP found. Set Settings → Server IP.")
+        # ops #1741: no ⚠ (the run would end "partial" on every deploy for something the operator
+        # cannot change from here); the plain fact, once per guard.
+        if any(_ln.strip() == 'GUARD_NORAW' for _ln in (out or '').splitlines()):
+            _log(f"  ℹ This host has no raw table (iptables -t raw): the lock for port {ports_txt} is in "
+                 "DOCKER-USER only. If the host runs firewalld, a firewall reload can let the port answer "
+                 "any address for a second or two.")
         # the names come from the remote box: show only what an interface name can hold
         _refused = sorted({_ln[10:].strip() for _ln in (out or '').splitlines()
                            if _ln.startswith('NOTDOCKER ') and re.match(r'^[A-Za-z0-9_.@+-]{1,15}$', _ln[10:].strip())})[:8]
@@ -78508,11 +78886,12 @@ function loadContainerLogs() {
   if (!el) return;
   var url = activeContainer ? "/api/cloudtak/logs?lines=80&container=" + encodeURIComponent(activeContainer) : "/api/cloudtak/logs?lines=80";
   fetch(url).then(function(r) { return r.json(); }).then(function(d) {
-    el.textContent = (d.entries && d.entries.length) ? d.entries.join("\\n") : "(no log output)";
+    el.textContent = (d.entries && d.entries.length) ? d.entries.map(function(e, i) { return (d.tags && d.tags[i]) ? e + "\\n    \u21b3 " + d.tags[i] : e; }).join("\\n") : "(no log output)";
+    if (window.showLastLogLine) showLastLogLine("container-logs-meta", d.last_line_at);
     el.scrollTop = el.scrollHeight;
   }).catch(function() { if (el) el.textContent = "Failed to load logs"; });
 }
-if (document.getElementById("container-logs")) { filterLogs(""); setInterval(loadContainerLogs, 8000); }
+if (document.getElementById("container-logs")) { filterLogs(""); setInterval(loadContainerLogs, 8000); if (window.watchStatusRow) watchStatusRow("cloudtak-status-row", "/api/cloudtak/status"); }
 
 window.doUninstall = function() {
   var password = document.getElementById("uninstall-password").value;
@@ -79284,6 +79663,13 @@ def authentik_control():
                 _hint = _cur.get('hint') or 'Fix that, then press Update again.'
                 return jsonify({'error': f'Refusing to update {_rh}: {_cur["error"]}. '
                                          f'Nothing was changed. {_hint}'}), 500
+            # ops #1742: the dev-channel cap reads the family the host REALLY runs (an .env pin such as
+            # 2026.11.0-rc2 is invisible to the version above), so ask again with that.
+            if _cur.get('tag'):
+                latest = _get_authentik_target_release(settings, installed=_cur['tag'])
+                if not _ak_tag_is_sane(latest):
+                    return jsonify({'error': f'Refusing to update: target release '
+                                             f'"{latest}" is not a valid Authentik version.'}), 500
             _cur_t = (_cur['tuple'] + (0, 0, 0))[:3]
             _tgt_t = (_ak_ver_tuple(latest) + (0, 0, 0))[:3]
             if _cur_t > _tgt_t:
@@ -79437,13 +79823,28 @@ def authentik_control():
         # read, so the old image is not a rollback. Dump the database first; no dump, no move.
         _family = {'move': _ak_family_move(_cur['tuple'], (_ak_ver_tuple(latest) + (0, 0, 0))[:3]), 'dump': ''}
         if _family['move']:
-            _mod_result_step('authentik', 'dump the database before the family move')
-            _dok, _dres = _ak_premove_dump()
-            if not _dok:
-                return jsonify({'error': f'Refusing to move Authentik from v{_inst} to v{latest}: {_dres}. '
-                                         f'This move changes the database, so it needs a dump first. '
-                                         f'Nothing was changed. Fix that, then press Update again.'}), 500
-            _family['dump'] = _dres
+            # ops #1751: a retry of a move that already started keeps the FIRST dump. A new dump of
+            # a migrated database is not a way back, and the restore must name the one that is.
+            _prior = ''
+            try:
+                _marker = load_settings().get(AK_PREMOVE_KEY)
+                if isinstance(_marker, dict) and _marker.get('dump'):
+                    _prior = _ak_premove_reusable(_marker, _inst, latest,
+                                                  restored=_ak_premove_was_restored(str(_marker['dump'])))
+            except Exception:
+                _prior = ''
+            if _prior:
+                _mod_result_step('authentik', 'keep the dump from the first press of this move')
+                _family['dump'] = _prior
+            else:
+                _mod_result_step('authentik', 'dump the database before the family move')
+                _dok, _dres = _ak_premove_dump(from_tag=_inst, to_tag=latest)
+                if not _dok:
+                    return jsonify({'error': f'Refusing to move Authentik from v{_inst} to v{latest}: {_dres}. '
+                                             f'This move changes the database, so it needs a dump first. '
+                                             f'Nothing was changed. Fix that, then press Update again.'}), 500
+                _family['dump'] = _dres
+                _ak_premove_record(_dres, _inst, latest, started=False)
         # ops #1331: pull the target images BEFORE any file is written. A kill (or a registry that
         # does not answer) during the pull used to leave the new pin in compose and `.env` while the
         # old containers ran; the next `compose up -d` (Guard Dog, Reconfigure, startup) then moved
@@ -79555,6 +79956,9 @@ def authentik_control():
                                              f'compose, so the update did not start '
                                              f'({_restore_pin()}). Try again in a minute.'}), 409
                 _mod_result_step('authentik', 'pull + recreate')
+                if _family['dump']:
+                    # ops #1751: from here the database may be migrated; a retry keeps this dump.
+                    _ak_premove_set_started(True)
                 _last = _run_priv_chain([['docker', 'compose', 'pull'],
                                          ['docker', 'compose', 'down', '--timeout', '30'],
                                          ['docker', 'compose', 'up', '-d']],
@@ -79569,15 +79973,20 @@ def authentik_control():
                     # bring it back up on the old version (its images are still here — nothing is pruned
                     # before success).
                     _rp = _restore_pin()
-                    if _last is not None and isinstance(_last.args, list) and _last.args[-2:] == ['up', '-d']:
+                    _at_up = _last is not None and isinstance(_last.args, list) and _last.args[-2:] == ['up', '-d']
+                    if _family['dump'] and not _at_up:
+                        # ops #1751: `pull` or `down` failed, so the new image never started and the
+                        # database is as it was. The next press may take a fresh dump.
+                        _ak_premove_set_started(False)
+                    if _at_up:
                         _mod_result_step('authentik', 'roll back: start the previous version')
                         _rb = _run_priv_chain([['docker', 'compose', 'up', '-d']], 'and', timeout=360, cwd=ak_dir)
                         _rp += ('; restarted on the previous version' if _rb is not None and _rb.returncode == 0
                                 else '; the previous version did NOT come back up either — check the Authentik containers')
                         if _family['dump']:
                             # ops #1331: the new image may have migrated the database before it failed.
-                            _rp += (f'; the database may already have been changed by v{latest}, so the previous '
-                                    f'version may not start. A dump taken before the move is at {_family["dump"]}')
+                            # ops #1751: name the dump and the way back, not only where the dump is.
+                            _rp += '. ' + _ak_restore_hint(_family['dump'], _inst, latest)
                     return jsonify({'error': f'Authentik pull/recreate failed ({_which}): '
                                              f'{_real or _err[-400:] or "no output"} ({_rp})'}), 500
             # (e) Confirm the RUNNING image before claiming success, and only prune once it
@@ -79595,7 +80004,7 @@ def authentik_control():
                 if _run_tag:
                     break
             _authentik_release_cache['tag'] = None
-            _dump_note = (f' A dump taken before the move is at {_family["dump"]}.' if _family['dump'] else '')
+            _dump_note = (' ' + _ak_restore_hint(_family['dump'], _inst, latest) if _family['dump'] else '')
             if not _run_tag:
                 return jsonify({'error': f'Authentik did not come back up after the update to '
                                          f'v{latest} (no authentik-server container running). '
@@ -79625,7 +80034,8 @@ def authentik_control():
                             'version': _run_tag})
         except Exception as _e:
             _authentik_release_cache['tag'] = None
-            return jsonify({'error': f'Authentik update failed: {str(_e)[:400]} ({_restore_pin()})'}), 500
+            _hint = (' ' + _ak_restore_hint(_family['dump'], _inst, latest)) if _family['dump'] else ''
+            return jsonify({'error': f'Authentik update failed: {str(_e)[:400]} ({_restore_pin()}){_hint}'}), 500
         finally:
             # A failed update hands Authentik straight back to Guard Dog: whatever state it
             # was left in is the watcher's to judge (its migration check still applies).
@@ -79775,17 +80185,43 @@ def authentik_container_logs():
     deploy_cfg = _get_module_deployment_config(settings, 'authentik_deployment')
     if deploy_cfg.get('target_mode') == 'remote' and (deploy_cfg.get('remote', {}).get('host') or '').strip():
         if container:
-            ok, out = _ssh_probe(deploy_cfg['remote'], f'docker logs {container} --tail {lines} 2>&1', timeout=15)
+            ok, out = _ssh_probe(deploy_cfg['remote'], f'docker logs {_logtimes.LOG_TIMESTAMPS_FLAG} {container} --tail {lines} 2>&1', timeout=15)
         else:
-            ok, out = _ssh_probe(deploy_cfg['remote'], f'cd ~/authentik && docker compose logs --tail {lines} 2>&1', timeout=15)
+            ok, out = _ssh_probe(deploy_cfg['remote'], f'cd ~/authentik && docker compose logs {_logtimes.LOG_TIMESTAMPS_FLAG} --tail {lines} 2>&1', timeout=15)
         entries = [l for l in (out.strip().split('\n') if out and out.strip() else []) if l.strip()] if ok else []
-        return jsonify({'entries': entries})
+        return jsonify(_logtimes.format_lines(entries))
     if container:
-        r = subprocess.run(_sudo_wrap(['docker', 'logs', container, '--tail', str(lines)]), capture_output=True, text=True, timeout=10)
+        r = subprocess.run(_sudo_wrap(['docker', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, container, '--tail', str(lines)]), capture_output=True, text=True, timeout=10)
     else:
-        r = subprocess.run('cd ~/authentik && docker compose logs --tail ' + str(lines) + ' 2>&1', shell=True, capture_output=True, text=True, timeout=10)
+        # ops #1679: an argv list in ~/authentik (was `cd ~/authentik && docker compose logs ... 2>&1` through a shell)
+        try:
+            r = subprocess.run(_sudo_wrap(['docker', 'compose', 'logs', _logtimes.LOG_TIMESTAMPS_FLAG, '--tail', str(lines)]),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10,
+                               cwd=os.path.expanduser('~/authentik'))
+        except OSError:      # no ~/authentik folder: nothing to show, as before
+            return jsonify(_logtimes.format_lines([]))
     entries = r.stdout.strip().split('\n') if r.stdout.strip() else []
-    return jsonify({'entries': entries})
+    return jsonify(_logtimes.format_lines(entries))
+
+
+@app.route('/api/authentik/status')
+@login_required
+def authentik_live_status():
+    """ops #1679: row above the Authentik log: does Authentik's own readiness check answer right now?
+    `/-/health/ready/` answers 2xx only when its database does. Read-only GET on the loopback port;
+    an Authentik on another host shows no row."""
+    def check():
+        deploy_cfg = _get_module_deployment_config(load_settings(), 'authentik_deployment')
+        if deploy_cfg.get('target_mode') == 'remote' and (deploy_cfg.get('remote', {}).get('host') or '').strip():
+            return _logstatus.no_row()
+        try:
+            with urllib.request.urlopen(_AK_LOCAL_HEALTH_URL.replace('/live/', '/ready/'), timeout=4) as r:
+                return _logstatus.authentik_row(r.status)
+        except urllib.error.HTTPError as e:
+            return _logstatus.authentik_row(e.code)
+        except Exception as e:
+            return _logstatus.authentik_row(None, type(e).__name__)
+    return jsonify(_logstatus_once('authentik', check))
 
 @app.route('/api/authentik/password')
 @login_required
@@ -82591,7 +83027,7 @@ entries:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9300/outpost.goauthentik.io/ping"]
+      test: ["CMD", "/ldap", "healthcheck"]
       start_period: 30s
       interval: 30s
       timeout: 5s
@@ -83582,6 +84018,21 @@ def _ensure_authentik_compose_patches(compose_path, plog=None):
             if plog:
                 plog(f"  ✓ Set {_svc_name} healthcheck (ak healthcheck, start_period=600s)")
 
+    # ── LDAP outpost healthcheck (ops #1742) ──────────────────────────────────
+    # The outpost image's own check is `/ldap healthcheck` (the 2026.8.7 and 2026.11.0 images both
+    # ship it). Our old compose called `wget --spider .../outpost.goauthentik.io/ping`, and the
+    # 2026.11.0 image has no wget: the container then shows (unhealthy) for ever, the console says
+    # Authentik is not healthy, the OS-upgrade preflight refuses, and every Authentik deploy waits
+    # 300 s for "healthy". Fleet-uniform: always write the target, never keep the old command.
+    _ldap_svc = services.get('ldap')
+    _ldap_target_hc = {'test': ['CMD', '/ldap', 'healthcheck'], 'start_period': '30s',
+                       'interval': '30s', 'timeout': '5s', 'retries': 3}
+    if isinstance(_ldap_svc, dict) and _ldap_svc.get('healthcheck') != _ldap_target_hc:
+        _ldap_svc['healthcheck'] = dict(_ldap_target_hc)
+        changed = True
+        if plog:
+            plog("  ✓ Set LDAP outpost healthcheck (/ldap healthcheck, the image's own check)")
+
     # ── Redis service injection ───────────────────────────────────────────────
     # v0.9.17: old installs are missing the redis: service (Authentik worker burned CPU retrying localhost:6379)
     if 'redis' not in services:
@@ -83993,8 +84444,10 @@ def _apply_authentik_ldap_routing_repair(ak_dir, plog):
 
         try:
             _probe = subprocess.run(
-                _sudo_wrap(['docker', 'exec', 'authentik-ldap-1', 'wget', '--spider',
-                            '--timeout=5', '-q', f'{_pub_url(fqdn)}/-/health/live/']),
+                # ops #1742: probe from the server container (the 2026.11.0 LDAP image has no wget: exec rc 127 read as "hairpin")
+                _sudo_wrap(['docker', 'exec', 'authentik-server-1', 'python3', '-c',
+                            'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=5)',
+                            f'{_pub_url(fqdn)}/-/health/live/']),
                 capture_output=True, text=True, timeout=15
             )
             _direct_ok = (_probe.returncode == 0)
@@ -84560,8 +85013,10 @@ def _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=True, force=False, 
 
         try:
             _probe = subprocess.run(
-                _sudo_wrap(['docker', 'exec', 'authentik-ldap-1', 'wget', '--spider',
-                            '--timeout=5', '-q', f'{_pub_url(fqdn)}/-/health/live/']),
+                # ops #1742: probe from the server container (the 2026.11.0 LDAP image has no wget: exec rc 127 read as "hairpin")
+                _sudo_wrap(['docker', 'exec', 'authentik-server-1', 'python3', '-c',
+                            'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=5)',
+                            f'{_pub_url(fqdn)}/-/health/live/']),
                 capture_output=True, text=True, timeout=15
             )
             _direct_ok = (_probe.returncode == 0)
@@ -97017,7 +97472,7 @@ entries:
 
         ldap_image = f"ghcr.io/goauthentik/ldap:${{AUTHENTIK_TAG:-{ak_tag}}}"
         if not any('ghcr.io/goauthentik/ldap' in l for l in lines):
-            ldap_svc = f"  ldap:\n    image: {ldap_image}\n    ports:\n    - 127.0.0.1:389:3389\n    - 127.0.0.1:636:6636\n    environment:\n      AUTHENTIK_HOST: http://authentik-server-1:9000\n      AUTHENTIK_INSECURE: \"true\"\n      AUTHENTIK_TOKEN: placeholder\n    restart: unless-stopped\n    healthcheck:\n      test: [\"CMD\", \"wget\", \"--spider\", \"-q\", \"http://localhost:9300/outpost.goauthentik.io/ping\"]\n      start_period: 30s\n      interval: 30s\n      timeout: 5s\n      retries: 3\n    depends_on:\n      server:\n        condition: service_healthy\n"
+            ldap_svc = f"  ldap:\n    image: {ldap_image}\n    ports:\n    - 127.0.0.1:389:3389\n    - 127.0.0.1:636:6636\n    environment:\n      AUTHENTIK_HOST: http://authentik-server-1:9000\n      AUTHENTIK_INSECURE: \"true\"\n      AUTHENTIK_TOKEN: placeholder\n    restart: unless-stopped\n    healthcheck:\n      test: [\"CMD\", \"/ldap\", \"healthcheck\"]\n      start_period: 30s\n      interval: 30s\n      timeout: 5s\n      retries: 3\n    depends_on:\n      server:\n        condition: service_healthy\n"
             new_lines = []
             for line in lines:
                 if line.startswith('volumes:'):
@@ -113439,6 +113894,8 @@ _STACK_BACKUP_LABEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$')
 # W12.e fleet constants: keep this many complete backups; refuse to start unless the
 # backup filesystem has 2x the last backup's size free (this floor when there is none yet).
 STACK_BACKUP_KEEP = 3
+# ops #1751: restored as a whole new database, then swapped in (see the broker's _swap_restore_pg).
+STACK_BACKUP_SWAP_RESTORE = frozenset({'authentik-postgresql-1'})
 STACK_BACKUP_MIN_FREE = 2 * 1024 ** 3
 _STACK_BACKUP_COMPOSE_FILES = ('.env', 'docker-compose.yml', 'docker-compose.yaml', 'compose.yml',
                                'compose.yaml', 'docker-compose.override.yml', 'compose.override.yml')
@@ -114137,6 +114594,126 @@ def _console_version_tuple(v):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
+_STACK_RESTORE_AK_COMPOSE_FILES = ('docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml')
+
+
+def _stack_restore_authentik_up(names, plog):
+    """Bring Authentik back after a full-stack Restore ON THE TAG THE RESTORED FILES NAME (ops #1752).
+
+    `docker start` only restarts the containers that already exist, so a box that moved to a newer
+    Authentik after the backup kept running the newer image on the older database: the compose file
+    said 2026.8.7, authentik-server-1 ran 2026.11.0 and migrated the restored data forward again
+    (box-proved, Ubuntu 22.04, Dec 3 2026). `docker compose up -d` in ~/authentik recreates every
+    container whose image differs, under the same compose lock the Update and Guard Dog take.
+    Then it checks what the server really runs, so a box can never LOOK restored while it is not.
+    Returns the list of failure names for the Restore result (empty on success). A remote Authentik
+    or a box with no compose file keeps `docker start` as before."""
+    ak_dir = os.path.expanduser('~/authentik')
+
+    def _docker_start():
+        bad = []
+        for n in names:
+            try:
+                subprocess.run(_sudo_wrap(['docker', 'start', n]), capture_output=True, timeout=120)
+            except Exception as e:
+                bad.append(f'start:{n}')
+                plog(f"  restore: could not start {n}: {str(e)[:200]}")
+        return bad
+
+    try:
+        remote = _get_module_deployment_config(load_settings(), 'authentik_deployment').get('target_mode') == 'remote'
+    except Exception:
+        remote = False
+    if remote or not any(os.path.exists(os.path.join(ak_dir, f)) for f in _STACK_RESTORE_AK_COMPOSE_FILES):
+        return _docker_start()
+
+    plog("  restore: recreating Authentik on the restored version (docker compose up -d)")
+    problem = ''
+    try:
+        r = _ak_compose_run_locked(['up', '-d'], 'stack-restore', plog, cwd=ak_dir, timeout=900,
+                                   wait=_AK_COMPOSE_LOCK_WAIT_LONG_S)
+        if r is None:
+            problem = 'the Authentik compose lock stayed busy, so Authentik was only restarted'
+        elif r.returncode != 0:
+            problem = f"docker compose up -d failed (exit {r.returncode}): {(r.stdout or '').strip()[-300:]}"
+    except Exception as e:
+        problem = f'docker compose up -d did not finish: {str(e)[:200]}'
+    if problem:
+        plog(f"  restore: Authentik FAILED: {problem}")
+        return ['authentik-recreate'] + _docker_start()
+
+    # Check, never assume: what does the server container really run, against what the files say?
+    try:
+        ok, want, _err = _ak_resolved_authentik_tags(ak_dir)
+        want = {t.lstrip('vV') for t in want if t}
+        ins = subprocess.run(_sudo_wrap(['docker', 'inspect', '-f', '{{.Config.Image}}', 'authentik-server-1']),
+                             capture_output=True, text=True, timeout=30)
+        img = (ins.stdout or '').strip() if ins.returncode == 0 else ''
+        got = img.rsplit(':', 1)[1].lstrip('vV') if ':' in img else ''
+    except Exception as e:
+        plog(f"  restore: could not check the Authentik version (non-fatal): {str(e)[:200]}")
+        return []
+    if ok and want and got and got not in want:
+        plog(f"  restore: Authentik FAILED: authentik-server-1 runs {got}, but the restored files say "
+             f"{', '.join(sorted(want))}. The database and the version do not match; run "
+             f"`docker compose up -d` in ~/authentik and check again.")
+        return ['authentik-version']
+    plog(f"  restore: Authentik runs {got or 'the restored version'}")
+    return []
+
+
+def _stack_pg_swap_restore(container, path, timeout=3600):
+    """Root console copy of the broker's `_swap_restore_pg` (ops #1751). Restore into a NEW database,
+    check it, then drop the live one and rename. `pg_restore --clean` over a database that a newer
+    Authentik migrated leaves the newer tables behind. Returns the broker's reply shape."""
+    user, db = STACK_BACKUP_PG_CONTAINERS[container]
+    tmp = 'authentik_restore'
+
+    def psql(sql, database='postgres'):
+        return subprocess.run(['docker', 'exec', container, 'psql', '-U', user, '-d', database,
+                               '-v', 'ON_ERROR_STOP=1', '-tA', '-c', sql],
+                              capture_output=True, text=True, timeout=min(timeout, 600))
+
+    def drop_tmp():
+        try:
+            psql('DROP DATABASE IF EXISTS %s WITH (FORCE)' % tmp)
+        except Exception:
+            pass
+    try:
+        first = psql('DROP DATABASE IF EXISTS %s WITH (FORCE)' % tmp)
+        if first.returncode == 0:
+            first = psql('CREATE DATABASE %s OWNER %s' % (tmp, user))
+        if first.returncode != 0:
+            return {'ok': False, 'error': 'cannot make the new database for the restore: ' + (first.stderr or '')[-400:]}
+        with open(path, 'rb') as inp:
+            r = subprocess.run(['docker', 'exec', '-i', container, 'pg_restore', '-U', user, '--no-owner', '-d', tmp],
+                               stdin=inp, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout)
+        _err = (r.stderr or b'').decode(errors='replace')
+        if r.returncode not in (0, 1):
+            drop_tmp()
+            return {'ok': False, 'error': f'pg_restore into the new database failed (exit {r.returncode}): '
+                                          f'{_err[-400:]}; the live database was not changed'}
+        chk = psql('SELECT count(*) FROM django_migrations', tmp)
+        try:
+            n = int((chk.stdout or '0').strip() or 0)
+        except ValueError:
+            n = 0
+        if chk.returncode != 0 or n <= 0:
+            drop_tmp()
+            return {'ok': False, 'error': 'the restored database holds no Authentik migrations; '
+                                          'the live database was not changed'}
+        sw = subprocess.run(['docker', 'exec', container, 'psql', '-U', user, '-d', 'postgres', '-v', 'ON_ERROR_STOP=1',
+                             '-c', 'DROP DATABASE %s WITH (FORCE)' % db, '-c', 'ALTER DATABASE %s RENAME TO %s' % (tmp, db)],
+                            capture_output=True, text=True, timeout=600)
+        if sw.returncode != 0:
+            return {'ok': False, 'error': f'the swap failed; the restored copy is the database {tmp} in the '
+                                          f'same container: {(sw.stderr or "")[-400:]}'}
+    except subprocess.TimeoutExpired:
+        drop_tmp()
+        return {'ok': False, 'error': 'the restore timed out; the live database was not changed'}
+    return {'ok': True, 'returncode': r.returncode, 'swapped': True, 'stderr': _err[-800:]}
+
+
 def _stack_restore_too_new(backup_version, running_version=None):
     """Why a backup cannot be restored by this console, or '' when it can (ops #1343).
 
@@ -114242,6 +114819,8 @@ def _stack_restore(label, plog=None):
                 if _broker_should_route() and _broker_available():
                     resp = _broker_request({'op': 'stack_pg_restore', 'container': container,
                                             'path': path, 'timeout': 3600}, timeout=3700)
+                elif container in STACK_BACKUP_SWAP_RESTORE:
+                    resp = _stack_pg_swap_restore(container, path, timeout=3600)
                 else:
                     user, db = STACK_BACKUP_PG_CONTAINERS[container]
                     with open(path, 'rb') as inp:
@@ -114282,12 +114861,16 @@ def _stack_restore(label, plog=None):
                 started_tak = True
                 if 'takserver' in parts:
                     _tak_back()
-            for n in names:
-                try:
-                    subprocess.run(_sudo_wrap(['docker', 'start', n]), capture_output=True, timeout=120)
-                except Exception as e:
-                    failed.append(f'start:{n}')
-                    plog(f"  restore: could not start {n}: {str(e)[:200]}")
+            if mod == 'authentik':
+                # ops #1752: recreate on the restored tag, not just restart the newer containers.
+                failed.extend(_stack_restore_authentik_up(names, plog))
+            else:
+                for n in names:
+                    try:
+                        subprocess.run(_sudo_wrap(['docker', 'start', n]), capture_output=True, timeout=120)
+                    except Exception as e:
+                        failed.append(f'start:{n}')
+                        plog(f"  restore: could not start {n}: {str(e)[:200]}")
             plog(f"  restore: started {mod}")
         if 'takserver' in parts and not started_tak:
             _tak_back()
@@ -132907,6 +133490,8 @@ def _startup_guard_remote_authentik_cloudtak_ports():
             print(f"Startup migration: remote {_label} port guard error (non-fatal): {_e}")
 
 threading.Thread(target=_startup_guard_remote_authentik_cloudtak_ports, daemon=True).start()
+# ops #1747: after the port guards (a Docker restart re-runs them: the guard unit is PartOf docker.service).
+threading.Thread(target=_startup_remote_docker_log_limits, daemon=True, name='remote-docker-log-limits').start()
 
 
 def _remote_tighten_secret_files_cmd(paths, copies_of=()):
@@ -142563,9 +143148,17 @@ def meshrelay_page():
     state = modules.get('meshrelay', {})
     host = _get_service_domain(settings, 'meshrelay')
     _job = mod_registry.job_state('meshrelay')
+    # ops #1739: Vetted (the pin) and Available (Ryan's newest release), like TAK Portal. Only this page
+    # asks GitHub for Available; the badge, Update and Guard Dog compare with Vetted alone.
+    _mr_installed = (settings.get('meshrelay') or {}).get('tag', '')
+    _mr_channel = mr.channel_info(_mr_installed)
     return render_template('meshrelay.html', settings=settings, modules=modules, meshrelay=state,
                            mr_host=host, mr_url=(f'https://{_pub_hostport(host)}' if host else ''),
-                           mr_version=(settings.get('meshrelay') or {}).get('tag', ''),
+                           mr_version=_mr_installed,
+                           mr_channel=_mr_channel,
+                           mr_can_install_unvetted=bool(_mr_channel['newer'] and _mr_installed
+                                                        and state.get('installed') and not _job.get('running')),
+                           mr_update_ok=bool(mr.get_version_info(mod_registry.get_ctx())['update_available']),
                            mr_pinned=mr.RELEASE['tag'], mr_pin_problem=mr.pin_problem(arch=_host_arch()),
                            mr_ptt_port=mr.PTT_PORT, mr_first_password=settings.get(mr.FIRST_PW_KEY, ''),
                            mr_notice=mr.NOTICE, mr_source=mr.NOTICE_SOURCE,
