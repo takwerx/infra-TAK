@@ -76998,6 +76998,14 @@ def _docker_port_guard_files(name, ports, allow_ips):
     Docker's own bridges: with bridge netfilter on, traffic between two containers of one
     network also passes DOCKER-USER, so a network Docker makes after this script ran (the
     guard is written before `compose up`) must work at once.
+    ops #1741: the same IPv4 allow-list sits in the `raw` table too (chain INFRATAK-<NAME>-RAW,
+    jumped from PREROUTING for a new connection to each port). On Rocky/RHEL 9 with Docker 29 a
+    `firewall-cmd --reload` makes Docker put its own FORWARD jump ahead of DOCKER-USER for about
+    0.65 s, and in that time DOCKER-USER sees nothing (measured, 20 of 20 reloads open). `raw`
+    PREROUTING runs before NAT and before every FORWARD rule
+    (https://man7.org/linux/man-pages/man8/iptables.8.html, "raw"), so the reload does not
+    change what it sees. A jump in INPUT does not close the gap: the packet is forwarded.
+    A host with no `raw` table keeps the DOCKER-USER guard alone and the script says so.
     """
     if not _PORT_GUARD_NAME_RE.match(name or ''):
         raise ValueError(f'bad port guard name: {name!r}')
@@ -77006,6 +77014,10 @@ def _docker_port_guard_files(name, ports, allow_ips):
         raise ValueError(f'bad port list: {ports!r}')
     _ips = sorted({str(ipaddress.IPv4Address(ip)) for ip in allow_ips})
     chain = f'INFRATAK-{name.upper()}'
+    raw_chain = f'{chain}-RAW'
+    if len(raw_chain) > 28:
+        # iptables takes a chain name of 28 characters at most
+        raise ValueError(f'port guard name too long for its raw chain: {name!r}')
     lines = [
         '#!/bin/sh',
         f'# infra-TAK port guard ({name}): only the console may reach Docker-published port(s) '
@@ -77044,6 +77056,43 @@ set -f'''.splitlines()
         'for p in $(iptables -w -S DOCKER-USER | sed -n "/ -j $C\\$/s/.*--ctorigdstport \\([0-9][0-9]*\\).*/\\1/p"); do',
         '  case "$KEEP" in *" $p "*) ;; *) iptables -w -D DOCKER-USER -p tcp -m conntrack --ctorigdstport "$p" --ctdir ORIGINAL -j "$C" || exit 1;; esac',
         'done',
+    ]
+    # ops #1741: the raw twin (see the docstring). Same rules in the same order as the chain
+    # above: the allowed addresses, the interfaces that are not Docker's, Docker's own bridges
+    # (a container on this box that calls a published port comes in on one), then DROP.
+    # The filter chain above is whole again before this one is emptied, and the other way round
+    # on the next run, so one of the two holds at every moment of a rewrite.
+    # A jump for a port that left the list is removed, as in DOCKER-USER.
+    lines += [
+        f'CR={raw_chain}',
+        'RAW=""; iptables -w -t raw -S PREROUTING >/dev/null 2>&1 && RAW=1',
+        'if [ -n "$RAW" ]; then',
+        '  iptables -w -t raw -N "$CR" 2>/dev/null || iptables -w -t raw -F "$CR" || exit 1',
+    ]
+    lines += [f'  iptables -w -t raw -A "$CR" -s {ip} -j RETURN || exit 1' for ip in _ips]
+    lines += [
+        '  for i in $NOTDOCKER; do iptables -w -t raw -A "$CR" -i "$i" -j DROP || exit 1; done',
+        '  iptables -w -t raw -A "$CR" -i docker0 -j RETURN || exit 1',
+        '  iptables -w -t raw -A "$CR" -i br-+ -j RETURN || exit 1',
+        '  iptables -w -t raw -A "$CR" -j DROP || exit 1',
+    ]
+    # The jump: a packet that asks for a new connection (SYN set, ACK and RST not set; FIN is not
+    # looked at, so SYN+FIN is taken too). `raw` runs before connection tracking, so a match on the
+    # port alone would also take the REPLY packets of an outgoing connection whose source port is
+    # this number (DOCKER-USER never did: it matches the original direction only). No connection
+    # starts without such a packet. `! -i lo`: what starts on the box itself is not touched, as
+    # before. https://man7.org/linux/man-pages/man8/iptables-extensions.8.html (tcp, --tcp-flags)
+    raw_jump = '-p tcp --dport {} --tcp-flags SYN,RST,ACK SYN ! -i lo -j "$CR"'
+    for p in _ports:
+        m = raw_jump.format(p)
+        lines.append(f'  iptables -w -t raw -C PREROUTING {m} 2>/dev/null || iptables -w -t raw -I PREROUTING {m} || exit 1')
+    lines += [
+        '  for p in $(iptables -w -t raw -S PREROUTING | sed -n "/ -j $CR\\$/s/.*--dport \\([0-9][0-9]*\\).*/\\1/p"); do',
+        '    case "$KEEP" in *" $p "*) ;; *) iptables -w -t raw -D PREROUTING ' + raw_jump.format('"$p"') + ' || exit 1;; esac',
+        '  done',
+        'else',
+        '  echo "infratak-port-guard: this host has no raw table (iptables -t raw), the guard is in DOCKER-USER only" >&2',
+        'fi',
     ]
     # ops #672: Docker also publishes each port on IPv6 ([::]:PORT, through docker-proxy). That
     # traffic enters through INPUT, not DOCKER-USER, so the IPv4 rules above do not apply to it.
@@ -77088,6 +77137,10 @@ set -f'''.splitlines()
         '  NOTDOCKER=$(look_twice)',
         f'  n={len(_ips) + 1}',
         '  for i in $NOTDOCKER; do iptables -w -I "$C" "$n" -i "$i" -j DROP || exit 1; n=$((n + 1)); done',
+        '  if [ -n "$RAW" ]; then',
+        f'    n={len(_ips) + 1}',
+        '    for i in $NOTDOCKER; do iptables -w -t raw -I "$CR" "$n" -i "$i" -j DROP || exit 1; n=$((n + 1)); done',
+        '  fi',
         '  if [ -e /proc/net/if_inet6 ]; then',
         '    n=2',
         '    for i in $NOTDOCKER; do ip6tables -w -I "$C" "$n" -i "$i" -p tcp -j REJECT --reject-with tcp-reset || exit 1; n=$((n + 1)); done',
@@ -77139,6 +77192,11 @@ def _remote_docker_port_guard(deploy_cfg, settings, name, ports, log_fn=None, ex
     _unit = f'infratak-port-guard-{name}.service'
     _chain = f'INFRATAK-{name.upper()}'
     _p0 = int(list(ports)[0])
+    # ops #1741: the raw jumps to check are read from the script itself, so the check asks for
+    # exactly what the script wrote.
+    _raw_jumps = re.findall(r'^ *(iptables -w -t raw -C PREROUTING [^"|]+ -j) "\$CR" 2>/dev/null \|\|', script, re.M)
+    if len(_raw_jumps) != len(list(ports)):
+        raise ValueError('port guard script has no raw jump for each port')
     cmd = (
         'S=""; [ "$(id -u)" = 0 ] || S="sudo -n"; '
         f'had=no; [ -f /etc/systemd/system/{_unit} ] && had=yes; '
@@ -77149,6 +77207,11 @@ def _remote_docker_port_guard(deploy_cfg, settings, name, ports, log_fn=None, ex
         f'$S iptables -w -C DOCKER-USER -p tcp -m conntrack --ctorigdstport {_p0} --ctdir ORIGINAL -j {_chain} && '
         # ops #672: and the IPv6 jump, on a kernel that has IPv6 (the script skips it otherwise)
         f'{{ [ ! -e /proc/net/if_inet6 ] || $S ip6tables -w -C INPUT -p tcp --dport {_p0} -j {_chain}; }} && '
+        # ops #1741: and the raw twin: the jump of every port and the chain's closing DROP. A host
+        # with no raw table (the script's own test) has none: say so, the DOCKER-USER guard stands.
+        '{ if $S iptables -w -t raw -S PREROUTING >/dev/null 2>&1; then '
+        + ' && '.join(f'$S {_j} {_chain}-RAW' for _j in _raw_jumps)
+        + f' && $S iptables -w -t raw -C {_chain}-RAW -j DROP; else echo "GUARD_NORAW"; fi; }} && '
         # ops #1628: after the OK line, name the interfaces the guard refused because they are
         # not Docker's. Inside the && chain, so a failed step still ends non-zero with its reason.
         '{ echo "GUARD_OK had=$had"; '
@@ -77162,6 +77225,12 @@ def _remote_docker_port_guard(deploy_cfg, settings, name, ports, log_fn=None, ex
             _log(f"  ✓ Port {ports_txt} locked to the console ({', '.join(_ips)}) in DOCKER-USER, IPv6 refused (kept across reboot)")
         else:
             _log(f"  ⚠ Port {ports_txt} dropped for every source: no console IP found. Set Settings → Server IP.")
+        # ops #1741: no ⚠ (the run would end "partial" on every deploy for something the operator
+        # cannot change from here); the plain fact, once per guard.
+        if any(_ln.strip() == 'GUARD_NORAW' for _ln in (out or '').splitlines()):
+            _log(f"  ℹ This host has no raw table (iptables -t raw): the lock for port {ports_txt} is in "
+                 "DOCKER-USER only. If the host runs firewalld, a firewall reload can let the port answer "
+                 "any address for under a second.")
         # the names come from the remote box: show only what an interface name can hold
         _refused = sorted({_ln[10:].strip() for _ln in (out or '').splitlines()
                            if _ln.startswith('NOTDOCKER ') and re.match(r'^[A-Za-z0-9_.@+-]{1,15}$', _ln[10:].strip())})[:8]
