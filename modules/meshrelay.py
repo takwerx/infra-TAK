@@ -43,9 +43,11 @@ import threading
 import time
 import time as _clock          # a second name, so a test that fakes `time.sleep` leaves the clock alone
 import urllib.error
+import urllib.parse
 import urllib.request
 
-from . import register_module, job_log, job_state
+from . import register_module, job_log, job_state, _check_admin_password
+from . import takportal_verified as _tpv      # Vetted vs Available words and version compare (ops #1739)
 
 KEY = 'meshrelay'
 _BUSY = threading.Lock()        # one update or rollback at a time
@@ -116,6 +118,19 @@ RELEASE = {
     'web': ('web.tar.gz', 'ff3e4f6bba0a3e6aa484871dd2e1b480fa0747dc45a739403e369deec592eb1b'),
 }
 
+# Vetted vs Available (ops #1739), the same two words TAK Portal shows. Vetted is RELEASE above: the
+# newest version takwerx tested, and the only one Deploy, Update, the badge and Guard Dog use.
+# Available is Ryan's newest GitHub release. Only available_release() asks GitHub for it, and only
+# the MeshRelay page and the install-unvetted route call that. The web address, not api.github.com:
+# the API allows 60 requests an hour per IP address, while this redirect to the newest release's page
+# is not limited that way (found for TAK Portal, ops #1065). GitHub sends /releases/latest to
+# /releases/tag/<tag> and never to a draft or a pre-release.
+AVAILABLE_URL = f'https://github.com/{REPO}/releases/latest'
+RELEASE_TAG_PREFIX = f'https://github.com/{REPO}/releases/tag/'
+AVAILABLE_CACHE_TTL = 1800          # seconds: same cadence as the update badge
+AVAILABLE_TIMEOUT = 5               # an offline box waits this long, once per interval
+_available_cache = {'tag': None, 'ts': 0}
+
 _SHA_RE = re.compile(r'^[0-9a-f]{64}$')
 _TAG_RE = re.compile(r'^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?$')
 _MAX_BIN = 120 * 1024 * 1024
@@ -129,6 +144,11 @@ def _plog(msg):
 # What the update and rollback buttons answer when something breaks. Fixed sentences only:
 # the exception text (paths, commands, library messages) goes to the console log and never
 # into the reply (CodeQL py/stack-trace-exposure, ops #973).
+NEWER_THAN_VETTED_REPLY = ('This server runs {have}, which is newer than {want}, the version takwerx tested. '
+                           'Update will not move it back, because data the newer version wrote may not load '
+                           'in the older one. Nothing was changed. Roll back returns to the version it had before.')
+DEPLOY_NEWER_REPLY = ('This server already runs {have}, which is newer than {want}, the version takwerx tested. '
+                      'Deploy would put the older program over data the newer one wrote. Nothing was changed.')
 UPDATE_FAILED_REPLY = 'The update failed. The old version was put back where possible. The console log has the details.'
 ROLLBACK_FAILED_REPLY = 'The rollback failed. The console log has the details.'
 NO_BACKUP_REPLY = 'There is no backup to roll back to.'
@@ -141,6 +161,12 @@ class NoBackup(RuntimeError):
 
 
 # ── pin, config, unit: pure functions (tested without a box) ─────────────────
+
+def _newer_than(a, b):
+    """True when tag `a` is a plain release newer than tag `b`. False when either is not comparable."""
+    ta, tb = _tpv.version_tuple(a), _tpv.version_tuple(b)
+    return bool(ta and tb and ta > tb)
+
 
 def pin_problem(release=None, arch='amd64'):
     """Why the pinned release cannot be installed, or '' when it can."""
@@ -336,6 +362,128 @@ def fetch_verified(tag, name, want_sha, dest, token='', limit=_MAX_BIN, fetcher=
             pass
         raise RuntimeError(f'SHA-256 of {name} does not match the pinned value; not installing it')
     return got
+
+
+# ── Vetted vs Available (ops #1739) ───────────────────────────────────────────
+
+def available_release(fresh=False, opener=None):
+    """The tag of Ryan's newest published GitHub release, as published (a 'v' stays), or None.
+    Cached like the badge: `ts` is the last ATTEMPT, so an offline box waits a full interval and a
+    stale answer is served meanwhile. With fresh=True the answer is what GitHub said just now, or None.
+    The redirect must END on this repo's own release pages, and only a plain release tag comes back.
+    Never raises."""
+    now = _clock.time()
+    c = _available_cache
+    if not fresh and c.get('ts') and now - c['ts'] < AVAILABLE_CACHE_TTL:
+        return c.get('tag')
+    c['ts'] = now
+    got = None
+    try:
+        req = urllib.request.Request(AVAILABLE_URL, method='HEAD',
+                                     headers={'User-Agent': 'infra-TAK-meshrelay-available'})
+        with (opener or urllib.request.urlopen)(req, timeout=AVAILABLE_TIMEOUT) as r:
+            final = str(r.geturl() or '')
+        m = re.search(r'/releases/tag/([^/?#]+)$', final)
+        tag = urllib.parse.unquote(m.group(1)) if m and final.startswith(RELEASE_TAG_PREFIX) else ''
+        if _tpv.TAG_RE.fullmatch(tag):
+            got = tag
+            c['tag'] = tag
+    except Exception as e:
+        _LOG.warning('MeshRelay available-release check failed (non-fatal): %s', str(e)[:160])
+    return got if fresh else c.get('tag')
+
+
+def channel_info(installed='', fresh=False, available=None):
+    """Everything the MeshRelay page shows about Vetted and Available.
+
+    {vetted, available, state, reason, newer, vetted_tag, available_tag, installed, on_unvetted}
+    Vetted is the pinned release. state 'testing' = Available is newer and we have not tested it;
+    'none' = nothing newer; 'unknown' = GitHub could not be read. `newer` is True only for 'testing',
+    the one state that offers the not-vetted install. `on_unvetted` is True when the box runs
+    something newer than Vetted. Never raises."""
+    vetted = RELEASE.get('tag') or ''
+    if _tpv.version_tuple(vetted) is None:
+        vetted = ''
+    avail = (available_release(fresh=fresh) if available is None else available) or ''
+    info = _tpv.channel_state(vetted, avail, None)
+    info.update({'vetted_tag': vetted, 'available_tag': avail, 'installed': str(installed or '')})
+    cur, vt = _tpv.version_tuple(installed), _tpv.version_tuple(vetted)
+    info['on_unvetted'] = bool(cur and vt and cur > vt)
+    return info
+
+
+def _release_json(tag, token=''):
+    with _open(f'https://api.github.com/repos/{REPO}/releases/tags/{tag}', token,
+               'application/vnd.github+json') as r:
+        return json.load(r)
+
+
+def _fetch_text(url, token='', limit=64 * 1024):
+    with _open(url, token, 'application/octet-stream') as r:
+        raw = r.read(limit + 1)
+    if len(raw) > limit:
+        raise RuntimeError('checksum file is too large')
+    return raw.decode('utf-8', 'replace')
+
+
+def _sums_from_text(text):
+    """{file name: sha256} from a SHA256SUMS file ('<64 hex>  name', a '*' before the name is allowed)."""
+    out = {}
+    for line in str(text or '').splitlines():
+        parts = line.split()
+        if len(parts) == 2 and _SHA_RE.match(parts[0].lower()):
+            out[parts[1].lstrip('*')] = parts[0].lower()
+    return out
+
+
+def release_from_github(tag, arch, token='', fetch_json=None, fetch_text=None):
+    """(release, '') for ONE named published release that takwerx has not pinned, or (None, reason)
+    with a plain sentence. The release has the same shape as RELEASE, so every install keeps its
+    SHA-256 check: here the expected values come from the release itself, and only when two published
+    sources agree. GitHub's own digest of each file (made by GitHub at upload) must equal the line
+    for it in Ryan's SHA256SUMS, for the file this server needs and for web.tar.gz. A missing file,
+    a missing digest, a missing SHA256SUMS or any disagreement refuses, and nothing is changed.
+    The file names are the pinned ones. Never raises, and no reason is built from an exception."""
+    names = RELEASE.get('assets', {}).get(arch)
+    wname = (RELEASE.get('web') or ('', ''))[0]
+    if not names or not wname:
+        return None, f'No MeshRelay build is known for {arch}. Nothing was changed.'
+    bname = names[0]
+    try:
+        rel = (fetch_json or _release_json)(tag, token)
+        assets = {a.get('name'): a for a in (rel.get('assets') or []) if isinstance(a, dict)}
+        sums_asset = assets.get('SHA256SUMS') or {}
+        if not str(sums_asset.get('url') or '').startswith(f'https://api.github.com/repos/{REPO}/'):
+            sums_asset = {}          # the token is only ever sent to this repo's own API address
+        sums = {}
+        if rel.get('tag_name') == tag and not rel.get('draft') and not rel.get('prerelease') \
+                and sums_asset.get('url') and bname in assets and wname in assets:
+            sums = _sums_from_text((fetch_text or _fetch_text)(sums_asset['url'], token))
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429):
+            return None, 'GitHub is busy and would not answer. Try again later. Nothing was changed.'
+        return None, 'Could not read the release from GitHub. Nothing was changed.'
+    except Exception as e:
+        _LOG.warning('MeshRelay release lookup failed: %s', str(e)[:160])
+        return None, 'Could not read the release from GitHub. Nothing was changed.'
+    if rel.get('tag_name') != tag or rel.get('draft') or rel.get('prerelease'):
+        return None, f'GitHub does not list {tag} as a normal published release. Nothing was changed.'
+    for need in (bname, wname):
+        if need not in assets:
+            return None, (f'Release {tag} has no {need} file, so it cannot be installed on this '
+                          f'{arch} server. Nothing was changed.')
+    if not sums_asset.get('url'):
+        return None, f'Release {tag} has no SHA256SUMS file, so its files cannot be checked. Nothing was changed.'
+    shas = {}
+    for need in (bname, wname):
+        digest = str(assets[need].get('digest') or '').lower()
+        got = digest[7:] if digest.startswith('sha256:') else ''
+        if not _SHA_RE.match(got):
+            return None, f'GitHub gives no SHA-256 for {need} in {tag}, so it cannot be checked. Nothing was changed.'
+        if sums.get(need) != got:
+            return None, f'The two published checksums for {need} in {tag} do not agree. Nothing was installed.'
+        shas[need] = got
+    return {'tag': tag, 'assets': {arch: (bname, shas[bname])}, 'web': (wname, shas[wname])}, ''
 
 
 def safe_web_members(tf):
@@ -574,8 +722,14 @@ def get_version_info(ctx):
     against the one release this infra-TAK pins. Empty `version` when not installed."""
     have = installed_version(ctx)
     want = RELEASE.get('tag') or ''
-    return {'version': have, 'latest': want,
-            'update_available': bool(have and want and have != want)}
+    h, w = _tpv.version_tuple(have), _tpv.version_tuple(want)
+    if h and w:
+        # Vetted only, and only forward (ops #1739): a box that runs something newer than the pin is
+        # never told to "update" back to it. Available (Ryan's newest) is never read here.
+        upd = w > h
+    else:
+        upd = bool(have and want and have != want)
+    return {'version': have, 'latest': want, 'update_available': upd}
 
 
 def installed_version(ctx):
@@ -593,11 +747,13 @@ def _token(ctx):
     return ((ctx['load_settings']() or {}).get('meshrelay_github_token') or '').strip()
 
 
-def _stage_release(ctx, plog, arch):
-    """Download and verify the pinned files into a private temp folder. Returns (dir, bin, web_root)."""
-    tag = RELEASE['tag']
-    name, want = RELEASE['assets'][arch]
-    wname, wwant = RELEASE['web']
+def _stage_release(ctx, plog, arch, rel=None):
+    """Download and verify the release's files (the pinned one unless a release is named) into a
+    private temp folder. Returns (dir, bin, web_root)."""
+    rel = rel or RELEASE
+    tag = rel['tag']
+    name, want = rel['assets'][arch]
+    wname, wwant = rel['web']
     token = _token(ctx)
     stage = tempfile.mkdtemp(prefix='meshrelay-')
     os.chmod(stage, 0o700)
@@ -634,6 +790,11 @@ def deploy(ctx, job, params):
         prob = pin_problem(arch=arch)
         if prob:
             plog(f"✗ {prob}")
+            job.update({'running': False, 'error': True})
+            return
+        have, want = installed_version(ctx), RELEASE['tag']
+        if _newer_than(have, want):
+            plog("✗ " + DEPLOY_NEWER_REPLY.format(have=have, want=want))
             job.update({'running': False, 'error': True})
             return
         if not (ctx['load_settings']().get('fqdn') or '').strip():
@@ -804,22 +965,30 @@ def _rearm_jail(ctx, plog):
         plog("⚠ Phone-login jail could not be refreshed, see the console log")
 
 
-def update(ctx, plog=None):
-    """Install the pinned release over the running one: back up binary, web and the account
-    files, swap, restart, check health, and put the backup back if the check fails. config.json
-    and the recordings are never touched, so auth_enabled stays as it was."""
+def update(ctx, plog=None, release=None):
+    """Install the pinned release over the running one: back up binary and web, swap,
+    restart, check health, and put the backup back if the check fails. The data folder
+    (config, users, recordings) is never touched, so auth_enabled stays as it was.
+
+    `release` (ops #1739) names ONE other release for the not-vetted install: the same steps and
+    the same SHA-256 check, with values from release_from_github(). A normal Update never moves a
+    box that is newer than the pin back to it."""
     plog = plog or _plog
+    rel = release or RELEASE
     stage = None
     swapped = False
     stopped = False
     try:
         arch = ctx['_host_arch']()
-        prob = pin_problem(arch=arch)
+        prob = pin_problem(rel, arch=arch)
         if prob:
             return {'success': False, 'error': prob}
-        if installed_version(ctx) == RELEASE['tag']:
+        if installed_version(ctx) == rel['tag']:
             return {'success': True, 'message': 'already on the pinned version'}
-        stage, binpath, web_root = _stage_release(ctx, plog, arch)
+        if release is None and _newer_than(installed_version(ctx), rel['tag']):
+            return {'success': False,
+                    'error': NEWER_THAN_VETTED_REPLY.format(have=installed_version(ctx), want=rel['tag'])}
+        stage, binpath, web_root = _stage_release(ctx, plog, arch, rel)
         old = installed_version(ctx)
         # Stop first: root reads the web files out of the `ptt` folder for the backup, and a
         # live `ptt` process could swap one for a link meanwhile (Security, ops #980).
@@ -848,11 +1017,16 @@ def update(ctx, plog=None):
             rollback(ctx, plog)
             return {'success': False, 'error': f'update rolled back: {why}'}
         s = ctx['load_settings']()
-        s['meshrelay'] = {'tag': RELEASE['tag'], 'arch': arch, 'sha256': RELEASE['assets'][arch][1],
+        s['meshrelay'] = {'tag': rel['tag'], 'arch': arch, 'sha256': rel['assets'][arch][1],
                           'previous': old}
         ctx['save_settings'](s)
-        _audit(ctx, 'meshrelay_update', 'from=%s to=%s' % (old, RELEASE['tag']))
-        plog(f"✅ MeshRelay updated to {RELEASE['tag']}")
+        if release is None:
+            _audit(ctx, 'meshrelay_update', 'from=%s to=%s' % (old, rel['tag']))
+        else:
+            # Who, from, to, and that it was not vetted: the trail an operator can show later.
+            _audit(ctx, 'meshrelay_install_unvetted',
+                   'from=%s to=%s NOT VETTED (vetted %s)' % (old, rel['tag'], RELEASE.get('tag') or '?'))
+        plog(f"✅ MeshRelay updated to {rel['tag']}")
         _rearm_jail(ctx, plog)
         return {'success': True}
     except Exception as e:
@@ -1003,7 +1177,7 @@ def uninstall(ctx, job, params):
 
 
 def register(ctx):
-    from flask import jsonify
+    from flask import jsonify, request
 
     def _busy():
         """409 when a deploy job runs or another update/rollback holds the lock; else take the lock."""
@@ -1035,6 +1209,35 @@ def register(ctx):
             return jsonify({'success': False, 'error': ROLLBACK_FAILED_REPLY}), 500
         finally:
             _BUSY.release()
+
+    def install_unvetted_view():
+        """Install Ryan's newest release before takwerx has tested it (ops #1739). Admin password,
+        the one tag GitHub calls the newest right now (re-read here, never a value the page sends),
+        newer than Vetted, and refused unless two published checksums agree."""
+        data = request.get_json(silent=True) or {}
+        err = _check_admin_password(ctx, data)
+        if err:
+            return jsonify({'success': False, 'error': err}), 403
+        refused = _busy()
+        if refused:
+            return refused
+        try:
+            installed = installed_version(ctx)
+            if not installed:
+                return jsonify({'success': False, 'error': 'MeshRelay is not installed here, or the console has '
+                                'no record of its version. Use Install.'}), 409
+            avail = available_release(fresh=True) or ''
+            ok, why = _tpv.may_install_unvetted(str(data.get('tag') or ''), avail, RELEASE.get('tag'),
+                                                installed, product='MeshRelay')
+            if not ok:
+                return jsonify({'success': False, 'error': why}), 409
+            rel, why = release_from_github(avail, ctx['_host_arch'](), _token(ctx))
+            if not rel:
+                return jsonify({'success': False, 'error': why}), 409
+            r = update(ctx, release=rel)
+        finally:
+            _BUSY.release()
+        return jsonify(r), (200 if r.get('success') else 500)
 
     def forget_password_view():
         s = ctx['load_settings']()
@@ -1069,6 +1272,8 @@ def register(ctx):
         'extra_routes': [
             {'url': '/api/meshrelay/update', 'methods': ['POST'],
              'endpoint': 'meshrelay_update', 'view': update_view},
+            {'url': '/api/meshrelay/install-unvetted', 'methods': ['POST'],
+             'endpoint': 'meshrelay_install_unvetted', 'view': install_unvetted_view},
             {'url': '/api/meshrelay/rollback', 'methods': ['POST'],
              'endpoint': 'meshrelay_rollback', 'view': rollback_view},
             {'url': '/api/meshrelay/forget-password', 'methods': ['POST'],
