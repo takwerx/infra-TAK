@@ -50814,7 +50814,6 @@ def _ak_premove_dump(plog=None, from_tag='', to_tag=''):
 # Pressing Update again after a move that already started would dump the migrated database,
 # and that dump is useless as a restore point. The settings key remembers the first one.
 AK_PREMOVE_KEY = 'authentik_premove'
-AK_RESTORE_SCRIPT = os.path.join(BASE_DIR, 'scripts', 'authentik-restore-dump.sh')
 
 
 def _ak_premove_reusable(marker, from_tag, to_tag, restored=False):
@@ -50865,11 +50864,12 @@ def _ak_premove_was_restored(dump):
 def _ak_restore_hint(dump, from_tag, to_tag):
     """What to tell the operator after a family move failed (ops #1751). Names the dump taken
     BEFORE the move and the one command that goes back. Plain words: the reader is mid-outage."""
+    _script = os.path.join(globals().get('BASE_DIR') or '/opt/infratak', 'scripts', 'authentik-restore-dump.sh')
     return (f'The database may already have been changed by v{to_tag}, so v{from_tag or "the previous version"} '
             f'may not start. The restore point from before the move is {dump}. '
             f'To go back, drop the database and make it again from that dump. '
             f'Do not restore over the changed database: the new tables stay behind and the next Update fails. '
-            f'As root on this box run: bash {AK_RESTORE_SCRIPT} {dump}. '
+            f'As root on this box run: bash {_script} {dump}. '
             f'It asks before it changes anything and keeps a copy of the current database. '
             f'More: docs/RECOVERY.md')
 

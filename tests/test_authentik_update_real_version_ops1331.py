@@ -57,7 +57,7 @@ _NEW = {
     '_ak_premove_dump', '_AK_FULL_VERSION_RE', '_AK_VERSION_PROBE_PY', 'AK_FAMILY_DUMP_MIN_FREE',
     'AK_POSTGRES_CONTAINER',
     # ops #1751
-    'AK_PREMOVE_KEY', 'AK_RESTORE_SCRIPT', '_ak_premove_reusable', '_ak_premove_record',
+    'AK_PREMOVE_KEY', '_ak_premove_reusable', '_ak_premove_record',
     '_ak_premove_set_started', '_ak_premove_was_restored', '_ak_restore_hint',
 }
 
