@@ -82887,7 +82887,7 @@ entries:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9300/outpost.goauthentik.io/ping"]
+      test: ["CMD", "/ldap", "healthcheck"]
       start_period: 30s
       interval: 30s
       timeout: 5s
@@ -83878,6 +83878,21 @@ def _ensure_authentik_compose_patches(compose_path, plog=None):
             if plog:
                 plog(f"  ✓ Set {_svc_name} healthcheck (ak healthcheck, start_period=600s)")
 
+    # ── LDAP outpost healthcheck (ops #1742) ──────────────────────────────────
+    # The outpost image's own check is `/ldap healthcheck` (the 2026.8.7 and 2026.11.0 images both
+    # ship it). Our old compose called `wget --spider .../outpost.goauthentik.io/ping`, and the
+    # 2026.11.0 image has no wget: the container then shows (unhealthy) for ever, the console says
+    # Authentik is not healthy, the OS-upgrade preflight refuses, and every Authentik deploy waits
+    # 300 s for "healthy". Fleet-uniform: always write the target, never keep the old command.
+    _ldap_svc = services.get('ldap')
+    _ldap_target_hc = {'test': ['CMD', '/ldap', 'healthcheck'], 'start_period': '30s',
+                       'interval': '30s', 'timeout': '5s', 'retries': 3}
+    if isinstance(_ldap_svc, dict) and _ldap_svc.get('healthcheck') != _ldap_target_hc:
+        _ldap_svc['healthcheck'] = dict(_ldap_target_hc)
+        changed = True
+        if plog:
+            plog("  ✓ Set LDAP outpost healthcheck (/ldap healthcheck, the image's own check)")
+
     # ── Redis service injection ───────────────────────────────────────────────
     # v0.9.17: old installs are missing the redis: service (Authentik worker burned CPU retrying localhost:6379)
     if 'redis' not in services:
@@ -84289,8 +84304,10 @@ def _apply_authentik_ldap_routing_repair(ak_dir, plog):
 
         try:
             _probe = subprocess.run(
-                _sudo_wrap(['docker', 'exec', 'authentik-ldap-1', 'wget', '--spider',
-                            '--timeout=5', '-q', f'{_pub_url(fqdn)}/-/health/live/']),
+                # ops #1742: probe from the server container (the 2026.11.0 LDAP image has no wget: exec rc 127 read as "hairpin")
+                _sudo_wrap(['docker', 'exec', 'authentik-server-1', 'python3', '-c',
+                            'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=5)',
+                            f'{_pub_url(fqdn)}/-/health/live/']),
                 capture_output=True, text=True, timeout=15
             )
             _direct_ok = (_probe.returncode == 0)
@@ -84856,8 +84873,10 @@ def _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=True, force=False, 
 
         try:
             _probe = subprocess.run(
-                _sudo_wrap(['docker', 'exec', 'authentik-ldap-1', 'wget', '--spider',
-                            '--timeout=5', '-q', f'{_pub_url(fqdn)}/-/health/live/']),
+                # ops #1742: probe from the server container (the 2026.11.0 LDAP image has no wget: exec rc 127 read as "hairpin")
+                _sudo_wrap(['docker', 'exec', 'authentik-server-1', 'python3', '-c',
+                            'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=5)',
+                            f'{_pub_url(fqdn)}/-/health/live/']),
                 capture_output=True, text=True, timeout=15
             )
             _direct_ok = (_probe.returncode == 0)
@@ -97313,7 +97332,7 @@ entries:
 
         ldap_image = f"ghcr.io/goauthentik/ldap:${{AUTHENTIK_TAG:-{ak_tag}}}"
         if not any('ghcr.io/goauthentik/ldap' in l for l in lines):
-            ldap_svc = f"  ldap:\n    image: {ldap_image}\n    ports:\n    - 127.0.0.1:389:3389\n    - 127.0.0.1:636:6636\n    environment:\n      AUTHENTIK_HOST: http://authentik-server-1:9000\n      AUTHENTIK_INSECURE: \"true\"\n      AUTHENTIK_TOKEN: placeholder\n    restart: unless-stopped\n    healthcheck:\n      test: [\"CMD\", \"wget\", \"--spider\", \"-q\", \"http://localhost:9300/outpost.goauthentik.io/ping\"]\n      start_period: 30s\n      interval: 30s\n      timeout: 5s\n      retries: 3\n    depends_on:\n      server:\n        condition: service_healthy\n"
+            ldap_svc = f"  ldap:\n    image: {ldap_image}\n    ports:\n    - 127.0.0.1:389:3389\n    - 127.0.0.1:636:6636\n    environment:\n      AUTHENTIK_HOST: http://authentik-server-1:9000\n      AUTHENTIK_INSECURE: \"true\"\n      AUTHENTIK_TOKEN: placeholder\n    restart: unless-stopped\n    healthcheck:\n      test: [\"CMD\", \"/ldap\", \"healthcheck\"]\n      start_period: 30s\n      interval: 30s\n      timeout: 5s\n      retries: 3\n    depends_on:\n      server:\n        condition: service_healthy\n"
             new_lines = []
             for line in lines:
                 if line.startswith('volumes:'):
