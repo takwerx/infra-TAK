@@ -55,6 +55,22 @@ def test_mediamtx_fresh_install_pin_is_1_21_4_ops817():
     assert _v(pin) >= (1, 21, 4)
 
 
+def test_mediamtx_fresh_install_pin_is_1_22_0_ops1643():
+    # ops #1643: 1.22.0 drops control characters from the Location header (open redirect), allows requests
+    # with no Origin when all origins are allowed, and deprecates (still reads) apiAllowOrigins.
+    # Component check: fresh install, editor Upgrade/Rollback from 1.21.4 and older, video in CloudTAK (ops #1643).
+    pin = re.search(r'^MEDIAMTX_VETTED_RELEASE = "([^"]+)"', APP, re.M).group(1)
+    assert _v(pin) >= (1, 22, 0)
+
+
+def test_mediamtx_fresh_install_pin_is_1_22_1_ops1743():
+    # ops #1743: 1.22.1 fixes a panic in the WebRTC audio path when RTP packets arrive out of order or
+    # are lost (reorder buffer size 5 is not a power of two; upstream #6607, #6329). Nothing else changes.
+    # Component check: fresh install, editor Upgrade/Rollback from 1.22.0, TVR image, video in CloudTAK (ops #1743).
+    pin = re.search(r'^MEDIAMTX_VETTED_RELEASE = "([^"]+)"', APP, re.M).group(1)
+    assert _v(pin) >= (1, 22, 1)
+
+
 def test_mediamtx_checksum_grep_matches_upstream_line_format_ops428():
     # The remote deploy greps checksums.sha256 for `<64 hex> [ *]<tarball>` and fails closed;
     # upstream writes the binary-mode `<hash> *<file>` form (seen in the real 1.21.3 file).
@@ -127,8 +143,8 @@ def test_netbird_vetted_pair_is_0_82_1_and_dev_pair_is_not_behind():
         return re.search(rf'^{name} = "[^:"]+:v?([^"]+)"', APP, re.M).group(1)
     assert pin('NETBIRD_SERVER_IMAGE') == '0.82.1'
     assert pin('NETBIRD_DASHBOARD_IMAGE') == '2.96.0'
-    # ops #1522: the dev pair moved on to 0.84.0 / v2.100.0 (see test_netbird_peer_stats_083_ops1088.py)
-    assert pin('NETBIRD_SERVER_DEV_IMAGE') == '0.84.0'
+    # ops #1522: the dev pair moved on to 0.84.1 / v2.100.0 (see test_netbird_peer_stats_083_ops1088.py)
+    assert pin('NETBIRD_SERVER_DEV_IMAGE') == '0.84.1'
     assert pin('NETBIRD_DASHBOARD_DEV_IMAGE') == '2.100.0'
     assert _v(pin('NETBIRD_SERVER_DEV_IMAGE')) >= _v(pin('NETBIRD_SERVER_IMAGE'))
     assert _v(pin('NETBIRD_DASHBOARD_DEV_IMAGE')) >= _v(pin('NETBIRD_DASHBOARD_IMAGE'))

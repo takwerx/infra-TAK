@@ -135,7 +135,7 @@ def _run_startup_block(wo_dir, home, files):
         'os': fake_os, 's': {}, 'print': lambda *a, **k: calls.append(('print', a[0] if a else '')),
         '_webodm_dir': lambda: wo_dir,
         '_read_priv': lambda p: calls.append(('read', p)) or LEGACY,
-        '_write_priv': lambda p, c: calls.append(('write', p, c)),
+        '_write_priv': lambda p, c, **k: calls.append(('write', p, c)),
         '_webodm_compose': lambda d, a, timeout=300: calls.append(('compose', d, a)),
         '_get_module_deployment_config': lambda s, k: {},
         '_webodm_odm_limits': lambda cpus, cfg: (2, 4),

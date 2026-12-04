@@ -381,7 +381,7 @@ def test_remote_in_place_update_failure_is_reported(ct):
 
 def test_remote_deploy_uses_the_reclone_helper():
     src = _fn('run_cloudtak_deploy')
-    assert 'prep_cmd = _cloudtak_remote_reclone_sh(remote_release_tag)' in src
+    assert 'prep_cmd = _cloudtak_remote_reclone_sh(remote_release_tag, _src)' in src   # ops #1273: the source is passed too
     assert 'rm -rf ~/CloudTAK' not in src
 
 

@@ -32,6 +32,7 @@ runs and the tests fail on what it DOES, not because a helper was missing.
 
 import ast
 import contextlib
+import copy
 import importlib.util
 import pathlib
 import re
@@ -55,6 +56,9 @@ _NEW = {
     '_ak_version_from_output', '_ak_current_version', '_ak_resolved_authentik_images', '_ak_family_move',
     '_ak_premove_dump', '_AK_FULL_VERSION_RE', '_AK_VERSION_PROBE_PY', 'AK_FAMILY_DUMP_MIN_FREE',
     'AK_POSTGRES_CONTAINER',
+    # ops #1751
+    'AK_PREMOVE_KEY', '_ak_premove_reusable', '_ak_premove_record',
+    '_ak_premove_set_started', '_ak_premove_was_restored', '_ak_restore_hint',
 }
 
 
@@ -94,6 +98,7 @@ class Box:
         self.images = dict(images or {})
         self.pull_fails, self.dump_fails, self.pg_up, self.free = pull_fails, dump_fails, pg_up, free
         self.events = []
+        self.dumps, self.sidecars = [], []
         (self.dir / 'docker-compose.yml').write_text(
             'services:\n  server:\n    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-%s}\n'
             '  ldap:\n    image: ghcr.io/goauthentik/ldap:${AUTHENTIK_TAG:-%s}\n' % (compose, compose))
@@ -163,9 +168,16 @@ class Box:
         raise AssertionError('unexpected docker call: %r' % (a,))
 
 
-def run_update(box, monkeypatch, home, channel='main', dev_latest=None):
+def run_update(box, monkeypatch, home, channel='main', dev_latest=None, store=None, files=None, vetted=None):
+    """`store` is the console's settings.json (kept across presses by passing the same dict);
+    `files` maps a root-owned path to the text `_read_priv` returns for it; `vetted` stands in for
+    AUTHENTIK_VETTED_RELEASE (ops #1751: the dev-channel cap of ops #1742 stops a move to a new family
+    until the pin itself moves, so a family-move test moves the pin too)."""
     monkeypatch.setenv('HOME', str(home))
     steps = []
+    store = {} if store is None else store
+    store.setdefault('update_channel', channel)
+    files = files or {}
 
     def run_chain(cmds, mode='and', timeout=0, **kw):
         last = None
@@ -176,15 +188,21 @@ def run_update(box, monkeypatch, home, channel='main', dev_latest=None):
         return last
 
     def write_priv(path, text, perm=None):
+        if pathlib.Path(path).name == 'premove.json':     # ops #1751: the sidecar beside the dump
+            box.sidecars.append((path, text))
+            return
         box.events.append('write %s' % pathlib.Path(path).name)
         pathlib.Path(path).write_text(text)
 
     def read_priv(path):
+        if path in files:
+            return files[path]
         p = pathlib.Path(path)
         return p.read_text() if p.exists() else None
 
     def pg_dump(container, dest, timeout=0):
         box.events.append('dump')
+        box.dumps.append(dest)
         if box.dump_fails:
             raise RuntimeError('pg_dump in %s failed: disk full' % container)
         return 123456, 'abc'
@@ -200,7 +218,9 @@ def run_update(box, monkeypatch, home, channel='main', dev_latest=None):
         'datetime': __import__('datetime').datetime,
         'request': types.SimpleNamespace(json={'action': 'update'}),
         'jsonify': lambda d: d,
-        'load_settings': lambda: {'update_channel': channel},
+        'load_settings': lambda: copy.deepcopy(store),
+        'save_settings': lambda d: (store.clear(), store.update(copy.deepcopy(d))),
+        'json': __import__('json'), 'VERSION': '10.4.13-test', 'BASE_DIR': '/opt/infratak',
         '_get_module_deployment_config': lambda s, k: {},
         '_ssh_probe': lambda *a, **k: (False, ''),
         '_sudo_wrap': lambda c: list(c),
@@ -222,6 +242,8 @@ def run_update(box, monkeypatch, home, channel='main', dev_latest=None):
         'STACK_BACKUP_DIR': '/var/lib/infratak-backups',
     }
     exec(compile('\n\n'.join(PARTS[n] for n in sorted(PARTS)), 'app.py', 'exec'), ns)
+    if vetted:
+        ns['AUTHENTIK_VETTED_RELEASE'] = vetted
     rv = ns['authentik_control']()
     if isinstance(rv, tuple):
         return rv[0], rv[1], steps
@@ -315,10 +337,10 @@ def _target(installed, latest, channel='dev'):
     ('2026.5.7', '2026.11.0', VETTED),          # skips 2026.8 today
     ('2026.5.9', '2026.11.0', VETTED),
     ('2026.2.2', '2026.11.0', STEP),            # 2026.2 -> the 2026.5 step first (unchanged)
-    ('2026.8.4', '2026.11.0', '2026.11.0'),     # one family ahead: straight there (unchanged)
-    ('2026.8.7', '2026.11.0', '2026.11.0'),
+    ('2026.8.4', '2026.11.0', VETTED),          # ops #1742: dev stops at the vetted family until 2026.11 passes
+    ('2026.8.7', '2026.11.0', VETTED),
     ('2026.5.7', '2026.8.9', '2026.8.9'),       # latest is the next family: unchanged
-    (None, '2026.11.0', '2026.11.0'),           # fresh database: straight there
+    (None, '2026.11.0', VETTED),                # ops #1742: a fresh dev install is capped too
 ])
 def test_dev_channel_passes_through_the_vetted_family(installed, latest, expected):
     assert _target(installed, latest) == expected
@@ -391,6 +413,10 @@ def _pg754():
 
 
 def test_postgres_converge_refuses_a_compose_tag_of_another_major():
+    # ops #1764: `_pg_compose_service_image` reads `docker compose config` with PyYAML and returns ''
+    # without it, so the converge falls back to the running image and recreates (a wrong red, not a
+    # code fault). requirements.txt pins pyyaml and PR checks import it; a bare local venv lacks it.
+    pytest.importorskip('yaml', reason='PyYAML missing: pip install -r requirements.txt (ops #1764)')
     pg = _pg754()
 
     class Fake(pg.FakeDocker):

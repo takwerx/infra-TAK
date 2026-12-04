@@ -189,5 +189,5 @@ def test_authentik_deploy_heals_before_it_writes_the_compose_file():
     src = _fn_src('run_authentik_deploy')
     heal = src.index('_heal_module_compose_ownership(')
     assert 'only_dirs=[ak_dir]' in src[heal:heal + 120]
-    assert heal < src.index("open(compose_path, 'w')")
+    assert heal < src.index("_open_secret_w(compose_path)")     # ops #1530: 0600, was open(.., 'w')
     assert heal < src.index('_ensure_authentik_compose_patches(compose_path')

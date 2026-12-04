@@ -1,0 +1,41 @@
+{# ops #1273: per-module "hands off" switch. Needs ho_module, ho_name, ho_on from the page route. #}
+{% if ho_name is defined %}
+<div class="card" id="hands-off-card" data-module="{{ ho_module }}" style="margin-top:16px">
+  <div class="card-title">Hands off</div>
+  <p style="font-size:13px;color:var(--text-secondary);margin:0 0 10px 0">
+    When this is on, infra-TAK does not change {{ ho_name }} by itself. It will not rebuild or re-configure it after an
+    Update Now, at start-up, or when Guard Dog sees a problem. Guard Dog still checks it and emails you, but it does not restart it.
+    Buttons you press on this page still work. If you stop {{ ho_name }} yourself, infra-TAK does not start it again.
+    {% if ho_module == 'cloudtak' %}One limit: CloudTAK's own Docker setting is "restart: always", so Docker itself starts a stopped CloudTAK container when the server reboots.{% endif %}
+  </p>
+  <p style="font-size:12px;color:var(--yellow);margin:0 0 12px 0">
+    While this is on, fixes that infra-TAK would normally apply to {{ ho_name }} on its own, security fixes included, are not applied.
+    Keeping {{ ho_name }} up to date and working is up to you.
+  </p>
+  <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+    <input type="checkbox" id="hands-off-toggle" {% if ho_on %}checked{% endif %}>
+    <span>Hands off {{ ho_name }}</span>
+  </label>
+  <div id="hands-off-msg" style="margin-top:8px;font-size:12px;color:var(--text-dim)">{% if ho_on %}On: infra-TAK is leaving {{ ho_name }} alone.{% else %}Off: infra-TAK maintains {{ ho_name }} as usual.{% endif %}</div>
+</div>
+<script>
+(function(){
+  var card=document.getElementById('hands-off-card'); if(!card) return;
+  var box=document.getElementById('hands-off-toggle'), msg=document.getElementById('hands-off-msg');
+  var mod=card.getAttribute('data-module'), name={{ ho_name|tojson }};
+  box.addEventListener('change', async function(){
+    var want=box.checked; box.disabled=true; msg.style.color='var(--text-dim)'; msg.textContent='Saving...';
+    try{
+      var r=await fetch('/api/hands-off',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({module:mod,on:want})});
+      var d=await r.json();
+      if(d.success){
+        msg.style.color=want?'var(--yellow)':'var(--green)';
+        msg.textContent=want?('On: infra-TAK is leaving '+name+' alone.'):('Off: infra-TAK maintains '+name+' as usual.');
+        if(d.guarddog_synced===false) msg.textContent+=' (Guard Dog will pick this up the next time it is updated.)';
+      }else{ box.checked=!want; msg.style.color='var(--red)'; msg.textContent='Not saved: '+(d.error||'unknown error'); }
+    }catch(e){ box.checked=!want; msg.style.color='var(--red)'; msg.textContent='Not saved: '+e.message; }
+    box.disabled=false;
+  });
+})();
+</script>
+{% endif %}

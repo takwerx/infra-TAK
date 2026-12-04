@@ -219,7 +219,8 @@ def test_steps_are_ascending_and_below_the_pin():
 def test_existing_install_paths_pass_the_running_version():
     ctrl = _fn_src('authentik_control')
     # remote + local Update branches both ask for the hop from what is running
-    assert ctrl.count("_get_authentik_target_release(") == 2
+    # (+1: ops #1742, the remote branch asks again with the version the host really runs)
+    assert ctrl.count("_get_authentik_target_release(") == 3
     assert 'installed=_get_authentik_version_info().get(\'version\')' in ctrl
     assert '_get_authentik_target_release(settings, installed=_inst)' in ctrl
     # local: the running version is read BEFORE the target is chosen
@@ -235,7 +236,7 @@ def test_existing_install_paths_pass_the_running_version():
 
 def test_version_info_offers_the_hop_and_says_so():
     info = _fn_src('_get_authentik_version_info')
-    assert "out['final_target'] = _get_authentik_target_release(_s)" in info
+    assert "out['final_target'] = _get_authentik_target_release(_s, installed=out['version'] or None, hop=False)" in info
     assert "_ak_upgrade_hop(out['version'], out['final_target'])" in info
     assert "out['upgrade_step'] = target != out['final_target']" in info
     assert "out['latest'] = target" in info

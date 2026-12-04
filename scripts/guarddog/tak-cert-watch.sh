@@ -11,16 +11,28 @@ SERVER_IDENTIFIER=$(cat /opt/tak-guarddog/server_identifier 2>/dev/null || echo 
 ALERT_SENT_FILE="/var/lib/takguard/cert_alert_sent"
 CERT_PASS="CERT_PASS_PLACEHOLDER"
 
+# ops #1530: the keystore password reaches keytool through the environment
+# (-storepass:env; docker exec -e NAME for a TAK Server in Docker), never the command
+# line, which every local account can read in `ps`. Kept in this file, not in
+# _gd-tak-lib.sh, so a new watch script never depends on a newer library.
+_kt_pass() {
+  if type gd_is_container >/dev/null 2>&1 && gd_is_container; then
+    GD_STOREPASS="$CERT_PASS" docker exec -e GD_STOREPASS "$GD_TAK_CONTAINER" keytool "$@" -storepass:env GD_STOREPASS 2>/dev/null
+  else
+    GD_STOREPASS="$CERT_PASS" keytool "$@" -storepass:env GD_STOREPASS 2>/dev/null
+  fi
+}
+
 JKS="/opt/tak/certs/files/takserver-le.jks"
 if [ -f "$JKS" ]; then
   TEMP_CERT="$(mktemp /tmp/gd-certwatch.XXXXXX)"
   # install_le_cert_on_8446() creates the LE JKS with alias = TAK hostname (e.g. takserver.example.com),
   # not the literal string "takserver". Wrong alias => empty export => bogus DAYS_LEFT and false alert emails.
-  ALIAS=$(gd_keytool -list -keystore "$JKS" -storepass "$CERT_PASS" | awk -F', ' '/PrivateKeyEntry/ {print $1; exit}')
+  ALIAS=$(_kt_pass -list -keystore "$JKS" | awk -F', ' '/PrivateKeyEntry/ {print $1; exit}')
   if [ -z "$ALIAS" ]; then
     ALIAS="takserver"
   fi
-  gd_keytool -exportcert -keystore "$JKS" -storepass "$CERT_PASS" -alias "$ALIAS" -rfc > "$TEMP_CERT" 2>/dev/null
+  _kt_pass -exportcert -keystore "$JKS" -alias "$ALIAS" -rfc > "$TEMP_CERT" 2>/dev/null
 
   if [ -s "$TEMP_CERT" ] && openssl x509 -in "$TEMP_CERT" -noout -enddate >/dev/null 2>&1; then
     EXPIRY_DATE=$(openssl x509 -enddate -noout -in "$TEMP_CERT" | cut -d= -f2)

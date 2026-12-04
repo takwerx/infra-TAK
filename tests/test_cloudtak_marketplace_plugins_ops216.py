@@ -342,7 +342,7 @@ def test_remote_update_shields_after_the_checkout_and_before_the_build():
 
 def test_remote_deploy_shields_after_the_repo_prep_and_before_the_build():
     src = _fn('run_cloudtak_deploy')
-    prep = src.index('prep_cmd = _cloudtak_remote_reclone_sh(remote_release_tag)')
+    prep = src.index('prep_cmd = _cloudtak_remote_reclone_sh(remote_release_tag, _src)')
     sh = src.index('_cloudtak_remote_shield(remote_cfg, plog)')
     build = src.index('"docker compose build --no-cache && "')
     assert prep < sh < build

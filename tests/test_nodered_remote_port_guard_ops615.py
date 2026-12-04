@@ -48,7 +48,7 @@ def _ns(module_run=None, server_ip=None):
     for node in TREE.body:
         if isinstance(node, ast.FunctionDef) and node.name in _NAMES:
             exec(ast.get_source_segment(APP, node), ns)
-        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') == '_PORT_GUARD_NAME_RE':
+        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') in ('_PORT_GUARD_NAME_RE', '_DOCKER_NOT_BRIDGE_SH'):
             exec(ast.get_source_segment(APP, node), ns)
     missing = [n for n in _NAMES if n not in ns]
     assert not missing, f'ops #615 port guard helpers missing from app.py: {missing}'
@@ -103,7 +103,8 @@ def test_script_runs_and_is_idempotent(tmp_path):
     script, _ = _ns()['_docker_port_guard_files']('nodered', [1880], ['203.0.113.10'])
     # this test is about the IPv4 rules: take the kernel's IPv6 marker out of the picture
     # (the IPv6 half is covered in test_docker_port_guard_ipv6_ops672.py)
-    (tmp_path / 'guard.sh').write_text(script.replace('/proc/net/if_inet6', str(tmp_path / 'no-ipv6')))
+    (tmp_path / 'guard.sh').write_text(script.replace('/proc/net/if_inet6', str(tmp_path / 'no-ipv6'))
+                                     .replace('/sys/class/net', str(tmp_path / 'no-net')))  # ops #1628: not this host's interfaces
     fake = tmp_path / 'bin' / 'iptables'
     fake.parent.mkdir()
     fake.write_text('#!/bin/sh\n'
@@ -118,7 +119,9 @@ def test_script_runs_and_is_idempotent(tmp_path):
         assert r.returncode == 0, r.stderr
     calls = (tmp_path / 'log').read_text().splitlines()
     assert sum(' -I DOCKER-USER ' in c for c in calls) == 1, 'a rerun must not stack a second jump'
-    assert sum(c.endswith('-j DROP') for c in calls) == 2  # chain rebuilt each run (flush + refill)
+    # chain rebuilt each run (flush + refill); ops #1741: and its twin in the raw table
+    assert sum(c.endswith('-j DROP') and ' -t raw ' not in c for c in calls) == 2
+    assert sum(c.endswith('-j DROP') and ' -t raw ' in c for c in calls) == 2
 
 
 def test_remote_install_allows_ssh_source_and_server_ip_only():
