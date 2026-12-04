@@ -19,7 +19,8 @@
 Seen on a fresh-install cell (--extra remote --remote-cloudtak, Ubuntu 22.04, TAK Portal 2.0.43): pressing Install
 on a Marketplace plugin made TAK Portal's job look for CloudTAK on the console server. It ended
 `DETECT_FAIL no CloudTAK checkout with api/package.json and a compose file` and changed nothing. The page gave no
-hint. The note sits in the Plugins card that only a remote CloudTAK sees; a local CloudTAK's page is unchanged."""
+hint. Correction the same day: with TAK Portal's own CloudTAK SSH button pressed, the job finds the remote CloudTAK
+and stops at the missing Marketplace helper; with the helper added by hand the install completes. The note sits in the Plugins card that only a remote CloudTAK sees; a local CloudTAK's page is unchanged."""
 
 import pathlib
 import re
@@ -46,17 +47,19 @@ def test_remote_cloudtak_page_says_marketplace_does_not_work():
     m = re.search(r'<p id="ct-remote-marketplace-note".*?</p>', html, re.S)
     assert m, 'a remote CloudTAK page has no Marketplace note'
     text = re.sub(r'<[^>]+>', '', m.group(0))
-    assert 'TAK Portal Marketplace does not work with a remote CloudTAK' in text
-    assert 'no CloudTAK checkout' in text            # the words TAK Portal's job ends with, so the operator can match them
+    assert 'TAK Portal Marketplace needs extra setup with a remote CloudTAK' in text
+    assert 'no CloudTAK checkout' in text            # the words TAK Portal's job ends with by default, so the operator can match them
     assert 'changes nothing on the remote host' in text
-    assert 'run CloudTAK on this server' in text
+    assert 'Save SSH, generate key, and test' in text   # TAK Portal's own button that points its job at the remote host (verified 2.0.43)
+    assert 'marketplace helper missing' in text         # where the job stops after that on 2.0.43
+    assert 'does not work' not in text                  # it is not impossible: with the helper on the host the install completes (ops #1753)
 
 
 def test_local_cloudtak_page_has_no_remote_note():
     for cfg in ({'target_mode': 'local'}, {}):
         html = _render(cfg)
         assert 'ct-remote-marketplace-note' not in html
-        assert 'does not work with a remote CloudTAK' not in html
+        assert 'with a remote CloudTAK' not in html
 
 
 def test_note_is_inside_the_remote_only_branch():
