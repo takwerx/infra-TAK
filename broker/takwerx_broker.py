@@ -7846,10 +7846,15 @@ def _wsrv_ossec_conf():
     cluster section is left out. Vulnerability detection is OFF: its content database is about
     11 GB on disk (queue/vd, measured on a real box, Dec 1, 2026) and is unpacked again at every
     manager start (about 4 minutes). It comes back as a separate, opt-in step with its own disk
-    line, decided by the lead."""
+    line, decided by the lead. `update_check` is OFF: with Wazuh's default (yes) the manager's API
+    process asks https://cti.wazuh.com/api/v1/ping for new Wazuh versions at every start and then
+    once a day, sending this install's random id, its version and a Wazuh user-agent (source:
+    framework/wazuh/core/manager.py and api/api/signals.py, tag v4.14.11). A server on a closed
+    network must not call out by itself, and the call tells the vendor that the box runs Wazuh."""
     return """<!-- Written by infra-TAK. Edits are overwritten at every Install and Start. -->
 <ossec_config>
   <global>
+    <update_check>no</update_check>
     <jsonout_output>yes</jsonout_output>
     <alerts_log>yes</alerts_log>
     <logall>no</logall>

@@ -148,6 +148,17 @@ def test_the_manager_config_needs_the_enrollment_password_and_has_no_active_resp
     assert re.search(r'<vulnerability-detection>\s*<enabled>no</enabled>\s*</vulnerability-detection>', conf)
 
 
+def test_the_manager_never_calls_the_wazuh_update_service_by_itself():
+    """Security W5 (ops #1421): Wazuh's default `update_check yes` makes the manager's API ask
+    cti.wazuh.com for new versions at every start and daily. A closed-network server must not."""
+    conf = B._wsrv_ossec_conf()
+    glob = re.search(r'<global>(.*?)</global>', conf, re.S).group(1)
+    assert re.search(r'<update_check>no</update_check>', glob)
+    assert 'update_check>yes' not in conf
+    # the other outside address in the manager config (the CVE feed) stays unset and off
+    assert 'cti-url' not in conf and 'cti.wazuh.com' not in conf
+
+
 # ── passwords ────────────────────────────────────────────────────────────────────
 
 def test_a_new_password_is_long_mixed_and_never_one_wazuh_ships():
