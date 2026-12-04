@@ -391,6 +391,10 @@ def _pg754():
 
 
 def test_postgres_converge_refuses_a_compose_tag_of_another_major():
+    # ops #1764: `_pg_compose_service_image` reads `docker compose config` with PyYAML and returns ''
+    # without it, so the converge falls back to the running image and recreates (a wrong red, not a
+    # code fault). requirements.txt pins pyyaml and PR checks import it; a bare local venv lacks it.
+    pytest.importorskip('yaml', reason='PyYAML missing: pip install -r requirements.txt (ops #1764)')
     pg = _pg754()
 
     class Fake(pg.FakeDocker):
