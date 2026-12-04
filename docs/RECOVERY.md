@@ -52,6 +52,35 @@ sudo systemctl status takwerx-broker --no-pager
 
 **`ls -lt`** shows the newest folder first; **`current ->`** names the copy that fails. Use the folder just below it. Then open a GitHub issue with the output of **`sudo journalctl -u takwerx-broker -n 50 --no-pager`**. The next update that installs a fixed broker moves **`current`** again by itself.
 
+## Go back after a failed Authentik move
+
+Use this when the **Authentik** Update button failed while it moved Authentik to a new release family (for example 2026.8.7 to 2026.11.0), and Authentik does not start on its old version. The error text says so and names a dump. Updates inside one family (2026.8.6 to 2026.8.7) do not need this.
+
+**Why the old version does not start.** The new version changes the Authentik database in a way the old version cannot read (`Major version skips are not allowed`). Putting the old image back does not undo that. The way back is the database dump the Update button took **before** the move. It is in `/var/lib/infratak-backups/authentik-family-move-<time>/authentik.pgdump`, with a small `premove.json` next to it that says which version wrote it.
+
+**Which dump.** The first one for that move. If you pressed Update again after the failure, the button keeps the first dump and does not take a new one (a dump of the changed database is no way back). With more than one `authentik-family-move-*` folder, use the one the error text names, or the oldest one made on the day of the move.
+
+**Do not restore over the changed database.** A plain `pg_restore --clean` removes only what is in the dump. The tables the new version made stay behind. The old version then starts, but the next Update fails with `relation "authentik_admin_systemsettings" already exists`, and the dump it took first is also no good. Drop the database and make it again from the dump:
+
+```bash
+cd /opt/infratak    # the folder the console runs from
+sudo bash scripts/authentik-restore-dump.sh --check /var/lib/infratak-backups/authentik-family-move-<time>/authentik.pgdump
+sudo bash scripts/authentik-restore-dump.sh /var/lib/infratak-backups/authentik-family-move-<time>/authentik.pgdump
+```
+
+The first line only checks the dump and changes nothing. The second asks you to type `restore`, then:
+
+1. stops Authentik (server, worker, LDAP outpost, pgbouncer). TAK sign-in through Authentik is down until step 6.
+2. keeps a copy of the current database in `/var/lib/infratak-backups/authentik-before-restore-<time>/`, so you can undo this command.
+3. restores the dump into a new database and checks it. If this fails, the live database is as it was and Authentik is started again.
+4. drops the live database and renames the new one.
+5. sets the Authentik tag back in `.env` and the compose file (the version in `premove.json`; use `--tag 2026.8.7` for a dump without that file, or `--keep-tag`).
+6. starts Authentik and waits for the server to be healthy.
+
+Everything Authentik did after the dump was taken is lost (users made, tokens issued). After it, press **Update** again when you want to retry the move. The button takes a new dump first.
+
+A **full-stack backup** restore of an Authentik dump now does the same: it restores into a new database and swaps it in, so it no longer leaves newer tables behind.
+
 ## Recovery / backdoor (when Authentik or Caddy is broken)
 
 Git / version / **Update Now** issues: use **[Universal recovery (SSH)](#universal-recovery-ssh)** above, not this section.
