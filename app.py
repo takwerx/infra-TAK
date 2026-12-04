@@ -72643,6 +72643,128 @@ def _ensure_docker_log_limits_remote(remote_cfg, log_fn=None):
     return False, False
 
 
+# ops #1747: a remote module host deployed before ops #736 has no /etc/docker/daemon.json log
+# limits, and nothing set them again until an operator ran a module Deploy on that host. The console
+# start now does it, one host at a time, after the post-update deploy has ended.
+_REMOTE_LOG_LIMITS_DOCKER_CMD = 'command -v docker >/dev/null 2>&1 && echo HAS_DOCKER || echo NO_DOCKER'
+_REMOTE_CONTAINER_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
+
+
+def _remote_docker_run_cmd(docker_args):
+    """Remote shell text: `docker <args>` as the SSH user, then through `sudo -n` when the user is not
+    in the docker group. Output of the first one that works; never fails the SSH command itself.
+    `docker_args` is built here from constants and names that passed _REMOTE_CONTAINER_NAME_RE."""
+    return (f'(docker {docker_args} 2>/dev/null || sudo -n docker {docker_args} 2>/dev/null); true')
+
+
+def _remote_running_containers(remote_cfg):
+    """Names of the containers running on the remote host, or None when that could not be read."""
+    try:
+        ok, out = _ssh_probe(remote_cfg, _remote_docker_run_cmd("ps --format '{{.Names}}'"), timeout=30)
+    except Exception:
+        return None
+    if not ok:
+        return None
+    return [n for n in (out or '').split() if _REMOTE_CONTAINER_NAME_RE.match(n)]
+
+
+def _remote_containers_without_log_cap(remote_cfg):
+    """Names of running json-file containers on the remote host that have no max-size. Docker gives a
+    container its log settings when it is created, so these keep unlimited logs after daemon.json
+    changes, until their module is updated or deployed again. Empty list when none or unreadable."""
+    fmt = '{{.Name}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}'
+    cmd = ("(ids=$(docker ps -q 2>/dev/null) && [ -n \"$ids\" ] && docker inspect --format '" + fmt + "' $ids 2>/dev/null) "
+           "|| (ids=$(sudo -n docker ps -q 2>/dev/null) && [ -n \"$ids\" ] && sudo -n docker inspect --format '" + fmt + "' $ids 2>/dev/null); true")
+    try:
+        ok, out = _ssh_probe(remote_cfg, cmd, timeout=30)
+    except Exception:
+        return []
+    names = []
+    for line in (out or '').splitlines():
+        parts = line.strip().split('|')
+        if len(parts) == 3 and parts[1] == 'json-file' and not parts[2]:
+            n = parts[0].lstrip('/')
+            if _REMOTE_CONTAINER_NAME_RE.match(n):
+                names.append(n)
+    return names
+
+
+def _remote_docker_log_limits_for_host(remote_cfg, log_fn=print, sleep=None):
+    """Set the Docker log limits on one remote module host that does not have them (ops #1747).
+    Returns one of 'no-docker', 'unreachable', 'already', 'set', 'failed'.
+    Docker is restarted only when the file changes (a restart stops the containers for a few
+    seconds, and the ones with restart policy `no` stay down), so the running containers are listed
+    first and any that did not come back are started again. Never raises."""
+    sleep = sleep or time.sleep
+    try:
+        ok, out = _ssh_probe(remote_cfg, _REMOTE_LOG_LIMITS_DOCKER_CMD, timeout=30)
+        if not ok:
+            log_fn(f"  ⚠ remote host {remote_cfg.get('host')}: could not check Docker log limits: {(out or '')[-120:]}")
+            return 'unreachable'
+        if 'HAS_DOCKER' not in (out or ''):
+            return 'no-docker'
+        before = _remote_running_containers(remote_cfg)
+        ok, restarted = _ensure_docker_log_limits_remote(remote_cfg, log_fn=log_fn)
+        if not ok:
+            return 'failed'
+        if not restarted:
+            return 'already'
+        sleep(20)
+        after = _remote_running_containers(remote_cfg)
+        down = [n for n in (before or []) if n not in (after or [])]
+        if before is None or after is None:
+            log_fn("  ⚠ Docker was restarted on the remote host and its containers could not be listed. "
+                   "Check them from their module pages.")
+        for n in down:
+            try:
+                _ssh_probe(remote_cfg, _remote_docker_run_cmd(f'start {n}'), timeout=60)
+            except Exception:
+                pass
+        if down:
+            log_fn(f"  Started again after the Docker restart: {', '.join(down)}")
+        left = _remote_containers_without_log_cap(remote_cfg)
+        if left:
+            log_fn("  These containers were created before the limit and keep unlimited logs until their "
+                   f"module is updated or deployed again: {', '.join(left)}")
+        return 'set'
+    except Exception as e:
+        try:
+            log_fn(f"  ⚠ Docker log limits on remote host: {str(e)[:120]}")
+        except Exception:
+            pass
+        return 'failed'
+
+
+def _startup_remote_docker_log_limits(wait_first_s=120, poll_s=15, max_wait_s=2400, log_fn=print, sleep=None):
+    """ops #1747: on every console boot (Update Now restarts it), give each remote module host
+    that has no Docker log limits the same limits a Deploy sets (ops #736). Idempotent: a host that
+    has them is only read. It waits for the post-update deploy to end first, because that deploy
+    may be recreating containers on the same host, then goes one host at a time. Daemon thread:
+    an unreachable host never blocks boot."""
+    sleep = sleep or time.sleep
+    try:
+        hosts = [h for h in _remote_hosts(load_settings()) if not h.get('excluded')]
+        if not hosts:
+            return {}
+        sleep(wait_first_s)
+        waited = 0
+        while waited < max_wait_s and (_POST_UPDATE_ACTIVE['on'] or _post_update_in_progress() is not None
+                                       or _stack_job_running()):
+            sleep(poll_s)
+            waited += poll_s
+        results = {}
+        for h in hosts:
+            res = _remote_docker_log_limits_for_host(h['ssh'], log_fn=log_fn, sleep=sleep)
+            results[h['host']] = res
+            if res == 'set':
+                log_fn(f"Startup migration: Docker log limits (50 MB × 3) are now set on the remote host "
+                       f"{h['host']} ({', '.join(h.get('labels') or [])}).")
+        return results
+    except Exception as _e:
+        log_fn(f"Startup migration: remote Docker log limits error (non-fatal): {_e}")
+        return {}
+
+
 def _update_boot_stagger_service():
     """Create/update a systemd service that staggers Docker container startup on boot.
     Called after any module deploy or uninstall so it always reflects current state.
@@ -132979,6 +133101,8 @@ def _startup_guard_remote_authentik_cloudtak_ports():
             print(f"Startup migration: remote {_label} port guard error (non-fatal): {_e}")
 
 threading.Thread(target=_startup_guard_remote_authentik_cloudtak_ports, daemon=True).start()
+# ops #1747: after the port guards (a Docker restart re-runs them: the guard unit is PartOf docker.service).
+threading.Thread(target=_startup_remote_docker_log_limits, daemon=True, name='remote-docker-log-limits').start()
 
 
 def _remote_tighten_secret_files_cmd(paths, copies_of=()):
