@@ -33,6 +33,8 @@ wo579 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(wo579)
 
 WEBAPP_410 = 'webodm/webodm_webapp:4.1.0'
+_, _ns = wo579._run(wo579.Box(pg='18'))
+PIN = 'webodm/webodm_webapp:' + _ns['WEBODM_VERSION']   # 4.1.1 since the next ops #1526 step
 
 
 def _on(version):
@@ -42,11 +44,11 @@ def _on(version):
     return box
 
 
-def test_pin_is_4_1_0_and_only_webapp_and_worker_follow_it():
+def test_pin_is_4_1_0_or_newer_and_only_webapp_and_worker_follow_it():
     _, ns = wo579._run(wo579.Box(pg='18'))
     imgs = ns['WEBODM_IMAGES']
-    assert ns['WEBODM_VERSION'] == '4.1.0'
-    assert imgs['wo_webapp'] == imgs['wo_worker'] == WEBAPP_410
+    assert tuple(int(x) for x in ns['WEBODM_VERSION'].split('.')) >= (4, 1, 0)
+    assert imgs['wo_webapp'] == imgs['wo_worker'] == PIN
     # the other images keep their own pins (upstream's compose for 4.1.0 still names webodm_db:18)
     assert re.fullmatch(r'webodm/webodm_db:18@sha256:[0-9a-f]{64}', imgs['wo_db'])
     assert re.fullmatch(r'redis:\d+\.\d+\.\d+-alpine', imgs['wo_broker'])
@@ -58,7 +60,7 @@ def test_box_on_401_updates_to_410_without_backup_or_database_stop():
     status, _ = wo579._run(box)
     assert status['complete'] and not status['error'], status['log']
     imgs = wo579._images(box.running_images)
-    assert imgs['wo_webapp'] == imgs['wo_worker'] == WEBAPP_410
+    assert imgs['wo_webapp'] == imgs['wo_worker'] == PIN
     flat = ' '.join(' '.join(map(str, c[1])) for c in box.calls)
     assert 'pg_dumpall' not in flat and 'docker stop' not in flat and 'du -sk' not in flat
 
@@ -67,7 +69,7 @@ def test_box_on_400_updates_to_410_without_backup_or_database_stop():
     box = _on('4.0.0')
     status, _ = wo579._run(box)
     assert status['complete'] and not status['error'], status['log']
-    assert wo579._images(box.running_images)['wo_webapp'] == WEBAPP_410
+    assert wo579._images(box.running_images)['wo_webapp'] == PIN
     flat = ' '.join(' '.join(map(str, c[1])) for c in box.calls)
     assert 'pg_dumpall' not in flat and 'docker stop' not in flat
 
@@ -76,7 +78,7 @@ def test_box_on_331_reaches_410_through_the_upgrade_path():
     box = wo579.Box()
     status, _ = wo579._run(box)
     assert status['complete'] and not status['error'], status['log']
-    assert wo579._images(box.running_images)['wo_webapp'] == WEBAPP_410
+    assert wo579._images(box.running_images)['wo_webapp'] == PIN
     # the 9.5 dump is still made, and before the new containers start
     assert any('pg_dumpall' in ' '.join(c[1]) for c in box.calls if c[0] == 'run')
     assert box.events.index('dump') < box.events.index('write') < box.events.index('up')
@@ -88,7 +90,7 @@ def test_box_left_over_pending_compose_from_a_killed_update_does_not_block_410()
     box.pending = 'services: {stale: true}\n'
     status, _ = wo579._run(box)
     assert status['complete'] and not status['error'], status['log']
-    assert wo579._images(box.running_images)['wo_webapp'] == WEBAPP_410
+    assert wo579._images(box.running_images)['wo_webapp'] == PIN
     assert box.pull_files and box.pull_files[-1].endswith('docker-compose.pending.yml')
     assert any(c[0] == 'run' and c[1][:2] == ('rm', '-f') and c[1][-1].endswith('docker-compose.pending.yml')
                for c in box.calls)
