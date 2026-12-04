@@ -97,8 +97,59 @@ def _read_text(self, *args, **kwargs):
 pathlib.Path.read_text = _read_text
 
 
+# Hands-off and CloudTAK-source names (ops #1273). About 25 older test files run single functions of app.py
+# in a namespace they build by hand, naming each global the function uses. The hands-off check and the
+# CloudTAK source helper are new globals of those functions, and none of those files sets them. Python looks a
+# missing global up in builtins last, so these defaults serve a hand-built namespace and nothing else: the
+# real app.py and any test that sets its own name are untouched. Default = "hands off is not set, the
+# source is upstream", which is what each of those tests already assumed.
+import builtins  # noqa: E402
+import sys  # noqa: E402
+
+_ROOT = str(pathlib.Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from modules import cloudtak_source as _cloudtak_source_default  # noqa: E402
+from modules import hands_off as _hands_off_default  # noqa: E402
+
+builtins._cts = _cloudtak_source_default
+builtins._ho = _hands_off_default
+builtins._module_hands_off = lambda key, settings=None: False
+builtins._hands_off_skip = lambda key, what: False
+builtins._hands_off_gate = lambda key, what: None
+
+
+class _HandsOffSkippedStub(Exception):
+    pass
+
+
+builtins._HandsOffSkipped = _HandsOffSkippedStub
+builtins._hands_off_sync_guarddog = lambda settings=None: True
+builtins._cloudtak_note_source_applied = lambda src, held=None: None
+builtins._cloudtak_fork_tip_cached = lambda url, branch, ttl=0: None
+
+
 # Memory guard (ops #1152): a runner out of memory froze 5 PR-check jobs for 35 minutes with no log.
 # These hooks make every pytest process (controller and xdist workers) end itself with a report that names
 # the running test. See tests/ci_guard.py.
 from ci_guard import (  # noqa: E402,F401
     pytest_configure, pytest_collectstart, pytest_runtest_logstart, pytest_runtest_logfinish)
+
+
+# ops #1530 — many tests cut one function out of app.py and exec it in a small namespace of
+# stubs. The compose-file writers in app.py now go through _open_secret_w (0600 from the
+# first byte) where they used open(p, 'w'). A cut-out that does not carry the helper finds
+# the real one here (Python looks a global name up in builtins last), so those tests keep
+# writing their temp files exactly as the console does. A test that puts its own
+# `_open_secret_w` in its namespace still wins.
+def _install_open_secret_w():
+    import builtins
+    import os
+    src = (pathlib.Path(__file__).resolve().parent.parent / 'app.py').read_text(encoding='utf-8')
+    m = re.search(r'^def _open_secret_w\(path\):\n(?:(?:    .*)?\n)+', src, re.M)
+    ns = {'os': os}
+    exec(compile(m.group(0), 'app.py:_open_secret_w', 'exec'), ns)
+    builtins._open_secret_w = ns['_open_secret_w']
+
+
+_install_open_secret_w()

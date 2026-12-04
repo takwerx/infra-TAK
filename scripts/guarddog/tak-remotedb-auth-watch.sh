@@ -137,9 +137,11 @@ fi
 # Test current password
 # 2>&1 so psql's error text comes back (ops #511); head keeps the remote exit status 0, so an
 # ssh exit of 255 still means only "the ssh session itself failed".
-AUTH_RAW=$($SSH_CMD \
-  "PGPASSWORD='${DB_PASSWORD}' psql -h 127.0.0.1 -p ${DB_PORT} -U martiuser -d cot -tAc 'select 1' 2>&1 | head -n 5" \
-  2>/dev/null)
+# ops #1530: the password goes to the remote shell on stdin, never in the ssh command text.
+# Every local account on both servers can read a command line in `ps`, and a password
+# with a single quote in it broke the old quoted form.
+PSQL_REMOTE="IFS= read -r PGPASSWORD; export PGPASSWORD; psql -h 127.0.0.1 -p ${DB_PORT} -U martiuser -d cot -tAc 'select 1' 2>&1 | head -n 5"
+AUTH_RAW=$(printf '%s\n' "$DB_PASSWORD" | $SSH_CMD "$PSQL_REMOTE" 2>/dev/null)
 AUTH_RC=$?
 
 if pg_login_ok "$AUTH_RAW"; then
@@ -175,15 +177,15 @@ RESYNC_MSG="Could not fetch fresh password from Server One."
 
 if [ -n "$FRESH_PW" ] && [ "$FRESH_PW" != "$DB_PASSWORD" ]; then
   # Verify the fresh password actually works
-  VERIFY_RAW=$($SSH_CMD \
-    "PGPASSWORD='${FRESH_PW}' psql -h 127.0.0.1 -p ${DB_PORT} -U martiuser -d cot -tAc 'select 1' 2>&1 | head -n 5" \
-    2>/dev/null)
+  VERIFY_RAW=$(printf '%s\n' "$FRESH_PW" | $SSH_CMD "$PSQL_REMOTE" 2>/dev/null)
 
   if pg_login_ok "$VERIFY_RAW"; then
     # Patch CoreConfig.xml with the fresh password
     cc_private_copy "$CORE_CONFIG" "${CORE_CONFIG}.pre-resync.bak" || true
     ESCAPED_PW=$(printf '%s\n' "$FRESH_PW" | sed 's/[&/\]/\\&/g')
-    sudo sed -i "s|<connection\([^>]*\)password=\"[^\"]*\"|<connection\1password=\"${ESCAPED_PW}\"|g" "$CORE_CONFIG" 2>/dev/null
+    # ops #1530: the sed program holds the new password, so sed reads it from stdin
+    # (-f /dev/stdin). On its command line every local account could read it in `ps`.
+    printf '%s\n' "s|<connection\([^>]*\)password=\"[^\"]*\"|<connection\1password=\"${ESCAPED_PW}\"|g" | sudo sed -i -f /dev/stdin "$CORE_CONFIG" 2>/dev/null
 
     if [ $? -eq 0 ]; then
       sudo systemctl restart takserver 2>/dev/null

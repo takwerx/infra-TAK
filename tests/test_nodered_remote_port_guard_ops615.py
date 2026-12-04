@@ -48,7 +48,7 @@ def _ns(module_run=None, server_ip=None):
     for node in TREE.body:
         if isinstance(node, ast.FunctionDef) and node.name in _NAMES:
             exec(ast.get_source_segment(APP, node), ns)
-        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') == '_PORT_GUARD_NAME_RE':
+        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') in ('_PORT_GUARD_NAME_RE', '_DOCKER_NOT_BRIDGE_SH'):
             exec(ast.get_source_segment(APP, node), ns)
     missing = [n for n in _NAMES if n not in ns]
     assert not missing, f'ops #615 port guard helpers missing from app.py: {missing}'
@@ -119,7 +119,9 @@ def test_script_runs_and_is_idempotent(tmp_path):
         assert r.returncode == 0, r.stderr
     calls = (tmp_path / 'log').read_text().splitlines()
     assert sum(' -I DOCKER-USER ' in c for c in calls) == 1, 'a rerun must not stack a second jump'
-    assert sum(c.endswith('-j DROP') for c in calls) == 2  # chain rebuilt each run (flush + refill)
+    # chain rebuilt each run (flush + refill); ops #1741: and its twin in the raw table
+    assert sum(c.endswith('-j DROP') and ' -t raw ' not in c for c in calls) == 2
+    assert sum(c.endswith('-j DROP') and ' -t raw ' in c for c in calls) == 2
 
 
 def test_remote_install_allows_ssh_source_and_server_ip_only():

@@ -221,7 +221,7 @@ def test_ops191_jvm_monitor_greys_on_output_with_no_java_version():
 # ── delivery ─────────────────────────────────────────────────────────────────
 
 def test_ops191_watch_script_rides_both_redeploy_paths():
-    deploy = APP[APP.index('def run_guarddog_deploy(alert_email):'):]
+    deploy = APP[APP.index('def run_guarddog_deploy(alert_email'):]
     assert "'tak-jvm-watch.sh'" in deploy[:deploy.index('# Optional: monitors')]
     # The startup copy takes every script in scripts/guarddog/ and rewrites any that differ.
     auto = ast.get_source_segment(APP, next(n for n in TOP

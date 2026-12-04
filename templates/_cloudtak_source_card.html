@@ -1,0 +1,64 @@
+{# ops #1273: where CloudTAK is built from. Needs cloudtak_source (resolve() dict) and cloudtak_version_info. #}
+<div class="card" id="ct-source-card" style="margin-top:16px">
+  <div class="card-title">CloudTAK source</div>
+  <p style="font-size:13px;color:var(--text-secondary);margin:0 0 10px 0">
+    By default CloudTAK is built from the newest release of the upstream project (dfpc-coe/CloudTAK).
+    To build from your own fork instead, enter its GitHub address and a branch. Deploy and Update then take the newest commit of that branch.
+  </p>
+  <div id="ct-src-now" style="font-size:12px;color:var(--text-dim);margin-bottom:10px">
+    {% if cloudtak_source.custom %}Now: your fork <code>{{ cloudtak_source.label }}</code>{% if cloudtak_version_info and cloudtak_version_info.installed_sha %} (commit {{ cloudtak_version_info.installed_sha }}){% endif %}.
+    {% else %}Now: upstream releases (the newest release tag).{% endif %}
+    {% if cloudtak_source.invalid %}<span style="color:var(--yellow)">{{ cloudtak_source.invalid }}</span>{% endif %}
+  </div>
+  <div class="grid-2">
+    <div class="form-group">
+      <label class="form-label" for="ct-src-url">Fork address</label>
+      <input id="ct-src-url" class="form-input" type="text" autocomplete="off" spellcheck="false" placeholder="https://github.com/YOU/CloudTAK" value="{% if cloudtak_source.custom %}{{ cloudtak_source.url }}{% endif %}">
+    </div>
+    <div class="form-group">
+      <label class="form-label" for="ct-src-branch">Branch</label>
+      <input id="ct-src-branch" class="form-input" type="text" autocomplete="off" spellcheck="false" placeholder="main" value="{{ cloudtak_source.branch }}">
+    </div>
+  </div>
+  <div class="controls" style="margin-top:8px">
+    <button class="btn btn-ghost" type="button" id="ct-src-save">Save fork and branch</button>
+    <button class="btn btn-ghost" type="button" id="ct-src-reset">Use upstream releases</button>
+    <span id="ct-src-msg" style="font-size:12px;color:var(--text-dim)"></span>
+  </div>
+  <div class="form-hint" style="margin-top:10px">
+    Saving changes the setting only. Press Update (or Deploy) to build from it. The repository must be public on github.com.
+    infra-TAK does not test a fork: the fork must keep CloudTAK's folder layout, or Marketplace plugins and updates can fail.
+    A box that still has the old MinIO files (<code>~/CloudTAK/.docker-store</code>) cannot switch to a fork; update it on upstream first.
+    If a build from your branch fails, the previous version is put back, as with any Update.
+  </div>
+</div>
+<script>
+(function(){
+  var save=document.getElementById('ct-src-save'), reset=document.getElementById('ct-src-reset');
+  if(!save) return;
+  var msg=document.getElementById('ct-src-msg');
+  function say(t,c){ msg.style.color=c||'var(--text-dim)'; msg.textContent=t; }
+  async function post(body){
+    var r=await fetch('/api/cloudtak/source',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    return r.json();
+  }
+  save.addEventListener('click', async function(){
+    save.disabled=true; say('Checking the branch on GitHub...');
+    try{
+      var d=await post({url:document.getElementById('ct-src-url').value, branch:document.getElementById('ct-src-branch').value});
+      if(d.success){ say(d.message,'var(--green)'); document.getElementById('ct-src-now').textContent='Now: your fork '+d.url.replace('https://github.com/','').replace(/\.git$/,'')+'@'+d.branch+' (applies at the next Update or Deploy).'; }
+      else say('Not saved: '+(d.error||'unknown error'),'var(--red)');
+    }catch(e){ say('Not saved: '+e.message,'var(--red)'); }
+    save.disabled=false;
+  });
+  reset.addEventListener('click', async function(){
+    reset.disabled=true; say('Saving...');
+    try{
+      var d=await post({reset:true});
+      if(d.success){ say(d.message,'var(--green)'); document.getElementById('ct-src-url').value=''; document.getElementById('ct-src-branch').value=''; document.getElementById('ct-src-now').textContent='Now: upstream releases (the newest release tag).'; }
+      else say('Not saved: '+(d.error||'unknown error'),'var(--red)');
+    }catch(e){ say('Not saved: '+e.message,'var(--red)'); }
+    reset.disabled=false;
+  });
+})();
+</script>

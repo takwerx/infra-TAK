@@ -47,7 +47,12 @@
   <p style="font-size:13px;color:var(--text-secondary)">
     Status: <b>{{ 'running' if meshrelay.get('running') else 'stopped' }}</b>
     &middot; Version: <span class="mono">{{ mr_version or 'unknown' }}</span>
-    {% if mr_pinned and mr_pinned != mr_version %}&middot; Update available: <span class="mono">{{ mr_pinned }}</span>{% endif %}
+    {% if mr_update_ok %}&middot; Update available: <span class="mono">{{ mr_pinned }}</span>{% endif %}
+  </p>
+  <p style="font-size:12px;color:var(--text-secondary);line-height:1.7;margin-top:8px" id="mrChannel">
+    <span style="color:var(--text-dim)">Vetted:</span> {% if mr_channel.vetted_tag %}<b class="mono" id="mrVetted">{{ mr_channel.vetted_tag }}</b> <span style="color:var(--green)">&mdash; tested by takwerx. Install and Update use this one.</span>{% else %}<span class="mono">unknown</span>{% endif %}
+    {% if mr_channel.state == 'testing' %}<br><span style="color:var(--text-dim)">Available:</span> <b class="mono" id="mrAvailable">{{ mr_channel.available_tag }}</b> <span style="color:var(--yellow)">&mdash; not tested yet. takwerx has not tested this release.</span>{% endif %}
+    {% if mr_channel.on_unvetted %}<br><span style="color:var(--yellow)">This server runs a version newer than the one takwerx tested. Update keeps it and will not move it back.</span>{% endif %}
   </p>
   {% if mr_url %}<div class="url-box" style="margin-top:14px">{{ mr_url }}/</div>{% endif %}
   <p style="font-size:12px;color:var(--text-dim);margin-top:10px">Phones connect to this server's address on UDP {{ mr_ptt_port }}.</p>
@@ -55,7 +60,8 @@
     <button class="btn btn-secondary" onclick="ctl('start')">Start</button>
     <button class="btn btn-secondary" onclick="ctl('restart')">Restart</button>
     <button class="btn btn-secondary" onclick="ctl('stop')">Stop</button>
-    <button class="btn btn-primary" onclick="act('update')" {% if not mr_pinned or mr_pinned == mr_version %}disabled{% endif %}>Update</button>
+    <button class="btn btn-primary" onclick="act('update')" {% if not mr_update_ok %}disabled{% endif %}>Update</button>
+    {% if mr_can_install_unvetted %}<button class="btn btn-secondary" id="unvettedBtn" onclick="installUnvetted()" title="Admin password needed. Installs {{ mr_channel.available_tag }} before takwerx has tested it.">Install {{ mr_channel.available_tag }} (not tested yet)</button>{% endif %}
     <button class="btn btn-secondary" onclick="act('rollback')">Roll back</button>
   </div>
 </div>
@@ -102,6 +108,20 @@ async function ctl(a){
 }
 async function act(a){
   const d = await (await fetch('/api/meshrelay/'+a, {method:'POST', headers:J, body:'{}'})).json().catch(()=>({}));
+  if(d && d.error) alert(d.error);
+  setTimeout(()=>location.reload(), 800);
+}
+const MR_AVAILABLE = {{ (mr_channel.available_tag or '')|tojson }};
+async function installUnvetted(){
+  if(!MR_AVAILABLE) return;
+  if(!confirm('Install MeshRelay ' + MR_AVAILABLE + ' before takwerx has tested it?\n\n' +
+    'takwerx has not tested or security-reviewed this release. It runs on this server and answers your phones.\n' +
+    'A newer MeshRelay can need a newer phone app. If it fails its health check, the console puts the old version back.\n' +
+    'Update will not move this server back to the tested version.')) return;
+  const pw = prompt('Confirm with your infra-TAK admin password:');
+  if(!pw) return;
+  const btn = document.getElementById('unvettedBtn'); if(btn){ btn.disabled = true; btn.textContent = 'Installing…'; }
+  const d = await (await fetch('/api/meshrelay/install-unvetted', {method:'POST', headers:J, body:JSON.stringify({tag: MR_AVAILABLE, password: pw})})).json().catch(()=>({}));
   if(d && d.error) alert(d.error);
   setTimeout(()=>location.reload(), 800);
 }

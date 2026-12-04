@@ -134,6 +134,8 @@
   <div id="control-status" style="margin-top:12px;font-size:12px;color:var(--text-dim)"></div>
 {% from '_module_result.html' import last_update_result %}{{ last_update_result('cloudtak') }}
   </div>
+  {% include '_cloudtak_source_card.html' %}
+  {% include '_hands_off_card.html' %}
 
   {% if cloudtak.running and not deploying %}
   <!-- Access (only when install/deploy is complete) -->
@@ -175,6 +177,15 @@
     </div>
     <button class="btn btn-primary" id="ct-connect-btn" onclick="ctConnectTak(this)" style="font-size:12px;display:none">Connect CloudTAK to TAK Server</button>
     <div id="ct-connect-result" style="display:none;margin-top:10px;font-size:12px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;padding:10px 14px"></div>
+  </div>
+
+  <!-- ops #1441: the CloudTAK API token TAK Portal uses to install plugins. Shown only when TAK Portal is
+       installed. The token is never shown here. -->
+  <div class="card" id="ct-tptoken-card" style="margin-bottom:20px;display:none">
+    <div class="card-title">TAK Portal plugin access</div>
+    <div id="ct-tptoken-state" style="font-size:13px;color:var(--text-secondary);margin-bottom:10px"></div>
+    <button class="btn btn-primary" id="ct-tptoken-btn" onclick="ctRemintTpToken(this)" style="font-size:12px">Make a new TAK Portal token</button>
+    <div id="ct-tptoken-result" style="display:none;margin-top:10px;font-size:12px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;padding:10px 14px"></div>
   </div>
 
   <!-- Manual connection (bootstrap) guide: the by-hand fallback for the button above, for a first
@@ -243,7 +254,9 @@
   <div class="card">
     <div class="card-title ct-collapse-head" data-collapse="ct-logs" data-default="closed">Container Logs <span id="log-filter-label" style="font-size:11px;color:var(--cyan);margin-left:8px"></span><span class="ct-collapse-icon">&#9662;</span></div>
     <div id="ct-logs-body">
-    <div class="log-box" id="container-logs">Loading...</div>
+    <div id="cloudtak-status-row"></div>
+    <div id="container-logs-meta" style="font-size:11px;color:var(--text-dim);margin:0 0 4px 2px"></div>
+<div class="log-box" id="container-logs">Loading...</div>
     </div>
   </div>
   {% endif %}
@@ -253,6 +266,7 @@
   <div class="card" style="background:rgba(59,130,246,.04);border-color:rgba(59,130,246,.2)">
     <div class="card-title">Plugins</div>
     <p style="font-size:13px;color:var(--text-dim)">Plugin management is not available for remote CloudTAK installations. Manage plugins directly on the remote host via SSH using the <a href="https://github.com/dfpc-coe/CloudTAK/tree/main/api/web/plugins" target="_blank" rel="noopener" style="color:var(--cyan)">upstream plugin docs</a>.</p>
+    <p id="ct-remote-marketplace-note" style="font-size:13px;color:var(--text-dim);margin-top:8px">The <strong style="color:var(--text-secondary)">TAK Portal Marketplace needs extra setup with a remote CloudTAK</strong>. By default its install job looks for CloudTAK on this server, finds none and stops with <code>no CloudTAK checkout</code>. It changes nothing on the remote host. To point it at the remote host, open TAK Portal, go to Settings, CloudTAK Plugin Marketplace, and press <em>Save SSH, generate key, and test</em>. TAK Portal 2.0.x does not install its Marketplace helper on that host, so installs then stop with <code>marketplace helper missing</code>. takwerx does not support Marketplace installs on a remote CloudTAK yet.</p>
   </div>
   {% elif cloudtak_plugins is defined %}
   <div class="card" id="ct-plugins-section">
@@ -602,6 +616,7 @@
     </div>
   </div>
   </div>
+  {% include '_cloudtak_source_card.html' %}
   <!-- Deploy form -->
   <div class="card">
     <div class="card-title">Deploy CloudTAK</div>

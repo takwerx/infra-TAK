@@ -58,8 +58,23 @@ WANT = {'_IMAGE_EXACT_TAG_RE', '_image_ref_parts', '_image_exact_version', '_ima
         '_webodm_wait_upgraded', '_webodm_restore_95', '_run_webodm_update',
         '_FREE_SPACE_BACKUPS_HINT',
         # ops #1328: the shared routine and the host adapters it runs through
-        '_WebodmResult', '_webodm_remote', '_webodm_run', '_webodm_put_file', '_webodm_db_data_probe',
+        '_WebodmResult', '_webodm_remote', '_webodm_run', '_webodm_put_file', '_remote_private_file_cmd', '_webodm_db_data_probe',
         '_webodm_move_to_new_images', 'WEBODM_PENDING_COMPOSE', '_webodm_prepare_db_upgrade'}
+
+
+def _fake_open_secret_w(box):
+    """ops #1530: the WebODM compose file is written through _open_secret_w (0600 from the
+    first byte). Here it lands in the same fake box the broker write does."""
+    import contextlib
+    import io
+
+    @contextlib.contextmanager
+    def _w(path):
+        buf = io.StringIO()
+        yield buf
+        box.write(path, buf.getvalue())
+    return _w
+
 
 
 class Box:
@@ -166,6 +181,7 @@ def _run(box):
         '_webodm_dir': lambda: '/home/takwerx/webodm',
         '_read_priv': lambda p: box.compose,
         '_write_priv': box.write,
+        '_open_secret_w': _fake_open_secret_w(box),
         '_webodm_compose': box.compose_cmd,
         '_sudo_wrap': lambda a: a,
         'subprocess': types.SimpleNamespace(run=box.run),
@@ -181,8 +197,8 @@ def _images(compose):
 def test_pins_move_to_webodm_4_and_postgres_18_by_digest():
     _, ns = _run(Box(pg='18'))
     imgs = ns['WEBODM_IMAGES']
-    assert ns['WEBODM_VERSION'] == '4.1.0'
-    assert imgs['wo_webapp'] == imgs['wo_worker'] == 'webodm/webodm_webapp:4.1.0'
+    assert ns['WEBODM_VERSION'] == '4.1.1'
+    assert imgs['wo_webapp'] == imgs['wo_worker'] == 'webodm/webodm_webapp:4.1.1'
     assert re.fullmatch(r'webodm/webodm_db:18@sha256:[0-9a-f]{64}', imgs['wo_db'])
 
 

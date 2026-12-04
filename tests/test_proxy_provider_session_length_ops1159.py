@@ -186,5 +186,5 @@ def test_a_write_that_already_happens_keeps_the_operators_length(monkeypatch):
 
 
 def test_the_repair_runs_at_console_start_and_after_an_update():
-    assert "Startup migration: {m}\", flush=True))" in APP.split('ops #1159: the sign-in length')[1][:300]
+    assert "Startup migration: {m}\", flush=True))" in APP.split('ops #1159: the sign-in length')[1][:600]   # ops #1273: a hands-off line sits in between
     assert APP.count('_ensure_authentik_proxy_session_length(') >= 3   # def + start + post-update
