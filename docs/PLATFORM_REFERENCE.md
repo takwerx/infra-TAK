@@ -87,6 +87,14 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-01 on both: iptables rules are gone after a reboot, and Docker has published its ports before a unit ordered `After=docker.service` runs. The port guard unit ran 3 to 4 s after Docker became active.
 - ✅ verified 2026-12-01 on the Ubuntu 22.04 host: Docker published the Authentik LDAP ports 389 and 636 on IPv4 and on `[::]`, and 9090, 1880 and 8765 on IPv4 only.
 
+## Docker: `log-opts` in daemon.json reach only containers made after the change (ops #1747)
+
+**Source (official):** https://docs.docker.com/engine/logging/configure/ ("the default logging driver for all containers" and its options are set in `daemon.json`; "restart Docker for the changes to take effect for newly created containers. Existing containers don't use the new logging configuration"), https://docs.docker.com/engine/daemon/live-restore/.
+
+- infra-TAK sets `log-opts` 50m x 3 in `/etc/docker/daemon.json` (`_ensure_docker_log_limits`, and on a remote module host `_ensure_docker_log_limits_remote`). A Docker restart is needed for the file to count, and it stops every container on that host (live-restore is off by default and a remote host does not turn it on); containers with restart policy `unless-stopped` or `always` come back, one with `no` stays down.
+- ✅ verified 2026-12-03 on a Rocky 9.9 and an Ubuntu 22.04 remote host, Docker 29.10.1: after the file was written and Docker restarted, a container made afterwards shows `LogConfig` `json-file` with `max-file:3 max-size:50m`, and the Node-RED container that was running before shows an empty `Config` (`map[]`): it keeps unlimited logs. Only a new container made from the same module (Update with a new image, Deploy) gets the cap.
+- Since ops #1747 the console start sets the file on a remote module host that lacks it (`_startup_remote_docker_log_limits`). It does not recreate containers; it logs the names of the ones still without a cap.
+
 ## ufw: rules that go by interface, and Docker with its `iptables` setting off (ops #1638)
 
 **Source (official):** https://manpages.ubuntu.com/manpages/jammy/en/man8/ufw.8.html (rule syntax, `ufw show`, `ufw delete`), https://docs.docker.com/engine/network/packet-filtering-firewalls/ (what Docker does to iptables, and what changes with `"iptables": false`).
