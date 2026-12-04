@@ -32928,6 +32928,58 @@ def _gd_is_switched_off(settings=None):
         return True
 
 
+def _gd_switched_off_for_sure(settings=None, in_deploy=False):
+    """True only when Guard Dog was deployed here AND the core timer (tak8089guard) reports exactly
+    `disabled` (the Disable button, ops #1770). Stricter than _gd_is_switched_off on purpose: that one
+    answers "off" when the state cannot be read, which is the safe answer for "do not turn timers on".
+    Stopping timers is the other direction: a wrong "off" would switch real monitors off. So a timeout,
+    a missing unit, a masked unit or a deploy in progress all answer False here (`in_deploy`: the caller IS
+    the keep_off deploy, so its own running flag does not count). Never raises."""
+    try:
+        if guarddog_deploy_status.get('running') and not in_deploy:
+            return False
+        if not os.path.exists('/opt/tak-guarddog'):
+            return False
+        if not ((settings if settings is not None else load_settings()).get('guarddog_deployed_version') or '').strip():
+            return False
+        r = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', 'tak8089guard.timer']),
+                           capture_output=True, text=True, timeout=5)
+        return (r.stdout or '').strip() == 'disabled'
+    except Exception:
+        return False
+
+
+def _gd_stop_stray_timers(settings=None, log=None, in_deploy=False):
+    """Stop every Guard Dog timer that is still on while Guard Dog is switched off (ops #1770).
+
+    Disable on 10.4.12 and older left takautovacuum, takbuildcachereclaim, takjvmguard, taksessionguard
+    and takswapreclaim running (and enabled: they come back at boot), because the Disable button did not
+    know them. Update Now keeps the box "switched off" (ops #1665) but never turned those off, so the
+    operator believes Guard Dog is off while five timers still act on the box. Runs on every console
+    start and in the post-update re-deploy of a switched-off box. Skips the 8089 gate release
+    (GUARDDOG_ALWAYS_ON_TIMERS). Touches nothing when Guard Dog is on or the state is not certain.
+    Returns the list of units it stopped. Never raises."""
+    stopped = []
+    try:
+        if not _gd_switched_off_for_sure(settings, in_deploy=in_deploy):
+            return stopped
+        say = log or (lambda m: print(m, flush=True))
+        for unit in _guarddog_timer_list():
+            if unit in GUARDDOG_ALWAYS_ON_TIMERS or unit in stopped:
+                continue
+            en = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', unit]), capture_output=True, text=True, timeout=5)
+            ac = subprocess.run(_sudo_wrap(['systemctl', 'is-active', unit]), capture_output=True, text=True, timeout=5)
+            if (en.stdout or '').strip() not in ('enabled', 'enabled-runtime') and (ac.stdout or '').strip() != 'active':
+                continue
+            subprocess.run(_sudo_wrap(['systemctl', 'stop', unit]), capture_output=True, timeout=10)
+            subprocess.run(_sudo_wrap(['systemctl', 'disable', unit]), capture_output=True, timeout=10)
+            stopped.append(unit)
+            say(f"Guard Dog: startup: {unit} stopped (Guard Dog is switched off)")
+    except Exception as e:
+        print(f"Guard Dog: stray-timer sweep skipped: {e}", flush=True)
+    return stopped
+
+
 def _gd_startup_log(unit, result, changed=False):
     """One line in the console log for a start-up timer step (ops #1665). Quiet when nothing
     happened: a timer that is already on, and a skip on a start that wrote nothing."""
@@ -37289,6 +37341,8 @@ def run_guarddog_deploy(alert_email, keep_off=False):
             # ops #1665: Disable must hold across an update. Only the gate release is turned on.
             timers = [t for t in timers if t in _GD_STARTUP_ALWAYS_ON_TIMERS]
             plog("Guard Dog is switched off: monitor timers left off (Enable on the Guard Dog page turns them on)")
+            # ops #1770: "left off" is not enough for a box disabled on 10.4.12 or older: its stray timers run.
+            _gd_stop_stray_timers(settings, log=plog, in_deploy=True)
         for t in timers:
             re = subprocess.run(_sudo_wrap(['systemctl', 'enable', t]), capture_output=True, text=True, timeout=5)
             if re.returncode != 0:
@@ -128774,6 +128828,9 @@ def _auto_update_guarddog():
         _write_priv('/opt/tak-guarddog/server_identifier', ident)
         _guarddog_apply_diskio_timer(settings)
         _guarddog_sync_diskio_email_off_file(settings)
+        # ops #1770: Disable on 10.4.12 or older left five timers running; a switched-off Guard Dog
+        # must mean every timer is off, so stop the ones this start finds still on.
+        _gd_stop_stray_timers(settings)
     except Exception as e:
         print(f"Guard Dog auto-update skipped: {e}")
 

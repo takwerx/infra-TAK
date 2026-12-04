@@ -201,6 +201,7 @@ def _run_startup(box, monkeypatch, capsys, scripts_updated=False, two_server=Fal
         '_safe_alert_email_list': lambda e: e or '',
         '_get_tak_cert_password': lambda s: 'atakatak',
         '_broker_should_route': lambda: False,
+        '_gd_stop_stray_timers': lambda *a, **k: [],   # ops #1770: its own file (test_guarddog_stray_timers_ops1770.py)
     }
     for const in ('_GD_OPTIONAL_SCRIPTS', '_GD_HEALTH_SCRIPT', '_TAK_JVM_GUARD_UNITS', '_CLIENT_GATE_UNITS'):
         exec(_top_assign(const), ns)
@@ -340,6 +341,7 @@ def _run_deploy(tmp_path, monkeypatch, keep_off=None):
         '_guarddog_apply_diskio_timer': lambda s=None: None, '_guarddog_sync_diskio_email_off_file': lambda s=None: None,
         '_auto_harden_guarddog_8080': lambda s=None, plog=None: None, '_gd_restart_health_endpoint': lambda: None,
         '_guarddog_is_enabled': lambda: True,      # the real check reads systemd; not under test in this harness
+        '_gd_stop_stray_timers': lambda *a, **k: [],   # ops #1770: its own file (test_guarddog_stray_timers_ops1770.py)
     }
     for const in ('_GD_OPTIONAL_SCRIPTS', '_GD_HEALTH_SCRIPT', '_METRICS_COLLECTOR_UNIT', '_CLIENT_GATE_UNITS',
                   '_TAK_JVM_GUARD_UNITS', '_GD_STARTUP_ALWAYS_ON_TIMERS'):
