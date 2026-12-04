@@ -71,14 +71,25 @@ def test_apt_install_of_an_older_deb_passes_allow_downgrades():
                                                       TimeoutExpired=Exception),
         'shlex': __import__('shlex'), 'threading': __import__('threading'),
         '_pgdg_gis_pin_ensure': lambda log_fn=None: True,
+        # GH #880: the hold check runs first; this box has no hold.
+        '_tak_deb_package_name': lambda f: 'takserver',
+        '_dpkg_pkg_is_held': lambda p: False,
     }
     exec(compile(_cut('_tak_upgrade_apt_install'), 'app.py:apt', 'exec'), n)
     assert n['_tak_upgrade_apt_install']('/tmp', 'takserver_5.8-RELEASE104_all.deb', []) == 0
-    assert 'apt-get install -y --allow-downgrades ./takserver_5.8-RELEASE104_all.deb' in seen['cmd']
+    words = seen['cmd'].split()
+    assert words[words.index('apt-get'):words.index('apt-get') + 3] == ['apt-get', 'install', '-y']
+    assert '--allow-downgrades' in words
+    assert './takserver_5.8-RELEASE104_all.deb' in words
 
 
 def test_two_server_database_install_also_allows_downgrades():
-    assert re.search(r'apt-get install -y --allow-downgrades \./\{db_name\}', APP)
+    # GH #1639: the Server One command lives in one helper (it also passes the apt hold); both the
+    # two-server update and the 5.8 two-server migration send it.
+    helper = _cut('_s1_db_apt_install_cmd')
+    assert helper and 'apt-get install -y --allow-downgrades ' in helper
+    assert '_s1_db_apt_install_cmd(db_name)' in _cut('run_takserver_upgrade_two_server')
+    assert '_s1_db_apt_install_cmd(db_name)' in _cut('run_takserver_58_two_server_migration')
 
 
 def test_older_release_in_same_minor_is_a_warned_downgrade_not_a_refusal():

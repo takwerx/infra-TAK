@@ -278,9 +278,94 @@ def test_a_client_the_messaging_restart_did_not_fix_never_restarts_messaging_aga
     for _ in range(10):
         tick()
     assert len(box.messaging_restarts()) == 1
-    box.t += _const('_TAK_GROUPLESS_FUTILE_S')                  # six hours later it may try once more
-    box.subs = [x for x in box.subs if x['_cn'] != 'takdev-emu'] + [sess(70, 'takdev-emu', ('__ANON__',))]
+
+
+# ── ops #1571 (infra-TAK #861): a Node-RED feed stayed groupless and messaging was restarted every 6 hours ──
+
+def test_a_client_that_came_back_groupless_is_never_restarted_for_again_not_even_after_six_hours():
+    """infra-TAK #861: restart, 8089 back in ~35 s, the feed is back with no groups, again 6 h later, for ever.
+    The restart has shown it does not fix that client: no second one, whatever the time."""
+    box = stuck_named_box(messaging_restart='no_fix')
+    tick = checker(box)
+    assert 'restart' in run_until(tick, 'restart')
+    assert [k for k, _d, _a in box.msg_alerts] == ['still']
+    assert 'will not restart' in box.msg_alerts[0][1] and 'takdev-emu' in box.msg_alerts[0][1]
+    assert any('restarting messaging does not fix it' in l for l in box.log)
+    for day in range(1, 8):                                      # a week of one-minute checks, sampled every few hours
+        box.t += _const('_TAK_GROUPLESS_FUTILE_S')
+        box.subs = [x for x in box.subs if x['_cn'] != 'takdev-emu'] + [sess(70 + day, 'takdev-emu', ('__ANON__',))]
+        for _ in range(8):
+            assert tick() is None
+    assert len(box.messaging_restarts()) == 1 and box.restarts() == []
+    assert [k for k, _d, _a in box.msg_alerts] == ['still']      # and one mail, not one per six hours
+
+
+def test_the_give_up_survives_a_console_restart_or_update():
+    """infra-TAK #861: every console update lost the in-memory record and added a try 30 min later."""
+    box = stuck_named_box(messaging_restart='no_fix')
+    tick = checker(box)
+    assert 'restart' in run_until(tick, 'restart')
+    assert box.settings['tak_messaging_heal']['futile']['takdev-emu']['back'] is True
+    box.t += _const('_TAK_MESSAGING_RESTART_GAP_S') + 600
+    box.subs = [x for x in box.subs if x['_cn'] != 'takdev-emu'] + [sess(71, 'takdev-emu', ('__ANON__',))]
+    tick = checker(box)                                          # a new console process: nothing in memory
+    for _ in range(10):
+        assert tick() in (None,)
+    assert len(box.messaging_restarts()) == 1 and box.drops() == ['tls:16']
+
+
+def test_a_client_that_gets_its_groups_is_judged_from_scratch_next_time():
+    box = stuck_named_box(messaging_restart='no_fix')
+    tick = checker(box)
+    assert 'restart' in run_until(tick, 'restart')
+    box.subs = [x for x in box.subs if x['_cn'] != 'takdev-emu'] + [sess(72, 'takdev-emu', ('OPS',))]
+    assert tick() is None
+    assert 'futile' not in box.settings['tak_messaging_heal']    # it has its groups: the record is gone
+    box.t += _const('_TAK_MESSAGING_RESTART_GAP_S') + 600        # later it is stuck again, by a new cause
+    box.subs = [x for x in box.subs if x['_cn'] != 'takdev-emu'] + [sess(73, 'takdev-emu', ('__ANON__',))]
+    box.messaging_restart = 'fixes'
     assert 'restart' in run_until(tick, 'restart', most=14) and len(box.messaging_restarts()) == 2
+    [now] = box.live('takdev-emu')
+    assert [g for g in now['groups'] if g['name'] != '__ANON__']
+
+
+def test_a_new_tak_server_start_is_new_evidence_one_more_try():
+    box = stuck_named_box(messaging_restart='no_fix')
+    tick = checker(box)
+    assert 'restart' in run_until(tick, 'restart')
+    box.t += _const('_TAK_MESSAGING_RESTART_GAP_S') + 600
+    box.tak_start = box.t - 2 * HOUR                             # TAK Server itself was restarted since
+    box.subs = [x for x in box.subs if x['_cn'] != 'takdev-emu'] + [sess(74, 'takdev-emu', ('__ANON__',))]
+    assert 'restart' in run_until(tick, 'restart', most=16) and len(box.messaging_restarts()) == 2
+
+
+def test_a_client_that_was_offline_after_the_restart_may_be_tried_again_after_six_hours():
+    """No proof the restart failed for it (it had not reconnected): the old wait stays."""
+    box = stuck_named_box(messaging_restart='offline')
+    tick = checker(box)
+    assert 'restart' in run_until(tick, 'restart')
+    assert box.settings['tak_messaging_heal']['futile']['takdev-emu']['back'] is False
+    assert [k for k, _d, _a in box.msg_alerts] == ['still']
+    box.t += _const('_TAK_MESSAGING_RESTART_GAP_S') + 600
+    box.subs = [sess(75, 'takdev-emu', ('__ANON__',))]           # it is back, groupless: inside the six hours
+    for _ in range(10):
+        assert tick() is None
+    assert len(box.messaging_restarts()) == 1
+    box.t += _const('_TAK_GROUPLESS_FUTILE_S')
+    box.subs = [x for x in box.subs if x['_cn'] != 'takdev-emu'] + [sess(76, 'takdev-emu', ('__ANON__',))]
+    assert 'restart' in run_until(tick, 'restart', most=14) and len(box.messaging_restarts()) == 2
+
+
+def test_the_futile_record_helpers_survive_a_damaged_settings_value():
+    box = stuck_named_box(settings={'tak_messaging_heal': {'futile': 'garbage'}})
+    ns = box.ns()
+    assert ns['_tak_futile_get']() == {}
+    ns['_tak_futile_update'](add={'x': {'t': 1, 'back': True, 'tak_start': 5}})
+    assert box.settings['tak_messaging_heal']['futile'] == {'x': {'t': 1, 'back': True, 'tak_start': 5}}
+    assert ns['_tak_futile_skip']({'t': 1, 'back': True, 'tak_start': 5}, 10 ** 9, 5) is True
+    assert ns['_tak_futile_skip']({'t': 1, 'back': True, 'tak_start': 5}, 10 ** 9, 500) is False
+    assert ns['_tak_futile_skip']({'back': 'x', 'tak_start': 'bad'}, 10 ** 9, 5) is False
+    assert ns['_tak_futile_skip'](None, 10 ** 9, 5) is False
 
 
 def test_a_client_name_with_control_characters_cannot_forge_a_log_line():

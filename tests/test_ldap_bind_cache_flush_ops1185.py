@@ -185,10 +185,25 @@ def test_disabled_then_enabled_user_signs_in_with_the_right_password():
     assert o.bind('alice', 'right-one') == 49      # the phone tries while the account is off
     enable(o, 'alice')
     assert o.bind('alice', 'right-one') == 49      # stuck: the outpost remembers the refusal
-    did = tick()
+    did = tick(70)                                 # (the switch-off flushed once already, ops #1640)
     assert did is True and o.saves[-2][1] == 'direct' and o.saves[-1][1] == 'cached'
     assert o.bind('alice', 'right-one') == 0       # works again
     assert any('LDAP sign-in cache flushed' in l and 'alice' in l for l in o.log)
+
+
+def test_a_switched_off_user_is_refused_at_once_after_the_flush():
+    """Proof test for ops #1640 (offboarding a deputy). Without the switch-off flush the outpost
+    keeps the GOOD bind it cached (test6, Authentik 2026.8.7: HTTP 200 for 120 s after the
+    switch-off, and for as long as the cached entry lives)."""
+    o, tick, _ = world({'dep': (True, 'right-one')})
+    tick(0)
+    assert o.bind('dep', 'right-one') == 0         # a good sign-in; the outpost keeps it
+    disable(o, 'dep')
+    assert o.bind('dep', 'right-one') == 0         # control: still accepted after the switch-off
+    assert tick() is True                          # the watch sees the switch-off and flushes
+    assert o.saves[-2][1] == 'direct' and o.saves[-1][1] == 'cached'
+    assert o.bind('dep', 'right-one') == 49        # refused now
+    assert any('switched off' in l and 'dep' in l for l in o.log)
 
 
 def test_password_set_to_a_value_tried_before_works_after_the_flush():
@@ -245,23 +260,29 @@ def test_new_users_and_removed_users_are_not_a_reason():
     assert o.saves == []
 
 
-def test_a_disabled_user_and_a_password_set_while_disabled_wait_for_the_enable():
+def test_a_switched_off_user_is_flushed_and_a_password_set_while_disabled_waits_for_the_enable():
+    # ops #1640: the switch-off itself now flushes (the outpost keeps a GOOD bind for a user it
+    # saw, so a switched-off deputy kept signing in). A password set while the user is off is still
+    # no reason: nobody can use it until the account is on again.
     o, tick, _ = world({'h': (True, 'p')})
     tick(0)
     disable(o, 'h')
-    assert tick() is False
-    set_password(o, 'h', 'brand-new')
-    assert tick() is False
-    assert o.saves == []
-    enable(o, 'h')
     assert tick() is True
+    saves = len(o.saves)
+    set_password(o, 'h', 'brand-new')
+    assert tick(70) is False
+    assert len(o.saves) == saves
+    enable(o, 'h')
+    assert tick(70) is True
 
 
 def test_nothing_runs_during_a_console_update_or_an_authentik_update():
     o, tick, _ = world({'i': (True, 'p')})
     tick(0)
     disable(o, 'i')
+    o.busy = 'held'                  # the switch-off is seen while Authentik is busy: nothing runs yet
     tick()
+    o.busy = ''
     enable(o, 'i')
     o.update = True
     assert tick() is False and o.saves == []
@@ -309,7 +330,9 @@ def test_authentik_api_down_changes_nothing():
     o, tick, _ = world({'k': (True, 'p')})
     tick(0)
     disable(o, 'k')
+    o.busy = 'held'
     tick()
+    o.busy = ''
     enable(o, 'k')
     o.api_down = True
     assert tick() is False and o.saves == [] and o.db_mode == 'cached'

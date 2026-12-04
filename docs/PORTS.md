@@ -21,7 +21,7 @@ Back to the [README](../README.md).
 | CloudTAK Media | 18554 | RTSP | CloudTAK video tab — RTSP clients |
 | CloudTAK Media | 11935 | RTMP | CloudTAK video tab — RTMP publishers |
 | CloudTAK Media | 18890 | SRT | CloudTAK video tab — SRT clients |
-| CloudTAK Media | 9997 | HTTPS | Video control — CloudTAK puts this port on every media URL; Caddy answers it (TLS, auth-gated). Blocked, videos opened from a map marker fail with "Failed to generate proxy stream" |
+| CloudTAK Media | 9997 | HTTPS | Video control — CloudTAK puts this port on every media URL; Caddy terminates TLS and forwards it to CloudTAK's media service with no login of its own. The media service checks the auth: control calls need a token signed with CloudTAK's SigningSecret, and stream URLs use a random ID per video lease. Blocked, videos opened from a map marker fail with "Failed to generate proxy stream" |
 | TAK Video Restreamer *(when deployed)* | 8555 | RTSPS | TLS-wrapped RTSP (its RTSP and SRT use MediaMTX's 8554 and 8890) |
 | TAK Video Restreamer *(when deployed)* | 1935 | RTMP | RTMP publishers |
 | MeshRelay *(when deployed)* | 5000 | UDP | Push-to-talk phones (the dashboard is Caddy-only, behind Authentik; its own web port 8187 listens on 127.0.0.1 only and stays closed in the firewall) |
@@ -65,5 +65,6 @@ Reached only through Caddy on 443 via the public FQDN. Raw ports are NOT reachab
 |---------|------|--------|-------------|
 | Server One PostgreSQL | 5432 (default) | Server Two IP | Two-server TAK Server DB (was unconditional `allow 5432/tcp` pre-v0.9.12) |
 | Guard Dog health agent | 8080 | Console IP (`settings.server_ip`) | Two-server DB health endpoint on Server One |
-| LDAP Outpost | 389/636 | Console IP | Reachable only when Authentik is deployed remotely; consumed by TAK Server's LDAP auth block |
+| LDAP Outpost | 389/636 | Console IP | Reachable only when Authentik is deployed remotely; consumed by TAK Server's LDAP auth block. Plain LDAP on 389: not encrypted, use a private network between the two servers |
+| Authentik (remote host) | 9090 | Console IP | Caddy's upstream and the console's API calls when Authentik is deployed remotely. Plain HTTP: not encrypted, use a private network between the two servers |
 | Email Relay | 25 | localhost | Local Postfix relay (apps send here) |

@@ -65,6 +65,7 @@ def _run_startup(tmp_path, monkeypatch, capsys, settings, on_box):
     ns = {
         'os': os, 're': re, 'datetime': datetime, 'BASE_DIR': str(REPO), 'VERSION': '10.2.11-alpha',
         'AUTHENTIK_VETTED_RELEASE': '2025.10', '_pin_takserver_jvm': lambda *a, **k: None,
+        '_gd_startup_may_enable': lambda unit: True,   # ops #1665: the Guard Dog check is not under test here
         '_gd_baked_remote_values': lambda p: None, '_gd_stamp_console_version': lambda: None,
         '_guarddog_server_identifier': lambda s: (_ for _ in ()).throw(_Stop()),   # first use after the SMS refresh
         'subprocess': _Proc, '_sudo_wrap': lambda a: a, '_makedirs_priv': lambda d: None,
@@ -78,6 +79,8 @@ def _run_startup(tmp_path, monkeypatch, capsys, settings, on_box):
         '_safe_alert_email_list': lambda e: e or '',
         '_get_tak_cert_password': lambda s: 'atakatak',
         '_broker_should_route': lambda: False,
+        '_gd_arm_remotedb_auth_timer': lambda *a: 'skipped: not under test here',   # ops #1659: runs before the identifier step
+        '_GD_REMOTEDB_AUTH_TIMER': 'takremotedbauthguard.timer',
     }
     monkeypatch.undo()    # STARTUP_SRC ends with a call of its own: run it on the real filesystem
     exec(GD_HELPER_SRC, ns)

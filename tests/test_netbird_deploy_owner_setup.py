@@ -104,6 +104,7 @@ def _load(nb, settings, tmp_path, monkeypatch):
         '_netbird_read_auth_secret': lambda d: 'secret',
         '_netbird_recreate_containers': lambda d, plog: None,
         '_netbird_finalize_account_store': lambda plog=None: True,
+        '_heal_netbird_account_domain': lambda plog=None: False,  # ops #1534
         '_netbird_store_key_needed': lambda img: True,
         '_ensure_netbird_store_key_setting': lambda s: 'key',
         '_get_netbird_target_images': lambda settings=None: ('netbirdio/netbird-server:0.74.4', 'netbirdio/dashboard:v2.90.4'),

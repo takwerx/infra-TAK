@@ -56,9 +56,9 @@ AUTH_SSH = r'''#!/bin/bash
 CFG='<connection url="jdbc:postgresql://db1:5432/cot" username="martiuser" password="%s"/>'
 case "$*" in
   *__mgmt_ok__*) echo __mgmt_ok__ ;;
-  *PGPASSWORD=*)
+  *PGPASSWORD*)
     [ "$(cat "@DIR@/psql_mode")" = ssh_drop ] && exit 255
-    pw=$(printf '%s' "$*" | sed -n "s/.*PGPASSWORD='\([^']*\)'.*/\1/p")
+    IFS= read -r pw     # ops #1530: the password comes on stdin, never in the command text
     [ "$pw" = "$(cat "@DIR@/db_accepts")" ] && echo 1 ;;
   *"sudo cat"*) printf "$CFG\n" "$(cat "@DIR@/server_one_pw")" ;;
 esac

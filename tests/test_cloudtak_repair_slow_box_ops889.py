@@ -139,6 +139,6 @@ def test_the_console_start_path_keeps_the_old_timeout_behaviour(slow):
 
 def test_the_repair_passes_the_wait_and_the_startup_path_does_not():
     app = (pathlib.Path(__file__).resolve().parent.parent / 'app.py').read_text(encoding='utf-8')
-    assert 'pull=True, wait_s=CLOUDTAK_AUTOREPAIR_COMPOSE_WAIT_S)' in app
+    assert 'pull=True, wait_s=CLOUDTAK_AUTOREPAIR_COMPOSE_WAIT_S' in app
     assert ('_ct_dir, lambda m: print(f"Startup migration: {m}", flush=True),\n'
             '                pull=_override_changed or _pending is not None or bool(_no_override))') in app

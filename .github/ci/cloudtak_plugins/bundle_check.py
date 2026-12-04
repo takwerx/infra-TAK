@@ -45,6 +45,8 @@ MANIFEST = HERE / 'manifest.json'
 
 SRC_SUFFIXES = ('.ts', '.js', '.mjs', '.vue')
 SKIP_DIRS = {'node_modules', 'dist', '.git', 'test', 'tests', '__tests__'}
+# A test file beside the source (lib/wisar.test.ts, ops #1543). It is never in the built app, so its strings are not calls.
+TEST_FILE_RE = re.compile(r'\.(?:test|spec)\.[^.]+$')
 # Properties of menu.add({...}) that show up as plain string literals in the built app.
 MENU_PROPS = ('key', 'label', 'tooltip', 'description', 'route')
 
@@ -346,12 +348,13 @@ def derive_calls(plugin_dir):
     and ':p' where the plugin puts a value. prefix=True: only the start of the path can be read (a
     constant such as BASE, a path that ends in '/', or a tail added at run time), so the check is
     that CloudTAK has routes under it. The second list is calls to std()/server.* whose first
-    argument is not a literal: they are reported, never silently skipped."""
+    argument is not a literal: they are reported, never silently skipped. Files named *.test.* and
+    *.spec.* are not read (they are not in the built app); a folder named test, tests or __tests__ is not either."""
     calls, unread = [], []
     for root, dirs, files in os.walk(plugin_dir):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         for n in sorted(files):
-            if not n.endswith(SRC_SUFFIXES) or n.endswith('.d.ts'):
+            if not n.endswith(SRC_SUFFIXES) or n.endswith('.d.ts') or TEST_FILE_RE.search(n):
                 continue
             rel = os.path.relpath(Path(root, n), plugin_dir).replace(os.sep, '/')
             try:
@@ -435,10 +438,22 @@ def _says(c):
     return f"{c['method'].upper() if c['method'] != '*' else 'any method'} {c['path']}{'/...' if c.get('prefix') else ''}"
 
 
+def _other_host_why(entries, c):
+    """The reason text when call c is listed under `other_host` (same file, path equal to or under the listed path)."""
+    for o in entries:
+        base = o['path'].rstrip('/')
+        if o['file'] == c['file'] and (c['path'] == base or c['path'].startswith(base + '/')):
+            return o['why']
+    return None
+
+
 def verify_routes(expect, routes):
     """(report lines, number of problems). One line per plugin, then one per call that has no route.
     A plugin may list `allow_missing` calls it copes with (each needs a `why`): they are shown as
-    `known`, not counted, so a NEW missing route is still red."""
+    `known`, not counted, so a NEW missing route is still red. It may also list `other_host` entries
+    ({file, path, why}, ops #1543) for calls in one source file that go to another service, not to CloudTAK
+    (Search Containment's WiSAR client): such a call is shown as `other` and not compared. It only
+    applies to a call that CloudTAK has no route for, in that file, under that path; any other call stays red."""
     lines, problems = [], 0
     if not routes:
         return ['FAIL  no routes found in this CloudTAK checkout: the route scan cannot read it'], 1
@@ -455,9 +470,13 @@ def verify_routes(expect, routes):
                 lines.append(f"ok    {label}: the plugin makes no CloudTAK API call of its own, nothing to compare")
             continue
         allowed = {(a['method'].lower(), a['path']): a['why'] for a in p.get('allow_missing', [])}
-        missing, known = [], []
+        missing, known, elsewhere = [], [], []
         for c in calls:
             if route_exists(routes, c['method'], c['path'], c.get('prefix', False)):
+                continue
+            why = _other_host_why(p.get('other_host', []), c)
+            if why:
+                elsewhere.append((c, why))
                 continue
             (known if (c['method'], c['path']) in allowed else missing).append(c)
         for c in missing:
@@ -468,8 +487,10 @@ def verify_routes(expect, routes):
             problems += 1
         for c in known:
             lines.append(f"known {label}: {_says(c)} ({c['file']}:{c['line']}) is not in this CloudTAK; tolerated: {allowed[(c['method'], c['path'])]}")
+        for c, why in elsewhere:
+            lines.append(f"other {label}: {_says(c)} ({c['file']}:{c['line']}) goes to another service, not CloudTAK; not checked: {why}")
         if not missing:
-            lines.append(f"ok    {label}: all {len(calls) - len(known)} CloudTAK API calls have a route")
+            lines.append(f"ok    {label}: all {len(calls) - len(known) - len(elsewhere)} CloudTAK API calls have a route")
         if p.get('unread'):
             lines.append(f"note  {label}: {len(p['unread'])} call(s) pass a variable, not a literal, so they were not checked "
                          f"({', '.join(sorted({u['file'] for u in p['unread']}))})")
@@ -513,6 +534,8 @@ def plugin_expectation(p, web_src, sha=None):
            'menu': entries, 'calls': calls, 'unread': unread}
     if p.get('allow_missing'):
         out['allow_missing'] = p['allow_missing']
+    if p.get('other_host'):
+        out['other_host'] = p['other_host']
     if not entries:
         out['error'] = (f'could not read a menu.add({{key, label}}) call in the plugin source ({web_src.name}/); '
                         'either the plugin no longer registers a menu entry or it does it in a way this check cannot read')

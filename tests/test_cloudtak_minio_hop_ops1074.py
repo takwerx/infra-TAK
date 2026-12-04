@@ -50,6 +50,7 @@ def _ns(cap=14):
     assert '_cloudtak_tag_for_minio_store' in {n.name for n in body}, 'the hop helper is missing from app.py'
     ns = {'re': re, 'subprocess': subprocess, 'json': json, 'os': os,
           'CLOUDTAK_MAX_MAJOR': cap, 'CLOUDTAK_MINIO_HOP_MAJOR': 13,
+          'CLOUDTAK_MAX_VERSION': '99.0.0',  # the ceiling (ops #1523) has its own test file
           '_cloudtak_release_cache': {'tag': None, 'ts': 0}}
     exec(compile(ast.Module(body=body, type_ignores=[]), 'app.py', 'exec'), ns)
     return ns
@@ -145,7 +146,7 @@ def test_deploy_local_and_remote_use_the_hop():
     # came out of the SSH probe is logged (CodeQL clear-text-logging)
     assert src.count('_cloudtak_tag_for_minio_store(') == 1
     assert src.count('_cloudtak_needs_minio_hop(') == 1 and src.count('_cloudtak_minio_hop_tag(') == 1
-    assert src.find('_cloudtak_needs_minio_hop(') < src.find('_cloudtak_remote_reclone_sh(remote_release_tag)')
+    assert src.find('_cloudtak_needs_minio_hop(') < src.find('_cloudtak_remote_reclone_sh(remote_release_tag, _src)')
     assert src.find('_cloudtak_tag_for_minio_store(') < src.find("checkout -f {release_tag}")
     assert 'newest 13.x release could not be looked up' in src
 
@@ -165,7 +166,8 @@ def test_needs_hop_only_above_13():
 def test_card_names_the_13_stop_for_a_minio_box():
     src = _func_src('_get_cloudtak_version_info')
     assert '_cloudtak_tag_for_minio_store(' in src
-    _before(src, '_cloudtak_tag_for_minio_store(', "out['latest'] =")
+    # ops #1273: a fork returns early above the default path; the order that matters is the default path's
+    _before(src[src.index('v10.1.17: version gate removed'):], '_cloudtak_tag_for_minio_store(', "out['latest'] =")
 
 
 # --------------------------------------------------------------------------- #

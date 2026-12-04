@@ -340,7 +340,7 @@ def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
 
     n = _load(
         ['_tak_release_key', '_tak_fmt_release', '_tak_remote_db_pkg_matches', '_tak_rpm_installed_matches',
-         fn],
+         '_s1_db_apt_install_cmd', fn],
         consts=('_TAK_RELEASE_RE',),
         extra={
             'subprocess': types.SimpleNamespace(run=_Run(handler), TimeoutExpired=TimeoutError),
@@ -365,6 +365,9 @@ def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
             '_get_authentik_env_content': lambda s: '', 'generate_caddyfile': lambda s: None,
             '_caddy_reload': lambda: None, '_verify_takserver_dpkg_ok': lambda ulog: True,
             '_broker_shim_env': lambda: {}, '_PG_REMOTE_PGSVC_SH': 'true',
+            # ops #1570: the restore and the "did TAK reach its database" check have their own tests
+            '_split_db_restore_after_db_package': lambda s1, cfg, ulog: (False, True, None),
+            '_split_db_confirm_tak_connected': lambda *a, **k: True,
             'isfile': None,
         })
     n['os'] = types.SimpleNamespace(

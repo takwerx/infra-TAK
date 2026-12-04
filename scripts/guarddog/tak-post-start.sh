@@ -94,7 +94,11 @@ trap 'release_client_gate; exit 143' TERM INT
 # dir from it alone. gd_find_stack_dir() asks the container itself first.
 AK_DIR="$(gd_find_stack_dir authentik authentik-server-1)"
 
-if [ -n "$AK_DIR" ]; then
+# ops #1273: a module the operator set to "hands off" is not started (or recreated, or repaired) here. The boot
+# sequencer did not stop it either, so Docker's own restart policy has already decided.
+if type gd_hands_off >/dev/null 2>&1 && gd_hands_off authentik; then
+  _log "Authentik is set to hands off — not starting or checking it"
+elif [ -n "$AK_DIR" ]; then
   cd "$AK_DIR"
 
   # ops #180: the starts below run under the console's compose lock, ONE hold for the
@@ -390,7 +394,9 @@ else
 fi
 
 # ── 4. Start TAK Portal ──
-if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -q '^tak-portal$'; then
+if type gd_hands_off >/dev/null 2>&1 && gd_hands_off takportal; then
+  _log "TAK Portal is set to hands off — not starting it"
+elif docker ps -a --format '{{.Names}}' 2>/dev/null | grep -q '^tak-portal$'; then
   _log "Starting TAK Portal..."
   docker start tak-portal 2>/dev/null
   sleep 10
@@ -405,7 +411,9 @@ fi
 # dir from it alone. gd_find_stack_dir() asks the container itself first.
 CT_DIR="$(gd_find_stack_dir CloudTAK cloudtak-api-1)"
 
-if [ -n "$CT_DIR" ]; then
+if type gd_hands_off >/dev/null 2>&1 && gd_hands_off cloudtak; then
+  _log "CloudTAK is set to hands off — not starting it"
+elif [ -n "$CT_DIR" ]; then
   _log "Starting CloudTAK (30s stagger to protect TAK connections)..."
   sleep 30
   cd "$CT_DIR" && docker compose up -d 2>/dev/null
