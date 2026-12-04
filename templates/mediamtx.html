@@ -95,7 +95,7 @@
 
   <div class="card" id="mtx-admin-groups-card">
     <div class="card-title">Stream site admins</div>
-    <p style="font-size:13px;color:var(--text-secondary);line-height:1.5">People in these Authentik groups are admins of the stream site (stream.&lt;your domain&gt;). Separate several groups with commas. The first group is the one the Stream Access page adds a person to. Leave it as <code>authentik Admins</code> unless your admins sit in another group.</p>
+    <p style="font-size:13px;color:var(--text-secondary);line-height:1.5">People in these Authentik groups are admins of the stream site (stream.&lt;your domain&gt;). Separate several groups with commas. The first group is the one the Stream Access page adds a person to. Only the groups listed here are admins of the stream site: keep <code>authentik Admins</code> in the list if those people should stay admins. Leave it as <code>authentik Admins</code> unless your admins sit in another group.</p>
     <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px">
       <input type="text" id="mtx-admin-groups" value="{{ mediamtx_admin_groups }}" maxlength="1100" style="flex:1;min-width:260px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-primary);color:var(--text-primary)">
       <button class="control-btn" id="mtx-admin-groups-save" onclick="saveAdminGroups()">Save</button>
