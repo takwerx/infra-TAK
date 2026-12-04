@@ -57,6 +57,11 @@ RUN_USER = 'ptt'
 INSTALL_DIR = '/opt/meshrelay'            # root-owned: binary + backup, read-only to `ptt`
 BIN_PATH = INSTALL_DIR + '/ptt-server'
 BACKUP_DIR = INSTALL_DIR + '/backup'
+# Update also keeps a copy of the small account files. Ryan's v4.15.0 converts users.json at its
+# first start and says an older server cannot read the converted file ("no downgrade", ops #1737),
+# so a Rollback that put only the old binary back would leave every phone unable to sign in.
+DATA_BACKUP = BACKUP_DIR + '/data'
+DATA_BACKUP_FILES = ('users.json', 'web_admins.json', 'agencies.json')
 DATA_DIR = '/var/lib/meshrelay'           # `ptt`-owned: config, users, recordings
 # The dashboard's static files are root-owned, next to the binary, and linked into the data folder
 # (the app serves ./web from its working directory). Root then never copies into the `ptt`
@@ -80,7 +85,7 @@ WEB_PORT = 8187
 # is still not reachable from outside and nobody skips Authentik (Security, ops #973, Nov 26).
 # `trust_proxy` makes the app read the real client address and https from Caddy (only from
 # loopback); `managed` tells the app that infra-TAK installs and updates it, so it never
-# replaces its own binary. All three are read from config.json by Ryan's v4.9.1
+# replaces its own binary. All three are read from config.json by Ryan's v4.9.1 and v4.15.0
 # (config.go, infratak.go, web.go).
 WEB_BIND = '127.0.0.1'
 MANAGED = 'infratak'
@@ -95,22 +100,22 @@ FIRST_PW_KEY = 'meshrelay_first_admin_password'
 FIRST_PW_AT_KEY = 'meshrelay_first_admin_password_at'
 FIRST_PW_TTL = 24 * 3600
 
-# The pinned release: Ryan's public v4.9.1 (RyanR3/MeshRelayServer, AGPL-3.0, published
-# Wed Nov 25, 2026, 11:18 PM PT; annotated tag commit bd7ba369f0cbe99d0a450f8a9ae81f0440613ec4).
+# The pinned release: Ryan's public v4.15.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
+# Thu Dec 3, 2026, 12:41 PM PT; tag commit 16dea49007b00408033bc15be471ed8fe48c5543, not signed).
 # The SHA-256 values below were computed from files downloaded from the public release
-# (ops #973) and match the release's SHA256SUMS and GitHub's own asset digests. Raise the
+# (ops #1737) and match the release's SHA256SUMS and GitHub's own asset digests. Raise the
 # pin only in a PR, with every value re-checked the same way. An empty or wrong value
 # makes the install refuse (pin_problem).
 RELEASE = {
-    'tag': 'v4.9.1',
+    'tag': 'v4.15.0',
     'assets': {
         # arch -> (file name in the release, sha256)
         'amd64': ('ptt-server-linux',
-                  '739384e98d4af43661b25b39e7f4248319e04f4c8faee31b04043ebc001f6923'),
+                  'c74751f4142bbd41fc57a5b980199dfd30ecf17ef80a3a5c03513f3b856fff2b'),
         'arm64': ('ptt-server-linux-arm64',
-                  '39d5ba1841b002925e5cafaf10303170583a3b81373a3b3ab23f6035c1aaf557'),
+                  '344052ed24db47e60dbc8fc89d024db8cb080a00a567006ab7c9dd17511c2e56'),
     },
-    'web': ('web.tar.gz', '5383582cd29a3bba51201646ac1a59ab4dd692cf00f7a2a5a0e6c7fbc13f2298'),
+    'web': ('web.tar.gz', 'ff3e4f6bba0a3e6aa484871dd2e1b480fa0747dc45a739403e369deec592eb1b'),
 }
 
 # Vetted vs Available (ops #1739), the same two words TAK Portal shows. Vetted is RELEASE above: the
@@ -640,12 +645,25 @@ def detect(ctx):
 
 
 _PW_RE = re.compile(r'INITIAL ADMIN PASSWORD[^\n]*\n[^\n]*?admin / (\S+)')
+# v4.15.0 no longer prints the password: it writes `admin\n<password>\n` to this file in the data
+# folder (mode 600, owner `ptt`, deleted at the first sign-in) and logs only the notice line
+# (ops #1737). The file is read only when the journal since this start holds the notice, so a second
+# Deploy never shows an old password again.
+INITIAL_PW_FILE = DATA_DIR + '/initial_admin_password.txt'
+_PW_NOTICE = 'Initial dashboard login: admin'
+_PW_FILE_RE = re.compile(r'\Aadmin\n([0-9A-Za-z]{8,128})\s*\Z')
 
 
 def parse_initial_password(journal_text):
     """The one-time admin password the app prints at its first start (server.go), or ''.
     Ryan's README says admin/admin; that is wrong, the real one is random and forced to change."""
     m = _PW_RE.search(journal_text or '')
+    return m.group(1) if m else ''
+
+
+def parse_initial_password_file(text):
+    """The one-time admin password from `initial_admin_password.txt` (v4.15.0 and later), or ''."""
+    m = _PW_FILE_RE.match(text or '')
     return m.group(1) if m else ''
 
 
@@ -689,7 +707,14 @@ def capture_initial_password(ctx, since=None):
     if since:
         argv += ['--since', since]
     r = subprocess.run(ctx['_sudo_wrap'](argv), capture_output=True, text=True, timeout=30)
-    return parse_initial_password(r.stdout)
+    pw = parse_initial_password(r.stdout)
+    if not pw and _PW_NOTICE in (r.stdout or ''):
+        try:
+            pw = parse_initial_password_file(ctx['_read_priv'](INITIAL_PW_FILE))
+        except Exception as e:
+            _LOG.error('MeshRelay: could not read the first admin password file: %s', e)
+            pw = ''
+    return pw
 
 
 def get_version_info(ctx):
@@ -871,6 +896,75 @@ def deploy(ctx, job, params):
             shutil.rmtree(stage, ignore_errors=True)
 
 
+def _file_kind(ctx, path):
+    """What `path` is, without following a link: 'regular file', 'symbolic link', ... or '' when
+    it does not exist. Any other failure raises (the caller stops before it changes anything)."""
+    r = _priv(ctx, ['stat', '-c', '%F', path], check=False)
+    if r.returncode != 0:
+        err = ((r.stderr or '') + (r.stdout or '')).strip()
+        if 'No such file' in err:
+            return ''
+        raise RuntimeError(f'could not look at {os.path.basename(path)}: {err[-200:]}')
+    return (r.stdout or '').strip()
+
+
+def _snapshot_data(ctx, plog):
+    """Copy the account files next to the binary backup (root-only). The service is stopped.
+    `ptt` owns the data folder and can leave a link there, so a file that is not a plain file is
+    refused (root never copies through a link, Security review, ops #1737). A file that does not
+    exist yet (a fresh install with no accounts) is skipped; any other failure stops the update
+    before anything is replaced."""
+    _priv(ctx, ['mkdir', '-p', DATA_BACKUP])
+    _priv(ctx, ['chmod', '700', DATA_BACKUP])
+    kept = []
+    for name in DATA_BACKUP_FILES:
+        src, dst = f'{DATA_DIR}/{name}', f'{DATA_BACKUP}/{name}'
+        kind = _file_kind(ctx, src)
+        if not kind:
+            continue
+        if kind not in ('regular file', 'regular empty file'):
+            raise RuntimeError(f'{name} is a {kind}, not a plain file: not backing it up')
+        _priv(ctx, ['cp', '-P', src, dst])
+        _priv(ctx, ['chmod', '600', dst])
+        kept.append(name)
+    plog("💾 Account files saved for a rollback: %s" % (', '.join(kept) if kept else 'none yet'))
+
+
+def _restore_data(ctx, plog):
+    """Put the saved account files back (service stopped). Accounts made after the update are
+    lost, which is the price of an older server that cannot read the newer files. Each file goes
+    to a new name and is renamed over the old one: a link `ptt` left at the old name is replaced,
+    never written through."""
+    restored = []
+    for name in DATA_BACKUP_FILES:
+        src, dst, tmp = f'{DATA_BACKUP}/{name}', f'{DATA_DIR}/{name}', f'{DATA_DIR}/.{name}.restore'
+        if _file_kind(ctx, src) not in ('regular file', 'regular empty file'):
+            continue                      # no copy of this file was saved
+        _priv(ctx, ['rm', '-f', tmp])
+        _priv(ctx, ['cp', '-P', src, tmp])
+        _priv(ctx, ['chown', '-h', f'{RUN_USER}:{RUN_USER}', tmp])
+        _priv(ctx, ['chmod', '600', tmp])
+        _priv(ctx, ['mv', '-f', tmp, dst])
+        restored.append(name)
+    if restored:
+        plog("↩ Account files put back as they were before the update (%s). "
+             "Accounts made after the update are not in them." % ', '.join(restored))
+
+
+def _rearm_jail(ctx, plog):
+    """Write the phone-login filter again after an update. A new MeshRelay release can change
+    the words of its failed-login lines (v4.15.0 ends them with " (secure)", ops #1737), and
+    the filter on the box is the one the last Deploy wrote. Never fails the update."""
+    try:
+        arm = (ctx or {}).get('_f2b_arm_meshrelay_jail')
+        if arm:
+            ok, msg = arm(plog)
+            plog(f"{'✓' if ok else '⚠'} Phone-login jail: {msg}")
+    except Exception as e:
+        _LOG.error('MeshRelay jail re-arm after an update failed: %s', e, exc_info=True)
+        plog("⚠ Phone-login jail could not be refreshed, see the console log")
+
+
 def update(ctx, plog=None, release=None):
     """Install the pinned release over the running one: back up binary and web, swap,
     restart, check health, and put the backup back if the check fails. The data folder
@@ -905,6 +999,7 @@ def update(ctx, plog=None, release=None):
         _priv(ctx, ['mkdir', '-p', BACKUP_DIR])
         _priv(ctx, ['cp', BIN_PATH, BACKUP_DIR + '/ptt-server'])
         _install_tree(ctx, WEB_DIR, BACKUP_DIR + '/web')
+        _snapshot_data(ctx, plog)
         swapped = True
         _priv(ctx, ['cp', binpath, BIN_PATH])
         _priv(ctx, ['chmod', '755', BIN_PATH])
@@ -932,6 +1027,7 @@ def update(ctx, plog=None, release=None):
             _audit(ctx, 'meshrelay_install_unvetted',
                    'from=%s to=%s NOT VETTED (vetted %s)' % (old, rel['tag'], RELEASE.get('tag') or '?'))
         plog(f"✅ MeshRelay updated to {rel['tag']}")
+        _rearm_jail(ctx, plog)
         return {'success': True}
     except Exception as e:
         plog(f"✗ Update failed: {str(e)[:300]}")
@@ -1025,7 +1121,8 @@ def _have_web_backup():
 
 
 def rollback(ctx, plog=None):
-    """Put the backed-up binary and web files back and restart. Config is never touched."""
+    """Put the backed-up binary, web files and account files back and restart. config.json is
+    never touched."""
     plog = plog or _plog
     if not _have_backup():
         raise NoBackup('no backup to roll back to')
@@ -1035,6 +1132,7 @@ def rollback(ctx, plog=None):
     if _have_web_backup():
         _priv(ctx, ['rm', '-rf', WEB_DIR])
         _install_tree(ctx, BACKUP_DIR + '/web', WEB_DIR)
+    _restore_data(ctx, plog)
     _priv(ctx, ['systemctl', 'start', UNIT])
     s = ctx['load_settings']()
     prev = (s.get('meshrelay') or {}).get('previous')

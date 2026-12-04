@@ -26781,11 +26781,16 @@ _F2B_OWNED_FILTERS = {
         "#     Auth failed: unknown user NAME from 1.2.3.4:5000\n"
         "#     Auth failed: wrong password for user NAME from 1.2.3.4:5000\n"
         "#     JOIN rejected: NAME from 1.2.3.4:5000 (not authenticated)\n"
+        "# ops #1737 — v4.15.0 (secure.go) removed those three plain lines. It writes only the\n"
+        "# secure sign-in forms, which end in ' (secure)':\n"
+        "#     Auth failed: unknown user NAME from 1.2.3.4:5000 (secure)\n"
+        "#     Auth failed: wrong password for user NAME from 1.2.3.4:5000 (secure)\n"
+        "# The suffix is optional below so v4.9.1 (both forms) and v4.15.0 are both read.\n"
         "# Phones talk UDP straight to the app (no proxy), so this is the real client address.\n"
         "# NAME is typed by the sender and can contain anything, so the address is taken from the\n"
         "# END of the line: the app writes it last and the pattern is anchored there, so a name\n"
         "# like 'x from 8.8.8.8:1' cannot make the jail ban someone else.\n"
-        "failregex = ^.*Auth failed: (?:unknown user|wrong password for user) .* from <HOST>:\\d+\\s*$\n"
+        "failregex = ^.*Auth failed: (?:unknown user|wrong password for user) .* from <HOST>:\\d+(?: \\(secure\\))?\\s*$\n"
         "            ^.*JOIN rejected: .* from <HOST>:\\d+ \\(not authenticated\\)\\s*$\n"
         "ignoreregex =\n"
     ),
@@ -55455,10 +55460,13 @@ def _mediamtx_editor_clone_cmd(dest):
 
 
 def _mediamtx_version_tuple(v):
-    """'v2.1.17', '2.1.17' -> (2, 1, 17). None when it is not a plain x.y.z (a branch name,
-    an empty string, a text we cannot read)."""
-    m = re.fullmatch(r'\s*[vV]?(\d+)\.(\d+)\.(\d+)\s*', str(v or ''))
-    return tuple(int(x) for x in m.groups()) if m else None
+    """'v2.1.17', '2.1.17' -> (2, 1, 17, 1). None when it is not x.y.z or x.y.z-dev (a branch
+    name, an empty string, a text we cannot read, any other suffix).
+
+    ops #1703: the last number is 0 for a "-dev" build and 1 for the release, the same order the
+    editor itself uses (mediamtx_config_editor.py): 2.1.21-dev < 2.1.21 < 2.1.22-dev."""
+    m = re.fullmatch(r'\s*[vV]?(\d+)\.(\d+)\.(\d+)(-dev)?\s*', str(v or ''))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) else 1) if m else None
 
 
 def _mediamtx_editor_newer_than_pin(installed):
@@ -55817,6 +55825,16 @@ def mediamtx_recovery(_try_guarded=False):
                    'Click **Web editor logs** on this page to see why.')
         # ops #1341: say what was NOT done. A kept newer editor or a failed download is a
         # success of the other steps, but the operator must not read "patched" as "refreshed".
+        # ops #1703: name what is on the box NOW, not what was there before the write. A failed
+        # read must never fail the patch, and falls back to the version read before.
+        _before = _installed
+        try:
+            _installed = _mediamtx_editor_installed_version(deploy_cfg)
+        except Exception:
+            _installed = _before
+        if _refreshed and (_before or '').endswith('-dev') and _installed and _installed != _before:
+            _note = (f'The web editor was a dev build (v{_before}) and was replaced by v{_installed}, '
+                     'the release this console ships. ' + (_note or ''))
         if _note:
             msg = (_note + msg).strip()
         if _guarded:
