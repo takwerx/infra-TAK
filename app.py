@@ -2544,7 +2544,11 @@ AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.12.0-alpine'
 # peer), and cleans up the client CLI flags (client only). Rollback: re-pin the dev pair to
 # 0.83.2 / v2.98.0; the pin-restore heal converges boxes back, and 0.83.2 on a 0.84-migrated store is
 # a T&E row (ops #1522).
-NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.84.0"  # UNDER TRIAL (ops #427, #819, #1088, #1522)
+# ops #1522: 0.84.0 -> 0.84.1 (Dec 1): two management-only fixes (unique IDs for generated proxy-access
+# policies; group resources kept on the network-map fallback path; the store engine is read from the open
+# connection). No table, migration or config key changes (upstream compare v0.84.0...v0.84.1); the
+# dashboard has no newer tag than v2.100.0. Rollback: re-pin the dev server image to 0.84.0.
+NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.84.1"  # UNDER TRIAL (ops #427, #819, #1088, #1522)
 NETBIRD_DASHBOARD_DEV_IMAGE = "netbirdio/dashboard:v2.100.0"
 
 
