@@ -18980,6 +18980,7 @@ def mediamtx_page():
         editor_missing_deps=editor_missing_deps,
         settings=settings, mtx=mtx, version=VERSION,
         cloudtak_installed=cloudtak_installed,
+        mediamtx_admin_groups=_mediamtx_editor_admin_groups(settings),
         mediamtx_deploy_cfg=mediamtx_deploy_cfg,
         deploying=mediamtx_deploy_status.get('running', False),
         deploy_done=mediamtx_deploy_status.get('complete', False),
@@ -18995,6 +18996,47 @@ def mediamtx_page():
         # defect this replaced.
         mediamtx_upstream_latest=mtx_vinfo.get('upstream_latest') or '',
         mediamtx_upstream_url=mtx_vinfo.get('upstream_url') or '')
+
+
+@app.route('/api/mediamtx/admin-groups', methods=['POST'])
+@login_required
+def mediamtx_admin_groups_save():
+    """ops #1733: save which Authentik groups are admins of the stream site, write them into the
+    editor's unit (local file, or over SSH on a remote host) and restart the editor.
+    Body: {"groups": "authentik Admins,tak-admins"}. Blank resets to the default."""
+    raw = (request.get_json(silent=True) or {}).get('groups', '')
+    clean, err = _mediamtx_admin_groups_clean(raw)
+    if err:
+        return jsonify({'error': err}), 400
+    settings = load_settings()
+    settings['mediamtx_admin_groups'] = clean
+    save_settings(settings)
+    deploy_cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
+    try:
+        if deploy_cfg.get('target_mode') == 'remote' and ((deploy_cfg.get('remote') or {}).get('host') or '').strip():
+            cmd = (_mediamtx_admin_groups_remote_sh(_MEDIAMTX_EDITOR_UNIT, settings)
+                   + 'systemctl daemon-reload 2>/dev/null; systemctl restart mediamtx-webeditor 2>/dev/null; true')
+            ok, out = _module_run_root(deploy_cfg, cmd, timeout=30)
+            if not ok:
+                return jsonify({'error': 'Saved, but the editor on the remote host could not be updated. '
+                                         'Click Patch web editor to try again.',
+                                'groups': clean}), 502
+        elif os.path.exists(_MEDIAMTX_EDITOR_UNIT):
+            unit = _read_priv(_MEDIAMTX_EDITOR_UNIT) or ''
+            if 'Environment=LDAP_ENABLED=1' not in unit.split('\n'):
+                return jsonify({'success': True, 'groups': clean,
+                                'message': 'Saved. The stream site is not using Authentik sign-in, so nothing changed there yet.'})
+            new_unit = _unit_text_with_env(unit, _MEDIAMTX_ADMIN_GROUPS_KEY, clean, quote=True)
+            if new_unit != unit:
+                _write_priv(_MEDIAMTX_EDITOR_UNIT, new_unit)
+                subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=30)
+                subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx-webeditor']),
+                               capture_output=True, timeout=60)
+    except Exception as e:
+        return jsonify({'error': 'Saved, but the editor could not be updated (%s). Click Patch web editor to try again.' % str(e)[:120],
+                        'groups': clean}), 500
+    return jsonify({'success': True, 'groups': clean,
+                    'message': 'Saved. The stream site now treats members of these groups as admins.'})
 
 
 @app.route('/api/mediamtx/editor-login')
@@ -55938,6 +55980,9 @@ def mediamtx_recovery(_try_guarded=False):
                 # ops #1400: the dash on ExecStartPre and the trusted-proxies line are set here, in
                 # Python, not by `sed -i` (which logged two SELinux denials per Patch on Rocky).
                 _ut_new = _mediamtx_editor_unit_for_patch(_mediamtx_editor_unit_with_prestart(_ut), _tp_line)
+                # ops #1733: the admin groups the operator saved (default: authentik Admins)
+                _ut_new = _unit_text_with_env(_ut_new, _MEDIAMTX_ADMIN_GROUPS_KEY,
+                                              _mediamtx_editor_admin_groups(settings), quote=True)
                 if _ut_new != _ut:
                     _write_priv(_tp_unit, _ut_new)
             except Exception:
@@ -55967,7 +56012,8 @@ def mediamtx_recovery(_try_guarded=False):
               + _mediamtx_remote_unit_prestart_sh(_tp_unit) +
               f"if grep -q '^Environment={_MEDIAMTX_TRUSTED_PROXIES_KEY}=' {_tp_unit} 2>/dev/null; then "
               f"sed -i 's|^Environment={_MEDIAMTX_TRUSTED_PROXIES_KEY}=.*|{_tp_line}|' {_tp_unit}; "
-              f"else sed -i '/^\\[Service\\]/a {_tp_line}' {_tp_unit} 2>/dev/null; fi; ")
+              f"else sed -i '/^\\[Service\\]/a {_tp_line}' {_tp_unit} 2>/dev/null; fi; "
+              + _mediamtx_admin_groups_remote_sh(_tp_unit, settings))
              if _is_remote else '') +
             'systemctl daemon-reload 2>/dev/null; systemctl restart mediamtx-webeditor 2>/dev/null; true'
         )
@@ -57011,6 +57057,7 @@ paths:
             # console's address must be trusted for the overlay's header auth.
             f'Environment={_MEDIAMTX_TRUSTED_PROXIES_KEY}='
             f'{_mediamtx_editor_trusted_proxies(settings, deploy_cfg)}\n'
+            f'{_mediamtx_admin_groups_unit_line(settings)}\n'
             f'{_MEDIAMTX_EDITOR_ENVFILE_LINE}\n'
         )
     # ops #1504: ship the pre-start script and run it before every start, so the editor's own
@@ -57859,6 +57906,7 @@ WantedBy=multi-user.target
                 # trusted set — written explicitly so the unit states the policy.
                 f'Environment={_MEDIAMTX_TRUSTED_PROXIES_KEY}='
                 f'{_mediamtx_editor_trusted_proxies(settings)}\n'
+                f'{_mediamtx_admin_groups_unit_line(settings)}\n'
                 f'{_MEDIAMTX_EDITOR_ENVFILE_LINE}\n'
             )
 
@@ -130516,6 +130564,60 @@ def _mediamtx_unit_ensure_caddy_group(unit_path='/etc/systemd/system/mediamtx.se
 
 _MEDIAMTX_TRUSTED_PROXIES_KEY = 'INFRATAK_TRUSTED_PROXIES'
 
+# ops #1733: the Authentik groups whose members are admins of the stream site (the MediaMTX web
+# editor overlay). Saved in the console settings as `mediamtx_admin_groups` (a comma list; the
+# first name is the group "make admin" uses) and written into the editor's unit on every path
+# that ships the overlay. Unset = 'authentik Admins', what the overlay always did.
+_MEDIAMTX_ADMIN_GROUPS_KEY = 'MEDIAMTX_ADMIN_GROUPS'
+_MEDIAMTX_ADMIN_GROUP_DEFAULT = 'authentik Admins'
+_MEDIAMTX_ADMIN_GROUP_RE = re.compile(r'[\w .:@+()/#-]{1,100}')   # nothing a unit file or sed reads as syntax
+_MEDIAMTX_ADMIN_GROUPS_MAX = 10
+
+
+def _mediamtx_admin_groups_clean(raw):
+    """(clean comma list, None) for a typed value, or (None, plain reason).
+    Blank gives the default. A name keeps its inner spaces; repeats are dropped; the order is
+    kept (the first is the "make admin" group). A quote, backslash, `%`, `$`, `|`, `&` or `;`
+    is refused so a name cannot break the unit file or the sed line that writes it."""
+    names = []
+    for part in str(raw or '').split(','):
+        name = part.strip()
+        if not name or name in names:
+            continue
+        if not _MEDIAMTX_ADMIN_GROUP_RE.fullmatch(name):
+            return None, ("Group names may use letters, digits, spaces and . : @ + ( ) / # - only "
+                          "(up to 100 characters). Separate several groups with commas.")
+        names.append(name)
+    if len(names) > _MEDIAMTX_ADMIN_GROUPS_MAX:
+        return None, f'At most {_MEDIAMTX_ADMIN_GROUPS_MAX} admin groups.'
+    return (','.join(names) if names else _MEDIAMTX_ADMIN_GROUP_DEFAULT), None
+
+
+def _mediamtx_editor_admin_groups(settings=None):
+    """The admin groups the editor must get: the saved setting, else the default. A saved value
+    that no longer passes the check (edited by hand in settings) also gives the default."""
+    if settings is None:
+        try:
+            settings = load_settings()
+        except Exception:
+            settings = {}
+    val, err = _mediamtx_admin_groups_clean((settings or {}).get('mediamtx_admin_groups'))
+    return _MEDIAMTX_ADMIN_GROUP_DEFAULT if err else val
+
+
+def _mediamtx_admin_groups_unit_line(settings=None):
+    """The unit line for the editor: `Environment="MEDIAMTX_ADMIN_GROUPS=a,b"` (quoted: a name
+    can hold a space)."""
+    return f'Environment="{_MEDIAMTX_ADMIN_GROUPS_KEY}={_mediamtx_editor_admin_groups(settings)}"'
+
+
+def _mediamtx_admin_groups_remote_sh(unit, settings=None):
+    """Shell for a REMOTE host (as root): replace the editor unit's admin-groups line with the
+    saved one. Deletes any old line (either form), then adds ours under [Service]."""
+    line = _mediamtx_admin_groups_unit_line(settings)
+    return ("sed -i '/^Environment=\"\\?MEDIAMTX_ADMIN_GROUPS=/d' " + unit + " 2>/dev/null; "
+            "sed -i " + shlex.quote('/^\\[Service\\]/a ' + line) + " " + unit + " 2>/dev/null; ")
+
 
 def _mediamtx_editor_trusted_proxies(settings=None, deploy_cfg=None):
     """Peers whose `X-Authentik-*` headers the MediaMTX editor overlay may believe.
@@ -130567,19 +130669,22 @@ def _write_mediamtx_editor_secret_env(token):
     _write_priv(_MEDIAMTX_EDITOR_SECRET_ENV, _mediamtx_editor_secret_env_text(token), perm=0o600)
 
 
-def _unit_text_with_env(txt, key, value):
+def _unit_text_with_env(txt, key, value, quote=False):
     """Return `txt` with exactly one `Environment=key=value` line in [Service].
+
+    `quote=True` (ops #1733) writes `Environment="key=value"`, which systemd needs for a value
+    with a space in it ("authentik Admins"). It replaces a line of either form.
 
     Idempotent: replaces an existing line for `key`, else inserts after the last
     Environment= line (or at the top of [Service] when there is none). Returns the
     text unchanged when it already says the right thing, so callers can use the
     identity check to decide whether a daemon-reload/restart is needed.
     """
-    want = f'Environment={key}={value}'
+    want = f'Environment="{key}={value}"' if quote else f'Environment={key}={value}'
     lines = txt.split('\n')
     out, replaced = [], False
     for ln in lines:
-        if ln.startswith(f'Environment={key}='):
+        if ln.startswith(f'Environment={key}=') or ln.startswith(f'Environment="{key}='):
             if not replaced:
                 out.append(want)
                 replaced = True
@@ -130879,6 +130984,19 @@ def _startup_converge_mediamtx_overlay():
                     print("Startup migration: pinned the MediaMTX editor's trusted "
                           "header peers (%s)" % _mediamtx_editor_trusted_proxies(),
                           flush=True)
+                    txt = _want
+                # ops #1733: the stream site admin groups (default: authentik Admins). Only a
+                # unit in Authentik mode loads the overlay, so only that one gets the line.
+                if 'Environment=LDAP_ENABLED=1' in txt.split('\n'):
+                    _want = _unit_text_with_env(txt, _MEDIAMTX_ADMIN_GROUPS_KEY,
+                                                _mediamtx_editor_admin_groups(), quote=True)
+                    if _want != txt:
+                        _write_priv(unit, _want)
+                        subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']),
+                                       capture_output=True, timeout=30)
+                        changed = True
+                        print("Startup migration: set the MediaMTX editor's admin groups "
+                              "(%s)" % _mediamtx_editor_admin_groups(), flush=True)
 
         if changed:
             r = subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx-webeditor']),
@@ -130997,7 +131115,7 @@ def _mediamtx_remote_overlay_safe_tail(out, n=160):
     return ' '.join(kept)[-n:].strip()
 
 
-def _mediamtx_remote_overlay_plan(probe_out, overlay_sha, api_url, token, trusted):
+def _mediamtx_remote_overlay_plan(probe_out, overlay_sha, api_url, token, trusted, admin_groups=None):
     """What a remote MediaMTX editor needs, from one probe. No side effects.
 
     `probe_out` is the output of _MEDIAMTX_REMOTE_OVERLAY_PROBE_SH, `overlay_sha` the SHA-256
@@ -131048,6 +131166,8 @@ def _mediamtx_remote_overlay_plan(probe_out, overlay_sha, api_url, token, truste
         plan['env'] = sync_tok
     if trusted:
         new_unit = _unit_text_with_env(new_unit, _MEDIAMTX_TRUSTED_PROXIES_KEY, trusted)
+    if admin_groups:     # ops #1733
+        new_unit = _unit_text_with_env(new_unit, _MEDIAMTX_ADMIN_GROUPS_KEY, admin_groups, quote=True)
     if new_unit != unit:
         plan['unit'] = new_unit
     # The address the editor uses after this plan: the one _mediamtx_editor_authentik_sync()
@@ -131164,7 +131284,8 @@ def _startup_converge_mediamtx_overlay_remote(after=None):
         if ok and 'INFRATAK_EDITOR=absent' in (out or ''):
             return 'none'
         plan = _mediamtx_remote_overlay_plan(
-            out, want_sha, api_url, token, _mediamtx_editor_trusted_proxies(settings, cfg)) if ok else None
+            out, want_sha, api_url, token, _mediamtx_editor_trusted_proxies(settings, cfg),
+            _mediamtx_editor_admin_groups(settings)) if ok else None
         if plan is None:
             print(f"{tag} could not look at {host} ({_mediamtx_remote_overlay_safe_tail(out)}). "
                   "The stream site code there was not checked. The next console start tries again.",

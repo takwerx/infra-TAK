@@ -206,7 +206,9 @@ def test_local_patch_edits_the_unit_in_python_and_runs_no_sed(monkeypatch):
 
 
 def test_local_patch_leaves_a_unit_that_is_already_right_alone(monkeypatch):
-    right = _edit(BASE_UNIT)
+    # ops #1733: "already right" now includes the stream site admin groups line (the default here)
+    right = _load('_unit_text_with_env')['_unit_text_with_env'](
+        _edit(BASE_UNIT), 'MEDIAMTX_ADMIN_GROUPS', 'authentik Admins', quote=True)
     h = _host(monkeypatch, remote=False, unit=right)
     h.patch()
     assert not [w for w in h.writes if w[0] == UNIT]
