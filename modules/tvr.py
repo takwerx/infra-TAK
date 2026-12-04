@@ -24,6 +24,7 @@ import subprocess
 import threading
 
 from . import register_module, job_log, job_state
+from .logtimes import LOG_TIMESTAMPS_FLAG, format_lines
 
 TVR_REPO = "https://github.com/raytheonbbn/tak-video-restreamer.git"
 TVR_INSTALL_DIR = os.path.expanduser("~/tak-video-restreamer")
@@ -41,10 +42,10 @@ TVR_BRANCH = 'main'
 # downloads its own (v1.19.2 at TVR_SHA); patch_dockerfile() replaces that step with this
 # release, for the host's arch, and checks the tarball against these hashes (from the
 # release's checksums.sha256) before unpacking it.
-TVR_MEDIAMTX_VERSION = 'v1.22.0'  # ops #1643: was v1.21.4 (ops #817: v1.21.2)
+TVR_MEDIAMTX_VERSION = 'v1.22.1'  # ops #1743: was v1.22.0 (ops #1643: v1.21.4; ops #817: v1.21.2)
 TVR_MEDIAMTX_SHA256 = {
-    'amd64': '48a22c9e14fce39f7f4fe8082c4a6a02b3e323e245335e30d14bda0a96ed8174',
-    'arm64': '3de0883559baaaecbe7054eda57821c5ebb4ed2e55eb938645a82d2b91c8f6ae',
+    'amd64': '654fefeaefacec7af6b439ab918cddef24189111a50a6df23ee29aa0c0c31d13',
+    'arm64': '8e87db9faa4f875a1edbae708cfc817ded30ea24a0a249a7f30ae46015d53bf7',
 }
 
 # Security update — the Python packages inside the TVR image. Upstream's requirements.txt
@@ -773,10 +774,11 @@ def register(ctx):
 
     def logs_view():
         try:
-            r = subprocess.run(ctx['_sudo_wrap'](['docker', 'logs', '--tail', '200', 'tak-video-restreamer']),
+            r = subprocess.run(ctx['_sudo_wrap'](['docker', 'logs', LOG_TIMESTAMPS_FLAG, '--tail', '200', 'tak-video-restreamer']),
                                capture_output=True, text=True, timeout=15)
             raw = (r.stdout + r.stderr).splitlines()
-            return jsonify({'lines': raw[-200:]})
+            shown = format_lines(raw[-200:])      # ops #1679: every line shows its time
+            return jsonify({'lines': shown['entries'], 'last_line_at': shown['last_line_at']})
         except Exception as e:
             return jsonify({'lines': [], 'error': str(e)})
 

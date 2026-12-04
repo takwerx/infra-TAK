@@ -230,20 +230,21 @@ def channel_state(vetted_tag, available_tag, record):
     return out
 
 
-def may_install_unvetted(requested_tag, available_tag, vetted_tag, installed=''):
+def may_install_unvetted(requested_tag, available_tag, vetted_tag, installed='', product='TAK Portal'):
     """(ok, why not). The not-vetted install takes only the release GitHub calls the newest one right
     now, only when it is newer than what we vetted, and never one the box already runs. A branch, a
-    commit, an older release or any other tag is refused whatever the caller sends."""
+    commit, an older release or any other tag is refused whatever the caller sends.
+    `product` only changes the words in the refusals (MeshRelay uses the same rule, ops #1739)."""
     r, a, v = version_tuple(requested_tag), version_tuple(available_tag), version_tuple(vetted_tag)
     if r is None:
-        return False, 'That is not a TAK Portal release tag.'
+        return False, f'That is not a {product} release tag.'
     if a is None or r != a:
-        return False, 'That is not the newest TAK Portal release any more. Reload the page.'
+        return False, f'That is not the newest {product} release any more. Reload the page.'
     if v is None:
         return False, 'The console could not read which release we vetted, so it cannot say this one is newer.'
     if r <= v:
         return False, 'That release is not newer than the vetted one. Use Update.'
     cur = version_tuple(installed)
     if cur is not None and cur >= r:
-        return False, 'TAK Portal already runs that release or a newer one.'
+        return False, f'{product} already runs that release or a newer one.'
     return True, ''
