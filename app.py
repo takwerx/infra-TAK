@@ -117704,6 +117704,36 @@ def _two_server_restore_sh(remote_dump, db_port, db_user, db_name):
     )
 
 
+def _split_db_close_plaintext_after_move(new_s1_cfg, core_ip, new_tls_pem, mlog):
+    """ops #1769: close TAK's plaintext database rule on the NEW Server One after a database move.
+
+    The new host was set up by `_setup_server_one`, which adds infra-TAK's `hostssl` rule but
+    never removes TAK's own stock `host all martiuser 0.0.0.0/0 md5` line: the removal runs only
+    after the database shows an encrypted TAK connection, and at that point TAK was still
+    stopped. Without this step a `martiuser` login with sslmode=disable worked on the new host
+    for good (the boot retrofit's marker already says done, so it never runs for the new host).
+    Same step the fresh deploy (ops #1661) and the updates (ops #1570, #1647) use: it waits for
+    TAK to connect, removes the rules only when every TAK connection is encrypted, and says so
+    in the log. Only when TLS is in place on the new host (`new_tls_pem` is its certificate): with
+    no TLS the plaintext rule is the only way TAK can connect, so it stays.
+    A failure here never fails the move: TAK Server already runs against the new host."""
+    try:
+        mlog('')
+        mlog('━━━ Closing the plaintext database rule on new Server One ━━━')
+        if not (new_tls_pem or '').strip():
+            mlog('⚠ Database TLS is not in place on the new Server One, so its plaintext rule stays '
+                 '(TAK Server needs it until the database uses TLS).')
+            return False
+        connected = _split_db_confirm_tak_connected(new_s1_cfg, mlog, True, True, core_ip)
+        if not connected:
+            mlog('⚠ The plaintext rule on the new Server One was NOT closed, because TAK Server '
+                 'has not connected to the new database yet.')
+        return bool(connected)
+    except Exception as e:
+        mlog(f'⚠ Could not close the plaintext database rule on new Server One: {str(e)[:160]}')
+        return False
+
+
 def run_takserver_two_server_db_migrate(
     old_s1_cfg, new_s1_cfg, tak_cfg_snapshot, core_ip, db_port, db_user, db_name,
     local_db_deb_path=None, local_db_deb_filename=None,
@@ -117957,6 +117987,8 @@ def run_takserver_two_server_db_migrate(
         mlog('━━━ Health agent on new Server One ━━━')
         ha_ok, ha_msg = _deploy_health_agent_to_server_one(new_s1_cfg)
         mlog(ha_msg if ha_ok else f'⚠ {ha_msg}')
+
+        _split_db_close_plaintext_after_move(new_s1_cfg, core_ip, new_tls_pem, mlog)
 
         mlog('')
         mlog('Cleaning temp files...')
