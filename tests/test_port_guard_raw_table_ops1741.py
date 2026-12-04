@@ -17,13 +17,15 @@
 """ops #1741: the remote-host port guard also sits in the `raw` table.
 
 On Rocky/RHEL 9 with Docker 29 a `firewall-cmd --reload` makes Docker put its own FORWARD jump
-ahead of DOCKER-USER for about 0.65 s. In that time the guard in DOCKER-USER sees nothing and a
+ahead of DOCKER-USER for 0.6 to 2 s. In that time the guard in DOCKER-USER sees nothing and a
 guarded port answers any address (measured: 20 of 20 reloads). The same allow-list in
 `raw` PREROUTING runs before NAT and before every FORWARD rule, so a reload does not change it.
 
 These tests run the real script under sh. iptables, ip6tables, docker and sleep are stand-ins on
 a PATH that holds nothing else, and /sys/class/net is a folder the test fills. The window itself
-can only be shown on a real host (see the PR: 20 reloads on a Rocky 9 host, before and after).
+can only be shown on a real host: 20 reloads on a Rocky 9 remote host, a stranger probing four
+ports every 0.1 s. Guard as on dev: 1,747 of 4,800 probes connected, 20 of 20 reloads. With the raw
+twin: 0 of 4,800 (Dec 3, 2026, ops #1741).
 """
 
 import ast

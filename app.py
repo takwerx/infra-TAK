@@ -77000,12 +77000,15 @@ def _docker_port_guard_files(name, ports, allow_ips):
     guard is written before `compose up`) must work at once.
     ops #1741: the same IPv4 allow-list sits in the `raw` table too (chain INFRATAK-<NAME>-RAW,
     jumped from PREROUTING for a new connection to each port). On Rocky/RHEL 9 with Docker 29 a
-    `firewall-cmd --reload` makes Docker put its own FORWARD jump ahead of DOCKER-USER for about
-    0.65 s, and in that time DOCKER-USER sees nothing (measured, 20 of 20 reloads open). `raw`
-    PREROUTING runs before NAT and before every FORWARD rule
+    `firewall-cmd --reload` makes Docker put its own FORWARD jump ahead of DOCKER-USER for 0.6 to
+    2 s (longer with more Docker networks), and in that time DOCKER-USER sees nothing (measured,
+    20 of 20 reloads open). `raw` PREROUTING runs before NAT and before every FORWARD rule
     (https://man7.org/linux/man-pages/man8/iptables.8.html, "raw"), so the reload does not
     change what it sees. A jump in INPUT does not close the gap: the packet is forwarded.
     A host with no `raw` table keeps the DOCKER-USER guard alone and the script says so.
+    On Docker's nftables backend (set by hand, experimental) DOCKER-USER is not used at all
+    (https://docs.docker.com/engine/network/firewall-nftables/); the raw twin still applies
+    there (measured). See PLATFORM_REFERENCE.md, Docker.
     """
     if not _PORT_GUARD_NAME_RE.match(name or ''):
         raise ValueError(f'bad port guard name: {name!r}')
@@ -77230,7 +77233,7 @@ def _remote_docker_port_guard(deploy_cfg, settings, name, ports, log_fn=None, ex
         if any(_ln.strip() == 'GUARD_NORAW' for _ln in (out or '').splitlines()):
             _log(f"  ℹ This host has no raw table (iptables -t raw): the lock for port {ports_txt} is in "
                  "DOCKER-USER only. If the host runs firewalld, a firewall reload can let the port answer "
-                 "any address for under a second.")
+                 "any address for a second or two.")
         # the names come from the remote box: show only what an interface name can hold
         _refused = sorted({_ln[10:].strip() for _ln in (out or '').splitlines()
                            if _ln.startswith('NOTDOCKER ') and re.match(r'^[A-Za-z0-9_.@+-]{1,15}$', _ln[10:].strip())})[:8]
