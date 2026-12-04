@@ -266,6 +266,7 @@
   <div class="card" style="background:rgba(59,130,246,.04);border-color:rgba(59,130,246,.2)">
     <div class="card-title">Plugins</div>
     <p style="font-size:13px;color:var(--text-dim)">Plugin management is not available for remote CloudTAK installations. Manage plugins directly on the remote host via SSH using the <a href="https://github.com/dfpc-coe/CloudTAK/tree/main/api/web/plugins" target="_blank" rel="noopener" style="color:var(--cyan)">upstream plugin docs</a>.</p>
+    <p id="ct-remote-marketplace-note" style="font-size:13px;color:var(--text-dim);margin-top:8px">The <strong style="color:var(--text-secondary)">TAK Portal Marketplace does not work with a remote CloudTAK</strong>. Its install job looks for CloudTAK on this server, finds none and stops with <code>no CloudTAK checkout</code>. It changes nothing on the remote host. To install plugins from the Marketplace, run CloudTAK on this server.</p>
   </div>
   {% elif cloudtak_plugins is defined %}
   <div class="card" id="ct-plugins-section">
