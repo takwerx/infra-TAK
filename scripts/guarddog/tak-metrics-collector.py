@@ -225,23 +225,79 @@ def read_host_sys(prev_cpu):
     return row, (tot, idle)
 
 # ---- Marti scrape (best-effort) -------------------------------------------
+_PASS_ENV = 'GD_CERT_PASS'
+
+
+def _write_private(path, data):
+    """Make `path` hold `data`, mode 600 from its first byte (ops #1530).
+
+    The old code let the shell make the file (`> file`, mode 644 from the default umask)
+    and ran chmod afterwards. A local user who opened the file in between kept the handle
+    and read the admin key once it was written. Here the bytes go into a new 600 file
+    beside the target (O_EXCL: never an existing file, never through a link), and only
+    the finished file takes the name."""
+    tmp = '%s.tmp.%d' % (path, os.getpid())
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.replace(tmp, path)
+
+
+def _pkcs12_out(args, cert_pass):
+    """Bytes openssl prints for admin.p12, or b''. The password goes in the child's
+    environment (`-passin env:`), never argv: every local user can read argv in `ps`
+    (ops #1530). TAK writes RC2-40-CBC, so OpenSSL 3 needs -legacy."""
+    try:
+        r = subprocess.run(['openssl', 'pkcs12', '-in', ADMIN_P12, '-passin', 'env:' + _PASS_ENV]
+                           + list(args) + ['-legacy'],
+                           capture_output=True, timeout=10,
+                           env=dict(os.environ, **{_PASS_ENV: cert_pass}))
+    except Exception:
+        return b''
+    return r.stdout if r.returncode == 0 else b''
+
+
 def ensure_admin_cert(cert_pass):
-    """Extract admin.p12 -> PEM+key once. Mirrors app.py Marti auth (legacy flag)."""
+    """Extract admin.p12 -> PEM+key once. Mirrors app.py Marti auth (legacy flag).
+
+    ops #1530: the key file is the TAK Server admin key with no password on it. It is never
+    on disk at a mode wider than 600, the certificate password is never in argv, and when
+    either openssl call fails nothing is written."""
     if os.path.isfile(ADMIN_PEM) and os.path.isfile(ADMIN_KEY):
+        for path in (ADMIN_PEM, ADMIN_KEY):     # a copy an older collector left wide
+            try:
+                if os.stat(path).st_mode & 0o077:
+                    os.chmod(path, 0o600)
+            except OSError:
+                pass
         return True
     if not (cert_pass and os.path.isfile(ADMIN_P12)):
         return False
-    import shlex
-    p = shlex.quote(cert_pass)
-    ok1 = _run(['bash', '-c',
-        f'openssl pkcs12 -in {ADMIN_P12} -passin pass:{p} -clcerts -nokeys -legacy 2>/dev/null > {ADMIN_PEM}'])
-    ok2 = _run(['bash', '-c',
-        f'openssl pkcs12 -in {ADMIN_P12} -passin pass:{p} -nocerts -nodes -legacy 2>/dev/null > {ADMIN_KEY}'])
-    good = (ok1 and ok1.returncode == 0 and ok2 and ok2.returncode == 0
-            and os.path.getsize(ADMIN_PEM) > 0 and os.path.getsize(ADMIN_KEY) > 0)
-    if good:
-        os.chmod(ADMIN_PEM, 0o600); os.chmod(ADMIN_KEY, 0o600)
-    return good
+    pem = _pkcs12_out(['-clcerts', '-nokeys'], cert_pass)
+    key = _pkcs12_out(['-nocerts', '-nodes'], cert_pass)
+    if not (pem and key):
+        return False
+    try:
+        _write_private(ADMIN_PEM, pem)
+        _write_private(ADMIN_KEY, key)
+    except OSError:
+        return False
+    return True
 
 def read_jvm_heap():
     """TAK messaging JVM heap via jcmd (no cert). Returns (used_mb, committed_mb) or (0,0).

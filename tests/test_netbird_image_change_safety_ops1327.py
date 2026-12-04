@@ -60,6 +60,7 @@ _ENTRY = {'_heal_netbird_pinned_image', 'netbird_control_api', '_run_netbird_dep
 _SUPPORT = {
     '_netbird_sync_compose_image_tags', '_netbird_recreate_containers',
     '_netbird_finalize_account_store',
+    '_heal_netbird_account_domain',  # ops #1534: Update and Deploy call it after the recreate
     # added by the fix: loaded only when present
     '_netbird_compose_image_tags', '_netbird_compose_on_target', '_netbird_pull_images',
     '_netbird_data_fingerprint', '_netbird_backup_data', '_netbird_prepare_image_change',
@@ -67,7 +68,7 @@ _SUPPORT = {
     # ops #1307 (merged from dev): the heal says so when it moves NetBird down
     '_image_ref_parts', '_image_exact_version', '_image_ahead_of_pin',
 }
-_SUPPORT_NAMES = {'_IMAGE_EXACT_TAG_RE'}
+_SUPPORT_NAMES = {'_IMAGE_EXACT_TAG_RE', 'NETBIRD_SELFHOSTED_DOMAIN'}
 
 
 def _compose(srv='0.82.1', dash='v2.96.0', srv_line=None):

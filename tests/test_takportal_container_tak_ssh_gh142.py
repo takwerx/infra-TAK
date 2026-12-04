@@ -70,6 +70,7 @@ def _setup_ssh(monkeypatch, tmp_path, container, probe='direct', portal_docker=F
         'subprocess': types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(returncode=0, stdout='', stderr='')),
         '_takportal_ref': lambda: 'tak-portal',
         '_takportal_trust_portal_key': lambda pub, log_fn=None: 'written',  # ops #644
+        '_heal_takportal_ssh_firewall': lambda plog=None: [],  # ops #1571 (own tests: test_takportal_ssh_firewall_ops1571.py)
         '_sudo_wrap': lambda c: c,
         '_takportal_push_settings': lambda restart=False: None,
         '_takportal_install_sudoers': lambda log_fn=None: (True, 'skipped'),

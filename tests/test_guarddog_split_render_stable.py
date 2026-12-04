@@ -33,7 +33,7 @@ import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
-DEPLOY_SRC = APP[APP.index('def run_guarddog_deploy(alert_email):'):APP.index("@app.route('/nodered')")]
+DEPLOY_SRC = APP[APP.index('def run_guarddog_deploy(alert_email'):APP.index("@app.route('/nodered')")]
 # From GUARDDOG_CONF_PATH: the sync writes guarddog.conf through _write_guarddog_conf() (#101).
 SYNC_SRC = APP[APP.index("GUARDDOG_CONF_PATH = '/opt/tak-guarddog/guarddog.conf'"):
                APP.index('def _remotedb_host_port_from_tak_settings(')]

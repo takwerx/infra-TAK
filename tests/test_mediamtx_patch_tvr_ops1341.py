@@ -71,7 +71,8 @@ class Host:
 
     HELPERS = ('_mediamtx_editor_installed_version', '_mediamtx_version_tuple',
                '_mediamtx_editor_newer_than_pin', '_mediamtx_editor_body_problem',
-               '_mediamtx_editor_remote_fetch_cmd', '_mediamtx_editor_refresh')
+               '_mediamtx_editor_remote_fetch_cmd', '_mediamtx_editor_fetch_pinned',   # ops #1555: refresh calls it
+               '_mediamtx_editor_refresh')
 
     def __init__(self, monkeypatch, editor=None, remote=False, download=PINNED, download_error=None):
         self.files = {} if editor is None else {EDITOR_PATH: editor}
@@ -140,6 +141,7 @@ class Host:
             '_mediamtx_editor_broker_deps_patch': lambda s: s,
             '_mediamtx_editor_logstream_patch': lambda s: s,
             '_mediamtx_editor_unit_with_prestart': lambda t: t,
+            '_mediamtx_remote_unit_prestart_sh': lambda u: '',     # ops #1504 (own test file)
             '_mediamtx_editor_trusted_proxies': lambda s, c: '',
             '_MEDIAMTX_TRUSTED_PROXIES_KEY': 'K', 'MEDIAMTX_ENSURE_OVERLAY_SCRIPT': '# overlay\n',
             'MEDIAMTX_REMOTE_EP_PATCH_SCRIPT': '# patch\n', '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask',),
@@ -185,6 +187,15 @@ def _helpers():
     ('2.1.17', False), ('v2.1.17', False), ('2.1.16', False), ('2.1.14', False), ('2.0.99', False),
     ('', False), (None, False), ('main', False), ('2.1', False), ('2.1.18-rc1', False), ('latest', False)])
 def test_only_a_plainly_newer_editor_is_kept(installed, newer):
+    assert _helpers()['_mediamtx_editor_newer_than_pin'](installed) is newer
+
+
+@pytest.mark.parametrize('installed,newer', [
+    # ops #1703: a "-dev" editor sorts just before its own release (the editor's own order).
+    ('2.1.24-dev', True), ('v2.1.18-dev', True), ('2.2.0-dev', True),
+    ('2.1.17-dev', False), ('2.1.16-dev', False), ('2.0.9-dev', False),
+    ('2.1.18-DEV', False), ('2.1.18-dev2', False), ('2.1.18-beta', False)])
+def test_a_dev_editor_is_kept_only_when_its_release_is_newer_than_the_pin_ops1703(installed, newer):
     assert _helpers()['_mediamtx_editor_newer_than_pin'](installed) is newer
 
 
@@ -234,6 +245,53 @@ def test_patch_still_repairs_everything_else_on_a_newer_editor(monkeypatch):
     assert any('systemctl restart mediamtx-webeditor' in c for c in h.root_cmds)
     assert any(p == '/opt/mediamtx-webeditor/ensure_overlay.py' for p, _c in h.writes)
     assert out['webeditor_running'] is True
+
+
+def test_patch_keeps_a_newer_dev_editor_and_names_it_ops1703(monkeypatch):
+    """ops #1703: a v2.1.20-dev editor (dev channel) went back to the pin, and the answer named
+    the dev version while the file held the pin."""
+    original = editor_text('2.1.20-dev', port=5080)
+    h = Host(monkeypatch, editor=original)
+    out = h.patch()
+    assert h.editor_changes(original) == [], 'the newer dev editor was overwritten'
+    assert 'CURRENT_VERSION = "v2.1.20-dev"' in h.files[EDITOR_PATH]
+    assert out['editor_refreshed'] is False and out['editor_version'] == '2.1.20-dev'
+    assert 'v2.1.20-dev' in out['message'] and 'left at' in out['message']
+
+
+def test_patch_answer_names_the_file_on_disk_when_a_dev_editor_is_replaced_ops1703(monkeypatch):
+    """A dev editor at or below the pin is replaced (that is the pin's job). The answer must then
+    name the version now on the box and say a dev build was replaced."""
+    h = Host(monkeypatch, editor=editor_text('2.1.16-dev'))
+    out = h.patch()
+    assert 'CURRENT_VERSION = "v2.1.17"' in h.files[EDITOR_PATH]
+    assert out['editor_refreshed'] is True
+    assert out['editor_version'] == '2.1.17', 'the answer named the version read before the write'
+    assert 'dev build (v2.1.16-dev)' in out['message'] and 'replaced by v2.1.17' in out['message']
+
+
+def test_patch_answer_has_no_dev_note_for_a_release_editor_ops1703(monkeypatch):
+    h = Host(monkeypatch, editor=editor_text('2.1.15'))
+    out = h.patch()
+    assert out['editor_version'] == '2.1.17' and 'dev build' not in out['message']
+
+
+def test_patch_answer_survives_a_failed_version_read_ops1703(monkeypatch):
+    """The read after the write must never turn a good patch into an error."""
+    h = Host(monkeypatch, editor=editor_text('2.1.15'))
+
+    real = h.ns['_mediamtx_editor_installed_version']
+    calls = []
+
+    def boom_after_the_first_read(cfg):
+        calls.append(1)
+        if len(calls) > 1:            # the refresh reads once before the write; this is the read after
+            raise RuntimeError('read failed')
+        return real(cfg)
+    h.ns['_mediamtx_editor_installed_version'] = boom_after_the_first_read
+    out = h.patch()
+    assert len(calls) == 2, 'the answer did not read the version after the write'
+    assert out['success'] is True and out['editor_version'] == '2.1.15'
 
 
 @pytest.mark.parametrize('installed', ['2.1.17', '2.1.16', '2.1.15', '2.1.14', '2.0.9'])
@@ -293,6 +351,13 @@ def test_remote_patch_keeps_a_newer_editor_and_still_hardens_and_restarts(monkey
     assert any("sed -i 's/port=5000/port=5080/'" in c for c in h.root_cmds)
     assert any('systemctl restart mediamtx-webeditor' in c for c in h.root_cmds)
     assert out['editor_refreshed'] is False and out['editor_version'] == '2.1.20'
+
+
+def test_remote_patch_keeps_a_newer_dev_editor_ops1703(monkeypatch):
+    h = Host(monkeypatch, editor=editor_text('2.1.20-dev'), remote=True)
+    out = h.patch()
+    assert not [c for c in h.root_cmds if 'curl' in c]
+    assert out['editor_refreshed'] is False and out['editor_version'] == '2.1.20-dev'
 
 
 def test_remote_patch_reports_a_failed_download(monkeypatch):

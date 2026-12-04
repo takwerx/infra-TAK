@@ -37,7 +37,7 @@ TEMPLATE = (REPO / 'templates' / 'webodm.html').read_text(encoding='utf-8')
 
 _FUNCS = ('_docker_port_guard_files', '_remote_docker_port_guard',
           '_webodm_admin_cmd', '_webodm_shell_cmd', '_webodm_admin_parse', '_webodm_ensure_admin')
-_ASSIGNS = ('_PORT_GUARD_NAME_RE', '_WEBODM_ADMIN_PY')
+_ASSIGNS = ('_PORT_GUARD_NAME_RE', '_DOCKER_NOT_BRIDGE_SH', '_WEBODM_ADMIN_PY')
 
 
 def _ns(module_run=None, server_ip=None):

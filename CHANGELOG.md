@@ -4,6 +4,70 @@ All notable changes to infra-TAK, newest first. Each entry opens with a plain-la
 
 Back to the [README](README.md).
 
+## v10.4.12-alpha — 2026-12-03 — Two-server TAK Server updates that finish on Rocky and RHEL, a hands-off switch per module, one sign-in for the TAK Server admin page and WebTAK
+
+**Headline: On Rocky and RHEL two-server setups, the TAK Server Update finishes and leaves TAK Server running. Two-server updates keep the database encrypted with a non-root SSH user and past a held package. New per-module hands-off switches, an opt-in single sign-on for the TAK Server admin page and WebTAK, and a "Never ban Starlink addresses" setting. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.4.12-alpha))
+
+**TAK Server updates.**
+- Rocky and RHEL two-server Update no longer stops at the database check, and TAK Server runs at the end.
+- Two-server 5.8 Update keeps the database encrypted when Server One's SSH user is not root, and installs past a held database package.
+- Update installs past a held `takserver` package and puts the hold back. Uninstall stops every TAK Server process.
+
+**Hands off and customization.**
+- A "Hands off" switch on the CloudTAK, TAK Portal and Authentik cards. Updates, Guard Dog and reboots leave that module alone.
+- CloudTAK can be built from your own fork and branch.
+
+**Sign-in.**
+- Opt-in button: one Authentik sign-in for the TAK Server admin page and WebTAK.
+- Recovery emails for akadmin and webadmin, and a switch for Authentik administrators in ATLAS.
+- Authentik on a second server: firewall, port and sign-in fixes.
+
+**CloudTAK and TAK Portal.**
+- CloudTAK stays at 14.5.2 until two 14.6 streaming bugs are fixed.
+- TAK Portal 2.1.3 can pass the CloudTAK token to 4 plugins. Video in CloudTAK keeps working after a Marketplace plugin install.
+
+**Security.**
+- Module secret files can no longer be read by other local accounts. New Hardened host control.
+- fail2ban: "Never ban Starlink addresses" setting.
+
+**Other fixes.**
+- Node-RED GeoJSON link feeds, MediaMTX 1.22.0, Redis 8.12.0, WebODM 4.1.0, PostGIS on a self-hosted database, and one relay for more than one box.
+
+**Known issues.**
+- If "Never ban Starlink addresses" is on, turn it off before you roll back. An older release keeps Starlink addresses never-banned until you update again.
+- Do not roll back to 10.4.8 or older on a server with newer Authentik data: Authentik's Redis keeps restarting. The rollback screen warns about it.
+- Adding a data feed to a mission fails on TAK Server 5.8. This is a TAK Server bug, not changed by this release.
+
+## v10.4.11-alpha — 2026-12-01 — Safer TAK Server, CloudTAK and TAK Portal updates, rollbacks that keep missions, Guard Dog login alerts
+
+**Headline: TAK Server, CloudTAK, TAK Portal and Authentik updates keep your data and report what really happened. A rollback to an older release no longer hides missions from users in groups. The MediaMTX editor patch keeps live streams running. Guard Dog emails you about a login that worked after failed guesses. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.4.11-alpha))
+
+**Updates keep your data.**
+- TAK Server Update on two servers restores the database connection settings and checks that TAK Server reached its database. RHEL, two-server and 5.8 updates take a backup, report failures and can resume.
+- The old "Last update failed" card on the TAK Server page clears when a new update starts.
+- CloudTAK Update copies the database first and never rolls back onto a database the new version changed. Old Docker build cache no longer blocks it.
+- TAK Portal Update never moves a newer version back. Authentik Update and Deploy check the version that really runs.
+- Update Now keeps the way back to the earlier version when you press it twice.
+
+**Rollback.**
+- A rollback to an older release no longer leaves users in groups without missions and data feeds. Update Now repairs a server that has this problem.
+- Rollback warns before it goes to a release that drops CloudTAK's Print route.
+
+**Video (MediaMTX).**
+- The Patch web editor keeps MediaMTX and live streams running when there is nothing to change. No SELinux denials on Rocky.
+- A remote MediaMTX editor keeps its ports after its own update. A share link set to never end is not cut at 24 hours.
+
+**Guard Dog and security.**
+- Guard Dog emails you about a login that worked after failed guesses, and when fail2ban fails.
+- Every copy of CoreConfig.xml stays private to TAK Server. A duplicate TAK Server user in the flat file and in LDAP is removed, which stops a CloudTAK log storm.
+
+**Other fixes.**
+- Node-RED configurator, Cesium Tiles, WebODM, MeshRelay transcribe, TAK Simulator and Federation Hub fixes.
+
+**Known issues.**
+- Do not roll back to 10.4.8 or older on a server with newer Authentik data: Authentik's Redis keeps restarting. The rollback screen warns about it.
+- Adding a data feed to a mission fails on TAK Server 5.8. This is a TAK Server bug, not changed by this release.
+
 ## v10.4.10-alpha — 2026-11-27 — MeshRelay push-to-talk module, safer updates and rollbacks, quiet fail2ban emails
 
 **Headline: Adds MeshRelay, a push-to-talk voice server, as a new module. Updates and rollbacks no longer put an older version over newer data. fail2ban no longer emails you for every bot it bans. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.4.10-alpha))

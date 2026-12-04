@@ -186,7 +186,7 @@ def test_the_target_version_cannot_be_read_so_the_record_is_made_as_before(tmp_p
 def test_update_now_saves_the_record_after_the_fetch_and_before_the_checkout():
     """Order in the source: the save sits between the pre-check and the checkout."""
     import test_update_now_preflight_ops1329 as t
-    src = t._lift(['update_apply'], [])[0]
+    src = t._lift(['_update_apply_run'], [])[0]
     save = src.index("_s['console_rollback'] = _console_rollback_snapshot(")
     pre = src.index('_update_preflight_tree(console_dir, target_ref')
     co = src.index("checkout = _git(['checkout', '--force', target_ref]")

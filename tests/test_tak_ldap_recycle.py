@@ -330,6 +330,10 @@ class Box:
             if self.messaging_restart == 'unavailable':
                 return subprocess.CompletedProcess(cmd, 5, stdout='', stderr='Unit takserver-messaging.service not found.\n')
             self.ports_up_at = self.t + 60
+            if self.messaging_restart == 'offline':
+                # the client is gone when messaging comes back (a phone that went offline): no proof either way
+                self.subs = [x for x in self.subs if not (x['_cn'] in self.ldap_users and self.ldap_users[x['_cn']]
+                                                          and not [g for g in x['groups'] if g['name'] != '__ANON__'])]
             if self.messaging_restart == 'fixes':
                 self.stuck_cache.clear()
                 for old in [x for x in self.subs if x['_cn'] in self.ldap_users and self.ldap_users[x['_cn']]
@@ -413,6 +417,7 @@ class Box:
             'TAK_CONTAINER': 'takserver',
             '_coreconfig_has_ldap': lambda: box.coreconfig,
             'load_settings': lambda: box.settings,
+            '_remote_authentik_cfg': lambda: None,       # ops #1613: Authentik is on this box
             'save_settings': lambda s: box.settings.update(s),
             '_get_authentik_env_value': lambda s, k: SA_PASS if k == 'AUTHENTIK_BOOTSTRAP_LDAPSERVICE_PASSWORD' else None,
             '_ensure_ldapsearch': lambda: True,
@@ -448,11 +453,11 @@ class Box:
                   '_TAK_STUCK_MASS_DEADLINE_S'):   # ops #1039
             if re.search(r'^%s = \d+' % c, APP, re.M):
                 ns[c] = _const(c)
-        ns['_tak_groupless'] = {'tak_start': None, 'seen': {}, 'dropped': {}, 'refused': set(), 'futile': {}}
+        ns['_tak_groupless'] = {'tak_start': None, 'seen': {}, 'dropped': {}, 'refused': set()}
         ns['_tak_ldap_recycle_lock'] = threading.Lock()
         for name in ('_epoch_from_rfc3339', '_docker_started_epoch', '_tak_started_epoch', '_tak_wait_ready', '_tak_api_only_restart',
                      '_tak_ldap_recycle_request', '_tak_recycle_after_ldap_outage',
-                     '_authentik_ldap_sa_group_probe', '_authentik_ldap_sa_groups_settle',
+                     '_ldap_outpost_url', '_authentik_ldap_sa_group_probe', '_authentik_ldap_sa_groups_settle',
                      '_ldap_filter_escape', '_ldap_users_tak_groups', '_ldap_users_tak_group_counts',
                      '_tak_file_users', '_subscription_num',
                      '_tak_device_usernames', '_tak_client_sessions', '_tak_client_sessions_wait',
@@ -460,9 +465,11 @@ class Box:
                      '_tak_api_user_check_once', '_tak_api_user_check',
                      '_ldap_outpost_tak_searches', '_tak_api_check_stuck',
                      '_tak_messaging_only_restart', '_tak_messaging_restart_claim', '_tak_messaging_restart_unclaim',
+                     '_tak_futile_get', '_tak_futile_update', '_tak_futile_skip',
                      '_tak_groupless_clients_check',
                      '_tak_groupless_escalate', '_tak_wait_groups_back', '_ak_log_names'):
             if name in ('_tak_api_only_restart', '_tak_messaging_only_restart', '_tak_messaging_restart_claim',
+                        '_tak_futile_get', '_tak_futile_update', '_tak_futile_skip',
                         '_tak_groupless_clients_check', '_tak_groupless_escalate', '_tak_wait_groups_back', '_tak_messaging_restart_unclaim', '_ak_log_names') \
                     and f'def {name}(' not in APP:
                 continue   # ops #1039: absent on the base code, so the new tests fail on their own asserts

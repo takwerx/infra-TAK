@@ -162,7 +162,7 @@ def test_eslint_failure_still_says_eslint():
 
 def _note():
     tree = ast.parse(APP)
-    src = '\n\n'.join([_const('_CT_REPEATABLE_CAUSES')] + [
+    src = '\n\n'.join([_const('_CT_REPEATABLE_CAUSES'), _const('_CT_PLUGIN_STEP_PREFIX')] + [
         ast.get_source_segment(APP, n) for n in tree.body
         if isinstance(n, ast.FunctionDef) and n.name == '_cloudtak_update_failed_note'])
     ns = {}

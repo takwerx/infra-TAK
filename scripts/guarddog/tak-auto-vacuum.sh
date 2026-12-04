@@ -142,6 +142,16 @@ if [ "$TWO_SERVER_MODE" = "1" ]; then
   fi
 fi
 
+# ops #1486: TAK's database is on a managed / external host (Azure, RDS) and Guard Dog has no
+# SSH path to it. A leftover local PostgreSQL on this box is NOT the database TAK uses: the
+# check below passes on it and the VACUUM would run on, and the size notice would measure, the
+# wrong cluster. Stand down like tak-retention-guard.sh does. The `type` guard keeps this
+# script working next to an older lib during an update.
+if [ "$TWO_SERVER_MODE" != "1" ] && type gd_db_is_managed >/dev/null 2>&1 && gd_db_is_managed; then
+  log_line "Auto-VACUUM: TAK's database is on $(gd_db_host | tr -cd 'A-Za-z0-9._:-'), not this box, and Guard Dog has no SSH access to it; nothing was checked or vacuumed, skipped (clean)"
+  exit 0
+fi
+
 # v10.1.4 (WS5b): LOCAL mode is also a clean skip when this host has no postgres
 # at all (no unix user or no psql binary) — a box whose CoT DB lives elsewhere
 # but whose split config was lost (test8 2026-07-18: tak_deployment missing from

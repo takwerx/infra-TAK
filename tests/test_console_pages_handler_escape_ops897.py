@@ -322,6 +322,9 @@ def test_rollback_message_from_the_server_is_text(reply_key):
 
 
 def test_update_messages_from_the_server_are_escaped():
-    src = _function(_read('templates/console.html'), 'applyUpdate')
-    assert "'+d.restart_message+'" not in src and "'+d.workaround+'" not in src
-    assert 'escapeHtml(d.restart_message)' in src and 'escapeHtml(d.workaround)' in src
+    # ops #905: the page shows the server's text from applyUpdate() and from _updateFail() (the
+    # follow-up on the status route); neither may put it into HTML unescaped.
+    html = _read('templates/console.html')
+    src = _function(html, 'applyUpdate') + _function(html, '_updateFail')
+    assert "'+d.restart_message+'" not in src and "'+d.workaround+'" not in src and "'+workaround+'" not in src
+    assert 'escapeHtml(d.workaround)' in src and 'escapeHtml(workaround)' in src

@@ -184,8 +184,11 @@ def _host(monkeypatch, remote, unit=BASE_UNIT):
     h.files[UNIT] = unit
     exec(compile(_fn('_mediamtx_editor_unit_for_patch'), 'app.py', 'exec'), h.ns)
     exec(compile(_fn('_mediamtx_editor_unit_with_prestart'), 'app.py', 'exec'), h.ns)
+    # ops #1504: the helper that adds the remote unit lines
+    exec(compile(_fn('_mediamtx_remote_unit_prestart_sh'), 'app.py', 'exec'), h.ns)
     h.ns.update({'_MEDIAMTX_TRUSTED_PROXIES_KEY': KEY, '_MEDIAMTX_EDITOR_PRESTART':
                  'ExecStartPre=-/usr/bin/python3 /opt/mediamtx-webeditor/ensure_overlay.py',
+                 '_MEDIAMTX_EDITOR_REMOTE_ENV': 'Environment=MEDIAMTX_EDITOR_REMOTE=1',
                  '_mediamtx_editor_trusted_proxies': lambda s, c: '127.0.0.1,::1'})
     return h
 
@@ -218,6 +221,8 @@ def test_remote_patch_still_edits_the_unit_with_sed_over_ssh(monkeypatch):
     assert len(cmd) == 1
     assert "sed -i 's|^ExecStartPre=/usr/bin/python3|ExecStartPre=-/usr/bin/python3|'" in cmd[0]
     assert f"^Environment={KEY}=" in cmd[0] and cmd[0].startswith('mv /tmp/ensure_overlay.py')
+    # ops #1504: and gives it the pre-start and the remote flag, so its own Update keeps port 5080
+    assert "grep -q 'ensure_overlay.py'" in cmd[0] and 'Environment=MEDIAMTX_EDITOR_REMOTE=1' in cmd[0]
     assert not [w for w in h.writes if w[0] == UNIT]                      # nothing written by the console
 
 
