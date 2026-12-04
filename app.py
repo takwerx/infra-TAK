@@ -6491,6 +6491,20 @@ def _detect_modules_uncached():
             'route': _wz_desc['route'], 'priority': _wz_desc['priority'], 'conflicts': [],
             'requires_modules': list(_wz_desc.get('requires_modules') or [])}
 
+    # Wazuh server — registry-resident (modules/wazuh_server.py), ops #1421 phase 2a. Installed
+    # means the three containers (or the saved install) are there, never just a folder.
+    _ws_desc = mod_registry.MODULES.get('wazuh_server')
+    if _ws_desc:
+        try:
+            _ws_state = _ws_desc['detect'](mod_registry.get_ctx())
+        except Exception:
+            _ws_state = {}
+        modules['wazuh_server'] = {'name': _ws_desc['name'],
+            'installed': bool(_ws_state.get('installed')), 'running': bool(_ws_state.get('running')),
+            'description': _ws_desc['description'], 'icon': _ws_desc['icon'],
+            'route': _ws_desc['route'], 'priority': _ws_desc['priority'], 'conflicts': [],
+            'requires_modules': list(_ws_desc.get('requires_modules') or [])}
+
     # TAK Client Feed — registry-resident (modules/clientfeed.py), v10.1.76.
     # Tile identity + probes come from the descriptor, not an inline block.
     _ef_desc = mod_registry.MODULES.get('clientfeed')
@@ -7201,6 +7215,9 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
     wzm = modules.get('wazuh', {})
     if wzm.get('installed'):
         parts.append(link('/wazuh', '<span class="nav-icon" style="font-size:22px;line-height:1;display:block">\U0001F6E1</span><span>Wazuh agent</span>', 'Wazuh agent'))
+    wsm = modules.get('wazuh_server', {})
+    if wsm.get('installed'):
+        parts.append(link('/wazuh-server', '<span class="nav-icon" style="font-size:22px;line-height:1;display:block">\U0001F6F0</span><span>Wazuh server</span>', 'Wazuh server'))
     cf = modules.get('clientfeed', {})
     if cf.get('installed'):
         parts.append(link('/clientfeed', '<img src="/static/logos/tak-client-skittle.png" alt="" class="nav-icon" style="height:22px;width:22px;object-fit:contain;display:block"><span>TAK Client Feed</span>', 'TAK Client Feed'))
@@ -35638,6 +35655,7 @@ _MODULE_UPDATE_ROWS = (
     ('meshrelay', 'MeshRelay', None, False, 'MeshRelay page → Update.'),
     # ops #1421 (Security #1422 C10): gated, so it is mailed only for the version infra-TAK pins
     ('wazuh', 'Wazuh agent', None, True, 'Wazuh agent page → Update.'),
+    ('wazuh_server', 'Wazuh server', None, True, 'Wazuh server page → Update.'),
 )
 
 
@@ -35667,6 +35685,8 @@ def _module_update_info(key):
         return mod_registry.meshrelay.get_version_info(mod_registry.get_ctx())
     if key == 'wazuh':
         return mod_registry.wazuh.get_version_info(mod_registry.get_ctx())
+    if key == 'wazuh_server':
+        return mod_registry.wazuh_server.get_version_info(mod_registry.get_ctx())
     return {}
 
 
@@ -52072,6 +52092,8 @@ def get_all_module_versions():
         _set('meshrelay', lambda: mod_registry.meshrelay.get_version_info(mod_registry.get_ctx()))
     if modules.get('wazuh', {}).get('installed'):
         _set('wazuh', lambda: mod_registry.wazuh.get_version_info(mod_registry.get_ctx()))
+    if modules.get('wazuh_server', {}).get('installed'):
+        _set('wazuh_server', lambda: mod_registry.wazuh_server.get_version_info(mod_registry.get_ctx()))
     if modules.get('netbird', {}).get('installed'):
         _set('netbird', _get_netbird_version_info)
     if modules.get('remote_assist', {}).get('installed'):
@@ -73844,6 +73866,25 @@ def _wazuh_agent_op(req, timeout=900):
     except _b.Denied as _d:
         return {'ok': False, 'code': 'DENIED', 'error': str(_d)}
     return _b._do_wazuh_agent(req)
+
+
+def _wazuh_server_op(req, timeout=900):
+    """ops #1421 phase 2a: one call to the broker's `wazuh_server` op (Security #1422 G2). Same
+    shape as _wazuh_agent_op: the broker socket on a non-root console; a root console with no
+    broker runs the same gate (_check_wazuh_server then _do_wazuh_server) in this process."""
+    if _broker_socket_present():
+        return _broker_request(req, timeout=timeout)
+    if os.geteuid() != 0:
+        return {'ok': False, 'error': 'The infra-TAK broker is not running, so the Wazuh server cannot be managed.'}
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location('takwerx_broker_inproc', _BROKER_SOURCE)
+    _b = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_b)
+    try:
+        _b._check_wazuh_server(req)
+    except _b.Denied as _d:
+        return {'ok': False, 'code': 'DENIED', 'error': str(_d)}
+    return _b._do_wazuh_server(req)
 
 
 _BROKER_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'broker', 'takwerx_broker.py')
@@ -127489,6 +127530,17 @@ def run_full_uninstall():
             plog(f"⚠ MeshRelay removal error (non-fatal): {e}")
         plog("✓ MeshRelay removed")
 
+        # 1b2. Wazuh server — ops #1421 phase 2a: containers, port guard and sysctl file removed. The alert
+        # history goes too, because the whole box is being wiped (typed words come from this very action).
+        if mod_registry.MODULES.get('wazuh_server') and modules.get('wazuh_server', {}).get('installed'):
+            plog("━━━ Wazuh server ━━━")
+            try:
+                mod_registry.uninstall_module('wazuh_server', log_fn=plog,
+                                              params={'purge': True, 'confirm': mod_registry.wazuh_server.CONFIRM_PURGE})
+                plog("✓ Wazuh server removed")
+            except Exception as e:
+                plog(f"⚠ Wazuh server removal error (non-fatal): {e}")
+
         # 1b3. Wazuh agent — ops #1421: purge through the broker op (modules/wazuh.py).
         if mod_registry.MODULES.get('wazuh') and modules.get('wazuh', {}).get('installed'):
             plog("━━━ Wazuh agent ━━━")
@@ -142820,6 +142872,7 @@ _MODULE_CTX = {
     # the firewall "closed to the outside" call (ufw deny / firewalld remove)
     '_ensure_meshrelay_account': _ensure_meshrelay_account,
     '_wazuh_agent_op': _wazuh_agent_op,     # ops #1421
+    '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
     '_fw_deny': _fw_deny,
     '_deregister_authentik_proxy_app': _deregister_authentik_proxy_app,
@@ -143181,6 +143234,24 @@ def wazuh_page():
                            wz_pin_problem=wz.pin_problem(mod_registry.get_ctx()),
                            wz_warning=wz.CARD_WARNING, wz_transport=wz.TRANSPORT_NOTE, wz_scope=wz.SCOPE_NOTE,
                            wz_default_name=wz.default_agent_name(),
+                           deploying=_job.get('running', False), version=VERSION)
+
+@app.route('/wazuh-server')
+@login_required
+def wazuh_server_page():
+    """Wazuh server page (ops #1421 phase 2a)."""
+    from flask import abort
+    if not mod_registry.MODULES.get('wazuh_server'):
+        abort(404)
+    settings = load_settings()
+    modules = detect_modules()
+    ws = mod_registry.wazuh_server
+    _job = mod_registry.job_state('wazuh_server')
+    return render_template('wazuh_server.html', settings=settings, modules=modules,
+                           wsrv=modules.get('wazuh_server', {}),
+                           ws_default_server=ws.default_server(mod_registry.get_ctx()),
+                           ws_scope=ws.SCOPE_NOTE, ws_disk_note=ws.DISK_NOTE, ws_other=ws.OTHER_SERVER_NOTE,
+                           ws_pin=ws.PIN_VERSION, ws_confirm=ws.CONFIRM_PURGE,
                            deploying=_job.get('running', False), version=VERSION)
 
 try:
