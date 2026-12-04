@@ -168,9 +168,11 @@ class Box:
         raise AssertionError('unexpected docker call: %r' % (a,))
 
 
-def run_update(box, monkeypatch, home, channel='main', dev_latest=None, store=None, files=None):
+def run_update(box, monkeypatch, home, channel='main', dev_latest=None, store=None, files=None, vetted=None):
     """`store` is the console's settings.json (kept across presses by passing the same dict);
-    `files` maps a root-owned path to the text `_read_priv` returns for it."""
+    `files` maps a root-owned path to the text `_read_priv` returns for it; `vetted` stands in for
+    AUTHENTIK_VETTED_RELEASE (ops #1751: the dev-channel cap of ops #1742 stops a move to a new family
+    until the pin itself moves, so a family-move test moves the pin too)."""
     monkeypatch.setenv('HOME', str(home))
     steps = []
     store = {} if store is None else store
@@ -240,6 +242,8 @@ def run_update(box, monkeypatch, home, channel='main', dev_latest=None, store=No
         'STACK_BACKUP_DIR': '/var/lib/infratak-backups',
     }
     exec(compile('\n\n'.join(PARTS[n] for n in sorted(PARTS)), 'app.py', 'exec'), ns)
+    if vetted:
+        ns['AUTHENTIK_VETTED_RELEASE'] = vetted
     rv = ns['authentik_control']()
     if isinstance(rv, tuple):
         return rv[0], rv[1], steps

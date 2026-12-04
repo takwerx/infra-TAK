@@ -81,7 +81,7 @@ class MovingBox(base.Box):
 
 
 def press(box, monkeypatch, home, store, files=None):
-    return base.run_update(box, monkeypatch, home, channel='dev', dev_latest=NEW, store=store, files=files)
+    return base.run_update(box, monkeypatch, home, channel='dev', dev_latest=NEW, store=store, files=files, vetted=NEW)
 
 
 # ── 1. the failed-move message ────────────────────────────────────────────────
