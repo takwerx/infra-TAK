@@ -315,10 +315,10 @@ def _target(installed, latest, channel='dev'):
     ('2026.5.7', '2026.11.0', VETTED),          # skips 2026.8 today
     ('2026.5.9', '2026.11.0', VETTED),
     ('2026.2.2', '2026.11.0', STEP),            # 2026.2 -> the 2026.5 step first (unchanged)
-    ('2026.8.4', '2026.11.0', '2026.11.0'),     # one family ahead: straight there (unchanged)
-    ('2026.8.7', '2026.11.0', '2026.11.0'),
+    ('2026.8.4', '2026.11.0', VETTED),          # ops #1742: dev stops at the vetted family until 2026.11 passes
+    ('2026.8.7', '2026.11.0', VETTED),
     ('2026.5.7', '2026.8.9', '2026.8.9'),       # latest is the next family: unchanged
-    (None, '2026.11.0', '2026.11.0'),           # fresh database: straight there
+    (None, '2026.11.0', VETTED),                # ops #1742: a fresh dev install is capped too
 ])
 def test_dev_channel_passes_through_the_vetted_family(installed, latest, expected):
     assert _target(installed, latest) == expected
