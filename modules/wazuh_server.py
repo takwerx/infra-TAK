@@ -44,9 +44,10 @@ from . import wazuh as _agent
 KEY = 'wazuh_server'
 SETTINGS_KEY = 'wazuh_server'
 PIN_VERSION = '4.14.11'
-REVISION = 2                 # bumped when the broker's template changes; Update re-applies it
+REVISION = 3                 # bumped when the broker's template changes; Update re-applies it
 #   1 = first 2a build; 2 = Security W2 to W6 and W5 changed the compose file (capabilities, label) and
 #   the manager config (update_check no). A box installed at 1 is offered Update and gets both.
+#   3 = the raw PREROUTING guard matches new connections only (--tcp-flags SYN,RST,ACK SYN); Update swaps the old jump.
 IMAGES = ('indexer', 'manager', 'dashboard')     # the broker owns the digests; these are its names
 HOME = '/opt/infratak-wazuh'
 

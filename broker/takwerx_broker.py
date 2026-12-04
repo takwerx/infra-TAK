@@ -8144,7 +8144,16 @@ def _wsrv_raw_rule(port, chain):
     """The raw PREROUTING jump (a string for the script, split for a direct iptables call). `raw` PREROUTING
     runs before NAT and before Docker's FORWARD rules, on the port the stranger asked for. `! -i lo`: the agent
     on this server, and anything else that starts on the box, comes in on lo and is exempt, as it always was
-    (DOCKER-USER never saw it)."""
+    (DOCKER-USER never saw it). `--tcp-flags SYN,RST,ACK SYN`: only a packet that asks for a NEW connection.
+    `raw` runs before connection tracking, so a match on the port alone would also take the reply packets of an
+    outgoing connection that leaves from this source port (Security, ops #1422; same form as the other modules'
+    port guards, infra-TAK PR 921). https://man7.org/linux/man-pages/man8/iptables-extensions.8.html (tcp)"""
+    return f'-p tcp --dport {int(port)} --tcp-flags SYN,RST,ACK SYN ! -i lo -j {_wsrv_raw_chain(chain)}'
+
+
+def _wsrv_raw_rule_old(port, chain):
+    """The jump of the first 2a builds (the port alone). Only used to take it away: a box that got the guard
+    in that form is offered Update (REVISION 3), and the script must not leave both forms in the chain."""
     return f'-p tcp --dport {int(port)} ! -i lo -j {_wsrv_raw_chain(chain)}'
 
 
@@ -8179,6 +8188,9 @@ def _wsrv_guard_files(ev_ips, enr_ips):
         lines.append(f'iptables -w -t raw -A {rc} -j DROP || exit 1')
         r = _wsrv_raw_rule(port, chain)
         lines.append(f'iptables -w -t raw -C PREROUTING {r} 2>/dev/null || iptables -w -t raw -I PREROUTING {r} || exit 1')
+        # the earlier form (port alone) goes only after the new one is in, so there is no gap
+        o = _wsrv_raw_rule_old(port, chain)
+        lines.append(f'while iptables -w -t raw -C PREROUTING {o} 2>/dev/null; do iptables -w -t raw -D PREROUTING {o} || break; done')
     script = '\n'.join(lines) + '\n'
     unit = ('[Unit]\n'
             'Description=infra-TAK Wazuh server port guard: only listed addresses reach ports 1514 and 1515\n'
@@ -8772,6 +8784,7 @@ def _wsrv_remove_guard():
         m = ['-p', 'tcp', '-m', 'conntrack', '--ctorigdstport', str(port), '--ctdir', 'ORIGINAL', '-j', chain]
         _wazuh_run(['iptables', '-w', '-D', 'DOCKER-USER'] + m, 30)
         _wazuh_run(['iptables', '-w', '-t', 'raw', '-D', 'PREROUTING'] + _wsrv_raw_rule(port, chain).split(), 30)
+        _wazuh_run(['iptables', '-w', '-t', 'raw', '-D', 'PREROUTING'] + _wsrv_raw_rule_old(port, chain).split(), 30)
         _wazuh_run(['iptables', '-w', '-t', 'raw', '-F', _wsrv_raw_chain(chain)], 30)
         _wazuh_run(['iptables', '-w', '-t', 'raw', '-X', _wsrv_raw_chain(chain)], 30)
         _wazuh_run(['iptables', '-w', '-F', chain], 30)

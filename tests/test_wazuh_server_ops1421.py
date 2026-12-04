@@ -268,8 +268,8 @@ def test_the_guard_lets_only_the_listed_addresses_through_and_drops_the_rest():
     assert '--ctorigdstport 1514' in script and '--ctorigdstport 1515' in script
     assert 'DOCKER-USER' in script and ev
     # Security W2: the same allow-list sits in raw PREROUTING (a firewalld reload makes Docker skip DOCKER-USER); lo is exempt
-    assert 'iptables -w -t raw -I PREROUTING -p tcp --dport 1514 ! -i lo -j INFRATAK-WAZUHEV-RAW' in script
-    assert 'iptables -w -t raw -I PREROUTING -p tcp --dport 1515 ! -i lo -j INFRATAK-WAZUHENR-RAW' in script
+    assert 'iptables -w -t raw -I PREROUTING -p tcp --dport 1514 --tcp-flags SYN,RST,ACK SYN ! -i lo -j INFRATAK-WAZUHEV-RAW' in script
+    assert 'iptables -w -t raw -I PREROUTING -p tcp --dport 1515 --tcp-flags SYN,RST,ACK SYN ! -i lo -j INFRATAK-WAZUHENR-RAW' in script
     assert 'iptables -w -t raw -A INFRATAK-WAZUHEV-RAW -s 10.0.0.5 -j RETURN' in script
     assert 'iptables -w -t raw -A INFRATAK-WAZUHENR-RAW -s 10.0.0.7 -j RETURN' in script
     assert 'iptables -w -t raw -A INFRATAK-WAZUHEV-RAW -j DROP' in script and 'iptables -w -t raw -A INFRATAK-WAZUHENR-RAW -j DROP' in script
@@ -589,7 +589,7 @@ def test_a_missing_raw_jump_alone_counts_as_a_missing_guard_and_is_put_back(tree
     st = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})
     assert st['guard_repaired'] is True and st['guard_rules_missing'] == [] and st['problems'] == []
     script = open(B.WSRV_GUARD_SCRIPT).read()
-    assert '-t raw -I PREROUTING -p tcp --dport 1514 ! -i lo -j INFRATAK-WAZUHEV-RAW' in script
+    assert '-t raw -I PREROUTING -p tcp --dport 1514 --tcp-flags SYN,RST,ACK SYN ! -i lo -j INFRATAK-WAZUHEV-RAW' in script
 
 
 @pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
@@ -825,6 +825,8 @@ def test_the_guard_removal_undoes_exactly_the_jumps_the_guard_made(tree):
     flat = [' '.join(c) for c in tree.calls]
     for chain, port in (('INFRATAK-WAZUHEV', 1514), ('INFRATAK-WAZUHENR', 1515)):
         assert any(f'-D DOCKER-USER -p tcp -m conntrack --ctorigdstport {port} --ctdir ORIGINAL -j {chain}' in c for c in flat)
+        assert any(f'-t raw -D PREROUTING -p tcp --dport {port} --tcp-flags SYN,RST,ACK SYN ! -i lo -j {chain}-RAW' in c for c in flat)
+        # a box that got the first 2a form (the port alone) has that jump taken away too
         assert any(f'-t raw -D PREROUTING -p tcp --dport {port} ! -i lo -j {chain}-RAW' in c for c in flat)
         assert any(f'-t raw -F {chain}-RAW' in c for c in flat) and any(f'-t raw -X {chain}-RAW' in c for c in flat)
         assert any(f'-F {chain}' in c for c in flat) and any(f'-X {chain}' in c for c in flat)
@@ -865,3 +867,32 @@ def test_a_changed_template_recreates_only_the_container_it_belongs_to():
     import hashlib
     assert labels['wazuh.manager'] == hashlib.sha256(B._wsrv_ossec_conf().encode()).hexdigest()[:16]
     assert labels['wazuh.indexer'] == hashlib.sha256(B._wsrv_opensearch_yml().encode()).hexdigest()[:16]
+
+
+def test_raw_guard_matches_new_connections_only_and_swaps_the_earlier_form():
+    """Security (ops #1422, Dec 4): `raw` PREROUTING runs before connection tracking, so a rule on the port alone also
+    drops the reply packets of an outgoing connection that leaves from that source port. The jump matches packets that
+    ask for a NEW connection (SYN, not ACK, not RST), the same form as infra-TAK PR 921. A box that got the first form is
+    offered Update (REVISION 3); the script puts the new jump in first and then removes the old one, so there is no gap and
+    the chain never holds both."""
+    script, _unit = B._wsrv_guard_files(['10.0.0.5'], ['10.0.0.7'])
+    lines = script.splitlines()
+    for port, chain in ((1514, 'INFRATAK-WAZUHEV'), (1515, 'INFRATAK-WAZUHENR')):
+        new = f'-p tcp --dport {port} --tcp-flags SYN,RST,ACK SYN ! -i lo -j {chain}-RAW'
+        old = f'-p tcp --dport {port} ! -i lo -j {chain}-RAW'
+        assert B._wsrv_raw_rule(port, chain) == new and B._wsrv_raw_rule_old(port, chain) == old
+        ins = [i for i, l in enumerate(lines) if f'-t raw -I PREROUTING {new}' in l]
+        dele = [i for i, l in enumerate(lines) if f'-t raw -D PREROUTING {old}' in l]
+        assert len(ins) == 1 and len(dele) == 1 and ins[0] < dele[0], 'the new jump must be in before the old one goes'
+        # the only jump left in the chain after the old one is removed is the new form
+        assert not [l for l in lines if '-I PREROUTING' in l and old in l]
+
+
+def test_the_update_check_line_and_the_revision_move_together():
+    """Security (ops #1422): the manager config must say `<update_check>no</update_check>` (off the call to
+    cti.wazuh.com), and a box installed before that line was in the config is offered Update, which needs a higher
+    REVISION. This fails if the rendered ossec.conf loses the line, or if the line is there and REVISION stayed at 1."""
+    conf = B._wsrv_ossec_conf()
+    assert '<update_check>no</update_check>' in conf and 'update_check>yes' not in conf
+    from modules import wazuh_server as S
+    assert S.REVISION >= 3, 'the rendered config or guard changed: a box installed earlier must be offered Update'
