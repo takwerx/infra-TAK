@@ -86,6 +86,10 @@ elif args[:1] == ['exec']:
             print('1; TABLE public %%s authentik' %% t)
         if data['migrations']:
             print('2; TABLE DATA public django_migrations authentik')
+        # A real Authentik dump lists thousands of entries AFTER the first match. `echo | grep -q` then
+        # quits early, echo gets SIGPIPE and `pipefail` fails the check (found on a real box, ops #1751).
+        for i in range(30000):
+            print('%%d; 1259 %%d TABLE public pad_table_%%d authentik' %% (i + 10, i + 20000, i))
     else:
         r = pg.run(['docker'] + args, stdin=sys.stdin.buffer, text=True)
         sys.stdout.write(r.stdout or '')

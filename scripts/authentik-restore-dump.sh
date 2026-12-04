@@ -78,7 +78,8 @@ if [ "$KEEP_TAG" = 0 ]; then
   [[ "$TAG" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,3}(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]] || die "not an Authentik version: $TAG"
 fi
 
-docker ps --filter "name=^${PG}$" --format '{{.Names}}' | grep -qx "$PG" || die "the database container $PG is not running. Start it first: cd <authentik folder> && docker compose up -d postgresql"
+RUNNING=$(docker ps --filter "name=^${PG}$" --format '{{.Names}}')
+[ "$RUNNING" = "$PG" ] || die "the database container $PG is not running. Start it first: cd <authentik folder> && docker compose up -d postgresql"
 PGUSER=$(docker exec "$PG" printenv POSTGRES_USER) ; PGDB=$(docker exec "$PG" printenv POSTGRES_DB)
 [[ "$PGUSER" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && "$PGDB" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "odd database name or role in the container"
 
@@ -89,9 +90,11 @@ fi
 
 say "checking the dump $REAL"
 TOC=$(docker exec -i "$PG" pg_restore --list < "$REAL") || die "pg_restore cannot read this dump"
-echo "$TOC" | grep -q 'django_migrations' || die "this does not look like an Authentik dump (no django_migrations table)"
+# A here-string, not `echo | grep -q`: grep -q quits at the first match, echo then gets SIGPIPE, and
+# `pipefail` turns that into a failed check on a big dump (found on a real box, ops #1751).
+grep -q 'django_migrations' <<< "$TOC" || die "this does not look like an Authentik dump (no django_migrations table)"
 SIZE=$(stat -c %s "$REAL")
-echo "   $(echo "$TOC" | grep -c .) entries, $((SIZE / 1024)) KB, taken by Authentik ${TAG:-(tag not changed)}"
+echo "   $(grep -c . <<< "$TOC") entries, $((SIZE / 1024)) KB, taken by Authentik ${TAG:-(tag not changed)}"
 
 FREE_KB=$(df -Pk "$ROOT" | awk 'NR==2 {print $4}')
 NEED_KB=$(( (SIZE * 4) / 1024 + 262144 ))
@@ -111,7 +114,8 @@ This will REPLACE the Authentik database ($PGDB) with the dump:
   Authentik is stopped for a few minutes. TAK sign-in through Authentik stops meanwhile.
 EOF
 if [ "$YES" != 1 ]; then
-  read -r -p "Type 'restore' to go on: " ANSWER
+  ANSWER=""
+  read -r -p "Type 'restore' to go on: " ANSWER || true
   [ "$ANSWER" = restore ] || die "stopped. Nothing was changed."
 fi
 
