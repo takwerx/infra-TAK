@@ -127,6 +127,15 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-02 on a fresh-install two-VM pair (AWS Ubuntu 22.04, TAK 5.7-RELEASE43 core and database; Server One's SSH user a non-root user with `NOPASSWD: ALL`): the console's Update TAK Server with the 5.8-RELEASE105 core and database packages took the guided two-server migration; the new PostgreSQL 18 cluster ended with `ssl = on` and TAK Server held 4 TLS connections to it.
 - Not tested: the RHEL layout (`/var/lib/pgsql/N/data`), which uses `pg_upgrade` directly and the same file modes.
 
+## MediaMTX 1.22.1: the WebRTC audio panic (ops #1743)
+
+**Source (official):** the v1.22.1 release notes (https://github.com/bluenviron/mediamtx/releases/tag/v1.22.1) and `git compare v1.22.0...v1.22.1` (3 commits; the only code change is `internal/protocols/webrtc/inbound_track.go`, the audio RTP reorder buffer size 5 -> 4, a power of two; upstream #6607, #6329).
+
+- ✅ verified 2026-12-03 on a fresh-install ubuntu-22.04 box and on aws-arm (aarch64): a throwaway MediaMTX with `webrtc: yes` and an aiortc Opus audio publisher (WHIP) over a lossy, reordering UDP link (`tc netem` on `lo`, UDP only: delay 20ms +-15ms, loss 5%, reorder 30%) PANICS on v1.22.0 (nil pointer in `rtpreceiver.(*Receiver).ProcessPacket2`, called from `webrtc.(*InboundTrack).start`, `inbound_track.go:425`; process exit code 2) in 3 of 3 runs on x86 and 1 of 1 on ARM64, and v1.22.1 stays up for the whole run in 3 of 3 x86 and 2 of 2 ARM64 runs. Recipe: `work/ops/infra-TAK-1743-scripts/lossy.sh` and `whip_audio.py` (ops workspace).
+- ✅ verified 2026-12-03: infra-TAK's MediaMTX config (both deploy templates in `app.py`), the TVR image's `mediaMTX.yml` and the standalone mediamtx-installer Ubuntu script all ship `webrtc: no`. A stock box does not listen on the WebRTC port, so the crash is reachable only on a box where the operator turned WebRTC on.
+- ✅ verified 2026-12-03 (fresh-install ubuntu-22.04 and rocky-9 with SELinux Enforcing, real upstream binaries, infra-TAK config, stream running): the editor's Upgrade installs v1.22.1 and Rollback restores the earlier binary from v1.22.0 (both platforms), v1.21.4 and v1.19.3 (Ubuntu); the config file is byte-identical after each; recordings made before an Upgrade stay and recording goes on after it.
+- ✅ verified 2026-12-03: a TVR box built on v1.22.0 shows `security_update` once the console is on the commit that pins v1.22.1, and the console's TVR Update rebuilds the image on v1.22.1 and clears the flag.
+
 ## MediaMTX 1.22.0: what a customer's config and our readers meet (ops #1643)
 
 **Source (official):** the v1.22.0 release notes (https://github.com/bluenviron/mediamtx/releases/tag/v1.22.0) and the source at the v1.21.4 and v1.22.0 tags (`internal/conf/conf.go`, `internal/conf/path.go`, `internal/core/path.go`, `api/openapi.yaml`).
