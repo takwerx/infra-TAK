@@ -163,10 +163,15 @@ docker exec "$PG" psql -U "$PGUSER" -d postgres -v ON_ERROR_STOP=1 \
 # ── 6. the tag, then start ───────────────────────────────────────────────────
 if [ "$KEEP_TAG" = 0 ]; then
   say "setting the Authentik tag to $TAG"
-  [ ! -f .env ] || sed -i -E "s/^([[:space:]]*AUTHENTIK_TAG[[:space:]]*=[[:space:]]*).*/\1$TAG/" .env
-  for f in docker-compose.yml compose.yml; do
-    [ ! -f "$f" ] || sed -i -E "s/AUTHENTIK_TAG:-[^}]+/AUTHENTIK_TAG:-$TAG/g" "$f"
-  done
+  # Rewrite in place (cat > file), never `sed -i`: the console user owns these files and must still own them.
+  retag() {  # retag FILE SED-EXPRESSION
+    [ -f "$1" ] || return 0
+    sed -E "$2" "$1" > "$1.restore-tmp" && cat "$1.restore-tmp" > "$1"
+    rm -f "$1.restore-tmp"
+  }
+  retag .env "s/^([[:space:]]*AUTHENTIK_TAG[[:space:]]*=[[:space:]]*).*/\\1$TAG/"
+  retag docker-compose.yml "s/AUTHENTIK_TAG:-[^}]+/AUTHENTIK_TAG:-$TAG/g"
+  retag compose.yml "s/AUTHENTIK_TAG:-[^}]+/AUTHENTIK_TAG:-$TAG/g"
 fi
 say "starting Authentik"
 docker compose up -d >/dev/null
