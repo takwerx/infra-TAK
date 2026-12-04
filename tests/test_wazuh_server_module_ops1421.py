@@ -270,6 +270,18 @@ def test_update_is_offered_only_for_an_older_pin_and_keeps_the_saved_choices(tmp
     assert S.update(c.ctx)['success'] is False and c.calls == []            # already current: nothing is sent
 
 
+def test_a_box_installed_before_the_update_check_was_turned_off_is_offered_the_update(tmp_path):
+    """Security W5 (ops #1421): a box installed at revision 1 has a manager config WITHOUT
+    `update_check no`; the page must offer Update (which rewrites the config and recreates only the
+    manager) even though the Wazuh version is the same."""
+    c = Console(tmp_path)
+    c.settings['wazuh_server'] = {'server': 'w.example.org', 'allow': ['10.0.0.5'], 'version': S.PIN_VERSION, 'revision': 1}
+    assert S.get_version_info(c.ctx)['update_available'] is True
+    assert S.update(c.ctx)['success'] is True
+    assert c.settings['wazuh_server']['revision'] == S.REVISION >= 2
+    assert S.get_version_info(c.ctx)['update_available'] is False
+
+
 def test_a_box_with_no_server_has_nothing_to_update(tmp_path):
     c = Console(tmp_path, settings={})
     assert S.get_version_info(c.ctx) == {'installed': False, 'version': '', 'latest': f'{S.PIN_VERSION}.{S.REVISION}',
