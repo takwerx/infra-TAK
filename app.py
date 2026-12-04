@@ -114550,6 +114550,74 @@ def _console_version_tuple(v):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
+_STACK_RESTORE_AK_COMPOSE_FILES = ('docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml')
+
+
+def _stack_restore_authentik_up(names, plog):
+    """Bring Authentik back after a full-stack Restore ON THE TAG THE RESTORED FILES NAME (ops #1752).
+
+    `docker start` only restarts the containers that already exist, so a box that moved to a newer
+    Authentik after the backup kept running the newer image on the older database: the compose file
+    said 2026.8.7, authentik-server-1 ran 2026.11.0 and migrated the restored data forward again
+    (box-proved, Ubuntu 22.04, Dec 3 2026). `docker compose up -d` in ~/authentik recreates every
+    container whose image differs, under the same compose lock the Update and Guard Dog take.
+    Then it checks what the server really runs, so a box can never LOOK restored while it is not.
+    Returns the list of failure names for the Restore result (empty on success). A remote Authentik
+    or a box with no compose file keeps `docker start` as before."""
+    ak_dir = os.path.expanduser('~/authentik')
+
+    def _docker_start():
+        bad = []
+        for n in names:
+            try:
+                subprocess.run(_sudo_wrap(['docker', 'start', n]), capture_output=True, timeout=120)
+            except Exception as e:
+                bad.append(f'start:{n}')
+                plog(f"  restore: could not start {n}: {str(e)[:200]}")
+        return bad
+
+    try:
+        remote = _get_module_deployment_config(load_settings(), 'authentik_deployment').get('target_mode') == 'remote'
+    except Exception:
+        remote = False
+    if remote or not any(os.path.exists(os.path.join(ak_dir, f)) for f in _STACK_RESTORE_AK_COMPOSE_FILES):
+        return _docker_start()
+
+    plog("  restore: recreating Authentik on the restored version (docker compose up -d)")
+    problem = ''
+    try:
+        r = _ak_compose_run_locked(['up', '-d'], 'stack-restore', plog, cwd=ak_dir, timeout=900,
+                                   wait=_AK_COMPOSE_LOCK_WAIT_LONG_S)
+        if r is None:
+            problem = 'the Authentik compose lock stayed busy, so Authentik was only restarted'
+        elif r.returncode != 0:
+            problem = f"docker compose up -d failed (exit {r.returncode}): {(r.stdout or '').strip()[-300:]}"
+    except Exception as e:
+        problem = f'docker compose up -d did not finish: {str(e)[:200]}'
+    if problem:
+        plog(f"  restore: Authentik FAILED: {problem}")
+        return ['authentik-recreate'] + _docker_start()
+
+    # Check, never assume: what does the server container really run, against what the files say?
+    try:
+        ok, want, _err = _ak_resolved_authentik_tags(ak_dir)
+        want = {t.lstrip('vV') for t in want if t}
+        ins = subprocess.run(_sudo_wrap(['docker', 'inspect', '-f', '{{.Config.Image}}', 'authentik-server-1']),
+                             capture_output=True, text=True, timeout=30)
+        img = (ins.stdout or '').strip() if ins.returncode == 0 else ''
+        got = img.rsplit(':', 1)[1].lstrip('vV') if ':' in img else ''
+    except Exception as e:
+        plog(f"  restore: could not check the Authentik version (non-fatal): {str(e)[:200]}")
+        return []
+    if ok and want and got and got not in want:
+        plog(f"  restore: Authentik FAILED: authentik-server-1 runs {got}, but the restored files say "
+             f"{', '.join(sorted(want))}. The database and the version do not match; run "
+             f"`docker compose up -d` in ~/authentik and check again.")
+        return ['authentik-version']
+    plog(f"  restore: Authentik runs {got or 'the restored version'}")
+    return []
+
+
 def _stack_pg_swap_restore(container, path, timeout=3600):
     """Root console copy of the broker's `_swap_restore_pg` (ops #1751). Restore into a NEW database,
     check it, then drop the live one and rename. `pg_restore --clean` over a database that a newer
@@ -114749,12 +114817,16 @@ def _stack_restore(label, plog=None):
                 started_tak = True
                 if 'takserver' in parts:
                     _tak_back()
-            for n in names:
-                try:
-                    subprocess.run(_sudo_wrap(['docker', 'start', n]), capture_output=True, timeout=120)
-                except Exception as e:
-                    failed.append(f'start:{n}')
-                    plog(f"  restore: could not start {n}: {str(e)[:200]}")
+            if mod == 'authentik':
+                # ops #1752: recreate on the restored tag, not just restart the newer containers.
+                failed.extend(_stack_restore_authentik_up(names, plog))
+            else:
+                for n in names:
+                    try:
+                        subprocess.run(_sudo_wrap(['docker', 'start', n]), capture_output=True, timeout=120)
+                    except Exception as e:
+                        failed.append(f'start:{n}')
+                        plog(f"  restore: could not start {n}: {str(e)[:200]}")
             plog(f"  restore: started {mod}")
         if 'takserver' in parts and not started_tak:
             _tak_back()
