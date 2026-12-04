@@ -50782,7 +50782,7 @@ def _ak_family_move(cur_tuple, target_tuple):
     return len(cur_tuple) >= 2 and len(target_tuple) >= 2 and tuple(target_tuple[:2]) > tuple(cur_tuple[:2])
 
 
-def _ak_premove_dump(plog=None):
+def _ak_premove_dump(plog=None, from_tag='', to_tag=''):
     """Dump the Authentik database before a family move (ops #1331). (True, path) or (False, why).
 
     The move runs migrations the old image cannot read, so the rollback of a failed move is the
@@ -50813,7 +50813,79 @@ def _ak_premove_dump(plog=None):
     if not _size:
         return False, 'the database dump came out empty'
     _log('  Authentik database dumped before the family move: %s/authentik.pgdump (%d KB)' % (_dest, _size // 1024))
+    # ops #1751: say which version wrote this dump, next to it, so the restore command can put the
+    # tag back by itself. Best effort: a dump without it still restores with `--tag`.
+    try:
+        _write_priv(os.path.join(_dest, 'premove.json'),
+                    json.dumps({'from': from_tag, 'to': to_tag, 'taken': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+                                'infratak_version': VERSION}) + '\n', perm=0o600)
+    except Exception as _we:
+        _log('  could not write premove.json next to the dump (non-fatal): %s' % str(_we)[:120])
     return True, os.path.join(_dest, 'authentik.pgdump')
+
+
+# ops #1751: the dump a family move takes is the ONLY way back, so a retry must not replace it.
+# Pressing Update again after a move that already started would dump the migrated database,
+# and that dump is useless as a restore point. The settings key remembers the first one.
+AK_PREMOVE_KEY = 'authentik_premove'
+
+
+def _ak_premove_reusable(marker, from_tag, to_tag, restored=False):
+    """The dump path of an earlier press of THIS move that is still the restore point, or ''.
+
+    Reusable when the earlier press went as far as starting the new image (the database may have
+    been migrated since), it is the same move (same version to same version), and nobody has
+    restored it since. A press that failed before the new image started changed nothing, so a
+    fresh dump is better than an old one."""
+    if not isinstance(marker, dict) or restored:
+        return ''
+    if not (marker.get('dump') and marker.get('started')):
+        return ''
+    if marker.get('from') != from_tag or marker.get('to') != to_tag:
+        return ''
+    return str(marker['dump'])
+
+
+def _ak_premove_record(dump, from_tag, to_tag, started=False):
+    """Remember the restore point of this move. Never fails the update."""
+    try:
+        _s = load_settings()
+        _s[AK_PREMOVE_KEY] = {'dump': dump, 'from': from_tag, 'to': to_tag, 'started': bool(started),
+                              'at': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}
+        save_settings(_s)
+    except Exception as _e:
+        print('[authentik update] could not remember the restore point (non-fatal): %s' % str(_e)[:120], flush=True)
+
+
+def _ak_premove_set_started(started):
+    try:
+        _s = load_settings()
+        if isinstance(_s.get(AK_PREMOVE_KEY), dict):
+            _s[AK_PREMOVE_KEY]['started'] = bool(started)
+            save_settings(_s)
+    except Exception as _e:
+        print('[authentik update] could not update the restore point (non-fatal): %s' % str(_e)[:120], flush=True)
+
+
+def _ak_premove_was_restored(dump):
+    """True when the restore command already put this dump back (it leaves restored.json beside it)."""
+    try:
+        return bool(_read_priv(os.path.join(os.path.dirname(dump), 'restored.json')))
+    except Exception:
+        return False
+
+
+def _ak_restore_hint(dump, from_tag, to_tag):
+    """What to tell the operator after a family move failed (ops #1751). Names the dump taken
+    BEFORE the move and the one command that goes back. Plain words: the reader is mid-outage."""
+    _script = os.path.join(globals().get('BASE_DIR') or '/opt/infratak', 'scripts', 'authentik-restore-dump.sh')
+    return (f'The database may already have been changed by v{to_tag}, so v{from_tag or "the previous version"} '
+            f'may not start. The restore point from before the move is {dump}. '
+            f'To go back, drop the database and make it again from that dump. '
+            f'Do not restore over the changed database: the new tables stay behind and the next Update fails. '
+            f'As root on this box run: bash {_script} {dump}. '
+            f'It asks before it changes anything and keeps a copy of the current database. '
+            f'More: docs/RECOVERY.md')
 
 
 # ops #1322: ONE read-only SSH call that says which Authentik a REMOTE host has. Constant text, no
@@ -79707,13 +79779,28 @@ def authentik_control():
         # read, so the old image is not a rollback. Dump the database first; no dump, no move.
         _family = {'move': _ak_family_move(_cur['tuple'], (_ak_ver_tuple(latest) + (0, 0, 0))[:3]), 'dump': ''}
         if _family['move']:
-            _mod_result_step('authentik', 'dump the database before the family move')
-            _dok, _dres = _ak_premove_dump()
-            if not _dok:
-                return jsonify({'error': f'Refusing to move Authentik from v{_inst} to v{latest}: {_dres}. '
-                                         f'This move changes the database, so it needs a dump first. '
-                                         f'Nothing was changed. Fix that, then press Update again.'}), 500
-            _family['dump'] = _dres
+            # ops #1751: a retry of a move that already started keeps the FIRST dump. A new dump of
+            # a migrated database is not a way back, and the restore must name the one that is.
+            _prior = ''
+            try:
+                _marker = load_settings().get(AK_PREMOVE_KEY)
+                if isinstance(_marker, dict) and _marker.get('dump'):
+                    _prior = _ak_premove_reusable(_marker, _inst, latest,
+                                                  restored=_ak_premove_was_restored(str(_marker['dump'])))
+            except Exception:
+                _prior = ''
+            if _prior:
+                _mod_result_step('authentik', 'keep the dump from the first press of this move')
+                _family['dump'] = _prior
+            else:
+                _mod_result_step('authentik', 'dump the database before the family move')
+                _dok, _dres = _ak_premove_dump(from_tag=_inst, to_tag=latest)
+                if not _dok:
+                    return jsonify({'error': f'Refusing to move Authentik from v{_inst} to v{latest}: {_dres}. '
+                                             f'This move changes the database, so it needs a dump first. '
+                                             f'Nothing was changed. Fix that, then press Update again.'}), 500
+                _family['dump'] = _dres
+                _ak_premove_record(_dres, _inst, latest, started=False)
         # ops #1331: pull the target images BEFORE any file is written. A kill (or a registry that
         # does not answer) during the pull used to leave the new pin in compose and `.env` while the
         # old containers ran; the next `compose up -d` (Guard Dog, Reconfigure, startup) then moved
@@ -79825,6 +79912,9 @@ def authentik_control():
                                              f'compose, so the update did not start '
                                              f'({_restore_pin()}). Try again in a minute.'}), 409
                 _mod_result_step('authentik', 'pull + recreate')
+                if _family['dump']:
+                    # ops #1751: from here the database may be migrated; a retry keeps this dump.
+                    _ak_premove_set_started(True)
                 _last = _run_priv_chain([['docker', 'compose', 'pull'],
                                          ['docker', 'compose', 'down', '--timeout', '30'],
                                          ['docker', 'compose', 'up', '-d']],
@@ -79839,15 +79929,20 @@ def authentik_control():
                     # bring it back up on the old version (its images are still here — nothing is pruned
                     # before success).
                     _rp = _restore_pin()
-                    if _last is not None and isinstance(_last.args, list) and _last.args[-2:] == ['up', '-d']:
+                    _at_up = _last is not None and isinstance(_last.args, list) and _last.args[-2:] == ['up', '-d']
+                    if _family['dump'] and not _at_up:
+                        # ops #1751: `pull` or `down` failed, so the new image never started and the
+                        # database is as it was. The next press may take a fresh dump.
+                        _ak_premove_set_started(False)
+                    if _at_up:
                         _mod_result_step('authentik', 'roll back: start the previous version')
                         _rb = _run_priv_chain([['docker', 'compose', 'up', '-d']], 'and', timeout=360, cwd=ak_dir)
                         _rp += ('; restarted on the previous version' if _rb is not None and _rb.returncode == 0
                                 else '; the previous version did NOT come back up either — check the Authentik containers')
                         if _family['dump']:
                             # ops #1331: the new image may have migrated the database before it failed.
-                            _rp += (f'; the database may already have been changed by v{latest}, so the previous '
-                                    f'version may not start. A dump taken before the move is at {_family["dump"]}')
+                            # ops #1751: name the dump and the way back, not only where the dump is.
+                            _rp += '. ' + _ak_restore_hint(_family['dump'], _inst, latest)
                     return jsonify({'error': f'Authentik pull/recreate failed ({_which}): '
                                              f'{_real or _err[-400:] or "no output"} ({_rp})'}), 500
             # (e) Confirm the RUNNING image before claiming success, and only prune once it
@@ -79865,7 +79960,7 @@ def authentik_control():
                 if _run_tag:
                     break
             _authentik_release_cache['tag'] = None
-            _dump_note = (f' A dump taken before the move is at {_family["dump"]}.' if _family['dump'] else '')
+            _dump_note = (' ' + _ak_restore_hint(_family['dump'], _inst, latest) if _family['dump'] else '')
             if not _run_tag:
                 return jsonify({'error': f'Authentik did not come back up after the update to '
                                          f'v{latest} (no authentik-server container running). '
@@ -79895,7 +79990,8 @@ def authentik_control():
                             'version': _run_tag})
         except Exception as _e:
             _authentik_release_cache['tag'] = None
-            return jsonify({'error': f'Authentik update failed: {str(_e)[:400]} ({_restore_pin()})'}), 500
+            _hint = (' ' + _ak_restore_hint(_family['dump'], _inst, latest)) if _family['dump'] else ''
+            return jsonify({'error': f'Authentik update failed: {str(_e)[:400]} ({_restore_pin()}){_hint}'}), 500
         finally:
             # A failed update hands Authentik straight back to Guard Dog: whatever state it
             # was left in is the watcher's to judge (its migration check still applies).
@@ -113754,6 +113850,8 @@ _STACK_BACKUP_LABEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$')
 # W12.e fleet constants: keep this many complete backups; refuse to start unless the
 # backup filesystem has 2x the last backup's size free (this floor when there is none yet).
 STACK_BACKUP_KEEP = 3
+# ops #1751: restored as a whole new database, then swapped in (see the broker's _swap_restore_pg).
+STACK_BACKUP_SWAP_RESTORE = frozenset({'authentik-postgresql-1'})
 STACK_BACKUP_MIN_FREE = 2 * 1024 ** 3
 _STACK_BACKUP_COMPOSE_FILES = ('.env', 'docker-compose.yml', 'docker-compose.yaml', 'compose.yml',
                                'compose.yaml', 'docker-compose.override.yml', 'compose.override.yml')
@@ -114452,6 +114550,58 @@ def _console_version_tuple(v):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
+def _stack_pg_swap_restore(container, path, timeout=3600):
+    """Root console copy of the broker's `_swap_restore_pg` (ops #1751). Restore into a NEW database,
+    check it, then drop the live one and rename. `pg_restore --clean` over a database that a newer
+    Authentik migrated leaves the newer tables behind. Returns the broker's reply shape."""
+    user, db = STACK_BACKUP_PG_CONTAINERS[container]
+    tmp = 'authentik_restore'
+
+    def psql(sql, database='postgres'):
+        return subprocess.run(['docker', 'exec', container, 'psql', '-U', user, '-d', database,
+                               '-v', 'ON_ERROR_STOP=1', '-tA', '-c', sql],
+                              capture_output=True, text=True, timeout=min(timeout, 600))
+
+    def drop_tmp():
+        try:
+            psql('DROP DATABASE IF EXISTS %s WITH (FORCE)' % tmp)
+        except Exception:
+            pass
+    try:
+        first = psql('DROP DATABASE IF EXISTS %s WITH (FORCE)' % tmp)
+        if first.returncode == 0:
+            first = psql('CREATE DATABASE %s OWNER %s' % (tmp, user))
+        if first.returncode != 0:
+            return {'ok': False, 'error': 'cannot make the new database for the restore: ' + (first.stderr or '')[-400:]}
+        with open(path, 'rb') as inp:
+            r = subprocess.run(['docker', 'exec', '-i', container, 'pg_restore', '-U', user, '--no-owner', '-d', tmp],
+                               stdin=inp, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout)
+        _err = (r.stderr or b'').decode(errors='replace')
+        if r.returncode not in (0, 1):
+            drop_tmp()
+            return {'ok': False, 'error': f'pg_restore into the new database failed (exit {r.returncode}): '
+                                          f'{_err[-400:]}; the live database was not changed'}
+        chk = psql('SELECT count(*) FROM django_migrations', tmp)
+        try:
+            n = int((chk.stdout or '0').strip() or 0)
+        except ValueError:
+            n = 0
+        if chk.returncode != 0 or n <= 0:
+            drop_tmp()
+            return {'ok': False, 'error': 'the restored database holds no Authentik migrations; '
+                                          'the live database was not changed'}
+        sw = subprocess.run(['docker', 'exec', container, 'psql', '-U', user, '-d', 'postgres', '-v', 'ON_ERROR_STOP=1',
+                             '-c', 'DROP DATABASE %s WITH (FORCE)' % db, '-c', 'ALTER DATABASE %s RENAME TO %s' % (tmp, db)],
+                            capture_output=True, text=True, timeout=600)
+        if sw.returncode != 0:
+            return {'ok': False, 'error': f'the swap failed; the restored copy is the database {tmp} in the '
+                                          f'same container: {(sw.stderr or "")[-400:]}'}
+    except subprocess.TimeoutExpired:
+        drop_tmp()
+        return {'ok': False, 'error': 'the restore timed out; the live database was not changed'}
+    return {'ok': True, 'returncode': r.returncode, 'swapped': True, 'stderr': _err[-800:]}
+
+
 def _stack_restore_too_new(backup_version, running_version=None):
     """Why a backup cannot be restored by this console, or '' when it can (ops #1343).
 
@@ -114557,6 +114707,8 @@ def _stack_restore(label, plog=None):
                 if _broker_should_route() and _broker_available():
                     resp = _broker_request({'op': 'stack_pg_restore', 'container': container,
                                             'path': path, 'timeout': 3600}, timeout=3700)
+                elif container in STACK_BACKUP_SWAP_RESTORE:
+                    resp = _stack_pg_swap_restore(container, path, timeout=3600)
                 else:
                     user, db = STACK_BACKUP_PG_CONTAINERS[container]
                     with open(path, 'rb') as inp:
