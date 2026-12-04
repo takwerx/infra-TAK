@@ -50440,11 +50440,13 @@ def _get_authentik_latest_release_tag(use_cache=True):
         return _authentik_release_cache.get('tag')
 
 
-def _get_authentik_target_release(settings=None, installed=None):
+def _get_authentik_target_release(settings=None, installed=None, hop=True):
     """Return the Authentik version this box's channel is allowed to update to.
 
     Pass `installed` (the running version) for an EXISTING install: the answer is then the
     next safe hop toward the channel target, never a family skip (_ak_upgrade_hop).
+    `hop=False` still lets `installed` steer the dev-channel cap (ops #1742) but returns the
+    channel target itself, which the version badge compares on its own.
 
     Dev channel (update_channel='dev'): whatever Authentik has shipped LATEST upstream.
     Dev simply tracks the newest release — an update shows up the moment upstream ships
@@ -50468,9 +50470,21 @@ def _get_authentik_target_release(settings=None, installed=None):
             _fi, _ft = _ak_ver_tuple(installed)[:2], _ak_ver_tuple(target)[:2]
             if len(_fi) == 2 and len(_ft) == 2 and _fi < _ak_ver_tuple(AUTHENTIK_VETTED_RELEASE)[:2] < _ft:
                 target = AUTHENTIK_VETTED_RELEASE
+        # ops #1742: dev does not jump to a NEW release family that has not passed the gated test
+        # (2026.11 migrates the database one way and the LDAP outpost image lost wget). The cap is
+        # the family of AUTHENTIK_VETTED_RELEASE, so it lifts by itself in the PR that moves the pin.
+        # It never touches a box that already runs a newer family (final or rc: 2026.11.0-rc2 reads
+        # as family 2026.11): that box keeps seeing upstream-latest, and is never offered a downgrade.
+        # A fresh install (installed=None) is capped too: its database starts on the vetted family.
+        _vfam = _ak_ver_tuple(AUTHENTIK_VETTED_RELEASE)[:2]
+        _ifam = _ak_ver_tuple(installed)[:2] if installed else ()
+        if _ak_ver_tuple(target)[:2] > _vfam and _ifam <= _vfam:
+            target = AUTHENTIK_VETTED_RELEASE
+            if installed and _ak_ver_tuple(installed) > _ak_ver_tuple(target):
+                target = installed   # a newer patch of the vetted family is already running
     else:
         target = AUTHENTIK_VETTED_RELEASE
-    return _ak_upgrade_hop(installed, target) if installed else target
+    return _ak_upgrade_hop(installed, target) if (installed and hop) else target
 
 
 def _ak_tag_is_sane(tag):
@@ -50942,7 +50956,7 @@ def _get_authentik_version_info():
         out['version'] = re.sub(r'^[vV\$\{AUTHENTIK_TAG:-]*', '', out['version']).rstrip('}').strip()
     # v10.2.25: an install a whole family behind is offered the intermediate step, not the
     # channel target — 2026.8 will not start on a database that skipped 2026.5.
-    out['final_target'] = _get_authentik_target_release(_s)
+    out['final_target'] = _get_authentik_target_release(_s, installed=out['version'] or None, hop=False)
     target = _ak_upgrade_hop(out['version'], out['final_target']) if out['version'] else out['final_target']
     out['upgrade_step'] = target != out['final_target']
     out['latest'] = target
@@ -79533,6 +79547,13 @@ def authentik_control():
                 _hint = _cur.get('hint') or 'Fix that, then press Update again.'
                 return jsonify({'error': f'Refusing to update {_rh}: {_cur["error"]}. '
                                          f'Nothing was changed. {_hint}'}), 500
+            # ops #1742: the dev-channel cap reads the family the host REALLY runs (an .env pin such as
+            # 2026.11.0-rc2 is invisible to the version above), so ask again with that.
+            if _cur.get('tag'):
+                latest = _get_authentik_target_release(settings, installed=_cur['tag'])
+                if not _ak_tag_is_sane(latest):
+                    return jsonify({'error': f'Refusing to update: target release '
+                                             f'"{latest}" is not a valid Authentik version.'}), 500
             _cur_t = (_cur['tuple'] + (0, 0, 0))[:3]
             _tgt_t = (_ak_ver_tuple(latest) + (0, 0, 0))[:3]
             if _cur_t > _tgt_t:
