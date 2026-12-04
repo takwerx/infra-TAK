@@ -136,7 +136,7 @@ def test_mediamtx_pin_is_past_the_fix_and_matches_the_console_pin_floor():
     assert _v(tvr.TVR_MEDIAMTX_VERSION) >= (1, 21, 1)
     app = (ROOT / 'app.py').read_text(encoding='utf-8')
     vetted = re.search(r'^MEDIAMTX_VETTED_RELEASE = "([^"]+)"', app, re.M).group(1)
-    # The image stays on the version it was built and checksummed against (1.22.0, ops #1643); it only
+    # The image stays on the version it was built and checksummed against (1.22.1, ops #1743); it only
     # has to stay past the CSRF fix, not track every console pin move (ops #428 moved the pin to 1.21.3).
     assert _v(vetted) >= (1, 21, 1)
     assert set(tvr.TVR_MEDIAMTX_SHA256) == {'amd64', 'arm64'}
@@ -144,13 +144,13 @@ def test_mediamtx_pin_is_past_the_fix_and_matches_the_console_pin_floor():
         assert re.fullmatch(r'[0-9a-f]{64}', h)
 
 
-def test_tvr_mediamtx_is_1_22_0_with_upstream_hashes_ops1643():
-    # ops #1643: the image's MediaMTX moved v1.21.4 -> v1.22.0 (was v1.21.2 -> v1.21.4 in ops #817). Hashes are from
-    # the release's checksums.sha256 (bluenviron/mediamtx v1.22.0), one per architecture.
-    assert tvr.TVR_MEDIAMTX_VERSION == 'v1.22.0'
+def test_tvr_mediamtx_is_1_22_1_with_upstream_hashes_ops1743():
+    # ops #1743: the image's MediaMTX moved v1.22.0 -> v1.22.1 (was v1.21.4 -> v1.22.0 in ops #1643, v1.21.2 -> v1.21.4
+    # in ops #817). Hashes are from the release's checksums.sha256 (bluenviron/mediamtx v1.22.1), one per architecture.
+    assert tvr.TVR_MEDIAMTX_VERSION == 'v1.22.1'
     assert tvr.TVR_MEDIAMTX_SHA256 == {
-        'amd64': '48a22c9e14fce39f7f4fe8082c4a6a02b3e323e245335e30d14bda0a96ed8174',
-        'arm64': '3de0883559baaaecbe7054eda57821c5ebb4ed2e55eb938645a82d2b91c8f6ae',
+        'amd64': '654fefeaefacec7af6b439ab918cddef24189111a50a6df23ee29aa0c0c31d13',
+        'arm64': '8e87db9faa4f875a1edbae708cfc817ded30ea24a0a249a7f30ae46015d53bf7',
     }
 
 

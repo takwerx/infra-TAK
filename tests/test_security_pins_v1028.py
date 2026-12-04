@@ -63,6 +63,14 @@ def test_mediamtx_fresh_install_pin_is_1_22_0_ops1643():
     assert _v(pin) >= (1, 22, 0)
 
 
+def test_mediamtx_fresh_install_pin_is_1_22_1_ops1743():
+    # ops #1743: 1.22.1 fixes a panic in the WebRTC audio path when RTP packets arrive out of order or
+    # are lost (reorder buffer size 5 is not a power of two; upstream #6607, #6329). Nothing else changes.
+    # Component check: fresh install, editor Upgrade/Rollback from 1.22.0, TVR image, video in CloudTAK (ops #1743).
+    pin = re.search(r'^MEDIAMTX_VETTED_RELEASE = "([^"]+)"', APP, re.M).group(1)
+    assert _v(pin) >= (1, 22, 1)
+
+
 def test_mediamtx_checksum_grep_matches_upstream_line_format_ops428():
     # The remote deploy greps checksums.sha256 for `<64 hex> [ *]<tarball>` and fails closed;
     # upstream writes the binary-mode `<hash> *<file>` form (seen in the real 1.21.3 file).
