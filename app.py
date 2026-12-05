@@ -54557,10 +54557,13 @@ def _takportal_merged_settings_json(settings, adopt=()):
 # seed-only could not work here, because TAK Portal 2.x ships its own values for these keys, so
 # a fresh install never received ours and showed akadmin, webadmin and ROLE_ADMIN. An operator's
 # own entries always survive; only a missing one of ours is appended.
+# MeshRelay's directory connection (modules/meshrelay.py DIR_USER / DIR_GROUP): its service account
+# and group are hidden too. A portal admin who put a person in svc-meshrelay-directory would give
+# them "view users" over the whole directory; TAK Portal 2.1.5 listed the group (live test, Dec 5).
 TAKPORTAL_REQUIRED_PREFIXES = {
-    'USERS_HIDDEN_PREFIXES': ('akadmin', 'webadmin'),
+    'USERS_HIDDEN_PREFIXES': ('akadmin', 'webadmin', 'meshrelay-directory'),
     'USERS_ACTIONS_HIDDEN_PREFIXES': ('akadmin', 'webadmin'),
-    'GROUPS_HIDDEN_PREFIXES': ('tak_ROLE_', 'vid_'),
+    'GROUPS_HIDDEN_PREFIXES': ('tak_ROLE_', 'vid_', 'svc-meshrelay-directory'),
 }
 
 
@@ -97262,7 +97265,8 @@ def _takportal_admin_guardrail(plog_fn=None):
         if _after:
             _log(f"takportal admin guardrail: still missing after the push: {_after!r} — will retry next boot")
             return
-        _log("takportal admin guardrail: akadmin/webadmin hidden + action-locked, tak_ROLE_/vid_ groups hidden")
+        _log("takportal admin guardrail: akadmin/webadmin hidden + action-locked, tak_ROLE_/vid_ groups and "
+             "the MeshRelay directory account and group hidden")
     except Exception as _e:
         _log(f"takportal admin guardrail error (non-fatal): {_e}")
 
