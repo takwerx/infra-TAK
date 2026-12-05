@@ -78,6 +78,7 @@ def _env(installed, pf_facts, upload_dir, container=False, family='debian',
     for c in ('_TAK_VER_RE', '_TAK_RELEASE_RE', 'TAK_GATE_BLOCK_FROM'):
         exec(_const(c), n)
     n['TAK_GATE_MESSAGE'] = 'gate'
+    n['_tak_staged_unsupported_message'] = lambda fedhub=False: None   # ops #1816: the 5.9 stop has its own test file
     for f in ('_tak_artifact_version', '_tak_target_version_gate', '_tak_already_on_58',
               '_tak_release_key', '_tak_package_downgrade', '_tak_fmt_release',     # ops #1218
               '_tak_cross_minor_downgrade_message', '_tak_container_on_58_data', 'takserver_update'):

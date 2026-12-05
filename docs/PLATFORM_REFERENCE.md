@@ -156,6 +156,14 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-02 on a fresh-install two-VM pair (AWS Ubuntu 22.04, TAK 5.7-RELEASE43 core and database; Server One's SSH user a non-root user with `NOPASSWD: ALL`): the console's Update TAK Server with the 5.8-RELEASE105 core and database packages took the guided two-server migration; the new PostgreSQL 18 cluster ended with `ssl = on` and TAK Server held 4 TLS connections to it.
 - Not tested: the RHEL layout (`/var/lib/pgsql/N/data`), which uses `pg_upgrade` directly and the same file modes.
 
+## TAK Server 5.9: needs Java 25 (ops #1816)
+
+**Source (official):** the TAK Server 5.9-RELEASE24 packages (`takserver-core_5.9-RELEASE24_all.deb`, `takserver-5.9-RELEASE24.noarch.rpm`, the hardened Docker zip) and `TAK_Server_Configuration_Guide_5.9.pdf` (pp. 7-11, 21-23), from tak.gov.
+- The package depends on `openjdk-25-jdk` (deb) or `java-25-openjdk-devel` (rpm); 5.8 depended on Java 17. `SchemaManager.jar` is Java class version 69 (Java 25). No maintainer script sets `JAVA_HOME` or calls `alternatives`: the database script runs the first `java` on PATH, so the default `java` must be 25 before the package installs. The guide says the same (`java -version`, then `alternatives --config java`).
+- ✅ verified Dec 5, 2026 on a fresh Rocky 9 box (fresh-install run fi-20261205-150715): with Java 17 as the default the schema step fails with `UnsupportedClassVersionError ... class file version 69.0, only recognizes up to 61.0`, and the installer still prints "Database updated".
+- Read from the package, not yet run on a box: PostgreSQL stays 18 (db scripts identical to 5.8), schema goes V106 to V109, `makeCert.sh` makes 4096-bit RSA keys, `enable_admin.sh` and `start.sh` are gone from `/opt/tak`, CoreConfig `updateinterval` is documented in seconds (the 5.8 guide said milliseconds), the hardened Docker bundle moves to Temurin 25.
+- What infra-TAK does about it: refuses 5.9 packages until the upgrade path is built (plan: `docs/TAK-SERVER-5.9-UPGRADE-PATH.md` in the private takwerx/infra-TAK-notes repo).
+
 ## MediaMTX 1.22.1: the WebRTC audio panic (ops #1743)
 
 **Source (official):** the v1.22.1 release notes (https://github.com/bluenviron/mediamtx/releases/tag/v1.22.1) and `git compare v1.22.0...v1.22.1` (3 commits; the only code change is `internal/protocols/webrtc/inbound_track.go`, the audio RTP reorder buffer size 5 -> 4, a power of two; upstream #6607, #6329).
