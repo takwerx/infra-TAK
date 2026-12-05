@@ -123075,15 +123075,8 @@ def _kernel_patch_apt_script(tak_pkgs=_KERNEL_PATCH_TAK_PKGS, status_file=''):
         # the installed TAK packages for the duration of this run, release on exit. Only
         # holds WE add are released, so any pre-existing operator hold is preserved.
         'TAK_PKGS="takserver takserver-fed-hub"\n'
-        'HELD=""\n'
-        'PREHELD="$(apt-mark showhold 2>/dev/null)"\n'
-        'for p in $TAK_PKGS; do\n'
-        '  if dpkg -s "$p" >/dev/null 2>&1; then\n'
-        '    case " $PREHELD " in *" $p "*) : ;; *) apt-mark hold "$p" >/dev/null 2>&1 && HELD="$HELD $p" ;; esac\n'
-        '  fi\n'
-        'done\n'
+        + _TAK_HOLDS_SH +
         '[ -n "$HELD" ] && echo "[$(TS)] TAK packages held for this patch (operator-driven upgrade only):$HELD"\n'
-        'release_holds() { for p in $HELD; do apt-mark unhold "$p" >/dev/null 2>&1; done; [ -n "$HELD" ] && echo "[$(TS)] released TAK holds:$HELD"; }\n'
         'trap release_holds EXIT\n'
         # v10.1.37: wait for unattended-upgrades / apt-daily / dpkg to let go.
         # Field 2026-08-17 (test6): this job raced unattended-upgrades and died on
@@ -123707,7 +123700,38 @@ _OS_UPGRADE_SH_OS_CHECK = (
     '[ "$ID" = "ubuntu" ] && [ "$VERSION_ID" = "22.04" ] || fail pre-snapshot "this box is ${PRETTY_NAME:-unknown}, not Ubuntu 22.04"\n'
 )
 
-_OS_UPGRADE_SH_HOLDS = (
+# The TAK package holds of the OS patch / OS upgrade / remote updates jobs (bash text,
+# needs TS and TAK_PKGS set first; the caller adds its own `trap ... EXIT`).
+# Field Dec 1 (GH #880): a box had takserver on hold for three months, and every TAK
+# Server Update stopped on it. Cause, from its kernel-patch.log on Aug 31: needrestart
+# (NEEDRESTART_MODE=a) restarted infratak-kernel-patch.service, the job's OWN unit, in the
+# middle of full-upgrade. The killed run's exit trap ran `apt-mark unhold` while dpkg was
+# still busy; it failed into /dev/null and the trap logged "released" anyway. The restarted
+# run found takserver held, took it for an operator's hold (PREHELD) and never released it.
+# Three fixes, one per link of that chain:
+#   1. needrestart never restarts our job units (conf.d override_rc, the same way Ubuntu
+#      excludes apt-daily and unattended-upgrades).
+#   2. release_holds checks that each hold is gone, retries while dpkg is busy, and says
+#      so when it cannot - no more "released" for a hold that is still on.
+#   3. The holds we put on are written to /var/lib/infratak-tak-holds and removed only
+#      when released. A run that finds that file releases those holds first, so a hold an
+#      earlier run of ours left behind is never taken for an operator's hold.
+_TAK_HOLDS_SH = (
+    'if [ -d /etc/needrestart ]; then\n'
+    '  mkdir -p /etc/needrestart/conf.d\n'
+    "  printf '%s\\n' '# infra-TAK: never restart our own patch/upgrade job units in the middle of a run' "
+    "'$nrconf{override_rc}{qr(^infratak-(kernel-patch|os-upgrade|updates|pg-update)\\.service$)} = 0;' "
+    '> /etc/needrestart/conf.d/infratak.conf\n'
+    'fi\n'
+    'HOLDMARK=/var/lib/infratak-tak-holds\n'
+    'is_held() { case " $(apt-mark showhold 2>/dev/null | tr \'\\n\' \' \') " in *" $1 "*) return 0 ;; esac; return 1; }\n'
+    'if [ -s "$HOLDMARK" ]; then\n'
+    '  for p in $(cat "$HOLDMARK"); do\n'
+    '    case " $TAK_PKGS " in *" $p "*) ;; *) continue ;; esac\n'
+    '    if is_held "$p"; then apt-mark unhold "$p" >/dev/null 2>&1 && echo "[$(TS)] released a TAK hold an earlier run of this job left behind: $p"; fi\n'
+    '  done\n'
+    '  rm -f "$HOLDMARK"\n'
+    'fi\n'
     'HELD=""\n'
     'PREHELD="$(apt-mark showhold 2>/dev/null)"\n'
     'for p in $TAK_PKGS; do\n'
@@ -123715,7 +123739,31 @@ _OS_UPGRADE_SH_HOLDS = (
     '    case " $PREHELD " in *" $p "*) : ;; *) apt-mark hold "$p" >/dev/null 2>&1 && HELD="$HELD $p" ;; esac\n'
     '  fi\n'
     'done\n'
-    'release_holds() { for p in $HELD; do apt-mark unhold "$p" >/dev/null 2>&1; done; [ -n "$HELD" ] && echo "[$(TS)] released TAK holds:$HELD"; }\n'
+    '[ -n "$HELD" ] && echo "$HELD" > "$HOLDMARK"\n'
+    'release_holds() {\n'
+    '  [ -z "$HELD" ] && return 0\n'
+    '  local p n left=""\n'
+    '  for p in $HELD; do\n'
+    '    n=0\n'
+    '    while is_held "$p"; do\n'
+    '      if [ "$n" -ge 30 ]; then left="$left $p"; break; fi\n'
+    '      apt-mark unhold "$p" >/dev/null 2>&1 || sleep 2\n'
+    '      n=$((n+1))\n'
+    '    done\n'
+    '  done\n'
+    '  if [ -n "$left" ]; then\n'
+    '    echo "$left" > "$HOLDMARK"\n'
+    '    echo "[$(TS)] WARNING: could not release TAK holds:$left (apt/dpkg busy). They stay on hold until the next run of this job releases them."\n'
+    '  else\n'
+    '    rm -f "$HOLDMARK"\n'
+    '    echo "[$(TS)] released TAK holds:$HELD"\n'
+    '  fi\n'
+    '}\n'
+)
+
+
+_OS_UPGRADE_SH_HOLDS = (
+    _TAK_HOLDS_SH +
     'trap release_holds EXIT\n'
     'wait_for_apt() {\n'
     '  local waited=0\n'
