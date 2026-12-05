@@ -162,7 +162,7 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - The package depends on `openjdk-25-jdk` (deb) or `java-25-openjdk-devel` (rpm); 5.8 depended on Java 17. `SchemaManager.jar` is Java class version 69 (Java 25). No maintainer script sets `JAVA_HOME` or calls `alternatives`: the database script runs the first `java` on PATH, so the default `java` must be 25 before the package installs. The guide says the same (`java -version`, then `alternatives --config java`).
 - ✅ verified Dec 5, 2026 on a fresh Rocky 9 box (fresh-install run fi-20261205-150715): with Java 17 as the default the schema step fails with `UnsupportedClassVersionError ... class file version 69.0, only recognizes up to 61.0`, and the installer still prints "Database updated".
 - Read from the package, not yet run on a box: PostgreSQL stays 18 (db scripts identical to 5.8), schema goes V106 to V109, `makeCert.sh` makes 4096-bit RSA keys, `enable_admin.sh` and `start.sh` are gone from `/opt/tak`, CoreConfig `updateinterval` is documented in seconds (the 5.8 guide said milliseconds), the hardened Docker bundle moves to Temurin 25.
-- What infra-TAK does about it: refuses 5.9 packages until the upgrade path is built (`docs/TAK-SERVER-5.9-UPGRADE-PATH.md`).
+- What infra-TAK does about it: refuses 5.9 packages until the upgrade path is built (plan: `docs/TAK-SERVER-5.9-UPGRADE-PATH.md` in the private takwerx/infra-TAK-notes repo).
 
 ## MediaMTX 1.22.1: the WebRTC audio panic (ops #1743)
 
