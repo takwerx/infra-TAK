@@ -70443,6 +70443,26 @@ def _webodm_pin_images(compose_txt, services=None, kept=None):
     return compose_txt
 
 
+def _webodm_keep_newer_images(old_compose, new_compose, plog=None):
+    """ops #1748: Deploy / Reapply writes a compose built from this console's pins. When the box
+    already runs a newer WebODM (or a newer PostgreSQL major) than the pin, that would move it
+    back, and the newer one may have migrated the database. Same rule as Update (ops #1307):
+    copy the image line of each service that is newer than its pin from the compose on the box
+    into the new one, and say so. Nothing on the box (no old compose, an unreadable one) means
+    the new compose comes back unchanged."""
+    if not (old_compose or '').strip():
+        return new_compose
+    kept = []
+    _webodm_pin_images(old_compose, kept=kept)
+    for svc, image in kept:
+        new_compose = re.sub(rf'(^  {svc}:\n(?:    [^\n]*\n)*?    image: )[^\n]*',
+                             lambda m: m.group(1) + image, new_compose, count=1, flags=re.M)
+        if plog:
+            plog(f'Kept {svc} on {image}: it is newer than the tested pin ({WEBODM_IMAGES[svc]}), '
+                 'and an older version cannot read the data the newer one already wrote')
+    return new_compose
+
+
 # Security update for WebODM (ops #206): upstream's webapp image ships the olefile package,
 # which nothing in WebODM uses (`pip show olefile` → Required-by: empty). The webapp and worker
 # entrypoints remove it on every container start, so it stays gone across a recreate or an
@@ -70936,7 +70956,8 @@ def _run_webodm_deploy_remote(settings, deploy_cfg, plog):
         f'      - "127.0.0.1:{wo_port}:8000"',
         f'      - "0.0.0.0:{wo_port}:8000"',
     )
-    compose_content = wo_compose
+    # ops #1748: a redeploy never moves a newer WebODM back to this console's pin (as Update, ops #1307)
+    compose_content = _webodm_keep_newer_images(old_compose, wo_compose, plog)
     plog('✓ docker-compose.yml ready (written after the images are pulled)')
 
     # ops #629: lock the WebODM port to the console BEFORE the container publishes it. The ufw
@@ -71133,6 +71154,8 @@ def _run_webodm_deploy(settings):
             wo_odm_mem=_odm_mem,
             images=WEBODM_IMAGES,
         )
+        # ops #1748: a Reapply never moves a newer WebODM back to this console's pin (as Update, ops #1307)
+        compose_content = _webodm_keep_newer_images(old_compose, compose_content, plog)
 
         plog('Hardening firewall — blocking direct access to WebODM ports…')
         if _distro_family() == 'rhel':
