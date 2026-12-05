@@ -129,6 +129,7 @@ def _deploy_client(tmp_path, saved, with_package=True):
         'TAK_SERVER_CERT_SIGNERS': ('root', 'intermediate'),
         '_tak_install_method': lambda: 'native',
         '_run_tracked': lambda *a, **k: None, 'run_takserver_deploy': lambda *a, **k: None,
+        '_tak_staged_unsupported_message': lambda fedhub=False: None,  # ops #1816: the 5.9 stop has its own test file
     }
     _helpers(ns)
     exec(compile(_func('deploy_takserver'), 'app.py', 'exec'), ns)

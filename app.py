@@ -18186,6 +18186,10 @@ def takserver_two_server_deploy_server_one():
             'detail': err,
         }), 400
 
+    # ops #1816: TAK Server 5.9 is not supported yet; refuse a staged 5.9 package before anything starts.
+    _unsup = _tak_staged_unsupported_message()
+    if _unsup:
+        return jsonify({'success': False, 'error': _unsup}), 400
     uploaded = [f for f in os.listdir(UPLOAD_DIR) if f.endswith('.deb') or f.endswith('.rpm')]
     db_pkg = next((f for f in uploaded if 'database' in f.lower()), '')
     if not db_pkg:
@@ -18269,6 +18273,10 @@ def takserver_two_server_deploy_server_two():
         return jsonify({'success': False, 'error': 'Server One host not set'}), 400
     db_port = int(cfg.get('database', {}).get('port') or 5432)
     db_password = (cfg.get('database', {}).get('password') or '').strip()
+    # ops #1816: TAK Server 5.9 is not supported yet; refuse a staged 5.9 package before anything starts.
+    _unsup = _tak_staged_unsupported_message()
+    if _unsup:
+        return jsonify({'success': False, 'error': _unsup}), 400
     uploaded = [f for f in os.listdir(UPLOAD_DIR) if f.endswith('.deb') or f.endswith('.rpm')]
     core_pkg = next((f for f in uploaded if 'core' in f.lower()), '')
     if not core_pkg:
@@ -38577,6 +38585,10 @@ def fedhub_deploy_api():
         return jsonify({'error': 'Deployment already in progress'}), 409
     if fedhub_upgrade_status.get('running'):
         return jsonify({'error': 'An update is already in progress — wait for it to finish.'}), 409
+    # ops #1816: Federation Hub 5.9 is not supported yet (a 5.9 .deb staged before this release).
+    _unsup = _tak_staged_unsupported_message(fedhub=True)
+    if _unsup:
+        return jsonify({'error': _unsup}), 400
     data = request.get_json() or {}
     fc = data.get('fedhub_cert')
     if isinstance(fc, dict):
@@ -38617,6 +38629,10 @@ def fedhub_update_api():
         return jsonify({'error': 'Update already in progress'}), 409
     if fedhub_deploy_status.get('running'):
         return jsonify({'error': 'A deploy is already in progress — wait for it to finish.'}), 409
+    # ops #1816: Federation Hub 5.9 is not supported yet (a 5.9 .deb staged before this release).
+    _unsup = _tak_staged_unsupported_message(fedhub=True)
+    if _unsup:
+        return jsonify({'error': _unsup}), 400
     settings = load_settings()
     cfg = _get_fedhub_deployment_config(settings)
     if not cfg.get('deployed'):
@@ -109288,6 +109304,11 @@ def upload_takserver_package():
         _stem, _ext = os.path.splitext(fn)
         if _ext and _ext != _ext.lower():
             fn = _stem + _ext.lower()
+        # ops #1816: TAK Server 5.9 is not supported yet. Refused by file name BEFORE anything is saved.
+        if fn.endswith(('.deb', '.rpm', '.zip')):
+            _unsup = _tak_unsupported_package_message(fn)
+            if _unsup:
+                return jsonify({'error': _unsup}), 400
         fp = os.path.join(UPLOAD_DIR, fn)
         f.save(fp)
         sz = round(os.path.getsize(fp) / (1024*1024), 1)
@@ -109398,6 +109419,10 @@ def upload_fedhub_package():
             fn = _stem + _ext.lower()
         if not fn.endswith('.deb'):
             return jsonify({'error': 'Federation Hub upload must be a .deb file'}), 400
+        # ops #1816: Federation Hub 5.9 needs Java 25 like TAK Server 5.9; not supported yet.
+        _unsup = _tak_unsupported_package_message(fn, fedhub=True)
+        if _unsup:
+            return jsonify({'error': _unsup}), 400
         fp = os.path.join(UPLOAD_DIR, fn)
         f.save(fp)
         ok_m, err = _validate_fedhub_deb_path(fp)
@@ -111817,6 +111842,10 @@ def takserver_58_migrate():
     _gate = _require_admin_password()
     if _gate is not None:
         return _gate
+    # ops #1816: TAK Server 5.9 is not supported yet; refuse a staged 5.9 package before anything starts.
+    _unsup = _tak_staged_unsupported_message()
+    if _unsup:
+        return jsonify({'error': _unsup}), 400
     try:
         cands = [f for f in os.listdir(UPLOAD_DIR) if f.endswith(('.deb', '.rpm'))]
     except Exception:
@@ -111953,6 +111982,67 @@ def _tak_target_version_gate(*filenames):
             return None
         return TAK_GATE_MESSAGE
     return None
+
+
+# ── TAK Server 5.9 stop (ops #1816) ─────────────────────────────────────────
+# TAK Server 5.9 (Dec 2026) needs Java 25 and its package adds java-25 beside the Java 17 we
+# install, so its schema tool dies (class file version 69) while the installer still prints
+# "Database updated". Until the 5.9 upgrade path is built and tested, infra-TAK supports 5.8 and
+# older ONLY: a TAK Server or Federation Hub package that is 5.9 or newer is refused at every
+# place it could enter (upload, deploy, update, two-server, 5.8 migration). It reads the package
+# file NAME only and changes nothing on a box. settings['allow_tak_59'] (truthy, settings.json
+# only, no UI) lifts it on dev boxes so the 5.9 path can be built and tested.
+TAK_MAX_SUPPORTED = (5, 8)
+TAK_UNSUPPORTED_MESSAGE = (
+    'TAK Server 5.9 is not supported by infra-TAK yet. Please use TAK Server 5.8 for now '
+    '(download the newest 5.8 release from tak.gov). We are building the upgrade path to 5.9 '
+    'and will announce it when it is ready. Nothing was changed on this server.'
+)
+FEDHUB_UNSUPPORTED_MESSAGE = (
+    'Federation Hub 5.9 is not supported by infra-TAK yet. Please use Federation Hub 5.8 for '
+    'now (download the newest 5.8 release from tak.gov). We are building the upgrade path to '
+    '5.9 and will announce it when it is ready. Nothing was changed on this server.'
+)
+
+
+def _tak_is_fedhub_artifact(filename):
+    n = os.path.basename(str(filename or '')).lower()
+    return 'fed-hub' in n or 'fedhub' in n
+
+
+def _tak_unsupported_package_message(*filenames, fedhub=False):
+    """Return the STOP message when ANY file name is a TAK Server (or, with fedhub=True, a
+    Federation Hub) package newer than TAK_MAX_SUPPORTED, else None. Files of the other product
+    are ignored. Unparseable names are allowed (same rule as _tak_target_version_gate)."""
+    try:
+        if load_settings().get('allow_tak_59'):
+            return None
+    except Exception:
+        pass
+    for fn in filenames:
+        if _tak_is_fedhub_artifact(fn) != bool(fedhub):
+            continue
+        ver = _tak_artifact_version(fn)
+        if ver and ver > TAK_MAX_SUPPORTED:
+            return (FEDHUB_UNSUPPORTED_MESSAGE if fedhub else TAK_UNSUPPORTED_MESSAGE)
+    return None
+
+
+def _tak_staged_unsupported_message(fedhub=False):
+    """The STOP message when a too-new package of this product already sits in UPLOAD_DIR
+    (uploaded before this release, or put there by hand). Names the file so the operator can
+    delete it. Never raises."""
+    try:
+        names = sorted(f for f in os.listdir(UPLOAD_DIR)
+                       if f.lower().endswith(('.deb', '.rpm', '.zip')))
+    except OSError:
+        return None
+    msg = _tak_unsupported_package_message(*names, fedhub=fedhub)
+    if not msg:
+        return None
+    bad = [f for f in names if _tak_is_fedhub_artifact(f) == bool(fedhub)
+           and (_tak_artifact_version(f) or (0, 0)) > TAK_MAX_SUPPORTED]
+    return msg + ' Remove this file from the uploads list first: ' + ', '.join(bad[:3]) + '.'
 
 
 # ops #1218: "5.8-RELEASE105" (dpkg/rpm version) and "takserver_5.8-RELEASE104_all.deb" (artifact
@@ -112103,6 +112193,10 @@ def takserver_update():
     """Run TAK Server upgrade. Two-server: core first (local), then database (SSH to Server One)."""
     if not os.path.exists('/opt/tak'):
         return jsonify({'error': 'TAK Server not installed. Deploy TAK Server first.'}), 400
+    # ops #1816: TAK Server 5.9 is not supported yet; refuse before any branch below looks at a package.
+    _unsup = _tak_staged_unsupported_message()
+    if _unsup:
+        return jsonify({'error': _unsup}), 400
     settings = load_settings()
 
     # ── v10.2.0 W5: 5.8 goes through THIS button, not a second one ──────────
@@ -118103,6 +118197,10 @@ def deploy_takserver():
         return jsonify({'error': 'Deployment already in progress'}), 400
     data = request.json
     if not data: return jsonify({'error': 'No configuration provided'}), 400
+    # ops #1816: a 5.9 package staged before this release is refused here, before anything starts.
+    _unsup = _tak_staged_unsupported_message()
+    if _unsup:
+        return jsonify({'error': _unsup}), 400
     settings = load_settings()
     tak_deploy_cfg = _get_tak_deployment_config(settings)
     requested_mode = (data.get('deployment_mode') or tak_deploy_cfg.get('mode') or 'single_server').strip().lower()
@@ -128226,9 +128324,12 @@ def _java_alternative_state(fam=None):
         return '', ''
 
 
-# ops #1343: TAK Server releases the JDK 17 pin below is known to be right for (5.x). A newer
-# major may need a newer Java, so the pin is left alone for it rather than forced.
+# ops #1343: TAK Server releases the JDK 17 pin below is known to be right for (up to 5.8). A newer
+# release may need a newer Java, so the pin is left alone for it rather than forced.
+# ops #1816: TAK Server 5.9 needs Java 25 (its package depends on openjdk-25-jdk). Forcing JDK 17
+# on a 5.9 box at every console start would stop TAK from starting, so the ceiling is 5.8.
 _TAK_JVM_PIN_MAX_MAJOR = 5
+_TAK_JVM_PIN_MAX_MINOR = 8
 
 
 def _tak_jvm_pin_applies(version):
@@ -128237,8 +128338,8 @@ def _tak_jvm_pin_applies(version):
     t = _os_upgrade_tak_version_tuple(version)
     if t is None:
         return True, ''
-    if t[0] > _TAK_JVM_PIN_MAX_MAJOR:
-        return False, f'TAK Server {t[0]}.{t[1]} is newer than the 5.x line JDK 17 is known to suit'
+    if t > (_TAK_JVM_PIN_MAX_MAJOR, _TAK_JVM_PIN_MAX_MINOR):
+        return False, f'TAK Server {t[0]}.{t[1]} is newer than the 5.8 line JDK 17 is known to suit'
     return True, ''
 
 
