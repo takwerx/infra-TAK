@@ -100,6 +100,33 @@ FIRST_PW_KEY = 'meshrelay_first_admin_password'
 FIRST_PW_AT_KEY = 'meshrelay_first_admin_password_at'
 FIRST_PW_TTL = 24 * 3600
 
+# Directory connection. MeshRelay's directory sync (v4.16.0 and later, directory_sync.go) reads
+# Authentik's users so TAK Portal users get phone accounts. When Authentik is here, Deploy and Update
+# give it a view-only way in: the service account meshrelay-directory, the only member of the group
+# svc-meshrelay-directory, whose only role meshrelay-directory-read holds the one global permission
+# authentik_core.view_user. It can list users and change nothing. Its API token is created once and
+# kept. The token sits in a root-owned folder next to the binary, in a file only `ptt` can read: the
+# unit's ProtectSystem=strict makes it read-only to the app, so the app cannot rewrite it. The unit
+# gets the address and the file's path, never the token. MESHRELAY_DIRECTORY_SYNC is never set: the
+# sync stays off until a super admin ticks Enabled in MeshRelay > Directory sync.
+DIR_MIN_VERSION = 'v4.16.0'                      # the first MeshRelay with the directory sync
+DIR_USER = 'meshrelay-directory'
+DIR_GROUP = 'svc-meshrelay-directory'            # not meshrelay-*: keep it apart from sign-in groups
+DIR_ROLE = 'meshrelay-directory-read'
+DIR_PERMISSION = 'authentik_core.view_user'
+DIR_TOKEN_ID = 'meshrelay-directory-token'
+DIR_SECRETS = INSTALL_DIR + '/secrets'           # root-owned, 711
+DIR_TOKEN_PATH = DIR_SECRETS + '/directory-token'  # owner ptt, 600 (the app refuses anything looser)
+DIR_ENV_PREFIX = 'MESHRELAY_DIRECTORY_'
+DIR_KEY = 'meshrelay_directory'                  # settings: {'url': ...} once set up
+# Test boxes only: also set the connection up when the installed MeshRelay's version is not known
+# to be v4.16.0 or later (an unreleased build put in place by hand). Set it by hand in settings.json.
+DIR_ANY_VERSION_KEY = 'meshrelay_directory_any_version'
+DIR_STATUS_ON = 'set up (switch it on in MeshRelay > Directory sync)'
+DIR_STATUS_OFF = 'not set up'
+DIR_STATUS_OLD = f'needs MeshRelay {DIR_MIN_VERSION} or later'
+_DIR_URL_RE = re.compile(r'(https://[A-Za-z0-9.-]+|http://(127\.0\.0\.1|localhost|\[::1\]))(:\d{1,5})?')
+
 # The pinned release: Ryan's public v4.15.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
 # Thu Dec 3, 2026, 12:41 PM PT; tag commit 16dea49007b00408033bc15be471ed8fe48c5543, not signed).
 # The SHA-256 values below were computed from files downloaded from the public release
@@ -243,10 +270,11 @@ def config_sets_transcribe_dir(text):
     return isinstance(cfg, dict) and bool(str(cfg.get('transcribe_dir') or '').strip())
 
 
-def unit_text(selinux=False, transcribe_env=True):
+def unit_text(selinux=False, transcribe_env=True, directory=None):
     """The systemd unit (Security condition 5). Only keys the broker allows (ops #645).
     `transcribe_env` False leaves out the Whisper folder variable (the operator's config.json
-    names its own folder)."""
+    names its own folder). `directory` ({'url': ...} from directory_setup) adds the directory
+    connection's two lines (directory_env_lines)."""
     lines = [
         '[Unit]',
         'Description=MeshRelay PTT server (managed by infra-TAK)',
@@ -270,9 +298,40 @@ def unit_text(selinux=False, transcribe_env=True):
     ]
     if transcribe_env:
         lines.insert(lines.index(f'ReadWritePaths={DATA_DIR}') + 1, f'Environment={TRANSCRIBE_ENV}={TRANSCRIBE_DIR}')
+    if directory:
+        at = lines.index('UMask=0077')
+        lines[at:at] = directory_env_lines(directory)
     if selinux:
         lines.append('SELinuxContext=system_u:system_r:unconfined_service_t:s0')
     lines += ['', '[Install]', 'WantedBy=multi-user.target', '']
+    return '\n'.join(lines)
+
+
+def directory_env_lines(directory):
+    """The unit lines for the directory connection: the Authentik address and the token file's
+    path. Never the token, and never MESHRELAY_DIRECTORY_SYNC (a super admin switches the sync
+    on in MeshRelay). The address is checked again here, because it goes into a root-written unit."""
+    url = (directory or {}).get('url') or ''
+    if not _DIR_URL_RE.fullmatch(url):
+        raise ValueError('refusing to write the directory connection: unsafe Authentik address')
+    return [f'Environment={DIR_ENV_PREFIX}URL={url}',
+            f'Environment={DIR_ENV_PREFIX}TOKEN_FILE={DIR_TOKEN_PATH}']
+
+
+def unit_with_directory_env(text, directory):
+    """An installed unit with its directory lines replaced by the ones for `directory` (removed
+    when it is None). Every other line, including an operator's own, stays. None when the unit has
+    no [Service] section."""
+    lines = [ln for ln in (text or '').split('\n')
+             if not ln.strip().startswith(f'Environment={DIR_ENV_PREFIX}')]
+    if not directory:
+        return '\n'.join(lines)
+    anchors = [i for i, ln in enumerate(lines) if ln.strip().startswith('ReadWritePaths=')]
+    if not anchors:
+        anchors = [i for i, ln in enumerate(lines) if ln.strip() == '[Service]']
+    if not anchors:
+        return None
+    lines[anchors[0] + 1:anchors[0] + 1] = directory_env_lines(directory)
     return '\n'.join(lines)
 
 
@@ -737,6 +796,315 @@ def installed_version(ctx):
     return (s.get('meshrelay') or {}).get('tag', '')
 
 
+# ── directory connection (read-only Authentik token for the directory sync) ──
+
+def _ak(ctx, settings):
+    """(api base, headers) for Authentik API calls, or (None, None) when there is no token."""
+    token = (ctx['_get_authentik_env_value'](settings, 'AUTHENTIK_TOKEN')
+             or ctx['_get_authentik_env_value'](settings, 'AUTHENTIK_BOOTSTRAP_TOKEN'))
+    if not token:
+        return None, None
+    base = ctx['_get_authentik_api_url'](settings) if ctx.get('_get_authentik_api_url') else 'http://127.0.0.1:9090'
+    return base.rstrip('/') + '/api/v3', {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}
+
+
+def _ak_http(base, headers, path, method='GET', data=None, timeout=15):
+    """Authentik request -> (status, json or None). Never raises on an HTTP error."""
+    body = json.dumps(data).encode() if data is not None else None
+    req = urllib.request.Request(f'{base}/{path.lstrip("/")}', data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw.decode()) if raw.strip() else None)
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+
+def _find(req, kind, field, value):
+    st, res = req(f'core/{kind}/?{field}={urllib.parse.quote(value)}')
+    return next((x for x in (res or {}).get('results', []) if x.get(field) == value), None) if st == 200 else None
+
+
+def _first(req, path, field, value):
+    st, res = req(path)
+    return next((x for x in (res or {}).get('results', []) if x.get(field) == value), None) if st == 200 else None
+
+
+def ensure_directory_token(req):
+    """The read-only directory account in Authentik (idempotent): role DIR_ROLE with exactly the
+    global permission DIR_PERMISSION, group DIR_GROUP holding only that role, service account
+    DIR_USER in only that group, and its non-expiring API token DIR_TOKEN_ID (created once, kept
+    after). A re-run narrows anything someone widened. `req(path, method='GET', data=None)` ->
+    (status, json). Returns the token key; raises with a short reason (never the key)."""
+    q = urllib.parse.quote
+    role = _first(req, f'rbac/roles/?name={q(DIR_ROLE)}', 'name', DIR_ROLE)
+    if not role:
+        st, role = req('rbac/roles/', 'POST', {'name': DIR_ROLE})
+        if st != 201 or not (role or {}).get('pk'):
+            raise RuntimeError(f'could not create the role {DIR_ROLE}: HTTP {st}')
+    rpk = role['pk']
+    st, res = req(f'rbac/permissions/?role={q(rpk)}&page_size=200')
+    if st != 200:
+        raise RuntimeError(f'could not read the permissions of {DIR_ROLE}: HTTP {st}')
+    have = {f'{p.get("app_label")}.{p.get("codename")}' for p in (res or {}).get('results', [])}
+    extra = sorted(have - {DIR_PERMISSION})
+    if extra:
+        st, _ = req(f'rbac/permissions/assigned_by_roles/{rpk}/unassign/', 'PATCH', {'permissions': extra})
+        if st not in (200, 204):
+            raise RuntimeError(f'could not take extra permissions off {DIR_ROLE}: HTTP {st}')
+    if DIR_PERMISSION not in have:
+        st, _ = req(f'rbac/permissions/assigned_by_roles/{rpk}/assign/', 'POST', {'permissions': [DIR_PERMISSION]})
+        if st not in (200, 201):
+            raise RuntimeError(f'could not give {DIR_ROLE} {DIR_PERMISSION}: HTTP {st}')
+
+    g = _find(req, 'groups', 'name', DIR_GROUP)
+    if not g:
+        st, g = req('core/groups/', 'POST', {'name': DIR_GROUP, 'is_superuser': False, 'roles': [rpk]})
+        if st != 201 or not (g or {}).get('pk'):
+            raise RuntimeError(f'could not create the group {DIR_GROUP}: HTTP {st}')
+    elif g.get('is_superuser') or [str(r) for r in (g.get('roles') or [])] != [str(rpk)]:
+        st, _ = req(f'core/groups/{g["pk"]}/', 'PATCH', {'is_superuser': False, 'roles': [rpk]})
+        if st not in (200, 204):
+            raise RuntimeError(f'could not reset the group {DIR_GROUP}: HTTP {st}')
+
+    u = _find(req, 'users', 'username', DIR_USER)
+    if not u:
+        # No password is ever set: the API token is the account's only credential.
+        st, u = req('core/users/', 'POST', {
+            'username': DIR_USER, 'name': 'MeshRelay directory sync (read-only)', 'is_active': True,
+            'type': 'service_account', 'path': 'goauthentik.io/service-accounts', 'groups': [g['pk']]})
+        if st != 201 or not (u or {}).get('pk'):
+            raise RuntimeError(f'could not create the Authentik user {DIR_USER}: HTTP {st}')
+    if ([str(x) for x in (u.get('groups') or [])] != [str(g['pk'])] or not u.get('is_active', True)
+            or u.get('type') != 'service_account'):
+        st, _ = req(f'core/users/{u["pk"]}/', 'PATCH', {'groups': [g['pk']], 'is_active': True,
+                                                         'type': 'service_account'})
+        if st not in (200, 204):
+            raise RuntimeError(f'could not reset {DIR_USER}: HTTP {st}')
+
+    # Never PATCH this token: Authentik's token update gives the token to whoever makes the call
+    # (seen on 2026.8.5), so an admin "fix" would turn it into an ADMIN token. Anything off about it
+    # means delete and create again.
+    st, tok = req(f'core/tokens/{DIR_TOKEN_ID}/')
+    if st == 200 and ((tok or {}).get('user') != u['pk'] or tok.get('intent') != 'api'
+                      or tok.get('expiring') is not False):
+        st, _ = req(f'core/tokens/{DIR_TOKEN_ID}/', 'DELETE')
+        if st not in (200, 204, 404):
+            raise RuntimeError(f'could not replace the API token {DIR_TOKEN_ID}: HTTP {st}')
+        st = 404
+    if st == 404:
+        st, tok = req('core/tokens/', 'POST', {
+            'identifier': DIR_TOKEN_ID, 'intent': 'api', 'user': u['pk'], 'expiring': False,
+            'description': 'MeshRelay directory sync (read-only: view users)'})
+        if st != 201:
+            raise RuntimeError(f'could not create the API token {DIR_TOKEN_ID}: HTTP {st}')
+    elif st != 200:
+        raise RuntimeError(f'could not read the API token {DIR_TOKEN_ID}: HTTP {st}')
+    st, res = req(f'core/tokens/{DIR_TOKEN_ID}/view_key/')
+    key = (res or {}).get('key') if st == 200 else ''
+    if not key or any(c <= ' ' or c > '~' for c in key):
+        raise RuntimeError(f'could not read the API token {DIR_TOKEN_ID}: HTTP {st}')
+    # The key read must still belong to the read-only account.
+    st, tok = req(f'core/tokens/{DIR_TOKEN_ID}/')
+    if st != 200 or (tok or {}).get('user') != u['pk'] or tok.get('intent') != 'api':
+        raise RuntimeError(f'the API token {DIR_TOKEN_ID} does not belong to {DIR_USER}')
+    return key
+
+
+def remove_directory_account(req):
+    """Token, account, group and role, in that order. Returns (removed, still there)."""
+    removed, left = [], []
+
+    def note(name, st):
+        if st in (200, 204):
+            removed.append(name)
+        elif st != 404:
+            left.append(f'{name} (HTTP {st})')
+
+    st, _ = req(f'core/tokens/{DIR_TOKEN_ID}/', 'DELETE')
+    note(DIR_TOKEN_ID, st)
+    for kind, field, name in (('users', 'username', DIR_USER), ('groups', 'name', DIR_GROUP)):
+        x = _find(req, kind, field, name)
+        if x:
+            st, _ = req(f'core/{kind}/{x["pk"]}/', 'DELETE')
+            note(name, st)
+    role = _first(req, f'rbac/roles/?name={urllib.parse.quote(DIR_ROLE)}', 'name', DIR_ROLE)
+    if role:
+        st, _ = req(f'rbac/roles/{role["pk"]}/', 'DELETE')
+        note(DIR_ROLE, st)
+    return removed, left
+
+
+def _ak_requester(ctx, settings):
+    """req(path, method, data) bound to this box's Authentik, or None. Tests hand in their own
+    Authentik as ctx['meshrelay_ak_request'] (same pattern as meshrelay_fetch)."""
+    base, headers = _ak(ctx, settings)
+    if not base:
+        return None
+    fake = ctx.get('meshrelay_ak_request')
+    if fake:
+        return lambda path, method='GET', data=None: fake(path, method, data)
+    return lambda path, method='GET', data=None: _ak_http(base, headers, path, method, data)
+
+
+def directory_url(ctx, settings):
+    """The Authentik address MeshRelay (a host process) reads users from, or ''.
+    Authentik on this box: its loopback HTTP port (MeshRelay allows http:// on loopback only), so
+    it works with or without a domain and needs no certificate. Authentik on another server: its
+    public https name, which has a Let's Encrypt certificate, so only with a domain."""
+    api = (ctx['_get_authentik_api_url'](settings) if ctx.get('_get_authentik_api_url')
+           else 'http://127.0.0.1:9090').rstrip('/')
+    if _DIR_URL_RE.fullmatch(api) and api.startswith('http://'):
+        return api
+    if (settings.get('fqdn') or '').strip() and ctx.get('_get_service_domain') and ctx.get('_pub_hostport'):
+        url = 'https://' + ctx['_pub_hostport'](ctx['_get_service_domain'](settings, 'authentik'))
+        if _DIR_URL_RE.fullmatch(url):
+            return url
+    return ''
+
+
+def directory_version_ok(settings, tag):
+    """True when MeshRelay `tag` has the directory sync (or the test-box override is set)."""
+    t, want = _tpv.version_tuple(tag), _tpv.version_tuple(DIR_MIN_VERSION)
+    return bool(t and t >= want) or (settings or {}).get(DIR_ANY_VERSION_KEY) is True
+
+
+def directory_status(settings, tag):
+    """The one line the MeshRelay page shows."""
+    if (settings or {}).get(DIR_KEY):
+        return DIR_STATUS_ON
+    if tag and not directory_version_ok(settings, tag):
+        return DIR_STATUS_OLD
+    return DIR_STATUS_OFF
+
+
+def _token_file_state(ctx):
+    """'<type> <owner> <mode>' of the token file without following a link, '' when it is not there."""
+    r = _priv(ctx, ['stat', '-c', '%F %U %a', DIR_TOKEN_PATH], check=False)
+    return (r.stdout or '').strip() if r.returncode == 0 else ''
+
+
+def _token_file_holds(ctx, token):
+    if _token_file_state(ctx) not in (f'regular file {RUN_USER} 600',):
+        return False
+    try:
+        return ctx['_read_priv'](DIR_TOKEN_PATH).strip() == token
+    except Exception:
+        return False
+
+
+def _write_token_file(ctx, token):
+    """Put the token in place: a temp file next to it, created 600 by root, given to `ptt` without
+    following a link, then renamed over the old one. The folder is root-owned 711: `ptt` reaches the
+    file but cannot list or change the folder. The token goes only into the write itself (the broker
+    logs the path, never the content)."""
+    tmp = DIR_SECRETS + '/.directory-token.new'
+    _priv(ctx, ['mkdir', '-p', DIR_SECRETS])
+    _priv(ctx, ['chown', '-h', 'root:root', DIR_SECRETS])
+    _priv(ctx, ['chmod', '711', DIR_SECRETS])
+    _priv(ctx, ['rm', '-f', tmp])
+    # atomic: the temp file is created 600 before the token goes in (never a moment at 644)
+    ctx['_write_priv'](tmp, token + '\n', perm=0o600, atomic=True)
+    _priv(ctx, ['chown', '-h', f'{RUN_USER}:{RUN_USER}', tmp])
+    _priv(ctx, ['mv', '-f', tmp, DIR_TOKEN_PATH])
+
+
+def _remove_token_file(ctx):
+    _priv(ctx, ['rm', '-f', DIR_TOKEN_PATH, DIR_SECRETS + '/.directory-token.new'], check=False)
+
+
+def _save_dir(ctx, value):
+    s = ctx['load_settings']()
+    if value:
+        s[DIR_KEY] = value
+    else:
+        s.pop(DIR_KEY, None)
+    ctx['save_settings'](s)
+
+
+def directory_setup(ctx, plog, tag):
+    """Set up (idempotently) the directory connection for MeshRelay `tag`. Returns {'url': ...}
+    for the unit, or None. Never raises: the directory sync is optional, and Deploy and Update go
+    on without it."""
+    s = ctx['load_settings']()
+    try:
+        if not directory_version_ok(s, tag):
+            plog(f"  Directory connection: {DIR_STATUS_OLD} (this is {tag or 'an unknown version'}), skipped")
+            _save_dir(ctx, None)
+            return None
+        req = _ak_requester(ctx, s)
+        if not req:
+            plog("  Directory connection: no Authentik on this box, skipped")
+            _remove_token_file(ctx)
+            _save_dir(ctx, None)
+            return None
+        url = directory_url(ctx, s)
+        if not url:
+            plog("  Directory connection: Authentik runs on another server and this box has no domain, "
+                 "so MeshRelay cannot reach it over https; skipped")
+            _save_dir(ctx, None)
+            return None
+        token = ensure_directory_token(req)
+        if _token_file_holds(ctx, token):
+            plog(f"✓ Directory connection: {DIR_USER} (view users only), token file unchanged")
+        else:
+            _write_token_file(ctx, token)
+            if _token_file_state(ctx) != f'regular file {RUN_USER} 600':
+                raise RuntimeError('the token file is not a 600 file owned by ptt after the write')
+            plog(f"✓ Directory connection: {DIR_USER} (view users only), token file written")
+        del token
+        _save_dir(ctx, {'url': url})
+        plog("  MeshRelay > Directory sync stays off until a super admin ticks Enabled")
+        return {'url': url}
+    except Exception as e:
+        _LOG.error('MeshRelay directory connection failed: %s', e)
+        plog(f"⚠ Directory connection not set up: {str(e)[:160]}")
+        prev = s.get(DIR_KEY)
+        try:
+            kept = bool(prev) and _token_file_state(ctx) == f'regular file {RUN_USER} 600'
+        except Exception:
+            kept = False
+        if kept:
+            plog("  the connection from the last deploy stays in place")
+            return {'url': prev.get('url', '')} if _DIR_URL_RE.fullmatch(prev.get('url', '')) else None
+        try:
+            _save_dir(ctx, None)
+        except Exception:
+            pass
+        return None
+
+
+def _apply_directory_to_unit(ctx, directory):
+    """Update: put the directory lines into the installed unit (or take them out). True when the
+    unit changed (the caller restarts the service anyway)."""
+    old = ctx['_read_priv'](UNIT_PATH)
+    new = unit_with_directory_env(old, directory)
+    if new is None or new == old:
+        return False
+    ctx['_write_priv'](UNIT_PATH, new, perm=0o644)
+    _priv(ctx, ['systemctl', 'daemon-reload'])
+    return True
+
+
+def directory_remove(ctx, settings):
+    """Uninstall: token file, then the Authentik token, account, group and role. Steps for the log."""
+    steps = []
+    _remove_token_file(ctx)
+    steps.append('Directory connection token file deleted')
+    try:
+        req = _ak_requester(ctx, settings)
+        if req:
+            removed, left = remove_directory_account(req)
+            if removed:
+                steps.append(f'Directory connection removed from Authentik: {", ".join(removed)}')
+            if left:
+                steps.append(f'Directory connection: could not remove {", ".join(left)}')
+    except Exception as e:
+        _LOG.error('MeshRelay directory cleanup failed: %s', e)
+        steps.append('Directory connection cleanup in Authentik skipped, see the console log')
+    return steps
+
+
 # ── deploy / update / rollback / uninstall ───────────────────────────────────
 
 def deploy_validate(data):
@@ -829,8 +1197,10 @@ def deploy(ctx, job, params):
         if prob:
             raise RuntimeError(prob)
         plog("📡 Step 4/7 — Service")
+        directory = directory_setup(ctx, plog, RELEASE['tag'])
         ctx['_write_priv'](UNIT_PATH, unit_text(_selinux_enforcing(),
-                                                transcribe_env=not config_sets_transcribe_dir(read_config(ctx))),
+                                                transcribe_env=not config_sets_transcribe_dir(read_config(ctx)),
+                                                directory=directory),
                            perm=0o644)
         _priv(ctx, ['systemctl', 'daemon-reload'])
         _priv(ctx, ['systemctl', 'enable', UNIT])
@@ -1005,6 +1375,12 @@ def update(ctx, plog=None, release=None):
         _priv(ctx, ['chmod', '755', BIN_PATH])
         _priv(ctx, ['rm', '-rf', WEB_DIR])
         _install_tree(ctx, web_root, WEB_DIR)
+        try:
+            _apply_directory_to_unit(ctx, directory_setup(ctx, plog, rel['tag']))
+        except Exception as e:
+            # the directory sync is optional: the update goes on with the unit as it was
+            _LOG.error('MeshRelay directory lines not written to the unit: %s', e)
+            plog("⚠ Directory connection not written to the service, see the console log")
         _priv(ctx, ['systemctl', 'start', UNIT])
         ok, why = False, ''
         for _ in range(15):
@@ -1153,6 +1529,8 @@ def uninstall(ctx, job, params):
     steps.append('Service stopped and removed')
     ctx['_fw_remove'](PTT_PORT, 'udp')
     steps.append(f'UDP {PTT_PORT} closed')
+    s = ctx['load_settings']()
+    steps += directory_remove(ctx, s)
     _priv(ctx, ['rm', '-rf', INSTALL_DIR], check=False)
     steps.append('Program files removed')
     if (params or {}).get('keep_data'):
@@ -1163,6 +1541,7 @@ def uninstall(ctx, job, params):
         steps.append('Data removed (users, recordings, TAK connection keys)')
     s = ctx['load_settings']()
     s.pop('meshrelay', None)
+    s.pop(DIR_KEY, None)
     drop_first_password(s)
     ctx['save_settings'](s)
     ctx['generate_caddyfile'](s)        # the vhost goes: the module no longer detects as installed
@@ -1284,5 +1663,6 @@ def register(ctx):
         'requires_modules': ['authentik'],    # the dashboard is published only behind Authentik
         'ports': [f'{PTT_PORT}/udp'],   # the web port listens on 127.0.0.1 only (web_bind) + firewall deny rule
         'service_units': [UNIT],
-        'settings_keys': ['meshrelay', 'meshrelay_github_token', FIRST_PW_KEY, FIRST_PW_AT_KEY],
+        'settings_keys': ['meshrelay', 'meshrelay_github_token', FIRST_PW_KEY, FIRST_PW_AT_KEY,
+                          DIR_KEY, DIR_ANY_VERSION_KEY],
     })
