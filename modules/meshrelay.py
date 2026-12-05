@@ -119,6 +119,11 @@ DIR_SECRETS = INSTALL_DIR + '/secrets'           # root-owned, 711
 DIR_TOKEN_PATH = DIR_SECRETS + '/directory-token'  # owner ptt, 600 (the app refuses anything looser)
 DIR_ENV_PREFIX = 'MESHRELAY_DIRECTORY_'
 DIR_KEY = 'meshrelay_directory'                  # settings: {'url': ...} once set up
+# TAK Portal must not offer DIR_GROUP (a member of it can view every user) or list DIR_USER. The
+# console hides both by name in TAK Portal's USERS_HIDDEN_PREFIXES / GROUPS_HIDDEN_PREFIXES
+# (app.py TAKPORTAL_REQUIRED_PREFIXES). The group also carries the attribute TAK Portal 2.1.5 left
+# on Authentik's own admin groups on the live test box (Dec 5); merged into the group's attributes.
+DIR_HIDDEN_ATTRS = {'tak_portal_hidden': 'true'}
 # Test boxes only: also set the connection up when the installed MeshRelay's version is not known
 # to be v4.16.0 or later (an unreleased build put in place by hand). Set it by hand in settings.json.
 DIR_ANY_VERSION_KEY = 'meshrelay_directory_any_version'
@@ -859,11 +864,15 @@ def ensure_directory_token(req):
 
     g = _find(req, 'groups', 'name', DIR_GROUP)
     if not g:
-        st, g = req('core/groups/', 'POST', {'name': DIR_GROUP, 'is_superuser': False, 'roles': [rpk]})
+        st, g = req('core/groups/', 'POST', {'name': DIR_GROUP, 'is_superuser': False, 'roles': [rpk],
+                                             'attributes': dict(DIR_HIDDEN_ATTRS)})
         if st != 201 or not (g or {}).get('pk'):
             raise RuntimeError(f'could not create the group {DIR_GROUP}: HTTP {st}')
-    elif g.get('is_superuser') or [str(r) for r in (g.get('roles') or [])] != [str(rpk)]:
-        st, _ = req(f'core/groups/{g["pk"]}/', 'PATCH', {'is_superuser': False, 'roles': [rpk]})
+    elif (g.get('is_superuser') or [str(r) for r in (g.get('roles') or [])] != [str(rpk)]
+          or any((g.get('attributes') or {}).get(k) != v for k, v in DIR_HIDDEN_ATTRS.items())):
+        attrs = g.get('attributes') if isinstance(g.get('attributes'), dict) else {}
+        st, _ = req(f'core/groups/{g["pk"]}/', 'PATCH', {'is_superuser': False, 'roles': [rpk],
+                                                          'attributes': {**attrs, **DIR_HIDDEN_ATTRS}})
         if st not in (200, 204):
             raise RuntimeError(f'could not reset the group {DIR_GROUP}: HTTP {st}')
 

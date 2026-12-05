@@ -25,6 +25,7 @@ is set up. That the token really is view-only is a box test against a real Authe
 (tools: dirtoken_check.py, 2026.8.5).
 """
 
+import ast
 import hashlib
 import importlib.util
 import io
@@ -415,6 +416,53 @@ def test_the_account_has_no_password_and_only_its_group():
     assert 'password' not in u and u['type'] == 'service_account' and len(u['groups']) == 1
     assert not any('set_password' in p for _, p in ak.calls)
     assert not M.DIR_GROUP.startswith('meshrelay-')        # stays apart from sign-in groups
+
+
+# ── hidden from TAK Portal ────────────────────────────────────────────────────────────────────
+
+def test_the_group_is_created_hidden_from_tak_portal():
+    ak = FakeAuthentik()
+    M.ensure_directory_token(ak)
+    g = next(iter(ak.groups.values()))
+    assert g['attributes'] == {'tak_portal_hidden': 'true'}
+
+
+def test_a_re_run_puts_the_hidden_mark_back_and_keeps_other_attributes():
+    ak = FakeAuthentik()
+    M.ensure_directory_token(ak)
+    g = next(iter(ak.groups.values()))
+    g['attributes'] = {'notes': 'kept', 'tak_portal_hidden': 'false'}
+    M.ensure_directory_token(ak)
+    assert g['attributes'] == {'notes': 'kept', 'tak_portal_hidden': 'true'}
+    g['attributes'] = None                                   # someone cleared them
+    M.ensure_directory_token(ak)
+    assert g['attributes'] == {'tak_portal_hidden': 'true'}
+
+
+def test_a_healthy_group_is_not_patched_again():
+    ak = FakeAuthentik()
+    M.ensure_directory_token(ak)
+    ak.calls.clear()
+    M.ensure_directory_token(ak)
+    assert not any(m == 'PATCH' and p.startswith('core/groups/') for m, p in ak.calls)
+
+
+def _app_constant(name):
+    tree = ast.parse(APP)
+    node = next(n for n in tree.body if isinstance(n, ast.Assign)
+                and any(getattr(t, 'id', None) == name for t in n.targets))
+    return ast.literal_eval(node.value)
+
+
+def test_tak_portal_hides_the_account_and_the_group_by_name():
+    """The console's own way of hiding its accounts and groups in TAK Portal: name prefixes it adds
+    to the portal's lists on every console start (_takportal_admin_guardrail)."""
+    req = _app_constant('TAKPORTAL_REQUIRED_PREFIXES')
+    assert any(M.DIR_USER.lower().startswith(p.lower()) for p in req['USERS_HIDDEN_PREFIXES'])
+    assert any(M.DIR_GROUP.lower().startswith(p.lower()) for p in req['GROUPS_HIDDEN_PREFIXES'])
+    # never a prefix that also hides MeshRelay's sign-in groups (meshrelay-*) or a person's account
+    for p in req['GROUPS_HIDDEN_PREFIXES']:
+        assert not 'meshrelay-super-admins'.lower().startswith(p.lower())
 
 
 # ── uninstall ─────────────────────────────────────────────────────────────────────────
