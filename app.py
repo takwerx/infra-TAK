@@ -128324,9 +128324,12 @@ def _java_alternative_state(fam=None):
         return '', ''
 
 
-# ops #1343: TAK Server releases the JDK 17 pin below is known to be right for (5.x). A newer
-# major may need a newer Java, so the pin is left alone for it rather than forced.
+# ops #1343: TAK Server releases the JDK 17 pin below is known to be right for (up to 5.8). A newer
+# release may need a newer Java, so the pin is left alone for it rather than forced.
+# ops #1816: TAK Server 5.9 needs Java 25 (its package depends on openjdk-25-jdk). Forcing JDK 17
+# on a 5.9 box at every console start would stop TAK from starting, so the ceiling is 5.8.
 _TAK_JVM_PIN_MAX_MAJOR = 5
+_TAK_JVM_PIN_MAX_MINOR = 8
 
 
 def _tak_jvm_pin_applies(version):
@@ -128335,8 +128338,8 @@ def _tak_jvm_pin_applies(version):
     t = _os_upgrade_tak_version_tuple(version)
     if t is None:
         return True, ''
-    if t[0] > _TAK_JVM_PIN_MAX_MAJOR:
-        return False, f'TAK Server {t[0]}.{t[1]} is newer than the 5.x line JDK 17 is known to suit'
+    if t > (_TAK_JVM_PIN_MAX_MAJOR, _TAK_JVM_PIN_MAX_MINOR):
+        return False, f'TAK Server {t[0]}.{t[1]} is newer than the 5.8 line JDK 17 is known to suit'
     return True, ''
 
 
