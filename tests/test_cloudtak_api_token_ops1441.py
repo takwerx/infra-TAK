@@ -140,6 +140,14 @@ class Portal:
         return _node(self.dir, "const c=require('./services/cryptoSecrets'),s=require('./services/settings.service');"
                                "process.stdout.write(c.decryptSecret(s.getSettings().CLOUDTAK_API_TOKEN||''))")
 
+    def roll_back(self):
+        """TAK Portal goes back to a version older than 2.1.0 by hand: no API connection, its settings file stays as it was."""
+        pathlib.Path(self.dir, 'services', 'cloudtakApi.service.js').unlink()
+
+    def roll_forward(self):
+        """TAK Portal comes forward to 2.1.x again, with the settings it kept."""
+        pathlib.Path(self.dir, 'services', 'cloudtakApi.service.js').write_text(_API)
+
     def paste(self, token, url=None):
         """An admin pastes a token (and maybe an address) in TAK Portal's own settings page."""
         js = ("const a=require('./services/cloudtakApi.service'),s=require('./services/settings.service');"
@@ -157,13 +165,13 @@ def portal(tmp_path):
 
 CONSOLE_NAMES = (
     '_cloudtak_api_hands_off', '_cloudtak_api_fp', '_cloudtak_api_cert_problem', '_cloudtak_api_portal', '_cloudtak_api_headers',
-    '_cloudtak_api_rows', '_cloudtak_api_delete_rows', '_cloudtak_api_ours_fps', '_cloudtak_api_portal_req',
+    '_cloudtak_api_rows', '_cloudtak_api_delete_rows', '_cloudtak_api_gone', '_cloudtak_api_gone_saved', '_cloudtak_api_ours_fps', '_cloudtak_api_portal_req',
     '_cloudtak_api_plan', '_cloudtak_api_foreign', '_cloudtak_api_is_good', '_cloudtak_api_set',
     '_cloudtak_api_mint', '_cloudtak_api_take_back', '_cloudtak_api_ensure', '_cloudtak_api_remove',
     '_cloudtak_admin_token',
 )
 CONSOLE_CONSTS = ('CLOUDTAK_API_TOKEN_NAME', 'CLOUDTAK_API_MIN_VERSION', '_CLOUDTAK_API_BASE',
-                  '_CLOUDTAK_API_SSL_MODES', '_CLOUDTAK_API_STATE_KEY', '_CLOUDTAK_API_LAST_KEY',
+                  '_CLOUDTAK_API_SSL_MODES', '_CLOUDTAK_API_STATE_KEY', '_CLOUDTAK_API_LAST_KEY', '_CLOUDTAK_API_GONE_KEY',
                   '_CLOUDTAK_API_FP_RE', '_CLOUDTAK_API_LOCK', '_CLOUDTAK_API_FOREIGN', '_CLOUDTAK_API_PORTAL_JS')
 
 
@@ -596,6 +604,63 @@ def test_our_state_lost_but_the_portal_holds_our_token_it_is_still_ours(box, por
     r = _ensure(b, 'periodic')
     assert r['status'] == 'minted'
     assert len(b.ours()) == 1 and portal.token() == next(iter(b.ours().values()))['token']
+
+
+def test_a_portal_rolled_back_and_forward_again_gets_a_new_token_not_a_dead_one(box, portal):
+    """ops #1705: the portal goes back to 2.0.43 (cannot be cleared), the console takes its token back and
+    deletes the row, the portal comes forward with the old token text. That text is ours and dead: it is replaced."""
+    b = box()
+    assert _ensure(b, 'start')['status'] == 'minted'
+    dead = portal.token()
+    portal.roll_back()
+    r = _ensure(b, 'periodic')
+    assert r['status'] == 'removed' and not b.ours()
+    assert portal.token() == dead                                   # 2.0.43 has no way to clear it
+    assert 'cloudtak_api_state' not in b.settings
+    portal.roll_forward()
+    r = _ensure(b, 'periodic')
+    assert r['status'] == 'minted', r
+    assert len(b.ours()) == 1 and portal.token() == next(iter(b.ours().values()))['token'] != dead
+    assert portal.settings()['CLOUDTAK_API_URL'] == URL
+    assert 'cloudtak_api_gone' not in b.settings                    # folded into the state once replaced
+    assert _ensure(b, 'periodic')['status'] == 'kept'
+    assert dead not in b.everything() and MARK not in json.dumps(b.settings)
+
+
+def test_a_rollback_that_took_the_token_back_also_remembers_it_after_cloudtak_uninstall(box, portal):
+    b = box()
+    _ensure(b, 'start')
+    dead = portal.token()
+    portal.roll_back()
+    ok, _e = b.ns()['_cloudtak_api_remove']('cloudtak uninstall')
+    assert ok and 'cloudtak_api_state' not in b.settings and portal.token() == dead
+    b.rows = {k: v for k, v in b.rows.items() if k not in b.ours()}     # the uninstall took CloudTAK's database with it
+    portal.roll_forward()
+    assert _ensure(b, 'periodic')['status'] == 'minted' and portal.token() != dead
+
+
+def test_an_admin_token_pasted_while_the_portal_was_rolled_back_is_still_never_replaced(box, portal):
+    b = box()
+    _ensure(b, 'start')
+    portal.roll_back()
+    _ensure(b, 'periodic')
+    portal.roll_forward()
+    portal.paste(OPERATOR)                                           # the admin pastes his own after coming forward
+    r = _ensure(b, 'periodic')
+    assert r['status'] == 'skipped' and 'its own' in r['reason']
+    assert portal.token() == OPERATOR and not b.ours() and b.events.count('mint') == 1
+
+
+def test_a_portal_token_we_never_made_stays_foreign_even_after_a_rollback_of_ours(box, portal):
+    """What we remember is hashes of OUR tokens only: another token on the portal is not ours."""
+    b = box()
+    _ensure(b, 'start')
+    portal.roll_back()
+    _ensure(b, 'periodic')
+    portal.roll_forward()
+    portal.paste('etl.SOME.OTHER.TOKEN')
+    r = _ensure(b, 'periodic')
+    assert r['status'] == 'skipped' and portal.token() == 'etl.SOME.OTHER.TOKEN'
 
 
 # S4 on the console side

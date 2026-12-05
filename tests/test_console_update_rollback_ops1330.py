@@ -490,7 +490,7 @@ def test_snapshot_without_git_keeps_the_old_guess_rather_than_no_rollback(tmp_pa
 
 
 def test_update_now_uses_the_snapshot_helper():
-    src = _src('update_apply')
+    src = _src('_update_apply_run')
     assert "_console_rollback_snapshot(" in src and "console_dir, VERSION, _s.get('console_rollback')" in src
     assert "f'v{VERSION}'" not in src            # the guessed tag is gone from Update Now
 

@@ -5230,15 +5230,85 @@ def _do_stack_pg_restore(req):
     docker = shutil.which('docker', path=BROKER_TRUSTED_PATH)
     if not docker:
         return {'ok': False, 'error': 'docker not found on trusted PATH'}
+    timeout = min(int(req.get('timeout') or DEFAULT_TIMEOUT), _PG_DUMP_MAX_TIMEOUT)
+    if req['container'] in _STACK_PG_SWAP_RESTORE:
+        return _swap_restore_pg(docker, req['container'], user, db, path, timeout)
     argv = [docker, 'exec', '-i', req['container'], 'pg_restore', '-U', user,
             '--clean', '--if-exists', '--no-owner', '-d', db]
-    timeout = min(int(req.get('timeout') or DEFAULT_TIMEOUT), _PG_DUMP_MAX_TIMEOUT)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, 'rb') as inp:
         proc = subprocess.run(argv, stdin=inp, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE, timeout=timeout)
     # pg_restore exits 1 on non-fatal warnings — passed through for the caller.
     return {'ok': True, 'returncode': proc.returncode,
+            'stderr': (proc.stderr or b'').decode(errors='replace')[-800:]}
+
+
+# ops #1751: the Authentik database cannot be restored over itself. `pg_restore --clean` removes only
+# the objects that are in the dump, so after a move to a newer Authentik release family the newer
+# tables stay behind: the old version then starts, and the next Update fails with `relation ... already
+# exists` and takes a dump of the mixed database. The restore goes into a NEW database first; only a
+# restore that worked and holds Authentik's migration table replaces the live one (drop, rename). A
+# restore that fails leaves the live database as it was. Fixed names only: the database and role come
+# from `_STACK_PG_CONTAINERS`, never from the caller.
+_STACK_PG_SWAP_RESTORE = frozenset({'authentik-postgresql-1'})
+_SWAP_RESTORE_TMP_DB = 'authentik_restore'
+
+
+def _swap_restore_pg(docker, container, user, db, path, timeout):
+    """Restore `path` into a new database, check it, then swap it in for `db`."""
+    tmp = _SWAP_RESTORE_TMP_DB
+
+    def psql(sql, database='postgres'):
+        return subprocess.run([docker, 'exec', container, 'psql', '-U', user, '-d', database,
+                               '-v', 'ON_ERROR_STOP=1', '-tA', '-c', sql],
+                              capture_output=True, timeout=min(timeout, 600))
+
+    def err(proc):
+        return (proc.stderr or b'').decode(errors='replace')[-400:]
+
+    def drop_tmp():
+        try:
+            psql('DROP DATABASE IF EXISTS %s WITH (FORCE)' % tmp)
+        except Exception:
+            pass
+
+    try:
+        first = psql('DROP DATABASE IF EXISTS %s WITH (FORCE)' % tmp)
+        if first.returncode == 0:
+            first = psql('CREATE DATABASE %s OWNER %s' % (tmp, user))
+        if first.returncode != 0:
+            return {'ok': False, 'error': 'cannot make the new database for the restore: ' + err(first)}
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as inp:
+            proc = subprocess.run([docker, 'exec', '-i', container, 'pg_restore', '-U', user,
+                                   '--no-owner', '-d', tmp],
+                                  stdin=inp, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout)
+        if proc.returncode not in (0, 1):
+            drop_tmp()
+            return {'ok': False, 'error': 'pg_restore into the new database failed (exit %s): %s; '
+                                          'the live database was not changed' % (proc.returncode, err(proc))}
+        check = psql('SELECT count(*) FROM django_migrations', tmp)
+        try:
+            migrations = int((check.stdout or b'0').decode().strip() or 0)
+        except ValueError:
+            migrations = 0
+        if check.returncode != 0 or migrations <= 0:
+            drop_tmp()
+            return {'ok': False, 'error': 'the restored database holds no Authentik migrations; '
+                                          'the live database was not changed'}
+        swap = subprocess.run([docker, 'exec', container, 'psql', '-U', user, '-d', 'postgres',
+                               '-v', 'ON_ERROR_STOP=1',
+                               '-c', 'DROP DATABASE %s WITH (FORCE)' % db,
+                               '-c', 'ALTER DATABASE %s RENAME TO %s' % (tmp, db)],
+                              capture_output=True, timeout=600)
+        if swap.returncode != 0:
+            return {'ok': False, 'error': 'the swap failed; the restored copy is the database %s in the same '
+                                          'container: %s' % (tmp, err(swap))}
+    except subprocess.TimeoutExpired:
+        drop_tmp()
+        return {'ok': False, 'error': 'the restore timed out; the live database was not changed'}
+    return {'ok': True, 'returncode': proc.returncode, 'swapped': True,
             'stderr': (proc.stderr or b'').decode(errors='replace')[-800:]}
 
 

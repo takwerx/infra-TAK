@@ -119,7 +119,9 @@ def test_script_runs_and_is_idempotent(tmp_path):
         assert r.returncode == 0, r.stderr
     calls = (tmp_path / 'log').read_text().splitlines()
     assert sum(' -I DOCKER-USER ' in c for c in calls) == 1, 'a rerun must not stack a second jump'
-    assert sum(c.endswith('-j DROP') for c in calls) == 2  # chain rebuilt each run (flush + refill)
+    # chain rebuilt each run (flush + refill); ops #1741: and its twin in the raw table
+    assert sum(c.endswith('-j DROP') and ' -t raw ' not in c for c in calls) == 2
+    assert sum(c.endswith('-j DROP') and ' -t raw ' in c for c in calls) == 2
 
 
 def test_remote_install_allows_ssh_source_and_server_ip_only():

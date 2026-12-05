@@ -164,6 +164,8 @@
 <span class="portal-collapse-toggle" style="transform:rotate(180deg)">&#9662;</span>
 </div>
 <div class="portal-collapse-body open" id="portal-container-logs-body">
+<div id="portal-status-row"></div>
+<div id="container-log-meta" style="font-size:11px;color:var(--text-dim);margin:0 0 4px 2px"></div>
 <div class="deploy-log" id="container-log">Loading logs...</div>
 </div>
 </div>
@@ -644,18 +646,20 @@ async function loadContainerLogs(){
         var r=await fetch('/api/takportal/logs?lines=80'+(logService?('&service='+encodeURIComponent(logService)):''));
         var d=await r.json();
         el.textContent='';
+        if(window.showLastLogLine)showLastLogLine('container-log-meta',d.last_line_at);
         if(d.entries&&d.entries.length>0){
-            d.entries.forEach(function(e){
+            d.entries.forEach(function(e,i){
                 var l=document.createElement('div');
                 if(e.indexOf('error')>=0||e.indexOf('Error')>=0)l.style.color='var(--red)';
                 else if(e.indexOf('warn')>=0||e.indexOf('Warn')>=0)l.style.color='var(--yellow)';
                 l.textContent=e;el.appendChild(l);
+                if(d.tags&&d.tags[i]&&window.addLogTag)addLogTag(el,d.tags[i]);
             });
             el.scrollTop=el.scrollHeight;
         }else{el.textContent='No logs available yet.';}
     }catch(e){el.textContent='Failed to load logs';}
 }
-if(document.getElementById('container-log')){loadContainerLogs();setInterval(loadContainerLogs,10000)}
+if(document.getElementById('container-log')){loadContainerLogs();setInterval(loadContainerLogs,10000);if(window.watchStatusRow)watchStatusRow('portal-status-row','/api/takportal/reach')}
 
 function uninstallPortal(){
     document.getElementById('portal-uninstall-modal').classList.add('open');

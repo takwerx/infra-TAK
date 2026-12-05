@@ -243,3 +243,96 @@
     return handle;
   };
 })();
+
+/* ops #1679 — "Last log line: <your time> (13 h ago)" over a container log pane.
+ * A quiet, healthy container leaves its last errors at the bottom of the pane for ever;
+ * this line says how old the newest line is, so an old error does not read as a live one.
+ *   showLastLogLine('container-log-meta', d.last_line_at)   // d from /api/*logs
+ * `iso` is the UTC time the server found in the newest log line (2026-12-02T02:34:50Z). */
+(function () {
+  'use strict';
+  function _ago(ms) {
+    var s = Math.max(0, Math.round(ms / 1000));
+    if (s < 90) return s + ' s ago';
+    var m = Math.round(s / 60);
+    if (m < 90) return m + ' min ago';
+    var h = Math.round(m / 60);
+    if (h < 48) return h + ' h ago';
+    return Math.round(h / 24) + ' days ago';
+  }
+  window.showLastLogLine = function (metaId, iso) {
+    var el = document.getElementById(metaId);
+    if (!el) return;
+    var t = iso ? Date.parse(iso) : NaN;
+    if (isNaN(t)) { el.textContent = ''; return; }
+    el.textContent = 'Last log line: ' + new Date(t).toLocaleString() + ' (' + _ago(Date.now() - t) +
+      '). Line times are UTC.';
+  };
+})();
+
+/* ops #1679 part 2 — a status row above a log pane: what is true NOW.
+ *   watchStatusRow('portal-status-row', '/api/takportal/reach')
+ * The server answers {state: ok|fail|unknown|none, text}. Green = works, red = the check ran and
+ * failed just now, gray = the check could not run, none = no row. The row asks on open, every
+ * 30 s while the tab is in front, and when "Check now" is pressed. A slow or failed answer only
+ * changes this row: the log pane is loaded by its own code. Server text goes in as text, never
+ * as HTML.
+ *   addLogTag(parentEl, text)   // a gray note line under the log line just added ("Expected") */
+(function () {
+  'use strict';
+  var COLORS = { ok: 'var(--green,#10b981)', fail: 'var(--red,#ef4444)', unknown: 'var(--text-dim,#64748b)' };
+  function _since(ms) {
+    var s = Math.max(0, Math.round(ms / 1000));
+    if (s < 10) return 'checked just now';
+    if (s < 90) return 'checked ' + s + ' s ago';
+    return 'checked ' + Math.round(s / 60) + ' min ago';
+  }
+  window.addLogTag = function (parent, text) {
+    if (!parent || !text) return;
+    var t = document.createElement('div');
+    t.textContent = '↳ ' + text;
+    t.style.color = 'var(--text-dim,#64748b)';
+    t.style.fontStyle = 'italic';
+    parent.appendChild(t);
+  };
+  window.watchStatusRow = function (rowId, url) {
+    var el = document.getElementById(rowId);
+    if (!el || el._watching) return;
+    el._watching = true;
+    var label = document.createElement('span');
+    var when = document.createElement('span');
+    var btn = document.createElement('a');
+    btn.textContent = 'Check now';
+    btn.href = '#';
+    btn.style.cssText = 'margin-left:10px;color:var(--cyan,#06b6d4);text-decoration:none;font-size:11px';
+    when.style.cssText = 'margin-left:8px;color:var(--text-dim,#64748b);font-size:11px';
+    el.style.cssText = 'display:none;font-size:12px;padding:6px 10px;margin:0 0 6px 0;border-left:3px solid var(--text-dim,#64748b);' +
+      'background:rgba(255,255,255,0.03);border-radius:4px';
+    el.appendChild(label); el.appendChild(when); el.appendChild(btn);
+    var at = 0, busy = false;
+    function tick() { if (at) when.textContent = '(' + _since(Date.now() - at) + ')'; }
+    function paint(d) {
+      var st = d && d.state;
+      if (st === 'none' || !st) { el.style.display = 'none'; return; }
+      var c = COLORS[st] || COLORS.unknown;
+      el.style.display = 'block';
+      el.style.borderLeftColor = c;
+      label.style.color = c;
+      label.textContent = (st === 'ok' ? '● ' : st === 'fail' ? '● ' : '○ ') + (d.text || '');
+      at = Date.now();
+      tick();
+    }
+    function check() {
+      if (busy) return;
+      busy = true;
+      fetch(url, { credentials: 'same-origin' }).then(function (r) { return r.json(); })
+        .then(paint)
+        .catch(function () { paint({ state: 'unknown', text: 'Could not check.' }); })
+        .then(function () { busy = false; });
+    }
+    btn.onclick = function (ev) { ev.preventDefault(); check(); };
+    check();
+    setInterval(function () { if (!document.hidden) check(); }, 30000);
+    setInterval(tick, 5000);
+  };
+})();

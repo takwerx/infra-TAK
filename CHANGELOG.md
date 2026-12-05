@@ -4,6 +4,28 @@ All notable changes to infra-TAK, newest first. Each entry opens with a plain-la
 
 Back to the [README](README.md).
 
+## v10.4.13-alpha — 2026-12-04 — A safe way back for Authentik, database moves that keep PostGIS, Guard Dog Disable that holds, and second-server security fixes
+
+**Headline: Authentik gets a safe way back after a failed version move, and Restore puts the right Authentik version back. Moving the database keeps PostGIS and the router table. Guard Dog Disable and Uninstall stop every timer. Second-server security fixes, and Update Now answers at once behind a proxy. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.4.13-alpha))
+
+**Security.**
+- Rocky 9 and RHEL second server: a firewall reload no longer leaves module ports open for a moment.
+- Two servers: the database password stays off the remote command line, and TAK's old unencrypted database rule is closed.
+- TAK Server configuration files can no longer be read by other local accounts.
+
+**Authentik.**
+- A safe way back after a failed version move. Full-stack Restore puts back the Authentik version of the backup.
+
+**Database and Guard Dog.**
+- Database move keeps PostGIS and the router table.
+- Guard Dog Disable and Uninstall stop every timer, and Disable holds after a restart or update.
+
+**Updates and modules.**
+- Update Now answers at once behind a proxy with a short timeout (#905).
+- TAK Portal rollback then forward keeps plugins working. Docker TAK Server 5.8 no longer shows unhealthy. fail2ban Install works after a hand removal.
+- Module log panels with times and a live status row. Google sign-in for deputies.
+- MediaMTX 1.22.1, MeshRelay 4.15.0, WebODM 4.1.1, NetBird dev pair 0.84.1.
+
 ## v10.4.12-alpha — 2026-12-03 — Two-server TAK Server updates that finish on Rocky and RHEL, a hands-off switch per module, one sign-in for the TAK Server admin page and WebTAK
 
 **Headline: On Rocky and RHEL two-server setups, the TAK Server Update finishes and leaves TAK Server running. Two-server updates keep the database encrypted with a non-root SSH user and past a held package. New per-module hands-off switches, an opt-in single sign-on for the TAK Server admin page and WebTAK, and a "Never ban Starlink addresses" setting. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.4.12-alpha))
@@ -34,6 +56,7 @@ Back to the [README](README.md).
 - Node-RED GeoJSON link feeds, MediaMTX 1.22.0, Redis 8.12.0, WebODM 4.1.0, PostGIS on a self-hosted database, and one relay for more than one box.
 
 **Known issues.**
+- If "Never ban Starlink addresses" is on, turn it off before you roll back. An older release keeps Starlink addresses never-banned until you update again.
 - Do not roll back to 10.4.8 or older on a server with newer Authentik data: Authentik's Redis keeps restarting. The rollback screen warns about it.
 - Adding a data feed to a mission fails on TAK Server 5.8. This is a TAK Server bug, not changed by this release.
 
