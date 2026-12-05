@@ -72,7 +72,10 @@ class Host:
     HELPERS = ('_mediamtx_editor_installed_version', '_mediamtx_version_tuple',
                '_mediamtx_editor_newer_than_pin', '_mediamtx_editor_body_problem',
                '_mediamtx_editor_remote_fetch_cmd', '_mediamtx_editor_fetch_pinned',   # ops #1555: refresh calls it
-               '_mediamtx_editor_refresh')
+               '_mediamtx_editor_refresh',
+               # ops #1733: Patch web editor also writes the stream site admin groups into the unit
+               '_unit_text_with_env', '_mediamtx_admin_groups_clean', '_mediamtx_editor_admin_groups',
+               '_mediamtx_admin_groups_unit_line', '_mediamtx_admin_groups_remote_sh')
 
     def __init__(self, monkeypatch, editor=None, remote=False, download=PINNED, download_error=None):
         self.files = {} if editor is None else {EDITOR_PATH: editor}
@@ -153,6 +156,12 @@ class Host:
             src = _const(name)
             if src:
                 exec(compile(src, 'app.py', 'exec'), self.ns)
+        for name in ('_MEDIAMTX_ADMIN_GROUPS_KEY', '_MEDIAMTX_ADMIN_GROUP_DEFAULT',
+                     '_MEDIAMTX_ADMIN_GROUP_RE', '_MEDIAMTX_ADMIN_GROUPS_MAX'):   # ops #1733
+            _m = re.search(r'^%s = .*$' % name, APP, re.M)
+            if _m:                                            # absent on the base branch
+                exec(_m.group(0), self.ns)
+        self.ns.setdefault('shlex', __import__('shlex'))
         for name in self.HELPERS:
             src = _fn(name)
             if src:                                           # absent on the base branch

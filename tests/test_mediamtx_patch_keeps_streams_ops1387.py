@@ -169,6 +169,11 @@ class Box:
             '_mediamtx_remote_unit_prestart_sh': lambda u: '',     # ops #1504 (own test file)
             '_mediamtx_editor_trusted_proxies': lambda s, c: '',
             '_MEDIAMTX_TRUSTED_PROXIES_KEY': 'K', 'MEDIAMTX_ENSURE_OVERLAY_SCRIPT': ENSURE,
+            # ops #1733 (admin groups ride in the same unit; own test file): stand-ins that change nothing
+            '_unit_text_with_env': lambda t, k, v, quote=False: t,
+            '_mediamtx_editor_admin_groups': lambda s=None: 'authentik Admins',
+            '_mediamtx_admin_groups_remote_sh': lambda u, s=None: '',
+            '_MEDIAMTX_ADMIN_GROUPS_KEY': 'M',
             'MEDIAMTX_REMOTE_EP_PATCH_SCRIPT': '# patch\n', '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask',),
             '_mediamtx_editor_ensure_py_deps': lambda: (deps_ok, 'ok'),
             '_mediamtx_editor_remote_py_deps': lambda c: (True, 'ok'),

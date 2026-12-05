@@ -93,6 +93,16 @@
 
   <div class="card" id="mtx-login-card" style="display:none;border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.06)"><div class="card-title" id="mtx-login-title">&#128274; Web console login</div><p id="mtx-login-text" style="font-size:13px;color:var(--text-secondary);line-height:1.5"></p><div id="mtx-login-secret" style="display:none;margin:10px 0;font-family:monospace;font-size:14px;color:var(--text-primary);word-break:break-all"></div><button class="btn" id="mtx-login-reveal" style="display:none" onclick="mtxLoginReveal()">Show password (once)</button> <button class="btn" id="mtx-login-check" style="display:none" onclick="mtxLoginCheck()">Check again</button></div>
 
+  <div class="card" id="mtx-admin-groups-card">
+    <div class="card-title">Stream site admins</div>
+    <p style="font-size:13px;color:var(--text-secondary);line-height:1.5">People in these Authentik groups are admins of the stream site (stream.&lt;your domain&gt;). Separate several groups with commas. The first group is the one the Stream Access page adds a person to. Only the groups listed here are admins of the stream site: keep <code>authentik Admins</code> in the list if those people should stay admins. Leave it as <code>authentik Admins</code> unless your admins sit in another group.</p>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px">
+      <input type="text" id="mtx-admin-groups" value="{{ mediamtx_admin_groups }}" maxlength="1100" style="flex:1;min-width:260px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-primary);color:var(--text-primary)">
+      <button class="control-btn" id="mtx-admin-groups-save" onclick="saveAdminGroups()">Save</button>
+    </div>
+    <div id="mtx-admin-groups-status" style="margin-top:10px;font-size:12px;color:var(--text-dim)"></div>
+  </div>
+
   <!-- Access info -->
   <div class="card">
     <div class="card-title">Access</div>
@@ -408,6 +418,24 @@ function loadLogs(unit) {
   fetch('/api/mediamtx/logs?lines=80&unit=' + encodeURIComponent(unit)).then(r => r.json()).then(d => {
     document.getElementById('service-logs').textContent = d.entries.join(String.fromCharCode(10)) || '(no output)';
   });
+}
+
+function saveAdminGroups() {
+  const el = document.getElementById('mtx-admin-groups');
+  const st = document.getElementById('mtx-admin-groups-status');
+  const btn = document.getElementById('mtx-admin-groups-save');
+  btn.disabled = true;
+  st.style.color = 'var(--text-dim)';
+  st.textContent = 'Saving and restarting the web editor…';
+  fetch('/api/mediamtx/admin-groups', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify({ groups: el.value }) })
+    .then(r => r.json())
+    .then(d => {
+      if (d.groups) el.value = d.groups;
+      st.textContent = d.success ? (d.message || 'Saved.') : (d.error || 'Could not save.');
+      st.style.color = d.success ? 'var(--green)' : 'var(--red)';
+    })
+    .catch(e => { st.textContent = 'Could not save: ' + e; st.style.color = 'var(--red)'; })
+    .finally(() => { btn.disabled = false; });
 }
 
 function runRecovery() {
