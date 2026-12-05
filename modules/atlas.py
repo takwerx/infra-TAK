@@ -6366,13 +6366,23 @@ def _db_container(project):
     return ids[0] if ids else ''
 
 
-def _run_pg_dump(cid):
-    """(returncode, stdout bytes, stderr text) of `pg_dump` inside the database container."""
+def _run_docker_bytes(argv, timeout):
+    """(returncode, stdout bytes, stderr text) of one command; never raises."""
     try:
-        p = subprocess.run(atlas_backup.dump_argv(cid), capture_output=True, timeout=1800)
+        p = subprocess.run(argv, capture_output=True, timeout=timeout)
     except Exception as exc:
         return 1, b'', str(exc)
     return p.returncode, p.stdout or b'', (p.stderr or b'').decode('utf-8', 'replace')
+
+
+def _run_pg_dump(cid):
+    """(returncode, dump bytes, error text) of `pg_dump` inside the database container.
+
+    ⚠️ **Staged and read back in parts, never one stdout.** On a non-root console the broker
+    returns a command's whole stdout in one reply capped at 32 MiB, so a real deployment's dump
+    failed with "response exceeds MAX_MSG" (CORAZ, Dec 5 2026). See `atlas_backup.CHUNK`.
+    """
+    return atlas_backup.read_staged_dump(cid, _run_docker_bytes)
 
 
 def _dump_version(ctx, inst, installed, plog=None):

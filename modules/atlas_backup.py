@@ -19,7 +19,9 @@ in as a function, so a test can fail the dump, truncate it or lose the folder
 without a box. The module imports nothing from `app.py`.
 
 ⚠️ **Plain SQL, not `-Fc`.** The console reaches Docker through the broker,
-which hands back text. A plain dump is text all the way through (bytea values
+which hands back text. ⚠️ **And never in one reply:** the broker caps a reply at
+32 MiB, so the dump is staged in the container and read back in `CHUNK` parts
+(`read_staged_dump`). A plain dump is text all the way through (bytea values
 are written as hex), and it ends in a fixed line, which is how a truncated
 copy is told from a whole one.
 """
@@ -63,10 +65,79 @@ def backup_dir(base, name):
     return posixpath.join(base, BACKUP_DIRNAME, name)
 
 
+#: Bytes read back from the container per `docker exec`. ⚠️ **Not the whole dump at once.**
+#: On a non-root console `docker` is a shim: the broker runs it and returns ALL of its stdout,
+#: base64-encoded, in one reply capped at 32 MiB (`MAX_MSG`). A database over ~24 MB came back
+#: as "takwerx_broker: ERROR: response exceeds MAX_MSG" (exit 126) and every ATLAS Update on a
+#: non-root box with real data stopped at its backup step. 8 MiB is ~11 MB of base64.
+CHUNK = 8 * 1024 * 1024
+
+#: Where the dump is staged INSIDE the database container, then read back in CHUNK parts.
+#: Fixed name: one update per deployment runs at a time, and a stale file is overwritten.
+STAGE_PATH = '/tmp/infratak-atlas-backup.sql'
+
+
 def dump_argv(container):
-    """The command inside the database container that writes the dump to stdout."""
-    return ['docker', 'exec', container, 'pg_dump', '-U', DB_USER,
-            '-d', DB_NAME, '--no-owner']
+    """Write the dump to STAGE_PATH inside the container. Nothing comes back on stdout."""
+    return ['docker', 'exec', container, 'sh', '-c',
+            'pg_dump -U "$1" -d "$2" --no-owner > "$3"', 'sh', DB_USER, DB_NAME, STAGE_PATH]
+
+
+def size_argv(container):
+    """Print the byte size of the staged dump."""
+    return ['docker', 'exec', container, 'sh', '-c', 'wc -c < "$1"', 'sh', STAGE_PATH]
+
+
+def chunk_argv(container, index):
+    """Print part `index` (CHUNK bytes) of the staged dump. busybox and coreutils `dd` both."""
+    return ['docker', 'exec', container, 'sh', '-c',
+            'dd if="$1" bs="$2" skip="$3" count=1 2>/dev/null', 'sh',
+            STAGE_PATH, str(CHUNK), str(int(index))]
+
+
+def cleanup_argv(container):
+    """Remove the staged dump from the container."""
+    return ['docker', 'exec', container, 'rm', '-f', STAGE_PATH]
+
+
+def read_staged_dump(container, run):
+    """(returncode, bytes, error text) of the dump, read back in CHUNK parts.
+
+    `run(argv, timeout)` -> (returncode, stdout bytes, stderr text). Runs nothing itself, so a
+    test drives it with a fake. Every part must be full size except the last, and the parts must
+    add up to the size `wc -c` gave; anything else is an error, never a short file.
+    """
+    try:
+        rc, out, err = run(dump_argv(container), 1800)
+        if rc != 0:
+            return rc, b'', err
+        rc, out, err = run(size_argv(container), 60)
+        if rc != 0:
+            return rc, b'', 'cannot read the dump size: ' + (err or '')
+        try:
+            total = int((out or b'').decode('ascii', 'replace').strip())
+        except ValueError:
+            return 1, b'', 'cannot read the dump size: %r' % (out[:80],)
+        parts = []
+        got = 0
+        index = 0
+        while got < total:
+            rc, out, err = run(chunk_argv(container, index), 300)
+            want = min(CHUNK, total - got)
+            if rc != 0:
+                return rc, b'', 'reading part %d of the dump failed: %s' % (index, err or '')
+            if len(out or b'') != want:
+                return 1, b'', ('part %d of the dump is %d bytes, expected %d'
+                                % (index, len(out or b''), want))
+            parts.append(out)
+            got += want
+            index += 1
+        return 0, b''.join(parts), ''
+    finally:
+        try:
+            run(cleanup_argv(container), 60)
+        except Exception:
+            pass
 
 
 def backup_name(version, now=None):
