@@ -6474,6 +6474,7 @@ def _detect_modules_uncached():
         modules['meshrelay'] = {'name': _mr_desc['name'],
             'installed': bool(_mr_state.get('installed')), 'running': bool(_mr_state.get('running')),
             'description': _mr_desc['description'], 'icon': _mr_desc['icon'],
+            'icon_url': _mr_desc.get('icon_url'),
             'route': _mr_desc['route'], 'priority': _mr_desc['priority'], 'conflicts': [],
             'requires_modules': list(_mr_desc.get('requires_modules') or [])}
 
@@ -7186,7 +7187,7 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
         parts.append(link('/simulator', '<span class="nav-icon" style="font-size:22px;line-height:1;display:block">\U0001F3AF</span><span>TAK Simulator</span>', 'TAK Simulator'))
     mrm = modules.get('meshrelay', {})
     if mrm.get('installed'):
-        parts.append(link('/meshrelay', '<span class="nav-icon" style="font-size:22px;line-height:1;display:block">\U0001F4FB</span><span>MeshRelay</span>', 'MeshRelay'))
+        parts.append(link('/meshrelay', '<img src="/static/logos/meshrelay-logo.png" alt="" class="nav-icon" style="height:24px;width:24px;object-fit:contain;display:block"><span>MeshRelay</span>', 'MeshRelay'))
     cf = modules.get('clientfeed', {})
     if cf.get('installed'):
         parts.append(link('/clientfeed', '<img src="/static/logos/tak-client-skittle.png" alt="" class="nav-icon" style="height:22px;width:22px;object-fit:contain;display:block"><span>TAK Client Feed</span>', 'TAK Client Feed'))

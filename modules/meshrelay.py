@@ -1973,6 +1973,7 @@ def register(ctx):
         'name': 'MeshRelay',
         'description': 'Push-to-talk relay for the MeshRelay phone app',
         'icon': '📻',
+        'icon_url': '/static/logos/meshrelay-logo.png',
         'route': '/meshrelay',
         'template': 'meshrelay.html',
         'priority': 14,
