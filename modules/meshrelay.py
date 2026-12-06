@@ -774,9 +774,32 @@ def _reassert_mfa(ctx, plog):
         return False
 
 
+def _web_link_in_place(ctx):
+    """True when the data folder's `web` is already a link that leads to WEB_DIR (same device and
+    inode). `stat` reads metadata only, so the broker runs it without the path check."""
+    try:
+        if _file_kind(ctx, WEB_LINK) != 'symbolic link':
+            return False
+        have = _priv(ctx, ['stat', '-L', '-c', '%d:%i', WEB_LINK], check=False)
+        want = _priv(ctx, ['stat', '-c', '%d:%i', WEB_DIR], check=False)
+    except Exception:
+        return False
+    if have.returncode != 0 or want.returncode != 0:
+        return False
+    a, b = (have.stdout or '').strip(), (want.stdout or '').strip()
+    return bool(a) and a == b
+
+
 def _link_web(ctx):
     """Point the data folder's `web` at the root-owned files (the app serves ./web). The service
-    is stopped. -n: replace a link, never go into the folder it points at."""
+    is stopped. -n: replace a link, never go into the folder it points at.
+
+    A link that already leads there is left alone. The broker checks every `ln` operand under the
+    `ptt`-owned data folder by its real path, and the existing link resolves to WEB_DIR, outside
+    that folder, so `ln` over it is refused ("symlink escape from console-owned dir"): a second
+    Deploy on a console that is not root stopped at step 3."""
+    if _web_link_in_place(ctx):
+        return
     _priv(ctx, ['ln', '-sfn', WEB_DIR, WEB_LINK])
 
 
