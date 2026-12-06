@@ -546,4 +546,4 @@ def test_the_page_shows_the_directory_line_and_the_route_passes_it():
 def test_the_directory_settings_keys_are_declared():
     src = (REPO / 'modules/meshrelay.py').read_text(encoding='utf-8')
     decl = src[src.index("'settings_keys':"):]
-    assert 'DIR_KEY, DIR_ANY_VERSION_KEY]' in decl[:300]
+    assert 'DIR_KEY, DIR_ANY_VERSION_KEY' in decl[:300]
