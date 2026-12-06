@@ -79019,6 +79019,13 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
         # "Allow authentik Admins" to it after any console restart and locked regular users out (P0, Nov 29).
         # Only this one slug is added; no wildcard, never "all apps".
         user_visible_slugs = ['tak-portal', 'stream', 'mediamtx', 'ldap', 'tak-server-sso']   # = takserver_sso.SLUG (tests/test_takserver_sso_ops1550.py pins that)
+        # MeshRelay's OIDC client (modules/meshrelay.py OIDC_SLUG; not 'meshrelay', the admins-only
+        # forward-auth application, which stays restricted). MeshRelay v4.16.0's self-service phone
+        # setup page signs ordinary users in through this client, so they must be allowed to
+        # authorize it. It gives no dashboard: MeshRelay refuses a dashboard sign-in from anyone in
+        # none of its groups, and the dashboard host stays behind the forward-auth application. The
+        # application has launch URL blank://blank, so it is not a tile on the users' launcher.
+        user_visible_slugs.append('meshrelay-oidc')
         # Known admin-only slugs — kept only so the log says "restricted" rather than
         # "default-deny" for the ones we ship deliberately. Not a gate: the gate is the
         # allowlist above.
@@ -79155,6 +79162,20 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
                     ok = False
                     _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
                          f"regular users may not be able to sign in to TAK Server")
+
+            # The same for MeshRelay's OIDC client: a box that ran default-deny after a MeshRelay
+            # Deploy holds the admins binding on it. Only this slug, never 'meshrelay'.
+            if app_slug == 'meshrelay-oidc':
+                try:
+                    for _b in _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']:
+                        if ((_b.get('policy_obj') or {}).get('name') == policy_name):
+                            _api_delete(f'policies/bindings/{_b["pk"]}/')
+                            _log(f"  ✓ {app_name}: removed {policy_name!r}, the MeshRelay phone setup "
+                                 f"sign-in is for every user")
+                except Exception as _e:
+                    ok = False
+                    _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
+                         f"regular users may not be able to use MeshRelay's phone setup page")
 
             # LDAP apps are matched by provider (above), so keep them out of default-deny
             # even when the slug is not the literal 'ldap'.
