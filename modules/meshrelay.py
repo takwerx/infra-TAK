@@ -434,6 +434,28 @@ def _enroll_lines():
             "        }"]
 
 
+# The enrolment sign-in comes back through the dashboard sign-on's one registered redirect,
+# GET /api/oidc/callback (the server keeps what each sign-in is for in its own record, never in the
+# request). Behind the admins-only forward_auth an ordinary user would be stopped there, so this one
+# exact path, GET only, also goes straight to the server. Kept apart from ENROLL_MATCHER: it is a
+# dashboard path, opened only because the enrolment page needs it. It finishes only a sign-in this
+# browser started (the state must be in the server's record and in this browser's state cookie). A
+# dashboard sign-in can only be started at /api/oidc/login, and a refused one goes to /login.html;
+# both stay behind forward_auth, so this path gives nobody a dashboard they could not reach before.
+OIDC_CALLBACK_MATCHER = '@meshrelay_oidc_callback'
+
+
+def _oidc_callback_lines():
+    return ["        # MeshRelay sign-in return, needed by the phone setup page's own sign-in",
+            f"        {OIDC_CALLBACK_MATCHER} {{",
+            "            method GET",
+            f"            path {OIDC_CALLBACK}",
+            "        }",
+            f"        handle {OIDC_CALLBACK_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
 def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=(),
                        enroll=False):
     """Append the dashboard's Caddy site block to `lines` (Security condition 3).
@@ -446,7 +468,8 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
     writes its own (ops #1082, #1108).
 
     `enroll` (enroll_page_ok(), from the caller): the installed MeshRelay has the self-service
-    phone setup page, so /enroll and /enroll/* skip forward_auth (see ENROLL_PATHS). Only with
+    phone setup page, so /enroll and /enroll/* skip forward_auth (see ENROLL_PATHS), and so does
+    GET /api/oidc/callback, where that page's sign-in comes back (OIDC_CALLBACK_MATCHER). Only with
     Authentik; without it the host stays a 503."""
     lines.append("# MeshRelay PTT server dashboard (ops #973)")
     lines.append(f"{host} {{")
@@ -457,6 +480,7 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
         lines.append(f"        reverse_proxy /outpost.goauthentik.io/* {ak_up}")
         if enroll:
             lines.extend(_enroll_lines())
+            lines.extend(_oidc_callback_lines())
         lines.extend(forward_auth_lines)
         lines.append(f"        reverse_proxy 127.0.0.1:{WEB_PORT}")
         lines.append("    }")
@@ -1142,8 +1166,10 @@ def ensure_oidc_app(req, redirect):
     pk = prov['pk']
 
     # No policy or group binding on this application: anyone may start a sign-in. MeshRelay decides
-    # the role from the groups in the token and refuses an account that has none. (The forward-auth
-    # application in front of the dashboard host still decides who reaches the page at all.)
+    # the role from the groups in the token and refuses an account that has none. The console's
+    # access converge (app.py _ensure_app_access_policies) keeps it open too, for the phone setup
+    # page's sign-in. (The forward-auth application in front of the dashboard host still decides
+    # who reaches the dashboard at all.)
     # meta_launch_url blank://blank keeps it off the users' Authentik launcher, like webodm-oidc.
     if app_st == 404:
         st, _ = req('core/applications/', 'POST', {'name': OIDC_APP, 'slug': OIDC_SLUG, 'provider': pk,
