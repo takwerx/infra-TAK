@@ -398,7 +398,44 @@ def unit_with_oidc_env(text, oidc):
     return _unit_with_env(text, OIDC_ENV_PREFIX, oidc_env_lines(oidc) if oidc else [])
 
 
-def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=()):
+def enroll_page_ok(settings, tag):
+    """True when MeshRelay `tag` has the self-service phone setup page (/enroll, the same release
+    as the directory sync and sign-on, so the same gate). The caller asks this and hands the answer
+    to append_caddy_vhost."""
+    return directory_version_ok(settings, tag)
+
+
+# Self-service phone setup (MeshRelay v4.16.0 and later, the server's self_enroll.go). An ordinary
+# user opens /enroll, signs in at Authentik through the server's own OIDC client, and is shown only
+# their own one-time phone code. The page cannot sit behind the admins-only forward_auth, so these
+# two paths, and nothing else, go straight to the loopback dashboard port. Why path tricks do not
+# widen it:
+#   * Caddy's `path` matcher compares the decoded path after cleaning it (dot segments resolved,
+#     doubled slashes merged), so /enroll/../api/users and /enroll%2f..%2fapi%2fusers are matched as
+#     /api/users, and //enroll as /enroll; /enrollx matches neither pattern.
+#   * The matcher is case-insensitive, so /ENROLL does pass. The server's routes and its list of
+#     public paths are case-sensitive: such a request gets the dashboard's "sign in" redirect or 401
+#     and nothing else, and the server 404s every /enroll/ path it does not serve.
+#   * The server cleans the path again (and redirects) before routing, and every dashboard route
+#     refuses the enrolment cookie (path /enroll), so nothing reached here acts as a dashboard login.
+#   * The X-Authentik-* headers are stripped above this point, so a visitor cannot hand the server
+#     an identity on these paths either.
+ENROLL_MATCHER = '@meshrelay_enroll'
+ENROLL_PATHS = ('/enroll', '/enroll/*')
+
+
+def _enroll_lines():
+    return ["        # MeshRelay self-service phone setup: the page signs people in itself",
+            f"        {ENROLL_MATCHER} {{",
+            f"            path {' '.join(ENROLL_PATHS)}",
+            "        }",
+            f"        handle {ENROLL_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
+def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=(),
+                       enroll=False):
     """Append the dashboard's Caddy site block to `lines` (Security condition 3).
 
     Phones use UDP 5000 only (the app's web router has no route a phone calls), so the whole
@@ -406,7 +443,11 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
     dashboard is never published bare. The upstream is loopback only. The forward_auth block is
     written by the console's one writer (`_caddy_forward_auth_lines`, with the X-Forwarded-Host
     pins and the application lock) and handed in as `forward_auth_lines`; this module never
-    writes its own (ops #1082, #1108)."""
+    writes its own (ops #1082, #1108).
+
+    `enroll` (enroll_page_ok(), from the caller): the installed MeshRelay has the self-service
+    phone setup page, so /enroll and /enroll/* skip forward_auth (see ENROLL_PATHS). Only with
+    Authentik; without it the host stays a 503."""
     lines.append("# MeshRelay PTT server dashboard (ops #973)")
     lines.append(f"{host} {{")
     if authentik:
@@ -414,6 +455,8 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
         lines.append(f"        {strip_header}")
         emit_rescue(root_url)
         lines.append(f"        reverse_proxy /outpost.goauthentik.io/* {ak_up}")
+        if enroll:
+            lines.extend(_enroll_lines())
         lines.extend(forward_auth_lines)
         lines.append(f"        reverse_proxy 127.0.0.1:{WEB_PORT}")
         lines.append("    }")
@@ -1665,6 +1708,20 @@ def _rearm_jail(ctx, plog):
         plog("⚠ Phone-login jail could not be refreshed, see the console log")
 
 
+def _refresh_caddy(ctx, plog):
+    """After an Update or a Rollback: write the Caddyfile again, because the site block depends on
+    the installed version (the /enroll page, enroll_page_ok). Never fails the caller."""
+    try:
+        gen, reload_ = (ctx or {}).get('generate_caddyfile'), (ctx or {}).get('_caddy_reload')
+        if not (gen and reload_):
+            return
+        gen(ctx['load_settings']())
+        reload_(plog)
+    except Exception as e:
+        _LOG.error('MeshRelay Caddy refresh after an update or rollback failed: %s', e, exc_info=True)
+        plog("⚠ Caddy could not be refreshed, see the console log")
+
+
 def update(ctx, plog=None, release=None):
     """Install the pinned release over the running one: back up binary and web, swap,
     restart, check health, and put the backup back if the check fails. The data folder
@@ -1740,6 +1797,7 @@ def update(ctx, plog=None, release=None):
                    'from=%s to=%s NOT VETTED (vetted %s)' % (old, rel['tag'], RELEASE.get('tag') or '?'))
         plog(f"✅ MeshRelay updated to {rel['tag']}")
         _rearm_jail(ctx, plog)
+        _refresh_caddy(ctx, plog)
         return {'success': True}
     except Exception as e:
         plog(f"✗ Update failed: {str(e)[:300]}")
@@ -1854,6 +1912,8 @@ def rollback(ctx, plog=None):
         ctx['save_settings'](s)
     _audit(ctx, 'meshrelay_rollback', 'tag=%s' % (prev or ''))
     plog("↩ Rolled back to the previous version")
+    if prev:
+        _refresh_caddy(ctx, plog)
 
 
 def uninstall(ctx, job, params):
