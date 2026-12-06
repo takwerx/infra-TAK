@@ -132,6 +132,31 @@ DIR_STATUS_OFF = 'not set up'
 DIR_STATUS_OLD = f'needs MeshRelay {DIR_MIN_VERSION} or later'
 _DIR_URL_RE = re.compile(r'(https://[A-Za-z0-9.-]+|http://(127\.0\.0\.1|localhost|\[::1\]))(:\d{1,5})?')
 
+# Dashboard single sign-on. MeshRelay v4.16.0 and later (the same release as the directory sync, so
+# the same gate) sign dashboard users in as a confidential OIDC client of Authentik. Deploy and
+# Update set up an OAuth2/OpenID provider and its application, and give the unit the issuer, the
+# client ID, the callback and the secret file's path; the secret sits next to the directory token,
+# in a file only `ptt` can read. Members of Authentik's own admin group sign in as super admin.
+# Its own slug: 'meshrelay' is the forward-auth application (_ensure_authentik_meshrelay_app),
+# which stays in front of the whole dashboard host. Needs a domain: the issuer is Authentik's
+# public https name (it must equal the `iss` in the tokens) and the callback is the dashboard's.
+OIDC_SLUG = 'meshrelay-oidc'
+OIDC_APP = 'MeshRelay OIDC'
+OIDC_PROVIDER = 'MeshRelay OIDC'
+OIDC_SCOPES = ('openid', 'email', 'profile')     # Authentik's default profile mapping carries `groups`
+OIDC_GRANT_TYPES = ['authorization_code']        # an API-made provider without it refuses every sign-in
+OIDC_CALLBACK = '/api/oidc/callback'
+OIDC_SUPER_ADMIN_GROUPS = 'authentik Admins'     # exact group names, comma-separated
+OIDC_SECRET_PATH = DIR_SECRETS + '/oidc-client-secret'   # owner ptt, 600, like the directory token
+OIDC_ENV_PREFIX = 'MESHRELAY_OIDC_'
+OIDC_KEY = 'meshrelay_oidc'                      # settings: {'issuer', 'client_id', 'redirect'} once set up
+# On unless settings.json says `"meshrelay_oidc_auto": false`: then the module writes no OIDC lines
+# and no secret file, leaves Authentik alone, and the dashboard keeps its password login only.
+OIDC_AUTO_KEY = 'meshrelay_oidc_auto'
+_OIDC_ISSUER_RE = re.compile(r'https://[A-Za-z0-9.-]+(:\d{1,5})?/application/o/' + re.escape(OIDC_SLUG) + '/')
+_OIDC_REDIRECT_RE = re.compile(r'https://[A-Za-z0-9.-]+(:\d{1,5})?' + re.escape(OIDC_CALLBACK))
+_OIDC_CLIENT_ID_RE = re.compile(r'[A-Za-z0-9._~-]{1,255}')
+
 # The pinned release: Ryan's public v4.16.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
 # Sat Dec 5, 2026, 7:42 PM PT; tag commit caf8e04a43d9f0c7fa7ea8a68dda7652b5f9e92e, not signed).
 # The SHA-256 values below were computed from files downloaded from the public release
@@ -275,11 +300,12 @@ def config_sets_transcribe_dir(text):
     return isinstance(cfg, dict) and bool(str(cfg.get('transcribe_dir') or '').strip())
 
 
-def unit_text(selinux=False, transcribe_env=True, directory=None):
+def unit_text(selinux=False, transcribe_env=True, directory=None, oidc=None):
     """The systemd unit (Security condition 5). Only keys the broker allows (ops #645).
     `transcribe_env` False leaves out the Whisper folder variable (the operator's config.json
     names its own folder). `directory` ({'url': ...} from directory_setup) adds the directory
-    connection's two lines (directory_env_lines)."""
+    connection's two lines (directory_env_lines), `oidc` (from oidc_setup) the sign-on's five
+    (oidc_env_lines)."""
     lines = [
         '[Unit]',
         'Description=MeshRelay PTT server (managed by infra-TAK)',
@@ -306,6 +332,9 @@ def unit_text(selinux=False, transcribe_env=True, directory=None):
     if directory:
         at = lines.index('UMask=0077')
         lines[at:at] = directory_env_lines(directory)
+    if oidc:
+        at = lines.index('UMask=0077')
+        lines[at:at] = oidc_env_lines(oidc)
     if selinux:
         lines.append('SELinuxContext=system_u:system_r:unconfined_service_t:s0')
     lines += ['', '[Install]', 'WantedBy=multi-user.target', '']
@@ -323,21 +352,50 @@ def directory_env_lines(directory):
             f'Environment={DIR_ENV_PREFIX}TOKEN_FILE={DIR_TOKEN_PATH}']
 
 
-def unit_with_directory_env(text, directory):
-    """An installed unit with its directory lines replaced by the ones for `directory` (removed
-    when it is None). Every other line, including an operator's own, stays. None when the unit has
-    no [Service] section."""
+def _unit_with_env(text, prefix, new_lines):
+    """An installed unit with its `prefix` Environment lines (quoted or not) replaced by
+    `new_lines` (removed when there are none). Every other line, including an operator's own,
+    stays. None when the unit has no [Service] section."""
     lines = [ln for ln in (text or '').split('\n')
-             if not ln.strip().startswith(f'Environment={DIR_ENV_PREFIX}')]
-    if not directory:
+             if not ln.strip().startswith((f'Environment={prefix}', f'Environment="{prefix}'))]
+    if not new_lines:
         return '\n'.join(lines)
     anchors = [i for i, ln in enumerate(lines) if ln.strip().startswith('ReadWritePaths=')]
     if not anchors:
         anchors = [i for i, ln in enumerate(lines) if ln.strip() == '[Service]']
     if not anchors:
         return None
-    lines[anchors[0] + 1:anchors[0] + 1] = directory_env_lines(directory)
+    lines[anchors[0] + 1:anchors[0] + 1] = new_lines
     return '\n'.join(lines)
+
+
+def unit_with_directory_env(text, directory):
+    """An installed unit with its directory lines replaced by the ones for `directory` (removed
+    when it is None). Every other line, including an operator's own, stays. None when the unit has
+    no [Service] section."""
+    return _unit_with_env(text, DIR_ENV_PREFIX, directory_env_lines(directory) if directory else [])
+
+
+def oidc_env_lines(oidc):
+    """The unit lines for dashboard sign-on: issuer, client ID, the secret file's path, the
+    callback and the super admin group. Never the secret. Every value is checked again here,
+    because it goes into a root-written unit. The group name has a space, so that line is quoted
+    whole (systemd: Environment="NAME=value with spaces")."""
+    o = oidc or {}
+    issuer, client_id, redirect = o.get('issuer') or '', o.get('client_id') or '', o.get('redirect') or ''
+    if not (_OIDC_ISSUER_RE.fullmatch(issuer) and _OIDC_CLIENT_ID_RE.fullmatch(client_id)
+            and _OIDC_REDIRECT_RE.fullmatch(redirect)):
+        raise ValueError('refusing to write the sign-on settings: unsafe issuer, client ID or callback')
+    return [f'Environment={OIDC_ENV_PREFIX}ISSUER={issuer}',
+            f'Environment={OIDC_ENV_PREFIX}CLIENT_ID={client_id}',
+            f'Environment={OIDC_ENV_PREFIX}CLIENT_SECRET_FILE={OIDC_SECRET_PATH}',
+            f'Environment={OIDC_ENV_PREFIX}REDIRECT_URL={redirect}',
+            f'Environment="{OIDC_ENV_PREFIX}SUPER_ADMIN_GROUPS={OIDC_SUPER_ADMIN_GROUPS}"']
+
+
+def unit_with_oidc_env(text, oidc):
+    """unit_with_directory_env for the sign-on lines."""
+    return _unit_with_env(text, OIDC_ENV_PREFIX, oidc_env_lines(oidc) if oidc else [])
 
 
 def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=()):
@@ -944,6 +1002,149 @@ def remove_directory_account(req):
     return removed, left
 
 
+def _results(req, path, what):
+    st, res = req(path)
+    if st != 200:
+        raise RuntimeError(f'could not read {what}: HTTP {st}')
+    return (res or {}).get('results', [])
+
+
+def _oidc_parts(req):
+    """(authorization flow, invalidation flow, signing key, scope mappings) for the provider. The
+    flows are picked the way _ensure_authentik_meshrelay_app picks them (implicit consent; the
+    invalidation flow that is not the provider one). Raises when a part is missing: without a
+    signing key Authentik signs HS256, which MeshRelay refuses (it checks RS256 with the JWKS)."""
+    flows = _results(req, 'flows/instances/?designation=authorization&ordering=slug', 'the flows')
+    flow = next((f['pk'] for f in flows if 'implicit' in f.get('slug', '')), flows[0]['pk'] if flows else None)
+    inv = _results(req, 'flows/instances/?designation=invalidation', 'the flows')
+    inv_flow = next((f['pk'] for f in inv if 'provider' not in f.get('slug', '')), inv[0]['pk'] if inv else None)
+    if not flow or not inv_flow:
+        raise RuntimeError('Authentik has no authorization or invalidation flow')
+    certs = _results(req, 'crypto/certificatekeypairs/?has_key=true&ordering=name&page_size=50', 'the signing keys')
+    key = next((c['pk'] for c in certs if 'authentik' in (c.get('name') or '').lower()
+                and 'self-signed' in (c.get('name') or '').lower()), certs[0]['pk'] if certs else None)
+    if not key:
+        raise RuntimeError('Authentik has no signing key (tokens would be HS256, which MeshRelay refuses)')
+    maps = _results(req, 'propertymappings/provider/scope/?ordering=scope_name&page_size=50', 'the scope mappings')
+    scopes = []
+    for name in OIDC_SCOPES:
+        # Authentik's own mapping first (a custom one may reuse the scope name)
+        m = (next((m for m in maps if m.get('managed') == f'goauthentik.io/providers/oauth2/scope-{name}'), None)
+             or next((m for m in maps if m.get('scope_name') == name), None))
+        if not m:
+            raise RuntimeError(f'Authentik has no scope mapping for {name}')
+        scopes.append(m['pk'])
+    return flow, inv_flow, key, scopes
+
+
+def ensure_oidc_app(req, redirect):
+    """The dashboard's OAuth2/OpenID provider OIDC_PROVIDER and its application OIDC_SLUG
+    (idempotent): confidential client, `redirect` as the one strict redirect URI, grant type
+    authorization_code, a signing key (RS256), the openid/email/profile scopes, subject mode left at
+    Authentik's default (hashed user ID). Created once and kept: a re-run never makes a new
+    provider and never rotates the client secret; it only puts back what is off (a new callback
+    after a domain change, say). `req(path, method='GET', data=None)` -> (status, json). Returns
+    {'client_id', 'secret'}; raises with a short reason (never the secret)."""
+    q = urllib.parse.quote
+    flow, inv_flow, key, scopes = _oidc_parts(req)
+    want_uris = [{'matching_mode': 'strict', 'url': redirect}]
+    pk = None
+    app_st, app = req(f'core/applications/{OIDC_SLUG}/')
+    if app_st == 200 and (app or {}).get('provider'):
+        pk = app['provider']
+    elif app_st not in (200, 404):
+        raise RuntimeError(f'could not read the application {OIDC_SLUG}: HTTP {app_st}')
+    prov = None
+    if pk is not None:
+        st, prov = req(f'providers/oauth2/{pk}/')
+        if st != 200:
+            prov, pk = None, None           # the app points at a provider that is not an OAuth2 one
+    if prov is None:
+        prov = _first(req, f'providers/oauth2/?name={q(OIDC_PROVIDER)}', 'name', OIDC_PROVIDER)
+        if prov:
+            st, prov = req(f'providers/oauth2/{prov["pk"]}/')
+            if st != 200:
+                raise RuntimeError(f'could not read the provider {OIDC_PROVIDER}: HTTP {st}')
+    if prov is None:
+        st, prov = req('providers/oauth2/', 'POST', {
+            'name': OIDC_PROVIDER, 'authorization_flow': flow, 'invalidation_flow': inv_flow,
+            'client_type': 'confidential', 'redirect_uris': want_uris, 'grant_types': list(OIDC_GRANT_TYPES),
+            'signing_key': key, 'property_mappings': scopes})
+        if st != 201 or not (prov or {}).get('pk'):
+            raise RuntimeError(f'could not create the provider {OIDC_PROVIDER}: HTTP {st}')
+    else:
+        # Put back only what is off. client_id and client_secret are never sent, so they stay.
+        fix = {}
+        uris = [{'matching_mode': u.get('matching_mode'), 'url': u.get('url')} for u in (prov.get('redirect_uris') or [])
+                if isinstance(u, dict)]
+        if uris != want_uris:
+            fix['redirect_uris'] = want_uris
+        if prov.get('client_type') != 'confidential':
+            fix['client_type'] = 'confidential'
+        if 'authorization_code' not in (prov.get('grant_types') or []):
+            fix['grant_types'] = list(OIDC_GRANT_TYPES)
+        if not prov.get('signing_key'):
+            fix['signing_key'] = key
+        have = [str(x) for x in (prov.get('property_mappings') or [])]
+        if any(str(s) not in have for s in scopes):
+            fix['property_mappings'] = list(prov.get('property_mappings') or []) + [s for s in scopes if str(s) not in have]
+        if not prov.get('authorization_flow'):
+            fix['authorization_flow'] = flow
+        if not prov.get('invalidation_flow'):
+            fix['invalidation_flow'] = inv_flow
+        if fix:
+            st, _ = req(f'providers/oauth2/{prov["pk"]}/', 'PATCH', fix)
+            if st not in (200, 204):
+                raise RuntimeError(f'could not update the provider {OIDC_PROVIDER}: HTTP {st}')
+    pk = prov['pk']
+
+    # No policy or group binding on this application: anyone may start a sign-in. MeshRelay decides
+    # the role from the groups in the token and refuses an account that has none. (The forward-auth
+    # application in front of the dashboard host still decides who reaches the page at all.)
+    # meta_launch_url blank://blank keeps it off the users' Authentik launcher, like webodm-oidc.
+    if app_st == 404:
+        st, _ = req('core/applications/', 'POST', {'name': OIDC_APP, 'slug': OIDC_SLUG, 'provider': pk,
+                                                   'meta_launch_url': 'blank://blank'})
+        if st != 201:
+            raise RuntimeError(f'could not create the application {OIDC_SLUG}: HTTP {st}')
+    elif str((app or {}).get('provider')) != str(pk):
+        st, _ = req(f'core/applications/{OIDC_SLUG}/', 'PATCH', {'provider': pk})
+        if st not in (200, 204):
+            raise RuntimeError(f'could not link the application {OIDC_SLUG}: HTTP {st}')
+
+    st, prov = req(f'providers/oauth2/{pk}/')
+    client_id = (prov or {}).get('client_id') if st == 200 else ''
+    secret = (prov or {}).get('client_secret') if st == 200 else ''
+    if not client_id or not _OIDC_CLIENT_ID_RE.fullmatch(client_id):
+        raise RuntimeError(f'could not read the client ID of {OIDC_PROVIDER}: HTTP {st}')
+    if not secret or any(c <= ' ' or c > '~' for c in secret):
+        raise RuntimeError(f'could not read the client secret of {OIDC_PROVIDER}: HTTP {st}')
+    return {'client_id': client_id, 'secret': secret}
+
+
+def remove_oidc_app(req):
+    """Application, then provider. Returns (removed, still there)."""
+    removed, left = [], []
+
+    def note(name, st):
+        if st in (200, 204):
+            removed.append(name)
+        elif st != 404:
+            left.append(f'{name} (HTTP {st})')
+
+    st, app = req(f'core/applications/{OIDC_SLUG}/')
+    pk = (app or {}).get('provider') if st == 200 else None
+    st, _ = req(f'core/applications/{OIDC_SLUG}/', 'DELETE')
+    note(OIDC_SLUG, st)
+    if pk is None:
+        prov = _first(req, f'providers/oauth2/?name={urllib.parse.quote(OIDC_PROVIDER)}', 'name', OIDC_PROVIDER)
+        pk = (prov or {}).get('pk')
+    if pk is not None:
+        st, _ = req(f'providers/oauth2/{pk}/', 'DELETE')
+        note(OIDC_PROVIDER, st)
+    return removed, left
+
+
 def _ak_requester(ctx, settings):
     """req(path, method, data) bound to this box's Authentik, or None. Tests hand in their own
     Authentik as ctx['meshrelay_ak_request'] (same pattern as meshrelay_fetch)."""
@@ -987,39 +1188,39 @@ def directory_status(settings, tag):
     return DIR_STATUS_OFF
 
 
-def _token_file_state(ctx):
-    """'<type> <owner> <mode>' of the token file without following a link, '' when it is not there."""
-    r = _priv(ctx, ['stat', '-c', '%F %U %a', DIR_TOKEN_PATH], check=False)
+def _token_file_state(ctx, path=DIR_TOKEN_PATH):
+    """'<type> <owner> <mode>' of a secret file without following a link, '' when it is not there."""
+    r = _priv(ctx, ['stat', '-c', '%F %U %a', path], check=False)
     return (r.stdout or '').strip() if r.returncode == 0 else ''
 
 
-def _token_file_holds(ctx, token):
-    if _token_file_state(ctx) not in (f'regular file {RUN_USER} 600',):
+def _token_file_holds(ctx, token, path=DIR_TOKEN_PATH):
+    if _token_file_state(ctx, path) not in (f'regular file {RUN_USER} 600',):
         return False
     try:
-        return ctx['_read_priv'](DIR_TOKEN_PATH).strip() == token
+        return ctx['_read_priv'](path).strip() == token
     except Exception:
         return False
 
 
-def _write_token_file(ctx, token):
-    """Put the token in place: a temp file next to it, created 600 by root, given to `ptt` without
-    following a link, then renamed over the old one. The folder is root-owned 711: `ptt` reaches the
-    file but cannot list or change the folder. The token goes only into the write itself (the broker
-    logs the path, never the content)."""
-    tmp = DIR_SECRETS + '/.directory-token.new'
+def _write_token_file(ctx, token, path=DIR_TOKEN_PATH):
+    """Put a secret (the directory token, the sign-on client secret) in place: a temp file next to
+    it, created 600 by root, given to `ptt` without following a link, then renamed over the old one.
+    The folder is root-owned 711: `ptt` reaches the file but cannot list or change the folder. The
+    secret goes only into the write itself (the broker logs the path, never the content)."""
+    tmp = f'{DIR_SECRETS}/.{os.path.basename(path)}.new'
     _priv(ctx, ['mkdir', '-p', DIR_SECRETS])
     _priv(ctx, ['chown', '-h', 'root:root', DIR_SECRETS])
     _priv(ctx, ['chmod', '711', DIR_SECRETS])
     _priv(ctx, ['rm', '-f', tmp])
-    # atomic: the temp file is created 600 before the token goes in (never a moment at 644)
+    # atomic: the temp file is created 600 before the secret goes in (never a moment at 644)
     ctx['_write_priv'](tmp, token + '\n', perm=0o600, atomic=True)
     _priv(ctx, ['chown', '-h', f'{RUN_USER}:{RUN_USER}', tmp])
-    _priv(ctx, ['mv', '-f', tmp, DIR_TOKEN_PATH])
+    _priv(ctx, ['mv', '-f', tmp, path])
 
 
-def _remove_token_file(ctx):
-    _priv(ctx, ['rm', '-f', DIR_TOKEN_PATH, DIR_SECRETS + '/.directory-token.new'], check=False)
+def _remove_token_file(ctx, path=DIR_TOKEN_PATH):
+    _priv(ctx, ['rm', '-f', path, f'{DIR_SECRETS}/.{os.path.basename(path)}.new'], check=False)
 
 
 def _save_dir(ctx, value):
@@ -1111,6 +1312,125 @@ def directory_remove(ctx, settings):
     except Exception as e:
         _LOG.error('MeshRelay directory cleanup failed: %s', e)
         steps.append('Directory connection cleanup in Authentik skipped, see the console log')
+    return steps
+
+
+# ── dashboard single sign-on (OIDC client of Authentik) ──────────────────────
+
+def oidc_urls(ctx, settings):
+    """(issuer, callback) for dashboard sign-on, or ('', '') without a domain. Both are public
+    https names: the issuer must equal the `iss` Authentik puts in the tokens, which it builds
+    from the name the browser used, and the callback is where the browser comes back to."""
+    if not ((settings.get('fqdn') or '').strip() and ctx.get('_get_service_domain') and ctx.get('_pub_hostport')):
+        return '', ''
+    ak = ctx['_pub_hostport'](ctx['_get_service_domain'](settings, 'authentik'))
+    mr = ctx['_pub_hostport'](ctx['_get_service_domain'](settings, 'meshrelay'))
+    issuer = f'https://{ak}/application/o/{OIDC_SLUG}/' if ak else ''
+    redirect = f'https://{mr}{OIDC_CALLBACK}' if mr else ''
+    if not (_OIDC_ISSUER_RE.fullmatch(issuer) and _OIDC_REDIRECT_RE.fullmatch(redirect)):
+        return '', ''
+    return issuer, redirect
+
+
+def _save_oidc(ctx, value):
+    s = ctx['load_settings']()
+    if value:
+        s[OIDC_KEY] = value
+    else:
+        s.pop(OIDC_KEY, None)
+    ctx['save_settings'](s)
+
+
+def oidc_setup(ctx, plog, tag):
+    """Set up (idempotently) dashboard sign-on for MeshRelay `tag`. Returns {'issuer', 'client_id',
+    'redirect'} for the unit, or None (the dashboard keeps its password login). Never raises:
+    Deploy and Update go on without it."""
+    s = ctx['load_settings']()
+    try:
+        if s.get(OIDC_AUTO_KEY) is False:
+            plog(f"  Dashboard sign-on: switched off in settings ({OIDC_AUTO_KEY}), skipped")
+            _remove_token_file(ctx, OIDC_SECRET_PATH)
+            _save_oidc(ctx, None)
+            return None
+        if not directory_version_ok(s, tag):
+            plog(f"  Dashboard sign-on: needs MeshRelay {DIR_MIN_VERSION} or later "
+                 f"(this is {tag or 'an unknown version'}), skipped")
+            _remove_token_file(ctx, OIDC_SECRET_PATH)
+            _save_oidc(ctx, None)
+            return None
+        req = _ak_requester(ctx, s)
+        if not req:
+            plog("  Dashboard sign-on: no Authentik on this box, skipped")
+            _remove_token_file(ctx, OIDC_SECRET_PATH)
+            _save_oidc(ctx, None)
+            return None
+        issuer, redirect = oidc_urls(ctx, s)
+        if not issuer:
+            plog("  Dashboard sign-on: needs a domain (Authentik's public https name), skipped")
+            _remove_token_file(ctx, OIDC_SECRET_PATH)
+            _save_oidc(ctx, None)
+            return None
+        got = ensure_oidc_app(req, redirect)
+        if _token_file_holds(ctx, got['secret'], OIDC_SECRET_PATH):
+            plog(f"✓ Dashboard sign-on: Authentik application {OIDC_SLUG}, secret file unchanged")
+        else:
+            _write_token_file(ctx, got['secret'], OIDC_SECRET_PATH)
+            if _token_file_state(ctx, OIDC_SECRET_PATH) != f'regular file {RUN_USER} 600':
+                raise RuntimeError('the secret file is not a 600 file owned by ptt after the write')
+            plog(f"✓ Dashboard sign-on: Authentik application {OIDC_SLUG}, secret file written")
+        oidc = {'issuer': issuer, 'client_id': got['client_id'], 'redirect': redirect}
+        del got
+        _save_oidc(ctx, oidc)
+        plog(f"  Members of '{OIDC_SUPER_ADMIN_GROUPS}' sign in to the dashboard as super admin (Sign in with SSO)")
+        return oidc
+    except Exception as e:
+        _LOG.error('MeshRelay dashboard sign-on failed: %s', e)
+        plog(f"⚠ Dashboard sign-on not set up: {str(e)[:160]}")
+        prev = s.get(OIDC_KEY)
+        try:
+            kept = bool(prev) and _token_file_state(ctx, OIDC_SECRET_PATH) == f'regular file {RUN_USER} 600'
+            if kept:
+                oidc_env_lines(prev)            # raises when the saved values are not safe
+        except Exception:
+            kept = False
+        if kept:
+            plog("  the sign-on from the last deploy stays in place")
+            return {k: prev.get(k, '') for k in ('issuer', 'client_id', 'redirect')}
+        try:
+            _save_oidc(ctx, None)
+        except Exception:
+            pass
+        return None
+
+
+def _apply_oidc_to_unit(ctx, oidc):
+    """Update: put the sign-on lines into the installed unit (or take them out). True when the unit
+    changed (the caller restarts the service anyway)."""
+    old = ctx['_read_priv'](UNIT_PATH)
+    new = unit_with_oidc_env(old, oidc)
+    if new is None or new == old:
+        return False
+    ctx['_write_priv'](UNIT_PATH, new, perm=0o644)
+    _priv(ctx, ['systemctl', 'daemon-reload'])
+    return True
+
+
+def oidc_remove(ctx, settings):
+    """Uninstall: the secret file, then the Authentik application and provider. Steps for the log."""
+    steps = []
+    _remove_token_file(ctx, OIDC_SECRET_PATH)
+    steps.append('Dashboard sign-on secret file deleted')
+    try:
+        req = _ak_requester(ctx, settings)
+        if req:
+            removed, left = remove_oidc_app(req)
+            if removed:
+                steps.append(f'Dashboard sign-on removed from Authentik: {", ".join(removed)}')
+            if left:
+                steps.append(f'Dashboard sign-on: could not remove {", ".join(left)}')
+    except Exception as e:
+        _LOG.error('MeshRelay sign-on cleanup failed: %s', e)
+        steps.append('Dashboard sign-on cleanup in Authentik skipped, see the console log')
     return steps
 
 
@@ -1207,9 +1527,10 @@ def deploy(ctx, job, params):
             raise RuntimeError(prob)
         plog("📡 Step 4/7 — Service")
         directory = directory_setup(ctx, plog, RELEASE['tag'])
+        oidc = oidc_setup(ctx, plog, RELEASE['tag'])
         ctx['_write_priv'](UNIT_PATH, unit_text(_selinux_enforcing(),
                                                 transcribe_env=not config_sets_transcribe_dir(read_config(ctx)),
-                                                directory=directory),
+                                                directory=directory, oidc=oidc),
                            perm=0o644)
         _priv(ctx, ['systemctl', 'daemon-reload'])
         _priv(ctx, ['systemctl', 'enable', UNIT])
@@ -1404,6 +1725,12 @@ def update(ctx, plog=None, release=None):
             # the directory sync is optional: the update goes on with the unit as it was
             _LOG.error('MeshRelay directory lines not written to the unit: %s', e)
             plog("⚠ Directory connection not written to the service, see the console log")
+        try:
+            _apply_oidc_to_unit(ctx, oidc_setup(ctx, plog, rel['tag']))
+        except Exception as e:
+            # sign-on is optional: the dashboard keeps its password login
+            _LOG.error('MeshRelay sign-on lines not written to the unit: %s', e)
+            plog("⚠ Dashboard sign-on not written to the service, see the console log")
         _priv(ctx, ['systemctl', 'start', UNIT])
         ok, why = False, ''
         for _ in range(15):
@@ -1556,6 +1883,7 @@ def uninstall(ctx, job, params):
     steps.append(f'UDP {PTT_PORT} closed')
     s = ctx['load_settings']()
     steps += directory_remove(ctx, s)
+    steps += oidc_remove(ctx, s)
     _priv(ctx, ['rm', '-rf', INSTALL_DIR], check=False)
     steps.append('Program files removed')
     if (params or {}).get('keep_data'):
@@ -1567,6 +1895,7 @@ def uninstall(ctx, job, params):
     s = ctx['load_settings']()
     s.pop('meshrelay', None)
     s.pop(DIR_KEY, None)
+    s.pop(OIDC_KEY, None)
     drop_first_password(s)
     ctx['save_settings'](s)
     ctx['generate_caddyfile'](s)        # the vhost goes: the module no longer detects as installed
@@ -1689,5 +2018,5 @@ def register(ctx):
         'ports': [f'{PTT_PORT}/udp'],   # the web port listens on 127.0.0.1 only (web_bind) + firewall deny rule
         'service_units': [UNIT],
         'settings_keys': ['meshrelay', 'meshrelay_github_token', FIRST_PW_KEY, FIRST_PW_AT_KEY,
-                          DIR_KEY, DIR_ANY_VERSION_KEY],
+                          DIR_KEY, DIR_ANY_VERSION_KEY, OIDC_KEY, OIDC_AUTO_KEY],
     })
