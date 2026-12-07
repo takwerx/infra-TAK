@@ -24771,7 +24771,8 @@ _KNOWN_PUBLIC_PORTS = {
     80, 443, 8089, 8443, 8446, 8444,      # console/caddy/TAK (8444 = TAK aux HTTPS connector)
     8554, 8322, 8890, 8892, 8000, 8001,   # MediaMTX streaming (8892 = aux listener)
     18554, 11935, 18890, 18888,           # CloudTAK media streaming
-    8448,                                 # Caddy auxiliary vhost listener
+    8189,                                 # CloudTAK Go Live: WebRTC media (ICE tcp+udp), ops #1813
+    8448,                                # Caddy auxiliary vhost listener
     1935, 8555, 3100,                     # TAK Video Restreamer (RTMP 1935, RTSP 8554-8555, web 3100)
     25,                                   # Email Relay (localhost-bound normally)
     8080,                                 # Guard Dog health agent (two-server, source-scoped)
@@ -48264,7 +48265,10 @@ def generate_caddyfile(settings=None):
         lines.append(f"# in CloudTAK while RTSP leases worked by accident; TN box, 2026-07-10).")
         lines.append(f"{ct_video} {{")
         lines += _caddy_drop_request_encoding_lines()
-        lines.append(f"    reverse_proxy {ct_up['video_api']}")
+        if _cloudtak_webrtc_wanted(settings):
+            lines += _cloudtak_webrtc_caddy_lines(ct_up['video_api'])   # ops #1813: Go Live (WHIP/WHEP)
+        else:
+            lines.append(f"    reverse_proxy {ct_up['video_api']}")
         lines.append(f"}}")
         lines.append("")
         _emit_alias_redirect(_get_service_alias(settings, 'cloudtak_video'), ct_video)
@@ -61552,6 +61556,18 @@ def _cloudtak_build_override_yml(settings):
     # host CA bundle. Local only: the bundle path is this box's, like the console cert above.
     media_ca_env, media_ca_vols = ('', '') if _ct_is_remote else _container_ca_trust(node=True)
     media_ca_vol_block = f'    volumes:\n{media_ca_vols}' if media_ca_vols else ''
+    # ops #1813: Go Live's WebRTC (see CLOUDTAK_GOLIVE_MIN_VERSION). MediaMTX answers WHIP on :443
+    # inside the container, published on loopback for Caddy; ICE media on 8189 tcp and udp, public.
+    # Nothing changes for a box whose CloudTAK has no Go Live.
+    if _cloudtak_webrtc_wanted(settings):
+        media_webrtc_env = '      MTX_WEBRTCADDRESS: ":443"\n'
+        media_webrtc_ports = (
+            '    ports:\n'
+            f'      - "127.0.0.1:{CLOUDTAK_WEBRTC_LOOPBACK_PORT}:443"\n'
+            f'      - "{CLOUDTAK_WEBRTC_ICE_PORT}:{CLOUDTAK_WEBRTC_ICE_PORT}/tcp"\n'
+            f'      - "{CLOUDTAK_WEBRTC_ICE_PORT}:{CLOUDTAK_WEBRTC_ICE_PORT}/udp"\n')
+    else:
+        media_webrtc_env = media_webrtc_ports = ''
 
     if _cert_has_docker_san:
         # Validated path: trust the console cert as an extra CA, keep TLS verification on.
@@ -61611,7 +61627,7 @@ services:
 {media_hosts_block}
     environment:
       API_URL: "http://api:5000"
-{media_ca_env}{media_ca_vol_block}  postgis:
+{media_webrtc_env}{media_ca_env}{media_ca_vol_block}{media_webrtc_ports}  postgis:
     # ops #110: infra-TAK pins postgis itself — CloudTAK's 17-3.4-alpine tag is frozen at
     # PostgreSQL 17.0. Same PG major; PostGIS extensions are updated after the swap.
 {postgis_image_line}    environment:
@@ -61839,7 +61855,105 @@ exit 1
 CLOUDTAK_FW_WEB = ((9997, 'tcp'),)
 CLOUDTAK_FW_STREAM = ((18554, 'tcp'), (18554, 'udp'), (11935, 'tcp'), (18890, 'udp'))
 CLOUDTAK_FW_LEGACY_ALLOW = ((5000, 'tcp'), (5002, 'tcp'))
-CLOUDTAK_FW_ALLOW = CLOUDTAK_FW_WEB + CLOUDTAK_FW_STREAM + CLOUDTAK_FW_LEGACY_ALLOW
+
+# ops #1813 (infra-TAK #945): CloudTAK 14.6.0 added "Go Live" (the browser publishes camera video to
+# the media container over WebRTC, WHIP). CloudTAK builds the WHIP address as
+# https://<video host>:<port from MediaMTX's webrtcAddress>/<path>/whip and the browser calls it. Nothing
+# answered: the media container published no WebRTC port, so every Go Live ended "media server unreachable"
+# (the browser reports it as a CORS error because the connection never opened).
+# Fix, on a box that runs a CloudTAK with Go Live (14.6.0 and newer) and has a video name:
+#   - the media container's MediaMTX answers WHIP/WHEP on :443 inside the container (MTX_WEBRTCADDRESS=:443).
+#     CloudTAK then gives out https://<video host>/<path>/whip (443 is the https default, so no port in
+#     the address) and the browser reaches it through Caddy's existing video vhost: no new public web port.
+#   - Caddy sends <video host>/<path>/whip and /whep to the container, published on 127.0.0.1 only.
+#   - the media itself (ICE) needs 8189 open on tcp and udp: the one new public port.
+# A box on an older CloudTAK (the 14.5.2 pin) gets none of this: no override change, no recreate, no port.
+CLOUDTAK_GOLIVE_MIN_VERSION = (14, 6, 0)
+CLOUDTAK_WEBRTC_LOOPBACK_PORT = 18889
+CLOUDTAK_WEBRTC_ICE_PORT = 8189
+CLOUDTAK_FW_WEBRTC = ((8189, 'tcp'), (8189, 'udp'))     # = CLOUDTAK_WEBRTC_ICE_PORT (literal: tests cut CLOUDTAK_FW_* out alone)
+CLOUDTAK_FW_ALLOW = CLOUDTAK_FW_WEB + CLOUDTAK_FW_STREAM + CLOUDTAK_FW_WEBRTC + CLOUDTAK_FW_LEGACY_ALLOW
+CLOUDTAK_STANDALONE_MEDIAMTX_YML = '/usr/local/etc/mediamtx.yml'
+
+
+def _cloudtak_tree_version(cloudtak_dir=None):
+    """(major, minor, patch) of the CloudTAK checkout on this box (api/package.json), or None.
+    Reads one file, never raises: the override is built on every console start."""
+    try:
+        d = cloudtak_dir or os.path.expanduser('~/CloudTAK')
+        with open(os.path.join(d, 'api', 'package.json')) as f:
+            v = str((json.load(f) or {}).get('version') or '')
+        m = re.match(r'(\d+)\.(\d+)\.(\d+)', v)
+        return tuple(int(x) for x in m.groups()) if m else None
+    except Exception:
+        return None
+
+
+def _cloudtak_webrtc_local_video(settings):
+    """True when this box's own Caddy fronts CloudTAK's video name (a local CloudTAK with a domain).
+    That is where the WHIP/WHEP route goes. A remote CloudTAK, or a box with no domain, is unchanged."""
+    try:
+        if _get_cloudtak_deployment_config(settings).get('target_mode') == 'remote':
+            return False
+    except Exception:
+        return False
+    video = (_get_service_domain(settings, 'cloudtak_video') or '').strip()
+    return bool(video and (settings.get('fqdn') or '').strip())
+
+
+def _cloudtak_webrtc_wanted(settings, cloudtak_dir=None):
+    """True when CloudTAK's media container should carry Go Live's WebRTC settings on this box:
+    a local CloudTAK with a video name, a version that has Go Live (14.6.0 and newer), and no stand-alone
+    MediaMTX that already serves WebRTC (it would hold host port 8189 and the media container could not
+    start)."""
+    if not _cloudtak_webrtc_local_video(settings):
+        return False
+    ver = _cloudtak_tree_version(cloudtak_dir)
+    if not ver or ver < CLOUDTAK_GOLIVE_MIN_VERSION:
+        return False
+    try:
+        with open(CLOUDTAK_STANDALONE_MEDIAMTX_YML) as f:
+            if re.search(r'(?m)^webrtc:\s*(yes|true)\b', f.read()):
+                return False
+    except Exception:
+        pass
+    return True
+
+
+def _cloudtak_webrtc_converge(cloudtak_dir, plog):
+    """ops #1813: after a CloudTAK Update that brought Go Live (14.6.0 and newer), open the WebRTC
+    media port and put the WHIP/WHEP route in Caddy. The console-start path does the same on every
+    start; this one is for the Update button, which does not restart the console. A no-op when the box
+    does not want it (older CloudTAK, no video name, remote CloudTAK). Never raises."""
+    try:
+        settings = load_settings()
+        if not _cloudtak_webrtc_wanted(settings, cloudtak_dir):
+            return
+        _cloudtak_open_stream_ports(plog)
+        generate_caddyfile(settings)
+        ok, detail = _caddy_reload_if_changed(plog=plog)
+        plog("  Go Live: WebRTC media port allowed, Caddy route "
+             + ("loaded" if ok else f"written but not loaded ({str(detail)[:120]})"))
+    except Exception as e:
+        plog(f"  ⚠ Go Live setup did not finish (non-fatal): {str(e)[:150]}")
+
+
+def _cloudtak_webrtc_caddy_lines(upstream_api):
+    """The body of the video vhost with the WebRTC route in front of the media-infra proxy.
+    <video host>/<path>/whip and /whep (and the session URLs under them) go to the media container's
+    WebRTC server; everything else keeps going to media-infra, as before (ops #1813)."""
+    return [
+        "    # ops #1813: CloudTAK Go Live publishes with WHIP at https://<video host>/<path>/whip",
+        "    # (and plays with WHEP). MediaMTX in the media container answers on 127.0.0.1 only;",
+        "    # the browser reaches it here, over the same certificate as the rest of the video vhost.",
+        r"    @cloudtak_webrtc path_regexp ^/[^/]+/(whip|whep)(/.*)?$",
+        "    handle @cloudtak_webrtc {",
+        f"        reverse_proxy 127.0.0.1:{CLOUDTAK_WEBRTC_LOOPBACK_PORT}",
+        "    }",
+        "    handle {",
+        f"        reverse_proxy {upstream_api}",
+        "    }",
+    ]
 # _auto_harden_cloudtak()'s explicit denies (defense in depth). Only ufw holds them as rules;
 # on firewalld "denied" is simply "not opened" (see _fw_deny).
 CLOUDTAK_FW_DENY = (5000, 5002, 5003, 5433, 9000, 9002, 18888)
@@ -61895,7 +62009,14 @@ def _cloudtak_open_stream_ports(log=None):
     clients that negotiate RTP over UDP."""
     _log = log or (lambda m: print(m, flush=True))
     opened = []
-    for port, proto in CLOUDTAK_FW_STREAM:
+    ports = list(CLOUDTAK_FW_STREAM)
+    try:
+        # ops #1813: Go Live's WebRTC media port, only where the media container publishes it.
+        if _cloudtak_webrtc_wanted(load_settings()):
+            ports += list(CLOUDTAK_FW_WEBRTC)
+    except Exception:
+        pass
+    for port, proto in ports:
         ok, _msg = _fw_allow(port, proto)
         if ok:
             opened.append(f'{port}/{proto}')
@@ -69385,6 +69506,13 @@ def run_cloudtak_update():
                     plog("  Re-applied port hardening after checkout (loopback/removed)")
             except Exception as _pe:
                 plog(f"  ⚠ Port-hardening patch failed (non-fatal): {_pe}")
+            try:
+                # ops #1813: a CloudTAK with Go Live (14.6.0 and newer) needs the media container's WebRTC
+                # settings; the new override is read by the `up -d` below. No change for an older CloudTAK.
+                if _cloudtak_write_override_file(cloudtak_dir):
+                    plog("  Override refreshed for this CloudTAK version")
+            except Exception as _oe:
+                plog(f"  ⚠ Override refresh failed (non-fatal): {_oe}")
             # GH #252: the checkout just reset TAK Portal's lint skip for its plugins.
             _cloudtak_shield_foreign_plugins(cloudtak_dir, plog)
             # GH #261: build/up below load the operator's docker-compose.custom.yml too.
@@ -69655,6 +69783,7 @@ def run_cloudtak_update():
         _cloudtak_media_hls_heal(plog=plog, remote_cfg=(remote_cfg if is_remote else None), wait=True)
         if not is_remote:
             _cloudtak_print_converge(cloudtak_dir, plog)   # ops #222: TAK Portal's Print + /print-api
+            _cloudtak_webrtc_converge(cloudtak_dir, plog)   # ops #1813: Go Live's firewall port + Caddy route
             _cloudtak_verify_plugins_in_app(cloudtak_dir, plog)   # ops #301: plugins survived the new CloudTAK?
         # ops #1262: "restarted" is not "working". A plugin file the new api cannot load keeps the
         # api restarting about every 90 seconds while this log said done. Watch it for 2 minutes
