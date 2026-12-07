@@ -30,6 +30,7 @@ prove that a function was called, not that a box could tell a forged release
 from a real one.
 """
 
+import os
 import pathlib
 import subprocess
 import sys
@@ -374,6 +375,12 @@ def test_the_fetch_and_the_build_stamp_work_in_a_folder_git_calls_foreign(
     new = source.make_commit('v1.1.0')
     _publish(source, mirror, 'v1.1.0', source.signed('v1.1.0', keys['release'][0], commit=new))
     monkeypatch.setenv('GIT_TEST_ASSUME_DIFFERENT_OWNER', '1')
+    # The CI runner image trusts every folder in the SYSTEM git config
+    # (`safe.directory = *`), so git never refused there and the proof below
+    # failed on the first CI run of PR #935. Read no system or user git config:
+    # the only trust left is the one the command names for itself.
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
 
     bare = subprocess.run(['git', '-C', str(deployed), 'log', '-1'],
                           capture_output=True, text=True)
