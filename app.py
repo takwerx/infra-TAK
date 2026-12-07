@@ -119306,15 +119306,27 @@ _TAK_HEALTH_DIRS = ((TAK_CONTAINER, '/opt/tak/health/takserver'),
 # The stock takserver check's client-cert args (takserver-docker-hardened-5.8-RELEASE-75),
 # and what replaces them.
 _TAK_HEALTH_P12_ARGS = '--cert-type P12 --cert /opt/tak/certs/files/"$ADMIN_CERT_NAME".p12:"$ADMIN_CERT_PASS"'
+# ops #1530: the key password goes to curl as a config file on a pipe (`-K <(printf ...)`,
+# printf is a bash builtin), never on curl's command line: every local account on the host
+# reads the container's process list, and the check runs every 30 s.
 _TAK_HEALTH_PEM_ARGS = ('--cert /opt/tak/certs/files/"$ADMIN_CERT_NAME".pem '
-                        '--key /opt/tak/certs/files/"$ADMIN_CERT_NAME".key --pass "$ADMIN_CERT_PASS"')
+                        '--key /opt/tak/certs/files/"$ADMIN_CERT_NAME".key '
+                        '-K <(printf \'pass = "%s"\\n\' "$_infratak_hc_pass")')
+# What v10.4.x before ops #1530 wrote: the password in curl's argv. Rewritten on the next update.
+_TAK_HEALTH_PEM_ARGS_ARGV = ('--cert /opt/tak/certs/files/"$ADMIN_CERT_NAME".pem '
+                             '--key /opt/tak/certs/files/"$ADMIN_CERT_NAME".key --pass "$ADMIN_CERT_PASS"')
+# curl's config syntax: inside "..." a backslash and a double quote are escaped.
+_TAK_HEALTH_PASS_ESCAPE = (
+    '# infra-TAK (ops #1530): curl reads the key password from a config on a pipe, not its command line.\n'
+    r'_infratak_hc_pass=${ADMIN_CERT_PASS//\\/\\\\}' '\n'
+    r'_infratak_hc_pass=${_infratak_hc_pass//\"/\\\"}' '\n\n')
 _TAK_HEALTH_CERT_DEFAULTS = (
     '# infra-TAK: nothing sets ADMIN_CERT_NAME / ADMIN_CERT_PASS, so default them to the\n'
     '# admin cert the deploy creates and the cert password from cert-metadata.sh.\n'
     'ADMIN_CERT_NAME=${ADMIN_CERT_NAME:-admin}\n'
     'if [ -z "$ADMIN_CERT_PASS" ]; then\n'
     '    ADMIN_CERT_PASS=$(. /opt/tak/certs/cert-metadata.sh >/dev/null 2>&1; echo "$PASS")\n'
-    'fi\n\n')
+    'fi\n\n' + _TAK_HEALTH_PASS_ESCAPE)
 
 
 def _tak_rebaseline_image_files(name, baseline, _cx, _cread, _cwrite, _say):
@@ -119415,13 +119427,20 @@ def _tak_repair_container_healthchecks(log=None):
             if name == TAK_CONTAINER:
                 script = f'{hdir}/health_check.sh'
                 body = _cread(name, script)
+                anchor = 'takserver_https_response='
                 if body and _TAK_HEALTH_P12_ARGS in body:
-                    anchor = 'takserver_https_response='
                     new = body.replace(_TAK_HEALTH_P12_ARGS, _TAK_HEALTH_PEM_ARGS)
                     new = new.replace(anchor, _TAK_HEALTH_CERT_DEFAULTS + anchor, 1)
                     if _cwrite(name, script, new):
                         changed = True
                         _say(f"  ✓ {name} healthcheck: admin cert named, PEM cert/key instead of legacy .p12")
+                elif body and _TAK_HEALTH_PEM_ARGS_ARGV in body:
+                    # ops #1530: a box repaired by an earlier version has the password in curl's argv.
+                    new = body.replace(_TAK_HEALTH_PEM_ARGS_ARGV, _TAK_HEALTH_PEM_ARGS)
+                    new = new.replace(anchor, _TAK_HEALTH_PASS_ESCAPE + anchor, 1)
+                    if _cwrite(name, script, new):
+                        changed = True
+                        _say(f"  ✓ {name} healthcheck: key password off curl's command line")
             lst = f'{hdir}/critical_file_list.txt'
             body = _cread(name, lst)
             if body:
