@@ -304,7 +304,7 @@ def test_every_start_up_migration_step_that_can_raise_has_its_own_try():
 # ── 5. JDK 17 pin: only for the TAK Server line it is known to suit ─────────────────────────
 
 def _pin_ns():
-    return _load(['_os_upgrade_tak_version_tuple', '_TAK_JVM_PIN_MAX_MAJOR', '_tak_jvm_pin_applies'])
+    return _load(['_os_upgrade_tak_version_tuple', '_TAK_JVM_PIN_MAX_MAJOR', '_TAK_JVM_PIN_MAX_MINOR', '_tak_jvm_pin_applies'])
 
 
 @pytest.mark.parametrize('ver', ['5.8-RELEASE84', '5.7-RELEASE-43', 'hardened-5.8-RELEASE75', '4.10-RELEASE', ''])
@@ -312,8 +312,9 @@ def test_jvm_pin_still_applies_to_5x_and_to_an_unreadable_version(ver):
     assert _pin_ns()['_tak_jvm_pin_applies'](ver)[0] is True
 
 
-@pytest.mark.parametrize('ver', ['6.0-RELEASE1', '7.2-RELEASE5'])
-def test_jvm_pin_is_left_alone_for_a_newer_major(ver):
+@pytest.mark.parametrize('ver', ['6.0-RELEASE1', '7.2-RELEASE5', '5.9-RELEASE24', '5.10-RELEASE1',
+                                 'hardened-5.9-RELEASE-24'])   # ops #1816: 5.9 needs Java 25
+def test_jvm_pin_is_left_alone_for_a_newer_release(ver):
     ok, why = _pin_ns()['_tak_jvm_pin_applies'](ver)
     assert ok is False and why
 

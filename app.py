@@ -2298,7 +2298,7 @@ def clear_legacy_session_cookie(response):
     return response
 
 
-VERSION = "10.4.13-alpha"
+VERSION = "10.4.14-alpha"
 GITHUB_REPO = "takwerx/infra-TAK"
 
 # --- AGPL section 13: offer the Corresponding Source to network users ---------
@@ -6962,12 +6962,15 @@ def _no_retention_bar(settings):
     # FQDN, Caddy fronts the username/password WebGUI (proxied to 8446) and the
     # link takes NO port; without one there is no proxy and the only admin surface
     # is the cert-auth port 8443. Same pair the TAK Server page already offers.
+    # WebTAK off closes 8446 to the browser, so the proxied link would only give a
+    # 403: send those boxes to 8443 too.
     try:
         host = _get_takserver_host(s)
         admin = _get_takserver_base_url(s) or ''
+        proxied = bool(host) and _tak_8446_webtak_on()
     except Exception:
-        host, admin = '', ''
-    href = (admin if host else f'{admin}:8443') if admin.startswith('https://') else '/guarddog'
+        proxied, admin = False, ''
+    href = (admin if proxied else f'{admin}:8443') if admin.startswith('https://') else '/guarddog'
     body = ('⚠ TAK Server has no CoT retention policy — old position reports are never '
             'deleted and this database will grow until the disk is full. '
             f'<a href="{html.escape(href)}" target="_blank" rel="noopener" '
@@ -18183,6 +18186,10 @@ def takserver_two_server_deploy_server_one():
             'detail': err,
         }), 400
 
+    # ops #1816: TAK Server 5.9 is not supported yet; refuse a staged 5.9 package before anything starts.
+    _unsup = _tak_staged_unsupported_message()
+    if _unsup:
+        return jsonify({'success': False, 'error': _unsup}), 400
     uploaded = [f for f in os.listdir(UPLOAD_DIR) if f.endswith('.deb') or f.endswith('.rpm')]
     db_pkg = next((f for f in uploaded if 'database' in f.lower()), '')
     if not db_pkg:
@@ -18266,6 +18273,10 @@ def takserver_two_server_deploy_server_two():
         return jsonify({'success': False, 'error': 'Server One host not set'}), 400
     db_port = int(cfg.get('database', {}).get('port') or 5432)
     db_password = (cfg.get('database', {}).get('password') or '').strip()
+    # ops #1816: TAK Server 5.9 is not supported yet; refuse a staged 5.9 package before anything starts.
+    _unsup = _tak_staged_unsupported_message()
+    if _unsup:
+        return jsonify({'success': False, 'error': _unsup}), 400
     uploaded = [f for f in os.listdir(UPLOAD_DIR) if f.endswith('.deb') or f.endswith('.rpm')]
     core_pkg = next((f for f in uploaded if 'core' in f.lower()), '')
     if not core_pkg:
@@ -18980,6 +18991,7 @@ def mediamtx_page():
         editor_missing_deps=editor_missing_deps,
         settings=settings, mtx=mtx, version=VERSION,
         cloudtak_installed=cloudtak_installed,
+        mediamtx_admin_groups=_mediamtx_editor_admin_groups(settings),
         mediamtx_deploy_cfg=mediamtx_deploy_cfg,
         deploying=mediamtx_deploy_status.get('running', False),
         deploy_done=mediamtx_deploy_status.get('complete', False),
@@ -18995,6 +19007,47 @@ def mediamtx_page():
         # defect this replaced.
         mediamtx_upstream_latest=mtx_vinfo.get('upstream_latest') or '',
         mediamtx_upstream_url=mtx_vinfo.get('upstream_url') or '')
+
+
+@app.route('/api/mediamtx/admin-groups', methods=['POST'])
+@login_required
+def mediamtx_admin_groups_save():
+    """ops #1733: save which Authentik groups are admins of the stream site, write them into the
+    editor's unit (local file, or over SSH on a remote host) and restart the editor.
+    Body: {"groups": "authentik Admins,tak-admins"}. Blank resets to the default."""
+    raw = (request.get_json(silent=True) or {}).get('groups', '')
+    clean, err = _mediamtx_admin_groups_clean(raw)
+    if err:
+        return jsonify({'error': err}), 400
+    settings = load_settings()
+    settings['mediamtx_admin_groups'] = clean
+    save_settings(settings)
+    deploy_cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
+    try:
+        if deploy_cfg.get('target_mode') == 'remote' and ((deploy_cfg.get('remote') or {}).get('host') or '').strip():
+            cmd = (_mediamtx_admin_groups_remote_sh(_MEDIAMTX_EDITOR_UNIT, settings)
+                   + 'systemctl daemon-reload 2>/dev/null; systemctl restart mediamtx-webeditor 2>/dev/null; true')
+            ok, out = _module_run_root(deploy_cfg, cmd, timeout=30)
+            if not ok:
+                return jsonify({'error': 'Saved, but the editor on the remote host could not be updated. '
+                                         'Click Patch web editor to try again.',
+                                'groups': clean}), 502
+        elif os.path.exists(_MEDIAMTX_EDITOR_UNIT):
+            unit = _read_priv(_MEDIAMTX_EDITOR_UNIT) or ''
+            if 'Environment=LDAP_ENABLED=1' not in unit.split('\n'):
+                return jsonify({'success': True, 'groups': clean,
+                                'message': 'Saved. The stream site is not using Authentik sign-in, so nothing changed there yet.'})
+            new_unit = _unit_text_with_env(unit, _MEDIAMTX_ADMIN_GROUPS_KEY, clean, quote=True)
+            if new_unit != unit:
+                _write_priv(_MEDIAMTX_EDITOR_UNIT, new_unit)
+                subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=30)
+                subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx-webeditor']),
+                               capture_output=True, timeout=60)
+    except Exception as e:
+        return jsonify({'error': 'Saved, but the editor could not be updated (%s). Click Patch web editor to try again.' % str(e)[:120],
+                        'groups': clean}), 500
+    return jsonify({'success': True, 'groups': clean,
+                    'message': 'Saved. The stream site now treats members of these groups as admins.'})
 
 
 @app.route('/api/mediamtx/editor-login')
@@ -38532,6 +38585,10 @@ def fedhub_deploy_api():
         return jsonify({'error': 'Deployment already in progress'}), 409
     if fedhub_upgrade_status.get('running'):
         return jsonify({'error': 'An update is already in progress — wait for it to finish.'}), 409
+    # ops #1816: Federation Hub 5.9 is not supported yet (a 5.9 .deb staged before this release).
+    _unsup = _tak_staged_unsupported_message(fedhub=True)
+    if _unsup:
+        return jsonify({'error': _unsup}), 400
     data = request.get_json() or {}
     fc = data.get('fedhub_cert')
     if isinstance(fc, dict):
@@ -38572,6 +38629,10 @@ def fedhub_update_api():
         return jsonify({'error': 'Update already in progress'}), 409
     if fedhub_deploy_status.get('running'):
         return jsonify({'error': 'A deploy is already in progress — wait for it to finish.'}), 409
+    # ops #1816: Federation Hub 5.9 is not supported yet (a 5.9 .deb staged before this release).
+    _unsup = _tak_staged_unsupported_message(fedhub=True)
+    if _unsup:
+        return jsonify({'error': _unsup}), 400
     settings = load_settings()
     cfg = _get_fedhub_deployment_config(settings)
     if not cfg.get('deployed'):
@@ -48991,6 +49052,65 @@ def _tak_8446_connector_has_le(content):
     return bool(m and '_name="LetsEncrypt"' in m.group(0) and 'takserver-le.jks' in m.group(0))
 
 
+# The browser switches on the 8446 connector, with the value the LE install wrote before
+# this was read back. An attribute that is absent keeps that old value.
+_TAK_8446_UI_DEFAULTS = (('enableAdminUI', 'true'), ('enableWebtak', 'true'),
+                         ('enableNonAdminUI', 'false'))
+
+
+def _tak_8446_ui_flags(content):
+    """The enableAdminUI / enableWebtak / enableNonAdminUI values the 8446 connector has now.
+
+    The operator picks Admin UI and WebTAK at TAK Server deploy, and the deploy writes them
+    onto the connector. The LE install rewrites the whole connector, and it used to hardcode
+    both to "true": a box deployed with WebTAK off had 8446 opened to the browser again the
+    moment its Let's Encrypt cert landed. It now carries the deploy's values over."""
+    m = _TAK_8446_CONNECTOR_RE.search(content or '')
+    tag = m.group(0) if m else ''
+    out = {}
+    for k, default in _TAK_8446_UI_DEFAULTS:
+        a = re.search(r'\b' + k + r'="([^"]*)"', tag)
+        v = (a.group(1).strip().lower() if a else default)
+        out[k] = v if v in ('true', 'false') else default
+    return out
+
+
+def _tak_8446_le_connector(content, cert_pass):
+    """The LE 8446 connector, with the browser switches the current connector already has."""
+    f = _tak_8446_ui_flags(content)
+    return ('<connector port="8446" clientAuth="false" _name="LetsEncrypt" '
+            'keystore="JKS" keystoreFile="certs/files/takserver-le.jks" '
+            f'keystorePass="{cert_pass}" enableAdminUI="{f["enableAdminUI"]}" '
+            f'enableWebtak="{f["enableWebtak"]}" enableNonAdminUI="{f["enableNonAdminUI"]}"/>')
+
+
+_TAK_8446_WEBTAK_CACHE = {'mtime': None, 'on': True}
+
+
+def _tak_8446_webtak_on():
+    """False only when the local 8446 connector says enableWebtak="false".
+
+    With WebTAK off, 8446 (and the Caddy route that proxies to it) answers 403 to a
+    browser, so links must send people to the cert-auth 8443 instead. Called on every
+    page render, so the CoreConfig read is cached on its mtime: a stat per call, and a
+    read only when the file changed. Unknown (no file, read refused) counts as on —
+    the link behavior from before this check existed."""
+    p = '/opt/tak/CoreConfig.xml'
+    try:
+        mt = os.stat(p).st_mtime
+    except OSError:
+        return True
+    c = _TAK_8446_WEBTAK_CACHE
+    if c['mtime'] != mt:
+        try:
+            content = _read_priv(p)
+        except Exception:
+            return c['on']
+        c['on'] = _tak_8446_ui_flags(content)['enableWebtak'] != 'false'
+        c['mtime'] = mt
+    return c['on']
+
+
 def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=True):
     """v10.0.1 — container variant of install_le_cert_on_8446. Same outcome (wire
     the Caddy LE / custom cert onto TAK's 8446 enrollment connector so clients
@@ -49089,11 +49209,7 @@ def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=Tru
         # 8446 served the wrong keystore → WebGUI 403.
         content = _read_priv(core_config)
         _write_coreconfig_copy(core_config + '.bak-le', content)
-        new_connector = (
-            '<connector port="8446" clientAuth="false" _name="LetsEncrypt" '
-            'keystore="JKS" keystoreFile="certs/files/takserver-le.jks" '
-            f'keystorePass="{cert_pass}" enableAdminUI="true" enableWebtak="true" '
-            'enableNonAdminUI="false"/>')
+        new_connector = _tak_8446_le_connector(content, cert_pass)
         patched = _TAK_8446_CONNECTOR_RE.sub(lambda _m: new_connector, content, count=1)
         if patched != content and _tak_8446_connector_has_le(patched):
             _write_priv(core_config, patched)
@@ -49426,12 +49542,7 @@ def install_le_cert_on_8446(takserver_host, log_fn, wait_for_cert=True):
                     '\\1 xmlns="http://bbn.com/marti/xml/config"',
                     content, count=1
                 )
-        new_connector = (
-            '<connector port="8446" clientAuth="false" _name="LetsEncrypt" '
-            'keystore="JKS" keystoreFile="certs/files/takserver-le.jks" '
-            f'keystorePass="{cert_pass}" enableAdminUI="true" enableWebtak="true" '
-            'enableNonAdminUI="false"/>'
-        )
+        new_connector = _tak_8446_le_connector(content, cert_pass)
         # Namespace-tolerant regex: matches `<connector ...>` AND `<ns0:connector ...>`
         # (or any other prefix). The (?:[A-Za-z][\w-]*:)? group accepts an optional
         # XML namespace prefix before the element name. Also accept `/ >` (with space)
@@ -55938,6 +56049,9 @@ def mediamtx_recovery(_try_guarded=False):
                 # ops #1400: the dash on ExecStartPre and the trusted-proxies line are set here, in
                 # Python, not by `sed -i` (which logged two SELinux denials per Patch on Rocky).
                 _ut_new = _mediamtx_editor_unit_for_patch(_mediamtx_editor_unit_with_prestart(_ut), _tp_line)
+                # ops #1733: the admin groups the operator saved (default: authentik Admins)
+                _ut_new = _unit_text_with_env(_ut_new, _MEDIAMTX_ADMIN_GROUPS_KEY,
+                                              _mediamtx_editor_admin_groups(settings), quote=True)
                 if _ut_new != _ut:
                     _write_priv(_tp_unit, _ut_new)
             except Exception:
@@ -55967,7 +56081,8 @@ def mediamtx_recovery(_try_guarded=False):
               + _mediamtx_remote_unit_prestart_sh(_tp_unit) +
               f"if grep -q '^Environment={_MEDIAMTX_TRUSTED_PROXIES_KEY}=' {_tp_unit} 2>/dev/null; then "
               f"sed -i 's|^Environment={_MEDIAMTX_TRUSTED_PROXIES_KEY}=.*|{_tp_line}|' {_tp_unit}; "
-              f"else sed -i '/^\\[Service\\]/a {_tp_line}' {_tp_unit} 2>/dev/null; fi; ")
+              f"else sed -i '/^\\[Service\\]/a {_tp_line}' {_tp_unit} 2>/dev/null; fi; "
+              + _mediamtx_admin_groups_remote_sh(_tp_unit, settings))
              if _is_remote else '') +
             'systemctl daemon-reload 2>/dev/null; systemctl restart mediamtx-webeditor 2>/dev/null; true'
         )
@@ -57011,6 +57126,7 @@ paths:
             # console's address must be trusted for the overlay's header auth.
             f'Environment={_MEDIAMTX_TRUSTED_PROXIES_KEY}='
             f'{_mediamtx_editor_trusted_proxies(settings, deploy_cfg)}\n'
+            f'{_mediamtx_admin_groups_unit_line(settings)}\n'
             f'{_MEDIAMTX_EDITOR_ENVFILE_LINE}\n'
         )
     # ops #1504: ship the pre-start script and run it before every start, so the editor's own
@@ -57859,6 +57975,7 @@ WantedBy=multi-user.target
                 # trusted set — written explicitly so the unit states the policy.
                 f'Environment={_MEDIAMTX_TRUSTED_PROXIES_KEY}='
                 f'{_mediamtx_editor_trusted_proxies(settings)}\n'
+                f'{_mediamtx_admin_groups_unit_line(settings)}\n'
                 f'{_MEDIAMTX_EDITOR_ENVFILE_LINE}\n'
             )
 
@@ -109187,6 +109304,11 @@ def upload_takserver_package():
         _stem, _ext = os.path.splitext(fn)
         if _ext and _ext != _ext.lower():
             fn = _stem + _ext.lower()
+        # ops #1816: TAK Server 5.9 is not supported yet. Refused by file name BEFORE anything is saved.
+        if fn.endswith(('.deb', '.rpm', '.zip')):
+            _unsup = _tak_unsupported_package_message(fn)
+            if _unsup:
+                return jsonify({'error': _unsup}), 400
         fp = os.path.join(UPLOAD_DIR, fn)
         f.save(fp)
         sz = round(os.path.getsize(fp) / (1024*1024), 1)
@@ -109297,6 +109419,10 @@ def upload_fedhub_package():
             fn = _stem + _ext.lower()
         if not fn.endswith('.deb'):
             return jsonify({'error': 'Federation Hub upload must be a .deb file'}), 400
+        # ops #1816: Federation Hub 5.9 needs Java 25 like TAK Server 5.9; not supported yet.
+        _unsup = _tak_unsupported_package_message(fn, fedhub=True)
+        if _unsup:
+            return jsonify({'error': _unsup}), 400
         fp = os.path.join(UPLOAD_DIR, fn)
         f.save(fp)
         ok_m, err = _validate_fedhub_deb_path(fp)
@@ -111716,6 +111842,10 @@ def takserver_58_migrate():
     _gate = _require_admin_password()
     if _gate is not None:
         return _gate
+    # ops #1816: TAK Server 5.9 is not supported yet; refuse a staged 5.9 package before anything starts.
+    _unsup = _tak_staged_unsupported_message()
+    if _unsup:
+        return jsonify({'error': _unsup}), 400
     try:
         cands = [f for f in os.listdir(UPLOAD_DIR) if f.endswith(('.deb', '.rpm'))]
     except Exception:
@@ -111852,6 +111982,67 @@ def _tak_target_version_gate(*filenames):
             return None
         return TAK_GATE_MESSAGE
     return None
+
+
+# ── TAK Server 5.9 stop (ops #1816) ─────────────────────────────────────────
+# TAK Server 5.9 (Dec 2026) needs Java 25 and its package adds java-25 beside the Java 17 we
+# install, so its schema tool dies (class file version 69) while the installer still prints
+# "Database updated". Until the 5.9 upgrade path is built and tested, infra-TAK supports 5.8 and
+# older ONLY: a TAK Server or Federation Hub package that is 5.9 or newer is refused at every
+# place it could enter (upload, deploy, update, two-server, 5.8 migration). It reads the package
+# file NAME only and changes nothing on a box. settings['allow_tak_59'] (truthy, settings.json
+# only, no UI) lifts it on dev boxes so the 5.9 path can be built and tested.
+TAK_MAX_SUPPORTED = (5, 8)
+TAK_UNSUPPORTED_MESSAGE = (
+    'TAK Server 5.9 is not supported by infra-TAK yet. Please use TAK Server 5.8 for now '
+    '(download the newest 5.8 release from tak.gov). We are building the upgrade path to 5.9 '
+    'and will announce it when it is ready. Nothing was changed on this server.'
+)
+FEDHUB_UNSUPPORTED_MESSAGE = (
+    'Federation Hub 5.9 is not supported by infra-TAK yet. Please use Federation Hub 5.8 for '
+    'now (download the newest 5.8 release from tak.gov). We are building the upgrade path to '
+    '5.9 and will announce it when it is ready. Nothing was changed on this server.'
+)
+
+
+def _tak_is_fedhub_artifact(filename):
+    n = os.path.basename(str(filename or '')).lower()
+    return 'fed-hub' in n or 'fedhub' in n
+
+
+def _tak_unsupported_package_message(*filenames, fedhub=False):
+    """Return the STOP message when ANY file name is a TAK Server (or, with fedhub=True, a
+    Federation Hub) package newer than TAK_MAX_SUPPORTED, else None. Files of the other product
+    are ignored. Unparseable names are allowed (same rule as _tak_target_version_gate)."""
+    try:
+        if load_settings().get('allow_tak_59'):
+            return None
+    except Exception:
+        pass
+    for fn in filenames:
+        if _tak_is_fedhub_artifact(fn) != bool(fedhub):
+            continue
+        ver = _tak_artifact_version(fn)
+        if ver and ver > TAK_MAX_SUPPORTED:
+            return (FEDHUB_UNSUPPORTED_MESSAGE if fedhub else TAK_UNSUPPORTED_MESSAGE)
+    return None
+
+
+def _tak_staged_unsupported_message(fedhub=False):
+    """The STOP message when a too-new package of this product already sits in UPLOAD_DIR
+    (uploaded before this release, or put there by hand). Names the file so the operator can
+    delete it. Never raises."""
+    try:
+        names = sorted(f for f in os.listdir(UPLOAD_DIR)
+                       if f.lower().endswith(('.deb', '.rpm', '.zip')))
+    except OSError:
+        return None
+    msg = _tak_unsupported_package_message(*names, fedhub=fedhub)
+    if not msg:
+        return None
+    bad = [f for f in names if _tak_is_fedhub_artifact(f) == bool(fedhub)
+           and (_tak_artifact_version(f) or (0, 0)) > TAK_MAX_SUPPORTED]
+    return msg + ' Remove this file from the uploads list first: ' + ', '.join(bad[:3]) + '.'
 
 
 # ops #1218: "5.8-RELEASE105" (dpkg/rpm version) and "takserver_5.8-RELEASE104_all.deb" (artifact
@@ -112002,6 +112193,10 @@ def takserver_update():
     """Run TAK Server upgrade. Two-server: core first (local), then database (SSH to Server One)."""
     if not os.path.exists('/opt/tak'):
         return jsonify({'error': 'TAK Server not installed. Deploy TAK Server first.'}), 400
+    # ops #1816: TAK Server 5.9 is not supported yet; refuse before any branch below looks at a package.
+    _unsup = _tak_staged_unsupported_message()
+    if _unsup:
+        return jsonify({'error': _unsup}), 400
     settings = load_settings()
 
     # ── v10.2.0 W5: 5.8 goes through THIS button, not a second one ──────────
@@ -117704,6 +117899,36 @@ def _two_server_restore_sh(remote_dump, db_port, db_user, db_name):
     )
 
 
+def _split_db_close_plaintext_after_move(new_s1_cfg, core_ip, new_tls_pem, mlog):
+    """ops #1769: close TAK's plaintext database rule on the NEW Server One after a database move.
+
+    The new host was set up by `_setup_server_one`, which adds infra-TAK's `hostssl` rule but
+    never removes TAK's own stock `host all martiuser 0.0.0.0/0 md5` line: the removal runs only
+    after the database shows an encrypted TAK connection, and at that point TAK was still
+    stopped. Without this step a `martiuser` login with sslmode=disable worked on the new host
+    for good (the boot retrofit's marker already says done, so it never runs for the new host).
+    Same step the fresh deploy (ops #1661) and the updates (ops #1570, #1647) use: it waits for
+    TAK to connect, removes the rules only when every TAK connection is encrypted, and says so
+    in the log. Only when TLS is in place on the new host (`new_tls_pem` is its certificate): with
+    no TLS the plaintext rule is the only way TAK can connect, so it stays.
+    A failure here never fails the move: TAK Server already runs against the new host."""
+    try:
+        mlog('')
+        mlog('━━━ Closing the plaintext database rule on new Server One ━━━')
+        if not (new_tls_pem or '').strip():
+            mlog('⚠ Database TLS is not in place on the new Server One, so its plaintext rule stays '
+                 '(TAK Server needs it until the database uses TLS).')
+            return False
+        connected = _split_db_confirm_tak_connected(new_s1_cfg, mlog, True, True, core_ip)
+        if not connected:
+            mlog('⚠ The plaintext rule on the new Server One was NOT closed, because TAK Server '
+                 'has not connected to the new database yet.')
+        return bool(connected)
+    except Exception as e:
+        mlog(f'⚠ Could not close the plaintext database rule on new Server One: {str(e)[:160]}')
+        return False
+
+
 def run_takserver_two_server_db_migrate(
     old_s1_cfg, new_s1_cfg, tak_cfg_snapshot, core_ip, db_port, db_user, db_name,
     local_db_deb_path=None, local_db_deb_filename=None,
@@ -117958,6 +118183,8 @@ def run_takserver_two_server_db_migrate(
         ha_ok, ha_msg = _deploy_health_agent_to_server_one(new_s1_cfg)
         mlog(ha_msg if ha_ok else f'⚠ {ha_msg}')
 
+        _split_db_close_plaintext_after_move(new_s1_cfg, core_ip, new_tls_pem, mlog)
+
         mlog('')
         mlog('Cleaning temp files...')
         _ssh_probe(old_s1_cfg, f'sudo rm -f {remote_dump}', timeout=15)
@@ -118002,6 +118229,10 @@ def deploy_takserver():
         return jsonify({'error': 'Deployment already in progress'}), 400
     data = request.json
     if not data: return jsonify({'error': 'No configuration provided'}), 400
+    # ops #1816: a 5.9 package staged before this release is refused here, before anything starts.
+    _unsup = _tak_staged_unsupported_message()
+    if _unsup:
+        return jsonify({'error': _unsup}), 400
     settings = load_settings()
     tak_deploy_cfg = _get_tak_deployment_config(settings)
     requested_mode = (data.get('deployment_mode') or tak_deploy_cfg.get('mode') or 'single_server').strip().lower()
@@ -122974,15 +123205,8 @@ def _kernel_patch_apt_script(tak_pkgs=_KERNEL_PATCH_TAK_PKGS, status_file=''):
         # the installed TAK packages for the duration of this run, release on exit. Only
         # holds WE add are released, so any pre-existing operator hold is preserved.
         'TAK_PKGS="takserver takserver-fed-hub"\n'
-        'HELD=""\n'
-        'PREHELD="$(apt-mark showhold 2>/dev/null)"\n'
-        'for p in $TAK_PKGS; do\n'
-        '  if dpkg -s "$p" >/dev/null 2>&1; then\n'
-        '    case " $PREHELD " in *" $p "*) : ;; *) apt-mark hold "$p" >/dev/null 2>&1 && HELD="$HELD $p" ;; esac\n'
-        '  fi\n'
-        'done\n'
+        + _TAK_HOLDS_SH +
         '[ -n "$HELD" ] && echo "[$(TS)] TAK packages held for this patch (operator-driven upgrade only):$HELD"\n'
-        'release_holds() { for p in $HELD; do apt-mark unhold "$p" >/dev/null 2>&1; done; [ -n "$HELD" ] && echo "[$(TS)] released TAK holds:$HELD"; }\n'
         'trap release_holds EXIT\n'
         # v10.1.37: wait for unattended-upgrades / apt-daily / dpkg to let go.
         # Field 2026-08-17 (test6): this job raced unattended-upgrades and died on
@@ -123606,7 +123830,38 @@ _OS_UPGRADE_SH_OS_CHECK = (
     '[ "$ID" = "ubuntu" ] && [ "$VERSION_ID" = "22.04" ] || fail pre-snapshot "this box is ${PRETTY_NAME:-unknown}, not Ubuntu 22.04"\n'
 )
 
-_OS_UPGRADE_SH_HOLDS = (
+# The TAK package holds of the OS patch / OS upgrade / remote updates jobs (bash text,
+# needs TS and TAK_PKGS set first; the caller adds its own `trap ... EXIT`).
+# Field Dec 1 (GH #880): a box had takserver on hold for three months, and every TAK
+# Server Update stopped on it. Cause, from its kernel-patch.log on Aug 31: needrestart
+# (NEEDRESTART_MODE=a) restarted infratak-kernel-patch.service, the job's OWN unit, in the
+# middle of full-upgrade. The killed run's exit trap ran `apt-mark unhold` while dpkg was
+# still busy; it failed into /dev/null and the trap logged "released" anyway. The restarted
+# run found takserver held, took it for an operator's hold (PREHELD) and never released it.
+# Three fixes, one per link of that chain:
+#   1. needrestart never restarts our job units (conf.d override_rc, the same way Ubuntu
+#      excludes apt-daily and unattended-upgrades).
+#   2. release_holds checks that each hold is gone, retries while dpkg is busy, and says
+#      so when it cannot - no more "released" for a hold that is still on.
+#   3. The holds we put on are written to /var/lib/infratak-tak-holds and removed only
+#      when released. A run that finds that file releases those holds first, so a hold an
+#      earlier run of ours left behind is never taken for an operator's hold.
+_TAK_HOLDS_SH = (
+    'if [ -d /etc/needrestart ]; then\n'
+    '  mkdir -p /etc/needrestart/conf.d\n'
+    "  printf '%s\\n' '# infra-TAK: never restart our own patch/upgrade job units in the middle of a run' "
+    "'$nrconf{override_rc}{qr(^infratak-(kernel-patch|os-upgrade|updates|pg-update)\\.service$)} = 0;' "
+    '> /etc/needrestart/conf.d/infratak.conf\n'
+    'fi\n'
+    'HOLDMARK=/var/lib/infratak-tak-holds\n'
+    'is_held() { case " $(apt-mark showhold 2>/dev/null | tr \'\\n\' \' \') " in *" $1 "*) return 0 ;; esac; return 1; }\n'
+    'if [ -s "$HOLDMARK" ]; then\n'
+    '  for p in $(cat "$HOLDMARK"); do\n'
+    '    case " $TAK_PKGS " in *" $p "*) ;; *) continue ;; esac\n'
+    '    if is_held "$p"; then apt-mark unhold "$p" >/dev/null 2>&1 && echo "[$(TS)] released a TAK hold an earlier run of this job left behind: $p"; fi\n'
+    '  done\n'
+    '  rm -f "$HOLDMARK"\n'
+    'fi\n'
     'HELD=""\n'
     'PREHELD="$(apt-mark showhold 2>/dev/null)"\n'
     'for p in $TAK_PKGS; do\n'
@@ -123614,7 +123869,31 @@ _OS_UPGRADE_SH_HOLDS = (
     '    case " $PREHELD " in *" $p "*) : ;; *) apt-mark hold "$p" >/dev/null 2>&1 && HELD="$HELD $p" ;; esac\n'
     '  fi\n'
     'done\n'
-    'release_holds() { for p in $HELD; do apt-mark unhold "$p" >/dev/null 2>&1; done; [ -n "$HELD" ] && echo "[$(TS)] released TAK holds:$HELD"; }\n'
+    '[ -n "$HELD" ] && echo "$HELD" > "$HOLDMARK"\n'
+    'release_holds() {\n'
+    '  [ -z "$HELD" ] && return 0\n'
+    '  local p n left=""\n'
+    '  for p in $HELD; do\n'
+    '    n=0\n'
+    '    while is_held "$p"; do\n'
+    '      if [ "$n" -ge 30 ]; then left="$left $p"; break; fi\n'
+    '      apt-mark unhold "$p" >/dev/null 2>&1 || sleep 2\n'
+    '      n=$((n+1))\n'
+    '    done\n'
+    '  done\n'
+    '  if [ -n "$left" ]; then\n'
+    '    echo "$left" > "$HOLDMARK"\n'
+    '    echo "[$(TS)] WARNING: could not release TAK holds:$left (apt/dpkg busy). They stay on hold until the next run of this job releases them."\n'
+    '  else\n'
+    '    rm -f "$HOLDMARK"\n'
+    '    echo "[$(TS)] released TAK holds:$HELD"\n'
+    '  fi\n'
+    '}\n'
+)
+
+
+_OS_UPGRADE_SH_HOLDS = (
+    _TAK_HOLDS_SH +
     'trap release_holds EXIT\n'
     'wait_for_apt() {\n'
     '  local waited=0\n'
@@ -128077,9 +128356,12 @@ def _java_alternative_state(fam=None):
         return '', ''
 
 
-# ops #1343: TAK Server releases the JDK 17 pin below is known to be right for (5.x). A newer
-# major may need a newer Java, so the pin is left alone for it rather than forced.
+# ops #1343: TAK Server releases the JDK 17 pin below is known to be right for (up to 5.8). A newer
+# release may need a newer Java, so the pin is left alone for it rather than forced.
+# ops #1816: TAK Server 5.9 needs Java 25 (its package depends on openjdk-25-jdk). Forcing JDK 17
+# on a 5.9 box at every console start would stop TAK from starting, so the ceiling is 5.8.
 _TAK_JVM_PIN_MAX_MAJOR = 5
+_TAK_JVM_PIN_MAX_MINOR = 8
 
 
 def _tak_jvm_pin_applies(version):
@@ -128088,8 +128370,8 @@ def _tak_jvm_pin_applies(version):
     t = _os_upgrade_tak_version_tuple(version)
     if t is None:
         return True, ''
-    if t[0] > _TAK_JVM_PIN_MAX_MAJOR:
-        return False, f'TAK Server {t[0]}.{t[1]} is newer than the 5.x line JDK 17 is known to suit'
+    if t > (_TAK_JVM_PIN_MAX_MAJOR, _TAK_JVM_PIN_MAX_MINOR):
+        return False, f'TAK Server {t[0]}.{t[1]} is newer than the 5.8 line JDK 17 is known to suit'
     return True, ''
 
 
@@ -130516,6 +130798,60 @@ def _mediamtx_unit_ensure_caddy_group(unit_path='/etc/systemd/system/mediamtx.se
 
 _MEDIAMTX_TRUSTED_PROXIES_KEY = 'INFRATAK_TRUSTED_PROXIES'
 
+# ops #1733: the Authentik groups whose members are admins of the stream site (the MediaMTX web
+# editor overlay). Saved in the console settings as `mediamtx_admin_groups` (a comma list; the
+# first name is the group "make admin" uses) and written into the editor's unit on every path
+# that ships the overlay. Unset = 'authentik Admins', what the overlay always did.
+_MEDIAMTX_ADMIN_GROUPS_KEY = 'MEDIAMTX_ADMIN_GROUPS'
+_MEDIAMTX_ADMIN_GROUP_DEFAULT = 'authentik Admins'
+_MEDIAMTX_ADMIN_GROUP_RE = re.compile(r'[\w .:@+()/#-]{1,100}')   # nothing a unit file or sed reads as syntax
+_MEDIAMTX_ADMIN_GROUPS_MAX = 10
+
+
+def _mediamtx_admin_groups_clean(raw):
+    """(clean comma list, None) for a typed value, or (None, plain reason).
+    Blank gives the default. A name keeps its inner spaces; repeats are dropped; the order is
+    kept (the first is the "make admin" group). A quote, backslash, `%`, `$`, `|`, `&` or `;`
+    is refused so a name cannot break the unit file or the sed line that writes it."""
+    names = []
+    for part in str(raw or '').split(','):
+        name = part.strip()
+        if not name or name in names:
+            continue
+        if not _MEDIAMTX_ADMIN_GROUP_RE.fullmatch(name):
+            return None, ("Group names may use letters, digits, spaces and . : @ + ( ) / # - only "
+                          "(up to 100 characters). Separate several groups with commas.")
+        names.append(name)
+    if len(names) > _MEDIAMTX_ADMIN_GROUPS_MAX:
+        return None, f'At most {_MEDIAMTX_ADMIN_GROUPS_MAX} admin groups.'
+    return (','.join(names) if names else _MEDIAMTX_ADMIN_GROUP_DEFAULT), None
+
+
+def _mediamtx_editor_admin_groups(settings=None):
+    """The admin groups the editor must get: the saved setting, else the default. A saved value
+    that no longer passes the check (edited by hand in settings) also gives the default."""
+    if settings is None:
+        try:
+            settings = load_settings()
+        except Exception:
+            settings = {}
+    val, err = _mediamtx_admin_groups_clean((settings or {}).get('mediamtx_admin_groups'))
+    return _MEDIAMTX_ADMIN_GROUP_DEFAULT if err else val
+
+
+def _mediamtx_admin_groups_unit_line(settings=None):
+    """The unit line for the editor: `Environment="MEDIAMTX_ADMIN_GROUPS=a,b"` (quoted: a name
+    can hold a space)."""
+    return f'Environment="{_MEDIAMTX_ADMIN_GROUPS_KEY}={_mediamtx_editor_admin_groups(settings)}"'
+
+
+def _mediamtx_admin_groups_remote_sh(unit, settings=None):
+    """Shell for a REMOTE host (as root): replace the editor unit's admin-groups line with the
+    saved one. Deletes any old line (either form), then adds ours under [Service]."""
+    line = _mediamtx_admin_groups_unit_line(settings)
+    return ("sed -i '/^Environment=\"\\?MEDIAMTX_ADMIN_GROUPS=/d' " + unit + " 2>/dev/null; "
+            "sed -i " + shlex.quote('/^\\[Service\\]/a ' + line) + " " + unit + " 2>/dev/null; ")
+
 
 def _mediamtx_editor_trusted_proxies(settings=None, deploy_cfg=None):
     """Peers whose `X-Authentik-*` headers the MediaMTX editor overlay may believe.
@@ -130567,19 +130903,22 @@ def _write_mediamtx_editor_secret_env(token):
     _write_priv(_MEDIAMTX_EDITOR_SECRET_ENV, _mediamtx_editor_secret_env_text(token), perm=0o600)
 
 
-def _unit_text_with_env(txt, key, value):
+def _unit_text_with_env(txt, key, value, quote=False):
     """Return `txt` with exactly one `Environment=key=value` line in [Service].
+
+    `quote=True` (ops #1733) writes `Environment="key=value"`, which systemd needs for a value
+    with a space in it ("authentik Admins"). It replaces a line of either form.
 
     Idempotent: replaces an existing line for `key`, else inserts after the last
     Environment= line (or at the top of [Service] when there is none). Returns the
     text unchanged when it already says the right thing, so callers can use the
     identity check to decide whether a daemon-reload/restart is needed.
     """
-    want = f'Environment={key}={value}'
+    want = f'Environment="{key}={value}"' if quote else f'Environment={key}={value}'
     lines = txt.split('\n')
     out, replaced = [], False
     for ln in lines:
-        if ln.startswith(f'Environment={key}='):
+        if ln.startswith(f'Environment={key}=') or ln.startswith(f'Environment="{key}='):
             if not replaced:
                 out.append(want)
                 replaced = True
@@ -130879,6 +131218,19 @@ def _startup_converge_mediamtx_overlay():
                     print("Startup migration: pinned the MediaMTX editor's trusted "
                           "header peers (%s)" % _mediamtx_editor_trusted_proxies(),
                           flush=True)
+                    txt = _want
+                # ops #1733: the stream site admin groups (default: authentik Admins). Only a
+                # unit in Authentik mode loads the overlay, so only that one gets the line.
+                if 'Environment=LDAP_ENABLED=1' in txt.split('\n'):
+                    _want = _unit_text_with_env(txt, _MEDIAMTX_ADMIN_GROUPS_KEY,
+                                                _mediamtx_editor_admin_groups(), quote=True)
+                    if _want != txt:
+                        _write_priv(unit, _want)
+                        subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']),
+                                       capture_output=True, timeout=30)
+                        changed = True
+                        print("Startup migration: set the MediaMTX editor's admin groups "
+                              "(%s)" % _mediamtx_editor_admin_groups(), flush=True)
 
         if changed:
             r = subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx-webeditor']),
@@ -130997,7 +131349,7 @@ def _mediamtx_remote_overlay_safe_tail(out, n=160):
     return ' '.join(kept)[-n:].strip()
 
 
-def _mediamtx_remote_overlay_plan(probe_out, overlay_sha, api_url, token, trusted):
+def _mediamtx_remote_overlay_plan(probe_out, overlay_sha, api_url, token, trusted, admin_groups=None):
     """What a remote MediaMTX editor needs, from one probe. No side effects.
 
     `probe_out` is the output of _MEDIAMTX_REMOTE_OVERLAY_PROBE_SH, `overlay_sha` the SHA-256
@@ -131048,6 +131400,8 @@ def _mediamtx_remote_overlay_plan(probe_out, overlay_sha, api_url, token, truste
         plan['env'] = sync_tok
     if trusted:
         new_unit = _unit_text_with_env(new_unit, _MEDIAMTX_TRUSTED_PROXIES_KEY, trusted)
+    if admin_groups:     # ops #1733
+        new_unit = _unit_text_with_env(new_unit, _MEDIAMTX_ADMIN_GROUPS_KEY, admin_groups, quote=True)
     if new_unit != unit:
         plan['unit'] = new_unit
     # The address the editor uses after this plan: the one _mediamtx_editor_authentik_sync()
@@ -131164,7 +131518,8 @@ def _startup_converge_mediamtx_overlay_remote(after=None):
         if ok and 'INFRATAK_EDITOR=absent' in (out or ''):
             return 'none'
         plan = _mediamtx_remote_overlay_plan(
-            out, want_sha, api_url, token, _mediamtx_editor_trusted_proxies(settings, cfg)) if ok else None
+            out, want_sha, api_url, token, _mediamtx_editor_trusted_proxies(settings, cfg),
+            _mediamtx_editor_admin_groups(settings)) if ok else None
         if plan is None:
             print(f"{tag} could not look at {host} ({_mediamtx_remote_overlay_safe_tail(out)}). "
                   "The stream site code there was not checked. The next console start tries again.",

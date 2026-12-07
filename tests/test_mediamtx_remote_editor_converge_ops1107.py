@@ -75,6 +75,9 @@ NAMES = (
     '_mediamtx_editor_authentik_sync', '_unit_text_with_env', '_MEDIAMTX_TRUSTED_PROXIES_KEY',
     '_MEDIAMTX_EDITOR_SECRET_ENV', '_MEDIAMTX_EDITOR_ENVFILE_LINE',
     '_mediamtx_editor_secret_env_text', '_mediamtx_editor_trusted_proxies',
+    # ops #1733: the stream site admin groups ride in the same unit
+    '_MEDIAMTX_ADMIN_GROUPS_KEY', '_MEDIAMTX_ADMIN_GROUP_DEFAULT', '_MEDIAMTX_ADMIN_GROUP_RE',
+    '_MEDIAMTX_ADMIN_GROUPS_MAX', '_mediamtx_admin_groups_clean', '_mediamtx_editor_admin_groups',
 )
 
 
@@ -273,6 +276,7 @@ def _unit(api_url, trusted, token_in_unit=None, ldap=True):
         ldap_lines = ('Environment=LDAP_ENABLED=1\n'
                       f'Environment=AUTHENTIK_API_URL={api_url}\n'
                       f'Environment=INFRATAK_TRUSTED_PROXIES={trusted}\n'
+                      'Environment="MEDIAMTX_ADMIN_GROUPS=authentik Admins"\n'   # ops #1733: as a deploy now writes it
                       + (f'Environment=AUTHENTIK_TOKEN={token_in_unit}\n' if token_in_unit
                          else ENV_FILE_LINE + '\n'))
     return ('[Unit]\nDescription=MediaMTX Web Configuration Editor\n'
