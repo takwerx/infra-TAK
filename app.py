@@ -36148,10 +36148,17 @@ def _update_notify_check_once(fast=False):
             subj = (f"⬆ Update pending on {server_id}" if len(new_items) == 1
                     else f"⬆ {len(new_items)} updates pending on {server_id}")
         try:
-            _guarddog_send_alert_email_via_relay(to_addr, subj, '\n'.join(lines))
-            emailed = True
-            print(f"[update-notify] emailed {len(new_items)} new update(s) to {to_addr} "
-                  f"({len(pending)} pending in all)", flush=True)
+            # ops #1845: the helper returns False (it does not raise) when the operator's
+            # notification pause is on or no valid address is left. That is NOT a sent mail:
+            # recording it as mailed lost 10.4.11 to 10.4.13 on a paused box for good.
+            if _guarddog_send_alert_email_via_relay(to_addr, subj, '\n'.join(lines)) is False:
+                print(f"[update-notify] mail not sent: held back (notifications paused or no valid "
+                      f"address). {len(new_items)} new update(s) will be mailed once it is resumed",
+                      flush=True)
+            else:
+                emailed = True
+                print(f"[update-notify] emailed {len(new_items)} new update(s) to {to_addr} "
+                      f"({len(pending)} pending in all)", flush=True)
         except Exception as e:
             print(f"[update-notify] email send failed: {e}", flush=True)
     # Persist ONLY what was successfully mailed (a failed send retries next sweep);
