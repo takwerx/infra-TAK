@@ -86,6 +86,8 @@ def _ns(settings=None, records=None, other_core_jobs=None, dbserver_rec=None):
           '_dbserver_record_read': lambda: dict(dbserver_rec or {}),
           '_dbserver_in_flight': lambda r: (r or {}).get('phase') in ('running', 'rebooting', 'verifying'),
           '_ssh_probe': _no_ssh, '_rhost_probe': _no_ssh}
+    from _vendor_ns import load_vendor_helpers  # ops #1872
+    load_vendor_helpers(ns)
     exec(compile(OS_CONSTS, 'app.py:W4-consts', 'exec'), ns)
     exec(compile(PENDING, 'app.py:pending', 'exec'), ns)
     ns['_KERNEL_PATCH_TAK_PKGS'] = 'takserver takserver-fed-hub'
@@ -424,6 +426,8 @@ MONGO7 = APP[APP.index('_OS_UPGRADE_SH_MONGO7 = ('):APP.index('_OS_UPGRADE_SH_SN
 
 def _mongo7_text():
     ns = {}
+    from _vendor_ns import load_vendor_helpers  # ops #1872: the key fetch uses the shared helper
+    load_vendor_helpers(ns)
     exec(compile(MONGO7, 'app.py:mongo7', 'exec'), ns)
     return ns['_OS_UPGRADE_SH_MONGO7']
 
@@ -445,13 +449,18 @@ def _run_mongo7(tmp_path, mongo_ver, mfdt):
     log = tmp_path / 'calls.log'
     for cmd in ('systemctl', 'apt-get', 'curl', 'gpg', 'install', 'date', 'mv'):
         (bin_ / cmd).write_text(f'#!/bin/bash\necho "{cmd} $*" >> {log}\n[ "{cmd}" = date ] && echo 20261026120000\nexit 0\n')
+    # ops #1872: the key is fingerprint-checked before it is put in place; the stub gpg reports the pinned MongoDB 7.0 key
+    from _vendor_ns import load_vendor_helpers
+    _fpr = load_vendor_helpers({})['MONGODB_70_KEY_FPR']
+    (bin_ / 'gpg').write_text(f'#!/bin/bash\necho "gpg $*" >> {log}\ncase "$*" in *--show-keys*) echo "pub:-:255:22:AAAA:1:::::::::"; echo "fpr:::::::::{_fpr}:";; esac\nexit 0\n')
     (bin_ / 'dpkg-query').write_text(f'#!/bin/bash\necho -n "{mongo_ver}"\n[ -n "{mongo_ver}" ]\n')
     (bin_ / 'mongosh').write_text('#!/bin/bash\necho 1\n')
     for f in bin_.iterdir():
         f.chmod(0o755)
     fhb = tmp_path / 'broker.yml'
     fhb.write_text(f'v2Enabled: true\nmissionFederationDisruptionEnabled: {"true" if mfdt else "false"}\n')
-    frag = _mongo7_text().replace('/opt/tak/federation-hub/configs/federation-hub-broker.yml', str(fhb)) \
+    frag = _mongo7_text().replace('/usr/bin/gpg', str(bin_ / 'gpg')) \
+                         .replace('/opt/tak/federation-hub/configs/federation-hub-broker.yml', str(fhb)) \
                          .replace('/etc/apt/sources.list.d/', str(tmp_path) + '/') \
                          .replace('[ -d /var/lib/mongodb ]', '[ -d /nonexistent-but-mv-is-stubbed ] || true; [ 1 = 1 ]')
     script = (f'STATUS={tmp_path}/status\nTS() {{ echo T; }}\nwait_for_apt() {{ return 0; }}\n' + frag + 'echo AFTER\n')
@@ -487,7 +496,8 @@ def test_mongo7_swaps_8_to_7_keeping_the_old_data(tmp_path):
     assert order.index('systemctl stop') < order.index('mv /var/lib/mongodb') < order.index('apt-get remove') \
         < order.index('apt-get install') < order.index('systemctl start')
     assert 'mv /var/lib/mongodb /var/lib/mongodb.pre-7.0-20261026120000' in calls      # kept, never rm
-    assert 'rm -rf' not in _mongo7_text() and 'purge' not in _mongo7_text()
+    # ops #1872: the key check makes a private temp gnupg folder and removes only that (rm -rf "$_gh"); data is never rm'd
+    assert 'rm -rf' not in _mongo7_text().replace('rm -rf "$_gh"', '') and 'purge' not in _mongo7_text()
     assert 'jammy/mongodb-org/7.0' in (tmp_path / 'mongodb-org-7.0.list').read_text()
     assert status == 'running:mongo-7'
 

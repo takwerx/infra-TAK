@@ -72,7 +72,8 @@ exec /usr/bin/sed "${args[@]}"
 def _funcs():
     out = {}
     for n in ('_fedhub_cert_files_present', '_fedhub_read_state', '_fedhub_backup_cmd',
-              '_fedhub_run_remote_package_install', '_fedhub_sudo_refused', '_fedhub_sudo_refusal_lines'):
+              '_fedhub_run_remote_package_install', '_fedhub_sudo_refused', '_fedhub_sudo_refusal_lines',
+              '_fedhub_p12_copy_cmd'):
         try:
             out[n] = base._func(n)
         except AssertionError:
@@ -188,6 +189,8 @@ class Update(base.Hub):
             '_get_authentik_env_value': lambda s, k: None,
             '_caddy_regenerate_if_fqdn': lambda: None,
         }
+        from _vendor_ns import load_vendor_helpers     # ops #1872: the MongoDB key is fingerprint-checked by a shared helper
+        load_vendor_helpers(ns)
         for seg in _assigns('_FEDHUB_SUDO_REFUSED_RE', '_FEDHUB_KEEP_UPDATE_BACKUPS'):
             exec(seg, ns)
         for n, f in funcs.items():
