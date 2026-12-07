@@ -44,8 +44,7 @@ def _broker():
 
 
 B = _broker()
-REAL_PROBE = B._access_sshd_probe
-REAL_UNIT = B._access_sshd_unit
+REAL_PROBE = getattr(B, '_access_sshd_probe', None)
 
 # Keys a Hardened sshd drop-in must never carry: a way in, a way out, or a way to run a
 # command as root.
