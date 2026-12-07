@@ -91,17 +91,23 @@ def box(tmp_path):
     for f in stubs.iterdir():
         f.chmod(0o755)
 
-    script = (WATCH.replace('/opt/tak-guarddog/', str(gd) + '/')
-                   .replace('/var/lib/takguard', str(state))
-                   .replace('/var/log/takguard', str(takguard_log))
-                   .replace('/var/run/tak_oom.state', str(tmp_path / 'tak_oom.state'))
-                   .replace('/opt/tak/logs', str(logs))
-                   .replace('/opt/tak/work', str(work))
-                   .replace('/proc/', str(proc) + '/')
-                   .replace('/tmp/', str(tmp_path) + '/'))
+    # One pass, so a replaced path that itself contains "/tmp/" (pytest's tmp_path does
+    # on Linux) is never rewritten again.
+    mapping = {
+        '/opt/tak-guarddog/': str(gd) + '/',
+        '/var/lib/takguard': str(state),
+        '/var/log/takguard': str(takguard_log),
+        '/var/run/tak_oom.state': str(tmp_path / 'tak_oom.state'),
+        '/opt/tak/logs': str(logs),
+        '/opt/tak/work': str(work),
+        '/proc/': str(proc) + '/',
+        '/tmp/': str(tmp_path) + '/',
+    }
+    script = re.sub('|'.join(re.escape(k) for k in mapping), lambda m: mapping[m.group(0)], WATCH)
     # Every absolute path the script touches must be inside the sandbox.
     for forbidden in ('/opt/tak/', '/var/lib/', '/var/log/', '/var/run/'):
         assert forbidden not in script.replace(str(tmp_path), '')
+    assert str(logs) in script and str(state) in script
     sp = tmp_path / 'watch.sh'
     sp.write_text(script)
 
