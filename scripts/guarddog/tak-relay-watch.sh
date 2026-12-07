@@ -24,6 +24,13 @@ WG_CONF="/etc/wireguard/${WG_IF}.conf"
 STALE_SECS=180
 SUSTAINED_FAILS=3
 
+# "about 5 minutes", "about 1 minute", "less than a minute" (argument: minutes, rounded)
+_mins_phrase(){
+  if [ "$1" -lt 1 ]; then echo "less than a minute"
+  elif [ "$1" -eq 1 ]; then echo "about 1 minute"
+  else echo "about $1 minutes"; fi
+}
+
 # A box that was off or rebooted after the outage began was not "down" for that time: count
 # from boot at the earliest (the state files survive a reboot). Prints the epoch to use.
 _since_or_boot(){
@@ -83,9 +90,9 @@ if [ "$STATE" = "up" ]; then
     TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
     if [ -n "$DOWN_SINCE" ] && [ "$DOWN_SINCE" -le "$NOW_EPOCH" ]; then
       DOWN_MIN=$(( (NOW_EPOCH - DOWN_SINCE + 30) / 60 ))
-      DOWN_LINE="The tunnel was down for about ${DOWN_MIN} minutes (from $(date -u -d "@$DOWN_SINCE" '+%H:%M' 2>/dev/null || echo '?') to $(date -u '+%H:%M') UTC)."
+      DOWN_LINE="The tunnel was down for $(_mins_phrase "$DOWN_MIN") (from $(date -u -d "@$DOWN_SINCE" '+%H:%M' 2>/dev/null || echo '?') to $(date -u '+%H:%M') UTC)."
     else
-      DOWN_LINE="The tunnel was down for at least ${PREV_FAILS} minutes (the start time was not recorded)."
+      DOWN_LINE="The tunnel was down for at least $(_mins_phrase "$PREV_FAILS" | sed 's/^about //') (the start time was not recorded)."
     fi
     SUBJ="TAK Relay RECOVERED on $SERVER_IDENTIFIER"
     BODY="The relay tunnel is back.

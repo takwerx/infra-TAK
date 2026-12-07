@@ -11,6 +11,13 @@
 # 1.1.1.1:443 and 8.8.8.8:53. Any one of the four working means "online". Only when
 # ICMP and TCP both fail is it counted as an outage.
 
+# "about 5 minutes", "about 1 minute", "less than a minute" (argument: minutes, rounded)
+_mins_phrase(){
+  if [ "$1" -lt 1 ]; then echo "less than a minute"
+  elif [ "$1" -eq 1 ]; then echo "about 1 minute"
+  else echo "about $1 minutes"; fi
+}
+
 # A box that was off or rebooted after the outage began was not "down" for that time: count
 # from boot at the earliest (the state files survive a reboot). Prints the epoch to use.
 _since_or_boot(){
@@ -138,9 +145,9 @@ else
     TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
     if [ -n "$DOWN_SINCE" ] && [ "$DOWN_SINCE" -le "$NOW_EPOCH" ]; then
       DOWN_MIN=$(( (NOW_EPOCH - DOWN_SINCE + 30) / 60 ))
-      DOWN_LINE="The box had no internet for about ${DOWN_MIN} minutes (from $(date -u -d "@$DOWN_SINCE" '+%H:%M' 2>/dev/null || echo '?') to $(date -u '+%H:%M') UTC)."
+      DOWN_LINE="The box had no internet for $(_mins_phrase "$DOWN_MIN") (from $(date -u -d "@$DOWN_SINCE" '+%H:%M' 2>/dev/null || echo '?') to $(date -u '+%H:%M') UTC)."
     else
-      DOWN_LINE="The box had no internet for at least ${PREV_FAILS} minutes (the start time was not recorded)."
+      DOWN_LINE="The box had no internet for at least $(_mins_phrase "$PREV_FAILS" | sed 's/^about //') (the start time was not recorded)."
     fi
     SUBJ="TAK Server Network RECOVERED on $SERVER_IDENTIFIER"
     BODY="The server can reach the internet again.
@@ -163,6 +170,6 @@ cannot send mail. It sends what it held as soon as the internet is back.
       rm -f "$TMPF"
     fi
     mkdir -p /var/log/takguard
-    echo "$(date): Network connectivity restored after ${DOWN_MIN:-?} min" >> /var/log/takguard/restarts.log
+    echo "$(date): Network connectivity restored ($(_mins_phrase "${DOWN_MIN:-0}"))" >> /var/log/takguard/restarts.log
   fi
 fi

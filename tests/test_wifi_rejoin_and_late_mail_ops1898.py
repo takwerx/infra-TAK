@@ -391,3 +391,20 @@ def test_network_counts_the_down_time_from_boot_when_the_box_was_off(box):
     _run(box, 'tak-network-watch.sh', env={'NET_PING_RC': '0'})
     body = _mail_body(box, 'TAK_Server_Network')
     assert 'no internet for about 10 minutes' in body, body
+
+
+def test_back_mails_say_minute_in_the_singular_and_under_a_minute(box):
+    _wg_conf(box)
+    for secs, want in ((60, 'down for about 1 minute ('), (5, 'down for less than a minute (')):
+        for f in ('relay_fail_count', 'relay_alert_sent', 'relay_down_since'):
+            (box.state / f).unlink(missing_ok=True)
+        _set(box, 'relay_fail_count', 3)
+        _set(box, 'relay_alert_sent', '')
+        _set(box, 'relay_down_since', int(time.time()) - secs)
+        _run(box, 'tak-relay-watch.sh', env={'STUB_HS_AGE': '7'})
+        assert want in _mail_body(box, 'TAK_Relay_RECOVERED')
+    _set(box, 'network_fail_count', 3)
+    _set(box, 'network_alert_sent', '')
+    _set(box, 'network_down_since', int(time.time()) - 60)
+    _run(box, 'tak-network-watch.sh', env={'NET_PING_RC': '0'})
+    assert 'no internet for about 1 minute (' in _mail_body(box, 'TAK_Server_Network')
