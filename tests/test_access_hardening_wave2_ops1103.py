@@ -550,8 +550,8 @@ def _probe_world(monkeypatch, refusals, banner=b'SSH-2.0-OpenSSH_8.9\r\n'):
 
     monkeypatch.setattr(B, '_access_sshd_unit', lambda: 'ssh.service')
     monkeypatch.setattr(B.socket, 'create_connection', create)
-    monkeypatch.setattr(B.time, 'sleep', sleep)
-    monkeypatch.setattr(B.time, 'monotonic', lambda: clock['t'])
+    # the broker module gets its own time stand-in: a patch of time.sleep itself is seen by every thread (ops #1446)
+    monkeypatch.setattr(B, 'time', types.SimpleNamespace(sleep=sleep, monotonic=lambda: clock['t']))
     return calls
 
 
