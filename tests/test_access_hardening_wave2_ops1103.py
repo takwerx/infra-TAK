@@ -345,11 +345,11 @@ def test_a_box_where_sshd_is_not_running_gets_the_file_and_no_reload(tmp_path, m
 
 
 def test_a_value_set_earlier_wins_and_the_status_says_which(tmp_path, monkeypatch):
-    eff = 'maxauthtries 10\nlistenaddress 0.0.0.0:22\nloglevel INFO\nclientaliveinterval 15\n'
+    eff = 'logingracetime 600\nlistenaddress 0.0.0.0:22\nloglevel INFO\nclientaliveinterval 15\n'
     box = FakeBox(tmp_path, monkeypatch, effective=eff)
     r = apply()
-    assert r['ok'] and any('MaxAuthTries is 10' in n for n in r['notes'])
-    assert r['ssh']['not_in_effect'] and 'MaxAuthTries is 10' in ' '.join(r['ssh']['not_in_effect'])
+    assert r['ok'] and any('LoginGraceTime is 600' in n for n in r['notes'])
+    assert r['ssh']['not_in_effect'] and 'LoginGraceTime is 600' in ' '.join(r['ssh']['not_in_effect'])
 
 
 def test_status_sees_a_file_an_operator_changed(box):
@@ -480,9 +480,9 @@ def test_verify_accepts_a_part_the_broker_skipped_and_says_a_key_is_not_in_effec
     c = Console(dict(GOOD_STATUS, skipped=['ssh'], ssh={'dropin_present': False, 'files_ok': True}))
     assert c.ns()['_ac_verify']({'applied': {'W9_access': {'notes': ['x']}}})[0] is True
     c = Console(dict(GOOD_STATUS, ssh={'dropin_present': True, 'dropin_matches': True, 'files_ok': True,
-                                       'not_in_effect': ['MaxAuthTries is 10']}))
+                                       'not_in_effect': ['LoginGraceTime is 600']}))
     ok, why = c.ns()['_ac_verify']({'applied': {'W9_access': {'notes': []}}})
-    assert ok and 'MaxAuthTries is 10' in why
+    assert ok and 'LoginGraceTime is 600' in why
 
 
 def test_verify_is_false_when_it_was_never_applied():
