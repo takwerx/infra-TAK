@@ -13839,7 +13839,67 @@ def _select_latest_release_tag(tags, main_commits):
     return best[1] if best else None
 
 
-def _post_update_in_progress(lock_path='/tmp/takwerx-post-update.lock', now=None, max_age_s=1800,
+_POST_UPDATE_STATE_DIR = '/var/lib/takwerx-console'
+
+
+def _post_update_lock_path(state_dir=_POST_UPDATE_STATE_DIR, tmp_dir='/tmp', uid=None):
+    """Where the post-update auto-deploy keeps its lock file (ops #1878).
+
+    It used to be one fixed name in /tmp (takwerx-post-update.lock). /tmp is sticky: a root-owned leftover from a
+    root-era deploy (dead PID) could not be removed by the non-root console, and the broker
+    refuses that path, so EVERY post-update deploy (Node-RED flow sync, compose hardening,
+    Authentik and TAK Portal reconfigure) was skipped with one journal line. The console's own
+    state dir (the one update-now.lock already lives in) is owned by the console user, so a
+    leftover there can always be removed. If that dir is not writable, fall back to a /tmp name
+    with the uid in it (same fix as the spiral-monitor lock in v10.1.1): the console always owns
+    a path of that name, and an old root file is simply never read."""
+    if os.path.isdir(state_dir) and os.access(state_dir, os.W_OK):
+        return os.path.join(state_dir, 'post-update.lock')
+    return os.path.join(tmp_dir, 'takwerx-post-update-%d.lock' % (os.getuid() if uid is None else uid))
+
+
+def _post_update_lock_acquire(lock_path, version, log, now=None, pid_alive=None, max_age_s=1800,
+                              my_pid=None):
+    """Take the post-update lock. True: run the auto-deploy. False: do not (a live run holds it,
+    or the lock cannot be made). ops #1878: a STALE lock (holder dead, or older than 30 minutes)
+    that cannot be removed no longer skips the deploy: nobody holds it, so there is nothing to
+    protect, and the skip hid itself from the customer. The deploy runs and the journal says why."""
+    now = time.time() if now is None else now
+    if pid_alive is None:
+        def pid_alive(pid):
+            try:
+                os.kill(pid, 0)
+                return True
+            except (ProcessLookupError, PermissionError):
+                return False
+    try:
+        if os.path.exists(lock_path):
+            try:
+                age = now - os.path.getmtime(lock_path)
+                with open(lock_path) as fh:
+                    parts = fh.read().split()
+                holder = int(parts[0]) if parts else 0
+            except (OSError, ValueError, IndexError):
+                age, holder = 0, 0
+            if holder > 0 and pid_alive(holder) and age <= max_age_s:
+                return False
+            try:
+                os.unlink(lock_path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log(f"Post-update: stale auto-deploy lock {lock_path} could not be removed ({e}); "
+                    f"nobody holds it, so auto-deploy runs without it")
+                return True
+        with open(lock_path, 'x') as fh:
+            fh.write(f"{os.getpid() if my_pid is None else my_pid} {version}\n")
+    except (FileExistsError, OSError) as e:
+        log(f"Post-update: auto-deploy lock unavailable ({e}) — skipping this boot")
+        return False
+    return True
+
+
+def _post_update_in_progress(lock_path=None, now=None, max_age_s=1800,
                              pid_alive=None):
     """Seconds the post-update auto-deploy has been running, or None when it is not running.
 
@@ -13848,6 +13908,7 @@ def _post_update_in_progress(lock_path='/tmp/takwerx-post-update.lock', now=None
     keeps its own lock file (pid and version) from before it starts until it ends; a second
     Update Now click during that time checked out the next release and killed the deploy half
     way. Same staleness rule as the thread's own check: holder dead, or older than 30 minutes."""
+    lock_path = lock_path or _post_update_lock_path()
     now = time.time() if now is None else now
     if pid_alive is None:
         def pid_alive(pid):
@@ -140837,50 +140898,10 @@ def _post_update_auto_deploy():
                     print(f"Post-update: service recovery sweep error (non-fatal): {_se}", flush=True)
             return
 
-        lock_path = '/tmp/takwerx-post-update.lock'
-
-        def _lock_holder_alive():
-            try:
-                with open(lock_path) as _lf:
-                    parts = _lf.read().split()
-                holder_pid = int(parts[0]) if parts else 0
-                if holder_pid <= 0:
-                    return False
-                try:
-                    os.kill(holder_pid, 0)
-                    return True
-                except (ProcessLookupError, PermissionError):
-                    return False
-            except (FileNotFoundError, ValueError, IndexError, OSError):
-                return False
-
-        try:
-            if os.path.exists(lock_path):
-                age = time.time() - os.path.getmtime(lock_path)
-                if not _lock_holder_alive() or age > 1800:
-                    try:
-                        os.unlink(lock_path)
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        # v10.1.5: root-era stale lock on a non-root box. Pre-10.0.5
-                        # deploys wrote this lock as root; post-flip the takwerx
-                        # console cannot unlink a root-owned file in sticky /tmp, the
-                        # PermissionError fell into the catch-all below, and EVERY
-                        # post-update auto-deploy (Node-RED flow sync, compose
-                        # hardening, …) was silently skipped forever (found on
-                        # test12: lock dated Jun 29, dead PID). Remove via broker.
-                        subprocess.run(_sudo_wrap(['rm', '-f', lock_path]), capture_output=True, timeout=10)
-                    if os.path.exists(lock_path):
-                        print("Post-update: stale auto-deploy lock could not be removed — "
-                              "SKIPPING auto-deploy (manual fix: sudo rm -f " + lock_path + ")", flush=True)
-                        return
-                else:
-                    return
-            with open(lock_path, 'x') as _lf:
-                _lf.write(f"{os.getpid()} {VERSION}\n")
-        except (FileExistsError, OSError) as _lke:
-            print(f"Post-update: auto-deploy lock unavailable ({_lke}) — skipping this boot", flush=True)
+        # ops #1878: the lock lives in the console's own state dir (see _post_update_lock_path),
+        # not in sticky /tmp where a root-owned leftover could never be removed.
+        lock_path = _post_update_lock_path()
+        if not _post_update_lock_acquire(lock_path, VERSION, lambda m: print(m, flush=True)):
             return
 
         if last_ver == '':
