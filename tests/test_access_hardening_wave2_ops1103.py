@@ -60,11 +60,13 @@ class FakeBox:
     """A temp folder that stands in for /etc, with the commands the broker runs faked."""
 
     def __init__(self, tmp, monkeypatch, sshd_ok=True, visudo_ok=True, reload_ok=True,
-                 probe_ok=True, sshd_running=True, effective=None, with_dir=True):
+                 probe_ok=True, sshd_running=True, effective=None, with_dir=True,
+                 socket_only=False, visudo_timeout=False):
         self.tmp = pathlib.Path(tmp)
         self.cmds = []
         self.sshd_ok, self.visudo_ok, self.reload_ok = sshd_ok, visudo_ok, reload_ok
         self.probe_ok, self.sshd_running = probe_ok, sshd_running
+        self.socket_only, self.visudo_timeout = socket_only, visudo_timeout
         self.effective = effective
         ssh = self.tmp / 'ssh'
         (ssh / 'sshd_config.d').mkdir(parents=True) if with_dir else ssh.mkdir(parents=True)
@@ -88,6 +90,7 @@ class FakeBox:
         monkeypatch.setattr(B, 'ACCESS_SUDOERS', t + '/sudoers.d/99-infra-tak-hardened')
         monkeypatch.setattr(B, 'ACCESS_LOGROTATE', t + '/logrotate.d/infra-tak-sudo')
         monkeypatch.setattr(B, 'ACCESS_STATE', t + '/state/access-harden.json')
+        monkeypatch.setattr(B, 'ACCESS_SUDO_LOG', t + '/sudo.log')
         monkeypatch.setattr(B, 'ACCESS_CRON', tuple((t + '/' + p, m) for p, m in (
             ('cron.d', 0o700), ('cron.daily', 0o700), ('cron.hourly', 0o700),
             ('cron.monthly', 0o700), ('cron.weekly', 0o700), ('crontab', 0o600))))
@@ -122,8 +125,13 @@ class FakeBox:
                 pass
             return 0, '\n'.join(lines)
         if name == 'visudo':
+            if self.visudo_timeout:
+                import subprocess
+                raise subprocess.TimeoutExpired(argv, timeout)
             return (0, '') if self.visudo_ok else (1, 'syntax error')
         if name == 'systemctl' and rest[0] == 'is-active':
+            if self.socket_only:
+                return (0, 'active') if rest[1].endswith('.socket') else (3, 'inactive')
             return (0, 'active') if self.sshd_running else (3, 'inactive')
         if name == 'systemctl' and rest[0] == 'reload':
             return (0, '') if self.reload_ok else (1, 'Failed to reload')
@@ -132,7 +140,7 @@ class FakeBox:
     def _bad_dropin(self):
         return False
 
-    def _probe(self, listen):
+    def _probe(self, listen, wait=None):
         return (self.probe_ok, 'banner' if self.probe_ok else 'refused')
 
     # helpers
@@ -580,3 +588,161 @@ def test_logrotate_file_sets_su_root_because_var_log_is_group_writable():
     # ("parent directory has insecure permissions"), measured on Ubuntu 22.04 ARM64.
     text = B._access_logrotate_text()
     assert '/var/log/sudo.log {' in text and 'su root root' in text and 'create 0600 root root' in text
+
+
+# ── what the security read of the first version found (each is red on that version) ──────────
+
+def test_a_timeout_or_error_part_way_takes_everything_back(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, visudo_timeout=True)
+    r = apply()
+    assert not r['ok'] and 'TimeoutExpired' in r['error']
+    _nothing_left(box)
+
+
+def test_sudo_defaults_never_lengthen_the_password_timeout():
+    # sudo's own default is 5 minutes (upstream and RHEL); Ubuntu's build uses 15.
+    assert 'Defaults timestamp_timeout=5' in B.ACCESS_SUDO_LINES
+
+
+def test_the_sudo_file_is_checked_before_sudo_can_read_it(box):
+    apply()
+    checked = [c for c in box.cmds if os.path.basename(c[0]) == 'visudo' and c[1] == '-cf']
+    assert checked and checked[0][2].endswith('99-infra-tak-hardened.new')     # a name with a dot: sudo skips it
+    assert not os.path.exists(box.p('sudoers.d/99-infra-tak-hardened.new'))
+
+
+def test_a_rejected_sudo_file_never_reaches_the_name_sudo_reads(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, visudo_ok=False)
+    seen = []
+    real_replace = os.replace
+    monkeypatch.setattr(os, 'replace', lambda a, b: (seen.append(b), real_replace(a, b))[1])
+    apply()
+    assert not any(b.endswith('sudoers.d/99-infra-tak-hardened') for b in seen)
+
+
+def test_a_file_with_a_second_hard_link_is_not_narrowed(box):
+    os.link(box.p('ssh/sshd_config.d/50-cloud-init.conf'), box.p('ssh/sshd_config.d/other.conf'))
+    apply()
+    assert box.mode('ssh/sshd_config.d/50-cloud-init.conf') == 0o644 and box.mode('ssh/sshd_config.d/other.conf') == 0o644
+    assert box.mode('ssh/sshd_config') == 0o600           # an ordinary file in the same run is
+
+
+def test_a_symlink_in_the_drop_in_folder_is_not_followed(box):
+    victim = box.tmp / 'victim.conf'
+    victim.write_text('x\n')
+    os.chmod(victim, 0o644)
+    os.symlink(victim, box.p('ssh/sshd_config.d/link.conf'))
+    apply()
+    assert stat.S_IMODE(os.lstat(victim).st_mode) == 0o644
+
+
+def test_narrow_refuses_a_link_swapped_in_after_the_listing(box):
+    victim = box.tmp / 'victim2'
+    victim.write_text('x\n')
+    os.chmod(victim, 0o644)
+    os.symlink(victim, box.p('late-link'))
+    rec = {}
+    assert B._access_narrow(box.p('late-link'), 0o600, rec) is False and rec == {}
+    assert stat.S_IMODE(os.lstat(victim).st_mode) == 0o644
+
+
+def test_the_old_mode_is_noted_before_the_change_is_made(box):
+    rec = {}
+    assert B._access_narrow(box.p('crontab'), 0o600, rec) is True
+    assert rec == {box.p('crontab'): 0o644}
+
+
+def test_garbage_in_the_state_file_is_dropped_and_never_used(box):
+    outside = box.tmp / 'outside'
+    outside.write_text('x\n')
+    os.chmod(outside, 0o600)
+    open(B.ACCESS_STATE, 'w').write(
+        '{"cron_modes": {"%s": 511, "%s": 2541, "%s": "755", "%s": true}, "sshd_modes": ["x"], "skipped": ["ssh", "x"]}'
+        % (str(outside), box.p('crontab'), box.p('cron.d'), box.p('cron.daily')))
+    st = B._access_state_load()
+    assert st['cron_modes'] == {} and st['sshd_modes'] == {} and st['skipped'] == ['ssh']
+    B._do_access_harden({'action': 'revert'})
+    assert stat.S_IMODE(os.lstat(outside).st_mode) == 0o600
+    open(B.ACCESS_STATE, 'w').write('[1, 2]')
+    assert B._access_state_load() == {}
+    open(B.ACCESS_STATE, 'w').write('not json')
+    assert B._access_state_load() == {}
+
+
+def test_the_probe_only_asks_this_box_and_never_a_name_or_a_far_address(monkeypatch):
+    monkeypatch.setattr(B, '_access_is_local', lambda h: h in ('127.0.0.1', '::1'))
+    t = B._access_probe_targets(['0.0.0.0:22', '[::]:22', '10.9.9.9:22', 'example.com:22', '127.0.0.1:22', '0.0.0.0:abc'])
+    assert t == [('127.0.0.1', 22), ('::1', 22)]
+    monkeypatch.undo()
+    assert B._access_is_local('example.com') is False and B._access_is_local('8.8.8.8') is False
+    assert B._access_is_local('127.0.0.1') is True
+    many = ['127.0.0.%d:22' % i for i in range(2, 30)]
+    monkeypatch.setattr(B, '_access_is_local', lambda h: True)
+    assert len(B._access_probe_targets(many)) == B.ACCESS_PROBE_MAX_TARGETS
+
+
+def test_a_daemon_that_listens_on_no_address_of_this_box_is_left_alone(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, effective='listenaddress 203.0.113.9:22\nport 22\n')
+    r = apply()
+    assert r['ok'] and 'ssh' in r['skipped'] and 'can be probed' in ' '.join(r['notes'])
+    assert not os.path.exists(box.p('ssh/sshd_config.d/99-infra-tak-hardened.conf'))
+
+
+def test_a_socket_activated_daemon_needs_no_reload(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, socket_only=True)
+    r = apply()
+    assert r['ok'] and not box.reloads()
+    assert os.path.exists(box.p('ssh/sshd_config.d/99-infra-tak-hardened.conf'))
+    assert B._access_sshd_unit() == 'socket'
+
+
+def test_a_sudo_log_that_is_a_link_or_not_roots_is_not_written_through(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch)
+    os.symlink(box.p('somewhere-else'), box.p('sudo.log'))
+    r = apply()
+    assert r['ok'] and 'sudo' in r['skipped'] and 'plain file root owns' in ' '.join(r['notes'])
+    assert not os.path.exists(box.p('sudoers.d/99-infra-tak-hardened'))
+    os.unlink(box.p('sudo.log'))
+    open(box.p('sudo.log'), 'w').close()
+    os.link(box.p('sudo.log'), box.p('sudo.log2'))                    # a second hard link
+    assert B._access_sudo_log_ok() is False
+    os.unlink(box.p('sudo.log2'))
+    assert B._access_sudo_log_ok() is True
+
+
+def test_the_generic_write_path_cannot_touch_the_two_files_the_op_leaves_behind():
+    for path in ('/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log'):
+        with pytest.raises(B.Denied):
+            B._path_allowed(path)
+    assert B._evaluate({'op': 'write', 'path': '/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', 'mode': 'w',
+                        'content_b64': 'eA=='})[0] == 'DENY'
+
+
+def test_a_failed_apply_checks_the_daemon_again_and_says_so(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, probe_ok=False)
+    r = apply()
+    assert not r['ok'] and 'AFTER THE ROLLBACK sshd does not answer' in r['error']
+    assert not os.path.exists(B.ACCESS_STATE)                       # nothing was left to put back
+
+
+def test_a_failed_apply_that_could_not_put_a_mode_back_keeps_the_state(box, monkeypatch):
+    apply()                                                         # a good apply, state saved
+    real = B._access_set_mode
+
+    def flaky(p, mode):
+        if p.endswith('crontab'):
+            raise PermissionError('nope')
+        return real(p, mode)
+
+    monkeypatch.setattr(B, '_access_set_mode', flaky)
+    monkeypatch.setattr(B, '_access_apply_sudo', lambda notes, skips: 'forced failure')
+    r = apply()
+    assert not r['ok'] and 'not put back' in r['error'] and 'crontab' in r['error']
+    assert os.path.exists(B.ACCESS_STATE)                           # the old modes are still on record
+
+
+def test_status_survives_a_file_that_vanishes_from_the_drop_in_folder(box, monkeypatch):
+    apply()
+    real = B._access_sshd_files
+    monkeypatch.setattr(B, '_access_sshd_files', lambda: real() + [box.p('ssh/sshd_config.d/gone.conf')])
+    assert B._do_access_harden({'action': 'status'})['ok'] is True
