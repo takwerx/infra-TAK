@@ -17,8 +17,8 @@
 """ops #1748: WebODM Deploy / Reapply never moves a newer WebODM back to this console's pin.
 
 Update has had this rule since ops #1307. Reapply wrote the compose from the template, so a box
-on WebODM 4.1.1 whose console was rolled back to a release that pins 4.1.0 went back to 4.1.0
-over data the newer one may have migrated (seen on a Rocky 9 test box, Thu Dec 3, 2026).
+on a newer WebODM whose console was rolled back to a release that pins an older one went back to
+the pin over data the newer one may have migrated (seen on a Rocky 9 test box, Thu Dec 3, 2026).
 
 These tests run the real `_run_webodm_deploy` and `_run_webodm_deploy_remote` on the fake box
 of the ops #579 / #1328 tests and read the compose that was written and started.
@@ -47,7 +47,10 @@ def _no_real_waiting(monkeypatch):
     monkeypatch.setattr(urllib.request, 'urlopen', _refused)
 
 
-def _box(webapp='webodm/webodm_webapp:4.1.1', db=None, broker='redis:8.12.0-alpine'):
+NEWER = 'webodm/webodm_webapp:4.9.9'   # a WebODM above any pin this console will ever carry
+
+
+def _box(webapp=NEWER, db=None, broker='redis:8.12.0-alpine'):
     """A box whose database is already on 18 and whose compose holds the given images."""
     box = wo579.Box(pg='18')
     txt = wo579.OLD.replace('webodm/webodm_webapp:3.3.1', webapp)
@@ -67,19 +70,19 @@ def reapply(request, tmp_path):
 
 
 def test_reapply_keeps_a_webapp_and_worker_newer_than_the_pin(reapply):
-    """The proof test: red on dev (4.1.0 written over 4.1.1), green with the fix."""
-    box = _box('webodm/webodm_webapp:4.1.1')
+    """The proof test: red on dev (the pin written over a newer WebODM), green with the fix."""
+    box = _box(NEWER)
     status, ns = reapply(box)
     assert status['complete'] and not status['error'], status['log']
-    assert ns['WEBODM_VERSION'] == '4.1.0', 'the test assumes a console that pins 4.1.0'
+    assert ns['WEBODM_VERSION'] != '4.9.9', 'the test assumes a console that pins below 4.9.9'
     got = wo579._images(box.running_images)
-    assert got['wo_webapp'] == got['wo_worker'] == 'webodm/webodm_webapp:4.1.1', got
-    assert any('Kept wo_webapp on webodm/webodm_webapp:4.1.1' in m and 'newer than the tested pin' in m
+    assert got['wo_webapp'] == got['wo_worker'] == NEWER, got
+    assert any(f'Kept wo_webapp on {NEWER}' in m and 'newer than the tested pin' in m
                for m in status['log']), status['log']
 
 
 def test_reapply_still_moves_the_broker_and_nodeodm_to_their_pins(reapply):
-    box = _box('webodm/webodm_webapp:4.1.1', broker='redis:7.0.10')
+    box = _box(NEWER, broker='redis:7.0.10')
     status, ns = reapply(box)
     got = wo579._images(box.running_images)
     assert got['wo_broker'] == ns['WEBODM_IMAGES']['wo_broker']
@@ -92,11 +95,12 @@ def test_reapply_keeps_a_newer_postgres_major(reapply):
     assert status['complete'] and not status['error'], status['log']
     got = wo579._images(box.running_images)
     assert got['wo_db'] == 'webodm/webodm_db:19'
-    assert got['wo_webapp'] == 'webodm/webodm_webapp:4.1.0'
+    assert got['wo_webapp'] == ns['WEBODM_IMAGES']['wo_webapp']   # the webapp is older than the pin: it still moves up
 
 
 @pytest.mark.parametrize('webapp', [
-    'webodm/webodm_webapp:4.1.0',     # on the pin: a no-op, as before
+    'webodm/webodm_webapp:4.1.1',     # on the pin (4.1.1 today): a no-op, as before
+    'webodm/webodm_webapp:4.1.0',     # older
     'webodm/webodm_webapp:4.0.1',     # older: moves up to the pin, as before
     'webodm/webodm_webapp:4.0.0',
     'webodm/webodm_webapp:latest',    # floating: the compose cannot say, so the pin is written, as before
@@ -112,7 +116,7 @@ def test_reapply_still_writes_the_pin_when_the_box_is_not_ahead(reapply, webapp)
 
 
 def test_a_first_deploy_has_no_old_compose_and_writes_the_pins(reapply):
-    box = _box('webodm/webodm_webapp:4.1.1')
+    box = _box(NEWER)
     status, ns = reapply(box, has_compose=False)
     assert status['complete'] and not status['error'], status['log']
     got = wo579._images(box.running_images)
