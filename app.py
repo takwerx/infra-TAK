@@ -4456,16 +4456,15 @@ def _patch_tak_dockerfile_cacerts(build_ctx, app_dockerfile, log_fn=None):
 # from this bundle stays on Java 17.0.19 (April 2026) with nothing on the box to say so.
 # _TEMURIN17_FIXED_TAG is the newest Temurin 17 jdk-ubi10-minimal tag on Docker Hub: Adoptium's
 # November 18 build, 17.0.21.1+2 (Oracle's November fixes in JSSE/JGSS, the TLS code behind the
-# client ports). Docker Hub listed it on 2026-11-20. Its manifest has amd64, ppc64le and s390x but
-# NO arm64 image (checked 2026-11-22), so an ARM host cannot pull it: `docker build` would stop at
-# "no matching manifest for linux/arm64". _TEMURIN17_FIXED_TAG_ARM64 is the newest tag that does
-# have arm64, the October build 17.0.21+9 (Adoptium 2026-10-22). _temurin17_fixed_tag() picks by the
-# host's architecture. When Docker Hub lists arm64 on the 17.0.21.1_2 tag, delete the ARM64
-# constant and the branch. A test pins both values.
+# client ports). Docker Hub listed it on 2026-11-20 with amd64, ppc64le and s390x only. The arm64
+# image came later: the tag's manifest lists arm64 as of 2026-12-02 (checked 2026-12-07), so one
+# pin now serves every host. Between 2026-11-20 and 2026-12-02 an ARM host could not pull it and
+# was held on 17.0.21+9 (a per-architecture pin, since removed). Before the next move of this
+# constant, list the new tag's architectures: an exact pin with no arm64 image stops an ARM build
+# at "no matching manifest for linux/arm64".
 # https://hub.docker.com/_/eclipse-temurin/tags?name=17.0.21
 # https://adoptium.net/temurin/release-notes/?version=jdk-17.0.21.1+2
 _TEMURIN17_FIXED_TAG = '17.0.21.1_2-jdk-ubi10-minimal'
-_TEMURIN17_FIXED_TAG_ARM64 = '17.0.21_9-jdk-ubi10-minimal'
 _TEMURIN_JDK_TAG_RE = re.compile(r'(\d+(?:\.\d+){1,3})_(\d+)-jdk-ubi10-minimal')
 _TEMURIN_PIN_LINE_RE = re.compile(
     r'(?m)^(?P<pre>ARG[ \t]+BASE_DEPLOY_TAG=)(?P<tag>\d+(?:\.\d+){1,3}_\d+-jdk-ubi10-minimal)[ \t]*$')
@@ -4483,13 +4482,9 @@ def _temurin_tag_key(tag):
 
 
 def _temurin17_fixed_tag():
-    """The Temurin 17 tag this host can pull: the newest one, or on an arm64 host the newest one
-    that has an arm64 image. One answer per architecture, never per customer."""
-    try:
-        arm = _host_arch() == 'arm64'
-    except Exception:
-        arm = False
-    return _TEMURIN17_FIXED_TAG_ARM64 if arm else _TEMURIN17_FIXED_TAG
+    """The Temurin 17 tag every host builds on: one fleet constant, the same on amd64 and arm64.
+    Kept as a function so the build patch and the console notice read the same single answer."""
+    return _TEMURIN17_FIXED_TAG
 
 
 def _patch_tak_hardened_java_pin(build_ctx, app_dockerfile, log_fn=None):
