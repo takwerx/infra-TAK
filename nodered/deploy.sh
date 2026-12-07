@@ -724,6 +724,26 @@ elif [ -f "$CERT_HOST_DIR/admin.pem" ] && [ -f "$CERT_HOST_DIR/admin.key" ]; the
   "
 fi
 
+# ops #1872: make a cert file readable by the Node-RED container (UID/GID 1000). A private key (*.key)
+# is given to group 1000 at mode 640 instead of 644, so other accounts on the host cannot read it;
+# certificates (public) stay 644. If the group cannot be changed (not root), the key stays 644 as
+# before: Node-RED losing its TAK Server certificate is worse than a world-readable key.
+_nr_cert_readable() {
+  case "$1" in
+    *.key)
+      if chgrp 1000 "$1" 2>/dev/null; then
+        chmod 640 "$1"
+        echo "    Certs: group 1000, mode 640 $1"
+      else
+        chmod 644 "$1"
+        echo "    Certs: chmod 644 $1 (could not set group 1000)"
+      fi ;;
+    *)
+      chmod 644 "$1"
+      echo "    Certs: chmod 644 $1" ;;
+  esac
+}
+
 # Fix permissions on any certs referenced by stream TLS configs
 docker exec "$CONTAINER" node -e "
   var f = JSON.parse(require('fs').readFileSync('/tmp/flows_merged.json','utf8'));
@@ -734,8 +754,7 @@ docker exec "$CONTAINER" node -e "
 " | while read -r CPATH; do
   HOST_FILE="$CERT_HOST_DIR/$(basename "$CPATH")"
   if [ -f "$HOST_FILE" ]; then
-    chmod 644 "$HOST_FILE"
-    echo "    Certs: chmod 644 $HOST_FILE"
+    _nr_cert_readable "$HOST_FILE"
   fi
 done
 # nodered.pem/key are referenced directly in function code (existsSync/readFileSync),
@@ -743,8 +762,7 @@ done
 # readable by the Node-RED container user on every deploy.
 for _NR_CERT in "$CERT_HOST_DIR/nodered.pem" "$CERT_HOST_DIR/nodered.key"; do
   if [ -f "$_NR_CERT" ]; then
-    chmod 644 "$_NR_CERT"
-    echo "    Certs: chmod 644 $_NR_CERT"
+    _nr_cert_readable "$_NR_CERT"
   fi
 done
 

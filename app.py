@@ -29,7 +29,10 @@ if __name__ == '__main__':
 
     if not _os.path.exists(_gunicorn):
         print('[auto-upgrade] Installing gunicorn...')
-        _sp.run([_os.path.join(_venv_bin, 'pip'), 'install', '--quiet', 'gunicorn'],
+        # ops #1872: from the hash-locked requirements.txt (pip refuses any file whose SHA-256 differs),
+        # never a bare `pip install gunicorn` that takes whatever the index serves today.
+        _sp.run([_os.path.join(_venv_bin, 'pip'), 'install', '--quiet', '--disable-pip-version-check',
+                 '--require-hashes', '-r', _os.path.join(_base, 'requirements.txt')],
                 capture_output=True)
 
     if _os.path.exists(_gunicorn):
@@ -2137,6 +2140,71 @@ CONFIG_DIR = os.environ.get('CONFIG_DIR') or os.path.join(BASE_DIR, '.config')
 UPLOAD_DIR = os.path.join(BASE_DIR, 'uploads')
 
 
+# ops #1872: every Python package the console installs on its own (a fallback for a venv built before
+# the package was needed) comes from the hash-locked requirements.txt, never a bare `pip install NAME`.
+# The names are the package plus what it needs: pip is run with --no-deps because --require-hashes
+# refuses anything not pinned and hashed, so a dependency has to be listed here to be installed.
+_LOCKED_FALLBACK_PKGS = {
+    'gunicorn': ('gunicorn', 'packaging'),
+    'pyyaml': ('pyyaml',),
+    'pystun3': ('pystun3',),
+}
+
+
+def _locked_requirement_text(names, requirements_path=None):
+    """The pinned, hashed stanzas for `names`, cut out of requirements.txt (every marker line kept, so
+    one file serves Python 3.9 to 3.12). None when a name is missing or has no hash: the caller must
+    treat that as a failed install, never fall back to an unhashed `pip install NAME`."""
+    path = requirements_path or os.path.join(BASE_DIR, 'requirements.txt')
+    try:
+        with open(path, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    want = {n.lower().replace('_', '-') for n in names}
+    got = {}
+    cur = None
+    for line in lines:
+        m = re.match(r'^([A-Za-z0-9_.\-]+)==', line)
+        if m:
+            nm = m.group(1).lower().replace('_', '-')
+            cur = got.setdefault(nm, []) if nm in want else None
+            if cur is not None:
+                cur.append(line)
+            continue
+        if cur is not None and re.match(r'^\s+--hash=sha256:[0-9a-f]{64}', line):
+            cur.append(line)
+        else:
+            cur = None
+    if any(n not in got or not any('--hash=sha256:' in l for l in got[n]) for n in want):
+        return None
+    return '\n'.join(l for n in sorted(got) for l in got[n]) + '\n'
+
+
+def _locked_pip_install(pip, names, timeout=180, requirements_path=None):
+    """Install `names` into the venv of `pip` from the hash-locked requirements.txt. Returns
+    (returncode, output). pip checks the SHA-256 of every file it downloads (--require-hashes)."""
+    text = _locked_requirement_text(names, requirements_path)
+    if text is None:
+        return 1, 'not pinned with hashes in requirements.txt: ' + ', '.join(names)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile('w', suffix='.txt', prefix='infratak-lock-', delete=False) as f:
+            f.write(text)
+            tmp = f.name
+        r = subprocess.run([pip, 'install', '--quiet', '--disable-pip-version-check', '--require-hashes',
+                            '--no-deps', '-r', tmp], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, ((r.stderr or '') + (r.stdout or '')).strip()
+    except Exception as e:
+        return 1, f'{type(e).__name__}: {str(e)[:200]}'
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def _ensure_gunicorn_upgrade(console_dir=None):
     """Ensure the venv has gunicorn + PyYAML + any other deps required by the
     post-update boot, and upgrade systemd service if still using Flask dev server.
@@ -2163,8 +2231,8 @@ def _ensure_gunicorn_upgrade(console_dir=None):
     if not os.path.exists(venv_pip):
         return
     if not os.path.exists(venv_gunicorn):
-        subprocess.run([venv_pip, 'install', '--quiet', 'gunicorn'],
-                       capture_output=True, timeout=60)
+        _locked_pip_install(venv_pip, _LOCKED_FALLBACK_PKGS['gunicorn'], timeout=120,
+                            requirements_path=os.path.join(console_dir, 'requirements.txt'))
 
     # v0.9.23 Phase 6: ensure PyYAML is in the venv before the PgBouncer
     # migration runs in the post-restart startup chain. `pip show` first
@@ -2173,9 +2241,8 @@ def _ensure_gunicorn_upgrade(console_dir=None):
         _show = subprocess.run([venv_pip, 'show', 'pyyaml'],
                                capture_output=True, text=True, timeout=10)
         if _show.returncode != 0:
-            subprocess.run([venv_pip, 'install', '--quiet',
-                            '--disable-pip-version-check', 'pyyaml'],
-                           capture_output=True, timeout=120)
+            _locked_pip_install(venv_pip, _LOCKED_FALLBACK_PKGS['pyyaml'], timeout=120,
+                                requirements_path=os.path.join(console_dir, 'requirements.txt'))
     except Exception:
         pass
 
@@ -4948,8 +5015,8 @@ def _pkg_ensure_epel(log_fn=None):
                         el = major
     except Exception:
         pass
-    _pkg_install(f'https://dl.fedoraproject.org/pub/epel/epel-release-latest-{el}.noarch.rpm',
-                 log_fn=log_fn)
+    # ops #1872: signature checked against the EPEL key (see _vendor_rpm_install).
+    _vendor_rpm_install('epel', el, log_fn=log_fn)
     ok = _have()
     if not ok and log_fn:
         log_fn("  could not enable EPEL; the next install step may fail")
@@ -5487,6 +5554,198 @@ def _selinux_sync_caddy_ports(log=None):
 # before the repo is added.
 # start.sh carries the same value (tests/test_pinned_third_party_ops637.py keeps them equal).
 DOCKER_APT_KEY_FPR = '9DC858229FC7DD38854AE2D88D81803C0EBFCD88'
+
+# ops #1872: the other package-signing keys we trust get the same check Docker's key has. Each key is
+# downloaded to a temp file and checked BEFORE it is put in place, so a refused key leaves whatever
+# the box already holds untouched. Fingerprints were read from the keys the vendors serve (Mon Dec 7,
+# 2026) and, where the vendor publishes one, matched to its own page:
+#   PGDG apt    https://www.postgresql.org/download/linux/debian/        (page shows the full fingerprint)
+#   EPEL 9      https://fedoraproject.org/security                       (page shows the full fingerprint)
+#   PGDG RPM    https://yum.postgresql.org/                              (page lists the x86_64 key)
+#   Caddy, MongoDB 7.0 and 4.4: no vendor page quotes a full fingerprint (MongoDB's 7.0 page shows the
+#   16-digit key id, which matches). Taken from the key file the vendor serves over HTTPS; a box test
+#   (apt update against the repo) proves the repo is signed by it.
+# tests/test_vendor_key_checks_ops1872.py fails if a key is added or fetched with no check.
+PGDG_APT_KEY_FPR = 'B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8'
+CADDY_APT_KEY_FPR = '65760C51EDEA2017CEA2CA15155B6D79CA56EA34'
+MONGODB_70_KEY_FPR = 'E58830201F7DD82CD808AA84160D26BB1785BA38'
+MONGODB_44_KEY_FPR = '20691EEC35216C63CAF66CE1656408E390CFB1F5'
+EPEL9_RPM_KEY_FPR = 'FF8AD1344597106ECE813B918A3872BF3228467C'
+PGDG_RPM_KEY_FPR = 'D4BF08AE67A0B4C7A1DBCCD240BCA2B408B40D20'          # PGDG-RPM-GPG-KEY-RHEL (x86_64, ppc64le)
+PGDG_RPM_AARCH64_KEY_FPR = 'B031F89FC983E98262906B6E177B343BB9738825'  # PGDG-RPM-GPG-KEY-AARCH64-RHEL
+
+
+def _key_primary_fprs(armored):
+    """Fingerprints of every PRIMARY key in an ASCII-armored PGP key (bytes or str), as a list; None when gpg
+    is missing or cannot read it. A throwaway homedir keeps the console user's own keyring untouched.
+    Subkeys are not listed: a keyring trusts every primary key in the file, so the caller wants exactly one."""
+    if isinstance(armored, str):
+        armored = armored.encode('utf-8', 'replace')
+    try:
+        with tempfile.TemporaryDirectory() as home:
+            os.chmod(home, 0o700)
+            r = subprocess.run(['gpg', '--batch', '--homedir', home, '--with-colons', '--show-keys'],
+                               input=armored, capture_output=True, timeout=30)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    out, want = [], False
+    for line in (r.stdout or b'').decode('utf-8', 'replace').splitlines():
+        f = line.split(':')
+        if f[0] == 'pub':
+            want = True
+        elif f[0] == 'fpr' and want and len(f) > 9:
+            out.append(f[9].strip().upper())
+            want = False
+    return out
+
+
+def _vendor_key_refusal(label, fpr_expected, fprs):
+    """Plain words for a key that did not match (a vendor that rotates its key must give THIS message,
+    never a half-installed box)."""
+    got = ', '.join(fprs) if fprs else 'unreadable'
+    return (f'the {label} signing key changed or could not be read (fingerprint {got}, expected {fpr_expected}). '
+            f'Nothing was installed. Update infra-TAK, which carries the new fingerprint.')
+
+
+# POSIX sh pieces shared by every checked key fetch. `/usr/bin/gpg` by absolute path: a non-root console's
+# PATH puts the broker shim first, and the broker allows `gpg --dearmor` only, not `--show-keys`.
+_SH_PRIMARY_FPRS = ('/usr/bin/gpg --batch --homedir "$_gh" --with-colons --show-keys "$_k" 2>/dev/null '
+                    "| awk -F: '$1==\"pub\"{p=1} $1==\"fpr\"&&p{print $10; p=0}'")
+
+
+def _vendor_key_verify_sh(fpr, label, sudo=''):
+    """sh text: succeeds only when the armored key in "$_k" has exactly one primary key and its fingerprint
+    is `fpr` (a literal, or a shell variable such as '$MFPR'). Otherwise it deletes "$_k", prints a plain
+    message on stderr and fails. gnupg is installed first when /usr/bin/gpg is missing (`sudo` as in
+    _vendor_apt_key_sh)."""
+    return (
+        f'{{ [ -x /usr/bin/gpg ] || {sudo}apt-get install -y -qq gnupg >/dev/null 2>&1 || {sudo}dnf install -y -q gnupg2 >/dev/null 2>&1; '
+        '_gh=$(mktemp -d) && _f=$(' + _SH_PRIMARY_FPRS + '); rm -rf "$_gh"; '
+        f'if [ "$_f" != "{fpr}" ]; then rm -f "$_k"; '
+        f'echo "the {label} signing key changed or could not be read (fingerprint [$_f], expected {fpr}). '
+        'Nothing was installed. Update infra-TAK, which carries the new fingerprint." >&2; false; fi; }'
+    )
+
+
+def _vendor_apt_key_sh(url, dest, fpr, label, sudo='', dearmor=False):
+    """sh text (no trailing `&&`) that fetches an apt signing key, checks its fingerprint and only then puts
+    it at `dest`: a temp file first, so a refused or failed download leaves the existing key alone.
+    `sudo` is '' for a root shell or 'sudo ' to elevate the two writes. dearmor=True writes a binary
+    keyring (gpg --dearmor, for `signed-by=...gpg`), else the armored file as it came (`signed-by=...asc`)."""
+    put = (f'{sudo}gpg --batch --yes --dearmor -o "{dest}" < "$_k"' if dearmor
+           else f'{sudo}install -m 0644 "$_k" "{dest}"')
+    return (
+        '_k=$(mktemp) && '
+        '{ curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 60 '
+        f'{url} -o "$_k" || {{ rm -f "$_k"; echo "could not download the {label} signing key from {url}" >&2; false; }}; }} && '
+        + _vendor_key_verify_sh(fpr, label, sudo) + ' && '
+        f'{{ {put} && rm -f "$_k" || {{ rm -f "$_k"; false; }}; }}'
+    )
+
+
+# ops #1872: RPMs installed straight from a URL (the EPEL and PGDG repo packages). dnf checks no signature
+# on a package given by URL unless localpkg_gpgcheck is on, and then only against a key already in the rpm
+# database. So the vendor key goes in first, after a fingerprint check, and the install runs with
+# `--setopt=localpkg_gpgcheck=1`. broker/takwerx_broker.py VENDOR_RPM_KEYS is the same table (the broker
+# imports the key for a non-root console; a test keeps the two equal).
+VENDOR_RPM_KEYS = {
+    'epel-8': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-8', '94E279EB8D8F25B21810ADF121EA45AB2F86D6A1'),
+    'epel-9': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-9', EPEL9_RPM_KEY_FPR),
+    'epel-10': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-10', '7D8D15CBFC4E62688591FB2633D98517E37ED158'),
+    'pgdg-rpm': ('https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-RHEL', PGDG_RPM_KEY_FPR),
+    'pgdg-rpm-aarch64': ('https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-AARCH64-RHEL',
+                         PGDG_RPM_AARCH64_KEY_FPR),
+}
+
+
+def _vendor_rpm_spec(kind, el, arch=None):
+    """(key name, rpm URL, label) for the EPEL ('epel') or PGDG ('pgdg') repo package of EL major `el`;
+    None when we hold no pinned key for it (an EL release newer than this build knows)."""
+    el = str(el)
+    if kind == 'epel':
+        if 'epel-' + el not in VENDOR_RPM_KEYS:
+            return None
+        return ('epel-' + el, f'https://dl.fedoraproject.org/pub/epel/epel-release-latest-{el}.noarch.rpm', 'EPEL')
+    if kind == 'pgdg':
+        arch = 'aarch64' if str(arch) in ('aarch64', 'arm64') else 'x86_64'
+        key = 'pgdg-rpm-aarch64' if arch == 'aarch64' else 'pgdg-rpm'
+        return (key, f'https://download.postgresql.org/pub/repos/yum/reporpms/EL-{el}-{arch}/'
+                     'pgdg-redhat-repo-latest.noarch.rpm', 'PostgreSQL RPM')
+    return None
+
+
+def _vendor_rpm_key_import(name):
+    """(ok, message): the named vendor RPM key into the rpm database, fingerprint checked. A root console
+    runs the broker's function itself; a non-root console asks the broker (op rpm_import_key, which holds
+    the URL and fingerprint, so the request carries only the name)."""
+    req = {'op': 'rpm_import_key', 'vendor': name}
+    try:
+        if _broker_should_route() and _broker_available():
+            r = _broker_request(req, timeout=180)
+        elif os.getuid() == 0:
+            m = _broker_module()
+            m._check_rpm_import_key(req)
+            r = m._do_rpm_import_key(req)
+        else:
+            return False, f'cannot import the {name} signing key: this console is not root and the broker is not available'
+    except Exception as e:
+        return False, f'cannot import the {name} signing key: {str(e)[:160]}'
+    if r.get('ok'):
+        return True, ''
+    if r.get('refused'):
+        return False, _vendor_key_refusal(name, VENDOR_RPM_KEYS[name][1],
+                                          [x for x in (r.get('fingerprint') or '').split(',') if x and x != 'unreadable'])
+    return False, f'cannot import the {name} signing key: {str(r.get("error") or r)[:200]}'
+
+
+def _vendor_rpm_install(kind, el, arch=None, log_fn=None, timeout=300):
+    """(ok, output): install the EPEL or PGDG repo RPM from its URL with the signature checked against the
+    vendor key (see VENDOR_RPM_KEYS). On any refusal nothing is installed and the output is plain words."""
+    spec = _vendor_rpm_spec(kind, el, arch)
+    if not spec:
+        msg = f'no pinned {kind} signing key for EL{el}: update infra-TAK'
+        if log_fn:
+            log_fn(f'  ✗ {msg}')
+        return False, msg
+    name, url, label = spec
+    ok, msg = _vendor_rpm_key_import(name)
+    if not ok:
+        if log_fn:
+            log_fn(f'  ✗ {msg}')
+        return False, msg
+    try:
+        r = subprocess.run(_sudo_wrap(['dnf', 'install', '-y', '--setopt=localpkg_gpgcheck=1', url]),
+                           capture_output=True, text=True, timeout=timeout, env=_broker_shim_env())
+    except Exception as e:
+        return False, f'{type(e).__name__}: {str(e)[:160]}'
+    out = ((r.stdout or '') + (r.stderr or '')).strip()
+    return r.returncode == 0, out
+
+
+def _vendor_rpm_install_sh(kind, el, arch=None, S='sudo '):
+    """sh text (no trailing `;`) that does _vendor_rpm_install's work in a shell: fetch the key to a temp
+    file, check its fingerprint, `rpm --import`, then `dnf install --setopt=localpkg_gpgcheck=1 URL`.
+    For a remote host or a root script. `el` may be a Python value or a shell variable text such as
+    '$EL' (EPEL picks its key by a `case`); `S` is the privilege prefix ('sudo ', '$S ' or '')."""
+    if kind == 'epel':
+        cases = ''.join(f'{n[5:]}) _ku={VENDOR_RPM_KEYS[n][0]}; _kf={VENDOR_RPM_KEYS[n][1]};; ' for n in
+                        ('epel-8', 'epel-9', 'epel-10'))
+        pick = (f'case "{el}" in {cases}*) echo "no pinned EPEL signing key for EL{el}: update infra-TAK" >&2; false;; esac && ')
+        rpm_url = f'https://dl.fedoraproject.org/pub/epel/epel-release-latest-{el}.noarch.rpm'
+        label = 'EPEL'
+    else:
+        name, rpm_url, label = _vendor_rpm_spec(kind, el, arch)
+        pick = f'_ku={VENDOR_RPM_KEYS[name][0]}; _kf={VENDOR_RPM_KEYS[name][1]}; '
+    return (
+        '{ ' + pick + '_k=$(mktemp) && '
+        '{ curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 60 "$_ku" -o "$_k" '
+        f'|| {{ rm -f "$_k"; echo "could not download the {label} signing key from $_ku" >&2; false; }}; }} && '
+        + _vendor_key_verify_sh('$_kf', label, S) + ' && '
+        f'{S}rpm --import "$_k" && rm -f "$_k" && '
+        f'{S}dnf -y install --setopt=localpkg_gpgcheck=1 "{rpm_url}"; }}'
+    )
 
 
 def _docker_install_script():
@@ -16775,8 +17034,10 @@ def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=N
     # Step 1: repos — EPEL + PGDG (arch/EL-aware) + disable the system postgresql module + CRB.
     repo_cmd = (
         'sudo dnf -y install epel-release 2>&1 || '
-        f'sudo dnf -y install https://dl.fedoraproject.org/pub/epel/epel-release-latest-{el_ver}.noarch.rpm 2>&1 || true; '
-        f'sudo dnf -y install https://download.postgresql.org/pub/repos/yum/reporpms/EL-{el_ver}-{el_arch}/pgdg-redhat-repo-latest.noarch.rpm 2>&1 || true; '
+        # ops #1872: the two repo RPMs by URL install only after their vendor key is imported and its
+        # fingerprint checked, with --setopt=localpkg_gpgcheck=1 (dnf checks no signature on a URL otherwise).
+        + _vendor_rpm_install_sh('epel', el_ver) + ' 2>&1 || true; '
+        + _vendor_rpm_install_sh('pgdg', el_ver, el_arch) + ' 2>&1 || true; '
         'sudo dnf -q -y module disable postgresql 2>&1 || true; '
         'sudo dnf -y install dnf-plugins-core 2>&1 || true; '
         '(sudo dnf config-manager --set-enabled crb 2>/dev/null || sudo dnf config-manager --set-enabled powertools 2>/dev/null || true); '
@@ -17055,7 +17316,8 @@ _PGDG_REMOTE_SETUP_SH = (
     'sudo mkdir -p /usr/share/keyrings && '
     f'if ! grep -rqs "{_PGDG_APT_HOST}" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then '
     # ops #563: -f so an error page is never saved as the key; retry any error (reset, timeout).
-    f'sudo curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 60 {_PGDG_KEY_URL} --output {_PGDG_KEYRING} && '
+    # ops #1872: the key is checked against PGDG_APT_KEY_FPR in a temp file and only then put in place.
+    + _vendor_apt_key_sh(_PGDG_KEY_URL, _PGDG_KEYRING, PGDG_APT_KEY_FPR, 'PostgreSQL', sudo='sudo ') + ' && ' +
     # v10.3.0 W1: codename from /etc/os-release, lsb_release fallback, and REFUSE on
     # empty — a bare $(lsb_release -cs) on a noble minimal image expands to nothing and
     # writes "apt -pgdg main", which apt then rejects for every source on the box.
@@ -18520,7 +18782,9 @@ def takserver_two_server_runbook():
         # different signed-by paths make apt refuse to read ANY source (exit 100).
         f'grep -rqs "{_PGDG_APT_HOST}" /etc/apt/sources.list /etc/apt/sources.list.d/ && echo "PGDG already configured - skip the next two commands"',
         'sudo mkdir -p /usr/share/keyrings',
-        f'sudo curl {_PGDG_KEY_URL} --output {_PGDG_KEYRING}',
+        # ops #1872: -f so an error page is never saved as the key, and the operator checks the fingerprint.
+        f'sudo curl -fsSL {_PGDG_KEY_URL} --output {_PGDG_KEYRING}',
+        f'gpg --show-keys {_PGDG_KEYRING}   # the fingerprint must be {PGDG_APT_KEY_FPR}; if it is not, stop and run: sudo rm {_PGDG_KEYRING}',
         f'cn={_APT_CODENAME_SH} && [ -n "$cn" ] && echo "deb [signed-by={_PGDG_KEYRING}] https://{_PGDG_APT_HOST}/pub/repos/apt ${{cn}}-pgdg main" | sudo tee {_PGDG_LIST} >/dev/null',
         # GH #352: needed on Ubuntu Pro, harmless elsewhere.
         "printf '" + _PGDG_GIS_PIN_BODY.replace('\n', '\\n') + f"' | sudo tee {_PGDG_GIS_PIN} >/dev/null",
@@ -18780,8 +19044,11 @@ def takserver_two_server_deploy_server_two():
         run_cmd('dnf install -y epel-release 2>&1', check=False, quiet=True)
         # GH #56: genuine RHEL has no `epel-release` in its enabled repos — fall back
         # to the Fedora EPEL rpm URL (no-op when the package name resolved above).
-        run_cmd('rpm -q epel-release > /dev/null 2>&1 || dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm 2>&1', check=False, quiet=True)
-        run_cmd(f'dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-{_pg_arch}/pgdg-redhat-repo-latest.noarch.rpm 2>&1', check=False, quiet=True)
+        # ops #1872: both repo RPMs are installed with their vendor key imported (fingerprint checked) and
+        # --setopt=localpkg_gpgcheck=1.
+        if subprocess.run(['rpm', '-q', 'epel-release'], capture_output=True).returncode != 0:
+            _vendor_rpm_install('epel', 9)
+        _vendor_rpm_install('pgdg', 9, _pg_arch)
         run_cmd('dnf -q -y module disable postgresql 2>&1', check=False, quiet=True)
         run_cmd('dnf install -y java-17-openjdk-devel 2>&1', check=False, quiet=True)
         run_cmd('dnf config-manager --set-enabled crb 2>&1', check=False, quiet=True)
@@ -19862,10 +20129,11 @@ def _conn_stun_probe(log):
         # _ensure_iw/_ensure_nm_wifi; the venv is ours, no root needed.
         log('pystun3 is not installed — installing into the console venv…')
         try:
-            r = subprocess.run([_sys.executable, '-m', 'pip', 'install', '--quiet', 'pystun3'],
-                               capture_output=True, text=True, timeout=120)
-            if r.returncode != 0:
-                raise RuntimeError((r.stderr or r.stdout or 'pip failed').strip()[:160])
+            # ops #1872: from the hash-locked requirements.txt, never a bare `pip install pystun3`.
+            _rc, _out = _locked_pip_install(os.path.join(os.path.dirname(_sys.executable), 'pip'),
+                                            _LOCKED_FALLBACK_PKGS['pystun3'], timeout=120)
+            if _rc != 0:
+                raise RuntimeError((_out or 'pip failed')[:160])
             import importlib
             importlib.invalidate_caches()
             import stun
@@ -38741,8 +39009,12 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             '    MONGO_VER=4.4; '
             '    echo "WARNING: CPU does not support AVX — falling back to MongoDB 4.4 (LXC or older CPU)"; '
             '  fi; '
-            '  rm -f /usr/share/keyrings/mongodb-server-${MONGO_VER}.gpg; '
-            '  curl -fsSL https://www.mongodb.org/static/pgp/server-${MONGO_VER}.asc | gpg --dearmor -o /usr/share/keyrings/mongodb-server-${MONGO_VER}.gpg; '
+            # ops #1872: the key is fetched to a temp file, checked against the fingerprint for ${MONGO_VER} and
+            # only then dearmored into place (the old `curl | gpg --dearmor` trusted whatever came back).
+            '  case "$MONGO_VER" in 7.0) MFPR=' + MONGODB_70_KEY_FPR + ';; *) MFPR=' + MONGODB_44_KEY_FPR + ';; esac; '
+            '  ' + _vendor_apt_key_sh('https://www.mongodb.org/static/pgp/server-${MONGO_VER}.asc',
+                                      '/usr/share/keyrings/mongodb-server-${MONGO_VER}.gpg', '$MFPR',
+                                      'MongoDB ${MONGO_VER}', dearmor=True) + ' || exit 1; '
             '  echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-${MONGO_VER}.gpg ] https://repo.mongodb.org/apt/ubuntu ${distro_codename}/mongodb-org/${MONGO_VER} multiverse" '
             '    > /etc/apt/sources.list.d/mongodb-org-${MONGO_VER}.list; '
             '  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y mongodb-org; '
@@ -39022,7 +39294,10 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             else:
                 plog('⚠ Admin cert registration returned non-zero — you may need to register manually')
             # Copy webadmin-fed.p12 to $HOME for easy download
-            _module_run(cfg, f'sudo cp {fh_dir}/certs/files/webadmin-fed.p12 $HOME/ 2>/dev/null; true', timeout=15)
+            # ops #1872: the copy is made by the SSH user (mktemp: owner = that user, mode 600), with only the read
+            # done as root, and moved into place only when it has content. The old `sudo cp` left a root-owned
+            # file in the user's home with the source's mode.
+            _module_run(cfg, f't=$(mktemp "$HOME/.webadmin-fed.XXXXXX") && {{ sudo cat {fh_dir}/certs/files/webadmin-fed.p12 > "$t" 2>/dev/null && [ -s "$t" ] && mv -f "$t" "$HOME/webadmin-fed.p12" || rm -f "$t"; }}; true', timeout=15)
 
         # --- Firewall ---
         # Web UI (8080 HTTP / 9100 HTTPS): for remote hosts, scope to console IP.
@@ -42166,7 +42441,25 @@ CADDY_FETCH_DELAY = 10
 CADDY_FETCH_TIMEOUT = 300
 
 
-def _caddy_fetch_shell(url, sink, tries=CADDY_FETCH_TRIES, delay=CADDY_FETCH_DELAY):
+CADDY_APT_KEYRING = '/usr/share/keyrings/caddy-stable-archive-keyring.gpg'
+
+
+def _caddy_key_check_prelude(dest=CADDY_APT_KEYRING):
+    """ops #1872: shell text defining `_ck`, a sink for _caddy_fetch_shell that reads the armored Caddy key on
+    stdin, refuses it (exit 2, which is final: not retried) unless it is one primary key with
+    CADDY_APT_KEY_FPR, and only then dearmors it to `dest`. A refused key leaves `dest` as it was."""
+    return (
+        '_ck() { _k=$(mktemp) || return 1; cat > "$_k"; '
+        '[ -x /usr/bin/gpg ] || apt-get install -y -qq gnupg >/dev/null 2>&1; '
+        '_gh=$(mktemp -d) && _f=$(' + _SH_PRIMARY_FPRS + '); rm -rf "$_gh"; '
+        f'if [ "$_f" != "{CADDY_APT_KEY_FPR}" ]; then rm -f "$_k"; '
+        f'echo "the Caddy signing key changed or could not be read (fingerprint [$_f], expected {CADDY_APT_KEY_FPR}). '
+        'Nothing was installed. Update infra-TAK, which carries the new fingerprint." >&2; return 2; fi; '
+        f'gpg --batch --yes --dearmor -o "{dest}" < "$_k"; _r=$?; rm -f "$_k"; return $_r; }}\n'
+    )
+
+
+def _caddy_fetch_shell(url, sink, tries=CADDY_FETCH_TRIES, delay=CADDY_FETCH_DELAY, prelude=''):
     """Shell text that downloads `url` and feeds it to `sink` (a command reading stdin), trying
     up to `tries` times, `delay` seconds apart (ops #947).
 
@@ -42179,13 +42472,15 @@ def _caddy_fetch_shell(url, sink, tries=CADDY_FETCH_TRIES, delay=CADDY_FETCH_DEL
     `url` and `sink` are fixed literals from this file, never user input."""
     return (
         f'# fetch {url}\n'
+        + prelude +
         't=$(mktemp) || exit 1\n'
         'n=0; rc=1\n'
         f'while [ "$n" -lt {int(tries)} ]; do\n'
         '  n=$((n+1))\n'
         f'  code=$(curl -1sL --connect-timeout 10 --max-time 30 -o "$t" -w "%{{http_code}}" "{url}")\n'
         '  if [ "$code" = 200 ]; then\n'
-        f'    if {sink} < "$t"; then rc=0; break; fi\n'
+        # exit 2 from the sink is a refusal (a key that failed its fingerprint check): final, never retried
+        f'    if {sink} < "$t"; then rc=0; break; else [ "$?" = 2 ] && {{ rc=2; break; }}; fi\n'
         f'    echo "try $n of {int(tries)}: got HTTP 200 but could not use the file" >&2\n'
         '  else\n'
         f'    echo "try $n of {int(tries)}: HTTP ${{code:-none}} from {url}" >&2\n'
@@ -42193,7 +42488,7 @@ def _caddy_fetch_shell(url, sink, tries=CADDY_FETCH_TRIES, delay=CADDY_FETCH_DEL
         f'  if [ "$n" -lt {int(tries)} ]; then sleep {int(delay)}; fi\n'
         'done\n'
         'rm -f "$t"\n'
-        f'if [ "$rc" != 0 ]; then echo "gave up after {int(tries)} tries: {url}" >&2; fi\n'
+        f'if [ "$rc" = 1 ]; then echo "gave up after {int(tries)} tries: {url}" >&2; fi\n'
         'exit $rc\n'
     )
 
@@ -42328,7 +42623,7 @@ def _caddy_ensure_apt_repo(log_fn=None):
             # shell=True — same commands run by run_caddy_deploy()'s Step 1.
             _key = subprocess.run(
                 ['sh', '-c', _caddy_fetch_shell('https://dl.cloudsmith.io/public/caddy/stable/gpg.key',
-                                                'gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>&1')],
+                                                '_ck 2>&1', prelude=_caddy_key_check_prelude())],
                 capture_output=True, text=True, timeout=CADDY_FETCH_TIMEOUT, env=env)
             if _key.returncode != 0:
                 _log(f'could not fetch the Caddy signing key: '
@@ -50627,7 +50922,7 @@ def run_caddy_deploy(domain):
             cmds = [
                 'apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl 2>&1',
                 _caddy_fetch_shell('https://dl.cloudsmith.io/public/caddy/stable/gpg.key',
-                                   'gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>&1'),
+                                   '_ck 2>&1', prelude=_caddy_key_check_prelude()),
                 _caddy_fetch_shell('https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt',
                                    'tee /etc/apt/sources.list.d/caddy-stable.list 2>&1'),
                 'apt-get update -qq 2>&1',
@@ -57617,7 +57912,8 @@ _MEDIAMTX_REMOTE_DEPS_SH = (
     'EL=$(rpm -E %rhel 2>/dev/null); case "$EL" in ""|*[!0-9]*) EL=9;; esac; '
     '$S dnf install -y epel-release dnf-plugins-core >/dev/null 2>&1; '
     'if ! rpm -q epel-release >/dev/null 2>&1; then '
-    '$S dnf install -y "https://dl.fedoraproject.org/pub/epel/epel-release-latest-$EL.noarch.rpm" >/dev/null 2>&1; '
+    # ops #1872: key imported (fingerprint checked) and --setopt=localpkg_gpgcheck=1, never a bare URL install.
+    + _vendor_rpm_install_sh('epel', '$EL', S='$S ') + ' >/dev/null 2>&1; ' +
     '$S dnf install -y dnf-plugins-core >/dev/null 2>&1; fi; '
     '$S dnf config-manager --set-enabled crb >/dev/null 2>&1 || '
     '$S dnf config-manager --set-enabled powertools >/dev/null 2>&1; '
@@ -58314,8 +58610,7 @@ def run_mediamtx_deploy():
             # plugins on their own (both no-ops on clones where the name resolved).
             if subprocess.run(['rpm', '-q', 'epel-release'], capture_output=True).returncode != 0:
                 _el = ((_read_os_release()[0] or '').split('-', 1) + [''])[1].split('.')[0] or '9'
-                subprocess.run(_sudo_wrap(['dnf', 'install', '-y', f'https://dl.fedoraproject.org/pub/epel/epel-release-latest-{_el}.noarch.rpm']),
-                               capture_output=True, text=True, timeout=300)
+                _vendor_rpm_install('epel', _el, log_fn=plog)   # ops #1872: key checked, signature checked
                 subprocess.run(_sudo_wrap(['dnf', 'install', '-y', 'dnf-plugins-core']),
                                capture_output=True, text=True, timeout=300)
                 if subprocess.run(['rpm', '-q', 'epel-release'], capture_output=True).returncode != 0:
@@ -87828,43 +88123,50 @@ import contextlib   # v10.1.55 (W3): module-level, for the Authentik compose mut
 # 2026-08-31 by actually running the two halves against each other; every `[ -d ]`-style
 # probe has this shape, because root passes it and the console does not.
 #
-# /tmp is 1777 on Debian and RHEL alike, so both parties can create and open it. Its
-# sticky bit stops anyone deleting someone else's file, and tmpfiles cleaning a stale
-# lock is harmless — the next caller recreates it. `flock` is advisory and keyed on the
-# inode, so the ONLY thing that matters is that both sides open the same path. Never
-# reintroduce a conditional here: if the two sides can disagree, they eventually will.
-_AK_COMPOSE_LOCK_PATH = '/tmp/takwerx-authentik-compose.lock'
+# ops #1872: the lock used to be /tmp/takwerx-authentik-compose.lock, made 0666 so root's Guard Dog
+# and the non-root console could both open it. Any local account could then open it too and hold
+# flock on it, so Guard Dog skipped its Authentik repair and the console waited 180 s; and an account
+# that made the file first kept it for ever (sticky /tmp). It now lives in /var/lib/takwerx-console,
+# the console's own state dir (root-owned or console-owned, never group/world writable; the broker
+# already lets the console create it, and Guard Dog and the console both already use it for
+# update-now.lock). The file is 0600 and owned by the console account, so only the console and
+# root (which ignores modes) can open it: no other account can lock it or make it first.
+# `flock` is advisory and keyed on the inode, so the ONLY thing that matters is that both sides open
+# the same path. Never reintroduce a conditional here: if the two sides can disagree, they eventually will.
+_AK_COMPOSE_LOCK_DIR = '/var/lib/takwerx-console'
+_AK_COMPOSE_LOCK_PATH = _AK_COMPOSE_LOCK_DIR + '/authentik-compose.lock'
 _AK_COMPOSE_LOCK_WAIT_S = 180   # a full down+up on a slow box is ~60-90s; wait past it
 
 
 def _ak_compose_lock_path():
     """The shared lock path. Returns it whenever it exists or we can create it.
 
-    Deliberately does NOT require write access. Root's Guard Dog can create this file
-    0644 root-owned (a plain `9>>` redirect obeys root's umask), and the non-root
-    console then cannot open it O_RDWR. The first cut treated that as "no usable lock
-    path" and proceeded UNLOCKED — i.e. the mutex silently disabled itself on exactly
-    the boxes it matters on. Observed on test12 2026-08-31:
+    Deliberately does NOT require write access. A lock file Guard Dog (root) made first and left
+    unwritable for the console would otherwise mean "no usable lock path" and proceed UNLOCKED, i.e.
+    the mutex silently disabling itself on exactly the boxes it matters on (test12, 2026-08-31).
+    flock(2) is advisory and needs only an open descriptor, so an existing file the console can
+    only open read-only is still usable. See the O_RDONLY fallback in _authentik_compose_lock().
 
-        -rw-r--r-- 1 root root 0 /tmp/takwerx-authentik-compose.lock
-        authentik compose lock: no usable lock path — proceeding UNLOCKED
-
-    flock(2) is advisory and needs only an open descriptor — a read-only fd locks
-    exclusively just fine — so an existing unwritable file is still perfectly usable.
-    See the O_RDONLY fallback in _authentik_compose_lock().
+    ops #1872: the file is in the console's state dir (see _AK_COMPOSE_LOCK_PATH), made 0600 by the
+    console account; Guard Dog makes it only when missing, and hands it to that account.
     """
     p = _AK_COMPOSE_LOCK_PATH
-    try:
-        fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o666)
-        os.close(fd)
+    if not os.path.isdir(_AK_COMPOSE_LOCK_DIR):
         try:
-            os.chmod(p, 0o666)   # widen it for the other party; EPERM if they own it
-        except OSError:
+            _startup_ensure_console_state_dir()    # same dir update-now.lock uses; idempotent
+        except Exception:
             pass
+    try:
+        fd = os.open(p, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)   # a copy an older build or a umask 000 made wider: close it
+        except OSError:
+            pass                   # EPERM when root made it and we do not own it
+        os.close(fd)
         return p
     except OSError:
         pass
-    # Exists but we cannot open it read-write (the root-created 0644 case). Still lockable.
+    # Exists but we cannot open it read-write (root made it). Still lockable read-only.
     return p if os.path.exists(p) else None
 
 
@@ -89441,14 +89743,12 @@ def _ensure_authentik_pgbouncer(plog):
             plog(f"  ✗ pgbouncer install: venv pip not found at {_venv_pip} — manual investigation required")
             return None
         try:
-            _pip_r = subprocess.run(
-                [_venv_pip, 'install', '--quiet', '--disable-pip-version-check', 'pyyaml'],
-                capture_output=True, text=True, timeout=180
-            )
-            if _pip_r.returncode != 0:
-                _err = ((_pip_r.stderr or '') + (_pip_r.stdout or ''))[:300]
-                plog(f"  ✗ pgbouncer install: `pip install pyyaml` failed (rc={_pip_r.returncode}): {_err}")
-                plog(f"  ✗ pgbouncer install: install manually with `sudo -u takwerx {_venv_pip} install pyyaml` and restart takwerx-console")
+            # ops #1872: from the hash-locked requirements.txt, never a bare `pip install pyyaml`.
+            _pip_rc, _pip_out = _locked_pip_install(_venv_pip, _LOCKED_FALLBACK_PKGS['pyyaml'], timeout=180)
+            if _pip_rc != 0:
+                _err = _pip_out[:300]
+                plog(f"  ✗ pgbouncer install: the locked PyYAML install failed (rc={_pip_rc}): {_err}")
+                plog("  ✗ pgbouncer install: re-run `sudo ./start.sh` (it installs the locked packages), then restart takwerx-console")
                 return None
             import yaml as _yaml
             plog(f"  ✓ pgbouncer install: PyYAML {getattr(_yaml, '__version__', '?')} installed + imported")
@@ -120406,6 +120706,16 @@ def _setup_pgdg_apt_source():
             except Exception:
                 pass
             return False
+        # ops #1872: the key must be exactly one primary key with PGDG's fingerprint before it is written.
+        # A vendor that rotates its key gets a plain message, and a keyring already on the box is left alone.
+        _fprs = _key_primary_fprs(key)
+        if _fprs is None:
+            _pkg_install(['gnupg'], log_fn=log_step, timeout=300)
+            _fprs = _key_primary_fprs(key)
+        if _fprs != [PGDG_APT_KEY_FPR]:
+            log_step("")
+            log_step("✗ FATAL: " + _vendor_key_refusal('PostgreSQL', PGDG_APT_KEY_FPR, _fprs))
+            return False
         # v10.3.0 W1: the codename comes from /etc/os-release (lsb_release fallback). The
         # old `or 'jammy'` guess wrote 22.04's PGDG channel onto any box where lsb_release
         # was missing — which is the DEFAULT on noble minimal images.
@@ -121469,8 +121779,10 @@ def run_takserver_deploy(config):
                                       timeout=30, env=_broker_shim_env()).returncode == 0
             run_cmd('dnf install -y epel-release 2>&1', "Installing EPEL...", check=False)
             if not _epel_installed():
-                run_cmd(f'dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-{_el_ver}.noarch.rpm 2>&1',
-                        "EPEL not in enabled repos (genuine RHEL?) — installing from the Fedora EPEL rpm URL...", check=False)
+                log_step("EPEL not in enabled repos (genuine RHEL?) — installing from the Fedora EPEL rpm URL (signature checked)...")
+                _ok_e, _out_e = _vendor_rpm_install('epel', _el_ver, log_fn=log_step)   # ops #1872
+                if _out_e:
+                    log_step(_out_e[-400:])
             # GH #56, second half (found on a genuine RHEL 9.8 AWS box, 2026-07-25):
             # CodeReady Builder ships libqhull_r and friends that PostGIS needs, but
             # its repo id is NOT the same everywhere:
@@ -121502,7 +121814,10 @@ def run_takserver_deploy(config):
                 log_step(f"    dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-{_el_ver}.noarch.rpm")
                 log_step(f"    subscription-manager repos --enable codeready-builder-for-rhel-{_el_ver}-{_pg_arch}-rpms   # genuine RHEL only")
                 deploy_status.update({'error': True, 'running': False}); return
-            run_cmd(f'dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-{_el_ver}-{_pg_arch}/pgdg-redhat-repo-latest.noarch.rpm 2>&1', "Adding PostgreSQL (PGDG) repository...", check=False)
+            log_step("Adding PostgreSQL (PGDG) repository (signature checked)...")
+            _ok_p, _out_p = _vendor_rpm_install('pgdg', _el_ver, _pg_arch, log_fn=log_step)   # ops #1872
+            if _out_p:
+                log_step(_out_p[-400:])
             run_cmd('dnf -q -y module disable postgresql 2>&1', check=False, quiet=True)
             run_cmd('dnf install -y java-17-openjdk-devel 2>&1', "Installing Java 17 (OpenJDK)...", check=False)
             # (the old blanket `--set-enabled crb` lived here; the discovery above
@@ -125311,7 +125626,10 @@ _OS_UPGRADE_SH_MONGO7 = (
     '  if [ -d /var/lib/mongodb ]; then mv /var/lib/mongodb "$MOLD" || mfail "could not move /var/lib/mongodb aside — MongoDB is stopped, nothing else was changed"; echo "[$(TS)] old data dir kept: $MOLD"; fi\n'
     '  apt-get remove -y mongodb-org mongodb-org-server mongodb-org-mongos mongodb-org-shell mongodb-org-tools mongodb-org-database mongodb-org-database-tools-extra || mfail "could not remove MongoDB $MONGO_NOW (old data: $MOLD)"\n'
     '  rm -f /etc/apt/sources.list.d/mongodb-org-8.*.list\n'
-    '  curl -fsSL https://pgp.mongodb.com/server-7.0.asc | gpg --dearmor --yes -o /usr/share/keyrings/mongodb-server-7.0.gpg || mfail "could not fetch the MongoDB 7.0 signing key (old data: $MOLD)"\n'
+    # ops #1872: checked against MONGODB_70_KEY_FPR in a temp file first; mfail keeps the old data message.
+    '  ' + _vendor_apt_key_sh('https://pgp.mongodb.com/server-7.0.asc', '/usr/share/keyrings/mongodb-server-7.0.gpg',
+                              MONGODB_70_KEY_FPR, 'MongoDB 7.0', dearmor=True)
+    + ' || mfail "could not fetch or check the MongoDB 7.0 signing key (old data: $MOLD)"\n'
     '  echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-7.0.gpg ] https://repo.mongodb.org/apt/ubuntu jammy/mongodb-org/7.0 multiverse" > /etc/apt/sources.list.d/mongodb-org-7.0.list\n'
     '  apt-get -o Acquire::Retries=3 update || mfail "apt-get update failed with the MongoDB 7.0 repository (old data: $MOLD)"\n'
     '  apt-get install -y mongodb-org || mfail "could not install MongoDB 7.0 (old data: $MOLD)"\n'
@@ -130131,6 +130449,9 @@ def _upgrade_mediamtx_pylib_certifi(_log):
     bad = match(bundle)
     if not bad:
         return {'ok': True, 'upgraded': []}
+    # ops #1872 (deliberately NOT hash-locked): this is ops #202's safety net. Its whole job is to move the
+    # editor's certifi to the newest release when the one installed still trusts a root the OS vendors
+    # removed, so a pin here would defeat it. Every other editor package comes from the locked file.
     r = subprocess.run(['/usr/bin/python3', '-m', 'pip', 'install', '--target', _MEDIAMTX_EDITOR_PYLIB,
                         '--upgrade', 'certifi'], capture_output=True, text=True, timeout=600,
                        env=dict(os.environ, PYTHONNOUSERSITE='1', PIP_DISABLE_PIP_VERSION_CHECK='1'))
@@ -138301,6 +138622,10 @@ _MEDIAMTX_EDITOR_PY_PKGS = ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.
 # since ops #637 that means a named version, raised on purpose when a root is distrusted.
 _MEDIAMTX_EDITOR_CERTIFI = 'certifi==2026.10.23'
 _MEDIAMTX_EDITOR_PY_IMPORTS = 'import flask, ruamel.yaml, requests, psutil'
+# ops #1872: every package the editor installs (the four above, certifi and what they pull in) comes from this
+# hash-locked file in the console's checkout, with pip --require-hashes. tools/relock-mediamtx-editor-requirements.sh
+# rewrites it after a pin above moves; tests/test_mediamtx_editor_locked_ops1872.py keeps the two in step.
+_MEDIAMTX_EDITOR_LOCK = os.path.join(BASE_DIR, 'requirements-mediamtx-editor.txt')
 _MEDIAMTX_EDITOR_UNIT = '/etc/systemd/system/mediamtx-webeditor.service'
 _MEDIAMTX_EDITOR_SRC = '/opt/mediamtx-webeditor/mediamtx_config_editor.py'
 _MEDIAMTX_EDITOR_USER = 'takwerx'
@@ -138623,7 +138948,7 @@ def _mediamtx_editor_install_pylib(timeout=240):
                        capture_output=True, timeout=30)
         env = dict(os.environ, PYTHONNOUSERSITE='1', PIP_DISABLE_PIP_VERSION_CHECK='1')
         r = subprocess.run(['/usr/bin/python3', '-m', 'pip', 'install', '--target', _MEDIAMTX_EDITOR_PYLIB,
-                            '--upgrade'] + list(_MEDIAMTX_EDITOR_PY_PKGS) + ['certifi'],
+                            '--upgrade', '--require-hashes', '-r', _MEDIAMTX_EDITOR_LOCK],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                            timeout=timeout, env=env)
         subprocess.run(['chmod', '-R', 'u+rwX,go+rX,go-w', _MEDIAMTX_EDITOR_PYLIB],
@@ -138668,16 +138993,12 @@ def _mediamtx_editor_install_py_deps(timeout=120):
                                stderr=subprocess.STDOUT, text=True, timeout=timeout, env=env)
         return r
 
-    base = ['pip3', 'install'] + list(_MEDIAMTX_EDITOR_PY_PKGS)
-    _flag = ['--break-system-packages']
-    r = _pip(base + _flag)
+    # ops #1872: the hash-locked file (the four pins, certifi at _MEDIAMTX_EDITOR_CERTIFI and what they
+    # pull in). ops #202's "certifi on every install" is part of it: the file names the certifi version.
+    base = ['pip3', 'install', '--require-hashes', '-r', _MEDIAMTX_EDITOR_LOCK]
+    r = _pip(base + ['--break-system-packages'])
     if r.returncode != 0 and 'no such option' in (r.stdout or ''):
-        _flag = []
         r = _pip(base)
-    if r.returncode == 0:
-        # ops #202: certifi -U every time — pip pulls it in once with requests and nothing
-        # upgrades it after, so the host python kept roots the OS had since removed.
-        _pip(['pip3', 'install', '-U', _MEDIAMTX_EDITOR_CERTIFI] + _flag)
     return r.returncode == 0, (r.stdout or '')
 
 
@@ -138791,14 +139112,22 @@ _MEDIAMTX_EDITOR_REMOTE_IMPORT_CHECK = (f'runuser -u {_MEDIAMTX_EDITOR_USER} -- 
 def _mediamtx_editor_remote_py_deps(deploy_cfg):
     """(ok, output) — remote twin of _mediamtx_editor_ensure_py_deps: install system-wide as
     root, then check the import as takwerx (what the editor runs as)."""
-    _pkgs = ' '.join(_MEDIAMTX_EDITOR_PY_PKGS)
+    # ops #1872: the hash-locked file travels inside the command (base64, no scp, no fixed /tmp name on
+    # the remote host) and is read from a private mktemp file by `pip --require-hashes`.
+    try:
+        with open(_MEDIAMTX_EDITOR_LOCK, 'rb') as _lf:
+            _lock_b64 = _b64.b64encode(_lf.read()).decode('ascii')
+    except OSError as e:
+        return False, f'editor lock file missing: {str(e)[:120]}'
 
     def _pip(flag):
         # Same apt-owned-blinker retry as the local install (GH #330).
-        return (f'export PYTHONNOUSERSITE=1; _pi() {{ o=$(pip3 install "$@" {flag} 2>&1); rc=$?; '
+        return (f'export PYTHONNOUSERSITE=1; _lk=$(mktemp) || exit 1; '
+                f'echo {_lock_b64} | base64 -d > "$_lk"; '
+                f'_pi() {{ o=$(pip3 install --require-hashes -r "$_lk" {flag} 2>&1); rc=$?; '
                 f'echo "$o"; if [ $rc -ne 0 ] && echo "$o" | grep -q {shlex.quote(_MEDIAMTX_PIP_DISTRO_OWNED)}; '
-                f'then pip3 install "$@" {flag} --ignore-installed 2>&1; rc=$?; fi; return $rc; }}; '
-                f'_pi {_pkgs} && _pi -U {_MEDIAMTX_EDITOR_CERTIFI}')
+                f'then pip3 install --require-hashes -r "$_lk" {flag} --ignore-installed 2>&1; rc=$?; fi; return $rc; }}; '
+                f'_pi; _rc=$?; rm -f "$_lk"; [ $_rc -eq 0 ]')
 
     # ops #890: pip installs system-wide and `runuser` both need root (`sudo -n` for a non-root SSH user)
     ok, out = _module_run_root(deploy_cfg, _pip('--break-system-packages'), timeout=240)
