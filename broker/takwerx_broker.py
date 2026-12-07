@@ -6902,9 +6902,11 @@ def _access_sshd_reload():
     return rc == 0, ('reloaded ' + unit) if rc == 0 else f'reload of {unit} failed: {out[-200:]}'
 
 
-def _access_sshd_probe(listen):
-    """(ok, text): sshd answers on one of its listen addresses with an SSH banner. A box
-    where sshd is not running has nothing to probe."""
+def _access_sshd_probe(listen, wait=15.0):
+    """(ok, text): sshd answers on one of its listen addresses with an SSH banner. sshd re-executes
+    itself on a reload and its listening socket is closed for a moment, so a refused connection is
+    tried again for up to `wait` seconds (measured on Ubuntu 22.04: the first try after the reload
+    was refused). A box where sshd is not running has nothing to probe."""
     if _access_sshd_unit() is None:
         return True, 'sshd not running'
     targets = []
@@ -6919,16 +6921,20 @@ def _access_sshd_probe(listen):
             host = '::1'
         targets.append((host, int(port)))
     last = 'no listen address'
-    for host, port in targets:
-        try:
-            with socket.create_connection((host, port), timeout=5) as s:
-                s.settimeout(5)
-                if s.recv(64).startswith(b'SSH-'):
-                    return True, f'banner on {host}:{port}'
-                last = f'no SSH banner on {host}:{port}'
-        except OSError as e:
-            last = f'{host}:{port}: {e}'
-    return False, last
+    deadline = time.monotonic() + wait
+    while True:
+        for host, port in targets:
+            try:
+                with socket.create_connection((host, port), timeout=5) as s:
+                    s.settimeout(5)
+                    if s.recv(64).startswith(b'SSH-'):
+                        return True, f'banner on {host}:{port}'
+                    last = f'no SSH banner on {host}:{port}'
+            except OSError as e:
+                last = f'{host}:{port}: {e}'
+        if not targets or time.monotonic() >= deadline:
+            return False, last
+        time.sleep(0.5)
 
 
 def _access_narrow(path, want):

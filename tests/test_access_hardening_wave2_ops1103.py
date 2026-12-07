@@ -44,6 +44,8 @@ def _broker():
 
 
 B = _broker()
+REAL_PROBE = B._access_sshd_probe
+REAL_UNIT = B._access_sshd_unit
 
 # Keys a Hardened sshd drop-in must never carry: a way in, a way out, or a way to run a
 # command as root.
@@ -503,3 +505,71 @@ def test_w9_runs_after_w8_and_before_w1_which_stays_last():
 def test_the_startup_converge_is_wired_in_next_to_wave_one():
     assert '_ensure_access_hardening()' in APP
     assert APP.index('_ensure_host_hardening()') < APP.index('_ensure_access_hardening()')
+
+
+# ── the probe after the reload (measured on Ubuntu 22.04: the first try is refused) ─────────────
+
+class _Sock:
+    def __init__(self, banner):
+        self.banner = banner
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def settimeout(self, t):
+        pass
+
+    def recv(self, n):
+        return self.banner
+
+
+def _probe_world(monkeypatch, refusals, banner=b'SSH-2.0-OpenSSH_8.9\r\n'):
+    calls = {'n': 0, 'slept': 0.0}
+    clock = {'t': 0.0}
+
+    def create(addr, timeout=0):
+        calls['n'] += 1
+        if calls['n'] <= refusals:
+            raise ConnectionRefusedError(111, 'Connection refused')
+        return _Sock(banner)
+
+    def sleep(x):
+        calls['slept'] += x
+        clock['t'] += x
+
+    monkeypatch.setattr(B, '_access_sshd_unit', lambda: 'ssh.service')
+    monkeypatch.setattr(B.socket, 'create_connection', create)
+    monkeypatch.setattr(B.time, 'sleep', sleep)
+    monkeypatch.setattr(B.time, 'monotonic', lambda: clock['t'])
+    return calls
+
+
+def test_probe_tries_again_while_sshd_re_executes_after_the_reload(monkeypatch):
+    calls = _probe_world(monkeypatch, refusals=3)
+    ok, text = REAL_PROBE(['0.0.0.0:22', '[::]:22'])
+    assert ok and 'banner' in text
+    assert calls['n'] >= 4 and calls['slept'] > 0
+
+
+def test_probe_gives_up_after_its_wait_when_sshd_never_answers(monkeypatch):
+    calls = _probe_world(monkeypatch, refusals=10 ** 6)
+    ok, text = REAL_PROBE(['0.0.0.0:22'], wait=3.0)
+    assert not ok and 'refused' in text.lower()
+    assert 3.0 <= calls['slept'] <= 4.0
+
+
+def test_probe_wants_an_ssh_banner_not_just_an_open_port(monkeypatch):
+    _probe_world(monkeypatch, refusals=0, banner=b'HTTP/1.1 400\r\n')
+    ok, text = REAL_PROBE(['0.0.0.0:22'], wait=1.0)
+    assert not ok and 'no SSH banner' in text
+
+
+def test_probe_maps_wildcard_listen_addresses_to_loopback(monkeypatch):
+    seen = []
+    _probe_world(monkeypatch, refusals=0)
+    monkeypatch.setattr(B.socket, 'create_connection', lambda addr, timeout=0: (seen.append(addr), _Sock(b'SSH-2.0-x'))[1])
+    REAL_PROBE(['0.0.0.0:2222', '[::]:2222'])
+    assert seen[0] == ('127.0.0.1', 2222)
