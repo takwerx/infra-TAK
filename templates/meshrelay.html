@@ -56,6 +56,7 @@
   </p>
   {% if mr_url %}<div class="url-box" style="margin-top:14px">{{ mr_url }}/</div>{% endif %}
   <p style="font-size:12px;color:var(--text-dim);margin-top:10px">Phones connect to this server's address on UDP {{ mr_ptt_port }}.</p>
+  {% if mr_directory %}<p style="font-size:12px;color:var(--text-dim);margin-top:6px" id="mrDirectory">Directory connection: {{ mr_directory }}</p>{% endif %}
   <div class="row">
     <button class="btn btn-secondary" onclick="ctl('start')">Start</button>
     <button class="btn btn-secondary" onclick="ctl('restart')">Restart</button>

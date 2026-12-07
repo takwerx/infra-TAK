@@ -15,3 +15,9 @@ ATAK colors with the user's team color at runtime. We multiplied it by **Cyan** 
 ATAK's own default team color (`call_sign_preference.xml`, `locationTeam`
 `android:defaultValue="Cyan"`) — and re-encoded it as 8-bit RGBA. The alpha channel
 and the luminance structure (outline ring, figure silhouette) are unchanged.
+
+## `meshrelay-logo.png`
+
+The MeshRelay logo: a 128 px copy of `web/logo.png` from
+[RyanR3/MeshRelayServer](https://github.com/RyanR3/MeshRelayServer), supplied by the
+MeshRelay author for the MeshRelay module tile and sidebar link.

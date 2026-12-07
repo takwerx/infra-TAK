@@ -6474,6 +6474,7 @@ def _detect_modules_uncached():
         modules['meshrelay'] = {'name': _mr_desc['name'],
             'installed': bool(_mr_state.get('installed')), 'running': bool(_mr_state.get('running')),
             'description': _mr_desc['description'], 'icon': _mr_desc['icon'],
+            'icon_url': _mr_desc.get('icon_url'),
             'route': _mr_desc['route'], 'priority': _mr_desc['priority'], 'conflicts': [],
             'requires_modules': list(_mr_desc.get('requires_modules') or [])}
 
@@ -7186,7 +7187,7 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
         parts.append(link('/simulator', '<span class="nav-icon" style="font-size:22px;line-height:1;display:block">\U0001F3AF</span><span>TAK Simulator</span>', 'TAK Simulator'))
     mrm = modules.get('meshrelay', {})
     if mrm.get('installed'):
-        parts.append(link('/meshrelay', '<span class="nav-icon" style="font-size:22px;line-height:1;display:block">\U0001F4FB</span><span>MeshRelay</span>', 'MeshRelay'))
+        parts.append(link('/meshrelay', '<img src="/static/logos/meshrelay-logo.png" alt="" class="nav-icon" style="height:24px;width:24px;object-fit:contain;display:block"><span>MeshRelay</span>', 'MeshRelay'))
     cf = modules.get('clientfeed', {})
     if cf.get('installed'):
         parts.append(link('/clientfeed', '<img src="/static/logos/tak-client-skittle.png" alt="" class="nav-icon" style="height:22px;width:22px;object-fit:contain;display:block"><span>TAK Client Feed</span>', 'TAK Client Feed'))
@@ -48691,7 +48692,9 @@ def generate_caddyfile(settings=None):
             mr_fa = _caddy_forward_auth_lines(ak_up, "        ", app=_fa_app(mr_host))
         mod_registry.meshrelay.append_caddy_vhost(
             lines, mr_host, bool(ak), ak_up, _CADDY_STRIP_AUTHENTIK_HEADERS,
-            _emit_outpost_callback_rescue, f"{_pub_url(mr_host, settings)}/", mr_fa)
+            _emit_outpost_callback_rescue, f"{_pub_url(mr_host, settings)}/", mr_fa,
+            enroll=mod_registry.meshrelay.enroll_page_ok(
+                settings, (settings.get('meshrelay') or {}).get('tag', '')))
         _emit_alias_redirect(_get_service_alias(settings, 'meshrelay'), mr_host)
 
     nb_mod = modules.get('netbird', {})
@@ -53453,10 +53456,13 @@ def _takportal_merged_settings_json(settings, adopt=()):
 # seed-only could not work here, because TAK Portal 2.x ships its own values for these keys, so
 # a fresh install never received ours and showed akadmin, webadmin and ROLE_ADMIN. An operator's
 # own entries always survive; only a missing one of ours is appended.
+# MeshRelay's directory connection (modules/meshrelay.py DIR_USER / DIR_GROUP): its service account
+# and group are hidden too. A portal admin who put a person in svc-meshrelay-directory would give
+# them "view users" over the whole directory; TAK Portal 2.1.5 listed the group (live test, Dec 5).
 TAKPORTAL_REQUIRED_PREFIXES = {
-    'USERS_HIDDEN_PREFIXES': ('akadmin', 'webadmin'),
+    'USERS_HIDDEN_PREFIXES': ('akadmin', 'webadmin', 'meshrelay-directory'),
     'USERS_ACTIONS_HIDDEN_PREFIXES': ('akadmin', 'webadmin'),
-    'GROUPS_HIDDEN_PREFIXES': ('tak_ROLE_', 'vid_'),
+    'GROUPS_HIDDEN_PREFIXES': ('tak_ROLE_', 'vid_', 'svc-meshrelay-directory'),
 }
 
 
@@ -77014,6 +77020,13 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
         # "Allow authentik Admins" to it after any console restart and locked regular users out (P0, Nov 29).
         # Only this one slug is added; no wildcard, never "all apps".
         user_visible_slugs = ['tak-portal', 'stream', 'mediamtx', 'ldap', 'tak-server-sso']   # = takserver_sso.SLUG (tests/test_takserver_sso_ops1550.py pins that)
+        # MeshRelay's OIDC client (modules/meshrelay.py OIDC_SLUG; not 'meshrelay', the admins-only
+        # forward-auth application, which stays restricted). MeshRelay v4.16.0's self-service phone
+        # setup page signs ordinary users in through this client, so they must be allowed to
+        # authorize it. It gives no dashboard: MeshRelay refuses a dashboard sign-in from anyone in
+        # none of its groups, and the dashboard host stays behind the forward-auth application. The
+        # application has launch URL blank://blank, so it is not a tile on the users' launcher.
+        user_visible_slugs.append('meshrelay-oidc')
         # Known admin-only slugs — kept only so the log says "restricted" rather than
         # "default-deny" for the ones we ship deliberately. Not a gate: the gate is the
         # allowlist above.
@@ -77150,6 +77163,20 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
                     ok = False
                     _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
                          f"regular users may not be able to sign in to TAK Server")
+
+            # The same for MeshRelay's OIDC client: a box that ran default-deny after a MeshRelay
+            # Deploy holds the admins binding on it. Only this slug, never 'meshrelay'.
+            if app_slug == 'meshrelay-oidc':
+                try:
+                    for _b in _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']:
+                        if ((_b.get('policy_obj') or {}).get('name') == policy_name):
+                            _api_delete(f'policies/bindings/{_b["pk"]}/')
+                            _log(f"  ✓ {app_name}: removed {policy_name!r}, the MeshRelay phone setup "
+                                 f"sign-in is for every user")
+                except Exception as _e:
+                    ok = False
+                    _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
+                         f"regular users may not be able to use MeshRelay's phone setup page")
 
             # LDAP apps are matched by provider (above), so keep them out of default-deny
             # even when the slug is not the literal 'ldap'.
@@ -95005,7 +95032,8 @@ def _takportal_admin_guardrail(plog_fn=None):
         if _after:
             _log(f"takportal admin guardrail: still missing after the push: {_after!r} — will retry next boot")
             return
-        _log("takportal admin guardrail: akadmin/webadmin hidden + action-locked, tak_ROLE_/vid_ groups hidden")
+        _log("takportal admin guardrail: akadmin/webadmin hidden + action-locked, tak_ROLE_/vid_ groups and "
+             "the MeshRelay directory account and group hidden")
     except Exception as _e:
         _log(f"takportal admin guardrail error (non-fatal): {_e}")
 
@@ -143684,6 +143712,7 @@ def meshrelay_page():
                            mr_update_ok=bool(mr.get_version_info(mod_registry.get_ctx())['update_available']),
                            mr_pinned=mr.RELEASE['tag'], mr_pin_problem=mr.pin_problem(arch=_host_arch()),
                            mr_ptt_port=mr.PTT_PORT, mr_first_password=settings.get(mr.FIRST_PW_KEY, ''),
+                           mr_directory=mr.directory_status(settings, _mr_installed),
                            mr_notice=mr.NOTICE, mr_source=mr.NOTICE_SOURCE,
                            deploying=_job.get('running', False), version=VERSION)
 
