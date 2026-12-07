@@ -74,10 +74,17 @@ def box(tmp_path):
           '  *"is-active"*"firewalld"*) exit 1 ;;\n'
           '  *"is-active"*"NetworkManager"*) exit "${NM_ACTIVE_RC:-0}" ;;\n'
           'esac\nexit 0\n' % calls)
+    # nmcli: records every call. NM_PROFILES = saved profiles, "UUID:TYPE:AUTOCONNECT:PRIORITY:TIMESTAMP;..."
+    # NM_AP_UUIDS = profiles whose wifi mode is ap; NM_UP_FAIL = uuids whose `connection up` fails.
     _stub(stubs, 'nmcli',
           'echo "nmcli $*" >> "%s"\n'
           'case "$*" in\n'
-          '  "-w "*"device connect"*|"device connect"*) exit "${NM_CONNECT_RC:-0}" ;;\n'
+          '  "-t -f UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,TIMESTAMP connection show")\n'
+          '      [ -n "${NM_PROFILES:-}" ] && printf "%%s\\n" "${NM_PROFILES//;/$\'\\n\'}" ; exit 0 ;;\n'
+          '  "-g 802-11-wireless.mode connection show uuid "*)\n'
+          '      case ",${NM_AP_UUIDS:-}," in *",$6,"*) echo ap ;; *) echo infrastructure ;; esac; exit 0 ;;\n'
+          '  "-w 20 connection up uuid "*)\n'
+          '      case ",${NM_UP_FAIL:-}," in *",$6,"*) exit 4 ;; esac; exit 0 ;;\n'
           'esac\nexit 0\n' % calls)
     for n in ('pkill', 'ip', 'logger', 'sleep'):
         _stub(stubs, n, 'exit 0\n')
@@ -132,33 +139,55 @@ def _nm(calls):
     return [c[len('nmcli '):] for c in calls if c.startswith('nmcli ')]
 
 
-def test_stop_asks_nm_to_connect_wifi_after_hotspot_down(box):
-    r = _run(box, 'tak-setup-ap.sh', 'stop', real_timeout=True)
+PROFILES = ('uuid-home:802-11-wireless:yes:0:100;uuid-cafe:wifi:yes:5:50;'
+            'uuid-off:802-11-wireless:no:0:900;uuid-ap:802-11-wireless:yes:0:999')
+
+
+def _ups(calls):
+    return [c.split()[5] for c in _nm(calls) if c.startswith('-w 20 connection up uuid ')]
+
+
+def test_stop_joins_the_best_saved_wifi_after_hotspot_down(box):
+    """Base: stop ran `connection down` and `radio wifi on`, then trusted NM. nuc stayed off wifi."""
+    r = _run(box, 'tak-setup-ap.sh', 'stop', env={'NM_PROFILES': PROFILES, 'NM_AP_UUIDS': 'uuid-ap'},
+             real_timeout=True)
     assert r.returncode == 0 and 'stopped' in r.stdout, r.stdout + r.stderr
     nm = _nm(_calls(box))
-    down = [i for i, c in enumerate(nm) if c == 'connection down takwerx-hotspot']
-    conn = [i for i, c in enumerate(nm) if 'device connect wlp1s0' in c]
-    assert down, nm
-    assert conn, 'stop never asked NetworkManager to connect wifi: %s' % nm
-    assert conn[0] > down[0]
-    # the "disconnected by user" block is cleared first, and the hotspot profile is gone
+    down = nm.index('connection down takwerx-hotspot')
+    ups = [i for i, c in enumerate(nm) if c.startswith('-w 20 connection up uuid ')]
+    assert ups, 'stop never asked NetworkManager to bring a saved wifi up: %s' % nm
+    assert ups[0] > down
+    # NM's own order: higher autoconnect priority first; autoconnect-off and AP profiles never
+    assert _ups(_calls(box)) == ['uuid-cafe']                       # it joined, so it stopped there
+    assert nm[ups[0]].endswith('uuid-cafe ifname wlp1s0')
     assert 'device set wlp1s0 autoconnect yes' in nm
-    assert nm.index('device set wlp1s0 autoconnect yes') < conn[0]
     assert 'connection delete takwerx-hotspot' in nm
+    assert not [c for c in nm if 'device connect' in c]             # fails right after an AP (no scan yet)
+    assert 'wifi rejoined a saved network (uuid-cafe)' in (box.log / 'setup-ap.log').read_text()
+
+
+def test_stop_tries_the_next_saved_wifi_when_the_first_is_out_of_range(box):
+    r = _run(box, 'tak-setup-ap.sh', 'stop',
+             env={'NM_PROFILES': PROFILES, 'NM_AP_UUIDS': 'uuid-ap', 'NM_UP_FAIL': 'uuid-cafe'},
+             real_timeout=True)
+    assert r.returncode == 0 and 'stopped' in r.stdout
+    assert _ups(_calls(box)) == ['uuid-cafe', 'uuid-home']
 
 
 def test_stop_ends_when_no_saved_wifi_is_in_range(box):
-    r = _run(box, 'tak-setup-ap.sh', 'stop', env={'NM_CONNECT_RC': '4'}, real_timeout=True)
+    r = _run(box, 'tak-setup-ap.sh', 'stop',
+             env={'NM_PROFILES': PROFILES, 'NM_AP_UUIDS': 'uuid-ap', 'NM_UP_FAIL': 'uuid-cafe,uuid-home'},
+             real_timeout=True)
     assert r.returncode == 0 and 'stopped' in r.stdout, r.stdout + r.stderr
-    tries = [c for c in _nm(_calls(box)) if 'device connect wlp1s0' in c]
-    assert len(tries) == 3, tries                      # bounded: three tries, then it ends
-    log = (box.log / 'setup-ap.log').read_text()
-    assert 'no saved wifi joined' in log
+    assert _ups(_calls(box)) == ['uuid-cafe', 'uuid-home']          # one pass, bounded
+    assert 'no saved wifi in range yet' in (box.log / 'setup-ap.log').read_text()
 
 
-def test_stop_logs_the_join_when_it_works(box):
-    _run(box, 'tak-setup-ap.sh', 'stop', real_timeout=True)
-    assert 'wifi rejoined a saved network (try 1)' in (box.log / 'setup-ap.log').read_text()
+def test_stop_with_no_saved_wifi_says_so(box):
+    r = _run(box, 'tak-setup-ap.sh', 'stop', real_timeout=True)
+    assert r.returncode == 0 and 'stopped' in r.stdout
+    assert _ups(_calls(box)) == []
+    assert 'no saved wifi profile with autoconnect' in (box.log / 'setup-ap.log').read_text()
 
 
 def test_stop_on_a_box_without_networkmanager_does_not_call_nmcli(box):
