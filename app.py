@@ -2392,15 +2392,16 @@ CLOUDTAK_VETTED_RELEASE = "13.127.0"    # OFFLINE FALLBACK ONLY since v10.1.17 â
 # A box that still has the old MinIO folder stops at the newest 13.x first: _cloudtak_tag_for_minio_store().
 # tests/test_cloudtak_major_cap_ops1074.py
 CLOUDTAK_MAX_MAJOR = 14
-# ops #1523: a ceiling inside the tested major. CloudTAK 14.6.0 (Nov 30, 2026) was tested on Ubuntu,
-# Rocky 9 and ARM and everything we run works, but two things are not ready: "Go Live" cannot publish
-# on our stack (nothing listens on port 8889) and after "Stop Streaming" the user's position report
-# keeps the camera link, so other users see a dead camera on the map. Deploy and the CloudTAK Update
-# button stay on 14.5.2 until upstream fixes the Stop bug and we decide the Go Live port.
-# A box that already runs a newer CloudTAK is never downgraded (it holds database migration 0234): the
+# ops #1523: a ceiling inside the tested major. Deploy and the CloudTAK Update button install the newest
+# release up to this version. 14.6.0 to 14.7.0 were held back (Go Live could not publish on port 8889 and
+# the camera link stayed on the position report after Stop). Go Live now goes through Caddy and port 8189
+# (ops #1813) and upstream fixed Stop, so the ceiling moved from 14.5.2 to 14.10.0 (tested Dec 7, 2026 on
+# Ubuntu 22.04, Rocky 9 and ARM64: fresh Deploy, Update from 14.5.2 with older Marketplace plugins installed,
+# all 17 Marketplace plugins, Go Live, video, console rollback). 14.10.0 adds database migrations 0234 and 0235.
+# A box that already runs a newer CloudTAK is never downgraded (migrations only go forward): the
 # never-downgrade guards in Update and Deploy (ops #1134, #1334) end with "newer than the version we test".
 # Raise this only after the same tests pass for the next version. tests/test_cloudtak_max_version_ops1523.py
-CLOUDTAK_MAX_VERSION = "14.5.2"
+CLOUDTAK_MAX_VERSION = "14.10.0"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
