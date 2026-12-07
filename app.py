@@ -7723,6 +7723,85 @@ _AUTO_POSTURE_CACHE = {'ts': 0.0, 'data': None}
 _AUTO_POSTURE_TTL = 300
 
 
+# --- ops #1803: apt auto-update state
+# ops #1803 (infra-TAK #943): "is something installing updates here on its own?" on apt hosts.
+# unattended-upgrades.service is NOT the scheduler. On Ubuntu it is the shutdown waiter
+# (ExecStart=unattended-upgrade-shutdown --wait-for-signal; verified on Ubuntu 24.04.5), and it can be
+# disabled while the host patches itself twice a day. What schedules the work is apt-daily-upgrade.timer
+# plus the APT::Periodic keys, which /usr/lib/apt/apt.systemd.daily reads: Enable (default 1, only a
+# numeric 0 turns it off) and Unattended-Upgrade (default 0; 0 off, "always" or N[smhd] on).
+_APT_CFG_CACHE = {'ts': 0.0, 'data': None}
+_APT_CFG_TTL = 300
+
+
+def _apt_dump_value(dump, key):
+    """Value of `key "value";` from `apt-config dump` text, or None when the key is not set."""
+    m = re.search(r'^' + re.escape(key) + r'\s+"([^"]*)"\s*;', dump or '', re.M | re.I)
+    return m.group(1).strip() if m else None
+
+
+def _apt_periodic_interval_on(value):
+    """apt.systemd.daily's reading of an APT::Periodic interval: unset/empty/0 = off, always or a
+    positive number (optional s/m/h/d suffix) = on. Anything it cannot read counts as off."""
+    v = (value or '').strip().lower()
+    if v == 'always':
+        return True
+    m = re.fullmatch(r'(\d+)[smhd]?', v)
+    return bool(m and int(m.group(1)) > 0)
+
+
+def _apt_auto_upgrade_state(pkg_installed, dump, timer_state):
+    """Pure. Decide, from three observations, whether this apt host installs updates on its own.
+
+    pkg_installed: dpkg says unattended-upgrades is installed.
+    dump:          `apt-config dump` text (the APT::Periodic keys are read from it).
+    timer_state:   stdout of `systemctl is-enabled apt-daily-upgrade.timer`.
+    Presence, schedule and the shutdown waiter are separate facts: a disabled or masked
+    unattended-upgrades.service does NOT mean "not installed" and does NOT mean "nothing runs"."""
+    enable_val = _apt_dump_value(dump, 'APT::Periodic::Enable')
+    try:
+        periodic_enabled = enable_val is None or int(enable_val.strip() or '1') != 0
+    except ValueError:
+        periodic_enabled = True
+    uu_on = _apt_periodic_interval_on(_apt_dump_value(dump, 'APT::Periodic::Unattended-Upgrade'))
+    periodic_ok = bool(periodic_enabled and uu_on)
+    timer_on = (timer_state or '').strip() in ('enabled', 'enabled-runtime')
+    return {'installed': bool(pkg_installed), 'periodic_ok': periodic_ok, 'timer_enabled': timer_on,
+            'scheduled': bool(pkg_installed and periodic_ok and timer_on)}
+
+
+def _apt_cfg_probe():
+    """Cached (300 s) read-only facts that only change when an operator edits apt config or installs or
+    removes the package: {installed, periodic_ok, origins, dump}. No privilege needed, so the real
+    binaries run as the console user (see _real_bin)."""
+    now = time.time()
+    if _APT_CFG_CACHE['data'] is not None and (now - _APT_CFG_CACHE['ts']) < _APT_CFG_TTL:
+        return _APT_CFG_CACHE['data']
+    r = subprocess.run([_real_bin('dpkg-query'), '-W', '-f=${Status}', 'unattended-upgrades'],
+                       capture_output=True, text=True, timeout=10)
+    installed = 'install ok installed' in (r.stdout or '')
+    d = subprocess.run([_real_bin('apt-config'), 'dump'], capture_output=True, text=True, timeout=15)
+    dump = d.stdout or ''
+    st = _apt_auto_upgrade_state(installed, dump, 'enabled')
+    data = {'installed': installed, 'periodic_ok': st['periodic_ok'], 'dump': dump,
+            'origins': re.findall(r'Unattended-Upgrade::Allowed-Origins::\s*"([^"]*)"', dump)}
+    _APT_CFG_CACHE['ts'], _APT_CFG_CACHE['data'] = now, data
+    return data
+
+
+def _apt_timer_state():
+    """`systemctl is-enabled apt-daily-upgrade.timer` stdout ('' when the probe could not run)."""
+    try:
+        r = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', 'apt-daily-upgrade.timer']),
+                           capture_output=True, text=True, timeout=5)
+        return (r.stdout or '').strip()
+    except Exception:
+        return ''
+
+
+# --- end ops #1803
+
+
 def _auto_update_posture():
     """What (if anything) installs updates on this box without being asked.
 
@@ -7775,14 +7854,19 @@ def _auto_update_posture():
             return post
 
         post['mechanism'] = 'unattended-upgrades'
-        r = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', 'unattended-upgrades']),
-                           capture_output=True, text=True, timeout=5)
-        post['installed'] = (r.returncode == 0)
-        post['enabled'] = ((r.stdout or '').strip() == 'enabled')
-        post['applies'] = post['enabled']
-        r = subprocess.run([_real_bin('apt-config'), 'dump'], capture_output=True, text=True, timeout=15)
-        origins = re.findall(r'Unattended-Upgrade::Allowed-Origins::\s*"([^"]*)"', r.stdout or '')
+        # ops #1803: presence from dpkg, schedule from the APT::Periodic keys and apt-daily-upgrade.timer.
+        # NOT from `systemctl is-enabled unattended-upgrades` (that is the shutdown waiter on Ubuntu).
+        _cfg = _apt_cfg_probe()
+        _st = _apt_auto_upgrade_state(_cfg['installed'], _cfg['dump'], _apt_timer_state())
+        post['installed'] = _st['installed']
+        post['enabled'] = _st['scheduled']
+        post['applies'] = _st['scheduled']
+        origins = _cfg['origins']
         post['origins'] = origins
+        if not _st['installed']:
+            post['note'] = 'unattended-upgrades is not installed — nothing updates this box on its own.'
+            _AUTO_POSTURE_CACHE['ts'], _AUTO_POSTURE_CACHE['data'] = _now, post
+            return post
         # The distro default allowlist is the archive's own pockets. Anything else
         # means a hardening baseline (or an operator) widened it, and third-party
         # repos — PGDG/Docker/Caddy/NetBird — become fair game for the automatic
@@ -7795,6 +7879,11 @@ def _auto_update_posture():
                             'components.') if not widened else \
                            ('widened beyond Ubuntu security patches (' +
                             ', '.join(widened[:3]) + ') — these can now update TAK components too.')
+        if not _st['scheduled']:
+            # ops #1803: installed but nothing runs it. Say which part is off instead of a bare allowlist note.
+            _why = ('apt-daily-upgrade.timer is not enabled' if _cfg['periodic_ok']
+                    else 'APT::Periodic::Unattended-Upgrade is not set to a positive value')
+            post['note'] = 'unattended-upgrades is installed but not applying updates automatically (' + _why + ').'
         _AUTO_POSTURE_CACHE['ts'], _AUTO_POSTURE_CACHE['data'] = _now, post
         return post
     except Exception as e:
@@ -7991,11 +8080,15 @@ def _staged_kernel_security(rb):
 
 
 def _get_unattended_upgrades_status():
-    """Return dict with 'enabled' (bool) and 'running' (bool). 'running' = upgrade job active (not shutdown-waiter)."""
+    """Return dict with 'enabled' (bool) and 'running' (bool).
+
+    ops #1803: 'enabled' means this host installs updates on its own (package present, APT::Periodic on,
+    apt-daily-upgrade.timer enabled) - NOT the state of unattended-upgrades.service, which on Ubuntu is
+    only the shutdown waiter. 'running' = the timer-started upgrade job is active (not the shutdown waiter)."""
     enabled = False
     try:
-        r = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', 'unattended-upgrades']), capture_output=True, text=True, timeout=5)
-        enabled = (r.stdout or '').strip() == 'enabled'
+        _cfg = _apt_cfg_probe()
+        enabled = _apt_auto_upgrade_state(_cfg['installed'], _cfg['dump'], _apt_timer_state())['scheduled']
     except Exception:
         pass
     running = False
@@ -8017,9 +8110,13 @@ def _get_unattended_upgrades_status_remote(remote_cfg):
     # ops #154: the same "installed but not running" check as _kernel_reboot_state(),
     # riding the probe the card already makes. Read-only; the rescue image is skipped.
     cmd = (
-        'e=$(systemctl is-enabled unattended-upgrades 2>/dev/null); '
+        # ops #1803: same three facts as the local check (package, APT::Periodic keys, apt-daily-upgrade.timer);
+        # the unattended-upgrades.service state is the shutdown waiter and says nothing about scheduling.
+        'i=0; dpkg-query -W -f=\'${Status}\' unattended-upgrades 2>/dev/null | grep -q \'install ok installed\' && i=1; '
+        'echo "PKG=$i"; echo "TIMER=$(systemctl is-enabled apt-daily-upgrade.timer 2>/dev/null)"; '
+        'apt-config dump 2>/dev/null | grep -i -E \'^APT::Periodic::(Enable|Unattended-Upgrade) \' | sed \'s/^/CFG:/\'; '
         'r=1; systemctl is-active apt-daily-upgrade.service 2>/dev/null | grep -qx active && r=0; '
-        'echo "ENABLED=$e"; echo "RUNNING=$r"; '
+        'echo "RUNNING=$r"; '
         'echo "KRUN=$(uname -r)"; '
         "echo \"KNEW=$(ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's|.*/vmlinuz-||' | grep -v rescue | sort -V | tail -1)\"; "
         'f=0; [ -e /var/run/reboot-required ] && f=1; echo "RFLAG=$f"'
@@ -8028,9 +8125,10 @@ def _get_unattended_upgrades_status_remote(remote_cfg):
         ok, out = _ssh_probe(remote_cfg, cmd, timeout=10)
         if not ok:
             return {'error': (out or 'ssh failed')[:80]}
-        enabled = 'enabled' in (out or '')
+        kv = dict(l.split('=', 1) for l in (out or '').splitlines() if '=' in l and not l.startswith('CFG:'))
+        _dump = '\n'.join(l[4:] for l in (out or '').splitlines() if l.startswith('CFG:'))
+        enabled = _apt_auto_upgrade_state(kv.get('PKG', '').strip() == '1', _dump, kv.get('TIMER', ''))['scheduled']
         running = 'RUNNING=0' in (out or '')  # remote script: RUNNING=0 when process is running
-        kv = dict(l.split('=', 1) for l in (out or '').splitlines() if '=' in l)
         krun, knew = kv.get('KRUN', '').strip(), kv.get('KNEW', '').strip()
         kernel = bool(krun and knew and _kernel_version_key(knew) > _kernel_version_key(krun))
         return {'enabled': enabled, 'running': running,
@@ -127585,6 +127683,9 @@ def _run_unattended_upgrades_remote(remote_cfg, action):
     else:
         script = (
             'sudo systemctl enable unattended-upgrades 2>/dev/null; sudo systemctl start unattended-upgrades 2>/dev/null; '
+            # ops #1803: disable above also stops and disables apt-daily.timer (package-list refresh); give it back,
+            # otherwise a host switched off and on is left without its list refresh for good.
+            'sudo systemctl enable apt-daily.timer 2>/dev/null; sudo systemctl start apt-daily.timer 2>/dev/null; '
             'sudo systemctl enable apt-daily-upgrade.timer 2>/dev/null; sudo systemctl start apt-daily-upgrade.timer 2>/dev/null; true; '
             'e=$(sudo systemctl is-enabled unattended-upgrades 2>/dev/null); echo "ENABLED=$e"'
         )
@@ -127654,7 +127755,16 @@ def api_toggle_unattended_upgrades():
         else:
             _run_priv_chain([['systemctl', 'enable', 'unattended-upgrades'], ['systemctl', 'start', 'unattended-upgrades']], 'and', timeout=30)
             _run_priv_chain([['systemctl', 'enable', 'apt-daily-upgrade.timer'], ['systemctl', 'start', 'apt-daily-upgrade.timer']], 'seq', timeout=10)
+        _AUTO_POSTURE_CACHE['data'] = None   # ops #1803: the posture (Guard Dog, the update panel) must see the new state now, not in 5 min
         uu = _get_unattended_upgrades_status()
+        if action == 'enable' and not uu['enabled']:
+            # The units are on, but apt itself is told not to run it. That setting is the operator's; say so
+            # instead of showing a switch that flips back with no reason.
+            _cfg = _apt_cfg_probe()
+            if _cfg['installed'] and not _cfg['periodic_ok']:
+                return jsonify({'success': False, 'error': 'apt is set not to install updates automatically '
+                                '(APT::Periodic::Unattended-Upgrade is 0 or unset in /etc/apt/apt.conf.d). '
+                                'infra-TAK does not change that setting.'}), 409
         return jsonify({'success': True, 'target': 'this_host', 'enabled': uu['enabled'], 'running': uu['running']})
     except subprocess.CalledProcessError as e:
         return jsonify({'success': False, 'error': (e.stderr or str(e))[:200]}), 500
