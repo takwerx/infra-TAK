@@ -198,7 +198,11 @@ recovery notice is sent when it comes back.
       fi
       echo "$(date): Relay tunnel down ($DETAIL, $FAIL_COUNT consecutive)" >> /var/log/takguard/restarts.log
     else
-      echo "$(date): Relay tunnel down ($DETAIL, $FAIL_COUNT consecutive); alert NOT delivered, will retry next check" >> /var/log/takguard/restarts.log
+      # One line when the first try fails, then one every 30 minutes: it retries every minute
+      # and restarts.log is read by the console's recent-events views.
+      if [ "$FAIL_COUNT" -eq "$SUSTAINED_FAILS" ] || [ $(( FAIL_COUNT % 30 )) -eq 0 ]; then
+        echo "$(date): Relay tunnel down ($DETAIL, $FAIL_COUNT consecutive); alert NOT delivered, retrying every minute" >> /var/log/takguard/restarts.log
+      fi
     fi
   fi
 fi

@@ -123,7 +123,11 @@ TAK Server may still be functioning for local connections.
         fi
         echo "$(date): Network connectivity lost (Cloudflare and Google unreachable by ping and TCP, $FAIL_COUNT failures)" >> /var/log/takguard/restarts.log
       else
-        echo "$(date): Network connectivity lost ($FAIL_COUNT failures); alert NOT delivered, will retry next check" >> /var/log/takguard/restarts.log
+        # One line when the first try fails, then one every 30 minutes: it retries every minute
+        # and restarts.log is read by the console's recent-events views.
+        if [ "$FAIL_COUNT" -eq 3 ] || [ $(( FAIL_COUNT % 30 )) -eq 0 ]; then
+          echo "$(date): Network connectivity lost ($FAIL_COUNT failures); alert NOT delivered, retrying every minute" >> /var/log/takguard/restarts.log
+        fi
       fi
     fi
   fi

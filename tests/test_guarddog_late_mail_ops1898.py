@@ -307,3 +307,16 @@ def test_back_mails_say_minute_in_the_singular_and_under_a_minute(box):
     _set(box, 'network_down_since', int(time.time()) - 60)
     _run(box, 'tak-network-watch.sh', env={'NET_PING_RC': '0'})
     assert 'no internet for about 1 minute (' in _mail_body(box, 'TAK_Server_Network')
+
+
+def test_a_long_outage_adds_one_line_to_restarts_log_not_one_a_minute(box):
+    """The console reads restarts.log: 120 identical lines in a 2-hour outage would push real events out."""
+    _wg_conf(box)
+    _set(box, 'relay_fail_count', 2)
+    _set(box, 'network_fail_count', 2)
+    for _ in range(8):
+        _run(box, 'tak-relay-watch.sh', env={'STUB_HS_AGE': '900', 'SEND_RC': '3'})
+        _run(box, 'tak-network-watch.sh', env={'NET_PING_RC': '1', 'NET_TCP_RC': '1', 'SEND_RC': '3'})
+    lines = (box.log / 'restarts.log').read_text().splitlines()
+    assert len([ln for ln in lines if 'Relay tunnel down' in ln and 'NOT delivered' in ln]) == 1, lines
+    assert len([ln for ln in lines if 'Network connectivity lost' in ln and 'NOT delivered' in ln]) == 1, lines
