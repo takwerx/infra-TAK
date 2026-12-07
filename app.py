@@ -23862,7 +23862,7 @@ def guarddog_page():
         {'name': 'Auto-VACUUM', 'id': 'autovacuum', 'interval': 'Daily (3am)', 'desc': 'Checks dead tuple count daily. Runs VACUUM ANALYZE automatically if dead tuples exceed 1M. Prevents database bloat from data retention.'},
     ])
     guarddog_monitors_tak.extend([
-        {'name': 'OOM', 'id': 'oom', 'interval': '1 min', 'desc': 'Scans TAK Server messaging + API logs for OutOfMemoryError. Auto-restarts TAK Server and sends alert naming the process that tripped.'},
+        {'name': 'OOM', 'id': 'oom', 'interval': '1 min', 'desc': 'Scans TAK Server messaging + API logs for a Java heap OutOfMemoryError, and for a full Ignite data region (TAK 5.8 leaks Ignite cache memory for every client connection that closes, until TAK restarts). Auto-restarts TAK Server and sends an alert naming the process and the kind that tripped.'},
         {'name': 'Disk', 'id': 'disk', 'interval': '1 hour', 'desc': 'Checks root and TAK logs filesystem usage. Alert only when usage exceeds 80% (warning) or 90% (critical).'},
         {'name': 'Docker build-cache reclaim', 'id': 'buildcache', 'interval': 'Hourly', 'desc': 'Reclaims dead Docker BuildKit build cache (the disk that quietly fills from repeated CloudTAK/image rebuilds). At 70%+ root disk it prunes cache older than 7 days (keeps recent cache so rebuilds stay fast); at 80%+ (the disk warning) it reclaims ALL unused cache, removes images no container uses (skipped while an install or update is pulling/building), and trims the system journal. Caps the journal at 500 MB. Never touches containers, volumes, or images a container uses.'},
         {'name': 'Certificate', 'id': 'cert', 'interval': 'Daily', 'desc': 'Checks TAK Server Let\'s Encrypt JKS cert expiry. Auto-renewal runs at 35 days remaining. Alert fires at 25 days — meaning renewal failed and action is required.'},
@@ -32336,12 +32336,26 @@ def _monitor_health_check(monitor_id):
                 if tak_prefix:
                     # awk: track timestamped lines >= TAK start, count OOM in that window only
                     r = subprocess.run(
-                        f'awk -v s="{tak_prefix}" \'/^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}-/{{a=($0>=s)}} a&&/OutOfMemoryError/{{c++}} END{{print c+0}}\' "{log_path}" 2>/dev/null',
+                        f'awk -v s="{tak_prefix}" \'/^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}-/{{a=($0>=s)}} a&&/OutOfMemoryError|Out of memory in data region/{{c++}} END{{print c+0}}\' "{log_path}" 2>/dev/null',
                         shell=True, capture_output=True, text=True, timeout=10)
                 else:
                     r = subprocess.run(
-                        f'tail -n 10000 "{log_path}" | grep -c "OutOfMemoryError" 2>/dev/null',
+                        f'tail -n 10000 "{log_path}" | grep -cE "OutOfMemoryError|Out of memory in data region" 2>/dev/null',
                         shell=True, capture_output=True, text=True, timeout=5)
+                try:
+                    total += int(r.stdout.strip() or '0')
+                except ValueError:
+                    pass
+            # A full Ignite data region (TAK 5.8 connection-row leak) can also land in the
+            # -console logs, which TAK starts fresh on every start. Match only the error
+            # text: the JVM class-load log there names IgniteOutOfMemoryException (and
+            # java.lang.OutOfMemoryError) on every healthy start.
+            for log_path in ('/opt/tak/logs/takserver-messaging-console.log',
+                             '/opt/tak/logs/takserver-api-console.log'):
+                if not os.path.isfile(log_path):
+                    continue
+                r = subprocess.run(['grep', '-cF', 'Out of memory in data region', log_path],
+                                   capture_output=True, text=True, timeout=10)
                 try:
                     total += int(r.stdout.strip() or '0')
                 except ValueError:
