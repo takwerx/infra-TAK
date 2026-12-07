@@ -463,6 +463,8 @@ def test_as_root_the_script_uses_fixed_places_and_writes_as_the_console_user():
     assert 'RESET_PW_ROOT_COPY_DIR' in guard and 'RESET_PW_PYTHON' in guard
     assert 'RESET_PW_' not in text.replace(guard[:guard.index('\nfi\n')], '')   # nowhere else
     assert '"$PYTHON" -I -c' in text
-    assert 'runuser -u "$CONSOLE_USER" -- /bin/sh -c "$WRITE_AUTH" sh "$CONFIG_DIR"' in text
+    # as the console user, in its own session, with no terminal on any descriptor
+    assert ('WRITE_OUT=$(printf \'%s\\n\' "$AUTH_JSON" | setsid -w runuser -u "$CONSOLE_USER" -- \\\n'
+            '        /bin/sh -c "$WRITE_AUTH" sh "$CONFIG_DIR" 2>&1) || WRITE_RC=$?') in text
     assert 'if [ "$(id -u)" = 0 ] && [ "$CONSOLE_USER" != root ]; then' in text
     assert 'generate_password_hash' not in text and 'werkzeug.security' not in text

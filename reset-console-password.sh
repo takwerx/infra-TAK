@@ -87,8 +87,8 @@ if [ "$(id -u)" = 0 ] && [ "$CONSOLE_USER" != root ]; then
         echo "Error: the console service runs as '$CONSOLE_USER', but this box has no such user."
         exit 1
     fi
-    if ! command -v runuser >/dev/null 2>&1; then
-        echo "Error: 'runuser' was not found (package util-linux). It is needed to write the password file as '$CONSOLE_USER'."
+    if ! command -v runuser >/dev/null 2>&1 || ! command -v setsid >/dev/null 2>&1; then
+        echo "Error: 'runuser' or 'setsid' was not found (package util-linux). They are needed to write the password file as '$CONSOLE_USER'."
         exit 1
     fi
     AS_CONSOLE_USER=1
@@ -157,15 +157,21 @@ mkdir -p "$d" && chmod 700 "$d" || exit 1
 rm -f "$d/.auth.json.new" || exit 1
 cat > "$d/.auth.json.new" || exit 1
 chmod 600 "$d/.auth.json.new" && mv -f "$d/.auth.json.new" "$d/auth.json"'
-write_auth() {
-    if [ "$AS_CONSOLE_USER" = 1 ]; then
-        runuser -u "$CONSOLE_USER" -- /bin/sh -c "$WRITE_AUTH" sh "$CONFIG_DIR"
-    else
-        /bin/sh -c "$WRITE_AUTH" sh "$CONFIG_DIR"
-    fi
-}
-if ! printf '{\n    "password_hash": "%s",\n    "password_min_len_ok": true,\n    "created": "%s"\n}\n' \
-        "$PASS_HASH" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" | write_auth; then
+AUTH_JSON=$(printf '{\n    "password_hash": "%s",\n    "password_min_len_ok": true,\n    "created": "%s"\n}' \
+    "$PASS_HASH" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')")
+WRITE_RC=0
+if [ "$AS_CONSOLE_USER" = 1 ]; then
+    # The console user's process gets its own session and no terminal on any
+    # descriptor (stdin, stdout and stderr are pipes here): it never shares the
+    # terminal root types into.
+    WRITE_OUT=$(printf '%s\n' "$AUTH_JSON" | setsid -w runuser -u "$CONSOLE_USER" -- \
+        /bin/sh -c "$WRITE_AUTH" sh "$CONFIG_DIR" 2>&1) || WRITE_RC=$?
+else
+    WRITE_OUT=$(printf '%s\n' "$AUTH_JSON" | /bin/sh -c "$WRITE_AUTH" sh "$CONFIG_DIR" 2>&1) || WRITE_RC=$?
+fi
+unset AUTH_JSON PASS_HASH
+if [ "$WRITE_RC" != 0 ]; then
+    [ -z "$WRITE_OUT" ] || echo "$WRITE_OUT"
     echo "Error: could not write $CONFIG_DIR/auth.json. The password was not changed."
     exit 1
 fi

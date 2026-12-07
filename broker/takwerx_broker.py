@@ -8934,7 +8934,7 @@ def _fix_tree_perms(top):
     os.chmod(top, 0o755)
 
 
-def _src_unpack(commit, want, tmp):
+def _src_unpack(commit, want, tmp, timeout=900):
     """Unpack the paths of `want` that `commit` has from root's mirror into `tmp`,
     root-owned 0755/0644. Returns the paths it unpacked (a path the commit does not
     have is left out: an older commit has fewer). Raises Denied."""
@@ -8945,7 +8945,7 @@ def _src_unpack(commit, want, tmp):
         return paths
     tar = os.path.join(tmp, '.src.tar')
     _src_ok(_src_git(['archive', '--format=tar', '-o', tar, commit, '--'] + paths,
-                     timeout=900), 'git archive')
+                     timeout=timeout), 'git archive')
     tarbin = shutil.which('tar', path=BROKER_TRUSTED_PATH) or 'tar'
     r = subprocess.run([tarbin, '-x', '-f', tar, '-C', tmp, '--no-same-owner',
                         '--no-same-permissions'], capture_output=True, text=True,
@@ -9033,7 +9033,9 @@ def _root_complete_tree(log=None):
             if _src_git(['cat-file', '-e', commit + '^{commit}']).returncode != 0:
                 raise Denied(f"commit {commit[:12]} is not in root's copy of the source")
             tmp = tempfile.mkdtemp(prefix='.new-', dir=ROOT_CODE_DIR)
-            paths = _src_unpack(commit, missing, tmp)
+            # a short wait: this holds _ROOT_LOCK, and an update must not queue long
+            # behind it when GitHub does not answer
+            paths = _src_unpack(commit, missing, tmp, timeout=180)
             for x in paths:
                 parent = os.path.dirname(os.path.join(dest, x))
                 if os.path.islink(parent):
