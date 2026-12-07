@@ -228,6 +228,17 @@ What the Connect card on the Authentik page relies on. Read from the Authentik 2
 - Security advisory GHSA-jw8g-8f5p-9pwm (critical, Nov 25, 2026): on an older Authentik a policy that errors can let a flow stage be skipped. Fixed in 2026.8.7 and 2026.5.9. Connect refuses older versions.
 - Not verified: Google 2-Step Verification applied to "Sign in with Google" in another app (Google's docs say nothing); Authentik cannot see it, so it is never counted as our second step. Authentik older than 2026.8.7. Two Google accounts on one user (upstream goauthentik#25331: a redirect, not a clear error).
 
+## keytool: a password on stdin instead of `-storepass` (ops #1530)
+
+Official: keytool takes `-storepass:env NAME` and `-storepass:file FILE` besides a plain value, and prompts when no password option is given (JDK 17 keytool documentation). A plain `-storepass VALUE` is readable by every local account in `ps`. What the prompt does on a pipe, ✅ verified Sun Dec 6, 2026 with the JDK 17 keytool on the Studio (`work/ops/1530-notes/kt-stdin/probe.sh`; to be seen again on a TAK Server box):
+- With no console (a pipe), keytool reads each prompt's answer as one line of stdin. Quotes, spaces, `$`, `|` and backticks in the line are taken as they are.
+- An existing store: one line. A NEW store: the same line twice ("Re-enter new password"). `-importkeystore`: the destination first (twice when it is new), then the source. Extra lines are never read.
+- A short input for a NEW store does not fail: keytool prints "Too many failures - try later", makes no file, and exits 0. Check that the file exists afterwards.
+- A wrong password for an existing store exits 1. An EMPTY stdin for `-list` lists the store with no integrity check and exits 0.
+- A password under 6 characters is refused for a new store either way.
+- The prompts go to stderr, so `keytool -list` output on stdout parses as before.
+- `docker exec` and `docker run` pass stdin only with `-i`. `runuser` and `sudo` pass it as is. `-storepass:file /dev/stdin` was not used: after `runuser` drops to `tak`, re-opening a pipe through /dev/stdin can be refused (assumed, not tested).
+
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 
 Written for the stack audit (ops #1311, after the 10.4.8 redis crash loop, infra-TAK #759). The rule (maintainer rule, Thu Nov 26, 2026): before a change ships, list the customer states it can meet and prove each on a box that really has that state, with data written by the NEWEST upstream version. This table is the list. The T&E and the update-path matrix (ops #1309, ops #1308) copy rows from it.
