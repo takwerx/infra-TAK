@@ -113,6 +113,41 @@ ap_capable(){
     iw list 2>/dev/null | awk '/Supported interface modes/{f=1} f&&/\* AP$/{print;exit}' | grep -q AP
 }
 
+# Run a command with a time limit when the box has `timeout` (macOS test hosts do not).
+_limit(){ if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi; }
+
+# NetworkManager box: hand the radio back and make NM join a saved network again.
+#
+# ops #1898 (nuc, Rocky 9, Mon Dec 7 2026): the hotspot came up at 2:20 AM (no internet) and
+# was stopped at 4:13 AM when internet returned. After that NetworkManager showed wlp1s0 as
+# "disconnected: Device disconnected by user or client" and never tried OXFORD or AJ N20
+# again, though both were in range and autoconnect was yes. start_ap runs `nmcli device
+# disconnect`, and stop ran `nmcli connection down`, so NM reads both as the user's wish
+# and leaves the radio alone until someone asks it to connect. "NM re-autoconnects on its
+# own" was wrong. Ask it: clear the block, then connect the best saved profile, a few times
+# because the radio needs a moment after the AP is gone. Every step is time-limited so
+# `stop` always ends. If no saved network is in range yet, NM keeps scanning on its own.
+nm_rejoin_client(){
+    nmcli connection down takwerx-hotspot 2>/dev/null || true
+    # Gone for good: a leftover profile must never be picked as the best wifi connection
+    # (start_ap writes it again, with a fresh key, on the next start).
+    nmcli connection delete takwerx-hotspot 2>/dev/null || true
+    nmcli radio wifi on 2>/dev/null || true
+    [ -n "$IFACE" ] || return 0
+    nmcli device set "$IFACE" autoconnect yes 2>/dev/null || true
+    _n=1
+    while [ "$_n" -le 3 ]; do
+        if _limit 20 nmcli -w 12 device connect "$IFACE" >>"$LOG" 2>&1; then
+            log "restore_client: wifi rejoined a saved network (try $_n)"
+            return 0
+        fi
+        sleep 3 || true
+        _n=$((_n + 1))
+    done
+    log "restore_client: no saved wifi joined after 3 tries (none in range?); NetworkManager keeps scanning"
+    return 0
+}
+
 # ---- restore the client (the never-strand path) -----------------------------
 restore_client(){
     log "restore_client: handing radio back to the client stack"
@@ -151,9 +186,7 @@ restore_client(){
         ip link set "$IFACE" down 2>/dev/null
     fi
     if have_nm; then
-        nmcli connection down takwerx-hotspot 2>/dev/null
-        nmcli radio wifi on 2>/dev/null
-        # NM re-autoconnects known profiles on its own.
+        nm_rejoin_client
     else
         [ -n "$IFACE" ] && ip link set "$IFACE" up 2>/dev/null
         # Bring the global D-Bus wpa_supplicant back (stopped in start_ap so it could

@@ -11,9 +11,20 @@
 # 1.1.1.1:443 and 8.8.8.8:53. Any one of the four working means "online". Only when
 # ICMP and TCP both fail is it counted as an outage.
 
+# A box that was off or rebooted after the outage began was not "down" for that time: count
+# from boot at the earliest (the state files survive a reboot). Prints the epoch to use.
+_since_or_boot(){
+  _up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+  case "$_up" in ''|*[!0-9]*) echo "$1"; return ;; esac
+  _boot=$(( $(date +%s) - _up ))
+  if [ "$1" -lt "$_boot" ]; then echo "$_boot"; else echo "$1"; fi
+}
+
 SERVER_IDENTIFIER=$(cat /opt/tak-guarddog/server_identifier 2>/dev/null || echo "$(hostname)")
 ALERT_SENT_FILE="/var/lib/takguard/network_alert_sent"
 FAIL_COUNT_FILE="/var/lib/takguard/network_fail_count"
+# ops #1898: when this outage began (epoch seconds), so the "internet is back" mail can say how long.
+DOWN_SINCE_FILE="/var/lib/takguard/network_down_since"
 
 # Same probe as gd_tcp_up() in _gd-tak-lib.sh, inlined so this watcher has no
 # dependency on the lib (which reads TAK topology at source time). RHEL has no `nc` by
@@ -57,11 +68,10 @@ if [ "$CLOUDFLARE_UP" = false ] && [ "$GOOGLE_UP" = false ]; then
     FAIL_COUNT=1
   fi
   echo "$FAIL_COUNT" > "$FAIL_COUNT_FILE"
+  [ -s "$DOWN_SINCE_FILE" ] || date +%s > "$DOWN_SINCE_FILE"
   
   if [ "$FAIL_COUNT" -ge 3 ]; then
     if [ ! -f "$ALERT_SENT_FILE" ] || [ "$(find $ALERT_SENT_FILE -mmin +60 2>/dev/null)" ]; then
-      touch "$ALERT_SENT_FILE"
-      
       TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
       
       SUBJ="TAK Server Network Alert on $SERVER_IDENTIFIER"
@@ -91,18 +101,68 @@ Check network status:
 TAK Server may still be functioning for local connections.
 "
 
-      echo -e "$BODY" | /opt/tak-guarddog/send-alert-email.sh "$SUBJ" "ALERT_EMAIL_PLACEHOLDER"
-      if [ -f /opt/tak-guarddog/sms_send.sh ]; then
-        TMPF="$(mktemp /tmp/gd-sms.XXXXXX)"
-        printf '%s' "$BODY" > "$TMPF"
-        /opt/tak-guarddog/sms_send.sh "$SUBJ" "$TMPF" 2>/dev/null || true
-        rm -f "$TMPF"
-      fi
+      # ops #1898: close the once-per-outage gate ONLY when the console took the mail
+      # (exit 0), as tak-cloudtak-watch.sh does (v10.1.58 W13). It used to be touched before
+      # the send, so a mail the console did not answer in time was marked sent and lost for
+      # an hour. The SMS follows the same gate: one SMS per outage.
       mkdir -p /var/log/takguard
-      echo "$(date): Network connectivity lost (Cloudflare and Google unreachable by ping and TCP, $FAIL_COUNT failures)" >> /var/log/takguard/restarts.log
+      if echo -e "$BODY" | /opt/tak-guarddog/send-alert-email.sh "$SUBJ" "ALERT_EMAIL_PLACEHOLDER"; then
+        touch "$ALERT_SENT_FILE"
+        if [ -f /opt/tak-guarddog/sms_send.sh ]; then
+          TMPF="$(mktemp /tmp/gd-sms.XXXXXX)"
+          printf '%s' "$BODY" > "$TMPF"
+          /opt/tak-guarddog/sms_send.sh "$SUBJ" "$TMPF" 2>/dev/null || true
+          rm -f "$TMPF"
+        fi
+        echo "$(date): Network connectivity lost (Cloudflare and Google unreachable by ping and TCP, $FAIL_COUNT failures)" >> /var/log/takguard/restarts.log
+      else
+        echo "$(date): Network connectivity lost ($FAIL_COUNT failures); alert NOT delivered, will retry next check" >> /var/log/takguard/restarts.log
+      fi
     fi
   fi
 else
-  rm -f "$FAIL_COUNT_FILE"
-  rm -f "$ALERT_SENT_FILE"
+  # Back online. ops #1898: if the outage lasted long enough to alert on (3 failed checks), say
+  # when it began and how long it lasted, once. Before this the watcher cleared its files and
+  # said nothing, so a box that was offline for two hours (nuc, Dec 7 2026) sent no "back" word.
+  PREV_FAILS=$(cat "$FAIL_COUNT_FILE" 2>/dev/null)
+  case "$PREV_FAILS" in ''|*[!0-9]*) PREV_FAILS=0 ;; esac
+  DOWN_SINCE=$(cat "$DOWN_SINCE_FILE" 2>/dev/null)
+  case "$DOWN_SINCE" in ''|*[!0-9]*) DOWN_SINCE="" ;; esac
+  [ -n "$DOWN_SINCE" ] && DOWN_SINCE=$(_since_or_boot "$DOWN_SINCE")
+  SAW_ALERT=0; [ -f "$ALERT_SENT_FILE" ] && SAW_ALERT=1
+  rm -f "$FAIL_COUNT_FILE" "$DOWN_SINCE_FILE" "$ALERT_SENT_FILE"
+  # Only an outage THIS script saw begin (down_since recorded): the stale count of an older
+  # version (ops #667: 215072, an old alert-sent marker) must not turn into a "back" mail.
+  if [ -n "$DOWN_SINCE" ] && { [ "$SAW_ALERT" = 1 ] || [ "$PREV_FAILS" -ge 3 ]; }; then
+    NOW_EPOCH=$(date +%s)
+    TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    if [ -n "$DOWN_SINCE" ] && [ "$DOWN_SINCE" -le "$NOW_EPOCH" ]; then
+      DOWN_MIN=$(( (NOW_EPOCH - DOWN_SINCE + 30) / 60 ))
+      DOWN_LINE="The box had no internet for about ${DOWN_MIN} minutes (from $(date -u -d "@$DOWN_SINCE" '+%H:%M' 2>/dev/null || echo '?') to $(date -u '+%H:%M') UTC)."
+    else
+      DOWN_LINE="The box had no internet for at least ${PREV_FAILS} minutes (the start time was not recorded)."
+    fi
+    SUBJ="TAK Server Network RECOVERED on $SERVER_IDENTIFIER"
+    BODY="The server can reach the internet again.
+
+$DOWN_LINE
+
+Server: $SERVER_IDENTIFIER
+Time (UTC): $TS
+
+No action needed.
+
+If a \"Network Alert\" mail arrived late, that is why: while the box has no internet it
+cannot send mail. It sends what it held as soon as the internet is back.
+"
+    echo -e "$BODY" | /opt/tak-guarddog/send-alert-email.sh "$SUBJ" "ALERT_EMAIL_PLACEHOLDER"
+    if [ -f /opt/tak-guarddog/sms_send.sh ]; then
+      TMPF="$(mktemp /tmp/gd-sms.XXXXXX)"
+      printf '%s' "$BODY" > "$TMPF"
+      /opt/tak-guarddog/sms_send.sh "$SUBJ" "$TMPF" 2>/dev/null || true
+      rm -f "$TMPF"
+    fi
+    mkdir -p /var/log/takguard
+    echo "$(date): Network connectivity restored after ${DOWN_MIN:-?} min" >> /var/log/takguard/restarts.log
+  fi
 fi
