@@ -90523,6 +90523,21 @@ _TAK_API_CHECK_RETRY_MAX_S = 60
 # has looked other users up for this long, which clears those windows and still leaves the
 # rest of the 5 min wait for the test8 case above (never recovers).
 _TAK_API_CHECK_STUCK_S = 180
+# ops #1611 (Authentik Update button, ~1 press in 5 on a busy TAK): the API keeps a pooled LDAP
+# connection that Docker accepted and closed in the 1 to 2 s before the new outpost listened.
+# Every later `groups/all` then fails inside TAK at once (`CommunicationException: connection
+# closed`, swallowed): HTTP 200, no groups, in about 1 ms, and not one search reaches LDAP. Only
+# `systemctl restart takserver-api` clears it. The heal used to wait the full 5 min for TAK to
+# get better before it restarted the API; in this state it never does. A healthy press looks
+# different: the probe log of 16 real presses shows an empty-but-fast answer for 35 to 61 s
+# right after the outpost starts, then about 17 s of hang, then groups. So the shortcut is
+# only believed after this much steady proof, all of it needed:
+_TAK_API_FAST_EMPTY_S = 2            # "fast" = groups/all answered 200 with no groups in under this
+_TAK_API_FAST_STUCK_S = 60           # ... on every login for this long (and at least a round of logins)
+_TAK_API_FAST_STUCK_BLIND_S = 150    # same, when the outpost log can't say whether TAK asks LDAP
+_TAK_API_FAST_STUCK_AGE_S = 210      # and the local outpost has been up this long: longer than the longest self-heal
+#                                      seen (204 s, ops #316 test6) and than the 3 min settle wait plus the 60 s proof
+#                                      take on a real press, so on the real path it never adds time
 
 
 def _ldap_outpost_tak_searches(since):
@@ -90577,6 +90592,38 @@ def _tak_api_check_stuck(cn, since, logins):
     sent = f"sent only {mine} for {cn} (from its own devices?)" if mine else f"sent none for {cn}"
     return 'stuck', (f"TAK looks other users up in LDAP ({len(others)} search(es)) but {sent} "
                      f"in {len(after)} login(s) over {int(after[-1] - first)}s")
+
+
+def _tak_api_fast_stuck(cn, since, n_logins):
+    """ops #1611: is TAK's API stuck on a dead pooled LDAP connection? `since` = epoch of the first
+    login of the unbroken run of fast empty `groups/all` answers (`_TAK_API_FAST_EMPTY_S`),
+    `n_logins` = how many logins that run holds. Returns (path, why); path 'stuck' = restart
+    only TAK's API process now; anything else = keep waiting (the usual 5 min).
+    How it tells a stuck API from a healthy press that is still settling: a healthy press shows
+    empty answers for 35 to 61 s and then a hang, never an empty answer that lasts, and TAK looks
+    the user up in LDAP again as soon as it recovers. Stuck needs ALL of: a full round of logins,
+    every one fast and empty, for `_TAK_API_FAST_STUCK_S`; not one LDAP search for the user in the
+    outpost log in that time (when that log can't be read: the longer
+    `_TAK_API_FAST_STUCK_BLIND_S`); and the local outpost up for `_TAK_API_FAST_STUCK_AGE_S`."""
+    now = time.time()
+    seen = _ldap_outpost_tak_searches(since)
+    blind = seen is None
+    need = _TAK_API_FAST_STUCK_BLIND_S if blind else _TAK_API_FAST_STUCK_S
+    held = now - since
+    mine = 0 if blind else sum(1 for _, u in seen if u == cn.lower())
+    if mine:    # TAK asks LDAP for the user: not the dead-connection state, whatever the time
+        return 'asking', f"TAK is looking {cn} up in LDAP ({mine} search(es) since the empty answers began)"
+    if n_logins < _TAK_API_CHECK_TRIES or held < need:
+        return 'young', (f"{cn} has had empty answers on {n_logins} login(s) over {int(held)}s, "
+                         f"not yet the {need}s that mean stuck")
+    ldap_start = _docker_started_epoch('authentik-ldap-1')
+    if ldap_start is not None and now - ldap_start < _TAK_API_FAST_STUCK_AGE_S:
+        return 'young', (f"the LDAP outpost started only {int(now - ldap_start)}s ago, a healthy TAK can "
+                         f"still be settling")
+    return 'stuck', (f"TAK's API answered {n_logins} login(s) over {int(held)}s with no groups in under "
+                     f"{_TAK_API_FAST_EMPTY_S}s each, "
+                     + ("and no LDAP search was sent for the user" if not blind
+                        else "and the outpost log can't be read to see whether it asked LDAP"))
 
 
 def _tak_user_leaf_cert(cn, workdir):
@@ -90646,9 +90693,11 @@ def _tak_user_marti_req(cert, key, url, method='GET', timeout=20):
     return code, data
 
 
-def _tak_api_user_check_once(cn, ldap_groups):
+def _tak_api_user_check_once(cn, ldap_groups, timing=None):
     """One HTTPS login as `cn` (see `_tak_api_user_check`). Returns (verdict, summary);
-    verdict 'nocert' = no test cert could be made (trying again won't change that)."""
+    verdict 'nocert' = no test cert could be made (trying again won't change that).
+    `timing` (a dict, ops #1611) is filled with `fast_empty`: groups/all answered HTTP 200
+    with none of the user's groups in under `_TAK_API_FAST_EMPTY_S`."""
     workdir = tempfile.mkdtemp(prefix='tak-api-check-')
     try:
         try:
@@ -90659,12 +90708,16 @@ def _tak_api_user_check_once(cn, ldap_groups):
         def req(path, method='GET'):
             return _tak_user_marti_req(cert, key, f'{_TAK_MARTI_API}/{path}', method)
 
+        t_groups = time.time()
         code, data = req('groups/all')
+        took = time.time() - t_groups
         if code == 0 or code >= 500:
             return 'unknown', f"TAK's API didn't answer {cn}'s groups/all ({f'HTTP {code}' if code else 'no answer'})"
         rows = data.get('data') if code == 200 and isinstance(data, dict) else None
         got = {g.get('name') for g in (rows or []) if isinstance(g, dict)} - {'__ANON__', None, ''}
         have = sorted(got & set(ldap_groups))
+        if timing is not None:
+            timing['fast_empty'] = bool(code == 200 and not have and took < _TAK_API_FAST_EMPTY_S)
         if not have:
             return 'broken', (f"TAK's API gave {cn} {'no groups' if code == 200 else f'HTTP {code}'} on "
                               f"groups/all, while LDAP gives {len(ldap_groups)} ({', '.join(sorted(ldap_groups)[:5])})")
@@ -90697,7 +90750,7 @@ def _tak_api_user_check_once(cn, ldap_groups):
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-def _tak_api_user_check(plog, tag, ldap_pass, wait_s=_TAK_API_CHECK_WAIT_S, early=False):
+def _tak_api_user_check(plog, tag, ldap_pass, wait_s=_TAK_API_CHECK_WAIT_S, early=False, fast_stuck=False):
     """Does TAK's HTTPS/API side give cert users their LDAP groups? (ops #139)
 
     Picks a real non-admin LDAP user with a read/write TAK group (one connected right now if
@@ -90710,6 +90763,9 @@ def _tak_api_user_check(plog, tag, ldap_pass, wait_s=_TAK_API_CHECK_WAIT_S, earl
     past one dead pooled LDAP connection, ops #158); failed rounds are retried, backing
     off, for up to `wait_s`. `early`: from round 2 on, stop waiting as soon as TAK is
     plainly not asking LDAP for the user while it asks for others (`_tak_api_check_stuck`).
+    `fast_stuck` (ops #1611): stop waiting as soon as TAK's API plainly sits on a dead pooled LDAP
+    connection (`_tak_api_fast_stuck`: steady fast empty answers, no LDAP search for the user), so
+    the caller can restart only the API process. Never set together with `early`.
     Returns (verdict, summary): 'ok'; 'broken' (TAK's API gave the user no groups, or
     refused the list or the create, while LDAP gives it groups); 'unknown' (no user to
     check with, or the cert or the API couldn't be used)."""
@@ -90741,11 +90797,21 @@ def _tak_api_user_check(plog, tag, ldap_pass, wait_s=_TAK_API_CHECK_WAIT_S, earl
     t0 = time.time()
     delay, rnd = _TAK_API_CHECK_RETRY_S, 0
     logins, said = [], None
+    fast_since, fast_n = None, 0      # ops #1611: the unbroken run of fast empty answers so far
     while True:
         rnd += 1
+        fast_path = None
         for n in range(1, _TAK_API_CHECK_TRIES + 1):
             logins.append(time.time())
-            verdict, summary = _tak_api_user_check_once(cn, ldap_groups)
+            timing = {}
+            verdict, summary = _tak_api_user_check_once(cn, ldap_groups, timing)
+            if fast_stuck:
+                if verdict == 'broken' and timing.get('fast_empty'):
+                    if fast_since is None:
+                        fast_since, fast_n = logins[-1], 0
+                    fast_n += 1
+                else:
+                    fast_since, fast_n = None, 0     # a slow answer, a hang or any group ends the run
             if verdict != 'broken':
                 break   # ok, or the API / cert can't be used: logging in again right away won't help
         if verdict == 'ok':
@@ -90763,12 +90829,24 @@ def _tak_api_user_check(plog, tag, ldap_pass, wait_s=_TAK_API_CHECK_WAIT_S, earl
             if path != said:
                 plog(f"  {tag}: HTTPS check round {rnd}: {why} — keeping the {wait_s}s wait")
                 said = path
+        if fast_stuck and verdict == 'broken' and fast_since is not None:
+            path, why = _tak_api_fast_stuck(cn, fast_since, fast_n)
+            if path == 'stuck':
+                plog(f"  {tag}: HTTPS check round {rnd}: {why} — not waiting the rest of the {wait_s}s, "
+                     f"TAK's API process needs a restart")
+                return verdict, f"{summary}; {why}"
+            if path != said:
+                plog(f"  {tag}: HTTPS check round {rnd}: {why} — keeping the {wait_s}s wait")
+                said = path
+            fast_path = path
         left = wait_s - (time.time() - t0)
         if left <= 0:
             if early:
                 plog(f"  {tag}: HTTPS check: still no groups for {cn} after the full {wait_s}s wait")
             return verdict, summary
         wait = int(min(delay, left))
+        if fast_path == 'young':
+            wait = min(wait, _TAK_API_CHECK_RETRY_S)   # steady proof needs rounds close together
         plog(f"  {tag}: HTTPS check round {rnd} ({n} login(s)): {summary} — trying again in {wait}s")
         time.sleep(wait)
         delay = min(delay * 2, _TAK_API_CHECK_RETRY_MAX_S)
@@ -90796,6 +90874,17 @@ def _tak_api_only_restart(plog, tag, ldap_pass):
     # The API needs about 250 to 300 s to give groups again (test12 248 s, cloud box 301 s), so the usual
     # 300 s check wait would pass or fail on a second. Wait as long as the API-only restart allows.
     return _tak_api_user_check(plog, tag, ldap_pass, wait_s=_TAK_API_ONLY_RESTART_WAIT_S)
+
+
+def _tak_api_restart_due(st, must_restart, since=None):
+    """ops #1039 / #1611: may the heal restart only TAK's API process now? Native TAK only, never when
+    TAK itself must restart, and once per episode (an episode starts at `https_broken_since`).
+    `since` = that start, or now when there is none yet."""
+    if _tak_is_container() or must_restart:
+        return False
+    if since is None:
+        since = float(st.get('https_broken_since') or 0) or time.time()
+    return float((load_settings().get('tak_ldap_recycle') or {}).get('https_api_restart_epoch') or 0) < since
 
 
 def _tak_ldap_recycle_request(reason, need_groups=True, restart=False, restart_if_young=False):
@@ -91121,8 +91210,13 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
             sessions = _tak_client_sessions()
             grouped = None if sessions is None else sum(1 for x in sessions if x['groups'])
             # ops #139: the 8089 connections say nothing about TAK's HTTPS side; check it too.
+            # ops #1611: with clients connected, the next step for a broken HTTPS side is an API-only
+            # restart. So the check does not wait the full 5 min for a TAK API that sits on a dead
+            # pooled LDAP connection: it stops once that is plain (`_tak_api_fast_stuck`).
             try:
-                api_verdict, api_summary = _tak_api_user_check(plog, tag, ldap_pass, early=grouped == 0)
+                api_verdict, api_summary = _tak_api_user_check(
+                    plog, tag, ldap_pass, early=grouped == 0,
+                    fast_stuck=grouped != 0 and _tak_api_restart_due(st, must_restart))
             except Exception as e:
                 api_verdict, api_summary = 'unknown', f"HTTPS check error: {str(e)[:120]}"
             outcome ='clients healed, no restart' if verdict == 'healed' else 'clients fine, no restart'
@@ -91143,8 +91237,7 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
                 broken_for = time.time() - since
                 # ops #1039: the HTTPS check above already waited its full time. Restart only TAK's
                 # API process once per episode (8089 clients stay connected) before the long wait.
-                if (not _tak_is_container() and not must_restart
-                        and float((load_settings().get('tak_ldap_recycle') or {}).get('https_api_restart_epoch') or 0) < since):
+                if _tak_api_restart_due(st, must_restart, since):
                     try:
                         _s = load_settings()
                         _c = dict(_s.get('tak_ldap_recycle') or {})
