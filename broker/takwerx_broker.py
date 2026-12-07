@@ -6917,10 +6917,12 @@ def _access_sshd_probe(listen, wait=15.0):
         host = host.strip('[]')
         if not port.isdigit():
             continue
-        if host in ('0.0.0.0', ''):
-            host = '127.0.0.1'
-        elif host == '::':
-            host = '::1'
+        try:
+            ip = ipaddress.ip_address(host) if host else None
+        except ValueError:
+            ip = None                          # a host name: connect to it as it is
+        if not host or (ip is not None and ip.is_unspecified):
+            host = '::1' if (ip is not None and ip.version == 6) else '127.0.0.1'   # the wildcard: ask on loopback
         targets.append((host, int(port)))
     last = 'no listen address'
     deadline = time.monotonic() + wait
