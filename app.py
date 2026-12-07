@@ -11600,6 +11600,8 @@ def _diag_section_connectivity(settings):
                 ips = sorted({a[4][0] for a in socket.getaddrinfo(host, None, socket.AF_INET)})
                 if not sip or sip in ips:
                     note = ''
+                elif _relay_public_ip(settings) in ips:      # GH #956
+                    note = "   (this box's relay address)"
                 elif _box_local_ipv4s().intersection(ips):
                     note = "   (this box's own address: split-horizon DNS)"
                 else:
@@ -42207,13 +42209,35 @@ def _dns_precheck_hosts(settings, modules):
     return hosts
 
 
-def _dns_precheck_message(blocking, server_ip):
+def _relay_public_ip(settings):
+    """The public address that reaches THIS box through its relay, or '' with no relay.
+
+    GH #956: behind a relay the A records point at the relay, not at server_ip (the box's
+    own cloud address), and the relay forwards 80/443 to the box, so Let's Encrypt works.
+    A box that shares a relay (slot 2+, ops #1495) has its own public address there
+    (`public_ip`); the relay's main address (`anchor_ip`) reaches box 1, never this one.
+    Boxes connected before 10.4.13 saved only `anchor_ip`. Same rule as the relay status
+    card. A hand-edited value that is not an IP address counts as no relay."""
+    anchor = (settings or {}).get('connectivity_anchor')
+    if not isinstance(anchor, dict) or not anchor.get('anchor_ip'):
+        return ''
+    ip = str(anchor.get('public_ip') or anchor.get('anchor_ip') or '').strip()
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        return ''
+    return ip
+
+
+def _dns_precheck_message(blocking, server_ip, relay_ip=''):
     lines = []
+    target = relay_ip or server_ip
+    where = f"this server's relay is {relay_ip}" if relay_ip else f"this server is {server_ip}"
     for r in blocking:
         if r['status'] == 'mismatch':
-            lines.append(f"{r['host']} points to {', '.join(r['ips'])}, but this server is {server_ip}.")
+            lines.append(f"{r['host']} points to {', '.join(r['ips'])}, but {where}.")
         else:
-            lines.append(f"{r['host']} has no DNS A record. Create one pointing to {server_ip}.")
+            lines.append(f"{r['host']} has no DNS A record. Create one pointing to {target}.")
     lines.append(f"Fix the A record{'s' if len(blocking) > 1 else ''} at your DNS provider, "
                  "wait a few minutes, then press Retry.")
     return '\n'.join(lines)
@@ -42226,9 +42250,12 @@ def _dns_precheck(settings, modules, resolve=None, timeout=DNS_PRECHECK_TIMEOUT,
     unknown server_ip, is reported but never blocks — neither says the record is wrong.
     A name that resolves to an address on this box's own NIC (status 'local') is split-horizon
     DNS: the router answers LAN clients with the private address while public DNS, which is
-    what Let's Encrypt reads, keeps the public one. That is not a mismatch (GH #434)."""
+    what Let's Encrypt reads, keeps the public one. That is not a mismatch (GH #434).
+    A name that resolves to this box's relay address (status 'relay') is how a relayed box
+    is reached from the internet. That is not a mismatch either (GH #956)."""
     resolve = resolve or _dns_resolve_ipv4
     sip = str(settings.get('server_ip') or '').strip()
+    relay_ip = _relay_public_ip(settings)
     hosts = _dns_precheck_hosts(settings, modules)
     answers = {}
 
@@ -42248,6 +42275,8 @@ def _dns_precheck(settings, modules, resolve=None, timeout=DNS_PRECHECK_TIMEOUT,
             status = 'missing'
         elif problem:
             status = 'error'
+        elif relay_ip and relay_ip in ips:
+            status = 'relay'
         elif not sip:
             status = 'unknown'
         elif sip in ips:
@@ -42259,9 +42288,9 @@ def _dns_precheck(settings, modules, resolve=None, timeout=DNS_PRECHECK_TIMEOUT,
         rows.append({'host': host, 'needed': needed, 'ips': ips, 'status': status,
                      'error': problem if status == 'error' else ''})
     blocking = [r for r in rows if r['needed'] and r['status'] in ('missing', 'mismatch')]
-    return {'ok': not blocking, 'server_ip': sip, 'hosts': rows,
+    return {'ok': not blocking, 'server_ip': sip, 'relay_ip': relay_ip, 'hosts': rows,
             'problems': [r['host'] for r in blocking],
-            'message': _dns_precheck_message(blocking, sip) if blocking else ''}
+            'message': _dns_precheck_message(blocking, sip, relay_ip) if blocking else ''}
 
 
 def _dns_precheck_gate(settings, data, ssl_mode=None):

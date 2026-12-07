@@ -28,6 +28,7 @@ against stubs: the code under test is the shipped text.
 """
 
 import ast
+import ipaddress
 import pathlib
 import re
 import shutil
@@ -67,14 +68,14 @@ class _Blocked:
 
 def _load(installed=()):
     ns = {
-        'socket': socket, 'threading': threading, 'time': time,
+        'socket': socket, 'threading': threading, 'time': time, 'ipaddress': ipaddress,
         'jsonify': _Blocked,
         'detect_modules': lambda fresh=False: {m: {'installed': True} for m in installed},
         # The real address list is the test machine's own; the split-horizon tests below pass local_ips.
         '_box_local_ipv4s': lambda: set(),
     }
     for name in ('SERVICE_DOMAIN_DEFAULTS', '_get_service_domain', 'DNS_PRECHECK_TIMEOUT',
-                 '_dns_resolve_ipv4', '_dns_precheck_hosts', '_dns_precheck_message',
+                 '_relay_public_ip', '_dns_resolve_ipv4','_dns_precheck_hosts', '_dns_precheck_message',
                  '_dns_precheck', '_dns_precheck_gate'):
         exec(compile(_segment(name), 'app.py', 'exec'), ns)
     return ns
