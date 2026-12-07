@@ -11001,6 +11001,151 @@ def _ensure_host_hardening(plog=None):
         return False
 
 
+# ============================================================================
+# W9 — access hardening: sshd, sudo, cron (ops #1103, wave 2). Hardened posture only.
+# OpenSCAP CIS and STIG sshd_*, sudo_* and file_permissions_cron_* rules, Lynis SSH-7408.
+# Everything is done by the broker's fixed-shape op `access_harden` (the console sends an
+# action and nothing else: the broker owns the file text, runs `sshd -t` and `visudo -c`,
+# reloads sshd and probes it, and takes everything back when a step fails). What it writes:
+#   /etc/ssh/sshd_config.d/99-infra-tak-hardened.conf   13 keys, none of them a way in or out
+#   /etc/sudoers.d/99-infra-tak-hardened                `Defaults logfile`, `timestamp_timeout`
+#   /etc/logrotate.d/infra-tak-sudo                     rotates that log
+#   /etc/cron.* and /etc/crontab                        modes narrowed (0700 and 0600)
+# Deliberately NOT here: Port, PasswordAuthentication, PermitRootLogin, AllowUsers, TCP and
+# agent forwarding (operators tunnel to the console on :5001 and hop through boxes), ciphers,
+# the umask, PAM. The row for each is in the baseline doc with its reason.
+# ============================================================================
+ACCESS_HARDEN_KEYS = ('ClientAliveInterval', 'ClientAliveCountMax', 'LoginGraceTime',
+                      'MaxAuthTries', 'MaxSessions', 'MaxStartups', 'LogLevel',
+                      'PermitEmptyPasswords', 'IgnoreRhosts', 'PermitUserEnvironment',
+                      'PubkeyAuthentication', 'X11Forwarding', 'X11UseLocalhost')
+
+
+def _ac_call(action):
+    """Run the access_harden op. Returns (ok, result dict or error text). `broker_old` is True
+    when the broker is older than this console (it answers `unknown op`), which is not a fault:
+    the broker restarts at Update Now and the next console start tries again."""
+    if not _sys.platform.startswith('linux'):
+        return True, {'ok': True, 'skipped': 'not Linux'}
+    if action not in ('status', 'apply', 'revert'):
+        return False, 'bad action %r' % (action,)
+    if _broker_should_route() and _broker_available():
+        try:
+            r = _broker_request({'op': 'access_harden', 'action': action}, timeout=120)
+        except BrokerError as e:
+            return False, 'broker unreachable: %s' % e
+        except Exception as e:
+            return False, 'broker request failed: %s' % str(e)[:200]
+        if not r.get('ok'):
+            err = (r.get('error') or 'broker refused the request')[:300]
+            if 'unknown op' in err:
+                return False, 'broker too old, restart pending (%s)' % err
+            return False, err
+        return True, r
+    if os.getuid() != 0:
+        return False, 'console is neither root nor broker-routed: cannot change sshd, sudo or cron'
+    try:
+        m = _broker_module()
+        m._check_access_harden({'action': action})
+        r = m._do_access_harden({'action': action})
+    except Exception as e:
+        return False, str(e)[:300]
+    if not r.get('ok'):
+        return False, (r.get('error') or 'access hardening failed')[:300]
+    return True, r
+
+
+def _ac_apply(h, log):
+    """Apply sshd, sudo and cron hardening. Idempotent. False on any error (the broker has put
+    its own files back); the caller rolls the other controls back."""
+    ok, r = _ac_call('apply')
+    if not ok:
+        log('W9: failed (%s)' % r)
+        return False
+    notes = list(r.get('notes') or []) if isinstance(r, dict) else []
+    h.setdefault('applied', {})['W9_access'] = {'notes': notes}
+    log('W9: sshd, sudo and cron hardened%s' % (('; ' + '; '.join(notes)) if notes else ''))
+    return True
+
+
+def _ac_revert(h, log):
+    """Take the files away and put the old modes back. Safe on a box that never had W9."""
+    (h.get('applied') or {}).pop('W9_access', None)
+    ok, r = _ac_call('revert')
+    if not ok:
+        log('W9: revert problem (%s)' % r)
+        return True
+    log('W9: reverted: sshd, sudo and cron files removed, old modes back')
+    return True
+
+
+def _ac_verify(h):
+    if not (h.get('applied') or {}).get('W9_access'):
+        return (False, 'access hardening not applied')
+    ok, r = _ac_call('status')
+    if not ok:
+        return (False, str(r)[:200])
+    if not isinstance(r, dict) or r.get('skipped'):
+        return (True, 'not applicable on this host')
+    problems = []
+    ssh, sudo = r.get('ssh') or {}, r.get('sudo') or {}
+    skipped = r.get('skipped') or []
+    if 'ssh' not in skipped:
+        if not ssh.get('dropin_present'):
+            problems.append('sshd drop-in missing')
+        elif not ssh.get('dropin_matches'):
+            problems.append('sshd drop-in differs')
+    if 'sudo' not in skipped:
+        if not sudo.get('present'):
+            problems.append('sudo drop-in missing')
+        elif not sudo.get('matches'):
+            problems.append('sudo drop-in differs')
+    for p, c in (r.get('cron') or {}).items():
+        if not c.get('ok'):
+            problems.append('%s is %s' % (p, c.get('mode')))
+    if 'ssh' not in skipped and not ssh.get('files_ok', True):
+        problems.append('an sshd config file is readable by others')
+    if problems:
+        return (False, '; '.join(problems)[:300])
+    extra = list(ssh.get('not_in_effect') or [])
+    return (True, 'sshd, sudo and cron hardened%s' % (('; not in effect: ' + '; '.join(extra)) if extra else ''))
+
+
+def _hardening_control_w9():
+    """W9 — sshd, sudo and cron hardening."""
+    return {'key': 'W9_access', 'title': 'SSH, sudo and cron hardening',
+            'desc': 'A short sshd drop-in (login time, attempt and session limits, keep-alive, no X11 '
+                    'forwarding), a sudo log with a 15-minute timeout, and cron files closed to other '
+                    'users. Port, password and key logins, root login and forwarding are not touched. '
+                    'A bad sshd file is rolled back before anyone is cut off. Turning Hardened off '
+                    'puts everything back.',
+            'apply': _ac_apply, 'verify': _ac_verify, 'revert': _ac_revert}
+
+
+def _ensure_access_hardening(plog=None):
+    """Update Now: a box that is already Hardened gets W9 at console start. Standard: nothing.
+    Idempotent (a box that verifies is left alone). Best effort: never raises. A broker that
+    has not restarted onto this version yet is logged and tried again at the next start."""
+    log = plog or (lambda m: print(m, flush=True))
+    try:
+        if not is_hardened():
+            return False
+        h = load_hardening()
+        verdict = _ac_verify(h)
+        if verdict[0]:
+            return False
+        lines = ['was: %s' % verdict[1]]
+        done = _ac_apply(h, lines.append)
+        if done:
+            save_hardening(h)
+        log('Startup migration: access hardening %s (ops #1103): %s' % (
+            'applied' if done else 'NOT applied', '; '.join(lines)[:300]))
+        return bool(done)
+    except Exception as e:
+        log('Startup migration: access hardening skipped (non-fatal): %s' % str(e)[:160])
+        return False
+
+
 def _hardening_registry():
     """Ordered control list. Apply runs in order; revert runs in reverse.
     W1 (the risky auth flip) is always LAST so a working revert exists before it."""
@@ -11011,6 +11156,7 @@ def _hardening_registry():
         _hardening_control_w7(),
         _hardening_control_w4(),
         _hardening_control_w8(),
+        _hardening_control_w9(),
         _hardening_control_w1(),
     ]
 
@@ -139390,6 +139536,12 @@ def _startup_migrations():
             _ensure_host_hardening()
         except Exception as _hh_err:
             print(f"Startup migration: host kernel hardening error (non-fatal): {_hh_err}")
+
+        # ops #1103 wave 2: the same for sshd, sudo and cron.
+        try:
+            _ensure_access_hardening()
+        except Exception as _ac_err:
+            print(f"Startup migration: access hardening error (non-fatal): {_ac_err}")
 
         # v0.9.24 Item 3 + v0.9.26-alpha hotfix #3: Bump PgBouncer pool sizing
         # on existing installs. v0.9.23 shipped 25/5 (30-conn ceiling); v0.9.24

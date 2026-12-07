@@ -1,0 +1,505 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# infra-TAK — TAK Infrastructure Platform
+# Copyright (C) 2026 Andreas Johansson (TAKWERX)
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""ops #1103 wave 2: sshd, sudo and cron hardening (Hardened posture only, control W9_access).
+
+The broker op runs from the shipped broker against a real temp folder (paths and the owner
+uid are swapped for the test; the commands sshd, visudo and systemctl are faked). The console
+side runs from the shipped app.py text against a fake broker.
+"""
+
+import ast
+import importlib.util
+import os
+import pathlib
+import stat
+import types
+
+import pytest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+APP = (REPO / 'app.py').read_text(encoding='utf-8')
+TREE = ast.parse(APP)
+
+
+def _broker():
+    spec = importlib.util.spec_from_file_location('takwerx_broker_ops1103_w9',
+                                                  REPO / 'broker' / 'takwerx_broker.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+B = _broker()
+
+# Keys a Hardened sshd drop-in must never carry: a way in, a way out, or a way to run a
+# command as root.
+FORBIDDEN_SSHD = ('port', 'passwordauthentication', 'permitrootlogin', 'allowusers', 'allowgroups',
+                  'denyusers', 'allowtcpforwarding', 'allowagentforwarding', 'ciphers',
+                  'kexalgorithms', 'macs', 'match', 'include', 'listenaddress',
+                  'authorizedkeyscommand', 'authorizedkeysfile', 'authorizedprincipalscommand',
+                  'forcecommand', 'subsystem', 'usepam', 'kbdinteractiveauthentication',
+                  'permittunnel', 'gatewayports', 'permitopen', 'banner', 'hostkey')
+
+
+class FakeBox:
+    """A temp folder that stands in for /etc, with the commands the broker runs faked."""
+
+    def __init__(self, tmp, monkeypatch, sshd_ok=True, visudo_ok=True, reload_ok=True,
+                 probe_ok=True, sshd_running=True, effective=None, with_dir=True):
+        self.tmp = pathlib.Path(tmp)
+        self.cmds = []
+        self.sshd_ok, self.visudo_ok, self.reload_ok = sshd_ok, visudo_ok, reload_ok
+        self.probe_ok, self.sshd_running = probe_ok, sshd_running
+        self.effective = effective
+        ssh = self.tmp / 'ssh'
+        (ssh / 'sshd_config.d').mkdir(parents=True) if with_dir else ssh.mkdir(parents=True)
+        (self.tmp / 'sudoers.d').mkdir()
+        (self.tmp / 'logrotate.d').mkdir()
+        (self.tmp / 'state').mkdir()
+        for d in ('cron.d', 'cron.daily', 'cron.hourly', 'cron.monthly', 'cron.weekly'):
+            (self.tmp / d).mkdir()
+            os.chmod(self.tmp / d, 0o755)
+        (self.tmp / 'crontab').write_text('SHELL=/bin/sh\n')
+        os.chmod(self.tmp / 'crontab', 0o644)
+        (ssh / 'sshd_config').write_text('Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n')
+        os.chmod(ssh / 'sshd_config', 0o644)
+        if with_dir:
+            (ssh / 'sshd_config.d' / '50-cloud-init.conf').write_text('PasswordAuthentication no\n')
+            os.chmod(ssh / 'sshd_config.d' / '50-cloud-init.conf', 0o644)
+        t = str(self.tmp)
+        monkeypatch.setattr(B, 'ACCESS_SSHD_DIR', t + '/ssh/sshd_config.d')
+        monkeypatch.setattr(B, 'ACCESS_SSHD_MAIN', t + '/ssh/sshd_config')
+        monkeypatch.setattr(B, 'ACCESS_SSHD_DROPIN', t + '/ssh/sshd_config.d/99-infra-tak-hardened.conf')
+        monkeypatch.setattr(B, 'ACCESS_SUDOERS', t + '/sudoers.d/99-infra-tak-hardened')
+        monkeypatch.setattr(B, 'ACCESS_LOGROTATE', t + '/logrotate.d/infra-tak-sudo')
+        monkeypatch.setattr(B, 'ACCESS_STATE', t + '/state/access-harden.json')
+        monkeypatch.setattr(B, 'ACCESS_CRON', tuple((t + '/' + p, m) for p, m in (
+            ('cron.d', 0o700), ('cron.daily', 0o700), ('cron.hourly', 0o700),
+            ('cron.monthly', 0o700), ('cron.weekly', 0o700), ('crontab', 0o600))))
+        monkeypatch.setattr(B, 'ACCESS_OWNER_UID', os.getuid())
+        monkeypatch.setattr(B, '_write_root_file', self._write)
+        monkeypatch.setattr(B, '_sudoers_safe_binaries', lambda n: ['/usr/bin/' + n])
+        monkeypatch.setattr(B, '_access_run', self._run)
+        monkeypatch.setattr(B, '_access_sshd_probe', self._probe)
+
+    def _write(self, path, data, mode):
+        tmp = path + '.tmp-test'                  # like the real one: write beside it, then rename
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+
+    def _run(self, argv, timeout=30):
+        self.cmds.append(list(argv))
+        name, rest = os.path.basename(argv[0]), argv[1:]
+        if name == 'sshd' and rest == ['-t']:
+            return (0, '') if self.sshd_ok and not self._bad_dropin() else (255, 'bad config')
+        if name == 'sshd' and rest == ['-T']:
+            if self.effective is not None:
+                return 0, self.effective
+            lines = ['port 22', 'listenaddress 0.0.0.0:22']
+            try:
+                for ln in open(B.ACCESS_SSHD_DROPIN).read().splitlines():
+                    if ln and not ln.startswith('#'):
+                        k, v = ln.split(' ', 1)
+                        lines.append(k.lower() + ' ' + v)
+            except OSError:
+                pass
+            return 0, '\n'.join(lines)
+        if name == 'visudo':
+            return (0, '') if self.visudo_ok else (1, 'syntax error')
+        if name == 'systemctl' and rest[0] == 'is-active':
+            return (0, 'active') if self.sshd_running else (3, 'inactive')
+        if name == 'systemctl' and rest[0] == 'reload':
+            return (0, '') if self.reload_ok else (1, 'Failed to reload')
+        return 0, ''
+
+    def _bad_dropin(self):
+        return False
+
+    def _probe(self, listen):
+        return (self.probe_ok, 'banner' if self.probe_ok else 'refused')
+
+    # helpers
+    def p(self, name):
+        return str(self.tmp / name)
+
+    def mode(self, name):
+        return stat.S_IMODE(os.lstat(self.tmp / name).st_mode)
+
+    def reloads(self):
+        return [c for c in self.cmds if os.path.basename(c[0]) == 'systemctl' and c[1] == 'reload']
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch):
+    return FakeBox(tmp_path, monkeypatch)
+
+
+def apply():
+    return B._do_access_harden({'action': 'apply'})
+
+
+# ── what the text says ───────────────────────────────────────────────────────
+
+def test_sshd_text_carries_only_the_listed_keys_and_never_a_way_in_or_out():
+    keys = [ln.split()[0].lower() for ln in B._access_sshd_text().splitlines()
+            if ln and not ln.startswith('#')]
+    assert keys == [k.lower() for k, _ in B.ACCESS_SSHD_LINES]
+    assert not set(keys) & set(FORBIDDEN_SSHD)
+    assert 'match' not in B._access_sshd_text().lower().replace('first value', '')
+
+
+def test_sshd_values_that_could_cut_an_operator_off_stay_at_the_safe_side():
+    v = dict(B.ACCESS_SSHD_LINES)
+    assert v['PubkeyAuthentication'] == 'yes' and v['PermitEmptyPasswords'] == 'no'
+    assert int(v['MaxSessions']) >= 10                    # the default: no new limit on TAK Portal
+    assert int(v['MaxAuthTries']) >= 4 and int(v['LoginGraceTime']) >= 60
+    assert int(v['ClientAliveCountMax']) >= 3             # a dead peer only; never a busy one
+    assert v['LogLevel'] == 'INFO'                        # what fail2ban reads today
+
+
+def test_sudo_text_is_two_defaults_lines_and_no_rule():
+    lines = [ln for ln in B._access_sudo_text().splitlines() if ln and not ln.startswith('#')]
+    assert lines == list(B.ACCESS_SUDO_LINES)
+    assert all(ln.startswith('Defaults ') for ln in lines)
+    assert 'NOPASSWD' not in B._access_sudo_text() and 'ALL' not in B._access_sudo_text()
+
+
+# ── the broker takes an action and nothing else ──────────────────────────────
+
+@pytest.mark.parametrize('extra', [{'content': 'x'}, {'path': '/etc/shadow'}, {'content_b64': 'eA=='},
+                                   {'lines': ['Port 22']}, {'user': 'root'}])
+def test_broker_refuses_any_field_but_the_action(extra):
+    verdict = B._evaluate(dict({'op': 'access_harden', 'action': 'apply'}, **extra))
+    assert verdict[0] == 'DENY'
+
+
+@pytest.mark.parametrize('action', ['install', 'write', '', None, 'APPLY'])
+def test_broker_refuses_an_unknown_action(action):
+    assert B._evaluate({'op': 'access_harden', 'action': action})[0] == 'DENY'
+
+
+@pytest.mark.parametrize('action', ['status', 'apply', 'revert'])
+def test_broker_allows_the_three_actions(action):
+    assert B._evaluate({'op': 'access_harden', 'action': action})[0] == 'ALLOW'
+
+
+def test_the_generic_write_path_still_cannot_make_a_sudoers_or_cron_file():
+    for path in (B.ACCESS_SUDOERS, '/etc/sudoers.d/99-x', '/etc/cron.d/x', '/etc/crontab',
+                 '/etc/logrotate.d/x', '/var/lib/takwerx-broker/access-harden.json'):
+        with pytest.raises(B.Denied):
+            B._path_allowed(path)
+
+
+# ── apply and revert on a real folder ────────────────────────────────────────
+
+def test_apply_writes_the_three_files_and_narrows_the_modes(box):
+    r = apply()
+    assert r['ok'] and r['ssh']['dropin_matches'] and r['sudo']['matches'] and r['sudo']['logrotate']
+    assert open(box.p('ssh/sshd_config.d/99-infra-tak-hardened.conf')).read() == B._access_sshd_text()
+    assert open(box.p('sudoers.d/99-infra-tak-hardened')).read() == B._access_sudo_text()
+    assert box.mode('sudoers.d/99-infra-tak-hardened') == 0o440
+    assert box.mode('ssh/sshd_config.d/99-infra-tak-hardened.conf') == 0o600
+    assert box.mode('ssh/sshd_config') == 0o600
+    assert box.mode('ssh/sshd_config.d/50-cloud-init.conf') == 0o600
+    for d in ('cron.d', 'cron.daily', 'cron.hourly', 'cron.monthly', 'cron.weekly'):
+        assert box.mode(d) == 0o700
+    assert box.mode('crontab') == 0o600
+    # the operator's own files are untouched except their mode
+    assert 'PasswordAuthentication no' in open(box.p('ssh/sshd_config.d/50-cloud-init.conf')).read()
+    assert open(box.p('ssh/sshd_config')).read() == 'Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n'
+
+
+def test_apply_checks_then_reloads_sshd_and_never_restarts_it(box):
+    apply()
+    names = [(os.path.basename(c[0]), c[1]) for c in box.cmds]
+    assert ('sshd', '-t') in names and ('sshd', '-T') in names
+    assert names.index(('sshd', '-t')) < names.index(('systemctl', 'reload'))
+    assert not any(n == ('systemctl', 'restart') for n in names)
+
+
+def test_apply_twice_changes_nothing_and_keeps_the_first_old_modes(box):
+    apply()
+    first = B._access_state_load()
+    r = apply()
+    assert r['ok'] and B._access_state_load()['cron_modes'] == first['cron_modes']
+    assert first['cron_modes'][box.p('cron.d')] == 0o755 and first['cron_modes'][box.p('crontab')] == 0o644
+    assert first['sshd_modes'][box.p('ssh/sshd_config')] == 0o644
+
+
+def test_revert_puts_every_mode_back_and_removes_every_file(box):
+    apply()
+    r = B._do_access_harden({'action': 'revert'})
+    assert r['ok']
+    for name in ('ssh/sshd_config.d/99-infra-tak-hardened.conf', 'sudoers.d/99-infra-tak-hardened',
+                 'logrotate.d/infra-tak-sudo', 'state/access-harden.json'):
+        assert not os.path.exists(box.p(name)), name
+    assert box.mode('cron.d') == 0o755 and box.mode('crontab') == 0o644
+    assert box.mode('ssh/sshd_config') == 0o644
+    assert box.mode('ssh/sshd_config.d/50-cloud-init.conf') == 0o644
+    assert box.reloads()                                  # sshd is told the drop-in is gone
+
+
+def test_revert_on_a_box_that_never_had_it_is_clean(box):
+    r = B._do_access_harden({'action': 'revert'})
+    assert r['ok'] and not box.reloads()
+
+
+def test_modes_are_only_ever_narrowed(box):
+    os.chmod(box.p('cron.daily'), 0o500)
+    os.chmod(box.p('crontab'), 0o400)
+    apply()
+    assert box.mode('cron.daily') == 0o500 and box.mode('crontab') == 0o400
+
+
+def test_cron_symlinks_and_files_root_does_not_own_are_left_alone(box, monkeypatch):
+    os.rmdir(box.p('cron.weekly'))
+    os.symlink(box.p('cron.d'), box.p('cron.weekly'))
+    apply()
+    assert box.mode('cron.d') == 0o700
+    st = os.lstat(box.p('cron.weekly'))
+    assert stat.S_ISLNK(st.st_mode)
+    monkeypatch.setattr(B, 'ACCESS_OWNER_UID', os.getuid() + 1)       # nothing here is "root's"
+    os.chmod(box.p('cron.hourly'), 0o755)
+    B._access_apply_cron({})
+    assert box.mode('cron.hourly') == 0o755
+
+
+# ── a failed step puts everything back (the lock-out guard) ──────────────────
+
+def _nothing_left(box):
+    for name in ('ssh/sshd_config.d/99-infra-tak-hardened.conf', 'sudoers.d/99-infra-tak-hardened',
+                 'logrotate.d/infra-tak-sudo', 'state/access-harden.json'):
+        assert not os.path.exists(box.p(name)), name
+    assert box.mode('ssh/sshd_config') == 0o644 and box.mode('cron.d') == 0o755
+
+
+def test_sshd_t_failure_after_the_write_removes_the_drop_in(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch)
+    monkeypatch.setattr(box, '_bad_dropin', lambda: os.path.exists(B.ACCESS_SSHD_DROPIN))
+    r = apply()
+    assert not r['ok'] and 'sshd -t rejected' in r['error']
+    _nothing_left(box)
+
+
+def test_a_dead_sshd_after_the_reload_removes_the_drop_in_and_reloads_again(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, probe_ok=False)
+    r = apply()
+    assert not r['ok'] and 'does not answer' in r['error']
+    _nothing_left(box)
+    assert len(box.reloads()) == 2                        # once for ours, once to take it back
+
+
+def test_a_failed_reload_removes_the_drop_in(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, reload_ok=False)
+    r = apply()
+    assert not r['ok'] and 'reload' in r['error']
+    _nothing_left(box)
+
+
+def test_visudo_failure_removes_the_sudo_file_and_takes_the_sshd_part_back(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, visudo_ok=False)
+    r = apply()
+    assert not r['ok'] and 'visudo' in r['error']
+    _nothing_left(box)
+
+
+def test_a_config_that_is_already_broken_is_not_touched_and_says_so(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, sshd_ok=False)
+    r = apply()
+    assert r['ok'] and 'ssh' in r['skipped']
+    assert not os.path.exists(box.p('ssh/sshd_config.d/99-infra-tak-hardened.conf'))
+    assert 'sshd -t fails before the change' in ' '.join(r['notes'])
+    assert os.path.exists(box.p('sudoers.d/99-infra-tak-hardened'))     # the other parts still go in
+
+
+def test_a_box_without_the_drop_in_folder_is_not_touched(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, with_dir=False)
+    r = apply()
+    assert r['ok'] and 'ssh' in r['skipped']
+    assert not os.path.exists(box.p('ssh/sshd_config.d'))
+
+
+def test_a_box_where_sshd_is_not_running_gets_the_file_and_no_reload(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, sshd_running=False)
+    r = apply()
+    assert r['ok'] and not box.reloads()
+
+
+def test_a_value_set_earlier_wins_and_the_status_says_which(tmp_path, monkeypatch):
+    eff = 'maxauthtries 10\nlistenaddress 0.0.0.0:22\nloglevel INFO\nclientaliveinterval 15\n'
+    box = FakeBox(tmp_path, monkeypatch, effective=eff)
+    r = apply()
+    assert r['ok'] and any('MaxAuthTries is 10' in n for n in r['notes'])
+    assert r['ssh']['not_in_effect'] and 'MaxAuthTries is 10' in ' '.join(r['ssh']['not_in_effect'])
+
+
+def test_status_sees_a_file_an_operator_changed(box):
+    apply()
+    with open(B.ACCESS_SSHD_DROPIN, 'a') as f:
+        f.write('PermitRootLogin yes\n')
+    assert B._do_access_harden({'action': 'status'})['ssh']['dropin_matches'] is False
+
+
+# ── the console side ─────────────────────────────────────────────────────────
+
+_FUNCS = ('_ac_call', '_ac_apply', '_ac_revert', '_ac_verify', '_hardening_control_w9',
+          '_ensure_access_hardening')
+
+
+class Console:
+    def __init__(self, reply, hardened=True, platform='linux', routed=True):
+        self.reply, self.hardened, self.platform, self.routed = reply, hardened, platform, routed
+        self.sent = []
+        self.h = {'posture': 'hardened'} if hardened else {}
+        self.saved = 0
+
+    def ns(self):
+        me = self
+
+        class BrokerError(Exception):
+            pass
+
+        def request(req, timeout=0):
+            me.sent.append(req)
+            if isinstance(me.reply, Exception):
+                raise me.reply
+            return me.reply(req) if callable(me.reply) else me.reply
+
+        def save(h):
+            me.saved += 1
+
+        ns = {'_sys': types.SimpleNamespace(platform=me.platform), 'os': os,
+              '_broker_should_route': lambda: me.routed, '_broker_available': lambda: True,
+              '_broker_request': request, 'BrokerError': BrokerError,
+              'is_hardened': lambda: me.hardened, 'load_hardening': lambda: me.h,
+              'save_hardening': save}
+        for node in TREE.body:
+            if isinstance(node, ast.FunctionDef) and node.name in _FUNCS:
+                exec(ast.get_source_segment(APP, node), ns)
+        missing = [n for n in _FUNCS if n not in ns]
+        assert not missing, f'ops #1103 W9 helpers missing from app.py: {missing}'
+        return ns
+
+
+GOOD_STATUS = {'ok': True, 'ssh': {'dropin_present': True, 'dropin_matches': True, 'files_ok': True,
+                                   'not_in_effect': []},
+               'sudo': {'present': True, 'matches': True, 'logrotate': True},
+               'cron': {'/etc/cron.d': {'mode': '0o700', 'ok': True}}, 'skipped': []}
+
+
+def test_console_sends_the_action_and_nothing_else():
+    c = Console(dict(GOOD_STATUS, notes=[]))
+    ns = c.ns()
+    h, logs = {}, []
+    assert ns['_ac_apply'](h, logs.append) is True
+    assert c.sent == [{'op': 'access_harden', 'action': 'apply'}]
+    assert 'W9_access' in h['applied']
+    ns['_ac_revert'](h, logs.append)
+    assert c.sent[-1] == {'op': 'access_harden', 'action': 'revert'} and 'W9_access' not in h['applied']
+
+
+def test_an_older_broker_is_called_too_old_not_broken():
+    c = Console({'ok': False, 'code': 'DENIED', 'error': 'unknown op: access_harden'})
+    ns = c.ns()
+    logs = []
+    assert ns['_ac_apply']({}, logs.append) is False
+    assert 'broker too old, restart pending' in logs[0]
+
+
+def test_the_startup_step_never_raises_on_an_old_broker_and_saves_nothing():
+    c = Console({'ok': False, 'code': 'DENIED', 'error': 'unknown op: access_harden'})
+    ns = c.ns()
+    lines = []
+    assert ns['_ensure_access_hardening'](lines.append) is False
+    assert c.saved == 0 and 'NOT applied' in lines[-1] and 'too old' in lines[-1]
+
+
+def test_a_standard_box_gets_nothing():
+    c = Console(dict(GOOD_STATUS), hardened=False)
+    assert c.ns()['_ensure_access_hardening'](lambda m: None) is False
+    assert c.sent == []
+
+
+def test_a_hardened_box_that_already_verifies_is_left_alone():
+    c = Console(dict(GOOD_STATUS))
+    c.h['applied'] = {'W9_access': {'notes': []}}
+    assert c.ns()['_ensure_access_hardening'](lambda m: None) is False
+    assert [s['action'] for s in c.sent] == ['status']
+
+
+def test_a_hardened_box_without_the_files_gets_them_and_is_saved():
+    state = {'applied': False}
+
+    def reply(req):
+        if req['action'] == 'apply':
+            state['applied'] = True
+            return dict(GOOD_STATUS, notes=[])
+        return dict(GOOD_STATUS, ssh={'dropin_present': False}, sudo={'present': False}) \
+            if not state['applied'] else GOOD_STATUS
+
+    c = Console(reply)
+    c.h['applied'] = {'W8_host': {}}
+    assert c.ns()['_ensure_access_hardening'](lambda m: None) is True
+    assert c.saved == 1 and 'W9_access' in c.h['applied']
+
+
+@pytest.mark.parametrize('patch,word', [
+    ({'ssh': {'dropin_present': True, 'dropin_matches': False, 'files_ok': True}}, 'sshd drop-in differs'),
+    ({'ssh': {'dropin_present': False, 'files_ok': True}}, 'sshd drop-in missing'),
+    ({'sudo': {'present': True, 'matches': False}}, 'sudo drop-in differs'),
+    ({'cron': {'/etc/cron.d': {'mode': '0o755', 'ok': False}}}, '/etc/cron.d is 0o755'),
+    ({'ssh': {'dropin_present': True, 'dropin_matches': True, 'files_ok': False}}, 'readable by others'),
+])
+def test_verify_names_what_is_wrong(patch, word):
+    c = Console(dict(GOOD_STATUS, **patch))
+    h = {'applied': {'W9_access': {'notes': []}}}
+    ok, why = c.ns()['_ac_verify'](h)
+    assert ok is False and word in why
+
+
+def test_verify_accepts_a_part_the_broker_skipped_and_says_a_key_is_not_in_effect():
+    c = Console(dict(GOOD_STATUS, skipped=['ssh'], ssh={'dropin_present': False, 'files_ok': True}))
+    assert c.ns()['_ac_verify']({'applied': {'W9_access': {'notes': ['x']}}})[0] is True
+    c = Console(dict(GOOD_STATUS, ssh={'dropin_present': True, 'dropin_matches': True, 'files_ok': True,
+                                       'not_in_effect': ['MaxAuthTries is 10']}))
+    ok, why = c.ns()['_ac_verify']({'applied': {'W9_access': {'notes': []}}})
+    assert ok and 'MaxAuthTries is 10' in why
+
+
+def test_verify_is_false_when_it_was_never_applied():
+    assert Console(dict(GOOD_STATUS)).ns()['_ac_verify']({})[0] is False
+
+
+def test_not_linux_does_nothing_and_does_not_fail():
+    c = Console(dict(GOOD_STATUS), platform='darwin')
+    ns = c.ns()
+    assert ns['_ac_apply']({}, lambda m: None) is True and c.sent == []
+
+
+def test_w9_runs_after_w8_and_before_w1_which_stays_last():
+    block = ast.get_source_segment(APP, next(n for n in TREE.body if isinstance(n, ast.FunctionDef)
+                                             and n.name == '_hardening_registry'))
+    order = [ln.strip().rstrip(',') for ln in block.splitlines() if ln.strip().startswith('_hardening_control_')]
+    assert order.index('_hardening_control_w8()') < order.index('_hardening_control_w9()') \
+        < order.index('_hardening_control_w1()') == len(order) - 1
+
+
+def test_the_startup_converge_is_wired_in_next_to_wave_one():
+    assert '_ensure_access_hardening()' in APP
+    assert APP.index('_ensure_host_hardening()') < APP.index('_ensure_access_hardening()')

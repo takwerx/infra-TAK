@@ -6748,6 +6748,386 @@ def _do_caddy_reload(req):
             **({} if r.returncode == 0 else {'error': out or f'rc={r.returncode}'})}
 
 
+# ── Access hardening: sshd, sudo, cron (ops #1103 wave 2, Hardened posture only) ─────────────
+# A fixed-shape op, like takportal_sudoers: the request carries an action and NOTHING else.
+# The file text lives here, not in the console, because a root-read sshd or sudoers file is a
+# way to run a command as root (`AuthorizedKeysCommand`, a sudo rule). The console cannot
+# make this broker write any other line.
+#   sshd   one drop-in, /etc/ssh/sshd_config.d/99-infra-tak-hardened.conf, ACCESS_SSHD_LINES
+#          only. Never Port, PasswordAuthentication, PermitRootLogin, AllowUsers, forwarding,
+#          ciphers or a Match block. Checked with `sshd -t`, then `sshd -T` to see what is in
+#          effect, then a reload (not a restart: open sessions stay) and a probe of the real
+#          listen address for the SSH banner. Any failure puts the old state back.
+#   sudo   /etc/sudoers.d/99-infra-tak-hardened (`Defaults logfile`, `Defaults
+#          timestamp_timeout`) and a logrotate file for that log; `visudo -c` after the write,
+#          the file is removed again when sudo cannot read it.
+#   cron   /etc/cron.* directories and /etc/crontab: modes only ever narrowed, never a
+#          symlink, never a file root does not own. The old modes are kept for revert.
+# Old modes live in ACCESS_STATE (root-only, deny-listed for the console).
+ACCESS_SSHD_DIR = '/etc/ssh/sshd_config.d'
+ACCESS_SSHD_MAIN = '/etc/ssh/sshd_config'
+ACCESS_SSHD_DROPIN = ACCESS_SSHD_DIR + '/99-infra-tak-hardened.conf'
+ACCESS_SUDOERS = '/etc/sudoers.d/99-infra-tak-hardened'
+ACCESS_LOGROTATE = '/etc/logrotate.d/infra-tak-sudo'
+ACCESS_STATE = '/var/lib/takwerx-broker/access-harden.json'
+ACCESS_ACTIONS = ('status', 'apply', 'revert')
+# Keys and values from the CIS Ubuntu 22.04 profile (OpenSCAP). Keep this list short and
+# lock-out safe: every line is a value sshd already uses by default or only drops a dead peer.
+ACCESS_SSHD_LINES = (
+    ('ClientAliveInterval', '15'),
+    ('ClientAliveCountMax', '3'),
+    ('LoginGraceTime', '60'),
+    ('MaxAuthTries', '4'),
+    ('MaxSessions', '10'),
+    ('MaxStartups', '10:30:60'),
+    ('LogLevel', 'INFO'),
+    ('PermitEmptyPasswords', 'no'),
+    ('IgnoreRhosts', 'yes'),
+    ('PermitUserEnvironment', 'no'),
+    ('PubkeyAuthentication', 'yes'),
+    ('X11Forwarding', 'no'),
+    ('X11UseLocalhost', 'yes'),
+)
+ACCESS_SUDO_LINES = (
+    'Defaults logfile="/var/log/sudo.log"',
+    'Defaults timestamp_timeout=15',
+)
+ACCESS_CRON = (('/etc/cron.d', 0o700), ('/etc/cron.daily', 0o700), ('/etc/cron.hourly', 0o700),
+               ('/etc/cron.monthly', 0o700), ('/etc/cron.weekly', 0o700), ('/etc/crontab', 0o600))
+_ACCESS_LOCK = threading.Lock()
+ACCESS_OWNER_UID = 0          # only files root owns are touched (a test sets its own uid)
+
+
+def _access_sshd_text():
+    return ('# Written by infra-TAK (ops #1103, Hardened posture). Turn Hardened off in the\n'
+            '# console to remove this file. sshd uses the first value it reads, so a setting in\n'
+            '# a file that sorts before this one wins.\n'
+            + ''.join('%s %s\n' % kv for kv in ACCESS_SSHD_LINES))
+
+
+def _access_sudo_text():
+    return ('# Written by infra-TAK (ops #1103, Hardened posture). Turn Hardened off in the\n'
+            '# console to remove this file.\n' + '\n'.join(ACCESS_SUDO_LINES) + '\n')
+
+
+def _access_logrotate_text():
+    return ('# Written by infra-TAK (ops #1103, Hardened posture).\n'
+            '/var/log/sudo.log {\n    weekly\n    rotate 8\n    missingok\n    notifempty\n'
+            '    compress\n    delaycompress\n    create 0600 root root\n}\n')
+
+
+def _check_access_harden(req):
+    if set(req) - {'op', 'timeout', 'action'}:
+        raise Denied('access_harden: takes only an action')
+    if req.get('action') not in ACCESS_ACTIONS:
+        raise Denied(f'access_harden: action must be one of {ACCESS_ACTIONS}')
+
+
+def _access_state_load():
+    try:
+        with open(ACCESS_STATE) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _access_state_save(st):
+    _write_root_file(ACCESS_STATE, json.dumps(st, sort_keys=True).encode(), 0o600)
+
+
+def _access_run(argv, timeout=30):
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd='/',
+                       env={'PATH': BROKER_TRUSTED_PATH, 'LANG': 'C'})
+    return r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()
+
+
+def _access_sshd_bin():
+    b = _sudoers_safe_binaries('sshd')
+    return b[0] if b else None
+
+
+def _access_sshd_effective():
+    """(dict of lower-case key -> value of `sshd -T`, listen list, error text)."""
+    sshd = _access_sshd_bin()
+    if not sshd:
+        return {}, [], 'no root-owned sshd on this server'
+    try:
+        rc, out = _access_run([sshd, '-T'], timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {}, [], f'sshd -T could not be run: {e}'
+    if rc != 0:
+        return {}, [], 'sshd -T failed: ' + out[-300:]
+    eff, listen = {}, []
+    for ln in out.splitlines():
+        k, _, v = ln.partition(' ')
+        if k == 'listenaddress':
+            listen.append(v.strip())
+        else:
+            eff.setdefault(k, v.strip())
+    return eff, listen, ''
+
+
+def _access_not_in_effect(eff):
+    """Our sshd keys whose live value is not ours (an earlier file or the main file won)."""
+    return ['%s is %s' % (k, eff.get(k.lower(), 'not set')) for k, v in ACCESS_SSHD_LINES
+            if eff.get(k.lower(), '').lower() != v.lower()]
+
+
+def _access_sshd_unit():
+    """The running sshd unit name, or None (a box where sshd is not running)."""
+    sc = _sudoers_safe_binaries('systemctl')
+    if not sc:
+        return None
+    for unit in ('ssh.service', 'sshd.service'):
+        try:
+            rc, _out = _access_run([sc[0], 'is-active', unit], timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if rc == 0:
+            return unit
+    return None
+
+
+def _access_sshd_reload():
+    """(ok, text). Reload, not restart: sessions that are open stay open."""
+    unit = _access_sshd_unit()
+    if not unit:
+        return True, 'sshd is not running: nothing to reload'
+    sc = _sudoers_safe_binaries('systemctl')
+    try:
+        rc, out = _access_run([sc[0], 'reload', unit], timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f'reload of {unit} failed: {e}'
+    return rc == 0, ('reloaded ' + unit) if rc == 0 else f'reload of {unit} failed: {out[-200:]}'
+
+
+def _access_sshd_probe(listen):
+    """(ok, text): sshd answers on one of its listen addresses with an SSH banner. A box
+    where sshd is not running has nothing to probe."""
+    if _access_sshd_unit() is None:
+        return True, 'sshd not running'
+    targets = []
+    for a in listen:
+        host, _, port = a.rpartition(':')
+        host = host.strip('[]')
+        if not port.isdigit():
+            continue
+        if host in ('0.0.0.0', ''):
+            host = '127.0.0.1'
+        elif host == '::':
+            host = '::1'
+        targets.append((host, int(port)))
+    last = 'no listen address'
+    for host, port in targets:
+        try:
+            with socket.create_connection((host, port), timeout=5) as s:
+                s.settimeout(5)
+                if s.recv(64).startswith(b'SSH-'):
+                    return True, f'banner on {host}:{port}'
+                last = f'no SSH banner on {host}:{port}'
+        except OSError as e:
+            last = f'{host}:{port}: {e}'
+    return False, last
+
+
+def _access_narrow(path, want):
+    """Drop the mode bits that are not in `want`. Returns the old mode, or None when nothing
+    was done (missing, a symlink, not root-owned, already narrow). Never widens."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != ACCESS_OWNER_UID:
+        return None
+    cur = stat.S_IMODE(st.st_mode)
+    new = cur & want
+    if new == cur:
+        return None
+    os.chmod(path, new)
+    return cur
+
+
+def _access_sshd_files():
+    files = [ACCESS_SSHD_MAIN]
+    try:
+        for n in sorted(os.listdir(ACCESS_SSHD_DIR)):
+            files.append(os.path.join(ACCESS_SSHD_DIR, n))
+    except OSError:
+        pass
+    return [p for p in files if os.path.isfile(p) and not os.path.islink(p)]
+
+
+def _access_restorecon(*paths):
+    rc = _sudoers_safe_binaries('restorecon')
+    if rc:
+        try:
+            _access_run([rc[0], '-F'] + list(paths), timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _access_remove(path):
+    try:
+        os.unlink(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _access_apply_ssh(st, notes, skips):
+    """Write the drop-in, check, reload, probe. Returns an error text, or '' when it worked
+    or there was nothing safe to do. On an error the drop-in is gone again and sshd is
+    reloaded."""
+    if not os.path.isdir(ACCESS_SSHD_DIR):
+        notes.append(f'{ACCESS_SSHD_DIR} is missing: sshd not changed')
+        skips.append('ssh')
+        return ''
+    sshd = _access_sshd_bin()
+    if not sshd:
+        notes.append('no root-owned sshd: sshd not changed')
+        skips.append('ssh')
+        return ''
+    rc, out = _access_run([sshd, '-t'])
+    if rc != 0:                       # never touch a config that is already broken
+        notes.append('sshd -t fails before the change, so sshd was not changed: ' + out[-200:])
+        skips.append('ssh')
+        return ''
+    _write_root_file(ACCESS_SSHD_DROPIN, _access_sshd_text().encode(), 0o600)
+    _access_restorecon(ACCESS_SSHD_DROPIN)
+    rc, out = _access_run([sshd, '-t'])
+    if rc != 0:
+        return 'sshd -t rejected the drop-in: ' + out[-300:]
+    eff, listen, err = _access_sshd_effective()
+    if err:
+        return err
+    modes = dict(st.get('sshd_modes') or {})
+    for p in _access_sshd_files():
+        old = _access_narrow(p, 0o600)
+        if old is not None and p not in modes:
+            modes[p] = old
+    st['sshd_modes'] = modes
+    ok, text = _access_sshd_reload()
+    if not ok:
+        return text
+    ok, text = _access_sshd_probe(listen)
+    if not ok:
+        return 'sshd does not answer after the reload (' + text + ')'
+    off = _access_not_in_effect(eff)
+    if off:
+        notes.append('not in effect (an earlier file or the main file wins): ' + '; '.join(off))
+    return ''
+
+
+def _access_apply_sudo(notes, skips):
+    visudo = _sudoers_safe_binaries('visudo')
+    if not visudo or not os.path.isdir(os.path.dirname(ACCESS_SUDOERS)):
+        notes.append('no visudo or no /etc/sudoers.d: sudo not changed')
+        skips.append('sudo')
+        return ''
+    _write_root_file(ACCESS_SUDOERS, _access_sudo_text().encode(), 0o440)
+    rc, out = _access_run([visudo[0], '-c'])
+    if rc != 0:
+        # a drop-in sudo cannot read can take sudo down for every user: remove it now
+        _access_remove(ACCESS_SUDOERS)
+        return 'visudo rejected the sudo drop-in (removed): ' + out[-300:]
+    _access_restorecon(ACCESS_SUDOERS)
+    if os.path.isdir(os.path.dirname(ACCESS_LOGROTATE)):
+        _write_root_file(ACCESS_LOGROTATE, _access_logrotate_text().encode(), 0o644)
+        _access_restorecon(ACCESS_LOGROTATE)
+    return ''
+
+
+def _access_apply_cron(st):
+    modes = dict(st.get('cron_modes') or {})
+    for p, want in ACCESS_CRON:
+        old = _access_narrow(p, want)
+        if old is not None and p not in modes:
+            modes[p] = old
+    st['cron_modes'] = modes
+
+
+def _access_status():
+    eff, _listen, err = _access_sshd_effective()
+    try:
+        with open(ACCESS_SSHD_DROPIN) as f:
+            ssh_match = f.read() == _access_sshd_text()
+    except OSError:
+        ssh_match = None
+    try:
+        with open(ACCESS_SUDOERS) as f:
+            sudo_match = f.read() == _access_sudo_text()
+    except OSError:
+        sudo_match = None
+    cron = {}
+    for p, want in ACCESS_CRON:
+        try:
+            s = os.lstat(p)
+            cron[p] = {'mode': oct(stat.S_IMODE(s.st_mode)),
+                       'ok': stat.S_ISLNK(s.st_mode) or s.st_uid != ACCESS_OWNER_UID
+                             or (stat.S_IMODE(s.st_mode) & ~want) == 0}
+        except OSError:
+            cron[p] = {'mode': None, 'ok': True}
+    files_ok = all((stat.S_IMODE(os.lstat(p).st_mode) & 0o077) == 0 for p in _access_sshd_files()
+                   if os.lstat(p).st_uid == ACCESS_OWNER_UID)
+    return {'ok': True,
+            'ssh': {'dropin_present': ssh_match is not None, 'dropin_matches': bool(ssh_match),
+                    'not_in_effect': [] if err else _access_not_in_effect(eff),
+                    'effective_error': err, 'files_ok': files_ok},
+            'sudo': {'present': sudo_match is not None, 'matches': bool(sudo_match),
+                     'logrotate': os.path.exists(ACCESS_LOGROTATE)},
+            'cron': cron, 'saved': bool(_access_state_load()),
+            'skipped': list(_access_state_load().get('skipped') or [])}
+
+
+def _access_revert_files(st):
+    """Put everything back. Returns a list of problems (empty when clean)."""
+    problems = []
+    _access_remove(ACCESS_SUDOERS)
+    _access_remove(ACCESS_LOGROTATE)
+    for group in ('cron_modes', 'sshd_modes'):
+        for p, old in (st.get(group) or {}).items():
+            try:
+                if os.path.lexists(p) and not os.path.islink(p):
+                    os.chmod(p, int(old))
+            except (OSError, ValueError) as e:
+                problems.append(f'{p}: {e}')
+    if _access_remove(ACCESS_SSHD_DROPIN):
+        ok, text = _access_sshd_reload()
+        if not ok:
+            problems.append(text)
+    return problems
+
+
+def _access_apply():
+    st = _access_state_load()
+    notes, skips = [], []
+    err = _access_apply_ssh(st, notes, skips) or _access_apply_sudo(notes, skips)
+    if err:                              # all or nothing: take back whatever was written
+        _access_revert_files(st)
+        _access_remove(ACCESS_STATE)
+        return {'ok': False, 'error': err}
+    _access_apply_cron(st)
+    st['skipped'] = skips
+    _access_state_save(st)
+    out = _access_status()
+    out['notes'] = notes
+    return out
+
+
+def _do_access_harden(req):
+    action = req.get('action')
+    with _ACCESS_LOCK:
+        if action == 'status':
+            return _access_status()
+        if action == 'apply':
+            return _access_apply()
+        problems = _access_revert_files(_access_state_load())
+        _access_remove(ACCESS_STATE)
+        return {'ok': not problems, 'reverted': True,
+                **({'error': '; '.join(problems)[:300]} if problems else {})}
+
+
 # ── Leftover PostgreSQL 15 cluster after the TAK 5.8 migration (GH #273) ──────
 # upgrade-db.sh runs pg_upgrade in COPY mode, so the 15 cluster stays on disk,
 # stopped, as the rollback. Nothing ever removes it: the reporter's sat at 15 GB for
@@ -7640,6 +8020,8 @@ def _evaluate(req):
             _check_gd_remove(req)           # ops #645 W2 part 2b
         elif op == 'caddy_reload':
             _check_caddy_reload(req)        # ops #814
+        elif op == 'access_harden':
+            _check_access_harden(req)       # ops #1103 wave 2
         else:
             return ('DENY', f'unknown op: {op}')
         return ('ALLOW', '')
@@ -7752,7 +8134,8 @@ def _dispatch(req, peer):
         return {'ok': True, 'verdict': verdict, 'reason': reason, 'enforce': ENFORCE}
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'java_cacerts_sync', 'certifi_upgrade',
-              'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload'):
+              'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
+              'access_harden'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
             summary = req.get('container', '')
@@ -7784,6 +8167,8 @@ def _dispatch(req, peer):
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]}"
         elif op == 'caddy_reload':
             summary = CADDY_RELOAD_FILE
+        elif op == 'access_harden':
+            summary = f"action={req.get('action')}"
         else:
             summary = _summary(req)
         if verdict == 'DENY':
@@ -7828,6 +8213,8 @@ def _dispatch(req, peer):
             return _do_gd_remove(req)
         if op == 'caddy_reload':
             return _do_caddy_reload(req)
+        if op == 'access_harden':
+            return _do_access_harden(req)
         return _do_pgminer_scan(req)
     if op == 'etl':
         # The console reaches the same verb on the main socket (status, uninstall
