@@ -37,6 +37,7 @@ jobs:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           claude_args: >-
             --model claude-opus-5-5
+            --permission-mode acceptEdits
             --settings /Users/andreasjohansson/tak-agent/workers/worker-settings.json
             --allowedTools "Bash,Edit,MultiEdit,Write,Read,Glob,Grep,WebFetch"
             --append-system-prompt "Before anything else, read /Users/andreasjohansson/tak-agent/workers/WORKER.md and follow it exactly."
