@@ -1,19 +1,15 @@
 """ops #1898: nuc lost internet after a reboot (Mon Dec 7 2026, 2:19 to 4:13 AM PT).
 
-Three Guard Dog scripts, three faults seen on that box:
+The Guard Dog mails during and after that outage (the wifi rejoin has its own PR, ops #1897):
 
-1. tak-setup-ap.sh stop (NetworkManager box): after the setup hotspot was taken down, the
-   backup wifi never rejoined. start_ap runs `nmcli device disconnect` and stop ran
-   `nmcli connection down`; NetworkManager reads both as the user's wish and leaves the
-   radio alone ("Device disconnected by user or client"). Stop must ask NM to connect again.
-2. tak-relay-watch.sh and tak-network-watch.sh marked their DOWN alert as sent BEFORE the
+1. tak-relay-watch.sh and tak-network-watch.sh marked their DOWN alert as sent BEFORE the
    console answered. The console did not answer in 15 s while DNS was dead, so the mail was
    lost and the once-per-hour gate was closed behind it. The gate now closes only when the
    mail was taken (send-alert-email.sh exit 0).
-3. Only "Relay RECOVERED" ever reached the operator, with no word on how long the box was
+2. Only "Relay RECOVERED" ever reached the operator, with no word on how long the box was
    down, and the network watcher said nothing at all when the internet came back.
 
-Every test below fails on the base commit (dev 1f192fa2) and passes with the fix.
+These tests fail on the base commit (dev 1f192fa2) and pass with the fix.
 """
 import pathlib
 import subprocess
@@ -67,51 +63,26 @@ def box(tmp_path):
           'exit "${SEND_RC:-0}"\n' % (calls, tmp_path))
     _stub(opt, 'sms_send.sh', 'echo "SMS $1" >> "%s"\nexit 0\n' % calls)
 
-    # command stubs
-    _stub(stubs, 'systemctl',
-          'echo "systemctl $*" >> "%s"\n'
-          'case "$*" in\n'
-          '  *"is-active"*"firewalld"*) exit 1 ;;\n'
-          '  *"is-active"*"NetworkManager"*) exit "${NM_ACTIVE_RC:-0}" ;;\n'
-          'esac\nexit 0\n' % calls)
-    # nmcli: records every call. NM_PROFILES = saved profiles, "UUID:TYPE:AUTOCONNECT:PRIORITY:TIMESTAMP;..."
-    # NM_AP_UUIDS = profiles whose wifi mode is ap; NM_UP_FAIL = uuids whose `connection up` fails.
-    _stub(stubs, 'nmcli',
-          'echo "nmcli $*" >> "%s"\n'
-          'case "$*" in\n'
-          '  "-t -f UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,TIMESTAMP connection show")\n'
-          '      [ -n "${NM_PROFILES:-}" ] && printf "%%s\\n" "${NM_PROFILES//;/$\'\\n\'}" ; exit 0 ;;\n'
-          '  "-g 802-11-wireless.mode connection show uuid "*)\n'
-          '      case ",${NM_AP_UUIDS:-}," in *",$6,"*) echo ap ;; *) echo infrastructure ;; esac; exit 0 ;;\n'
-          '  "-w 20 connection up uuid "*)\n'
-          '      case ",${NM_UP_FAIL:-}," in *",$6,"*) exit 4 ;; esac; exit 0 ;;\n'
-          'esac\nexit 0\n' % calls)
-    for n in ('pkill', 'ip', 'logger', 'sleep'):
+    # command stubs (the relay watcher restarts wg-quick; the mail path logs through logger)
+    _stub(stubs, 'systemctl', 'echo "systemctl $*" >> "%s"\nexit 0\n' % calls)
+    for n in ('logger', 'sleep'):
         _stub(stubs, n, 'exit 0\n')
-    _stub(stubs, 'iptables', 'exit 1\n')               # never loop on `iptables -D`
-    _stub(stubs, 'netplan', 'echo "netplan $*" >> "%s"\nexit 0\n' % calls)
-    _stub(stubs, 'iw', 'if [ "${WIFI_IFACE:-wlp1s0}" != "none" ] && [ "$1" = "dev" ] && [ -z "$2" ]; then\n'
-                       '  printf "phy#0\\n\\tInterface %s\\n" "${WIFI_IFACE:-wlp1s0}"\nfi\nexit 0\n')
     # wg: `wg show wg0 dump` -> interface line, then one peer line whose 5th field is the
     # latest handshake epoch (STUB_HS_AGE seconds ago; STUB_HS_AGE=none means never)
     _stub(stubs, 'wg',
           'if [ "${STUB_HS_AGE:-5}" = "none" ]; then ep=0; else ep=$(( $(date +%s) - ${STUB_HS_AGE:-5} )); fi\n'
           'printf "priv\\tpub\\t51820\\toff\\n"\n'
           'printf "peerkey\\t(none)\\t1.2.3.4:51820\\t172.31.99.1/32\\t%s\\t0\\t0\\t25\\n" "$ep"\n')
-    # ping / timeout for the network watcher: NET_UP=1 means the internet answers
+    # ping / timeout for the network watcher: NET_PING_RC=0 means the internet answers
     _stub(stubs, 'ping', 'exit "${NET_PING_RC:-1}"\n')
     _stub(stubs, 'timeout', 'exit "${NET_TCP_RC:-1}"\n')
-    # engine: `timeout 20 nmcli ...` must still run the command (a separate stub for it)
     return type('Box', (), dict(state=state, log=logd, opt=opt, wg=wgd, stubs=stubs,
                                 calls=calls, tmp=tmp_path, rewrite=rewrite, uptime=uptime))
 
 
-def _run(box, script, *args, env=None, real_timeout=False):
+def _run(box, script, *args, env=None):
     path = box.rewrite(script)
     stubs = box.stubs
-    if real_timeout:
-        # the engine's `_limit` runs `timeout N cmd ...`: give it a timeout that runs cmd
-        _stub(stubs, 'timeout', 'shift\n"$@"\n')
     e = {'PATH': '%s:%s' % (stubs, BASE_PATH), 'HOME': str(box.tmp)}
     e.update(env or {})
     return subprocess.run(['bash', str(path)] + list(args), capture_output=True, text=True,
@@ -133,79 +104,7 @@ def _mail_body(box, startswith):
     return None
 
 
-# --------------------------------------------------------------------------- 1. wifi rejoin
-
-def _nm(calls):
-    return [c[len('nmcli '):] for c in calls if c.startswith('nmcli ')]
-
-
-PROFILES = ('uuid-home:802-11-wireless:yes:0:100;uuid-cafe:wifi:yes:5:50;'
-            'uuid-off:802-11-wireless:no:0:900;uuid-ap:802-11-wireless:yes:0:999')
-
-
-def _ups(calls):
-    return [c.split()[5] for c in _nm(calls) if c.startswith('-w 20 connection up uuid ')]
-
-
-def test_stop_joins_the_best_saved_wifi_after_hotspot_down(box):
-    """Base: stop ran `connection down` and `radio wifi on`, then trusted NM. nuc stayed off wifi."""
-    r = _run(box, 'tak-setup-ap.sh', 'stop', env={'NM_PROFILES': PROFILES, 'NM_AP_UUIDS': 'uuid-ap'},
-             real_timeout=True)
-    assert r.returncode == 0 and 'stopped' in r.stdout, r.stdout + r.stderr
-    nm = _nm(_calls(box))
-    down = nm.index('connection down takwerx-hotspot')
-    ups = [i for i, c in enumerate(nm) if c.startswith('-w 20 connection up uuid ')]
-    assert ups, 'stop never asked NetworkManager to bring a saved wifi up: %s' % nm
-    assert ups[0] > down
-    # NM's own order: higher autoconnect priority first; autoconnect-off and AP profiles never
-    assert _ups(_calls(box)) == ['uuid-cafe']                       # it joined, so it stopped there
-    assert nm[ups[0]].endswith('uuid-cafe ifname wlp1s0')
-    assert 'device set wlp1s0 autoconnect yes' in nm
-    assert 'connection delete takwerx-hotspot' in nm
-    assert not [c for c in nm if 'device connect' in c]             # fails right after an AP (no scan yet)
-    assert 'wifi rejoined a saved network (uuid-cafe)' in (box.log / 'setup-ap.log').read_text()
-
-
-def test_stop_tries_the_next_saved_wifi_when_the_first_is_out_of_range(box):
-    r = _run(box, 'tak-setup-ap.sh', 'stop',
-             env={'NM_PROFILES': PROFILES, 'NM_AP_UUIDS': 'uuid-ap', 'NM_UP_FAIL': 'uuid-cafe'},
-             real_timeout=True)
-    assert r.returncode == 0 and 'stopped' in r.stdout
-    assert _ups(_calls(box)) == ['uuid-cafe', 'uuid-home']
-
-
-def test_stop_ends_when_no_saved_wifi_is_in_range(box):
-    r = _run(box, 'tak-setup-ap.sh', 'stop',
-             env={'NM_PROFILES': PROFILES, 'NM_AP_UUIDS': 'uuid-ap', 'NM_UP_FAIL': 'uuid-cafe,uuid-home'},
-             real_timeout=True)
-    assert r.returncode == 0 and 'stopped' in r.stdout, r.stdout + r.stderr
-    assert _ups(_calls(box)) == ['uuid-cafe', 'uuid-home']          # one pass, bounded
-    assert 'no saved wifi in range yet' in (box.log / 'setup-ap.log').read_text()
-
-
-def test_stop_with_no_saved_wifi_says_so(box):
-    r = _run(box, 'tak-setup-ap.sh', 'stop', real_timeout=True)
-    assert r.returncode == 0 and 'stopped' in r.stdout
-    assert _ups(_calls(box)) == []
-    assert 'no saved wifi profile with autoconnect' in (box.log / 'setup-ap.log').read_text()
-
-
-def test_stop_on_a_box_without_networkmanager_does_not_call_nmcli(box):
-    """Ubuntu (netplan, hostapd) keeps its own restore path."""
-    r = _run(box, 'tak-setup-ap.sh', 'stop', env={'NM_ACTIVE_RC': '3'}, real_timeout=True)
-    assert r.returncode == 0 and 'stopped' in r.stdout
-    calls = _calls(box)
-    assert _nm(calls) == []
-    assert any(c.startswith('netplan apply') for c in calls)
-
-
-def test_stop_with_no_wifi_radio_skips_the_connect(box):
-    r = _run(box, 'tak-setup-ap.sh', 'stop', env={'WIFI_IFACE': 'none'}, real_timeout=True)
-    assert r.returncode == 0 and 'stopped' in r.stdout
-    assert not [c for c in _nm(_calls(box)) if 'device connect' in c]
-
-
-# --------------------------------------------------------------------------- 2. relay watch
+# --------------------------------------------------------------------------- 1. relay watch
 
 def _wg_conf(box):
     (box.wg / 'wg0.conf').write_text('[Peer]\nEndpoint = 1.2.3.4:51820\n')
@@ -307,7 +206,7 @@ def test_relay_healthy_box_and_box_with_no_relay_stay_silent(box):
     assert list(box.state.iterdir()) == []
 
 
-# --------------------------------------------------------------------------- 3. network watch
+# --------------------------------------------------------------------------- 2. network watch
 
 def test_network_down_alert_the_console_did_not_take_is_retried(box):
     _set(box, 'network_fail_count', 2)

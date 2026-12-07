@@ -113,68 +113,6 @@ ap_capable(){
     iw list 2>/dev/null | awk '/Supported interface modes/{f=1} f&&/\* AP$/{print;exit}' | grep -q AP
 }
 
-# Run a command with a time limit when the box has `timeout` (macOS test hosts do not).
-_limit(){ if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi; }
-
-# Saved wifi profiles NM may use on its own (autoconnect yes), the way NM ranks them: higher
-# autoconnect-priority first, then most recently used. One UUID per line. Access-point and
-# other non-client profiles are left out. The type is "802-11-wireless" on older NM and
-# "wifi" on newer.
-nm_saved_wifi_uuids(){
-    nmcli -t -f UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,TIMESTAMP connection show 2>/dev/null \
-      | awk -F: '($2=="802-11-wireless" || $2=="wifi") && $3=="yes" {print ($4==""?0:$4), ($5==""?0:$5), $1}' \
-      | sort -k1,1nr -k2,2nr | awk '{print $3}' | while read -r _u; do
-            _m="$(nmcli -g 802-11-wireless.mode connection show uuid "$_u" 2>/dev/null)"
-            case "$_m" in ''|infrastructure) echo "$_u" ;; esac
-        done
-}
-
-# NetworkManager box: hand the radio back and make NM join a saved network again.
-#
-# ops #1898 (nuc, Rocky 9, Mon Dec 7 2026): the hotspot came up at 2:20 AM (no internet) and
-# was stopped at 4:13 AM when internet returned. After that NetworkManager showed wlp1s0 as
-# "disconnected: Device disconnected by user or client" and never tried OXFORD or AJ N20
-# again, though both were in range and autoconnect was yes. start_ap runs `nmcli device
-# disconnect`, and stop ran `nmcli connection down`, so NM reads both as the user's wish
-# and leaves the radio alone. "NM re-autoconnects on its own" was wrong.
-#
-# Box test (Ubuntu 22.04, NM 1.36, simulated radio, same NM message as nuc): the stuck state
-# stayed for 2 minutes. `nmcli device set autoconnect yes` did not clear it, and
-# `nmcli device connect IFACE` fails right after the AP ("A 'wireless' setting is required
-# if no AP path was given": the radio has no scan result yet). Activating a saved profile BY
-# NAME is a user request NM acts on: it scans, finds the network and joins. So: try each saved
-# wifi profile in NM's own order. Time-limited (45 s) so `stop` always ends; if nothing is in range yet,
-# the activation attempt has cleared the block and NM keeps scanning on its own (box test:
-# OXFORD switched back on 85 s after stop was joined 5 s later with no help).
-nm_rejoin_client(){
-    nmcli connection down takwerx-hotspot 2>/dev/null || true
-    # Gone for good: a leftover profile must never be picked as a wifi connection
-    # (start_ap writes it again, with a fresh key, on the next start).
-    nmcli connection delete takwerx-hotspot 2>/dev/null || true
-    nmcli radio wifi on 2>/dev/null || true
-    [ -n "$IFACE" ] || return 0
-    nmcli device set "$IFACE" autoconnect yes 2>/dev/null || true
-    _t0=$(date +%s)
-    _saw=0
-    for _u in $(nm_saved_wifi_uuids); do
-        _saw=1
-        if _limit 25 nmcli -w 20 connection up uuid "$_u" ifname "$IFACE" >>"$LOG" 2>&1; then
-            log "restore_client: wifi rejoined a saved network ($_u)"
-            return 0
-        fi
-        # The console's Stop button waits 60 s for this script: stop trying at 45 s.
-        [ $(( $(date +%s) - _t0 )) -lt 45 ] || break
-    done
-    if [ "$_saw" = 0 ]; then
-        log "restore_client: no saved wifi profile with autoconnect on this box"
-    else
-        # Box test: a network that comes back later is joined by NM on its own, because
-        # the activation attempt above cleared the "disconnected by user" block.
-        log "restore_client: no saved wifi in range yet; NetworkManager keeps scanning and will join one"
-    fi
-    return 0
-}
-
 # ---- restore the client (the never-strand path) -----------------------------
 restore_client(){
     log "restore_client: handing radio back to the client stack"
@@ -213,7 +151,9 @@ restore_client(){
         ip link set "$IFACE" down 2>/dev/null
     fi
     if have_nm; then
-        nm_rejoin_client
+        nmcli connection down takwerx-hotspot 2>/dev/null
+        nmcli radio wifi on 2>/dev/null
+        # NM re-autoconnects known profiles on its own.
     else
         [ -n "$IFACE" ] && ip link set "$IFACE" up 2>/dev/null
         # Bring the global D-Bus wpa_supplicant back (stopped in start_ap so it could
