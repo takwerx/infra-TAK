@@ -34,7 +34,8 @@
 #
 # Before it changes anything, it checks what it is about to start and to write: the compose file
 # must not ask for host access (a privileged service, a host folder outside the Authentik folder,
-# the Docker socket), and .env and the compose file must be plain files of the folder's owner.
+# the Docker socket in any service but Authentik's own worker), and .env and the compose file must
+# be plain files of the folder's owner.
 set -euo pipefail
 
 PG=authentik-postgresql-1
@@ -143,6 +144,20 @@ def inside(path, base):
     return real == base or real.startswith(base + os.sep)
 
 
+def stock_worker(name, svc, services):
+    # Authentik's own compose file gives its worker the Docker socket (for outposts it starts by
+    # itself). infra-TAK takes that mount out, but a box can still hold it, and a restore during
+    # an outage must not stop there. Only that one service may have it: named worker, the same
+    # image as the server service, command "worker", no other entrypoint.
+    server = services.get('server')
+    cmd = svc.get('command')
+    if isinstance(cmd, str):
+        cmd = cmd.split()
+    return bool(name == 'worker' and isinstance(server, dict) and svc.get('image')
+                and svc.get('image') == server.get('image')
+                and cmd == ['worker'] and not svc.get('entrypoint'))
+
+
 def compose(folder):
     try:
         model = json.loads(sys.stdin.read())
@@ -150,6 +165,7 @@ def compose(folder):
         sys.exit('the compose file could not be read (docker compose config gave no model)')
     base = os.path.realpath(folder)
     bad = []
+    notes = []
     services = model.get('services') or {}
     for name in sorted(services):
         svc = services[name]
@@ -177,8 +193,13 @@ def compose(folder):
                 kind = 'bind' if src.startswith(('/', '.', '~')) else 'volume'
             if kind != 'bind':
                 continue
-            if os.path.realpath(src) in SOCKETS or src in SOCKETS:
-                bad.append('service %s: mounts the Docker socket (%s)' % (name, src))
+            if os.path.realpath(src) in SOCKETS or src.rstrip('/') in SOCKETS:
+                if stock_worker(name, svc, services):
+                    notes.append("service worker mounts the Docker socket, as Authentik's own compose file does. "
+                                 'infra-TAK does not need this mount and takes it out at Update Now')
+                else:
+                    bad.append('service %s: mounts the Docker socket (%s). Only the Authentik worker '
+                               '(same image as server, command worker) may have it' % (name, src))
             elif not inside(src, base):
                 bad.append('service %s: mounts %s, a host folder outside %s' % (name, src, base))
     volumes = model.get('volumes') or {}
@@ -189,6 +210,9 @@ def compose(folder):
             bad.append('volume %s: is the host folder %s, outside %s' % (name, dev, base))
     for line in bad:
         print('   - ' + line)
+    if not bad:
+        for line in sorted(set(notes)):
+            print('   note: ' + line)
     sys.exit(3 if bad else 0)
 
 
@@ -211,6 +235,7 @@ compose_is_safe() {
     return 1
   fi
   if found=$(pytool compose "$DIR" 2>&1 <<< "$model"); then
+    [ -z "$found" ] || echo "$found"      # notes only
     return 0
   fi
   echo "$found"
@@ -223,6 +248,7 @@ if ! WHY=$(compose_is_safe); then
   echo "$WHY" >&2
   die "nothing was changed. Look at the compose file in $DIR. If every line above is meant to be there, run again with --allow-compose"
 fi
+[ -z "$WHY" ] || echo "$WHY"
 if [ "$KEEP_TAG" = 0 ]; then
   for F in .env docker-compose.yml compose.yml; do
     [ -e "$F" ] || [ -L "$F" ] || continue

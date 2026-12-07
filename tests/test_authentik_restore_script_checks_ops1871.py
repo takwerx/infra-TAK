@@ -53,11 +53,24 @@ def _untouched(box):
             and list(box.root.glob('authentik-before-restore-*')) == [])
 
 
+IMAGE = 'ghcr.io/goauthentik/server:2026.11.0'
+SOCKET = {'type': 'bind', 'source': '/var/run/docker.sock', 'target': '/var/run/docker.sock'}
+
+
 def _model(box, **service):
-    svc = {'volumes': [{'type': 'bind', 'source': str(box.dir / 'media'), 'target': '/media'}]}
+    svc = {'image': IMAGE, 'command': ['worker'], 'entrypoint': None,
+           'volumes': [{'type': 'bind', 'source': str(box.dir / 'media'), 'target': '/media'}]}
     svc.update(service)
-    return {'services': {'server': {'volumes': []}, 'worker': svc},
+    return {'services': {'server': {'image': IMAGE, 'command': ['server'], 'volumes': []}, 'worker': svc},
             'volumes': {'database': {'name': 'authentik_database'}}}
+
+
+def _with(model, name, **service):
+    """The model, with one more (or one changed) service."""
+    svc = dict(model['services'].get(name) or {})
+    svc.update(service)
+    model['services'][name] = svc
+    return model
 
 
 # ── the tag write ────────────────────────────────────────────────────────────
@@ -125,7 +138,14 @@ BAD = {
     'privileged': lambda box: _model(box, privileged=True),
     'host-folder': lambda box: _model(box, volumes=[{'type': 'bind', 'source': '/', 'target': '/host'}]),
     'folder-beside': lambda box: _model(box, volumes=[{'type': 'bind', 'source': str(box.dir) + '-other/x', 'target': '/x'}]),
-    'docker-socket': lambda box: _model(box, volumes=[{'type': 'bind', 'source': '/var/run/docker.sock', 'target': '/var/run/docker.sock'}]),
+    # the Docker socket: only Authentik's own worker may have it (see GOOD_SOCKET below)
+    'docker-socket': lambda box: _with(_model(box), 'server', volumes=[SOCKET]),
+    'docker-socket-in-a-new-service': lambda box: _with(_model(box), 'helper', image='alpine', command=['sleep', '1d'], volumes=[SOCKET]),
+    'docker-socket-short-form': lambda box: _with(_model(box), 'ldap', image=IMAGE, volumes=['/run/docker.sock:/var/run/docker.sock']),
+    'docker-socket-worker-with-another-image': lambda box: _model(box, image='alpine:3', volumes=[SOCKET]),
+    'docker-socket-worker-with-another-command': lambda box: _model(box, command=['sh', '-c', 'worker'], volumes=[SOCKET]),
+    'docker-socket-worker-with-an-entrypoint': lambda box: _model(box, entrypoint=['/media/run.sh'], volumes=[SOCKET]),
+    'docker-socket-worker-and-no-server': lambda box: {'services': {'worker': _model(box, volumes=[SOCKET])['services']['worker']}},
     'short-form-mount': lambda box: _model(box, volumes=['/etc:/host-etc:ro']),
     'cap-add': lambda box: _model(box, cap_add=['SYS_ADMIN']),
     'device': lambda box: _model(box, devices=[{'source': '/dev/sda', 'target': '/dev/sda'}]),
@@ -146,7 +166,11 @@ def test_a_compose_file_that_asks_for_host_access_is_refused_before_anything_cha
     assert _untouched(box), box.st()['log']
     assert 'AUTHENTIK_TAG=2026.11.0' in (box.dir / '.env').read_text()
     assert '--allow-compose' in r.stderr and 'nothing was changed' in r.stderr
-    assert ('volume x' if case == 'volume-is-a-host-folder' else 'service worker') in r.stderr
+    named = {'volume-is-a-host-folder': 'volume x', 'docker-socket': 'service server',
+             'docker-socket-in-a-new-service': 'service helper', 'docker-socket-short-form': 'service ldap'}
+    assert named.get(case, 'service worker') in r.stderr
+    if case.startswith('docker-socket'):
+        assert 'mounts the Docker socket' in r.stderr
 
 
 def test_a_mount_that_is_a_link_out_of_the_folder_is_refused(tmp_path):
@@ -192,6 +216,63 @@ def test_the_stock_layout_passes(tmp_path):
     r = box.run('--yes')
     assert r.returncode == 0, r.stdout + r.stderr
     assert box.live() == (OLD, 3)
+
+
+def _without_entrypoint(model):
+    """docker compose leaves the key out when the file sets no entrypoint."""
+    for svc in model['services'].values():
+        svc.pop('entrypoint', None)
+    return model
+
+
+# Authentik's own compose file mounts the Docker socket in its worker. infra-TAK takes the mount out,
+# but a box can still hold it (an older release, a compose file put back by hand). A restore during an
+# outage must not stop on that box.
+GOOD_SOCKET = {
+    'stock-worker': lambda box: _model(box, user='root', volumes=[
+        SOCKET, {'type': 'bind', 'source': str(box.dir / 'media'), 'target': '/media'},
+        {'type': 'bind', 'source': str(box.dir / 'certs'), 'target': '/certs'},
+        {'type': 'bind', 'source': str(box.dir / 'custom-templates'), 'target': '/templates'}]),
+    'run-path': lambda box: _model(box, volumes=[{'type': 'bind', 'source': '/run/docker.sock', 'target': '/var/run/docker.sock'}]),
+    'short-form-and-string-command': lambda box: _model(box, command='worker', volumes=['/var/run/docker.sock:/var/run/docker.sock']),
+    'read-only': lambda box: _model(box, volumes=[dict(SOCKET, read_only=True)]),
+    'no-entrypoint-key': lambda box: _without_entrypoint(_model(box, volumes=[SOCKET])),
+}
+
+
+@pytest.mark.parametrize('case', sorted(GOOD_SOCKET))
+def test_the_docker_socket_in_authentiks_own_worker_does_not_stop_a_restore(tmp_path, case):
+    box = Box(tmp_path)
+    _set(box, model=GOOD_SOCKET[case](box))
+    r = box.run('--yes')
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert box.live() == (OLD, 3) and box.st()['log'][-1] == 'up 2026.8.7'
+    assert 'note: service worker mounts the Docker socket' in r.stdout
+    assert '--allow-compose' not in r.stdout + r.stderr
+
+
+def test_check_says_the_worker_has_the_docker_socket_and_changes_nothing(tmp_path):
+    box = Box(tmp_path)
+    _set(box, model=GOOD_SOCKET['stock-worker'](box))
+    r = box.run('--check')
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.count('note: service worker mounts the Docker socket') == 1 and _untouched(box)
+
+
+def test_a_compose_file_with_no_docker_socket_gets_no_note(tmp_path):
+    box = Box(tmp_path)
+    _set(box, model=_model(box))
+    r = box.run('--yes')
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert 'note:' not in r.stdout + r.stderr
+
+
+def test_the_worker_socket_does_not_hide_another_problem(tmp_path):
+    box = Box(tmp_path)
+    _set(box, model=_with(GOOD_SOCKET['stock-worker'](box), 'server', privileged=True))
+    r = box.run('--yes')
+    assert r.returncode != 0 and _untouched(box)
+    assert 'service server: privileged' in r.stderr and 'note:' not in r.stdout + r.stderr
 
 
 def test_a_compose_file_that_changes_during_the_restore_is_not_started(tmp_path):
