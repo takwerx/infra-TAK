@@ -39294,10 +39294,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             else:
                 plog('⚠ Admin cert registration returned non-zero — you may need to register manually')
             # Copy webadmin-fed.p12 to $HOME for easy download
-            # ops #1872: the copy is made by the SSH user (mktemp: owner = that user, mode 600), with only the read
-            # done as root, and moved into place only when it has content. The old `sudo cp` left a root-owned
-            # file in the user's home with the source's mode.
-            _module_run(cfg, f't=$(mktemp "$HOME/.webadmin-fed.XXXXXX") && {{ sudo cat {fh_dir}/certs/files/webadmin-fed.p12 > "$t" 2>/dev/null && [ -s "$t" ] && mv -f "$t" "$HOME/webadmin-fed.p12" || rm -f "$t"; }}; true', timeout=15)
+            _module_run(cfg, _fedhub_p12_copy_cmd(fh_dir), timeout=15)   # ops #1872: owner = SSH user, mode 600
 
         # --- Firewall ---
         # Web UI (8080 HTTP / 9100 HTTPS): for remote hosts, scope to console IP.
@@ -39762,7 +39759,7 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         else:
             plog('⚠ webadmin-fed registration returned non-zero')
 
-        _module_run(cfg, f'sudo cp {fh_dir}/certs/files/webadmin-fed.p12 $HOME/ 2>/dev/null; true', timeout=15)
+        _module_run(cfg, _fedhub_p12_copy_cmd(fh_dir), timeout=15)   # ops #1872: owner = SSH user, mode 600
         plog('✓ webadmin-fed.p12 copied to $HOME/')
 
         ok_restart, restart_out = _module_run(cfg, 'sudo systemctl restart federation-hub 2>&1', timeout=90)
@@ -43374,6 +43371,15 @@ def _remote_docker_group(deploy_cfg, plog=None):
     if not ok and plog:
         plog(f"  ⚠ could not add the SSH user to the docker group (docker steps may fail): {(out or '')[-200:]}")
     return ok
+
+
+def _fedhub_p12_copy_cmd(fh_dir):
+    """ops #1872: shell that copies the Federation Hub admin certificate (webadmin-fed.p12) into the SSH user's
+    home for download. The copy is made by that user (mktemp: owner = the user, mode 600), with only the read
+    done as root, and moved into place only when it has content. The old `sudo cp` left a root-owned file in
+    the user's home with the source's mode."""
+    return (f't=$(mktemp "$HOME/.webadmin-fed.XXXXXX") && {{ sudo cat {fh_dir}/certs/files/webadmin-fed.p12 > "$t" 2>/dev/null '
+            f'&& [ -s "$t" ] && mv -f "$t" "$HOME/webadmin-fed.p12" || rm -f "$t"; }}; true')
 
 
 def _module_run(deploy_cfg, cmd, timeout=120, log_fn=None):
