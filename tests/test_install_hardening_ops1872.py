@@ -343,26 +343,44 @@ def test_nodered_key_is_group_1000_640_and_the_pem_stays_644_in_deploy_sh(tmp_pa
     pem = tmp_path / 'nodered.pem'
     key.write_text('k'); pem.write_text('p')
     key.chmod(0o600); pem.chmod(0o600)
-    # chgrp 1000 needs root; in a sandbox stub it so the 640 branch is exercised, then the fallback branch
+    # `chown :1000` needs root; in a sandbox stub it so the 640 branch is exercised, then the fallback branch
     stub = tmp_path / 'bin'; stub.mkdir()
-    (stub / 'chgrp').write_text('#!/bin/sh\nexit 0\n'); (stub / 'chgrp').chmod(0o755)
+    (stub / 'chown').write_text('#!/bin/sh\nexit 0\n'); (stub / 'chown').chmod(0o755)
     src = deploy[deploy.index('_nr_cert_readable() {'):]
     src = src[:src.index('\n}\n') + 3]
     r = subprocess.run(['bash', '-c', f'PATH={stub}:$PATH\n{src}\n_nr_cert_readable "{key}"; _nr_cert_readable "{pem}"'],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert oct(key.stat().st_mode & 0o777) == '0o640' and oct(pem.stat().st_mode & 0o777) == '0o644'
-    (stub / 'chgrp').write_text('#!/bin/sh\nexit 1\n')
+    (stub / 'chown').write_text('#!/bin/sh\nexit 1\n')
     key.chmod(0o600)
     r = subprocess.run(['bash', '-c', f'PATH={stub}:$PATH\n{src}\n_nr_cert_readable "{key}"'], capture_output=True, text=True)
     assert oct(key.stat().st_mode & 0o777) == '0o644' and 'could not set group 1000' in r.stdout   # never breaks Node-RED
+
+
+def test_nodered_key_group_is_set_with_chown_because_chgrp_has_no_broker_shim():
+    # Box test (ops #1872, Ubuntu 22.04, non-root console): `chgrp 1000` failed under the console (the broker shims
+    # chown and chmod, not chgrp) and the key went back to 644 on every Node-RED deploy. `chown :1000` and
+    # `chmod 640` on the cert folder are what the broker lets a non-root console do.
+    deploy = _code((ROOT / 'nodered' / 'deploy.sh').read_text())
+    boot = _code((ROOT / 'scripts' / 'bootstrap-nodered-flatfile.sh').read_text())
+    assert 'chgrp' not in deploy and 'chgrp' not in boot
+    assert 'chown ":1000"' in deploy
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('takwerx_broker_n', ROOT / 'broker' / 'takwerx_broker.py')
+    b = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b)
+    for argv in (['chown', ':1000', '/opt/tak/certs/files/nodered.key'], ['chmod', '640', '/opt/tak/certs/files/nodered.key'],
+                 ['chmod', '644', '/opt/tak/certs/files/nodered.pem']):
+        b.check_exec(argv)
+    assert 'chgrp' not in b.PATH_CHECKED_BINS and 'chgrp' not in BROKER.split('PATH_CHECKED_BINS = {')[1].split('}')[0]
 
 
 def test_bootstrap_nodered_script_does_not_make_the_key_world_readable_by_default():
     s = (ROOT / 'scripts' / 'bootstrap-nodered-flatfile.sh').read_text()
     body = s[s.index('fix_perms() {'):]
     body = body[:body.index('\n}\n')]
-    assert 'chgrp 1000' in body and 'chmod 640' in body
+    assert 'chown ":1000"' in body and 'chmod 640' in body
     assert body.count('chmod 644 "$CERT_DIR/nodered.key"') == 1      # only the can't-change-group fallback
 
 

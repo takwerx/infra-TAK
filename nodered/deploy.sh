@@ -726,12 +726,15 @@ fi
 
 # ops #1872: make a cert file readable by the Node-RED container (UID/GID 1000). A private key (*.key)
 # is given to group 1000 at mode 640 instead of 644, so other accounts on the host cannot read it;
-# certificates (public) stay 644. If the group cannot be changed (not root), the key stays 644 as
-# before: Node-RED losing its TAK Server certificate is worse than a world-readable key.
+# certificates (public) stay 644. If the group cannot be changed, the key stays 644 as before:
+# Node-RED losing its TAK Server certificate is worse than a world-readable key.
+# `chown :1000`, not `chgrp 1000`: the console runs this script as a non-root account, where `chown`
+# and `chmod` go through the broker's shims and `chgrp` has none (a box test, ops #1872, saw `chgrp`
+# fail on every non-root console and the key go back to 644).
 _nr_cert_readable() {
   case "$1" in
     *.key)
-      if chgrp 1000 "$1" 2>/dev/null; then
+      if chown ":1000" "$1" 2>/dev/null; then
         chmod 640 "$1"
         echo "    Certs: group 1000, mode 640 $1"
       else

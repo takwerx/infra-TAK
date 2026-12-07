@@ -185,7 +185,7 @@ fix_perms() {
     # container reads it as UID/GID 1000, so give the key to GROUP 1000 and take it from everyone else
     # (root:1000 0640). If the group cannot be changed here, keep the old 644 and say so: Node-RED
     # losing its TAK Server certificate is worse than a world-readable key.
-    if chgrp 1000 "$CERT_DIR/nodered.key" 2>/dev/null; then
+    if chown ":1000" "$CERT_DIR/nodered.key" 2>/dev/null; then
       chmod 640 "$CERT_DIR/nodered.key"
       echo "==> $CERT_DIR/nodered.key set to group 1000, mode 640 (Node-RED container UID/GID 1000 can read); nodered.pem 644"
     else
