@@ -61374,7 +61374,11 @@ MEDIA_PORT_SRT=18890
 # diff from v9.12.1 touches no mediamtx.yml, persist.ts or payload.ts. MediaMTX is 1.21.4 in v9.15.x.
 # NOT v9.13.0 to v9.15.0: those images lack libatomic, so Node 26 will not start and cloudtak-media-1
 # restarts with exit 127 (dfpc-coe/media-infra#63). v9.15.1 (2026-11-17) installs it. Still an amd64 + arm64 index.
-MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.15.1'
+# ops #1865: v9.16.0 (2026-12-03) is MediaMTX 1.22.1 (was 1.21.4) and nothing else. Upstream diff from v9.15.1
+# touches only the Dockerfile base-image args, package.json/lock and the changelog; mediamtx.yml, persist.ts and
+# payload.ts are unchanged. It moves the image off the ffmpeg and mbedtls3 versions of v9.15.1 that carry new
+# CVEs and ends the WebRTC audio-reorder panic of 1.22.0. amd64 + arm64 index checked 2026-12-07.
+MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.16.0'
 MEDIA_INFRA_MULTIARCH = True
 
 # ops #110: the postgis image the CloudTAK override pins (wins over CloudTAK's own pin).
