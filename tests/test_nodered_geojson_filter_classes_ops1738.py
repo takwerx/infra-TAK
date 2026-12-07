@@ -433,3 +433,25 @@ def test_page_arcgis_and_kml_saves_are_unchanged_by_the_new_steps():
     assert c['sourceType'] == 'kml' and c['filter'] == {'field': None, 'values': None}
     assert c['classField'] is None and c['classes'] is None
     assert out['moved'] == '3b.', 'the ArcGIS numbering is untouched for KML'
+
+
+def test_page_switching_the_class_field_drops_the_old_fields_icons():
+    """Found on the aws-arm box (ops #1738, Dec 7): icons picked for status values were saved under classField type."""
+    steps = _PAGE_FLOW + r'''
+      document.getElementById('classField').value = 'status';
+      await fetchClassValues();
+      _iconPickerCallback = 'Going';
+      pickIcon('SET/Fire/going.png', 'a-f-G-U-C', 'Going', 'QUJD');
+      document.getElementById('classField').value = 'status';
+      await fetchClassValues();                                  // same field again: the icon stays
+      var same = JSON.parse(JSON.stringify(state.classMappings));
+      document.getElementById('classField').value = 'type';
+      await fetchClassValues();
+      await generateKmlConfig();
+      __out({ same: same, posts: __posts });
+    '''
+    out = _page(steps)
+    assert out['same']['Going']['iconsetpath'] == 'SET/Fire/going.png'
+    c = _saved(out)
+    assert c['classField'] == 'type'
+    assert sorted(c['classes']) == ['Bush Fire', 'Grass Fire', 'Hazard Reduction', '_default'], sorted(c['classes'])

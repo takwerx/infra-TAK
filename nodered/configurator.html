@@ -5896,7 +5896,7 @@ function placeGeoJsonSteps(on) {
 
 function resetGeoJsonFilterAndClasses() {
   state.filterField = ''; state.distinctValues = []; state.selectedValues = []; state.manualSources = [];
-  state.classField = ''; state.classValues = []; state.classMappings = {}; state._openClassPanel = null;
+  state.classField = ''; state.classValues = []; state.classMappings = {}; state._openClassPanel = null; state._gjClassFieldLoaded = '';
   state.gjDistinct = {}; state.gjCounts = {}; state.gjTruncated = []; state.gjGeomKinds = '';
   ['distinctValues', 'filterStatus', 'classMappings', 'classStatus', 'allSelectedTags', 'manualTags'].forEach(function(id) {
     var e = document.getElementById(id);
@@ -5955,6 +5955,10 @@ function gjLoadFilterValues(field) {
 
 function gjLoadClassValues(field) {
   var rows = gjValuesFor(field).slice().sort(function(a, b) { return String(a[0]).localeCompare(String(b[0])); });
+  // Another field means other values: icons chosen for the old field's values must not ride along and
+  // get saved under the new field (a value that exists in both fields would take the wrong icon).
+  if (state._gjClassFieldLoaded && state._gjClassFieldLoaded !== field) state.classMappings = {};
+  state._gjClassFieldLoaded = field;
   state.classField = field;
   state.classValues = rows.map(function(r) { return String(r[0]); });
   rows.forEach(function(r) {
@@ -6023,6 +6027,7 @@ function restoreGeoJsonFilterAndClasses(c) {
   if (c.classField && c.classes && typeof c.classes === 'object') {
     _gjEnsureOption('classField', c.classField);
     state.classField = c.classField;
+    state._gjClassFieldLoaded = c.classField;
     state.classMappings = {};
     Object.keys(c.classes).forEach(function(k) { if (k !== '__proto__') state.classMappings[k] = c.classes[k]; });
     var seen = {};
