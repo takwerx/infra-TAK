@@ -120686,6 +120686,11 @@ def run_takserver_deploy(config):
                 except Exception as _e:
                     log_step(f"⚠ Could not pre-patch CoreConfig JDBC: {_e}")
 
+        # ops #1824: pin TAK to JDK 17 BEFORE its first start. A box with a newer Java left
+        # on it (5.9 brings Java 25) lets that Java win /usr/bin/java, and Remove deleted the
+        # old setenv.sh pin, so TAK would start on the wrong JVM and never write CoreConfig.xml.
+        _tak_deploy_pin_jvm(pkg, log_step)
+
         log_step(""); log_step("━━━ Step 5/9: Starting TAK Server ━━━")
         run_cmd('systemctl daemon-reload')
         changed, resync_msg = _resync_ldap_credential_to_coreconfig()
@@ -120697,6 +120702,11 @@ def run_takserver_deploy(config):
         for remaining in range(20, -1, -10):
             time.sleep(10)
             deploy_log.append(f"  \u23f3 {remaining//60:02d}:{remaining%60:02d} remaining")
+        if not _tak_wait_first_start(log_step):
+            log_step("✗ FATAL: TAK Server did not start, so the deploy stops here instead of "
+                     "going on to configure a server that is not running. Fix what is named "
+                     "above and run Deploy again.")
+            deploy_status.update({'error': True, 'running': False}); return
         log_step("✓ TAK Server started")
 
         log_step(""); log_step("━━━ Step 6/9: Configuring Firewall ━━━")
@@ -128610,8 +128620,13 @@ def _tak_jvm_pin_applies(version):
     return True, ''
 
 
-def _pin_takserver_jvm(plog=None):
+def _pin_takserver_jvm(plog=None, version=None):
     """Pin native TAK Server to its own JDK 17. Idempotent; safe to re-run every startup.
+
+    `version` (ops #1824): the TAK Server version to judge the pin by, like '5.8'. The deploy
+    passes the version of the package it just installed, because the installed-version lookup
+    answers '' until TAK has written CoreConfig.xml, and an empty version pins to 17 (right for
+    5.8 and older, wrong for 5.9, which needs Java 25). Left out, the installed package decides.
 
     Field report (Tom Endress, 2026-09-09) — a three-day enrollment outage. He installed
     `openjdk-21-jre-headless` for an unrelated tool; `update-alternatives` was in auto mode, so
@@ -128654,7 +128669,7 @@ def _pin_takserver_jvm(plog=None):
     if _tak_is_container():
         return {'skipped': 'container TAK — JVM lives in the image'}
     try:
-        _pin_ok, _pin_why = _tak_jvm_pin_applies(_get_takserver_version_info().get('version'))
+        _pin_ok, _pin_why = _tak_jvm_pin_applies(version or _get_takserver_version_info().get('version'))
     except Exception:
         _pin_ok, _pin_why = True, ''
     if not _pin_ok:
@@ -128791,6 +128806,125 @@ def _pin_takserver_jvm(plog=None):
         _log(f"\u2713 TAK Server pinned to JDK 17 at {home} ({', '.join(changed)}). "
              f"Takes effect on the next TAK Server restart.")
     return {'java_home': home, 'changed': changed}
+
+
+def _tak_deploy_pin_jvm(pkg_path, say):
+    """TAK deploy, after the package is installed and BEFORE the first start (ops #1824).
+
+    Field, Sat Dec 5 2026: a box that had TAK 5.9 (Java 25) was cleaned with Remove and then
+    deployed with 5.8. The 5.8 package added JDK 17, but `update-alternatives` was in auto
+    mode, so /usr/bin/java stayed on 25. Remove had also deleted /opt/tak, and with it the
+    setenv.sh pin. TAK started on Java 25 at Step 5, never came up, never wrote
+    CoreConfig.xml, and the deploy died at Step 8 with "CoreConfig.xml not found". The pin
+    only ran at console start, never in this deploy.
+
+    The version comes from the package FILE NAME, not from the installed package: the
+    installed-version lookup answers '' until TAK has written CoreConfig.xml, and an empty
+    version pins to 17, which is wrong for 5.9. A file name with no readable version pins, as
+    every box did before. Never raises: a failed pin is a warning, and the Step 5 check names
+    a TAK that then fails to start."""
+    ver = _tak_artifact_version(pkg_path)
+    try:
+        res = _pin_takserver_jvm(say, version=('%d.%d' % ver) if ver else None) or {}
+    except Exception as e:
+        say(f"\u26a0 JVM pin skipped: {e}")
+        return None
+    if res.get('java_home'):
+        # Read it back: a pin that did not land is how this deploy failed.
+        try:
+            cur = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else ''
+            if isinstance(cur, (bytes, bytearray)):
+                cur = cur.decode('utf-8', 'replace')
+        except Exception:
+            cur = ''
+        if _TAK_SETENV_JVM_A in (cur or ''):
+            say(f"\u2713 TAK Server will start on JDK 17 ({res['java_home']})")
+        else:
+            say(f"\u26a0 {_TAK_SETENV} has no JDK 17 pin after the pin step; TAK Server may "
+                f"start on the box's default Java.")
+    elif res.get('skipped'):
+        say(f"\u2139 JVM pin not applied: {res['skipped']}")
+    return res
+
+
+# ops #1824: how long, after the first 30 s, the deploy waits for TAK Server's first start.
+_TAK_FIRST_START_EXTRA_WAIT_S = 300
+
+
+def _tak_first_start_state():
+    """What a native TAK Server shows once it has really started: CoreConfig.xml written by
+    TAK itself (the .deb ships only CoreConfig.example.xml), TAK JVMs running, and which of
+    8089/8443 accept connections."""
+    return {'config': os.path.exists('/opt/tak/CoreConfig.xml'),
+            'procs': _tak_native_java_procs(),
+            'ports': [p for p in (8089, 8443) if _tcp_accepts(p)]}
+
+
+def _tak_first_start_ok(st):
+    """TAK started when its config exists AND something shows it runs: a TAK JVM, or an open
+    port (a console that cannot see other users' processes still sees the port)."""
+    return bool(st.get('config') and (st.get('procs') or st.get('ports')))
+
+
+def _tak_first_start_facts(st):
+    """Plain lines that say why TAK did not start: the Java the box would use, whether the
+    pin is in setenv.sh, what runs, and the last lines of the messaging log."""
+    out = []
+    out.append('CoreConfig.xml: ' + ('written' if st.get('config') else
+               'not written (TAK writes it at its first start; it never got that far)'))
+    procs = st.get('procs') or []
+    out.append('TAK processes: ' + (', '.join(sorted({os.path.basename(str(p.get('java', ''))) or 'java'
+                                                     for p in procs})) + ' (%d)' % len(procs)
+                                    if procs else 'none running'))
+    try:
+        r = subprocess.run(['java', '-version'], capture_output=True, text=True, timeout=20)
+        m = re.search(r'version "([^"]+)"', (r.stderr or '') + (r.stdout or ''))
+        alt_status, alt_value = _java_alternative_state()
+        out.append('Java this box starts by default: %s (alternative %s%s)'
+                   % (m.group(1) if m else 'unknown', alt_status or 'unknown',
+                      ' -> ' + alt_value if alt_value else ''))
+    except Exception:
+        out.append('Java this box starts by default: could not be read')
+    try:
+        cur = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else ''
+        if isinstance(cur, (bytes, bytearray)):
+            cur = cur.decode('utf-8', 'replace')
+        out.append('JDK 17 pin in %s: %s' % (_TAK_SETENV, 'present' if _TAK_SETENV_JVM_A in (cur or '') else 'missing'))
+    except Exception:
+        out.append('JDK 17 pin in %s: could not be read' % _TAK_SETENV)
+    lines = _diag_tail('/opt/tak/logs/takserver-messaging.log', 8192)
+    if lines:
+        out.append('Last lines of takserver-messaging.log:')
+        out.extend('    ' + ln[:200] for ln in lines[-8:])
+    else:
+        out.append('takserver-messaging.log: ' + ('empty' if lines == [] else _diag_unreadable('/opt/tak/logs/takserver-messaging.log')))
+    return out
+
+
+def _tak_wait_first_start(say, wait_s=None, step_s=10, state_fn=None, sleep=None, clock=None):
+    """Step 5 of the native deploy: True once TAK Server has really started, else False after
+    printing why. Before ops #1824 the deploy waited 30 s and printed "TAK Server started"
+    whatever happened, so a TAK on the wrong Java looked fine until Step 8."""
+    wait_s = _TAK_FIRST_START_EXTRA_WAIT_S if wait_s is None else wait_s
+    state_fn = state_fn or _tak_first_start_state
+    sleep = sleep or time.sleep
+    clock = clock or time.time
+    t0 = clock()
+    told = False
+    while True:
+        st = state_fn()
+        if _tak_first_start_ok(st):
+            return True
+        if clock() - t0 >= wait_s:
+            break
+        if not told:
+            say("  TAK Server has not written its config yet; waiting up to %d more minutes..." % max(1, wait_s // 60))
+            told = True
+        sleep(step_s)
+    say("\u2717 TAK Server did not start (%d seconds after the start command)." % (wait_s + 30))
+    for ln in _tak_first_start_facts(st):
+        say("  " + ln)
+    return False
 
 
 def _sync_java_cacerts(log_fn=None):
