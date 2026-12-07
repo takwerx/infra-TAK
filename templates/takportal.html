@@ -119,7 +119,7 @@
 <div class="section-title">Access</div>
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">
 <div class="btn-row" style="gap:10px">
-<a href="{{ service_url('takportal') if settings.get('fqdn') else 'http://' + settings.get('server_ip', '') + ':' + str(portal_port) }}" target="_blank" class="cert-btn cert-btn-primary" style="text-decoration:none;white-space:nowrap;font-size:12px;padding:8px 14px">👥 TAK Portal{% if not settings.get('fqdn') %} :{{ portal_port }}{% endif %}</a>
+<a href="{{ service_url('takportal') if settings.get('fqdn') else 'http://' ~ (settings.get('server_ip') or '') ~ ':' ~ portal_port }}" target="_blank" class="cert-btn cert-btn-primary" style="text-decoration:none;white-space:nowrap;font-size:12px;padding:8px 14px">👥 TAK Portal{% if not settings.get('fqdn') %} :{{ portal_port }}{% endif %}</a>
 <a href="{{ authentik_base_url }}" target="_blank" class="cert-btn cert-btn-secondary" style="text-decoration:none;white-space:nowrap;font-size:12px;padding:8px 14px">🔐 Authentik{% if not settings.get('fqdn') %} :9090{% endif %}</a>
 <a href="{{ takserver_base_url }}:8443" target="_blank" class="cert-btn cert-btn-secondary" style="text-decoration:none;white-space:nowrap;font-size:12px;padding:8px 14px">🔐 WebGUI :8443 (cert)</a>
 <a href="{{ takserver_base_url }}" target="_blank" class="cert-btn cert-btn-secondary" style="text-decoration:none;white-space:nowrap;font-size:12px;padding:8px 14px">🔑 WebGUI (password)</a>
@@ -164,6 +164,8 @@
 <span class="portal-collapse-toggle" style="transform:rotate(180deg)">&#9662;</span>
 </div>
 <div class="portal-collapse-body open" id="portal-container-logs-body">
+<div id="portal-status-row"></div>
+<div id="container-log-meta" style="font-size:11px;color:var(--text-dim);margin:0 0 4px 2px"></div>
 <div class="deploy-log" id="container-log">Loading logs...</div>
 </div>
 </div>
@@ -644,18 +646,20 @@ async function loadContainerLogs(){
         var r=await fetch('/api/takportal/logs?lines=80'+(logService?('&service='+encodeURIComponent(logService)):''));
         var d=await r.json();
         el.textContent='';
+        if(window.showLastLogLine)showLastLogLine('container-log-meta',d.last_line_at);
         if(d.entries&&d.entries.length>0){
-            d.entries.forEach(function(e){
+            d.entries.forEach(function(e,i){
                 var l=document.createElement('div');
                 if(e.indexOf('error')>=0||e.indexOf('Error')>=0)l.style.color='var(--red)';
                 else if(e.indexOf('warn')>=0||e.indexOf('Warn')>=0)l.style.color='var(--yellow)';
                 l.textContent=e;el.appendChild(l);
+                if(d.tags&&d.tags[i]&&window.addLogTag)addLogTag(el,d.tags[i]);
             });
             el.scrollTop=el.scrollHeight;
         }else{el.textContent='No logs available yet.';}
     }catch(e){el.textContent='Failed to load logs';}
 }
-if(document.getElementById('container-log')){loadContainerLogs();setInterval(loadContainerLogs,10000)}
+if(document.getElementById('container-log')){loadContainerLogs();setInterval(loadContainerLogs,10000);if(window.watchStatusRow)watchStatusRow('portal-status-row','/api/takportal/reach')}
 
 function uninstallPortal(){
     document.getElementById('portal-uninstall-modal').classList.add('open');

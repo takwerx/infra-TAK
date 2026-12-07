@@ -52,6 +52,16 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-11-26 on the same cell: that refusal left the database alone. Pinning 2026.11.0-rc2 again in `.env` and `docker-compose.yml` and running `docker compose up -d` brought server, worker and LDAP outpost back healthy on rc2, and the user written before was still there.
 - ✅ verified 2026-11-26 on the same cell: image tags on ghcr. `ghcr.io/goauthentik/server:latest` does not exist (a `latest` pin fails to pull and the old container keeps running). `2026.8` (a floating family tag) does exist; a host running it reports its image tag as `2026.8`, which does not say which patch runs. The real version is `version_current` from `GET /api/v3/admin/version/`.
 
+### Authentik: the way back is a dump restored into a NEW database (ops #1751)
+
+**Source (official):** PostgreSQL docs: `pg_restore --clean` "drops database objects before recreating them" (only objects that are in the archive); `DROP DATABASE ... WITH (FORCE)` since PostgreSQL 13; `ALTER DATABASE ... RENAME TO`. The Authentik image is `postgres:16-alpine`.
+
+- ✅ verified 2026-12-03 on a fresh-install ubuntu-22.04 box (console on infra-TAK 10.4.13-alpha, branch `claude/issue-1751`, non-root console, broker): the Update button took 2026.8.7 to 2026.11.0 in about 2 minutes and dumped the database first (`/var/lib/infratak-backups/authentik-family-move-<time>/authentik.pgdump`, root-only, plus `premove.json`). With the tag put back to 2026.8.7 the server restarts in a loop with `RuntimeError: Major version skips are not allowed ... from=2026.11.0&to=2026.8.7`. That is the state of a failed move.
+- ✅ verified 2026-12-03 on the same box: `scripts/authentik-restore-dump.sh` (stop server, worker, LDAP outpost and pgbouncer; copy the current database; `pg_restore --no-owner` of the FIRST dump into a new database `authentik_restore`; `DROP DATABASE authentik WITH (FORCE)`; `ALTER DATABASE authentik_restore RENAME TO authentik`; tag back; `docker compose up -d`) brought 2026.8.7 back healthy in about 2 minutes. The table `authentik_admin_systemsettings` (only in 2026.11) was gone, a table made before the move was still there, a table made after the move was gone, `.env` and the compose file kept their owner and mode, and the Authentik module check passed (login page, akadmin sign-in, API token, LDAP outpost up). A second Update press then moved it to 2026.11.0 again.
+- ✅ verified 2026-12-03 on the same box: the console's full-stack Restore of a backup taken before the move (broker `stack_pg_restore`, same swap) replaced the migrated database: the table made after the move was gone, the one made before was there, no `authentik_restore` database was left. A plain `pg_restore --clean --if-exists` leaves every table that is not in the dump (the table made after the move would have stayed).
+- ⚠ observation, same box: the full-stack Restore restarts the EXISTING Authentik containers (`docker start`) and does not recreate them on the restored tag. The restored compose file said 2026.8.7 while the container kept running 2026.11.0, which migrated the restored data forward again at start. Not fixed here (follow-up).
+- The new `scripts/authentik-restore-dump.sh` was run through its tests on Ubuntu 22.04 and Rocky Linux 9.9 (GNU tools, bash 5) against a fake Docker; the real Postgres run is Ubuntu 22.04 x86_64 only. Rocky 9 and ARM64 real runs: not tested.
+
 ## MeshRelay (R3 Systems, RyanR3/MeshRelayServer): v4.9.1 to v4.15.0, what an update and a rollback meet (ops #1737)
 
 **Source (official):** the project's own release notes and source at the tags https://github.com/RyanR3/MeshRelayServer/releases (v4.14.0 and v4.15.0 say "no downgrade"); `credentials.go` `migrateCredentials`, `secure.go`, `preauth_log.go`, `server.go` (initial password), at tag v4.15.0.
@@ -86,6 +96,14 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-01 on the Rocky 9.9 host with firewalld running: `firewall-cmd --reload` leaves a chain that DOCKER-USER jumps to, and the jumps, in place.
 - ✅ verified 2026-12-01 on both: iptables rules are gone after a reboot, and Docker has published its ports before a unit ordered `After=docker.service` runs. The port guard unit ran 3 to 4 s after Docker became active.
 - ✅ verified 2026-12-01 on the Ubuntu 22.04 host: Docker published the Authentik LDAP ports 389 and 636 on IPv4 and on `[::]`, and 9090, 1880 and 8765 on IPv4 only.
+
+## Docker: `log-opts` in daemon.json reach only containers made after the change (ops #1747)
+
+**Source (official):** https://docs.docker.com/engine/logging/configure/ ("the default logging driver for all containers" and its options are set in `daemon.json`; "restart Docker for the changes to take effect for newly created containers. Existing containers don't use the new logging configuration"), https://docs.docker.com/engine/daemon/live-restore/.
+
+- infra-TAK sets `log-opts` 50m x 3 in `/etc/docker/daemon.json` (`_ensure_docker_log_limits`, and on a remote module host `_ensure_docker_log_limits_remote`). A Docker restart is needed for the file to count, and it stops every container on that host (live-restore is off by default and a remote host does not turn it on); containers with restart policy `unless-stopped` or `always` come back, one with `no` stays down.
+- ✅ verified 2026-12-03 on a Rocky 9.9 and an Ubuntu 22.04 remote host, Docker 29.10.1: after the file was written and Docker restarted, a container made afterwards shows `LogConfig` `json-file` with `max-file:3 max-size:50m`, and the Node-RED container that was running before shows an empty `Config` (`map[]`): it keeps unlimited logs. Only a new container made from the same module (Update with a new image, Deploy) gets the cap.
+- Since ops #1747 the console start sets the file on a remote module host that lacks it (`_startup_remote_docker_log_limits`). It does not recreate containers; it logs the names of the ones still without a cap.
 
 ## ufw: rules that go by interface, and Docker with its `iptables` setting off (ops #1638)
 
@@ -137,6 +155,23 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - `psql "sslmode=require"` against the new cluster before the TLS lines return answers `server does not support SSL, but SSL was required`, which is what TAK logs. ✅ verified 2026-12-01.
 - ✅ verified 2026-12-02 on a fresh-install two-VM pair (AWS Ubuntu 22.04, TAK 5.7-RELEASE43 core and database; Server One's SSH user a non-root user with `NOPASSWD: ALL`): the console's Update TAK Server with the 5.8-RELEASE105 core and database packages took the guided two-server migration; the new PostgreSQL 18 cluster ended with `ssl = on` and TAK Server held 4 TLS connections to it.
 - Not tested: the RHEL layout (`/var/lib/pgsql/N/data`), which uses `pg_upgrade` directly and the same file modes.
+
+## TAK Server 5.9: needs Java 25 (ops #1816)
+
+**Source (official):** the TAK Server 5.9-RELEASE24 packages (`takserver-core_5.9-RELEASE24_all.deb`, `takserver-5.9-RELEASE24.noarch.rpm`, the hardened Docker zip) and `TAK_Server_Configuration_Guide_5.9.pdf` (pp. 7-11, 21-23), from tak.gov.
+- The package depends on `openjdk-25-jdk` (deb) or `java-25-openjdk-devel` (rpm); 5.8 depended on Java 17. `SchemaManager.jar` is Java class version 69 (Java 25). No maintainer script sets `JAVA_HOME` or calls `alternatives`: the database script runs the first `java` on PATH, so the default `java` must be 25 before the package installs. The guide says the same (`java -version`, then `alternatives --config java`).
+- ✅ verified Dec 5, 2026 on a fresh Rocky 9 box (fresh-install run fi-20261205-150715): with Java 17 as the default the schema step fails with `UnsupportedClassVersionError ... class file version 69.0, only recognizes up to 61.0`, and the installer still prints "Database updated".
+- Read from the package, not yet run on a box: PostgreSQL stays 18 (db scripts identical to 5.8), schema goes V106 to V109, `makeCert.sh` makes 4096-bit RSA keys, `enable_admin.sh` and `start.sh` are gone from `/opt/tak`, CoreConfig `updateinterval` is documented in seconds (the 5.8 guide said milliseconds), the hardened Docker bundle moves to Temurin 25.
+- What infra-TAK does about it: refuses 5.9 packages until the upgrade path is built (plan: `docs/TAK-SERVER-5.9-UPGRADE-PATH.md` in the private takwerx/infra-TAK-notes repo).
+
+## MediaMTX 1.22.1: the WebRTC audio panic (ops #1743)
+
+**Source (official):** the v1.22.1 release notes (https://github.com/bluenviron/mediamtx/releases/tag/v1.22.1) and `git compare v1.22.0...v1.22.1` (3 commits; the only code change is `internal/protocols/webrtc/inbound_track.go`, the audio RTP reorder buffer size 5 -> 4, a power of two; upstream #6607, #6329).
+
+- ✅ verified 2026-12-03 on a fresh-install ubuntu-22.04 box and on aws-arm (aarch64): a throwaway MediaMTX with `webrtc: yes` and an aiortc Opus audio publisher (WHIP) over a lossy, reordering UDP link (`tc netem` on `lo`, UDP only: delay 20ms +-15ms, loss 5%, reorder 30%) PANICS on v1.22.0 (nil pointer in `rtpreceiver.(*Receiver).ProcessPacket2`, called from `webrtc.(*InboundTrack).start`, `inbound_track.go:425`; process exit code 2) in 3 of 3 runs on x86 and 1 of 1 on ARM64, and v1.22.1 stays up for the whole run in 3 of 3 x86 and 2 of 2 ARM64 runs. Recipe: `work/ops/infra-TAK-1743-scripts/lossy.sh` and `whip_audio.py` (ops workspace).
+- ✅ verified 2026-12-03: infra-TAK's MediaMTX config (both deploy templates in `app.py`), the TVR image's `mediaMTX.yml` and the standalone mediamtx-installer Ubuntu script all ship `webrtc: no`. A stock box does not listen on the WebRTC port, so the crash is reachable only on a box where the operator turned WebRTC on.
+- ✅ verified 2026-12-03 (fresh-install ubuntu-22.04 and rocky-9 with SELinux Enforcing, real upstream binaries, infra-TAK config, stream running): the editor's Upgrade installs v1.22.1 and Rollback restores the earlier binary from v1.22.0 (both platforms), v1.21.4 and v1.19.3 (Ubuntu); the config file is byte-identical after each; recordings made before an Upgrade stay and recording goes on after it.
+- ✅ verified 2026-12-03: a TVR box built on v1.22.0 shows `security_update` once the console is on the commit that pins v1.22.1, and the console's TVR Update rebuilds the image on v1.22.1 and clears the flag.
 
 ## MediaMTX 1.22.0: what a customer's config and our readers meet (ops #1643)
 
