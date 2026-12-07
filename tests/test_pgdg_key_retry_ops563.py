@@ -114,6 +114,7 @@ def _setup_ns(curl_results, calls, sleeps, logs, apt=(True, '')):
         _sudo_wrap=lambda a: a,
         PGDG_APT_KEY_FPR='B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8',
         _key_primary_fprs=lambda k: ['B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8'],
+        _fpr_allowed=lambda got, allowed: bool(got) and len(got) == 1 and got[0] in allowed.split(),
         _vendor_key_refusal=lambda label, exp, got: f'the {label} signing key changed ({got}, expected {exp})',
         _pkg_install=lambda *a, **k: (True, ''),
         os=types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: False)),

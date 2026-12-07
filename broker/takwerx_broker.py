@@ -6734,7 +6734,8 @@ CADDY_RELOAD_USER = 'caddy'
 # is only checked with --setopt=localpkg_gpgcheck=1, and then only against a key already in the rpm
 # database). A non-root console cannot run `rpm --import`, so this op does it: the request carries
 # only the NAME of a vendor key; the URL and the expected fingerprint are fixed here. The key is
-# downloaded to a private temp file, must be exactly one primary key with that fingerprint, and only
+# downloaded to a private temp file, must be exactly one primary key with that fingerprint (a value may hold
+# several, space separated: the current key and the next), and only
 # then goes into the rpm database. The console holds the same fingerprints in app.py
 # (tests/test_vendor_key_checks_ops1872.py keeps the two tables equal).
 VENDOR_RPM_KEYS = {
@@ -6800,10 +6801,10 @@ def _do_rpm_import_key(req):
     if not data or len(data) > _RPM_KEY_MAX_BYTES or b'BEGIN PGP PUBLIC KEY BLOCK' not in data:
         return {'ok': False, 'error': f'the {vendor} key download is not a PGP key'}
     fprs = _rpm_key_primary_fprs(data)
-    if fprs != [fpr]:
+    if not (fprs and len(fprs) == 1 and fprs[0] in fpr.split()):     # fpr may hold several (current and next)
         return {'ok': False, 'refused': True, 'fingerprint': ','.join(fprs or []) or 'unreadable',
                 'error': (f'the {vendor} signing key changed or could not be read (fingerprint '
-                          f'{",".join(fprs or []) or "unreadable"}, expected {fpr}); nothing was imported')}
+                          f'{",".join(fprs or []) or "unreadable"}, expected {" or ".join(fpr.split())}); nothing was imported')}
     fd, path = tempfile.mkstemp(prefix='rpmkey-', suffix='.asc')
     try:
         with os.fdopen(fd, 'wb') as f:

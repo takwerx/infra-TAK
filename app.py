@@ -5566,6 +5566,12 @@ DOCKER_APT_KEY_FPR = '9DC858229FC7DD38854AE2D88D81803C0EBFCD88'
 #   16-digit key id, which matches). Taken from the key file the vendor serves over HTTPS; a box test
 #   (apt update against the repo) proves the repo is signed by it.
 # tests/test_vendor_key_checks_ops1872.py fails if a key is added or fetched with no check.
+#
+# A constant may hold SEVERAL fingerprints separated by one space (the current key and the next one, once a
+# vendor publishes it), so a rotation does not break installs the day it happens. Today every constant holds
+# one: no vendor above publishes its next key (Assumed, checked Mon Dec 7, 2026). The nightly workflow
+# .github/workflows/vendor-key-check.yml (tools/check_vendor_keys.py) downloads each key and fails when it is
+# not in the list, so we hear about a rotation before a customer does.
 PGDG_APT_KEY_FPR = 'B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8'
 CADDY_APT_KEY_FPR = '65760C51EDEA2017CEA2CA15155B6D79CA56EA34'
 MONGODB_70_KEY_FPR = 'E58830201F7DD82CD808AA84160D26BB1785BA38'
@@ -5601,12 +5607,25 @@ def _key_primary_fprs(armored):
     return out
 
 
+# What the operator does when a vendor key does not match. Used by every Python and shell check below; no quote,
+# backslash or dollar sign, so it sits safely inside a double-quoted shell echo.
+KEY_CHANGED_ADVICE = ('Nothing was installed and nothing already on this box was changed. '
+                      'Open the Console page and click Update Now: a newer infra-TAK may already carry the new key. '
+                      'If you are on the newest version, open an issue at github.com/takwerx/infra-TAK so we can ship it.')
+
+
+def _fpr_allowed(fprs, allowed):
+    """True when `fprs` (from _key_primary_fprs) is exactly ONE primary key and it is one of `allowed`
+    (a fingerprint, or several separated by spaces)."""
+    return bool(fprs) and len(fprs) == 1 and fprs[0] in str(allowed).split()
+
+
 def _vendor_key_refusal(label, fpr_expected, fprs):
     """Plain words for a key that did not match (a vendor that rotates its key must give THIS message,
     never a half-installed box)."""
     got = ', '.join(fprs) if fprs else 'unreadable'
-    return (f'the {label} signing key changed or could not be read (fingerprint {got}, expected {fpr_expected}). '
-            f'Nothing was installed. Update infra-TAK, which carries the new fingerprint.')
+    return (f'the {label} signing key changed or could not be read (fingerprint {got}, expected '
+            f'{" or ".join(str(fpr_expected).split())}). {KEY_CHANGED_ADVICE}')
 
 
 # POSIX sh pieces shared by every checked key fetch. `/usr/bin/gpg` by absolute path: a non-root console's
@@ -5617,15 +5636,16 @@ _SH_PRIMARY_FPRS = ('/usr/bin/gpg --batch --homedir "$_gh" --with-colons --show-
 
 def _vendor_key_verify_sh(fpr, label, sudo=''):
     """sh text: succeeds only when the armored key in "$_k" has exactly one primary key and its fingerprint
-    is `fpr` (a literal, or a shell variable such as '$MFPR'). Otherwise it deletes "$_k", prints a plain
+    is `fpr` (a literal or a shell variable such as '$MFPR', either holding one fingerprint or several
+    separated by spaces). Otherwise it deletes "$_k", prints a plain
     message on stderr and fails. gnupg is installed first when /usr/bin/gpg is missing (`sudo` as in
     _vendor_apt_key_sh)."""
     return (
         f'{{ [ -x /usr/bin/gpg ] || {sudo}apt-get install -y -qq gnupg >/dev/null 2>&1 || {sudo}dnf install -y -q gnupg2 >/dev/null 2>&1; '
         '_gh=$(mktemp -d) && _f=$(' + _SH_PRIMARY_FPRS + '); rm -rf "$_gh"; '
-        f'if [ "$_f" != "{fpr}" ]; then rm -f "$_k"; '
+        f'case " {fpr} " in *" $_f "*) ;; *) rm -f "$_k"; '
         f'echo "the {label} signing key changed or could not be read (fingerprint [$_f], expected {fpr}). '
-        'Nothing was installed. Update infra-TAK, which carries the new fingerprint." >&2; false; fi; }'
+        f'{KEY_CHANGED_ADVICE}" >&2; false;; esac; }}'
     )
 
 
@@ -5705,7 +5725,7 @@ def _vendor_rpm_install(kind, el, arch=None, log_fn=None, timeout=300):
     vendor key (see VENDOR_RPM_KEYS). On any refusal nothing is installed and the output is plain words."""
     spec = _vendor_rpm_spec(kind, el, arch)
     if not spec:
-        msg = f'no pinned {kind} signing key for EL{el}: update infra-TAK'
+        msg = f'no pinned {kind} signing key for EL{el}: click Update Now on the Console page for a newer infra-TAK'
         if log_fn:
             log_fn(f'  ✗ {msg}')
         return False, msg
@@ -5730,14 +5750,14 @@ def _vendor_rpm_install_sh(kind, el, arch=None, S='sudo '):
     For a remote host or a root script. `el` may be a Python value or a shell variable text such as
     '$EL' (EPEL picks its key by a `case`); `S` is the privilege prefix ('sudo ', '$S ' or '')."""
     if kind == 'epel':
-        cases = ''.join(f'{n[5:]}) _ku={VENDOR_RPM_KEYS[n][0]}; _kf={VENDOR_RPM_KEYS[n][1]};; ' for n in
+        cases = ''.join(f'{n[5:]}) _ku={VENDOR_RPM_KEYS[n][0]}; _kf="{VENDOR_RPM_KEYS[n][1]}";; ' for n in
                         ('epel-8', 'epel-9', 'epel-10'))
-        pick = (f'case "{el}" in {cases}*) echo "no pinned EPEL signing key for EL{el}: update infra-TAK" >&2; false;; esac && ')
+        pick = (f'case "{el}" in {cases}*) echo "no pinned EPEL signing key for EL{el}: Update Now on the Console page for a newer infra-TAK" >&2; false;; esac && ')
         rpm_url = f'https://dl.fedoraproject.org/pub/epel/epel-release-latest-{el}.noarch.rpm'
         label = 'EPEL'
     else:
         name, rpm_url, label = _vendor_rpm_spec(kind, el, arch)
-        pick = f'_ku={VENDOR_RPM_KEYS[name][0]}; _kf={VENDOR_RPM_KEYS[name][1]}; '
+        pick = f'_ku={VENDOR_RPM_KEYS[name][0]}; _kf="{VENDOR_RPM_KEYS[name][1]}"; '
     return (
         '{ ' + pick + '_k=$(mktemp) && '
         '{ curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 60 "$_ku" -o "$_k" '
@@ -42449,9 +42469,9 @@ def _caddy_key_check_prelude(dest=CADDY_APT_KEYRING):
         '_ck() { _k=$(mktemp) || return 1; cat > "$_k"; '
         '[ -x /usr/bin/gpg ] || apt-get install -y -qq gnupg >/dev/null 2>&1; '
         '_gh=$(mktemp -d) && _f=$(' + _SH_PRIMARY_FPRS + '); rm -rf "$_gh"; '
-        f'if [ "$_f" != "{CADDY_APT_KEY_FPR}" ]; then rm -f "$_k"; '
+        f'case " {CADDY_APT_KEY_FPR} " in *" $_f "*) ;; *) rm -f "$_k"; '
         f'echo "the Caddy signing key changed or could not be read (fingerprint [$_f], expected {CADDY_APT_KEY_FPR}). '
-        'Nothing was installed. Update infra-TAK, which carries the new fingerprint." >&2; return 2; fi; '
+        f'{KEY_CHANGED_ADVICE}" >&2; return 2;; esac; '
         f'gpg --batch --yes --dearmor -o "{dest}" < "$_k"; _r=$?; rm -f "$_k"; return $_r; }}\n'
     )
 
@@ -120718,7 +120738,7 @@ def _setup_pgdg_apt_source():
         if _fprs is None:
             _pkg_install(['gnupg'], log_fn=log_step, timeout=300)
             _fprs = _key_primary_fprs(key)
-        if _fprs != [PGDG_APT_KEY_FPR]:
+        if not _fpr_allowed(_fprs, PGDG_APT_KEY_FPR):
             log_step("")
             log_step("✗ FATAL: " + _vendor_key_refusal('PostgreSQL', PGDG_APT_KEY_FPR, _fprs))
             return False

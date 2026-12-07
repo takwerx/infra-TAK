@@ -116,7 +116,7 @@ KEY_CONSTS = ('PGDG_APT_KEY_FPR', 'CADDY_APT_KEY_FPR', 'MONGODB_70_KEY_FPR', 'MO
 def test_one_fingerprint_constant_per_key_and_each_is_40_hex():
     ns = _ns(KEY_CONSTS)
     for c in KEY_CONSTS:
-        assert re.fullmatch(r'[0-9A-F]{40}', ns[c]), c
+        assert all(re.fullmatch(r'[0-9A-F]{40}', f) for f in ns[c].split()), c    # a value may list several
     assert len({ns[c] for c in KEY_CONSTS}) == len(KEY_CONSTS)
 
 
@@ -160,7 +160,7 @@ def _key_text(tmp_path):
 
 @pytest.mark.skipif(not GPG, reason='gpg needed')
 def test_helper_installs_a_matching_key_and_keeps_the_old_one_when_the_fingerprint_differs(tmp_path):
-    ns = _ns(('_SH_PRIMARY_FPRS',), ('_vendor_key_verify_sh', '_vendor_apt_key_sh'))
+    ns = _ns(('_SH_PRIMARY_FPRS', 'KEY_CHANGED_ADVICE'), ('_vendor_key_verify_sh', '_vendor_apt_key_sh'))
     asc, fpr = _key_text(tmp_path)
     src = tmp_path / 'k.asc'
     src.write_bytes(asc)
@@ -173,12 +173,12 @@ def test_helper_installs_a_matching_key_and_keeps_the_old_one_when_the_fingerpri
             assert r.returncode == 0 and dest.read_bytes() == asc
         else:
             assert r.returncode != 0 and dest.read_text() == 'OLD'
-            assert 'signing key changed' in r.stderr and 'Update infra-TAK' in r.stderr
+            assert 'signing key changed' in r.stderr and 'Update Now' in r.stderr and 'github.com/takwerx/infra-TAK' in r.stderr
 
 
 @pytest.mark.skipif(not GPG, reason='gpg needed')
 def test_a_key_file_with_a_second_primary_key_is_refused(tmp_path):
-    ns = _ns(('_SH_PRIMARY_FPRS',), ('_vendor_key_verify_sh', '_vendor_apt_key_sh'))
+    ns = _ns(('_SH_PRIMARY_FPRS', 'KEY_CHANGED_ADVICE'), ('_vendor_key_verify_sh', '_vendor_apt_key_sh'))
     a, fpr = _key_text(tmp_path / 'x') if (tmp_path / 'x').mkdir() is None else (None, None)
     b, _ = _key_text(tmp_path / 'y') if (tmp_path / 'y').mkdir() is None else (None, None)
     src = tmp_path / 'two.asc'
@@ -200,7 +200,7 @@ def test_key_primary_fprs_python_matches(tmp_path):
 
 @pytest.mark.skipif(not GPG, reason='gpg needed')
 def test_caddy_sink_refuses_a_wrong_key_and_is_not_retried(tmp_path):
-    ns = _ns(('CADDY_APT_KEY_FPR', '_SH_PRIMARY_FPRS', 'CADDY_FETCH_TRIES', 'CADDY_FETCH_DELAY', 'CADDY_APT_KEYRING'),
+    ns = _ns(('CADDY_APT_KEY_FPR', '_SH_PRIMARY_FPRS', 'CADDY_FETCH_TRIES', 'CADDY_FETCH_DELAY', 'CADDY_APT_KEYRING', 'KEY_CHANGED_ADVICE'),
              ('_caddy_key_check_prelude', '_caddy_fetch_shell'))
     asc, fpr = _key_text(tmp_path)
     src = tmp_path / 'k.asc'
@@ -221,7 +221,7 @@ def test_caddy_sink_refuses_a_wrong_key_and_is_not_retried(tmp_path):
 
 
 def test_rpm_helpers_generate_valid_shell_with_the_gpgcheck_setopt():
-    ns = _ns(('EPEL9_RPM_KEY_FPR', 'PGDG_RPM_KEY_FPR', 'PGDG_RPM_AARCH64_KEY_FPR', 'VENDOR_RPM_KEYS', '_SH_PRIMARY_FPRS'),
+    ns = _ns(('EPEL9_RPM_KEY_FPR', 'PGDG_RPM_KEY_FPR', 'PGDG_RPM_AARCH64_KEY_FPR', 'VENDOR_RPM_KEYS', '_SH_PRIMARY_FPRS', 'KEY_CHANGED_ADVICE'),
              ('_vendor_rpm_spec', '_vendor_key_verify_sh', '_vendor_rpm_install_sh'))
     for args in (('epel', '9', None, 'sudo '), ('epel', '$EL', None, '$S '), ('pgdg', '9', 'x86_64', 'sudo '),
                  ('pgdg', '9', 'aarch64', 'sudo ')):
@@ -388,3 +388,101 @@ def test_fedhub_p12_copy_command_leaves_an_owned_0600_file_and_never_an_empty_on
     subprocess.run(['bash', '-c', bad], env={**os.environ, 'HOME': str(home)}, check=True)
     assert out.read_text() == 'secret'                  # a failed read keeps the old copy, leaves no empty file
     assert not [p for p in home.iterdir() if p.name.startswith('.webadmin-fed.')]
+
+
+# ───────── lead's forecast gap: a vendor key rotation must not stop installs (ops #1872) ─────────
+
+@pytest.mark.skipif(not GPG, reason='gpg needed')
+def test_a_list_of_fingerprints_accepts_either_key_and_the_old_one_stays_when_none_match(tmp_path):
+    ns = _ns(('_SH_PRIMARY_FPRS', 'KEY_CHANGED_ADVICE'), ('_vendor_key_verify_sh', '_vendor_apt_key_sh'))
+    asc, fpr = _key_text(tmp_path)
+    src = tmp_path / 'k.asc'
+    src.write_bytes(asc)
+    dest = tmp_path / 'out.asc'
+    for want, ok in ((f'{"1" * 40} {fpr}', True), (f'{fpr} {"1" * 40}', True), (f'{"1" * 40} {"2" * 40}', False),
+                     (f'{fpr[:20]}', False)):                                   # half a fingerprint is not a match
+        dest.write_text('OLD')
+        sh = ns['_vendor_apt_key_sh'](f'file://{src}', str(dest), want, 'Test').replace('/usr/bin/gpg', GPG)
+        r = subprocess.run(['bash', '-c', sh], capture_output=True, text=True, timeout=60)
+        if ok:
+            assert r.returncode == 0 and dest.read_bytes() == asc, want
+        else:
+            assert r.returncode != 0 and dest.read_text() == 'OLD', want
+
+
+def test_refusal_text_names_the_vendor_and_tells_the_operator_what_to_do():
+    ns = _ns(('KEY_CHANGED_ADVICE',), ('_fpr_allowed', '_vendor_key_refusal'))
+    msg = ns['_vendor_key_refusal']('PostgreSQL', 'A' * 40 + ' ' + 'B' * 40, ['C' * 40])
+    assert 'PostgreSQL signing key changed' in msg and 'C' * 40 in msg and 'or ' in msg
+    assert 'Update Now' in msg and 'github.com/takwerx/infra-TAK' in msg and 'nothing already on this box was changed' in msg
+    assert '"' not in ns['KEY_CHANGED_ADVICE'] and '$' not in ns['KEY_CHANGED_ADVICE'] and '\\' not in ns['KEY_CHANGED_ADVICE']
+    assert ns['_fpr_allowed'](['B' * 40], 'A' * 40 + ' ' + 'B' * 40)
+    assert not ns['_fpr_allowed'](['C' * 40], 'A' * 40 + ' ' + 'B' * 40)
+    assert not ns['_fpr_allowed'](['A' * 40, 'B' * 40], 'A' * 40 + ' ' + 'B' * 40)    # two primary keys: refused
+    assert not ns['_fpr_allowed'](None, 'A' * 40) and not ns['_fpr_allowed']([], 'A' * 40)
+
+
+def test_broker_accepts_a_listed_fingerprint_and_refuses_others(monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('takwerx_broker_t2', ROOT / 'broker' / 'takwerx_broker.py')
+    b = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b)
+    url = b.VENDOR_RPM_KEYS['epel-9'][0]
+    monkeypatch.setitem(b.VENDOR_RPM_KEYS, 'epel-9', (url, 'A' * 40 + ' ' + 'B' * 40))
+    monkeypatch.setattr(b.shutil, 'which', lambda n: '/bin/true')
+    import io, urllib.request
+    monkeypatch.setattr(urllib.request, 'urlopen',
+                        lambda *a, **k: io.BytesIO(b'-----BEGIN PGP PUBLIC KEY BLOCK-----\nx\n'))
+    monkeypatch.setattr(b, '_rpm_key_primary_fprs', lambda data: ['C' * 40])
+    r = b._do_rpm_import_key({'vendor': 'epel-9'})
+    assert r.get('refused') and 'A' * 40 + ' or ' + 'B' * 40 in r['error']
+    monkeypatch.setattr(b, '_rpm_key_primary_fprs', lambda data: ['B' * 40])
+    monkeypatch.setattr(b.subprocess, 'run', lambda *a, **k: types_ns(returncode=0, stdout='', stderr=''))
+    assert b._do_rpm_import_key({'vendor': 'epel-9'}).get('ok') is True
+
+
+def types_ns(**kw):
+    import types
+    return types.SimpleNamespace(**kw)
+
+
+def _checker():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('check_vendor_keys_t', ROOT / 'tools' / 'check_vendor_keys.py')
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_nightly_checker_reads_every_key_the_install_trusts():
+    m = _checker()
+    ns = m.load_constants(str(ROOT / 'app.py'))
+    rows = m.key_table(ns)
+    assert len(rows) == 4 + len(ns['VENDOR_RPM_KEYS'])
+    code = _code(APP)
+    for label, url, allowed in rows:
+        assert allowed and all(re.fullmatch(r'[0-9A-F]{40}', f) for f in allowed), label
+        # the URL the checker downloads is the URL the install downloads (MongoDB's carries ${MONGO_VER} in app.py)
+        assert url.replace('server-7.0', 'server-${MONGO_VER}').replace('server-4.4', 'server-${MONGO_VER}') in code \
+            or url in code, (label, url)
+
+
+def test_nightly_checker_goes_red_when_a_vendor_rotates_and_green_when_it_matches(monkeypatch, capsys):
+    m = _checker()
+    ns = m.load_constants(str(ROOT / 'app.py'))
+    monkeypatch.setattr(m, 'fetch', lambda url: b'key')
+    every = [f for _, _, a in m.key_table(ns) for f in a]
+    monkeypatch.setattr(m, 'primary_fprs', lambda data: [every[0]])
+    assert m.main(['--only', 'PostgreSQL']) == 0
+    monkeypatch.setattr(m, 'primary_fprs', lambda data: ['9' * 40])
+    assert m.main(['--only', 'PostgreSQL']) == 1
+    out = capsys.readouterr().out
+    assert 'CHANGED PostgreSQL apt (PGDG)' in out and '9' * 40 in out
+    monkeypatch.setattr(m, 'primary_fprs', lambda data: None)
+    assert m.main(['--only', 'Caddy']) == 2
+
+
+def test_nightly_workflow_runs_the_checker_every_night():
+    wf = (ROOT / '.github' / 'workflows' / 'vendor-key-check.yml').read_text()
+    assert 'schedule:' in wf and 'cron:' in wf and 'tools/check_vendor_keys.py' in wf
+    assert 'secrets.' not in wf and 'contents: read' in wf
