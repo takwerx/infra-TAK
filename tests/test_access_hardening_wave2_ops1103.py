@@ -170,7 +170,8 @@ def test_sshd_values_that_could_cut_an_operator_off_stay_at_the_safe_side():
     v = dict(B.ACCESS_SSHD_LINES)
     assert v['PubkeyAuthentication'] == 'yes' and v['PermitEmptyPasswords'] == 'no'
     assert int(v['MaxSessions']) >= 10                    # the default: no new limit on TAK Portal
-    assert int(v['MaxAuthTries']) >= 4 and int(v['LoginGraceTime']) >= 60
+    assert 'MaxAuthTries' not in v        # 4 refuses an operator whose ssh-agent holds 5 keys (box test)
+    assert int(v['LoginGraceTime']) >= 60
     assert int(v['ClientAliveCountMax']) >= 3             # a dead peer only; never a busy one
     assert v['LogLevel'] == 'INFO'                        # what fail2ban reads today
 
@@ -573,3 +574,10 @@ def test_probe_maps_wildcard_listen_addresses_to_loopback(monkeypatch):
     monkeypatch.setattr(B.socket, 'create_connection', lambda addr, timeout=0: (seen.append(addr), _Sock(b'SSH-2.0-x'))[1])
     REAL_PROBE(['0.0.0.0:2222', '[::]:2222'])
     assert seen[0] == ('127.0.0.1', 2222)
+
+
+def test_logrotate_file_sets_su_root_because_var_log_is_group_writable():
+    # Ubuntu's /var/log is root:syslog 775: without a `su` line logrotate skips the file
+    # ("parent directory has insecure permissions"), measured on Ubuntu 22.04 ARM64.
+    text = B._access_logrotate_text()
+    assert '/var/log/sudo.log {' in text and 'su root root' in text and 'create 0600 root root' in text

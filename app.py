@@ -11007,16 +11007,17 @@ def _ensure_host_hardening(plog=None):
 # Everything is done by the broker's fixed-shape op `access_harden` (the console sends an
 # action and nothing else: the broker owns the file text, runs `sshd -t` and `visudo -c`,
 # reloads sshd and probes it, and takes everything back when a step fails). What it writes:
-#   /etc/ssh/sshd_config.d/99-infra-tak-hardened.conf   13 keys, none of them a way in or out
+#   /etc/ssh/sshd_config.d/99-infra-tak-hardened.conf   12 keys, none of them a way in or out
 #   /etc/sudoers.d/99-infra-tak-hardened                `Defaults logfile`, `timestamp_timeout`
 #   /etc/logrotate.d/infra-tak-sudo                     rotates that log
 #   /etc/cron.* and /etc/crontab                        modes narrowed (0700 and 0600)
 # Deliberately NOT here: Port, PasswordAuthentication, PermitRootLogin, AllowUsers, TCP and
 # agent forwarding (operators tunnel to the console on :5001 and hop through boxes), ciphers,
-# the umask, PAM. The row for each is in the baseline doc with its reason.
+# the umask, PAM, MaxAuthTries (4 refuses an ssh-agent with 5 or more keys). The row for each is in
+# the baseline doc with its reason.
 # ============================================================================
 ACCESS_HARDEN_KEYS = ('ClientAliveInterval', 'ClientAliveCountMax', 'LoginGraceTime',
-                      'MaxAuthTries', 'MaxSessions', 'MaxStartups', 'LogLevel',
+                      'MaxSessions', 'MaxStartups', 'LogLevel',
                       'PermitEmptyPasswords', 'IgnoreRhosts', 'PermitUserEnvironment',
                       'PubkeyAuthentication', 'X11Forwarding', 'X11UseLocalhost')
 

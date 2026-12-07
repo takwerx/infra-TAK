@@ -6773,11 +6773,13 @@ ACCESS_STATE = '/var/lib/takwerx-broker/access-harden.json'
 ACCESS_ACTIONS = ('status', 'apply', 'revert')
 # Keys and values from the CIS Ubuntu 22.04 profile (OpenSCAP). Keep this list short and
 # lock-out safe: every line is a value sshd already uses by default or only drops a dead peer.
+# MaxAuthTries is NOT here on purpose: at 4 an operator whose ssh-agent holds 5 keys or more is
+# refused ("Too many authentication failures") before the right key or the password is tried
+# (measured, Ubuntu 22.04 ARM64, ops #1103). The CIS rule sshd_set_max_auth_tries stays accepted.
 ACCESS_SSHD_LINES = (
     ('ClientAliveInterval', '15'),
     ('ClientAliveCountMax', '3'),
     ('LoginGraceTime', '60'),
-    ('MaxAuthTries', '4'),
     ('MaxSessions', '10'),
     ('MaxStartups', '10:30:60'),
     ('LogLevel', 'INFO'),
@@ -6812,7 +6814,7 @@ def _access_sudo_text():
 
 def _access_logrotate_text():
     return ('# Written by infra-TAK (ops #1103, Hardened posture).\n'
-            '/var/log/sudo.log {\n    weekly\n    rotate 8\n    missingok\n    notifempty\n'
+            '/var/log/sudo.log {\n    su root root\n    weekly\n    rotate 8\n    missingok\n    notifempty\n'
             '    compress\n    delaycompress\n    create 0600 root root\n}\n')
 
 
