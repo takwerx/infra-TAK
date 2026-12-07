@@ -11657,14 +11657,42 @@ def _diag_section_connectivity(settings):
     # tool: it shows the certificate whether or not it would verify — which is the point, since an
     # expired or self-signed certificate is what this line exists to catch. Nothing is sent.
     _hp = _caddy_https_port(settings)
-    for label, port, sni in ((f'infratak.{fqdn}:{_hp}', _hp, f'infratak.{fqdn}'), ('8446 (TAK web)', 8446, None)):
-        if label.startswith('infratak.:'):
+    for label, port, sni in ((f'infratak.{fqdn}:{_hp}', _hp, f'infratak.{fqdn}'),
+                             (f'tak.{fqdn}:{_hp}', _hp, f'tak.{fqdn}'), ('8446 (TAK web)', 8446, None)):
+        if label.startswith(('infratak.:', 'tak.:')):
             continue
         argv = ['openssl', 's_client', '-connect', f'127.0.0.1:{port}'] + (['-servername', sni] if sni else [])
         raw = _diag_cmd(argv, timeout=8, priv=False, stdin='')
         m = re.search(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', raw, re.S)
         out.append(f"tls {label}: {_diag_cert_enddate(m.group(0)) if m else 'no certificate presented'}"
                    f"{_diag_chain_note(raw, enrollment=(port == 8446)) if m else ''}")
+    # ops #1812: a box with no Caddy certificate for tak.<domain> cannot move the LDAP outpost to
+    # its public name, and every user sign-in then fails. Show why the certificate failed.
+    out.extend(_diag_caddy_cert_errors())
+    return out
+
+
+_DIAG_CADDY_CERT_RE = re.compile(
+    r'obtain|acme|challenge|let.?s ?encrypt|zerossl|certificate|tls handshake|rate ?limit|'
+    r'no valid a records|connection refused|timeout during connect', re.I)
+
+
+def _diag_caddy_cert_errors(max_lines=6):
+    """Last Caddy log lines about a certificate step that failed (ops #1812). Read-only: the
+    journal of the caddy unit, error lines that mention a certificate step, newest last.
+    Never raises; says so when the journal cannot be read."""
+    raw = _diag_cmd(['journalctl', '-u', 'caddy', '-n', '400', '--no-pager', '-o', 'cat'], timeout=15)
+    if not raw or raw.startswith('(journalctl failed') or 'permission' in raw[:200].lower():
+        return ['caddy certificate errors: (journal not readable on this box)']
+    hits = []
+    for ln in raw.splitlines():
+        low = ln.lower()
+        if ('error' in low or 'failed' in low or 'unable' in low) and _DIAG_CADDY_CERT_RE.search(ln):
+            hits.append(ln.strip()[:300])
+    if not hits:
+        return ['caddy certificate errors: none in the last 400 log lines']
+    out = [f'caddy certificate errors (last {min(len(hits), max_lines)} of {len(hits)} in the last 400 log lines):']
+    out.extend('  ' + h for h in hits[-max_lines:])
     return out
 
 
