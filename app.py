@@ -105888,10 +105888,10 @@ def takserver_ca_info():
                 # v10.0.1: no host keytool on a container box (JDK is inside the container) —
                 # list the truststore inside the running TAK container so old CAs are detected
                 # and the 'Revoke Old CA' box actually appears on arm64.
-                # ops #1530: the password goes to keytool's prompt on stdin, not argv.
-                _kt = f'keytool -list -keystore {shlex.quote(ts_path)}'
-                r = subprocess.run(f'docker exec -i {TAK_CONTAINER} bash -c {shlex.quote(_kt)}',
-                                   shell=True, capture_output=True, text=True, timeout=15,
+                # ops #1530: the password goes to keytool's prompt on stdin, not argv; and an
+                # argv, no host shell. `docker` is found on the same PATH the shell used.
+                r = subprocess.run(['docker', 'exec', '-i', TAK_CONTAINER, 'keytool', '-list', '-keystore', ts_path],
+                                   capture_output=True, text=True, timeout=15,
                                    input=(cert_pass or '') + '\n')
             else:
                 r = subprocess.run(
