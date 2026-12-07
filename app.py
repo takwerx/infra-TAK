@@ -67838,11 +67838,11 @@ def _cloudtak_sync_postgis_password(cloudtak_dir=None, plog=None, remote_cfg=Non
             )
             ok, out = _ssh_probe(remote_cfg, script, timeout=90)
             verdict = (out or '').strip().splitlines()[-1] if (out or '').strip() else ''
-            if verdict == 'INSYNC':
-                _log("  ✓ postgis password verified in sync with .env")
-                return True
             if verdict == 'SYNCED':
-                _log("  ✓ postgis role password converged to .env value (was out of sync)")
+                # ops #1753: the script above always runs ALTER USER and then checks the login over the
+                # network, so it cannot tell whether the password had drifted. It never prints INSYNC;
+                # the old line said "(was out of sync)" on every remote run. Say what was done and seen.
+                _log("  ✓ postgis role password set to the .env value and verified over the network path")
                 return True
             if verdict == 'UNSAFE':
                 _log("  ⚠ postgis password in the remote .env holds a quote character — not synced")
