@@ -39,6 +39,7 @@ import test_webodm_reapply_db_upgrade_ops1328 as wo1328  # noqa: E402
 @pytest.fixture(autouse=True)
 def _no_real_waiting(monkeypatch):
     # the deploy's readiness loop sleeps and probes http://127.0.0.1 (same fixture as ops #1328)
+    # shared-sleep-ok: a no-op that records nothing, so another thread's sleep cannot land in any list (ops #1446)
     monkeypatch.setattr(time, 'sleep', lambda s: None)
 
     def _refused(*a, **k):
