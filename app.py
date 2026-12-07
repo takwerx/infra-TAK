@@ -4620,16 +4620,18 @@ TAK_DOCKER_NET = 'takserver'         # docker network
 TAK_DB_VOLUME = 'takserver_pgsql'    # named volume for postgres data
 TAK_DOCKER_ROOT = os.path.join(os.path.expanduser('~'), 'tak-docker')  # unzip target
 
-def _tak_exec(inner_cmd):
+def _tak_exec(inner_cmd, stdin=False):
     """Return a shell string that runs `inner_cmd` in the TAK Server context.
       native    → `sudo -u tak bash -c '<inner>'`
       container → `docker exec <TAK_CONTAINER> bash -c '<inner>'`
     Used by the v10.0.1 container deploy; the native .deb deploy path is NOT
     routed through this (it stays byte-identical). New privileged surface
     (docker exec) is logged for the v10.0.5 sudoers allowlist (NON-ROOT-COMMANDS:
-    docker)."""
+    docker).
+    stdin=True (ops #1530): the caller feeds `inner_cmd` on stdin (a password it reads
+    with `read`), so the container form gets `docker exec -i`; sudo passes stdin as is."""
     if _tak_is_container():
-        return f"docker exec {TAK_CONTAINER} bash -c {shlex.quote(inner_cmd)}"
+        return f"docker exec {'-i ' if stdin else ''}{TAK_CONTAINER} bash -c {shlex.quote(inner_cmd)}"
     return f"sudo -u tak bash -c {shlex.quote(inner_cmd)}"
 
 def _rotate_tak_cert_cmd(cmd):
@@ -4676,18 +4678,20 @@ def _rotate_tak_cert_cmd(cmd):
                 f"--entrypoint bash {TAK_CONTAINER} -c {shlex.quote(cmd)} 2>&1")
     return cmd
 
-def _rotate_tak_cert_argv(argv):
+def _rotate_tak_cert_argv(argv, stdin=False):
     """argv twin of _rotate_tak_cert_cmd() for `runuser -u tak -- <tool ...>` (ops #163): the
     same command, with no host shell. Native → `runuser -u tak -- <tool ...>`, resolved through
     the same PATH (broker shims) the shell used. Container → the same `docker run --rm ...
     --entrypoint bash {TAK_CONTAINER} -c '<tool ...> 2>&1'`, the inner string built by
-    shlex.join so every value is one quoted word."""
+    shlex.join so every value is one quoted word.
+    stdin=True (ops #1530): the caller feeds the tool on stdin (keytool's password prompt),
+    so the container form gets `docker run -i`. runuser and the broker pass stdin as is."""
     argv = list(argv)
     if not _tak_is_container():
         return ['runuser', '-u', 'tak', '--'] + argv
     tak_real = os.path.realpath('/opt/tak')
-    return ['docker', 'run', '--rm', '-v', f'{tak_real}:/opt/tak:z',
-            '--entrypoint', 'bash', TAK_CONTAINER, '-c', shlex.join(argv) + ' 2>&1']
+    return (['docker', 'run', '--rm'] + (['-i'] if stdin else []) + ['-v', f'{tak_real}:/opt/tak:z',
+            '--entrypoint', 'bash', TAK_CONTAINER, '-c', shlex.join(argv) + ' 2>&1'])
 
 def _tak_systemctl(action):
     """Return a shell string for a TAK Server lifecycle action.
@@ -49407,13 +49411,17 @@ def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=Tru
     # Import into a TEMP keystore and swap it in only on success. Never delete the live one
     # first: CoreConfig's 8446 connector references it, so a failed import used to leave TAK
     # with no keystore and its whole API refusing to start at the next restart.
+    # ops #1530: the password goes in on stdin and keytool takes it from a variable of the
+    # shell inside the TAK context (-storepass:env). On the command line every local account
+    # could read it in `ps`.
     r = subprocess.run(
         _tak_exec('cd /opt/tak/certs/files && rm -f takserver-le.jks.new && '
-                  f'keytool -importkeystore -srcstorepass {shlex.quote(cert_pass)} '
-                  f'-deststorepass {shlex.quote(cert_pass)} -destkeystore takserver-le.jks.new '
+                  'IFS= read -r INFRATAK_KT_PASS && export INFRATAK_KT_PASS && '
+                  'keytool -importkeystore -srcstorepass:env INFRATAK_KT_PASS '
+                  '-deststorepass:env INFRATAK_KT_PASS -destkeystore takserver-le.jks.new '
                   '-srckeystore takserver-le.p12 -srcstoretype pkcs12 -noprompt && '
-                  'mv -f takserver-le.jks.new takserver-le.jks') + ' 2>&1',
-        shell=True, capture_output=True, text=True)
+                  'mv -f takserver-le.jks.new takserver-le.jks', stdin=True) + ' 2>&1',
+        shell=True, capture_output=True, text=True, input=(cert_pass or '') + '\n')
     if r.returncode != 0:
         log_fn(f"  ⚠ JKS conversion failed (existing keystore left intact): "
                f"{(r.stderr or r.stdout).strip()[:200]}"); return False
@@ -49712,11 +49720,14 @@ def install_le_cert_on_8446(takserver_host, log_fn, wait_for_cert=True):
     log_fn("  ✓ PKCS12 created")
 
     # Step B: PKCS12 → JKS
+    # ops #1530: keytool runs as the console user here, so the password goes in its
+    # environment (readable only by that user and root), not on the command line.
     r = subprocess.run(
-        f'keytool -importkeystore -srcstorepass {shlex.quote(cert_pass)} -deststorepass {shlex.quote(cert_pass)} '
+        f'keytool -importkeystore -srcstorepass:env INFRATAK_KT_PASS -deststorepass:env INFRATAK_KT_PASS '
         f'-destkeystore {shlex.quote(_tmp_jks)} -srckeystore {shlex.quote(_tmp_p12)} '
         f'-srcstoretype pkcs12 2>&1',
-        shell=True, capture_output=True, text=True)
+        shell=True, capture_output=True, text=True,
+        env=dict(os.environ, INFRATAK_KT_PASS=cert_pass or ''))
     if r.returncode != 0:
         log_fn(f"  ⚠ JKS conversion failed: {(r.stdout or r.stderr).strip()[:200]}")
         shutil.rmtree(_tmp_dir, ignore_errors=True)
@@ -50036,10 +50047,11 @@ def _selfheal_takserver_le_cert(plog=None):
                     _log('takserver LE-cert self-heal: TAK container not running — '
                          'skipping keystore check (the daily renewal timer re-checks)')
                     return
+                # ops #1530: the password goes to keytool's prompt on stdin, not argv.
                 _kr = subprocess.run(
-                    _sudo_wrap(['docker', 'exec', TAK_CONTAINER, 'keytool', '-list', '-rfc',
-                                '-keystore', jks, '-storepass', cert_pass]),
-                    capture_output=True, text=True, timeout=30)
+                    _sudo_wrap(['docker', 'exec', '-i', TAK_CONTAINER, 'keytool', '-list', '-rfc',
+                                '-keystore', jks]),
+                    capture_output=True, text=True, timeout=30, input=(cert_pass or '') + '\n')
                 if _kr.returncode == 0 and _kr.stdout:
                     tak_fp = subprocess.run(
                         ['openssl', 'x509', '-noout', '-fingerprint', '-sha256'],
@@ -50057,8 +50069,8 @@ def _selfheal_takserver_le_cert(plog=None):
                 # 16 min instead of ~4. Same shape as the container branch above.
                 _kr = subprocess.run(
                     _sudo_wrap(['runuser', '-u', 'tak', '--', 'keytool', '-list', '-rfc',
-                                '-keystore', jks, '-storepass', cert_pass]),
-                    capture_output=True, text=True, timeout=30)
+                                '-keystore', jks]),
+                    capture_output=True, text=True, timeout=30, input=(cert_pass or '') + '\n')
                 if _kr.returncode == 0 and _kr.stdout:
                     tak_fp = subprocess.run(
                         ['openssl', 'x509', '-noout', '-fingerprint', '-sha256'],
@@ -59790,11 +59802,12 @@ def _tak_live_trust_entries(cert_dir='/opt/tak/certs/files'):
     ts_path = os.path.join(cert_dir, ts_name)
     cert_pass = _get_tak_cert_password(load_settings())
     try:
-        argv = ['keytool', '-list', '-rfc', '-keystore', ts_path, '-storepass', cert_pass]
+        # ops #1530: no -storepass; keytool reads the password at its prompt from stdin.
+        argv = ['keytool', '-list', '-rfc', '-keystore', ts_path]
         if _tak_is_container():
             # No host keytool on a container box: run it in the TAK container. An argv, no shell.
-            argv = _sudo_wrap(['docker', 'exec', TAK_CONTAINER] + argv)
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+            argv = _sudo_wrap(['docker', 'exec', '-i', TAK_CONTAINER] + argv)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=20, input=(cert_pass or '') + '\n')
     except Exception:
         return None
     if r.returncode != 0:
@@ -106098,13 +106111,15 @@ def takserver_ca_info():
                 # v10.0.1: no host keytool on a container box (JDK is inside the container) —
                 # list the truststore inside the running TAK container so old CAs are detected
                 # and the 'Revoke Old CA' box actually appears on arm64.
-                _kt = f'keytool -list -keystore {shlex.quote(ts_path)} -storepass {shlex.quote(cert_pass)}'
-                r = subprocess.run(f'docker exec {TAK_CONTAINER} bash -c {shlex.quote(_kt)}',
-                                   shell=True, capture_output=True, text=True, timeout=15)
+                # ops #1530: the password goes to keytool's prompt on stdin, not argv; and an
+                # argv, no host shell. `docker` is found on the same PATH the shell used.
+                r = subprocess.run(['docker', 'exec', '-i', TAK_CONTAINER, 'keytool', '-list', '-keystore', ts_path],
+                                   capture_output=True, text=True, timeout=15,
+                                   input=(cert_pass or '') + '\n')
             else:
                 r = subprocess.run(
-                    ['keytool', '-list', '-keystore', ts_path, '-storepass', cert_pass],
-                    capture_output=True, text=True, timeout=10)
+                    ['keytool', '-list', '-keystore', ts_path],
+                    capture_output=True, text=True, timeout=10, input=(cert_pass or '') + '\n')
             aliases = []
             trusted_aliases = []
             for line in r.stdout.split('\n'):
@@ -107137,11 +107152,14 @@ def _rotate_refresh_integrations(log):
         log(f"  ⚠ ATLAS TAK Server CA list skipped: {str(e)[:160]}")
 
 
-def _rotate_sh(argv, timeout=120):
+def _rotate_sh(argv, stdin=None, timeout=120):
     """Runs `runuser -u tak -- <argv>`, container-aware, and keeps the output: (ok, stdout+stderr).
-    An argv list, not a shell string: the truststore password goes in as one word."""
+    An argv list, not a shell string. ops #1530: the truststore password is never in argv;
+    the caller passes it as `stdin` (one line per keytool prompt) and the container form
+    gets `docker run -i`."""
     try:
-        r = subprocess.run(_rotate_tak_cert_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        r = subprocess.run(_rotate_tak_cert_argv(argv, stdin=stdin is not None), input=stdin,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True, timeout=timeout)
         return r.returncode == 0, r.stdout or ''
     except Exception as e:
@@ -107224,8 +107242,9 @@ def _pem_key(pem):
 
 def _rotate_truststore_entries(ts_path, storepass, sh):
     """[(alias, pem)] for every trustedCertEntry in a truststore, via `keytool -list -rfc`.
-    None if keytool cannot read it. sh(argv) -> (ok, output), argv run as `tak`."""
-    ok, out = sh(['keytool', '-list', '-rfc', '-keystore', ts_path, '-storepass', storepass])
+    None if keytool cannot read it. sh(argv, stdin) -> (ok, output), argv run as `tak`.
+    ops #1530: the password goes to keytool's prompt on stdin, never in argv."""
+    ok, out = sh(['keytool', '-list', '-rfc', '-keystore', ts_path], (storepass or '') + '\n')
     if not ok or 'Alias name:' not in out:
         return None
     entries = []
@@ -107347,24 +107366,35 @@ def _rotate_carry_forward_truststore(new_ts, prev_ts, prev_pass, cert_pass, old_
             dest = cn
         while dest.lower() in have_aliases:
             dest = f'{dest}-prev'
-        if run(f'runuser -u tak -- keytool -importkeystore -srckeystore {shlex.quote(prev_ts)} '
-               f'-srcstorepass {shlex.quote(prev_pass or cert_pass)} -srcalias {shlex.quote(alias)} '
-               f'-destkeystore {shlex.quote(new_ts)} -deststorepass {shlex.quote(cert_pass)} '
-               f'-destalias {shlex.quote(dest)} -noprompt 2>&1'):
+        # ops #1530: both passwords go to keytool's prompts on stdin, never in argv. keytool asks
+        # for the destination first (twice when it makes a NEW store), then the source; extra
+        # lines are never read. A short input does not fail a new store, it just isn't made.
+        src_pass = prev_pass or cert_pass
+        lines = [cert_pass, src_pass] if have else [cert_pass, cert_pass, src_pass]
+        if src_pass == cert_pass:
+            lines = [cert_pass] * 3
+        good, out = sh(['keytool', '-importkeystore', '-srckeystore', prev_ts, '-srcalias', alias,
+                        '-destkeystore', new_ts, '-destalias', dest, '-noprompt'],
+                       ''.join(f'{p or ""}\n' for p in lines))
+        if good:
             have_keys.add(key)
             have_aliases.add(dest.lower())
             trusted.add((cn or alias).lower())
             kept.append(dest)
         else:
-            log(f"  ⚠ Could not carry {alias} forward; {_live_count_text(live, cn or alias)} depend on it")
+            log(f"  ⚠ Could not carry {alias} forward; {_live_count_text(live, cn or alias)} depend on it"
+                f" ({out.strip()[-200:]})")
     # The CA being replaced signed every client cert issued up to now: it must stay trusted
     # even when the old truststore could not be read or did not hold it.
     if old_ca_name.lower() not in trusted and os.path.exists(old_pem):
-        if run(f'runuser -u tak -- keytool -import -trustcacerts -file {shlex.quote(old_pem)} '
-               f'-keystore {shlex.quote(new_ts)} -alias {shlex.quote(old_ca_name)} '
-               f'-deststorepass {shlex.quote(cert_pass)} -noprompt 2>&1'):
+        # ops #1530: password on stdin; twice, for when this import makes the store.
+        good, out = sh(['keytool', '-import', '-trustcacerts', '-file', old_pem, '-keystore', new_ts,
+                        '-alias', old_ca_name, '-noprompt'], f'{cert_pass or ""}\n' * 2)
+        if good:
             trusted.add(old_ca_name.lower())
             kept.append(old_ca_name)
+        else:
+            log(f"  ✗ Failed: {out.strip()[-200:]}")
     if old_ca_name.lower() not in trusted:
         log(f"  ⚠ {old_ca_name} is NOT in the new truststore; {_live_count_text(live, old_ca_name)} depend on it")
     log(f"  Carried forward: {', '.join(kept) if kept else 'none'}")
@@ -107735,7 +107765,8 @@ def _tak_truststore_drop_roots(ts_path, storepass, sh, log, cert_dir='/opt/tak/c
     2026-11-02). TAK 5.8's makeCert.sh `ca` imports the root itself under its CN, and
     infra-TAK used to add it again as `root-ca`, so entries are matched by subject == issuer,
     never by alias. The .p12 handed to clients is a different file and keeps the root.
-    sh(argv) -> (ok, output), argv run as `tak`. Returns (ok, removed aliases)."""
+    sh(argv, stdin) -> (ok, output), argv run as `tak`. Returns (ok, removed aliases).
+    ops #1530: the password goes to keytool's prompt on stdin, never in argv."""
     name = os.path.basename(ts_path)
     entries = _rotate_truststore_entries(ts_path, storepass, sh)
     if entries is None:
@@ -107751,36 +107782,45 @@ def _tak_truststore_drop_roots(ts_path, storepass, sh, log, cert_dir='/opt/tak/c
         root_key = ''
     ok, removed = True, []
     for alias, pem in roots:
-        good, out = sh(['keytool', '-delete', '-alias', alias, '-keystore', ts_path, '-storepass', storepass])
+        good, out = sh(['keytool', '-delete', '-alias', alias, '-keystore', ts_path], (storepass or '') + '\n')
         if not good:
             ok = False
             log(f"  ✗ Could not remove {alias} from {name}: {out.strip()[:200]}")
             continue
         removed.append(alias)
         src = os.path.join(cert_dir, 'root-ca.pem') if _pem_key(pem) == root_key else f'<the {alias} certificate>'
+        # No -storepass in the advice: keytool asks for it, so it stays out of `ps` and the history.
         log(f"  Removed root CA {alias} from {name}. Undo: runuser -u tak -- keytool -importcert -noprompt "
-            f"-alias {alias} -file {src} -keystore {ts_path} -storepass <certificate password>, "
+            f"-alias {alias} -file {src} -keystore {ts_path} (it asks for the certificate password), "
             "then restart TAK Server")
     return ok, removed
 
 
-def _tak_client_truststore_rebuild(ts_jks, storepass, run, cert_dir='/opt/tak/certs/files'):
+def _tak_client_truststore_rebuild(ts_jks, storepass, run, cert_dir='/opt/tak/certs/files', sh=None,
+                                   log=None):
     """v10.3.5 W6: the truststore handed to clients (truststore-<INT>.p12: /api/download/truststore,
     integration packages) = TAK Server's trust list + the root. It needs the root because a
     root-signed server cert (W1) chains to nothing else. Built fresh beside the old one and
     moved over it: importing into the existing .p12 merged, so a revoked CA stayed in it.
-    run(cmd) -> bool, the rotations' container-aware runner. Returns True on success."""
+    run(cmd) -> bool, the rotations' container-aware runner (rm, mv). Returns True on success.
+    ops #1530: keytool runs through sh(argv, stdin) (default _rotate_sh) with the password on
+    stdin, never in argv. keytool asks for a NEW store's password twice, then the source's;
+    when its input runs short it does not fail, it just makes no file, and then `mv` fails."""
+    sh = sh or _rotate_sh
     p12 = ts_jks[:-4] + '.p12'
     new = p12 + '.new'
     q = shlex.quote
+    pw = f'{storepass or ""}\n'
     run(f'rm -f {q(new)}')
-    ok = (run(f'runuser -u tak -- keytool -importkeystore -srckeystore {q(ts_jks)} -srcstoretype JKS '
-              f'-srcstorepass {q(storepass)} -destkeystore {q(new)} -deststoretype PKCS12 '
-              f'-deststorepass {q(storepass)} -noprompt 2>&1')
-          and run(f'runuser -u tak -- keytool -importcert -noprompt -alias root-ca '
-                  f'-file {q(os.path.join(cert_dir, "root-ca.pem"))} -keystore {q(new)} '
-                  f'-storetype PKCS12 -storepass {q(storepass)} 2>&1')
-          and run(f'mv -f {q(new)} {q(p12)}'))
+    ok, out = sh(['keytool', '-importkeystore', '-srckeystore', ts_jks, '-srcstoretype', 'JKS',
+                  '-destkeystore', new, '-deststoretype', 'PKCS12', '-noprompt'], pw * 3)
+    if ok:
+        ok, out = sh(['keytool', '-importcert', '-noprompt', '-alias', 'root-ca',
+                      '-file', os.path.join(cert_dir, 'root-ca.pem'), '-keystore', new,
+                      '-storetype', 'PKCS12'], pw * 2)
+    if not ok and log:
+        log(f"  ✗ Failed: {out.strip()[-200:]}")
+    ok = ok and run(f'mv -f {q(new)} {q(p12)}')
     if not ok:
         run(f'rm -f {q(new)}')
     return ok
@@ -107896,8 +107936,11 @@ def takserver_revoke_old_ca():
 
             log("")
             log(f"Step 2/5: Removing {old_ca_alias} from {ts_name}...")
-            if not run(f'runuser -u tak -- keytool -delete -alias {shlex.quote(old_ca_alias)} '
-                       f'-keystore {shlex.quote(ts_path)} -storepass {shlex.quote(cert_pass)} 2>&1'):
+            # ops #1530: the password goes to keytool's prompt on stdin, never in argv.
+            _good, _out = _rotate_sh(['keytool', '-delete', '-alias', old_ca_alias, '-keystore', ts_path],
+                                     (cert_pass or '') + '\n')
+            if not _good:
+                log(f"  ✗ Failed: {_out.strip()[-200:]}")
                 raise Exception(f'keytool could not remove {old_ca_alias}; nothing was revoked')
             log(f"✓ {old_ca_alias} removed")
 
@@ -107912,7 +107955,7 @@ def takserver_revoke_old_ca():
 
             log("")
             log("Step 4/5: Rebuilding the truststore given to clients (current CAs + root)...")
-            if _tak_client_truststore_rebuild(ts_path, cert_pass, run, cert_dir):
+            if _tak_client_truststore_rebuild(ts_path, cert_pass, run, cert_dir, log=log):
                 log(f"✓ {ts_name[:-4]}.p12 rebuilt")
             else:
                 problems.append(f'{ts_name[:-4]}.p12 was not rebuilt and may still list {old_ca_alias}')
@@ -118673,7 +118716,7 @@ def _log_deploy_warning_summary_inner():
     finally:
         _deploy_warn_capture['on'] = True
 
-def run_cmd(cmd, desc=None, check=True, quiet=False, log=None):
+def run_cmd(cmd, desc=None, check=True, quiet=False, log=None, input=None):
     # v10.1.22 (Wave 2b ride-along): optional `log` sink — the module-registry
     # job runner passes the module's job log; default stays the TAK deploy_log
     # (the ~72 existing TAK-deploy call sites are byte-identical in behavior).
@@ -118692,8 +118735,10 @@ def run_cmd(cmd, desc=None, check=True, quiet=False, log=None):
         # its privileged binaries (dnf/rpm/docker/systemctl/firewall + coreutils on
         # /opt/tak) through the broker shims, else every step fails "must be run with
         # superuser privileges". No-op as root / when shims absent.
+        # input (ops #1530): text for the command's stdin, e.g. a secret that must not
+        # be on the command line. None = no stdin, as before.
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=600,
-                           env=_broker_shim_env())
+                           env=_broker_shim_env(), input=input)
         if not quiet and r.stdout.strip():
             for line in r.stdout.strip().split('\n'):
                 if 'NEEDRESTART' not in line:
@@ -119484,15 +119529,27 @@ _TAK_HEALTH_DIRS = ((TAK_CONTAINER, '/opt/tak/health/takserver'),
 # The stock takserver check's client-cert args (takserver-docker-hardened-5.8-RELEASE-75),
 # and what replaces them.
 _TAK_HEALTH_P12_ARGS = '--cert-type P12 --cert /opt/tak/certs/files/"$ADMIN_CERT_NAME".p12:"$ADMIN_CERT_PASS"'
+# ops #1530: the key password goes to curl as a config file on a pipe (`-K <(printf ...)`,
+# printf is a bash builtin), never on curl's command line: every local account on the host
+# reads the container's process list, and the check runs every 30 s.
 _TAK_HEALTH_PEM_ARGS = ('--cert /opt/tak/certs/files/"$ADMIN_CERT_NAME".pem '
-                        '--key /opt/tak/certs/files/"$ADMIN_CERT_NAME".key --pass "$ADMIN_CERT_PASS"')
+                        '--key /opt/tak/certs/files/"$ADMIN_CERT_NAME".key '
+                        '-K <(printf \'pass = "%s"\\n\' "$_infratak_hc_pass")')
+# What v10.4.x before ops #1530 wrote: the password in curl's argv. Rewritten on the next update.
+_TAK_HEALTH_PEM_ARGS_ARGV = ('--cert /opt/tak/certs/files/"$ADMIN_CERT_NAME".pem '
+                             '--key /opt/tak/certs/files/"$ADMIN_CERT_NAME".key --pass "$ADMIN_CERT_PASS"')
+# curl's config syntax: inside "..." a backslash and a double quote are escaped.
+_TAK_HEALTH_PASS_ESCAPE = (
+    '# infra-TAK (ops #1530): curl reads the key password from a config on a pipe, not its command line.\n'
+    r'_infratak_hc_pass=${ADMIN_CERT_PASS//\\/\\\\}' '\n'
+    r'_infratak_hc_pass=${_infratak_hc_pass//\"/\\\"}' '\n\n')
 _TAK_HEALTH_CERT_DEFAULTS = (
     '# infra-TAK: nothing sets ADMIN_CERT_NAME / ADMIN_CERT_PASS, so default them to the\n'
     '# admin cert the deploy creates and the cert password from cert-metadata.sh.\n'
     'ADMIN_CERT_NAME=${ADMIN_CERT_NAME:-admin}\n'
     'if [ -z "$ADMIN_CERT_PASS" ]; then\n'
     '    ADMIN_CERT_PASS=$(. /opt/tak/certs/cert-metadata.sh >/dev/null 2>&1; echo "$PASS")\n'
-    'fi\n\n')
+    'fi\n\n' + _TAK_HEALTH_PASS_ESCAPE)
 
 
 def _tak_rebaseline_image_files(name, baseline, _cx, _cread, _cwrite, _say):
@@ -119593,13 +119650,20 @@ def _tak_repair_container_healthchecks(log=None):
             if name == TAK_CONTAINER:
                 script = f'{hdir}/health_check.sh'
                 body = _cread(name, script)
+                anchor = 'takserver_https_response='
                 if body and _TAK_HEALTH_P12_ARGS in body:
-                    anchor = 'takserver_https_response='
                     new = body.replace(_TAK_HEALTH_P12_ARGS, _TAK_HEALTH_PEM_ARGS)
                     new = new.replace(anchor, _TAK_HEALTH_CERT_DEFAULTS + anchor, 1)
                     if _cwrite(name, script, new):
                         changed = True
                         _say(f"  ✓ {name} healthcheck: admin cert named, PEM cert/key instead of legacy .p12")
+                elif body and _TAK_HEALTH_PEM_ARGS_ARGV in body:
+                    # ops #1530: a box repaired by an earlier version has the password in curl's argv.
+                    new = body.replace(_TAK_HEALTH_PEM_ARGS_ARGV, _TAK_HEALTH_PEM_ARGS)
+                    new = new.replace(anchor, _TAK_HEALTH_PASS_ESCAPE + anchor, 1)
+                    if _cwrite(name, script, new):
+                        changed = True
+                        _say(f"  ✓ {name} healthcheck: key password off curl's command line")
             lst = f'{hdir}/critical_file_list.txt'
             body = _cread(name, lst)
             if body:
@@ -119779,8 +119843,11 @@ def _deploy_takserver_container(config):
         except Exception:
             pass
         run_cmd('[ -f /opt/tak/CoreConfig.xml ] || cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', "Seeding CoreConfig.xml from example...", check=False)
-        run_cmd(f"sed -i 's/password=\"\"/password=\"{db_pass}\"/g' /opt/tak/CoreConfig.xml /opt/tak/CoreConfig.example.xml",
-                "Setting martiuser DB password in CoreConfig (before DB init)...", check=False)
+        # ops #1530: the sed program holds the password, so it goes to sed on stdin; on the
+        # command line every local account could read it in `ps`.
+        run_cmd("sed -i -f /dev/stdin /opt/tak/CoreConfig.xml /opt/tak/CoreConfig.example.xml",
+                "Setting martiuser DB password in CoreConfig (before DB init)...", check=False,
+                input=f's/password=""/password="{db_pass}"/g\n')
         log_step("✓ DB password set in CoreConfig (martiuser will be provisioned with it)")
 
         log_step(""); log_step("━━━ Step 4/9: Starting containers ━━━")
@@ -119940,11 +120007,14 @@ def _deploy_takserver_container(config):
             return
         # v10.3.5 W6: same as the native deploy — TAK Server's trust list holds the intermediate
         # only; the client truststore-<INT>.p12 keeps the root. Same one-shot container as _certrun.
-        def _certsh(argv):
+        def _certsh(argv, stdin=None):
+            # ops #1530: keytool's password comes on stdin (docker run -i), never in argv.
             try:
-                r = subprocess.run(['docker', 'run', '--rm', '-v', f'{tak_dir}:/opt/tak:z', '--entrypoint', 'bash',
-                                    TAK_CONTAINER, '-c', shlex.join(argv) + ' 2>&1'],
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+                r = subprocess.run(['docker', 'run', '--rm'] + (['-i'] if stdin is not None else [])
+                                   + ['-v', f'{tak_dir}:/opt/tak:z', '--entrypoint', 'bash',
+                                      TAK_CONTAINER, '-c', shlex.join(argv) + ' 2>&1'],
+                                   input=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                   timeout=120)
                 return r.returncode == 0, r.stdout or ''
             except Exception as e:
                 return False, str(e)
