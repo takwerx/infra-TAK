@@ -123,9 +123,10 @@ NOSUID_UNIT = '/etc/systemd/system/' + NOSUID_UNIT_NAME
 # the broker back to the copy with the hole. Security reviews check this.
 BROKER_ROOT_LAYOUT = 1
 # 1: W1 root layout. 2: W2 part 1 (unit checks, coreutils flags). 3: W2 part 2a
-# (root renders the Guard Dog scripts). Keep this line as
+# (root renders the Guard Dog scripts). 4: root keeps its own copy of the scripts
+# an operator runs as root (ops #1875). Keep this line as
 # exactly `BROKER_SECURITY_LEVEL = <n>`: root parses it from candidate commits.
-BROKER_SECURITY_LEVEL = 3
+BROKER_SECURITY_LEVEL = 4
 ROOT_CODE_DIR = '/usr/local/lib/infratak-broker'
 ROOT_CODE_CURRENT = ROOT_CODE_DIR + '/current'
 ROOT_SRC_GIT = '/var/lib/takwerx-broker/src.git'
@@ -8829,6 +8830,7 @@ def _converge_own_unit(unit_path=BROKER_UNIT, run=None):
 # ops #645 W1 — root-owned broker code, installed only from verified GitHub commits
 # ---------------------------------------------------------------------------
 # Layout:  ROOT_CODE_DIR/<commit>/{broker,selinux}/  root 0755/0644 (git archive)
+#          ROOT_CODE_DIR/<commit>/<each of _ARCHIVE_PATHS the commit has>
 #          ROOT_CODE_CURRENT -> <commit>              (atomic symlink swap)
 #          ROOT_SRC_GIT                               bare, blob-less mirror, root 0700
 #          ROOT_CONF  console_dir=<console repo>      root 0644
@@ -8840,7 +8842,12 @@ _COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
 _SRC_REFSPECS = ('+refs/heads/main:refs/heads/main', '+refs/heads/dev:refs/heads/dev',
                  '+refs/tags/v*:refs/tags/v*')
 _SRC_ALLOWED_REFS = ('refs/heads/main', 'refs/heads/dev', 'refs/tags/v*')
-_ARCHIVE_PATHS = ('broker', 'selinux', 'scripts/guarddog')   # W2 part 2a: Guard Dog templates
+# ops #1875: the last two are scripts an OPERATOR runs as root (`sudo bash <path>`).
+# In the console repo the console user owns them; root runs only what root owns.
+# The console's text and the docs name the copy under ROOT_CODE_CURRENT. A script added here must not run anything from the console
+# repo as root (no venv python, no sourcing a file from there).
+OPERATOR_SCRIPTS = ('scripts/authentik-restore-dump.sh', 'reset-console-password.sh')
+_ARCHIVE_PATHS = ('broker', 'selinux', 'scripts/guarddog') + OPERATOR_SCRIPTS   # W2 part 2a: Guard Dog templates
 _ROOT_KEEP = 3                       # commit dirs kept (current + 2 to roll back to)
 _ROOT_LOCK = threading.Lock()
 ROOT_MOVE_STATE = {'state': 'installed' if RUNNING_FROM_ROOT else 'not-started',
@@ -8927,6 +8934,29 @@ def _fix_tree_perms(top):
     os.chmod(top, 0o755)
 
 
+def _src_unpack(commit, want, tmp):
+    """Unpack the paths of `want` that `commit` has from root's mirror into `tmp`,
+    root-owned 0755/0644. Returns the paths it unpacked (a path the commit does not
+    have is left out: an older commit has fewer). Raises Denied."""
+    have = _src_ok(_src_git(['ls-tree', '--name-only', commit, '--'] + list(want)),
+                   'ls-tree').split()
+    paths = [x for x in want if x in have]
+    if not paths:
+        return paths
+    tar = os.path.join(tmp, '.src.tar')
+    _src_ok(_src_git(['archive', '--format=tar', '-o', tar, commit, '--'] + paths,
+                     timeout=900), 'git archive')
+    tarbin = shutil.which('tar', path=BROKER_TRUSTED_PATH) or 'tar'
+    r = subprocess.run([tarbin, '-x', '-f', tar, '-C', tmp, '--no-same-owner',
+                        '--no-same-permissions'], capture_output=True, text=True,
+                       timeout=300, cwd='/', env={'PATH': BROKER_TRUSTED_PATH,
+                                                  'LC_ALL': 'C'})
+    _src_ok(r, 'unpack')
+    os.unlink(tar)
+    _fix_tree_perms(tmp)
+    return paths
+
+
 def _root_install(commit, fetch=True):
     """Fetch, verify and install `commit` under ROOT_CODE_DIR, then point `current`
     at it. Returns the install dir. Raises Denied with a plain reason."""
@@ -8942,24 +8972,11 @@ def _root_install(commit, fetch=True):
         dest = os.path.join(ROOT_CODE_DIR, commit)
         tmp = tempfile.mkdtemp(prefix='.new-', dir=ROOT_CODE_DIR)
         try:
-            tar = os.path.join(tmp, '.src.tar')
             # only the listed paths the commit has (a broker-only test commit has no
-            # scripts/; real infra-TAK commits have all three)
-            have = _src_ok(_src_git(['ls-tree', '--name-only', commit, '--']
-                                    + list(_ARCHIVE_PATHS)), 'ls-tree').split()
-            paths = [x for x in _ARCHIVE_PATHS if x in have]
+            # scripts/; an older infra-TAK commit has no operator scripts)
+            paths = _src_unpack(commit, _ARCHIVE_PATHS, tmp)
             if 'broker' not in paths:
                 raise Denied(f'broker update: commit {commit[:12]} has no broker')
-            _src_ok(_src_git(['archive', '--format=tar', '-o', tar, commit, '--'] + paths,
-                             timeout=900), 'git archive')
-            tarbin = shutil.which('tar', path=BROKER_TRUSTED_PATH) or 'tar'
-            r = subprocess.run([tarbin, '-x', '-f', tar, '-C', tmp, '--no-same-owner',
-                                '--no-same-permissions'], capture_output=True, text=True,
-                               timeout=300, cwd='/', env={'PATH': BROKER_TRUSTED_PATH,
-                                                          'LC_ALL': 'C'})
-            _src_ok(r, 'unpack')
-            os.unlink(tar)
-            _fix_tree_perms(tmp)
             src = os.path.join(tmp, 'broker', 'takwerx_broker.py')
             try:
                 with open(src) as f:
@@ -8991,6 +9008,51 @@ def _root_install(commit, fetch=True):
         os.replace(link, ROOT_CODE_CURRENT)
         _root_prune(commit)
         return dest
+
+
+def _root_complete_tree(log=None):
+    """ops #1875: add the _ARCHIVE_PATHS this broker's own commit folder does not
+    have yet. On Update Now the OLDER broker unpacks the new commit with ITS path
+    list, so a path that is new in this broker is missing until this runs. The
+    files come from the same commit in root's mirror (the commit this broker
+    already runs as root), so nothing new is trusted. Never raises: a failure is
+    logged and the next broker start tries again. Returns the paths it added."""
+    log = log or (lambda v, s: AUDIT and AUDIT.info(json.dumps(
+        {'op': 'root-complete', 'verdict': v, 'summary': s})))
+    tmp = ''
+    try:
+        commit = _installed_commit()
+        if not commit or os.geteuid() != 0:
+            return []
+        dest = os.path.join(ROOT_CODE_DIR, commit)
+        with _ROOT_LOCK:
+            missing = [x for x in _ARCHIVE_PATHS
+                       if not os.path.lexists(os.path.join(dest, x))]
+            if not missing:
+                return []
+            if _src_git(['cat-file', '-e', commit + '^{commit}']).returncode != 0:
+                raise Denied(f"commit {commit[:12]} is not in root's copy of the source")
+            tmp = tempfile.mkdtemp(prefix='.new-', dir=ROOT_CODE_DIR)
+            paths = _src_unpack(commit, missing, tmp)
+            for x in paths:
+                parent = os.path.dirname(os.path.join(dest, x))
+                if os.path.islink(parent):
+                    raise Denied(f'{parent} is a symlink')
+                if not os.path.isdir(parent):
+                    os.makedirs(parent, mode=0o755)
+                    os.chown(parent, 0, 0)
+                    os.chmod(parent, 0o755)
+                os.rename(os.path.join(tmp, x), os.path.join(dest, x))
+        if paths:
+            log('INFO', f'added to the root-owned copy of {commit[:12]}: ' + ', '.join(paths))
+        return paths
+    except Exception as e:  # noqa: BLE001 — never let this stop the broker
+        log('ERROR', 'could not add the missing files to the root-owned copy (the next '
+                     f'broker start tries again): {type(e).__name__}: {str(e)[:300]}')
+        return []
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _root_prune(keep_commit):
@@ -9474,6 +9536,12 @@ def serve():
     # the root-owned layout (after the socket is up; a fetch can take a while).
     if not RUNNING_FROM_ROOT:
         threading.Thread(target=_root_move_first, daemon=True, name='root-move').start()
+    else:
+        # ops #1875: a broker put here by an older broker lacks the paths that are
+        # new in its own _ARCHIVE_PATHS (the operator scripts). In a thread: the
+        # files come from GitHub and the main loop must answer the boot ping first.
+        threading.Thread(target=_root_complete_tree, daemon=True,
+                         name='root-complete').start()
     _after = _recycle_after_secs()
     threading.Thread(target=_recycle_watch, args=(srv, _after, time.monotonic()),
                      kwargs={'unlink': _unlink_socket},
