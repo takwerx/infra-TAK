@@ -50,7 +50,7 @@ OPTIONAL = ['_load_json_cached_with_text', '_LoadedSettings', '_settings_baselin
             '_read_settings_disk', '_settings_keep_aside']
 CORE = ('ssl_mode', 'fqdn', 'server_ip', 'os_type', 'os_name',
         'pkg_mgr', 'arch', 'console_port', 'install_dir')
-SECRET = 'S3cret-value-that-must-never-be-logged'
+MARKER = 'marker-value-that-must-never-be-logged'
 
 
 def _segment(name, required):
@@ -80,7 +80,7 @@ def _boot(config_dir, printed, os_module=None, time_module=None):
 def _full_settings(n_extra=20, **extra):
     d = {k: 'x' for k in CORE}
     d['console_port'] = 5001
-    d['webadmin_password'] = SECRET
+    d['probe_marker'] = MARKER
     d['update_channel'] = 'dev'
     for i in range(n_extra):
         d[f'module_{i}'] = {'on': True}
@@ -120,7 +120,7 @@ def test_dropping_many_keys_names_the_caller_and_keeps_the_old_file(tmp_path):
     assert f'DROPPED 6 of {len(before)} keys' in line[0]
     assert 'an_uninstall_that_wipes_six_modules' in line[0]       # names the writer
     assert 'module_0' in line[0]                                    # names the keys
-    assert SECRET not in ' '.join(printed)                          # never the values
+    assert MARKER not in ' '.join(printed)                          # never the values
     kept = _aside(tmp_path, 'before-drop')
     assert len(kept) == 1
     assert json.loads(kept[0].read_text()) == before                # the old file, whole
@@ -137,7 +137,7 @@ def test_a_plain_dict_that_drops_keys_is_logged_too(tmp_path):
     ns['save_settings'](trimmed)                                    # no baseline: saved whole, as before
     assert any('DROPPED' in p for p in printed), printed
     assert _aside(tmp_path, 'before-drop')
-    assert 'webadmin_password' not in _disk(tmp_path)               # behaviour unchanged, only visible now
+    assert 'probe_marker' not in _disk(tmp_path)               # behaviour unchanged, only visible now
 
 
 def test_removing_a_few_keys_stays_quiet(tmp_path):
@@ -209,14 +209,14 @@ def test_unreadable_settings_file_is_kept_aside_not_written_over(tmp_path):
     assert len(kept) == 1, sorted(p.name for p in tmp_path.iterdir())
     assert json.loads(kept[0].read_text()) == before                # all 105-style keys still on disk
     assert any('could not be read' in p and kept[0].name in p for p in printed)
-    assert SECRET not in ' '.join(printed)
+    assert MARKER not in ' '.join(printed)
     assert _disk(tmp_path)['last_console_version'] == '10.4.14-alpha'
 
 
 def test_damaged_settings_text_is_kept_aside(tmp_path):
     printed = []
     ns = _boot(tmp_path, printed)
-    (tmp_path / 'settings.json').write_text('{"ssl_mode": "fqdn", "fqdn": "a.example", "webadmin_pass')
+    (tmp_path / 'settings.json').write_text('{"ssl_mode": "fqdn", "fqdn": "a.example", "update_chan')
     ns['save_settings'](_full_settings(n_extra=0))
     kept = _aside(tmp_path, 'damaged')
     assert len(kept) == 1
