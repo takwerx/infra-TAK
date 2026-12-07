@@ -30,9 +30,11 @@ The REAL script runs here with its absolute paths pointed into a sandbox and
 systemctl-level helpers stubbed; every restart, alert and rotation is recorded.
 """
 
+import os
 import pathlib
 import re
 import subprocess
+import textwrap
 
 import pytest
 
@@ -44,8 +46,8 @@ REGION_LINE = ('[12:00:01,123][ERROR][grid-nio-worker-tcp-comm-0][IgniteCacheDat
                'maxSize=1.5 GiB, persistenceEnabled=false] Try the following:\n')
 HEAP_LINE = 'java.lang.OutOfMemoryError: Java heap space\n'
 # The line copied from test6: a JVM class-load line, present on every healthy start.
-CLASS_LOAD_LINE = ('[Loaded org.apache.ignite.internal.mem.IgniteOutOfMemoryException '
-                   'from file:/opt/tak/lib/ignite-core-2.18.0.jar]\n')
+CLASS_LOAD_LINE = ('[28.151s][info][class,load] org.apache.ignite.internal.mem.IgniteOutOfMemoryException '
+                   'source: file:/opt/tak/extract/WEB-INF/lib/ignite-core-2.18.0.jar\n')
 
 LIB = '''
 gd_stack_restore_standdown() { return 1; }
@@ -161,7 +163,7 @@ def test_class_load_line_alone_does_not_restart(box):
     calls = box()
     assert calls == '' and box.rotated() == []
     assert box.restart_log() == ''
-    assert (box.logs / 'takserver-api-console.log').read_text().startswith('[Loaded org.apache.ignite')
+    assert (box.logs / 'takserver-api-console.log').read_text().startswith('[28.151s][info][class,load]')
 
 
 def test_heap_oom_still_works_as_before(box):
@@ -218,16 +220,39 @@ def test_old_pre_oom_copies_are_trimmed_to_three(box):
     assert len(box.rotated()) == 3
 
 
-def test_status_check_counts_the_same_text():
-    """The Guard Dog 'oom' status in app.py must count the region text too, in the
-    main logs and in the -console logs, and must name only the error text."""
+def _oom_status(tmp_path):
+    """Run the REAL `monitor_id == 'oom'` block of app._monitor_health_check against a
+    sandbox log folder. Returns the monitor's answer: True green, False red, None unknown."""
     src = (REPO / 'app.py').read_text()
-    start = src.index("if monitor_id == 'oom':")
-    block = src[start:start + 4000]
-    assert 'Out of memory in data region' in block
-    assert 'takserver-messaging-console.log' in block and 'takserver-api-console.log' in block
-    assert not re.search(r'grep[^\n]*IgniteOutOfMemoryException', block)
-    assert 'IgniteOutOfMemoryException' not in re.sub(r'#[^\n]*', '', block)   # comments may name it
+    start = src.index("        if monitor_id == 'oom':\n")
+    end = src.index("        if monitor_id == 'disk':\n", start)
+    body = textwrap.dedent(src[start:end]).replace('/opt/tak/logs', str(tmp_path))
+    code = 'def check(monitor_id):\n' + textwrap.indent(body, '    ') + '    return "no-match"\n'
+    ns = {'os': os, 'subprocess': subprocess, '_sudo_wrap': lambda cmd: ['true']}   # empty start time: tail path
+    exec(compile(code, 'app.py:oom-block', 'exec'), ns)
+    return ns['check']('oom')
+
+
+def test_status_check_counts_the_region_text(tmp_path):
+    (tmp_path / 'takserver-api.log').write_text('INFO fine\n')
+    assert _oom_status(tmp_path) is True
+    (tmp_path / 'takserver-api.log').write_text(REGION_LINE)
+    assert _oom_status(tmp_path) is False                     # main log
+    (tmp_path / 'takserver-api.log').write_text('INFO fine\n')
+    (tmp_path / 'takserver-messaging-console.log').write_text(CLASS_LOAD_LINE)
+    (tmp_path / 'takserver-api-console.log').write_text(CLASS_LOAD_LINE)
+    assert _oom_status(tmp_path) is True                      # class-load line alone: still green
+    (tmp_path / 'takserver-api-console.log').write_text(CLASS_LOAD_LINE + REGION_LINE)
+    assert _oom_status(tmp_path) is False                     # console log
+    (tmp_path / 'takserver-api-console.log').unlink()
+    (tmp_path / 'takserver-messaging.log').write_text('')
+    (tmp_path / 'takserver-messaging-console.log').write_text('')
+    assert _oom_status(tmp_path) is True
+
+
+def test_status_check_heap_oom_still_red(tmp_path):
+    (tmp_path / 'takserver-messaging.log').write_text(HEAP_LINE)
+    assert _oom_status(tmp_path) is False
 
 
 def test_script_never_matches_the_class_name():
