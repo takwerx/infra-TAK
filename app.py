@@ -70155,7 +70155,9 @@ def _safe_extract_zip(zf, dest_dir, strip_prefix='', apply_modes=False):
     Refuses (ValueError, before anything is written): absolute names, '..', symlink
     and other non-file entries, and any target whose real path is outside dest_dir.
     strip_prefix drops one wrapping top folder (entries outside it are refused).
-    apply_modes re-applies the rwx bits the zip records (never setuid/setgid/sticky).
+    apply_modes re-applies the rwx bits the zip records (never setuid/setgid/sticky, and
+    never a write bit for group or others: ops #1867, the tak.gov Docker zips record most
+    files as 666 or 777, which let every local account edit TAK's scripts).
     Returns the list of file paths written."""
     real_dest = os.path.realpath(dest_dir)
     plan = []
@@ -70183,7 +70185,7 @@ def _safe_extract_zip(zf, dest_dir, strip_prefix='', apply_modes=False):
         with zf.open(info) as src, open(target, 'wb') as dst:
             shutil.copyfileobj(src, dst)
         written.append(target)
-        mode = (info.external_attr >> 16) & 0o777
+        mode = (info.external_attr >> 16) & 0o777 & ~0o022
         if apply_modes and mode:
             try:
                 os.chmod(target, mode)
@@ -116710,6 +116712,12 @@ def run_takserver_upgrade_container(zip_path, mark_complete=True, migration=Fals
         # mount was written by the console user (and the certs carried over from the old
         # bundle keep their old ownership). Same fix as the deploy path, same reason —
         # a no-op on the pre-hardened images, which run as root inside the container.
+        # ops #1867: first take the "other" write bit off anything carried over from the old
+        # tree (or left by an unpack of older code on the resume path).
+        try:
+            _tak_bundle_drop_world_write([new_ctx], ulog)
+        except Exception as _bww_e:
+            ulog(f"  ⚠ bundle mode repair error (non-fatal): {str(_bww_e)[:120]}")
         _container_own_tree(new_tak, ulog)
         if not _start_stack(new_ctx, new_tak, before_tak=_db_holds_tak_data if resume else None):
             if migration:
@@ -119723,6 +119731,138 @@ def _tak_bundle_repair_exec_bits(root, log=None):
         log(f"  repaired {fixed} bundle script(s) shipped without the execute bit "
             f"(upstream packaging issue — the DB container entrypoint is one of them)")
     return fixed
+
+
+def _tak_bundle_roots():
+    """The folders that hold an unpacked TAK Docker bundle on this box: the unzip folder, and
+    the bundle /opt/tak points into when that is somewhere else (an older layout)."""
+    roots = []
+    try:
+        if os.path.isdir(TAK_DOCKER_ROOT) and not os.path.islink(TAK_DOCKER_ROOT):
+            roots.append(os.path.realpath(TAK_DOCKER_ROOT))
+        if os.path.islink('/opt/tak'):
+            live = os.path.dirname(os.path.realpath('/opt/tak'))
+            inside = any(live == r or live.startswith(r + os.sep) for r in roots)
+            if not inside and _tak_is_bundle_dir(live):
+                roots.append(live)
+    except OSError:
+        pass
+    return roots
+
+
+_TAK_BUNDLE_WW_BATCH = 200      # paths per root-container chmod call
+
+
+def _tak_bundle_drop_world_write(roots=None, plog=None):
+    """ops #1867 — nothing in an unpacked TAK Docker bundle is writable by every local account.
+
+    The tak.gov Docker zips record most files as 666 or 777 (verified on 5.8-105 and 5.9-24:
+    171 of 180 files), and every release up to 10.4.13 copied those modes to disk. On a box
+    whose console home other accounts can enter, any local account (nobody, postgres, a
+    process out of a container) could then edit makeCert.sh, setenv.sh or the health scripts,
+    and the edit ran at the next certificate action or TAK start. The unpack no longer keeps
+    those bits (_safe_extract_zip); this is the repair for trees already on disk, and for
+    anything a TAK update carries over from an old tree.
+
+    Takes the "other" write bit off every regular file and folder under each root. Nothing
+    else changes: no owner, no other bit, so the container still reaches the tree through
+    group 0 (_container_own_tree) and the read and execute bits. Links are never followed or
+    changed, and a folder with the sticky bit is left alone (a shared temp folder is made
+    that way on purpose). Modes only ever get tighter.
+
+    The console owns what it unpacked, so it changes those itself, through an open file
+    handle (a link put in the place of a file meanwhile is refused, not followed). An entry
+    it does not own is changed by root inside the TAK image with only that tree mounted; a
+    host chmod as root is not used here.
+
+    Returns (fixed, left): how many entries were changed, and the paths still writable."""
+    def _say(m):
+        (plog or (lambda x: print(f"TAK bundle modes: {x}", flush=True)))(m)
+
+    roots = list(_tak_bundle_roots() if roots is None else roots)
+
+    def _is_open(mode):
+        """True for a regular file, or a folder without the sticky bit, that "other" can write."""
+        if not mode & _stat.S_IWOTH:
+            return False
+        return _stat.S_ISREG(mode) or (_stat.S_ISDIR(mode) and not mode & _stat.S_ISVTX)
+
+    def _scan(root):
+        found = []
+        try:
+            if os.path.islink(root) or not os.path.isdir(root):
+                return found
+            if _is_open(os.lstat(root).st_mode):
+                found.append(root)
+            for d, dirs, files in os.walk(root, followlinks=False):     # top down: a folder before its entries
+                for n in dirs + files:
+                    p = os.path.join(d, n)
+                    try:
+                        if _is_open(os.lstat(p).st_mode):
+                            found.append(p)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        return found
+
+    def _own_chmod(path):
+        """Take the bit off through a handle on the entry itself. False when the console may not."""
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0))
+        except OSError:
+            return False
+        try:
+            st = os.fstat(fd)
+            if not _is_open(st.st_mode):
+                return True                     # no longer what the scan saw: nothing to do here
+            os.fchmod(fd, _stat.S_IMODE(st.st_mode) & ~_stat.S_IWOTH)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+
+    fixed, left = 0, []
+    for root in roots:
+        todo = _scan(root)
+        if not todo:
+            continue
+        other = [p for p in todo if not _own_chmod(p)]
+        if other:
+            # Not the console's own entries. Root inside the TAK image, only this tree mounted:
+            # a link swapped in meanwhile can then only point inside that container.
+            rels = [os.path.relpath(p, root) for p in other]
+            for i in range(0, len(rels), _TAK_BUNDLE_WW_BATCH):
+                try:
+                    subprocess.run(_sudo_wrap(['docker', 'run', '--rm', '--network', 'none', '--user', '0',
+                                               '-v', f'{root}:/mnt/takown',
+                                               '--entrypoint', 'sh', TAK_CONTAINER, '-c',
+                                               'cd /mnt/takown && chmod o-w -- "$@"', 'sh']
+                                              + rels[i:i + _TAK_BUNDLE_WW_BATCH]),
+                                   capture_output=True, text=True, timeout=300)
+                except Exception:
+                    pass
+        still = _scan(root)
+        seen = set(todo)
+        n = len(todo) - len([p for p in still if p in seen])
+        if n > 0:
+            fixed += n
+            _say(f"{n} file(s) and folder(s) under {root} could be changed by every account on "
+                 f"this server (the TAK Server zip records them that way). Now only the console "
+                 f"account and the TAK container can change them")
+        left += still
+    if fixed:
+        try:
+            audit('tak_bundle_world_write_fix', f'entries={fixed} left={len(left)}')
+        except Exception:
+            pass
+    if left:
+        _say(f"⚠ {len(left)} file(s) or folder(s) of the TAK bundle can still be changed by every "
+             f"account on this server: {', '.join(left[:5])}"
+             + (f' (+{len(left) - 5} more)' if len(left) > 5 else '')
+             + ". Run `sudo chmod o-w` on each")
+    return fixed, left
 
 
 def _deploy_takserver_container(config):
@@ -138383,6 +138523,16 @@ def _startup_migrations():
             _tak_ca_private_lockdown_all(lambda m: print(f"Startup migration: {m}", flush=True))
         except Exception as _cal_e:
             print(f"Startup migration: CA key lockdown error (non-fatal): {_cal_e}", flush=True)
+
+        # ops #1867 — existing Docker TAK boxes: every release up to 10.4.13 unpacked the
+        # tak.gov zip with the modes it records (666 and 777), so any local account could
+        # edit makeCert.sh, setenv.sh and the rest. Take the "other" write bit off the
+        # unpacked tree. No owner or other bit changes and TAK Server is not restarted.
+        # Idempotent: a stat per entry when nothing needs a change; no bundle, no work.
+        try:
+            _tak_bundle_drop_world_write(plog=lambda m: print(f"Startup migration: {m}", flush=True))
+        except Exception as _bww_e:
+            print(f"Startup migration: TAK bundle mode repair error (non-fatal): {_bww_e}", flush=True)
 
         # v10.1.9 W1 — retrofit: encrypt an existing split-box core↔DB link (TLS + SCRAM).
         # One-shot per box; involves a takserver restart + live verification (minutes), so it
