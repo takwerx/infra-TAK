@@ -201,6 +201,23 @@ def test_a_default_that_will_not_move_stops_before_the_package():
     assert any('Nothing of TAK Server was installed' in s for s in b.said)
 
 
+def test_a_refused_step_with_java_25_already_the_default_goes_on_and_hides_the_refusal():
+    """Seen on a box (ops #1924): an old broker answered 'unknown op' for the Java step, but the apt
+    install had already made Java 25 the default (automatic alternative). The update is right to
+    go on; the success line must not carry the refusal text."""
+    b = _Box(fam='debian', has25=True, set_ok=False)
+
+    def _set(major):
+        b.sets.append(major)
+        b.default = 25          # the install already moved the default
+        return False, 'unknown op'
+    b._set = _set
+    assert b.ns()('takserver_5.9-RELEASE24_all.deb', b.said.append) is True
+    ok_lines = [s for s in b.said if s.startswith('✓ Java 25')]
+    assert ok_lines and not any('unknown op' in s for s in b.said)
+    assert 'already the default' in ok_lines[-1]
+
+
 def test_java_25_that_will_not_install_stops_before_the_package():
     b = _Box()
     b._install = lambda pkg, log_fn=None: (False, 'No match for argument')

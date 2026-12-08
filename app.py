@@ -112801,8 +112801,15 @@ def _tak_ensure_java(version, say, product='TAK Server'):
                 say("  The privilege broker on this box looks older than this console and does not know this "
                     "step. Restart it (sudo systemctl restart takwerx-broker), then press Update again.")
             return False
-        say(f"✓ Java {need} is now the default java ({detail}). Java 17 stays installed for a "
-            f"rollback to 5.8.")
+        if ok:
+            say(f"✓ Java {need} is now the default java ({detail}). Java 17 stays installed for a "
+                f"rollback to 5.8.")
+        else:
+            # The broker (or sudo) refused the step, but the install itself already made Java 25 the
+            # default (apt registers it as the highest-priority alternative on a box in automatic mode).
+            # Say that, not the refusal text, on a line that starts with a check mark (seen on a box, ops #1924).
+            say(f"✓ Java {need} is already the default java. Java 17 stays installed for a "
+                f"rollback to 5.8.")
         return True
     except Exception as e:
         say(f"✗ Could not prepare Java for {product}: {type(e).__name__}: {str(e)[:200]}")
