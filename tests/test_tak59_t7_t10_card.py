@@ -297,3 +297,18 @@ def test_the_older_package_is_installed_with_the_downgrade_flag_on_each_family()
     # a package manager that exits 0 but leaves 5.9 installed is not a rollback
     ns['_get_takserver_version_info'] = lambda: {'version': '5.9-RELEASE24'}
     assert ns['_tak59_install_older_package']('/up/' + PKG58, lambda m: None) is False
+
+
+def test_the_card_reads_no_domain_so_an_ip_only_or_relay_box_gets_it_too():
+    # 10.4.13 broke the TAK Portal page on a box with no domain (ops #1821). This card is drawn on every TAK Server
+    # page load, so it must never read a name: it works from the package, Java, the database and the uploads folder.
+    for fn in ('_tak59_page_state', '_tak59_java_facts', '_tak59_staged', '_tak59_rollback_target', '_tak59_plugin_jars'):
+        body = _seg(fn)
+        for word in ('fqdn', 'domain', '_get_service_domain', 'caddy', 'Caddy', 'dns'):
+            assert word not in body, (fn, word)
+
+
+def test_a_failure_inside_the_card_never_breaks_the_page():
+    ns = _ns(VER + CARD, _get_takserver_version_info=lambda: (_ for _ in ()).throw(RuntimeError('boom')),
+             os=types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True)))
+    assert ns['_tak59_page_state']() is None
