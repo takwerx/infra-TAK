@@ -114115,6 +114115,18 @@ def _tak59_staged():
     return new, old
 
 
+def _tak59_install_pick():
+    """The file the ordinary Update installs on a one-server native box: the newest upload that is not a core or
+    database package (the same pick as `takserver_update`). None when there is none."""
+    try:
+        names = [f for f in os.listdir(UPLOAD_DIR)
+                 if f.lower().endswith(('.deb', '.rpm')) and '-core' not in f.lower() and '-database' not in f.lower()]
+        names.sort(key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True)
+    except OSError:
+        return None
+    return names[0] if names else None
+
+
 def _tak59_plugin_jars():
     """File names of the server plugin jars installed in /opt/tak/lib (T9). [] when none or unreadable."""
     try:
@@ -114190,6 +114202,15 @@ def _tak59_page_state():
             return st if st['kind'] else None
         if not new or not _tak59_stop_lifted() or inst < _TAK59_OLDEST_UPGRADE:
             return None
+        if not container and not two:
+            # A one-server box installs ONE package, the newest that is not core or database. Only core and
+            # database 5.9 files, or an older single package uploaded after the 5.9 one, would make the button
+            # install the old package again and call it done (seen on a 5.8 box, fi-20261208-220630).
+            pick = _tak59_install_pick()
+            pick_v = _tak_artifact_version(pick) if pick else None
+            if not pick_v or pick_v < _TAK59:
+                return None
+            new = [pick]
         st['kind'] = 'upgrade'
         st['staged'] = new[-1]
         pg15 = inst < TAK_GATE_BLOCK_FROM

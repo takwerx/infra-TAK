@@ -34,7 +34,7 @@ def _seg(name):
 VER = ['_TAK_VER_RE', '_tak_artifact_version', '_os_upgrade_tak_version_tuple', '_TAK_JAVA25_FROM',
        '_tak_version_tuple_of', '_tak_required_java', '_TAK59_MIN_SCHEMA_VERSION', '_TAK_SCHEMA_JAVA_FAIL_RE',
        '_tak_min_schema_version', '_tak_schema_output_failure']
-CARD = ['_TAK59', '_TAK59_OLDEST_UPGRADE', '_tak59_stop_lifted', '_tak59_problems', '_tak59_staged',
+CARD = ['_TAK59', '_TAK59_OLDEST_UPGRADE', '_tak59_stop_lifted', '_tak59_problems', '_tak59_staged', '_tak59_install_pick',
         '_tak59_rollback_target', '_tak59_page_state']
 
 
@@ -91,7 +91,8 @@ def _state(tmp_path, installed, files=(), lifted=True, snaps=(), jars=(), contai
              _tak59_java_facts=lambda: {'default': java[0], 'running': java[1], 'pinned': java[2]},
              _tak58_schema_version=lambda: schema, _tak59_plugin_jars=lambda: list(jars))
     ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True, join=os.path.join,
-                                                                  basename=os.path.basename), listdir=os.listdir)
+                                                                  basename=os.path.basename, getmtime=os.path.getmtime),
+                                 listdir=os.listdir)
     return ns['_tak59_page_state']()
 
 
@@ -115,6 +116,42 @@ def test_no_upgrade_card_without_a_59_package_or_while_the_stop_holds_or_below_5
     assert _state(tmp_path / 'a', '5.8-RELEASE105', [PKG58]) is None
     assert _state(tmp_path / 'b', '5.8-RELEASE105', [PKG59], lifted=False) is None
     assert _state(tmp_path / 'c', '5.4-RELEASE1', [PKG59]) is None
+
+
+CORE59 = 'takserver-core_5.9-RELEASE24_all.deb'
+DB59 = 'takserver-database_5.9-RELEASE24_all.deb'
+
+
+def test_a_one_server_box_with_only_core_and_database_59_files_gets_no_upgrade_card(tmp_path):
+    # The button installs the newest single package. With the old 5.8 single package still in the list it would
+    # install 5.8 again and say "complete" (fi-20261208-220630): so there is no card to press.
+    assert _state(tmp_path, '5.8-RELEASE104', [PKG58, CORE59, DB59]) is None
+
+
+def test_a_one_server_box_is_not_offered_59_when_an_older_single_package_is_the_newest_upload(tmp_path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / PKG59).write_bytes(b'x')
+    (tmp_path / PKG58).write_bytes(b'x')
+    os.utime(tmp_path / PKG59, (1000, 1000))
+    os.utime(tmp_path / PKG58, (2000, 2000))
+    assert _state(tmp_path, '5.8-RELEASE104', []) is None
+
+
+def test_a_one_server_box_with_the_single_59_package_newest_gets_the_card_naming_that_file(tmp_path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / PKG58).write_bytes(b'x')
+    (tmp_path / CORE59).write_bytes(b'x')
+    (tmp_path / PKG59).write_bytes(b'x')
+    os.utime(tmp_path / PKG58, (1000, 1000))
+    os.utime(tmp_path / CORE59, (2000, 2000))
+    os.utime(tmp_path / PKG59, (3000, 3000))
+    st = _state(tmp_path, '5.8-RELEASE104', [])
+    assert st and st['kind'] == 'upgrade' and st['staged'] == PKG59
+
+
+def test_a_two_server_pair_still_gets_its_card_from_core_and_database_files(tmp_path):
+    st = _state(tmp_path, '5.8-RELEASE104', [PKG58, CORE59, DB59], mode='two_server')
+    assert st and st['kind'] == 'upgrade'
 
 
 def test_update_now_never_offers_59_by_itself():
