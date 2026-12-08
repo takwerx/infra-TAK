@@ -114191,8 +114191,9 @@ def _tak59_page_state():
         jars = [] if container else _tak59_plugin_jars()
         if jars:
             st['warnings'].append(
-                'Server plugins installed: %s. TAK Server 5.9 changed the plugin interface, so a plugin built for 5.8 may not '
-                'load on 5.9. Ask the plugin author for a 5.9 build first. Roll back puts 5.8 and the plugins back.'
+                'Server plugins installed: %s. TAK Server 5.9 changed the plugin interface (two methods were removed). A simple '
+                'sender plugin built for 5.8 loaded and ran on 5.9 in our test, but check each plugin after the upgrade and ask '
+                'its author for a 5.9 build if one does not start. Roll back puts 5.8 and the plugins back.'
                 % ', '.join(jars[:6]))
         return st
     except Exception:
