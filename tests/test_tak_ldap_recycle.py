@@ -503,6 +503,9 @@ class Box:
                     and f'def {name}(' not in APP:
                 continue   # ops #1039: absent on the base code, so the new tests fail on their own asserts
             exec(compile(_src(name), f'app.py:{name}', 'exec'), ns)
+        # 10.5.0 T8: the client list drops rows of closed connections only on a native 5.9; these tests are a 5.8 box.
+        ns.setdefault('_tak_live_peer_addrs', lambda: None)
+        ns.setdefault('_tak_drop_closed_subscriptions', lambda subs, peers: list(subs))
         return ns
 
     def recycle(self, trigger='end of console update', check_outpost=True, final=True):
