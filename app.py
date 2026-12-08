@@ -15292,6 +15292,7 @@ def takserver_page():
     except Exception:
         _tak_tested = None
     _tak_jvm = _running_tak_jvm_version() if tak.get('installed') else ''
+    _tak_jvm_expected = _tak_expected_jvm_major() if _tak_jvm else 17
     _settings = load_settings()
     _tak_cfg = _get_tak_deployment_config(_settings)
     _is_two_server = _tak_cfg.get('mode') == 'two_server'
@@ -15315,7 +15316,7 @@ def takserver_page():
     return render_template('takserver.html',
         tak58=_tak58, tak_db_refresh=_tak_dbr_page(tak.get('installed')),
         settings=_settings, modules=modules, tak=tak, tak_version=tak_version,
-        tak_tested=_tak_tested, tak_jvm=_tak_jvm,
+        tak_tested=_tak_tested, tak_jvm=_tak_jvm, tak_jvm_expected=_tak_jvm_expected,
         tak_installed=tak.get('installed', False),
         show_connect_ldap=show_connect_ldap, ldap_connected=ldap_connected,
         authentik_base_url=_get_authentik_base_url(_settings),
@@ -32416,7 +32417,9 @@ def _monitor_health_check(monitor_id):
                 _jv = (_kv or {}).get('version', '')
             if 'version "' not in _jv:
                 return None          # no Java version string = unknown: grey, never a false red
-            return ('version "17.' in _jv) or ('version "17"' in _jv)
+            # 10.5.0 T3: the Java this TAK release needs (17 up to 5.8, 25 for 5.9), not always 17.
+            _want = _tak_expected_jvm_major()
+            return bool(re.search(r'version "%d(\.|")' % _want, _jv))
         if monitor_id == 'intca':
             for name in ('ca.pem', 'ca-do-not-delete.pem', 'intermediate-ca.pem'):
                 p = f'/opt/tak/certs/files/{name}'
@@ -129308,27 +129311,73 @@ def _java_alternative_state(fam=None):
         return '', ''
 
 
-# ops #1343: TAK Server releases the JDK 17 pin below is known to be right for (up to 5.8). A newer
+# ops #1343: the newest TAK Server release the JVM pin below is known to be right for. A newer
 # release may need a newer Java, so the pin is left alone for it rather than forced.
-# ops #1816: TAK Server 5.9 needs Java 25 (its package depends on openjdk-25-jdk). Forcing JDK 17
-# on a 5.9 box at every console start would stop TAK from starting, so the ceiling is 5.8.
+# ops #1816 / 10.5.0 T3: TAK Server 5.9 needs Java 25 (its package depends on openjdk-25-jdk), so the
+# pin now follows the release (_tak_required_java: 17 up to 5.8, 25 for 5.9) instead of stopping at
+# 5.8. 6.0 and newer stay unpinned until they are tested.
 _TAK_JVM_PIN_MAX_MAJOR = 5
-_TAK_JVM_PIN_MAX_MINOR = 8
+_TAK_JVM_PIN_MAX_MINOR = 9
 
 
 def _tak_jvm_pin_applies(version):
-    """(True, '') when the JDK 17 pin is right for this TAK Server version string, else
+    """(True, '') when the JVM pin is right for this TAK Server version string, else
     (False, why). An unreadable version still pins: that is what every box did before."""
     t = _os_upgrade_tak_version_tuple(version)
     if t is None:
         return True, ''
     if t > (_TAK_JVM_PIN_MAX_MAJOR, _TAK_JVM_PIN_MAX_MINOR):
-        return False, f'TAK Server {t[0]}.{t[1]} is newer than the 5.8 line JDK 17 is known to suit'
+        return False, (f'TAK Server {t[0]}.{t[1]} is newer than the '
+                       f'{_TAK_JVM_PIN_MAX_MAJOR}.{_TAK_JVM_PIN_MAX_MINOR} line the JVM pin is known to suit')
     return True, ''
 
 
+def _tak_pinned_major_in(setenv_text):
+    """Java major our managed block in setenv.sh pins, or None when there is no block."""
+    m = re.search(rf'{re.escape(_TAK_SETENV_JVM_A)}.*?export JAVA_HOME=\S*?java-(\d+)',
+                  setenv_text or '', re.DOTALL)
+    return int(m.group(1)) if m else None
+
+
+def _tak_jvm_pin_major(version, setenv_text=''):
+    """Java major to pin for this TAK Server version string (10.5.0 T3). 17 up to 5.8, 25 for 5.9.
+    A version nobody can read keeps the major the box is already pinned to, so a 5.9 box whose
+    package lookup fails for a moment is never flipped back to 17 (that would stop TAK from
+    starting); a box with no pin yet gets 17, as every box did before 5.9."""
+    if _tak_version_tuple_of(version) is None:
+        return _tak_pinned_major_in(setenv_text) or 17
+    return _tak_required_java(version)
+
+
+def _tak_expected_jvm_major():
+    """Java major the INSTALLED TAK Server release should be running on (17 up to 5.8, 25 for
+    5.9). What the console card and the Guard Dog JVM monitor compare the running JVM with."""
+    try:
+        ver = _get_takserver_version_info().get('version')
+    except Exception:
+        ver = ''
+    try:
+        cur = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else ''
+        if isinstance(cur, (bytes, bytearray)):
+            cur = cur.decode('utf-8', 'replace')
+    except Exception:
+        cur = ''
+    return _tak_jvm_pin_major(ver, cur)
+
+
+def _resolve_pin_java_home(major):
+    """(java_home, java_binary) for a JDK of this major that is ACTUALLY on the box, else
+    (None, None). 17 keeps its long-standing lookup (Temurin / Corretto layouts too); 25 uses the
+    distro OpenJDK lookup T1 already wrote."""
+    if int(major) == 17:
+        return _resolve_java17_home()
+    home = _resolve_java_home(major)
+    return (home, os.path.join(home, 'bin', 'java')) if home else (None, None)
+
+
 def _pin_takserver_jvm(plog=None, version=None):
-    """Pin native TAK Server to its own JDK 17. Idempotent; safe to re-run every startup.
+    """Pin native TAK Server to the JDK its release needs: 17 up to 5.8, 25 for 5.9 (10.5.0 T3).
+    Idempotent; safe to re-run every startup. A 5.8 or older box gets exactly what it always got.
 
     `version` (ops #1824): the TAK Server version to judge the pin by, like '5.8'. The deploy
     passes the version of the package it just installed, because the installed-version lookup
@@ -129376,18 +129425,29 @@ def _pin_takserver_jvm(plog=None, version=None):
     if _tak_is_container():
         return {'skipped': 'container TAK — JVM lives in the image'}
     try:
-        _pin_ok, _pin_why = _tak_jvm_pin_applies(version or _get_takserver_version_info().get('version'))
+        _ver = version or _get_takserver_version_info().get('version')
+    except Exception:
+        _ver = version
+    try:
+        _pin_ok, _pin_why = _tak_jvm_pin_applies(_ver)
     except Exception:
         _pin_ok, _pin_why = True, ''
     if not _pin_ok:
-        _log(f"JDK 17 pin skipped, no change made: {_pin_why}")
+        _log(f"JVM pin skipped, no change made: {_pin_why}")
         return {'skipped': _pin_why}
+    try:
+        _cur_setenv = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else ''
+        if isinstance(_cur_setenv, (bytes, bytearray)):
+            _cur_setenv = _cur_setenv.decode('utf-8', 'replace')
+    except Exception:
+        _cur_setenv = ''
+    major = _tak_jvm_pin_major(_ver, _cur_setenv)
 
-    home, jbin = _resolve_java17_home()
+    home, jbin = _resolve_pin_java_home(major)
     if not home:
         # Never write a drop-in pointing at a JVM that is not there.
-        _log("\u26a0 JDK 17 not found under /usr/lib/jvm — JVM pin skipped (no change made)")
-        return {'skipped': 'no JDK 17 found'}
+        _log(f"\u26a0 JDK {major} not found under /usr/lib/jvm — JVM pin skipped (no change made)")
+        return {'skipped': f'no JDK {major} found'}
 
     changed = []
     fam = _distro_family()
@@ -129423,9 +129483,14 @@ def _pin_takserver_jvm(plog=None, version=None):
     except Exception:
         setenv_cur = None
     if setenv_cur:
+        if major == 17:
+            _why = ("# TAK 5.7 reaches into JDK-internal sun.security.x509, which JDK 21 removed —\n"
+                    "# enrollment breaks on any JVM but 17. Delete this block to unpin.\n")
+        else:
+            _why = (f"# TAK Server 5.9 needs Java {major} (its database tool is class version 69).\n"
+                    f"# Any older JVM stops it from starting. Delete this block to unpin.\n")
         block = (f"{_TAK_SETENV_JVM_A}\n"
-                 f"# TAK 5.7 reaches into JDK-internal sun.security.x509, which JDK 21 removed —\n"
-                 f"# enrollment breaks on any JVM but 17. Delete this block to unpin.\n"
+                 f"{_why}"
                  f"export JAVA_HOME={home}\n"
                  f"export PATH={home}/bin:$PATH\n"
                  f"{_TAK_SETENV_JVM_B}\n")
@@ -129467,17 +129532,17 @@ def _pin_takserver_jvm(plog=None, version=None):
     if alt_status == 'manual' and alt_value and \
             os.path.realpath(alt_value) == os.path.realpath(jbin):
         if changed:
-            _log(f"✓ TAK Server pinned to JDK 17 at {home} ({', '.join(changed)}). "
+            _log(f"✓ TAK Server pinned to JDK {major} at {home} ({', '.join(changed)}). "
                  f"Takes effect on the next TAK Server restart.")
         return {'java_home': home, 'changed': changed}
     if _broker_should_route() and _broker_available():
         _log(f"ℹ box-wide java alternative is not managed on a broker-mediated console "
              f"(by design — currently {alt_status or 'unknown'}"
-             f"{', ' + alt_value if alt_value else ''}). TAK Server is pinned to JDK 17 by its "
+             f"{', ' + alt_value if alt_value else ''}). TAK Server is pinned to JDK {major} by its "
              f"/opt/tak/setenv.sh entry, which its launchers source before invoking java — so "
              f"this does not depend on /usr/bin/java.")
         if changed:
-            _log(f"✓ TAK Server pinned to JDK 17 at {home} ({', '.join(changed)}). "
+            _log(f"✓ TAK Server pinned to JDK {major} at {home} ({', '.join(changed)}). "
                  f"Takes effect on the next TAK Server restart.")
         return {'java_home': home, 'changed': changed}
     alt_err = ''
@@ -129488,7 +129553,7 @@ def _pin_takserver_jvm(plog=None, version=None):
             # RHEL's jpackage registers the family name rather than the path on some builds —
             # the form the takserver deploy paths already use.
             _pg_arch = 'aarch64' if _host_arch() == 'arm64' else 'x86_64'
-            r = subprocess.run(_sudo_wrap([alt, '--set', 'java', f'java-17-openjdk.{_pg_arch}']),
+            r = subprocess.run(_sudo_wrap([alt, '--set', 'java', f'java-{major}-openjdk.{_pg_arch}']),
                                capture_output=True, text=True, timeout=30)
         if r.returncode == 0:
             changed.append('alternative')
@@ -129498,7 +129563,7 @@ def _pin_takserver_jvm(plog=None, version=None):
         alt_err = str(e)[:160]
     if alt_err:
         _log(f"\u2139 box-wide java alternative left as-is ({alt_err}). TAK Server is still "
-             f"pinned to JDK 17 by its /opt/tak/setenv.sh entry, which its launchers source "
+             f"pinned to JDK {major} by its /opt/tak/setenv.sh entry, which its launchers source "
              f"before invoking java — so this does not depend on /usr/bin/java.")
 
     # 4. NOT held. `apt-mark hold` / `dnf versionlock` on the JDK 17 packages was in the
@@ -129510,7 +129575,7 @@ def _pin_takserver_jvm(plog=None, version=None):
     #    (Operator decision, 2026-09-09. Recorded in PLAN-v10.1.63 §4 W3.)
 
     if changed:
-        _log(f"\u2713 TAK Server pinned to JDK 17 at {home} ({', '.join(changed)}). "
+        _log(f"\u2713 TAK Server pinned to JDK {major} at {home} ({', '.join(changed)}). "
              f"Takes effect on the next TAK Server restart.")
     return {'java_home': home, 'changed': changed}
 
@@ -129545,9 +129610,9 @@ def _tak_deploy_pin_jvm(pkg_path, say):
         except Exception:
             cur = ''
         if _TAK_SETENV_JVM_A in (cur or ''):
-            say(f"\u2713 TAK Server will start on JDK 17 ({res['java_home']})")
+            say(f"\u2713 TAK Server will start on JDK {_tak_required_java(ver) if ver else 17} ({res['java_home']})")
         else:
-            say(f"\u26a0 {_TAK_SETENV} has no JDK 17 pin after the pin step; TAK Server may "
+            say(f"\u26a0 {_TAK_SETENV} has no JDK {_tak_required_java(ver) if ver else 17} pin after the pin step; TAK Server may "
                 f"start on the box's default Java.")
     elif res.get('skipped'):
         say(f"\u2139 JVM pin not applied: {res['skipped']}")
@@ -129596,9 +129661,10 @@ def _tak_first_start_facts(st):
         cur = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else ''
         if isinstance(cur, (bytes, bytearray)):
             cur = cur.decode('utf-8', 'replace')
-        out.append('JDK 17 pin in %s: %s' % (_TAK_SETENV, 'present' if _TAK_SETENV_JVM_A in (cur or '') else 'missing'))
+        _pm = _tak_pinned_major_in(cur or '')
+        out.append('JVM pin in %s: %s' % (_TAK_SETENV, ('present (JDK %s)' % _pm) if _TAK_SETENV_JVM_A in (cur or '') else 'missing'))
     except Exception:
-        out.append('JDK 17 pin in %s: could not be read' % _TAK_SETENV)
+        out.append('JVM pin in %s: could not be read' % _TAK_SETENV)
     lines = _diag_tail('/opt/tak/logs/takserver-messaging.log', 8192)
     if lines:
         out.append('Last lines of takserver-messaging.log:')

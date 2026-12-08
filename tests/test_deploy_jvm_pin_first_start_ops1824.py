@@ -40,6 +40,7 @@ TREE = ast.parse(APP)
 PKG58 = '/opt/infratak/uploads/takserver_5.8-RELEASE105_all.deb'
 PKG59 = '/opt/infratak/uploads/takserver_5.9-RELEASE12_all.deb'
 JAVA17 = '/usr/lib/jvm/java-17-openjdk-amd64'
+JAVA25 = '/usr/lib/jvm/java-25-openjdk-amd64'
 SETENV_A = '# >>> infra-TAK managed JVM >>>'
 SETENV_B = '# <<< infra-TAK managed JVM <<<'
 # What the TAK 5.8 package leaves in /opt/tak/setenv.sh: no pin block.
@@ -69,7 +70,8 @@ def _pin_ns(tmp_path, setenv_text, installed_version=''):
     setenv.write_text(setenv_text)
     dropin_dir = tmp_path / 'takserver.service.d'
     fake_path = types.SimpleNamespace(exists=lambda p: True, isfile=_real_os.path.isfile,
-                                      realpath=_real_os.path.realpath)
+                                      realpath=_real_os.path.realpath, join=_real_os.path.join,
+                                      basename=_real_os.path.basename)
 
     def _write(path, content, **kw):
         pathlib.Path(path).write_text(content)
@@ -91,17 +93,18 @@ def _pin_ns(tmp_path, setenv_text, installed_version=''):
         '_broker_should_route': lambda: True,
         '_broker_available': lambda: True,
         '_java_alternative_state': lambda fam=None: ('auto', '/usr/lib/jvm/java-25-openjdk-amd64/bin/java'),
-        '_os_upgrade_tak_version_tuple': None,
-        '_tak_jvm_pin_applies': None,
         '_TAK_JVM_PIN_MAX_MAJOR': 5,
-        '_TAK_JVM_PIN_MAX_MINOR': 8,
+        '_TAK_JVM_PIN_MAX_MINOR': 9,
+        '_resolve_java_home': lambda major: JAVA25 if int(major) == 25 else None,
         '_TAK_JVM_DROPIN_DIR': str(dropin_dir),
         '_TAK_JVM_DROPIN': str(dropin_dir / 'jvm-pin.conf'),
         '_TAK_SETENV': str(setenv),
         '_TAK_SETENV_JVM_A': SETENV_A,
         '_TAK_SETENV_JVM_B': SETENV_B,
     }
-    _load(['_os_upgrade_tak_version_tuple', '_tak_jvm_pin_applies', '_pin_takserver_jvm'], ns)
+    _load(['_TAK_VER_RE', '_tak_artifact_version', '_os_upgrade_tak_version_tuple', '_TAK_JAVA25_FROM',
+           '_tak_version_tuple_of', '_tak_required_java', '_tak_jvm_pin_applies', '_tak_pinned_major_in',
+           '_tak_jvm_pin_major', '_resolve_pin_java_home', '_pin_takserver_jvm'], ns)
     return ns, setenv
 
 
@@ -115,11 +118,20 @@ def test_pin_with_the_package_version_pins_58_though_nothing_is_installed_yet(tm
     assert '# operator line' in text                     # operator lines kept
 
 
-def test_pin_with_the_package_version_leaves_a_59_box_on_its_own_java(tmp_path):
+def test_pin_with_the_package_version_pins_java_25_on_a_59_box(tmp_path):
     # The installed-version lookup answers '' during a deploy, which used to mean "pin to 17".
+    # 10.5.0 T3: 5.9 is pinned to Java 25 (before T3 it was skipped, PR #946).
+    ns, setenv = _pin_ns(tmp_path, STOCK_SETENV)
+    res = ns['_pin_takserver_jvm'](lambda m: None, version='5.9')
+    assert res['java_home'] == JAVA25
+    assert f'export PATH={JAVA25}/bin:$PATH' in setenv.read_text()
+    assert 'java-17' not in setenv.read_text()
+
+
+def test_pin_leaves_a_release_newer_than_59_on_its_own_java(tmp_path):
     ns, setenv = _pin_ns(tmp_path, STOCK_SETENV)
     logs = []
-    res = ns['_pin_takserver_jvm'](logs.append, version='5.9')
+    res = ns['_pin_takserver_jvm'](logs.append, version='6.0')
     assert 'skipped' in res
     assert setenv.read_text() == STOCK_SETENV
     assert not (tmp_path / 'takserver.service.d').exists()
@@ -127,7 +139,7 @@ def test_pin_with_the_package_version_leaves_a_59_box_on_its_own_java(tmp_path):
 
 
 def test_pin_without_a_version_still_judges_by_the_installed_package(tmp_path):
-    ns, setenv = _pin_ns(tmp_path, STOCK_SETENV, installed_version='5.9-RELEASE12')
+    ns, setenv = _pin_ns(tmp_path, STOCK_SETENV, installed_version='6.0-RELEASE12')
     assert 'skipped' in ns['_pin_takserver_jvm'](lambda m: None)
     ns, setenv = _pin_ns(tmp_path, STOCK_SETENV, installed_version='5.7-RELEASE43')
     assert ns['_pin_takserver_jvm'](lambda m: None)['java_home'] == JAVA17
@@ -162,7 +174,8 @@ def _deploy_pin(pkg, pin_result=None, pin_raises=None, setenv_text=''):
         '_TAK_SETENV': '/opt/tak/setenv.sh',
         '_TAK_SETENV_JVM_A': SETENV_A,
     }
-    _load(['_TAK_VER_RE', '_tak_artifact_version', '_tak_deploy_pin_jvm'], ns)
+    _load(['_TAK_VER_RE', '_tak_artifact_version', '_os_upgrade_tak_version_tuple', '_TAK_JAVA25_FROM',
+           '_tak_version_tuple_of', '_tak_required_java', '_tak_deploy_pin_jvm'], ns)
     return ns['_tak_deploy_pin_jvm'], seen, logs
 
 

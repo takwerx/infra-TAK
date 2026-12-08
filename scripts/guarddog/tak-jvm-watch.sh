@@ -108,8 +108,18 @@ if [ -z "$JVM_VER" ]; then
 fi
 printf 'pid=%s\nexe=%s\nversion=%s\n' "$PID" "$JVM_EXE" "$JVM_VER" > "$STATUS_FILE" 2>/dev/null
 
+# 10.5.0 T3: the Java the INSTALLED TAK release needs, not always 17. TAK Server 5.9 runs on
+# Java 25 and would otherwise alert from every healthy box. A box whose lib is older than this
+# script, or whose version cannot be read, expects 17 as before.
+WANT_JAVA=17
+if type gd_tak_expected_java >/dev/null 2>&1; then
+  WANT_JAVA=$(gd_tak_expected_java 2>/dev/null)
+  case "$WANT_JAVA" in ''|*[!0-9]*) WANT_JAVA=17 ;; esac
+fi
+printf 'expected=%s\n' "$WANT_JAVA" >> "$STATUS_FILE" 2>/dev/null
+
 case "$JVM_VER" in
-  *'version "17.'*|*'version "17"'*)
+  *"version \"$WANT_JAVA."*|*"version \"$WANT_JAVA\""*)
     rm -f "$ALERT_SENT_FILE"
     exit 0 ;;
 esac
@@ -123,8 +133,12 @@ touch "$ALERT_SENT_FILE"
 
 TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 SUBJ="TAK Server is running on the WRONG JVM on $SERVER_IDENTIFIER"
-BODY="TAK Server is running on a JVM other than Java 17. New client enrollments are
-failing RIGHT NOW, and nothing else will look wrong.
+if [ "$WANT_JAVA" = "17" ]; then
+  WHY_NOW="New client enrollments are failing RIGHT NOW, and nothing else will look wrong."
+else
+  WHY_NOW="This TAK Server release needs Java $WANT_JAVA. On an older JVM it can fail to start or to update its database."
+fi
+BODY="TAK Server is running on a JVM other than Java $WANT_JAVA. $WHY_NOW
 
 Server: $SERVER_IDENTIFIER
 Time (UTC): $TS
@@ -147,10 +161,10 @@ picks it up at its next restart, which can be days later.
 Action Required:
 1. Restart the infra-TAK console — it re-applies the JDK 17 pin automatically:
      sudo systemctl restart takwerx-console
-2. Confirm the pin took:
+2. Confirm the pin took (Java $WANT_JAVA):
      readlink -f /usr/bin/java
      systemctl cat takserver | grep JAVA_HOME
-3. Restart TAK Server so it picks up Java 17:
+3. Restart TAK Server so it picks up Java $WANT_JAVA:
      sudo systemctl restart takserver
 4. Verify enrollment works again by enrolling one client.
 "

@@ -204,19 +204,29 @@ fi
 # assert that the pin actually took.
 _JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/java}"
 [ -x "$_JAVA_BIN" ] || _JAVA_BIN=$(command -v java 2>/dev/null)
+# 10.5.0 T3: the Java the INSTALLED TAK release needs (17 up to 5.8, 25 for 5.9).
+_WANT_JAVA=17
+if type gd_tak_expected_java >/dev/null 2>&1; then
+  _WANT_JAVA=$(gd_tak_expected_java 2>/dev/null)
+  case "$_WANT_JAVA" in ''|*[!0-9]*) _WANT_JAVA=17 ;; esac
+fi
 if [ -x "$_JAVA_BIN" ]; then
   _JV=$("$_JAVA_BIN" -version 2>&1 | head -1)
   case "$_JV" in
-    *'version "17.'*|*'version "17"'*)
+    *"version \"$_WANT_JAVA."*|*"version \"$_WANT_JAVA\""*)
       _log "JVM OK: $_JV ($_JAVA_BIN)" ;;
     *)
-      _log "*** WARNING: TAK Server is about to start on a NON-17 JVM: $_JV ($_JAVA_BIN)"
-      _log "*** New client enrollments WILL fail with HTTP 500 (NoSuchMethodError X509CertInfo.set)."
-      _log "*** Everything else keeps working, so this will NOT look like an outage."
-      _log "*** Fix: restart the infra-TAK console to re-apply the JDK 17 pin, then restart TAK." ;;
+      _log "*** WARNING: TAK Server is about to start on a NON-$_WANT_JAVA JVM: $_JV ($_JAVA_BIN)"
+      if [ "$_WANT_JAVA" = "17" ]; then
+        _log "*** New client enrollments WILL fail with HTTP 500 (NoSuchMethodError X509CertInfo.set)."
+        _log "*** Everything else keeps working, so this will NOT look like an outage."
+      else
+        _log "*** This TAK Server release needs Java $_WANT_JAVA and can fail to start on an older JVM."
+      fi
+      _log "*** Fix: restart the infra-TAK console to re-apply the JDK $_WANT_JAVA pin, then restart TAK." ;;
   esac
 else
-  _log "*** WARNING: no java binary found — cannot verify TAK Server's JVM is 17"
+  _log "*** WARNING: no java binary found — cannot verify TAK Server's JVM is $_WANT_JAVA"
 fi
 
 _log "Pre-start complete — TAK Server may start with full CPU"

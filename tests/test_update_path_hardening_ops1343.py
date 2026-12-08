@@ -307,13 +307,14 @@ def _pin_ns():
     return _load(['_os_upgrade_tak_version_tuple', '_TAK_JVM_PIN_MAX_MAJOR', '_TAK_JVM_PIN_MAX_MINOR', '_tak_jvm_pin_applies'])
 
 
-@pytest.mark.parametrize('ver', ['5.8-RELEASE84', '5.7-RELEASE-43', 'hardened-5.8-RELEASE75', '4.10-RELEASE', ''])
+@pytest.mark.parametrize('ver', ['5.8-RELEASE84', '5.7-RELEASE-43', 'hardened-5.8-RELEASE75', '4.10-RELEASE', '',
+                                 '5.9-RELEASE24', 'hardened-5.9-RELEASE-24'])   # 10.5.0 T3: 5.9 is pinned (Java 25)
 def test_jvm_pin_still_applies_to_5x_and_to_an_unreadable_version(ver):
     assert _pin_ns()['_tak_jvm_pin_applies'](ver)[0] is True
 
 
-@pytest.mark.parametrize('ver', ['6.0-RELEASE1', '7.2-RELEASE5', '5.9-RELEASE24', '5.10-RELEASE1',
-                                 'hardened-5.9-RELEASE-24'])   # ops #1816: 5.9 needs Java 25
+@pytest.mark.parametrize('ver', ['6.0-RELEASE1', '7.2-RELEASE5', '5.10-RELEASE1',
+                                 'hardened-6.0-RELEASE-24'])   # newer than the 5.9 line: untested, left alone
 def test_jvm_pin_is_left_alone_for_a_newer_release(ver):
     ok, why = _pin_ns()['_tak_jvm_pin_applies'](ver)
     assert ok is False and why
@@ -321,7 +322,7 @@ def test_jvm_pin_is_left_alone_for_a_newer_release(ver):
 
 def test_jvm_pin_asks_before_it_looks_for_a_jdk():
     src = _segment('_pin_takserver_jvm')
-    assert _order(src, '_tak_jvm_pin_applies(', '_resolve_java17_home()')
+    assert _order(src, '_tak_jvm_pin_applies(', '_resolve_pin_java_home(major)')
 
 
 # ── 6. Stack restore: refuse a backup newer than this console ───────────────────────────────
