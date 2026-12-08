@@ -312,3 +312,26 @@ def test_a_failure_inside_the_card_never_breaks_the_page():
     ns = _ns(VER + CARD, _get_takserver_version_info=lambda: (_ for _ in ()).throw(RuntimeError('boom')),
              os=types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True)))
     assert ns['_tak59_page_state']() is None
+
+
+def test_listing_the_server_plugin_jars_never_asks_the_root_broker(tmp_path):
+    # `ls` is not on the broker's allow-list. The card is drawn on every TAK Server page load, so a call to
+    # `ls /opt/tak/lib` through the broker left a WOULD-DENY in the audit log each time: it holds broker
+    # enforcement off for 72 h, and once enforcing the broker refuses it (seen on Rocky 9 and an arm64 Docker box).
+    (tmp_path / 'b.jar').write_text('x')
+    (tmp_path / 'a.jar').write_text('x')
+    (tmp_path / 'notes.txt').write_text('x')
+    calls = []
+
+    def _wrap(cmd):
+        calls.append(cmd)
+        raise AssertionError('the plugin jar list must not go through the broker: %r' % (cmd,))
+
+    ns = _ns(['_tak59_plugin_jars'], TAK_LIB_DIR=str(tmp_path), _sudo_wrap=_wrap,
+             subprocess=types.SimpleNamespace(run=lambda *a, **k: calls.append(a)))
+    assert ns['_tak59_plugin_jars']() == ['a.jar', 'b.jar']
+    assert calls == []
+    assert ns['_tak59_plugin_jars'].__globals__['TAK_LIB_DIR'] == str(tmp_path)
+    # an unreadable or missing folder is still an empty list, never an error on the page
+    ns2 = _ns(['_tak59_plugin_jars'], TAK_LIB_DIR=str(tmp_path / 'nope'), _sudo_wrap=_wrap, subprocess=None)
+    assert ns2['_tak59_plugin_jars']() == []

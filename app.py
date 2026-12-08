@@ -114110,8 +114110,10 @@ def _tak59_plugin_jars():
     try:
         if not os.path.isdir(TAK_LIB_DIR):
             return []
-        r = subprocess.run(_sudo_wrap(['ls', TAK_LIB_DIR]), capture_output=True, text=True, timeout=10)
-        return sorted(fn for fn in (r.stdout.splitlines() if r.returncode == 0 else []) if fn.endswith('.jar'))
+        # A plain read, not `ls` through the root broker: /opt/tak/lib is readable by the console on every layout
+        # (native 755, Docker bundle 775), and `ls` is not on the broker's allow-list, so each card draw left a
+        # WOULD-DENY in the audit log that holds broker enforcement off for 72 h (found on boxes, ops #1924).
+        return sorted(fn for fn in os.listdir(TAK_LIB_DIR) if fn.endswith('.jar'))
     except Exception:
         return []
 
