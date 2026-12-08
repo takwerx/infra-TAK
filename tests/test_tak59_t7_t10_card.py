@@ -133,7 +133,7 @@ def test_a_two_server_pair_is_told_core_first_then_database_and_no_button_for_th
 def test_the_plugin_warning_lists_installed_jars(tmp_path):
     st = _state(tmp_path, '5.8-RELEASE105', [PKG59], jars=['takcad.jar', 'other.jar'])
     w = ' '.join(st['warnings'])
-    assert 'takcad.jar' in w and 'plugin interface' in w
+    assert 'takcad.jar' in w and 'plugin interface' in w and 'check each plugin after the upgrade' in w
     assert _state(tmp_path / 'n', '5.8-RELEASE105', [PKG59])['warnings'] == []
 
 

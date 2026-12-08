@@ -183,10 +183,15 @@ def test_the_watcher_decides_59_from_the_installed_release_and_never_in_a_contai
 # ── Guard Dog's metrics collector ────────────────────────────────────────────────────────────────
 
 def _collector():
+    # No bytecode file: a __pycache__ folder inside scripts/guarddog breaks tests that read every file there.
     spec = importlib.util.spec_from_file_location('tak_metrics_collector_t8',
                                                   REPO / 'scripts' / 'guarddog' / 'tak-metrics-collector.py')
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = keep
     return mod
 
 
