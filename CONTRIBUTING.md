@@ -88,3 +88,5 @@ Do not open a public issue. Email **takwerx@gmail.com** (see
 [SECURITY.md](SECURITY.md)), and give us a reasonable window to ship a fix
 before disclosure. infra-TAK runs CJIS-class deployments —
 responsible disclosure protects real agencies.
+
+<!-- ops 1958 throwaway check proof, delete -->
