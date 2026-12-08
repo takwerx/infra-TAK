@@ -168,6 +168,7 @@ class Update(base.Hub):
             '_get_fedhub_deployment_config': lambda s: {
                 'deployed': self.deployed, 'target_mode': 'local', 'remote': {}},
             '_takserver_installed_local': lambda: False,
+            '_fedhub_host_refusal': lambda cfg: None,  # ops #1953: the stand-in host has apt
             '_find_fedhub_deb_in_uploads': lambda: ('takserver-fed-hub_5.8-RELEASE105_all.deb', '/tmp/x.deb'),
             '_fedhub_copy_file': lambda cfg, src, dst, timeout=300: (True, 'ok'),
             '_module_run': self._module_run,

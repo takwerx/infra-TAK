@@ -38267,6 +38267,13 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             status_dict.update({'running': False, 'complete': True, 'error': True})
             return
         remote = cfg.get('remote', {})
+        # ops #1953: a host with no apt (Rocky/RHEL) cannot take the .deb. Say so before anything
+        # on the host is touched (the unattended-upgrades step below changes it).
+        _host_no = _fedhub_host_refusal(cfg)
+        if _host_no:
+            plog(f'✗ {_host_no}')
+            status_dict.update({'running': False, 'complete': True, 'error': True})
+            return
         # On fresh remote VPS images, unattended-upgrades frequently grabs apt locks.
         if is_remote:
             try:
@@ -38781,6 +38788,14 @@ def fedhub_deploy_api():
         return jsonify({'error': 'Deployment already in progress'}), 409
     if fedhub_upgrade_status.get('running'):
         return jsonify({'error': 'An update is already in progress — wait for it to finish.'}), 409
+    # ops #1953: the host's own answer comes first (see fedhub_update_api).
+    _dep_cfg = _get_fedhub_deployment_config(load_settings())
+    _inc = (request.get_json(silent=True) or {}).get('config')
+    if isinstance(_inc, dict):
+        _dep_cfg = _normalize_module_deployment_config(_deep_merge_dict(_dep_cfg, _inc))
+    _host_no = _fedhub_host_refusal(_dep_cfg)
+    if _host_no:
+        return jsonify({'error': _host_no}), 400
     # ops #1816: Federation Hub 5.9 is not supported yet (a 5.9 .deb staged before this release).
     _unsup = _tak_staged_unsupported_message(fedhub=True)
     if _unsup:
@@ -38825,6 +38840,15 @@ def fedhub_update_api():
         return jsonify({'error': 'Update already in progress'}), 409
     if fedhub_deploy_status.get('running'):
         return jsonify({'error': 'A deploy is already in progress — wait for it to finish.'}), 409
+    # ops #1953: the host's own answer comes first (a Rocky host with a 5.8 .rpm would otherwise
+    # be told about 5.9, then about the OS, one download later).
+    _upd_cfg = _get_fedhub_deployment_config(load_settings())
+    _inc = (request.get_json(silent=True) or {}).get('config')
+    if isinstance(_inc, dict):
+        _upd_cfg = _normalize_module_deployment_config(_deep_merge_dict(_upd_cfg, _inc))
+    _host_no = _fedhub_host_refusal(_upd_cfg)
+    if _host_no:
+        return jsonify({'error': _host_no}), 400
     # ops #1816: Federation Hub 5.9 is not supported yet (a 5.9 .deb staged before this release).
     _unsup = _tak_staged_unsupported_message(fedhub=True)
     if _unsup:
@@ -42969,7 +42993,7 @@ def _module_copy(deploy_cfg, local_path, remote_path, timeout=30, log_fn=None):
             return False, str(e)[:200]
 
 
-def _register_module_remote_routes(module_name, settings_key, get_config_fn=None):
+def _register_module_remote_routes(module_name, settings_key, get_config_fn=None, host_check_fn=None):
     """Register generic deployment-config, SSH key, and test routes for a module.
 
     Creates:
@@ -42980,6 +43004,8 @@ def _register_module_remote_routes(module_name, settings_key, get_config_fn=None
       POST /api/{module}/remote/test
 
     get_config_fn: optional callable(settings) -> dict (e.g. _get_fedhub_deployment_config).
+    host_check_fn: optional callable(cfg) -> refusal text or None. When it returns text, a working
+    SSH test is reported as a failure with that text (ops #1953: the hub needs an apt host).
     """
     key_label = f'infra-tak-{module_name}-remote'
     default_key_path = os.path.expanduser(f'~/.ssh/infra-tak-{module_name}')
@@ -43114,6 +43140,10 @@ def _register_module_remote_routes(module_name, settings_key, get_config_fn=None
             return jsonify({'success': False, 'error': 'No remote host configured'}), 400
         test_cmd = 'echo REMOTE_OK && uname -a'
         ok, out = _ssh_probe(rcfg, test_cmd, timeout=15)
+        if ok and host_check_fn:
+            _no = host_check_fn({**cfg, 'target_mode': 'remote'})  # the host being tested, not this box
+            if _no:
+                return jsonify({'success': False, 'error': _no, 'output': (out or '')[:500]})
         return jsonify({'success': ok, 'output': (out or '')[:500]})
 
 
@@ -43123,7 +43153,8 @@ _register_module_remote_routes('authentik', 'authentik_deployment')
 _register_module_remote_routes('mediamtx', 'mediamtx_deployment')
 _register_module_remote_routes('nodered', 'nodered_deployment')
 _register_module_remote_routes('webodm', 'webodm_deployment')
-_register_module_remote_routes('fedhub', 'fedhub_deployment', get_config_fn=_get_fedhub_deployment_config)
+_register_module_remote_routes('fedhub', 'fedhub_deployment', get_config_fn=_get_fedhub_deployment_config,
+                                host_check_fn=lambda cfg: _fedhub_host_refusal(cfg))
 
 
 def _cloudtak_caddy_bind_ip(settings):
@@ -46007,6 +46038,45 @@ def _fedhub_remote_apt_unlock_cmd():
         'sudo dpkg --configure -a 2>/dev/null; '
         'sudo apt-get -f install -y 2>/dev/null; true'
     )
+
+
+# ops #1953: the hub is installed from a .deb with apt. A Rocky/RHEL host has no apt, and the deploy
+# used to say "No Federation Hub .deb in uploads" there (after it had already touched the host).
+# The probe only reads; it never changes the host.
+_FEDHUB_HOST_PROBE_CMD = (
+    '[ -r /etc/os-release ] && . /etc/os-release; '
+    'a=no; command -v apt-get >/dev/null 2>&1 && a=yes; '
+    'd=no; command -v dpkg >/dev/null 2>&1 && d=yes; '
+    'echo "FEDHUB_HOST apt=$a dpkg=$d name=${PRETTY_NAME:-${NAME:-unknown}}"'
+)
+
+
+def _fedhub_host_refusal_from_probe(ok, out):
+    """The plain refusal text when the probe output says the hub host has no apt, else None.
+
+    Not readable (ssh failed, no FEDHUB_HOST line, anything else) is None: a good host is never
+    refused on a bad read; the deploy then fails where it always did."""
+    if not ok:
+        return None
+    m = re.search(r'^FEDHUB_HOST apt=(yes|no) dpkg=(yes|no) name=(.*)$', out or '', re.M)
+    if not m:
+        return None
+    if m.group(1) == 'yes' and m.group(2) == 'yes':
+        return None
+    name = re.sub(r'[^\w .()/+-]', '', m.group(3)).strip()[:60] or 'an unknown system'
+    return (f'Federation Hub deploys to Ubuntu (or Debian) hosts only. This host is {name} and has no apt. '
+            'The Rocky/RHEL .rpm from tak.gov is not supported yet. Point the Federation Hub page '
+            'at an Ubuntu host. Nothing was changed on this host.')
+
+
+def _fedhub_host_refusal(cfg):
+    """Ask the hub target (remote SSH host, or this box for a local hub) whether it can take the
+    .deb. Returns the refusal text, or None when it can (or cannot be read). Read-only."""
+    try:
+        ok, out = _module_run(cfg, _FEDHUB_HOST_PROBE_CMD, timeout=20)
+    except Exception:
+        return None
+    return _fedhub_host_refusal_from_probe(ok, out)
 
 
 def _assert_uploaded_db_deb_matches_server_one(s1_ref_cfg, local_deb_path, deb_filename):
@@ -109927,6 +109997,10 @@ def upload_fedhub_package():
         _stem, _ext = os.path.splitext(fn)
         if _ext and _ext != _ext.lower():
             fn = _stem + _ext.lower()
+        if fn.endswith('.rpm'):
+            # ops #1953: the hub installs from a .deb with apt; the tak.gov .rpm has no deploy path yet.
+            return jsonify({'error': 'Federation Hub deploys to Ubuntu (or Debian) hosts only, from the .deb. '
+                                     'The Rocky/RHEL .rpm is not supported yet. Upload the .deb for an Ubuntu host.'}), 400
         if not fn.endswith('.deb'):
             return jsonify({'error': 'Federation Hub upload must be a .deb file'}), 400
         # ops #1816: Federation Hub 5.9 needs Java 25 like TAK Server 5.9; not supported yet.
