@@ -57,16 +57,20 @@ fi
 # True (0) when TAK runs as a container on this box.
 gd_is_container() { [ "$GD_TAK_MODE" = "container" ]; }
 
-# ops #1877: the other containers start after TAK Server, Authentik and the modules, not with them.
+# ops #1877: the heavy optional modules start after TAK Server, Authentik and the modules, not with them.
 #
 # At boot dockerd starts every container with a restart policy within about two seconds, and the
 # boot sequencer only stops the five stacks it orders itself (Authentik, TAK Portal, CloudTAK,
-# Node-RED, MediaMTX). The rest (WebODM, ATLAS MDM, EUD Remote Assist, NetBird, Print, and whatever
-# else a box runs) boots at the same moment as TAK Server and Authentik and slows them. test6
+# Node-RED, MediaMTX). The optional modules (WebODM, ATLAS MDM, EUD Remote Assist, Print, the
+# simulators) boot at the same moment as TAK Server and Authentik and slow them. test6
 # (37 containers, 12 cores, Dec 8): 10.3 to 10.6 minutes from the reboot command to every module up;
-# the same boot with those 22 containers kept from starting: 7.6 minutes. Giving them the lowest CPU
+# the same boot with those containers kept from starting: 7.6 minutes. Giving them the lowest CPU
 # weight instead changed nothing (Authentik and TAK took the same time), so it is disk and start-up
 # work, not CPU.
+#
+# The lead's call (ops #1877, Dec 8, 2026): a LIST, not "everything else". Only those five modules
+# wait. NetBird, MeshRelay, a customer's own containers and anything this script does not know are
+# never touched: a VPN or relay that comes up late costs more than a slow reboot.
 #
 # So the boot sequencer stops them (gd_boot_defer_others) and tak-post-start.sh starts them as its
 # last step (gd_boot_start_deferred). The names are kept in a file that survives a power cut and
@@ -74,29 +78,35 @@ gd_is_container() { [ "$GD_TAK_MODE" = "container" ]; }
 # stopped for good. Docker TAK (container mode) is left alone: TAK itself is a container there.
 GD_BOOT_DEFERRED="${GD_BOOT_DEFERRED:-/var/lib/takguard/boot-deferred}"
 
-# gd_boot_defer_others STACK_DIR...  -> stops every running container that is not part of the given
-# compose folders (the stacks the caller orders itself), not TAK Portal and not Authentik, and
-# writes their names to $GD_BOOT_DEFERRED (plus any name an earlier boot left in it). Prints how
-# many it stopped. Never fails.
+# gd_boot_defer_others STACK_DIR...  -> stops the running containers of the heavy optional modules
+# (WebODM, ATLAS MDM, EUD Remote Assist, Print, the simulators; see the list in the loop) that are not
+# part of the given compose folders (the stacks the caller orders itself) and writes their names to
+# $GD_BOOT_DEFERRED (plus any name an earlier boot left in it). Prints how many it stopped. Never fails.
+# A container can join the list with the label infratak.boot=late and leave it with infratak.boot=early.
 gd_boot_defer_others() {
   gd_is_container && return 0
   command -v docker >/dev/null 2>&1 || return 0
-  local _ids _skip _id _name _wd _names=() _n
+  local _ids _skip _id _name _wd _lbl _img _heavy _names=() _n
   _ids="$(docker ps -q 2>/dev/null)" || return 0
   [ -n "$_ids" ] || return 0
   _skip="$(printf '%s\n' "$@")"
-  while IFS='|' read -r _id _name _wd _early; do
+  while IFS='|' read -r _id _name _wd _lbl _img; do
     [ -n "$_id" ] || continue
     _name="${_name#/}"
     # TAK's own containers are never deferred, whatever mode the config read says (a failed read of
-    # guarddog.conf at boot must not turn Docker TAK into "native"). NetBird is the remote way in to a
-    # box: it keeps its normal start. A container can opt out with the label infratak.boot=early.
+    # guarddog.conf at boot must not turn Docker TAK into "native").
     case "$_name" in takserver|takserver-*|"${GD_TAK_CONTAINER:-takserver}"|"${GD_DB_CONTAINER:-takserver-db}") continue ;; esac
-    case "$_name" in tak-portal*|authentik-*|cloudtak-*|nodered|mediamtx*|netbird*) continue ;; esac
-    [ "$_early" = early ] && continue
+    [ "$_lbl" = early ] && continue
     if [ -n "$_wd" ] && printf '%s\n' "$_skip" | grep -qxF "$_wd"; then continue; fi
+    _heavy=0
+    case "$_name" in
+      wo_*|takmdm-*|eud-remote-assist-*|cloudtak-print|tak-simulator|tak-simulator-*) _heavy=1 ;;
+    esac
+    case "$_img" in *opendronemap/*|*webodm*|*nodeodm*) _heavy=1 ;; esac     # WebODM's web container is called webapp
+    [ "$_lbl" = late ] && _heavy=1
+    [ "$_heavy" = 1 ] || continue
     _names+=("$_name")
-  done < <(docker inspect -f '{{.Id}}|{{.Name}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "infratak.boot"}}' $_ids 2>/dev/null)
+  done < <(docker inspect -f '{{.Id}}|{{.Name}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "infratak.boot"}}|{{.Config.Image}}' $_ids 2>/dev/null)
   _n=${#_names[@]}
   [ "$_n" -gt 0 ] || return 0
   mkdir -p "$(dirname "$GD_BOOT_DEFERRED")" 2>/dev/null

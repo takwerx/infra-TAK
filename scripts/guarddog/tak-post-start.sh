@@ -86,7 +86,7 @@ release_client_gate() {
   fi
   return 0
 }
-# ops #1877: the containers tak-boot-sequencer.sh stopped for the boot (WebODM, ATLAS MDM, NetBird and
+# ops #1877: the containers tak-boot-sequencer.sh stopped for the boot (WebODM, ATLAS MDM, EUD Remote Assist, Print, the simulators and
 # the like) are started as the LAST step of this script, and by every way out of it: the trap below
 # covers a failure, a kill by systemd's timeout and a signal; the saved list covers the rest.
 start_deferred_containers() {
@@ -94,7 +94,7 @@ start_deferred_containers() {
   # a shutdown during boot (the TERM trap): Docker is stopping, leave the saved list for the next boot
   [ "$(systemctl is-system-running 2>/dev/null)" = stopping ] && return 0
   _n="$(gd_boot_start_deferred 2>/dev/null)"
-  [ -n "$_n" ] && [ "$_n" != 0 ] && _log "$_n other container(s) started (they waited for TAK Server, Authentik and the modules)"
+  [ -n "$_n" ] && [ "$_n" != 0 ] && _log "$_n optional container(s) started (they waited for TAK Server, Authentik and the modules)"
   return 0
 }
 _cleanup() { release_client_gate; start_deferred_containers; }
