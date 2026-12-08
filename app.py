@@ -56172,7 +56172,7 @@ def mediamtx_recovery(_try_guarded=False):
                     and not _mediamtx_editor_dir_has_links()):
                 _guarded = True      # ops #1387: look first; stop MediaMTX only if a write is needed
             else:
-                _restart_after = _mediamtx_editor_reclaim() or []
+                _restart_after = _mediamtx_editor_reclaim(stop_mediamtx=False) or []   # ops #1877: video keeps playing
         # 1) Refresh editor from upstream so we fix corruption / duplicate UI from old or patched copies
         # ops #1341: but never over a newer editor (the editor's own Upgrade), and never from a
         # download that is not a whole editor. The packages, unit, overlay and restart below
@@ -56352,8 +56352,9 @@ def mediamtx_recovery(_try_guarded=False):
                      'the release this console ships. ' + (_note or ''))
         if _note:
             msg = (_note + msg).strip()
-        if _guarded:
+        if _guarded or (_restart_after and 'mediamtx' not in _restart_after):
             # ops #1387: nothing in the folder needed writing, so MediaMTX itself was left alone.
+            # ops #1877: and when something did, only the web editor stops; MediaMTX keeps running.
             msg += ' MediaMTX was not stopped, so no stream was interrupted.'
         return jsonify({'success': True, 'message': msg, 'webeditor_running': active,
                         'editor_refreshed': bool(_refreshed), 'editor_version': _installed,
@@ -112094,7 +112095,8 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
         # This IS the operator-driven upgrade that hold protects, so it must get past
         # it — without the flag apt refuses with exit 100 and unpacks nothing (#117).
         # apt clears the hold as it upgrades (measured on test12 2026-10-11, selection
-        # went hold -> install), so a hold that was there before is put back below.
+        # went hold -> install). ops #1877: a hold is not put back (see _dpkg_pkg_unhold): this
+        # package comes from a file, so nothing needs the hold.
         _say('Installing %s …' % os.path.basename(pkg_path))
         if _distro_family() == 'rhel':
             cmd = 'dnf -y install ' + shlex.quote(pkg_path) + ' 2>&1'
@@ -112109,8 +112111,7 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
         # (hold, lock, bad file, dependency) and this is not the expected stop.
         _ver_after = _installed_version()
         if _held_before:
-            subprocess.run(_sudo_wrap(['dpkg', '--set-selections']), input='takserver hold\n',
-                           capture_output=True, text=True, timeout=30)
+            _dpkg_pkg_unhold('takserver', _log)
         if rc != 0 and _ver_before and _ver_after == _ver_before:
             return fail('The package installer failed (exit %d) and TAK Server is still '
                         'version %s — nothing was installed. See the output above.'
@@ -113002,7 +113003,8 @@ def _tak_upgrade_apt_install(cwd, pkg_name, upgrade_log, timeout_sec=600):
     pkg = _tak_deb_package_name(pkg_name)
     held_before = _dpkg_pkg_is_held(pkg)
     if held_before:
-        upgrade_log.append(f'  {pkg} is on apt hold. Installing past the hold; the hold is put back after.')
+        upgrade_log.append(f'  {pkg} is on apt hold (an earlier patch job left it, or it was set by hand). '
+                           f'Installing past the hold; the hold is cleared after.')
     cmd = f'stdbuf -oL -eL apt-get install -y --allow-downgrades ./{qn} 2>&1'
     cmd = cmd.replace(' ./', ' --allow-change-held-packages ./', 1)     # GH #880, see above
     try:
@@ -113033,7 +113035,7 @@ def _tak_upgrade_apt_install(cwd, pkg_name, upgrade_log, timeout_sec=600):
         return proc.returncode if proc.returncode is not None else 1
     finally:
         if held_before:
-            _dpkg_pkg_hold(pkg, upgrade_log)
+            _dpkg_pkg_unhold(pkg, upgrade_log)
 
 
 # A Debian package name (Debian Policy 5.6.7): lowercase letters, digits, + - . ; 2+ chars.
@@ -113062,19 +113064,26 @@ def _dpkg_pkg_is_held(pkg):
         return False
 
 
-def _dpkg_pkg_hold(pkg, upgrade_log):
-    """Put an apt hold back on `pkg` (GH #880). Logs, never raises: the update result stands
-    whether or not the hold could be put back."""
+def _dpkg_pkg_unhold(pkg, upgrade_log):
+    """Clear an apt hold on `pkg` after the console's own TAK Server install (ops #1877). Logs, never
+    raises: the update result stands whether or not the hold could be cleared.
+
+    TAK Server is installed from a package FILE, never from an apt repository, so apt (the
+    patch job, unattended upgrades) never upgrades it and a hold protects nothing. All it did was
+    stop the next update (GH #880), and the old rule put it back after each update, so a hold that an
+    older release's patch job left behind stayed on the box for good. The OS patch and OS-upgrade jobs
+    still hold TAK themselves while they run."""
     try:
-        r = subprocess.run(_sudo_wrap(['dpkg', '--set-selections']), input=f'{pkg} hold\n',
+        r = subprocess.run(_sudo_wrap(['dpkg', '--set-selections']), input=f'{pkg} install\n',
                            capture_output=True, text=True, timeout=30)
-        if r.returncode == 0 and _dpkg_pkg_is_held(pkg):
-            upgrade_log.append(f'  ✓ {pkg} is on apt hold again, as it was before the update.')
+        if r.returncode == 0 and not _dpkg_pkg_is_held(pkg):
+            upgrade_log.append(f'  ✓ The apt hold on {pkg} is cleared. TAK Server comes from a package file, '
+                               f'so apt never upgrades it and a hold protects nothing.')
             return True
-        upgrade_log.append(f'  ⚠ Could not put the apt hold back on {pkg}. The update itself is '
-                           f'not affected, and OS patching still holds {pkg} while it runs.')
+        upgrade_log.append(f'  ⚠ Could not clear the apt hold on {pkg}. The update itself is not affected. '
+                           f'To clear it by hand: sudo apt-mark unhold {pkg}')
     except Exception as e:
-        upgrade_log.append(f'  ⚠ Could not put the apt hold back on {pkg} ({str(e)[:120]}).')
+        upgrade_log.append(f'  ⚠ Could not clear the apt hold on {pkg} ({str(e)[:120]}).')
     return False
 
 
@@ -117784,8 +117793,9 @@ def _s1_db_apt_install_cmd(db_name):
       --allow-change-held-packages" (exit 100, nothing unpacked). The OS-upgrade job holds this
       package on Server One and keeps any hold it finds, so a hold that outlived one job stays for
       good (same cause as GH #880 on the core). apt drops the hold as it upgrades,
-    - puts a hold that was there before back (`sudo apt-mark hold`, the command those jobs use),
-      also when the install failed, and says so; a put-back that fails is said, never an error,
+    - clears a hold that was there before (`sudo apt-mark unhold`; ops #1877: the package comes from a
+      file, so nothing needs the hold, and it used to be put back), also when the install failed, and
+      says so; a clear that fails is said, never an error,
     - exits with apt's own exit code, so the caller's success test is unchanged.
     The core is already upgraded when this runs, so a refused install here leaves TAK stopped."""
     pkg = 'takserver-database'
@@ -117795,15 +117805,16 @@ def _s1_db_apt_install_cmd(db_name):
         f'PKG={pkg}\n'
         'HELD=no\n'
         'apt-mark showhold 2>/dev/null | grep -qx "$PKG" && HELD=yes\n'
-        '[ "$HELD" = yes ] && echo "$PKG is on apt hold. Installing past the hold; the hold is put back after."\n'
+        '[ "$HELD" = yes ] && echo "$PKG is on apt hold (an earlier patch job left it, or it was set by hand). Installing past the hold; the hold is cleared after."\n'
         'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades '
         f'--allow-change-held-packages {deb} 2>&1\n'
         'RC=$?\n'
         'if [ "$HELD" = yes ]; then\n'
-        '  if sudo apt-mark hold "$PKG" >/dev/null 2>&1; then\n'
-        '    echo "$PKG is on apt hold again, as it was before the update."\n'
+        '  sudo apt-mark unhold "$PKG" >/dev/null 2>&1\n'
+        '  if apt-mark showhold 2>/dev/null | grep -qx "$PKG"; then\n'
+        '    echo "Could not clear the apt hold on $PKG. The update itself is not affected. To clear it by hand: sudo apt-mark unhold $PKG"\n'
         '  else\n'
-        '    echo "Could not put the apt hold back on $PKG. The update itself is not affected."\n'
+        '    echo "The apt hold on $PKG is cleared. TAK Server comes from a package file, so apt never upgrades it and a hold protects nothing."\n'
         '  fi\n'
         'fi\n'
         'exit $RC\n'
@@ -128934,6 +128945,39 @@ def _tak_jvm_pin_applies(version):
     return True, ''
 
 
+_TAK_JVM_DROPIN_NEUTRAL = ('[Service]\n'
+                           '# infra-TAK: the JDK 17 pin was removed here because TAK Server 5.9 or newer needs\n'
+                           '# Java 25 (ops #1877). A 5.8 or older box gets the pin back at the next console start.\n')
+
+
+def _unpin_takserver_jvm():
+    """Take out the JDK 17 pin this console wrote (drop-in file and the setenv.sh block), for a box
+    on TAK Server 5.9 or newer. Returns what changed, like ['drop-in', 'setenv.sh']. Idempotent.
+    Nothing outside our own two markers is touched. The drop-in is overwritten with a neutral
+    [Service] section (the privilege broker has no delete), which systemd reads as no override."""
+    changed = []
+    cur = None
+    try:
+        cur = _read_priv(_TAK_JVM_DROPIN) if os.path.isfile(_TAK_JVM_DROPIN) else None
+    except Exception:
+        cur = None
+    if cur is not None and cur != _TAK_JVM_DROPIN_NEUTRAL and ('JAVA_HOME=' in cur or 'PATH=' in cur):
+        _write_priv(_TAK_JVM_DROPIN, _TAK_JVM_DROPIN_NEUTRAL)
+        subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=15)
+        changed.append('drop-in')
+    try:
+        setenv_cur = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else None
+    except Exception:
+        setenv_cur = None
+    if setenv_cur and _TAK_SETENV_JVM_A in setenv_cur:
+        stripped = re.sub(rf'{re.escape(_TAK_SETENV_JVM_A)}.*?{re.escape(_TAK_SETENV_JVM_B)}\n?',
+                          '', setenv_cur, flags=re.DOTALL)
+        if stripped != setenv_cur:
+            _write_priv(_TAK_SETENV, stripped)
+            changed.append('setenv.sh')
+    return changed
+
+
 def _pin_takserver_jvm(plog=None, version=None):
     """Pin native TAK Server to its own JDK 17. Idempotent; safe to re-run every startup.
 
@@ -128987,8 +129031,21 @@ def _pin_takserver_jvm(plog=None, version=None):
     except Exception:
         _pin_ok, _pin_why = True, ''
     if not _pin_ok:
-        _log(f"JDK 17 pin skipped, no change made: {_pin_why}")
-        return {'skipped': _pin_why}
+        # ops #1877: a box moved to TAK Server 5.9 by hand (the console refuses a 5.9 package, so
+        # a customer does it with dnf or apt) still carries the pin an earlier console wrote. On 5.8 the
+        # drop-in never reached the JVMs; the 5.9 unit starts the five scripts itself, so the drop-in's
+        # JAVA_HOME and PATH now do, and Java 17 cannot load 5.9 (class file version 69): the unit
+        # failed in under a second on a Rocky 9 box (Dec 8, 2026). Take our own pin out.
+        _gone = []
+        try:
+            _gone = _unpin_takserver_jvm()
+        except Exception as _e:
+            _log(f"\u26a0 could not remove the old JDK 17 pin: {str(_e)[:120]}")
+        if _gone:
+            _log(f"JDK 17 pin removed ({', '.join(_gone)}): {_pin_why}. Takes effect on the next TAK Server restart.")
+        else:
+            _log(f"JDK 17 pin skipped, no change made: {_pin_why}")
+        return {'skipped': _pin_why, 'removed': _gone}
 
     home, jbin = _resolve_java17_home()
     if not home:
@@ -137679,19 +137736,28 @@ def _mediamtx_editor_put(path, content, perm=None):
         raise _MtxReclaimNeeded(path)
 
 
-def _mediamtx_editor_reclaim(plog=None):
+def _mediamtx_editor_reclaim(plog=None, stop_mediamtx=True):
     """Before the console writes into the editor's dir itself (deploy, Patch web editor):
-    stop both services, take the dir back, and drop every link or special file in it.
+    stop the services, take the dir back, and drop every link or special file in it.
     Returns the services that were running (the caller starts them again).
 
     After ops #643 that dir belongs to `mediamtx`, which faces the internet. A link it
     planted at e.g. mediamtx_config_editor.py would turn the console's own `open(..., 'w')`
     into a write to wherever it points — the console's code included. With both services
-    stopped nothing can plant a new one; the deploy hands the dir back when it is done."""
+    stopped nothing can plant a new one; the deploy hands the dir back when it is done.
+
+    ops #1877: Patch web editor passes stop_mediamtx=False. It runs while the video server is
+    carrying streams, and the whole video server was stopped for this, a few seconds of black on
+    every camera. Only the editor is stopped. Nothing can plant a link anyway once the dir is
+    taken back: `chown -R takwerx` below turns every directory in it into one the `mediamtx`
+    account cannot create an entry in (they are 755 or 750), and the walk after it drops what was
+    planted before that, so the console's writes go to files the console owns. `chown -R` does not
+    follow a link it meets (coreutils: -R without -L or -H is -P, and acts on the link itself).
+    The deploy still stops both: it restarts MediaMTX itself."""
     if not _mediamtx_editor_reclaim_applies():
         return []
     stopped = []
-    for svc in ('mediamtx-webeditor', 'mediamtx'):
+    for svc in (('mediamtx-webeditor', 'mediamtx') if stop_mediamtx else ('mediamtx-webeditor',)):
         if (subprocess.run(_sudo_wrap(['systemctl', 'is-active', svc]), capture_output=True,
                            text=True, timeout=15).stdout or '').strip() == 'active':
             stopped.append(svc)

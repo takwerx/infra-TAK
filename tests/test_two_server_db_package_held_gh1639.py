@@ -78,7 +78,7 @@ if [ "$(cat "$S/sel")" = hold ] && [ "$flag" = 0 ]; then
   echo "E: Held packages were changed and -y was used without --allow-change-held-packages"
   exit 100
 fi
-echo install > "$S/sel"          # apt clears the hold as it upgrades
+[ -n "$APT_KEEP_HOLD" ] || echo install > "$S/sel"          # apt clears the hold as it upgrades
 if [ -n "$APT_FAIL" ]; then echo "E: simulated dpkg failure"; exit 100; fi
 echo installed > "$S/installed"
 echo "Setting up takserver-database"
@@ -92,6 +92,8 @@ case "$1" in
   showhold) [ "$(cat "$S/sel")" = hold ] && echo takserver-database; [ -n "$OTHER_HOLD" ] && echo "$OTHER_HOLD"; exit 0 ;;
   hold) [ -n "$APTMARK_FAIL" ] && { echo "E: Permission denied"; exit 100; }
         echo hold > "$S/sel"; echo "$2 set on hold."; exit 0 ;;
+  unhold) [ -n "$APTMARK_FAIL" ] && { echo "E: Permission denied"; exit 100; }
+        echo install > "$S/sel"; echo "Canceled hold on $2."; exit 0 ;;
 esac
 exit 0
 '''
@@ -100,7 +102,7 @@ exit 0
 class ServerOne:
     """Stub programs and state for one Server One. `run(cmd)` is what ssh would run there."""
 
-    def __init__(self, tmp_path, held, apt_fail=False, aptmark_fail=False, other_hold=''):
+    def __init__(self, tmp_path, held, apt_fail=False, aptmark_fail=False, other_hold='', keep_hold=False):
         self.dir = tmp_path / 'one'
         self.bin = self.dir / 'bin'
         self.bin.mkdir(parents=True)
@@ -111,7 +113,7 @@ class ServerOne:
         (self.dir / 'sel').write_text('hold' if held else 'install')
         (self.dir / 'calls').write_text('')
         self.env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}', STUBSTATE=str(self.dir),
-                        APT_FAIL='1' if apt_fail else '', APTMARK_FAIL='1' if aptmark_fail else '',
+                        APT_FAIL='1' if apt_fail else '', APTMARK_FAIL='1' if aptmark_fail else '', APT_KEEP_HOLD='1' if keep_hold else '',
                         OTHER_HOLD=other_hold)
 
     def run(self, cmd):
@@ -139,13 +141,15 @@ def _cmd(name=DB_DEB):
     return n['_s1_db_apt_install_cmd'](name)
 
 
-def test_held_database_package_installs_and_the_hold_is_put_back(tmp_path):
+def test_held_database_package_installs_and_the_hold_is_cleared(tmp_path):
+    # ops #1877: the hold is no longer put back: the package comes from a file, nothing needs it
     s1 = ServerOne(tmp_path, held=True)
     rc, out = s1.run(_cmd())
     assert rc == 0, out
     assert s1.installed
-    assert s1.selection == 'hold'
-    assert 'takserver-database is on apt hold again' in out
+    assert s1.selection == 'install'
+    assert 'The apt hold on takserver-database is cleared' in out
+    assert not [c for c in s1.calls if c.startswith('apt-mark hold')]
     assert any('--allow-change-held-packages' in c for c in s1.calls if c.startswith('apt-get'))
 
 
@@ -166,20 +170,20 @@ def test_a_hold_on_another_package_is_not_taken_for_a_hold_on_the_database_packa
     assert not [c for c in s1.calls if c.startswith('apt-mark hold')]
 
 
-def test_the_hold_is_put_back_when_the_install_fails_and_apts_exit_code_is_kept(tmp_path):
-    s1 = ServerOne(tmp_path, held=True, apt_fail=True)
+def test_the_hold_is_cleared_when_the_install_fails_and_apts_exit_code_is_kept(tmp_path):
+    s1 = ServerOne(tmp_path, held=True, apt_fail=True, keep_hold=True)
     rc, out = s1.run(_cmd())
     assert rc == 100, out                    # the caller's success test still sees apt's own result
-    assert s1.selection == 'hold'
-    assert 'simulated dpkg failure' in out and 'apt hold again' in out
+    assert s1.selection == 'install'
+    assert 'simulated dpkg failure' in out and 'is cleared' in out
 
 
-def test_a_put_back_that_fails_is_said_and_does_not_fail_the_install(tmp_path):
-    s1 = ServerOne(tmp_path, held=True, aptmark_fail=True)
+def test_a_clear_that_fails_is_said_and_does_not_fail_the_install(tmp_path):
+    s1 = ServerOne(tmp_path, held=True, aptmark_fail=True, keep_hold=True)
     rc, out = s1.run(_cmd())
     assert rc == 0, out
     assert s1.installed
-    assert 'Could not put the apt hold back on takserver-database' in out
+    assert 'Could not clear the apt hold on takserver-database' in out and 'sudo apt-mark unhold takserver-database' in out
 
 
 def test_a_file_name_is_one_argument_never_shell_text(tmp_path):
@@ -271,11 +275,11 @@ def _update(s1):
     return events, status, '\n'.join(log)
 
 
-def test_update_with_the_database_package_on_hold_completes_and_keeps_the_hold(tmp_path):
+def test_update_with_the_database_package_on_hold_completes_and_clears_the_hold(tmp_path):
     s1 = ServerOne(tmp_path, held=True)
     events, status, text = _update(s1)
     assert status['complete'] is True and status['error'] is False, text
-    assert s1.installed and s1.selection == 'hold'
+    assert s1.installed and s1.selection == 'install'
     assert 'tak-start' in events and events.index('db-package') < events.index('tak-start')
     assert 'Held packages were changed' not in text
 
@@ -329,11 +333,11 @@ def _migration(s1):
     return order, '\n'.join(log)
 
 
-def test_migration_with_the_database_package_on_hold_installs_it_and_keeps_the_hold(tmp_path):
+def test_migration_with_the_database_package_on_hold_installs_it_and_clears_the_hold(tmp_path):
     s1 = ServerOne(tmp_path, held=True)
     order, text = _migration(s1)
     assert order[:2] == ['db-package', 'upgrade-db'], text
-    assert s1.installed and s1.selection == 'hold'
+    assert s1.installed and s1.selection == 'install'
     assert 'Held packages were changed' not in text and 'RC=0' in text
 
 

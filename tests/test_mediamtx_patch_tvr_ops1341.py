@@ -133,7 +133,7 @@ class Host:
             'subprocess': types.SimpleNamespace(run=lambda *a, **k: None),
             'jsonify': lambda d: d,
             'load_settings': lambda: {}, '_get_module_deployment_config': lambda s, k: host.cfg,
-            '_mediamtx_editor_reclaim': lambda plog=None: [], '_mediamtx_hand_over_files': lambda o: None,
+            '_mediamtx_editor_reclaim': lambda plog=None, stop_mediamtx=True: [], '_mediamtx_hand_over_files': lambda o: None,
             '_mediamtx_owner': lambda: 'takwerx', '_sudo_wrap': lambda c: c,
             '_mediamtx_remote_clear_staging': lambda c: None,
             '_module_run': module_run, '_module_run_root': module_run_root,

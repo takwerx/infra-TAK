@@ -101,7 +101,8 @@ def _pin_ns(tmp_path, setenv_text, installed_version=''):
         '_TAK_SETENV_JVM_A': SETENV_A,
         '_TAK_SETENV_JVM_B': SETENV_B,
     }
-    _load(['_os_upgrade_tak_version_tuple', '_tak_jvm_pin_applies', '_pin_takserver_jvm'], ns)
+    _load(['_os_upgrade_tak_version_tuple', '_tak_jvm_pin_applies', '_TAK_JVM_DROPIN_NEUTRAL', '_unpin_takserver_jvm',
+           '_pin_takserver_jvm'], ns)
     return ns, setenv
 
 
@@ -124,6 +125,29 @@ def test_pin_with_the_package_version_leaves_a_59_box_on_its_own_java(tmp_path):
     assert setenv.read_text() == STOCK_SETENV
     assert not (tmp_path / 'takserver.service.d').exists()
     assert any('no change made' in m for m in logs)
+
+
+def test_a_box_moved_to_59_by_hand_loses_the_old_pin_ops1877(tmp_path):
+    """Field, Rocky 9, Dec 8 2026: TAK 5.9 put on by hand over a box this console had pinned to JDK 17.
+    The 5.9 unit starts the launch scripts itself, so the drop-in's JAVA_HOME and PATH reach the JVMs,
+    and Java 17 cannot load 5.9 (class file 69): takserver.service failed in under a second. The pin
+    this console wrote has to go when it sees 5.9 or newer."""
+    ns, setenv = _pin_ns(tmp_path, STOCK_SETENV)
+    dropin = tmp_path / 'takserver.service.d' / 'jvm-pin.conf'
+    ns['_pin_takserver_jvm'](lambda m: None, version='5.8')
+    assert 'JAVA_HOME=' in dropin.read_text() and SETENV_A in setenv.read_text()
+    logs = []
+    res = ns['_pin_takserver_jvm'](logs.append, version='5.9')
+    assert res['removed'] == ['drop-in', 'setenv.sh'], res
+    assert 'JAVA_HOME' not in dropin.read_text() and 'PATH=' not in dropin.read_text()
+    assert dropin.read_text().startswith('[Service]\n')
+    assert SETENV_A not in setenv.read_text() and '# operator line' in setenv.read_text()
+    assert setenv.read_text().startswith('#!/bin/sh\n')
+    assert any('pin removed' in m for m in logs)
+    # a second console start finds nothing more to do
+    assert ns['_pin_takserver_jvm'](lambda m: None, version='5.9')['removed'] == []
+    # and a box that goes back to 5.8 is pinned again at the next start
+    assert 'drop-in' in ns['_pin_takserver_jvm'](lambda m: None, version='5.8')['changed']
 
 
 def test_pin_without_a_version_still_judges_by_the_installed_package(tmp_path):

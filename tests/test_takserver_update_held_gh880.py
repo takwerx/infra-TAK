@@ -91,7 +91,7 @@ def _run(held, pkg_file='takserver_5.8-RELEASE105_all.deb', rc=0, timeout=False,
     }
     exec(re.search(r'^_DEB_PKG_NAME_RE = .*$', APP, re.M).group(0)
          if re.search(r'^_DEB_PKG_NAME_RE = .*$', APP, re.M) else '', n)
-    for fn in ('_tak_deb_package_name', '_dpkg_pkg_is_held', '_dpkg_pkg_hold',
+    for fn in ('_tak_deb_package_name', '_dpkg_pkg_is_held', '_dpkg_pkg_unhold',
                '_tak_upgrade_apt_install'):
         src = _cut(fn)
         if src:
@@ -118,11 +118,14 @@ def test_held_takserver_update_installs():
     assert rc == 0
 
 
-def test_hold_that_was_there_is_put_back():
+def test_hold_that_was_there_is_cleared():
+    # ops #1877: TAK comes from a file, so nothing needs the hold; it used to be put back, which kept
+    # a hold an older release's patch job had left behind on the box for good.
     _, _, calls, log, state = _run(held=True)
-    assert (['dpkg', '--set-selections'], 'takserver hold\n') in calls
-    assert state['sel'] == 'hold'
-    assert any('on apt hold again' in l for l in log)
+    assert (['dpkg', '--set-selections'], 'takserver install\n') in calls
+    assert not any(inp == 'takserver hold\n' for _, inp in calls)
+    assert state['sel'] == 'install'
+    assert any('apt hold on takserver is cleared' in l for l in log)
 
 
 def test_no_hold_is_added_on_a_box_without_one():
@@ -132,23 +135,34 @@ def test_no_hold_is_added_on_a_box_without_one():
     assert state['sel'] == 'install'
 
 
-def test_hold_is_put_back_when_apt_fails_or_times_out():
+def test_hold_is_cleared_when_apt_fails_or_times_out():
     rc, _, _, _, state = _run(held=True, rc=1)
-    assert rc == 1 and state['sel'] == 'hold'
+    assert rc == 1 and state['sel'] == 'install'
     rc, _, _, _, state = _run(held=True, timeout=True)
-    assert rc == 'timeout' and state['sel'] == 'hold'
+    assert rc == 'timeout' and state['sel'] == 'install'
 
 
 def test_two_server_core_package_hold_is_its_own_name():
     _, _, calls, _, state = _run(held=True, pkg_file='takserver-core_5.8-RELEASE105_all.deb')
-    assert (['dpkg', '--set-selections'], 'takserver-core hold\n') in calls
-    assert state['sel'] == 'hold'
+    assert (['dpkg', '--set-selections'], 'takserver-core install\n') in calls
+    assert state['sel'] == 'install'
 
 
-def test_a_failed_hold_put_back_is_logged_not_raised():
-    rc, _, _, log, _ = _run(held=True, set_ok=False)
-    assert rc == 0
-    assert any('Could not put the apt hold back on takserver' in l for l in log)
+def test_a_failed_hold_clear_is_logged_not_raised():
+    """dpkg refuses the selection change: the log says so and gives the one command that clears it."""
+    log = []
+    held = {'on': True}
+
+    def fake_run(argv, *a, **k):
+        if argv[:2] == ['dpkg-query', '-W']:
+            return _real_subprocess.CompletedProcess(argv, 0, 'hold ok installed' if held['on'] else 'install ok installed', '')
+        return _real_subprocess.CompletedProcess(argv, 1, '', 'dpkg: busy')
+
+    n = {'subprocess': types.SimpleNamespace(run=fake_run), '_sudo_wrap': lambda argv: argv}
+    for fn in ('_dpkg_pkg_is_held', '_dpkg_pkg_unhold'):
+        exec(compile(_cut(fn), 'app.py:' + fn, 'exec'), n)
+    assert n['_dpkg_pkg_unhold']('takserver', log) is False
+    assert any('Could not clear the apt hold on takserver' in l and 'sudo apt-mark unhold takserver' in l for l in log)
 
 
 @pytest.mark.parametrize('name,want', [
