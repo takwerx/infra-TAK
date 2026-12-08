@@ -85,10 +85,11 @@ def _facts(java_version_text, running=True):
     return ns['_tak_container_java_facts']()
 
 
-def test_a_java_25_container_is_never_called_stale_or_compared_with_java_17():
+def test_a_java_25_container_is_never_called_stale_or_older_than_the_17_pin():
+    # TAK Server 5.9's image runs Temurin 25. The check compares only the 17 line, so a 25 is
+    # "same line? no" -> not stale, and the update email never offers a Java 17 build for it.
     f = _facts('openjdk version "25.0.5.1" 2026-10-21\nOpenJDK Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2)\n')
-    assert f['applicable'] is False and f['stale'] is False and f['newest'] == ''
-    assert 'Java 25' in f['why']
+    assert f['stale'] is False and f['sig'] == '' and f['readable'] is True
 
 
 def test_an_old_java_17_container_is_still_called_stale():

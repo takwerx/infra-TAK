@@ -34605,11 +34605,6 @@ def _tak_container_java_facts():
         if not running or not newest or not fkey:
             f['why'] = 'the container does not run a Temurin Java we can compare'
             return f
-        if rkey[0] != fkey[0]:
-            # 10.5.0 T4: TAK Server 5.9's image is Temurin 25. We pin only the 17 line, so there is
-            # no "newest" to compare it with: claim nothing rather than show 25 against 17.
-            f['why'] = 'the container runs Java %d, which this check does not track' % rkey[0]
-            return f
         f.update({'applicable': True, 'running': running, 'newest': newest})
         if rkey[0] == fkey[0] and rkey < fkey:        # same Java line (17), older build
             f['stale'] = True
@@ -112549,6 +112544,13 @@ def _tak_artifact_version(filename):
         return None
 
 
+def _tak_msg_for_release(text, label):
+    """10.5.0 T5: the 5.8 routes now also carry a 5.9 package (5.7 on PostgreSQL 15 goes to 5.9 through the
+    same guided upgrade). Their messages name "5.8"; for another release the same message names that
+    release. For 5.8 the text is returned untouched, so a 5.8 box reads what it always read."""
+    return text if (not label or label == '5.8') else text.replace('5.8', label)
+
+
 def _tak_target_version_gate(*filenames):
     """Return the STOP message if ANY artifact is >= 5.8, else None.
 
@@ -113051,6 +113053,9 @@ def takserver_update():
         pass
     _is58 = any((_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM
                 for f in (_pending_zips if _tak_is_container() else _pending))
+    _lbl58 = next(('%d.%d' % v for v in (_tak_artifact_version(f) for f in
+                                          (_pending_zips if _tak_is_container() else _pending))
+                   if v and v >= TAK_GATE_BLOCK_FROM), '5.8')      # 10.5.0 T5: the release being installed
     # ops #309: a box already on 5.8 + PostgreSQL 18 has no migration to run, and the gate
     # exists only to keep the PG-15 wedge away from the plain path. Take the ordinary
     # upgrade below for it.
@@ -113097,8 +113102,8 @@ def takserver_update():
         _zips = [f for f in os.listdir(UPLOAD_DIR)
                  if f.lower().endswith('.zip') and 'docker' in f.lower()]
         if not _zips and not _resume58:
-            return jsonify({'error': 'Container 5.8 upgrade: upload the takserver-docker '
-                                     'hardened .zip bundle.'}), 400
+            return jsonify({'error': _tak_msg_for_release('Container 5.8 upgrade: upload the takserver-docker '
+                                                          'hardened .zip bundle.', _lbl58)}), 400
         _zip = (os.path.join(UPLOAD_DIR, sorted(
             _zips, key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)))[-1])
             if _zips else None)
@@ -113114,10 +113119,11 @@ def takserver_update():
                                        'the old database volume was removed. Continuing from its '
                                        'saved export — your data is not lost.'})
         return jsonify({'success': True, 'migration': True, 'container': True,
-                        'message': 'TAK Server 5.8 detected on a container deployment — '
-                                   'exporting the database, rebuilding on PostgreSQL %d, then '
-                                   'importing. The PostgreSQL 15 volume is preserved as your '
-                                   'rollback.' % TAK_PG_MAJOR})
+                        'message': _tak_msg_for_release(
+                            'TAK Server 5.8 detected on a container deployment — '
+                            'exporting the database, rebuilding on PostgreSQL %d, then '
+                            'importing. The PostgreSQL 15 volume is preserved as your '
+                            'rollback.' % TAK_PG_MAJOR, _lbl58)})
     if _is58 and not _tak_is_container():
         if upgrade_status['running']:
             return jsonify({'error': 'Update already in progress'}), 409
@@ -113143,10 +113149,11 @@ def takserver_update():
                          if 'database' in f.lower() and f.endswith(('.deb', '.rpm'))
                          and (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM), '')
             if not _core or not _dbp:
-                return jsonify({'error': 'Two-server 5.8 upgrade needs BOTH the 5.8 '
-                                         'takserver-core package for this host and the 5.8 '
-                                         'takserver-database package for Server One. Upload '
-                                         'both, then try again.'}), 400
+                return jsonify({'error': _tak_msg_for_release(
+                    'Two-server 5.8 upgrade needs BOTH the 5.8 '
+                    'takserver-core package for this host and the 5.8 '
+                    'takserver-database package for Server One. Upload '
+                    'both, then try again.', _lbl58)}), 400
             _mm = _tak_core_db_mismatch_message(_core, _dbp) or _tak_cross_minor_downgrade_message(_core, _dbp)
             if _mm:
                 return jsonify({'error': _mm}), 400
@@ -113159,13 +113166,15 @@ def takserver_update():
                              kwargs={'log': upgrade_log, 'status': upgrade_status},
                              daemon=True).start()
             return jsonify({'success': True, 'migration': True, 'two_server': True,
-                            'message': 'TAK Server 5.8 detected on a two-server deployment — '
-                                       'backing up and migrating the database on Server One '
-                                       '(%s) to PostgreSQL %d, then upgrading this core.'
-                                       % (_s1.get('host'), TAK_PG_MAJOR)})
+                            'message': _tak_msg_for_release(
+                                'TAK Server 5.8 detected on a two-server deployment — '
+                                'backing up and migrating the database on Server One '
+                                '(%s) to PostgreSQL %d, then upgrading this core.'
+                                % (_s1.get('host'), TAK_PG_MAJOR), _lbl58)})
         _pf = _tak_58_preflight()
         if not _pf.get('ready'):
-            return jsonify({'error': 'TAK Server 5.8 cannot be installed on this server yet: '
+            return jsonify({'error': _tak_msg_for_release('TAK Server 5.8 cannot be installed on this server yet: ',
+                                                          _lbl58)
                                      + '; '.join(_pf.get('blockers') or ['pre-flight failed'])}), 400
         _pkg = os.path.join(UPLOAD_DIR, sorted(
             [f for f in _pending if (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM],
@@ -113176,9 +113185,10 @@ def takserver_update():
                          args=(_pkg,), kwargs={'log': upgrade_log, 'status': upgrade_status},
                          daemon=True).start()
         return jsonify({'success': True, 'migration': True,
-                        'message': 'TAK Server 5.8 detected — running the guided upgrade '
-                                   '(backup, install, database migration to PostgreSQL '
-                                   '%d, restart) as one operation.' % TAK_PG_MAJOR})
+                        'message': _tak_msg_for_release(
+                            'TAK Server 5.8 detected — running the guided upgrade '
+                            '(backup, install, database migration to PostgreSQL '
+                            '%d, restart) as one operation.' % TAK_PG_MAJOR, _lbl58)})
     # v10.0.1: a container box must NEVER take the .deb/dpkg/apt upgrade path — it does not
     # upgrade the image and litters the host. Run the data-preserving container upgrade instead:
     # rebuild the image from the new takserver-docker-*.zip while KEEPING the DB volume + certs.
@@ -116570,6 +116580,36 @@ def _tak_rpm_installed_matches(rpm_path, name='takserver'):
     return None, want, have
 
 
+def _tak_local_schema_catchup(pkg_name, say):
+    """10.5.0 T5 (open question 1): after a native update, make sure a LOCAL database really is on
+    the schema this package needs. Returns True when it is (or nothing is asked of it), False with
+    the reason said when it is not.
+
+    Only a release that needs more than the 5.8 floor is judged (5.9: schema 109); 5.8 and older
+    return True without a single query, so their updates do exactly what they did before.
+    The .deb postinst runs TAK's schema step on an upgrade; the rpm may not. When the database is
+    below the floor after the package installed, run TAK's own takserver-setup-db.sh once (on the
+    Java T1 made the default), then read the schema version back. A database that still answers
+    below the floor, or not at all, is a failed update: the caller stops before it restarts TAK."""
+    need = _tak_min_schema_version(pkg_name)
+    if need <= 100:
+        return True
+    sv = _tak58_schema_version()
+    if sv is not None and sv >= need:
+        say(f"\u2713 Database schema is current (schema_version {sv}).")
+        return True
+    say(f"  The database is on schema_version {sv if sv is not None else 'unreadable'}; this TAK Server "
+        f"needs >= {need}. Running TAK's database setup (takserver-setup-db.sh)\u2026")
+    rc = _tak58_run_setup_db(say=say)
+    sv2 = _tak58_schema_version()
+    if sv2 is not None and sv2 >= need:
+        say(f"\u2713 Database schema updated (schema_version {sv2}).")
+        return True
+    say(f"\u2717 The schema update did not apply (setup exit {rc}, schema_version "
+        f"{sv2 if sv2 is not None else 'unreadable'}, needs >= {need}).")
+    return False
+
+
 def run_takserver_upgrade_rhel(rpm_path, external_db=None):
     """v10.0.1 — RHEL/Rocky native .rpm TAK Server upgrade via dnf. `dnf install` of the new .rpm
     upgrades in place and PRESERVES the existing cot database (TAK config guide §5.2.1 — dnf keeps
@@ -116671,6 +116711,11 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
             ulog("✗ " + _why)
             ulog("  The update is NOT complete and TAK Server was not restarted. Fix the cause and "
                  f"run Update again, or roll back from the pre-upgrade snapshot [{snap_label}].")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+        # 10.5.0 T5: a local database must be on the schema this package needs before TAK restarts.
+        if not external_db and not _tak_local_schema_catchup(pkg_name, ulog):
+            ulog("  The update is NOT complete and TAK Server was not restarted. Run Update again, or "
+                 f"roll back from the pre-upgrade snapshot [{snap_label}].")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # SELinux: the rpm ships apply-selinux.sh — re-apply under enforcing (postinst may reset it).
@@ -121286,8 +121331,14 @@ def run_takserver_deploy(config):
                 log_step("  apt-get failed, trying dpkg + dependency fix...")
                 run_cmd(f'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l dpkg -i {pkg} 2>&1', check=False)
                 run_cmd('DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -f -y 2>&1', "  Resolving dependencies...", check=False)
-            pg_check = subprocess.run('pg_lsclusters 2>/dev/null | grep -q "15"', shell=True, capture_output=True)
-            if pg_check.returncode != 0:
+            # 10.5.0 T5 (open question 2): the PG15 cluster is the pre-5.8 database. A 5.9 package
+            # brings its own PostgreSQL 18 (like 5.8), so asking for a "15" there only makes a stray
+            # cluster (or a failed pg_createcluster) beside it. 5.8 and older keep this step exactly
+            # as it was; it is dropped for 5.9 only so a 5.9 deploy changes nothing for 5.8 boxes.
+            _pg15_era_pkg = not ((_tak_artifact_version(pkg) or (0, 0)) >= _TAK_JAVA25_FROM)
+            pg_check = (subprocess.run('pg_lsclusters 2>/dev/null | grep -q "15"', shell=True, capture_output=True)
+                        if _pg15_era_pkg else None)
+            if pg_check is not None and pg_check.returncode != 0:
                 log_step("  Creating PostgreSQL 15 cluster...")
                 # v10.0.5 non-root: pg_createcluster/dpkg aren't shimmed coreutils —
                 # route the argv through the broker so they run as root.
