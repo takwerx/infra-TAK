@@ -145,3 +145,49 @@ def test_heal_never_restarts_tak_and_runs_once_at_startup():
     body = _fn('_heal_coreconfig_updateinterval')
     assert 'systemctl' not in body and 'restart_takserver' not in body and '_tak_restart' not in body
     assert APP.count('_heal_coreconfig_updateinterval(') == 2   # def + startup call
+
+
+# ── the two LDAP writers, run for real against a CoreConfig that holds an old number ──────────────
+
+def _writer_ns(store, **extra):
+    import json
+    import sys
+    sys.path.insert(0, str(REPO))
+    from modules import takserver_sso as sso
+    ns = {'__name__': 'ui1926', 'json': json, 'time': __import__('time'), 'os': __import__('os'),
+          'urllib': __import__('urllib'), 'ssl': __import__('ssl'), 'socket': __import__('socket'),
+          'subprocess': __import__('subprocess'), 'threading': __import__('threading'), '_sso': sso,
+          'CORECONFIG_PATH': '/opt/tak/CoreConfig.xml', 'TAK_LDAP_UPDATE_INTERVAL_SECONDS': _const(),
+          '_tak_is_container': lambda: False, '_read_coreconfig': lambda p: store['text'],
+          '_read_priv': lambda p: store['text'],
+          '_write_priv': lambda p, t: store.update(text=t, wrote=True),
+          '_apply_coreconfig_ldap_auth_text': lambda *a, **k: (False, 'fallback used')}
+    ns.update(extra)
+    return ns
+
+
+@pytest.mark.parametrize('old', ['30000', '7'])
+def test_resync_ldap_text_writer_writes_300(old):
+    store = {'text': CORE % (LDAP % old)}
+    src = _fn('_apply_coreconfig_ldap_auth_text')
+    ns = _writer_ns(store)
+    exec(compile(src, 'app.py', 'exec'), ns)
+    ok, msg = ns['_apply_coreconfig_ldap_auth_text']('/opt/tak/CoreConfig.xml', '127.0.0.1', 'pw', plog=lambda m: None)
+    assert ok, msg
+    assert 'updateinterval="300"' in store['text'] and 'updateinterval="%s"' % old not in store['text']
+
+
+@pytest.mark.parametrize('old', ['30000', '60', '300'])
+def test_resync_ldap_et_writer_brings_the_number_to_300(old):
+    store = {'text': CORE % (LDAP % old)}
+    src = _fn('_apply_coreconfig_ldap_auth_et')
+    ns = _writer_ns(store)
+    exec(compile(src, 'app.py', 'exec'), ns)
+    ok, msg = ns['_apply_coreconfig_ldap_auth_et']('/opt/tak/CoreConfig.xml', '127.0.0.1', 'ldappw')
+    assert ok, msg
+    if old == '300':
+        # the number is already right: nothing else differs the first time only because the sample lacks other attributes
+        assert re.search(r'updateinterval="300"', store['text'])
+    else:
+        assert store.get('wrote'), 'a different number must make the writer write'
+        assert re.search(r'updateinterval="300"', store['text']) and not re.search(r'updateinterval="%s"' % old, store['text'])

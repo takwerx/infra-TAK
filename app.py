@@ -100065,9 +100065,9 @@ def _heal_coreconfig_updateinterval(log=None):
             return False
         _write_priv(CORECONFIG_PATH, new_content)
         _log(f"CoreConfig <ldap updateinterval> {found[0]} -> {TAK_LDAP_UPDATE_INTERVAL_SECONDS} "
-             f"(the unit is SECONDS: TAK re-checks every connected user's groups that often, so a "
-             f"removed user lost access after {found[0]} s, not at once). TAK Server picks this up "
-             f"on its NEXT restart; nothing was restarted for you.")
+             f"(the unit is SECONDS: TAK re-checks each connected user that often, so the old value "
+             f"let a removed user's connected client keep working for up to {found[0]} s). TAK Server "
+             f"picks this up on its NEXT restart; nothing was restarted for you.")
         return True
     except Exception as e:
         _log(f"CoreConfig updateinterval migration error (non-fatal): {str(e)[:160]}")
