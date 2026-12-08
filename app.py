@@ -34605,6 +34605,11 @@ def _tak_container_java_facts():
         if not running or not newest or not fkey:
             f['why'] = 'the container does not run a Temurin Java we can compare'
             return f
+        if rkey[0] != fkey[0]:
+            # 10.5.0 T4: TAK Server 5.9's image is Temurin 25. We pin only the 17 line, so there is
+            # no "newest" to compare it with: claim nothing rather than show 25 against 17.
+            f['why'] = 'the container runs Java %d, which this check does not track' % rkey[0]
+            return f
         f.update({'applicable': True, 'running': running, 'newest': newest})
         if rkey[0] == fkey[0] and rkey < fkey:        # same Java line (17), older build
             f['stale'] = True
