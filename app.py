@@ -114315,6 +114315,10 @@ def _tak_ensure_java_major(major, say):
         ok, detail = _tak_set_java_default(major)
         if not ok:
             say(f"✗ Could not make Java {major} the default: {detail}")
+            if re.search(r'denied|unknown op|not allowed', str(detail or ''), re.I):
+                # Same case as the update: a console updated before its broker restarted (seen on a box, ops #1924).
+                say("  The privilege broker on this box looks older than this console and does not know this "
+                    "step. Restart it (sudo systemctl restart takwerx-broker), then press Roll back again.")
             return False
         got = _java_default_major()
         say((f"✓ Java {major} is the default" if got == major else f"✗ The default java is {got}, not {major}"))

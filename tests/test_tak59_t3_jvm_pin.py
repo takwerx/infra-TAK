@@ -283,3 +283,19 @@ def test_an_old_broker_that_denies_the_java_step_stops_the_update_before_the_pac
     # a 5.8 package never asks the broker for anything
     said.clear()
     assert ns['_tak_ensure_java']('takserver_5.8-RELEASE105_all.deb', said.append) is True and said == []
+
+
+def test_an_old_broker_that_denies_the_java_step_stops_the_roll_back_and_says_to_restart_it():
+    # Seen on a box (ops #1924): the Roll back card on a console newer than its broker stopped with
+    # "unknown op: tak_java_default" and no word on what to do. Nothing was changed; now it says how to go on.
+    said = []
+    ns = {'re': re, 'os': _real_os}
+    ns.update({'_distro_family': lambda: 'debian', '_java_default_major': lambda: 25,
+               '_resolve_java_home': lambda major: JAVA25 if major == 25 else JAVA17,
+               '_pkg_install': lambda pkg, log_fn=None: (True, ''),
+               '_tak_set_java_default': lambda major: (False, 'unknown op: tak_java_default')})
+    _load(['_tak_ensure_java_major'], ns)
+    assert ns['_tak_ensure_java_major'](17, said.append) is False
+    text = ' '.join(said)
+    assert 'unknown op' in text and 'looks older than this console' in text
+    assert 'systemctl restart takwerx-broker' in text and 'Roll back again' in text
