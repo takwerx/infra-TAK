@@ -14129,6 +14129,49 @@ def update_status():
     return resp
 
 
+# ops #1877 (lead's call, Dec 8, 2026): the boot sequencer stops the optional containers (WebODM, ATLAS MDM,
+# Print and the like) for the first minutes of a boot and saves their names in /var/lib/takguard/boot-deferred;
+# tak-post-start.sh starts them last. A boot that died in between leaves the list and the containers stopped.
+# 10.4.13 and older scripts do not read that list, so an Update Now or a Rollback starts what is on it first,
+# here, in the console that is still the newer one. It never blocks the click.
+_BOOT_DEFERRED_FILE = '/var/lib/takguard/boot-deferred'
+_BOOT_DEFERRED_NAME_RE = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*')
+
+
+def _start_boot_deferred_containers():
+    """Start the containers a boot stopped and never started again. Returns how many it started."""
+    try:
+        txt = _read_priv(_BOOT_DEFERRED_FILE)
+    except Exception:
+        return 0
+    names = sorted({n.strip() for n in (txt or '').splitlines() if _BOOT_DEFERRED_NAME_RE.fullmatch(n.strip())})
+    if not names:
+        return 0
+    try:
+        # the boot is still running its own start-up: it starts them itself, in its own order
+        _st = subprocess.run(['systemctl', 'show', 'tak-post-start.service', '-p', 'ActiveState', '--value'],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        if _st == 'activating':
+            return 0
+    except Exception:
+        pass
+    started = 0
+    for i in range(0, len(names), 4):          # four at a time: Docker's firewall changes on each start
+        grp = names[i:i + 4]
+        try:
+            r = subprocess.run(_sudo_wrap(['docker', 'start'] + grp), capture_output=True, text=True, timeout=120)
+            started += len([x for x in (r.stdout or '').split() if x in grp])
+        except Exception:
+            pass
+        if i + 4 < len(names):
+            time.sleep(3)
+    try:
+        _write_priv(_BOOT_DEFERRED_FILE, '')    # an empty list: nothing waits any more (the boot scripts read -s)
+    except Exception:
+        pass
+    return started
+
+
 def _update_apply_run(_update_lock, _job_id):
     """The update itself (ops #905: it runs in the thread started by update_apply).
 
@@ -14277,6 +14320,10 @@ def _update_apply_run(_update_lock, _job_id):
         except Exception:
             pass
 
+        try:
+            _start_boot_deferred_containers()      # ops #1877
+        except Exception:
+            pass
         _update_set_step(_job_id, 'Installing the new release...')
         checkout = _git(['checkout', '--force', target_ref], timeout=30)
         if checkout.returncode != 0 and '.lock' in _git_err(checkout).lower():
@@ -15172,6 +15219,10 @@ def console_rollback_api():
         redis_hazard = _rollback_redis_hazard_here(console_dir, target, f'Version {label}')
         print_hazard = _rollback_print_hazard_here(console_dir, target, f'Version {label}')   # ops #1468
         relay_hazard = _rollback_relay_slot_hazard_here(f'Version {label}')   # ops #1495
+        try:
+            _start_boot_deferred_containers()      # ops #1877: older scripts do not read the boot list
+        except Exception:
+            pass
         # 2. Check out FIRST. If this fails nothing else has been touched.
         checkout_r = _rollback_git(console_dir, ['checkout', '--force', target])
         if checkout_r.returncode != 0:
