@@ -353,11 +353,20 @@ def directory_env_lines(directory):
 
 
 def _unit_with_env(text, prefix, new_lines):
-    """An installed unit with its `prefix` Environment lines (quoted or not) replaced by
-    `new_lines` (removed when there are none). Every other line, including an operator's own,
-    stays. None when the unit has no [Service] section."""
+    """An installed unit with the Environment lines (quoted or not) of the variables in
+    `new_lines` replaced by `new_lines`. Only those variables: another `prefix` line is the
+    operator's own (MESHRELAY_DIRECTORY_SYNC=true added by hand) and stays, like every other
+    line. With no `new_lines` the connection is gone, and every `prefix` line goes with it: a
+    setting for a connection that is no longer there must not outlive it. None when the unit
+    has no [Service] section."""
+    def _name(ln):
+        ln = ln.strip()
+        if not ln.startswith('Environment='):
+            return ''
+        return ln[len('Environment='):].lstrip('"').split('=', 1)[0]
+    ours = {_name(ln) for ln in new_lines}
     lines = [ln for ln in (text or '').split('\n')
-             if not ln.strip().startswith((f'Environment={prefix}', f'Environment="{prefix}'))]
+             if not (_name(ln) in ours if new_lines else _name(ln).startswith(prefix))]
     if not new_lines:
         return '\n'.join(lines)
     anchors = [i for i, ln in enumerate(lines) if ln.strip().startswith('ReadWritePaths=')]
@@ -370,9 +379,10 @@ def _unit_with_env(text, prefix, new_lines):
 
 
 def unit_with_directory_env(text, directory):
-    """An installed unit with its directory lines replaced by the ones for `directory` (removed
-    when it is None). Every other line, including an operator's own, stays. None when the unit has
-    no [Service] section."""
+    """An installed unit with the directory lines this module writes replaced by the ones for
+    `directory`. Every other line stays, including an operator's own MESHRELAY_DIRECTORY_SYNC.
+    When `directory` is None every directory line is removed. None when the unit has no
+    [Service] section."""
     return _unit_with_env(text, DIR_ENV_PREFIX, directory_env_lines(directory) if directory else [])
 
 
