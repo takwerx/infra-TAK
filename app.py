@@ -40591,7 +40591,7 @@ def caddy_custom_cert():
                 _r = _mediamtx_converge_rtsp_tls(lambda m: print(f"[custom-cert mediamtx] {m}", flush=True))
                 print(f"[custom-cert mediamtx] RTSPS certificate: {_r}", flush=True)
             threading.Thread(target=_mtx_follow_custom_cert, daemon=True, name='custom-cert-mediamtx').start()
-            msg += ' MediaMTX secure streaming (RTSPS, port 8322) follows the new certificate.'
+            msg += ' MediaMTX secure streaming (RTSPS port 8322, RTMPS port 1936) follows the new certificate.'
     except Exception:
         pass
 
@@ -56622,6 +56622,7 @@ def _mediamtx_grant_config_dir_write(plog=None):
 # the broker already lets the console write (/usr/local/etc/), and no older code touches it.
 # Only the RTSP lines are wired. HLS stays as it is: Caddy checks MediaMTX's HLS certificate,
 # and an uploaded certificate may not be one Caddy trusts (internal CA, Cloudflare Origin).
+# RTMPS (1936) gets the same certificate lines; its encryption setting stays the operator's.
 _MEDIAMTX_CUSTOM_CERT_DIR = '/usr/local/etc/mediamtx-certs'
 _MEDIAMTX_CUSTOM_CERT = _MEDIAMTX_CUSTOM_CERT_DIR + '/custom.crt'
 _MEDIAMTX_CUSTOM_KEY = _MEDIAMTX_CUSTOM_CERT_DIR + '/custom.key'
@@ -56641,16 +56642,19 @@ def _mediamtx_yml_scalar(txt, key):
     return m2.group(1).split(' #')[0].strip().strip('"\'') if m2 else ''
 
 
-def _mediamtx_yml_wire_rtsp_tls(txt, cert_file, key_file, enable=False):
-    """mediamtx.yml text with RTSPS wired to cert_file/key_file and nothing else changed.
+def _mediamtx_yml_wire_rtsp_tls(txt, cert_file, key_file, enable=False, proto='rtsp'):
+    """mediamtx.yml text with RTSPS (proto 'rtsp') or RTMPS (proto 'rtmp') wired to
+    cert_file/key_file and nothing else changed.
 
     Pure text in, text out (see _mediamtx_yml_wire_tls). `enable` also turns RTSP encryption
     on ("optional": plain 8554 keeps working next to 8322); it is set only for lines that were
-    empty, so an operator who turned encryption off keeps it off."""
-    for _k in ('rtspServerKey', 'rtspServerCert'):
+    empty, so an operator who turned encryption off keeps it off. RTMP encryption is never
+    changed here: the operator picks it on the Protocols tab (ops #1933)."""
+    _kk, _kc = proto + 'ServerKey', proto + 'ServerCert'
+    for _k in (_kk, _kc):
         txt = re.sub(r'(?m)^(%s:.*\n)(?:[ \t]+\S.*\n)*' % re.escape(_k), r'\1', txt)
-    pairs = [('rtspServerKey', key_file), ('rtspServerCert', cert_file)]
-    if enable:
+    pairs = [(_kk, key_file), (_kc, cert_file)]
+    if enable and proto == 'rtsp':
         pairs.append(('rtspEncryption', '"optional"'))
     for _k, _v in pairs:
         _new = '%s: %s' % (_k, _v)
@@ -56660,22 +56664,24 @@ def _mediamtx_yml_wire_rtsp_tls(txt, cert_file, key_file, enable=False):
     return txt
 
 
-def _mediamtx_rtsp_tls_plan(txt, cert_file, key_file, managed):
-    """The mediamtx.yml text to write so RTSPS uses cert_file/key_file, or None for no change.
+def _mediamtx_rtsp_tls_plan(txt, cert_file, key_file, managed, proto='rtsp'):
+    """The mediamtx.yml text to write so RTSPS (or RTMPS, proto 'rtmp') uses cert_file/key_file,
+    or None for no change.
 
     `managed` is the set of paths the console itself writes there (Caddy's certificate for
     the stream name and the custom copy). A path outside that set is the operator's own and
-    stays. Empty lines get wired and encryption turned on; lines on another managed path
-    (Let's Encrypt to custom and back) are re-pointed with the encryption setting kept."""
-    cur_cert = _mediamtx_yml_scalar(txt, 'rtspServerCert')
-    cur_key = _mediamtx_yml_scalar(txt, 'rtspServerKey')
+    stays. Empty lines get wired (RTSP: and encryption turned on; RTMP: the encryption setting
+    is left as the operator set it); lines on another managed path (Let's Encrypt to custom
+    and back) are re-pointed with the encryption setting kept."""
+    cur_cert = _mediamtx_yml_scalar(txt, proto + 'ServerCert')
+    cur_key = _mediamtx_yml_scalar(txt, proto + 'ServerKey')
     if (cur_cert and cur_cert not in managed) or (cur_key and cur_key not in managed):
         return None
     if cur_cert == cert_file and cur_key == key_file:
         return None
-    enc = _mediamtx_yml_scalar(txt, 'rtspEncryption').lower()
+    enc = _mediamtx_yml_scalar(txt, proto + 'Encryption').lower()
     enable = (not cur_cert and not cur_key) and enc in ('', 'no', 'false')
-    return _mediamtx_yml_wire_rtsp_tls(txt, cert_file, key_file, enable=enable)
+    return _mediamtx_yml_wire_rtsp_tls(txt, cert_file, key_file, enable=enable, proto=proto)
 
 
 def _mediamtx_active_for(seconds=10, settle=3):
@@ -56769,9 +56775,16 @@ def _mediamtx_converge_rtsp_tls(plog=None):
             want_cert, want_key = acme_cert, acme_key
             copy_changed = False
 
-        new_yml = _mediamtx_rtsp_tls_plan(cur, want_cert, want_key, managed)
-        if new_yml is None and not (custom and copy_changed
-                                    and _mediamtx_yml_scalar(cur, 'rtspServerCert') == want_cert):
+        # RTSPS (8322) and RTMPS (1936) take the same certificate. RTMP encryption stays as the
+        # operator set it: only the missing certificate is the console's to fix.
+        new_yml = _mediamtx_rtsp_tls_plan(cur, want_cert, want_key, managed, proto='rtsp')
+        _rtmp_yml = _mediamtx_rtsp_tls_plan(new_yml if new_yml is not None else cur,
+                                            want_cert, want_key, managed, proto='rtmp')
+        if _rtmp_yml is not None:
+            new_yml = _rtmp_yml
+        _on_copy = any(_mediamtx_yml_scalar(cur, _k) == want_cert
+                       for _k in ('rtspServerCert', 'rtmpServerCert'))
+        if new_yml is None and not (custom and copy_changed and _on_copy):
             return 'already'
         owner = _mediamtx_owner()
 
@@ -56786,7 +56799,9 @@ def _mediamtx_converge_rtsp_tls(plog=None):
         if new_yml is not None:
             _write_priv(yml, new_yml)
             _mediamtx_chown_yml(yml)
-            if _mediamtx_yml_scalar(_read_priv(yml), 'rtspServerCert') != want_cert:
+            _back = _read_priv(yml)
+            if any(_mediamtx_yml_scalar(new_yml, _k) != _mediamtx_yml_scalar(_back, _k)
+                   for _k in ('rtspServerCert', 'rtspServerKey', 'rtmpServerCert', 'rtmpServerKey')):
                 _write_priv(yml, cur)
                 _mediamtx_chown_yml(yml)
                 return 'failed: mediamtx.yml could not be written, left as it was'
@@ -56794,7 +56809,7 @@ def _mediamtx_converge_rtsp_tls(plog=None):
         # 3. restart, and check it came back
         subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True, timeout=60)
         if _mediamtx_active_for(10):
-            _log('MediaMTX RTSPS (8322) now uses the %s certificate' %
+            _log('MediaMTX RTSPS (8322) and RTMPS (1936) now use the %s certificate' %
                  ('custom' if custom else 'Caddy'))
             return 'wired'
 
@@ -58588,10 +58603,10 @@ WantedBy=multi-user.target
                 # ops #1933: Caddy issues no certificate in custom mode, so there is nothing
                 # to wait for. Wire RTSPS (8322) to the uploaded certificate instead. HLS is
                 # not changed: it stays plain on the loopback, behind Caddy.
-                plog("  Custom certificate mode: wiring RTSPS (8322) to your uploaded certificate")
+                plog("  Custom certificate mode: wiring RTSPS (8322) and RTMPS (1936) to your uploaded certificate")
                 _res = _mediamtx_converge_rtsp_tls(plog)
                 if _res.startswith(('wired', 'already')):
-                    plog("✓ RTSPS certificate wired (HLS is unchanged)")
+                    plog("✓ RTSPS / RTMPS certificate wired (HLS is unchanged)")
                 else:
                     plog(f"  ⚠ RTSPS certificate not wired: {_res}")
             else:
