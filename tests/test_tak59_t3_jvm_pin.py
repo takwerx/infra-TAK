@@ -251,3 +251,14 @@ def test_the_console_monitor_and_card_use_the_expected_major():
     assert '_tak_expected_jvm_major()' in mon and "'version \"17.' in _jv" not in mon
     html = (REPO / 'templates' / 'takserver.html').read_text()
     assert 'tak_jvm_expected' in html and "startswith('17')" not in html
+
+
+def test_a_59_update_pins_java_25_again_before_tak_restarts_and_a_58_update_does_not():
+    # The 5.9 package replaces /opt/tak/setenv.sh and our managed JVM block with it (read from the package;
+    # seen on an Ubuntu 22.04 box after a 5.8 to 5.9 update: no block left). Both update paths pin again.
+    for fn, arg in (('run_takserver_upgrade', 'pkg_path'), ('run_takserver_upgrade_rhel', 'rpm_path')):
+        body = _segment(fn)
+        call = '_tak_deploy_pin_jvm(%s, ulog)' % arg
+        assert '_tak_required_java(pkg_name) >= 25' in body and call in body, fn
+        guard = body.index('_tak_required_java(pkg_name) >= 25')
+        assert guard < body.index(call) < body.index('Restarting TAK Server...', guard), fn
