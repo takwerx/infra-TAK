@@ -413,7 +413,7 @@ def test_the_watch_runs_from_the_directory_watch_loop_and_a_failure_cannot_stop_
     loop = _src('_ak_directory_watch_loop')
     assert '_ak_ldap_cache_watch_tick(log)' in loop
     assert loop.index('_ak_directory_watch_tick(log)') < loop.index('_ak_ldap_cache_watch_tick(log)')
-    assert loop.count('try:') == 2 and loop.count('except Exception') == 2
+    assert loop.count('try:') == 3 and loop.count('except Exception') == 3     # + the offboarding watch (ops #1932)
 
 
 def test_the_flush_changes_only_bind_mode_and_never_touches_the_outpost_container():
