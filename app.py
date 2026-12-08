@@ -15315,6 +15315,7 @@ def takserver_page():
         _tak58 = None
     return render_template('takserver.html',
         tak58=_tak58, tak_db_refresh=_tak_dbr_page(tak.get('installed')),
+        tak59=(_tak59_page_state() if tak.get('installed') else None),
         settings=_settings, modules=modules, tak=tak, tak_version=tak_version,
         tak_tested=_tak_tested, tak_jvm=_tak_jvm, tak_jvm_expected=_tak_jvm_expected,
         tak_installed=tak.get('installed', False),
@@ -114027,6 +114028,391 @@ def _tak_downgrade_needs_dump(pkg_filename, snap_result):
     return ("This update installs an OLDER TAK Server than the one installed, and the snapshot taken "
             "first holds no database dump, so the database could not be put back. Nothing was changed. "
             "Fix the database backup first (see the snapshot log), then run the update again.")
+
+
+# ── 10.5.0 T7 / T9 / T10: the TAK Server 5.9 card (upgrade, repair, roll back) ──────────────────────
+# TAK Server 5.9 is OPT-IN. Nothing here runs by itself: Update Now never pulls 5.9, and the card only
+# shows when an operator has uploaded a 5.9 package (upgrade), when a box on 5.9 is not set up right
+# (repair, T10: a box someone moved to 5.9 by hand, Java 17 still the default or a half-run schema step),
+# or when the box was upgraded here and the snapshot taken before is still there (roll back).
+# The upgrade itself is the ordinary update (snapshot first, Java 25 before the package, the schema
+# read back, T1/T2/T5): this card adds the plain-words list of what it will do, the plugin warning and the
+# way back. Everything here is @login_required and asks the admin password again.
+_TAK59 = (5, 9)
+_TAK59_OLDEST_UPGRADE = (5, 6)          # support policy (AJ, Dec 5, 2026): 5.6 to 5.9
+
+
+def _tak59_stop_lifted():
+    """The 5.9 stop is lifted (T12 raises TAK_MAX_SUPPORTED) or this is a dev box with allow_tak_59."""
+    try:
+        return TAK_MAX_SUPPORTED >= _TAK59 or bool(load_settings().get('allow_tak_59'))
+    except Exception:
+        return False
+
+
+def _tak59_problems(installed, java_default, java_running, pinned, schema):
+    """[(code, plain words)] wrong with a box that has the TAK Server 5.9 package. [] = set up right.
+    Pure: every fact is passed in, None means "could not be read" and is never called a problem."""
+    if not installed or tuple(installed) < _TAK59:
+        return []
+    out = []
+    if java_default is not None and java_default != 25:
+        out.append(('java_default', f"The box's default Java is {java_default}. TAK Server 5.9 needs Java 25."))
+    if pinned is not None and pinned != 25:
+        out.append(('pin', f"TAK Server's start file (setenv.sh) pins Java {pinned}. 5.9 needs Java 25."))
+    if java_running is not None and java_running != 25:
+        out.append(('java_running', f"TAK Server is running on Java {java_running}. It needs Java 25 (restart it after the fix)."))
+    need = _tak_min_schema_version('%d.%d' % _TAK59)
+    if schema is not None and schema < need:
+        out.append(('schema', f"The database is on schema {schema}. TAK Server 5.9 needs {need}, so its database step did not finish."))
+    return out
+
+
+def _tak59_staged():
+    """([5.9+ package names], [older 5.6 to 5.8 package names]) in the uploads folder, for this host's kind."""
+    ext = ('.zip',) if _tak_is_container() else ('.deb', '.rpm')
+    new, old = [], []
+    try:
+        names = sorted(os.listdir(UPLOAD_DIR))
+    except OSError:
+        return new, old
+    for f in names:
+        if not f.lower().endswith(ext) or _tak_is_fedhub_artifact(f):
+            continue
+        if _tak_is_container() and 'docker' not in f.lower():
+            continue
+        v = _tak_artifact_version(f)
+        if not v:
+            continue
+        if v >= _TAK59:
+            new.append(f)
+        elif v >= _TAK59_OLDEST_UPGRADE:
+            old.append(f)
+    return new, old
+
+
+def _tak59_plugin_jars():
+    """File names of the server plugin jars installed in /opt/tak/lib (T9). [] when none or unreadable."""
+    try:
+        if not os.path.isdir(TAK_LIB_DIR):
+            return []
+        r = subprocess.run(_sudo_wrap(['ls', TAK_LIB_DIR]), capture_output=True, text=True, timeout=10)
+        return sorted(fn for fn in (r.stdout.splitlines() if r.returncode == 0 else []) if fn.endswith('.jar'))
+    except Exception:
+        return []
+
+
+def _tak59_java_facts():
+    """What a native box's Java looks like now: default, pinned in setenv.sh, running. Each None when unread."""
+    def _major_of(v):
+        m = re.match(r'\s*(\d+)', v or '')
+        return int(m.group(1)) if m else None
+    try:
+        cur = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else ''
+        if isinstance(cur, (bytes, bytearray)):
+            cur = cur.decode('utf-8', 'replace')
+    except Exception:
+        cur = ''
+    try:
+        running = _major_of(_running_tak_jvm_version())
+    except Exception:
+        running = None
+    return {'default': _java_default_major(), 'pinned': _tak_pinned_major_in(cur or ''), 'running': running}
+
+
+def _tak59_rollback_target(installed_mm, older_staged):
+    """The newest pre-upgrade snapshot taken on an older release, with its database dump, and the staged package
+    of that same release. None when there is no complete way back."""
+    try:
+        snaps = sorted((sn for sn in (load_settings().get('tak_snapshots') or [])
+                        if sn.get('source') == 'pre-upgrade'), key=lambda x: x.get('taken_at', ''), reverse=True)
+    except Exception:
+        return None
+    for sn in snaps:
+        snap_mm = _tak_artifact_version('takserver_' + str(sn.get('tak_version') or ''))
+        if not snap_mm or snap_mm >= _TAK59 or snap_mm < _TAK59_OLDEST_UPGRADE or not sn.get('db_dump'):
+            continue
+        pkg = next((f for f in older_staged if _tak_artifact_version(f) == snap_mm), None)
+        if pkg:
+            return {'label': sn.get('label'), 'taken_at': sn.get('taken_at'), 'from': str(sn.get('tak_version')),
+                    'package': pkg}
+    return None
+
+
+def _tak59_page_state():
+    """The facts the 5.9 card shows, or None when the page shows no card. Never raises."""
+    try:
+        if not os.path.exists('/opt/tak/CoreConfig.xml'):
+            return None
+        inst = _tak_artifact_version('takserver_' + (_get_takserver_version_info().get('version') or ''))
+        if not inst:
+            return None
+        container = _tak_is_container()
+        cfg = _get_tak_deployment_config(load_settings()) or {}
+        two = cfg.get('mode') == 'two_server'
+        remote_db = cfg.get('mode') in ('two_server', 'external_db')
+        new, old = _tak59_staged()
+        st = {'installed': '%d.%d' % inst, 'container': container, 'two_server': two, 'kind': None,
+              'staged': None, 'will': [], 'problems': [], 'warnings': [], 'rollback': None}
+        if inst >= _TAK59:
+            if not container:
+                f = _tak59_java_facts()
+                schema = None if remote_db else _tak58_schema_version()
+                st['problems'] = [t for _c, t in _tak59_problems(inst, f['default'], f['running'], f['pinned'], schema)]
+            st['rollback'] = None if (container or two) else _tak59_rollback_target(inst, old)
+            st['kind'] = 'repair' if st['problems'] else ('rollback' if st['rollback'] else None)
+            return st if st['kind'] else None
+        if not new or not _tak59_stop_lifted() or inst < _TAK59_OLDEST_UPGRADE:
+            return None
+        st['kind'] = 'upgrade'
+        st['staged'] = new[-1]
+        pg15 = inst < TAK_GATE_BLOCK_FROM
+        st['will'] = [
+            'Save a snapshot of your settings, certificates and database first. If the snapshot fails, nothing is changed.',
+            'Install Java 25 and make it the default. Java 17 stays installed.',
+            ('Move the database from PostgreSQL 15 to 18 (as the 5.8 upgrade does), then install TAK Server 5.9 and update the database to schema 109.'
+             if pg15 else 'Install TAK Server 5.9 and update the database to schema 109. TAK Server 5.8 and older cannot read it.'),
+            'TAK Server is down while this runs. Do not stop it halfway.',
+            'To go back: keep the %d.%d package file. Roll back restores the snapshot, Java 17 and that package.' % inst,
+        ]
+        if container:
+            st['will'][1] = "The TAK Server 5.9 image carries its own Java 25. Nothing is installed on the host."
+            st['will'][4] = 'Roll back for a Docker install is the snapshot only; keep the older bundle and your database volume.'
+        jars = [] if container else _tak59_plugin_jars()
+        if jars:
+            st['warnings'].append(
+                'Server plugins installed: %s. TAK Server 5.9 changed the plugin interface, so a plugin built for 5.8 may not '
+                'load on 5.9. Ask the plugin author for a 5.9 build first. Roll back puts 5.8 and the plugins back.'
+                % ', '.join(jars[:6]))
+        return st
+    except Exception:
+        return None
+
+
+def run_takserver_59_repair():
+    """T10: set a box that has the 5.9 package right: Java 25 as the default, the pin, the database schema, a restart.
+    Snapshot first (abort when it fails), never touches a box that is already right."""
+    def ulog(msg):
+        entry = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
+        upgrade_log.append(entry)
+        print(entry, flush=True)
+
+    def done(ok):
+        upgrade_status.update({'running': False, 'complete': bool(ok), 'error': not ok})
+    try:
+        ulog("=" * 50)
+        ulog("TAK Server 5.9 repair")
+        ulog("=" * 50)
+        inst = _tak_artifact_version('takserver_' + (_get_takserver_version_info().get('version') or ''))
+        if not inst or inst < _TAK59:
+            ulog("TAK Server 5.9 is not installed here. Nothing to repair.")
+            return done(False)
+        cfg = _get_tak_deployment_config(load_settings()) or {}
+        remote_db = cfg.get('mode') in ('two_server', 'external_db')
+        f = _tak59_java_facts()
+        schema = None if remote_db else _tak58_schema_version()
+        problems = _tak59_problems(inst, f['default'], f['running'], f['pinned'], schema)
+        if not problems:
+            ulog("✓ Java and the database are already set up right. Nothing changed.")
+            return done(True)
+        for _c, text in problems:
+            ulog("  • " + text)
+        label = f"pre-repair-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+        ulog(f"Taking a snapshot first [{label}]…")
+        ok, res = _tak_snapshot(label, ulog)
+        if not ok:
+            ulog(f"✗ The snapshot failed, so nothing was changed. Detail: {res}")
+            return done(False)
+        try:
+            _s = load_settings()
+            for sn in (_s.get('tak_snapshots') or []):
+                if sn.get('label') == label:
+                    sn['source'] = 'pre-repair'
+            save_settings(_s)
+        except Exception:
+            pass
+        if not _tak_ensure_java('%d.%d' % inst, ulog):
+            ulog("✗ Java 25 is not ready. Nothing else was changed.")
+            return done(False)
+        need = _tak_min_schema_version('%d.%d' % _TAK59)
+        if schema is not None and schema < need:
+            ulog("Stopping TAK Server before its database step…")
+            subprocess.run(_tak_systemctl('stop'), shell=True, capture_output=True, text=True, timeout=180)
+            rc = _tak58_run_setup_db(say=ulog)
+            sv = _tak58_schema_version()
+            if sv is None or sv < need:
+                ulog(f"✗ The database is still on schema {sv if sv is not None else 'unreadable'} "
+                     f"(setup exit {rc}); 5.9 needs {need}. TAK Server stays stopped. Snapshot [{label}] is in Snapshots & Recovery.")
+                return done(False)
+            ulog(f"✓ Database schema updated (schema_version {sv}).")
+        try:
+            _pin_takserver_jvm(ulog, version='%d.%d' % inst)
+        except Exception as e:
+            ulog(f"⚠ JVM pin skipped: {e}")
+        ulog("Restarting TAK Server…")
+        subprocess.run(_tak_systemctl('restart'), shell=True, capture_output=True, text=True, timeout=180)
+        major = None
+        for _ in range(60):                       # up to about 10 minutes: TAK takes minutes to come up
+            time.sleep(10)
+            fr = _tak59_java_facts()
+            major = fr['running']
+            if major is not None:
+                break
+        if major != 25:
+            ulog(f"✗ TAK Server is not running on Java 25 yet (running: {major if major is not None else 'not started'}). "
+                 "Check the TAK Server page again in a few minutes.")
+            return done(False)
+        ulog("✓ TAK Server is running on Java 25.")
+        ulog("TAK Server 5.9 repair complete.")
+        done(True)
+    except Exception as e:
+        ulog("Error: " + str(e))
+        done(False)
+
+
+def _tak_ensure_java_major(major, say):
+    """Make Java `major` (17) installed and the box-wide default; read it back. The way back from 5.9."""
+    try:
+        fam = _distro_family()
+        if _java_default_major() == major and _resolve_java_home(major):
+            say(f"✓ Java {major} is installed and is the default")
+            return True
+        if not _resolve_java_home(major):
+            pkg = 'openjdk-%d-jdk-headless' % major if fam == 'debian' else 'java-%d-openjdk-headless' % major
+            say(f"Installing Java {major} ({pkg})…")
+            _pkg_install(pkg, log_fn=say)
+        if not _resolve_java_home(major):
+            say(f"✗ Java {major} could not be installed.")
+            return False
+        ok, detail = _tak_set_java_default(major)
+        if not ok:
+            say(f"✗ Could not make Java {major} the default: {detail}")
+            return False
+        got = _java_default_major()
+        say((f"✓ Java {major} is the default" if got == major else f"✗ The default java is {got}, not {major}"))
+        return got == major
+    except Exception as e:
+        say(f"✗ Java {major}: {str(e)[:160]}")
+        return False
+
+
+def run_takserver_59_rollback(label, pkg_name):
+    """T7: put a single native server back on the release it had before the upgrade: Java 17, the older package,
+    then the pre-upgrade snapshot (settings, certificates, database). Logs into the rollback log."""
+    def plog(m):
+        entry = f"[{datetime.now().strftime('%H:%M:%S')}] {m}"
+        _rollback_log.append(entry)
+        print(entry, flush=True)
+    global _rollback_status
+    try:
+        plog("TAK Server 5.9 roll back")
+        pkg_path = os.path.join(UPLOAD_DIR, pkg_name)
+        want = _tak_artifact_version(pkg_name)
+        if not want or want >= _TAK59 or not os.path.isfile(pkg_path):
+            plog("✗ The older package is not in the uploads list. Nothing was changed.")
+            _rollback_status = {'running': False, 'complete': False, 'error': True}
+            return
+        if not _tak_ensure_java_major(17, plog):
+            plog("✗ Java 17 is not ready. Nothing was changed.")
+            _rollback_status = {'running': False, 'complete': False, 'error': True}
+            return
+        plog("Stopping TAK Server…")
+        subprocess.run(_tak_systemctl('stop'), shell=True, capture_output=True, text=True, timeout=180)
+        plog(f"Installing the older package {pkg_name}…")
+        ok = _tak59_install_older_package(pkg_path, plog)
+        if not ok:
+            plog("✗ The older package did not install. The snapshot is untouched; TAK Server is stopped.")
+            _rollback_status = {'running': False, 'complete': False, 'error': True}
+            return
+        try:
+            _pin_takserver_jvm(plog, version='%d.%d' % want)
+        except Exception as e:
+            plog(f"⚠ JVM pin skipped: {e}")
+        ok, err = _tak_rollback(label, plog)
+        if not ok:
+            plog(f"✗ Restoring the snapshot failed: {err}")
+            _rollback_status = {'running': False, 'complete': False, 'error': True}
+            return
+        plog("TAK Server %d.%d is back, with the data from the snapshot." % want)
+        _rollback_status = {'running': False, 'complete': True, 'error': False}
+    except Exception as e:
+        plog("Error: " + str(e))
+        _rollback_status = {'running': False, 'complete': False, 'error': True}
+
+
+def _tak59_install_older_package(pkg_path, plog):
+    """Install an OLDER TAK Server package over the newer one (native deb or rpm). True when rpm/dpkg then
+    report the older version."""
+    name = os.path.basename(pkg_path)
+    want = _tak_artifact_version(name)
+    if _distro_family() == 'rhel':
+        cmd = ['dnf', 'downgrade', '-y', pkg_path, '--setopt=clean_requirements_on_remove=false']
+    else:
+        cmd = ['apt-get', 'install', '-y', '--allow-downgrades', pkg_path]
+    try:
+        r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=3600,
+                           env=dict(os.environ, DEBIAN_FRONTEND='noninteractive', NEEDRESTART_MODE='l'))
+    except Exception as e:
+        plog(f"  {str(e)[:160]}")
+        return False
+    for ln in ((r.stdout or '') + (r.stderr or '')).strip().splitlines()[-10:]:
+        plog('    ' + ln[:170])
+    now = _tak_artifact_version('takserver_' + (_get_takserver_version_info().get('version') or ''))
+    return bool(now and want and now == want)
+
+
+@app.route('/api/takserver/59-upgrade', methods=['POST'])
+@login_required
+def takserver_59_upgrade():
+    """The Upgrade-to-5.9 button: the admin password again, then the ordinary update (snapshot first, Java 25
+    before the package, the schema read back), on the 5.9 package that is uploaded."""
+    gate = _require_admin_password()
+    if gate is not None:
+        return gate
+    st = _tak59_page_state()
+    if not st or st.get('kind') != 'upgrade':
+        return jsonify({'error': 'Nothing to upgrade: upload a TAK Server 5.9 package first, on a server running 5.6, 5.7 or 5.8.'}), 400
+    if upgrade_status.get('running'):
+        return jsonify({'error': 'Update already in progress'}), 409
+    return takserver_update()
+
+
+@app.route('/api/takserver/59-repair', methods=['POST'])
+@login_required
+def takserver_59_repair():
+    gate = _require_admin_password()
+    if gate is not None:
+        return gate
+    st = _tak59_page_state()
+    if not st or st.get('kind') != 'repair':
+        return jsonify({'error': 'This server is already set up right for TAK Server 5.9.'}), 400
+    if upgrade_status.get('running'):
+        return jsonify({'error': 'Update already in progress'}), 409
+    upgrade_log.clear()
+    upgrade_status.update({'running': True, 'complete': False, 'error': False})
+    threading.Thread(target=_tak_update_job('5.9 repair', run_takserver_59_repair, upgrade_log, upgrade_status),
+                     daemon=True).start()
+    return jsonify({'success': True})
+
+
+@app.route('/api/takserver/59-rollback', methods=['POST'])
+@login_required
+def takserver_59_rollback():
+    """Roll a single native server back from 5.9: the older package that is uploaded and the snapshot taken before the upgrade."""
+    global _rollback_status, _rollback_log
+    gate = _require_admin_password()
+    if gate is not None:
+        return gate
+    if _rollback_status.get('running'):
+        return jsonify({'error': 'Rollback already running'}), 409
+    st = _tak59_page_state()
+    rb = (st or {}).get('rollback')
+    if not rb:
+        return jsonify({'error': 'There is no way back from here: it needs the snapshot taken before the upgrade and the older package in the uploads list.'}), 400
+    _rollback_log = []
+    _rollback_status = {'running': True, 'complete': False, 'error': False}
+    threading.Thread(target=run_takserver_59_rollback, args=(rb['label'], rb['package']), daemon=True).start()
+    return jsonify({'success': True, 'label': rb['label']})
 
 
 def _tak_snapshot(label, plog=None):

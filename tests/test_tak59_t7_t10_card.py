@@ -1,0 +1,292 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# infra-TAK — TAK Infrastructure Platform
+# Copyright (C) 2026 Andreas Johansson (TAKWERX)
+"""10.5.0 T7 / T9 / T10: the TAK Server 5.9 card (upgrade, repair, roll back).
+
+5.9 is opt-in: the card shows only for an uploaded 5.9 package on a 5.6 to 5.8 server (upgrade), a 5.9 server
+that is not set up right (repair: a box moved to 5.9 by hand, Java 17 still the default or a half-run schema
+step), or the way back after an upgrade (roll back). app.py cannot be imported, so the functions are cut out
+of it and run against stubs: the code under test is the shipped text.
+"""
+
+import ast
+import os
+import pathlib
+import re
+import types
+
+import pytest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+APP = (REPO / 'app.py').read_text(encoding='utf-8')
+TREE = ast.parse(APP)
+
+
+def _seg(name):
+    for n in TREE.body:
+        if isinstance(n, ast.FunctionDef) and n.name == name:
+            return ast.get_source_segment(APP, n)
+        if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) == name for t in n.targets):
+            return ast.get_source_segment(APP, n)
+    raise AssertionError(name + ' not found in app.py')
+
+
+VER = ['_TAK_VER_RE', '_tak_artifact_version', '_os_upgrade_tak_version_tuple', '_TAK_JAVA25_FROM',
+       '_tak_version_tuple_of', '_tak_required_java', '_TAK59_MIN_SCHEMA_VERSION', '_TAK_SCHEMA_JAVA_FAIL_RE',
+       '_tak_min_schema_version', '_tak_schema_output_failure']
+CARD = ['_TAK59', '_TAK59_OLDEST_UPGRADE', '_tak59_stop_lifted', '_tak59_problems', '_tak59_staged',
+        '_tak59_rollback_target', '_tak59_page_state']
+
+
+def _ns(names, **extra):
+    ns = {'re': re, 'os': os}
+    ns.update(extra)
+    exec(compile('\n\n'.join(_seg(n) for n in names), 'app.py', 'exec'), ns)
+    return ns
+
+
+# ── what is wrong with a 5.9 box (T10), pure ─────────────────────────────────────────────────────
+
+def _problems(installed, **kw):
+    f = dict(java_default=25, java_running=25, pinned=25, schema=109)
+    f.update(kw)
+    ns = _ns(VER + ['_TAK59', '_tak59_problems'])
+    return [c for c, _t in ns['_tak59_problems'](installed, f['java_default'], f['java_running'], f['pinned'], f['schema'])]
+
+
+def test_a_box_set_up_right_has_no_problem():
+    assert _problems((5, 9)) == []
+
+
+def test_each_wrong_thing_is_named_once():
+    assert _problems((5, 9), java_default=17) == ['java_default']
+    assert _problems((5, 9), pinned=17) == ['pin']
+    assert _problems((5, 9), java_running=17) == ['java_running']
+    assert _problems((5, 9), schema=106) == ['schema']
+    assert _problems((5, 9), java_default=17, schema=100, pinned=17, java_running=17) == [
+        'java_default', 'pin', 'java_running', 'schema']
+
+
+def test_what_cannot_be_read_is_never_called_a_problem():
+    assert _problems((5, 9), java_default=None, java_running=None, pinned=None, schema=None) == []
+
+
+@pytest.mark.parametrize('inst', [(5, 8), (5, 7), None, ()])
+def test_a_box_that_is_not_on_59_is_never_called_broken(inst):
+    assert _problems(inst, java_default=17, pinned=17, schema=1) == []
+
+
+# ── the card's facts (T7) ────────────────────────────────────────────────────────────────────────
+
+def _state(tmp_path, installed, files=(), lifted=True, snaps=(), jars=(), container=False, mode=None,
+           java=(25, 25, 25), schema=109):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    for f in files:
+        (tmp_path / f).write_bytes(b'x')
+    ns = _ns(VER + CARD, TAK_MAX_SUPPORTED=(5, 8), TAK_GATE_BLOCK_FROM=(5, 8), UPLOAD_DIR=str(tmp_path),
+             load_settings=lambda: {'allow_tak_59': lifted, 'tak_snapshots': list(snaps)},
+             _tak_is_container=lambda: container, _tak_is_fedhub_artifact=lambda f: 'fed-hub' in f,
+             _get_takserver_version_info=lambda: {'version': installed},
+             _get_tak_deployment_config=lambda s: {'mode': mode} if mode else {},
+             _tak59_java_facts=lambda: {'default': java[0], 'running': java[1], 'pinned': java[2]},
+             _tak58_schema_version=lambda: schema, _tak59_plugin_jars=lambda: list(jars))
+    ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True, join=os.path.join,
+                                                                  basename=os.path.basename), listdir=os.listdir)
+    return ns['_tak59_page_state']()
+
+
+PKG59 = 'takserver_5.9-RELEASE24_all.deb'
+PKG58 = 'takserver_5.8-RELEASE105_all.deb'
+
+
+def test_the_upgrade_card_shows_for_an_uploaded_59_package_on_58(tmp_path):
+    st = _state(tmp_path, '5.8-RELEASE105', [PKG59])
+    assert st['kind'] == 'upgrade' and st['staged'] == PKG59
+    text = ' '.join(st['will'])
+    assert 'snapshot' in text and 'Java 25' in text and 'schema 109' in text and 'Roll back' in text
+
+
+def test_the_upgrade_card_names_the_postgres_15_move_for_57(tmp_path):
+    st = _state(tmp_path, '5.7-RELEASE43', [PKG59])
+    assert st['kind'] == 'upgrade' and 'PostgreSQL 15 to 18' in ' '.join(st['will'])
+
+
+def test_no_upgrade_card_without_a_59_package_or_while_the_stop_holds_or_below_56(tmp_path):
+    assert _state(tmp_path / 'a', '5.8-RELEASE105', [PKG58]) is None
+    assert _state(tmp_path / 'b', '5.8-RELEASE105', [PKG59], lifted=False) is None
+    assert _state(tmp_path / 'c', '5.4-RELEASE1', [PKG59]) is None
+
+
+def test_update_now_never_offers_59_by_itself():
+    # the card is only data; nothing in it starts a run, and the upgrade route asks the admin password
+    body = _seg('takserver_59_upgrade')
+    assert '_require_admin_password()' in body and body.index('_require_admin_password()') < body.index('takserver_update()')
+
+
+def test_the_plugin_warning_lists_installed_jars(tmp_path):
+    st = _state(tmp_path, '5.8-RELEASE105', [PKG59], jars=['takcad.jar', 'other.jar'])
+    w = ' '.join(st['warnings'])
+    assert 'takcad.jar' in w and 'plugin interface' in w
+    assert _state(tmp_path / 'n', '5.8-RELEASE105', [PKG59])['warnings'] == []
+
+
+def test_a_docker_box_gets_the_image_wording_and_no_plugin_scan(tmp_path):
+    st = _state(tmp_path, '5.8-RELEASE105', ['takserver-docker-hardened-5.9-RELEASE-24.zip'], container=True, jars=['x.jar'])
+    assert st['kind'] == 'upgrade' and st['warnings'] == [] and 'image carries its own Java 25' in ' '.join(st['will'])
+
+
+def test_the_repair_card_shows_only_for_a_59_box_that_is_wrong(tmp_path):
+    assert _state(tmp_path / 'a', '5.9-RELEASE24') is None
+    st = _state(tmp_path / 'b', '5.9-RELEASE24', java=(17, 25, 25))
+    assert st['kind'] == 'repair' and 'default Java is 17' in ' '.join(st['problems'])
+    st = _state(tmp_path / 'c', '5.9-RELEASE24', schema=106)
+    assert st['kind'] == 'repair'
+
+
+def test_a_two_server_or_remote_database_box_is_not_asked_for_its_schema(tmp_path):
+    assert _state(tmp_path, '5.9-RELEASE24', mode='two_server', schema=1) is None
+
+
+SNAP = {'label': 'pre-upgrade-20261207-210000', 'source': 'pre-upgrade', 'tak_version': '5.8-RELEASE105',
+        'taken_at': '2026-12-07T21:00:00Z', 'db_dump': True}
+
+
+def test_the_rollback_card_needs_the_snapshot_and_the_older_package(tmp_path):
+    st = _state(tmp_path / 'a', '5.9-RELEASE24', [PKG58], snaps=[SNAP])
+    assert st['kind'] == 'rollback' and st['rollback']['label'] == SNAP['label'] and st['rollback']['package'] == PKG58
+    assert _state(tmp_path / 'b', '5.9-RELEASE24', snaps=[SNAP]) is None                     # package gone
+    assert _state(tmp_path / 'c', '5.9-RELEASE24', [PKG58], snaps=[dict(SNAP, db_dump=False)]) is None   # no dump to restore
+    assert _state(tmp_path / 'd', '5.9-RELEASE24', [PKG58], snaps=[dict(SNAP, source='manual')]) is None
+    assert _state(tmp_path / 'e', '5.9-RELEASE24', [PKG58], snaps=[SNAP], container=True) is None
+    assert _state(tmp_path / 'f', '5.9-RELEASE24', [PKG58], snaps=[SNAP], mode='two_server') is None
+
+
+def test_the_rollback_package_must_be_the_release_the_snapshot_was_taken_on(tmp_path):
+    other = 'takserver_5.7-RELEASE43_all.deb'
+    assert _state(tmp_path, '5.9-RELEASE24', [other], snaps=[SNAP]) is None
+
+
+# ── the routes: login, then the admin password, before anything is started ───────────────────────
+
+@pytest.mark.parametrize('fn', ['takserver_59_upgrade', 'takserver_59_repair', 'takserver_59_rollback'])
+def test_every_59_route_is_login_gated_and_asks_the_admin_password_first(fn):
+    m = re.search(r"@app\.route\('([^']+)', methods=\['POST'\]\)\n@login_required\ndef %s\(" % fn, APP)
+    assert m, fn
+    body = _seg(fn)
+    assert body.index('_require_admin_password()') < body.index('Thread(') if 'Thread(' in body else True
+    assert '_require_admin_password()' in body
+
+
+# ── the repair job (T10) ─────────────────────────────────────────────────────────────────────────
+
+def _repair(java=(17, 25, 17), schema=106, snap_ok=True, ensure_ok=True, schema_after=109, running=(25,)):
+    log, calls = [], []
+    state = {'sv': schema}
+
+    def _snapshot(label, ulog):
+        calls.append('snapshot')
+        return (True, {'db_dump': True}) if snap_ok else (False, 'disk full')
+
+    def _setup(timeout_sec=3600, say=None):
+        calls.append('setup_db')
+        state['sv'] = schema_after
+        return 0
+
+    runs = list(running)
+
+    def _facts():
+        return {'default': java[0], 'running': (runs.pop(0) if len(runs) > 1 else runs[0]), 'pinned': java[2]} \
+            if calls.count('restart') else {'default': java[0], 'running': java[1], 'pinned': java[2]}
+
+    def _run(cmd, **kw):
+        calls.append('restart' if 'restart' in cmd else ('stop' if 'stop' in cmd else 'other'))
+        return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+
+    ns = _ns(VER + ['_TAK59', '_tak59_problems', 'run_takserver_59_repair'],
+             upgrade_log=log, upgrade_status={}, datetime=__import__('datetime').datetime,
+             _get_takserver_version_info=lambda: {'version': '5.9-RELEASE24'},
+             _get_tak_deployment_config=lambda s: {}, load_settings=lambda: {'tak_snapshots': []},
+             save_settings=lambda s: None, _tak59_java_facts=_facts, _tak58_schema_version=lambda: state['sv'],
+             _tak_snapshot=_snapshot, _tak_ensure_java=lambda v, say: (calls.append('java') or ensure_ok),
+             _tak_systemctl=lambda a: a, _tak58_run_setup_db=_setup,
+             _pin_takserver_jvm=lambda say, version=None: calls.append('pin'),
+             subprocess=types.SimpleNamespace(run=_run), time=types.SimpleNamespace(sleep=lambda s: None), print=lambda *a, **k: None)
+    ns['run_takserver_59_repair']()
+    return ns['upgrade_status'], calls, log
+
+
+def test_repair_does_nothing_to_a_box_that_is_already_right():
+    st, calls, log = _repair(java=(25, 25, 25), schema=109)
+    assert st['complete'] is True and calls == [] and any('Nothing changed' in l for l in log)
+
+
+def test_repair_snapshots_first_then_java_then_schema_then_pin_then_restart():
+    st, calls, log = _repair()
+    assert st['complete'] is True
+    assert calls == ['snapshot', 'java', 'stop', 'setup_db', 'pin', 'restart']
+
+
+def test_repair_stops_before_any_change_when_the_snapshot_fails():
+    st, calls, log = _repair(snap_ok=False)
+    assert st['error'] is True and calls == ['snapshot']
+
+
+def test_repair_stops_when_java_25_is_not_ready_and_never_touches_the_database():
+    st, calls, log = _repair(ensure_ok=False)
+    assert st['error'] is True and calls == ['snapshot', 'java']
+
+
+def test_repair_fails_honestly_when_the_schema_does_not_move():
+    st, calls, log = _repair(schema_after=106)
+    assert st['error'] is True and 'restart' not in calls and any('still on schema 106' in l for l in log)
+
+
+def test_repair_fails_when_tak_comes_back_on_the_wrong_java():
+    st, calls, log = _repair(java=(25, 25, 25), schema=106, running=(17,))
+    assert st['error'] is True and any('not running on Java 25' in l for l in log)
+
+
+# ── the way back (T7) ────────────────────────────────────────────────────────────────────────────
+
+def test_rollback_order_is_java_17_then_stop_then_older_package_then_pin_then_the_snapshot(tmp_path):
+    calls = []
+    (tmp_path / PKG58).write_bytes(b'x')
+    rl = []
+    ns = _ns(VER + ['run_takserver_59_rollback'], _TAK59=(5, 9), UPLOAD_DIR=str(tmp_path), _rollback_log=rl,
+             _rollback_status={}, datetime=__import__('datetime').datetime, print=lambda *a, **k: None,
+             _tak_ensure_java_major=lambda m, say: (calls.append('java%d' % m) or True),
+             _tak_systemctl=lambda a: calls.append(a) or 'true',
+             subprocess=types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(returncode=0, stdout='', stderr='')),
+             _tak59_install_older_package=lambda p, plog: (calls.append('install') or True),
+             _pin_takserver_jvm=lambda plog, version=None: calls.append('pin:' + str(version)),
+             _tak_rollback=lambda label, plog: (calls.append('restore:' + label) or (True, None)))
+    ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(join=os.path.join, isfile=os.path.isfile,
+                                                                  basename=os.path.basename))
+    ns['run_takserver_59_rollback']('snap-1', PKG58)
+    assert calls == ['java17', 'stop', 'install', 'pin:5.8', 'restore:snap-1']
+    assert ns['_rollback_status']['complete'] is True
+
+
+def test_rollback_touches_nothing_when_the_older_package_is_missing(tmp_path):
+    calls = []
+    ns = _ns(VER + ['run_takserver_59_rollback'], _TAK59=(5, 9), UPLOAD_DIR=str(tmp_path), _rollback_log=[],
+             _rollback_status={}, datetime=__import__('datetime').datetime, print=lambda *a, **k: None,
+             _tak_ensure_java_major=lambda m, say: (calls.append('java') or True))
+    ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(join=os.path.join, isfile=os.path.isfile,
+                                                                  basename=os.path.basename))
+    ns['run_takserver_59_rollback']('snap-1', PKG58)
+    assert calls == [] and ns['_rollback_status']['error'] is True
+
+
+def test_the_older_package_is_installed_with_the_downgrade_flag_on_each_family():
+    for fam, needle in (('rhel', 'downgrade'), ('debian', '--allow-downgrades')):
+        seen = []
+        ns = _ns(VER + ['_tak59_install_older_package'], _distro_family=lambda f=fam: f,
+                 _sudo_wrap=lambda c: list(c), os=os,
+                 subprocess=types.SimpleNamespace(run=lambda c, **k: (seen.append(c) or types.SimpleNamespace(returncode=0, stdout='', stderr=''))),
+                 _get_takserver_version_info=lambda: {'version': '5.8-RELEASE105'})
+        assert ns['_tak59_install_older_package']('/up/' + PKG58, lambda m: None) is True
+        assert needle in ' '.join(seen[0])
+    # a package manager that exits 0 but leaves 5.9 installed is not a rollback
+    ns['_get_takserver_version_info'] = lambda: {'version': '5.9-RELEASE24'}
+    assert ns['_tak59_install_older_package']('/up/' + PKG58, lambda m: None) is False
