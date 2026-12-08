@@ -40582,6 +40582,19 @@ def caddy_custom_cert():
     except Exception:
         pass
 
+    # ops #1933: RTSPS (8322) on this box's MediaMTX follows the new certificate. MediaMTX reads
+    # its certificate only at start, so a replaced certificate needs the restart this does.
+    # In the background: it waits for MediaMTX to come back.
+    try:
+        if os.path.exists('/etc/systemd/system/mediamtx.service'):
+            def _mtx_follow_custom_cert():
+                _r = _mediamtx_converge_rtsp_tls(lambda m: print(f"[custom-cert mediamtx] {m}", flush=True))
+                print(f"[custom-cert mediamtx] RTSPS certificate: {_r}", flush=True)
+            threading.Thread(target=_mtx_follow_custom_cert, daemon=True, name='custom-cert-mediamtx').start()
+            msg += ' MediaMTX secure streaming (RTSPS, port 8322) follows the new certificate.'
+    except Exception:
+        pass
+
     return jsonify({'success': True, 'message': msg, 'warnings': v['warnings'], 'not_after': v['not_after']})
 
 
@@ -40640,9 +40653,16 @@ def caddy_set_ssl_mode():
     # cert has had time to issue — in the background so the response isn't blocked.
     if os.path.exists('/etc/systemd/system/mediamtx.service'):
         def _delayed_mtx_grant():
+            _log = lambda m: print(f"ssl-mode flip: {m}", flush=True)
+            _grant_done = _rtsp_done = False
             for _ in range(20):  # up to ~100s for ACME issuance
                 time.sleep(5)
-                if _reassert_mediamtx_cert_grant(lambda m: print(f"ssl-mode flip: {m}", flush=True)):
+                if not _grant_done:
+                    _grant_done = _reassert_mediamtx_cert_grant(_log)
+                if not _rtsp_done:
+                    # ops #1933: RTSPS was on the custom copy; move it onto Caddy's new certificate.
+                    _rtsp_done = not _mediamtx_converge_rtsp_tls(_log).startswith('waiting')
+                if _grant_done and _rtsp_done:
                     return
         threading.Thread(target=_delayed_mtx_grant, daemon=True).start()
     msg = "Switched to automatic HTTPS. Caddy will obtain Let's Encrypt certificates for each subdomain (DNS must resolve to this box and ports 80/443 must be reachable from the internet)."
@@ -56425,6 +56445,8 @@ def mediamtx_uninstall():
             subprocess.run(_sudo_wrap(['rm', '-f', f]), capture_output=True)  # v10.0.5 non-root: root-owned
         if os.path.exists('/opt/mediamtx-webeditor'):
             subprocess.run(_sudo_wrap(['rm', '-rf', '/opt/mediamtx-webeditor']), capture_output=True)
+        # ops #1933: the private copy of the custom certificate and its key
+        subprocess.run(_sudo_wrap(['rm', '-rf', _MEDIAMTX_CUSTOM_CERT_DIR]), capture_output=True)
         subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True)
         steps.append('Stopped and disabled mediamtx and mediamtx-webeditor services')
         steps.append('Removed binary, config, and web editor files')
@@ -56585,6 +56607,213 @@ def _mediamtx_grant_config_dir_write(plog=None):
     except Exception as _e:
         _log(f"  ⚠ Could not grant config-dir write access: {_e}")
         return False
+
+
+# ── ops #1933: RTSPS on a box in Custom Certificate mode ─────────────────────────────
+# In custom mode (ssl_mode 'custom') Caddy issues no ACME certificate, so the file the deploy
+# and the startup converge wait for (<acme store>/<domain>/<domain>.crt) never exists and
+# `rtspServerCert` / `rtspServerKey` stayed empty: RTSPS on 8322 was off, with only a quiet
+# line in the log (found on Corona's box, which uses a wildcard custom certificate).
+#
+# MediaMTX gets its OWN copy of the uploaded certificate, not Caddy's custom copy. Caddy's
+# copy (_sync_custom_cert_for_caddy) is written 0600 caddy:caddy on every Caddyfile regeneration,
+# and older consoles keep doing that. A MediaMTX that read it would crash-loop on an unreadable
+# key at its next restart after a rollback. This copy lives in the MediaMTX config dir, which
+# the broker already lets the console write (/usr/local/etc/), and no older code touches it.
+# Only the RTSP lines are wired. HLS stays as it is: Caddy checks MediaMTX's HLS certificate,
+# and an uploaded certificate may not be one Caddy trusts (internal CA, Cloudflare Origin).
+_MEDIAMTX_CUSTOM_CERT_DIR = '/usr/local/etc/mediamtx-certs'
+_MEDIAMTX_CUSTOM_CERT = _MEDIAMTX_CUSTOM_CERT_DIR + '/custom.crt'
+_MEDIAMTX_CUSTOM_KEY = _MEDIAMTX_CUSTOM_CERT_DIR + '/custom.key'
+
+
+def _mediamtx_yml_scalar(txt, key):
+    """Value of a top-level mediamtx.yml key, quotes removed. A value stored as an indented
+    continuation line (the shape some older boxes hold) counts as the value. '' when absent
+    or empty. `[ \\t]*`, never `\\s*`: with (?m) \\s runs over the newline into the next line."""
+    m = re.search(r'(?m)^%s:[ \t]*(.*)$' % re.escape(key), txt)
+    if not m:
+        return ''
+    v = m.group(1).split(' #')[0].strip().strip('"\'')
+    if v:
+        return v
+    m2 = re.search(r'(?m)^%s:[ \t]*\n[ \t]+(\S.*)$' % re.escape(key), txt)
+    return m2.group(1).split(' #')[0].strip().strip('"\'') if m2 else ''
+
+
+def _mediamtx_yml_wire_rtsp_tls(txt, cert_file, key_file, enable=False):
+    """mediamtx.yml text with RTSPS wired to cert_file/key_file and nothing else changed.
+
+    Pure text in, text out (see _mediamtx_yml_wire_tls). `enable` also turns RTSP encryption
+    on ("optional": plain 8554 keeps working next to 8322); it is set only for lines that were
+    empty, so an operator who turned encryption off keeps it off."""
+    for _k in ('rtspServerKey', 'rtspServerCert'):
+        txt = re.sub(r'(?m)^(%s:.*\n)(?:[ \t]+\S.*\n)*' % re.escape(_k), r'\1', txt)
+    pairs = [('rtspServerKey', key_file), ('rtspServerCert', cert_file)]
+    if enable:
+        pairs.append(('rtspEncryption', '"optional"'))
+    for _k, _v in pairs:
+        _new = '%s: %s' % (_k, _v)
+        txt, _n = re.subn(r'(?m)^%s:.*$' % re.escape(_k), _new.replace('\\', '\\\\'), txt)
+        if _n == 0:
+            txt = txt.rstrip('\n') + '\n' + _new + '\n'
+    return txt
+
+
+def _mediamtx_rtsp_tls_plan(txt, cert_file, key_file, managed):
+    """The mediamtx.yml text to write so RTSPS uses cert_file/key_file, or None for no change.
+
+    `managed` is the set of paths the console itself writes there (Caddy's certificate for
+    the stream name and the custom copy). A path outside that set is the operator's own and
+    stays. Empty lines get wired and encryption turned on; lines on another managed path
+    (Let's Encrypt to custom and back) are re-pointed with the encryption setting kept."""
+    cur_cert = _mediamtx_yml_scalar(txt, 'rtspServerCert')
+    cur_key = _mediamtx_yml_scalar(txt, 'rtspServerKey')
+    if (cur_cert and cur_cert not in managed) or (cur_key and cur_key not in managed):
+        return None
+    if cur_cert == cert_file and cur_key == key_file:
+        return None
+    enc = _mediamtx_yml_scalar(txt, 'rtspEncryption').lower()
+    enable = (not cur_cert and not cur_key) and enc in ('', 'no', 'false')
+    return _mediamtx_yml_wire_rtsp_tls(txt, cert_file, key_file, enable=enable)
+
+
+def _mediamtx_active_for(seconds=10, settle=3):
+    """True when mediamtx is active and still active `settle` seconds later (a crash-looping
+    unit reads active for an instant between restarts, ops #313)."""
+    def _on():
+        return (subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
+                               capture_output=True, text=True, timeout=15
+                               ).stdout or '').strip() == 'active'
+    for _ in range(max(1, int(seconds))):
+        time.sleep(1)
+        if _on():
+            time.sleep(settle)
+            return _on()
+    return False
+
+
+def _mediamtx_custom_cert_copy_write(cert_pem, key_pem, owner):
+    """Write MediaMTX's own copy of the custom certificate: dir 0750 and files 0600, all
+    owned by the account that runs MediaMTX. Raises on failure."""
+    _makedirs_priv(_MEDIAMTX_CUSTOM_CERT_DIR)
+    _write_priv(_MEDIAMTX_CUSTOM_KEY, key_pem, perm=0o600)
+    _write_priv(_MEDIAMTX_CUSTOM_CERT, cert_pem, perm=0o600)
+    for _argv in (['chown', f'{owner}:{owner}', _MEDIAMTX_CUSTOM_CERT_DIR],
+                  ['chmod', '750', _MEDIAMTX_CUSTOM_CERT_DIR],
+                  ['chown', '-h', f'{owner}:{owner}', _MEDIAMTX_CUSTOM_KEY, _MEDIAMTX_CUSTOM_CERT]):
+        _r = subprocess.run(_sudo_wrap(_argv), capture_output=True, text=True, timeout=30)
+        if _r.returncode != 0:
+            raise RuntimeError('%s failed: %s' % (' '.join(_argv[:2]), (_r.stderr or '').strip()[:160]))
+
+
+def _mediamtx_converge_rtsp_tls(plog=None):
+    """ops #1933: make RTSPS (8322) on the local MediaMTX use the certificate this box serves.
+
+    Custom Certificate mode: the uploaded certificate, as MediaMTX's own copy. Automatic mode:
+    Caddy's certificate for the stream name, once it exists. Returns a status string that
+    starts with `wired`, `already`, `waiting`, `skipped` or `failed`. Never raises.
+
+    Only the RTSP lines change, only when they are empty or on a path this code wrote, and
+    MediaMTX is restarted only when something changed. If it does not come back, the old
+    config and copy are put back and MediaMTX is restarted. Split-server (remote) MediaMTX is
+    not handled here."""
+    _log = plog or (lambda m: print(m, flush=True))
+    yml = '/usr/local/etc/mediamtx.yml'
+    try:
+        if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(yml):
+            return 'skipped: MediaMTX is not installed here'
+        settings = load_settings()
+        if not (settings.get('fqdn') or '').strip():
+            return 'skipped: no domain, so no certificate to use'
+        if _get_module_deployment_config(settings, 'mediamtx_deployment').get('target_mode') == 'remote':
+            return 'skipped: MediaMTX runs on a remote host'
+        mtx_domain = _get_service_domain(settings, 'mediamtx')
+        if not mtx_domain:
+            return 'skipped: no stream name'
+        cur = _read_own_or_priv(yml)
+
+        cert_base = _caddy_acme_cert_base(mtx_domain)
+        cert_dir = f'{cert_base}/{mtx_domain}'
+        acme_cert, acme_key = f'{cert_dir}/{mtx_domain}.crt', f'{cert_dir}/{mtx_domain}.key'
+        managed = {acme_cert, acme_key, _MEDIAMTX_CUSTOM_CERT, _MEDIAMTX_CUSTOM_KEY}
+
+        custom = (settings.get('ssl_mode') or '') == 'custom'
+        cert_pem = key_pem = old_cert = old_key = None
+        if custom:
+            src_cert, src_key = _custom_cert_paths()
+            if not (os.path.exists(src_cert) and os.path.exists(src_key)):
+                return 'skipped: no custom certificate is stored on this box'
+            if not any(_cert_name_matches(n, mtx_domain) for n in _extract_cert_names(src_cert)):
+                return f'skipped: the custom certificate does not cover {mtx_domain}'
+            if subprocess.run(['openssl', 'x509', '-checkend', '0', '-noout', '-in', src_cert],
+                              capture_output=True, timeout=10).returncode != 0:
+                return 'skipped: the custom certificate has expired'
+            want_cert, want_key = _MEDIAMTX_CUSTOM_CERT, _MEDIAMTX_CUSTOM_KEY
+            cert_pem, key_pem = _read_own_or_priv(src_cert), _read_own_or_priv(src_key)
+            try:
+                old_cert, old_key = _read_priv(want_cert), _read_priv(want_key)
+            except Exception:
+                old_cert = old_key = ''
+            copy_changed = ((old_cert or '').strip() != (cert_pem or '').strip()
+                            or (old_key or '').strip() != (key_pem or '').strip())
+        else:
+            if not _caddy_cert_pair_ready(acme_cert, acme_key):
+                return 'waiting: Caddy has not issued the stream certificate yet'
+            # An old certificate can stay in Caddy's store after a switch to custom and back.
+            # Never move RTSPS from a valid custom copy onto an expired one.
+            if subprocess.run(['openssl', 'x509', '-checkend', '0', '-noout'],
+                              input=_read_priv(acme_cert), capture_output=True, text=True,
+                              timeout=10).returncode != 0:
+                return 'waiting: the stream certificate in Caddy has expired, a new one is coming'
+            want_cert, want_key = acme_cert, acme_key
+            copy_changed = False
+
+        new_yml = _mediamtx_rtsp_tls_plan(cur, want_cert, want_key, managed)
+        if new_yml is None and not (custom and copy_changed
+                                    and _mediamtx_yml_scalar(cur, 'rtspServerCert') == want_cert):
+            return 'already'
+        owner = _mediamtx_owner()
+
+        # 1. read access / the copy BEFORE the config flip: MediaMTX exits on an unreadable cert
+        if custom:
+            _mediamtx_custom_cert_copy_write(cert_pem, key_pem, owner)
+        else:
+            _grant_caddy_cert_read(cert_base, cert_dir, acme_cert, acme_key)
+            subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=30)
+
+        # 2. write the config and read it back
+        if new_yml is not None:
+            _write_priv(yml, new_yml)
+            _mediamtx_chown_yml(yml)
+            if _mediamtx_yml_scalar(_read_priv(yml), 'rtspServerCert') != want_cert:
+                _write_priv(yml, cur)
+                _mediamtx_chown_yml(yml)
+                return 'failed: mediamtx.yml could not be written, left as it was'
+
+        # 3. restart, and check it came back
+        subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True, timeout=60)
+        if _mediamtx_active_for(10):
+            _log('MediaMTX RTSPS (8322) now uses the %s certificate' %
+                 ('custom' if custom else 'Caddy'))
+            return 'wired'
+
+        # 4. roll back: a box with working video must not be left with a dead MediaMTX
+        if new_yml is not None:
+            _write_priv(yml, cur)
+            _mediamtx_chown_yml(yml)
+        if custom and copy_changed and old_cert and old_key:
+            _mediamtx_custom_cert_copy_write(old_cert, old_key, owner)
+        subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True, timeout=60)
+        _log('⚠ MediaMTX did not start with RTSPS wired: config put back and MediaMTX restarted. '
+             'RTSPS stays off; video is as it was.')
+        return 'failed: MediaMTX did not start with the certificate, rolled back'
+    except Exception as _e:
+        try:
+            _log(f'⚠ MediaMTX RTSPS certificate converge error (non-fatal): {_e}')
+        except Exception:
+            pass
+        return f'failed: {_e}'
 
 
 # The remote MediaMTX unit runs as takwerx: it must read the cert AND key; nobody else may.
@@ -58354,8 +58583,20 @@ WantedBy=multi-user.target
             cert_base = _caddy_acme_cert_base(mtx_domain)
             cert_file = f'{cert_base}/{mtx_domain}/{mtx_domain}.crt'
             key_file  = f'{cert_base}/{mtx_domain}/{mtx_domain}.key'
-            plog(f"  Waiting for Caddy to issue cert for {mtx_domain}...")
-            for i in range(30):
+            _custom_mode = (settings.get('ssl_mode') or '') == 'custom'
+            if _custom_mode:
+                # ops #1933: Caddy issues no certificate in custom mode, so there is nothing
+                # to wait for. Wire RTSPS (8322) to the uploaded certificate instead. HLS is
+                # not changed: it stays plain on the loopback, behind Caddy.
+                plog("  Custom certificate mode: wiring RTSPS (8322) to your uploaded certificate")
+                _res = _mediamtx_converge_rtsp_tls(plog)
+                if _res.startswith(('wired', 'already')):
+                    plog("✓ RTSPS certificate wired (HLS is unchanged)")
+                else:
+                    plog(f"  ⚠ RTSPS certificate not wired: {_res}")
+            else:
+                plog(f"  Waiting for Caddy to issue cert for {mtx_domain}...")
+            for i in range(0 if _custom_mode else 30):
                 # v10.1.33: privileged test — os.path.exists() reports Caddy's 0700 cert
                 # dir as "no cert" on every non-root box, so this loop always ran the full
                 # 60s and then declared a live, valid cert missing. See
@@ -58366,7 +58607,9 @@ WantedBy=multi-user.target
                     plog(f"  ⏳ {i * 2}s...")
                 time.sleep(2)
 
-            if _caddy_cert_pair_ready(cert_file, key_file):
+            if _custom_mode:
+                pass                    # handled above (ops #1933)
+            elif _caddy_cert_pair_ready(cert_file, key_file):
                 yml = '/usr/local/etc/mediamtx.yml'
                 # v10.1.33: this was eight `sed -i ... {yml}` calls with shell=True, no
                 # sudo and no return-code check. Every one of them FAILED on non-root:
@@ -132959,6 +133202,11 @@ def _startup_converge_mediamtx_ssl():
         settings = load_settings()
         if not settings.get('fqdn'):
             return                      # no domain → no LE cert to wire (port-5080 plaintext)
+        if (settings.get('ssl_mode') or '') == 'custom':
+            # ops #1933: Caddy issues nothing in custom mode. A Let's Encrypt cert left in
+            # Caddy's store from before the switch is stale and is never renewed: do not wire
+            # it. _mediamtx_converge_rtsp_tls() handles this mode.
+            return
         cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
         if cfg.get('target_mode') == 'remote':
             return                      # remote yml — not ours to rewrite from here
@@ -137597,6 +137845,10 @@ def _mediamtx_hand_over_files(user, plog=None):
         _run(['chown', '-R', f'{user}:{user}', _MEDIAMTX_EDITOR_DIR])
     if os.path.isdir(_MEDIAMTX_CONF_BACKUPS):
         _run(['chown', '-R', f'{user}:{group}', _MEDIAMTX_CONF_BACKUPS])
+    if os.path.isdir(_MEDIAMTX_CUSTOM_CERT_DIR):
+        # ops #1933: its own copy of the custom certificate must stay readable by whoever
+        # runs MediaMTX, or the next restart exits on an unreadable key.
+        _run(['chown', '-R', f'{user}:{user}', _MEDIAMTX_CUSTOM_CERT_DIR])
     if user == 'takwerx':
         _run(['chown', 'root:takwerx', _MEDIAMTX_CONF_DIR])
         _run(['chmod', '775', _MEDIAMTX_CONF_DIR])
@@ -138498,6 +138750,21 @@ def _startup_migrations():
             _startup_converge_mediamtx_ssl()
         except Exception as _mtx_ssl_e:
             print(f"Startup migration: mediamtx SSL converge error (non-fatal): {_mtx_ssl_e}", flush=True)
+
+        # ops #1933: RTSPS on 8322 for a box in Custom Certificate mode (the converge above
+        # waits for a Caddy-issued cert that custom mode never makes), and the shape it leaves
+        # alone: RTSP lines empty while HLS is wired. Same thread as the other MediaMTX
+        # converges and before the unit one below: each may restart MediaMTX, never at once.
+        try:
+            _mtx_rtsp_res = _mediamtx_converge_rtsp_tls()
+            if _mtx_rtsp_res.startswith('wired'):
+                print("Startup migration: ✓ MediaMTX RTSPS (8322) wired to this box's "
+                      "certificate (ops #1933)", flush=True)
+            elif _mtx_rtsp_res.startswith('failed'):
+                print(f"Startup migration: ⚠ MediaMTX RTSPS certificate not wired: {_mtx_rtsp_res} "
+                      "(ops #1933)", flush=True)
+        except Exception as _mtx_rtsp_e:
+            print(f"Startup migration: mediamtx RTSPS converge error (non-fatal): {_mtx_rtsp_e}", flush=True)
 
         # v10.1.33 — move a legacy root mediamtx.service onto takwerx. LAST of the three:
         # changing a running service's identity is the likeliest to fail, and it must not
