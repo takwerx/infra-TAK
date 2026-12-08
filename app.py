@@ -112796,6 +112796,11 @@ def _tak_ensure_java(version, say, product='TAK Server'):
             say(f"✗ The box-wide java is Java {cur if cur else 'unknown'}, not {need}"
                 f"{' (' + detail + ')' if detail else ''}. {label}'s package and database scripts run "
                 f"the default java, so the install would fail. Nothing of {product} was installed.")
+            if re.search(r'denied|unknown op|not allowed', str(detail or ''), re.I):
+                # An OLD broker (a box whose console was updated but whose broker was not restarted yet)
+                # answers DENIED for the Java step it does not know (Security lead's check 1, ops #1924).
+                say("  The privilege broker on this box looks older than this console and does not know this "
+                    "step. Restart it (sudo systemctl restart takwerx-broker), then press Update again.")
             return False
         say(f"✓ Java {need} is now the default java ({detail}). Java 17 stays installed for a "
             f"rollback to 5.8.")

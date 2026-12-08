@@ -262,3 +262,24 @@ def test_a_59_update_pins_java_25_again_before_tak_restarts_and_a_58_update_does
         assert '_tak_required_java(pkg_name) >= 25' in body and call in body, fn
         guard = body.index('_tak_required_java(pkg_name) >= 25')
         assert guard < body.index(call) < body.index('Restarting TAK Server...', guard), fn
+
+
+def test_an_old_broker_that_denies_the_java_step_stops_the_update_before_the_package_with_a_plain_message():
+    # Security lead's check 1 (ops #1924): a console updated before its broker restarted. The old broker answers
+    # DENIED for tak_java_default. The update must stop BEFORE the package and say what to do.
+    said, installed = [], []
+    ns = {'re': re, 'os': _real_os}
+    ns.update({'_distro_family': lambda: 'debian', '_java_default_major': lambda: 17,
+               '_resolve_java_home': lambda major: JAVA25 if major == 25 else JAVA17,
+               '_pkg_install': lambda pkg, log_fn=None: (installed.append(pkg) or (True, '')),
+               '_tak_set_java_default': lambda major: (False, 'DENIED: unknown op tak_java_default'),
+               'subprocess': types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(returncode=0, stdout='', stderr=''))})
+    _load(['_TAK_VER_RE', '_tak_artifact_version', '_os_upgrade_tak_version_tuple', '_TAK_JAVA25_FROM',
+           '_tak_version_tuple_of', '_tak_required_java', '_TAK_JAVA_PKG', '_tak_ensure_java'], ns)
+    assert ns['_tak_ensure_java']('takserver_5.9-RELEASE24_all.deb', said.append) is False
+    text = ' '.join(said)
+    assert 'Nothing of TAK Server was installed' in text and 'older than this console' in text
+    assert 'systemctl restart takwerx-broker' in text
+    # a 5.8 package never asks the broker for anything
+    said.clear()
+    assert ns['_tak_ensure_java']('takserver_5.8-RELEASE105_all.deb', said.append) is True and said == []
