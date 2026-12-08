@@ -114178,6 +114178,10 @@ def _tak59_page_state():
         if container:
             st['will'][1] = "The TAK Server 5.9 image carries its own Java 25. Nothing is installed on the host."
             st['will'][4] = 'Roll back for a Docker install is the snapshot only; keep the older bundle and your database volume.'
+        if two:
+            st['will'][3:3] = ['Two-server pair: this core is updated first, then the database on Server One over SSH. Java 25 is installed on both.']
+            st['will'][-1] = ('Roll back for a two-server pair is the snapshot only: keep both older package files. '
+                              'The Roll back button is for a single server.')
         jars = [] if container else _tak59_plugin_jars()
         if jars:
             st['warnings'].append(

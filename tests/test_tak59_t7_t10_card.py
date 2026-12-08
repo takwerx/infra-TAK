@@ -123,6 +123,12 @@ def test_update_now_never_offers_59_by_itself():
     assert '_require_admin_password()' in body and body.index('_require_admin_password()') < body.index('takserver_update()')
 
 
+def test_a_two_server_pair_is_told_core_first_then_database_and_no_button_for_the_way_back(tmp_path):
+    st = _state(tmp_path, '5.8-RELEASE105', [PKG59], mode='two_server')
+    text = ' '.join(st['will'])
+    assert st['kind'] == 'upgrade' and 'core is updated first' in text and 'Server One' in text and 'single server' in text
+
+
 def test_the_plugin_warning_lists_installed_jars(tmp_path):
     st = _state(tmp_path, '5.8-RELEASE105', [PKG59], jars=['takcad.jar', 'other.jar'])
     w = ' '.join(st['warnings'])
