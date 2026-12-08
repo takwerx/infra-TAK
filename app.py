@@ -112110,8 +112110,8 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
         # new version is on disk, so an unchanged version means apt refused outright
         # (hold, lock, bad file, dependency) and this is not the expected stop.
         _ver_after = _installed_version()
-        if _held_before:
-            _dpkg_pkg_unhold('takserver', _log)
+        if _held_before and (rc == 0 or (_ver_after and _ver_after != _ver_before)):
+            _dpkg_pkg_unhold('takserver', _log)     # only when the install worked or unpacked (ops #1877)
         if rc != 0 and _ver_before and _ver_after == _ver_before:
             return fail('The package installer failed (exit %d) and TAK Server is still '
                         'version %s — nothing was installed. See the output above.'
@@ -113007,6 +113007,7 @@ def _tak_upgrade_apt_install(cwd, pkg_name, upgrade_log, timeout_sec=600):
                            f'Installing past the hold; the hold is cleared after.')
     cmd = f'stdbuf -oL -eL apt-get install -y --allow-downgrades ./{qn} 2>&1'
     cmd = cmd.replace(' ./', ' --allow-change-held-packages ./', 1)     # GH #880, see above
+    _tak_apt_rc = {}
     try:
         proc = subprocess.Popen(
             cmd, shell=True, cwd=cwd, env=_aenv,
@@ -113032,9 +113033,12 @@ def _tak_upgrade_apt_install(cwd, pkg_name, upgrade_log, timeout_sec=600):
             t.join(timeout=5)
             raise
         t.join(timeout=5)
-        return proc.returncode if proc.returncode is not None else 1
+        _tak_apt_rc['rc'] = proc.returncode if proc.returncode is not None else 1
+        return _tak_apt_rc['rc']
     finally:
-        if held_before:
+        # only after an install that worked (security review of ops #1877): a refused or failed update
+        # changed nothing, so the hold stays as it was
+        if held_before and _tak_apt_rc.get('rc') == 0:
             _dpkg_pkg_unhold(pkg, upgrade_log)
 
 
@@ -117794,8 +117798,9 @@ def _s1_db_apt_install_cmd(db_name):
       package on Server One and keeps any hold it finds, so a hold that outlived one job stays for
       good (same cause as GH #880 on the core). apt drops the hold as it upgrades,
     - clears a hold that was there before (`sudo apt-mark unhold`; ops #1877: the package comes from a
-      file, so nothing needs the hold, and it used to be put back), also when the install failed, and
-      says so; a clear that fails is said, never an error,
+      file, so nothing needs the hold, and it used to be put back), only when the install worked (a
+      failed one changed nothing, so the hold stays), and says so; a clear that fails is said, never
+      an error,
     - exits with apt's own exit code, so the caller's success test is unchanged.
     The core is already upgraded when this runs, so a refused install here leaves TAK stopped."""
     pkg = 'takserver-database'
@@ -117809,7 +117814,7 @@ def _s1_db_apt_install_cmd(db_name):
         'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades '
         f'--allow-change-held-packages {deb} 2>&1\n'
         'RC=$?\n'
-        'if [ "$HELD" = yes ]; then\n'
+        'if [ "$HELD" = yes ] && [ "$RC" -eq 0 ]; then\n'
         '  sudo apt-mark unhold "$PKG" >/dev/null 2>&1\n'
         '  if apt-mark showhold 2>/dev/null | grep -qx "$PKG"; then\n'
         '    echo "Could not clear the apt hold on $PKG. The update itself is not affected. To clear it by hand: sudo apt-mark unhold $PKG"\n'
@@ -129042,7 +129047,8 @@ def _pin_takserver_jvm(plog=None, version=None):
         except Exception as _e:
             _log(f"\u26a0 could not remove the old JDK 17 pin: {str(_e)[:120]}")
         if _gone:
-            _log(f"JDK 17 pin removed ({', '.join(_gone)}): {_pin_why}. Takes effect on the next TAK Server restart.")
+            _log(f"JDK 17 pin removed ({', '.join(_gone)}): {_pin_why}. Takes effect on the next TAK Server restart. "
+                 f"If `java -version` still says 17, set Java 25 as the box default (alternatives --set java), as the 5.9 install steps say.")
         else:
             _log(f"JDK 17 pin skipped, no change made: {_pin_why}")
         return {'skipped': _pin_why, 'removed': _gone}
@@ -137752,7 +137758,9 @@ def _mediamtx_editor_reclaim(plog=None, stop_mediamtx=True):
     taken back: `chown -R takwerx` below turns every directory in it into one the `mediamtx`
     account cannot create an entry in (they are 755 or 750), and the walk after it drops what was
     planted before that, so the console's writes go to files the console owns. `chown -R` does not
-    follow a link it meets (coreutils: -R without -L or -H is -P, and acts on the link itself).
+    follow a link it meets (coreutils: -R without -L or -H is -P, and acts on the link itself), and
+    `chmod -R go-w` after it takes group and other write off every folder, because the account could
+    have set those bits itself while it still owned them (security review of ops #1877).
     The deploy still stops both: it restarts MediaMTX itself."""
     if not _mediamtx_editor_reclaim_applies():
         return []
@@ -137763,6 +137771,11 @@ def _mediamtx_editor_reclaim(plog=None, stop_mediamtx=True):
             stopped.append(svc)
         subprocess.run(_sudo_wrap(['systemctl', 'stop', svc]), capture_output=True, timeout=60)
     subprocess.run(_sudo_wrap(['chown', '-R', 'takwerx:takwerx', _MEDIAMTX_EDITOR_DIR]),
+                   capture_output=True, timeout=120)
+    # ops #1877: chown does not touch the mode, and the `mediamtx` account owned these folders until the
+    # line above, so it could have given itself group or other write on one. Take that away now, before
+    # the walk below, so the folders end up closed to it whatever their mode was.
+    subprocess.run(_sudo_wrap(['chmod', '-R', 'go-w', _MEDIAMTX_EDITOR_DIR]),
                    capture_output=True, timeout=120)
     dropped = 0
     for root, dirs, files in os.walk(_MEDIAMTX_EDITOR_DIR, followlinks=False):

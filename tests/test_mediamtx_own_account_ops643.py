@@ -414,8 +414,10 @@ def test_patch_takes_the_dir_back_with_the_video_server_still_running_ops1877(tm
     assert stopped == ['mediamtx-webeditor']
     assert ['systemctl', 'stop', 'mediamtx'] not in calls
     assert ['systemctl', 'stop', 'mediamtx-webeditor'] in calls
-    # the dir is still taken back and the planted link is still dropped, as before
+    # the dir is still taken back and the planted link is still dropped, as before; and group/other
+    # write comes off every folder after the chown (the account could have set it while it owned them)
     assert ['chown', '-R', 'takwerx:takwerx', str(ed)] in calls
+    assert calls.index(['chown', '-R', 'takwerx:takwerx', str(ed)]) < calls.index(['chmod', '-R', 'go-w', str(ed)])
     assert sorted(p.name for p in ed.rglob('*')) == ['mediamtx_config_editor.py']
 
 

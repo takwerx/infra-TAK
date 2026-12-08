@@ -85,13 +85,18 @@ gd_boot_defer_others() {
   _ids="$(docker ps -q 2>/dev/null)" || return 0
   [ -n "$_ids" ] || return 0
   _skip="$(printf '%s\n' "$@")"
-  while IFS='|' read -r _id _name _wd; do
+  while IFS='|' read -r _id _name _wd _early; do
     [ -n "$_id" ] || continue
     _name="${_name#/}"
-    case "$_name" in tak-portal*|authentik-*|cloudtak-*|nodered|mediamtx*|"${GD_DB_CONTAINER:-takserver-db}") continue ;; esac
+    # TAK's own containers are never deferred, whatever mode the config read says (a failed read of
+    # guarddog.conf at boot must not turn Docker TAK into "native"). NetBird is the remote way in to a
+    # box: it keeps its normal start. A container can opt out with the label infratak.boot=early.
+    case "$_name" in takserver|takserver-*|"${GD_TAK_CONTAINER:-takserver}"|"${GD_DB_CONTAINER:-takserver-db}") continue ;; esac
+    case "$_name" in tak-portal*|authentik-*|cloudtak-*|nodered|mediamtx*|netbird*) continue ;; esac
+    [ "$_early" = early ] && continue
     if [ -n "$_wd" ] && printf '%s\n' "$_skip" | grep -qxF "$_wd"; then continue; fi
     _names+=("$_name")
-  done < <(docker inspect -f '{{.Id}}|{{.Name}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}' $_ids 2>/dev/null)
+  done < <(docker inspect -f '{{.Id}}|{{.Name}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "infratak.boot"}}' $_ids 2>/dev/null)
   _n=${#_names[@]}
   [ "$_n" -gt 0 ] || return 0
   mkdir -p "$(dirname "$GD_BOOT_DEFERRED")" 2>/dev/null
@@ -103,15 +108,27 @@ gd_boot_defer_others() {
   return 0
 }
 
-# gd_boot_start_deferred  -> starts every container named in $GD_BOOT_DEFERRED (one at a time, in one
-# docker call so Docker orders them), then removes the file. Prints how many it started.
+# gd_boot_start_deferred  -> starts every container named in $GD_BOOT_DEFERRED, a few at a time (the
+# April 10 rule: Docker's firewall changes on each start can disturb TAK's connections, so no batch of
+# 20), then removes the file. Names are checked against Docker's own name pattern and passed after `--`,
+# whatever the file holds. Order is alphabetical, not compose order: every one has a restart policy, which
+# covers a start before its database. Prints how many it started.
 gd_boot_start_deferred() {
   [ -s "$GD_BOOT_DEFERRED" ] || return 0
   command -v docker >/dev/null 2>&1 || return 0
-  local _names=() _c _n=0
-  while read -r _c; do [ -n "$_c" ] && _names+=("$_c"); done < <(sort -u "$GD_BOOT_DEFERRED")
+  local _names=() _c _n=0 _i=0 _grp=()
+  while read -r _c; do
+    [[ "$_c" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] && _names+=("$_c")
+  done < <(sort -u "$GD_BOOT_DEFERRED")
   [ "${#_names[@]}" -gt 0 ] || { rm -f "$GD_BOOT_DEFERRED"; return 0; }
-  docker start "${_names[@]}" >/dev/null 2>&1
+  for _c in "${_names[@]}"; do
+    _grp+=("$_c"); _i=$((_i + 1))
+    if [ "${#_grp[@]}" -ge "${GD_BOOT_START_GROUP:-4}" ] || [ "$_i" -ge "${#_names[@]}" ]; then
+      docker start -- "${_grp[@]}" >/dev/null 2>&1
+      _grp=()
+      [ "$_i" -lt "${#_names[@]}" ] && sleep "${GD_BOOT_START_GAP:-3}"
+    fi
+  done
   # a name that does not exist any more (the module was removed) is not an error; one that did
   # not start stays in the list for the next boot
   local _left=()

@@ -135,11 +135,12 @@ def test_no_hold_is_added_on_a_box_without_one():
     assert state['sel'] == 'install'
 
 
-def test_hold_is_cleared_when_apt_fails_or_times_out():
-    rc, _, _, _, state = _run(held=True, rc=1)
-    assert rc == 1 and state['sel'] == 'install'
-    rc, _, _, _, state = _run(held=True, timeout=True)
-    assert rc == 'timeout' and state['sel'] == 'install'
+def test_hold_stays_when_apt_fails_or_times_out():
+    """A refused or failed update changed nothing: the hold is not touched (security review, ops #1877)."""
+    for kw in ({'rc': 1}, {'timeout': True}):
+        _, _, calls, log, _ = _run(held=True, **kw)
+        assert not any(c == ['dpkg', '--set-selections'] for c, _ in calls)
+        assert not any('apt hold on takserver is cleared' in l for l in log)
 
 
 def test_two_server_core_package_hold_is_its_own_name():

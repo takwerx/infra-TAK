@@ -170,12 +170,13 @@ def test_a_hold_on_another_package_is_not_taken_for_a_hold_on_the_database_packa
     assert not [c for c in s1.calls if c.startswith('apt-mark hold')]
 
 
-def test_the_hold_is_cleared_when_the_install_fails_and_apts_exit_code_is_kept(tmp_path):
+def test_the_hold_stays_when_the_install_fails_and_apts_exit_code_is_kept(tmp_path):
     s1 = ServerOne(tmp_path, held=True, apt_fail=True, keep_hold=True)
     rc, out = s1.run(_cmd())
     assert rc == 100, out                    # the caller's success test still sees apt's own result
-    assert s1.selection == 'install'
-    assert 'simulated dpkg failure' in out and 'is cleared' in out
+    assert s1.selection == 'hold'            # a failed install changed nothing: the hold is left (ops #1877)
+    assert 'simulated dpkg failure' in out and 'The apt hold on takserver-database is cleared' not in out
+    assert not [c for c in s1.calls if c.startswith('apt-mark unhold')]
 
 
 def test_a_clear_that_fails_is_said_and_does_not_fail_the_install(tmp_path):

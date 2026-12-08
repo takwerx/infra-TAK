@@ -50,7 +50,7 @@ case "$1" in
           [ -n "$line" ] || continue
           case "$fmt" in
             *State.Running*) [ "$(echo "$line" | cut -d'|' -f2)" = running ] && echo true || echo false ;;
-            *) echo "$id|/$n|$(echo "$line" | cut -d'|' -f3)" ;;
+            *) echo "$id|/$n|$(echo "$line" | cut -d'|' -f3)|$(echo "$line" | cut -d'|' -f4)" ;;
           esac
         done ;;
       *) grep -q "^$2|" $db || exit 1 ;;
@@ -62,19 +62,22 @@ exit 0
 '''
 
 CONTAINERS = [
-    ('authentik-server-1', 'running', '/h/authentik'),
-    ('authentik-ldap-1', 'running', '/h/authentik'),
-    ('tak-portal', 'running', '/h/TAK-Portal'),
-    ('tak-portal-postgres', 'running', '/h/TAK-Portal'),
-    ('cloudtak-api-1', 'running', '/h/CloudTAK'),
-    ('cloudtak-print', 'running', '/h/print'),
-    ('nodered', 'running', '/h/node-red'),
-    ('wo_db', 'running', '/h/webodm'),
-    ('wo_nodeodm', 'running', '/h/webodm'),
-    ('takmdm-api-1', 'running', '/h/atlas'),
-    ('netbird-server', 'running', ''),
-    ('eud-remote-assist-web-1', 'running', '/h/eud'),
-    ('hand-stopped-one', 'exited', '/h/other'),
+    ('authentik-server-1', 'running', '/h/authentik', ''),
+    ('authentik-ldap-1', 'running', '/h/authentik', ''),
+    ('tak-portal', 'running', '/h/TAK-Portal', ''),
+    ('tak-portal-postgres', 'running', '/h/TAK-Portal', ''),
+    ('cloudtak-api-1', 'running', '/h/CloudTAK', ''),
+    ('cloudtak-print', 'running', '/h/print', ''),
+    ('nodered', 'running', '/h/node-red', ''),
+    ('wo_db', 'running', '/h/webodm', ''),
+    ('wo_nodeodm', 'running', '/h/webodm', ''),
+    ('takmdm-api-1', 'running', '/h/atlas', ''),
+    ('netbird-server', 'running', '', ''),
+    ('eud-remote-assist-web-1', 'running', '/h/eud', ''),
+    ('hand-stopped-one', 'exited', '/h/other', ''),
+    ('takserver', 'running', '', ''),
+    ('takserver-db', 'running', '', ''),
+    ('keep-me-early', 'running', '/h/early|early', ''),
 ]
 
 
@@ -93,13 +96,14 @@ def box(tmp_path):
     deferred = tmp_path / 'state' / 'boot-deferred'
 
     def put(rows=CONTAINERS):
-        db.write_text(''.join('%s|%s|%s\n' % r for r in rows))
+        # a row is (name, state, working dir[, label]); the db has four fields
+        db.write_text(''.join('%s|%s|%s|%s\n' % tuple(r) for r in rows))
 
     def run(script, mode='native'):
         conf = tmp_path / 'guarddog.conf'
         conf.write_text('{"tak_mode": "%s"}' % mode)
         env = {'PATH': '%s:/usr/bin:/bin:/usr/sbin:/sbin' % stubs, 'GD_CONF_FILE': str(conf),
-               'GD_BOOT_DEFERRED': str(deferred), 'HOME': str(tmp_path)}
+               'GD_BOOT_DEFERRED': str(deferred), 'HOME': str(tmp_path), 'GD_BOOT_START_GAP': '0'}
         r = subprocess.run(['bash', '-c', 'source %s\n%s' % (lib, script)], capture_output=True, text=True, env=env, timeout=60)
         return r.stdout.strip(), r.stderr, calls.read_text() if calls.exists() else ''
 
@@ -107,27 +111,27 @@ def box(tmp_path):
         return dict(l.split('|')[:2] for l in db.read_text().splitlines())
 
     put()
-    run.put, run.state, run.deferred, run.nostart = put, state, deferred, nostart
+    run.put, run.state, run.deferred, run.nostart, run.calls = put, state, deferred, nostart, calls
     return run
 
 
 def test_only_the_other_containers_are_stopped(box):
     out, err, calls = box('gd_boot_defer_others /h/authentik /h/CloudTAK /h/node-red')
-    assert out == '5', (out, err)
+    assert out == '4', (out, err)
     st = box.state()
-    for n in ('wo_db', 'wo_nodeodm', 'takmdm-api-1', 'netbird-server', 'eud-remote-assist-web-1', 'cloudtak-print'):
-        pass
     stopped = sorted(n for n, s in st.items() if s == 'exited')
-    assert stopped == sorted(['eud-remote-assist-web-1', 'hand-stopped-one', 'netbird-server', 'takmdm-api-1', 'wo_db', 'wo_nodeodm'])
-    for n in ('authentik-server-1', 'authentik-ldap-1', 'tak-portal', 'tak-portal-postgres', 'cloudtak-api-1', 'cloudtak-print', 'nodered'):
+    assert stopped == sorted(['eud-remote-assist-web-1', 'hand-stopped-one', 'takmdm-api-1', 'wo_db', 'wo_nodeodm'])
+    # never touched: the ordered stacks, TAK's own containers, NetBird (the remote way in), the label opt-out
+    for n in ('authentik-server-1', 'authentik-ldap-1', 'tak-portal', 'tak-portal-postgres', 'cloudtak-api-1', 'cloudtak-print',
+              'nodered', 'netbird-server', 'takserver', 'takserver-db', 'keep-me-early'):
         assert st[n] == 'running', n
-    assert sorted(box.deferred.read_text().split()) == sorted(['eud-remote-assist-web-1', 'netbird-server', 'takmdm-api-1', 'wo_db', 'wo_nodeodm'])
+    assert sorted(box.deferred.read_text().split()) == sorted(['eud-remote-assist-web-1', 'takmdm-api-1', 'wo_db', 'wo_nodeodm'])
 
 
 def test_a_hand_stopped_container_is_never_started(box):
     box('gd_boot_defer_others /h/authentik /h/CloudTAK /h/node-red')
     out, err, calls = box('gd_boot_start_deferred')
-    assert out == '5'
+    assert out == '4'
     assert box.state()['hand-stopped-one'] == 'exited'
     assert all(s == 'running' for n, s in box.state().items() if n != 'hand-stopped-one')
     assert not box.deferred.exists()
@@ -147,7 +151,7 @@ def test_docker_tak_is_left_alone(box):
 
 
 def test_a_box_with_nothing_else_stops_nothing(box):
-    box.put([r for r in CONTAINERS if r[0] in ('authentik-server-1', 'cloudtak-api-1', 'nodered', 'tak-portal')])
+    box.put([r for r in CONTAINERS if r[0] in ('authentik-server-1', 'cloudtak-api-1', 'nodered', 'tak-portal', 'takserver')])
     out, err, calls = box('gd_boot_defer_others /h/authentik /h/CloudTAK /h/node-red')
     assert out == '' and 'docker stop' not in calls and not box.deferred.exists()
 
@@ -156,9 +160,9 @@ def test_names_an_earlier_dead_boot_left_are_started_too(box):
     """The boot script died last time: its list is still there, its containers are stopped."""
     box.deferred.parent.mkdir(parents=True)
     box.deferred.write_text('wo_db\nwo_worker\n')
-    box.put([('wo_db', 'exited', '/h/webodm'), ('wo_worker', 'exited', '/h/webodm'), ('netbird-server', 'running', '')])
+    box.put([('wo_db', 'exited', '/h/webodm', ''), ('wo_worker', 'exited', '/h/webodm', ''), ('wo_broker', 'running', '/h/webodm', '')])
     box('gd_boot_defer_others /h/authentik')
-    assert sorted(box.deferred.read_text().split()) == ['netbird-server', 'wo_db', 'wo_worker']
+    assert sorted(box.deferred.read_text().split()) == ['wo_broker', 'wo_db', 'wo_worker']
     out, err, calls = box('gd_boot_start_deferred')
     assert out == '3' and set(box.state().values()) == {'running'}
 
@@ -167,7 +171,7 @@ def test_a_container_that_will_not_start_stays_on_the_list(box):
     box('gd_boot_defer_others /h/authentik /h/CloudTAK /h/node-red')
     (box.nostart / 'wo_db').write_text('')
     out, err, calls = box('gd_boot_start_deferred')
-    assert out == '4'
+    assert out == '3'
     assert box.deferred.read_text().split() == ['wo_db']
 
 
@@ -176,6 +180,40 @@ def test_a_container_removed_in_the_meantime_is_dropped(box):
     box.put([r for r in CONTAINERS if r[0] != 'wo_db'])
     out, err, calls = box('gd_boot_start_deferred')
     assert not box.deferred.exists()
+
+
+def test_taks_own_containers_are_never_deferred_even_if_the_mode_read_failed(box):
+    # guarddog.conf unreadable at boot: the mode falls back to native. TAK's containers are skipped by name anyway.
+    box.put([('takserver', 'running', '', ''), ('takserver-db', 'running', '', ''), ('wo_db', 'running', '/h/webodm', '')])
+    out, err, calls = box('GD_CONF_FILE=/nonexistent; gd_boot_defer_others')
+    assert box.state() == {'takserver': 'running', 'takserver-db': 'running', 'wo_db': 'exited'}
+
+
+def test_a_hostile_line_in_the_saved_list_cannot_become_a_docker_option(box):
+    box.deferred.parent.mkdir(parents=True)
+    box.deferred.write_text('-a\n--rm\nwo_db\n$(touch pwned)\n')
+    box.put([('wo_db', 'exited', '/h/webodm', '')])
+    out, err, calls = box('gd_boot_start_deferred')
+    assert out == '1'
+    starts = [l for l in calls.splitlines() if l.startswith('docker start')]
+    assert starts == ['docker start -- wo_db']
+    assert not (box.deferred.parent / 'pwned').exists()
+
+
+def test_containers_start_a_few_at_a_time(box):
+    rows = [('wo_%02d' % i, 'running', '/h/webodm', '') for i in range(10)]
+    box.put(rows)
+    box('gd_boot_defer_others')
+    out, err, calls = box('gd_boot_start_deferred')
+    assert out == '10'
+    sizes = [len(l.split()) - 3 for l in calls.splitlines() if l.startswith('docker start')]
+    assert sizes == [4, 4, 2], sizes
+
+
+def test_the_process_watch_starts_what_post_start_never_did():
+    watch = (GD / 'tak-process-watch.sh').read_text()
+    assert 'gd_boot_start_deferred' in watch and 'activating' in watch
+    assert watch.index('gd_boot_start_deferred') < watch.index('MIN_UPTIME_SECS=900')
 
 
 def test_the_scripts_call_them_in_the_right_places():
