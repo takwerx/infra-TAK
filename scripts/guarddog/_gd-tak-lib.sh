@@ -226,6 +226,53 @@ gd_ak_core_ready() {
   return 1
 }
 
+# ops #1877 / #1778: what is the LDAP outpost doing right now? Prints one line: `STATE AGE`.
+#   dead      the container is not running (exited, restarting, removed)
+#   starting  running, but it has not logged "Starting LDAP server" yet: it is still fetching its
+#             provider tree from the core. AGE = seconds since the container started.
+#   listening running and serving binds. AGE = seconds since "Starting LDAP server".
+#   unknown   cannot tell (no container id, no docker, an unreadable clock): callers keep the old
+#             behaviour, which is to recreate it.
+# On a slow box (test6: load 10 to 15) a fresh outpost needs 80 to 130 s from `docker start` to a
+# group search that works. A recreate restarts that clock, so a boot check that recreates at 120 s
+# can turn an 80 s start into 5 minutes. GH #64 (the outpost serves binds but every group search
+# fails) is a LISTENING outpost that stays broken, and is still recreated by the caller.
+gd_ldap_outpost_state() {
+  local _ak_dir _cid _info _status _started _line _logs _ts _then _now_s
+  _ak_dir="${1:-}"
+  { [ -n "$_ak_dir" ] && [ -d "$_ak_dir" ]; } || { echo "unknown 0"; return 0; }
+  _cid="$(docker ps -aq --filter name=authentik-ldap 2>/dev/null | head -n1)"
+  [ -n "$_cid" ] || { echo "unknown 0"; return 0; }
+  _info="$(docker inspect -f '{{.State.Status}} {{.State.StartedAt}}' "$_cid" 2>/dev/null)" || { echo "unknown 0"; return 0; }
+  _status="${_info%% *}"; _started="${_info#* }"
+  [ "$_status" = "running" ] || { echo "dead 0"; return 0; }
+  _now_s="$(date -u +%s 2>/dev/null)"
+  # no readable log (a log driver that keeps none): cannot tell "still starting" from "up", so unknown
+  _logs="$(docker logs "$_cid" 2>&1)" || { echo "unknown 0"; return 0; }
+  _line="$(printf '%s\n' "$_logs" | grep -m1 '"Starting LDAP server"')"
+  if [ -n "$_line" ]; then
+    _ts="$(printf '%s' "$_line" | sed -n 's/.*"timestamp":"\([^"]*\)".*/\1/p')"
+    _then="$(date -u -d "$_ts" +%s 2>/dev/null)"
+    { [ -n "$_then" ] && [ -n "$_now_s" ]; } || { echo "unknown 0"; return 0; }
+    echo "listening $(( _now_s - _then ))"
+  else
+    _then="$(date -u -d "$_started" +%s 2>/dev/null)"
+    { [ -n "$_then" ] && [ -n "$_now_s" ]; } || { echo "unknown 0"; return 0; }
+    echo "starting $(( _now_s - _then ))"
+  fi
+  return 0
+}
+
+# ops #1877: the last few things the outpost said about itself (the event names only, never a bind
+# DN or a request), for the boot journal while we wait for it. One line.
+gd_ldap_outpost_events() {
+  local _cid
+  _cid="$(docker ps -aq --filter name=authentik-ldap 2>/dev/null | head -n1)"
+  [ -n "$_cid" ] || return 0
+  docker logs --tail 40 "$_cid" 2>&1 | grep -o '"event":"[^"]*"' | grep -v 'Search request\|Bind request\|User has access\|authenticated from session' \
+    | tail -3 | sed 's/"event"://' | tr '\n' ' '
+}
+
 # --- PostgreSQL access (local single-server only; two-server scripts keep their
 # own SSH path and never call these) -----------------------------------------
 # gd_psql_scalar "<sql>" [db]   -> -t -A scalar, stdout, rc passthrough

@@ -60,6 +60,13 @@ AK_LOCK_WAIT=180            # app.py _AK_COMPOSE_LOCK_WAIT_S
 # of script run time; a kill by systemd would lose the alert altogether.
 LDAP_LATE_WINDOW=600
 LDAP_LATE_CAP=1080
+# ops #1877 / #1778: how long a not-yet-resolving outpost that is still STARTING (or has served
+# binds for less than LDAP_LISTEN_GRACE s) is waited for before it is recreated, and the script
+# second after which no more waiting happens (leaves room for the recreate, the late check and the
+# steps after it inside the unit's 1200 s).
+LDAP_START_HOLD=300
+LDAP_LISTEN_GRACE=120
+LDAP_HOLD_HARD_END=700
 _ldap_late=0
 _ldap_late_since=0
 _now() { echo "$SECONDS"; }   # seconds since this script started (the tests swap in a fake clock)
@@ -233,7 +240,44 @@ elif [ -n "$AK_DIR" ]; then
     _t=$((_t + INTERVAL))
   done
 
-  if [ $_ldap_ok -eq 0 ] && [ $_core_ready -eq 0 ]; then
+  # ops #1877 / #1778: do NOT recreate an outpost that is still starting. On a slow box (test6:
+  # load 10 to 15) a fresh outpost needs 80 to 130 s from `docker start` to a group search that
+  # works, and the check above can run out while it is still doing that. The recreate then
+  # restarts the same clock: two of five test6 boots took 12 to 13 minutes, the rule is 10.
+  # Wait for it while it is starting (or has been serving binds for under LDAP_LISTEN_GRACE s),
+  # up to LDAP_START_HOLD s. GH #64 is an outpost that is LISTENING and still fails every group
+  # search: past the grace it is recreated as before. A dead outpost is recreated at once.
+  if [ $_ldap_ok -eq 0 ] && [ $_core_ready -eq 1 ]; then
+    _hold_end=$(( $(_now) + LDAP_START_HOLD ))
+    [ $_hold_end -le $LDAP_HOLD_HARD_END ] || _hold_end=$LDAP_HOLD_HARD_END
+    _hold_from=$(_now)
+    _hold_logged=-60
+    while [ "$(_now)" -lt "$_hold_end" ]; do
+      read -r _ox_state _ox_age <<EOF
+$(gd_ldap_outpost_state "$AK_DIR")
+EOF
+      if [ "$_ox_state" = "starting" ] || { [ "$_ox_state" = "listening" ] && [ "${_ox_age:-0}" -lt "$LDAP_LISTEN_GRACE" ]; }; then
+        if [ $(( $(_now) - _hold_logged )) -ge 60 ]; then
+          _hold_logged=$(_now)
+          _log "LDAP outpost is $_ox_state (${_ox_age}s), not resolving groups yet — waiting, not recreating it. It said: $(gd_ldap_outpost_events "$AK_DIR")"
+        fi
+        sleep $INTERVAL
+        gd_ldap_groups_ok "$AK_DIR"; _rc=$?
+        if [ $_rc -eq 0 ]; then
+          _ldap_ok=1
+          _log "LDAP outpost resolving groups $(( $(_now) - _hold_from ))s after the 120 s check ran out (it was still $_ox_state; no recreate needed)"
+          break
+        fi
+      else
+        _log "LDAP outpost is ${_ox_state:-unknown} (${_ox_age:-0}s) and not resolving groups — not waiting longer"
+        break
+      fi
+    done
+  fi
+
+  if [ $_ldap_ok -eq 1 ]; then
+    :
+  elif [ $_core_ready -eq 0 ]; then
     # ops #1039: the core never answered ready in the budget above, so a recreate would start
     # the outpost into the same core and only reset TAK's connections to it. Leave it: the
     # outpost serves from its cache or recovers when the core is up, the Guard Dog watcher
