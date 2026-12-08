@@ -40686,7 +40686,8 @@ def caddy_set_ssl_mode():
                 threading.Thread(
                     target=lambda: print("ssl-mode flip: remote MediaMTX certificate sync: %s" %
                                          _mediamtx_remote_back_to_automatic(
-                                             lambda m: print(f"ssl-mode flip: {m}", flush=True)), flush=True),
+                                             lambda m: print(f"ssl-mode flip: {m}", flush=True),
+                                             install_missing=True), flush=True),
                     daemon=True, name='ssl-mode-mediamtx-remote').start()
         except Exception:
             pass
@@ -57123,13 +57124,54 @@ def _mediamtx_converge_remote_custom_tls(plog=None):
         return f'failed: {_e}'
 
 
-def _mediamtx_remote_back_to_automatic(plog=None, wait_s=120):
+def _mediamtx_remote_cert_sync_install(deploy_cfg, host, mtx_domain, plog):
+    """Install the daily sync of Caddy's stream certificate to the remote MediaMTX host: the
+    Guard Dog script (mediamtx-cert-sync.sh, filled in with the host and the SSH login) and its
+    systemd timer, enabled. The remote deploy runs it after it copied Caddy's certificate;
+    ops #1948 also runs it on the switch from Custom Certificate mode back to automatic, for a
+    host that was deployed in custom mode and so never got the timer. Returns True when the
+    timer is installed and enabled."""
+    rcfg = deploy_cfg.get('remote', {})
+    ssh_user = rcfg.get('ssh_user', 'root')
+    ssh_port = int(rcfg.get('ssh_port', 22))
+    ssh_key = (rcfg.get('ssh_key_path') or '').strip()
+    ssh_key_expanded = os.path.expanduser(ssh_key) if ssh_key else ''
+    if not (ssh_key_expanded and os.path.exists(ssh_key_expanded)):
+        ssh_key_expanded = ''
+    # ops #645 W2 part 2b: scripts/guarddog/mediamtx-cert-sync.sh. The console
+    # names the domain and where to send; root's script finds the cert and key
+    # in Caddy's store itself (it used to get both paths from here, so a console
+    # foothold could make root send any file to any host).
+    _makedirs_priv('/opt/tak-guarddog', exist_ok=True)
+    try:
+        _gd_install_script('mediamtx-cert-sync.sh', _gd_template('mediamtx-cert-sync.sh'), {
+            'MTX_DOMAIN_PLACEHOLDER': mtx_domain,
+            'MTX_HOST_PLACEHOLDER': str(host),
+            'MTX_USER_PLACEHOLDER': str(ssh_user),
+            'MTX_PORT_PLACEHOLDER': str(ssh_port),
+            'MTX_KEYFILE_PLACEHOLDER': ssh_key_expanded,
+        })
+    except BrokerError as _cs_e:
+        plog(f"⚠ Cert renewal sync not installed: {_cs_e}")
+        plog("  The cert was copied now; Deploy again after a renewal to copy it again")
+        return False
+    svc = "[Unit]\nDescription=Sync MediaMTX SSL certs to remote host\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/mediamtx-cert-sync.sh\n"
+    timer = "[Unit]\nDescription=Sync MediaMTX certs daily\n\n[Timer]\nOnCalendar=daily\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+    _write_priv('/etc/systemd/system/mediamtx-cert-sync.service', svc)
+    _write_priv('/etc/systemd/system/mediamtx-cert-sync.timer', timer)
+    _run_priv_chain([['systemctl', 'daemon-reload'], ['systemctl', 'enable', '--now', 'mediamtx-cert-sync.timer']], 'and')
+    plog("✓ Cert renewal sync timer installed (daily)")
+    return True
+
+
+def _mediamtx_remote_back_to_automatic(plog=None, wait_s=120, install_missing=False):
     """ops #1948: Custom Certificate mode ended (switch back to automatic) on a box with MediaMTX
     on a remote host. Turn the daily sync of Caddy's certificate back on, and once Caddy has
     issued the stream certificate run it once, so the host stops using the uploaded certificate
     (which is never renewed here). Safe to call on every console start in automatic mode: the
-    timer is only touched when it is off. Returns 'skipped...', 'enabled', 'synced', 'waiting' or
-    'failed...'."""
+    timer is only touched when it is off. `install_missing` (the switch itself, not a console
+    start): a host deployed in custom mode has no timer at all, so it is installed. Returns
+    'skipped...', 'synced', 'waiting' or 'failed...'."""
     _log = plog or (lambda m: print(m, flush=True))
     try:
         settings = load_settings()
@@ -57137,17 +57179,25 @@ def _mediamtx_remote_back_to_automatic(plog=None, wait_s=120):
         host = ((cfg.get('remote') or {}).get('host') or '').strip()
         if cfg.get('target_mode') != 'remote' or not host or not cfg.get('deployed'):
             return 'skipped: no remote MediaMTX'
-        if (settings.get('ssl_mode') or '') == 'custom' or not os.path.exists(_MEDIAMTX_CERT_SYNC_UNIT):
-            return 'skipped: nothing to turn back on'
-        was_on = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', 'mediamtx-cert-sync.timer']),
-                                capture_output=True, text=True, timeout=15).returncode == 0
-        if was_on:
-            return 'skipped: the daily sync is already on'
-        if not _mediamtx_cert_sync_timer(True):
-            return 'skipped: could not turn the daily sync on'
+        if (settings.get('ssl_mode') or '') == 'custom':
+            return 'skipped: still in Custom Certificate mode'
         name = _get_service_domain(settings, 'mediamtx') if (settings.get('fqdn') or '').strip() else ''
         if not name:
-            return 'enabled'
+            return 'skipped: no domain, so no stream certificate'
+        if not os.path.exists(_MEDIAMTX_CERT_SYNC_UNIT):
+            if not install_missing:
+                return 'skipped: no daily sync on this box'
+            # Deployed in custom mode: the host never got the daily sync. Install it, or the
+            # uploaded certificate on the host is never replaced by Caddy's and runs out.
+            if not _mediamtx_remote_cert_sync_install(cfg, host, name, _log):
+                return 'failed: the daily sync could not be installed'
+        else:
+            was_on = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', 'mediamtx-cert-sync.timer']),
+                                    capture_output=True, text=True, timeout=15).returncode == 0
+            if was_on:
+                return 'skipped: the daily sync is already on'
+            if not _mediamtx_cert_sync_timer(True):
+                return 'failed: could not turn the daily sync on'
         base = _caddy_acme_cert_base(name)
         crt, key = f'{base}/{name}/{name}.crt', f'{base}/{name}/{name}.key'
         for _ in range(max(1, int(wait_s / 5))):
@@ -58124,38 +58174,7 @@ paths:
                 _caddy_regenerate_if_fqdn()
                 plog("✓ Caddy regenerated — /hls-proxy now matches the HTTPS HLS backend")
                 # Create cert-sync script on infra-TAK host for renewals
-                rcfg = deploy_cfg.get('remote', {})
-                ssh_user = rcfg.get('ssh_user', 'root')
-                ssh_port = int(rcfg.get('ssh_port', 22))
-                ssh_key  = (rcfg.get('ssh_key_path') or '').strip()
-                ssh_key_expanded = os.path.expanduser(ssh_key) if ssh_key else ''
-                if not (ssh_key_expanded and os.path.exists(ssh_key_expanded)):
-                    ssh_key_expanded = ''
-                # ops #645 W2 part 2b: scripts/guarddog/mediamtx-cert-sync.sh. The console
-                # names the domain and where to send; root's script finds the cert and key
-                # in Caddy's store itself (it used to get both paths from here, so a console
-                # foothold could make root send any file to any host).
-                _makedirs_priv('/opt/tak-guarddog', exist_ok=True)
-                _cs_ok = True
-                try:
-                    _gd_install_script('mediamtx-cert-sync.sh', _gd_template('mediamtx-cert-sync.sh'), {
-                        'MTX_DOMAIN_PLACEHOLDER': mtx_domain,
-                        'MTX_HOST_PLACEHOLDER': str(host),
-                        'MTX_USER_PLACEHOLDER': str(ssh_user),
-                        'MTX_PORT_PLACEHOLDER': str(ssh_port),
-                        'MTX_KEYFILE_PLACEHOLDER': ssh_key_expanded,
-                    })
-                except BrokerError as _cs_e:
-                    _cs_ok = False
-                    plog(f"⚠ Cert renewal sync not installed: {_cs_e}")
-                    plog("  The cert was copied now; Deploy again after a renewal to copy it again")
-                if _cs_ok:
-                    svc = "[Unit]\nDescription=Sync MediaMTX SSL certs to remote host\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/mediamtx-cert-sync.sh\n"
-                    timer = "[Unit]\nDescription=Sync MediaMTX certs daily\n\n[Timer]\nOnCalendar=daily\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
-                    _write_priv('/etc/systemd/system/mediamtx-cert-sync.service', svc)
-                    _write_priv('/etc/systemd/system/mediamtx-cert-sync.timer', timer)
-                    _run_priv_chain([['systemctl', 'daemon-reload'], ['systemctl', 'enable', '--now', 'mediamtx-cert-sync.timer']], 'and')
-                    plog("✓ Cert renewal sync timer installed (daily)")
+                _mediamtx_remote_cert_sync_install(deploy_cfg, host, mtx_domain, plog)
             else:
                 plog("⚠ Failed to copy certs to remote — RTSPS not configured")
         else:

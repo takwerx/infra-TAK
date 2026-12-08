@@ -248,6 +248,8 @@ class Host:
         self.log = []
         self.cache_ready = False
         self.custom_expired = False
+        self.install_calls = []
+        self.install_ok = True
         self.started_service = 0
         self.settings = {'fqdn': 'ops.example.gov', 'ssl_mode': 'custom'}
         self.settings.update(settings or {})
@@ -326,16 +328,24 @@ class Host:
             _run_priv_chain=run_priv_chain, _sudo_wrap=lambda a: a,
             _caddy_acme_cert_base=lambda d=None: '/acme',
             _caddy_cert_pair_ready=lambda c, k: h.cache_ready,
+            _mediamtx_remote_cert_sync_install=lambda cfg, host, name, log: h._install(name),
         )
         # the real subprocess is needed for the certificate checks inside the converge
         ns['subprocess'] = types.SimpleNamespace(run=sub_run)
         return ns
 
+    def _install(self, name):
+        self.install_calls.append(name)
+        if self.install_ok:
+            self.unit_exists = True            # the install made the units; the timer is enabled with them
+        return self.install_ok
+
     def converge(self):
         return self.ns()['_mediamtx_converge_remote_custom_tls'](lambda m: self.log.append(m))
 
-    def automatic(self, wait_s=120):
-        return self.ns()['_mediamtx_remote_back_to_automatic'](lambda m: self.log.append(m), wait_s)
+    def automatic(self, wait_s=120, install_missing=False):
+        return self.ns()['_mediamtx_remote_back_to_automatic'](lambda m: self.log.append(m), wait_s,
+                                                                install_missing)
 
 
 def _pem(path):
@@ -582,6 +592,74 @@ def test_a_daily_sync_that_is_already_on_is_left_alone_at_every_console_start(ce
     h.timer_enabled = True
     assert h.automatic().startswith('skipped')
     assert h.timer == [] and h.started_service == 0
+
+
+def test_switch_back_installs_the_daily_sync_for_a_host_that_was_deployed_in_custom_mode(certs):
+    """A host deployed in custom mode never got the timer. Without it the uploaded certificate on the
+    host is never replaced by Caddy's and runs out."""
+    h = Host(certs, settings={'ssl_mode': 'fqdn'})
+    h.unit_exists = False
+    h.cache_ready = True
+    assert h.automatic(install_missing=True) == 'synced'
+    assert h.install_calls == [DOMAIN] and h.started_service == 1
+
+
+def test_switch_back_says_so_when_the_daily_sync_cannot_be_installed(certs):
+    h = Host(certs, settings={'ssl_mode': 'fqdn'})
+    h.unit_exists, h.install_ok = False, False
+    assert h.automatic(install_missing=True).startswith('failed')
+    assert h.started_service == 0
+
+
+def test_a_console_start_never_installs_a_daily_sync_by_itself(certs):
+    h = Host(certs, settings={'ssl_mode': 'fqdn'})
+    h.unit_exists = False
+    assert h.automatic().startswith('skipped') and h.install_calls == []
+
+
+def test_the_switch_itself_asks_for_the_install_and_the_start_does_not():
+    assert 'install_missing=True' in _fn('caddy_set_ssl_mode')
+    assert 'install_missing' not in _fn('_startup_converge_mediamtx_remote_cert')
+
+
+def test_the_remote_deploy_installs_the_sync_through_the_same_helper_as_before_the_change():
+    deploy = APP[APP.index('Step 8/8: SSL Certificates (remote)'):APP.index('ops #1149: the stream certificate is on the host now')]
+    assert '_mediamtx_remote_cert_sync_install(deploy_cfg, host, mtx_domain, plog)' in deploy
+    helper = _fn('_mediamtx_remote_cert_sync_install')
+    for ph in ('MTX_DOMAIN_PLACEHOLDER', 'MTX_HOST_PLACEHOLDER', 'MTX_USER_PLACEHOLDER', 'MTX_PORT_PLACEHOLDER',
+               'MTX_KEYFILE_PLACEHOLDER'):
+        assert ph in helper
+    assert "'enable', '--now', 'mediamtx-cert-sync.timer'" in helper and 'OnCalendar=daily' in helper
+
+
+def test_the_install_helper_fills_the_script_writes_both_units_and_enables_the_timer(tmp_path):
+    calls = {'units': {}, 'chain': None, 'script': None, 'log': []}
+
+    class BrokerError(Exception):
+        pass
+
+    def gd_install(name, tpl, vals):
+        calls['script'] = (name, dict(vals))
+    ns = {'os': os, 'BrokerError': BrokerError, '_makedirs_priv': lambda p, exist_ok=True: None,
+          '_gd_install_script': gd_install, '_gd_template': lambda n: 'tpl',
+          '_write_priv': lambda p, c, *a, **k: calls['units'].__setitem__(p, c),
+          '_run_priv_chain': lambda cmds, mode='and', **k: calls.__setitem__('chain', cmds)}
+    exec(_src('_mediamtx_remote_cert_sync_install'), ns)
+    cfg = {'remote': {'ssh_user': 'fiops', 'ssh_port': 2222, 'ssh_key_path': str(tmp_path / 'nokey')}}
+    assert ns['_mediamtx_remote_cert_sync_install'](cfg, HOST, DOMAIN, calls['log'].append) is True
+    assert calls['script'][1] == {'MTX_DOMAIN_PLACEHOLDER': DOMAIN, 'MTX_HOST_PLACEHOLDER': HOST,
+                                  'MTX_USER_PLACEHOLDER': 'fiops', 'MTX_PORT_PLACEHOLDER': '2222',
+                                  'MTX_KEYFILE_PLACEHOLDER': ''}
+    assert set(calls['units']) == {'/etc/systemd/system/mediamtx-cert-sync.service',
+                                   '/etc/systemd/system/mediamtx-cert-sync.timer'}
+    assert calls['chain'] == [['systemctl', 'daemon-reload'], ['systemctl', 'enable', '--now', 'mediamtx-cert-sync.timer']]
+
+    def refuse(*a, **k):
+        raise BrokerError('denied')
+    ns['_gd_install_script'] = refuse
+    calls['units'].clear()
+    assert ns['_mediamtx_remote_cert_sync_install'](cfg, HOST, DOMAIN, calls['log'].append) is False
+    assert calls['units'] == {}, 'no unit is written when the script could not be installed'
 
 
 @pytest.mark.parametrize('what', ['custom', 'no_unit', 'local'])
