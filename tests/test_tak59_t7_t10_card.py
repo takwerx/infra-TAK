@@ -120,7 +120,8 @@ def test_no_upgrade_card_without_a_59_package_or_while_the_stop_holds_or_below_5
 def test_update_now_never_offers_59_by_itself():
     # the card is only data; nothing in it starts a run, and the upgrade route asks the admin password
     body = _seg('takserver_59_upgrade')
-    assert '_require_admin_password()' in body and body.index('_require_admin_password()') < body.index('takserver_update()')
+    assert "app.view_functions['takserver_update']()" in body
+    assert '_require_admin_password()' in body and body.index('_require_admin_password()') < body.index("view_functions['takserver_update']")
 
 
 def test_a_two_server_pair_is_told_core_first_then_database_and_no_button_for_the_way_back(tmp_path):
@@ -204,8 +205,8 @@ def _repair(java=(17, 25, 17), schema=106, snap_ok=True, ensure_ok=True, schema_
         return {'default': java[0], 'running': (runs.pop(0) if len(runs) > 1 else runs[0]), 'pinned': java[2]} \
             if calls.count('restart') else {'default': java[0], 'running': java[1], 'pinned': java[2]}
 
-    def _run(cmd, **kw):
-        calls.append('restart' if 'restart' in cmd else ('stop' if 'stop' in cmd else 'other'))
+    def _systemctl(action):
+        calls.append(action)
         return types.SimpleNamespace(returncode=0, stdout='', stderr='')
 
     ns = _ns(VER + ['_TAK59', '_tak59_problems', 'run_takserver_59_repair'],
@@ -214,9 +215,9 @@ def _repair(java=(17, 25, 17), schema=106, snap_ok=True, ensure_ok=True, schema_
              _get_tak_deployment_config=lambda s: {}, load_settings=lambda: {'tak_snapshots': []},
              save_settings=lambda s: None, _tak59_java_facts=_facts, _tak58_schema_version=lambda: state['sv'],
              _tak_snapshot=_snapshot, _tak_ensure_java=lambda v, say: (calls.append('java') or ensure_ok),
-             _tak_systemctl=lambda a: a, _tak58_run_setup_db=_setup,
+             _tak59_systemctl=_systemctl, _tak58_run_setup_db=_setup,
              _pin_takserver_jvm=lambda say, version=None: calls.append('pin'),
-             subprocess=types.SimpleNamespace(run=_run), time=types.SimpleNamespace(sleep=lambda s: None), print=lambda *a, **k: None)
+             time=types.SimpleNamespace(sleep=lambda s: None), print=lambda *a, **k: None)
     ns['run_takserver_59_repair']()
     return ns['upgrade_status'], calls, log
 
@@ -261,8 +262,7 @@ def test_rollback_order_is_java_17_then_stop_then_older_package_then_pin_then_th
     ns = _ns(VER + ['run_takserver_59_rollback'], _TAK59=(5, 9), UPLOAD_DIR=str(tmp_path), _rollback_log=rl,
              _rollback_status={}, datetime=__import__('datetime').datetime, print=lambda *a, **k: None,
              _tak_ensure_java_major=lambda m, say: (calls.append('java%d' % m) or True),
-             _tak_systemctl=lambda a: calls.append(a) or 'true',
-             subprocess=types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(returncode=0, stdout='', stderr='')),
+             _tak59_systemctl=lambda a: calls.append(a) or types.SimpleNamespace(returncode=0),
              _tak59_install_older_package=lambda p, plog: (calls.append('install') or True),
              _pin_takserver_jvm=lambda plog, version=None: calls.append('pin:' + str(version)),
              _tak_rollback=lambda label, plog: (calls.append('restore:' + label) or (True, None)))
@@ -270,6 +270,7 @@ def test_rollback_order_is_java_17_then_stop_then_older_package_then_pin_then_th
                                                                   basename=os.path.basename))
     ns['run_takserver_59_rollback']('snap-1', PKG58)
     assert calls == ['java17', 'stop', 'install', 'pin:5.8', 'restore:snap-1']
+    assert 'shell=True' not in _seg('run_takserver_59_rollback') + _seg('run_takserver_59_repair')
     assert ns['_rollback_status']['complete'] is True
 
 
