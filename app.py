@@ -114170,7 +114170,12 @@ def _tak59_rollback_target(installed_mm, older_staged):
         snap_mm = _tak_artifact_version('takserver_' + str(sn.get('tak_version') or ''))
         if not snap_mm or snap_mm >= _TAK59 or snap_mm < _TAK59_OLDEST_UPGRADE or not sn.get('db_dump'):
             continue
-        pkg = next((f for f in older_staged if _tak_artifact_version(f) == snap_mm), None)
+        same_series = [f for f in older_staged if _tak_artifact_version(f) == snap_mm]
+        # The release the snapshot was taken on wins ("5.8-RELEASE84" and not the "5.8-RELEASE104" file that
+        # sorts first by name; seen on a box that held both, fi-20261208-220638). Else any file of that series.
+        tv = str(sn.get('tak_version') or '')
+        pkg = next((f for f in same_series if tv and re.search(re.escape(tv) + r'(?!\d)', f)), None) \
+            or (same_series[0] if same_series else None)
         if pkg:
             return {'label': sn.get('label'), 'taken_at': sn.get('taken_at'), 'from': str(sn.get('tak_version')),
                     'package': pkg}

@@ -205,6 +205,19 @@ def test_the_rollback_card_needs_the_snapshot_and_the_older_package(tmp_path):
     assert _state(tmp_path / 'f', '5.9-RELEASE24', [PKG58], snaps=[SNAP], mode='two_server') is None
 
 
+def test_the_rollback_installs_the_release_the_snapshot_was_taken_on_when_two_of_that_series_are_uploaded(tmp_path):
+    # RELEASE104 sorts before RELEASE84 by name; the card said "Roll back to 5.8-RELEASE84" and installed 104
+    # (fi-20261208-220638). The exact release must win, whatever the order of the names.
+    r84, r104 = 'takserver_5.8-RELEASE84_all.deb', 'takserver_5.8-RELEASE104_all.deb'
+    st = _state(tmp_path / 'a', '5.9-RELEASE24', [r104, r84], snaps=[dict(SNAP, tak_version='5.8-RELEASE84')])
+    assert st['rollback']['package'] == r84
+    st = _state(tmp_path / 'b', '5.9-RELEASE24', [r104, r84], snaps=[dict(SNAP, tak_version='5.8-RELEASE104')])
+    assert st['rollback']['package'] == r104
+    # RELEASE84 must not match a RELEASE840 file; with no exact file the same series still gives a way back
+    st = _state(tmp_path / 'c', '5.9-RELEASE24', ['takserver_5.8-RELEASE840_all.deb'], snaps=[dict(SNAP, tak_version='5.8-RELEASE84')])
+    assert st['rollback']['package'] == 'takserver_5.8-RELEASE840_all.deb'
+
+
 def test_the_rollback_package_must_be_the_release_the_snapshot_was_taken_on(tmp_path):
     other = 'takserver_5.7-RELEASE43_all.deb'
     assert _state(tmp_path, '5.9-RELEASE24', [other], snaps=[SNAP]) is None
