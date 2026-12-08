@@ -393,58 +393,66 @@ else
   fi
 fi
 
+# ── 4-7. Start TAK Portal, CloudTAK, Node-RED, MediaMTX ──
+# ops #1877 (AJ, Dec 8, 2026: the reboot rule is 10 minutes and test6 took 10.6). Until 10.4.14
+# the gaps here were 10 + (30, 15) + (30, 15) + (10, 5) s = 115 s of sleeping, one module at
+# a time, after the client gate had already opened. test6 boot, Dec 8: gate open at +8:04, last
+# module up at +10:30; nothing in these four waits for Authentik or for the next module, only the
+# firewall churn of a Docker start (e2468153, Apr 10: keep CloudTAK and Node-RED from touching
+# TAK's connections together). A gap of 10 to 15 s keeps them apart in time; 30 s did not buy
+# more. Order is kept: TAK Portal (part of the critical trio) first, then CloudTAK, Node-RED,
+# MediaMTX last.
+_GAP_PORTAL=10        # TAK Portal started, settle before the heavier stacks
+_GAP_CLOUDTAK=15      # CloudTAK compose up, settle before Node-RED
+_GAP_NODERED=5        # Node-RED compose up, settle before MediaMTX
+_GAP_MEDIAMTX=5       # MediaMTX start, settle before the active check
+
 # ── 4. Start TAK Portal ──
 if type gd_hands_off >/dev/null 2>&1 && gd_hands_off takportal; then
   _log "TAK Portal is set to hands off — not starting it"
 elif docker ps -a --format '{{.Names}}' 2>/dev/null | grep -q '^tak-portal$'; then
   _log "Starting TAK Portal..."
   docker start tak-portal 2>/dev/null
-  sleep 10
+  sleep $_GAP_PORTAL
   _log "TAK Portal started"
 else
   _log "TAK Portal not found, skipping"
 fi
 
 # ── 5. Start CloudTAK ──
-# Stagger Docker starts to avoid iptables churn that disrupts TAK Server connections
-# v10.1.44 (W2): $HOME is EMPTY in a systemd unit — never resolve the stack
-# dir from it alone. gd_find_stack_dir() asks the container itself first.
+# $HOME is EMPTY in a systemd unit — never resolve the stack dir from it alone
+# (v10.1.44, W2): gd_find_stack_dir() asks the container itself first.
 CT_DIR="$(gd_find_stack_dir CloudTAK cloudtak-api-1)"
 
 if type gd_hands_off >/dev/null 2>&1 && gd_hands_off cloudtak; then
   _log "CloudTAK is set to hands off — not starting it"
 elif [ -n "$CT_DIR" ]; then
-  _log "Starting CloudTAK (30s stagger to protect TAK connections)..."
-  sleep 30
+  _log "Starting CloudTAK..."
   cd "$CT_DIR" && docker compose up -d 2>/dev/null
-  sleep 15
+  sleep $_GAP_CLOUDTAK
   _log "CloudTAK started"
 else
   _log "CloudTAK not installed, skipping"
 fi
 
 # ── 6. Start Node-RED ──
-# v10.1.44 (W2): $HOME is EMPTY in a systemd unit — never resolve the stack
-# dir from it alone. gd_find_stack_dir() asks the container itself first.
 NR_DIR="$(gd_find_stack_dir node-red nodered)"
 
 if [ -n "$NR_DIR" ]; then
-  _log "Starting Node-RED (30s stagger to protect TAK connections)..."
-  sleep 30
+  _log "Starting Node-RED..."
   cd "$NR_DIR" && docker compose up -d 2>/dev/null
-  sleep 15
+  sleep $_GAP_NODERED
   _log "Node-RED started"
 else
   _log "Node-RED not installed, skipping"
 fi
 
 # ── 7. Start MediaMTX ──
-# MediaMTX is systemd-native (no Docker iptables impact), shorter stagger is fine
+# MediaMTX is systemd-native (no Docker firewall changes).
 if systemctl list-unit-files mediamtx.service &>/dev/null; then
   _log "Starting MediaMTX..."
-  sleep 10
   systemctl start mediamtx 2>/dev/null
-  sleep 5
+  sleep $_GAP_MEDIAMTX
   if systemctl is-active --quiet mediamtx 2>/dev/null; then
     _log "MediaMTX running"
   else
