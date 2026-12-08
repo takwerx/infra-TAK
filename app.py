@@ -114045,7 +114045,11 @@ _TAK59_OLDEST_UPGRADE = (5, 6)          # support policy (AJ, Dec 5, 2026): 5.6 
 def _tak59_systemctl(action):
     """`systemctl <action> takserver` on a NATIVE box (repair and roll back never run on Docker), as an argv
     through the privilege broker: no shell."""
-    return subprocess.run(_sudo_wrap(['systemctl', action, 'takserver']), capture_output=True, text=True, timeout=180)
+    if action == 'stop':
+        return subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True, timeout=180)
+    if action == 'restart':
+        return subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, text=True, timeout=180)
+    raise ValueError('unsupported action: %r' % (action,))
 
 
 def _tak59_stop_lifted():
@@ -114361,8 +114365,10 @@ def _tak59_install_older_package(pkg_path, plog):
     else:
         cmd = ['apt-get', 'install', '-y', '--allow-downgrades', pkg_path]
     try:
+        # TAKWERX_BROKER_TIMEOUT: a package install can run past the broker's 600 s default (ops #160).
         r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=3600,
-                           env=dict(os.environ, DEBIAN_FRONTEND='noninteractive', NEEDRESTART_MODE='l'))
+                           env=dict(os.environ, DEBIAN_FRONTEND='noninteractive', NEEDRESTART_MODE='l',
+                                    TAKWERX_BROKER_TIMEOUT='3600'))
     except Exception as e:
         plog(f"  {str(e)[:160]}")
         return False
