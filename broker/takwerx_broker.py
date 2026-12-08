@@ -4903,6 +4903,118 @@ def _do_tak58_upgrade_db(req):
     return _do_tak58_script(req, _TAK58_UPGRADE_DB, 'tak58_upgrade_db')
 
 
+# ── TAK Server Java default (infra-TAK 10.5.0 T1) ───────────────────────────
+# TAK Server 5.9 needs Java 25. Its package scripts, db scripts and SchemaManager run a BARE
+# `java`, so the box-wide `java` alternative must already point at Java 25 when the package
+# installs; with Java 17 as the default the schema step dies (class file version 69) and the
+# installer still prints "Database updated" (ops #1816). Rolling back to 5.8 sets it to 17.
+#
+# The grant is narrow on purpose. A generic `update-alternatives --set java <path>` would let
+# anything that reaches the console point the system java at any file, so it stays off
+# EXEC_ALLOW. This op takes ONE field, a major version from a fixed set, and the broker picks
+# the path itself:
+#   * only a path ALREADY REGISTERED as a `java` alternative by the distro's packages,
+#   * only the distro OpenJDK layout /usr/lib/jvm/java-<major>-openjdk*/bin/java,
+#   * the resolved file must be root-owned, not group/world-writable, a regular file, and
+#     under /usr/lib/jvm/,
+#   * and it must report that major in `java -version` before it is made the default.
+_TAK_JAVA_MAJORS = (17, 25)
+_JVM_ROOT = '/usr/lib/jvm/'
+
+
+def _tak_java_family():
+    return 'debian' if os.path.exists('/etc/debian_version') else 'rhel'
+
+
+def _tak_java_registered():
+    """Paths registered as `java` alternatives on this box (read-only query)."""
+    if _tak_java_family() == 'debian':
+        tool = shutil.which('update-alternatives', path=BROKER_TRUSTED_PATH)
+        argv = [tool, '--list', 'java'] if tool else None
+    else:
+        tool = shutil.which('alternatives', path=BROKER_TRUSTED_PATH)
+        argv = [tool, '--display', 'java'] if tool else None
+    if not argv:
+        return []
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    except Exception:
+        return []
+    out = []
+    for line in (r.stdout or '').splitlines():
+        tok = line.strip().split(' ', 1)[0] if line.strip().startswith('/') else ''
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _tak_java_major_of(jbin):
+    try:
+        r = subprocess.run([jbin, '-version'], capture_output=True, text=True, timeout=30,
+                           env={'PATH': BROKER_TRUSTED_PATH})
+    except Exception:
+        return None
+    m = re.search(r'version "(\d+)', (r.stderr or '') + (r.stdout or ''))
+    return int(m.group(1)) if m else None
+
+
+def _tak_java_pick(major):
+    """The registered distro OpenJDK `java` for this major that is safe to make the default,
+    or (None, why)."""
+    pat = re.compile(r'^/usr/lib/jvm/java-%d-openjdk[^/]*/(?:jre/)?bin/java$' % major)
+    why = f'no Java {major} is registered as a java alternative (is its package installed?)'
+    for path in _tak_java_registered():
+        if not pat.match(path):
+            continue
+        real = os.path.realpath(path)
+        if not real.startswith(_JVM_ROOT):
+            why = f'{path} resolves outside {_JVM_ROOT}'
+            continue
+        try:
+            st = os.lstat(real)
+        except OSError:
+            why = f'{path} does not exist'
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            why = f'{real} is not a root-owned, non-writable regular file'
+            continue
+        if _tak_java_major_of(real) != major:
+            why = f'{real} does not report Java {major}'
+            continue
+        return path, ''
+    return None, why
+
+
+def _check_tak_java_default(req):
+    extra = set(req) - {'op', 'major', 'timeout'}
+    if extra:
+        raise Denied('tak_java_default: unexpected fields: ' + ', '.join(sorted(extra)))
+    major = req.get('major')
+    if isinstance(major, bool) or not isinstance(major, int) or major not in _TAK_JAVA_MAJORS:
+        raise Denied(f'tak_java_default: major must be one of {_TAK_JAVA_MAJORS}: {major!r}')
+    return True
+
+
+def _do_tak_java_default(req):
+    _check_tak_java_default(req)
+    major = req['major']
+    path, why = _tak_java_pick(major)
+    if not path:
+        return {'ok': False, 'error': why}
+    tool = shutil.which('update-alternatives' if _tak_java_family() == 'debian' else 'alternatives',
+                        path=BROKER_TRUSTED_PATH)
+    if not tool:
+        return {'ok': False, 'error': 'alternatives tool not found on trusted PATH'}
+    try:
+        r = subprocess.run([tool, '--set', 'java', path], capture_output=True, text=True, timeout=60)
+    except Exception as e:
+        return {'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}
+    if r.returncode != 0:
+        return {'ok': False, 'error': ((r.stderr or r.stdout) or '').strip()[:300],
+                'returncode': r.returncode}
+    return {'ok': True, 'path': path, 'returncode': 0}
+
+
 def _do_tak58_setup_db(req):
     return _do_tak58_script(req, _TAK58_SETUP_DB, 'tak58_setup_db')
 
@@ -7617,6 +7729,8 @@ def _evaluate(req):
             _check_tak58_upgrade_db(req)
         elif op == 'tak58_setup_db':
             _check_tak58_setup_db(req)
+        elif op == 'tak_java_default':
+            _check_tak_java_default(req)    # 10.5.0 T1
         elif op == 'java_cacerts_sync':
             _check_java_cacerts_sync(req)
         elif op == 'certifi_upgrade':
@@ -7751,7 +7865,7 @@ def _dispatch(req, peer):
         verdict, reason = _evaluate(inner)
         return {'ok': True, 'verdict': verdict, 'reason': reason, 'enforce': ENFORCE}
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
-              'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'java_cacerts_sync', 'certifi_upgrade',
+              'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
@@ -7778,6 +7892,8 @@ def _dispatch(req, peer):
             summary = _TAK58_UPGRADE_DB
         elif op == 'tak58_setup_db':
             summary = _TAK58_SETUP_DB
+        elif op == 'tak_java_default':
+            summary = f"java -> {str(req.get('major'))[:8]}"
         elif op == 'gd_render':
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]} keys={','.join(sorted(map(str, req.get('values') or {})))[:200]}"
         elif op == 'gd_remove':
@@ -7812,6 +7928,8 @@ def _dispatch(req, peer):
             return _do_tak58_upgrade_db(req)
         if op == 'tak58_setup_db':
             return _do_tak58_setup_db(req)
+        if op == 'tak_java_default':
+            return _do_tak_java_default(req)
         if op == 'java_cacerts_sync':
             return _do_java_cacerts_sync(req)
         if op == 'certifi_upgrade':

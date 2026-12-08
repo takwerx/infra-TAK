@@ -47,6 +47,8 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_fedhub_rotate_ca_twice_ops865 as base  # noqa: E402
 
+from tak59_stubs import merge_tak59
+
 APP = base.APP
 TREE = base.TREE
 
@@ -192,6 +194,7 @@ class Update(base.Hub):
         for n, f in funcs.items():
             if n != '_fedhub_run_remote_package_install':
                 exec(f, ns)
+        merge_tak59(ns)          # 10.5.0 T1/T2 helpers
         exec(src, ns)
         self.status.update({'running': True, 'complete': False, 'error': False})
         ns['_fedhub_run_remote_package_install'](self.log, self.status, phase_label=phase)

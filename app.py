@@ -16657,6 +16657,10 @@ def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=N
     if db_pkg_path and db_password:
         schema_cmd, schema_stdin = _schema_manager_upgrade_sh(db_port, db_password, tail=8)
         _, scout = _ssh_probe(s1, schema_cmd, timeout=240, stdin_data=schema_stdin)
+        _why = _tak_schema_output_failure(scout)                            # 10.5.0 T2
+        if _why:
+            log.append('Server One: ' + _why)
+            return False, log, ''
         if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
             log.append('TAK schema built on Server One (SchemaManager upgrade).')
         else:
@@ -18336,8 +18340,16 @@ def takserver_two_server_deploy_server_one():
         if not ok_ver:
             return jsonify({'success': False, 'error': ver_err}), 400
 
+    # 10.5.0 T1: Server One runs SchemaManager with its default java; 5.9 needs Java 25 there
+    # before the database package installs.
+    _j_log = []
+    if not _tak_ensure_java_remote(s1, db_pkg, _j_log.append):
+        return jsonify({'success': False, 'error': 'Java 25 could not be made the default java on '
+                        'Server One. Nothing was installed there.', 'log': _j_log}), 400
     res = _setup_server_one(s1, core_ip, db_port,
                             db_pkg_path=local_deb, db_pkg_name=db_pkg)
+    if _j_log and isinstance(res[1], list):
+        res[1][:0] = _j_log
     # Failure paths return 3-tuples; success returns a 4th element: the DB TLS root cert PEM.
     ok, log, db_password = res[0], res[1], res[2]
     tls_pem = res[3] if len(res) > 3 else ''
@@ -18466,8 +18478,12 @@ def takserver_two_server_deploy_server_two():
         run_cmd('dnf -q -y module disable postgresql 2>&1', check=False, quiet=True)
         run_cmd('dnf install -y java-17-openjdk-devel 2>&1', check=False, quiet=True)
         run_cmd('dnf config-manager --set-enabled crb 2>&1', check=False, quiet=True)
+        if not _tak_ensure_java(core_pkg, log.append):         # 10.5.0 T1
+            return jsonify({'success': False, 'error': 'Java is not ready for this TAK Server '
+                            'package on Server Two. Nothing was installed.', 'log': log}), 400
         _core_ok = run_cmd(f'cd {UPLOAD_DIR} && dnf install -y ./{core_pkg} --setopt=clean_requirements_on_remove=false 2>&1', "Installing takserver-core (dnf)...")
-        run_cmd(f'alternatives --set java java-17-openjdk.{_pg_arch} 2>/dev/null; true', check=False, quiet=True)
+        if _tak_required_java(core_pkg) < 25:                   # 5.9 keeps its Java 25 default
+            run_cmd(f'alternatives --set java java-17-openjdk.{_pg_arch} 2>/dev/null; true', check=False, quiet=True)
         # Idempotency: dnf exits non-zero on a re-install ("Transaction test error" when the
         # package is already present) or on a postinstall-scriptlet hiccup, even though the
         # package files installed fine. Don't hard-fail (which also SKIPS the JDBC patch below)
@@ -18484,6 +18500,9 @@ def takserver_two_server_deploy_server_two():
         if not _core_ok:
             return jsonify({'success': False, 'error': 'Core package install (dnf) failed on Server Two — check the deploy log for the dnf error.', 'log': log}), 400
     else:
+        if not _tak_ensure_java(core_pkg, log.append):         # 10.5.0 T1
+            return jsonify({'success': False, 'error': 'Java is not ready for this TAK Server '
+                            'package on Server Two. Nothing was installed.', 'log': log}), 400
         try:
             # --allow-downgrades: installing an OLDER core than the box currently has is a
             # downgrade, and apt refuses with "Packages were downgraded and -y was used
@@ -38350,6 +38369,17 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             f'cd /tmp && sudo apt-get update -qq && '
             f'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y {fnq}'
         )
+        # 10.5.0 T1: Federation Hub 5.9 needs Java 25 as the default java on its host before
+        # the package installs (5.8 and older: no change).
+        if _tak_required_java(deb_fn) >= 25:
+            plog('━━━ Java for Federation Hub ━━━')
+            _j_ok = (_tak_ensure_java_remote(remote, deb_fn, plog, product='Federation Hub',
+                                             where='the hub host') if is_remote
+                     else _tak_ensure_java(deb_fn, plog, product='Federation Hub'))
+            if not _j_ok:
+                plog('✗ Stopped before the package install: Java is not ready. Federation Hub is unchanged.')
+                status_dict.update({'running': False, 'complete': True, 'error': True})
+                return
         plog('━━━ apt-get install ━━━')
         target_label = 'remote host' if is_remote else 'this machine'
         plog(f'This step installs Federation Hub on the {target_label}.')
@@ -111128,21 +111158,35 @@ def _tak58_heal_md5_scram(say):
     return True
 
 
-def _tak58_run_setup_db(timeout_sec=3600):
-    """Run TAK's takserver-setup-db.sh (which runs SchemaManager). Returns exit code."""
+def _tak58_run_setup_db(timeout_sec=3600, say=None):
+    """Run TAK's takserver-setup-db.sh (which runs SchemaManager). Returns exit code.
+
+    10.5.0 T2: the script prints "Database updated" and exits 0 even when SchemaManager could
+    not run on the box's Java (ops #1816). Its output is read: a Java failure there is returned
+    as exit 1 and, with `say`, named."""
     script = '/opt/tak/db-utils/takserver-setup-db.sh'
     if not os.path.exists(script):
         return 127
+    out = ''
     if _broker_should_route() and _broker_available():
         try:
             resp = _broker_request({'op': 'tak58_setup_db', 'timeout': timeout_sec},
                                    timeout=timeout_sec + 60)
-            return int(resp.get('returncode') or (0 if resp.get('ok') else 1))
+            rc = int(resp.get('returncode') or (0 if resp.get('ok') else 1))
+            out = str(resp.get('output') or '')
         except Exception:
             return 1
-    r = subprocess.run(_sudo_wrap(['sh', script]), capture_output=True, text=True,
-                       timeout=timeout_sec)
-    return r.returncode
+    else:
+        r = subprocess.run(_sudo_wrap(['sh', script]), capture_output=True, text=True,
+                           timeout=timeout_sec)
+        rc = r.returncode
+        out = (r.stdout or '') + (r.stderr or '')
+    why = _tak_schema_output_failure(out)
+    if why:
+        if say:
+            say('✗ ' + why)
+        return rc or 1
+    return rc
 
 
 # -- 5.8 container migration: export/import between two live DB containers ---
@@ -111735,9 +111779,11 @@ def run_takserver_58_container_migration(zip_path, log=None, status=None):
             return fail('Could not read schema_version from the new database — cannot confirm '
                         'the 5.8 schema exists, so refusing to import into it.',
                         _note)
-        if sv < _TAK58_MIN_SCHEMA_VERSION:
-            return fail(f'The new database did not build the 5.8 schema (schema_version {sv}) — '
-                        f'importing data into a pre-5.8 schema would corrupt it.',
+        _need_sv = max(_TAK58_MIN_SCHEMA_VERSION, _tak_min_schema_version(zip_path))   # 10.5.0 T2
+        if sv < _need_sv:
+            return fail(f'The new database did not build the schema this TAK Server needs '
+                        f'(schema_version {sv}, needs >= {_need_sv}) — importing data into an '
+                        f'older schema would corrupt it.',
                         _note)
         _say(f'  New database: PostgreSQL {TAK_PG_MAJOR}, schema_version {sv}.')
         _tak58_container_resume_write(export_path, phase='rebuilt')
@@ -111836,19 +111882,29 @@ def _tak58_run_upgrade_db(timeout_sec=6 * 3600, log=None):
             _L('  ' + line)
         if not resp.get('ok') and resp.get('error'):
             _L('  %s' % str(resp.get('error'))[:300])
-        return int(resp.get('returncode') or (0 if resp.get('ok') else 1))
+        _rc = int(resp.get('returncode') or (0 if resp.get('ok') else 1))
+        _why = _tak_schema_output_failure(resp.get('output') or '')      # 10.5.0 T2
+        if _why:
+            _L('  ✗ ' + _why)
+            return _rc or 1
+        return _rc
     argv = _sudo_wrap(['sh', _TAK58_UPGRADE_DB_SH])
     proc = subprocess.Popen(argv, cwd='/', stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
     if proc.stdout is None:
         return 1
 
+    _seen = []
+
     def _drain():
         # No shebang + bashisms mean dash emits noise on Ubuntu while the script
-        # still works. Noise is not failure — only the exit code decides.
+        # still works. Noise is not failure — the exit code decides, and (10.5.0 T2) a
+        # schema tool that could not run on this Java, which the script hides behind exit 0.
         for line in iter(proc.stdout.readline, ''):
             if line:
                 _L('  ' + line.rstrip('\n'))
+                if _TAK_SCHEMA_JAVA_FAIL_RE.search(line):
+                    _seen.append(line)
 
     t = threading.Thread(target=_drain, daemon=True)
     t.start()
@@ -111859,7 +111915,11 @@ def _tak58_run_upgrade_db(timeout_sec=6 * 3600, log=None):
         t.join(timeout=5)
         raise
     t.join(timeout=5)
-    return proc.returncode if proc.returncode is not None else 1
+    _rc = proc.returncode if proc.returncode is not None else 1
+    if _seen:
+        _L('  ✗ ' + _tak_schema_output_failure(''.join(_seen)))
+        return _rc or 1
+    return _rc
 
 
 # ── ops #902: "service active" and "PostgreSQL 18 serving" do not say the web API came up ──
@@ -111991,6 +112051,8 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
     _status = tak58_status if status is None else status
     def _say(m):
         _log.append(m)
+    # 10.5.0 T2: the schema this package needs (100 for 5.8, 109 for 5.9), never less than 5.8's.
+    _mig_min_sv = max(_TAK58_MIN_SCHEMA_VERSION, _tak_min_schema_version(pkg_path))
 
     # What a failure leaves behind depends on how far we got. Before TAK is stopped
     # nothing changed; after the stop but before the package unpacked, the box is
@@ -112070,6 +112132,12 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
             return fail('Backup failed — refusing to migrate without one. %s'
                         % (bk.get('error') or ''))
         _say('  Backup: %s' % bk.get('snapshot_path'))
+
+        # 10.5.0 T1: the Java this package needs is the default BEFORE TAK stops and the
+        # package installs (5.9: Java 25). Failing here leaves TAK running on its old version.
+        if not _tak_ensure_java(pkg_path, _say):
+            return fail('Java is not ready for this TAK Server package. Nothing was changed '
+                        'on TAK Server; it is still running its previous version.')
 
         # 3. Stop TAK.
         _ver_before = _installed_version()
@@ -112161,15 +112229,20 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
             for _l in ((_smr.stdout or '') + (_smr.stderr or '')).strip().split('\n')[:40]:
                 if _l.strip():
                     _log.append('    %s' % _l.rstrip())
+            # 10.5.0 T2: a schema tool that could not run on this Java is a failure, whatever
+            # else it printed.
+            _why = _tak_schema_output_failure((_smr.stdout or '') + (_smr.stderr or ''))
+            if _why:
+                return fail(_why, wedged=True)
             # Ask the MANAGED instance, never the local one.
             _sv = _tak58_external_schema_version(_mig_edb)
-            if _sv is None or _sv < _TAK58_MIN_SCHEMA_VERSION:
+            if _sv is None or _sv < _mig_min_sv:
                 return fail('The 5.8 schema updates did not apply to the managed database '
                             '(schema_version %s, needed >= %d). TAK Server 5.8 must NOT be run '
                             'against a pre-5.8 schema — it will appear healthy and behave '
                             'incorrectly. See the output above.'
                             % (_sv if _sv is not None else 'unreadable',
-                               _TAK58_MIN_SCHEMA_VERSION), wedged=True)
+                               _mig_min_sv), wedged=True)
             _say('  Managed database now at schema_version %d.' % _sv)
         else:
             # Local cluster: the vendor migration. Bare, per D1.
@@ -112263,13 +112336,13 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
             # The vendor script's exit code is NOT evidence that the schema updated — it
             # exits 0 even when SchemaManager failed to authenticate. Ask the database.
             _sv = _tak58_schema_version()
-            if _sv is not None and _sv < _TAK58_MIN_SCHEMA_VERSION:
+            if _sv is not None and _sv < _mig_min_sv:
                 _say('')
-                _say('The database migrated but the 5.8 schema updates did not apply '
-                     '(schema_version %d). Repairing…' % _sv)
+                _say('The database migrated but the schema updates did not apply '
+                     '(schema_version %d, needs >= %d). Repairing…' % (_sv, _mig_min_sv))
                 _tak58_heal_md5_scram(_say)
                 _sv2 = _tak58_schema_version()
-                if _sv2 is None or _sv2 < _TAK58_MIN_SCHEMA_VERSION:
+                if _sv2 is None or _sv2 < _mig_min_sv:
                     return fail('The 5.8 schema updates could not be applied (schema_version %s). '
                                 'TAK Server 5.8 must NOT be run against a pre-5.8 schema — it will '
                                 'appear healthy and behave incorrectly. See the output above.'
@@ -112513,6 +112586,239 @@ FEDHUB_UNSUPPORTED_MESSAGE = (
     'now (download the newest 5.8 release from tak.gov). We are building the upgrade path to '
     '5.9 and will announce it when it is ready. Nothing was changed on this server.'
 )
+
+
+# ── 10.5.0 T1: the Java a TAK Server release needs, installed and made the default FIRST ──
+# TAK Server 5.9 (and Federation Hub 5.9) need Java 25. Their package scripts, db scripts and
+# SchemaManager run a BARE `java`, so the box-wide default must already be 25 when the package
+# installs. Rocky 9, ops #1816: Java 17 was the default, SchemaManager.jar (class version 69) died
+# with UnsupportedClassVersionError, and the installer still printed "Database updated".
+# Java 25 is in the distro repos on every platform we support (checked Dec 7, 2026):
+# Ubuntu 22.04/24.04 openjdk-25-jdk-headless, Rocky 9 AppStream java-25-openjdk-headless
+# (x86_64 + aarch64). Java 17 is NOT removed: a rollback to 5.8 needs it.
+# 5.8 and older are unchanged: they keep the Java 17 steps the deploy paths already run.
+_TAK_JAVA25_FROM = (5, 9)
+_TAK_JAVA_PKG = {('debian', 25): 'openjdk-25-jdk-headless',
+                 ('rhel', 25): 'java-25-openjdk-headless'}
+_SYSTEM_PATH = '/usr/sbin:/usr/bin:/sbin:/bin'
+
+
+def _tak_version_tuple_of(version):
+    """(major, minor) from a tuple, a 'X.Y[-RELEASEn]' string or a package file name, else None."""
+    if isinstance(version, tuple):
+        return version if len(version) >= 2 else None
+    if not version:
+        return None
+    return _tak_artifact_version(version) or _os_upgrade_tak_version_tuple(str(version))
+
+
+def _tak_required_java(version):
+    """Java major a TAK Server / Federation Hub release needs: 25 for 5.9 and newer, else 17.
+    An unreadable version answers 17, which is what every box ran before 5.9."""
+    t = _tak_version_tuple_of(version)
+    return 25 if t and t >= _TAK_JAVA25_FROM else 17
+
+
+def _java_major_of(jbin='java'):
+    """Major version `jbin -version` reports (with the system PATH, as package scripts see it),
+    or None when it does not run."""
+    try:
+        r = subprocess.run([jbin, '-version'], capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, PATH=_SYSTEM_PATH))
+    except Exception:
+        return None
+    m = re.search(r'version "(\d+)', (r.stderr or '') + (r.stdout or ''))
+    return int(m.group(1)) if m else None
+
+
+def _java_default_major():
+    """Major of the box-wide `java` (what TAK's package scripts and SchemaManager run)."""
+    return _java_major_of('java')
+
+
+def _resolve_java_home(major):
+    """A distro OpenJDK home for this major that is really on the box and really reports it,
+    else None. Globs what exists; never builds a path and trusts it."""
+    import glob as _glob
+    for home in sorted(_glob.glob(f'/usr/lib/jvm/java-{int(major)}-openjdk*')):
+        jbin = os.path.join(home, 'bin', 'java')
+        if os.path.isfile(jbin) and _java_major_of(jbin) == int(major):
+            return home
+    return None
+
+
+def _java_registered_path(major, fam=None):
+    """The distro OpenJDK `java` registered as an alternative for this major, read unprivileged
+    (the same rule the broker's tak_java_default op applies), or ''."""
+    fam = fam or _distro_family()
+    argv = (['update-alternatives', '--list', 'java'] if fam == 'debian'
+            else ['alternatives', '--display', 'java'])
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=15,
+                           env=dict(os.environ, PATH=_SYSTEM_PATH))
+    except Exception:
+        return ''
+    pat = re.compile(r'^/usr/lib/jvm/java-%d-openjdk[^/]*/(?:jre/)?bin/java$' % int(major))
+    for line in (r.stdout or '').splitlines():
+        tok = line.strip().split(' ', 1)[0]
+        if pat.match(tok):
+            return tok
+    return ''
+
+
+def _tak_set_java_default(major):
+    """Make Java `major` (17 or 25) the box-wide default. Returns (ok, path-or-error).
+    A broker console asks the broker's narrow tak_java_default op (it picks the path itself);
+    a root console runs the same `--set` directly."""
+    if _broker_should_route() and _broker_available():
+        try:
+            resp = _broker_request({'op': 'tak_java_default', 'major': int(major)}, timeout=120)
+        except Exception as e:
+            return False, f'broker call failed: {str(e)[:200]}'
+        return bool(resp.get('ok')), str(resp.get('path') or resp.get('error') or '')
+    fam = _distro_family()
+    path = _java_registered_path(major, fam)
+    if not path:
+        return False, f'no Java {major} is registered as a java alternative'
+    alt = 'update-alternatives' if fam == 'debian' else 'alternatives'
+    try:
+        r = subprocess.run(_sudo_wrap([alt, '--set', 'java', path]),
+                           capture_output=True, text=True, timeout=60)
+    except Exception as e:
+        return False, str(e)[:200]
+    if r.returncode != 0:
+        return False, ((r.stderr or r.stdout) or '').strip()[:200]
+    return True, path
+
+
+def _tak_ensure_java(version, say, product='TAK Server'):
+    """T1: before a TAK Server / Federation Hub package installs, make sure the Java that
+    release needs is installed AND is the box-wide default. True when it is (or when the
+    release is 5.8 or older, whose Java 17 steps are unchanged); False means the caller must
+    stop BEFORE installing the package. Never raises."""
+    try:
+        need = _tak_required_java(version)
+        if need < 25:
+            return True
+        t = _tak_version_tuple_of(version)
+        label = f'{product} {t[0]}.{t[1]}' if t else product
+        fam = _distro_family()
+        cur = _java_default_major()
+        if cur == need and _resolve_java_home(need):
+            say(f"✓ Java {need} is installed and is the default ({label} needs it)")
+            return True
+        if not _resolve_java_home(need):
+            pkg = _TAK_JAVA_PKG[(fam if fam == 'debian' else 'rhel', need)]
+            say(f"Installing Java {need} ({pkg}): {label} needs it before its package installs...")
+            ok, _out = _pkg_install(pkg, log_fn=say)
+            if not ok and fam == 'debian':
+                # A box with old package lists may not know openjdk-25 yet (it came through
+                # jammy-updates / noble-updates). Refresh once and try again.
+                subprocess.run(_sudo_wrap(['apt-get', 'update']), capture_output=True,
+                               text=True, timeout=600)
+                ok, _out = _pkg_install(pkg, log_fn=say)
+            if not _resolve_java_home(need):
+                say(f"✗ Java {need} could not be installed ({pkg}). {label} cannot run without it. "
+                    f"Nothing of {product} was installed.")
+                return False
+            say(f"✓ Java {need} installed")
+        ok, detail = _tak_set_java_default(need)
+        cur = _java_default_major()
+        if cur != need:
+            say(f"✗ The box-wide java is Java {cur if cur else 'unknown'}, not {need}"
+                f"{' (' + detail + ')' if detail else ''}. {label}'s package and database scripts run "
+                f"the default java, so the install would fail. Nothing of {product} was installed.")
+            return False
+        say(f"✓ Java {need} is now the default java ({detail}). Java 17 stays installed for a "
+            f"rollback to 5.8.")
+        return True
+    except Exception as e:
+        say(f"✗ Could not prepare Java for {product}: {type(e).__name__}: {str(e)[:200]}")
+        return False
+
+
+def _tak_java_remote_cmd(major):
+    """Shell for a remote host (Server One, a remote Federation Hub): install distro OpenJDK
+    `major` when it is missing, make it the default java, print JAVA_DEFAULT=<java -version>.
+    `major` is an int from a fixed set; nothing caller-supplied reaches the shell."""
+    j = int(major)
+    if j not in (17, 25):
+        raise ValueError(f'unsupported Java major {major!r}')
+    return (
+        f'J={j}; '
+        'if command -v dnf >/dev/null 2>&1; then '
+        '  A=alternatives; L() { alternatives --display java 2>/dev/null; }; '
+        '  I() { sudo dnf -y install java-$J-openjdk-headless >/dev/null 2>&1; }; '
+        'else '
+        '  A=update-alternatives; L() { update-alternatives --list java 2>/dev/null; }; '
+        '  I() { sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openjdk-$J-jdk-headless >/dev/null 2>&1 '
+        '|| { sudo apt-get update -qq >/dev/null 2>&1; '
+        'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openjdk-$J-jdk-headless >/dev/null 2>&1; }; }; '
+        'fi; '
+        'P() { L | grep -oE "^/usr/lib/jvm/java-$J-openjdk[^ /]*/(jre/)?bin/java" | head -1; }; '
+        'X=$(P); [ -n "$X" ] || { I; X=$(P); }; '
+        '[ -n "$X" ] && sudo $A --set java "$X" >/dev/null 2>&1; '
+        'echo "JAVA_PATH=$X"; '
+        'echo "JAVA_DEFAULT=$(PATH=/usr/sbin:/usr/bin:/sbin:/bin java -version 2>&1 | head -1)"'
+    )
+
+
+def _tak_ensure_java_remote(host_cfg, version, say, product='TAK Server', where='Server One'):
+    """T1 for a remote host over SSH (Server One, a remote Federation Hub). Same contract as
+    _tak_ensure_java: True when ready (or 5.8 and older), False means stop before the package."""
+    need = _tak_required_java(version)
+    if need < 25:
+        return True
+    t = _tak_version_tuple_of(version)
+    label = f'{product} {t[0]}.{t[1]}' if t else product
+    say(f"Making Java {need} the default java on {where} ({label} needs it before its package installs)...")
+    try:
+        ok, out = _ssh_probe(host_cfg, _tak_java_remote_cmd(need), timeout=900)
+    except Exception as e:
+        ok, out = False, str(e)
+    m = re.search(r'JAVA_DEFAULT=.*?version "(\d+)', out or '')
+    got = int(m.group(1)) if m else None
+    if got == need:
+        p = re.search(r'JAVA_PATH=(\S+)', out or '')
+        say(f"✓ Java {need} is the default java on {where}" + (f" ({p.group(1)})" if p else ''))
+        return True
+    say(f"✗ {where}: the default java is {('Java %d' % got) if got else 'unreadable'}, not Java {need}. "
+        f"{label} cannot install there. Nothing of {product} was installed on {where}.")
+    for ln in (out or '').strip().splitlines()[-4:]:
+        if ln.strip():
+            say('    ' + ln.strip()[:200])
+    return False
+
+
+# ── 10.5.0 T2: the schema step tells the truth ──────────────────────────────
+# TAK's installer and its db scripts print "Database updated" and exit 0 even when SchemaManager
+# died (ops #1816: UnsupportedClassVersionError on Java 17; 2026-09-03: md5 vs scram). Two facts
+# decide instead: the schema step's own output, and the schema version the database reports.
+_TAK59_MIN_SCHEMA_VERSION = 109     # V107 signal_identity.groups, V108 .federated, V109 index
+_TAK_SCHEMA_JAVA_FAIL_RE = re.compile(
+    r'UnsupportedClassVersionError|class file version \d+(?:\.\d+)?'
+    r'|has been compiled by a more recent version of the Java Runtime')
+
+
+def _tak_min_schema_version(version):
+    """Lowest schema_version a TAK Server release runs on: 109 for 5.9+, 100 for 5.8, else 1."""
+    t = _tak_version_tuple_of(version)
+    if t and t >= _TAK_JAVA25_FROM:
+        return _TAK59_MIN_SCHEMA_VERSION
+    if t and t >= (5, 8):
+        return 100
+    return 1
+
+
+def _tak_schema_output_failure(text):
+    """A plain message when the schema step's output shows it could not run on this Java, else
+    None. Whatever else the output says ("Database updated") does not count."""
+    m = _TAK_SCHEMA_JAVA_FAIL_RE.search(text or '')
+    if not m:
+        return None
+    return (f"TAK's schema tool could not run on this box's Java ({m.group(0)}). The database "
+            f"was NOT updated, whatever the installer printed. TAK Server 5.9 needs Java 25 as "
+            f"the default java.")
 
 
 def _tak_is_fedhub_artifact(filename):
@@ -114422,12 +114728,12 @@ def _tak_rollback(label, plog=None):
             plog(f"  rollback: cot database restored (schema_version {_sv})")
             _inst = _tak_artifact_version('takserver_' + (_get_takserver_version_info().get('version') or ''))
             if (not _tak_is_container() and _inst and _inst >= TAK_GATE_BLOCK_FROM
-                    and _sv < _TAK58_MIN_SCHEMA_VERSION):
+                    and _sv < _tak_min_schema_version(_inst)):
                 plog(f"  rollback: this snapshot predates TAK Server {_inst[0]}.{_inst[1]} — applying "
                      "its schema updates (TAK's takserver-setup-db.sh)…")
-                _rc = _tak58_run_setup_db()
+                _rc = _tak58_run_setup_db(say=plog)
                 _sv2 = _tak58_schema_version()
-                if _sv2 is None or _sv2 < _TAK58_MIN_SCHEMA_VERSION:
+                if _sv2 is None or _sv2 < _tak_min_schema_version(_inst):
                     _db_err = (f"the TAK Server {_inst[0]}.{_inst[1]} schema updates did not apply "
                                f"(setup exit {_rc}, schema_version {_sv2 if _sv2 is not None else 'unreadable'})")
                 else:
@@ -116147,9 +116453,16 @@ def run_takserver_upgrade(pkg_path):
             ulog(f"✗ {_dg_msg}")
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
             return
+        # 10.5.0 T1: the Java this package needs (5.9: Java 25) is the default before dpkg runs it.
+        if not _tak_ensure_java(pkg_name, ulog):
+            ulog("✗ Java is not ready for this TAK Server package. Nothing was installed; TAK "
+                 "Server is unchanged.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
 
         wait_for_unattended_upgrade_worker(ulog, upgrade_log)
         wait_for_apt_lock(ulog, upgrade_log)
+        _schema_log_from = len(upgrade_log)          # 10.5.0 T2: what the package prints from here
         dpkg_result = _tak_upgrade_dpkg_configure_a(ulog, upgrade_log, pkg_path=pkg_path)
         if not dpkg_result:
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
@@ -116171,6 +116484,18 @@ def run_takserver_upgrade(pkg_path):
                 ulog("Update failed (exit " + str(rc) + ")")
                 upgrade_status.update({'running': False, 'complete': False, 'error': True})
                 return
+        # 10.5.0 T2: the package prints "Database updated" and exits 0 even when its schema step
+        # could not run on this Java. Read what it printed, and ask the database.
+        _why = _tak_schema_output_failure('\n'.join(str(x) for x in upgrade_log[_schema_log_from:]))
+        _need_sv = _tak_min_schema_version(pkg_name)
+        _sv_now = _tak58_schema_version() if _need_sv > 1 else None
+        if _why or (_sv_now is not None and _sv_now < _need_sv):
+            ulog("✗ " + (_why or f"The database is on schema_version {_sv_now}; this TAK Server "
+                                 f"needs >= {_need_sv}. The schema update did not apply."))
+            ulog("  The update is NOT complete. Fix the cause above and run Update again, or roll "
+                 "back from the pre-upgrade snapshot.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
         ne_changed, ne_msg = _sanitize_coreconfig_name_entries()
         if ne_changed:
             ulog(f"NameEntry fix: {ne_msg}")
@@ -116290,6 +116615,11 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         if _dg_msg:
             ulog(f"✗ {_dg_msg}")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+        # 10.5.0 T1: the Java this package needs (5.9: Java 25) is the default before dnf runs it.
+        if not _tak_ensure_java(pkg_name, ulog):
+            ulog("✗ Java is not ready for this TAK Server package. Nothing was installed; TAK "
+                 "Server is unchanged.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # Ensure the build repo + postgres module state the guide requires (idempotent on an
         # already-installed box; powertools/CRB on Rocky, codeready-builder on RHEL).
@@ -116301,6 +116631,7 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         # deps when swapping the takserver rpm. NEVER use --allowerasing here (it would let dnf
         # erase the DB to resolve a conflict).
         ulog(""); ulog("Installing upgrade package: " + pkg_name)
+        _schema_log_from = len(upgrade_log)          # 10.5.0 T2: what the package prints from here
         rc(f'dnf install -y {shlex.quote(rpm_path)} --setopt=clean_requirements_on_remove=false 2>&1', "Upgrading via dnf (guide §5.2.1)...")
         _dnf_ok = bool(_rc_last['ok'])
         if not os.path.exists('/opt/tak'):
@@ -116326,6 +116657,13 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
                  "continuing because dnf reported success.")
         elif not _dnf_ok:
             ulog("  The package manager exited non-zero, but rpm -q confirms the package is installed — continuing.")
+        # 10.5.0 T2: a schema tool in the package scripts that could not run on this Java.
+        _why = _tak_schema_output_failure('\n'.join(str(x) for x in upgrade_log[_schema_log_from:]))
+        if _why:
+            ulog("✗ " + _why)
+            ulog("  The update is NOT complete and TAK Server was not restarted. Fix the cause and "
+                 f"run Update again, or roll back from the pre-upgrade snapshot [{snap_label}].")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # SELinux: the rpm ships apply-selinux.sh — re-apply under enforcing (postinst may reset it).
         _enf = subprocess.run('getenforce 2>/dev/null', shell=True, capture_output=True, text=True).stdout.strip()
@@ -116354,6 +116692,17 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
             _smo = (_sm.stdout or '') + (_sm.stderr or '')
             for _ln in _smo.strip().split('\n')[-12:]:
                 if _ln.strip(): upgrade_log.append("  " + _ln)
+            # 10.5.0 T2: a schema tool that could not run on this Java, or a database below the
+            # schema this package needs, is a failed update whatever SchemaManager printed.
+            _why = _tak_schema_output_failure(_smo)
+            _need_sv = _tak_min_schema_version(pkg_name)
+            _rds_sv = _tak58_external_schema_version(external_db) if _need_sv > 1 else None
+            if _why or (_need_sv > 1 and _rds_sv is not None and _rds_sv < _need_sv):
+                ulog("✗ " + (_why or f"The managed database is on schema_version {_rds_sv}; this TAK "
+                                     f"Server needs >= {_need_sv}. The schema update did not apply."))
+                ulog("  TAK Server was NOT restarted. Fix the cause above and run Update again, or "
+                     "roll back from the pre-upgrade snapshot.")
+                upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
             if _sm.returncode == 0 or 'SchemaManager complete' in _smo or 'up to date' in _smo.lower():
                 ulog("✓ SchemaManager upgrade complete (RDS schema current)")
             else:
@@ -116908,7 +117257,8 @@ def run_takserver_upgrade_container(zip_path, mark_complete=True, migration=Fals
             pw = _tak58_db_password()
             pgmajor = info.get('pg_major') or TAK_PG_MAJOR        # the zip's database, 15 on a 5.7 bundle
             # 5.8 schemas are numbered from V100 up; an older bundle only has to have SOME schema.
-            need = _TAK58_MIN_SCHEMA_VERSION if pgmajor >= TAK_PG_MAJOR else 1
+            need = (max(_TAK58_MIN_SCHEMA_VERSION, _tak_min_schema_version(zip_path))
+                    if pgmajor >= TAK_PG_MAJOR else 1)                  # 10.5.0 T2: 109 on 5.9
             sv = None
             for _try in range(18):
                 pgbin = _tak58_container_pgbin(TAK_DB_CONTAINER, pgmajor) if pw else None
@@ -117399,6 +117749,15 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
             if not backup:
                 return fail('Refusing to migrate without a restorable backup.')
 
+        # 10.5.0 T1: the Java these packages need (5.9: Java 25) is the default on BOTH hosts
+        # before TAK stops and before either package installs.
+        if not _tak_ensure_java(core_pkg_path, say):
+            return fail('Java is not ready on the core for this TAK Server package. Nothing was '
+                        'changed; TAK Server is still running.')
+        if not _tak_ensure_java_remote(s1_cfg, db_pkg_path, say):
+            return fail('Java is not ready on Server One for this database package. Nothing of TAK '
+                        'Server was changed; TAK Server is still running.')
+
         say('')
         say('Stopping TAK Server on the core…')
         subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True,
@@ -117483,7 +117842,8 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
             major_after = _tak58_s1_pg_major(s1_cfg)
             sv = _tak58_s1_schema_version(s1_cfg)
             say(f'  Server One now reports PostgreSQL {major_after}, schema_version {sv}.')
-            if major_after != TAK_PG_MAJOR or sv is None or sv < _TAK58_MIN_SCHEMA_VERSION:
+            if major_after != TAK_PG_MAJOR or sv is None or \
+                    sv < max(_TAK58_MIN_SCHEMA_VERSION, _tak_min_schema_version(db_pkg_path)):
                 return fail(
                     f'Server One did not finish the migration (PostgreSQL {major_after}, '
                     f'schema_version {sv}). upgrade-db.sh exits 0 even when its schema step '
@@ -117851,6 +118211,15 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 heap_backup = None
         wait_for_unattended_upgrade_worker(ulog, upgrade_log)
 
+        # 10.5.0 T1: the Java these packages need (5.9: Java 25) is the default on BOTH hosts
+        # before TAK stops and before either package installs.
+        if not (_tak_ensure_java(core_pkg_path, ulog)
+                and _tak_ensure_java_remote(s1_cfg, db_pkg_path, ulog)):
+            ulog("✗ Java is not ready for these TAK Server packages. Nothing was installed and TAK "
+                 "Server was not stopped.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
+
         # Step 1: Update Core (local) — per TAK guide, core first
         ulog("")
         ulog("━━━ Step 1/4: Stopping TAK Server ━━━")
@@ -118121,6 +118490,14 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
            'subscription-manager repos --enable codeready-builder-for-rhel-8-x86_64-rpms 2>/dev/null; '
            'dnf -q -y module disable postgresql 2>/dev/null; true')
 
+        # 10.5.0 T1: the Java these packages need (5.9: Java 25) is the default on BOTH hosts
+        # before TAK stops and before either package installs.
+        if not (_tak_ensure_java(core_rpm_path, ulog)
+                and _tak_ensure_java_remote(s1_cfg, db_rpm_path, ulog)):
+            ulog("✗ Java is not ready for these TAK Server packages. Nothing was installed and TAK "
+                 "Server was not stopped.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+
         # ━━━ Step 1/5: Stop TAK Server ━━━
         ulog(""); ulog("━━━ Step 1/5: Stopping TAK Server ━━━")
         subprocess.run(_tak_systemctl('stop'), shell=True, capture_output=True, text=True, timeout=90)
@@ -118237,6 +118614,12 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
             _, scout = _ssh_probe(s1_cfg, schema_cmd, timeout=300, stdin_data=schema_stdin)
             for line in (scout or '').strip().split('\n')[-12:]:
                 if line.strip(): upgrade_log.append("  " + line)
+            _why = _tak_schema_output_failure(scout)                        # 10.5.0 T2
+            if _why:
+                ulog("✗ Server One: " + _why)
+                ulog("  TAK Server is left STOPPED rather than starting a new core on an old schema. "
+                     "Fix Java on Server One and run the update again, or roll back from the backup.")
+                upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
             if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
                 ulog("✓ TAK schema applied on Server One (SchemaManager upgrade)")
             elif 'NO_SCHEMA_MANAGER' in (scout or ''):
@@ -120525,7 +120908,7 @@ def _tak_deploy_ensure_local_db(pkg_path, say, log):
     ver = _tak_artifact_version(pkg_path)
     is58 = bool(ver and ver >= TAK_GATE_BLOCK_FROM)
     want_major = TAK_PG_MAJOR if is58 else 15
-    min_sv = _TAK58_MIN_SCHEMA_VERSION if is58 else 1
+    min_sv = _tak_min_schema_version(ver) if is58 else 1      # 10.5.0 T2: 109 on 5.9
     tak_label = 'TAK Server %d.%d' % ver if ver else 'TAK Server'
 
     def _ready():
@@ -120565,7 +120948,7 @@ def _tak_deploy_ensure_local_db(pkg_path, say, log):
             if not _tak_rollback_prepare_local_db(say, who='deploy'):
                 return False
         say("  Running TAK's takserver-setup-db.sh to create what is missing...")
-        rc = _tak58_run_setup_db()
+        rc = _tak58_run_setup_db(say=say)
         if rc != 0:
             say("  ⚠ takserver-setup-db.sh exited %d — checking the database anyway." % rc)
     else:
@@ -120783,6 +121166,14 @@ def run_takserver_deploy(config):
             log_step("No GPG key/policy — skipping verification")
 
         log_step(""); log_step("━━━ Step 4/9: Installing TAK Server ━━━")
+        # 10.5.0 T1: the Java this package needs (5.9: Java 25) is the default BEFORE it installs;
+        # its db scripts and SchemaManager run the default java.
+        _tak_java_need = _tak_required_java(pkg)
+        if not (config.get('two_server') and os.path.exists('/opt/tak')):
+            if not _tak_ensure_java(pkg, log_step):
+                log_step("✗ FATAL: Java is not ready for this TAK Server package (see above). "
+                         "Nothing of TAK Server was installed.")
+                deploy_status.update({'error': True, 'running': False}); return
         if config.get('two_server') and os.path.exists('/opt/tak'):
             log_step("✓ TAK Server core already installed (two-server step 6) — skipping")
         elif _distro_family() == 'rhel':
@@ -120827,9 +121218,11 @@ def run_takserver_deploy(config):
                     log_step("  ⚠ /opt/tak/apply-selinux.sh missing — TAK SELinux policy not applied")
             else:
                 log_step(f"  SELinux {_enf or 'unavailable'} — skipping TAK SELinux policy")
-            # Java default → 17 (arch-aware)
-            _jarch = 'aarch64' if _host_arch() == 'arm64' else 'x86_64'
-            run_cmd(f'alternatives --set java java-17-openjdk.{_jarch} 2>/dev/null; true', check=False, quiet=True)
+            # Java default → 17 (arch-aware) for 5.8 and older. 10.5.0 T1: a 5.9 package keeps the
+            # Java 25 default set before the install; setting 17 here would break it.
+            if _tak_java_need < 25:
+                _jarch = 'aarch64' if _host_arch() == 'arm64' else 'x86_64'
+                run_cmd(f'alternatives --set java java-17-openjdk.{_jarch} 2>/dev/null; true', check=False, quiet=True)
             # The rpm ships only CoreConfig.example.xml (the .deb postinst creates
             # CoreConfig.xml; the rpm does not). Seed it so the SHARED Step 8 CoreConfig
             # seds have a file to edit — without this Step 8 fails "CoreConfig.xml not
@@ -121427,7 +121820,7 @@ def run_takserver_deploy(config):
             # database correctly at 99 (az-test-rds, 2026-09-19). A version-specific
             # ceiling is not a defect to fail on.
             _pkg_ver = _tak_artifact_version(config.get('package_path') or '')
-            _min_sv = _TAK58_MIN_SCHEMA_VERSION if (_pkg_ver and _pkg_ver >= TAK_GATE_BLOCK_FROM) else 1
+            _min_sv = _tak_min_schema_version(_pkg_ver)      # 10.5.0 T2: 1 / 100 (5.8) / 109 (5.9)
             if _edb_sv is not None and _edb_sv >= _min_sv:
                 log_step(f"✓ SchemaManager complete — managed database at schema_version {_edb_sv}"
                          + (f" (>= {_min_sv} required for TAK {_pkg_ver[0]}.{_pkg_ver[1]})" if _pkg_ver else ""))
