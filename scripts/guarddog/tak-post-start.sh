@@ -86,8 +86,18 @@ release_client_gate() {
   fi
   return 0
 }
-trap release_client_gate EXIT
-trap 'release_client_gate; exit 143' TERM INT
+# ops #1877: the containers tak-boot-sequencer.sh stopped for the boot (WebODM, ATLAS MDM, NetBird and
+# the like) are started as the LAST step of this script, and by every way out of it: the trap below
+# covers a failure, a kill by systemd's timeout and a signal; the saved list covers the rest.
+start_deferred_containers() {
+  local _n
+  _n="$(gd_boot_start_deferred 2>/dev/null)"
+  [ -n "$_n" ] && [ "$_n" != 0 ] && _log "$_n other container(s) started (they waited for TAK Server, Authentik and the modules)"
+  return 0
+}
+_cleanup() { release_client_gate; start_deferred_containers; }
+trap _cleanup EXIT
+trap '_cleanup; exit 143' TERM INT
 
 # ── 1. Start Authentik FIRST — TAK cannot authenticate anyone without LDAP ──
 # v10.1.44 (W2): $HOME is EMPTY in a systemd unit — never resolve the stack
@@ -492,5 +502,6 @@ if [ "$_ldap_late" -eq 1 ]; then
   fi
 fi
 
+start_deferred_containers
 _log "Boot sequence complete — all services started"
 exit 0

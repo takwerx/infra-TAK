@@ -57,6 +57,73 @@ fi
 # True (0) when TAK runs as a container on this box.
 gd_is_container() { [ "$GD_TAK_MODE" = "container" ]; }
 
+# ops #1877: the other containers start after TAK Server, Authentik and the modules, not with them.
+#
+# At boot dockerd starts every container with a restart policy within about two seconds, and the
+# boot sequencer only stops the five stacks it orders itself (Authentik, TAK Portal, CloudTAK,
+# Node-RED, MediaMTX). The rest (WebODM, ATLAS MDM, EUD Remote Assist, NetBird, Print, and whatever
+# else a box runs) boots at the same moment as TAK Server and Authentik and slows them. test6
+# (37 containers, 12 cores, Dec 8): 10.3 to 10.6 minutes from the reboot command to every module up;
+# the same boot with those 22 containers kept from starting: 7.6 minutes. Giving them the lowest CPU
+# weight instead changed nothing (Authentik and TAK took the same time), so it is disk and start-up
+# work, not CPU.
+#
+# So the boot sequencer stops them (gd_boot_defer_others) and tak-post-start.sh starts them as its
+# last step (gd_boot_start_deferred). The names are kept in a file that survives a power cut and
+# the next boot's sequencer takes them over, so a boot script that died halfway leaves nothing
+# stopped for good. Docker TAK (container mode) is left alone: TAK itself is a container there.
+GD_BOOT_DEFERRED="${GD_BOOT_DEFERRED:-/var/lib/takguard/boot-deferred}"
+
+# gd_boot_defer_others STACK_DIR...  -> stops every running container that is not part of the given
+# compose folders (the stacks the caller orders itself), not TAK Portal and not Authentik, and
+# writes their names to $GD_BOOT_DEFERRED (plus any name an earlier boot left in it). Prints how
+# many it stopped. Never fails.
+gd_boot_defer_others() {
+  gd_is_container && return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  local _ids _skip _id _name _wd _names=() _n
+  _ids="$(docker ps -q 2>/dev/null)" || return 0
+  [ -n "$_ids" ] || return 0
+  _skip="$(printf '%s\n' "$@")"
+  while IFS='|' read -r _id _name _wd; do
+    [ -n "$_id" ] || continue
+    _name="${_name#/}"
+    case "$_name" in tak-portal*|authentik-*|cloudtak-*|nodered|mediamtx*|"${GD_DB_CONTAINER:-takserver-db}") continue ;; esac
+    if [ -n "$_wd" ] && printf '%s\n' "$_skip" | grep -qxF "$_wd"; then continue; fi
+    _names+=("$_name")
+  done < <(docker inspect -f '{{.Id}}|{{.Name}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}' $_ids 2>/dev/null)
+  _n=${#_names[@]}
+  [ "$_n" -gt 0 ] || return 0
+  mkdir -p "$(dirname "$GD_BOOT_DEFERRED")" 2>/dev/null
+  # the list first, then the stop: a boot that dies in between has a list and nothing stopped
+  { cat "$GD_BOOT_DEFERRED" 2>/dev/null; printf '%s\n' "${_names[@]}"; } | sort -u > "$GD_BOOT_DEFERRED.tmp" \
+    && mv -f "$GD_BOOT_DEFERRED.tmp" "$GD_BOOT_DEFERRED"
+  docker stop -t 10 "${_names[@]}" >/dev/null 2>&1
+  echo "$_n"
+  return 0
+}
+
+# gd_boot_start_deferred  -> starts every container named in $GD_BOOT_DEFERRED (one at a time, in one
+# docker call so Docker orders them), then removes the file. Prints how many it started.
+gd_boot_start_deferred() {
+  [ -s "$GD_BOOT_DEFERRED" ] || return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  local _names=() _c _n=0
+  while read -r _c; do [ -n "$_c" ] && _names+=("$_c"); done < <(sort -u "$GD_BOOT_DEFERRED")
+  [ "${#_names[@]}" -gt 0 ] || { rm -f "$GD_BOOT_DEFERRED"; return 0; }
+  docker start "${_names[@]}" >/dev/null 2>&1
+  # a name that does not exist any more (the module was removed) is not an error; one that did
+  # not start stays in the list for the next boot
+  local _left=()
+  for _c in "${_names[@]}"; do
+    if [ "$(docker inspect -f '{{.State.Running}}' "$_c" 2>/dev/null)" = true ]; then _n=$((_n + 1))
+    elif docker inspect "$_c" >/dev/null 2>&1; then _left+=("$_c"); fi
+  done
+  if [ "${#_left[@]}" -gt 0 ]; then printf '%s\n' "${_left[@]}" > "$GD_BOOT_DEFERRED"; else rm -f "$GD_BOOT_DEFERRED"; fi
+  echo "$_n"
+  return 0
+}
+
 # Portable TCP liveness probe. RHEL ships NO `nc` by default, so the old
 # `nc -z host port` exited 127 on every call there — a false "port down" that drove
 # an endless LDAP-recreate loop on Rocky. bash /dev/tcp is a builtin, identical on
