@@ -29,3 +29,8 @@ regexes = ['''^71C03345F393DBD0E03AEB2BF06237936851F5B5$''']
 description = "a CA key FILE NAME (int-ca-01.key, INT-CA-02.p12, ...), not the key: letters, digits and dashes, then a key-file ending"
 regexTarget = "secret"
 regexes = ['''(?i)^[a-z0-9-]+(\.[a-z0-9-]+)*\.(key|pem|p12|jks|keystore|plain|bak|crt|csr)(\.[a-z0-9]+)?$''']
+
+[[allowlists]]
+description = "a Python function name in a list of names (tests/test_tak59_t4_docker_java25.py, ops #1924): it follows `_temurin_tag_key` in a quoted list, so the generic key rule reads it as a key value. Matched exactly."
+regexTarget = "secret"
+regexes = ['''^_temurin17_fixed_tag$''']
