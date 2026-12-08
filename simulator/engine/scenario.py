@@ -44,7 +44,13 @@ import re
 SCHEMA_VERSION = 2
 
 # ── caps (fleet constants; a run parameter may raise the message rate, nothing else) ──
-MAX_DOC_BYTES = 1_000_000
+MAX_DOC_BYTES = 1_000_000       # a file someone sends us (upload)
+# A file we wrote ourselves (upload or Save layout) holds the *checked* document, with every
+# default filled in. That is bigger than what was sent: a 316 KB 2000-unit upload is about
+# 865 KB compact and over 1 MB pretty-printed, and was then refused on the way back in
+# ("document larger than 1000 kB", GH #986). Files read back from the scenarios folder get
+# this higher cap; the cap on what a user sends stays 1 MB.
+MAX_STORED_BYTES = 10_000_000
 MAX_ENTITIES = 2500
 MAX_EVENTS = 500
 MAX_POINTS = 500
@@ -597,10 +603,12 @@ def validate(doc, name=None, live=False):
     return out
 
 
-def validate_bytes(raw, name=None):
-    """Validate a raw upload (bytes). Size cap first, then JSON, then schema."""
-    if len(raw) > MAX_DOC_BYTES:
-        raise ScenarioError([f'document larger than {MAX_DOC_BYTES // 1000} kB'])
+def validate_bytes(raw, name=None, max_bytes=MAX_DOC_BYTES):
+    """Validate a raw document (bytes). Size cap first, then JSON, then schema.
+    `max_bytes` is MAX_DOC_BYTES for an upload; pass MAX_STORED_BYTES for a file read
+    back from the scenarios folder (see MAX_STORED_BYTES)."""
+    if len(raw) > max_bytes:
+        raise ScenarioError([f'document larger than {max_bytes // 1000} kB'])
     try:
         doc = json.loads(raw.decode('utf-8'))
     except (UnicodeDecodeError, ValueError) as e:
