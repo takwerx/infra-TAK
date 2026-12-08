@@ -32243,7 +32243,12 @@ def _monitor_health_check(monitor_id):
             # ICMP filtered (e.g. Azure NSG blocks outbound ping) — confirm real egress
             # via TCP before declaring the network down. Mirrors _detect_local_ip()'s
             # trust model: TCP/UDP egress is the truth, ICMP is not.
-            for host, port in (('1.1.1.1', 443), ('8.8.8.8', 53)):
+            # Port 443 on both, never 53 (ops #1917): the confined console policy on
+            # Rocky/RHEL (selinux/takwerx_console_confined.te) lets takwerx_console_t
+            # name_connect to http_port_t and has no rule for DNS port 53, so a 53 probe
+            # was refused with an AVC denial on every check during an outage (616 lines in
+            # 2 hours on nuc) and could never answer "up". 8.8.8.8 serves dns.google on 443.
+            for host, port in (('1.1.1.1', 443), ('8.8.8.8', 443)):
                 try:
                     with socket.create_connection((host, port), timeout=2):
                         return True
