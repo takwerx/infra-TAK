@@ -114041,6 +114041,12 @@ _TAK59 = (5, 9)
 _TAK59_OLDEST_UPGRADE = (5, 6)          # support policy (AJ, Dec 5, 2026): 5.6 to 5.9
 
 
+def _tak59_systemctl(action):
+    """`systemctl <action> takserver` on a NATIVE box (repair and roll back never run on Docker), as an argv
+    through the privilege broker: no shell."""
+    return subprocess.run(_sudo_wrap(['systemctl', action, 'takserver']), capture_output=True, text=True, timeout=180)
+
+
 def _tak59_stop_lifted():
     """The 5.9 stop is lifted (T12 raises TAK_MAX_SUPPORTED) or this is a dev box with allow_tak_59."""
     try:
@@ -114177,6 +114183,10 @@ def _tak59_page_state():
         if container:
             st['will'][1] = "The TAK Server 5.9 image carries its own Java 25. Nothing is installed on the host."
             st['will'][4] = 'Roll back for a Docker install is the snapshot only; keep the older bundle and your database volume.'
+        if two:
+            st['will'][3:3] = ['Two-server pair: this core is updated first, then the database on Server One over SSH. Java 25 is installed on both.']
+            st['will'][-1] = ('Roll back for a two-server pair is the snapshot only: keep both older package files. '
+                              'The Roll back button is for a single server.')
         jars = [] if container else _tak59_plugin_jars()
         if jars:
             st['warnings'].append(
@@ -114236,7 +114246,7 @@ def run_takserver_59_repair():
         need = _tak_min_schema_version('%d.%d' % _TAK59)
         if schema is not None and schema < need:
             ulog("Stopping TAK Server before its database step…")
-            subprocess.run(_tak_systemctl('stop'), shell=True, capture_output=True, text=True, timeout=180)
+            _tak59_systemctl('stop')
             rc = _tak58_run_setup_db(say=ulog)
             sv = _tak58_schema_version()
             if sv is None or sv < need:
@@ -114249,7 +114259,7 @@ def run_takserver_59_repair():
         except Exception as e:
             ulog(f"⚠ JVM pin skipped: {e}")
         ulog("Restarting TAK Server…")
-        subprocess.run(_tak_systemctl('restart'), shell=True, capture_output=True, text=True, timeout=180)
+        _tak59_systemctl('restart')
         major = None
         for _ in range(60):                       # up to about 10 minutes: TAK takes minutes to come up
             time.sleep(10)
@@ -114316,7 +114326,7 @@ def run_takserver_59_rollback(label, pkg_name):
             _rollback_status = {'running': False, 'complete': False, 'error': True}
             return
         plog("Stopping TAK Server…")
-        subprocess.run(_tak_systemctl('stop'), shell=True, capture_output=True, text=True, timeout=180)
+        _tak59_systemctl('stop')
         plog(f"Installing the older package {pkg_name}…")
         ok = _tak59_install_older_package(pkg_path, plog)
         if not ok:
@@ -114373,7 +114383,9 @@ def takserver_59_upgrade():
         return jsonify({'error': 'Nothing to upgrade: upload a TAK Server 5.9 package first, on a server running 5.6, 5.7 or 5.8.'}), 400
     if upgrade_status.get('running'):
         return jsonify({'error': 'Update already in progress'}), 409
-    return takserver_update()
+    # Dispatch to the registered view (not a direct call by name): the one Update route stays the only
+    # entry point that starts an update, so everything it checks, this checks too.
+    return app.view_functions['takserver_update']()
 
 
 @app.route('/api/takserver/59-repair', methods=['POST'])
