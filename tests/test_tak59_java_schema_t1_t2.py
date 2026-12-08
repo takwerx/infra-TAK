@@ -253,6 +253,22 @@ def test_remote_step_reads_what_java_the_host_really_runs(out, want):
     assert ns['_tak_ensure_java_remote']({'host': 'h'}, 'takserver-database_5.9-RELEASE24_all.deb', said.append) is want
 
 
+def test_remote_java_reading_is_linear_on_a_hostile_answer_and_the_source_has_no_lazy_gap():
+    """CodeQL (PR 994, high): `JAVA_DEFAULT=.*?version "(\\d+)` on text from a remote host is a polynomial
+    regex. The answer is the same, read in two plain searches; a 1 MB run of repeats comes back at once."""
+    import time
+    assert 'JAVA_DEFAULT=.*?' not in _func('_tak_ensure_java_remote')
+    ns = dict(H)
+    ns['_tak_java_remote_cmd'] = lambda m: 'x'
+    ns['re'] = re
+    exec(compile(_func('_tak_ensure_java_remote'), 'app.py', 'exec'), ns)
+    for out in ('JAVA_DEFAULT=' * 80000, 'JAVA_DEFAULT=' * 80000 + ' version "', 'JAVA_DEFAULT=x\n' * 80000):
+        ns['_ssh_probe'] = lambda host, cmd, timeout=None, _o=out: (True, _o)
+        t0 = time.time()
+        assert ns['_tak_ensure_java_remote']({'host': 'h'}, 'takserver-database_5.9-RELEASE24_all.deb', lambda m: None) is False
+        assert time.time() - t0 < 2.0
+
+
 # ── every install path takes the Java step BEFORE its package install ───────
 
 @pytest.mark.parametrize('fn,java,install', [

@@ -112855,7 +112855,10 @@ def _tak_ensure_java_remote(host_cfg, version, say, product='TAK Server', where=
         ok, out = _ssh_probe(host_cfg, _tak_java_remote_cmd(need), timeout=900)
     except Exception as e:
         ok, out = False, str(e)
-    m = re.search(r'JAVA_DEFAULT=.*?version "(\d+)', out or '')
+    # Two plain searches, not one pattern with a lazy `.*?` between them: the text comes from a remote
+    # host, and CodeQL (rightly) rates the one-pattern form as slow on a long run of repeats (PR 994).
+    jd = re.search(r'JAVA_DEFAULT=([^\n]*)', out or '')
+    m = re.search(r'version "(\d+)', jd.group(1)) if jd else None
     got = int(m.group(1)) if m else None
     if got == need:
         p = re.search(r'JAVA_PATH=(\S+)', out or '')
