@@ -323,6 +323,31 @@ def test_the_directory_lines_are_replaced_never_doubled_and_removed_when_gone():
     assert _env(gone) == [] and 'ReadWritePaths=' in gone
 
 
+def test_an_operators_own_directory_line_survives_a_rewrite_of_ours():
+    # An operator may switch the sync on in the unit by hand; Update rewrites only the two
+    # lines this module owns, in either spelling, and leaves that one where it was.
+    sync = 'Environment=MESHRELAY_DIRECTORY_SYNC=true'
+    for own in (sync, 'Environment="MESHRELAY_DIRECTORY_SYNC=true"'):
+        one = M.unit_text(directory={'url': 'http://127.0.0.1:9090'}).replace('UMask', own + '\nUMask')
+        again = M.unit_with_directory_env(one, {'url': 'https://authentik.example.test'})
+        assert again.count('MESHRELAY_DIRECTORY_SYNC') == 1 and own in again
+        assert again.count('MESHRELAY_DIRECTORY_URL=') == 1 and again.count('MESHRELAY_DIRECTORY_TOKEN_FILE=') == 1
+        assert 'https://authentik.example.test' in again and '127.0.0.1:9090' not in again
+        assert M.unit_with_directory_env(again, {'url': 'https://authentik.example.test'}) == again
+
+
+def test_update_keeps_an_operators_directory_sync_line(box, monkeypatch):
+    _pin(monkeypatch, 'v4.15.0', box.web)                # Update must have a newer pin to act on
+    _deploy(box)
+    sync = 'Environment=MESHRELAY_DIRECTORY_SYNC=true'
+    box.files[M.UNIT_PATH][0] = box.unit().replace('UMask=0077', 'UMask=0077\n' + sync)
+    _pin(monkeypatch, 'v4.16.0', box.web)
+    r = M.update(box.ctx(), plog=lambda m: None)
+    assert r.get('success'), r
+    assert box.unit().count(sync) == 1
+    assert box.unit().count('MESHRELAY_DIRECTORY_URL=') == 1
+
+
 # ── the token file: 600, owner ptt, root-owned folder, temp file + rename ─────────────
 
 def test_token_file_is_600_owned_by_ptt_in_a_root_owned_711_folder(box):
