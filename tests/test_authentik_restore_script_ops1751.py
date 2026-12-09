@@ -61,6 +61,19 @@ if args[:1] == ['ps']:
         print('Up 5 seconds (healthy)')
 elif args[:1] == ['inspect']:
     print(st['dir'])
+elif args[:2] == ['compose', 'config'] and '--format' in args:
+    # ops #1871: the compose model as JSON. A test can give its own, one for after the stop, or a failure.
+    if st.get('config_rc'):
+        sys.exit(st['config_rc'])
+    stopped = any(l.startswith('stop') for l in st.get('log', []))
+    model = (st.get('model_after_stop') if stopped else None) or st.get('model') or {
+        'services': {
+            'postgresql': {'volumes': [{'type': 'volume', 'source': 'database', 'target': '/var/lib/postgresql/data'}]},
+            'server': {'volumes': [{'type': 'bind', 'source': st['dir'] + '/media', 'target': '/media'}]},
+            'worker': {'user': 'root', 'security_opt': ['no-new-privileges:true'],
+                       'volumes': [{'type': 'bind', 'source': st['dir'] + '/certs', 'target': '/certs'}]}},
+        'volumes': {'database': {'name': 'authentik_database', 'driver': 'local'}}}
+    print(json.dumps(model))
 elif args[:2] == ['compose', 'config']:
     print('\n'.join(['postgresql', 'redis', 'server', 'worker', 'ldap', 'pgbouncer']))
 elif args[:2] == ['compose', 'stop']:

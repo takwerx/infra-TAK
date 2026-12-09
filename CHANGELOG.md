@@ -4,6 +4,29 @@ All notable changes to infra-TAK, newest first. Each entry opens with a plain-la
 
 Back to the [README](README.md).
 
+## v10.4.14-alpha — 2026-12-09 — TAK Server deploys that work with Java 25 on the box, Caddy behind a relay, one Guard Dog mail instead of one an hour, and passwords off the command line
+
+**Headline: TAK Server deploys no longer fail when Java 25 is on the server, and TAK Server 5.9 is refused with a plain message. The Caddy DNS check works behind a relay. Guard Dog sends one mail for a leftover TAK entry, not one every hour. Passwords stay off command lines. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.4.14-alpha))
+
+**Security.**
+- Passwords stay off the command line in the TAK Server certificate tool, the Docker TAK Server database setup and its health check.
+- A database move to a new Server One closes TAK Server's old unencrypted database rule.
+- CloudTAK media server 9.16.0, with image security fixes.
+
+**TAK Server.**
+- Deploy works when Java 25 is on the server. TAK Server and Federation Hub 5.9 packages are refused with a plain message.
+- TAK Server Update clears an old package hold (#880). Authentik Update gets a stuck TAK Server back in about 9 minutes.
+
+**Caddy and diagnostics.**
+- The DNS check passes a name that points to this server's relay (#956). Run diagnostics shows Caddy certificate errors (#944).
+- CloudTAK Go Live on CloudTAK 14.6.0 or newer reaches the media server (#945).
+
+**Guard Dog, updates and modules.**
+- Guard Dog: one mail for a leftover TAK entry. A console start stops timers that Disable on 10.4.12 left running.
+- Automatic updates card shows the real patch schedule (#943). ATLAS Update works with "dubious ownership" and on non-root consoles (#934).
+- TAK Portal page opens on a server with no domain (#948). Node-RED feeds send again after an engine rebuild.
+- Patch web editor no longer stops MediaMTX. MediaMTX web editor 2.1.24.
+
 ## v10.4.13-alpha — 2026-12-04 — A safe way back for Authentik, database moves that keep PostGIS, Guard Dog Disable that holds, and second-server security fixes
 
 **Headline: Authentik gets a safe way back after a failed version move, and Restore puts the right Authentik version back. Moving the database keeps PostGIS and the router table. Guard Dog Disable and Uninstall stop every timer. Second-server security fixes, and Update Now answers at once behind a proxy. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.4.13-alpha))

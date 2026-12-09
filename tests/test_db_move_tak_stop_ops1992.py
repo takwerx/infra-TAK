@@ -129,7 +129,10 @@ def _run_move(tmp, stop=None, states=None, start=None):
          '_sync_guarddog_remote_db_from_settings': lambda s: (True, 'ok'),
          '_deploy_health_agent_to_server_one': lambda s1: (True, 'health agent ok'),
          '_split_db_confirm_tak_connected': lambda *a, **k: True,
-         '_split_db_close_plaintext_after_move': lambda *a, **k: None}
+         '_split_db_close_plaintext_after_move': lambda *a, **k: None,
+         '_tak_reap_aux_jvms': lambda *a, **k: {'killed': [], 'left': []},    # ops #1981
+         '_dbserver_standdown_begin': lambda job: 4242,                        # ops #1991
+         '_dbserver_standdown_end': lambda *a, **k: None}
     exec(compile(_cut(FN), 'app.py:' + FN, 'exec'), n)
     n[FN](dict(OLD), dict(NEW), {'database': {'password': 'pw'}}, CORE_IP, 5432, 'martiuser', 'cot')
     return status, '\n'.join(log), calls, clock, stop_timeouts

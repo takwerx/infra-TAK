@@ -183,11 +183,14 @@ def test_ops1826_an_entry_with_an_open_socket_is_not_a_leftover_and_mails(box):
     assert 'LEFTOVER' not in mail and 'Subscriptions with no channel (__ANON__): 1' in mail
 
 
-def test_ops1826_healthy_check_forgets_the_entry(box):
+def test_ops1826_healthy_check_keeps_the_entry_ops1999(box):
+    # ops #1999: one clean read must not make a mailed entry news again (test8 mailed it over and over).
+    # The entry is forgotten by TAK restart or a day unseen (the two tests below), not by a clean check.
     assert 'tls:412' in box(*ONE)
     assert box(*HEALTHY) == ''
-    assert not (box.state / 'session.leftovers_seen').exists()
-    assert 'tls:412' in box(*ONE)                        # the same problem coming back is news
+    assert (box.state / 'session.leftovers_seen').read_text().split()[0] == 'tls:412'
+    assert not (box.state / 'session.state').exists()    # the back-off clock still starts over
+    assert box(*ONE) == ''                               # the same entry is not news again
 
 
 def test_ops1826_tak_restart_forgets_the_entry(box):

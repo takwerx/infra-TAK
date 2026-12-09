@@ -113,6 +113,47 @@ ap_capable(){
     iw list 2>/dev/null | awk '/Supported interface modes/{f=1} f&&/\* AP$/{print;exit}' | grep -q AP
 }
 
+# ---- rejoin a saved wifi after the hotspot (NetworkManager boxes) -----------
+# Allows autoconnect on the card again, rescans, then brings up the saved wifi
+# profiles one by one: autoconnect=yes only, highest priority first, newest first.
+# Infrastructure mode only: never the takwerx-hotspot profile (mode=ap, autoconnect
+# off) and never an operator's own ap/adhoc profile. That is why this does not use
+# `nmcli device connect`: it also considers profiles with autoconnect off and picks
+# the most recently used one, which right after a stop is the hotspot itself.
+# Always returns 0 and never blocks for long: it runs inside restore_client, which
+# is also start_ap's ERR trap. If nothing is in range, NM keeps trying by itself.
+reconnect_wifi_client(){
+    [ -n "$IFACE" ] || return 0
+    nmcli device set "$IFACE" autoconnect yes >>"$LOG" 2>&1 || true
+    nmcli device wifi rescan ifname "$IFACE" >>"$LOG" 2>&1 || true
+    sleep 4    # the scan runs in the background; give it time to fill the list
+    # A saved network that is not in range makes `connection up` wait out its whole
+    # timeout (15 s each on NM 1.46). systemd stops this unit after 90 s, so only try
+    # profiles that were seen in the scan (or are hidden, which never show up).
+    _seen="$(nmcli -t -e no -f SSID device wifi list ifname "$IFACE" 2>/dev/null)"
+    _uuids="$(nmcli -t -f UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,TIMESTAMP connection show 2>/dev/null \
+        | awk -F: '$2=="802-11-wireless" && $3=="yes" {print $4, $5, $1}' \
+        | sort -k1,1nr -k2,2nr | awk '{print $3}')"
+    _tried=0
+    for _u in $_uuids; do
+        _mode="$(nmcli -g 802-11-wireless.mode connection show uuid "$_u" 2>/dev/null)"
+        case "$_mode" in ap|adhoc|mesh) continue ;; esac
+        _hidden="$(nmcli -g 802-11-wireless.hidden connection show uuid "$_u" 2>/dev/null)"
+        _ssid="$(nmcli -g 802-11-wireless.ssid connection show uuid "$_u" 2>/dev/null)"
+        if [ "$_hidden" != "yes" ] && ! printf '%s\n' "$_seen" | grep -qxF -- "$_ssid"; then
+            continue    # not in range
+        fi
+        _tried=$((_tried + 1))
+        if nmcli -w 15 connection up uuid "$_u" ifname "$IFACE" >>"$LOG" 2>&1; then
+            log "restore_client: wifi client rejoined on $IFACE (profile $_u)"
+            return 0
+        fi
+        [ "$_tried" -ge 3 ] && break    # bounded: never spend more than ~45 s here
+    done
+    log "restore_client: no saved wifi rejoined on $IFACE (tried $_tried in range; autoconnect is on, NM keeps trying)"
+    return 0
+}
+
 # ---- restore the client (the never-strand path) -----------------------------
 restore_client(){
     log "restore_client: handing radio back to the client stack"
@@ -153,7 +194,14 @@ restore_client(){
     if have_nm; then
         nmcli connection down takwerx-hotspot 2>/dev/null
         nmcli radio wifi on 2>/dev/null
-        # NM re-autoconnects known profiles on its own.
+        # NM does NOT re-autoconnect on its own here (ops #1897, nuc, Mon Dec 7, 2026).
+        # start_ap runs `nmcli device disconnect`, which leaves the card in state
+        # "disconnected, reason: Device disconnected by user or client". After the
+        # hotspot stopped at 4:13 AM the card stayed that way for 7 hours: two saved
+        # wifi profiles with autoconnect=yes, no scan, no connection. So ask NM to
+        # take the card back explicitly. Every call is best effort and bounded: none
+        # of them may fail or hang the stop (this also runs from start_ap's ERR trap).
+        reconnect_wifi_client
     else
         [ -n "$IFACE" ] && ip link set "$IFACE" up 2>/dev/null
         # Bring the global D-Bus wpa_supplicant back (stopped in start_ap so it could

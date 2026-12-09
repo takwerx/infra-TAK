@@ -561,7 +561,11 @@ explain_apt_update_failure() {
 install_dependencies() {
     echo -e "  Installing dependencies..."
 
-    local apt_log="/tmp/infratak-apt-$$.log"
+    # ops #1872: mktemp makes a NEW private file (O_EXCL, 0600). The old fixed name
+    # /tmp/infratak-apt-$$.log could be made first by any local account, and root's `>` redirect then
+    # failed ("apt-get update failed"). If mktemp itself fails, say so and stop rather than write to /tmp by name.
+    local apt_log
+    apt_log="$(mktemp /tmp/infratak-apt.XXXXXXXX)" || { echo -e "${RED}  Cannot create a temp file in /tmp (disk full or /tmp read-only?)${NC}"; exit 1; }
 
     case "$PKG_MGR" in
         apt)
