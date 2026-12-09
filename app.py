@@ -131051,11 +131051,18 @@ _MTX_CLOUDTAK_READ_MARK = ('# infra-TAK: CloudTAK\'s media server (its Docker ne
 def _mediamtx_cloudtak_read_patch(text, subnets):
     """Return mediamtx.yml text with our CloudTAK read entry set to `subnets` (removed when
     `subnets` is empty). Only the entry under our marker line is ever touched — an operator's
-    own users are left alone. No top-level `authInternalUsers:` list → text unchanged."""
+    own users are left alone. No top-level `authInternalUsers:` list → text unchanged.
+
+    ops #1895: the stock localhost entry starts with the same three lines as ours, so the
+    removal only takes an entry that ends after its one `read` line (the lookahead), never the
+    first lines of a longer entry. A marker line with none of our entry under it (left behind
+    by a restore, a rollback or an older writer) is dropped on its own, and a comment line
+    between `authInternalUsers:` and the first entry no longer stops the insert."""
     out = re.sub(r'(?m)^' + re.escape(_MTX_CLOUDTAK_READ_MARK) + r'\n- user: any\n'
-                 r'  ips: \[[^\]\n]*\]\n  permissions:\n  - action: read\n', '', text)
+                 r'  ips: \[[^\]\n]*\]\n  permissions:\n  - action: read\n(?![ \t]+\S)', '', text)
+    out = re.sub(r'(?m)^' + re.escape(_MTX_CLOUDTAK_READ_MARK) + r'[ \t]*\n', '', out)
     if subnets:
-        m = re.search(r'(?m)^authInternalUsers:[ \t]*\n(?=- )', out)
+        m = re.search(r'(?m)^authInternalUsers:[ \t]*(?:#[^\n]*)?\n(?=(?:[ \t]*(?:#[^\n]*)?\n)*- )', out)
         if not m:
             return text
         ips = ', '.join(f"'{s}'" for s in subnets)
