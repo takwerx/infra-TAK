@@ -119611,7 +119611,11 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         # Step 1: Update Core (local) — per TAK guide, core first
         ulog("")
         ulog("━━━ Step 1/4: Stopping TAK Server ━━━")
-        _tak_stop_and_reap(ulog)    # ops #1981: the plugin manager and retention JVMs outlive the plain stop
+        if not _tak_stop_and_reap(ulog):    # ops #1981 reaps the plugin manager and retention JVMs; ops #2011 survives a slow stop
+            ulog("✗ Update stopped before the TAK Server package was changed. Stop the remaining TAK "
+                 "Server processes (or reboot this server), then press Update again.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
         ulog("✓ TAK Server stopped")
 
         ulog("")
@@ -119880,7 +119884,11 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
 
         # ━━━ Step 1/5: Stop TAK Server ━━━
         ulog(""); ulog("━━━ Step 1/5: Stopping TAK Server ━━━")
-        subprocess.run(_tak_systemctl('stop'), shell=True, capture_output=True, text=True, timeout=90)
+        if not _tak_stop_and_reap(ulog, stop_cmd=_tak_systemctl('stop')):    # ops #2011: a slow stop no longer aborts the update; ops #1981 reap now runs here too
+            ulog("✗ Update stopped before the TAK Server package was changed. Stop the remaining TAK "
+                 "Server processes (or reboot this server), then press Update again.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
         ulog("✓ TAK Server stopped")
 
         # ━━━ Step 2/5: Upgrade Core (this host, dnf) ━━━
@@ -131388,13 +131396,60 @@ def _tak_reap_aux_jvms(plog=None, keep_newest=False, grace=None, jvms_fn=None, k
     return result
 
 
-def _tak_stop_and_reap(plog=None, timeout=90):
-    """`systemctl stop takserver` for native TAK, then end any plugin manager or retention JVM that
-    outlived it (ops #1981). The one stop every flow that stops TAK Server should use."""
-    r = subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True,
-                       timeout=timeout)
+def _tak_stop_and_reap(plog=None, timeout=None, stop_cmd=None):
+    """Stop native TAK Server for an Update, end any plugin manager or retention JVM that outlived
+    the stop (ops #1981), and say whether TAK is down. True: no TAK process runs. False: some
+    process could not be ended, so the caller must not touch the package.
+
+    ops #2011: a stop that comes within a few minutes of a start can take the whole 90 s that
+    systemd gives it (systemd then SIGKILLs every TAK process and marks the unit failed). The
+    console used to give up at the same 90 s and raise, so the Update aborted with "timed out
+    after 90 seconds" although systemd was about to finish the job. Now the console waits longer
+    than systemd does; if its wait still runs out, it looks at what is running: no TAK process
+    left means TAK is down and the Update goes on, processes left are ended with SIGKILL first.
+    `stop_cmd` is a shell string (the Rocky/RHEL updater passes the container-aware one); the
+    default is `systemctl stop takserver`."""
+    timeout = 240 if timeout is None else timeout     # systemd's own limit is 90 s, then SIGKILL
+    say = plog if plog else (lambda m: print(m, flush=True))
+    timed_out = False
+    try:
+        if stop_cmd:
+            subprocess.run(stop_cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        else:
+            subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True,
+                           text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
     _tak_reap_aux_jvms(plog)
-    return r
+    if not timed_out:
+        return True
+    say("⚠ TAK Server did not stop within %d seconds (it is usually still starting up when this "
+        "happens). Checking what is still running..." % timeout)
+    left = _tak_native_java_procs()
+    if left:
+        say("  Ending %d TAK Server process(es) with SIGKILL..." % len(left))
+        try:
+            subprocess.run(_sudo_wrap(['systemctl', 'kill', '--signal=SIGKILL', 'takserver']),
+                           capture_output=True, text=True, timeout=30)
+        except Exception:
+            pass
+        for j in left:
+            try:
+                os.kill(j['pid'], 9)          # works when the console is root; the unit kill above covers the rest
+            except OSError:
+                pass
+        for _ in range(15):
+            time.sleep(1)
+            left = _tak_native_java_procs()
+            if not left:
+                break
+    if left:
+        say("✗ %d TAK Server process(es) are still running after the stop (pid %s). The update "
+            "stops here, before any package is changed." % (len(left), ', '.join(str(j['pid']) for j in left)))
+        return False
+    _tak_reap_aux_jvms(plog)
+    say("✓ No TAK Server process is left running. Going on with the update.")
+    return True
 
 
 # ops #1824: how long, after the first 30 s, the deploy waits for TAK Server's first start.
