@@ -5,16 +5,6 @@
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
 type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown tak-process-watch && exit 0
 
-# ops #1877: containers the boot sequencer stopped for the boot (saved in /var/lib/takguard/boot-deferred)
-# and tak-post-start.sh never started (it was killed, or never ran). Once the box is 20 minutes up and the
-# script is not still running, start them. Runs before the uptime/grace exits below on purpose.
-if [ -s "${GD_BOOT_DEFERRED:-/var/lib/takguard/boot-deferred}" ] && type gd_boot_start_deferred >/dev/null 2>&1 \
-   && [ "$(awk '{print int($1)}' /proc/uptime)" -ge 1200 ] \
-   && [ "$(systemctl show tak-post-start.service -p ActiveState --value 2>/dev/null)" != activating ]; then
-  _def_n="$(gd_boot_start_deferred)"
-  [ -n "$_def_n" ] && [ "$_def_n" != 0 ] && echo "$(date): boot safety net: started $_def_n container(s) the boot sequencer stopped (tak-post-start.sh did not start them)" >> /var/log/takguard/restarts.log
-fi
-
 SERVER_IDENTIFIER=$(cat /opt/tak-guarddog/server_identifier 2>/dev/null || echo "$(hostname)")
 ALERT_SENT_FILE="/var/lib/takguard/process_alert_sent"
 FAIL_COUNT_FILE="/var/lib/takguard/process_fail_count"

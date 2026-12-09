@@ -138,11 +138,6 @@ elif [ "$_uptime_sec" -lt 600 ]; then
   if systemctl list-unit-files mediamtx.service &>/dev/null && systemctl is-active --quiet mediamtx 2>/dev/null; then
     systemctl stop mediamtx 2>/dev/null && _log "MediaMTX stopped"
   fi
-  # ops #1877: the heavy optional modules (WebODM, ATLAS MDM, EUD Remote Assist, Print, simulators) wait until tak-post-start.sh is done (see gd_boot_defer_others in
-  # _gd-tak-lib.sh). After the stops above, so a container Docker was still starting is counted too.
-  _own_dirs=("$_ak_d" "$_ct_d" "$_nr_d")
-  _def_n="$(gd_boot_defer_others "${_own_dirs[@]}")"
-  [ -n "$_def_n" ] && _log "$_def_n optional container(s) stopped until the boot sequence is done (tak-post-start.sh starts them last)"
 else
   _log "Runtime restart (uptime ${_uptime_sec}s) — skipping container shutdown"
 fi
@@ -211,22 +206,9 @@ _JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/java}"
 [ -x "$_JAVA_BIN" ] || _JAVA_BIN=$(command -v java 2>/dev/null)
 if [ -x "$_JAVA_BIN" ]; then
   _JV=$("$_JAVA_BIN" -version 2>&1 | head -1)
-  # ops #1877: TAK Server 5.9 and newer need Java 25 (class file 69), so Java 25 is right there; the
-  # warning below is about 5.8 and older, which break on anything but 17.
-  _TAKV="$(dpkg-query -W -f='${Version}' takserver 2>/dev/null || rpm -q --qf '%{VERSION}' takserver 2>/dev/null)"
   case "$_JV" in
     *'version "17.'*|*'version "17"'*)
       _log "JVM OK: $_JV ($_JAVA_BIN)" ;;
-    *'version "25.'*|*'version "25"'*)
-      case "$_TAKV" in
-        5.9*|5.[1-9][0-9]*|[6-9].*)
-          _log "JVM OK: $_JV ($_JAVA_BIN): TAK Server $_TAKV runs on Java 25" ;;
-        *)
-          _log "*** WARNING: TAK Server is about to start on a NON-17 JVM: $_JV ($_JAVA_BIN)"
-          _log "*** New client enrollments WILL fail with HTTP 500 (NoSuchMethodError X509CertInfo.set)."
-          _log "*** Everything else keeps working, so this will NOT look like an outage."
-          _log "*** Fix: restart the infra-TAK console to re-apply the JDK 17 pin, then restart TAK." ;;
-      esac ;;
     *)
       _log "*** WARNING: TAK Server is about to start on a NON-17 JVM: $_JV ($_JAVA_BIN)"
       _log "*** New client enrollments WILL fail with HTTP 500 (NoSuchMethodError X509CertInfo.set)."
