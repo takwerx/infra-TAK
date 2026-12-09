@@ -85,7 +85,8 @@ def box(tmp_path, monkeypatch):
                            env={'PATH': os.environ['PATH']})
         return (r.returncode == 0), (r.stdout or '').strip()
 
-    n = {'os': os, 're': re, 'shutil': shutil, 'subprocess': subprocess, '_ssh_probe': ssh}
+    n = {'os': os, 're': re, 'shutil': shutil, 'subprocess': subprocess, '_ssh_probe': ssh,
+         'UPLOAD_DIR': str(tmp_path)}   # package files are read from the uploads folder only (ops #1483)
     exec(_const('_TAK_RELEASE_RE'), n)
     for fn in ('_tak_release_key', '_remote_takserver_database_version', '_local_deb_control_fields',
                '_local_rpm_fields', '_assert_uploaded_db_deb_matches_server_one'):
@@ -222,3 +223,22 @@ def test_file_name_fallback_does_not_use_a_regex_on_the_file_name():
     """CodeQL py/polynomial-redos flagged a regex on the uploaded file name (PR 1005)."""
     src = _src('_local_rpm_fields')
     assert '_TAK_RELEASE_RE' not in src and 're.' not in src
+
+
+# ── the uploads folder is the only place a package file is read from (CodeQL py/path-injection, ops #1483) ──
+
+def test_a_file_outside_the_uploads_folder_is_not_read(box, tmp_path):
+    box.rpm_tools()
+    other = tmp_path / 'elsewhere'
+    other.mkdir()
+    (other / RPM_NAME).write_bytes(b'x')
+    # Same bare file name, but the uploads folder (tmp_path) has no such file: nothing is read.
+    assert box.ns['_local_deb_control_fields'](str(other / RPM_NAME)) == (None, None)
+
+
+def test_dot_dot_in_the_path_is_cut_to_the_bare_file_name(box, tmp_path):
+    box.rpm_tools()
+    box.package_file(RPM_NAME)
+    assert box.ns['_local_deb_control_fields'](str(tmp_path / 'x' / '..' / '..' / RPM_NAME)) == ('takserver-database', '5.8-RELEASE105')
+    assert box.ns['_local_deb_control_fields']('../../etc/passwd') == (None, None)
+    assert box.ns['_local_deb_control_fields']('') == (None, None)

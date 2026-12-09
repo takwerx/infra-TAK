@@ -70,6 +70,11 @@ def _load(names, extra=None):
         src = _cut(fn)
         if src:
             exec(compile(src, 'app.py:' + fn, 'exec'), n)
+    # ops #1981: the stop path now also ends leftover plugin-manager and retention JVMs. Nothing runs here,
+    # so the check is a stub and the real stop helper is loaded.
+    n.setdefault('_tak_reap_aux_jvms', lambda *a, **k: {'killed': [], 'left': []})
+    if '_tak_stop_and_reap' not in n:
+        exec(compile(_cut('_tak_stop_and_reap'), 'app.py:_tak_stop_and_reap', 'exec'), n)
     return n
 
 
@@ -90,6 +95,8 @@ def _run_move(tls_pem=PEM, confirm=None, tmp='/tmp'):
         c = ' '.join(cmd) if not isinstance(cmd, str) else cmd
         if 'start takserver' in c:
             order.append('start-tak')
+        if 'is-active takserver' in c:      # ops #1992: the move waits for the stop to show
+            return types.SimpleNamespace(returncode=3, stdout='inactive\n', stderr='')
         return types.SimpleNamespace(returncode=0, stdout='<connection url="jdbc:postgresql://x/cot" password="p"/>',
                                      stderr='')
 

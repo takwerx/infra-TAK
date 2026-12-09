@@ -76,8 +76,9 @@ def _run(versions, install_rc, held=True):
         'TAK_PG_MAJOR': 18,
         '_TAK58_UPGRADE_DB_SH': '/nonexistent/upgrade-db.sh',
         '_TAK58_MANAGED_STORAGE': 'provider-managed',
+        '_tak_reap_aux_jvms': lambda *a, **k: {'killed': [], 'left': []},   # ops #1981: no JVMs here
     }
-    for helper in ('_tak58_fmt_measured', '_tak58_preflight_summary_line', '_dpkg_pkg_is_held', '_dpkg_pkg_unhold'):
+    for helper in ('_tak_stop_and_reap', '_tak58_fmt_measured', '_tak58_preflight_summary_line', '_dpkg_pkg_is_held', '_dpkg_pkg_unhold'):
         exec(compile(_cut(helper), 'app.py:' + helper, 'exec'), n)
     exec(compile(_cut('run_takserver_58_migration'), 'app.py:run_takserver_58_migration',
                  'exec'), n)

@@ -2365,7 +2365,7 @@ def clear_legacy_session_cookie(response):
     return response
 
 
-VERSION = "10.4.14-alpha"
+VERSION = "10.4.15-alpha"
 GITHUB_REPO = "takwerx/infra-TAK"
 
 # --- AGPL section 13: offer the Corresponding Source to network users ---------
@@ -36983,10 +36983,17 @@ def _update_notify_check_once(fast=False):
             subj = (f"⬆ Update pending on {server_id}" if len(new_items) == 1
                     else f"⬆ {len(new_items)} updates pending on {server_id}")
         try:
-            _guarddog_send_alert_email_via_relay(to_addr, subj, '\n'.join(lines))
-            emailed = True
-            print(f"[update-notify] emailed {len(new_items)} new update(s) to {to_addr} "
-                  f"({len(pending)} pending in all)", flush=True)
+            # ops #1845: the helper returns False (it does not raise) when the operator's
+            # notification pause is on or no valid address is left. That is NOT a sent mail:
+            # recording it as mailed lost 10.4.11 to 10.4.13 on a paused box for good.
+            if _guarddog_send_alert_email_via_relay(to_addr, subj, '\n'.join(lines)) is False:
+                print(f"[update-notify] mail not sent: held back (notifications paused or no valid "
+                      f"address). {len(new_items)} new update(s) will be mailed once it is resumed",
+                      flush=True)
+            else:
+                emailed = True
+                print(f"[update-notify] emailed {len(new_items)} new update(s) to {to_addr} "
+                      f"({len(pending)} pending in all)", flush=True)
         except Exception as e:
             print(f"[update-notify] email send failed: {e}", flush=True)
     # Persist ONLY what was successfully mailed (a failed send retries next sweep);
@@ -43175,6 +43182,11 @@ def _dns_precheck(settings, modules, resolve=None, timeout=DNS_PRECHECK_TIMEOUT,
     for t in threads:
         t.join(max(0.0, deadline - time.time()))
     local = set(_box_local_ipv4s() if local_ips is None else local_ips)
+    # ops #1935: with a custom certificate Caddy never asks Let's Encrypt, so the name does
+    # not have to point at this box. Behind a cloud gateway or WAF the names point at the
+    # gateway and the box's own outbound address is a NAT gateway: both differ from server_ip
+    # on a working setup. Such a name is 'front' (a front door), never 'mismatch'.
+    custom_cert = (settings.get('ssl_mode') or 'fqdn') == 'custom'
     rows = []
     for host, needed in hosts.items():
         ips, problem = answers.get(host) or ([], 'error: lookup timed out')
@@ -43190,12 +43202,15 @@ def _dns_precheck(settings, modules, resolve=None, timeout=DNS_PRECHECK_TIMEOUT,
             status = 'ok'
         elif local.intersection(ips):
             status = 'local'
+        elif custom_cert:
+            status = 'front'
         else:
             status = 'mismatch'
         rows.append({'host': host, 'needed': needed, 'ips': ips, 'status': status,
                      'error': problem if status == 'error' else ''})
-    blocking = [r for r in rows if r['needed'] and r['status'] in ('missing', 'mismatch')]
+    blocking = [] if custom_cert else [r for r in rows if r['needed'] and r['status'] in ('missing', 'mismatch')]
     return {'ok': not blocking, 'server_ip': sip, 'relay_ip': relay_ip, 'hosts': rows,
+            'custom_cert': custom_cert,
             'problems': [r['host'] for r in blocking],
             'message': _dns_precheck_message(blocking, sip, relay_ip) if blocking else ''}
 
@@ -46797,12 +46812,21 @@ def _local_deb_control_fields(deb_path):
     from the file name instead, so an Ubuntu console that holds a Rocky package pair can still
     name the version (ops #1983)."""
     try:
-        if not deb_path or not os.path.isfile(deb_path):
+        if not deb_path:
             return None, None
-        if str(deb_path).lower().endswith('.rpm'):
-            return _local_rpm_fields(deb_path)
-        rp = subprocess.run(['dpkg-deb', '-f', deb_path, 'Package'], capture_output=True, text=True, timeout=30)
-        rv = subprocess.run(['dpkg-deb', '-f', deb_path, 'Version'], capture_output=True, text=True, timeout=30)
+        # Every caller passes a file in UPLOAD_DIR (a name from secure_filename or from listing
+        # that folder). Read it from there only: the folder's real path plus the bare file name,
+        # normalised, and it must still be inside the folder (CodeQL py/path-injection, ops #1483).
+        root_real = os.path.realpath(UPLOAD_DIR)
+        target = os.path.normpath(os.path.join(root_real, os.path.basename(str(deb_path))))
+        if not target.startswith(root_real + os.sep):
+            return None, None
+        if not os.path.isfile(target):
+            return None, None
+        if target.lower().endswith('.rpm'):
+            return _local_rpm_fields(target)
+        rp = subprocess.run(['dpkg-deb', '-f', target, 'Package'], capture_output=True, text=True, timeout=30)
+        rv = subprocess.run(['dpkg-deb', '-f', target, 'Version'], capture_output=True, text=True, timeout=30)
         if rp.returncode != 0 or rv.returncode != 0:
             return None, None
         pkg = (rp.stdout or '').strip()
@@ -46915,8 +46939,19 @@ def _fedhub_host_refusal_from_probe(ok, out):
         return None
     if m.group(1) == 'yes' and m.group(2) == 'yes':
         return None
-    name = re.sub(r'[^\w .()/+-]', '', m.group(3)).strip()[:60] or 'an unknown system'
-    return (f'Federation Hub deploys to Ubuntu (or Debian) hosts only. This host is {name} and has no apt. '
+    # The text going back to the page holds only words fixed in this code, never a string the host
+    # sent (CodeQL py/stack-trace-exposure, ops #1483). The host's own name goes to the console log.
+    raw = re.sub(r'[^\w .()/+-]', '', m.group(3)).strip()[:60]
+    print(f'[fedhub] host check: no apt/dpkg on the hub host ({raw or "unknown system"})', flush=True)
+    low = raw.lower()
+    name = ''
+    for _needle, _label in (('rocky', 'Rocky Linux'), ('red hat', 'Red Hat Enterprise Linux'), ('rhel', 'Red Hat Enterprise Linux'),
+                            ('alma', 'AlmaLinux'), ('centos', 'CentOS'), ('oracle', 'Oracle Linux'),
+                            ('fedora', 'Fedora'), ('amazon', 'Amazon Linux'), ('suse', 'SUSE Linux'), ('alpine', 'Alpine Linux')):
+        if _needle in low:
+            name = _label
+            break
+    return (f'Federation Hub deploys to Ubuntu (or Debian) hosts only. This host {("is " + name + " and ") if name else ""}has no apt. '
             'The Rocky/RHEL .rpm from tak.gov is not supported yet. Point the Federation Hub page '
             'at an Ubuntu host. Nothing was changed on this host.')
 
@@ -50684,6 +50719,7 @@ def install_le_cert_on_8446(takserver_host, log_fn, wait_for_cert=True):
     subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True)
     time.sleep(10)
     subprocess.run('pkill -9 -f takserver 2>/dev/null; true', shell=True, capture_output=True)
+    _tak_reap_aux_jvms()    # ops #1981: pkill above cannot signal tak-owned JVMs from a non-root console
     time.sleep(5)
     try:
         # v10.0.5 non-root: read/back-up/patch CoreConfig via the broker — /opt/tak is
@@ -97434,6 +97470,11 @@ def _tak_restart_and_wait(plog, tag):
     """Restart TAK Server (native or container) and wait for 8089, 8443 and 8446."""
     cmd = ['systemctl', 'restart', 'takserver'] if not _tak_is_container() else ['docker', 'restart', TAK_CONTAINER]
     try:
+        if not _tak_is_container():
+            # ops #1981: stop, end the plugin-manager and retention JVMs the stop leaves, then start.
+            subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True, timeout=240)
+            _tak_reap_aux_jvms(plog)
+            cmd = ['systemctl', 'start', 'takserver']
         # Native `systemctl restart` blocks until ExecStart returns (100 s+ observed).
         r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=240)
         if r.returncode != 0:
@@ -111191,7 +111232,16 @@ def takserver_control():
                 results['ldap_resync'] = msg
         # v10.0.1: container-aware lifecycle — _tak_systemctl maps start/stop/
         # restart to `docker ...` in container mode (native systemctl on .deb).
-        subprocess.run(_tak_systemctl(action), shell=True, capture_output=True, text=True, timeout=120)
+        if action == 'restart' and not _tak_is_container():
+            # ops #1981: stop, end the plugin-manager and retention JVMs the stop leaves, then start.
+            # Native only (not container), so the commands are these fixed strings, the same text _tak_systemctl returns there.
+            subprocess.run('systemctl stop takserver', shell=True, capture_output=True, text=True, timeout=120)
+            _tak_reap_aux_jvms()
+            subprocess.run('systemctl start takserver', shell=True, capture_output=True, text=True, timeout=120)
+        else:
+            subprocess.run(_tak_systemctl(action), shell=True, capture_output=True, text=True, timeout=120)
+            if action == 'stop':
+                _tak_reap_aux_jvms()
         time.sleep(3)
         results['core'] = {'success': True, 'running': _takserver_running_local()}
     return jsonify({'success': True, 'results': results, 'action': action, 'target': target,
@@ -113941,6 +113991,7 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
         _say('Stopping TAK Server…')
         subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']),
                        capture_output=True, timeout=300)
+        _tak_reap_aux_jvms(_say)    # ops #1981
         _stage['stopped'] = True
 
         # 4. Install the 5.8 package. After this line the box is mid-upgrade.
@@ -119277,6 +119328,7 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
         say('Stopping TAK Server on the core…')
         subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True,
                        timeout=300)
+        _tak_reap_aux_jvms(say)    # ops #1981
         t_down = time.time()
 
         say('')
@@ -119731,7 +119783,7 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         # Step 1: Update Core (local) — per TAK guide, core first
         ulog("")
         ulog("━━━ Step 1/4: Stopping TAK Server ━━━")
-        subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True, timeout=90)
+        _tak_stop_and_reap(ulog)    # ops #1981: the plugin manager and retention JVMs outlive the plain stop
         ulog("✓ TAK Server stopped")
 
         ulog("")
@@ -120328,6 +120380,13 @@ def run_takserver_two_server_db_migrate(
         tak_migrate_log.append(entry)
         print(entry, flush=True)
 
+    def mlog_page(msg):
+        # The move log on the console page only, not the journal. For a reason text that came back from
+        # the password check on Server One: it holds no password (the password goes in on stdin and the
+        # reasons are fixed words or psql's first error line), but it comes out of a password function,
+        # so it stays out of print (CodeQL py/clear-text-logging-sensitive-data, ops #1483).
+        tak_migrate_log.append(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
     remote_dump = '/tmp/cot_migrate_infra_tak.dump'
     stopped_tak = False
     standdown_until = None
@@ -120420,8 +120479,40 @@ def run_takserver_two_server_db_migrate(
 
         mlog('')
         mlog('━━━ Stopping TAK Server (this host) ━━━')
-        subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True, timeout=45)
+        # ops #1992: TAK Server's own unit allows 90 seconds to stop (TimeoutStopUSec=1min 30s) and
+        # uses all of it, then a SIGKILL, when it is stopped soon after a restart. The stop got 45
+        # seconds, so the move failed with TAK Server down, and stopped_tak was set only after the
+        # stop returned, so the finally block below did not start it again. Mark it stopped BEFORE
+        # the stop, give the stop the unit's 90 seconds plus margin, then wait until systemd says
+        # inactive (or failed, after the SIGKILL) before anything is dumped.
         stopped_tak = True
+        stop_note = ''
+        try:
+            r_stop = subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']),
+                                    capture_output=True, text=True, timeout=120)
+            if getattr(r_stop, 'returncode', 0) != 0:
+                stop_note = f"systemctl stop exited {r_stop.returncode}: {(r_stop.stderr or '').strip()[:200]}"
+        except Exception as _e_stop:
+            stop_note = f'systemctl stop did not return within 120 seconds ({type(_e_stop).__name__})'
+        tak_state = ''
+        _stop_wait_end = time.time() + 120
+        while True:
+            try:
+                r_act = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'takserver']),
+                                       capture_output=True, text=True, timeout=15)
+                tak_state = (r_act.stdout or '').strip()
+            except Exception:
+                tak_state = ''
+            if tak_state in ('inactive', 'failed') or time.time() >= _stop_wait_end:
+                break
+            time.sleep(2)
+        if tak_state not in ('inactive', 'failed'):
+            raise RuntimeError(
+                f"TAK Server did not stop (systemd says '{tak_state or 'unknown'}'"
+                + (f'; {stop_note}' if stop_note else '') + '). Nothing was dumped or changed.')
+        if stop_note:
+            mlog(f'⚠ {stop_note}, but TAK Server is now {tak_state}')
+        _tak_reap_aux_jvms(mlog)    # ops #1981
         mlog('✓ TAK Server stopped')
 
         # ops #1664: count what the old database holds (TAK is stopped, so nothing is writing),
@@ -120524,7 +120615,8 @@ def run_takserver_two_server_db_migrate(
         pw_verify = db_pass
         ok_v, msg_v = _verify_server_one_db_password(new_s1_cfg, pw_verify, db_port=db_port, db_user=db_user, db_name=db_name)
         if not ok_v:
-            mlog(f'✗ DB auth check on new host failed: {msg_v}')
+            mlog_page(f'✗ DB auth check on new host failed: {msg_v}')
+            print('[db-move] DB auth check on new host failed; the reason is in the move log on the console page', flush=True)
             mlog('  (Restored DB keeps the martiuser password from the old server — ensure saved/CoreConfig password matches.)')
             tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
             return
@@ -120577,7 +120669,7 @@ def run_takserver_two_server_db_migrate(
 
         mlog('')
         mlog('━━━ Starting TAK Server ━━━')
-        subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=45)
+        subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=120)
         stopped_tak = False
         mlog('✓ TAK Server start issued')
 
@@ -120610,7 +120702,14 @@ def run_takserver_two_server_db_migrate(
     finally:
         if stopped_tak:
             mlog('⚠ Restarting TAK Server (migration did not finish cleanly)')
-            subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=45)
+            try:
+                subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']),
+                               capture_output=True, text=True, timeout=120)
+                mlog('✓ TAK Server start issued')
+            except Exception as _e_start:
+                mlog(f'✗ Could not start TAK Server again ({type(_e_start).__name__}). '
+                     'systemd may still be starting it. Look at the TAK Server page, '
+                     'start it if it is stopped, then retry the move.')
         if standdown_until:
             try:
                 _dbserver_standdown_end(only_if_until=standdown_until)
@@ -120879,8 +120978,21 @@ def run_cmd(cmd, desc=None, check=True, quiet=False, log=None, input=None):
         # superuser privileges". No-op as root / when shims absent.
         # input (ops #1530): text for the command's stdin, e.g. a secret that must not
         # be on the command line. None = no stdin, as before.
+        #
+        # ops #1981: a TAK Server stop leaves its plugin-manager and retention JVMs running (see
+        # _tak_reap_aux_jvms). Every deploy step that stops TAK goes through here, so the leftover
+        # check lives here: after a stop, and between the stop and the start of a restart.
+        _tak_cmd = cmd.strip() if isinstance(cmd, str) else ''
+        if _tak_cmd == 'systemctl restart takserver' and not _tak_is_container():
+            subprocess.run('systemctl stop takserver', shell=True, capture_output=True, text=True,
+                           timeout=600, env=_broker_shim_env())
+            _tak_reap_aux_jvms(_step)
+            cmd = 'systemctl start takserver'
+            _tak_cmd = ''
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=600,
                            env=_broker_shim_env(), input=input)
+        if _tak_cmd == 'systemctl stop takserver':
+            _tak_reap_aux_jvms(_step)
         if not quiet and r.stdout.strip():
             for line in r.stdout.strip().split('\n'):
                 if 'NEEDRESTART' not in line:
@@ -120912,6 +121024,58 @@ def wait_for_package_lock():
     NO TIMEOUT - waits as long as needed. Ticks every 10 seconds."""
     return wait_for_unattended_upgrade_worker(
         log_step, deploy_log, lambda: deploy_status.get('cancelled'))
+
+
+# ops #1988: fresh-install run fi-20261209-105141 (Ubuntu 22.04, dev 6961d74). The TAK Server deploy
+# ran `apt-get install` of the .deb; the download from a slow host took 9 minutes, so the console's
+# 600 s limit (run_cmd) fired while the takserver postinst was still running. The console stops its
+# own shell at the limit; apt-get and dpkg keep running and keep the dpkg lock. The deploy then went
+# to its dpkg fallback (it failed on that lock), read the half-configured state and stopped with
+# "FATAL: TAK Server did not install", seconds before dpkg finished a good install. A package that
+# is still being configured is not a failed install: after the limit, wait for apt and dpkg to end,
+# then read the package state.
+TAK_APT_SETTLE_WAIT = 1200     # seconds to wait for a running apt/dpkg to end (a slow postinst, 81 s in the box)
+TAK_APT_SETTLE_POLL = 5
+
+
+def _tak_pkg_state():
+    """(dpkg status text, installed) for the takserver package. `installed` needs the package at
+    `install ok installed` AND the unpacked tree: an empty /opt/tak is what a failed unpack leaves."""
+    try:
+        st = subprocess.run("dpkg-query -W -f='${Status}' takserver 2>/dev/null",
+                            shell=True, capture_output=True, text=True, timeout=30).stdout.strip()
+    except Exception:
+        st = ''
+    return st, ('install ok installed' in st and os.path.exists('/opt/tak/CoreConfig.example.xml'))
+
+
+def _apt_or_dpkg_busy():
+    """True while an apt/dpkg lock file is open, or an apt-get/apt/dpkg process runs. The process
+    check covers a box with no lsof (_apt_lock_held fails open there). Never raises."""
+    if _apt_lock_held():
+        return True
+    try:
+        r = subprocess.run(['pgrep', '-x', 'apt-get|apt|dpkg'], capture_output=True, text=True, timeout=10)
+        return r.returncode == 0 and bool((r.stdout or '').strip())
+    except Exception:
+        return False
+
+
+def _tak_apt_settle(log_fn, max_wait=TAK_APT_SETTLE_WAIT, poll=TAK_APT_SETTLE_POLL):
+    """Wait (bounded) until no apt or dpkg is running, then read the takserver package state.
+    Returns (status text, installed). Returns at once when nothing is running. After max_wait it
+    gives up waiting, says so, and returns the state as it is."""
+    waited = 0
+    while _apt_or_dpkg_busy():
+        if waited >= max_wait:
+            log_fn(f"  ⚠ apt or dpkg is still running after {waited}s; going on with the package state as it is.")
+            break
+        if waited % 30 == 0:
+            log_fn(f"  ⏳ apt/dpkg is still working (the console's time limit for the step has passed); "
+                   f"waiting for it to end... {waited}s")
+        time.sleep(poll)
+        waited += poll
+    return _tak_pkg_state()
 
 
 # ==========================================================================
@@ -122926,7 +123090,16 @@ def run_takserver_deploy(config):
             # an upgrade) is a downgrade; apt refuses with "Packages were downgraded and -y was used
             # without --allow-downgrades" otherwise. Harmless on a fresh install (no prior version).
             r1 = run_cmd(f'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --allow-downgrades {pkg} 2>&1', check=False)
+            _ok1 = bool(r1)
             if not r1:
+                # ops #1988: run_cmd stops at 600 s but its apt-get keeps running (and holds the
+                # dpkg lock). Wait for it to end and read the package state first: a slow download
+                # followed by a finished install is not a failure, and the dpkg fallback below
+                # would only die on the lock.
+                _st1, _ok1 = _tak_apt_settle(log_step)
+                if _ok1:
+                    log_step("  ✓ apt finished the install after the console's time limit (the package is installed).")
+            if not _ok1:
                 log_step("  apt-get failed, trying dpkg + dependency fix...")
                 run_cmd(f'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l dpkg -i {pkg} 2>&1', check=False)
                 run_cmd('DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -f -y 2>&1', "  Resolving dependencies...", check=False)
@@ -122954,11 +123127,11 @@ def run_takserver_deploy(config):
             # "✓ All certificates created" against a directory with no certs in it.
             # Measured on dev-4 2026-09-21. A customer would have read a fully green
             # deploy off a server that had never installed.
-            _pkg_state = subprocess.run(
-                "dpkg-query -W -f='${Status}' takserver 2>/dev/null",
-                shell=True, capture_output=True, text=True).stdout.strip()
-            _tak_installed = ('install ok installed' in _pkg_state
-                              and os.path.exists('/opt/tak/CoreConfig.example.xml'))
+            #
+            # ops #1988: first wait for any apt/dpkg still running (a step above can have hit
+            # the console's 600 s limit and left its process behind), so a package that is
+            # still being configured is not read as a failed install.
+            _pkg_state, _tak_installed = _tak_apt_settle(log_step)
             if not _tak_installed:
                 # Name the cause when we can. Converting a split-box (two-server) box
                 # back to single-server leaves takserver-core / takserver-database
@@ -131273,6 +131446,167 @@ def _tak_deploy_pin_jvm(pkg_path, say):
     return res
 
 
+# ops #1981: TAK Server's plugin manager and retention service outlive `systemctl stop takserver`.
+#
+# Field, Wed Dec 9 2026 (two-server 5.8 deploy on Ubuntu 22.04): TAK started at 09:57 and again at
+# 09:58, and each start left a Java `takserver-pm.jar` and `takserver-retention.jar`. The stop
+# between them (and every later stop and Update) ended only the newest pair. After a 5.8 to 5.9
+# Update the old pair, 5.8 code on Java 17, still ran beside the new Java 25 pair, 540 MB heap each.
+#
+# Cause (read from the 5.8 package, not guessed): /etc/init.d/takserver-plugins and
+# takserver-retention start their JVM with `su tak -c "./takserver-X.sh &"`, so each JVM lives in
+# its own login-session scope (`session-cN.scope`), not under takserver.service. Their `stop` is
+# `pkill -1 -f <jar>` (SIGHUP) and then they return, with no pid file and no wait. A JVM that does
+# not end on that one SIGHUP stays, and systemd never sees it because the scope is outside the unit.
+#
+# The stop path of every console flow therefore ends the leftovers itself: wait a short grace for
+# the JVMs the init script just signalled, then SIGKILL the session scope of each one still there.
+# `systemctl kill` is on the broker's allow-list (the Remove path already uses it for the tak
+# user's slice), so this works for a console that is not root.
+_TAK_AUX_JARS = ('takserver-pm.jar', 'takserver-retention.jar')
+_TAK_REAP_GRACE_S = 20
+
+
+def _tak_aux_jvms(proc_root='/proc', cgroup_root='/sys/fs/cgroup', tak_uid=None):
+    """Every `takserver-pm.jar` / `takserver-retention.jar` JVM the tak user runs, read from /proc
+    (no privilege needed). Each is {'pid', 'jar', 'start', 'unit', 'scope_ok'}: `start` is the
+    kernel start time in clock ticks (to tell the newest from an older one), `unit` the systemd
+    unit of its cgroup (`session-c2.scope`), `scope_ok` true when every process in that cgroup
+    is a TAK Server process (so ending the unit ends nothing else)."""
+    if tak_uid is None:
+        try:
+            import pwd as _pwd_a
+            tak_uid = _pwd_a.getpwnam('tak').pw_uid
+        except Exception:
+            return []          # no tak user: no TAK Server JVMs to find
+    out = []
+    try:
+        pids = [p for p in os.listdir(proc_root) if p.isdigit()]
+    except OSError:
+        return []
+    for pid in pids:
+        base = os.path.join(proc_root, pid)
+        try:
+            if os.stat(base).st_uid != tak_uid:
+                continue
+            with open(os.path.join(base, 'cmdline'), 'rb') as f:
+                args = [a.decode('utf-8', 'replace') for a in f.read().split(b'\0') if a]
+            if not args or os.path.basename(args[0]) != 'java' or '-jar' not in args:
+                continue
+            ji = args.index('-jar') + 1
+            jar = os.path.basename(args[ji]) if ji < len(args) else ''
+            if jar not in _TAK_AUX_JARS:
+                continue
+            with open(os.path.join(base, 'stat'), 'rb') as f:
+                start = int(f.read().decode('utf-8', 'replace').rsplit(')', 1)[1].split()[19])
+            unit, scope_ok = '', False
+            try:
+                with open(os.path.join(base, 'cgroup'), 'r') as f:
+                    cg = [ln.strip() for ln in f if ln.strip()][-1].split(':', 2)[-1]
+                unit = os.path.basename(cg)
+                with open(os.path.join(cgroup_root, cg.lstrip('/'), 'cgroup.procs')) as f:
+                    members = [m.strip() for m in f if m.strip().isdigit()]
+                scope_ok = bool(members)
+                for m in members:
+                    with open(os.path.join(proc_root, m, 'cmdline'), 'rb') as cf:
+                        if b'takserver' not in cf.read():
+                            scope_ok = False
+                            break
+            except Exception:
+                scope_ok = False
+            out.append({'pid': int(pid), 'jar': jar, 'start': start, 'unit': unit, 'scope_ok': scope_ok})
+        except (OSError, ValueError, IndexError):
+            continue          # the process ended while we looked
+    return out
+
+
+def _tak_reap_aux_jvms(plog=None, keep_newest=False, grace=None, jvms_fn=None, kill_fn=None, sleep_fn=None):
+    """End every leftover TAK Server plugin-manager and retention JVM (ops #1981).
+
+    After a stop (`keep_newest=False`): wait up to `grace` seconds for the JVMs the init script
+    signalled to end by themselves, then SIGKILL the rest. With `keep_newest=True` (a console start
+    or an unknown state): for each jar, keep the newest JVM and end the older ones at once.
+    Returns {'killed': [pids], 'left': [pids]}; `left` is what could not be ended, and is logged.
+    Never raises: a stop must not fail because of cleanup. Native TAK only (a container's JVMs are
+    its own)."""
+    def _log(msg):
+        if plog:
+            plog(msg)
+        else:
+            print(f"[tak-reap] {msg}", flush=True)
+    result = {'killed': [], 'left': []}
+    try:
+        if jvms_fn is None:
+            if not os.path.exists('/opt/tak') or _tak_is_container():
+                return result
+            jvms_fn = _tak_aux_jvms
+        sleep_fn = sleep_fn or time.sleep
+        grace = _TAK_REAP_GRACE_S if grace is None else grace
+
+        seen = []     # after a stop: the JVMs there when the stop returned (pid and start time)
+
+        def _strays():
+            jvms = jvms_fn()
+            if not keep_newest:
+                # Only what was already running when the stop returned is a leftover. A JVM that starts
+                # inside the grace (Guard Dog or the post-update sweep starting TAK again) is a live one.
+                if not seen:
+                    seen.append({(j['pid'], j.get('start')) for j in jvms})
+                    return jvms
+                return [j for j in jvms if (j['pid'], j.get('start')) in seen[0]]
+            newest = {}
+            for j in jvms:
+                if j['jar'] not in newest or j['start'] > newest[j['jar']]['start']:
+                    newest[j['jar']] = j
+            return [j for j in jvms if newest[j['jar']] is not j]
+
+        left = _strays()
+        if not left:
+            return result
+        if not keep_newest:
+            waited = 0
+            while left and waited < grace:
+                sleep_fn(1)
+                waited += 1
+                left = _strays()
+        for j in left:
+            if kill_fn is not None:
+                kill_fn(j)
+            elif j.get('scope_ok') and re.fullmatch(r'session-[A-Za-z0-9]{1,16}\.scope', j['unit']):
+                subprocess.run(_sudo_wrap(['systemctl', 'kill', '--signal=SIGKILL', j['unit']]),
+                               capture_output=True, text=True, timeout=30)
+            else:
+                import signal as _sig
+                try:
+                    os.kill(j['pid'], _sig.SIGKILL)
+                except OSError:
+                    pass
+        if left:
+            sleep_fn(2)
+        after = {j['pid'] for j in _strays()}
+        result['killed'] = [j['pid'] for j in left if j['pid'] not in after]
+        result['left'] = [j['pid'] for j in left if j['pid'] in after]
+        if result['killed']:
+            _log("✓ Ended %d TAK Server process(es) left running after the stop: %s" % (
+                len(result['killed']),
+                ', '.join('%s pid %d' % (j['jar'], j['pid']) for j in left if j['pid'] in result['killed'])))
+        if result['left']:
+            _log("⚠ Could not end TAK Server process(es) still running after the stop: "
+                 + ', '.join('%s pid %d' % (j['jar'], j['pid']) for j in left if j['pid'] in result['left']))
+    except Exception as e:
+        _log(f"⚠ Leftover-process check skipped: {str(e)[:120]}")
+    return result
+
+
+def _tak_stop_and_reap(plog=None, timeout=90):
+    """`systemctl stop takserver` for native TAK, then end any plugin manager or retention JVM that
+    outlived it (ops #1981). The one stop every flow that stops TAK Server should use."""
+    r = subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True,
+                       timeout=timeout)
+    _tak_reap_aux_jvms(plog)
+    return r
+
+
 # ops #1824: how long, after the first 30 s, the deploy waits for TAK Server's first start.
 _TAK_FIRST_START_EXTRA_WAIT_S = 300
 
@@ -131872,6 +132206,14 @@ try:
     _pin_takserver_jvm()
 except Exception as _e:
     print(f"[jvm-pin] startup pin skipped: {_e}", flush=True)
+
+# ops #1981: a box whose earlier stops left an old plugin-manager or retention JVM running (two of
+# each, the older on 5.8 code and Java 17 after a 5.9 Update) is cleaned at the next console start:
+# the newest JVM of each stays, the older ones end. Boxes that never had the problem find nothing.
+try:
+    _tak_reap_aux_jvms(keep_newest=True)
+except Exception as _e:
+    print(f"[tak-reap] startup check skipped: {_e}", flush=True)
 
 
 def _start_guarddog_background_at_boot():

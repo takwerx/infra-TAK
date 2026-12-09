@@ -61,9 +61,12 @@ def _reader():
 
 # ── reading the answer ────────────────────────────────────────────────────────
 
-def test_rocky_answer_is_refused_with_the_host_name_and_the_way_out():
+def test_rocky_answer_is_refused_with_the_system_family_and_the_way_out():
+    # ops #1483: the family word is fixed text in the code; the host's own string (here "9.9 (Blue Onyx)")
+    # is not copied into the answer, so the answer holds nothing the host sent.
     msg = _reader()['_fedhub_host_refusal_from_probe'](True, ROCKY)
-    assert msg and 'Rocky Linux 9.9' in msg
+    assert msg and 'This host is Rocky Linux and has no apt' in msg
+    assert '9.9' not in msg and 'Blue Onyx' not in msg
     assert 'Ubuntu' in msg and 'Nothing was changed on this host' in msg
     assert '.deb' not in msg.split('Ubuntu')[0]  # the old message told the operator to upload a .deb
 
@@ -87,6 +90,24 @@ def test_apt_without_dpkg_or_the_reverse_is_refused():
 def test_the_host_name_cannot_inject_text_into_the_message():
     msg = _reader()['_fedhub_host_refusal_from_probe'](True, 'FEDHUB_HOST apt=no dpkg=no name=<b>x</b>`id`$(x)')
     assert '<' not in msg and '`' not in msg and '$(' not in msg
+
+
+def test_no_text_from_the_host_reaches_the_answer_and_the_name_goes_to_the_console_log(capsys):
+    # ops #1483 (CodeQL py/stack-trace-exposure): a host string an unknown system sends back is
+    # never returned to the page; it is printed for the console journal instead.
+    msg = _reader()['_fedhub_host_refusal_from_probe'](True, 'FEDHUB_HOST apt=no dpkg=no name=Zorp9000 OS 12')
+    assert 'Zorp9000' not in msg and 'OS 12' not in msg
+    assert 'This host has no apt.' in msg      # no family known: no family word
+    assert 'Zorp9000 OS 12' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('name,word', [('Rocky Linux 9.4 (Blue Onyx)', 'Rocky Linux'),
+                                       ('Red Hat Enterprise Linux 9.4', 'Red Hat Enterprise Linux'),
+                                       ('AlmaLinux 9.3', 'AlmaLinux'), ('CentOS Stream 9', 'CentOS'),
+                                       ('Amazon Linux 2023', 'Amazon Linux')])
+def test_each_known_rpm_family_is_named_with_its_fixed_word(name, word):
+    msg = _reader()['_fedhub_host_refusal_from_probe'](True, f'FEDHUB_HOST apt=no dpkg=no name={name}')
+    assert f'This host is {word} and has no apt.' in msg
 
 
 # ── the real probe command, run by a shell ────────────────────────────────────

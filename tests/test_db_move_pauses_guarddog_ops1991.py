@@ -72,8 +72,12 @@ def _cut(name):
 
 def _load(names, extra=None):
     n = {'os': os, 're': re, 'shlex': shlex, 'time': time, '_sudo_wrap': lambda a: a,
-         'print': lambda *a, **k: None}
+         'print': lambda *a, **k: None,
+         # ops #1981: the move calls this after every TAK stop. Its own tests are in
+         # test_tak_leftover_jvms_reaped_ops1981.py; here it is a no-op (this test is about Guard Dog).
+         '_tak_reap_aux_jvms': lambda *a, **k: None}
     n.update(extra or {})
+    n.setdefault('_tak_reap_aux_jvms', lambda *a, **k: {'killed': [], 'left': []})   # ops #1981 call in the move
     for fn in names:
         exec(compile(_cut(fn), 'app.py:' + fn, 'exec'), n)
     return n
@@ -118,6 +122,8 @@ def _run_move(tmp, fail_dump=False, begin_raises=False, boom_in_setup=False):
             ev.append(('stop-tak', state['paused']))
         if 'start takserver' in c:
             ev.append(('start-tak', state['paused']))
+        if 'is-active takserver' in c:      # ops #1992: the move waits for the stop to show
+            return types.SimpleNamespace(returncode=3, stdout='inactive\n', stderr='')
         return types.SimpleNamespace(returncode=0, stdout='<connection url="jdbc:postgresql://x/cot" password="p"/>',
                                      stderr='')
 
