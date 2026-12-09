@@ -109357,9 +109357,10 @@ def takserver_control():
         # restart to `docker ...` in container mode (native systemctl on .deb).
         if action == 'restart' and not _tak_is_container():
             # ops #1981: stop, end the plugin-manager and retention JVMs the stop leaves, then start.
-            subprocess.run(_tak_systemctl('stop'), shell=True, capture_output=True, text=True, timeout=120)
+            # Native only (not container), so the commands are these fixed strings, the same text _tak_systemctl returns there.
+            subprocess.run('systemctl stop takserver', shell=True, capture_output=True, text=True, timeout=120)
             _tak_reap_aux_jvms()
-            subprocess.run(_tak_systemctl('start'), shell=True, capture_output=True, text=True, timeout=120)
+            subprocess.run('systemctl start takserver', shell=True, capture_output=True, text=True, timeout=120)
         else:
             subprocess.run(_tak_systemctl(action), shell=True, capture_output=True, text=True, timeout=120)
             if action == 'stop':
