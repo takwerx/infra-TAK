@@ -34096,6 +34096,22 @@ NODE_SECURITY_RELEASES = (
      'upstream_pending': ('cloudtak-print',),
      'reason': 'several flaws in how Node.js handles HTTPS and HTTP/2, including one that can '
                'leak server memory into web responses'},
+    # ops #1998: the 2026-12-09 release (22.24.0 / 24.24.0 / 26.15.0). Four High flaws (HTTP/2
+    # file sending, a TLS 1.2 certificate swap, IPv6 certificate checks, a PEM key that waits on
+    # stdin); CVE-2026-143941 is the first. None is known to be attacked and none reaches our
+    # services as they run, so this is a next-release flag, not a patch-now one.
+    # https://nodejs.org/en/blog/vulnerability/december-2026-security-releases
+    # `upstream_pending`: TAK Portal (its Dockerfile pins node:26-alpine by digest, 26.13.1, so a
+    # rebuild cannot get 26.15.0 until TAK Portal bumps it) and Node-RED (no `-22` tag on Node
+    # 22.24.0 yet; the last one took 6 days). `cloudtak-print` as above. Remove each key the day
+    # its upstream ships and the pin moves (TAK Portal: its release; Node-RED: NODERED_IMAGE).
+    # Remote Assist and CloudTAK build FROM floating tags (node:22-alpine, node:26-alpine3.24) and
+    # Update pulls the base first (ops #135), so they are NOT pending: release this only once
+    # Docker Hub has 22.24.0 and 26.15.0 under those tags, or add them here until it does.
+    {'id': 'CVE-2026-143941', 'released': '2026-12-09',
+     'fixed': {22: '22.24.0', 24: '24.24.0', 26: '26.15.0'},
+     'upstream_pending': ('takportal', 'nodered', 'cloudtak-print'),
+     'reason': 'several flaws in how Node.js handles HTTP/2 and TLS'},
 )
 
 # Node-based modules whose containers are checked: module key (as in /api/modules/version) →
