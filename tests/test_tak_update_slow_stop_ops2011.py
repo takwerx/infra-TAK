@@ -32,6 +32,7 @@ import ast
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import time
 import types
@@ -63,8 +64,7 @@ class _Box:
 
     def run(self, cmd, **kw):
         self.calls.append((cmd, kw))
-        is_stop = (cmd == 'systemctl stop takserver' if isinstance(cmd, str)
-                   else cmd[-3:] == ['systemctl', 'stop', 'takserver'] or cmd == ['systemctl', 'stop', 'takserver'])
+        is_stop = cmd[-3:] in (['systemctl', 'stop', 'takserver'], ['docker', 'stop', 'takserver'])
         if is_stop:
             if self.stop_times_out:
                 raise subprocess.TimeoutExpired(cmd, kw.get('timeout'))
@@ -84,7 +84,7 @@ class _Box:
         def reap(plog=None, **kw):
             box.reaped += 1
             return {'killed': [], 'left': []}
-        ns = {'subprocess': sub, 'os': osm, 'time': clock, 'OSError': OSError,
+        ns = {'subprocess': sub, 'shlex': shlex, 'os': osm, 'time': clock, 'OSError': OSError,
               '_sudo_wrap': lambda c: list(c), '_tak_reap_aux_jvms': reap,
               '_tak_native_java_procs': lambda: list(box.procs), 'print': lambda *a, **k: None}
         exec(compile(_segment('_tak_stop_and_reap'), 'app.py:_tak_stop_and_reap', 'exec'), ns)
@@ -140,12 +140,16 @@ def test_a_normal_stop_is_unchanged_and_never_looks_for_processes_to_kill():
     assert box.reaped == 1
 
 
-def test_the_rocky_updater_passes_its_container_aware_stop_as_a_shell_string():
+def test_the_rocky_updater_passes_its_container_aware_stop_command_and_no_shell_is_used():
     box = _Box(stop_times_out=True, procs=())
     ok, _ = _stop(box, stop_cmd='systemctl stop takserver')
     assert ok is True
     (cmd, kw), = box.calls
-    assert cmd == 'systemctl stop takserver' and kw['shell'] is True and kw['timeout'] > 90
+    assert cmd == ['systemctl', 'stop', 'takserver'] and not kw.get('shell') and kw['timeout'] > 90
+    box = _Box(stop_times_out=False)
+    _stop(box, stop_cmd='docker stop takserver')                 # the container form of the same step
+    assert box.calls[0][0] == ['docker', 'stop', 'takserver']
+    assert 'shell=True' not in _segment('_tak_stop_and_reap')
 
 
 def test_both_two_server_updaters_use_the_tolerant_stop_and_abort_cleanly_when_it_fails():

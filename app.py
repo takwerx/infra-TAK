@@ -131407,17 +131407,14 @@ def _tak_stop_and_reap(plog=None, timeout=None, stop_cmd=None):
     after 90 seconds" although systemd was about to finish the job. Now the console waits longer
     than systemd does; if its wait still runs out, it looks at what is running: no TAK process
     left means TAK is down and the Update goes on, processes left are ended with SIGKILL first.
-    `stop_cmd` is a shell string (the Rocky/RHEL updater passes the container-aware one); the
-    default is `systemctl stop takserver`."""
+    `stop_cmd` is a command string, split into arguments and run without a shell (the Rocky/RHEL
+    updater passes the container-aware `_tak_systemctl('stop')`); the default is `systemctl stop takserver`."""
     timeout = 240 if timeout is None else timeout     # systemd's own limit is 90 s, then SIGKILL
     say = plog if plog else (lambda m: print(m, flush=True))
     timed_out = False
     try:
-        if stop_cmd:
-            subprocess.run(stop_cmd, shell=True, capture_output=True, text=True, timeout=timeout)
-        else:
-            subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True,
-                           text=True, timeout=timeout)
+        argv = shlex.split(stop_cmd) if stop_cmd else ['systemctl', 'stop', 'takserver']
+        subprocess.run(_sudo_wrap(argv), capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
     _tak_reap_aux_jvms(plog)
