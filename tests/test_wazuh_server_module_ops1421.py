@@ -409,7 +409,6 @@ def _icons_used(name):
 @pytest.mark.parametrize('page', ['wazuh.html', 'wazuh_server.html'])
 def test_every_icon_on_the_wazuh_pages_is_in_the_console_icon_font(page):
     used = _icons_used(page)
-    assert used, 'the page should use at least one icon'
     assert used <= ICONS_IN_FONT, 'not in the icon font: %s' % sorted(used - ICONS_IN_FONT)
 
 
@@ -433,3 +432,50 @@ def test_the_server_page_tables_fit_a_phone():
     assert '.config-table td:not(:first-child){overflow-wrap:anywhere}' in TEMPLATE
     media = TEMPLATE[TEMPLATE.index('@media(max-width:700px){\n.config-table'):]
     assert '.alerts-table tr{display:block' in media and '.alerts-table td{display:block' in media
+
+
+# AJ's picks (ops #1421, Wed Dec 9, 2026): Material Symbols "threat_intelligence" for the Wazuh agent and "memory_alt"
+# for the Wazuh server. Neither is in the console's subset icon font, so each ships as one SVG file that every place
+# for that module points at.
+WAZUH_ICON = '/static/logos/wazuh-threat-intelligence.svg'
+WAZUH_SERVER_ICON = '/static/logos/wazuh-server-memory-alt.svg'
+
+
+def _svg(name):
+    return (REPO / 'static' / 'logos' / name).read_text(encoding='utf-8')
+
+
+def test_the_wazuh_icon_files_are_the_two_material_symbols_AJ_picked():
+    agent, server = _svg('wazuh-threat-intelligence.svg'), _svg('wazuh-server-memory-alt.svg')
+    for svg in (agent, server):
+        assert svg.startswith('<svg') and 'viewBox="0 -960 960 960"' in svg and 'fill="#3b82f6"' in svg
+    assert 'M530-80q-11 0-20.5-5.5' in agent   # the first stroke of Google's threat_intelligence path
+    assert 'M240-360h80v-240h-80v240Z' in server  # the first stroke of Google's memory_alt path
+    assert agent != server
+
+
+@pytest.mark.parametrize('page,icon', [('wazuh.html', WAZUH_ICON), ('wazuh_server.html', WAZUH_SERVER_ICON)])
+def test_each_wazuh_page_shows_its_own_icon_in_the_header(page, icon):
+    text = (REPO / 'templates' / page).read_text(encoding='utf-8')
+    assert text.count('src="%s"' % icon) == 2  # the not-installed header and the installed header
+    other = WAZUH_SERVER_ICON if icon == WAZUH_ICON else WAZUH_ICON
+    assert other not in text
+    assert '>shield<' not in text and '>hub<' not in text
+
+
+def test_sidebar_and_cards_give_the_agent_and_the_server_their_own_icon():
+    app = (REPO / 'app.py').read_text(encoding='utf-8')
+    assert "WAZUH_ICON_URL = '%s'" % WAZUH_ICON in app and "WAZUH_SERVER_ICON_URL = '%s'" % WAZUH_SERVER_ICON in app
+    agent_card = app[app.index("modules['wazuh'] = {"):app.index("modules['wazuh_server'] = {")]
+    server_card = app[app.index("modules['wazuh_server'] = {"):]
+    assert "'icon_data': WAZUH_ICON_URL," in agent_card[:900]
+    assert "'icon_data': WAZUH_SERVER_ICON_URL," in server_card[:900]
+    assert "link('/wazuh', '<img src=\"%s\"" % WAZUH_ICON in app
+    assert "link('/wazuh-server', '<img src=\"%s\"" % WAZUH_SERVER_ICON in app
+    assert 'U0001F6E1</span><span>Wazuh' not in app and 'U0001F6F0</span><span>Wazuh' not in app
+
+
+def test_both_wazuh_icon_files_are_listed_for_attribution():
+    attribution = (REPO / 'static' / 'logos' / 'ATTRIBUTION.md').read_text(encoding='utf-8')
+    assert 'wazuh-threat-intelligence.svg' in attribution and 'wazuh-server-memory-alt.svg' in attribution
+    assert 'Apache-2.0' in attribution
