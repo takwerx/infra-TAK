@@ -72,7 +72,10 @@ def _cut(name):
 
 def _load(names, extra=None):
     n = {'os': os, 're': re, 'shlex': shlex, 'time': time, '_sudo_wrap': lambda a: a,
-         'print': lambda *a, **k: None}
+         'print': lambda *a, **k: None,
+         # ops #1981: the move calls this after every TAK stop. Its own tests are in
+         # test_tak_leftover_jvms_reaped_ops1981.py; here it is a no-op (this test is about Guard Dog).
+         '_tak_reap_aux_jvms': lambda *a, **k: None}
     n.update(extra or {})
     for fn in names:
         exec(compile(_cut(fn), 'app.py:' + fn, 'exec'), n)
