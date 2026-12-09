@@ -53,14 +53,20 @@ case "$*" in
   "inspect -f"*)
     if [ "$st" = dead ]; then echo "exited 2026-12-08T20:00:00Z"; exit 0; fi
     # a container that started `age` seconds ago when it is still starting, else 600 s ago
-    if [ "$st" = starting ]; then a=$age; else a=600; fi
+    if [ "$st" = starting ] || [ "$st" = restarted ]; then a=$age; else a=600; fi
     echo "running $(date -u -d @$((now - a)) +%%Y-%%m-%%dT%%H:%%M:%%SZ)"; exit 0 ;;
   "logs --tail"*)
     echo '{"event":"Outpost mode","level":"info","timestamp":"2026-12-08T20:00:00Z"}'
     echo '{"event":"Successfully connected websocket","level":"info","timestamp":"2026-12-08T20:00:01Z"}'
     exit 0 ;;
   "logs abc123")
+    # no --since: the whole file, including the start before the restart
+    echo "{\\"event\\":\\"Starting LDAP server\\",\\"level\\":\\"info\\",\\"timestamp\\":\\"$(date -u -d @$((now - 1000)) +%%Y-%%m-%%dT%%H:%%M:%%SZ)\\"}"
+    exit 0 ;;
+  "logs --since"*)
     [ "$st" = nolog ] && exit 1
+    # the log of THIS start only: `restarted` is an outpost docker restarted 30 s ago whose log
+    # file still holds an older "Starting LDAP server" line (see the next case)
     echo '{"event":"Outpost mode","level":"info","timestamp":"2026-12-08T20:00:00Z"}'
     if [ "$st" = listening ]; then
       echo "{\\"event\\":\\"Starting LDAP server\\",\\"level\\":\\"info\\",\\"timestamp\\":\\"$(date -u -d @$((now - age)) +%%Y-%%m-%%dT%%H:%%M:%%SZ)\\"}"
@@ -251,3 +257,12 @@ def test_a_half_deployed_lib_without_the_helper_keeps_the_old_behaviour(box):
     assert 'waiting, not recreating it' not in out
     assert len(recreated) == 1, recreated
     assert 'Boot sequence complete' in out
+
+
+def test_a_restarted_outpost_is_judged_by_its_new_start_not_the_old_log(box):
+    # `docker restart` keeps the log file: it still holds "Starting LDAP server" from 1000 s ago.
+    # The restarted outpost is still starting (30 s), so it is waited for, not recreated.
+    out, recreated, _ = box(groups_ok_after=300, state='restarted', age=30)
+    assert recreated == [], out
+    assert 'is starting (' in out
+    assert 'no recreate needed' in out

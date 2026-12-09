@@ -248,7 +248,9 @@ gd_ldap_outpost_state() {
   [ "$_status" = "running" ] || { echo "dead 0"; return 0; }
   _now_s="$(date -u +%s 2>/dev/null)"
   # no readable log (a log driver that keeps none): cannot tell "still starting" from "up", so unknown
-  _logs="$(docker logs "$_cid" 2>&1)" || { echo "unknown 0"; return 0; }
+  # Only the log since THIS start: `docker restart` (the watcher, an Update, the operator) keeps the
+  # old log, so an earlier "Starting LDAP server" must not make a restarted outpost look ready.
+  _logs="$(docker logs --since "$_started" "$_cid" 2>&1)" || { echo "unknown 0"; return 0; }
   _line="$(printf '%s\n' "$_logs" | grep -m1 '"Starting LDAP server"')"
   if [ -n "$_line" ]; then
     _ts="$(printf '%s' "$_line" | sed -n 's/.*"timestamp":"\([^"]*\)".*/\1/p')"
