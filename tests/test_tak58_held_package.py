@@ -79,7 +79,7 @@ def _run(versions, install_rc, held=True):
         '_TAK58_UPGRADE_DB_SH': '/nonexistent/upgrade-db.sh',
         '_TAK58_MANAGED_STORAGE': 'provider-managed',
     }
-    for helper in ('_tak58_fmt_measured', '_tak58_preflight_summary_line'):
+    for helper in ('_tak58_fmt_measured', '_tak58_preflight_summary_line', '_dpkg_pkg_is_held', '_dpkg_pkg_unhold'):
         exec(compile(_cut(helper), 'app.py:' + helper, 'exec'), n)
     merge_tak59(n)           # 10.5.0 T1/T2 helpers
     exec(compile(_cut('run_takserver_58_migration'), 'app.py:run_takserver_58_migration',
@@ -155,9 +155,11 @@ def test_refused_install_restarts_tak_and_is_not_called_mid_upgrade():
         ['systemctl', 'stop', 'takserver'])
 
 
-def test_a_hold_that_was_there_is_put_back():
+def test_a_hold_that_was_there_is_cleared():
+    # ops #1877: not put back any more: TAK comes from a file, nothing needs the hold
     calls, _, _ = _run(('5.7-RELEASE32', '5.8-RELEASE92'), 1)
-    assert (['dpkg', '--set-selections'], 'takserver hold\n') in calls
+    assert (['dpkg', '--set-selections'], 'takserver install\n') in calls
+    assert not any(inp == 'takserver hold\n' for _, inp in calls)
     calls, _, _ = _run(('5.7-RELEASE32', '5.8-RELEASE92'), 1, held=False)
     assert not any(c == ['dpkg', '--set-selections'] for c, _ in calls)
 
