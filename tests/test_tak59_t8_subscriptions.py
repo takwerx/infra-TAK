@@ -220,6 +220,23 @@ def _collector():
     return mod
 
 
+@pytest.mark.parametrize('out,want', [
+    ('1234:\ngarbage-first heap   total 724992K, used 363455K [0x0, 0x1)\n region size 2048K', (354, 708)),
+    ('1234:\ngarbage-first heap   total reserved 2615296K, committed 399360K, used 327307K [0x0, 0x1)\n', (319, 390)),
+])
+def test_the_collector_reads_the_heap_line_of_java_17_and_of_java_25(out, want):
+    # Java 25 (TAK Server 5.9) words the line differently: the old pattern found nothing and the heap chart
+    # read 0 (seen on a 5.9 Rocky box, jcmd GC.heap_info on the messaging JVM).
+    m = _collector()
+
+    def _run(cmd, timeout=None):
+        if cmd[0] == 'pgrep':
+            return types.SimpleNamespace(stdout='1234\n', returncode=0)
+        return types.SimpleNamespace(stdout=out, returncode=0)
+    m._run = _run
+    assert m.read_jvm_heap() == want
+
+
 def test_the_collector_counts_only_live_rows_on_59_and_all_rows_otherwise():
     m = _collector()
     rows = [LIVE, CLOSED, dict(CLOSED, ipAddress='172.18.0.2')]

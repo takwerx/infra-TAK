@@ -315,7 +315,9 @@ def read_jvm_heap():
             if owner and owner != 'root':
                 r = _run(['sudo', '-u', owner, 'jcmd', pid, 'GC.heap_info'], timeout=10)
                 out = (r.stdout if r else '') or ''
-        m = re.search(r'total\s+(\d+)K,\s+used\s+(\d+)K', out)   # G1: "total 724992K, used 363455K"
+        # Java 17 prints "total 724992K, used 363455K"; Java 25 (TAK Server 5.9) prints
+        # "total reserved 2615296K, committed 399360K, used 327307K". Committed is what the chart shows.
+        m = re.search(r'total\s+(?:reserved\s+\d+K,\s+committed\s+)?(\d+)K,\s+used\s+(\d+)K', out)
         if m:
             return int(m.group(2)) // 1024, int(m.group(1)) // 1024   # used_mb, committed(total)_mb
     except Exception:
