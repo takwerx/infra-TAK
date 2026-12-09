@@ -120371,9 +120371,40 @@ def run_takserver_two_server_db_migrate(
 
         mlog('')
         mlog('━━━ Stopping TAK Server (this host) ━━━')
-        subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True, timeout=45)
-        _tak_reap_aux_jvms(mlog)    # ops #1981
+        # ops #1992: TAK Server's own unit allows 90 seconds to stop (TimeoutStopUSec=1min 30s) and
+        # uses all of it, then a SIGKILL, when it is stopped soon after a restart. The stop got 45
+        # seconds, so the move failed with TAK Server down, and stopped_tak was set only after the
+        # stop returned, so the finally block below did not start it again. Mark it stopped BEFORE
+        # the stop, give the stop the unit's 90 seconds plus margin, then wait until systemd says
+        # inactive (or failed, after the SIGKILL) before anything is dumped.
         stopped_tak = True
+        stop_note = ''
+        try:
+            r_stop = subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']),
+                                    capture_output=True, text=True, timeout=120)
+            if getattr(r_stop, 'returncode', 0) != 0:
+                stop_note = f"systemctl stop exited {r_stop.returncode}: {(r_stop.stderr or '').strip()[:200]}"
+        except Exception as _e_stop:
+            stop_note = f'systemctl stop did not return within 120 seconds ({type(_e_stop).__name__})'
+        tak_state = ''
+        _stop_wait_end = time.time() + 120
+        while True:
+            try:
+                r_act = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'takserver']),
+                                       capture_output=True, text=True, timeout=15)
+                tak_state = (r_act.stdout or '').strip()
+            except Exception:
+                tak_state = ''
+            if tak_state in ('inactive', 'failed') or time.time() >= _stop_wait_end:
+                break
+            time.sleep(2)
+        if tak_state not in ('inactive', 'failed'):
+            raise RuntimeError(
+                f"TAK Server did not stop (systemd says '{tak_state or 'unknown'}'"
+                + (f'; {stop_note}' if stop_note else '') + '). Nothing was dumped or changed.')
+        if stop_note:
+            mlog(f'⚠ {stop_note}, but TAK Server is now {tak_state}')
+        _tak_reap_aux_jvms(mlog)    # ops #1981
         mlog('✓ TAK Server stopped')
 
         # ops #1664: count what the old database holds (TAK is stopped, so nothing is writing),
@@ -120530,7 +120561,7 @@ def run_takserver_two_server_db_migrate(
 
         mlog('')
         mlog('━━━ Starting TAK Server ━━━')
-        subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=45)
+        subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=120)
         stopped_tak = False
         mlog('✓ TAK Server start issued')
 
@@ -120563,7 +120594,14 @@ def run_takserver_two_server_db_migrate(
     finally:
         if stopped_tak:
             mlog('⚠ Restarting TAK Server (migration did not finish cleanly)')
-            subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=45)
+            try:
+                subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']),
+                               capture_output=True, text=True, timeout=120)
+                mlog('✓ TAK Server start issued')
+            except Exception as _e_start:
+                mlog(f'✗ Could not start TAK Server again ({type(_e_start).__name__}). '
+                     'systemd may still be starting it. Look at the TAK Server page, '
+                     'start it if it is stopped, then retry the move.')
         if standdown_until:
             try:
                 _dbserver_standdown_end(only_if_until=standdown_until)
