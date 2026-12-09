@@ -35,7 +35,7 @@ VER = ['_TAK_VER_RE', '_tak_artifact_version', '_os_upgrade_tak_version_tuple', 
        '_tak_version_tuple_of', '_tak_required_java', '_TAK59_MIN_SCHEMA_VERSION', '_TAK_SCHEMA_JAVA_FAIL_RE',
        '_tak_min_schema_version', '_tak_schema_output_failure']
 CARD = ['_TAK59', '_TAK59_OLDEST_UPGRADE', '_tak59_stop_lifted', '_tak59_problems', '_tak59_staged', '_tak59_install_pick',
-        '_tak59_rollback_target', '_tak59_page_state']
+        '_TAK_RELEASE_RE', '_tak_release_key', '_tak59_two_server_pick', '_tak59_rollback_target', '_tak59_page_state']
 
 
 def _ns(names, **extra):
@@ -79,7 +79,7 @@ def test_a_box_that_is_not_on_59_is_never_called_broken(inst):
 # ── the card's facts (T7) ────────────────────────────────────────────────────────────────────────
 
 def _state(tmp_path, installed, files=(), lifted=True, snaps=(), jars=(), container=False, mode=None,
-           java=(25, 25, 25), schema=109):
+           java=(25, 25, 25), schema=109, family='debian'):
     tmp_path.mkdir(parents=True, exist_ok=True)
     for f in files:
         (tmp_path / f).write_bytes(b'x')
@@ -88,6 +88,7 @@ def _state(tmp_path, installed, files=(), lifted=True, snaps=(), jars=(), contai
              _tak_is_container=lambda: container, _tak_is_fedhub_artifact=lambda f: 'fed-hub' in f,
              _get_takserver_version_info=lambda: {'version': installed},
              _get_tak_deployment_config=lambda s: {'mode': mode} if mode else {},
+             _distro_family=lambda: family,
              _tak59_java_facts=lambda: {'default': java[0], 'running': java[1], 'pinned': java[2]},
              _tak58_schema_version=lambda: schema, _tak59_plugin_jars=lambda: list(jars))
     ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True, join=os.path.join,
@@ -149,9 +150,62 @@ def test_a_one_server_box_with_the_single_59_package_newest_gets_the_card_naming
     assert st and st['kind'] == 'upgrade' and st['staged'] == PKG59
 
 
+def _stamp(tmp_path, names_and_times):
+    """Create the files with these upload times (the Update installs the newest of each kind)."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    for name, t in names_and_times:
+        (tmp_path / name).write_bytes(b'x')
+        os.utime(tmp_path / name, (t, t))
+
+
+CORE58 = 'takserver-core_5.8-RELEASE104_all.deb'
+DB58 = 'takserver-database_5.8-RELEASE104_all.deb'
+
+
 def test_a_two_server_pair_still_gets_its_card_from_core_and_database_files(tmp_path):
     st = _state(tmp_path, '5.8-RELEASE104', [PKG58, CORE59, DB59], mode='two_server')
-    assert st and st['kind'] == 'upgrade'
+    assert st and st['kind'] == 'upgrade' and st['staged'] == CORE59
+
+
+def test_a_two_server_pair_with_only_a_core_or_only_a_database_59_file_gets_no_card(tmp_path):
+    # The button would refuse ("different releases"); a card that offers it is a card that cannot work (fi-20261209-093157).
+    _stamp(tmp_path / 'a', [(CORE58, 1000), (DB58, 1000), (CORE59, 2000)])
+    assert _state(tmp_path / 'a', '5.8-RELEASE104', [], mode='two_server') is None
+    _stamp(tmp_path / 'b', [(CORE58, 1000), (DB58, 1000), (DB59, 2000)])
+    assert _state(tmp_path / 'b', '5.8-RELEASE104', [], mode='two_server') is None
+
+
+def test_a_two_server_pair_is_not_offered_59_when_the_58_pair_is_the_newest_upload(tmp_path):
+    # Proof test (red before the fix): the button installs the newest core and database, so it put 5.8 back and said
+    # "Two-server update complete" under an "Upgrade to 5.9" card (fi-20261209-093157).
+    _stamp(tmp_path, [(CORE59, 1000), (DB59, 1100), (CORE58, 2000), (DB58, 2000)])
+    assert _state(tmp_path, '5.8-RELEASE104', [], mode='two_server') is None
+
+
+def test_a_two_server_pair_with_one_58_file_newer_than_its_59_file_gets_no_card(tmp_path):
+    _stamp(tmp_path, [(CORE58, 1000), (DB58, 1000), (DB59, 2000), (CORE59, 3000), (DB58, 4000)])
+    assert _state(tmp_path, '5.8-RELEASE104', [], mode='two_server') is None
+
+
+def test_a_two_server_pair_with_core_and_database_of_two_59_releases_gets_no_card(tmp_path):
+    _stamp(tmp_path, [(CORE58, 1000), (DB58, 1000), (CORE59, 2000), ('takserver-database_5.9-RELEASE25_all.deb', 2100)])
+    assert _state(tmp_path, '5.8-RELEASE104', [], mode='two_server') is None
+
+
+def test_a_two_server_pair_with_the_59_pair_newest_gets_the_card_naming_the_core(tmp_path):
+    _stamp(tmp_path, [(CORE58, 1000), (DB58, 1000), (DB59, 2000), (CORE59, 2100)])
+    st = _state(tmp_path, '5.8-RELEASE104', [], mode='two_server')
+    assert st and st['kind'] == 'upgrade' and st['staged'] == CORE59
+
+
+def test_a_rhel_two_server_pair_reads_its_rpm_files(tmp_path):
+    c58, d58 = 'takserver-core-5.8-RELEASE104.noarch.rpm', 'takserver-database-5.8-RELEASE104.noarch.rpm'
+    c59, d59 = 'takserver-core-5.9-RELEASE24.noarch.rpm', 'takserver-database-5.9-RELEASE24.noarch.rpm'
+    _stamp(tmp_path / 'ok', [(c58, 1000), (d58, 1000), (c59, 2000), (d59, 2000)])
+    st = _state(tmp_path / 'ok', '5.8-RELEASE104', [], mode='two_server', family='rhel')
+    assert st and st['kind'] == 'upgrade' and st['staged'] == c59
+    _stamp(tmp_path / 'old', [(c59, 1000), (d59, 1000), (c58, 2000), (d58, 2000)])
+    assert _state(tmp_path / 'old', '5.8-RELEASE104', [], mode='two_server', family='rhel') is None
 
 
 def test_update_now_never_offers_59_by_itself():
@@ -162,7 +216,7 @@ def test_update_now_never_offers_59_by_itself():
 
 
 def test_a_two_server_pair_is_told_core_first_then_database_and_no_button_for_the_way_back(tmp_path):
-    st = _state(tmp_path, '5.8-RELEASE105', [PKG59], mode='two_server')
+    st = _state(tmp_path, '5.8-RELEASE105', [CORE59, DB59], mode='two_server')
     text = ' '.join(st['will'])
     assert st['kind'] == 'upgrade' and 'core is updated first' in text and 'Server One' in text and 'single server' in text
 

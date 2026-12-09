@@ -114127,6 +114127,19 @@ def _tak59_install_pick():
     return names[0] if names else None
 
 
+def _tak59_two_server_pick():
+    """(core, database) file names the ordinary two-server Update installs: the newest core file and the newest
+    database file by upload time, as `takserver_update` picks them. (None, None) when either is missing."""
+    try:
+        ext = '.rpm' if (_distro_family() == 'rhel' or load_settings().get('pkg_mgr') == 'dnf') else '.deb'
+        names = [f for f in os.listdir(UPLOAD_DIR) if f.endswith(ext)]
+        names.sort(key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True)
+    except OSError:
+        return None, None
+    return (next((f for f in names if 'core' in f.lower()), None),
+            next((f for f in names if 'database' in f.lower()), None))
+
+
 def _tak59_plugin_jars():
     """File names of the server plugin jars installed in /opt/tak/lib (T9). [] when none or unreadable."""
     try:
@@ -114216,6 +114229,15 @@ def _tak59_page_state():
             if not pick_v or pick_v < _TAK59:
                 return None
             new = [pick]
+        elif not container and two:
+            # A two-server pair installs the newest core file AND the newest database file. Both must be 5.9 and of
+            # one release, else the button refuses (a lone core or database 5.9 file) or installs the old pair again
+            # and says "complete" (the 5.8 pair uploaded after the 5.9 pair; seen on a pair, fi-20261209-093157).
+            core, db = _tak59_two_server_pick()
+            c_v, d_v = (_tak_artifact_version(core) if core else None), (_tak_artifact_version(db) if db else None)
+            if not c_v or not d_v or c_v < _TAK59 or d_v < _TAK59 or _tak_release_key(core) != _tak_release_key(db):
+                return None
+            new = [core]
         st['kind'] = 'upgrade'
         st['staged'] = new[-1]
         pg15 = inst < TAK_GATE_BLOCK_FROM
