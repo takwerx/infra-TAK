@@ -94159,6 +94159,191 @@ def _ak_ldap_cache_watch_tick(plog):
     return False
 
 
+# A user who is switched off in Authentik, or who loses their last tak_ group, keeps their live TAK
+# connection (ops #1932; test12, TAK 5.8-RELEASE105, Dec 7 2026). TAK reads a streaming client's groups
+# from LDAP when it connects and re-checks them every `updateinterval` seconds, but a re-check that
+# finds NO groups changes nothing: the connection kept its last group 40 s after the removal. What
+# happens next depends on how the user was offboarded:
+#   - last group removed, or user deleted: a reconnect gets no groups. Ending the live connection
+#     is enough (TAK's own DELETE /Marti/api/subscriptions/delete/<uid>, the call the directory
+#     watch above already makes).
+#   - user switched off: the LDAP outpost still lists a disabled user WITH their groups, so a
+#     reconnect gets them back and ending the connection blocks nothing. Revoking the user's TAK
+#     client certificates does: DELETE /Marti/api/certadmin/cert/revoke/<ids> closed the live
+#     connection about 1 s later and TAK refused the cert on the next connect, no restart. It is
+#     the call TAK Portal makes when it disables a user (TAK_REVOKE_ON_DISABLE, default true), so
+#     this only closes the gap for a change made straight in Authentik: its admin page, a SCIM
+#     deprovision from the Identity Bridge, a group edit.
+# A certificate made by hand with makeCert.sh is not in TAK's certificate list (its certadmin list
+# did not show it), so it can't be revoked this way; that stays a known gap.
+# The watch reads the directory snapshot the directory watch already took (no extra query), notes
+# a user who had groups and has none now, and acts when a fresh read confirms what happened.
+_TAK_OFFBOARD_WINDOW_S = 900
+_TAK_OFFBOARD_MAX_TRIES = 4
+_TAK_OFFBOARD_SETTLE_S = 30        # a switch-off is revoked only after it has stood this long: a revoke can't be undone
+_TAK_OFFBOARD_REVOKE_CHUNK = 100
+_tak_offboard = {'prev': None, 'pending': {}}
+
+
+def _tak_offboard_note(snap):
+    """Remember each user who had tak_ groups in the last directory read and has none now: removed
+    from their last group, switched off, or deleted (the snapshot holds active users only). The
+    first read after a console start, and a read that failed (None), note nothing."""
+    st = _tak_offboard
+    old, st['prev'] = st['prev'], snap
+    if old is None or snap is None or old is snap:
+        return
+    if not snap and old:
+        return            # Authentik always has its own accounts: an empty directory is a bad read, not an offboarding
+    now = time.time()
+    for u, groups in old.items():
+        if groups and not snap.get(u):
+            st['pending'].setdefault(str(u).lower(), {'t': now, 'tries': 0})
+
+
+def _tak_portal_revokes_on_disable():
+    """TAK Portal's own TAK_REVOKE_ON_DISABLE (seeded true). An operator who set it to false chose
+    to keep a disabled user's certificates, so Authentik-side switch-offs keep them too."""
+    try:
+        v = _takportal_get_existing_settings().get('TAK_REVOKE_ON_DISABLE', 'true')
+    except Exception:
+        return True
+    return str(v).strip().lower() not in ('false', '0', 'no', 'off')
+
+
+def _tak_offboard_revoke_certs(user_lc):
+    """Revoke every TAK client certificate whose subject CN is this user and that is not revoked yet,
+    through TAK's certadmin API (the list and revoke calls TAK Portal makes). Returns (number revoked,
+    error text or None)."""
+    data, err = _tak_admin_marti_req(f'{_TAK_MARTI_API}/certadmin/cert', timeout=90)
+    items = data.get('data') if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return 0, err or 'no certificate list in the answer'
+    ids = []
+    for c in items:
+        if not isinstance(c, dict) or c.get('revocationDate'):
+            continue
+        m = re.search(r'(?:^|,)\s*CN=([^,]+)', c.get('subjectDn') or '', re.I)
+        cid = str(c.get('id', '')).strip()
+        if m and m.group(1).strip().lower() == user_lc and cid.isdigit():
+            ids.append(cid)
+    done = 0
+    for i in range(0, len(ids), _TAK_OFFBOARD_REVOKE_CHUNK):
+        chunk = ids[i:i + _TAK_OFFBOARD_REVOKE_CHUNK]
+        ok, err = _tak_admin_marti_req(
+            f'{_TAK_MARTI_API}/certadmin/cert/revoke/{urllib.parse.quote(",".join(chunk), safe="")}',
+            timeout=60, method='DELETE')
+        if ok is None:
+            return done, err or 'revoke refused'
+        done += len(chunk)
+    return done, None
+
+
+def _tak_offboard_drop(user_lc, sessions):
+    """End this user's live connections that still hold groups. Returns (ended, error or None)."""
+    ended = 0
+    for s in sorted(sessions or [], key=lambda s: _subscription_num(s['uid'])):
+        if s['cn'].lower() != user_lc or not s['groups']:
+            continue
+        ok, err = _tak_admin_marti_req(f'{_TAK_MARTI_API}/subscriptions/delete/{urllib.parse.quote(s["uid"])}',
+                                       timeout=20, method='DELETE')
+        if ok is None:
+            return ended, err or 'refused'
+        ended += 1
+    return ended, None
+
+
+def _tak_offboard_tick(plog):
+    """One pass of the offboarding watch (see the block comment above). Returns a list of
+    (user, kind, certificates revoked, connections ended) for what it did this pass."""
+    st = _tak_offboard
+    did = []
+    if _console_update_in_progress():
+        return did
+    _tak_offboard_note(_ak_dir_watch.get('snap'))
+    pend = st['pending']
+    if not pend:
+        return did
+    now = time.time()
+    for u in [u for u, p in pend.items() if now - p['t'] >= _TAK_OFFBOARD_WINDOW_S]:
+        del pend[u]
+        plog(f"  TAK offboarding: gave up on {_ak_log_names([u])} after {_TAK_OFFBOARD_WINDOW_S // 60} min; "
+             f"their live connection, if any, stays until the client reconnects")
+    if not pend or not os.path.exists('/opt/tak/CoreConfig.xml') or not _coreconfig_has_ldap():
+        return did
+    creds = _ak_user_credential_snapshot()        # a fresh read of who is switched off
+    if creds is None:
+        return did
+    low = {name.lower(): name for name in creds}
+    active_groups = {k.lower(): v for k, v in ((_ak_dir_watch.get('snap') or {}).items())}
+    protected = _tak_file_users() | {'admin', 'webadmin'}
+    kinds = {}
+    for u in list(pend):
+        if u in protected:
+            del pend[u]                           # a TAK file user or the console's own cert: not ours
+        elif active_groups.get(u):
+            del pend[u]                           # groups came back (an edit that ran in two steps)
+        elif u not in low:
+            kinds[u] = 'deleted'
+        elif not creds[low[u]][0]:
+            if now - pend[u]['t'] >= _TAK_OFFBOARD_SETTLE_S:
+                kinds[u] = 'disabled'
+        else:
+            kinds[u] = 'nogroups'
+    # A user with no groups or no entry must show that in LDAP before a reconnect can be trusted
+    # to come back empty. A switched-off user still has groups in LDAP, so that check is not asked.
+    wait_ldap = [u for u, k in kinds.items() if k != 'disabled']
+    if wait_ldap:
+        ldap_pass = _get_authentik_env_value(load_settings(), 'AUTHENTIK_BOOTSTRAP_LDAPSERVICE_PASSWORD')
+        seen = _ldap_users_tak_groups(ldap_pass, [low.get(u, u) for u in wait_ldap]) if ldap_pass else None
+        if seen is None:
+            return did                            # can't read LDAP now: try again next pass
+        has = {cn.lower() for cn, g in seen.items() if g}
+        for u in wait_ldap:
+            if u in has:
+                del kinds[u]                      # the outpost has not caught up yet
+    if not kinds:
+        return did
+    sessions = _tak_client_sessions()
+    if sessions is None:
+        return did
+    revoke_on_disable = _tak_portal_revokes_on_disable() if 'disabled' in kinds.values() else True
+    for u, kind in sorted(kinds.items()):
+        revoked, err = 0, None
+        if kind == 'disabled' and revoke_on_disable:
+            revoked, err = _tak_offboard_revoke_certs(u)
+            if err is None and revoked:
+                time.sleep(2)                     # TAK closes a revoked connection about a second later
+                fresh = _tak_client_sessions()    # [] is an answer: nobody left connected
+                if fresh is not None:
+                    sessions = fresh
+        ended = 0
+        if err is None:
+            ended, err = _tak_offboard_drop(u, sessions)
+        if err is not None:
+            pend[u]['tries'] += 1
+            if pend[u]['tries'] >= _TAK_OFFBOARD_MAX_TRIES:
+                del pend[u]
+                plog(f"  ✗ TAK offboarding: {_ak_log_names([u])} ({kind}): {err}; gave up after "
+                     f"{_TAK_OFFBOARD_MAX_TRIES} tries, so their live connection stays until the client reconnects")
+            else:
+                plog(f"  TAK offboarding: {_ak_log_names([u])} ({kind}): {err}; trying again")
+            continue
+        del pend[u]
+        how = {'disabled': 'is switched off in Authentik', 'nogroups': 'lost their last TAK group',
+               'deleted': 'is no longer in Authentik'}[kind]
+        if revoked or ended:
+            did.append((u, kind, revoked, ended))
+            extra = ''
+            if kind == 'disabled' and not revoked:
+                extra = (" (TAK Portal is set to keep certificates of a disabled user)" if not revoke_on_disable
+                         else " (no TAK certificate of theirs to revoke, so they can connect again)")
+            plog(f"  TAK offboarding: {_ak_log_names([u])} {how}: revoked {revoked} certificate(s), ended "
+                 f"{ended} live connection(s){extra}")
+            audit('tak-offboard', f'user={_ak_log_names([u])} kind={kind} revoked={revoked} ended={ended}', force=True)
+    return did
+
+
 def _ak_directory_watch_loop():
     log = lambda m: print(f"[ak-directory-watch] {m}", flush=True)
     while True:
@@ -94166,6 +94351,10 @@ def _ak_directory_watch_loop():
             _ak_directory_watch_tick(log)
         except Exception as e:
             log(f"error (non-fatal): {str(e)[:200]}")
+        try:
+            _tak_offboard_tick(log)
+        except Exception as e:
+            log(f"TAK offboarding watch error (non-fatal): {str(e)[:200]}")
         try:
             _ak_ldap_cache_watch_tick(log)
         except Exception as e:
