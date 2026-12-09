@@ -20,6 +20,8 @@ The etl-shim base and the simulator base are pinned by index digest, so they nev
 their own. This test fails while either pin is on the digest of the release before.
 Digests read from Docker Hub on 2026-11-16: node:22-alpine = node:22.23.5-alpine,
 python:3.12-slim = python:3.12.16-slim (multi-arch indexes, amd64 + arm64).
+The python pin was refreshed on 2026-12-07 (ops #1879): same Python 3.12.16, new OS package layer,
+index digest 5b5fe805 (python:3.12-slim and python:3.12.16-slim both resolve to it; amd64 + arm64).
 """
 
 import pathlib
@@ -29,7 +31,7 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 
 NODE_22_23_5_ALPINE = 'sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a'
 NODE_22_23_4_ALPINE = 'sha256:fe4f6d74e20370acb04ad889077d14d0f64a9c8ea6a42bc60cddf1e844699914'
-PYTHON_3_12_16_SLIM = 'sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b'
+PYTHON_3_12_16_SLIM = 'sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016'
 PYTHON_3_12_14_SLIM = 'sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea'
 
 
