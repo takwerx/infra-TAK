@@ -76,7 +76,7 @@ FIXED_TAG = '17.0.21_9-jdk-ubi10-minimal'
 
 
 def _facts_ns(java_text='', *, container=True, running=True, rc=0, fixed_tag=FIXED_TAG, boom=None,
-              arch='amd64', arm_tag=FIXED_TAG):
+              arch='amd64'):
     calls = []
 
     def run(argv, **kw):
@@ -91,7 +91,7 @@ def _facts_ns(java_text='', *, container=True, running=True, rc=0, fixed_tag=FIX
          '_tak_container_running': lambda name: running,
          '_sudo_wrap': lambda argv: list(argv),
          'TAK_CONTAINER': 'takserver',
-         '_TEMURIN17_FIXED_TAG': fixed_tag, '_TEMURIN17_FIXED_TAG_ARM64': arm_tag,
+         '_TEMURIN17_FIXED_TAG': fixed_tag,
          '_host_arch': lambda: arch,
          '_JAVA_RUNTIME_RE': None, '_TEMURIN_JDK_TAG_RE': None, '_tak_java_img_cache': {'at': 0.0, 'data': None}}
     src = '\n'.join([_const('_TEMURIN_JDK_TAG_RE'), _const('_JAVA_RUNTIME_RE'),
@@ -145,19 +145,19 @@ def test_the_pin_moving_makes_the_notice_appear_without_other_changes():
     assert f['stale'] and f['newest'] == '17.0.21.1+2'
 
 
-def test_an_arm64_box_is_compared_with_the_arm64_pin_not_a_tag_it_cannot_pull():
-    # amd64 pin 17.0.21.1_2 has no arm64 image; an ARM box on 17.0.21+9 is as new as it can get,
-    # so it must NOT be told to rebuild for a Java it cannot receive (a notice it could never clear).
+def test_an_arm64_box_is_compared_with_the_same_pin_as_every_other_box():
+    # Docker Hub lists arm64 for 17.0.21.1_2 (2026-12-02). An ARM box on 17.0.21+9 is behind it and
+    # is told to rebuild, same as an amd64 box; the pin has no per-architecture answer any more.
     new_tag = '17.0.21.1_2-jdk-ubi10-minimal'
-    arm = _facts_ns(JAVA_17_0_21, fixed_tag=new_tag, arch='arm64', arm_tag=FIXED_TAG)
+    arm = _facts_ns(JAVA_17_0_21, fixed_tag=new_tag, arch='arm64')
     f = arm['_tak_container_java_facts']()
-    assert f['applicable'] and not f['stale'] and f['newest'] == '17.0.21+9'
-    assert arm['_java_image_items'](set()) == []
-    # an ARM box still on the shipped Java is told to rebuild, naming the build it can get
-    f = _facts_ns(JAVA_17_0_19, fixed_tag=new_tag, arch='arm64', arm_tag=FIXED_TAG)['_tak_container_java_facts']()
-    assert f['stale'] and f['newest'] == '17.0.21+9'
-    # the same Java on an amd64 box is behind the amd64 pin
-    assert _facts_ns(JAVA_17_0_21, fixed_tag=new_tag)['_tak_container_java_facts']()['stale']
+    assert f['applicable'] and f['stale'] and f['newest'] == '17.0.21.1+2'
+    assert f['sig'] == 'java-image@17.0.21+9>17.0.21.1+2'
+    assert len(arm['_java_image_items'](set())) == 1
+    # an ARM box already on the new build is clear, and one on the shipped Java is told the same target
+    assert not _facts_ns(JAVA_17_0_21_1, fixed_tag=new_tag, arch='arm64')['_tak_container_java_facts']()['stale']
+    f = _facts_ns(JAVA_17_0_19, fixed_tag=new_tag, arch='arm64')['_tak_container_java_facts']()
+    assert f['stale'] and f['newest'] == '17.0.21.1+2'
 
 
 def test_another_java_line_or_vendor_claims_nothing():
