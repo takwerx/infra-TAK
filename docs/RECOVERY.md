@@ -79,6 +79,8 @@ The first line only checks the dump and changes nothing. The second asks you to 
 5. sets the Authentik tag back in `.env` and the compose file (the version in `premove.json`; use `--tag 2026.8.7` for a dump without that file, or `--keep-tag`).
 6. starts Authentik and waits for the server to be healthy.
 
+Before step 1 the command checks the Authentik folder and changes nothing if the check fails. If it says the compose file asks for host access, read the lines it prints, and run again with `--allow-compose` only if each line is meant to be there. If it says `.env` or the compose file is not a plain file, put a plain file there, or use `--keep-tag` and set the tag by hand.
+
 Everything Authentik did after the dump was taken is lost (users made, tokens issued). After it, press **Update** again when you want to retry the move. The button takes a new dump first.
 
 A **full-stack backup** restore of an Authentik dump now does the same: it restores into a new database and swaps it in, so it no longer leaves newer tables behind.

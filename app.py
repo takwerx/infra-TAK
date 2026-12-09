@@ -56753,6 +56753,60 @@ def _mediamtx_editor_clone_cmd(dest):
             f'[ "$(git -C {d} rev-parse HEAD)" = {shlex.quote(MEDIAMTX_EDITOR_SHA)} ]')
 
 
+# ops #1871: work folders for an install are private and new each time (mode 0700, random
+# name). On a remote host the root command makes its own with mktemp -d and removes it.
+_MEDIAMTX_REMOTE_WORKDIR_SH = 'd=$(mktemp -d /tmp/infratak-mtx.XXXXXXXX) && cd "$d" || exit 1; '
+_MEDIAMTX_REMOTE_WORKDIR_END_SH = '; rc=$?; cd /; rm -rf "$d"; exit $rc'
+
+
+def _mediamtx_in_remote_workdir(inner):
+    """Shell text: run `inner` inside a new private folder on the host, remove the folder, and
+    keep `inner`'s exit code. `inner` uses relative paths only."""
+    return _MEDIAMTX_REMOTE_WORKDIR_SH + '( ' + inner + ' )' + _MEDIAMTX_REMOTE_WORKDIR_END_SH
+
+
+def _mediamtx_checked_binary(workdir, tarball):
+    """Check the downloaded MediaMTX tarball against upstream's checksums.sha256 and unpack
+    its `mediamtx` program from the SAME open file that was checked. `workdir` is the deploy's
+    own private folder and already holds both downloads. Returns the program's path.
+
+    Fails closed with RuntimeError: no checksums entry, a mismatch, a tarball without a
+    regular `mediamtx` file, or a file that is not a program."""
+    import tarfile
+    want = ''
+    with open(os.path.join(workdir, 'checksums.sha256'), 'r') as _cf:
+        for _line in _cf:
+            _parts = _line.split()
+            if len(_parts) == 2 and _parts[1].lstrip('*') == tarball:
+                want = _parts[0].lower()
+                break
+    if not want:
+        raise RuntimeError(f'{tarball} not listed in upstream checksums.sha256')
+    dst = os.path.join(workdir, 'mediamtx')
+    with open(os.path.join(workdir, tarball), 'rb') as _bf:    # one handle: hash it, then unpack it
+        _h = hashlib.sha256()
+        for _chunk in iter(lambda: _bf.read(1024 * 1024), b''):
+            _h.update(_chunk)
+        got = _h.hexdigest().lower()
+        if got != want:
+            raise RuntimeError(f'checksum mismatch (expected {want[:16]}…, got {got[:16]}…)')
+        _bf.seek(0)
+        with tarfile.open(fileobj=_bf, mode='r:gz') as _tf:
+            try:
+                _m = _tf.getmember('mediamtx')
+            except KeyError:
+                raise RuntimeError(f'{tarball} holds no mediamtx program')
+            if not _m.isreg():
+                raise RuntimeError(f'mediamtx in {tarball} is not a regular file')
+            _fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o755)
+            with os.fdopen(_fd, 'wb') as _out:
+                shutil.copyfileobj(_tf.extractfile(_m), _out, 1024 * 1024)
+    with open(dst, 'rb') as _ef:
+        if _ef.read(4) != b'\x7fELF':
+            raise RuntimeError(f'mediamtx in {tarball} is not a program file')
+    return dst
+
+
 def _mediamtx_version_tuple(v):
     """'v2.1.17', '2.1.17' -> (2, 1, 17, 1). None when it is not x.y.z or x.y.z-dev (a branch
     name, an empty string, a text we cannot read, any other suffix).
@@ -58443,8 +58497,10 @@ def _run_mediamtx_deploy_remote(settings, deploy_cfg, plog):
     # falling through to "install it anyway", which is the only behaviour worth having.
     # restorecon relabels the binary to bin_t on RHEL/SELinux (mv from /tmp keeps
     # tmp_t → systemd 203/EXEC); no-op on Debian (|| true).
-    cmd = (
-        f'cd /tmp && rm -f {tarball} checksums.sha256 && '
+    # ops #1871: the whole step runs in a new private folder (root's, mktemp -d), and the
+    # program is put in place with install(1): a new root:root 0755 file, whatever owner and
+    # mode the tarball carries.
+    cmd = _mediamtx_in_remote_workdir(
         f'wget -q -O {tarball} "{url}" && '
         f'wget -q -O checksums.sha256 "{sums_url}" && '
         # Upstream writes binary-mode lines (`<hash> *<file>`): match either separator, or
@@ -58453,9 +58509,8 @@ def _run_mediamtx_deploy_remote(settings, deploy_cfg, plog):
         # ops #890: extract ONLY the binary. The tarball also holds mediamtx.yml and LICENSE; run as
         # root they were left behind in /tmp, root-owned, and the next scp of our own mediamtx.yml
         # (as a non-root SSH user) died with "Permission denied" at Step 4.
-        f'tar -xzf {tarball} mediamtx && mv -f mediamtx /usr/local/bin/ && chmod +x /usr/local/bin/mediamtx && '
-        f'(restorecon /usr/local/bin/mediamtx 2>/dev/null || chcon -t bin_t /usr/local/bin/mediamtx 2>/dev/null || true) && '
-        f'rm -f {tarball} checksums.sha256'
+        f'tar -xzf {tarball} mediamtx && install -m 0755 -o root -g root mediamtx /usr/local/bin/mediamtx && '
+        f'(restorecon /usr/local/bin/mediamtx 2>/dev/null || chcon -t bin_t /usr/local/bin/mediamtx 2>/dev/null || true)'
     )
     ok, out = _module_run_root(deploy_cfg, cmd, timeout=120, log_fn=plog)
     if not ok:
@@ -58601,9 +58656,11 @@ paths:
     # Web editor: clone on remote and install (ops #890: every step below that writes under /opt,
     # /etc, /usr or starts a unit runs as root, `sudo -n` for a non-root SSH user)
     _module_run_root(deploy_cfg, 'mkdir -p /opt/mediamtx-webeditor', timeout=10)
-    ok, _clone_out = _module_run_root(deploy_cfg, 'rm -rf /tmp/mediamtx_editor_clone && ' + _mediamtx_editor_clone_cmd('/tmp/mediamtx_editor_clone'), timeout=90)
+    # ops #1871: clone, check and copy in ONE root command, inside its own new private folder.
+    ok, _clone_out = _module_run_root(deploy_cfg, _mediamtx_in_remote_workdir(
+        _mediamtx_editor_clone_cmd('clone') + ' && '
+        'cp clone/config-editor/mediamtx_config_editor.py /opt/mediamtx-webeditor/'), timeout=90)
     if ok:
-        _module_run_root(deploy_cfg, 'cp /tmp/mediamtx_editor_clone/config-editor/mediamtx_config_editor.py /opt/mediamtx-webeditor/ 2>/dev/null; rm -rf /tmp/mediamtx_editor_clone', timeout=15)
         # Remote: bind Flask webedit to 0.0.0.0 so Caddy on the console can reach it.
         # Port 5080 will be UFW source-scoped to the console IP only (Step 6/7).
         _module_run_root(deploy_cfg, "sed -i 's/port=5000/port=5080/' /opt/mediamtx-webeditor/mediamtx_config_editor.py 2>/dev/null; sed -i 's/9997/9898/g' /opt/mediamtx-webeditor/mediamtx_config_editor.py 2>/dev/null", timeout=10)
@@ -59084,59 +59141,57 @@ def run_mediamtx_deploy():
         tarball = f"mediamtx_v{version}_linux_{mtx_arch}.tar.gz"
         base_url = f"https://github.com/bluenviron/mediamtx/releases/download/v{version}"
         url = f"{base_url}/{tarball}"
-        tmp = '/tmp/mediamtx_install'
-        os.makedirs(tmp, exist_ok=True)
-        r = subprocess.run(['wget', '-q', '-O', os.path.join(tmp, tarball), url],
-                           capture_output=True, text=True, timeout=120)
-        if r.returncode != 0:
-            plog(f"✗ Download failed")
-            mediamtx_deploy_status.update({'running': False, 'error': True})
-            return
-        # v10.1.34: verify against upstream's published checksums before executing it as
-        # root. See the remote path for the full rationale. Fails CLOSED.
-        # Verified in-process with hashlib rather than shelling out to sha256sum: no
-        # shell, nothing to quote, and the comparison is explicit. Fails CLOSED — a
-        # missing checksums file, a missing entry, or a mismatch all abort the install.
+        # ops #1871: a new private work folder for this deploy (mkdtemp: random name, mode
+        # 0700, made by this call), never a fixed name under the shared temp folder.
         try:
-            import hashlib  # not a module-level import in this file
-            rs = subprocess.run(['wget', '-q', '-O', os.path.join(tmp, 'checksums.sha256'),
-                                 f'{base_url}/checksums.sha256'],
-                                capture_output=True, text=True, timeout=60)
-            if rs.returncode != 0:
-                raise RuntimeError('could not fetch upstream checksums.sha256')
-            want = ''
-            with open(os.path.join(tmp, 'checksums.sha256'), 'r') as _cf:
-                for _line in _cf:
-                    _parts = _line.split()
-                    if len(_parts) == 2 and _parts[1].lstrip('*') == tarball:
-                        want = _parts[0].lower()
-                        break
-            if not want:
-                raise RuntimeError(f'{tarball} not listed in upstream checksums.sha256')
-            _h = hashlib.sha256()
-            with open(os.path.join(tmp, tarball), 'rb') as _bf:
-                for _chunk in iter(lambda: _bf.read(1024 * 1024), b''):
-                    _h.update(_chunk)
-            got = _h.hexdigest().lower()
-            if got != want:
-                raise RuntimeError(f'checksum mismatch (expected {want[:16]}…, got {got[:16]}…)')
-        except Exception as _ve:
-            plog(f"✗ REFUSING TO INSTALL — artifact verification failed: {_ve}")
-            plog("  Nothing was changed. The running MediaMTX is untouched.")
+            tmp = tempfile.mkdtemp(prefix='mediamtx-install-')
+        except OSError as _te:
+            plog(f"✗ Could not make a private work folder for the download: {_te}")
+            plog("  Nothing was changed. Check the free space in the temp folder, then press Deploy again.")
             mediamtx_deploy_status.update({'running': False, 'error': True})
             return
-        plog(f"✓ Verified {tarball} against upstream checksums.sha256")
-        subprocess.run(['tar', '-xzf', os.path.join(tmp, tarball), '-C', tmp], capture_output=True)
-        # install(1) reads the /tmp source (broker source-permissive), writes the
-        # allowlisted dest, and sets the mode in one step (replaces mv + chmod).
-        subprocess.run(_sudo_wrap(['install', '-m', '0755', f'{tmp}/mediamtx', '/usr/local/bin/mediamtx']), capture_output=True)
-        # RHEL/SELinux: the binary was downloaded under /tmp (tmp_t) and `mv` preserves
-        # that label, so systemd refuses to exec it → 203/EXEC "Permission denied" and
-        # the service crash-loops. restorecon relabels /usr/local/bin/mediamtx to bin_t
-        # (chcon fallback). No-op on Debian (restorecon/chcon absent → || true).
-        if _distro_family() == 'rhel':
-            _run_priv_chain([['restorecon', '-v', '/usr/local/bin/mediamtx'], ['chcon', '-t', 'bin_t', '/usr/local/bin/mediamtx']], 'or', timeout=30)
-        subprocess.run(f'rm -rf {tmp}', shell=True, capture_output=True)
+        try:
+            r = subprocess.run(['wget', '-q', '-O', os.path.join(tmp, tarball), url],
+                               capture_output=True, text=True, timeout=120)
+            if r.returncode != 0:
+                plog(f"✗ Download failed")
+                mediamtx_deploy_status.update({'running': False, 'error': True})
+                return
+            # v10.1.34: verify against upstream's published checksums before executing it as
+            # root. See the remote path for the full rationale. Fails CLOSED.
+            # Verified in-process with hashlib rather than shelling out to sha256sum: no
+            # shell, nothing to quote, and the comparison is explicit. Fails CLOSED — a
+            # missing checksums file, a missing entry, or a mismatch all abort the install.
+            # The program is unpacked from the same open file that was checked.
+            try:
+                rs = subprocess.run(['wget', '-q', '-O', os.path.join(tmp, 'checksums.sha256'),
+                                     f'{base_url}/checksums.sha256'],
+                                    capture_output=True, text=True, timeout=60)
+                if rs.returncode != 0:
+                    raise RuntimeError('could not fetch upstream checksums.sha256')
+                _mtx_bin = _mediamtx_checked_binary(tmp, tarball)
+            except Exception as _ve:
+                plog(f"✗ REFUSING TO INSTALL — artifact verification failed: {_ve}")
+                plog("  Nothing was changed. The running MediaMTX is untouched.")
+                mediamtx_deploy_status.update({'running': False, 'error': True})
+                return
+            plog(f"✓ Verified {tarball} against upstream checksums.sha256")
+            # install(1) reads the source (broker source-permissive), writes the
+            # allowlisted dest, and sets the mode in one step (replaces mv + chmod).
+            _ir = subprocess.run(_sudo_wrap(['install', '-m', '0755', _mtx_bin, '/usr/local/bin/mediamtx']),
+                                 capture_output=True, text=True)
+            if _ir.returncode != 0:
+                plog(f"✗ Could not install /usr/local/bin/mediamtx: {((_ir.stderr or '') + (_ir.stdout or '')).strip()[-200:]}")
+                mediamtx_deploy_status.update({'running': False, 'error': True})
+                return
+            # RHEL/SELinux: the binary was downloaded under /tmp (tmp_t) and `mv` preserves
+            # that label, so systemd refuses to exec it → 203/EXEC "Permission denied" and
+            # the service crash-loops. restorecon relabels /usr/local/bin/mediamtx to bin_t
+            # (chcon fallback). No-op on Debian (restorecon/chcon absent → || true).
+            if _distro_family() == 'rhel':
+                _run_priv_chain([['restorecon', '-v', '/usr/local/bin/mediamtx'], ['chcon', '-t', 'bin_t', '/usr/local/bin/mediamtx']], 'or', timeout=30)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
         plog(f"✓ MediaMTX v{version} installed to /usr/local/bin/mediamtx")
 
         # Step 4: Write config
@@ -59309,7 +59364,15 @@ WantedBy=multi-user.target
             plog("  No LDAP — using regular MediaMTX editor from repo")
 
         webeditor_src = None
-        clone_dir = '/tmp/mediamtx_editor_clone'
+        # ops #1871: a new private work folder (mkdtemp: random name, mode 0700), removed below.
+        try:
+            clone_root = tempfile.mkdtemp(prefix='mediamtx-editor-')
+        except OSError as _te:
+            plog(f"✗ Could not make a private work folder for the web editor download: {_te}")
+            plog("  Check the free space in the temp folder, then press Deploy again.")
+            mediamtx_deploy_status.update({'running': False, 'error': True})
+            return
+        clone_dir = os.path.join(clone_root, 'clone')
         # v10.1.44 W5: this used to be a single 60s clone with no retry, and the local
         # fallbacks below never fire on a real box (neither mediamtx_config_editor.py nor
         # config-editor/ ships in this repo). So one transient network blip cost the
@@ -59319,8 +59382,8 @@ WantedBy=multi-user.target
         # back to the single-file raw fetch that /api/mediamtx/recovery already uses.
         for _attempt in (1, 2):
             try:
-                subprocess.run(f'rm -rf {clone_dir}', shell=True, capture_output=True)
-                os.makedirs(clone_dir, exist_ok=True)
+                shutil.rmtree(clone_dir, ignore_errors=True)
+                os.mkdir(clone_dir, 0o700)
                 # 90s, matching the remote-target clone at ~app.py:31109. The local path
                 # used to allow only 60s for the identical clone, an asymmetry with no
                 # justification behind it. Retrying twice at 60s gives more TOTAL tolerance
@@ -59352,8 +59415,7 @@ WantedBy=multi-user.target
             # fails the Patch web editor button would fail too, and the log says so below.
             try:
                 import urllib.request as _urlreq
-                os.makedirs(clone_dir, exist_ok=True)
-                _raw_dst = os.path.join(clone_dir, 'mediamtx_config_editor.py')
+                _raw_dst = os.path.join(clone_root, 'mediamtx_config_editor.py')
                 # 90s here too: this fallback exists FOR the slow link, so it must not be
                 # given a tighter budget than the clone it is rescuing.
                 with _urlreq.urlopen(MEDIAMTX_EDITOR_RAW_URL, timeout=90) as _resp:
@@ -59512,10 +59574,7 @@ WantedBy=multi-user.target
             plog("  MediaMTX streaming will work — web editor unavailable until then")
 
         # Clean up clone dir now that copy is done
-        try:
-            subprocess.run(f'rm -rf {clone_dir}', shell=True, capture_output=True)
-        except Exception:
-            pass
+        shutil.rmtree(clone_root, ignore_errors=True)
 
         # Download test video
         test_video_dir = f'{webeditor_dir}/test_videos'
