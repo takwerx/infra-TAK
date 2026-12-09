@@ -389,3 +389,34 @@ def test_the_remote_mediamtx_deploy_and_authentik_deploy_stop_when_no_folder_can
         ns[fname]({}, {'remote': {'host': '203.0.113.9'}, 'target_mode': 'remote'}, logged.append)
         assert st_obj.get('error') is True and st_obj.get('running') is False, fname
         assert calls == [], f'{fname} ran a command on the host without a staging folder'
+
+
+# ───────── found on the box (cell fi-20261209-161143, Dec 9): two things the first pass missed ─────────
+
+def test_a_saved_deployment_config_never_carries_the_staging_folder_path():
+    """Box test: a MediaMTX deploy saved its config while the private folder was set, so settings.json held
+    `_infratak_stage_dir`. The next Patch web editor reused that path (the folder was long gone) and
+    failed with "Failed to copy overlay script to target". The config loader drops the key, as it
+    does the firewall caches."""
+    import copy
+    ns = {'os': os, 're': re, 'copy': copy}
+    for n in ('_MODULE_FW_BACKEND_KEY', '_MODULE_FW_ACTIVE_KEY', '_MODULE_STAGE_KEY'):
+        exec(_assign_src(n), ns)
+    for fn in ('_deep_merge_dict', '_module_deployment_defaults', '_normalize_module_deployment_config'):
+        exec(compile(_src(fn), 'app.py', 'exec'), ns)
+    stale = {'target_mode': 'remote', 'deployed': True, 'remote': {'host': '203.0.113.9'},
+             '_infratak_stage_dir': STAGE}
+    cfg = ns['_normalize_module_deployment_config'](stale)
+    assert '_infratak_stage_dir' not in cfg
+    # and a Patch or deploy that loads it makes a new folder instead of using the dead one
+    ns2 = _ns(_module_run=lambda c, cmd, timeout=30: (True, STAGE + '\n'))
+    assert ns2['_module_stage_dir'](cfg) == STAGE and cfg['_infratak_stage_dir'] == STAGE
+
+
+def test_the_custom_certificate_pass_for_a_remote_host_stages_in_the_private_folder():
+    """Box test: the MediaMTX custom-certificate pass (runs after a deploy) still copied
+    /tmp/mediamtx_stream.crt, .key and /tmp/mediamtx.yml to the host under fixed names."""
+    body = _src('_mediamtx_converge_remote_custom_tls')
+    assert "'/tmp/" not in body and '"/tmp/' not in body
+    assert '_module_stage_dir(cfg' in body and '_module_stage_release(cfg)' in body
+    assert '/tmp' not in _assign_src('_MEDIAMTX_REMOTE_CUSTOM_APPLY_SH')

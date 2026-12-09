@@ -43353,6 +43353,10 @@ def _normalize_module_deployment_config(cfg):
     # whose firewall was turned off since; a stored "none" would hide a later install.
     c.pop(_MODULE_FW_BACKEND_KEY, None)
     c.pop(_MODULE_FW_ACTIVE_KEY, None)
+    # ops #1882: the private staging folder of a deploy lives only until that deploy ends. A saved
+    # path would send the next Patch or deploy to a folder that is already gone (box test: Patch web
+    # editor failed with "Failed to copy overlay script" after a deploy saved the config).
+    c.pop('_infratak_stage_dir', None)
     return c
 
 
@@ -57921,8 +57925,8 @@ _MEDIAMTX_REMOTE_STATE_SH = (
     "echo '##END##'"
 )
 
-# Runs as root on the host, after the console staged /tmp/mediamtx_stream.crt, .key and (when the
-# config changes) /tmp/mediamtx.yml. R=1 restarts MediaMTX (a line reads these files), R=0 only
+# Runs as root on the host, after the console staged mediamtx_stream.crt, .key and (when the
+# config changes) mediamtx.yml in the private folder $S (ops #1882: made by `mktemp -d`, never a fixed /tmp name). R=1 restarts MediaMTX (a line reads these files), R=0 only
 # replaces the files (only the web editor reads them; it picks a changed file up by itself).
 # Prints MTX_CUSTOM_OK=1 when MediaMTX is still up three seconds after the restart, else puts the
 # old files and config back and prints MTX_CUSTOM_OK=0.
@@ -57931,11 +57935,11 @@ _MEDIAMTX_REMOTE_CUSTOM_APPLY_SH = (
     'rm -rf $B; mkdir -p $D $B; chmod 700 $B; '
     'HAD=0; if [ -f $D/stream.crt ] && [ -f $D/stream.key ]; then HAD=1; cp -p $D/stream.crt $D/stream.key $B/; fi; '
     '[ -f $Y ] && cp -p $Y $B/mediamtx.yml; '
-    'mv /tmp/mediamtx_stream.key $D/stream.key && mv /tmp/mediamtx_stream.crt $D/stream.crt '
+    'mv $S/mediamtx_stream.key $D/stream.key && mv $S/mediamtx_stream.crt $D/stream.crt '
     '|| { rm -rf $B; echo MTX_CUSTOM_OK=0; exit 0; }; '
     + _MEDIAMTX_REMOTE_CERT_PERMS + '; '
     'command -v restorecon >/dev/null 2>&1 && restorecon -R $D 2>/dev/null; '
-    'if [ -f /tmp/mediamtx.yml ]; then cat /tmp/mediamtx.yml > $Y; rm -f /tmp/mediamtx.yml; fi; '
+    'if [ -f $S/mediamtx.yml ]; then cat $S/mediamtx.yml > $Y; rm -f $S/mediamtx.yml; fi; '
     'if [ "$R" = 0 ]; then rm -rf $B; echo MTX_CUSTOM_OK=1; exit 0; fi; '
     'systemctl restart mediamtx; '
     'OK=0; for I in 1 2 3 4 5 6 7 8 9 10; do sleep 1; '
@@ -58056,6 +58060,9 @@ def _mediamtx_converge_remote_custom_tls(plog=None):
         restart = new_yml is not None or (copy_changed and reads)
 
         _mediamtx_remote_clear_staging(cfg)
+        rstage = _module_stage_dir(cfg, _log)      # ops #1882: the host's private folder, not fixed /tmp names
+        if not rstage:
+            return 'failed: could not make a private folder on the remote host'
         stage = tempfile.mkdtemp(prefix='mtx-ccert-')
         staged_ok = False
         try:
@@ -58065,24 +58072,28 @@ def _mediamtx_converge_remote_custom_tls(plog=None):
                 with os.fdopen(fd, 'w') as f:
                     f.write(text)
                 return _module_copy(cfg, lp, remote_path)[0]
-            staged_ok = (_put('stream.crt', cert_pem, '/tmp/mediamtx_stream.crt')
-                         and _put('stream.key', key_pem, '/tmp/mediamtx_stream.key')
-                         and (new_yml is None or _put('mediamtx.yml', new_yml, '/tmp/mediamtx.yml')))
+            staged_ok = (_put('stream.crt', cert_pem, f'{rstage}/mediamtx_stream.crt')
+                         and _put('stream.key', key_pem, f'{rstage}/mediamtx_stream.key')
+                         and (new_yml is None or _put('mediamtx.yml', new_yml, f'{rstage}/mediamtx.yml')))
         finally:
             shutil.rmtree(stage, ignore_errors=True)
         if not staged_ok:
-            _mediamtx_remote_clear_staging(cfg)
+            _module_stage_release(cfg)
             return 'failed: could not copy the certificate to the remote host'
-        ok, out = _module_run_root(cfg, 'R=%d; %s' % (1 if restart else 0, _MEDIAMTX_REMOTE_CUSTOM_APPLY_SH),
+        ok, out = _module_run_root(cfg, 'R=%d; S=%s; %s' % (1 if restart else 0, shlex.quote(rstage), _MEDIAMTX_REMOTE_CUSTOM_APPLY_SH),
                                    timeout=120)
+        _module_stage_release(cfg)
         if ok and 'MTX_CUSTOM_OK=1' in (out or ''):
             _log(f'MediaMTX on {host}: RTSPS (8322) and RTMPS (1936) now use the custom certificate')
             return 'wired'
-        _mediamtx_remote_clear_staging(cfg)
         _log(f'⚠ MediaMTX on {host} did not start with the custom certificate: the old files and '
              'config were put back. Video is as it was.')
         return 'failed: MediaMTX on the host did not start with the certificate, rolled back'
     except Exception as _e:
+        try:
+            _module_stage_release(cfg)      # ops #1882: the host's private folder, whatever stopped us
+        except Exception:
+            pass
         try:
             _log(f'⚠ Remote MediaMTX custom certificate error (non-fatal): {_e}')
         except Exception:
