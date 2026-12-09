@@ -117871,6 +117871,11 @@ def _tak_stop_and_wait(stop_cmd, state_cmd, start_cmd, ulog, shell=False, stop_t
     try:
         subprocess.run(start_cmd, shell=shell, capture_output=True, text=True, timeout=120)
         ulog("  TAK Server was started again. Check the TAK Server page, then run the update again.")
+    except subprocess.TimeoutExpired:
+        # A start asked while the unit is still stopping waits in systemd's queue until the stop ends.
+        # The command timing out does not cancel that queued start.
+        ulog("  The start command did not return within 120 seconds. systemd may still be starting TAK Server "
+             "once its stop ends. Check the TAK Server page, then run the update again.")
     except Exception as _e_start:
         ulog(f"✗ Could not start TAK Server again ({type(_e_start).__name__}). "
              "Start it from the TAK Server page, then run the update again.")

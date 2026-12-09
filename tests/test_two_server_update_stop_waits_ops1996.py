@@ -40,12 +40,14 @@ from test_takserver_update_paths_ops1336 import _Run, _load
 FNS = ['run_takserver_upgrade_two_server', 'run_takserver_upgrade_two_server_rhel']
 
 
-def _run(fn, stop='ok', states=('inactive',)):
+def _run(fn, stop='ok', states=('inactive',), start='ok'):
     """Run one two-server update with faked calls.
 
     stop:   'ok'      `systemctl stop` returns 0
             'timeout' `systemctl stop` raises TimeoutExpired (the unit used its whole 90 seconds)
             'rc1'     `systemctl stop` returns 1
+    start:  'ok'      `systemctl start` returns 0
+            'timeout' `systemctl start` raises TimeoutExpired (the unit is still stopping, so the start waits)
     states: what `systemctl is-active takserver` prints, one per call; the last one repeats.
     """
     events, log = [], []
@@ -68,6 +70,8 @@ def _run(fn, stop='ok', states=('inactive',)):
             return ''
         if 'start takserver' in c:
             events.append('start')
+            if start == 'timeout':
+                raise subprocess.TimeoutExpired(c, 120)
             return ''
         if c.startswith('dnf install -y') and 'takserver-core' in c:
             events.append('install-core')       # Rocky: the core rpm goes in through dnf
@@ -171,3 +175,11 @@ def test_a_quiet_stop_runs_the_update_as_before_with_no_warning(fn):
     assert status['complete'] is True and status['error'] is False, text
     assert '✓ TAK Server stopped' in text and 'did not return' not in text
     assert events.index('stop') < events.index('install-core')
+
+
+@pytest.mark.parametrize('fn', FNS)
+def test_a_start_that_waits_behind_the_stop_is_not_called_a_failure_to_start(fn):
+    """The start is queued behind the unit's own stop; the command timing out does not cancel it."""
+    events, status, text = _run(fn, stop='timeout', states=('deactivating',), start='timeout')
+    assert 'install-core' not in events and status['error'] is True, text
+    assert 'may still be starting' in text and 'Could not start' not in text
