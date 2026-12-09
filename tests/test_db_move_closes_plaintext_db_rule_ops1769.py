@@ -122,6 +122,9 @@ def _run_move(tls_pem=PEM, confirm=None, tmp='/tmp'):
             '_sync_guarddog_remote_db_from_settings': lambda s: (True, 'ok'),
             '_deploy_health_agent_to_server_one': lambda s1: (True, 'health agent ok'),
             '_split_db_confirm_tak_connected': confirm or default_confirm,
+            # ops #1991: the move pauses Guard Dog's database checks (tests/test_db_move_pauses_guarddog_ops1991.py)
+            '_dbserver_standdown_begin': lambda job: 1,
+            '_dbserver_standdown_end': lambda **k: None,
         })
     n['run_takserver_two_server_db_migrate'](
         dict(OLD), dict(NEW), {'database': {'password': 'pw'}}, CORE_IP, 5432, 'martiuser', 'cot')

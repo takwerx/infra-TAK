@@ -118469,6 +118469,7 @@ def run_takserver_two_server_db_migrate(
 
     remote_dump = '/tmp/cot_migrate_infra_tak.dump'
     stopped_tak = False
+    standdown_until = None
     new_host = (new_s1_cfg.get('host') or '').strip()
     old_host = (old_s1_cfg.get('host') or '').strip()
 
@@ -118478,6 +118479,21 @@ def run_takserver_two_server_db_migrate(
         mlog(f'  From: {old_host}')
         mlog(f'  To:   {new_host}')
         mlog('=' * 50)
+
+        # ops #1991: Guard Dog's password check runs every 2 minutes and tests CoreConfig.xml's
+        # password against the database host written in ITS script. The move rewrites
+        # CoreConfig.xml first and those scripts about a second later; a check that started in
+        # between tested the new password on the OLD host, called it drift, patched the old
+        # host's password into CoreConfig.xml and restarted TAK Server. Pause every Guard Dog
+        # database check for the whole move (the same marker the database-server jobs use);
+        # the `finally` below lifts it. Nothing has been touched yet, so a failure here stops.
+        try:
+            standdown_until = _dbserver_standdown_begin('db-move')
+        except Exception as e:
+            mlog(f"✗ Could not pause Guard Dog's database checks: {str(e)[:160]}. Nothing was changed; retry the move.")
+            tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
+            return
+        mlog("✓ Guard Dog's database checks are paused until the move ends")
 
         ok, out = _ssh_probe(old_s1_cfg, 'echo OLD_SSH_OK', timeout=20)
         if not ok:
@@ -118734,6 +118750,11 @@ def run_takserver_two_server_db_migrate(
         if stopped_tak:
             mlog('⚠ Restarting TAK Server (migration did not finish cleanly)')
             subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=45)
+        if standdown_until:
+            try:
+                _dbserver_standdown_end(only_if_until=standdown_until)
+            except Exception as e:
+                print(f'[dbserver] could not lift the Guard Dog pause after the database move: {e}', flush=True)
 
 
 @app.route('/api/deploy/cancel', methods=['POST'])
@@ -126043,7 +126064,10 @@ _DBSERVER_REBOOT_WAIT_S = 1800   # no SSH this long after the reboot -> failed:v
 _DBSERVER_PG_WAIT_S = 300        # PostgreSQL gets this long to answer once SSH is back
 _DBSERVER_RECONNECT_S = 600      # then TAK Server gets this long to reconnect by itself
 _DBSERVER_STANDDOWN = '/var/lib/takguard/dbserver-maintenance'
-_DBSERVER_STANDDOWN_S = {'os-upgrade': 3 * 3600, 'updates': 3600, 'reboot': 1800, 'pg-update': 1800}
+# 'db-move' (ops #1991): the page's "move the database to a new Server One". It has no job record
+# (it runs in its own thread); only the stand-down below uses this entry.
+_DBSERVER_STANDDOWN_S = {'os-upgrade': 3 * 3600, 'updates': 3600, 'reboot': 1800, 'pg-update': 1800,
+                         'db-move': 3 * 3600}
 # ops #766: what the pg-update job's status word means, in plain words (the log has the detail).
 _DBSERVER_PG_FAIL = {
     'no-fix': 'the PostgreSQL repository on that machine does not offer the security fix yet. Nothing was changed. Try again later',
@@ -126517,11 +126541,25 @@ def _dbserver_standdown_begin(job):
         _makedirs_priv('/var/lib/takguard', mode=0o755)
     except Exception:
         pass
-    _write_priv(_DBSERVER_STANDDOWN, f'{int(time.time()) + secs}\n', perm=0o644)
+    until = int(time.time()) + secs
+    _write_priv(_DBSERVER_STANDDOWN, f'{until}\n', perm=0o644)
     _gd_maintenance_begin('remotedb', secs)
+    return until
 
 
-def _dbserver_standdown_end(grace=120):
+def _dbserver_standdown_end(grace=120, only_if_until=None):
+    """Clear the stand-down. With `only_if_until` (the value _dbserver_standdown_begin returned),
+    clear it only while the marker still holds that value: a window another job opened since
+    then is not ours to close (ops #1991)."""
+    if only_if_until is not None:
+        try:
+            with open(_DBSERVER_STANDDOWN, 'r') as _f:
+                _cur = (_f.read(32) or '').strip()
+        except Exception:
+            _cur = ''
+        if _cur != str(only_if_until):
+            _gd_maintenance_begin('remotedb', grace)
+            return
     try:
         _write_priv(_DBSERVER_STANDDOWN, '0\n', perm=0o644)   # expired == run normally
     except Exception as e:
