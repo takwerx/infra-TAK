@@ -96,8 +96,14 @@ class Box:
                  subs=None, ldap_users=None, tak_ldap_ok=True, dead_pool=0, online=True, api_ok=True,
                  history=None, https='ok', https_after_restart='ok', https_flaky=0, api_busy=0,
                  gd_restart=None, ghosts=(), ghosts_leave=False, outpost='user', api_back_after=None,
-                 api_restart='unavailable', messaging_restart='unavailable', stuck_cache=(), stuck_unmapped=False):
+                 api_restart='unavailable', messaging_restart='unavailable', stuck_cache=(), stuck_unmapped=False,
+                 press=None):
         self.t = T0
+        # ops #1611: a healthy Authentik Update press, as the probe log of 16 real presses shows it: from the
+        # first HTTPS login, `press` = [(kind, seconds), ...]: 'empty' = groups/all answers fast with no groups
+        # (TAK looks only the admin up), 'hang' = no answer (each call takes 18 s); after the last segment
+        # TAK gives groups and looks the user up. A healthy press: [('empty', 40), ('hang', 18)].
+        self.press, self.press_at, self.api_restart_at = press, None, None
         # What the local outpost's log shows of TAK's lookups during HTTPS logins (ops #158):
         # 'user' = each login is looked up; 'others' = TAK looks the console's admin cert up on
         # every login but never the user (test8, TAK up 12 h); 'device' = the same, but the user
@@ -173,7 +179,24 @@ class Box:
                 self.first_login = self.t
                 if self.api_back_after is not None:
                     self.api_back_at = self.t + self.api_back_after
-            if self.api_back_at is not None:
+            if self.press is not None:
+                if self.press_at is None:
+                    self.press_at = self.t
+                el, kind = self.t - self.press_at, 'ok'
+                for k, secs in self.press:
+                    if el < secs:
+                        kind = k
+                        break
+                    el -= secs
+                if kind == 'empty':
+                    state = 'no_groups'
+                    self.searches.append((self.t, 'admin'))
+                elif kind == 'hang':
+                    self.t += 18
+                    return 0, None
+                else:
+                    self.searches += [(self.t, 'admin'), (self.t, self.leaf_cn)]
+            elif self.api_back_at is not None:
                 if self.t < self.api_back_at:
                     state = 'no_groups'
                     if self.outpost == 'others':
@@ -344,6 +367,7 @@ class Box:
                     self.next_uid += 1
             return ok()
         if cmd == ['systemctl', 'restart', 'takserver-api']:
+            self.api_restart_at = self.t
             self.t += 20
             if self.api_restart == 'unavailable':
                 return subprocess.CompletedProcess(cmd, 5, stdout='', stderr='Unit takserver-api.service not found.\n')
@@ -443,7 +467,9 @@ class Box:
                   '_TAK_API_CHECK_WAIT_S', '_TAK_API_CHECK_RETRY_S', '_TAK_API_CHECK_RETRY_MAX_S',
                   '_TAK_MARTI_READ_WAIT_S', '_TAK_MARTI_READ_RETRY_MAX_S', '_TAK_API_CHECK_STUCK_S'):
             ns[c] = _const(c)
-        for c in ('_TAK_HTTPS_BROKEN_RESTART_S', '_TAK_BOOT_HTTPS_CHECK_AFTER_S', '_TAK_API_ONLY_RESTART_WAIT_S'):   # GH #549, ops #1039
+        for c in ('_TAK_HTTPS_BROKEN_RESTART_S', '_TAK_BOOT_HTTPS_CHECK_AFTER_S', '_TAK_API_ONLY_RESTART_WAIT_S',
+                  '_TAK_API_FAST_EMPTY_S', '_TAK_API_FAST_STUCK_S', '_TAK_API_FAST_STUCK_BLIND_S',
+                  '_TAK_API_FAST_STUCK_AGE_S'):   # GH #549, ops #1039, ops #1611
             if re.search(r'^%s = \d+' % c, APP, re.M):
                 ns[c] = _const(c)
         ns['_tak_https_broken_alert'] = lambda *a, **k: box.alerts.append((box.t, a, k))
@@ -467,7 +493,10 @@ class Box:
                      '_tak_messaging_only_restart', '_tak_messaging_restart_claim', '_tak_messaging_restart_unclaim',
                      '_tak_futile_get', '_tak_futile_update', '_tak_futile_skip',
                      '_tak_groupless_clients_check',
-                     '_tak_groupless_escalate', '_tak_wait_groups_back', '_ak_log_names'):
+                     '_tak_groupless_escalate', '_tak_wait_groups_back', '_ak_log_names',
+                     '_tak_api_fast_stuck', '_tak_api_restart_due'):
+            if name in ('_tak_api_fast_stuck', '_tak_api_restart_due') and f'def {name}(' not in APP:
+                continue   # ops #1611: absent on the base code, so the new tests fail on their own asserts
             if name in ('_tak_api_only_restart', '_tak_messaging_only_restart', '_tak_messaging_restart_claim',
                         '_tak_futile_get', '_tak_futile_update', '_tak_futile_skip',
                         '_tak_groupless_clients_check', '_tak_groupless_escalate', '_tak_wait_groups_back', '_tak_messaging_restart_unclaim', '_ak_log_names') \
@@ -925,10 +954,10 @@ def test_ops316_https_broken_with_grouped_clients_connected_does_not_restart_tak
     # for 182 s, and the heal restarted TAK (dropping all 8). Now TAK is left running on the
     # first finding: the full wait, then a ✗ line, and no restart. GH #549: but it stays
     # pending and is checked again (see the gh549 tests below).
-    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, https='no_groups', outpost='others')
+    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, https='no_groups')
     assert box.recycle() is False
     assert box.restarts() == [] and box.drops() == []
-    assert box.t - box.first_login >= _const('_TAK_API_CHECK_WAIT_S')       # no stuck shortcut
+    assert box.t - box.first_login >= _const('_TAK_API_CHECK_WAIT_S')       # TAK asks LDAP for the user: no shortcut (ops #1611)
     assert not any('not waiting the rest of the' in l or 'falling back to restarting' in l for l in box.log)
     [line] = [l for l in box.log if l.startswith('  ✗ TAK LDAP recycle:')]
     assert re.search(r'TAK Server NOT restarted yet: \d+ connected client\(s\) have their groups', line)
@@ -1067,6 +1096,151 @@ def test_ops1039_docker_tak_never_gets_an_api_only_restart():
                       container=True, api_restart='fixes')
     box.recycle()
     assert box.api_restarts() == []
+
+
+# ── ops #1611: the Authentik Update button, a TAK API stuck on a dead pooled LDAP connection ─────
+# Field (about 1 press in 5 on a busy TAK): groups/all answers in ~1 ms with HTTP 200 and no groups,
+# not one search reaches LDAP, and only `systemctl restart takserver-api` fixes it. The heal used to wait
+# the full 5 min first (14 min per stuck press in all). A healthy press shows empty answers for 35 to
+# 61 s, then a hang of ~17 s, then groups (probe log of 16 real presses). Both cases are tested here.
+
+def _api_restart_after_first_login(box):
+    return box.api_restart_at - box.first_login
+
+
+def test_ops1611_stuck_api_with_grouped_clients_is_restarted_after_a_minute_not_five():
+    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, https='no_groups', outpost='others',
+                      api_restart='fixes')
+    assert box.recycle() is False
+    assert box.api_restarts() == [['systemctl', 'restart', 'takserver-api']]
+    assert box.restarts() == [] and box.drops() == []                    # TAK never restarted, no client dropped
+    waited = _api_restart_after_first_login(box)
+    assert _const('_TAK_API_FAST_STUCK_S') <= waited < 2 * _const('_TAK_API_FAST_STUCK_S')
+    assert waited < _const('_TAK_API_CHECK_WAIT_S') / 2                  # the old wait was the full 300 s
+    [early] = [l for l in box.log if 'not waiting the rest of the' in l]
+    assert "TAK's API process needs a restart" in early and 'no LDAP search was sent for the user' in early
+    assert box.settings['tak_ldap_recycle']['last_outcome'] == 'HTTPS healed by an API-only restart'
+    assert box.alerts == []
+
+
+def test_ops1611_healthy_press_empty_then_hang_then_groups_restarts_nothing():
+    # probe log of real good presses: empty for 35-61 s, ~17 s of no answer, then groups
+    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, outpost='others', api_restart='fixes',
+                      press=[('empty', 40), ('hang', 18)])
+    assert box.recycle() is False
+    assert box.api_restarts() == [] and box.restarts() == []
+    assert not any('not waiting the rest of the' in l for l in box.log)
+    assert any('HTTPS check passed on login' in l for l in box.log)
+    assert any('no TAK Server restart needed' in l for l in box.log)
+    assert box.settings['tak_ldap_recycle']['last_outcome'] == 'clients fine, no restart'
+
+
+def test_ops1611_a_hang_ends_the_run_of_empty_answers():
+    # two empty stretches of 50 s with a hang between them are not 60 s of steady empty answers
+    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, outpost='others', api_restart='fixes',
+                      press=[('empty', 50), ('hang', 18), ('empty', 50)])
+    assert box.recycle() is False
+    assert box.api_restarts() == [] and box.restarts() == []
+    assert not any('not waiting the rest of the' in l for l in box.log)
+
+
+def test_ops1611_empty_answers_from_a_young_outpost_are_not_stuck_yet():
+    # the check begins 65 s after the outpost start (the heal's own steps take 45 s) and a healthy press is
+    # still in an empty window longer than the 61 s ever seen: 60 s of steady empty answers come at outpost
+    # age 125 s, under the 210 s guard, so nothing is restarted; the window ends at 145 s
+    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - 20, outpost='others', api_restart='fixes',
+                      press=[('empty', 80), ('hang', 18)])
+    assert box.recycle() is False
+    assert box.api_restarts() == [] and box.restarts() == []
+
+
+def test_ops1611_stuck_api_still_waits_until_the_outpost_is_210_seconds_old():
+    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - 20, https='no_groups', outpost='others',
+                      api_restart='fixes')
+    assert box.recycle() is False
+    assert len(box.api_restarts()) == 1
+    assert box.api_restart_at - (T0 - 20) >= _const('_TAK_API_FAST_STUCK_AGE_S')
+    assert _api_restart_after_first_login(box) < _const('_TAK_API_CHECK_WAIT_S')
+
+
+def test_ops1611_tak_that_looks_the_user_up_in_ldap_keeps_the_full_wait():
+    # empty answers while TAK does ask LDAP for the user: not the dead-connection state
+    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, https='no_groups', api_restart='fixes')
+    assert box.recycle() is False
+    assert len(box.api_restarts()) == 1
+    assert _api_restart_after_first_login(box) >= _const('_TAK_API_CHECK_WAIT_S')
+    assert not any('not waiting the rest of the' in l for l in box.log)
+    assert any(re.search(r'TAK is looking \S+ up in LDAP', l) and 'keeping the 300s wait' in l for l in box.log)
+
+
+def test_ops1611_unreadable_outpost_log_needs_the_longer_proof():
+    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, https='no_groups', outpost='blind',
+                      api_restart='fixes')
+    assert box.recycle() is False
+    assert len(box.api_restarts()) == 1
+    waited = _api_restart_after_first_login(box)
+    assert _const('_TAK_API_FAST_STUCK_BLIND_S') <= waited < _const('_TAK_API_CHECK_WAIT_S')
+    [early] = [l for l in box.log if 'not waiting the rest of the' in l]
+    assert "outpost log can't be read" in early
+
+
+def test_ops1611_docker_tak_keeps_the_full_wait_and_gets_no_api_restart():
+    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, https='no_groups', outpost='others',
+                      container=True, api_restart='fixes')
+    box.recycle()
+    assert box.api_restarts() == []
+    assert box.t - box.first_login >= _const('_TAK_API_CHECK_WAIT_S')
+    assert not any('not waiting the rest of the' in l for l in box.log)
+
+
+def test_ops1611_a_tak_that_must_restart_anyway_keeps_the_old_path():
+    # CoreConfig's LDAP credential changed: TAK restarts, the API check does not take the shortcut
+    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, https='no_groups', outpost='others',
+                      api_restart='fixes')
+    box.request('LDAP credential changed', restart=True)
+    box.recycle()
+    assert box.api_restarts() == [] and len(box.restarts()) == 1
+    assert not any('TAK\'s API process needs a restart' in l for l in box.log)
+
+
+def test_ops1611_only_one_api_restart_per_episode_even_with_the_shortcut():
+    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, https='no_groups', outpost='others',
+                      api_restart='no_fix')
+    assert box.recycle() is False
+    assert len(box.api_restarts()) == 1
+    n = _ticks_until_restart(box)
+    assert n is not None and n <= 2, box.log
+    assert len(box.api_restarts()) == 1                                   # the later ticks use the old wait
+    assert len([l for l in box.log if 'not waiting the rest of the' in l and 'API process' in l]) == 1
+
+
+def test_ops1611_idle_box_keeps_its_own_early_path():
+    # no connected client: the old shortcut (and a TAK restart, nobody to drop) stays as it was
+    box = idle_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, https='no_groups', outpost='others',
+                   api_restart='fixes')
+    assert box.recycle() is True
+    assert box.api_restarts() == [] and len(box.restarts()) == 1
+    assert not any("TAK's API process needs a restart" in l for l in box.log)
+
+
+def test_ops1611_fast_stuck_rules_one_by_one():
+    box = healthy_box(tak_start=T0 - HOUR, ldap_start=T0 - HOUR)
+    f = box.ns()['_tak_api_fast_stuck']
+    box.t = T0 + 100
+    assert f('u', T0 + 60, 8)[0] == 'young'                               # only 40 s
+    assert f('u', T0 + 40, 7)[0] == 'young'                               # 60 s but less than a round of logins
+    box.searches = [(T0 + 50, 'admin')]
+    assert f('u', T0 + 40, 8)[0] == 'stuck'                               # 60 s, 8 logins, nothing looked up for u
+    box.searches = [(T0 + 50, 'admin'), (T0 + 55, 'U')]
+    assert f('u', T0 + 40, 8)[0] == 'asking'                              # TAK looked the user up once
+    box.searches = []
+    box.ldap_start = box.t - 200
+    assert f('u', T0 + 40, 8)[0] == 'young'                               # outpost younger than 210 s
+    box.ldap_start = T0 - HOUR
+    box.outpost = 'blind'
+    assert f('u', T0 + 40, 8)[0] == 'young'                               # blind needs 150 s, this is 60
+    box.t = T0 + 200
+    assert f('u', T0 + 40, 8)[0] == 'stuck'
 
 
 def test_gh549_tak_that_booted_with_authentik_and_has_no_https_groups_is_found():
@@ -1216,9 +1390,11 @@ def test_ops316_busy_tak_that_gets_its_groups_back_after_two_minutes_is_not_rest
     # test6 2026-10-29: after the update's outpost restart TAK looked other users up again but
     # gave the check user no groups for 75 to 150 s, then recovered by itself. The early
     # restart (it used to fire after 30 s of that) cost a TAK restart every time.
-    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, outpost='others', api_back_after=150)
+    # ops #1611: on the real timeline the outpost restarted just before the heal (20 s; the heal's own steps take
+    # 45 s more) and TAK's API is back 204 s after that (the longest seen): 139 s after the first login.
+    box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - 20, outpost='others', api_back_after=139)
     assert box.recycle() is False
-    assert box.restarts() == []
+    assert box.restarts() == [] and box.api_restarts() == []
     assert not any('not waiting the rest of the' in l for l in box.log)
     assert any('HTTPS check passed on login' in l for l in box.log)
     assert any('no TAK Server restart needed' in l for l in box.log)
