@@ -2400,7 +2400,7 @@ CLOUDTAK_MAX_MAJOR = 14
 # A box that already runs a newer CloudTAK is never downgraded (it holds database migration 0234): the
 # never-downgrade guards in Update and Deploy (ops #1134, #1334) end with "newer than the version we test".
 # Raise this only after the same tests pass for the next version. tests/test_cloudtak_max_version_ops1523.py
-CLOUDTAK_MAX_VERSION = "14.5.2"
+CLOUDTAK_MAX_VERSION = "14.13.0"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
