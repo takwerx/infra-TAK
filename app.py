@@ -50718,6 +50718,13 @@ def _get_takserver_version_info():
             ver = ver.replace('.noarch', '')
         if ver:
             out['version'] = ver
+    if not out['version']:
+        # A RHEL two-server core host has takserver-core, not takserver (ops #1336). Without this the page read no
+        # version there, so the 5.9 card and the 5.9 repair never saw the box (found on a Rocky pair, ops #1924).
+        try:
+            out['version'] = _tak_installed_core_release() or ''
+        except Exception:
+            pass
     # Container: TAK isn't a dpkg/rpm package — derive the version from the bundle dir name
     # (/opt/tak -> .../takserver-docker-X.X-RELEASE-XX/tak), so the cards/page show a version
     # on arm64/container the same as native dpkg/rpm.
