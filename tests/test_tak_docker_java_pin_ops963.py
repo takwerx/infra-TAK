@@ -43,10 +43,13 @@ def _grab(name):
 
 def _consts():
     ns = {'re': re}
+    # _TEMURIN17_FIXED_TAG_ARM64 is read only if app.py still has it, so a build that brings the
+    # per-architecture pin back is judged by the assertions below, not by a NameError.
     for name in ('_TEMURIN17_FIXED_TAG', '_TEMURIN17_FIXED_TAG_ARM64', '_TEMURIN_JDK_TAG_RE', '_TEMURIN_PIN_LINE_RE'):
         m = re.search(r'^%s = .*?(?=^\S)' % name, APP, re.S | re.M)
-        assert m, name + ' is not defined in app.py'
-        exec(compile(m.group(0), 'app.py', 'exec'), ns)
+        assert m or name.endswith('_ARM64'), name + ' is not defined in app.py'
+        if m:
+            exec(compile(m.group(0), 'app.py', 'exec'), ns)
     return ns
 
 
@@ -113,30 +116,35 @@ def test_the_interim_october_pin_moves_to_the_november_build(tmp_path):
     assert '17.0.21_9' not in out
 
 
-def test_an_arm64_host_gets_the_newest_tag_that_has_an_arm64_image(tmp_path):
-    # Docker Hub's 17.0.21.1_2-jdk-ubi10-minimal has amd64/ppc64le/s390x and NO arm64 (checked
-    # 2026-11-22), so patching an ARM host to it would end the image build at "no matching manifest".
+def test_an_arm64_host_gets_the_same_pin_as_amd64(tmp_path):
+    # Docker Hub's 17.0.21.1_2-jdk-ubi10-minimal lists arm64 since 2026-12-02 (checked 2026-12-07:
+    # amd64, arm64, ppc64le, s390x). The per-architecture pin that held ARM hosts on 17.0.21_9 is gone,
+    # so a rebuild on an ARM box reaches the November Java like every other box.
     patch, ns = _patcher('arm64')
-    arm = ns['_TEMURIN17_FIXED_TAG_ARM64']
-    assert arm == '17.0.21_9-jdk-ubi10-minimal'
-    assert ns['_temurin17_fixed_tag']() == arm != ns['_TEMURIN17_FIXED_TAG']
+    fixed = ns['_TEMURIN17_FIXED_TAG']
+    assert fixed == '17.0.21.1_2-jdk-ubi10-minimal'
+    assert ns['_temurin17_fixed_tag']() == fixed
     assert patch(_ctx(tmp_path), DF) is True
-    out = _read(tmp_path)
-    assert 'ARG BASE_DEPLOY_TAG=' + arm + '\n' in out and '17.0.21.1' not in out
-    # and it is still a step up from what TAK ships, and never newer than the amd64 pin
-    key = ns['_temurin_tag_key']
-    assert key(arm) > key('17.0.19_10-jdk-ubi10-minimal')
-    assert key(arm) <= key(ns['_TEMURIN17_FIXED_TAG'])
+    assert 'ARG BASE_DEPLOY_TAG=' + fixed + '\n' in _read(tmp_path)
+    assert '17.0.21_9' not in _read(tmp_path)
 
 
-def test_an_arm64_pin_already_on_the_arm_tag_is_left_alone(tmp_path):
+def test_an_arm64_box_on_the_october_pin_moves_to_the_november_build(tmp_path):
+    # An ARM box built on 10.4.5-alpha or later carries 17.0.21_9 (the ARM-only pin). Its next TAK
+    # rebuild must move it up, same as every other box.
     patch, ns = _patcher('arm64')
-    text = SHIPPED.replace('17.0.19_10-jdk-ubi10-minimal', ns['_TEMURIN17_FIXED_TAG_ARM64'])
-    assert patch(_ctx(tmp_path, text), DF) is False
-    assert _read(tmp_path) == text
+    text = SHIPPED.replace('17.0.19_10-jdk-ubi10-minimal', '17.0.21_9-jdk-ubi10-minimal')
+    assert patch(_ctx(tmp_path, text), DF) is True
+    assert 'ARG BASE_DEPLOY_TAG=' + ns['_TEMURIN17_FIXED_TAG'] + '\n' in _read(tmp_path)
 
 
-def test_an_unreadable_host_arch_takes_the_amd64_path():
+def test_there_is_no_per_architecture_java_pin_left():
+    # One pin for every host (fleet-uniform). A tag that is held back for one architecture must be
+    # a deliberate change with its own test, not a constant that stays after the image is available.
+    assert '_TEMURIN17_FIXED_TAG_ARM64' not in APP
+
+
+def test_an_unreadable_host_arch_still_gets_the_pin():
     ns = _patcher()[1]
     def boom():
         raise RuntimeError('settings unreadable')

@@ -136,14 +136,18 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - Rule for our code: any video link infra-TAK writes for CloudTAK or ATAK uses the media server's name from `_get_service_domain(settings, 'mediamtx')` (or `tak_video_restreamer`), never `settings['fqdn']`. The TAK Simulator wrote the bare name until ops #1424.
 - Not verified: a link that uses the box's IP address instead of a name (no-domain boxes), pulled by CloudTAK. The exact reason the bare name fails (401 or no return) was not separated; the symptom and the cure were.
 
-## CloudTAK 14.6.0: "Go Live" (personal stream) and why infra-TAK stops at 14.5.2 (ops #1523)
+## CloudTAK 14.6.0: "Go Live" (personal stream), why infra-TAK held at 14.5.2, and the move to 14.10.0 (ops #1523)
 
 **Source (official):** CloudTAK 14.6.0 release notes (Nov 30, 2026) and `api/stateless/routes/video-lease.ts` (`POST /api/video/lease`, personal stream leases with a read login and a publish login).
 
 - ✅ verified 2026-12-01 on fresh-install ubuntu-22.04 with real headless Chrome and a fake camera: the lease answer gives the browser `https://video.<domain>:8889/<path>` as the WHIP address. Nothing listens on 8889 on an infra-TAK box (the media container publishes 8888, 9997, 11935, 18554 and UDP 18890; Caddy has no 8889 host; upstream's compose file does not publish it either). The green "Go Live" button shows "Retrying: media server did not answer in time". A phone can still publish over RTSP, RTMP or SRT.
 - ✅ verified 2026-12-01 (4 runs, also after a page reload): after "Stop Streaming" the lease is deleted, but the user's position report keeps `<__video url="rtsp://USER:PASS@host:18554/PATH"/>` every 5 s (read in TAK Server's database). Other users keep seeing a dead camera link on that marker. A phone that dies without Stop leaves its lease for 12 hours. Cause read in the code, not proven: the saved self position keeps its old `video` field.
 - ✅ verified 2026-12-01: the read login of a personal lease is the only login that reads (no login, a wrong password and the publish login all get nothing), and an infra-TAK camera still plays in CloudTAK after the `video/lease` change.
-- Our code: `CLOUDTAK_MAX_VERSION` (`app.py`) keeps Deploy and the Update button on 14.5.2. A box that already runs 14.6.0 is not moved back (it holds migration 0234): the console shows no update, and Update and Deploy end with "newer than the version we test". Raise the ceiling only after upstream fixes the Stop bug and the Go Live port is decided.
+- Our code: `CLOUDTAK_MAX_VERSION` (`app.py`) is the newest CloudTAK that Deploy and the Update button install. It was 14.5.2 from Nov 30 to Dec 7, 2026 (held for the two problems above). A box that already runs a newer CloudTAK is never moved back (migrations only go forward): the console shows no update, and Update and Deploy end with "newer than the version we test".
+- ✅ verified 2026-12-07 on fresh-install ubuntu-22.04 (real Chrome, fake camera) and on ARM64: on CloudTAK 14.10.0 Go Live works through Caddy. The browser gets `https://video.<domain>/<path>/whip` (OPTIONS 204, POST 201, PATCH 204), not port 8889 (infra-TAK PR 959, ops #1813). The media container publishes UDP and TCP 8189. After "Stop Streaming" the lease is deleted and the position report has no camera link, so the upstream Stop bug is fixed. Rocky 9: same Caddy route, firewalld has 8189 tcp and udp, the media container publishes them; the headless Chrome on the test Rocky VM could not start WebGL (map stayed on "Loading Map State"), so Go Live was not pressed in a browser there.
+- ✅ verified 2026-12-07: CloudTAK 14.10.0 adds database migrations 0234 (`profile_overlays.parent`) and 0235 (`plugin.cloudtak`, `plugin_setting` table). Both are forward-only. An Update from 14.5.2 applied both (235 of 235) on Ubuntu 22.04 (home VM) and ARM64. A console Rollback does not move CloudTAK or its database back.
+- ✅ verified 2026-12-07: since 14.2.0 many Marketplace plugins are runtime plugins that live in CloudTAK's plugin table and load per browser (Settings > Plugins > Load); a check that greps the served JavaScript for them says "not loaded" and is wrong for those plugins.
+- ✅ verified 2026-12-07 on 14.5.2 and 14.10.0 alike (Ubuntu 22.04, Rocky 9): `PUT /api/basemap` with an ArcGIS MapServer or FeatureServer layer URL answers 200 with a TileJSON; a vector TileJSON source (OpenFreeMap) answers 500 `Internal Validation Error ... value pbf`. Same on both versions, so this is upstream and not new in 14.10.0.
 - Not verified: a phone on the Android or iOS CloudTAK app (only Chrome was used).
 
 ## TAK Server 5.8 two-server database move: what TAK's scripts do to PostgreSQL's config (ops #1645, infra-TAK #886)
@@ -227,6 +231,17 @@ What the Connect card on the Authentik page relies on. Read from the Authentik 2
 - Authentik API: POST `sources/oauth/` with null URLs answers 400 (leave the URL keys out); PUT, not PATCH, on `policies/bindings` and `flows/bindings`; the source slug must equal the slug in the redirect address.
 - Security advisory GHSA-jw8g-8f5p-9pwm (critical, Nov 25, 2026): on an older Authentik a policy that errors can let a flow stage be skipped. Fixed in 2026.8.7 and 2026.5.9. Connect refuses older versions.
 - Not verified: Google 2-Step Verification applied to "Sign in with Google" in another app (Google's docs say nothing); Authentik cannot see it, so it is never counted as our second step. Authentik older than 2026.8.7. Two Google accounts on one user (upstream goauthentik#25331: a redirect, not a clear error).
+
+## keytool: a password on stdin instead of `-storepass` (ops #1530)
+
+Official: keytool takes `-storepass:env NAME` and `-storepass:file FILE` besides a plain value, and prompts when no password option is given (JDK 17 keytool documentation). A plain `-storepass VALUE` is readable by every local account in `ps`. What the prompt does on a pipe, ✅ verified Sun Dec 6, 2026 with the JDK 17 keytool on the Studio (`work/ops/1530-notes/kt-stdin/probe.sh`; to be seen again on a TAK Server box):
+- With no console (a pipe), keytool reads each prompt's answer as one line of stdin. Quotes, spaces, `$`, `|` and backticks in the line are taken as they are.
+- An existing store: one line. A NEW store: the same line twice ("Re-enter new password"). `-importkeystore`: the destination first (twice when it is new), then the source. Extra lines are never read.
+- A short input for a NEW store does not fail: keytool prints "Too many failures - try later", makes no file, and exits 0. Check that the file exists afterwards.
+- A wrong password for an existing store exits 1. An EMPTY stdin for `-list` lists the store with no integrity check and exits 0.
+- A password under 6 characters is refused for a new store either way.
+- The prompts go to stderr, so `keytool -list` output on stdout parses as before.
+- `docker exec` and `docker run` pass stdin only with `-i`. `runuser` and `sudo` pass it as is. `-storepass:file /dev/stdin` was not used: after `runuser` drops to `tak`, re-opening a pipe through /dev/stdin can be refused (assumed, not tested).
 
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 

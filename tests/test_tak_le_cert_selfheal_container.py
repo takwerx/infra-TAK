@@ -75,6 +75,7 @@ class _Box:
         self.caddy_pem, self.keystore_pem = caddy_pem, keystore_pem
         self.container, self.running, self.exec_rc = container, running, exec_rc
         self.runs, self.installs, self.logs = [], [], []
+        self.stdin = []      # ops #1530: what keytool got on stdin
 
     def _ok(self, stdout='', rc=0):
         return types.SimpleNamespace(returncode=rc, stdout=stdout, stderr='')
@@ -98,8 +99,10 @@ class _Box:
         if cmd[:2] == ['docker', 'inspect']:
             return self._ok('true\n' if self.running else 'false\n')
         if cmd[:2] == ['docker', 'exec']:
+            self.stdin.append(kw.get('input'))
             return self._ok(self.keystore_pem if self.exec_rc == 0 else '', self.exec_rc)
         if cmd[:4] == ['runuser', '-u', 'tak', '--']:     # native: keytool as tak via the broker
+            self.stdin.append(kw.get('input'))
             return self._ok(self.keystore_pem if self.exec_rc == 0 else '', self.exec_rc)
         if cmd[0] == 'openssl':
             return subprocess.run(cmd, **kw)
@@ -134,8 +137,9 @@ def test_container_unchanged_cert_does_not_restart_tak(certs):
     box = _Box(certs['caddy'], certs['caddy'])
     box.heal()
     assert box.installs == [], 'keystore already holds Caddy\'s cert: re-importing restarts TAK for nothing'
-    assert box.execs == [['docker', 'exec', 'takserver', 'keytool', '-list', '-rfc',
-                          '-keystore', JKS, '-storepass', 'atakatak']]
+    # ops #1530: -i so stdin reaches the container; the password is keytool's prompt input, not argv
+    assert box.execs == [['docker', 'exec', '-i', 'takserver', 'keytool', '-list', '-rfc', '-keystore', JKS]]
+    assert box.stdin == ['atakatak\n']
     assert not any('error' in m for m in box.logs), box.logs
 
 
@@ -174,8 +178,8 @@ def test_native_reads_the_keystore_as_tak_so_an_unchanged_cert_does_not_restart_
     box.heal()
     assert box.installs == []
     reads = [c for c in box.runs if isinstance(c, list) and c[:1] == ['runuser']]
-    assert reads == [['runuser', '-u', 'tak', '--', 'keytool', '-list', '-rfc',
-                      '-keystore', JKS, '-storepass', 'atakatak']]
+    assert reads == [['runuser', '-u', 'tak', '--', 'keytool', '-list', '-rfc', '-keystore', JKS]]
+    assert box.stdin == ['atakatak\n']      # ops #1530: on stdin, never in argv
     assert not any(isinstance(c, str) and 'keytool' in c for c in box.runs), 'no shell keytool any more'
 
 

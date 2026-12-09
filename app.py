@@ -29,7 +29,10 @@ if __name__ == '__main__':
 
     if not _os.path.exists(_gunicorn):
         print('[auto-upgrade] Installing gunicorn...')
-        _sp.run([_os.path.join(_venv_bin, 'pip'), 'install', '--quiet', 'gunicorn'],
+        # ops #1872: from the hash-locked requirements.txt (pip refuses any file whose SHA-256 differs),
+        # never a bare `pip install gunicorn` that takes whatever the index serves today.
+        _sp.run([_os.path.join(_venv_bin, 'pip'), 'install', '--quiet', '--disable-pip-version-check',
+                 '--require-hashes', '-r', _os.path.join(_base, 'requirements.txt')],
                 capture_output=True)
 
     if _os.path.exists(_gunicorn):
@@ -2137,6 +2140,71 @@ CONFIG_DIR = os.environ.get('CONFIG_DIR') or os.path.join(BASE_DIR, '.config')
 UPLOAD_DIR = os.path.join(BASE_DIR, 'uploads')
 
 
+# ops #1872: every Python package the console installs on its own (a fallback for a venv built before
+# the package was needed) comes from the hash-locked requirements.txt, never a bare `pip install NAME`.
+# The names are the package plus what it needs: pip is run with --no-deps because --require-hashes
+# refuses anything not pinned and hashed, so a dependency has to be listed here to be installed.
+_LOCKED_FALLBACK_PKGS = {
+    'gunicorn': ('gunicorn', 'packaging'),
+    'pyyaml': ('pyyaml',),
+    'pystun3': ('pystun3',),
+}
+
+
+def _locked_requirement_text(names, requirements_path=None):
+    """The pinned, hashed stanzas for `names`, cut out of requirements.txt (every marker line kept, so
+    one file serves Python 3.9 to 3.12). None when a name is missing or has no hash: the caller must
+    treat that as a failed install, never fall back to an unhashed `pip install NAME`."""
+    path = requirements_path or os.path.join(BASE_DIR, 'requirements.txt')
+    try:
+        with open(path, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    want = {n.lower().replace('_', '-') for n in names}
+    got = {}
+    cur = None
+    for line in lines:
+        m = re.match(r'^([A-Za-z0-9_.\-]+)==', line)
+        if m:
+            nm = m.group(1).lower().replace('_', '-')
+            cur = got.setdefault(nm, []) if nm in want else None
+            if cur is not None:
+                cur.append(line)
+            continue
+        if cur is not None and re.match(r'^\s+--hash=sha256:[0-9a-f]{64}', line):
+            cur.append(line)
+        else:
+            cur = None
+    if any(n not in got or not any('--hash=sha256:' in l for l in got[n]) for n in want):
+        return None
+    return '\n'.join(l for n in sorted(got) for l in got[n]) + '\n'
+
+
+def _locked_pip_install(pip, names, timeout=180, requirements_path=None):
+    """Install `names` into the venv of `pip` from the hash-locked requirements.txt. Returns
+    (returncode, output). pip checks the SHA-256 of every file it downloads (--require-hashes)."""
+    text = _locked_requirement_text(names, requirements_path)
+    if text is None:
+        return 1, 'not pinned with hashes in requirements.txt: ' + ', '.join(names)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile('w', suffix='.txt', prefix='infratak-lock-', delete=False) as f:
+            f.write(text)
+            tmp = f.name
+        r = subprocess.run([pip, 'install', '--quiet', '--disable-pip-version-check', '--require-hashes',
+                            '--no-deps', '-r', tmp], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, ((r.stderr or '') + (r.stdout or '')).strip()
+    except Exception as e:
+        return 1, f'{type(e).__name__}: {str(e)[:200]}'
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def _ensure_gunicorn_upgrade(console_dir=None):
     """Ensure the venv has gunicorn + PyYAML + any other deps required by the
     post-update boot, and upgrade systemd service if still using Flask dev server.
@@ -2163,8 +2231,8 @@ def _ensure_gunicorn_upgrade(console_dir=None):
     if not os.path.exists(venv_pip):
         return
     if not os.path.exists(venv_gunicorn):
-        subprocess.run([venv_pip, 'install', '--quiet', 'gunicorn'],
-                       capture_output=True, timeout=60)
+        _locked_pip_install(venv_pip, _LOCKED_FALLBACK_PKGS['gunicorn'], timeout=120,
+                            requirements_path=os.path.join(console_dir, 'requirements.txt'))
 
     # v0.9.23 Phase 6: ensure PyYAML is in the venv before the PgBouncer
     # migration runs in the post-restart startup chain. `pip show` first
@@ -2173,9 +2241,8 @@ def _ensure_gunicorn_upgrade(console_dir=None):
         _show = subprocess.run([venv_pip, 'show', 'pyyaml'],
                                capture_output=True, text=True, timeout=10)
         if _show.returncode != 0:
-            subprocess.run([venv_pip, 'install', '--quiet',
-                            '--disable-pip-version-check', 'pyyaml'],
-                           capture_output=True, timeout=120)
+            _locked_pip_install(venv_pip, _LOCKED_FALLBACK_PKGS['pyyaml'], timeout=120,
+                                requirements_path=os.path.join(console_dir, 'requirements.txt'))
     except Exception:
         pass
 
@@ -2298,7 +2365,7 @@ def clear_legacy_session_cookie(response):
     return response
 
 
-VERSION = "10.4.14-alpha"
+VERSION = "10.4.15-alpha"
 GITHUB_REPO = "takwerx/infra-TAK"
 
 # --- AGPL section 13: offer the Corresponding Source to network users ---------
@@ -2392,15 +2459,16 @@ CLOUDTAK_VETTED_RELEASE = "13.127.0"    # OFFLINE FALLBACK ONLY since v10.1.17 �
 # A box that still has the old MinIO folder stops at the newest 13.x first: _cloudtak_tag_for_minio_store().
 # tests/test_cloudtak_major_cap_ops1074.py
 CLOUDTAK_MAX_MAJOR = 14
-# ops #1523: a ceiling inside the tested major. CloudTAK 14.6.0 (Nov 30, 2026) was tested on Ubuntu,
-# Rocky 9 and ARM and everything we run works, but two things are not ready: "Go Live" cannot publish
-# on our stack (nothing listens on port 8889) and after "Stop Streaming" the user's position report
-# keeps the camera link, so other users see a dead camera on the map. Deploy and the CloudTAK Update
-# button stay on 14.5.2 until upstream fixes the Stop bug and we decide the Go Live port.
-# A box that already runs a newer CloudTAK is never downgraded (it holds database migration 0234): the
+# ops #1523: a ceiling inside the tested major. Deploy and the CloudTAK Update button install the newest
+# release up to this version. 14.6.0 to 14.7.0 were held back (Go Live could not publish on port 8889 and
+# the camera link stayed on the position report after Stop). Go Live now goes through Caddy and port 8189
+# (ops #1813) and upstream fixed Stop, so the ceiling moved from 14.5.2 to 14.10.0 (tested Dec 7, 2026 on
+# Ubuntu 22.04, Rocky 9 and ARM64: fresh Deploy, Update from 14.5.2 with older Marketplace plugins installed,
+# all 17 Marketplace plugins, Go Live, video, console rollback). 14.10.0 adds database migrations 0234 and 0235.
+# A box that already runs a newer CloudTAK is never downgraded (migrations only go forward): the
 # never-downgrade guards in Update and Deploy (ops #1134, #1334) end with "newer than the version we test".
 # Raise this only after the same tests pass for the next version. tests/test_cloudtak_max_version_ops1523.py
-CLOUDTAK_MAX_VERSION = "14.5.2"
+CLOUDTAK_MAX_VERSION = "14.10.0"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
@@ -2569,8 +2637,8 @@ MEDIAMTX_EDITOR_PATH = "config-editor"  # subdir containing mediamtx_config_edit
 # The tag picks the release; MEDIAMTX_EDITOR_SHA is what every fetch is checked against.
 # Bump both together, only after the editor release is box-tested. tests/test_pinned_third_party_ops637.py
 # fails if either goes back to a branch name.
-MEDIAMTX_EDITOR_REF = "v2.1.22"
-MEDIAMTX_EDITOR_SHA = "45b80931a27c56d7a1dd157987f468b746beda45"  # COMMIT of tag v2.1.22 (git rev-parse v2.1.22^{commit}; v2.1.22 is an annotated tag, so rev-parse v2.1.22 gives the tag object 1592cd8 and raw.githubusercontent answers 404 for it). v2.1.22 (T&E mediamtx-installer ops #1429) brings the share-link viewer limits and 24 hour cap (v2.1.21), the settings file for editor address and port (ops #1501), safer rollback and a version check that survives GitHub rate limits; v2.1.17 added the share-link player start fix (ops #900/#940); v2.1.15 added hashed passwords + a random first login (ops #877)
+MEDIAMTX_EDITOR_REF = "v2.1.24"
+MEDIAMTX_EDITOR_SHA = "f0b1c90260fd8ce9f1082d7cc8645f723069a261"  # COMMIT of tag v2.1.24 (git rev-parse v2.1.24^{commit}; v2.1.24 is an annotated tag, so rev-parse v2.1.24 gives the tag object 1a61c58 and raw.githubusercontent answers 404 for it). v2.1.24 (T&E mediamtx-installer ops #1697, pin ops #1866) brings viewer counts that follow MediaMTX 1.22 (readerCount, with the old list as fallback; ops #1648), a quiet start after a Rollback (ops #1601), warnings for a sourceRedirect or fallback that MediaMTX 1.22 refuses, and charset-normalizer 3.5.3 (the editor rebuilds its library folder once). Earlier: v2.1.22 (git rev-parse v2.1.22^{commit}; v2.1.22 is an annotated tag, so rev-parse v2.1.22 gives the tag object 1592cd8 and raw.githubusercontent answers 404 for it). v2.1.22 (T&E mediamtx-installer ops #1429) brings the share-link viewer limits and 24 hour cap (v2.1.21), the settings file for editor address and port (ops #1501), safer rollback and a version check that survives GitHub rate limits; v2.1.17 added the share-link player start fix (ops #900/#940); v2.1.15 added hashed passwords + a random first login (ops #877)
 MEDIAMTX_EDITOR_LDAP_BRANCH = None  # LDAP behavior comes from mediamtx_ldap_overlay.py in this repo; use repo default branch
 # The local editor unit's pre-start line that runs the script below (dash: best-effort).
 _MEDIAMTX_EDITOR_PRESTART = 'ExecStartPre=-/usr/bin/python3 /opt/mediamtx-webeditor/ensure_overlay.py'
@@ -2972,6 +3040,26 @@ def _warm_update_cache_bg():
 threading.Thread(target=_warm_update_cache_bg, daemon=True).start()
 
 _json_file_cache = {}  # path -> ((mtime_ns, size), text); invalidated on any file change
+_config_unreadable_seen = set()
+
+
+def _note_config_unreadable(p, err):
+    """Say once per file version that the console cannot read a config file that exists
+    (ops #1876). A loader returns {} for it, and the next save used to write a small file
+    over the real one with no word in the journal. Never raises."""
+    try:
+        st = os.stat(p)
+        mark = (p, st.st_mtime_ns)
+        if mark in _config_unreadable_seen:
+            return
+        _config_unreadable_seen.add(mark)
+        print(f"[config] {p} cannot be read ({type(err).__name__}): the file belongs to uid "
+              f"{st.st_uid}, the console runs as uid {os.geteuid()}. The console treats it as "
+              f"empty until it is readable; a save keeps the unreadable copy aside first.",
+              flush=True)
+    except Exception:
+        pass
+
 
 def _load_json_cached_with_text(p):
     """Read+parse a small JSON config with an mtime/size cache: one stat() per call, a
@@ -2994,7 +3082,8 @@ def _load_json_cached_with_text(p):
         try:
             with open(p) as f:
                 cached = (key, f.read())
-        except OSError:
+        except OSError as _e:
+            _note_config_unreadable(p, _e)
             return {}, ''
         _json_file_cache[p] = cached
     try:
@@ -3083,25 +3172,95 @@ def _merge_settings_with_disk(s, base, disk):
             kept.append(k)
     return merged, sorted(kept)
 
+# ops #1876: test6's settings.json lost 60+ keys in one night and the journal had no word
+# about who did it. A save that removes SETTINGS_DROP_NOTICE_MIN or more keys from the file
+# now keeps the old file beside it and logs the callers; a file the console cannot read or
+# parse is kept aside before a save replaces it. Both files are mode 600 like settings.json.
+SETTINGS_DROP_NOTICE_MIN = 5
+SETTINGS_ASIDE_KEEP = 3
+
+
+def _settings_caller_chain(depth=4):
+    """'file:line function <- file:line function ...' for the code that called save_settings."""
+    try:
+        import traceback as _tb
+        frames = _tb.extract_stack()[:-2][-depth:]
+        return ' <- '.join(f"{os.path.basename(f.filename)}:{f.lineno} {f.name}" for f in reversed(frames))
+    except Exception:
+        return '?'
+
+
+def _read_settings_disk(p):
+    """(dict, None, text) for a good file, (None, None, None) when there is no file, and
+    (None, error, text-or-None) when it exists but cannot be read or is not a JSON object."""
+    try:
+        with open(p) as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return None, None, None
+    except OSError as e:
+        return None, e, None
+    try:
+        d = json.loads(raw)
+    except Exception as e:
+        return None, e, raw
+    if not isinstance(d, dict):
+        return None, ValueError('not a JSON object'), raw
+    return d, None, raw
+
+
+def _settings_keep_aside(p, tag, text=None):
+    """Keep settings.json as it is now, as <p>.<tag>-<UTC time>: a copy of `text`, or (text
+    None) the file itself moved there, for a file we cannot read. The newest
+    SETTINGS_ASIDE_KEEP per tag stay. Returns the file name or None. Never raises."""
+    try:
+        dest = f"{p}.{tag}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+        if text is None:
+            os.replace(p, dest)
+        else:
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                f.write(text)
+        try:
+            os.chmod(dest, 0o600)
+        except OSError:
+            pass
+        prefix = os.path.basename(p) + '.' + tag + '-'
+        old = sorted(n for n in os.listdir(os.path.dirname(p)) if n.startswith(prefix))
+        for n in old[:-SETTINGS_ASIDE_KEEP]:
+            try:
+                os.unlink(os.path.join(os.path.dirname(p), n))
+            except OSError:
+                pass
+        return os.path.basename(dest)
+    except Exception:
+        return None
+
+
 def save_settings(s):
     os.makedirs(CONFIG_DIR, exist_ok=True)
     p = os.path.join(CONFIG_DIR, 'settings.json')
     with _settings_write_lock:
+        # (-1) Read the file as it is now, once. A file that exists but cannot be read (not
+        # ours, e.g. left by a root run) or parsed is kept aside before this save replaces it:
+        # the loader showed it as {} and the save would have written a small file over it.
+        _disk_now, _disk_err, _disk_raw = _read_settings_disk(p)
+        if _disk_err is not None:
+            _aside = _settings_keep_aside(p, 'unreadable' if _disk_raw is None else 'damaged', text=_disk_raw)
+            print(f"[save_settings] settings.json could not be read ({type(_disk_err).__name__}); "
+                  f"kept as {_aside or 'NOT KEPT'}; caller: {_settings_caller_chain()}", flush=True)
         # (0) Keep other writers' keys (ops #1378). A dict from load_settings() carries the
         # text it was read from; write only what this caller changed on top of the file as
         # it is now. Any failure here falls back to the old whole-dict save below.
         _caller_view = s
         _base = _settings_baseline(s)
-        if _base is not None:
+        if _base is not None and _disk_now is not None:
             try:
-                with open(p) as _f:
-                    _disk = json.loads(_f.read())
-                if isinstance(_disk, dict):
-                    _merged, _kept = _merge_settings_with_disk(s, _base, _disk)
-                    if _kept:
-                        print(f"[save_settings] kept keys another writer changed since this "
-                              f"caller read the file: {_kept}", flush=True)
-                    s = _merged
+                _merged, _kept = _merge_settings_with_disk(s, _base, _disk_now)
+                if _kept:
+                    print(f"[save_settings] kept keys another writer changed since this "
+                          f"caller read the file: {_kept}", flush=True)
+                s = _merged
             except Exception:
                 pass
         # (3) Never-drop guard. Fast path: when the caller carries every core key (the
@@ -3118,11 +3277,7 @@ def save_settings(s):
         # and deletes are honored — the trigger, not an allowlist, is what keeps the
         # guard from resurrecting removed keys.
         if not all(k in s for k in CORE_SETTINGS_KEYS):
-            try:
-                with open(p) as _f:
-                    _disk = json.loads(_f.read())
-            except Exception:
-                _disk = {}
+            _disk = _disk_now if _disk_now is not None else {}
             if isinstance(_disk, dict):
                 # Core keys keep the scalar type guard from load_settings: never refill
                 # a corrupted non-scalar value (e.g. server_ip=[null, null]). Non-core
@@ -3137,6 +3292,16 @@ def save_settings(s):
                 if _refilled:
                     print(f"[save_settings] GUARD: refilled missing keys from disk "
                           f"{sorted(_refilled)} — caller dropped them (torn-read race?)", flush=True)
+        # (4) Loss watch (ops #1876): keys the file holds now and this save leaves out. A
+        # caller that removes keys on purpose (an uninstall) removes a few; five or more in
+        # one save is logged with its callers and the old file is kept, so the next loss
+        # names its writer and can be put back.
+        if _disk_now:
+            _lost = sorted(k for k in _disk_now if k not in s)
+            if len(_lost) >= SETTINGS_DROP_NOTICE_MIN:
+                _aside = _settings_keep_aside(p, 'before-drop', text=_disk_raw)
+                print(f"[save_settings] DROPPED {len(_lost)} of {len(_disk_now)} keys: {_lost[:30]}; "
+                      f"old file kept as {_aside or 'NOT KEPT'}; caller: {_settings_caller_chain()}", flush=True)
         # (1) Atomic write: write a sibling temp file, fsync, then rename over the target
         # so a reader always sees the old or new COMPLETE file, never a half-written one.
         tmp = None
@@ -3147,6 +3312,16 @@ def save_settings(s):
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(tmp, 0o600)
+            # A root run (a script that imports this file, a hand-run tool) must not leave a
+            # root-owned settings.json in the console user's folder: the console would read
+            # it as {} (ops #1876). The file takes the owner of the folder.
+            if hasattr(os, 'geteuid') and os.geteuid() == 0:
+                try:
+                    _dst = os.stat(CONFIG_DIR)
+                    if _dst.st_uid != 0:
+                        os.chown(tmp, _dst.st_uid, _dst.st_gid)
+                except OSError:
+                    pass
             os.replace(tmp, p)
         except Exception:
             if tmp:
@@ -3913,10 +4088,13 @@ def stored_hash_unusable(pwhash):
     err = _HASH_METHOD_ERRORS[spec]
     if not err:
         return None
+    # ops #1875: name the copy of the script that root owns when this box has one.
+    _path = globals().get('_operator_script_path')
+    _where = (f"As root run: bash {_path('reset-console-password.sh')}" if _path else
+              "cd to the infra-TAK install folder and run sudo ./reset-console-password.sh")
     return (f"This server cannot check the stored console password: its {spec.split(':')[0]} "
             f"hash is not supported by this system's OpenSSL ({err}; FIPS mode removes scrypt). "
-            "Reset it on the server: cd to the infra-TAK install folder and run "
-            "sudo ./reset-console-password.sh")
+            f"Reset it on the server. {_where}")
 
 
 def _upgrade_password_hash(auth, password):
@@ -4456,16 +4634,15 @@ def _patch_tak_dockerfile_cacerts(build_ctx, app_dockerfile, log_fn=None):
 # from this bundle stays on Java 17.0.19 (April 2026) with nothing on the box to say so.
 # _TEMURIN17_FIXED_TAG is the newest Temurin 17 jdk-ubi10-minimal tag on Docker Hub: Adoptium's
 # November 18 build, 17.0.21.1+2 (Oracle's November fixes in JSSE/JGSS, the TLS code behind the
-# client ports). Docker Hub listed it on 2026-11-20. Its manifest has amd64, ppc64le and s390x but
-# NO arm64 image (checked 2026-11-22), so an ARM host cannot pull it: `docker build` would stop at
-# "no matching manifest for linux/arm64". _TEMURIN17_FIXED_TAG_ARM64 is the newest tag that does
-# have arm64, the October build 17.0.21+9 (Adoptium 2026-10-22). _temurin17_fixed_tag() picks by the
-# host's architecture. When Docker Hub lists arm64 on the 17.0.21.1_2 tag, delete the ARM64
-# constant and the branch. A test pins both values.
+# client ports). Docker Hub listed it on 2026-11-20 with amd64, ppc64le and s390x only. The arm64
+# image came later: the tag's manifest lists arm64 as of 2026-12-02 (checked 2026-12-07), so one
+# pin now serves every host. Between 2026-11-20 and 2026-12-02 an ARM host could not pull it and
+# was held on 17.0.21+9 (a per-architecture pin, since removed). Before the next move of this
+# constant, list the new tag's architectures: an exact pin with no arm64 image stops an ARM build
+# at "no matching manifest for linux/arm64".
 # https://hub.docker.com/_/eclipse-temurin/tags?name=17.0.21
 # https://adoptium.net/temurin/release-notes/?version=jdk-17.0.21.1+2
 _TEMURIN17_FIXED_TAG = '17.0.21.1_2-jdk-ubi10-minimal'
-_TEMURIN17_FIXED_TAG_ARM64 = '17.0.21_9-jdk-ubi10-minimal'
 _TEMURIN_JDK_TAG_RE = re.compile(r'(\d+(?:\.\d+){1,3})_(\d+)-jdk-ubi10-minimal')
 _TEMURIN_PIN_LINE_RE = re.compile(
     r'(?m)^(?P<pre>ARG[ \t]+BASE_DEPLOY_TAG=)(?P<tag>\d+(?:\.\d+){1,3}_\d+-jdk-ubi10-minimal)[ \t]*$')
@@ -4483,13 +4660,9 @@ def _temurin_tag_key(tag):
 
 
 def _temurin17_fixed_tag():
-    """The Temurin 17 tag this host can pull: the newest one, or on an arm64 host the newest one
-    that has an arm64 image. One answer per architecture, never per customer."""
-    try:
-        arm = _host_arch() == 'arm64'
-    except Exception:
-        arm = False
-    return _TEMURIN17_FIXED_TAG_ARM64 if arm else _TEMURIN17_FIXED_TAG
+    """The Temurin 17 tag every host builds on: one fleet constant, the same on amd64 and arm64.
+    Kept as a function so the build patch and the console notice read the same single answer."""
+    return _TEMURIN17_FIXED_TAG
 
 
 def _patch_tak_hardened_java_pin(build_ctx, app_dockerfile, log_fn=None):
@@ -4620,16 +4793,18 @@ TAK_DOCKER_NET = 'takserver'         # docker network
 TAK_DB_VOLUME = 'takserver_pgsql'    # named volume for postgres data
 TAK_DOCKER_ROOT = os.path.join(os.path.expanduser('~'), 'tak-docker')  # unzip target
 
-def _tak_exec(inner_cmd):
+def _tak_exec(inner_cmd, stdin=False):
     """Return a shell string that runs `inner_cmd` in the TAK Server context.
       native    → `sudo -u tak bash -c '<inner>'`
       container → `docker exec <TAK_CONTAINER> bash -c '<inner>'`
     Used by the v10.0.1 container deploy; the native .deb deploy path is NOT
     routed through this (it stays byte-identical). New privileged surface
     (docker exec) is logged for the v10.0.5 sudoers allowlist (NON-ROOT-COMMANDS:
-    docker)."""
+    docker).
+    stdin=True (ops #1530): the caller feeds `inner_cmd` on stdin (a password it reads
+    with `read`), so the container form gets `docker exec -i`; sudo passes stdin as is."""
     if _tak_is_container():
-        return f"docker exec {TAK_CONTAINER} bash -c {shlex.quote(inner_cmd)}"
+        return f"docker exec {'-i ' if stdin else ''}{TAK_CONTAINER} bash -c {shlex.quote(inner_cmd)}"
     return f"sudo -u tak bash -c {shlex.quote(inner_cmd)}"
 
 def _rotate_tak_cert_cmd(cmd):
@@ -4676,18 +4851,20 @@ def _rotate_tak_cert_cmd(cmd):
                 f"--entrypoint bash {TAK_CONTAINER} -c {shlex.quote(cmd)} 2>&1")
     return cmd
 
-def _rotate_tak_cert_argv(argv):
+def _rotate_tak_cert_argv(argv, stdin=False):
     """argv twin of _rotate_tak_cert_cmd() for `runuser -u tak -- <tool ...>` (ops #163): the
     same command, with no host shell. Native → `runuser -u tak -- <tool ...>`, resolved through
     the same PATH (broker shims) the shell used. Container → the same `docker run --rm ...
     --entrypoint bash {TAK_CONTAINER} -c '<tool ...> 2>&1'`, the inner string built by
-    shlex.join so every value is one quoted word."""
+    shlex.join so every value is one quoted word.
+    stdin=True (ops #1530): the caller feeds the tool on stdin (keytool's password prompt),
+    so the container form gets `docker run -i`. runuser and the broker pass stdin as is."""
     argv = list(argv)
     if not _tak_is_container():
         return ['runuser', '-u', 'tak', '--'] + argv
     tak_real = os.path.realpath('/opt/tak')
-    return ['docker', 'run', '--rm', '-v', f'{tak_real}:/opt/tak:z',
-            '--entrypoint', 'bash', TAK_CONTAINER, '-c', shlex.join(argv) + ' 2>&1']
+    return (['docker', 'run', '--rm'] + (['-i'] if stdin else []) + ['-v', f'{tak_real}:/opt/tak:z',
+            '--entrypoint', 'bash', TAK_CONTAINER, '-c', shlex.join(argv) + ' 2>&1'])
 
 def _tak_systemctl(action):
     """Return a shell string for a TAK Server lifecycle action.
@@ -4838,8 +5015,8 @@ def _pkg_ensure_epel(log_fn=None):
                         el = major
     except Exception:
         pass
-    _pkg_install(f'https://dl.fedoraproject.org/pub/epel/epel-release-latest-{el}.noarch.rpm',
-                 log_fn=log_fn)
+    # ops #1872: signature checked against the EPEL key (see _vendor_rpm_install).
+    _vendor_rpm_install('epel', el, log_fn=log_fn)
     ok = _have()
     if not ok and log_fn:
         log_fn("  could not enable EPEL; the next install step may fail")
@@ -5377,6 +5554,218 @@ def _selinux_sync_caddy_ports(log=None):
 # before the repo is added.
 # start.sh carries the same value (tests/test_pinned_third_party_ops637.py keeps them equal).
 DOCKER_APT_KEY_FPR = '9DC858229FC7DD38854AE2D88D81803C0EBFCD88'
+
+# ops #1872: the other package-signing keys we trust get the same check Docker's key has. Each key is
+# downloaded to a temp file and checked BEFORE it is put in place, so a refused key leaves whatever
+# the box already holds untouched. Fingerprints were read from the keys the vendors serve (Mon Dec 7,
+# 2026) and, where the vendor publishes one, matched to its own page:
+#   PGDG apt    https://www.postgresql.org/download/linux/debian/        (page shows the full fingerprint)
+#   EPEL 9      https://fedoraproject.org/security                       (page shows the full fingerprint)
+#   PGDG RPM    https://yum.postgresql.org/                              (page lists the x86_64 key)
+#   Caddy, MongoDB 7.0 and 4.4: no vendor page quotes a full fingerprint (MongoDB's 7.0 page shows the
+#   16-digit key id, which matches). Taken from the key file the vendor serves over HTTPS; a box test
+#   (apt update against the repo) proves the repo is signed by it.
+# tests/test_vendor_key_checks_ops1872.py fails if a key is added or fetched with no check.
+#
+# A constant may hold SEVERAL fingerprints separated by one space (the current key and the next one, once a
+# vendor publishes it), so a rotation does not break installs the day it happens. Today every constant holds
+# one: no vendor above publishes its next key (Assumed, checked Mon Dec 7, 2026). The nightly workflow
+# .github/workflows/vendor-key-check.yml (tools/check_vendor_keys.py) downloads each key and fails when it is
+# not in the list, so we hear about a rotation before a customer does.
+PGDG_APT_KEY_FPR = 'B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8'
+CADDY_APT_KEY_FPR = '65760C51EDEA2017CEA2CA15155B6D79CA56EA34'
+MONGODB_70_KEY_FPR = 'E58830201F7DD82CD808AA84160D26BB1785BA38'
+MONGODB_44_KEY_FPR = '20691EEC35216C63CAF66CE1656408E390CFB1F5'
+EPEL9_RPM_KEY_FPR = 'FF8AD1344597106ECE813B918A3872BF3228467C'
+PGDG_RPM_KEY_FPR = 'D4BF08AE67A0B4C7A1DBCCD240BCA2B408B40D20'          # PGDG-RPM-GPG-KEY-RHEL (x86_64, ppc64le)
+PGDG_RPM_AARCH64_KEY_FPR = 'B031F89FC983E98262906B6E177B343BB9738825'  # PGDG-RPM-GPG-KEY-AARCH64-RHEL
+
+
+def _key_primary_fprs(armored):
+    """Fingerprints of every PRIMARY key in an ASCII-armored PGP key (bytes or str), as a list; None when gpg
+    is missing or cannot read it. A throwaway homedir keeps the console user's own keyring untouched.
+    Subkeys are not listed: a keyring trusts every primary key in the file, so the caller wants exactly one."""
+    if isinstance(armored, str):
+        armored = armored.encode('utf-8', 'replace')
+    try:
+        with tempfile.TemporaryDirectory() as home:
+            os.chmod(home, 0o700)
+            r = subprocess.run(['gpg', '--batch', '--homedir', home, '--with-colons', '--show-keys'],
+                               input=armored, capture_output=True, timeout=30)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    out, want = [], False
+    for line in (r.stdout or b'').decode('utf-8', 'replace').splitlines():
+        f = line.split(':')
+        if f[0] == 'pub':
+            want = True
+        elif f[0] == 'fpr' and want and len(f) > 9:
+            out.append(f[9].strip().upper())
+            want = False
+    return out
+
+
+# What the operator does when a vendor key does not match. Used by every Python and shell check below; no quote,
+# backslash or dollar sign, so it sits safely inside a double-quoted shell echo.
+KEY_CHANGED_ADVICE = ('Nothing was installed and nothing already on this box was changed. '
+                      'Open the Console page and click Update Now: a newer infra-TAK may already carry the new key. '
+                      'If you are on the newest version, open an issue at github.com/takwerx/infra-TAK so we can ship it.')
+
+
+def _fpr_allowed(fprs, allowed):
+    """True when `fprs` (from _key_primary_fprs) is exactly ONE primary key and it is one of `allowed`
+    (a fingerprint, or several separated by spaces)."""
+    return bool(fprs) and len(fprs) == 1 and fprs[0] in str(allowed).split()
+
+
+def _vendor_key_refusal(label, fpr_expected, fprs):
+    """Plain words for a key that did not match (a vendor that rotates its key must give THIS message,
+    never a half-installed box)."""
+    got = ', '.join(fprs) if fprs else 'unreadable'
+    return (f'the {label} signing key changed or could not be read (fingerprint {got}, expected '
+            f'{" or ".join(str(fpr_expected).split())}). {KEY_CHANGED_ADVICE}')
+
+
+# POSIX sh pieces shared by every checked key fetch. `/usr/bin/gpg` by absolute path: a non-root console's
+# PATH puts the broker shim first, and the broker allows `gpg --dearmor` only, not `--show-keys`.
+_SH_PRIMARY_FPRS = ('/usr/bin/gpg --batch --homedir "$_gh" --with-colons --show-keys "$_k" 2>/dev/null '
+                    "| awk -F: '$1==\"pub\"{p=1} $1==\"fpr\"&&p{print $10; p=0}'")
+
+
+def _vendor_key_verify_sh(fpr, label, sudo=''):
+    """sh text: succeeds only when the armored key in "$_k" has exactly one primary key and its fingerprint
+    is `fpr` (a literal or a shell variable such as '$MFPR', either holding one fingerprint or several
+    separated by spaces). Otherwise it deletes "$_k", prints a plain
+    message on stderr and fails. gnupg is installed first when /usr/bin/gpg is missing (`sudo` as in
+    _vendor_apt_key_sh)."""
+    return (
+        f'{{ [ -x /usr/bin/gpg ] || {sudo}apt-get install -y -qq gnupg >/dev/null 2>&1 || {sudo}dnf install -y -q gnupg2 >/dev/null 2>&1; '
+        '_gh=$(mktemp -d) && _f=$(' + _SH_PRIMARY_FPRS + '); rm -rf "$_gh"; '
+        f'case " {fpr} " in *" $_f "*) ;; *) rm -f "$_k"; '
+        f'echo "the {label} signing key changed or could not be read (fingerprint [$_f], expected {fpr}). '
+        f'{KEY_CHANGED_ADVICE}" >&2; false;; esac; }}'
+    )
+
+
+def _vendor_apt_key_sh(url, dest, fpr, label, sudo='', dearmor=False):
+    """sh text (no trailing `&&`) that fetches an apt signing key, checks its fingerprint and only then puts
+    it at `dest`: a temp file first, so a refused or failed download leaves the existing key alone.
+    `sudo` is '' for a root shell or 'sudo ' to elevate the two writes. dearmor=True writes a binary
+    keyring (gpg --dearmor, for `signed-by=...gpg`), else the armored file as it came (`signed-by=...asc`)."""
+    put = (f'{sudo}gpg --batch --yes --dearmor -o "{dest}" < "$_k"' if dearmor
+           else f'{sudo}install -m 0644 "$_k" "{dest}"')
+    return (
+        '_k=$(mktemp) && '
+        '{ curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 60 '
+        f'{url} -o "$_k" || {{ rm -f "$_k"; echo "could not download the {label} signing key from {url}" >&2; false; }}; }} && '
+        + _vendor_key_verify_sh(fpr, label, sudo) + ' && '
+        f'{{ {put} && rm -f "$_k" || {{ rm -f "$_k"; false; }}; }}'
+    )
+
+
+# ops #1872: RPMs installed straight from a URL (the EPEL and PGDG repo packages). dnf checks no signature
+# on a package given by URL unless localpkg_gpgcheck is on, and then only against a key already in the rpm
+# database. So the vendor key goes in first, after a fingerprint check, and the install runs with
+# `--setopt=localpkg_gpgcheck=1`. broker/takwerx_broker.py VENDOR_RPM_KEYS is the same table (the broker
+# imports the key for a non-root console; a test keeps the two equal).
+VENDOR_RPM_KEYS = {
+    'epel-8': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-8', '94E279EB8D8F25B21810ADF121EA45AB2F86D6A1'),
+    'epel-9': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-9', EPEL9_RPM_KEY_FPR),
+    'epel-10': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-10', '7D8D15CBFC4E62688591FB2633D98517E37ED158'),
+    'pgdg-rpm': ('https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-RHEL', PGDG_RPM_KEY_FPR),
+    'pgdg-rpm-aarch64': ('https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-AARCH64-RHEL',
+                         PGDG_RPM_AARCH64_KEY_FPR),
+}
+
+
+def _vendor_rpm_spec(kind, el, arch=None):
+    """(key name, rpm URL, label) for the EPEL ('epel') or PGDG ('pgdg') repo package of EL major `el`;
+    None when we hold no pinned key for it (an EL release newer than this build knows)."""
+    el = str(el)
+    if kind == 'epel':
+        if 'epel-' + el not in VENDOR_RPM_KEYS:
+            return None
+        return ('epel-' + el, f'https://dl.fedoraproject.org/pub/epel/epel-release-latest-{el}.noarch.rpm', 'EPEL')
+    if kind == 'pgdg':
+        arch = 'aarch64' if str(arch) in ('aarch64', 'arm64') else 'x86_64'
+        key = 'pgdg-rpm-aarch64' if arch == 'aarch64' else 'pgdg-rpm'
+        return (key, f'https://download.postgresql.org/pub/repos/yum/reporpms/EL-{el}-{arch}/'
+                     'pgdg-redhat-repo-latest.noarch.rpm', 'PostgreSQL RPM')
+    return None
+
+
+def _vendor_rpm_key_import(name):
+    """(ok, message): the named vendor RPM key into the rpm database, fingerprint checked. A root console
+    runs the broker's function itself; a non-root console asks the broker (op rpm_import_key, which holds
+    the URL and fingerprint, so the request carries only the name)."""
+    req = {'op': 'rpm_import_key', 'vendor': name}
+    try:
+        if _broker_should_route() and _broker_available():
+            r = _broker_request(req, timeout=180)
+        elif os.getuid() == 0:
+            m = _broker_module()
+            m._check_rpm_import_key(req)
+            r = m._do_rpm_import_key(req)
+        else:
+            return False, f'cannot import the {name} signing key: this console is not root and the broker is not available'
+    except Exception as e:
+        return False, f'cannot import the {name} signing key: {str(e)[:160]}'
+    if r.get('ok'):
+        return True, ''
+    if r.get('refused'):
+        return False, _vendor_key_refusal(name, VENDOR_RPM_KEYS[name][1],
+                                          [x for x in (r.get('fingerprint') or '').split(',') if x and x != 'unreadable'])
+    return False, f'cannot import the {name} signing key: {str(r.get("error") or r)[:200]}'
+
+
+def _vendor_rpm_install(kind, el, arch=None, log_fn=None, timeout=300):
+    """(ok, output): install the EPEL or PGDG repo RPM from its URL with the signature checked against the
+    vendor key (see VENDOR_RPM_KEYS). On any refusal nothing is installed and the output is plain words."""
+    spec = _vendor_rpm_spec(kind, el, arch)
+    if not spec:
+        msg = f'no pinned {kind} signing key for EL{el}: click Update Now on the Console page for a newer infra-TAK'
+        if log_fn:
+            log_fn(f'  ✗ {msg}')
+        return False, msg
+    name, url, label = spec
+    ok, msg = _vendor_rpm_key_import(name)
+    if not ok:
+        if log_fn:
+            log_fn(f'  ✗ {msg}')
+        return False, msg
+    try:
+        r = subprocess.run(_sudo_wrap(['dnf', 'install', '-y', '--setopt=localpkg_gpgcheck=1', url]),
+                           capture_output=True, text=True, timeout=timeout, env=_broker_shim_env())
+    except Exception as e:
+        return False, f'{type(e).__name__}: {str(e)[:160]}'
+    out = ((r.stdout or '') + (r.stderr or '')).strip()
+    return r.returncode == 0, out
+
+
+def _vendor_rpm_install_sh(kind, el, arch=None, S='sudo '):
+    """sh text (no trailing `;`) that does _vendor_rpm_install's work in a shell: fetch the key to a temp
+    file, check its fingerprint, `rpm --import`, then `dnf install --setopt=localpkg_gpgcheck=1 URL`.
+    For a remote host or a root script. `el` may be a Python value or a shell variable text such as
+    '$EL' (EPEL picks its key by a `case`); `S` is the privilege prefix ('sudo ', '$S ' or '')."""
+    if kind == 'epel':
+        cases = ''.join(f'{n[5:]}) _ku={VENDOR_RPM_KEYS[n][0]}; _kf="{VENDOR_RPM_KEYS[n][1]}";; ' for n in
+                        ('epel-8', 'epel-9', 'epel-10'))
+        pick = (f'case "{el}" in {cases}*) echo "no pinned EPEL signing key for EL{el}: Update Now on the Console page for a newer infra-TAK" >&2; false;; esac && ')
+        rpm_url = f'https://dl.fedoraproject.org/pub/epel/epel-release-latest-{el}.noarch.rpm'
+        label = 'EPEL'
+    else:
+        name, rpm_url, label = _vendor_rpm_spec(kind, el, arch)
+        pick = f'_ku={VENDOR_RPM_KEYS[name][0]}; _kf="{VENDOR_RPM_KEYS[name][1]}"; '
+    return (
+        '{ ' + pick + '_k=$(mktemp) && '
+        '{ curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 60 "$_ku" -o "$_k" '
+        f'|| {{ rm -f "$_k"; echo "could not download the {label} signing key from $_ku" >&2; false; }}; }} && '
+        + _vendor_key_verify_sh('$_kf', label, S) + ' && '
+        f'{S}rpm --import "$_k" && rm -f "$_k" && '
+        f'{S}dnf -y install --setopt=localpkg_gpgcheck=1 "{rpm_url}"; }}'
+    )
 
 
 def _docker_install_script():
@@ -10154,19 +10543,19 @@ AK_EVENT_RETENTION = 'days=30'
 # remote tak-ldap-setup.yaml templates) — those are plain strings and cannot interpolate this.
 AK_LDAP_SESSION_DURATION = 'hours=1'
 
-# v10.1.42 W-P4 — TAK Server's CoreConfig <ldap updateinterval> is in MILLISECONDS.
-# TAK Server Configuration Guide 5.7 and 5.8, <ldap> attribute table: "Frequency (in
-# milliseconds) at which the server refreshes group memberships from LDAP" — and both guides'
-# example stanza reads updateinterval="60000". infra-TAK wrote a literal '30' from the start,
-# i.e. 30 MILLISECONDS. That does not poll at 33 Hz: it means the group-membership cache is
-# expired at every check, so every auth/group lookup goes live to LDAP and the cache never
-# serves a hit. That is the bind+search chatter seen across the fleet, and it is ambient load
-# feeding the Authentik event/CPU churn (see memory authentik-2026-5-event-task-churn-fleet-cpu).
-# Raised by Christian Elsen (AWS) 2026-08-20 and confirmed against both guides.
-# 30000 = a real 30-second refresh: channel-membership changes still propagate in under 30s,
-# while LDAP traffic drops by orders of magnitude. Fleet constant — never tune it per box, and
-# never "helpfully" shrink the number: the unit is milliseconds.
-TAK_LDAP_UPDATE_INTERVAL_MS = '30000'
+# ops #1926 — TAK Server's CoreConfig <ldap updateinterval> is in SECONDS.
+# v10.1.42 (W-P4) took it for MILLISECONDS, from the 5.7 and 5.8 Configuration Guides ("Frequency (in
+# milliseconds) ..."; example updateinterval="60000"), and wrote 30000. The code says otherwise:
+# TAK Server 5.7, 5.8 and 5.9 pass the number to AbstractAuthenticator.setUpdateIntervalSeconds and
+# schedule each connected user's re-check with scheduleWithFixedDelay(auth, 0, N, TimeUnit.SECONDS)
+# (default 300); the 5.9 guide also says seconds. So 30000 was 8 hours 20 minutes: a user removed from
+# a group, or switched off in Authentik, kept a connected client's access for up to that long (a
+# reconnect checks at once). The old '30' (before v10.1.42) was 30 real seconds, not milliseconds.
+# 300 = TAK's own default: a removed user loses a connected client within 5 minutes, and the LDAP
+# outpost gets one re-check per connected user per 5 minutes. Fleet constant: never tune it per box,
+# and never write a bigger number "to cut LDAP load": the unit is SECONDS.
+# A TAK Server only reads it at start, so the change reaches a running TAK at its next restart.
+TAK_LDAP_UPDATE_INTERVAL_SECONDS = '300'
 
 # v10.1.17 W4 — finished-task retention for the 2026.5 postgres-backed worker queue.
 # Stock AUTHENTIK_WORKER__TASK_EXPIRATION=days=30 held ~59k `done` rows per box in
@@ -11002,6 +11391,152 @@ def _ensure_host_hardening(plog=None):
         return False
 
 
+# ============================================================================
+# W9 — access hardening: sshd, sudo, cron (ops #1103, wave 2). Hardened posture only.
+# OpenSCAP CIS and STIG sshd_*, sudo_* and file_permissions_cron_* rules, Lynis SSH-7408.
+# Everything is done by the broker's fixed-shape op `access_harden` (the console sends an
+# action and nothing else: the broker owns the file text, runs `sshd -t` and `visudo -c`,
+# reloads sshd and probes it, and takes everything back when a step fails). What it writes:
+#   /etc/ssh/sshd_config.d/99-infra-tak-hardened.conf   12 keys, none of them a way in or out
+#   /etc/sudoers.d/99-infra-tak-hardened                `Defaults logfile`, `timestamp_timeout`
+#   /etc/logrotate.d/infra-tak-sudo                     rotates that log
+#   /etc/cron.* and /etc/crontab                        modes narrowed (0700 and 0600)
+# Deliberately NOT here: Port, PasswordAuthentication, PermitRootLogin, AllowUsers, TCP and
+# agent forwarding (operators tunnel to the console on :5001 and hop through boxes), ciphers,
+# the umask, PAM, MaxAuthTries (4 refuses an ssh-agent with 5 or more keys). The row for each is in
+# the baseline doc with its reason.
+# ============================================================================
+ACCESS_HARDEN_KEYS = ('ClientAliveInterval', 'ClientAliveCountMax', 'LoginGraceTime',
+                      'MaxSessions', 'MaxStartups', 'LogLevel',
+                      'PermitEmptyPasswords', 'IgnoreRhosts', 'PermitUserEnvironment',
+                      'PubkeyAuthentication', 'X11Forwarding', 'X11UseLocalhost')
+
+
+def _ac_call(action):
+    """Run the access_harden op. Returns (ok, result dict or error text). `broker_old` is True
+    when the broker is older than this console (it answers `unknown op`), which is not a fault:
+    the broker restarts at Update Now and the next console start tries again."""
+    if not _sys.platform.startswith('linux'):
+        return True, {'ok': True, 'skipped': 'not Linux'}
+    if action not in ('status', 'apply', 'revert'):
+        return False, 'bad action %r' % (action,)
+    if _broker_should_route() and _broker_available():
+        try:
+            r = _broker_request({'op': 'access_harden', 'action': action}, timeout=120)
+        except BrokerError as e:
+            return False, 'broker unreachable: %s' % e
+        except Exception as e:
+            return False, 'broker request failed: %s' % str(e)[:200]
+        if not r.get('ok'):
+            err = (r.get('error') or 'broker refused the request')[:300]
+            if 'unknown op' in err:
+                return False, 'broker too old, restart pending (%s)' % err
+            return False, err
+        return True, r
+    if os.getuid() != 0:
+        return False, 'console is neither root nor broker-routed: cannot change sshd, sudo or cron'
+    try:
+        m = _broker_module()
+        m._check_access_harden({'action': action})
+        r = m._do_access_harden({'action': action})
+    except Exception as e:
+        return False, str(e)[:300]
+    if not r.get('ok'):
+        return False, (r.get('error') or 'access hardening failed')[:300]
+    return True, r
+
+
+def _ac_apply(h, log):
+    """Apply sshd, sudo and cron hardening. Idempotent. False on any error (the broker has put
+    its own files back); the caller rolls the other controls back."""
+    ok, r = _ac_call('apply')
+    if not ok:
+        log('W9: failed (%s)' % r)
+        return False
+    notes = list(r.get('notes') or []) if isinstance(r, dict) else []
+    h.setdefault('applied', {})['W9_access'] = {'notes': notes}
+    log('W9: sshd, sudo and cron hardened%s' % (('; ' + '; '.join(notes)) if notes else ''))
+    return True
+
+
+def _ac_revert(h, log):
+    """Take the files away and put the old modes back. Safe on a box that never had W9."""
+    (h.get('applied') or {}).pop('W9_access', None)
+    ok, r = _ac_call('revert')
+    if not ok:
+        log('W9: revert problem (%s)' % r)
+        return True
+    log('W9: reverted: sshd, sudo and cron files removed, old modes back')
+    return True
+
+
+def _ac_verify(h):
+    if not (h.get('applied') or {}).get('W9_access'):
+        return (False, 'access hardening not applied')
+    ok, r = _ac_call('status')
+    if not ok:
+        return (False, str(r)[:200])
+    if not isinstance(r, dict) or r.get('skipped'):
+        return (True, 'not applicable on this host')
+    problems = []
+    ssh, sudo = r.get('ssh') or {}, r.get('sudo') or {}
+    skipped = r.get('skipped') or []
+    if 'ssh' not in skipped:
+        if not ssh.get('dropin_present'):
+            problems.append('sshd drop-in missing')
+        elif not ssh.get('dropin_matches'):
+            problems.append('sshd drop-in differs')
+    if 'sudo' not in skipped:
+        if not sudo.get('present'):
+            problems.append('sudo drop-in missing')
+        elif not sudo.get('matches'):
+            problems.append('sudo drop-in differs')
+    for p, c in (r.get('cron') or {}).items():
+        if not c.get('ok'):
+            problems.append('%s is %s' % (p, c.get('mode')))
+    if 'ssh' not in skipped and not ssh.get('files_ok', True):
+        problems.append('an sshd config file is readable by others')
+    if problems:
+        return (False, '; '.join(problems)[:300])
+    extra = list(ssh.get('not_in_effect') or [])
+    return (True, 'sshd, sudo and cron hardened%s' % (('; not in effect: ' + '; '.join(extra)) if extra else ''))
+
+
+def _hardening_control_w9():
+    """W9 — sshd, sudo and cron hardening."""
+    return {'key': 'W9_access', 'title': 'SSH, sudo and cron hardening',
+            'desc': 'A short sshd drop-in (login time, attempt and session limits, keep-alive, no X11 '
+                    'forwarding), a sudo log with a 5-minute password timeout, and cron files closed to other '
+                    'users. Port, password and key logins, root login and forwarding are not touched. '
+                    'A bad sshd file is rolled back before anyone is cut off. Turning Hardened off '
+                    'puts everything back.',
+            'apply': _ac_apply, 'verify': _ac_verify, 'revert': _ac_revert}
+
+
+def _ensure_access_hardening(plog=None):
+    """Update Now: a box that is already Hardened gets W9 at console start. Standard: nothing.
+    Idempotent (a box that verifies is left alone). Best effort: never raises. A broker that
+    has not restarted onto this version yet is logged and tried again at the next start."""
+    log = plog or (lambda m: print(m, flush=True))
+    try:
+        if not is_hardened():
+            return False
+        h = load_hardening()
+        verdict = _ac_verify(h)
+        if verdict[0]:
+            return False
+        lines = ['was: %s' % verdict[1]]
+        done = _ac_apply(h, lines.append)
+        if done:
+            save_hardening(h)
+        log('Startup migration: access hardening %s (ops #1103): %s' % (
+            'applied' if done else 'NOT applied', '; '.join(lines)[:300]))
+        return bool(done)
+    except Exception as e:
+        log('Startup migration: access hardening skipped (non-fatal): %s' % str(e)[:160])
+        return False
+
+
 def _hardening_registry():
     """Ordered control list. Apply runs in order; revert runs in reverse.
     W1 (the risky auth flip) is always LAST so a working revert exists before it."""
@@ -11012,6 +11547,7 @@ def _hardening_registry():
         _hardening_control_w7(),
         _hardening_control_w4(),
         _hardening_control_w8(),
+        _hardening_control_w9(),
         _hardening_control_w1(),
     ]
 
@@ -13840,7 +14376,67 @@ def _select_latest_release_tag(tags, main_commits):
     return best[1] if best else None
 
 
-def _post_update_in_progress(lock_path='/tmp/takwerx-post-update.lock', now=None, max_age_s=1800,
+_POST_UPDATE_STATE_DIR = '/var/lib/takwerx-console'
+
+
+def _post_update_lock_path(state_dir=_POST_UPDATE_STATE_DIR, tmp_dir='/tmp', uid=None):
+    """Where the post-update auto-deploy keeps its lock file (ops #1878).
+
+    It used to be one fixed name in /tmp (takwerx-post-update.lock). /tmp is sticky: a root-owned leftover from a
+    root-era deploy (dead PID) could not be removed by the non-root console, and the broker
+    refuses that path, so EVERY post-update deploy (Node-RED flow sync, compose hardening,
+    Authentik and TAK Portal reconfigure) was skipped with one journal line. The console's own
+    state dir (the one update-now.lock already lives in) is owned by the console user, so a
+    leftover there can always be removed. If that dir is not writable, fall back to a /tmp name
+    with the uid in it (same fix as the spiral-monitor lock in v10.1.1): the console always owns
+    a path of that name, and an old root file is simply never read."""
+    if os.path.isdir(state_dir) and os.access(state_dir, os.W_OK):
+        return os.path.join(state_dir, 'post-update.lock')
+    return os.path.join(tmp_dir, 'takwerx-post-update-%d.lock' % (os.getuid() if uid is None else uid))
+
+
+def _post_update_lock_acquire(lock_path, version, log, now=None, pid_alive=None, max_age_s=1800,
+                              my_pid=None):
+    """Take the post-update lock. True: run the auto-deploy. False: do not (a live run holds it,
+    or the lock cannot be made). ops #1878: a STALE lock (holder dead, or older than 30 minutes)
+    that cannot be removed no longer skips the deploy: nobody holds it, so there is nothing to
+    protect, and the skip hid itself from the customer. The deploy runs and the journal says why."""
+    now = time.time() if now is None else now
+    if pid_alive is None:
+        def pid_alive(pid):
+            try:
+                os.kill(pid, 0)
+                return True
+            except (ProcessLookupError, PermissionError):
+                return False
+    try:
+        if os.path.exists(lock_path):
+            try:
+                age = now - os.path.getmtime(lock_path)
+                with open(lock_path) as fh:
+                    parts = fh.read().split()
+                holder = int(parts[0]) if parts else 0
+            except (OSError, ValueError, IndexError):
+                age, holder = 0, 0
+            if holder > 0 and pid_alive(holder) and age <= max_age_s:
+                return False
+            try:
+                os.unlink(lock_path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log(f"Post-update: stale auto-deploy lock {lock_path} could not be removed ({e}); "
+                    f"nobody holds it, so auto-deploy runs without it")
+                return True
+        with open(lock_path, 'x') as fh:
+            fh.write(f"{os.getpid() if my_pid is None else my_pid} {version}\n")
+    except (FileExistsError, OSError) as e:
+        log(f"Post-update: auto-deploy lock unavailable ({e}) — skipping this boot")
+        return False
+    return True
+
+
+def _post_update_in_progress(lock_path=None, now=None, max_age_s=1800,
                              pid_alive=None):
     """Seconds the post-update auto-deploy has been running, or None when it is not running.
 
@@ -13849,6 +14445,7 @@ def _post_update_in_progress(lock_path='/tmp/takwerx-post-update.lock', now=None
     keeps its own lock file (pid and version) from before it starts until it ends; a second
     Update Now click during that time checked out the next release and killed the deploy half
     way. Same staleness rule as the thread's own check: holder dead, or older than 30 minutes."""
+    lock_path = lock_path or _post_update_lock_path()
     now = time.time() if now is None else now
     if pid_alive is None:
         def pid_alive(pid):
@@ -16457,8 +17054,10 @@ def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=N
     # Step 1: repos — EPEL + PGDG (arch/EL-aware) + disable the system postgresql module + CRB.
     repo_cmd = (
         'sudo dnf -y install epel-release 2>&1 || '
-        f'sudo dnf -y install https://dl.fedoraproject.org/pub/epel/epel-release-latest-{el_ver}.noarch.rpm 2>&1 || true; '
-        f'sudo dnf -y install https://download.postgresql.org/pub/repos/yum/reporpms/EL-{el_ver}-{el_arch}/pgdg-redhat-repo-latest.noarch.rpm 2>&1 || true; '
+        # ops #1872: the two repo RPMs by URL install only after their vendor key is imported and its
+        # fingerprint checked, with --setopt=localpkg_gpgcheck=1 (dnf checks no signature on a URL otherwise).
+        + _vendor_rpm_install_sh('epel', el_ver) + ' 2>&1 || true; '
+        + _vendor_rpm_install_sh('pgdg', el_ver, el_arch) + ' 2>&1 || true; '
         'sudo dnf -q -y module disable postgresql 2>&1 || true; '
         'sudo dnf -y install dnf-plugins-core 2>&1 || true; '
         '(sudo dnf config-manager --set-enabled crb 2>/dev/null || sudo dnf config-manager --set-enabled powertools 2>/dev/null || true); '
@@ -16737,7 +17336,8 @@ _PGDG_REMOTE_SETUP_SH = (
     'sudo mkdir -p /usr/share/keyrings && '
     f'if ! grep -rqs "{_PGDG_APT_HOST}" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then '
     # ops #563: -f so an error page is never saved as the key; retry any error (reset, timeout).
-    f'sudo curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 60 {_PGDG_KEY_URL} --output {_PGDG_KEYRING} && '
+    # ops #1872: the key is checked against PGDG_APT_KEY_FPR in a temp file and only then put in place.
+    + _vendor_apt_key_sh(_PGDG_KEY_URL, _PGDG_KEYRING, PGDG_APT_KEY_FPR, 'PostgreSQL', sudo='sudo ') + ' && ' +
     # v10.3.0 W1: codename from /etc/os-release, lsb_release fallback, and REFUSE on
     # empty — a bare $(lsb_release -cs) on a noble minimal image expands to nothing and
     # writes "apt -pgdg main", which apt then rejects for every source on the box.
@@ -18202,7 +18802,9 @@ def takserver_two_server_runbook():
         # different signed-by paths make apt refuse to read ANY source (exit 100).
         f'grep -rqs "{_PGDG_APT_HOST}" /etc/apt/sources.list /etc/apt/sources.list.d/ && echo "PGDG already configured - skip the next two commands"',
         'sudo mkdir -p /usr/share/keyrings',
-        f'sudo curl {_PGDG_KEY_URL} --output {_PGDG_KEYRING}',
+        # ops #1872: -f so an error page is never saved as the key, and the operator checks the fingerprint.
+        f'sudo curl -fsSL {_PGDG_KEY_URL} --output {_PGDG_KEYRING}',
+        f'gpg --show-keys {_PGDG_KEYRING}   # the fingerprint must be {PGDG_APT_KEY_FPR}; if it is not, stop and run: sudo rm {_PGDG_KEYRING}',
         f'cn={_APT_CODENAME_SH} && [ -n "$cn" ] && echo "deb [signed-by={_PGDG_KEYRING}] https://{_PGDG_APT_HOST}/pub/repos/apt ${{cn}}-pgdg main" | sudo tee {_PGDG_LIST} >/dev/null',
         # GH #352: needed on Ubuntu Pro, harmless elsewhere.
         "printf '" + _PGDG_GIS_PIN_BODY.replace('\n', '\\n') + f"' | sudo tee {_PGDG_GIS_PIN} >/dev/null",
@@ -18462,8 +19064,11 @@ def takserver_two_server_deploy_server_two():
         run_cmd('dnf install -y epel-release 2>&1', check=False, quiet=True)
         # GH #56: genuine RHEL has no `epel-release` in its enabled repos — fall back
         # to the Fedora EPEL rpm URL (no-op when the package name resolved above).
-        run_cmd('rpm -q epel-release > /dev/null 2>&1 || dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm 2>&1', check=False, quiet=True)
-        run_cmd(f'dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-{_pg_arch}/pgdg-redhat-repo-latest.noarch.rpm 2>&1', check=False, quiet=True)
+        # ops #1872: both repo RPMs are installed with their vendor key imported (fingerprint checked) and
+        # --setopt=localpkg_gpgcheck=1.
+        if subprocess.run(['rpm', '-q', 'epel-release'], capture_output=True).returncode != 0:
+            _vendor_rpm_install('epel', 9)
+        _vendor_rpm_install('pgdg', 9, _pg_arch)
         run_cmd('dnf -q -y module disable postgresql 2>&1', check=False, quiet=True)
         run_cmd('dnf install -y java-17-openjdk-devel 2>&1', check=False, quiet=True)
         run_cmd('dnf config-manager --set-enabled crb 2>&1', check=False, quiet=True)
@@ -19544,10 +20149,11 @@ def _conn_stun_probe(log):
         # _ensure_iw/_ensure_nm_wifi; the venv is ours, no root needed.
         log('pystun3 is not installed — installing into the console venv…')
         try:
-            r = subprocess.run([_sys.executable, '-m', 'pip', 'install', '--quiet', 'pystun3'],
-                               capture_output=True, text=True, timeout=120)
-            if r.returncode != 0:
-                raise RuntimeError((r.stderr or r.stdout or 'pip failed').strip()[:160])
+            # ops #1872: from the hash-locked requirements.txt, never a bare `pip install pystun3`.
+            _rc, _out = _locked_pip_install(os.path.join(os.path.dirname(_sys.executable), 'pip'),
+                                            _LOCKED_FALLBACK_PKGS['pystun3'], timeout=120)
+            if _rc != 0:
+                raise RuntimeError((_out or 'pip failed')[:160])
             import importlib
             importlib.invalidate_caches()
             import stun
@@ -24899,7 +25505,8 @@ _KNOWN_PUBLIC_PORTS = {
     80, 443, 8089, 8443, 8446, 8444,      # console/caddy/TAK (8444 = TAK aux HTTPS connector)
     8554, 8322, 8890, 8892, 8000, 8001,   # MediaMTX streaming (8892 = aux listener)
     18554, 11935, 18890, 18888,           # CloudTAK media streaming
-    8448,                                 # Caddy auxiliary vhost listener
+    8189,                                 # CloudTAK Go Live: WebRTC media (ICE tcp+udp), ops #1813
+    8448,                                # Caddy auxiliary vhost listener
     1935, 8555, 3100,                     # TAK Video Restreamer (RTMP 1935, RTSP 8554-8555, web 3100)
     25,                                   # Email Relay (localhost-bound normally)
     8080,                                 # Guard Dog health agent (two-server, source-scoped)
@@ -32243,7 +32850,12 @@ def _monitor_health_check(monitor_id):
             # ICMP filtered (e.g. Azure NSG blocks outbound ping) — confirm real egress
             # via TCP before declaring the network down. Mirrors _detect_local_ip()'s
             # trust model: TCP/UDP egress is the truth, ICMP is not.
-            for host, port in (('1.1.1.1', 443), ('8.8.8.8', 53)):
+            # Port 443 on both, never 53 (ops #1917): the confined console policy on
+            # Rocky/RHEL (selinux/takwerx_console_confined.te) lets takwerx_console_t
+            # name_connect to http_port_t and has no rule for DNS port 53, so a 53 probe
+            # was refused with an AVC denial on every check during an outage (616 lines in
+            # 2 hours on nuc) and could never answer "up". 8.8.8.8 serves dns.google on 443.
+            for host, port in (('1.1.1.1', 443), ('8.8.8.8', 443)):
                 try:
                     with socket.create_connection((host, port), timeout=2):
                         return True
@@ -33121,6 +33733,58 @@ def _gd_is_switched_off(settings=None):
         return not _guarddog_is_enabled()
     except Exception:
         return True
+
+
+def _gd_switched_off_for_sure(settings=None, in_deploy=False):
+    """True only when Guard Dog was deployed here AND the core timer (tak8089guard) reports exactly
+    `disabled` (the Disable button, ops #1770). Stricter than _gd_is_switched_off on purpose: that one
+    answers "off" when the state cannot be read, which is the safe answer for "do not turn timers on".
+    Stopping timers is the other direction: a wrong "off" would switch real monitors off. So a timeout,
+    a missing unit, a masked unit or a deploy in progress all answer False here (`in_deploy`: the caller IS
+    the keep_off deploy, so its own running flag does not count). Never raises."""
+    try:
+        if guarddog_deploy_status.get('running') and not in_deploy:
+            return False
+        if not os.path.exists('/opt/tak-guarddog'):
+            return False
+        if not ((settings if settings is not None else load_settings()).get('guarddog_deployed_version') or '').strip():
+            return False
+        r = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', 'tak8089guard.timer']),
+                           capture_output=True, text=True, timeout=5)
+        return (r.stdout or '').strip() == 'disabled'
+    except Exception:
+        return False
+
+
+def _gd_stop_stray_timers(settings=None, log=None, in_deploy=False):
+    """Stop every Guard Dog timer that is still on while Guard Dog is switched off (ops #1770).
+
+    Disable on 10.4.12 and older left takautovacuum, takbuildcachereclaim, takjvmguard, taksessionguard
+    and takswapreclaim running (and enabled: they come back at boot), because the Disable button did not
+    know them. Update Now keeps the box "switched off" (ops #1665) but never turned those off, so the
+    operator believes Guard Dog is off while five timers still act on the box. Runs on every console
+    start and in the post-update re-deploy of a switched-off box. Skips the 8089 gate release
+    (GUARDDOG_ALWAYS_ON_TIMERS). Touches nothing when Guard Dog is on or the state is not certain.
+    Returns the list of units it stopped. Never raises."""
+    stopped = []
+    try:
+        if not _gd_switched_off_for_sure(settings, in_deploy=in_deploy):
+            return stopped
+        say = log or (lambda m: print(m, flush=True))
+        for unit in _guarddog_timer_list():
+            if unit in GUARDDOG_ALWAYS_ON_TIMERS or unit in stopped:
+                continue
+            en = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', unit]), capture_output=True, text=True, timeout=5)
+            ac = subprocess.run(_sudo_wrap(['systemctl', 'is-active', unit]), capture_output=True, text=True, timeout=5)
+            if (en.stdout or '').strip() not in ('enabled', 'enabled-runtime') and (ac.stdout or '').strip() != 'active':
+                continue
+            subprocess.run(_sudo_wrap(['systemctl', 'stop', unit]), capture_output=True, timeout=10)
+            subprocess.run(_sudo_wrap(['systemctl', 'disable', unit]), capture_output=True, timeout=10)
+            stopped.append(unit)
+            say(f"Guard Dog: startup: {unit} stopped (Guard Dog is switched off)")
+    except Exception as e:
+        print(f"Guard Dog: stray-timer sweep skipped: {e}", flush=True)
+    return stopped
 
 
 def _gd_startup_log(unit, result, changed=False):
@@ -36290,10 +36954,17 @@ def _update_notify_check_once(fast=False):
             subj = (f"⬆ Update pending on {server_id}" if len(new_items) == 1
                     else f"⬆ {len(new_items)} updates pending on {server_id}")
         try:
-            _guarddog_send_alert_email_via_relay(to_addr, subj, '\n'.join(lines))
-            emailed = True
-            print(f"[update-notify] emailed {len(new_items)} new update(s) to {to_addr} "
-                  f"({len(pending)} pending in all)", flush=True)
+            # ops #1845: the helper returns False (it does not raise) when the operator's
+            # notification pause is on or no valid address is left. That is NOT a sent mail:
+            # recording it as mailed lost 10.4.11 to 10.4.13 on a paused box for good.
+            if _guarddog_send_alert_email_via_relay(to_addr, subj, '\n'.join(lines)) is False:
+                print(f"[update-notify] mail not sent: held back (notifications paused or no valid "
+                      f"address). {len(new_items)} new update(s) will be mailed once it is resumed",
+                      flush=True)
+            else:
+                emailed = True
+                print(f"[update-notify] emailed {len(new_items)} new update(s) to {to_addr} "
+                      f"({len(pending)} pending in all)", flush=True)
         except Exception as e:
             print(f"[update-notify] email send failed: {e}", flush=True)
     # Persist ONLY what was successfully mailed (a failed send retries next sweep);
@@ -37484,6 +38155,8 @@ def run_guarddog_deploy(alert_email, keep_off=False):
             # ops #1665: Disable must hold across an update. Only the gate release is turned on.
             timers = [t for t in timers if t in _GD_STARTUP_ALWAYS_ON_TIMERS]
             plog("Guard Dog is switched off: monitor timers left off (Enable on the Guard Dog page turns them on)")
+            # ops #1770: "left off" is not enough for a box disabled on 10.4.12 or older: its stray timers run.
+            _gd_stop_stray_timers(settings, log=plog, in_deploy=True)
         for t in timers:
             re = subprocess.run(_sudo_wrap(['systemctl', 'enable', t]), capture_output=True, text=True, timeout=5)
             if re.returncode != 0:
@@ -38213,6 +38886,13 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             status_dict.update({'running': False, 'complete': True, 'error': True})
             return
         remote = cfg.get('remote', {})
+        # ops #1953: a host with no apt (Rocky/RHEL) cannot take the .deb. Say so before anything
+        # on the host is touched (the unattended-upgrades step below changes it).
+        _host_no = _fedhub_host_refusal(cfg)
+        if _host_no:
+            plog(f'✗ {_host_no}')
+            status_dict.update({'running': False, 'complete': True, 'error': True})
+            return
         # On fresh remote VPS images, unattended-upgrades frequently grabs apt locks.
         if is_remote:
             try:
@@ -38356,8 +39036,12 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             '    MONGO_VER=4.4; '
             '    echo "WARNING: CPU does not support AVX — falling back to MongoDB 4.4 (LXC or older CPU)"; '
             '  fi; '
-            '  rm -f /usr/share/keyrings/mongodb-server-${MONGO_VER}.gpg; '
-            '  curl -fsSL https://www.mongodb.org/static/pgp/server-${MONGO_VER}.asc | gpg --dearmor -o /usr/share/keyrings/mongodb-server-${MONGO_VER}.gpg; '
+            # ops #1872: the key is fetched to a temp file, checked against the fingerprint for ${MONGO_VER} and
+            # only then dearmored into place (the old `curl | gpg --dearmor` trusted whatever came back).
+            '  case "$MONGO_VER" in 7.0) MFPR=' + MONGODB_70_KEY_FPR + ';; *) MFPR=' + MONGODB_44_KEY_FPR + ';; esac; '
+            '  ' + _vendor_apt_key_sh('https://www.mongodb.org/static/pgp/server-${MONGO_VER}.asc',
+                                      '/usr/share/keyrings/mongodb-server-${MONGO_VER}.gpg', '$MFPR',
+                                      'MongoDB ${MONGO_VER}', dearmor=True) + ' || exit 1; '
             '  echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-${MONGO_VER}.gpg ] https://repo.mongodb.org/apt/ubuntu ${distro_codename}/mongodb-org/${MONGO_VER} multiverse" '
             '    > /etc/apt/sources.list.d/mongodb-org-${MONGO_VER}.list; '
             '  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y mongodb-org; '
@@ -38637,7 +39321,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             else:
                 plog('⚠ Admin cert registration returned non-zero — you may need to register manually')
             # Copy webadmin-fed.p12 to $HOME for easy download
-            _module_run(cfg, f'sudo cp {fh_dir}/certs/files/webadmin-fed.p12 $HOME/ 2>/dev/null; true', timeout=15)
+            _module_run(cfg, _fedhub_p12_copy_cmd(fh_dir), timeout=15)   # ops #1872: owner = SSH user, mode 600
 
         # --- Firewall ---
         # Web UI (8080 HTTP / 9100 HTTPS): for remote hosts, scope to console IP.
@@ -38727,6 +39411,14 @@ def fedhub_deploy_api():
         return jsonify({'error': 'Deployment already in progress'}), 409
     if fedhub_upgrade_status.get('running'):
         return jsonify({'error': 'An update is already in progress — wait for it to finish.'}), 409
+    # ops #1953: the host's own answer comes first (see fedhub_update_api).
+    _dep_cfg = _get_fedhub_deployment_config(load_settings())
+    _inc = (request.get_json(silent=True) or {}).get('config')
+    if isinstance(_inc, dict):
+        _dep_cfg = _normalize_module_deployment_config(_deep_merge_dict(_dep_cfg, _inc))
+    _host_no = _fedhub_host_refusal(_dep_cfg)
+    if _host_no:
+        return jsonify({'error': _host_no}), 400
     # ops #1816: Federation Hub 5.9 is not supported yet (a 5.9 .deb staged before this release).
     _unsup = _tak_staged_unsupported_message(fedhub=True)
     if _unsup:
@@ -38771,6 +39463,15 @@ def fedhub_update_api():
         return jsonify({'error': 'Update already in progress'}), 409
     if fedhub_deploy_status.get('running'):
         return jsonify({'error': 'A deploy is already in progress — wait for it to finish.'}), 409
+    # ops #1953: the host's own answer comes first (a Rocky host with a 5.8 .rpm would otherwise
+    # be told about 5.9, then about the OS, one download later).
+    _upd_cfg = _get_fedhub_deployment_config(load_settings())
+    _inc = (request.get_json(silent=True) or {}).get('config')
+    if isinstance(_inc, dict):
+        _upd_cfg = _normalize_module_deployment_config(_deep_merge_dict(_upd_cfg, _inc))
+    _host_no = _fedhub_host_refusal(_upd_cfg)
+    if _host_no:
+        return jsonify({'error': _host_no}), 400
     # ops #1816: Federation Hub 5.9 is not supported yet (a 5.9 .deb staged before this release).
     _unsup = _tak_staged_unsupported_message(fedhub=True)
     if _unsup:
@@ -39085,7 +39786,7 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         else:
             plog('⚠ webadmin-fed registration returned non-zero')
 
-        _module_run(cfg, f'sudo cp {fh_dir}/certs/files/webadmin-fed.p12 $HOME/ 2>/dev/null; true', timeout=15)
+        _module_run(cfg, _fedhub_p12_copy_cmd(fh_dir), timeout=15)   # ops #1872: owner = SSH user, mode 600
         plog('✓ webadmin-fed.p12 copied to $HOME/')
 
         ok_restart, restart_out = _module_run(cfg, 'sudo systemctl restart federation-hub 2>&1', timeout=90)
@@ -40528,6 +41229,31 @@ def caddy_custom_cert():
     except Exception:
         pass
 
+    # ops #1933: RTSPS (8322) on this box's MediaMTX follows the new certificate. MediaMTX reads
+    # its certificate only at start, so a replaced certificate needs the restart this does.
+    # In the background: it waits for MediaMTX to come back.
+    try:
+        if os.path.exists('/etc/systemd/system/mediamtx.service'):
+            def _mtx_follow_custom_cert():
+                _r = _mediamtx_converge_rtsp_tls(lambda m: print(f"[custom-cert mediamtx] {m}", flush=True))
+                print(f"[custom-cert mediamtx] RTSPS certificate: {_r}", flush=True)
+            threading.Thread(target=_mtx_follow_custom_cert, daemon=True, name='custom-cert-mediamtx').start()
+            msg += ' MediaMTX secure streaming (RTSPS port 8322, RTMPS port 1936) follows the new certificate.'
+        else:
+            # ops #1948: MediaMTX on a remote host gets the certificate over SSH, in the background.
+            _mcfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
+            if _mcfg.get('target_mode') == 'remote' and _mcfg.get('deployed'):
+                def _mtx_follow_custom_cert_remote():
+                    _r = _mediamtx_converge_remote_custom_tls(
+                        lambda m: print(f"[custom-cert mediamtx remote] {m}", flush=True))
+                    print(f"[custom-cert mediamtx remote] RTSPS certificate: {_r}", flush=True)
+                threading.Thread(target=_mtx_follow_custom_cert_remote, daemon=True,
+                                 name='custom-cert-mediamtx-remote').start()
+                msg += (' MediaMTX on the remote host (RTSPS port 8322, RTMPS port 1936) follows the '
+                        'new certificate.')
+    except Exception:
+        pass
+
     return jsonify({'success': True, 'message': msg, 'warnings': v['warnings'], 'not_after': v['not_after']})
 
 
@@ -40586,11 +41312,32 @@ def caddy_set_ssl_mode():
     # cert has had time to issue — in the background so the response isn't blocked.
     if os.path.exists('/etc/systemd/system/mediamtx.service'):
         def _delayed_mtx_grant():
+            _log = lambda m: print(f"ssl-mode flip: {m}", flush=True)
+            _grant_done = _rtsp_done = False
             for _ in range(20):  # up to ~100s for ACME issuance
                 time.sleep(5)
-                if _reassert_mediamtx_cert_grant(lambda m: print(f"ssl-mode flip: {m}", flush=True)):
+                if not _grant_done:
+                    _grant_done = _reassert_mediamtx_cert_grant(_log)
+                if not _rtsp_done:
+                    # ops #1933: RTSPS was on the custom copy; move it onto Caddy's new certificate.
+                    _rtsp_done = not _mediamtx_converge_rtsp_tls(_log).startswith('waiting')
+                if _grant_done and _rtsp_done:
                     return
         threading.Thread(target=_delayed_mtx_grant, daemon=True).start()
+    else:
+        # ops #1948: MediaMTX on a remote host: the daily sync of Caddy's certificate comes back on
+        # and runs once Caddy has issued the stream certificate (in the background).
+        try:
+            _mcfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
+            if _mcfg.get('target_mode') == 'remote' and _mcfg.get('deployed'):
+                threading.Thread(
+                    target=lambda: print("ssl-mode flip: remote MediaMTX certificate sync: %s" %
+                                         _mediamtx_remote_back_to_automatic(
+                                             lambda m: print(f"ssl-mode flip: {m}", flush=True),
+                                             install_missing=True), flush=True),
+                    daemon=True, name='ssl-mode-mediamtx-remote').start()
+        except Exception:
+            pass
     msg = "Switched to automatic HTTPS. Caddy will obtain Let's Encrypt certificates for each subdomain (DNS must resolve to this box and ports 80/443 must be reachable from the internet)."
     if _rewire_8446_after_acme_flip():
         msg += " TAK Server's enrollment certificate (port 8446) follows as soon as the TAK Server name has its certificate, and TAK Server restarts once when it does."
@@ -41744,7 +42491,25 @@ CADDY_FETCH_DELAY = 10
 CADDY_FETCH_TIMEOUT = 300
 
 
-def _caddy_fetch_shell(url, sink, tries=CADDY_FETCH_TRIES, delay=CADDY_FETCH_DELAY):
+CADDY_APT_KEYRING = '/usr/share/keyrings/caddy-stable-archive-keyring.gpg'
+
+
+def _caddy_key_check_prelude(dest=CADDY_APT_KEYRING):
+    """ops #1872: shell text defining `_ck`, a sink for _caddy_fetch_shell that reads the armored Caddy key on
+    stdin, refuses it (exit 2, which is final: not retried) unless it is one primary key with
+    CADDY_APT_KEY_FPR, and only then dearmors it to `dest`. A refused key leaves `dest` as it was."""
+    return (
+        '_ck() { _k=$(mktemp) || return 1; cat > "$_k"; '
+        '[ -x /usr/bin/gpg ] || apt-get install -y -qq gnupg >/dev/null 2>&1; '
+        '_gh=$(mktemp -d) && _f=$(' + _SH_PRIMARY_FPRS + '); rm -rf "$_gh"; '
+        f'case " {CADDY_APT_KEY_FPR} " in *" $_f "*) ;; *) rm -f "$_k"; '
+        f'echo "the Caddy signing key changed or could not be read (fingerprint [$_f], expected {CADDY_APT_KEY_FPR}). '
+        f'{KEY_CHANGED_ADVICE}" >&2; return 2;; esac; '
+        f'gpg --batch --yes --dearmor -o "{dest}" < "$_k"; _r=$?; rm -f "$_k"; return $_r; }}\n'
+    )
+
+
+def _caddy_fetch_shell(url, sink, tries=CADDY_FETCH_TRIES, delay=CADDY_FETCH_DELAY, prelude=''):
     """Shell text that downloads `url` and feeds it to `sink` (a command reading stdin), trying
     up to `tries` times, `delay` seconds apart (ops #947).
 
@@ -41757,13 +42522,15 @@ def _caddy_fetch_shell(url, sink, tries=CADDY_FETCH_TRIES, delay=CADDY_FETCH_DEL
     `url` and `sink` are fixed literals from this file, never user input."""
     return (
         f'# fetch {url}\n'
+        + prelude +
         't=$(mktemp) || exit 1\n'
         'n=0; rc=1\n'
         f'while [ "$n" -lt {int(tries)} ]; do\n'
         '  n=$((n+1))\n'
         f'  code=$(curl -1sL --connect-timeout 10 --max-time 30 -o "$t" -w "%{{http_code}}" "{url}")\n'
         '  if [ "$code" = 200 ]; then\n'
-        f'    if {sink} < "$t"; then rc=0; break; fi\n'
+        # exit 2 from the sink is a refusal (a key that failed its fingerprint check): final, never retried
+        f'    if {sink} < "$t"; then rc=0; break; else [ "$?" = 2 ] && {{ rc=2; break; }}; fi\n'
         f'    echo "try $n of {int(tries)}: got HTTP 200 but could not use the file" >&2\n'
         '  else\n'
         f'    echo "try $n of {int(tries)}: HTTP ${{code:-none}} from {url}" >&2\n'
@@ -41771,7 +42538,7 @@ def _caddy_fetch_shell(url, sink, tries=CADDY_FETCH_TRIES, delay=CADDY_FETCH_DEL
         f'  if [ "$n" -lt {int(tries)} ]; then sleep {int(delay)}; fi\n'
         'done\n'
         'rm -f "$t"\n'
-        f'if [ "$rc" != 0 ]; then echo "gave up after {int(tries)} tries: {url}" >&2; fi\n'
+        f'if [ "$rc" = 1 ]; then echo "gave up after {int(tries)} tries: {url}" >&2; fi\n'
         'exit $rc\n'
     )
 
@@ -41906,7 +42673,7 @@ def _caddy_ensure_apt_repo(log_fn=None):
             # shell=True — same commands run by run_caddy_deploy()'s Step 1.
             _key = subprocess.run(
                 ['sh', '-c', _caddy_fetch_shell('https://dl.cloudsmith.io/public/caddy/stable/gpg.key',
-                                                'gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>&1')],
+                                                '_ck 2>&1', prelude=_caddy_key_check_prelude())],
                 capture_output=True, text=True, timeout=CADDY_FETCH_TIMEOUT, env=env)
             if _key.returncode != 0:
                 _log(f'could not fetch the Caddy signing key: '
@@ -42380,6 +43147,11 @@ def _dns_precheck(settings, modules, resolve=None, timeout=DNS_PRECHECK_TIMEOUT,
     for t in threads:
         t.join(max(0.0, deadline - time.time()))
     local = set(_box_local_ipv4s() if local_ips is None else local_ips)
+    # ops #1935: with a custom certificate Caddy never asks Let's Encrypt, so the name does
+    # not have to point at this box. Behind a cloud gateway or WAF the names point at the
+    # gateway and the box's own outbound address is a NAT gateway: both differ from server_ip
+    # on a working setup. Such a name is 'front' (a front door), never 'mismatch'.
+    custom_cert = (settings.get('ssl_mode') or 'fqdn') == 'custom'
     rows = []
     for host, needed in hosts.items():
         ips, problem = answers.get(host) or ([], 'error: lookup timed out')
@@ -42395,12 +43167,15 @@ def _dns_precheck(settings, modules, resolve=None, timeout=DNS_PRECHECK_TIMEOUT,
             status = 'ok'
         elif local.intersection(ips):
             status = 'local'
+        elif custom_cert:
+            status = 'front'
         else:
             status = 'mismatch'
         rows.append({'host': host, 'needed': needed, 'ips': ips, 'status': status,
                      'error': problem if status == 'error' else ''})
-    blocking = [r for r in rows if r['needed'] and r['status'] in ('missing', 'mismatch')]
+    blocking = [] if custom_cert else [r for r in rows if r['needed'] and r['status'] in ('missing', 'mismatch')]
     return {'ok': not blocking, 'server_ip': sip, 'relay_ip': relay_ip, 'hosts': rows,
+            'custom_cert': custom_cert,
             'problems': [r['host'] for r in blocking],
             'message': _dns_precheck_message(blocking, sip, relay_ip) if blocking else ''}
 
@@ -42659,6 +43434,15 @@ def _remote_docker_group(deploy_cfg, plog=None):
     return ok
 
 
+def _fedhub_p12_copy_cmd(fh_dir):
+    """ops #1872: shell that copies the Federation Hub admin certificate (webadmin-fed.p12) into the SSH user's
+    home for download. The copy is made by that user (mktemp: owner = the user, mode 600), with only the read
+    done as root, and moved into place only when it has content. The old `sudo cp` left a root-owned file in
+    the user's home with the source's mode."""
+    return (f't=$(mktemp "$HOME/.webadmin-fed.XXXXXX") && {{ sudo cat {fh_dir}/certs/files/webadmin-fed.p12 > "$t" 2>/dev/null '
+            f'&& [ -s "$t" ] && mv -f "$t" "$HOME/webadmin-fed.p12" || rm -f "$t"; }}; true')
+
+
 def _module_run(deploy_cfg, cmd, timeout=120, log_fn=None):
     """Run a command locally or remotely based on deployment config.
 
@@ -42915,7 +43699,7 @@ def _module_copy(deploy_cfg, local_path, remote_path, timeout=30, log_fn=None):
             return False, str(e)[:200]
 
 
-def _register_module_remote_routes(module_name, settings_key, get_config_fn=None):
+def _register_module_remote_routes(module_name, settings_key, get_config_fn=None, host_check_fn=None):
     """Register generic deployment-config, SSH key, and test routes for a module.
 
     Creates:
@@ -42926,6 +43710,8 @@ def _register_module_remote_routes(module_name, settings_key, get_config_fn=None
       POST /api/{module}/remote/test
 
     get_config_fn: optional callable(settings) -> dict (e.g. _get_fedhub_deployment_config).
+    host_check_fn: optional callable(cfg) -> refusal text or None. When it returns text, a working
+    SSH test is reported as a failure with that text (ops #1953: the hub needs an apt host).
     """
     key_label = f'infra-tak-{module_name}-remote'
     default_key_path = os.path.expanduser(f'~/.ssh/infra-tak-{module_name}')
@@ -43060,6 +43846,10 @@ def _register_module_remote_routes(module_name, settings_key, get_config_fn=None
             return jsonify({'success': False, 'error': 'No remote host configured'}), 400
         test_cmd = 'echo REMOTE_OK && uname -a'
         ok, out = _ssh_probe(rcfg, test_cmd, timeout=15)
+        if ok and host_check_fn:
+            _no = host_check_fn({**cfg, 'target_mode': 'remote'})  # the host being tested, not this box
+            if _no:
+                return jsonify({'success': False, 'error': _no, 'output': (out or '')[:500]})
         return jsonify({'success': ok, 'output': (out or '')[:500]})
 
 
@@ -43069,7 +43859,8 @@ _register_module_remote_routes('authentik', 'authentik_deployment')
 _register_module_remote_routes('mediamtx', 'mediamtx_deployment')
 _register_module_remote_routes('nodered', 'nodered_deployment')
 _register_module_remote_routes('webodm', 'webodm_deployment')
-_register_module_remote_routes('fedhub', 'fedhub_deployment', get_config_fn=_get_fedhub_deployment_config)
+_register_module_remote_routes('fedhub', 'fedhub_deployment', get_config_fn=_get_fedhub_deployment_config,
+                                host_check_fn=lambda cfg: _fedhub_host_refusal(cfg))
 
 
 def _cloudtak_caddy_bind_ip(settings):
@@ -45883,23 +46674,49 @@ def _ssh_probe(host_cfg, cmd='echo ok', timeout=15, stdin_data=None):
         return False, _ssh_probe_error_text(e, timeout)
 
 
-def _remote_takserver_database_version(host_cfg):
-    """Installed takserver-database Version on host via SSH, or None if missing/unreadable."""
-    cmd = r"dpkg-query -W -f '${Version}' takserver-database 2>/dev/null || true"
+def _remote_takserver_database_version(host_cfg, rpm=False):
+    """Installed takserver-database Version on host via SSH, or None if missing/unreadable.
+
+    rpm=True asks `rpm -q` (RHEL/Rocky Server One, ops #1983); the default asks dpkg. rpm
+    prints "package ... is not installed" on stdout when the package is missing, so only a
+    line that starts with a digit counts as a version."""
+    if rpm:
+        cmd = r"rpm -q --qf '%{VERSION}-%{RELEASE}\n' takserver-database 2>/dev/null || true"
+    else:
+        cmd = r"dpkg-query -W -f '${Version}' takserver-database 2>/dev/null || true"
     ok, out = _ssh_probe(host_cfg, cmd, timeout=25)
     if not ok:
         return None, (out or 'ssh failed')[:300]
-    v = (out or '').strip()
+    lines = [l.strip() for l in (out or '').strip().splitlines() if l.strip()]
+    if rpm:
+        lines = [l for l in lines if l[:1].isdigit()]
+    v = lines[-1] if lines else ''
     return (v if v else None), None
 
 
 def _local_deb_control_fields(deb_path):
-    """Return (package_name, version) from .deb control, or (None, None)."""
+    """Return (package_name, version) from a .deb control file or a .rpm header, or (None, None).
+
+    A .rpm is read with `rpm -qp` (version is VERSION-RELEASE, the same string `rpm -q` gives
+    on the host). When `rpm` is not on the console, the name and the 5.x-RELEASEnnn part come
+    from the file name instead, so an Ubuntu console that holds a Rocky package pair can still
+    name the version (ops #1983)."""
     try:
-        if not deb_path or not os.path.isfile(deb_path):
+        if not deb_path:
             return None, None
-        rp = subprocess.run(['dpkg-deb', '-f', deb_path, 'Package'], capture_output=True, text=True, timeout=30)
-        rv = subprocess.run(['dpkg-deb', '-f', deb_path, 'Version'], capture_output=True, text=True, timeout=30)
+        # Every caller passes a file in UPLOAD_DIR (a name from secure_filename or from listing
+        # that folder). Read it from there only: the folder's real path plus the bare file name,
+        # normalised, and it must still be inside the folder (CodeQL py/path-injection, ops #1483).
+        root_real = os.path.realpath(UPLOAD_DIR)
+        target = os.path.normpath(os.path.join(root_real, os.path.basename(str(deb_path))))
+        if not target.startswith(root_real + os.sep):
+            return None, None
+        if not os.path.isfile(target):
+            return None, None
+        if target.lower().endswith('.rpm'):
+            return _local_rpm_fields(target)
+        rp = subprocess.run(['dpkg-deb', '-f', target, 'Package'], capture_output=True, text=True, timeout=30)
+        rv = subprocess.run(['dpkg-deb', '-f', target, 'Version'], capture_output=True, text=True, timeout=30)
         if rp.returncode != 0 or rv.returncode != 0:
             return None, None
         pkg = (rp.stdout or '').strip()
@@ -45907,6 +46724,40 @@ def _local_deb_control_fields(deb_path):
         return (pkg or None, ver or None)
     except Exception:
         return None, None
+
+
+def _local_rpm_fields(rpm_path):
+    """(name, VERSION-RELEASE) of a .rpm file, or (None, None). Falls back to the file name."""
+    try:
+        if shutil.which('rpm'):
+            r = subprocess.run(['rpm', '-qp', '--qf', '%{NAME}\\n%{VERSION}-%{RELEASE}\\n', rpm_path],
+                               capture_output=True, text=True, timeout=30)
+            lines = [l.strip() for l in (r.stdout or '').splitlines() if l.strip()]
+            if r.returncode == 0 and len(lines) >= 2:
+                return lines[0], lines[1]
+    except Exception:
+        pass
+    # File-name fallback, read with plain string steps (no regex on an uploaded file name:
+    # CodeQL py/polynomial-redos). takserver-database-5.8-RELEASE105.noarch.rpm -> name
+    # "takserver-database", version "5.8-RELEASE105".
+    base = os.path.basename(str(rpm_path))
+    i = base.find('-RELEASE')
+    if i < 1:
+        return None, None
+    j = i
+    while j > 0 and (base[j - 1].isdigit() or base[j - 1] == '.'):
+        j -= 1
+    k = i + len('-RELEASE')
+    if base[k:k + 1] == '-':
+        k += 1
+    e = k
+    while e < len(base) and base[e].isdigit():
+        e += 1
+    prefix = base[j:i]
+    if e == k or '.' not in prefix.strip('.') or not prefix[:1].isdigit() or not prefix[-1:].isdigit():
+        return None, None
+    name = base[:j].rstrip('-_.')
+    return (name or None), base[j:e]
 
 
 def _validate_fedhub_deb_path(deb_path):
@@ -45955,29 +46806,91 @@ def _fedhub_remote_apt_unlock_cmd():
     )
 
 
+# ops #1953: the hub is installed from a .deb with apt. A Rocky/RHEL host has no apt, and the deploy
+# used to say "No Federation Hub .deb in uploads" there (after it had already touched the host).
+# The probe only reads; it never changes the host.
+_FEDHUB_HOST_PROBE_CMD = (
+    '[ -r /etc/os-release ] && . /etc/os-release; '
+    'a=no; command -v apt-get >/dev/null 2>&1 && a=yes; '
+    'd=no; command -v dpkg >/dev/null 2>&1 && d=yes; '
+    'echo "FEDHUB_HOST apt=$a dpkg=$d name=${PRETTY_NAME:-${NAME:-unknown}}"'
+)
+
+
+def _fedhub_host_refusal_from_probe(ok, out):
+    """The plain refusal text when the probe output says the hub host has no apt, else None.
+
+    Not readable (ssh failed, no FEDHUB_HOST line, anything else) is None: a good host is never
+    refused on a bad read; the deploy then fails where it always did."""
+    if not ok:
+        return None
+    m = re.search(r'^FEDHUB_HOST apt=(yes|no) dpkg=(yes|no) name=(.*)$', out or '', re.M)
+    if not m:
+        return None
+    if m.group(1) == 'yes' and m.group(2) == 'yes':
+        return None
+    # The text going back to the page holds only words fixed in this code, never a string the host
+    # sent (CodeQL py/stack-trace-exposure, ops #1483). The host's own name goes to the console log.
+    raw = re.sub(r'[^\w .()/+-]', '', m.group(3)).strip()[:60]
+    print(f'[fedhub] host check: no apt/dpkg on the hub host ({raw or "unknown system"})', flush=True)
+    low = raw.lower()
+    name = ''
+    for _needle, _label in (('rocky', 'Rocky Linux'), ('red hat', 'Red Hat Enterprise Linux'), ('rhel', 'Red Hat Enterprise Linux'),
+                            ('alma', 'AlmaLinux'), ('centos', 'CentOS'), ('oracle', 'Oracle Linux'),
+                            ('fedora', 'Fedora'), ('amazon', 'Amazon Linux'), ('suse', 'SUSE Linux'), ('alpine', 'Alpine Linux')):
+        if _needle in low:
+            name = _label
+            break
+    return (f'Federation Hub deploys to Ubuntu (or Debian) hosts only. This host {("is " + name + " and ") if name else ""}has no apt. '
+            'The Rocky/RHEL .rpm from tak.gov is not supported yet. Point the Federation Hub page '
+            'at an Ubuntu host. Nothing was changed on this host.')
+
+
+def _fedhub_host_refusal(cfg):
+    """Ask the hub target (remote SSH host, or this box for a local hub) whether it can take the
+    .deb. Returns the refusal text, or None when it can (or cannot be read). Read-only."""
+    try:
+        ok, out = _module_run(cfg, _FEDHUB_HOST_PROBE_CMD, timeout=20)
+    except Exception:
+        return None
+    return _fedhub_host_refusal_from_probe(ok, out)
+
+
 def _assert_uploaded_db_deb_matches_server_one(s1_ref_cfg, local_deb_path, deb_filename):
     """
-    Ensure uploaded takserver-database .deb Version matches installed package on current Server One.
+    Ensure uploaded takserver-database package Version matches installed package on current Server One.
+    Works for a .deb (dpkg) and a .rpm (rpm -q, RHEL/Rocky Server One; ops #1983).
     s1_ref_cfg: SSH config for the existing DB host (saved server_one, not the migrate target).
     Returns (ok, error_message).
     """
+    is_rpm = str(local_deb_path or deb_filename or '').lower().endswith('.rpm')
+    kind, query = ('.rpm', 'rpm -q') if is_rpm else ('.deb', 'dpkg')
     pkg, deb_ver = _local_deb_control_fields(local_deb_path)
     if not deb_ver:
-        return False, f'Could not read Version from uploaded {deb_filename} (dpkg-deb -f failed).'
+        tool = 'rpm -qp' if is_rpm else 'dpkg-deb -f'
+        return False, f'Could not read Version from uploaded {deb_filename} ({tool} failed).'
     if pkg and 'database' not in pkg.lower():
-        return False, f'Uploaded .deb is package "{pkg}" — use takserver-database for this check.'
-    remote_ver, qerr = _remote_takserver_database_version(s1_ref_cfg)
+        return False, f'Uploaded {kind} is package "{pkg}" — use takserver-database for this check.'
+    remote_ver, qerr = _remote_takserver_database_version(s1_ref_cfg, rpm=is_rpm)
     if qerr:
         return False, f'Could not read takserver-database version on current Server One: {qerr}'
     if not remote_ver:
         return False, (
-            'takserver-database does not appear to be installed on the current Server One (no dpkg version). '
-            'Confirm SSH/key points at the live DB host, or install the package there first.'
+            f'takserver-database does not appear to be installed on the current Server One (no {query} version). '
+            f'Confirm SSH/key points at the live DB host, or install the package there first. '
+            f'The uploaded file is a {kind}, so the host must use {"rpm" if is_rpm else "dpkg"} packages.'
         )
-    if remote_ver != deb_ver:
+    if is_rpm:
+        # Same release on both sides: compare 5.x-RELEASEnnn, so a spelling difference in the
+        # release tag (RELEASE105 vs RELEASE-105) is not a false mismatch.
+        want, have = _tak_release_key(deb_ver), _tak_release_key(remote_ver)
+        same = (want == have) if (want and have) else (remote_ver == deb_ver)
+    else:
+        same = remote_ver == deb_ver
+    if not same:
         return False, (
             f'takserver-database version mismatch: current Server One has {remote_ver}, '
-            f'uploaded .deb is {deb_ver}. Upload the matching database .deb from tak.gov, then retry.'
+            f'uploaded {kind} is {deb_ver}. Upload the matching database {kind} from tak.gov, then retry.'
         )
     return True, None
 
@@ -48433,7 +49346,10 @@ def generate_caddyfile(settings=None):
         lines.append(f"# in CloudTAK while RTSP leases worked by accident; TN box, 2026-07-10).")
         lines.append(f"{ct_video} {{")
         lines += _caddy_drop_request_encoding_lines()
-        lines.append(f"    reverse_proxy {ct_up['video_api']}")
+        if _cloudtak_webrtc_wanted(settings):
+            lines += _cloudtak_webrtc_caddy_lines(ct_up['video_api'])   # ops #1813: Go Live (WHIP/WHEP)
+        else:
+            lines.append(f"    reverse_proxy {ct_up['video_api']}")
         lines.append(f"}}")
         lines.append("")
         _emit_alias_redirect(_get_service_alias(settings, 'cloudtak_video'), ct_video)
@@ -49353,13 +50269,17 @@ def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=Tru
     # Import into a TEMP keystore and swap it in only on success. Never delete the live one
     # first: CoreConfig's 8446 connector references it, so a failed import used to leave TAK
     # with no keystore and its whole API refusing to start at the next restart.
+    # ops #1530: the password goes in on stdin and keytool takes it from a variable of the
+    # shell inside the TAK context (-storepass:env). On the command line every local account
+    # could read it in `ps`.
     r = subprocess.run(
         _tak_exec('cd /opt/tak/certs/files && rm -f takserver-le.jks.new && '
-                  f'keytool -importkeystore -srcstorepass {shlex.quote(cert_pass)} '
-                  f'-deststorepass {shlex.quote(cert_pass)} -destkeystore takserver-le.jks.new '
+                  'IFS= read -r INFRATAK_KT_PASS && export INFRATAK_KT_PASS && '
+                  'keytool -importkeystore -srcstorepass:env INFRATAK_KT_PASS '
+                  '-deststorepass:env INFRATAK_KT_PASS -destkeystore takserver-le.jks.new '
                   '-srckeystore takserver-le.p12 -srcstoretype pkcs12 -noprompt && '
-                  'mv -f takserver-le.jks.new takserver-le.jks') + ' 2>&1',
-        shell=True, capture_output=True, text=True)
+                  'mv -f takserver-le.jks.new takserver-le.jks', stdin=True) + ' 2>&1',
+        shell=True, capture_output=True, text=True, input=(cert_pass or '') + '\n')
     if r.returncode != 0:
         log_fn(f"  ⚠ JKS conversion failed (existing keystore left intact): "
                f"{(r.stderr or r.stdout).strip()[:200]}"); return False
@@ -49658,11 +50578,14 @@ def install_le_cert_on_8446(takserver_host, log_fn, wait_for_cert=True):
     log_fn("  ✓ PKCS12 created")
 
     # Step B: PKCS12 → JKS
+    # ops #1530: keytool runs as the console user here, so the password goes in its
+    # environment (readable only by that user and root), not on the command line.
     r = subprocess.run(
-        f'keytool -importkeystore -srcstorepass {shlex.quote(cert_pass)} -deststorepass {shlex.quote(cert_pass)} '
+        f'keytool -importkeystore -srcstorepass:env INFRATAK_KT_PASS -deststorepass:env INFRATAK_KT_PASS '
         f'-destkeystore {shlex.quote(_tmp_jks)} -srckeystore {shlex.quote(_tmp_p12)} '
         f'-srcstoretype pkcs12 2>&1',
-        shell=True, capture_output=True, text=True)
+        shell=True, capture_output=True, text=True,
+        env=dict(os.environ, INFRATAK_KT_PASS=cert_pass or ''))
     if r.returncode != 0:
         log_fn(f"  ⚠ JKS conversion failed: {(r.stdout or r.stderr).strip()[:200]}")
         shutil.rmtree(_tmp_dir, ignore_errors=True)
@@ -49686,6 +50609,7 @@ def install_le_cert_on_8446(takserver_host, log_fn, wait_for_cert=True):
     subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True)
     time.sleep(10)
     subprocess.run('pkill -9 -f takserver 2>/dev/null; true', shell=True, capture_output=True)
+    _tak_reap_aux_jvms()    # ops #1981: pkill above cannot signal tak-owned JVMs from a non-root console
     time.sleep(5)
     try:
         # v10.0.5 non-root: read/back-up/patch CoreConfig via the broker — /opt/tak is
@@ -49982,10 +50906,11 @@ def _selfheal_takserver_le_cert(plog=None):
                     _log('takserver LE-cert self-heal: TAK container not running — '
                          'skipping keystore check (the daily renewal timer re-checks)')
                     return
+                # ops #1530: the password goes to keytool's prompt on stdin, not argv.
                 _kr = subprocess.run(
-                    _sudo_wrap(['docker', 'exec', TAK_CONTAINER, 'keytool', '-list', '-rfc',
-                                '-keystore', jks, '-storepass', cert_pass]),
-                    capture_output=True, text=True, timeout=30)
+                    _sudo_wrap(['docker', 'exec', '-i', TAK_CONTAINER, 'keytool', '-list', '-rfc',
+                                '-keystore', jks]),
+                    capture_output=True, text=True, timeout=30, input=(cert_pass or '') + '\n')
                 if _kr.returncode == 0 and _kr.stdout:
                     tak_fp = subprocess.run(
                         ['openssl', 'x509', '-noout', '-fingerprint', '-sha256'],
@@ -50003,8 +50928,8 @@ def _selfheal_takserver_le_cert(plog=None):
                 # 16 min instead of ~4. Same shape as the container branch above.
                 _kr = subprocess.run(
                     _sudo_wrap(['runuser', '-u', 'tak', '--', 'keytool', '-list', '-rfc',
-                                '-keystore', jks, '-storepass', cert_pass]),
-                    capture_output=True, text=True, timeout=30)
+                                '-keystore', jks]),
+                    capture_output=True, text=True, timeout=30, input=(cert_pass or '') + '\n')
                 if _kr.returncode == 0 and _kr.stdout:
                     tak_fp = subprocess.run(
                         ['openssl', 'x509', '-noout', '-fingerprint', '-sha256'],
@@ -50148,7 +51073,7 @@ def run_caddy_deploy(domain):
             cmds = [
                 'apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl 2>&1',
                 _caddy_fetch_shell('https://dl.cloudsmith.io/public/caddy/stable/gpg.key',
-                                   'gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>&1'),
+                                   '_ck 2>&1', prelude=_caddy_key_check_prelude()),
                 _caddy_fetch_shell('https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt',
                                    'tee /etc/apt/sources.list.d/caddy-stable.list 2>&1'),
                 'apt-get update -qq 2>&1',
@@ -51155,10 +52080,32 @@ def _ak_premove_was_restored(dump):
         return False
 
 
+# ops #1875: the folder where root keeps its own copy of the scripts an operator runs as root
+# (the broker's OPERATOR_SCRIPTS, unpacked by root from a commit it fetched and checked).
+OPERATOR_SCRIPT_ROOT = '/usr/local/lib/infratak-broker/current'
+
+
+def _operator_script_path(rel):
+    """The path to give an operator for a script they run as root (ops #1875). On a console that
+    does not run as root, the console user owns the console folder, and root should run only
+    files that root owns. Name the copy root owns when it is there: a plain file, owned by
+    root, that only root can write. Without one (a broker that has not
+    unpacked it yet, or no root-owned copy on this box) name the copy in the console folder."""
+    import stat as _st
+    _p = os.path.join(globals().get('OPERATOR_SCRIPT_ROOT') or '/usr/local/lib/infratak-broker/current', rel)
+    try:
+        _s = os.stat(_p)
+        if _st.S_ISREG(_s.st_mode) and _s.st_uid == 0 and not _s.st_mode & 0o022:
+            return _p
+    except OSError:
+        pass
+    return os.path.join(globals().get('BASE_DIR') or '/opt/infratak', rel)
+
+
 def _ak_restore_hint(dump, from_tag, to_tag):
     """What to tell the operator after a family move failed (ops #1751). Names the dump taken
     BEFORE the move and the one command that goes back. Plain words: the reader is mid-outage."""
-    _script = os.path.join(globals().get('BASE_DIR') or '/opt/infratak', 'scripts', 'authentik-restore-dump.sh')
+    _script = _operator_script_path(os.path.join('scripts', 'authentik-restore-dump.sh'))
     return (f'The database may already have been changed by v{to_tag}, so v{from_tag or "the previous version"} '
             f'may not start. The restore point from before the move is {dump}. '
             f'To go back, drop the database and make it again from that dump. '
@@ -55905,6 +56852,60 @@ def _mediamtx_editor_clone_cmd(dest):
             f'[ "$(git -C {d} rev-parse HEAD)" = {shlex.quote(MEDIAMTX_EDITOR_SHA)} ]')
 
 
+# ops #1871: work folders for an install are private and new each time (mode 0700, random
+# name). On a remote host the root command makes its own with mktemp -d and removes it.
+_MEDIAMTX_REMOTE_WORKDIR_SH = 'd=$(mktemp -d /tmp/infratak-mtx.XXXXXXXX) && cd "$d" || exit 1; '
+_MEDIAMTX_REMOTE_WORKDIR_END_SH = '; rc=$?; cd /; rm -rf "$d"; exit $rc'
+
+
+def _mediamtx_in_remote_workdir(inner):
+    """Shell text: run `inner` inside a new private folder on the host, remove the folder, and
+    keep `inner`'s exit code. `inner` uses relative paths only."""
+    return _MEDIAMTX_REMOTE_WORKDIR_SH + '( ' + inner + ' )' + _MEDIAMTX_REMOTE_WORKDIR_END_SH
+
+
+def _mediamtx_checked_binary(workdir, tarball):
+    """Check the downloaded MediaMTX tarball against upstream's checksums.sha256 and unpack
+    its `mediamtx` program from the SAME open file that was checked. `workdir` is the deploy's
+    own private folder and already holds both downloads. Returns the program's path.
+
+    Fails closed with RuntimeError: no checksums entry, a mismatch, a tarball without a
+    regular `mediamtx` file, or a file that is not a program."""
+    import tarfile
+    want = ''
+    with open(os.path.join(workdir, 'checksums.sha256'), 'r') as _cf:
+        for _line in _cf:
+            _parts = _line.split()
+            if len(_parts) == 2 and _parts[1].lstrip('*') == tarball:
+                want = _parts[0].lower()
+                break
+    if not want:
+        raise RuntimeError(f'{tarball} not listed in upstream checksums.sha256')
+    dst = os.path.join(workdir, 'mediamtx')
+    with open(os.path.join(workdir, tarball), 'rb') as _bf:    # one handle: hash it, then unpack it
+        _h = hashlib.sha256()
+        for _chunk in iter(lambda: _bf.read(1024 * 1024), b''):
+            _h.update(_chunk)
+        got = _h.hexdigest().lower()
+        if got != want:
+            raise RuntimeError(f'checksum mismatch (expected {want[:16]}…, got {got[:16]}…)')
+        _bf.seek(0)
+        with tarfile.open(fileobj=_bf, mode='r:gz') as _tf:
+            try:
+                _m = _tf.getmember('mediamtx')
+            except KeyError:
+                raise RuntimeError(f'{tarball} holds no mediamtx program')
+            if not _m.isreg():
+                raise RuntimeError(f'mediamtx in {tarball} is not a regular file')
+            _fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o755)
+            with os.fdopen(_fd, 'wb') as _out:
+                shutil.copyfileobj(_tf.extractfile(_m), _out, 1024 * 1024)
+    with open(dst, 'rb') as _ef:
+        if _ef.read(4) != b'\x7fELF':
+            raise RuntimeError(f'mediamtx in {tarball} is not a program file')
+    return dst
+
+
 def _mediamtx_version_tuple(v):
     """'v2.1.17', '2.1.17' -> (2, 1, 17, 1). None when it is not x.y.z or x.y.z-dev (a branch
     name, an empty string, a text we cannot read, any other suffix).
@@ -56107,7 +57108,7 @@ def mediamtx_recovery(_try_guarded=False):
                     and not _mediamtx_editor_dir_has_links()):
                 _guarded = True      # ops #1387: look first; stop MediaMTX only if a write is needed
             else:
-                _restart_after = _mediamtx_editor_reclaim() or []
+                _restart_after = _mediamtx_editor_reclaim(stop_mediamtx=False) or []   # ops #1877: video keeps playing
         # 1) Refresh editor from upstream so we fix corruption / duplicate UI from old or patched copies
         # ops #1341: but never over a newer editor (the editor's own Upgrade), and never from a
         # download that is not a whole editor. The packages, unit, overlay and restart below
@@ -56287,8 +57288,9 @@ def mediamtx_recovery(_try_guarded=False):
                      'the release this console ships. ' + (_note or ''))
         if _note:
             msg = (_note + msg).strip()
-        if _guarded:
+        if _guarded or (_restart_after and 'mediamtx' not in _restart_after):
             # ops #1387: nothing in the folder needed writing, so MediaMTX itself was left alone.
+            # ops #1877: and when something did, only the web editor stops; MediaMTX keeps running.
             msg += ' MediaMTX was not stopped, so no stream was interrupted.'
         return jsonify({'success': True, 'message': msg, 'webeditor_running': active,
                         'editor_refreshed': bool(_refreshed), 'editor_version': _installed,
@@ -56360,6 +57362,8 @@ def mediamtx_uninstall():
             subprocess.run(_sudo_wrap(['rm', '-f', f]), capture_output=True)  # v10.0.5 non-root: root-owned
         if os.path.exists('/opt/mediamtx-webeditor'):
             subprocess.run(_sudo_wrap(['rm', '-rf', '/opt/mediamtx-webeditor']), capture_output=True)
+        # ops #1933: the private copy of the custom certificate and its key
+        subprocess.run(_sudo_wrap(['rm', '-rf', _MEDIAMTX_CUSTOM_CERT_DIR]), capture_output=True)
         subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True)
         steps.append('Stopped and disabled mediamtx and mediamtx-webeditor services')
         steps.append('Removed binary, config, and web editor files')
@@ -56522,11 +57526,585 @@ def _mediamtx_grant_config_dir_write(plog=None):
         return False
 
 
+# ── ops #1933: RTSPS on a box in Custom Certificate mode ─────────────────────────────
+# In custom mode (ssl_mode 'custom') Caddy issues no ACME certificate, so the file the deploy
+# and the startup converge wait for (<acme store>/<domain>/<domain>.crt) never exists and
+# `rtspServerCert` / `rtspServerKey` stayed empty: RTSPS on 8322 was off, with only a quiet
+# line in the log (found on Corona's box, which uses a wildcard custom certificate).
+#
+# MediaMTX gets its OWN copy of the uploaded certificate, not Caddy's custom copy. Caddy's
+# copy (_sync_custom_cert_for_caddy) is written 0600 caddy:caddy on every Caddyfile regeneration,
+# and older consoles keep doing that. A MediaMTX that read it would crash-loop on an unreadable
+# key at its next restart after a rollback. This copy lives in the MediaMTX config dir, which
+# the broker already lets the console write (/usr/local/etc/), and no older code touches it.
+# Only the RTSP lines are wired. HLS is not switched on: Caddy checks MediaMTX's HLS certificate,
+# and an uploaded certificate may not be one Caddy trusts (internal CA, Cloudflare Origin).
+# RTMPS (1936) gets the same certificate lines; its encryption setting stays the operator's.
+# ops #1948: HLS lines that were already on a managed path (a box that was on Let's Encrypt first:
+# Caddy no longer renews those files) move to the uploaded certificate, but only when this box
+# trusts it for the stream name (_cert_trusted_for_name), the check Caddy makes.
+_MEDIAMTX_CUSTOM_CERT_DIR = '/usr/local/etc/mediamtx-certs'
+_MEDIAMTX_CUSTOM_CERT = _MEDIAMTX_CUSTOM_CERT_DIR + '/custom.crt'
+_MEDIAMTX_CUSTOM_KEY = _MEDIAMTX_CUSTOM_CERT_DIR + '/custom.key'
+
+
+def _mediamtx_yml_scalar(txt, key):
+    """Value of a top-level mediamtx.yml key, quotes removed. A value stored as an indented
+    continuation line (the shape some older boxes hold) counts as the value. '' when absent
+    or empty. `[ \\t]*`, never `\\s*`: with (?m) \\s runs over the newline into the next line."""
+    m = re.search(r'(?m)^%s:[ \t]*(.*)$' % re.escape(key), txt)
+    if not m:
+        return ''
+    v = m.group(1).split(' #')[0].strip().strip('"\'')
+    if v:
+        return v
+    m2 = re.search(r'(?m)^%s:[ \t]*\n[ \t]+(\S.*)$' % re.escape(key), txt)
+    return m2.group(1).split(' #')[0].strip().strip('"\'') if m2 else ''
+
+
+def _mediamtx_yml_wire_rtsp_tls(txt, cert_file, key_file, enable=False, proto='rtsp'):
+    """mediamtx.yml text with RTSPS (proto 'rtsp') or RTMPS (proto 'rtmp') wired to
+    cert_file/key_file and nothing else changed.
+
+    Pure text in, text out (see _mediamtx_yml_wire_tls). `enable` also turns RTSP encryption
+    on ("optional": plain 8554 keeps working next to 8322); it is set only for lines that were
+    empty, so an operator who turned encryption off keeps it off. RTMP encryption is never
+    changed here: the operator picks it on the Protocols tab (ops #1933)."""
+    _kk, _kc = proto + 'ServerKey', proto + 'ServerCert'
+    for _k in (_kk, _kc):
+        txt = re.sub(r'(?m)^(%s:.*\n)(?:[ \t]+\S.*\n)*' % re.escape(_k), r'\1', txt)
+    pairs = [(_kk, key_file), (_kc, cert_file)]
+    if enable and proto == 'rtsp':
+        pairs.append(('rtspEncryption', '"optional"'))
+    for _k, _v in pairs:
+        _new = '%s: %s' % (_k, _v)
+        txt, _n = re.subn(r'(?m)^%s:.*$' % re.escape(_k), _new.replace('\\', '\\\\'), txt)
+        if _n == 0:
+            txt = txt.rstrip('\n') + '\n' + _new + '\n'
+    return txt
+
+
+def _mediamtx_rtsp_tls_plan(txt, cert_file, key_file, managed, proto='rtsp', repoint_only=False,
+                            managed_re=None):
+    """The mediamtx.yml text to write so RTSPS (or RTMPS, proto 'rtmp'; HLS, proto 'hls') uses
+    cert_file/key_file, or None for no change.
+
+    `managed` is the set of paths the console itself writes there (Caddy's certificate for
+    the stream name and the custom copy); `managed_re` also counts any other path in Caddy's
+    own store for the stream name (the issuer folder changed). A path outside both is the
+    operator's own and stays. Empty lines get wired (RTSP: and encryption turned on; RTMP: the
+    encryption setting is left as the operator set it); lines on another managed path (Let's
+    Encrypt to custom and back) are re-pointed with the encryption setting kept.
+
+    `repoint_only` (HLS, ops #1948): lines that are empty stay empty, so HLS is never switched on
+    here; only lines already on a managed path move. HLS encryption is never changed."""
+    def _ours(p):
+        return p in managed or bool(managed_re and managed_re.match(p))
+    cur_cert = _mediamtx_yml_scalar(txt, proto + 'ServerCert')
+    cur_key = _mediamtx_yml_scalar(txt, proto + 'ServerKey')
+    if (cur_cert and not _ours(cur_cert)) or (cur_key and not _ours(cur_key)):
+        return None
+    if repoint_only and not (cur_cert or cur_key):
+        return None
+    if cur_cert == cert_file and cur_key == key_file:
+        return None
+    enc = _mediamtx_yml_scalar(txt, proto + 'Encryption').lower()
+    enable = (not cur_cert and not cur_key) and enc in ('', 'no', 'false')
+    return _mediamtx_yml_wire_rtsp_tls(txt, cert_file, key_file, enable=enable, proto=proto)
+
+
+def _cert_trusted_for_name(pem, name):
+    """ops #1948: True when this box's own trust store accepts the certificate in `pem` (leaf
+    first, then its chain) for the host name `name`. It is the check Caddy makes of MediaMTX's
+    HLS certificate (the stream name, the system's roots) and the one
+    _mediamtx_remote_editor_tls_probe makes of the editor on a remote host. An uploaded
+    certificate from an internal CA or a Cloudflare Origin one fails it. Public certificates
+    only: no key goes near this."""
+    d = tempfile.mkdtemp(prefix='cert-trust-')
+    try:
+        blocks = re.findall(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', pem or '', re.S)
+        if not blocks or not name:
+            return False
+        leaf, chain = os.path.join(d, 'leaf.pem'), os.path.join(d, 'chain.pem')
+        with open(leaf, 'w') as f:
+            f.write(blocks[0] + '\n')
+        with open(chain, 'w') as f:
+            f.write('\n'.join(blocks) + '\n')
+        r = subprocess.run(['openssl', 'verify', '-verify_hostname', name, '-untrusted', chain, leaf],
+                           capture_output=True, text=True, timeout=20)
+        return r.returncode == 0
+    except Exception:
+        return False
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _mediamtx_active_for(seconds=10, settle=3):
+    """True when mediamtx is active and still active `settle` seconds later (a crash-looping
+    unit reads active for an instant between restarts, ops #313)."""
+    def _on():
+        return (subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
+                               capture_output=True, text=True, timeout=15
+                               ).stdout or '').strip() == 'active'
+    for _ in range(max(1, int(seconds))):
+        time.sleep(1)
+        if _on():
+            time.sleep(settle)
+            return _on()
+    return False
+
+
+def _mediamtx_custom_cert_copy_write(cert_pem, key_pem, owner):
+    """Write MediaMTX's own copy of the custom certificate: dir 0750 and files 0600, all
+    owned by the account that runs MediaMTX. Raises on failure."""
+    _makedirs_priv(_MEDIAMTX_CUSTOM_CERT_DIR)
+    _write_priv(_MEDIAMTX_CUSTOM_KEY, key_pem, perm=0o600)
+    _write_priv(_MEDIAMTX_CUSTOM_CERT, cert_pem, perm=0o600)
+    for _argv in (['chown', f'{owner}:{owner}', _MEDIAMTX_CUSTOM_CERT_DIR],
+                  ['chmod', '750', _MEDIAMTX_CUSTOM_CERT_DIR],
+                  ['chown', '-h', f'{owner}:{owner}', _MEDIAMTX_CUSTOM_KEY, _MEDIAMTX_CUSTOM_CERT]):
+        _r = subprocess.run(_sudo_wrap(_argv), capture_output=True, text=True, timeout=30)
+        if _r.returncode != 0:
+            raise RuntimeError('%s failed: %s' % (' '.join(_argv[:2]), (_r.stderr or '').strip()[:160]))
+
+
+def _mediamtx_converge_rtsp_tls(plog=None):
+    """ops #1933: make RTSPS (8322) on the local MediaMTX use the certificate this box serves.
+
+    Custom Certificate mode: the uploaded certificate, as MediaMTX's own copy. Automatic mode:
+    Caddy's certificate for the stream name, once it exists. Returns a status string that
+    starts with `wired`, `already`, `waiting`, `skipped` or `failed`. Never raises.
+
+    Only the RTSP and RTMP lines change, only when they are empty or on a path this code wrote
+    (and, ops #1948, HLS lines that are already on such a path; empty HLS lines stay empty), and
+    MediaMTX is restarted only when something changed. If it does not come back, the old
+    config and copy are put back and MediaMTX is restarted. Split-server (remote) MediaMTX is
+    handled by _mediamtx_converge_remote_custom_tls."""
+    _log = plog or (lambda m: print(m, flush=True))
+    yml = '/usr/local/etc/mediamtx.yml'
+    try:
+        if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(yml):
+            return 'skipped: MediaMTX is not installed here'
+        settings = load_settings()
+        if not (settings.get('fqdn') or '').strip():
+            return 'skipped: no domain, so no certificate to use'
+        if _get_module_deployment_config(settings, 'mediamtx_deployment').get('target_mode') == 'remote':
+            return 'skipped: MediaMTX runs on a remote host'
+        mtx_domain = _get_service_domain(settings, 'mediamtx')
+        if not mtx_domain:
+            return 'skipped: no stream name'
+        cur = _read_own_or_priv(yml)
+
+        cert_base = _caddy_acme_cert_base(mtx_domain)
+        cert_dir = f'{cert_base}/{mtx_domain}'
+        acme_cert, acme_key = f'{cert_dir}/{mtx_domain}.crt', f'{cert_dir}/{mtx_domain}.key'
+        managed = {acme_cert, acme_key, _MEDIAMTX_CUSTOM_CERT, _MEDIAMTX_CUSTOM_KEY}
+        # ops #1948: a line left on Caddy's store under another issuer folder (Let's Encrypt, then
+        # ZeroSSL) is the console's too, not the operator's.
+        managed_re = re.compile(r'^%s/[^/]+/%s/%s\.(crt|key)$' % (
+            re.escape(cert_base.rstrip('/').rsplit('/', 1)[0]),
+            re.escape(mtx_domain), re.escape(mtx_domain)))
+
+        custom = (settings.get('ssl_mode') or '') == 'custom'
+        cert_pem = key_pem = old_cert = old_key = None
+        if custom:
+            src_cert, src_key = _custom_cert_paths()
+            if not (os.path.exists(src_cert) and os.path.exists(src_key)):
+                return 'skipped: no custom certificate is stored on this box'
+            if not any(_cert_name_matches(n, mtx_domain) for n in _extract_cert_names(src_cert)):
+                return f'skipped: the custom certificate does not cover {mtx_domain}'
+            if subprocess.run(['openssl', 'x509', '-checkend', '0', '-noout', '-in', src_cert],
+                              capture_output=True, timeout=10).returncode != 0:
+                return 'skipped: the custom certificate has expired'
+            want_cert, want_key = _MEDIAMTX_CUSTOM_CERT, _MEDIAMTX_CUSTOM_KEY
+            cert_pem, key_pem = _read_own_or_priv(src_cert), _read_own_or_priv(src_key)
+            try:
+                old_cert, old_key = _read_priv(want_cert), _read_priv(want_key)
+            except Exception:
+                old_cert = old_key = ''
+            copy_changed = ((old_cert or '').strip() != (cert_pem or '').strip()
+                            or (old_key or '').strip() != (key_pem or '').strip())
+        else:
+            if not _caddy_cert_pair_ready(acme_cert, acme_key):
+                return 'waiting: Caddy has not issued the stream certificate yet'
+            # An old certificate can stay in Caddy's store after a switch to custom and back.
+            # Never move RTSPS from a valid custom copy onto an expired one.
+            if subprocess.run(['openssl', 'x509', '-checkend', '0', '-noout'],
+                              input=_read_priv(acme_cert), capture_output=True, text=True,
+                              timeout=10).returncode != 0:
+                return 'waiting: the stream certificate in Caddy has expired, a new one is coming'
+            want_cert, want_key = acme_cert, acme_key
+            copy_changed = False
+
+        # RTSPS (8322) and RTMPS (1936) take the same certificate. RTMP encryption stays as the
+        # operator set it: only the missing certificate is the console's to fix.
+        new_yml = _mediamtx_rtsp_tls_plan(cur, want_cert, want_key, managed, proto='rtsp',
+                                          managed_re=managed_re)
+        _rtmp_yml = _mediamtx_rtsp_tls_plan(new_yml if new_yml is not None else cur,
+                                            want_cert, want_key, managed, proto='rtmp',
+                                            managed_re=managed_re)
+        if _rtmp_yml is not None:
+            new_yml = _rtmp_yml
+        # ops #1948: HLS lines that are already on a path the console manages follow the
+        # certificate too. After Let's Encrypt, then Custom, they kept the old Let's Encrypt
+        # files, which Caddy no longer renews: Caddy then refuses MediaMTX's HLS certificate
+        # once it expires and video stops. Empty HLS lines stay empty (HLS is never switched on
+        # here) and hlsEncryption is never changed. Caddy checks this certificate against the
+        # stream name, so an uploaded one this box does not trust is not put there.
+        _hls_trusted = (not custom) or _cert_trusted_for_name(cert_pem, mtx_domain)
+        if custom and copy_changed and not _hls_trusted \
+                and _mediamtx_yml_scalar(cur, 'hlsServerCert') == want_cert:
+            return ('skipped: the new certificate is not one this box trusts for %s, and HLS '
+                    'reads the current copy' % mtx_domain)
+        _hls_yml = _mediamtx_rtsp_tls_plan(new_yml if new_yml is not None else cur,
+                                           want_cert, want_key, managed, proto='hls',
+                                           repoint_only=True, managed_re=managed_re)
+        _hls_moved = False
+        if _hls_yml is not None and _hls_trusted:
+            new_yml, _hls_moved = _hls_yml, True
+        elif _hls_yml is not None:
+            _log('HLS keeps its current certificate: the uploaded one is not trusted by this box '
+                 'for %s, so Caddy could not use it (HLS certificate not moved)' % mtx_domain)
+        _on_copy = any(_mediamtx_yml_scalar(cur, _k) == want_cert
+                       for _k in ('rtspServerCert', 'rtmpServerCert', 'hlsServerCert'))
+        if new_yml is None and not (custom and copy_changed and _on_copy):
+            return 'already'
+        owner = _mediamtx_owner()
+
+        # 1. read access / the copy BEFORE the config flip: MediaMTX exits on an unreadable cert
+        if custom:
+            _mediamtx_custom_cert_copy_write(cert_pem, key_pem, owner)
+        else:
+            _grant_caddy_cert_read(cert_base, cert_dir, acme_cert, acme_key)
+            subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=30)
+
+        # 2. write the config and read it back
+        if new_yml is not None:
+            _write_priv(yml, new_yml)
+            _mediamtx_chown_yml(yml)
+            _back = _read_priv(yml)
+            if any(_mediamtx_yml_scalar(new_yml, _k) != _mediamtx_yml_scalar(_back, _k)
+                   for _k in ('rtspServerCert', 'rtspServerKey', 'rtmpServerCert', 'rtmpServerKey',
+                              'hlsServerCert', 'hlsServerKey')):
+                _write_priv(yml, cur)
+                _mediamtx_chown_yml(yml)
+                return 'failed: mediamtx.yml could not be written, left as it was'
+
+        # 3. restart, and check it came back
+        subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True, timeout=60)
+        if _mediamtx_active_for(10):
+            _log('MediaMTX RTSPS (8322) and RTMPS (1936) now use the %s certificate' %
+                 ('custom' if custom else 'Caddy'))
+            if _hls_moved:
+                _log('MediaMTX HLS certificate lines moved to the %s certificate' %
+                     ('custom' if custom else 'Caddy'))
+            return 'wired'
+
+        # 4. roll back: a box with working video must not be left with a dead MediaMTX
+        if new_yml is not None:
+            _write_priv(yml, cur)
+            _mediamtx_chown_yml(yml)
+        if custom and copy_changed and old_cert and old_key:
+            _mediamtx_custom_cert_copy_write(old_cert, old_key, owner)
+        subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True, timeout=60)
+        _log('⚠ MediaMTX did not start with RTSPS wired: config put back and MediaMTX restarted. '
+             'RTSPS stays off; video is as it was.')
+        return 'failed: MediaMTX did not start with the certificate, rolled back'
+    except Exception as _e:
+        try:
+            _log(f'⚠ MediaMTX RTSPS certificate converge error (non-fatal): {_e}')
+        except Exception:
+            pass
+        return f'failed: {_e}'
+
+
 # The remote MediaMTX unit runs as takwerx: it must read the cert AND key; nobody else may.
 _MEDIAMTX_REMOTE_CERT_PERMS = (
     'chown root:takwerx /etc/mediamtx/certs/stream.crt /etc/mediamtx/certs/stream.key && '
     'chmod 640 /etc/mediamtx/certs/stream.crt /etc/mediamtx/certs/stream.key'
 )
+
+
+# ── ops #1948: a remote MediaMTX host in Custom Certificate mode ──────────────────────
+# The deploy and the daily cert-sync copy only Caddy's own (ACME) certificate to the host, and in
+# custom mode Caddy issues none: RTSPS (8322) and RTMPS (1936) on the host stayed off, and a box
+# that had been on Let's Encrypt first kept getting an old Let's Encrypt certificate every day.
+# Here the uploaded certificate goes to the same two files the Let's Encrypt flow uses on the host
+# (/etc/mediamtx/certs/stream.crt and .key, group takwerx 0640), so the web editor there and every
+# line of mediamtx.yml that already reads them follow it. Same rules as the local converge
+# (_mediamtx_converge_rtsp_tls): only empty lines or lines on those files change, a line on an
+# operator's own path stays, one restart only when something changed, and if MediaMTX does not
+# come back the old files and config are put back.
+_MEDIAMTX_REMOTE_CERT = '/etc/mediamtx/certs/stream.crt'
+_MEDIAMTX_REMOTE_KEY = '/etc/mediamtx/certs/stream.key'
+_MEDIAMTX_CERT_SYNC_UNIT = '/etc/systemd/system/mediamtx-cert-sync.timer'
+
+# One answer: the host's mediamtx.yml and the checksums of the two certificate files.
+_MEDIAMTX_REMOTE_STATE_SH = (
+    "echo '##YML##'; cat /usr/local/etc/mediamtx.yml 2>/dev/null; "
+    "echo '##SHA##'; sha256sum /etc/mediamtx/certs/stream.crt /etc/mediamtx/certs/stream.key 2>/dev/null; "
+    "echo '##END##'"
+)
+
+# Runs as root on the host, after the console staged /tmp/mediamtx_stream.crt, .key and (when the
+# config changes) /tmp/mediamtx.yml. R=1 restarts MediaMTX (a line reads these files), R=0 only
+# replaces the files (only the web editor reads them; it picks a changed file up by itself).
+# Prints MTX_CUSTOM_OK=1 when MediaMTX is still up three seconds after the restart, else puts the
+# old files and config back and prints MTX_CUSTOM_OK=0.
+_MEDIAMTX_REMOTE_CUSTOM_APPLY_SH = (
+    'D=/etc/mediamtx/certs; Y=/usr/local/etc/mediamtx.yml; B=$D/.pre-custom; '
+    'rm -rf $B; mkdir -p $D $B; chmod 700 $B; '
+    'HAD=0; if [ -f $D/stream.crt ] && [ -f $D/stream.key ]; then HAD=1; cp -p $D/stream.crt $D/stream.key $B/; fi; '
+    '[ -f $Y ] && cp -p $Y $B/mediamtx.yml; '
+    'mv /tmp/mediamtx_stream.key $D/stream.key && mv /tmp/mediamtx_stream.crt $D/stream.crt '
+    '|| { rm -rf $B; echo MTX_CUSTOM_OK=0; exit 0; }; '
+    + _MEDIAMTX_REMOTE_CERT_PERMS + '; '
+    'command -v restorecon >/dev/null 2>&1 && restorecon -R $D 2>/dev/null; '
+    'if [ -f /tmp/mediamtx.yml ]; then cat /tmp/mediamtx.yml > $Y; rm -f /tmp/mediamtx.yml; fi; '
+    'if [ "$R" = 0 ]; then rm -rf $B; echo MTX_CUSTOM_OK=1; exit 0; fi; '
+    'systemctl restart mediamtx; '
+    'OK=0; for I in 1 2 3 4 5 6 7 8 9 10; do sleep 1; '
+    '[ "$(systemctl is-active mediamtx 2>/dev/null)" = active ] && { OK=1; break; }; done; '
+    'if [ $OK = 1 ]; then sleep 3; [ "$(systemctl is-active mediamtx 2>/dev/null)" = active ] || OK=0; fi; '
+    'if [ $OK = 1 ]; then rm -rf $B; echo MTX_CUSTOM_OK=1; exit 0; fi; '
+    'if [ $HAD = 1 ]; then cp -p $B/stream.crt $B/stream.key $D/; else rm -f $D/stream.crt $D/stream.key; fi; '
+    '[ -f $B/mediamtx.yml ] && cat $B/mediamtx.yml > $Y; '
+    'systemctl restart mediamtx; rm -rf $B; echo MTX_CUSTOM_OK=0'
+)
+
+
+def _mediamtx_remote_state_parse(out):
+    """(mediamtx.yml text, {path: sha256}) from _MEDIAMTX_REMOTE_STATE_SH's answer, or None."""
+    m = re.search(r'##YML##\n(.*?)##SHA##\n(.*?)##END##', out or '', re.S)
+    if not m:
+        return None
+    sums = {}
+    for line in m.group(2).splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and re.fullmatch(r'[0-9a-f]{64}', parts[0]):
+            sums[parts[1].strip()] = parts[0]
+    return m.group(1), sums
+
+
+def _mediamtx_cert_sync_timer(enable):
+    """Turn the daily Let's Encrypt sync to the remote MediaMTX host (mediamtx-cert-sync.timer)
+    on or off. Off in Custom Certificate mode: it would put the old Let's Encrypt certificate
+    over the uploaded one each day. True when the timer exists and is now as asked. A box
+    with no remote deploy has no timer, and nothing happens."""
+    try:
+        if not os.path.exists(_MEDIAMTX_CERT_SYNC_UNIT):
+            return False
+        r = _run_priv_chain([['systemctl', 'enable' if enable else 'disable', '--now',
+                              'mediamtx-cert-sync.timer']], 'and', timeout=60)
+        return bool(r is not None and r.returncode == 0)
+    except Exception:
+        return False
+
+
+def _mediamtx_converge_remote_custom_tls(plog=None):
+    """ops #1948: MediaMTX on a REMOTE host in Custom Certificate mode uses the uploaded
+    certificate for RTSPS (8322) and RTMPS (1936). Returns a status string that starts with
+    `wired`, `already`, `skipped` or `failed`. Never raises.
+
+    Called by the remote deploy (step 8), at console start (so Update Now heals a box with no
+    clicks), after a certificate is uploaded or replaced, and by nothing else. Automatic mode is
+    not handled here (the deploy and the daily sync do it).
+
+    Guards, each one a customer state:
+      - the certificate must cover the stream name and not be expired;
+      - Caddy checks the host's certificate for HLS and (once switched) for the web editor, so
+        when either reads the certificate on the host and this box would not trust the uploaded
+        one (an internal CA, a Cloudflare Origin certificate), nothing is replaced;
+      - a mediamtx.yml line on the operator's own path is never changed;
+      - MediaMTX restarts only when its config or a file it reads changed, and a start that
+        fails puts the old files and config back (the host script does it, on the host)."""
+    _log = plog or (lambda m: print(m, flush=True))
+    try:
+        settings = load_settings()
+        cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
+        host = ((cfg.get('remote') or {}).get('host') or '').strip()
+        if cfg.get('target_mode') != 'remote' or not host or not cfg.get('deployed'):
+            return 'skipped: MediaMTX does not run on a remote host here'
+        if (settings.get('ssl_mode') or '') != 'custom':
+            return 'skipped: not in Custom Certificate mode'
+        if not (settings.get('fqdn') or '').strip():
+            return 'skipped: no domain, so no certificate to use'
+        name = _get_service_domain(settings, 'mediamtx')
+        if not name:
+            return 'skipped: no stream name'
+        src_cert, src_key = _custom_cert_paths()
+        if not (os.path.exists(src_cert) and os.path.exists(src_key)):
+            return 'skipped: no custom certificate is stored on this box'
+        if not any(_cert_name_matches(n, name) for n in _extract_cert_names(src_cert)):
+            return f'skipped: the custom certificate does not cover {name}'
+        if subprocess.run(['openssl', 'x509', '-checkend', '0', '-noout', '-in', src_cert],
+                          capture_output=True, timeout=10).returncode != 0:
+            return 'skipped: the custom certificate has expired'
+        cert_pem, key_pem = _read_own_or_priv(src_cert), _read_own_or_priv(src_key)
+        trusted = _cert_trusted_for_name(cert_pem, name)
+
+        # The daily sync sends Caddy's Let's Encrypt certificate to the host. In custom mode
+        # that would be an old one over the uploaded one.
+        _mediamtx_cert_sync_timer(False)
+
+        ok, out = _module_run_root(cfg, _MEDIAMTX_REMOTE_STATE_SH, timeout=60)
+        state = _mediamtx_remote_state_parse(out) if ok else None
+        if state is None:
+            return 'failed: could not read the remote host (will try again at the next console start)'
+        yml_txt, sums = state
+        if not yml_txt.strip():
+            return 'skipped: no mediamtx.yml on the remote host yet'
+
+        managed = {_MEDIAMTX_REMOTE_CERT, _MEDIAMTX_REMOTE_KEY}
+        hls_reads = (_mediamtx_yml_scalar(yml_txt, 'hlsEncryption').lower() in ('yes', 'true')
+                     and _mediamtx_yml_scalar(yml_txt, 'hlsServerCert') in managed)
+        if (hls_reads or _mediamtx_remote_editor_tls(settings)) and not trusted:
+            _log(f'⚠ The uploaded certificate is not one this box trusts for {name}. Caddy checks the '
+                 f'certificate on {host} for HLS or the web editor, so it is not copied there '
+                 '(video would stop). RTSPS keeps what it has.')
+            return f'skipped: the custom certificate is not trusted for {name} and Caddy reads the host certificate'
+
+        new_yml = _mediamtx_rtsp_tls_plan(yml_txt, _MEDIAMTX_REMOTE_CERT, _MEDIAMTX_REMOTE_KEY,
+                                          managed, proto='rtsp')
+        _rtmp = _mediamtx_rtsp_tls_plan(new_yml if new_yml is not None else yml_txt,
+                                        _MEDIAMTX_REMOTE_CERT, _MEDIAMTX_REMOTE_KEY, managed, proto='rtmp')
+        if _rtmp is not None:
+            new_yml = _rtmp
+        sha = lambda t: hashlib.sha256((t or '').encode()).hexdigest()
+        copy_changed = (sums.get(_MEDIAMTX_REMOTE_CERT) != sha(cert_pem)
+                        or sums.get(_MEDIAMTX_REMOTE_KEY) != sha(key_pem))
+        if new_yml is None and not copy_changed:
+            return 'already'
+        final = new_yml if new_yml is not None else yml_txt
+        reads = any(_mediamtx_yml_scalar(final, k) in managed
+                    for k in ('rtspServerCert', 'rtmpServerCert', 'hlsServerCert'))
+        restart = new_yml is not None or (copy_changed and reads)
+
+        _mediamtx_remote_clear_staging(cfg)
+        stage = tempfile.mkdtemp(prefix='mtx-ccert-')
+        staged_ok = False
+        try:
+            def _put(fname, text, remote_path):
+                lp = os.path.join(stage, fname)
+                fd = os.open(lp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, 'w') as f:
+                    f.write(text)
+                return _module_copy(cfg, lp, remote_path)[0]
+            staged_ok = (_put('stream.crt', cert_pem, '/tmp/mediamtx_stream.crt')
+                         and _put('stream.key', key_pem, '/tmp/mediamtx_stream.key')
+                         and (new_yml is None or _put('mediamtx.yml', new_yml, '/tmp/mediamtx.yml')))
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        if not staged_ok:
+            _mediamtx_remote_clear_staging(cfg)
+            return 'failed: could not copy the certificate to the remote host'
+        ok, out = _module_run_root(cfg, 'R=%d; %s' % (1 if restart else 0, _MEDIAMTX_REMOTE_CUSTOM_APPLY_SH),
+                                   timeout=120)
+        if ok and 'MTX_CUSTOM_OK=1' in (out or ''):
+            _log(f'MediaMTX on {host}: RTSPS (8322) and RTMPS (1936) now use the custom certificate')
+            return 'wired'
+        _mediamtx_remote_clear_staging(cfg)
+        _log(f'⚠ MediaMTX on {host} did not start with the custom certificate: the old files and '
+             'config were put back. Video is as it was.')
+        return 'failed: MediaMTX on the host did not start with the certificate, rolled back'
+    except Exception as _e:
+        try:
+            _log(f'⚠ Remote MediaMTX custom certificate error (non-fatal): {_e}')
+        except Exception:
+            pass
+        return f'failed: {_e}'
+
+
+def _mediamtx_remote_cert_sync_install(deploy_cfg, host, mtx_domain, plog):
+    """Install the daily sync of Caddy's stream certificate to the remote MediaMTX host: the
+    Guard Dog script (mediamtx-cert-sync.sh, filled in with the host and the SSH login) and its
+    systemd timer, enabled. The remote deploy runs it after it copied Caddy's certificate;
+    ops #1948 also runs it on the switch from Custom Certificate mode back to automatic, for a
+    host that was deployed in custom mode and so never got the timer. Returns True when the
+    timer is installed and enabled."""
+    rcfg = deploy_cfg.get('remote', {})
+    ssh_user = rcfg.get('ssh_user', 'root')
+    ssh_port = int(rcfg.get('ssh_port', 22))
+    ssh_key = (rcfg.get('ssh_key_path') or '').strip()
+    ssh_key_expanded = os.path.expanduser(ssh_key) if ssh_key else ''
+    if not (ssh_key_expanded and os.path.exists(ssh_key_expanded)):
+        ssh_key_expanded = ''
+    # ops #645 W2 part 2b: scripts/guarddog/mediamtx-cert-sync.sh. The console
+    # names the domain and where to send; root's script finds the cert and key
+    # in Caddy's store itself (it used to get both paths from here, so a console
+    # foothold could make root send any file to any host).
+    _makedirs_priv('/opt/tak-guarddog', exist_ok=True)
+    try:
+        _gd_install_script('mediamtx-cert-sync.sh', _gd_template('mediamtx-cert-sync.sh'), {
+            'MTX_DOMAIN_PLACEHOLDER': mtx_domain,
+            'MTX_HOST_PLACEHOLDER': str(host),
+            'MTX_USER_PLACEHOLDER': str(ssh_user),
+            'MTX_PORT_PLACEHOLDER': str(ssh_port),
+            'MTX_KEYFILE_PLACEHOLDER': ssh_key_expanded,
+        })
+    except BrokerError as _cs_e:
+        plog(f"⚠ Cert renewal sync not installed: {_cs_e}")
+        plog("  The cert was copied now; Deploy again after a renewal to copy it again")
+        return False
+    svc = "[Unit]\nDescription=Sync MediaMTX SSL certs to remote host\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/mediamtx-cert-sync.sh\n"
+    timer = "[Unit]\nDescription=Sync MediaMTX certs daily\n\n[Timer]\nOnCalendar=daily\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+    _write_priv('/etc/systemd/system/mediamtx-cert-sync.service', svc)
+    _write_priv('/etc/systemd/system/mediamtx-cert-sync.timer', timer)
+    _run_priv_chain([['systemctl', 'daemon-reload'], ['systemctl', 'enable', '--now', 'mediamtx-cert-sync.timer']], 'and')
+    plog("✓ Cert renewal sync timer installed (daily)")
+    return True
+
+
+def _mediamtx_remote_back_to_automatic(plog=None, wait_s=120, install_missing=False):
+    """ops #1948: Custom Certificate mode ended (switch back to automatic) on a box with MediaMTX
+    on a remote host. Turn the daily sync of Caddy's certificate back on, and once Caddy has
+    issued the stream certificate run it once, so the host stops using the uploaded certificate
+    (which is never renewed here). Safe to call on every console start in automatic mode: the
+    timer is only touched when it is off. `install_missing` (the switch itself, not a console
+    start): a host deployed in custom mode has no timer at all, so it is installed. Returns
+    'skipped...', 'synced', 'waiting' or 'failed...'."""
+    _log = plog or (lambda m: print(m, flush=True))
+    try:
+        settings = load_settings()
+        cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
+        host = ((cfg.get('remote') or {}).get('host') or '').strip()
+        if cfg.get('target_mode') != 'remote' or not host or not cfg.get('deployed'):
+            return 'skipped: no remote MediaMTX'
+        if (settings.get('ssl_mode') or '') == 'custom':
+            return 'skipped: still in Custom Certificate mode'
+        name = _get_service_domain(settings, 'mediamtx') if (settings.get('fqdn') or '').strip() else ''
+        if not name:
+            return 'skipped: no domain, so no stream certificate'
+        if not os.path.exists(_MEDIAMTX_CERT_SYNC_UNIT):
+            if not install_missing:
+                return 'skipped: no daily sync on this box'
+            # Deployed in custom mode: the host never got the daily sync. Install it, or the
+            # uploaded certificate on the host is never replaced by Caddy's and runs out.
+            if not _mediamtx_remote_cert_sync_install(cfg, host, name, _log):
+                return 'failed: the daily sync could not be installed'
+        else:
+            was_on = subprocess.run(_sudo_wrap(['systemctl', 'is-enabled', 'mediamtx-cert-sync.timer']),
+                                    capture_output=True, text=True, timeout=15).returncode == 0
+            if was_on:
+                return 'skipped: the daily sync is already on'
+            if not _mediamtx_cert_sync_timer(True):
+                return 'failed: could not turn the daily sync on'
+        base = _caddy_acme_cert_base(name)
+        crt, key = f'{base}/{name}/{name}.crt', f'{base}/{name}/{name}.key'
+        for _ in range(max(1, int(wait_s / 5))):
+            if _caddy_cert_pair_ready(crt, key):
+                subprocess.run(_sudo_wrap(['systemctl', 'start', 'mediamtx-cert-sync.service']),
+                               capture_output=True, timeout=120)
+                _log(f'Caddy certificate for {name} sent to {host} (custom certificate mode ended)')
+                return 'synced'
+            time.sleep(5)
+        return 'waiting'
+    except Exception as _e:
+        try:
+            _log(f'⚠ Remote MediaMTX certificate sync after custom mode (non-fatal): {_e}')
+        except Exception:
+            pass
+        return f'failed: {_e}'
 
 
 # ops #891: the remote web editor runs as takwerx. At import it makes
@@ -56892,7 +58470,8 @@ _MEDIAMTX_REMOTE_DEPS_SH = (
     'EL=$(rpm -E %rhel 2>/dev/null); case "$EL" in ""|*[!0-9]*) EL=9;; esac; '
     '$S dnf install -y epel-release dnf-plugins-core >/dev/null 2>&1; '
     'if ! rpm -q epel-release >/dev/null 2>&1; then '
-    '$S dnf install -y "https://dl.fedoraproject.org/pub/epel/epel-release-latest-$EL.noarch.rpm" >/dev/null 2>&1; '
+    # ops #1872: key imported (fingerprint checked) and --setopt=localpkg_gpgcheck=1, never a bare URL install.
+    + _vendor_rpm_install_sh('epel', '$EL', S='$S ') + ' >/dev/null 2>&1; ' +
     '$S dnf install -y dnf-plugins-core >/dev/null 2>&1; fi; '
     '$S dnf config-manager --set-enabled crb >/dev/null 2>&1 || '
     '$S dnf config-manager --set-enabled powertools >/dev/null 2>&1; '
@@ -57017,8 +58596,10 @@ def _run_mediamtx_deploy_remote(settings, deploy_cfg, plog):
     # falling through to "install it anyway", which is the only behaviour worth having.
     # restorecon relabels the binary to bin_t on RHEL/SELinux (mv from /tmp keeps
     # tmp_t → systemd 203/EXEC); no-op on Debian (|| true).
-    cmd = (
-        f'cd /tmp && rm -f {tarball} checksums.sha256 && '
+    # ops #1871: the whole step runs in a new private folder (root's, mktemp -d), and the
+    # program is put in place with install(1): a new root:root 0755 file, whatever owner and
+    # mode the tarball carries.
+    cmd = _mediamtx_in_remote_workdir(
         f'wget -q -O {tarball} "{url}" && '
         f'wget -q -O checksums.sha256 "{sums_url}" && '
         # Upstream writes binary-mode lines (`<hash> *<file>`): match either separator, or
@@ -57027,9 +58608,8 @@ def _run_mediamtx_deploy_remote(settings, deploy_cfg, plog):
         # ops #890: extract ONLY the binary. The tarball also holds mediamtx.yml and LICENSE; run as
         # root they were left behind in /tmp, root-owned, and the next scp of our own mediamtx.yml
         # (as a non-root SSH user) died with "Permission denied" at Step 4.
-        f'tar -xzf {tarball} mediamtx && mv -f mediamtx /usr/local/bin/ && chmod +x /usr/local/bin/mediamtx && '
-        f'(restorecon /usr/local/bin/mediamtx 2>/dev/null || chcon -t bin_t /usr/local/bin/mediamtx 2>/dev/null || true) && '
-        f'rm -f {tarball} checksums.sha256'
+        f'tar -xzf {tarball} mediamtx && install -m 0755 -o root -g root mediamtx /usr/local/bin/mediamtx && '
+        f'(restorecon /usr/local/bin/mediamtx 2>/dev/null || chcon -t bin_t /usr/local/bin/mediamtx 2>/dev/null || true)'
     )
     ok, out = _module_run_root(deploy_cfg, cmd, timeout=120, log_fn=plog)
     if not ok:
@@ -57175,9 +58755,11 @@ paths:
     # Web editor: clone on remote and install (ops #890: every step below that writes under /opt,
     # /etc, /usr or starts a unit runs as root, `sudo -n` for a non-root SSH user)
     _module_run_root(deploy_cfg, 'mkdir -p /opt/mediamtx-webeditor', timeout=10)
-    ok, _clone_out = _module_run_root(deploy_cfg, 'rm -rf /tmp/mediamtx_editor_clone && ' + _mediamtx_editor_clone_cmd('/tmp/mediamtx_editor_clone'), timeout=90)
+    # ops #1871: clone, check and copy in ONE root command, inside its own new private folder.
+    ok, _clone_out = _module_run_root(deploy_cfg, _mediamtx_in_remote_workdir(
+        _mediamtx_editor_clone_cmd('clone') + ' && '
+        'cp clone/config-editor/mediamtx_config_editor.py /opt/mediamtx-webeditor/'), timeout=90)
     if ok:
-        _module_run_root(deploy_cfg, 'cp /tmp/mediamtx_editor_clone/config-editor/mediamtx_config_editor.py /opt/mediamtx-webeditor/ 2>/dev/null; rm -rf /tmp/mediamtx_editor_clone', timeout=15)
         # Remote: bind Flask webedit to 0.0.0.0 so Caddy on the console can reach it.
         # Port 5080 will be UFW source-scoped to the console IP only (Step 6/7).
         _module_run_root(deploy_cfg, "sed -i 's/port=5000/port=5080/' /opt/mediamtx-webeditor/mediamtx_config_editor.py 2>/dev/null; sed -i 's/9997/9898/g' /opt/mediamtx-webeditor/mediamtx_config_editor.py 2>/dev/null", timeout=10)
@@ -57417,7 +58999,17 @@ paths:
     plog("")
     plog("━━━ Step 8/8: SSL Certificates (remote) ━━━")
     ssl_ok = False
-    if mtx_domain:
+    if mtx_domain and (settings.get('ssl_mode') or '') == 'custom':
+        # ops #1948: Caddy issues no certificate in custom mode, so there is nothing to wait for or
+        # copy from its store. The uploaded certificate goes to the host instead (RTSPS and RTMPS).
+        plog("  Custom certificate mode: copying your uploaded certificate to the remote host")
+        _res = _mediamtx_converge_remote_custom_tls(plog)
+        if _res.startswith(('wired', 'already')):
+            plog("✓ RTSPS / RTMPS certificate wired on the remote host")
+            ssl_ok = True
+        else:
+            plog(f"  ⚠ RTSPS certificate not wired: {_res}")
+    elif mtx_domain:
         cert_base = _caddy_acme_cert_base(mtx_domain)
         cert_file = f'{cert_base}/{mtx_domain}/{mtx_domain}.crt'
         key_file  = f'{cert_base}/{mtx_domain}/{mtx_domain}.key'
@@ -57477,38 +59069,7 @@ paths:
                 _caddy_regenerate_if_fqdn()
                 plog("✓ Caddy regenerated — /hls-proxy now matches the HTTPS HLS backend")
                 # Create cert-sync script on infra-TAK host for renewals
-                rcfg = deploy_cfg.get('remote', {})
-                ssh_user = rcfg.get('ssh_user', 'root')
-                ssh_port = int(rcfg.get('ssh_port', 22))
-                ssh_key  = (rcfg.get('ssh_key_path') or '').strip()
-                ssh_key_expanded = os.path.expanduser(ssh_key) if ssh_key else ''
-                if not (ssh_key_expanded and os.path.exists(ssh_key_expanded)):
-                    ssh_key_expanded = ''
-                # ops #645 W2 part 2b: scripts/guarddog/mediamtx-cert-sync.sh. The console
-                # names the domain and where to send; root's script finds the cert and key
-                # in Caddy's store itself (it used to get both paths from here, so a console
-                # foothold could make root send any file to any host).
-                _makedirs_priv('/opt/tak-guarddog', exist_ok=True)
-                _cs_ok = True
-                try:
-                    _gd_install_script('mediamtx-cert-sync.sh', _gd_template('mediamtx-cert-sync.sh'), {
-                        'MTX_DOMAIN_PLACEHOLDER': mtx_domain,
-                        'MTX_HOST_PLACEHOLDER': str(host),
-                        'MTX_USER_PLACEHOLDER': str(ssh_user),
-                        'MTX_PORT_PLACEHOLDER': str(ssh_port),
-                        'MTX_KEYFILE_PLACEHOLDER': ssh_key_expanded,
-                    })
-                except BrokerError as _cs_e:
-                    _cs_ok = False
-                    plog(f"⚠ Cert renewal sync not installed: {_cs_e}")
-                    plog("  The cert was copied now; Deploy again after a renewal to copy it again")
-                if _cs_ok:
-                    svc = "[Unit]\nDescription=Sync MediaMTX SSL certs to remote host\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/mediamtx-cert-sync.sh\n"
-                    timer = "[Unit]\nDescription=Sync MediaMTX certs daily\n\n[Timer]\nOnCalendar=daily\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
-                    _write_priv('/etc/systemd/system/mediamtx-cert-sync.service', svc)
-                    _write_priv('/etc/systemd/system/mediamtx-cert-sync.timer', timer)
-                    _run_priv_chain([['systemctl', 'daemon-reload'], ['systemctl', 'enable', '--now', 'mediamtx-cert-sync.timer']], 'and')
-                    plog("✓ Cert renewal sync timer installed (daily)")
+                _mediamtx_remote_cert_sync_install(deploy_cfg, host, mtx_domain, plog)
             else:
                 plog("⚠ Failed to copy certs to remote — RTSPS not configured")
         else:
@@ -57589,8 +59150,7 @@ def run_mediamtx_deploy():
             # plugins on their own (both no-ops on clones where the name resolved).
             if subprocess.run(['rpm', '-q', 'epel-release'], capture_output=True).returncode != 0:
                 _el = ((_read_os_release()[0] or '').split('-', 1) + [''])[1].split('.')[0] or '9'
-                subprocess.run(_sudo_wrap(['dnf', 'install', '-y', f'https://dl.fedoraproject.org/pub/epel/epel-release-latest-{_el}.noarch.rpm']),
-                               capture_output=True, text=True, timeout=300)
+                _vendor_rpm_install('epel', _el, log_fn=plog)   # ops #1872: key checked, signature checked
                 subprocess.run(_sudo_wrap(['dnf', 'install', '-y', 'dnf-plugins-core']),
                                capture_output=True, text=True, timeout=300)
                 if subprocess.run(['rpm', '-q', 'epel-release'], capture_output=True).returncode != 0:
@@ -57680,59 +59240,57 @@ def run_mediamtx_deploy():
         tarball = f"mediamtx_v{version}_linux_{mtx_arch}.tar.gz"
         base_url = f"https://github.com/bluenviron/mediamtx/releases/download/v{version}"
         url = f"{base_url}/{tarball}"
-        tmp = '/tmp/mediamtx_install'
-        os.makedirs(tmp, exist_ok=True)
-        r = subprocess.run(['wget', '-q', '-O', os.path.join(tmp, tarball), url],
-                           capture_output=True, text=True, timeout=120)
-        if r.returncode != 0:
-            plog(f"✗ Download failed")
-            mediamtx_deploy_status.update({'running': False, 'error': True})
-            return
-        # v10.1.34: verify against upstream's published checksums before executing it as
-        # root. See the remote path for the full rationale. Fails CLOSED.
-        # Verified in-process with hashlib rather than shelling out to sha256sum: no
-        # shell, nothing to quote, and the comparison is explicit. Fails CLOSED — a
-        # missing checksums file, a missing entry, or a mismatch all abort the install.
+        # ops #1871: a new private work folder for this deploy (mkdtemp: random name, mode
+        # 0700, made by this call), never a fixed name under the shared temp folder.
         try:
-            import hashlib  # not a module-level import in this file
-            rs = subprocess.run(['wget', '-q', '-O', os.path.join(tmp, 'checksums.sha256'),
-                                 f'{base_url}/checksums.sha256'],
-                                capture_output=True, text=True, timeout=60)
-            if rs.returncode != 0:
-                raise RuntimeError('could not fetch upstream checksums.sha256')
-            want = ''
-            with open(os.path.join(tmp, 'checksums.sha256'), 'r') as _cf:
-                for _line in _cf:
-                    _parts = _line.split()
-                    if len(_parts) == 2 and _parts[1].lstrip('*') == tarball:
-                        want = _parts[0].lower()
-                        break
-            if not want:
-                raise RuntimeError(f'{tarball} not listed in upstream checksums.sha256')
-            _h = hashlib.sha256()
-            with open(os.path.join(tmp, tarball), 'rb') as _bf:
-                for _chunk in iter(lambda: _bf.read(1024 * 1024), b''):
-                    _h.update(_chunk)
-            got = _h.hexdigest().lower()
-            if got != want:
-                raise RuntimeError(f'checksum mismatch (expected {want[:16]}…, got {got[:16]}…)')
-        except Exception as _ve:
-            plog(f"✗ REFUSING TO INSTALL — artifact verification failed: {_ve}")
-            plog("  Nothing was changed. The running MediaMTX is untouched.")
+            tmp = tempfile.mkdtemp(prefix='mediamtx-install-')
+        except OSError as _te:
+            plog(f"✗ Could not make a private work folder for the download: {_te}")
+            plog("  Nothing was changed. Check the free space in the temp folder, then press Deploy again.")
             mediamtx_deploy_status.update({'running': False, 'error': True})
             return
-        plog(f"✓ Verified {tarball} against upstream checksums.sha256")
-        subprocess.run(['tar', '-xzf', os.path.join(tmp, tarball), '-C', tmp], capture_output=True)
-        # install(1) reads the /tmp source (broker source-permissive), writes the
-        # allowlisted dest, and sets the mode in one step (replaces mv + chmod).
-        subprocess.run(_sudo_wrap(['install', '-m', '0755', f'{tmp}/mediamtx', '/usr/local/bin/mediamtx']), capture_output=True)
-        # RHEL/SELinux: the binary was downloaded under /tmp (tmp_t) and `mv` preserves
-        # that label, so systemd refuses to exec it → 203/EXEC "Permission denied" and
-        # the service crash-loops. restorecon relabels /usr/local/bin/mediamtx to bin_t
-        # (chcon fallback). No-op on Debian (restorecon/chcon absent → || true).
-        if _distro_family() == 'rhel':
-            _run_priv_chain([['restorecon', '-v', '/usr/local/bin/mediamtx'], ['chcon', '-t', 'bin_t', '/usr/local/bin/mediamtx']], 'or', timeout=30)
-        subprocess.run(f'rm -rf {tmp}', shell=True, capture_output=True)
+        try:
+            r = subprocess.run(['wget', '-q', '-O', os.path.join(tmp, tarball), url],
+                               capture_output=True, text=True, timeout=120)
+            if r.returncode != 0:
+                plog(f"✗ Download failed")
+                mediamtx_deploy_status.update({'running': False, 'error': True})
+                return
+            # v10.1.34: verify against upstream's published checksums before executing it as
+            # root. See the remote path for the full rationale. Fails CLOSED.
+            # Verified in-process with hashlib rather than shelling out to sha256sum: no
+            # shell, nothing to quote, and the comparison is explicit. Fails CLOSED — a
+            # missing checksums file, a missing entry, or a mismatch all abort the install.
+            # The program is unpacked from the same open file that was checked.
+            try:
+                rs = subprocess.run(['wget', '-q', '-O', os.path.join(tmp, 'checksums.sha256'),
+                                     f'{base_url}/checksums.sha256'],
+                                    capture_output=True, text=True, timeout=60)
+                if rs.returncode != 0:
+                    raise RuntimeError('could not fetch upstream checksums.sha256')
+                _mtx_bin = _mediamtx_checked_binary(tmp, tarball)
+            except Exception as _ve:
+                plog(f"✗ REFUSING TO INSTALL — artifact verification failed: {_ve}")
+                plog("  Nothing was changed. The running MediaMTX is untouched.")
+                mediamtx_deploy_status.update({'running': False, 'error': True})
+                return
+            plog(f"✓ Verified {tarball} against upstream checksums.sha256")
+            # install(1) reads the source (broker source-permissive), writes the
+            # allowlisted dest, and sets the mode in one step (replaces mv + chmod).
+            _ir = subprocess.run(_sudo_wrap(['install', '-m', '0755', _mtx_bin, '/usr/local/bin/mediamtx']),
+                                 capture_output=True, text=True)
+            if _ir.returncode != 0:
+                plog(f"✗ Could not install /usr/local/bin/mediamtx: {((_ir.stderr or '') + (_ir.stdout or '')).strip()[-200:]}")
+                mediamtx_deploy_status.update({'running': False, 'error': True})
+                return
+            # RHEL/SELinux: the binary was downloaded under /tmp (tmp_t) and `mv` preserves
+            # that label, so systemd refuses to exec it → 203/EXEC "Permission denied" and
+            # the service crash-loops. restorecon relabels /usr/local/bin/mediamtx to bin_t
+            # (chcon fallback). No-op on Debian (restorecon/chcon absent → || true).
+            if _distro_family() == 'rhel':
+                _run_priv_chain([['restorecon', '-v', '/usr/local/bin/mediamtx'], ['chcon', '-t', 'bin_t', '/usr/local/bin/mediamtx']], 'or', timeout=30)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
         plog(f"✓ MediaMTX v{version} installed to /usr/local/bin/mediamtx")
 
         # Step 4: Write config
@@ -57905,7 +59463,15 @@ WantedBy=multi-user.target
             plog("  No LDAP — using regular MediaMTX editor from repo")
 
         webeditor_src = None
-        clone_dir = '/tmp/mediamtx_editor_clone'
+        # ops #1871: a new private work folder (mkdtemp: random name, mode 0700), removed below.
+        try:
+            clone_root = tempfile.mkdtemp(prefix='mediamtx-editor-')
+        except OSError as _te:
+            plog(f"✗ Could not make a private work folder for the web editor download: {_te}")
+            plog("  Check the free space in the temp folder, then press Deploy again.")
+            mediamtx_deploy_status.update({'running': False, 'error': True})
+            return
+        clone_dir = os.path.join(clone_root, 'clone')
         # v10.1.44 W5: this used to be a single 60s clone with no retry, and the local
         # fallbacks below never fire on a real box (neither mediamtx_config_editor.py nor
         # config-editor/ ships in this repo). So one transient network blip cost the
@@ -57915,8 +59481,8 @@ WantedBy=multi-user.target
         # back to the single-file raw fetch that /api/mediamtx/recovery already uses.
         for _attempt in (1, 2):
             try:
-                subprocess.run(f'rm -rf {clone_dir}', shell=True, capture_output=True)
-                os.makedirs(clone_dir, exist_ok=True)
+                shutil.rmtree(clone_dir, ignore_errors=True)
+                os.mkdir(clone_dir, 0o700)
                 # 90s, matching the remote-target clone at ~app.py:31109. The local path
                 # used to allow only 60s for the identical clone, an asymmetry with no
                 # justification behind it. Retrying twice at 60s gives more TOTAL tolerance
@@ -57948,8 +59514,7 @@ WantedBy=multi-user.target
             # fails the Patch web editor button would fail too, and the log says so below.
             try:
                 import urllib.request as _urlreq
-                os.makedirs(clone_dir, exist_ok=True)
-                _raw_dst = os.path.join(clone_dir, 'mediamtx_config_editor.py')
+                _raw_dst = os.path.join(clone_root, 'mediamtx_config_editor.py')
                 # 90s here too: this fallback exists FOR the slow link, so it must not be
                 # given a tighter budget than the clone it is rescuing.
                 with _urlreq.urlopen(MEDIAMTX_EDITOR_RAW_URL, timeout=90) as _resp:
@@ -58108,10 +59673,7 @@ WantedBy=multi-user.target
             plog("  MediaMTX streaming will work — web editor unavailable until then")
 
         # Clean up clone dir now that copy is done
-        try:
-            subprocess.run(f'rm -rf {clone_dir}', shell=True, capture_output=True)
-        except Exception:
-            pass
+        shutil.rmtree(clone_root, ignore_errors=True)
 
         # Download test video
         test_video_dir = f'{webeditor_dir}/test_videos'
@@ -58289,8 +59851,20 @@ WantedBy=multi-user.target
             cert_base = _caddy_acme_cert_base(mtx_domain)
             cert_file = f'{cert_base}/{mtx_domain}/{mtx_domain}.crt'
             key_file  = f'{cert_base}/{mtx_domain}/{mtx_domain}.key'
-            plog(f"  Waiting for Caddy to issue cert for {mtx_domain}...")
-            for i in range(30):
+            _custom_mode = (settings.get('ssl_mode') or '') == 'custom'
+            if _custom_mode:
+                # ops #1933: Caddy issues no certificate in custom mode, so there is nothing
+                # to wait for. Wire RTSPS (8322) to the uploaded certificate instead. HLS is
+                # not changed: it stays plain on the loopback, behind Caddy.
+                plog("  Custom certificate mode: wiring RTSPS (8322) and RTMPS (1936) to your uploaded certificate")
+                _res = _mediamtx_converge_rtsp_tls(plog)
+                if _res.startswith(('wired', 'already')):
+                    plog("✓ RTSPS / RTMPS certificate wired (HLS is unchanged)")
+                else:
+                    plog(f"  ⚠ RTSPS certificate not wired: {_res}")
+            else:
+                plog(f"  Waiting for Caddy to issue cert for {mtx_domain}...")
+            for i in range(0 if _custom_mode else 30):
                 # v10.1.33: privileged test — os.path.exists() reports Caddy's 0700 cert
                 # dir as "no cert" on every non-root box, so this loop always ran the full
                 # 60s and then declared a live, valid cert missing. See
@@ -58301,7 +59875,9 @@ WantedBy=multi-user.target
                     plog(f"  ⏳ {i * 2}s...")
                 time.sleep(2)
 
-            if _caddy_cert_pair_ready(cert_file, key_file):
+            if _custom_mode:
+                pass                    # handled above (ops #1933)
+            elif _caddy_cert_pair_ready(cert_file, key_file):
                 yml = '/usr/local/etc/mediamtx.yml'
                 # v10.1.33: this was eight `sed -i ... {yml}` calls with shell=True, no
                 # sudo and no return-code check. Every one of them FAILED on non-root:
@@ -59736,11 +61312,12 @@ def _tak_live_trust_entries(cert_dir='/opt/tak/certs/files'):
     ts_path = os.path.join(cert_dir, ts_name)
     cert_pass = _get_tak_cert_password(load_settings())
     try:
-        argv = ['keytool', '-list', '-rfc', '-keystore', ts_path, '-storepass', cert_pass]
+        # ops #1530: no -storepass; keytool reads the password at its prompt from stdin.
+        argv = ['keytool', '-list', '-rfc', '-keystore', ts_path]
         if _tak_is_container():
             # No host keytool on a container box: run it in the TAK container. An argv, no shell.
-            argv = _sudo_wrap(['docker', 'exec', TAK_CONTAINER] + argv)
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+            argv = _sudo_wrap(['docker', 'exec', '-i', TAK_CONTAINER] + argv)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=20, input=(cert_pass or '') + '\n')
     except Exception:
         return None
     if r.returncode != 0:
@@ -61374,7 +62951,11 @@ MEDIA_PORT_SRT=18890
 # diff from v9.12.1 touches no mediamtx.yml, persist.ts or payload.ts. MediaMTX is 1.21.4 in v9.15.x.
 # NOT v9.13.0 to v9.15.0: those images lack libatomic, so Node 26 will not start and cloudtak-media-1
 # restarts with exit 127 (dfpc-coe/media-infra#63). v9.15.1 (2026-11-17) installs it. Still an amd64 + arm64 index.
-MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.15.1'
+# ops #1865: v9.16.0 (2026-12-03) is MediaMTX 1.22.1 (was 1.21.4) and nothing else. Upstream diff from v9.15.1
+# touches only the Dockerfile base-image args, package.json/lock and the changelog; mediamtx.yml, persist.ts and
+# payload.ts are unchanged. It moves the image off the ffmpeg and mbedtls3 versions of v9.15.1 that carry new
+# CVEs and ends the WebRTC audio-reorder panic of 1.22.0. amd64 + arm64 index checked 2026-12-07.
+MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.16.0'
 MEDIA_INFRA_MULTIARCH = True
 
 # ops #110: the postgis image the CloudTAK override pins (wins over CloudTAK's own pin).
@@ -61721,6 +63302,18 @@ def _cloudtak_build_override_yml(settings):
     # host CA bundle. Local only: the bundle path is this box's, like the console cert above.
     media_ca_env, media_ca_vols = ('', '') if _ct_is_remote else _container_ca_trust(node=True)
     media_ca_vol_block = f'    volumes:\n{media_ca_vols}' if media_ca_vols else ''
+    # ops #1813: Go Live's WebRTC (see CLOUDTAK_GOLIVE_MIN_VERSION). MediaMTX answers WHIP on :443
+    # inside the container, published on loopback for Caddy; ICE media on 8189 tcp and udp, public.
+    # Nothing changes for a box whose CloudTAK has no Go Live.
+    if _cloudtak_webrtc_wanted(settings):
+        media_webrtc_env = '      MTX_WEBRTCADDRESS: ":443"\n'
+        media_webrtc_ports = (
+            '    ports:\n'
+            f'      - "127.0.0.1:{CLOUDTAK_WEBRTC_LOOPBACK_PORT}:443"\n'
+            f'      - "{CLOUDTAK_WEBRTC_ICE_PORT}:{CLOUDTAK_WEBRTC_ICE_PORT}/tcp"\n'
+            f'      - "{CLOUDTAK_WEBRTC_ICE_PORT}:{CLOUDTAK_WEBRTC_ICE_PORT}/udp"\n')
+    else:
+        media_webrtc_env = media_webrtc_ports = ''
 
     if _cert_has_docker_san:
         # Validated path: trust the console cert as an extra CA, keep TLS verification on.
@@ -61780,7 +63373,7 @@ services:
 {media_hosts_block}
     environment:
       API_URL: "http://api:5000"
-{media_ca_env}{media_ca_vol_block}  postgis:
+{media_webrtc_env}{media_ca_env}{media_ca_vol_block}{media_webrtc_ports}  postgis:
     # ops #110: infra-TAK pins postgis itself — CloudTAK's 17-3.4-alpine tag is frozen at
     # PostgreSQL 17.0. Same PG major; PostGIS extensions are updated after the swap.
 {postgis_image_line}    environment:
@@ -62008,7 +63601,105 @@ exit 1
 CLOUDTAK_FW_WEB = ((9997, 'tcp'),)
 CLOUDTAK_FW_STREAM = ((18554, 'tcp'), (18554, 'udp'), (11935, 'tcp'), (18890, 'udp'))
 CLOUDTAK_FW_LEGACY_ALLOW = ((5000, 'tcp'), (5002, 'tcp'))
-CLOUDTAK_FW_ALLOW = CLOUDTAK_FW_WEB + CLOUDTAK_FW_STREAM + CLOUDTAK_FW_LEGACY_ALLOW
+
+# ops #1813 (infra-TAK #945): CloudTAK 14.6.0 added "Go Live" (the browser publishes camera video to
+# the media container over WebRTC, WHIP). CloudTAK builds the WHIP address as
+# https://<video host>:<port from MediaMTX's webrtcAddress>/<path>/whip and the browser calls it. Nothing
+# answered: the media container published no WebRTC port, so every Go Live ended "media server unreachable"
+# (the browser reports it as a CORS error because the connection never opened).
+# Fix, on a box that runs a CloudTAK with Go Live (14.6.0 and newer) and has a video name:
+#   - the media container's MediaMTX answers WHIP/WHEP on :443 inside the container (MTX_WEBRTCADDRESS=:443).
+#     CloudTAK then gives out https://<video host>/<path>/whip (443 is the https default, so no port in
+#     the address) and the browser reaches it through Caddy's existing video vhost: no new public web port.
+#   - Caddy sends <video host>/<path>/whip and /whep to the container, published on 127.0.0.1 only.
+#   - the media itself (ICE) needs 8189 open on tcp and udp: the one new public port.
+# A box on an older CloudTAK (the 14.5.2 pin) gets none of this: no override change, no recreate, no port.
+CLOUDTAK_GOLIVE_MIN_VERSION = (14, 6, 0)
+CLOUDTAK_WEBRTC_LOOPBACK_PORT = 18889
+CLOUDTAK_WEBRTC_ICE_PORT = 8189
+CLOUDTAK_FW_WEBRTC = ((8189, 'tcp'), (8189, 'udp'))     # = CLOUDTAK_WEBRTC_ICE_PORT (literal: tests cut CLOUDTAK_FW_* out alone)
+CLOUDTAK_FW_ALLOW = CLOUDTAK_FW_WEB + CLOUDTAK_FW_STREAM + CLOUDTAK_FW_WEBRTC + CLOUDTAK_FW_LEGACY_ALLOW
+CLOUDTAK_STANDALONE_MEDIAMTX_YML = '/usr/local/etc/mediamtx.yml'
+
+
+def _cloudtak_tree_version(cloudtak_dir=None):
+    """(major, minor, patch) of the CloudTAK checkout on this box (api/package.json), or None.
+    Reads one file, never raises: the override is built on every console start."""
+    try:
+        d = cloudtak_dir or os.path.expanduser('~/CloudTAK')
+        with open(os.path.join(d, 'api', 'package.json')) as f:
+            v = str((json.load(f) or {}).get('version') or '')
+        m = re.match(r'(\d+)\.(\d+)\.(\d+)', v)
+        return tuple(int(x) for x in m.groups()) if m else None
+    except Exception:
+        return None
+
+
+def _cloudtak_webrtc_local_video(settings):
+    """True when this box's own Caddy fronts CloudTAK's video name (a local CloudTAK with a domain).
+    That is where the WHIP/WHEP route goes. A remote CloudTAK, or a box with no domain, is unchanged."""
+    try:
+        if _get_cloudtak_deployment_config(settings).get('target_mode') == 'remote':
+            return False
+    except Exception:
+        return False
+    video = (_get_service_domain(settings, 'cloudtak_video') or '').strip()
+    return bool(video and (settings.get('fqdn') or '').strip())
+
+
+def _cloudtak_webrtc_wanted(settings, cloudtak_dir=None):
+    """True when CloudTAK's media container should carry Go Live's WebRTC settings on this box:
+    a local CloudTAK with a video name, a version that has Go Live (14.6.0 and newer), and no stand-alone
+    MediaMTX that already serves WebRTC (it would hold host port 8189 and the media container could not
+    start)."""
+    if not _cloudtak_webrtc_local_video(settings):
+        return False
+    ver = _cloudtak_tree_version(cloudtak_dir)
+    if not ver or ver < CLOUDTAK_GOLIVE_MIN_VERSION:
+        return False
+    try:
+        with open(CLOUDTAK_STANDALONE_MEDIAMTX_YML) as f:
+            if re.search(r'(?m)^webrtc:\s*(yes|true)\b', f.read()):
+                return False
+    except Exception:
+        pass
+    return True
+
+
+def _cloudtak_webrtc_converge(cloudtak_dir, plog):
+    """ops #1813: after a CloudTAK Update that brought Go Live (14.6.0 and newer), open the WebRTC
+    media port and put the WHIP/WHEP route in Caddy. The console-start path does the same on every
+    start; this one is for the Update button, which does not restart the console. A no-op when the box
+    does not want it (older CloudTAK, no video name, remote CloudTAK). Never raises."""
+    try:
+        settings = load_settings()
+        if not _cloudtak_webrtc_wanted(settings, cloudtak_dir):
+            return
+        _cloudtak_open_stream_ports(plog)
+        generate_caddyfile(settings)
+        ok, detail = _caddy_reload_if_changed(plog=plog)
+        plog("  Go Live: WebRTC media port allowed, Caddy route "
+             + ("loaded" if ok else f"written but not loaded ({str(detail)[:120]})"))
+    except Exception as e:
+        plog(f"  ⚠ Go Live setup did not finish (non-fatal): {str(e)[:150]}")
+
+
+def _cloudtak_webrtc_caddy_lines(upstream_api):
+    """The body of the video vhost with the WebRTC route in front of the media-infra proxy.
+    <video host>/<path>/whip and /whep (and the session URLs under them) go to the media container's
+    WebRTC server; everything else keeps going to media-infra, as before (ops #1813)."""
+    return [
+        "    # ops #1813: CloudTAK Go Live publishes with WHIP at https://<video host>/<path>/whip",
+        "    # (and plays with WHEP). MediaMTX in the media container answers on 127.0.0.1 only;",
+        "    # the browser reaches it here, over the same certificate as the rest of the video vhost.",
+        r"    @cloudtak_webrtc path_regexp ^/[^/]+/(whip|whep)(/.*)?$",
+        "    handle @cloudtak_webrtc {",
+        f"        reverse_proxy 127.0.0.1:{CLOUDTAK_WEBRTC_LOOPBACK_PORT}",
+        "    }",
+        "    handle {",
+        f"        reverse_proxy {upstream_api}",
+        "    }",
+    ]
 # _auto_harden_cloudtak()'s explicit denies (defense in depth). Only ufw holds them as rules;
 # on firewalld "denied" is simply "not opened" (see _fw_deny).
 CLOUDTAK_FW_DENY = (5000, 5002, 5003, 5433, 9000, 9002, 18888)
@@ -62064,7 +63755,14 @@ def _cloudtak_open_stream_ports(log=None):
     clients that negotiate RTP over UDP."""
     _log = log or (lambda m: print(m, flush=True))
     opened = []
-    for port, proto in CLOUDTAK_FW_STREAM:
+    ports = list(CLOUDTAK_FW_STREAM)
+    try:
+        # ops #1813: Go Live's WebRTC media port, only where the media container publishes it.
+        if _cloudtak_webrtc_wanted(load_settings()):
+            ports += list(CLOUDTAK_FW_WEBRTC)
+    except Exception:
+        pass
+    for port, proto in ports:
         ok, _msg = _fw_allow(port, proto)
         if ok:
             opened.append(f'{port}/{proto}')
@@ -67979,11 +69677,11 @@ def _cloudtak_sync_postgis_password(cloudtak_dir=None, plog=None, remote_cfg=Non
             )
             ok, out = _ssh_probe(remote_cfg, script, timeout=90)
             verdict = (out or '').strip().splitlines()[-1] if (out or '').strip() else ''
-            if verdict == 'INSYNC':
-                _log("  ✓ postgis password verified in sync with .env")
-                return True
             if verdict == 'SYNCED':
-                _log("  ✓ postgis role password converged to .env value (was out of sync)")
+                # ops #1753: the script above always runs ALTER USER and then checks the login over the
+                # network, so it cannot tell whether the password had drifted. It never prints INSYNC;
+                # the old line said "(was out of sync)" on every remote run. Say what was done and seen.
+                _log("  ✓ postgis role password set to the .env value and verified over the network path")
                 return True
             if verdict == 'UNSAFE':
                 _log("  ⚠ postgis password in the remote .env holds a quote character — not synced")
@@ -69554,6 +71252,13 @@ def run_cloudtak_update():
                     plog("  Re-applied port hardening after checkout (loopback/removed)")
             except Exception as _pe:
                 plog(f"  ⚠ Port-hardening patch failed (non-fatal): {_pe}")
+            try:
+                # ops #1813: a CloudTAK with Go Live (14.6.0 and newer) needs the media container's WebRTC
+                # settings; the new override is read by the `up -d` below. No change for an older CloudTAK.
+                if _cloudtak_write_override_file(cloudtak_dir):
+                    plog("  Override refreshed for this CloudTAK version")
+            except Exception as _oe:
+                plog(f"  ⚠ Override refresh failed (non-fatal): {_oe}")
             # GH #252: the checkout just reset TAK Portal's lint skip for its plugins.
             _cloudtak_shield_foreign_plugins(cloudtak_dir, plog)
             # GH #261: build/up below load the operator's docker-compose.custom.yml too.
@@ -69824,6 +71529,7 @@ def run_cloudtak_update():
         _cloudtak_media_hls_heal(plog=plog, remote_cfg=(remote_cfg if is_remote else None), wait=True)
         if not is_remote:
             _cloudtak_print_converge(cloudtak_dir, plog)   # ops #222: TAK Portal's Print + /print-api
+            _cloudtak_webrtc_converge(cloudtak_dir, plog)   # ops #1813: Go Live's firewall port + Caddy route
             _cloudtak_verify_plugins_in_app(cloudtak_dir, plog)   # ops #301: plugins survived the new CloudTAK?
         # ops #1262: "restarted" is not "working". A plugin file the new api cannot load keeps the
         # api restarting about every 90 seconds while this log said done. Watch it for 2 minutes
@@ -70093,7 +71799,9 @@ def _safe_extract_zip(zf, dest_dir, strip_prefix='', apply_modes=False):
     Refuses (ValueError, before anything is written): absolute names, '..', symlink
     and other non-file entries, and any target whose real path is outside dest_dir.
     strip_prefix drops one wrapping top folder (entries outside it are refused).
-    apply_modes re-applies the rwx bits the zip records (never setuid/setgid/sticky).
+    apply_modes re-applies the rwx bits the zip records (never setuid/setgid/sticky, and
+    never a write bit for group or others: ops #1867, the tak.gov Docker zips record most
+    files as 666 or 777, which let every local account edit TAK's scripts).
     Returns the list of file paths written."""
     real_dest = os.path.realpath(dest_dir)
     plan = []
@@ -70121,7 +71829,7 @@ def _safe_extract_zip(zf, dest_dir, strip_prefix='', apply_modes=False):
         with zf.open(info) as src, open(target, 'wb') as dst:
             shutil.copyfileobj(src, dst)
         written.append(target)
-        mode = (info.external_attr >> 16) & 0o777
+        mode = (info.external_attr >> 16) & 0o777 & ~0o022
         if apply_modes and mode:
             try:
                 os.chmod(target, mode)
@@ -70628,6 +72336,26 @@ def _webodm_pin_images(compose_txt, services=None, kept=None):
     return compose_txt
 
 
+def _webodm_keep_newer_images(old_compose, new_compose, plog=None):
+    """ops #1748: Deploy / Reapply writes a compose built from this console's pins. When the box
+    already runs a newer WebODM (or a newer PostgreSQL major) than the pin, that would move it
+    back, and the newer one may have migrated the database. Same rule as Update (ops #1307):
+    copy the image line of each service that is newer than its pin from the compose on the box
+    into the new one, and say so. Nothing on the box (no old compose, an unreadable one) means
+    the new compose comes back unchanged."""
+    if not (old_compose or '').strip():
+        return new_compose
+    kept = []
+    _webodm_pin_images(old_compose, kept=kept)
+    for svc, image in kept:
+        new_compose = re.sub(rf'(^  {svc}:\n(?:    [^\n]*\n)*?    image: )[^\n]*',
+                             lambda m: m.group(1) + image, new_compose, count=1, flags=re.M)
+        if plog:
+            plog(f'Kept {svc} on {image}: it is newer than the tested pin ({WEBODM_IMAGES[svc]}), '
+                 'and an older version cannot read the data the newer one already wrote')
+    return new_compose
+
+
 # Security update for WebODM (ops #206): upstream's webapp image ships the olefile package,
 # which nothing in WebODM uses (`pip show olefile` → Required-by: empty). The webapp and worker
 # entrypoints remove it on every container start, so it stays gone across a recreate or an
@@ -71121,7 +72849,8 @@ def _run_webodm_deploy_remote(settings, deploy_cfg, plog):
         f'      - "127.0.0.1:{wo_port}:8000"',
         f'      - "0.0.0.0:{wo_port}:8000"',
     )
-    compose_content = wo_compose
+    # ops #1748: a redeploy never moves a newer WebODM back to this console's pin (as Update, ops #1307)
+    compose_content = _webodm_keep_newer_images(old_compose, wo_compose, plog)
     plog('✓ docker-compose.yml ready (written after the images are pulled)')
 
     # ops #629: lock the WebODM port to the console BEFORE the container publishes it. The ufw
@@ -71318,6 +73047,8 @@ def _run_webodm_deploy(settings):
             wo_odm_mem=_odm_mem,
             images=WEBODM_IMAGES,
         )
+        # ops #1748: a Reapply never moves a newer WebODM back to this console's pin (as Update, ops #1307)
+        compose_content = _webodm_keep_newer_images(old_compose, compose_content, plog)
 
         plog('Hardening firewall — blocking direct access to WebODM ports…')
         if _distro_family() == 'rhel':
@@ -86934,43 +88665,50 @@ import contextlib   # v10.1.55 (W3): module-level, for the Authentik compose mut
 # 2026-08-31 by actually running the two halves against each other; every `[ -d ]`-style
 # probe has this shape, because root passes it and the console does not.
 #
-# /tmp is 1777 on Debian and RHEL alike, so both parties can create and open it. Its
-# sticky bit stops anyone deleting someone else's file, and tmpfiles cleaning a stale
-# lock is harmless — the next caller recreates it. `flock` is advisory and keyed on the
-# inode, so the ONLY thing that matters is that both sides open the same path. Never
-# reintroduce a conditional here: if the two sides can disagree, they eventually will.
-_AK_COMPOSE_LOCK_PATH = '/tmp/takwerx-authentik-compose.lock'
+# ops #1872: the lock used to be /tmp/takwerx-authentik-compose.lock, made 0666 so root's Guard Dog
+# and the non-root console could both open it. Any local account could then open it too and hold
+# flock on it, so Guard Dog skipped its Authentik repair and the console waited 180 s; and an account
+# that made the file first kept it for ever (sticky /tmp). It now lives in /var/lib/takwerx-console,
+# the console's own state dir (root-owned or console-owned, never group/world writable; the broker
+# already lets the console create it, and Guard Dog and the console both already use it for
+# update-now.lock). The file is 0600 and owned by the console account, so only the console and
+# root (which ignores modes) can open it: no other account can lock it or make it first.
+# `flock` is advisory and keyed on the inode, so the ONLY thing that matters is that both sides open
+# the same path. Never reintroduce a conditional here: if the two sides can disagree, they eventually will.
+_AK_COMPOSE_LOCK_DIR = '/var/lib/takwerx-console'
+_AK_COMPOSE_LOCK_PATH = _AK_COMPOSE_LOCK_DIR + '/authentik-compose.lock'
 _AK_COMPOSE_LOCK_WAIT_S = 180   # a full down+up on a slow box is ~60-90s; wait past it
 
 
 def _ak_compose_lock_path():
     """The shared lock path. Returns it whenever it exists or we can create it.
 
-    Deliberately does NOT require write access. Root's Guard Dog can create this file
-    0644 root-owned (a plain `9>>` redirect obeys root's umask), and the non-root
-    console then cannot open it O_RDWR. The first cut treated that as "no usable lock
-    path" and proceeded UNLOCKED — i.e. the mutex silently disabled itself on exactly
-    the boxes it matters on. Observed on test12 2026-08-31:
+    Deliberately does NOT require write access. A lock file Guard Dog (root) made first and left
+    unwritable for the console would otherwise mean "no usable lock path" and proceed UNLOCKED, i.e.
+    the mutex silently disabling itself on exactly the boxes it matters on (test12, 2026-08-31).
+    flock(2) is advisory and needs only an open descriptor, so an existing file the console can
+    only open read-only is still usable. See the O_RDONLY fallback in _authentik_compose_lock().
 
-        -rw-r--r-- 1 root root 0 /tmp/takwerx-authentik-compose.lock
-        authentik compose lock: no usable lock path — proceeding UNLOCKED
-
-    flock(2) is advisory and needs only an open descriptor — a read-only fd locks
-    exclusively just fine — so an existing unwritable file is still perfectly usable.
-    See the O_RDONLY fallback in _authentik_compose_lock().
+    ops #1872: the file is in the console's state dir (see _AK_COMPOSE_LOCK_PATH), made 0600 by the
+    console account; Guard Dog makes it only when missing, and hands it to that account.
     """
     p = _AK_COMPOSE_LOCK_PATH
-    try:
-        fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o666)
-        os.close(fd)
+    if not os.path.isdir(_AK_COMPOSE_LOCK_DIR):
         try:
-            os.chmod(p, 0o666)   # widen it for the other party; EPERM if they own it
-        except OSError:
+            _startup_ensure_console_state_dir()    # same dir update-now.lock uses; idempotent
+        except Exception:
             pass
+    try:
+        fd = os.open(p, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)   # a copy an older build or a umask 000 made wider: close it
+        except OSError:
+            pass                   # EPERM when root made it and we do not own it
+        os.close(fd)
         return p
     except OSError:
         pass
-    # Exists but we cannot open it read-write (the root-created 0644 case). Still lockable.
+    # Exists but we cannot open it read-write (root made it). Still lockable read-only.
     return p if os.path.exists(p) else None
 
 
@@ -88547,14 +90285,12 @@ def _ensure_authentik_pgbouncer(plog):
             plog(f"  ✗ pgbouncer install: venv pip not found at {_venv_pip} — manual investigation required")
             return None
         try:
-            _pip_r = subprocess.run(
-                [_venv_pip, 'install', '--quiet', '--disable-pip-version-check', 'pyyaml'],
-                capture_output=True, text=True, timeout=180
-            )
-            if _pip_r.returncode != 0:
-                _err = ((_pip_r.stderr or '') + (_pip_r.stdout or ''))[:300]
-                plog(f"  ✗ pgbouncer install: `pip install pyyaml` failed (rc={_pip_r.returncode}): {_err}")
-                plog(f"  ✗ pgbouncer install: install manually with `sudo -u takwerx {_venv_pip} install pyyaml` and restart takwerx-console")
+            # ops #1872: from the hash-locked requirements.txt, never a bare `pip install pyyaml`.
+            _pip_rc, _pip_out = _locked_pip_install(_venv_pip, _LOCKED_FALLBACK_PKGS['pyyaml'], timeout=180)
+            if _pip_rc != 0:
+                _err = _pip_out[:300]
+                plog(f"  ✗ pgbouncer install: the locked PyYAML install failed (rc={_pip_rc}): {_err}")
+                plog("  ✗ pgbouncer install: re-run `sudo ./start.sh` (it installs the locked packages), then restart takwerx-console")
                 return None
             import yaml as _yaml
             plog(f"  ✓ pgbouncer install: PyYAML {getattr(_yaml, '__version__', '?')} installed + imported")
@@ -90438,6 +92174,21 @@ _TAK_API_CHECK_RETRY_MAX_S = 60
 # has looked other users up for this long, which clears those windows and still leaves the
 # rest of the 5 min wait for the test8 case above (never recovers).
 _TAK_API_CHECK_STUCK_S = 180
+# ops #1611 (Authentik Update button, ~1 press in 5 on a busy TAK): the API keeps a pooled LDAP
+# connection that Docker accepted and closed in the 1 to 2 s before the new outpost listened.
+# Every later `groups/all` then fails inside TAK at once (`CommunicationException: connection
+# closed`, swallowed): HTTP 200, no groups, in about 1 ms, and not one search reaches LDAP. Only
+# `systemctl restart takserver-api` clears it. The heal used to wait the full 5 min for TAK to
+# get better before it restarted the API; in this state it never does. A healthy press looks
+# different: the probe log of 16 real presses shows an empty-but-fast answer for 35 to 61 s
+# right after the outpost starts, then about 17 s of hang, then groups. So the shortcut is
+# only believed after this much steady proof, all of it needed:
+_TAK_API_FAST_EMPTY_S = 2            # "fast" = groups/all answered 200 with no groups in under this
+_TAK_API_FAST_STUCK_S = 60           # ... on every login for this long (and at least a round of logins)
+_TAK_API_FAST_STUCK_BLIND_S = 150    # same, when the outpost log can't say whether TAK asks LDAP
+_TAK_API_FAST_STUCK_AGE_S = 210      # and the local outpost has been up this long: longer than the longest self-heal
+#                                      seen (204 s, ops #316 test6) and than the 3 min settle wait plus the 60 s proof
+#                                      take on a real press, so on the real path it never adds time
 
 
 def _ldap_outpost_tak_searches(since):
@@ -90492,6 +92243,38 @@ def _tak_api_check_stuck(cn, since, logins):
     sent = f"sent only {mine} for {cn} (from its own devices?)" if mine else f"sent none for {cn}"
     return 'stuck', (f"TAK looks other users up in LDAP ({len(others)} search(es)) but {sent} "
                      f"in {len(after)} login(s) over {int(after[-1] - first)}s")
+
+
+def _tak_api_fast_stuck(cn, since, n_logins):
+    """ops #1611: is TAK's API stuck on a dead pooled LDAP connection? `since` = epoch of the first
+    login of the unbroken run of fast empty `groups/all` answers (`_TAK_API_FAST_EMPTY_S`),
+    `n_logins` = how many logins that run holds. Returns (path, why); path 'stuck' = restart
+    only TAK's API process now; anything else = keep waiting (the usual 5 min).
+    How it tells a stuck API from a healthy press that is still settling: a healthy press shows
+    empty answers for 35 to 61 s and then a hang, never an empty answer that lasts, and TAK looks
+    the user up in LDAP again as soon as it recovers. Stuck needs ALL of: a full round of logins,
+    every one fast and empty, for `_TAK_API_FAST_STUCK_S`; not one LDAP search for the user in the
+    outpost log in that time (when that log can't be read: the longer
+    `_TAK_API_FAST_STUCK_BLIND_S`); and the local outpost up for `_TAK_API_FAST_STUCK_AGE_S`."""
+    now = time.time()
+    seen = _ldap_outpost_tak_searches(since)
+    blind = seen is None
+    need = _TAK_API_FAST_STUCK_BLIND_S if blind else _TAK_API_FAST_STUCK_S
+    held = now - since
+    mine = 0 if blind else sum(1 for _, u in seen if u == cn.lower())
+    if mine:    # TAK asks LDAP for the user: not the dead-connection state, whatever the time
+        return 'asking', f"TAK is looking {cn} up in LDAP ({mine} search(es) since the empty answers began)"
+    if n_logins < _TAK_API_CHECK_TRIES or held < need:
+        return 'young', (f"{cn} has had empty answers on {n_logins} login(s) over {int(held)}s, "
+                         f"not yet the {need}s that mean stuck")
+    ldap_start = _docker_started_epoch('authentik-ldap-1')
+    if ldap_start is not None and now - ldap_start < _TAK_API_FAST_STUCK_AGE_S:
+        return 'young', (f"the LDAP outpost started only {int(now - ldap_start)}s ago, a healthy TAK can "
+                         f"still be settling")
+    return 'stuck', (f"TAK's API answered {n_logins} login(s) over {int(held)}s with no groups in under "
+                     f"{_TAK_API_FAST_EMPTY_S}s each, "
+                     + ("and no LDAP search was sent for the user" if not blind
+                        else "and the outpost log can't be read to see whether it asked LDAP"))
 
 
 def _tak_user_leaf_cert(cn, workdir):
@@ -90561,9 +92344,11 @@ def _tak_user_marti_req(cert, key, url, method='GET', timeout=20):
     return code, data
 
 
-def _tak_api_user_check_once(cn, ldap_groups):
+def _tak_api_user_check_once(cn, ldap_groups, timing=None):
     """One HTTPS login as `cn` (see `_tak_api_user_check`). Returns (verdict, summary);
-    verdict 'nocert' = no test cert could be made (trying again won't change that)."""
+    verdict 'nocert' = no test cert could be made (trying again won't change that).
+    `timing` (a dict, ops #1611) is filled with `fast_empty`: groups/all answered HTTP 200
+    with none of the user's groups in under `_TAK_API_FAST_EMPTY_S`."""
     workdir = tempfile.mkdtemp(prefix='tak-api-check-')
     try:
         try:
@@ -90574,12 +92359,16 @@ def _tak_api_user_check_once(cn, ldap_groups):
         def req(path, method='GET'):
             return _tak_user_marti_req(cert, key, f'{_TAK_MARTI_API}/{path}', method)
 
+        t_groups = time.time()
         code, data = req('groups/all')
+        took = time.time() - t_groups
         if code == 0 or code >= 500:
             return 'unknown', f"TAK's API didn't answer {cn}'s groups/all ({f'HTTP {code}' if code else 'no answer'})"
         rows = data.get('data') if code == 200 and isinstance(data, dict) else None
         got = {g.get('name') for g in (rows or []) if isinstance(g, dict)} - {'__ANON__', None, ''}
         have = sorted(got & set(ldap_groups))
+        if timing is not None:
+            timing['fast_empty'] = bool(code == 200 and not have and took < _TAK_API_FAST_EMPTY_S)
         if not have:
             return 'broken', (f"TAK's API gave {cn} {'no groups' if code == 200 else f'HTTP {code}'} on "
                               f"groups/all, while LDAP gives {len(ldap_groups)} ({', '.join(sorted(ldap_groups)[:5])})")
@@ -90612,7 +92401,7 @@ def _tak_api_user_check_once(cn, ldap_groups):
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-def _tak_api_user_check(plog, tag, ldap_pass, wait_s=_TAK_API_CHECK_WAIT_S, early=False):
+def _tak_api_user_check(plog, tag, ldap_pass, wait_s=_TAK_API_CHECK_WAIT_S, early=False, fast_stuck=False):
     """Does TAK's HTTPS/API side give cert users their LDAP groups? (ops #139)
 
     Picks a real non-admin LDAP user with a read/write TAK group (one connected right now if
@@ -90625,6 +92414,9 @@ def _tak_api_user_check(plog, tag, ldap_pass, wait_s=_TAK_API_CHECK_WAIT_S, earl
     past one dead pooled LDAP connection, ops #158); failed rounds are retried, backing
     off, for up to `wait_s`. `early`: from round 2 on, stop waiting as soon as TAK is
     plainly not asking LDAP for the user while it asks for others (`_tak_api_check_stuck`).
+    `fast_stuck` (ops #1611): stop waiting as soon as TAK's API plainly sits on a dead pooled LDAP
+    connection (`_tak_api_fast_stuck`: steady fast empty answers, no LDAP search for the user), so
+    the caller can restart only the API process. Never set together with `early`.
     Returns (verdict, summary): 'ok'; 'broken' (TAK's API gave the user no groups, or
     refused the list or the create, while LDAP gives it groups); 'unknown' (no user to
     check with, or the cert or the API couldn't be used)."""
@@ -90656,11 +92448,21 @@ def _tak_api_user_check(plog, tag, ldap_pass, wait_s=_TAK_API_CHECK_WAIT_S, earl
     t0 = time.time()
     delay, rnd = _TAK_API_CHECK_RETRY_S, 0
     logins, said = [], None
+    fast_since, fast_n = None, 0      # ops #1611: the unbroken run of fast empty answers so far
     while True:
         rnd += 1
+        fast_path = None
         for n in range(1, _TAK_API_CHECK_TRIES + 1):
             logins.append(time.time())
-            verdict, summary = _tak_api_user_check_once(cn, ldap_groups)
+            timing = {}
+            verdict, summary = _tak_api_user_check_once(cn, ldap_groups, timing)
+            if fast_stuck:
+                if verdict == 'broken' and timing.get('fast_empty'):
+                    if fast_since is None:
+                        fast_since, fast_n = logins[-1], 0
+                    fast_n += 1
+                else:
+                    fast_since, fast_n = None, 0     # a slow answer, a hang or any group ends the run
             if verdict != 'broken':
                 break   # ok, or the API / cert can't be used: logging in again right away won't help
         if verdict == 'ok':
@@ -90678,12 +92480,24 @@ def _tak_api_user_check(plog, tag, ldap_pass, wait_s=_TAK_API_CHECK_WAIT_S, earl
             if path != said:
                 plog(f"  {tag}: HTTPS check round {rnd}: {why} — keeping the {wait_s}s wait")
                 said = path
+        if fast_stuck and verdict == 'broken' and fast_since is not None:
+            path, why = _tak_api_fast_stuck(cn, fast_since, fast_n)
+            if path == 'stuck':
+                plog(f"  {tag}: HTTPS check round {rnd}: {why} — not waiting the rest of the {wait_s}s, "
+                     f"TAK's API process needs a restart")
+                return verdict, f"{summary}; {why}"
+            if path != said:
+                plog(f"  {tag}: HTTPS check round {rnd}: {why} — keeping the {wait_s}s wait")
+                said = path
+            fast_path = path
         left = wait_s - (time.time() - t0)
         if left <= 0:
             if early:
                 plog(f"  {tag}: HTTPS check: still no groups for {cn} after the full {wait_s}s wait")
             return verdict, summary
         wait = int(min(delay, left))
+        if fast_path == 'young':
+            wait = min(wait, _TAK_API_CHECK_RETRY_S)   # steady proof needs rounds close together
         plog(f"  {tag}: HTTPS check round {rnd} ({n} login(s)): {summary} — trying again in {wait}s")
         time.sleep(wait)
         delay = min(delay * 2, _TAK_API_CHECK_RETRY_MAX_S)
@@ -90711,6 +92525,17 @@ def _tak_api_only_restart(plog, tag, ldap_pass):
     # The API needs about 250 to 300 s to give groups again (test12 248 s, cloud box 301 s), so the usual
     # 300 s check wait would pass or fail on a second. Wait as long as the API-only restart allows.
     return _tak_api_user_check(plog, tag, ldap_pass, wait_s=_TAK_API_ONLY_RESTART_WAIT_S)
+
+
+def _tak_api_restart_due(st, must_restart, since=None):
+    """ops #1039 / #1611: may the heal restart only TAK's API process now? Native TAK only, never when
+    TAK itself must restart, and once per episode (an episode starts at `https_broken_since`).
+    `since` = that start, or now when there is none yet."""
+    if _tak_is_container() or must_restart:
+        return False
+    if since is None:
+        since = float(st.get('https_broken_since') or 0) or time.time()
+    return float((load_settings().get('tak_ldap_recycle') or {}).get('https_api_restart_epoch') or 0) < since
 
 
 def _tak_ldap_recycle_request(reason, need_groups=True, restart=False, restart_if_young=False):
@@ -91036,8 +92861,13 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
             sessions = _tak_client_sessions()
             grouped = None if sessions is None else sum(1 for x in sessions if x['groups'])
             # ops #139: the 8089 connections say nothing about TAK's HTTPS side; check it too.
+            # ops #1611: with clients connected, the next step for a broken HTTPS side is an API-only
+            # restart. So the check does not wait the full 5 min for a TAK API that sits on a dead
+            # pooled LDAP connection: it stops once that is plain (`_tak_api_fast_stuck`).
             try:
-                api_verdict, api_summary = _tak_api_user_check(plog, tag, ldap_pass, early=grouped == 0)
+                api_verdict, api_summary = _tak_api_user_check(
+                    plog, tag, ldap_pass, early=grouped == 0,
+                    fast_stuck=grouped != 0 and _tak_api_restart_due(st, must_restart))
             except Exception as e:
                 api_verdict, api_summary = 'unknown', f"HTTPS check error: {str(e)[:120]}"
             outcome ='clients healed, no restart' if verdict == 'healed' else 'clients fine, no restart'
@@ -91058,8 +92888,7 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
                 broken_for = time.time() - since
                 # ops #1039: the HTTPS check above already waited its full time. Restart only TAK's
                 # API process once per episode (8089 clients stay connected) before the long wait.
-                if (not _tak_is_container() and not must_restart
-                        and float((load_settings().get('tak_ldap_recycle') or {}).get('https_api_restart_epoch') or 0) < since):
+                if _tak_api_restart_due(st, must_restart, since):
                     try:
                         _s = load_settings()
                         _c = dict(_s.get('tak_ldap_recycle') or {})
@@ -92488,6 +94317,191 @@ def _ak_ldap_cache_watch_tick(plog):
     return False
 
 
+# A user who is switched off in Authentik, or who loses their last tak_ group, keeps their live TAK
+# connection (ops #1932; test12, TAK 5.8-RELEASE105, Dec 7 2026). TAK reads a streaming client's groups
+# from LDAP when it connects and re-checks them every `updateinterval` seconds, but a re-check that
+# finds NO groups changes nothing: the connection kept its last group 40 s after the removal. What
+# happens next depends on how the user was offboarded:
+#   - last group removed, or user deleted: a reconnect gets no groups. Ending the live connection
+#     is enough (TAK's own DELETE /Marti/api/subscriptions/delete/<uid>, the call the directory
+#     watch above already makes).
+#   - user switched off: the LDAP outpost still lists a disabled user WITH their groups, so a
+#     reconnect gets them back and ending the connection blocks nothing. Revoking the user's TAK
+#     client certificates does: DELETE /Marti/api/certadmin/cert/revoke/<ids> closed the live
+#     connection about 1 s later and TAK refused the cert on the next connect, no restart. It is
+#     the call TAK Portal makes when it disables a user (TAK_REVOKE_ON_DISABLE, default true), so
+#     this only closes the gap for a change made straight in Authentik: its admin page, a SCIM
+#     deprovision from the Identity Bridge, a group edit.
+# A certificate made by hand with makeCert.sh is not in TAK's certificate list (its certadmin list
+# did not show it), so it can't be revoked this way; that stays a known gap.
+# The watch reads the directory snapshot the directory watch already took (no extra query), notes
+# a user who had groups and has none now, and acts when a fresh read confirms what happened.
+_TAK_OFFBOARD_WINDOW_S = 900
+_TAK_OFFBOARD_MAX_TRIES = 4
+_TAK_OFFBOARD_SETTLE_S = 30        # a switch-off is revoked only after it has stood this long: a revoke can't be undone
+_TAK_OFFBOARD_REVOKE_CHUNK = 100
+_tak_offboard = {'prev': None, 'pending': {}}
+
+
+def _tak_offboard_note(snap):
+    """Remember each user who had tak_ groups in the last directory read and has none now: removed
+    from their last group, switched off, or deleted (the snapshot holds active users only). The
+    first read after a console start, and a read that failed (None), note nothing."""
+    st = _tak_offboard
+    old, st['prev'] = st['prev'], snap
+    if old is None or snap is None or old is snap:
+        return
+    if not snap and old:
+        return            # Authentik always has its own accounts: an empty directory is a bad read, not an offboarding
+    now = time.time()
+    for u, groups in old.items():
+        if groups and not snap.get(u):
+            st['pending'].setdefault(str(u).lower(), {'t': now, 'tries': 0})
+
+
+def _tak_portal_revokes_on_disable():
+    """TAK Portal's own TAK_REVOKE_ON_DISABLE (seeded true). An operator who set it to false chose
+    to keep a disabled user's certificates, so Authentik-side switch-offs keep them too."""
+    try:
+        v = _takportal_get_existing_settings().get('TAK_REVOKE_ON_DISABLE', 'true')
+    except Exception:
+        return True
+    return str(v).strip().lower() not in ('false', '0', 'no', 'off')
+
+
+def _tak_offboard_revoke_certs(user_lc):
+    """Revoke every TAK client certificate whose subject CN is this user and that is not revoked yet,
+    through TAK's certadmin API (the list and revoke calls TAK Portal makes). Returns (number revoked,
+    error text or None)."""
+    data, err = _tak_admin_marti_req(f'{_TAK_MARTI_API}/certadmin/cert', timeout=90)
+    items = data.get('data') if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return 0, err or 'no certificate list in the answer'
+    ids = []
+    for c in items:
+        if not isinstance(c, dict) or c.get('revocationDate'):
+            continue
+        m = re.search(r'(?:^|,)\s*CN=([^,]+)', c.get('subjectDn') or '', re.I)
+        cid = str(c.get('id', '')).strip()
+        if m and m.group(1).strip().lower() == user_lc and cid.isdigit():
+            ids.append(cid)
+    done = 0
+    for i in range(0, len(ids), _TAK_OFFBOARD_REVOKE_CHUNK):
+        chunk = ids[i:i + _TAK_OFFBOARD_REVOKE_CHUNK]
+        ok, err = _tak_admin_marti_req(
+            f'{_TAK_MARTI_API}/certadmin/cert/revoke/{urllib.parse.quote(",".join(chunk), safe="")}',
+            timeout=60, method='DELETE')
+        if ok is None:
+            return done, err or 'revoke refused'
+        done += len(chunk)
+    return done, None
+
+
+def _tak_offboard_drop(user_lc, sessions):
+    """End this user's live connections that still hold groups. Returns (ended, error or None)."""
+    ended = 0
+    for s in sorted(sessions or [], key=lambda s: _subscription_num(s['uid'])):
+        if s['cn'].lower() != user_lc or not s['groups']:
+            continue
+        ok, err = _tak_admin_marti_req(f'{_TAK_MARTI_API}/subscriptions/delete/{urllib.parse.quote(s["uid"])}',
+                                       timeout=20, method='DELETE')
+        if ok is None:
+            return ended, err or 'refused'
+        ended += 1
+    return ended, None
+
+
+def _tak_offboard_tick(plog):
+    """One pass of the offboarding watch (see the block comment above). Returns a list of
+    (user, kind, certificates revoked, connections ended) for what it did this pass."""
+    st = _tak_offboard
+    did = []
+    if _console_update_in_progress():
+        return did
+    _tak_offboard_note(_ak_dir_watch.get('snap'))
+    pend = st['pending']
+    if not pend:
+        return did
+    now = time.time()
+    for u in [u for u, p in pend.items() if now - p['t'] >= _TAK_OFFBOARD_WINDOW_S]:
+        del pend[u]
+        plog(f"  TAK offboarding: gave up on {_ak_log_names([u])} after {_TAK_OFFBOARD_WINDOW_S // 60} min; "
+             f"their live connection, if any, stays until the client reconnects")
+    if not pend or not os.path.exists('/opt/tak/CoreConfig.xml') or not _coreconfig_has_ldap():
+        return did
+    creds = _ak_user_credential_snapshot()        # a fresh read of who is switched off
+    if creds is None:
+        return did
+    low = {name.lower(): name for name in creds}
+    active_groups = {k.lower(): v for k, v in ((_ak_dir_watch.get('snap') or {}).items())}
+    protected = _tak_file_users() | {'admin', 'webadmin'}
+    kinds = {}
+    for u in list(pend):
+        if u in protected:
+            del pend[u]                           # a TAK file user or the console's own cert: not ours
+        elif active_groups.get(u):
+            del pend[u]                           # groups came back (an edit that ran in two steps)
+        elif u not in low:
+            kinds[u] = 'deleted'
+        elif not creds[low[u]][0]:
+            if now - pend[u]['t'] >= _TAK_OFFBOARD_SETTLE_S:
+                kinds[u] = 'disabled'
+        else:
+            kinds[u] = 'nogroups'
+    # A user with no groups or no entry must show that in LDAP before a reconnect can be trusted
+    # to come back empty. A switched-off user still has groups in LDAP, so that check is not asked.
+    wait_ldap = [u for u, k in kinds.items() if k != 'disabled']
+    if wait_ldap:
+        ldap_pass = _get_authentik_env_value(load_settings(), 'AUTHENTIK_BOOTSTRAP_LDAPSERVICE_PASSWORD')
+        seen = _ldap_users_tak_groups(ldap_pass, [low.get(u, u) for u in wait_ldap]) if ldap_pass else None
+        if seen is None:
+            return did                            # can't read LDAP now: try again next pass
+        has = {cn.lower() for cn, g in seen.items() if g}
+        for u in wait_ldap:
+            if u in has:
+                del kinds[u]                      # the outpost has not caught up yet
+    if not kinds:
+        return did
+    sessions = _tak_client_sessions()
+    if sessions is None:
+        return did
+    revoke_on_disable = _tak_portal_revokes_on_disable() if 'disabled' in kinds.values() else True
+    for u, kind in sorted(kinds.items()):
+        revoked, err = 0, None
+        if kind == 'disabled' and revoke_on_disable:
+            revoked, err = _tak_offboard_revoke_certs(u)
+            if err is None and revoked:
+                time.sleep(2)                     # TAK closes a revoked connection about a second later
+                fresh = _tak_client_sessions()    # [] is an answer: nobody left connected
+                if fresh is not None:
+                    sessions = fresh
+        ended = 0
+        if err is None:
+            ended, err = _tak_offboard_drop(u, sessions)
+        if err is not None:
+            pend[u]['tries'] += 1
+            if pend[u]['tries'] >= _TAK_OFFBOARD_MAX_TRIES:
+                del pend[u]
+                plog(f"  ✗ TAK offboarding: {_ak_log_names([u])} ({kind}): {err}; gave up after "
+                     f"{_TAK_OFFBOARD_MAX_TRIES} tries, so their live connection stays until the client reconnects")
+            else:
+                plog(f"  TAK offboarding: {_ak_log_names([u])} ({kind}): {err}; trying again")
+            continue
+        del pend[u]
+        how = {'disabled': 'is switched off in Authentik', 'nogroups': 'lost their last TAK group',
+               'deleted': 'is no longer in Authentik'}[kind]
+        if revoked or ended:
+            did.append((u, kind, revoked, ended))
+            extra = ''
+            if kind == 'disabled' and not revoked:
+                extra = (" (TAK Portal is set to keep certificates of a disabled user)" if not revoke_on_disable
+                         else " (no TAK certificate of theirs to revoke, so they can connect again)")
+            plog(f"  TAK offboarding: {_ak_log_names([u])} {how}: revoked {revoked} certificate(s), ended "
+                 f"{ended} live connection(s){extra}")
+            audit('tak-offboard', f'user={_ak_log_names([u])} kind={kind} revoked={revoked} ended={ended}', force=True)
+    return did
+
+
 def _ak_directory_watch_loop():
     log = lambda m: print(f"[ak-directory-watch] {m}", flush=True)
     while True:
@@ -92495,6 +94509,10 @@ def _ak_directory_watch_loop():
             _ak_directory_watch_tick(log)
         except Exception as e:
             log(f"error (non-fatal): {str(e)[:200]}")
+        try:
+            _tak_offboard_tick(log)
+        except Exception as e:
+            log(f"TAK offboarding watch error (non-fatal): {str(e)[:200]}")
         try:
             _ak_ldap_cache_watch_tick(log)
         except Exception as e:
@@ -95283,6 +97301,11 @@ def _tak_restart_and_wait(plog, tag):
     """Restart TAK Server (native or container) and wait for 8089, 8443 and 8446."""
     cmd = ['systemctl', 'restart', 'takserver'] if not _tak_is_container() else ['docker', 'restart', TAK_CONTAINER]
     try:
+        if not _tak_is_container():
+            # ops #1981: stop, end the plugin-manager and retention JVMs the stop leaves, then start.
+            subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True, timeout=240)
+            _tak_reap_aux_jvms(plog)
+            cmd = ['systemctl', 'start', 'takserver']
         # Native `systemctl restart` blocks until ExecStart returns (100 s+ observed).
         r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=240)
         if r.returncode != 0:
@@ -98904,8 +100927,8 @@ def _apply_coreconfig_ldap_auth_et(coreconfig_path, ldap_host, ldap_pass, plog=N
     _ldap_attrs = {
         'url': f'ldap://{ldap_host}:{_ldap_port}',
         'userstring': 'cn={username},ou=users,dc=takldap',
-        # v10.1.42 (W-P4): MILLISECONDS, not seconds — see TAK_LDAP_UPDATE_INTERVAL_MS.
-        'updateinterval': TAK_LDAP_UPDATE_INTERVAL_MS,
+        # ops #1926: SECONDS (TAK reads it in seconds), not milliseconds — see TAK_LDAP_UPDATE_INTERVAL_SECONDS.
+        'updateinterval': TAK_LDAP_UPDATE_INTERVAL_SECONDS,
         'groupprefix': 'cn=tak_',
         'groupNameExtractorRegex': 'cn=tak_(.*?)(?:,|$)',
         'serviceAccountDN': 'cn=adm_ldapservice,ou=users,dc=takldap',
@@ -99114,7 +101137,7 @@ def _apply_coreconfig_ldap_auth_text(coreconfig_path, ldap_host, ldap_pass, plog
         '    <auth default="ldap" x509groups="true" x509addAnonymous="false" x509useGroupCache="true"'
         ' x509useGroupCacheDefaultActive="true" x509checkRevocation="true" x509useGroupCacheRequiresExtKeyUsage="false">\n'
         f'        <ldap url="ldap://{ldap_host}:389" userstring="cn={{username}},ou=users,dc=takldap"'
-        f' updateinterval="{TAK_LDAP_UPDATE_INTERVAL_MS}" groupprefix="cn=tak_"'
+        f' updateinterval="{TAK_LDAP_UPDATE_INTERVAL_SECONDS}" groupprefix="cn=tak_"'
         f' groupNameExtractorRegex="cn=tak_(.*?)(?:,|$)"'
         f' serviceAccountDN="cn=adm_ldapservice,ou=users,dc=takldap" serviceAccountCredential="{ldap_pass}"'
         f' groupBaseRDN="ou=groups,dc=takldap" userBaseRDN="ou=users,dc=takldap"'
@@ -99706,24 +101729,25 @@ def takserver_sso_disable():
     return jsonify({'ok': True, 'started': True})
 
 
-def _heal_coreconfig_updateinterval_ms(log=None):
-    """v10.1.42 (W-P4): heal a seconds-vs-milliseconds <ldap updateinterval> in CoreConfig.xml.
+def _heal_coreconfig_updateinterval(log=None):
+    """ops #1926: bring a numeric <ldap updateinterval> in CoreConfig.xml to the fleet value (SECONDS).
 
-    The two-line constant fix does not reach a box that is already wired to LDAP: both deploy
-    paths call _apply_ldap_to_coreconfig() only `if not _coreconfig_has_ldap()`, so an existing
-    install would keep updateinterval="30" until somebody clicked "Resync LDAP". Fixes ride the
-    console update (memory feedback-console-path-delivery), so this runs as a startup migration.
+    v10.1.42 wrote 30000 believing the unit was milliseconds; TAK Server reads SECONDS, so 30000 is
+    8 h 20 min and a removed user keeps a connected client's access that long. The constant fix does
+    not reach a box that is already wired to LDAP: both deploy paths call _apply_ldap_to_coreconfig()
+    only `if not _coreconfig_has_ldap()`. Fixes ride the console update, so this runs as a startup
+    migration (the same shape as the one it replaces, which converted seconds to milliseconds).
 
-    Deliberately narrow:
-      * only fires when the value is numeric AND < 1000 — a number that can only be the
-        seconds-vs-ms mistake. An operator's 60000 (TAK's own documented example) is left alone;
-        a fresh LDAP sync still writes the TAK_LDAP_UPDATE_INTERVAL_MS fleet constant.
-      * a targeted attribute substitution on the raw text, NOT an ElementTree round-trip — this
-        must change one attribute and leave the rest of the document byte-for-byte, and CoreConfig
-        canonicalization/namespace churn has bitten us before (memory
-        tak-coreconfig-canonicalization-and-defaults).
-      * it does NOT restart TAK Server. A restart drops every connected client; the file is
-        correct and the running JVM picks it up on the operator's next restart. Say so in the log.
+    Fleet-uniform (CLAUDE.md): every number that is not TAK_LDAP_UPDATE_INTERVAL_SECONDS goes to it, ours
+    (30000, or 30 from before v10.1.42), TAK's guide example (60000) or an operator's. A number typed
+    during an incident must not outlive it. Deliberately narrow otherwise:
+      * only a plain integer attribute value on an <ldap ...> tag; a missing attribute is left alone
+        (TAK's own default is the same 300), and so is anything that is not digits;
+      * a targeted attribute substitution on the raw text, NOT an ElementTree round-trip — it must
+        change one attribute and leave the rest of the document byte-for-byte (memory
+        tak-coreconfig-canonicalization-and-defaults);
+      * it does NOT restart TAK Server. A restart drops every connected client; the file is correct
+        and the running JVM picks it up at its next restart. Say so in the log.
 
     Idempotent, non-fatal, returns True only when it actually changed the file."""
     _log = log or (lambda m: print(m, flush=True))
@@ -99743,20 +101767,19 @@ def _heal_coreconfig_updateinterval_ms(log=None):
         found = []
 
         def _fix_attr(a):
-            val = int(a.group(3))
-            if val >= 1000:
-                return a.group(0)  # plausible milliseconds — operator's or already ours
-            found.append(val)
-            return f'{a.group(1)}{a.group(2)}{TAK_LDAP_UPDATE_INTERVAL_MS}{a.group(2)}'
+            if a.group(3) == TAK_LDAP_UPDATE_INTERVAL_SECONDS:
+                return a.group(0)  # already the fleet value
+            found.append(int(a.group(3)))
+            return f'{a.group(1)}{a.group(2)}{TAK_LDAP_UPDATE_INTERVAL_SECONDS}{a.group(2)}'
 
         new_content = _tag_re.sub(lambda m: _attr_re.sub(_fix_attr, m.group(0)), content)
         if not found:
             return False
         _write_priv(CORECONFIG_PATH, new_content)
-        _log(f"CoreConfig <ldap updateinterval> {found[0]} -> {TAK_LDAP_UPDATE_INTERVAL_MS} "
-             f"(the unit is MILLISECONDS — {found[0]}ms expired the group cache on every check, "
-             f"so every auth lookup went live to LDAP). TAK Server picks this up on its NEXT "
-             f"restart; nothing was restarted for you.")
+        _log(f"CoreConfig <ldap updateinterval> {found[0]} -> {TAK_LDAP_UPDATE_INTERVAL_SECONDS} "
+             f"(the unit is SECONDS: TAK re-checks each connected user that often, so the old value "
+             f"let a removed user's connected client keep working for up to {found[0]} s). TAK Server "
+             f"picks this up on its NEXT restart; nothing was restarted for you.")
         return True
     except Exception as e:
         _log(f"CoreConfig updateinterval migration error (non-fatal): {str(e)[:160]}")
@@ -106044,13 +108067,15 @@ def takserver_ca_info():
                 # v10.0.1: no host keytool on a container box (JDK is inside the container) —
                 # list the truststore inside the running TAK container so old CAs are detected
                 # and the 'Revoke Old CA' box actually appears on arm64.
-                _kt = f'keytool -list -keystore {shlex.quote(ts_path)} -storepass {shlex.quote(cert_pass)}'
-                r = subprocess.run(f'docker exec {TAK_CONTAINER} bash -c {shlex.quote(_kt)}',
-                                   shell=True, capture_output=True, text=True, timeout=15)
+                # ops #1530: the password goes to keytool's prompt on stdin, not argv; and an
+                # argv, no host shell. `docker` is found on the same PATH the shell used.
+                r = subprocess.run(['docker', 'exec', '-i', TAK_CONTAINER, 'keytool', '-list', '-keystore', ts_path],
+                                   capture_output=True, text=True, timeout=15,
+                                   input=(cert_pass or '') + '\n')
             else:
                 r = subprocess.run(
-                    ['keytool', '-list', '-keystore', ts_path, '-storepass', cert_pass],
-                    capture_output=True, text=True, timeout=10)
+                    ['keytool', '-list', '-keystore', ts_path],
+                    capture_output=True, text=True, timeout=10, input=(cert_pass or '') + '\n')
             aliases = []
             trusted_aliases = []
             for line in r.stdout.split('\n'):
@@ -107083,11 +109108,14 @@ def _rotate_refresh_integrations(log):
         log(f"  ⚠ ATLAS TAK Server CA list skipped: {str(e)[:160]}")
 
 
-def _rotate_sh(argv, timeout=120):
+def _rotate_sh(argv, stdin=None, timeout=120):
     """Runs `runuser -u tak -- <argv>`, container-aware, and keeps the output: (ok, stdout+stderr).
-    An argv list, not a shell string: the truststore password goes in as one word."""
+    An argv list, not a shell string. ops #1530: the truststore password is never in argv;
+    the caller passes it as `stdin` (one line per keytool prompt) and the container form
+    gets `docker run -i`."""
     try:
-        r = subprocess.run(_rotate_tak_cert_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        r = subprocess.run(_rotate_tak_cert_argv(argv, stdin=stdin is not None), input=stdin,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True, timeout=timeout)
         return r.returncode == 0, r.stdout or ''
     except Exception as e:
@@ -107170,8 +109198,9 @@ def _pem_key(pem):
 
 def _rotate_truststore_entries(ts_path, storepass, sh):
     """[(alias, pem)] for every trustedCertEntry in a truststore, via `keytool -list -rfc`.
-    None if keytool cannot read it. sh(argv) -> (ok, output), argv run as `tak`."""
-    ok, out = sh(['keytool', '-list', '-rfc', '-keystore', ts_path, '-storepass', storepass])
+    None if keytool cannot read it. sh(argv, stdin) -> (ok, output), argv run as `tak`.
+    ops #1530: the password goes to keytool's prompt on stdin, never in argv."""
+    ok, out = sh(['keytool', '-list', '-rfc', '-keystore', ts_path], (storepass or '') + '\n')
     if not ok or 'Alias name:' not in out:
         return None
     entries = []
@@ -107293,24 +109322,35 @@ def _rotate_carry_forward_truststore(new_ts, prev_ts, prev_pass, cert_pass, old_
             dest = cn
         while dest.lower() in have_aliases:
             dest = f'{dest}-prev'
-        if run(f'runuser -u tak -- keytool -importkeystore -srckeystore {shlex.quote(prev_ts)} '
-               f'-srcstorepass {shlex.quote(prev_pass or cert_pass)} -srcalias {shlex.quote(alias)} '
-               f'-destkeystore {shlex.quote(new_ts)} -deststorepass {shlex.quote(cert_pass)} '
-               f'-destalias {shlex.quote(dest)} -noprompt 2>&1'):
+        # ops #1530: both passwords go to keytool's prompts on stdin, never in argv. keytool asks
+        # for the destination first (twice when it makes a NEW store), then the source; extra
+        # lines are never read. A short input does not fail a new store, it just isn't made.
+        src_pass = prev_pass or cert_pass
+        lines = [cert_pass, src_pass] if have else [cert_pass, cert_pass, src_pass]
+        if src_pass == cert_pass:
+            lines = [cert_pass] * 3
+        good, out = sh(['keytool', '-importkeystore', '-srckeystore', prev_ts, '-srcalias', alias,
+                        '-destkeystore', new_ts, '-destalias', dest, '-noprompt'],
+                       ''.join(f'{p or ""}\n' for p in lines))
+        if good:
             have_keys.add(key)
             have_aliases.add(dest.lower())
             trusted.add((cn or alias).lower())
             kept.append(dest)
         else:
-            log(f"  ⚠ Could not carry {alias} forward; {_live_count_text(live, cn or alias)} depend on it")
+            log(f"  ⚠ Could not carry {alias} forward; {_live_count_text(live, cn or alias)} depend on it"
+                f" ({out.strip()[-200:]})")
     # The CA being replaced signed every client cert issued up to now: it must stay trusted
     # even when the old truststore could not be read or did not hold it.
     if old_ca_name.lower() not in trusted and os.path.exists(old_pem):
-        if run(f'runuser -u tak -- keytool -import -trustcacerts -file {shlex.quote(old_pem)} '
-               f'-keystore {shlex.quote(new_ts)} -alias {shlex.quote(old_ca_name)} '
-               f'-deststorepass {shlex.quote(cert_pass)} -noprompt 2>&1'):
+        # ops #1530: password on stdin; twice, for when this import makes the store.
+        good, out = sh(['keytool', '-import', '-trustcacerts', '-file', old_pem, '-keystore', new_ts,
+                        '-alias', old_ca_name, '-noprompt'], f'{cert_pass or ""}\n' * 2)
+        if good:
             trusted.add(old_ca_name.lower())
             kept.append(old_ca_name)
+        else:
+            log(f"  ✗ Failed: {out.strip()[-200:]}")
     if old_ca_name.lower() not in trusted:
         log(f"  ⚠ {old_ca_name} is NOT in the new truststore; {_live_count_text(live, old_ca_name)} depend on it")
     log(f"  Carried forward: {', '.join(kept) if kept else 'none'}")
@@ -107681,7 +109721,8 @@ def _tak_truststore_drop_roots(ts_path, storepass, sh, log, cert_dir='/opt/tak/c
     2026-11-02). TAK 5.8's makeCert.sh `ca` imports the root itself under its CN, and
     infra-TAK used to add it again as `root-ca`, so entries are matched by subject == issuer,
     never by alias. The .p12 handed to clients is a different file and keeps the root.
-    sh(argv) -> (ok, output), argv run as `tak`. Returns (ok, removed aliases)."""
+    sh(argv, stdin) -> (ok, output), argv run as `tak`. Returns (ok, removed aliases).
+    ops #1530: the password goes to keytool's prompt on stdin, never in argv."""
     name = os.path.basename(ts_path)
     entries = _rotate_truststore_entries(ts_path, storepass, sh)
     if entries is None:
@@ -107697,36 +109738,45 @@ def _tak_truststore_drop_roots(ts_path, storepass, sh, log, cert_dir='/opt/tak/c
         root_key = ''
     ok, removed = True, []
     for alias, pem in roots:
-        good, out = sh(['keytool', '-delete', '-alias', alias, '-keystore', ts_path, '-storepass', storepass])
+        good, out = sh(['keytool', '-delete', '-alias', alias, '-keystore', ts_path], (storepass or '') + '\n')
         if not good:
             ok = False
             log(f"  ✗ Could not remove {alias} from {name}: {out.strip()[:200]}")
             continue
         removed.append(alias)
         src = os.path.join(cert_dir, 'root-ca.pem') if _pem_key(pem) == root_key else f'<the {alias} certificate>'
+        # No -storepass in the advice: keytool asks for it, so it stays out of `ps` and the history.
         log(f"  Removed root CA {alias} from {name}. Undo: runuser -u tak -- keytool -importcert -noprompt "
-            f"-alias {alias} -file {src} -keystore {ts_path} -storepass <certificate password>, "
+            f"-alias {alias} -file {src} -keystore {ts_path} (it asks for the certificate password), "
             "then restart TAK Server")
     return ok, removed
 
 
-def _tak_client_truststore_rebuild(ts_jks, storepass, run, cert_dir='/opt/tak/certs/files'):
+def _tak_client_truststore_rebuild(ts_jks, storepass, run, cert_dir='/opt/tak/certs/files', sh=None,
+                                   log=None):
     """v10.3.5 W6: the truststore handed to clients (truststore-<INT>.p12: /api/download/truststore,
     integration packages) = TAK Server's trust list + the root. It needs the root because a
     root-signed server cert (W1) chains to nothing else. Built fresh beside the old one and
     moved over it: importing into the existing .p12 merged, so a revoked CA stayed in it.
-    run(cmd) -> bool, the rotations' container-aware runner. Returns True on success."""
+    run(cmd) -> bool, the rotations' container-aware runner (rm, mv). Returns True on success.
+    ops #1530: keytool runs through sh(argv, stdin) (default _rotate_sh) with the password on
+    stdin, never in argv. keytool asks for a NEW store's password twice, then the source's;
+    when its input runs short it does not fail, it just makes no file, and then `mv` fails."""
+    sh = sh or _rotate_sh
     p12 = ts_jks[:-4] + '.p12'
     new = p12 + '.new'
     q = shlex.quote
+    pw = f'{storepass or ""}\n'
     run(f'rm -f {q(new)}')
-    ok = (run(f'runuser -u tak -- keytool -importkeystore -srckeystore {q(ts_jks)} -srcstoretype JKS '
-              f'-srcstorepass {q(storepass)} -destkeystore {q(new)} -deststoretype PKCS12 '
-              f'-deststorepass {q(storepass)} -noprompt 2>&1')
-          and run(f'runuser -u tak -- keytool -importcert -noprompt -alias root-ca '
-                  f'-file {q(os.path.join(cert_dir, "root-ca.pem"))} -keystore {q(new)} '
-                  f'-storetype PKCS12 -storepass {q(storepass)} 2>&1')
-          and run(f'mv -f {q(new)} {q(p12)}'))
+    ok, out = sh(['keytool', '-importkeystore', '-srckeystore', ts_jks, '-srcstoretype', 'JKS',
+                  '-destkeystore', new, '-deststoretype', 'PKCS12', '-noprompt'], pw * 3)
+    if ok:
+        ok, out = sh(['keytool', '-importcert', '-noprompt', '-alias', 'root-ca',
+                      '-file', os.path.join(cert_dir, 'root-ca.pem'), '-keystore', new,
+                      '-storetype', 'PKCS12'], pw * 2)
+    if not ok and log:
+        log(f"  ✗ Failed: {out.strip()[-200:]}")
+    ok = ok and run(f'mv -f {q(new)} {q(p12)}')
     if not ok:
         run(f'rm -f {q(new)}')
     return ok
@@ -107842,8 +109892,11 @@ def takserver_revoke_old_ca():
 
             log("")
             log(f"Step 2/5: Removing {old_ca_alias} from {ts_name}...")
-            if not run(f'runuser -u tak -- keytool -delete -alias {shlex.quote(old_ca_alias)} '
-                       f'-keystore {shlex.quote(ts_path)} -storepass {shlex.quote(cert_pass)} 2>&1'):
+            # ops #1530: the password goes to keytool's prompt on stdin, never in argv.
+            _good, _out = _rotate_sh(['keytool', '-delete', '-alias', old_ca_alias, '-keystore', ts_path],
+                                     (cert_pass or '') + '\n')
+            if not _good:
+                log(f"  ✗ Failed: {_out.strip()[-200:]}")
                 raise Exception(f'keytool could not remove {old_ca_alias}; nothing was revoked')
             log(f"✓ {old_ca_alias} removed")
 
@@ -107858,7 +109911,7 @@ def takserver_revoke_old_ca():
 
             log("")
             log("Step 4/5: Rebuilding the truststore given to clients (current CAs + root)...")
-            if _tak_client_truststore_rebuild(ts_path, cert_pass, run, cert_dir):
+            if _tak_client_truststore_rebuild(ts_path, cert_pass, run, cert_dir, log=log):
                 log(f"✓ {ts_name[:-4]}.p12 rebuilt")
             else:
                 problems.append(f'{ts_name[:-4]}.p12 was not rebuilt and may still list {old_ca_alias}')
@@ -109007,7 +111060,16 @@ def takserver_control():
                 results['ldap_resync'] = msg
         # v10.0.1: container-aware lifecycle — _tak_systemctl maps start/stop/
         # restart to `docker ...` in container mode (native systemctl on .deb).
-        subprocess.run(_tak_systemctl(action), shell=True, capture_output=True, text=True, timeout=120)
+        if action == 'restart' and not _tak_is_container():
+            # ops #1981: stop, end the plugin-manager and retention JVMs the stop leaves, then start.
+            # Native only (not container), so the commands are these fixed strings, the same text _tak_systemctl returns there.
+            subprocess.run('systemctl stop takserver', shell=True, capture_output=True, text=True, timeout=120)
+            _tak_reap_aux_jvms()
+            subprocess.run('systemctl start takserver', shell=True, capture_output=True, text=True, timeout=120)
+        else:
+            subprocess.run(_tak_systemctl(action), shell=True, capture_output=True, text=True, timeout=120)
+            if action == 'stop':
+                _tak_reap_aux_jvms()
         time.sleep(3)
         results['core'] = {'success': True, 'running': _takserver_running_local()}
     return jsonify({'success': True, 'results': results, 'action': action, 'target': target,
@@ -109586,6 +111648,10 @@ def upload_fedhub_package():
         _stem, _ext = os.path.splitext(fn)
         if _ext and _ext != _ext.lower():
             fn = _stem + _ext.lower()
+        if fn.endswith('.rpm'):
+            # ops #1953: the hub installs from a .deb with apt; the tak.gov .rpm has no deploy path yet.
+            return jsonify({'error': 'Federation Hub deploys to Ubuntu (or Debian) hosts only, from the .deb. '
+                                     'The Rocky/RHEL .rpm is not supported yet. Upload the .deb for an Ubuntu host.'}), 400
         if not fn.endswith('.deb'):
             return jsonify({'error': 'Federation Hub upload must be a .deb file'}), 400
         # ops #1816: Federation Hub 5.9 needs Java 25 like TAK Server 5.9; not supported yet.
@@ -109765,31 +111831,41 @@ TAK_LIB_DIR = '/opt/tak/lib'
 TAK_PLUGINS_CONF_DIR = '/opt/tak/conf/plugins'
 
 
+def _takserver_plugin_dir_names(path, suffix):
+    """Sorted names ending in `suffix` in a TAK Server plugin folder (ops #1952).
+
+    A plain read, not `ls` through the root broker: both folders are readable by the console on
+    every layout (native 755, Docker bundle 775), and `ls` is not on the broker's allow-list, so each
+    call through it left a WOULD-DENY in the broker audit log (it holds broker enforcement off for
+    72 h) and an enforcing broker refuses it, so the plugin list showed empty. A folder the console
+    cannot read is an empty list, never a 500 (what an enforcing broker already gave)."""
+    try:
+        return sorted(fn for fn in os.listdir(path) if fn.endswith(suffix))
+    except OSError:
+        return []
+
+
 @app.route('/api/takserver/plugins/list')
 @login_required
 def takserver_plugins_list():
     """List installed plugins: union of JARs in /opt/tak/lib/ and YAMLs in /opt/tak/conf/plugins/."""
     plugins = {}
     if os.path.isdir(TAK_LIB_DIR):
-        r = subprocess.run(_sudo_wrap(['ls', TAK_LIB_DIR]), capture_output=True, text=True, timeout=5)
-        for fn in (r.stdout.splitlines() if r.returncode == 0 else []):
-            if fn.endswith('.jar'):
-                stem = fn[:-4]
-                plugins[stem] = {'jar': fn, 'classname': None, 'has_config': False}
+        for fn in _takserver_plugin_dir_names(TAK_LIB_DIR, '.jar'):
+            stem = fn[:-4]
+            plugins[stem] = {'jar': fn, 'classname': None, 'has_config': False}
     if os.path.isdir(TAK_PLUGINS_CONF_DIR):
-        r2 = subprocess.run(_sudo_wrap(['ls', TAK_PLUGINS_CONF_DIR]), capture_output=True, text=True, timeout=5)
-        for fn in (r2.stdout.splitlines() if r2.returncode == 0 else []):
-            if fn.endswith('.yaml'):
-                classname = fn[:-5]
-                matched = False
-                for stem, entry in plugins.items():
-                    if stem.lower().replace('-', '').replace('_', '') in classname.lower().replace('.', '').replace('-', '').replace('_', ''):
-                        entry['classname'] = classname
-                        entry['has_config'] = True
-                        matched = True
-                        break
-                if not matched:
-                    plugins[classname] = {'jar': None, 'classname': classname, 'has_config': True}
+        for fn in _takserver_plugin_dir_names(TAK_PLUGINS_CONF_DIR, '.yaml'):
+            classname = fn[:-5]
+            matched = False
+            for stem, entry in plugins.items():
+                if stem.lower().replace('-', '').replace('_', '') in classname.lower().replace('.', '').replace('-', '').replace('_', ''):
+                    entry['classname'] = classname
+                    entry['has_config'] = True
+                    matched = True
+                    break
+            if not matched:
+                plugins[classname] = {'jar': None, 'classname': classname, 'has_config': True}
     result = sorted(plugins.values(), key=lambda x: (x['jar'] is None, x.get('jar') or x.get('classname', '')))
     return jsonify({'plugins': result})
 
@@ -109925,10 +112001,9 @@ def takserver_plugin_remove(jarname):
         subprocess.run(_sudo_wrap(['rm', jar_path]), capture_output=True, text=True, timeout=10)
         removed_yaml = []
         if os.path.isdir(TAK_PLUGINS_CONF_DIR):
-            r2 = subprocess.run(_sudo_wrap(['ls', TAK_PLUGINS_CONF_DIR]), capture_output=True, text=True, timeout=5)
             stem = jarname[:-4].lower().replace('-', '').replace('_', '')
-            for fn in (r2.stdout.splitlines() if r2.returncode == 0 else []):
-                if fn.endswith('.yaml') and stem in fn.lower().replace('.', '').replace('-', '').replace('_', ''):
+            for fn in _takserver_plugin_dir_names(TAK_PLUGINS_CONF_DIR, '.yaml'):
+                if stem in fn.lower().replace('.', '').replace('-', '').replace('_', ''):
                     subprocess.run(_sudo_wrap(['rm', os.path.join(TAK_PLUGINS_CONF_DIR, fn)]),
                                    capture_output=True, text=True, timeout=10)
                     removed_yaml.append(fn)
@@ -111744,6 +113819,7 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
         _say('Stopping TAK Server…')
         subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']),
                        capture_output=True, timeout=300)
+        _tak_reap_aux_jvms(_say)    # ops #1981
         _stage['stopped'] = True
 
         # 4. Install the 5.8 package. After this line the box is mid-upgrade.
@@ -111753,7 +113829,8 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
         # This IS the operator-driven upgrade that hold protects, so it must get past
         # it — without the flag apt refuses with exit 100 and unpacks nothing (#117).
         # apt clears the hold as it upgrades (measured on test12 2026-10-11, selection
-        # went hold -> install), so a hold that was there before is put back below.
+        # went hold -> install). ops #1877: a hold is not put back (see _dpkg_pkg_unhold): this
+        # package comes from a file, so nothing needs the hold.
         _say('Installing %s …' % os.path.basename(pkg_path))
         if _distro_family() == 'rhel':
             cmd = 'dnf -y install ' + shlex.quote(pkg_path) + ' 2>&1'
@@ -111767,9 +113844,8 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
         # new version is on disk, so an unchanged version means apt refused outright
         # (hold, lock, bad file, dependency) and this is not the expected stop.
         _ver_after = _installed_version()
-        if _held_before:
-            subprocess.run(_sudo_wrap(['dpkg', '--set-selections']), input='takserver hold\n',
-                           capture_output=True, text=True, timeout=30)
+        if _held_before and (rc == 0 or (_ver_after and _ver_after != _ver_before)):
+            _dpkg_pkg_unhold('takserver', _log)     # only when the install worked or unpacked (ops #1877)
         if rc != 0 and _ver_before and _ver_after == _ver_before:
             return fail('The package installer failed (exit %d) and TAK Server is still '
                         'version %s — nothing was installed. See the output above.'
@@ -112661,9 +114737,11 @@ def _tak_upgrade_apt_install(cwd, pkg_name, upgrade_log, timeout_sec=600):
     pkg = _tak_deb_package_name(pkg_name)
     held_before = _dpkg_pkg_is_held(pkg)
     if held_before:
-        upgrade_log.append(f'  {pkg} is on apt hold. Installing past the hold; the hold is put back after.')
+        upgrade_log.append(f'  {pkg} is on apt hold (an earlier patch job left it, or it was set by hand). '
+                           f'Installing past the hold; the hold is cleared after.')
     cmd = f'stdbuf -oL -eL apt-get install -y --allow-downgrades ./{qn} 2>&1'
     cmd = cmd.replace(' ./', ' --allow-change-held-packages ./', 1)     # GH #880, see above
+    _tak_apt_rc = {}
     try:
         proc = subprocess.Popen(
             cmd, shell=True, cwd=cwd, env=_aenv,
@@ -112689,10 +114767,13 @@ def _tak_upgrade_apt_install(cwd, pkg_name, upgrade_log, timeout_sec=600):
             t.join(timeout=5)
             raise
         t.join(timeout=5)
-        return proc.returncode if proc.returncode is not None else 1
+        _tak_apt_rc['rc'] = proc.returncode if proc.returncode is not None else 1
+        return _tak_apt_rc['rc']
     finally:
-        if held_before:
-            _dpkg_pkg_hold(pkg, upgrade_log)
+        # only after an install that worked (security review of ops #1877): a refused or failed update
+        # changed nothing, so the hold stays as it was
+        if held_before and _tak_apt_rc.get('rc') == 0:
+            _dpkg_pkg_unhold(pkg, upgrade_log)
 
 
 # A Debian package name (Debian Policy 5.6.7): lowercase letters, digits, + - . ; 2+ chars.
@@ -112721,19 +114802,26 @@ def _dpkg_pkg_is_held(pkg):
         return False
 
 
-def _dpkg_pkg_hold(pkg, upgrade_log):
-    """Put an apt hold back on `pkg` (GH #880). Logs, never raises: the update result stands
-    whether or not the hold could be put back."""
+def _dpkg_pkg_unhold(pkg, upgrade_log):
+    """Clear an apt hold on `pkg` after the console's own TAK Server install (ops #1877). Logs, never
+    raises: the update result stands whether or not the hold could be cleared.
+
+    TAK Server is installed from a package FILE, never from an apt repository, so apt (the
+    patch job, unattended upgrades) never upgrades it and a hold protects nothing. All it did was
+    stop the next update (GH #880), and the old rule put it back after each update, so a hold that an
+    older release's patch job left behind stayed on the box for good. The OS patch and OS-upgrade jobs
+    still hold TAK themselves while they run."""
     try:
-        r = subprocess.run(_sudo_wrap(['dpkg', '--set-selections']), input=f'{pkg} hold\n',
+        r = subprocess.run(_sudo_wrap(['dpkg', '--set-selections']), input=f'{pkg} install\n',
                            capture_output=True, text=True, timeout=30)
-        if r.returncode == 0 and _dpkg_pkg_is_held(pkg):
-            upgrade_log.append(f'  ✓ {pkg} is on apt hold again, as it was before the update.')
+        if r.returncode == 0 and not _dpkg_pkg_is_held(pkg):
+            upgrade_log.append(f'  ✓ The apt hold on {pkg} is cleared. TAK Server comes from a package file, '
+                               f'so apt never upgrades it and a hold protects nothing.')
             return True
-        upgrade_log.append(f'  ⚠ Could not put the apt hold back on {pkg}. The update itself is '
-                           f'not affected, and OS patching still holds {pkg} while it runs.')
+        upgrade_log.append(f'  ⚠ Could not clear the apt hold on {pkg}. The update itself is not affected. '
+                           f'To clear it by hand: sudo apt-mark unhold {pkg}')
     except Exception as e:
-        upgrade_log.append(f'  ⚠ Could not put the apt hold back on {pkg} ({str(e)[:120]}).')
+        upgrade_log.append(f'  ⚠ Could not clear the apt hold on {pkg} ({str(e)[:120]}).')
     return False
 
 
@@ -116618,6 +118706,12 @@ def run_takserver_upgrade_container(zip_path, mark_complete=True, migration=Fals
         # mount was written by the console user (and the certs carried over from the old
         # bundle keep their old ownership). Same fix as the deploy path, same reason —
         # a no-op on the pre-hardened images, which run as root inside the container.
+        # ops #1867: first take the "other" write bit off anything carried over from the old
+        # tree (or left by an unpack of older code on the resume path).
+        try:
+            _tak_bundle_drop_world_write([new_ctx], ulog)
+        except Exception as _bww_e:
+            ulog(f"  ⚠ bundle mode repair error (non-fatal): {str(_bww_e)[:120]}")
         _container_own_tree(new_tak, ulog)
         if not _start_stack(new_ctx, new_tak, before_tak=_db_holds_tak_data if resume else None):
             if migration:
@@ -117062,6 +119156,7 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
         say('Stopping TAK Server on the core…')
         subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True,
                        timeout=300)
+        _tak_reap_aux_jvms(say)    # ops #1981
         t_down = time.time()
 
         say('')
@@ -117443,8 +119538,10 @@ def _s1_db_apt_install_cmd(db_name):
       --allow-change-held-packages" (exit 100, nothing unpacked). The OS-upgrade job holds this
       package on Server One and keeps any hold it finds, so a hold that outlived one job stays for
       good (same cause as GH #880 on the core). apt drops the hold as it upgrades,
-    - puts a hold that was there before back (`sudo apt-mark hold`, the command those jobs use),
-      also when the install failed, and says so; a put-back that fails is said, never an error,
+    - clears a hold that was there before (`sudo apt-mark unhold`; ops #1877: the package comes from a
+      file, so nothing needs the hold, and it used to be put back), only when the install worked (a
+      failed one changed nothing, so the hold stays), and says so; a clear that fails is said, never
+      an error,
     - exits with apt's own exit code, so the caller's success test is unchanged.
     The core is already upgraded when this runs, so a refused install here leaves TAK stopped."""
     pkg = 'takserver-database'
@@ -117454,15 +119551,16 @@ def _s1_db_apt_install_cmd(db_name):
         f'PKG={pkg}\n'
         'HELD=no\n'
         'apt-mark showhold 2>/dev/null | grep -qx "$PKG" && HELD=yes\n'
-        '[ "$HELD" = yes ] && echo "$PKG is on apt hold. Installing past the hold; the hold is put back after."\n'
+        '[ "$HELD" = yes ] && echo "$PKG is on apt hold (an earlier patch job left it, or it was set by hand). Installing past the hold; the hold is cleared after."\n'
         'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades '
         f'--allow-change-held-packages {deb} 2>&1\n'
         'RC=$?\n'
-        'if [ "$HELD" = yes ]; then\n'
-        '  if sudo apt-mark hold "$PKG" >/dev/null 2>&1; then\n'
-        '    echo "$PKG is on apt hold again, as it was before the update."\n'
+        'if [ "$HELD" = yes ] && [ "$RC" -eq 0 ]; then\n'
+        '  sudo apt-mark unhold "$PKG" >/dev/null 2>&1\n'
+        '  if apt-mark showhold 2>/dev/null | grep -qx "$PKG"; then\n'
+        '    echo "Could not clear the apt hold on $PKG. The update itself is not affected. To clear it by hand: sudo apt-mark unhold $PKG"\n'
         '  else\n'
-        '    echo "Could not put the apt hold back on $PKG. The update itself is not affected."\n'
+        '    echo "The apt hold on $PKG is cleared. TAK Server comes from a package file, so apt never upgrades it and a hold protects nothing."\n'
         '  fi\n'
         'fi\n'
         'exit $RC\n'
@@ -117513,7 +119611,7 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         # Step 1: Update Core (local) — per TAK guide, core first
         ulog("")
         ulog("━━━ Step 1/4: Stopping TAK Server ━━━")
-        subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True, timeout=90)
+        _tak_stop_and_reap(ulog)    # ops #1981: the plugin manager and retention JVMs outlive the plain stop
         ulog("✓ TAK Server stopped")
 
         ulog("")
@@ -118110,8 +120208,16 @@ def run_takserver_two_server_db_migrate(
         tak_migrate_log.append(entry)
         print(entry, flush=True)
 
+    def mlog_page(msg):
+        # The move log on the console page only, not the journal. For a reason text that came back from
+        # the password check on Server One: it holds no password (the password goes in on stdin and the
+        # reasons are fixed words or psql's first error line), but it comes out of a password function,
+        # so it stays out of print (CodeQL py/clear-text-logging-sensitive-data, ops #1483).
+        tak_migrate_log.append(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
     remote_dump = '/tmp/cot_migrate_infra_tak.dump'
     stopped_tak = False
+    standdown_until = None
     new_host = (new_s1_cfg.get('host') or '').strip()
     old_host = (old_s1_cfg.get('host') or '').strip()
 
@@ -118121,6 +120227,21 @@ def run_takserver_two_server_db_migrate(
         mlog(f'  From: {old_host}')
         mlog(f'  To:   {new_host}')
         mlog('=' * 50)
+
+        # ops #1991: Guard Dog's password check runs every 2 minutes and tests CoreConfig.xml's
+        # password against the database host written in ITS script. The move rewrites
+        # CoreConfig.xml first and those scripts about a second later; a check that started in
+        # between tested the new password on the OLD host, called it drift, patched the old
+        # host's password into CoreConfig.xml and restarted TAK Server. Pause every Guard Dog
+        # database check for the whole move (the same marker the database-server jobs use);
+        # the `finally` below lifts it. Nothing has been touched yet, so a failure here stops.
+        try:
+            standdown_until = _dbserver_standdown_begin('db-move')
+        except Exception as e:
+            mlog(f"✗ Could not pause Guard Dog's database checks: {str(e)[:160]}. Nothing was changed; retry the move.")
+            tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
+            return
+        mlog("✓ Guard Dog's database checks are paused until the move ends")
 
         ok, out = _ssh_probe(old_s1_cfg, 'echo OLD_SSH_OK', timeout=20)
         if not ok:
@@ -118156,7 +120277,7 @@ def run_takserver_two_server_db_migrate(
                 mlog(f'✗ {ver_err}')
                 tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
                 return
-            mlog('✓ takserver-database .deb version matches current Server One')
+            mlog('✓ takserver-database package version matches current Server One')
 
         db_pass = (tak_cfg_snapshot.get('database', {}).get('password') or '').strip()
         if not db_pass and os.path.exists('/opt/tak/CoreConfig.xml'):
@@ -118187,6 +120308,7 @@ def run_takserver_two_server_db_migrate(
         mlog('')
         mlog('━━━ Stopping TAK Server (this host) ━━━')
         subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True, timeout=45)
+        _tak_reap_aux_jvms(mlog)    # ops #1981
         stopped_tak = True
         mlog('✓ TAK Server stopped')
 
@@ -118290,7 +120412,8 @@ def run_takserver_two_server_db_migrate(
         pw_verify = db_pass
         ok_v, msg_v = _verify_server_one_db_password(new_s1_cfg, pw_verify, db_port=db_port, db_user=db_user, db_name=db_name)
         if not ok_v:
-            mlog(f'✗ DB auth check on new host failed: {msg_v}')
+            mlog_page(f'✗ DB auth check on new host failed: {msg_v}')
+            print('[db-move] DB auth check on new host failed; the reason is in the move log on the console page', flush=True)
             mlog('  (Restored DB keeps the martiuser password from the old server — ensure saved/CoreConfig password matches.)')
             tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
             return
@@ -118377,6 +120500,11 @@ def run_takserver_two_server_db_migrate(
         if stopped_tak:
             mlog('⚠ Restarting TAK Server (migration did not finish cleanly)')
             subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=45)
+        if standdown_until:
+            try:
+                _dbserver_standdown_end(only_if_until=standdown_until)
+            except Exception as e:
+                print(f'[dbserver] could not lift the Guard Dog pause after the database move: {e}', flush=True)
 
 
 @app.route('/api/deploy/cancel', methods=['POST'])
@@ -118619,7 +120747,7 @@ def _log_deploy_warning_summary_inner():
     finally:
         _deploy_warn_capture['on'] = True
 
-def run_cmd(cmd, desc=None, check=True, quiet=False, log=None):
+def run_cmd(cmd, desc=None, check=True, quiet=False, log=None, input=None):
     # v10.1.22 (Wave 2b ride-along): optional `log` sink — the module-registry
     # job runner passes the module's job log; default stays the TAK deploy_log
     # (the ~72 existing TAK-deploy call sites are byte-identical in behavior).
@@ -118638,8 +120766,23 @@ def run_cmd(cmd, desc=None, check=True, quiet=False, log=None):
         # its privileged binaries (dnf/rpm/docker/systemctl/firewall + coreutils on
         # /opt/tak) through the broker shims, else every step fails "must be run with
         # superuser privileges". No-op as root / when shims absent.
+        # input (ops #1530): text for the command's stdin, e.g. a secret that must not
+        # be on the command line. None = no stdin, as before.
+        #
+        # ops #1981: a TAK Server stop leaves its plugin-manager and retention JVMs running (see
+        # _tak_reap_aux_jvms). Every deploy step that stops TAK goes through here, so the leftover
+        # check lives here: after a stop, and between the stop and the start of a restart.
+        _tak_cmd = cmd.strip() if isinstance(cmd, str) else ''
+        if _tak_cmd == 'systemctl restart takserver' and not _tak_is_container():
+            subprocess.run('systemctl stop takserver', shell=True, capture_output=True, text=True,
+                           timeout=600, env=_broker_shim_env())
+            _tak_reap_aux_jvms(_step)
+            cmd = 'systemctl start takserver'
+            _tak_cmd = ''
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=600,
-                           env=_broker_shim_env())
+                           env=_broker_shim_env(), input=input)
+        if _tak_cmd == 'systemctl stop takserver':
+            _tak_reap_aux_jvms(_step)
         if not quiet and r.stdout.strip():
             for line in r.stdout.strip().split('\n'):
                 if 'NEEDRESTART' not in line:
@@ -118671,6 +120814,58 @@ def wait_for_package_lock():
     NO TIMEOUT - waits as long as needed. Ticks every 10 seconds."""
     return wait_for_unattended_upgrade_worker(
         log_step, deploy_log, lambda: deploy_status.get('cancelled'))
+
+
+# ops #1988: fresh-install run fi-20261209-105141 (Ubuntu 22.04, dev 6961d74). The TAK Server deploy
+# ran `apt-get install` of the .deb; the download from a slow host took 9 minutes, so the console's
+# 600 s limit (run_cmd) fired while the takserver postinst was still running. The console stops its
+# own shell at the limit; apt-get and dpkg keep running and keep the dpkg lock. The deploy then went
+# to its dpkg fallback (it failed on that lock), read the half-configured state and stopped with
+# "FATAL: TAK Server did not install", seconds before dpkg finished a good install. A package that
+# is still being configured is not a failed install: after the limit, wait for apt and dpkg to end,
+# then read the package state.
+TAK_APT_SETTLE_WAIT = 1200     # seconds to wait for a running apt/dpkg to end (a slow postinst, 81 s in the box)
+TAK_APT_SETTLE_POLL = 5
+
+
+def _tak_pkg_state():
+    """(dpkg status text, installed) for the takserver package. `installed` needs the package at
+    `install ok installed` AND the unpacked tree: an empty /opt/tak is what a failed unpack leaves."""
+    try:
+        st = subprocess.run("dpkg-query -W -f='${Status}' takserver 2>/dev/null",
+                            shell=True, capture_output=True, text=True, timeout=30).stdout.strip()
+    except Exception:
+        st = ''
+    return st, ('install ok installed' in st and os.path.exists('/opt/tak/CoreConfig.example.xml'))
+
+
+def _apt_or_dpkg_busy():
+    """True while an apt/dpkg lock file is open, or an apt-get/apt/dpkg process runs. The process
+    check covers a box with no lsof (_apt_lock_held fails open there). Never raises."""
+    if _apt_lock_held():
+        return True
+    try:
+        r = subprocess.run(['pgrep', '-x', 'apt-get|apt|dpkg'], capture_output=True, text=True, timeout=10)
+        return r.returncode == 0 and bool((r.stdout or '').strip())
+    except Exception:
+        return False
+
+
+def _tak_apt_settle(log_fn, max_wait=TAK_APT_SETTLE_WAIT, poll=TAK_APT_SETTLE_POLL):
+    """Wait (bounded) until no apt or dpkg is running, then read the takserver package state.
+    Returns (status text, installed). Returns at once when nothing is running. After max_wait it
+    gives up waiting, says so, and returns the state as it is."""
+    waited = 0
+    while _apt_or_dpkg_busy():
+        if waited >= max_wait:
+            log_fn(f"  ⚠ apt or dpkg is still running after {waited}s; going on with the package state as it is.")
+            break
+        if waited % 30 == 0:
+            log_fn(f"  ⏳ apt/dpkg is still working (the console's time limit for the step has passed); "
+                   f"waiting for it to end... {waited}s")
+        time.sleep(poll)
+        waited += poll
+    return _tak_pkg_state()
 
 
 # ==========================================================================
@@ -119368,6 +121563,16 @@ def _setup_pgdg_apt_source():
             except Exception:
                 pass
             return False
+        # ops #1872: the key must be exactly one primary key with PGDG's fingerprint before it is written.
+        # A vendor that rotates its key gets a plain message, and a keyring already on the box is left alone.
+        _fprs = _key_primary_fprs(key)
+        if _fprs is None:
+            _pkg_install(['gnupg'], log_fn=log_step, timeout=300)
+            _fprs = _key_primary_fprs(key)
+        if not _fpr_allowed(_fprs, PGDG_APT_KEY_FPR):
+            log_step("")
+            log_step("✗ FATAL: " + _vendor_key_refusal('PostgreSQL', PGDG_APT_KEY_FPR, _fprs))
+            return False
         # v10.3.0 W1: the codename comes from /etc/os-release (lsb_release fallback). The
         # old `or 'jammy'` guess wrote 22.04's PGDG channel onto any box where lsb_release
         # was missing — which is the DEFAULT on noble minimal images.
@@ -119430,15 +121635,27 @@ _TAK_HEALTH_DIRS = ((TAK_CONTAINER, '/opt/tak/health/takserver'),
 # The stock takserver check's client-cert args (takserver-docker-hardened-5.8-RELEASE-75),
 # and what replaces them.
 _TAK_HEALTH_P12_ARGS = '--cert-type P12 --cert /opt/tak/certs/files/"$ADMIN_CERT_NAME".p12:"$ADMIN_CERT_PASS"'
+# ops #1530: the key password goes to curl as a config file on a pipe (`-K <(printf ...)`,
+# printf is a bash builtin), never on curl's command line: every local account on the host
+# reads the container's process list, and the check runs every 30 s.
 _TAK_HEALTH_PEM_ARGS = ('--cert /opt/tak/certs/files/"$ADMIN_CERT_NAME".pem '
-                        '--key /opt/tak/certs/files/"$ADMIN_CERT_NAME".key --pass "$ADMIN_CERT_PASS"')
+                        '--key /opt/tak/certs/files/"$ADMIN_CERT_NAME".key '
+                        '-K <(printf \'pass = "%s"\\n\' "$_infratak_hc_pass")')
+# What v10.4.x before ops #1530 wrote: the password in curl's argv. Rewritten on the next update.
+_TAK_HEALTH_PEM_ARGS_ARGV = ('--cert /opt/tak/certs/files/"$ADMIN_CERT_NAME".pem '
+                             '--key /opt/tak/certs/files/"$ADMIN_CERT_NAME".key --pass "$ADMIN_CERT_PASS"')
+# curl's config syntax: inside "..." a backslash and a double quote are escaped.
+_TAK_HEALTH_PASS_ESCAPE = (
+    '# infra-TAK (ops #1530): curl reads the key password from a config on a pipe, not its command line.\n'
+    r'_infratak_hc_pass=${ADMIN_CERT_PASS//\\/\\\\}' '\n'
+    r'_infratak_hc_pass=${_infratak_hc_pass//\"/\\\"}' '\n\n')
 _TAK_HEALTH_CERT_DEFAULTS = (
     '# infra-TAK: nothing sets ADMIN_CERT_NAME / ADMIN_CERT_PASS, so default them to the\n'
     '# admin cert the deploy creates and the cert password from cert-metadata.sh.\n'
     'ADMIN_CERT_NAME=${ADMIN_CERT_NAME:-admin}\n'
     'if [ -z "$ADMIN_CERT_PASS" ]; then\n'
     '    ADMIN_CERT_PASS=$(. /opt/tak/certs/cert-metadata.sh >/dev/null 2>&1; echo "$PASS")\n'
-    'fi\n\n')
+    'fi\n\n' + _TAK_HEALTH_PASS_ESCAPE)
 
 
 def _tak_rebaseline_image_files(name, baseline, _cx, _cread, _cwrite, _say):
@@ -119539,13 +121756,20 @@ def _tak_repair_container_healthchecks(log=None):
             if name == TAK_CONTAINER:
                 script = f'{hdir}/health_check.sh'
                 body = _cread(name, script)
+                anchor = 'takserver_https_response='
                 if body and _TAK_HEALTH_P12_ARGS in body:
-                    anchor = 'takserver_https_response='
                     new = body.replace(_TAK_HEALTH_P12_ARGS, _TAK_HEALTH_PEM_ARGS)
                     new = new.replace(anchor, _TAK_HEALTH_CERT_DEFAULTS + anchor, 1)
                     if _cwrite(name, script, new):
                         changed = True
                         _say(f"  ✓ {name} healthcheck: admin cert named, PEM cert/key instead of legacy .p12")
+                elif body and _TAK_HEALTH_PEM_ARGS_ARGV in body:
+                    # ops #1530: a box repaired by an earlier version has the password in curl's argv.
+                    new = body.replace(_TAK_HEALTH_PEM_ARGS_ARGV, _TAK_HEALTH_PEM_ARGS)
+                    new = new.replace(anchor, _TAK_HEALTH_PASS_ESCAPE + anchor, 1)
+                    if _cwrite(name, script, new):
+                        changed = True
+                        _say(f"  ✓ {name} healthcheck: key password off curl's command line")
             lst = f'{hdir}/critical_file_list.txt'
             body = _cread(name, lst)
             if body:
@@ -119610,6 +121834,138 @@ def _tak_bundle_repair_exec_bits(root, log=None):
         log(f"  repaired {fixed} bundle script(s) shipped without the execute bit "
             f"(upstream packaging issue — the DB container entrypoint is one of them)")
     return fixed
+
+
+def _tak_bundle_roots():
+    """The folders that hold an unpacked TAK Docker bundle on this box: the unzip folder, and
+    the bundle /opt/tak points into when that is somewhere else (an older layout)."""
+    roots = []
+    try:
+        if os.path.isdir(TAK_DOCKER_ROOT) and not os.path.islink(TAK_DOCKER_ROOT):
+            roots.append(os.path.realpath(TAK_DOCKER_ROOT))
+        if os.path.islink('/opt/tak'):
+            live = os.path.dirname(os.path.realpath('/opt/tak'))
+            inside = any(live == r or live.startswith(r + os.sep) for r in roots)
+            if not inside and _tak_is_bundle_dir(live):
+                roots.append(live)
+    except OSError:
+        pass
+    return roots
+
+
+_TAK_BUNDLE_WW_BATCH = 200      # paths per root-container chmod call
+
+
+def _tak_bundle_drop_world_write(roots=None, plog=None):
+    """ops #1867 — nothing in an unpacked TAK Docker bundle is writable by every local account.
+
+    The tak.gov Docker zips record most files as 666 or 777 (verified on 5.8-105 and 5.9-24:
+    171 of 180 files), and every release up to 10.4.13 copied those modes to disk. On a box
+    whose console home other accounts can enter, any local account (nobody, postgres, a
+    process out of a container) could then edit makeCert.sh, setenv.sh or the health scripts,
+    and the edit ran at the next certificate action or TAK start. The unpack no longer keeps
+    those bits (_safe_extract_zip); this is the repair for trees already on disk, and for
+    anything a TAK update carries over from an old tree.
+
+    Takes the "other" write bit off every regular file and folder under each root. Nothing
+    else changes: no owner, no other bit, so the container still reaches the tree through
+    group 0 (_container_own_tree) and the read and execute bits. Links are never followed or
+    changed, and a folder with the sticky bit is left alone (a shared temp folder is made
+    that way on purpose). Modes only ever get tighter.
+
+    The console owns what it unpacked, so it changes those itself, through an open file
+    handle (a link put in the place of a file meanwhile is refused, not followed). An entry
+    it does not own is changed by root inside the TAK image with only that tree mounted; a
+    host chmod as root is not used here.
+
+    Returns (fixed, left): how many entries were changed, and the paths still writable."""
+    def _say(m):
+        (plog or (lambda x: print(f"TAK bundle modes: {x}", flush=True)))(m)
+
+    roots = list(_tak_bundle_roots() if roots is None else roots)
+
+    def _is_open(mode):
+        """True for a regular file, or a folder without the sticky bit, that "other" can write."""
+        if not mode & _stat.S_IWOTH:
+            return False
+        return _stat.S_ISREG(mode) or (_stat.S_ISDIR(mode) and not mode & _stat.S_ISVTX)
+
+    def _scan(root):
+        found = []
+        try:
+            if os.path.islink(root) or not os.path.isdir(root):
+                return found
+            if _is_open(os.lstat(root).st_mode):
+                found.append(root)
+            for d, dirs, files in os.walk(root, followlinks=False):     # top down: a folder before its entries
+                for n in dirs + files:
+                    p = os.path.join(d, n)
+                    try:
+                        if _is_open(os.lstat(p).st_mode):
+                            found.append(p)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        return found
+
+    def _own_chmod(path):
+        """Take the bit off through a handle on the entry itself. False when the console may not."""
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0))
+        except OSError:
+            return False
+        try:
+            st = os.fstat(fd)
+            if not _is_open(st.st_mode):
+                return True                     # no longer what the scan saw: nothing to do here
+            os.fchmod(fd, _stat.S_IMODE(st.st_mode) & ~_stat.S_IWOTH)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+
+    fixed, left = 0, []
+    for root in roots:
+        todo = _scan(root)
+        if not todo:
+            continue
+        other = [p for p in todo if not _own_chmod(p)]
+        if other:
+            # Not the console's own entries. Root inside the TAK image, only this tree mounted:
+            # a link swapped in meanwhile can then only point inside that container.
+            rels = [os.path.relpath(p, root) for p in other]
+            for i in range(0, len(rels), _TAK_BUNDLE_WW_BATCH):
+                try:
+                    subprocess.run(_sudo_wrap(['docker', 'run', '--rm', '--network', 'none', '--user', '0',
+                                               '-v', f'{root}:/mnt/takown',
+                                               '--entrypoint', 'sh', TAK_CONTAINER, '-c',
+                                               'cd /mnt/takown && chmod o-w -- "$@"', 'sh']
+                                              + rels[i:i + _TAK_BUNDLE_WW_BATCH]),
+                                   capture_output=True, text=True, timeout=300)
+                except Exception:
+                    pass
+        still = _scan(root)
+        seen = set(todo)
+        n = len(todo) - len([p for p in still if p in seen])
+        if n > 0:
+            fixed += n
+            _say(f"{n} file(s) and folder(s) under {root} could be changed by every account on "
+                 f"this server (the TAK Server zip records them that way). Now only the console "
+                 f"account and the TAK container can change them")
+        left += still
+    if fixed:
+        try:
+            audit('tak_bundle_world_write_fix', f'entries={fixed} left={len(left)}')
+        except Exception:
+            pass
+    if left:
+        _say(f"⚠ {len(left)} file(s) or folder(s) of the TAK bundle can still be changed by every "
+             f"account on this server: {', '.join(left[:5])}"
+             + (f' (+{len(left) - 5} more)' if len(left) > 5 else '')
+             + ". Run `sudo chmod o-w` on each")
+    return fixed, left
 
 
 def _deploy_takserver_container(config):
@@ -119725,8 +122081,11 @@ def _deploy_takserver_container(config):
         except Exception:
             pass
         run_cmd('[ -f /opt/tak/CoreConfig.xml ] || cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', "Seeding CoreConfig.xml from example...", check=False)
-        run_cmd(f"sed -i 's/password=\"\"/password=\"{db_pass}\"/g' /opt/tak/CoreConfig.xml /opt/tak/CoreConfig.example.xml",
-                "Setting martiuser DB password in CoreConfig (before DB init)...", check=False)
+        # ops #1530: the sed program holds the password, so it goes to sed on stdin; on the
+        # command line every local account could read it in `ps`.
+        run_cmd("sed -i -f /dev/stdin /opt/tak/CoreConfig.xml /opt/tak/CoreConfig.example.xml",
+                "Setting martiuser DB password in CoreConfig (before DB init)...", check=False,
+                input=f's/password=""/password="{db_pass}"/g\n')
         log_step("✓ DB password set in CoreConfig (martiuser will be provisioned with it)")
 
         log_step(""); log_step("━━━ Step 4/9: Starting containers ━━━")
@@ -119886,11 +122245,14 @@ def _deploy_takserver_container(config):
             return
         # v10.3.5 W6: same as the native deploy — TAK Server's trust list holds the intermediate
         # only; the client truststore-<INT>.p12 keeps the root. Same one-shot container as _certrun.
-        def _certsh(argv):
+        def _certsh(argv, stdin=None):
+            # ops #1530: keytool's password comes on stdin (docker run -i), never in argv.
             try:
-                r = subprocess.run(['docker', 'run', '--rm', '-v', f'{tak_dir}:/opt/tak:z', '--entrypoint', 'bash',
-                                    TAK_CONTAINER, '-c', shlex.join(argv) + ' 2>&1'],
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+                r = subprocess.run(['docker', 'run', '--rm'] + (['-i'] if stdin is not None else [])
+                                   + ['-v', f'{tak_dir}:/opt/tak:z', '--entrypoint', 'bash',
+                                      TAK_CONTAINER, '-c', shlex.join(argv) + ' 2>&1'],
+                                   input=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                   timeout=120)
                 return r.returncode == 0, r.stdout or ''
             except Exception as e:
                 return False, str(e)
@@ -120274,8 +122636,10 @@ def run_takserver_deploy(config):
                                       timeout=30, env=_broker_shim_env()).returncode == 0
             run_cmd('dnf install -y epel-release 2>&1', "Installing EPEL...", check=False)
             if not _epel_installed():
-                run_cmd(f'dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-{_el_ver}.noarch.rpm 2>&1',
-                        "EPEL not in enabled repos (genuine RHEL?) — installing from the Fedora EPEL rpm URL...", check=False)
+                log_step("EPEL not in enabled repos (genuine RHEL?) — installing from the Fedora EPEL rpm URL (signature checked)...")
+                _ok_e, _out_e = _vendor_rpm_install('epel', _el_ver, log_fn=log_step)   # ops #1872
+                if _out_e:
+                    log_step(_out_e[-400:])
             # GH #56, second half (found on a genuine RHEL 9.8 AWS box, 2026-07-25):
             # CodeReady Builder ships libqhull_r and friends that PostGIS needs, but
             # its repo id is NOT the same everywhere:
@@ -120307,7 +122671,10 @@ def run_takserver_deploy(config):
                 log_step(f"    dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-{_el_ver}.noarch.rpm")
                 log_step(f"    subscription-manager repos --enable codeready-builder-for-rhel-{_el_ver}-{_pg_arch}-rpms   # genuine RHEL only")
                 deploy_status.update({'error': True, 'running': False}); return
-            run_cmd(f'dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-{_el_ver}-{_pg_arch}/pgdg-redhat-repo-latest.noarch.rpm 2>&1', "Adding PostgreSQL (PGDG) repository...", check=False)
+            log_step("Adding PostgreSQL (PGDG) repository (signature checked)...")
+            _ok_p, _out_p = _vendor_rpm_install('pgdg', _el_ver, _pg_arch, log_fn=log_step)   # ops #1872
+            if _out_p:
+                log_step(_out_p[-400:])
             run_cmd('dnf -q -y module disable postgresql 2>&1', check=False, quiet=True)
             run_cmd('dnf install -y java-17-openjdk-devel 2>&1', "Installing Java 17 (OpenJDK)...", check=False)
             # (the old blanket `--set-enabled crb` lived here; the discovery above
@@ -120513,7 +122880,16 @@ def run_takserver_deploy(config):
             # an upgrade) is a downgrade; apt refuses with "Packages were downgraded and -y was used
             # without --allow-downgrades" otherwise. Harmless on a fresh install (no prior version).
             r1 = run_cmd(f'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --allow-downgrades {pkg} 2>&1', check=False)
+            _ok1 = bool(r1)
             if not r1:
+                # ops #1988: run_cmd stops at 600 s but its apt-get keeps running (and holds the
+                # dpkg lock). Wait for it to end and read the package state first: a slow download
+                # followed by a finished install is not a failure, and the dpkg fallback below
+                # would only die on the lock.
+                _st1, _ok1 = _tak_apt_settle(log_step)
+                if _ok1:
+                    log_step("  ✓ apt finished the install after the console's time limit (the package is installed).")
+            if not _ok1:
                 log_step("  apt-get failed, trying dpkg + dependency fix...")
                 run_cmd(f'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l dpkg -i {pkg} 2>&1', check=False)
                 run_cmd('DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -f -y 2>&1', "  Resolving dependencies...", check=False)
@@ -120541,11 +122917,11 @@ def run_takserver_deploy(config):
             # "✓ All certificates created" against a directory with no certs in it.
             # Measured on dev-4 2026-09-21. A customer would have read a fully green
             # deploy off a server that had never installed.
-            _pkg_state = subprocess.run(
-                "dpkg-query -W -f='${Status}' takserver 2>/dev/null",
-                shell=True, capture_output=True, text=True).stdout.strip()
-            _tak_installed = ('install ok installed' in _pkg_state
-                              and os.path.exists('/opt/tak/CoreConfig.example.xml'))
+            #
+            # ops #1988: first wait for any apt/dpkg still running (a step above can have hit
+            # the console's 600 s limit and left its process behind), so a package that is
+            # still being configured is not read as a failed install.
+            _pkg_state, _tak_installed = _tak_apt_settle(log_step)
             if not _tak_installed:
                 # Name the cause when we can. Converting a split-box (two-server) box
                 # back to single-server leaves takserver-core / takserver-database
@@ -120632,6 +123008,11 @@ def run_takserver_deploy(config):
                 except Exception as _e:
                     log_step(f"⚠ Could not pre-patch CoreConfig JDBC: {_e}")
 
+        # ops #1824: pin TAK to JDK 17 BEFORE its first start. A box with a newer Java left
+        # on it (5.9 brings Java 25) lets that Java win /usr/bin/java, and Remove deleted the
+        # old setenv.sh pin, so TAK would start on the wrong JVM and never write CoreConfig.xml.
+        _tak_deploy_pin_jvm(pkg, log_step)
+
         log_step(""); log_step("━━━ Step 5/9: Starting TAK Server ━━━")
         run_cmd('systemctl daemon-reload')
         changed, resync_msg = _resync_ldap_credential_to_coreconfig()
@@ -120643,6 +123024,11 @@ def run_takserver_deploy(config):
         for remaining in range(20, -1, -10):
             time.sleep(10)
             deploy_log.append(f"  \u23f3 {remaining//60:02d}:{remaining%60:02d} remaining")
+        if not _tak_wait_first_start(log_step):
+            log_step("✗ FATAL: TAK Server did not start, so the deploy stops here instead of "
+                     "going on to configure a server that is not running. Fix what is named "
+                     "above and run Deploy again.")
+            deploy_status.update({'error': True, 'running': False}); return
         log_step("✓ TAK Server started")
 
         log_step(""); log_step("━━━ Step 6/9: Configuring Firewall ━━━")
@@ -124106,7 +126492,10 @@ _OS_UPGRADE_SH_MONGO7 = (
     '  if [ -d /var/lib/mongodb ]; then mv /var/lib/mongodb "$MOLD" || mfail "could not move /var/lib/mongodb aside — MongoDB is stopped, nothing else was changed"; echo "[$(TS)] old data dir kept: $MOLD"; fi\n'
     '  apt-get remove -y mongodb-org mongodb-org-server mongodb-org-mongos mongodb-org-shell mongodb-org-tools mongodb-org-database mongodb-org-database-tools-extra || mfail "could not remove MongoDB $MONGO_NOW (old data: $MOLD)"\n'
     '  rm -f /etc/apt/sources.list.d/mongodb-org-8.*.list\n'
-    '  curl -fsSL https://pgp.mongodb.com/server-7.0.asc | gpg --dearmor --yes -o /usr/share/keyrings/mongodb-server-7.0.gpg || mfail "could not fetch the MongoDB 7.0 signing key (old data: $MOLD)"\n'
+    # ops #1872: checked against MONGODB_70_KEY_FPR in a temp file first; mfail keeps the old data message.
+    '  ' + _vendor_apt_key_sh('https://pgp.mongodb.com/server-7.0.asc', '/usr/share/keyrings/mongodb-server-7.0.gpg',
+                              MONGODB_70_KEY_FPR, 'MongoDB 7.0', dearmor=True)
+    + ' || mfail "could not fetch or check the MongoDB 7.0 signing key (old data: $MOLD)"\n'
     '  echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-7.0.gpg ] https://repo.mongodb.org/apt/ubuntu jammy/mongodb-org/7.0 multiverse" > /etc/apt/sources.list.d/mongodb-org-7.0.list\n'
     '  apt-get -o Acquire::Retries=3 update || mfail "apt-get update failed with the MongoDB 7.0 repository (old data: $MOLD)"\n'
     '  apt-get install -y mongodb-org || mfail "could not install MongoDB 7.0 (old data: $MOLD)"\n'
@@ -125649,7 +128038,10 @@ _DBSERVER_REBOOT_WAIT_S = 1800   # no SSH this long after the reboot -> failed:v
 _DBSERVER_PG_WAIT_S = 300        # PostgreSQL gets this long to answer once SSH is back
 _DBSERVER_RECONNECT_S = 600      # then TAK Server gets this long to reconnect by itself
 _DBSERVER_STANDDOWN = '/var/lib/takguard/dbserver-maintenance'
-_DBSERVER_STANDDOWN_S = {'os-upgrade': 3 * 3600, 'updates': 3600, 'reboot': 1800, 'pg-update': 1800}
+# 'db-move' (ops #1991): the page's "move the database to a new Server One". It has no job record
+# (it runs in its own thread); only the stand-down below uses this entry.
+_DBSERVER_STANDDOWN_S = {'os-upgrade': 3 * 3600, 'updates': 3600, 'reboot': 1800, 'pg-update': 1800,
+                         'db-move': 3 * 3600}
 # ops #766: what the pg-update job's status word means, in plain words (the log has the detail).
 _DBSERVER_PG_FAIL = {
     'no-fix': 'the PostgreSQL repository on that machine does not offer the security fix yet. Nothing was changed. Try again later',
@@ -126123,11 +128515,25 @@ def _dbserver_standdown_begin(job):
         _makedirs_priv('/var/lib/takguard', mode=0o755)
     except Exception:
         pass
-    _write_priv(_DBSERVER_STANDDOWN, f'{int(time.time()) + secs}\n', perm=0o644)
+    until = int(time.time()) + secs
+    _write_priv(_DBSERVER_STANDDOWN, f'{until}\n', perm=0o644)
     _gd_maintenance_begin('remotedb', secs)
+    return until
 
 
-def _dbserver_standdown_end(grace=120):
+def _dbserver_standdown_end(grace=120, only_if_until=None):
+    """Clear the stand-down. With `only_if_until` (the value _dbserver_standdown_begin returned),
+    clear it only while the marker still holds that value: a window another job opened since
+    then is not ours to close (ops #1991)."""
+    if only_if_until is not None:
+        try:
+            with open(_DBSERVER_STANDDOWN, 'r') as _f:
+                _cur = (_f.read(32) or '').strip()
+        except Exception:
+            _cur = ''
+        if _cur != str(only_if_until):
+            _gd_maintenance_begin('remotedb', grace)
+            return
     try:
         _write_priv(_DBSERVER_STANDDOWN, '0\n', perm=0o644)   # expired == run normally
     except Exception as e:
@@ -128556,8 +130962,46 @@ def _tak_jvm_pin_applies(version):
     return True, ''
 
 
-def _pin_takserver_jvm(plog=None):
+_TAK_JVM_DROPIN_NEUTRAL = ('[Service]\n'
+                           '# infra-TAK: the JDK 17 pin was removed here because TAK Server 5.9 or newer needs\n'
+                           '# Java 25 (ops #1877). A 5.8 or older box gets the pin back at the next console start.\n')
+
+
+def _unpin_takserver_jvm():
+    """Take out the JDK 17 pin this console wrote (drop-in file and the setenv.sh block), for a box
+    on TAK Server 5.9 or newer. Returns what changed, like ['drop-in', 'setenv.sh']. Idempotent.
+    Nothing outside our own two markers is touched. The drop-in is overwritten with a neutral
+    [Service] section (the privilege broker has no delete), which systemd reads as no override."""
+    changed = []
+    cur = None
+    try:
+        cur = _read_priv(_TAK_JVM_DROPIN) if os.path.isfile(_TAK_JVM_DROPIN) else None
+    except Exception:
+        cur = None
+    if cur is not None and cur != _TAK_JVM_DROPIN_NEUTRAL and ('JAVA_HOME=' in cur or 'PATH=' in cur):
+        _write_priv(_TAK_JVM_DROPIN, _TAK_JVM_DROPIN_NEUTRAL)
+        subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=15)
+        changed.append('drop-in')
+    try:
+        setenv_cur = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else None
+    except Exception:
+        setenv_cur = None
+    if setenv_cur and _TAK_SETENV_JVM_A in setenv_cur:
+        stripped = re.sub(rf'{re.escape(_TAK_SETENV_JVM_A)}.*?{re.escape(_TAK_SETENV_JVM_B)}\n?',
+                          '', setenv_cur, flags=re.DOTALL)
+        if stripped != setenv_cur:
+            _write_priv(_TAK_SETENV, stripped)
+            changed.append('setenv.sh')
+    return changed
+
+
+def _pin_takserver_jvm(plog=None, version=None):
     """Pin native TAK Server to its own JDK 17. Idempotent; safe to re-run every startup.
+
+    `version` (ops #1824): the TAK Server version to judge the pin by, like '5.8'. The deploy
+    passes the version of the package it just installed, because the installed-version lookup
+    answers '' until TAK has written CoreConfig.xml, and an empty version pins to 17 (right for
+    5.8 and older, wrong for 5.9, which needs Java 25). Left out, the installed package decides.
 
     Field report (Tom Endress, 2026-09-09) — a three-day enrollment outage. He installed
     `openjdk-21-jre-headless` for an unrelated tool; `update-alternatives` was in auto mode, so
@@ -128600,12 +131044,26 @@ def _pin_takserver_jvm(plog=None):
     if _tak_is_container():
         return {'skipped': 'container TAK — JVM lives in the image'}
     try:
-        _pin_ok, _pin_why = _tak_jvm_pin_applies(_get_takserver_version_info().get('version'))
+        _pin_ok, _pin_why = _tak_jvm_pin_applies(version or _get_takserver_version_info().get('version'))
     except Exception:
         _pin_ok, _pin_why = True, ''
     if not _pin_ok:
-        _log(f"JDK 17 pin skipped, no change made: {_pin_why}")
-        return {'skipped': _pin_why}
+        # ops #1877: a box moved to TAK Server 5.9 by hand (the console refuses a 5.9 package, so
+        # a customer does it with dnf or apt) still carries the pin an earlier console wrote. On 5.8 the
+        # drop-in never reached the JVMs; the 5.9 unit starts the five scripts itself, so the drop-in's
+        # JAVA_HOME and PATH now do, and Java 17 cannot load 5.9 (class file version 69): the unit
+        # failed in under a second on a Rocky 9 box (Dec 8, 2026). Take our own pin out.
+        _gone = []
+        try:
+            _gone = _unpin_takserver_jvm()
+        except Exception as _e:
+            _log(f"\u26a0 could not remove the old JDK 17 pin: {str(_e)[:120]}")
+        if _gone:
+            _log(f"JDK 17 pin removed ({', '.join(_gone)}): {_pin_why}. Takes effect on the next TAK Server restart. "
+                 f"If `java -version` still says 17, set Java 25 as the box default (alternatives --set java), as the 5.9 install steps say.")
+        else:
+            _log(f"JDK 17 pin skipped, no change made: {_pin_why}")
+        return {'skipped': _pin_why, 'removed': _gone}
 
     home, jbin = _resolve_java17_home()
     if not home:
@@ -128739,6 +131197,286 @@ def _pin_takserver_jvm(plog=None):
     return {'java_home': home, 'changed': changed}
 
 
+def _tak_deploy_pin_jvm(pkg_path, say):
+    """TAK deploy, after the package is installed and BEFORE the first start (ops #1824).
+
+    Field, Sat Dec 5 2026: a box that had TAK 5.9 (Java 25) was cleaned with Remove and then
+    deployed with 5.8. The 5.8 package added JDK 17, but `update-alternatives` was in auto
+    mode, so /usr/bin/java stayed on 25. Remove had also deleted /opt/tak, and with it the
+    setenv.sh pin. TAK started on Java 25 at Step 5, never came up, never wrote
+    CoreConfig.xml, and the deploy died at Step 8 with "CoreConfig.xml not found". The pin
+    only ran at console start, never in this deploy.
+
+    The version comes from the package FILE NAME, not from the installed package: the
+    installed-version lookup answers '' until TAK has written CoreConfig.xml, and an empty
+    version pins to 17, which is wrong for 5.9. A file name with no readable version pins, as
+    every box did before. Never raises: a failed pin is a warning, and the Step 5 check names
+    a TAK that then fails to start."""
+    ver = _tak_artifact_version(pkg_path)
+    try:
+        res = _pin_takserver_jvm(say, version=('%d.%d' % ver) if ver else None) or {}
+    except Exception as e:
+        say(f"\u26a0 JVM pin skipped: {e}")
+        return None
+    if res.get('java_home'):
+        # Read it back: a pin that did not land is how this deploy failed.
+        try:
+            cur = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else ''
+            if isinstance(cur, (bytes, bytearray)):
+                cur = cur.decode('utf-8', 'replace')
+        except Exception:
+            cur = ''
+        if _TAK_SETENV_JVM_A in (cur or ''):
+            say(f"\u2713 TAK Server will start on JDK 17 ({res['java_home']})")
+        else:
+            say(f"\u26a0 {_TAK_SETENV} has no JDK 17 pin after the pin step; TAK Server may "
+                f"start on the box's default Java.")
+    elif res.get('skipped'):
+        say(f"\u2139 JVM pin not applied: {res['skipped']}")
+    return res
+
+
+# ops #1981: TAK Server's plugin manager and retention service outlive `systemctl stop takserver`.
+#
+# Field, Wed Dec 9 2026 (two-server 5.8 deploy on Ubuntu 22.04): TAK started at 09:57 and again at
+# 09:58, and each start left a Java `takserver-pm.jar` and `takserver-retention.jar`. The stop
+# between them (and every later stop and Update) ended only the newest pair. After a 5.8 to 5.9
+# Update the old pair, 5.8 code on Java 17, still ran beside the new Java 25 pair, 540 MB heap each.
+#
+# Cause (read from the 5.8 package, not guessed): /etc/init.d/takserver-plugins and
+# takserver-retention start their JVM with `su tak -c "./takserver-X.sh &"`, so each JVM lives in
+# its own login-session scope (`session-cN.scope`), not under takserver.service. Their `stop` is
+# `pkill -1 -f <jar>` (SIGHUP) and then they return, with no pid file and no wait. A JVM that does
+# not end on that one SIGHUP stays, and systemd never sees it because the scope is outside the unit.
+#
+# The stop path of every console flow therefore ends the leftovers itself: wait a short grace for
+# the JVMs the init script just signalled, then SIGKILL the session scope of each one still there.
+# `systemctl kill` is on the broker's allow-list (the Remove path already uses it for the tak
+# user's slice), so this works for a console that is not root.
+_TAK_AUX_JARS = ('takserver-pm.jar', 'takserver-retention.jar')
+_TAK_REAP_GRACE_S = 20
+
+
+def _tak_aux_jvms(proc_root='/proc', cgroup_root='/sys/fs/cgroup', tak_uid=None):
+    """Every `takserver-pm.jar` / `takserver-retention.jar` JVM the tak user runs, read from /proc
+    (no privilege needed). Each is {'pid', 'jar', 'start', 'unit', 'scope_ok'}: `start` is the
+    kernel start time in clock ticks (to tell the newest from an older one), `unit` the systemd
+    unit of its cgroup (`session-c2.scope`), `scope_ok` true when every process in that cgroup
+    is a TAK Server process (so ending the unit ends nothing else)."""
+    if tak_uid is None:
+        try:
+            import pwd as _pwd_a
+            tak_uid = _pwd_a.getpwnam('tak').pw_uid
+        except Exception:
+            return []          # no tak user: no TAK Server JVMs to find
+    out = []
+    try:
+        pids = [p for p in os.listdir(proc_root) if p.isdigit()]
+    except OSError:
+        return []
+    for pid in pids:
+        base = os.path.join(proc_root, pid)
+        try:
+            if os.stat(base).st_uid != tak_uid:
+                continue
+            with open(os.path.join(base, 'cmdline'), 'rb') as f:
+                args = [a.decode('utf-8', 'replace') for a in f.read().split(b'\0') if a]
+            if not args or os.path.basename(args[0]) != 'java' or '-jar' not in args:
+                continue
+            ji = args.index('-jar') + 1
+            jar = os.path.basename(args[ji]) if ji < len(args) else ''
+            if jar not in _TAK_AUX_JARS:
+                continue
+            with open(os.path.join(base, 'stat'), 'rb') as f:
+                start = int(f.read().decode('utf-8', 'replace').rsplit(')', 1)[1].split()[19])
+            unit, scope_ok = '', False
+            try:
+                with open(os.path.join(base, 'cgroup'), 'r') as f:
+                    cg = [ln.strip() for ln in f if ln.strip()][-1].split(':', 2)[-1]
+                unit = os.path.basename(cg)
+                with open(os.path.join(cgroup_root, cg.lstrip('/'), 'cgroup.procs')) as f:
+                    members = [m.strip() for m in f if m.strip().isdigit()]
+                scope_ok = bool(members)
+                for m in members:
+                    with open(os.path.join(proc_root, m, 'cmdline'), 'rb') as cf:
+                        if b'takserver' not in cf.read():
+                            scope_ok = False
+                            break
+            except Exception:
+                scope_ok = False
+            out.append({'pid': int(pid), 'jar': jar, 'start': start, 'unit': unit, 'scope_ok': scope_ok})
+        except (OSError, ValueError, IndexError):
+            continue          # the process ended while we looked
+    return out
+
+
+def _tak_reap_aux_jvms(plog=None, keep_newest=False, grace=None, jvms_fn=None, kill_fn=None, sleep_fn=None):
+    """End every leftover TAK Server plugin-manager and retention JVM (ops #1981).
+
+    After a stop (`keep_newest=False`): wait up to `grace` seconds for the JVMs the init script
+    signalled to end by themselves, then SIGKILL the rest. With `keep_newest=True` (a console start
+    or an unknown state): for each jar, keep the newest JVM and end the older ones at once.
+    Returns {'killed': [pids], 'left': [pids]}; `left` is what could not be ended, and is logged.
+    Never raises: a stop must not fail because of cleanup. Native TAK only (a container's JVMs are
+    its own)."""
+    def _log(msg):
+        if plog:
+            plog(msg)
+        else:
+            print(f"[tak-reap] {msg}", flush=True)
+    result = {'killed': [], 'left': []}
+    try:
+        if jvms_fn is None:
+            if not os.path.exists('/opt/tak') or _tak_is_container():
+                return result
+            jvms_fn = _tak_aux_jvms
+        sleep_fn = sleep_fn or time.sleep
+        grace = _TAK_REAP_GRACE_S if grace is None else grace
+
+        seen = []     # after a stop: the JVMs there when the stop returned (pid and start time)
+
+        def _strays():
+            jvms = jvms_fn()
+            if not keep_newest:
+                # Only what was already running when the stop returned is a leftover. A JVM that starts
+                # inside the grace (Guard Dog or the post-update sweep starting TAK again) is a live one.
+                if not seen:
+                    seen.append({(j['pid'], j.get('start')) for j in jvms})
+                    return jvms
+                return [j for j in jvms if (j['pid'], j.get('start')) in seen[0]]
+            newest = {}
+            for j in jvms:
+                if j['jar'] not in newest or j['start'] > newest[j['jar']]['start']:
+                    newest[j['jar']] = j
+            return [j for j in jvms if newest[j['jar']] is not j]
+
+        left = _strays()
+        if not left:
+            return result
+        if not keep_newest:
+            waited = 0
+            while left and waited < grace:
+                sleep_fn(1)
+                waited += 1
+                left = _strays()
+        for j in left:
+            if kill_fn is not None:
+                kill_fn(j)
+            elif j.get('scope_ok') and re.fullmatch(r'session-[A-Za-z0-9]{1,16}\.scope', j['unit']):
+                subprocess.run(_sudo_wrap(['systemctl', 'kill', '--signal=SIGKILL', j['unit']]),
+                               capture_output=True, text=True, timeout=30)
+            else:
+                import signal as _sig
+                try:
+                    os.kill(j['pid'], _sig.SIGKILL)
+                except OSError:
+                    pass
+        if left:
+            sleep_fn(2)
+        after = {j['pid'] for j in _strays()}
+        result['killed'] = [j['pid'] for j in left if j['pid'] not in after]
+        result['left'] = [j['pid'] for j in left if j['pid'] in after]
+        if result['killed']:
+            _log("✓ Ended %d TAK Server process(es) left running after the stop: %s" % (
+                len(result['killed']),
+                ', '.join('%s pid %d' % (j['jar'], j['pid']) for j in left if j['pid'] in result['killed'])))
+        if result['left']:
+            _log("⚠ Could not end TAK Server process(es) still running after the stop: "
+                 + ', '.join('%s pid %d' % (j['jar'], j['pid']) for j in left if j['pid'] in result['left']))
+    except Exception as e:
+        _log(f"⚠ Leftover-process check skipped: {str(e)[:120]}")
+    return result
+
+
+def _tak_stop_and_reap(plog=None, timeout=90):
+    """`systemctl stop takserver` for native TAK, then end any plugin manager or retention JVM that
+    outlived it (ops #1981). The one stop every flow that stops TAK Server should use."""
+    r = subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True,
+                       timeout=timeout)
+    _tak_reap_aux_jvms(plog)
+    return r
+
+
+# ops #1824: how long, after the first 30 s, the deploy waits for TAK Server's first start.
+_TAK_FIRST_START_EXTRA_WAIT_S = 300
+
+
+def _tak_first_start_state():
+    """What a native TAK Server shows once it has really started: CoreConfig.xml written by
+    TAK itself (the .deb ships only CoreConfig.example.xml), TAK JVMs running, and which of
+    8089/8443 accept connections."""
+    return {'config': os.path.exists('/opt/tak/CoreConfig.xml'),
+            'procs': _tak_native_java_procs(),
+            'ports': [p for p in (8089, 8443) if _tcp_accepts(p)]}
+
+
+def _tak_first_start_ok(st):
+    """TAK started when its config exists AND something shows it runs: a TAK JVM, or an open
+    port (a console that cannot see other users' processes still sees the port)."""
+    return bool(st.get('config') and (st.get('procs') or st.get('ports')))
+
+
+def _tak_first_start_facts(st):
+    """Plain lines that say why TAK did not start: the Java the box would use, whether the
+    pin is in setenv.sh, what runs, and the last lines of the messaging log."""
+    out = []
+    out.append('CoreConfig.xml: ' + ('written' if st.get('config') else
+               'not written (TAK writes it at its first start; it never got that far)'))
+    procs = st.get('procs') or []
+    out.append('TAK processes: ' + (', '.join(sorted({os.path.basename(str(p.get('java', ''))) or 'java'
+                                                     for p in procs})) + ' (%d)' % len(procs)
+                                    if procs else 'none running'))
+    try:
+        r = subprocess.run(['java', '-version'], capture_output=True, text=True, timeout=20)
+        m = re.search(r'version "([^"]+)"', (r.stderr or '') + (r.stdout or ''))
+        alt_status, alt_value = _java_alternative_state()
+        out.append('Java this box starts by default: %s (alternative %s%s)'
+                   % (m.group(1) if m else 'unknown', alt_status or 'unknown',
+                      ' -> ' + alt_value if alt_value else ''))
+    except Exception:
+        out.append('Java this box starts by default: could not be read')
+    try:
+        cur = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else ''
+        if isinstance(cur, (bytes, bytearray)):
+            cur = cur.decode('utf-8', 'replace')
+        out.append('JDK 17 pin in %s: %s' % (_TAK_SETENV, 'present' if _TAK_SETENV_JVM_A in (cur or '') else 'missing'))
+    except Exception:
+        out.append('JDK 17 pin in %s: could not be read' % _TAK_SETENV)
+    lines = _diag_tail('/opt/tak/logs/takserver-messaging.log', 8192)
+    if lines:
+        out.append('Last lines of takserver-messaging.log:')
+        out.extend('    ' + ln[:200] for ln in lines[-8:])
+    else:
+        out.append('takserver-messaging.log: ' + ('empty' if lines == [] else _diag_unreadable('/opt/tak/logs/takserver-messaging.log')))
+    return out
+
+
+def _tak_wait_first_start(say, wait_s=None, step_s=10, state_fn=None, sleep=None, clock=None):
+    """Step 5 of the native deploy: True once TAK Server has really started, else False after
+    printing why. Before ops #1824 the deploy waited 30 s and printed "TAK Server started"
+    whatever happened, so a TAK on the wrong Java looked fine until Step 8."""
+    wait_s = _TAK_FIRST_START_EXTRA_WAIT_S if wait_s is None else wait_s
+    state_fn = state_fn or _tak_first_start_state
+    sleep = sleep or time.sleep
+    clock = clock or time.time
+    t0 = clock()
+    told = False
+    while True:
+        st = state_fn()
+        if _tak_first_start_ok(st):
+            return True
+        if clock() - t0 >= wait_s:
+            break
+        if not told:
+            say("  TAK Server has not written its config yet; waiting up to %d more minutes..." % max(1, wait_s // 60))
+            told = True
+        sleep(step_s)
+    say("\u2717 TAK Server did not start (%d seconds after the start command)." % (wait_s + 30))
+    for ln in _tak_first_start_facts(st):
+        say("  " + ln)
+    return False
+
+
 def _sync_java_cacerts(log_fn=None):
     """Bring Ubuntu's Java CA keystore back in step with the OS trust store (ops #200).
 
@@ -128802,6 +131540,9 @@ def _upgrade_mediamtx_pylib_certifi(_log):
     bad = match(bundle)
     if not bad:
         return {'ok': True, 'upgraded': []}
+    # ops #1872 (deliberately NOT hash-locked): this is ops #202's safety net. Its whole job is to move the
+    # editor's certifi to the newest release when the one installed still trusts a root the OS vendors
+    # removed, so a pin here would defeat it. Every other editor package comes from the locked file.
     r = subprocess.run(['/usr/bin/python3', '-m', 'pip', 'install', '--target', _MEDIAMTX_EDITOR_PYLIB,
                         '--upgrade', 'certifi'], capture_output=True, text=True, timeout=600,
                        env=dict(os.environ, PYTHONNOUSERSITE='1', PIP_DISABLE_PIP_VERSION_CHECK='1'))
@@ -129237,6 +131978,9 @@ def _auto_update_guarddog():
         _write_priv('/opt/tak-guarddog/server_identifier', ident)
         _guarddog_apply_diskio_timer(settings)
         _guarddog_sync_diskio_email_off_file(settings)
+        # ops #1770: Disable on 10.4.12 or older left five timers running; a switched-off Guard Dog
+        # must mean every timer is off, so stop the ones this start finds still on.
+        _gd_stop_stray_timers(settings)
     except Exception as e:
         print(f"Guard Dog auto-update skipped: {e}")
 
@@ -129252,6 +131996,14 @@ try:
     _pin_takserver_jvm()
 except Exception as _e:
     print(f"[jvm-pin] startup pin skipped: {_e}", flush=True)
+
+# ops #1981: a box whose earlier stops left an old plugin-manager or retention JVM running (two of
+# each, the older on 5.8 code and Java 17 after a 5.9 Update) is cleaned at the next console start:
+# the newest JVM of each stays, the older ones end. Boxes that never had the problem find nothing.
+try:
+    _tak_reap_aux_jvms(keep_newest=True)
+except Exception as _e:
+    print(f"[tak-reap] startup check skipped: {_e}", flush=True)
 
 
 def _start_guarddog_background_at_boot():
@@ -130541,11 +133293,18 @@ _MTX_CLOUDTAK_READ_MARK = ('# infra-TAK: CloudTAK\'s media server (its Docker ne
 def _mediamtx_cloudtak_read_patch(text, subnets):
     """Return mediamtx.yml text with our CloudTAK read entry set to `subnets` (removed when
     `subnets` is empty). Only the entry under our marker line is ever touched — an operator's
-    own users are left alone. No top-level `authInternalUsers:` list → text unchanged."""
+    own users are left alone. No top-level `authInternalUsers:` list → text unchanged.
+
+    ops #1895: the stock localhost entry starts with the same three lines as ours, so the
+    removal only takes an entry that ends after its one `read` line (the lookahead), never the
+    first lines of a longer entry. A marker line with none of our entry under it (left behind
+    by a restore, a rollback or an older writer) is dropped on its own, and a comment line
+    between `authInternalUsers:` and the first entry no longer stops the insert."""
     out = re.sub(r'(?m)^' + re.escape(_MTX_CLOUDTAK_READ_MARK) + r'\n- user: any\n'
-                 r'  ips: \[[^\]\n]*\]\n  permissions:\n  - action: read\n', '', text)
+                 r'  ips: \[[^\]\n]*\]\n  permissions:\n  - action: read\n(?![ \t]+\S)', '', text)
+    out = re.sub(r'(?m)^' + re.escape(_MTX_CLOUDTAK_READ_MARK) + r'[ \t]*\n', '', out)
     if subnets:
-        m = re.search(r'(?m)^authInternalUsers:[ \t]*\n(?=- )', out)
+        m = re.search(r'(?m)^authInternalUsers:[ \t]*(?:#[^\n]*)?\n(?=(?:[ \t]*(?:#[^\n]*)?\n)*- )', out)
         if not m:
             return text
         ips = ', '.join(f"'{s}'" for s in subnets)
@@ -131921,6 +134680,35 @@ def _mediamtx_remote_hls_road(settings, cfg, log):
     return 'direct'
 
 
+def _startup_converge_mediamtx_remote_cert():
+    """ops #1948, console start: the certificate on a remote MediaMTX host. Custom Certificate mode:
+    the uploaded certificate goes to the host (_mediamtx_converge_remote_custom_tls), so Update Now
+    heals a box that never got RTSPS and RTMPS, and the daily Let's Encrypt sync is off. Automatic
+    mode: the daily sync is back on (_mediamtx_remote_back_to_automatic) when it was left off.
+    Runs from _startup_converge_mediamtx_remote_hls_port: after the firewall check and the video
+    road (a restart of MediaMTX and of the editor never run at once) and before the TLS check of
+    the editor, which reads the certificate this puts there. Returns the word of the pass, never
+    raises."""
+    tag = 'Startup migration: [MediaMTX remote certificate]'
+    try:
+        settings = load_settings()
+        cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
+        host = ((cfg.get('remote') or {}).get('host') or '').strip()
+        if cfg.get('target_mode') != 'remote' or not cfg.get('deployed') or not host:
+            return 'none'
+        _log = lambda ln: print(f"{tag} {ln}", flush=True)
+        if (settings.get('ssl_mode') or '') == 'custom':
+            res = _mediamtx_converge_remote_custom_tls(_log)
+        else:
+            res = _mediamtx_remote_back_to_automatic(_log)
+        if not res.startswith(('skipped', 'already')):
+            _log(res)
+        return res
+    except Exception as e:
+        print(f"{tag} error (non-fatal): {e}", flush=True)
+        return 'failed'
+
+
 def _startup_converge_mediamtx_remote_hls_road(after=None):
     """ops #1110, console start: the remote pass for the stream site file (ops #1107), then
     the video road. Caddy changes last, and only when the editor on the host serves video.
@@ -132072,6 +134860,7 @@ def _startup_converge_mediamtx_remote_hls_port(after=None, wait_s=180):
         host = ((cfg.get('remote') or {}).get('host') or '').strip()
         if cfg.get('target_mode') != 'remote' or not cfg.get('deployed') or not host:
             return 'none'
+        _startup_converge_mediamtx_remote_cert()   # ops #1948: the certificate first, then the TLS check that reads it
         try:
             _startup_converge_mediamtx_remote_editor_tls(
                 settings, cfg, lambda ln: print(f"Startup migration: [MediaMTX remote editor TLS] {ln}", flush=True))
@@ -132454,6 +135243,11 @@ def _startup_converge_mediamtx_ssl():
         settings = load_settings()
         if not settings.get('fqdn'):
             return                      # no domain → no LE cert to wire (port-5080 plaintext)
+        if (settings.get('ssl_mode') or '') == 'custom':
+            # ops #1933: Caddy issues nothing in custom mode. A Let's Encrypt cert left in
+            # Caddy's store from before the switch is stale and is never renewed: do not wire
+            # it. _mediamtx_converge_rtsp_tls() handles this mode.
+            return
         cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
         if cfg.get('target_mode') == 'remote':
             return                      # remote yml — not ours to rewrite from here
@@ -136957,6 +139751,10 @@ _MEDIAMTX_EDITOR_PY_PKGS = ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.
 # since ops #637 that means a named version, raised on purpose when a root is distrusted.
 _MEDIAMTX_EDITOR_CERTIFI = 'certifi==2026.10.23'
 _MEDIAMTX_EDITOR_PY_IMPORTS = 'import flask, ruamel.yaml, requests, psutil'
+# ops #1872: every package the editor installs (the four above, certifi and what they pull in) comes from this
+# hash-locked file in the console's checkout, with pip --require-hashes. tools/relock-mediamtx-editor-requirements.sh
+# rewrites it after a pin above moves; tests/test_mediamtx_editor_locked_ops1872.py keeps the two in step.
+_MEDIAMTX_EDITOR_LOCK = os.path.join(BASE_DIR, 'requirements-mediamtx-editor.txt')
 _MEDIAMTX_EDITOR_UNIT = '/etc/systemd/system/mediamtx-webeditor.service'
 _MEDIAMTX_EDITOR_SRC = '/opt/mediamtx-webeditor/mediamtx_config_editor.py'
 _MEDIAMTX_EDITOR_USER = 'takwerx'
@@ -137092,6 +139890,10 @@ def _mediamtx_hand_over_files(user, plog=None):
         _run(['chown', '-R', f'{user}:{user}', _MEDIAMTX_EDITOR_DIR])
     if os.path.isdir(_MEDIAMTX_CONF_BACKUPS):
         _run(['chown', '-R', f'{user}:{group}', _MEDIAMTX_CONF_BACKUPS])
+    if os.path.isdir(_MEDIAMTX_CUSTOM_CERT_DIR):
+        # ops #1933: its own copy of the custom certificate must stay readable by whoever
+        # runs MediaMTX, or the next restart exits on an unreadable key.
+        _run(['chown', '-R', f'{user}:{user}', _MEDIAMTX_CUSTOM_CERT_DIR])
     if user == 'takwerx':
         _run(['chown', 'root:takwerx', _MEDIAMTX_CONF_DIR])
         _run(['chmod', '775', _MEDIAMTX_CONF_DIR])
@@ -137174,24 +139976,40 @@ def _mediamtx_editor_put(path, content, perm=None):
         raise _MtxReclaimNeeded(path)
 
 
-def _mediamtx_editor_reclaim(plog=None):
+def _mediamtx_editor_reclaim(plog=None, stop_mediamtx=True):
     """Before the console writes into the editor's dir itself (deploy, Patch web editor):
-    stop both services, take the dir back, and drop every link or special file in it.
+    stop the services, take the dir back, and drop every link or special file in it.
     Returns the services that were running (the caller starts them again).
 
     After ops #643 that dir belongs to `mediamtx`, which faces the internet. A link it
     planted at e.g. mediamtx_config_editor.py would turn the console's own `open(..., 'w')`
     into a write to wherever it points — the console's code included. With both services
-    stopped nothing can plant a new one; the deploy hands the dir back when it is done."""
+    stopped nothing can plant a new one; the deploy hands the dir back when it is done.
+
+    ops #1877: Patch web editor passes stop_mediamtx=False. It runs while the video server is
+    carrying streams, and the whole video server was stopped for this, a few seconds of black on
+    every camera. Only the editor is stopped. Nothing can plant a link anyway once the dir is
+    taken back: `chown -R takwerx` below turns every directory in it into one the `mediamtx`
+    account cannot create an entry in (they are 755 or 750), and the walk after it drops what was
+    planted before that, so the console's writes go to files the console owns. `chown -R` does not
+    follow a link it meets (coreutils: -R without -L or -H is -P, and acts on the link itself), and
+    `chmod -R go-w` after it takes group and other write off every folder, because the account could
+    have set those bits itself while it still owned them (security review of ops #1877).
+    The deploy still stops both: it restarts MediaMTX itself."""
     if not _mediamtx_editor_reclaim_applies():
         return []
     stopped = []
-    for svc in ('mediamtx-webeditor', 'mediamtx'):
+    for svc in (('mediamtx-webeditor', 'mediamtx') if stop_mediamtx else ('mediamtx-webeditor',)):
         if (subprocess.run(_sudo_wrap(['systemctl', 'is-active', svc]), capture_output=True,
                            text=True, timeout=15).stdout or '').strip() == 'active':
             stopped.append(svc)
         subprocess.run(_sudo_wrap(['systemctl', 'stop', svc]), capture_output=True, timeout=60)
     subprocess.run(_sudo_wrap(['chown', '-R', 'takwerx:takwerx', _MEDIAMTX_EDITOR_DIR]),
+                   capture_output=True, timeout=120)
+    # ops #1877: chown does not touch the mode, and the `mediamtx` account owned these folders until the
+    # line above, so it could have given itself group or other write on one. Take that away now, before
+    # the walk below, so the folders end up closed to it whatever their mode was.
+    subprocess.run(_sudo_wrap(['chmod', '-R', 'go-w', _MEDIAMTX_EDITOR_DIR]),
                    capture_output=True, timeout=120)
     dropped = 0
     for root, dirs, files in os.walk(_MEDIAMTX_EDITOR_DIR, followlinks=False):
@@ -137275,7 +140093,7 @@ def _mediamtx_editor_install_pylib(timeout=240):
                        capture_output=True, timeout=30)
         env = dict(os.environ, PYTHONNOUSERSITE='1', PIP_DISABLE_PIP_VERSION_CHECK='1')
         r = subprocess.run(['/usr/bin/python3', '-m', 'pip', 'install', '--target', _MEDIAMTX_EDITOR_PYLIB,
-                            '--upgrade'] + list(_MEDIAMTX_EDITOR_PY_PKGS) + ['certifi'],
+                            '--upgrade', '--require-hashes', '-r', _MEDIAMTX_EDITOR_LOCK],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                            timeout=timeout, env=env)
         subprocess.run(['chmod', '-R', 'u+rwX,go+rX,go-w', _MEDIAMTX_EDITOR_PYLIB],
@@ -137320,16 +140138,12 @@ def _mediamtx_editor_install_py_deps(timeout=120):
                                stderr=subprocess.STDOUT, text=True, timeout=timeout, env=env)
         return r
 
-    base = ['pip3', 'install'] + list(_MEDIAMTX_EDITOR_PY_PKGS)
-    _flag = ['--break-system-packages']
-    r = _pip(base + _flag)
+    # ops #1872: the hash-locked file (the four pins, certifi at _MEDIAMTX_EDITOR_CERTIFI and what they
+    # pull in). ops #202's "certifi on every install" is part of it: the file names the certifi version.
+    base = ['pip3', 'install', '--require-hashes', '-r', _MEDIAMTX_EDITOR_LOCK]
+    r = _pip(base + ['--break-system-packages'])
     if r.returncode != 0 and 'no such option' in (r.stdout or ''):
-        _flag = []
         r = _pip(base)
-    if r.returncode == 0:
-        # ops #202: certifi -U every time — pip pulls it in once with requests and nothing
-        # upgrades it after, so the host python kept roots the OS had since removed.
-        _pip(['pip3', 'install', '-U', _MEDIAMTX_EDITOR_CERTIFI] + _flag)
     return r.returncode == 0, (r.stdout or '')
 
 
@@ -137443,14 +140257,22 @@ _MEDIAMTX_EDITOR_REMOTE_IMPORT_CHECK = (f'runuser -u {_MEDIAMTX_EDITOR_USER} -- 
 def _mediamtx_editor_remote_py_deps(deploy_cfg):
     """(ok, output) — remote twin of _mediamtx_editor_ensure_py_deps: install system-wide as
     root, then check the import as takwerx (what the editor runs as)."""
-    _pkgs = ' '.join(_MEDIAMTX_EDITOR_PY_PKGS)
+    # ops #1872: the hash-locked file travels inside the command (base64, no scp, no fixed /tmp name on
+    # the remote host) and is read from a private mktemp file by `pip --require-hashes`.
+    try:
+        with open(_MEDIAMTX_EDITOR_LOCK, 'rb') as _lf:
+            _lock_b64 = _b64.b64encode(_lf.read()).decode('ascii')
+    except OSError as e:
+        return False, f'editor lock file missing: {str(e)[:120]}'
 
     def _pip(flag):
         # Same apt-owned-blinker retry as the local install (GH #330).
-        return (f'export PYTHONNOUSERSITE=1; _pi() {{ o=$(pip3 install "$@" {flag} 2>&1); rc=$?; '
+        return (f'export PYTHONNOUSERSITE=1; _lk=$(mktemp) || exit 1; '
+                f'echo {_lock_b64} | base64 -d > "$_lk"; '
+                f'_pi() {{ o=$(pip3 install --require-hashes -r "$_lk" {flag} 2>&1); rc=$?; '
                 f'echo "$o"; if [ $rc -ne 0 ] && echo "$o" | grep -q {shlex.quote(_MEDIAMTX_PIP_DISTRO_OWNED)}; '
-                f'then pip3 install "$@" {flag} --ignore-installed 2>&1; rc=$?; fi; return $rc; }}; '
-                f'_pi {_pkgs} && _pi -U {_MEDIAMTX_EDITOR_CERTIFI}')
+                f'then pip3 install --require-hashes -r "$_lk" {flag} --ignore-installed 2>&1; rc=$?; fi; return $rc; }}; '
+                f'_pi; _rc=$?; rm -f "$_lk"; [ $_rc -eq 0 ]')
 
     # ops #890: pip installs system-wide and `runuser` both need root (`sudo -n` for a non-root SSH user)
     ok, out = _module_run_root(deploy_cfg, _pip('--break-system-packages'), timeout=240)
@@ -137994,6 +140816,21 @@ def _startup_migrations():
         except Exception as _mtx_ssl_e:
             print(f"Startup migration: mediamtx SSL converge error (non-fatal): {_mtx_ssl_e}", flush=True)
 
+        # ops #1933: RTSPS on 8322 for a box in Custom Certificate mode (the converge above
+        # waits for a Caddy-issued cert that custom mode never makes), and the shape it leaves
+        # alone: RTSP lines empty while HLS is wired. Same thread as the other MediaMTX
+        # converges and before the unit one below: each may restart MediaMTX, never at once.
+        try:
+            _mtx_rtsp_res = _mediamtx_converge_rtsp_tls()
+            if _mtx_rtsp_res.startswith('wired'):
+                print("Startup migration: ✓ MediaMTX RTSPS (8322) wired to this box's "
+                      "certificate (ops #1933)", flush=True)
+            elif _mtx_rtsp_res.startswith('failed'):
+                print(f"Startup migration: ⚠ MediaMTX RTSPS certificate not wired: {_mtx_rtsp_res} "
+                      "(ops #1933)", flush=True)
+        except Exception as _mtx_rtsp_e:
+            print(f"Startup migration: mediamtx RTSPS converge error (non-fatal): {_mtx_rtsp_e}", flush=True)
+
         # v10.1.33 — move a legacy root mediamtx.service onto takwerx. LAST of the three:
         # changing a running service's identity is the likeliest to fail, and it must not
         # be what prevents the MoQ and SSL converges above from landing.
@@ -138127,6 +140964,16 @@ def _startup_migrations():
             _tak_ca_private_lockdown_all(lambda m: print(f"Startup migration: {m}", flush=True))
         except Exception as _cal_e:
             print(f"Startup migration: CA key lockdown error (non-fatal): {_cal_e}", flush=True)
+
+        # ops #1867 — existing Docker TAK boxes: every release up to 10.4.13 unpacked the
+        # tak.gov zip with the modes it records (666 and 777), so any local account could
+        # edit makeCert.sh, setenv.sh and the rest. Take the "other" write bit off the
+        # unpacked tree. No owner or other bit changes and TAK Server is not restarted.
+        # Idempotent: a stat per entry when nothing needs a change; no bundle, no work.
+        try:
+            _tak_bundle_drop_world_write(plog=lambda m: print(f"Startup migration: {m}", flush=True))
+        except Exception as _bww_e:
+            print(f"Startup migration: TAK bundle mode repair error (non-fatal): {_bww_e}", flush=True)
 
         # v10.1.9 W1 — retrofit: encrypt an existing split-box core↔DB link (TLS + SCRAM).
         # One-shot per box; involves a takserver restart + live verification (minutes), so it
@@ -139135,6 +141982,12 @@ def _startup_migrations():
         except Exception as _hh_err:
             print(f"Startup migration: host kernel hardening error (non-fatal): {_hh_err}")
 
+        # ops #1103 wave 2: the same for sshd, sudo and cron.
+        try:
+            _ensure_access_hardening()
+        except Exception as _ac_err:
+            print(f"Startup migration: access hardening error (non-fatal): {_ac_err}")
+
         # v0.9.24 Item 3 + v0.9.26-alpha hotfix #3: Bump PgBouncer pool sizing
         # on existing installs. v0.9.23 shipped 25/5 (30-conn ceiling); v0.9.24
         # bumped to 35/5 (40-conn) after sv_active=29/sv_idle=1 saturation.
@@ -139464,13 +142317,12 @@ def _startup_migrations():
         except Exception as nb_orph_err:
             print(f"Startup migration: netbird orphan-heal spawn error (non-fatal): {nb_orph_err}")
 
-        # v10.1.42 (W-P4) — heal a seconds-vs-milliseconds <ldap updateinterval> in
-        # CoreConfig.xml on boxes already wired to LDAP. The deploy paths only run the LDAP
-        # writer when LDAP is ABSENT, so without this an existing install keeps the 30ms value
-        # (group cache expired at every check -> every auth lookup goes live to LDAP) until
-        # someone clicks "Resync LDAP". Narrow, idempotent, and never restarts TAK Server.
+        # ops #1926 — bring <ldap updateinterval> in CoreConfig.xml to the fleet value in SECONDS
+        # on boxes already wired to LDAP. v10.1.42 wrote 30000 (8 h 20 min in TAK's unit). The deploy
+        # paths only run the LDAP writer when LDAP is ABSENT, so without this an existing install keeps
+        # the old number until someone clicks "Resync LDAP". Narrow, idempotent, never restarts TAK.
         try:
-            _heal_coreconfig_updateinterval_ms(
+            _heal_coreconfig_updateinterval(
                 lambda m: print(f"Startup migration: {m}", flush=True)
             )
         except Exception as _ui_err:
@@ -140332,50 +143184,10 @@ def _post_update_auto_deploy():
                     print(f"Post-update: service recovery sweep error (non-fatal): {_se}", flush=True)
             return
 
-        lock_path = '/tmp/takwerx-post-update.lock'
-
-        def _lock_holder_alive():
-            try:
-                with open(lock_path) as _lf:
-                    parts = _lf.read().split()
-                holder_pid = int(parts[0]) if parts else 0
-                if holder_pid <= 0:
-                    return False
-                try:
-                    os.kill(holder_pid, 0)
-                    return True
-                except (ProcessLookupError, PermissionError):
-                    return False
-            except (FileNotFoundError, ValueError, IndexError, OSError):
-                return False
-
-        try:
-            if os.path.exists(lock_path):
-                age = time.time() - os.path.getmtime(lock_path)
-                if not _lock_holder_alive() or age > 1800:
-                    try:
-                        os.unlink(lock_path)
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        # v10.1.5: root-era stale lock on a non-root box. Pre-10.0.5
-                        # deploys wrote this lock as root; post-flip the takwerx
-                        # console cannot unlink a root-owned file in sticky /tmp, the
-                        # PermissionError fell into the catch-all below, and EVERY
-                        # post-update auto-deploy (Node-RED flow sync, compose
-                        # hardening, …) was silently skipped forever (found on
-                        # test12: lock dated Jun 29, dead PID). Remove via broker.
-                        subprocess.run(_sudo_wrap(['rm', '-f', lock_path]), capture_output=True, timeout=10)
-                    if os.path.exists(lock_path):
-                        print("Post-update: stale auto-deploy lock could not be removed — "
-                              "SKIPPING auto-deploy (manual fix: sudo rm -f " + lock_path + ")", flush=True)
-                        return
-                else:
-                    return
-            with open(lock_path, 'x') as _lf:
-                _lf.write(f"{os.getpid()} {VERSION}\n")
-        except (FileExistsError, OSError) as _lke:
-            print(f"Post-update: auto-deploy lock unavailable ({_lke}) — skipping this boot", flush=True)
+        # ops #1878: the lock lives in the console's own state dir (see _post_update_lock_path),
+        # not in sticky /tmp where a root-owned leftover could never be removed.
+        lock_path = _post_update_lock_path()
+        if not _post_update_lock_acquire(lock_path, VERSION, lambda m: print(m, flush=True)):
             return
 
         if last_ver == '':

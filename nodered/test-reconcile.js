@@ -35,7 +35,7 @@ function poll(state, arcgisUids, missionUids, cfgOver) {
     configName: 'CA AIR INTEL', missionName: 'AIR-INTEL', uidPrefix: 'firis-',
     strictMode: true, creatorUid: 'admin', cotStreamPort: 8089,
   }, cfgOver || {});
-  const out = { puts: [], deletes: [], forceDeletes: [], warns: [], streamed: 0 };
+  const out = { puts: [], deletes: [], forceDeletes: [], warns: [], streamed: 0, streamedUids: [] };
   const flowStore = state;
   const flow = { get: k => flowStore[k], set: (k, v) => { flowStore[k] = v; } };
   const glob = { get: () => ({}), set: () => {} };
@@ -46,7 +46,7 @@ function poll(state, arcgisUids, missionUids, cfgOver) {
       if (b && b.method === 'DELETE') out.deletes.push(decodeURIComponent(b.url.split('uid=')[1].split('&')[0]));
       if (a && a._rawCotXml) out.forceDeletes.push(a._rawCotXml.match(/<link uid="([^"]+)"/)[1]);
       if (a && a._putUids) out.puts.push(...a._putUids);
-      if (a && a.payload && !a._rawCotXml) out.streamed++;
+      if (a && a.payload && !a._rawCotXml) { out.streamed++; const m = String(a.payload).match(/uid="([^"]+)"/); if (m) out.streamedUids.push(m[1]); }
     },
   };
   const msg = {
@@ -241,6 +241,32 @@ console.log('\nScenario 6 — 0 features from ArcGIS must still skip deletes');
   let deletes = 0;
   for (let i = 0; i < 5; i++) deletes += poll(st, [], ALL).deletes.length;
   check('zero features never deletes', deletes === 0, deletes + ' deletes');
+}
+
+// ── Scenario 10: ops #1775 — engine tab rebuilt, mission already holds the items ─
+// A tab rebuild empties the flow context (no hashes), so the first poll is a cold start.
+// The cold start must not burst (nothing streamed in that poll), but items the mission
+// already holds may carry an OLD style, so they must be re-sent through the keepalive
+// path (<= 25 per poll) instead of waiting up to 6 hours.
+console.log('\nScenario 10 — cold start re-streams held items gradually (ops #1775)');
+{
+  const st = {};
+  const first = poll(st, ALL, ALL);          // tab rebuilt: empty context, mission holds all 80
+  check('cold start poll does not burst', first.streamed === 0, first.streamed + ' streamed');
+  const seen = new Set();
+  let maxPerPoll = 0, polls = 0, deletes = 0;
+  for (let i = 0; i < 6; i++) {              // 80 items / 25 per poll = 4 polls
+    const r = poll(st, ALL, ALL);
+    polls++;
+    maxPerPoll = Math.max(maxPerPoll, r.streamed);
+    deletes += r.deletes.length;
+    r.streamedUids.forEach(u => seen.add(u));
+  }
+  check('every held item is re-streamed within 4 polls', seen.size === ALL.length, seen.size + ' of ' + ALL.length + ' after ' + polls + ' polls');
+  check('re-stream is capped at 25 per poll', maxPerPoll <= 25, 'max ' + maxPerPoll);
+  check('re-stream deletes nothing', deletes === 0, deletes + ' deletes');
+  const after = poll(st, ALL, ALL);
+  check('quiet again once every item was re-sent', after.streamed === 0, after.streamed + ' streamed');
 }
 
 console.log('\n' + pass + ' passed, ' + fail + ' failed');

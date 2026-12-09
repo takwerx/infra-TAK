@@ -41,6 +41,7 @@ FAIL_FILE="$STATE_DIR/session.failcount"
 COOLDOWN_FILE="$STATE_DIR/session.last_alert"
 STATE_FILE="$STATE_DIR/session.state"             # what is being reported (back-off resets when it changes)
 STATE_SINCE_FILE="$STATE_DIR/session.state_since" # epoch that same state began
+SEEN_FILE="$STATE_DIR/session.leftovers_seen"     # ops #1826: leftover entries already mailed: "entry first_seen last_seen"
 
 PORT=8089
 API_URL="https://127.0.0.1:8443/Marti/api/subscriptions/all?page=1&limit=1000"
@@ -92,6 +93,9 @@ LOCAL_PEER_RE='^(127\.|::1|172\.(1[6-9]|2[0-9]|3[01])\.)'
 mkdir -p "$STATE_DIR" "$LOGDIR" 2>/dev/null
 
 _log()  { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') | $1" >> "$LOGFILE"; }
+# ops #1999: a clean check keeps the leftover memory ($SEEN_FILE). One clean read (a ghost row the
+# API lists badly for a moment) used to erase it, and the same entry then mailed again as news, over
+# and over (test8, Dec 6 to 9). An entry is forgotten when TAK restarts or after a day unseen (above).
 _quiet_exit() { echo 0 > "$FAIL_FILE"; rm -f "$STATE_FILE" "$STATE_SINCE_FILE"; exit 0; }
 
 _cleanup() { rm -f "$OWN_PEM" "$OWN_KEY"; }
@@ -102,8 +106,10 @@ UPTIME_SECS=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
 [ "$UPTIME_SECS" -lt "$MIN_UPTIME_SECS" ] && exit 0
 
 _tak_mono=$(systemctl show takserver --property=ActiveEnterTimestampMonotonic --value 2>/dev/null || echo "")
+TAK_START=0     # epoch TAK Server last started (0 = unknown); TAK numbers its entries again after a restart
 if [ -n "$_tak_mono" ] && [ "$_tak_mono" != "0" ]; then
   _tak_age=$(( UPTIME_SECS - _tak_mono / 1000000 ))
+  case "$_tak_age" in -*|'') ;; *) TAK_START=$(( $(date +%s) - _tak_age )) ;; esac
   [ "$_tak_age" -ge 0 ] && [ "$_tak_age" -lt "$STARTUP_GRACE" ] && exit 0
 fi
 
@@ -126,6 +132,31 @@ EXTERNAL=${EXTERNAL:-0}
 PEER_ADDRS=$(ss -tn state established "( sport = :$PORT )" 2>/dev/null \
   | tail -n +2 | awk '{print $4}' \
   | grep -Ev "$LOCAL_PEER_RE" || true)
+
+# ops #1826: leftover entries this box already mailed about. An entry TAK keeps after its client's
+# connection closed does not clear until TAK restarts, so one mail per entry is enough. Forget an entry
+# when TAK has restarted since (TAK numbers entries again) or it has not been seen for a day.
+SEEN_NOW=$(date +%s)
+SEEN_LEFT=""
+if [ -f "$SEEN_FILE" ]; then
+  awk -v now="$SEEN_NOW" -v ts="$TAK_START" \
+    '$2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $2 >= ts && $3 >= now - 86400 {print $1, $2, $3}' \
+    "$SEEN_FILE" > "$SEEN_FILE.new" 2>/dev/null && mv -f "$SEEN_FILE.new" "$SEEN_FILE"
+  SEEN_LEFT=$(awk '{print $1}' "$SEEN_FILE" 2>/dev/null | tr '\n' ' ')
+fi
+_seen_has() { [ -f "$SEEN_FILE" ] && awk -v i="$1" '$1==i{f=1} END{exit !f}' "$SEEN_FILE"; }
+_seen_note() {   # record (or refresh) the entries in $LEFTOVERS; $1 = "new" also adds the ones not seen yet
+  local _id _ids
+  IFS=',' read -r -a _ids <<< "$LEFTOVERS"
+  for _id in "${_ids[@]}"; do
+    [ -z "$_id" ] || [ "$_id" = "-" ] && continue
+    if _seen_has "$_id"; then
+      awk -v i="$_id" -v n="$SEEN_NOW" '$1==i{$3=n} {print $1, $2, $3}' "$SEEN_FILE" > "$SEEN_FILE.new" && mv -f "$SEEN_FILE.new" "$SEEN_FILE"
+    elif [ "$1" = "new" ]; then
+      echo "$_id $SEEN_NOW $SEEN_NOW" >> "$SEEN_FILE"
+    fi
+  done
+}
 
 # ── 2. Subscriptions the api JVM knows about ──
 _admin_cert() {
@@ -219,7 +250,7 @@ fi
 # plain word and numbers are printed as int, and the shell checks both again after the
 # read and fails closed. Client text must never reach $(( )) or a test.
 read -r SUBS GROUPLESS SERVICE UNKNOWN TOPUID TOPUIDN TOPCLIENT TOPVER TOPIP TOPIPSOCK TOPIPUIDS GLNAMED GLLEFT LEFTOVERS GLDEVS KEYS <<EOF
-$(printf '%s' "$SUBS_JSON" | PEER_IPS="$PEER_IPS" PEER_ADDRS="$PEER_ADDRS" python3 -c '
+$(printf '%s' "$SUBS_JSON" | PEER_IPS="$PEER_IPS" PEER_ADDRS="$PEER_ADDRS" SEEN_LEFT="$SEEN_LEFT" python3 -c '
 import json, os, re, sys, collections
 _UNSAFE = re.compile(r"[^A-Za-z0-9._:-]")
 def safe(x, n):           # one shell word, never anything bash can expand
@@ -243,6 +274,10 @@ uid_meta = {}                           # uid -> (takClient, takVersion)
 # ss; the same device had a live subscription with 4 groups). The console automatic drop only
 # touches connections TAK gave NO user name, so this one never clears by itself.
 LEFT_SILENT_MS = 300000                 # silent 5+ min: a connection newer than the ss read can never be
+# ops #1999: socket proof needs a live client that holds channels. A box with nobody connected can never
+# give it, so an entry silent for days with no open socket was mailed as a "real" client, hourly. Silent
+# this long with no matching socket is a leftover without proof: a connected client is never quiet a day.
+LEFT_STALE_MS = 86400000
 def _norm_host(h):
     h = str(h).strip().strip("[]").lower()
     return h[7:] if h.startswith("::ffff:") else h
@@ -260,6 +295,9 @@ def row_is_local(r):    # our own containers and loopback: ss on the host does n
 sock_proven = False    # ss and the API agree on at least one channel-holding client: the match works here
 gl_named = 0           # channel-less device rows TAK knows by user name or DN
 left = []              # ...of which the socket is gone and the row is silent: leftovers
+left_stale = []        # ...of which silent a day or more: leftovers even without socket proof (ops #1999)
+seen_left = set((os.environ.get("SEEN_LEFT") or "").split())   # ops #1826: entries already mailed as leftovers
+left_sticky = []       # ...an entry already mailed as a leftover that still has no socket stays one
 gl_devs = []           # every channel-less device row: (entry, device id, client, version, silent ms)
 
 for r in rows:
@@ -313,8 +351,13 @@ for r in rows:
                         silent = -1     # no number: never call it silent
                     a = row_addr(r)
                     if (sid.startswith(("tls:", "ssl:")) and a and not row_is_local(r)
-                            and a not in peer_addrs and silent >= LEFT_SILENT_MS):
-                        left.append(sid)
+                            and a not in peer_addrs):
+                        if silent >= LEFT_SILENT_MS:
+                            left.append(sid)
+                            if silent >= LEFT_STALE_MS:
+                                left_stale.append(sid)
+                        elif sid in seen_left:
+                            left_sticky.append(sid)
     else:
         unknown += 1              # not the pinned shape at all
     if isinstance(g, list) and any(isinstance(x, dict) and x.get("name") and "__ANON__" not in str(x.get("name")) for x in g):
@@ -350,7 +393,8 @@ if sock:
 # Only believe "no socket" when the same match finds a socket for a client that holds channels
 # (a Docker TAK behind a NAT or proxy shows other addresses in ss, and then nothing matches).
 if not sock_proven:
-    left = []
+    left = [x for x in left if x in seen_left or x in left_stale]   # ops #1826: without a socket proof only an entry mailed before stays; ops #1999: or one silent a day
+left = left + [x for x in left_sticky if x not in left]
 left.sort(key=lambda x: (len(x), x))
 # ops #1052: one text entry per channel-less device row, longest-silent first, at most 5:
 # entry+device+client+version+minutes silent+L (a leftover) or -. "+" never occurs inside a field
@@ -427,6 +471,32 @@ if [ "$INVISIBLE" -eq 0 ] && [ "$GROUPLESS" -eq 0 ] \
   _quiet_exit
 fi
 
+# ── ops #1826: a leftover entry is mailed ONCE ──
+# A leftover is a TAK entry whose client connection is gone. TAK keeps it until TAK Server restarts,
+# nothing is connected on it, and the console cannot drop it. test8, Dec 5: the same mail came every
+# hour for a leftover nobody could clear (tls:2191, silent 203 min). So when the ONLY thing wrong is
+# leftover entries we have already mailed about, say nothing. A new entry, a client that really has no
+# channel, an invisible client, a storm or an unreadable list is a different problem and mails as before
+# (hourly for a day, then daily). Only the first 5 entries are named (like the mail), so a 6th new
+# entry on top of 5 known ones is not told apart.
+LEFT_NEW=0
+IFS=',' read -r -a _lids <<< "$LEFTOVERS"
+for _lid in "${_lids[@]}"; do
+  [ -z "$_lid" ] || [ "$_lid" = "-" ] && continue
+  _seen_has "$_lid" || LEFT_NEW=$((LEFT_NEW + 1))
+done
+LEFT_ONLY=0
+if [ "$GROUPLESS" -gt 0 ] && [ "$GLLEFT" -ge "$GROUPLESS" ] && [ "$INVISIBLE" -eq 0 ] \
+   && [ "$STORM_UID" -eq 0 ] && [ "$STORM_IP" -eq 0 ] && [ "$API_BROKEN" -eq 0 ]; then
+  LEFT_ONLY=1
+fi
+if [ "$LEFT_ONLY" -eq 1 ] && [ "$LEFT_NEW" -eq 0 ]; then
+  _seen_note refresh
+  _log "INFO | only leftover entries ($LEFTOVERS), already mailed once — no new mail"
+  echo 0 > "$FAIL_FILE"
+  exit 0
+fi
+
 # ── Storm cap (ops #486): hourly for the first 24 h of the SAME state, daily after ──
 # Same shape as tak-remotedb-watch.sh. "State" is which kinds of problem are present, not
 # their counts, so a client count moving by one doesn't restart the clock. test8 got ~15
@@ -434,7 +504,7 @@ fi
 # cooldown never backed off. A new state (or the box going healthy) starts over and alerts
 # promptly.
 NOW=$(date +%s)
-STATE_KEY="api_broken=$API_BROKEN invisible=$([ "$INVISIBLE" -gt 0 ] && echo 1 || echo 0) groupless=$([ "$GROUPLESS" -gt 0 ] && echo 1 || echo 0) leftover=$([ "$GLLEFT" -gt 0 ] && echo 1 || echo 0) storm_uid=$STORM_UID storm_ip=$STORM_IP"
+STATE_KEY="api_broken=$API_BROKEN invisible=$([ "$INVISIBLE" -gt 0 ] && echo 1 || echo 0) groupless=$([ "$GROUPLESS" -gt 0 ] && echo 1 || echo 0) leftover=$([ "$GLLEFT" -gt 0 ] && echo 1 || echo 0) real=$([ "$GROUPLESS" -gt "$GLLEFT" ] && echo 1 || echo 0) storm_uid=$STORM_UID storm_ip=$STORM_IP"
 PREV_KEY=""; [ -f "$STATE_FILE" ] && PREV_KEY=$(cat "$STATE_FILE" 2>/dev/null)
 # ops #1148: the leftover flag comes and goes by itself (it needs a matching-socket proof and 5 min of
 # silence, and the same device's entry can drop out of both for a check or two). test8, Nov 23-24:
@@ -455,6 +525,8 @@ STATE_AGE=$((NOW - STATE_SINCE))
 [ "$STATE_AGE" -lt 0 ] && STATE_AGE=0
 ALERT_EVERY=$COOLDOWN_SECS
 [ "$STATE_AGE" -ge "$DAILY_AFTER_SECS" ] && ALERT_EVERY=$DAILY_AFTER_SECS
+# ops #1826: a leftover entry nobody was told about is news, even inside a long-running state; at most hourly.
+[ "$LEFT_NEW" -gt 0 ] && ALERT_EVERY=$COOLDOWN_SECS
 
 FAILS=0
 [ -f "$FAIL_FILE" ] && FAILS=$(cat "$FAIL_FILE" 2>/dev/null || echo 0)
@@ -476,7 +548,9 @@ elif [ "$STATE_AGE" -ge 3600 ]; then
 else
   LASTED="$((STATE_AGE / 60)) min"
 fi
-if [ "$ALERT_EVERY" -ge "$DAILY_AFTER_SECS" ]; then
+if [ "$LEFT_ONLY" -eq 1 ]; then
+  REPEAT_NOTE="This is the only report for these entries. It comes again only if a new entry appears or another client has a problem."
+elif [ "$ALERT_EVERY" -ge "$DAILY_AFTER_SECS" ]; then
   REPEAT_NOTE="Same state for over a day, so this report now repeats once a day. It goes back to hourly if the state changes."
 else
   REPEAT_NOTE="This report repeats hourly for the first day of the same state, then daily."
@@ -656,4 +730,5 @@ fi
 _log "ALERT | api_broken=$API_BROKEN external=$EXTERNAL subs=$SUBS invisible=$INVISIBLE groupless=$GROUPLESS service=$SERVICE storm_uid=$STORM_UID($TOPUID/$TOPUIDN) storm_ip=$STORM_IP($TOPIP/$TOPIPSOCK) fails=$FAILS"
 logger -t takguard "client visibility: api_broken=$API_BROKEN, $INVISIBLE invisible, $GROUPLESS groupless, storm_uid=$STORM_UID storm_ip=$STORM_IP"
 echo 0 > "$FAIL_FILE"
+_seen_note new     # ops #1826: these leftover entries are mailed; say nothing more about them
 exit 0
