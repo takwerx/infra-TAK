@@ -118952,6 +118952,10 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 ulog("✓ JVM heap settings restored")
             except Exception as e:
                 ulog(f"⚠ Could not restore heap settings: {e}")
+        # 10.5.0 T3: a 5.9 package replaces /opt/tak/setenv.sh and our JVM pin with it, and the service drop-in still
+        # holds Java 17. Pin Java 25 again before TAK starts (found on a Rocky pair: TAK 5.9 exited at once on Java 17).
+        if _tak_required_java(core_name) >= 25:
+            _tak_deploy_pin_jvm(core_pkg_path, ulog)
         ne_changed, ne_msg = _sanitize_coreconfig_name_entries()
         if ne_changed:
             ulog(f"NameEntry fix: {ne_msg}")
@@ -119237,6 +119241,10 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
                 _write_priv(heap_file, heap_backup); ulog("✓ JVM heap settings restored")
             except Exception as e:
                 ulog(f"⚠ Could not restore heap settings: {e}")
+        # 10.5.0 T3: a 5.9 package replaces /opt/tak/setenv.sh and our JVM pin with it, and the service drop-in still
+        # holds Java 17. Pin Java 25 again before TAK starts (found on a Rocky pair: TAK 5.9 exited at once on Java 17).
+        if _tak_required_java(core_name) >= 25:
+            _tak_deploy_pin_jvm(core_rpm_path, ulog)
         ne_changed, ne_msg = _sanitize_coreconfig_name_entries()
         if ne_changed: ulog(f"NameEntry fix: {ne_msg}")
         changed, resync_msg = _resync_ldap_credential_to_coreconfig()

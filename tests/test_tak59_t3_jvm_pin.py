@@ -264,6 +264,20 @@ def test_a_59_update_pins_java_25_again_before_tak_restarts_and_a_58_update_does
         assert guard < body.index(call) < body.index('Restarting TAK Server...', guard), fn
 
 
+def test_a_59_two_server_update_pins_java_25_again_before_tak_starts():
+    # Proof test (red before the fix): the two-server paths never pinned again. On a Rocky 9 pair the service drop-in
+    # still held JAVA_HOME=java-17, so TAK 5.9 exited one second after every start and the update called it started
+    # (run fi-20261209-104959, ops #1924). Both pair paths now pin Java 25 before the start step.
+    for fn, arg, start, restart in (
+            ('run_takserver_upgrade_two_server', 'core_pkg_path', 'Step 4/4: Starting TAK Server', "['systemctl', 'start', 'takserver']"),
+            ('run_takserver_upgrade_two_server_rhel', 'core_rpm_path', 'Step 5/5: Starting TAK Server', "_tak_systemctl('restart')")):
+        body = _segment(fn)
+        call = '_tak_deploy_pin_jvm(%s, ulog)' % arg
+        guard = '_tak_required_java(core_name) >= 25'
+        assert guard in body and call in body, fn
+        assert body.index(start) < body.index(guard) < body.index(call) < body.index(restart, body.index(start)), fn
+
+
 def test_an_old_broker_that_denies_the_java_step_stops_the_update_before_the_package_with_a_plain_message():
     # Security lead's check 1 (ops #1924): a console updated before its broker restarted. The old broker answers
     # DENIED for tak_java_default. The update must stop BEFORE the package and say what to do.
