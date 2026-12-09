@@ -59,7 +59,9 @@ WANT = {'_IMAGE_EXACT_TAG_RE', '_image_ref_parts', '_image_exact_version', '_ima
         '_FREE_SPACE_BACKUPS_HINT',
         # ops #1328: the shared routine and the host adapters it runs through
         '_WebodmResult', '_webodm_remote', '_webodm_run', '_webodm_put_file', '_remote_private_file_cmd', '_webodm_db_data_probe',
-        '_webodm_move_to_new_images', 'WEBODM_PENDING_COMPOSE', '_webodm_prepare_db_upgrade'}
+        '_webodm_move_to_new_images', 'WEBODM_PENDING_COMPOSE', '_webodm_prepare_db_upgrade',
+        # ops #1748: Reapply keeps images newer than the pin
+        '_webodm_keep_newer_images'}
 
 
 def _fake_open_secret_w(box):

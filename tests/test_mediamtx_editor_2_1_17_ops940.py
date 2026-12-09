@@ -22,7 +22,7 @@ PR 54 (ops #900) fixed that in the editor itself (hls_live_sync_count), in v2.1.
 installs the pinned editor, so until the pin moved the fix never reached a console box.
 
 1. The pin is v2.1.17 or newer and is a COMMIT (not the annotated tag object). It moved to v2.1.22
-   in ops #1467 (tests/test_mediamtx_editor_pin_ops1467.py); the fix stays in every newer editor.
+   in ops #1467 (tests/test_mediamtx_editor_pin_ops1467.py) and to v2.1.24 in ops #1866; the fix stays in every newer editor.
 2. The editor at that pin has the fix (fetched from GitHub; skipped when offline) and the
    console's endpoint patch still stamps it exactly once.
 """

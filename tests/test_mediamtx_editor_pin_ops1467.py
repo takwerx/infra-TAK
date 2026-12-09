@@ -14,7 +14,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""MediaMTX web editor pin v2.1.17 -> v2.1.22 (ops #1467).
+"""MediaMTX web editor pin v2.1.17 -> v2.1.22 (ops #1467); the pin is v2.1.24 since ops #1866.
 
 v2.1.22 is the first editor release that T&E (mediamtx-installer ops #1429) passed as one unit
 after v2.1.17. Moving the console's pin brings these to every console box:
@@ -75,10 +75,15 @@ def _version_tuple(ref):
     return tuple(int(x) for x in ref.lstrip('vV').split('.'))
 
 
-def test_editor_pin_is_v2_1_22_and_its_commit_ops1467():
-    assert _const('MEDIAMTX_EDITOR_REF') == 'v2.1.22'
-    assert _const('MEDIAMTX_EDITOR_SHA') == V2_1_22_COMMIT
+def test_editor_pin_is_v2_1_22_or_newer_and_a_commit_ops1467():
+    # The pin moved on to v2.1.24 in ops #1866 (tests/test_mediamtx_editor_pin_ops1866.py); what
+    # v2.1.22 brought stays in every newer editor, so these checks hold for any pin from v2.1.22 up.
+    ref = _const('MEDIAMTX_EDITOR_REF')
+    assert _version_tuple(ref) >= (2, 1, 22), ref
+    assert re.fullmatch(r'[0-9a-f]{40}', _const('MEDIAMTX_EDITOR_SHA'))
     assert _const('MEDIAMTX_EDITOR_SHA') != V2_1_22_TAG_OBJECT   # raw.githubusercontent answers 404 for a tag object
+    if ref == 'v2.1.22':
+        assert _const('MEDIAMTX_EDITOR_SHA') == V2_1_22_COMMIT
 
 
 def test_pin_is_not_older_than_the_viewer_limits_ops1467():
@@ -87,9 +92,9 @@ def test_pin_is_not_older_than_the_viewer_limits_ops1467():
     assert _version_tuple(_const('MEDIAMTX_EDITOR_REF')) >= (2, 1, 21)
 
 
-def test_pinned_editor_is_v2_1_22_with_the_features_pulled_in_ops1467():
+def test_pinned_editor_has_the_v2_1_22_features_ops1467():
     src = _editor_at_pin()
-    assert 'CURRENT_VERSION = "v2.1.22"' in src
+    assert 'CURRENT_VERSION = "%s"' % _const('MEDIAMTX_EDITOR_REF') in src
     # kept from v2.1.17 (ops #900/#940): the share-link player start fix
     assert 'def hls_live_sync_count():' in src
     # v2.1.21: links carry limits_version and the editor runs the 24 hour cap of old links
