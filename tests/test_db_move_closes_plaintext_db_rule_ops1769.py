@@ -90,6 +90,8 @@ def _run_move(tls_pem=PEM, confirm=None, tmp='/tmp'):
         c = ' '.join(cmd) if not isinstance(cmd, str) else cmd
         if 'start takserver' in c:
             order.append('start-tak')
+        if 'is-active takserver' in c:      # ops #1992: the move waits for the stop to show
+            return types.SimpleNamespace(returncode=3, stdout='inactive\n', stderr='')
         return types.SimpleNamespace(returncode=0, stdout='<connection url="jdbc:postgresql://x/cot" password="p"/>',
                                      stderr='')
 
