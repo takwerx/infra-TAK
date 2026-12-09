@@ -201,6 +201,23 @@ def test_a_default_that_will_not_move_stops_before_the_package():
     assert any('Nothing of TAK Server was installed' in s for s in b.said)
 
 
+def test_a_refused_step_with_java_25_already_the_default_goes_on_and_hides_the_refusal():
+    """Seen on a box (ops #1924): an old broker answered 'unknown op' for the Java step, but the apt
+    install had already made Java 25 the default (automatic alternative). The update is right to
+    go on; the success line must not carry the refusal text."""
+    b = _Box(fam='debian', has25=True, set_ok=False)
+
+    def _set(major):
+        b.sets.append(major)
+        b.default = 25          # the install already moved the default
+        return False, 'unknown op'
+    b._set = _set
+    assert b.ns()('takserver_5.9-RELEASE24_all.deb', b.said.append) is True
+    ok_lines = [s for s in b.said if s.startswith('✓ Java 25')]
+    assert ok_lines and not any('unknown op' in s for s in b.said)
+    assert 'already the default' in ok_lines[-1]
+
+
 def test_java_25_that_will_not_install_stops_before_the_package():
     b = _Box()
     b._install = lambda pkg, log_fn=None: (False, 'No match for argument')
@@ -234,6 +251,22 @@ def test_remote_step_reads_what_java_the_host_really_runs(out, want):
     exec(compile(_func('_tak_ensure_java_remote'), 'app.py', 'exec'), ns)
     said = []
     assert ns['_tak_ensure_java_remote']({'host': 'h'}, 'takserver-database_5.9-RELEASE24_all.deb', said.append) is want
+
+
+def test_remote_java_reading_is_linear_on_a_hostile_answer_and_the_source_has_no_lazy_gap():
+    """CodeQL (PR 994, high): `JAVA_DEFAULT=.*?version "(\\d+)` on text from a remote host is a polynomial
+    regex. The answer is the same, read in two plain searches; a 1 MB run of repeats comes back at once."""
+    import time
+    assert 'JAVA_DEFAULT=.*?' not in _func('_tak_ensure_java_remote')
+    ns = dict(H)
+    ns['_tak_java_remote_cmd'] = lambda m: 'x'
+    ns['re'] = re
+    exec(compile(_func('_tak_ensure_java_remote'), 'app.py', 'exec'), ns)
+    for out in ('JAVA_DEFAULT=' * 80000, 'JAVA_DEFAULT=' * 80000 + ' version "', 'JAVA_DEFAULT=x\n' * 80000):
+        ns['_ssh_probe'] = lambda host, cmd, timeout=None, _o=out: (True, _o)
+        t0 = time.time()
+        assert ns['_tak_ensure_java_remote']({'host': 'h'}, 'takserver-database_5.9-RELEASE24_all.deb', lambda m: None) is False
+        assert time.time() - t0 < 2.0
 
 
 # ── every install path takes the Java step BEFORE its package install ───────

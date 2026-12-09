@@ -105,7 +105,7 @@ body{display:flex;flex-direction:row;min-height:100vh}
 <div class="status-info"><div class="status-icon running" style="background:rgba(59,130,246,0.1)">🔄</div><div><div class="status-text" style="color:var(--accent)">Deploying...</div><div class="status-detail">TAK Server installation in progress</div></div></div>
 <div class="controls"><button class="control-btn btn-stop" onclick="cancelDeploy()">✗ Cancel</button></div>
 {% elif tak.installed and tak.running %}
-<div class="status-info"><div><div class="status-text" style="color:var(--green)">Running</div><div class="status-detail">TAK Server is active{% if tak_version %} · {{ tak_version }}{% endif %}{% if tak_jvm %} · JVM {{ tak_jvm }}{% if not tak_jvm.startswith('17') %} <span style="color:var(--red)" title="TAK reaches into a JDK-internal class Java 21 removed — new client enrollments fail on any JVM but 17">(expected 17)</span>{% endif %}{% endif %}</div><div id="cert-expiry-banner" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-top:4px"></div></div></div>
+<div class="status-info"><div><div class="status-text" style="color:var(--green)">Running</div><div class="status-detail">TAK Server is active{% if tak_version %} · {{ tak_version }}{% endif %}{% if tak_jvm %} · JVM {{ tak_jvm }}{% if tak_jvm.split('.')[0] != (tak_jvm_expected|string) %} <span style="color:var(--red)" title="{% if tak_jvm_expected == 17 %}TAK reaches into a JDK-internal class Java 21 removed — new client enrollments fail on any JVM but 17{% else %}This TAK Server release needs Java {{ tak_jvm_expected }} — it fails to start or update its database on an older JVM{% endif %}">(expected {{ tak_jvm_expected }})</span>{% endif %}{% endif %}</div><div id="cert-expiry-banner" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-top:4px"></div></div></div>
 {% elif tak.installed %}
 <div class="status-info"><div><div class="status-text" style="color:var(--red)">Stopped</div><div class="status-detail">TAK Server is installed but not running{% if tak_version %} · {{ tak_version }}{% endif %}</div><div id="cert-expiry-banner" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-top:4px"></div></div></div>
 {% else %}
@@ -464,6 +464,7 @@ function takPurgeFailed(){
 </div>
 {% endif %}
 {% if tak.installed %}
+{% include '_tak59_card.html' %}
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;margin-bottom:24px">
 <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:16px 24px;cursor:pointer" onclick="takToggleUpdate()" id="tak-update-header">
 <span class="section-title" style="margin-bottom:0">Update TAK Server</span>

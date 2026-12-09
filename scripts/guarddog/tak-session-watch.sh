@@ -93,6 +93,9 @@ LOCAL_PEER_RE='^(127\.|::1|172\.(1[6-9]|2[0-9]|3[01])\.)'
 mkdir -p "$STATE_DIR" "$LOGDIR" 2>/dev/null
 
 _log()  { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') | $1" >> "$LOGFILE"; }
+# gd_is_container and gd_tak_expected_java (the 5.9 closed-row filter below asks them) live here. Without
+# this line the filter never switched on, on a real box (10.5.0 T8, seen on a 5.9 Rocky box).
+source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
 _quiet_exit() { echo 0 > "$FAIL_FILE"; rm -f "$STATE_FILE" "$STATE_SINCE_FILE" "$SEEN_FILE"; exit 0; }
 
 _cleanup() { rm -f "$OWN_PEM" "$OWN_KEY"; }
@@ -246,8 +249,21 @@ fi
 # takVersion), and `read` splits the line on whitespace. So text fields are cut to one
 # plain word and numbers are printed as int, and the shell checks both again after the
 # read and fails closed. Client text must never reach $(( )) or a test.
-read -r SUBS GROUPLESS SERVICE UNKNOWN TOPUID TOPUIDN TOPCLIENT TOPVER TOPIP TOPIPSOCK TOPIPUIDS GLNAMED GLLEFT LEFTOVERS GLDEVS KEYS <<EOF
-$(printf '%s' "$SUBS_JSON" | PEER_IPS="$PEER_IPS" PEER_ADDRS="$PEER_ADDRS" SEEN_LEFT="$SEEN_LEFT" python3 -c '
+# 10.5.0 T8: TAK Server 5.9 keeps the subscription row of a CLOSED connection and still lists it in
+# /Marti/api/subscriptions/all (HTTP 200; 5.8 answered 500). Measured on a 5.9 box after 300 short
+# connections: the closed ones stay listed with groups [] and a clientUid, and none has a socket.
+# They would read as "groupless" devices, inflate the subscription count (hiding a real invisible
+# client) and pile up under one clientUid (a false connection storm). On a NATIVE 5.9 box a row of a
+# non-local peer whose ip:port is not in the socket table is not a live connection: it is left out of
+# every count below and only counted as stale_rows. 5.8 and older, and Docker TAK (ss then shows the
+# NAT'd addresses), keep exactly what they had.
+DEAD_NOISE=0
+if ! gd_is_container 2>/dev/null && type gd_tak_expected_java >/dev/null 2>&1 \
+   && [ "$(gd_tak_expected_java 2>/dev/null)" = "25" ]; then
+  DEAD_NOISE=1
+fi
+read -r SUBS GROUPLESS SERVICE UNKNOWN TOPUID TOPUIDN TOPCLIENT TOPVER TOPIP TOPIPSOCK TOPIPUIDS GLNAMED GLLEFT LEFTOVERS GLDEVS KEYS DEADROWS <<EOF
+$(printf '%s' "$SUBS_JSON" | PEER_IPS="$PEER_IPS" PEER_ADDRS="$PEER_ADDRS" SEEN_LEFT="$SEEN_LEFT" DEAD_NOISE="$DEAD_NOISE" python3 -c '
 import json, os, re, sys, collections
 _UNSAFE = re.compile(r"[^A-Za-z0-9._:-]")
 def safe(x, n):           # one shell word, never anything bash can expand
@@ -292,9 +308,16 @@ seen_left = set((os.environ.get("SEEN_LEFT") or "").split())   # ops #1826: entr
 left_sticky = []       # ...an entry already mailed as a leftover that still has no socket stays one
 gl_devs = []           # every channel-less device row: (entry, device id, client, version, silent ms)
 
+dead_noise = os.environ.get("DEAD_NOISE") == "1"
+dead = 0               # 10.5.0 T8: rows of closed connections (5.9 keeps listing them)
+
 for r in rows:
     if not isinstance(r, dict):
         unknown += 1; continue
+    if (dead_noise and str(r.get("subscriptionUid") or "").startswith(("tls:", "ssl:"))
+            and not row_is_local(r) and row_addr(r) and row_addr(r) not in peer_addrs):
+        dead += 1
+        continue
     keys.update(r.keys())
 
     g = r.get("groups")
@@ -395,11 +418,11 @@ def dev_entry(d):
     return "+".join([safe(d[0], 24), safe(d[1], 48), safe(d[2].replace(" ", "_"), 24),
                      safe(d[3].split()[0] if d[3].split() else "", 24), mins, "L" if d[0] in left else "-"])
 gl_dev_txt = ",".join(dev_entry(d) for d in gl_devs[:5]) or "-"
-out(int(len(rows)), int(groupless), int(service), int(unknown),
+out(int(len(rows)) - int(dead), int(groupless), int(service), int(unknown),
     safe(top_uid, 64), int(top_n), safe(tc, 24), safe(tv, 24),
     safe(top_ip.strip("[]"), 64), int(top_sock), int(top_ipuids),
     int(gl_named), int(len(left)), ",".join(safe(x, 24) for x in left[:5]) or "-", gl_dev_txt,
-    ",".join(safe(k, 64) for k in sorted(keys, key=str)) or "-")
+    ",".join(safe(k, 64) for k in sorted(keys, key=str)) or "-", int(dead))
 ' 2>/dev/null)
 EOF
 [ -z "$SUBS" ] && SUBS=ERR
@@ -410,7 +433,8 @@ fi
 # ops #628: never trust the split. Every count must be digits only before it reaches
 # $(( )) or a test; anything else fails closed. Text fields go into the log and the
 # email only, and must be one plain word. Only the field NAME is logged, never the value.
-for _v in SUBS GROUPLESS SERVICE UNKNOWN TOPUIDN TOPIPSOCK TOPIPUIDS GLNAMED GLLEFT; do
+DEADROWS=${DEADROWS:-0}      # 10.5.0 T8: a helper from before this field prints none
+for _v in SUBS GROUPLESS SERVICE UNKNOWN TOPUIDN TOPIPSOCK TOPIPUIDS GLNAMED GLLEFT DEADROWS; do
   case "${!_v}" in
     ''|*[!0-9]*) _log "SKIP | subscriptions helper gave a non-number for $_v — not evaluating"; exit 0 ;;
   esac
@@ -452,7 +476,7 @@ fi
 if [ "$API_BROKEN" -eq 1 ]; then
   _log "CHECK | subscriptions API BROKEN (HTTP $SUBS_CODE on every read) external_sockets=$EXTERNAL"
 else
-  _log "CHECK | external_sockets=$EXTERNAL subscriptions=$SUBS groupless=$GROUPLESS service=$SERVICE unknown_schema=$UNKNOWN invisible=$INVISIBLE top_uid=$TOPUID/$TOPUIDN top_ip=$TOPIP/$TOPIPSOCK sockets/$TOPIPUIDS uids storm_uid=$STORM_UID storm_ip=$STORM_IP groupless_named=$GLNAMED leftover=$GLLEFT"
+  _log "CHECK | external_sockets=$EXTERNAL subscriptions=$SUBS groupless=$GROUPLESS service=$SERVICE unknown_schema=$UNKNOWN invisible=$INVISIBLE top_uid=$TOPUID/$TOPUIDN top_ip=$TOPIP/$TOPIPSOCK sockets/$TOPIPUIDS uids storm_uid=$STORM_UID storm_ip=$STORM_IP groupless_named=$GLNAMED leftover=$GLLEFT$([ "$DEAD_NOISE" = 1 ] && echo " stale_rows=$DEADROWS")"
 fi
 
 # ── 3. Verdict ──

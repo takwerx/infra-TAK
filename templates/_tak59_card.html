@@ -1,0 +1,70 @@
+{# 10.5.0 T7/T10: the TAK Server 5.9 card. Shown only when `tak59` has something to say: an uploaded 5.9 package on a
+   5.6 to 5.8 server (upgrade), a server on 5.9 that is not set up right (repair), or a way back after an upgrade (roll back).
+   Everything asks the admin password again. The upgrade is the ordinary update; its log is the Update log below. #}
+{% if tak59 %}
+<div id="tak59-card" style="background:var(--bg-card);border:1px solid var(--border);border-left:3px solid {{ 'var(--yellow)' if tak59.kind == 'repair' else 'var(--cyan)' }};border-radius:12px;margin-bottom:24px;padding:16px 24px">
+{% if tak59.kind == 'upgrade' %}
+<div class="section-title" style="margin-bottom:8px">Upgrade to TAK Server 5.9</div>
+<div style="font-size:13px;color:var(--text-secondary);line-height:1.6">This server runs <strong>TAK Server {{ tak59.installed }}</strong>. You uploaded <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">{{ tak59.staged }}</span>. Nothing happens until you press the button. Update Now never installs 5.9 by itself.</div>
+<ul style="font-size:12px;color:var(--text-secondary);line-height:1.7;margin:10px 0 0 18px">{% for w in tak59.will %}<li>{{ w }}</li>{% endfor %}</ul>
+{% for w in tak59.warnings %}<div style="font-size:12px;color:var(--yellow);line-height:1.5;margin-top:8px">&#9888; {{ w }}</div>{% endfor %}
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px">
+<input type="password" id="tak59-pw" placeholder="Admin password" autocomplete="current-password" style="padding:8px 12px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;color:var(--text-primary);font-size:13px">
+<button type="button" id="tak59-btn" onclick="tak59Go('/api/takserver/59-upgrade','upgrade')" style="padding:8px 16px;background:rgba(6,182,212,0.18);color:var(--cyan);border:1px solid var(--border);border-radius:8px;font-size:13px;font-weight:600;cursor:pointer">Upgrade to TAK Server 5.9</button>
+<span id="tak59-msg" style="font-size:12px;color:var(--text-dim)"></span>
+</div>
+{% elif tak59.kind == 'repair' %}
+<div class="section-title" style="margin-bottom:8px;color:var(--yellow)">TAK Server 5.9 is not set up right</div>
+<div style="font-size:13px;color:var(--text-secondary);line-height:1.6">This server has TAK Server {{ tak59.installed }}, but:</div>
+<ul style="font-size:12px;color:var(--text-secondary);line-height:1.7;margin:8px 0 0 18px">{% for p in tak59.problems %}<li>{{ p }}</li>{% endfor %}</ul>
+<div style="font-size:12px;color:var(--text-dim);line-height:1.6;margin-top:8px">Repair saves a snapshot first, installs Java 25 and makes it the default, finishes the database step and restarts TAK Server. It never changes a server that is already right.</div>
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px">
+<input type="password" id="tak59-pw" placeholder="Admin password" autocomplete="current-password" style="padding:8px 12px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;color:var(--text-primary);font-size:13px">
+<button type="button" id="tak59-btn" onclick="tak59Go('/api/takserver/59-repair','repair')" style="padding:8px 16px;background:rgba(234,179,8,0.18);color:var(--yellow);border:1px solid var(--border);border-radius:8px;font-size:13px;font-weight:600;cursor:pointer">Repair TAK Server 5.9</button>
+<span id="tak59-msg" style="font-size:12px;color:var(--text-dim)"></span>
+</div>
+{% elif tak59.kind == 'rollback' %}
+<div class="section-title" style="margin-bottom:8px">Roll back to TAK Server {{ tak59.rollback['from'] }}</div>
+<div style="font-size:13px;color:var(--text-secondary);line-height:1.6">The snapshot taken before the upgrade is still here (<span style="font-family:'JetBrains Mono',monospace">{{ tak59.rollback.label }}</span>) and so is <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">{{ tak59.rollback.package }}</span>. Roll back installs Java 17 and that package, then puts back the settings, certificates and database from the snapshot. Everything saved since the upgrade is lost.</div>
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px">
+<input type="password" id="tak59-pw" placeholder="Admin password" autocomplete="current-password" style="padding:8px 12px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;color:var(--text-primary);font-size:13px">
+<button type="button" id="tak59-btn" onclick="tak59Go('/api/takserver/59-rollback','rollback')" style="padding:8px 16px;background:rgba(239,68,68,0.15);color:var(--red);border:1px solid var(--border);border-radius:8px;font-size:13px;font-weight:600;cursor:pointer">Roll back</button>
+<span id="tak59-msg" style="font-size:12px;color:var(--text-dim)"></span>
+</div>
+{% endif %}
+<div id="tak59-log" style="display:none;background:#0c0f1a;border:1px solid var(--border);border-radius:12px;padding:14px;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-secondary);max-height:300px;overflow-y:auto;line-height:1.7;white-space:pre-wrap;margin-top:12px"></div>
+</div>
+<script>
+(function(){
+var idx=0;
+function pollRollback(){
+  fetch('/api/takserver/rollback/log',{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
+    var box=document.getElementById('tak59-log'); box.style.display='block';
+    box.textContent=(d.log||[]).join('\n'); box.scrollTop=box.scrollHeight;
+    if(d.running){ setTimeout(pollRollback,3000); return; }
+    document.getElementById('tak59-btn').disabled=false;
+    document.getElementById('tak59-msg').textContent=d.complete?'Finished.':'Stopped: see the log.';
+  }).catch(function(){ setTimeout(pollRollback,5000); });
+}
+function pollUpdateLog(){
+  fetch('/api/takserver/update/log?index='+idx,{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
+    var box=document.getElementById('tak59-log'); box.style.display='block';
+    (d.entries||[]).forEach(function(e){ box.textContent+=e+'\n'; }); idx=d.total||idx; box.scrollTop=box.scrollHeight;
+    if(d.running){ setTimeout(pollUpdateLog,2000); return; }
+    document.getElementById('tak59-btn').disabled=false;
+    document.getElementById('tak59-msg').textContent=d.error?'Stopped: see the log.':'Finished. Reload the page.';
+  }).catch(function(){ setTimeout(pollUpdateLog,5000); });
+}
+window.tak59Go=function(url,kind){
+  var msg=document.getElementById('tak59-msg'), btn=document.getElementById('tak59-btn');
+  if(kind==='upgrade' && !confirm('Upgrade to TAK Server 5.9?\n\nTAK Server is down while it runs. A snapshot is saved first, Java 25 is installed, and the database moves to schema 109. Roll back needs the older package file and that snapshot.')) return;
+  if(kind==='rollback' && !confirm('Roll back?\n\nEverything saved since the upgrade is lost.')) return;
+  btn.disabled=true; msg.textContent='Starting...'; idx=0; document.getElementById('tak59-log').textContent='';
+  fetch(url,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({password:document.getElementById('tak59-pw').value})}).then(function(r){return r.json().then(function(j){return [r.ok,j];});})
+  .then(function(a){ if(!a[0]){ msg.textContent=a[1].error||'Refused.'; btn.disabled=false; return; } msg.textContent='Running...'; if(kind==='rollback'){ pollRollback(); } else { pollUpdateLog(); } })
+  .catch(function(){ msg.textContent='Request failed.'; btn.disabled=false; });
+};
+})();
+</script>
+{% endif %}

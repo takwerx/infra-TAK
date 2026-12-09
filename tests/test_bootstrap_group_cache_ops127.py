@@ -130,6 +130,9 @@ def _ns(tak, mode='local', files=('/opt/tak/CoreConfig.xml', f'/opt/tak/certs/fi
                     if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in (
                         '_TAK_NON_CHANNEL_GROUPS', '_bootstrap_groupcache_splitbox_logged') for t in n.targets))
     exec(compile(src, 'app.py', 'exec'), ns)
+    # 10.5.0 T8: the closed-connection filter is for a native 5.9 only; these tests are a 5.8-era box.
+    ns.setdefault('_tak_live_peer_addrs', lambda: None)
+    ns.setdefault('_tak_drop_closed_subscriptions', lambda subs, peers: list(subs))
     exec(compile('\n\n'.join(_func(n) for n in (
         '_tak_core_is_remote', '_tak_channel_items', '_tak_bootstrap_cert_present',
         '_tak_bootstrap_channel_state', '_tak_sync_bootstrap_group_cache')), 'app.py', 'exec'), ns)

@@ -19,7 +19,8 @@ _TREE = ast.parse(_APP)
 _ASSIGNS = ('_TAK_VER_RE', '_TAK_JAVA25_FROM', '_TAK59_MIN_SCHEMA_VERSION', '_TAK_SCHEMA_JAVA_FAIL_RE',
             '_TAK58_MIN_SCHEMA_VERSION')
 _FUNCS = ('_tak_artifact_version', '_os_upgrade_tak_version_tuple', '_tak_version_tuple_of',
-          '_tak_required_java', '_tak_min_schema_version', '_tak_schema_output_failure')
+          '_tak_required_java', '_tak_min_schema_version', '_tak_schema_output_failure',
+          '_tak_msg_for_release')
 
 
 def _segments():
@@ -53,6 +54,9 @@ def tak59_ns(calls=None):
             calls.append(('remote', version))
         return True
 
+    # 10.5.0 T5: the RHEL local-database read-back; exec-style tests of the 5.8-and-older update
+    # paths treat the database as already current.
+    ns['_tak_local_schema_catchup'] = lambda pkg_name, say: True
     ns['_tak_ensure_java'] = _ensure
     ns['_tak_ensure_java_remote'] = _ensure_remote
     return {k: v for k, v in ns.items() if k not in ('re', 'os', '__builtins__')}

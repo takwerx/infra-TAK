@@ -59,14 +59,16 @@ def _gate_ns(tmp_path, settings=None):
 
 # Every shape tak.gov hands out (the existing name parser is what the 5.8 gate uses too).
 TOO_NEW = [
-    'takserver_5.9-RELEASE24_all.deb', 'takserver-core_5.9-RELEASE24_all.deb',
-    'takserver-database_5.9-RELEASE24_all.deb', 'takserver-5.9-RELEASE24.noarch.rpm',
-    'takserver-core-5.9-RELEASE24.noarch.rpm', 'takserver-database-5.9-RELEASE24.noarch.rpm',
-    'takserver-docker-hardened-5.9-RELEASE-24.zip', 'takserver-docker-5.9-RELEASE-24.zip',
-    'TAKSERVER-DOCKER-HARDENED-5.9-RELEASE-24.zip', 'takserver-5.10-RELEASE1.noarch.rpm',
-    'takserver_6.0-RELEASE1_all.deb',
+    'takserver_6.0-RELEASE1_all.deb', 'takserver-core_6.0-RELEASE1_all.deb',
+    'takserver-database_6.0-RELEASE1_all.deb', 'takserver-6.0-RELEASE1.noarch.rpm',
+    'takserver-core-6.0-RELEASE1.noarch.rpm', 'takserver-database-6.0-RELEASE1.noarch.rpm',
+    'takserver-docker-hardened-6.0-RELEASE-1.zip', 'takserver-docker-6.0-RELEASE-1.zip',
+    'TAKSERVER-DOCKER-HARDENED-6.0-RELEASE-1.zip', 'takserver-5.10-RELEASE1.noarch.rpm',
+    'takserver_7.2-RELEASE5_all.deb',
 ]
 SUPPORTED = [
+    'takserver_5.9-RELEASE24_all.deb', 'takserver-core_5.9-RELEASE24_all.deb',
+    'takserver-5.9-RELEASE24.noarch.rpm', 'takserver-docker-hardened-5.9-RELEASE-24.zip',
     'takserver_5.8-RELEASE105_all.deb', 'takserver-core_5.8-RELEASE105_all.deb',
     'takserver-5.8-RELEASE105.noarch.rpm', 'takserver-docker-hardened-5.8-RELEASE-105.zip',
     'takserver_5.7-RELEASE43_all.deb', 'takserver-docker-5.4-RELEASE.zip', 'takserver_4.10-RELEASE1_all.deb',
@@ -75,9 +77,10 @@ SUPPORTED = [
 
 
 @pytest.mark.parametrize('name', TOO_NEW)
-def test_a_package_newer_than_58_is_refused_with_the_use_58_message(tmp_path, name):
+def test_a_package_newer_than_59_is_refused_and_names_its_own_release(tmp_path, name):
     msg = _gate_ns(tmp_path)['_tak_unsupported_package_message'](name)
-    assert msg and 'TAK Server 5.9 is not supported' in msg and 'use TAK Server 5.8' in msg.replace('Please ', '')
+    ver = re.search(r'(\d+\.\d+)', name).group(1)
+    assert msg and ('TAK Server %s is not supported' % ver) in msg and 'use TAK Server 5.9 or older' in msg.replace('Please ', '')
     assert 'Nothing was changed' in msg
 
 
@@ -88,29 +91,30 @@ def test_58_and_older_and_unparseable_names_pass(tmp_path, name):
 
 def test_federation_hub_59_is_refused_and_kept_apart_from_tak_server(tmp_path):
     g = _gate_ns(tmp_path)['_tak_unsupported_package_message']
-    assert 'Federation Hub 5.9' in g('takserver-fed-hub_5.9-RELEASE24_all.deb', fedhub=True)
+    assert 'Federation Hub 6.0 is not supported' in g('takserver-fed-hub_6.0-RELEASE1_all.deb', fedhub=True)
     # a Fed Hub file does not stop a TAK Server deploy, and a TAK Server file does not stop Fed Hub
-    assert g('takserver-fed-hub_5.9-RELEASE24_all.deb') is None
-    assert g('takserver_5.9-RELEASE24_all.deb', fedhub=True) is None
+    assert g('takserver-fed-hub_6.0-RELEASE1_all.deb') is None
+    assert g('takserver_6.0-RELEASE1_all.deb', fedhub=True) is None
+    assert g('takserver-fed-hub_5.9-RELEASE24_all.deb', fedhub=True) is None
     assert g('takserver-fed-hub_5.8-RELEASE105_all.deb', fedhub=True) is None
 
 
 def test_the_dev_box_flag_lifts_the_stop(tmp_path):
     ns = _gate_ns(tmp_path, {'allow_tak_59': True})
-    assert ns['_tak_unsupported_package_message']('takserver_5.9-RELEASE24_all.deb') is None
-    (tmp_path / 'takserver_5.9-RELEASE24_all.deb').write_bytes(b'x')
+    assert ns['_tak_unsupported_package_message']('takserver_6.0-RELEASE1_all.deb') is None
+    (tmp_path / 'takserver_6.0-RELEASE1_all.deb').write_bytes(b'x')
     assert ns['_tak_staged_unsupported_message']() is None
 
 
 def test_a_staged_59_file_is_named_so_the_operator_can_delete_it(tmp_path):
     (tmp_path / 'takserver_5.8-RELEASE105_all.deb').write_bytes(b'x')
-    (tmp_path / 'takserver-core_5.9-RELEASE24_all.deb').write_bytes(b'x')
-    (tmp_path / 'takserver-fed-hub_5.9-RELEASE24_all.deb').write_bytes(b'x')
+    (tmp_path / 'takserver-core_6.0-RELEASE1_all.deb').write_bytes(b'x')
+    (tmp_path / 'takserver-fed-hub_6.0-RELEASE1_all.deb').write_bytes(b'x')
     ns = _gate_ns(tmp_path)
     msg = ns['_tak_staged_unsupported_message']()
-    assert 'takserver-core_5.9-RELEASE24_all.deb' in msg and 'fed-hub' not in msg
+    assert 'takserver-core_6.0-RELEASE1_all.deb' in msg and 'fed-hub' not in msg
     fmsg = ns['_tak_staged_unsupported_message'](fedhub=True)
-    assert 'takserver-fed-hub_5.9-RELEASE24_all.deb' in fmsg and 'takserver-core' not in fmsg
+    assert 'takserver-fed-hub_6.0-RELEASE1_all.deb' in fmsg and 'takserver-core' not in fmsg
 
 
 def test_only_58_staged_means_no_stop(tmp_path):
@@ -140,18 +144,18 @@ def test_upload_route_refuses_a_59_package_before_saving_it(tmp_path):
                'secure_filename': lambda s: s.replace('/', '_'), 'login_required': lambda f: f,
                '_host_arch': lambda: 'amd64', '_distro_family': lambda: 'debian'})
     c = _route_client('upload_takserver_package', ns, tmp_path)
-    r = c.post('/x', data={'files': (io.BytesIO(b'deb'), 'takserver_5.9-RELEASE24_all.deb')},
+    r = c.post('/x', data={'files': (io.BytesIO(b'deb'), 'takserver_6.0-RELEASE1_all.deb')},
                content_type='multipart/form-data')
     assert r.status_code == 400
-    assert 'TAK Server 5.9 is not supported' in r.get_json()['error']
+    assert 'TAK Server 6.0 is not supported' in r.get_json()['error']
     assert os.listdir(tmp_path) == [], 'a refused package must not be written to the uploads folder'
-    r = c.post('/x', data={'files': (io.BytesIO(b'deb'), 'takserver_5.8-RELEASE105_all.deb')},
+    r = c.post('/x', data={'files': (io.BytesIO(b'deb'), 'takserver_5.9-RELEASE24_all.deb')},
                content_type='multipart/form-data')
-    assert r.status_code == 200 and r.get_json()['packages'][0]['filename'] == 'takserver_5.8-RELEASE105_all.deb'
+    assert r.status_code == 200 and r.get_json()['packages'][0]['filename'] == 'takserver_5.9-RELEASE24_all.deb'
 
 
 def test_deploy_route_refuses_a_staged_59_package_before_anything_starts(tmp_path):
-    (tmp_path / 'takserver-docker-hardened-5.9-RELEASE-24.zip').write_bytes(b'x')
+    (tmp_path / 'takserver-docker-hardened-6.0-RELEASE-1.zip').write_bytes(b'x')
     started = []
     ns = _gate_ns(tmp_path)
     ns.update({'jsonify': flask.jsonify, 'request': flask.request, 'login_required': lambda f: f,
@@ -159,13 +163,13 @@ def test_deploy_route_refuses_a_staged_59_package_before_anything_starts(tmp_pat
                    'Thread': staticmethod(lambda **k: type('X', (), {'start': lambda s: started.append(k)})())})})
     c = _route_client('deploy_takserver', ns, tmp_path)
     r = c.post('/x', json={'cert_country': 'US'})
-    assert r.status_code == 400 and 'TAK Server 5.9 is not supported' in r.get_json()['error']
-    assert 'takserver-docker-hardened-5.9-RELEASE-24.zip' in r.get_json()['error']
+    assert r.status_code == 400 and 'TAK Server 6.0 is not supported' in r.get_json()['error']
+    assert 'takserver-docker-hardened-6.0-RELEASE-1.zip' in r.get_json()['error']
     assert started == []
 
 
 def test_update_route_refuses_a_staged_59_package_before_any_branch_runs(tmp_path, monkeypatch):
-    (tmp_path / 'takserver-5.9-RELEASE24.noarch.rpm').write_bytes(b'x')
+    (tmp_path / 'takserver-6.0-RELEASE1.noarch.rpm').write_bytes(b'x')
     started = []
     ns = _gate_ns(tmp_path)
     real_exists = os.path.exists
@@ -174,8 +178,8 @@ def test_update_route_refuses_a_staged_59_package_before_any_branch_runs(tmp_pat
     ns['threading'] = type('T', (), {'Thread': staticmethod(lambda **k: started.append(k))})
     c = _route_client('takserver_update', ns, tmp_path)
     r = c.post('/x')
-    assert r.status_code == 400 and 'TAK Server 5.9 is not supported' in r.get_json()['error']
-    assert 'takserver-5.9-RELEASE24.noarch.rpm' in r.get_json()['error']
+    assert r.status_code == 400 and 'TAK Server 6.0 is not supported' in r.get_json()['error']
+    assert 'takserver-6.0-RELEASE1.noarch.rpm' in r.get_json()['error']
     assert started == []
 
 
@@ -192,8 +196,8 @@ def test_every_entry_point_calls_the_stop():
             assert 'fedhub=True' in body, f'{fn} must check the Federation Hub files'
 
 
-def test_the_supported_ceiling_is_58():
-    assert TAK_CEILING == (5, 8)
+def test_the_supported_ceiling_is_59():
+    assert TAK_CEILING == (5, 9)
 
 
 TAK_CEILING = eval(_src('TAK_MAX_SUPPORTED', ast.Assign).split('=', 1)[1])
