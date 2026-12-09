@@ -66,6 +66,8 @@ def _ns(names, **extra):
     ns = {'re': re, 'os': os, 'json': json, 'shlex': shlex, 'time': __import__('time'),
           'socket': __import__('socket')}
     ns.update(extra)
+    from _vendor_ns import load_vendor_helpers  # ops #1872
+    load_vendor_helpers(ns)
     exec(compile(_src(*names), 'app.py', 'exec'), ns)
     return ns
 

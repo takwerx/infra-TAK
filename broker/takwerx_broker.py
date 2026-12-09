@@ -2776,7 +2776,10 @@ def _check_pkgmgr(argv):
     # Ops #152: the read-only OS-updates check (`dnf -C check-update`) skips a
     # repo it cannot read instead of failing whole. Allowed ONLY as this exact
     # literal — a boolean that cannot name a file, URL or command.
-    SAFE_SETOPT_EXACT = {'skip_if_unavailable=True'}
+    # ops #1872: `localpkg_gpgcheck=1` makes dnf check the signature of a package given by URL or path
+    # (it does not unless asked). A boolean that only ever TIGHTENS the check and names no file, URL or
+    # command, the same class as the one above.
+    SAFE_SETOPT_EXACT = {'skip_if_unavailable=True', 'localpkg_gpgcheck=1'}
     sub = None
     for a in argv[1:]:
         # -o KEY=VAL / --option / --setopt run arbitrary config incl. exec hooks
@@ -6724,6 +6727,99 @@ CADDY_RELOAD_FILE = '/etc/caddy/Caddyfile'
 CADDY_RELOAD_USER = 'caddy'
 
 
+# ---------------------------------------------------------------------------
+# ops #1872 — vendor RPM signing keys (fixed-shape op `rpm_import_key`)
+#
+# `dnf install https://…/epel-release-latest-9.noarch.rpm` checks no signature (a package given by URL
+# is only checked with --setopt=localpkg_gpgcheck=1, and then only against a key already in the rpm
+# database). A non-root console cannot run `rpm --import`, so this op does it: the request carries
+# only the NAME of a vendor key; the URL and the expected fingerprint are fixed here. The key is
+# downloaded to a private temp file, must be exactly one primary key with that fingerprint (a value may hold
+# several, space separated: the current key and the next), and only
+# then goes into the rpm database. The console holds the same fingerprints in app.py
+# (tests/test_vendor_key_checks_ops1872.py keeps the two tables equal).
+VENDOR_RPM_KEYS = {
+    'epel-8': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-8',
+               '94E279EB8D8F25B21810ADF121EA45AB2F86D6A1'),
+    'epel-9': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-9',
+               'FF8AD1344597106ECE813B918A3872BF3228467C'),
+    'epel-10': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-10',
+                '7D8D15CBFC4E62688591FB2633D98517E37ED158'),
+    'pgdg-rpm': ('https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-RHEL',
+                 'D4BF08AE67A0B4C7A1DBCCD240BCA2B408B40D20'),
+    'pgdg-rpm-aarch64': ('https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-AARCH64-RHEL',
+                         'B031F89FC983E98262906B6E177B343BB9738825'),
+}
+_RPM_KEY_MAX_BYTES = 65536
+
+
+def _check_rpm_import_key(req):
+    vendor = req.get('vendor')
+    if vendor not in VENDOR_RPM_KEYS:
+        raise Denied(f'rpm_import_key: unknown vendor key: {str(vendor)[:40]}')
+
+
+def _rpm_key_primary_fprs(data):
+    """Primary-key fingerprints of an armored key (bytes), or None when gpg cannot read it."""
+    gpg = shutil.which('gpg')
+    if not gpg:
+        return None
+    home = tempfile.mkdtemp(prefix='rpmkey-gnupg-')
+    try:
+        os.chmod(home, 0o700)
+        r = subprocess.run([gpg, '--batch', '--homedir', home, '--with-colons', '--show-keys'],
+                           input=data, capture_output=True, timeout=30)
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+    if r.returncode != 0:
+        return None
+    out, want = [], False
+    for line in r.stdout.decode('utf-8', 'replace').splitlines():
+        f = line.split(':')
+        if f[0] == 'pub':
+            want = True
+        elif f[0] == 'fpr' and want and len(f) > 9:
+            out.append(f[9].strip().upper())
+            want = False
+    return out
+
+
+def _do_rpm_import_key(req):
+    vendor = req['vendor']
+    url, fpr = VENDOR_RPM_KEYS[vendor]
+    rpmkeys = shutil.which('rpmkeys')
+    if not rpmkeys:
+        return {'ok': False, 'error': 'rpmkeys is not installed'}
+    try:
+        import urllib.request
+        with urllib.request.urlopen(url, timeout=60) as resp:     # https only (fixed table above)
+            data = resp.read(_RPM_KEY_MAX_BYTES + 1)
+    except Exception as e:
+        return {'ok': False, 'error': f'could not download the {vendor} key: {str(e)[:120]}'}
+    if not data or len(data) > _RPM_KEY_MAX_BYTES or b'BEGIN PGP PUBLIC KEY BLOCK' not in data:
+        return {'ok': False, 'error': f'the {vendor} key download is not a PGP key'}
+    fprs = _rpm_key_primary_fprs(data)
+    if not (fprs and len(fprs) == 1 and fprs[0] in fpr.split()):     # fpr may hold several (current and next)
+        return {'ok': False, 'refused': True, 'fingerprint': ','.join(fprs or []) or 'unreadable',
+                'error': (f'the {vendor} signing key changed or could not be read (fingerprint '
+                          f'{",".join(fprs or []) or "unreadable"}, expected {" or ".join(fpr.split())}); nothing was imported')}
+    fd, path = tempfile.mkstemp(prefix='rpmkey-', suffix='.asc')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        r = subprocess.run([rpmkeys, '--import', path], capture_output=True, text=True, timeout=60)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if r.returncode != 0:
+        return {'ok': False, 'error': f'rpmkeys --import failed: {((r.stderr or r.stdout) or "").strip()[:160]}'}
+    return {'ok': True, 'vendor': vendor, 'fingerprint': fpr}
+
+
 def _check_caddy_reload(req):
     if set(req) - {'op', 'timeout'}:
         raise Denied('caddy_reload: takes no fields')
@@ -8162,6 +8258,8 @@ def _evaluate(req):
             _check_java_cacerts_sync(req)
         elif op == 'certifi_upgrade':
             _check_certifi_upgrade(req)
+        elif op == 'rpm_import_key':
+            _check_rpm_import_key(req)
         elif op == 'pg_old_cluster':
             _check_pg_old_cluster(req)
         elif op == 'etl':
@@ -8295,7 +8393,7 @@ def _dispatch(req, peer):
         return {'ok': True, 'verdict': verdict, 'reason': reason, 'enforce': ENFORCE}
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'java_cacerts_sync', 'certifi_upgrade',
-              'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
+              'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
               'access_harden'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
@@ -8304,6 +8402,8 @@ def _dispatch(req, peer):
             summary = JAVA_CACERTS
         elif op == 'certifi_upgrade':
             summary = CERTIFI_EDITOR_DIR
+        elif op == 'rpm_import_key':
+            summary = str(req.get('vendor'))
         elif op == 'stack_nodered_tar':
             summary = f"{_STACK_NODERED_CONTAINER} -> {req.get('path')}"
         elif op in ('stack_pg_dump', 'stack_pg_restore'):
@@ -8362,6 +8462,8 @@ def _dispatch(req, peer):
             return _do_java_cacerts_sync(req)
         if op == 'certifi_upgrade':
             return _do_certifi_upgrade(req)
+        if op == 'rpm_import_key':
+            return _do_rpm_import_key(req)
         if op == 'pg_old_cluster':
             return _do_pg_old_cluster(req)
         if op == 'mediamtx_account':

@@ -61,6 +61,8 @@ def _ns(**extra):
           'time': time, 'os': _os, 'subprocess': subprocess, 'types': types,
           '_stack_backup_job': {'running': False}}
     ns.update(extra)
+    from _vendor_ns import load_vendor_helpers  # ops #1872: the install snippets use the shared key helpers
+    load_vendor_helpers(ns)
     exec(compile(CONSTS, 'app.py:W4-consts', 'exec'), ns)
     for name in ('_os_upgrade_tak_version_tuple', '_os_upgrade_script', '_os_upgrade_job_state'):
         exec(compile(_fn(name), f'app.py:{name}', 'exec'), ns)
@@ -1263,14 +1265,14 @@ def test_one_package_list_everywhere():
     """deploy, Patch and the remote deploy all install the same list through the constant."""
     assert "pip3 install Flask" not in APP
     assert APP.count('_mediamtx_editor_install_py_deps()') >= 3        # deploy, patch, heal
-    assert "_pi {_pkgs} && _pi -U {_MEDIAMTX_EDITOR_CERTIFI}" in APP and "_pkgs = ' '.join(_MEDIAMTX_EDITOR_PY_PKGS)" in APP  # remote deploy + Patch
+    assert 'pip3 install --require-hashes -r "$_lk"' in APP and "_MEDIAMTX_EDITOR_LOCK = " in APP  # remote deploy + Patch (ops #1872: one hash-locked file)
     assert '_startup_heal_mediamtx_editor_python()' in _fn('_startup_migrations')
 
 
 def test_editor_installer_uses_an_argv_not_a_shell_string():
     body = _fn('_mediamtx_editor_install_py_deps')
     assert 'shell=True' not in body
-    assert "['pip3', 'install'] + list(_MEDIAMTX_EDITOR_PY_PKGS)" in body and "['--break-system-packages']" in body
+    assert "['pip3', 'install', '--require-hashes', '-r', _MEDIAMTX_EDITOR_LOCK]" in body and "['--break-system-packages']" in body
 
 
 def test_baseline_skips_os_alias_links_and_snap_units():

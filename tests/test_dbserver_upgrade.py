@@ -73,6 +73,8 @@ def _ns(settings=None, coreconfig_host=HOST, record=None):
           '_os_upgrade_running_jobs': lambda: [],
           '_dbserver_record_read': lambda: dict(record or {}),
           '_ssh_probe': _no_ssh, '_dbserver_probe': _no_ssh}
+    from _vendor_ns import load_vendor_helpers  # ops #1872: the install snippets use the shared key helpers
+    load_vendor_helpers(ns)
     exec(compile(OS_CONSTS, 'app.py:W4-consts', 'exec'), ns)
     exec(compile(DBS_CONSTS, 'app.py:W4e-consts', 'exec'), ns)
     for name in ('_systemctl_show_tuple', '_dbserver_routes_available', '_dbserver_target',

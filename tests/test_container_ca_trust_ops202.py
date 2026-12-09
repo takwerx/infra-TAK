@@ -286,11 +286,13 @@ def test_every_mediamtx_pip_install_upgrades_certifi():
     # retried with --ignore-installed); certifi goes through the same helper with the same flag.
     r = APP.index('def _mediamtx_editor_remote_py_deps(')
     remote = APP[r:APP.index('\ndef ', r + 1)]
-    assert "f'_pi {_pkgs} && _pi -U {_MEDIAMTX_EDITOR_CERTIFI}')" in remote   # ops #637: a named certifi
-    assert 'pip3 install "$@" {flag} 2>&1' in remote
+    # ops #1872: certifi is a named pin INSIDE the hash-locked file (test_install_hardening_ops1872 keeps the file in
+    # step with _MEDIAMTX_EDITOR_CERTIFI), so one `pip install --require-hashes -r FILE` upgrades it with the rest.
+    assert 'pip3 install --require-hashes -r "$_lk" {flag}' in remote
+    assert '_pi -U' not in remote
     assert "_pip('--break-system-packages')" in remote and "_pip('')" in remote   # + old-pip fallback
     i = APP.index('def _mediamtx_editor_install_py_deps(')
     body = APP[i:APP.index('\ndef ', i + 1)]
-    assert "_pip(['pip3', 'install', '-U', _MEDIAMTX_EDITOR_CERTIFI] + _flag)" in body
-    assert "_flag = []" in body                 # old pip: certifi without the flag too
+    assert "base = ['pip3', 'install', '--require-hashes', '-r', _MEDIAMTX_EDITOR_LOCK]" in body   # ops #1872: certifi is in the lock
+    assert "_pip(base + ['--break-system-packages'])" in body and "_pip(base)" in body    # old pip: without the flag too
     assert "if 'pip3 install Flask" not in APP
