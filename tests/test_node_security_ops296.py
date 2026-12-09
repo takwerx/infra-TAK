@@ -474,4 +474,4 @@ def test_console_cards_show_the_flag_and_the_api_adds_it_as_a_copy():
 
 def test_cloudtak_deploy_and_update_pull_the_base_image_before_building():
     # the CloudTAK builds use --no-cache, which does not re-fetch the FROM image (ops #135)
-    assert len(re.findall(r'_pull_base_images\(cloudtak_dir, wrap=_sudo_wrap, plog=plog\)', APP)) == 2
+    assert len(re.findall(r'_pull_base_images\(cloudtak_dir, wrap=_sudo_wrap, plog=plog[,)]', APP)) == 2  # ops #1998 adds extra_dockerfiles
