@@ -2973,6 +2973,26 @@ def _warm_update_cache_bg():
 threading.Thread(target=_warm_update_cache_bg, daemon=True).start()
 
 _json_file_cache = {}  # path -> ((mtime_ns, size), text); invalidated on any file change
+_config_unreadable_seen = set()
+
+
+def _note_config_unreadable(p, err):
+    """Say once per file version that the console cannot read a config file that exists
+    (ops #1876). A loader returns {} for it, and the next save used to write a small file
+    over the real one with no word in the journal. Never raises."""
+    try:
+        st = os.stat(p)
+        mark = (p, st.st_mtime_ns)
+        if mark in _config_unreadable_seen:
+            return
+        _config_unreadable_seen.add(mark)
+        print(f"[config] {p} cannot be read ({type(err).__name__}): the file belongs to uid "
+              f"{st.st_uid}, the console runs as uid {os.geteuid()}. The console treats it as "
+              f"empty until it is readable; a save keeps the unreadable copy aside first.",
+              flush=True)
+    except Exception:
+        pass
+
 
 def _load_json_cached_with_text(p):
     """Read+parse a small JSON config with an mtime/size cache: one stat() per call, a
@@ -2995,7 +3015,8 @@ def _load_json_cached_with_text(p):
         try:
             with open(p) as f:
                 cached = (key, f.read())
-        except OSError:
+        except OSError as _e:
+            _note_config_unreadable(p, _e)
             return {}, ''
         _json_file_cache[p] = cached
     try:
@@ -3084,25 +3105,95 @@ def _merge_settings_with_disk(s, base, disk):
             kept.append(k)
     return merged, sorted(kept)
 
+# ops #1876: test6's settings.json lost 60+ keys in one night and the journal had no word
+# about who did it. A save that removes SETTINGS_DROP_NOTICE_MIN or more keys from the file
+# now keeps the old file beside it and logs the callers; a file the console cannot read or
+# parse is kept aside before a save replaces it. Both files are mode 600 like settings.json.
+SETTINGS_DROP_NOTICE_MIN = 5
+SETTINGS_ASIDE_KEEP = 3
+
+
+def _settings_caller_chain(depth=4):
+    """'file:line function <- file:line function ...' for the code that called save_settings."""
+    try:
+        import traceback as _tb
+        frames = _tb.extract_stack()[:-2][-depth:]
+        return ' <- '.join(f"{os.path.basename(f.filename)}:{f.lineno} {f.name}" for f in reversed(frames))
+    except Exception:
+        return '?'
+
+
+def _read_settings_disk(p):
+    """(dict, None, text) for a good file, (None, None, None) when there is no file, and
+    (None, error, text-or-None) when it exists but cannot be read or is not a JSON object."""
+    try:
+        with open(p) as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return None, None, None
+    except OSError as e:
+        return None, e, None
+    try:
+        d = json.loads(raw)
+    except Exception as e:
+        return None, e, raw
+    if not isinstance(d, dict):
+        return None, ValueError('not a JSON object'), raw
+    return d, None, raw
+
+
+def _settings_keep_aside(p, tag, text=None):
+    """Keep settings.json as it is now, as <p>.<tag>-<UTC time>: a copy of `text`, or (text
+    None) the file itself moved there, for a file we cannot read. The newest
+    SETTINGS_ASIDE_KEEP per tag stay. Returns the file name or None. Never raises."""
+    try:
+        dest = f"{p}.{tag}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+        if text is None:
+            os.replace(p, dest)
+        else:
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                f.write(text)
+        try:
+            os.chmod(dest, 0o600)
+        except OSError:
+            pass
+        prefix = os.path.basename(p) + '.' + tag + '-'
+        old = sorted(n for n in os.listdir(os.path.dirname(p)) if n.startswith(prefix))
+        for n in old[:-SETTINGS_ASIDE_KEEP]:
+            try:
+                os.unlink(os.path.join(os.path.dirname(p), n))
+            except OSError:
+                pass
+        return os.path.basename(dest)
+    except Exception:
+        return None
+
+
 def save_settings(s):
     os.makedirs(CONFIG_DIR, exist_ok=True)
     p = os.path.join(CONFIG_DIR, 'settings.json')
     with _settings_write_lock:
+        # (-1) Read the file as it is now, once. A file that exists but cannot be read (not
+        # ours, e.g. left by a root run) or parsed is kept aside before this save replaces it:
+        # the loader showed it as {} and the save would have written a small file over it.
+        _disk_now, _disk_err, _disk_raw = _read_settings_disk(p)
+        if _disk_err is not None:
+            _aside = _settings_keep_aside(p, 'unreadable' if _disk_raw is None else 'damaged', text=_disk_raw)
+            print(f"[save_settings] settings.json could not be read ({type(_disk_err).__name__}); "
+                  f"kept as {_aside or 'NOT KEPT'}; caller: {_settings_caller_chain()}", flush=True)
         # (0) Keep other writers' keys (ops #1378). A dict from load_settings() carries the
         # text it was read from; write only what this caller changed on top of the file as
         # it is now. Any failure here falls back to the old whole-dict save below.
         _caller_view = s
         _base = _settings_baseline(s)
-        if _base is not None:
+        if _base is not None and _disk_now is not None:
             try:
-                with open(p) as _f:
-                    _disk = json.loads(_f.read())
-                if isinstance(_disk, dict):
-                    _merged, _kept = _merge_settings_with_disk(s, _base, _disk)
-                    if _kept:
-                        print(f"[save_settings] kept keys another writer changed since this "
-                              f"caller read the file: {_kept}", flush=True)
-                    s = _merged
+                _merged, _kept = _merge_settings_with_disk(s, _base, _disk_now)
+                if _kept:
+                    print(f"[save_settings] kept keys another writer changed since this "
+                          f"caller read the file: {_kept}", flush=True)
+                s = _merged
             except Exception:
                 pass
         # (3) Never-drop guard. Fast path: when the caller carries every core key (the
@@ -3119,11 +3210,7 @@ def save_settings(s):
         # and deletes are honored — the trigger, not an allowlist, is what keeps the
         # guard from resurrecting removed keys.
         if not all(k in s for k in CORE_SETTINGS_KEYS):
-            try:
-                with open(p) as _f:
-                    _disk = json.loads(_f.read())
-            except Exception:
-                _disk = {}
+            _disk = _disk_now if _disk_now is not None else {}
             if isinstance(_disk, dict):
                 # Core keys keep the scalar type guard from load_settings: never refill
                 # a corrupted non-scalar value (e.g. server_ip=[null, null]). Non-core
@@ -3138,6 +3225,16 @@ def save_settings(s):
                 if _refilled:
                     print(f"[save_settings] GUARD: refilled missing keys from disk "
                           f"{sorted(_refilled)} — caller dropped them (torn-read race?)", flush=True)
+        # (4) Loss watch (ops #1876): keys the file holds now and this save leaves out. A
+        # caller that removes keys on purpose (an uninstall) removes a few; five or more in
+        # one save is logged with its callers and the old file is kept, so the next loss
+        # names its writer and can be put back.
+        if _disk_now:
+            _lost = sorted(k for k in _disk_now if k not in s)
+            if len(_lost) >= SETTINGS_DROP_NOTICE_MIN:
+                _aside = _settings_keep_aside(p, 'before-drop', text=_disk_raw)
+                print(f"[save_settings] DROPPED {len(_lost)} of {len(_disk_now)} keys: {_lost[:30]}; "
+                      f"old file kept as {_aside or 'NOT KEPT'}; caller: {_settings_caller_chain()}", flush=True)
         # (1) Atomic write: write a sibling temp file, fsync, then rename over the target
         # so a reader always sees the old or new COMPLETE file, never a half-written one.
         tmp = None
@@ -3148,6 +3245,16 @@ def save_settings(s):
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(tmp, 0o600)
+            # A root run (a script that imports this file, a hand-run tool) must not leave a
+            # root-owned settings.json in the console user's folder: the console would read
+            # it as {} (ops #1876). The file takes the owner of the folder.
+            if hasattr(os, 'geteuid') and os.geteuid() == 0:
+                try:
+                    _dst = os.stat(CONFIG_DIR)
+                    if _dst.st_uid != 0:
+                        os.chown(tmp, _dst.st_uid, _dst.st_gid)
+                except OSError:
+                    pass
             os.replace(tmp, p)
         except Exception:
             if tmp:
