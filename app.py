@@ -119946,6 +119946,9 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         if not _tak_stop_and_wait(_tak_systemctl('stop'), _tak_systemctl('is-active'),
                                   _tak_systemctl('start'), ulog, shell=True):
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+        # ops #1981: the plugin-manager and retention JVMs outlive the plain stop; end them before the
+        # package changes (the Ubuntu updater does the same). A container TAK has none: it returns at once.
+        _tak_reap_aux_jvms(ulog)
 
         # ━━━ Step 2/5: Upgrade Core (this host, dnf) ━━━
         ulog(""); ulog("━━━ Step 2/5: Upgrading Core (this host) ━━━")

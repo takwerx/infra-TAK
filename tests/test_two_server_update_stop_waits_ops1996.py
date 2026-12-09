@@ -28,6 +28,9 @@ Each test cuts the real function out of app.py and runs it with the system calls
 2. A stop that never ends: nothing is installed, TAK Server is started again, the message says so.
 3. A stop that exits non-zero while TAK Server is still active: nothing is installed.
 4. A quiet stop: unchanged, no warning.
+5. After the stop, both updates end the leftover plugin-manager and retention JVMs before any package
+   changes (ops #1981; the Rocky update did not), including after a stop that systemd ended with a kill
+   (ops #2011: TAK 5.8 to 5.9 on Rocky 9, 2.5 minutes after the deploy).
 """
 
 import subprocess
@@ -109,6 +112,8 @@ def _run(fn, stop='ok', states=('inactive',), start='ok'):
             '_tak_log_if_downgrade': lambda *a, **k: False,
             '_tak_upgrade_apt_install': installed,
             '_tak_systemctl': lambda a: 'systemctl %s takserver' % a,
+            # ops #1981: the end of the leftover plugin-manager and retention JVMs; here it only records that it ran
+            '_tak_reap_aux_jvms': lambda *a, **k: events.append('reap') or {'killed': [], 'left': []},
             '_tak_snapshot': lambda label, ulog: (True, {'db_dump': True}),
             '_tak_downgrade_needs_dump': lambda name, snap: '',
             'load_settings': lambda: {}, 'save_settings': lambda s: None,
@@ -194,3 +199,27 @@ def test_ubuntu_update_still_ends_the_leftover_jvms_after_the_wait_ops1981():
     body = body[:body.index('Step 2/4')]
     assert body.index('_tak_stop_and_wait(') < body.index('_tak_reap_aux_jvms(ulog)')
     assert not re.search(r"subprocess\.run\(_sudo_wrap\(\['systemctl', 'stop', 'takserver'\]\)", body)
+
+
+@pytest.mark.parametrize('fn', FNS)
+def test_both_updates_end_the_leftover_jvms_after_the_stop_and_before_any_package_ops1981(fn):
+    """The Rocky update had no reap after its stop. Order: stop, reap, then the core package."""
+    events, status, text = _run(fn, stop='ok', states=('inactive',))
+    assert status['complete'] is True, text
+    assert events.index('stop') < events.index('reap') < events.index('install-core'), events
+
+
+@pytest.mark.parametrize('fn', FNS)
+def test_a_stop_ended_by_systemd_with_a_kill_still_gets_the_reap_before_any_package_ops2011(fn):
+    """ops #2011: the stop used the unit's 90 seconds (TimeoutExpired), systemd killed it, the unit shows
+    `failed` with no TAK process. The update goes on, and the leftover JVMs are still ended first."""
+    events, status, text = _run(fn, stop='timeout', states=('deactivating', 'failed'))
+    assert status['complete'] is True and status['error'] is False, text
+    assert events.index('reap') < events.index('install-core'), events
+    assert 'but TAK Server is now failed' in text
+
+
+@pytest.mark.parametrize('fn', FNS)
+def test_a_stop_that_never_ends_does_not_reap_or_install_ops1996(fn):
+    events, status, text = _run(fn, stop='timeout', states=('deactivating',))
+    assert 'reap' not in events and 'install-core' not in events, events
