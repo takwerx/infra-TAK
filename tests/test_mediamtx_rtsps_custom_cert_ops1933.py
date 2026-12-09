@@ -138,6 +138,7 @@ class Box:
         self.fail_write_yml = False
         self.acme_expired = False
         self.custom_expired = False
+        self.trusted = True          # does this box's trust store accept the uploaded certificate (ops #1948)
 
     # --- the functions the converge calls ---
     def ns(self):
@@ -201,6 +202,7 @@ class Box:
             _sudo_wrap=lambda argv: argv,
             _mediamtx_owner=lambda: 'mediamtx',
             _mediamtx_chown_yml=lambda y: box.calls.append(['chown-yml', y]),
+            _cert_trusted_for_name=lambda pem, name: box.trusted,
         )
         # the real file readers/openssl helpers run on the real temp certificates
         ns['subprocess'] = types.SimpleNamespace(run=run)
@@ -435,9 +437,11 @@ def _fn(name):
     return m.group(0)
 
 
-def test_the_new_functions_never_touch_hls_or_caddy():
+def test_the_new_functions_never_switch_hls_on_or_touch_caddy():
+    """ops #1948 lets the converge MOVE hls lines that are already on a managed path, but it
+    still never writes hlsEncryption and never regenerates Caddy."""
     body = _fn('_mediamtx_converge_rtsp_tls') + _fn('_mediamtx_yml_wire_rtsp_tls')
-    assert 'hlsEncryption' not in body and 'hlsServer' not in body
+    assert "'hlsEncryption'" not in body and 'hlsEncryption:' not in body
     assert '_caddy_regenerate_if_fqdn' not in body and 'generate_caddyfile' not in body
 
 
