@@ -129373,7 +129373,7 @@ def _tak_reap_aux_jvms(plog=None, keep_newest=False, grace=None, jvms_fn=None, k
         for j in left:
             if kill_fn is not None:
                 kill_fn(j)
-            elif j.get('scope_ok') and j['unit'].startswith('session-') and j['unit'].endswith('.scope'):
+            elif j.get('scope_ok') and re.fullmatch(r'session-[A-Za-z0-9]{1,16}\.scope', j['unit']):
                 subprocess.run(_sudo_wrap(['systemctl', 'kill', '--signal=SIGKILL', j['unit']]),
                                capture_output=True, text=True, timeout=30)
             else:

@@ -31,6 +31,7 @@ ignores SIGHUP and SIGTERM, as a stuck JVM does), so the kill is the real SIGKIL
 import ast
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -56,7 +57,7 @@ def _segment(name):
 
 
 def _ns(**extra):
-    ns = {'os': os, 'time': time, 'subprocess': subprocess,
+    ns = {'os': os, 'time': time, 'subprocess': subprocess, 're': re,
           '_sudo_wrap': lambda cmd: list(cmd), '_tak_is_container': lambda: False}
     ns.update(extra)
     exec(compile('\n\n'.join(_segment(n) for n in
