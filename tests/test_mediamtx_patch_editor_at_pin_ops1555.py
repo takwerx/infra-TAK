@@ -148,11 +148,11 @@ def test_press_at_the_pin_with_matching_files_leaves_mediamtx_running(tmp_path, 
 
 def test_two_presses_in_a_row_after_a_fresh_install_never_stop_mediamtx_the_second_time(tmp_path, monkeypatch):
     """The box case from ops #1555: the file a fresh install leaves is not what a press leaves, so
-    the first press writes (and may stop MediaMTX). Once the editor has restarted, every later
+    the first press writes (ops #1877: only the web editor stops, MediaMTX keeps running). Once the editor has restarted, every later
     press finds the files equal and must leave MediaMTX alone."""
     box = make_box(tmp_path, monkeypatch, disk=FETCHED)           # installer file: no patch chain, no overlay hook
     first = box.patch()
-    assert first['success'] is True and first['mediamtx_stopped'] is True
+    assert first['success'] is True and first['mediamtx_stopped'] is False and box.kinds().count('reclaim') == 1
     box.events.clear()
     run_prestart(box.ed)                                           # the editor restarted: its start-up script ran
     for press in (2, 3):
@@ -174,12 +174,12 @@ def test_a_press_before_the_editor_restarted_is_quiet_too(tmp_path, monkeypatch)
     assert not box.writes_to_folder()
 
 
-# ── anything that is not a match keeps the old stopping path ───────────────────────────────
+# ── anything that is not a match takes the write path (ops #1877: MediaMTX is never stopped by it) ───────────────────────────────
 
 def test_a_hand_edited_editor_at_the_pin_is_rewritten_on_the_old_path(tmp_path, monkeypatch, settled):
     box = make_box(tmp_path, monkeypatch, disk=settled + '\n# edited by hand\n')
     out = box.patch()
-    assert out['success'] is True and out['mediamtx_stopped'] is True
+    assert out['success'] is True and out['mediamtx_stopped'] is False and box.kinds().count('reclaim') == 1
     assert box.kinds().count('reclaim') == 1
     assert box.kinds().index('reclaim') < box.kinds().index('write')
     assert 'edited by hand' not in (box.ed / 'mediamtx_config_editor.py').read_text()
@@ -188,7 +188,7 @@ def test_a_hand_edited_editor_at_the_pin_is_rewritten_on_the_old_path(tmp_path, 
 def test_an_older_editor_is_rewritten_on_the_old_path(tmp_path, monkeypatch, settled):
     box = make_box(tmp_path, monkeypatch, disk=settled.replace('v2.1.17', 'v2.1.14'))
     out = box.patch()
-    assert out['mediamtx_stopped'] is True
+    assert out['mediamtx_stopped'] is False and box.kinds().count('reclaim') == 1
     assert 'v2.1.17' in (box.ed / 'mediamtx_config_editor.py').read_text()
 
 
@@ -196,13 +196,13 @@ def test_a_planted_link_still_takes_the_old_path_at_the_pin(tmp_path, monkeypatc
     box = make_box(tmp_path, monkeypatch, disk=settled)
     (box.ed / 'planted').symlink_to('/etc/hostname')
     out = box.patch()
-    assert out['mediamtx_stopped'] is True and box.kinds().count('reclaim') == 1
+    assert out['mediamtx_stopped'] is False and box.kinds().count('reclaim') == 1
 
 
 def test_a_stale_overlay_file_still_takes_the_old_path_at_the_pin(tmp_path, monkeypatch, settled):
     box = make_box(tmp_path, monkeypatch, disk=settled, overlay='# a stale overlay\n')
     out = box.patch()
-    assert out['mediamtx_stopped'] is True
+    assert out['mediamtx_stopped'] is False and box.kinds().count('reclaim') == 1
     assert (box.ed / 'mediamtx_ldap_overlay.py').read_text() == OVERLAY_SRC
 
 
@@ -214,7 +214,7 @@ def test_when_the_expected_file_cannot_be_worked_out_the_old_path_runs(tmp_path,
     box.ns['_mediamtx_editor_after_prestart'] = boom
     out = box.patch()
     assert out['success'] is True
-    assert out['mediamtx_stopped'] is True, 'never skip a write because the compare failed'
+    assert out['mediamtx_stopped'] is False and box.kinds().count('reclaim') == 1, 'ops #1877: a write never stops MediaMTX'
     assert box.writes_to_folder()
 
 
@@ -226,7 +226,7 @@ def test_a_failing_start_up_script_runs_the_old_path(tmp_path, monkeypatch, sett
     os.chmod(box.ed / 'ensure_overlay.py', 0o755)
     out = box.patch()
     assert out['success'] is True
-    assert out['mediamtx_stopped'] is True                         # the compare could not run: old path
+    assert out['mediamtx_stopped'] is False and box.kinds().count('reclaim') == 1   # the compare could not run: the write path, MediaMTX stays up (ops #1877)
 
 
 # ── a download that fails is handled as the full path handles it ───────────────────────────
