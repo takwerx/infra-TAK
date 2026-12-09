@@ -170,26 +170,26 @@ _tcp_up() { timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
 # Authentik never came back until someone started it by hand. flock(1) here pairs
 # with fcntl.flock in app.py's _authentik_compose_lock() — same file, same semantics.
 # Skipping a tick is free: this script runs again in 60 seconds.
-# ONE fixed path, matching app.py's _AK_COMPOSE_LOCK_PATH exactly. Do NOT make this
-# conditional. The first cut said `/var/lock` when that directory existed, falling back
-# to /tmp otherwise — which silently disabled the whole mutex: /var/lock is root-owned
+# ONE fixed path, matching app.py's _AK_COMPOSE_LOCK_PATH exactly (and GD_AK_LOCK in _gd-tak-lib.sh).
+# Do NOT make this conditional. The first cut said `/var/lock` when that directory existed, falling
+# back to /tmp otherwise — which silently disabled the whole mutex: /var/lock is root-owned
 # 0755, so THIS script (root, via systemd) took /var/lock while the console (takwerx,
 # non-root on every current box) got EACCES and used /tmp. Two files, no exclusion, no
 # error anywhere. flock is advisory and keyed on the inode: the only thing that matters
-# is that both sides open the same path. /tmp is 1777 on Debian and RHEL alike.
-_AK_LOCK="/tmp/takwerx-authentik-compose.lock"
+# is that both sides open the same path.
+# ops #1872: the file is in the console's state dir, 0600, console-owned (see _gd-tak-lib.sh):
+# the old 0666 file in /tmp let any local account hold the lock or make the file first.
+_AK_LOCK="/var/lib/takwerx-console/authentik-compose.lock"
 _AK_LOCK_WAIT=180
 
 # Open the lock on fd 9 READ-ONLY. flock needs only a descriptor, and `9<` is the one open
-# that never carries O_CREAT. With fs.protected_regular set (Ubuntu ships 2), the kernel
-# refuses an O_CREAT open — which every `>`/`>>` redirect is — of a file in sticky /tmp
-# that someone else owns, root included. The console (takwerx) creates this file first on
-# most boxes, so the old `exec 9>>` failed there and every restart below ran UNLOCKED
-# (test12 restarts.log, 2026-10-22 06:10 and 10:34 UTC). Create it only when it is
-# missing, 0666 so the console can open it too. No chmod of an existing file: that would
-# follow a symlink someone planted at this path.
+# that never carries O_CREAT (fs.protected_regular=2 refuses an O_CREAT open of a file someone
+# else owns in a sticky dir, root included; the console made this file first on most boxes, so the
+# old `exec 9>>` failed and every restart ran UNLOCKED, test12 2026-10-22). The file is made, when
+# missing, by gd_ak_lock_prepare (_gd-tak-lib.sh): 0600, handed to the console account. No chmod of
+# an existing file: that would follow a symlink someone planted at this path.
 _ak_lock_open() {
-  [ -e "$_AK_LOCK" ] || [ -L "$_AK_LOCK" ] || ( umask 000; : >> "$_AK_LOCK" ) 2>/dev/null
+  gd_ak_lock_prepare || return 1
   exec 9<"$_AK_LOCK"
 }
 

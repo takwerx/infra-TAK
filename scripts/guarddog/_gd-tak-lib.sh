@@ -594,8 +594,36 @@ gd_dbserver_standdown() {
 #
 # Same path and same open as the watcher; see the comments there. Read-only (`9<`)
 # because fs.protected_regular=2 refuses root's O_CREAT open of the console's file in
-# sticky /tmp; create it only when missing, 0666, and never chmod an existing one.
-GD_AK_LOCK="/tmp/takwerx-authentik-compose.lock"
+# sticky /tmp; create it only when missing, and never chmod an existing one.
+#
+# ops #1872: the lock was /tmp/takwerx-authentik-compose.lock, 0666 so root and the console could
+# both open it, which let any local account hold it (Guard Dog then skipped its Authentik repair
+# and the console waited 180 s) or make the file first and keep it. It is now a 0600 file in the
+# console's state dir, which only root and the console account can write: no other account can
+# open, lock or pre-make it. Same path as app.py's _AK_COMPOSE_LOCK_PATH (a test keeps them equal).
+GD_AK_LOCK_DIR="/var/lib/takwerx-console"
+GD_AK_LOCK="$GD_AK_LOCK_DIR/authentik-compose.lock"
+
+# gd_ak_lock_prepare: 0 when $GD_AK_LOCK can be opened for locking (made here, 0600 and owned by the
+# state dir's owner, when missing); 2 when there is no safe lock here, with GD_AK_LOCK_WHY set.
+# The console makes the dir at start. Guard Dog never makes it and never trusts one that another
+# account can write to (a symlinked or group/world-writable dir could be swapped under us).
+gd_ak_lock_prepare() {
+  if [ ! -d "$GD_AK_LOCK_DIR" ] || [ -L "$GD_AK_LOCK_DIR" ]; then
+    GD_AK_LOCK_WHY="$GD_AK_LOCK_DIR does not exist yet (the console makes it at start)"; return 2
+  fi
+  if [ -n "$(find "$GD_AK_LOCK_DIR" -maxdepth 0 \( -perm -020 -o -perm -002 \) 2>/dev/null)" ]; then
+    GD_AK_LOCK_WHY="$GD_AK_LOCK_DIR is writable by group or others"; return 2
+  fi
+  if [ -L "$GD_AK_LOCK" ]; then GD_AK_LOCK_WHY="$GD_AK_LOCK is a symlink"; return 2; fi
+  if [ ! -e "$GD_AK_LOCK" ]; then
+    ( umask 077; : >> "$GD_AK_LOCK" ) 2>/dev/null
+    # Root made it: give it to the account that owns the dir, or the non-root console cannot open it.
+    _gd_lk_owner="$(ls -ld "$GD_AK_LOCK_DIR" 2>/dev/null | awk '{print $3}')"
+    if [ -n "$_gd_lk_owner" ] && [ "$_gd_lk_owner" != "root" ]; then chown "$_gd_lk_owner" "$GD_AK_LOCK" 2>/dev/null || true; fi
+  fi
+  return 0
+}
 
 # gd_ak_lock_take <wait_secs>  -> 0 = held on fd 9; 1 = busy for wait_secs, nothing held,
 # do NOT run the compose call; 2 = no lock possible here (GD_AK_LOCK_WHY says why), run
@@ -603,7 +631,7 @@ GD_AK_LOCK="/tmp/takwerx-authentik-compose.lock"
 gd_ak_lock_take() {
   GD_AK_LOCK_WHY=""
   command -v flock >/dev/null 2>&1 || { GD_AK_LOCK_WHY="flock unavailable"; return 2; }
-  [ -e "$GD_AK_LOCK" ] || [ -L "$GD_AK_LOCK" ] || ( umask 000; : >> "$GD_AK_LOCK" ) 2>/dev/null
+  gd_ak_lock_prepare || return 2
   { exec 9<"$GD_AK_LOCK"; } 2>/dev/null || { GD_AK_LOCK_WHY="cannot open $GD_AK_LOCK"; return 2; }
   flock -w "$1" 9 && return 0
   exec 9<&-

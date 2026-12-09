@@ -276,7 +276,10 @@ def test_app_never_calls_raw_werkzeug_outside_the_wrappers():
     assert raw and all(any(s <= p < e for s, e in spans) for p in raw)
 
 
-@pytest.mark.parametrize('script', ['start.sh', 'reset-console-password.sh'])
+# reset-console-password.sh makes the same pbkdf2:sha256 text with hashlib alone (it must not
+# run the console's .venv as root, ops #1875). tests/test_operator_scripts_root_copy_ops1875.py
+# runs it and checks the hash with werkzeug.
+@pytest.mark.parametrize('script', ['start.sh'])
 def test_shell_scripts_hash_with_the_same_method(ns, script):
     text = (REPO / script).read_text(encoding='utf-8')
     calls = re.findall(r'generate_password_hash\(([^)]*)\)', text)

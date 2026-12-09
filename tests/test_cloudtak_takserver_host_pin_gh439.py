@@ -84,6 +84,7 @@ def _override(pin, dns_ip=ROUTER_WAN):
         'POSTGIS_IMAGE': 'postgis/postgis:17-3.6-alpine', 'POSTGIS_IMAGE_ARM64': 'x',
         '_host_arch': lambda: 'x86_64', '_container_ca_trust': lambda node=False: ('', ''),
         '_cloudtak_video_host_pin': lambda s: '',
+        '_cloudtak_webrtc_wanted': lambda s, d=None: False,   # ops #1813: Go Live's override has its own tests
         '_cloudtak_stream_host_pin': lambda s: '',
         '_cloudtak_takserver_host_pin': lambda s: pin,
         '_sock': socket,

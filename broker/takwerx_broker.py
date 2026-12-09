@@ -123,9 +123,10 @@ NOSUID_UNIT = '/etc/systemd/system/' + NOSUID_UNIT_NAME
 # the broker back to the copy with the hole. Security reviews check this.
 BROKER_ROOT_LAYOUT = 1
 # 1: W1 root layout. 2: W2 part 1 (unit checks, coreutils flags). 3: W2 part 2a
-# (root renders the Guard Dog scripts). Keep this line as
+# (root renders the Guard Dog scripts). 4: root keeps its own copy of the scripts
+# an operator runs as root (ops #1875). Keep this line as
 # exactly `BROKER_SECURITY_LEVEL = <n>`: root parses it from candidate commits.
-BROKER_SECURITY_LEVEL = 3
+BROKER_SECURITY_LEVEL = 4
 ROOT_CODE_DIR = '/usr/local/lib/infratak-broker'
 ROOT_CODE_CURRENT = ROOT_CODE_DIR + '/current'
 ROOT_SRC_GIT = '/var/lib/takwerx-broker/src.git'
@@ -617,6 +618,10 @@ PATH_DENY_PREFIX = (
     ROOT_CONF_DIR + '/',
 ) + tuple(d + '.git/' for d in ROOT_MODULE_DIRS)   # root-run git reads this config
 PATH_DENY_EXACT |= {ROOT_CODE_DIR, ROOT_CONF_DIR, '/var/lib/takwerx-broker'}
+# ops #1103 wave 2: the sshd drop-in the access_harden op writes (the console must not rewrite
+# it after the check, or add a key to it) and the sudo log (sudo opens it as root: a link or a
+# file the console planted there must not be followed).
+PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log'}
 
 # ops #645 W0: single files root executes or sources (same reason as above).
 PATH_DENY_EXACT |= {
@@ -2771,7 +2776,10 @@ def _check_pkgmgr(argv):
     # Ops #152: the read-only OS-updates check (`dnf -C check-update`) skips a
     # repo it cannot read instead of failing whole. Allowed ONLY as this exact
     # literal — a boolean that cannot name a file, URL or command.
-    SAFE_SETOPT_EXACT = {'skip_if_unavailable=True'}
+    # ops #1872: `localpkg_gpgcheck=1` makes dnf check the signature of a package given by URL or path
+    # (it does not unless asked). A boolean that only ever TIGHTENS the check and names no file, URL or
+    # command, the same class as the one above.
+    SAFE_SETOPT_EXACT = {'skip_if_unavailable=True', 'localpkg_gpgcheck=1'}
     sub = None
     for a in argv[1:]:
         # -o KEY=VAL / --option / --setopt run arbitrary config incl. exec hooks
@@ -6730,6 +6738,99 @@ CADDY_RELOAD_FILE = '/etc/caddy/Caddyfile'
 CADDY_RELOAD_USER = 'caddy'
 
 
+# ---------------------------------------------------------------------------
+# ops #1872 — vendor RPM signing keys (fixed-shape op `rpm_import_key`)
+#
+# `dnf install https://…/epel-release-latest-9.noarch.rpm` checks no signature (a package given by URL
+# is only checked with --setopt=localpkg_gpgcheck=1, and then only against a key already in the rpm
+# database). A non-root console cannot run `rpm --import`, so this op does it: the request carries
+# only the NAME of a vendor key; the URL and the expected fingerprint are fixed here. The key is
+# downloaded to a private temp file, must be exactly one primary key with that fingerprint (a value may hold
+# several, space separated: the current key and the next), and only
+# then goes into the rpm database. The console holds the same fingerprints in app.py
+# (tests/test_vendor_key_checks_ops1872.py keeps the two tables equal).
+VENDOR_RPM_KEYS = {
+    'epel-8': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-8',
+               '94E279EB8D8F25B21810ADF121EA45AB2F86D6A1'),
+    'epel-9': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-9',
+               'FF8AD1344597106ECE813B918A3872BF3228467C'),
+    'epel-10': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-10',
+                '7D8D15CBFC4E62688591FB2633D98517E37ED158'),
+    'pgdg-rpm': ('https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-RHEL',
+                 'D4BF08AE67A0B4C7A1DBCCD240BCA2B408B40D20'),
+    'pgdg-rpm-aarch64': ('https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-AARCH64-RHEL',
+                         'B031F89FC983E98262906B6E177B343BB9738825'),
+}
+_RPM_KEY_MAX_BYTES = 65536
+
+
+def _check_rpm_import_key(req):
+    vendor = req.get('vendor')
+    if vendor not in VENDOR_RPM_KEYS:
+        raise Denied(f'rpm_import_key: unknown vendor key: {str(vendor)[:40]}')
+
+
+def _rpm_key_primary_fprs(data):
+    """Primary-key fingerprints of an armored key (bytes), or None when gpg cannot read it."""
+    gpg = shutil.which('gpg')
+    if not gpg:
+        return None
+    home = tempfile.mkdtemp(prefix='rpmkey-gnupg-')
+    try:
+        os.chmod(home, 0o700)
+        r = subprocess.run([gpg, '--batch', '--homedir', home, '--with-colons', '--show-keys'],
+                           input=data, capture_output=True, timeout=30)
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+    if r.returncode != 0:
+        return None
+    out, want = [], False
+    for line in r.stdout.decode('utf-8', 'replace').splitlines():
+        f = line.split(':')
+        if f[0] == 'pub':
+            want = True
+        elif f[0] == 'fpr' and want and len(f) > 9:
+            out.append(f[9].strip().upper())
+            want = False
+    return out
+
+
+def _do_rpm_import_key(req):
+    vendor = req['vendor']
+    url, fpr = VENDOR_RPM_KEYS[vendor]
+    rpmkeys = shutil.which('rpmkeys')
+    if not rpmkeys:
+        return {'ok': False, 'error': 'rpmkeys is not installed'}
+    try:
+        import urllib.request
+        with urllib.request.urlopen(url, timeout=60) as resp:     # https only (fixed table above)
+            data = resp.read(_RPM_KEY_MAX_BYTES + 1)
+    except Exception as e:
+        return {'ok': False, 'error': f'could not download the {vendor} key: {str(e)[:120]}'}
+    if not data or len(data) > _RPM_KEY_MAX_BYTES or b'BEGIN PGP PUBLIC KEY BLOCK' not in data:
+        return {'ok': False, 'error': f'the {vendor} key download is not a PGP key'}
+    fprs = _rpm_key_primary_fprs(data)
+    if not (fprs and len(fprs) == 1 and fprs[0] in fpr.split()):     # fpr may hold several (current and next)
+        return {'ok': False, 'refused': True, 'fingerprint': ','.join(fprs or []) or 'unreadable',
+                'error': (f'the {vendor} signing key changed or could not be read (fingerprint '
+                          f'{",".join(fprs or []) or "unreadable"}, expected {" or ".join(fpr.split())}); nothing was imported')}
+    fd, path = tempfile.mkstemp(prefix='rpmkey-', suffix='.asc')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        r = subprocess.run([rpmkeys, '--import', path], capture_output=True, text=True, timeout=60)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if r.returncode != 0:
+        return {'ok': False, 'error': f'rpmkeys --import failed: {((r.stderr or r.stdout) or "").strip()[:160]}'}
+    return {'ok': True, 'vendor': vendor, 'fingerprint': fpr}
+
+
 def _check_caddy_reload(req):
     if set(req) - {'op', 'timeout'}:
         raise Denied('caddy_reload: takes no fields')
@@ -7633,6 +7734,540 @@ def _wazuh_uninstall(family):
     shutil.rmtree(WAZUH_DROPIN_DIR, ignore_errors=True)
     _wazuh_run(['systemctl', 'daemon-reload'], 60)
     return {'ok': not os.path.lexists(WAZUH_HOME) and not _wazuh_pkg_installed(family)}
+# ── Access hardening: sshd, sudo, cron (ops #1103 wave 2, Hardened posture only) ─────────────
+# A fixed-shape op, like takportal_sudoers: the request carries an action and NOTHING else.
+# The file text lives here, not in the console, because a root-read sshd or sudoers file is a
+# way to run a command as root (`AuthorizedKeysCommand`, a sudo rule). The console cannot
+# make this broker write any other line, and the two files it leaves behind (the sshd
+# drop-in and /var/log/sudo.log) are on the deny list for the generic write path.
+#   sshd   one drop-in, /etc/ssh/sshd_config.d/99-infra-tak-hardened.conf, ACCESS_SSHD_LINES
+#          only. Never Port, PasswordAuthentication, PermitRootLogin, AllowUsers, forwarding,
+#          ciphers or a Match block. Checked with `sshd -t`, then `sshd -T` to see what is in
+#          effect, then a reload (not a restart: open sessions stay) and a probe of the real
+#          listen address for the SSH banner. Any failure puts the old state back.
+#   sudo   /etc/sudoers.d/99-infra-tak-hardened (`Defaults logfile`, `Defaults
+#          timestamp_timeout`) and a logrotate file for that log; `visudo -cf` on a file sudo
+#          does not read yet, then `visudo -c` after the rename.
+#   cron   /etc/cron.* directories and /etc/crontab: modes only ever narrowed, never a
+#          symlink, never a file root does not own, never a file with a second hard link.
+# Old modes live in ACCESS_STATE (root-only, deny-listed for the console).
+ACCESS_SSHD_DIR = '/etc/ssh/sshd_config.d'
+ACCESS_SSHD_MAIN = '/etc/ssh/sshd_config'
+ACCESS_SSHD_DROPIN = ACCESS_SSHD_DIR + '/99-infra-tak-hardened.conf'
+ACCESS_SUDOERS = '/etc/sudoers.d/99-infra-tak-hardened'
+ACCESS_SUDO_LOG = '/var/log/sudo.log'
+ACCESS_LOGROTATE = '/etc/logrotate.d/infra-tak-sudo'
+ACCESS_STATE = '/var/lib/takwerx-broker/access-harden.json'
+ACCESS_ACTIONS = ('status', 'apply', 'revert')
+# Keys and values from the CIS Ubuntu 22.04 profile (OpenSCAP). Keep this list short and
+# lock-out safe: every line is a value sshd already uses by default or only drops a dead peer.
+# MaxAuthTries is NOT here on purpose: at 4 an operator whose ssh-agent holds 5 keys or more is
+# refused ("Too many authentication failures") before the right key or the password is tried
+# (measured, Ubuntu 22.04 ARM64, ops #1103). The CIS rule sshd_set_max_auth_tries stays accepted.
+ACCESS_SSHD_LINES = (
+    ('ClientAliveInterval', '15'),
+    ('ClientAliveCountMax', '3'),
+    ('LoginGraceTime', '60'),
+    ('MaxSessions', '10'),
+    ('MaxStartups', '10:30:60'),
+    ('LogLevel', 'INFO'),
+    ('PermitEmptyPasswords', 'no'),
+    ('IgnoreRhosts', 'yes'),
+    ('PermitUserEnvironment', 'no'),
+    ('PubkeyAuthentication', 'yes'),
+    ('X11Forwarding', 'no'),
+    ('X11UseLocalhost', 'yes'),
+)
+# 5 minutes is sudo's own default (upstream and RHEL); Ubuntu's build uses 15. One value on every
+# box, and never longer than any distribution's default.
+ACCESS_SUDO_LINES = (
+    'Defaults logfile="%s"' % ACCESS_SUDO_LOG,
+    'Defaults timestamp_timeout=5',
+)
+ACCESS_CRON = (('/etc/cron.d', 0o700), ('/etc/cron.daily', 0o700), ('/etc/cron.hourly', 0o700),
+               ('/etc/cron.monthly', 0o700), ('/etc/cron.weekly', 0o700), ('/etc/crontab', 0o600))
+_ACCESS_LOCK = threading.Lock()
+ACCESS_OWNER_UID = 0          # only files root owns are touched (a test sets its own uid)
+ACCESS_PROBE_WAIT = 15.0
+ACCESS_PROBE_MAX_TARGETS = 4
+
+
+def _access_sshd_text():
+    return ('# Written by infra-TAK (ops #1103, Hardened posture). Turn Hardened off in the\n'
+            '# console to remove this file. sshd uses the first value it reads, so a setting in\n'
+            '# a file that sorts before this one wins.\n'
+            + ''.join('%s %s\n' % kv for kv in ACCESS_SSHD_LINES))
+
+
+def _access_sudo_text():
+    return ('# Written by infra-TAK (ops #1103, Hardened posture). Turn Hardened off in the\n'
+            '# console to remove this file.\n' + '\n'.join(ACCESS_SUDO_LINES) + '\n')
+
+
+def _access_logrotate_text():
+    return ('# Written by infra-TAK (ops #1103, Hardened posture).\n'
+            '%s {\n    su root root\n    weekly\n    rotate 8\n    missingok\n    notifempty\n'
+            '    compress\n    delaycompress\n    create 0600 root root\n}\n' % ACCESS_SUDO_LOG)
+
+
+def _check_access_harden(req):
+    if set(req) - {'op', 'timeout', 'action'}:
+        raise Denied('access_harden: takes only an action')
+    if req.get('action') not in ACCESS_ACTIONS:
+        raise Denied(f'access_harden: action must be one of {ACCESS_ACTIONS}')
+
+
+def _access_state_load():
+    """The saved old modes, checked: only the paths this op owns, only plain modes 0 to 0o777.
+    Anything else in the file is dropped (the file is root-only; this is defence in depth)."""
+    try:
+        with open(ACCESS_STATE) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    cron_paths = {p for p, _ in ACCESS_CRON}
+    clean = {}
+    for group in ('cron_modes', 'sshd_modes'):
+        out = {}
+        g = d.get(group)
+        for p, m in (g.items() if isinstance(g, dict) else ()):
+            if not isinstance(p, str) or isinstance(m, bool) or not isinstance(m, int) or not 0 <= m <= 0o777:
+                continue
+            if group == 'cron_modes' and p not in cron_paths:
+                continue
+            if group == 'sshd_modes' and p != ACCESS_SSHD_MAIN and os.path.dirname(p) != ACCESS_SSHD_DIR:
+                continue
+            out[p] = m
+        clean[group] = out
+    sk = d.get('skipped')
+    clean['skipped'] = [x for x in sk if x in ('ssh', 'sudo')] if isinstance(sk, list) else []
+    return clean
+
+
+def _access_state_save(st):
+    _write_root_file(ACCESS_STATE, json.dumps(st, sort_keys=True).encode(), 0o600)
+
+
+def _access_run(argv, timeout=30):
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd='/',
+                       env={'PATH': BROKER_TRUSTED_PATH, 'LANG': 'C'})
+    return r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()
+
+
+def _access_sshd_bin():
+    b = _sudoers_safe_binaries('sshd')
+    return b[0] if b else None
+
+
+def _access_sshd_effective():
+    """(dict of lower-case key -> value of `sshd -T`, listen list, error text)."""
+    sshd = _access_sshd_bin()
+    if not sshd:
+        return {}, [], 'no root-owned sshd on this server'
+    try:
+        rc, out = _access_run([sshd, '-T'], timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {}, [], f'sshd -T could not be run: {e}'
+    if rc != 0:
+        return {}, [], 'sshd -T failed: ' + out[-300:]
+    eff, listen = {}, []
+    for ln in out.splitlines():
+        k, _, v = ln.partition(' ')
+        if k == 'listenaddress':
+            listen.append(v.strip())
+        else:
+            eff.setdefault(k, v.strip())
+    return eff, listen, ''
+
+
+def _access_not_in_effect(eff):
+    """Our sshd keys whose live value is not ours (an earlier file or the main file won)."""
+    return ['%s is %s' % (k, eff.get(k.lower(), 'not set')) for k, v in ACCESS_SSHD_LINES
+            if eff.get(k.lower(), '').lower() != v.lower()]
+
+
+def _access_sshd_unit():
+    """The running sshd unit name, 'socket' when sshd is started per connection by a socket unit
+    (Ubuntu 24.04), or None (sshd is not running)."""
+    sc = _sudoers_safe_binaries('systemctl')
+    if not sc:
+        return None
+    for unit, name in (('ssh.service', 'ssh.service'), ('sshd.service', 'sshd.service'),
+                       ('ssh.socket', 'socket'), ('sshd.socket', 'socket')):
+        try:
+            rc, _out = _access_run([sc[0], 'is-active', unit], timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if rc == 0:
+            return name
+    return None
+
+
+def _access_sshd_reload():
+    """(ok, text). Reload, not restart: sessions that are open stay open. A socket-activated
+    sshd reads its config again for every connection, so there is nothing to reload."""
+    unit = _access_sshd_unit()
+    if not unit:
+        return True, 'sshd is not running: nothing to reload'
+    if unit == 'socket':
+        return True, 'sshd is socket-activated: nothing to reload'
+    sc = _sudoers_safe_binaries('systemctl')
+    try:
+        rc, out = _access_run([sc[0], 'reload', unit], timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f'reload of {unit} failed: {e}'
+    return rc == 0, ('reloaded ' + unit) if rc == 0 else f'reload of {unit} failed: {out[-200:]}'
+
+
+def _access_is_local(host):
+    """True for a loopback address or an address this box holds (a bind to it works). A name is
+    never probed: the broker connects to this box only."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    try:
+        with socket.socket(socket.AF_INET6 if ip.version == 6 else socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind((str(ip), 0))
+        return True
+    except OSError:
+        return False
+
+
+def _access_probe_targets(listen):
+    """(host, port) pairs on this box for the listen addresses sshd reports. The wildcard
+    address is asked on loopback."""
+    out = []
+    for a in listen:
+        host, _, port = a.rpartition(':')
+        host = host.strip('[]')
+        if not port.isdigit():
+            continue
+        try:
+            ip = ipaddress.ip_address(host) if host else None
+        except ValueError:
+            ip = None
+        if not host or (ip is not None and ip.is_unspecified):
+            host = '::1' if (ip is not None and ip.version == 6) else '127.0.0.1'
+        if _access_is_local(host) and (host, int(port)) not in out:
+            out.append((host, int(port)))
+    return out[:ACCESS_PROBE_MAX_TARGETS]
+
+
+def _access_sshd_probe(listen, wait=None):
+    """(ok, text): sshd answers on one of its listen addresses with an SSH banner. sshd re-executes
+    itself on a reload and its listening socket is closed for a moment, so a refused connection is
+    tried again for up to `wait` seconds (measured on Ubuntu 22.04: the first try after the reload
+    was refused). A box where sshd is not running has nothing to probe."""
+    if _access_sshd_unit() is None:
+        return True, 'sshd not running'
+    wait = ACCESS_PROBE_WAIT if wait is None else wait
+    targets = _access_probe_targets(listen)
+    last = 'no listen address on this box'
+    deadline = time.monotonic() + wait
+    while True:
+        for host, port in targets:
+            try:
+                with socket.create_connection((host, port), timeout=5) as s:
+                    s.settimeout(5)
+                    if s.recv(64).startswith(b'SSH-'):
+                        return True, f'banner on {host}:{port}'
+                    last = f'no SSH banner on {host}:{port}'
+            except OSError as e:
+                last = f'{host}:{port}: {e.strerror or type(e).__name__}'
+        if not targets or time.monotonic() >= deadline:
+            return False, last
+        time.sleep(0.5)
+
+
+def _access_open(path):
+    """(fd, stat) of a regular file or a directory that root owns, opened without following a link
+    (a swapped-in symlink is refused) and, for a file, with no second hard link. (None, None) when
+    it is anything else."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0))
+    except OSError:
+        return None, None
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None, None
+    if st.st_uid != ACCESS_OWNER_UID or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)) \
+            or (stat.S_ISREG(st.st_mode) and st.st_nlink > 1):
+        os.close(fd)
+        return None, None
+    return fd, st
+
+
+def _access_narrow(path, want, record):
+    """Drop the mode bits that are not in `want`. The old mode goes into `record` before the
+    change, so a failure part-way can be put back. Returns True when it changed the mode. Never
+    widens; refuses a link, a file root does not own and a file with another hard link."""
+    fd, st = _access_open(path)
+    if fd is None:
+        return False
+    try:
+        cur = stat.S_IMODE(st.st_mode)
+        new = cur & want
+        if new == cur:
+            return False
+        record.setdefault(path, cur)
+        os.fchmod(fd, new)
+        return True
+    finally:
+        os.close(fd)
+
+
+def _access_set_mode(path, mode):
+    fd, _st = _access_open(path)
+    if fd is None:
+        return
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _access_sshd_files():
+    files = [ACCESS_SSHD_MAIN]
+    try:
+        for n in sorted(os.listdir(ACCESS_SSHD_DIR)):
+            files.append(os.path.join(ACCESS_SSHD_DIR, n))
+    except OSError:
+        pass
+    return [p for p in files if os.path.isfile(p) and not os.path.islink(p)]
+
+
+def _access_restorecon(*paths):
+    rc = _sudoers_safe_binaries('restorecon')
+    if rc:
+        try:
+            _access_run([rc[0], '-F'] + list(paths), timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _access_remove(path):
+    try:
+        os.unlink(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _access_apply_ssh(st, notes, skips):
+    """Write the drop-in, check, reload, probe. Returns an error text, or '' when it worked
+    or there was nothing safe to do. The caller takes everything back on an error."""
+    if not os.path.isdir(ACCESS_SSHD_DIR):
+        notes.append(f'{ACCESS_SSHD_DIR} is missing: sshd not changed')
+        skips.append('ssh')
+        return ''
+    sshd = _access_sshd_bin()
+    if not sshd:
+        notes.append('no root-owned sshd: sshd not changed')
+        skips.append('ssh')
+        return ''
+    rc, out = _access_run([sshd, '-t'])
+    if rc != 0:                       # never touch a config that is already broken
+        notes.append('sshd -t fails before the change, so sshd was not changed: ' + out[-200:])
+        skips.append('ssh')
+        return ''
+    _eff0, listen0, err0 = _access_sshd_effective()
+    if not err0 and _access_sshd_unit() is not None and not _access_probe_targets(listen0):
+        notes.append('sshd listens on no address of this box that can be probed: sshd not changed')
+        skips.append('ssh')
+        return ''
+    _write_root_file(ACCESS_SSHD_DROPIN, _access_sshd_text().encode(), 0o600)
+    _access_restorecon(ACCESS_SSHD_DROPIN)
+    rc, out = _access_run([sshd, '-t'])
+    if rc != 0:
+        return 'sshd -t rejected the drop-in: ' + out[-300:]
+    eff, listen, err = _access_sshd_effective()
+    if err:
+        return err
+    modes = st.setdefault('sshd_modes', {})
+    for p in _access_sshd_files():
+        _access_narrow(p, 0o600, modes)
+    ok, text = _access_sshd_reload()
+    if not ok:
+        return text
+    ok, text = _access_sshd_probe(listen)
+    if not ok:
+        return 'sshd does not answer after the reload (' + text + ')'
+    off = _access_not_in_effect(eff)
+    if off:
+        notes.append('not in effect (an earlier file or the main file wins): ' + '; '.join(off))
+    return ''
+
+
+def _access_sudo_log_ok():
+    """True when /var/log/sudo.log is absent or a plain file root owns with one link: sudo opens
+    it as root, so a link planted there must not be followed."""
+    try:
+        st = os.lstat(ACCESS_SUDO_LOG)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_uid == ACCESS_OWNER_UID and st.st_nlink == 1
+
+
+def _access_apply_sudo(notes, skips):
+    visudo = _sudoers_safe_binaries('visudo')
+    if not visudo or not os.path.isdir(os.path.dirname(ACCESS_SUDOERS)):
+        notes.append('no visudo or no /etc/sudoers.d: sudo not changed')
+        skips.append('sudo')
+        return ''
+    if not _access_sudo_log_ok():
+        notes.append(f'{ACCESS_SUDO_LOG} is not a plain file root owns: sudo not changed')
+        skips.append('sudo')
+        return ''
+    # A name with a dot is not read by sudo, so the file is checked before sudo can see it.
+    new = ACCESS_SUDOERS + '.new'
+    _write_root_file(new, _access_sudo_text().encode(), 0o440)
+    rc, out = _access_run([visudo[0], '-cf', new])
+    if rc != 0:
+        _access_remove(new)
+        return 'visudo rejected the sudo drop-in (not installed): ' + out[-300:]
+    os.replace(new, ACCESS_SUDOERS)
+    rc, out = _access_run([visudo[0], '-c'])
+    if rc != 0:
+        # a drop-in sudo cannot read can take sudo down for every user: remove it now
+        _access_remove(ACCESS_SUDOERS)
+        return 'visudo -c failed after the sudo drop-in went in (removed): ' + out[-300:]
+    _access_restorecon(ACCESS_SUDOERS)
+    if os.path.isdir(os.path.dirname(ACCESS_LOGROTATE)):
+        _write_root_file(ACCESS_LOGROTATE, _access_logrotate_text().encode(), 0o644)
+        _access_restorecon(ACCESS_LOGROTATE)
+    return ''
+
+
+def _access_apply_cron(st):
+    modes = st.setdefault('cron_modes', {})
+    for p, want in ACCESS_CRON:
+        _access_narrow(p, want, modes)
+
+
+def _access_status():
+    eff, _listen, err = _access_sshd_effective()
+    try:
+        with open(ACCESS_SSHD_DROPIN) as f:
+            ssh_match = f.read() == _access_sshd_text()
+    except OSError:
+        ssh_match = None
+    try:
+        with open(ACCESS_SUDOERS) as f:
+            sudo_match = f.read() == _access_sudo_text()
+    except OSError:
+        sudo_match = None
+    cron = {}
+    for p, want in ACCESS_CRON:
+        try:
+            s = os.lstat(p)
+            cron[p] = {'mode': oct(stat.S_IMODE(s.st_mode)),
+                       'ok': stat.S_ISLNK(s.st_mode) or s.st_uid != ACCESS_OWNER_UID
+                             or (stat.S_IMODE(s.st_mode) & ~want) == 0}
+        except OSError:
+            cron[p] = {'mode': None, 'ok': True}
+    files_ok = True
+    for p in _access_sshd_files():
+        try:
+            s = os.lstat(p)
+        except OSError:
+            continue                  # gone since the listing
+        if s.st_uid == ACCESS_OWNER_UID and stat.S_IMODE(s.st_mode) & 0o077:
+            files_ok = False
+    return {'ok': True,
+            'ssh': {'dropin_present': ssh_match is not None, 'dropin_matches': bool(ssh_match),
+                    'not_in_effect': [] if err else _access_not_in_effect(eff),
+                    'effective_error': err, 'files_ok': files_ok},
+            'sudo': {'present': sudo_match is not None, 'matches': bool(sudo_match),
+                     'logrotate': os.path.exists(ACCESS_LOGROTATE)},
+            'cron': cron, 'saved': bool(_access_state_load()),
+            'skipped': list(_access_state_load().get('skipped') or [])}
+
+
+def _access_revert_files(st):
+    """Put everything back. Returns a list of problems (empty when clean)."""
+    problems = []
+    for p in (ACCESS_SUDOERS, ACCESS_SUDOERS + '.new', ACCESS_LOGROTATE):
+        try:
+            _access_remove(p)
+        except OSError as e:
+            problems.append(f'{p}: {e}')
+    for group in ('cron_modes', 'sshd_modes'):
+        for p, old in (st.get(group) or {}).items():
+            try:
+                _access_set_mode(p, old)
+            except OSError as e:
+                problems.append(f'{p}: {e}')
+    try:
+        if _access_remove(ACCESS_SSHD_DROPIN):
+            ok, text = _access_sshd_reload()
+            if not ok:
+                problems.append(text)
+    except OSError as e:
+        problems.append(f'{ACCESS_SSHD_DROPIN}: {e}')
+    return problems
+
+
+def _access_sshd_after_rollback():
+    """One line on whether sshd still has a good config and answers, after a rollback."""
+    sshd = _access_sshd_bin()
+    if not sshd:
+        return ''
+    try:
+        rc, out = _access_run([sshd, '-t'])
+        if rc != 0:
+            return ' | AFTER THE ROLLBACK sshd -t FAILS: ' + out[-200:]
+        _eff, listen, err = _access_sshd_effective()
+        ok, text = _access_sshd_probe(listen, wait=ACCESS_PROBE_WAIT) if not err else (True, '')
+        return '' if ok else ' | AFTER THE ROLLBACK sshd does not answer: ' + text
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f' | the sshd check after the rollback did not run: {e}'
+
+
+def _access_apply():
+    st = _access_state_load()
+    notes, skips = [], []
+    try:
+        err = _access_apply_ssh(st, notes, skips) or _access_apply_sudo(notes, skips)
+        if not err:
+            _access_apply_cron(st)
+            st['skipped'] = skips
+            _access_state_save(st)
+    except Exception as e:                  # a timeout or an OSError part-way is a failed step too
+        err = f'{type(e).__name__}: {str(e)[:200]}'
+    if err:                                 # all or nothing: take back whatever was written
+        problems = _access_revert_files(st)
+        err += _access_sshd_after_rollback()
+        if problems:
+            err += ' | not put back: ' + '; '.join(problems)[:300]
+        else:
+            _access_remove(ACCESS_STATE)
+        return {'ok': False, 'error': err[:900]}
+    out = _access_status()
+    out['notes'] = notes
+    return out
+
+
+def _do_access_harden(req):
+    action = req.get('action')
+    with _ACCESS_LOCK:
+        if action == 'status':
+            return _access_status()
+        if action == 'apply':
+            return _access_apply()
+        problems = _access_revert_files(_access_state_load())
+        if not problems:
+            _access_remove(ACCESS_STATE)
+        return {'ok': not problems, 'reverted': True,
+                **({'error': '; '.join(problems)[:300]} if problems else {})}
 
 
 # ── Wazuh SERVER (SIEM phase 2a): manager, indexer and dashboard as three containers ───────
@@ -9847,6 +10482,8 @@ def _evaluate(req):
             _check_java_cacerts_sync(req)
         elif op == 'certifi_upgrade':
             _check_certifi_upgrade(req)
+        elif op == 'rpm_import_key':
+            _check_rpm_import_key(req)
         elif op == 'pg_old_cluster':
             _check_pg_old_cluster(req)
         elif op == 'etl':
@@ -9870,6 +10507,8 @@ def _evaluate(req):
             _check_wazuh_agent(req)         # ops #1421
         elif op == 'wazuh_server':
             _check_wazuh_server(req)        # ops #1421 phase 2a
+        elif op == 'access_harden':
+            _check_access_harden(req)       # ops #1103 wave 2
         else:
             return ('DENY', f'unknown op: {op}')
         return ('ALLOW', '')
@@ -9982,8 +10621,8 @@ def _dispatch(req, peer):
         return {'ok': True, 'verdict': verdict, 'reason': reason, 'enforce': ENFORCE}
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'java_cacerts_sync', 'certifi_upgrade',
-              'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'wazuh_agent', 'wazuh_server'):
+              'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
+              'access_harden', 'wazuh_agent', 'wazuh_server'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
             summary = req.get('container', '')
@@ -9991,6 +10630,8 @@ def _dispatch(req, peer):
             summary = JAVA_CACERTS
         elif op == 'certifi_upgrade':
             summary = CERTIFI_EDITOR_DIR
+        elif op == 'rpm_import_key':
+            summary = str(req.get('vendor'))
         elif op == 'stack_nodered_tar':
             summary = f"{_STACK_NODERED_CONTAINER} -> {req.get('path')}"
         elif op in ('stack_pg_dump', 'stack_pg_restore'):
@@ -10022,6 +10663,8 @@ def _dispatch(req, peer):
             # never a password or file text; addresses only as a count (ops #1421 phase 2a)
             _n = len(req.get('addresses') or req.get('allow') or [])
             summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]} addresses={_n}"
+        elif op == 'access_harden':
+            summary = f"action={req.get('action')}"
         else:
             summary = _summary(req)
         if verdict == 'DENY':
@@ -10054,6 +10697,8 @@ def _dispatch(req, peer):
             return _do_java_cacerts_sync(req)
         if op == 'certifi_upgrade':
             return _do_certifi_upgrade(req)
+        if op == 'rpm_import_key':
+            return _do_rpm_import_key(req)
         if op == 'pg_old_cluster':
             return _do_pg_old_cluster(req)
         if op == 'mediamtx_account':
@@ -10070,6 +10715,8 @@ def _dispatch(req, peer):
             return _do_wazuh_agent(req)
         if op == 'wazuh_server':
             return _do_wazuh_server(req)
+        if op == 'access_harden':
+            return _do_access_harden(req)
         return _do_pgminer_scan(req)
     if op == 'etl':
         # The console reaches the same verb on the main socket (status, uninstall
@@ -11071,6 +11718,7 @@ def _converge_own_unit(unit_path=BROKER_UNIT, run=None):
 # ops #645 W1 — root-owned broker code, installed only from verified GitHub commits
 # ---------------------------------------------------------------------------
 # Layout:  ROOT_CODE_DIR/<commit>/{broker,selinux}/  root 0755/0644 (git archive)
+#          ROOT_CODE_DIR/<commit>/<each of _ARCHIVE_PATHS the commit has>
 #          ROOT_CODE_CURRENT -> <commit>              (atomic symlink swap)
 #          ROOT_SRC_GIT                               bare, blob-less mirror, root 0700
 #          ROOT_CONF  console_dir=<console repo>      root 0644
@@ -11082,7 +11730,12 @@ _COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
 _SRC_REFSPECS = ('+refs/heads/main:refs/heads/main', '+refs/heads/dev:refs/heads/dev',
                  '+refs/tags/v*:refs/tags/v*')
 _SRC_ALLOWED_REFS = ('refs/heads/main', 'refs/heads/dev', 'refs/tags/v*')
-_ARCHIVE_PATHS = ('broker', 'selinux', 'scripts/guarddog')   # W2 part 2a: Guard Dog templates
+# ops #1875: the last two are scripts an OPERATOR runs as root (`sudo bash <path>`).
+# In the console repo the console user owns them; root runs only what root owns.
+# The console's text and the docs name the copy under ROOT_CODE_CURRENT. A script added here must not run anything from the console
+# repo as root (no venv python, no sourcing a file from there).
+OPERATOR_SCRIPTS = ('scripts/authentik-restore-dump.sh', 'reset-console-password.sh')
+_ARCHIVE_PATHS = ('broker', 'selinux', 'scripts/guarddog') + OPERATOR_SCRIPTS   # W2 part 2a: Guard Dog templates
 _ROOT_KEEP = 3                       # commit dirs kept (current + 2 to roll back to)
 _ROOT_LOCK = threading.Lock()
 ROOT_MOVE_STATE = {'state': 'installed' if RUNNING_FROM_ROOT else 'not-started',
@@ -11169,6 +11822,29 @@ def _fix_tree_perms(top):
     os.chmod(top, 0o755)
 
 
+def _src_unpack(commit, want, tmp, timeout=900):
+    """Unpack the paths of `want` that `commit` has from root's mirror into `tmp`,
+    root-owned 0755/0644. Returns the paths it unpacked (a path the commit does not
+    have is left out: an older commit has fewer). Raises Denied."""
+    have = _src_ok(_src_git(['ls-tree', '--name-only', commit, '--'] + list(want)),
+                   'ls-tree').split()
+    paths = [x for x in want if x in have]
+    if not paths:
+        return paths
+    tar = os.path.join(tmp, '.src.tar')
+    _src_ok(_src_git(['archive', '--format=tar', '-o', tar, commit, '--'] + paths,
+                     timeout=timeout), 'git archive')
+    tarbin = shutil.which('tar', path=BROKER_TRUSTED_PATH) or 'tar'
+    r = subprocess.run([tarbin, '-x', '-f', tar, '-C', tmp, '--no-same-owner',
+                        '--no-same-permissions'], capture_output=True, text=True,
+                       timeout=300, cwd='/', env={'PATH': BROKER_TRUSTED_PATH,
+                                                  'LC_ALL': 'C'})
+    _src_ok(r, 'unpack')
+    os.unlink(tar)
+    _fix_tree_perms(tmp)
+    return paths
+
+
 def _root_install(commit, fetch=True):
     """Fetch, verify and install `commit` under ROOT_CODE_DIR, then point `current`
     at it. Returns the install dir. Raises Denied with a plain reason."""
@@ -11184,24 +11860,11 @@ def _root_install(commit, fetch=True):
         dest = os.path.join(ROOT_CODE_DIR, commit)
         tmp = tempfile.mkdtemp(prefix='.new-', dir=ROOT_CODE_DIR)
         try:
-            tar = os.path.join(tmp, '.src.tar')
             # only the listed paths the commit has (a broker-only test commit has no
-            # scripts/; real infra-TAK commits have all three)
-            have = _src_ok(_src_git(['ls-tree', '--name-only', commit, '--']
-                                    + list(_ARCHIVE_PATHS)), 'ls-tree').split()
-            paths = [x for x in _ARCHIVE_PATHS if x in have]
+            # scripts/; an older infra-TAK commit has no operator scripts)
+            paths = _src_unpack(commit, _ARCHIVE_PATHS, tmp)
             if 'broker' not in paths:
                 raise Denied(f'broker update: commit {commit[:12]} has no broker')
-            _src_ok(_src_git(['archive', '--format=tar', '-o', tar, commit, '--'] + paths,
-                             timeout=900), 'git archive')
-            tarbin = shutil.which('tar', path=BROKER_TRUSTED_PATH) or 'tar'
-            r = subprocess.run([tarbin, '-x', '-f', tar, '-C', tmp, '--no-same-owner',
-                                '--no-same-permissions'], capture_output=True, text=True,
-                               timeout=300, cwd='/', env={'PATH': BROKER_TRUSTED_PATH,
-                                                          'LC_ALL': 'C'})
-            _src_ok(r, 'unpack')
-            os.unlink(tar)
-            _fix_tree_perms(tmp)
             src = os.path.join(tmp, 'broker', 'takwerx_broker.py')
             try:
                 with open(src) as f:
@@ -11233,6 +11896,53 @@ def _root_install(commit, fetch=True):
         os.replace(link, ROOT_CODE_CURRENT)
         _root_prune(commit)
         return dest
+
+
+def _root_complete_tree(log=None):
+    """ops #1875: add the _ARCHIVE_PATHS this broker's own commit folder does not
+    have yet. On Update Now the OLDER broker unpacks the new commit with ITS path
+    list, so a path that is new in this broker is missing until this runs. The
+    files come from the same commit in root's mirror (the commit this broker
+    already runs as root), so nothing new is trusted. Never raises: a failure is
+    logged and the next broker start tries again. Returns the paths it added."""
+    log = log or (lambda v, s: AUDIT and AUDIT.info(json.dumps(
+        {'op': 'root-complete', 'verdict': v, 'summary': s})))
+    tmp = ''
+    try:
+        commit = _installed_commit()
+        if not commit or os.geteuid() != 0:
+            return []
+        dest = os.path.join(ROOT_CODE_DIR, commit)
+        with _ROOT_LOCK:
+            missing = [x for x in _ARCHIVE_PATHS
+                       if not os.path.lexists(os.path.join(dest, x))]
+            if not missing:
+                return []
+            if _src_git(['cat-file', '-e', commit + '^{commit}']).returncode != 0:
+                raise Denied(f"commit {commit[:12]} is not in root's copy of the source")
+            tmp = tempfile.mkdtemp(prefix='.new-', dir=ROOT_CODE_DIR)
+            # a short wait: this holds _ROOT_LOCK, and an update must not queue long
+            # behind it when GitHub does not answer
+            paths = _src_unpack(commit, missing, tmp, timeout=180)
+            for x in paths:
+                parent = os.path.dirname(os.path.join(dest, x))
+                if os.path.islink(parent):
+                    raise Denied(f'{parent} is a symlink')
+                if not os.path.isdir(parent):
+                    os.makedirs(parent, mode=0o755)
+                    os.chown(parent, 0, 0)
+                    os.chmod(parent, 0o755)
+                os.rename(os.path.join(tmp, x), os.path.join(dest, x))
+        if paths:
+            log('INFO', f'added to the root-owned copy of {commit[:12]}: ' + ', '.join(paths))
+        return paths
+    except Exception as e:  # noqa: BLE001 — never let this stop the broker
+        log('ERROR', 'could not add the missing files to the root-owned copy (the next '
+                     f'broker start tries again): {type(e).__name__}: {str(e)[:300]}')
+        return []
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _root_prune(keep_commit):
@@ -11716,6 +12426,12 @@ def serve():
     # the root-owned layout (after the socket is up; a fetch can take a while).
     if not RUNNING_FROM_ROOT:
         threading.Thread(target=_root_move_first, daemon=True, name='root-move').start()
+    else:
+        # ops #1875: a broker put here by an older broker lacks the paths that are
+        # new in its own _ARCHIVE_PATHS (the operator scripts). In a thread: the
+        # files come from GitHub and the main loop must answer the boot ping first.
+        threading.Thread(target=_root_complete_tree, daemon=True,
+                         name='root-complete').start()
     _after = _recycle_after_secs()
     threading.Thread(target=_recycle_watch, args=(srv, _after, time.monotonic()),
                      kwargs={'unlink': _unlink_socket},
