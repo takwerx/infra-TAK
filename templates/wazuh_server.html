@@ -33,6 +33,15 @@ textarea.input-field{height:90px;font-size:12px}
 .config-table td:last-child{color:var(--cyan)}
 .alerts-table td:last-child{color:var(--text-secondary)}
 .alerts-table td:first-child{width:auto}
+.config-table td,.config-table th{overflow-wrap:anywhere}
+@media(max-width:700px){
+.config-table td:first-child{width:auto}
+.alerts-table thead{display:none}
+.alerts-table tr{display:block;padding:8px 0;border-bottom:1px solid var(--border)}
+.alerts-table td{display:block;border:0;padding:2px 14px}
+.alerts-table td:nth-child(2)::before{content:'Level ';color:var(--text-dim)}
+.alerts-table td:nth-child(3)::before{content:'Server ';color:var(--text-dim)}
+}
 .radio-row{display:flex;gap:10px;align-items:flex-start;padding:10px 0;font-size:13px;color:var(--text-secondary);line-height:1.5}
 .radio-row.off{opacity:.55}
 .tag{display:inline-block;padding:3px 8px;border-radius:4px;font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:600;margin-right:6px}
