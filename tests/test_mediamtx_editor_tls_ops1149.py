@@ -472,7 +472,7 @@ def test_where_the_console_asks():
     start = _fn('_startup_converge_mediamtx_remote_hls_port')
     assert start.index('_startup_converge_mediamtx_remote_editor_tls(') < start.index('_mediamtx_remote_hls_port(settings, cfg')
     dep = _fn('_run_mediamtx_deploy_remote')
-    cert = dep.index("mv /tmp/mediamtx_stream.crt /etc/mediamtx/certs/stream.crt")
+    cert = dep.index("mv {stage}/mediamtx_stream.crt /etc/mediamtx/certs/stream.crt")   # ops #1882: from the private folder
     ask = dep.index('_mediamtx_remote_editor_tls_road(settings, cfg, plog)')
     port = dep.index('_mediamtx_remote_hls_port(settings, cfg, plog)')
     assert cert < ask < port, 'the deploy asks after the certificate is on the host and before the port step'

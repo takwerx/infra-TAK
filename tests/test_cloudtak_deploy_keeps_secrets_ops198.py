@@ -81,6 +81,9 @@ def _env(text):
     return dict(l.split('=', 1) for l in text.splitlines() if '=' in l and not l.startswith('#'))
 
 
+_STAGE = '/tmp/infratak-stg.TESTSTG0'      # ops #1882
+
+
 def _ns(settings, **stubs):
     status = {'running': True}
     fake_sub = types.SimpleNamespace(
@@ -104,6 +107,9 @@ def _ns(settings, **stubs):
         'cloudtak_deploy_log': [], 'cloudtak_deploy_status': status,
         '_cpu_preflight_local': lambda what, plog: True,          # ops #360: not under test here
         '_cpu_preflight_remote': lambda cfg, what, plog: True,
+        # ops #1882: the private staging folder on the remote host (made by mktemp -d there)
+        '_module_stage_dir': lambda cfg, log_fn=None: _STAGE,
+        '_module_stage_release': lambda cfg: None,
     }
     ns.update(stubs)
     exec(compile(_src(), 'app.py', 'exec'), ns)
@@ -198,7 +204,9 @@ def _remote_deploy(settings, remote_env, env_read_ok=True):
         return True, ''
 
     def _scp_to_host(cfg, local, remote):
-        sent[remote] = pathlib.Path(local).read_text()
+        # ops #1882: the deploy copies into a private folder on the host. The fake files each copy
+        # under its old /tmp name, so these tests stay about what the file holds.
+        sent[remote.replace(_STAGE, '/tmp')] = pathlib.Path(local).read_text()
         return True, ''
 
     def _stop():
