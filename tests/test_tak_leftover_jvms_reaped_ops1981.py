@@ -244,7 +244,11 @@ def test_the_stop_button_and_the_restart_button_reap():
 
 
 def test_tak_update_stops_through_the_reaping_stop():
-    assert '_tak_stop_and_reap(ulog)' in APP
+    # ops #1996: the two-server updates stop through _tak_stop_and_wait (it waits for the stop to end), then reap.
+    # Both the Ubuntu and the Rocky updater must do both, in that order.
+    for name in ('run_takserver_upgrade_two_server', 'run_takserver_upgrade_two_server_rhel'):
+        src = _body(name)
+        assert src.index('_tak_stop_and_wait(') < src.index('_tak_reap_aux_jvms(ulog)'), name
 
 
 def test_every_other_native_stop_in_a_flow_that_upgrades_or_moves_tak_reaps():
