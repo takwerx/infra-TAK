@@ -183,3 +183,14 @@ def test_a_start_that_waits_behind_the_stop_is_not_called_a_failure_to_start(fn)
     events, status, text = _run(fn, stop='timeout', states=('deactivating',), start='timeout')
     assert 'install-core' not in events and status['error'] is True, text
     assert 'may still be starting' in text and 'Could not start' not in text
+
+
+def test_ubuntu_update_still_ends_the_leftover_jvms_after_the_wait_ops1981():
+    """ops #1981 ends the plugin-manager and retention JVMs after a stop. The wait added here must not drop it:
+    the wait comes first (a stop that did not finish ends the update), then the reap, then Step 2."""
+    import re
+    src = open('app.py', encoding='utf-8').read()
+    body = src[src.index('def run_takserver_upgrade_two_server('):]
+    body = body[:body.index('Step 2/4')]
+    assert body.index('_tak_stop_and_wait(') < body.index('_tak_reap_aux_jvms(ulog)')
+    assert not re.search(r"subprocess\.run\(_sudo_wrap\(\['systemctl', 'stop', 'takserver'\]\)", body)
