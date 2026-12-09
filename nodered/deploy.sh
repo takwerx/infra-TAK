@@ -724,27 +724,59 @@ elif [ -f "$CERT_HOST_DIR/admin.pem" ] && [ -f "$CERT_HOST_DIR/admin.key" ]; the
   "
 fi
 
+# ops #1872: make a cert file readable by the Node-RED container (UID/GID 1000). A private key (*.key)
+# is given to group 1000 at mode 640 instead of 644, so other accounts on the host cannot read it;
+# certificates (public) stay 644. If the group cannot be changed, the key stays 644 as before:
+# Node-RED losing its TAK Server certificate is worse than a world-readable key.
+# `chown :1000`, not `chgrp 1000`: the console runs this script as a non-root account, where `chown`
+# and `chmod` go through the broker's shims and `chgrp` has none (a box test, ops #1872, saw `chgrp`
+# fail on every non-root console and the key go back to 644).
+# ops #1986: every chown/chmod here gets </dev/null. On a non-root console they are the broker shim,
+# which reads its caller's stdin to the end, and this function is called from inside a
+# `while read` loop: without it the first call eats the rest of the path list.
+_nr_cert_readable() {
+  case "$1" in
+    *.key)
+      if chown ":1000" "$1" </dev/null 2>/dev/null; then
+        chmod 640 "$1" </dev/null
+        echo "    Certs: group 1000, mode 640 $1"
+      else
+        chmod 644 "$1" </dev/null
+        echo "    Certs: chmod 644 $1 (could not set group 1000)"
+      fi ;;
+    *)
+      chmod 644 "$1" </dev/null
+      echo "    Certs: chmod 644 $1" ;;
+  esac
+}
+
 # Fix permissions on any certs referenced by stream TLS configs
-docker exec "$CONTAINER" node -e "
+# ops #1986: read the path list into a variable first, and give every chmod its own
+# empty stdin. Run as the console user (every non-root box, incl. a Docker TAK box on
+# ARM64) the PATH chmod is the broker shim, and the shim reads its caller's stdin to
+# the end. Inside `docker exec ... | while read`, the first chmod (admin.pem) swallowed
+# the rest of the list, so admin.key kept mode 0600 (owner uid 1001) and the Node-RED
+# container (uid 1000) could not open it: no feed reached TAK Server.
+_NR_TLS_PATHS="$(docker exec "$CONTAINER" node -e "
   var f = JSON.parse(require('fs').readFileSync('/tmp/flows_merged.json','utf8'));
   f.forEach(function(n) {
     if (n.type === 'tls-config' && n.cert) console.log(n.cert);
     if (n.type === 'tls-config' && n.key)  console.log(n.key);
   });
-" | while read -r CPATH; do
+")"
+while read -r CPATH; do
+  [ -n "$CPATH" ] || continue
   HOST_FILE="$CERT_HOST_DIR/$(basename "$CPATH")"
   if [ -f "$HOST_FILE" ]; then
-    chmod 644 "$HOST_FILE"
-    echo "    Certs: chmod 644 $HOST_FILE"
+    _nr_cert_readable "$HOST_FILE"
   fi
-done
+done <<< "$_NR_TLS_PATHS"
 # nodered.pem/key are referenced directly in function code (existsSync/readFileSync),
 # not in a tls-config node, so they aren't caught by the loop above. Ensure they're
 # readable by the Node-RED container user on every deploy.
 for _NR_CERT in "$CERT_HOST_DIR/nodered.pem" "$CERT_HOST_DIR/nodered.key"; do
   if [ -f "$_NR_CERT" ]; then
-    chmod 644 "$_NR_CERT"
-    echo "    Certs: chmod 644 $_NR_CERT"
+    _nr_cert_readable "$_NR_CERT"
   fi
 done
 

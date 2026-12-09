@@ -1,4 +1,4 @@
-module takwerx_console_confined 2.2;
+module takwerx_console_confined 2.3;
 
 ########################################
 # infra-TAK console — CONFINED SELinux domain (v1.1: permissive, enforce-ready)
@@ -148,6 +148,21 @@ module takwerx_console_confined 2.2;
 #        init_t -> takwerx_console_t only; no nnp_transition (the unit sets no
 #        NoNewPrivileges). The broker also refuses to apply the nosuid mounts
 #        while this module is older than 2.2 (see _nosuid_selinux_block).
+#   2.3  ops #1918 (found on nuc, Mon Dec 7, 2026, 12 AM to 6:30 PM: 7 families of
+#        would-deny lines from gunicorn, the console). Four are real console
+#        operations, so they get a rule each; nothing is widened beyond the
+#        object that was named:
+#          - tcp 5000 name_connect (commplex_main_port_t): the console talks to the
+#            CloudTAK API on 127.0.0.1:5000 (admin calls, Marketplace sweep, health).
+#            The module only had 5001 (commplex_link_port_t, the console's own port).
+#          - tcp 25 name_connect (smtp_port_t) + the disable_ipv6 sysctl read that
+#            glibc does on every connect (the same 11 times): smtplib to localhost:25
+#            (Email Relay test mail, Guard Dog / alert mail).
+#          - exec of ~/.local/bin/caddy (home_bin_t): the TAK Portal validate helper
+#            (ops #298) that `which caddy` / `caddy validate` find first on the PATH.
+#          - getattr of /var/lib/caddy (httpd_var_lib_t): the stat of Caddy's home
+#            directory. Metadata only; the directory stays 0750 caddy:caddy.
+#        The domain is still PERMISSIVE: this release changes the log, not behavior.
 #
 # Delivery: start.sh installs on provision; on EXISTING boxes the root broker
 # refreshes this module at daemon startup when the shipped version differs from
@@ -182,6 +197,11 @@ require {
 	type httpd_config_t;
 	type httpd_sys_content_t;
 	type httpd_exec_t;
+	type commplex_main_port_t;
+	type smtp_port_t;
+	type home_bin_t;
+	type httpd_var_lib_t;
+	type sysctl_net_t;
 	type ifconfig_exec_t;
 	type ldap_port_t;
 	type sysfs_t;
@@ -634,3 +654,30 @@ allow takwerx_console_t kernel_t:unix_stream_socket connectto;
 # matchpathcon (our label self-heal) mmaps the compiled context database and
 # reads the substitution list. Read-only.
 allow takwerx_console_t file_context_t:file { getattr map open read };
+
+# =====================================================================
+# v2.3 — ops #1918. Families seen as would-deny on nuc (Rocky 9.8), each tied to
+# the code that makes the call. Read the History note 2.3 first.
+# =====================================================================
+
+# The console calls the CloudTAK API on 127.0.0.1:5000 (app.py _CLOUDTAK_API_BASE and
+# the plugin / user / health calls). Port 5000 is commplex_main_port_t; the 5001 rule
+# above is the console's own port and does not cover it. Connect only, no bind.
+allow takwerx_console_t commplex_main_port_t:tcp_socket name_connect;
+
+# smtplib to localhost:25 (Email Relay test mail, alert mail). Connect only.
+allow takwerx_console_t smtp_port_t:tcp_socket name_connect;
+# glibc reads /proc/sys/net/ipv6/conf/all/disable_ipv6 on every connect (it showed
+# up 11 times, the same 11 as the port 25 lines). Read-only.
+allow takwerx_console_t sysctl_net_t:dir search;
+allow takwerx_console_t sysctl_net_t:file { getattr open read };
+
+# TAK Portal's validate helper lives at ~/.local/bin/caddy (home_bin_t, ops #298) and
+# comes first on the console user's PATH, so `which caddy` and `caddy validate` run it.
+# It then runs /usr/bin/caddy, which the httpd_exec_t rule above already covers.
+allow takwerx_console_t home_bin_t:dir { getattr open read search };
+allow takwerx_console_t home_bin_t:file { execute execute_no_trans getattr ioctl map open read };
+
+# The stat of Caddy's home directory (0750 caddy:caddy, so nothing inside it can be
+# read). getattr only: the console still cannot list or open anything there.
+allow takwerx_console_t httpd_var_lib_t:dir getattr;

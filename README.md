@@ -58,7 +58,13 @@ The script detects your OS, installs what it needs, asks you to set an admin pas
 
 Requirements, the deployment order, updating, branches and first-boot notes are in **[docs/INSTALL.md](docs/INSTALL.md)**.
 
-**Forgot the console password?** Run this on the server, from the directory the console runs from. It asks for a new password twice and restarts the console:
+**Forgot the console password?** Run this on the server. It asks for a new password twice and restarts the console:
+
+```bash
+sudo bash /usr/local/lib/infratak-broker/current/reset-console-password.sh
+```
+
+That file is the copy of the script that root owns. If it is not there (an older install), run the copy in the directory the console runs from:
 
 ```bash
 systemctl cat takwerx-console | grep WorkingDirectory   # shows the live install dir

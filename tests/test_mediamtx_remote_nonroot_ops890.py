@@ -252,7 +252,13 @@ def test_remote_deploy_step_one_still_passes_for_root(tmp_path):
 def _const(name):
     for node in TREE.body:
         if isinstance(node, ast.Assign) and any(getattr(t, 'id', None) == name for t in node.targets):
-            return ast.literal_eval(node.value)
+            try:
+                return ast.literal_eval(node.value)
+            except ValueError:          # ops #1872: built with the shared key-checked install helper
+                from _vendor_ns import load_vendor_helpers
+                ns = load_vendor_helpers({})
+                exec(compile(ast.Module([node], []), 'app.py', 'exec'), ns)
+                return ns[name]
     raise AssertionError(f'{name} not found at module level in app.py')
 
 

@@ -884,6 +884,35 @@ def set_renewal(ctx, inst, enabled):
     return steps, None
 
 
+def set_backup(ctx, inst, enabled):
+    """Turn the database backup before Update on or off for one deployment. `(steps, error)`.
+
+    ⚠️ **ops #1825 (infra-TAK #950).** Recorded in the deployment's record (`atlas_backup.OFF_KEY`),
+    so every later Update, Update all and Deploy keeps the choice. Nothing else changes: no
+    container, no `.env`, no Authentik call, so it works on a box with no domain and does not
+    need the deployment to be running. Turning it ON leaves the dumps already on disk alone;
+    turning it OFF does not delete them either.
+    """
+    found = load_instances(ctx)
+    me = (inst or {}).get('slug') or None
+    if not any((other.get('slug') or None) == me for other in found):
+        return [], 'No deployment with that name on this box.'
+    now = []
+    for other in found:
+        if (other.get('slug') or None) == me:
+            other = dict(other)
+            if enabled:
+                other.pop(atlas_backup.OFF_KEY, None)
+            else:
+                other[atlas_backup.OFF_KEY] = True
+        now.append(other)
+    save_instances(ctx, now)
+    if enabled:
+        return ['Recorded: database backup on. Every update takes one first.'], None
+    return ['Recorded: database backup off. Updates will not take one, so a failed update '
+            'cannot be undone from a dump.'], None
+
+
 def set_agency_name(ctx, inst, raw_name):
     """Name a deployment that is already built. `(steps, error)`.
 
@@ -1196,6 +1225,8 @@ def instance_status(ctx, inst, projects=None, probe_version=False,
         'agency_name': inst.get('agency_name') or '',
         # Certificate renewal (W458), on unless the operator turned it off.
         'renewal_enabled': atlas_renewal.enabled(inst),
+        # ops #1825: the database backup before Update. On unless the operator turned it off.
+        'backup_enabled': atlas_backup.enabled(inst),
         # ops #1416: "Authentik administrators are also ATLAS administrators".
         # On unless the operator turned it off; the problem line is read from
         # the stored guard answer, never probed (like the admin group's).
@@ -1227,7 +1258,7 @@ def instance_status(ctx, inst, projects=None, probe_version=False,
 #: rely on; `test_atlas_route_contract.py` holds both halves to it.
 INSTANCE_FIELDS = ('slug', 'name', 'mode', 'size_gb', 'port', 'built',
                    'running', 'stranded', 'version', 'running_version',
-                   'agency_name', 'renewal_enabled', 'authentik_admins_on',
+                   'agency_name', 'renewal_enabled', 'backup_enabled', 'authentik_admins_on',
                    'authentik_admins_problem', 'admin_group_problem',
                    'admin_signin_problem', 'latest',
                    'update_available', 'paths')
@@ -4392,8 +4423,8 @@ def deploy(ctx, job, params):
                 os.path.isdir(os.path.join(dirpath, '.git')) and
                 instance_is_built(ctx, _inst)):
             plog('')
-            plog('━━━ Backing up the database first ━━━')
-            backup_database(ctx, _inst, _dump_version(ctx, _inst, _built, plog), plog)
+            backup_before_change(ctx, _inst, _built, plog,
+                                 header='━━━ Backing up the database first ━━━')
 
         if os.path.isdir(os.path.join(dirpath, '.git')):
             plog(f'  Already cloned at {dirpath} — fetching {tag}')
@@ -6222,8 +6253,7 @@ def _run_update(ctx, inst=None):
 
         # ops #864: a database backup BEFORE anything changes. ATLAS 2.x migrates forward only, so
         # without a dump an update that goes wrong has no way back. No backup, no update.
-        plog('━━━ Backing up the database first ━━━')
-        backup_database(ctx, inst, _dump_version(ctx, inst, current, plog), plog)
+        backup_before_change(ctx, inst, current, plog, header='━━━ Backing up the database first ━━━')
 
         tag = 'v' + target
         plog('━━━ Step 1/3: Fetching ' + tag + ' ━━━')
@@ -6421,6 +6451,28 @@ def backup_paths(ctx, inst):
     folder = atlas_backup.backup_dir(install_base(ctx), paths['name'])
     flag = ('-p ' + paths['compose_project']) if paths['slug'] else ''
     return folder, flag
+
+
+def backup_before_change(ctx, inst, installed, plog, header=''):
+    """The backup step of Update and of Deploy over a built deployment (ops #1825).
+
+    ⚠️ **One place decides, so no path can disagree.** The deployment's own switch
+    (`atlas_backup.enabled`, on unless the operator turned it off) is read here, from the record
+    the caller already holds. On: the dump, as ever, and a failed dump still stops the update.
+    Off: no dump, no start of the database container, and a line in the log that says it was a
+    choice, so a later "why is there no restore point" has an answer. Returns the dump's path, or
+    None when the backup was skipped by choice.
+    """
+    if not atlas_backup.enabled(inst):
+        if header:
+            plog('━━━ Database backup skipped ━━━')
+        plog('⚠ Backup skipped by choice: "Backup" is turned off for this deployment. If this '
+             'update goes wrong there is no restore point to go back to. Turn "Backup" on in the '
+             'deployment row to take one before the next update.')
+        return None
+    if header:
+        plog(header)
+    return backup_database(ctx, inst, _dump_version(ctx, inst, installed, plog), plog)
 
 
 def backup_database(ctx, inst, version, plog):
@@ -7880,6 +7932,23 @@ def register(ctx):
             return jsonify({'success': False, 'error': err, 'steps': steps}), 400
         return jsonify({'success': True, 'steps': steps})
 
+    def instance_backup_view(slug):
+        """Turn the database backup before Update on or off for one deployment (ops #1825)."""
+        from flask import request as _rq
+
+        inst = _addressed(slug)
+        if inst is None:
+            return jsonify({'success': False,
+                            'error': 'no deployment with that slug'}), 404
+        data = _rq.get_json(silent=True) or {}
+        if not isinstance(data.get('enabled'), bool):
+            return jsonify({'success': False,
+                            'error': 'enabled must be true or false'}), 400
+        steps, err = set_backup(ctx, inst, data['enabled'])
+        if err:
+            return jsonify({'success': False, 'error': err, 'steps': steps}), 400
+        return jsonify({'success': True, 'steps': steps})
+
     def instance_authentik_admins_view(slug):
         """Turn "Authentik administrators are also ATLAS administrators" on or off."""
         from flask import request as _rq
@@ -8063,6 +8132,8 @@ def register(ctx):
              'endpoint': f'{KEY}_instance_name', 'view': instance_name_view},
             {'url': f'/api/{KEY}/instances/<slug>/renewal', 'methods': ['POST'],
              'endpoint': f'{KEY}_instance_renewal', 'view': instance_renewal_view},
+            {'url': f'/api/{KEY}/instances/<slug>/backup', 'methods': ['POST'],
+             'endpoint': f'{KEY}_instance_backup', 'view': instance_backup_view},
             {'url': f'/api/{KEY}/instances/<slug>/authentik-admins', 'methods': ['POST'],
              'endpoint': f'{KEY}_instance_authentik_admins',
              'view': instance_authentik_admins_view},

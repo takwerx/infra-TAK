@@ -304,6 +304,8 @@ def _tick_ns(confirm=('', 'PostgreSQL now reports 18.7')):
     ns.update({'threading': threading, 'socket': socket, 'types': types, 'subprocess': subprocess, 'shutil': shutil,
                'CONFIG_DIR': '/nonexistent', 'secrets': __import__('secrets'), 'hashlib': __import__('hashlib'),
                'tempfile': __import__('tempfile')})
+    from _vendor_ns import load_vendor_helpers  # ops #1872
+    load_vendor_helpers(ns)
     os_consts = APP[APP.index('_OS_UPGRADE_UNIT = '):APP.index('\n\n\ndef _os_upgrade_unit_state')]
     exec(compile(os_consts, 'app.py:os-consts', 'exec'), ns)
     exec(compile(src, 'app.py:dbs-consts', 'exec'), ns)
