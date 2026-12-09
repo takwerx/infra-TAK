@@ -206,9 +206,22 @@ _JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/java}"
 [ -x "$_JAVA_BIN" ] || _JAVA_BIN=$(command -v java 2>/dev/null)
 if [ -x "$_JAVA_BIN" ]; then
   _JV=$("$_JAVA_BIN" -version 2>&1 | head -1)
+  # ops #1877: TAK Server 5.9 and newer need Java 25 (class file 69), so Java 25 is right there; the
+  # warning below is about 5.8 and older, which break on anything but 17.
+  _TAKV="$(dpkg-query -W -f='${Version}' takserver 2>/dev/null || rpm -q --qf '%{VERSION}' takserver 2>/dev/null)"
   case "$_JV" in
     *'version "17.'*|*'version "17"'*)
       _log "JVM OK: $_JV ($_JAVA_BIN)" ;;
+    *'version "25.'*|*'version "25"'*)
+      case "$_TAKV" in
+        5.9*|5.[1-9][0-9]*|[6-9].*)
+          _log "JVM OK: $_JV ($_JAVA_BIN): TAK Server $_TAKV runs on Java 25" ;;
+        *)
+          _log "*** WARNING: TAK Server is about to start on a NON-17 JVM: $_JV ($_JAVA_BIN)"
+          _log "*** New client enrollments WILL fail with HTTP 500 (NoSuchMethodError X509CertInfo.set)."
+          _log "*** Everything else keeps working, so this will NOT look like an outage."
+          _log "*** Fix: restart the infra-TAK console to re-apply the JDK 17 pin, then restart TAK." ;;
+      esac ;;
     *)
       _log "*** WARNING: TAK Server is about to start on a NON-17 JVM: $_JV ($_JAVA_BIN)"
       _log "*** New client enrollments WILL fail with HTTP 500 (NoSuchMethodError X509CertInfo.set)."
