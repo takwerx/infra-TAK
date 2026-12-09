@@ -34106,11 +34106,16 @@ NODE_SECURITY_RELEASES = (
     # 22.24.0 yet; the last one took 6 days). `cloudtak-print` as above. Remove each key the day
     # its upstream ships and the pin moves (TAK Portal: its release; Node-RED: NODERED_IMAGE).
     # Remote Assist and CloudTAK build FROM floating tags (node:22-alpine, node:26-alpine3.24) and
-    # Update pulls the base first (ops #135), so they are NOT pending: release this only once
-    # Docker Hub has 22.24.0 and 26.15.0 under those tags, or add them here until it does.
+    # Update pulls the base first (ops #135), so on amd64 they are NOT pending: Docker Hub had
+    # 22.24.0 / 24.24.0 / 26.15.0 there on 2026-12-09. Its arm64 images on those tags were still
+    # on 22.23.5 / 24.23.0 / 26.14.0 (read from the image config, 2026-12-09), so an ARM box
+    # cannot clear the flag by Update. `upstream_pending_arm64` holds them back on arm64 only.
+    # Remove the key the day Docker Hub's arm64 image of node:22-alpine / node:26-alpine3.24 is
+    # on the fixed Node (ops #1998).
     {'id': 'CVE-2026-143941', 'released': '2026-12-09',
      'fixed': {22: '22.24.0', 24: '24.24.0', 26: '26.15.0'},
      'upstream_pending': ('takportal', 'nodered', 'cloudtak-print'),
+     'upstream_pending_arm64': ('remote_assist', 'cloudtak'),
      'reason': 'several flaws in how Node.js handles HTTP/2 and TLS'},
 )
 
@@ -34134,16 +34139,27 @@ def _node_version_tuple(v):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
-def _node_releases_missing(version, module=None, container=None):
+def _node_host_arch():
+    """'amd64' | 'arm64' for the pending lists; amd64 when the host cannot say (ops #1998)."""
+    try:
+        return _host_arch()
+    except Exception:
+        return 'amd64'
+
+
+def _node_releases_missing(version, module=None, container=None, arch=None):
     """NODE_SECURITY_RELEASES entries a Node `version` ('v22.23.0') is below. A version
     that does not parse, or a major no entry lists, is not claimed. An entry that lists
-    `module` or `container` under `upstream_pending` is not claimed for it (ops #824)."""
+    `module` or `container` under `upstream_pending` is not claimed for it (ops #824); on
+    arm64 the same holds for `upstream_pending_arm64` (ops #1998)."""
     ver = _node_version_tuple(version)
     if ver is None:
         return []
     out = []
     for rel in NODE_SECURITY_RELEASES:
-        pending = rel.get('upstream_pending', ())
+        pending = tuple(rel.get('upstream_pending', ()))
+        if arch == 'arm64':
+            pending += tuple(rel.get('upstream_pending_arm64', ()))
         if module in pending or container in pending:
             continue
         fixed = _node_version_tuple(rel['fixed'].get(ver[0]))
@@ -34182,16 +34198,18 @@ def _node_container_versions():
     return out
 
 
-def _node_security_gaps(versions=None):
+def _node_security_gaps(versions=None, arch=None):
     """{module_key: {'label', 'outdated': {container: version}, 'releases': [entries]}} for
     the modules whose Node is below a NODE_SECURITY_RELEASES fix. `versions` is the
-    _node_container_versions() shape; it is read from docker when not given."""
+    _node_container_versions() shape; it is read from docker when not given. `arch` is the
+    host's ('amd64' | 'arm64'); read from the host when not given."""
     versions = _node_container_versions() if versions is None else versions
+    arch = _node_host_arch() if arch is None else arch
     gaps = {}
     for key, per_container in versions.items():
         outdated, rels = {}, {}
         for cname, ver in per_container.items():
-            missing = _node_releases_missing(ver, key, cname)
+            missing = _node_releases_missing(ver, key, cname, arch)
             if missing:
                 outdated[cname] = ver
                 rels.update({r['id']: r for r in missing})

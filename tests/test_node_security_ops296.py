@@ -44,7 +44,7 @@ def _const(name):
     return re.search(rf'^{name} = .*?\n(?=\n)', APP, re.S | re.M).group(0)
 
 
-NODE_FUNCS = ('_node_version_tuple', '_node_releases_missing', '_node_container_versions',
+NODE_FUNCS = ('_node_version_tuple', '_node_host_arch', '_node_releases_missing', '_node_container_versions',
               '_node_security_gaps', '_node_security_items', '_node_card_gaps', '_node_card_flag')
 NODE_CONSTS = ('NODE_SECURITY_RELEASES', 'NODE_MODULE_CONTAINERS', 'NODE_SECURITY_CACHE_S')
 
@@ -69,7 +69,7 @@ FIXED = {'tak-portal': 'v22.23.5', 'tak-portal-worker': 'v22.23.5', 'cloudtak-ap
          'cloudtak-media-1': 'v24.22.0'}   # upstream image: must never be looked at
 
 
-def _ns(node_by_container, ps=PS, ps_rc=0):
+def _ns(node_by_container, ps=PS, ps_rc=0, arch='amd64'):
     """app.py's Node functions with docker faked. node_by_container: name → 'v22.23.0',
     or an Exception / None for a container whose `node` does not answer."""
     execs = []
@@ -91,6 +91,8 @@ def _ns(node_by_container, ps=PS, ps_rc=0):
         're': re, 'time': time, 'threading': threading,
         'subprocess': types.SimpleNamespace(run=fake_run),
         '_sudo_wrap': lambda argv: ['BROKER'] + list(argv),
+        '_host_arch': (lambda: (_ for _ in ()).throw(RuntimeError('no settings'))) if arch is None
+        else (lambda: arch),
         'print': lambda *a, **k: None,
     }
     src = '\n'.join([_const(c) for c in NODE_CONSTS] + [_cut(f) for f in NODE_FUNCS])
@@ -203,6 +205,40 @@ def test_dec_9_pending_keys_are_exactly_the_modules_whose_upstream_has_not_shipp
     assert dec['upstream_pending'] == ('takportal', 'nodered', 'cloudtak-print')
     # Remote Assist and CloudTAK are never pending: Update pulls their floating base first (ops #135)
     assert 'remote_assist' not in dec['upstream_pending'] and 'cloudtak' not in dec['upstream_pending']
+
+
+def test_dec_9_arm64_holds_back_remote_assist_and_cloudtak_until_docker_hub_has_an_arm64_node():
+    # ops #1998: on 2026-12-09 Docker Hub's node:22-alpine / node:26-alpine3.24 had the new Node on
+    # amd64 only (arm64 still 22.23.5 / 26.14.0), so Update cannot clear the flag on an ARM box.
+    dec = _ns({})['NODE_SECURITY_RELEASES'][-1]
+    assert dec['upstream_pending_arm64'] == ('remote_assist', 'cloudtak')
+    ra = {'remote_assist': {'eud-remote-assist-server-1': 'v22.23.5'}}
+    ct = {'cloudtak': {'cloudtak-api-1': 'v26.14.0', 'cloudtak-events-1': 'v26.14.0'}}
+    # amd64: both are flagged for the release (Update pulls the new base there)
+    n = _ns({}, arch='amd64')
+    assert n['_node_security_gaps'](ra)['remote_assist']['releases'][-1]['id'] == 'CVE-2026-143941'
+    assert n['_node_security_gaps'](ct)['cloudtak']['releases'][-1]['id'] == 'CVE-2026-143941'
+    assert [i['key'] for i in n['_node_security_items']({**ra, **ct})] == [
+        'node:cloudtak', 'node:remote_assist']
+    # arm64: neither is flagged, and no mail
+    a = _ns({}, arch='arm64')
+    assert a['_node_security_gaps']({**ra, **ct}) == {}
+    assert a['_node_security_items']({**ra, **ct}) == []
+    # the arm hold is for this release only: a Node still below the November fix is flagged on arm64
+    old = {'remote_assist': {'eud-remote-assist-server-1': 'v22.23.3'}}
+    got = a['_node_security_gaps'](old)['remote_assist']['releases']
+    assert [r['id'] for r in got] == ['CVE-2026-111497', 'CVE-2026-123864']
+    # TAK Portal / Node-RED stay pending on both
+    tp = {'takportal': {'tak-portal': 'v26.13.1'}, 'nodered': {'nodered': 'v22.23.5'}}
+    assert n['_node_security_gaps'](tp) == {} and a['_node_security_gaps'](tp) == {}
+
+
+def test_arch_that_cannot_be_read_is_treated_as_amd64_so_the_flag_still_shows():
+    # a failing settings read must never hide a real flag on an amd64 box
+    n = _ns({}, arch=None)
+    assert n['_node_host_arch']() == 'amd64'
+    ra = {'remote_assist': {'eud-remote-assist-server-1': 'v22.23.5'}}
+    assert 'remote_assist' in n['_node_security_gaps'](ra)
 
 
 def test_removing_a_pending_key_flags_that_module_with_a_new_mail_identity():
