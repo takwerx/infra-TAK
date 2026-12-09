@@ -33,7 +33,7 @@ textarea.input-field{height:90px;font-size:12px}
 .config-table td:last-child{color:var(--cyan)}
 .alerts-table td:last-child{color:var(--text-secondary)}
 .alerts-table td:first-child{width:auto}
-.config-table td,.config-table th{overflow-wrap:anywhere}
+.config-table td:not(:first-child){overflow-wrap:anywhere}
 @media(max-width:700px){
 .config-table td:first-child{width:auto}
 .alerts-table thead{display:none}

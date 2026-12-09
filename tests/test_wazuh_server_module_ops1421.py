@@ -430,6 +430,6 @@ def test_the_server_page_tables_fit_a_phone():
     """ops #1421 run 26: on a 390 px phone the 64-character image digest stretched the table past its card, so the card
     cut off the right side (Containers, Disk free) and the alerts table lost its 'What happened' column. The real proof
     is the phone screenshot; this keeps the two rules that fix it from being removed."""
-    assert '.config-table td,.config-table th{overflow-wrap:anywhere}' in TEMPLATE
+    assert '.config-table td:not(:first-child){overflow-wrap:anywhere}' in TEMPLATE
     media = TEMPLATE[TEMPLATE.index('@media(max-width:700px){\n.config-table'):]
     assert '.alerts-table tr{display:block' in media and '.alerts-table td{display:block' in media
