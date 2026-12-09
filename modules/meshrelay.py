@@ -100,22 +100,79 @@ FIRST_PW_KEY = 'meshrelay_first_admin_password'
 FIRST_PW_AT_KEY = 'meshrelay_first_admin_password_at'
 FIRST_PW_TTL = 24 * 3600
 
-# The pinned release: Ryan's public v4.15.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
-# Thu Dec 3, 2026, 12:41 PM PT; tag commit 16dea49007b00408033bc15be471ed8fe48c5543, not signed).
-# The SHA-256 values below were computed from files downloaded from the public release
-# (ops #1737) and match the release's SHA256SUMS and GitHub's own asset digests. Raise the
+# Directory connection. MeshRelay's directory sync (v4.16.0 and later, directory_sync.go) reads
+# Authentik's users so TAK Portal users get phone accounts. When Authentik is here, Deploy and Update
+# give it a view-only way in: the service account meshrelay-directory, the only member of the group
+# svc-meshrelay-directory, whose only role meshrelay-directory-read holds the one global permission
+# authentik_core.view_user. It can list users and change nothing. Its API token is created once and
+# kept. The token sits in a root-owned folder next to the binary, in a file only `ptt` can read: the
+# unit's ProtectSystem=strict makes it read-only to the app, so the app cannot rewrite it. The unit
+# gets the address and the file's path, never the token. MESHRELAY_DIRECTORY_SYNC is never set: the
+# sync stays off until a super admin ticks Enabled in MeshRelay > Directory sync.
+DIR_MIN_VERSION = 'v4.16.0'                      # the first MeshRelay with the directory sync
+DIR_USER = 'meshrelay-directory'
+DIR_GROUP = 'svc-meshrelay-directory'            # not meshrelay-*: keep it apart from sign-in groups
+DIR_ROLE = 'meshrelay-directory-read'
+DIR_PERMISSION = 'authentik_core.view_user'
+DIR_TOKEN_ID = 'meshrelay-directory-token'
+DIR_SECRETS = INSTALL_DIR + '/secrets'           # root-owned, 711
+DIR_TOKEN_PATH = DIR_SECRETS + '/directory-token'  # owner ptt, 600 (the app refuses anything looser)
+DIR_ENV_PREFIX = 'MESHRELAY_DIRECTORY_'
+DIR_KEY = 'meshrelay_directory'                  # settings: {'url': ...} once set up
+# TAK Portal must not offer DIR_GROUP (a member of it can view every user) or list DIR_USER. The
+# console hides both by name in TAK Portal's USERS_HIDDEN_PREFIXES / GROUPS_HIDDEN_PREFIXES
+# (app.py TAKPORTAL_REQUIRED_PREFIXES). The group also carries the attribute TAK Portal 2.1.5 left
+# on Authentik's own admin groups on the live test box (Dec 5); merged into the group's attributes.
+DIR_HIDDEN_ATTRS = {'tak_portal_hidden': 'true'}
+# Test boxes only: also set the connection up when the installed MeshRelay's version is not known
+# to be v4.16.0 or later (an unreleased build put in place by hand). Set it by hand in settings.json.
+DIR_ANY_VERSION_KEY = 'meshrelay_directory_any_version'
+DIR_STATUS_ON = 'set up (switch it on in MeshRelay > Directory sync)'
+DIR_STATUS_OFF = 'not set up'
+DIR_STATUS_OLD = f'needs MeshRelay {DIR_MIN_VERSION} or later'
+_DIR_URL_RE = re.compile(r'(https://[A-Za-z0-9.-]+|http://(127\.0\.0\.1|localhost|\[::1\]))(:\d{1,5})?')
+
+# Dashboard single sign-on. MeshRelay v4.16.0 and later (the same release as the directory sync, so
+# the same gate) sign dashboard users in as a confidential OIDC client of Authentik. Deploy and
+# Update set up an OAuth2/OpenID provider and its application, and give the unit the issuer, the
+# client ID, the callback and the secret file's path; the secret sits next to the directory token,
+# in a file only `ptt` can read. Members of Authentik's own admin group sign in as super admin.
+# Its own slug: 'meshrelay' is the forward-auth application (_ensure_authentik_meshrelay_app),
+# which stays in front of the whole dashboard host. Needs a domain: the issuer is Authentik's
+# public https name (it must equal the `iss` in the tokens) and the callback is the dashboard's.
+OIDC_SLUG = 'meshrelay-oidc'
+OIDC_APP = 'MeshRelay OIDC'
+OIDC_PROVIDER = 'MeshRelay OIDC'
+OIDC_SCOPES = ('openid', 'email', 'profile')     # Authentik's default profile mapping carries `groups`
+OIDC_GRANT_TYPES = ['authorization_code']        # an API-made provider without it refuses every sign-in
+OIDC_CALLBACK = '/api/oidc/callback'
+OIDC_SUPER_ADMIN_GROUPS = 'authentik Admins'     # exact group names, comma-separated
+OIDC_SECRET_PATH = DIR_SECRETS + '/oidc-client-secret'   # owner ptt, 600, like the directory token
+OIDC_ENV_PREFIX = 'MESHRELAY_OIDC_'
+OIDC_KEY = 'meshrelay_oidc'                      # settings: {'issuer', 'client_id', 'redirect'} once set up
+# On unless settings.json says `"meshrelay_oidc_auto": false`: then the module writes no OIDC lines
+# and no secret file, leaves Authentik alone, and the dashboard keeps its password login only.
+OIDC_AUTO_KEY = 'meshrelay_oidc_auto'
+_OIDC_ISSUER_RE = re.compile(r'https://[A-Za-z0-9.-]+(:\d{1,5})?/application/o/' + re.escape(OIDC_SLUG) + '/')
+_OIDC_REDIRECT_RE = re.compile(r'https://[A-Za-z0-9.-]+(:\d{1,5})?' + re.escape(OIDC_CALLBACK))
+_OIDC_CLIENT_ID_RE = re.compile(r'[A-Za-z0-9._~-]{1,255}')
+
+# The pinned release: Ryan's public v4.16.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
+# Sat Dec 5, 2026, 7:42 PM PT; annotated tag, tag commit caf8e04a43d9f0c7fa7ea8a68dda7652b5f9e92e,
+# not signed). The SHA-256 values below were computed from files downloaded from the public
+# release and match the release's SHA256SUMS and GitHub's own asset digests. Raise the
 # pin only in a PR, with every value re-checked the same way. An empty or wrong value
 # makes the install refuse (pin_problem).
 RELEASE = {
-    'tag': 'v4.15.0',
+    'tag': 'v4.16.0',
     'assets': {
         # arch -> (file name in the release, sha256)
         'amd64': ('ptt-server-linux',
-                  'c74751f4142bbd41fc57a5b980199dfd30ecf17ef80a3a5c03513f3b856fff2b'),
+                  'e508f472995b585887426fce9acb62067c4451c74024ade213e7be50ac8f79aa'),
         'arm64': ('ptt-server-linux-arm64',
-                  '344052ed24db47e60dbc8fc89d024db8cb080a00a567006ab7c9dd17511c2e56'),
+                  '1bf2447aebc613a4135c2e7d4ad82e55406a5d9184f6c8800eb4018094b14d0c'),
     },
-    'web': ('web.tar.gz', 'ff3e4f6bba0a3e6aa484871dd2e1b480fa0747dc45a739403e369deec592eb1b'),
+    'web': ('web.tar.gz', '8f6310f0b402855ab1bf56e33bcf0eb90b3123cd8be237b3bec078a054eb1f72'),
 }
 
 # Vetted vs Available (ops #1739), the same two words TAK Portal shows. Vetted is RELEASE above: the
@@ -243,10 +300,12 @@ def config_sets_transcribe_dir(text):
     return isinstance(cfg, dict) and bool(str(cfg.get('transcribe_dir') or '').strip())
 
 
-def unit_text(selinux=False, transcribe_env=True):
+def unit_text(selinux=False, transcribe_env=True, directory=None, oidc=None):
     """The systemd unit (Security condition 5). Only keys the broker allows (ops #645).
     `transcribe_env` False leaves out the Whisper folder variable (the operator's config.json
-    names its own folder)."""
+    names its own folder). `directory` ({'url': ...} from directory_setup) adds the directory
+    connection's two lines (directory_env_lines), `oidc` (from oidc_setup) the sign-on's five
+    (oidc_env_lines)."""
     lines = [
         '[Unit]',
         'Description=MeshRelay PTT server (managed by infra-TAK)',
@@ -270,13 +329,145 @@ def unit_text(selinux=False, transcribe_env=True):
     ]
     if transcribe_env:
         lines.insert(lines.index(f'ReadWritePaths={DATA_DIR}') + 1, f'Environment={TRANSCRIBE_ENV}={TRANSCRIBE_DIR}')
+    if directory:
+        at = lines.index('UMask=0077')
+        lines[at:at] = directory_env_lines(directory)
+    if oidc:
+        at = lines.index('UMask=0077')
+        lines[at:at] = oidc_env_lines(oidc)
     if selinux:
         lines.append('SELinuxContext=system_u:system_r:unconfined_service_t:s0')
     lines += ['', '[Install]', 'WantedBy=multi-user.target', '']
     return '\n'.join(lines)
 
 
-def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=()):
+def directory_env_lines(directory):
+    """The unit lines for the directory connection: the Authentik address and the token file's
+    path. Never the token, and never MESHRELAY_DIRECTORY_SYNC (a super admin switches the sync
+    on in MeshRelay). The address is checked again here, because it goes into a root-written unit."""
+    url = (directory or {}).get('url') or ''
+    if not _DIR_URL_RE.fullmatch(url):
+        raise ValueError('refusing to write the directory connection: unsafe Authentik address')
+    return [f'Environment={DIR_ENV_PREFIX}URL={url}',
+            f'Environment={DIR_ENV_PREFIX}TOKEN_FILE={DIR_TOKEN_PATH}']
+
+
+def _unit_with_env(text, prefix, new_lines):
+    """An installed unit with the Environment lines (quoted or not) of the variables in
+    `new_lines` replaced by `new_lines`. Only those variables: another `prefix` line is the
+    operator's own (MESHRELAY_DIRECTORY_SYNC=true added by hand) and stays, like every other
+    line. With no `new_lines` the connection is gone, and every `prefix` line goes with it: a
+    setting for a connection that is no longer there must not outlive it. None when the unit
+    has no [Service] section."""
+    def _name(ln):
+        ln = ln.strip()
+        if not ln.startswith('Environment='):
+            return ''
+        return ln[len('Environment='):].lstrip('"').split('=', 1)[0]
+    ours = {_name(ln) for ln in new_lines}
+    lines = [ln for ln in (text or '').split('\n')
+             if not (_name(ln) in ours if new_lines else _name(ln).startswith(prefix))]
+    if not new_lines:
+        return '\n'.join(lines)
+    anchors = [i for i, ln in enumerate(lines) if ln.strip().startswith('ReadWritePaths=')]
+    if not anchors:
+        anchors = [i for i, ln in enumerate(lines) if ln.strip() == '[Service]']
+    if not anchors:
+        return None
+    lines[anchors[0] + 1:anchors[0] + 1] = new_lines
+    return '\n'.join(lines)
+
+
+def unit_with_directory_env(text, directory):
+    """An installed unit with the directory lines this module writes replaced by the ones for
+    `directory`. Every other line stays, including an operator's own MESHRELAY_DIRECTORY_SYNC.
+    When `directory` is None every directory line is removed. None when the unit has no
+    [Service] section."""
+    return _unit_with_env(text, DIR_ENV_PREFIX, directory_env_lines(directory) if directory else [])
+
+
+def oidc_env_lines(oidc):
+    """The unit lines for dashboard sign-on: issuer, client ID, the secret file's path, the
+    callback and the super admin group. Never the secret. Every value is checked again here,
+    because it goes into a root-written unit. The group name has a space, so that line is quoted
+    whole (systemd: Environment="NAME=value with spaces")."""
+    o = oidc or {}
+    issuer, client_id, redirect = o.get('issuer') or '', o.get('client_id') or '', o.get('redirect') or ''
+    if not (_OIDC_ISSUER_RE.fullmatch(issuer) and _OIDC_CLIENT_ID_RE.fullmatch(client_id)
+            and _OIDC_REDIRECT_RE.fullmatch(redirect)):
+        raise ValueError('refusing to write the sign-on settings: unsafe issuer, client ID or callback')
+    return [f'Environment={OIDC_ENV_PREFIX}ISSUER={issuer}',
+            f'Environment={OIDC_ENV_PREFIX}CLIENT_ID={client_id}',
+            f'Environment={OIDC_ENV_PREFIX}CLIENT_SECRET_FILE={OIDC_SECRET_PATH}',
+            f'Environment={OIDC_ENV_PREFIX}REDIRECT_URL={redirect}',
+            f'Environment="{OIDC_ENV_PREFIX}SUPER_ADMIN_GROUPS={OIDC_SUPER_ADMIN_GROUPS}"']
+
+
+def unit_with_oidc_env(text, oidc):
+    """unit_with_directory_env for the sign-on lines."""
+    return _unit_with_env(text, OIDC_ENV_PREFIX, oidc_env_lines(oidc) if oidc else [])
+
+
+def enroll_page_ok(settings, tag):
+    """True when MeshRelay `tag` has the self-service phone setup page (/enroll, the same release
+    as the directory sync and sign-on, so the same gate). The caller asks this and hands the answer
+    to append_caddy_vhost."""
+    return directory_version_ok(settings, tag)
+
+
+# Self-service phone setup (MeshRelay v4.16.0 and later, the server's self_enroll.go). An ordinary
+# user opens /enroll, signs in at Authentik through the server's own OIDC client, and is shown only
+# their own one-time phone code. The page cannot sit behind the admins-only forward_auth, so these
+# two paths, and nothing else, go straight to the loopback dashboard port. Why path tricks do not
+# widen it:
+#   * Caddy's `path` matcher compares the decoded path after cleaning it (dot segments resolved,
+#     doubled slashes merged), so /enroll/../api/users and /enroll%2f..%2fapi%2fusers are matched as
+#     /api/users, and //enroll as /enroll; /enrollx matches neither pattern.
+#   * The matcher is case-insensitive, so /ENROLL does pass. The server's routes and its list of
+#     public paths are case-sensitive: such a request gets the dashboard's "sign in" redirect or 401
+#     and nothing else, and the server 404s every /enroll/ path it does not serve.
+#   * The server cleans the path again (and redirects) before routing, and every dashboard route
+#     refuses the enrolment cookie (path /enroll), so nothing reached here acts as a dashboard login.
+#   * The X-Authentik-* headers are stripped above this point, so a visitor cannot hand the server
+#     an identity on these paths either.
+ENROLL_MATCHER = '@meshrelay_enroll'
+ENROLL_PATHS = ('/enroll', '/enroll/*')
+
+
+def _enroll_lines():
+    return ["        # MeshRelay self-service phone setup: the page signs people in itself",
+            f"        {ENROLL_MATCHER} {{",
+            f"            path {' '.join(ENROLL_PATHS)}",
+            "        }",
+            f"        handle {ENROLL_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
+# The enrolment sign-in comes back through the dashboard sign-on's one registered redirect,
+# GET /api/oidc/callback (the server keeps what each sign-in is for in its own record, never in the
+# request). Behind the admins-only forward_auth an ordinary user would be stopped there, so this one
+# exact path, GET only, also goes straight to the server. Kept apart from ENROLL_MATCHER: it is a
+# dashboard path, opened only because the enrolment page needs it. It finishes only a sign-in this
+# browser started (the state must be in the server's record and in this browser's state cookie). A
+# dashboard sign-in can only be started at /api/oidc/login, and a refused one goes to /login.html;
+# both stay behind forward_auth, so this path gives nobody a dashboard they could not reach before.
+OIDC_CALLBACK_MATCHER = '@meshrelay_oidc_callback'
+
+
+def _oidc_callback_lines():
+    return ["        # MeshRelay sign-in return, needed by the phone setup page's own sign-in",
+            f"        {OIDC_CALLBACK_MATCHER} {{",
+            "            method GET",
+            f"            path {OIDC_CALLBACK}",
+            "        }",
+            f"        handle {OIDC_CALLBACK_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
+def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=(),
+                       enroll=False):
     """Append the dashboard's Caddy site block to `lines` (Security condition 3).
 
     Phones use UDP 5000 only (the app's web router has no route a phone calls), so the whole
@@ -284,7 +475,12 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
     dashboard is never published bare. The upstream is loopback only. The forward_auth block is
     written by the console's one writer (`_caddy_forward_auth_lines`, with the X-Forwarded-Host
     pins and the application lock) and handed in as `forward_auth_lines`; this module never
-    writes its own (ops #1082, #1108)."""
+    writes its own (ops #1082, #1108).
+
+    `enroll` (enroll_page_ok(), from the caller): the installed MeshRelay has the self-service
+    phone setup page, so /enroll and /enroll/* skip forward_auth (see ENROLL_PATHS), and so does
+    GET /api/oidc/callback, where that page's sign-in comes back (OIDC_CALLBACK_MATCHER). Only with
+    Authentik; without it the host stays a 503."""
     lines.append("# MeshRelay PTT server dashboard (ops #973)")
     lines.append(f"{host} {{")
     if authentik:
@@ -292,6 +488,9 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
         lines.append(f"        {strip_header}")
         emit_rescue(root_url)
         lines.append(f"        reverse_proxy /outpost.goauthentik.io/* {ak_up}")
+        if enroll:
+            lines.extend(_enroll_lines())
+            lines.extend(_oidc_callback_lines())
         lines.extend(forward_auth_lines)
         lines.append(f"        reverse_proxy 127.0.0.1:{WEB_PORT}")
         lines.append("    }")
@@ -585,9 +784,32 @@ def _reassert_mfa(ctx, plog):
         return False
 
 
+def _web_link_in_place(ctx):
+    """True when the data folder's `web` is already a link that leads to WEB_DIR (same device and
+    inode). `stat` reads metadata only, so the broker runs it without the path check."""
+    try:
+        if _file_kind(ctx, WEB_LINK) != 'symbolic link':
+            return False
+        have = _priv(ctx, ['stat', '-L', '-c', '%d:%i', WEB_LINK], check=False)
+        want = _priv(ctx, ['stat', '-c', '%d:%i', WEB_DIR], check=False)
+    except Exception:
+        return False
+    if have.returncode != 0 or want.returncode != 0:
+        return False
+    a, b = (have.stdout or '').strip(), (want.stdout or '').strip()
+    return bool(a) and a == b
+
+
 def _link_web(ctx):
     """Point the data folder's `web` at the root-owned files (the app serves ./web). The service
-    is stopped. -n: replace a link, never go into the folder it points at."""
+    is stopped. -n: replace a link, never go into the folder it points at.
+
+    A link that already leads there is left alone. The broker checks every `ln` operand under the
+    `ptt`-owned data folder by its real path, and the existing link resolves to WEB_DIR, outside
+    that folder, so `ln` over it is refused ("symlink escape from console-owned dir"): a second
+    Deploy on a console that is not root stopped at step 3."""
+    if _web_link_in_place(ctx):
+        return
     _priv(ctx, ['ln', '-sfn', WEB_DIR, WEB_LINK])
 
 
@@ -737,6 +959,583 @@ def installed_version(ctx):
     return (s.get('meshrelay') or {}).get('tag', '')
 
 
+# ── directory connection (read-only Authentik token for the directory sync) ──
+
+def _ak(ctx, settings):
+    """(api base, headers) for Authentik API calls, or (None, None) when there is no token."""
+    token = (ctx['_get_authentik_env_value'](settings, 'AUTHENTIK_TOKEN')
+             or ctx['_get_authentik_env_value'](settings, 'AUTHENTIK_BOOTSTRAP_TOKEN'))
+    if not token:
+        return None, None
+    base = ctx['_get_authentik_api_url'](settings) if ctx.get('_get_authentik_api_url') else 'http://127.0.0.1:9090'
+    return base.rstrip('/') + '/api/v3', {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}
+
+
+def _ak_http(base, headers, path, method='GET', data=None, timeout=15):
+    """Authentik request -> (status, json or None). Never raises on an HTTP error."""
+    body = json.dumps(data).encode() if data is not None else None
+    req = urllib.request.Request(f'{base}/{path.lstrip("/")}', data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw.decode()) if raw.strip() else None)
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+
+def _find(req, kind, field, value):
+    st, res = req(f'core/{kind}/?{field}={urllib.parse.quote(value)}')
+    return next((x for x in (res or {}).get('results', []) if x.get(field) == value), None) if st == 200 else None
+
+
+def _first(req, path, field, value):
+    st, res = req(path)
+    return next((x for x in (res or {}).get('results', []) if x.get(field) == value), None) if st == 200 else None
+
+
+def ensure_directory_token(req):
+    """The read-only directory account in Authentik (idempotent): role DIR_ROLE with exactly the
+    global permission DIR_PERMISSION, group DIR_GROUP holding only that role, service account
+    DIR_USER in only that group, and its non-expiring API token DIR_TOKEN_ID (created once, kept
+    after). A re-run narrows anything someone widened. `req(path, method='GET', data=None)` ->
+    (status, json). Returns the token key; raises with a short reason (never the key)."""
+    q = urllib.parse.quote
+    role = _first(req, f'rbac/roles/?name={q(DIR_ROLE)}', 'name', DIR_ROLE)
+    if not role:
+        st, role = req('rbac/roles/', 'POST', {'name': DIR_ROLE})
+        if st != 201 or not (role or {}).get('pk'):
+            raise RuntimeError(f'could not create the role {DIR_ROLE}: HTTP {st}')
+    rpk = role['pk']
+    st, res = req(f'rbac/permissions/?role={q(rpk)}&page_size=200')
+    if st != 200:
+        raise RuntimeError(f'could not read the permissions of {DIR_ROLE}: HTTP {st}')
+    have = {f'{p.get("app_label")}.{p.get("codename")}' for p in (res or {}).get('results', [])}
+    extra = sorted(have - {DIR_PERMISSION})
+    if extra:
+        st, _ = req(f'rbac/permissions/assigned_by_roles/{rpk}/unassign/', 'PATCH', {'permissions': extra})
+        if st not in (200, 204):
+            raise RuntimeError(f'could not take extra permissions off {DIR_ROLE}: HTTP {st}')
+    if DIR_PERMISSION not in have:
+        st, _ = req(f'rbac/permissions/assigned_by_roles/{rpk}/assign/', 'POST', {'permissions': [DIR_PERMISSION]})
+        if st not in (200, 201):
+            raise RuntimeError(f'could not give {DIR_ROLE} {DIR_PERMISSION}: HTTP {st}')
+
+    g = _find(req, 'groups', 'name', DIR_GROUP)
+    if not g:
+        st, g = req('core/groups/', 'POST', {'name': DIR_GROUP, 'is_superuser': False, 'roles': [rpk],
+                                             'attributes': dict(DIR_HIDDEN_ATTRS)})
+        if st != 201 or not (g or {}).get('pk'):
+            raise RuntimeError(f'could not create the group {DIR_GROUP}: HTTP {st}')
+    elif (g.get('is_superuser') or [str(r) for r in (g.get('roles') or [])] != [str(rpk)]
+          or any((g.get('attributes') or {}).get(k) != v for k, v in DIR_HIDDEN_ATTRS.items())):
+        attrs = g.get('attributes') if isinstance(g.get('attributes'), dict) else {}
+        st, _ = req(f'core/groups/{g["pk"]}/', 'PATCH', {'is_superuser': False, 'roles': [rpk],
+                                                          'attributes': {**attrs, **DIR_HIDDEN_ATTRS}})
+        if st not in (200, 204):
+            raise RuntimeError(f'could not reset the group {DIR_GROUP}: HTTP {st}')
+
+    u = _find(req, 'users', 'username', DIR_USER)
+    if not u:
+        # No password is ever set: the API token is the account's only credential.
+        st, u = req('core/users/', 'POST', {
+            'username': DIR_USER, 'name': 'MeshRelay directory sync (read-only)', 'is_active': True,
+            'type': 'service_account', 'path': 'goauthentik.io/service-accounts', 'groups': [g['pk']]})
+        if st != 201 or not (u or {}).get('pk'):
+            raise RuntimeError(f'could not create the Authentik user {DIR_USER}: HTTP {st}')
+    if ([str(x) for x in (u.get('groups') or [])] != [str(g['pk'])] or not u.get('is_active', True)
+            or u.get('type') != 'service_account'):
+        st, _ = req(f'core/users/{u["pk"]}/', 'PATCH', {'groups': [g['pk']], 'is_active': True,
+                                                         'type': 'service_account'})
+        if st not in (200, 204):
+            raise RuntimeError(f'could not reset {DIR_USER}: HTTP {st}')
+
+    # Never PATCH this token: Authentik's token update gives the token to whoever makes the call
+    # (seen on 2026.8.5), so an admin "fix" would turn it into an ADMIN token. Anything off about it
+    # means delete and create again.
+    st, tok = req(f'core/tokens/{DIR_TOKEN_ID}/')
+    if st == 200 and ((tok or {}).get('user') != u['pk'] or tok.get('intent') != 'api'
+                      or tok.get('expiring') is not False):
+        st, _ = req(f'core/tokens/{DIR_TOKEN_ID}/', 'DELETE')
+        if st not in (200, 204, 404):
+            raise RuntimeError(f'could not replace the API token {DIR_TOKEN_ID}: HTTP {st}')
+        st = 404
+    if st == 404:
+        st, tok = req('core/tokens/', 'POST', {
+            'identifier': DIR_TOKEN_ID, 'intent': 'api', 'user': u['pk'], 'expiring': False,
+            'description': 'MeshRelay directory sync (read-only: view users)'})
+        if st != 201:
+            raise RuntimeError(f'could not create the API token {DIR_TOKEN_ID}: HTTP {st}')
+    elif st != 200:
+        raise RuntimeError(f'could not read the API token {DIR_TOKEN_ID}: HTTP {st}')
+    st, res = req(f'core/tokens/{DIR_TOKEN_ID}/view_key/')
+    key = (res or {}).get('key') if st == 200 else ''
+    if not key or any(c <= ' ' or c > '~' for c in key):
+        raise RuntimeError(f'could not read the API token {DIR_TOKEN_ID}: HTTP {st}')
+    # The key read must still belong to the read-only account.
+    st, tok = req(f'core/tokens/{DIR_TOKEN_ID}/')
+    if st != 200 or (tok or {}).get('user') != u['pk'] or tok.get('intent') != 'api':
+        raise RuntimeError(f'the API token {DIR_TOKEN_ID} does not belong to {DIR_USER}')
+    return key
+
+
+def remove_directory_account(req):
+    """Token, account, group and role, in that order. Returns (removed, still there)."""
+    removed, left = [], []
+
+    def note(name, st):
+        if st in (200, 204):
+            removed.append(name)
+        elif st != 404:
+            left.append(f'{name} (HTTP {st})')
+
+    st, _ = req(f'core/tokens/{DIR_TOKEN_ID}/', 'DELETE')
+    note(DIR_TOKEN_ID, st)
+    for kind, field, name in (('users', 'username', DIR_USER), ('groups', 'name', DIR_GROUP)):
+        x = _find(req, kind, field, name)
+        if x:
+            st, _ = req(f'core/{kind}/{x["pk"]}/', 'DELETE')
+            note(name, st)
+    role = _first(req, f'rbac/roles/?name={urllib.parse.quote(DIR_ROLE)}', 'name', DIR_ROLE)
+    if role:
+        st, _ = req(f'rbac/roles/{role["pk"]}/', 'DELETE')
+        note(DIR_ROLE, st)
+    return removed, left
+
+
+def _results(req, path, what):
+    st, res = req(path)
+    if st != 200:
+        raise RuntimeError(f'could not read {what}: HTTP {st}')
+    return (res or {}).get('results', [])
+
+
+def _oidc_parts(req):
+    """(authorization flow, invalidation flow, signing key, scope mappings) for the provider. The
+    flows are picked the way _ensure_authentik_meshrelay_app picks them (implicit consent; the
+    invalidation flow that is not the provider one). Raises when a part is missing: without a
+    signing key Authentik signs HS256, which MeshRelay refuses (it checks RS256 with the JWKS)."""
+    flows = _results(req, 'flows/instances/?designation=authorization&ordering=slug', 'the flows')
+    flow = next((f['pk'] for f in flows if 'implicit' in f.get('slug', '')), flows[0]['pk'] if flows else None)
+    inv = _results(req, 'flows/instances/?designation=invalidation', 'the flows')
+    inv_flow = next((f['pk'] for f in inv if 'provider' not in f.get('slug', '')), inv[0]['pk'] if inv else None)
+    if not flow or not inv_flow:
+        raise RuntimeError('Authentik has no authorization or invalidation flow')
+    certs = _results(req, 'crypto/certificatekeypairs/?has_key=true&ordering=name&page_size=50', 'the signing keys')
+    key = next((c['pk'] for c in certs if 'authentik' in (c.get('name') or '').lower()
+                and 'self-signed' in (c.get('name') or '').lower()), certs[0]['pk'] if certs else None)
+    if not key:
+        raise RuntimeError('Authentik has no signing key (tokens would be HS256, which MeshRelay refuses)')
+    maps = _results(req, 'propertymappings/provider/scope/?ordering=scope_name&page_size=50', 'the scope mappings')
+    scopes = []
+    for name in OIDC_SCOPES:
+        # Authentik's own mapping first (a custom one may reuse the scope name)
+        m = (next((m for m in maps if m.get('managed') == f'goauthentik.io/providers/oauth2/scope-{name}'), None)
+             or next((m for m in maps if m.get('scope_name') == name), None))
+        if not m:
+            raise RuntimeError(f'Authentik has no scope mapping for {name}')
+        scopes.append(m['pk'])
+    return flow, inv_flow, key, scopes
+
+
+def ensure_oidc_app(req, redirect):
+    """The dashboard's OAuth2/OpenID provider OIDC_PROVIDER and its application OIDC_SLUG
+    (idempotent): confidential client, `redirect` as the one strict redirect URI, grant type
+    authorization_code, a signing key (RS256), the openid/email/profile scopes, subject mode left at
+    Authentik's default (hashed user ID). Created once and kept: a re-run never makes a new
+    provider and never rotates the client secret; it only puts back what is off (a new callback
+    after a domain change, say). `req(path, method='GET', data=None)` -> (status, json). Returns
+    {'client_id', 'secret'}; raises with a short reason (never the secret)."""
+    q = urllib.parse.quote
+    flow, inv_flow, key, scopes = _oidc_parts(req)
+    want_uris = [{'matching_mode': 'strict', 'url': redirect}]
+    pk = None
+    app_st, app = req(f'core/applications/{OIDC_SLUG}/')
+    if app_st == 200 and (app or {}).get('provider'):
+        pk = app['provider']
+    elif app_st not in (200, 404):
+        raise RuntimeError(f'could not read the application {OIDC_SLUG}: HTTP {app_st}')
+    prov = None
+    if pk is not None:
+        st, prov = req(f'providers/oauth2/{pk}/')
+        if st != 200:
+            prov, pk = None, None           # the app points at a provider that is not an OAuth2 one
+    if prov is None:
+        prov = _first(req, f'providers/oauth2/?name={q(OIDC_PROVIDER)}', 'name', OIDC_PROVIDER)
+        if prov:
+            st, prov = req(f'providers/oauth2/{prov["pk"]}/')
+            if st != 200:
+                raise RuntimeError(f'could not read the provider {OIDC_PROVIDER}: HTTP {st}')
+    if prov is None:
+        st, prov = req('providers/oauth2/', 'POST', {
+            'name': OIDC_PROVIDER, 'authorization_flow': flow, 'invalidation_flow': inv_flow,
+            'client_type': 'confidential', 'redirect_uris': want_uris, 'grant_types': list(OIDC_GRANT_TYPES),
+            'signing_key': key, 'property_mappings': scopes})
+        if st != 201 or not (prov or {}).get('pk'):
+            raise RuntimeError(f'could not create the provider {OIDC_PROVIDER}: HTTP {st}')
+    else:
+        # Put back only what is off. client_id and client_secret are never sent, so they stay.
+        fix = {}
+        uris = [{'matching_mode': u.get('matching_mode'), 'url': u.get('url')} for u in (prov.get('redirect_uris') or [])
+                if isinstance(u, dict)]
+        if uris != want_uris:
+            fix['redirect_uris'] = want_uris
+        if prov.get('client_type') != 'confidential':
+            fix['client_type'] = 'confidential'
+        if 'authorization_code' not in (prov.get('grant_types') or []):
+            fix['grant_types'] = list(OIDC_GRANT_TYPES)
+        if not prov.get('signing_key'):
+            fix['signing_key'] = key
+        have = [str(x) for x in (prov.get('property_mappings') or [])]
+        if any(str(s) not in have for s in scopes):
+            fix['property_mappings'] = list(prov.get('property_mappings') or []) + [s for s in scopes if str(s) not in have]
+        if not prov.get('authorization_flow'):
+            fix['authorization_flow'] = flow
+        if not prov.get('invalidation_flow'):
+            fix['invalidation_flow'] = inv_flow
+        if fix:
+            st, _ = req(f'providers/oauth2/{prov["pk"]}/', 'PATCH', fix)
+            if st not in (200, 204):
+                raise RuntimeError(f'could not update the provider {OIDC_PROVIDER}: HTTP {st}')
+    pk = prov['pk']
+
+    # No policy or group binding on this application: anyone may start a sign-in. MeshRelay decides
+    # the role from the groups in the token and refuses an account that has none. The console's
+    # access converge (app.py _ensure_app_access_policies) keeps it open too, for the phone setup
+    # page's sign-in. (The forward-auth application in front of the dashboard host still decides
+    # who reaches the dashboard at all.)
+    # meta_launch_url blank://blank keeps it off the users' Authentik launcher, like webodm-oidc.
+    if app_st == 404:
+        st, _ = req('core/applications/', 'POST', {'name': OIDC_APP, 'slug': OIDC_SLUG, 'provider': pk,
+                                                   'meta_launch_url': 'blank://blank'})
+        if st != 201:
+            raise RuntimeError(f'could not create the application {OIDC_SLUG}: HTTP {st}')
+    elif str((app or {}).get('provider')) != str(pk):
+        st, _ = req(f'core/applications/{OIDC_SLUG}/', 'PATCH', {'provider': pk})
+        if st not in (200, 204):
+            raise RuntimeError(f'could not link the application {OIDC_SLUG}: HTTP {st}')
+
+    st, prov = req(f'providers/oauth2/{pk}/')
+    client_id = (prov or {}).get('client_id') if st == 200 else ''
+    secret = (prov or {}).get('client_secret') if st == 200 else ''
+    if not client_id or not _OIDC_CLIENT_ID_RE.fullmatch(client_id):
+        raise RuntimeError(f'could not read the client ID of {OIDC_PROVIDER}: HTTP {st}')
+    if not secret or any(c <= ' ' or c > '~' for c in secret):
+        raise RuntimeError(f'could not read the client secret of {OIDC_PROVIDER}: HTTP {st}')
+    return {'client_id': client_id, 'secret': secret}
+
+
+def remove_oidc_app(req):
+    """Application, then provider. Returns (removed, still there)."""
+    removed, left = [], []
+
+    def note(name, st):
+        if st in (200, 204):
+            removed.append(name)
+        elif st != 404:
+            left.append(f'{name} (HTTP {st})')
+
+    st, app = req(f'core/applications/{OIDC_SLUG}/')
+    pk = (app or {}).get('provider') if st == 200 else None
+    st, _ = req(f'core/applications/{OIDC_SLUG}/', 'DELETE')
+    note(OIDC_SLUG, st)
+    if pk is None:
+        prov = _first(req, f'providers/oauth2/?name={urllib.parse.quote(OIDC_PROVIDER)}', 'name', OIDC_PROVIDER)
+        pk = (prov or {}).get('pk')
+    if pk is not None:
+        st, _ = req(f'providers/oauth2/{pk}/', 'DELETE')
+        note(OIDC_PROVIDER, st)
+    return removed, left
+
+
+def _ak_requester(ctx, settings):
+    """req(path, method, data) bound to this box's Authentik, or None. Tests hand in their own
+    Authentik as ctx['meshrelay_ak_request'] (same pattern as meshrelay_fetch)."""
+    base, headers = _ak(ctx, settings)
+    if not base:
+        return None
+    fake = ctx.get('meshrelay_ak_request')
+    if fake:
+        return lambda path, method='GET', data=None: fake(path, method, data)
+    return lambda path, method='GET', data=None: _ak_http(base, headers, path, method, data)
+
+
+def directory_url(ctx, settings):
+    """The Authentik address MeshRelay (a host process) reads users from, or ''.
+    Authentik on this box: its loopback HTTP port (MeshRelay allows http:// on loopback only), so
+    it works with or without a domain and needs no certificate. Authentik on another server: its
+    public https name, which has a Let's Encrypt certificate, so only with a domain."""
+    api = (ctx['_get_authentik_api_url'](settings) if ctx.get('_get_authentik_api_url')
+           else 'http://127.0.0.1:9090').rstrip('/')
+    if _DIR_URL_RE.fullmatch(api) and api.startswith('http://'):
+        return api
+    if (settings.get('fqdn') or '').strip() and ctx.get('_get_service_domain') and ctx.get('_pub_hostport'):
+        url = 'https://' + ctx['_pub_hostport'](ctx['_get_service_domain'](settings, 'authentik'))
+        if _DIR_URL_RE.fullmatch(url):
+            return url
+    return ''
+
+
+def directory_version_ok(settings, tag):
+    """True when MeshRelay `tag` has the directory sync (or the test-box override is set)."""
+    t, want = _tpv.version_tuple(tag), _tpv.version_tuple(DIR_MIN_VERSION)
+    return bool(t and t >= want) or (settings or {}).get(DIR_ANY_VERSION_KEY) is True
+
+
+def directory_status(settings, tag):
+    """The one line the MeshRelay page shows."""
+    if (settings or {}).get(DIR_KEY):
+        return DIR_STATUS_ON
+    if tag and not directory_version_ok(settings, tag):
+        return DIR_STATUS_OLD
+    return DIR_STATUS_OFF
+
+
+def _token_file_state(ctx, path=DIR_TOKEN_PATH):
+    """'<type> <owner> <mode>' of a secret file without following a link, '' when it is not there."""
+    r = _priv(ctx, ['stat', '-c', '%F %U %a', path], check=False)
+    return (r.stdout or '').strip() if r.returncode == 0 else ''
+
+
+def _token_file_holds(ctx, token, path=DIR_TOKEN_PATH):
+    if _token_file_state(ctx, path) not in (f'regular file {RUN_USER} 600',):
+        return False
+    try:
+        return ctx['_read_priv'](path).strip() == token
+    except Exception:
+        return False
+
+
+def _write_token_file(ctx, token, path=DIR_TOKEN_PATH):
+    """Put a secret (the directory token, the sign-on client secret) in place: a temp file next to
+    it, created 600 by root, given to `ptt` without following a link, then renamed over the old one.
+    The folder is root-owned 711: `ptt` reaches the file but cannot list or change the folder. The
+    secret goes only into the write itself (the broker logs the path, never the content)."""
+    tmp = f'{DIR_SECRETS}/.{os.path.basename(path)}.new'
+    _priv(ctx, ['mkdir', '-p', DIR_SECRETS])
+    _priv(ctx, ['chown', '-h', 'root:root', DIR_SECRETS])
+    _priv(ctx, ['chmod', '711', DIR_SECRETS])
+    _priv(ctx, ['rm', '-f', tmp])
+    # atomic: the temp file is created 600 before the secret goes in (never a moment at 644)
+    ctx['_write_priv'](tmp, token + '\n', perm=0o600, atomic=True)
+    _priv(ctx, ['chown', '-h', f'{RUN_USER}:{RUN_USER}', tmp])
+    _priv(ctx, ['mv', '-f', tmp, path])
+
+
+def _remove_token_file(ctx, path=DIR_TOKEN_PATH):
+    _priv(ctx, ['rm', '-f', path, f'{DIR_SECRETS}/.{os.path.basename(path)}.new'], check=False)
+
+
+def _save_dir(ctx, value):
+    s = ctx['load_settings']()
+    if value:
+        s[DIR_KEY] = value
+    else:
+        s.pop(DIR_KEY, None)
+    ctx['save_settings'](s)
+
+
+def directory_setup(ctx, plog, tag):
+    """Set up (idempotently) the directory connection for MeshRelay `tag`. Returns {'url': ...}
+    for the unit, or None. Never raises: the directory sync is optional, and Deploy and Update go
+    on without it."""
+    s = ctx['load_settings']()
+    try:
+        if not directory_version_ok(s, tag):
+            plog(f"  Directory connection: {DIR_STATUS_OLD} (this is {tag or 'an unknown version'}), skipped")
+            _save_dir(ctx, None)
+            return None
+        req = _ak_requester(ctx, s)
+        if not req:
+            plog("  Directory connection: no Authentik on this box, skipped")
+            _remove_token_file(ctx)
+            _save_dir(ctx, None)
+            return None
+        url = directory_url(ctx, s)
+        if not url:
+            plog("  Directory connection: Authentik runs on another server and this box has no domain, "
+                 "so MeshRelay cannot reach it over https; skipped")
+            _save_dir(ctx, None)
+            return None
+        token = ensure_directory_token(req)
+        if _token_file_holds(ctx, token):
+            plog(f"✓ Directory connection: {DIR_USER} (view users only), token file unchanged")
+        else:
+            _write_token_file(ctx, token)
+            if _token_file_state(ctx) != f'regular file {RUN_USER} 600':
+                raise RuntimeError('the token file is not a 600 file owned by ptt after the write')
+            plog(f"✓ Directory connection: {DIR_USER} (view users only), token file written")
+        del token
+        _save_dir(ctx, {'url': url})
+        plog("  MeshRelay > Directory sync stays off until a super admin ticks Enabled")
+        return {'url': url}
+    except Exception as e:
+        _LOG.error('MeshRelay directory connection failed: %s', e)
+        plog(f"⚠ Directory connection not set up: {str(e)[:160]}")
+        prev = s.get(DIR_KEY)
+        try:
+            kept = bool(prev) and _token_file_state(ctx) == f'regular file {RUN_USER} 600'
+        except Exception:
+            kept = False
+        if kept:
+            plog("  the connection from the last deploy stays in place")
+            return {'url': prev.get('url', '')} if _DIR_URL_RE.fullmatch(prev.get('url', '')) else None
+        try:
+            _save_dir(ctx, None)
+        except Exception:
+            pass
+        return None
+
+
+def _apply_directory_to_unit(ctx, directory):
+    """Update: put the directory lines into the installed unit (or take them out). True when the
+    unit changed (the caller restarts the service anyway)."""
+    old = ctx['_read_priv'](UNIT_PATH)
+    new = unit_with_directory_env(old, directory)
+    if new is None or new == old:
+        return False
+    ctx['_write_priv'](UNIT_PATH, new, perm=0o644)
+    _priv(ctx, ['systemctl', 'daemon-reload'])
+    return True
+
+
+def directory_remove(ctx, settings):
+    """Uninstall: token file, then the Authentik token, account, group and role. Steps for the log."""
+    steps = []
+    _remove_token_file(ctx)
+    steps.append('Directory connection token file deleted')
+    try:
+        req = _ak_requester(ctx, settings)
+        if req:
+            removed, left = remove_directory_account(req)
+            if removed:
+                steps.append(f'Directory connection removed from Authentik: {", ".join(removed)}')
+            if left:
+                steps.append(f'Directory connection: could not remove {", ".join(left)}')
+    except Exception as e:
+        _LOG.error('MeshRelay directory cleanup failed: %s', e)
+        steps.append('Directory connection cleanup in Authentik skipped, see the console log')
+    return steps
+
+
+# ── dashboard single sign-on (OIDC client of Authentik) ──────────────────────
+
+def oidc_urls(ctx, settings):
+    """(issuer, callback) for dashboard sign-on, or ('', '') without a domain. Both are public
+    https names: the issuer must equal the `iss` Authentik puts in the tokens, which it builds
+    from the name the browser used, and the callback is where the browser comes back to."""
+    if not ((settings.get('fqdn') or '').strip() and ctx.get('_get_service_domain') and ctx.get('_pub_hostport')):
+        return '', ''
+    ak = ctx['_pub_hostport'](ctx['_get_service_domain'](settings, 'authentik'))
+    mr = ctx['_pub_hostport'](ctx['_get_service_domain'](settings, 'meshrelay'))
+    issuer = f'https://{ak}/application/o/{OIDC_SLUG}/' if ak else ''
+    redirect = f'https://{mr}{OIDC_CALLBACK}' if mr else ''
+    if not (_OIDC_ISSUER_RE.fullmatch(issuer) and _OIDC_REDIRECT_RE.fullmatch(redirect)):
+        return '', ''
+    return issuer, redirect
+
+
+def _save_oidc(ctx, value):
+    s = ctx['load_settings']()
+    if value:
+        s[OIDC_KEY] = value
+    else:
+        s.pop(OIDC_KEY, None)
+    ctx['save_settings'](s)
+
+
+def oidc_setup(ctx, plog, tag):
+    """Set up (idempotently) dashboard sign-on for MeshRelay `tag`. Returns {'issuer', 'client_id',
+    'redirect'} for the unit, or None (the dashboard keeps its password login). Never raises:
+    Deploy and Update go on without it."""
+    s = ctx['load_settings']()
+    try:
+        if s.get(OIDC_AUTO_KEY) is False:
+            plog(f"  Dashboard sign-on: switched off in settings ({OIDC_AUTO_KEY}), skipped")
+            _remove_token_file(ctx, OIDC_SECRET_PATH)
+            _save_oidc(ctx, None)
+            return None
+        if not directory_version_ok(s, tag):
+            plog(f"  Dashboard sign-on: needs MeshRelay {DIR_MIN_VERSION} or later "
+                 f"(this is {tag or 'an unknown version'}), skipped")
+            _remove_token_file(ctx, OIDC_SECRET_PATH)
+            _save_oidc(ctx, None)
+            return None
+        req = _ak_requester(ctx, s)
+        if not req:
+            plog("  Dashboard sign-on: no Authentik on this box, skipped")
+            _remove_token_file(ctx, OIDC_SECRET_PATH)
+            _save_oidc(ctx, None)
+            return None
+        issuer, redirect = oidc_urls(ctx, s)
+        if not issuer:
+            plog("  Dashboard sign-on: needs a domain (Authentik's public https name), skipped")
+            _remove_token_file(ctx, OIDC_SECRET_PATH)
+            _save_oidc(ctx, None)
+            return None
+        got = ensure_oidc_app(req, redirect)
+        if _token_file_holds(ctx, got['secret'], OIDC_SECRET_PATH):
+            plog(f"✓ Dashboard sign-on: Authentik application {OIDC_SLUG}, secret file unchanged")
+        else:
+            _write_token_file(ctx, got['secret'], OIDC_SECRET_PATH)
+            if _token_file_state(ctx, OIDC_SECRET_PATH) != f'regular file {RUN_USER} 600':
+                raise RuntimeError('the secret file is not a 600 file owned by ptt after the write')
+            plog(f"✓ Dashboard sign-on: Authentik application {OIDC_SLUG}, secret file written")
+        oidc = {'issuer': issuer, 'client_id': got['client_id'], 'redirect': redirect}
+        del got
+        _save_oidc(ctx, oidc)
+        plog(f"  Members of '{OIDC_SUPER_ADMIN_GROUPS}' sign in to the dashboard as super admin (Sign in with SSO)")
+        return oidc
+    except Exception as e:
+        _LOG.error('MeshRelay dashboard sign-on failed: %s', e)
+        plog(f"⚠ Dashboard sign-on not set up: {str(e)[:160]}")
+        prev = s.get(OIDC_KEY)
+        try:
+            kept = bool(prev) and _token_file_state(ctx, OIDC_SECRET_PATH) == f'regular file {RUN_USER} 600'
+            if kept:
+                oidc_env_lines(prev)            # raises when the saved values are not safe
+        except Exception:
+            kept = False
+        if kept:
+            plog("  the sign-on from the last deploy stays in place")
+            return {k: prev.get(k, '') for k in ('issuer', 'client_id', 'redirect')}
+        try:
+            _save_oidc(ctx, None)
+        except Exception:
+            pass
+        return None
+
+
+def _apply_oidc_to_unit(ctx, oidc):
+    """Update: put the sign-on lines into the installed unit (or take them out). True when the unit
+    changed (the caller restarts the service anyway)."""
+    old = ctx['_read_priv'](UNIT_PATH)
+    new = unit_with_oidc_env(old, oidc)
+    if new is None or new == old:
+        return False
+    ctx['_write_priv'](UNIT_PATH, new, perm=0o644)
+    _priv(ctx, ['systemctl', 'daemon-reload'])
+    return True
+
+
+def oidc_remove(ctx, settings):
+    """Uninstall: the secret file, then the Authentik application and provider. Steps for the log."""
+    steps = []
+    _remove_token_file(ctx, OIDC_SECRET_PATH)
+    steps.append('Dashboard sign-on secret file deleted')
+    try:
+        req = _ak_requester(ctx, settings)
+        if req:
+            removed, left = remove_oidc_app(req)
+            if removed:
+                steps.append(f'Dashboard sign-on removed from Authentik: {", ".join(removed)}')
+            if left:
+                steps.append(f'Dashboard sign-on: could not remove {", ".join(left)}')
+    except Exception as e:
+        _LOG.error('MeshRelay sign-on cleanup failed: %s', e)
+        steps.append('Dashboard sign-on cleanup in Authentik skipped, see the console log')
+    return steps
+
+
 # ── deploy / update / rollback / uninstall ───────────────────────────────────
 
 def deploy_validate(data):
@@ -829,8 +1628,11 @@ def deploy(ctx, job, params):
         if prob:
             raise RuntimeError(prob)
         plog("📡 Step 4/7 — Service")
+        directory = directory_setup(ctx, plog, RELEASE['tag'])
+        oidc = oidc_setup(ctx, plog, RELEASE['tag'])
         ctx['_write_priv'](UNIT_PATH, unit_text(_selinux_enforcing(),
-                                                transcribe_env=not config_sets_transcribe_dir(read_config(ctx))),
+                                                transcribe_env=not config_sets_transcribe_dir(read_config(ctx)),
+                                                directory=directory, oidc=oidc),
                            perm=0o644)
         _priv(ctx, ['systemctl', 'daemon-reload'])
         _priv(ctx, ['systemctl', 'enable', UNIT])
@@ -965,6 +1767,20 @@ def _rearm_jail(ctx, plog):
         plog("⚠ Phone-login jail could not be refreshed, see the console log")
 
 
+def _refresh_caddy(ctx, plog):
+    """After an Update or a Rollback: write the Caddyfile again, because the site block depends on
+    the installed version (the /enroll page, enroll_page_ok). Never fails the caller."""
+    try:
+        gen, reload_ = (ctx or {}).get('generate_caddyfile'), (ctx or {}).get('_caddy_reload')
+        if not (gen and reload_):
+            return
+        gen(ctx['load_settings']())
+        reload_(plog)
+    except Exception as e:
+        _LOG.error('MeshRelay Caddy refresh after an update or rollback failed: %s', e, exc_info=True)
+        plog("⚠ Caddy could not be refreshed, see the console log")
+
+
 def update(ctx, plog=None, release=None):
     """Install the pinned release over the running one: back up binary and web, swap,
     restart, check health, and put the backup back if the check fails. The data folder
@@ -1005,6 +1821,18 @@ def update(ctx, plog=None, release=None):
         _priv(ctx, ['chmod', '755', BIN_PATH])
         _priv(ctx, ['rm', '-rf', WEB_DIR])
         _install_tree(ctx, web_root, WEB_DIR)
+        try:
+            _apply_directory_to_unit(ctx, directory_setup(ctx, plog, rel['tag']))
+        except Exception as e:
+            # the directory sync is optional: the update goes on with the unit as it was
+            _LOG.error('MeshRelay directory lines not written to the unit: %s', e)
+            plog("⚠ Directory connection not written to the service, see the console log")
+        try:
+            _apply_oidc_to_unit(ctx, oidc_setup(ctx, plog, rel['tag']))
+        except Exception as e:
+            # sign-on is optional: the dashboard keeps its password login
+            _LOG.error('MeshRelay sign-on lines not written to the unit: %s', e)
+            plog("⚠ Dashboard sign-on not written to the service, see the console log")
         _priv(ctx, ['systemctl', 'start', UNIT])
         ok, why = False, ''
         for _ in range(15):
@@ -1028,6 +1856,7 @@ def update(ctx, plog=None, release=None):
                    'from=%s to=%s NOT VETTED (vetted %s)' % (old, rel['tag'], RELEASE.get('tag') or '?'))
         plog(f"✅ MeshRelay updated to {rel['tag']}")
         _rearm_jail(ctx, plog)
+        _refresh_caddy(ctx, plog)
         return {'success': True}
     except Exception as e:
         plog(f"✗ Update failed: {str(e)[:300]}")
@@ -1142,6 +1971,8 @@ def rollback(ctx, plog=None):
         ctx['save_settings'](s)
     _audit(ctx, 'meshrelay_rollback', 'tag=%s' % (prev or ''))
     plog("↩ Rolled back to the previous version")
+    if prev:
+        _refresh_caddy(ctx, plog)
 
 
 def uninstall(ctx, job, params):
@@ -1153,6 +1984,9 @@ def uninstall(ctx, job, params):
     steps.append('Service stopped and removed')
     ctx['_fw_remove'](PTT_PORT, 'udp')
     steps.append(f'UDP {PTT_PORT} closed')
+    s = ctx['load_settings']()
+    steps += directory_remove(ctx, s)
+    steps += oidc_remove(ctx, s)
     _priv(ctx, ['rm', '-rf', INSTALL_DIR], check=False)
     steps.append('Program files removed')
     if (params or {}).get('keep_data'):
@@ -1163,6 +1997,8 @@ def uninstall(ctx, job, params):
         steps.append('Data removed (users, recordings, TAK connection keys)')
     s = ctx['load_settings']()
     s.pop('meshrelay', None)
+    s.pop(DIR_KEY, None)
+    s.pop(OIDC_KEY, None)
     drop_first_password(s)
     ctx['save_settings'](s)
     ctx['generate_caddyfile'](s)        # the vhost goes: the module no longer detects as installed
@@ -1256,6 +2092,7 @@ def register(ctx):
         'name': 'MeshRelay',
         'description': 'Push-to-talk relay for the MeshRelay phone app',
         'icon': '📻',
+        'icon_url': '/static/logos/meshrelay-logo.png',
         'route': '/meshrelay',
         'template': 'meshrelay.html',
         'priority': 14,
@@ -1284,5 +2121,6 @@ def register(ctx):
         'requires_modules': ['authentik'],    # the dashboard is published only behind Authentik
         'ports': [f'{PTT_PORT}/udp'],   # the web port listens on 127.0.0.1 only (web_bind) + firewall deny rule
         'service_units': [UNIT],
-        'settings_keys': ['meshrelay', 'meshrelay_github_token', FIRST_PW_KEY, FIRST_PW_AT_KEY],
+        'settings_keys': ['meshrelay', 'meshrelay_github_token', FIRST_PW_KEY, FIRST_PW_AT_KEY,
+                          DIR_KEY, DIR_ANY_VERSION_KEY, OIDC_KEY, OIDC_AUTO_KEY],
     })

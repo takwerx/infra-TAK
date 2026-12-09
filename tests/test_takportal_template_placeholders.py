@@ -63,7 +63,7 @@ BUILT = {
 HEALTHY = {
     'AUTHENTIK_URL': 'http://authentik-server-1:9000',
     'AUTHENTIK_TOKEN': 'real-token',
-    'USERS_HIDDEN_PREFIXES': 'akadmin,webadmin,ak-',
+    'USERS_HIDDEN_PREFIXES': 'akadmin,webadmin,ak-,meshrelay-directory',
     'TAK_URL': 'https://tak.agency.gov:8443/Marti',
     'TAK_API_P12_PATH': './data/certs/webadmin.p12',   # the operator copied webadmin.p12 in
     'TAK_API_P12_PASSPHRASE': 'atakatak',
@@ -154,7 +154,7 @@ def test_merge_reseeds_the_placeholders_on_a_reset_file():
         assert out[k] == BUILT[k], k
     # A real-looking template default is not a placeholder, so it is not replaced; only our own
     # admin accounts are added to it (TAKPORTAL_REQUIRED_PREFIXES, operator decision 2026-10-21).
-    assert out['USERS_HIDDEN_PREFIXES'] == TEMPLATE['USERS_HIDDEN_PREFIXES'] + ',akadmin,webadmin'
+    assert out['USERS_HIDDEN_PREFIXES'] == TEMPLATE['USERS_HIDDEN_PREFIXES'] + ',akadmin,webadmin,meshrelay-directory'
 
 
 def test_merge_never_touches_a_real_operator_value():
