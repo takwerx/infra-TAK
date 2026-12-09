@@ -49,13 +49,14 @@ _FUNCS = [
     'update_apply', '_update_apply_start', '_update_apply_job', '_update_apply_run', '_update_status_write',
     '_update_status_read', '_update_set_step', 'update_status', '_git_fetch_retry', '_update_console_python', '_update_safe_extract',
     '_update_preflight_tree', '_update_clear_stale_git_locks', '_update_plain_git_error',
-    '_update_rollback_snapshot', '_console_rollback_snapshot', '_post_update_in_progress', '_detached_console_restart',
+    '_update_rollback_snapshot', '_console_rollback_snapshot', '_post_update_in_progress', '_post_update_lock_path', '_detached_console_restart',
     '_tag_version_tuple', '_main_commit_shas', '_select_latest_release_tag',
     '_fetch_latest_tag_name',
 ]
 _ASSIGNS = ['_UPDATE_PIP_TIMEOUT_S', '_UPDATE_RESTART_DELAY_S', '_UPDATE_RESTART_WAIT_S', '_UPDATE_REQ_CHECK_PY',
             '_UPDATE_TREE_CHECK_PY', '_UPDATE_TREE_CHECK_TIMEOUT_S', '_GIT_FETCH_TIMEOUTS_S', '_GIT_FETCH_PAUSE_S',
-            '_GIT_TRANSIENT_RE', '_ROLLBACK_SHA_RE', '_UPDATE_STATUS_PATH', '_UPDATE_BOOT_ID', '_UPDATE_JOB']
+            '_GIT_TRANSIENT_RE', '_ROLLBACK_SHA_RE', '_UPDATE_STATUS_PATH', '_UPDATE_BOOT_ID', '_UPDATE_JOB',
+            '_POST_UPDATE_STATE_DIR']
 
 
 def _lift(names=None, assigns=None):
@@ -196,7 +197,6 @@ class Box:
             'app': type('A', (), {'route': lambda self, *a, **k: (lambda f: f)})(),
         }
         src = SRC.replace("'/var/lib/takwerx-console/update-now.lock'", repr(str(self.update_lock)))
-        src = src.replace("'/tmp/takwerx-post-update.lock'", repr(str(self.post_lock)))
         src = re.sub(r"^@app\.route\(.*\)\n", '', src, flags=re.M)
         src = re.sub(r"^@login_required\n", '', src, flags=re.M)
         exec(compile(src, 'app.py', 'exec'), n)
@@ -205,6 +205,7 @@ class Box:
         n['_UPDATE_RESTART_DELAY_S'] = 0.1
         n['_UPDATE_RESTART_WAIT_S'] = 3
         n['_UPDATE_STATUS_PATH'] = str(self.root / 'update-now-status.json')
+        n['_post_update_lock_path'] = lambda *a, **k: str(self.post_lock)   # ops #1878: the lock's real home
         n.update(over)
         self._flask = flask_app
         return n

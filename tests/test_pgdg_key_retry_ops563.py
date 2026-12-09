@@ -112,6 +112,11 @@ def _setup_ns(curl_results, calls, sleeps, logs, apt=(True, '')):
         _PGDG_LIST='/etc/apt/sources.list.d/pgdg.list',
         _PGDG_APT_HOST='apt.postgresql.org',
         _sudo_wrap=lambda a: a,
+        PGDG_APT_KEY_FPR='B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8',
+        _key_primary_fprs=lambda k: ['B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8'],
+        _fpr_allowed=lambda got, allowed: bool(got) and len(got) == 1 and got[0] in allowed.split(),
+        _vendor_key_refusal=lambda label, exp, got: f'the {label} signing key changed ({got}, expected {exp})',
+        _pkg_install=lambda *a, **k: (True, ''),
         os=types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: False)),
     ), _curl(curl_results, calls))
     real_fetch = ns['_pgdg_key_fetch']
@@ -168,7 +173,26 @@ def test_apt_update_retries_a_network_blip_but_not_a_dead_repo():
 
 
 def test_remote_server_one_key_fetch_fails_on_http_errors_and_retries():
-    line = next(l for l in APP.splitlines() if "sudo curl" in l and '{_PGDG_KEY_URL} --output {_PGDG_KEYRING}' in l
-                and '_PGDG_REMOTE' not in l)
+    # ops #1872: the remote fetch is _vendor_apt_key_sh (a temp file, fingerprint checked, then put in place);
+    # it keeps every ops #563 flag, and _PGDG_REMOTE_SETUP_SH uses it.
+    line = _fn('_vendor_apt_key_sh')
     for flag in ('-fsSL', '--retry 3', '--retry-delay 5', '--retry-all-errors', '--connect-timeout 15'):
         assert flag in line, flag
+    assert "_vendor_apt_key_sh(_PGDG_KEY_URL, _PGDG_KEYRING, PGDG_APT_KEY_FPR" in APP
+
+
+def test_a_key_with_another_fingerprint_is_refused_and_nothing_is_written_ops1872():
+    calls, sleeps, logs = [], [], []
+    ns, writes = _setup_ns([(0, KEY)], calls, sleeps, logs)
+    ns['_key_primary_fprs'] = lambda k: ['0' * 40]
+    assert ns['_setup_pgdg_apt_source']() is False
+    assert writes == []
+    text = '\n'.join(logs)
+    assert 'PostgreSQL signing key changed' in text and 'FATAL' in text
+
+
+def test_an_unreadable_key_is_refused_too_ops1872():
+    calls, sleeps, logs = [], [], []
+    ns, writes = _setup_ns([(0, KEY)], calls, sleeps, logs)
+    ns['_key_primary_fprs'] = lambda k: None
+    assert ns['_setup_pgdg_apt_source']() is False and writes == []

@@ -26,6 +26,17 @@ def _code():
     return '\n'.join(l for l in text.splitlines() if not l.lstrip().startswith('#'))
 
 
+# ops #1958: the 10.5.0 integration branch (claude/dev-next) and `next` run the same checks as dev and main.
+ALLOWED_EXTRA_BRANCHES = {'claude/dev-next', 'next'}
+
+
+def _trigger_branches(trigger):
+    """The branch names in `on: <trigger>: branches: [a, b, ...]`."""
+    m = re.search(r'^  %s:\s*\n\s+branches:\s*\[([^\]]*)\]' % trigger, _code(), re.M)
+    assert m, f'{trigger}: has no branches: [...] list'
+    return [b.strip() for b in m.group(1).split(',') if b.strip()]
+
+
 def _concurrency():
     """The two keys under the top-level `concurrency:` block."""
     m = re.search(r'^concurrency:\s*\n((?:[ \t]+.*\n)+)', _code() + '\n', re.M)
@@ -66,6 +77,9 @@ def test_a_push_run_is_grouped_by_commit_not_by_branch():
 def test_only_the_concurrency_block_changed_meaning():
     """The jobs still run on both triggers (ops #691) and checks-ok still fails a cancelled job."""
     t = _code()
-    assert re.search(r'^  push:\s*\n\s+branches:\s*\[dev, main\]', t, re.M)
-    assert re.search(r'^  pull_request:\s*\n\s+branches:\s*\[dev, main\]', t, re.M)
+    for trigger in ('push', 'pull_request'):
+        branches = _trigger_branches(trigger)
+        assert {'dev', 'main'} <= set(branches), f'{trigger} must keep dev and main, got {branches}'
+        extra = set(branches) - {'dev', 'main'}
+        assert extra <= ALLOWED_EXTRA_BRANCHES, f'{trigger} runs on unexpected branches: {sorted(extra)}'
     assert '*" failure "*|*" cancelled "*' in t

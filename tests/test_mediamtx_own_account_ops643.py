@@ -61,7 +61,7 @@ def _const(name):
 def _ns(**extra):
     ns = {'os': os, 're': re}
     for c in ('_MEDIAMTX_EDITOR_UNIT', '_MEDIAMTX_EDITOR_HOME_DROPIN', '_MEDIAMTX_CONF_DIR',
-              '_MEDIAMTX_TRUSTED_PROXIES_KEY'):
+              '_MEDIAMTX_TRUSTED_PROXIES_KEY', '_MEDIAMTX_CUSTOM_CERT_DIR'):
         exec(f'{c} = {_const(c)}', ns)
     # the ops #643 constants block, as written
     a = APP.index("_MEDIAMTX_RUN_USER = 'mediamtx'")
@@ -289,6 +289,8 @@ def test_hand_over_files_mediamtx():
     exec(_fn('_mediamtx_hand_over_files'), ns)
     ns['_mediamtx_hand_over_files']('mediamtx')
     assert ['chown', '-R', 'mediamtx:mediamtx', '/opt/mediamtx-webeditor'] in calls
+    # ops #1933: its private copy of the custom certificate goes with it
+    assert ['chown', '-R', 'mediamtx:mediamtx', '/usr/local/etc/mediamtx-certs'] in calls
     assert ['chown', 'mediamtx:takwerx', '/usr/local/etc'] in calls
     assert ['chmod', '2775', '/usr/local/etc'] in calls
     singles = [c for c in calls if c[:2] == ['chown', '-h']]
