@@ -21,7 +21,7 @@ Patches the vanilla MediaMTX config editor Flask app to:
   1. Auto-authenticate via Authentik forward_auth headers (no local login page)
   2. Map vid_* LDAP groups to admin/viewer roles
   3. Viewers (vid_public, vid_private): only see Active Streams page at /viewer — same idea as TAK Portal regular user page
-  4. Admins (vid_admin, authentik Admins): full config editor + Stream Access at /stream-access
+  4. Admins (vid_admin, authentik Admins by default; MEDIAMTX_ADMIN_GROUPS sets others): full config editor + Stream Access at /stream-access
   5. Future: filter streams in /viewer by path-to-group mapping (vid_public vs vid_private determines which streams each user sees)
 """
 
@@ -71,7 +71,28 @@ TRUSTED_PROXIES = frozenset(
     if p.strip()
 ) or frozenset(_DEFAULT_TRUSTED.split(','))
 VID_GROUPS = ('vid_private', 'vid_public')
-ADMIN_GROUPS = frozenset({'authentik Admins'})
+DEFAULT_ADMIN_GROUP = 'authentik Admins'
+
+
+def _parse_group_list(raw, default):
+    """ops #1733: a comma list of Authentik group names, in order, no repeats.
+    A missing, empty or all-blank value gives `default`, so a box with no setting behaves as
+    it always did. A name is cut at the commas only; spaces inside a name are kept
+    ('authentik Admins')."""
+    out = []
+    for part in (raw or '').split(','):
+        name = part.strip()
+        if name and name not in out:
+            out.append(name)
+    return tuple(out) or tuple(default)
+
+
+# The groups whose members are admins of the stream site. infra-TAK writes
+# MEDIAMTX_ADMIN_GROUPS into the editor's unit (console MediaMTX page, field "Admin groups")
+# on deploy, "Patch web editor" and console start. Unset = 'authentik Admins' as before.
+# The FIRST name is the group the Stream Access "make admin" button adds a person to.
+ADMIN_GROUP_LIST = _parse_group_list(os.environ.get('MEDIAMTX_ADMIN_GROUPS'), (DEFAULT_ADMIN_GROUP,))
+ADMIN_GROUPS = frozenset(ADMIN_GROUP_LIST)
 VIEWER_GROUPS = frozenset({'vid_private', 'vid_public'})
 # The longest a link made by a viewer lasts (seconds). Admins may make links that never end.
 SHARE_LINK_VIEWER_MAX_SECONDS = 86400
@@ -1085,7 +1106,7 @@ start();
         if session.get('role') != 'admin':
             return jsonify({'error': 'Unauthorized'}), 403
         try:
-            ALL_TRACKED = list(VID_GROUPS) + ['authentik Admins']
+            ALL_TRACKED = list(VID_GROUPS) + list(ADMIN_GROUP_LIST)
             group_map = {}
             for gname in ALL_TRACKED:
                 try:
@@ -1096,7 +1117,7 @@ start();
                 except Exception:
                     pass
 
-            admin_group_pk = group_map.get('authentik Admins')
+            admin_group_pk = group_map.get(ADMIN_GROUP_LIST[0])
             HIDDEN_PREFIXES = ('ak-', 'adm_', 'nodered-')
             HIDDEN_EXACT = {'akadmin'}
             users = []
@@ -1113,7 +1134,7 @@ start();
                         gn = g.get('name', '')
                         if gn in group_map:
                             user_groups.append(gn)
-                        if gn == 'authentik Admins':
+                        if gn in ADMIN_GROUPS:
                             is_admin = True
                     users.append({
                         'pk': u['pk'],
@@ -1134,6 +1155,8 @@ start();
                 'available_groups': list(VID_GROUPS),
                 'group_pks': group_map,
                 'admin_group_pk': admin_group_pk,
+                'admin_group_name': ADMIN_GROUP_LIST[0],
+                'admin_group_names': list(ADMIN_GROUP_LIST),
             })
         except Exception as e:
             return jsonify({'error': str(e)[:200]}), 500
@@ -1662,6 +1685,8 @@ let allUsers = [];
 let groupPks = {};
 let availableGroups = [];
 let adminGroupPk = null;
+let adminGroupName = '';
+let adminGroupNames = [];
 let sortCol = 'username';
 let sortAsc = true;
 
@@ -1675,6 +1700,8 @@ async function loadUsers() {
     groupPks = data.group_pks;
     availableGroups = data.available_groups;
     adminGroupPk = data.admin_group_pk || null;
+    adminGroupName = data.admin_group_name || '';
+    adminGroupNames = data.admin_group_names || [];
     renderTable();
   } catch (err) {
     document.getElementById('content').innerHTML = '<div class="empty-state"><span class="material-symbols-outlined">error</span><p>Failed to load users: ' + esc(err.message) + '</p></div>';
@@ -1752,16 +1779,28 @@ function filterUsers() { renderTable(); }
 
 /* ── Role toggle ── */
 async function toggleRole(el, userPk, currentlyAdmin) {
-  if (!adminGroupPk) { toast('authentik Admins group not found','error'); return; }
+  if (!adminGroupPk) { toast((adminGroupName || 'The admin') + ' group not found in Authentik','error'); return; }
   try {
-    const resp = await fetch('/api/stream-access/toggle-group', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({user_pk:userPk, group_pk:adminGroupPk, action:currentlyAdmin?'remove':'add'})
-    });
-    const data = await resp.json();
-    if (!resp.ok || data.error) throw new Error(data.error||'API error');
     const u = allUsers.find(x => x.pk == userPk);
-    if (u) { u.role = currentlyAdmin ? 'viewer' : 'admin'; }
+    // Promote: add to the first admin group. Demote: take the person out of every admin group
+    // they are in, or they stay an admin through the others.
+    const targets = currentlyAdmin
+      ? adminGroupNames.filter(n => u && u.groups.includes(n) && groupPks[n]).map(n => groupPks[n])
+      : [adminGroupPk];
+    if (!targets.length) { throw new Error('No admin group found for this person'); }
+    for (const gp of targets) {
+      const resp = await fetch('/api/stream-access/toggle-group', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({user_pk:userPk, group_pk:gp, action:currentlyAdmin?'remove':'add'})
+      });
+      const data = await resp.json();
+      if (!resp.ok || data.error) throw new Error(data.error||'API error');
+    }
+    if (u) {
+      u.role = currentlyAdmin ? 'viewer' : 'admin';
+      if (currentlyAdmin) { u.groups = u.groups.filter(g => !adminGroupNames.includes(g)); }
+      else if (!u.groups.includes(adminGroupName)) { u.groups.push(adminGroupName); }
+    }
     renderTable();
     toast(currentlyAdmin ? 'Changed to Viewer' : 'Promoted to Admin', 'success');
   } catch (err) { toast('Failed: '+err.message,'error'); }

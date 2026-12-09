@@ -127,10 +127,6 @@ class Keytool:
     def aliases(self, path):
         return sorted(self.stores[path][1])
 
-    def _argv(self, cmd):
-        assert cmd.startswith('runuser -u tak -- keytool '), cmd
-        return self._opts(shlex.split(cmd[len('runuser -u tak -- '):].replace('2>&1', '')))
-
     def _opts(self, argv):
         opts, i = {}, 2
         while i < len(argv):
@@ -146,38 +142,62 @@ class Keytool:
             return None
         return self.stores[path][1]
 
-    def sh(self, argv):
+    BAD = 'keytool error: java.io.IOException: Keystore was tampered with, or password was incorrect'
+
+    def sh(self, argv, stdin=None):
+        """keytool as it really takes passwords on a pipe (JDK 17 probe, ops #1530): no
+        -storepass, it asks. A store: one line. A NEW store: the line twice. -importkeystore:
+        destination first (twice when new), then the source. A short input never fails a new
+        store, it just isn't made (exit 0)."""
         # _rotate_sh takes an argv list (ops #163), never a shell string
         assert isinstance(argv, list) and argv[0] == 'keytool', argv
+        assert not [a for a in argv if 'pass' in a.lower()], f'password option in argv: {argv}'
         self.cmds.append(argv)
+        lines = (stdin or '').split('\n')
+        nxt = iter(lines[:-1] if lines and lines[-1] == '' else lines)
         op, o = self._opts(argv)
-        assert op == '-list'
-        st = self._open(o['-keystore'], o['-storepass'])
-        if st is None:
-            return False, 'keytool error: java.io.IOException: Keystore was tampered with, or password was incorrect'
-        out = f'Keystore type: JKS\nKeystore provider: SUN\n\nYour keystore contains {len(st)} entries\n\n'
-        for a, p in st.items():
-            out += (f'Alias name: {a}\nCreation date: Oct 21, 2026\nEntry type: trustedCertEntry\n\n{p}'
-                    '\n\n*******************************************\n*******************************************\n\n\n')
-        return True, out
+        if op == '-list':
+            st = self._open(o['-keystore'], next(nxt, ''))
+            if st is None:
+                return False, self.BAD
+            out = f'Keystore type: JKS\nKeystore provider: SUN\n\nYour keystore contains {len(st)} entries\n\n'
+            for a, p in st.items():
+                out += (f'Alias name: {a}\nCreation date: Oct 21, 2026\nEntry type: trustedCertEntry\n\n{p}'
+                        '\n\n*******************************************\n*******************************************\n\n\n')
+            return True, 'Enter keystore password:  ' + out
+
+        def dest(path):
+            if path in self.stores:
+                return self._open(path, next(nxt, ''))
+            first, again = next(nxt, None), next(nxt, None)
+            if first is None or first != again:
+                return 'not made'
+            self.store(path, first, {})
+            return self.stores[path][1]
+
+        if op == '-importkeystore':
+            dst = dest(o['-destkeystore'])
+            if dst == 'not made':
+                return True, 'Too many failures - try later'
+            src = self._open(o['-srckeystore'], next(nxt, ''))
+            if src is None or dst is None or o['-srcalias'].lower() not in src:
+                return False, self.BAD
+            dst[o['-destalias'].lower()] = src[o['-srcalias'].lower()]
+            return True, 'Enter destination keystore password:  Enter source keystore password:  '
+        if op == '-import':
+            dst = dest(o['-keystore'])
+            if dst == 'not made':
+                return True, 'Too many failures - try later'
+            if dst is None:
+                return False, self.BAD
+            dst[o['-alias'].lower()] = pathlib.Path(o['-file']).read_text()
+            return True, 'Certificate was added to keystore'
+        raise AssertionError(f'unexpected keytool op {argv!r}')
 
     def run(self, cmd, desc=None, check=True):
+        # ops #1530: keytool never goes through the shell-string runner any more.
         self.cmds.append(cmd)
-        op, o = self._argv(cmd)
-        if op == '-importkeystore':
-            src = self._open(o['-srckeystore'], o['-srcstorepass'])
-            dst = self._open(o['-destkeystore'], o['-deststorepass'])
-            if src is None or dst is None or o['-srcalias'].lower() not in src:
-                return False
-            dst[o['-destalias'].lower()] = src[o['-srcalias'].lower()]
-            return True
-        if op == '-import':
-            dst = self._open(o['-keystore'], o['-deststorepass'])
-            if dst is None:
-                return False
-            dst[o['-alias'].lower()] = pathlib.Path(o['-file']).read_text()
-            return True
-        raise AssertionError(f'unexpected keytool op {cmd!r}')
+        raise AssertionError(f'keytool by a shell string: {cmd!r}')
 
 
 NEW_TS = '/opt/tak/certs/files/truststore-INT-CA-11.jks'
@@ -230,7 +250,7 @@ def test_the_root_already_in_the_new_store_is_not_copied_twice(ns, pki, tmp_path
     kt.store(PREV_TS, 'atakatak', {'root-ca': pki.pem['root-ca'], 'INT-CA-10': pki.pem['INT-CA-10']})
     _new_store(kt, pki)
     _carry(ns, kt, pki, tmp_path)
-    assert not [c for c in kt.cmds if '-srcalias root-ca' in c]
+    assert not [c for c in kt.cmds if '-srcalias root-ca' in shlex.join(c)]
     assert kt.aliases(NEW_TS) == ['int-ca-10', 'int-ca-11', 'root-ca']
 
 
@@ -325,8 +345,9 @@ def test_a_failed_copy_is_logged_with_its_live_certs(ns, pki, tmp_path):
     kt.store(PREV_TS, 'atakatak', {'root-ca': pki.pem['root-ca'], 'INT-CA-10': pki.pem['INT-CA-10'],
                                    'INT-CA-08': pki.pem['INT-CA-08']})
     _new_store(kt, pki)
-    real_run = kt.run
-    kt.run = lambda cmd, **kw: False if '-srcalias int-ca-08' in cmd else real_run(cmd, **kw)
+    real_sh = kt.sh
+    kt.sh = lambda argv, stdin=None: ((False, 'keytool error') if 'int-ca-08' in argv
+                                      else real_sh(argv, stdin))
     trusted, logs = _carry(ns, kt, pki, tmp_path, live={'int-ca-08': 82})
     assert any('Could not carry int-ca-08 forward' in m and '82 live client certs' in m for m in logs), logs
 
@@ -463,18 +484,34 @@ def test_rotate_sh_never_uses_a_shell():
             calls.append((argv, kw))
             return R()
 
-    sns = {'subprocess': Sub, '_rotate_tak_cert_argv': lambda a: ['runuser', '-u', 'tak', '--'] + a}
+    sns = {'subprocess': Sub,
+           '_rotate_tak_cert_argv': lambda a, stdin=False: ['runuser', '-u', 'tak', '--'] + a}
     exec(compile(_func('_rotate_sh'), 'app.py', 'exec'), sns)
-    assert sns['_rotate_sh'](['keytool', '-list', '-storepass', HOSTILE]) == (True, 'Alias name: x\n')
+    assert sns['_rotate_sh'](['keytool', '-list'], HOSTILE + '\n') == (True, 'Alias name: x\n')
     argv, kw = calls[0]
-    assert argv == ['runuser', '-u', 'tak', '--', 'keytool', '-list', '-storepass', HOSTILE]
+    assert argv == ['runuser', '-u', 'tak', '--', 'keytool', '-list']
+    assert kw['input'] == HOSTILE + '\n'
     assert not kw.get('shell')
     assert kw['stderr'] == subprocess.STDOUT
 
 
-def test_a_hostile_truststore_password_reaches_keytool_as_one_word(ns):
+def test_a_hostile_truststore_password_reaches_keytool_on_stdin_not_argv(ns):
+    """ops #1530: the password is one stdin line for keytool's prompt; argv has none."""
     seen = []
     ns['_rotate_truststore_entries']('/opt/tak/certs/files/truststore-INT-CA-10.jks', HOSTILE,
-                                     lambda argv: (seen.append(argv), (False, ''))[1])
-    assert seen == [['keytool', '-list', '-rfc', '-keystore', '/opt/tak/certs/files/truststore-INT-CA-10.jks',
-                     '-storepass', HOSTILE]]
+                                     lambda argv, stdin=None: (seen.append((argv, stdin)), (False, ''))[1])
+    assert seen == [(['keytool', '-list', '-rfc', '-keystore', '/opt/tak/certs/files/truststore-INT-CA-10.jks'],
+                     HOSTILE + '\n')]
+
+
+@pytest.mark.parametrize('container', [False, True])
+def test_stdin_reaches_the_container_only_with_docker_run_i(container):
+    """ops #1530: docker run forwards stdin only with -i; without stdin the argv is as before."""
+    cns = _cert_ns(container)
+    plain = cns['_rotate_tak_cert_argv'](['keytool', '-list'])
+    fed = cns['_rotate_tak_cert_argv'](['keytool', '-list'], stdin=True)
+    assert '-i' not in plain
+    if container:
+        assert fed == plain[:3] + ['-i'] + plain[3:]
+    else:
+        assert fed == plain == ['runuser', '-u', 'tak', '--', 'keytool', '-list']

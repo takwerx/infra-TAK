@@ -27,6 +27,8 @@ ops #821: the pin moves to v9.15.1. v9.13.0 rebased the image on node:26-alpine 
 closes the Brotli decoder CVE-2026-111497 that v9.12.1 (node:24) carried; v9.14.0 adds an AWS Elastic IP
 task that starts only when EIP_ALLOCATION_ID is set. v9.13.0 to v9.15.0 do not start (no libatomic, exit 127,
 dfpc-coe/media-infra#63); v9.15.1 installs it. Still an amd64 + arm64 index (2026-11-17).
+
+ops #1865: the pin moves to v9.16.0 (MediaMTX 1.22.1). Still an amd64 + arm64 index (2026-12-07).
 """
 
 import ast
@@ -43,7 +45,7 @@ def _func(name):
 
 
 def test_single_multiarch_pin():
-    assert "MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.15.1'" in APP
+    assert "MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.16.0'" in APP
     assert 'MEDIA_INFRA_MULTIARCH = True' in APP
     body = _func('_cloudtak_build_override_yml')
     assert 'media_image = MEDIA_INFRA_IMAGE' in body
@@ -61,7 +63,7 @@ def test_arm64_source_build_is_skipped_for_a_multiarch_pin():
         if isinstance(n, ast.FunctionDef) and n.name == '_cloudtak_build_arm64_media'))
     ran, logs = [], []
     ns = {'_host_arch': lambda: 'arm64', 'MEDIA_INFRA_MULTIARCH': True,
-          'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.15.1',
+          'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.16.0',
           'subprocess': types.SimpleNamespace(run=lambda *a, **k: ran.append(a))}
     exec(compile(src, 'app.py', 'exec'), ns)
     assert ns['_cloudtak_build_arm64_media']('/nonexistent', plog=logs.append) is False
@@ -95,3 +97,12 @@ def test_override_never_sets_the_elastic_ip_variable_ops821():
     unset in the CloudTAK override, so the task never runs on our boxes."""
     code = '\n'.join(l for l in APP.splitlines() if not l.lstrip().startswith('#'))
     assert 'EIP_ALLOCATION_ID' not in code
+
+
+def test_pin_is_mediamtx_1_22_1_or_newer_ops1865():
+    """media-infra v9.16.0 is the first image on MediaMTX 1.22.1: it carries the WebRTC audio reorder fix
+    (1.22.0 panicked on out-of-order or lost audio) and drops the ffmpeg and mbedtls3 versions v9.15.1 has
+    CVEs in. Fails on the v9.15.1 pin."""
+    pin = re.search(r"^MEDIA_INFRA_IMAGE = 'ghcr\.io/dfpc-coe/media-infra:v(\d+)\.(\d+)\.(\d+)'", APP, re.M)
+    assert pin, 'MEDIA_INFRA_IMAGE is not a plain vMAJOR.MINOR.PATCH tag'
+    assert tuple(int(x) for x in pin.groups()) >= (9, 16, 0)

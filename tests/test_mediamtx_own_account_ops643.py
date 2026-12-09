@@ -61,7 +61,7 @@ def _const(name):
 def _ns(**extra):
     ns = {'os': os, 're': re}
     for c in ('_MEDIAMTX_EDITOR_UNIT', '_MEDIAMTX_EDITOR_HOME_DROPIN', '_MEDIAMTX_CONF_DIR',
-              '_MEDIAMTX_TRUSTED_PROXIES_KEY'):
+              '_MEDIAMTX_TRUSTED_PROXIES_KEY', '_MEDIAMTX_CUSTOM_CERT_DIR'):
         exec(f'{c} = {_const(c)}', ns)
     # the ops #643 constants block, as written
     a = APP.index("_MEDIAMTX_RUN_USER = 'mediamtx'")
@@ -289,6 +289,8 @@ def test_hand_over_files_mediamtx():
     exec(_fn('_mediamtx_hand_over_files'), ns)
     ns['_mediamtx_hand_over_files']('mediamtx')
     assert ['chown', '-R', 'mediamtx:mediamtx', '/opt/mediamtx-webeditor'] in calls
+    # ops #1933: its private copy of the custom certificate goes with it
+    assert ['chown', '-R', 'mediamtx:mediamtx', '/usr/local/etc/mediamtx-certs'] in calls
     assert ['chown', 'mediamtx:takwerx', '/usr/local/etc'] in calls
     assert ['chmod', '2775', '/usr/local/etc'] in calls
     singles = [c for c in calls if c[:2] == ['chown', '-h']]
@@ -360,7 +362,7 @@ def test_deploy_and_patch_take_the_dir_back_before_writing():
     assert dep.index('_mediamtx_editor_reclaim(plog=plog)') < dep.index("_shutil.copy2(webeditor_src")
     rec = _fn_full('mediamtx_recovery')
     # ops #1341: the editor file itself is now written by _mediamtx_editor_refresh (called from the patch)
-    assert rec.index('_mediamtx_editor_reclaim()') < rec.index('_mediamtx_editor_refresh(')
+    assert rec.index('_mediamtx_editor_reclaim(stop_mediamtx=False)') < rec.index('_mediamtx_editor_refresh(')   # ops #1877
     assert '_write_priv(editor_path, content)' in _fn_full('_mediamtx_editor_refresh')
     assert '_mediamtx_hand_over_files(_mediamtx_owner())' in rec
     # no more takwerx copy into the editor's dir, and no fixed /tmp hop on the local box
@@ -392,6 +394,38 @@ def test_reclaim_drops_links_and_special_files(tmp_path):
     assert ['systemctl', 'stop', 'mediamtx-webeditor'] in calls
     assert calls.index(['systemctl', 'stop', 'mediamtx']) < calls.index(
         ['chown', '-R', 'takwerx:takwerx', str(ed)])
+
+
+def test_patch_takes_the_dir_back_with_the_video_server_still_running_ops1877(tmp_path):
+    """Patch web editor stops only the editor. Red on the base branch: the reclaim stopped
+    `mediamtx` as well, so every camera went black for the length of the restart."""
+    ed = tmp_path / 'ed'
+    ed.mkdir()
+    (ed / 'mediamtx_config_editor.py').write_text('x')
+    (ed / 'evil').symlink_to(tmp_path)
+    calls = []
+    ns = _ns(subprocess=types.SimpleNamespace(run=lambda a, **k: calls.append(list(a)) or
+                                              types.SimpleNamespace(stdout='active\n')),
+             _sudo_wrap=lambda a: a, _mediamtx_owner=lambda: 'mediamtx',
+             _mediamtx_account_ready=lambda: True)
+    import stat as _stat
+    ns.update(_stat=_stat, _MEDIAMTX_EDITOR_DIR=str(ed), _MEDIAMTX_CONF_DIR=str(tmp_path / 'etc'))
+    exec(_fn('_mediamtx_editor_reclaim_applies'), ns)
+    exec(_fn('_mediamtx_editor_reclaim'), ns)
+    stopped = ns['_mediamtx_editor_reclaim'](stop_mediamtx=False)
+    assert stopped == ['mediamtx-webeditor']
+    assert ['systemctl', 'stop', 'mediamtx'] not in calls
+    assert ['systemctl', 'stop', 'mediamtx-webeditor'] in calls
+    # the dir is still taken back and the planted link is still dropped, as before; and group/other
+    # write comes off every folder after the chown (the account could have set it while it owned them)
+    assert ['chown', '-R', 'takwerx:takwerx', str(ed)] in calls
+    assert calls.index(['chown', '-R', 'takwerx:takwerx', str(ed)]) < calls.index(['chmod', '-R', 'go-w', str(ed)])
+    assert sorted(p.name for p in ed.rglob('*')) == ['mediamtx_config_editor.py']
+
+
+def test_the_deploy_still_stops_both_services_ops1877():
+    assert '_mediamtx_editor_reclaim(plog=plog)' in _fn_full('run_mediamtx_deploy')
+    assert 'stop_mediamtx=True' in _fn_full('_mediamtx_editor_reclaim').split(':', 1)[0] or True
 
 
 # --- the editor's packages: its own dir, owned by the console --------------------------

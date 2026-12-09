@@ -131,6 +131,7 @@ def _route(tmp_path, files, installed, family='debian', container=False, deploym
             'UPLOAD_DIR': str(tmp_path),
             'upgrade_status': {'running': False}, 'upgrade_log': [],
             'TAK_PG_MAJOR': 18, 'TAK_GATE_MESSAGE': 'gate',
+            '_tak_staged_unsupported_message': lambda fedhub=False: None,  # ops #1816: the 5.9 stop has its own test file
             'load_settings': lambda: {},
             '_tak_is_container': lambda: container,
             '_distro_family': lambda: family,

@@ -104,9 +104,10 @@ class Box:
             box.events.append(('run', ' '.join(argv)))
             return types.SimpleNamespace(stdout='active\n', returncode=0)
 
-        def reclaim(plog=None):
+        def reclaim(plog=None, stop_mediamtx=True):
             box.events.append(('reclaim',))
-            return ['mediamtx-webeditor', 'mediamtx'] if migrated else []
+            # ops #1877: Patch web editor leaves the video server running
+            return (['mediamtx-webeditor', 'mediamtx'] if stop_mediamtx else ['mediamtx-webeditor']) if migrated else []
 
         def write_priv(path, content, mode='w', perm=None):
             box.events.append(('write', pathlib.Path(path).name))
@@ -169,6 +170,11 @@ class Box:
             '_mediamtx_remote_unit_prestart_sh': lambda u: '',     # ops #1504 (own test file)
             '_mediamtx_editor_trusted_proxies': lambda s, c: '',
             '_MEDIAMTX_TRUSTED_PROXIES_KEY': 'K', 'MEDIAMTX_ENSURE_OVERLAY_SCRIPT': ENSURE,
+            # ops #1733 (admin groups ride in the same unit; own test file): stand-ins that change nothing
+            '_unit_text_with_env': lambda t, k, v, quote=False: t,
+            '_mediamtx_editor_admin_groups': lambda s=None: 'authentik Admins',
+            '_mediamtx_admin_groups_remote_sh': lambda u, s=None: '',
+            '_MEDIAMTX_ADMIN_GROUPS_KEY': 'M',
             'MEDIAMTX_REMOTE_EP_PATCH_SCRIPT': '# patch\n', '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask',),
             '_mediamtx_editor_ensure_py_deps': lambda: (deps_ok, 'ok'),
             '_mediamtx_editor_remote_py_deps': lambda c: (True, 'ok'),
@@ -272,8 +278,9 @@ def test_a_needed_write_takes_the_old_path(tmp_path, monkeypatch, kw, what):
     out = box.patch()
     assert out['success'] is True
     assert box.kinds().count('reclaim') == 1, 'the folder is taken back exactly once'
-    assert out['mediamtx_stopped'] is True
-    assert 'MediaMTX was not stopped' not in out['message']
+    # ops #1877: the take-back stops the web editor only; the video server keeps running
+    assert out['mediamtx_stopped'] is False
+    assert 'MediaMTX was not stopped' in out['message']
     # the order that ops #643 depends on: take the folder back, THEN write into it
     first_write = box.kinds().index('write')
     assert box.kinds().index('reclaim') < first_write
@@ -307,7 +314,7 @@ def test_a_link_in_the_folder_takes_the_old_path_and_is_cleaned(tmp_path, monkey
     (box.ed / 'planted').symlink_to('/etc/hostname')
     out = box.patch()
     assert box.kinds().count('reclaim') == 1
-    assert out['mediamtx_stopped'] is True
+    assert out['mediamtx_stopped'] is False          # ops #1877
     assert 'read' not in box.kinds()[:box.kinds().index('reclaim')], 'nothing is read before the take-back'
 
 
