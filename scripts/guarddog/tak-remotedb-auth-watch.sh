@@ -83,6 +83,51 @@ pg_login_ok() {
   printf '%s\n' "$1" | tr -d '\r' | grep -q -x -E '[[:space:]]*1[[:space:]]*'
 }
 
+# ops #1991: the password and the jdbc address of the database connection in a CoreConfig.xml
+# text ($1). One place, so the first read and the read right before a patch agree.
+cc_password_of() {
+  local c="$1" p
+  p=$(echo "$c" | grep -oP '<connection[^>]*url="jdbc:postgresql://[^"]+/cot"[^>]*password="\K[^"]*' | head -1)
+  [ -n "$p" ] || p=$(echo "$c" | grep -oP '<connection[^>]*username="martiuser"[^>]*password="\K[^"]*' | head -1)
+  [ -n "$p" ] || p=$(echo "$c" | grep -oP 'password="\K[^"]*' | head -1)
+  printf '%s' "$p"
+}
+cc_jdbc_of() {
+  echo "$1" | grep -oP 'jdbc:postgresql://\K[^"]+' | head -1
+}
+
+# ops #1991: is this run older than the setup it is about to act on? A database move rewrites
+# CoreConfig.xml and then this script (a new DB_HOST) about a second apart. A run that started
+# in that second holds the OLD host in DB_HOST and the NEW password from CoreConfig.xml, so the
+# old host refuses that password; the run took that for drift, fetched the old host's password,
+# patched it into CoreConfig.xml and restarted TAK Server (TAK then logged in to the NEW host
+# with the OLD host's password and could not store anything). The move now pauses this script
+# for its whole length (gd_dbserver_standdown, above); this is the second guard, for a run
+# that was already in flight. Stale = the installed copy of this script names another host,
+# or CoreConfig.xml's connection (address or password) is not what this run read at the start.
+# Prints why, and returns 0, when stale. If the installed copy cannot be read, that says
+# nothing about staleness (the CoreConfig.xml checks still run).
+run_is_stale() {
+  local installed_host now_cc
+  installed_host=$(cat /opt/tak-guarddog/tak-remotedb-auth-watch.sh 2>/dev/null | grep -oP 'DB_HOST="\K[^"]*' | head -1)
+  if [ -n "$installed_host" ] && [ "$installed_host" != "$DB_HOST" ]; then
+    echo "this check was started for database host $DB_HOST but the installed check now names $installed_host"
+    return 0
+  fi
+  now_cc=$(sudo cat "$CORE_CONFIG" 2>/dev/null)
+  if [ -n "$now_cc" ]; then
+    if [ "$(cc_jdbc_of "$now_cc")" != "$CC_JDBC_AT_START" ]; then
+      echo "the database address in $CORE_CONFIG changed while this check was running"
+      return 0
+    fi
+    if [ "$(cc_password_of "$now_cc")" != "$DB_PASSWORD" ]; then
+      echo "the database password in $CORE_CONFIG changed while this check was running"
+      return 0
+    fi
+  fi
+  return 1
+}
+
 LAST_RESTART_FILE="/var/lib/takguard/last_restart_time"
 if [ -f "$LAST_RESTART_FILE" ]; then
   LAST_RESTART=$(cat "$LAST_RESTART_FILE")
@@ -104,14 +149,9 @@ CORE_CONFIG="/opt/tak/CoreConfig.xml"
 CORE_CONFIG_CONTENT=$(sudo cat "$CORE_CONFIG" 2>/dev/null)
 [ -z "$CORE_CONFIG_CONTENT" ] && exit 0
 
-DB_PASSWORD=$(echo "$CORE_CONFIG_CONTENT" | grep -oP '<connection[^>]*url="jdbc:postgresql://[^"]+/cot"[^>]*password="\K[^"]*' | head -1)
-if [ -z "$DB_PASSWORD" ]; then
-  DB_PASSWORD=$(echo "$CORE_CONFIG_CONTENT" | grep -oP '<connection[^>]*username="martiuser"[^>]*password="\K[^"]*' | head -1)
-fi
-if [ -z "$DB_PASSWORD" ]; then
-  DB_PASSWORD=$(echo "$CORE_CONFIG_CONTENT" | grep -oP 'password="\K[^"]*' | head -1)
-fi
+DB_PASSWORD=$(cc_password_of "$CORE_CONFIG_CONTENT")
 [ -z "$DB_PASSWORD" ] && exit 0
+CC_JDBC_AT_START=$(cc_jdbc_of "$CORE_CONFIG_CONTENT")
 
 SSH_CMD="ssh -i $SSH_KEY -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/opt/tak-guarddog/known_hosts -o ConnectTimeout=10 ${SSH_USER}@${DB_HOST}"
 
@@ -156,6 +196,14 @@ if [ "$AUTH_RC" = "255" ]; then
   exit 0
 fi
 
+# ops #1991: a failed login from a run that is older than the setup it tested says nothing about
+# the setup that is there now. Count nothing, alert nothing, change nothing.
+if STALE_WHY=$(run_is_stale); then
+  mkdir -p /var/log/takguard
+  echo "$(date): remote DB auth check SKIPPED - $STALE_WHY. Nothing was changed." >> /var/log/takguard/restarts.log
+  exit 0
+fi
+
 # Auth failed — resync immediately when drift is proven (below); otherwise count it
 FAIL_COUNT=0
 [ -f "$FAIL_COUNT_FILE" ] && FAIL_COUNT=$(cat "$FAIL_COUNT_FILE")
@@ -180,6 +228,13 @@ if [ -n "$FRESH_PW" ] && [ "$FRESH_PW" != "$DB_PASSWORD" ]; then
   VERIFY_RAW=$(printf '%s\n' "$FRESH_PW" | $SSH_CMD "$PSQL_REMOTE" 2>/dev/null)
 
   if pg_login_ok "$VERIFY_RAW"; then
+    # ops #1991: the fetch and the login above took a few seconds. If the setup changed in
+    # them (a database move), patching CoreConfig.xml and restarting TAK would undo it.
+    if STALE_WHY=$(run_is_stale); then
+      mkdir -p /var/log/takguard
+      echo "$(date): remote DB auth check SKIPPED before the resync - $STALE_WHY. CoreConfig.xml and TAK Server were not touched." >> /var/log/takguard/restarts.log
+      exit 0
+    fi
     # Patch CoreConfig.xml with the fresh password
     cc_private_copy "$CORE_CONFIG" "${CORE_CONFIG}.pre-resync.bak" || true
     ESCAPED_PW=$(printf '%s\n' "$FRESH_PW" | sed 's/[&/\]/\\&/g')

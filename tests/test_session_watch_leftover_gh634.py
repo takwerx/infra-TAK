@@ -218,10 +218,16 @@ def test_ops1148_leftover_coming_and_going_does_not_restart_the_24_hour_clock(bo
 
 def test_ops1148_healthy_in_between_still_starts_over(box):
     # The sticky flag lasts only while the problem lasts: a healthy check clears it.
+    # ops #1999: what a healthy check no longer clears is the memory of entries already mailed, so the
+    # SAME entry coming back stays quiet; a NEW entry is a new problem and starts the clock again.
     leftover = ([ADMIN, LIVE, LEAKED], [IP + ':57833'])
     assert '1 of them are LEFTOVERS' in box(*leftover)
     _age(box, state_hours=5, last_alert_hours=2)
     assert box([ADMIN, LIVE], [IP + ':57833']) == ''
     assert not (box.state / 'session.state').exists()
-    mail = box(*leftover)
-    assert '1 of them are LEFTOVERS' in mail and 'Same state for: 0 min' in mail
+    assert box(*leftover) == ''
+    _age(box, state_hours=5, last_alert_hours=2)
+    assert box([ADMIN, LIVE], [IP + ':57833']) == ''
+    new_entry = dict(LEAKED, subscriptionUid='tls:999', port='57999', clientUid='ANDROID-n')
+    mail = box([ADMIN, LIVE, new_entry], [IP + ':57833'])
+    assert '1 of them are LEFTOVERS' in mail and 'Same state for: 0 min' in mail and 'tls:999' in mail
