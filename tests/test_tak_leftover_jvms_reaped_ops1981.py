@@ -135,6 +135,28 @@ def test_a_jvm_that_ends_by_itself_inside_the_grace_is_left_alone(jvms):
     assert quick.wait(timeout=5) == 0
 
 
+def test_a_jvm_started_during_the_grace_is_a_live_one_and_is_not_ended(jvms):
+    """Box trial, Wed Dec 9 2026: the console's post-update sweep started TAK again while a Stop was
+    still in its grace wait. The reap ended the fresh pair too, and TAK sat with no plugin manager
+    or retention. Only what was already running when the stop returned may be ended."""
+    old = jvms('takserver-pm.jar')
+    started = []
+    ns = _ns()
+    mine = {old.pid}
+
+    def sleep_fn(_s):
+        if not started:                    # TAK starts again during the wait
+            started.append(jvms('takserver-pm.jar'))
+            mine.add(started[0].pid)
+        time.sleep(0.05)
+    res = ns['_tak_reap_aux_jvms'](
+        jvms_fn=lambda: [j for j in ns['_tak_aux_jvms'](tak_uid=os.getuid()) if j['pid'] in mine],
+        grace=2, sleep_fn=sleep_fn)
+    assert res['killed'] == [old.pid] and res['left'] == []
+    assert old.wait(timeout=5) == -signal.SIGKILL
+    assert _alive(started[0])
+
+
 def test_keep_newest_ends_only_the_older_jvm_of_each_jar(jvms):
     old = jvms('takserver-retention.jar')
     time.sleep(1.2)                       # start times are clock ticks (10 ms): clearly later

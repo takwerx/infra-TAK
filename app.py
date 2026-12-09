@@ -129351,10 +129351,17 @@ def _tak_reap_aux_jvms(plog=None, keep_newest=False, grace=None, jvms_fn=None, k
         sleep_fn = sleep_fn or time.sleep
         grace = _TAK_REAP_GRACE_S if grace is None else grace
 
+        seen = []     # after a stop: the JVMs there when the stop returned (pid and start time)
+
         def _strays():
             jvms = jvms_fn()
             if not keep_newest:
-                return jvms
+                # Only what was already running when the stop returned is a leftover. A JVM that starts
+                # inside the grace (Guard Dog or the post-update sweep starting TAK again) is a live one.
+                if not seen:
+                    seen.append({(j['pid'], j.get('start')) for j in jvms})
+                    return jvms
+                return [j for j in jvms if (j['pid'], j.get('start')) in seen[0]]
             newest = {}
             for j in jvms:
                 if j['jar'] not in newest or j['start'] > newest[j['jar']]['start']:
