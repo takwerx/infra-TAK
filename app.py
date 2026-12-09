@@ -120459,7 +120459,8 @@ def run_takserver_two_server_db_migrate(
                 mlog('✓ TAK Server start issued')
             except Exception as _e_start:
                 mlog(f'✗ Could not start TAK Server again ({type(_e_start).__name__}). '
-                     'Start it from the TAK Server page, then retry the move.')
+                     'systemd may still be starting it. Look at the TAK Server page, '
+                     'start it if it is stopped, then retry the move.')
 
 
 @app.route('/api/deploy/cancel', methods=['POST'])
