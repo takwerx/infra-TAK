@@ -3914,10 +3914,13 @@ def stored_hash_unusable(pwhash):
     err = _HASH_METHOD_ERRORS[spec]
     if not err:
         return None
+    # ops #1875: name the copy of the script that root owns when this box has one.
+    _path = globals().get('_operator_script_path')
+    _where = (f"As root run: bash {_path('reset-console-password.sh')}" if _path else
+              "cd to the infra-TAK install folder and run sudo ./reset-console-password.sh")
     return (f"This server cannot check the stored console password: its {spec.split(':')[0]} "
             f"hash is not supported by this system's OpenSSL ({err}; FIPS mode removes scrypt). "
-            "Reset it on the server: cd to the infra-TAK install folder and run "
-            "sudo ./reset-console-password.sh")
+            f"Reset it on the server. {_where}")
 
 
 def _upgrade_password_hash(auth, password):
@@ -51226,10 +51229,32 @@ def _ak_premove_was_restored(dump):
         return False
 
 
+# ops #1875: the folder where root keeps its own copy of the scripts an operator runs as root
+# (the broker's OPERATOR_SCRIPTS, unpacked by root from a commit it fetched and checked).
+OPERATOR_SCRIPT_ROOT = '/usr/local/lib/infratak-broker/current'
+
+
+def _operator_script_path(rel):
+    """The path to give an operator for a script they run as root (ops #1875). On a console that
+    does not run as root, the console user owns the console folder, and root should run only
+    files that root owns. Name the copy root owns when it is there: a plain file, owned by
+    root, that only root can write. Without one (a broker that has not
+    unpacked it yet, or no root-owned copy on this box) name the copy in the console folder."""
+    import stat as _st
+    _p = os.path.join(globals().get('OPERATOR_SCRIPT_ROOT') or '/usr/local/lib/infratak-broker/current', rel)
+    try:
+        _s = os.stat(_p)
+        if _st.S_ISREG(_s.st_mode) and _s.st_uid == 0 and not _s.st_mode & 0o022:
+            return _p
+    except OSError:
+        pass
+    return os.path.join(globals().get('BASE_DIR') or '/opt/infratak', rel)
+
+
 def _ak_restore_hint(dump, from_tag, to_tag):
     """What to tell the operator after a family move failed (ops #1751). Names the dump taken
     BEFORE the move and the one command that goes back. Plain words: the reader is mid-outage."""
-    _script = os.path.join(globals().get('BASE_DIR') or '/opt/infratak', 'scripts', 'authentik-restore-dump.sh')
+    _script = _operator_script_path(os.path.join('scripts', 'authentik-restore-dump.sh'))
     return (f'The database may already have been changed by v{to_tag}, so v{from_tag or "the previous version"} '
             f'may not start. The restore point from before the move is {dump}. '
             f'To go back, drop the database and make it again from that dump. '
