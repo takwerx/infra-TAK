@@ -402,7 +402,10 @@ class _Keytool:
         self.fail_delete = set(fail_delete)
         self.calls = []
 
-    def __call__(self, argv):
+    def __call__(self, argv, stdin=None):
+        # ops #1530: the password comes on stdin for keytool's prompt, never in argv.
+        assert not [a for a in argv if 'pass' in a.lower()], argv
+        assert stdin == 'pw\n', stdin
         self.calls.append(argv)
         if '-list' in argv:
             return True, ''.join(f'Alias name: {a}\nEntry type: trustedCertEntry\n\n{p}\n\n' for a, p in self.entries.items())
@@ -455,7 +458,8 @@ def test_a_root_that_cannot_be_deleted_is_reported_not_hidden(tmp_path):
 
 def test_an_unreadable_trust_list_changes_nothing():
     ns = _load(DROP)
-    ok, removed = ns['_tak_truststore_drop_roots']('/x/t.jks', 'pw', lambda argv: (False, 'bad password'), lambda m: None)
+    ok, removed = ns['_tak_truststore_drop_roots']('/x/t.jks', 'pw', lambda argv, stdin=None: (False, 'bad password'),
+                                                   lambda m: None)
     assert (ok, removed) == (False, [])
 
 
@@ -469,30 +473,55 @@ def test_self_signed_means_subject_equals_issuer(tmp_path):
 
 
 def test_client_truststore_is_rebuilt_beside_the_old_one_with_the_root_added_last():
-    cmds = []
+    cmds, kts = [], []
 
     def run(cmd):
         cmds.append(cmd)
         return True
+
+    def sh(argv, stdin=None):
+        kts.append((argv, stdin))
+        return True, ''
     ns = _load(('_tak_client_truststore_rebuild',))
-    assert ns['_tak_client_truststore_rebuild']('/f/truststore-INT-CA-03.jks', "p'w", run, '/f') is True
+    assert ns['_tak_client_truststore_rebuild']('/f/truststore-INT-CA-03.jks', "p'w", run, '/f', sh=sh) is True
     assert cmds[0] == 'rm -f /f/truststore-INT-CA-03.p12.new'
-    assert '-importkeystore' in cmds[1] and '-srckeystore /f/truststore-INT-CA-03.jks' in cmds[1]
-    assert '-destkeystore /f/truststore-INT-CA-03.p12.new' in cmds[1]
-    assert "'\"'\"'" in cmds[1]                                              # the password is quoted, not pasted
-    assert '-alias root-ca' in cmds[2] and '-file /f/root-ca.pem' in cmds[2]
-    assert cmds[3] == 'mv -f /f/truststore-INT-CA-03.p12.new /f/truststore-INT-CA-03.p12'   # moved over, not merged
+    (imp, imp_in), (cert, cert_in) = kts
+    assert imp[:2] == ['keytool', '-importkeystore'] and imp[imp.index('-srckeystore') + 1] == '/f/truststore-INT-CA-03.jks'
+    assert imp[imp.index('-destkeystore') + 1] == '/f/truststore-INT-CA-03.p12.new'
+    # ops #1530: no password in argv; a NEW store asks for it twice, then the source's
+    assert not [a for a in imp + cert if 'pass' in a.lower()]
+    assert imp_in == "p'w\n" * 3 and cert_in.startswith("p'w\n")
+    assert cert[cert.index('-alias') + 1] == 'root-ca' and cert[cert.index('-file') + 1] == '/f/root-ca.pem'
+    assert cmds[1] == 'mv -f /f/truststore-INT-CA-03.p12.new /f/truststore-INT-CA-03.p12'   # moved over, not merged
 
 
 def test_a_failed_rebuild_removes_its_temp_file_and_keeps_the_old_p12():
+    cmds, logs = [], []
+
+    def run(cmd):
+        cmds.append(cmd)
+        return True
+
+    def sh(argv, stdin=None):
+        return ('-importcert' not in argv), 'keytool error'
+    ns = _load(('_tak_client_truststore_rebuild',))
+    assert ns['_tak_client_truststore_rebuild']('/f/t.jks', 'pw', run, '/f', sh=sh, log=logs.append) is False
+    assert cmds[-1] == 'rm -f /f/t.p12.new' and not any(c.startswith('mv ') for c in cmds)
+    assert any('keytool error' in m for m in logs)
+
+
+def test_a_rebuild_whose_keytool_made_no_file_fails_at_the_move():
+    """keytool exits 0 when its prompt input runs short for a NEW store (JDK 17 probe, ops #1530):
+    no file is made, and the move of the missing file is what fails the rebuild."""
     cmds = []
 
     def run(cmd):
         cmds.append(cmd)
-        return '-importcert' not in cmd
+        return not cmd.startswith('mv ')
     ns = _load(('_tak_client_truststore_rebuild',))
-    assert ns['_tak_client_truststore_rebuild']('/f/t.jks', 'pw', run, '/f') is False
-    assert cmds[-1] == 'rm -f /f/t.p12.new' and not any(c.startswith('mv ') for c in cmds)
+    assert ns['_tak_client_truststore_rebuild']('/f/t.jks', 'pw', run, '/f',
+                                                sh=lambda argv, stdin=None: (True, 'Too many failures')) is False
+    assert cmds[-1] == 'rm -f /f/t.p12.new'
 
 
 # ── W6/W7: one running flag across every certificate job ─────────────────────────────

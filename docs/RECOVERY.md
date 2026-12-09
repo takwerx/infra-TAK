@@ -63,10 +63,12 @@ Use this when the **Authentik** Update button failed while it moved Authentik to
 **Do not restore over the changed database.** A plain `pg_restore --clean` removes only what is in the dump. The tables the new version made stay behind. The old version then starts, but the next Update fails with `relation "authentik_admin_systemsettings" already exists`, and the dump it took first is also no good. Drop the database and make it again from the dump:
 
 ```bash
-cd /opt/infratak    # the folder the console runs from
-sudo bash scripts/authentik-restore-dump.sh --check /var/lib/infratak-backups/authentik-family-move-<time>/authentik.pgdump
-sudo bash scripts/authentik-restore-dump.sh /var/lib/infratak-backups/authentik-family-move-<time>/authentik.pgdump
+R=/usr/local/lib/infratak-broker/current/scripts/authentik-restore-dump.sh
+sudo bash $R --check /var/lib/infratak-backups/authentik-family-move-<time>/authentik.pgdump
+sudo bash $R /var/lib/infratak-backups/authentik-family-move-<time>/authentik.pgdump
 ```
+
+`/usr/local/lib/infratak-broker/current/` holds the copy of the script that root owns (see [Scripts you run as root](#scripts-you-run-as-root)). If the file is not there (an older install), use the copy in the folder the console runs from: `cd /opt/infratak`, then the same two lines with `R=scripts/authentik-restore-dump.sh`.
 
 The first line only checks the dump and changes nothing. The second asks you to type `restore`, then:
 
@@ -132,7 +134,13 @@ Not sure whether a server is hardened? Check on the box:
 sudo grep -o '"posture": *"[a-z]*"' /opt/infratak/.config/hardening.json 2>/dev/null || echo "not hardened"
 ```
 
-The console password is stored as a **hash** in the install directory at `.config/auth.json` (e.g. `/opt/infratak/.config/auth.json`). You **cannot** recover the plaintext password from that file. If you forget it, run the reset script **from the directory the console runs from** — a server can carry more than one clone, and only the one in the systemd unit counts (the script refuses to run from the wrong one):
+The console password is stored as a **hash** in the install directory at `.config/auth.json` (e.g. `/opt/infratak/.config/auth.json`). You **cannot** recover the plaintext password from that file. If you forget it, run the reset script:
+
+```bash
+sudo bash /usr/local/lib/infratak-broker/current/reset-console-password.sh
+```
+
+That file is the copy of the script that root owns (see [Scripts you run as root](#scripts-you-run-as-root)). It reads the systemd unit to find the directory the console runs from. If the file is not there (an older install), run the copy **from the directory the console runs from** — a server can carry more than one clone, and only the one in the systemd unit counts (the script refuses to run from the wrong one):
 
 ```bash
 systemctl cat takwerx-console | grep WorkingDirectory   # shows the live install dir
@@ -141,3 +149,18 @@ sudo ./reset-console-password.sh
 ```
 
 Enter a new password twice; the script updates `.config/auth.json` and restarts the console. Then log in with the new password — at **https://&lt;VPS_IP&gt;:5001**, or at **https://localhost:5001** through the SSH tunnel above if the server is hardened. Store the console password somewhere safe (e.g. password manager); it's your only way in when the domain or Authentik is broken.
+
+---
+
+## Scripts you run as root
+
+Two scripts in this guide are run with `sudo`: the Authentik restore (`scripts/authentik-restore-dump.sh`) and the console password reset (`reset-console-password.sh`). Run the copies under **`/usr/local/lib/infratak-broker/current/`**:
+
+```bash
+sudo bash /usr/local/lib/infratak-broker/current/scripts/authentik-restore-dump.sh --check <dump>
+sudo bash /usr/local/lib/infratak-broker/current/reset-console-password.sh
+```
+
+Root owns that folder. infra-TAK's root helper (the broker) fetches each release from GitHub itself, checks it, and unpacks these files there. The console's own folder (for example `/opt/infratak`) belongs to the console user on a console that does not run as root, so root should not run scripts from it. The copies in the console folder stay for older installs and for consoles that run as root.
+
+If a file is missing under `/usr/local/lib/infratak-broker/current/` right after an update, wait a minute: the broker adds it at its next start (`sudo systemctl restart takwerx-broker` starts it now, and `sudo grep root-complete /var/log/takwerx-broker/audit.log | tail -n 3` says why if it cannot reach GitHub).

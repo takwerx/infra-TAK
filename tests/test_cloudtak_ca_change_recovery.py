@@ -112,6 +112,7 @@ def test_live_trust_entries_are_the_trusted_certs_of_the_live_truststore():
     ns = _trust_ns(lambda cmd, **k: (seen.append(cmd), _done(0, KEYTOOL_RFC))[1])
     assert ns['_tak_live_trust_entries']() == [('ca-ps-int-ca-02', PEM % 'INT02'), ('root-ca', PEM % 'ROOT')]
     assert seen[0][:3] == ['keytool', '-list', '-rfc'] and seen[0][4].endswith('truststore-CA-PS-INT-CA-02.jks')
+    assert '-storepass' not in seen[0] and 'atakatak' not in seen[0]   # ops #1530: on stdin
     assert ns['_tak_live_trust_bundle']() == PEM % 'INT02' + '\n' + PEM % 'ROOT' + '\n'
 
 
@@ -119,7 +120,8 @@ def test_container_tak_reads_the_truststore_inside_the_container():
     seen = []
     ns = _trust_ns(lambda cmd, **k: (seen.append(cmd), _done(0, KEYTOOL_RFC))[1], container=True)
     assert ns['_tak_live_trust_entries']()
-    assert seen[0][:6] == ['docker', 'exec', 'takserver', 'keytool', '-list', '-rfc']
+    assert seen[0][:7] == ['docker', 'exec', '-i', 'takserver', 'keytool', '-list', '-rfc']
+    assert '-storepass' not in seen[0] and 'atakatak' not in seen[0]   # ops #1530: on stdin
 
 
 def test_cant_tell_is_none_never_an_empty_trust_list():

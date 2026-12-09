@@ -147,8 +147,14 @@ def _load(fake):
     ns = {'os': os, 're': re, '_sudo_wrap': lambda cmd: list(cmd),
           'subprocess': type('sp', (), {'run': staticmethod(fake.run)})}
     for name in ('TAK_CONTAINER', 'TAK_DB_CONTAINER', '_TAK_HEALTH_DIRS', '_TAK_HEALTH_P12_ARGS',
-                 '_TAK_HEALTH_PEM_ARGS', '_TAK_HEALTH_CERT_DEFAULTS'):
-        exec(_const(name), ns)
+                 '_TAK_HEALTH_PEM_ARGS', '_TAK_HEALTH_PEM_ARGS_ARGV', '_TAK_HEALTH_PASS_ESCAPE',
+                 '_TAK_HEALTH_CERT_DEFAULTS'):
+        try:
+            exec(_const(name), ns)
+        except AssertionError:
+            # Only the two ops #1530 names may be missing (so these tests also run, and fail
+            # on the leak itself, against the code before that fix).
+            assert name in ('_TAK_HEALTH_PEM_ARGS_ARGV', '_TAK_HEALTH_PASS_ESCAPE'), name
     exec(_func('_tak_container_running'), ns)
     exec(_func('_tak_rebaseline_image_files'), ns)
     exec(_func('_tak_repair_container_healthchecks'), ns)
@@ -170,7 +176,8 @@ def test_health_check_uses_admin_pem_with_defaults(stock):
     body = stock.get('/opt/tak/health/takserver/health_check.sh')
     assert '.p12' not in body
     assert ('--cert /opt/tak/certs/files/"$ADMIN_CERT_NAME".pem '
-            '--key /opt/tak/certs/files/"$ADMIN_CERT_NAME".key --pass "$ADMIN_CERT_PASS"') in body
+            '--key /opt/tak/certs/files/"$ADMIN_CERT_NAME".key -K <(') in body
+    assert '--pass' not in body  # ops #1530: the password is not on curl's command line
     # The defaults land BEFORE the curl that reads them.
     assert body.index('ADMIN_CERT_NAME=${ADMIN_CERT_NAME:-admin}') < body.index('takserver_https_response=')
     assert '. /opt/tak/certs/cert-metadata.sh' in body
@@ -193,6 +200,85 @@ def test_cert_password_comes_from_cert_metadata(stock, tmp_path):
     env['ADMIN_CERT_NAME'] = ''
     out = subprocess.run(['bash', '-c', probe], capture_output=True, text=True, env=env).stdout
     assert out.strip() == 'admin:s3cret'
+
+
+# ops #1530: what the repair wrote before the fix (password in curl's argv), as it sits on
+# boxes updated by v10.4.x.
+OLD_REPAIRED_HEALTH = STOCK_HEALTH.replace(
+    'takserver_https_response=$(curl https://localhost:8443/Marti/api/missions --cert-type P12 '
+    '--cert /opt/tak/certs/files/"$ADMIN_CERT_NAME".p12:"$ADMIN_CERT_PASS"',
+    '# infra-TAK: nothing sets ADMIN_CERT_NAME / ADMIN_CERT_PASS, so default them to the\n'
+    '# admin cert the deploy creates and the cert password from cert-metadata.sh.\n'
+    'ADMIN_CERT_NAME=${ADMIN_CERT_NAME:-admin}\n'
+    'if [ -z "$ADMIN_CERT_PASS" ]; then\n'
+    '    ADMIN_CERT_PASS=$(. /opt/tak/certs/cert-metadata.sh >/dev/null 2>&1; echo "$PASS")\n'
+    'fi\n\n'
+    'takserver_https_response=$(curl https://localhost:8443/Marti/api/missions '
+    '--cert /opt/tak/certs/files/"$ADMIN_CERT_NAME".pem '
+    '--key /opt/tak/certs/files/"$ADMIN_CERT_NAME".key --pass "$ADMIN_CERT_PASS"')
+
+# Passwords an operator can set: spaces, both quotes, backslashes, $, &, backticks, |.
+HARD_PASSWORDS = ['atakatak', 'a b"c\\d$e&f', "it's|`x`", '\\\\"&\\&', 'ends with \\']
+
+
+def _run_curl_line(body, tmp_path, password):
+    """Run the script's defaults and its curl line with a fake curl on PATH. Returns
+    (curl's argv, the password curl takes from its -K config, per curl's quoting rules)."""
+    start = body.index('ADMIN_CERT_NAME=${ADMIN_CERT_NAME:-admin}')
+    end = body.index('\n', body.index('takserver_https_response='))
+    fake = tmp_path / 'bin'
+    fake.mkdir(exist_ok=True)
+    (fake / 'curl').write_text(
+        '#!/usr/bin/env bash\n'
+        'printf "%s\\0" "$@" > "$OUT_ARGV"\n'
+        'while [ $# -gt 0 ]; do [ "$1" = -K ] && cat "$2" > "$OUT_CFG"; shift; done\n'
+        'printf 200\n')
+    (fake / 'curl').chmod(0o755)
+    argv_f, cfg_f = tmp_path / 'argv', tmp_path / 'cfg'
+    for f in (argv_f, cfg_f):
+        f.unlink(missing_ok=True)
+    env ={'PATH': f'{fake}:{os.environ["PATH"]}', 'ADMIN_CERT_PASS': password,
+           'OUT_ARGV': str(argv_f), 'OUT_CFG': str(cfg_f)}
+    r = subprocess.run(['bash', '-c', body[start:end] + '\necho "$takserver_https_response"\n'],
+                       capture_output=True, text=True, env=env)
+    assert r.stdout.strip() == '200', r.stderr
+    argv = argv_f.read_bytes().split(b'\0')
+    if not cfg_f.exists():
+        return argv, None
+    m = re.fullmatch(r'pass = "((?:[^"\\]|\\.)*)"\n', cfg_f.read_text())
+    assert m, cfg_f.read_text()
+    return argv, re.sub(r'\\(.)', r'\1', m.group(1))   # curl: \\ -> \, \" -> "
+
+
+@pytest.mark.parametrize('password', HARD_PASSWORDS)
+def test_password_never_in_curl_argv_and_reaches_its_config(stock, tmp_path, password):
+    _load(stock)(None)
+    body = stock.get('/opt/tak/health/takserver/health_check.sh')
+    argv, got = _run_curl_line(body, tmp_path, password)
+    assert not any(password.encode() in a for a in argv)
+    assert got == password
+
+
+def test_old_repaired_box_gets_the_password_off_curls_argv(tmp_path):
+    fake = FakeDocker(tmp_path)
+    fake.put('/opt/tak/health/takserver/health_check.sh', OLD_REPAIRED_HEALTH)
+    # proof: the old body hands curl the password on its command line
+    argv, got = _run_curl_line(OLD_REPAIRED_HEALTH, tmp_path, 's3cret pw')
+    assert b's3cret pw' in argv and got is None
+    logs = []
+    repair = _load(fake)
+    assert repair(logs.append) is True
+    body = fake.get('/opt/tak/health/takserver/health_check.sh')
+    assert '--pass' not in body and '.p12' not in body
+    assert body.count('ADMIN_CERT_NAME=${ADMIN_CERT_NAME:-admin}') == 1
+    assert body.index('_infratak_hc_pass=') < body.index('takserver_https_response=')
+    assert any("off curl's command line" in l for l in logs)
+    assert subprocess.run(['bash', '-n'], input=body, text=True).returncode == 0
+    for pw in HARD_PASSWORDS:
+        argv, got = _run_curl_line(body, tmp_path, pw)
+        assert not any(pw.encode() in a for a in argv) and got == pw
+    fake.writes.clear()
+    assert repair(None) is False and fake.writes == []   # second run: no-op
 
 
 def test_integrity_list_skips_only_files_the_image_lacks(stock):

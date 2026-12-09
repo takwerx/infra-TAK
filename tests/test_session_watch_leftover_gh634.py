@@ -208,15 +208,12 @@ def test_ops1148_leftover_coming_and_going_does_not_restart_the_24_hour_clock(bo
     leftover = ([ADMIN, LIVE, LEAKED], [IP + ':57833'])
     not_leftover = ([ADMIN, LIVE, dict(LEAKED, lastReportDiffMilliseconds=1000)], [IP + ':57833'])
     assert '1 of them are LEFTOVERS' in box(*leftover)
-    _age(box, state_hours=5, last_alert_hours=2)
-    mail = box(*not_leftover)                      # hourly mail is due; it keeps counting from the first one
-    assert 'LEFTOVER' not in mail and 'Same state for: 5 h 0 min' in mail
-    _age(box, state_hours=5, last_alert_hours=0.5)
-    assert box(*leftover) == ''                    # was: a new email at once, "Same state for: 0 min"
-    _age(box, state_hours=26, last_alert_hours=2)
-    assert box(*not_leftover) == ''                # over a day: daily, and the flip does not undo that
-    _age(box, state_hours=26, last_alert_hours=25)
-    assert 'now repeats once a day' in box(*leftover)
+    # ops #1826 (was: an hourly mail that kept counting from the first one): the entry was mailed once
+    # and still has no socket, so a flip of the flag, in either direction and at any age, mails nothing.
+    for state_h, last_h in ((5, 2), (5, 0.5), (26, 2), (26, 25)):
+        _age(box, state_hours=state_h, last_alert_hours=last_h)
+        assert box(*not_leftover) == '' and box(*leftover) == ''
+    assert box.log().count('| ALERT |') == 1
 
 
 def test_ops1148_healthy_in_between_still_starts_over(box):

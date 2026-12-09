@@ -32,6 +32,7 @@ import os
 import pathlib
 import tempfile
 import threading
+import time
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
@@ -39,7 +40,8 @@ TREE = ast.parse(APP)
 
 REQUIRED = ['_load_json_cached', 'load_settings', 'save_settings']
 OPTIONAL = ['_load_json_cached_with_text', '_LoadedSettings', '_settings_baseline',
-            '_merge_settings_with_disk']
+            '_merge_settings_with_disk', '_note_config_unreadable', '_settings_caller_chain',
+            '_read_settings_disk', '_settings_keep_aside']
 CORE = ('ssl_mode', 'fqdn', 'server_ip', 'os_type', 'os_name',
         'pkg_mgr', 'arch', 'console_port', 'install_dir')
 
@@ -57,7 +59,8 @@ def _boot(config_dir, printed=None):
     ns = {'os': os, 'json': json, 'tempfile': tempfile, 'threading': threading,
           'CONFIG_DIR': str(config_dir), 'CORE_SETTINGS_KEYS': CORE,
           '_json_file_cache': {}, '_settings_write_lock': threading.Lock(),
-          '_MISSING': object(),
+          '_MISSING': object(), 'time': time, '_config_unreadable_seen': set(),
+          'SETTINGS_DROP_NOTICE_MIN': 5, 'SETTINGS_ASIDE_KEEP': 3,
           'print': (lambda *a, **k: printed.append(' '.join(str(x) for x in a))) if printed is not None
           else (lambda *a, **k: None)}
     for name in OPTIONAL + REQUIRED:

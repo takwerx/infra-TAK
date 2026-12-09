@@ -104,7 +104,8 @@ def box(certs, tmp_path):
     (d / 'takserver-le.jks').write_bytes(b'le')  # Let's Encrypt: Revoke skips the server-cert re-issue
     assert sorted(f for f in os.listdir(d) if f.endswith('.jks') and 'root' not in f
                   and f.startswith('truststore-'))[-1] == 'truststore-INT-CA-99.jks'
-    state = {'coreconfig': _coreconfig(f'truststore-{LIVE}.jks'), 'keytool': [], 'shell': [], 'server_cert': []}
+    state = {'coreconfig': _coreconfig(f'truststore-{LIVE}.jks'), 'keytool': [], 'shell': [], 'server_cert': [],
+             'stdin': []}
 
     def read_priv(path):
         if path == '/opt/tak/CoreConfig.xml':
@@ -120,6 +121,8 @@ def box(certs, tmp_path):
             return real_run(cmd, *a, **kw)
         if isinstance(cmd, list) and cmd and cmd[0] == 'keytool':
             state['keytool'].append(cmd)
+            if 'input' in kw:      # ops #1530: a direct keytool call gets the password on stdin
+                state['stdin'].append(kw['input'])
             if '-rfc' in cmd:     # v10.3.4 W10: entries judged by the cert subject
                 out = ''.join(f'Alias name: {a}\nEntry type: trustedCertEntry\n\n'
                               + (certs / f'{n}.pem').read_text() + '\n\n'
@@ -150,7 +153,8 @@ def box(certs, tmp_path):
           'login_required': lambda f: f,
           'tak_server_cert_job': {'running': False}, 'rotate_rootca_status': {}, 'rotate_intca_status': {},
           'revoke_ca_status': {'running': False, 'complete': False, 'error': False, 'message': ''},
-          'revoke_ca_log': [], '_rotate_sh': lambda argv, timeout=120: (True, run(argv).stdout),
+          'revoke_ca_log': [],
+          '_rotate_sh': lambda argv, stdin=None, timeout=120: (state['stdin'].append(stdin), (True, run(argv).stdout))[1],
           '_rotate_tak_live_certs_by_issuer': lambda: {},
           '_ca_rotation_state_load': lambda: {}, '_ca_rotation_state_save': lambda st: None,
           '_tak_server_cert_issue': lambda *a, **k: state['server_cert'].append(a[1]) or True,
@@ -182,6 +186,10 @@ def test_ca_info_lists_the_truststore_coreconfig_points_at(box):
     assert j['truststore_file'] == f'truststore-{LIVE}.jks'
     assert {k[k.index('-keystore') + 1] for k in state['keytool']} == {str(d / f'truststore-{LIVE}.jks')}
     assert j['old_cas_in_truststore'] == ['int-ca-99']
+    # ops #1530: the password goes to keytool's prompt on stdin, not its command line
+    assert not [k for k in state['keytool'] if PASSWORD in k or '-storepass' in k]
+    assert state['stdin'] and set(state['stdin']) == {PASSWORD + '\n'}
+    assert len(state['stdin']) == len(state['keytool'])
 
 
 def test_ca_info_falls_back_to_ca_pem(box):
@@ -215,17 +223,20 @@ def test_revoke_deletes_from_the_live_truststore(box):
         state['ns']['revoke_ca_log']
     live = str(d / f'truststore-{LIVE}.jks')
     # the old intermediate, then (v10.3.5 W6) every self-signed root: always from the live truststore
-    delete = [s for s in state['shell'] if 'keytool -delete' in s]
-    assert len(delete) == 1 and live in delete[0] and '-alias int-ca-99' in delete[0]
-    root_delete = [k for k in state['keytool'] if '-delete' in k]
-    assert len(root_delete) == 1 and root_delete[0][root_delete[0].index('-alias') + 1] == 'root-ca'
-    assert root_delete[0][root_delete[0].index('-keystore') + 1] == live
+    delete = [k for k in state['keytool'] if '-delete' in k]
+    assert [k[k.index('-alias') + 1] for k in delete] == ['int-ca-99', 'root-ca']
+    assert {k[k.index('-keystore') + 1] for k in delete} == {live}
     assert 'truststore-INT-CA-99' not in ' '.join(state['shell']) + ' '.join(map(' '.join, state['keytool']))
     # the clients' .p12 is rebuilt fresh from the live .jks and moved over the old one
-    export = [s for s in state['shell'] if '-importkeystore' in s]
+    export = [k for k in state['keytool'] if '-importkeystore' in k]
     p12 = str(d / f'truststore-{LIVE}.p12')
-    assert len(export) == 1 and f'-srckeystore {live}' in export[0] and f'-destkeystore {p12}.new' in export[0]
+    assert len(export) == 1 and export[0][export[0].index('-srckeystore') + 1] == live
+    assert export[0][export[0].index('-destkeystore') + 1] == f'{p12}.new'
     assert any(s.startswith('mv -f ') and s.endswith(p12) for s in state['shell'])
+    # ops #1530: the certificate password reached keytool on stdin, never on a command line
+    seen = ' '.join(state['shell']) + ' '.join(map(' '.join, state['keytool']))
+    assert PASSWORD not in seen and '-storepass' not in seen and 'storepass ' not in seen
+    assert state['stdin'] and all(s and s.startswith(PASSWORD + '\n') for s in state['stdin'])
 
 
 def test_revoke_changes_nothing_when_the_live_truststore_cannot_be_told(box):
