@@ -220,6 +220,8 @@ def _update(s1):
 
     def handler(cmd):
         c = cmd if isinstance(cmd, str) else ' '.join(cmd)
+        if 'is-active takserver' in c:
+            return 'inactive'                       # ops #1996: the stop waits for systemd to say so
         if 'systemctl start takserver' in c:
             events.append('tak-start')
         return ''
@@ -237,7 +239,8 @@ def _update(s1):
 
     n = _load(
         ['_tak_release_key', '_tak_fmt_release', '_tak_remote_db_pkg_matches', '_tak_rpm_installed_matches',
-         '_split_db_confirm_tak_connected', '_s1_db_apt_install_cmd', 'run_takserver_upgrade_two_server'],
+         '_split_db_confirm_tak_connected', '_s1_db_apt_install_cmd', '_tak_stop_and_wait',
+         'run_takserver_upgrade_two_server'],
         consts=('_TAK_RELEASE_RE',),
         extra={
             'subprocess': types.SimpleNamespace(run=_Run(handler), TimeoutExpired=TimeoutError),

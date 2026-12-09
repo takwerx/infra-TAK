@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# infra-TAK — TAK Infrastructure Platform
+# Copyright (C) 2026 Andreas Johansson (TAKWERX)
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""The two-server TAK Server update waits for TAK Server to stop (ops #1996).
+
+TAK Server's unit allows 90 seconds to stop and uses all of them, then a SIGKILL, when it is
+stopped soon after a restart (seen in ops #1992). Step 1 of both two-server updates (Ubuntu
+.deb and Rocky/RHEL .rpm) ran `systemctl stop takserver` with `timeout=90`: the same 90 seconds,
+so the stop could raise TimeoutExpired. The update then ended with a bare "timed out after 90
+seconds" and TAK Server left stopped, and a stop that exited non-zero was not looked at at all.
+
+Each test cuts the real function out of app.py and runs it with the system calls faked:
+
+1. A stop that runs past its time limit, then ends (systemd kills it): the update goes on.
+2. A stop that never ends: nothing is installed, TAK Server is started again, the message says so.
+3. A stop that exits non-zero while TAK Server is still active: nothing is installed.
+4. A quiet stop: unchanged, no warning.
+"""
+
+import subprocess
+import types
+
+import pytest
+
+from test_takserver_update_paths_ops1336 import _Run, _load
+
+FNS = ['run_takserver_upgrade_two_server', 'run_takserver_upgrade_two_server_rhel']
+
+
+def _run(fn, stop='ok', states=('inactive',)):
+    """Run one two-server update with faked calls.
+
+    stop:   'ok'      `systemctl stop` returns 0
+            'timeout' `systemctl stop` raises TimeoutExpired (the unit used its whole 90 seconds)
+            'rc1'     `systemctl stop` returns 1
+    states: what `systemctl is-active takserver` prints, one per call; the last one repeats.
+    """
+    events, log = [], []
+    status = {'running': True, 'complete': False, 'error': False}
+    seen = {'n': 0}
+    real_exists = __import__('os').path.exists
+
+    def handler(cmd):
+        c = cmd if isinstance(cmd, str) else ' '.join(cmd)
+        if 'is-active takserver' in c or 'is-active' in c and 'takserver' in c:
+            i = min(seen['n'], len(states) - 1)
+            seen['n'] += 1
+            return states[i]
+        if 'stop takserver' in c:
+            events.append('stop')
+            if stop == 'timeout':
+                raise subprocess.TimeoutExpired(c, 90)
+            if stop == 'rc1':
+                return 1, ''
+            return ''
+        if 'start takserver' in c:
+            events.append('start')
+            return ''
+        if c.startswith('dnf install -y') and 'takserver-core' in c:
+            events.append('install-core')       # Rocky: the core rpm goes in through dnf
+            return ''
+        if c.startswith('rpm -qp --qf') or c.startswith('rpm -q --qf'):
+            return '5.8-RELEASE105'
+        return ''
+
+    def ssh(cfg, cmd, timeout=15):
+        if 'takserver-database' in cmd and ('dpkg-query' in cmd or 'rpm -q' in cmd):
+            return True, '5.8-RELEASE105'
+        if 'PG_OK' in cmd:
+            return True, 'PG_OK'
+        return True, ''
+
+    def installed(*a, **k):
+        events.append('install-core')
+        return 0
+
+    def dpkg(*a, **k):
+        events.append('install-core')
+        return True
+
+    n = _load(
+        ['_tak_release_key', '_tak_fmt_release', '_tak_remote_db_pkg_matches', '_tak_rpm_installed_matches',
+         '_s1_db_apt_install_cmd', '_tak_stop_and_wait', fn],
+        consts=('_TAK_RELEASE_RE',),
+        extra={
+            'subprocess': types.SimpleNamespace(run=_Run(handler), TimeoutExpired=subprocess.TimeoutExpired),
+            'upgrade_log': log, 'upgrade_status': status,
+            '_tak58_s1_backup': lambda s1, say, kind='migration': '/var/lib/postgresql/tak-pre-update-X.dump',
+            '_ssh_probe': ssh, '_scp_to_host': lambda *a, **k: (True, ''),
+            'wait_for_unattended_upgrade_worker': lambda *a: None, 'wait_for_apt_lock': lambda *a: None,
+            '_tak_upgrade_dpkg_configure_a': dpkg,
+            '_tak_log_if_downgrade': lambda *a, **k: False,
+            '_tak_upgrade_apt_install': installed,
+            '_tak_systemctl': lambda a: 'systemctl %s takserver' % a,
+            '_tak_snapshot': lambda label, ulog: (True, {'db_dump': True}),
+            '_tak_downgrade_needs_dump': lambda name, snap: '',
+            'load_settings': lambda: {}, 'save_settings': lambda s: None,
+            '_read_priv': lambda p: '', '_read_coreconfig': lambda: '', '_write_priv': lambda *a, **k: None,
+            '_coreconfig_db_tls_converge': lambda cc, *a: cc,
+            '_fetch_db_password_from_server_one': lambda s1: ('', None),
+            '_verify_server_one_db_password': lambda *a, **k: (True, ''),
+            '_sanitize_coreconfig_name_entries': lambda: (False, ''),
+            '_resync_ldap_credential_to_coreconfig': lambda: (False, ''),
+            '_get_service_domain': lambda s, k: '', 'install_le_cert_on_8446': lambda *a, **k: True,
+            '_get_authentik_env_content': lambda s: '', 'generate_caddyfile': lambda s: None,
+            '_caddy_reload': lambda: None, '_verify_takserver_dpkg_ok': lambda ulog: True,
+            '_broker_shim_env': lambda: {}, '_PG_REMOTE_PGSVC_SH': 'true',
+            '_split_db_restore_after_db_package': lambda s1, cfg, ulog: (False, True, None),
+            '_split_db_confirm_tak_connected': lambda *a, **k: True,
+            'isfile': None,
+        })
+    n['os'] = types.SimpleNamespace(
+        path=types.SimpleNamespace(exists=lambda p: True if p == '/opt/tak' else real_exists(p),
+                                   basename=__import__('os').path.basename,
+                                   dirname=__import__('os').path.dirname,
+                                   isfile=lambda p: False))
+    n['time'].sleep = lambda s: None
+    cfg = {'database': {'port': 5432, 'password': ''}}
+    if fn.endswith('_rhel'):
+        n[fn]('/tmp/takserver-core-5.8-RELEASE105.noarch.rpm',
+              '/tmp/takserver-database-5.8-RELEASE105.noarch.rpm', {'host': 'db1'}, cfg)
+    else:
+        n[fn]('/tmp/takserver-core_5.8-RELEASE105_all.deb',
+              '/tmp/takserver-database_5.8-RELEASE105_all.deb', {'host': 'db1'}, cfg)
+    return events, status, '\n'.join(log)
+
+
+@pytest.mark.parametrize('fn', FNS)
+def test_a_stop_that_uses_its_whole_limit_and_then_ends_does_not_end_the_update(fn):
+    """The unit used its 90 seconds and systemd killed TAK Server: state goes deactivating, failed."""
+    events, status, text = _run(fn, stop='timeout', states=('deactivating', 'deactivating', 'failed'))
+    assert events.count('install-core') >= 1, text
+    assert status['complete'] is True and status['error'] is False, text
+    assert 'TAK Server stopped' in text and 'failed' in text
+
+
+@pytest.mark.parametrize('fn', FNS)
+def test_a_stop_that_never_ends_changes_nothing_and_starts_tak_server_again(fn):
+    events, status, text = _run(fn, stop='timeout', states=('deactivating',))
+    assert 'install-core' not in events, text
+    assert status['error'] is True and status['complete'] is False
+    assert events[-1] == 'start', events          # TAK Server is started again, not left down
+    assert 'did not stop' in text and 'deactivating' in text
+    assert 'nothing was changed' in text.lower()
+
+
+@pytest.mark.parametrize('fn', FNS)
+def test_a_stop_that_fails_while_tak_server_is_still_active_changes_nothing(fn):
+    events, status, text = _run(fn, stop='rc1', states=('active',))
+    assert 'install-core' not in events, text
+    assert status['error'] is True and status['complete'] is False
+    assert 'did not stop' in text and 'active' in text
+
+
+@pytest.mark.parametrize('fn', FNS)
+def test_a_quiet_stop_runs_the_update_as_before_with_no_warning(fn):
+    events, status, text = _run(fn, stop='ok', states=('inactive',))
+    assert status['complete'] is True and status['error'] is False, text
+    assert '✓ TAK Server stopped' in text and 'did not return' not in text
+    assert events.index('stop') < events.index('install-core')
