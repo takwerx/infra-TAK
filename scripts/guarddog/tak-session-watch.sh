@@ -93,6 +93,9 @@ LOCAL_PEER_RE='^(127\.|::1|172\.(1[6-9]|2[0-9]|3[01])\.)'
 mkdir -p "$STATE_DIR" "$LOGDIR" 2>/dev/null
 
 _log()  { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') | $1" >> "$LOGFILE"; }
+# gd_is_container and gd_tak_expected_java (the 5.9 closed-row filter below asks them) live here. Without
+# this line the filter never switched on, on a real box (10.5.0 T8, seen on a 5.9 Rocky box).
+source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
 _quiet_exit() { echo 0 > "$FAIL_FILE"; rm -f "$STATE_FILE" "$STATE_SINCE_FILE" "$SEEN_FILE"; exit 0; }
 
 _cleanup() { rm -f "$OWN_PEM" "$OWN_KEY"; }

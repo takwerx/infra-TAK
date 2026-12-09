@@ -174,6 +174,31 @@ def test_the_watcher_still_alerts_on_a_live_row_with_no_channel_on_59():
     assert _watch(rows, dead_noise=True)['groupless'] == 1
 
 
+def test_the_watcher_loads_the_guard_dog_library_so_the_59_filter_can_switch_on(tmp_path):
+    # The filter asks gd_is_container and gd_tak_expected_java, which live in _gd-tak-lib.sh. The watcher never
+    # sourced that file, so on a real 5.9 box DEAD_NOISE stayed 0 and closed rows were counted (seen on a 5.9 Rocky
+    # box: the CHECK line had no stale_rows field). Run the watcher's own prelude and decision for real.
+    import os
+    lib = REPO / 'scripts' / 'guarddog' / '_gd-tak-lib.sh'
+    src = [l for l in WATCH.splitlines() if re.match(r'\s*source\s+/opt/tak-guarddog/_gd-tak-lib\.sh', l)]
+    assert src, 'tak-session-watch.sh does not source _gd-tak-lib.sh'
+    assert WATCH.index(src[0]) < WATCH.index('DEAD_NOISE=0')
+    block = WATCH[WATCH.index('DEAD_NOISE=0'):]
+    block = block[:block.index('\nfi\n') + 4]
+    fake = tmp_path / 'bin'
+    fake.mkdir()
+    (fake / 'dpkg-query').write_text('#!/bin/sh\necho "$FAKE_TAK_VERSION"\n')
+    (fake / 'dpkg-query').chmod(0o755)
+    script = src[0].replace('/opt/tak-guarddog/_gd-tak-lib.sh', str(lib)) + '\n' + block + '\necho "DEAD_NOISE=$DEAD_NOISE"\n'
+    def run(version):
+        env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ['PATH'], FAKE_TAK_VERSION=version,
+                   GD_CONF_FILE=str(tmp_path / 'none.conf'))
+        r = subprocess.run(['bash', '-c', script], capture_output=True, text=True, env=env, timeout=30)
+        return r.stdout.strip().splitlines()[-1]
+    assert run('5.9-RELEASE24') == 'DEAD_NOISE=1'
+    assert run('5.8-RELEASE105') == 'DEAD_NOISE=0'
+
+
 def test_the_watcher_decides_59_from_the_installed_release_and_never_in_a_container():
     i = WATCH.index('DEAD_NOISE=0')
     block = WATCH[i:i + 400]
