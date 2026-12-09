@@ -200,3 +200,25 @@ def test_deb_unreadable_keeps_the_old_message(box):
     ok, err = box.ns['_assert_uploaded_db_deb_matches_server_one'](S1, box.package_file(DEB_NAME), DEB_NAME)
     assert ok is False
     assert err == f'Could not read Version from uploaded {DEB_NAME} (dpkg-deb -f failed).'
+
+
+# ── the file-name fallback (no rpm tool on the console) reads plain strings ─────────────────
+
+@pytest.mark.parametrize('name, want', [
+    ('takserver-database-5.8-RELEASE105.noarch.rpm', ('takserver-database', '5.8-RELEASE105')),
+    ('takserver-core-5.9-RELEASE-24.noarch.rpm', ('takserver-core', '5.9-RELEASE-24')),
+    ('takserver-database-5.8-RELEASE.noarch.rpm', (None, None)),
+    ('takserver-database.noarch.rpm', (None, None)),
+    ('-RELEASE105.rpm', (None, None)),
+    ('takserver-database-x.8-RELEASE105.rpm', (None, None)),
+    ('takserver-database-' + '0' * 20000 + '-RELEASE.rpm', (None, None)),
+])
+def test_file_name_fallback(box, name, want):
+    # the function reads the name only: no file is needed (and a 20,000-character name cannot be a file)
+    assert box.ns['_local_rpm_fields']('/uploads/' + name) == want
+
+
+def test_file_name_fallback_does_not_use_a_regex_on_the_file_name():
+    """CodeQL py/polynomial-redos flagged a regex on the uploaded file name (PR 1005)."""
+    src = _src('_local_rpm_fields')
+    assert '_TAK_RELEASE_RE' not in src and 're.' not in src
