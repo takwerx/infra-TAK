@@ -156,6 +156,14 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-02 on a fresh-install two-VM pair (AWS Ubuntu 22.04, TAK 5.7-RELEASE43 core and database; Server One's SSH user a non-root user with `NOPASSWD: ALL`): the console's Update TAK Server with the 5.8-RELEASE105 core and database packages took the guided two-server migration; the new PostgreSQL 18 cluster ended with `ssl = on` and TAK Server held 4 TLS connections to it.
 - Not tested: the RHEL layout (`/var/lib/pgsql/N/data`), which uses `pg_upgrade` directly and the same file modes.
 
+## TAK Server 5.9: needs Java 25 (ops #1816)
+
+**Source (official):** the TAK Server 5.9-RELEASE24 packages (`takserver-core_5.9-RELEASE24_all.deb`, `takserver-5.9-RELEASE24.noarch.rpm`, the hardened Docker zip) and `TAK_Server_Configuration_Guide_5.9.pdf` (pp. 7-11, 21-23), from tak.gov.
+- The package depends on `openjdk-25-jdk` (deb) or `java-25-openjdk-devel` (rpm); 5.8 depended on Java 17. `SchemaManager.jar` is Java class version 69 (Java 25). No maintainer script sets `JAVA_HOME` or calls `alternatives`: the database script runs the first `java` on PATH, so the default `java` must be 25 before the package installs. The guide says the same (`java -version`, then `alternatives --config java`).
+- ✅ verified Dec 5, 2026 on a fresh Rocky 9 box (fresh-install run fi-20261205-150715): with Java 17 as the default the schema step fails with `UnsupportedClassVersionError ... class file version 69.0, only recognizes up to 61.0`, and the installer still prints "Database updated".
+- Read from the package, not yet run on a box: PostgreSQL stays 18 (db scripts identical to 5.8), schema goes V106 to V109, `makeCert.sh` makes 4096-bit RSA keys, `enable_admin.sh` and `start.sh` are gone from `/opt/tak`, CoreConfig `updateinterval` is documented in seconds (the 5.8 guide said milliseconds), the hardened Docker bundle moves to Temurin 25.
+- What infra-TAK does about it: refuses 5.9 packages until the upgrade path is built (plan: `docs/TAK-SERVER-5.9-UPGRADE-PATH.md` in the private takwerx/infra-TAK-notes repo).
+
 ## MediaMTX 1.22.1: the WebRTC audio panic (ops #1743)
 
 **Source (official):** the v1.22.1 release notes (https://github.com/bluenviron/mediamtx/releases/tag/v1.22.1) and `git compare v1.22.0...v1.22.1` (3 commits; the only code change is `internal/protocols/webrtc/inbound_track.go`, the audio RTP reorder buffer size 5 -> 4, a power of two; upstream #6607, #6329).
@@ -219,6 +227,17 @@ What the Connect card on the Authentik page relies on. Read from the Authentik 2
 - Authentik API: POST `sources/oauth/` with null URLs answers 400 (leave the URL keys out); PUT, not PATCH, on `policies/bindings` and `flows/bindings`; the source slug must equal the slug in the redirect address.
 - Security advisory GHSA-jw8g-8f5p-9pwm (critical, Nov 25, 2026): on an older Authentik a policy that errors can let a flow stage be skipped. Fixed in 2026.8.7 and 2026.5.9. Connect refuses older versions.
 - Not verified: Google 2-Step Verification applied to "Sign in with Google" in another app (Google's docs say nothing); Authentik cannot see it, so it is never counted as our second step. Authentik older than 2026.8.7. Two Google accounts on one user (upstream goauthentik#25331: a redirect, not a clear error).
+
+## keytool: a password on stdin instead of `-storepass` (ops #1530)
+
+Official: keytool takes `-storepass:env NAME` and `-storepass:file FILE` besides a plain value, and prompts when no password option is given (JDK 17 keytool documentation). A plain `-storepass VALUE` is readable by every local account in `ps`. What the prompt does on a pipe, ✅ verified Sun Dec 6, 2026 with the JDK 17 keytool on the Studio (`work/ops/1530-notes/kt-stdin/probe.sh`; to be seen again on a TAK Server box):
+- With no console (a pipe), keytool reads each prompt's answer as one line of stdin. Quotes, spaces, `$`, `|` and backticks in the line are taken as they are.
+- An existing store: one line. A NEW store: the same line twice ("Re-enter new password"). `-importkeystore`: the destination first (twice when it is new), then the source. Extra lines are never read.
+- A short input for a NEW store does not fail: keytool prints "Too many failures - try later", makes no file, and exits 0. Check that the file exists afterwards.
+- A wrong password for an existing store exits 1. An EMPTY stdin for `-list` lists the store with no integrity check and exits 0.
+- A password under 6 characters is refused for a new store either way.
+- The prompts go to stderr, so `keytool -list` output on stdout parses as before.
+- `docker exec` and `docker run` pass stdin only with `-i`. `runuser` and `sudo` pass it as is. `-storepass:file /dev/stdin` was not used: after `runuser` drops to `tak`, re-opening a pipe through /dev/stdin can be refused (assumed, not tested).
 
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 

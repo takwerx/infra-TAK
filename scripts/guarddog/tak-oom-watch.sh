@@ -6,6 +6,13 @@
 # and large DataSyncs exhaust the api process, which survives its OOM and keeps
 # throwing HTTP 500s (so process-watch never fires). Attribute which process
 # tripped so the parked heap-rebalance decision has field evidence.
+# Ignite data region: TAK 5.8 leaves Ignite group-cache rows behind for every closed
+# client connection (~67 KB each, a removeUser race) and frees them only on restart.
+# They live in Ignite's off-heap data region, so a full region is NOT a Java heap OOM:
+# Ignite logs "Out of memory in data region [name=" (text checked in ignite-core
+# 2.18.0, TAK 5.8). Match that text, never the class name IgniteOutOfMemoryException:
+# the JVM's class-load log prints the class name in *-console.log on every start.
+# Defense until TAK fixes the leak upstream; the clean restart below clears the rows.
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
 type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown tak-oom-watch && exit 0
 
@@ -30,13 +37,30 @@ if [ -n "$_tak_started" ]; then
   [ "$_tak_age" -ge 0 ] && [ "$_tak_age" -lt "$STARTUP_GRACE" ] && exit 0
 fi
 
-# Check for OutOfMemoryError in the watched logs; remember which process(es) tripped
+# Check for a Java heap OOM or a full Ignite data region in the watched logs;
+# remember which process(es) tripped, which kind, and which file(s) hold it.
+HEAP_PAT="OutOfMemoryError: Java heap space"
+REGION_PAT="Out of memory in data region"
 TRIPPED=""
+KINDS=""
+HIT_FILES=""
 for _proc in $OOM_PROCS; do
-  if grep -q "OutOfMemoryError: Java heap space" "$LOGDIR/takserver-$_proc.log" 2>/dev/null; then
-    TRIPPED="${TRIPPED:+$TRIPPED+}$_proc"
+  _hit=""
+  _f="$LOGDIR/takserver-$_proc.log"
+  if grep -qF "$HEAP_PAT" "$_f" 2>/dev/null; then
+    _hit=1; HIT_FILES="$HIT_FILES $_f"
+    case " $KINDS " in *" heap "*) ;; *) KINDS="$KINDS heap" ;; esac
   fi
+  for _f in "$LOGDIR/takserver-$_proc.log" "$LOGDIR/takserver-$_proc-console.log"; do
+    if grep -qF "$REGION_PAT" "$_f" 2>/dev/null; then
+      _hit=1
+      case " $HIT_FILES " in *" $_f "*) ;; *) HIT_FILES="$HIT_FILES $_f" ;; esac
+      case " $KINDS " in *" ignite-region "*) ;; *) KINDS="$KINDS ignite-region" ;; esac
+    fi
+  done
+  [ -n "$_hit" ] && TRIPPED="${TRIPPED:+$TRIPPED+}$_proc"
 done
+KINDS="${KINDS# }"
 
 if [ -n "$TRIPPED" ]; then
   # Only restart once until logs clear — one gate for the whole TAK stack,
@@ -49,25 +73,31 @@ if [ -n "$TRIPPED" ]; then
     MEMFREE="$(free -h | awk '/Mem:/ {print $4}')"
 
     mkdir -p /var/log/takguard
-    echo "$TS | restart | OOM detected ($TRIPPED) | load=$LOAD | mem_free=$MEMFREE" >> /var/log/takguard/restarts.log
+    echo "$TS | restart | OOM detected ($TRIPPED; $KINDS) | load=$LOAD | mem_free=$MEMFREE" >> /var/log/takguard/restarts.log
 
     SUBJ="TAK OOM Restart ($TRIPPED) on $SERVER_IDENTIFIER"
     BODY="TAK Server process(es) [$TRIPPED] experienced Out of Memory error and TAK Server was restarted.
 
 Server: $SERVER_IDENTIFIER
 Process(es): $TRIPPED
+Kind: $KINDS
 Time (UTC): $TS
 Load: $LOAD
 Free Memory: $MEMFREE
 
-This usually indicates:
+Kind 'heap' (Java heap space) usually indicates:
 - Java heap exhaustion (not system RAM)
-- Memory leak in application
 - Too many concurrent connections
-- Client reconnect loops causing object accumulation
 - api process: large Data Sync operations exhausting the API heap
 
-The tripped log(s) were rotated to $LOGDIR/takserver-<process>.log.pre-oom-<timestamp> for forensics.
+Kind 'ignite-region' (Out of memory in data region) means TAK's Ignite cache memory
+filled up. On TAK Server 5.8 the known cause is a leak: every client connection that
+closes leaves rows in Ignite's group caches (about 67 KB each), and TAK frees them only
+on restart. Clients that reconnect often (poor coverage, roaming, sleep/wake) fill it
+faster. The restart cleared those rows. If this repeats, look for clients in a
+reconnect loop.
+
+The tripped log file(s) were rotated to <file>.pre-oom-<timestamp> in $LOGDIR for forensics:$HIT_FILES
 Consider reviewing Data Retention settings in TAK Server UI.
 "
 
@@ -105,12 +135,12 @@ Consider reviewing Data Retention settings in TAK Server UI.
     gd_is_container || pkill -9 -u tak 2>/dev/null || true
     sleep 1
     rm -rf /opt/tak/work
-    # TAK writes to a new file on startup; rotate ONLY the log(s) that tripped and
-    # keep last 3 pre-OOM logs per process for forensics.
+    # TAK writes to a new file on startup; rotate ONLY the log file(s) that tripped
+    # (a main log and/or a -console log) and keep the last 3 pre-OOM copies of each.
     _rot_ts="$(date +%Y%m%d-%H%M%S)"
-    for _proc in $(echo "$TRIPPED" | tr '+' ' '); do
-      mv "$LOGDIR/takserver-$_proc.log" "$LOGDIR/takserver-$_proc.log.pre-oom-$_rot_ts" 2>/dev/null || true
-      ls -t "$LOGDIR/takserver-$_proc.log.pre-oom-"* 2>/dev/null | tail -n +4 | xargs rm -f 2>/dev/null || true
+    for _f in $HIT_FILES; do
+      mv "$_f" "$_f.pre-oom-$_rot_ts" 2>/dev/null || true
+      ls -t "$_f.pre-oom-"* 2>/dev/null | tail -n +4 | xargs rm -f 2>/dev/null || true
     done
     gd_tak_start
   fi

@@ -316,9 +316,10 @@ def test_remote_probe_script_runs_as_a_shell_script_and_reads_a_real_file(tmp_pa
 def _override(docker, remote=False):
     ns = _ns(docker, required=False)
     ns.update({
-        'CONFIG_DIR': '/nonexistent', 'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.15.1',
+        'CONFIG_DIR': '/nonexistent', 'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.16.0',
         'INFRATAK_DOCKER_NETWORK': 'infratak',
         '_get_takserver_host': lambda s: '', '_cloudtak_video_host_pin': lambda s: '',
+        '_cloudtak_webrtc_wanted': lambda s, d=None: False,   # ops #1813: Go Live's override has its own tests
         '_cloudtak_stream_host_pin': lambda s: '', '_cloudtak_takserver_host_pin': lambda s: None,
         '_ensure_infratak_docker_network': lambda: None, '_host_arch': lambda: 'amd64',
         '_container_ca_trust': lambda node=False: ('', ''),

@@ -330,6 +330,7 @@ def _route_env(tmp_path, *, container=True, bundle=TOP, layout=None, installed='
     for c in ('_TAK_VER_RE', '_TAK_RELEASE_RE', 'TAK_GATE_BLOCK_FROM'):
         exec(_const(c), n)
     n['TAK_GATE_MESSAGE'] = 'gate'
+    n['_tak_staged_unsupported_message'] = lambda fedhub=False: None   # ops #1816: the 5.9 stop has its own test file
     _load(n, ['_tak_artifact_version', '_tak_target_version_gate', '_tak_already_on_58',
               '_tak_release_key', '_tak_package_downgrade', '_tak_fmt_release',
               '_tak_cross_minor_downgrade_message', '_tak_container_on_58_data'])

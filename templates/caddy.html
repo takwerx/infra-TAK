@@ -356,6 +356,7 @@ async function deployCaddy(opts){
 var _DNS_STATUS={
     ok:['✓ points here','var(--green)'],
     local:['✓ points here (LAN address)','var(--green)'],
+    relay:['✓ points to this server’s relay','var(--green)'],
     mismatch:['✗ points elsewhere','var(--red)'],
     missing:['✗ no A record','var(--red)'],
     error:['? lookup failed on this server','var(--yellow)'],
@@ -371,7 +372,7 @@ function renderDnsCheck(box,res,button){
     var top=document.createElement('div');
     top.style.cssText='font-size:13px;line-height:1.6;margin-bottom:12px;white-space:pre-wrap';
     if(res.message){top.style.color='var(--red)';top.textContent=button?res.message.replace(/press Retry\.$/,'press '+button+'.'):res.message}
-    else{top.style.color='var(--green)';top.textContent='✓ Every name Caddy serves points to this server ('+(res.server_ip||'IP unknown')+').'}
+    else{top.style.color='var(--green)';top.textContent=res.relay_ip?'✓ Every name Caddy serves points to this server or its relay ('+res.relay_ip+').':'✓ Every name Caddy serves points to this server ('+(res.server_ip||'IP unknown')+').'}
     box.appendChild(top);
     var grid=document.createElement('div');
     grid.style.cssText='display:grid;grid-template-columns:minmax(180px,1.4fr) minmax(120px,1fr) minmax(160px,1fr);gap:6px 16px;font-family:\'JetBrains Mono\',monospace;font-size:12px';
@@ -388,7 +389,7 @@ function renderDnsCheck(box,res,button){
         var s=_dnsCell(label,color);if(h.error)s.title=h.error;grid.appendChild(s);
     });
     box.appendChild(grid);
-    var foot=_dnsCell('This server: '+(res.server_ip||'unknown')+'. Names marked "not used yet" only need a record once you install that service.','var(--text-dim)');
+    var foot=_dnsCell('This server: '+(res.server_ip||'unknown')+(res.relay_ip?'. Relay: '+res.relay_ip+' (point your names here)':'')+'. Names marked "not used yet" only need a record once you install that service.','var(--text-dim)');
     foot.style.cssText+=';font-size:11px;margin-top:10px';
     box.appendChild(foot);
 }

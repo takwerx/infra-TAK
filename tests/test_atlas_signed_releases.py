@@ -30,6 +30,7 @@ prove that a function was called, not that a box could tell a forged release
 from a real one.
 """
 
+import os
 import pathlib
 import subprocess
 import sys
@@ -358,6 +359,49 @@ def test_a_moved_tag_is_fetched_and_then_caught(box, keys, plog):
 
     with pytest.raises(RuntimeError, match='not by a trusted ATLAS release key'):
         atlas._verify_release(str(deployed), plog.append, 'v1.1.0', moved)
+
+
+def test_the_fetch_and_the_build_stamp_work_in_a_folder_git_calls_foreign(
+        box, keys, plog, monkeypatch):
+    """infra-TAK #934: an ATLAS folder often has mixed owners (work tree made
+    as root, `.git` by the console user). Git then refuses it with "dubious
+    ownership" unless the command names the folder in `safe.directory`, and
+    Update stopped at "Step 1/3: Fetching" after the backup, every time.
+
+    `GIT_TEST_ASSUME_DIFFERENT_OWNER` is git's own switch for this check, so the
+    refusal here is git's real one, not a stub, and needs no root to make.
+    """
+    source, mirror, deployed = box
+    new = source.make_commit('v1.1.0')
+    _publish(source, mirror, 'v1.1.0', source.signed('v1.1.0', keys['release'][0], commit=new))
+    monkeypatch.setenv('GIT_TEST_ASSUME_DIFFERENT_OWNER', '1')
+    # The CI runner image trusts every folder in the SYSTEM git config
+    # (`safe.directory = *`), so git never refused there and the proof below
+    # failed on the first CI run of PR #935. Read no system or user git config:
+    # the only trust left is the one the command names for itself.
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
+
+    bare = subprocess.run(['git', '-C', str(deployed), 'log', '-1'],
+                          capture_output=True, text=True)
+    assert 'dubious ownership' in bare.stderr, 'the test must really reproduce the refusal'
+
+    fetched = subprocess.run(atlas._fetch_tag_argv(str(deployed), 'v1.1.0'),
+                             capture_output=True, text=True)
+    assert fetched.returncode == 0, fetched.stderr
+    assert 'dubious ownership' not in fetched.stderr
+    atlas._verify_release(str(deployed), plog.append, 'v1.1.0', new)
+
+    stamped = atlas._write_build_file(str(deployed), plog.append)
+    assert stamped, 'the build stamp must be written for a mixed-owner folder'
+    assert (deployed / 'BUILD').read_text().startswith('revision=')
+
+
+def test_the_fetch_trusts_only_the_folder_it_runs_in(tmp_path):
+    argv = atlas._fetch_tag_argv(str(tmp_path / 'inst'), 'v1.1.0')
+    assert argv[:5] == ['git', '-C', str(tmp_path / 'inst'), '-c',
+                        'safe.directory=' + str(tmp_path / 'inst')]
+    assert not any(a in ('safe.directory=*', 'safe.directory=/') for a in argv)
 
 
 def test_install_and_update_fetch_the_same_way():

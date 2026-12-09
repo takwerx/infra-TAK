@@ -4010,7 +4010,8 @@ def _write_build_file(dirpath, plog=None):
     """
     try:
         r = subprocess.run(
-            ['git', '-C', dirpath, 'log', '-1', '--format=%h %cs'],
+            ['git', '-C', dirpath, '-c', 'safe.directory=' + dirpath,
+             'log', '-1', '--format=%h %cs'],
             capture_output=True, text=True, timeout=30,
         )
         if r.returncode != 0 or not r.stdout.strip():
@@ -4204,7 +4205,14 @@ def _fetch_tag_argv(dirpath, tag):
     `--no-tags` stops git following other tags in along with it.
     """
     ref = 'refs/tags/' + tag
-    return ['git', '-C', dirpath, 'fetch', '--no-tags', '--depth=1', 'origin',
+    # ⚠️ **`-c safe.directory` for this one folder (infra-TAK #934).** An ATLAS
+    # folder often has mixed owners (work tree made as root, `.git` by the
+    # console user). Git 2.35.2+ then refuses it with "dubious ownership" and
+    # Update stopped here, after the backup, on every press. The sibling calls
+    # (`_verify_release`, `_module_git`) already pass it. Never `*`: it names
+    # only the folder being updated.
+    return ['git', '-C', dirpath, '-c', 'safe.directory=' + dirpath,
+            'fetch', '--no-tags', '--depth=1', 'origin',
             '+%s:%s' % (ref, ref)]
 
 
@@ -6366,13 +6374,23 @@ def _db_container(project):
     return ids[0] if ids else ''
 
 
-def _run_pg_dump(cid):
-    """(returncode, stdout bytes, stderr text) of `pg_dump` inside the database container."""
+def _run_docker_bytes(argv, timeout):
+    """(returncode, stdout bytes, stderr text) of one command; never raises."""
     try:
-        p = subprocess.run(atlas_backup.dump_argv(cid), capture_output=True, timeout=1800)
+        p = subprocess.run(argv, capture_output=True, timeout=timeout)
     except Exception as exc:
         return 1, b'', str(exc)
     return p.returncode, p.stdout or b'', (p.stderr or b'').decode('utf-8', 'replace')
+
+
+def _run_pg_dump(cid):
+    """(returncode, dump bytes, error text) of `pg_dump` inside the database container.
+
+    ⚠️ **Staged and read back in parts, never one stdout.** On a non-root console the broker
+    returns a command's whole stdout in one reply capped at 32 MiB, so a real deployment's dump
+    failed with "response exceeds MAX_MSG" (CORAZ, Dec 5 2026). See `atlas_backup.CHUNK`.
+    """
+    return atlas_backup.read_staged_dump(cid, _run_docker_bytes)
 
 
 def _dump_version(ctx, inst, installed, plog=None):
