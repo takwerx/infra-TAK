@@ -104,9 +104,10 @@ class Box:
             box.events.append(('run', ' '.join(argv)))
             return types.SimpleNamespace(stdout='active\n', returncode=0)
 
-        def reclaim(plog=None):
+        def reclaim(plog=None, stop_mediamtx=True):
             box.events.append(('reclaim',))
-            return ['mediamtx-webeditor', 'mediamtx'] if migrated else []
+            # ops #1877: Patch web editor leaves the video server running
+            return (['mediamtx-webeditor', 'mediamtx'] if stop_mediamtx else ['mediamtx-webeditor']) if migrated else []
 
         def write_priv(path, content, mode='w', perm=None):
             box.events.append(('write', pathlib.Path(path).name))
@@ -277,8 +278,9 @@ def test_a_needed_write_takes_the_old_path(tmp_path, monkeypatch, kw, what):
     out = box.patch()
     assert out['success'] is True
     assert box.kinds().count('reclaim') == 1, 'the folder is taken back exactly once'
-    assert out['mediamtx_stopped'] is True
-    assert 'MediaMTX was not stopped' not in out['message']
+    # ops #1877: the take-back stops the web editor only; the video server keeps running
+    assert out['mediamtx_stopped'] is False
+    assert 'MediaMTX was not stopped' in out['message']
     # the order that ops #643 depends on: take the folder back, THEN write into it
     first_write = box.kinds().index('write')
     assert box.kinds().index('reclaim') < first_write
@@ -312,7 +314,7 @@ def test_a_link_in_the_folder_takes_the_old_path_and_is_cleaned(tmp_path, monkey
     (box.ed / 'planted').symlink_to('/etc/hostname')
     out = box.patch()
     assert box.kinds().count('reclaim') == 1
-    assert out['mediamtx_stopped'] is True
+    assert out['mediamtx_stopped'] is False          # ops #1877
     assert 'read' not in box.kinds()[:box.kinds().index('reclaim')], 'nothing is read before the take-back'
 
 
