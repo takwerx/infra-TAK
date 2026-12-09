@@ -110712,31 +110712,41 @@ TAK_LIB_DIR = '/opt/tak/lib'
 TAK_PLUGINS_CONF_DIR = '/opt/tak/conf/plugins'
 
 
+def _takserver_plugin_dir_names(path, suffix):
+    """Sorted names ending in `suffix` in a TAK Server plugin folder (ops #1952).
+
+    A plain read, not `ls` through the root broker: both folders are readable by the console on
+    every layout (native 755, Docker bundle 775), and `ls` is not on the broker's allow-list, so each
+    call through it left a WOULD-DENY in the broker audit log (it holds broker enforcement off for
+    72 h) and an enforcing broker refuses it, so the plugin list showed empty. A folder the console
+    cannot read is an empty list, never a 500 (what an enforcing broker already gave)."""
+    try:
+        return sorted(fn for fn in os.listdir(path) if fn.endswith(suffix))
+    except OSError:
+        return []
+
+
 @app.route('/api/takserver/plugins/list')
 @login_required
 def takserver_plugins_list():
     """List installed plugins: union of JARs in /opt/tak/lib/ and YAMLs in /opt/tak/conf/plugins/."""
     plugins = {}
     if os.path.isdir(TAK_LIB_DIR):
-        r = subprocess.run(_sudo_wrap(['ls', TAK_LIB_DIR]), capture_output=True, text=True, timeout=5)
-        for fn in (r.stdout.splitlines() if r.returncode == 0 else []):
-            if fn.endswith('.jar'):
-                stem = fn[:-4]
-                plugins[stem] = {'jar': fn, 'classname': None, 'has_config': False}
+        for fn in _takserver_plugin_dir_names(TAK_LIB_DIR, '.jar'):
+            stem = fn[:-4]
+            plugins[stem] = {'jar': fn, 'classname': None, 'has_config': False}
     if os.path.isdir(TAK_PLUGINS_CONF_DIR):
-        r2 = subprocess.run(_sudo_wrap(['ls', TAK_PLUGINS_CONF_DIR]), capture_output=True, text=True, timeout=5)
-        for fn in (r2.stdout.splitlines() if r2.returncode == 0 else []):
-            if fn.endswith('.yaml'):
-                classname = fn[:-5]
-                matched = False
-                for stem, entry in plugins.items():
-                    if stem.lower().replace('-', '').replace('_', '') in classname.lower().replace('.', '').replace('-', '').replace('_', ''):
-                        entry['classname'] = classname
-                        entry['has_config'] = True
-                        matched = True
-                        break
-                if not matched:
-                    plugins[classname] = {'jar': None, 'classname': classname, 'has_config': True}
+        for fn in _takserver_plugin_dir_names(TAK_PLUGINS_CONF_DIR, '.yaml'):
+            classname = fn[:-5]
+            matched = False
+            for stem, entry in plugins.items():
+                if stem.lower().replace('-', '').replace('_', '') in classname.lower().replace('.', '').replace('-', '').replace('_', ''):
+                    entry['classname'] = classname
+                    entry['has_config'] = True
+                    matched = True
+                    break
+            if not matched:
+                plugins[classname] = {'jar': None, 'classname': classname, 'has_config': True}
     result = sorted(plugins.values(), key=lambda x: (x['jar'] is None, x.get('jar') or x.get('classname', '')))
     return jsonify({'plugins': result})
 
@@ -110872,10 +110882,9 @@ def takserver_plugin_remove(jarname):
         subprocess.run(_sudo_wrap(['rm', jar_path]), capture_output=True, text=True, timeout=10)
         removed_yaml = []
         if os.path.isdir(TAK_PLUGINS_CONF_DIR):
-            r2 = subprocess.run(_sudo_wrap(['ls', TAK_PLUGINS_CONF_DIR]), capture_output=True, text=True, timeout=5)
             stem = jarname[:-4].lower().replace('-', '').replace('_', '')
-            for fn in (r2.stdout.splitlines() if r2.returncode == 0 else []):
-                if fn.endswith('.yaml') and stem in fn.lower().replace('.', '').replace('-', '').replace('_', ''):
+            for fn in _takserver_plugin_dir_names(TAK_PLUGINS_CONF_DIR, '.yaml'):
+                if stem in fn.lower().replace('.', '').replace('-', '').replace('_', ''):
                     subprocess.run(_sudo_wrap(['rm', os.path.join(TAK_PLUGINS_CONF_DIR, fn)]),
                                    capture_output=True, text=True, timeout=10)
                     removed_yaml.append(fn)
