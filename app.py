@@ -119032,6 +119032,58 @@ def wait_for_package_lock():
         log_step, deploy_log, lambda: deploy_status.get('cancelled'))
 
 
+# ops #1988: fresh-install run fi-20261209-105141 (Ubuntu 22.04, dev 6961d74). The TAK Server deploy
+# ran `apt-get install` of the .deb; the download from a slow host took 9 minutes, so the console's
+# 600 s limit (run_cmd) fired while the takserver postinst was still running. The console stops its
+# own shell at the limit; apt-get and dpkg keep running and keep the dpkg lock. The deploy then went
+# to its dpkg fallback (it failed on that lock), read the half-configured state and stopped with
+# "FATAL: TAK Server did not install", seconds before dpkg finished a good install. A package that
+# is still being configured is not a failed install: after the limit, wait for apt and dpkg to end,
+# then read the package state.
+TAK_APT_SETTLE_WAIT = 1200     # seconds to wait for a running apt/dpkg to end (a slow postinst, 81 s in the box)
+TAK_APT_SETTLE_POLL = 5
+
+
+def _tak_pkg_state():
+    """(dpkg status text, installed) for the takserver package. `installed` needs the package at
+    `install ok installed` AND the unpacked tree: an empty /opt/tak is what a failed unpack leaves."""
+    try:
+        st = subprocess.run("dpkg-query -W -f='${Status}' takserver 2>/dev/null",
+                            shell=True, capture_output=True, text=True, timeout=30).stdout.strip()
+    except Exception:
+        st = ''
+    return st, ('install ok installed' in st and os.path.exists('/opt/tak/CoreConfig.example.xml'))
+
+
+def _apt_or_dpkg_busy():
+    """True while an apt/dpkg lock file is open, or an apt-get/apt/dpkg process runs. The process
+    check covers a box with no lsof (_apt_lock_held fails open there). Never raises."""
+    if _apt_lock_held():
+        return True
+    try:
+        r = subprocess.run(['pgrep', '-x', 'apt-get|apt|dpkg'], capture_output=True, text=True, timeout=10)
+        return r.returncode == 0 and bool((r.stdout or '').strip())
+    except Exception:
+        return False
+
+
+def _tak_apt_settle(log_fn, max_wait=TAK_APT_SETTLE_WAIT, poll=TAK_APT_SETTLE_POLL):
+    """Wait (bounded) until no apt or dpkg is running, then read the takserver package state.
+    Returns (status text, installed). Returns at once when nothing is running. After max_wait it
+    gives up waiting, says so, and returns the state as it is."""
+    waited = 0
+    while _apt_or_dpkg_busy():
+        if waited >= max_wait:
+            log_fn(f"  ⚠ apt or dpkg is still running after {waited}s; going on with the package state as it is.")
+            break
+        if waited % 30 == 0:
+            log_fn(f"  ⏳ apt/dpkg is still working (the console's time limit for the step has passed); "
+                   f"waiting for it to end... {waited}s")
+        time.sleep(poll)
+        waited += poll
+    return _tak_pkg_state()
+
+
 # ==========================================================================
 # v10.1.27 — PGDG apt source: de-conflict, verify, roll back (items B2 + C)
 # ==========================================================================
@@ -120897,7 +120949,16 @@ def run_takserver_deploy(config):
             # an upgrade) is a downgrade; apt refuses with "Packages were downgraded and -y was used
             # without --allow-downgrades" otherwise. Harmless on a fresh install (no prior version).
             r1 = run_cmd(f'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --allow-downgrades {pkg} 2>&1', check=False)
+            _ok1 = bool(r1)
             if not r1:
+                # ops #1988: run_cmd stops at 600 s but its apt-get keeps running (and holds the
+                # dpkg lock). Wait for it to end and read the package state first: a slow download
+                # followed by a finished install is not a failure, and the dpkg fallback below
+                # would only die on the lock.
+                _st1, _ok1 = _tak_apt_settle(log_step)
+                if _ok1:
+                    log_step("  ✓ apt finished the install after the console's time limit (the package is installed).")
+            if not _ok1:
                 log_step("  apt-get failed, trying dpkg + dependency fix...")
                 run_cmd(f'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l dpkg -i {pkg} 2>&1', check=False)
                 run_cmd('DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -f -y 2>&1', "  Resolving dependencies...", check=False)
@@ -120925,11 +120986,11 @@ def run_takserver_deploy(config):
             # "✓ All certificates created" against a directory with no certs in it.
             # Measured on dev-4 2026-09-21. A customer would have read a fully green
             # deploy off a server that had never installed.
-            _pkg_state = subprocess.run(
-                "dpkg-query -W -f='${Status}' takserver 2>/dev/null",
-                shell=True, capture_output=True, text=True).stdout.strip()
-            _tak_installed = ('install ok installed' in _pkg_state
-                              and os.path.exists('/opt/tak/CoreConfig.example.xml'))
+            #
+            # ops #1988: first wait for any apt/dpkg still running (a step above can have hit
+            # the console's 600 s limit and left its process behind), so a package that is
+            # still being configured is not read as a failed install.
+            _pkg_state, _tak_installed = _tak_apt_settle(log_step)
             if not _tak_installed:
                 # Name the cause when we can. Converting a split-box (two-server) box
                 # back to single-server leaves takserver-core / takserver-database
