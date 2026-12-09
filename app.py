@@ -46659,21 +46659,38 @@ def _ssh_probe(host_cfg, cmd='echo ok', timeout=15, stdin_data=None):
         return False, _ssh_probe_error_text(e, timeout)
 
 
-def _remote_takserver_database_version(host_cfg):
-    """Installed takserver-database Version on host via SSH, or None if missing/unreadable."""
-    cmd = r"dpkg-query -W -f '${Version}' takserver-database 2>/dev/null || true"
+def _remote_takserver_database_version(host_cfg, rpm=False):
+    """Installed takserver-database Version on host via SSH, or None if missing/unreadable.
+
+    rpm=True asks `rpm -q` (RHEL/Rocky Server One, ops #1983); the default asks dpkg. rpm
+    prints "package ... is not installed" on stdout when the package is missing, so only a
+    line that starts with a digit counts as a version."""
+    if rpm:
+        cmd = r"rpm -q --qf '%{VERSION}-%{RELEASE}\n' takserver-database 2>/dev/null || true"
+    else:
+        cmd = r"dpkg-query -W -f '${Version}' takserver-database 2>/dev/null || true"
     ok, out = _ssh_probe(host_cfg, cmd, timeout=25)
     if not ok:
         return None, (out or 'ssh failed')[:300]
-    v = (out or '').strip()
+    lines = [l.strip() for l in (out or '').strip().splitlines() if l.strip()]
+    if rpm:
+        lines = [l for l in lines if l[:1].isdigit()]
+    v = lines[-1] if lines else ''
     return (v if v else None), None
 
 
 def _local_deb_control_fields(deb_path):
-    """Return (package_name, version) from .deb control, or (None, None)."""
+    """Return (package_name, version) from a .deb control file or a .rpm header, or (None, None).
+
+    A .rpm is read with `rpm -qp` (version is VERSION-RELEASE, the same string `rpm -q` gives
+    on the host). When `rpm` is not on the console, the name and the 5.x-RELEASEnnn part come
+    from the file name instead, so an Ubuntu console that holds a Rocky package pair can still
+    name the version (ops #1983)."""
     try:
         if not deb_path or not os.path.isfile(deb_path):
             return None, None
+        if str(deb_path).lower().endswith('.rpm'):
+            return _local_rpm_fields(deb_path)
         rp = subprocess.run(['dpkg-deb', '-f', deb_path, 'Package'], capture_output=True, text=True, timeout=30)
         rv = subprocess.run(['dpkg-deb', '-f', deb_path, 'Version'], capture_output=True, text=True, timeout=30)
         if rp.returncode != 0 or rv.returncode != 0:
@@ -46683,6 +46700,40 @@ def _local_deb_control_fields(deb_path):
         return (pkg or None, ver or None)
     except Exception:
         return None, None
+
+
+def _local_rpm_fields(rpm_path):
+    """(name, VERSION-RELEASE) of a .rpm file, or (None, None). Falls back to the file name."""
+    try:
+        if shutil.which('rpm'):
+            r = subprocess.run(['rpm', '-qp', '--qf', '%{NAME}\\n%{VERSION}-%{RELEASE}\\n', rpm_path],
+                               capture_output=True, text=True, timeout=30)
+            lines = [l.strip() for l in (r.stdout or '').splitlines() if l.strip()]
+            if r.returncode == 0 and len(lines) >= 2:
+                return lines[0], lines[1]
+    except Exception:
+        pass
+    # File-name fallback, read with plain string steps (no regex on an uploaded file name:
+    # CodeQL py/polynomial-redos). takserver-database-5.8-RELEASE105.noarch.rpm -> name
+    # "takserver-database", version "5.8-RELEASE105".
+    base = os.path.basename(str(rpm_path))
+    i = base.find('-RELEASE')
+    if i < 1:
+        return None, None
+    j = i
+    while j > 0 and (base[j - 1].isdigit() or base[j - 1] == '.'):
+        j -= 1
+    k = i + len('-RELEASE')
+    if base[k:k + 1] == '-':
+        k += 1
+    e = k
+    while e < len(base) and base[e].isdigit():
+        e += 1
+    prefix = base[j:i]
+    if e == k or '.' not in prefix.strip('.') or not prefix[:1].isdigit() or not prefix[-1:].isdigit():
+        return None, None
+    name = base[:j].rstrip('-_.')
+    return (name or None), base[j:e]
 
 
 def _validate_fedhub_deb_path(deb_path):
@@ -46772,27 +46823,39 @@ def _fedhub_host_refusal(cfg):
 
 def _assert_uploaded_db_deb_matches_server_one(s1_ref_cfg, local_deb_path, deb_filename):
     """
-    Ensure uploaded takserver-database .deb Version matches installed package on current Server One.
+    Ensure uploaded takserver-database package Version matches installed package on current Server One.
+    Works for a .deb (dpkg) and a .rpm (rpm -q, RHEL/Rocky Server One; ops #1983).
     s1_ref_cfg: SSH config for the existing DB host (saved server_one, not the migrate target).
     Returns (ok, error_message).
     """
+    is_rpm = str(local_deb_path or deb_filename or '').lower().endswith('.rpm')
+    kind, query = ('.rpm', 'rpm -q') if is_rpm else ('.deb', 'dpkg')
     pkg, deb_ver = _local_deb_control_fields(local_deb_path)
     if not deb_ver:
-        return False, f'Could not read Version from uploaded {deb_filename} (dpkg-deb -f failed).'
+        tool = 'rpm -qp' if is_rpm else 'dpkg-deb -f'
+        return False, f'Could not read Version from uploaded {deb_filename} ({tool} failed).'
     if pkg and 'database' not in pkg.lower():
-        return False, f'Uploaded .deb is package "{pkg}" — use takserver-database for this check.'
-    remote_ver, qerr = _remote_takserver_database_version(s1_ref_cfg)
+        return False, f'Uploaded {kind} is package "{pkg}" — use takserver-database for this check.'
+    remote_ver, qerr = _remote_takserver_database_version(s1_ref_cfg, rpm=is_rpm)
     if qerr:
         return False, f'Could not read takserver-database version on current Server One: {qerr}'
     if not remote_ver:
         return False, (
-            'takserver-database does not appear to be installed on the current Server One (no dpkg version). '
-            'Confirm SSH/key points at the live DB host, or install the package there first.'
+            f'takserver-database does not appear to be installed on the current Server One (no {query} version). '
+            f'Confirm SSH/key points at the live DB host, or install the package there first. '
+            f'The uploaded file is a {kind}, so the host must use {"rpm" if is_rpm else "dpkg"} packages.'
         )
-    if remote_ver != deb_ver:
+    if is_rpm:
+        # Same release on both sides: compare 5.x-RELEASEnnn, so a spelling difference in the
+        # release tag (RELEASE105 vs RELEASE-105) is not a false mismatch.
+        want, have = _tak_release_key(deb_ver), _tak_release_key(remote_ver)
+        same = (want == have) if (want and have) else (remote_ver == deb_ver)
+    else:
+        same = remote_ver == deb_ver
+    if not same:
         return False, (
             f'takserver-database version mismatch: current Server One has {remote_ver}, '
-            f'uploaded .deb is {deb_ver}. Upload the matching database .deb from tak.gov, then retry.'
+            f'uploaded {kind} is {deb_ver}. Upload the matching database {kind} from tak.gov, then retry.'
         )
     return True, None
 
@@ -120139,7 +120202,7 @@ def run_takserver_two_server_db_migrate(
                 mlog(f'✗ {ver_err}')
                 tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
                 return
-            mlog('✓ takserver-database .deb version matches current Server One')
+            mlog('✓ takserver-database package version matches current Server One')
 
         db_pass = (tak_cfg_snapshot.get('database', {}).get('password') or '').strip()
         if not db_pass and os.path.exists('/opt/tak/CoreConfig.xml'):
