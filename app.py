@@ -2365,7 +2365,7 @@ def clear_legacy_session_cookie(response):
     return response
 
 
-VERSION = "10.4.14-alpha"
+VERSION = "10.4.15-alpha"
 GITHUB_REPO = "takwerx/infra-TAK"
 
 # --- AGPL section 13: offer the Corresponding Source to network users ---------
@@ -14744,6 +14744,49 @@ def update_status():
     return resp
 
 
+# ops #1877 (lead's call, Dec 8, 2026): the boot sequencer stops the optional containers (WebODM, ATLAS MDM,
+# Print and the like) for the first minutes of a boot and saves their names in /var/lib/takguard/boot-deferred;
+# tak-post-start.sh starts them last. A boot that died in between leaves the list and the containers stopped.
+# 10.4.13 and older scripts do not read that list, so an Update Now or a Rollback starts what is on it first,
+# here, in the console that is still the newer one. It never blocks the click.
+_BOOT_DEFERRED_FILE = '/var/lib/takguard/boot-deferred'
+_BOOT_DEFERRED_NAME_RE = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*')
+
+
+def _start_boot_deferred_containers():
+    """Start the containers a boot stopped and never started again. Returns how many it started."""
+    try:
+        txt = _read_priv(_BOOT_DEFERRED_FILE)
+    except Exception:
+        return 0
+    names = sorted({n.strip() for n in (txt or '').splitlines() if _BOOT_DEFERRED_NAME_RE.fullmatch(n.strip())})
+    if not names:
+        return 0
+    try:
+        # the boot is still running its own start-up: it starts them itself, in its own order
+        _st = subprocess.run(['systemctl', 'show', 'tak-post-start.service', '-p', 'ActiveState', '--value'],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        if _st == 'activating':
+            return 0
+    except Exception:
+        pass
+    started = 0
+    for i in range(0, len(names), 4):          # four at a time: Docker's firewall changes on each start
+        grp = names[i:i + 4]
+        try:
+            r = subprocess.run(_sudo_wrap(['docker', 'start'] + grp), capture_output=True, text=True, timeout=120)
+            started += len([x for x in (r.stdout or '').split() if x in grp])
+        except Exception:
+            pass
+        if i + 4 < len(names):
+            time.sleep(3)
+    try:
+        _write_priv(_BOOT_DEFERRED_FILE, '')    # an empty list: nothing waits any more (the boot scripts read -s)
+    except Exception:
+        pass
+    return started
+
+
 def _update_apply_run(_update_lock, _job_id):
     """The update itself (ops #905: it runs in the thread started by update_apply).
 
@@ -14892,6 +14935,10 @@ def _update_apply_run(_update_lock, _job_id):
         except Exception:
             pass
 
+        try:
+            _start_boot_deferred_containers()      # ops #1877
+        except Exception:
+            pass
         _update_set_step(_job_id, 'Installing the new release...')
         checkout = _git(['checkout', '--force', target_ref], timeout=30)
         if checkout.returncode != 0 and '.lock' in _git_err(checkout).lower():
@@ -15787,6 +15834,10 @@ def console_rollback_api():
         redis_hazard = _rollback_redis_hazard_here(console_dir, target, f'Version {label}')
         print_hazard = _rollback_print_hazard_here(console_dir, target, f'Version {label}')   # ops #1468
         relay_hazard = _rollback_relay_slot_hazard_here(f'Version {label}')   # ops #1495
+        try:
+            _start_boot_deferred_containers()      # ops #1877: older scripts do not read the boot list
+        except Exception:
+            pass
         # 2. Check out FIRST. If this fails nothing else has been touched.
         checkout_r = _rollback_git(console_dir, ['checkout', '--force', target])
         if checkout_r.returncode != 0:
@@ -22667,15 +22718,18 @@ _DOCKERFILE_FROM_RE = re.compile(r'^[ \t]*FROM[ \t]+(?:--\S+[ \t]+)*(\S+)(?:[ \t
                                  re.IGNORECASE | re.MULTILINE)
 
 
-def _dockerfile_base_images(build_dir):
+def _dockerfile_base_images(build_dir, extra_dockerfiles=()):
     """FROM images of the Dockerfiles in build_dir and its direct subdirectories, in order,
     deduplicated. Skips build-stage names, `scratch` and ARG-templated names (`$X`), none
-    of which can be pulled as written."""
+    of which can be pulled as written. `extra_dockerfiles` are more Dockerfile paths,
+    relative to build_dir, for a build that sits deeper or has another name (ops #1998:
+    CloudTAK's tiles image, `tasks/pmtiles/Dockerfile.compose`)."""
     paths = [os.path.join(build_dir, 'Dockerfile')]
     try:
         paths += [os.path.join(build_dir, d, 'Dockerfile') for d in sorted(os.listdir(build_dir))]
     except OSError:
         pass
+    paths += [os.path.join(build_dir, x) for x in extra_dockerfiles]
     images = []
     for path in paths:
         try:
@@ -22693,14 +22747,14 @@ def _dockerfile_base_images(build_dir):
     return images
 
 
-def _pull_base_images(build_dir, wrap=None, plog=None, timeout=300):
+def _pull_base_images(build_dir, wrap=None, plog=None, timeout=300, extra_dockerfiles=()):
     """`docker pull` every FROM image under build_dir (argv passed through `wrap`, e.g.
     _sudo_wrap). Returns the images that could not be pulled. Never raises: a failed or
     timed-out pull only means the build uses the copy already on the box."""
     _log = plog or (lambda m: print(m, flush=True))
     _wrap = wrap or (lambda argv: argv)
     failed = []
-    for img in _dockerfile_base_images(build_dir):
+    for img in _dockerfile_base_images(build_dir, extra_dockerfiles):
         _log(f'  Pulling base image {img}...')
         try:
             r = subprocess.run(_wrap(['docker', 'pull', img]), cwd=build_dir,
@@ -24717,6 +24771,26 @@ def _remote_healthagent_fw_step(db_port, extra_src_ip=''):
     return ('if command -v firewall-cmd >/dev/null 2>&1 && sudo firewall-cmd --state >/dev/null 2>&1; then '
             + fd + 'elif command -v ufw >/dev/null 2>&1; then ' + ufw + 'fi; ')
 
+def _s1_stage_health_agent(s1_cfg, agent_src):
+    """Copy the Guard Dog health agent to a private folder on Server One (ops #1882).
+
+    The agent (and the unit written next to it) used to land at the fixed names
+    /tmp/tak-db-health-agent.py and /tmp/tak-db-health.service and were then `sudo mv`d into
+    place as root. Another account on Server One could take those names first. Now:
+    `mktemp -d` there (mode 700, random name), the agent inside it. Returns
+    (stage_cfg, stage, error): `stage` is the folder, or None with `error` set (then the folder
+    is already removed). The caller runs `_module_stage_release(stage_cfg)` when done."""
+    stage_cfg = {'target_mode': 'remote', 'remote': s1_cfg}
+    stage = _module_stage_dir(stage_cfg)
+    if not stage:
+        return stage_cfg, None, 'could not make a private staging folder on Server One'
+    ok, out = _scp_to_host(s1_cfg, agent_src, f'{stage}/tak-db-health-agent.py', timeout=30)
+    if not ok:
+        _module_stage_release(stage_cfg)
+        return stage_cfg, None, f'SCP failed: {(out or "")[:150]}'
+    return stage_cfg, stage, ''
+
+
 def _deploy_health_agent_to_server_one(s1_cfg):
     """Deploy Guard Dog health agent to Server One (SCP + systemd + 8080). Returns (ok, message).
 
@@ -24731,9 +24805,8 @@ def _deploy_health_agent_to_server_one(s1_cfg):
     # v10.0.5: land in /tmp, not /opt — Server One's SSH user (e.g. rocky) is NOT root and
     # scp can't sudo, so a direct scp to the root-owned /opt failed with "Permission denied".
     # setup_cmd then `sudo mv`s it from /tmp into /opt/tak-guarddog.
-    scp_ok, scp_out = _scp_to_host(s1_cfg, agent_src, '/tmp/', timeout=30)
-    if not scp_ok:
-        return False, f'SCP failed: {(scp_out or "")[:150]}'
+    # ops #1882: the copy goes to a private folder made with mktemp -d (below), not the fixed
+    # names /tmp/tak-db-health-agent.py and /tmp/tak-db-health.service (installed as root).
     # v0.9.46: scope 8080 to the source IP Server One ACTUALLY sees from the console
     # ($SSH_CLIENT — free, we're already SSH'd in) unioned with server_ip. The old
     # code pinned only server_ip, which is wrong on private-LAN splits where the
@@ -24750,12 +24823,15 @@ def _deploy_health_agent_to_server_one(s1_cfg):
     # Backend-aware (firewalld on RHEL/Rocky, ufw on Debian). $SRC is computed in setup_cmd
     # below (the console IP Server One sees via $SSH_CLIENT), unioned with _src_ip.
     _fw_step = _remote_healthagent_fw_step(_db_port, _src_ip)
+    _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
+    if not stage:
+        return False, _stage_err
     setup_cmd = (
         'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
         'sudo mkdir -p /opt/tak-guarddog && '
-        'sudo mv /tmp/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
+        'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
         'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
-        "cat > /tmp/tak-db-health.service << 'UNIT'\n"
+        'cat > ' + stage + "/tak-db-health.service << 'UNIT'\n"
         '[Unit]\n'
         'Description=TAK Database Health Endpoint\n'
         'After=network.target postgresql.service\n\n'
@@ -24767,7 +24843,7 @@ def _deploy_health_agent_to_server_one(s1_cfg):
         '[Install]\n'
         'WantedBy=multi-user.target\n'
         "UNIT\n"
-        'sudo mv /tmp/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
+        'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
         # RHEL/SELinux: a unit mv'd in from /tmp keeps the tmp context → systemd (init_t) gets
         # "Failed to open …: Permission denied" and the service never starts. restorecon fixes the
         # unit + agent dir contexts; no-op on Ubuntu (no restorecon). `; true` keeps the && chain.
@@ -24778,7 +24854,10 @@ def _deploy_health_agent_to_server_one(s1_cfg):
         + _fw_step +
         'echo AGENT_OK'
     )
-    ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
+    try:
+        ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
+    finally:
+        _module_stage_release(_stage_cfg)
     if not ok or 'AGENT_OK' not in (out or ''):
         return False, f'Setup failed: {(out or "")[:150]}'
     return True, 'Health agent deployed (port 8080/health for Guard Dog).'
@@ -24806,13 +24885,17 @@ def _refresh_health_agent_on_server_one(s1_cfg):
         return False, 'not installed on Server One'
     if out.split()[0:1] == [want]:
         return False, 'already current'
-    scp_ok, scp_out = _scp_to_host(s1_cfg, agent_src, '/tmp/', timeout=30)
-    if not scp_ok:
-        return False, f'SCP failed: {(scp_out or "")[:150]}'
-    ok, out = _ssh_probe(s1_cfg, (
-        f'sudo mv /tmp/tak-db-health-agent.py {dest} && sudo chmod 644 {dest} && '
-        '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -F ' + dest + ' 2>/dev/null; true; } && '
-        'sudo systemctl restart tak-db-health.service && echo AGENT_OK'), timeout=30)
+    # ops #1882: a private folder made with mktemp -d, not the fixed name /tmp/tak-db-health-agent.py
+    _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
+    if not stage:
+        return False, _stage_err
+    try:
+        ok, out = _ssh_probe(s1_cfg, (
+            f'sudo mv {stage}/tak-db-health-agent.py {dest} && sudo chmod 644 {dest} && '
+            '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -F ' + dest + ' 2>/dev/null; true; } && '
+            'sudo systemctl restart tak-db-health.service && echo AGENT_OK'), timeout=30)
+    finally:
+        _module_stage_release(_stage_cfg)
     if not ok or 'AGENT_OK' not in (out or ''):
         return False, f'restart failed: {(out or "")[:150]}'
     return True, 'health agent updated on Server One'
@@ -34725,6 +34808,23 @@ NODE_SECURITY_RELEASES = (
      'upstream_pending': ('cloudtak-print',),
      'reason': 'several flaws in how Node.js handles HTTPS and HTTP/2, including one that can '
                'leak server memory into web responses'},
+    # ops #1998: the 2026-12-09 release (22.24.0 / 24.24.0 / 26.15.0). Four High flaws (HTTP/2
+    # file sending, a TLS 1.2 certificate swap, IPv6 certificate checks, a PEM key that waits on
+    # stdin); CVE-2026-143941 is the first. None is known to be attacked and none reaches our
+    # services as they run, so this is a next-release flag, not a patch-now one.
+    # https://nodejs.org/en/blog/vulnerability/december-2026-security-releases
+    # `upstream_pending`: TAK Portal (its Dockerfile pins node:26-alpine by digest, 26.13.1, so a
+    # rebuild cannot get 26.15.0 until TAK Portal bumps it) and Node-RED (no `-22` tag on Node
+    # 22.24.0 yet; the last one took 6 days). `cloudtak-print` as above. Remove each key the day
+    # its upstream ships and the pin moves (TAK Portal: its release; Node-RED: NODERED_IMAGE).
+    # Remote Assist and CloudTAK build FROM floating tags (node:22-alpine, node:26-alpine3.24) and
+    # Update pulls the base first (ops #135), so they are NOT pending. Docker Hub had 22.24.0 /
+    # 24.24.0 / 26.15.0 under those tags for amd64 by 10:04 AM PT on 2026-12-09 and for arm64 by
+    # 12:05 PM PT (checked from the image configs); do not release before both are there.
+    {'id': 'CVE-2026-143941', 'released': '2026-12-09',
+     'fixed': {22: '22.24.0', 24: '24.24.0', 26: '26.15.0'},
+     'upstream_pending': ('takportal', 'nodered', 'cloudtak-print'),
+     'reason': 'several flaws in how Node.js handles HTTP/2 and TLS'},
 )
 
 # Node-based modules whose containers are checked: module key (as in /api/modules/version) →
@@ -36975,10 +37075,17 @@ def _update_notify_check_once(fast=False):
             subj = (f"⬆ Update pending on {server_id}" if len(new_items) == 1
                     else f"⬆ {len(new_items)} updates pending on {server_id}")
         try:
-            _guarddog_send_alert_email_via_relay(to_addr, subj, '\n'.join(lines))
-            emailed = True
-            print(f"[update-notify] emailed {len(new_items)} new update(s) to {to_addr} "
-                  f"({len(pending)} pending in all)", flush=True)
+            # ops #1845: the helper returns False (it does not raise) when the operator's
+            # notification pause is on or no valid address is left. That is NOT a sent mail:
+            # recording it as mailed lost 10.4.11 to 10.4.13 on a paused box for good.
+            if _guarddog_send_alert_email_via_relay(to_addr, subj, '\n'.join(lines)) is False:
+                print(f"[update-notify] mail not sent: held back (notifications paused or no valid "
+                      f"address). {len(new_items)} new update(s) will be mailed once it is resumed",
+                      flush=True)
+            else:
+                emailed = True
+                print(f"[update-notify] emailed {len(new_items)} new update(s) to {to_addr} "
+                      f"({len(pending)} pending in all)", flush=True)
         except Exception as e:
             print(f"[update-notify] email send failed: {e}", flush=True)
     # Persist ONLY what was successfully mailed (a failed send retries next sweep);
@@ -38226,7 +38333,10 @@ def run_guarddog_deploy(alert_email, keep_off=False):
             if os.path.isfile(agent_src):
                 # v10.0.5: land in /tmp — Server One's SSH user (e.g. rocky) isn't root and
                 # scp can't sudo, so a scp to root-owned /opt failed ("Permission denied").
-                scp_ok, scp_out = _scp_to_host(s1_cfg, agent_src, '/tmp/', timeout=30)
+                # ops #1882: a private folder made with mktemp -d, not the fixed names
+                # /tmp/tak-db-health-agent.py and /tmp/tak-db-health.service (installed as root).
+                _gd_stage_cfg, stage, scp_out = _s1_stage_health_agent(s1_cfg, agent_src)
+                scp_ok = bool(stage)
                 if scp_ok:
                     # Open port 8080 on Server One — backend-aware (firewalld on RHEL, ufw on
                     # Debian; the old `sudo ufw` hard-code silently no-op'd on a Rocky Server One).
@@ -38240,9 +38350,9 @@ def run_guarddog_deploy(alert_email, keep_off=False):
                     setup_cmd = (
                         'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
                         'sudo mkdir -p /opt/tak-guarddog && '
-                        'sudo mv /tmp/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
+                        'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
                         'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
-                        'cat > /tmp/tak-db-health.service << \'UNIT\'\n'
+                        'cat > ' + stage + '/tak-db-health.service << \'UNIT\'\n'
                         '[Unit]\n'
                         'Description=TAK Database Health Endpoint\n'
                         'After=network.target postgresql.service\n\n'
@@ -38254,7 +38364,7 @@ def run_guarddog_deploy(alert_email, keep_off=False):
                         '[Install]\n'
                         'WantedBy=multi-user.target\n'
                         'UNIT\n'
-                        'sudo mv /tmp/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
+                        'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
                         # RHEL/SELinux: restore the unit + agent contexts (mv from /tmp keeps tmp_t →
                         # systemd can't open the unit). No-op on Ubuntu; `; true` keeps the && chain.
                         '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
@@ -38264,7 +38374,10 @@ def run_guarddog_deploy(alert_email, keep_off=False):
                         + _gd_fw_step +
                         'echo AGENT_OK'
                     )
-                    ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
+                    try:
+                        ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
+                    finally:
+                        _module_stage_release(_gd_stage_cfg)
                     if ok and 'AGENT_OK' in (out or ''):
                         plog(f"✓ Health agent running on Server One — http://{s1_host}:8080/health")
                     else:
@@ -43161,6 +43274,11 @@ def _dns_precheck(settings, modules, resolve=None, timeout=DNS_PRECHECK_TIMEOUT,
     for t in threads:
         t.join(max(0.0, deadline - time.time()))
     local = set(_box_local_ipv4s() if local_ips is None else local_ips)
+    # ops #1935: with a custom certificate Caddy never asks Let's Encrypt, so the name does
+    # not have to point at this box. Behind a cloud gateway or WAF the names point at the
+    # gateway and the box's own outbound address is a NAT gateway: both differ from server_ip
+    # on a working setup. Such a name is 'front' (a front door), never 'mismatch'.
+    custom_cert = (settings.get('ssl_mode') or 'fqdn') == 'custom'
     rows = []
     for host, needed in hosts.items():
         ips, problem = answers.get(host) or ([], 'error: lookup timed out')
@@ -43176,12 +43294,15 @@ def _dns_precheck(settings, modules, resolve=None, timeout=DNS_PRECHECK_TIMEOUT,
             status = 'ok'
         elif local.intersection(ips):
             status = 'local'
+        elif custom_cert:
+            status = 'front'
         else:
             status = 'mismatch'
         rows.append({'host': host, 'needed': needed, 'ips': ips, 'status': status,
                      'error': problem if status == 'error' else ''})
-    blocking = [r for r in rows if r['needed'] and r['status'] in ('missing', 'mismatch')]
+    blocking = [] if custom_cert else [r for r in rows if r['needed'] and r['status'] in ('missing', 'mismatch')]
     return {'ok': not blocking, 'server_ip': sip, 'relay_ip': relay_ip, 'hosts': rows,
+            'custom_cert': custom_cert,
             'problems': [r['host'] for r in blocking],
             'message': _dns_precheck_message(blocking, sip, relay_ip) if blocking else ''}
 
@@ -43339,6 +43460,10 @@ def _normalize_module_deployment_config(cfg):
     # whose firewall was turned off since; a stored "none" would hide a later install.
     c.pop(_MODULE_FW_BACKEND_KEY, None)
     c.pop(_MODULE_FW_ACTIVE_KEY, None)
+    # ops #1882: the private staging folder of a deploy lives only until that deploy ends. A saved
+    # path would send the next Patch or deploy to a folder that is already gone (box test: Patch web
+    # editor failed with "Failed to copy overlay script" after a deploy saved the config).
+    c.pop('_infratak_stage_dir', None)
     return c
 
 
@@ -43703,6 +43828,77 @@ def _module_copy(deploy_cfg, local_path, remote_path, timeout=30, log_fn=None):
             return True, 'ok'
         except Exception as e:
             return False, str(e)[:200]
+
+
+# ops #1882: a deploy that copies a file to the target and then installs or runs it as root
+# must not use a fixed name in /tmp. Another account on that host can create the name first
+# (a planted file, or a link to a file root owns); today only the kernel settings
+# fs.protected_regular and fs.protected_symlinks stop that, and they are not set on every
+# host. So each deploy gets one private folder: `mktemp -d` as the SSH user (mode 700, a
+# random name), the files go inside it, and it is removed at the end.
+_MODULE_STAGE_KEY = '_infratak_stage_dir'
+_MODULE_STAGE_RE = re.compile(r'/tmp/infratak-stg\.[A-Za-z0-9]{8}')
+
+
+def _module_stage_dir(deploy_cfg, log_fn=None):
+    """The private staging folder for this deploy on the target, made on first use.
+
+    A remote target: `umask 077; mktemp -d` as the SSH user. A local target: `tempfile.mkdtemp`
+    (700). The path is kept on `deploy_cfg`, so every step of one deploy uses the same folder;
+    `_module_stage_release()` removes it. Returns the path, or None when the folder could not
+    be made (the caller stops the deploy: nothing was copied yet)."""
+    cached = deploy_cfg.get(_MODULE_STAGE_KEY)
+    if cached:
+        return cached
+    if deploy_cfg.get('target_mode') == 'remote':
+        ok, out = _module_run(deploy_cfg, 'umask 077; mktemp -d /tmp/infratak-stg.XXXXXXXX', timeout=30)
+        stage = ((out or '').strip().splitlines() or [''])[-1].strip()
+        if not ok or not _MODULE_STAGE_RE.fullmatch(stage):
+            if log_fn:
+                log_fn(f"✗ Could not make a private staging folder on the target host: {(out or '')[-160:].strip()}")
+            return None
+    else:
+        try:
+            stage = tempfile.mkdtemp(prefix='infratak-stg.')
+        except OSError as e:
+            if log_fn:
+                log_fn(f"✗ Could not make a private staging folder: {str(e)[:160]}")
+            return None
+    deploy_cfg[_MODULE_STAGE_KEY] = stage
+    return stage
+
+
+def _module_stage_release(deploy_cfg):
+    """Remove the private staging folder of this deploy (root, so a root-owned leftover inside
+    it goes too). Never raises; safe to call when no folder was made."""
+    stage = deploy_cfg.pop(_MODULE_STAGE_KEY, None)
+    if not stage:
+        return
+    try:
+        _module_run_root(deploy_cfg, f'rm -rf {shlex.quote(stage)}', timeout=20)
+    except Exception:
+        pass
+
+
+def _local_private_tmp(text, prefix, suffix='', mode=0o644):
+    """Write `text` to a new private temp file on this box (mkstemp: a random name that did not
+    exist, created with O_EXCL, never a fixed /tmp name another account could take first).
+    `mode` is what the file ends up with: the same mode a plain `open(path, 'w')` gave before
+    (0644), because scp carries the mode to the target and some targets read the file as
+    another user (an Authentik blueprint, for one). Pass 0o600 for a secret. The caller
+    removes the file. Returns the path."""
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=suffix)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+        os.chmod(path, mode)
+    except Exception:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+    return path
 
 
 def _register_module_remote_routes(module_name, settings_key, get_config_fn=None, host_check_fn=None):
@@ -46708,12 +46904,21 @@ def _local_deb_control_fields(deb_path):
     from the file name instead, so an Ubuntu console that holds a Rocky package pair can still
     name the version (ops #1983)."""
     try:
-        if not deb_path or not os.path.isfile(deb_path):
+        if not deb_path:
             return None, None
-        if str(deb_path).lower().endswith('.rpm'):
-            return _local_rpm_fields(deb_path)
-        rp = subprocess.run(['dpkg-deb', '-f', deb_path, 'Package'], capture_output=True, text=True, timeout=30)
-        rv = subprocess.run(['dpkg-deb', '-f', deb_path, 'Version'], capture_output=True, text=True, timeout=30)
+        # Every caller passes a file in UPLOAD_DIR (a name from secure_filename or from listing
+        # that folder). Read it from there only: the folder's real path plus the bare file name,
+        # normalised, and it must still be inside the folder (CodeQL py/path-injection, ops #1483).
+        root_real = os.path.realpath(UPLOAD_DIR)
+        target = os.path.normpath(os.path.join(root_real, os.path.basename(str(deb_path))))
+        if not target.startswith(root_real + os.sep):
+            return None, None
+        if not os.path.isfile(target):
+            return None, None
+        if target.lower().endswith('.rpm'):
+            return _local_rpm_fields(target)
+        rp = subprocess.run(['dpkg-deb', '-f', target, 'Package'], capture_output=True, text=True, timeout=30)
+        rv = subprocess.run(['dpkg-deb', '-f', target, 'Version'], capture_output=True, text=True, timeout=30)
         if rp.returncode != 0 or rv.returncode != 0:
             return None, None
         pkg = (rp.stdout or '').strip()
@@ -46826,8 +47031,19 @@ def _fedhub_host_refusal_from_probe(ok, out):
         return None
     if m.group(1) == 'yes' and m.group(2) == 'yes':
         return None
-    name = re.sub(r'[^\w .()/+-]', '', m.group(3)).strip()[:60] or 'an unknown system'
-    return (f'Federation Hub deploys to Ubuntu (or Debian) hosts only. This host is {name} and has no apt. '
+    # The text going back to the page holds only words fixed in this code, never a string the host
+    # sent (CodeQL py/stack-trace-exposure, ops #1483). The host's own name goes to the console log.
+    raw = re.sub(r'[^\w .()/+-]', '', m.group(3)).strip()[:60]
+    print(f'[fedhub] host check: no apt/dpkg on the hub host ({raw or "unknown system"})', flush=True)
+    low = raw.lower()
+    name = ''
+    for _needle, _label in (('rocky', 'Rocky Linux'), ('red hat', 'Red Hat Enterprise Linux'), ('rhel', 'Red Hat Enterprise Linux'),
+                            ('alma', 'AlmaLinux'), ('centos', 'CentOS'), ('oracle', 'Oracle Linux'),
+                            ('fedora', 'Fedora'), ('amazon', 'Amazon Linux'), ('suse', 'SUSE Linux'), ('alpine', 'Alpine Linux')):
+        if _needle in low:
+            name = _label
+            break
+    return (f'Federation Hub deploys to Ubuntu (or Debian) hosts only. This host {("is " + name + " and ") if name else ""}has no apt. '
             'The Rocky/RHEL .rpm from tak.gov is not supported yet. Point the Federation Hub page '
             'at an Ubuntu host. Nothing was changed on this host.')
 
@@ -50595,6 +50811,7 @@ def install_le_cert_on_8446(takserver_host, log_fn, wait_for_cert=True):
     subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True)
     time.sleep(10)
     subprocess.run('pkill -9 -f takserver 2>/dev/null; true', shell=True, capture_output=True)
+    _tak_reap_aux_jvms()    # ops #1981: pkill above cannot signal tak-owned JVMs from a non-root console
     time.sleep(5)
     try:
         # v10.0.5 non-root: read/back-up/patch CoreConfig via the broker — /opt/tak is
@@ -57078,6 +57295,7 @@ def mediamtx_recovery(_try_guarded=False):
     _is_remote = (deploy_cfg.get('target_mode') == 'remote'
                   and (deploy_cfg.get('remote', {}).get('host') or '').strip())
     _restart_after = []
+    _stage = None      # ops #1882: the private staging folder on a remote host (made below)
     _guarded = False   # True: MediaMTX is left running and this pass may not write into its folder
 
     def _put(path, content, perm=None):
@@ -57101,7 +57319,10 @@ def mediamtx_recovery(_try_guarded=False):
         # download that is not a whole editor. The packages, unit, overlay and restart below
         # still run either way: this button is also how a box missing Flask is repaired.
         if _is_remote:
-            _mediamtx_remote_clear_staging(deploy_cfg)   # ops #890: before any scp into /tmp
+            _mediamtx_remote_clear_staging(deploy_cfg)   # ops #890: leftovers of older versions
+            _stage = _module_stage_dir(deploy_cfg)       # ops #1882: no fixed /tmp name from here on
+            if not _stage:
+                return jsonify({'error': 'Could not make a private staging folder on the MediaMTX host'}), 500
         _pending = None      # quiet pass only: the editor text step 1 WOULD write (ops #1555)
         if _guarded:
             # ops #1387, #1555: the refresh writes the file, so the quiet pass never runs it. It
@@ -57132,13 +57353,13 @@ def mediamtx_recovery(_try_guarded=False):
                 with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as pf:
                     pf.write(script)
                     tmp_patch = pf.name
-                copy_ok, _cm = _module_copy(deploy_cfg, tmp_patch, f'/tmp/{name}.py', timeout=15)
+                copy_ok, _cm = _module_copy(deploy_cfg, tmp_patch, f'{_stage}/{name}.py', timeout=15)
                 try:
                     os.unlink(tmp_patch)
                 except Exception:
                     pass
                 if copy_ok:
-                    _module_run_root(deploy_cfg, f'python3 /tmp/{name}.py && rm -f /tmp/{name}.py', timeout=15)
+                    _module_run_root(deploy_cfg, f'python3 {_stage}/{name}.py && rm -f {_stage}/{name}.py', timeout=15)
         else:
             try:
                 # ops #1555: the quiet pass starts from the text step 1 would have written
@@ -57171,16 +57392,16 @@ def mediamtx_recovery(_try_guarded=False):
                 # ops #890: scp runs as the SSH user and cannot write into root's /opt: stage in
                 # /tmp, then move into place as root (same two steps as the deploy).
                 _module_run_root(deploy_cfg, 'mkdir -p /opt/mediamtx-webeditor', timeout=10)
-                _ov_ok, _ = _module_copy(deploy_cfg, overlay_src, '/tmp/mediamtx_ldap_overlay.py', timeout=20)
+                _ov_ok, _ = _module_copy(deploy_cfg, overlay_src, f'{_stage}/mediamtx_ldap_overlay.py', timeout=20)
                 if _ov_ok:
-                    _module_run_root(deploy_cfg, 'mv /tmp/mediamtx_ldap_overlay.py /opt/mediamtx-webeditor/mediamtx_ldap_overlay.py', timeout=10)
+                    _module_run_root(deploy_cfg, f'mv {_stage}/mediamtx_ldap_overlay.py /opt/mediamtx-webeditor/mediamtx_ldap_overlay.py', timeout=10)
         except Exception:
             pass
         if _is_remote:
             tmp_f = tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False)
             tmp_f.write(MEDIAMTX_ENSURE_OVERLAY_SCRIPT)
             tmp_f.close()
-            copy_ok, _cm = _module_copy(deploy_cfg, tmp_f.name, '/tmp/ensure_overlay.py', timeout=15)
+            copy_ok, _cm = _module_copy(deploy_cfg, tmp_f.name, f'{_stage}/ensure_overlay.py', timeout=15)
             if not copy_ok:
                 return jsonify({'error': 'Failed to copy overlay script to target'}), 500
         else:
@@ -57231,7 +57452,7 @@ def mediamtx_recovery(_try_guarded=False):
         # A remote host's unit is edited over SSH with sed (it has no console domain to deny it);
         # a local one was edited in Python above (ops #1400).
         cmd = (
-            (('mv /tmp/ensure_overlay.py /opt/mediamtx-webeditor/ensure_overlay.py && chmod 755 /opt/mediamtx-webeditor/ensure_overlay.py && '
+            ((f'mv {_stage}/ensure_overlay.py /opt/mediamtx-webeditor/ensure_overlay.py && chmod 755 /opt/mediamtx-webeditor/ensure_overlay.py && '
               "sed -i 's|^ExecStartPre=/usr/bin/python3|ExecStartPre=-/usr/bin/python3|' /etc/systemd/system/mediamtx-webeditor.service 2>/dev/null; "
               # ops #1504: a remote unit had no pre-start, so the editor's own Update left it on port 5000
               # and the old API port. Add the pre-start and the remote flag when missing.
@@ -57296,6 +57517,7 @@ def mediamtx_recovery(_try_guarded=False):
                 os.unlink(tmp_f.name)
             except Exception:
                 pass
+        _module_stage_release(deploy_cfg)    # ops #1882: the private staging folder, on every exit
 
 
 _MEDIAMTX_LOG_UNITS = {'mediamtx', 'mediamtx-webeditor'}
@@ -57833,8 +58055,8 @@ _MEDIAMTX_REMOTE_STATE_SH = (
     "echo '##END##'"
 )
 
-# Runs as root on the host, after the console staged /tmp/mediamtx_stream.crt, .key and (when the
-# config changes) /tmp/mediamtx.yml. R=1 restarts MediaMTX (a line reads these files), R=0 only
+# Runs as root on the host, after the console staged mediamtx_stream.crt, .key and (when the
+# config changes) mediamtx.yml in the private folder $S (ops #1882: made by `mktemp -d`, never a fixed /tmp name). R=1 restarts MediaMTX (a line reads these files), R=0 only
 # replaces the files (only the web editor reads them; it picks a changed file up by itself).
 # Prints MTX_CUSTOM_OK=1 when MediaMTX is still up three seconds after the restart, else puts the
 # old files and config back and prints MTX_CUSTOM_OK=0.
@@ -57843,11 +58065,11 @@ _MEDIAMTX_REMOTE_CUSTOM_APPLY_SH = (
     'rm -rf $B; mkdir -p $D $B; chmod 700 $B; '
     'HAD=0; if [ -f $D/stream.crt ] && [ -f $D/stream.key ]; then HAD=1; cp -p $D/stream.crt $D/stream.key $B/; fi; '
     '[ -f $Y ] && cp -p $Y $B/mediamtx.yml; '
-    'mv /tmp/mediamtx_stream.key $D/stream.key && mv /tmp/mediamtx_stream.crt $D/stream.crt '
+    'mv $S/mediamtx_stream.key $D/stream.key && mv $S/mediamtx_stream.crt $D/stream.crt '
     '|| { rm -rf $B; echo MTX_CUSTOM_OK=0; exit 0; }; '
     + _MEDIAMTX_REMOTE_CERT_PERMS + '; '
     'command -v restorecon >/dev/null 2>&1 && restorecon -R $D 2>/dev/null; '
-    'if [ -f /tmp/mediamtx.yml ]; then cat /tmp/mediamtx.yml > $Y; rm -f /tmp/mediamtx.yml; fi; '
+    'if [ -f $S/mediamtx.yml ]; then cat $S/mediamtx.yml > $Y; rm -f $S/mediamtx.yml; fi; '
     'if [ "$R" = 0 ]; then rm -rf $B; echo MTX_CUSTOM_OK=1; exit 0; fi; '
     'systemctl restart mediamtx; '
     'OK=0; for I in 1 2 3 4 5 6 7 8 9 10; do sleep 1; '
@@ -57968,6 +58190,9 @@ def _mediamtx_converge_remote_custom_tls(plog=None):
         restart = new_yml is not None or (copy_changed and reads)
 
         _mediamtx_remote_clear_staging(cfg)
+        rstage = _module_stage_dir(cfg, _log)      # ops #1882: the host's private folder, not fixed /tmp names
+        if not rstage:
+            return 'failed: could not make a private folder on the remote host'
         stage = tempfile.mkdtemp(prefix='mtx-ccert-')
         staged_ok = False
         try:
@@ -57977,24 +58202,28 @@ def _mediamtx_converge_remote_custom_tls(plog=None):
                 with os.fdopen(fd, 'w') as f:
                     f.write(text)
                 return _module_copy(cfg, lp, remote_path)[0]
-            staged_ok = (_put('stream.crt', cert_pem, '/tmp/mediamtx_stream.crt')
-                         and _put('stream.key', key_pem, '/tmp/mediamtx_stream.key')
-                         and (new_yml is None or _put('mediamtx.yml', new_yml, '/tmp/mediamtx.yml')))
+            staged_ok = (_put('stream.crt', cert_pem, f'{rstage}/mediamtx_stream.crt')
+                         and _put('stream.key', key_pem, f'{rstage}/mediamtx_stream.key')
+                         and (new_yml is None or _put('mediamtx.yml', new_yml, f'{rstage}/mediamtx.yml')))
         finally:
             shutil.rmtree(stage, ignore_errors=True)
         if not staged_ok:
-            _mediamtx_remote_clear_staging(cfg)
+            _module_stage_release(cfg)
             return 'failed: could not copy the certificate to the remote host'
-        ok, out = _module_run_root(cfg, 'R=%d; %s' % (1 if restart else 0, _MEDIAMTX_REMOTE_CUSTOM_APPLY_SH),
+        ok, out = _module_run_root(cfg, 'R=%d; S=%s; %s' % (1 if restart else 0, shlex.quote(rstage), _MEDIAMTX_REMOTE_CUSTOM_APPLY_SH),
                                    timeout=120)
+        _module_stage_release(cfg)
         if ok and 'MTX_CUSTOM_OK=1' in (out or ''):
             _log(f'MediaMTX on {host}: RTSPS (8322) and RTMPS (1936) now use the custom certificate')
             return 'wired'
-        _mediamtx_remote_clear_staging(cfg)
         _log(f'⚠ MediaMTX on {host} did not start with the custom certificate: the old files and '
              'config were put back. Video is as it was.')
         return 'failed: MediaMTX on the host did not start with the certificate, rolled back'
     except Exception as _e:
+        try:
+            _module_stage_release(cfg)      # ops #1882: the host's private folder, whatever stopped us
+        except Exception:
+            pass
         try:
             _log(f'⚠ Remote MediaMTX custom certificate error (non-fatal): {_e}')
         except Exception:
@@ -58492,10 +58721,12 @@ _MEDIAMTX_REMOTE_ACTIVE_SH = (
 )
 
 
-# Files the console scp's into the remote /tmp as the SSH user, then moves into place as root
-# (ops #890). A root-owned file with the same name (a deploy that ran as root and stopped
-# part way) makes the next scp, as a non-root SSH user, die with "Permission denied": the
-# deploy and the recovery remove them first, as root.
+# The fixed names OLDER versions of the console scp'd into the remote /tmp as the SSH user and
+# moved into place as root (ops #890). A root-owned file with the same name (a deploy that ran
+# as root and stopped part way) made the next scp, as a non-root SSH user, die with "Permission
+# denied". Since ops #1882 a deploy stages in a private folder (_module_stage_dir) and no longer
+# uses these names, so a leftover cannot block it. The deploy and the recovery still remove them
+# first, as root: a leftover from an older version (a certificate key, for one) should not stay.
 _MEDIAMTX_REMOTE_STAGING = (
     '/tmp/mediamtx.yml', '/tmp/mediamtx.service', '/tmp/mediamtx-webeditor.service',
     '/tmp/mediamtx-webeditor.env', '/tmp/mtx_hls_patcher.py', '/tmp/mtx_ldap_patcher.py',
@@ -58523,6 +58754,12 @@ def _run_mediamtx_deploy_remote(settings, deploy_cfg, plog):
         mediamtx_deploy_status.update({'running': False, 'error': True})
         return
     plog(f"  Deploying to remote host: {host}")
+    # ops #1882: every file this deploy copies over or downloads there goes in one private
+    # folder (the caller removes it), never a fixed name in /tmp.
+    stage = _module_stage_dir(deploy_cfg, plog)
+    if not stage:
+        mediamtx_deploy_status.update({'running': False, 'error': True})
+        return
 
     # Step 1: Dependencies
     plog("━━━ Step 1/7: Installing Dependencies (remote) ━━━")
@@ -58701,10 +58938,8 @@ paths:
   teststream: {{}}
   all_others: {{}}
 """
-    tmp_yml = '/tmp/mediamtx_remote.yml'
-    with open(tmp_yml, 'w') as f:
-        f.write(mediamtx_yml)
-    ok, _ = _module_copy(deploy_cfg, tmp_yml, '/tmp/mediamtx.yml', log_fn=plog)
+    tmp_yml = _local_private_tmp(mediamtx_yml, 'mediamtx-remote-', '.yml')
+    ok, _ = _module_copy(deploy_cfg, tmp_yml, f'{stage}/mediamtx.yml', log_fn=plog)
     try:
         os.remove(tmp_yml)
     except Exception:
@@ -58714,7 +58949,7 @@ paths:
         mediamtx_deploy_status.update({'running': False, 'error': True})
         return
     # ops #890: root:root in place, whoever the SSH user is (a plain `mv` kept the SSH user as owner).
-    ok, out = _module_run_root(deploy_cfg, 'install -D -m 644 -o root -g root /tmp/mediamtx.yml /usr/local/etc/mediamtx.yml && rm -f /tmp/mediamtx.yml', timeout=10)
+    ok, out = _module_run_root(deploy_cfg, f'install -D -m 644 -o root -g root {stage}/mediamtx.yml /usr/local/etc/mediamtx.yml && rm -f {stage}/mediamtx.yml', timeout=10)
     if not ok:
         plog(f"✗ Could not write /usr/local/etc/mediamtx.yml on the remote host: {(out or '')[-200:]}")
         mediamtx_deploy_status.update({'running': False, 'error': True})
@@ -58726,10 +58961,8 @@ paths:
     plog("")
     plog("━━━ Step 5/7: Creating systemd Services (remote) ━━━")
     mediamtx_svc = "[Unit]\nDescription=MediaMTX RTSP/HLS/SRT Streaming Server\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/mediamtx /usr/local/etc/mediamtx.yml\nRestart=always\nRestartSec=5\nUser=takwerx\n\n[Install]\nWantedBy=multi-user.target\n"
-    tmp_svc = '/tmp/mediamtx_remote.service'
-    with open(tmp_svc, 'w') as f:
-        f.write(mediamtx_svc)
-    ok, _ = _module_copy(deploy_cfg, tmp_svc, '/tmp/mediamtx.service', log_fn=plog)
+    tmp_svc = _local_private_tmp(mediamtx_svc, 'mediamtx-remote-', '.service')
+    ok, _ = _module_copy(deploy_cfg, tmp_svc, f'{stage}/mediamtx.service', log_fn=plog)
     try:
         os.remove(tmp_svc)
     except Exception:
@@ -58738,7 +58971,7 @@ paths:
         plog("✗ Failed to copy systemd unit")
         mediamtx_deploy_status.update({'running': False, 'error': True})
         return
-    _module_run_root(deploy_cfg, 'install -m 644 -o root -g root /tmp/mediamtx.service /etc/systemd/system/mediamtx.service && rm -f /tmp/mediamtx.service', timeout=10)
+    _module_run_root(deploy_cfg, f'install -m 644 -o root -g root {stage}/mediamtx.service /etc/systemd/system/mediamtx.service && rm -f {stage}/mediamtx.service', timeout=10)
     # Web editor: clone on remote and install (ops #890: every step below that writes under /opt,
     # /etc, /usr or starts a unit runs as root, `sudo -n` for a non-root SSH user)
     _module_run_root(deploy_cfg, 'mkdir -p /opt/mediamtx-webeditor', timeout=10)
@@ -58770,14 +59003,15 @@ paths:
             "s = s.replace('const url = new URL(streamUrl);', 'const url = new URL(streamUrl, window.location.origin);')\n"
             "with open(f, 'w') as fh: fh.write(s)\n"
         )
-        with open('/tmp/mtx_hls_patcher.py', 'w') as pf:
-            pf.write(hls_patch_script)
-        _module_copy(deploy_cfg, '/tmp/mtx_hls_patcher.py', '/tmp/mtx_hls_patcher.py', log_fn=plog)
-        _module_run_root(deploy_cfg, 'python3 /tmp/mtx_hls_patcher.py && rm -f /tmp/mtx_hls_patcher.py', timeout=15)
+        _hls_local = _local_private_tmp(hls_patch_script, 'mtx-hls-patcher-', '.py')
         try:
-            os.remove('/tmp/mtx_hls_patcher.py')
-        except Exception:
-            pass
+            _module_copy(deploy_cfg, _hls_local, f'{stage}/mtx_hls_patcher.py', log_fn=plog)
+        finally:
+            try:
+                os.remove(_hls_local)
+            except Exception:
+                pass
+        _module_run_root(deploy_cfg, f'python3 {stage}/mtx_hls_patcher.py && rm -f {stage}/mtx_hls_patcher.py', timeout=15)
         plog("✓ HLS URLs patched for HTTPS proxy")
     else:
         # ops #892: this branch did not exist, so a failed download left no editor file and the deploy still ended in success.
@@ -58791,9 +59025,9 @@ paths:
     if ak_installed:
         overlay_src = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mediamtx_ldap_overlay.py')
         if os.path.exists(overlay_src):
-            ok_ov, _ = _module_copy(deploy_cfg, overlay_src, '/tmp/mediamtx_ldap_overlay.py', log_fn=plog)
+            ok_ov, _ = _module_copy(deploy_cfg, overlay_src, f'{stage}/mediamtx_ldap_overlay.py', log_fn=plog)
             if ok_ov:
-                _mtx_overlay_shipped = bool(_module_run_root(deploy_cfg, 'mv /tmp/mediamtx_ldap_overlay.py /opt/mediamtx-webeditor/mediamtx_ldap_overlay.py', timeout=10)[0])
+                _mtx_overlay_shipped = bool(_module_run_root(deploy_cfg, f'mv {stage}/mediamtx_ldap_overlay.py /opt/mediamtx-webeditor/mediamtx_ldap_overlay.py', timeout=10)[0])
                 patcher = (
                     "import sys\n"
                     "EDITOR = '/opt/mediamtx-webeditor/mediamtx_config_editor.py'\n"
@@ -58823,24 +59057,26 @@ paths:
                     "if done:\n"
                     "    with open(EDITOR, 'w') as f: f.writelines(lines)\n"
                 )
-                with open('/tmp/mtx_ldap_patcher.py', 'w') as pf:
-                    pf.write(patcher)
-                _module_copy(deploy_cfg, '/tmp/mtx_ldap_patcher.py', '/tmp/mtx_ldap_patcher.py', log_fn=plog)
-                _module_run_root(deploy_cfg, 'python3 /tmp/mtx_ldap_patcher.py && rm -f /tmp/mtx_ldap_patcher.py', timeout=15)
+                _ldap_local = _local_private_tmp(patcher, 'mtx-ldap-patcher-', '.py')
                 try:
-                    os.remove('/tmp/mtx_ldap_patcher.py')
-                except Exception:
-                    pass
+                    _module_copy(deploy_cfg, _ldap_local, f'{stage}/mtx_ldap_patcher.py', log_fn=plog)
+                finally:
+                    try:
+                        os.remove(_ldap_local)
+                    except Exception:
+                        pass
+                _module_run_root(deploy_cfg, f'python3 {stage}/mtx_ldap_patcher.py && rm -f {stage}/mtx_ldap_patcher.py', timeout=15)
                 plog("✓ LDAP overlay applied (Authentik header auth)")
                 # Endpoint patch so shared_stream_page / shared_hls_proxy don't duplicate (Flask AssertionError)
-                with open('/tmp/mtx_endpoint_patch.py', 'w') as pf:
-                    pf.write(MEDIAMTX_REMOTE_EP_PATCH_SCRIPT)
-                _module_copy(deploy_cfg, '/tmp/mtx_endpoint_patch.py', '/tmp/mtx_endpoint_patch.py', log_fn=plog)
-                _module_run_root(deploy_cfg, 'python3 /tmp/mtx_endpoint_patch.py && rm -f /tmp/mtx_endpoint_patch.py', timeout=15)
+                _ep_local = _local_private_tmp(MEDIAMTX_REMOTE_EP_PATCH_SCRIPT, 'mtx-endpoint-patch-', '.py')
                 try:
-                    os.remove('/tmp/mtx_endpoint_patch.py')
-                except Exception:
-                    pass
+                    _module_copy(deploy_cfg, _ep_local, f'{stage}/mtx_endpoint_patch.py', log_fn=plog)
+                finally:
+                    try:
+                        os.remove(_ep_local)
+                    except Exception:
+                        pass
+                _module_run_root(deploy_cfg, f'python3 {stage}/mtx_endpoint_patch.py && rm -f {stage}/mtx_endpoint_patch.py', timeout=15)
                 plog("✓ Endpoint patch applied (shared_stream_page, shared_hls_proxy)")
             else:
                 plog("⚠ Failed to copy LDAP overlay to remote")
@@ -58870,17 +59106,16 @@ paths:
     # ops #1504: ship the pre-start script and run it before every start, so the editor's own
     # Update (which brings back upstream's port 5000 and API 9997) cannot move it off 5080/9898.
     _ov_staged = False
+    _ens_local = _local_private_tmp(MEDIAMTX_ENSURE_OVERLAY_SCRIPT, 'mtx-ensure-overlay-', '.py')
     try:
-        with open('/tmp/mtx_ensure_overlay_remote.py', 'w') as _ef:
-            _ef.write(MEDIAMTX_ENSURE_OVERLAY_SCRIPT)
-        _ov_staged = bool(_module_copy(deploy_cfg, '/tmp/mtx_ensure_overlay_remote.py', '/tmp/ensure_overlay.py', log_fn=plog)[0])
+        _ov_staged = bool(_module_copy(deploy_cfg, _ens_local, f'{stage}/ensure_overlay.py', log_fn=plog)[0])
     finally:
         try:
-            os.remove('/tmp/mtx_ensure_overlay_remote.py')
+            os.remove(_ens_local)
         except OSError:
             pass
     if _ov_staged:
-        _ov_staged = bool(_module_run_root(deploy_cfg, 'install -m 755 -o root -g root /tmp/ensure_overlay.py /opt/mediamtx-webeditor/ensure_overlay.py && rm -f /tmp/ensure_overlay.py', timeout=10)[0])
+        _ov_staged = bool(_module_run_root(deploy_cfg, f'install -m 755 -o root -g root {stage}/ensure_overlay.py /opt/mediamtx-webeditor/ensure_overlay.py && rm -f {stage}/ensure_overlay.py', timeout=10)[0])
     else:
         plog("⚠ Could not copy the editor's pre-start script to the remote host: Patch web editor adds it later")
     _prestart_line = (_MEDIAMTX_EDITOR_PRESTART + '\n') if _ov_staged else ''
@@ -58892,7 +59127,7 @@ paths:
         try:
             with os.fdopen(_se_fd, 'w') as f:
                 f.write(remote_secret_env)
-            _module_copy(deploy_cfg, _se_tmp, '/tmp/mediamtx-webeditor.env', log_fn=plog)
+            _module_copy(deploy_cfg, _se_tmp, f'{stage}/mediamtx-webeditor.env', log_fn=plog)
         finally:
             try:
                 os.remove(_se_tmp)
@@ -58900,16 +59135,17 @@ paths:
                 pass
         _dst = _MEDIAMTX_EDITOR_SECRET_ENV
         _module_run_root(deploy_cfg,
-                         f'install -m 600 -o root -g root /tmp/mediamtx-webeditor.env {_dst}; rm -f /tmp/mediamtx-webeditor.env',
+                         f'install -m 600 -o root -g root {stage}/mediamtx-webeditor.env {_dst}; rm -f {stage}/mediamtx-webeditor.env',
                          timeout=10)
-    with open('/tmp/mediamtx_webeditor_remote.service', 'w') as f:
-        f.write(editor_svc)
-    _module_copy(deploy_cfg, '/tmp/mediamtx_webeditor_remote.service', '/tmp/mediamtx-webeditor.service', log_fn=plog)
-    _module_run_root(deploy_cfg, 'install -m 644 -o root -g root /tmp/mediamtx-webeditor.service /etc/systemd/system/mediamtx-webeditor.service && rm -f /tmp/mediamtx-webeditor.service', timeout=10)
+    _wsvc_local = _local_private_tmp(editor_svc, 'mediamtx-webeditor-', '.service')
     try:
-        os.remove('/tmp/mediamtx_webeditor_remote.service')
-    except Exception:
-        pass
+        _module_copy(deploy_cfg, _wsvc_local, f'{stage}/mediamtx-webeditor.service', log_fn=plog)
+    finally:
+        try:
+            os.remove(_wsvc_local)
+        except Exception:
+            pass
+    _module_run_root(deploy_cfg, f'install -m 644 -o root -g root {stage}/mediamtx-webeditor.service /etc/systemd/system/mediamtx-webeditor.service && rm -f {stage}/mediamtx-webeditor.service', timeout=10)
     plog("✓ Services created")
     # ops #891: the editor runs as takwerx and dies at import without these. Before the start.
     _mediamtx_remote_editor_prepare(deploy_cfg, plog)
@@ -59020,8 +59256,8 @@ paths:
                 _lk = os.path.join(_stage_dir, 'stream.key')
                 _stage_priv_file(cert_file, _lc)
                 _stage_priv_file(key_file, _lk)
-                ok_cert, _ = _module_copy(deploy_cfg, _lc, '/tmp/mediamtx_stream.crt', log_fn=plog)
-                ok_key, _  = _module_copy(deploy_cfg, _lk, '/tmp/mediamtx_stream.key', log_fn=plog)
+                ok_cert, _ = _module_copy(deploy_cfg, _lc, f'{stage}/mediamtx_stream.crt', log_fn=plog)
+                ok_key, _  = _module_copy(deploy_cfg, _lk, f'{stage}/mediamtx_stream.key', log_fn=plog)
             except Exception as _stage_e:
                 plog(f"  ⚠ Could not stage certs for copy: {_stage_e}")
             finally:
@@ -59029,7 +59265,7 @@ paths:
             if ok_cert and ok_key:
                 # The unit runs User=takwerx: root:root 0600 made MediaMTX crash-loop on
                 # "open /etc/mediamtx/certs/stream.crt: permission denied" (TEST-MATRIX row 5).
-                _module_run_root(deploy_cfg, 'mv /tmp/mediamtx_stream.crt /etc/mediamtx/certs/stream.crt && mv /tmp/mediamtx_stream.key /etc/mediamtx/certs/stream.key && ' + _MEDIAMTX_REMOTE_CERT_PERMS, timeout=10)
+                _module_run_root(deploy_cfg, f'mv {stage}/mediamtx_stream.crt /etc/mediamtx/certs/stream.crt && mv {stage}/mediamtx_stream.key /etc/mediamtx/certs/stream.key && ' + _MEDIAMTX_REMOTE_CERT_PERMS, timeout=10)
                 remote_cert = '/etc/mediamtx/certs/stream.crt'
                 remote_key  = '/etc/mediamtx/certs/stream.key'
                 yml_cmd = (
@@ -59120,7 +59356,10 @@ def run_mediamtx_deploy():
         domain = settings.get('fqdn', '')
         deploy_cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
         if deploy_cfg.get('target_mode') == 'remote':
-            _run_mediamtx_deploy_remote(settings, deploy_cfg, plog)
+            try:
+                _run_mediamtx_deploy_remote(settings, deploy_cfg, plog)
+            finally:
+                _module_stage_release(deploy_cfg)    # ops #1882: the private staging folder
             return
 
         # Step 1: install deps (distro-branched). RHEL/Rocky has no apt. EPEL+CRB are
@@ -68404,18 +68643,28 @@ def run_cloudtak_deploy(cfg=None):
                     f.write(env_content)
                 with open(ov_tmp, 'w') as f:
                     f.write(override_yml)
-                ok1, o1 = _scp_to_host(remote_cfg, env_tmp, '/tmp/.env')
-                ok2, o2 = _scp_to_host(remote_cfg, ov_tmp, '/tmp/docker-compose.override.yml')
-                if not ok1 or not ok2:
-                    plog(f"✗ Could not copy CloudTAK config to remote: {((o1 or o2) or '')[:220]}")
+                # ops #1882: a private folder on the host (mktemp -d), not the fixed names
+                # /tmp/.env and /tmp/docker-compose.override.yml (the .env holds the secrets).
+                _ct_stage_cfg = {'target_mode': 'remote', 'remote': remote_cfg}
+                _ct_stage = _module_stage_dir(_ct_stage_cfg, plog)
+                if not _ct_stage:
                     cloudtak_deploy_status.update({'running': False, 'error': True})
                     return
-                mv_cmd = (
-                    "mv /tmp/.env ~/CloudTAK/.env && chmod 600 ~/CloudTAK/.env && "
-                    "mv /tmp/docker-compose.override.yml ~/CloudTAK/docker-compose.override.yml && "
-                    "( " + _cloudtak_remote_custom_compose_sh() + " )"   # GH #261
-                )
-                ok, out = _ssh_probe(remote_cfg, mv_cmd, timeout=40)
+                try:
+                    ok1, o1 = _scp_to_host(remote_cfg, env_tmp, f'{_ct_stage}/.env')
+                    ok2, o2 = _scp_to_host(remote_cfg, ov_tmp, f'{_ct_stage}/docker-compose.override.yml')
+                    if not ok1 or not ok2:
+                        plog(f"✗ Could not copy CloudTAK config to remote: {((o1 or o2) or '')[:220]}")
+                        cloudtak_deploy_status.update({'running': False, 'error': True})
+                        return
+                    mv_cmd = (
+                        f"mv {_ct_stage}/.env ~/CloudTAK/.env && chmod 600 ~/CloudTAK/.env && "
+                        f"mv {_ct_stage}/docker-compose.override.yml ~/CloudTAK/docker-compose.override.yml && "
+                        "( " + _cloudtak_remote_custom_compose_sh() + " )"   # GH #261
+                    )
+                    ok, out = _ssh_probe(remote_cfg, mv_cmd, timeout=40)
+                finally:
+                    _module_stage_release(_ct_stage_cfg)
                 if not ok:
                     plog(f"✗ Could not place remote config files: {(out or '')[:220]}")
                     cloudtak_deploy_status.update({'running': False, 'error': True})
@@ -68911,7 +69160,9 @@ def run_cloudtak_deploy(cfg=None):
 
         # ops #296: --no-cache does not re-fetch the FROM image, so a rebuild kept the Node it
         # was first built on. Pull the base images first (a failed pull only warns).
-        _pull_base_images(cloudtak_dir, wrap=_sudo_wrap, plog=plog)
+        # ops #1998: tiles builds from tasks/pmtiles/Dockerfile.compose, which on arm64 is node:*-bookworm-slim,
+        # a base nothing else pulls: pull it too, or Update keeps the old Node there.
+        _pull_base_images(cloudtak_dir, wrap=_sudo_wrap, plog=plog, extra_dockerfiles=(_CLOUDTAK_TILES_DOCKERFILE,))
 
         # Build with retry logic (up to 2 attempts)
         MAX_BUILD_ATTEMPTS = 2
@@ -69438,9 +69689,17 @@ def run_cloudtak_redeploy(cfg=None):
                     f.write(env_content)
                 with open(ov_tmp, 'w') as f:
                     f.write(override_yml)
-                ok1, o1 = _scp_to_host(remote_cfg, env_tmp, '/tmp/.env')
-                ok2, o2 = _scp_to_host(remote_cfg, ov_tmp, '/tmp/docker-compose.override.yml')
+                # ops #1882: a private folder on the host (mktemp -d), not the fixed names
+                # /tmp/.env and /tmp/docker-compose.override.yml (the .env holds the secrets).
+                _ct_stage_cfg = {'target_mode': 'remote', 'remote': remote_cfg}
+                _ct_stage = _module_stage_dir(_ct_stage_cfg, plog)
+                if not _ct_stage:
+                    cloudtak_deploy_status.update({'running': False, 'error': True})
+                    return
+                ok1, o1 = _scp_to_host(remote_cfg, env_tmp, f'{_ct_stage}/.env')
+                ok2, o2 = _scp_to_host(remote_cfg, ov_tmp, f'{_ct_stage}/docker-compose.override.yml')
                 if not ok1 or not ok2:
+                    _module_stage_release(_ct_stage_cfg)
                     plog(f"✗ Could not copy config to remote: {((o1 or o2) or '')[:200]}")
                     cloudtak_deploy_status.update({'running': False, 'error': True})
                     return
@@ -69466,10 +69725,11 @@ def run_cloudtak_redeploy(cfg=None):
             # failure starts the stopped services again and says why.
             ok, out = _ssh_probe(
                 remote_cfg,
-                "mv /tmp/.env ~/CloudTAK/.env && chmod 600 ~/CloudTAK/.env && "
-                "mv /tmp/docker-compose.override.yml ~/CloudTAK/docker-compose.override.yml && "
+                f"mv {_ct_stage}/.env ~/CloudTAK/.env && chmod 600 ~/CloudTAK/.env && "
+                f"mv {_ct_stage}/docker-compose.override.yml ~/CloudTAK/docker-compose.override.yml && "
                 "( " + _cloudtak_remote_custom_compose_sh() + " )",   # GH #261
                 timeout=60)
+            _module_stage_release(_ct_stage_cfg)
             if not ok:
                 plog(f"✗ Could not place the CloudTAK config on the remote host: {(out or '')[:200]}")
                 cloudtak_deploy_status.update({'running': False, 'error': True})
@@ -71382,7 +71642,7 @@ def run_cloudtak_update():
             # capture_output=True with timeout=2700 causes broker to timeout at 10min.
             # Stream output instead (same as deploy function).
             # ops #296: same as ops #135 — build on the newest Node, not the one first built on.
-            _pull_base_images(cloudtak_dir, wrap=_sudo_wrap, plog=plog)
+            _pull_base_images(cloudtak_dir, wrap=_sudo_wrap, plog=plog, extra_dockerfiles=(_CLOUDTAK_TILES_DOCKERFILE,))  # ops #1998: incl. tiles' arm64 base
             plog("  Streaming build output...")
             # v10.1.4 WS8: on non-root boxes `docker` here is the broker shim, which
             # buffers and dies at the broker's 600s default — the streaming Popen alone
@@ -79979,17 +80239,17 @@ def _run_nodered_deploy_remote(settings, deploy_cfg, plog):
 volumes:
   node_red_data:
 """
-    with open('/tmp/nodered_settings.js', 'w') as f:
-        f.write(settings_js)
-    with open('/tmp/nodered_docker-compose.yml', 'w') as f:
-        f.write(compose_yml)
+    # ops #1882: random private temp files (mkstemp), not fixed /tmp names another local
+    # account could take first. Copied straight to the host's home, so no staging folder there.
+    _nr_settings_tmp = _local_private_tmp(settings_js, 'nodered-settings-', '.js')
+    _nr_compose_tmp = _local_private_tmp(compose_yml, 'nodered-compose-', '.yml')
     # ops #632: the env template is a secrets file — a private mkstemp (0600, no fixed
     # /tmp name another local user could pre-create), and scp carries the 0600 across.
     _nr_fd, _nr_env_tmp = tempfile.mkstemp(prefix='nodered-env-')
     with os.fdopen(_nr_fd, 'w') as f:
         f.write(env_template)
-    ok1, _ = _module_copy(deploy_cfg, '/tmp/nodered_settings.js', '~/node-red/settings.js', log_fn=plog)
-    ok2, _ = _module_copy(deploy_cfg, '/tmp/nodered_docker-compose.yml', '~/node-red/docker-compose.yml', log_fn=plog)
+    ok1, _ = _module_copy(deploy_cfg, _nr_settings_tmp, '~/node-red/settings.js', log_fn=plog)
+    ok2, _ = _module_copy(deploy_cfg, _nr_compose_tmp, '~/node-red/docker-compose.yml', log_fn=plog)
     # Only seed .env on remote if it doesn't already exist (preserves operator-provided values).
     try:
         _ok_check, _out_check = _module_run(deploy_cfg, 'test -f ~/node-red/.env && echo present || echo missing', timeout=5)
@@ -79998,12 +80258,11 @@ volumes:
             _module_run(deploy_cfg, 'chmod 600 ~/node-red/.env', timeout=5)
     except Exception:
         pass
-    try:
-        os.remove('/tmp/nodered_settings.js')
-        os.remove('/tmp/nodered_docker-compose.yml')
-        os.remove(_nr_env_tmp)
-    except Exception:
-        pass
+    for _nr_tmp in (_nr_settings_tmp, _nr_compose_tmp, _nr_env_tmp):
+        try:
+            os.remove(_nr_tmp)
+        except Exception:
+            pass
     if not ok1 or not ok2:
         plog("✗ Failed to copy config to remote")
         nodered_deploy_status.update({'running': False, 'error': True})
@@ -84597,6 +84856,12 @@ def _run_authentik_deploy_remote(settings, deploy_cfg, plog):
         authentik_deploy_status.update({'running': False, 'error': True})
         return
     plog(f"  Deploying Authentik to remote host: {host}")
+    # ops #1882: files copied to the host (the .env, the blueprints) go through one private
+    # folder (the caller removes it), never a fixed name in /tmp.
+    stage = _module_stage_dir(deploy_cfg, plog)
+    if not stage:
+        authentik_deploy_status.update({'running': False, 'error': True})
+        return
 
     # Step 1: Check/install Docker on remote
     plog("━━━ Step 1/8: Checking Docker (remote) ━━━")
@@ -84672,8 +84937,8 @@ AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS={_trusted_cidrs}{cookie_line}
     _ak_fd, _ak_env_tmp = tempfile.mkstemp(prefix='authentik-remote-env-')
     with os.fdopen(_ak_fd, 'w') as f:
         f.write(env_content)
-    ok, _ = _module_copy(deploy_cfg, _ak_env_tmp, '/tmp/authentik.env', log_fn=plog)
-    _module_run(deploy_cfg, 'mv /tmp/authentik.env ~/authentik/.env && chmod 600 ~/authentik/.env', timeout=10)
+    ok, _ = _module_copy(deploy_cfg, _ak_env_tmp, f'{stage}/authentik.env', log_fn=plog)
+    _module_run(deploy_cfg, f'mv {stage}/authentik.env ~/authentik/.env && chmod 600 ~/authentik/.env', timeout=10)
     try:
         os.remove(_ak_env_tmp)
     except Exception:
@@ -84854,10 +85119,15 @@ entries:
       - !KeyOf provider
       type: ldap
 """
-    with open('/tmp/authentik_remote_bp.yaml', 'w') as f:
-        f.write(bp_content)
-    ok, _ = _module_copy(deploy_cfg, '/tmp/authentik_remote_bp.yaml', '/tmp/tak-ldap-setup.yaml', log_fn=plog)
-    _module_run(deploy_cfg, 'mv /tmp/tak-ldap-setup.yaml ~/authentik/blueprints/tak-ldap-setup.yaml', timeout=10)
+    _bp_local = _local_private_tmp(bp_content, 'authentik-remote-bp-', '.yaml')
+    try:
+        ok, _ = _module_copy(deploy_cfg, _bp_local, f'{stage}/tak-ldap-setup.yaml', log_fn=plog)
+    finally:
+        try:
+            os.remove(_bp_local)
+        except Exception:
+            pass
+    _module_run(deploy_cfg, f'mv {stage}/tak-ldap-setup.yaml ~/authentik/blueprints/tak-ldap-setup.yaml', timeout=10)
 
     bp_embedded_content = f"""version: 1
 metadata:
@@ -84874,16 +85144,15 @@ entries:
         authentik_host: {ak_base}
         authentik_host_insecure: false
 """
-    with open('/tmp/authentik_remote_bp_embedded.yaml', 'w') as f:
-        f.write(bp_embedded_content)
-    ok, _ = _module_copy(deploy_cfg, '/tmp/authentik_remote_bp_embedded.yaml', '/tmp/tak-embedded-outpost.yaml', log_fn=plog)
-    _module_run(deploy_cfg, 'mv /tmp/tak-embedded-outpost.yaml ~/authentik/blueprints/tak-embedded-outpost.yaml', timeout=10)
-
+    _bpe_local = _local_private_tmp(bp_embedded_content, 'authentik-remote-bp-embedded-', '.yaml')
     try:
-        os.remove('/tmp/authentik_remote_bp.yaml')
-        os.remove('/tmp/authentik_remote_bp_embedded.yaml')
-    except Exception:
-        pass
+        ok, _ = _module_copy(deploy_cfg, _bpe_local, f'{stage}/tak-embedded-outpost.yaml', log_fn=plog)
+    finally:
+        try:
+            os.remove(_bpe_local)
+        except Exception:
+            pass
+    _module_run(deploy_cfg, f'mv {stage}/tak-embedded-outpost.yaml ~/authentik/blueprints/tak-embedded-outpost.yaml', timeout=10)
     plog("✓ Blueprints installed")
 
     # Step 5: Generate docker-compose.yml and copy
@@ -85482,14 +85751,23 @@ def _ensure_authentik_starter_branding(ak_dir, deploy_cfg, plog=None):
             if plog:
                 plog("  \u26a0 Could not create ~/authentik/media/public/ for starter branding")
             return
-        remote_tmp = '/tmp/infra-tak-ak-brand.svg'
-        ok, err = _module_copy(deploy_cfg, src, remote_tmp, log_fn=plog)
-        if ok:
-            _module_run(deploy_cfg, f'mv {remote_tmp} ~/authentik/media/public/{sub}/{fn}', timeout=10)
-            if plog:
-                plog(f"  \u2713 Starter branding on Authentik host: ~/authentik/media/public/{sub}/{fn}")
-        elif plog:
-            plog(f"  \u26a0 Starter branding SCP failed: {(err or '')[:120]}")
+        # ops #1882: the private staging folder of the deploy that called this, or one of its own.
+        _had_stage = bool(deploy_cfg.get(_MODULE_STAGE_KEY))
+        _bstage = _module_stage_dir(deploy_cfg, plog)
+        if not _bstage:
+            return
+        try:
+            remote_tmp = f'{_bstage}/infra-tak-ak-brand.svg'
+            ok, err = _module_copy(deploy_cfg, src, remote_tmp, log_fn=plog)
+            if ok:
+                _module_run(deploy_cfg, f'mv {remote_tmp} ~/authentik/media/public/{sub}/{fn}', timeout=10)
+                if plog:
+                    plog(f"  \u2713 Starter branding on Authentik host: ~/authentik/media/public/{sub}/{fn}")
+            elif plog:
+                plog(f"  \u26a0 Starter branding SCP failed: {(err or '')[:120]}")
+        finally:
+            if not _had_stage:
+                _module_stage_release(deploy_cfg)
         return
     if not ak_dir:
         return
@@ -97309,6 +97587,11 @@ def _tak_restart_and_wait(plog, tag):
     """Restart TAK Server (native or container) and wait for 8089, 8443 and 8446."""
     cmd = ['systemctl', 'restart', 'takserver'] if not _tak_is_container() else ['docker', 'restart', TAK_CONTAINER]
     try:
+        if not _tak_is_container():
+            # ops #1981: stop, end the plugin-manager and retention JVMs the stop leaves, then start.
+            subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True, timeout=240)
+            _tak_reap_aux_jvms(plog)
+            cmd = ['systemctl', 'start', 'takserver']
         # Native `systemctl restart` blocks until ExecStart returns (100 s+ observed).
         r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=240)
         if r.returncode != 0:
@@ -99085,7 +99368,10 @@ def run_authentik_deploy(reconfigure=False):
             if reconfigure:
                 _run_authentik_reconfigure_remote(settings, deploy_cfg, plog, issues, notes)
                 return
-            _run_authentik_deploy_remote(settings, deploy_cfg, plog)
+            try:
+                _run_authentik_deploy_remote(settings, deploy_cfg, plog)
+            finally:
+                _module_stage_release(deploy_cfg)    # ops #1882: the private staging folder
             return
 
         # v10.1.27 — pre-flight: the LDAP outpost publishes 127.0.0.1:389/636 and
@@ -111063,7 +111349,16 @@ def takserver_control():
                 results['ldap_resync'] = msg
         # v10.0.1: container-aware lifecycle — _tak_systemctl maps start/stop/
         # restart to `docker ...` in container mode (native systemctl on .deb).
-        subprocess.run(_tak_systemctl(action), shell=True, capture_output=True, text=True, timeout=120)
+        if action == 'restart' and not _tak_is_container():
+            # ops #1981: stop, end the plugin-manager and retention JVMs the stop leaves, then start.
+            # Native only (not container), so the commands are these fixed strings, the same text _tak_systemctl returns there.
+            subprocess.run('systemctl stop takserver', shell=True, capture_output=True, text=True, timeout=120)
+            _tak_reap_aux_jvms()
+            subprocess.run('systemctl start takserver', shell=True, capture_output=True, text=True, timeout=120)
+        else:
+            subprocess.run(_tak_systemctl(action), shell=True, capture_output=True, text=True, timeout=120)
+            if action == 'stop':
+                _tak_reap_aux_jvms()
         time.sleep(3)
         results['core'] = {'success': True, 'running': _takserver_running_local()}
     return jsonify({'success': True, 'results': results, 'action': action, 'target': target,
@@ -113813,6 +114108,7 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
         _say('Stopping TAK Server…')
         subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']),
                        capture_output=True, timeout=300)
+        _tak_reap_aux_jvms(_say)    # ops #1981
         _stage['stopped'] = True
 
         # 4. Install the 5.8 package. After this line the box is mid-upgrade.
@@ -119149,6 +119445,7 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
         say('Stopping TAK Server on the core…')
         subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True,
                        timeout=300)
+        _tak_reap_aux_jvms(say)    # ops #1981
         t_down = time.time()
 
         say('')
@@ -119603,7 +119900,7 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         # Step 1: Update Core (local) — per TAK guide, core first
         ulog("")
         ulog("━━━ Step 1/4: Stopping TAK Server ━━━")
-        subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True, timeout=90)
+        _tak_stop_and_reap(ulog)    # ops #1981: the plugin manager and retention JVMs outlive the plain stop
         ulog("✓ TAK Server stopped")
 
         ulog("")
@@ -120200,6 +120497,13 @@ def run_takserver_two_server_db_migrate(
         tak_migrate_log.append(entry)
         print(entry, flush=True)
 
+    def mlog_page(msg):
+        # The move log on the console page only, not the journal. For a reason text that came back from
+        # the password check on Server One: it holds no password (the password goes in on stdin and the
+        # reasons are fixed words or psql's first error line), but it comes out of a password function,
+        # so it stays out of print (CodeQL py/clear-text-logging-sensitive-data, ops #1483).
+        tak_migrate_log.append(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
     remote_dump = '/tmp/cot_migrate_infra_tak.dump'
     stopped_tak = False
     standdown_until = None
@@ -120292,8 +120596,40 @@ def run_takserver_two_server_db_migrate(
 
         mlog('')
         mlog('━━━ Stopping TAK Server (this host) ━━━')
-        subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True, timeout=45)
+        # ops #1992: TAK Server's own unit allows 90 seconds to stop (TimeoutStopUSec=1min 30s) and
+        # uses all of it, then a SIGKILL, when it is stopped soon after a restart. The stop got 45
+        # seconds, so the move failed with TAK Server down, and stopped_tak was set only after the
+        # stop returned, so the finally block below did not start it again. Mark it stopped BEFORE
+        # the stop, give the stop the unit's 90 seconds plus margin, then wait until systemd says
+        # inactive (or failed, after the SIGKILL) before anything is dumped.
         stopped_tak = True
+        stop_note = ''
+        try:
+            r_stop = subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']),
+                                    capture_output=True, text=True, timeout=120)
+            if getattr(r_stop, 'returncode', 0) != 0:
+                stop_note = f"systemctl stop exited {r_stop.returncode}: {(r_stop.stderr or '').strip()[:200]}"
+        except Exception as _e_stop:
+            stop_note = f'systemctl stop did not return within 120 seconds ({type(_e_stop).__name__})'
+        tak_state = ''
+        _stop_wait_end = time.time() + 120
+        while True:
+            try:
+                r_act = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'takserver']),
+                                       capture_output=True, text=True, timeout=15)
+                tak_state = (r_act.stdout or '').strip()
+            except Exception:
+                tak_state = ''
+            if tak_state in ('inactive', 'failed') or time.time() >= _stop_wait_end:
+                break
+            time.sleep(2)
+        if tak_state not in ('inactive', 'failed'):
+            raise RuntimeError(
+                f"TAK Server did not stop (systemd says '{tak_state or 'unknown'}'"
+                + (f'; {stop_note}' if stop_note else '') + '). Nothing was dumped or changed.')
+        if stop_note:
+            mlog(f'⚠ {stop_note}, but TAK Server is now {tak_state}')
+        _tak_reap_aux_jvms(mlog)    # ops #1981
         mlog('✓ TAK Server stopped')
 
         # ops #1664: count what the old database holds (TAK is stopped, so nothing is writing),
@@ -120396,7 +120732,8 @@ def run_takserver_two_server_db_migrate(
         pw_verify = db_pass
         ok_v, msg_v = _verify_server_one_db_password(new_s1_cfg, pw_verify, db_port=db_port, db_user=db_user, db_name=db_name)
         if not ok_v:
-            mlog(f'✗ DB auth check on new host failed: {msg_v}')
+            mlog_page(f'✗ DB auth check on new host failed: {msg_v}')
+            print('[db-move] DB auth check on new host failed; the reason is in the move log on the console page', flush=True)
             mlog('  (Restored DB keeps the martiuser password from the old server — ensure saved/CoreConfig password matches.)')
             tak_migrate_status.update({'running': False, 'complete': False, 'error': True})
             return
@@ -120449,7 +120786,7 @@ def run_takserver_two_server_db_migrate(
 
         mlog('')
         mlog('━━━ Starting TAK Server ━━━')
-        subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=45)
+        subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=120)
         stopped_tak = False
         mlog('✓ TAK Server start issued')
 
@@ -120482,7 +120819,14 @@ def run_takserver_two_server_db_migrate(
     finally:
         if stopped_tak:
             mlog('⚠ Restarting TAK Server (migration did not finish cleanly)')
-            subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=45)
+            try:
+                subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']),
+                               capture_output=True, text=True, timeout=120)
+                mlog('✓ TAK Server start issued')
+            except Exception as _e_start:
+                mlog(f'✗ Could not start TAK Server again ({type(_e_start).__name__}). '
+                     'systemd may still be starting it. Look at the TAK Server page, '
+                     'start it if it is stopped, then retry the move.')
         if standdown_until:
             try:
                 _dbserver_standdown_end(only_if_until=standdown_until)
@@ -120751,8 +121095,21 @@ def run_cmd(cmd, desc=None, check=True, quiet=False, log=None, input=None):
         # superuser privileges". No-op as root / when shims absent.
         # input (ops #1530): text for the command's stdin, e.g. a secret that must not
         # be on the command line. None = no stdin, as before.
+        #
+        # ops #1981: a TAK Server stop leaves its plugin-manager and retention JVMs running (see
+        # _tak_reap_aux_jvms). Every deploy step that stops TAK goes through here, so the leftover
+        # check lives here: after a stop, and between the stop and the start of a restart.
+        _tak_cmd = cmd.strip() if isinstance(cmd, str) else ''
+        if _tak_cmd == 'systemctl restart takserver' and not _tak_is_container():
+            subprocess.run('systemctl stop takserver', shell=True, capture_output=True, text=True,
+                           timeout=600, env=_broker_shim_env())
+            _tak_reap_aux_jvms(_step)
+            cmd = 'systemctl start takserver'
+            _tak_cmd = ''
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=600,
                            env=_broker_shim_env(), input=input)
+        if _tak_cmd == 'systemctl stop takserver':
+            _tak_reap_aux_jvms(_step)
         if not quiet and r.stdout.strip():
             for line in r.stdout.strip().split('\n'):
                 if 'NEEDRESTART' not in line:
@@ -120784,6 +121141,58 @@ def wait_for_package_lock():
     NO TIMEOUT - waits as long as needed. Ticks every 10 seconds."""
     return wait_for_unattended_upgrade_worker(
         log_step, deploy_log, lambda: deploy_status.get('cancelled'))
+
+
+# ops #1988: fresh-install run fi-20261209-105141 (Ubuntu 22.04, dev 6961d74). The TAK Server deploy
+# ran `apt-get install` of the .deb; the download from a slow host took 9 minutes, so the console's
+# 600 s limit (run_cmd) fired while the takserver postinst was still running. The console stops its
+# own shell at the limit; apt-get and dpkg keep running and keep the dpkg lock. The deploy then went
+# to its dpkg fallback (it failed on that lock), read the half-configured state and stopped with
+# "FATAL: TAK Server did not install", seconds before dpkg finished a good install. A package that
+# is still being configured is not a failed install: after the limit, wait for apt and dpkg to end,
+# then read the package state.
+TAK_APT_SETTLE_WAIT = 1200     # seconds to wait for a running apt/dpkg to end (a slow postinst, 81 s in the box)
+TAK_APT_SETTLE_POLL = 5
+
+
+def _tak_pkg_state():
+    """(dpkg status text, installed) for the takserver package. `installed` needs the package at
+    `install ok installed` AND the unpacked tree: an empty /opt/tak is what a failed unpack leaves."""
+    try:
+        st = subprocess.run("dpkg-query -W -f='${Status}' takserver 2>/dev/null",
+                            shell=True, capture_output=True, text=True, timeout=30).stdout.strip()
+    except Exception:
+        st = ''
+    return st, ('install ok installed' in st and os.path.exists('/opt/tak/CoreConfig.example.xml'))
+
+
+def _apt_or_dpkg_busy():
+    """True while an apt/dpkg lock file is open, or an apt-get/apt/dpkg process runs. The process
+    check covers a box with no lsof (_apt_lock_held fails open there). Never raises."""
+    if _apt_lock_held():
+        return True
+    try:
+        r = subprocess.run(['pgrep', '-x', 'apt-get|apt|dpkg'], capture_output=True, text=True, timeout=10)
+        return r.returncode == 0 and bool((r.stdout or '').strip())
+    except Exception:
+        return False
+
+
+def _tak_apt_settle(log_fn, max_wait=TAK_APT_SETTLE_WAIT, poll=TAK_APT_SETTLE_POLL):
+    """Wait (bounded) until no apt or dpkg is running, then read the takserver package state.
+    Returns (status text, installed). Returns at once when nothing is running. After max_wait it
+    gives up waiting, says so, and returns the state as it is."""
+    waited = 0
+    while _apt_or_dpkg_busy():
+        if waited >= max_wait:
+            log_fn(f"  ⚠ apt or dpkg is still running after {waited}s; going on with the package state as it is.")
+            break
+        if waited % 30 == 0:
+            log_fn(f"  ⏳ apt/dpkg is still working (the console's time limit for the step has passed); "
+                   f"waiting for it to end... {waited}s")
+        time.sleep(poll)
+        waited += poll
+    return _tak_pkg_state()
 
 
 # ==========================================================================
@@ -122798,7 +123207,16 @@ def run_takserver_deploy(config):
             # an upgrade) is a downgrade; apt refuses with "Packages were downgraded and -y was used
             # without --allow-downgrades" otherwise. Harmless on a fresh install (no prior version).
             r1 = run_cmd(f'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --allow-downgrades {pkg} 2>&1', check=False)
+            _ok1 = bool(r1)
             if not r1:
+                # ops #1988: run_cmd stops at 600 s but its apt-get keeps running (and holds the
+                # dpkg lock). Wait for it to end and read the package state first: a slow download
+                # followed by a finished install is not a failure, and the dpkg fallback below
+                # would only die on the lock.
+                _st1, _ok1 = _tak_apt_settle(log_step)
+                if _ok1:
+                    log_step("  ✓ apt finished the install after the console's time limit (the package is installed).")
+            if not _ok1:
                 log_step("  apt-get failed, trying dpkg + dependency fix...")
                 run_cmd(f'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l dpkg -i {pkg} 2>&1', check=False)
                 run_cmd('DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -f -y 2>&1', "  Resolving dependencies...", check=False)
@@ -122826,11 +123244,11 @@ def run_takserver_deploy(config):
             # "✓ All certificates created" against a directory with no certs in it.
             # Measured on dev-4 2026-09-21. A customer would have read a fully green
             # deploy off a server that had never installed.
-            _pkg_state = subprocess.run(
-                "dpkg-query -W -f='${Status}' takserver 2>/dev/null",
-                shell=True, capture_output=True, text=True).stdout.strip()
-            _tak_installed = ('install ok installed' in _pkg_state
-                              and os.path.exists('/opt/tak/CoreConfig.example.xml'))
+            #
+            # ops #1988: first wait for any apt/dpkg still running (a step above can have hit
+            # the console's 600 s limit and left its process behind), so a package that is
+            # still being configured is not read as a failed install.
+            _pkg_state, _tak_installed = _tak_apt_settle(log_step)
             if not _tak_installed:
                 # Name the cause when we can. Converting a split-box (two-server) box
                 # back to single-server leaves takserver-core / takserver-database
@@ -131154,6 +131572,167 @@ def _tak_deploy_pin_jvm(pkg_path, say):
     return res
 
 
+# ops #1981: TAK Server's plugin manager and retention service outlive `systemctl stop takserver`.
+#
+# Field, Wed Dec 9 2026 (two-server 5.8 deploy on Ubuntu 22.04): TAK started at 09:57 and again at
+# 09:58, and each start left a Java `takserver-pm.jar` and `takserver-retention.jar`. The stop
+# between them (and every later stop and Update) ended only the newest pair. After a 5.8 to 5.9
+# Update the old pair, 5.8 code on Java 17, still ran beside the new Java 25 pair, 540 MB heap each.
+#
+# Cause (read from the 5.8 package, not guessed): /etc/init.d/takserver-plugins and
+# takserver-retention start their JVM with `su tak -c "./takserver-X.sh &"`, so each JVM lives in
+# its own login-session scope (`session-cN.scope`), not under takserver.service. Their `stop` is
+# `pkill -1 -f <jar>` (SIGHUP) and then they return, with no pid file and no wait. A JVM that does
+# not end on that one SIGHUP stays, and systemd never sees it because the scope is outside the unit.
+#
+# The stop path of every console flow therefore ends the leftovers itself: wait a short grace for
+# the JVMs the init script just signalled, then SIGKILL the session scope of each one still there.
+# `systemctl kill` is on the broker's allow-list (the Remove path already uses it for the tak
+# user's slice), so this works for a console that is not root.
+_TAK_AUX_JARS = ('takserver-pm.jar', 'takserver-retention.jar')
+_TAK_REAP_GRACE_S = 20
+
+
+def _tak_aux_jvms(proc_root='/proc', cgroup_root='/sys/fs/cgroup', tak_uid=None):
+    """Every `takserver-pm.jar` / `takserver-retention.jar` JVM the tak user runs, read from /proc
+    (no privilege needed). Each is {'pid', 'jar', 'start', 'unit', 'scope_ok'}: `start` is the
+    kernel start time in clock ticks (to tell the newest from an older one), `unit` the systemd
+    unit of its cgroup (`session-c2.scope`), `scope_ok` true when every process in that cgroup
+    is a TAK Server process (so ending the unit ends nothing else)."""
+    if tak_uid is None:
+        try:
+            import pwd as _pwd_a
+            tak_uid = _pwd_a.getpwnam('tak').pw_uid
+        except Exception:
+            return []          # no tak user: no TAK Server JVMs to find
+    out = []
+    try:
+        pids = [p for p in os.listdir(proc_root) if p.isdigit()]
+    except OSError:
+        return []
+    for pid in pids:
+        base = os.path.join(proc_root, pid)
+        try:
+            if os.stat(base).st_uid != tak_uid:
+                continue
+            with open(os.path.join(base, 'cmdline'), 'rb') as f:
+                args = [a.decode('utf-8', 'replace') for a in f.read().split(b'\0') if a]
+            if not args or os.path.basename(args[0]) != 'java' or '-jar' not in args:
+                continue
+            ji = args.index('-jar') + 1
+            jar = os.path.basename(args[ji]) if ji < len(args) else ''
+            if jar not in _TAK_AUX_JARS:
+                continue
+            with open(os.path.join(base, 'stat'), 'rb') as f:
+                start = int(f.read().decode('utf-8', 'replace').rsplit(')', 1)[1].split()[19])
+            unit, scope_ok = '', False
+            try:
+                with open(os.path.join(base, 'cgroup'), 'r') as f:
+                    cg = [ln.strip() for ln in f if ln.strip()][-1].split(':', 2)[-1]
+                unit = os.path.basename(cg)
+                with open(os.path.join(cgroup_root, cg.lstrip('/'), 'cgroup.procs')) as f:
+                    members = [m.strip() for m in f if m.strip().isdigit()]
+                scope_ok = bool(members)
+                for m in members:
+                    with open(os.path.join(proc_root, m, 'cmdline'), 'rb') as cf:
+                        if b'takserver' not in cf.read():
+                            scope_ok = False
+                            break
+            except Exception:
+                scope_ok = False
+            out.append({'pid': int(pid), 'jar': jar, 'start': start, 'unit': unit, 'scope_ok': scope_ok})
+        except (OSError, ValueError, IndexError):
+            continue          # the process ended while we looked
+    return out
+
+
+def _tak_reap_aux_jvms(plog=None, keep_newest=False, grace=None, jvms_fn=None, kill_fn=None, sleep_fn=None):
+    """End every leftover TAK Server plugin-manager and retention JVM (ops #1981).
+
+    After a stop (`keep_newest=False`): wait up to `grace` seconds for the JVMs the init script
+    signalled to end by themselves, then SIGKILL the rest. With `keep_newest=True` (a console start
+    or an unknown state): for each jar, keep the newest JVM and end the older ones at once.
+    Returns {'killed': [pids], 'left': [pids]}; `left` is what could not be ended, and is logged.
+    Never raises: a stop must not fail because of cleanup. Native TAK only (a container's JVMs are
+    its own)."""
+    def _log(msg):
+        if plog:
+            plog(msg)
+        else:
+            print(f"[tak-reap] {msg}", flush=True)
+    result = {'killed': [], 'left': []}
+    try:
+        if jvms_fn is None:
+            if not os.path.exists('/opt/tak') or _tak_is_container():
+                return result
+            jvms_fn = _tak_aux_jvms
+        sleep_fn = sleep_fn or time.sleep
+        grace = _TAK_REAP_GRACE_S if grace is None else grace
+
+        seen = []     # after a stop: the JVMs there when the stop returned (pid and start time)
+
+        def _strays():
+            jvms = jvms_fn()
+            if not keep_newest:
+                # Only what was already running when the stop returned is a leftover. A JVM that starts
+                # inside the grace (Guard Dog or the post-update sweep starting TAK again) is a live one.
+                if not seen:
+                    seen.append({(j['pid'], j.get('start')) for j in jvms})
+                    return jvms
+                return [j for j in jvms if (j['pid'], j.get('start')) in seen[0]]
+            newest = {}
+            for j in jvms:
+                if j['jar'] not in newest or j['start'] > newest[j['jar']]['start']:
+                    newest[j['jar']] = j
+            return [j for j in jvms if newest[j['jar']] is not j]
+
+        left = _strays()
+        if not left:
+            return result
+        if not keep_newest:
+            waited = 0
+            while left and waited < grace:
+                sleep_fn(1)
+                waited += 1
+                left = _strays()
+        for j in left:
+            if kill_fn is not None:
+                kill_fn(j)
+            elif j.get('scope_ok') and re.fullmatch(r'session-[A-Za-z0-9]{1,16}\.scope', j['unit']):
+                subprocess.run(_sudo_wrap(['systemctl', 'kill', '--signal=SIGKILL', j['unit']]),
+                               capture_output=True, text=True, timeout=30)
+            else:
+                import signal as _sig
+                try:
+                    os.kill(j['pid'], _sig.SIGKILL)
+                except OSError:
+                    pass
+        if left:
+            sleep_fn(2)
+        after = {j['pid'] for j in _strays()}
+        result['killed'] = [j['pid'] for j in left if j['pid'] not in after]
+        result['left'] = [j['pid'] for j in left if j['pid'] in after]
+        if result['killed']:
+            _log("✓ Ended %d TAK Server process(es) left running after the stop: %s" % (
+                len(result['killed']),
+                ', '.join('%s pid %d' % (j['jar'], j['pid']) for j in left if j['pid'] in result['killed'])))
+        if result['left']:
+            _log("⚠ Could not end TAK Server process(es) still running after the stop: "
+                 + ', '.join('%s pid %d' % (j['jar'], j['pid']) for j in left if j['pid'] in result['left']))
+    except Exception as e:
+        _log(f"⚠ Leftover-process check skipped: {str(e)[:120]}")
+    return result
+
+
+def _tak_stop_and_reap(plog=None, timeout=90):
+    """`systemctl stop takserver` for native TAK, then end any plugin manager or retention JVM that
+    outlived it (ops #1981). The one stop every flow that stops TAK Server should use."""
+    r = subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True,
+                       timeout=timeout)
+    _tak_reap_aux_jvms(plog)
+    return r
+
+
 # ops #1824: how long, after the first 30 s, the deploy waits for TAK Server's first start.
 _TAK_FIRST_START_EXTRA_WAIT_S = 300
 
@@ -131753,6 +132332,14 @@ try:
     _pin_takserver_jvm()
 except Exception as _e:
     print(f"[jvm-pin] startup pin skipped: {_e}", flush=True)
+
+# ops #1981: a box whose earlier stops left an old plugin-manager or retention JVM running (two of
+# each, the older on 5.8 code and Java 17 after a 5.9 Update) is cleaned at the next console start:
+# the newest JVM of each stays, the older ones end. Boxes that never had the problem find nothing.
+try:
+    _tak_reap_aux_jvms(keep_newest=True)
+except Exception as _e:
+    print(f"[tak-reap] startup check skipped: {_e}", flush=True)
 
 
 def _start_guarddog_background_at_boot():

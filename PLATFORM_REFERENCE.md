@@ -307,8 +307,8 @@ Official: [Docker restart policies](https://docs.docker.com/engine/containers/st
 | LDAP outpost | Authentik server answering | `tak-post-start` waits for it ("resolving groups"); the console boot heal waits for Authentik and (since 06c007e) for the outpost to listen | enforced |
 | TAK clients with groups | LDAP outpost, TAK API | `tak-client-gate` holds 8089 until the API answers; #1015 stuck-phones check | enforced |
 | TAK Portal | TAK Server, Authentik | `tak-post-start` starts it after the session recycle; `taktakportalguard` per minute | enforced + timer |
-| CloudTAK (8 containers) | TAK Server, its own PostGIS | `tak-post-start`, 30 s stagger after TAK Portal; `takcloudtakguard` per minute | enforced + timer |
-| Node-RED | TAK Server | `tak-post-start`, 30 s stagger; `taknoderedguard` per minute | enforced + timer |
+| CloudTAK (8 containers) | TAK Server, its own PostGIS | `tak-post-start`, 10 s after TAK Portal (was 30 s before ops #1877); `takcloudtakguard` per minute | enforced + timer |
+| Node-RED | TAK Server | `tak-post-start`, 15 s after CloudTAK (was 45 s before ops #1877); `taknoderedguard` per minute | enforced + timer |
 | MediaMTX, web editor | network (editor: MediaMTX) | `tak-post-start` starts it last; `takmediamtxguard`; unit `Restart=always` | enforced + timer |
 | Caddy | network-online, DNS for certificate renewals | `After=network-online.target`, `Requires=`; certificates are kept on disk; `Restart=on-failure` | enforced |
 | Console and broker | network-online | `After=network-online.target`, `Restart=always`; boot heals wait for Authentik; ops #1017 boot check at 10 min | enforced; heal added |
@@ -316,7 +316,7 @@ Official: [Docker restart policies](https://docs.docker.com/engine/containers/st
 | fail2ban, tak-health | network, TAK (health) | unit `After=`, `Restart=` | enforced |
 | Any module stopped by the sequencer and not started by `tak-post-start` | | ops #1017 boot check (10+ min after boot, 2 repair rounds, plain-words email) | added in PR 622 |
 
-Gaps this map shows (not yet fixed here): the 30 s gaps in `tak-post-start` put the full stack at about 4.5 to 5.5 minutes on a small cloud box (a design choice: they keep CloudTAK and Node-RED from reaching TAK together); a clock that is wrong at boot and a full disk at boot have no own check.
+Gaps this map shows (not yet fixed here): the gaps in `tak-post-start` put the full stack at about 4.5 to 5.5 minutes on a small cloud box (a design choice: they keep CloudTAK and Node-RED from reaching TAK together; ops #1877 cut them from 30 + 15 s to 10 to 15 s after test6 took 10.6 minutes to all modules up, 👁 observed 2026-12-08 on test6: Authentik healthy at +6:36 and groups resolving at +8:03 after the reboot command, then 146 s of fixed waits); a clock that is wrong at boot and a full disk at boot have no own check.
 
 ### Reboot scenarios (ops #1017)
 

@@ -63,6 +63,11 @@ def _load(names, extra=None, consts=()):
         src = _cut(fn)
         if src:
             exec(compile(src, 'app.py:' + fn, 'exec'), n)
+    # ops #1981: the stop path now also ends leftover plugin-manager and retention JVMs. Nothing runs here,
+    # so the check is a stub and the real stop helper is loaded.
+    n.setdefault('_tak_reap_aux_jvms', lambda *a, **k: {'killed': [], 'left': []})
+    if '_tak_stop_and_reap' not in n:
+        exec(compile(_cut('_tak_stop_and_reap'), 'app.py:_tak_stop_and_reap', 'exec'), n)
     return n
 
 

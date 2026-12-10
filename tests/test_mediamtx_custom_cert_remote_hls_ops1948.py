@@ -30,6 +30,7 @@ The functions come from app.py (extracted by name) and run against a fake box an
 The host script runs for real under sh with shims for systemctl, chown and sleep.
 """
 import hashlib
+import shlex
 import os
 import pathlib
 import re
@@ -245,6 +246,8 @@ class Host:
         self.unit_exists = True
         self.timer_enabled = False
         self.cleared = 0
+        self.released = []
+        self.stage_fail = False
         self.log = []
         self.cache_ready = False
         self.custom_expired = False
@@ -267,15 +270,16 @@ class Host:
                     sums = (f'{hashlib.sha256(h.cert_pem.encode()).hexdigest()}  {RCERT}\n'
                             f'{hashlib.sha256(h.key_pem.encode()).hexdigest()}  {RKEY}\n')
                 return True, f'Welcome banner\n##YML##\n{h.yml}##SHA##\n{sums}##END##\n'
-            m = re.match(r'R=(\d); ', cmd)
-            assert m, cmd[:60]
+            m = re.match(r'R=(\d); S=(/tmp/infratak-stg\.\w{8}); ', cmd)     # ops #1882: the private folder is $S
+            assert m, cmd[:80]
             h.restart_flags.append(int(m.group(1)))
+            S = m.group(2)
             if not h.apply_ok:
                 return True, 'MTX_CUSTOM_OK=0\n'
-            h.cert_pem = h.staged['/tmp/mediamtx_stream.crt']
-            h.key_pem = h.staged['/tmp/mediamtx_stream.key']
-            if '/tmp/mediamtx.yml' in h.staged:
-                h.yml = h.staged['/tmp/mediamtx.yml']
+            h.cert_pem = h.staged[S + '/mediamtx_stream.crt']
+            h.key_pem = h.staged[S + '/mediamtx_stream.key']
+            if S + '/mediamtx.yml' in h.staged:
+                h.yml = h.staged[S + '/mediamtx.yml']
             h.staged.clear()
             return True, 'MTX_CUSTOM_OK=1\n'
 
@@ -305,7 +309,7 @@ class Host:
             if p == ns['_MEDIAMTX_CERT_SYNC_UNIT']:
                 return h.unit_exists
             return os.path.exists(p)
-        ns = {'re': re, 'os': types.SimpleNamespace(path=types.SimpleNamespace(exists=exists, join=os.path.join),
+        ns = {'re': re, 'shlex': shlex, 'os': types.SimpleNamespace(path=types.SimpleNamespace(exists=exists, join=os.path.join),
                                                     open=os.open, fdopen=os.fdopen, O_WRONLY=os.O_WRONLY,
                                                     O_CREAT=os.O_CREAT, O_TRUNC=os.O_TRUNC),
               'hashlib': hashlib, 'tempfile': tempfile, 'shutil': shutil,
@@ -324,6 +328,8 @@ class Host:
             _cert_trusted_for_name=lambda pem, name: h.trusted,
             _mediamtx_remote_editor_tls=lambda s: h.editor_marked,
             _module_run_root=module_run_root, _module_copy=module_copy,
+            _module_stage_dir=lambda c, log=None: h.stage_dir(),
+            _module_stage_release=lambda c: h.released.append(1),
             _mediamtx_remote_clear_staging=lambda cfg: setattr(h, 'cleared', h.cleared + 1),
             _run_priv_chain=run_priv_chain, _sudo_wrap=lambda a: a,
             _caddy_acme_cert_base=lambda d=None: '/acme',
@@ -333,6 +339,9 @@ class Host:
         # the real subprocess is needed for the certificate checks inside the converge
         ns['subprocess'] = types.SimpleNamespace(run=sub_run)
         return ns
+
+    def stage_dir(self):
+        return None if self.stage_fail else '/tmp/infratak-stg.Ab3dEf9Z'
 
     def _install(self, name):
         self.install_calls.append(name)
@@ -452,7 +461,34 @@ def test_a_failed_copy_to_the_host_stops_before_anything_is_replaced(certs):
     h = Host(certs)
     h.copy_ok = False
     assert h.converge().startswith('failed')
-    assert h.restart_flags == [] and h.cleared >= 2
+    assert h.restart_flags == [] and h.cleared >= 1 and h.released      # ops #1882: the private folder goes too
+
+
+def test_the_custom_certificate_is_staged_in_a_private_folder_never_a_fixed_tmp_name_ops1882(certs):
+    h = Host(certs)
+    seen = []
+    ns = h.ns()
+    real = ns['_module_copy']
+    ns['_module_copy'] = lambda cfg, local, remote, timeout=30, log_fn=None: (seen.append(remote), real(cfg, local, remote, timeout, log_fn))[1]
+    res = ns['_mediamtx_converge_remote_custom_tls'](lambda m: h.log.append(m))
+    assert res.startswith('wired'), res
+    assert seen and all(re.fullmatch(r'/tmp/infratak-stg\.\w{8}/mediamtx(_stream\.(crt|key)|\.yml)', r) for r in seen), seen
+    assert h.released, 'the private folder is removed after the apply'
+
+
+def test_no_private_folder_means_nothing_is_copied_ops1882(certs):
+    h = Host(certs)
+    h.stage_fail = True
+    res = h.converge()
+    assert res.startswith('failed') and h.staged == {} and h.restart_flags == []
+
+
+def test_the_host_apply_script_names_no_fixed_tmp_file_ops1882():
+    ns = {}
+    for n in ('_MEDIAMTX_REMOTE_CERT_PERMS', '_MEDIAMTX_REMOTE_CUSTOM_APPLY_SH'):
+        exec(_src(n), ns)
+    assert '/tmp' not in ns['_MEDIAMTX_REMOTE_CUSTOM_APPLY_SH']
+    assert '$S/mediamtx_stream.crt' in ns['_MEDIAMTX_REMOTE_CUSTOM_APPLY_SH']
 
 
 def test_a_host_that_does_not_start_with_the_certificate_is_reported_as_rolled_back(certs):
@@ -493,8 +529,7 @@ def _run_apply(tmp, restart, mtx_active_after_restart=True, had_old=True, with_y
     for n in ('_MEDIAMTX_REMOTE_CERT_PERMS', '_MEDIAMTX_REMOTE_CUSTOM_APPLY_SH'):
         exec(_src(n), ns)
     sh = ns['_MEDIAMTX_REMOTE_CUSTOM_APPLY_SH']
-    for a, b in (('/etc/mediamtx/certs', f'{tmp}/etc/mediamtx/certs'), ('/usr/local/etc', f'{tmp}/usr/local/etc'),
-                 ('/tmp/', f'{tmp}/tmp/')):
+    for a, b in (('/etc/mediamtx/certs', f'{tmp}/etc/mediamtx/certs'), ('/usr/local/etc', f'{tmp}/usr/local/etc')):
         sh = sh.replace(a, b)
     bindir = pathlib.Path(tmp, 'bin')
     bindir.mkdir(exist_ok=True)
@@ -527,7 +562,7 @@ def _run_apply(tmp, restart, mtx_active_after_restart=True, had_old=True, with_y
     if with_yml:
         pathlib.Path(tmp, 'tmp/mediamtx.yml').write_text('NEW YML\n')
     env = dict(os.environ, PATH=f'{bindir}:/usr/bin:/bin')
-    r = subprocess.run(['sh', '-c', f'R={restart}; ' + sh], capture_output=True, text=True, env=env, timeout=60)
+    r = subprocess.run(['sh', '-c', f'R={restart}; S={tmp}/tmp; ' + sh], capture_output=True, text=True, env=env, timeout=60)
     log = (state / 'log').read_text().split() if (state / 'log').exists() else []
     return r, certs_dir, etc, log
 

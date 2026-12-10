@@ -161,6 +161,9 @@ class Box:
             '_mediamtx_editor_reclaim': reclaim,
             '_mediamtx_hand_over_files': lambda o: box.events.append(('hand_over', o)),
             '_sudo_wrap': lambda c: c, '_mediamtx_remote_clear_staging': lambda c: None,
+            # ops #1882: the private staging folder of a remote target (not used on this local box)
+            '_module_stage_dir': lambda cfg, log_fn=None: '/tmp/infratak-stg.TESTSTG0',
+            '_module_stage_release': lambda cfg: None,
             '_module_run': run_plain, '_module_run_root': run_root, '_module_copy': lambda *a, **k: (True, ''),
             '_write_priv': write_priv, '_read_priv': read_priv, '_read_own_or_priv': read_priv,
             '_mediamtx_editor_endpoint_patch': endpoint_patch,
