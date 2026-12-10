@@ -2985,6 +2985,24 @@ def _probe_device_gate(ctx, inst, secret):
     return 'match' if _DEVICE_REJECT in wrong.lower() else 'inert'
 
 
+#: Seconds the arm step waits for ATLAS to answer the probe after it recreated the container.
+#: ⚠️ A container that Docker calls running is not yet listening: on a Rocky 9 box (ops #2007)
+#: the first probe came before ATLAS bound its port, got no answer, and the arm step logged
+#: "now requires" without having looked at ATLAS at all.
+_PROBE_WAIT = 90
+
+
+def _probe_until_answered(ctx, inst, secret, wait=None, sleep=time.sleep):
+    """`_probe_device_gate`, repeated until ATLAS answers or `wait` seconds pass.
+    Returns `'unknown'` only when ATLAS never answered."""
+    deadline = time.time() + (_PROBE_WAIT if wait is None else wait)
+    while True:
+        result = _probe_device_gate(ctx, inst, secret)
+        if result != 'unknown' or time.time() >= deadline:
+            return result
+        sleep(3)
+
+
 def _restart_api(ctx, inst, failed=None):
     """`up -d api` (not `restart`: a restart keeps the old environment). True on rc 0.
     When it fails and `failed` is a list, the readable reason is appended to it."""
@@ -3042,9 +3060,13 @@ def _device_gate_one(ctx, inst, say, running=None):
     if not _api_running(ctx, inst):
         problem = 'the ATLAS API container did not come back up'
     else:
-        probe = _probe_device_gate(ctx, inst, secret)
+        probe = _probe_until_answered(ctx, inst, secret)
         if probe == 'mismatch':
             problem = 'ATLAS holds a different device value than the console'
+        elif probe == 'unknown':
+            # Never judged, so never claimed: without an answer there is no proof that
+            # ATLAS and Caddy hold the same value, and an unproven line can lock devices out.
+            problem = 'ATLAS did not answer the check after its restart'
     if problem:
         _remove_env_value(env_path, DEVICE_SECRET_ENV)
         _restart_api(ctx, inst)

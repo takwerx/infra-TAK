@@ -404,6 +404,7 @@ class Box:
         monkeypatch.setattr(atlas, '_read_caddyfile', lambda ctx=None: me.caddyfile)
         monkeypatch.setattr(atlas, '_api_running', lambda ctx, inst, wait=90, sleep=None: me.api_up)
         monkeypatch.setattr(atlas, '_probe_device_gate', lambda ctx, inst, secret: me.probe)
+        monkeypatch.setattr(atlas, '_PROBE_WAIT', 0)
         self.ctx = {'_read_priv': lambda p: me.value_file, '_caddy_admin_config_text': admin_text,
                     '_caddy_reload': reload_, 'generate_caddyfile': generate,
                     'load_settings': lambda: {}}
@@ -555,11 +556,32 @@ def test_an_atlas_that_holds_another_value_gets_the_line_taken_out_again(tmp_pat
     assert box.one() == 'failed' and box.env() == '' and box.restarts == [8760, 8760]
 
 
-@pytest.mark.parametrize('probe', ['match', 'inert', 'unknown'])
-def test_an_older_atlas_or_an_unanswered_probe_keeps_the_harmless_line(tmp_path, monkeypatch, probe):
+@pytest.mark.parametrize('probe', ['match', 'inert'])
+def test_an_older_atlas_keeps_the_harmless_line(tmp_path, monkeypatch, probe):
     """ATLAS older than 2.33.0 ignores the line, so it is inert, not a lockout."""
     box = Box(tmp_path, monkeypatch, probe=probe)
     assert box.one() == 'armed' and box.env() == SECRET
+
+
+def test_an_atlas_that_never_answers_the_check_gets_the_line_taken_out(tmp_path, monkeypatch):
+    """Rocky 9 box, ops #2007: the first probe came before ATLAS listened. No answer is no
+    proof, so the line is never kept on it, and "now requires" is never logged."""
+    box = Box(tmp_path, monkeypatch, probe='unknown')
+    assert box.one() == 'failed' and box.env() == '' and box.restarts == [8760, 8760]
+    assert not any('now requires' in l for l in box.log)
+    assert any('did not answer' in l for l in box.log)
+
+
+def test_the_check_waits_for_atlas_to_start_listening(tmp_path, monkeypatch):
+    box = Box(tmp_path, monkeypatch)
+    answers = iter(['unknown', 'unknown', 'match'])
+    asked = []
+    monkeypatch.setattr(atlas, '_probe_device_gate',
+                        lambda ctx, inst, secret: asked.append(1) or next(answers))
+    monkeypatch.setattr(atlas.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(atlas, '_PROBE_WAIT', 90)
+    assert box.one() == 'armed' and box.env() == SECRET and len(asked) == 3
+    assert any('now requires' in l for l in box.log)
 
 
 def test_a_restart_that_fails_takes_the_line_back_out(tmp_path, monkeypatch):
