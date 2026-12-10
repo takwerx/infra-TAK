@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import test_node_security_ops296 as node_t  # noqa: E402
 import test_update_email_modules_ops608 as mail_t  # noqa: E402
 
-REASON = 'agency admins could change Global Admins and raise their own rights'
+REASON = 'a flaw that let agency admins change Global Admins and raise their own rights'
 SUBJECT = '🔒 Security update pending on tak-prod-1 — update this machine'
 
 

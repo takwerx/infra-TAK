@@ -34733,7 +34733,7 @@ KNOWN_SECURITY_RELEASES = (
     # for it, and the module is not pinned, so the signed verified-version file decides when a
     # box is offered 2.1.8; the flag only shows once that file reaches it.
     {'component': 'takportal', 'fixed_in': '2.1.8',
-     'reason': 'agency admins could change Global Admins and raise their own rights'},
+     'reason': 'a flaw that let agency admins change Global Admins and raise their own rights'},
 )
 
 
