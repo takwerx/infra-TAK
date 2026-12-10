@@ -332,7 +332,8 @@ def test_an_operators_own_directory_line_survives_a_rewrite_of_ours():
         again = M.unit_with_directory_env(one, {'url': 'https://authentik.example.test'})
         assert again.count('MESHRELAY_DIRECTORY_SYNC') == 1 and own in again
         assert again.count('MESHRELAY_DIRECTORY_URL=') == 1 and again.count('MESHRELAY_DIRECTORY_TOKEN_FILE=') == 1
-        assert 'https://authentik.example.test' in again and '127.0.0.1:9090' not in again
+        assert 'Environment=MESHRELAY_DIRECTORY_URL=https://authentik.example.test' in again.splitlines()
+        assert '127.0.0.1:9090' not in again
         assert M.unit_with_directory_env(again, {'url': 'https://authentik.example.test'}) == again
 
 
