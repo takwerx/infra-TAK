@@ -6866,6 +6866,20 @@ def _detect_modules_uncached():
             'route': _mr_desc['route'], 'priority': _mr_desc['priority'], 'conflicts': [],
             'requires_modules': list(_mr_desc.get('requires_modules') or [])}
 
+    # Wazuh agent — registry-resident (modules/wazuh.py), ops #1421. Installed means the real
+    # package is installed (dpkg/rpm), never that a folder exists.
+    _wz_desc = mod_registry.MODULES.get('wazuh')
+    if _wz_desc:
+        try:
+            _wz_state = _wz_desc['detect'](mod_registry.get_ctx())
+        except Exception:
+            _wz_state = {}
+        modules['wazuh'] = {'name': _wz_desc['name'],
+            'installed': bool(_wz_state.get('installed')), 'running': bool(_wz_state.get('running')),
+            'description': _wz_desc['description'], 'icon': _wz_desc['icon'],
+            'route': _wz_desc['route'], 'priority': _wz_desc['priority'], 'conflicts': [],
+            'requires_modules': list(_wz_desc.get('requires_modules') or [])}
+
     # TAK Client Feed — registry-resident (modules/clientfeed.py), v10.1.76.
     # Tile identity + probes come from the descriptor, not an inline block.
     _ef_desc = mod_registry.MODULES.get('clientfeed')
@@ -7576,6 +7590,9 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
     mrm = modules.get('meshrelay', {})
     if mrm.get('installed'):
         parts.append(link('/meshrelay', '<span class="nav-icon" style="font-size:22px;line-height:1;display:block">\U0001F4FB</span><span>MeshRelay</span>', 'MeshRelay'))
+    wzm = modules.get('wazuh', {})
+    if wzm.get('installed'):
+        parts.append(link('/wazuh', '<span class="nav-icon" style="font-size:22px;line-height:1;display:block">\U0001F6E1</span><span>Wazuh agent</span>', 'Wazuh agent'))
     cf = modules.get('clientfeed', {})
     if cf.get('installed'):
         parts.append(link('/clientfeed', '<img src="/static/logos/tak-client-skittle.png" alt="" class="nav-icon" style="height:22px;width:22px;object-fit:contain;display:block"><span>TAK Client Feed</span>', 'TAK Client Feed'))
@@ -14727,6 +14744,49 @@ def update_status():
     return resp
 
 
+# ops #1877 (lead's call, Dec 8, 2026): the boot sequencer stops the optional containers (WebODM, ATLAS MDM,
+# Print and the like) for the first minutes of a boot and saves their names in /var/lib/takguard/boot-deferred;
+# tak-post-start.sh starts them last. A boot that died in between leaves the list and the containers stopped.
+# 10.4.13 and older scripts do not read that list, so an Update Now or a Rollback starts what is on it first,
+# here, in the console that is still the newer one. It never blocks the click.
+_BOOT_DEFERRED_FILE = '/var/lib/takguard/boot-deferred'
+_BOOT_DEFERRED_NAME_RE = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*')
+
+
+def _start_boot_deferred_containers():
+    """Start the containers a boot stopped and never started again. Returns how many it started."""
+    try:
+        txt = _read_priv(_BOOT_DEFERRED_FILE)
+    except Exception:
+        return 0
+    names = sorted({n.strip() for n in (txt or '').splitlines() if _BOOT_DEFERRED_NAME_RE.fullmatch(n.strip())})
+    if not names:
+        return 0
+    try:
+        # the boot is still running its own start-up: it starts them itself, in its own order
+        _st = subprocess.run(['systemctl', 'show', 'tak-post-start.service', '-p', 'ActiveState', '--value'],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        if _st == 'activating':
+            return 0
+    except Exception:
+        pass
+    started = 0
+    for i in range(0, len(names), 4):          # four at a time: Docker's firewall changes on each start
+        grp = names[i:i + 4]
+        try:
+            r = subprocess.run(_sudo_wrap(['docker', 'start'] + grp), capture_output=True, text=True, timeout=120)
+            started += len([x for x in (r.stdout or '').split() if x in grp])
+        except Exception:
+            pass
+        if i + 4 < len(names):
+            time.sleep(3)
+    try:
+        _write_priv(_BOOT_DEFERRED_FILE, '')    # an empty list: nothing waits any more (the boot scripts read -s)
+    except Exception:
+        pass
+    return started
+
+
 def _update_apply_run(_update_lock, _job_id):
     """The update itself (ops #905: it runs in the thread started by update_apply).
 
@@ -14875,6 +14935,10 @@ def _update_apply_run(_update_lock, _job_id):
         except Exception:
             pass
 
+        try:
+            _start_boot_deferred_containers()      # ops #1877
+        except Exception:
+            pass
         _update_set_step(_job_id, 'Installing the new release...')
         checkout = _git(['checkout', '--force', target_ref], timeout=30)
         if checkout.returncode != 0 and '.lock' in _git_err(checkout).lower():
@@ -15770,6 +15834,10 @@ def console_rollback_api():
         redis_hazard = _rollback_redis_hazard_here(console_dir, target, f'Version {label}')
         print_hazard = _rollback_print_hazard_here(console_dir, target, f'Version {label}')   # ops #1468
         relay_hazard = _rollback_relay_slot_hazard_here(f'Version {label}')   # ops #1495
+        try:
+            _start_boot_deferred_containers()      # ops #1877: older scripts do not read the boot list
+        except Exception:
+            pass
         # 2. Check out FIRST. If this fails nothing else has been touched.
         checkout_r = _rollback_git(console_dir, ['checkout', '--force', target])
         if checkout_r.returncode != 0:
@@ -22669,15 +22737,18 @@ _DOCKERFILE_FROM_RE = re.compile(r'^[ \t]*FROM[ \t]+(?:--\S+[ \t]+)*(\S+)(?:[ \t
                                  re.IGNORECASE | re.MULTILINE)
 
 
-def _dockerfile_base_images(build_dir):
+def _dockerfile_base_images(build_dir, extra_dockerfiles=()):
     """FROM images of the Dockerfiles in build_dir and its direct subdirectories, in order,
     deduplicated. Skips build-stage names, `scratch` and ARG-templated names (`$X`), none
-    of which can be pulled as written."""
+    of which can be pulled as written. `extra_dockerfiles` are more Dockerfile paths,
+    relative to build_dir, for a build that sits deeper or has another name (ops #1998:
+    CloudTAK's tiles image, `tasks/pmtiles/Dockerfile.compose`)."""
     paths = [os.path.join(build_dir, 'Dockerfile')]
     try:
         paths += [os.path.join(build_dir, d, 'Dockerfile') for d in sorted(os.listdir(build_dir))]
     except OSError:
         pass
+    paths += [os.path.join(build_dir, x) for x in extra_dockerfiles]
     images = []
     for path in paths:
         try:
@@ -22695,14 +22766,14 @@ def _dockerfile_base_images(build_dir):
     return images
 
 
-def _pull_base_images(build_dir, wrap=None, plog=None, timeout=300):
+def _pull_base_images(build_dir, wrap=None, plog=None, timeout=300, extra_dockerfiles=()):
     """`docker pull` every FROM image under build_dir (argv passed through `wrap`, e.g.
     _sudo_wrap). Returns the images that could not be pulled. Never raises: a failed or
     timed-out pull only means the build uses the copy already on the box."""
     _log = plog or (lambda m: print(m, flush=True))
     _wrap = wrap or (lambda argv: argv)
     failed = []
-    for img in _dockerfile_base_images(build_dir):
+    for img in _dockerfile_base_images(build_dir, extra_dockerfiles):
         _log(f'  Pulling base image {img}...')
         try:
             r = subprocess.run(_wrap(['docker', 'pull', img]), cwd=build_dir,
@@ -34693,6 +34764,12 @@ KNOWN_SECURITY_RELEASES = (
     # Dispatcher 1.8.1 (public Nov 25, 2026; its release notes say "Security update").
     {'component': 'plugin:dispatcher', 'fixed_in': '1.8.1',
      'reason': 'a missing access check on connections in TAK-CAD mode'},
+    # ops #2018: TAK Portal 2.1.8 (Dec 9, 2026; its release notes say "Security"): agency
+    # admins could change Global Admins and raise their own rights. TAK Portal has no GHSA
+    # for it, and the module is not pinned, so the signed verified-version file decides when a
+    # box is offered 2.1.8; the flag only shows once that file reaches it.
+    {'component': 'takportal', 'fixed_in': '2.1.8',
+     'reason': 'a flaw that let agency admins change Global Admins and raise their own rights'},
 )
 
 
@@ -34756,6 +34833,24 @@ NODE_SECURITY_RELEASES = (
      'upstream_pending': ('cloudtak-print',),
      'reason': 'several flaws in how Node.js handles HTTPS and HTTP/2, including one that can '
                'leak server memory into web responses'},
+    # ops #1998: the 2026-12-09 release (22.24.0 / 24.24.0 / 26.15.0). Four High flaws (HTTP/2
+    # file sending, a TLS 1.2 certificate swap, IPv6 certificate checks, a PEM key that waits on
+    # stdin); CVE-2026-143941 is the first. None is known to be attacked and none reaches our
+    # services as they run, so this is a next-release flag, not a patch-now one.
+    # https://nodejs.org/en/blog/vulnerability/december-2026-security-releases
+    # `upstream_pending`: Node-RED (no `-22` tag on Node 22.24.0 yet; the last one took 6 days)
+    # and `cloudtak-print` as above. Remove each key the day its upstream ships and the pin moves
+    # (Node-RED: NODERED_IMAGE). TAK Portal left the list on 2026-12-09 (ops #2018): its 2.1.8
+    # release moved the Dockerfile onto Node 26.15.0, and the console's TAK Portal Update takes
+    # the newest signed release, so a box still on 26.13.1 can clear the flag by pressing Update.
+    # Remote Assist and CloudTAK build FROM floating tags (node:22-alpine, node:26-alpine3.24) and
+    # Update pulls the base first (ops #135), so they are NOT pending. Docker Hub had 22.24.0 /
+    # 24.24.0 / 26.15.0 under those tags for amd64 by 10:04 AM PT on 2026-12-09 and for arm64 by
+    # 12:05 PM PT (checked from the image configs); do not release before both are there.
+    {'id': 'CVE-2026-143941', 'released': '2026-12-09',
+     'fixed': {22: '22.24.0', 24: '24.24.0', 26: '26.15.0'},
+     'upstream_pending': ('nodered', 'cloudtak-print'),
+     'reason': 'several flaws in how Node.js handles HTTP/2 and TLS'},
 )
 
 # Node-based modules whose containers are checked: module key (as in /api/modules/version) →
@@ -36526,6 +36621,8 @@ _MODULE_UPDATE_ROWS = (
      'TAK Video Restreamer page → Update Now.'),
     ('simulator', 'TAK Simulator', None, False, 'TAK Simulator page → Rebuild Now.'),
     ('meshrelay', 'MeshRelay', None, False, 'MeshRelay page → Update.'),
+    # ops #1421 (Security #1422 C10): gated, so it is mailed only for the version infra-TAK pins
+    ('wazuh', 'Wazuh agent', None, True, 'Wazuh agent page → Update.'),
 )
 
 
@@ -36553,6 +36650,8 @@ def _module_update_info(key):
         return mod_registry.simulator.get_version_info(mod_registry.get_ctx())
     if key == 'meshrelay':
         return mod_registry.meshrelay.get_version_info(mod_registry.get_ctx())
+    if key == 'wazuh':
+        return mod_registry.wazuh.get_version_info(mod_registry.get_ctx())
     return {}
 
 
@@ -53504,6 +53603,8 @@ def get_all_module_versions():
         _set('simulator', lambda: mod_registry.simulator.get_version_info(mod_registry.get_ctx()))
     if modules.get('meshrelay', {}).get('installed'):
         _set('meshrelay', lambda: mod_registry.meshrelay.get_version_info(mod_registry.get_ctx()))
+    if modules.get('wazuh', {}).get('installed'):
+        _set('wazuh', lambda: mod_registry.wazuh.get_version_info(mod_registry.get_ctx()))
     if modules.get('netbird', {}).get('installed'):
         _set('netbird', _get_netbird_version_info)
     if modules.get('remote_assist', {}).get('installed'):
@@ -69184,7 +69285,9 @@ def run_cloudtak_deploy(cfg=None):
 
         # ops #296: --no-cache does not re-fetch the FROM image, so a rebuild kept the Node it
         # was first built on. Pull the base images first (a failed pull only warns).
-        _pull_base_images(cloudtak_dir, wrap=_sudo_wrap, plog=plog)
+        # ops #1998: tiles builds from tasks/pmtiles/Dockerfile.compose, which on arm64 is node:*-bookworm-slim,
+        # a base nothing else pulls: pull it too, or Update keeps the old Node there.
+        _pull_base_images(cloudtak_dir, wrap=_sudo_wrap, plog=plog, extra_dockerfiles=(_CLOUDTAK_TILES_DOCKERFILE,))
 
         # Build with retry logic (up to 2 attempts)
         MAX_BUILD_ATTEMPTS = 2
@@ -71664,7 +71767,7 @@ def run_cloudtak_update():
             # capture_output=True with timeout=2700 causes broker to timeout at 10min.
             # Stream output instead (same as deploy function).
             # ops #296: same as ops #135 — build on the newest Node, not the one first built on.
-            _pull_base_images(cloudtak_dir, wrap=_sudo_wrap, plog=plog)
+            _pull_base_images(cloudtak_dir, wrap=_sudo_wrap, plog=plog, extra_dockerfiles=(_CLOUDTAK_TILES_DOCKERFILE,))  # ops #1998: incl. tiles' arm64 base
             plog("  Streaming build output...")
             # v10.1.4 WS8: on non-root boxes `docker` here is the broker shim, which
             # buffers and dies at the broker's 600s default — the streaming Popen alone
@@ -76089,6 +76192,27 @@ def _ensure_authentik_tvr_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_
         log(f"  ⚠ Forward auth setup error: {str(e)[:100]}")
     return True
 
+
+def _wazuh_agent_op(req, timeout=900):
+    """ops #1421: one call to the broker's `wazuh_agent` op (Security #1422 C3). Through the
+    broker socket on a non-root console. A root console with no broker runs the SAME gate
+    (_check_wazuh_agent then _do_wazuh_agent) in this process, so there is one rulebook."""
+    if _broker_socket_present():
+        return _broker_request(req, timeout=timeout)
+    if os.geteuid() != 0:
+        return {'ok': False, 'error': 'The infra-TAK broker is not running, so the Wazuh agent cannot be managed.'}
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location('takwerx_broker_inproc', _BROKER_SOURCE)
+    _b = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_b)
+    try:
+        _b._check_wazuh_agent(req)
+    except _b.Denied as _d:
+        return {'ok': False, 'code': 'DENIED', 'error': str(_d)}
+    return _b._do_wazuh_agent(req)
+
+
+_BROKER_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'broker', 'takwerx_broker.py')
 
 _MESHRELAY_RUN_USER = 'ptt'
 
@@ -119858,6 +119982,83 @@ def _s1_db_apt_install_cmd(db_name):
     return 'sh -c ' + shlex.quote(script)
 
 
+def _tak_stop_and_wait(stop_cmd, state_cmd, start_cmd, ulog, shell=False, stop_timeout=120, wait_seconds=120):
+    """Stop TAK Server for a two-server update and wait until systemd says it is down (ops #1996).
+
+    TAK Server's own unit allows 90 seconds to stop and uses all of them, then a SIGKILL, when it
+    is stopped soon after a restart (ops #1992). A fixed `timeout=90` on `systemctl stop` could
+    therefore raise TimeoutExpired, and the update ended with a bare "timed out" and TAK Server
+    left stopped. A stop that exited non-zero was not looked at at all.
+
+    The stop gets longer than the unit's limit, then `state_cmd` (`systemctl is-active`) is read
+    until it says inactive, or failed (what the unit shows after its own SIGKILL). Either one
+    means the process is gone and the update goes on. Anything else after `wait_seconds` means TAK
+    Server is still running or still stopping: nothing has been changed yet at this step, so TAK
+    Server is started again and the caller ends the update. Returns True when TAK Server is down.
+    """
+    note = ''
+    try:
+        r_stop = subprocess.run(stop_cmd, shell=shell, capture_output=True, text=True, timeout=stop_timeout)
+        if getattr(r_stop, 'returncode', 0) != 0:
+            note = f"the stop command exited {r_stop.returncode}: {(r_stop.stderr or '').strip()[:200]}"
+    except Exception as _e_stop:
+        note = f'the stop command did not return within {stop_timeout} seconds ({type(_e_stop).__name__})'
+    state = ''
+    _end = time.time() + wait_seconds
+    for _ in range(wait_seconds // 2 + 2):          # the count also ends the loop under a stopped clock
+        try:
+            r_act = subprocess.run(state_cmd, shell=shell, capture_output=True, text=True, timeout=15)
+            state = (r_act.stdout or '').strip()
+        except Exception:
+            state = ''
+        if state in ('inactive', 'failed') or time.time() >= _end:
+            break
+        time.sleep(2)
+    if state in ('inactive', 'failed'):
+        if note:
+            ulog(f"⚠ {note[0].upper()}{note[1:]}, but TAK Server is now {state}"
+                 + (' (systemd ended it with a kill after its own stop limit)' if state == 'failed' else ''))
+        ulog("✓ TAK Server stopped")
+        return True
+    ulog(f"✗ TAK Server did not stop: systemd says '{state or 'unknown'}'" + (f" ({note})" if note else '') + '.')
+    ulog("  The update stopped before anything was changed. Nothing was changed: the Core and database "
+         "packages are untouched, and the database backup from Step 0 is on Server One.")
+    try:
+        subprocess.run(start_cmd, shell=shell, capture_output=True, text=True, timeout=120)
+        ulog("  TAK Server was started again. Check the TAK Server page, then run the update again.")
+    except subprocess.TimeoutExpired:
+        # A start asked while the unit is still stopping waits in systemd's queue until the stop ends.
+        # The command timing out does not cancel that queued start.
+        ulog("  The start command did not return within 120 seconds. systemd may still be starting TAK Server "
+             "once its stop ends. Check the TAK Server page, then run the update again.")
+    except Exception as _e_start:
+        ulog(f"✗ Could not start TAK Server again ({type(_e_start).__name__}). "
+             "Start it from the TAK Server page, then run the update again.")
+    return False
+
+
+def _tak_start_for_update(start_cmd, ulog, shell=False, timeout=240):
+    """Start TAK Server at the end of a two-server update without failing on a slow start (ops #1996).
+
+    The last step used `timeout=90` and let TimeoutExpired end the update with "Error: Command
+    'systemctl restart takserver' timed out after 90 seconds", although the packages were already
+    installed and TAK Server came up a moment later (seen on a Rocky 9 pair, stop killed by
+    systemd). On Rocky the command is `restart`, so its stop leg can use the unit's whole 90 second
+    stop limit first. A command that is slow or exits non-zero is now written to the update log, and
+    the update goes on to its own checks (the wait, then the database connection check), which say
+    whether TAK Server is really up.
+    """
+    try:
+        r = subprocess.run(start_cmd, shell=shell, capture_output=True, text=True, timeout=timeout)
+        if getattr(r, 'returncode', 0) != 0:
+            ulog(f"\u26a0 The start command exited {r.returncode}: {(r.stderr or '').strip()[:200]}. Checking TAK Server next.")
+    except subprocess.TimeoutExpired:
+        ulog(f"\u26a0 The start command did not return within {timeout} seconds. systemd may still be "
+             "bringing TAK Server up. The update goes on and checks it.")
+    except Exception as _e_start:
+        ulog(f"\u26a0 The start command failed ({type(_e_start).__name__}). Checking TAK Server next.")
+
+
 def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg):
     """Two-server upgrade: core first (local), then database (SSH to Server One)."""
     def ulog(msg):
@@ -119901,8 +120102,14 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         # Step 1: Update Core (local) — per TAK guide, core first
         ulog("")
         ulog("━━━ Step 1/4: Stopping TAK Server ━━━")
-        _tak_stop_and_reap(ulog)    # ops #1981: the plugin manager and retention JVMs outlive the plain stop
-        ulog("✓ TAK Server stopped")
+        # ops #1996: the stop used to get a fixed 90 seconds, the unit's own limit. Wait for systemd to
+        # say the unit is down; if it is not, change nothing and start TAK Server again.
+        if not _tak_stop_and_wait(_sudo_wrap(['systemctl', 'stop', 'takserver']),
+                                  _sudo_wrap(['systemctl', 'is-active', 'takserver']),
+                                  _sudo_wrap(['systemctl', 'start', 'takserver']), ulog):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
+        _tak_reap_aux_jvms(ulog)    # ops #1981: the plugin manager and retention JVMs outlive the plain stop
 
         ulog("")
         ulog("━━━ Step 2/4: Upgrading Core (this host) ━━━")
@@ -120047,7 +120254,7 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 ulog("\u2713 8446 LE cert restored")
             else:
                 ulog("\u26a0 8446 LE cert not available \u2014 self-signed cert will be used until next Update config")
-        subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=90)
+        _tak_start_for_update(_sudo_wrap(['systemctl', 'start', 'takserver']), ulog)
         ulog("Waiting 30 seconds for startup...")
         for remaining in range(20, -1, -10):
             time.sleep(10)
@@ -120170,8 +120377,14 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
 
         # ━━━ Step 1/5: Stop TAK Server ━━━
         ulog(""); ulog("━━━ Step 1/5: Stopping TAK Server ━━━")
-        subprocess.run(_tak_systemctl('stop'), shell=True, capture_output=True, text=True, timeout=90)
-        ulog("✓ TAK Server stopped")
+        # ops #1996: same wait-until-down as the Ubuntu twin. _tak_systemctl keeps the container case
+        # (docker stop, and is-active read from docker inspect).
+        if not _tak_stop_and_wait(_tak_systemctl('stop'), _tak_systemctl('is-active'),
+                                  _tak_systemctl('start'), ulog, shell=True):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+        # ops #1981: the plugin-manager and retention JVMs outlive the plain stop; end them before the
+        # package changes (the Ubuntu updater does the same). A container TAK has none: it returns at once.
+        _tak_reap_aux_jvms(ulog)
 
         # ━━━ Step 2/5: Upgrade Core (this host, dnf) ━━━
         ulog(""); ulog("━━━ Step 2/5: Upgrading Core (this host) ━━━")
@@ -120313,7 +120526,7 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         if takserver_host:
             ulog("Re-installing LE cert on 8446 (postinst may have reset connector)...")
             install_le_cert_on_8446(takserver_host, ulog, wait_for_cert=False)
-        subprocess.run(_tak_systemctl('restart'), shell=True, capture_output=True, text=True, timeout=90)
+        _tak_start_for_update(_tak_systemctl('restart'), ulog, shell=True)
         ulog("Waiting 30 seconds for startup...")
         for remaining in range(20, -1, -10):
             time.sleep(10)
@@ -130638,6 +130851,15 @@ def run_full_uninstall():
         except Exception as e:
             plog(f"⚠ MeshRelay removal error (non-fatal): {e}")
         plog("✓ MeshRelay removed")
+
+        # 1b3. Wazuh agent — ops #1421: purge through the broker op (modules/wazuh.py).
+        if mod_registry.MODULES.get('wazuh') and modules.get('wazuh', {}).get('installed'):
+            plog("━━━ Wazuh agent ━━━")
+            try:
+                mod_registry.uninstall_module('wazuh', log_fn=plog)
+                plog("✓ Wazuh agent removed")
+            except Exception as e:
+                plog(f"⚠ Wazuh agent removal error (non-fatal): {e}")
 
         # 1c. TAK Simulator — v10.1.61: registry uninstall path (modules/simulator.py).
         plog("━━━ TAK Simulator ━━━")
@@ -146445,6 +146667,7 @@ _MODULE_CTX = {
     # meshrelay seams (ops #973): the `ptt` account (broker op), its Authentik proxy app, and
     # the firewall "closed to the outside" call (ufw deny / firewalld remove)
     '_ensure_meshrelay_account': _ensure_meshrelay_account,
+    '_wazuh_agent_op': _wazuh_agent_op,     # ops #1421
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
     '_fw_deny': _fw_deny,
     '_deregister_authentik_proxy_app': _deregister_authentik_proxy_app,
@@ -146485,6 +146708,22 @@ _MODULE_CTX = {
 # silently drop its routes.
 _registry_loaded = mod_registry.load_all(_MODULE_CTX)
 mod_registry.init_registry(app, _MODULE_CTX, login_required)
+
+
+def _wazuh_reassert_on_start():
+    """ops #1421 (Security #1422 C6): the Wazuh agent's lock-down is checked on every console
+    start, and so after every Update Now (which restarts the console). It starts here, after the
+    module registry is loaded: _startup_migrations runs earlier and finds no module (first box
+    test, Nov 27: the check never ran). Writes nothing when the lock-down is intact."""
+    time.sleep(20)           # let the broker and the console settle
+    try:
+        if mod_registry.MODULES.get('wazuh'):
+            mod_registry.wazuh.reassert(mod_registry.get_ctx())
+    except Exception as _wz_err:
+        print(f"Wazuh lock-down check error (non-fatal): {_wz_err}", flush=True)
+
+
+threading.Thread(target=_wazuh_reassert_on_start, daemon=True, name='wazuh-reassert').start()
 print(f"[startup] module registry loaded: {_registry_loaded}", flush=True)
 _caddy_registry_loaded()
 
@@ -146788,6 +147027,25 @@ def meshrelay_page():
                            mr_pinned=mr.RELEASE['tag'], mr_pin_problem=mr.pin_problem(arch=_host_arch()),
                            mr_ptt_port=mr.PTT_PORT, mr_first_password=settings.get(mr.FIRST_PW_KEY, ''),
                            mr_notice=mr.NOTICE, mr_source=mr.NOTICE_SOURCE,
+                           deploying=_job.get('running', False), version=VERSION)
+
+@app.route('/wazuh')
+@login_required
+def wazuh_page():
+    """Wazuh agent page (ops #1421)."""
+    from flask import abort
+    if not mod_registry.MODULES.get('wazuh'):
+        abort(404)
+    settings = load_settings()
+    modules = detect_modules()
+    state = modules.get('wazuh', {})
+    wz = mod_registry.wazuh
+    _job = mod_registry.job_state('wazuh')
+    return render_template('wazuh.html', settings=settings, modules=modules, wazuh=state,
+                           wz_sources=wz.SOURCES, wz_family=_distro_family(), wz_pin=wz.PIN_RELEASE,
+                           wz_pin_problem=wz.pin_problem(mod_registry.get_ctx()),
+                           wz_warning=wz.CARD_WARNING, wz_transport=wz.TRANSPORT_NOTE, wz_scope=wz.SCOPE_NOTE,
+                           wz_default_name=wz.default_agent_name(),
                            deploying=_job.get('running', False), version=VERSION)
 
 try:

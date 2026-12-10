@@ -100,22 +100,22 @@ FIRST_PW_KEY = 'meshrelay_first_admin_password'
 FIRST_PW_AT_KEY = 'meshrelay_first_admin_password_at'
 FIRST_PW_TTL = 24 * 3600
 
-# The pinned release: Ryan's public v4.15.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
-# Thu Dec 3, 2026, 12:41 PM PT; tag commit 16dea49007b00408033bc15be471ed8fe48c5543, not signed).
+# The pinned release: Ryan's public v4.16.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
+# Sat Dec 5, 2026, 7:42 PM PT; tag commit caf8e04a43d9f0c7fa7ea8a68dda7652b5f9e92e, not signed).
 # The SHA-256 values below were computed from files downloaded from the public release
-# (ops #1737) and match the release's SHA256SUMS and GitHub's own asset digests. Raise the
+# (ops #1864) and match the release's SHA256SUMS and GitHub's own asset digests. Raise the
 # pin only in a PR, with every value re-checked the same way. An empty or wrong value
 # makes the install refuse (pin_problem).
 RELEASE = {
-    'tag': 'v4.15.0',
+    'tag': 'v4.16.0',
     'assets': {
         # arch -> (file name in the release, sha256)
         'amd64': ('ptt-server-linux',
-                  'c74751f4142bbd41fc57a5b980199dfd30ecf17ef80a3a5c03513f3b856fff2b'),
+                  'e508f472995b585887426fce9acb62067c4451c74024ade213e7be50ac8f79aa'),
         'arm64': ('ptt-server-linux-arm64',
-                  '344052ed24db47e60dbc8fc89d024db8cb080a00a567006ab7c9dd17511c2e56'),
+                  '1bf2447aebc613a4135c2e7d4ad82e55406a5d9184f6c8800eb4018094b14d0c'),
     },
-    'web': ('web.tar.gz', 'ff3e4f6bba0a3e6aa484871dd2e1b480fa0747dc45a739403e369deec592eb1b'),
+    'web': ('web.tar.gz', '8f6310f0b402855ab1bf56e33bcf0eb90b3123cd8be237b3bec078a054eb1f72'),
 }
 
 # Vetted vs Available (ops #1739), the same two words TAK Portal shows. Vetted is RELEASE above: the
@@ -646,8 +646,8 @@ def detect(ctx):
 
 _PW_RE = re.compile(r'INITIAL ADMIN PASSWORD[^\n]*\n[^\n]*?admin / (\S+)')
 # v4.15.0 no longer prints the password: it writes `admin\n<password>\n` to this file in the data
-# folder (mode 600, owner `ptt`, deleted at the first sign-in) and logs only the notice line
-# (ops #1737). The file is read only when the journal since this start holds the notice, so a second
+# folder (mode 600, owner `ptt`) and logs only the notice line (ops #1737). v4.15.0 deletes the
+# file at the first sign-in, v4.16.0 when the password is changed (ops #1864). The file is read only when the journal since this start holds the notice, so a second
 # Deploy never shows an old password again.
 INITIAL_PW_FILE = DATA_DIR + '/initial_admin_password.txt'
 _PW_NOTICE = 'Initial dashboard login: admin'
@@ -965,6 +965,20 @@ def _rearm_jail(ctx, plog):
         plog("⚠ Phone-login jail could not be refreshed, see the console log")
 
 
+# v4.15.1 ships a new transcription program (1.2). The server does not replace the old one when
+# it updates: a super admin presses Change model on the Transcription page once (ops #1864).
+TRANSCRIBE_REFRESH_TAG = 'v4.15.1'
+TRANSCRIBE_REFRESH_NOTE = ('ℹ If this server uses Transcription: a super admin presses Change model once on '
+                           'the MeshRelay Transcription page. That installs the new transcription program '
+                           '(1.2). Until then transcripts keep the old behaviour.')
+
+
+def transcribe_refresh_needed(old, new):
+    """True when an update from `old` to `new` crosses v4.15.1, the release that changed the
+    transcription program. False when either tag cannot be compared (a first install has no `old`)."""
+    return _newer_than(TRANSCRIBE_REFRESH_TAG, old) and not _newer_than(TRANSCRIBE_REFRESH_TAG, new)
+
+
 def update(ctx, plog=None, release=None):
     """Install the pinned release over the running one: back up binary and web, swap,
     restart, check health, and put the backup back if the check fails. The data folder
@@ -1027,6 +1041,8 @@ def update(ctx, plog=None, release=None):
             _audit(ctx, 'meshrelay_install_unvetted',
                    'from=%s to=%s NOT VETTED (vetted %s)' % (old, rel['tag'], RELEASE.get('tag') or '?'))
         plog(f"✅ MeshRelay updated to {rel['tag']}")
+        if transcribe_refresh_needed(old, rel['tag']):
+            plog(TRANSCRIBE_REFRESH_NOTE)
         _rearm_jail(ctx, plog)
         return {'success': True}
     except Exception as e:
