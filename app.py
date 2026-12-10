@@ -24700,6 +24700,26 @@ def _remote_healthagent_fw_step(db_port, extra_src_ip=''):
     return ('if command -v firewall-cmd >/dev/null 2>&1 && sudo firewall-cmd --state >/dev/null 2>&1; then '
             + fd + 'elif command -v ufw >/dev/null 2>&1; then ' + ufw + 'fi; ')
 
+def _s1_stage_health_agent(s1_cfg, agent_src):
+    """Copy the Guard Dog health agent to a private folder on Server One (ops #1882).
+
+    The agent (and the unit written next to it) used to land at the fixed names
+    /tmp/tak-db-health-agent.py and /tmp/tak-db-health.service and were then `sudo mv`d into
+    place as root. Another account on Server One could take those names first. Now:
+    `mktemp -d` there (mode 700, random name), the agent inside it. Returns
+    (stage_cfg, stage, error): `stage` is the folder, or None with `error` set (then the folder
+    is already removed). The caller runs `_module_stage_release(stage_cfg)` when done."""
+    stage_cfg = {'target_mode': 'remote', 'remote': s1_cfg}
+    stage = _module_stage_dir(stage_cfg)
+    if not stage:
+        return stage_cfg, None, 'could not make a private staging folder on Server One'
+    ok, out = _scp_to_host(s1_cfg, agent_src, f'{stage}/tak-db-health-agent.py', timeout=30)
+    if not ok:
+        _module_stage_release(stage_cfg)
+        return stage_cfg, None, f'SCP failed: {(out or "")[:150]}'
+    return stage_cfg, stage, ''
+
+
 def _deploy_health_agent_to_server_one(s1_cfg):
     """Deploy Guard Dog health agent to Server One (SCP + systemd + 8080). Returns (ok, message).
 
@@ -24714,9 +24734,8 @@ def _deploy_health_agent_to_server_one(s1_cfg):
     # v10.0.5: land in /tmp, not /opt — Server One's SSH user (e.g. rocky) is NOT root and
     # scp can't sudo, so a direct scp to the root-owned /opt failed with "Permission denied".
     # setup_cmd then `sudo mv`s it from /tmp into /opt/tak-guarddog.
-    scp_ok, scp_out = _scp_to_host(s1_cfg, agent_src, '/tmp/', timeout=30)
-    if not scp_ok:
-        return False, f'SCP failed: {(scp_out or "")[:150]}'
+    # ops #1882: the copy goes to a private folder made with mktemp -d (below), not the fixed
+    # names /tmp/tak-db-health-agent.py and /tmp/tak-db-health.service (installed as root).
     # v0.9.46: scope 8080 to the source IP Server One ACTUALLY sees from the console
     # ($SSH_CLIENT — free, we're already SSH'd in) unioned with server_ip. The old
     # code pinned only server_ip, which is wrong on private-LAN splits where the
@@ -24733,12 +24752,15 @@ def _deploy_health_agent_to_server_one(s1_cfg):
     # Backend-aware (firewalld on RHEL/Rocky, ufw on Debian). $SRC is computed in setup_cmd
     # below (the console IP Server One sees via $SSH_CLIENT), unioned with _src_ip.
     _fw_step = _remote_healthagent_fw_step(_db_port, _src_ip)
+    _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
+    if not stage:
+        return False, _stage_err
     setup_cmd = (
         'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
         'sudo mkdir -p /opt/tak-guarddog && '
-        'sudo mv /tmp/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
+        'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
         'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
-        "cat > /tmp/tak-db-health.service << 'UNIT'\n"
+        'cat > ' + stage + "/tak-db-health.service << 'UNIT'\n"
         '[Unit]\n'
         'Description=TAK Database Health Endpoint\n'
         'After=network.target postgresql.service\n\n'
@@ -24750,7 +24772,7 @@ def _deploy_health_agent_to_server_one(s1_cfg):
         '[Install]\n'
         'WantedBy=multi-user.target\n'
         "UNIT\n"
-        'sudo mv /tmp/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
+        'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
         # RHEL/SELinux: a unit mv'd in from /tmp keeps the tmp context → systemd (init_t) gets
         # "Failed to open …: Permission denied" and the service never starts. restorecon fixes the
         # unit + agent dir contexts; no-op on Ubuntu (no restorecon). `; true` keeps the && chain.
@@ -24761,7 +24783,10 @@ def _deploy_health_agent_to_server_one(s1_cfg):
         + _fw_step +
         'echo AGENT_OK'
     )
-    ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
+    try:
+        ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
+    finally:
+        _module_stage_release(_stage_cfg)
     if not ok or 'AGENT_OK' not in (out or ''):
         return False, f'Setup failed: {(out or "")[:150]}'
     return True, 'Health agent deployed (port 8080/health for Guard Dog).'
@@ -24789,13 +24814,17 @@ def _refresh_health_agent_on_server_one(s1_cfg):
         return False, 'not installed on Server One'
     if out.split()[0:1] == [want]:
         return False, 'already current'
-    scp_ok, scp_out = _scp_to_host(s1_cfg, agent_src, '/tmp/', timeout=30)
-    if not scp_ok:
-        return False, f'SCP failed: {(scp_out or "")[:150]}'
-    ok, out = _ssh_probe(s1_cfg, (
-        f'sudo mv /tmp/tak-db-health-agent.py {dest} && sudo chmod 644 {dest} && '
-        '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -F ' + dest + ' 2>/dev/null; true; } && '
-        'sudo systemctl restart tak-db-health.service && echo AGENT_OK'), timeout=30)
+    # ops #1882: a private folder made with mktemp -d, not the fixed name /tmp/tak-db-health-agent.py
+    _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
+    if not stage:
+        return False, _stage_err
+    try:
+        ok, out = _ssh_probe(s1_cfg, (
+            f'sudo mv {stage}/tak-db-health-agent.py {dest} && sudo chmod 644 {dest} && '
+            '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -F ' + dest + ' 2>/dev/null; true; } && '
+            'sudo systemctl restart tak-db-health.service && echo AGENT_OK'), timeout=30)
+    finally:
+        _module_stage_release(_stage_cfg)
     if not ok or 'AGENT_OK' not in (out or ''):
         return False, f'restart failed: {(out or "")[:150]}'
     return True, 'health agent updated on Server One'
@@ -38212,7 +38241,10 @@ def run_guarddog_deploy(alert_email, keep_off=False):
             if os.path.isfile(agent_src):
                 # v10.0.5: land in /tmp — Server One's SSH user (e.g. rocky) isn't root and
                 # scp can't sudo, so a scp to root-owned /opt failed ("Permission denied").
-                scp_ok, scp_out = _scp_to_host(s1_cfg, agent_src, '/tmp/', timeout=30)
+                # ops #1882: a private folder made with mktemp -d, not the fixed names
+                # /tmp/tak-db-health-agent.py and /tmp/tak-db-health.service (installed as root).
+                _gd_stage_cfg, stage, scp_out = _s1_stage_health_agent(s1_cfg, agent_src)
+                scp_ok = bool(stage)
                 if scp_ok:
                     # Open port 8080 on Server One — backend-aware (firewalld on RHEL, ufw on
                     # Debian; the old `sudo ufw` hard-code silently no-op'd on a Rocky Server One).
@@ -38226,9 +38258,9 @@ def run_guarddog_deploy(alert_email, keep_off=False):
                     setup_cmd = (
                         'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
                         'sudo mkdir -p /opt/tak-guarddog && '
-                        'sudo mv /tmp/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
+                        'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
                         'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
-                        'cat > /tmp/tak-db-health.service << \'UNIT\'\n'
+                        'cat > ' + stage + '/tak-db-health.service << \'UNIT\'\n'
                         '[Unit]\n'
                         'Description=TAK Database Health Endpoint\n'
                         'After=network.target postgresql.service\n\n'
@@ -38240,7 +38272,7 @@ def run_guarddog_deploy(alert_email, keep_off=False):
                         '[Install]\n'
                         'WantedBy=multi-user.target\n'
                         'UNIT\n'
-                        'sudo mv /tmp/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
+                        'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
                         # RHEL/SELinux: restore the unit + agent contexts (mv from /tmp keeps tmp_t →
                         # systemd can't open the unit). No-op on Ubuntu; `; true` keeps the && chain.
                         '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
@@ -38250,7 +38282,10 @@ def run_guarddog_deploy(alert_email, keep_off=False):
                         + _gd_fw_step +
                         'echo AGENT_OK'
                     )
-                    ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
+                    try:
+                        ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
+                    finally:
+                        _module_stage_release(_gd_stage_cfg)
                     if ok and 'AGENT_OK' in (out or ''):
                         plog(f"✓ Health agent running on Server One — http://{s1_host}:8080/health")
                     else:
@@ -43333,6 +43368,10 @@ def _normalize_module_deployment_config(cfg):
     # whose firewall was turned off since; a stored "none" would hide a later install.
     c.pop(_MODULE_FW_BACKEND_KEY, None)
     c.pop(_MODULE_FW_ACTIVE_KEY, None)
+    # ops #1882: the private staging folder of a deploy lives only until that deploy ends. A saved
+    # path would send the next Patch or deploy to a folder that is already gone (box test: Patch web
+    # editor failed with "Failed to copy overlay script" after a deploy saved the config).
+    c.pop('_infratak_stage_dir', None)
     return c
 
 
@@ -43697,6 +43736,77 @@ def _module_copy(deploy_cfg, local_path, remote_path, timeout=30, log_fn=None):
             return True, 'ok'
         except Exception as e:
             return False, str(e)[:200]
+
+
+# ops #1882: a deploy that copies a file to the target and then installs or runs it as root
+# must not use a fixed name in /tmp. Another account on that host can create the name first
+# (a planted file, or a link to a file root owns); today only the kernel settings
+# fs.protected_regular and fs.protected_symlinks stop that, and they are not set on every
+# host. So each deploy gets one private folder: `mktemp -d` as the SSH user (mode 700, a
+# random name), the files go inside it, and it is removed at the end.
+_MODULE_STAGE_KEY = '_infratak_stage_dir'
+_MODULE_STAGE_RE = re.compile(r'/tmp/infratak-stg\.[A-Za-z0-9]{8}')
+
+
+def _module_stage_dir(deploy_cfg, log_fn=None):
+    """The private staging folder for this deploy on the target, made on first use.
+
+    A remote target: `umask 077; mktemp -d` as the SSH user. A local target: `tempfile.mkdtemp`
+    (700). The path is kept on `deploy_cfg`, so every step of one deploy uses the same folder;
+    `_module_stage_release()` removes it. Returns the path, or None when the folder could not
+    be made (the caller stops the deploy: nothing was copied yet)."""
+    cached = deploy_cfg.get(_MODULE_STAGE_KEY)
+    if cached:
+        return cached
+    if deploy_cfg.get('target_mode') == 'remote':
+        ok, out = _module_run(deploy_cfg, 'umask 077; mktemp -d /tmp/infratak-stg.XXXXXXXX', timeout=30)
+        stage = ((out or '').strip().splitlines() or [''])[-1].strip()
+        if not ok or not _MODULE_STAGE_RE.fullmatch(stage):
+            if log_fn:
+                log_fn(f"✗ Could not make a private staging folder on the target host: {(out or '')[-160:].strip()}")
+            return None
+    else:
+        try:
+            stage = tempfile.mkdtemp(prefix='infratak-stg.')
+        except OSError as e:
+            if log_fn:
+                log_fn(f"✗ Could not make a private staging folder: {str(e)[:160]}")
+            return None
+    deploy_cfg[_MODULE_STAGE_KEY] = stage
+    return stage
+
+
+def _module_stage_release(deploy_cfg):
+    """Remove the private staging folder of this deploy (root, so a root-owned leftover inside
+    it goes too). Never raises; safe to call when no folder was made."""
+    stage = deploy_cfg.pop(_MODULE_STAGE_KEY, None)
+    if not stage:
+        return
+    try:
+        _module_run_root(deploy_cfg, f'rm -rf {shlex.quote(stage)}', timeout=20)
+    except Exception:
+        pass
+
+
+def _local_private_tmp(text, prefix, suffix='', mode=0o644):
+    """Write `text` to a new private temp file on this box (mkstemp: a random name that did not
+    exist, created with O_EXCL, never a fixed /tmp name another account could take first).
+    `mode` is what the file ends up with: the same mode a plain `open(path, 'w')` gave before
+    (0644), because scp carries the mode to the target and some targets read the file as
+    another user (an Authentik blueprint, for one). Pass 0o600 for a secret. The caller
+    removes the file. Returns the path."""
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=suffix)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+        os.chmod(path, mode)
+    except Exception:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+    return path
 
 
 def _register_module_remote_routes(module_name, settings_key, get_config_fn=None, host_check_fn=None):
@@ -57091,6 +57201,7 @@ def mediamtx_recovery(_try_guarded=False):
     _is_remote = (deploy_cfg.get('target_mode') == 'remote'
                   and (deploy_cfg.get('remote', {}).get('host') or '').strip())
     _restart_after = []
+    _stage = None      # ops #1882: the private staging folder on a remote host (made below)
     _guarded = False   # True: MediaMTX is left running and this pass may not write into its folder
 
     def _put(path, content, perm=None):
@@ -57114,7 +57225,10 @@ def mediamtx_recovery(_try_guarded=False):
         # download that is not a whole editor. The packages, unit, overlay and restart below
         # still run either way: this button is also how a box missing Flask is repaired.
         if _is_remote:
-            _mediamtx_remote_clear_staging(deploy_cfg)   # ops #890: before any scp into /tmp
+            _mediamtx_remote_clear_staging(deploy_cfg)   # ops #890: leftovers of older versions
+            _stage = _module_stage_dir(deploy_cfg)       # ops #1882: no fixed /tmp name from here on
+            if not _stage:
+                return jsonify({'error': 'Could not make a private staging folder on the MediaMTX host'}), 500
         _pending = None      # quiet pass only: the editor text step 1 WOULD write (ops #1555)
         if _guarded:
             # ops #1387, #1555: the refresh writes the file, so the quiet pass never runs it. It
@@ -57145,13 +57259,13 @@ def mediamtx_recovery(_try_guarded=False):
                 with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as pf:
                     pf.write(script)
                     tmp_patch = pf.name
-                copy_ok, _cm = _module_copy(deploy_cfg, tmp_patch, f'/tmp/{name}.py', timeout=15)
+                copy_ok, _cm = _module_copy(deploy_cfg, tmp_patch, f'{_stage}/{name}.py', timeout=15)
                 try:
                     os.unlink(tmp_patch)
                 except Exception:
                     pass
                 if copy_ok:
-                    _module_run_root(deploy_cfg, f'python3 /tmp/{name}.py && rm -f /tmp/{name}.py', timeout=15)
+                    _module_run_root(deploy_cfg, f'python3 {_stage}/{name}.py && rm -f {_stage}/{name}.py', timeout=15)
         else:
             try:
                 # ops #1555: the quiet pass starts from the text step 1 would have written
@@ -57184,16 +57298,16 @@ def mediamtx_recovery(_try_guarded=False):
                 # ops #890: scp runs as the SSH user and cannot write into root's /opt: stage in
                 # /tmp, then move into place as root (same two steps as the deploy).
                 _module_run_root(deploy_cfg, 'mkdir -p /opt/mediamtx-webeditor', timeout=10)
-                _ov_ok, _ = _module_copy(deploy_cfg, overlay_src, '/tmp/mediamtx_ldap_overlay.py', timeout=20)
+                _ov_ok, _ = _module_copy(deploy_cfg, overlay_src, f'{_stage}/mediamtx_ldap_overlay.py', timeout=20)
                 if _ov_ok:
-                    _module_run_root(deploy_cfg, 'mv /tmp/mediamtx_ldap_overlay.py /opt/mediamtx-webeditor/mediamtx_ldap_overlay.py', timeout=10)
+                    _module_run_root(deploy_cfg, f'mv {_stage}/mediamtx_ldap_overlay.py /opt/mediamtx-webeditor/mediamtx_ldap_overlay.py', timeout=10)
         except Exception:
             pass
         if _is_remote:
             tmp_f = tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False)
             tmp_f.write(MEDIAMTX_ENSURE_OVERLAY_SCRIPT)
             tmp_f.close()
-            copy_ok, _cm = _module_copy(deploy_cfg, tmp_f.name, '/tmp/ensure_overlay.py', timeout=15)
+            copy_ok, _cm = _module_copy(deploy_cfg, tmp_f.name, f'{_stage}/ensure_overlay.py', timeout=15)
             if not copy_ok:
                 return jsonify({'error': 'Failed to copy overlay script to target'}), 500
         else:
@@ -57244,7 +57358,7 @@ def mediamtx_recovery(_try_guarded=False):
         # A remote host's unit is edited over SSH with sed (it has no console domain to deny it);
         # a local one was edited in Python above (ops #1400).
         cmd = (
-            (('mv /tmp/ensure_overlay.py /opt/mediamtx-webeditor/ensure_overlay.py && chmod 755 /opt/mediamtx-webeditor/ensure_overlay.py && '
+            ((f'mv {_stage}/ensure_overlay.py /opt/mediamtx-webeditor/ensure_overlay.py && chmod 755 /opt/mediamtx-webeditor/ensure_overlay.py && '
               "sed -i 's|^ExecStartPre=/usr/bin/python3|ExecStartPre=-/usr/bin/python3|' /etc/systemd/system/mediamtx-webeditor.service 2>/dev/null; "
               # ops #1504: a remote unit had no pre-start, so the editor's own Update left it on port 5000
               # and the old API port. Add the pre-start and the remote flag when missing.
@@ -57309,6 +57423,7 @@ def mediamtx_recovery(_try_guarded=False):
                 os.unlink(tmp_f.name)
             except Exception:
                 pass
+        _module_stage_release(deploy_cfg)    # ops #1882: the private staging folder, on every exit
 
 
 _MEDIAMTX_LOG_UNITS = {'mediamtx', 'mediamtx-webeditor'}
@@ -57846,8 +57961,8 @@ _MEDIAMTX_REMOTE_STATE_SH = (
     "echo '##END##'"
 )
 
-# Runs as root on the host, after the console staged /tmp/mediamtx_stream.crt, .key and (when the
-# config changes) /tmp/mediamtx.yml. R=1 restarts MediaMTX (a line reads these files), R=0 only
+# Runs as root on the host, after the console staged mediamtx_stream.crt, .key and (when the
+# config changes) mediamtx.yml in the private folder $S (ops #1882: made by `mktemp -d`, never a fixed /tmp name). R=1 restarts MediaMTX (a line reads these files), R=0 only
 # replaces the files (only the web editor reads them; it picks a changed file up by itself).
 # Prints MTX_CUSTOM_OK=1 when MediaMTX is still up three seconds after the restart, else puts the
 # old files and config back and prints MTX_CUSTOM_OK=0.
@@ -57856,11 +57971,11 @@ _MEDIAMTX_REMOTE_CUSTOM_APPLY_SH = (
     'rm -rf $B; mkdir -p $D $B; chmod 700 $B; '
     'HAD=0; if [ -f $D/stream.crt ] && [ -f $D/stream.key ]; then HAD=1; cp -p $D/stream.crt $D/stream.key $B/; fi; '
     '[ -f $Y ] && cp -p $Y $B/mediamtx.yml; '
-    'mv /tmp/mediamtx_stream.key $D/stream.key && mv /tmp/mediamtx_stream.crt $D/stream.crt '
+    'mv $S/mediamtx_stream.key $D/stream.key && mv $S/mediamtx_stream.crt $D/stream.crt '
     '|| { rm -rf $B; echo MTX_CUSTOM_OK=0; exit 0; }; '
     + _MEDIAMTX_REMOTE_CERT_PERMS + '; '
     'command -v restorecon >/dev/null 2>&1 && restorecon -R $D 2>/dev/null; '
-    'if [ -f /tmp/mediamtx.yml ]; then cat /tmp/mediamtx.yml > $Y; rm -f /tmp/mediamtx.yml; fi; '
+    'if [ -f $S/mediamtx.yml ]; then cat $S/mediamtx.yml > $Y; rm -f $S/mediamtx.yml; fi; '
     'if [ "$R" = 0 ]; then rm -rf $B; echo MTX_CUSTOM_OK=1; exit 0; fi; '
     'systemctl restart mediamtx; '
     'OK=0; for I in 1 2 3 4 5 6 7 8 9 10; do sleep 1; '
@@ -57981,6 +58096,9 @@ def _mediamtx_converge_remote_custom_tls(plog=None):
         restart = new_yml is not None or (copy_changed and reads)
 
         _mediamtx_remote_clear_staging(cfg)
+        rstage = _module_stage_dir(cfg, _log)      # ops #1882: the host's private folder, not fixed /tmp names
+        if not rstage:
+            return 'failed: could not make a private folder on the remote host'
         stage = tempfile.mkdtemp(prefix='mtx-ccert-')
         staged_ok = False
         try:
@@ -57990,24 +58108,28 @@ def _mediamtx_converge_remote_custom_tls(plog=None):
                 with os.fdopen(fd, 'w') as f:
                     f.write(text)
                 return _module_copy(cfg, lp, remote_path)[0]
-            staged_ok = (_put('stream.crt', cert_pem, '/tmp/mediamtx_stream.crt')
-                         and _put('stream.key', key_pem, '/tmp/mediamtx_stream.key')
-                         and (new_yml is None or _put('mediamtx.yml', new_yml, '/tmp/mediamtx.yml')))
+            staged_ok = (_put('stream.crt', cert_pem, f'{rstage}/mediamtx_stream.crt')
+                         and _put('stream.key', key_pem, f'{rstage}/mediamtx_stream.key')
+                         and (new_yml is None or _put('mediamtx.yml', new_yml, f'{rstage}/mediamtx.yml')))
         finally:
             shutil.rmtree(stage, ignore_errors=True)
         if not staged_ok:
-            _mediamtx_remote_clear_staging(cfg)
+            _module_stage_release(cfg)
             return 'failed: could not copy the certificate to the remote host'
-        ok, out = _module_run_root(cfg, 'R=%d; %s' % (1 if restart else 0, _MEDIAMTX_REMOTE_CUSTOM_APPLY_SH),
+        ok, out = _module_run_root(cfg, 'R=%d; S=%s; %s' % (1 if restart else 0, shlex.quote(rstage), _MEDIAMTX_REMOTE_CUSTOM_APPLY_SH),
                                    timeout=120)
+        _module_stage_release(cfg)
         if ok and 'MTX_CUSTOM_OK=1' in (out or ''):
             _log(f'MediaMTX on {host}: RTSPS (8322) and RTMPS (1936) now use the custom certificate')
             return 'wired'
-        _mediamtx_remote_clear_staging(cfg)
         _log(f'⚠ MediaMTX on {host} did not start with the custom certificate: the old files and '
              'config were put back. Video is as it was.')
         return 'failed: MediaMTX on the host did not start with the certificate, rolled back'
     except Exception as _e:
+        try:
+            _module_stage_release(cfg)      # ops #1882: the host's private folder, whatever stopped us
+        except Exception:
+            pass
         try:
             _log(f'⚠ Remote MediaMTX custom certificate error (non-fatal): {_e}')
         except Exception:
@@ -58505,10 +58627,12 @@ _MEDIAMTX_REMOTE_ACTIVE_SH = (
 )
 
 
-# Files the console scp's into the remote /tmp as the SSH user, then moves into place as root
-# (ops #890). A root-owned file with the same name (a deploy that ran as root and stopped
-# part way) makes the next scp, as a non-root SSH user, die with "Permission denied": the
-# deploy and the recovery remove them first, as root.
+# The fixed names OLDER versions of the console scp'd into the remote /tmp as the SSH user and
+# moved into place as root (ops #890). A root-owned file with the same name (a deploy that ran
+# as root and stopped part way) made the next scp, as a non-root SSH user, die with "Permission
+# denied". Since ops #1882 a deploy stages in a private folder (_module_stage_dir) and no longer
+# uses these names, so a leftover cannot block it. The deploy and the recovery still remove them
+# first, as root: a leftover from an older version (a certificate key, for one) should not stay.
 _MEDIAMTX_REMOTE_STAGING = (
     '/tmp/mediamtx.yml', '/tmp/mediamtx.service', '/tmp/mediamtx-webeditor.service',
     '/tmp/mediamtx-webeditor.env', '/tmp/mtx_hls_patcher.py', '/tmp/mtx_ldap_patcher.py',
@@ -58536,6 +58660,12 @@ def _run_mediamtx_deploy_remote(settings, deploy_cfg, plog):
         mediamtx_deploy_status.update({'running': False, 'error': True})
         return
     plog(f"  Deploying to remote host: {host}")
+    # ops #1882: every file this deploy copies over or downloads there goes in one private
+    # folder (the caller removes it), never a fixed name in /tmp.
+    stage = _module_stage_dir(deploy_cfg, plog)
+    if not stage:
+        mediamtx_deploy_status.update({'running': False, 'error': True})
+        return
 
     # Step 1: Dependencies
     plog("━━━ Step 1/7: Installing Dependencies (remote) ━━━")
@@ -58714,10 +58844,8 @@ paths:
   teststream: {{}}
   all_others: {{}}
 """
-    tmp_yml = '/tmp/mediamtx_remote.yml'
-    with open(tmp_yml, 'w') as f:
-        f.write(mediamtx_yml)
-    ok, _ = _module_copy(deploy_cfg, tmp_yml, '/tmp/mediamtx.yml', log_fn=plog)
+    tmp_yml = _local_private_tmp(mediamtx_yml, 'mediamtx-remote-', '.yml')
+    ok, _ = _module_copy(deploy_cfg, tmp_yml, f'{stage}/mediamtx.yml', log_fn=plog)
     try:
         os.remove(tmp_yml)
     except Exception:
@@ -58727,7 +58855,7 @@ paths:
         mediamtx_deploy_status.update({'running': False, 'error': True})
         return
     # ops #890: root:root in place, whoever the SSH user is (a plain `mv` kept the SSH user as owner).
-    ok, out = _module_run_root(deploy_cfg, 'install -D -m 644 -o root -g root /tmp/mediamtx.yml /usr/local/etc/mediamtx.yml && rm -f /tmp/mediamtx.yml', timeout=10)
+    ok, out = _module_run_root(deploy_cfg, f'install -D -m 644 -o root -g root {stage}/mediamtx.yml /usr/local/etc/mediamtx.yml && rm -f {stage}/mediamtx.yml', timeout=10)
     if not ok:
         plog(f"✗ Could not write /usr/local/etc/mediamtx.yml on the remote host: {(out or '')[-200:]}")
         mediamtx_deploy_status.update({'running': False, 'error': True})
@@ -58739,10 +58867,8 @@ paths:
     plog("")
     plog("━━━ Step 5/7: Creating systemd Services (remote) ━━━")
     mediamtx_svc = "[Unit]\nDescription=MediaMTX RTSP/HLS/SRT Streaming Server\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/mediamtx /usr/local/etc/mediamtx.yml\nRestart=always\nRestartSec=5\nUser=takwerx\n\n[Install]\nWantedBy=multi-user.target\n"
-    tmp_svc = '/tmp/mediamtx_remote.service'
-    with open(tmp_svc, 'w') as f:
-        f.write(mediamtx_svc)
-    ok, _ = _module_copy(deploy_cfg, tmp_svc, '/tmp/mediamtx.service', log_fn=plog)
+    tmp_svc = _local_private_tmp(mediamtx_svc, 'mediamtx-remote-', '.service')
+    ok, _ = _module_copy(deploy_cfg, tmp_svc, f'{stage}/mediamtx.service', log_fn=plog)
     try:
         os.remove(tmp_svc)
     except Exception:
@@ -58751,7 +58877,7 @@ paths:
         plog("✗ Failed to copy systemd unit")
         mediamtx_deploy_status.update({'running': False, 'error': True})
         return
-    _module_run_root(deploy_cfg, 'install -m 644 -o root -g root /tmp/mediamtx.service /etc/systemd/system/mediamtx.service && rm -f /tmp/mediamtx.service', timeout=10)
+    _module_run_root(deploy_cfg, f'install -m 644 -o root -g root {stage}/mediamtx.service /etc/systemd/system/mediamtx.service && rm -f {stage}/mediamtx.service', timeout=10)
     # Web editor: clone on remote and install (ops #890: every step below that writes under /opt,
     # /etc, /usr or starts a unit runs as root, `sudo -n` for a non-root SSH user)
     _module_run_root(deploy_cfg, 'mkdir -p /opt/mediamtx-webeditor', timeout=10)
@@ -58783,14 +58909,15 @@ paths:
             "s = s.replace('const url = new URL(streamUrl);', 'const url = new URL(streamUrl, window.location.origin);')\n"
             "with open(f, 'w') as fh: fh.write(s)\n"
         )
-        with open('/tmp/mtx_hls_patcher.py', 'w') as pf:
-            pf.write(hls_patch_script)
-        _module_copy(deploy_cfg, '/tmp/mtx_hls_patcher.py', '/tmp/mtx_hls_patcher.py', log_fn=plog)
-        _module_run_root(deploy_cfg, 'python3 /tmp/mtx_hls_patcher.py && rm -f /tmp/mtx_hls_patcher.py', timeout=15)
+        _hls_local = _local_private_tmp(hls_patch_script, 'mtx-hls-patcher-', '.py')
         try:
-            os.remove('/tmp/mtx_hls_patcher.py')
-        except Exception:
-            pass
+            _module_copy(deploy_cfg, _hls_local, f'{stage}/mtx_hls_patcher.py', log_fn=plog)
+        finally:
+            try:
+                os.remove(_hls_local)
+            except Exception:
+                pass
+        _module_run_root(deploy_cfg, f'python3 {stage}/mtx_hls_patcher.py && rm -f {stage}/mtx_hls_patcher.py', timeout=15)
         plog("✓ HLS URLs patched for HTTPS proxy")
     else:
         # ops #892: this branch did not exist, so a failed download left no editor file and the deploy still ended in success.
@@ -58804,9 +58931,9 @@ paths:
     if ak_installed:
         overlay_src = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mediamtx_ldap_overlay.py')
         if os.path.exists(overlay_src):
-            ok_ov, _ = _module_copy(deploy_cfg, overlay_src, '/tmp/mediamtx_ldap_overlay.py', log_fn=plog)
+            ok_ov, _ = _module_copy(deploy_cfg, overlay_src, f'{stage}/mediamtx_ldap_overlay.py', log_fn=plog)
             if ok_ov:
-                _mtx_overlay_shipped = bool(_module_run_root(deploy_cfg, 'mv /tmp/mediamtx_ldap_overlay.py /opt/mediamtx-webeditor/mediamtx_ldap_overlay.py', timeout=10)[0])
+                _mtx_overlay_shipped = bool(_module_run_root(deploy_cfg, f'mv {stage}/mediamtx_ldap_overlay.py /opt/mediamtx-webeditor/mediamtx_ldap_overlay.py', timeout=10)[0])
                 patcher = (
                     "import sys\n"
                     "EDITOR = '/opt/mediamtx-webeditor/mediamtx_config_editor.py'\n"
@@ -58836,24 +58963,26 @@ paths:
                     "if done:\n"
                     "    with open(EDITOR, 'w') as f: f.writelines(lines)\n"
                 )
-                with open('/tmp/mtx_ldap_patcher.py', 'w') as pf:
-                    pf.write(patcher)
-                _module_copy(deploy_cfg, '/tmp/mtx_ldap_patcher.py', '/tmp/mtx_ldap_patcher.py', log_fn=plog)
-                _module_run_root(deploy_cfg, 'python3 /tmp/mtx_ldap_patcher.py && rm -f /tmp/mtx_ldap_patcher.py', timeout=15)
+                _ldap_local = _local_private_tmp(patcher, 'mtx-ldap-patcher-', '.py')
                 try:
-                    os.remove('/tmp/mtx_ldap_patcher.py')
-                except Exception:
-                    pass
+                    _module_copy(deploy_cfg, _ldap_local, f'{stage}/mtx_ldap_patcher.py', log_fn=plog)
+                finally:
+                    try:
+                        os.remove(_ldap_local)
+                    except Exception:
+                        pass
+                _module_run_root(deploy_cfg, f'python3 {stage}/mtx_ldap_patcher.py && rm -f {stage}/mtx_ldap_patcher.py', timeout=15)
                 plog("✓ LDAP overlay applied (Authentik header auth)")
                 # Endpoint patch so shared_stream_page / shared_hls_proxy don't duplicate (Flask AssertionError)
-                with open('/tmp/mtx_endpoint_patch.py', 'w') as pf:
-                    pf.write(MEDIAMTX_REMOTE_EP_PATCH_SCRIPT)
-                _module_copy(deploy_cfg, '/tmp/mtx_endpoint_patch.py', '/tmp/mtx_endpoint_patch.py', log_fn=plog)
-                _module_run_root(deploy_cfg, 'python3 /tmp/mtx_endpoint_patch.py && rm -f /tmp/mtx_endpoint_patch.py', timeout=15)
+                _ep_local = _local_private_tmp(MEDIAMTX_REMOTE_EP_PATCH_SCRIPT, 'mtx-endpoint-patch-', '.py')
                 try:
-                    os.remove('/tmp/mtx_endpoint_patch.py')
-                except Exception:
-                    pass
+                    _module_copy(deploy_cfg, _ep_local, f'{stage}/mtx_endpoint_patch.py', log_fn=plog)
+                finally:
+                    try:
+                        os.remove(_ep_local)
+                    except Exception:
+                        pass
+                _module_run_root(deploy_cfg, f'python3 {stage}/mtx_endpoint_patch.py && rm -f {stage}/mtx_endpoint_patch.py', timeout=15)
                 plog("✓ Endpoint patch applied (shared_stream_page, shared_hls_proxy)")
             else:
                 plog("⚠ Failed to copy LDAP overlay to remote")
@@ -58883,17 +59012,16 @@ paths:
     # ops #1504: ship the pre-start script and run it before every start, so the editor's own
     # Update (which brings back upstream's port 5000 and API 9997) cannot move it off 5080/9898.
     _ov_staged = False
+    _ens_local = _local_private_tmp(MEDIAMTX_ENSURE_OVERLAY_SCRIPT, 'mtx-ensure-overlay-', '.py')
     try:
-        with open('/tmp/mtx_ensure_overlay_remote.py', 'w') as _ef:
-            _ef.write(MEDIAMTX_ENSURE_OVERLAY_SCRIPT)
-        _ov_staged = bool(_module_copy(deploy_cfg, '/tmp/mtx_ensure_overlay_remote.py', '/tmp/ensure_overlay.py', log_fn=plog)[0])
+        _ov_staged = bool(_module_copy(deploy_cfg, _ens_local, f'{stage}/ensure_overlay.py', log_fn=plog)[0])
     finally:
         try:
-            os.remove('/tmp/mtx_ensure_overlay_remote.py')
+            os.remove(_ens_local)
         except OSError:
             pass
     if _ov_staged:
-        _ov_staged = bool(_module_run_root(deploy_cfg, 'install -m 755 -o root -g root /tmp/ensure_overlay.py /opt/mediamtx-webeditor/ensure_overlay.py && rm -f /tmp/ensure_overlay.py', timeout=10)[0])
+        _ov_staged = bool(_module_run_root(deploy_cfg, f'install -m 755 -o root -g root {stage}/ensure_overlay.py /opt/mediamtx-webeditor/ensure_overlay.py && rm -f {stage}/ensure_overlay.py', timeout=10)[0])
     else:
         plog("⚠ Could not copy the editor's pre-start script to the remote host: Patch web editor adds it later")
     _prestart_line = (_MEDIAMTX_EDITOR_PRESTART + '\n') if _ov_staged else ''
@@ -58905,7 +59033,7 @@ paths:
         try:
             with os.fdopen(_se_fd, 'w') as f:
                 f.write(remote_secret_env)
-            _module_copy(deploy_cfg, _se_tmp, '/tmp/mediamtx-webeditor.env', log_fn=plog)
+            _module_copy(deploy_cfg, _se_tmp, f'{stage}/mediamtx-webeditor.env', log_fn=plog)
         finally:
             try:
                 os.remove(_se_tmp)
@@ -58913,16 +59041,17 @@ paths:
                 pass
         _dst = _MEDIAMTX_EDITOR_SECRET_ENV
         _module_run_root(deploy_cfg,
-                         f'install -m 600 -o root -g root /tmp/mediamtx-webeditor.env {_dst}; rm -f /tmp/mediamtx-webeditor.env',
+                         f'install -m 600 -o root -g root {stage}/mediamtx-webeditor.env {_dst}; rm -f {stage}/mediamtx-webeditor.env',
                          timeout=10)
-    with open('/tmp/mediamtx_webeditor_remote.service', 'w') as f:
-        f.write(editor_svc)
-    _module_copy(deploy_cfg, '/tmp/mediamtx_webeditor_remote.service', '/tmp/mediamtx-webeditor.service', log_fn=plog)
-    _module_run_root(deploy_cfg, 'install -m 644 -o root -g root /tmp/mediamtx-webeditor.service /etc/systemd/system/mediamtx-webeditor.service && rm -f /tmp/mediamtx-webeditor.service', timeout=10)
+    _wsvc_local = _local_private_tmp(editor_svc, 'mediamtx-webeditor-', '.service')
     try:
-        os.remove('/tmp/mediamtx_webeditor_remote.service')
-    except Exception:
-        pass
+        _module_copy(deploy_cfg, _wsvc_local, f'{stage}/mediamtx-webeditor.service', log_fn=plog)
+    finally:
+        try:
+            os.remove(_wsvc_local)
+        except Exception:
+            pass
+    _module_run_root(deploy_cfg, f'install -m 644 -o root -g root {stage}/mediamtx-webeditor.service /etc/systemd/system/mediamtx-webeditor.service && rm -f {stage}/mediamtx-webeditor.service', timeout=10)
     plog("✓ Services created")
     # ops #891: the editor runs as takwerx and dies at import without these. Before the start.
     _mediamtx_remote_editor_prepare(deploy_cfg, plog)
@@ -59033,8 +59162,8 @@ paths:
                 _lk = os.path.join(_stage_dir, 'stream.key')
                 _stage_priv_file(cert_file, _lc)
                 _stage_priv_file(key_file, _lk)
-                ok_cert, _ = _module_copy(deploy_cfg, _lc, '/tmp/mediamtx_stream.crt', log_fn=plog)
-                ok_key, _  = _module_copy(deploy_cfg, _lk, '/tmp/mediamtx_stream.key', log_fn=plog)
+                ok_cert, _ = _module_copy(deploy_cfg, _lc, f'{stage}/mediamtx_stream.crt', log_fn=plog)
+                ok_key, _  = _module_copy(deploy_cfg, _lk, f'{stage}/mediamtx_stream.key', log_fn=plog)
             except Exception as _stage_e:
                 plog(f"  ⚠ Could not stage certs for copy: {_stage_e}")
             finally:
@@ -59042,7 +59171,7 @@ paths:
             if ok_cert and ok_key:
                 # The unit runs User=takwerx: root:root 0600 made MediaMTX crash-loop on
                 # "open /etc/mediamtx/certs/stream.crt: permission denied" (TEST-MATRIX row 5).
-                _module_run_root(deploy_cfg, 'mv /tmp/mediamtx_stream.crt /etc/mediamtx/certs/stream.crt && mv /tmp/mediamtx_stream.key /etc/mediamtx/certs/stream.key && ' + _MEDIAMTX_REMOTE_CERT_PERMS, timeout=10)
+                _module_run_root(deploy_cfg, f'mv {stage}/mediamtx_stream.crt /etc/mediamtx/certs/stream.crt && mv {stage}/mediamtx_stream.key /etc/mediamtx/certs/stream.key && ' + _MEDIAMTX_REMOTE_CERT_PERMS, timeout=10)
                 remote_cert = '/etc/mediamtx/certs/stream.crt'
                 remote_key  = '/etc/mediamtx/certs/stream.key'
                 yml_cmd = (
@@ -59133,7 +59262,10 @@ def run_mediamtx_deploy():
         domain = settings.get('fqdn', '')
         deploy_cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
         if deploy_cfg.get('target_mode') == 'remote':
-            _run_mediamtx_deploy_remote(settings, deploy_cfg, plog)
+            try:
+                _run_mediamtx_deploy_remote(settings, deploy_cfg, plog)
+            finally:
+                _module_stage_release(deploy_cfg)    # ops #1882: the private staging folder
             return
 
         # Step 1: install deps (distro-branched). RHEL/Rocky has no apt. EPEL+CRB are
@@ -68417,18 +68549,28 @@ def run_cloudtak_deploy(cfg=None):
                     f.write(env_content)
                 with open(ov_tmp, 'w') as f:
                     f.write(override_yml)
-                ok1, o1 = _scp_to_host(remote_cfg, env_tmp, '/tmp/.env')
-                ok2, o2 = _scp_to_host(remote_cfg, ov_tmp, '/tmp/docker-compose.override.yml')
-                if not ok1 or not ok2:
-                    plog(f"✗ Could not copy CloudTAK config to remote: {((o1 or o2) or '')[:220]}")
+                # ops #1882: a private folder on the host (mktemp -d), not the fixed names
+                # /tmp/.env and /tmp/docker-compose.override.yml (the .env holds the secrets).
+                _ct_stage_cfg = {'target_mode': 'remote', 'remote': remote_cfg}
+                _ct_stage = _module_stage_dir(_ct_stage_cfg, plog)
+                if not _ct_stage:
                     cloudtak_deploy_status.update({'running': False, 'error': True})
                     return
-                mv_cmd = (
-                    "mv /tmp/.env ~/CloudTAK/.env && chmod 600 ~/CloudTAK/.env && "
-                    "mv /tmp/docker-compose.override.yml ~/CloudTAK/docker-compose.override.yml && "
-                    "( " + _cloudtak_remote_custom_compose_sh() + " )"   # GH #261
-                )
-                ok, out = _ssh_probe(remote_cfg, mv_cmd, timeout=40)
+                try:
+                    ok1, o1 = _scp_to_host(remote_cfg, env_tmp, f'{_ct_stage}/.env')
+                    ok2, o2 = _scp_to_host(remote_cfg, ov_tmp, f'{_ct_stage}/docker-compose.override.yml')
+                    if not ok1 or not ok2:
+                        plog(f"✗ Could not copy CloudTAK config to remote: {((o1 or o2) or '')[:220]}")
+                        cloudtak_deploy_status.update({'running': False, 'error': True})
+                        return
+                    mv_cmd = (
+                        f"mv {_ct_stage}/.env ~/CloudTAK/.env && chmod 600 ~/CloudTAK/.env && "
+                        f"mv {_ct_stage}/docker-compose.override.yml ~/CloudTAK/docker-compose.override.yml && "
+                        "( " + _cloudtak_remote_custom_compose_sh() + " )"   # GH #261
+                    )
+                    ok, out = _ssh_probe(remote_cfg, mv_cmd, timeout=40)
+                finally:
+                    _module_stage_release(_ct_stage_cfg)
                 if not ok:
                     plog(f"✗ Could not place remote config files: {(out or '')[:220]}")
                     cloudtak_deploy_status.update({'running': False, 'error': True})
@@ -69451,9 +69593,17 @@ def run_cloudtak_redeploy(cfg=None):
                     f.write(env_content)
                 with open(ov_tmp, 'w') as f:
                     f.write(override_yml)
-                ok1, o1 = _scp_to_host(remote_cfg, env_tmp, '/tmp/.env')
-                ok2, o2 = _scp_to_host(remote_cfg, ov_tmp, '/tmp/docker-compose.override.yml')
+                # ops #1882: a private folder on the host (mktemp -d), not the fixed names
+                # /tmp/.env and /tmp/docker-compose.override.yml (the .env holds the secrets).
+                _ct_stage_cfg = {'target_mode': 'remote', 'remote': remote_cfg}
+                _ct_stage = _module_stage_dir(_ct_stage_cfg, plog)
+                if not _ct_stage:
+                    cloudtak_deploy_status.update({'running': False, 'error': True})
+                    return
+                ok1, o1 = _scp_to_host(remote_cfg, env_tmp, f'{_ct_stage}/.env')
+                ok2, o2 = _scp_to_host(remote_cfg, ov_tmp, f'{_ct_stage}/docker-compose.override.yml')
                 if not ok1 or not ok2:
+                    _module_stage_release(_ct_stage_cfg)
                     plog(f"✗ Could not copy config to remote: {((o1 or o2) or '')[:200]}")
                     cloudtak_deploy_status.update({'running': False, 'error': True})
                     return
@@ -69479,10 +69629,11 @@ def run_cloudtak_redeploy(cfg=None):
             # failure starts the stopped services again and says why.
             ok, out = _ssh_probe(
                 remote_cfg,
-                "mv /tmp/.env ~/CloudTAK/.env && chmod 600 ~/CloudTAK/.env && "
-                "mv /tmp/docker-compose.override.yml ~/CloudTAK/docker-compose.override.yml && "
+                f"mv {_ct_stage}/.env ~/CloudTAK/.env && chmod 600 ~/CloudTAK/.env && "
+                f"mv {_ct_stage}/docker-compose.override.yml ~/CloudTAK/docker-compose.override.yml && "
                 "( " + _cloudtak_remote_custom_compose_sh() + " )",   # GH #261
                 timeout=60)
+            _module_stage_release(_ct_stage_cfg)
             if not ok:
                 plog(f"✗ Could not place the CloudTAK config on the remote host: {(out or '')[:200]}")
                 cloudtak_deploy_status.update({'running': False, 'error': True})
@@ -79971,17 +80122,17 @@ def _run_nodered_deploy_remote(settings, deploy_cfg, plog):
 volumes:
   node_red_data:
 """
-    with open('/tmp/nodered_settings.js', 'w') as f:
-        f.write(settings_js)
-    with open('/tmp/nodered_docker-compose.yml', 'w') as f:
-        f.write(compose_yml)
+    # ops #1882: random private temp files (mkstemp), not fixed /tmp names another local
+    # account could take first. Copied straight to the host's home, so no staging folder there.
+    _nr_settings_tmp = _local_private_tmp(settings_js, 'nodered-settings-', '.js')
+    _nr_compose_tmp = _local_private_tmp(compose_yml, 'nodered-compose-', '.yml')
     # ops #632: the env template is a secrets file — a private mkstemp (0600, no fixed
     # /tmp name another local user could pre-create), and scp carries the 0600 across.
     _nr_fd, _nr_env_tmp = tempfile.mkstemp(prefix='nodered-env-')
     with os.fdopen(_nr_fd, 'w') as f:
         f.write(env_template)
-    ok1, _ = _module_copy(deploy_cfg, '/tmp/nodered_settings.js', '~/node-red/settings.js', log_fn=plog)
-    ok2, _ = _module_copy(deploy_cfg, '/tmp/nodered_docker-compose.yml', '~/node-red/docker-compose.yml', log_fn=plog)
+    ok1, _ = _module_copy(deploy_cfg, _nr_settings_tmp, '~/node-red/settings.js', log_fn=plog)
+    ok2, _ = _module_copy(deploy_cfg, _nr_compose_tmp, '~/node-red/docker-compose.yml', log_fn=plog)
     # Only seed .env on remote if it doesn't already exist (preserves operator-provided values).
     try:
         _ok_check, _out_check = _module_run(deploy_cfg, 'test -f ~/node-red/.env && echo present || echo missing', timeout=5)
@@ -79990,12 +80141,11 @@ volumes:
             _module_run(deploy_cfg, 'chmod 600 ~/node-red/.env', timeout=5)
     except Exception:
         pass
-    try:
-        os.remove('/tmp/nodered_settings.js')
-        os.remove('/tmp/nodered_docker-compose.yml')
-        os.remove(_nr_env_tmp)
-    except Exception:
-        pass
+    for _nr_tmp in (_nr_settings_tmp, _nr_compose_tmp, _nr_env_tmp):
+        try:
+            os.remove(_nr_tmp)
+        except Exception:
+            pass
     if not ok1 or not ok2:
         plog("✗ Failed to copy config to remote")
         nodered_deploy_status.update({'running': False, 'error': True})
@@ -84589,6 +84739,12 @@ def _run_authentik_deploy_remote(settings, deploy_cfg, plog):
         authentik_deploy_status.update({'running': False, 'error': True})
         return
     plog(f"  Deploying Authentik to remote host: {host}")
+    # ops #1882: files copied to the host (the .env, the blueprints) go through one private
+    # folder (the caller removes it), never a fixed name in /tmp.
+    stage = _module_stage_dir(deploy_cfg, plog)
+    if not stage:
+        authentik_deploy_status.update({'running': False, 'error': True})
+        return
 
     # Step 1: Check/install Docker on remote
     plog("━━━ Step 1/8: Checking Docker (remote) ━━━")
@@ -84664,8 +84820,8 @@ AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS={_trusted_cidrs}{cookie_line}
     _ak_fd, _ak_env_tmp = tempfile.mkstemp(prefix='authentik-remote-env-')
     with os.fdopen(_ak_fd, 'w') as f:
         f.write(env_content)
-    ok, _ = _module_copy(deploy_cfg, _ak_env_tmp, '/tmp/authentik.env', log_fn=plog)
-    _module_run(deploy_cfg, 'mv /tmp/authentik.env ~/authentik/.env && chmod 600 ~/authentik/.env', timeout=10)
+    ok, _ = _module_copy(deploy_cfg, _ak_env_tmp, f'{stage}/authentik.env', log_fn=plog)
+    _module_run(deploy_cfg, f'mv {stage}/authentik.env ~/authentik/.env && chmod 600 ~/authentik/.env', timeout=10)
     try:
         os.remove(_ak_env_tmp)
     except Exception:
@@ -84846,10 +85002,15 @@ entries:
       - !KeyOf provider
       type: ldap
 """
-    with open('/tmp/authentik_remote_bp.yaml', 'w') as f:
-        f.write(bp_content)
-    ok, _ = _module_copy(deploy_cfg, '/tmp/authentik_remote_bp.yaml', '/tmp/tak-ldap-setup.yaml', log_fn=plog)
-    _module_run(deploy_cfg, 'mv /tmp/tak-ldap-setup.yaml ~/authentik/blueprints/tak-ldap-setup.yaml', timeout=10)
+    _bp_local = _local_private_tmp(bp_content, 'authentik-remote-bp-', '.yaml')
+    try:
+        ok, _ = _module_copy(deploy_cfg, _bp_local, f'{stage}/tak-ldap-setup.yaml', log_fn=plog)
+    finally:
+        try:
+            os.remove(_bp_local)
+        except Exception:
+            pass
+    _module_run(deploy_cfg, f'mv {stage}/tak-ldap-setup.yaml ~/authentik/blueprints/tak-ldap-setup.yaml', timeout=10)
 
     bp_embedded_content = f"""version: 1
 metadata:
@@ -84866,16 +85027,15 @@ entries:
         authentik_host: {ak_base}
         authentik_host_insecure: false
 """
-    with open('/tmp/authentik_remote_bp_embedded.yaml', 'w') as f:
-        f.write(bp_embedded_content)
-    ok, _ = _module_copy(deploy_cfg, '/tmp/authentik_remote_bp_embedded.yaml', '/tmp/tak-embedded-outpost.yaml', log_fn=plog)
-    _module_run(deploy_cfg, 'mv /tmp/tak-embedded-outpost.yaml ~/authentik/blueprints/tak-embedded-outpost.yaml', timeout=10)
-
+    _bpe_local = _local_private_tmp(bp_embedded_content, 'authentik-remote-bp-embedded-', '.yaml')
     try:
-        os.remove('/tmp/authentik_remote_bp.yaml')
-        os.remove('/tmp/authentik_remote_bp_embedded.yaml')
-    except Exception:
-        pass
+        ok, _ = _module_copy(deploy_cfg, _bpe_local, f'{stage}/tak-embedded-outpost.yaml', log_fn=plog)
+    finally:
+        try:
+            os.remove(_bpe_local)
+        except Exception:
+            pass
+    _module_run(deploy_cfg, f'mv {stage}/tak-embedded-outpost.yaml ~/authentik/blueprints/tak-embedded-outpost.yaml', timeout=10)
     plog("✓ Blueprints installed")
 
     # Step 5: Generate docker-compose.yml and copy
@@ -85474,14 +85634,23 @@ def _ensure_authentik_starter_branding(ak_dir, deploy_cfg, plog=None):
             if plog:
                 plog("  \u26a0 Could not create ~/authentik/media/public/ for starter branding")
             return
-        remote_tmp = '/tmp/infra-tak-ak-brand.svg'
-        ok, err = _module_copy(deploy_cfg, src, remote_tmp, log_fn=plog)
-        if ok:
-            _module_run(deploy_cfg, f'mv {remote_tmp} ~/authentik/media/public/{sub}/{fn}', timeout=10)
-            if plog:
-                plog(f"  \u2713 Starter branding on Authentik host: ~/authentik/media/public/{sub}/{fn}")
-        elif plog:
-            plog(f"  \u26a0 Starter branding SCP failed: {(err or '')[:120]}")
+        # ops #1882: the private staging folder of the deploy that called this, or one of its own.
+        _had_stage = bool(deploy_cfg.get(_MODULE_STAGE_KEY))
+        _bstage = _module_stage_dir(deploy_cfg, plog)
+        if not _bstage:
+            return
+        try:
+            remote_tmp = f'{_bstage}/infra-tak-ak-brand.svg'
+            ok, err = _module_copy(deploy_cfg, src, remote_tmp, log_fn=plog)
+            if ok:
+                _module_run(deploy_cfg, f'mv {remote_tmp} ~/authentik/media/public/{sub}/{fn}', timeout=10)
+                if plog:
+                    plog(f"  \u2713 Starter branding on Authentik host: ~/authentik/media/public/{sub}/{fn}")
+            elif plog:
+                plog(f"  \u26a0 Starter branding SCP failed: {(err or '')[:120]}")
+        finally:
+            if not _had_stage:
+                _module_stage_release(deploy_cfg)
         return
     if not ak_dir:
         return
@@ -99082,7 +99251,10 @@ def run_authentik_deploy(reconfigure=False):
             if reconfigure:
                 _run_authentik_reconfigure_remote(settings, deploy_cfg, plog, issues, notes)
                 return
-            _run_authentik_deploy_remote(settings, deploy_cfg, plog)
+            try:
+                _run_authentik_deploy_remote(settings, deploy_cfg, plog)
+            finally:
+                _module_stage_release(deploy_cfg)    # ops #1882: the private staging folder
             return
 
         # v10.1.27 — pre-flight: the LDAP outpost publishes 127.0.0.1:389/636 and

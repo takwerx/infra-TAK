@@ -418,7 +418,8 @@ def test_deploy_restores_it_after_writing_env_and_before_pull_and_up():
     _before(src, "with _open_secret_w(env_path)", '_cloudtak_ensure_custom_compose(cloudtak_dir')
     _before(src, '_cloudtak_ensure_custom_compose(cloudtak_dir', '_docker_compose_pull(None, cloudtak_dir')
     _before(src, '_cloudtak_ensure_custom_compose(cloudtak_dir', "'up', '-d', '--force-recreate'")
-    _before(src, 'mv /tmp/docker-compose.override.yml', '_cloudtak_remote_custom_compose_sh()')
+    # ops #1882: the override moves in from the private staging folder, not from /tmp/ directly
+    _before(src, 'docker-compose.override.yml ~/CloudTAK/docker-compose.override.yml', '_cloudtak_remote_custom_compose_sh()')
 
 
 def test_update_config_and_restart_sets_it_up_before_up():
