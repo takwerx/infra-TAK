@@ -11546,7 +11546,7 @@ def _hardening_control_w9():
     """W9 — sshd, sudo and cron hardening."""
     return {'key': 'W9_access', 'title': 'SSH, sudo and cron hardening',
             'desc': 'A short sshd drop-in (login time, attempt and session limits, keep-alive, no X11 '
-                    'forwarding), a sudo log with a 5-minute password timeout, and cron files closed to other '
+                    'forwarding), a 5-minute sudo password timeout (and a sudo log file where sudo supports one), and cron files closed to other '
                     'users. Port, password and key logins, root login and forwarding are not touched. '
                     'A bad sshd file is rolled back before anyone is cut off. Turning Hardened off '
                     'puts everything back.',
