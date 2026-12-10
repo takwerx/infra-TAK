@@ -2541,10 +2541,13 @@ REMOTE_ASSIST_REPO = "https://github.com/cfd2474/EUD_Remote_Assist_Portal.git"
 # unreviewed; a release is a deliberate act. A release is only used when its tag really contains
 # that version (the tag's VERSION file must match: on 2026-10-26 the eud_3.3.0/eud_3.4.0 tags
 # pointed at the v3.1.4 commit), and the deploy log + settings record the tag and commit.
-# 05ca341 = "Release v3.1.4" is the FLOOR: what an offline box (or one whose newest release tag
-# is broken) installs. It is expected to go stale between bumps and is never an update target.
-REMOTE_ASSIST_SHA = "05ca3410d8b81f4807c637dd0c68ebfcfc70b8d6"
-REMOTE_ASSIST_PIN_VERSION = "3.1.4"   # upstream's VERSION file at REMOTE_ASSIST_SHA
+# de1d3af = upstream's `eud_3.5.1` tag, "Release v3.5.1", is the FLOOR: what an offline box (or one
+# whose newest release tag is broken) installs. It is expected to go stale between bumps and is
+# never an update target. ops #2037: moved up from v3.1.4 after v3.5.1 was box-tested (Update from
+# 3.1.4 and from 3.4.1, fresh Deploy on Ubuntu and Rocky). With the floor at 3.1.4 an offline
+# Update on a box already on 3.2 or newer stopped with "not downgrading".
+REMOTE_ASSIST_SHA = "de1d3af6f49080f90760817f4f4805ba99bc8620"
+REMOTE_ASSIST_PIN_VERSION = "3.5.1"   # upstream's VERSION file at REMOTE_ASSIST_SHA
 REMOTE_ASSIST_API_REPO = "cfd2474/EUD_Remote_Assist_Portal"
 REMOTE_ASSIST_INSTALL_DIR = os.path.expanduser("~/eud-remote-assist")
 REMOTE_ASSIST_PORT = 8767
