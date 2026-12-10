@@ -22701,15 +22701,18 @@ _DOCKERFILE_FROM_RE = re.compile(r'^[ \t]*FROM[ \t]+(?:--\S+[ \t]+)*(\S+)(?:[ \t
                                  re.IGNORECASE | re.MULTILINE)
 
 
-def _dockerfile_base_images(build_dir):
+def _dockerfile_base_images(build_dir, extra_dockerfiles=()):
     """FROM images of the Dockerfiles in build_dir and its direct subdirectories, in order,
     deduplicated. Skips build-stage names, `scratch` and ARG-templated names (`$X`), none
-    of which can be pulled as written."""
+    of which can be pulled as written. `extra_dockerfiles` are more Dockerfile paths,
+    relative to build_dir, for a build that sits deeper or has another name (ops #1998:
+    CloudTAK's tiles image, `tasks/pmtiles/Dockerfile.compose`)."""
     paths = [os.path.join(build_dir, 'Dockerfile')]
     try:
         paths += [os.path.join(build_dir, d, 'Dockerfile') for d in sorted(os.listdir(build_dir))]
     except OSError:
         pass
+    paths += [os.path.join(build_dir, x) for x in extra_dockerfiles]
     images = []
     for path in paths:
         try:
@@ -22727,14 +22730,14 @@ def _dockerfile_base_images(build_dir):
     return images
 
 
-def _pull_base_images(build_dir, wrap=None, plog=None, timeout=300):
+def _pull_base_images(build_dir, wrap=None, plog=None, timeout=300, extra_dockerfiles=()):
     """`docker pull` every FROM image under build_dir (argv passed through `wrap`, e.g.
     _sudo_wrap). Returns the images that could not be pulled. Never raises: a failed or
     timed-out pull only means the build uses the copy already on the box."""
     _log = plog or (lambda m: print(m, flush=True))
     _wrap = wrap or (lambda argv: argv)
     failed = []
-    for img in _dockerfile_base_images(build_dir):
+    for img in _dockerfile_base_images(build_dir, extra_dockerfiles):
         _log(f'  Pulling base image {img}...')
         try:
             r = subprocess.run(_wrap(['docker', 'pull', img]), cwd=build_dir,
@@ -34788,6 +34791,23 @@ NODE_SECURITY_RELEASES = (
      'upstream_pending': ('cloudtak-print',),
      'reason': 'several flaws in how Node.js handles HTTPS and HTTP/2, including one that can '
                'leak server memory into web responses'},
+    # ops #1998: the 2026-12-09 release (22.24.0 / 24.24.0 / 26.15.0). Four High flaws (HTTP/2
+    # file sending, a TLS 1.2 certificate swap, IPv6 certificate checks, a PEM key that waits on
+    # stdin); CVE-2026-143941 is the first. None is known to be attacked and none reaches our
+    # services as they run, so this is a next-release flag, not a patch-now one.
+    # https://nodejs.org/en/blog/vulnerability/december-2026-security-releases
+    # `upstream_pending`: TAK Portal (its Dockerfile pins node:26-alpine by digest, 26.13.1, so a
+    # rebuild cannot get 26.15.0 until TAK Portal bumps it) and Node-RED (no `-22` tag on Node
+    # 22.24.0 yet; the last one took 6 days). `cloudtak-print` as above. Remove each key the day
+    # its upstream ships and the pin moves (TAK Portal: its release; Node-RED: NODERED_IMAGE).
+    # Remote Assist and CloudTAK build FROM floating tags (node:22-alpine, node:26-alpine3.24) and
+    # Update pulls the base first (ops #135), so they are NOT pending. Docker Hub had 22.24.0 /
+    # 24.24.0 / 26.15.0 under those tags for amd64 by 10:04 AM PT on 2026-12-09 and for arm64 by
+    # 12:05 PM PT (checked from the image configs); do not release before both are there.
+    {'id': 'CVE-2026-143941', 'released': '2026-12-09',
+     'fixed': {22: '22.24.0', 24: '24.24.0', 26: '26.15.0'},
+     'upstream_pending': ('takportal', 'nodered', 'cloudtak-print'),
+     'reason': 'several flaws in how Node.js handles HTTP/2 and TLS'},
 )
 
 # Node-based modules whose containers are checked: module key (as in /api/modules/version) →
@@ -69117,7 +69137,9 @@ def run_cloudtak_deploy(cfg=None):
 
         # ops #296: --no-cache does not re-fetch the FROM image, so a rebuild kept the Node it
         # was first built on. Pull the base images first (a failed pull only warns).
-        _pull_base_images(cloudtak_dir, wrap=_sudo_wrap, plog=plog)
+        # ops #1998: tiles builds from tasks/pmtiles/Dockerfile.compose, which on arm64 is node:*-bookworm-slim,
+        # a base nothing else pulls: pull it too, or Update keeps the old Node there.
+        _pull_base_images(cloudtak_dir, wrap=_sudo_wrap, plog=plog, extra_dockerfiles=(_CLOUDTAK_TILES_DOCKERFILE,))
 
         # Build with retry logic (up to 2 attempts)
         MAX_BUILD_ATTEMPTS = 2
@@ -71597,7 +71619,7 @@ def run_cloudtak_update():
             # capture_output=True with timeout=2700 causes broker to timeout at 10min.
             # Stream output instead (same as deploy function).
             # ops #296: same as ops #135 — build on the newest Node, not the one first built on.
-            _pull_base_images(cloudtak_dir, wrap=_sudo_wrap, plog=plog)
+            _pull_base_images(cloudtak_dir, wrap=_sudo_wrap, plog=plog, extra_dockerfiles=(_CLOUDTAK_TILES_DOCKERFILE,))  # ops #1998: incl. tiles' arm64 base
             plog("  Streaming build output...")
             # v10.1.4 WS8: on non-root boxes `docker` here is the broker shim, which
             # buffers and dies at the broker's 600s default — the streaming Popen alone
