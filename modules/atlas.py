@@ -2992,7 +2992,11 @@ def _probe_device_gate(ctx, inst, secret):
 _PROBE_WAIT = 90
 
 
-def _probe_until_answered(ctx, inst, secret, wait=None, sleep=time.sleep):
+def _probe_pause(seconds):
+    time.sleep(seconds)
+
+
+def _probe_until_answered(ctx, inst, secret, wait=None):
     """`_probe_device_gate`, repeated until ATLAS answers or `wait` seconds pass.
     Returns `'unknown'` only when ATLAS never answered."""
     deadline = time.time() + (_PROBE_WAIT if wait is None else wait)
@@ -3000,7 +3004,7 @@ def _probe_until_answered(ctx, inst, secret, wait=None, sleep=time.sleep):
         result = _probe_device_gate(ctx, inst, secret)
         if result != 'unknown' or time.time() >= deadline:
             return result
-        sleep(3)
+        _probe_pause(3)
 
 
 def _restart_api(ctx, inst, failed=None):

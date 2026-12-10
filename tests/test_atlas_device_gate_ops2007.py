@@ -578,7 +578,7 @@ def test_the_check_waits_for_atlas_to_start_listening(tmp_path, monkeypatch):
     asked = []
     monkeypatch.setattr(atlas, '_probe_device_gate',
                         lambda ctx, inst, secret: asked.append(1) or next(answers))
-    monkeypatch.setattr(atlas.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(atlas, '_probe_pause', lambda s: None)
     monkeypatch.setattr(atlas, '_PROBE_WAIT', 90)
     assert box.one() == 'armed' and box.env() == SECRET and len(asked) == 3
     assert any('now requires' in l for l in box.log)
