@@ -244,7 +244,7 @@ def _update(s1):
 
     n = _load(
         ['_tak_release_key', '_tak_fmt_release', '_tak_remote_db_pkg_matches', '_tak_rpm_installed_matches',
-         '_split_db_confirm_tak_connected', '_s1_db_apt_install_cmd', '_tak_stop_and_wait',
+         '_split_db_confirm_tak_connected', '_s1_db_apt_install_cmd', '_tak_stop_and_wait', '_tak_start_for_update',
          'run_takserver_upgrade_two_server'],
         consts=('_TAK_RELEASE_RE',),
         extra={

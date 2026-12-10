@@ -43,7 +43,7 @@ from test_takserver_update_paths_ops1336 import _Run, _load
 FNS = ['run_takserver_upgrade_two_server', 'run_takserver_upgrade_two_server_rhel']
 
 
-def _run(fn, stop='ok', states=('inactive',), start='ok'):
+def _run(fn, stop='ok', states=('inactive',), start='ok', final_start='ok'):
     """Run one two-server update with faked calls.
 
     stop:   'ok'      `systemctl stop` returns 0
@@ -51,6 +51,10 @@ def _run(fn, stop='ok', states=('inactive',), start='ok'):
             'rc1'     `systemctl stop` returns 1
     start:  'ok'      `systemctl start` returns 0
             'timeout' `systemctl start` raises TimeoutExpired (the unit is still stopping, so the start waits)
+    final_start: the start (Rocky: restart) at the very end, after the packages are in
+            'ok'      returns 0
+            'timeout' raises TimeoutExpired (the unit's own stop limit is 90 seconds; ops #1996, Rocky 9 pair)
+            'rc1'     returns 1
     states: what `systemctl is-active takserver` prints, one per call; the last one repeats.
     """
     events, log = [], []
@@ -73,6 +77,10 @@ def _run(fn, stop='ok', states=('inactive',), start='ok'):
             return ''
         if 'start takserver' in c:
             events.append('start')
+            if 'install-core' in events and final_start == 'timeout':
+                raise subprocess.TimeoutExpired(c, 240)
+            if 'install-core' in events and final_start == 'rc1':
+                return 1, ''
             if start == 'timeout':
                 raise subprocess.TimeoutExpired(c, 120)
             return ''
@@ -100,7 +108,7 @@ def _run(fn, stop='ok', states=('inactive',), start='ok'):
 
     n = _load(
         ['_tak_release_key', '_tak_fmt_release', '_tak_remote_db_pkg_matches', '_tak_rpm_installed_matches',
-         '_s1_db_apt_install_cmd', '_tak_stop_and_wait', fn],
+         '_s1_db_apt_install_cmd', '_tak_stop_and_wait', '_tak_start_for_update', fn],
         consts=('_TAK_RELEASE_RE',),
         extra={
             'subprocess': types.SimpleNamespace(run=_Run(handler), TimeoutExpired=subprocess.TimeoutExpired),
@@ -223,3 +231,27 @@ def test_a_stop_ended_by_systemd_with_a_kill_still_gets_the_reap_before_any_pack
 def test_a_stop_that_never_ends_does_not_reap_or_install_ops1996(fn):
     events, status, text = _run(fn, stop='timeout', states=('deactivating',))
     assert 'reap' not in events and 'install-core' not in events, events
+
+
+@pytest.mark.parametrize('fn', FNS)
+def test_a_slow_last_start_does_not_end_a_finished_update_with_an_error_ops1996(fn):
+    """Rocky 9 pair, stop killed by systemd: the packages were in and TAK Server came up, but the last
+    `systemctl restart takserver` ran past its fixed 90 seconds and the update ended "Error: timed out"."""
+    events, status, text = _run(fn, stop='timeout', states=('deactivating', 'failed'), final_start='timeout')
+    assert events.count('install-core') >= 1, text
+    assert status['complete'] is True and status['error'] is False, text
+    assert 'did not return within' in text and 'bringing TAK Server up' in text
+    assert 'Error:' not in text
+
+
+@pytest.mark.parametrize('fn', FNS)
+def test_a_last_start_that_exits_non_zero_is_written_to_the_log_and_the_checks_decide_ops1996(fn):
+    events, status, text = _run(fn, stop='ok', states=('inactive',), final_start='rc1')
+    assert 'The start command exited 1' in text
+    assert status['complete'] is True, text      # the connection check after the wait is what fails or passes the update
+
+
+@pytest.mark.parametrize('fn', FNS)
+def test_a_quiet_last_start_writes_no_warning_ops1996(fn):
+    events, status, text = _run(fn, stop='ok', states=('inactive',), final_start='ok')
+    assert 'start command' not in text and status['complete'] is True, text

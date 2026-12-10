@@ -119623,6 +119623,28 @@ def _tak_stop_and_wait(stop_cmd, state_cmd, start_cmd, ulog, shell=False, stop_t
     return False
 
 
+def _tak_start_for_update(start_cmd, ulog, shell=False, timeout=240):
+    """Start TAK Server at the end of a two-server update without failing on a slow start (ops #1996).
+
+    The last step used `timeout=90` and let TimeoutExpired end the update with "Error: Command
+    'systemctl restart takserver' timed out after 90 seconds", although the packages were already
+    installed and TAK Server came up a moment later (seen on a Rocky 9 pair, stop killed by
+    systemd). On Rocky the command is `restart`, so its stop leg can use the unit's whole 90 second
+    stop limit first. A command that is slow or exits non-zero is now written to the update log, and
+    the update goes on to its own checks (the wait, then the database connection check), which say
+    whether TAK Server is really up.
+    """
+    try:
+        r = subprocess.run(start_cmd, shell=shell, capture_output=True, text=True, timeout=timeout)
+        if getattr(r, 'returncode', 0) != 0:
+            ulog(f"\u26a0 The start command exited {r.returncode}: {(r.stderr or '').strip()[:200]}. Checking TAK Server next.")
+    except subprocess.TimeoutExpired:
+        ulog(f"\u26a0 The start command did not return within {timeout} seconds. systemd may still be "
+             "bringing TAK Server up. The update goes on and checks it.")
+    except Exception as _e_start:
+        ulog(f"\u26a0 The start command failed ({type(_e_start).__name__}). Checking TAK Server next.")
+
+
 def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg):
     """Two-server upgrade: core first (local), then database (SSH to Server One)."""
     def ulog(msg):
@@ -119818,7 +119840,7 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 ulog("\u2713 8446 LE cert restored")
             else:
                 ulog("\u26a0 8446 LE cert not available \u2014 self-signed cert will be used until next Update config")
-        subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=90)
+        _tak_start_for_update(_sudo_wrap(['systemctl', 'start', 'takserver']), ulog)
         ulog("Waiting 30 seconds for startup...")
         for remaining in range(20, -1, -10):
             time.sleep(10)
@@ -120090,7 +120112,7 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         if takserver_host:
             ulog("Re-installing LE cert on 8446 (postinst may have reset connector)...")
             install_le_cert_on_8446(takserver_host, ulog, wait_for_cert=False)
-        subprocess.run(_tak_systemctl('restart'), shell=True, capture_output=True, text=True, timeout=90)
+        _tak_start_for_update(_tak_systemctl('restart'), ulog, shell=True)
         ulog("Waiting 30 seconds for startup...")
         for remaining in range(20, -1, -10):
             time.sleep(10)
