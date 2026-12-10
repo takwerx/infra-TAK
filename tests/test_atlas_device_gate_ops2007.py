@@ -426,6 +426,22 @@ def test_it_arms_when_caddy_provably_sends_the_value(tmp_path, monkeypatch):
     assert box.env() == SECRET and box.restarts == [8760]
 
 
+def test_it_says_so_when_this_atlas_does_not_check_the_value_yet(tmp_path, monkeypatch):
+    """ATLAS older than 2.33.0 ignores the line. The line is still written (it counts after
+    an ATLAS update), but the log must not claim ATLAS now requires the secret (ops #2007,
+    seen on a box on ATLAS 1.54.1)."""
+    box = Box(tmp_path, monkeypatch, probe='inert')
+    assert box.one() == 'armed' and box.env() == SECRET
+    assert not any('now requires' in l for l in box.log)
+    assert any('does not check it yet' in l and '2.33.0' in l for l in box.log)
+
+
+def test_it_says_ATLAS_now_requires_it_only_when_the_probe_matched(tmp_path, monkeypatch):
+    box = Box(tmp_path, monkeypatch, probe='match')
+    assert box.one() == 'armed'
+    assert any('now requires' in l for l in box.log)
+
+
 def test_the_env_line_is_written_before_the_api_is_recreated_and_checked_after(tmp_path, monkeypatch):
     box = Box(tmp_path, monkeypatch)
     seen = []

@@ -3038,16 +3038,24 @@ def _device_gate_one(ctx, inst, say, running=None):
     # The proof, after the restart. A container that is not running, or that holds a
     # different value than Caddy sends, is the lockout: take the line out again.
     problem = ''
+    probe = ''
     if not _api_running(ctx, inst):
         problem = 'the ATLAS API container did not come back up'
-    elif _probe_device_gate(ctx, inst, secret) == 'mismatch':
-        problem = 'ATLAS holds a different device value than the console'
+    else:
+        probe = _probe_device_gate(ctx, inst, secret)
+        if probe == 'mismatch':
+            problem = 'ATLAS holds a different device value than the console'
     if problem:
         _remove_env_value(env_path, DEVICE_SECRET_ENV)
         _restart_api(ctx, inst)
         say('⚠ device secret taken back out: %s' % problem)
         return 'failed'
-    say('✓ ATLAS now requires the device secret from Caddy on :%d' % DEVICE_PORT)
+    if probe == 'inert':
+        # ATLAS older than 2.33.0 ignores the line: say so, the line only starts to count
+        # when ATLAS is updated (Caddy already sends the value).
+        say('ATLAS device secret set; this ATLAS version does not check it yet (it needs 2.33.0 or newer)')
+    else:
+        say('✓ ATLAS now requires the device secret from Caddy on :%d' % DEVICE_PORT)
     return action
 
 
