@@ -7793,6 +7793,10 @@ ACCESS_SUDO_LINES = (
     'Defaults logfile="%s"' % ACCESS_SUDO_LOG,
     'Defaults timestamp_timeout=5',
 )
+# sudo-rs (Ubuntu 25.10 and later, ops #2052) has no `logfile` setting: visudo refuses the file
+# ("unknown setting: 'logfile'"), so Hardened could never be turned on. It logs to the system log
+# only. On sudo-rs the file carries the timeout line alone, and no sudo log or logrotate file is made.
+ACCESS_SUDO_LINES_RS = tuple(ln for ln in ACCESS_SUDO_LINES if not ln.startswith('Defaults logfile'))
 ACCESS_CRON = (('/etc/cron.d', 0o700), ('/etc/cron.daily', 0o700), ('/etc/cron.hourly', 0o700),
                ('/etc/cron.monthly', 0o700), ('/etc/cron.weekly', 0o700), ('/etc/crontab', 0o600))
 _ACCESS_LOCK = threading.Lock()
@@ -7808,9 +7812,24 @@ def _access_sshd_text():
             + ''.join('%s %s\n' % kv for kv in ACCESS_SSHD_LINES))
 
 
+def _access_sudo_is_rs():
+    """True when `sudo` or `visudo` is the Rust rewrite (sudo-rs). Either one counts: visudo checks the
+    file but sudo reads it, and a classic visudo accepts `logfile` that sudo-rs then cannot read."""
+    for name in ('sudo', 'visudo'):
+        for path in _sudoers_safe_binaries(name)[:1]:
+            try:
+                rc, out = _access_run([path, '--version'], timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if rc == 0 and '-rs' in out.split('\n', 1)[0].lower():
+                return True
+    return False
+
+
 def _access_sudo_text():
+    lines = ACCESS_SUDO_LINES_RS if _access_sudo_is_rs() else ACCESS_SUDO_LINES
     return ('# Written by infra-TAK (ops #1103, Hardened posture). Turn Hardened off in the\n'
-            '# console to remove this file.\n' + '\n'.join(ACCESS_SUDO_LINES) + '\n')
+            '# console to remove this file.\n' + '\n'.join(lines) + '\n')
 
 
 def _access_logrotate_text():
@@ -8132,10 +8151,13 @@ def _access_apply_sudo(notes, skips):
         notes.append('no visudo or no /etc/sudoers.d: sudo not changed')
         skips.append('sudo')
         return ''
-    if not _access_sudo_log_ok():
+    rs = _access_sudo_is_rs()
+    if not rs and not _access_sudo_log_ok():
         notes.append(f'{ACCESS_SUDO_LOG} is not a plain file root owns: sudo not changed')
         skips.append('sudo')
         return ''
+    if rs:
+        notes.append('sudo-rs has no log file setting: password timeout set, no /var/log/sudo.log')
     # A name with a dot is not read by sudo, so the file is checked before sudo can see it.
     new = ACCESS_SUDOERS + '.new'
     _write_root_file(new, _access_sudo_text().encode(), 0o440)
@@ -8150,7 +8172,7 @@ def _access_apply_sudo(notes, skips):
         _access_remove(ACCESS_SUDOERS)
         return 'visudo -c failed after the sudo drop-in went in (removed): ' + out[-300:]
     _access_restorecon(ACCESS_SUDOERS)
-    if os.path.isdir(os.path.dirname(ACCESS_LOGROTATE)):
+    if not rs and os.path.isdir(os.path.dirname(ACCESS_LOGROTATE)):
         _write_root_file(ACCESS_LOGROTATE, _access_logrotate_text().encode(), 0o644)
         _access_restorecon(ACCESS_LOGROTATE)
     return ''
