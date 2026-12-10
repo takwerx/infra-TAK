@@ -34728,6 +34728,12 @@ KNOWN_SECURITY_RELEASES = (
     # Dispatcher 1.8.1 (public Nov 25, 2026; its release notes say "Security update").
     {'component': 'plugin:dispatcher', 'fixed_in': '1.8.1',
      'reason': 'a missing access check on connections in TAK-CAD mode'},
+    # ops #2018: TAK Portal 2.1.8 (Dec 9, 2026; its release notes say "Security"): agency
+    # admins could change Global Admins and raise their own rights. TAK Portal has no GHSA
+    # for it, and the module is not pinned, so the signed verified-version file decides when a
+    # box is offered 2.1.8; the flag only shows once that file reaches it.
+    {'component': 'takportal', 'fixed_in': '2.1.8',
+     'reason': 'agency admins could change Global Admins and raise their own rights'},
 )
 
 
@@ -34796,17 +34802,18 @@ NODE_SECURITY_RELEASES = (
     # stdin); CVE-2026-143941 is the first. None is known to be attacked and none reaches our
     # services as they run, so this is a next-release flag, not a patch-now one.
     # https://nodejs.org/en/blog/vulnerability/december-2026-security-releases
-    # `upstream_pending`: TAK Portal (its Dockerfile pins node:26-alpine by digest, 26.13.1, so a
-    # rebuild cannot get 26.15.0 until TAK Portal bumps it) and Node-RED (no `-22` tag on Node
-    # 22.24.0 yet; the last one took 6 days). `cloudtak-print` as above. Remove each key the day
-    # its upstream ships and the pin moves (TAK Portal: its release; Node-RED: NODERED_IMAGE).
+    # `upstream_pending`: Node-RED (no `-22` tag on Node 22.24.0 yet; the last one took 6 days)
+    # and `cloudtak-print` as above. Remove each key the day its upstream ships and the pin moves
+    # (Node-RED: NODERED_IMAGE). TAK Portal left the list on 2026-12-09 (ops #2018): its 2.1.8
+    # release moved the Dockerfile onto Node 26.15.0, and the console's TAK Portal Update takes
+    # the newest signed release, so a box still on 26.13.1 can clear the flag by pressing Update.
     # Remote Assist and CloudTAK build FROM floating tags (node:22-alpine, node:26-alpine3.24) and
     # Update pulls the base first (ops #135), so they are NOT pending. Docker Hub had 22.24.0 /
     # 24.24.0 / 26.15.0 under those tags for amd64 by 10:04 AM PT on 2026-12-09 and for arm64 by
     # 12:05 PM PT (checked from the image configs); do not release before both are there.
     {'id': 'CVE-2026-143941', 'released': '2026-12-09',
      'fixed': {22: '22.24.0', 24: '24.24.0', 26: '26.15.0'},
-     'upstream_pending': ('takportal', 'nodered', 'cloudtak-print'),
+     'upstream_pending': ('nodered', 'cloudtak-print'),
      'reason': 'several flaws in how Node.js handles HTTP/2 and TLS'},
 )
 
