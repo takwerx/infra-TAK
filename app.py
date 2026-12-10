@@ -119857,6 +119857,83 @@ def _s1_db_apt_install_cmd(db_name):
     return 'sh -c ' + shlex.quote(script)
 
 
+def _tak_stop_and_wait(stop_cmd, state_cmd, start_cmd, ulog, shell=False, stop_timeout=120, wait_seconds=120):
+    """Stop TAK Server for a two-server update and wait until systemd says it is down (ops #1996).
+
+    TAK Server's own unit allows 90 seconds to stop and uses all of them, then a SIGKILL, when it
+    is stopped soon after a restart (ops #1992). A fixed `timeout=90` on `systemctl stop` could
+    therefore raise TimeoutExpired, and the update ended with a bare "timed out" and TAK Server
+    left stopped. A stop that exited non-zero was not looked at at all.
+
+    The stop gets longer than the unit's limit, then `state_cmd` (`systemctl is-active`) is read
+    until it says inactive, or failed (what the unit shows after its own SIGKILL). Either one
+    means the process is gone and the update goes on. Anything else after `wait_seconds` means TAK
+    Server is still running or still stopping: nothing has been changed yet at this step, so TAK
+    Server is started again and the caller ends the update. Returns True when TAK Server is down.
+    """
+    note = ''
+    try:
+        r_stop = subprocess.run(stop_cmd, shell=shell, capture_output=True, text=True, timeout=stop_timeout)
+        if getattr(r_stop, 'returncode', 0) != 0:
+            note = f"the stop command exited {r_stop.returncode}: {(r_stop.stderr or '').strip()[:200]}"
+    except Exception as _e_stop:
+        note = f'the stop command did not return within {stop_timeout} seconds ({type(_e_stop).__name__})'
+    state = ''
+    _end = time.time() + wait_seconds
+    for _ in range(wait_seconds // 2 + 2):          # the count also ends the loop under a stopped clock
+        try:
+            r_act = subprocess.run(state_cmd, shell=shell, capture_output=True, text=True, timeout=15)
+            state = (r_act.stdout or '').strip()
+        except Exception:
+            state = ''
+        if state in ('inactive', 'failed') or time.time() >= _end:
+            break
+        time.sleep(2)
+    if state in ('inactive', 'failed'):
+        if note:
+            ulog(f"⚠ {note[0].upper()}{note[1:]}, but TAK Server is now {state}"
+                 + (' (systemd ended it with a kill after its own stop limit)' if state == 'failed' else ''))
+        ulog("✓ TAK Server stopped")
+        return True
+    ulog(f"✗ TAK Server did not stop: systemd says '{state or 'unknown'}'" + (f" ({note})" if note else '') + '.')
+    ulog("  The update stopped before anything was changed. Nothing was changed: the Core and database "
+         "packages are untouched, and the database backup from Step 0 is on Server One.")
+    try:
+        subprocess.run(start_cmd, shell=shell, capture_output=True, text=True, timeout=120)
+        ulog("  TAK Server was started again. Check the TAK Server page, then run the update again.")
+    except subprocess.TimeoutExpired:
+        # A start asked while the unit is still stopping waits in systemd's queue until the stop ends.
+        # The command timing out does not cancel that queued start.
+        ulog("  The start command did not return within 120 seconds. systemd may still be starting TAK Server "
+             "once its stop ends. Check the TAK Server page, then run the update again.")
+    except Exception as _e_start:
+        ulog(f"✗ Could not start TAK Server again ({type(_e_start).__name__}). "
+             "Start it from the TAK Server page, then run the update again.")
+    return False
+
+
+def _tak_start_for_update(start_cmd, ulog, shell=False, timeout=240):
+    """Start TAK Server at the end of a two-server update without failing on a slow start (ops #1996).
+
+    The last step used `timeout=90` and let TimeoutExpired end the update with "Error: Command
+    'systemctl restart takserver' timed out after 90 seconds", although the packages were already
+    installed and TAK Server came up a moment later (seen on a Rocky 9 pair, stop killed by
+    systemd). On Rocky the command is `restart`, so its stop leg can use the unit's whole 90 second
+    stop limit first. A command that is slow or exits non-zero is now written to the update log, and
+    the update goes on to its own checks (the wait, then the database connection check), which say
+    whether TAK Server is really up.
+    """
+    try:
+        r = subprocess.run(start_cmd, shell=shell, capture_output=True, text=True, timeout=timeout)
+        if getattr(r, 'returncode', 0) != 0:
+            ulog(f"\u26a0 The start command exited {r.returncode}: {(r.stderr or '').strip()[:200]}. Checking TAK Server next.")
+    except subprocess.TimeoutExpired:
+        ulog(f"\u26a0 The start command did not return within {timeout} seconds. systemd may still be "
+             "bringing TAK Server up. The update goes on and checks it.")
+    except Exception as _e_start:
+        ulog(f"\u26a0 The start command failed ({type(_e_start).__name__}). Checking TAK Server next.")
+
+
 def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg):
     """Two-server upgrade: core first (local), then database (SSH to Server One)."""
     def ulog(msg):
@@ -119900,8 +119977,14 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         # Step 1: Update Core (local) — per TAK guide, core first
         ulog("")
         ulog("━━━ Step 1/4: Stopping TAK Server ━━━")
-        _tak_stop_and_reap(ulog)    # ops #1981: the plugin manager and retention JVMs outlive the plain stop
-        ulog("✓ TAK Server stopped")
+        # ops #1996: the stop used to get a fixed 90 seconds, the unit's own limit. Wait for systemd to
+        # say the unit is down; if it is not, change nothing and start TAK Server again.
+        if not _tak_stop_and_wait(_sudo_wrap(['systemctl', 'stop', 'takserver']),
+                                  _sudo_wrap(['systemctl', 'is-active', 'takserver']),
+                                  _sudo_wrap(['systemctl', 'start', 'takserver']), ulog):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
+        _tak_reap_aux_jvms(ulog)    # ops #1981: the plugin manager and retention JVMs outlive the plain stop
 
         ulog("")
         ulog("━━━ Step 2/4: Upgrading Core (this host) ━━━")
@@ -120046,7 +120129,7 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 ulog("\u2713 8446 LE cert restored")
             else:
                 ulog("\u26a0 8446 LE cert not available \u2014 self-signed cert will be used until next Update config")
-        subprocess.run(_sudo_wrap(['systemctl', 'start', 'takserver']), capture_output=True, text=True, timeout=90)
+        _tak_start_for_update(_sudo_wrap(['systemctl', 'start', 'takserver']), ulog)
         ulog("Waiting 30 seconds for startup...")
         for remaining in range(20, -1, -10):
             time.sleep(10)
@@ -120169,8 +120252,14 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
 
         # ━━━ Step 1/5: Stop TAK Server ━━━
         ulog(""); ulog("━━━ Step 1/5: Stopping TAK Server ━━━")
-        subprocess.run(_tak_systemctl('stop'), shell=True, capture_output=True, text=True, timeout=90)
-        ulog("✓ TAK Server stopped")
+        # ops #1996: same wait-until-down as the Ubuntu twin. _tak_systemctl keeps the container case
+        # (docker stop, and is-active read from docker inspect).
+        if not _tak_stop_and_wait(_tak_systemctl('stop'), _tak_systemctl('is-active'),
+                                  _tak_systemctl('start'), ulog, shell=True):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+        # ops #1981: the plugin-manager and retention JVMs outlive the plain stop; end them before the
+        # package changes (the Ubuntu updater does the same). A container TAK has none: it returns at once.
+        _tak_reap_aux_jvms(ulog)
 
         # ━━━ Step 2/5: Upgrade Core (this host, dnf) ━━━
         ulog(""); ulog("━━━ Step 2/5: Upgrading Core (this host) ━━━")
@@ -120312,7 +120401,7 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         if takserver_host:
             ulog("Re-installing LE cert on 8446 (postinst may have reset connector)...")
             install_le_cert_on_8446(takserver_host, ulog, wait_for_cert=False)
-        subprocess.run(_tak_systemctl('restart'), shell=True, capture_output=True, text=True, timeout=90)
+        _tak_start_for_update(_tak_systemctl('restart'), ulog, shell=True)
         ulog("Waiting 30 seconds for startup...")
         for remaining in range(20, -1, -10):
             time.sleep(10)
