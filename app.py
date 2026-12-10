@@ -18377,24 +18377,46 @@ def _heal_nodered_tak_stream_ports(plog=None):
 SPLIT_DB_TLS_FIX_VERSION = 2
 
 
-def _split_db_tls_complete(state=None):
+def _split_db_tls_marker_host(state):
+    """The Server One host a finished marker was written for ('' for a marker with no host).
+
+    Marker shape: `enabled[-residual]@h:<host>@v<N>`. The host sits BEFORE the version so an older
+    build, which reads everything after '@v' as the version, still parses the number (ops #2058)."""
+    s = state or ''
+    if '@h:' not in s:
+        return ''
+    return s.split('@h:', 1)[1].split('@', 1)[0].strip()
+
+
+def _split_db_tls_complete(state=None, host=None):
     """True only when the retrofit has run AND at the CURRENT fix version.
 
     Without this, a marker written by an older build locks the box out of every
     later fix forever — test8 recorded plain 'enabled' before the stock-rule
     removal existed, so it would have kept its cleartext path with the migration
     permanently skipped. Legacy 'enabled' parses as v1 and therefore re-runs once.
-    Uses '@v' rather than ':' so it cannot collide with the 'attempts:N' form."""
+    Uses '@v' rather than ':' so it cannot collide with the 'attempts:N' form.
+
+    `host` (ops #2058): the Server One host the box uses NOW. When it is given, the marker must
+    name that same host. A move to a new Server One made by 10.4.13 or older left the marker
+    from the OLD host standing, so the new host kept TAK's plaintext rule for good. A marker
+    that names no host cannot say which host it covered, so it counts as not done and the pass
+    runs once more (it is idempotent) and then writes the host. With host=None only the
+    version is checked."""
     s = (state if state is not None else _split_db_tls_state()) or ''
     if not s.startswith('enabled'):
         return False
     ver = 1
     if '@v' in s:
         try:
-            ver = int(s.split('@v', 1)[1])
+            ver = int(s.split('@v', 1)[1].split('@', 1)[0])
         except ValueError:
             ver = 1
-    return ver >= SPLIT_DB_TLS_FIX_VERSION
+    if ver < SPLIT_DB_TLS_FIX_VERSION:
+        return False
+    if host is not None:
+        return _split_db_tls_marker_host(s) == (host or '').strip()
+    return True
 
 
 def _split_db_tls_state(value=None):
@@ -18447,11 +18469,17 @@ def _migrate_split_db_tls_run(settle_s=90):
         if cfg.get('mode') != 'two_server':
             return 'done'
         _state = _split_db_tls_state()
-        if _split_db_tls_complete(_state):
+        _s1_host = (cfg.get('server_one', {}).get('host') or '').strip()
+        if _split_db_tls_complete(_state, _s1_host):
             return 'done'
         if _state.startswith('enabled'):
-            _p(f"re-running: marker is {_state or 'enabled'} (fix v1), current fix version is "
-               f"v{SPLIT_DB_TLS_FIX_VERSION} — applying the newer pass once")
+            if _split_db_tls_marker_host(_state) != _s1_host:
+                # ops #2058: the database moved to another Server One (or the marker never named one).
+                _p(f"re-running: marker {_state} covers Server One "
+                   f"'{_split_db_tls_marker_host(_state) or 'unknown'}', the box now uses '{_s1_host}'")
+            else:
+                _p(f"re-running: marker is {_state or 'enabled'} (fix v1), current fix version is "
+                   f"v{SPLIT_DB_TLS_FIX_VERSION} — applying the newer pass once")
         attempts = int(_state.split(':', 1)[1]) if _state.startswith('attempts:') else 0
         if attempts >= 3:
             _p("held after 3 failed attempts — investigate, then clear split_db_tls_attempts in settings to re-arm")
@@ -18536,7 +18564,7 @@ def _migrate_split_db_tls_run(settle_s=90):
             # what lets a LATER fix reach this box exactly once (see
             # _split_db_tls_complete) instead of being skipped forever.
             _split_db_tls_state(('enabled-residual' if any('RESIDUAL CLEARTEXT PATH' in l for l in rm_log)
-                                 else 'enabled') + f'@v{SPLIT_DB_TLS_FIX_VERSION}')
+                                 else 'enabled') + f'@h:{_s1_host}@v{SPLIT_DB_TLS_FIX_VERSION}')
             if any('RESIDUAL CLEARTEXT PATH' in l for l in rm_log):
                 _p("✓ DONE — the core↔DB link is now TLS (verify-full pinned). NOTE: Server One "
                    "still accepts non-TLS connections from other clients (listed above) — that "
@@ -124132,8 +124160,9 @@ def run_takserver_deploy(config):
         # ops #1661: if the first try stops early (Server One busy, SSH refused, TAK not up
         # yet) it tries again every 3 minutes, 4 tries in all, instead of waiting for a restart.
         try:
-            if (_get_tak_deployment_config(load_settings()).get('mode') == 'two_server'
-                    and not _split_db_tls_complete()):
+            _sdt_dep = _get_tak_deployment_config(load_settings())
+            if (_sdt_dep.get('mode') == 'two_server'
+                    and not _split_db_tls_complete(host=(_sdt_dep.get('server_one', {}).get('host') or '').strip())):
                 threading.Thread(target=_migrate_split_db_tls,
                                  kwargs={'tries': SPLIT_DB_TLS_POST_DEPLOY_TRIES},
                                  daemon=True).start()
@@ -141472,7 +141501,8 @@ def _startup_migrations():
         try:
             _sdt_cfg = _get_tak_deployment_config(s)
             _sdt_state = _split_db_tls_state() if _sdt_cfg.get('mode') == 'two_server' else 'n/a'
-            if _sdt_cfg.get('mode') == 'two_server' and not _split_db_tls_complete(_sdt_state):
+            _sdt_host = (_sdt_cfg.get('server_one', {}).get('host') or '').strip()
+            if _sdt_cfg.get('mode') == 'two_server' and not _split_db_tls_complete(_sdt_state, _sdt_host):
                 threading.Thread(target=_migrate_split_db_tls, daemon=True).start()
                 print("Startup migration: split DB TLS retrofit launched in background", flush=True)
             elif _sdt_state.startswith('enabled-residual'):
