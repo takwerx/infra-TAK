@@ -89,7 +89,8 @@ def box(tmp_path, monkeypatch):
          'UPLOAD_DIR': str(tmp_path)}   # package files are read from the uploads folder only (ops #1483)
     exec(_const('_TAK_RELEASE_RE'), n)
     for fn in ('_tak_release_key', '_remote_takserver_database_version', '_local_deb_control_fields',
-               '_local_deb_name_fields', '_local_rpm_fields', '_assert_uploaded_db_deb_matches_server_one'):
+               '_local_deb_name_fields', '_local_rpm_fields', '_assert_uploaded_db_deb_matches_server_one',
+               '_validate_fedhub_deb_path'):
         if _src(fn):
             exec(compile(_src(fn), 'app.py:' + fn, 'exec'), n)
 
@@ -257,6 +258,16 @@ def test_deb_name_that_holds_no_version_is_refused_with_the_old_message(box):
 def test_deb_file_name_reading(box, name, want):
     # the function reads the name only: no file is needed
     assert box.ns['_local_deb_name_fields']('/uploads/' + name) == want
+
+
+def test_fedhub_deb_on_a_console_without_dpkg_deb_is_named_from_the_file(box):
+    # Federation Hub name check (same helper): a Rocky console with a hub on an Ubuntu host.
+    ok, err = box.ns['_validate_fedhub_deb_path'](box.package_file('takserver-fed-hub_5.8-RELEASE104_all.deb'))
+    assert (ok, err) == (True, None), err
+    ok, err = box.ns['_validate_fedhub_deb_path'](box.package_file('takserver-database_5.8-RELEASE104_all.deb'))
+    assert ok is False and 'Wrong package' in err
+    ok, err = box.ns['_validate_fedhub_deb_path'](box.package_file('hub.deb'))
+    assert ok is False and 'Could not read package name' in err
 
 
 def test_deb_file_name_reading_uses_no_regex():
