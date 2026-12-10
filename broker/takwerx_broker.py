@@ -1620,6 +1620,15 @@ def _check_docker(argv, cwd=None):
     # ops #645 W0: `docker container run …` / `docker image save …` are the same
     # commands as `docker run …` / `docker save …`. Check them under their short
     # name, or the run/create/exec/cp checks below never see them.
+    # ops #1453: `docker rmi X` is Docker's own alias of `docker image rm X` (same
+    # flags, same effect). It takes the very same path as the long form, so the two
+    # always get the same verdict: refused wherever `image rm` is refused (a global
+    # flag before the word, no subcommand), allowed where it is allowed. No new
+    # flag and no new target. TAK Portal's Marketplace Uninstall and the TAK Server
+    # database refresh both call the short form; the broker used to refuse it.
+    if sub == 'rmi':
+        argv = [argv[0], 'image', 'rm'] + list(argv[2:])
+        sub = 'image'
     if sub in ('container', 'image'):
         argv = _docker_normalize_object(argv)
         sub = argv[1]
