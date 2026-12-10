@@ -5594,7 +5594,12 @@ def _key_primary_fprs(armored):
     try:
         with tempfile.TemporaryDirectory() as home:
             os.chmod(home, 0o700)
-            r = subprocess.run(['gpg', '--batch', '--homedir', home, '--with-colons', '--show-keys'],
+            # ops #2057: the real gpg, not the broker shim. A non-root console has the shim first on PATH and the
+            # broker allows `gpg --dearmor` only, so a bare `gpg --homedir ... --show-keys` is denied once
+            # enforcing is on. This is a read-only probe of key bytes on stdin in a private temp dir: it needs no
+            # privilege, so it runs as the console user and the broker allow-list stays as it is.
+            _gpg = '/usr/bin/gpg' if os.path.exists('/usr/bin/gpg') else 'gpg'
+            r = subprocess.run([_gpg, '--batch', '--homedir', home, '--with-colons', '--show-keys'],
                                input=armored, capture_output=True, timeout=30)
     except Exception:
         return None
@@ -5854,7 +5859,9 @@ def _docker_key_fingerprint(armored_key):
     try:
         with _tf.TemporaryDirectory() as home:
             os.chmod(home, 0o700)
-            r = subprocess.run(['gpg', '--batch', '--homedir', home, '--with-colons', '--show-keys'],
+            # ops #2057: the real gpg, not the broker shim (see _key_primary_fprs).
+            _gpg = '/usr/bin/gpg' if os.path.exists('/usr/bin/gpg') else 'gpg'
+            r = subprocess.run([_gpg, '--batch', '--homedir', home, '--with-colons', '--show-keys'],
                                input=armored_key, capture_output=True, text=True, timeout=30)
         for line in (r.stdout or '').splitlines():
             f = line.split(':')
