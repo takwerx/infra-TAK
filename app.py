@@ -5597,7 +5597,12 @@ def _key_primary_fprs(armored):
     try:
         with tempfile.TemporaryDirectory() as home:
             os.chmod(home, 0o700)
-            r = subprocess.run(['gpg', '--batch', '--homedir', home, '--with-colons', '--show-keys'],
+            # ops #2057: the real gpg, not the broker shim. A non-root console has the shim first on PATH and the
+            # broker allows `gpg --dearmor` only, so a bare `gpg --homedir ... --show-keys` is denied once
+            # enforcing is on. This is a read-only probe of key bytes on stdin in a private temp dir: it needs no
+            # privilege, so it runs as the console user and the broker allow-list stays as it is.
+            _gpg = '/usr/bin/gpg' if os.path.exists('/usr/bin/gpg') else 'gpg'
+            r = subprocess.run([_gpg, '--batch', '--homedir', home, '--with-colons', '--show-keys'],
                                input=armored, capture_output=True, timeout=30)
     except Exception:
         return None
@@ -5857,7 +5862,9 @@ def _docker_key_fingerprint(armored_key):
     try:
         with _tf.TemporaryDirectory() as home:
             os.chmod(home, 0o700)
-            r = subprocess.run(['gpg', '--batch', '--homedir', home, '--with-colons', '--show-keys'],
+            # ops #2057: the real gpg, not the broker shim (see _key_primary_fprs).
+            _gpg = '/usr/bin/gpg' if os.path.exists('/usr/bin/gpg') else 'gpg'
+            r = subprocess.run([_gpg, '--batch', '--homedir', home, '--with-colons', '--show-keys'],
                                input=armored_key, capture_output=True, text=True, timeout=30)
         for line in (r.stdout or '').splitlines():
             f = line.split(':')
@@ -19384,7 +19391,7 @@ def takserver_two_server_migrate_database_log():
 @app.route('/api/takserver/two-server/migration-database-deb-status', methods=['GET'])
 @login_required
 def takserver_migration_database_deb_status():
-    """Report whether uploads include takserver-database .deb (same dir as deploy/upgrade). Uses dpkg-deb locally; no SSH."""
+    """Report whether uploads include takserver-database .deb (same dir as deploy/upgrade). Uses dpkg-deb locally (or the file name when the console has none); no SSH."""
     uploaded = [f for f in os.listdir(UPLOAD_DIR) if f.endswith('.deb') or f.endswith('.rpm')]
     db_pkg = next((f for f in uploaded if 'database' in f.lower()), '')
     out = {
@@ -46953,6 +46960,10 @@ def _local_deb_control_fields(deb_path):
             return None, None
         if target.lower().endswith('.rpm'):
             return _local_rpm_fields(target)
+        if not shutil.which('dpkg-deb'):
+            # A Rocky/RHEL console has no dpkg-deb but can still hold the .deb for an Ubuntu
+            # database host: read name and version from the file name (ops #2055).
+            return _local_deb_name_fields(target)
         rp = subprocess.run(['dpkg-deb', '-f', target, 'Package'], capture_output=True, text=True, timeout=30)
         rv = subprocess.run(['dpkg-deb', '-f', target, 'Version'], capture_output=True, text=True, timeout=30)
         if rp.returncode != 0 or rv.returncode != 0:
@@ -46962,6 +46973,27 @@ def _local_deb_control_fields(deb_path):
         return (pkg or None, ver or None)
     except Exception:
         return None, None
+
+
+def _local_deb_name_fields(deb_path):
+    """(name, version) from a Debian file name `name_version_arch.deb`, or (None, None).
+
+    Used only when `dpkg-deb` is not on the console (Rocky/RHEL console, Ubuntu database
+    host, ops #2055). takserver-database_5.8-RELEASE104_all.deb -> ("takserver-database",
+    "5.8-RELEASE104"), the same string `dpkg-query` prints on the host. Plain string steps, no
+    regex on an uploaded file name (CodeQL py/polynomial-redos)."""
+    base = os.path.basename(str(deb_path))
+    if not base.lower().endswith('.deb'):
+        return None, None
+    parts = base[:-len('.deb')].split('_')
+    if len(parts) != 3:
+        return None, None
+    name, ver, arch = parts
+    # A Debian file name writes the epoch colon as %3a.
+    ver = ver.replace('%3a', ':').replace('%3A', ':')
+    if not name or not arch or not ver[:1].isdigit() or '.' not in ver:
+        return None, None
+    return name, ver
 
 
 def _local_rpm_fields(rpm_path):
@@ -47002,7 +47034,7 @@ def _validate_fedhub_deb_path(deb_path):
     """True if .deb is the TAK Federation Hub package (dpkg-deb Package contains fed + hub)."""
     pkg, _ver = _local_deb_control_fields(deb_path)
     if not pkg:
-        return False, 'Could not read package name from .deb (dpkg-deb -f). Run upload from a Linux console host.'
+        return False, 'Could not read package name from .deb (dpkg-deb -f, or the file name name_version_arch.deb).'
     pl = pkg.lower()
     if 'fed' in pl and 'hub' in pl:
         return True, None
