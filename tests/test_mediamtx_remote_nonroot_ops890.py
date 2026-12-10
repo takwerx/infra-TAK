@@ -217,6 +217,7 @@ def _drive_remote_deploy_through_step_one(tmp_path, uid):
         'mediamtx_deploy_status': {},
         '_ensure_takwerx_system_user_remote': _stop,   # Step 1b: not under test here
         '_MEDIAMTX_REMOTE_DEPS_SH': _const('_MEDIAMTX_REMOTE_DEPS_SH'),   # Step 1 (ops #892)
+        '_module_stage_dir': lambda cfg, log_fn=None: '/tmp/infratak-stg.TESTSTG0',   # ops #1882
         're': re,
     })
     exec(compile(_src('_run_mediamtx_deploy_remote'), 'app.py', 'exec'), ns)
@@ -283,12 +284,14 @@ def _tmp_copy_targets(fname):
 
 
 @pytest.mark.parametrize('fname', ('_run_mediamtx_deploy_remote', 'mediamtx_recovery'))
-def test_every_tmp_copy_target_is_cleared_first(fname):
-    staging = _const('_MEDIAMTX_REMOTE_STAGING')
-    targets = _tmp_copy_targets(fname)
-    assert targets, f'{fname} copies nothing to /tmp? the test lost its target list'
-    missing = [t for t in targets if t not in staging]
-    assert not missing, f'{fname} copies to {missing} in /tmp but _MEDIAMTX_REMOTE_STAGING does not clear them'
+def test_no_copy_goes_to_a_fixed_tmp_name_any_more(fname):
+    # ops #1882: until then every copy went to a fixed /tmp name and this test checked that
+    # _MEDIAMTX_REMOTE_STAGING cleared each one first. Now the copies go into a private folder
+    # (_module_stage_dir), so a leftover cannot block them; the list stays only to remove what
+    # OLDER versions left behind (test_clear_staging_removes_every_name_as_root below).
+    copies = list(_calls_to(_func(fname), {'_module_copy'}))
+    assert copies, f'{fname} copies nothing? the test lost its target list'
+    assert not _tmp_copy_targets(fname), f'{fname} copies to a fixed /tmp name: {_tmp_copy_targets(fname)}'
 
 
 @pytest.mark.parametrize('fname', ('_run_mediamtx_deploy_remote', 'mediamtx_recovery'))
