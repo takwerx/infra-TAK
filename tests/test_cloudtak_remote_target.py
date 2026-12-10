@@ -238,12 +238,18 @@ def _redeploy_ns(remote_env, env_read_ok=True):
             return (True, remote_env) if env_read_ok else (False, 'ssh: connect timed out')
         return True, ''
 
+    stage = '/tmp/infratak-stg.TESTSTG0'     # ops #1882: the private staging folder on the host
+
     def _scp_to_host(cfg, local, remote):
-        sent[remote] = pathlib.Path(local).read_text()
+        # the redeploy copies into the private folder; the fake files each copy under its old
+        # /tmp name, so these tests stay about what the file holds
+        sent[remote.replace(stage, '/tmp')] = pathlib.Path(local).read_text()
         return True, ''
 
     status = {'running': True}
     ns = {
+        '_module_stage_dir': lambda cfg, log_fn=None: stage,
+        '_module_stage_release': lambda cfg: None,
         '_open_secret_w': _OPEN_SECRET_W['_open_secret_w'],
         'os': __import__('os'), 'shutil': shutil, 'tempfile': __import__('tempfile'),
         'datetime': __import__('datetime').datetime, 'subprocess': subprocess,

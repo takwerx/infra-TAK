@@ -208,7 +208,11 @@ def _refresh_fn(remote_sha, scp_ok=True):
     def scp(cfg, local, remote, timeout=120):
         scps.append((local, remote))
         return scp_ok, ''
-    ns = {'os': os, 'hashlib': hashlib, 'BASE_DIR': str(REPO), '_ssh_probe': probe, '_scp_to_host': scp}
+    stage_src = re.search(r'^def _s1_stage_health_agent\(.*?(?=^def )', APP, re.S | re.M).group(0)
+    ns = {'os': os, 'hashlib': hashlib, 'BASE_DIR': str(REPO), '_ssh_probe': probe, '_scp_to_host': scp,
+          '_module_stage_dir': lambda cfg, log=None: '/tmp/infratak-stg.AbCd1234',      # ops #1882
+          '_module_stage_release': lambda cfg: None}
+    exec(compile(stage_src, 'app.py:stage', 'exec'), ns)
     exec(compile(src, 'app.py:refresh', 'exec'), ns)
     return ns['_refresh_health_agent_on_server_one'], cmds, scps
 
