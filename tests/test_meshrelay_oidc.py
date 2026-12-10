@@ -395,3 +395,46 @@ def test_the_settings_keys_are_declared():
     src = (REPO / 'modules/meshrelay.py').read_text(encoding='utf-8')
     decl = src[src.index("'settings_keys':"):]
     assert 'OIDC_KEY, OIDC_AUTO_KEY]' in decl[:300]
+
+
+# ── the shipped pin: Update from v4.15.0, then Rollback ───────────────────────────────────────
+
+def test_update_from_v4150_to_the_pin_sets_both_up_and_rollback_leaves_lines_v4150_ignores(monkeypatch):
+    """The pin is v4.16.0, the first release with the directory sync and sign-on. An Update from
+    v4.15.0 saves the account files, writes both sets of unit lines, and records v4.15.0 as the
+    version to go back to. Rollback puts the account files back and leaves the unit alone: v4.15.0
+    reads no MESHRELAY_DIRECTORY_* variable, and its sign-on needs MESHRELAY_OIDC_CLIENT_SECRET,
+    which the unit never has (only the _FILE path v4.16.0 reads), so it logs that SSO is incomplete
+    and keeps the password login (MeshRelayServer oidc.go at v4.15.0, oidcConfigFromEnv)."""
+    assert M.RELEASE['tag'] == 'v4.16.0'           # the shipped pin, not a test pin
+    monkeypatch.setattr(M, '_active', lambda ctx: True)
+    monkeypatch.setattr(M, 'web_up', lambda timeout=5: True)
+    monkeypatch.setattr(M, 'time', D.types.SimpleNamespace(sleep=lambda s: None))
+    monkeypatch.setattr(M, '_selinux_enforcing', lambda: False)
+    box = OrgBox(D._web_tar())
+    box.files[M.CONFIG_PATH] = [M.seed_config_text(), 'ptt', 0o600]
+    monkeypatch.setitem(M.RELEASE, 'assets', {'amd64': ('ptt-server-linux', D.hashlib.sha256(D.GOOD_BIN).hexdigest())})
+    monkeypatch.setitem(M.RELEASE, 'web', ('web.tar.gz', D.hashlib.sha256(box.web).hexdigest()))
+    box.settings['meshrelay'] = {'tag': 'v4.15.0', 'arch': 'amd64'}
+    box.files[M.UNIT_PATH] = [M.unit_text(), 'root', 0o644]
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: True)
+    r = M.update(box.ctx(), plog=lambda m: None)
+    assert r.get('success'), r
+    assert box.settings['meshrelay']['tag'] == 'v4.16.0' and box.settings['meshrelay']['previous'] == 'v4.15.0'
+    assert len(_oidc_env(box.unit())) == 5 and len(D._env(box.unit())) == 2
+    cmds = box.cmds()
+    saved = [e for e in cmds if e[:2] == ['cp', '-P'] and e[-1].startswith(M.DATA_BACKUP + '/')]
+    swap = cmds.index(['cp', next(e[1] for e in cmds if e[:1] == ['cp'] and e[-1] == M.BIN_PATH
+                                  and e[1] != M.BACKUP_DIR + '/ptt-server'), M.BIN_PATH])
+    assert {e[-1].rsplit('/', 1)[1] for e in saved} == set(M.DATA_BACKUP_FILES)
+    assert max(cmds.index(e) for e in saved) < swap, 'the account files are saved before the swap'
+    unit_after_update = box.unit()
+    box.events.clear()
+    M.rollback(box.ctx(), plog=lambda m: None)
+    assert box.settings['meshrelay']['tag'] == 'v4.15.0'
+    restored = [e for e in box.cmds() if e[:2] == ['mv', '-f'] and e[-1].startswith(M.DATA_DIR + '/')]
+    assert {e[-1].rsplit('/', 1)[1] for e in restored} == set(M.DATA_BACKUP_FILES)
+    assert box.unit() == unit_after_update
+    assert not [ln for ln in box.unit().splitlines() if ln.startswith('Environment=MESHRELAY_OIDC_CLIENT_SECRET=')]
+    assert 'MESHRELAY_DIRECTORY_SYNC' not in box.unit()
