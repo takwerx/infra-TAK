@@ -15,3 +15,10 @@ ATAK colors with the user's team color at runtime. We multiplied it by **Cyan** 
 ATAK's own default team color (`call_sign_preference.xml`, `locationTeam`
 `android:defaultValue="Cyan"`) — and re-encoded it as 8-bit RGBA. The alpha channel
 and the luminance structure (outline ring, figure silhouette) are unchanged.
+
+## `wazuh-threat-intelligence.svg` and `wazuh-server-memory-alt.svg`
+
+The **`threat_intelligence`** (Wazuh agent) and **`memory_alt`** (Wazuh server) icons from
+Google's [Material Symbols](https://fonts.google.com/icons) (Outlined, weight 400), licensed
+**Apache-2.0**. Only the fill colour was added (`#3b82f6`, the console accent). They are the
+icons AJ picked for the two Wazuh modules (ops #1421, Dec 9, 2026).
