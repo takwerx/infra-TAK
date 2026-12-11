@@ -15691,8 +15691,9 @@ def _rollback_redis_hazard(console_dir, ref, label, compose_image, seen_version)
     ops #1306 / #1330: before 10.4.9 a floating redis tag (alpine, latest, 8) was pinned back to
     the pin with no look at the version it really ran. The older release does that again after the
     rollback, and a redis that ran something newer cannot read the dump it saved ("Can't handle
-    RDB format version"): redis crash-loops and Authentik sign-in stops. The older code cannot be
-    changed, so say it first. `compose_image`: the redis `image:` of ~/authentik/docker-compose.yml
+    RDB format version"): redis crash-loops. ops #2071: on Authentik 2026.8.7 sign-in kept working
+    while redis looped (server and worker stayed up), but a restart of Authentik was not tried, so
+    the words say "may fail", never "would fail". The older code cannot be changed, so say it first. `compose_image`: the redis `image:` of ~/authentik/docker-compose.yml
     ('' when there is none); `seen_version`: REDIS_VERSION of the running container ('' unknown)."""
     if _console_release_app_has(console_dir, ref, 'def _authentik_redis_seen_version(') is not False:
         return ''              # that release looks at the version first (True), or git cannot say (None)
@@ -15713,8 +15714,9 @@ def _rollback_redis_hazard(console_dir, ref, label, compose_image, seen_version)
         return ''
     return (f'Authentik redis on this server runs {".".join(sv.groups())} on the floating tag "{tag}". '
             f'{label} sets a floating redis back to {older_tag}, which '
-            f'cannot read what {".".join(sv.groups())} saved, so redis would stop and Authentik '
-            'sign-in would fail until you press Update Now again.')
+            f'cannot read what {".".join(sv.groups())} saved, so redis would keep stopping and '
+            'restarting until you press Update Now again. Authentik sign-in may fail if Authentik '
+            'restarts before then.')
 
 
 def _rollback_redis_hazard_here(console_dir, ref, label):
