@@ -48,6 +48,14 @@ def _load(name, path):
 
 B = _load('takwerx_broker_ops1421', 'broker/takwerx_broker.py')
 
+
+@pytest.fixture(autouse=True)
+def _wazuh_switched_on(monkeypatch):
+    """Wazuh is hidden in a release until the whole module is done (AJ, Dec 10, 2026, ops #1421),
+    so the broker refuses its ops by default. These tests check the ops themselves: switch on.
+    The hidden-by-default behaviour is in test_unreleased_modules_ops1421.py."""
+    monkeypatch.setenv('INFRATAK_UNRELEASED_MODULES', 'wazuh,wazuh_server')
+
 # The table Security posted on ops #1422 (Fri Nov 27, 2026). Copied here on purpose: a pin
 # that moves must be a reviewed change, not a quiet edit in one file.
 SECURITY_TABLE = {

@@ -7397,6 +7397,34 @@ def _wazuh_clean_pem(pem):
     return clean, ''
 
 
+# ── Unreleased modules (AJ, Thu Dec 10, 2026, ops #1421: "not releasing wazuh until it is
+# complete"). Twin of modules/__init__.py unreleased_enabled(): the console hides the Wazuh
+# pages and routes, and the broker refuses the two Wazuh ops, until a developer switches them on
+# with .config/unreleased_modules (or INFRATAK_UNRELEASED_MODULES). Any read problem means hidden.
+UNRELEASED_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               '.config', 'unreleased_modules')
+
+
+def _unreleased_enabled(name, path=None, environ=None):
+    env = os.environ if environ is None else environ
+    try:
+        if name in [x.strip() for x in str(env.get('INFRATAK_UNRELEASED_MODULES', '')).split(',')]:
+            return True
+        with open(path or UNRELEASED_FILE, encoding='utf-8') as fh:
+            for line in fh:
+                if line.split('#', 1)[0].strip() == name:
+                    return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _check_unreleased(op, name):
+    if not _unreleased_enabled(name):
+        raise Denied(f'{op}: this module is not released yet, so it is switched off '
+                     f'(ops #1421). A developer can turn it on in .config/unreleased_modules')
+
+
 def _check_wazuh_agent(req):
     action = req.get('action')
     if action not in _WAZUH_ACTIONS:
@@ -10513,8 +10541,10 @@ def _evaluate(req):
         elif op == 'caddy_reload':
             _check_caddy_reload(req)        # ops #814
         elif op == 'wazuh_agent':
+            _check_unreleased('wazuh_agent', 'wazuh')           # hidden until the module is done
             _check_wazuh_agent(req)         # ops #1421
         elif op == 'wazuh_server':
+            _check_unreleased('wazuh_server', 'wazuh_server')   # hidden until the module is done
             _check_wazuh_server(req)        # ops #1421 phase 2a
         elif op == 'access_harden':
             _check_access_harden(req)       # ops #1103 wave 2

@@ -10,6 +10,7 @@ Deliberately plain dicts + functions: no class hierarchies, no DI framework.
 Third-party imports (flask, werkzeug) are lazy so `import modules` stays clean
 on a bare interpreter (smoke.py / acceptance checks run without the venv).
 """
+import os
 import threading
 from datetime import datetime
 
@@ -21,6 +22,36 @@ _JOBS = {}
 _LOCKS = {}
 
 _CTX = None
+
+# Modules that are merged but not finished: they stay hidden in every release until every
+# phase is done and the whole module has its own T&E (AJ, Thu Dec 10, 2026, ops #1421:
+# "we are not releasing wazuh until it complete"). Keyed by module FILE name. A hidden module
+# is imported but never registered: no page, no menu entry, no deploy or other route, no
+# card on the home page, no entry in the update-pending table, no uninstall step.
+# A developer turns one on with the file .config/unreleased_modules (one name per line, "#"
+# comments) or the env var INFRATAK_UNRELEASED_MODULES (comma list). Default: all hidden.
+UNRELEASED = ('wazuh', 'wazuh_server')
+UNRELEASED_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               '.config', 'unreleased_modules')
+
+
+def unreleased_enabled(name, path=None, environ=None):
+    """True only when `name` is released, or a developer switched it on. Any problem reading
+    the switch means hidden (fail closed)."""
+    if name not in UNRELEASED:
+        return True
+    env = os.environ if environ is None else environ
+    try:
+        if name in [x.strip() for x in str(env.get('INFRATAK_UNRELEASED_MODULES', '')).split(',')]:
+            return True
+        with open(path or UNRELEASED_FILE, encoding='utf-8') as fh:
+            for line in fh:
+                if line.split('#', 1)[0].strip() == name:
+                    return True
+    except (OSError, ValueError):
+        pass
+    return False
+
 
 _REQUIRED_FIELDS = ('key', 'name', 'description', 'icon', 'route', 'template',
                     'priority', 'detect', 'deploy', 'uninstall', 'control_map')
@@ -355,6 +386,8 @@ def load_all(ctx):
     for _finder, name, _ispkg in sorted(pkgutil.iter_modules(__path__), key=lambda t: t[1]):
         mod = importlib.import_module(f'{__name__}.{name}')
         if hasattr(mod, 'register'):
+            if not unreleased_enabled(name):
+                continue
             mod.register(ctx)
             loaded.append(name)
     return loaded
