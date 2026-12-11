@@ -344,16 +344,38 @@ def uninstall_module(key, log_fn=None, params=None):
     return result
 
 
+# Modules that are built but not finished. They are imported (so their code stays in the
+# tree and under test) but NOT registered: no page, no route, no nav entry, no card, no
+# deploy button, no update row, no start-up step. AJ, Thu Dec 10, 2026 (ops #2041): "we are
+# not releasing wazuh until it complete". Wazuh ships when every phase is done, with its own
+# full T&E; that change removes the module names from this tuple.
+HIDDEN_UNTIL_COMPLETE = ('wazuh', 'wazuh_server')
+PREVIEW_MARKER = 'wazuh-preview'   # file in the config folder: a dev box opts in to see them
+
+
+def _preview_on(ctx):
+    """True when the dev-box marker file exists in the console's config folder."""
+    import os
+    try:
+        return os.path.isfile(os.path.join((ctx or {}).get('CONFIG_DIR') or '', PREVIEW_MARKER))
+    except Exception:
+        return False
+
+
 def load_all(ctx):
     """Import every module file in this package (deterministic, sorted) and call
-    its register(ctx). Called once from the bottom of app.py."""
+    its register(ctx). Called once from the bottom of app.py. Modules named in
+    HIDDEN_UNTIL_COMPLETE are imported only, unless the preview marker file is set."""
     global _CTX
     _CTX = ctx
     import importlib
     import pkgutil
     loaded = []
+    preview = _preview_on(ctx)
     for _finder, name, _ispkg in sorted(pkgutil.iter_modules(__path__), key=lambda t: t[1]):
         mod = importlib.import_module(f'{__name__}.{name}')
+        if name in HIDDEN_UNTIL_COMPLETE and not preview:
+            continue
         if hasattr(mod, 'register'):
             mod.register(ctx)
             loaded.append(name)
