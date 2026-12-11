@@ -92903,8 +92903,8 @@ def _tak_api_restart_due(st, must_restart, since=None):
     """ops #1039 / #1611: may the heal restart only TAK's API process now? Native TAK only, never when
     TAK itself must restart, and once per episode (an episode starts at `https_broken_since`).
     `since` = that start, or now when there is none yet."""
-    if _tak_is_container() or must_restart:
-        return False
+    if _tak_is_container() or must_restart or _tak_unit_not_found('takserver-api'):
+        return False       # ops #2065: an RPM TAK has no takserver-api unit
     if since is None:
         since = float(st.get('https_broken_since') or 0) or time.time()
     return float((load_settings().get('tak_ldap_recycle') or {}).get('https_api_restart_epoch') or 0) < since
@@ -93191,7 +93191,8 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
         # at most once per `_TAK_MESSAGING_RESTART_GAP_S` (shared with the 1-minute groupless-client check).
         # If it helped, the HTTPS check below still runs. A Docker TAK, a changed LDAP credential and a
         # restart that can't be done (no such unit) keep the old full restart.
-        if verdict == 'broken' and not _tak_is_container() and not must_restart:
+        if (verdict == 'broken' and not _tak_is_container() and not must_restart
+                and not _tak_unit_not_found('takserver-messaging')):
             claimed, ago = _tak_messaging_restart_claim()
             prev = ago
             if not claimed:
@@ -93935,6 +93936,21 @@ _TAK_GROUPLESS_FUTILE_S = 21600
 _tak_groupless = {'tak_start': None, 'seen': {}, 'dropped': {}, 'refused': set()}
 
 
+def _tak_unit_not_found(unit):
+    """ops #2065 (nuc, Thu Dec 10): True only when systemd says this unit does not exist at all.
+    A TAK Server .deb (Ubuntu, ARM) has one unit per process (takserver-messaging, takserver-api, ...,
+    made from /etc/init.d). The RPM (Rocky, RHEL) has ONE unit, `takserver.service`, that starts every
+    process from one shell line, so `systemctl restart takserver-messaging` fails there with "Unit
+    takserver-messaging.service not found". `systemctl show` is read-only and needs no sudo. Anything
+    else (loaded, masked, an error, a timeout, no systemctl) is False: the caller keeps its old behaviour."""
+    try:
+        r = subprocess.run(['systemctl', 'show', '-p', 'LoadState', '--value', f'{unit}.service'],
+                           capture_output=True, text=True, timeout=15)
+    except Exception:
+        return False
+    return r.returncode == 0 and (r.stdout or '').strip() == 'not-found'
+
+
 def _tak_messaging_only_restart(plog, tag):
     """ops #1039: restart ONLY TAK's messaging process (native install: `systemctl restart
     takserver-messaging`) and wait for 8089 to accept connections again. Phones reconnect by
@@ -94049,8 +94065,8 @@ def _tak_futile_skip(entry, now, tak_start):
 def _tak_messaging_alert(plog, kind, detail, minutes_ago=None):
     """ops #1039: Guard Dog email in plain words, one per action. kind: 'restarted' (only TAK's
     messaging process was restarted), 'limited' (the one restart per 30 min was used, nothing done),
-    'failed' (the restart failed), 'docker' (a Docker TAK cannot restart messaging alone). 'limited',
-    'failed' and 'docker' go out at most hourly. Activity log line always; email when a recipient is
+    'failed' (the restart failed), 'docker' (a Docker TAK cannot restart messaging alone), 'oneunit' (an
+    RPM TAK is one service: same, ops #2065). 'limited', 'failed', 'docker' and 'oneunit' go out at most hourly. Activity log line always; email when a recipient is
     set. Never raises."""
     when = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
     if kind != 'restarted':
@@ -94097,6 +94113,12 @@ def _tak_messaging_alert(plog, kind, detail, minutes_ago=None):
                     f"phone still has no groups. Guard Dog did not restart TAK Server.\n\nOpen the TAK Server "
                     f"page and restart TAK Server. If phones still have no groups after that, open the Authentik "
                     f"page and check the LDAP outpost.\n\nDetail: {detail}\n\nConsole: {ident}\n\n— Guard Dog")
+        elif kind == 'oneunit':
+            subj = f"⚠ A phone has no groups: TAK Server needs a restart ({ident})"
+            body = (f"A phone is connected with no groups, and dropping its connection did not help. This TAK "
+                    f"Server install runs as one service, so Guard Dog cannot restart only its messaging part "
+                    f"and did not restart anything.\n\nOpen the TAK Server page and restart TAK Server.\n\n"
+                    f"Detail: {detail}\n\nConsole: {ident}\n\n— Guard Dog")
         elif kind == 'docker':
             subj = f"⚠ A phone has no groups: TAK Server needs a restart ({ident})"
             body = (f"A phone is connected with no groups, and dropping its connection did not help. This TAK "
@@ -94224,6 +94246,12 @@ def _tak_groupless_escalate(plog, stuck):
     if _tak_is_container():
         plog(f"  ✗ {tag}: {detail}. A Docker TAK has no separate messaging process: nothing restarted, alert sent")
         _tak_messaging_alert(plog, 'docker', detail)
+        return 'alert'
+    if _tak_unit_not_found('takserver-messaging'):
+        # ops #2065: an RPM TAK (Rocky, RHEL) has one service for every process: nothing to restart alone.
+        plog(f"  ✗ {tag}: {detail}. This TAK Server runs as one service (no takserver-messaging.service), so its "
+             f"messaging process cannot be restarted alone: nothing restarted, alert sent")
+        _tak_messaging_alert(plog, 'oneunit', detail)
         return 'alert'
     if not _tak_ldap_recycle_lock.acquire(blocking=False):
         return None               # the LDAP outage heal is working on TAK right now: it owns this
