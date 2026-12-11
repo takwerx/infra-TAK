@@ -5820,7 +5820,13 @@ def _reconcile_access(ctx, inst, plog):
     _reconcile_roster(ctx, inst, plog)
     # ⚠️ Idempotent, and the only route by which a provider created with the
     # wrong hostname is ever corrected — see the function.
-    _reconcile_provider_host(ctx, inst, plog)
+    #
+    # ⚠️ **And the route by which a missing one is made (ops #2076).** ATLAS
+    # deployed before Authentik was installed has no application or provider in
+    # Authentik, and Authentik's install does not know about ATLAS. The console
+    # then answered 404 after sign-in until the operator pressed Deploy again.
+    if _reconcile_provider_host(ctx, inst, plog) == 'missing':
+        _register_missing_console(ctx, inst, plog)
 
 
 def _reassert_mfa(ctx, plog):
@@ -5906,8 +5912,7 @@ def _reconcile_provider_host(ctx, inst, plog):
         results = json.loads(_urlreq.urlopen(req, timeout=10).read().decode())
         found = [r for r in results.get('results', []) if r.get('name') == name]
         if not found:
-            plog('  ⚠ Authentik has no provider "%s" — redeploy ATLAS to '
-                 'register the console' % name)
+            plog('  ⚠ Authentik has no provider "%s"' % name)
             return 'missing'
         provider = found[0]
         have = (provider.get('external_host') or '').rstrip('/')
@@ -5930,6 +5935,58 @@ def _reconcile_provider_host(ctx, inst, plog):
         plog('  ⚠ Could not check the Authentik provider hostname: %s'
              % str(exc)[:80])
         return 'failed'
+
+
+def _register_missing_console(ctx, inst, plog):
+    """Register this deployment's console with Authentik when Authentik has none.
+
+    Returns True when the provider is there afterwards. Never raises: an update
+    must not fail over it.
+
+    ⚠️ **ops #2076, found on a box test.** ATLAS was deployed first, Authentik
+    second. Deploy's last step registers the console only when Authentik is
+    there, and Authentik's install does not go back to ATLAS, so the console
+    vhost grew its forward_auth block with nothing behind it: the outpost had no
+    provider for the host and answered 404 after every sign-in. Pressing Deploy
+    again was the only way out, which an operator will not guess. Update is the
+    press they already make, and it is the one that repairs the rest of the
+    Authentik side (`_reconcile_access`).
+
+    ⚠️ **Same call, same arguments as deploy's last step**, so what this makes
+    is what a deploy would have made, group and MFA binding included. It is
+    reached only when the provider is *missing*: a provider that is there, even
+    one a hand edit changed, is `_reconcile_provider_host`'s and is never
+    rewritten here. A box with no Authentik, no token or no host never gets here
+    (`skipped` / `failed`, not `missing`).
+    """
+    try:
+        settings = ctx['load_settings']()
+        host = deployment_identity(ctx, inst, settings)['host']
+        token = _authentik_token(ctx, settings)
+        if not host or not token:
+            return False
+        plog('  Registering the console with Authentik...')
+        ensure_authentik_app(ctx, host, token, plog=plog, settings=settings,
+                             inst=inst)
+        # Same order as deploy: the group, then what is scoped to it, then MFA
+        # on the new application, then the vhost that now has something behind it.
+        _reconcile_agency_group(ctx, inst, plog)
+        _reconcile_roster(ctx, inst, plog)
+        _reassert_mfa(ctx, plog)
+        ctx['generate_caddyfile'](ctx['load_settings']())
+        ctx['_caddy_reload'](plog)
+        # Asked again rather than assumed: `ensure_authentik_app` reports its
+        # own failures as lines and still returns True.
+        if _reconcile_provider_host(ctx, inst, lambda _m: None) in ('ok', 'fixed'):
+            plog('  ✓ The console is registered. Sign in with an Authentik '
+                 'administrator account.')
+            return True
+        plog('  ⚠ The console could not be registered with Authentik. Press '
+             'Deploy on this page to try again.')
+    except Exception as exc:
+        plog('  ⚠ Could not register the console with Authentik: %s'
+             % str(exc)[:80])
+    return False
 
 
 def _reconcile_signed_identity(ctx, inst, plog, regenerate=False):
