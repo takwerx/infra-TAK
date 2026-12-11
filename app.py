@@ -62067,11 +62067,33 @@ def cloudtak_bootstrap_channels_fix_api():
                     'after': _tak_bootstrap_channel_state()})
 
 
+def _cloudtak_deploy_domain_problem(settings):
+    """ops #2074: '' when CloudTAK has a domain to run under, else the sentence that tells the operator why Deploy is refused.
+
+    With no domain the env points the browser at http://<ip>:5000, and TAK Server's certificate on 8446 is
+    self-signed. CloudTAK (Node) refuses it (SELF_SIGNED_CERT_IN_CHAIN), so its first-run setup and every
+    sign-in fail while the console says "CloudTAK is running and ready". A domain is the same test the remote
+    port guard uses (_remote_cloudtak_guard_ports): the main name, or all three CloudTAK names set by hand.
+    """
+    if (settings.get('fqdn') or '').strip():
+        return ''
+    if all((_get_service_domain(settings, k) or '').strip()
+           for k in ('cloudtak_map', 'cloudtak_tiles', 'cloudtak_video')):
+        return ''
+    return ('CloudTAK needs a domain name and a trusted certificate. This box has no domain, so CloudTAK '
+            'could not sign anyone in. Nothing was changed. Set up your domain on the Caddy SSL page, '
+            'then press Deploy again.')
+
+
 @app.route('/api/cloudtak/deploy', methods=['POST'])
 @login_required
 def cloudtak_deploy_api():
     data = request.get_json() or {}
     settings = load_settings()
+    # ops #2074: refuse before anything is saved or started (same for a local and a remote target)
+    _no_domain = _cloudtak_deploy_domain_problem(settings)
+    if _no_domain:
+        return jsonify({'success': False, 'error': _no_domain}), 400
     cfg = _get_cloudtak_deployment_config(settings)
     if isinstance(data.get('config'), dict):
         cfg = _normalize_cloudtak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
@@ -81088,6 +81110,8 @@ window.startDeploy = function() {
     if (d.error) {
       document.getElementById("deploy-log-dyn").textContent = "Error: " + d.error;
       document.getElementById("deploy-btn").disabled = false;
+      // ops #2074: a refused Deploy started nothing, so the "deploy in progress" banner must not stay
+      if (banner) { banner.className = "status-banner stopped"; banner.textContent = "CloudTAK was not deployed: " + d.error; }
     } else {
       window.pollLog(null);
     }
