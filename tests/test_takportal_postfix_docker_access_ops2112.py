@@ -122,6 +122,41 @@ def test_errors_never_raise(tmp_path):
 def test_push_opens_the_door_only_for_the_host_postfix_path():
     body = _cut('_takportal_push_settings')
     assert '_ensure_host_postfix_open_to_docker' in body
-    assert "SMTP_HOST') == 'host.docker.internal'" in body
+    assert "_portal_email_settings(settings).get('SMTP_HOST') == 'host.docker.internal'" in body
+    # the merged settings are JSON text (found on the box, test12): never call .get on them
+    assert "_merged.get(" not in body
     # the door opens before the file is written to the container
     assert body.index('_ensure_host_postfix_open_to_docker') < body.index('_takportal_write_settings_json')
+
+
+def _run_push(settings):
+    """Run the real _takportal_push_settings with fakes; the merged settings are JSON TEXT, as on a box."""
+    seen = []
+    ns = {'_takportal_web_running': lambda: True, 'load_settings': lambda: settings,
+          '_takportal_merged_settings_json': lambda s: '{"SMTP_HOST": "x"}',
+          'TakPortalSettingsUnreadable': type('E', (Exception,), {}),
+          '_takportal_write_settings_json': lambda m, plog=None: (seen.append('write') or (True, '')),
+          '_takportal_restart': lambda: True,
+          '_ensure_host_postfix_open_to_docker': lambda log=None: seen.append('open'),
+          '_portal_email_settings': None}
+    exec(_cut('_portal_email_settings'), ns)
+    exec(_cut('_takportal_push_settings'), ns)
+    assert ns['_takportal_push_settings'](plog=lambda m: seen.append('LOG ' + m)) is True
+    return seen
+
+
+RELAY = {'relay_host': 'r.example.org', 'relay_port': '587', 'smtp_user': 'u', 'smtp_pass': 'p',
+         'from_addr': 'a@example.org', 'from_name': 'TAK'}
+
+
+def test_push_with_an_on_box_portal_opens_the_door_before_writing():
+    seen = _run_push({'email_relay': RELAY})
+    assert [x for x in seen if not x.startswith('LOG')] == ['open', 'write']
+    assert not [x for x in seen if x.startswith('LOG takportal settings push error')]
+
+
+@pytest.mark.parametrize('settings', [{}, {'email_relay': RELAY, 'takportal_deployment': {'target_mode': 'remote'}}],
+                         ids=['no-relay', 'remote-portal'])
+def test_push_leaves_the_firewall_alone_when_the_portal_does_not_use_host_postfix(settings):
+    seen = _run_push(settings)
+    assert 'open' not in seen and 'write' in seen

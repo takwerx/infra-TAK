@@ -54962,7 +54962,7 @@ def _takportal_push_settings(plog=None, restart=True):
         except TakPortalSettingsUnreadable as e:
             _log(f"  takportal settings push skipped: {e}")
             return False
-        if _merged.get('EMAIL_ENABLED') == 'true' and _merged.get('SMTP_HOST') == 'host.docker.internal':
+        if _portal_email_settings(settings).get('SMTP_HOST') == 'host.docker.internal':
             _ensure_host_postfix_open_to_docker(_log)   # ops #2112
         ok, err = _takportal_write_settings_json(_merged, plog=_log)
         if not ok:
