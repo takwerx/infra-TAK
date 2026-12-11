@@ -398,3 +398,75 @@ def test_iptables_present_installs_nothing():
 def test_iptables_that_cannot_be_installed_means_no_return_routes():
     ok, installed = _ensure(False, False)
     assert ok is False and installed == [['iptables']]
+
+
+# ── the console must not list the mangle table (its broker allows no iptables) ──
+# CI (tests/test_broker_escapes_ops645.py) refused `iptables -t mangle -S` in app.py. The
+# return-route script itself says whether its rules are in, in a state file the console reads.
+
+FAKE_IPTABLES = r'''#!/bin/sh
+# Fake iptables for the test: keeps the rules in $FAKE_RULES. Handles -t T -C/-A/-D/-S.
+[ "$1" = "-t" ] && shift 2
+act="$1"; shift
+case "$act" in
+  -C) grep -qxF -- "$*" "$FAKE_RULES" ;;
+  -A) echo "$*" >> "$FAKE_RULES" ;;
+  -D) grep -vxF -- "$*" "$FAKE_RULES" > "$FAKE_RULES.n"; mv "$FAKE_RULES.n" "$FAKE_RULES" ;;
+  -S) cat "$FAKE_RULES" ;;
+esac
+'''
+
+
+def _run_script(conf_ns, tmp_path, verb, fake_iptables=FAKE_IPTABLES):
+    bindir = tmp_path / 'bin'
+    bindir.mkdir(exist_ok=True)
+    for name, body in (('iptables', fake_iptables), ('ip', '#!/bin/sh\nexit 0\n'), ('sysctl', '#!/bin/sh\nexit 0\n')):
+        (bindir / name).write_text(body)
+        (bindir / name).chmod(0o755)
+    state = tmp_path / 'ok'
+    rules = tmp_path / 'rules'
+    rules.touch()
+    script = tmp_path / 'rr.sh'
+    text = conf_ns['_CONN_RETURN_ROUTES_SCRIPT']
+    assert 'STATE=/run/takwerx-relay-return-routes.ok' in text
+    script.write_text(text.replace('STATE=/run/takwerx-relay-return-routes.ok', 'STATE=%s' % state))
+    env = {'PATH': '%s:/usr/bin:/bin' % bindir, 'FAKE_RULES': str(rules)}
+    r = subprocess.run(['/bin/sh', str(script), verb], env=env, capture_output=True, text=True)
+    return r, state, rules, script, env
+
+
+def test_script_up_writes_the_state_file_only_when_all_five_rules_are_in(conf_ns, tmp_path):
+    r, state, rules, script, env = _run_script(conf_ns, tmp_path, 'up')
+    assert r.returncode == 0
+    assert state.read_text().strip() == 'ok' and oct(state.stat().st_mode & 0o777) == '0o644'
+    assert len(rules.read_text().splitlines()) == 5
+    # down removes the rules and the state file; a second down is quiet
+    d = subprocess.run(['/bin/sh', str(script), 'down'], env=env, capture_output=True, text=True)
+    assert d.returncode == 0 and not state.exists() and rules.read_text().strip() == ''
+
+
+def test_script_up_leaves_no_state_file_when_iptables_cannot_add_the_rules(conf_ns, tmp_path):
+    broken = '#!/bin/sh\n[ "$3" = "-S" ] || [ "$4" = "-S" ] && exit 0\nexit 1\n'
+    r, state, rules, script, env = _run_script(conf_ns, tmp_path, 'up', fake_iptables=broken)
+    assert r.returncode == 0, 'the tunnel must still come up'
+    assert not state.exists()
+
+
+def test_return_routes_live_never_calls_iptables_and_reads_the_state_file(tmp_path):
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append(list(cmd))
+        out = {'rule': 'lookup 5959', 'route': 'default dev wg0'}
+        key = 'rule' if 'rule' in cmd else 'route'
+        return type('R', (), {'stdout': out[key], 'returncode': 0})()
+
+    state = tmp_path / 'ok'
+    ns = _ns({'_conn_return_routes_live', '_CONN_RETURN_ROUTES_STATE'},
+             subprocess=type('S', (), {'run': staticmethod(run)}),
+             _sudo_wrap=lambda c: list(c), _CONN_WG_IF='wg0')
+    ns['_CONN_RETURN_ROUTES_STATE'] = str(state)
+    assert ns['_conn_return_routes_live']()[0] is False, 'no state file: rules not in'
+    state.write_text('ok\n')
+    assert ns['_conn_return_routes_live']() == (True, '')
+    assert seen and not any('iptables' in c for c in seen), 'the broker allows no iptables call from the console'

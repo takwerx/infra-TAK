@@ -20662,6 +20662,7 @@ def _conn_gen_box_keypair():
 # script that wg-quick runs; the script never fails the tunnel (a missing iptables must
 # not take a CGNAT box offline), the console checks the result instead.
 _CONN_RETURN_ROUTES_PATH = '/usr/local/sbin/takwerx-relay-return-routes'
+_CONN_RETURN_ROUTES_STATE = '/run/takwerx-relay-return-routes.ok'
 _CONN_RETURN_ROUTES_SCRIPT = r'''#!/bin/sh
 # takwerx-relay-return-routes (ops #2095), written by infra-TAK. Run by wg-quick PostUp/PostDown.
 # Replies to clients that reached this box through the relay go back into the tunnel.
@@ -20670,6 +20671,7 @@ MARK=0x990000
 MASK=0xff0000
 TABLE=5959
 TUN=172.31.99.0/24
+STATE=/run/takwerx-relay-return-routes.ok
 mt() { iptables -t mangle "$@"; }
 add() { mt -C "$@" 2>/dev/null || mt -A "$@"; }
 del() { while mt -C "$@" 2>/dev/null; do mt -D "$@"; done; }
@@ -20687,8 +20689,13 @@ up)
     add PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j CONNMARK --save-mark --nfmask $MASK --ctmask $MASK
     add PREROUTING ! -i $IF -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
     add OUTPUT -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    # The console cannot list the mangle table (its broker allows no iptables), so this script
+    # says whether all five rules are in: /run/takwerx-relay-return-routes.ok, or nothing.
+    rm -f "$STATE"
+    [ "$(mt -S 2>/dev/null | grep -c -E "restore-mark|save-mark|set-xmark $MARK")" -ge 5 ] && echo ok > "$STATE" && chmod 644 "$STATE"
     ;;
 down)
+    rm -f "$STATE"
     del OUTPUT -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
     del PREROUTING ! -i $IF -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
     del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j CONNMARK --save-mark --nfmask $MASK --ctmask $MASK
@@ -21416,13 +21423,12 @@ def _conn_return_routes_live():
                                text=True, timeout=8).stdout
         route = subprocess.run(_sudo_wrap(['ip', '-4', 'route', 'show', 'table', '5959']),
                                capture_output=True, text=True, timeout=8).stdout
-        mangle = subprocess.run(_sudo_wrap(['iptables', '-t', 'mangle', '-S']),
-                                capture_output=True, text=True, timeout=8).stdout
     except Exception as ex:
         return False, 'Could not read the return routes: %s' % str(ex)[:120]
     if 'lookup 5959' not in rules or 'dev %s' % _CONN_WG_IF not in route:
         return False, 'The return route is not in place on this box.'
-    if mangle.count('CONNMARK') < 5:
+    # The script writes this file only when all five connection-mark rules are in the mangle table.
+    if not os.path.exists(_CONN_RETURN_ROUTES_STATE):
         return False, 'The connection-mark rules are not in place on this box (is iptables installed?).'
     return True, ''
 
