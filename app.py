@@ -56442,20 +56442,43 @@ def takportal_uninstall():
     return jsonify({'success': True, 'steps': steps})
 
 def _portal_email_settings(settings):
-    """Build TAK Portal email settings from the Email Relay config if deployed."""
+    """Build TAK Portal email settings from the Email Relay config if deployed.
+
+    GH #1048: a TAK Portal on this box sends through host Postfix (host.docker.internal:25, no
+    login), the same way Authentik does, not straight to the relay's upstream. Sent directly,
+    the portal's mail failed two ways: a stored login that only the portal used went stale
+    unnoticed, and with the login off Google's relay answers 421 at EHLO, because nodemailer
+    gives the container ID as its name. Postfix sends myhostname, queues and retries, and the
+    relay deploy already opens port 25 to the Docker networks. A portal on another host
+    (target_mode remote) has no Postfix next to it, so it keeps the upstream relay."""
     relay = settings.get('email_relay', {})
     if relay.get('relay_host') and (relay.get('smtp_user') or relay.get('smtp_auth') is False):
         from_addr = relay.get('from_addr', '')
         from_name = relay.get('from_name', 'TAK Admin')
         smtp_from = f"{from_name} <{from_addr}>" if from_name and from_addr else from_addr
+        portal_mode = str((settings.get('takportal_deployment') or {}).get('target_mode') or 'local')
+        if portal_mode.strip().lower() == 'remote':
+            transport = {
+                "SMTP_HOST": relay.get('relay_host', ''),
+                "SMTP_PORT": str(relay.get('relay_port', '587')),
+                "SMTP_USER": relay.get('smtp_user', ''),
+                "SMTP_PASS": relay.get('smtp_pass', ''),
+            }
+        else:
+            transport = {
+                "SMTP_HOST": "host.docker.internal",
+                "SMTP_PORT": "25",
+                "SMTP_USER": "",
+                "SMTP_PASS": "",
+            }
         return {
             "EMAIL_ENABLED": "true",
             "EMAIL_PROVIDER": "smtp",
-            "SMTP_HOST": relay.get('relay_host', ''),
-            "SMTP_PORT": str(relay.get('relay_port', '587')),
+            "SMTP_HOST": transport["SMTP_HOST"],
+            "SMTP_PORT": transport["SMTP_PORT"],
             "SMTP_SECURE": "false",
-            "SMTP_USER": relay.get('smtp_user', ''),
-            "SMTP_PASS": relay.get('smtp_pass', ''),
+            "SMTP_USER": transport["SMTP_USER"],
+            "SMTP_PASS": transport["SMTP_PASS"],
             "SMTP_FROM": smtp_from,
             "EMAIL_ALWAYS_CC": "",
             "EMAIL_SEND_COPY_TO": "",
