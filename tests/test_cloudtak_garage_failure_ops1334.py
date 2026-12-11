@@ -466,7 +466,7 @@ def test_6_local_deploy_over_a_newer_box_ends_without_error_and_changes_nothing(
     (tmp_path / 'CloudTAK').mkdir()
     sub = _Sub()
     ns, status = D._ns(dict(D.LOCAL), subprocess=sub,
-                       _get_cloudtak_target_release_tag=lambda use_cache=True: 'v13.127.0',
+                       _get_cloudtak_target_release_tag=lambda use_cache=True, allow_fallback=True: 'v13.127.0',
                        _cloudtak_running_version=lambda *a, **k: '14.0.0',
                        _cloudtak_version_is_newer=_load()['_cloudtak_version_is_newer'],
                        _docker_probe=lambda: (0, 'Docker version 27'),
