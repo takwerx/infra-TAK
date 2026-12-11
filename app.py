@@ -102642,12 +102642,63 @@ def _test_ldap_bind_dn(bind_dn, bind_pass):
     return _test_ldap_bind_dn_verdict(bind_dn, bind_pass) == 'ok'
 
 
+_CADDY_ACME_RATE_LIMIT_RE = re.compile(
+    r'rateLimited\s*-\s*(?P<what>.+?),\s*retry after\s*(?P<when>\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?\s*UTC)',
+    re.I)
+
+
+def _caddy_acme_rate_limit_note(log_text):
+    """One plain phrase when the newest Let's Encrypt refusal in Caddy's log is a rate limit
+    (ops #2097): '' when there is none. `log_text` is the caddy unit's journal. Pure."""
+    last = None
+    for m in _CADDY_ACME_RATE_LIMIT_RE.finditer(log_text or ''):
+        last = m
+    if not last:
+        return ''
+    what = re.sub(r'\s+', ' ', last.group('what')).strip()[:120]
+    return f"Let's Encrypt refused a new certificate ({what}); it allows the next try after {last.group('when')}"
+
+
+def _ldap_route_cert_problem():
+    """Why the one-server LDAP outpost cannot move off the inside route yet, in one plain line
+    (ops #2097). '' when the move can be tried now, or does not apply (Authentik on a second
+    server, the outpost already on the public name, no name to move to). Reads only: the .env,
+    the compose file, one local TLS handshake and Caddy's journal. Never raises."""
+    try:
+        if _remote_authentik_cfg():
+            return ''
+        ak_dir = os.path.expanduser('~/authentik')
+        with open(os.path.join(ak_dir, 'docker-compose.yml')) as f:
+            if _LDAP_INTERNAL_ROUTE_LINE not in f.read():
+                return ''
+        fqdn = ''
+        with open(os.path.join(ak_dir, '.env')) as f:
+            for ln in f:
+                ln = ln.strip()
+                if ln.startswith('AUTHENTIK_HOST=') and 'https://' in ln:
+                    fqdn = ln.split('https://', 1)[1].split('/', 1)[0].strip().split(':')[0]
+                    break
+        if not fqdn:
+            return ''
+        ok, problem, _sha = _ldap_outpost_fqdn_precheck(fqdn)
+        if ok:
+            return ''
+        note = ''
+        if 'certificate' in problem:
+            note = _caddy_acme_rate_limit_note(
+                _diag_cmd(['journalctl', '-u', 'caddy', '-n', '600', '--no-pager', '-o', 'cat'], timeout=15))
+        return f"{problem}" + (f". {note}" if note else '')
+    except Exception:
+        return ''
+
+
 def _authentik_deploy_final_verify_ldap_sa(ldap_svc_pass, plog, attempts=12, delay_sec=5):
     """After Caddy/SMTP/final LDAP restart, require a real SA bind before deploy success.
 
     Stops false 'deploy complete' when the outpost or flow is broken (common after SMTP recreate).
     """
     sa_dn = 'cn=adm_ldapservice,ou=users,dc=takldap'
+    cert_problem = ''  # ops #2097: why the outpost could not move to the public name
     if not (ldap_svc_pass or '').strip():
         plog("  \u2717 No AUTHENTIK_BOOTSTRAP_LDAPSERVICE_PASSWORD in .env — cannot verify LDAP SA bind.")
         return False
@@ -102703,7 +102754,20 @@ def _authentik_deploy_final_verify_ldap_sa(ldap_svc_pass, plog, attempts=12, del
         # migration normally waits for TAK to be installed — which deadlocks this gate on the
         # Authentik-then-TAK deploy order. Migrate to FQDN-via-Caddy now (hairpin-safe
         # host-gateway, validates + rolls back if FQDN isn't viable), then re-verify live.
+        # ops #2097: the move needs Caddy's certificate for the public name. Without it the move
+        # is refused, and this heal used to be spent on that refusal, so a certificate that
+        # arrived 1 minute later (Caddy retries by itself) was never used. Ask first; while
+        # there is no certificate, keep the heal for a later attempt and remember why.
         if not healed_routing and i >= 3:
+            try:
+                _cp = _ldap_route_cert_problem()
+            except Exception:
+                _cp = ''
+            if _cp and _cp != cert_problem:
+                plog(f"  ⏳ SA bind not passing, and the outpost cannot move to the public name yet: {_cp[:300]}")
+                plog("     Waiting for Caddy's certificate; the move runs by itself when it arrives.")
+            cert_problem = _cp
+        if not healed_routing and i >= 3 and not cert_problem:
             healed_routing = True
             plog("  ⏳ SA bind not passing — checking LDAP outpost routing (internal routing spirals on Authentik 2026.x)…")
             try:
@@ -102731,7 +102795,14 @@ def _authentik_deploy_final_verify_ldap_sa(ldap_svc_pass, plog, attempts=12, del
             time.sleep(delay_sec)
     plog("  ✗ Final LDAP SA bind FAILED — live ldapsearch never returned 0, even after routing + password heals.")
     plog("     Do NOT trust an 8446 login yet: TAK enrollment will reject users (LDAP err 49) until this binds.")
-    plog("     Inspect: docker logs authentik-ldap-1 (flow spiral / outpost error), then 'Resync LDAP to TAK Server'.")
+    if cert_problem:
+        # ops #2097: the real cause. Pointing at the outpost log here sent people to a log with
+        # nothing wrong in it (Rocky 9 behind a relay, Let's Encrypt refused the certificate).
+        plog(f"     Cause: {cert_problem[:400]}")
+        plog("     The LDAP outpost can only sign in once Caddy has a certificate for that name.")
+        plog("     Caddy keeps trying by itself. When the Caddy page shows a valid certificate, press Deploy for Authentik again.")
+    else:
+        plog("     Inspect: docker logs authentik-ldap-1 (flow spiral / outpost error), then 'Resync LDAP to TAK Server'.")
     try:
         _rh = _remote_ldap_route_hint()
     except Exception:
@@ -138426,6 +138497,11 @@ def _fail2ban_install_and_configure(plog):
             "fail2ban migration: SKIPPED — v0.8.9 trusted-proxy CIDR fix not yet confirmed "
             f"(last_outcome={proxy_outcome!r}). Re-runs automatically once the prerequisite is met."
         )
+        # ops #2097: that fix is stamped at the end of a finished Authentik deploy. A deploy that
+        # stopped early (for example at the LDAP check) never stamps it, and "not yet confirmed"
+        # alone does not say where to look.
+        plog("fail2ban migration: the fix is recorded when an Authentik deploy finishes. If the Authentik log "
+             "ends with a red ✗ line, fix that, then press Deploy for Authentik again. fail2ban installs after that.")
         return False
 
     # Prerequisite: Authentik must be installed
