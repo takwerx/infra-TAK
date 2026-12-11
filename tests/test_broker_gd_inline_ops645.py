@@ -189,7 +189,7 @@ def test_cert_sync_template_holds_no_local_path_from_the_console():
     assert set(B._GD_PLACEHOLDER_RE.findall(text)) == set(MTX)
     assert 'STORE=/var/lib/caddy/.local/share/caddy/certificates\n' in text
     perms = _app_constant('_MEDIAMTX_REMOTE_CERT_PERMS')
-    assert f'"{perms} && systemctl restart mediamtx"' in text
+    assert perms in text and 'systemctl restart mediamtx' in text      # ops #2118: run as root, by sudo -n when not root
 
 
 def _run_cert_sync(root, tmp_path, vals, store_files):
@@ -215,7 +215,9 @@ def _run_cert_sync(root, tmp_path, vals, store_files):
     for tool in ('scp', 'ssh'):
         f = fake / tool
         f.write_text(f'#!/bin/bash\nprintf "%s" "{tool}" >> "{log}"\n'
-                     f'for a in "$@"; do printf " [%s]" "$a" >> "{log}"; done\necho >> "{log}"\n')
+                     f'for a in "$@"; do printf " [%s]" "$a" >> "{log}"; done\necho >> "{log}"\n'
+                     + ('case "$*" in *mktemp*) echo /tmp/tmp.Ab3dEf9Z;; esac\ncat > /dev/null 2>&1 < /dev/null\n'
+                        if tool == 'ssh' else ''))
         f.chmod(0o755)
     env = dict(os.environ, PATH=f'{fake}:/usr/bin:/bin')
     r = subprocess.run(['bash', str(run)], env=env, capture_output=True, text=True, timeout=20)
@@ -232,12 +234,15 @@ def test_cert_sync_sends_only_the_newest_caddy_pair(root, tmp_path):
         (f'acme-v02.api.letsencrypt.org-directory/{d}/{d}.key', 10),
         (f'zz-old-ca-directory/{d}/{d}.crt', 9000), (f'zz-old-ca-directory/{d}/{d}.key', 9000),
     ])
-    assert len(calls) == 3, calls
+    # ops #2118: a private folder on the host (ssh mktemp), the two files into it, one root step, clean-up
+    assert len(calls) == 5, calls
     assert 'zz-old-ca' not in ''.join(calls)
-    assert calls[0].startswith('scp [-P] [22] [-o] [StrictHostKeyChecking=accept-new] [-o] [BatchMode=yes] [--] ')
-    assert f'letsencrypt.org-directory/{d}/{d}.crt] [ubuntu@10.0.0.9:/etc/mediamtx/certs/stream.crt]' in calls[0]
-    assert f'letsencrypt.org-directory/{d}/{d}.key] [ubuntu@10.0.0.9:/etc/mediamtx/certs/stream.key]' in calls[1]
-    assert calls[2].startswith('ssh [-p] [22] ') and '[--] [ubuntu@10.0.0.9]' in calls[2]
+    assert calls[0].startswith('ssh [-p] [22] ') and '[--] [ubuntu@10.0.0.9]' in calls[0] and 'mktemp' in calls[0]
+    assert calls[1].startswith('scp [-P] [22] [-o] [StrictHostKeyChecking=accept-new] [-o] [BatchMode=yes] ')
+    assert f'letsencrypt.org-directory/{d}/{d}.crt] [ubuntu@10.0.0.9:/tmp/tmp.Ab3dEf9Z/stream.crt]' in calls[1]
+    assert f'letsencrypt.org-directory/{d}/{d}.key] [ubuntu@10.0.0.9:/tmp/tmp.Ab3dEf9Z/stream.key]' in calls[2]
+    assert calls[3].startswith('ssh [-p] [22] ') and 'sudo -n' in calls[3]
+    assert calls[4].startswith('ssh [-p] [22] ') and 'rm -rf' in calls[4]
     assert '[-i]' not in ''.join(calls)
 
 
