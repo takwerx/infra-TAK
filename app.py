@@ -2458,7 +2458,7 @@ CLOUDTAK_VETTED_RELEASE = "13.127.0"    # OFFLINE FALLBACK ONLY since v10.1.17 â
 # console rollback, a v11 ETL layer); raise it only after the same test passes for the next major.
 # A box that still has the old MinIO folder stops at the newest 13.x first: _cloudtak_tag_for_minio_store().
 # tests/test_cloudtak_major_cap_ops1074.py
-CLOUDTAK_MAX_MAJOR = 14
+CLOUDTAK_MAX_MAJOR = 13
 # ops #1523: a ceiling inside the tested major. Deploy and the CloudTAK Update button install the newest
 # release up to this version. 14.6.0 to 14.7.0 were held back (Go Live could not publish on port 8889 and
 # the camera link stayed on the position report after Stop). Go Live now goes through Caddy and port 8189
