@@ -2741,12 +2741,10 @@ def _set_remote_assist_env(ctx, inst, url, secret, plog=None):
     body = atlas_remote_assist.env_set(body, atlas_remote_assist.ATLAS_SECRET_KEY, secret)
     if body == before:
         return False
-    with open(env_path, 'w', encoding='utf-8') as fh:
-        fh.write(body)
+    _write_own(env_path, body, 0o600)
     r = _compose(ctx, 'up -d', timeout=300, inst=inst)
     if r.returncode != 0:
-        with open(env_path, 'w', encoding='utf-8') as fh:
-            fh.write(before)
+        _write_own(env_path, before, 0o600)
         try:
             _compose(ctx, 'up -d', timeout=300, inst=inst)
         except Exception:
