@@ -20649,6 +20649,115 @@ def _conn_gen_box_keypair():
     return True, priv, pub, ''
 
 
+# ── ops #2095 — the box keeps the client's real address through the relay ─────────
+# The relay used to MASQUERADE every forwarded TCP connection, so every outside client
+# reached the box as 172.31.99.1 and fail2ban (which ignores the tunnel network) could
+# never ban anyone. Now the relay can forward TCP with the client's own address. The reply
+# must then go back INTO the tunnel, not out the LAN: packets that came in on wg0 from a
+# non-tunnel address get a connection mark, replies carry it, and a policy rule sends
+# marked packets to a table whose only route is wg0. Everything lives in one small root
+# script that wg-quick runs; the script never fails the tunnel (a missing iptables must
+# not take a CGNAT box offline), the console checks the result instead.
+_CONN_RETURN_ROUTES_PATH = '/usr/local/sbin/takwerx-relay-return-routes'
+_CONN_RETURN_ROUTES_SCRIPT = r'''#!/bin/sh
+# takwerx-relay-return-routes (ops #2095), written by infra-TAK. Run by wg-quick PostUp/PostDown.
+# Replies to clients that reached this box through the relay go back into the tunnel.
+IF=wg0
+MARK=0x990000
+MASK=0xff0000
+TABLE=5959
+TUN=172.31.99.0/24
+mt() { iptables -t mangle "$@"; }
+add() { mt -C "$@" 2>/dev/null || mt -A "$@"; }
+del() { while mt -C "$@" 2>/dev/null; do mt -D "$@"; done; }
+case "$1" in
+up)
+    if ! command -v iptables >/dev/null 2>&1; then
+        echo "takwerx-relay-return-routes: iptables is missing, the return routes are NOT set" >&2
+        exit 0
+    fi
+    ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE" || ip -4 rule add fwmark $MARK/$MASK lookup $TABLE priority $TABLE
+    ip -4 route replace default dev $IF table $TABLE
+    sysctl -q -w net.ipv4.conf.$IF.src_valid_mark=1 >/dev/null 2>&1
+    add PREROUTING -i $IF ! -s $TUN -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    add PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j MARK --set-xmark $MARK/$MASK
+    add PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j CONNMARK --save-mark --nfmask $MASK --ctmask $MASK
+    add PREROUTING ! -i $IF -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    add OUTPUT -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    ;;
+down)
+    del OUTPUT -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    del PREROUTING ! -i $IF -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j CONNMARK --save-mark --nfmask $MASK --ctmask $MASK
+    del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j MARK --set-xmark $MARK/$MASK
+    del PREROUTING -i $IF ! -s $TUN -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    while ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE"; do ip -4 rule del fwmark $MARK/$MASK lookup $TABLE; done
+    ip -4 route flush table $TABLE 2>/dev/null
+    ;;
+esac
+exit 0
+'''
+
+
+def _conn_box_tunnel_conf(box_wg_ip, priv, anchor_pubkey, anchor_ip, wg_port, return_routes=True):
+    """The box's wg0.conf text. `return_routes=False` is the file every earlier release wrote
+    (the migration compares against it to be sure nobody hand-edited the file first)."""
+    if return_routes:
+        peer_allowed = '0.0.0.0/0'
+        extra = (
+            # Table = off: wg-quick must not move the box's default route into the tunnel.
+            'Table = off\n'
+            'PostUp = %s up\n'
+            'PostDown = %s down\n'
+        ) % (_CONN_RETURN_ROUTES_PATH, _CONN_RETURN_ROUTES_PATH)
+    else:
+        peer_allowed = '%s/32' % _CONN_ANCHOR_WG_IP
+        extra = ''
+    conf = (
+        '[Interface]\n'
+        'Address = %s/24\n'
+        # MTU 1280 (IPv6 floor): wg-quick's auto MTU assumes a 1500 path; cellular
+        # carriers translate IPv4 into IPv6 (464XLAT, +20B) and the encapsulated
+        # packet silently exceeds the path — small packets (handshakes, pings,
+        # 302s) pass, the first full-size TCP segment dies forever (field-hit
+        # 2026-07-11 night: console 000 through the tunnel over AT&T while ping
+        # worked; relay SACKed every byte EXCEPT the first 1368-byte segment).
+        'MTU = 1280\n'
+        'PrivateKey = %s\n'
+        '%s'
+        '\n'
+        '[Peer]\n'
+        'PublicKey = %s\n'
+        'Endpoint = %s:%d\n'
+        'AllowedIPs = %s\n'
+        'PersistentKeepalive = 25\n'
+    ) % (box_wg_ip, priv, extra, anchor_pubkey, anchor_ip, wg_port, peer_allowed)
+    return conf
+
+
+def _conn_install_return_routes():
+    """Put the return-route script on the box. Returns True when it is there; False means the
+    caller writes the old tunnel file (no return routes) so the tunnel still comes up."""
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix='rr-', suffix='.sh')
+        os.write(fd, _CONN_RETURN_ROUTES_SCRIPT.encode())
+        os.close(fd)
+        os.chmod(tmp_path, 0o755)
+        inst = _run_priv_chain([
+            ['install', '-D', '-m', '755', '-o', 'root', '-g', 'root', tmp_path, _CONN_RETURN_ROUTES_PATH],
+        ], mode='and')
+        return bool(inst and inst.returncode == 0)
+    except Exception:
+        return False
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
 def _conn_configure_box_tunnel(anchor_ip, anchor_pubkey, wg_port, box_wg_ip=None, keypair=None):
     """Generate the box keypair, write /etc/wireguard/wg0.conf, bring up the tunnel.
     Callers must have validated inputs already. Returns (ok, box_pubkey, error).
@@ -20666,23 +20775,8 @@ def _conn_configure_box_tunnel(anchor_ip, anchor_pubkey, wg_port, box_wg_ip=None
     box_wg_ip = box_wg_ip or _CONN_BOX_WG_IP
     if not _CONN_TUNNEL_IP_RE.fullmatch(box_wg_ip):
         return False, '', 'Tunnel address looked malformed — aborting.'
-    conf = (
-        '[Interface]\n'
-        'Address = %s/24\n'
-        # MTU 1280 (IPv6 floor): wg-quick's auto MTU assumes a 1500 path; cellular
-        # carriers translate IPv4 into IPv6 (464XLAT, +20B) and the encapsulated
-        # packet silently exceeds the path — small packets (handshakes, pings,
-        # 302s) pass, the first full-size TCP segment dies forever (field-hit
-        # 2026-07-11 night: console 000 through the tunnel over AT&T while ping
-        # worked; relay SACKed every byte EXCEPT the first 1368-byte segment).
-        'MTU = 1280\n'
-        'PrivateKey = %s\n\n'
-        '[Peer]\n'
-        'PublicKey = %s\n'
-        'Endpoint = %s:%d\n'
-        'AllowedIPs = %s/32\n'
-        'PersistentKeepalive = 25\n'
-    ) % (box_wg_ip, priv, anchor_pubkey, anchor_ip, wg_port, _CONN_ANCHOR_WG_IP)
+    conf = _conn_box_tunnel_conf(box_wg_ip, priv, anchor_pubkey, anchor_ip, wg_port,
+                                 return_routes=_conn_install_return_routes())
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix='wg-', suffix='.conf')

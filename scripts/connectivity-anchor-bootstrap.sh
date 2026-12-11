@@ -20,6 +20,8 @@
 #   ./connectivity-anchor-bootstrap.sh remove-box <box-wireguard-public-key>
 #   ./connectivity-anchor-bootstrap.sh remove-slot <n>      (free a place by number)
 #   ./connectivity-anchor-bootstrap.sh list-boxes
+#   ./connectivity-anchor-bootstrap.sh keep-source <box tunnel IP>   (ops #2095: TCP keeps the client's real address)
+#   ./connectivity-anchor-bootstrap.sh mask-source <box tunnel IP>   (back to the old behaviour)
 #   ./connectivity-anchor-bootstrap.sh status
 #
 # One relay can carry MORE THAN ONE box (v10.4.9, ops #1495). The first box is "slot 1"
@@ -125,6 +127,8 @@ WG_DIR="${WG_DIR:-/etc/wireguard}"
 # Slot 1 is never in this file (it keeps today's no-`-d` rules), so a relay built before
 # this release has no file and behaves exactly as it did.
 SLOTS_FILE="${SLOTS_FILE:-/etc/takwerx-relay-slots}"
+# ops #2095: boxes whose TCP keeps the client's real address (see keep_source_for).
+KEEPSRC_FILE="${KEEPSRC_FILE:-/etc/takwerx-relay-keep-source}"
 MAX_SLOT=16
 IPS_HELPER="${IPS_HELPER:-/usr/local/sbin/takwerx-relay-ips}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
@@ -271,7 +275,30 @@ forward_rules_for_box() {
         ipt_ensure filter FORWARD -d "$box_ip" -p udp --dport "$r" -j ACCEPT
     done
     ipt_ensure nat POSTROUTING -o "$WG_IF" -d "$box_ip" -j MASQUERADE
+    # ops #2095: a box that has its return routes in place (it told the console, the console
+    # told us with `keep-source`) gets TCP with the client's real address. This RETURN rule is
+    # put above the MASQUERADE rule, so only TCP skips it; UDP stays masqueraded. A box that is
+    # not in KEEPSRC_FILE behaves exactly as before.
+    if keep_source_for "$box_ip"; then
+        ipt_ensure nat POSTROUTING -o "$WG_IF" -d "$box_ip" -p tcp -j RETURN
+        keep_source_spoof_guard
+    else
+        iptables -t nat -D POSTROUTING -o "$WG_IF" -d "$box_ip" -p tcp -j RETURN 2>/dev/null || true
+    fi
     ipt_ensure filter FORWARD -s "$box_ip" -m state --state ESTABLISHED,RELATED -j ACCEPT
+}
+
+# ops #2095: tunnel addresses (one per line) whose TCP is forwarded with the client's real
+# source address. No file means every box is masqueraded, as in every earlier release.
+keep_source_for() {
+    [ -s "$KEEPSRC_FILE" ] && grep -qxF -- "$1" "$KEEPSRC_FILE"
+}
+
+# With real client addresses in the tunnel, a packet from the internet that CLAIMS a tunnel
+# source address (172.31.99.x) would reach the box looking like the relay or another box,
+# and the box never bans those. Only wg0 may carry tunnel sources through this relay.
+keep_source_spoof_guard() {
+    ipt_ensure filter FORWARD ! -i "$WG_IF" -s 172.31.99.0/24 -j DROP
 }
 
 # Once a relay carries a second box, no box may reach another box THROUGH the relay.
@@ -732,8 +759,14 @@ remove_rules_for_box() {
         iptables -t nat -D PREROUTING -d "$dst_ip" -p udp --dport "$r" -j DNAT --to-destination "$box_ip" 2>/dev/null || true
         iptables -t filter -D FORWARD -d "$box_ip" -p udp --dport "$r" -j ACCEPT 2>/dev/null || true
     done
+    iptables -t nat -D POSTROUTING -o "$WG_IF" -d "$box_ip" -p tcp -j RETURN 2>/dev/null || true
     iptables -t nat -D POSTROUTING -o "$WG_IF" -d "$box_ip" -j MASQUERADE 2>/dev/null || true
     iptables -t filter -D FORWARD -s "$box_ip" -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+    if [ -f "$KEEPSRC_FILE" ]; then
+        local ktmp; ktmp=$(mktemp "${KEEPSRC_FILE}.XXXXXX")
+        grep -vxF -- "$box_ip" "$KEEPSRC_FILE" > "$ktmp" || true
+        chmod 600 "$ktmp"; mv "$ktmp" "$KEEPSRC_FILE"
+    fi
     nic=$(nic_name)
     if [ -n "$nic" ]; then ip addr del "${dst_ip}/32" dev "$nic" 2>/dev/null || true; fi
 }
@@ -780,12 +813,67 @@ cmd_remove_slot() {
     cmd_remove_box "$key"
 }
 
+# ops #2095: forward one box's TCP with the client's real source address (the box has its
+# return routes: console step "keep client address"), or put it back behind MASQUERADE.
+# The tunnel address must be one this relay gave out: .2 (box 1) or a slot in SLOTS_FILE.
+known_tunnel_ip() {
+    local ip="$1" s t i k tab
+    [ "$ip" = "$BOX_WG_IP" ] && return 0
+    tab=$(printf '\t')
+    [ -s "$SLOTS_FILE" ] || return 1
+    while IFS="$tab" read -r s t i k; do
+        [ "$t" = "$ip" ] && return 0
+    done < "$SLOTS_FILE"
+    return 1
+}
+
+# Re-apply one box's forward rules (the DNAT lines are skipped by ipt_ensure when present).
+reapply_box_rules() {
+    local ip="$1" s t i k tab
+    if [ "$ip" = "$BOX_WG_IP" ]; then
+        forward_rules_for_box "$BOX_WG_IP"
+        return 0
+    fi
+    tab=$(printf '\t')
+    while IFS="$tab" read -r s t i k; do
+        [ "$t" = "$ip" ] && forward_rules_for_box "$t" "$i"
+    done < "$SLOTS_FILE"
+}
+
+cmd_keep_source() {
+    local ip="${1:-}"
+    [[ "$ip" =~ ^172\.31\.99\.([2-9]|1[0-7])$ ]] || { echo "✗ That is not a box tunnel address (172.31.99.2 to 172.31.99.17)."; exit 1; }
+    known_tunnel_ip "$ip" || { echo "✗ No box on this relay has tunnel address ${ip}."; exit 1; }
+    grep -qxF -- "$ip" "$KEEPSRC_FILE" 2>/dev/null || { (umask 077; echo "$ip" >> "$KEEPSRC_FILE"); }
+    reapply_box_rules "$ip"
+    persist_iptables
+    echo "✓ Box ${ip}: TCP now reaches it with the client's real address."
+}
+
+cmd_mask_source() {
+    local ip="${1:-}" tmp
+    [[ "$ip" =~ ^172\.31\.99\.([2-9]|1[0-7])$ ]] || { echo "✗ That is not a box tunnel address (172.31.99.2 to 172.31.99.17)."; exit 1; }
+    if [ -f "$KEEPSRC_FILE" ]; then
+        tmp=$(mktemp "${KEEPSRC_FILE}.XXXXXX")
+        grep -vxF -- "$ip" "$KEEPSRC_FILE" > "$tmp" || true
+        chmod 600 "$tmp"; mv "$tmp" "$KEEPSRC_FILE"
+    fi
+    iptables -t nat -D POSTROUTING -o "$WG_IF" -d "$ip" -p tcp -j RETURN 2>/dev/null || true
+    persist_iptables
+    echo "✓ Box ${ip}: TCP is masqueraded again (the box sees ${ANCHOR_WG_IP})."
+}
+
 cmd_status() {
     wg show "$WG_IF" || true
     echo ""
     echo "DNAT forwards:"
     iptables -t nat -S PREROUTING | grep DNAT || echo "  (none)"
     echo ""
+    if [ -s "$KEEPSRC_FILE" ]; then
+        echo "Boxes that get the client's real address on TCP:"
+        sed 's/^/  /' "$KEEPSRC_FILE"
+        echo ""
+    fi
     if [ -s "$SLOTS_FILE" ]; then
         echo "Boxes 2..N (slot, tunnel IP, relay private IP):"
         awk -F'\t' '{print "  slot " $1 "  " $2 "  " $3}' "$SLOTS_FILE"
@@ -801,8 +889,10 @@ main() {
         remove-box) cmd_remove_box "${2:-}" ;;
         remove-slot) cmd_remove_slot "${2:-}" ;;
         list-boxes) cmd_list_boxes ;;
+        keep-source) cmd_keep_source "${2:-}" ;;
+        mask-source) cmd_mask_source "${2:-}" ;;
         status)     cmd_status ;;
-        *)          echo "Usage: $0 {setup|add-box <pubkey> [--public-ip-private-addr IP]|remove-box <pubkey>|remove-slot <n>|list-boxes|status}"; exit 1 ;;
+        *)          echo "Usage: $0 {setup|add-box <pubkey> [--public-ip-private-addr IP]|remove-box <pubkey>|remove-slot <n>|list-boxes|keep-source <tunnel IP>|mask-source <tunnel IP>|status}"; exit 1 ;;
     esac
 }
 
