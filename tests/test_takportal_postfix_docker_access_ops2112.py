@@ -77,12 +77,6 @@ def test_port_25_opens_to_docker_networks_only(tmp_path, backend):
     assert fw == [('172.16.0.0/12', 25)]
 
 
-def test_firewalld_rule_already_there_is_not_added_or_reloaded(tmp_path):
-    ns, cf, calls, fw = _load(tmp_path, 'firewalld', 'mynetworks = 172.16.0.0/12\ninet_interfaces = all\n', rule_present=True)
-    ns['_ensure_host_postfix_open_to_docker']()
-    assert fw == []
-
-
 def test_no_firewall_changes_nothing_and_does_not_fail(tmp_path):
     ns, cf, calls, fw = _load(tmp_path, None, 'mynetworks = 172.16.0.0/12\ninet_interfaces = all\n')
     assert ns['_ensure_host_postfix_open_to_docker']() is True

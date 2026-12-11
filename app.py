@@ -54927,20 +54927,12 @@ def _ensure_host_postfix_open_to_docker(plog=None):
                 subprocess.run(_sudo_wrap(['systemctl', 'restart', 'postfix']),
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
                 _log("  Postfix: now trusts the Docker networks")
-        be = _fw_backend()
-        if be == 'firewalld':
-            rule = (f'rule family="ipv4" source address="{_POSTFIX_DOCKER_SRC}" '
-                    'port port="25" protocol="tcp" accept')
-            q = subprocess.run(_sudo_wrap(['firewall-cmd', '--zone=public', '--permanent',
-                                           f'--query-rich-rule={rule}']),
-                               capture_output=True, text=True, timeout=20)
-            if q.returncode != 0:
-                ok, msg = _fw_allow_from(_POSTFIX_DOCKER_SRC, 25)
-                _log(f"  firewalld: allowed Docker networks to port 25 ({'ok' if ok else msg[:120]})")
-        elif be == 'ufw':
-            ok, msg = _fw_allow_from(_POSTFIX_DOCKER_SRC, 25)   # ufw skips a rule that exists
+        # Both backends take the same call; a rule that already exists is not added twice
+        # (ufw skips it, firewalld says ALREADY_ENABLED). No firewall present: a no-op.
+        if _fw_backend() is not None:
+            ok, msg = _fw_allow_from(_POSTFIX_DOCKER_SRC, 25)
             if not ok:
-                _log(f"  ufw: could not allow Docker networks to port 25: {msg[:120]}")
+                _log(f"  firewall: could not allow Docker networks to port 25: {(msg or '').strip()[:120]}")
     except Exception as e:
         _log(f"  host Postfix open-to-Docker check error (non-fatal): {e}")
         ok = False
