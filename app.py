@@ -127543,6 +127543,8 @@ set -o pipefail
 DIR=/var/lib/infratak-collation
 STATUS="$DIR/status"
 TS() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+# Rocky/RHEL (PGDG) keep the PostgreSQL tools in /usr/pgsql-N/bin, which is not on root's PATH
+for D in $(ls -d /usr/pgsql-*/bin /usr/lib/postgresql/*/bin 2>/dev/null | sort -rV); do PATH="$PATH:$D"; done; export PATH
 mkdir -p "$DIR"
 bail() { echo "[$(TS)] FAILED ($1): $2"; echo "failed:$1" > "$STATUS"; exit 1; }
 finish() { echo "$1" > "$STATUS"; systemctl disable infratak-collation-fix.service >/dev/null 2>&1 || true; rm -f /etc/systemd/system/infratak-collation-fix.service; systemctl daemon-reload >/dev/null 2>&1 || true; }

@@ -281,6 +281,30 @@ def test_every_mismatched_database_is_reindexed_concurrently_then_refreshed(fixb
     assert not fixbox.unit.exists()
 
 
+def test_the_script_finds_the_postgresql_tools_where_rocky_keeps_them(fixbox, monkeypatch):
+    # PGDG on Rocky/RHEL: /usr/pgsql-N/bin is not on root's PATH. The PATH here has no psql and no
+    # pg_isready at all; they live in a /usr/pgsql-18/bin look-alike (the glob is pointed into the sandbox).
+    only = fixbox.tmp / 'minimal'
+    only.mkdir()
+    for tool in ('bash', 'env', 'python3', 'ls', 'sort', 'seq', 'date', 'tr', 'mkdir', 'rm', 'cat', 'head'):
+        found = shutil.which(tool)
+        assert found, tool
+        (only / tool).symlink_to(found)
+    for stub in ('runuser', 'sleep', 'systemctl'):
+        shutil.copy(fixbox.tmp / 'bin' / stub, only / stub)
+    pgbin = fixbox.tmp / 'usr' / 'pgsql-18' / 'bin'
+    pgbin.mkdir(parents=True)
+    for n in ('psql', 'pg_isready'):
+        shutil.copy(fixbox.tmp / 'bin' / n, pgbin / n)
+    monkeypatch.setenv('PATH', str(only))
+    assert shutil.which('psql') is None and shutil.which('pg_isready') is None
+    fixbox.path.write_text(fixbox.path.read_text().replace('/usr/pgsql-*/bin', f'{fixbox.tmp}/usr/pgsql-*/bin'))
+    fixbox.setdbs(**GLIBC_MOVED)
+    r = fixbox.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert fixbox.status.read_text().strip() == 'done:repaired'
+
+
 def test_nothing_to_repair_changes_nothing(fixbox):
     fixbox.setdbs(cot={'rec': '2.39', 'act': '2.39', 'size': 6500}, postgres={'rec': '2.39', 'act': '2.39', 'size': 8})
     r = fixbox.run()
