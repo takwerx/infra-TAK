@@ -13822,11 +13822,17 @@ def _gh_latest_disk_write(repo, tag):
                 pass
 
 
-def _gh_latest_release_tag(repo, *, fresh=False):
+def _gh_latest_release_tag(repo, *, fresh=False, live_only=False):
     """Newest published release tag of `repo` ('owner/name'), as GitHub names it ('v10.4.1-alpha',
-    'version/2026.8.5'), or None when we have never been able to read one. See the block above."""
+    'version/2026.8.5'), or None when we have never been able to read one. See the block above.
+
+    `live_only` (ops #2083): the answer must come from GitHub right now. Nothing remembered (memory
+    or disk) is returned, and the cache is skipped, so None means "could not ask". An Update that
+    picks its target from this must not act on an old answer."""
     if not _GH_REPO_RE.fullmatch(str(repo or '')):
         return None
+    if live_only:
+        fresh = True
     now = time.time()
     with _gh_latest_lock:
         m = _gh_latest_mem.get(repo)
@@ -13847,6 +13853,8 @@ def _gh_latest_release_tag(repo, *, fresh=False):
     with _gh_latest_lock:
         m = _gh_latest_mem.setdefault(repo, {'tag': '', 'ok_at': 0, 'try_at': 0})
         m['try_at'] = now
+        if live_only and not tag:
+            return None
         if tag:
             m.update(tag=tag, ok_at=now)
         elif not m['tag']:
@@ -22629,7 +22637,7 @@ def _remote_assist_read_version_file(ra_dir):
 
 
 _REMOTE_ASSIST_TAG_RE = re.compile(r'^(?:eud_|v)?(\d+\.\d+\.\d+)$')
-_remote_assist_upstream_cache = {'ts': 0, 'release': None}
+_remote_assist_upstream_cache = {'ts': 0, 'release': None, 'why': ''}
 
 
 def _remote_assist_latest_release(fresh=False):
@@ -22642,7 +22650,15 @@ def _remote_assist_latest_release(fresh=False):
     that never lands. Never raises, never returns the floor: a pin is not an observation
     (same rule as _fetch_takportal_latest). The tag reaches `git fetch`, so it is validated
     against a strict shape first. The last attempt is cached so a box that cannot reach GitHub
-    backs off for a full TTL instead of eating the timeout on every page render."""
+    backs off for a full TTL instead of eating the timeout on every page render.
+
+    ops #2083: the tag comes from the shared lookup (github.com /releases/latest redirect, then
+    the API; `live_only`, so a remembered tag is never taken for today's answer). This used the
+    anonymous API alone: 60 calls an hour per IP, so a box that shared its address got HTTP 403,
+    the Update looked as if upstream had nothing newer, and the console said "not downgrading".
+    The VERSION check reads the raw-file host, which that quota does not cover.
+    `_remote_assist_upstream_cache['why']` says why the answer is None: 'unreachable' (nothing
+    could be read: offline, rate limit) or 'bad-release' (read, but it does not hold up)."""
     import time as _time
     import urllib.request as _ur
     c = _remote_assist_upstream_cache
@@ -22651,23 +22667,29 @@ def _remote_assist_latest_release(fresh=False):
         return c['release']
     c['ts'] = now
     c['release'] = None
+    c['why'] = 'unreachable'
     try:
-        req = _ur.Request(f'https://api.github.com/repos/{REMOTE_ASSIST_API_REPO}/releases/latest',
-                          headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'infra-TAK'})
-        with _ur.urlopen(req, timeout=6) as resp:
-            tag = str((json.loads(resp.read().decode()) or {}).get('tag_name') or '').strip()
+        tag = (_gh_latest_release_tag(REMOTE_ASSIST_API_REPO, fresh=True, live_only=True) or '').strip()
+        if not tag:
+            print("remote-assist: GitHub releases lookup failed (non-fatal): no answer from GitHub",
+                  flush=True)
+            return None
+        c['why'] = 'bad-release'
         m = _REMOTE_ASSIST_TAG_RE.match(tag)
         if not m:
             print(f"remote-assist: latest release tag {tag[:40]!r} is not a plain version — ignored", flush=True)
             return None
+        c['why'] = 'unreachable'
         req = _ur.Request(f'https://raw.githubusercontent.com/{REMOTE_ASSIST_API_REPO}/refs/tags/{tag}/VERSION',
                           headers={'User-Agent': 'infra-TAK'})
         with _ur.urlopen(req, timeout=6) as resp:
             have = resp.read(64).decode().strip().lstrip('vV')
         if have != m.group(1):
+            c['why'] = 'bad-release'
             print(f"remote-assist: release {tag} holds v{have or '?'}, not v{m.group(1)} — ignored", flush=True)
             return None
         c['release'] = {'tag': tag, 'version': m.group(1)}
+        c['why'] = ''
     except Exception as e:
         print(f"remote-assist: GitHub releases lookup failed (non-fatal): {e}", flush=True)
     return c['release']
@@ -22704,6 +22726,15 @@ def _remote_assist_checkout_release(ra_dir, plog):
         plog('  No verified upstream release reachable — using the reviewed floor')
     head = (git('rev-parse', 'HEAD', timeout=10).stdout or '').strip()
     have = _remote_assist_read_version_file(ra_dir)
+    if not rel and have and (_remote_assist_version_tuple(have) > _remote_assist_version_tuple(version)):
+        # ops #2083: the floor is for a first Deploy with no route to GitHub. A box already above it
+        # that could not read the newest release has learned nothing about upstream: say so, change
+        # nothing. (This used to compare against the floor and tell the operator to wait for upstream.)
+        if (_remote_assist_upstream_cache.get('why') or '') == 'bad-release':
+            raise RuntimeError(f'installed v{have} stays as it is: the newest upstream release does not '
+                               'check out (its tag and its VERSION file disagree). Try again later.')
+        raise RuntimeError(f'cannot reach GitHub releases (rate limit or offline), try again later. '
+                           f'Installed v{have} stays as it is.')
     if have and (_remote_assist_version_tuple(have) > _remote_assist_version_tuple(version)):
         raise RuntimeError(f'installed v{have} is newer than the {label} — not '
                            'downgrading. It moves again when upstream publishes a newer release.')
