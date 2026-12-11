@@ -611,6 +611,7 @@ class Boot:
             print=lambda *a, **k: None,
             _kernel_patch_unit_state=lambda unit: (self.poststart.pop(0) if len(self.poststart) > 1 else self.poststart[0]),
             _os_upgrade_boot_apps_down=self._apps,
+            _os_upgrade_collation_wait=lambda: '',     # ops #2113: no repair job installed
         )
         self.ns['_OS_UPGRADE_VERIFY_WAIT_S'] = wait_s
         self.ns['_OS_UPGRADE_POSTSTART_WAIT_S'] = 3600

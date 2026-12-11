@@ -229,7 +229,7 @@ const shown = (e) => e && e.style.display && e.style.display !== "none";
       Date, JSON, console,
     };
     vm.createContext(sb);
-    vm.runInContext(["dbsCardCheck", "_dbsCardUpdatesText"].map(fn).join("\n"), sb);
+    vm.runInContext(["dbsCardCheck", "_dbsCardUpdatesText", "_dbsCardCollationBtn"].map(fn).join("\n"), sb);
     await vm.runInContext("dbsCardCheck(true)", sb);
     const line = dom.els["dbs-card-updates-line"];
     line.updBtn = dom.els["dbs-card-updates-btn"];
