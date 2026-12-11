@@ -367,3 +367,34 @@ def test_a_box_that_never_had_a_relay_is_not_touched():
              _conn_reassert_relay=lambda: calls.append('r'), _conn_keep_source_enable=lambda: calls.append('e'))
     ns['_startup_reassert_relay']()
     assert calls == []
+
+
+# ── iptables on the box (Rocky 9 may not have it) ──────────────────────────────
+
+def _ensure(has_iptables_before, install_works):
+    state = {'have': has_iptables_before, 'installed': []}
+
+    def which(name):
+        return '/usr/sbin/iptables' if state['have'] else None
+
+    def pkg(pkgs):
+        state['installed'].append(pkgs)
+        if install_works:
+            state['have'] = True
+    ns = _ns({'_conn_ensure_iptables'}, shutil=type('S', (), {'which': staticmethod(which)}),
+             _pkg_install=pkg)
+    ns['os'] = type('O', (), {'path': type('P', (), {'exists': staticmethod(lambda p: False)})})
+    return ns['_conn_ensure_iptables'](), state['installed']
+
+
+def test_iptables_is_installed_through_pkg_install_when_missing():
+    assert _ensure(False, True) == (True, [['iptables']])
+
+
+def test_iptables_present_installs_nothing():
+    assert _ensure(True, True) == (True, [])
+
+
+def test_iptables_that_cannot_be_installed_means_no_return_routes():
+    ok, installed = _ensure(False, False)
+    assert ok is False and installed == [['iptables']]

@@ -960,7 +960,7 @@ def _tunnel_conf(**kw):
             parts.append(ast.get_source_segment(APP, n))
         if isinstance(n, ast.FunctionDef) and n.name in ('_conn_wg_conf_path', '_conn_gen_box_keypair',
                                                          '_conn_configure_box_tunnel', '_conn_box_tunnel_conf',
-                                                         '_conn_install_return_routes'):
+                                                         '_conn_install_return_routes', '_conn_ensure_iptables'):
             parts.append(ast.get_source_segment(APP, n))
     written = {}
 
@@ -994,7 +994,8 @@ def test_box_tunnel_config_falls_back_to_the_old_file_when_the_script_cannot_be_
                 '_CONN_RETURN_ROUTES_PATH', '_CONN_RETURN_ROUTES_SCRIPT') for t in n.targets):
             parts.append(ast.get_source_segment(APP, n))
         if isinstance(n, ast.FunctionDef) and n.name in ('_conn_wg_conf_path', '_conn_configure_box_tunnel',
-                                                         '_conn_box_tunnel_conf', '_conn_install_return_routes'):
+                                                         '_conn_box_tunnel_conf', '_conn_install_return_routes',
+                                                         '_conn_ensure_iptables'):
             parts.append(ast.get_source_segment(APP, n))
     written = []
 

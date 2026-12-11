@@ -20738,9 +20738,23 @@ def _conn_box_tunnel_conf(box_wg_ip, priv, anchor_pubkey, anchor_ip, wg_port, re
     return conf
 
 
+def _conn_ensure_iptables():
+    """The return routes use iptables (mangle table). Ubuntu has it; Rocky 9 may not (its
+    `iptables` package name resolves to iptables-nft). Packages only through _pkg_install."""
+    if shutil.which('iptables') or os.path.exists('/usr/sbin/iptables') or os.path.exists('/sbin/iptables'):
+        return True
+    try:
+        _pkg_install(['iptables'])
+    except Exception:
+        return False
+    return bool(shutil.which('iptables') or os.path.exists('/usr/sbin/iptables') or os.path.exists('/sbin/iptables'))
+
+
 def _conn_install_return_routes():
     """Put the return-route script on the box. Returns True when it is there; False means the
     caller writes the old tunnel file (no return routes) so the tunnel still comes up."""
+    if not _conn_ensure_iptables():
+        return False
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix='rr-', suffix='.sh')
