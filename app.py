@@ -18254,8 +18254,11 @@ def _heal_nodered_cert_read_access(plog=None):
     cert scripts produce — the Node-RED container (uid 1000) reads them through
     a bind mount while `tak` owns them, so owner-only modes starve a legitimate
     consumer (operator decision 2026-07-25: Node-RED keeps the admin cert).
+    ops #2114: an admin.key that is group 1000 at mode 640 (what nodered/deploy.sh sets,
+    ops #1872) is correct and is left alone; an unreadable key gets group 1000 + 640
+    (644 only if the group cannot be set). Only the group of admin.key can change.
     Runs only when a local Node-RED install exists (the consumer), never
-    touches ownership, and never touches any other file — CA/signing keys stay
+    changes an owner, and never touches any other file — CA/signing keys stay
     as tight as they are. Idempotent, cheap, every boot."""
     def _say(m):
         (plog or (lambda x: print(f"Node-RED cert heal: {x}", flush=True)))(m)
@@ -18281,23 +18284,41 @@ def _heal_nodered_cert_read_access(plog=None):
         try:
             # ops #839: `stat` without -L describes a link itself, and %F says so. chmod
             # follows links, so only a regular file is changed; a link is left alone and said.
-            r = subprocess.run(_sudo_wrap(['stat', '-c', '%F|%a', path]),
+            r = subprocess.run(_sudo_wrap(['stat', '-c', '%F|%a|%g', path]),
                                capture_output=True, text=True, timeout=15)
-            kind, _, cur = (r.stdout or '').strip().partition('|')
+            kind, _, rest = (r.stdout or '').strip().partition('|')
+            cur, _, gid = rest.partition('|')
             if not cur or r.returncode != 0:
                 continue                      # TAK not installed / file absent
             if not kind.startswith('regular'):
                 _say(f'⚠ {path} is a {kind}, not a regular file: left as it is')
                 continue
-            if int(cur, 8) & 0o044 == 0o044:
-                continue                      # group+other read already present
-            c = subprocess.run(_sudo_wrap(['chmod', '644', path]),
-                               capture_output=True, timeout=15)
+            mode = int(cur, 8)
+            if fname == 'admin.key':
+                # ops #2114: the key Node-RED's deploy gives to group 1000 at mode 640 (ops #1872)
+                # is already readable by the container: leave it. Any key that other accounts can
+                # already read is left too (this heal only opens, never tightens). A key that
+                # Node-RED cannot read (600 from makeCert.sh or the W7 window) gets the same
+                # treatment as the deploy: group 1000 and 640, and 644 only if the group cannot
+                # be set (Node-RED losing its TAK certificate is worse than a readable key).
+                if mode & 0o004 or (gid == '1000' and mode & 0o040):
+                    continue
+                own = subprocess.run(_sudo_wrap(['chown', ':1000', path]),
+                                     capture_output=True, timeout=15, stdin=subprocess.DEVNULL)
+                new_mode = '640' if own.returncode == 0 else '644'
+            else:
+                if mode & 0o044 == 0o044:
+                    continue                  # group+other read already present
+                new_mode = '644'
+            c = subprocess.run(_sudo_wrap(['chmod', new_mode, path]),
+                               capture_output=True, timeout=15, stdin=subprocess.DEVNULL)
             if c.returncode == 0:
-                _say(f'{path} {cur}->644 (Node-RED bind-mount consumer, uid 1000)')
+                _say(f'{path} {cur}->{new_mode}'
+                     + (' (group 1000)' if new_mode == '640' else '')
+                     + ' (Node-RED bind-mount consumer, uid 1000)')
             else:
                 _say(f'⚠ could not restore {path} (mode {cur}) — Node-RED TAK '
-                     f'TLS will fail with EACCES until it is 644')
+                     f'TLS will fail with EACCES until it is readable by uid 1000')
         except Exception:
             continue
 
