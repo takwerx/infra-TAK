@@ -15921,6 +15921,21 @@ def console_rollback_api():
                                               'modules/atlas_signed_identity.py')) or {}
         except Exception as _arb:
             print(f'Rollback: ATLAS sign-in step error (non-fatal): {str(_arb)[:160]}', flush=True)
+        # ops #2007: an older release does not send ATLAS's device listener its secret. An
+        # ATLAS that still requires it would answer 401 to every device after the rollback,
+        # and nothing on the console would say why. Take the requirement off first; the next
+        # start of a release that has the feature puts it back after checking Caddy. A
+        # failure here does not stop the rollback, but the message says what to do.
+        atlas_device_reset = {}
+        try:
+            _atlas_dg = (mod_registry.MODULES.get('atlas') or {}).get('disarm_device_gate')
+            if _atlas_dg:
+                atlas_device_reset = _atlas_dg(
+                    mod_registry.get_ctx(),
+                    lambda m: print(f'Rollback: ATLAS {m}', flush=True)) or {}
+        except Exception as _adg:
+            atlas_device_reset = {'ATLAS': 'failed'}
+            print(f'Rollback: ATLAS device gate step error (non-fatal): {str(_adg)[:160]}', flush=True)
         # ops #1149: a release without the closed HLS port on a remote MediaMTX box gets the
         # port back (bind and firewall rule). A failure does not stop the rollback.
         hls_port_reset = 'none'
@@ -15965,6 +15980,10 @@ def console_rollback_api():
         if 'failed' in atlas_reset.values():
             message += (' ATLAS could not be set back to the sign-in of that version. If the '
                         'ATLAS console refuses administrators, press Update Now again.')
+        if 'failed' in atlas_device_reset.values():
+            message += (' ATLAS could not be told to stop requiring the device secret. If ATLAS '
+                        'devices stop checking in, delete the TAKMDM_DEVICE_PROXY_SECRET line from '
+                        'the ATLAS .env file and restart the ATLAS api container.')
         if compose_layout == 'failed':
             message += (' The Authentik settings file could not be prepared for that version. If CloudTAK '
                         'or ATAK Data Sync show no missions after the rollback, press Update Now again.')
@@ -40795,7 +40814,11 @@ CADDY_ADMIN_SOCKET = '/run/caddy/admin.sock'
 CADDY_ADMIN_SOCKET_MODE = '0200'
 _CADDY_MIN_FILE_PLACEHOLDER = (2, 8)
 _CADDY_PROXY_AUTH_FILES = {'console': 'infratak-proxy-auth-console',
-                           'atlas': 'infratak-proxy-auth-atlas'}
+                           'atlas': 'infratak-proxy-auth-atlas',
+                           # ops #2007 (infra-TAK #1019): ATLAS's device listener (:8449) has
+                           # its own value, never the sign-in one. "Came through forward_auth"
+                           # and "came through the device listener" are different claims.
+                           'atlas_device': 'infratak-proxy-auth-atlas-device'}
 _PROXY_AUTH_VALUE_RE = re.compile(r'^[0-9a-f]{64}$')
 # /run/caddy comes from its own drop-in, not from 10-takwerx-boot.conf: a console of an
 # earlier release rewrites that file to its own text at every start, and after a rollback
@@ -40876,6 +40899,46 @@ def _caddy_read_proxy_auth_file(kind):
     try:
         return (_read_priv(_caddy_proxy_auth_path(kind)) or '').strip()
     except Exception:
+        return ''
+
+
+def _atlas_device_proxy_token():
+    """What generate_caddyfile() writes after `X-Infratak-Device-Proxy-Auth` on ATLAS's
+    device site (:8449), or '' when Caddy must not send the header.
+
+    ops #2007 (infra-TAK #1019). ATLAS 2.33.0 and newer trust `X-SSL-Client-Cert` only when
+    this header carries the shared secret.
+
+    Only on the private layout, so the value is never written into the Caddyfile: the
+    Caddyfile holds `{file.<path>}` and Caddy reads the 0400 value file on each request.
+    A box that has not been moved yet sends nothing, and the ATLAS module arms nothing.
+
+    Sending the header is safe at any time: ATLAS ignores it until its own `.env` holds the
+    matching secret. Arming ATLAS is the dangerous half, and the module does that only
+    after it has checked what this returns (modules/atlas.py `_arm_device_gate`).
+
+    The value file is written here, before the Caddyfile that names it is loaded. A file
+    Caddy cannot read gives an EMPTY header at request time (not a refused config), and an
+    armed ATLAS would then answer 401 to every device, so any failure here returns ''.
+    """
+    try:
+        if not _caddy_private():
+            return ''
+        state = _proxy_auth_state(create=True)
+        value = (state.get('atlas_device_secret') or '').strip()
+        if not _PROXY_AUTH_VALUE_RE.match(value):
+            value = secrets.token_hex(32)
+            state = dict(state)
+            state['atlas_device_secret'] = value
+            _save_proxy_auth_state(state)
+        if _caddy_read_proxy_auth_file('atlas_device') != value:
+            _caddy_write_proxy_auth_file('atlas_device', value)
+            if _caddy_read_proxy_auth_file('atlas_device') != value:
+                raise RuntimeError('the value file does not hold the value after the write')
+        return _caddy_proxy_auth_token('atlas_device', value)
+    except Exception as e:
+        print('Caddy: ATLAS device header NOT sent, its value file could not be set up (%s)'
+              % str(e)[:160], flush=True)
         return ''
 
 
@@ -40967,7 +41030,8 @@ def _caddy_private_problem(state, wait=20, sleep=None, clock=None):
                 except OSError:
                     pass        # this account cannot look into /run/caddy: nothing to judge
                 if not why and any(v and _caddy_running_config_has(v) for v in (
-                        state.get('secret'), state.get('atlas_secret'), state.get('previous'))):
+                        state.get('secret'), state.get('atlas_secret'), state.get('previous'),
+                        state.get('atlas_device_secret'))):
                     why = 'the running Caddy config still holds a proxy auth value'
                 if not why:
                     return ''
@@ -41024,7 +41088,8 @@ def _caddy_make_private_locked(say, plog=None):
     if state.get('private') and _caddyfile_is_private(prev_caddyfile) and not _caddy_tcp_admin_open():
         # Already moved. Heal what a hand edit or a restore may have undone.
         _caddy_run_dropin_ensure()
-        for kind, key in (('console', 'secret'), ('atlas', 'atlas_secret')):
+        for kind, key in (('console', 'secret'), ('atlas', 'atlas_secret'),
+                          ('atlas_device', 'atlas_device_secret')):
             want = (state.get(key) or '').strip()
             if want and _caddy_read_proxy_auth_file(kind) != want:
                 _caddy_write_proxy_auth_file(kind, want)
@@ -41101,6 +41166,12 @@ def _caddy_make_private_locked(say, plog=None):
     if r.returncode != 0:
         return put_back('Caddy did not restart (%s)' % (
             (r.stderr or r.stdout or '').strip()[:200] or 'rc=%d' % r.returncode))
+    # ops #2007: generate_caddyfile() above may have minted the ATLAS device value into the
+    # saved state. Carry it, or the save below would drop it and the next Caddyfile would
+    # mint a second one.
+    _dev_minted = (_proxy_auth_state().get('atlas_device_secret') or '').strip()
+    if _dev_minted:
+        new_state['atlas_device_secret'] = _dev_minted
     problem = _caddy_private_problem(new_state)
     if problem:
         return put_back(problem)
@@ -42185,6 +42256,20 @@ def _proxy_auth_atlas_apply(secret, plog):
         return ['ATLAS: %s' % str(e)[:200]]
 
 
+def _proxy_auth_device_apply(secret, plog):
+    """ops #2007: give every ATLAS deployment that is armed on its device listener `secret`.
+    Returns a list of error strings. A deployment that is not armed is left alone: arming
+    is the module's call (it checks what Caddy sends first)."""
+    try:
+        if not load_settings().get('atlas_enabled'):
+            return []
+        _touched, errs = mod_registry.atlas.rotate_device_proxy_secret(
+            mod_registry.get_ctx(), secret, plog)
+        return errs
+    except Exception as e:
+        return ['ATLAS: %s' % str(e)[:200]]
+
+
 def _rotate_proxy_auth_private(say, steps, old_state, caddyfile, plog=None):
     """ops #814: rotation on a private box. Caddy reads each value from its own file on
     every request, so the new values go live at the file swap: no Caddyfile change, no
@@ -42192,6 +42277,8 @@ def _rotate_proxy_auth_private(say, steps, old_state, caddyfile, plog=None):
     ATLAS back. Called by _rotate_proxy_auth_secret(), which holds the lock."""
     old_secret = (old_state.get('secret') or '').strip()
     old_atlas = (old_state.get('atlas_secret') or '').strip()
+    # ops #2007: the ATLAS device value rotates with the others, only when this box has one.
+    old_device = (old_state.get('atlas_device_secret') or '').strip()
     if not caddyfile or not old_secret or \
             _caddy_proxy_auth_token('console', old_secret) not in caddyfile:
         return {'success': False, 'steps': steps,
@@ -42208,8 +42295,11 @@ def _rotate_proxy_auth_private(say, steps, old_state, caddyfile, plog=None):
                       'previous': old_secret, 'rotated_at': int(time.time())})
     new_state.setdefault('enforce', False)
     new_state.pop('atlas_pending', None)
+    if old_device:
+        new_state['atlas_device_secret'] = secrets.token_hex(32)
     files_written = []
     atlas_switched = [False]
+    device_switched = [False]
 
     def rollback(reason):
         say('Failed: %s. Putting the old values back.' % reason)
@@ -42218,7 +42308,8 @@ def _rotate_proxy_auth_private(say, steps, old_state, caddyfile, plog=None):
             _save_proxy_auth_state(old_state)
         except Exception as e:
             problems.append('restoring the secret file failed: %s' % str(e)[:120])
-        for kind, value in (('console', old_secret), ('atlas', old_atlas)):
+        for kind, value in (('console', old_secret), ('atlas', old_atlas),
+                            ('atlas_device', old_device)):
             if kind in files_written and value:
                 try:
                     _caddy_write_proxy_auth_file(kind, value)
@@ -42226,6 +42317,8 @@ def _rotate_proxy_auth_private(say, steps, old_state, caddyfile, plog=None):
                     problems.append('restoring the %s value file failed: %s' % (kind, str(e)[:120]))
         if atlas_switched[0] and old_atlas:
             problems.extend(_proxy_auth_atlas_apply(old_atlas, plog))
+        if device_switched[0] and old_device:
+            problems.extend(_proxy_auth_device_apply(old_device, plog))
         if problems:
             say('Rollback problems: ' + '; '.join(problems))
         else:
@@ -42241,7 +42334,10 @@ def _rotate_proxy_auth_private(say, steps, old_state, caddyfile, plog=None):
         return rollback('could not save the new value: %s' % str(e)[:120])
     say('New values saved; the console accepts old and new while Caddy switches')
 
-    for kind, key in (('console', 'secret'), ('atlas', 'atlas_secret')):
+    for kind, key in (('console', 'secret'), ('atlas', 'atlas_secret'),
+                      ('atlas_device', 'atlas_device_secret')):
+        if kind == 'atlas_device' and not old_device:
+            continue
         try:
             files_written.append(kind)
             _caddy_write_proxy_auth_file(kind, new_state[key])
@@ -42258,6 +42354,16 @@ def _rotate_proxy_auth_private(say, steps, old_state, caddyfile, plog=None):
         return rollback('ATLAS did not take the new value (%s)' % '; '.join(errs))
     if atlas_installed:
         say('ATLAS updated to its new value')
+
+    if old_device:
+        # Caddy already sends the new device value (file swap above). ATLAS gets it now:
+        # until its API container restarts, devices see 401 and retry.
+        device_switched[0] = True
+        errs = _proxy_auth_device_apply(new_state['atlas_device_secret'], plog)
+        if errs:
+            return rollback('ATLAS did not take the new device value (%s)' % '; '.join(errs))
+        if atlas_installed:
+            say('ATLAS updated to its new device value')
 
     final_state = dict(new_state)
     final_state.pop('previous', None)
@@ -49942,6 +50048,11 @@ def generate_caddyfile(settings=None):
             # is an administrator, so a client that could set them itself would
             # own the fleet. Same reasoning as the mTLS certificate header.
             _emit_ak_header_strip("        ")
+            # ops #2007 (infra-TAK #1019): the device identity headers are Caddy's alone,
+            # and only on the :8449 site below. This site answers 404 for the device
+            # paths, so this is defence in depth: a client copy never reaches ATLAS here.
+            lines.append(f"        request_header -X-SSL-Client-Cert")
+            lines.append(f"        request_header -X-Infratak-Device-Proxy-Auth")
             _emit_outpost_callback_rescue(f"{_pub_url(at_host, settings)}/")
             lines.append(f"        reverse_proxy /outpost.goauthentik.io/* {ak_up}")
             # Refused before authentication, not after: a tablet cannot complete
@@ -50048,6 +50159,13 @@ def generate_caddyfile(settings=None):
             # This SETS the header, which is what makes it safe: an inbound copy
             # from a client is replaced, never appended to.
             lines.append(f"            header_up X-SSL-Client-Cert {{http.request.tls.client.certificate_der_base64}}")
+            # ops #2007 (infra-TAK #1019): the proof that the line above came from this
+            # Caddy. Its own secret, not the sign-in one. `header_up` replaces a copy a
+            # client sent. Left out (and ATLAS never armed) when this box is not on the
+            # private layout or the value file could not be set up.
+            _at_dev_token = _atlas_device_proxy_token()
+            if _at_dev_token:
+                lines.append(f"            header_up X-Infratak-Device-Proxy-Auth {_at_dev_token}")
             lines.append(f"        }}")
             lines.append(f"    }}")
             lines.append(f"    respond 404")
@@ -146796,6 +146914,9 @@ _MODULE_CTX = {
     # own except-handler turns it into a failed deploy. /redteam-selfaudit fails the build
     # on a raw reload anywhere outside _caddy_reload_checked().
     '_caddy_reload': _caddy_reload,
+    # ops #2007: the ATLAS module asks Caddy's running config before it arms the device
+    # secret (raises when Caddy's admin API cannot be asked; the module then reloads).
+    '_caddy_admin_config_text': _caddy_admin_config_text,
     # GH #137: ATLAS refuses to deploy onto a Caddy that cannot parse its device site,
     # and names the real reason when generate_caddyfile's backstop restored the old file.
     '_caddy_version_tuple': _caddy_version_tuple,
@@ -146905,6 +147026,23 @@ try:
 except Exception as _cp_e:
     print(f"Startup migration: ⚠ SECURITY: Caddy private layout error (retries next "
           f"restart): {_cp_e}", flush=True)
+
+
+# ops #2007 (infra-TAK #1019): every console start, after the private move above. Caddy sends
+# ATLAS's device listener its own secret; once that is proven, each ATLAS deployment is armed
+# to require it, and one that is armed but no longer sent the value is disarmed. In a thread:
+# it may restart ATLAS containers and wait for them. Never raises.
+def _startup_atlas_device_gate_converge():
+    try:
+        _fn = (mod_registry.MODULES.get('atlas') or {}).get('converge_device_gate')
+        if _fn:
+            _fn(mod_registry.get_ctx(), lambda m: print(f'ATLAS device gate: {m}', flush=True))
+    except Exception as _dg_e:
+        print(f'ATLAS device gate: converge error (non-fatal): {str(_dg_e)[:160]}', flush=True)
+
+
+threading.Thread(target=_startup_atlas_device_gate_converge, daemon=True,
+                 name='startup-atlas-device-gate-converge').start()
 
 
 # ── TAK Client Feed — the ONE public, token-authed route family (v10.1.76) ──
