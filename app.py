@@ -20875,7 +20875,7 @@ def connectivity_anchor_disconnect_api():
 # bootstrap.sh: commit it, then update BOTH the commit SHA in the URL and the digest
 # below (`git show <sha>:scripts/connectivity-anchor-bootstrap.sh | shasum -a 256`).
 _CONN_ANCHOR_BOOTSTRAP_COMMIT = '509c58fcd962d0e0b06a0866241f2e0b5f28c20a'
-_CONN_ANCHOR_BOOTSTRAP_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+_CONN_ANCHOR_BOOTSTRAP_SHA256 = '228af79061dbdc9307df3779829258efd664660b99b052ff1ca1be31b035c556'
 _CONN_ANCHOR_BOOTSTRAP_RAW = ('https://raw.githubusercontent.com/takwerx/infra-TAK/'
                               + _CONN_ANCHOR_BOOTSTRAP_COMMIT
                               + '/scripts/connectivity-anchor-bootstrap.sh')
