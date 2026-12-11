@@ -44774,6 +44774,49 @@ def _get_mediamtx_upstream(settings):
     return '127.0.0.1:5080'
 
 
+# ops #2119: MediaMTX on a REMOTE host in Custom Certificate mode. Caddy issues no certificate
+# there, so "Caddy has a certificate pair for the stream name" says nothing about the host: an
+# old Let's Encrypt pair can sit in Caddy's store while the host serves plain HLS (Caddy then
+# talked https to a plain port: 502), and a host that went Let's Encrypt, then custom, really
+# serves https. The host's own mediamtx.yml is the truth. The last answer is kept in a file in
+# CONFIG_DIR (one line: `HOST yes|no`) for a Caddyfile written while the host cannot be read.
+_MEDIAMTX_REMOTE_HLS_ENC_FILE = 'mediamtx_remote_hls_encryption'
+_MEDIAMTX_REMOTE_HLS_ENC_SH = (
+    "echo '##YML##'; cat /usr/local/etc/mediamtx.yml 2>/dev/null; echo '##END##'"
+)
+
+
+def _mediamtx_remote_hls_encryption(cfg, host):
+    """ops #2119: the remote MediaMTX host's real `hlsEncryption`: True, False, or None when
+    it cannot be known (host not reachable and no earlier answer, no mediamtx.yml there).
+    One read of the host's mediamtx.yml (15 s at most); a good answer is saved, and the saved
+    answer for the same host stands in when a later read fails. Never raises."""
+    path = os.path.join(CONFIG_DIR, _MEDIAMTX_REMOTE_HLS_ENC_FILE)
+    try:
+        ok, out = _module_run_root(cfg, _MEDIAMTX_REMOTE_HLS_ENC_SH, timeout=15)
+        m = re.search(r'##YML##\n(.*?)##END##', out or '', re.S) if ok else None
+        if m and m.group(1).strip():
+            enc = _mediamtx_yml_scalar(m.group(1), 'hlsEncryption').lower() in ('yes', 'true')
+            try:
+                fd, tmp = tempfile.mkstemp(prefix='.mediamtx-hls-enc-', dir=CONFIG_DIR)   # 0600
+                with os.fdopen(fd, 'w') as f:
+                    f.write(f"{host} {'yes' if enc else 'no'}\n")
+                os.replace(tmp, path)
+            except Exception:
+                pass
+            return enc
+    except Exception:
+        pass
+    try:
+        with open(path) as f:
+            saved = f.read().split()
+        if len(saved) == 2 and saved[0] == host and saved[1] in ('yes', 'no'):
+            return saved[1] == 'yes'
+    except Exception:
+        pass
+    return None
+
+
 def _get_mediamtx_hls_upstream(settings):
     """Return (upstream, hls_encrypted) for MediaMTX HLS in Caddy.
 
@@ -44810,6 +44853,14 @@ def _get_mediamtx_hls_upstream(settings):
             # MediaMTX), evaluated by the local takwerx process. It returned False on
             # every non-root box regardless of the remote's state, so split-server
             # deployments always got the plain-HTTP upstream. Test it with privilege.
+            if (settings.get('ssl_mode') or '') == 'custom':
+                # ops #2119: Caddy issues no certificate in Custom Certificate mode, so what
+                # is in its store (maybe an old Let's Encrypt pair) says nothing about the
+                # host. Read the host's real `hlsEncryption`. None (host not readable, no
+                # earlier answer): fall through to the guess below, as before.
+                real = _mediamtx_remote_hls_encryption(cfg, host)
+                if real is not None:
+                    return f'{host}:8888', real
             mtx_domain = _get_service_domain(settings, 'mediamtx') if settings.get('fqdn') else ''
             cert_base = _caddy_acme_cert_base(mtx_domain)
             enc = bool(mtx_domain and _caddy_cert_pair_ready(
