@@ -558,6 +558,8 @@ PATH_ALLOW_EXACT = (
     # inherent near-root as writing the unit itself). Exact paths only, NOT the
     # /usr/local/sbin prefix (which stays denied as a root-PATH escalation surface).
     '/usr/local/sbin/tak-console-restart.sh',   # daily console-restart timer
+    '/etc/needrestart/restart.d/takwerx-console.service',  # ops #2079: needrestart gate script (run by
+    '/etc/needrestart/restart.d/takwerx-broker.service',   # needrestart as root in place of `systemctl restart`)
     '/usr/local/sbin/infratak-f2b-notify',       # fail2ban off-box notify hook
     '/usr/local/sbin/infratak-f2b-watch',        # ops #1406: the same script, run by the watch timer
     '/usr/local/sbin/takserver-renew-letsencrypt.sh',  # ops #633: daily LE renewal
@@ -785,6 +787,8 @@ PATH_CLASS = {
     '/usr/bin/caddy': DEST_ASSET,
     '/usr/local/bin/mediamtx': DEST_ASSET,
     '/usr/local/sbin/tak-console-restart.sh': DEST_ASSET,
+    '/etc/needrestart/restart.d/takwerx-console.service': DEST_ASSET,
+    '/etc/needrestart/restart.d/takwerx-broker.service': DEST_ASSET,
     '/usr/local/sbin/infratak-f2b-notify': DEST_ASSET,
     '/usr/local/sbin/infratak-f2b-watch': DEST_ASSET,
     '/usr/local/sbin/takserver-renew-letsencrypt.sh': DEST_ASSET,
@@ -813,6 +817,8 @@ PATH_CLASS_PENDING = {
     '/opt/tak-guarddog/': 'W2 part 2b', '/usr/sbin/ufw': 'W2 part 2',
     '/usr/bin/caddy': 'W2 part 2', '/usr/local/bin/mediamtx': 'W2 part 2',
     '/usr/local/sbin/tak-console-restart.sh': 'W2 part 2',
+    '/etc/needrestart/restart.d/takwerx-console.service': 'W2 part 2',
+    '/etc/needrestart/restart.d/takwerx-broker.service': 'W2 part 2',
     '/usr/local/sbin/infratak-f2b-notify': 'W2 part 2',
     '/usr/local/sbin/infratak-f2b-watch': 'W2 part 2',
     '/usr/local/sbin/takserver-renew-letsencrypt.sh': 'W2 part 2',

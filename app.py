@@ -139633,6 +139633,136 @@ exit 0
 '''
 
 
+# ops #2079 (Thu Dec 10, 2026): Ubuntu's daily update (apt-daily-upgrade, unattended-upgrades)
+# upgraded libraries while modules were deploying, and needrestart ran
+# `systemctl restart takwerx-broker.service takwerx-console.service`. The console runs
+# deploys inside its own process, so the restart killed them ("deploy stopped without
+# finishing"; three restarts in four minutes on a fresh Ubuntu 24.04 box).
+# needrestart runs /etc/needrestart/restart.d/<unit> INSTEAD of `systemctl restart <unit>`
+# when that file is executable, and picks it at the moment of the restart (verified in
+# needrestart's source, sub restart_cmd). So a script named after each of our two units
+# can ask the console whether a deploy or update is running (the same /api/console/restart-safe
+# gate the nightly restart timer uses) and either restart now or hold the restart back
+# and try again every 10 minutes. The restart still happens once the box is idle, so the
+# console and broker still pick up the patched libraries; it only never happens mid-deploy.
+_NEEDRESTART_RESTART_D = '/etc/needrestart/restart.d'
+_NEEDRESTART_GATED_UNITS = ('takwerx-console.service', 'takwerx-broker.service')
+_NEEDRESTART_GATE_SCRIPT = r'''#!/bin/bash
+# infra-TAK: needrestart restart script for takwerx-console and takwerx-broker (ops #2079).
+# needrestart runs this file INSTEAD of `systemctl restart <name>`; the file name is the unit.
+# It restarts the unit when the console says nothing is deploying or updating, and holds the
+# restart back (retry every 10 minutes, at most 12 hours) while something is. Written by the
+# console at every start; edits are overwritten.
+set -u
+TAG=infratak-needrestart
+SVC="$(basename "$0")"
+case "$SVC" in
+    takwerx-console.service|takwerx-broker.service) ;;
+    *) echo "[$TAG] not a unit this script handles: $SVC"; exit 1 ;;
+esac
+log() { logger -t "$TAG" -- "$*" 2>/dev/null; echo "$(date -u +%FT%TZ) [$TAG] $*"; }
+
+MAX_ATTEMPTS=72      # 72 x 10 minutes
+RETRY_S=600
+ATTEMPT=0
+DEFERRED=0
+if [ "${1:-}" = "retry" ]; then
+    ATTEMPT="${2:-0}"
+    DEFERRED="${3:-0}"
+fi
+
+# main PID start time of a unit, as an epoch ('' when it is not running)
+unit_start_epoch() {
+    local pid up
+    pid="$(systemctl show -p MainPID --value "$1" 2>/dev/null)"
+    [ -n "${pid:-}" ] && [ "$pid" != "0" ] || return 0
+    up="$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')"
+    [ -n "${up:-}" ] || return 0
+    echo $(( $(date +%s) - up ))
+}
+
+# A retry: the unit may have been restarted since we held it back (Update Now, a reboot,
+# the nightly restart). Then it already runs the new libraries and needs nothing.
+if [ "$DEFERRED" -gt 0 ] 2>/dev/null; then
+    STARTED="$(unit_start_epoch "$SVC")"
+    if [ -n "${STARTED:-}" ] && [ "$STARTED" -gt "$DEFERRED" ] 2>/dev/null; then
+        log "$SVC was restarted since the restart was held back; nothing more to do"
+        exit 0
+    fi
+fi
+
+# Same port logic as tak-console-restart.sh: whatever the console unit binds, else 5001.
+PORT="$(grep -oE -- '--bind[ =][^ ]+' /etc/systemd/system/takwerx-console.service 2>/dev/null | grep -oE '[0-9]+$' | head -1)"
+[ -n "${PORT:-}" ] || PORT=5001
+
+BUSY=""
+SAFE="$(curl -ks -m 5 "https://127.0.0.1:${PORT}/api/console/restart-safe" 2>/dev/null || true)"
+if [ -z "$SAFE" ]; then
+    # No answer. A console that started minutes ago is still importing and running its startup
+    # work (ops #171), so wait. An older console that does not answer is wedged: restart is right.
+    CSTART="$(unit_start_epoch takwerx-console.service)"
+    if [ -n "${CSTART:-}" ] && [ $(( $(date +%s) - CSTART )) -lt 300 ] 2>/dev/null; then
+        BUSY="the console is still starting up"
+    fi
+elif ! printf '%s' "$SAFE" | grep -q '"safe"[: ]*true'; then
+    REASON="$(printf '%s' "$SAFE" | sed -n 's/.*"reason"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+    BUSY="${REASON:-an operation is in progress}"
+fi
+
+if [ -z "$BUSY" ]; then
+    if systemctl restart "$SVC"; then
+        log "restarted $SVC (needrestart, library update)"
+    else
+        log "restart of $SVC FAILED rc=$?"
+    fi
+    exit 0
+fi
+
+# Busy: hold the restart back and ask again later.
+if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ] 2>/dev/null; then
+    log "gave up holding back the restart of $SVC after $MAX_ATTEMPTS tries (still busy: $BUSY); the next console update or reboot loads the new libraries"
+    exit 0
+fi
+[ "$DEFERRED" -gt 0 ] 2>/dev/null || DEFERRED="$(date +%s)"
+NEXT=$((ATTEMPT + 1))
+if systemd-run --quiet --on-active="$RETRY_S" --unit="infratak-needrestart-${SVC%.service}-retry-$NEXT" \
+        "/etc/needrestart/restart.d/$SVC" retry "$NEXT" "$DEFERRED" >/dev/null 2>&1; then
+    log "held back the restart of $SVC: $BUSY; will ask again in $((RETRY_S / 60)) minutes (try $NEXT)"
+else
+    log "held back the restart of $SVC: $BUSY; a retry is already waiting"
+fi
+exit 0
+'''
+
+
+def _ensure_needrestart_gate():
+    """ops #2079: put the needrestart gate script in place for each of our two units.
+
+    Idempotent, runs at every console start. Ubuntu/Debian only (nothing happens where
+    /etc/needrestart/restart.d does not exist: Rocky/RHEL have no needrestart). Returns a short
+    status string for the boot log, or '' when nothing changed."""
+    try:
+        if not os.path.isdir(_NEEDRESTART_RESTART_D):
+            return ''
+        changed = []
+        for unit in _NEEDRESTART_GATED_UNITS:
+            path = f'{_NEEDRESTART_RESTART_D}/{unit}'
+            cur = ''
+            if os.path.exists(path):
+                try:
+                    cur = _read_priv(path)
+                except Exception:
+                    cur = ''
+            if cur != _NEEDRESTART_GATE_SCRIPT or not os.access(path, os.X_OK):
+                _write_priv(path, _NEEDRESTART_GATE_SCRIPT, perm=0o755)
+                changed.append(unit)
+        if changed:
+            return 'needrestart gate installed for ' + ', '.join(changed)
+        return ''
+    except Exception as _e:
+        return f'needrestart gate warning: {str(_e)[:120]}'
+
+
 def _ensure_console_restart_timer(settings=None):
     """v0.9.44: install/repair the daily console-restart timer + idle-gate script.
 
@@ -141150,6 +141280,15 @@ def _startup_migrations():
                 print(f"Startup migration: {_crt_msg}", flush=True)
         except Exception as _crt_e:
             print(f"Startup migration: console-restart timer error: {_crt_e}", flush=True)
+
+        # ops #2079: Ubuntu's nightly update must never restart the console or broker in the
+        # middle of a deploy. Runs every boot, idempotent.
+        try:
+            _nrg_msg = _ensure_needrestart_gate()
+            if _nrg_msg:
+                print(f"Startup migration: {_nrg_msg}", flush=True)
+        except Exception as _nrg_e:
+            print(f"Startup migration: needrestart gate error: {_nrg_e}", flush=True)
 
         # v10.1.3 — converge the console cert onto a host.docker.internal SAN so CloudTAK
         # validates (not disables) TLS to the console. Rides every update's restart; two-step
