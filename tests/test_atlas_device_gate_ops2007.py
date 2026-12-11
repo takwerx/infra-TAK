@@ -732,3 +732,25 @@ def test_remove_env_value_takes_every_copy_and_nothing_else(tmp_path):
     assert atlas._remove_env_value(str(env), atlas.DEVICE_SECRET_ENV) is True
     assert env.read_text() == 'A=1\nB=2\n# %s=comment\n' % atlas.DEVICE_SECRET_ENV
     assert atlas._remove_env_value(str(env), atlas.DEVICE_SECRET_ENV) is False
+
+
+# ── a box with no domain (IP only): no Caddyfile, no device site, never armed ──────
+
+def test_generate_caddyfile_returns_before_any_site_when_the_box_has_no_domain():
+    """ops #2007 round 3. `generate_caddyfile` stops at an empty `fqdn` before it writes the
+    ATLAS device site, so an IP-only box never gets a :8449 site or the header."""
+    src = _generate_src()
+    stop = src.index("if not domain:\n        return")
+    assert stop < src.index('mod_registry.atlas.caddy_sites')
+    assert stop < src.index('_atlas_device_proxy_token()')
+
+
+def test_a_box_with_no_domain_is_never_armed_and_its_atlas_is_left_alone(tmp_path, monkeypatch):
+    """No Caddyfile on the box (no domain) is `no device site`: the boot check does not arm,
+    does not restart ATLAS, and does not touch its `.env`."""
+    box = Box(tmp_path, monkeypatch, caddyfile='')
+    box.ctx['generate_caddyfile'] = lambda s: None       # what it does with no domain
+    assert box.one() == 'skipped'
+    assert atlas._converge_device_gate_locked(box.ctx, box.say) == {}
+    assert box.env() == '' and box.restarts == []
+    assert any('no device site' in line for line in box.log)
