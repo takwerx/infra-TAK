@@ -68664,7 +68664,11 @@ def run_cloudtak_deploy(cfg=None):
             plog("")
             plog("━━━ Step 3/6: Cloning/Updating CloudTAK on remote ━━━")
             # ops #1273: a fork has no release tags: no lookup, no pin, no 13.x hop, no downgrade guard.
-            remote_release_tag = None if _src['custom'] else _get_cloudtak_target_release_tag(use_cache=False)
+            # ops #2096: no pin fallback inside the lookup, so a failed lookup is known as one (see the local Deploy).
+            remote_release_tag = None if _src['custom'] else _get_cloudtak_target_release_tag(use_cache=False, allow_fallback=False)
+            _rv_lookup_failed = (not _src['custom']) and not remote_release_tag
+            if _rv_lookup_failed:
+                remote_release_tag = 'v' + CLOUDTAK_VETTED_RELEASE
             # ops #1074: an old MinIO folder on the remote host stops at 13.x first (14 cannot move it).
             _rs_ok, _ = _ssh_probe(remote_cfg, "test -d ~/CloudTAK/.docker-store", timeout=20)
             if _src['custom'] and _rs_ok:
@@ -68680,6 +68684,7 @@ def run_cloudtak_deploy(cfg=None):
                     return
                 plog(f"  Old MinIO folder on the remote host: installing {_rt} first (CloudTAK 14 cannot move it into Garage).")
                 remote_release_tag = _rt
+                _rv_lookup_failed = False   # ops #2096: this tag was just looked up, it is not the pin
             # ops #1334: the same never-downgrade guard as Update (see the local Deploy).
             _rv_now = ''
             try:
@@ -68687,6 +68692,12 @@ def run_cloudtak_deploy(cfg=None):
             except Exception:
                 pass
             if _cloudtak_version_is_newer(_rv_now, remote_release_tag):
+                if _rv_lookup_failed:
+                    plog("✗ Could not look up the latest CloudTAK release (GitHub did not answer or refused the request).")
+                    plog(f"  CloudTAK {_rv_now} is running, and the built-in fallback ({remote_release_tag}) is older, so Deploy did not go on.")
+                    plog("  Nothing was changed and CloudTAK is still running as before. Check this box's DNS/internet and try again in a few minutes.")
+                    cloudtak_deploy_status.update({'running': False, 'error': True})
+                    return
                 plog(f"✓ CloudTAK {_rv_now} is newer than the version we test ({remote_release_tag}). Nothing to do.")
                 plog("  Nothing was changed and CloudTAK is still running as before.")
                 cloudtak_deploy_status.update({'running': False, 'error': False})
@@ -68906,7 +68917,12 @@ def run_cloudtak_deploy(cfg=None):
         plog("")
         plog("━━━ Step 2/7: Cloning CloudTAK ━━━")
         # ops #1273: a fork has no release tags: no lookup, no pin, no 13.x hop, no downgrade guard.
-        release_tag = None if _src['custom'] else _get_cloudtak_target_release_tag(use_cache=False)
+        # ops #2096: ask without the pin fallback, so a failed lookup is known as one. The pin is still
+        # the target for a box that is not newer than it (a first Deploy with no route to GitHub).
+        release_tag = None if _src['custom'] else _get_cloudtak_target_release_tag(use_cache=False, allow_fallback=False)
+        _dv_lookup_failed = (not _src['custom']) and not release_tag
+        if _dv_lookup_failed:
+            release_tag = 'v' + CLOUDTAK_VETTED_RELEASE
         if _src['custom']:
             if os.path.isdir(os.path.join(cloudtak_dir, '.docker-store')):
                 plog("✗ This box still has the old MinIO folder (~/CloudTAK/.docker-store). A fork cannot move it into Garage.")
@@ -68931,6 +68947,7 @@ def run_cloudtak_deploy(cfg=None):
                 return
             plog(f"  Old MinIO folder found: installing {_dh_tag} first (CloudTAK 14 cannot move it into Garage).")
             release_tag = _dh_tag
+            _dv_lookup_failed = False   # ops #2096: this tag was just looked up, it is not the pin
         # ops #1334: Deploy has the same "never downgrade" guard as Update. When the release lookup
         # fails the pin (13.127.0) is used, and over a CloudTAK 14 box that is a downgrade.
         _dv_now = ''
@@ -68939,6 +68956,13 @@ def run_cloudtak_deploy(cfg=None):
         except Exception:
             pass
         if _cloudtak_version_is_newer(_dv_now, release_tag):
+            if _dv_lookup_failed:
+                # ops #2096: the pin is not an answer from upstream. Say the lookup failed, as Update does.
+                plog("✗ Could not look up the latest CloudTAK release (GitHub did not answer or refused the request).")
+                plog(f"  CloudTAK {_dv_now} is running, and the built-in fallback ({release_tag}) is older, so Deploy did not go on.")
+                plog("  Nothing was changed and CloudTAK is still running as before. Check this box's DNS/internet and try again in a few minutes.")
+                cloudtak_deploy_status.update({'running': False, 'error': True})
+                return
             plog(f"✓ CloudTAK {_dv_now} is newer than the version we test ({release_tag}). Nothing to do.")
             plog("  Nothing was changed and CloudTAK is still running as before.")
             cloudtak_deploy_status.update({'running': False, 'error': False})
@@ -81991,6 +82015,20 @@ def authentik_page():
 def authentik_control():
     action = request.json.get('action')
     settings = load_settings()
+
+    def _dev_lookup_failed():
+        # ops #2096: True on the dev channel when GitHub cannot be asked for the newest Authentik release
+        # right now (rate limit, offline). On dev that release is the target; when the lookup fails the
+        # target is a remembered tag or AUTHENTIK_DEV_RELEASE, and a box that already runs something newer
+        # is not "downgrading": the console could not learn what upstream has. Asks live (`live_only`: a
+        # remembered answer does not count). Main never asks GitHub. Inline on purpose: tests cut this function out of app.py by name.
+        if (settings.get('update_channel') or 'main').strip().lower() != 'dev':
+            return False
+        try:
+            return not _gh_latest_release_tag('goauthentik/authentik', fresh=True, live_only=True)
+        except Exception:
+            return True
+
     deploy_cfg = _get_module_deployment_config(settings, 'authentik_deployment')
     if deploy_cfg.get('target_mode') == 'remote':
         remote = deploy_cfg.get('remote', {})
@@ -82035,6 +82073,12 @@ def authentik_control():
             _cur_t = (_cur['tuple'] + (0, 0, 0))[:3]
             _tgt_t = (_ak_ver_tuple(latest) + (0, 0, 0))[:3]
             if _cur_t > _tgt_t:
+                if _dev_lookup_failed():
+                    # ops #2096: see the local branch.
+                    return jsonify({'error': f'Could not look up the latest Authentik release (GitHub did not answer or '
+                                             f'refused the request), so Update cannot tell what the dev channel targets. '
+                                             f'{_rh} runs v{_cur["tag"]} ({_cur["what"]}), which is newer than v{latest}, '
+                                             f'the last answer we have. Nothing was changed. Try again in a few minutes.'}), 500
                 return jsonify({'error': f'Refusing to downgrade Authentik on {_rh}: v{_cur["tag"]} '
                                          f'({_cur["what"]}), this channel targets v{latest}. '
                                          f'Nothing was changed. Promote the vetted release instead of '
@@ -82178,6 +82222,12 @@ def authentik_control():
         # but the button is always live — and now that the .env pin actually converges, a
         # downgrade would TAKE where before .env silently absorbed it.
         if _inst and _cur['tuple'] > (_ak_ver_tuple(latest) + (0, 0, 0))[:3]:
+            if _dev_lookup_failed():
+                # ops #2096: the target above came from a remembered tag or the built-in fallback, not from upstream.
+                return jsonify({'error': f'Could not look up the latest Authentik release (GitHub did not answer or '
+                                         f'refused the request), so Update cannot tell what the dev channel targets. '
+                                         f'v{_inst} ({_cur["what"]}) is newer than v{latest}, the last answer we have. '
+                                         f'Nothing was changed. Try again in a few minutes.'}), 500
             return jsonify({'error': f'Refusing to downgrade Authentik: v{_inst} '
                                      f'({_cur["what"]}), this channel targets v{latest}. Promote the vetted '
                                      f'release instead of downgrading a live IdP. Nothing was changed.'}), 409
