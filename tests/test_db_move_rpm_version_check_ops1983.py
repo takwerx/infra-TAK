@@ -89,7 +89,8 @@ def box(tmp_path, monkeypatch):
          'UPLOAD_DIR': str(tmp_path)}   # package files are read from the uploads folder only (ops #1483)
     exec(_const('_TAK_RELEASE_RE'), n)
     for fn in ('_tak_release_key', '_remote_takserver_database_version', '_local_deb_control_fields',
-               '_local_rpm_fields', '_assert_uploaded_db_deb_matches_server_one'):
+               '_local_deb_name_fields', '_local_rpm_fields', '_assert_uploaded_db_deb_matches_server_one',
+               '_validate_fedhub_deb_path'):
         if _src(fn):
             exec(compile(_src(fn), 'app.py:' + fn, 'exec'), n)
 
@@ -196,11 +197,89 @@ def test_deb_mismatch_still_refused(box):
     assert 'version mismatch' in err and '5.8-RELEASE104' in err and '.deb' in err
 
 
-def test_deb_unreadable_keeps_the_old_message(box):
-    # No dpkg-deb on PATH at all.
+def test_deb_with_a_failing_dpkg_deb_keeps_the_old_message(box):
+    # dpkg-deb IS on the console but cannot read the file (a damaged upload): still refused,
+    # never guessed from the file name.
+    _stub(pathlib.Path(os.environ['PATH'].split(os.pathsep)[0]), 'dpkg-deb', 'exit 2')
     ok, err = box.ns['_assert_uploaded_db_deb_matches_server_one'](S1, box.package_file(DEB_NAME), DEB_NAME)
     assert ok is False
     assert err == f'Could not read Version from uploaded {DEB_NAME} (dpkg-deb -f failed).'
+
+
+# ── ops #2055: a Rocky console has no dpkg-deb but holds the .deb for an Ubuntu database host ──
+
+def test_deb_without_dpkg_deb_reads_name_and_version_from_the_file_name(box):
+    # No dpkg-deb on PATH at all (a Rocky/RHEL console).
+    assert box.ns['_local_deb_control_fields'](box.package_file(DEB_NAME)) == ('takserver-database', '5.8-RELEASE105')
+
+
+def test_rocky_console_moves_db_to_ubuntu_host_with_matching_version(box):
+    """The reported case: no dpkg-deb on the console, the Ubuntu host says dpkg 5.8-RELEASE104."""
+    box.ns['_ssh_probe'] = lambda cfg, cmd, timeout=10, **kw: (True, '5.8-RELEASE104') if 'dpkg-query' in cmd else (False, 'wrong query')
+    name = 'takserver-database_5.8-RELEASE104_all.deb'
+    ok, err = box.ns['_assert_uploaded_db_deb_matches_server_one'](S1, box.package_file(name), name)
+    assert (ok, err) == (True, None), err
+
+
+def test_rocky_console_deb_version_mismatch_is_still_refused(box):
+    box.ns['_ssh_probe'] = lambda cfg, cmd, timeout=10, **kw: (True, '5.8-RELEASE103')
+    name = 'takserver-database_5.8-RELEASE104_all.deb'
+    ok, err = box.ns['_assert_uploaded_db_deb_matches_server_one'](S1, box.package_file(name), name)
+    assert ok is False
+    assert 'version mismatch' in err and '5.8-RELEASE103' in err and '5.8-RELEASE104' in err
+
+
+def test_rocky_console_deb_of_the_core_package_is_refused(box):
+    box.ns['_ssh_probe'] = lambda cfg, cmd, timeout=10, **kw: (True, '5.8-RELEASE104')
+    name = 'takserver-core_5.8-RELEASE104_all.deb'
+    ok, err = box.ns['_assert_uploaded_db_deb_matches_server_one'](S1, box.package_file(name), name)
+    assert ok is False and 'takserver-core' in err
+
+
+def test_deb_name_that_holds_no_version_is_refused_with_the_old_message(box):
+    ok, err = box.ns['_assert_uploaded_db_deb_matches_server_one'](S1, box.package_file('database.deb'), 'database.deb')
+    assert ok is False
+    assert err == 'Could not read Version from uploaded database.deb (dpkg-deb -f failed).'
+
+
+@pytest.mark.parametrize('name, want', [
+    ('takserver-database_5.8-RELEASE104_all.deb', ('takserver-database', '5.8-RELEASE104')),
+    ('takserver-core_5.8-RELEASE104_all.deb', ('takserver-core', '5.8-RELEASE104')),
+    ('takserver-fed-hub_5.8-RELEASE104_all.deb', ('takserver-fed-hub', '5.8-RELEASE104')),
+    ('takserver-database_1%3a5.8-RELEASE104_all.deb', ('takserver-database', '1:5.8-RELEASE104')),
+    ('takserver-database-5.8-RELEASE104.deb', (None, None)),
+    ('takserver-database_5.8-RELEASE104.deb', (None, None)),
+    ('_5.8-RELEASE104_all.deb', (None, None)),
+    ('takserver-database_x.8-RELEASE104_all.deb', (None, None)),
+    ('takserver-database_5_all.deb', (None, None)),
+    ('takserver-database_5.8_all.rpm', (None, None)),
+    ('a_' * 20000 + '.deb', (None, None)),
+])
+def test_deb_file_name_reading(box, name, want):
+    # the function reads the name only: no file is needed
+    assert box.ns['_local_deb_name_fields']('/uploads/' + name) == want
+
+
+def test_fedhub_deb_on_a_console_without_dpkg_deb_is_named_from_the_file(box):
+    # Federation Hub name check (same helper): a Rocky console with a hub on an Ubuntu host.
+    ok, err = box.ns['_validate_fedhub_deb_path'](box.package_file('takserver-fed-hub_5.8-RELEASE104_all.deb'))
+    assert (ok, err) == (True, None), err
+    ok, err = box.ns['_validate_fedhub_deb_path'](box.package_file('takserver-database_5.8-RELEASE104_all.deb'))
+    assert ok is False and 'Wrong package' in err
+    ok, err = box.ns['_validate_fedhub_deb_path'](box.package_file('hub.deb'))
+    assert ok is False and 'Could not read package name' in err
+
+
+def test_deb_file_name_reading_uses_no_regex():
+    src = _src('_local_deb_name_fields')
+    assert src and 're.' not in src and '_TAK_RELEASE_RE' not in src
+
+
+def test_dpkg_deb_wins_over_the_file_name_when_it_is_on_the_console(box):
+    # A file named 104 whose control file says 105: the header is the truth.
+    box.deb_tools(ver='5.8-RELEASE105')
+    name = 'takserver-database_5.8-RELEASE104_all.deb'
+    assert box.ns['_local_deb_control_fields'](box.package_file(name)) == ('takserver-database', '5.8-RELEASE105')
 
 
 # ── the file-name fallback (no rpm tool on the console) reads plain strings ─────────────────

@@ -2541,10 +2541,13 @@ REMOTE_ASSIST_REPO = "https://github.com/cfd2474/EUD_Remote_Assist_Portal.git"
 # unreviewed; a release is a deliberate act. A release is only used when its tag really contains
 # that version (the tag's VERSION file must match: on 2026-10-26 the eud_3.3.0/eud_3.4.0 tags
 # pointed at the v3.1.4 commit), and the deploy log + settings record the tag and commit.
-# 05ca341 = "Release v3.1.4" is the FLOOR: what an offline box (or one whose newest release tag
-# is broken) installs. It is expected to go stale between bumps and is never an update target.
-REMOTE_ASSIST_SHA = "05ca3410d8b81f4807c637dd0c68ebfcfc70b8d6"
-REMOTE_ASSIST_PIN_VERSION = "3.1.4"   # upstream's VERSION file at REMOTE_ASSIST_SHA
+# de1d3af = upstream's `eud_3.5.1` tag, "Release v3.5.1", is the FLOOR: what an offline box (or one
+# whose newest release tag is broken) installs. It is expected to go stale between bumps and is
+# never an update target. ops #2037: moved up from v3.1.4 after v3.5.1 was box-tested (Update from
+# 3.1.4 and from 3.4.1, fresh Deploy on Ubuntu and Rocky). With the floor at 3.1.4 an offline
+# Update on a box already on 3.2 or newer stopped with "not downgrading".
+REMOTE_ASSIST_SHA = "de1d3af6f49080f90760817f4f4805ba99bc8620"
+REMOTE_ASSIST_PIN_VERSION = "3.5.1"   # upstream's VERSION file at REMOTE_ASSIST_SHA
 REMOTE_ASSIST_API_REPO = "cfd2474/EUD_Remote_Assist_Portal"
 REMOTE_ASSIST_INSTALL_DIR = os.path.expanduser("~/eud-remote-assist")
 REMOTE_ASSIST_PORT = 8767
@@ -5594,7 +5597,12 @@ def _key_primary_fprs(armored):
     try:
         with tempfile.TemporaryDirectory() as home:
             os.chmod(home, 0o700)
-            r = subprocess.run(['gpg', '--batch', '--homedir', home, '--with-colons', '--show-keys'],
+            # ops #2057: the real gpg, not the broker shim. A non-root console has the shim first on PATH and the
+            # broker allows `gpg --dearmor` only, so a bare `gpg --homedir ... --show-keys` is denied once
+            # enforcing is on. This is a read-only probe of key bytes on stdin in a private temp dir: it needs no
+            # privilege, so it runs as the console user and the broker allow-list stays as it is.
+            _gpg = '/usr/bin/gpg' if os.path.exists('/usr/bin/gpg') else 'gpg'
+            r = subprocess.run([_gpg, '--batch', '--homedir', home, '--with-colons', '--show-keys'],
                                input=armored, capture_output=True, timeout=30)
     except Exception:
         return None
@@ -5854,7 +5862,9 @@ def _docker_key_fingerprint(armored_key):
     try:
         with _tf.TemporaryDirectory() as home:
             os.chmod(home, 0o700)
-            r = subprocess.run(['gpg', '--batch', '--homedir', home, '--with-colons', '--show-keys'],
+            # ops #2057: the real gpg, not the broker shim (see _key_primary_fprs).
+            _gpg = '/usr/bin/gpg' if os.path.exists('/usr/bin/gpg') else 'gpg'
+            r = subprocess.run([_gpg, '--batch', '--homedir', home, '--with-colons', '--show-keys'],
                                input=armored_key, capture_output=True, text=True, timeout=30)
         for line in (r.stdout or '').splitlines():
             f = line.split(':')
@@ -11546,7 +11556,7 @@ def _hardening_control_w9():
     """W9 — sshd, sudo and cron hardening."""
     return {'key': 'W9_access', 'title': 'SSH, sudo and cron hardening',
             'desc': 'A short sshd drop-in (login time, attempt and session limits, keep-alive, no X11 '
-                    'forwarding), a sudo log with a 5-minute password timeout, and cron files closed to other '
+                    'forwarding), a 5-minute sudo password timeout (and a sudo log file where sudo supports one), and cron files closed to other '
                     'users. Port, password and key logins, root login and forwarding are not touched. '
                     'A bad sshd file is rolled back before anyone is cut off. Turning Hardened off '
                     'puts everything back.',
@@ -15681,8 +15691,9 @@ def _rollback_redis_hazard(console_dir, ref, label, compose_image, seen_version)
     ops #1306 / #1330: before 10.4.9 a floating redis tag (alpine, latest, 8) was pinned back to
     the pin with no look at the version it really ran. The older release does that again after the
     rollback, and a redis that ran something newer cannot read the dump it saved ("Can't handle
-    RDB format version"): redis crash-loops and Authentik sign-in stops. The older code cannot be
-    changed, so say it first. `compose_image`: the redis `image:` of ~/authentik/docker-compose.yml
+    RDB format version"): redis crash-loops. ops #2071: on Authentik 2026.8.7 sign-in kept working
+    while redis looped (server and worker stayed up), but a restart of Authentik was not tried, so
+    the words say "may fail", never "would fail". The older code cannot be changed, so say it first. `compose_image`: the redis `image:` of ~/authentik/docker-compose.yml
     ('' when there is none); `seen_version`: REDIS_VERSION of the running container ('' unknown)."""
     if _console_release_app_has(console_dir, ref, 'def _authentik_redis_seen_version(') is not False:
         return ''              # that release looks at the version first (True), or git cannot say (None)
@@ -15703,8 +15714,9 @@ def _rollback_redis_hazard(console_dir, ref, label, compose_image, seen_version)
         return ''
     return (f'Authentik redis on this server runs {".".join(sv.groups())} on the floating tag "{tag}". '
             f'{label} sets a floating redis back to {older_tag}, which '
-            f'cannot read what {".".join(sv.groups())} saved, so redis would stop and Authentik '
-            'sign-in would fail until you press Update Now again.')
+            f'cannot read what {".".join(sv.groups())} saved, so redis would keep stopping and '
+            'restarting until you press Update Now again. Authentik sign-in may fail if Authentik '
+            'restarts before then.')
 
 
 def _rollback_redis_hazard_here(console_dir, ref, label):
@@ -19400,7 +19412,7 @@ def takserver_two_server_migrate_database_log():
 @app.route('/api/takserver/two-server/migration-database-deb-status', methods=['GET'])
 @login_required
 def takserver_migration_database_deb_status():
-    """Report whether uploads include takserver-database .deb (same dir as deploy/upgrade). Uses dpkg-deb locally; no SSH."""
+    """Report whether uploads include takserver-database .deb (same dir as deploy/upgrade). Uses dpkg-deb locally (or the file name when the console has none); no SSH."""
     uploaded = [f for f in os.listdir(UPLOAD_DIR) if f.endswith('.deb') or f.endswith('.rpm')]
     db_pkg = next((f for f in uploaded if 'database' in f.lower()), '')
     out = {
@@ -47056,6 +47068,10 @@ def _local_deb_control_fields(deb_path):
             return None, None
         if target.lower().endswith('.rpm'):
             return _local_rpm_fields(target)
+        if not shutil.which('dpkg-deb'):
+            # A Rocky/RHEL console has no dpkg-deb but can still hold the .deb for an Ubuntu
+            # database host: read name and version from the file name (ops #2055).
+            return _local_deb_name_fields(target)
         rp = subprocess.run(['dpkg-deb', '-f', target, 'Package'], capture_output=True, text=True, timeout=30)
         rv = subprocess.run(['dpkg-deb', '-f', target, 'Version'], capture_output=True, text=True, timeout=30)
         if rp.returncode != 0 or rv.returncode != 0:
@@ -47065,6 +47081,27 @@ def _local_deb_control_fields(deb_path):
         return (pkg or None, ver or None)
     except Exception:
         return None, None
+
+
+def _local_deb_name_fields(deb_path):
+    """(name, version) from a Debian file name `name_version_arch.deb`, or (None, None).
+
+    Used only when `dpkg-deb` is not on the console (Rocky/RHEL console, Ubuntu database
+    host, ops #2055). takserver-database_5.8-RELEASE104_all.deb -> ("takserver-database",
+    "5.8-RELEASE104"), the same string `dpkg-query` prints on the host. Plain string steps, no
+    regex on an uploaded file name (CodeQL py/polynomial-redos)."""
+    base = os.path.basename(str(deb_path))
+    if not base.lower().endswith('.deb'):
+        return None, None
+    parts = base[:-len('.deb')].split('_')
+    if len(parts) != 3:
+        return None, None
+    name, ver, arch = parts
+    # A Debian file name writes the epoch colon as %3a.
+    ver = ver.replace('%3a', ':').replace('%3A', ':')
+    if not name or not arch or not ver[:1].isdigit() or '.' not in ver:
+        return None, None
+    return name, ver
 
 
 def _local_rpm_fields(rpm_path):
@@ -47105,7 +47142,7 @@ def _validate_fedhub_deb_path(deb_path):
     """True if .deb is the TAK Federation Hub package (dpkg-deb Package contains fed + hub)."""
     pkg, _ver = _local_deb_control_fields(deb_path)
     if not pkg:
-        return False, 'Could not read package name from .deb (dpkg-deb -f). Run upload from a Linux console host.'
+        return False, 'Could not read package name from .deb (dpkg-deb -f, or the file name name_version_arch.deb).'
     pl = pkg.lower()
     if 'fed' in pl and 'hub' in pl:
         return True, None
@@ -62148,11 +62185,33 @@ def cloudtak_bootstrap_channels_fix_api():
                     'after': _tak_bootstrap_channel_state()})
 
 
+def _cloudtak_deploy_domain_problem(settings):
+    """ops #2074: '' when CloudTAK has a domain to run under, else the sentence that tells the operator why Deploy is refused.
+
+    With no domain the env points the browser at http://<ip>:5000, and TAK Server's certificate on 8446 is
+    self-signed. CloudTAK (Node) refuses it (SELF_SIGNED_CERT_IN_CHAIN), so its first-run setup and every
+    sign-in fail while the console says "CloudTAK is running and ready". A domain is the same test the remote
+    port guard uses (_remote_cloudtak_guard_ports): the main name, or all three CloudTAK names set by hand.
+    """
+    if (settings.get('fqdn') or '').strip():
+        return ''
+    if all((_get_service_domain(settings, k) or '').strip()
+           for k in ('cloudtak_map', 'cloudtak_tiles', 'cloudtak_video')):
+        return ''
+    return ('CloudTAK needs a domain name and a trusted certificate. This box has no domain, so CloudTAK '
+            'could not sign anyone in. Nothing was changed. Set up your domain on the Caddy SSL page, '
+            'then press Deploy again.')
+
+
 @app.route('/api/cloudtak/deploy', methods=['POST'])
 @login_required
 def cloudtak_deploy_api():
     data = request.get_json() or {}
     settings = load_settings()
+    # ops #2074: refuse before anything is saved or started (same for a local and a remote target)
+    _no_domain = _cloudtak_deploy_domain_problem(settings)
+    if _no_domain:
+        return jsonify({'success': False, 'error': _no_domain}), 400
     cfg = _get_cloudtak_deployment_config(settings)
     if isinstance(data.get('config'), dict):
         cfg = _normalize_cloudtak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
@@ -81169,6 +81228,8 @@ window.startDeploy = function() {
     if (d.error) {
       document.getElementById("deploy-log-dyn").textContent = "Error: " + d.error;
       document.getElementById("deploy-btn").disabled = false;
+      // ops #2074: a refused Deploy started nothing, so the "deploy in progress" banner must not stay
+      if (banner) { banner.className = "status-banner stopped"; banner.textContent = "CloudTAK was not deployed: " + d.error; }
     } else {
       window.pollLog(null);
     }

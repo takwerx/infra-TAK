@@ -51,6 +51,17 @@ TAG_SHA = '56815a8' + '0' * 33
 REL = {'tag': 'eud_3.4.1', 'version': '3.4.1'}
 
 
+def _above(version):
+    """A version one minor release above `version`: the floor moves up with each bump (ops #2037),
+    so the tests that need "newer than the floor" must not hard-code a number."""
+    major, minor, _patch = (int(x) for x in version.split('.'))
+    return f'{major}.{minor + 1}.0'
+
+
+NEWER = _above(FLOOR_VERSION)
+REL_NEWER = {'tag': f'eud_{NEWER}', 'version': NEWER}
+
+
 def _func(name):
     start = APP.index(f'def {name}(')
     m = re.compile(r'^(?:def |@|[A-Za-z_])', re.M).search(APP, APP.index('\n', start) + 1)
@@ -128,6 +139,20 @@ def _clone(tmp_path, version=None):
 
 
 # ── the floor itself ────────────────────────────────────────────────────────────────────────
+
+def test_floor_is_the_release_that_was_box_tested():
+    # ops #2037: v3.5.1 (eud_3.5.1) was box-tested: Update from 3.1.4 and 3.4.1, fresh Deploy on
+    # Ubuntu 22.04 and Rocky 9, the device port, a device back after a portal restart.
+    assert FLOOR_VERSION == '3.5.1'
+    assert FLOOR == 'de1d3af6f49080f90760817f4f4805ba99bc8620'
+
+
+def test_an_offline_update_on_a_box_on_v3_5_1_is_not_refused(tmp_path):
+    # With the floor at v3.1.4 a box on 3.2 or newer that pressed Update with no route to GitHub
+    # stopped with "not downgrading" (box-tested, ops #2037). On v3.5.1 the floor equals what is installed.
+    (head, version), _log, _g = _checkout(tmp_path, FakeGit(head=FLOOR, version=FLOOR_VERSION), None, installed='3.5.1')
+    assert version == FLOOR_VERSION
+
 
 def test_floor_is_a_full_sha_and_a_release():
     assert re.fullmatch(r'[0-9a-f]{40}', FLOOR)
@@ -281,13 +306,13 @@ def test_a_newer_checkout_is_not_downgraded_to_a_release(tmp_path):
 def test_a_newer_checkout_is_not_downgraded_to_the_floor(tmp_path):
     g = FakeGit(version=FLOOR_VERSION)
     with pytest.raises(RuntimeError, match='not downgrading'):
-        _checkout(tmp_path, g, None, installed='3.4.1')
+        _checkout(tmp_path, g, None, installed=NEWER)
     assert not any(c[0] in ('fetch', 'reset') for c in g.calls)
 
 
 def test_updating_from_the_floor_to_a_newer_release_moves_forward(tmp_path):
-    (head, version), _l, _g = _checkout(tmp_path, FakeGit(head=FLOOR, version='3.4.1'), REL, installed=FLOOR_VERSION)
-    assert (head, version) == (TAG_SHA, '3.4.1')
+    (head, version), _l, _g = _checkout(tmp_path, FakeGit(head=FLOOR, version=NEWER), REL_NEWER, installed=FLOOR_VERSION)
+    assert (head, version) == (TAG_SHA, NEWER)
 
 
 # ── wiring: Deploy and Update both follow the release, never main ──────────────────────────
@@ -348,7 +373,7 @@ def test_a_newer_checkout_is_not_offered_a_downgrade(tmp_path):
 
 def test_without_a_verified_release_the_floor_is_never_an_update_target(tmp_path):
     # offline, or the newest tag is broken: a box at or above the floor is not offered anything
-    for ver in (FLOOR_VERSION, '3.4.1'):
+    for ver in (FLOOR_VERSION, NEWER):
         info = _vinfo(tmp_path / ver, OTHER, ver, None)
         assert not info['update_available']
         assert info['latest'] == FLOOR_VERSION and info['latest_tag'] is None
