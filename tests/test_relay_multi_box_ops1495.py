@@ -954,11 +954,13 @@ def _tunnel_conf(**kw):
     parts = []
     for n in ast.parse(APP).body:
         if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in (
-                '_CONN_WG_IF', '_CONN_BOX_WG_IP', '_CONN_ANCHOR_WG_IP', '_CONN_WG_KEY_RE', '_CONN_TUNNEL_IP_RE')
+                '_CONN_WG_IF', '_CONN_BOX_WG_IP', '_CONN_ANCHOR_WG_IP', '_CONN_WG_KEY_RE', '_CONN_TUNNEL_IP_RE',
+                '_CONN_RETURN_ROUTES_PATH', '_CONN_RETURN_ROUTES_SCRIPT')
                 for t in n.targets):
             parts.append(ast.get_source_segment(APP, n))
         if isinstance(n, ast.FunctionDef) and n.name in ('_conn_wg_conf_path', '_conn_gen_box_keypair',
-                                                         '_conn_configure_box_tunnel'):
+                                                         '_conn_configure_box_tunnel', '_conn_box_tunnel_conf',
+                                                         '_conn_install_return_routes'):
             parts.append(ast.get_source_segment(APP, n))
     written = {}
 
@@ -977,8 +979,37 @@ def test_box_tunnel_config_uses_the_address_the_relay_gave():
     res, conf = _tunnel_conf(box_wg_ip='172.31.99.3')
     assert res == (True, BOX_PUB, '')
     assert 'Address = 172.31.99.3/24' in conf and 'Address = 172.31.99.2' not in conf
-    assert 'AllowedIPs = 172.31.99.1/32' in conf             # the box can only reach the relay's tunnel address
+    # ops #2095: replies to outside clients go back into the tunnel, so the peer may carry any address,
+    # but Table = off keeps the box's own routes (its default route stays on the LAN).
+    assert 'AllowedIPs = 0.0.0.0/0' in conf and 'Table = off' in conf
     assert 'Endpoint = 203.0.113.9:443' in conf and 'MTU = 1280' in conf and 'PersistentKeepalive = 25' in conf
+
+
+def test_box_tunnel_config_falls_back_to_the_old_file_when_the_script_cannot_be_installed():
+    """ops #2095: no return-route script, no return routes: the tunnel must still come up the old way."""
+    parts = []
+    for n in ast.parse(APP).body:
+        if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in (
+                '_CONN_WG_IF', '_CONN_BOX_WG_IP', '_CONN_ANCHOR_WG_IP', '_CONN_WG_KEY_RE', '_CONN_TUNNEL_IP_RE',
+                '_CONN_RETURN_ROUTES_PATH', '_CONN_RETURN_ROUTES_SCRIPT') for t in n.targets):
+            parts.append(ast.get_source_segment(APP, n))
+        if isinstance(n, ast.FunctionDef) and n.name in ('_conn_wg_conf_path', '_conn_configure_box_tunnel',
+                                                         '_conn_box_tunnel_conf', '_conn_install_return_routes'):
+            parts.append(ast.get_source_segment(APP, n))
+    written = []
+
+    def priv_chain(chains, mode='and'):
+        if chains and chains[0][0] == 'install':
+            written.append(pathlib.Path(chains[0][-2]).read_text())
+            rc = 1 if 'takwerx-relay-return-routes' in chains[0][-1] else 0
+            return types.SimpleNamespace(returncode=rc, stderr='denied')
+        return types.SimpleNamespace(returncode=0, stderr='')
+    ns = {'re': re, 'os': os, 'shutil': types.SimpleNamespace(which=lambda n: '/usr/bin/wg'),
+          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None}
+    exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
+    res = ns['_conn_configure_box_tunnel']('203.0.113.9', RELAY_PUB, 443, keypair=(BOX_PRIV, BOX_PUB))
+    assert res[0] is True
+    assert 'AllowedIPs = 172.31.99.1/32' in written[-1] and 'PostUp' not in written[-1] and 'Table' not in written[-1]
 
 
 def test_box_tunnel_config_default_is_box_1s_address():

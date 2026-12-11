@@ -20574,6 +20574,9 @@ def _conn_anchor_status():
         out['slot'] = anchor.get('slot') or 1
         out['public_ip'] = anchor.get('public_ip') or anchor.get('anchor_ip')
         out['box_wg_ip'] = _conn_box_wg_ip(anchor)
+        # ops #2095: does the relay pass the client's real address to this box ('on'/'off')?
+        out['keep_source'] = anchor.get('keep_source') or 'off'
+        out['keep_source_note'] = anchor.get('keep_source_note') or ''
         # v10.1.10: is the relay running the bootstrap we currently ship? Relays
         # provisioned by an older console keep whatever that version wrote — e.g.
         # the pre-hardening prober that bound 0.0.0.0 instead of the tunnel IP
@@ -20985,6 +20988,14 @@ def _run_connectivity_provision(anchor_ip, ssh_user, wg_port):
             'ssh_user': ssh_user,
         }
         save_settings(settings)
+        # ops #2095: a new relay passes the client's real address to this box from the start.
+        # Never fatal: the relay works either way (the box then sees the relay address).
+        try:
+            _ks_state, _ks_note = _conn_keep_source_enable(_conn_prov_log)
+            if _ks_state != 'on':
+                _conn_prov_log('Client addresses are not passed through yet: %s' % _ks_note)
+        except Exception as _ks_err:
+            _conn_prov_log('Client addresses are not passed through yet: %s' % str(_ks_err)[:120])
         _conn_prov_log('Done. The tunnel is dialing — status will show connected shortly.')
         st.update({'running': False, 'complete': True, 'error': ''})
     except Exception as ex:
@@ -21358,6 +21369,191 @@ def _conn_reassert_relay(log_fn=None):
     return True, 'Relay updated.'
 
 
+# ── ops #2095 — move one box (and then its relay) to the client's real address ────
+_CONN_OLD_CONF_RE = re.compile(
+    r'\[Interface\]\nAddress = (172\.31\.99\.\d{1,3})/24\nMTU = 1280\nPrivateKey = ([A-Za-z0-9+/]{43}=)\n\n'
+    r'\[Peer\]\nPublicKey = ([A-Za-z0-9+/]{43}=)\nEndpoint = ([0-9.]{7,15}):(\d{1,5})\n'
+    r'AllowedIPs = 172\.31\.99\.1/32\nPersistentKeepalive = 25\n')
+_CONN_KEEP_SRC_LOCK = threading.Lock()
+_CONN_KEEP_SRC_PORTS = (443, 8443, 8089, 5001)
+
+
+def _conn_parse_old_tunnel_conf(text):
+    """The five values in a tunnel file an earlier release wrote, or None.
+
+    Returns None unless the text is EXACTLY what _conn_box_tunnel_conf(return_routes=False)
+    writes: a file somebody edited by hand is never rewritten (CLAUDE.md: third-party and
+    operator config is the operator's)."""
+    m = _CONN_OLD_CONF_RE.fullmatch(text or '')
+    if not m:
+        return None
+    vals = {'box_wg_ip': m.group(1), 'priv': m.group(2), 'anchor_pubkey': m.group(3),
+            'anchor_ip': m.group(4), 'wg_port': int(m.group(5))}
+    if _conn_box_tunnel_conf(vals['box_wg_ip'], vals['priv'], vals['anchor_pubkey'],
+                             vals['anchor_ip'], vals['wg_port'], return_routes=False) != text:
+        return None
+    return vals
+
+
+def _conn_return_routes_live():
+    """Are the return routes really in the kernel now? Returns (ok, why)."""
+    try:
+        rules = subprocess.run(_sudo_wrap(['ip', '-4', 'rule', 'show']), capture_output=True,
+                               text=True, timeout=8).stdout
+        route = subprocess.run(_sudo_wrap(['ip', '-4', 'route', 'show', 'table', '5959']),
+                               capture_output=True, text=True, timeout=8).stdout
+        mangle = subprocess.run(_sudo_wrap(['iptables', '-t', 'mangle', '-S']),
+                                capture_output=True, text=True, timeout=8).stdout
+    except Exception as ex:
+        return False, 'Could not read the return routes: %s' % str(ex)[:120]
+    if 'lookup 5959' not in rules or 'dev %s' % _CONN_WG_IF not in route:
+        return False, 'The return route is not in place on this box.'
+    if mangle.count('CONNMARK') < 5:
+        return False, 'The connection-mark rules are not in place on this box (is iptables installed?).'
+    return True, ''
+
+
+def _conn_tunnel_fresh(max_age=25, wait=25):
+    """True once the tunnel has a handshake younger than max_age seconds (waits up to `wait`)."""
+    end = time.time() + wait
+    while True:
+        age = (_conn_anchor_status() or {}).get('handshake_secs')
+        if age is not None and age <= max_age:
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(2)
+
+
+def _conn_move_box_to_return_routes(log_fn):
+    """Give this box's tunnel file the return routes. Returns (ok, why).
+
+    Only a file an earlier release wrote is rewritten. The old file is kept as
+    wg0.conf.pre-2095; if the tunnel does not come back after the restart, the old file is put
+    back and the tunnel restarted again."""
+    path = _conn_wg_conf_path()
+    try:
+        cur = _read_priv(path)
+    except Exception as ex:
+        return False, 'Could not read the tunnel file: %s' % str(ex)[:120]
+    if ('PostUp = %s up' % _CONN_RETURN_ROUTES_PATH) in cur:
+        return True, ''
+    vals = _conn_parse_old_tunnel_conf(cur)
+    if not vals:
+        return False, 'The tunnel file was changed by hand, so it was left alone.'
+    if not _conn_install_return_routes():
+        return False, 'Could not put the return-route script on this box.'
+    new = _conn_box_tunnel_conf(vals['box_wg_ip'], vals['priv'], vals['anchor_pubkey'],
+                                vals['anchor_ip'], vals['wg_port'], return_routes=True)
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix='wg-', suffix='.conf')
+        os.write(fd, new.encode())
+        os.close(fd)
+        os.chmod(tmp, 0o600)
+        bak = _run_priv_chain([['cp', '-p', path, path + '.pre-2095']], mode='and')
+        if not bak or bak.returncode != 0:
+            return False, 'Could not keep a copy of the old tunnel file.'
+        inst = _run_priv_chain([['install', '-D', '-m', '600', '-o', 'root', '-g', 'root', tmp, path]], mode='and')
+        if not inst or inst.returncode != 0:
+            return False, 'Could not write the new tunnel file.'
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+    log_fn('Restarting the tunnel with return routes…')
+    _run_priv_chain([['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
+    if _conn_tunnel_fresh():
+        return True, ''
+    log_fn('The tunnel did not come back: putting the old tunnel file back.')
+    _run_priv_chain([['cp', '-p', path + '.pre-2095', path],
+                     ['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
+    return False, 'The tunnel did not come back with the return routes, so the old file was put back.'
+
+
+def _conn_keep_source_probe(target):
+    """True when this box can open a TCP connection to the relay's public address and get an
+    answer back. The connection goes out the LAN, in at the relay, down the tunnel to this
+    box and back, so a green result needs the reply path to work."""
+    for port in _CONN_KEEP_SRC_PORTS:
+        if _conn_verify_tcp(target, port).get('state') == 'green':
+            return True
+    return False
+
+
+def _conn_keep_source_record(state, note=''):
+    s = load_settings()
+    a = s.get('connectivity_anchor') or {}
+    a['keep_source'] = state
+    a['keep_source_note'] = note
+    s['connectivity_anchor'] = a
+    save_settings(s)
+    return state, note
+
+
+def _conn_keep_source_enable(log_fn=None):
+    """Make the relay forward this box's TCP with the client's real address. Returns (state, note).
+
+    Order matters (lab, ops #2095): the box gets its return routes FIRST; a relay that skips
+    MASQUERADE for a box without them leaves every connection without a reply. The relay is
+    switched last, checked with a real connection, and switched back if that fails."""
+    def _log(m):
+        if log_fn:
+            try:
+                log_fn(m)
+            except Exception:
+                pass
+    with _CONN_KEEP_SRC_LOCK:
+        anchor = load_settings().get('connectivity_anchor') or {}
+        if not anchor.get('anchor_ip'):
+            return 'off', 'No relay is configured on this box.'
+        if (anchor.get('slot') or 1) > 1:
+            return _conn_keep_source_record(
+                'off', 'This box shares a relay as box 2 or later. It keeps the relay address for now.')
+        ok, why = _conn_move_box_to_return_routes(_log)
+        if not ok:
+            return _conn_keep_source_record('off', why)
+        ok, why = _conn_return_routes_live()
+        if not ok:
+            return _conn_keep_source_record('off', why)
+        if not os.path.exists(_CONN_ANCHOR_KEY_PATH):
+            return _conn_keep_source_record('off', 'The relay login is not on this box. Use Set Up Relay with the .key file again.')
+        ssh_user = anchor.get('ssh_user') or 'ubuntu'
+        if not _CONN_SSH_USER_RE.fullmatch(ssh_user):
+            ssh_user = 'ubuntu'
+        tun = _conn_box_wg_ip(anchor)
+        target = anchor.get('public_ip') or anchor['anchor_ip']
+        if not _conn_keep_source_probe(target):
+            return _conn_keep_source_record('off', 'The relay did not answer a test connection, so nothing was changed on it.')
+        base = 'sudo bash ~/connectivity-anchor-bootstrap.sh %s ' + tun
+        okk, out = _conn_anchor_ssh(anchor['anchor_ip'], ssh_user, base % 'keep-source', timeout=60)
+        if not okk:
+            if 'Usage:' in (out or ''):
+                return _conn_keep_source_record('off', 'The relay needs updating first (Update Relay).')
+            return _conn_keep_source_record('off', 'Could not switch the relay: %s' % _conn_relay_error(out))
+        good = False
+        for _ in range(3):
+            if _conn_keep_source_probe(target):
+                good = True
+                break
+            time.sleep(2)
+        if not good:
+            _conn_anchor_ssh(anchor['anchor_ip'], ssh_user, base % 'mask-source', timeout=60)
+            return _conn_keep_source_record('off', 'A test connection failed after the switch, so the relay was put back.')
+        _log('The relay now passes the real client address to this box.')
+        return _conn_keep_source_record('on', '')
+
+
+@app.route('/api/connectivity/anchor/keep-source', methods=['POST'])
+@login_required
+def connectivity_anchor_keep_source_api():
+    state, note = _conn_keep_source_enable()
+    return jsonify({'success': state == 'on', 'state': state, 'message' if state == 'on' else 'error': note or 'Done.'}), \
+        (200 if state == 'on' else 400)
+
+
 def _startup_reassert_relay():
     """Boot-time: bring a stale relay up to the bootstrap we ship. Never raises.
 
@@ -21370,13 +21566,19 @@ def _startup_reassert_relay():
         # whether we can actually reach it.
         if not anchor.get('anchor_ip') or not os.path.exists(_CONN_ANCHOR_KEY_PATH):
             return
-        if anchor.get('bootstrap_sha') == _CONN_ANCHOR_BOOTSTRAP_SHA256:
-            return
-        print("Startup migration: relay is running an older bootstrap — re-asserting "
-              "(fixes the prober bind + forward rules)", flush=True)
-        ok, msg = _conn_reassert_relay()
-        print("Startup migration: relay re-assert %s — %s"
-              % ('OK' if ok else 'SKIPPED', msg), flush=True)
+        ok = True
+        if anchor.get('bootstrap_sha') != _CONN_ANCHOR_BOOTSTRAP_SHA256:
+            print("Startup migration: relay is running an older bootstrap — re-asserting "
+                  "(fixes the prober bind + forward rules)", flush=True)
+            ok, msg = _conn_reassert_relay()
+            print("Startup migration: relay re-assert %s — %s"
+                  % ('OK' if ok else 'SKIPPED', msg), flush=True)
+        # ops #2095: once the relay runs the current script, switch this box to the client's
+        # real address (box return routes first, then the relay, then a real test connection).
+        if ok and anchor.get('keep_source') != 'on' and (anchor.get('slot') or 1) == 1:
+            state, note = _conn_keep_source_enable()
+            print("Startup migration: client address through the relay %s%s"
+                  % (state, (' — ' + note) if note else ''), flush=True)
     except Exception as e:
         print("Startup migration: relay re-assert error (non-fatal): %s" % e, flush=True)
 
