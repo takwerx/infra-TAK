@@ -116801,7 +116801,11 @@ def _stack_backup(label=None, plog=None):
         ok, res = _tak_snapshot(label, plog=plog)
         if ok:
             _db = bool(res.get('db_dump'))
+            # The snapshot lives in /opt/tak/snapshots, not in dest, but it is part of the
+            # backup and of the download: count it, or the size shown (and the 2x free-disk
+            # check for the next backup) leaves out the cot dump, the largest part.
             _part('takserver', 'tak-snapshot', _db,
+                  size=int(float(res.get('size_mb') or 0) * 1024 * 1024),
                   note=os.path.join(SNAPSHOT_DIR, label) + ('' if _db else ' (cot DB dump missing)'))
         else:
             _part('takserver', 'tak-snapshot', False, note=str(res)[:300])
