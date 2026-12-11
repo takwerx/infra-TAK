@@ -31,6 +31,8 @@ group, the roster, the MFA sweep, the access policy) are stubbed.
 import json
 import pathlib
 import sys
+import time as _real_time
+import types
 import urllib.error
 
 import pytest
@@ -146,7 +148,10 @@ def box(monkeypatch):
         monkeypatch.setattr(atlas, name, lambda *a, **k: None)
     monkeypatch.setattr(atlas, 'agency_admin_group_outcome', lambda *a, **k: {})
     monkeypatch.setattr(atlas, '_restrict_to_admins', lambda *a, **k: {})
-    monkeypatch.setattr(atlas.time, 'sleep', lambda _s: None)
+    # The code under test gets its own time stand-in: a patch of time.sleep on
+    # the shared module is seen by every thread in the pytest process (ops #1446).
+    monkeypatch.setattr(atlas, 'time', types.SimpleNamespace(
+        sleep=lambda _s: None, time=_real_time.time))
     return install
 
 
