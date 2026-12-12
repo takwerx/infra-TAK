@@ -25635,7 +25635,7 @@ _KNOWN_PUBLIC_PORTS = {
     80, 443, 8089, 8443, 8446, 8444,      # console/caddy/TAK (8444 = TAK aux HTTPS connector)
     8554, 8322, 8890, 8892, 8000, 8001,   # MediaMTX streaming (8892 = aux listener)
     18554, 11935, 18890, 18888,           # CloudTAK media streaming
-    8189,                                 # CloudTAK Go Live: WebRTC media (ICE tcp+udp), ops #1813
+    8189, 8190,                           # CloudTAK Go Live: WebRTC media (ICE tcp+udp), ops #1813; 8190 when the stand-alone MediaMTX holds 8189, ops #2123
     8448,                                # Caddy auxiliary vhost listener
     1935, 8555, 3100,                     # TAK Video Restreamer (RTMP 1935, RTSP 8554-8555, web 3100)
     25,                                   # Email Relay (localhost-bound normally)
@@ -63600,11 +63600,17 @@ def _cloudtak_build_override_yml(settings):
     # Nothing changes for a box whose CloudTAK has no Go Live.
     if _cloudtak_webrtc_wanted(settings):
         media_webrtc_env = '      MTX_WEBRTCADDRESS: ":443"\n'
+        _ice = _cloudtak_webrtc_ice_port()
+        if _ice != CLOUDTAK_WEBRTC_ICE_PORT:
+            # ops #2123: the stand-alone MediaMTX holds 8189, so MediaMTX in the container listens for ICE
+            # on the same number it is published on (the browser is told the container's own port).
+            media_webrtc_env += (f'      MTX_WEBRTCLOCALUDPADDRESS: ":{_ice}"\n'
+                                 f'      MTX_WEBRTCLOCALTCPADDRESS: ":{_ice}"\n')
         media_webrtc_ports = (
             '    ports:\n'
             f'      - "127.0.0.1:{CLOUDTAK_WEBRTC_LOOPBACK_PORT}:443"\n'
-            f'      - "{CLOUDTAK_WEBRTC_ICE_PORT}:{CLOUDTAK_WEBRTC_ICE_PORT}/tcp"\n'
-            f'      - "{CLOUDTAK_WEBRTC_ICE_PORT}:{CLOUDTAK_WEBRTC_ICE_PORT}/udp"\n')
+            f'      - "{_ice}:{_ice}/tcp"\n'
+            f'      - "{_ice}:{_ice}/udp"\n')
     else:
         media_webrtc_env = media_webrtc_ports = ''
 
@@ -63907,11 +63913,20 @@ CLOUDTAK_FW_LEGACY_ALLOW = ((5000, 'tcp'), (5002, 'tcp'))
 #   - Caddy sends <video host>/<path>/whip and /whep to the container, published on 127.0.0.1 only.
 #   - the media itself (ICE) needs 8189 open on tcp and udp: the one new public port.
 # A box on an older CloudTAK (the 14.5.2 pin) gets none of this: no override change, no recreate, no port.
+# ops #2123: a box whose stand-alone MediaMTX serves WebRTC (webrtc: yes) holds host port 8189 itself. It used to be
+# skipped (no route, no port), and CloudTAK then asked https://<video host>:8889/<path>/whip, where the stand-alone
+# MediaMTX answers plain http: the browser got ERR_SSL_PROTOCOL_ERROR and Go Live ended "media server unreachable".
+# Now it gets the same route, and the media container carries its ICE media on 8190 instead of 8189.
 CLOUDTAK_GOLIVE_MIN_VERSION = (14, 6, 0)
 CLOUDTAK_WEBRTC_LOOPBACK_PORT = 18889
 CLOUDTAK_WEBRTC_ICE_PORT = 8189
+# ops #2123: a box whose stand-alone MediaMTX serves WebRTC (webrtc: yes) already holds host port 8189, so the
+# media container carries its ICE media on this port instead. Everything else (WHIP/WHEP on :443 through Caddy)
+# is the same, so CloudTAK still gives out https://<video host>/<path>/whip and Go Live works on that box too.
+CLOUDTAK_WEBRTC_ICE_PORT_ALT = 8190
 CLOUDTAK_FW_WEBRTC = ((8189, 'tcp'), (8189, 'udp'))     # = CLOUDTAK_WEBRTC_ICE_PORT (literal: tests cut CLOUDTAK_FW_* out alone)
-CLOUDTAK_FW_ALLOW = CLOUDTAK_FW_WEB + CLOUDTAK_FW_STREAM + CLOUDTAK_FW_WEBRTC + CLOUDTAK_FW_LEGACY_ALLOW
+CLOUDTAK_FW_WEBRTC_ALT = ((8190, 'tcp'), (8190, 'udp'))  # = CLOUDTAK_WEBRTC_ICE_PORT_ALT (ops #2123)
+CLOUDTAK_FW_ALLOW = CLOUDTAK_FW_WEB + CLOUDTAK_FW_STREAM + CLOUDTAK_FW_WEBRTC + CLOUDTAK_FW_WEBRTC_ALT + CLOUDTAK_FW_LEGACY_ALLOW
 CLOUDTAK_STANDALONE_MEDIAMTX_YML = '/usr/local/etc/mediamtx.yml'
 
 
@@ -63940,22 +63955,33 @@ def _cloudtak_webrtc_local_video(settings):
     return bool(video and (settings.get('fqdn') or '').strip())
 
 
+def _cloudtak_standalone_webrtc_on():
+    """True when the stand-alone MediaMTX on this box serves WebRTC (`webrtc: yes` in its yml). It then holds
+    host port 8189 (tcp and udp), so the media container must carry its ICE media on another port. Never raises;
+    an unreadable or missing file counts as off."""
+    try:
+        with open(CLOUDTAK_STANDALONE_MEDIAMTX_YML) as f:
+            return bool(re.search(r'(?m)^webrtc:\s*(yes|true)\b', f.read()))
+    except Exception:
+        return False
+
+
+def _cloudtak_webrtc_ice_port():
+    """The host port for Go Live's ICE media: 8189, or 8190 when the stand-alone MediaMTX holds 8189 (ops #2123)."""
+    return CLOUDTAK_WEBRTC_ICE_PORT_ALT if _cloudtak_standalone_webrtc_on() else CLOUDTAK_WEBRTC_ICE_PORT
+
+
 def _cloudtak_webrtc_wanted(settings, cloudtak_dir=None):
     """True when CloudTAK's media container should carry Go Live's WebRTC settings on this box:
-    a local CloudTAK with a video name, a version that has Go Live (14.6.0 and newer), and no stand-alone
-    MediaMTX that already serves WebRTC (it would hold host port 8189 and the media container could not
-    start)."""
+    a local CloudTAK with a video name and a version that has Go Live (14.6.0 and newer). A stand-alone
+    MediaMTX that serves WebRTC does not change this (ops #2123): it holds 8189, so the media container
+    uses _cloudtak_webrtc_ice_port() instead. Before that fix the box was skipped here, the media container
+    answered nothing, and Go Live ended "media server unreachable"."""
     if not _cloudtak_webrtc_local_video(settings):
         return False
     ver = _cloudtak_tree_version(cloudtak_dir)
     if not ver or ver < CLOUDTAK_GOLIVE_MIN_VERSION:
         return False
-    try:
-        with open(CLOUDTAK_STANDALONE_MEDIAMTX_YML) as f:
-            if re.search(r'(?m)^webrtc:\s*(yes|true)\b', f.read()):
-                return False
-    except Exception:
-        pass
     return True
 
 
@@ -64052,7 +64078,8 @@ def _cloudtak_open_stream_ports(log=None):
     try:
         # ops #1813: Go Live's WebRTC media port, only where the media container publishes it.
         if _cloudtak_webrtc_wanted(load_settings()):
-            ports += list(CLOUDTAK_FW_WEBRTC)
+            ports += list(CLOUDTAK_FW_WEBRTC_ALT if _cloudtak_webrtc_ice_port() != CLOUDTAK_WEBRTC_ICE_PORT
+                          else CLOUDTAK_FW_WEBRTC)
     except Exception:
         pass
     for port, proto in ports:
