@@ -373,7 +373,7 @@ body{display:flex;flex-direction:row;min-height:100vh}
 <span class="uu-label" id="uu-label-{{ host.id }}" data-target="{{ host.id }}" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:{% if host.enabled %}var(--green){% else %}var(--text-dim){% endif %}">{% if host.enabled and host.running %}Running...{% elif host.enabled %}Enabled{% else %}Disabled{% endif %}</span>
 {% endif %}
 </div>
-{% if host.id == 'tak_db' %}<button type="button" id="dbs-card-pg-btn" onclick="event.stopPropagation();dbsUpdatePostgres()" title="Install the PostgreSQL security update on this server and restart PostgreSQL. TAK Server is briefly without its database and reconnects by itself" style="display:none;margin-top:8px;margin-right:6px;padding:4px 10px;background:rgba(234,179,8,0.12);color:var(--yellow);border:1px solid rgba(234,179,8,0.35);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">&#9888; Update PostgreSQL</button><button type="button" id="dbs-card-updates-btn" data-dbs-updates-btn="1" onclick="event.stopPropagation();dbsCardInstallUpdates()" title="Install this server's updates — does not upgrade Ubuntu, and TAK Server stays up" style="display:none;margin-top:8px;margin-right:6px;padding:4px 10px;background:rgba(234,179,8,0.12);color:var(--yellow);border:1px solid rgba(234,179,8,0.35);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">&#9888; Updates needed</button><button type="button" id="dbs-card-reboot-btn" onclick="event.stopPropagation();dbsOpenReboot()" title="Reboot this server any time — TAK Server stays up and reconnects by itself" style="margin-top:8px;margin-right:6px;padding:4px 10px;background:rgba(234,179,8,0.12);color:var(--yellow);border:1px solid rgba(234,179,8,0.35);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">Reboot&hellip;</button>{% endif %}
+{% if host.id == 'tak_db' %}<button type="button" id="dbs-card-pg-btn" onclick="event.stopPropagation();dbsUpdatePostgres()" title="Install the PostgreSQL security update on this server and restart PostgreSQL. TAK Server is briefly without its database and reconnects by itself" style="display:none;margin-top:8px;margin-right:6px;padding:4px 10px;background:rgba(234,179,8,0.12);color:var(--yellow);border:1px solid rgba(234,179,8,0.35);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">&#9888; Update PostgreSQL</button><button type="button" id="dbs-card-collation-btn" onclick="event.stopPropagation();dbsRebuildIndexes()" title="The operating system on this server changed how PostgreSQL sorts text. Rebuild the database indexes and record the new sort rules. TAK Server keeps working" style="display:none;margin-top:8px;margin-right:6px;padding:4px 10px;background:rgba(234,179,8,0.12);color:var(--yellow);border:1px solid rgba(234,179,8,0.35);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">&#9888; Rebuild database indexes</button><button type="button" id="dbs-card-updates-btn" data-dbs-updates-btn="1" onclick="event.stopPropagation();dbsCardInstallUpdates()" title="Install this server's updates — does not upgrade Ubuntu, and TAK Server stays up" style="display:none;margin-top:8px;margin-right:6px;padding:4px 10px;background:rgba(234,179,8,0.12);color:var(--yellow);border:1px solid rgba(234,179,8,0.35);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">&#9888; Updates needed</button><button type="button" id="dbs-card-reboot-btn" onclick="event.stopPropagation();dbsOpenReboot()" title="Reboot this server any time — TAK Server stays up and reconnects by itself" style="margin-top:8px;margin-right:6px;padding:4px 10px;background:rgba(234,179,8,0.12);color:var(--yellow);border:1px solid rgba(234,179,8,0.35);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">Reboot&hellip;</button>{% endif %}
 <button type="button" onclick="event.stopPropagation();toggleResourceBreakdown({{ (host.id or '')|string|tojson|forceescape }})" style="margin-top:8px;padding:4px 10px;background:rgba(59,130,246,0.15);color:var(--cyan);border:1px solid var(--border);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">What&#39;s using CPU/RAM?</button>
 <div id="resource-breakdown-{{ host.id }}" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid var(--border);background:var(--bg-card);font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--text-dim)"></div>
 </div>
@@ -1798,7 +1798,7 @@ osupInit();
 // SSH read. The core never restarts or reboots during these jobs, so there is no gap to
 // ride through — while the database server reboots its log is simply unreadable.
 var _dbsTargetHost='',_dbsPollTimer=null,_dbsBusy=false;
-var _DBS_TITLE={'os-upgrade':'database server upgrade to Ubuntu 24.04 LTS','updates':'database server updates','reboot':'database server reboot','pg-update':'database server PostgreSQL update'};
+var _DBS_TITLE={'os-upgrade':'database server upgrade to Ubuntu 24.04 LTS','updates':'database server updates','reboot':'database server reboot','pg-update':'database server PostgreSQL update','collation':'database server index rebuild'};
 function _dbsShow(which){
     var card=document.getElementById('dbserver-card'); if(!card)return;
     ['dbs-idle','dbs-progress','dbs-result'].forEach(function(id){var el=document.getElementById(id);if(el)el.style.display=(id===which)?'block':'none';});
@@ -1813,6 +1813,7 @@ function _dbsRenderProgress(d){
     if(d.state==='rebooting'){ h='Rebooting the database server'+_dbsHostLabel(); t='Waiting for it to come back over SSH and for PostgreSQL to answer. TAK Server stays up; nothing is saved to the database until then.'; }
     else if(d.state==='verifying'){ h='Database server back up — checking it'; t='Waiting for PostgreSQL with its TLS settings, and for TAK Server to reconnect by itself (up to 15 min).'; }
     else if(d.job==='pg-update'){ h='Updating PostgreSQL on the database server'+_dbsHostLabel(); t='The PostgreSQL packages are updated on the database server itself and PostgreSQL restarts. Safe to close this tab. TAK Server is briefly without its database and reconnects by itself. Typical time: 2-5 min.'; }
+    else if(d.job==='collation'){ h='Rebuilding the database indexes on the database server'+_dbsHostLabel(); t='The rebuild runs on the database server itself and TAK Server keeps working. Safe to close this tab. The big database can take from minutes to an hour.'; }
     else if(d.job==='updates'){ h='Installing updates on the database server'+_dbsHostLabel(); t='apt runs on the database server itself — safe to close this tab. TAK\'s database package is held. Typical time: 2-10 min.'; }
     else { h='Upgrading the database server'+_dbsHostLabel()+' to Ubuntu 24.04 LTS — step '+_osupEsc(_OSUP_STEP_LABELS[d.step]||d.step||'start'); t='Runs on the database server itself — safe to close this tab. TAK Server stays up, but nothing is saved to or read from the database while it is down. Typical time: 15-45 min.'; }
     if(head)head.innerHTML='&#9881; '+_osupEsc(h); if(sub)sub.textContent=t;
@@ -1833,6 +1834,7 @@ function _dbsRenderResult(d){
         head.style.color='var(--green)';
         if(d.job==='os-upgrade'){ head.innerHTML='&#10003; Database server'+_dbsHostLabel()+' upgraded to Ubuntu 24.04 LTS'; body.textContent='PostgreSQL 18 is back with its TLS settings and firewall rules, and TAK Server reconnected by itself.'+notes; }
         else if(d.job==='pg-update'){ head.innerHTML='&#10003; PostgreSQL updated on the database server'; body.textContent='PostgreSQL is back on the fixed version and TAK Server reconnected by itself.'+(d.detail?' '+d.detail+'.':'')+notes; try{checkPgRemote();}catch(e){} }
+        else if(d.job==='collation'){ try{sessionStorage.removeItem('dbs-card-updates');}catch(e){} head.innerHTML='&#10003; Database indexes rebuilt on the database server'; body.textContent='The text indexes were rebuilt and PostgreSQL now records the new sort rules, so the collation warning is gone. TAK Server kept working.'+notes; _dbsCardCollationBtn([]); }
         else if(d.job==='updates'){ try{sessionStorage.removeItem('dbs-card-updates');}catch(e){} head.innerHTML='&#10003; Updates installed on the database server'; body.textContent=(d.reboot_required||/reboot/i.test(d.detail||'')?'A reboot is required — press Reboot… to open it, then Reboot database server. TAK Server stays up.':'No reboot needed.')+notes; }
         else { head.innerHTML='&#10003; Database server rebooted'; body.textContent='PostgreSQL is back and TAK Server reconnected by itself.'+notes; }
         return;
@@ -1890,16 +1892,39 @@ async function dbsCardCheck(force){
     var line=document.getElementById('dbs-card-updates-line'); if(!line)return;
     var cached=null;
     if(!force){ try{ cached=JSON.parse(sessionStorage.getItem('dbs-card-updates')||'null'); }catch(e){} }
-    if(cached&&Date.now()-cached.t<300000){ _dbsCardUpdatesText(line,cached.n,cached.err); return; }
-    var n=null,err='';
+    if(cached&&Date.now()-cached.t<300000){ _dbsCardUpdatesText(line,cached.n,cached.err); _dbsCardCollationBtn(cached.c); return; }
+    var n=null,err='',coll=[];
     try{
         var r=await fetch('/api/console/dbserver/preflight',{credentials:'same-origin',cache:'no-store'});
         var d=await r.json();
+        coll=(d&&d.collation_mismatch)||[];
         if(d&&d.pending_count!=null)n=d.pending_count;
         else{ var by={}; ((d&&d.checks)||[]).forEach(function(c){by[c.name]=c;}); var bad=by.ssh_sudo&&!by.ssh_sudo.pass?by.ssh_sudo:(by.split_config&&!by.split_config.pass?by.split_config:by.os_up_to_date); err=(bad&&bad.detail)||(d&&d.error)||'no answer'; }
     }catch(e){ err=e.message; }
-    if(err===''){ try{ sessionStorage.setItem('dbs-card-updates',JSON.stringify({t:Date.now(),n:n,err:''})); }catch(e){} }
+    if(err===''){ try{ sessionStorage.setItem('dbs-card-updates',JSON.stringify({t:Date.now(),n:n,err:'',c:coll})); }catch(e){} }
     _dbsCardUpdatesText(line,n,err);
+    _dbsCardCollationBtn(coll);
+}
+// ops #2113: a database whose recorded sort rules (collation version) differ from the server's OS gets a yellow button.
+function _dbsCardCollationBtn(names){
+    var b=document.getElementById('dbs-card-collation-btn'); if(!b)return;
+    if(names&&names.length){ b.style.display='inline-block'; b.title='The operating system on this server changed how PostgreSQL sorts text (database'+(names.length>1?'s':'')+': '+names.join(', ')+'). Rebuild the database indexes and record the new sort rules. TAK Server keeps working.'; }
+    else b.style.display='none';
+}
+// ops #2113: Rebuild database indexes. One confirm, then the console runs the rebuild on the database server itself.
+async function dbsRebuildIndexes(){
+    if(_dbsBusy)return;
+    if(!confirm('Rebuild the PostgreSQL indexes on the database server'+(_dbsTargetHost?' ('+_dbsTargetHost+')':'')+'?\n\nThe operating system there changed how PostgreSQL sorts text, so PostgreSQL warns on every connection and old text indexes can return wrong results. The console rebuilds them and records the new sort rules. TAK Server keeps working. The big database can take from minutes to an hour. Safe to close this tab.'))return;
+    _dbsBusy=true;
+    try{
+        var r=await fetch('/api/console/dbserver/collation',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:'{}'});
+        var d={}; try{d=await r.json();}catch(e){}
+        if(!r.ok||!d.ok){ alert(d.error||('could not start the index rebuild ('+r.status+')')); return; }
+        try{ sessionStorage.removeItem('dbs-card-updates'); }catch(e){}
+        var c=document.getElementById('dbserver-card'); if(c)c.scrollIntoView({behavior:'smooth',block:'center'});
+        _dbsJobStarted('collation',d.message);
+    }catch(e){ alert('could not start the index rebuild: '+e.message); }
+    finally{ _dbsBusy=false; }
 }
 // AJ, Sat Nov 7: with updates waiting the card shows one yellow "Updates needed" button (click it and the updates install,
 // after a confirm); with nothing pending it shows nothing. If the check fails it says so in a line. Reboot... is always there.
