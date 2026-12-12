@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     compile, ValidationError, rateMs, parseCron, cronMatch, field, warmBudgetMb, wantsWarm, planEviction,
-    parseLogLines, newLogLines, logLineNs, parseSubnet, inSubnet, clampMem, TASK_RE, normalizeFn,
+    parseLogLines, newLogLines, logLineNs, logSinceSecs, parseSubnet, inSubnet, clampMem, TASK_RE, normalizeFn,
 } from '../lib.mjs';
 
 const tmpl = (over = {}) => JSON.stringify({
@@ -282,4 +282,9 @@ test('newLogLines: sub-millisecond ties, lines without a timestamp, empty output
     // fractions of any width compare right ("5" is 500 ms, not 5 ns)
     assert.ok(logLineNs('2026-12-12T02:25:25.5Z x') > logLineNs('2026-12-12T02:25:25.123456789Z x'));
     assert.equal(logLineNs('no time here'), null);
+    // the nanosecond value is real epoch nanoseconds, and --since is real epoch seconds (not a far-future number)
+    assert.equal(logLineNs('2026-12-12T02:25:25.123456789Z x'), BigInt(Date.parse('2026-12-12T02:25:25Z')) * 1000000n + 123456789n);
+    assert.equal(logSinceSecs(null), 0);
+    assert.equal(logSinceSecs(a.mark), Date.parse('2026-12-12T02:25:25Z') / 1000 - 1);
+    assert.equal(logSinceSecs({ ns: 500n, n: 1 }), 0);
 });

@@ -18,7 +18,7 @@ import path from 'node:path';
 import { randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import {
     compile, normalizeFn, ValidationError, rateMs, parseCron, cronMatch, wantsWarm, warmBudgetMb, planEviction,
-    parseLogLines, newLogLines, parseSubnet, inSubnet, KEEPWARM_MS, MAX_CONCURRENT, REPO, hookRoute, HOOK_MAX_BODY, HOOK_SECRET_RE,
+    parseLogLines, newLogLines, logSinceSecs, parseSubnet, inSubnet, KEEPWARM_MS, MAX_CONCURRENT, REPO, hookRoute, HOOK_MAX_BODY, HOOK_SECRET_RE,
     sqsReplay, sqsSnapshot, sqsBytes, SQS_MAX_PER_LAYER, SQS_MAX_DEAD, SQS_MAX_BYTES,
     hookResponse, hookEventHeaders, hookCookie, HOOK_FIXED_HEADERS, sigv4Verify, parseState, serializeState, STATE_FORMAT,
 } from './lib.mjs';
@@ -230,8 +230,7 @@ function post(ip, body, timeoutMs) {
 // A warm container keeps its log from run to run, so each run files only the lines after the last
 // ones it filed (`c.logMark`), never the whole second the last run ended in (ops #2127).
 async function collectLogs(fnName, c, t0) {
-    const since = c.logMark ? Number((c.logMark.ns / 1000000000n) - 1n) : 0;   // docker --since is whole seconds
-    const r = await broker('logs', { id: c.id, since: Math.max(0, since) });
+    const r = await broker('logs', { id: c.id, since: logSinceSecs(c.logMark) });
     const got = newLogLines(r.logs, c.logMark);
     c.logMark = got.mark;
     const lines = got.lines.slice(-RUN_LOG_MAX_LINES);

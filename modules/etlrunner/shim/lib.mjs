@@ -230,7 +230,14 @@ export function logLineNs(line) {
     if (!m) return null;
     const ms = Date.parse(`${m[1]}${m[3]}`);
     if (Number.isNaN(ms)) return null;
-    return BigInt(ms) * 1000000000n + BigInt((m[2] || '').padEnd(9, '0') || '0');
+    // ms from the whole-second part (the fraction is added below), 1 ms = 1,000,000 ns
+    return BigInt(ms) * 1000000n + BigInt((m[2] || '').padEnd(9, '0') || '0');
+}
+// `docker logs --since` is whole epoch seconds: start one second before the newest line filed (0 for a cold container).
+export function logSinceSecs(mark) {
+    if (!mark) return 0;
+    const s = Number(mark.ns / 1000000000n) - 1;
+    return s > 0 ? s : 0;
 }
 // The lines of one container's log that no earlier collection took. `mark` is what the last call
 // returned ({ ns, n }: the newest timestamp seen and how many lines carried it), or null for a
