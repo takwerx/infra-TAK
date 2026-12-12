@@ -34781,6 +34781,13 @@ KNOWN_SECURITY_RELEASES = (
     # box is offered 2.1.8; the flag only shows once that file reaches it.
     {'component': 'takportal', 'fixed_in': '2.1.8',
      'reason': 'a flaw that let agency admins change Global Admins and raise their own rights'},
+    # ops #2018: TAK Portal 2.1.9 (Dec 11, 2026; its release notes list two security items):
+    # protobufjs 8.8.1 (denial-of-service fixes), and Live Map and Data Packages now limit
+    # packages and markers to the user's own channels. A box below 2.1.8 offered 2.1.9 gets both
+    # reasons; a box on 2.1.8 gets this one.
+    {'component': 'takportal', 'fixed_in': '2.1.9',
+     'reason': 'denial-of-service fixes in a library TAK Portal uses (protobufjs), and Live Map '
+               "and Data Packages now limited to the user's own channels"},
 )
 
 
@@ -34930,6 +34937,31 @@ def _node_container_versions():
                     ver = None
                 out.setdefault(key, {})[name] = ver
     return out
+
+
+def _card_security_update(key, info):
+    """ops #2018: the sentence for the red "security update" card flag, or ''. The card says
+    security when the update it offers (installed -> latest) crosses a release in
+    KNOWN_SECURITY_RELEASES: the same table, and the same installed-below-fixed-at-or-below-target
+    rule, as the Guard Dog mail. Only that table: the card polls every 30 s, so it never asks
+    GitHub for advisories. A fork, a beta or dev channel build and a card with no update
+    claim nothing (the mail skips them too)."""
+    try:
+        if not isinstance(info, dict) or not info.get('update_available'):
+            return ''
+        if (info.get('source') or {}).get('custom') or info.get('channel') in ('beta', 'dev'):
+            return ''
+        inst = re.search(r'\d+(?:\.\d+)+', str(info.get('version') or ''))
+        tgt = re.search(r'\d+(?:\.\d+)+', str(info.get('latest') or ''))
+        if not inst or not tgt:
+            return ''
+        known = _known_security_fixed_by(key, inst.group(0), tgt.group(0))
+        if not known:
+            return ''
+        return 'Security update: ' + '; '.join(known) + '. Press Update.'
+    except Exception as e:
+        print(f"version-info: security flag failed (non-fatal): {e}", flush=True)
+        return ''
 
 
 def _node_security_gaps(versions=None):
@@ -53565,6 +53597,15 @@ def get_all_module_versions():
                 result[key] = {**result[key], 'node_security': _node_card_flag(gap)}  # copy: helpers may cache
     except Exception as e:
         print(f"version-info: node security flag failed (non-fatal): {e}", flush=True)
+    # ops #2018: red "Security update" flag when the update on offer crosses a known security release.
+    try:
+        for key, info in list(result.items()):
+            if modules.get(key, {}).get('installed') and isinstance(info, dict):
+                _sec = _card_security_update(key, info)
+                if _sec:
+                    result[key] = {**info, 'security_update': _sec}  # copy: helpers may cache
+    except Exception as e:
+        print(f"version-info: security update flag failed (non-fatal): {e}", flush=True)
     # ops #827: last step, so every module and every field goes through the same check.
     result = {key: _safe_module_version_info(key, info) for key, info in result.items()}
     # infra-TAK #627: "What's new" link, built from the CHECKED values above.
@@ -53643,6 +53684,7 @@ def takportal_page():
     portal_update_available = vinfo['update_available']
     portal_latest = vinfo['latest']
     portal_release_notes_url = _module_release_notes_url('takportal', vinfo)
+    portal_security_update = _card_security_update('takportal', vinfo)  # ops #2018
     # Which channel Update will follow (TAK Portal's own BETA_MODE). Only read when the
     # container is up: the reader's docker-cp fallback can spend 15s on a stopped one,
     # and this is an inline page render. Stable is also the correct answer when we cannot
@@ -53665,7 +53707,7 @@ def takportal_page():
         channel_info=channel_info, can_install_unvetted=can_install_unvetted,
         settings=settings, portal=portal, container_info=container_info,
         portal_port=portal_port, portal_version=portal_version,
-        portal_update_available=portal_update_available, portal_latest=portal_latest,
+        portal_update_available=portal_update_available, portal_latest=portal_latest, portal_security_update=portal_security_update,
         portal_release_notes_url=portal_release_notes_url,
         portal_beta_mode=portal_beta_mode,
         takportal_deploy_cfg=takportal_deploy_cfg,
