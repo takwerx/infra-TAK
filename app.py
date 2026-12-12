@@ -21493,6 +21493,9 @@ def _conn_move_box_to_return_routes(log_fn):
     return False, 'The tunnel did not come back with the return routes, so the old file was put back.'
 
 
+_CONN_KEEP_SRC_PRE_TRIES = 8
+
+
 def _conn_keep_source_probe(target):
     """True when this box can open a TCP connection to the relay's public address and get an
     answer back. The connection goes out the LAN, in at the relay, down the tunnel to this
@@ -21545,7 +21548,16 @@ def _conn_keep_source_enable(log_fn=None):
             ssh_user = 'ubuntu'
         tun = _conn_box_wg_ip(anchor)
         target = anchor.get('public_ip') or anchor['anchor_ip']
-        if not _conn_keep_source_probe(target):
+        # A new tunnel can take some seconds to carry traffic (fresh install: the first
+        # handshake comes after the box moved). Try for about 30 seconds before giving up.
+        answered = False
+        for attempt in range(_CONN_KEEP_SRC_PRE_TRIES):
+            if _conn_keep_source_probe(target):
+                answered = True
+                break
+            if attempt < _CONN_KEEP_SRC_PRE_TRIES - 1:
+                time.sleep(4)
+        if not answered:
             return _conn_keep_source_record('off', 'The relay did not answer a test connection, so nothing was changed on it.')
         base = 'sudo bash ~/connectivity-anchor-bootstrap.sh %s ' + tun
         okk, out = _conn_anchor_ssh(anchor['anchor_ip'], ssh_user, base % 'keep-source', timeout=60)

@@ -232,7 +232,7 @@ def test_dispatch_and_usage_name_the_new_commands(relay):
 # ── the console flow: box first, relay second, check, put back on failure ──────
 
 ENABLE_NAMES = {'_conn_keep_source_record', '_conn_keep_source_enable', '_conn_box_wg_ip',
-                '_CONN_TUNNEL_IP_RE', '_CONN_BOX_WG_IP', '_CONN_KEEP_SRC_LOCK', '_CONN_KEEP_SRC_PORTS'}
+                '_CONN_TUNNEL_IP_RE', '_CONN_BOX_WG_IP', '_CONN_KEEP_SRC_LOCK', '_CONN_KEEP_SRC_PORTS', '_CONN_KEEP_SRC_PRE_TRIES'}
 
 
 class Console:
@@ -304,10 +304,20 @@ def test_relay_is_never_touched_when_the_routes_are_not_live():
 
 
 def test_relay_is_never_touched_when_the_relay_does_not_answer_before_the_switch():
-    c = Console(probes=[False])
+    c = Console(probes=[], probe_default=False)
     state, note = c.run()
     assert state == 'off' and 'did not answer' in note
+    assert c.calls.count('probe') == 8
     assert not any(x.startswith('ssh') for x in c.calls)
+
+
+def test_a_slow_tunnel_gets_time_before_the_switch():
+    # fresh install: the first tunnel traffic can come some seconds late
+    c = Console(probes=[False, False, False, True, True])
+    state, note = c.run()
+    assert state == 'on' and note == ''
+    assert c.calls.count('probe') == 5
+    assert c.calls.index('ssh keep-source 172.31.99.2') > 3
 
 
 def test_relay_is_put_back_when_the_check_after_the_switch_fails():
