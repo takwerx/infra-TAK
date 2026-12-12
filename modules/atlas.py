@@ -2754,6 +2754,472 @@ def _caddyfile_injects_proxy_auth():
     return False
 
 
+# --------------------------------------------------------------------------- #
+# ops #2007 (infra-TAK #1019): prove to ATLAS that the device certificate
+# header came from Caddy
+# --------------------------------------------------------------------------- #
+#
+# ATLAS identifies a device by `X-SSL-Client-Cert`. Caddy's :8449 site sets it from
+# the verified client certificate. ATLAS 2.33.0 and newer can also require
+# `X-Infratak-Device-Proxy-Auth` to match `TAKMDM_DEVICE_PROXY_SECRET`, so a header set
+# by another local process (through the Docker bridge) or by a later Caddy change that
+# forgets to overwrite it is refused with 401. Unset, ATLAS behaves as before, and an
+# ATLAS older than 2.33.0 ignores the line.
+#
+# ⚠️ **The secret is its own, not the sign-in one (S-1).** "forward_auth passed" and
+# "came through the device listener" are different claims.
+#
+# ⚠️ **ATLAS holding a secret that Caddy does not send is a silent lockout.** Every
+# device gets 401 and nothing on the console says why. So the order is always: Caddy
+# sends first, ATLAS is armed after, and armed only on proof. The proof is four checks
+# (`_device_header_verified`): the generated Caddyfile sends the header on THIS
+# deployment's :8449 site (not the 443 site, whose S-1 line would pass wrongly), the
+# value file Caddy reads holds the console's value, Caddy's running config has the
+# header (or a checked reload just made it so), and the box is on the private layout (the
+# value is read from a file, never written into the Caddyfile). After the restart a probe
+# (`_probe_device_gate`) confirms ATLAS holds the same value; a mismatch or an API that is
+# not running takes the line back out and restarts again, on its own.
+#
+# ⚠️ **Boot, not only deploy and update.** `converge_device_gate` runs at every console
+# start, so a box that updates the console without pressing ATLAS Update gets it, and a
+# box whose Caddy stops sending it (hand edit, restored Caddyfile, value file gone) is
+# disarmed within one start. A rollback to a release without this feature cannot run
+# that, so `disarm_device_gate` runs first in the console's Rollback.
+
+DEVICE_SECRET_ENV = 'TAKMDM_DEVICE_PROXY_SECRET'
+DEVICE_HEADER = 'X-Infratak-Device-Proxy-Auth'
+_DEVICE_REJECT = 'not forwarded by the trusted proxy'
+_DEVICE_VALUE_RE = re.compile(r'^[0-9a-f]{64}$')
+_DEVICE_FILE_RE = re.compile(
+    r'header_up\s+' + re.escape(DEVICE_HEADER) + r'\s+\{file\.([^}\s]+)\}')
+_device_gate_lock = threading.Lock()
+
+
+def _read_proxy_auth_state(ctx=None):
+    """The console's proxy-auth state dict, or {} when it cannot be read."""
+    read_priv = (ctx or {}).get('_read_priv')
+    for candidate in _proxy_auth_secret_path(ctx):
+        for reader in (lambda pth: open(pth).read(), read_priv):
+            if reader is None:
+                continue
+            try:
+                state = json.loads(reader(candidate))
+                if isinstance(state, dict):
+                    return state
+            except Exception:
+                continue
+    return {}
+
+
+def _device_secret(ctx=None):
+    """The console's ATLAS device value, or '' when this box has none to give.
+
+    ⚠️ Only on the private layout: there the Caddyfile holds a `{file.…}` placeholder
+    and the value never sits in the Caddyfile. A box not moved yet gets nothing.
+    """
+    state = _read_proxy_auth_state(ctx)
+    value = (state.get('atlas_device_secret') or '').strip() if state.get('private') else ''
+    return value if _DEVICE_VALUE_RE.match(value) else ''
+
+
+def _read_caddyfile(ctx=None):
+    try:
+        with open('/etc/caddy/Caddyfile') as f:
+            return f.read()
+    except OSError:
+        pass
+    reader = (ctx or {}).get('_read_priv')
+    if reader:
+        try:
+            return reader('/etc/caddy/Caddyfile') or ''
+        except Exception:
+            return ''
+    return ''
+
+
+def _device_blocks(body):
+    """The generated :8449 blocks of the Caddyfile, each as text."""
+    out = []
+    for block in (body or '').split('# ATLAS MDM'):
+        if re.search(r':%d\s*\{' % DEVICE_PORT, block) and 'reverse_proxy' in block:
+            out.append(block)
+    return out
+
+
+def _device_block_for(body, port):
+    """The :8449 block that proxies to 127.0.0.1:<port>, or ''."""
+    pat = re.compile(r'reverse_proxy\s+127\.0\.0\.1:%d\b' % int(port))
+    for block in _device_blocks(body):
+        if pat.search(block):
+            return block
+    return ''
+
+
+def _remove_env_value(env_path, key):
+    """Take every `KEY=` line out of a `.env`. True when the file changed."""
+    with open(env_path, 'r', encoding='utf-8') as handle:
+        body = handle.read()
+    kept = [l for l in body.splitlines() if not l.startswith(key + '=')]
+    new_body = '\n'.join(kept) + '\n'
+    if new_body == body:
+        return False
+    with open(env_path, 'w', encoding='utf-8') as handle:
+        handle.write(new_body)
+    return True
+
+
+def _device_env_value(env_path):
+    """The device secret in a deployment's `.env`, or ''. Raises when unreadable."""
+    with open(env_path, 'r', encoding='utf-8') as handle:
+        return _last_env_value(handle.read(), DEVICE_SECRET_ENV) or ''
+
+
+def _running_has_device_header(ctx, expected, say):
+    """True when Caddy is running with the device header on `expected` sites.
+
+    ⚠️ **Asked, and when it cannot be asked, made true.** On the private layout the admin
+    socket is mode 0200, so a non-root console cannot read the running config (lesson
+    ops #1149: that answer was silently None). Then a reload from disk is what makes the
+    running config equal the file, and a reload that is not confirmed means not proven.
+    """
+    getter = (ctx or {}).get('_caddy_admin_config_text')
+    if getter:
+        try:
+            text = getter()
+            return text.count(DEVICE_HEADER) >= expected
+        except Exception:
+            pass
+    reload_ = (ctx or {}).get('_caddy_reload')
+    if not reload_:
+        return False
+    try:
+        return bool(reload_(say))
+    except Exception:
+        return False
+
+
+def _device_header_verified(ctx, inst, secret, say, running=None):
+    """`(True, '')` only when Caddy provably sends `secret` to this deployment's device
+    site; else `(False, why)`. `running` caches the answer for the Caddy-wide check."""
+    if not secret:
+        return False, ('this box has no ATLAS device value yet (Caddy is not on the '
+                       'private layout, or the console could not set it up)')
+    body = _read_caddyfile(ctx)
+    block = _device_block_for(body, instance_paths(ctx, inst)['port'])
+    if not block:
+        return False, 'the Caddyfile has no device site (:%d) for this deployment' % DEVICE_PORT
+    match = _DEVICE_FILE_RE.search(block)
+    if not match:
+        return False, 'the device site in the Caddyfile does not send %s' % DEVICE_HEADER
+    reader = (ctx or {}).get('_read_priv')
+    path = match.group(1)
+    try:
+        held = (reader(path) if reader else open(path).read()) or ''
+    except Exception:
+        held = ''
+    if held.strip() != secret:
+        return False, 'the value file Caddy reads for the device site does not hold the console\'s value'
+    if running is None:
+        running = {}
+    if 'ok' not in running:
+        running['ok'] = _running_has_device_header(ctx, len(_device_blocks(body)), say)
+    if not running['ok']:
+        return False, 'Caddy is not running with the device header yet'
+    return True, ''
+
+
+def _api_running(ctx, inst, wait=90, sleep=time.sleep):
+    """True once the deployment's API container is running (and healthy when it has a
+    health check). Polls up to `wait` seconds."""
+    name = api_container(ctx, inst)
+    deadline = time.time() + wait
+    while True:
+        rc, out = _run_root(['docker', 'inspect', '--format',
+                             '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}',
+                             name], timeout=20)
+        parts = (out or '').split()
+        if rc == 0 and parts and parts[0] == 'running' and \
+                (len(parts) < 2 or parts[1] in ('healthy', '')):
+            return True
+        if time.time() >= deadline:
+            return False
+        sleep(3)
+
+
+def _probe_device_gate(ctx, inst, secret):
+    """Ask this deployment's ATLAS (straight to its loopback port) whether it holds
+    `secret`. `'match'` (right value accepted, wrong one refused), `'inert'` (ATLAS
+    does not check: older than 2.33.0), `'mismatch'` (ATLAS refuses the right value, so
+    it holds a different one) or `'unknown'`.
+
+    Sends a made-up certificate header: ATLAS answers it with a different 401 when the
+    proxy secret matched, and with `client certificate not forwarded by the trusted
+    proxy` when it did not. Nothing is enrolled or changed by it.
+    """
+    import urllib.request as _urlreq
+    import urllib.error as _urlerr
+    port = instance_paths(ctx, inst)['port']
+    url = 'http://127.0.0.1:%d/api/v1/device/checkin' % port
+
+    def ask(value):
+        req = _urlreq.Request(url, data=b'{}', method='POST', headers={
+            'Content-Type': 'application/json',
+            'X-SSL-Client-Cert': 'AAAA',
+            DEVICE_HEADER: value})
+        try:
+            with _urlreq.urlopen(req, timeout=8) as resp:
+                return (resp.read() or b'').decode('utf-8', 'replace')
+        except _urlerr.HTTPError as err:
+            return (err.read() or b'').decode('utf-8', 'replace')
+        except Exception:
+            return None
+
+    right = ask(secret)
+    if right is None:
+        return 'unknown'
+    if _DEVICE_REJECT in right.lower():
+        return 'mismatch'
+    wrong = ask('0' * 64)
+    if wrong is None:
+        return 'unknown'
+    return 'match' if _DEVICE_REJECT in wrong.lower() else 'inert'
+
+
+#: Seconds the arm step waits for ATLAS to answer the probe after it recreated the container.
+#: ⚠️ A container that Docker calls running is not yet listening: on a Rocky 9 box (ops #2007)
+#: the first probe came before ATLAS bound its port, got no answer, and the arm step logged
+#: "now requires" without having looked at ATLAS at all.
+_PROBE_WAIT = 90
+
+
+def _probe_pause(seconds):
+    time.sleep(seconds)
+
+
+def _probe_until_answered(ctx, inst, secret, wait=None):
+    """`_probe_device_gate`, repeated until ATLAS answers or `wait` seconds pass.
+    Returns `'unknown'` only when ATLAS never answered."""
+    deadline = time.time() + (_PROBE_WAIT if wait is None else wait)
+    while True:
+        result = _probe_device_gate(ctx, inst, secret)
+        if result != 'unknown' or time.time() >= deadline:
+            return result
+        _probe_pause(3)
+
+
+def _restart_api(ctx, inst, failed=None):
+    """`up -d api` (not `restart`: a restart keeps the old environment). True on rc 0.
+    When it fails and `failed` is a list, the readable reason is appended to it."""
+    result = _compose(ctx, 'up -d api', timeout=300, inst=inst)
+    ok = getattr(result, 'returncode', 1) == 0
+    if not ok and failed is not None:
+        failed.append(compose_error(result, 'recreating the ATLAS API container'))
+    return ok
+
+
+def _device_gate_one(ctx, inst, say, running=None):
+    """Arm, re-sync or disarm one deployment's device gate.
+
+    Returns 'armed', 'synced', 'disarmed', 'ok' (nothing to do), 'skipped' (cannot be
+    armed: say why) or 'failed'. Never arms without proof, and takes the line back out
+    when the proof fails after the restart. Caller holds `_device_gate_lock`."""
+    env_path = os.path.join(instance_paths(ctx, inst)['dir'], '.env')
+    _repair_env_ownership(env_path, ctx, say)
+    current = _device_env_value(env_path)
+    secret = _device_secret(ctx)
+    ok, why = _device_header_verified(ctx, inst, secret, say, running)
+
+    if current:
+        if ok and current == secret:
+            return 'ok'
+        if ok:
+            # A rotated or hand-edited value: put ATLAS on the value Caddy sends.
+            write_env_value(env_path, DEVICE_SECRET_ENV, secret)
+            say('ATLAS device value brought back in line with Caddy')
+            action = 'synced'
+        else:
+            _remove_env_value(env_path, DEVICE_SECRET_ENV)
+            say('⚠ ATLAS stops requiring the device secret: %s. Devices keep checking in '
+                'as before.' % why)
+            action = 'disarmed'
+    else:
+        if not ok:
+            say('device secret not armed: %s' % why)
+            return 'skipped'
+        write_env_value(env_path, DEVICE_SECRET_ENV, secret)
+        action = 'armed'
+
+    if not _restart_api(ctx, inst):
+        if action != 'disarmed':
+            _remove_env_value(env_path, DEVICE_SECRET_ENV)
+            _restart_api(ctx, inst)
+            say('⚠ ATLAS did not restart with the device secret, so it was taken back out')
+        return 'failed'
+    if action == 'disarmed':
+        return action
+    # The proof, after the restart. A container that is not running, or that holds a
+    # different value than Caddy sends, is the lockout: take the line out again.
+    problem = ''
+    probe = ''
+    if not _api_running(ctx, inst):
+        problem = 'the ATLAS API container did not come back up'
+    else:
+        probe = _probe_until_answered(ctx, inst, secret)
+        if probe == 'mismatch':
+            problem = 'ATLAS holds a different device value than the console'
+        elif probe == 'unknown':
+            # Never judged, so never claimed: without an answer there is no proof that
+            # ATLAS and Caddy hold the same value, and an unproven line can lock devices out.
+            problem = 'ATLAS did not answer the check after its restart'
+    if problem:
+        _remove_env_value(env_path, DEVICE_SECRET_ENV)
+        _restart_api(ctx, inst)
+        say('⚠ device secret taken back out: %s' % problem)
+        return 'failed'
+    if probe == 'inert':
+        # ATLAS older than 2.33.0 ignores the line: say so, the line only starts to count
+        # when ATLAS is updated (Caddy already sends the value).
+        say('ATLAS device secret set; this ATLAS version does not check it yet (it needs 2.33.0 or newer)')
+    else:
+        say('✓ ATLAS now requires the device secret from Caddy on :%d' % DEVICE_PORT)
+    return action
+
+
+def converge_device_gate(ctx, log):
+    """Console start: send the secret, then arm every deployment that can be armed and
+    disarm every one that cannot. `{deployment name: result}` for the ones that changed or
+    could not be settled. Never raises."""
+    with _device_gate_lock:
+        return _converge_device_gate_locked(ctx, log)
+
+
+def _converge_device_gate_locked(ctx, log):
+    out = {}
+    try:
+        instances = load_instances(ctx)
+        if not instances:
+            return out
+        projects = compose_projects_present(ctx)
+        built = [i for i in instances if instance_is_built(ctx, i, projects)]
+    except Exception as exc:
+        log('could not read the deployments: %s' % str(exc)[:80])
+        return out
+    if not built:
+        return out
+    # Caddy first. A box that updated the console has the code but not yet the header.
+    try:
+        body = _read_caddyfile(ctx)
+        lacking = [i for i in built
+                   if _device_block_for(body, instance_paths(ctx, i)['port'])
+                   and DEVICE_HEADER not in _device_block_for(body, instance_paths(ctx, i)['port'])]
+        if lacking and _read_proxy_auth_state(ctx).get('private'):
+            ctx['generate_caddyfile'](ctx['load_settings']())
+            ctx['_caddy_reload'](log)
+    except Exception as exc:
+        log('could not regenerate the Caddyfile: %s' % str(exc)[:100])
+    running = {}
+    for inst in built:
+        name = atlas_instances.derive(inst)['name']
+
+        def say(msg, n=name):
+            log('%s: %s' % (n, msg.strip()))
+        try:
+            result = _device_gate_one(ctx, inst, say, running)
+        except Exception as exc:
+            say('⚠ device secret not checked: %s' % str(exc)[:100])
+            result = 'failed'
+        if result not in ('ok', 'skipped'):
+            out[name] = result
+    return out
+
+
+def converge_device_gate_one(ctx, inst, plog):
+    """After a deploy or an update of one deployment: its device gate, once its Caddy
+    vhost has been written. Never raises, and never fails the deploy or update: the worst
+    it does is leave ATLAS as it was before this feature."""
+    try:
+        with _device_gate_lock:
+            _device_gate_one(ctx, inst, plog, {})
+    except Exception as exc:
+        try:
+            plog('⚠ ATLAS device secret not checked: %s' % str(exc)[:100])
+        except Exception:
+            pass
+
+
+def disarm_device_gate(ctx, log):
+    """The console's Rollback calls this first. `{deployment name: 'disarmed' | 'failed'}`.
+
+    ⚠️ An older release does not send the secret, and an ATLAS that still requires it
+    answers 401 to every device with nothing on the console to say why. The next start
+    of a release that has this feature arms it again, after checking Caddy. Never raises.
+    """
+    out = {}
+    with _device_gate_lock:
+        try:
+            instances = load_instances(ctx)
+            projects = compose_projects_present(ctx) if instances else set()
+        except Exception as exc:
+            log('device secret: could not read the deployments: %s' % str(exc)[:80])
+            return {'ATLAS': 'failed'}
+        for inst in instances:
+            name = atlas_instances.derive(inst)['name']
+            try:
+                if not instance_is_built(ctx, inst, projects):
+                    continue
+                env_path = os.path.join(instance_paths(ctx, inst)['dir'], '.env')
+                _repair_env_ownership(env_path, ctx, log)
+                if not _device_env_value(env_path):
+                    continue
+                _remove_env_value(env_path, DEVICE_SECRET_ENV)
+                if not _restart_api(ctx, inst):
+                    out[name] = 'failed'
+                    log('%s: ⚠ ATLAS did not restart without the device secret' % name)
+                    continue
+                out[name] = 'disarmed'
+                log('%s: device secret taken off for the older release' % name)
+            except Exception as exc:
+                out[name] = 'failed'
+                log('%s: ⚠ device secret not taken off: %s' % (name, str(exc)[:80]))
+    return out
+
+
+def rotate_device_proxy_secret(ctx, secret, plog=None):
+    """Hand every ARMED deployment the console's new device value. `(touched, errors)`.
+
+    ⚠️ Only a deployment that already holds the line: arming is `converge_device_gate`'s
+    call, which checks what Caddy sends first. Put back and re-restarted on failure, like
+    `rotate_proxy_auth_secret`. Devices see 401 until the API container is recreated, and
+    retry."""
+    touched, errors = 0, []
+    with _device_gate_lock:
+        for inst in load_instances(ctx):
+            label = (inst or {}).get('name') or (inst or {}).get('slug') or 'ATLAS'
+            try:
+                if not instance_is_built(ctx, inst):
+                    continue
+                env_path = os.path.join(instance_paths(ctx, inst)['dir'], '.env')
+                _repair_env_ownership(env_path, ctx, plog)
+                before = _device_env_value(env_path)
+                if not before:
+                    continue
+                if write_env_value(env_path, DEVICE_SECRET_ENV, secret):
+                    why = []
+                    if not _restart_api(ctx, inst, why):
+                        write_env_value(env_path, DEVICE_SECRET_ENV, before)
+                        try:
+                            _restart_api(ctx, inst)
+                        except Exception:
+                            pass
+                        raise RuntimeError(why[0] if why else 'the API container did not restart')
+                touched += 1
+                if plog:
+                    plog('  ✓ ' + label + ' switched to the new device secret')
+            except Exception as exc:
+                errors.append('%s: %s' % (label, str(exc)[:200]))
+    return touched, errors
+
+
 def _set_trusted_proxies(dirpath, plog, project='takmdm'):
     """Make `.env` name the addresses the admin interface answers. Returns True
     when it changed, so the caller knows the container needs recreating.
@@ -4713,6 +5179,8 @@ def deploy(ctx, job, params):
         restart_api = _push_email_relay(ctx, dirpath, plog) or restart_api
         if restart_api:
             _compose(ctx, 'up -d api', timeout=300, inst=_inst)
+        # ops #2007: after the vhost and the restart above, which it depends on.
+        converge_device_gate_one(ctx, _inst, plog)
         _seed_relay_choice(ctx, plog, inst=_inst)
 
         # ── The certificate authority is split before anyone can use it ──────
@@ -5820,7 +6288,13 @@ def _reconcile_access(ctx, inst, plog):
     _reconcile_roster(ctx, inst, plog)
     # ⚠️ Idempotent, and the only route by which a provider created with the
     # wrong hostname is ever corrected — see the function.
-    _reconcile_provider_host(ctx, inst, plog)
+    #
+    # ⚠️ **And the route by which a missing one is made (ops #2076).** ATLAS
+    # deployed before Authentik was installed has no application or provider in
+    # Authentik, and Authentik's install does not know about ATLAS. The console
+    # then answered 404 after sign-in until the operator pressed Deploy again.
+    if _reconcile_provider_host(ctx, inst, plog) == 'missing':
+        _register_missing_console(ctx, inst, plog)
 
 
 def _reassert_mfa(ctx, plog):
@@ -5906,8 +6380,7 @@ def _reconcile_provider_host(ctx, inst, plog):
         results = json.loads(_urlreq.urlopen(req, timeout=10).read().decode())
         found = [r for r in results.get('results', []) if r.get('name') == name]
         if not found:
-            plog('  ⚠ Authentik has no provider "%s" — redeploy ATLAS to '
-                 'register the console' % name)
+            plog('  ⚠ Authentik has no provider "%s"' % name)
             return 'missing'
         provider = found[0]
         have = (provider.get('external_host') or '').rstrip('/')
@@ -5930,6 +6403,58 @@ def _reconcile_provider_host(ctx, inst, plog):
         plog('  ⚠ Could not check the Authentik provider hostname: %s'
              % str(exc)[:80])
         return 'failed'
+
+
+def _register_missing_console(ctx, inst, plog):
+    """Register this deployment's console with Authentik when Authentik has none.
+
+    Returns True when the provider is there afterwards. Never raises: an update
+    must not fail over it.
+
+    ⚠️ **ops #2076, found on a box test.** ATLAS was deployed first, Authentik
+    second. Deploy's last step registers the console only when Authentik is
+    there, and Authentik's install does not go back to ATLAS, so the console
+    vhost grew its forward_auth block with nothing behind it: the outpost had no
+    provider for the host and answered 404 after every sign-in. Pressing Deploy
+    again was the only way out, which an operator will not guess. Update is the
+    press they already make, and it is the one that repairs the rest of the
+    Authentik side (`_reconcile_access`).
+
+    ⚠️ **Same call, same arguments as deploy's last step**, so what this makes
+    is what a deploy would have made, group and MFA binding included. It is
+    reached only when the provider is *missing*: a provider that is there, even
+    one a hand edit changed, is `_reconcile_provider_host`'s and is never
+    rewritten here. A box with no Authentik, no token or no host never gets here
+    (`skipped` / `failed`, not `missing`).
+    """
+    try:
+        settings = ctx['load_settings']()
+        host = deployment_identity(ctx, inst, settings)['host']
+        token = _authentik_token(ctx, settings)
+        if not host or not token:
+            return False
+        plog('  Registering the console with Authentik...')
+        ensure_authentik_app(ctx, host, token, plog=plog, settings=settings,
+                             inst=inst)
+        # Same order as deploy: the group, then what is scoped to it, then MFA
+        # on the new application, then the vhost that now has something behind it.
+        _reconcile_agency_group(ctx, inst, plog)
+        _reconcile_roster(ctx, inst, plog)
+        _reassert_mfa(ctx, plog)
+        ctx['generate_caddyfile'](ctx['load_settings']())
+        ctx['_caddy_reload'](plog)
+        # Asked again rather than assumed: `ensure_authentik_app` reports its
+        # own failures as lines and still returns True.
+        if _reconcile_provider_host(ctx, inst, lambda _m: None) in ('ok', 'fixed'):
+            plog('  ✓ The console is registered. Sign in with an Authentik '
+                 'administrator account.')
+            return True
+        plog('  ⚠ The console could not be registered with Authentik. Press '
+             'Deploy on this page to try again.')
+    except Exception as exc:
+        plog('  ⚠ Could not register the console with Authentik: %s'
+             % str(exc)[:80])
+    return False
 
 
 def _reconcile_signed_identity(ctx, inst, plog, regenerate=False):
@@ -6238,6 +6763,9 @@ def _run_update(ctx, inst=None):
                 if _cas['recreated']:
                     # The running `api` still mounts the folder Docker made.
                     _compose(ctx, 'restart api', timeout=300, inst=inst)
+                # ops #2007: also here, or a deployment already on the newest release
+                # would never get the device secret.
+                converge_device_gate_one(ctx, inst, plog)
                 if _renewal['ready']:
                     atlas_renewal.start(
                         lambda action: _compose(ctx, action, timeout=1800, inst=inst), plog)
@@ -6346,6 +6874,8 @@ def _run_update(ctx, inst=None):
             changed = _reconcile_signed_identity(ctx, inst, plog) or changed
             if changed:
                 _compose(ctx, 'up -d api', timeout=300, inst=inst)
+            # ops #2007: after the vhost above and the restart.
+            converge_device_gate_one(ctx, inst, plog)
             _seed_relay_choice(ctx, plog, inst=inst)
         except Exception as exc:
             # Not fatal. The containers are already rebuilt and serving; a stale
@@ -8097,6 +8627,10 @@ def register(ctx):
         'converge_signed_identity': converge_signed_identity,
         # ops #1151: called by the console's Rollback before the checkout.
         'before_console_rollback': before_console_rollback,
+        # ops #2007: console start arms or disarms the device-listener secret; Rollback
+        # takes it off first (an older release does not send it).
+        'converge_device_gate': converge_device_gate,
+        'disarm_device_gate': disarm_device_gate,
         'uninstall': uninstall,
         'control_map': {
             'start':   lambda c: _compose_argv(c, 'up', '-d', 'api'),

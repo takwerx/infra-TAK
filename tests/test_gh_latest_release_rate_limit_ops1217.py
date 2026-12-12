@@ -345,3 +345,34 @@ def test_watcher_ignores_a_redirect_to_another_repo_or_a_odd_tag(tmp_path):
 
 def test_watcher_still_prefers_nothing_over_a_wrong_answer_when_both_fail(tmp_path):
     assert _run_watch(tmp_path, 'latest_infratak', '') == ''
+
+
+# --- live_only (ops #2083): an Update must not act on a remembered answer ----------------------
+
+def test_live_only_returns_todays_answer_and_skips_the_cache(gh, tmp_path):
+    gh.web['a/b'] = _tag_page('a/b', 'v1.0.0')
+    n = _helper(tmp_path)
+    assert n['_gh_latest_release_tag']('a/b', live_only=True) == 'v1.0.0'
+    gh.web['a/b'] = _tag_page('a/b', 'v1.0.1')
+    assert n['_gh_latest_release_tag']('a/b', live_only=True) == 'v1.0.1'   # inside the 10 minutes: asked again
+
+
+def test_live_only_never_returns_a_remembered_tag(gh, tmp_path):
+    # memory and disk hold v1.2.0, GitHub is down for every source: the default answer stays
+    # v1.2.0 (page badges), live_only says "could not ask"
+    gh.web['a/b'] = _tag_page('a/b', 'v1.2.0')
+    n = _helper(tmp_path)
+    assert n['_gh_latest_release_tag']('a/b') == 'v1.2.0'
+    gh.web['a/b'] = urllib.error.URLError('down')
+    assert n['_gh_latest_release_tag']('a/b', fresh=True) == 'v1.2.0'
+    assert n['_gh_latest_release_tag']('a/b', live_only=True) is None
+    assert _helper(tmp_path)['_gh_latest_release_tag']('a/b', live_only=True) is None   # new process, disk file only
+
+
+def test_live_only_still_keeps_a_good_answer_for_the_other_callers(gh, tmp_path):
+    gh.web['a/b'] = _tag_page('a/b', 'v2.0.0')
+    n = _helper(tmp_path)
+    assert n['_gh_latest_release_tag']('a/b', live_only=True) == 'v2.0.0'
+    assert (tmp_path / 'github-latest-release.json').exists()
+    gh.web['a/b'] = urllib.error.URLError('down')
+    assert n['_gh_latest_release_tag']('a/b') == 'v2.0.0'
