@@ -5523,6 +5523,53 @@ def _selinux_heal_module_dir_labels(log=None):
     return healed
 
 
+def _selinux_heal_path_label(path, log=None):
+    """ops #2115: put ONE file back to its SELinux policy-default type when it drifted.
+
+    Field origin: on a Rocky 9 box ~/.local/bin/caddy (the TAK Portal validate helper, ops #298)
+    was user_home_t while the policy says home_bin_t. The console makes ~/.local and ~/.local/bin
+    itself, as user_home_t, and a file made in a folder takes the folder's type. Every run of the
+    helper then logged a would-deny for the console's execute. That is drift, so it is
+    relabelled and not granted (same reasoning as _selinux_heal_module_dir_labels).
+
+    Only the one path is touched (`restorecon`, no -R). Idempotent: reads the default with
+    `matchpathcon` and calls `restorecon` only on a real mismatch. No-op off RHEL, with SELinux
+    disabled, or for a path that is not a plain file. Never raises. Returns True if it relabelled."""
+    try:
+        if _distro_family() != 'rhel' or not shutil.which('matchpathcon'):
+            return False
+        if (subprocess.run(['getenforce'], capture_output=True, text=True,
+                           timeout=10).stdout or '').strip() == 'Disabled':
+            return False
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+
+        def _say(m):
+            if log:
+                log(m)
+            else:
+                print(f"[selinux-labels] {m}", flush=True)
+
+        want = subprocess.run(['matchpathcon', path], capture_output=True,
+                              text=True, timeout=15).stdout or ''
+        want_t = want.strip().split('\t')[-1].split(':')[2] if ':' in want else ''
+        cur = subprocess.run(['ls', '-Zd', path], capture_output=True,
+                             text=True, timeout=15).stdout or ''
+        cur_t = cur.strip().split()[0].split(':')[2] if ':' in cur else ''
+        if not (want_t and cur_t) or want_t == cur_t:
+            return False
+        _say(f"{path}: SELinux type drift {cur_t} -> {want_t}; relabeling (restorecon)")
+        r = subprocess.run(_sudo_wrap(['restorecon', path]),
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode == 0:
+            _say(f"{path}: \u2713 relabeled to {want_t}")
+            return True
+        _say(f"{path}: \u26a0 restorecon failed: {(r.stderr or r.stdout or '')[:160]}")
+    except Exception:
+        pass
+    return False
+
+
 def _selinux_sync_caddy_ports(log=None):
     """RHEL self-heal: scan the on-disk Caddyfile for listener ports and ensure
     each non-standard one is labeled http_port_t so confined Caddy can bind it.
@@ -18287,8 +18334,11 @@ def _heal_nodered_cert_read_access(plog=None):
     cert scripts produce — the Node-RED container (uid 1000) reads them through
     a bind mount while `tak` owns them, so owner-only modes starve a legitimate
     consumer (operator decision 2026-07-25: Node-RED keeps the admin cert).
+    ops #2114: an admin.key that is group 1000 at mode 640 (what nodered/deploy.sh sets,
+    ops #1872) is correct and is left alone; an unreadable key gets group 1000 + 640
+    (644 only if the group cannot be set). Only the group of admin.key can change.
     Runs only when a local Node-RED install exists (the consumer), never
-    touches ownership, and never touches any other file — CA/signing keys stay
+    changes an owner, and never touches any other file — CA/signing keys stay
     as tight as they are. Idempotent, cheap, every boot."""
     def _say(m):
         (plog or (lambda x: print(f"Node-RED cert heal: {x}", flush=True)))(m)
@@ -18314,23 +18364,41 @@ def _heal_nodered_cert_read_access(plog=None):
         try:
             # ops #839: `stat` without -L describes a link itself, and %F says so. chmod
             # follows links, so only a regular file is changed; a link is left alone and said.
-            r = subprocess.run(_sudo_wrap(['stat', '-c', '%F|%a', path]),
+            r = subprocess.run(_sudo_wrap(['stat', '-c', '%F|%a|%g', path]),
                                capture_output=True, text=True, timeout=15)
-            kind, _, cur = (r.stdout or '').strip().partition('|')
+            kind, _, rest = (r.stdout or '').strip().partition('|')
+            cur, _, gid = rest.partition('|')
             if not cur or r.returncode != 0:
                 continue                      # TAK not installed / file absent
             if not kind.startswith('regular'):
                 _say(f'⚠ {path} is a {kind}, not a regular file: left as it is')
                 continue
-            if int(cur, 8) & 0o044 == 0o044:
-                continue                      # group+other read already present
-            c = subprocess.run(_sudo_wrap(['chmod', '644', path]),
-                               capture_output=True, timeout=15)
+            mode = int(cur, 8)
+            if fname == 'admin.key':
+                # ops #2114: the key Node-RED's deploy gives to group 1000 at mode 640 (ops #1872)
+                # is already readable by the container: leave it. Any key that other accounts can
+                # already read is left too (this heal only opens, never tightens). A key that
+                # Node-RED cannot read (600 from makeCert.sh or the W7 window) gets the same
+                # treatment as the deploy: group 1000 and 640, and 644 only if the group cannot
+                # be set (Node-RED losing its TAK certificate is worse than a readable key).
+                if mode & 0o004 or (gid == '1000' and mode & 0o040):
+                    continue
+                own = subprocess.run(_sudo_wrap(['chown', ':1000', path]),
+                                     capture_output=True, timeout=15, stdin=subprocess.DEVNULL)
+                new_mode = '640' if own.returncode == 0 else '644'
+            else:
+                if mode & 0o044 == 0o044:
+                    continue                  # group+other read already present
+                new_mode = '644'
+            c = subprocess.run(_sudo_wrap(['chmod', new_mode, path]),
+                               capture_output=True, timeout=15, stdin=subprocess.DEVNULL)
             if c.returncode == 0:
-                _say(f'{path} {cur}->644 (Node-RED bind-mount consumer, uid 1000)')
+                _say(f'{path} {cur}->{new_mode}'
+                     + (' (group 1000)' if new_mode == '640' else '')
+                     + ' (Node-RED bind-mount consumer, uid 1000)')
             else:
                 _say(f'⚠ could not restore {path} (mode {cur}) — Node-RED TAK '
-                     f'TLS will fail with EACCES until it is 644')
+                     f'TLS will fail with EACCES until it is readable by uid 1000')
         except Exception:
             continue
 
@@ -25697,7 +25765,7 @@ _KNOWN_PUBLIC_PORTS = {
     80, 443, 8089, 8443, 8446, 8444,      # console/caddy/TAK (8444 = TAK aux HTTPS connector)
     8554, 8322, 8890, 8892, 8000, 8001,   # MediaMTX streaming (8892 = aux listener)
     18554, 11935, 18890, 18888,           # CloudTAK media streaming
-    8189,                                 # CloudTAK Go Live: WebRTC media (ICE tcp+udp), ops #1813
+    8189, 8190,                           # CloudTAK Go Live: WebRTC media (ICE tcp+udp), ops #1813; 8190 when the stand-alone MediaMTX holds 8189, ops #2123
     8448,                                # Caddy auxiliary vhost listener
     1935, 8555, 3100,                     # TAK Video Restreamer (RTMP 1935, RTSP 8554-8555, web 3100)
     25,                                   # Email Relay (localhost-bound normally)
@@ -34843,6 +34911,13 @@ KNOWN_SECURITY_RELEASES = (
     # box is offered 2.1.8; the flag only shows once that file reaches it.
     {'component': 'takportal', 'fixed_in': '2.1.8',
      'reason': 'a flaw that let agency admins change Global Admins and raise their own rights'},
+    # ops #2018: TAK Portal 2.1.9 (Dec 11, 2026; its release notes list two security items):
+    # protobufjs 8.8.1 (denial-of-service fixes), and Live Map and Data Packages now limit
+    # packages and markers to the user's own channels. A box below 2.1.8 offered 2.1.9 gets both
+    # reasons; a box on 2.1.8 gets this one.
+    {'component': 'takportal', 'fixed_in': '2.1.9',
+     'reason': 'denial-of-service fixes in a library TAK Portal uses (protobufjs), and Live Map '
+               "and Data Packages now limited to the user's own channels"},
 )
 
 
@@ -34992,6 +35067,31 @@ def _node_container_versions():
                     ver = None
                 out.setdefault(key, {})[name] = ver
     return out
+
+
+def _card_security_update(key, info):
+    """ops #2018: the sentence for the red "security update" card flag, or ''. The card says
+    security when the update it offers (installed -> latest) crosses a release in
+    KNOWN_SECURITY_RELEASES: the same table, and the same installed-below-fixed-at-or-below-target
+    rule, as the Guard Dog mail. Only that table: the card polls every 30 s, so it never asks
+    GitHub for advisories. A fork, a beta or dev channel build and a card with no update
+    claim nothing (the mail skips them too)."""
+    try:
+        if not isinstance(info, dict) or not info.get('update_available'):
+            return ''
+        if (info.get('source') or {}).get('custom') or info.get('channel') in ('beta', 'dev'):
+            return ''
+        inst = re.search(r'\d+(?:\.\d+)+', str(info.get('version') or ''))
+        tgt = re.search(r'\d+(?:\.\d+)+', str(info.get('latest') or ''))
+        if not inst or not tgt:
+            return ''
+        known = _known_security_fixed_by(key, inst.group(0), tgt.group(0))
+        if not known:
+            return ''
+        return 'Security update: ' + '; '.join(known) + '. Press Update.'
+    except Exception as e:
+        print(f"version-info: security flag failed (non-fatal): {e}", flush=True)
+        return ''
 
 
 def _node_security_gaps(versions=None):
@@ -44780,6 +44880,49 @@ def _get_mediamtx_upstream(settings):
     return '127.0.0.1:5080'
 
 
+# ops #2119: MediaMTX on a REMOTE host in Custom Certificate mode. Caddy issues no certificate
+# there, so "Caddy has a certificate pair for the stream name" says nothing about the host: an
+# old Let's Encrypt pair can sit in Caddy's store while the host serves plain HLS (Caddy then
+# talked https to a plain port: 502), and a host that went Let's Encrypt, then custom, really
+# serves https. The host's own mediamtx.yml is the truth. The last answer is kept in a file in
+# CONFIG_DIR (one line: `HOST yes|no`) for a Caddyfile written while the host cannot be read.
+_MEDIAMTX_REMOTE_HLS_ENC_FILE = 'mediamtx_remote_hls_encryption'
+_MEDIAMTX_REMOTE_HLS_ENC_SH = (
+    "echo '##YML##'; cat /usr/local/etc/mediamtx.yml 2>/dev/null; echo '##END##'"
+)
+
+
+def _mediamtx_remote_hls_encryption(cfg, host):
+    """ops #2119: the remote MediaMTX host's real `hlsEncryption`: True, False, or None when
+    it cannot be known (host not reachable and no earlier answer, no mediamtx.yml there).
+    One read of the host's mediamtx.yml (15 s at most); a good answer is saved, and the saved
+    answer for the same host stands in when a later read fails. Never raises."""
+    path = os.path.join(CONFIG_DIR, _MEDIAMTX_REMOTE_HLS_ENC_FILE)
+    try:
+        ok, out = _module_run_root(cfg, _MEDIAMTX_REMOTE_HLS_ENC_SH, timeout=15)
+        m = re.search(r'##YML##\n(.*?)##END##', out or '', re.S) if ok else None
+        if m and m.group(1).strip():
+            enc = _mediamtx_yml_scalar(m.group(1), 'hlsEncryption').lower() in ('yes', 'true')
+            try:
+                fd, tmp = tempfile.mkstemp(prefix='.mediamtx-hls-enc-', dir=CONFIG_DIR)   # 0600
+                with os.fdopen(fd, 'w') as f:
+                    f.write(f"{host} {'yes' if enc else 'no'}\n")
+                os.replace(tmp, path)
+            except Exception:
+                pass
+            return enc
+    except Exception:
+        pass
+    try:
+        with open(path) as f:
+            saved = f.read().split()
+        if len(saved) == 2 and saved[0] == host and saved[1] in ('yes', 'no'):
+            return saved[1] == 'yes'
+    except Exception:
+        pass
+    return None
+
+
 def _get_mediamtx_hls_upstream(settings):
     """Return (upstream, hls_encrypted) for MediaMTX HLS in Caddy.
 
@@ -44816,6 +44959,14 @@ def _get_mediamtx_hls_upstream(settings):
             # MediaMTX), evaluated by the local takwerx process. It returned False on
             # every non-root box regardless of the remote's state, so split-server
             # deployments always got the plain-HTTP upstream. Test it with privilege.
+            if (settings.get('ssl_mode') or '') == 'custom':
+                # ops #2119: Caddy issues no certificate in Custom Certificate mode, so what
+                # is in its store (maybe an old Let's Encrypt pair) says nothing about the
+                # host. Read the host's real `hlsEncryption`. None (host not readable, no
+                # earlier answer): fall through to the guess below, as before.
+                real = _mediamtx_remote_hls_encryption(cfg, host)
+                if real is not None:
+                    return f'{host}:8888', real
             mtx_domain = _get_service_domain(settings, 'mediamtx') if settings.get('fqdn') else ''
             cert_base = _caddy_acme_cert_base(mtx_domain)
             enc = bool(mtx_domain and _caddy_cert_pair_ready(
@@ -53728,6 +53879,15 @@ def get_all_module_versions():
                 result[key] = {**result[key], 'node_security': _node_card_flag(gap)}  # copy: helpers may cache
     except Exception as e:
         print(f"version-info: node security flag failed (non-fatal): {e}", flush=True)
+    # ops #2018: red "Security update" flag when the update on offer crosses a known security release.
+    try:
+        for key, info in list(result.items()):
+            if modules.get(key, {}).get('installed') and isinstance(info, dict):
+                _sec = _card_security_update(key, info)
+                if _sec:
+                    result[key] = {**info, 'security_update': _sec}  # copy: helpers may cache
+    except Exception as e:
+        print(f"version-info: security update flag failed (non-fatal): {e}", flush=True)
     # ops #827: last step, so every module and every field goes through the same check.
     result = {key: _safe_module_version_info(key, info) for key, info in result.items()}
     # infra-TAK #627: "What's new" link, built from the CHECKED values above.
@@ -53806,6 +53966,7 @@ def takportal_page():
     portal_update_available = vinfo['update_available']
     portal_latest = vinfo['latest']
     portal_release_notes_url = _module_release_notes_url('takportal', vinfo)
+    portal_security_update = _card_security_update('takportal', vinfo)  # ops #2018
     # Which channel Update will follow (TAK Portal's own BETA_MODE). Only read when the
     # container is up: the reader's docker-cp fallback can spend 15s on a stopped one,
     # and this is an inline page render. Stable is also the correct answer when we cannot
@@ -53828,7 +53989,7 @@ def takportal_page():
         channel_info=channel_info, can_install_unvetted=can_install_unvetted,
         settings=settings, portal=portal, container_info=container_info,
         portal_port=portal_port, portal_version=portal_version,
-        portal_update_available=portal_update_available, portal_latest=portal_latest,
+        portal_update_available=portal_update_available, portal_latest=portal_latest, portal_security_update=portal_security_update,
         portal_release_notes_url=portal_release_notes_url,
         portal_beta_mode=portal_beta_mode,
         takportal_deploy_cfg=takportal_deploy_cfg,
@@ -54902,6 +55063,49 @@ def _takportal_write_settings_json(settings_json, plog=None):
         return False, str(e)[:300]
 
 
+_POSTFIX_DOCKER_SRC = '172.16.0.0/12'   # every Docker bridge subnet; never the internet
+_POSTFIX_MAIN_CF = '/etc/postfix/main.cf'
+
+
+def _ensure_host_postfix_open_to_docker(plog=None):
+    """ops #2112 (GH #1048): a TAK Portal on this box sends email through host Postfix
+    (host.docker.internal:25). Postfix must listen beyond localhost, trust the Docker
+    networks, and the firewall must let them reach port 25. The Email Relay deploy sets the
+    first two; the firewall rule only came from the Authentik SMTP step, so a box with no
+    local Authentik (remote Authentik, or none) had port 25 closed to the portal container.
+    Idempotent and best-effort: opens port 25 to Docker bridge sources only, changes
+    main.cf only when it lacks the Docker network, and never raises. Returns True when
+    nothing was left undone."""
+    _log = plog or (lambda m: print(m, flush=True))
+    ok = True
+    try:
+        main_cf_path = _POSTFIX_MAIN_CF
+        if os.path.exists(main_cf_path):
+            with open(main_cf_path) as f:
+                mc = f.read()
+            if _POSTFIX_DOCKER_SRC not in mc:
+                mc = re.sub(r'^\s*mynetworks\s*=.*$', '', mc, flags=re.MULTILINE)
+                mc = mc.rstrip() + '\nmynetworks = 127.0.0.0/8 [::1]/128 ' + _POSTFIX_DOCKER_SRC + '\n'
+                if re.search(r'^\s*inet_interfaces\s*=\s*(localhost|loopback-only)', mc, flags=re.MULTILINE):
+                    mc = re.sub(r'^\s*inet_interfaces\s*=.*$', 'inet_interfaces = all', mc, flags=re.MULTILINE)
+                elif not re.search(r'^\s*inet_interfaces\s*=', mc, flags=re.MULTILINE):
+                    mc += 'inet_interfaces = all\n'
+                _write_priv(main_cf_path, mc)
+                subprocess.run(_sudo_wrap(['systemctl', 'restart', 'postfix']),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
+                _log("  Postfix: now trusts the Docker networks")
+        # Both backends take the same call; a rule that already exists is not added twice
+        # (ufw skips it, firewalld says ALREADY_ENABLED). No firewall present: a no-op.
+        if _fw_backend() is not None:
+            ok, msg = _fw_allow_from(_POSTFIX_DOCKER_SRC, 25)
+            if not ok:
+                _log(f"  firewall: could not allow Docker networks to port 25: {(msg or '').strip()[:120]}")
+    except Exception as e:
+        _log(f"  host Postfix open-to-Docker check error (non-fatal): {e}")
+        ok = False
+    return ok
+
+
 def _takportal_push_settings(plog=None, restart=True):
     """v10.1.20: push the current merged settings.json into the running tak-portal
     container (docker cp + restart). Single push path shared by the admin guardrail,
@@ -54917,6 +55121,8 @@ def _takportal_push_settings(plog=None, restart=True):
         except TakPortalSettingsUnreadable as e:
             _log(f"  takportal settings push skipped: {e}")
             return False
+        if _portal_email_settings(settings).get('SMTP_HOST') == 'host.docker.internal':
+            _ensure_host_postfix_open_to_docker(_log)   # ops #2112
         ok, err = _takportal_write_settings_json(_merged, plog=_log)
         if not ok:
             _log(f"  takportal settings push: docker cp failed: {err}")
@@ -55215,6 +55421,7 @@ def _takportal_install_caddy_validate_shim(log_fn=None):
                      "(Marketplace Deploy To Caddy may fail validating as this user)")
                 return 'skipped'
             if have == want and os.access(dest, os.X_OK) and not os.path.islink(dest):
+                _selinux_heal_path_label(dest, log=log_fn)    # ops #2115: a box that has it already
                 return 'current'
         os.makedirs(dest_dir, exist_ok=True)
         tmp = dest + '.tmp-infratak'
@@ -55222,6 +55429,7 @@ def _takportal_install_caddy_validate_shim(log_fn=None):
             f.write(want)
         os.chmod(tmp, 0o755)
         os.replace(tmp, dest)
+        _selinux_heal_path_label(dest, log=log_fn)            # ops #2115: born user_home_t, policy says home_bin_t
         _say(f"  \u2713 Caddy validate helper installed ({dest}): Marketplace Deploy To Caddy "
              "no longer fails on Caddy files this user cannot open")
         return 'installed'
@@ -56608,20 +56816,43 @@ def takportal_uninstall():
     return jsonify({'success': True, 'steps': steps})
 
 def _portal_email_settings(settings):
-    """Build TAK Portal email settings from the Email Relay config if deployed."""
+    """Build TAK Portal email settings from the Email Relay config if deployed.
+
+    GH #1048: a TAK Portal on this box sends through host Postfix (host.docker.internal:25, no
+    login), the same way Authentik does, not straight to the relay's upstream. Sent directly,
+    the portal's mail failed two ways: a stored login that only the portal used went stale
+    unnoticed, and with the login off Google's relay answers 421 at EHLO, because nodemailer
+    gives the container ID as its name. Postfix sends myhostname, queues and retries, and the
+    relay deploy already opens port 25 to the Docker networks. A portal on another host
+    (target_mode remote) has no Postfix next to it, so it keeps the upstream relay."""
     relay = settings.get('email_relay', {})
     if relay.get('relay_host') and (relay.get('smtp_user') or relay.get('smtp_auth') is False):
         from_addr = relay.get('from_addr', '')
         from_name = relay.get('from_name', 'TAK Admin')
         smtp_from = f"{from_name} <{from_addr}>" if from_name and from_addr else from_addr
+        portal_mode = str((settings.get('takportal_deployment') or {}).get('target_mode') or 'local')
+        if portal_mode.strip().lower() == 'remote':
+            transport = {
+                "SMTP_HOST": relay.get('relay_host', ''),
+                "SMTP_PORT": str(relay.get('relay_port', '587')),
+                "SMTP_USER": relay.get('smtp_user', ''),
+                "SMTP_PASS": relay.get('smtp_pass', ''),
+            }
+        else:
+            transport = {
+                "SMTP_HOST": "host.docker.internal",
+                "SMTP_PORT": "25",
+                "SMTP_USER": "",
+                "SMTP_PASS": "",
+            }
         return {
             "EMAIL_ENABLED": "true",
             "EMAIL_PROVIDER": "smtp",
-            "SMTP_HOST": relay.get('relay_host', ''),
-            "SMTP_PORT": str(relay.get('relay_port', '587')),
+            "SMTP_HOST": transport["SMTP_HOST"],
+            "SMTP_PORT": transport["SMTP_PORT"],
             "SMTP_SECURE": "false",
-            "SMTP_USER": relay.get('smtp_user', ''),
-            "SMTP_PASS": relay.get('smtp_pass', ''),
+            "SMTP_USER": transport["SMTP_USER"],
+            "SMTP_PASS": transport["SMTP_PASS"],
             "SMTP_FROM": smtp_from,
             "EMAIL_ALWAYS_CC": "",
             "EMAIL_SEND_COPY_TO": "",
@@ -63788,11 +64019,17 @@ def _cloudtak_build_override_yml(settings):
     # Nothing changes for a box whose CloudTAK has no Go Live.
     if _cloudtak_webrtc_wanted(settings):
         media_webrtc_env = '      MTX_WEBRTCADDRESS: ":443"\n'
+        _ice = _cloudtak_webrtc_ice_port()
+        if _ice != CLOUDTAK_WEBRTC_ICE_PORT:
+            # ops #2123: the stand-alone MediaMTX holds 8189, so MediaMTX in the container listens for ICE
+            # on the same number it is published on (the browser is told the container's own port).
+            media_webrtc_env += (f'      MTX_WEBRTCLOCALUDPADDRESS: ":{_ice}"\n'
+                                 f'      MTX_WEBRTCLOCALTCPADDRESS: ":{_ice}"\n')
         media_webrtc_ports = (
             '    ports:\n'
             f'      - "127.0.0.1:{CLOUDTAK_WEBRTC_LOOPBACK_PORT}:443"\n'
-            f'      - "{CLOUDTAK_WEBRTC_ICE_PORT}:{CLOUDTAK_WEBRTC_ICE_PORT}/tcp"\n'
-            f'      - "{CLOUDTAK_WEBRTC_ICE_PORT}:{CLOUDTAK_WEBRTC_ICE_PORT}/udp"\n')
+            f'      - "{_ice}:{_ice}/tcp"\n'
+            f'      - "{_ice}:{_ice}/udp"\n')
     else:
         media_webrtc_env = media_webrtc_ports = ''
 
@@ -64095,11 +64332,20 @@ CLOUDTAK_FW_LEGACY_ALLOW = ((5000, 'tcp'), (5002, 'tcp'))
 #   - Caddy sends <video host>/<path>/whip and /whep to the container, published on 127.0.0.1 only.
 #   - the media itself (ICE) needs 8189 open on tcp and udp: the one new public port.
 # A box on an older CloudTAK (the 14.5.2 pin) gets none of this: no override change, no recreate, no port.
+# ops #2123: a box whose stand-alone MediaMTX serves WebRTC (webrtc: yes) holds host port 8189 itself. It used to be
+# skipped (no route, no port), and CloudTAK then asked https://<video host>:8889/<path>/whip, where the stand-alone
+# MediaMTX answers plain http: the browser got ERR_SSL_PROTOCOL_ERROR and Go Live ended "media server unreachable".
+# Now it gets the same route, and the media container carries its ICE media on 8190 instead of 8189.
 CLOUDTAK_GOLIVE_MIN_VERSION = (14, 6, 0)
 CLOUDTAK_WEBRTC_LOOPBACK_PORT = 18889
 CLOUDTAK_WEBRTC_ICE_PORT = 8189
+# ops #2123: a box whose stand-alone MediaMTX serves WebRTC (webrtc: yes) already holds host port 8189, so the
+# media container carries its ICE media on this port instead. Everything else (WHIP/WHEP on :443 through Caddy)
+# is the same, so CloudTAK still gives out https://<video host>/<path>/whip and Go Live works on that box too.
+CLOUDTAK_WEBRTC_ICE_PORT_ALT = 8190
 CLOUDTAK_FW_WEBRTC = ((8189, 'tcp'), (8189, 'udp'))     # = CLOUDTAK_WEBRTC_ICE_PORT (literal: tests cut CLOUDTAK_FW_* out alone)
-CLOUDTAK_FW_ALLOW = CLOUDTAK_FW_WEB + CLOUDTAK_FW_STREAM + CLOUDTAK_FW_WEBRTC + CLOUDTAK_FW_LEGACY_ALLOW
+CLOUDTAK_FW_WEBRTC_ALT = ((8190, 'tcp'), (8190, 'udp'))  # = CLOUDTAK_WEBRTC_ICE_PORT_ALT (ops #2123)
+CLOUDTAK_FW_ALLOW = CLOUDTAK_FW_WEB + CLOUDTAK_FW_STREAM + CLOUDTAK_FW_WEBRTC + CLOUDTAK_FW_WEBRTC_ALT + CLOUDTAK_FW_LEGACY_ALLOW
 CLOUDTAK_STANDALONE_MEDIAMTX_YML = '/usr/local/etc/mediamtx.yml'
 
 
@@ -64128,22 +64374,33 @@ def _cloudtak_webrtc_local_video(settings):
     return bool(video and (settings.get('fqdn') or '').strip())
 
 
+def _cloudtak_standalone_webrtc_on():
+    """True when the stand-alone MediaMTX on this box serves WebRTC (`webrtc: yes` in its yml). It then holds
+    host port 8189 (tcp and udp), so the media container must carry its ICE media on another port. Never raises;
+    an unreadable or missing file counts as off."""
+    try:
+        with open(CLOUDTAK_STANDALONE_MEDIAMTX_YML) as f:
+            return bool(re.search(r'(?m)^webrtc:\s*(yes|true)\b', f.read()))
+    except Exception:
+        return False
+
+
+def _cloudtak_webrtc_ice_port():
+    """The host port for Go Live's ICE media: 8189, or 8190 when the stand-alone MediaMTX holds 8189 (ops #2123)."""
+    return CLOUDTAK_WEBRTC_ICE_PORT_ALT if _cloudtak_standalone_webrtc_on() else CLOUDTAK_WEBRTC_ICE_PORT
+
+
 def _cloudtak_webrtc_wanted(settings, cloudtak_dir=None):
     """True when CloudTAK's media container should carry Go Live's WebRTC settings on this box:
-    a local CloudTAK with a video name, a version that has Go Live (14.6.0 and newer), and no stand-alone
-    MediaMTX that already serves WebRTC (it would hold host port 8189 and the media container could not
-    start)."""
+    a local CloudTAK with a video name and a version that has Go Live (14.6.0 and newer). A stand-alone
+    MediaMTX that serves WebRTC does not change this (ops #2123): it holds 8189, so the media container
+    uses _cloudtak_webrtc_ice_port() instead. Before that fix the box was skipped here, the media container
+    answered nothing, and Go Live ended "media server unreachable"."""
     if not _cloudtak_webrtc_local_video(settings):
         return False
     ver = _cloudtak_tree_version(cloudtak_dir)
     if not ver or ver < CLOUDTAK_GOLIVE_MIN_VERSION:
         return False
-    try:
-        with open(CLOUDTAK_STANDALONE_MEDIAMTX_YML) as f:
-            if re.search(r'(?m)^webrtc:\s*(yes|true)\b', f.read()):
-                return False
-    except Exception:
-        pass
     return True
 
 
@@ -64240,7 +64497,8 @@ def _cloudtak_open_stream_ports(log=None):
     try:
         # ops #1813: Go Live's WebRTC media port, only where the media container publishes it.
         if _cloudtak_webrtc_wanted(load_settings()):
-            ports += list(CLOUDTAK_FW_WEBRTC)
+            ports += list(CLOUDTAK_FW_WEBRTC_ALT if _cloudtak_webrtc_ice_port() != CLOUDTAK_WEBRTC_ICE_PORT
+                          else CLOUDTAK_FW_WEBRTC)
     except Exception:
         pass
     for port, proto in ports:
@@ -70159,6 +70417,9 @@ def run_cloudtak_redeploy(cfg=None):
             _mediamtx_converge_cloudtak_read(plog)
         except Exception as _ct_rd_e:
             plog(f"  ⚠ MediaMTX: could not set CloudTAK read access: {_ct_rd_e}")
+        # ops #2123: Redeploy rewrites the override (ICE port 8189 or 8190) but does not restart the
+        # console, so open the Go Live media port here too (a no-op when the box does not want it).
+        _cloudtak_webrtc_converge(cloudtak_dir, plog)
         plog("✓ Update config & restart done")
         cloudtak_deploy_status.update({'running': False, 'complete': True, 'error': False})
     except Exception as e:

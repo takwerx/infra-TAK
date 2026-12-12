@@ -35,6 +35,8 @@ import test_node_security_ops296 as node_t  # noqa: E402
 import test_update_email_modules_ops608 as mail_t  # noqa: E402
 
 REASON = 'a flaw that let agency admins change Global Admins and raise their own rights'
+REASON_219 = ('denial-of-service fixes in a library TAK Portal uses (protobufjs), and Live Map '
+              "and Data Packages now limited to the user's own channels")
 SUBJECT = '🔒 Security update pending on tak-prod-1 — update this machine'
 
 
@@ -77,9 +79,10 @@ def test_a_target_that_does_not_reach_2_1_8_is_not_flagged():
 def test_a_portal_already_on_2_1_8_or_newer_is_quiet():
     assert mail_t._items({'takportal': _info('2.1.8', '2.1.8', update=False)})[0] == []
     assert mail_t._items({'takportal': _info('2.1.9', '2.1.9', update=False)})[0] == []
-    # a later release still passes 2.1.8 for a box below it
+    # a later release still passes 2.1.8 for a box below it (and 2.1.9 is listed too: ops #2018)
     pending, _ = mail_t._items({'takportal': _info('2.1.7', '2.1.9')})
-    assert pending[0]['security'] == [f'Fixes {REASON} (fixed in v2.1.8)']
+    assert pending[0]['security'] == [f'Fixes {REASON} (fixed in v2.1.8)',
+                                      f'Fixes {REASON_219} (fixed in v2.1.9)']
 
 
 def test_a_box_already_mailed_the_plain_update_gets_one_more_mail_marked_security():
@@ -91,6 +94,37 @@ def test_a_box_already_mailed_the_plain_update_gets_one_more_mail_marked_securit
     assert r2['emailed'] is False and sent2 == []
 
 
+def test_2_1_8_to_2_1_9_is_a_security_update_in_the_mail():
+    # ops #2018 (lead, Fri Dec 11): TAK Portal 2.1.9 lists two security items; a box on 2.1.8 is told so
+    pending, unknown = mail_t._items({'takportal': _info('2.1.8', '2.1.9')})
+    assert not unknown and len(pending) == 1
+    p = pending[0]
+    assert p['security'] == [f'Fixes {REASON_219} (fixed in v2.1.9)']
+    assert p['identity'] == '2.1.9+security'
+    r, sent, saved = mail_t._sweep(pending, {})
+    assert r['emailed'] is True and len(sent) == 1
+    subj, body = sent[0]
+    assert subj == SUBJECT
+    assert body.startswith('SECURITY UPDATE: you should update this machine (tak-prod-1).')
+    assert body.count('  • TAK Portal: v2.1.8 → v2.1.9') == 1
+    assert f'      Fixes {REASON_219} (fixed in v2.1.9)' in body
+    assert REASON not in body                       # the 2.1.8 flaw is already fixed on this box
+    assert saved[-1]['takportal'] == '2.1.9+security'
+
+
+def test_a_portal_on_2_1_9_gets_no_mail_and_a_box_mailed_2_1_8_is_mailed_again_for_2_1_9():
+    assert mail_t._items({'takportal': _info('2.1.9', '2.1.9', update=False)})[0] == []
+    # a box mailed "2.1.8+security" earlier is told again when 2.1.9 is on offer (new identity)
+    pending, _ = mail_t._items({'takportal': _info('2.1.8', '2.1.9')})
+    r, sent, _ = mail_t._sweep(pending, {'takportal': '2.1.8+security'})
+    assert r['emailed'] is True and sent[0][0] == SUBJECT
+
+
+def test_a_target_between_the_two_releases_flags_only_2_1_8():
+    pending, _ = mail_t._items({'takportal': _info('2.1.7', '2.1.8')})
+    assert pending[0]['security'] == [f'Fixes {REASON} (fixed in v2.1.8)']
+
+
 def test_no_mail_when_tak_portal_is_not_installed():
     ns = mail_t._ns({'takportal': _info('2.1.7', '2.1.8')})
     ns['detect_modules'] = lambda: {'takportal': {'installed': False}}
@@ -100,7 +134,8 @@ def test_no_mail_when_tak_portal_is_not_installed():
 def test_the_entry_has_the_table_shape():
     n = mail_t._ns({})
     e = [x for x in n['KNOWN_SECURITY_RELEASES'] if x['component'] == 'takportal']
-    assert e == [{'component': 'takportal', 'fixed_in': '2.1.8', 'reason': REASON}]
+    assert e == [{'component': 'takportal', 'fixed_in': '2.1.8', 'reason': REASON},
+                 {'component': 'takportal', 'fixed_in': '2.1.9', 'reason': REASON_219}]
     assert n['_semver_tuple']('2.1.8') is not None
 
 

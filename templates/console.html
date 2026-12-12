@@ -854,6 +854,7 @@ function refreshModuleVersions(){
                 s+=' <span style="color:var(--green);font-size:10px" title="Fleet-vetted release">vetted ✓</span>';
             }
             if(d.update_available&&typeof d.release_notes_url==='string'&&d.release_notes_url.indexOf('https://github.com/')===0)s+=(s?' ':'')+'<span class="whats-new-link" role="link" tabindex="0" data-url="'+escapeHtml(d.release_notes_url)+'" style="color:var(--cyan);font-size:10px;text-decoration:underline;cursor:pointer" title="Open the release notes on GitHub">What\'s new</span>';
+            if(d.security_update)s+=(s?' ':'')+'<span class="module-security-update" style="color:var(--red);font-size:10px;font-weight:600" title="'+escapeHtml(d.security_update)+'">🔒 Security update — press Update</span>';
             if(d.node_security)s+=(s?' ':'')+'<span style="color:var(--red);font-size:10px;font-weight:600" title="'+escapeHtml(d.node_security)+'">🔒 Node.js out of date — press Update</span>';
             el.innerHTML=s;if(s)el.style.display='';
         }
