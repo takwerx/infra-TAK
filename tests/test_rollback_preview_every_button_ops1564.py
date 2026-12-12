@@ -25,7 +25,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 WARNING = ('Authentik redis on this server runs 8.12.0 on the floating tag "alpine". Version '
            'v10.4.8-alpha sets a floating redis back to 8.10.3-alpine, which cannot read what 8.12.0 '
-           'saved, so redis would stop and Authentik sign-in would fail until you press Update Now again.')
+           'saved, so redis would keep stopping and restarting until you press Update Now again. '
+           'Authentik sign-in may fail if Authentik restarts before then.')
 
 # The three places the console shows a Rollback button, and where each one's script lives.
 UIS = ['templates/console.html', 'templates/help.html', 'static/guarddog.js']

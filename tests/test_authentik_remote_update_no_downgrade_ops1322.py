@@ -136,7 +136,7 @@ class FakeRemote(object):
                 or 'docker compose up' in c or 'docker compose down' in c]
 
 
-def run_update(fake, channel='main', dev_latest=None):
+def run_update(fake, channel='main', dev_latest=None, live='same'):
     steps = []
     ns = {
         're': re,
@@ -150,6 +150,8 @@ def run_update(fake, channel='main', dev_latest=None):
         '_ssh_probe': fake.probe,
         'INFRATAK_DOCKER_NETWORK': 'infratak',
         '_get_authentik_latest_release_tag': lambda use_cache=True: dev_latest,
+        # ops #2096: what GitHub answers right now (`live_only`); 'same' = the answer above, None = the lookup failed
+        '_gh_latest_release_tag': lambda repo, fresh=False, live_only=False: dev_latest if live == 'same' else live,
         '_get_authentik_version_info': lambda: {'version': fake.running or ''},
         '_authentik_remote_trusted_proxy_cidrs': lambda s: None,
         '_mod_result_step': lambda m, s: steps.append(s),

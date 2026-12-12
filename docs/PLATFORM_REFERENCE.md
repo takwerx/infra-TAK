@@ -256,6 +256,14 @@ Official: keytool takes `-storepass:env NAME` and `-storepass:file FILE` besides
 - The prompts go to stderr, so `keytool -list` output on stdout parses as before.
 - `docker exec` and `docker run` pass stdin only with `-i`. `runuser` and `sudo` pass it as is. `-storepass:file /dev/stdin` was not used: after `runuser` drops to `tak`, re-opening a pipe through /dev/stdin can be refused (assumed, not tested).
 
+## sudo-rs (Ubuntu 25.10 and later, incl. 26.04): no `Defaults logfile` (ops #2052)
+
+Official: sudo-rs is the Rust rewrite of sudo that Ubuntu ships as `sudo` from 25.10. It reads `/etc/sudoers.d` but supports only part of sudo's `Defaults` settings (project: https://github.com/trifectatechfoundation/sudo-rs; the list of supported settings was not read, only what the box did). What we saw, ✅ verified Thu Dec 10, 2026 on a throwaway Ubuntu 26.04.1 LTS ARM VM (sudo-rs 0.2.13-0ubuntu1.2):
+- `Defaults logfile="/var/log/sudo.log"` is refused by `visudo -cf`: `syntax error: unknown setting: 'logfile'`. sudo-rs writes no sudo log file; it logs to the system log.
+- `Defaults timestamp_timeout=5` is accepted (`visudo -c`: parsed OK). That it is honoured at the prompt was not tested.
+- `sudo --version` prints `sudo-rs 0.2.13-0ubuntu1.2`, `visudo --version` prints `visudo-rs 0.2.13`. Classic sudo prints `Sudo version 1.9.x` and `visudo version 1.9.x` (Ubuntu 24.04.5: 1.9.15p5). On 26.04 `/usr/bin/sudo` and `/usr/sbin/visudo` are links to `/usr/lib/cargo/bin/sudo` and `/usr/lib/cargo/bin/visudo`.
+- A classic `visudo` would accept `logfile` that sudo-rs cannot read, so the broker treats a box as sudo-rs when either binary says so (`_access_sudo_is_rs`).
+
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 
 Written for the stack audit (ops #1311, after the 10.4.8 redis crash loop, infra-TAK #759). The rule (maintainer rule, Thu Nov 26, 2026): before a change ships, list the customer states it can meet and prove each on a box that really has that state, with data written by the NEWEST upstream version. This table is the list. The T&E and the update-path matrix (ops #1309, ops #1308) copy rows from it.

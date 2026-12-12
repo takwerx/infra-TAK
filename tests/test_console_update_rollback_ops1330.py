@@ -634,6 +634,17 @@ def test_the_warning_compares_with_the_older_releases_pin_not_this_ones():
     assert _hazard(False, 'redis:alpine', '8.14.0', older_pin='').count('8.12.0-alpine') == 1
 
 
+def test_the_warning_claims_only_what_was_seen_ops2071():
+    """ops #2071: on Authentik 2026.8.7 a rolled-back box looped redis (RDB format 17) while sign-in
+    still worked (server and worker stayed up, no redis errors). A restart of Authentik while redis
+    was down was not tried. So the warning says redis keeps restarting, and that sign-in MAY fail
+    after an Authentik restart. It must not say sign-in "would fail"."""
+    msg = _hazard(False, 'redis:alpine', '8.12.0')
+    assert 'redis would keep stopping and restarting until you press Update Now again' in msg, msg
+    assert 'Authentik sign-in may fail if Authentik restarts before then.' in msg, msg
+    assert 'sign-in would fail' not in msg and 'would stop and' not in msg, msg
+
+
 @pytest.mark.parametrize('image', ['redis:alpine', 'docker.io/library/redis:alpine', 'redis', 'redis:latest',
                                    'redis:8', 'redis:8.10', 'redis:8-alpine'])
 def test_floating_redis_that_ran_newer_warns_when_the_older_release_has_no_guard(image):
