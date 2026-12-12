@@ -71,8 +71,9 @@ def _ns(tmp_path, version='14.7.0', remote=False, domain='video.example.net', st
     exec(compile(_cut('CLOUDTAK_FW_WEB', 'CLOUDTAK_FW_STREAM', 'CLOUDTAK_FW_LEGACY_ALLOW',
                       'CLOUDTAK_GOLIVE_MIN_VERSION', 'CLOUDTAK_WEBRTC_LOOPBACK_PORT',
                       'CLOUDTAK_WEBRTC_ICE_PORT', 'CLOUDTAK_FW_WEBRTC', 'CLOUDTAK_FW_ALLOW',
-                      'CLOUDTAK_STANDALONE_MEDIAMTX_YML',
-                      '_cloudtak_tree_version', '_cloudtak_webrtc_local_video', '_cloudtak_webrtc_wanted',
+                      'CLOUDTAK_STANDALONE_MEDIAMTX_YML', 'CLOUDTAK_REMOTE_GOLIVE_KEY',   # ops #2122
+                      '_cloudtak_tree_version', '_cloudtak_webrtc_local_video', '_cloudtak_webrtc_remote_video',
+                      '_cloudtak_webrtc_wanted',
                       '_cloudtak_webrtc_caddy_lines', '_cloudtak_open_stream_ports'), 'app.py', 'exec'), ns)
     ns['CLOUDTAK_STANDALONE_MEDIAMTX_YML'] = str(sa)
     ns['_ct_dir'] = str(ct)
@@ -195,7 +196,7 @@ def test_caddyfile_uses_the_webrtc_route_only_when_wanted_and_keeps_the_old_line
     i = src.index('lines.append(f"{ct_video} {{")')
     block = src[i:i + 700]
     assert '_cloudtak_webrtc_wanted(settings)' in block
-    assert '_cloudtak_webrtc_caddy_lines(ct_up[\'video_api\'])' in block
+    assert '_cloudtak_webrtc_caddy_lines(ct_up[\'video_api\'], ct_up.get(\'video_webrtc\'))' in block   # ops #2122
     assert 'lines.append(f"    reverse_proxy {ct_up[\'video_api\']}")' in block   # unchanged line, else-branch
     # the :9997 listener keeps its single reverse_proxy (CloudTAK's api calls it, never the browser)
     j = src.index('{ct_video_host}:9997 {{')
