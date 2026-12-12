@@ -64017,6 +64017,24 @@ def _cloudtak_build_override_yml(settings):
         # ops #2122: a remote host always uses 8189 (the remote sync skips a host whose own stand-alone
         # MediaMTX holds it; this console's yml says nothing about that host). Local: ops #2123 rule.
         _ice = CLOUDTAK_WEBRTC_ICE_PORT if _ct_is_remote else _cloudtak_webrtc_ice_port()
+        if _ct_is_remote:
+            # ops #2122: media-infra advertises only the host of CLOUDTAK_Config_media_url (video.<domain>) and
+            # that name points at the console, where nothing listens on 8189: the browser got WHIP 201, then
+            # ICE timed out. Name the remote host's own address too; ICE tries every candidate and keeps the
+            # one that answers. The ssh address is right on a LAN or a public host. Behind NAT, or when ssh
+            # goes by a private address, the operator lists the public address in cloudtak_webrtc_ice_hosts.
+            _ice_hosts = []
+            try:
+                _rh = ((_get_cloudtak_deployment_config(settings).get('remote') or {}).get('host') or '').strip()
+                _extra = str(settings.get('cloudtak_webrtc_ice_hosts') or '').replace(' ', ',').split(',')
+                for _h in [_rh] + _extra:
+                    _h = _h.strip().strip('[]')
+                    if _h and re.fullmatch(r'[A-Za-z0-9.:-]+', _h) and _h not in _ice_hosts:
+                        _ice_hosts.append(_h)
+            except Exception:
+                pass
+            if _ice_hosts:
+                media_webrtc_env += f'      MTX_WEBRTCADDITIONALHOSTS: "{",".join(_ice_hosts)}"\n'
         if _ice != CLOUDTAK_WEBRTC_ICE_PORT:
             # ops #2123: the stand-alone MediaMTX holds 8189, so MediaMTX in the container listens for ICE
             # on the same number it is published on (the browser is told the container's own port).

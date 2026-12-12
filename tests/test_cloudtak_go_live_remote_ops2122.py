@@ -235,6 +235,25 @@ def test_remote_override_publishes_the_signalling_port_for_the_console_and_the_i
     assert '"8189:8189/tcp"' in media and '"8189:8189/udp"' in media
 
 
+def test_remote_override_advertises_the_remote_host_for_ice(tmp_path):
+    # media-infra adds video.<domain> (the console) on its own. Without the remote host's address the
+    # browser's ICE only tried the console, where nothing listens on 8189, and Go Live timed out.
+    media = _service(_builder(tmp_path, _settings(flag=True)), 'media')
+    assert f'MTX_WEBRTCADDITIONALHOSTS: "{HOST}"' in media
+
+
+def test_remote_override_adds_the_operators_public_ice_addresses_once(tmp_path):
+    s = _settings(flag=True)
+    s['cloudtak_webrtc_ice_hosts'] = f'203.0.113.9, {HOST} media.example.org,bad;host,"x'
+    media = _service(_builder(tmp_path, s), 'media')
+    assert f'MTX_WEBRTCADDITIONALHOSTS: "{HOST},203.0.113.9,media.example.org"' in media
+
+
+def test_local_override_names_no_extra_ice_host(tmp_path):
+    media = _service(_builder_local(tmp_path, _settings(remote=False)), 'media')
+    assert 'MTX_WEBRTCADDITIONALHOSTS' not in media
+
+
 def test_remote_override_ignores_this_consoles_standalone_mediamtx_port(tmp_path):
     # ops #2123 moves a LOCAL media container to 8190 when this box's stand-alone MediaMTX holds 8189.
     # That says nothing about the remote host: its override stays on 8189 (the remote sync skips a host
