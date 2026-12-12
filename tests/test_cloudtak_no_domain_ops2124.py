@@ -131,6 +131,12 @@ def test_deploy_log_no_longer_points_at_the_refused_address():
     assert '_cloudtak_go_live_needs_domain(settings, cloudtak_dir)' in block
 
 
+def test_caddy_skip_line_does_not_say_access_via_port_5000():
+    # Found on the box test (ops #2124): Step 7 of the deploy log still said "access via port 5000".
+    assert 'skipping Caddy (access via port 5000)' not in APP
+    assert 'No domain configured \u2014 skipping Caddy (no web address until a domain is set)' in APP
+
+
 def test_page_view_passes_the_flag_to_the_template():
     i = APP.index('def cloudtak_page():')
     j = APP.index("@app.route('/cloudtak/page.js')", i)

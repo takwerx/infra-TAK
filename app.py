@@ -69662,7 +69662,7 @@ def run_cloudtak_deploy(cfg=None):
                 else:
                     plog(f"⚠ Caddy reload: {_d.strip()[:100]}")
             else:
-                plog("  No domain configured — skipping Caddy (access via port 5000)")
+                plog("  No domain configured — skipping Caddy (no web address until a domain is set)")
         except Exception as _caddy_e:
             plog(f"⚠ Caddy confirm skipped: {_caddy_e} (CloudTAK is still running)")
 
