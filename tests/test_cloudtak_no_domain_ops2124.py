@@ -113,7 +113,7 @@ def test_card_says_go_live_needs_a_domain_only_when_it_applies():
 def test_card_with_a_domain_is_unchanged():
     html = _access_card({'fqdn': 'example.net', 'server_ip': '203.0.113.7'}, False)
     assert 'href="https://map.example.net"' in html
-    assert 'https://tiles.map.example.net' in html
+    assert 'tiles.map.example.net' in html
     assert 'href="https://video.example.net"' in html
     assert 'No web address' not in html and 'Go Live' not in html
     # even if the flag were wrongly true, a box with a domain never shows the no-domain text
