@@ -1,4 +1,4 @@
-module takwerx_console_confined 2.4;
+module takwerx_console_confined 2.5;
 
 ########################################
 # infra-TAK console — CONFINED SELinux domain (v1.1: permissive, enforce-ready)
@@ -180,6 +180,20 @@ module takwerx_console_confined 2.4;
 #        made as user_home_t), so it is relabelled (`_selinux_heal_path_label`, app.py),
 #        never granted. The 2.3 home_bin_t rule stays as it is.
 #        The domain is still PERMISSIVE: this release changes the log, not behavior.
+#   2.5  ops #2126 (counted on the Rocky 9 update box of ops #2115: 7 distinct lines, 9 to 13
+#        hits each over about 4 hours, the same before and after 2.4). One caller: the TAK
+#        Portal SSH probe (`_takportal_ssh_probe`, app.py), which runs the ssh client with the
+#        portal's key from gunicorn, in the console domain. The Red Hat ssh client config turns
+#        GSSAPI on, so the client reads the Kerberos config and asks sssd's KCM credential
+#        cache for a ticket before it tries the key, and it connects to port 22. Five rules,
+#        each limited to what was seen; all are read or connect only:
+#          - krb5_keytab_t dir search (/var/kerberos/krb5) and krb5_conf_t file read
+#            (/etc/krb5.conf)
+#          - the KCM socket: write on the socket file (sssd_var_run_t) and connectto to sssd_t
+#          - ssh_port_t name_connect (22): the loopback probe, and the same call any
+#            enforcing console needs for it.
+#        Nothing is created, written or deleted, and no keytab is opened (search of the
+#        folder only). The domain is still PERMISSIVE: this release changes the log, not behavior.
 #
 # Delivery: start.sh installs on provision; on EXISTING boxes the root broker
 # refreshes this module at daemon startup when the shipped version differs from
@@ -254,8 +268,13 @@ require {
 	type security_t;
 	type selinux_config_t;
 	type shell_exec_t;
+	type krb5_conf_t;
+	type krb5_keytab_t;
 	type ssh_home_t;
+	type ssh_port_t;
 	type sssd_public_t;
+	type sssd_t;
+	type sssd_var_run_t;
 	type sssd_var_lib_t;
 	type system_dbusd_t;
 	type system_dbusd_var_run_t;
@@ -746,3 +765,22 @@ allow takwerx_console_t proc_security_t:file { getattr ioctl open read };
 # python's text-mode open() asks the terminal question (TCGETS) on a cgroup file when the
 # console reads a service's cgroup.procs (psutil). The domain already reads cgroup_t files.
 allow takwerx_console_t cgroup_t:file ioctl;
+
+# =====================================================================
+# v2.5 — ops #2126. The TAK Portal SSH probe (app.py _takportal_ssh_probe) runs `ssh -i
+# ~/TAK-Portal/data/ssh/tak_ssh_ed25519 ... user@127.0.0.1` in the console domain. Read the
+# History note 2.5 first. Read and connect only; nothing is created, written or deleted.
+# =====================================================================
+
+# GSSAPI is on in the Red Hat ssh client config: the client reads /etc/krb5.conf and walks
+# /var/kerberos/krb5 (search only: no keytab is opened).
+allow takwerx_console_t krb5_keytab_t:dir search;
+allow takwerx_console_t krb5_conf_t:file { getattr open read };
+
+# ...then asks sssd's KCM credential cache for a ticket: write to the socket file in /run, and
+# connect to the sssd process that listens on it.
+allow takwerx_console_t sssd_var_run_t:sock_file write;
+allow takwerx_console_t sssd_t:unix_stream_socket connectto;
+
+# The probe's own connection, to sshd on 127.0.0.1:22. Connect only, no bind.
+allow takwerx_console_t ssh_port_t:tcp_socket name_connect;
