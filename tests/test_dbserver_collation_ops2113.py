@@ -298,7 +298,12 @@ def test_the_script_finds_the_postgresql_tools_where_rocky_keeps_them(fixbox, mo
         shutil.copy(fixbox.tmp / 'bin' / n, pgbin / n)
     monkeypatch.setenv('PATH', str(only))
     assert shutil.which('psql') is None and shutil.which('pg_isready') is None
-    fixbox.path.write_text(fixbox.path.read_text().replace('/usr/pgsql-*/bin', f'{fixbox.tmp}/usr/pgsql-*/bin'))
+    # Point BOTH globs into the sandbox. The CI runner has a real PostgreSQL in /usr/lib/postgresql/N/bin;
+    # left alone, its real pg_isready (no server running) wins and the script ends `postgres-down`.
+    text = fixbox.path.read_text()
+    assert '/usr/pgsql-*/bin' in text and '/usr/lib/postgresql/*/bin' in text
+    fixbox.path.write_text(text.replace('/usr/pgsql-*/bin', f'{fixbox.tmp}/usr/pgsql-*/bin')
+                               .replace('/usr/lib/postgresql/*/bin', f'{fixbox.tmp}/usr/lib/postgresql/*/bin'))
     fixbox.setdbs(**GLIBC_MOVED)
     r = fixbox.run()
     assert r.returncode == 0, r.stdout + r.stderr
