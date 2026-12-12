@@ -58768,8 +58768,16 @@ def _mediamtx_remote_back_to_automatic(plog=None, wait_s=120, install_missing=Fa
         crt, key = f'{base}/{name}/{name}.crt', f'{base}/{name}/{name}.key'
         for _ in range(max(1, int(wait_s / 5))):
             if _caddy_cert_pair_ready(crt, key):
-                subprocess.run(_sudo_wrap(['systemctl', 'start', 'mediamtx-cert-sync.service']),
-                               capture_output=True, timeout=120)
+                _sync = subprocess.run(_sudo_wrap(['systemctl', 'start', 'mediamtx-cert-sync.service']),
+                                       capture_output=True, text=True, timeout=120)
+                if _sync.returncode != 0:
+                    # ops #2118: the unit is oneshot, so `start` waits for the script and its exit
+                    # code says whether the host got the certificate. It used to be ignored, and a
+                    # failed copy was reported as "synced" while the host kept the custom certificate.
+                    _log(f'⚠ Caddy certificate for {name} did NOT reach {host}. The host still serves the '
+                         'certificate it had. Reason: journalctl -u mediamtx-cert-sync (the SSH user on '
+                         'the host must be root or have passwordless sudo).')
+                    return 'failed: the certificate did not reach the host (see journalctl -u mediamtx-cert-sync)'
                 _log(f'Caddy certificate for {name} sent to {host} (custom certificate mode ended)')
                 return 'synced'
             time.sleep(5)
