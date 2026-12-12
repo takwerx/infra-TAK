@@ -38541,6 +38541,7 @@ def cloudtak_page():
         sec_compromised=sec_compromised,
         sec_legacy_install=sec_legacy_install,
         cloudtak_plugins=ct_plugins,
+        cloudtak_go_live_needs_domain=_cloudtak_go_live_needs_domain(settings),   # ops #2124
         deploying=cloudtak_deploy_status.get('running', False),
         deploy_done=cloudtak_deploy_status.get('complete', False),
         deploy_error=cloudtak_deploy_status.get('error', False))
@@ -63940,6 +63941,22 @@ def _cloudtak_webrtc_local_video(settings):
     return bool(video and (settings.get('fqdn') or '').strip())
 
 
+def _cloudtak_go_live_needs_domain(settings, cloudtak_dir=None):
+    """ops #2124: True on a local CloudTAK that has Go Live (14.6.0 and newer) but no domain.
+    The Go Live button shows, but it cannot work: the WHIP route is on Caddy's video name (needs a
+    domain) and a browser gives the camera only to https pages or localhost. Used for the console's
+    "needs a domain" text only; changes nothing on the box. Never raises."""
+    try:
+        if (settings.get('fqdn') or '').strip():
+            return False
+        if _get_cloudtak_deployment_config(settings).get('target_mode') == 'remote':
+            return False
+        ver = _cloudtak_tree_version(cloudtak_dir)
+        return bool(ver and ver >= CLOUDTAK_GOLIVE_MIN_VERSION)
+    except Exception:
+        return False
+
+
 def _cloudtak_webrtc_wanted(settings, cloudtak_dir=None):
     """True when CloudTAK's media container should carry Go Live's WebRTC settings on this box:
     a local CloudTAK with a video name, a version that has Go Live (14.6.0 and newer), and no stand-alone
@@ -69669,8 +69686,13 @@ def run_cloudtak_deploy(cfg=None):
             plog(f"   Tiles: https://tiles.map.{domain}")
             plog(f"   Video: https://video.{domain} (via standalone MediaMTX)")
         else:
-            server_ip = settings.get('server_ip', 'your-server-ip')
-            plog(f"{ready_emoji} CloudTAK {ready_verb}! Open http://{server_ip}:5000 in your browser")
+            # ops #2124: with no domain there is no web address. Port 5000 is bound to 127.0.0.1 only
+            # (port policy), so http://<ip>:5000 is refused. Say so, and say what Go Live needs.
+            plog(f"{ready_emoji} CloudTAK {ready_verb}! It has no web address yet: this box has no domain.")
+            plog("   Port 5000 is private to this box, so http://<server ip>:5000 does not open.")
+            plog("   Set a domain in Settings, then Redeploy CloudTAK. Then open https://map.<your domain>.")
+            if _cloudtak_go_live_needs_domain(settings, cloudtak_dir):
+                plog("   Go Live (camera) needs a domain and https. Without them the button shows but cannot go live.")
         plog(f"   Log in and go to Admin → Connections to configure your TAK Server")
         plog("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         if api_ready:
