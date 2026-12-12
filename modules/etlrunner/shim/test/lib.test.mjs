@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     compile, ValidationError, rateMs, parseCron, cronMatch, field, warmBudgetMb, wantsWarm, planEviction,
-    parseLogLines, parseSubnet, inSubnet, clampMem, TASK_RE, normalizeFn,
+    parseLogLines, newLogLines, logLineNs, parseSubnet, inSubnet, clampMem, TASK_RE, normalizeFn,
 } from '../lib.mjs';
 
 const tmpl = (over = {}) => JSON.stringify({
@@ -237,4 +237,49 @@ test('sigv4: tampering, wrong key, replay window, unsigned all refused', () => {
 test('sigv4: canonical path double-encodes like the SDK', () => {
     assert.equal(sigv4CanonicalPath('/2015-03-31/functions/test%20layer/x'), '/2015-03-31/functions/test%2520layer/x');
     assert.equal(sigv4CanonicalPath('/a/./b/../c/'), '/a/c/');
+});
+
+// ops #2127 / infra-TAK #1059: a warm container keeps its log, and `docker logs --since` reaches back to the start of
+// the second, so the next run used to file the end of the run before it a second time.
+test('newLogLines: a warm container files each log line once', () => {
+    const run1 = [
+        '2026-12-12T02:25:25.244000000Z START',
+        '2026-12-12T02:25:25.963000000Z work a',
+        '2026-12-12T02:25:25.963000000Z work b',
+        '2026-12-12T02:25:25.970000000Z END',
+    ].join('\n') + '\n';
+    const a = newLogLines(run1, null);
+    assert.deepEqual(a.lines.map((l) => l.m), ['START', 'work a', 'work b', 'END']);
+    // next invocation: docker returns the whole second again, plus this run's own output
+    const run2 = run1 + '2026-12-12T02:25:26.120000000Z START\n2026-12-12T02:25:26.130000000Z END\n';
+    const b = newLogLines(run2, a.mark);
+    assert.deepEqual(b.lines.map((l) => l.m), ['START', 'END']);
+    assert.equal(b.lines[0].t, Date.parse('2026-12-12T02:25:26.120Z'));
+    // a third collection with no new output files nothing, and nothing is lost on the next one
+    const c = newLogLines(run2, b.mark);
+    assert.deepEqual(c.lines, []);
+    const d = newLogLines(run2 + '2026-12-12T02:25:27.000000000Z later\n', c.mark);
+    assert.deepEqual(d.lines.map((l) => l.m), ['later']);
+});
+
+test('newLogLines: sub-millisecond ties, lines without a timestamp, empty output, cold start', () => {
+    // three lines inside one millisecond: the mark counts them, so the next run takes only the fourth
+    const t = '2026-12-12T02:25:25.123456781Z';
+    const first = `${t} a\n${t} b\n`;
+    const a = newLogLines(first, null);
+    assert.deepEqual(a.mark, { ns: logLineNs(`${t} a`), n: 2 });
+    const b = newLogLines(`${first}${t} c\n2026-12-12T02:25:25.123456782Z d\n`, a.mark);
+    assert.deepEqual(b.lines.map((l) => l.m), ['c', 'd']);
+    // a stack-trace line with no timestamp stays with the line before it
+    const x = newLogLines('2026-12-12T02:25:25.000000000Z Error: boom\n    at foo (bar.js:1)\n', null);
+    assert.equal(x.lines.length, 2);
+    const y = newLogLines('2026-12-12T02:25:25.000000000Z Error: boom\n    at foo (bar.js:1)\n2026-12-12T02:25:26.000000000Z next\n', x.mark);
+    assert.deepEqual(y.lines.map((l) => l.m), ['next']);
+    // no output keeps the old mark; a cold container (no mark) takes everything
+    assert.equal(newLogLines('', a.mark).mark, a.mark);
+    assert.equal(newLogLines('', null).mark, null);
+    assert.equal(newLogLines(first, null).lines.length, 2);
+    // fractions of any width compare right ("5" is 500 ms, not 5 ns)
+    assert.ok(logLineNs('2026-12-12T02:25:25.5Z x') > logLineNs('2026-12-12T02:25:25.123456789Z x'));
+    assert.equal(logLineNs('no time here'), null);
 });
