@@ -300,6 +300,11 @@ class Box:
     def run(self, cmd, **kw):
         self.calls.append(list(cmd))
         ok = lambda out='': subprocess.CompletedProcess(cmd, 0, stdout=out, stderr='')
+        if cmd[:4] == ['systemctl', 'show', '-p', 'LoadState']:
+            # ops #2065: 'unavailable' = an RPM TAK (one takserver.service, no per-process units)
+            gone = {'takserver-messaging.service': self.messaging_restart == 'unavailable',
+                    'takserver-api.service': self.api_restart == 'unavailable'}.get(cmd[-1], False)
+            return ok('not-found\n' if gone else 'loaded\n')
         if cmd[:3] == ['systemctl', 'show', 'takserver']:
             assert not self.container
             if not self.tak_running:
@@ -481,7 +486,7 @@ class Box:
                 ns[c] = _const(c)
         ns['_tak_groupless'] = {'tak_start': None, 'seen': {}, 'dropped': {}, 'refused': set()}
         ns['_tak_ldap_recycle_lock'] = threading.Lock()
-        for name in ('_epoch_from_rfc3339', '_docker_started_epoch', '_tak_started_epoch', '_tak_wait_ready', '_tak_api_only_restart',
+        for name in ('_tak_unit_not_found', '_epoch_from_rfc3339', '_docker_started_epoch', '_tak_started_epoch', '_tak_wait_ready', '_tak_api_only_restart',
                      '_tak_ldap_recycle_request', '_tak_recycle_after_ldap_outage',
                      '_ldap_outpost_url', '_authentik_ldap_sa_group_probe', '_authentik_ldap_sa_groups_settle',
                      '_ldap_filter_escape', '_ldap_users_tak_groups', '_ldap_users_tak_group_counts',
@@ -495,7 +500,7 @@ class Box:
                      '_tak_groupless_clients_check',
                      '_tak_groupless_escalate', '_tak_wait_groups_back', '_ak_log_names',
                      '_tak_api_fast_stuck', '_tak_api_restart_due'):
-            if name in ('_tak_api_fast_stuck', '_tak_api_restart_due') and f'def {name}(' not in APP:
+            if name in ('_tak_api_fast_stuck', '_tak_api_restart_due', '_tak_unit_not_found') and f'def {name}(' not in APP:
                 continue   # ops #1611: absent on the base code, so the new tests fail on their own asserts
             if name in ('_tak_api_only_restart', '_tak_messaging_only_restart', '_tak_messaging_restart_claim',
                         '_tak_futile_get', '_tak_futile_update', '_tak_futile_skip',
@@ -1078,8 +1083,8 @@ def test_ops1039_no_takserver_api_unit_falls_back_to_the_old_wait():
     box = healthy_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, https='no_groups', outpost='others',
                       api_restart='unavailable')
     assert box.recycle() is False
-    assert len(box.api_restarts()) == 1 and box.restarts() == []
-    assert any('could not be restarted' in l for l in box.log)
+    # ops #2065: systemd is asked first; an RPM TAK has no takserver-api unit, so no restart is tried
+    assert box.api_restarts() == [] and box.restarts() == []
     assert box.settings['tak_ldap_recycle']['https_broken_since'] >= T0
 
 
