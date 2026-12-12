@@ -54917,6 +54917,49 @@ def _takportal_write_settings_json(settings_json, plog=None):
         return False, str(e)[:300]
 
 
+_POSTFIX_DOCKER_SRC = '172.16.0.0/12'   # every Docker bridge subnet; never the internet
+_POSTFIX_MAIN_CF = '/etc/postfix/main.cf'
+
+
+def _ensure_host_postfix_open_to_docker(plog=None):
+    """ops #2112 (GH #1048): a TAK Portal on this box sends email through host Postfix
+    (host.docker.internal:25). Postfix must listen beyond localhost, trust the Docker
+    networks, and the firewall must let them reach port 25. The Email Relay deploy sets the
+    first two; the firewall rule only came from the Authentik SMTP step, so a box with no
+    local Authentik (remote Authentik, or none) had port 25 closed to the portal container.
+    Idempotent and best-effort: opens port 25 to Docker bridge sources only, changes
+    main.cf only when it lacks the Docker network, and never raises. Returns True when
+    nothing was left undone."""
+    _log = plog or (lambda m: print(m, flush=True))
+    ok = True
+    try:
+        main_cf_path = _POSTFIX_MAIN_CF
+        if os.path.exists(main_cf_path):
+            with open(main_cf_path) as f:
+                mc = f.read()
+            if _POSTFIX_DOCKER_SRC not in mc:
+                mc = re.sub(r'^\s*mynetworks\s*=.*$', '', mc, flags=re.MULTILINE)
+                mc = mc.rstrip() + '\nmynetworks = 127.0.0.0/8 [::1]/128 ' + _POSTFIX_DOCKER_SRC + '\n'
+                if re.search(r'^\s*inet_interfaces\s*=\s*(localhost|loopback-only)', mc, flags=re.MULTILINE):
+                    mc = re.sub(r'^\s*inet_interfaces\s*=.*$', 'inet_interfaces = all', mc, flags=re.MULTILINE)
+                elif not re.search(r'^\s*inet_interfaces\s*=', mc, flags=re.MULTILINE):
+                    mc += 'inet_interfaces = all\n'
+                _write_priv(main_cf_path, mc)
+                subprocess.run(_sudo_wrap(['systemctl', 'restart', 'postfix']),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
+                _log("  Postfix: now trusts the Docker networks")
+        # Both backends take the same call; a rule that already exists is not added twice
+        # (ufw skips it, firewalld says ALREADY_ENABLED). No firewall present: a no-op.
+        if _fw_backend() is not None:
+            ok, msg = _fw_allow_from(_POSTFIX_DOCKER_SRC, 25)
+            if not ok:
+                _log(f"  firewall: could not allow Docker networks to port 25: {(msg or '').strip()[:120]}")
+    except Exception as e:
+        _log(f"  host Postfix open-to-Docker check error (non-fatal): {e}")
+        ok = False
+    return ok
+
+
 def _takportal_push_settings(plog=None, restart=True):
     """v10.1.20: push the current merged settings.json into the running tak-portal
     container (docker cp + restart). Single push path shared by the admin guardrail,
@@ -54932,6 +54975,8 @@ def _takportal_push_settings(plog=None, restart=True):
         except TakPortalSettingsUnreadable as e:
             _log(f"  takportal settings push skipped: {e}")
             return False
+        if _portal_email_settings(settings).get('SMTP_HOST') == 'host.docker.internal':
+            _ensure_host_postfix_open_to_docker(_log)   # ops #2112
         ok, err = _takportal_write_settings_json(_merged, plog=_log)
         if not ok:
             _log(f"  takportal settings push: docker cp failed: {err}")
@@ -56623,20 +56668,43 @@ def takportal_uninstall():
     return jsonify({'success': True, 'steps': steps})
 
 def _portal_email_settings(settings):
-    """Build TAK Portal email settings from the Email Relay config if deployed."""
+    """Build TAK Portal email settings from the Email Relay config if deployed.
+
+    GH #1048: a TAK Portal on this box sends through host Postfix (host.docker.internal:25, no
+    login), the same way Authentik does, not straight to the relay's upstream. Sent directly,
+    the portal's mail failed two ways: a stored login that only the portal used went stale
+    unnoticed, and with the login off Google's relay answers 421 at EHLO, because nodemailer
+    gives the container ID as its name. Postfix sends myhostname, queues and retries, and the
+    relay deploy already opens port 25 to the Docker networks. A portal on another host
+    (target_mode remote) has no Postfix next to it, so it keeps the upstream relay."""
     relay = settings.get('email_relay', {})
     if relay.get('relay_host') and (relay.get('smtp_user') or relay.get('smtp_auth') is False):
         from_addr = relay.get('from_addr', '')
         from_name = relay.get('from_name', 'TAK Admin')
         smtp_from = f"{from_name} <{from_addr}>" if from_name and from_addr else from_addr
+        portal_mode = str((settings.get('takportal_deployment') or {}).get('target_mode') or 'local')
+        if portal_mode.strip().lower() == 'remote':
+            transport = {
+                "SMTP_HOST": relay.get('relay_host', ''),
+                "SMTP_PORT": str(relay.get('relay_port', '587')),
+                "SMTP_USER": relay.get('smtp_user', ''),
+                "SMTP_PASS": relay.get('smtp_pass', ''),
+            }
+        else:
+            transport = {
+                "SMTP_HOST": "host.docker.internal",
+                "SMTP_PORT": "25",
+                "SMTP_USER": "",
+                "SMTP_PASS": "",
+            }
         return {
             "EMAIL_ENABLED": "true",
             "EMAIL_PROVIDER": "smtp",
-            "SMTP_HOST": relay.get('relay_host', ''),
-            "SMTP_PORT": str(relay.get('relay_port', '587')),
+            "SMTP_HOST": transport["SMTP_HOST"],
+            "SMTP_PORT": transport["SMTP_PORT"],
             "SMTP_SECURE": "false",
-            "SMTP_USER": relay.get('smtp_user', ''),
-            "SMTP_PASS": relay.get('smtp_pass', ''),
+            "SMTP_USER": transport["SMTP_USER"],
+            "SMTP_PASS": transport["SMTP_PASS"],
             "SMTP_FROM": smtp_from,
             "EMAIL_ALWAYS_CC": "",
             "EMAIL_SEND_COPY_TO": "",
