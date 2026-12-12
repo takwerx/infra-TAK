@@ -20628,6 +20628,9 @@ def _conn_anchor_status():
         out['slot'] = anchor.get('slot') or 1
         out['public_ip'] = anchor.get('public_ip') or anchor.get('anchor_ip')
         out['box_wg_ip'] = _conn_box_wg_ip(anchor)
+        # ops #2095: does the relay pass the client's real address to this box ('on'/'off')?
+        out['keep_source'] = anchor.get('keep_source') or 'off'
+        out['keep_source_note'] = anchor.get('keep_source_note') or ''
         # v10.1.10: is the relay running the bootstrap we currently ship? Relays
         # provisioned by an older console keep whatever that version wrote — e.g.
         # the pre-hardening prober that bound 0.0.0.0 instead of the tunnel IP
@@ -20703,6 +20706,136 @@ def _conn_gen_box_keypair():
     return True, priv, pub, ''
 
 
+# ── ops #2095 — the box keeps the client's real address through the relay ─────────
+# The relay used to MASQUERADE every forwarded TCP connection, so every outside client
+# reached the box as 172.31.99.1 and fail2ban (which ignores the tunnel network) could
+# never ban anyone. Now the relay can forward TCP with the client's own address. The reply
+# must then go back INTO the tunnel, not out the LAN: packets that came in on wg0 from a
+# non-tunnel address get a connection mark, replies carry it, and a policy rule sends
+# marked packets to a table whose only route is wg0. Everything lives in one small root
+# script that wg-quick runs; the script never fails the tunnel (a missing iptables must
+# not take a CGNAT box offline), the console checks the result instead.
+_CONN_RETURN_ROUTES_PATH = '/usr/local/sbin/takwerx-relay-return-routes'
+_CONN_RETURN_ROUTES_STATE = '/run/takwerx-relay-return-routes.ok'
+_CONN_RETURN_ROUTES_SCRIPT = r'''#!/bin/sh
+# takwerx-relay-return-routes (ops #2095), written by infra-TAK. Run by wg-quick PostUp/PostDown.
+# Replies to clients that reached this box through the relay go back into the tunnel.
+IF=wg0
+MARK=0x990000
+MASK=0xff0000
+TABLE=5959
+TUN=172.31.99.0/24
+STATE=/run/takwerx-relay-return-routes.ok
+mt() { iptables -t mangle "$@"; }
+add() { mt -C "$@" 2>/dev/null || mt -A "$@"; }
+del() { while mt -C "$@" 2>/dev/null; do mt -D "$@"; done; }
+case "$1" in
+up)
+    if ! command -v iptables >/dev/null 2>&1; then
+        echo "takwerx-relay-return-routes: iptables is missing, the return routes are NOT set" >&2
+        exit 0
+    fi
+    ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE" || ip -4 rule add fwmark $MARK/$MASK lookup $TABLE priority $TABLE
+    ip -4 route replace default dev $IF table $TABLE
+    sysctl -q -w net.ipv4.conf.$IF.src_valid_mark=1 >/dev/null 2>&1
+    add PREROUTING -i $IF ! -s $TUN -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    add PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j MARK --set-xmark $MARK/$MASK
+    add PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j CONNMARK --save-mark --nfmask $MASK --ctmask $MASK
+    add PREROUTING ! -i $IF -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    add OUTPUT -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    # The console cannot list the mangle table (its broker allows no iptables), so this script
+    # says whether all five rules are in: /run/takwerx-relay-return-routes.ok, or nothing.
+    rm -f "$STATE"
+    [ "$(mt -S 2>/dev/null | grep -c -E "restore-mark|save-mark|set-xmark $MARK")" -ge 5 ] && echo ok > "$STATE" && chmod 644 "$STATE"
+    ;;
+down)
+    rm -f "$STATE"
+    del OUTPUT -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    del PREROUTING ! -i $IF -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j CONNMARK --save-mark --nfmask $MASK --ctmask $MASK
+    del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j MARK --set-xmark $MARK/$MASK
+    del PREROUTING -i $IF ! -s $TUN -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    while ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE"; do ip -4 rule del fwmark $MARK/$MASK lookup $TABLE; done
+    ip -4 route flush table $TABLE 2>/dev/null
+    ;;
+esac
+exit 0
+'''
+
+
+def _conn_box_tunnel_conf(box_wg_ip, priv, anchor_pubkey, anchor_ip, wg_port, return_routes=True):
+    """The box's wg0.conf text. `return_routes=False` is the file every earlier release wrote
+    (the migration compares against it to be sure nobody hand-edited the file first)."""
+    if return_routes:
+        peer_allowed = '0.0.0.0/0'
+        extra = (
+            # Table = off: wg-quick must not move the box's default route into the tunnel.
+            'Table = off\n'
+            'PostUp = %s up\n'
+            'PostDown = %s down\n'
+        ) % (_CONN_RETURN_ROUTES_PATH, _CONN_RETURN_ROUTES_PATH)
+    else:
+        peer_allowed = '%s/32' % _CONN_ANCHOR_WG_IP
+        extra = ''
+    conf = (
+        '[Interface]\n'
+        'Address = %s/24\n'
+        # MTU 1280 (IPv6 floor): wg-quick's auto MTU assumes a 1500 path; cellular
+        # carriers translate IPv4 into IPv6 (464XLAT, +20B) and the encapsulated
+        # packet silently exceeds the path — small packets (handshakes, pings,
+        # 302s) pass, the first full-size TCP segment dies forever (field-hit
+        # 2026-07-11 night: console 000 through the tunnel over AT&T while ping
+        # worked; relay SACKed every byte EXCEPT the first 1368-byte segment).
+        'MTU = 1280\n'
+        'PrivateKey = %s\n'
+        '%s'
+        '\n'
+        '[Peer]\n'
+        'PublicKey = %s\n'
+        'Endpoint = %s:%d\n'
+        'AllowedIPs = %s\n'
+        'PersistentKeepalive = 25\n'
+    ) % (box_wg_ip, priv, extra, anchor_pubkey, anchor_ip, wg_port, peer_allowed)
+    return conf
+
+
+def _conn_ensure_iptables():
+    """The return routes use iptables (mangle table). Ubuntu has it; Rocky 9 may not (its
+    `iptables` package name resolves to iptables-nft). Packages only through _pkg_install."""
+    if shutil.which('iptables') or os.path.exists('/usr/sbin/iptables') or os.path.exists('/sbin/iptables'):
+        return True
+    try:
+        _pkg_install(['iptables'])
+    except Exception:
+        return False
+    return bool(shutil.which('iptables') or os.path.exists('/usr/sbin/iptables') or os.path.exists('/sbin/iptables'))
+
+
+def _conn_install_return_routes():
+    """Put the return-route script on the box. Returns True when it is there; False means the
+    caller writes the old tunnel file (no return routes) so the tunnel still comes up."""
+    if not _conn_ensure_iptables():
+        return False
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix='rr-', suffix='.sh')
+        os.write(fd, _CONN_RETURN_ROUTES_SCRIPT.encode())
+        os.close(fd)
+        os.chmod(tmp_path, 0o755)
+        inst = _run_priv_chain([
+            ['install', '-D', '-m', '755', '-o', 'root', '-g', 'root', tmp_path, _CONN_RETURN_ROUTES_PATH],
+        ], mode='and')
+        return bool(inst and inst.returncode == 0)
+    except Exception:
+        return False
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
 def _conn_configure_box_tunnel(anchor_ip, anchor_pubkey, wg_port, box_wg_ip=None, keypair=None):
     """Generate the box keypair, write /etc/wireguard/wg0.conf, bring up the tunnel.
     Callers must have validated inputs already. Returns (ok, box_pubkey, error).
@@ -20720,23 +20853,8 @@ def _conn_configure_box_tunnel(anchor_ip, anchor_pubkey, wg_port, box_wg_ip=None
     box_wg_ip = box_wg_ip or _CONN_BOX_WG_IP
     if not _CONN_TUNNEL_IP_RE.fullmatch(box_wg_ip):
         return False, '', 'Tunnel address looked malformed — aborting.'
-    conf = (
-        '[Interface]\n'
-        'Address = %s/24\n'
-        # MTU 1280 (IPv6 floor): wg-quick's auto MTU assumes a 1500 path; cellular
-        # carriers translate IPv4 into IPv6 (464XLAT, +20B) and the encapsulated
-        # packet silently exceeds the path — small packets (handshakes, pings,
-        # 302s) pass, the first full-size TCP segment dies forever (field-hit
-        # 2026-07-11 night: console 000 through the tunnel over AT&T while ping
-        # worked; relay SACKed every byte EXCEPT the first 1368-byte segment).
-        'MTU = 1280\n'
-        'PrivateKey = %s\n\n'
-        '[Peer]\n'
-        'PublicKey = %s\n'
-        'Endpoint = %s:%d\n'
-        'AllowedIPs = %s/32\n'
-        'PersistentKeepalive = 25\n'
-    ) % (box_wg_ip, priv, anchor_pubkey, anchor_ip, wg_port, _CONN_ANCHOR_WG_IP)
+    conf = _conn_box_tunnel_conf(box_wg_ip, priv, anchor_pubkey, anchor_ip, wg_port,
+                                 return_routes=_conn_install_return_routes())
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix='wg-', suffix='.conf')
@@ -20831,8 +20949,8 @@ def connectivity_anchor_disconnect_api():
 # remote code (CLAUDE.md supply-chain rule). WHEN YOU EDIT connectivity-anchor-
 # bootstrap.sh: commit it, then update BOTH the commit SHA in the URL and the digest
 # below (`git show <sha>:scripts/connectivity-anchor-bootstrap.sh | shasum -a 256`).
-_CONN_ANCHOR_BOOTSTRAP_COMMIT = 'ba745abe9b6d69e08447e21d02439c319dfeb9b5'
-_CONN_ANCHOR_BOOTSTRAP_SHA256 = '9dc65a31dcf8a9f34c2cb2204b621dc1197e1bc536dfb7d95a54b1878c3078ea'
+_CONN_ANCHOR_BOOTSTRAP_COMMIT = '509c58fcd962d0e0b06a0866241f2e0b5f28c20a'
+_CONN_ANCHOR_BOOTSTRAP_SHA256 = '228af79061dbdc9307df3779829258efd664660b99b052ff1ca1be31b035c556'
 _CONN_ANCHOR_BOOTSTRAP_RAW = ('https://raw.githubusercontent.com/takwerx/infra-TAK/'
                               + _CONN_ANCHOR_BOOTSTRAP_COMMIT
                               + '/scripts/connectivity-anchor-bootstrap.sh')
@@ -20945,6 +21063,14 @@ def _run_connectivity_provision(anchor_ip, ssh_user, wg_port):
             'ssh_user': ssh_user,
         }
         save_settings(settings)
+        # ops #2095: a new relay passes the client's real address to this box from the start.
+        # Never fatal: the relay works either way (the box then sees the relay address).
+        try:
+            _ks_state, _ks_note = _conn_keep_source_enable(_conn_prov_log)
+            if _ks_state != 'on':
+                _conn_prov_log('Client addresses are not passed through yet: %s' % _ks_note)
+        except Exception as _ks_err:
+            _conn_prov_log('Client addresses are not passed through yet: %s' % str(_ks_err)[:120])
         _conn_prov_log('Done. The tunnel is dialing — status will show connected shortly.')
         st.update({'running': False, 'complete': True, 'error': ''})
     except Exception as ex:
@@ -21318,6 +21444,190 @@ def _conn_reassert_relay(log_fn=None):
     return True, 'Relay updated.'
 
 
+# ── ops #2095 — move one box (and then its relay) to the client's real address ────
+_CONN_OLD_CONF_RE = re.compile(
+    r'\[Interface\]\nAddress = (172\.31\.99\.\d{1,3})/24\nMTU = 1280\nPrivateKey = ([A-Za-z0-9+/]{43}=)\n\n'
+    r'\[Peer\]\nPublicKey = ([A-Za-z0-9+/]{43}=)\nEndpoint = ([0-9.]{7,15}):(\d{1,5})\n'
+    r'AllowedIPs = 172\.31\.99\.1/32\nPersistentKeepalive = 25\n')
+_CONN_KEEP_SRC_LOCK = threading.Lock()
+_CONN_KEEP_SRC_PORTS = (443, 8443, 8089, 5001)
+
+
+def _conn_parse_old_tunnel_conf(text):
+    """The five values in a tunnel file an earlier release wrote, or None.
+
+    Returns None unless the text is EXACTLY what _conn_box_tunnel_conf(return_routes=False)
+    writes: a file somebody edited by hand is never rewritten (CLAUDE.md: third-party and
+    operator config is the operator's)."""
+    m = _CONN_OLD_CONF_RE.fullmatch(text or '')
+    if not m:
+        return None
+    vals = {'box_wg_ip': m.group(1), 'priv': m.group(2), 'anchor_pubkey': m.group(3),
+            'anchor_ip': m.group(4), 'wg_port': int(m.group(5))}
+    if _conn_box_tunnel_conf(vals['box_wg_ip'], vals['priv'], vals['anchor_pubkey'],
+                             vals['anchor_ip'], vals['wg_port'], return_routes=False) != text:
+        return None
+    return vals
+
+
+def _conn_return_routes_live():
+    """Are the return routes really in the kernel now? Returns (ok, why)."""
+    try:
+        rules = subprocess.run(_sudo_wrap(['ip', '-4', 'rule', 'show']), capture_output=True,
+                               text=True, timeout=8).stdout
+        route = subprocess.run(_sudo_wrap(['ip', '-4', 'route', 'show', 'table', '5959']),
+                               capture_output=True, text=True, timeout=8).stdout
+    except Exception as ex:
+        return False, 'Could not read the return routes: %s' % str(ex)[:120]
+    if 'lookup 5959' not in rules or 'dev %s' % _CONN_WG_IF not in route:
+        return False, 'The return route is not in place on this box.'
+    # The script writes this file only when all five connection-mark rules are in the mangle table.
+    if not os.path.exists(_CONN_RETURN_ROUTES_STATE):
+        return False, 'The connection-mark rules are not in place on this box (is iptables installed?).'
+    return True, ''
+
+
+def _conn_tunnel_fresh(max_age=25, wait=25):
+    """True once the tunnel has a handshake younger than max_age seconds (waits up to `wait`)."""
+    end = time.time() + wait
+    while True:
+        age = (_conn_anchor_status() or {}).get('handshake_secs')
+        if age is not None and age <= max_age:
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(2)
+
+
+def _conn_move_box_to_return_routes(log_fn):
+    """Give this box's tunnel file the return routes. Returns (ok, why).
+
+    Only a file an earlier release wrote is rewritten. The old file is kept as
+    wg0.conf.pre-2095; if the tunnel does not come back after the restart, the old file is put
+    back and the tunnel restarted again."""
+    path = _conn_wg_conf_path()
+    try:
+        cur = _read_priv(path)
+    except Exception as ex:
+        return False, 'Could not read the tunnel file: %s' % str(ex)[:120]
+    if ('PostUp = %s up' % _CONN_RETURN_ROUTES_PATH) in cur:
+        return True, ''
+    vals = _conn_parse_old_tunnel_conf(cur)
+    if not vals:
+        return False, 'The tunnel file was changed by hand, so it was left alone.'
+    if not _conn_install_return_routes():
+        return False, 'Could not put the return-route script on this box.'
+    new = _conn_box_tunnel_conf(vals['box_wg_ip'], vals['priv'], vals['anchor_pubkey'],
+                                vals['anchor_ip'], vals['wg_port'], return_routes=True)
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix='wg-', suffix='.conf')
+        os.write(fd, new.encode())
+        os.close(fd)
+        os.chmod(tmp, 0o600)
+        bak = _run_priv_chain([['cp', '-p', path, path + '.pre-2095']], mode='and')
+        if not bak or bak.returncode != 0:
+            return False, 'Could not keep a copy of the old tunnel file.'
+        inst = _run_priv_chain([['install', '-D', '-m', '600', '-o', 'root', '-g', 'root', tmp, path]], mode='and')
+        if not inst or inst.returncode != 0:
+            return False, 'Could not write the new tunnel file.'
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+    log_fn('Restarting the tunnel with return routes…')
+    _run_priv_chain([['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
+    if _conn_tunnel_fresh():
+        return True, ''
+    log_fn('The tunnel did not come back: putting the old tunnel file back.')
+    _run_priv_chain([['cp', '-p', path + '.pre-2095', path],
+                     ['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
+    return False, 'The tunnel did not come back with the return routes, so the old file was put back.'
+
+
+def _conn_keep_source_probe(target):
+    """True when this box can open a TCP connection to the relay's public address and get an
+    answer back. The connection goes out the LAN, in at the relay, down the tunnel to this
+    box and back, so a green result needs the reply path to work."""
+    for port in _CONN_KEEP_SRC_PORTS:
+        if _conn_verify_tcp(target, port).get('state') == 'green':
+            return True
+    return False
+
+
+def _conn_keep_source_record(state, note=''):
+    s = load_settings()
+    a = s.get('connectivity_anchor') or {}
+    a['keep_source'] = state
+    a['keep_source_note'] = note
+    s['connectivity_anchor'] = a
+    save_settings(s)
+    return state, note
+
+
+def _conn_keep_source_enable(log_fn=None):
+    """Make the relay forward this box's TCP with the client's real address. Returns (state, note).
+
+    Order matters (lab, ops #2095): the box gets its return routes FIRST; a relay that skips
+    MASQUERADE for a box without them leaves every connection without a reply. The relay is
+    switched last, checked with a real connection, and switched back if that fails."""
+    def _log(m):
+        if log_fn:
+            try:
+                log_fn(m)
+            except Exception:
+                pass
+    with _CONN_KEEP_SRC_LOCK:
+        anchor = load_settings().get('connectivity_anchor') or {}
+        if not anchor.get('anchor_ip'):
+            return 'off', 'No relay is configured on this box.'
+        if (anchor.get('slot') or 1) > 1:
+            return _conn_keep_source_record(
+                'off', 'This box shares a relay as box 2 or later. It keeps the relay address for now.')
+        ok, why = _conn_move_box_to_return_routes(_log)
+        if not ok:
+            return _conn_keep_source_record('off', why)
+        ok, why = _conn_return_routes_live()
+        if not ok:
+            return _conn_keep_source_record('off', why)
+        if not os.path.exists(_CONN_ANCHOR_KEY_PATH):
+            return _conn_keep_source_record('off', 'The relay login is not on this box. Use Set Up Relay with the .key file again.')
+        ssh_user = anchor.get('ssh_user') or 'ubuntu'
+        if not _CONN_SSH_USER_RE.fullmatch(ssh_user):
+            ssh_user = 'ubuntu'
+        tun = _conn_box_wg_ip(anchor)
+        target = anchor.get('public_ip') or anchor['anchor_ip']
+        if not _conn_keep_source_probe(target):
+            return _conn_keep_source_record('off', 'The relay did not answer a test connection, so nothing was changed on it.')
+        base = 'sudo bash ~/connectivity-anchor-bootstrap.sh %s ' + tun
+        okk, out = _conn_anchor_ssh(anchor['anchor_ip'], ssh_user, base % 'keep-source', timeout=60)
+        if not okk:
+            if 'Usage:' in (out or ''):
+                return _conn_keep_source_record('off', 'The relay needs updating first (Update Relay).')
+            return _conn_keep_source_record('off', 'Could not switch the relay: %s' % _conn_relay_error(out))
+        good = False
+        for _ in range(3):
+            if _conn_keep_source_probe(target):
+                good = True
+                break
+            time.sleep(2)
+        if not good:
+            _conn_anchor_ssh(anchor['anchor_ip'], ssh_user, base % 'mask-source', timeout=60)
+            return _conn_keep_source_record('off', 'A test connection failed after the switch, so the relay was put back.')
+        _log('The relay now passes the real client address to this box.')
+        return _conn_keep_source_record('on', '')
+
+
+@app.route('/api/connectivity/anchor/keep-source', methods=['POST'])
+@login_required
+def connectivity_anchor_keep_source_api():
+    state, note = _conn_keep_source_enable()
+    return jsonify({'success': state == 'on', 'state': state, 'message' if state == 'on' else 'error': note or 'Done.'}), \
+        (200 if state == 'on' else 400)
+
+
 def _startup_reassert_relay():
     """Boot-time: bring a stale relay up to the bootstrap we ship. Never raises.
 
@@ -21330,13 +21640,19 @@ def _startup_reassert_relay():
         # whether we can actually reach it.
         if not anchor.get('anchor_ip') or not os.path.exists(_CONN_ANCHOR_KEY_PATH):
             return
-        if anchor.get('bootstrap_sha') == _CONN_ANCHOR_BOOTSTRAP_SHA256:
-            return
-        print("Startup migration: relay is running an older bootstrap — re-asserting "
-              "(fixes the prober bind + forward rules)", flush=True)
-        ok, msg = _conn_reassert_relay()
-        print("Startup migration: relay re-assert %s — %s"
-              % ('OK' if ok else 'SKIPPED', msg), flush=True)
+        ok = True
+        if anchor.get('bootstrap_sha') != _CONN_ANCHOR_BOOTSTRAP_SHA256:
+            print("Startup migration: relay is running an older bootstrap — re-asserting "
+                  "(fixes the prober bind + forward rules)", flush=True)
+            ok, msg = _conn_reassert_relay()
+            print("Startup migration: relay re-assert %s — %s"
+                  % ('OK' if ok else 'SKIPPED', msg), flush=True)
+        # ops #2095: once the relay runs the current script, switch this box to the client's
+        # real address (box return routes first, then the relay, then a real test connection).
+        if ok and anchor.get('keep_source') != 'on' and (anchor.get('slot') or 1) == 1:
+            state, note = _conn_keep_source_enable()
+            print("Startup migration: client address through the relay %s%s"
+                  % (state, (' — ' + note) if note else ''), flush=True)
     except Exception as e:
         print("Startup migration: relay re-assert error (non-fatal): %s" % e, flush=True)
 
