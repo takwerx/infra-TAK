@@ -173,6 +173,7 @@ def install(tmp_path, monkeypatch):
     monkeypatch.setenv('PATH', f'{home}/.local/bin:{real}:/usr/bin:/bin')
     monkeypatch.setattr(os, 'geteuid', lambda: 1000)
     ns = {'os': os, 'shutil': shutil,
+          '_selinux_heal_path_label': lambda *a, **k: False,   # ops #2115: tested in its own file
           'TAKPORTAL_CADDY_SHIM_SRC': str(SHIM),
           'TAKPORTAL_CADDY_SHIM_MARKER': 'infratak-caddy-validate-shim'}
     exec(compile(_segment('_takportal_install_caddy_validate_shim'), 'app.py:install', 'exec'), ns)

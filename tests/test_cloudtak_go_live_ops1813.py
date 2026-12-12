@@ -70,10 +70,11 @@ def _ns(tmp_path, version='14.7.0', remote=False, domain='video.example.net', st
     ns.update(extra)
     exec(compile(_cut('CLOUDTAK_FW_WEB', 'CLOUDTAK_FW_STREAM', 'CLOUDTAK_FW_LEGACY_ALLOW',
                       'CLOUDTAK_GOLIVE_MIN_VERSION', 'CLOUDTAK_WEBRTC_LOOPBACK_PORT',
-                      'CLOUDTAK_WEBRTC_ICE_PORT', 'CLOUDTAK_FW_WEBRTC', 'CLOUDTAK_FW_ALLOW',
-                      'CLOUDTAK_STANDALONE_MEDIAMTX_YML', 'CLOUDTAK_REMOTE_GOLIVE_KEY',   # ops #2122
+                      'CLOUDTAK_WEBRTC_ICE_PORT', 'CLOUDTAK_WEBRTC_ICE_PORT_ALT', 'CLOUDTAK_FW_WEBRTC',
+                      'CLOUDTAK_FW_WEBRTC_ALT', 'CLOUDTAK_FW_ALLOW', 'CLOUDTAK_STANDALONE_MEDIAMTX_YML',
+                      'CLOUDTAK_REMOTE_GOLIVE_KEY',   # ops #2122
                       '_cloudtak_tree_version', '_cloudtak_webrtc_local_video', '_cloudtak_webrtc_remote_video',
-                      '_cloudtak_webrtc_wanted',
+                      '_cloudtak_standalone_webrtc_on', '_cloudtak_webrtc_ice_port', '_cloudtak_webrtc_wanted',
                       '_cloudtak_webrtc_caddy_lines', '_cloudtak_open_stream_ports'), 'app.py', 'exec'), ns)
     ns['CLOUDTAK_STANDALONE_MEDIAMTX_YML'] = str(sa)
     ns['_ct_dir'] = str(ct)
@@ -105,17 +106,33 @@ def test_not_wanted_for_a_remote_cloudtak_or_without_a_video_name(tmp_path):
     assert _ns(tmp_path / 'c', '14.7.0')['wanted']({'fqdn': ''}) is False   # IP-only box: no certificate
 
 
-def test_not_wanted_when_the_standalone_mediamtx_serves_webrtc(tmp_path):
-    # it would hold host port 8189 and the media container could not start
-    assert _ns(tmp_path / 'a', '14.7.0', standalone_yml='webrtc: yes\n')['wanted']() is False
-    assert _ns(tmp_path / 'b', '14.7.0', standalone_yml='webrtc: no\nwebrtcAddress: :8889\n')['wanted']() is True
-    assert _ns(tmp_path / 'c', '14.7.0', standalone_yml='logLevel: info\n')['wanted']() is True
+def test_wanted_also_when_the_standalone_mediamtx_serves_webrtc(tmp_path):
+    # ops #2123: it used to be skipped here, so CloudTAK asked https://<video>:8889/<path>/whip, where the stand-alone
+    # MediaMTX answers plain http (ERR_SSL_PROTOCOL_ERROR) and Go Live never went LIVE. It now gets the same setup.
+    for i, yml in enumerate(('webrtc: yes\n', 'webrtc: true\n', 'webrtc: no\nwebrtcAddress: :8889\n',
+                             'logLevel: info\n', None)):
+        assert _ns(tmp_path / f'a{i}', '14.7.0', standalone_yml=yml)['wanted']() is True, yml
+    # the version, remote and no-domain limits still apply on such a box
+    assert _ns(tmp_path / 'b1', '14.5.2', standalone_yml='webrtc: yes\n')['wanted']() is False
+    assert _ns(tmp_path / 'b2', '14.7.0', remote=True, standalone_yml='webrtc: yes\n')['wanted']() is False
+    assert _ns(tmp_path / 'b3', '14.7.0', standalone_yml='webrtc: yes\n')['wanted']({'fqdn': ''}) is False
+
+
+def test_ice_port_is_8189_unless_the_standalone_mediamtx_holds_it(tmp_path):
+    ice = lambda p, yml: _ns(p, '14.7.0', standalone_yml=yml)['_cloudtak_webrtc_ice_port']()
+    assert ice(tmp_path / 'a', 'webrtc: yes\n') == 8190
+    assert ice(tmp_path / 'b', 'logLevel: info\nwebrtc: true\nwebrtcAddress: :8889\n') == 8190
+    assert ice(tmp_path / 'c', 'webrtc: no\n') == 8189
+    assert ice(tmp_path / 'd', 'logLevel: info\n') == 8189
+    assert ice(tmp_path / 'e', None) == 8189                       # no stand-alone MediaMTX on the box
+    assert ice(tmp_path / 'f', '# webrtc: yes\nwebrtc: no\n') == 8189   # a comment is not the setting
+    assert ice(tmp_path / 'g', '  webrtc: yes\n') == 8189              # indented = a nested key, not the top-level one
 
 
 # ---- the override file ---------------------------------------------------------------------------
 
-def _override(tmp_path, wanted):
-    """The real _cloudtak_build_override_yml with the Go Live decision set by `wanted`."""
+def _override(tmp_path, wanted, ice=8189):
+    """The real _cloudtak_build_override_yml with the Go Live decision set by `wanted` and the ICE port by `ice`."""
     ns = {
         'os': os, 're': re,
         '_get_takserver_host': lambda s: '',
@@ -126,6 +143,7 @@ def _override(tmp_path, wanted):
         '_host_arch': lambda: 'amd64',
         '_cloudtak_postgis_guard': lambda img, s, r: img,
         '_cloudtak_webrtc_wanted': lambda s, d=None: wanted,
+        '_cloudtak_webrtc_ice_port': lambda: ice,
         'CLOUDTAK_WEBRTC_LOOPBACK_PORT': 18889, 'CLOUDTAK_WEBRTC_ICE_PORT': 8189,
         'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.15.1',
         'POSTGIS_IMAGE': 'postgis/postgis:17-3.4', 'POSTGIS_IMAGE_ARM64': 'imresamu/postgis:17-3.4',
@@ -157,6 +175,25 @@ def test_override_gives_media_the_webrtc_settings_when_wanted(tmp_path):
     # the file stays valid yaml-ish: no duplicate keys inside media
     for key in ('environment:', 'ports:', 'image:', 'extra_hosts:'):
         assert media.count('\n    ' + key) + (1 if media.startswith('    ' + key) else 0) <= 1
+
+
+def test_override_moves_the_ice_port_when_the_standalone_mediamtx_holds_8189(tmp_path):
+    # ops #2123: same WHIP/WHEP setup, but MediaMTX in the container listens for ICE on 8190 and 8190 is published
+    text = _override(tmp_path, True, ice=8190)
+    media = _service(text, 'media')
+    assert 'MTX_WEBRTCADDRESS: ":443"' in media
+    assert 'MTX_WEBRTCLOCALUDPADDRESS: ":8190"' in media and 'MTX_WEBRTCLOCALTCPADDRESS: ":8190"' in media
+    assert '"127.0.0.1:18889:443"' in media
+    assert '"8190:8190/tcp"' in media and '"8190:8190/udp"' in media
+    assert '8189' not in media                                  # that port is the stand-alone MediaMTX's
+    assert '0.0.0.0' not in media
+    for key in ('environment:', 'ports:', 'image:', 'extra_hosts:'):
+        assert media.count('\n    ' + key) + (1 if media.startswith('    ' + key) else 0) <= 1
+
+
+def test_override_without_a_standalone_webrtc_keeps_8189_and_sets_no_local_address(tmp_path):
+    media = _service(_override(tmp_path, True), 'media')
+    assert 'MTX_WEBRTCLOCAL' not in media and '8190' not in media
 
 
 def test_override_is_unchanged_for_a_box_that_does_not_want_it(tmp_path):
@@ -216,8 +253,19 @@ def test_webrtc_port_is_opened_only_where_wanted(tmp_path):
     off = _ns(tmp_path / 'b', '14.5.2')
     off['_cloudtak_webrtc_wanted'] = lambda s, d=None: False
     off['_cloudtak_open_stream_ports'](log=lambda m: None)
-    assert not [p for p in off['opened'] if p[0] == 8189]
+    assert not [p for p in off['opened'] if p[0] in (8189, 8190)]
     assert (18554, 'tcp') in off['opened']
+
+
+def test_alt_ice_port_is_opened_instead_of_8189_when_the_standalone_mediamtx_holds_it(tmp_path):
+    # ops #2123: 8189 is the stand-alone MediaMTX's (its own module opens it); CloudTAK opens 8190 only
+    box = _ns(tmp_path, '14.7.0', standalone_yml='webrtc: yes\n')
+    box['load_settings'] = lambda: {'fqdn': 'example.net'}
+    box['_cloudtak_webrtc_wanted'] = lambda s, d=None: True
+    box['_cloudtak_open_stream_ports'](log=lambda m: None)
+    assert (8190, 'tcp') in box['opened'] and (8190, 'udp') in box['opened']
+    assert not [p for p in box['opened'] if p[0] == 8189]
+    assert (18554, 'tcp') in box['opened']
 
 
 def test_uninstall_closes_the_webrtc_port_and_the_exposure_check_knows_it(tmp_path):
@@ -226,6 +274,8 @@ def test_uninstall_closes_the_webrtc_port_and_the_exposure_check_knows_it(tmp_pa
     known = next(n for n in TREE.body if isinstance(n, ast.Assign)
                  and any(getattr(t, 'id', '') == '_KNOWN_PUBLIC_PORTS' for t in n.targets))
     assert 8189 in ast.literal_eval(known.value)                 # else the Firewall page flags it as undeclared
+    assert (8190, 'tcp') in ns['CLOUDTAK_FW_ALLOW'] and (8190, 'udp') in ns['CLOUDTAK_FW_ALLOW']   # ops #2123
+    assert 8190 in ast.literal_eval(known.value)
 
 
 def test_loopback_port_is_not_a_public_port(tmp_path):
@@ -248,3 +298,16 @@ def test_cloudtak_update_refreshes_the_override_and_converges_go_live():
     # local branch only: the remote host's override and firewall are not part of this change
     j = src.index('_cloudtak_webrtc_converge(cloudtak_dir, plog)')
     assert 'if not is_remote:' in src[j - 200:j]
+
+
+# ---- the Redeploy button (ops #2123) -------------------------------------------------------------
+
+def test_redeploy_opens_the_go_live_media_port_and_loads_the_caddy_route():
+    # Redeploy rewrites the override (ICE port 8189, or 8190 when the stand-alone MediaMTX holds 8189)
+    # but does not restart the console: without this the new port stays closed on the host firewall
+    # (seen on a box: media container on 8190, ufw had only 8189).
+    start = APP.index('\ndef run_cloudtak_redeploy(')
+    src = APP[start:start + 40000]
+    j = src.rindex('_cloudtak_webrtc_converge(cloudtak_dir, plog)')
+    assert j < src.index('✓ Update config & restart done")', j) < j + 400
+    assert src.index('_cloudtak_media_hls_heal(plog=plog, wait=True)') < j

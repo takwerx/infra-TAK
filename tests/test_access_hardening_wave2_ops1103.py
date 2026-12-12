@@ -61,7 +61,9 @@ class FakeBox:
 
     def __init__(self, tmp, monkeypatch, sshd_ok=True, visudo_ok=True, reload_ok=True,
                  probe_ok=True, sshd_running=True, effective=None, with_dir=True,
-                 socket_only=False, visudo_timeout=False):
+                 socket_only=False, visudo_timeout=False, sudo_rs=False, visudo_rs=None):
+        self.sudo_rs = sudo_rs
+        self.visudo_rs = sudo_rs if visudo_rs is None else visudo_rs
         self.tmp = pathlib.Path(tmp)
         self.cmds = []
         self.sshd_ok, self.visudo_ok, self.reload_ok = sshd_ok, visudo_ok, reload_ok
@@ -124,10 +126,15 @@ class FakeBox:
             except OSError:
                 pass
             return 0, '\n'.join(lines)
+        if name in ('sudo', 'visudo') and rest == ['--version']:
+            rs = self.sudo_rs if name == 'sudo' else self.visudo_rs
+            return 0, (name + '-rs 0.2.13' if rs else name.capitalize() + ' version 1.9.16p2')
         if name == 'visudo':
             if self.visudo_timeout:
                 import subprocess
                 raise subprocess.TimeoutExpired(argv, timeout)
+            if self.visudo_rs and rest and rest[0] == '-cf' and 'logfile' in open(rest[1]).read():
+                return 1, "visudo: unknown setting: 'logfile'"      # what sudo-rs says (ops #2052)
             return (0, '') if self.visudo_ok else (1, 'syntax error')
         if name == 'systemctl' and rest[0] == 'is-active':
             if self.socket_only:
@@ -746,3 +753,69 @@ def test_status_survives_a_file_that_vanishes_from_the_drop_in_folder(box, monke
     real = B._access_sshd_files
     monkeypatch.setattr(B, '_access_sshd_files', lambda: real() + [box.p('ssh/sshd_config.d/gone.conf')])
     assert B._do_access_harden({'action': 'status'})['ok'] is True
+
+
+# ── sudo-rs (Ubuntu 26.04) has no `logfile` setting: ops #2052 ───────────────
+
+def _sudo_lines(box):
+    return [ln for ln in open(B.ACCESS_SUDOERS).read().splitlines() if ln and not ln.startswith('#')]
+
+
+def test_ops2052_on_sudo_rs_the_apply_goes_through_with_the_timeout_and_no_logfile(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, sudo_rs=True)
+    r = apply()
+    assert r['ok'], r
+    assert _sudo_lines(box) == ['Defaults timestamp_timeout=5']
+    assert 'logfile' not in open(B.ACCESS_SUDOERS).read()
+    assert not os.path.exists(B.ACCESS_LOGROTATE)          # no log file, so nothing to rotate
+    assert any('sudo-rs' in n for n in r['notes'])
+    st = B._do_access_harden({'action': 'status'})
+    assert st['sudo']['present'] and st['sudo']['matches'] and not st['skipped']
+
+
+def test_ops2052_on_sudo_rs_a_plain_file_or_link_at_the_log_path_does_not_block_the_apply(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, sudo_rs=True)
+    os.symlink('/etc/passwd', B.ACCESS_SUDO_LOG)          # classic sudo would refuse; sudo-rs never opens it
+    r = apply()
+    assert r['ok'] and not r.get('skipped'), r
+    assert _sudo_lines(box) == ['Defaults timestamp_timeout=5']
+
+
+def test_ops2052_revert_on_sudo_rs_leaves_nothing_behind(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, sudo_rs=True)
+    assert apply()['ok']
+    assert B._do_access_harden({'action': 'revert'})['ok']
+    _nothing_left(box)
+
+
+def test_ops2052_a_classic_visudo_with_sudo_rs_still_gets_no_logfile(tmp_path, monkeypatch):
+    # visudo would accept `logfile`; sudo-rs would then fail to read the file and break sudo for everyone
+    box = FakeBox(tmp_path, monkeypatch, sudo_rs=True, visudo_rs=False)
+    assert apply()['ok']
+    assert 'logfile' not in open(B.ACCESS_SUDOERS).read()
+
+
+def test_ops2052_a_sudo_rs_visudo_with_a_classic_sudo_gets_no_logfile(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, sudo_rs=False, visudo_rs=True)
+    assert apply()['ok']
+    assert 'logfile' not in open(B.ACCESS_SUDOERS).read()
+
+
+def test_ops2052_classic_sudo_is_unchanged_logfile_timeout_and_logrotate(box):
+    r = apply()
+    assert r['ok'], r
+    assert _sudo_lines(box) == list(B.ACCESS_SUDO_LINES)
+    assert any(ln.startswith('Defaults logfile=') for ln in _sudo_lines(box))
+    assert os.path.exists(B.ACCESS_LOGROTATE)
+    assert not any('sudo-rs' in n for n in r['notes'])
+
+
+def test_ops2052_the_rs_lines_are_the_classic_lines_minus_logfile():
+    assert B.ACCESS_SUDO_LINES_RS == ('Defaults timestamp_timeout=5',)
+    assert set(B.ACCESS_SUDO_LINES_RS) < set(B.ACCESS_SUDO_LINES)
+
+
+def test_ops2052_a_version_command_that_fails_means_classic(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch)
+    monkeypatch.setattr(B, '_access_run', lambda argv, timeout=30: (_ for _ in ()).throw(OSError('no sudo')))
+    assert B._access_sudo_is_rs() is False

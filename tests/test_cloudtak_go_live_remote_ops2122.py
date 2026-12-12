@@ -197,7 +197,7 @@ def test_caddy_route_points_at_the_remote_host_and_keeps_the_rest_on_media_infra
 
 # ---- the override on the remote host ----------------------------------------------------------------
 
-def _builder(tmp_path, settings):
+def _builder(tmp_path, settings, console_ice=8189):
     """The real _cloudtak_build_override_yml, with the Go Live answer coming from the saved flag."""
     wanted = _ns()['_cloudtak_webrtc_wanted']
     ns = {
@@ -210,6 +210,7 @@ def _builder(tmp_path, settings):
         '_host_arch': lambda: 'amd64',
         '_cloudtak_postgis_guard': lambda img, s, r: img,
         '_cloudtak_webrtc_wanted': lambda s, d=None: wanted(s),
+        '_cloudtak_webrtc_ice_port': lambda: console_ice,
         'CLOUDTAK_WEBRTC_LOOPBACK_PORT': 18889, 'CLOUDTAK_WEBRTC_ICE_PORT': 8189,
         'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.15.1',
         'POSTGIS_IMAGE': 'postgis/postgis:17-3.4', 'POSTGIS_IMAGE_ARM64': 'imresamu/postgis:17-3.4',
@@ -234,6 +235,14 @@ def test_remote_override_publishes_the_signalling_port_for_the_console_and_the_i
     assert '"8189:8189/tcp"' in media and '"8189:8189/udp"' in media
 
 
+def test_remote_override_ignores_this_consoles_standalone_mediamtx_port(tmp_path):
+    # ops #2123 moves a LOCAL media container to 8190 when this box's stand-alone MediaMTX holds 8189.
+    # That says nothing about the remote host: its override stays on 8189 (the remote sync skips a host
+    # whose own stand-alone MediaMTX holds it).
+    media = _service(_builder(tmp_path, _settings(flag=True), console_ice=8190), 'media')
+    assert '"8189:8189/tcp"' in media and '8190' not in media and 'MTX_WEBRTCLOCAL' not in media
+
+
 def test_remote_override_is_as_before_without_go_live(tmp_path):
     for flag in (None, False):
         text = _builder(tmp_path, _settings(flag=flag))
@@ -255,6 +264,7 @@ def _builder_local(tmp_path, settings):
         '_get_cloudtak_deployment_config': lambda s: _cfg(False),
         '_container_ca_trust': lambda node=False: ('', ''), '_host_arch': lambda: 'amd64',
         '_cloudtak_postgis_guard': lambda img, s, r: img, '_cloudtak_webrtc_wanted': lambda s, d=None: True,
+        '_cloudtak_webrtc_ice_port': lambda: 8189,   # ops #2123: the local port rule, nothing stand-alone here
         'CLOUDTAK_WEBRTC_LOOPBACK_PORT': 18889, 'CLOUDTAK_WEBRTC_ICE_PORT': 8189,
         'MEDIA_INFRA_IMAGE': 'x/media:v1', 'POSTGIS_IMAGE': 'p:1', 'POSTGIS_IMAGE_ARM64': 'p:1',
         'INFRATAK_DOCKER_NETWORK': 'infratak', '_ensure_infratak_docker_network': lambda: None,

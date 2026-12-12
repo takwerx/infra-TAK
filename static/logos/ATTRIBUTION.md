@@ -22,3 +22,9 @@ The **`threat_intelligence`** (Wazuh agent) and **`memory_alt`** (Wazuh server) 
 Google's [Material Symbols](https://fonts.google.com/icons) (Outlined, weight 400), licensed
 **Apache-2.0**. Only the fill colour was added (`#3b82f6`, the console accent). They are the
 icons AJ picked for the two Wazuh modules (ops #1421, Dec 9, 2026).
+
+## `meshrelay-logo.png`
+
+The MeshRelay logo: a 128 px copy of `web/logo.png` from
+[RyanR3/MeshRelayServer](https://github.com/RyanR3/MeshRelayServer), supplied by the
+MeshRelay author for the MeshRelay module tile and sidebar link.
