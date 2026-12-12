@@ -5523,6 +5523,53 @@ def _selinux_heal_module_dir_labels(log=None):
     return healed
 
 
+def _selinux_heal_path_label(path, log=None):
+    """ops #2115: put ONE file back to its SELinux policy-default type when it drifted.
+
+    Field origin: on a Rocky 9 box ~/.local/bin/caddy (the TAK Portal validate helper, ops #298)
+    was user_home_t while the policy says home_bin_t. The console makes ~/.local and ~/.local/bin
+    itself, as user_home_t, and a file made in a folder takes the folder's type. Every run of the
+    helper then logged a would-deny for the console's execute. That is drift, so it is
+    relabelled and not granted (same reasoning as _selinux_heal_module_dir_labels).
+
+    Only the one path is touched (`restorecon`, no -R). Idempotent: reads the default with
+    `matchpathcon` and calls `restorecon` only on a real mismatch. No-op off RHEL, with SELinux
+    disabled, or for a path that is not a plain file. Never raises. Returns True if it relabelled."""
+    try:
+        if _distro_family() != 'rhel' or not shutil.which('matchpathcon'):
+            return False
+        if (subprocess.run(['getenforce'], capture_output=True, text=True,
+                           timeout=10).stdout or '').strip() == 'Disabled':
+            return False
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+
+        def _say(m):
+            if log:
+                log(m)
+            else:
+                print(f"[selinux-labels] {m}", flush=True)
+
+        want = subprocess.run(['matchpathcon', path], capture_output=True,
+                              text=True, timeout=15).stdout or ''
+        want_t = want.strip().split('\t')[-1].split(':')[2] if ':' in want else ''
+        cur = subprocess.run(['ls', '-Zd', path], capture_output=True,
+                             text=True, timeout=15).stdout or ''
+        cur_t = cur.strip().split()[0].split(':')[2] if ':' in cur else ''
+        if not (want_t and cur_t) or want_t == cur_t:
+            return False
+        _say(f"{path}: SELinux type drift {cur_t} -> {want_t}; relabeling (restorecon)")
+        r = subprocess.run(_sudo_wrap(['restorecon', path]),
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode == 0:
+            _say(f"{path}: \u2713 relabeled to {want_t}")
+            return True
+        _say(f"{path}: \u26a0 restorecon failed: {(r.stderr or r.stdout or '')[:160]}")
+    except Exception:
+        pass
+    return False
+
+
 def _selinux_sync_caddy_ports(log=None):
     """RHEL self-heal: scan the on-disk Caddyfile for listener ports and ensure
     each non-standard one is labeled http_port_t so confined Caddy can bind it.
@@ -55317,6 +55364,7 @@ def _takportal_install_caddy_validate_shim(log_fn=None):
                      "(Marketplace Deploy To Caddy may fail validating as this user)")
                 return 'skipped'
             if have == want and os.access(dest, os.X_OK) and not os.path.islink(dest):
+                _selinux_heal_path_label(dest, log=log_fn)    # ops #2115: a box that has it already
                 return 'current'
         os.makedirs(dest_dir, exist_ok=True)
         tmp = dest + '.tmp-infratak'
@@ -55324,6 +55372,7 @@ def _takportal_install_caddy_validate_shim(log_fn=None):
             f.write(want)
         os.chmod(tmp, 0o755)
         os.replace(tmp, dest)
+        _selinux_heal_path_label(dest, log=log_fn)            # ops #2115: born user_home_t, policy says home_bin_t
         _say(f"  \u2713 Caddy validate helper installed ({dest}): Marketplace Deploy To Caddy "
              "no longer fails on Caddy files this user cannot open")
         return 'installed'
