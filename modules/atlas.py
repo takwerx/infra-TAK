@@ -68,6 +68,7 @@ from . import atlas_backup
 from . import atlas_instances
 from . import atlas_renewal
 from . import atlas_roster
+from . import atlas_remote_assist
 from . import atlas_signed_identity
 from . import atlas_tak_cas
 from .atlas_instances import MODE_DYNAMIC, MODE_FIXED
@@ -2684,6 +2685,112 @@ def rotate_proxy_auth_secret(ctx, secret, plog=None):
     return touched, errors
 
 
+def built_instances(ctx):
+    """The ATLAS deployments that really exist (containers and all), plain first.
+
+    ⚠️ **Raises when docker does not answer.** `compose_projects_present` answers an
+    empty set then, which reads as "no ATLAS here". The Remote Assist link takes its
+    keys out when ATLAS is gone, so a docker that is down at console start must not look
+    like a removed ATLAS.
+    """
+    rc, out = _run_root(
+        ['docker', 'ps', '-a', '--format', '{{.Label "com.docker.compose.project"}}'])
+    if rc != 0:
+        raise RuntimeError('docker did not answer, so the ATLAS deployments cannot be listed')
+    projects = {line.strip() for line in (out or '').splitlines() if line.strip()}
+    found = [i for i in load_instances(ctx) if instance_is_built(ctx, i, projects)]
+    found.sort(key=lambda i: (bool((i or {}).get('slug')), (i or {}).get('slug') or ''))
+    return found
+
+
+def remote_assist_link_state(ctx, inst):
+    """What one deployment says about the Remote Assist link.
+
+    `{'supported', 'url', 'secret'}`. `supported` is whether this release's
+    compose file passes both keys on to the container (ATLAS 2.34.0 and later):
+    an older release ignores them, so writing them would only look like a link.
+    A compose file that cannot be read counts as not supported.
+    """
+    paths = instance_paths(ctx, inst)
+    passed = env_keys_compose_passes(paths['dir']) or []
+    supported = (atlas_remote_assist.ATLAS_URL_KEY in passed
+                 and atlas_remote_assist.ATLAS_SECRET_KEY in passed)
+    try:
+        with open(os.path.join(paths['dir'], '.env'), 'r', encoding='utf-8') as fh:
+            body = fh.read()
+    except OSError:
+        body = ''
+    return {'supported': supported, 'dir': paths['dir'],
+            'url': atlas_remote_assist.env_get(body, atlas_remote_assist.ATLAS_URL_KEY),
+            'secret': atlas_remote_assist.env_get(body, atlas_remote_assist.ATLAS_SECRET_KEY)}
+
+
+def _set_remote_assist_env(ctx, inst, url, secret, plog=None):
+    """Put `url` and `secret` in the deployment's `.env` and recreate it.
+
+    Returns True when the file changed. An empty `url` and `secret` clears both.
+    ⚠️ The old file is put back when compose cannot start the deployment, so
+    `.env` keeps matching the container that is still running; a failed start
+    is raised for the caller to report.
+    """
+    env_path = os.path.join(instance_paths(ctx, inst)['dir'], '.env')
+    _repair_env_ownership(env_path, ctx, plog)
+    with open(env_path, 'r', encoding='utf-8') as fh:
+        before = fh.read()
+    body = atlas_remote_assist.env_set(before, atlas_remote_assist.ATLAS_URL_KEY, url)
+    body = atlas_remote_assist.env_set(body, atlas_remote_assist.ATLAS_SECRET_KEY, secret)
+    if body == before:
+        return False
+    _write_own(env_path, body, 0o600)
+    r = _compose(ctx, 'up -d', timeout=300, inst=inst)
+    if r.returncode != 0:
+        _write_own(env_path, before, 0o600)
+        try:
+            _compose(ctx, 'up -d', timeout=300, inst=inst)
+        except Exception:
+            pass
+        raise RuntimeError(compose_error(r, 'docker compose up'))
+    return True
+
+
+def set_remote_assist_link(ctx, inst, url, secret, plog=None):
+    """Link one deployment to Remote Assist. Returns `'linked'`, `'unchanged'`
+    or `'unsupported'` (this ATLAS release does not read the keys)."""
+    if not remote_assist_link_state(ctx, inst)['supported']:
+        return 'unsupported'
+    return 'linked' if _set_remote_assist_env(ctx, inst, url, secret, plog) else 'unchanged'
+
+
+def clear_remote_assist_link(ctx, inst, only_secret=None, plog=None):
+    """Take the link off one deployment. Returns True when something changed.
+
+    ⚠️ **Only what we wrote.** With `only_secret` set, the keys are cleared only
+    while the secret in the file is that one. A secret the operator put there
+    for some other Remote Assist is theirs and stays.
+    ⚠️ Only a deployment that already has a value is touched: a blank line is
+    never added to a file that had none.
+    """
+    state = remote_assist_link_state(ctx, inst)
+    if not state['url'] and not state['secret']:
+        return False
+    if only_secret is not None and state['secret'] != only_secret:
+        return False
+    return _set_remote_assist_env(ctx, inst, '', '', plog)
+
+
+def _notify_remote_assist(ctx, plog=None):
+    """Tell the console an ATLAS deployment changed, so the Remote Assist link is
+    made or removed. Never raises: a link problem must not fail a deploy, an
+    update or a removal that has already finished."""
+    try:
+        hook = ctx.get('remote_assist_converge')
+        if hook:
+            hook(plog)
+    except Exception as exc:
+        if plog:
+            plog('  \u26a0 Remote Assist link: ' + str(exc)[:160])
+
+
 def _proxy_auth_secret_path(ctx=None):
     """Where the console keeps the shared secret.
 
@@ -5281,6 +5388,9 @@ def deploy(ctx, job, params):
         # library is not empty.
         plog('  Bundled and ready: ATLAS Agent (device policy controller)')
         plog('  and ATLAS Launcher. Enrollment tokens can be minted now.')
+        # GH #1025: with Remote Assist installed, link the two (after the deploy
+        # has finished, so a link problem never fails it).
+        _notify_remote_assist(ctx, plog)
         job.update({'running': False, 'complete': True, 'error': False})
     except Exception as exc:
         plog(f'ERROR: {exc}')
@@ -6896,6 +7006,8 @@ def _run_update(ctx, inst=None):
             s[f'{_prefix}commit_sha'] = head
         ctx['save_settings'](s)
         plog('✓ ' + _me['name'] + ' updated to v' + target)
+        # GH #1025: an update to a release that reads the link keys makes the link.
+        _notify_remote_assist(ctx, plog)
         slot.update({'running': False, 'complete': True, 'error': False})
     except Exception as exc:
         plog('ERROR: ' + str(exc))
@@ -7585,6 +7697,9 @@ def remove_instance(ctx, inst, plog=None):
     except Exception as exc:
         errs.append(f'{label}: Caddy could not be reloaded: {exc}')
 
+    # GH #1025: this deployment's Remote Assist tenant goes with it.
+    _notify_remote_assist(ctx, note)
+
     return steps, errs
 
 
@@ -7687,6 +7802,9 @@ def uninstall(ctx, job, params):
     except Exception as exc:
         steps.append('Generated settings cleared; Caddy could not be '
                      f'regenerated ({exc}) — on the Caddy page, click Save & Reload Caddy')
+
+    # GH #1025: with no ATLAS left, its Remote Assist tenants go too.
+    _notify_remote_assist(ctx, steps.append)
 
     return {'success': True, 'steps': steps}
 
@@ -8625,6 +8743,12 @@ def register(ctx):
         # ops #1151: called by the console after it saves the Authentik proxy
         # providers (that save takes the signing key off), and at boot.
         'converge_signed_identity': converge_signed_identity,
+        # GH #1025: called by the console's Remote Assist link (app.py,
+        # _atlas_remote_assist_converge) to read and write the deployments' link keys.
+        'built_instances': built_instances,
+        'remote_assist_link_state': remote_assist_link_state,
+        'set_remote_assist_link': set_remote_assist_link,
+        'clear_remote_assist_link': clear_remote_assist_link,
         # ops #1151: called by the console's Rollback before the checkout.
         'before_console_rollback': before_console_rollback,
         # ops #2007: console start arms or disarms the device-listener secret; Rollback

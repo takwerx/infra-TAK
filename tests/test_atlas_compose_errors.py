@@ -114,8 +114,9 @@ def test_deploy_and_update_both_use_it():
     text = (ROOT / 'modules' / 'atlas.py').read_text(encoding='utf-8')
     raises = re.findall(r"raise RuntimeError\([^)]*compose up[^)]*\)", text)
 
-    # Deploy, update, and the proxy-auth rotation (ops #330) each raise it; the
-    # rotation is covered here too so its failure reads the same as the others.
-    assert len(raises) == 3, raises
+    # Deploy, update, the proxy-auth rotation (ops #330) and the Remote Assist link
+    # (GH #1025, ops #2036) each raise it; they are covered here too so their failures
+    # read the same as the others.
+    assert len(raises) == 4, raises
     for call in raises:
         assert 'compose_error' in call, call

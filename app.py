@@ -97,6 +97,7 @@ from collections import defaultdict, deque
 # built at the bottom of this file (mod_registry.load_all/init_registry).
 import modules as mod_registry
 from modules import atlas_access as _atlas_access
+from modules import atlas_remote_assist as _ara   # GH #1025 / ops #2036: ATLAS <-> Remote Assist link
 from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branch
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
 from modules import etlrunner as _etl
@@ -23526,10 +23527,181 @@ def _remote_assist_write_env(ra_dir, settings, client_id, pg_password):
         # forbids disabled cert verification; the lookup is non-critical, so fail-closed.
         f'PHONEDB_TLS_INSECURE=false',
     ]
+    # GH #1025 / ops #2036: this rewrite used to drop ATLAS_TENANTS (the ATLAS link) at every
+    # Update and redeploy. Carry the line over as it is; _atlas_remote_assist_converge, run
+    # after the containers are up, is the only thing that decides what it should say.
+    _tenants = _remote_assist_env_value(ra_dir, _ara.RA_TENANTS_KEY)
+    if _tenants:
+        env_lines.append(f'{_ara.RA_TENANTS_KEY}={_tenants}')
     env_path = os.path.join(ra_dir, '.env')
     with _open_secret_w(env_path) as f:
         f.write('\n'.join(env_lines) + '\n')
     os.chmod(env_path, 0o600)
+
+
+_atlas_ra_link_lock = threading.Lock()
+
+
+def _atlas_remote_assist_converge(plog=None):
+    """GH #1025 / ops #2036: link ATLAS and EUD Remote Assist, or take the link off.
+
+    With both installed (and new enough to read it), each ATLAS deployment gets its own
+    Remote Assist tenant and secret: `ATLAS_TENANTS` in Remote Assist's .env,
+    `TAKMDM_REMOTE_ASSIST_URL` and `_SECRET` in the deployment's .env. With either one
+    gone, what we wrote comes out of the other. Safe to call at any time and as often as
+    you like: it writes only what differs, and it never raises.
+
+    Called after Remote Assist Deploy / Update / Uninstall, after ATLAS deploy / update /
+    removal (through the module's ctx seam) and at console start, so a half-finished
+    earlier run is put right by the next one.
+
+    Returns 'linked', 'unlinked', 'unchanged' or 'skipped: <why>'.
+
+    Ownership: `settings['atlas_remote_assist_secrets']` is the record of the tenants WE
+    made ({id: secret}). A tenant in Remote Assist's .env that is not in it, and an ATLAS
+    secret that is not ours, are the operator's and are never changed or removed. Remote
+    Assist's .env that does not parse is left alone.
+    https://github.com/cfd2474/EUD_Remote_Assist_Portal/blob/main/docs/atlas-integration.md
+    """
+    _log = plog or (lambda m: None)
+    if not _atlas_ra_link_lock.acquire(timeout=600):
+        return 'skipped: another link run is in progress'
+    try:
+        return _atlas_remote_assist_converge_locked(_log)
+    except Exception as _e:
+        _log(f'  \u26a0 ATLAS \u2194 Remote Assist link: {str(_e)[:200]}')
+        return f'skipped: {str(_e)[:120]}'
+    finally:
+        _atlas_ra_link_lock.release()
+
+
+def _atlas_remote_assist_converge_locked(_log):
+    atlas = mod_registry.MODULES.get('atlas')
+    ctx = mod_registry.get_ctx()
+    if not atlas or ctx is None or not atlas.get('built_instances'):
+        return 'skipped: ATLAS module not loaded'   # cannot tell what is installed: change nothing
+    settings = load_settings()
+    ra_dir = REMOTE_ASSIST_INSTALL_DIR
+    env_path = os.path.join(ra_dir, '.env')
+    compose_path = _remote_assist_compose_files(ra_dir)
+    ra_installed = bool(settings.get('remote_assist_enabled')) and os.path.isfile(env_path) \
+        and os.path.isfile(compose_path)
+    built = atlas['built_instances'](ctx)
+    owned = {k: v for k, v in (settings.get(_ara.SECRETS_KEY) or {}).items()
+             if isinstance(k, str) and _ara.valid_secret(v)}
+    owned_before = set(owned)   # ids we made earlier: the ones a merge may drop
+
+    def _read(path):
+        with open(path, 'r', encoding='utf-8') as fh:
+            return fh.read()
+
+    def _restart_remote_assist(body_before):
+        """`up -d server` then `restart nginx`; the old file comes back if the first fails."""
+        r = subprocess.run(_remote_assist_compose_cmd(ra_dir, 'up', '-d', 'server'),
+                           capture_output=True, text=True, timeout=300, cwd=ra_dir)
+        if r.returncode != 0:
+            with _open_secret_w(env_path) as fh:
+                fh.write(body_before)
+            subprocess.run(_remote_assist_compose_cmd(ra_dir, 'up', '-d', 'server'),
+                           capture_output=True, text=True, timeout=300, cwd=ra_dir)
+            raise RuntimeError('Remote Assist did not start with the link: ' + (r.stderr or '')[-200:])
+        subprocess.run(_remote_assist_compose_cmd(ra_dir, 'restart', 'nginx'),
+                       capture_output=True, text=True, timeout=120, cwd=ra_dir)
+
+    def _write_tenants(wanted, keep_ids):
+        """Make Remote Assist's ATLAS_TENANTS say `wanted` (our ids), True if it changed."""
+        before = _read(env_path)
+        entries, ok = _ara.parse_tenants(_ara.env_get(before, _ara.RA_TENANTS_KEY))
+        if not ok:
+            _log('  \u26a0 Remote Assist: ATLAS_TENANTS in its .env is not a JSON list; left as it is')
+            return False
+        merged = _ara.merge_tenants(entries, wanted, set(owned_before) - set(keep_ids))
+        value = _ara.render_tenants(merged)
+        if value == _ara.render_tenants(entries):
+            return False
+        has_line = any(l.split('=', 1)[0].strip() == _ara.RA_TENANTS_KEY for l in before.splitlines())
+        if not value and not has_line:
+            return False
+        with _open_secret_w(env_path + '.pre-atlas-link') as fh:
+            fh.write(before)
+        with _open_secret_w(env_path) as fh:
+            fh.write(_ara.env_set(before, _ara.RA_TENANTS_KEY, value))
+        _restart_remote_assist(before)
+        return True
+
+    # ---- Unlink: one side is gone. Take out only what we wrote. -------------------------
+    if not ra_installed or not built:
+        changed = False
+        if ra_installed and owned:
+            # ATLAS is gone: its tenants come out of Remote Assist (the operator's stay).
+            changed = _write_tenants({}, ()) or changed
+            if changed:
+                _log('  \u2713 Remote Assist: ATLAS link removed')
+        if built and not ra_installed:
+            for inst in built:
+                try:
+                    tid = _ara.tenant_id(inst)
+                    if tid in owned and atlas['clear_remote_assist_link'](ctx, inst, owned[tid], _log):
+                        changed = True
+                        _log(f'  \u2713 ATLAS ({tid}): Remote Assist link removed')
+                except Exception as _e:
+                    _log(f'  \u26a0 ATLAS ({inst.get("slug") or "main"}): could not remove the link: {str(_e)[:160]}')
+        if owned:
+            settings = load_settings()
+            settings.pop(_ara.SECRETS_KEY, None)
+            save_settings(settings)
+        return 'unlinked' if changed else 'unchanged'
+
+    # ---- Link: both are here. Check Remote Assist can take it before writing anything. --
+    if _ara.RA_TENANTS_KEY not in _read(compose_path):
+        _log('  Remote Assist is older than 3.5.0: the ATLAS link stays off until it is updated')
+        return 'skipped: Remote Assist too old'
+    portal_domain = _get_service_domain(settings, 'remote_assist')
+    if not _ara.usable_host(portal_domain):
+        _log('  The ATLAS \u2194 Remote Assist link needs a domain name for Remote Assist '
+             '(an IP address will not do): it stays off')
+        return 'skipped: no domain'
+    url = f'https://{_pub_hostport(portal_domain)}'
+
+    states = {id(i): atlas['remote_assist_link_state'](ctx, i) for i in built}
+    supported = [i for i in built if states[id(i)]['supported']]
+    keep_ids = {_ara.tenant_id(i) for i in built if not states[id(i)]['supported']}
+    for i in built:
+        if not states[id(i)]['supported']:
+            _log(f'  ATLAS ({_ara.tenant_id(i)}) is older than 2.34.0: the Remote Assist link stays off for it')
+    if not supported:
+        return 'skipped: no ATLAS release that reads the link'
+
+    entries, ok = _ara.parse_tenants(_ara.env_get(_read(env_path), _ara.RA_TENANTS_KEY))
+    if not ok:
+        _log('  \u26a0 Remote Assist: ATLAS_TENANTS in its .env is not a JSON list; the link is left as it is')
+        return 'skipped: ATLAS_TENANTS not valid'
+    wanted = {}
+    for inst in supported:
+        tid = _ara.tenant_id(inst)
+        wanted[tid] = _ara.pick_secret(tid, owned, entries, states[id(inst)]['secret'])
+
+    # Saved first: a run cut off after this point is finished by the next one, with the same secrets.
+    record = {**{k: v for k, v in owned.items() if k in keep_ids}, **wanted}
+    if record != owned:
+        settings = load_settings()
+        settings[_ara.SECRETS_KEY] = record
+        save_settings(settings)
+        owned = record
+
+    changed = _write_tenants(wanted, keep_ids)
+    if changed:
+        _log(f'  \u2713 Remote Assist: ATLAS tenants set ({", ".join(sorted(wanted))})')
+    for inst in supported:
+        tid = _ara.tenant_id(inst)
+        try:
+            res = atlas['set_remote_assist_link'](ctx, inst, url, wanted[tid], _log)
+            if res == 'linked':
+                changed = True
+                _log(f'  \u2713 ATLAS ({tid}): linked to Remote Assist')
+        except Exception as _e:
+            _log(f'  \u26a0 ATLAS ({tid}): could not write the link: {str(_e)[:160]}')
+    return 'linked' if changed else 'unchanged'
 
 
 # ops #138: Postgres reads POSTGRES_PASSWORD once, when the data volume is first created; the
@@ -23757,6 +23929,8 @@ def _run_remote_assist_deploy(settings):
         plog(f'Admin portal: {portal_url}')
         plog(f'Device API:   {device_url}')
         plog('Sign in with Authentik — infra-TAK administrators only (authentik Admins group).')
+        # GH #1025: with ATLAS installed, link the two (never raises).
+        _atlas_remote_assist_converge(plog)
         _remote_assist_deploy_status.update({'running': False, 'complete': True, 'error': False})
     except Exception as exc:
         plog(f'✗ Deployment failed: {exc}')
@@ -23919,6 +24093,8 @@ def _run_remote_assist_update():
         save_settings(s)
         label = f'v{ra_version}' if ra_version else new_sha
         plog(f'✓ EUD Remote Assist updated to {label}')
+        # GH #1025: this Update may bring the release that reads the link: make it now.
+        _atlas_remote_assist_converge(plog)
         _remote_assist_update_status.update({'running': False, 'complete': True, 'error': False})
     except Exception as exc:
         plog(f'ERROR: {exc}')
@@ -24583,6 +24759,8 @@ def remote_assist_uninstall_api():
             generate_caddyfile(settings)
             _caddy_reload(timeout=90)
             _deregister_authentik_oauth2_app(settings, REMOTE_ASSIST_OIDC_SLUG, 'EUD Remote Assist')
+            # GH #1025: Remote Assist is gone, so ATLAS loses the link we wrote.
+            _atlas_remote_assist_converge()
             _remote_assist_uninstall_status.update({'running': False, 'complete': True, 'error': False})
         except Exception:
             _remote_assist_uninstall_status.update({'running': False, 'complete': True, 'error': True})
@@ -138863,6 +139041,8 @@ def _startup_app_access_policy_converge(log=None):
             _l(f'ATLAS access swap error (non-fatal): {str(_ace)[:160]}')
         # ops #1151: at every console start too, so a restart repairs it at once.
         _atlas_signed_identity_converge(_l)
+        # GH #1025: and the ATLAS \u2194 Remote Assist link, so a half-finished earlier run is finished.
+        _atlas_remote_assist_converge(_l)
     except Exception as _e:
         try:
             _l(f'error (non-fatal): {str(_e)[:200]}')
@@ -147406,6 +147586,9 @@ _MODULE_CTX = {
     # ops #1266: ATLAS re-homes its own root-era deployments at startup; the path rewrite
     # is the one the other modules use (.env and compose files only), not a second copy.
     '_rehome_rewrite_paths': _rehome_rewrite_paths,
+    # GH #1025 / ops #2036: ATLAS tells the console when a deployment is made, updated or
+    # removed, and the console links it to Remote Assist (or takes the link off).
+    'remote_assist_converge': _atlas_remote_assist_converge,
     'VERSION': VERSION,
 }
 # Deliberately NOT wrapped in try/except: a broken module file must fail fast at
