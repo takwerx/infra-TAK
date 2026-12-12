@@ -297,3 +297,16 @@ def test_cloudtak_update_refreshes_the_override_and_converges_go_live():
     # local branch only: the remote host's override and firewall are not part of this change
     j = src.index('_cloudtak_webrtc_converge(cloudtak_dir, plog)')
     assert 'if not is_remote:' in src[j - 200:j]
+
+
+# ---- the Redeploy button (ops #2123) -------------------------------------------------------------
+
+def test_redeploy_opens_the_go_live_media_port_and_loads_the_caddy_route():
+    # Redeploy rewrites the override (ICE port 8189, or 8190 when the stand-alone MediaMTX holds 8189)
+    # but does not restart the console: without this the new port stays closed on the host firewall
+    # (seen on a box: media container on 8190, ufw had only 8189).
+    start = APP.index('\ndef run_cloudtak_redeploy(')
+    src = APP[start:start + 40000]
+    j = src.rindex('_cloudtak_webrtc_converge(cloudtak_dir, plog)')
+    assert j < src.index('✓ Update config & restart done")', j) < j + 400
+    assert src.index('_cloudtak_media_hls_heal(plog=plog, wait=True)') < j
