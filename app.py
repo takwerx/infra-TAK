@@ -34781,6 +34781,13 @@ KNOWN_SECURITY_RELEASES = (
     # box is offered 2.1.8; the flag only shows once that file reaches it.
     {'component': 'takportal', 'fixed_in': '2.1.8',
      'reason': 'a flaw that let agency admins change Global Admins and raise their own rights'},
+    # ops #2018: TAK Portal 2.1.9 (Dec 11, 2026; its release notes list two security items):
+    # protobufjs 8.8.1 (denial-of-service fixes), and Live Map and Data Packages now limit
+    # packages and markers to the user's own channels. A box below 2.1.8 offered 2.1.9 gets both
+    # reasons; a box on 2.1.8 gets this one.
+    {'component': 'takportal', 'fixed_in': '2.1.9',
+     'reason': 'denial-of-service fixes in a library TAK Portal uses (protobufjs), and Live Map '
+               "and Data Packages now limited to the user's own channels"},
 )
 
 

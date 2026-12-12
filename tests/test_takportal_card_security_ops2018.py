@@ -39,6 +39,8 @@ TAKPORTAL = (ROOT / 'templates' / 'takportal.html').read_text(encoding='utf-8')
 _TREE = ast.parse(APP).body
 _FNS = {n.name: n for n in _TREE if isinstance(n, ast.FunctionDef)}
 REASON = 'a flaw that let agency admins change Global Admins and raise their own rights'
+REASON_219 = ('denial-of-service fixes in a library TAK Portal uses (protobufjs), and Live Map '
+              "and Data Packages now limited to the user's own channels")
 
 
 def _src(name):
@@ -91,6 +93,30 @@ def test_a_beta_or_dev_channel_a_fork_and_unreadable_versions_claim_nothing():
     assert _flag('takportal', 'abc1234', '2.1.8') == ''
     assert _flag('takportal', '2.1.7', None) == ''
     assert _ns()['_card_security_update']('takportal', None) == ''
+
+
+def test_a_portal_on_2_1_8_with_2_1_9_on_offer_gets_the_security_flag():
+    # ops #2018 (lead, Fri Dec 11): TAK Portal 2.1.9 is a security release too
+    assert _flag('takportal', '2.1.8', '2.1.9') == f'Security update: {REASON_219} (fixed in v2.1.9). Press Update.'
+
+
+@pytest.mark.parametrize('installed', ['2.1.7', '2.0.43'])
+def test_a_portal_below_2_1_8_offered_2_1_9_gets_both_reasons(installed):
+    assert _flag('takportal', installed, '2.1.9') == (
+        f'Security update: {REASON} (fixed in v2.1.8); {REASON_219} (fixed in v2.1.9). Press Update.')
+
+
+def test_a_portal_on_2_1_9_gets_no_flag():
+    assert _flag('takportal', '2.1.9', '2.1.9', update=False) == ''
+    assert _flag('takportal', '2.1.9', '2.1.9') == ''        # nothing newer on offer: nothing to say
+
+
+def test_the_version_api_carries_security_update_for_2_1_9():
+    info = {'version': '2.1.8', 'update_available': True, 'latest': '2.1.9', 'channel': 'release'}
+    out = _versions({'takportal': info})['takportal']
+    assert out['security_update'] == f'Security update: {REASON_219} (fixed in v2.1.9). Press Update.'
+    done = {'version': '2.1.9', 'update_available': False, 'latest': '2.1.9', 'channel': 'release'}
+    assert 'security_update' not in _versions({'takportal': done})['takportal']
 
 
 def test_other_modules_with_a_known_release_are_flagged_the_same_way():
