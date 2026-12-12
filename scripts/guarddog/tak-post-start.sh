@@ -331,8 +331,10 @@ while [ $_t -lt $MAX_WAIT_TAK ]; do
     if grep -q "Started TAK Server config Microservice" /opt/tak/logs/takserver-config.log 2>/dev/null; then
       if ! gd_tak_pgrep "spring.profiles.active=messaging"; then
         _log "Config ready but messaging crashed — restarting messaging"
-        if gd_is_container; then
-          # All JVMs share one container — restart it to recover messaging.
+        # ops #2065: an RPM TAK (Rocky, RHEL) is ONE systemd unit with no takserver-messaging service,
+        # so `service takserver-messaging start` did nothing there (silently, 2>/dev/null).
+        if gd_is_container || [ "$(systemctl show -p LoadState --value takserver-messaging.service 2>/dev/null)" = "not-found" ]; then
+          # All JVMs share one container or one unit — restart it to recover messaging.
           gd_tak_restart
         else
           service takserver-messaging start 2>/dev/null
