@@ -18898,8 +18898,14 @@ def _verify_server_one_db_password(s1_cfg, db_password, db_port=5432, db_user='m
         "[ -n \"$PGPASSWORD\" ] || { echo NO_STDIN_PW; exit 0; }; "
         "if ! command -v psql >/dev/null 2>&1; then echo NO_PSQL; exit 0; fi; "
         f"ERR=$(psql -h 127.0.0.1 -p {port} -U {user_q} -d {db_q} -tAc \"select 1\" </dev/null 2>&1); "
-        "if echo \"$ERR\" | tr -d '[:space:]' | grep -qx 1; then echo AUTH_OK; "
-        "else echo \"AUTH_FAIL: $(echo \"$ERR\" | head -1)\"; fi"
+        # ops #2113: the login worked when ONE LINE is only `1`, the rule the 2-minute timer
+        # (tak-remotedb-auth-watch.sh, pg_login_ok) uses. PostgreSQL prints notices before the
+        # result (WARNING: database "cot" has a collation version mismatch, after the database
+        # server's OS moved to a newer glibc); squeezing all the text together and demanding
+        # exactly `1` turned the DB Auth dot red for a login that worked. On a real failure the
+        # first line that is not a WARNING / DETAIL / HINT notice is the reason.
+        "if printf '%s\\n' \"$ERR\" | tr -d '\\r' | grep -q -x -E '[[:space:]]*1[[:space:]]*'; then echo AUTH_OK; "
+        "else echo \"AUTH_FAIL: $(printf '%s\\n' \"$ERR\" | grep -v -E '^(WARNING|DETAIL|HINT|NOTICE):' | head -1)\"; fi"
     )
     ok, out = _ssh_probe(s1_cfg, cmd, timeout=15, stdin_data=pw + '\n')
     out_s = (out or '').strip()
@@ -127458,6 +127464,7 @@ _OS_UPGRADE_STEPS = ('stack-backup', 'pre-snapshot', 'pin-pg16', 'release-upgrad
 _OS_UPGRADE_MIN_ROOT_GB = 10      # do-release-upgrade's own floor is lower; ours covers the
 _OS_UPGRADE_MIN_BOOT_MB = 200     # venv rebuild + Docker image re-pulls
 _OS_UPGRADE_VERIFY_WAIT_S = 300   # post-reboot: how long containers/services get to come up
+_OS_UPGRADE_COLLATION_WAIT_S = 2 * 3600   # ops #2113: post-reboot index rebuild (collation repair) gets this long
 _OS_UPGRADE_IRREVERSIBLE = (
     'Ubuntu 22.04 becomes Ubuntu 24.04. do-release-upgrade has no rollback; the only way back is the snapshot or backup you take BEFORE pressing Start.',
     'Every package on the box is replaced (new kernel, libc, OpenSSL 3.0.13, Python 3.12). The box reboots at the end.',
@@ -127798,6 +127805,108 @@ def _os_upgrade_pg_layout(clusters, expect='18'):
         detail += (f'; the stopped {_t(rest)} (the copy the 5.8 migration keeps) is left as it is — '
                    f'remove it from Guard Dog when you no longer need it')
     return True, detail
+
+# ops #2113: a new glibc changes how PostgreSQL's text indexes must sort. Ubuntu 22.04 to 24.04
+# moves glibc 2.35 to 2.39; PostgreSQL records the collation version a database was created with
+# and warns on every connection ("database cot has a collation version mismatch"). Text indexes
+# built with the old glibc can then return wrong results until they are rebuilt (PostgreSQL docs,
+# ALTER DATABASE ... REFRESH COLLATION VERSION: https://www.postgresql.org/docs/current/sql-alterdatabase.html).
+# The repair has to run AFTER the reboot: only then does the running postmaster use the new glibc,
+# and only then does pg_database_collation_actual_version() report it. So the upgrade job installs
+# this script plus a one-shot unit that runs at boot, once PostgreSQL answers. Per database with a
+# recorded version that differs from the real one: REINDEX DATABASE CONCURRENTLY (TAK Server keeps
+# writing while it runs), then REFRESH COLLATION VERSION. A failure is `failed:<step>:<database>`
+# in the status file, never silent; the unit stays enabled, so the next boot tries again.
+_COLLATION_DIR = '/var/lib/infratak-collation'
+_COLLATION_UNIT = 'infratak-collation-fix.service'
+_COLLATION_FIX_SCRIPT = r'''#!/bin/bash
+# infra-TAK (ops #2113): rebuild the text indexes of every database whose recorded collation
+# version differs from the one this OS provides, then record the new version. Safe to run twice.
+set -o pipefail
+DIR=/var/lib/infratak-collation
+STATUS="$DIR/status"
+TS() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+# Rocky/RHEL (PGDG) keep the PostgreSQL tools in /usr/pgsql-N/bin, which is not on root's PATH
+for D in $(ls -d /usr/pgsql-*/bin /usr/lib/postgresql/*/bin 2>/dev/null | sort -rV); do PATH="$PATH:$D"; done; export PATH
+mkdir -p "$DIR"
+bail() { echo "[$(TS)] FAILED ($1): $2"; echo "failed:$1" > "$STATUS"; exit 1; }
+finish() { echo "$1" > "$STATUS"; systemctl disable infratak-collation-fix.service >/dev/null 2>&1 || true; rm -f /etc/systemd/system/infratak-collation-fix.service; systemctl daemon-reload >/dev/null 2>&1 || true; }
+echo "running" > "$STATUS"
+echo "[$(TS)] === infra-TAK collation repair starting (pid $$) ==="
+PSQL() { runuser -u postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 "$@"; }
+for i in $(seq 1 450); do pg_isready -q -p 5432 && break; sleep 2; done
+pg_isready -q -p 5432 || bail postgres-down "PostgreSQL did not accept connections on port 5432 within 15 minutes"
+VNUM="$(PSQL -d postgres -c "show server_version_num" 2>/dev/null)"
+case "$VNUM" in ''|*[!0-9]*) bail query "could not read the PostgreSQL version" ;; esac
+if [ "$VNUM" -lt 150000 ]; then
+  echo "[$(TS)] PostgreSQL $VNUM does not record a collation version (it starts at 15): nothing to repair"
+  finish "done:none"; exit 0
+fi
+MISMATCH_SQL="select datname from pg_database where datallowconn and datcollversion is not null and pg_database_collation_actual_version(oid) is not null and datcollversion <> pg_database_collation_actual_version(oid) order by pg_database_size(datname), datname"
+LIST="$(PSQL -d postgres -c "$MISMATCH_SQL")" || bail query "could not list the databases whose collation version differs"
+if [ -z "$LIST" ]; then
+  echo "[$(TS)] no database has a collation version that differs from this OS: nothing to repair"
+  finish "done:none"; exit 0
+fi
+echo "[$(TS)] databases to repair: $(echo "$LIST" | tr '\n' ' ')"
+while read -r DB; do
+  [ -n "$DB" ] || continue
+  case "$DB" in *[!A-Za-z0-9_.-]*) bail "name:$DB" "unexpected characters in the database name, not touching it" ;; esac
+  OLDV="$(PSQL -d postgres -c "select datcollversion from pg_database where datname = '$DB'")"
+  NEWV="$(PSQL -d postgres -c "select pg_database_collation_actual_version(oid) from pg_database where datname = '$DB'")"
+  SIZE="$(PSQL -d postgres -c "select pg_size_pretty(pg_database_size('$DB'))")"
+  echo "[$(TS)] $DB ($SIZE): collation version $OLDV -> $NEWV; REINDEX DATABASE CONCURRENTLY (TAK Server keeps working)"
+  T0=$(date +%s)
+  if ! PSQL -d "$DB" -c "REINDEX DATABASE CONCURRENTLY \"$DB\""; then
+    echo "[$(TS)] a failed concurrent reindex can leave unused invalid indexes (names ending _ccnew or _ccold): list them with: select indexrelid::regclass from pg_index where not indisvalid"
+    bail "reindex:$DB" "REINDEX DATABASE CONCURRENTLY failed for $DB (the error is above); its collation version was NOT refreshed"
+  fi
+  echo "[$(TS)] $DB: indexes rebuilt in $(( $(date +%s) - T0 )) s"
+  PSQL -d "$DB" -c "ALTER DATABASE \"$DB\" REFRESH COLLATION VERSION" || bail "refresh:$DB" "ALTER DATABASE REFRESH COLLATION VERSION failed for $DB"
+  echo "[$(TS)] $DB: collation version refreshed to $NEWV"
+done <<< "$LIST"
+LEFT="$(PSQL -d postgres -c "$MISMATCH_SQL")" || bail query "could not check the databases again"
+[ -z "$LEFT" ] || bail "still-different:$(echo "$LEFT" | tr '\n' ',')" "these databases still report a different collation version: $LEFT"
+echo "[$(TS)] === collation repair DONE: no database has a collation version mismatch ==="
+finish "done:repaired"
+'''
+
+
+def _collation_fix_script():
+    """The collation repair script (ops #2113) as text, for the upgrade jobs that install it
+    and for tests. A pure constant: no setting is in it."""
+    return _COLLATION_FIX_SCRIPT
+
+
+# Installed by the OS upgrade jobs (core and database server) just before the reboot.
+# `pending` is written here so a console that looks before the unit has started sees "not
+# finished", not "nothing to do".
+_OS_UPGRADE_SH_COLLATION = (
+    '# ---- collation repair after the reboot (ops #2113) ----\n'
+    'if [ -n "$PG_EXPECT" ]; then\n'
+    f'  install -d -m 0755 {_COLLATION_DIR} || fail reassert "cannot create {_COLLATION_DIR}. $PG_NEXT"\n'
+    f"  cat > {_COLLATION_DIR}/fix.sh <<'INFRATAK_COLLATION_EOF'\n"
+    + _COLLATION_FIX_SCRIPT +
+    'INFRATAK_COLLATION_EOF\n'
+    f'  chmod 0700 {_COLLATION_DIR}/fix.sh; echo pending > {_COLLATION_DIR}/status\n'
+    f"  cat > /etc/systemd/system/{_COLLATION_UNIT} <<'INFRATAK_COLLATION_UNIT_EOF'\n"
+    '[Unit]\n'
+    'Description=infra-TAK: rebuild PostgreSQL text indexes after the OS changed the collation version\n'
+    'After=postgresql.service network.target\n'
+    '[Service]\n'
+    'Type=oneshot\n'
+    'TimeoutStartSec=0\n'
+    f'ExecStart=/bin/bash {_COLLATION_DIR}/fix.sh\n'
+    'StandardOutput=append:/var/log/infratak-collation-fix.log\n'
+    'StandardError=append:/var/log/infratak-collation-fix.log\n'
+    '[Install]\n'
+    'WantedBy=multi-user.target\n'
+    'INFRATAK_COLLATION_UNIT_EOF\n'
+    f'  systemctl daemon-reload && systemctl enable {_COLLATION_UNIT} >/dev/null 2>&1 || fail reassert "could not enable {_COLLATION_UNIT}, the job that rebuilds the PostgreSQL text indexes after the reboot. $PG_NEXT"\n'
+    '  echo "[$(TS)] after the reboot, a one-time job rebuilds the PostgreSQL text indexes if the new glibc changed the collation version (log: /var/log/infratak-collation-fix.log)"\n'
+    'fi\n'
+    '\n'
+)
 
 _OS_UPGRADE_SH_REBOOT = (
     # ---- 8. reboot ------------------------------------------------------------
@@ -128348,6 +128457,7 @@ def _os_upgrade_script(install_dir, console_user, console_port, pg_expect=''):
             'PG_NEXT="$PG_NEXT; sudo systemctl restart takwerx-console; echo rebooting | sudo tee $STATUS; sudo reboot — after the reboot the console checks that everything came back"\n'
         ),
         _OS_UPGRADE_SH_PG_CHECK,
+        _OS_UPGRADE_SH_COLLATION,
         (
             'if systemctl list-unit-files docker.service >/dev/null 2>&1 && systemctl list-unit-files docker.service | grep -q docker.service; then systemctl enable docker >/dev/null 2>&1 || true; fi\n'
             'rm -f /etc/apt/apt.conf.d/99infratak-os-upgrade /etc/update-manager/release-upgrades.d/infratak.cfg\n'
@@ -128624,6 +128734,38 @@ def _os_upgrade_boot_apps_down(start=False):
     return down
 
 
+def _os_upgrade_collation_status():
+    """The word the boot-time collation repair (ops #2113, _COLLATION_FIX_SCRIPT) left in its
+    status file: '' (never installed: nothing to wait for), pending, running, done:none,
+    done:repaired or failed:<step>:<database>. The file is world-readable, so no broker read."""
+    try:
+        with open(_COLLATION_DIR + '/status') as f:
+            return (f.read(512) or '').strip()
+    except Exception:
+        return ''
+
+
+def _os_upgrade_collation_wait(status_fn=None, sleep=time.sleep, now=time.time, wait_s=None, unit_fn=None):
+    """'' when the boot-time collation repair is finished or was never installed, else the
+    problem word for the post-reboot verify (ops #2113). Waits while it is pending or running."""
+    status_fn = status_fn or _os_upgrade_collation_status
+    unit_fn = unit_fn or (lambda: _kernel_patch_unit_state(_COLLATION_UNIT)[1])
+    end = now() + (_OS_UPGRADE_COLLATION_WAIT_S if wait_s is None else wait_s)
+    while status_fn() in ('pending', 'running') and now() < end:
+        try:
+            if unit_fn() == 'failed':
+                return 'collation-repair-failed:unit-failed'
+        except Exception:
+            pass
+        sleep(15)
+    st = status_fn()
+    if st.startswith('failed:'):
+        return 'collation-repair-failed:' + st[len('failed:'):]
+    if st in ('pending', 'running'):
+        return 'collation-repair-unfinished'
+    return ''
+
+
 def _startup_os_upgrade_verify():
     """Post-reboot half of step 8: the console that boots after the flip sees status
     `rebooting`, marks `verifying`, waits for the baseline containers/services to come
@@ -128700,6 +128842,13 @@ def _startup_os_upgrade_verify():
                 # kept stopped on purpose) are not missing, and listing them read as if they were.
                 tak_pg = [c for c in clusters if c[0] == pg_expect or c[2] == '5432']
                 problems.append('postgresql=' + (';'.join('/'.join(c) for c in tak_pg) or f'{pg_expect}/none'))
+            if not problems and pg_expect:
+                # ops #2113: the new glibc can change the collation version PostgreSQL recorded; the
+                # one-time job installed before the reboot rebuilds the text indexes. The upgrade is
+                # not done until it ends, and a failed rebuild is a problem, not a notice.
+                coll_problem = _os_upgrade_collation_wait()
+                if coll_problem:
+                    problems.append(coll_problem)
             if problems:
                 _os_upgrade_write_status('failed:verify:' + ' '.join(problems))
                 print(f"[os-upgrade] ✗ post-reboot verify FAILED: {' '.join(problems)}", flush=True)
@@ -129138,6 +129287,12 @@ _DBSERVER_JOBS = {
     'pg-update': {'unit': 'infratak-pg-update', 'script': '/var/lib/infratak-pg-update.sh',
                   'dir': '/var/lib/infratak-pg-update', 'log': '/var/log/infratak-pg-update.log',
                   'title': 'database server PostgreSQL security update'},
+    # ops #2113: rebuild the text indexes of a database whose collation version differs from the OS
+    # (a database server that is already on Ubuntu 24.04 and prints the collation WARNING). The script
+    # is the same one the OS upgrade installs for the first boot; the status lives in its own folder.
+    'collation': {'unit': 'infratak-collation-run', 'script': '/var/lib/infratak-collation-run.sh',
+                  'dir': '/var/lib/infratak-collation', 'log': '/var/log/infratak-collation-fix.log',
+                  'title': 'database server index rebuild after a collation change'},
 }
 _DBSERVER_OS_STEPS = ('pre-snapshot', 'db-dump', 'pin-pg16', 'release-upgrade', 'repos-noble',
                       'reassert', 'reboot')
@@ -129149,11 +129304,12 @@ _DBSERVER_POLL_S = 30
 _DBSERVER_REBOOT_WAIT_S = 1800   # no SSH this long after the reboot -> failed:verify:unreachable
 _DBSERVER_PG_WAIT_S = 300        # PostgreSQL gets this long to answer once SSH is back
 _DBSERVER_RECONNECT_S = 600      # then TAK Server gets this long to reconnect by itself
+_DBSERVER_COLLATION_WAIT_S = 2 * 3600   # ops #2113: the post-reboot index rebuild gets this long (6.5 GB cot: minutes to an hour)
 _DBSERVER_STANDDOWN = '/var/lib/takguard/dbserver-maintenance'
 # 'db-move' (ops #1991): the page's "move the database to a new Server One". It has no job record
 # (it runs in its own thread); only the stand-down below uses this entry.
 _DBSERVER_STANDDOWN_S = {'os-upgrade': 3 * 3600, 'updates': 3600, 'reboot': 1800, 'pg-update': 1800,
-                         'db-move': 3 * 3600}
+                         'db-move': 3 * 3600, 'collation': 3 * 3600}
 # ops #766: what the pg-update job's status word means, in plain words (the log has the detail).
 _DBSERVER_PG_FAIL = {
     'no-fix': 'the PostgreSQL repository on that machine does not offer the security fix yet. Nothing was changed. Try again later',
@@ -129162,6 +129318,15 @@ _DBSERVER_PG_FAIL = {
     'restart': 'PostgreSQL did not come back on the fixed version after the restart. The log says why',
     'os': 'that machine does not use apt. Update PostgreSQL there by hand. Nothing was changed',
     'none': 'no PostgreSQL server package is installed there. Nothing was changed',
+}
+# ops #2113: what the collation job's failed:<code> means, in plain words (the log has the detail).
+_DBSERVER_COLLATION_FAIL = {
+    'postgres-down': 'PostgreSQL on the database server did not answer. Nothing was changed',
+    'query': 'the job could not read the database list from PostgreSQL. Nothing was changed',
+    'reindex': 'rebuilding the indexes failed. The collation version was not refreshed, so PostgreSQL still warns. The log says why',
+    'refresh': 'the indexes were rebuilt but PostgreSQL would not record the new collation version. The log says why',
+    'still-different': 'the job finished but a database still reports a different collation version. The log says which',
+    'name': 'a database has an unexpected name, so the job did not touch it. The log says which',
 }
 _DBSERVER_IRREVERSIBLE = (
     'The database server goes from Ubuntu 22.04 to Ubuntu 24.04. do-release-upgrade has no rollback; the only way back is the snapshot of the database server you take BEFORE pressing Start.',
@@ -129239,6 +129404,9 @@ if MODE == 'full':
     out['hostssl'] = None if hba is None else [' '.join(l.split()) for l in hba.splitlines() if l.strip().startswith('hostssl')]
     coll = psql("SELECT datname, coalesce(datcollversion, ''), coalesce(pg_database_collation_actual_version(oid), '') FROM pg_database WHERE datallowconn")
     out['collation'] = [l.split('|') for l in (coll or '').splitlines() if l]
+    # ops #2113: the boot-time collation repair the OS upgrade job installed (status file + unit).
+    out['collation_fix'] = {'status': (readf('/var/lib/infratak-collation/status', 4096) or '').strip(),
+                            'unit': run(['systemctl', 'is-active', 'infratak-collation-fix.service'], 10)[1] or ''}
     def free(path):
         try:
             st = os.statvfs(path)
@@ -129486,6 +129654,7 @@ def _os_upgrade_dbserver_script(pg_expect='18'):
             'echo "[$(TS)] reassert complete: PostgreSQL ${PG_EXPECT} on 5432 is the only running cluster; TLS settings and hostssl rules as before"\n'
             '\n'
         ),
+        _OS_UPGRADE_SH_COLLATION,
         _OS_UPGRADE_SH_REBOOT,
     ))
 
@@ -129721,7 +129890,7 @@ def _dbserver_preflight(for_start=False, data=None, settings=None, probe=None):
     res = {'ok': False, 'checks': checks, 'irreversible': list(_DBSERVER_IRREVERSIBLE), 'baseline': {},
            'host': ((_get_tak_deployment_config(settings).get('server_one') or {}).get('host') or '').strip(),
            'os_version': '', 'os_name': '', 'pending_count': None, 'reboot_required': False,
-           'from': _OS_UPGRADE_FROM, 'to': _OS_UPGRADE_TO}
+           'collation_mismatch': [], 'from': _OS_UPGRADE_FROM, 'to': _OS_UPGRADE_TO}
 
     # 1. TAK uses the box the console would upgrade.
     s1, why = _dbserver_target(settings)
@@ -129749,6 +129918,8 @@ def _dbserver_preflight(for_start=False, data=None, settings=None, probe=None):
         return res
     add('ssh_sudo', True, f'SSH as {s1["ssh_user"]}' + (' (root login)' if s1['ssh_user'] == 'root' else ' with passwordless sudo'))
     res['os_version'], res['os_name'] = d.get('os_version') or '', d.get('os_pretty') or ''
+    # ops #2113: the card offers the index rebuild (inline: no new helper for older test loaders to miss)
+    res['collation_mismatch'] = [row[0] for row in (d.get('collation') or []) if len(row) == 3 and row[1] and row[2] and row[1] != row[2]]
 
     # 3. Ubuntu 22.04.
     if d.get('os_id') == 'ubuntu' and d.get('os_version') == '22.04':
@@ -129836,6 +130007,13 @@ def _dbserver_preflight(for_start=False, data=None, settings=None, probe=None):
     return res
 
 
+def _dbserver_collation_mismatch(d):
+    """Names of the databases on the database server whose recorded collation version differs
+    from the one this OS provides (ops #2113). The probe's rows are [name, recorded, actual]."""
+    return [row[0] for row in ((d or {}).get('collation') or [])
+            if len(row) == 3 and row[1] and row[2] and row[1] != row[2]]
+
+
 def _dbserver_compare(baseline, d, full):
     """(problems, notices) — the after-job state against the baseline. `full` adds the OS
     flip's own checks; Install updates / Reboot use the rest."""
@@ -129861,9 +130039,28 @@ def _dbserver_compare(baseline, d, full):
             problems.append('tak-not-reconnected')
         elif (baseline.get('tak_sessions_ssl') or 0) == baseline.get('tak_sessions') and d.get('tak_sessions_ssl') != d.get('tak_sessions'):
             problems.append('tak-sessions-not-encrypted')
+    mismatched = []
     for row in d.get('collation') or []:
         if len(row) == 3 and row[1] and row[2] and row[1] != row[2]:
+            mismatched.append(row[0])
             notices.append(f'collation version of database {row[0]} changed {row[1]} -> {row[2]}')
+    if full and mismatched:
+        # ops #2113: after the OS upgrade every database must report the collation version of the
+        # new glibc. The one-time job the upgrade installed rebuilds the indexes and refreshes the
+        # version; until it ends the verify keeps waiting (_dbserver_verify). A failed rebuild is a
+        # job problem, never a notice.
+        fix = d.get('collation_fix') or {}
+        st = (fix.get('status') or '').strip()
+        running = st == 'pending' or st.startswith('running')
+        if running and fix.get('unit') == 'failed':
+            # the unit died without writing failed:... (killed, out of memory): do not wait for it
+            problems.append('collation-repair-failed:unit-failed (log: /var/log/infratak-collation-fix.log on the database server)')
+        elif running or (st == '' and fix.get('unit') in ('active', 'activating')):
+            problems.append('collation-repair-running')
+        elif st.startswith('failed:'):
+            problems.append('collation-repair-failed:' + st[len('failed:'):] + ' (log: /var/log/infratak-collation-fix.log on the database server)')
+        else:
+            problems.append('collation-not-repaired=' + ','.join(mismatched))
     return problems, notices
 
 
@@ -129877,13 +130074,32 @@ def _dbserver_verify(s1, rec, probe_fn=None, sleep=time.sleep, now=time.time):
     baseline = rec.get('baseline') or {}
     pg_deadline = now() + _DBSERVER_PG_WAIT_S
     tak_deadline = None
+    coll_deadline = None
     while True:
         d, _k, _e = probe_fn(s1, 'full')
         problems, notices = _dbserver_compare(baseline, d, full)
         pg_ok = d is not None and not any(p.startswith('postgresql=') for p in problems)
         if pg_ok and tak_deadline is None:
             tak_deadline = now() + _DBSERVER_RECONNECT_S
-        if not problems or now() >= (tak_deadline or pg_deadline):
+        if not problems:
+            return problems, notices
+        # ops #2113: the index rebuild after the OS upgrade can take much longer than a TAK
+        # reconnect. While it runs and nothing else is wrong, keep waiting for it (and keep Guard
+        # Dog's database checks paused); any other problem still ends at the normal deadline.
+        other = [p for p in problems if p != 'collation-repair-running']
+        if len(other) < len(problems):
+            if coll_deadline is None:
+                coll_deadline = now() + _DBSERVER_COLLATION_WAIT_S
+                try:
+                    _dbserver_standdown_begin('os-upgrade')
+                    rec['detail'] = 'rebuilding the PostgreSQL text indexes (the new glibc changed the sort order); TAK Server keeps working'
+                    _dbserver_record_write(rec)
+                except Exception:
+                    pass
+            if not other and now() < coll_deadline:
+                sleep(20)
+                continue
+        if now() >= (tak_deadline or pg_deadline) and (other or now() >= coll_deadline):
             return problems, notices
         sleep(20)
 
@@ -130001,6 +130217,29 @@ def _dbserver_tick(rec, s1, probe_fn=None, sleep=time.sleep, now=time.time):
         rec.update({'phase': 'running', 'step': 'pg-update'})
         _dbserver_record_write(rec)
         return rec
+    if job == 'collation':
+        # ops #2113: the index rebuild. Done means the database server itself now reports no
+        # collation version that differs; a failed rebuild is a failed job, never a notice.
+        if raw.startswith('done'):
+            rec.update({'phase': 'verifying', 'step': 'verify'})
+            _dbserver_record_write(rec)
+            problems, notices = _dbserver_verify(s1, rec, probe_fn=probe_fn, sleep=sleep, now=now)
+            if problems:
+                return _dbserver_finish(rec, 'failed', 'verify', ' '.join(problems), s1, notices)
+            if notices:
+                return _dbserver_finish(rec, 'failed', 'verify', 'a database still reports a different collation version: ' + '; '.join(notices), s1, notices)
+            return _dbserver_finish(rec, 'done', '', '', s1, notices)
+        if raw.startswith('failed'):
+            code = (raw.split(':', 1) + [''])[1].split(':', 1)[0].strip()
+            detail = _DBSERVER_COLLATION_FAIL.get(code, 'the index rebuild failed. The log says why')
+            if ':' in raw.split(':', 1)[-1]:
+                detail += ' (' + raw.split(':', 1)[-1].split(':', 1)[1][:80] + ')'
+            return _dbserver_finish(rec, 'failed', 'collation', detail, s1)
+        if raw.startswith('running') and unit[1] not in ('active', 'activating'):
+            return _dbserver_finish(rec, 'failed', 'collation', f"the index rebuild stopped without reporting (unit {unit[1] or 'gone'}/{unit[2] or '?'})", s1)
+        rec.update({'phase': 'running', 'step': 'collation'})
+        _dbserver_record_write(rec)
+        return rec
     st = _os_upgrade_job_state(raw=raw, unit=unit)
     if st['state'] == 'failed':
         return _dbserver_finish(rec, 'failed', st['step'] or 'start', st['detail'], s1)
@@ -130111,7 +130350,7 @@ def _dbserver_start_locked(job, data):
             return 409, {'ok': False, 'error': 'preflight failed: ' + ', '.join(failed), 'preflight': pf}
         script = _os_upgrade_dbserver_script('18')
         return _dbserver_begin(job, s1, pf['baseline'], lambda: _dbserver_launch(s1, job, script))
-    if job == 'pg-update':
+    if job in ('pg-update', 'collation'):
         # ops #766: only for the machine that really holds TAK's database, and only while it is
         # below the fix. A managed database (RDS, Azure) is never touched from here.
         try:
@@ -130120,6 +130359,7 @@ def _dbserver_start_locked(job, data):
             mode, dbhost = '', ''
         if mode != 'remote' or not _dbserver_same_host(dbhost, s1['host']):
             return 409, {'ok': False, 'error': 'TAK Server\'s database is not on the database server this console manages'}
+    if job == 'pg-update':
         cur = _postgres_remote_status(manage=True, allow_install=True)
         if cur and cur['state'] == 'ok':
             return 409, {'ok': False, 'error': f"PostgreSQL {cur['version']} on the database server already has the security fix"}
@@ -130129,7 +130369,18 @@ def _dbserver_start_locked(job, data):
     busy = _dbserver_remote_busy(d)
     if busy:
         return 409, {'ok': False, 'error': 'wait for these to finish on the database server: ' + ', '.join(busy)}
+    if job == 'collation':
+        # ops #2113: only when a database really reports a different collation version, and not
+        # while the boot-time repair of an OS upgrade is still running.
+        fix = d.get('collation_fix') or {}
+        if (fix.get('status') or '').strip().startswith('running') and fix.get('unit') in ('active', 'activating'):
+            return 409, {'ok': False, 'error': 'the index rebuild after the OS upgrade is already running on the database server'}
+        if not _dbserver_collation_mismatch(d):
+            return 409, {'ok': False, 'error': 'no database on the database server has a collation version that differs from its OS: nothing to rebuild'}
     baseline = _dbserver_baseline(d)
+    if job == 'collation':
+        script = _collation_fix_script()
+        return _dbserver_begin(job, s1, baseline, lambda: _dbserver_launch(s1, job, script))
     if job == 'pg-update':
         script = _pg_update_dbserver_script(_DBSERVER_JOBS['pg-update']['dir'] + '/status')
         return _dbserver_begin(job, s1, baseline, lambda: _dbserver_launch(s1, job, script))
@@ -130261,6 +130512,23 @@ def console_dbserver_pg_update_api():
         return jsonify({'ok': False, 'error': 'not a split install'}), 404
     try:
         code, payload = _dbserver_start('pg-update')
+    except Exception as e:
+        return jsonify({'ok': False, 'error': f'start error: {str(e)[:200]}'}), 500
+    return jsonify(payload), code
+
+
+@app.route('/api/console/dbserver/collation', methods=['POST'])
+@login_required
+def console_dbserver_collation_api():
+    """ops #2113: rebuild the text indexes of every database on the split install's database server
+    whose recorded collation version differs from its OS (PostgreSQL's WARNING: database has a
+    collation version mismatch), then record the new version. TAK Server keeps working (REINDEX
+    DATABASE CONCURRENTLY). Same bar as the other database server jobs: signed in, one job at a
+    time, a confirm in the page. 404 unless this is a split install."""
+    if not _dbserver_routes_available():
+        return jsonify({'ok': False, 'error': 'not a split install'}), 404
+    try:
+        code, payload = _dbserver_start('collation')
     except Exception as e:
         return jsonify({'ok': False, 'error': f'start error: {str(e)[:200]}'}), 500
     return jsonify(payload), code

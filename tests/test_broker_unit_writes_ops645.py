@@ -114,6 +114,10 @@ _NOT_THROUGH_BROKER = {
     'takwerx-broker.service',                              # the broker's own, deny-listed
     'takserver-snapshot.service', 'takserver-snapshot.timer',   # legacy, only removed
     'tak-db-health.service',                               # Server One, over SSH
+    # ops #2113: written by the root OS-upgrade job on the box (a script run as root in a transient
+    # unit, or over SSH on the database server), never by a broker write. Kept OFF the broker's
+    # list on purpose: the test below asserts the broker still refuses it.
+    'infratak-collation-fix.service',
 }
 
 
