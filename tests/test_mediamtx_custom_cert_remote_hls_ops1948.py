@@ -254,6 +254,7 @@ class Host:
         self.install_calls = []
         self.install_ok = True
         self.started_service = 0
+        self.start_rc = 0                              # exit code of the cert-sync service (ops #2118)
         self.settings = {'fqdn': 'ops.example.gov', 'ssl_mode': 'custom'}
         self.settings.update(settings or {})
         self.cfg = {'target_mode': 'remote', 'deployed': True, 'remote': {'host': HOST}}
@@ -303,6 +304,7 @@ class Host:
                 return types.SimpleNamespace(returncode=0 if h.timer_enabled else 1, stdout='', stderr='')
             if argv[:2] == ['systemctl', 'start']:
                 h.started_service += 1
+                return types.SimpleNamespace(returncode=h.start_rc, stdout='', stderr='')
             return types.SimpleNamespace(returncode=0, stdout='', stderr='')
 
         def exists(p):
@@ -614,6 +616,20 @@ def test_switch_back_turns_the_daily_sync_on_and_runs_it_once_caddy_has_the_cert
     h.cache_ready = True
     assert h.automatic() == 'synced'
     assert h.timer == ['enable'] and h.started_service == 1
+
+
+def test_switch_back_does_not_say_synced_when_the_sync_service_failed(certs):
+    """ops #2118: the sync unit exits 1 when the host refuses the copy (a non-root SSH user used
+    to hit this). The exit code was ignored and the console printed `synced` while the host kept
+    the custom certificate."""
+    h = Host(certs, settings={'ssl_mode': 'fqdn'})
+    h.cache_ready = True
+    h.start_rc = 1
+    res = h.automatic()
+    assert res.startswith('failed'), res
+    assert 'journalctl -u mediamtx-cert-sync' in res
+    assert any('did NOT reach' in m for m in h.log)
+    assert not any('sent to' in m for m in h.log), 'no success line for a sync that failed'
 
 
 def test_switch_back_waits_when_caddy_has_not_issued_yet(certs):
