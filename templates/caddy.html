@@ -157,6 +157,7 @@ Rotating backs up the current value and Caddyfile, writes the new Caddyfile, che
 </label>
 <div id="custom-cert-panel" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);{% if _sslmode != 'custom' %}display:none{% endif %}">
 <div id="custom-cert-status" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-bottom:16px">Checking current certificate…</div>
+<div id="custom-cert-atak" role="alert" style="display:none;margin:-4px 0 16px;padding:12px 14px;background:rgba(239,68,68,0.10);border:1px solid rgba(239,68,68,0.45);border-radius:8px;color:var(--red);font-size:12px;line-height:1.5"></div>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px">
 <div><label class="input-label">Certificate (full-chain PEM)</label>
 <input type="file" id="cert-file" accept=".pem,.crt,.cer,.cert,.txt" class="input-field" style="padding:8px"></div>
@@ -611,6 +612,13 @@ async function applyAutoMode(){
         else{status.style.color='var(--red)';status.textContent='✗ '+(d.error||'Failed.');btn.disabled=false;btn.textContent='Switch to automatic HTTPS';}
     }catch(e){status.style.color='var(--red)';status.textContent='Error: '+e.message;btn.disabled=false;btn.textContent='Switch to automatic HTTPS';}
 }
+function showAtakBanner(msg){
+    // ops #2170: red banner when ATAK would reject the 8446 certificate chain. textContent only:
+    // the message carries a name from the uploaded certificate.
+    var b=document.getElementById('custom-cert-atak');if(!b)return;
+    if(msg){b.textContent='⛔ '+msg;b.style.display='block';}
+    else{b.textContent='';b.style.display='none';}
+}
 async function loadCustomCertInfo(){
     var el=document.getElementById('custom-cert-status');if(!el)return;
     try{
@@ -618,7 +626,9 @@ async function loadCustomCertInfo(){
         if(d.present){
             el.style.color='var(--green)';
             el.innerHTML='✓ Custom Certificate in use'+(d.not_after?' · expires '+d.not_after:'')+(d.names&&d.names.length?'<br><span style="color:var(--text-dim)">Names: '+d.names.join(', ')+'</span>':'');
+            showAtakBanner(d.atak_trust&&d.atak_trust.ok===false?d.atak_trust.reason:'');
         }else{
+            showAtakBanner('');
             el.style.color='var(--text-dim)';
             el.textContent='No custom certificate uploaded yet.';
         }
@@ -639,7 +649,7 @@ async function applyCustomCert(){
         if(d.success){
             status.style.color='var(--green)';
             var w=(d.warnings&&d.warnings.length)?' ⚠ '+d.warnings.join(' '):'';
-            status.innerHTML='✓ '+(d.message||'Applied.')+w;
+            status.textContent='✓ '+(d.message||'Applied.')+w;
             btn.disabled=false;btn.textContent='Validate & Apply';
             loadCustomCertInfo();
         }else{
