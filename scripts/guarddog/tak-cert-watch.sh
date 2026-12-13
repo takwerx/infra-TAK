@@ -169,14 +169,27 @@ _ATAK_FLAG="/var/lib/takguard/atak_chain_alert"
 
 _atak_verify() {
   # $1 roots file, $2 leaf, $3 other certificates (may be empty)
-  local _out
-  if [ -s "$3" ]; then
-    _out=$(openssl verify -CAfile "$1" -partial_chain -untrusted "$3" "$2" 2>&1)
-    case "$_out" in *sage:*) _out=$(openssl verify -CAfile "$1" -untrusted "$3" "$2" 2>&1) ;; esac
-  else
-    _out=$(openssl verify -CAfile "$1" -partial_chain "$2" 2>&1)
-    case "$_out" in *sage:*) _out=$(openssl verify -CAfile "$1" "$2" 2>&1) ;; esac
-  fi
+  # Debian/Ubuntu openssl reads the system store (/etc/ssl/certs) even with -CAfile, so a
+  # DigiCert G5 chain would pass there: switch the system store off. OpenSSL 3 and 4 know
+  # -no-CApath -no-CAstore; older openssl and LibreSSL may know fewer options, so try the
+  # shorter sets when openssl answers with its usage text. -partial_chain: ATAK also trusts
+  # one intermediate as an anchor; LibreSSL has no -partial_chain.
+  local _out _off _part
+  for _off in "-no-CApath -no-CAstore" "-no-CApath" ""; do
+    for _part in "-partial_chain" ""; do
+      if [ -s "$3" ]; then
+        # shellcheck disable=SC2086
+        _out=$(openssl verify -CAfile "$1" $_off $_part -untrusted "$3" "$2" 2>&1)
+      else
+        # shellcheck disable=SC2086
+        _out=$(openssl verify -CAfile "$1" $_off $_part "$2" 2>&1)
+      fi
+      case "$_out" in
+        *sage:*|*nknown\ option*|*nrecognized\ option*|*nvalid\ option*) ;;
+        *) printf '%s' "$_out"; return 0 ;;
+      esac
+    done
+  done
   printf '%s' "$_out"
 }
 

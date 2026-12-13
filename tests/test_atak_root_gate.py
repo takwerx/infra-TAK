@@ -331,6 +331,47 @@ def test_real_g2_chain_is_already_trusted():
     assert res['ok'] and res['added'] == [] and res['repaired_pem'] is None
 
 
+class _Run:
+    def __init__(self, rc=0, out=''):
+        self.returncode, self.stdout, self.stderr = rc, out, ''
+
+
+def test_verify_turns_the_system_store_off(monkeypatch):
+    """Debian/Ubuntu openssl reads /etc/ssl/certs even with -CAfile, and that store holds
+    DigiCert Root G5: without these options the CORAZ chain passed on Ubuntu (found on the
+    ARM test host, ops #2170)."""
+    seen = []
+
+    def fake(cmd, **kw):
+        seen.append(cmd)
+        return _Run(0, 'x.pem: OK')
+    monkeypatch.setattr(atak_trust.subprocess, 'run', fake)
+    ok, _ = atak_trust._verify('LEAF', '', '/tmp/roots.pem')
+    assert ok and len(seen) == 1
+    assert '-no-CApath' in seen[0] and '-no-CAstore' in seen[0] and '-partial_chain' in seen[0]
+
+
+def test_verify_falls_back_for_an_openssl_that_lacks_an_option(monkeypatch):
+    """OpenSSL 1.1.1 has no -no-CAstore, LibreSSL has no -partial_chain: retry, shorter."""
+    seen = []
+
+    def fake(cmd, **kw):
+        seen.append(cmd)
+        if '-no-CAstore' in cmd or '-partial_chain' in cmd:
+            return _Run(1, 'Usage: verify [options]\nunknown option')
+        return _Run(0, 'x.pem: OK')
+    monkeypatch.setattr(atak_trust.subprocess, 'run', fake)
+    ok, _ = atak_trust._verify('LEAF', '', '/tmp/roots.pem')
+    assert ok
+    assert '-no-CApath' in seen[-1] and '-no-CAstore' not in seen[-1] and '-partial_chain' not in seen[-1]
+
+
+def test_guarddog_script_turns_the_system_store_off():
+    text = SCRIPT.read_text()
+    block = text[text.index('_atak_verify() {'):text.index('ATAK_ROOTS_EOF')]
+    assert '-no-CApath -no-CAstore' in block
+
+
 # ---------------------------------------------------------------- W2: upload route wiring
 
 def _validate_ns(check_result):

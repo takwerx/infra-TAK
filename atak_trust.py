@@ -130,31 +130,50 @@ def _write_tmp(text):
     return path
 
 
+# Option sets tried in order. Debian/Ubuntu openssl reads /etc/ssl/certs (the system store)
+# even when -CAfile is given, so a DigiCert G5 chain would pass there: the gate must turn the
+# system store off. OpenSSL 3 and 4 know -no-CApath and -no-CAstore; OpenSSL 1.1.1 and
+# LibreSSL know only some of them; the last set is the bare command.
+_STORE_OFF_SETS = (['-no-CApath', '-no-CAstore'], ['-no-CApath'], [])
+_PARTIAL_SETS = (['-partial_chain'], [])
+
+
+def _is_usage(text):
+    t = (text or '').lower()
+    return 'usage:' in t or 'unknown option' in t or 'unrecognized option' in t or 'invalid option' in t
+
+
 def _verify(leaf_pem, untrusted_pem, cafile, at_time=None):
     """Run `openssl verify` against the ATAK roots only. Returns (ok, error_text).
-    No system store is read: with -CAfile given, openssl loads no default locations.
+    The system store is switched off (see _STORE_OFF_SETS).
     -partial_chain: ATAK also trusts one intermediate (DigiCert EV RSA CA G2) as an
     anchor, the way Java's PKIX trust anchors work."""
     paths = []
     try:
         leaf_p = _write_tmp(leaf_pem)
         paths.append(leaf_p)
-        cmd = ['openssl', 'verify', '-CAfile', cafile, '-partial_chain']
+        un_p = None
         if untrusted_pem:
             un_p = _write_tmp(untrusted_pem)
             paths.append(un_p)
-            cmd += ['-untrusted', un_p]
-        if at_time is not None:
-            cmd += ['-attime', str(int(at_time))]
-        cmd.append(leaf_p)
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=OPENSSL_TIMEOUT)
-        text = ((r.stdout or '') + (r.stderr or '')).strip()
-        if 'usage:' in text.lower() and '-partial_chain' in cmd:
-            # LibreSSL (macOS) has no -partial_chain. Retry without it: only a chain
-            # that ends at the EV RSA CA G2 intermediate is then judged too strictly.
-            cmd.remove('-partial_chain')
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=OPENSSL_TIMEOUT)
-            text = ((r.stdout or '') + (r.stderr or '')).strip()
+        r = None
+        text = ''
+        done = False
+        for off in _STORE_OFF_SETS:
+            for part in _PARTIAL_SETS:
+                cmd = ['openssl', 'verify', '-CAfile', cafile] + off + part
+                if un_p:
+                    cmd += ['-untrusted', un_p]
+                if at_time is not None:
+                    cmd += ['-attime', str(int(at_time))]
+                cmd.append(leaf_p)
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=OPENSSL_TIMEOUT)
+                text = ((r.stdout or '') + (r.stderr or '')).strip()
+                if not _is_usage(text):
+                    done = True
+                    break
+            if done:
+                break
         # Old openssl (1.0.x, LibreSSL) can exit 0 on a failed verify: read the text too.
         ok = r.returncode == 0 and text.endswith(': OK') and 'error' not in text
         return ok, text
