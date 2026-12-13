@@ -41267,6 +41267,24 @@ def _extract_cert_names(cert_file):
     return names
 
 
+def _atak_chain_check(chain_pem, at_time=None):
+    """Would ATAK accept this chain on 8446? (ops #2170, W2)
+
+    ATAK 5.6 to 5.9 checks the 8446 enrollment certificate only against its own bundled
+    root list, never the Android store. Thin wrapper over atak_trust.check_chain: returns
+    {ok, root_subject, repaired_pem, added[], reason}. A pin failure or missing helper
+    returns ok=None ("gate unavailable"): the caller shows no verdict, it never blocks."""
+    try:
+        import atak_trust
+        return atak_trust.check_chain(chain_pem, at_time=at_time)
+    except Exception as e:  # PinError, missing openssl, unreadable data: gate off, not a verdict
+        # The detail goes to the console log only: the reason is shown to the operator.
+        print(f"[atak-trust] check unavailable: {str(e)[:200]}", flush=True)
+        return {'ok': None, 'root_subject': '', 'repaired_pem': None, 'added': [],
+                'reason': 'The ATAK trust check is not available on this host. See the console log.',
+                'unavailable': True}
+
+
 def _validate_custom_cert(cert_pem, key_pem, settings):
     """Validate an uploaded full-chain cert + private key for use as Caddy's TLS cert.
 
@@ -41345,6 +41363,21 @@ def _validate_custom_cert(cert_pem, key_pem, settings):
                 'Only one certificate in the file (no intermediate chain). If your CA issues via '
                 'an intermediate, clients may not trust it — upload the full-chain PEM (leaf + intermediates).')
 
+        # ops #2170 W2: ATAK trusts only its own root list on 8446. Repair with a known cross
+        # certificate when one closes the gap; otherwise warn (never reject: some sites
+        # serve only browsers or iTAK).
+        at = _atak_chain_check(cert_pem)
+        result['atak_trust'] = {'ok': at.get('ok'), 'root': at.get('root_subject') or '',
+                                'repaired': bool(at.get('repaired_pem')),
+                                'reason': at.get('reason') or ''}
+        if at.get('repaired_pem'):
+            result['repaired_pem'] = at['repaired_pem']
+            result['warnings'].append(
+                "Added DigiCert's cross-signed G5 root so ATAK can verify this certificate.")
+        elif at.get('ok') is False:
+            result['atak_warning'] = at.get('reason') or 'ATAK will not trust this certificate chain.'
+            result['warnings'].append(result['atak_warning'])
+
         result['ok'] = True
         return result
     finally:
@@ -41392,7 +41425,8 @@ def caddy_custom_cert():
     try:
         os.makedirs(os.path.dirname(cert_path), exist_ok=True)
         with open(cert_path, 'w') as fh:
-            fh.write(cert_pem.strip() + '\n')
+            # ops #2170: the chain with ATAK's missing root added, when W2 could repair it.
+            fh.write((v.get('repaired_pem') or cert_pem).strip() + '\n')
         os.chmod(cert_path, 0o600)
         with open(key_path, 'w') as fh:
             fh.write(key_pem.strip() + '\n')
@@ -41454,7 +41488,8 @@ def caddy_custom_cert():
     except Exception:
         pass
 
-    return jsonify({'success': True, 'message': msg, 'warnings': v['warnings'], 'not_after': v['not_after']})
+    return jsonify({'success': True, 'message': msg, 'warnings': v['warnings'], 'not_after': v['not_after'],
+                    'atak_trust': v.get('atak_trust'), 'atak_warning': v.get('atak_warning')})
 
 
 def _rewire_8446_after_acme_flip():
@@ -41674,6 +41709,16 @@ def caddy_custom_cert_info():
                             capture_output=True, text=True, timeout=10)
         info['not_after'] = ((ed.stdout or '').strip().split('=', 1)[-1].strip() or None)
         info['names'] = sorted(_extract_cert_names(cert_path))
+        # ops #2170 W2: would ATAK accept the stored chain on 8446? ok is null when the
+        # check could not run (the page shows no banner then).
+        try:
+            with open(cert_path) as fh:
+                at = _atak_chain_check(fh.read())
+            info['atak_trust'] = {'ok': at.get('ok'), 'root': at.get('root_subject') or '',
+                                  'repaired': bool(at.get('repaired_pem')),
+                                  'reason': at.get('reason') or ''}
+        except OSError:
+            info['atak_trust'] = {'ok': None, 'root': '', 'repaired': False, 'reason': ''}
     return jsonify(info)
 
 def _authentik_sync_all_domain_refs(fqdn, settings, plog=None):
@@ -51113,6 +51158,65 @@ def _startup_heal_coreconfig_owner(plog=None, stat=None, getpwnam=None, chown=No
     return True
 
 
+def _chain_missing_from_keystore(source_pem, keystore_listing):
+    """ops #2170 W4: sha256 of every certificate in `source_pem` that the keystore listing
+    (`keytool -list -rfc` output) does not hold. Empty list = the keystore carries the whole
+    chain. The old heal compared only the leaf, so a change to the chain alone (a cross
+    certificate added, as on CORAZ) never counted as drift.
+
+    A subset test, not equality: order and extra certificates in the keystore never count.
+    Equality could make a harmless difference restart TAK on every console start."""
+    try:
+        import atak_trust
+        want = atak_trust.chain_fingerprints(source_pem)
+        have = set(atak_trust.chain_fingerprints(keystore_listing))
+    except Exception:
+        return []   # cannot tell: keep the old leaf-only behaviour
+    if not want or not have:
+        return []
+    return [fp for fp in want if fp not in have]
+
+
+def _atak_heal_custom_chain(cert_path, log):
+    """ops #2170 W4, custom mode: when ATAK would reject the stored chain and a known cross
+    certificate repairs it, write the repaired chain (old file kept as <name>.bak-<ts>) and
+    give Caddy the new copy. Returns True when the file was rewritten.
+
+    Idempotent: a repaired chain verifies, so the next call finds nothing to do and leaves
+    no second backup. A chain nothing can repair is left alone (Guard Dog alerts on it).
+    Does NOT touch TAK: the caller's keystore compare decides about the one restart."""
+    try:
+        old = _read_own_or_priv(cert_path)
+        if isinstance(old, bytes):
+            old = old.decode('utf-8', 'replace')
+        at = _atak_chain_check(old)
+        fixed = at.get('repaired_pem')
+        if not fixed:
+            return False
+        bak = f"{cert_path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+        with open(bak, 'w') as fh:
+            fh.write(old)
+        os.chmod(bak, 0o600)
+        tmp = f"{cert_path}.tmp-atak"
+        with open(tmp, 'w') as fh:
+            fh.write(fixed.strip() + '\n')
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, cert_path)
+        log(f"ATAK trust heal: added {', '.join(at.get('added') or [])} to the custom certificate chain "
+            f"(old file kept as {os.path.basename(bak)})")
+    except Exception as e:
+        log(f"ATAK trust heal: not applied ({e})")
+        return False
+    try:
+        _sync_custom_cert_for_caddy()
+        ok, detail = _caddy_reload_checked(timeout=60)
+        log('ATAK trust heal: Caddy reloaded with the repaired chain' if ok
+            else f'ATAK trust heal: Caddy reload failed ({str(detail)[:200]})')
+    except Exception as e:
+        log(f"ATAK trust heal: Caddy sync failed ({e})")
+    return True
+
+
 def _selfheal_takserver_le_cert(plog=None):
     """v0.9.44: re-sync TAK Server's 8446 Let's Encrypt cert when it has drifted from
     Caddy's current cert.
@@ -51176,6 +51280,8 @@ def _selfheal_takserver_le_cert(plog=None):
             cert_crt, _ = _custom_cert_paths()
             if not os.path.exists(cert_crt):
                 return
+            # ops #2170 W4: repair a stored chain that ATAK would reject, before the compare.
+            _atak_heal_custom_chain(cert_crt, _log)
         else:
             _src = f'{_caddy_acme_cert_base(host)}/{host}/{host}.crt'
             _cc = subprocess.run(_sudo_wrap(['cat', _src]), capture_output=True, timeout=15)
@@ -51194,6 +51300,7 @@ def _selfheal_takserver_le_cert(plog=None):
                 shell=True, capture_output=True, text=True, timeout=15).stdout.strip()
             tak_fp = ''
             tak_expired = True
+            tak_listing = ''     # ops #2170: the keystore's whole chain, for the chain compare
             if _tak_is_container():
                 # v10.2.13: container hosts have no Java — keytool lives only in the TAK
                 # image — so the host-side keytool below always came back empty, the
@@ -51213,6 +51320,7 @@ def _selfheal_takserver_le_cert(plog=None):
                                 '-keystore', jks]),
                     capture_output=True, text=True, timeout=30, input=(cert_pass or '') + '\n')
                 if _kr.returncode == 0 and _kr.stdout:
+                    tak_listing = _kr.stdout
                     tak_fp = subprocess.run(
                         ['openssl', 'x509', '-noout', '-fingerprint', '-sha256'],
                         input=_kr.stdout, capture_output=True, text=True, timeout=15).stdout.strip()
@@ -51232,14 +51340,30 @@ def _selfheal_takserver_le_cert(plog=None):
                                 '-keystore', jks]),
                     capture_output=True, text=True, timeout=30, input=(cert_pass or '') + '\n')
                 if _kr.returncode == 0 and _kr.stdout:
+                    tak_listing = _kr.stdout
                     tak_fp = subprocess.run(
                         ['openssl', 'x509', '-noout', '-fingerprint', '-sha256'],
                         input=_kr.stdout, capture_output=True, text=True, timeout=15).stdout.strip()
                     tak_expired = subprocess.run(
                         ['openssl', 'x509', '-checkend', '0', '-noout'],
                         input=_kr.stdout, capture_output=True, text=True, timeout=15).returncode != 0
-            if caddy_fp and tak_fp and caddy_fp == tak_fp and not tak_expired:
+            # ops #2170 W4: the leaf can match while the chain differs (a cross certificate was
+            # added). Custom mode only: LE renewals change the leaf too, and the fewer boxes
+            # this can restart, the better. Subset test, so it can never loop.
+            chain_missing = []
+            if (settings.get('ssl_mode') or '') == 'custom' and tak_listing:
+                try:
+                    _stored = _read_own_or_priv(cert_crt) or ''
+                    if isinstance(_stored, bytes):
+                        _stored = _stored.decode('utf-8', 'replace')
+                    chain_missing = _chain_missing_from_keystore(_stored, tak_listing)
+                except Exception:
+                    chain_missing = []
+            if caddy_fp and tak_fp and caddy_fp == tak_fp and not tak_expired and not chain_missing:
                 return True  # keystore already matches Caddy and is valid — nothing to do
+            if chain_missing:
+                _log(f'takserver LE-cert self-heal: the 8446 keystore lacks {len(chain_missing)} certificate(s) '
+                     f'of the stored chain (leaf matches) — re-importing the whole chain')
             _log('takserver LE-cert self-heal: 8446 keystore cert stale/expired vs Caddy '
                  '— re-syncing and restarting TAK Server...')
             return install_le_cert_on_8446(host, _log, wait_for_cert=False)
