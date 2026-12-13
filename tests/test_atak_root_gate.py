@@ -220,6 +220,35 @@ def test_loader_refuses_a_file_that_does_not_match_its_pin(tmp_path):
     assert res['ok'] is None and res['unavailable'] and not res['repaired_pem']
 
 
+def test_split_certs_is_linear_on_hostile_input():
+    """CodeQL (ops #2170): the old regex was polynomial on many tabs. 200 KB must be instant."""
+    import time
+    hostile = '-----BEGIN CERTIFICATE-----' + '\t' * 200000
+    t = time.time()
+    assert atak_trust.split_certs(hostile) == []
+    assert time.time() - t < 1.0
+
+
+def test_unavailable_reason_has_no_exception_text(tmp_path):
+    """The reason is shown to the operator: no path or exception text in it."""
+    dst = tmp_path / 'secret-folder-name'
+    shutil.copytree(atak_trust.ROOTS_DIR, dst)
+    victim = next(pathlib.Path(dst).glob('*.pem'))
+    pem = victim.read_text()
+    head, body = pem.split('\n', 1)
+    victim.write_text(head + '\n' + ('B' if body[0] != 'B' else 'C') + body[1:])  # change one DER byte
+    ns = _load(['_atak_chain_check'], {})
+    ns['atak_trust'] = atak_trust
+    real = atak_trust.ROOTS_DIR
+    atak_trust.ROOTS_DIR = str(dst)
+    try:
+        res = ns['_atak_chain_check'](_fixture('g2-public-leaf-intermediate.pem'))
+    finally:
+        atak_trust.ROOTS_DIR = real
+    assert res['ok'] is None
+    assert 'secret-folder-name' not in res['reason'] and 'sha256' not in res['reason']
+
+
 def test_loader_refuses_a_file_with_two_certificates(tmp_path):
     dst = tmp_path / 'roots'
     shutil.copytree(atak_trust.ROOTS_DIR, dst)

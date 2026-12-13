@@ -41277,8 +41277,11 @@ def _atak_chain_check(chain_pem, at_time=None):
         import atak_trust
         return atak_trust.check_chain(chain_pem, at_time=at_time)
     except Exception as e:  # PinError, missing openssl, unreadable data: gate off, not a verdict
+        # The detail goes to the console log only: the reason is shown to the operator.
+        print(f"[atak-trust] check unavailable: {str(e)[:200]}", flush=True)
         return {'ok': None, 'root_subject': '', 'repaired_pem': None, 'added': [],
-                'reason': f'ATAK trust check unavailable: {e}'[:300], 'unavailable': True}
+                'reason': 'The ATAK trust check is not available on this host. See the console log.',
+                'unavailable': True}
 
 
 def _validate_custom_cert(cert_pem, key_pem, settings):

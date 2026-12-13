@@ -33,8 +33,8 @@ MAX_PEM_BYTES = 256 * 1024          # a chain file is a few KB; refuse anything 
 MAX_CHAIN_CERTS = 12
 OPENSSL_TIMEOUT = 20
 
-_CERT_RE = re.compile(
-    r'-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----')
+_BEGIN = '-----BEGIN CERTIFICATE-----'
+_END = '-----END CERTIFICATE-----'
 
 # openssl verify error numbers that mean "the chain ends at a root we do not trust"
 # (2 unable to get issuer, 18 self-signed leaf, 19 self-signed in chain,
@@ -53,11 +53,22 @@ def _to_pem(der):
 
 
 def split_certs(pem_text):
-    """Return the DER bytes of every certificate in a PEM text, in order."""
+    """Return the DER bytes of every certificate in a PEM text, in order.
+    A linear scan (no regular expression: an uploaded file is untrusted input)."""
     out = []
-    for m in _CERT_RE.finditer(pem_text or ''):
+    text = pem_text or ''
+    pos = 0
+    while True:
+        a = text.find(_BEGIN, pos)
+        if a < 0:
+            break
+        b = text.find(_END, a + len(_BEGIN))
+        if b < 0:
+            break
+        body = ''.join(text[a + len(_BEGIN):b].split())
+        pos = b + len(_END)
         try:
-            out.append(base64.b64decode(re.sub(r'\s+', '', m.group(1)), validate=True))
+            out.append(base64.b64decode(body, validate=True))
         except (binascii.Error, ValueError):
             raise ValueError('a certificate in the file is not valid base64')
     return out
@@ -177,8 +188,8 @@ def _verify(leaf_pem, untrusted_pem, cafile, at_time=None):
         # Old openssl (1.0.x, LibreSSL) can exit 0 on a failed verify: read the text too.
         ok = r.returncode == 0 and text.endswith(': OK') and 'error' not in text
         return ok, text
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return False, f'openssl verify did not run: {e}'
+    except (OSError, subprocess.TimeoutExpired):
+        return False, 'openssl verify did not run'
     finally:
         for p in paths:
             try:
@@ -234,8 +245,8 @@ def check_chain(chain_pem, at_time=None, roots_dir=None, cross_dir=None):
         return result
     try:
         ders = split_certs(chain_pem)
-    except ValueError as e:
-        result['reason'] = str(e)
+    except ValueError:
+        result['reason'] = 'A certificate in the file is not valid base64.'
         return result
     if not ders or len(ders) > MAX_CHAIN_CERTS:
         result['reason'] = 'No usable certificate chain found in the file.'
