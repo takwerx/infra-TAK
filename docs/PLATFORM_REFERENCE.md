@@ -256,6 +256,15 @@ Official: keytool takes `-storepass:env NAME` and `-storepass:file FILE` besides
 - The prompts go to stderr, so `keytool -list` output on stdout parses as before.
 - `docker exec` and `docker run` pass stdin only with `-i`. `runuser` and `sudo` pass it as is. `-storepass:file /dev/stdin` was not used: after `runuser` drops to `tak`, re-opening a pipe through /dev/stdin can be refused (assumed, not tested).
 
+## Traccar 6.16: API and OIDC behavior the module depends on (ops #115, infra-TAK #184)
+
+**Source (official):** the Traccar 6.16 Docker image (`traccar/traccar:6.16`), the configuration reference (https://www.traccar.org/configuration-file/) and the API reference (https://www.traccar.org/api-reference/).
+- ✅ verified Dec 13, 2026 on fresh-install Ubuntu 22.04 (domain) and Ubuntu 22.04 arm64 boxes: `GET /api/session` reads only the session cookie. With HTTP Basic auth it answers 404, also for a good login. To check a login, use `GET /api/devices`: 200 for a good login, 401 for a bad one.
+- ✅ verified Dec 13, 2026: with `openid.issuerUrl` set, the web UI answered 500 on our Authentik. Set `openid.authUrl`, `openid.tokenUrl` and `openid.userInfoUrl` instead. With these, the full Authentik login worked, and Traccar still started while Authentik was down.
+- ✅ verified Dec 13, 2026: Traccar refuses a device `uniqueId` that has `/`. OwnTracks HTTP sends `user/device` as the id, so OwnTracks cannot report to Traccar. The module does not offer it.
+- ✅ verified Dec 13, 2026: a position is stored about 3 seconds after the tracker packet is acknowledged. A test must poll `GET /api/positions`, not read it once.
+- ✅ verified Dec 13, 2026: a fresh 6.16 install has `registration` false (`GET /api/server`). The module also sets it off and checks it.
+
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 
 Written for the stack audit (ops #1311, after the 10.4.8 redis crash loop, infra-TAK #759). The rule (maintainer rule, Thu Nov 26, 2026): before a change ships, list the customer states it can meet and prove each on a box that really has that state, with data written by the NEWEST upstream version. This table is the list. The T&E and the update-path matrix (ops #1309, ops #1308) copy rows from it.
