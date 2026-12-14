@@ -2601,7 +2601,10 @@ NETBIRD_DASHBOARD_IMAGE = "netbirdio/dashboard:v2.96.0"
 # ops #1525: 8.10.3 -> 8.12.0 (Nov 22, new minor). 8.12.0 saves its dump in RDB format v17, which 8.10.3 cannot
 # read, and boxes on the floating `alpine` tag already hold it (ops #1306). Pinning 8.12.0 ends that mismatch.
 # Rollback of this pin is one-way for a box that already ran 8.12.0: the direction checks leave it on 8.12.0.
-AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.12.0-alpine'
+# ops #2198: 8.12.0 -> 8.12.2 (Dec 7), same minor line, RDB format stays v17. 8.12.1: a TLS handshake hang over
+# 1024 connections. 8.12.2: four security fixes (Lua debugger across ACL users, Sentinel config injection, ACL
+# commands as `default` after a user delete, a Vector Set JSON crash); we use none of those features.
+AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.12.2-alpine'
 # ops #819: 0.82.0 -> 0.82.1 (Nov 10): the account id is enforced on a proxy update (an account-scope
 # check). No config or store change. Rollback: re-pin the dev server image to 0.82.0.
 # ops #1088: 0.83.2 / v2.98.0 UNDER TRIAL on dev (T&E only, not promoted). 0.83.0 moves a peer's
@@ -72742,7 +72745,7 @@ WEBODM_OVERLAY_REF = 'v0.8.9'
 WEBODM_OVERLAY_SHA = '3f0efb383a9f1bd022eac15ac4b3da83e643fccc'  # commit of tag v0.8.9 (was the default branch's tip)
 WEBODM_IMAGES = {
     'wo_db':      'webodm/webodm_db:18@sha256:6d43e32ec24c388c5d5975bf6462d21abd6959af3c43d146a2473c1db4d5019c',
-    'wo_broker':  'redis:8.12.0-alpine',   # ops #1525: same release as AUTHENTIK_REDIS_IMAGE
+    'wo_broker':  'redis:8.12.2-alpine',   # ops #1525, #2198: same release as AUTHENTIK_REDIS_IMAGE
     'wo_webapp':  'webodm/webodm_webapp:' + WEBODM_VERSION,
     'wo_worker':  'webodm/webodm_webapp:' + WEBODM_VERSION,
     'wo_nodeodm': 'webodm/nodeodx:2.4.0',

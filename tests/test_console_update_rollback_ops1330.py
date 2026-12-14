@@ -208,7 +208,7 @@ NEW_APP = ('NODERED_IMAGE = "nodered/node-red:5.0.1"\n'
            'NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.84.0"\n'
            'WEBODM_VERSION = \'4.0.1\'   # same in both\n'
            'MEDIAMTX_EDITOR_REF = "v2.1.17"\n'
-           "AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.12.0-alpine'\n")
+           "AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.12.2-alpine'\n")
 
 
 def _git(cwd, *args, check=True):
@@ -308,7 +308,7 @@ def _route(repo, record, editor='ok', channel='main', lacks_hashing=True, atlas_
         'NETBIRD_SERVER_DEV_IMAGE': 'netbirdio/netbird-server:0.84.0',
         'WEBODM_VERSION': '4.0.1',
         'MEDIAMTX_EDITOR_REF': 'v2.1.17',
-        'AUTHENTIK_REDIS_IMAGE': 'docker.io/library/redis:8.12.0-alpine',   # ops #1525
+        'AUTHENTIK_REDIS_IMAGE': 'docker.io/library/redis:8.12.2-alpine',   # ops #1525, #2198
         # what Docker says the redis ran (REDIS_VERSION); '' = not on this box
         '_authentik_redis_seen_version': lambda image: state.get('redis_seen', ''),
         # ops #1468: does infra-TAK route /print-api on this box today (the top-level snippet lines)
@@ -612,7 +612,7 @@ def test_the_console_page_shows_the_note_and_the_rollback_notice():
 # --------------------------------------------------------------------------- #
 
 PIN = 'docker.io/library/redis:8.10.3-alpine'          # what the OLDER release (v10.4.8) pins
-NOW_PIN = 'docker.io/library/redis:8.12.0-alpine'      # what this console pins (ops #1525)
+NOW_PIN = 'docker.io/library/redis:8.12.2-alpine'      # what this console pins (ops #1525, #2198)
 
 
 def _hazard(ref_has_guard, image, seen, label='Version v10.4.8-alpha', older_pin=PIN):
@@ -623,7 +623,7 @@ def _hazard(ref_has_guard, image, seen, label='Version v10.4.8-alpha', older_pin
 
 
 def test_the_warning_compares_with_the_older_releases_pin_not_this_ones():
-    """ops #1525: this console pins 8.12.0, so a floating tag that ran 8.12.0 is "not newer than
+    """ops #1525: this console pins 8.12.2, so a floating tag that ran 8.12.0 is "not newer than
     the pin" here. v10.4.8 still sets it back to 8.10.3, which cannot read what 8.12.0 saved, so the
     warning must come, and it must name 8.10.3, the version that release sets."""
     msg = _hazard(False, 'redis:alpine', '8.12.0')
@@ -631,7 +631,7 @@ def test_the_warning_compares_with_the_older_releases_pin_not_this_ones():
     # an older release that pins the same version this console does breaks nothing
     assert _hazard(False, 'redis:alpine', '8.12.0', older_pin=NOW_PIN) == ''
     # git cannot say what the older release pins: fall back to this console's pin, never crash
-    assert _hazard(False, 'redis:alpine', '8.14.0', older_pin='').count('8.12.0-alpine') == 1
+    assert _hazard(False, 'redis:alpine', '8.14.0', older_pin='').count('8.12.2-alpine') == 1
 
 
 @pytest.mark.parametrize('image', ['redis:alpine', 'docker.io/library/redis:alpine', 'redis', 'redis:latest',
