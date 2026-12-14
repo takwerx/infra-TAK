@@ -58501,6 +58501,10 @@ def mediamtx_uninstall():
             subprocess.run(_sudo_wrap(['rm', '-f', f]), capture_output=True)  # v10.0.5 non-root: root-owned
         if os.path.exists('/opt/mediamtx-webeditor'):
             subprocess.run(_sudo_wrap(['rm', '-rf', '/opt/mediamtx-webeditor']), capture_output=True)
+        # ops #2204: the editor's Python packages (9.9 MB) are made by the deploy and are not
+        # inside the editor dir. Local only: a split (remote) MediaMTX host never gets this dir.
+        # `rm -rf` on a missing path is a no-op, so a box that never had it, or a repeat, is safe.
+        subprocess.run(_sudo_wrap(['rm', '-rf', _MEDIAMTX_EDITOR_PYLIB]), capture_output=True)
         # ops #1933: the private copy of the custom certificate and its key
         subprocess.run(_sudo_wrap(['rm', '-rf', _MEDIAMTX_CUSTOM_CERT_DIR]), capture_output=True)
         subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True)
