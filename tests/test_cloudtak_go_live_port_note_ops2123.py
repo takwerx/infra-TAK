@@ -71,10 +71,10 @@ def _note(tmp_path, yml=YES, version='14.10.0', remote=False, domain='video.exam
     # _cloudtak_webrtc_wanted calls _cloudtak_webrtc_remote_video and reads CLOUDTAK_REMOTE_GOLIVE_KEY (PR 1056):
     # leave either out and the call raises NameError, the note code returns '' and every row below goes quiet.
     exec(compile(_cut('CLOUDTAK_GOLIVE_MIN_VERSION', 'CLOUDTAK_WEBRTC_ICE_PORT', 'CLOUDTAK_WEBRTC_ICE_PORT_ALT',
-                      'CLOUDTAK_STANDALONE_MEDIAMTX_YML', 'CLOUDTAK_GO_LIVE_PORT_NOTE', 'CLOUDTAK_REMOTE_GOLIVE_KEY',
-                      '_cloudtak_tree_version', '_cloudtak_webrtc_local_video', '_cloudtak_webrtc_remote_video',
-                      '_cloudtak_standalone_webrtc_on', '_cloudtak_webrtc_ice_port', '_cloudtak_webrtc_wanted',
-                      '_cloudtak_go_live_port_note'),
+                      'CLOUDTAK_STANDALONE_MEDIAMTX_YML', 'CLOUDTAK_GO_LIVE_PORT_NOTE',
+                      '_cloudtak_tree_version', '_cloudtak_webrtc_local_video', '_cloudtak_standalone_webrtc_on',
+                      '_cloudtak_webrtc_remote_video', 'CLOUDTAK_REMOTE_GOLIVE_KEY',
+                      '_cloudtak_webrtc_ice_port', '_cloudtak_webrtc_wanted', '_cloudtak_go_live_port_note'),
                    'app.py', 'exec'), ns)
     ns['CLOUDTAK_STANDALONE_MEDIAMTX_YML'] = str(sa)
     settings = {'fqdn': 'example.net'}
