@@ -763,7 +763,7 @@ def test_cert_watch_keeps_the_keystore_password_out_of_argv(tmp_path, container)
 
 def test_cert_watch_and_remote_db_watch_sources_have_no_password_on_a_command_line():
     assert '-storepass "$CERT_PASS"' not in CERT_WATCH
-    assert CERT_WATCH.count('_kt_pass -') == 2
+    assert CERT_WATCH.count('_kt_pass -') == 3   # list, exportcert, + the ops #2170 chain list
     assert "PGPASSWORD='" not in REMOTEDB_AUTH
     assert REMOTEDB_AUTH.count('| $SSH_CMD "$PSQL_REMOTE"') == 2
 

@@ -256,6 +256,15 @@ Official: keytool takes `-storepass:env NAME` and `-storepass:file FILE` besides
 - The prompts go to stderr, so `keytool -list` output on stdout parses as before.
 - `docker exec` and `docker run` pass stdin only with `-i`. `runuser` and `sudo` pass it as is. `-storepass:file /dev/stdin` was not used: after `runuser` drops to `tak`, re-opening a pipe through /dev/stdin can be refused (assumed, not tested).
 
+## ATAK: the 8446 enrollment certificate is checked against ATAK's own root list (ops #2170)
+
+Official: none found. This comes from reading the ATAK-CIV APKs and one enrollment run. ✅ verified Sun Dec 13, 2026 (APKs read on the dev Mac; enrollment through `tak-dev-emu` against test12 in infra-TAK 10.4.15-alpha, branch `claude/issue-2170`).
+- ATAK 5.6.0.23, 5.7.0.14, 5.8.0.10 and 5.9.0.4 ship `assets/certs/cert_catalog.json` with 11 roots (5 public, 6 DoD). The list is the same in all four. takkernel `CertificateManagerBase` loads it as the trust manager for the enrollment connection. The Android system store is not used: a phone with "DigiCert TLS RSA4096 Root G5" enabled still failed (a real customer box, Dec 10 to 13, 2026).
+- The public roots: DigiCert Global Root CA, DigiCert Global Root G2, DigiCert High Assurance EV Root CA, DigiCert EV RSA CA G2 (an intermediate, trusted as an anchor), ISRG Root X1. A chain that ends at DigiCert TLS RSA4096 Root G5 fails before the phone sends a request, so `takserver-api.log` has no `nio-8446` line.
+- A cross certificate closes the gap: "DigiCert TLS RSA4096 Root G5" signed by "DigiCert Global Root CA" (valid to 2031-11-09). Append it to the served chain and the same phone enrolls.
+- `openssl verify -CAfile roots.pem` is a faithful check only with the system store switched off. Debian and Ubuntu openssl also read `/etc/ssl/certs` (which has G5), so a G5 chain passes there. Use `-no-CApath -no-CAstore`. OpenSSL 1.1.1 and LibreSSL lack some of these options, so fall back (usage error text) to fewer options. RHEL showed no such bug (its hashed-link directory is empty).
+- `-partial_chain` is needed for the intermediate anchor and is absent in LibreSSL. Old openssl can exit 0 on a failed verify: also require the output to end with `: OK`. `-fingerprint` together with `-ext` fails on OpenSSL 4.1. macOS has no `timeout`.
+
 ## Traccar 6.16: API and OIDC behavior the module depends on (ops #115, infra-TAK #184)
 
 **Source (official):** the Traccar 6.16 Docker image (`traccar/traccar:6.16`), the configuration reference (https://www.traccar.org/configuration-file/) and the API reference (https://www.traccar.org/api-reference/).
