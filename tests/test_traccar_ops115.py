@@ -326,6 +326,35 @@ def test_backup_is_mode_600_and_keeps_three():
     assert re.search(r'\[:?-?3\]|\[3:\]|\[-3:\]', body)
 
 
+def test_backup_streams_pg_dump_into_a_file_the_console_owns(tmp_path, monkeypatch):
+    """Found on a box (ops #115): `docker cp` made a root-owned dump and the non-root console could
+    not chmod it, so every Update failed. The dump now streams into our own mode-600 file."""
+    monkeypatch.setattr(T, 'TRACCAR_DIR', str(tmp_path))
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        assert 'cp' not in argv, 'no docker cp: it creates a root-owned file'
+        kw['stdout'].write(b'PGDMP-fake')
+        return type('R', (), {'returncode': 0, 'stderr': b''})()
+    monkeypatch.setattr(T.subprocess, 'run', fake_run)
+    log = []
+    T._backup({'_sudo_wrap': lambda a: ['sudo'] + a}, log.append)
+    dumps = list((tmp_path / 'backups').glob('traccar-*.dump'))
+    assert len(dumps) == 1 and dumps[0].read_bytes() == b'PGDMP-fake'
+    assert stat.S_IMODE(dumps[0].stat().st_mode) == 0o600
+    assert 'pg_dump' in calls[0] and '-Fc' in calls[0]
+
+
+def test_backup_failure_leaves_no_empty_dump(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, 'TRACCAR_DIR', str(tmp_path))
+    monkeypatch.setattr(T.subprocess, 'run',
+                        lambda argv, **kw: type('R', (), {'returncode': 1, 'stderr': b'no such container'})())
+    with pytest.raises(RuntimeError, match='database backup failed'):
+        T._backup({'_sudo_wrap': lambda a: a}, lambda m: None)
+    assert not list((tmp_path / 'backups').glob('*.dump'))
+
+
 # ── wiring in the rest of the tree ───────────────────────────────────────────────
 
 def test_broker_allowlists_the_traccar_dir():

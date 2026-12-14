@@ -579,18 +579,27 @@ def _backup(ctx, plog):
     os.makedirs(bdir, mode=0o700, exist_ok=True)
     os.chmod(bdir, 0o700)
     stamp = time.strftime('%Y%m%d-%H%M%S')
-    inside = '/tmp/traccar-backup.dump'
     dest = os.path.join(bdir, f'traccar-{stamp}.dump')
-    sh = f'umask 077; pg_dump -U {DB_USER} -d {DB_NAME} -Fc > {inside}'
-    wrap = ctx['_sudo_wrap']
-    r = subprocess.run(wrap(['docker', 'exec', DB_CONTAINER, 'sh', '-c', sh]), capture_output=True, text=True, timeout=1800)
-    if r.returncode != 0:
-        raise RuntimeError('database backup failed: ' + (r.stderr or '')[-200:])
-    r = subprocess.run(wrap(['docker', 'cp', f'{DB_CONTAINER}:{inside}', dest]), capture_output=True, text=True, timeout=600)
-    subprocess.run(wrap(['docker', 'exec', DB_CONTAINER, 'rm', '-f', inside]), capture_output=True, timeout=30)
-    if r.returncode != 0 or not os.path.exists(dest) or os.path.getsize(dest) == 0:
-        raise RuntimeError('database backup could not be copied out: ' + (r.stderr or '')[-200:])
-    os.chmod(dest, 0o600)
+    # pg_dump streams to OUR file: the file belongs to the console user from the start and is mode 600.
+    # (docker cp made a root-owned file; the console, which is not root, then could not chmod it.)
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            r = subprocess.run(ctx['_sudo_wrap'](['docker', 'exec', DB_CONTAINER, 'pg_dump', '-U', DB_USER,
+                                                  '-d', DB_NAME, '-Fc']),
+                               stdout=out, stderr=subprocess.PIPE, timeout=1800)
+    except Exception:
+        try:
+            os.unlink(dest)
+        except OSError:
+            pass
+        raise
+    if r.returncode != 0 or os.path.getsize(dest) == 0:
+        try:
+            os.unlink(dest)
+        except OSError:
+            pass
+        raise RuntimeError('database backup failed: ' + (r.stderr or b'').decode('utf-8', 'replace')[-200:])
     dumps = sorted(f for f in os.listdir(bdir) if f.startswith('traccar-') and f.endswith('.dump'))
     for old in dumps[:-3]:
         try:
