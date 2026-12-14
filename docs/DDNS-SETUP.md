@@ -41,6 +41,13 @@ and internal port:
 | UDP | 5000 | MeshRelay push-to-talk phones — only if you deploy MeshRelay |
 | TCP | 9997 | CloudTAK video control (videos opened from a map marker fail without it) — only if you deploy CloudTAK |
 | TCP | 8449 | ATLAS MDM device channel — only if you deploy ATLAS (tablets enroll here) |
+| TCP | 5027 | Traccar Teltonika tracker protocol — only if you deploy Traccar and tick this brand |
+| TCP | 5023 | Traccar GT06 tracker protocol — only if you deploy Traccar and tick this brand |
+| TCP | 5013 | Traccar H02 tracker protocol — only if you deploy Traccar and tick this brand |
+| TCP | 5004 | Traccar Queclink GL200 tracker protocol — only if you deploy Traccar and tick this brand |
+| TCP | 5020 | Traccar Meitrack tracker protocol — only if you deploy Traccar and tick this brand |
+| TCP | 5011 | Traccar Suntech tracker protocol — only if you deploy Traccar and tick this brand |
+| TCP | 5093 | Traccar Watch tracker protocol — only if you deploy Traccar and tick this brand |
 | TCP | 8448 | EUD Remote Assist device API — only if you deploy Remote Assist |
 | TCP + UDP | 3479 | CoTURN control — only if you deploy Remote Assist |
 | UDP | 50000–50050 | CoTURN relayed media — only if you deploy Remote Assist |

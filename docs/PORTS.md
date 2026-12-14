@@ -26,6 +26,13 @@ Back to the [README](../README.md).
 | TAK Video Restreamer *(when deployed)* | 1935 | RTMP | RTMP publishers |
 | MeshRelay *(when deployed)* | 5000 | UDP | Push-to-talk phones (the dashboard is Caddy-only, behind Authentik; its own web port 8187 listens on 127.0.0.1 only and stays closed in the firewall) |
 | ATLAS MDM *(when deployed)* | 8449 | TLS | Enrolled tablets' device channel (mutual TLS) — the provisioning QR points here |
+| Traccar *(when deployed)* | 5027 | TCP | Teltonika tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
+| Traccar *(when deployed)* | 5023 | TCP | GT06 tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
+| Traccar *(when deployed)* | 5013 | TCP | H02 tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
+| Traccar *(when deployed)* | 5004 | TCP | Queclink GL200 tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
+| Traccar *(when deployed)* | 5020 | TCP | Meitrack tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
+| Traccar *(when deployed)* | 5011 | TCP | Suntech tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
+| Traccar *(when deployed)* | 5093 | TCP | Watch tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
 | EUD Remote Assist *(when deployed)* | 8448 | HTTPS | Device API — the enrolment QR points here |
 | CoTURN — EUD Remote Assist *(when deployed)* | 3479 / 50000–50050 | TCP+UDP / UDP | TURN control / relayed media |
 

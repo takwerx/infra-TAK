@@ -6877,6 +6877,19 @@ def _detect_modules_uncached():
             'route': _mr_desc['route'], 'priority': _mr_desc['priority'], 'conflicts': [],
             'requires_modules': list(_mr_desc.get('requires_modules') or [])}
 
+    # Traccar GPS tracking server — registry-resident (modules/traccar.py), ops #115.
+    _tc_desc = mod_registry.MODULES.get('traccar')
+    if _tc_desc:
+        try:
+            _tc_state = _tc_desc['detect'](mod_registry.get_ctx())
+        except Exception:
+            _tc_state = {}
+        modules['traccar'] = {'name': _tc_desc['name'],
+            'installed': bool(_tc_state.get('installed')), 'running': bool(_tc_state.get('running')),
+            'description': _tc_desc['description'], 'icon': _tc_desc['icon'],
+            'route': _tc_desc['route'], 'priority': _tc_desc['priority'], 'conflicts': [],
+            'requires_modules': list(_tc_desc.get('requires_modules') or [])}
+
     # Wazuh agent — registry-resident (modules/wazuh.py), ops #1421. Installed means the real
     # package is installed (dpkg/rpm), never that a folder exists.
     _wz_desc = mod_registry.MODULES.get('wazuh')
@@ -7617,6 +7630,9 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
     mrm = modules.get('meshrelay', {})
     if mrm.get('installed'):
         parts.append(link('/meshrelay', '<span class="nav-icon" style="font-size:22px;line-height:1;display:block">\U0001F4FB</span><span>MeshRelay</span>', 'MeshRelay'))
+    tcm = modules.get('traccar', {})
+    if tcm.get('installed'):
+        parts.append(link('/traccar', '<span class="nav-icon" style="font-size:22px;line-height:1;display:block">\U0001F4CD</span><span>Traccar</span>', 'Traccar'))
     wzm = modules.get('wazuh', {})
     if wzm.get('installed'):
         parts.append(link('/wazuh', '<img src="/static/logos/wazuh-threat-intelligence.svg" alt="" class="nav-icon" style="height:22px;width:22px;object-fit:contain;display:block"><span>Wazuh agent</span>', 'Wazuh agent'))
@@ -21396,6 +21412,14 @@ def _conn_verify_ports(settings):
             ports.append((8554, 'Video RTSP (TAK Video Restreamer)', True))
         ports.append((8555, 'Video RTSPS (TAK Video Restreamer)', True))
         ports.append((1935, 'Video RTMP (TAK Video Restreamer)', True))
+    # ops #115: Traccar's tracker ports, only the ones the operator ticked (TCP; a connect probe
+    # is meaningful here). Phone apps use 443 and need nothing extra.
+    try:
+        for _tp in (settings.get('traccar_brand_ports') or []) if settings.get('traccar_enabled') else []:
+            if isinstance(_tp, int) and 1024 <= _tp <= 65535:
+                ports.append((_tp, f'Traccar tracker port {_tp} (hardware trackers connect here)', True))
+    except Exception:
+        pass
     try:
         _ct = _get_cloudtak_deployment_config(settings)
         _ct_dir = os.path.expanduser('~/CloudTAK')
@@ -36664,6 +36688,7 @@ _MODULE_UPDATE_ROWS = (
      'TAK Video Restreamer page → Update Now.'),
     ('simulator', 'TAK Simulator', None, False, 'TAK Simulator page → Rebuild Now.'),
     ('meshrelay', 'MeshRelay', None, False, 'MeshRelay page → Update.'),
+    ('traccar', 'Traccar', None, False, 'Traccar page → Update.'),
     # ops #1421 (Security #1422 C10): gated, so it is mailed only for the version infra-TAK pins
     ('wazuh', 'Wazuh agent', None, True, 'Wazuh agent page → Update.'),
     ('wazuh_server', 'Wazuh server', None, True, 'Wazuh server page → Update.'),
@@ -36694,6 +36719,8 @@ def _module_update_info(key):
         return mod_registry.simulator.get_version_info(mod_registry.get_ctx())
     if key == 'meshrelay':
         return mod_registry.meshrelay.get_version_info(mod_registry.get_ctx())
+    if key == 'traccar':
+        return mod_registry.traccar.get_version_info(mod_registry.get_ctx())
     if key == 'wazuh':
         return mod_registry.wazuh.get_version_info(mod_registry.get_ctx())
     if key == 'wazuh_server':
@@ -43114,6 +43141,7 @@ SERVICE_DOMAIN_DEFAULTS = {
     'remote_assist': 'remote',
     'atlas': 'atlas',
     'meshrelay': 'meshrelay',
+    'traccar': 'track',
 }
 
 def _get_service_domain(settings, service_key):
@@ -49841,6 +49869,26 @@ def generate_caddyfile(settings=None):
         lines.append("")
         _emit_alias_redirect(_get_service_alias(settings, 'tak_video_restreamer'), tvr_host)
 
+    tc_mod = modules.get('traccar', {})
+    if tc_mod.get('installed'):
+        # ops #115: Traccar. The web UI keeps its own login (plain accounts, plus Authentik OIDC for
+        # admins inside the app), so there is NO forward_auth wrapper: phone apps cannot answer one.
+        # Phone apps report over HTTPS 443: /osmand (Traccar Client) and /owntracks go to the loopback
+        # protocol ports, so phones need no public port. Everything else is the web UI + WebSocket.
+        tc_host = sd.get('traccar') or _get_service_domain(settings, 'traccar')
+        lines.append(f"# Traccar — GPS tracking server (web UI 8082, phone apps 5055 / 5144, all loopback)")
+        lines.append(f"{tc_host} {{")
+        lines.append(f"    handle_path /osmand* {{")
+        lines.append(f"        reverse_proxy 127.0.0.1:5055")
+        lines.append(f"    }}")
+        lines.append(f"    handle_path /owntracks* {{")
+        lines.append(f"        reverse_proxy 127.0.0.1:5144")
+        lines.append(f"    }}")
+        lines.append(f"    reverse_proxy 127.0.0.1:8082")
+        lines.append(f"}}")
+        lines.append("")
+        _emit_alias_redirect(_get_service_alias(settings, 'traccar'), tc_host)
+
     mr_mod = modules.get('meshrelay', {})
     if mr_mod.get('installed'):
         # ops #973: MeshRelay dashboard. Phones use UDP 5000 only, so the whole HTTP host sits
@@ -53575,6 +53623,8 @@ def get_all_module_versions():
         _set('simulator', lambda: mod_registry.simulator.get_version_info(mod_registry.get_ctx()))
     if modules.get('meshrelay', {}).get('installed'):
         _set('meshrelay', lambda: mod_registry.meshrelay.get_version_info(mod_registry.get_ctx()))
+    if modules.get('traccar', {}).get('installed'):
+        _set('traccar', lambda: mod_registry.traccar.get_version_info(mod_registry.get_ctx()))
     if modules.get('wazuh', {}).get('installed'):
         _set('wazuh', lambda: mod_registry.wazuh.get_version_info(mod_registry.get_ctx()))
     if modules.get('wazuh_server', {}).get('installed'):
@@ -76079,6 +76129,131 @@ def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_fl
     return True
 
 
+def _ensure_authentik_traccar_oidc(settings, web_base, plog=None):
+    """ops #115: OIDC provider + application for the Traccar module (Pattern A: confidential
+    provider, native Traccar login button, no forward_auth in front of the phone-app paths).
+    `web_base` is the public https URL of the Traccar vhost, no trailing slash. Returns
+    (client_id, client_secret, issuer_url), or ('', '', '') when OIDC cannot be set up (no
+    Authentik token, no public https Authentik URL, no flows). Never raises. The secret goes to
+    the caller's mode-600 config file; it is never logged. The application is admin-only: an
+    unlisted slug is denied to everyone but infra-TAK administrators by
+    _ensure_app_access_policies. Traccar calls the issuer from inside its container, so the
+    Authentik URL must be public https with a cert the container trusts."""
+    def log(msg):
+        if plog:
+            plog(msg)
+    import urllib.request as _urlreq
+    empty = ('', '', '')
+    try:
+        ak_token = (_get_authentik_env_value(settings, 'AUTHENTIK_TOKEN') or
+                    _get_authentik_env_value(settings, 'AUTHENTIK_BOOTSTRAP_TOKEN'))
+        ak_public = _get_authentik_base_url(settings)
+        if not ak_token:
+            return empty
+        if not ak_public.startswith('https://') or not str(web_base).startswith('https://'):
+            log('  ⚠ No public https Authentik URL or Traccar URL — Traccar OIDC login skipped')
+            return empty
+        ak_url = _get_authentik_api_url(settings)
+        hdr = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
+
+        def _get(path):
+            return json.loads(_urlreq.urlopen(_urlreq.Request(f'{ak_url}{path}', headers=hdr), timeout=15).read().decode())
+
+        def _send(path, body, method):
+            return _urlreq.urlopen(_urlreq.Request(f'{ak_url}{path}', data=json.dumps(body).encode(),
+                                                   headers=hdr, method=method), timeout=15)
+
+        flow_pk = inv_flow_pk = None
+        for attempt in range(12):
+            try:
+                flows = _get('/api/v3/flows/instances/?designation=authorization&ordering=slug')['results']
+                flow_pk = next((f['pk'] for f in flows if 'implicit' in f.get('slug', '')), flows[0]['pk'] if flows else None)
+                inv = _get('/api/v3/flows/instances/?designation=invalidation')['results']
+                inv_flow_pk = next((f['pk'] for f in inv if 'provider' not in f.get('slug', '')), inv[0]['pk'] if inv else None)
+                if flow_pk and inv_flow_pk:
+                    break
+            except Exception:
+                pass
+            time.sleep(5)
+        if not flow_pk or not inv_flow_pk:
+            log('  ⚠ No authorization/invalidation flow in Authentik — Traccar OIDC login skipped')
+            return empty
+
+        extras = {}
+        try:
+            certs = _get('/api/v3/crypto/certificatekeypairs/?has_key=true&ordering=name&page_size=50').get('results', [])
+            key_pk = next((c['pk'] for c in certs if 'authentik' in (c.get('name') or '').lower()
+                           and 'self-signed' in (c.get('name') or '').lower()), certs[0]['pk'] if certs else None)
+            if key_pk:
+                extras['signing_key'] = key_pk
+            maps = _get('/api/v3/propertymappings/provider/scope/?ordering=scope_name&page_size=50').get('results', [])
+            pks = [m['pk'] for m in maps if m.get('scope_name') in ('openid', 'email', 'profile')]
+            if pks:
+                extras['property_mappings'] = pks
+        except Exception:
+            pass
+
+        redirect_uris = [{'matching_mode': 'strict', 'url': f'{web_base}/api/session/openid/callback'}]
+        name = 'Traccar OIDC'
+        oidc_pk, client_id, client_secret = None, '', ''
+        try:
+            for ex in _get('/api/v3/providers/oauth2/?search=Traccar').get('results', []):
+                if ex.get('name') != name:
+                    continue
+                detail = _get(f'/api/v3/providers/oauth2/{ex["pk"]}/')
+                if detail.get('client_id') and detail.get('client_secret'):
+                    oidc_pk, client_id, client_secret = ex['pk'], detail['client_id'], detail['client_secret']
+                    patch = {'redirect_uris': redirect_uris, 'client_type': 'confidential',
+                             'grant_types': ['authorization_code', 'refresh_token']}
+                    patch.update(extras)
+                    try:
+                        _send(f'/api/v3/providers/oauth2/{oidc_pk}/', patch, 'PATCH')
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        _urlreq.urlopen(_urlreq.Request(f'{ak_url}/api/v3/providers/oauth2/{ex["pk"]}/',
+                                                        headers=hdr, method='DELETE'), timeout=10)
+                    except Exception:
+                        pass
+                break
+        except Exception:
+            pass
+        if not oidc_pk:
+            payload = {'name': name, 'authorization_flow': flow_pk, 'invalidation_flow': inv_flow_pk,
+                       'client_type': 'confidential', 'redirect_uris': redirect_uris,
+                       # grant_types defaults to EMPTY on Authentik 2024.x+ create (the NetBird trap).
+                       'grant_types': ['authorization_code', 'refresh_token']}
+            payload.update(extras)
+            p = json.loads(_send('/api/v3/providers/oauth2/', payload, 'POST').read().decode())
+            oidc_pk, client_id, client_secret = p.get('pk'), p.get('client_id', ''), p.get('client_secret', '')
+        if not (oidc_pk and client_id and client_secret):
+            log('  ⚠ Authentik gave no OIDC client secret — Traccar OIDC login skipped')
+            return empty
+
+        app_body = {'name': 'Traccar', 'slug': 'traccar', 'provider': oidc_pk, 'meta_launch_url': f'{web_base}/'}
+        try:
+            _send('/api/v3/core/applications/', app_body, 'POST')
+        except Exception as e:
+            if getattr(e, 'code', None) == 400:
+                try:
+                    _send('/api/v3/core/applications/traccar/',
+                          {'provider': oidc_pk, 'meta_launch_url': f'{web_base}/'}, 'PATCH')
+                except Exception:
+                    pass
+            else:
+                log(f'  ⚠ Traccar application error: {str(e)[:80]}')
+        try:
+            _ensure_app_access_policies(ak_url, hdr, plog)
+        except Exception as _e:
+            log(f'  ⚠ Access policy binding skipped: {str(_e)[:120]}')
+        log('  ✓ Authentik OIDC for Traccar ready (administrators only)')
+        return client_id, client_secret, f'{ak_public.rstrip("/")}/application/o/traccar/'
+    except Exception as e:
+        log(f'  ⚠ Traccar OIDC setup error: {str(e)[:120]}')
+        return empty
+
+
 def _ensure_authentik_tvr_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_pk=None, settings=None):
     """Create TAK Video Restreamer proxy provider + application in Authentik, add to embedded outpost.
     Same pattern as WebODM — Caddy forward_auth protects the route at stream.FQDN."""
@@ -79092,7 +79267,7 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
         # allowlist above.
         admin_only_slugs = ['infra-tak', 'infratak', 'console', 'node-red', 'netbird',
                             'webodm', 'webodm-oidc', 'fedhub', 'federation-hub',
-                            'tak-video-restreamer', REMOTE_ASSIST_OIDC_SLUG]
+                            'tak-video-restreamer', 'traccar', REMOTE_ASSIST_OIDC_SLUG]
 
         # superuser_full_list=true is MANDATORY here, not a nicety. Authentik's
         # ApplicationViewSet.list() runs the POLICY ENGINE against the REQUESTING user and
@@ -130855,6 +131030,16 @@ def run_full_uninstall():
             plog(f"⚠ MeshRelay removal error (non-fatal): {e}")
         plog("✓ MeshRelay removed")
 
+        # 1b2. Traccar — ops #115: registry uninstall path (modules/traccar.py). The whole box is
+        # being wiped, so the data volumes go with it.
+        if mod_registry.MODULES.get('traccar') and modules.get('traccar', {}).get('installed'):
+            plog("━━━ Traccar ━━━")
+            try:
+                mod_registry.uninstall_module('traccar', log_fn=plog, params={'delete_data': True})
+            except Exception as e:
+                plog(f"⚠ Traccar removal error (non-fatal): {e}")
+            plog("✓ Traccar removed")
+
         # 1b2. Wazuh server — ops #1421 phase 2a: containers, port guard and sysctl file removed. The alert
         # history goes too, because the whole box is being wiped (typed words come from this very action).
         if mod_registry.MODULES.get('wazuh_server') and modules.get('wazuh_server', {}).get('installed'):
@@ -146675,6 +146860,9 @@ _MODULE_CTX = {
     '_install_docker_engine': _install_docker_engine,
     '_get_authentik_env_value': _get_authentik_env_value,
     '_ensure_authentik_tvr_app': _ensure_authentik_tvr_app,
+    # traccar seams (ops #115): the OIDC app for admin login, and its removal on uninstall
+    '_ensure_authentik_traccar_oidc': _ensure_authentik_traccar_oidc,
+    '_deregister_authentik_oauth2_app': _deregister_authentik_oauth2_app,
     # meshrelay seams (ops #973): the `ptt` account (broker op), its Authentik proxy app, and
     # the firewall "closed to the outside" call (ufw deny / firewalld remove)
     '_ensure_meshrelay_account': _ensure_meshrelay_account,
@@ -146990,6 +147178,24 @@ def clientfeed_page():
         feed_host = f'{_ip}:5001' if _ip else ''
     return render_template('clientfeed.html', settings=settings, modules=modules,
                            clientfeed=state, feed_host=feed_host, version=VERSION)
+
+@app.route('/traccar')
+@login_required
+def traccar_page():
+    """Traccar GPS tracking server page (ops #115)."""
+    from flask import abort, make_response
+    if not mod_registry.MODULES.get('traccar'):
+        abort(404)
+    tc = mod_registry.traccar
+    settings = load_settings()
+    modules = detect_modules()
+    _job = mod_registry.job_state('traccar')
+    resp = make_response(render_template('traccar.html', settings=settings, modules=modules,
+                                         traccar=modules.get('traccar', {}), tc_info=tc.page_info(mod_registry.get_ctx()),
+                                         tc_update_ok=bool(tc.get_version_info(mod_registry.get_ctx())['update_available']),
+                                         deploying=_job.get('running', False), version=VERSION))
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
 
 @app.route('/meshrelay')
 @login_required
