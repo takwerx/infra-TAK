@@ -46,14 +46,21 @@ function fwNormalizePortToken(tok){
   return t+'/tcp';
 }
 
+// ops #2175: labels the operator typed in the open port form (from /api/firewall/status).
+var FW_CUSTOM_LABELS={};
+
+function fwLabelFor(key){
+  return Object.prototype.hasOwnProperty.call(FW_CUSTOM_LABELS,key)?FW_CUSTOM_LABELS[key]:FW_SERVICE_LABELS[key];
+}
+
 function fwAnnotateRule(ruleLine){
   var tok=fwExtractToToken(ruleLine);
   if(!tok) return ruleLine;
   var key=fwNormalizePortToken(tok);
-  var label=FW_SERVICE_LABELS[key];
+  var label=fwLabelFor(key);
   if(!label && tok.toLowerCase().endsWith('(v6)')){
     var noV6=tok.toLowerCase().replace(/\(v6\)$/,'').trim();
-    label=FW_SERVICE_LABELS[fwNormalizePortToken(noV6)];
+    label=fwLabelFor(fwNormalizePortToken(noV6));
   }
   if(!label) return ruleLine;
   return ruleLine+'  ['+label+']';
@@ -83,6 +90,7 @@ function fwRefresh(){
         fwSetMsg(d.error||'Unavailable','var(--yellow)');
         return;
       }
+      FW_CUSTOM_LABELS=(d.labels&&typeof d.labels==='object')?d.labels:{};
       var lines=[];
       lines.push('Status: '+(d.enabled?'active':'inactive'));
       lines.push('');
@@ -115,13 +123,20 @@ function fwOpenPort(){
   var port=parseInt((p&&p.value)||'',10);
   var protocol=(proto&&proto.value)||'tcp';
   if(!port||port<1||port>65535){fwSetMsg('Enter a valid port (1-65535).','var(--red)');return;}
+  var cbox=document.getElementById('fw-comment');
+  var comment=((cbox&&cbox.value)||'').trim();
+  if(comment.length>60){fwSetMsg('Comment is too long (max 60 characters).','var(--red)');return;}
+  if(comment&&!/^[A-Za-z0-9(][A-Za-z0-9 _.,:()\/-]*$/.test(comment)){fwSetMsg('Comment may use letters, numbers, spaces and - _ . , : ( ) / only.','var(--red)');return;}
+  var payload={port:port,protocol:protocol};
+  if(comment) payload.comment=comment;
   if(btn) btn.disabled=true;
   fwSetMsg('Opening '+port+'/'+protocol+'...','var(--text-dim)');
-  fwApi('/api/firewall/open-port',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({port:port,protocol:protocol})})
+  fwApi('/api/firewall/open-port',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
     .then(function(r){return r.json();})
     .then(function(d){
       if(btn) btn.disabled=false;
       if(!d.success){fwSetMsg(d.error||'Failed','var(--red)');return;}
+      if(cbox) cbox.value='';
       fwSetMsg(d.message||'Opened','var(--green)');
       fwRefresh();
     })
