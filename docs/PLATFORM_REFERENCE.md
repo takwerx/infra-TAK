@@ -84,6 +84,7 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-11-30 on test6 (Ubuntu 24.04), nuc and aws-arm (aarch64): a floating `redis:alpine` that already runs 8.12.0 (RDB v17) is set to `redis:8.12.0-alpine` with its keys kept. `redis:8.12.0-alpine` has linux/arm64 and runs on aws-arm.
 - ✅ verified 2026-11-30 on test6 and aws-arm: the WebODM broker (`wo_broker`) has no volume. Its `/data` is in the container's own layer, so a recreate on a new image starts with no dump. Rolling the console back to a release that pins 8.10.3 recreates `wo_broker` on 8.10.3 and it starts clean; the worker reconnects (`celery inspect ping` answers). `docker restart` keeps the same container and its dump.
 - ✅ verified 2026-11-30 on test6: rolling the console back to 10.4.10 leaves Authentik's redis on the exact `8.12.0-alpine` tag (that release leaves a newer exact tag alone) and keeps its data.
+- ✅ verified 2026-12-14 on test6 (Ubuntu 24.04) and nuc (Rocky 9.9, non-root console) (ops #2198): the pin moves from `redis:8.12.0-alpine` to `redis:8.12.2-alpine` for Authentik's `redis` service and the WebODM broker (`wo_broker`). Redis 8.12.2 reads the RDB v17 dump that 8.12.0 saved (the canary key is kept, 0 RDB error lines). On test6 it also reads a dump from 8.10.3, and the broker moves from 7.0.10 and from 8.10.2 to 8.12.2. A Celery `inspect ping` over the new broker answers and the WebODM node is online. Rolling the console back to the previous release leaves Authentik's redis on 8.12.2 (no downgrade) and the canary stays. Authentik 2026.8.7 does not use Redis, so an `ak shell` cache check does not prove Redis use; only the canary key and `redis-cli INFO` show it.
 
 ## Docker: bridge interface names, and what the DOCKER-USER chain sees (ops #1628)
 
@@ -261,6 +262,14 @@ Official: keytool takes `-storepass:env NAME` and `-storepass:file FILE` besides
 - A password under 6 characters is refused for a new store either way.
 - The prompts go to stderr, so `keytool -list` output on stdout parses as before.
 - `docker exec` and `docker run` pass stdin only with `-i`. `runuser` and `sudo` pass it as is. `-storepass:file /dev/stdin` was not used: after `runuser` drops to `tak`, re-opening a pipe through /dev/stdin can be refused (assumed, not tested).
+
+## sudo-rs (Ubuntu 25.10 and later, incl. 26.04): no `Defaults logfile` (ops #2052)
+
+Official: sudo-rs is the Rust rewrite of sudo that Ubuntu ships as `sudo` from 25.10. It reads `/etc/sudoers.d` but supports only part of sudo's `Defaults` settings (project: https://github.com/trifectatechfoundation/sudo-rs; the list of supported settings was not read, only what the box did). What we saw, ✅ verified Thu Dec 10, 2026 on a throwaway Ubuntu 26.04.1 LTS ARM VM (sudo-rs 0.2.13-0ubuntu1.2):
+- `Defaults logfile="/var/log/sudo.log"` is refused by `visudo -cf`: `syntax error: unknown setting: 'logfile'`. sudo-rs writes no sudo log file; it logs to the system log.
+- `Defaults timestamp_timeout=5` is accepted (`visudo -c`: parsed OK). That it is honoured at the prompt was not tested.
+- `sudo --version` prints `sudo-rs 0.2.13-0ubuntu1.2`, `visudo --version` prints `visudo-rs 0.2.13`. Classic sudo prints `Sudo version 1.9.x` and `visudo version 1.9.x` (Ubuntu 24.04.5: 1.9.15p5). On 26.04 `/usr/bin/sudo` and `/usr/sbin/visudo` are links to `/usr/lib/cargo/bin/sudo` and `/usr/lib/cargo/bin/visudo`.
+- A classic `visudo` would accept `logfile` that sudo-rs cannot read, so the broker treats a box as sudo-rs when either binary says so (`_access_sudo_is_rs`).
 
 ## ATAK: the 8446 enrollment certificate is checked against ATAK's own root list (ops #2170)
 

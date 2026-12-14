@@ -20,14 +20,18 @@ ops #1525: the pin moved from 8.10.3 to 8.12.0, the redis these boxes ran. 8.10.
 image: what 10.4.8 put on a box that had run 8.12.0, and what a rollback to a release before the
 pin move would put back. The proof is the same real Docker behaviour with the roles named for that.
 
+ops #2198: the pin moved on to 8.12.2 (same RDB format v17). test_the_pin_reads_data_the_last_pin_saved
+is the new proof: a real 8.12.0 (the pin of 10.4.14 and dev) saves a dump on a volume and a real
+8.12.2 starts on that volume and still has the key, the Update Now case on a box with Authentik redis data.
+
 The unit tests in test_authentik_redis_no_downgrade_ops1306.py answer the docker calls with
 fakes. This one runs the shipped functions against a real Docker daemon, with the same redis
 service the Authentik compose writes (`--save 60 1 --loglevel warning`, a /data volume):
 
-1. redis 8.12.0 (what the floating `alpine` tag pulled on customer boxes) starts, a key is
+1. the pinned redis (what the floating `alpine` tag pulls on customer boxes) starts, a key is
    written, and the dump is saved on stop: an RDB file only a redis that new can read.
-2. The pin is asked about the floating tag: it must never name a redis older than 8.12.0 (the
-   bug: it returned 8.10.3). With the pin as the tag, 8.12.0 starts again and the key is still there.
+2. The pin is asked about the floating tag: it must never name a redis older than the pin (the
+   bug: it returned 8.10.3). With the pin as the tag, it starts again and the key is still there.
 3. What 10.4.8 did on those boxes, done for real: the older image (8.10.3) starts on that volume
    and crash-loops with "Can't handle RDB format version".
 4. The boot heal un-sticks it: redis comes up, and the newer dump is moved aside, not deleted
@@ -51,7 +55,9 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
 
-NEWER = 'docker.io/library/redis:8.12.0-alpine'   # what floating `alpine` ran on customer boxes, and the pin since ops #1525
+NEWER = 'docker.io/library/redis:8.12.2-alpine'   # the pin since ops #2198 (8.12.0 from ops #1525), the newest redis a floating `alpine` runs
+PREVIOUS = 'docker.io/library/redis:8.12.0-alpine'  # the pin of 10.4.14 and dev before ops #2198: its dump must load in NEWER
+NEWER_VERSION = NEWER.rsplit(':', 1)[1].split('-')[0]
 OLDER = 'docker.io/library/redis:8.10.3-alpine'   # the pin of 10.4.9 / 10.4.10: cannot read what NEWER saved
 FLOATING = 'docker.io/library/redis:alpine'
 KEY, VALUE = 'ops1306', 'newer-data'
@@ -200,23 +206,23 @@ def box(tmp_path):
 @pytest.mark.timeout(600)
 def test_newer_redis_data_is_kept_and_a_stuck_box_heals(box):
     pin = _const('AUTHENTIK_REDIS_IMAGE')
-    assert pin == NEWER, 'the pin is the redis these boxes ran; update NEWER and OLDER with it'
+    assert pin == NEWER, 'the pin is the redis these boxes run; update NEWER, PREVIOUS and OLDER with it'
     log = []
 
     # 1. the newer redis writes real data, saved to dump.rdb on stop
     box.dc('up', '-d', 'redis')
-    box.wait(box.answers, 'redis 8.12.0 to answer')
-    assert box.cli('INFO', 'server').count('redis_version:8.12.0') == 1
+    box.wait(box.answers, f'redis {NEWER_VERSION} to answer')
+    assert box.cli('INFO', 'server').count('redis_version:' + NEWER_VERSION) == 1
     assert box.cli('SET', KEY, VALUE) == 'OK'
     box.dc('stop', 'redis')
     assert 'dump.rdb' in box.data_files()
 
-    # 2. the pin must not move the floating tag back over that data: it names 8.12.0 or leaves it
+    # 2. the pin must not move the floating tag back over that data: it names the pin or leaves it
     ns = _ns(box.project, ['_authentik_redis_image_target'], optional=('_authentik_redis_seen_version',))
     assert ns['_authentik_redis_image_target'](FLOATING) in (None, pin), (
-        'the pin moved a floating redis tag that ran 8.12.0 back to an older redis')
+        'the pin moved a floating redis tag that ran the pinned release back to an older redis')
     box.dc('up', '-d', 'redis')                # the same newer redis restarts
-    box.wait(box.answers, 'redis 8.12.0 to answer again')
+    box.wait(box.answers, f'redis {NEWER_VERSION} to answer again')
     assert box.cli('GET', KEY) == VALUE, 'the newer redis lost its own data'
     box.dc('stop', 'redis')
 
@@ -249,3 +255,27 @@ def test_newer_redis_data_is_kept_and_a_stuck_box_heals(box):
     # a redis that is up is never touched again
     assert heal(str(box.dir), log.append) is False
     assert box.answers()
+
+
+@pytest.mark.timeout(600)
+def test_the_pin_reads_data_the_last_pin_saved(box):
+    """ops #2198: Update Now from 10.4.14 / dev moves Authentik redis from 8.12.0 to 8.12.2 on the
+    same /data volume. A real 8.12.0 saves its dump on stop; the real pinned image must start on it,
+    keep the key, and need no heal (no .bak file, nothing moved aside)."""
+    r = subprocess.run(['docker', 'pull', '-q', PREVIOUS], capture_output=True, text=True, timeout=240)
+    assert r.returncode == 0, f'docker pull {PREVIOUS}: {r.stderr}'
+    box.write(PREVIOUS)
+    box.dc('up', '-d', 'redis')
+    box.wait(box.answers, 'redis 8.12.0 to answer')
+    assert box.cli('INFO', 'server').count('redis_version:8.12.0') == 1
+    assert box.cli('SET', KEY, VALUE) == 'OK'
+    box.dc('stop', 'redis')
+    assert 'dump.rdb' in box.data_files()
+
+    box.write(_const('AUTHENTIK_REDIS_IMAGE'))        # what the pin sets on the next deploy
+    box.dc('up', '-d', 'redis')
+    box.wait(box.answers, f'redis {NEWER_VERSION} to answer on the 8.12.0 dump')
+    assert box.cli('INFO', 'server').count('redis_version:' + NEWER_VERSION) == 1
+    assert box.cli('GET', KEY) == VALUE, 'the pinned redis lost the data the previous pin saved'
+    assert "Can't handle RDB format version" not in box.logs()
+    assert not [f for f in box.data_files() if f.endswith('.bak')], box.data_files()

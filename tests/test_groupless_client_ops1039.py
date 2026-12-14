@@ -464,6 +464,18 @@ def test_a_restart_that_fails_is_alerted_and_is_no_proof_against_the_client():
     assert len(box.clean_restarts()) == 1
 
 
+def test_an_rpm_tak_with_no_messaging_unit_gets_the_same_clean_restart():
+    """ops #2065 / infra-TAK #1087: an RPM TAK (Rocky, RHEL) has one takserver.service. The clean restart stops
+    and starts that unit, so it heals there too (box-tested on Rocky 9.9, Mon Dec 14): no "one service" alert."""
+    box = stuck_named_box(rpm=True)
+    tick = checker(box)
+    assert 'restart' in run_until(tick, 'restart')
+    assert box.clean_restarts() == [['systemctl', 'start', 'takserver']] and box.aux_reaped == 1
+    assert box.messaging_restarts() == [] and box.restarts() == []
+    assert [k for k, _d, _a in box.msg_alerts] == ['restarted']
+    assert not any('runs as one service' in l for l in box.log)
+
+
 def test_a_console_restart_does_not_repeat_the_restart():
     box = stuck_named_box()
     tick = checker(box)

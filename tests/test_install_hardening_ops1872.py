@@ -504,3 +504,21 @@ def test_nightly_workflow_runs_the_checker_every_night():
     wf = (ROOT / '.github' / 'workflows' / 'vendor-key-check.yml').read_text()
     assert 'schedule:' in wf and 'cron:' in wf and 'tools/check_vendor_keys.py' in wf
     assert 'secrets.' not in wf and 'contents: read' in wf
+
+
+def test_dependabot_leaves_the_editor_lock_pins_to_app_py_ops2211():
+    """ops #2211: requests and certifi reach the root folder only through the editor lock, and their pins live in
+    app.py. Dependabot moves the lock alone (PR 1081), which fails test_editor_lock_matches_the_pins_in_app_py."""
+    import yaml
+    cfg = yaml.safe_load((ROOT / '.github' / 'dependabot.yml').read_text(encoding='utf-8'))
+    root = [u for u in cfg['updates'] if u['package-ecosystem'] == 'pip' and u['directory'] == '/']
+    assert len(root) == 1
+    norm = lambda n: re.sub(r'[-_.]+', '-', n).lower()
+    ignored = {norm(i['dependency-name']) for i in root[0]['ignore'] if 'versions' not in i and 'update-types' not in i}
+    ns = _ns(('_MEDIAMTX_EDITOR_PY_PKGS', '_MEDIAMTX_EDITOR_CERTIFI'))
+    own = {norm(p.split('==')[0]) for p in list(ns['_MEDIAMTX_EDITOR_PY_PKGS']) + [ns['_MEDIAMTX_EDITOR_CERTIFI']]}
+    req = (ROOT / 'requirements.txt').read_text()
+    console = {norm(m) for m in re.findall(r'^([A-Za-z0-9_.\-]+)==', req, re.M)}
+    # every editor pin the console does not also pin is ignored; one the console shares is not (it must still be bumped there)
+    assert (own - console) <= ignored, sorted((own - console) - ignored)
+    assert not (own & console & ignored), sorted(own & console & ignored)

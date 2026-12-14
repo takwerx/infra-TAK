@@ -50,7 +50,7 @@ def _no_real_waiting(monkeypatch):
 NEWER = 'webodm/webodm_webapp:4.9.9'   # a WebODM above any pin this console will ever carry
 
 
-def _box(webapp=NEWER, db=None, broker='redis:8.12.0-alpine'):
+def _box(webapp=NEWER, db=None, broker='redis:8.12.2-alpine'):
     """A box whose database is already on 18 and whose compose holds the given images."""
     box = wo579.Box(pg='18')
     txt = wo579.OLD.replace('webodm/webodm_webapp:3.3.1', webapp)

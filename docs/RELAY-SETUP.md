@@ -350,7 +350,7 @@ What to know:
 - **Share one relay only between boxes of the same operator.** The first box's operator has root on the relay, so they can cut off or redirect every other box on it. Boxes that belong to different organisations need their own relays.
 - **Boxes cannot reach each other through the relay.** Each box can only use its own tunnel address, and the relay drops traffic that comes in on the tunnel and goes out on it.
 - **Removing a box:** *Disconnect* on that box, then *Free this place* on the first box, then release the extra public IP in your cloud console. Until you release it, that address answers with the relay's first box.
-- **Every client of every box shows up on the box as the relay** (`172.31.99.1`), as for one box. A fail2ban ban of that address blocks everyone behind that box.
+- **What a box sees of its clients.** A box that is the first on its relay sees the real address of every outside client on TCP (web, TAK, video over TCP, the console). fail2ban bans that address and never bans the relay (`172.31.99.1` stays on the never-ban list). The console switches this on by itself after an update or a new relay set-up, checks it with a real connection, and puts the relay back if that check fails. If it cannot switch it on, the box keeps working as before. UDP (SRT, TURN, MeshRelay phones) still shows as the relay. **A box that shares a relay as box 2 or later still sees every client as the relay**, so fail2ban cannot ban an outside client there: a ban of that address would block everyone behind that box, which is why the address stays on the never-ban list.
 
 ## 4. Point your domain at the relay
 
