@@ -16171,14 +16171,7 @@ def takserver_two_server_preflight():
         db_reach_ok = ok and 'OPEN' in (out or '')
         if not db_reach_ok and one_ok:
             # Diagnose: SSH to Server One and check PG status for actionable detail.
-            diag_cmd = (
-                f'pg_installed=$(dpkg -l 2>/dev/null | grep -ci postgres); '
-                f'pg_listen=$(ss -tlnp 2>/dev/null | grep :{db_port} || true); '
-                f'ufw_line=$(sudo ufw status 2>/dev/null | grep {db_port} | head -3 || true); '
-                f'if [ "$pg_installed" = "0" ]; then echo "DIAG: PostgreSQL not installed on Server One. Run Deploy to Server One first."; '
-                f'elif [ -z "$pg_listen" ]; then echo "DIAG: PostgreSQL installed but not listening on port {db_port}. Service may be stopped."; '
-                f'else echo "DIAG: PostgreSQL listening: $pg_listen | UFW: $ufw_line"; fi'
-            )
+            diag_cmd = _server_one_db_diag_cmd(db_port)
             _, diag_out = _ssh_probe(server_one, diag_cmd, timeout=15)
             detail = f'CLOSED — {(diag_out or "").strip()}'
             add_check(f'Server Two can reach Server One DB port {db_port}', False, detail)
@@ -17061,6 +17054,58 @@ def _resolve_core_ip(settings, cfg):
     return core_ip if _valid_core_ip(core_ip) else None
 
 
+def _server_one_core_ips(s1, core_ip):
+    """Every address Server One may see Server Two (the core) arrive from, for pg_hba AND the
+    firewall (ops #2216). `core_ip` is the configured address (Settings Server IP, often the
+    public one). When the console sits behind NAT, or the two boxes share a LAN, Server One
+    sees the console's LAN address instead: sshd sets $SSH_CLIENT to the address AFTER any
+    NAT. Union the two, so no rule names only the address Server One never sees. The
+    configured address always stays in the list. Every entry is a validated IPv4."""
+    ips = []
+    src_ok, src_out = _ssh_probe(s1, 'echo "SRC=${SSH_CLIENT%% *}"', timeout=20)
+    if src_ok:
+        for _line in (src_out or '').splitlines():
+            if _line.startswith('SRC='):
+                _cand = _line.split('=', 1)[1].strip()
+                if _valid_core_ip(_cand):
+                    ips.append(_cand)
+                break
+    if core_ip not in ips:
+        ips.append(core_ip)          # always keep the configured/public route
+    return ips
+
+
+def _server_one_db_diag_cmd(db_port):
+    """Shell for Server One that says why Server Two cannot reach the database port (ops #2216).
+    Works on Ubuntu (dpkg, ufw) and Rocky/RHEL (rpm, firewalld). A listening PostgreSQL means
+    the block is the firewall, never "not installed"."""
+    p = int(db_port)
+    return (
+        f'pg_listen=$(ss -tlnp 2>/dev/null | grep :{p} || true); '
+        'pg_installed=0; '
+        'command -v psql >/dev/null 2>&1 && pg_installed=1; '
+        '[ "$pg_installed" = "0" ] && { dpkg -l 2>/dev/null | grep -qi postgres && pg_installed=1; }; '
+        '[ "$pg_installed" = "0" ] && { rpm -qa 2>/dev/null | grep -qi postgres && pg_installed=1; }; '
+        f'ufw_line=$(sudo ufw status 2>/dev/null | grep {p} | head -3 || true); '
+        f'fwd_line=$(sudo firewall-cmd --list-rich-rules 2>/dev/null | grep {p} | head -3 || true); '
+        'if [ -n "$pg_listen" ]; then '
+        'echo "DIAG: PostgreSQL is listening: $pg_listen | UFW: $ufw_line | firewalld: $fwd_line. '
+        'If Server Two still cannot connect, the firewall on Server One is not open for the address '
+        'Server One sees Server Two arrive from."; '
+        'elif [ "$pg_installed" = "1" ]; then '
+        f'echo "DIAG: PostgreSQL installed but not listening on port {p}. Service may be stopped."; '
+        'else echo "DIAG: PostgreSQL not installed on Server One. Run Deploy to Server One first."; fi'
+    )
+
+
+def _server_one_firewalld_db_rules(core_ips, db_port):
+    """firewalld rich rules that open db_port on Server One for each address in core_ips."""
+    return ''.join(
+        f'sudo firewall-cmd --permanent --add-rich-rule="rule family=\'ipv4\' source address=\'{_ip}\' '
+        f'port protocol=\'tcp\' port=\'{db_port}\' accept" 2>&1 || true; '
+        for _ip in core_ips if _valid_core_ip(_ip))
+
+
 # v10.1.51 (W2) — TCP keepalives on the SPLIT-SERVER remote Postgres.
 #
 # On a split box TAK Server's DB is a REAL remote host, not a container on the loopback.
@@ -17342,7 +17387,7 @@ def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=N
         return False, log, ''
     log.append(f'PostgreSQL configured: listen_addresses=*, pg_hba host {core_ip}, service active.')
 
-    # Step 5: firewalld — open db_port FROM the core IP only (+ ssh); drop any broad port-open.
+    # Step 5: firewalld — open db_port FROM the core IP(s) only (+ ssh); drop any broad port-open.
     # ops #630: Postgres now listens on every address, so this firewall is the only thing
     # between it and the internet. It used to `enable --now firewalld || true` on a box that
     # might not have firewalld at all (minimal and cloud Rocky images) and print FW_DONE
@@ -17353,6 +17398,9 @@ def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=N
         _s1_ssh_port = int(s1.get('ssh_port') or 22)
     except (TypeError, ValueError):
         _s1_ssh_port = 22
+    # ops #2216: open the DB port for the address Server One SEES the core arrive from as well
+    # as the configured one (console behind NAT / same LAN), like the pg_hba rules do.
+    core_ips = _server_one_core_ips(s1, core_ip)
     fw_cmd = (
         'command -v firewall-cmd >/dev/null 2>&1 || sudo dnf -y install firewalld >/dev/null 2>&1; '
         'if ! sudo firewall-cmd --state >/dev/null 2>&1; then '
@@ -17362,7 +17410,7 @@ def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=N
         'fi; '
         'sudo systemctl enable --now firewalld 2>/dev/null || true; '
         'sudo firewall-cmd --permanent --add-service=ssh 2>/dev/null || true; '
-        f'sudo firewall-cmd --permanent --add-rich-rule="rule family=\'ipv4\' source address=\'{core_ip}\' port protocol=\'tcp\' port=\'{db_port}\' accept" 2>&1 || true; '
+        + _server_one_firewalld_db_rules(core_ips, db_port) +
         f'sudo firewall-cmd --permanent --remove-port={db_port}/tcp 2>/dev/null || true; '
         'sudo firewall-cmd --reload 2>&1; '
         'sudo firewall-cmd --state >/dev/null 2>&1 && echo FW_STATE=running || echo FW_STATE=off'
@@ -17673,12 +17721,15 @@ def _setup_server_one(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=None):
     # ORDER: delete any pre-existing deny FIRST (UFW appends + first-match-wins, so a
     # stale deny would shadow the scoped allow), add the scoped allow, drop the broad
     # allow, then re-add the deny LAST so it sits below the allow.
+    # ops #2216: allow every address Server One may see the core arrive from (configured
+    # address plus the SSH source address), not only the configured one.
+    core_ips = _server_one_core_ips(s1, core_ip)
     ufw_cmd = (
         f'sudo ufw allow 22/tcp && '
-        f'sudo ufw allow from {core_ip} to any port 22 proto tcp && '
-        f'(sudo ufw delete deny {db_port}/tcp || true) && '
-        f'sudo ufw allow from {core_ip} to any port {db_port} proto tcp && '
-        f'(sudo ufw delete allow {db_port}/tcp || true) && '
+        + ''.join(f'sudo ufw allow from {_ip} to any port 22 proto tcp && ' for _ip in core_ips)
+        + f'(sudo ufw delete deny {db_port}/tcp || true) && '
+        + ''.join(f'sudo ufw allow from {_ip} to any port {db_port} proto tcp && ' for _ip in core_ips)
+        + f'(sudo ufw delete allow {db_port}/tcp || true) && '
         f'sudo ufw deny {db_port}/tcp && '
         'sudo ufw --force enable && sudo ufw reload'
     )
@@ -17686,7 +17737,7 @@ def _setup_server_one(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=None):
     if not ok:
         log.append('UFW config failed: ' + (out or ''))
         return False, log, ''
-    log.append(f'UFW: allowed {core_ip} → port {db_port}, denied all other sources (v0.9.12 hardening)')
+    log.append(f'UFW: allowed {", ".join(core_ips)} → port {db_port}, denied all other sources (v0.9.12 hardening)')
 
     # Step 4: Read auto-generated DB password from Server One (try multiple sources)
     db_password, _ = _fetch_db_password_from_server_one(s1)
@@ -17780,17 +17831,7 @@ def _enable_server_one_db_tls(s1, core_ip, db_password=None, remove_plaintext=Fa
     # console is driving, and that is the source address AFTER any NAT. Union it
     # with core_ip so both the private and public routes are covered. Same
     # `$SSH_CLIENT ∪ server_ip` shape that fixed the Guard Dog health agent.
-    core_ips = []
-    src_ok, src_out = _ssh_probe(s1, 'echo "SRC=${SSH_CLIENT%% *}"', timeout=20)
-    if src_ok:
-        for _line in (src_out or '').splitlines():
-            if _line.startswith('SRC='):
-                _cand = _line.split('=', 1)[1].strip()
-                if _valid_core_ip(_cand):
-                    core_ips.append(_cand)
-                break
-    if core_ip not in core_ips:
-        core_ips.append(core_ip)          # always keep the configured/public route
+    core_ips = _server_one_core_ips(s1, core_ip)
 
     # Delete-then-insert each, ALWAYS, so placement is corrected on every run and
     # never left below a broader rule (pg_hba is first-match-wins).

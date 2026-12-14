@@ -186,7 +186,7 @@ def test_the_move_reaches_the_real_removal_script_on_the_new_server_one(tmp_path
     log, status = [], {'running': True, 'complete': False, 'error': False}
     n = _load(
         ['_split_db_close_plaintext_after_move', '_split_db_confirm_tak_connected',
-         '_enable_server_one_db_tls'],
+         '_enable_server_one_db_tls', '_server_one_core_ips'],
         extra={
             '_ssh_probe': ssh,
             '_tak58_s1_sql': lambda s1, q, db=None: ('2/2' if "|| '/'" in q else '2'),
@@ -212,7 +212,7 @@ def test_no_removal_while_some_tak_connection_is_not_encrypted():
     log = []
     n = _load(
         ['_split_db_close_plaintext_after_move', '_split_db_confirm_tak_connected',
-         '_enable_server_one_db_tls'],
+         '_enable_server_one_db_tls', '_server_one_core_ips'],
         extra={
             '_ssh_probe': ssh,
             '_tak58_s1_sql': lambda s1, q, db=None: ('2/1' if "|| '/'" in q else '2'),
