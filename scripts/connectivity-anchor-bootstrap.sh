@@ -100,6 +100,7 @@ MDM_PORTS="${MDM_PORTS:-8449}"             # ATLAS MDM device channel (mutual TL
 # forward list here named it, so on a relayed box the call timed out and CloudTAK said
 # "Failed to generate proxy stream" (nuc, Nov 3). 9997 is TLS-only behind Caddy, same as 443.
 VIDEO_PORTS="${VIDEO_PORTS:-8555 1935 18554 11935 9997}"   # TVR RTSPS · TVR RTMP · CloudTAK RTSP · CloudTAK RTMP · CloudTAK video control (Caddy)
+TRACCAR_PORTS="${TRACCAR_PORTS:-5027 5023 5013 5004 5020 5011 5093}"   # Traccar hardware trackers: Teltonika · GT06 · H02 · Queclink GL200 · Meitrack · Suntech · Watch (only when ticked in the module)
 # v10.1.28: the console's own port, so a relayed box has the SAME direct-IP
 # backdoor every other box has (README "Recovery / backdoor"). Not forwarding it
 # gave relayed boxes a quietly different security posture from the rest of the
@@ -108,7 +109,7 @@ VIDEO_PORTS="${VIDEO_PORTS:-8555 1935 18554 11935 9997}"   # TVR RTSPS · TVR RT
 # box, closed by Hardening W1, which drops it at the box's own firewall whether it
 # arrives over the tunnel or off the LAN.
 CONSOLE_PORT="${CONSOLE_PORT:-5001}"       # infra-TAK console (W1 closes it box-side)
-FWD_PORTS="$WEB_PORTS $TAK_PORTS $MEDIA_PORTS $RA_PORTS $MDM_PORTS $VIDEO_PORTS $CONSOLE_PORT"   # TCP forwards
+FWD_PORTS="$WEB_PORTS $TAK_PORTS $MEDIA_PORTS $RA_PORTS $MDM_PORTS $VIDEO_PORTS $TRACCAR_PORTS $CONSOLE_PORT"   # TCP forwards
 # UDP forwards. SRT is UDP by protocol design, and until v10.1.10 this script only ever
 # wrote `-p tcp` rules — which made SRT look like something a relay fundamentally could
 # not carry. It isn't: DNAT handles UDP, the MASQUERADE and ESTABLISHED/RELATED rules
