@@ -6567,6 +6567,9 @@ def _do_java_cacerts_sync(req):
 CERTIFI_EDITOR_DIR = '/opt/mediamtx-webeditor'
 CERTIFI_EDITOR_USER = 'takwerx'          # mediamtx-webeditor.service User=
 CERTIFI_PYTHON = '/usr/bin/python3'      # and its ExecStart interpreter
+# ops #2214: on Rocky/RHEL 9 the editor's ExecStart interpreter is python3.12 (system python3 is 3.9). Its
+# pip site is a different one, so it gets the same look. Skipped quietly where it is not installed.
+CERTIFI_PYTHON_EXTRA = ('/usr/bin/python3.12',)
 CERTIFI_ROOT_PIP_PREFIX = '/usr/local/'  # where root's `pip3 install` puts packages
 # sha256 of the root's DER SubjectPublicKeyInfo. Add the next distrusted root here.
 CERTIFI_DISTRUSTED_SPKI = {
@@ -6647,7 +6650,7 @@ def _certifi_runner(user):
             dict(_CERTIFI_ENV, HOME=home, USER=user, LOGNAME=user), home)
 
 
-def _certifi_view(user):
+def _certifi_view(user, py=None):
     """What `user`'s python3 loads: {'where', 'pip', 'distrusted'}; {} for no certifi or a
     distro one; None when it could not be asked."""
     run = _certifi_runner(user)
@@ -6655,7 +6658,7 @@ def _certifi_view(user):
         return None
     prefix, flags, env, home = run
     try:
-        r = subprocess.run(prefix + [CERTIFI_PYTHON] + flags + ['-c', _CERTIFI_WHERE],
+        r = subprocess.run(prefix + [py or CERTIFI_PYTHON] + flags + ['-c', _CERTIFI_WHERE],
                            capture_output=True, text=True, encoding='utf-8', errors='replace',
                            timeout=60, env=env, cwd='/')
     except (OSError, subprocess.TimeoutExpired):
@@ -6673,10 +6676,10 @@ def _certifi_view(user):
     return {'where': where, 'pip': pip_copy, 'distrusted': _bundle_distrusted(where) or []}
 
 
-def _certifi_pip_upgrade(user):
+def _certifi_pip_upgrade(user, py=None):
     """(ok, output tail) of `python3 -m pip install -U certifi` as `user` (None: root)."""
     prefix, flags, env, _home = _certifi_runner(user)
-    argv = (prefix + [CERTIFI_PYTHON] + flags +
+    argv = (prefix + [py or CERTIFI_PYTHON] + flags +
             ['-m', 'pip', 'install', '--upgrade', '--only-binary', ':all:',
              '--timeout', '30', '--retries', '2'] + ([] if user is None else ['--user']) +
             ['certifi'])
@@ -6720,23 +6723,32 @@ def _do_certifi_upgrade(req):
     except KeyError:
         pass
     upgraded, still, errors = [], [], []
-    for user in users:                            # root first: the editor may share its copy
-        label = user or 'root'
-        before = _certifi_view(user)
-        if not before or not before['distrusted']:
+    pythons = [CERTIFI_PYTHON]
+    for extra in CERTIFI_PYTHON_EXTRA:               # ops #2214: only a root-owned file that is there
+        try:
+            xst = os.stat(extra)
+        except OSError:
             continue
-        if not before['pip']:
-            still.append({'user': label, 'path': before['where'], 'roots': before['distrusted']})
-            continue
-        ok, out = _certifi_pip_upgrade(user)
-        after = _certifi_view(user) or {}
-        left = after.get('distrusted') or []
-        if left or after.get('where') is None:
-            still.append({'user': label, 'path': after.get('where') or before['where'],
-                          'roots': left or before['distrusted']})
-            errors.append(f'{label}: ' + (out if not ok else 'certifi still holds ' + ', '.join(left)))
-        else:
-            upgraded.append({'user': label, 'path': before['where'], 'removed': before['distrusted']})
+        if stat.S_ISREG(xst.st_mode) and xst.st_uid == 0 and not (xst.st_mode & 0o022):
+            pythons.append(extra)
+    for py in pythons:
+        for user in users:                            # root first: the editor may share its copy
+            label = user or 'root'
+            before = _certifi_view(user, py)
+            if not before or not before['distrusted']:
+                continue
+            if not before['pip']:
+                still.append({'user': label, 'path': before['where'], 'roots': before['distrusted']})
+                continue
+            ok, out = _certifi_pip_upgrade(user, py)
+            after = _certifi_view(user, py) or {}
+            left = after.get('distrusted') or []
+            if left or after.get('where') is None:
+                still.append({'user': label, 'path': after.get('where') or before['where'],
+                              'roots': left or before['distrusted']})
+                errors.append(f'{label}: ' + (out if not ok else 'certifi still holds ' + ', '.join(left)))
+            else:
+                upgraded.append({'user': label, 'path': before['where'], 'removed': before['distrusted']})
     return {'ok': not errors, 'upgraded': upgraded, 'still_stale': still,
             **({'error': '; '.join(errors)[-600:]} if errors else {})}
 
