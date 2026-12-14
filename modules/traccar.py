@@ -206,6 +206,10 @@ def render_compose(db_pass, brands, directory=TRACCAR_DIR):
     for ch in str(db_pass):
         if not (ch.isalnum()):
             raise ValueError('database password must be alphanumeric')
+    # Tracker ports MUST listen on every interface: a GPS tracker reaches us from the internet.
+    # Justified: only ports the operator ticked are published (brand_ports allow-list), each one is
+    # opened in the host firewall by _fw_allow and closed again by _fw_remove, and the 5000-5300
+    # range is never opened as a whole. The web UI and the database are NOT here (loopback / none).
     ports = ''.join(f'      - "0.0.0.0:{p}:{p}"\n' for p in brand_ports(brands))
     return _COMPOSE.format(
         postgres_image=POSTGRES_IMAGE, traccar_image=TRACCAR_IMAGE, db_container=DB_CONTAINER,
