@@ -179,8 +179,51 @@ def test_config_has_protocols_enable_and_web_url_and_escapes_values():
 def test_config_without_oidc_has_no_openid_keys_and_with_oidc_has_them():
     assert 'openid' not in T.render_config(PASS, [], 'http://127.0.0.1:8082')
     xml = T.render_config(PASS, [], 'https://t.example', ('cid', 'sec', 'https://auth.example/application/o/traccar/'))
-    for key in ('openid.clientId', 'openid.clientSecret', 'openid.issuerUrl'):
+    for key in ('openid.clientId', 'openid.clientSecret', 'openid.authUrl', 'openid.tokenUrl',
+                'openid.userInfoUrl', 'openid.adminGroup'):
         assert key in xml
+    # no backchannel given: every endpoint is on the public origin
+    assert "<entry key='openid.tokenUrl'>https://auth.example/application/o/token/</entry>" in xml
+
+
+def test_config_never_sets_issuer_url_so_a_down_authentik_cannot_break_every_page():
+    # ops #115 box find: openid.issuerUrl = discovery call at first /api/server; when it fails
+    # (Authentik down, or a cert Java does not trust) every page answers 500.
+    oidc = ('cid', 'sec', 'https://authentik.example/application/o/traccar/', 'http://authentik-server-1:9000/')
+    xml = T.render_config(PASS, [], 'https://t.example', oidc)
+    assert 'openid.issuerUrl' not in xml
+    assert "<entry key='openid.authUrl'>https://authentik.example/application/o/authorize/</entry>" in xml
+    assert "<entry key='openid.tokenUrl'>http://authentik-server-1:9000/application/o/token/</entry>" in xml
+    assert "<entry key='openid.userInfoUrl'>http://authentik-server-1:9000/application/o/userinfo/</entry>" in xml
+
+
+def test_config_skips_oidc_when_the_issuer_is_not_a_url():
+    assert 'openid' not in T.render_config(PASS, [], 'https://t.example', ('cid', 'sec', 'not-a-url'))
+
+
+def test_compose_joins_the_shared_network_only_when_asked():
+    plain = T.render_compose(PASS, [])
+    assert 'infratak' not in plain
+    shared = T.render_compose(PASS, [], shared_net=True)
+    assert '      - infratak\n' in shared and '  infratak:\n    external: true\n' in shared
+    # the database stays on the internal network only
+    db = shared.split('\n  db:\n')[1].split('\n  traccar:\n')[0]
+    assert 'infratak' not in db and 'internal' in db
+
+
+def _fake_ctx(upstream, calls):
+    return {'_get_authentik_upstream': lambda s: upstream,
+            '_ensure_infratak_docker_network': lambda: calls.append('net'),
+            '_ensure_infratak_network_for_authentik': lambda: calls.append('ak')}
+
+
+def test_backchannel_is_internal_for_local_authentik_and_public_for_remote():
+    calls = []
+    assert T._authentik_backchannel(_fake_ctx('127.0.0.1:9090', calls), {}) == (T.AUTHENTIK_INTERNAL, True)
+    assert calls == ['net', 'ak']
+    calls = []
+    assert T._authentik_backchannel(_fake_ctx('10.0.0.5:9090', calls), {}) == ('', False)
+    assert calls == []
 
 
 def test_config_refuses_a_control_character():

@@ -122,7 +122,7 @@ services:
     networks:
       - internal
       - edge
-    healthcheck:
+{shared_member}    healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:{web_port}/api/server || exit 1"]
       interval: 30s
       timeout: 10s
@@ -137,7 +137,7 @@ networks:
   internal:
     internal: true
   edge: {{}}
-volumes:
+{shared_def}volumes:
   traccar-db:
 '''
 
@@ -202,7 +202,13 @@ def _clean(value, what):
     return s
 
 
-def render_compose(db_pass, brands, directory=TRACCAR_DIR):
+SHARED_NETWORK = 'infratak'          # app.py INFRATAK_DOCKER_NETWORK: Authentik's server is on it
+AUTHENTIK_INTERNAL = 'http://authentik-server-1:9000'   # same name TAK Portal uses on that network
+
+
+def render_compose(db_pass, brands, directory=TRACCAR_DIR, shared_net=False):
+    """`shared_net`: also join the shared infratak network, so Traccar reaches a LOCAL Authentik
+    for the OIDC token and userinfo calls without going out through Caddy (ops #115)."""
     for ch in str(db_pass):
         if not (ch.isalnum()):
             raise ValueError('database password must be alphanumeric')
@@ -214,12 +220,27 @@ def render_compose(db_pass, brands, directory=TRACCAR_DIR):
     return _COMPOSE.format(
         postgres_image=POSTGRES_IMAGE, traccar_image=TRACCAR_IMAGE, db_container=DB_CONTAINER,
         container=CONTAINER, db_name=DB_NAME, db_user=DB_USER, db_pass=db_pass, web_port=WEB_PORT,
-        osmand_port=OSMAND_PORT, owntracks_port=OWNTRACKS_PORT, brand_ports=ports, dir=directory)
+        osmand_port=OSMAND_PORT, owntracks_port=OWNTRACKS_PORT, brand_ports=ports, dir=directory,
+        shared_member=(f'      - {SHARED_NETWORK}\n' if shared_net else ''),
+        shared_def=(f'  {SHARED_NETWORK}:\n    external: true\n' if shared_net else ''))
+
+
+def _origin(url):
+    m = re.match(r'^(https?://[^/?#]+)', str(url or '').strip())
+    return m.group(1) if m else ''
 
 
 def render_config(db_pass, brands, web_url, oidc=None):
-    """traccar.xml. `oidc` = (client_id, client_secret, issuer_url) or None. The file holds the
-    database password and the OIDC secret, so the caller writes it mode 600."""
+    """traccar.xml. `oidc` = (client_id, client_secret, issuer_url[, backchannel_base]) or None.
+    The file holds the database password and the OIDC secret, so the caller writes it mode 600.
+
+    No `openid.issuerUrl` on purpose (ops #115, found on a box): with it, Traccar 6.16 fetches
+    Authentik's discovery document the first time a page asks /api/server, and while that fails
+    (Authentik down, or a certificate Java does not trust) EVERY page answers 500, plain Traccar
+    logins included. Fixed endpoint URLs make no call at start. The browser goes to the public
+    authorize URL; Traccar itself calls token and userinfo at `backchannel_base` (the Docker-internal
+    Authentik address), so no TLS trust and no trip out through a relay. Traccar does not check the
+    ID token issuer (it reads the groups from userinfo), so the internal address is enough."""
     entries = [
         ('config.default', './conf/default.xml'),
         ('database.driver', 'org.postgresql.Driver'),
@@ -233,11 +254,15 @@ def render_config(db_pass, brands, web_url, oidc=None):
         ('protocols.enable', protocols_enable(brands)),
         ('logger.console', 'true'),
     ]
-    if oidc and all(oidc):
+    if oidc and all(oidc[:3]) and _origin(oidc[2]):
+        public = _origin(oidc[2])
+        back = (str(oidc[3]).rstrip('/') if len(oidc) > 3 and oidc[3] else '') or public
         entries += [
             ('openid.clientId', oidc[0]),
             ('openid.clientSecret', oidc[1]),
-            ('openid.issuerUrl', oidc[2]),
+            ('openid.authUrl', f'{public}/application/o/authorize/'),
+            ('openid.tokenUrl', f'{back}/application/o/token/'),
+            ('openid.userInfoUrl', f'{back}/application/o/userinfo/'),
             ('openid.adminGroup', 'authentik Admins'),
             ('openid.allowRegistration', 'true'),
         ]
@@ -387,6 +412,25 @@ def _oidc(ctx, s, plog):
     return got if (got and all(got)) else None
 
 
+def _authentik_backchannel(ctx, s):
+    """(base URL Traccar calls for token + userinfo, join the shared network?).
+    Local Authentik: its container name on the infratak network (plain HTTP inside Docker, no
+    certificate for Java to trust). Remote Authentik: '' = use the public HTTPS address, so the
+    client secret never goes over plain HTTP between hosts."""
+    try:
+        up = ctx['_get_authentik_upstream'](s)
+    except Exception:
+        up = '127.0.0.1:9090'
+    if not str(up).startswith('127.0.0.1:'):
+        return '', False
+    try:
+        ctx['_ensure_infratak_docker_network']()
+        ctx['_ensure_infratak_network_for_authentik']()
+    except Exception:
+        return '', False
+    return AUTHENTIK_INTERNAL, True
+
+
 def _converge(ctx, plog, s, brands, pull=False):
     """Write compose + traccar.xml for `brands`, start or recreate what changed, wait ready.
     Shared by deploy, update and a brand change. `s` must hold traccar_db_password."""
@@ -394,9 +438,13 @@ def _converge(ctx, plog, s, brands, pull=False):
     compose_path = os.path.join(TRACCAR_DIR, 'docker-compose.yml')
     conf_path = os.path.join(TRACCAR_DIR, 'traccar.xml')
     oidc = _oidc(ctx, s, plog)
+    shared = False
+    if oidc:
+        back, shared = _authentik_backchannel(ctx, s)
+        oidc = tuple(oidc[:3]) + (back,)
     base = _web_base(ctx, s)
     new_conf = render_config(s['traccar_db_password'], brands, base or f'http://127.0.0.1:{WEB_PORT}', oidc)
-    new_compose = render_compose(s['traccar_db_password'], brands)
+    new_compose = render_compose(s['traccar_db_password'], brands, shared_net=shared)
     try:
         old = (ctx['_read_priv'](conf_path), ctx['_read_priv'](compose_path))
     except Exception:

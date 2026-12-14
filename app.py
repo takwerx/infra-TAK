@@ -76137,8 +76137,9 @@ def _ensure_authentik_traccar_oidc(settings, web_base, plog=None):
     Authentik token, no public https Authentik URL, no flows). Never raises. The secret goes to
     the caller's mode-600 config file; it is never logged. The application is admin-only: an
     unlisted slug is denied to everyone but infra-TAK administrators by
-    _ensure_app_access_policies. Traccar calls the issuer from inside its container, so the
-    Authentik URL must be public https with a cert the container trusts."""
+    _ensure_app_access_policies. The issuer URL is the public one; the browser uses it for the
+    authorize step. modules/traccar.py does NOT give Traccar the issuer (its discovery call breaks
+    every page while Authentik is down or untrusted); it sets fixed endpoint URLs instead."""
     def log(msg):
         if plog:
             plog(msg)
@@ -146879,6 +146880,9 @@ _MODULE_CTX = {
     '_cotdb_psql': _cotdb_psql,
     '_get_authentik_api_url': _get_authentik_api_url,
     '_ensure_infratak_docker_network': _ensure_infratak_docker_network,
+    # ops #115: Traccar calls a local Authentik by container name on the infratak network.
+    '_get_authentik_upstream': _get_authentik_upstream,
+    '_ensure_infratak_network_for_authentik': _ensure_infratak_network_for_authentik,
     '_cloudtak_refresh_override': _cloudtak_refresh_override,
     # clientfeed seams (v10.1.76) — the cot DB reader, the private config dir the
     # token store lives in (0600), and the audit writer for mint/revoke events.
