@@ -249,7 +249,7 @@ def _pin_fns():
     ('v2.1.22', False),        # the previous pin: Patch moves it up to the pin
     ('v2.1.23', False),
     ('v2.1.24', False),        # the pin before ops #2199: Patch moves it up to the pin
-    ('v2.1.25', False),        # the security update that was not pinned: Patch moves it up to the pin
+    ('v2.1.25', False),        # an editor between the old pin and the new one: Patch moves it up to the pin
     ('v2.1.26', False),        # at the pin: not newer
     ('v2.1.27', True),         # the operator used the editor's own Update: Patch leaves it alone
     ('v2.2.0', True),

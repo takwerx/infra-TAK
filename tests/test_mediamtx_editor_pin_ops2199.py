@@ -16,10 +16,8 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """MediaMTX web editor pin v2.1.24 -> v2.1.26, and the editor's Python packages (ops #2199).
 
-Editor v2.1.25 (mediamtx-installer ops #1861) closes a hole: six routes that change settings had only
-@login_required, so a signed-in VIEWER could save recording settings, delete recordings, switch protocols
-and toggle public access, the test-stream viewer and the SRT passphrase with curl, though the page hides
-the controls. They now answer a viewer with a JSON 403. Editor v2.1.26 fixes the SRT passphrase in the
+Editor v2.1.25 (mediamtx-installer ops #1861) makes six routes that change settings admin-only: they
+answer a viewer account with a JSON 403 (the page already hides those controls). Editor v2.1.26 fixes the SRT passphrase in the
 test tools and refuses a Write Queue Size MediaMTX does not accept (it made MediaMTX restart in a loop).
 The same PR moves requests 2.32.5 -> 2.33.0 and urllib3 2.6.3 -> 2.8.0 in the hash lock (12 OSV advisories).
 
@@ -127,7 +125,7 @@ def _unguarded(src):
 
 def test_editor_pin_is_v2_1_26_or_newer_and_a_commit_ops2199():
     ref = _const('MEDIAMTX_EDITOR_REF')
-    assert _version_tuple(ref) >= (2, 1, 26), ref        # v2.1.25 is the security update, v2.1.26 the one we pin
+    assert _version_tuple(ref) >= (2, 1, 26), ref        # v2.1.25 adds the role checks, v2.1.26 is the one we pin
     assert re.fullmatch(r'[0-9a-f]{40}', _const('MEDIAMTX_EDITOR_SHA'))
     assert _const('MEDIAMTX_EDITOR_SHA') != V2_1_26_TAG_OBJECT   # raw.githubusercontent answers 404 for a tag object
     if ref == 'v2.1.26':
@@ -150,7 +148,7 @@ def test_all_six_admin_routes_of_the_pinned_editor_are_admin_only_ops2199():
     assert _unguarded(_editor_at_pin()) == []
 
 
-def test_the_check_finds_the_hole_in_the_editor_before_the_fix_ops2199():
+def test_the_check_finds_the_unguarded_routes_in_the_old_editor_ops2199():
     """Red side: the v2.1.24 editor has all six routes on @login_required alone."""
     old = _fetch_editor(V2_1_24_COMMIT)
     assert sorted(_unguarded(old)) == sorted(ADMIN_ROUTES)

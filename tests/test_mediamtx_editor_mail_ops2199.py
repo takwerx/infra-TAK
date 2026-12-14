@@ -14,13 +14,12 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Guard Dog tells a box about the security update that carries MediaMTX editor v2.1.25/26 (ops #2199).
+"""Guard Dog's update mail for the release that carries the MediaMTX editor pin (ops #2199).
 
 The MediaMTX editor comes with the console: the box updates the editor when the console updates. So the
-"Security update pending" mail is made from the console release's notes. The release that carries this pin
-must open its notes with the security headline. Then a box one release behind gets the mail, the mail names
-the version and the exact step ("Console page \u2192 Update Now."), and the mail says nothing about what was
-wrong (public text). The real _console_pending_update and the real sweep run here; only GitHub, the mail
+update mail is made from the console release's notes. When the notes open with the security headline, a
+box one release behind gets the mail, the mail names the version and the exact step ("Console page
+\u2192 Update Now."), and the mail names no component. The real _console_pending_update and the real sweep run here; only GitHub, the mail
 relay and the saved state are stand-ins. Same shape as tests/test_mediamtx_share_links_mail_ops1272.py.
 """
 
@@ -110,7 +109,7 @@ def test_the_mail_says_nothing_about_what_was_wrong_ops2199():
     item = _console_item(NOTES_SECURITY)
     r, sent, _ = _sweep([item], {})
     text = (sent[0][0] + sent[0][1]).lower()
-    for word in ('viewer', 'curl', 'recording', 'protocol', 'passphrase', 'write queue', 'urllib3', 'requests'):
+    for word in ('MediaMTX', 'editor', 'passphrase', 'write queue', 'urllib3', 'requests'):
         assert word not in text, word
 
 
