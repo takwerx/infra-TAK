@@ -328,7 +328,9 @@ def test_the_script_puts_the_typed_label_before_the_built_in_one():
         "fwAnnotateRule('[ 2] 8080/tcp (v6)   ALLOW IN  Anywhere (v6)'),"
         "fwAnnotateRule('[ 3] 443/tcp   ALLOW IN  Anywhere'),"
         "fwAnnotateRule('[ 4] 22/tcp   ALLOW IN  Anywhere'),"
-        "fwAnnotateRule('[ 5] 7777/tcp   ALLOW IN  Anywhere')];\n"
+        "fwAnnotateRule('[ 5] 7777/tcp   ALLOW IN  Anywhere'),"
+        # ufw prints its own comment: the label must not show twice
+        "fwAnnotateRule('[ 6] 8080/tcp   ALLOW IN  Anywhere   # Web dashboard')];\n"
         "console.log(JSON.stringify(out));\n")
     res = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, res.stderr
@@ -339,3 +341,4 @@ def test_the_script_puts_the_typed_label_before_the_built_in_one():
     assert out[2].endswith('[My own name]')
     assert out[3].endswith('[SSH]')
     assert '[' not in out[4].split('Anywhere')[-1]
+    assert out[5] == '[ 6] 8080/tcp   ALLOW IN  Anywhere   # Web dashboard'

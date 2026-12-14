@@ -63,6 +63,8 @@ function fwAnnotateRule(ruleLine){
     label=fwLabelFor(fwNormalizePortToken(noV6));
   }
   if(!label) return ruleLine;
+  // ufw prints its own "# comment" at the end of the row; do not show the same text twice.
+  if(ruleLine.toLowerCase().indexOf('# '+String(label).toLowerCase())>=0) return ruleLine;
   return ruleLine+'  ['+label+']';
 }
 
