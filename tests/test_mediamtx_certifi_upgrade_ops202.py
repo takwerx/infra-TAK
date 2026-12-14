@@ -154,6 +154,7 @@ class _Box:
     def install(self, m):
         m.CERTIFI_EDITOR_DIR = str(self.editor)
         m.CERTIFI_PYTHON = '/bin/sh'                        # any root-owned file
+        m.CERTIFI_PYTHON_EXTRA = ()                         # ops #2214: a CI runner has /usr/bin/python3.12; these boxes do not
         m.CERTIFI_ROOT_PIP_PREFIX = os.path.realpath(self.local) + '/'
         m._sudoers_safe_binaries = lambda name: ['/usr/sbin/runuser'] if name == 'runuser' else []
         m.pwd = types.SimpleNamespace(getpwnam=self._getpwnam)
