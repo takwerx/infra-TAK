@@ -39032,6 +39032,7 @@ def cloudtak_page():
         sec_legacy_install=sec_legacy_install,
         cloudtak_plugins=ct_plugins,
         cloudtak_go_live_needs_domain=_cloudtak_go_live_needs_domain(settings),   # ops #2124
+        cloudtak_go_live_port_note=_cloudtak_go_live_port_note(settings),   # ops #2123
         deploying=cloudtak_deploy_status.get('running', False),
         deploy_done=cloudtak_deploy_status.get('complete', False),
         deploy_error=cloudtak_deploy_status.get('error', False))
@@ -64757,6 +64758,26 @@ def _cloudtak_webrtc_wanted(settings, cloudtak_dir=None):
     return True
 
 
+CLOUDTAK_GO_LIVE_PORT_NOTE = (
+    "Go Live sends its video through port 8190 on this box, because the stand-alone MediaMTX uses 8189. "
+    "Open port 8190 (tcp and udp) on your cloud firewall or relay. "
+    "This box is set up, but Go Live shows no video until port 8190 is open from outside.")
+
+
+def _cloudtak_go_live_port_note(settings, cloudtak_dir=None):
+    """ops #2123: the plain warning for a box that carries Go Live's media on 8190. The box firewall opens
+    8190 itself, but a firewall outside the box (cloud security group, network rules, relay) is the
+    operator's, and the console cannot see it. Empty text when the box uses 8189 or has no Go Live.
+    Text only: changes nothing on the box. Never raises."""
+    try:
+        if _cloudtak_webrtc_wanted(settings, cloudtak_dir) \
+                and _cloudtak_webrtc_ice_port() == CLOUDTAK_WEBRTC_ICE_PORT_ALT:
+            return CLOUDTAK_GO_LIVE_PORT_NOTE
+    except Exception:
+        pass
+    return ''
+
+
 def _cloudtak_webrtc_converge(cloudtak_dir, plog):
     """ops #1813: after a CloudTAK Update that brought Go Live (14.6.0 and newer), open the WebRTC
     media port and put the WHIP/WHEP route in Caddy. The console-start path does the same on every
@@ -64771,6 +64792,9 @@ def _cloudtak_webrtc_converge(cloudtak_dir, plog):
         ok, detail = _caddy_reload_if_changed(plog=plog)
         plog("  Go Live: WebRTC media port allowed, Caddy route "
              + ("loaded" if ok else f"written but not loaded ({str(detail)[:120]})"))
+        _note = _cloudtak_go_live_port_note(settings, cloudtak_dir)   # ops #2123
+        if _note:
+            plog("  ⚠ " + _note)
     except Exception as e:
         plog(f"  ⚠ Go Live setup did not finish (non-fatal): {str(e)[:150]}")
 
@@ -70491,6 +70515,9 @@ def run_cloudtak_deploy(cfg=None):
             plog(f"{ready_emoji} CloudTAK {ready_verb}! Open https://map.{domain} in your browser")
             plog(f"   Tiles: https://tiles.map.{domain}")
             plog(f"   Video: https://video.{domain} (via standalone MediaMTX)")
+            _go_live_note = _cloudtak_go_live_port_note(settings, cloudtak_dir)   # ops #2123
+            if _go_live_note:
+                plog("   ⚠ " + _go_live_note)
         else:
             # ops #2124: with no domain there is no web address. Port 5000 is bound to 127.0.0.1 only
             # (port policy), so http://<ip>:5000 is refused. Say so, and say what Go Live needs.
