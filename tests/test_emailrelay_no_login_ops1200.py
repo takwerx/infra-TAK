@@ -142,9 +142,11 @@ def test_tls_does_not_depend_on_the_login(auth):
 
 @pytest.mark.parametrize('auth', [True, False])
 def test_local_access_restriction_is_the_same_with_or_without_a_login(auth):
-    """Nobody else on the network may use the relay: mynetworks stays local plus Docker."""
-    cf = er.render_main_cf_block('h', '25', auth)
-    assert 'mynetworks = 127.0.0.0/8 [::1]/128 172.16.0.0/12' in cf.splitlines()
+    """Nobody else on the network may use the relay: mynetworks stays local plus the Docker
+    networks that exist (ops #2206: never the whole 172.16.0.0/12)."""
+    cf = er.render_main_cf_block('h', '25', auth, networks=['172.18.0.0/16'])
+    assert 'mynetworks = 127.0.0.0/8 [::1]/128 172.18.0.0/16' in cf.splitlines()
+    assert '172.16.0.0/12' not in cf
     assert 'mydestination = $myhostname, localhost.localdomain, localhost' in cf.splitlines()
 
 

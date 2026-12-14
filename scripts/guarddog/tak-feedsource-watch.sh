@@ -50,29 +50,119 @@ log_msg() { mkdir -p /var/log/takguard 2>/dev/null; echo "$(date -u '+%Y-%m-%d %
 # Nothing to do if Node-RED never stored any feed config.
 [ -f "$NR_CTX" ] || { log_msg "no Node-RED global context - skipping"; exit 0; }
 
-# Emit "<configName>\t<serviceUrl>\t<layerId>" per ArcGIS feed. python3 is present on
-# every supported platform (the console itself runs on it).
+# Emit one tab-separated line per ArcGIS feed (python3 is present on every supported
+# platform; the console itself runs on it):
+#   OK    <configName> <serviceUrl> <layerId> <curl --resolve value, or "-">
+#   SKIP  <configName> <what to log>  -  -
+# This script runs as root and fetches an address that an operator typed into a flow, so
+# it only fetches a feed it has checked (ops #2206):
+# - the name must not hold "|" (the baseline file's separator) or a control character,
+#   and the layer must be a number;
+# - the address must be http or https and hold no space or control character;
+# - every address the host name resolves to must be a public one. Loopback, link-local,
+#   private and other non-public addresses are not fetched, unless the host is this
+#   flow's own TAK server (tak_settings.serverUrl) or this box's own name;
+# - curl is then told to use the address that was checked, so a second DNS answer
+#   cannot send it somewhere else (IPv4 only; see the --resolve note in the loop).
 FEEDS=$(python3 - "$NR_CTX" <<'PY' 2>/dev/null
-import json, sys
+import ipaddress, json, re, socket, sys
+from urllib.parse import urlsplit
+
 try:
     j = json.load(open(sys.argv[1]))
 except Exception:
     sys.exit(0)
+
+NAME_BAD = re.compile(r'[\x00-\x1f\x7f-\x9f  |]')
+URL_BAD = re.compile(r'[\x00-\x20\x7f-\x9f  \\]')
+
+
+def host_of(s):
+    s = str(s or '').strip().lower()
+    if '://' in s:
+        s = s.split('://', 1)[1]
+    s = s.split('/')[0].split('@')[-1]
+    if s.startswith('['):
+        return s[1:].split(']')[0]
+    return s.rsplit(':', 1)[0] if s.count(':') == 1 else s
+
+
+own = set()
+ts = j.get('tak_settings')
+if isinstance(ts, dict) and ts.get('serverUrl'):
+    own.add(host_of(ts.get('serverUrl')))
+try:
+    own.add(socket.gethostname().lower())
+except Exception:
+    pass
+own.discard('')
+
+
+def check(url):
+    """(ok, reason, pin)"""
+    if URL_BAD.search(url):
+        return False, 'service address has a space or control character - not fetched', '-'
+    try:
+        u = urlsplit(url)
+        host, port = u.hostname, u.port
+    except ValueError:
+        return False, 'service address is not valid - not fetched', '-'
+    if u.scheme not in ('http', 'https') or not host:
+        return False, 'service address is not http or https - not fetched', '-'
+    port = port or (443 if u.scheme == 'https' else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return True, '', '-'          # curl reports "could not reach", as before
+    addrs = []
+    for info in infos:
+        a = ipaddress.ip_address(info[4][0].split('%')[0])
+        if getattr(a, 'ipv4_mapped', None):
+            a = a.ipv4_mapped
+        addrs.append(a)
+    if host.lower() in own:
+        return True, '', '-'
+    if any(not a.is_global for a in addrs):
+        return (False, 'feed on private address not checked (%s resolves to a loopback, '
+                       'link-local or private address) - a stale source on this feed '
+                       'will NOT raise an alert' % host, '-')
+    v4 = sorted(set(str(a) for a in addrs if a.version == 4))
+    literal = True
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        literal = False
+    pin = '%s:%d:%s' % (host, port, ','.join(v4)) if v4 and not literal else '-'
+    return True, '', pin
+
+
 cfgs = j.get('arcgis_configs') or []
 cfgs = list(cfgs.values()) if isinstance(cfgs, dict) else cfgs
-for c in cfgs:
+for n, c in enumerate(cfgs, 1):
     if not isinstance(c, dict):
         continue
     src = c.get('source') or {}
-    url = (src.get('serviceUrl') or '').rstrip('/')
+    url = str(src.get('serviceUrl') or '').rstrip('/')
     if not url:
         continue
     layer = src.get('layerId')
     if layer is None:
         layers = src.get('layers') or []
         layer = (layers[0] or {}).get('layerId') if layers else 0
-    name = c.get('configName') or 'unnamed'
-    print('%s\t%s\t%s' % (name, url, layer if layer is not None else 0))
+    layer = str(layer if layer is not None else 0)
+    name = str(c.get('configName') or 'unnamed')
+    if NAME_BAD.search(name):
+        print('SKIP\tfeed #%d\tthe feed name has a "|" or a control character - not checked, '
+              'rename it in the flow\t-\t-' % n)
+        continue
+    if not re.fullmatch(r'[0-9]{1,6}', layer):
+        print('SKIP\t%s\tthe layer id is not a number - not checked\t-\t-' % name)
+        continue
+    ok, reason, pin = check(url)
+    if not ok:
+        print('SKIP\t%s\t%s\t-\t-' % (name, reason))
+        continue
+    print('OK\t%s\t%s\t%s\t%s' % (name, url, layer, pin))
 PY
 )
 
@@ -82,11 +172,18 @@ NOW_EPOCH=$(date -u +%s)
 STALE=""
 SIG=""
 
-while IFS=$'\t' read -r NAME URL LAYER; do
+while IFS=$'\t' read -r KIND NAME URL LAYER PIN; do
   [ -z "$URL" ] && continue
+  if [ "$KIND" != "OK" ]; then
+    log_msg "$NAME: $URL"
+    continue
+  fi
+  # Only http(s), also after a redirect, and only the address that was checked above.
+  CURL_SAFE=(--proto '=https,http' --proto-redir '=https,http')
+  [ "$PIN" != "-" ] && CURL_SAFE+=(--resolve "$PIN")
   # Cache-bust: ArcGIS Online serves layer metadata through its CDN too, and a cached
   # copy would report a stale-looking timestamp long after the publisher recovered.
-  META=$(curl -sS -f --max-time "$CURL_TIMEOUT" \
+  META=$(curl -sS -f --max-time "$CURL_TIMEOUT" "${CURL_SAFE[@]}" \
     -H "User-Agent: infra-TAK" \
     "${URL}/${LAYER}?f=json&_ts=${NOW_EPOCH}" 2>/dev/null)
   if [ -z "$META" ]; then

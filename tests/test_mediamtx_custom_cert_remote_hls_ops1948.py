@@ -677,6 +677,7 @@ def test_the_install_helper_fills_the_script_writes_both_units_and_enables_the_t
         calls['script'] = (name, dict(vals))
     ns = {'os': os, 'BrokerError': BrokerError, '_makedirs_priv': lambda p, exist_ok=True: None,
           '_gd_install_script': gd_install, '_gd_template': lambda n: 'tpl',
+          '_mediamtx_record_host_key': lambda h, p, plog=None: calls.setdefault('hostkey', (h, p)),
           '_write_priv': lambda p, c, *a, **k: calls['units'].__setitem__(p, c),
           '_run_priv_chain': lambda cmds, mode='and', **k: calls.__setitem__('chain', cmds)}
     exec(_src('_mediamtx_remote_cert_sync_install'), ns)
@@ -685,6 +686,7 @@ def test_the_install_helper_fills_the_script_writes_both_units_and_enables_the_t
     assert calls['script'][1] == {'MTX_DOMAIN_PLACEHOLDER': DOMAIN, 'MTX_HOST_PLACEHOLDER': HOST,
                                   'MTX_USER_PLACEHOLDER': 'fiops', 'MTX_PORT_PLACEHOLDER': '2222',
                                   'MTX_KEYFILE_PLACEHOLDER': ''}
+    assert calls['hostkey'] == (HOST, 2222), 'the console records the host key for the sync (ops #2206)'
     assert set(calls['units']) == {'/etc/systemd/system/mediamtx-cert-sync.service',
                                    '/etc/systemd/system/mediamtx-cert-sync.timer'}
     assert calls['chain'] == [['systemctl', 'daemon-reload'], ['systemctl', 'enable', '--now', 'mediamtx-cert-sync.timer']]
