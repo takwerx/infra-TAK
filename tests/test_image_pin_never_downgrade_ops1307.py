@@ -112,12 +112,14 @@ assert PIN == 'nodered/node-red:4.1.18-22', PIN
     ('ghcr.io/x/node-red:9.0.0', PIN, (9, 0, 0), False),
     ('nodered/node-red-docker:9.0.0', PIN, None, False),
     # the redis broker, written the three ways compose files carry it
-    # (ops #1525: the pin is 8.12.0; 8.14.0 stands for the next redis, none exists yet)
-    ('redis:8.14.0-alpine', 'redis:8.12.0-alpine', None, True),
-    ('docker.io/library/redis:8.14.0-alpine', 'redis:8.12.0-alpine', None, True),
-    ('redis:8.12.0-alpine', 'redis:8.12.0-alpine', None, False),
-    ('redis:8.10.3-alpine', 'redis:8.12.0-alpine', None, False),    # the pin before ops #1525: an upgrade
-    ('redis:7.0.10', 'redis:8.12.0-alpine', None, False),
+    # (ops #2198: the pin is 8.12.2; 8.14.0 stands for the next redis, none exists yet)
+    ('redis:8.14.0-alpine', 'redis:8.12.2-alpine', None, True),
+    ('docker.io/library/redis:8.14.0-alpine', 'redis:8.12.2-alpine', None, True),
+    ('redis:8.12.2-alpine', 'redis:8.12.2-alpine', None, False),
+    ('redis:8.12.1-alpine', 'redis:8.12.2-alpine', None, False),    # one patch behind: an upgrade
+    ('redis:8.12.0-alpine', 'redis:8.12.2-alpine', None, False),    # the pin before ops #2198: an upgrade
+    ('redis:8.10.3-alpine', 'redis:8.12.2-alpine', None, False),    # the pin before ops #1525: an upgrade
+    ('redis:7.0.10', 'redis:8.12.2-alpine', None, False),
     # WebODM
     ('webodm/webodm_webapp:4.1.0', 'webodm/webodm_webapp:4.0.1', None, True),
     ('webodm/webodm_webapp:4.0.1', 'webodm/webodm_webapp:4.0.1', None, False),
