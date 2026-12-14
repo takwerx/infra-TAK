@@ -2647,8 +2647,8 @@ MEDIAMTX_EDITOR_PATH = "config-editor"  # subdir containing mediamtx_config_edit
 # The tag picks the release; MEDIAMTX_EDITOR_SHA is what every fetch is checked against.
 # Bump both together, only after the editor release is box-tested. tests/test_pinned_third_party_ops637.py
 # fails if either goes back to a branch name.
-MEDIAMTX_EDITOR_REF = "v2.1.24"
-MEDIAMTX_EDITOR_SHA = "f0b1c90260fd8ce9f1082d7cc8645f723069a261"  # COMMIT of tag v2.1.24 (git rev-parse v2.1.24^{commit}; v2.1.24 is an annotated tag, so rev-parse v2.1.24 gives the tag object 1a61c58 and raw.githubusercontent answers 404 for it). v2.1.24 (T&E mediamtx-installer ops #1697, pin ops #1866) brings viewer counts that follow MediaMTX 1.22 (readerCount, with the old list as fallback; ops #1648), a quiet start after a Rollback (ops #1601), warnings for a sourceRedirect or fallback that MediaMTX 1.22 refuses, and charset-normalizer 3.5.3 (the editor rebuilds its library folder once). Earlier: v2.1.22 (git rev-parse v2.1.22^{commit}; v2.1.22 is an annotated tag, so rev-parse v2.1.22 gives the tag object 1592cd8 and raw.githubusercontent answers 404 for it). v2.1.22 (T&E mediamtx-installer ops #1429) brings the share-link viewer limits and 24 hour cap (v2.1.21), the settings file for editor address and port (ops #1501), safer rollback and a version check that survives GitHub rate limits; v2.1.17 added the share-link player start fix (ops #900/#940); v2.1.15 added hashed passwords + a random first login (ops #877)
+MEDIAMTX_EDITOR_REF = "v2.1.26"
+MEDIAMTX_EDITOR_SHA = "f85f07827e018b9ca0b158ea7c0eb46d360483fe"  # COMMIT of tag v2.1.26 (git rev-parse v2.1.26^{commit}; v2.1.26 is an annotated tag, so rev-parse v2.1.26 gives the tag object 95508a9 and raw.githubusercontent answers 404 for it). v2.1.26 (pin ops #2199) is the latest of three: v2.1.25 tightens the editor's role checks and fixes an empty listener line and SRT passphrase saves, and v2.1.26 fixes the SRT passphrase in the test tools, checks Write Queue Size (MediaMTX refuses anything but a power of two from 64 to 4096) and moves idna to 3.21. Earlier: v2.1.24 (git rev-parse v2.1.24^{commit}; v2.1.24 is an annotated tag, so rev-parse v2.1.24 gives the tag object 1a61c58 and raw.githubusercontent answers 404 for it). v2.1.24 (T&E mediamtx-installer ops #1697, pin ops #1866) brings viewer counts that follow MediaMTX 1.22 (readerCount, with the old list as fallback; ops #1648), a quiet start after a Rollback (ops #1601), warnings for a sourceRedirect or fallback that MediaMTX 1.22 refuses, and charset-normalizer 3.5.3 (the editor rebuilds its library folder once). Earlier: v2.1.22 (git rev-parse v2.1.22^{commit}; v2.1.22 is an annotated tag, so rev-parse v2.1.22 gives the tag object 1592cd8 and raw.githubusercontent answers 404 for it). v2.1.22 (T&E mediamtx-installer ops #1429) brings the share-link viewer limits and 24 hour cap (v2.1.21), the settings file for editor address and port (ops #1501), safer rollback and a version check that survives GitHub rate limits; v2.1.17 added the share-link player start fix (ops #900/#940); v2.1.15 added hashed passwords + a random first login (ops #877)
 MEDIAMTX_EDITOR_LDAP_BRANCH = None  # LDAP behavior comes from mediamtx_ldap_overlay.py in this repo; use repo default branch
 # The local editor unit's pre-start line that runs the script below (dash: best-effort).
 _MEDIAMTX_EDITOR_PRESTART = 'ExecStartPre=-/usr/bin/python3 /opt/mediamtx-webeditor/ensure_overlay.py'
@@ -142008,10 +142008,13 @@ def _mediamtx_editor_grant_journal_access():
 # after the Python version, so an Ubuntu 22.04 -> 24.04 upgrade (3.10 -> 3.12) leaves the
 # editor unable to import Flask and it never starts. One package list and one installer for
 # deploy, Patch, the remote deploy and the heal below.
-# ops #637: exact versions, so every box gets the same packages. requests is held at 2.32.5, the
-# newest release that still runs on Rocky/RHEL 9's Python 3.9 (2.34 needs 3.10). Bump together,
-# after a deploy on Ubuntu and Rocky.
-_MEDIAMTX_EDITOR_PY_PKGS = ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.32.5', 'psutil==7.2.2')
+# ops #637: exact versions, so every box gets the same packages. requests 2.33+ and urllib3 2.7+ need
+# Python 3.10, but Rocky/RHEL 9 runs the editor on Python 3.9. So the lock holds two requests pins: the one
+# below for Python 3.10 and up, and the one in _MEDIAMTX_EDITOR_PY39_PINS for Python 3.9 (2.32.5 is the
+# newest that runs there, ops #2199). The relock script writes both with markers. Bump together, after a
+# deploy on Ubuntu and Rocky.
+_MEDIAMTX_EDITOR_PY_PKGS = ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.33.0', 'psutil==7.2.2')
+_MEDIAMTX_EDITOR_PY39_PINS = ('requests==2.32.5',)
 # ops #202: certifi is moved forward on every install so the host python drops roots the OS removed;
 # since ops #637 that means a named version, raised on purpose when a root is distrusted.
 _MEDIAMTX_EDITOR_CERTIFI = 'certifi==2026.10.23'
