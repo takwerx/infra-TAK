@@ -55,7 +55,7 @@ def _cut(*names):
     return src
 
 
-def _note(tmp_path, yml=YES, version='14.10.0', remote=False, domain='video.example.net'):
+def _note(tmp_path, yml=YES, version='14.10.0', remote=False, domain='video.example.net', remote_flag=False):
     ct = tmp_path / 'CloudTAK'
     if version:
         (ct / 'api').mkdir(parents=True, exist_ok=True)
@@ -64,9 +64,12 @@ def _note(tmp_path, yml=YES, version='14.10.0', remote=False, domain='video.exam
     sa = tmp_path / 'mediamtx.yml'
     if yml is not None:
         sa.write_text(yml)
+    cfg = {'target_mode': 'remote', 'remote': {'host': '203.0.113.9'}} if remote else {'target_mode': 'local'}
     ns = {'os': os, 're': re, 'json': json,
-          '_get_cloudtak_deployment_config': lambda s: {'target_mode': 'remote' if remote else 'local'},
+          '_get_cloudtak_deployment_config': lambda s: cfg,
           '_get_service_domain': lambda s, k: domain if k == 'cloudtak_video' else ''}
+    # _cloudtak_webrtc_wanted calls _cloudtak_webrtc_remote_video and reads CLOUDTAK_REMOTE_GOLIVE_KEY (PR 1056):
+    # leave either out and the call raises NameError, the note code returns '' and every row below goes quiet.
     exec(compile(_cut('CLOUDTAK_GOLIVE_MIN_VERSION', 'CLOUDTAK_WEBRTC_ICE_PORT', 'CLOUDTAK_WEBRTC_ICE_PORT_ALT',
                       'CLOUDTAK_STANDALONE_MEDIAMTX_YML', 'CLOUDTAK_GO_LIVE_PORT_NOTE',
                       '_cloudtak_tree_version', '_cloudtak_webrtc_local_video', '_cloudtak_standalone_webrtc_on',
@@ -74,7 +77,10 @@ def _note(tmp_path, yml=YES, version='14.10.0', remote=False, domain='video.exam
                       '_cloudtak_webrtc_ice_port', '_cloudtak_webrtc_wanted', '_cloudtak_go_live_port_note'),
                    'app.py', 'exec'), ns)
     ns['CLOUDTAK_STANDALONE_MEDIAMTX_YML'] = str(sa)
-    return ns['_cloudtak_go_live_port_note']({'fqdn': 'example.net'}, str(ct))
+    settings = {'fqdn': 'example.net'}
+    if remote_flag:
+        settings[ns['CLOUDTAK_REMOTE_GOLIVE_KEY']] = True
+    return ns['_cloudtak_go_live_port_note'](settings, str(ct))
 
 
 # ---- when the text applies -----------------------------------------------------------------------
@@ -104,6 +110,7 @@ def test_no_note_without_go_live_here(tmp_path):
     assert _note(tmp_path / 'a', version='14.5.2') == ''     # the old pin has no Go Live
     assert _note(tmp_path / 'b', version=None) == ''         # no checkout to read
     assert _note(tmp_path / 'c', remote=True) == ''          # remote CloudTAK: not set up here
+    assert _note(tmp_path / 'e', remote=True, remote_flag=True) == ''   # remote with Go Live on: still no note
     assert _note(tmp_path / 'd', domain='') == ''            # no video name: no WHIP route
 
 
