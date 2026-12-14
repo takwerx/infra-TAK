@@ -274,6 +274,15 @@ Official: none found. This comes from reading the ATAK-CIV APKs and one enrollme
 - `openssl verify -CAfile roots.pem` is a faithful check only with the system store switched off. Debian and Ubuntu openssl also read `/etc/ssl/certs` (which has G5), so a G5 chain passes there. Use `-no-CApath -no-CAstore`. OpenSSL 1.1.1 and LibreSSL lack some of these options, so fall back (usage error text) to fewer options. RHEL showed no such bug (its hashed-link directory is empty).
 - `-partial_chain` is needed for the intermediate anchor and is absent in LibreSSL. Old openssl can exit 0 on a failed verify: also require the output to end with `: OK`. `-fingerprint` together with `-ext` fails on OpenSSL 4.1. macOS has no `timeout`.
 
+## Rocky 9.9 and SELinux: a root console in /root needs `admin_home_t` rules (ops #2230)
+
+Official: none found. This comes from one box (Rocky-9-EC2-Base-9.9-20261112.0, selinux-policy 38.1.86, Enforcing) and the audit log.
+- A root install keeps the clone and the venv in `/root/infra-TAK`. Files in `/root` are `admin_home_t`. A clone in `/home` is `user_home_t`. Module `takwerx_console` 1.1 only had rules for `user_home_t`.
+- ✅ verified 2026-12-14 on fresh-install rocky-9 (Rocky 9.9 AMI, Enforcing, root console): with module 1.1, `takwerx-console` ends in a crash loop with status 203/EXEC. The AVC is `init_t execute admin_home_t` for `(gunicorn)`. A permissive pass shows two more: `init_t read open admin_home_t` and `unconfined_service_t entrypoint admin_home_t`. No other AVC appears.
+- ✅ verified 2026-12-14 on the same box: module 1.2 (the same read, execute and entrypoint rules on `admin_home_t`, installed by hand) starts the console under Enforcing with 0 AVCs, https 200 and `NRestarts=0`. The console runs as `unconfined_service_t`. `gunicorn` keeps the label `admin_home_t`.
+- A `chcon -t bin_t` on `gunicorn` also works, but pip or a venv rebuild makes new files with the label of `/root` again. So the fix is a policy rule, not a relabel.
+- Assumed, not tested: an older Rocky 9.x policy let this pass.
+
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 
 Written for the stack audit (ops #1311, after the 10.4.8 redis crash loop, infra-TAK #759). The rule (maintainer rule, Thu Nov 26, 2026): before a change ships, list the customer states it can meet and prove each on a box that really has that state, with data written by the NEWEST upstream version. This table is the list. The T&E and the update-path matrix (ops #1309, ops #1308) copy rows from it.
