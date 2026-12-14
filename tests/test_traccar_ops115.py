@@ -287,7 +287,9 @@ def _fake_api(monkeypatch, registration_after_put=False, login_ok=True):
         if (method, path) == ('POST', '/api/users'):
             return 200, {'id': 1}
         if (method, path) == ('GET', '/api/session'):
-            return (200 if login_ok else 401), None
+            return 404, None    # real Traccar 6.16: reads only the session cookie, never Basic auth (box, ops #115)
+        if (method, path) == ('GET', '/api/devices') and auth:
+            return (200, []) if login_ok else (401, None)
         if (method, path) == ('GET', '/api/server') and auth:
             return 200, {'registration': True}
         if (method, path) == ('PUT', '/api/server'):

@@ -381,7 +381,8 @@ def _admin_setup(ctx, plog, s):
     code, _ = _api('POST', '/api/users', {'name': 'admin', 'email': email, 'password': pw})
     if code == 200:
         plog('  ✓ Admin account created')
-    code, _ = _api('GET', '/api/session', auth=(email, pw))
+    # Not GET /api/session: it reads only the session cookie and answers 404 to Basic auth.
+    code, _ = _api('GET', '/api/devices', auth=(email, pw))
     if code != 200:
         # Redeploy over kept data: the operator may have changed this password in Traccar.
         plog('  ⚠ The stored admin login does not work (it was changed inside Traccar). '
