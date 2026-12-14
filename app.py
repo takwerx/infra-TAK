@@ -24815,6 +24815,25 @@ def _emailrelay_ensure_docker_networks(settings=None):
         return None
 
 
+def _emailrelay_ensure_docker_networks_when_ready(wait_s=180):
+    """ops #2206: _post_update_auto_deploy() runs at import, before _MODULE_CTX and the module
+    registry exist (the same-version branch returns right there). The refresh needs both, so wait
+    for `_registry_loaded` (set when mod_registry.load_all returns), then run it once. Gives up
+    quietly after wait_s. Meant for a daemon thread; never raises."""
+    try:
+        waited = 0
+        while '_registry_loaded' not in globals():
+            if waited >= wait_s:
+                print("[emailrelay] Docker networks skipped: the module registry did not load in time", flush=True)
+                return None
+            time.sleep(2)
+            waited += 2
+        return _emailrelay_ensure_docker_networks()
+    except Exception as e:
+        print(f"[emailrelay] Docker networks skipped: {e}", flush=True)
+        return None
+
+
 def _emailrelay_sync_root_alias(settings=None):
     """GH #667: point the host's mail for root at Guard Dog's alert address (else the relay
     From address). Best effort: a failure here never fails the caller's save or update."""
@@ -58580,7 +58599,7 @@ def _mediamtx_record_host_key(host, port, plog=None):
             lines = [l for l in r.stdout.splitlines() if l.strip() and not l.startswith('#')]
         if not lines:
             r = subprocess.run(['ssh-keyscan', '-T', '10', '-p', str(int(port)), '-t',
-                                'ed25519,ecdsa,rsa', str(host)],
+                                'ed25519,ecdsa,rsa', '--', str(host)],
                                capture_output=True, text=True, timeout=40)
             lines = [l for l in (r.stdout or '').splitlines() if l.strip() and not l.startswith('#')]
         if not lines:
@@ -132557,11 +132576,17 @@ def _gd_refresh_mtx_cert_sync():
     if not baked:
         return False
     # ops #2206: a host deployed before the sync pinned its host key has none recorded yet.
-    # Record it before the new script (which refuses an unknown host) is written.
+    # Record it before the new script (which refuses an unknown host) is written. When no key
+    # could be recorded, keep the script that is there: it still works, and the next start retries.
     try:
-        _mediamtx_record_host_key(baked['MTX_HOST_PLACEHOLDER'], int(baked['MTX_PORT_PLACEHOLDER']))
+        _recorded = _mediamtx_record_host_key(baked['MTX_HOST_PLACEHOLDER'], int(baked['MTX_PORT_PLACEHOLDER']))
     except Exception as e:
+        _recorded = False
         print(f"Guard Dog: MediaMTX host key not recorded: {str(e)[:200]}", flush=True)
+    if not _recorded:
+        print("Guard Dog: mediamtx-cert-sync.sh kept as it is until the host key can be recorded "
+              "(retried at the next console start).", flush=True)
+        return False
     try:
         changed = bool(_gd_install_script('mediamtx-cert-sync.sh', _gd_template('mediamtx-cert-sync.sh'), baked))
     except Exception as e:
@@ -143153,13 +143178,9 @@ def _startup_migrations():
         except Exception as _step_e:
             print(f'Startup migration: step "_heal_takportal_ssh_firewall" failed, next steps still run (ops #1343): {_step_e}', flush=True)
 
-        # ops #2206 — a relay from before this fix trusts all of 172.16.0.0/12; narrow it (and the
-        # port 25 rule) to the Docker networks on this box. Idempotent, every boot. A new call in an
-        # update job: wrapped, so an old test namespace without it still runs.
-        try:
-            _emailrelay_ensure_docker_networks()
-        except Exception as _step_e:
-            print(f'Startup migration: step "_emailrelay_ensure_docker_networks" failed, next steps still run (ops #1343): {_step_e}', flush=True)
+        # (ops #2206: the relay's Docker-network refresh is NOT a startup migration. It needs
+        # _MODULE_CTX and mod_registry, and those do not exist yet when this function runs at import.
+        # It runs from _post_update_auto_deploy instead, where the registry is loaded.)
 
         # v10.1.4 (WS2): persist NetBird's store-encryption key BEFORE any image converge —
         # a 0.73+ server booted without server.store.encryptionKey mints an ephemeral key
@@ -144053,6 +144074,17 @@ def _post_update_auto_deploy():
                         print(f"Post-update (same-version): webadmin role re-assert error (non-fatal): {_wre}", flush=True)
             except Exception as _shce:
                 print(f"Post-update (same-version): compose self-heal error (non-fatal): {_shce}", flush=True)
+
+            # ops #2206: a relay from before the hardening trusts all of 172.16.0.0/12; narrow it (and
+            # the port 25 rule) to the Docker networks on this box. This branch runs at import,
+            # BEFORE the module registry loads, so a direct call would fail: a daemon thread waits
+            # for the registry, then runs it. Idempotent, every start. A new call in an update job:
+            # wrapped, so a failure never stops the next steps.
+            try:
+                threading.Thread(target=_emailrelay_ensure_docker_networks_when_ready,
+                                 daemon=True, name='emailrelay-networks').start()
+            except Exception as _ern_e:
+                print(f"Post-update (same-version): relay Docker-network refresh error (non-fatal): {_ern_e}", flush=True)
 
             # ops #126: no update run follows, so carry out a pending TAK client heal request
             # here (e.g. a PgBouncer swap the startup migrations retried, or one an earlier run
@@ -145916,6 +145948,14 @@ def _post_update_auto_deploy():
                             pass
             except Exception as _final_orp_e:
                 print(f"Post-update: final orphan check error (non-fatal): {_final_orp_e}")
+
+            # ops #2206: the Authentik steps above can create or re-address Docker networks, so refresh
+            # the relay's trusted networks (and its port 25 rule) here, after them. Needs the module
+            # registry, so it cannot be a startup migration. Idempotent; a failure never stops the rest.
+            try:
+                _emailrelay_ensure_docker_networks_when_ready()
+            except Exception as _ern_e:
+                print(f"Post-update: relay Docker-network refresh error (non-fatal): {_ern_e}")
 
             # v0.9.19: regenerate Caddyfile + reload Caddy after every version bump so
             # Caddyfile template changes (e.g. MediaMTX HLS header_down rewrite) take

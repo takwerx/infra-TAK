@@ -135,7 +135,8 @@ def test_a_normal_public_https_feed_is_fetched_with_the_protocol_limits(tmp_path
     args = calls[0]
     assert args[args.index('--proto') + 1] == '=https,http'
     assert args[args.index('--proto-redir') + 1] == '=https,http'
-    assert '--resolve' not in args                  # an address literal needs no pin
+    assert '--globoff' in args
+    assert '--resolve' not in args                # an address literal needs no pin
     url = [a for a in args if a.startswith('http')][0]
     assert url.startswith(GOOD + '/0?f=json&_ts=')
     assert 'CA Fire: ok' in log
@@ -230,11 +231,36 @@ def test_a_name_with_one_public_and_one_private_answer_is_not_fetched(monkeypatc
     assert rows[0][0] == 'SKIP'
 
 
-def test_a_name_that_does_not_resolve_is_left_to_curl_as_before(monkeypatch, tmp_path):
+def test_a_name_that_does_not_resolve_is_not_fetched(monkeypatch, tmp_path):
+    # Red on the first version of this fix, which passed an unresolved name on to curl "as before":
+    # nothing was checked, so nothing may be fetched. The log line says why.
     import socket
     rows = _address_check(monkeypatch, tmp_path, [_cfg('https://gone.example.org/rest')],
                           {'gone.example.org': socket.gaierror('no such name')})
-    assert rows == [['OK', 'F', 'https://gone.example.org/rest', '0', '-']]
+    assert rows == [['SKIP', 'F', 'feed host name does not resolve - not fetched', '-', '-']]
+
+
+@pytest.mark.parametrize('url', [
+    'http://{93.184.216.34,169.254.169.254}/arcgis/rest/services/X/FeatureServer',
+    'http://93.184.216.34,169.254.169.254/arcgis/rest/services/X/FeatureServer',
+    'http://[1-9].example.org/arcgis/rest/services/X/FeatureServer',
+    'http://{gis.example.org,metadata.internal}/x',
+])
+def test_a_curl_list_or_range_in_the_address_is_not_fetched(tmp_path, url):
+    """Proof test, red on the first version: curl expands "{a,b}" and "[1-9]" in a URL on its own, so
+    one address that passed the check could be several, none of them checked. The host name of such an
+    address does not resolve, and an unresolved name is no longer passed on."""
+    r, log, calls, baseline = _run(tmp_path, [('Odd', url, 0)])
+    assert r.returncode == 0, r.stderr
+    assert _fetched(calls) == [], 'curl was started for %s' % url
+    assert 'Odd:' in log and 'not fetched' in log
+    assert baseline == ''
+
+
+def test_curl_never_expands_braces_or_ranges_in_the_path_either(tmp_path):
+    # The host is checked, the rest of the address is not: --globoff makes curl take it literally.
+    r, log, calls, _ = _run(tmp_path, [('Brace path', GOOD + '/{a,b}/[1-3]', 0)])
+    assert len(calls) == 1 and '--globoff' in calls[0]
 
 
 def test_a_public_ipv6_only_feed_is_fetched_without_a_pin(monkeypatch, tmp_path):

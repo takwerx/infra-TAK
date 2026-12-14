@@ -377,8 +377,80 @@ def test_the_authentik_hook_no_longer_names_the_whole_range():
     assert 'set_mynetworks' in src and '_emailrelay_port25_open' in src
 
 
-def test_the_start_up_step_is_in_the_migration_and_wrapped():
-    assert re.search(r'try:\n\s+_emailrelay_ensure_docker_networks\(\)\n\s+except Exception', APP_TEXT)
+def _calls_in_try(func_name, callee):
+    """How many calls to `callee` sit inside a try block with an except, in app.py function `func_name`."""
+    func = next(n for n in APP_TREE.body if isinstance(n, ast.FunctionDef) and n.name == func_name)
+    found = set()
+    for node in ast.walk(func):
+        if isinstance(node, ast.Try) and node.handlers:
+            for stmt in node.body:
+                for sub in ast.walk(stmt):
+                    if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == callee):
+                        found.add((sub.lineno, sub.col_offset))
+    return len(found)
+
+
+def test_the_network_refresh_is_not_a_start_up_migration():
+    # Proof test (red on the first version of the fix, which called it from _startup_migrations):
+    # that function runs at import, BEFORE _MODULE_CTX and mod_registry exist, so the call raised
+    # NameError, the try/except hid it, and a relay from before the fix stayed open to all of
+    # 172.16.0.0/12. Unit tests that stub _MODULE_CTX cannot see this; the order in the file can.
+    assert '_emailrelay_ensure_docker_networks' not in _app_func('_startup_migrations')
+    assert APP_TEXT.index('\n_startup_migrations()') < APP_TEXT.index('\n_MODULE_CTX = ')
+    assert APP_TEXT.index('\n_startup_migrations()') < APP_TEXT.index('mod_registry.load_all(_MODULE_CTX)')
+
+
+def test_the_network_refresh_runs_after_an_update_and_at_every_console_start():
+    # Proof test (red on a direct call): _post_update_auto_deploy() is itself called at import, and its
+    # same-version branch returns right there, before the registry loads. So that branch must start a
+    # thread that WAITS for the registry; the full-update branch (already in a thread) uses the same
+    # waiter. A direct call to the bare refresh anywhere in that function would raise NameError, which
+    # the refresh swallows: it would look fine and do nothing.
+    func = _app_func('_post_update_auto_deploy')
+    assert '_emailrelay_ensure_docker_networks(' not in func.replace('_emailrelay_ensure_docker_networks_when_ready', '')
+    assert _calls_in_try('_post_update_auto_deploy', '_emailrelay_ensure_docker_networks_when_ready') == 1
+    assert re.search(r"threading\.Thread\(target=_emailrelay_ensure_docker_networks_when_ready,\s+daemon=True", func)
+    assert APP_TEXT.index('\n_post_update_auto_deploy()') < APP_TEXT.index('mod_registry.load_all(_MODULE_CTX)')
+
+
+def _waiter_ns(loaded_after, calls):
+    """The waiter with a fake clock: `_registry_loaded` appears after `loaded_after` sleeps (None: never)."""
+    ns = _ns()
+    state = {'sleeps': 0}
+
+    def sleep(_s):
+        state['sleeps'] += 1
+        if loaded_after is not None and state['sleeps'] >= loaded_after:
+            ns['_registry_loaded'] = True
+    ns['time'] = types.SimpleNamespace(sleep=sleep)
+    ns['_emailrelay_ensure_docker_networks'] = lambda: calls.append('refresh') or ['net']
+    exec(_app_func('_emailrelay_ensure_docker_networks_when_ready'), ns)
+    return ns, state
+
+
+def test_the_waiter_runs_the_refresh_once_the_registry_is_there():
+    calls = []
+    ns, state = _waiter_ns(3, calls)
+    assert ns['_emailrelay_ensure_docker_networks_when_ready']() == ['net']
+    assert calls == ['refresh'] and state['sleeps'] == 3
+
+
+def test_the_waiter_runs_at_once_when_the_registry_is_already_there():
+    calls = []
+    ns, state = _waiter_ns(None, calls)
+    ns['_registry_loaded'] = True
+    assert ns['_emailrelay_ensure_docker_networks_when_ready']() == ['net']
+    assert calls == ['refresh'] and state['sleeps'] == 0
+
+
+def test_the_waiter_gives_up_quietly_when_the_registry_never_loads():
+    calls = []
+    ns, state = _waiter_ns(None, calls)
+    assert ns['_emailrelay_ensure_docker_networks_when_ready'](wait_s=10) is None
+    assert calls == [] and state['sleeps'] == 5
+
+
+def test_the_port_25_close_is_still_handed_to_the_module():
     assert "'_emailrelay_port25_close': _emailrelay_port25_close" in APP_TEXT
 
 

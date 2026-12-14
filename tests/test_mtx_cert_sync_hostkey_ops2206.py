@@ -331,12 +331,12 @@ def test_the_deploy_records_the_key_before_it_installs_the_script():
 def test_the_startup_refresh_records_the_key_of_a_host_deployed_before_this_change():
     src = _function_source('_gd_refresh_mtx_cert_sync')
     assert src.index('_mediamtx_record_host_key(') < src.index('_gd_install_script(')
-    # it must not stop the refresh, and an old test namespace without the function must pass
+    # a failure to record must never stop the console start
     pre = src[:src.index('_gd_install_script(')]
     assert 'try:' in pre and 'except Exception' in pre
 
 
-def test_the_refresh_records_the_baked_host_and_port():
+def _refresh_ns(record):
     template = SCRIPT.read_text()
     installed = template
     for ph, val in (('MTX_DOMAIN_PLACEHOLDER', DOMAIN), ('MTX_HOST_PLACEHOLDER', HOST),
@@ -344,13 +344,40 @@ def test_the_refresh_records_the_baked_host_and_port():
                     ('MTX_KEYFILE_PLACEHOLDER', '')):
         installed = installed.replace(ph, val)
     m = re.search(r'^_GD_BAKED_MTX_KEYS = .*?(?=^def _auto_update_guarddog)', APP, re.S | re.M)
-    seen = []
+    installs = []
     ns = {'re': re, '_read_priv': lambda p: installed, '_gd_template': lambda n: template,
-          '_gd_install_script': lambda n, t, v: True,
-          '_mediamtx_record_host_key': lambda host, port, plog=None: seen.append((host, port))}
+          '_gd_install_script': lambda n, t, v: installs.append(n) or True,
+          '_mediamtx_record_host_key': record}
     exec(compile(m.group(0), 'app.py:mtx', 'exec'), ns)
+    return ns, installs
+
+
+def test_the_refresh_records_the_baked_host_and_port():
+    seen = []
+    ns, installs = _refresh_ns(lambda host, port, plog=None: seen.append((host, port)) or True)
     assert ns['_gd_refresh_mtx_cert_sync']() is True
     assert seen == [(HOST, 2222)]
+    assert installs == ['mediamtx-cert-sync.sh']
+
+
+def test_the_old_script_is_kept_when_no_key_could_be_recorded():
+    # The new script refuses an unknown host. Without a recorded key it would break a sync that
+    # works today, so the script that is there stays until the next start records the key.
+    ns, installs = _refresh_ns(lambda host, port, plog=None: False)
+    assert ns['_gd_refresh_mtx_cert_sync']() is False
+    assert installs == []
+
+
+def test_the_old_script_is_kept_when_recording_the_key_raises():
+    def boom(host, port, plog=None):
+        raise OSError('broker refused')
+    ns, installs = _refresh_ns(boom)
+    assert ns['_gd_refresh_mtx_cert_sync']() is False
+    assert installs == []
+
+
+def test_the_key_scan_cannot_take_the_host_for_an_option():
+    assert "'ed25519,ecdsa,rsa', '--', str(host)" in APP
 
 
 def test_the_broker_lets_the_console_write_the_host_key_file_and_nothing_else_new():

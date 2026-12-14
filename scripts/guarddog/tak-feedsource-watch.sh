@@ -113,7 +113,10 @@ def check(url):
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
-        return True, '', '-'          # curl reports "could not reach", as before
+        # A name that does not resolve here is not fetched: nothing was checked, so there is
+        # nothing to trust. (It used to go to curl; a URL holding a curl "{a,b}" list reached
+        # other hosts that way.) A real outage shows as this line; the next run tries again.
+        return False, 'feed host name does not resolve - not fetched', '-'
     addrs = []
     for info in infos:
         a = ipaddress.ip_address(info[4][0].split('%')[0])
@@ -179,7 +182,8 @@ while IFS=$'\t' read -r KIND NAME URL LAYER PIN; do
     continue
   fi
   # Only http(s), also after a redirect, and only the address that was checked above.
-  CURL_SAFE=(--proto '=https,http' --proto-redir '=https,http')
+  # --globoff: no curl {a,b} or [1-9] expansion, so the URL means one host (the one checked).
+  CURL_SAFE=(--globoff --proto '=https,http' --proto-redir '=https,http')
   [ "$PIN" != "-" ] && CURL_SAFE+=(--resolve "$PIN")
   # Cache-bust: ArcGIS Online serves layer metadata through its CDN too, and a cached
   # copy would report a stale-looking timestamp long after the publisher recovered.

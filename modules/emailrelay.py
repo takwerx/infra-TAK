@@ -743,7 +743,7 @@ def deploy(ctx, job, params):
         docker_nets = docker_subnets(ctx)
         if not docker_nets:
             plog("ℹ No Docker networks found: the relay trusts this box only. Apps in Docker "
-                 "(Authentik) are added when Docker answers: at the next console start.")
+                 "(Authentik) are added when Docker answers: at the next console start or update.")
         main_cf_additions = render_main_cf_block(relay_host, relay_port, smtp_auth, smtp_tls,
                                                  harden=harden, networks=docker_nets)
         ctx['_write_priv'](main_cf_path, existing + '\n' + main_cf_additions)
