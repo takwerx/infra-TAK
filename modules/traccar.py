@@ -489,8 +489,19 @@ def _check_ports(ctx, brands, previous):
     container holds (a redeploy or a brand change) are not busy."""
     want = set(brand_ports(brands)) | {WEB_PORT, OSMAND_PORT, OWNTRACKS_PORT}
     if _container_running(ctx):
-        want -= set(previous) | {WEB_PORT, OSMAND_PORT, OWNTRACKS_PORT}
+        # Ask Docker too: a deploy that failed after its start (ops #115 box find) never saved
+        # traccar_brand_ports, but its container still holds them, and the retry must not refuse.
+        want -= set(previous) | {WEB_PORT, OSMAND_PORT, OWNTRACKS_PORT} | _own_published_ports(ctx)
     return _busy_ports(ctx, sorted(want))
+
+
+def _own_published_ports(ctx):
+    """Host ports the traccar container publishes (`docker port` lines like '5027/tcp -> 0.0.0.0:5027')."""
+    try:
+        r = ctx['probe_run'](['docker', 'port', CONTAINER], capture_output=True, text=True, timeout=5)
+    except Exception:
+        return set()
+    return {int(m) for m in re.findall(r'->\s*\S*:(\d+)\s*$', r.stdout or '', re.M)}
 
 
 # --- lifecycle --------------------------------------------------------------------------

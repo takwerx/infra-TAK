@@ -262,6 +262,23 @@ def test_busy_ports_reports_only_a_ticked_port_something_holds():
     assert T._busy_ports(ctx, [5027, 5023]) == [5027]
 
 
+def test_retry_after_a_failed_deploy_does_not_call_its_own_port_busy():
+    # box find: the failed deploy never saved traccar_brand_ports, but its container holds 5027
+    class R:
+        def __init__(self, out):
+            self.stdout = out
+
+    def run(cmd, **k):
+        if cmd[:2] == ['docker', 'inspect']:
+            return R('true\n')
+        if cmd[:2] == ['docker', 'port']:
+            return R('5027/tcp -> 0.0.0.0:5027\n5027/tcp -> [::]:5027\n8082/tcp -> 127.0.0.1:8082\n')
+        return R('LISTEN 0 4096 0.0.0.0:5027 0.0.0.0:*\nLISTEN 0 4096 0.0.0.0:5013 0.0.0.0:*\n')
+    ctx = {'probe_run': run}
+    assert T._check_ports(ctx, ['teltonika'], previous=[]) == []
+    assert T._own_published_ports(ctx) == {5027, 8082}
+
+
 def _fake_api(monkeypatch, registration_after_put=False, login_ok=True):
     calls = []
 
