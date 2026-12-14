@@ -2713,8 +2713,16 @@ AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.12.2-alpine'
 # policies; group resources kept on the network-map fallback path; the store engine is read from the open
 # connection). No table, migration or config key changes (upstream compare v0.84.0...v0.84.1); the
 # dashboard has no newer tag than v2.100.0. Rollback: re-pin the dev server image to 0.84.0.
-NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.84.1"  # UNDER TRIAL (ops #427, #819, #1088, #1522)
-NETBIRD_DASHBOARD_DEV_IMAGE = "netbirdio/dashboard:v2.100.0"
+# ops #2197: 0.85.1 / v2.101.0 UNDER TRIAL on dev (T&E only, not promoted; 0.84.1 / v2.100.0 stays the
+# fallback). 0.85.0 lists 8 security fixes: 7 are client-side, 1 is server-side (Signal refuses a peer key
+# that is not a canonical 32-byte key, PR 8857; Signal is internet-facing through Caddy). The management
+# side removes the legacy network-map code and adds ML-KEM support (opt-in, client). Upstream compare
+# v0.84.1...v0.85.1 touches no store, migration or config file (read Mon Dec 14, 2026); the new image
+# is on Docker Hub for amd64, arm and arm64. Dashboard v2.101.0 is the newest tag. Rollback: re-pin the dev
+# pair to 0.84.1 / v2.100.0; the pin-restore heal converges boxes back, and 0.84.1 on a 0.85-migrated
+# store is a T&E row (ops #2197).
+NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.85.1"  # UNDER TRIAL (ops #427, #819, #1088, #1522, #2197)
+NETBIRD_DASHBOARD_DEV_IMAGE = "netbirdio/dashboard:v2.101.0"
 
 
 def _get_netbird_target_images(settings=None):
