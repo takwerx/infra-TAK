@@ -37111,9 +37111,13 @@ _MODULE_UPDATE_ROWS = (
      'TAK Portal page → Update.'),
     ('atlas', 'ATLAS', None, False, 'ATLAS page → Update (or Update all deployments).'),
     ('authentik', 'Authentik', 'goauthentik/authentik', True, 'Authentik page → Update.'),
+    # ops #2178: both MediaMTX updates are done in the web editor, System → Versions tab (labels
+    # read from mediamtx_config_editor.py). This is the binary text; the web editor item gets its
+    # own text in _module_update_candidates. Keep the start "MediaMTX page → open the web editor":
+    # tests/test_update_email_modules_ops608.py checks it.
     ('mediamtx', 'MediaMTX', 'bluenviron/mediamtx', False,
-     'MediaMTX page → open the web editor and update there (the console does not update '
-     'MediaMTX itself).'),
+     'MediaMTX page → open the web editor (Web Console link) → System → Versions → Upgrade '
+     'MediaMTX. The infra-TAK console does not update MediaMTX itself.'),
     ('takserver', 'TAK Server', None, True, 'TAK Server page → Update TAK Server.'),
     ('fedhub', 'Federation Hub', None, True, 'Federation Hub page → Update Federation Hub.'),
     ('netbird', 'NetBird', 'netbirdio/netbird', True, 'NetBird page → Update.'),
@@ -37175,8 +37179,15 @@ def _module_update_candidates(key, label, info, how):
         if info.get('binary_update_available') and info.get('version') and info.get('latest'):
             out.append(one('mediamtx', 'MediaMTX', info['version'], info['latest'], how))
         if info.get('editor_update_available') and info.get('editor_version') and info.get('editor_latest'):
+            # ops #2178: the editor's own button is "Update Web Editor". It replaces and restarts
+            # only the editor service, never MediaMTX.
             out.append(one('mediamtx-editor', 'MediaMTX web editor', info['editor_version'],
-                           info['editor_latest'], how))
+                           info['editor_latest'],
+                           'MediaMTX page → open the web editor (Web Console link) → System → '
+                           'Versions → Update Web Editor. This swaps only the web editor and '
+                           'restarts it, so the page disconnects for a moment. It does not '
+                           'restart MediaMTX or stop streams. The infra-TAK console does not '
+                           'update MediaMTX itself.'))
         return out
     if not (info.get('update_available') and info.get('version') and info.get('latest')):
         return []
