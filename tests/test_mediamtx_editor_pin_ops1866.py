@@ -101,17 +101,26 @@ def _editor_namespace(src, names):
 
 # --- 1. the pin ---------------------------------------------------------------------------------
 
-def test_editor_pin_is_v2_1_24_and_its_commit_ops1866():
-    assert _const('MEDIAMTX_EDITOR_REF') == 'v2.1.24'
-    assert _const('MEDIAMTX_EDITOR_SHA') == V2_1_24_COMMIT
+def _version_tuple(ref):
+    return tuple(int(x) for x in ref.lstrip('vV').split('.'))
+
+
+def test_editor_pin_is_v2_1_24_or_newer_and_a_commit_ops1866():
+    # The pin moved on to v2.1.26 in ops #2199 (tests/test_mediamtx_editor_pin_ops2199.py); what v2.1.24
+    # brought stays in every newer editor, so these checks hold for any pin from v2.1.24 up.
+    ref = _const('MEDIAMTX_EDITOR_REF')
+    assert _version_tuple(ref) >= (2, 1, 24), ref
+    assert re.fullmatch(r'[0-9a-f]{40}', _const('MEDIAMTX_EDITOR_SHA'))
     assert _const('MEDIAMTX_EDITOR_SHA') != V2_1_24_TAG_OBJECT   # raw.githubusercontent answers 404 for a tag object
+    if ref == 'v2.1.24':
+        assert _const('MEDIAMTX_EDITOR_SHA') == V2_1_24_COMMIT
 
 
 # --- 2. what the pinned editor has ---------------------------------------------------------------
 
-def test_pinned_editor_is_v2_1_24_with_the_changes_pulled_in_ops1866():
+def test_pinned_editor_has_the_v2_1_24_changes_pulled_in_ops1866():
     src = _editor_at_pin()
-    assert 'CURRENT_VERSION = "v2.1.24"' in src
+    assert 'CURRENT_VERSION = "%s"' % _const('MEDIAMTX_EDITOR_REF') in src
     assert 'def path_reader_count(' in src                  # viewer counts follow MediaMTX 1.22 (ops #1648)
     assert 'def mediamtx_122_config_warnings(' in src       # warnings for settings 1.22 refuses
     assert 'def venv_refresh_for_rollback(' in src          # quiet start after a Rollback (ops #1601)
@@ -239,11 +248,13 @@ def _pin_fns():
     ('v2.1.17', False),        # a box from before the 10.4.13 pin: Patch moves it up to the pin
     ('v2.1.22', False),        # the previous pin: Patch moves it up to the pin
     ('v2.1.23', False),
-    ('v2.1.24', False),        # at the pin: not newer
-    ('v2.1.25', True),         # the operator used the editor's own Update: Patch leaves it alone
+    ('v2.1.24', False),        # the pin before ops #2199: Patch moves it up to the pin
+    ('v2.1.25', False),        # the security update that was not pinned: Patch moves it up to the pin
+    ('v2.1.26', False),        # at the pin: not newer
+    ('v2.1.27', True),         # the operator used the editor's own Update: Patch leaves it alone
     ('v2.2.0', True),
-    ('v2.1.25-dev', True),
-    ('v2.1.24-dev', False),
+    ('v2.1.27-dev', True),
+    ('v2.1.26-dev', False),
     ('main', False), ('', False), ('unknown', False),   # unreadable: Patch refreshes as it always did
 ])
 def test_patch_web_editor_keeps_a_newer_editor_and_moves_an_older_one_ops1866(installed, newer):
