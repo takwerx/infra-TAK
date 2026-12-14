@@ -92,6 +92,24 @@ def test_cards_show_server_port_protocol_and_sms_only_for_teltonika():
     assert by['gt06']['port'] == 5023 and 'sms' not in by['gt06']
 
 
+def test_queclink_card_names_the_setup_values():
+    # Lead ask (ops #115, Sun Dec 13): Queclink GV500CNA setup on the page, next to the Teltonika SMS.
+    cards = T.brand_cards(['gl200'], 'track.example.org')
+    c = cards[0]
+    assert c['port'] == 5004 and c['protocol'] == 'TCP' and 'sms' not in c
+    setup = dict(c['setup'])
+    assert setup['Main server'] == 'track.example.org'
+    assert setup['Main port'] == '5004'
+    assert setup['Report mode'].startswith('3 ')           # 3 = TCP long connection
+    assert setup['Server command'] == 'AT+GTSRI'
+    assert 'AT+GTBSI' in setup['APN command']
+    assert 'GV500' in T.TRACCAR_BRANDS['gl200']['name']
+
+
+def test_queclink_setup_port_matches_the_brand_port():
+    assert dict(T.queclink_setup('x.y'))['Main port'] == str(T.TRACCAR_BRANDS['gl200']['port'])
+
+
 # ── brand input ──────────────────────────────────────────────────────────────────
 
 def test_validate_brands_accepts_known_and_orders_them():

@@ -127,6 +127,12 @@
   <div class="sms" id="smsText">{{ c.sms }}</div>
   <button class="btn btn-secondary" style="font-size:11px" onclick="copySms()">Copy</button>
   {% endif %}
+  {% if c.setup %}
+  <div class="note" style="margin-top:12px">Queclink: send these by SMS to the tracker. The field order of each command depends on your model and firmware: take it from your model's @Track protocol sheet. The default password is usually the model name in lower case (for example gv500).</div>
+  {% for label, value in c.setup %}
+  <div class="url-row"><span class="url-label">{{ label }}</span><span class="url-val">{{ value }}</span></div>
+  {% endfor %}
+  {% endif %}
 </div>
 {% endfor %}
 

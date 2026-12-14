@@ -63,7 +63,7 @@ TRACCAR_BRANDS = {
     'teltonika': {'name': 'Teltonika (FMB / FMC / FMT)', 'port': 5027, 'protocol': 'teltonika'},
     'gt06':      {'name': 'GT06 / Concox / Wetrack',     'port': 5023, 'protocol': 'gt06'},
     'h02':       {'name': 'H02 / Sinotrack',             'port': 5013, 'protocol': 'h02'},
-    'gl200':     {'name': 'Queclink GL200',              'port': 5004, 'protocol': 'gl200'},
+    'gl200':     {'name': 'Queclink (GL / GV, e.g. GV500)', 'port': 5004, 'protocol': 'gl200'},
     'meitrack':  {'name': 'Meitrack',                    'port': 5020, 'protocol': 'meitrack'},
     'suntech':   {'name': 'Suntech',                     'port': 5011, 'protocol': 'suntech'},
     'watch':     {'name': 'Kids / smart watch (Watch)',  'port': 5093, 'protocol': 'watch'},
@@ -81,6 +81,18 @@ TRACCAR_RESERVED_PORTS = {
 }
 
 TELTONIKA_SMS_FMT = '  setparam 2001:APN;2002:;2003:;2004:{domain};2005:5027;2006:0'
+
+# Queclink (@Track protocol, Traccar `gl200`): set up by SMS with AT+GTBSI (APN) and AT+GTSRI (server).
+# The field order of AT+GTSRI is not the same on every model and firmware (ops #115: two sources for the
+# GV500 family disagree on where the heartbeat field sits), so the page names the values to set and does
+# not print a full command that could be wrong for the operator's model.
+QUECLINK_SETUP_FMT = (
+    ('APN command', 'AT+GTBSI (set the APN of your SIM)'),
+    ('Server command', 'AT+GTSRI'),
+    ('Report mode', '3 (TCP long connection)'),
+    ('Main server', '{domain}'),
+    ('Main port', '5004'),
+)
 
 _COMPOSE = '''\
 # Written by infra-TAK (Traccar module). Rewritten on redeploy and update: edits are lost.
@@ -183,6 +195,10 @@ def teltonika_sms(domain):
     return TELTONIKA_SMS_FMT.format(domain=domain)
 
 
+def queclink_setup(domain):
+    return [(label, value.format(domain=domain)) for label, value in QUECLINK_SETUP_FMT]
+
+
 def brand_cards(brands, host):
     """What the page shows per ticked brand: the exact server address, port and protocol."""
     cards = []
@@ -191,6 +207,8 @@ def brand_cards(brands, host):
         card = {'key': k, 'name': b['name'], 'server': host, 'port': b['port'], 'protocol': 'TCP'}
         if k == 'teltonika':
             card['sms'] = teltonika_sms(host)
+        elif k == 'gl200':
+            card['setup'] = queclink_setup(host)
         cards.append(card)
     return cards
 
