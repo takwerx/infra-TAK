@@ -264,6 +264,15 @@ Official: sudo-rs is the Rust rewrite of sudo that Ubuntu ships as `sudo` from 2
 - `sudo --version` prints `sudo-rs 0.2.13-0ubuntu1.2`, `visudo --version` prints `visudo-rs 0.2.13`. Classic sudo prints `Sudo version 1.9.x` and `visudo version 1.9.x` (Ubuntu 24.04.5: 1.9.15p5). On 26.04 `/usr/bin/sudo` and `/usr/sbin/visudo` are links to `/usr/lib/cargo/bin/sudo` and `/usr/lib/cargo/bin/visudo`.
 - A classic `visudo` would accept `logfile` that sudo-rs cannot read, so the broker treats a box as sudo-rs when either binary says so (`_access_sudo_is_rs`).
 
+## ATAK: the 8446 enrollment certificate is checked against ATAK's own root list (ops #2170)
+
+Official: none found. This comes from reading the ATAK-CIV APKs and one enrollment run. ✅ verified Sun Dec 13, 2026 (APKs read on the dev Mac; enrollment through `tak-dev-emu` against test12 in infra-TAK 10.4.15-alpha, branch `claude/issue-2170`).
+- ATAK 5.6.0.23, 5.7.0.14, 5.8.0.10 and 5.9.0.4 ship `assets/certs/cert_catalog.json` with 11 roots (5 public, 6 DoD). The list is the same in all four. takkernel `CertificateManagerBase` loads it as the trust manager for the enrollment connection. The Android system store is not used: a phone with "DigiCert TLS RSA4096 Root G5" enabled still failed (a real customer box, Dec 10 to 13, 2026).
+- The public roots: DigiCert Global Root CA, DigiCert Global Root G2, DigiCert High Assurance EV Root CA, DigiCert EV RSA CA G2 (an intermediate, trusted as an anchor), ISRG Root X1. A chain that ends at DigiCert TLS RSA4096 Root G5 fails before the phone sends a request, so `takserver-api.log` has no `nio-8446` line.
+- A cross certificate closes the gap: "DigiCert TLS RSA4096 Root G5" signed by "DigiCert Global Root CA" (valid to 2031-11-09). Append it to the served chain and the same phone enrolls.
+- `openssl verify -CAfile roots.pem` is a faithful check only with the system store switched off. Debian and Ubuntu openssl also read `/etc/ssl/certs` (which has G5), so a G5 chain passes there. Use `-no-CApath -no-CAstore`. OpenSSL 1.1.1 and LibreSSL lack some of these options, so fall back (usage error text) to fewer options. RHEL showed no such bug (its hashed-link directory is empty).
+- `-partial_chain` is needed for the intermediate anchor and is absent in LibreSSL. Old openssl can exit 0 on a failed verify: also require the output to end with `: OK`. `-fingerprint` together with `-ext` fails on OpenSSL 4.1. macOS has no `timeout`.
+
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 
 Written for the stack audit (ops #1311, after the 10.4.8 redis crash loop, infra-TAK #759). The rule (maintainer rule, Thu Nov 26, 2026): before a change ships, list the customer states it can meet and prove each on a box that really has that state, with data written by the NEWEST upstream version. This table is the list. The T&E and the update-path matrix (ops #1309, ops #1308) copy rows from it.
