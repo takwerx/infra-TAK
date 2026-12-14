@@ -49873,16 +49873,14 @@ def generate_caddyfile(settings=None):
     if tc_mod.get('installed'):
         # ops #115: Traccar. The web UI keeps its own login (plain accounts, plus Authentik OIDC for
         # admins inside the app), so there is NO forward_auth wrapper: phone apps cannot answer one.
-        # Phone apps report over HTTPS 443: /osmand (Traccar Client) and /owntracks go to the loopback
-        # protocol ports, so phones need no public port. Everything else is the web UI + WebSocket.
+        # Phone apps report over HTTPS 443: /osmand (Traccar Client) goes to the loopback protocol
+        # port, so phones need no public port. Everything else is the web UI + WebSocket. No
+        # /owntracks: Traccar 6.16 cannot take the OwnTracks app's ids (see modules/traccar.py).
         tc_host = sd.get('traccar') or _get_service_domain(settings, 'traccar')
-        lines.append(f"# Traccar — GPS tracking server (web UI 8082, phone apps 5055 / 5144, all loopback)")
+        lines.append(f"# Traccar — GPS tracking server (web UI 8082, phone app 5055, both loopback)")
         lines.append(f"{tc_host} {{")
         lines.append(f"    handle_path /osmand* {{")
         lines.append(f"        reverse_proxy 127.0.0.1:5055")
-        lines.append(f"    }}")
-        lines.append(f"    handle_path /owntracks* {{")
-        lines.append(f"        reverse_proxy 127.0.0.1:5144")
         lines.append(f"    }}")
         lines.append(f"    reverse_proxy 127.0.0.1:8082")
         lines.append(f"}}")

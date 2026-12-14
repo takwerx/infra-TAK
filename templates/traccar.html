@@ -42,7 +42,7 @@
 {% if not traccar.get('installed') %}
 <div class="card">
   <div class="card-title">Deploy Traccar</div>
-  <p style="color:var(--text-secondary);font-size:13px;margin-bottom:14px">GPS tracking server with its own database. Phone apps (Traccar Client, OwnTracks) report over HTTPS through your domain, with no extra port. Hardware trackers need a TCP port: tick the brands you use. Only those ports open.</p>
+  <p style="color:var(--text-secondary);font-size:13px;margin-bottom:14px">GPS tracking server with its own database. Phones use the Traccar Client app and report over HTTPS through your domain, with no extra port. Hardware trackers need a TCP port: tick the brands you use. Only those ports open.</p>
   {% if not tc_info.is_domain %}
   <div class="warn">No domain is set. Traccar still installs, and tracker ports still open. The web UI stays on this box until you set a domain, and phone apps need the domain.</div>
   {% endif %}
@@ -134,11 +134,10 @@
   <div class="card-title">Phone Apps (over HTTPS, no port)</div>
   {% if tc_info.web_url %}
   <div class="url-row"><span class="url-label">Traccar Client</span><span class="url-val">{{ tc_info.osmand_url }}</span></div>
-  <div class="url-row"><span class="url-label">OwnTracks</span><span class="url-val">{{ tc_info.owntracks_url }}</span></div>
   {% else %}
-  <div class="note">Set a domain first. Phone apps report to <span style="font-family:'JetBrains Mono',monospace">https://&lt;your domain&gt;/osmand</span> and <span style="font-family:'JetBrains Mono',monospace">/owntracks</span>.</div>
+  <div class="note">Set a domain first. Phone apps report to <span style="font-family:'JetBrains Mono',monospace">https://&lt;your domain&gt;/osmand</span>.</div>
   {% endif %}
-  <div class="note" style="margin-top:10px">Add each device in the Traccar web UI first. Use the same <b>device identifier</b> in the phone app. Use a long random identifier: anyone who knows an identifier can send positions for that device.</div>
+  <div class="note" style="margin-top:10px">Add each device in the Traccar web UI first. Use the same <b>device identifier</b> in Traccar Client (its Device identifier setting). Use a long random identifier: anyone who knows an identifier can send positions for that device.</div>
 </div>
 
 <div class="card">

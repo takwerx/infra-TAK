@@ -7,8 +7,10 @@ containers, both pinned by tag AND digest (Docker Hub only — Traccar is not on
     postgres:16-alpine            its own database, on a Docker-internal network, no host port
 
 How devices reach it
-  * Phone apps (Traccar Client = OsmAnd protocol, OwnTracks) send over HTTPS 443 through
-    Caddy path routes (/osmand, /owntracks) to loopback 5055 / 5144. No public port.
+  * Phone apps (Traccar Client = OsmAnd protocol) send over HTTPS 443 through the Caddy path
+    route /osmand to loopback 5055. No public port. OwnTracks is left out: its Android app in
+    HTTP mode always sends the id 'owntracks/http/<tid>', and Traccar 6.16 refuses any device
+    identifier with '/' (Device.INVALID_UNIQUE_ID), so no OwnTracks phone could ever report.
   * Hardware trackers need a raw TCP port. The operator ticks brands on the module page;
     ONLY those ports are published and opened in the firewall, and Traccar is told to start
     only those protocols (`protocols.enable`). Never a port range: the 5000-5300 block holds
@@ -48,7 +50,6 @@ TRACCAR_PIN_REV = hashlib.sha256((TRACCAR_IMAGE + POSTGRES_IMAGE).encode()).hexd
 
 WEB_PORT = 8082          # loopback only
 OSMAND_PORT = 5055       # loopback only: phone apps arrive through Caddy
-OWNTRACKS_PORT = 5144    # loopback only
 DB_NAME = DB_USER = 'traccar'
 CONTAINER = 'traccar'
 DB_CONTAINER = 'traccar-db'
@@ -67,13 +68,13 @@ TRACCAR_BRANDS = {
     'suntech':   {'name': 'Suntech',                     'port': 5011, 'protocol': 'suntech'},
     'watch':     {'name': 'Kids / smart watch (Watch)',  'port': 5093, 'protocol': 'watch'},
 }
-TRACCAR_PHONE_PROTOCOLS = ('osmand', 'owntracks')
+TRACCAR_PHONE_PROTOCOLS = ('osmand',)   # no OwnTracks: see the module docstring
 
 # Ports a brand must never use: other infra-TAK services, the console, TAK Server, SSH, web.
 TRACCAR_RESERVED_PORTS = {
     22: 'SSH', 80: 'HTTP (Caddy)', 443: 'HTTPS (Caddy)', 1880: 'Node-RED', 1935: 'RTMP (TVR)',
     3000: 'TAK Portal', 3100: 'TVR web UI', 3478: 'TURN', 5001: 'infra-TAK console',
-    5002: 'CloudTAK loopback', 5055: 'Traccar OsmAnd (loopback)', 5144: 'Traccar OwnTracks (loopback)',
+    5002: 'CloudTAK loopback', 5055: 'Traccar OsmAnd (loopback)',
     5432: 'PostgreSQL', 8080: 'web', 8082: 'Traccar web UI (loopback)', 8089: 'TAK Server',
     8443: 'TAK Server', 8444: 'TAK Server', 8446: 'TAK Server', 8554: 'RTSP', 8555: 'RTSPS',
     8890: 'SRT', 9000: 'Authentik', 9090: 'Authentik', 9091: 'TAK Server', 9092: 'TAK Server',
@@ -116,7 +117,6 @@ services:
     ports:
       - "127.0.0.1:{web_port}:{web_port}"
       - "127.0.0.1:{osmand_port}:{osmand_port}"
-      - "127.0.0.1:{owntracks_port}:{owntracks_port}"
 {brand_ports}    volumes:
       - {dir}/traccar.xml:/opt/traccar/conf/traccar.xml:ro,z
     networks:
@@ -220,7 +220,7 @@ def render_compose(db_pass, brands, directory=TRACCAR_DIR, shared_net=False):
     return _COMPOSE.format(
         postgres_image=POSTGRES_IMAGE, traccar_image=TRACCAR_IMAGE, db_container=DB_CONTAINER,
         container=CONTAINER, db_name=DB_NAME, db_user=DB_USER, db_pass=db_pass, web_port=WEB_PORT,
-        osmand_port=OSMAND_PORT, owntracks_port=OWNTRACKS_PORT, brand_ports=ports, dir=directory,
+        osmand_port=OSMAND_PORT, brand_ports=ports, dir=directory,
         shared_member=(f'      - {SHARED_NETWORK}\n' if shared_net else ''),
         shared_def=(f'  {SHARED_NETWORK}:\n    external: true\n' if shared_net else ''))
 
@@ -487,11 +487,11 @@ def _open_ports(ctx, plog, old, new):
 def _check_ports(ctx, brands, previous):
     """Refuse a ticked port that something else already listens on. Ports our own running
     container holds (a redeploy or a brand change) are not busy."""
-    want = set(brand_ports(brands)) | {WEB_PORT, OSMAND_PORT, OWNTRACKS_PORT}
+    want = set(brand_ports(brands)) | {WEB_PORT, OSMAND_PORT}
     if _container_running(ctx):
         # Ask Docker too: a deploy that failed after its start (ops #115 box find) never saved
         # traccar_brand_ports, but its container still holds them, and the retry must not refuse.
-        want -= set(previous) | {WEB_PORT, OSMAND_PORT, OWNTRACKS_PORT} | _own_published_ports(ctx)
+        want -= set(previous) | {WEB_PORT, OSMAND_PORT} | _own_published_ports(ctx)
     return _busy_ports(ctx, sorted(want))
 
 
@@ -742,7 +742,6 @@ def page_info(ctx):
         'brands': brands, 'cards': brand_cards(brands, host or '<your domain>'),
         'catalog': [{'key': k, 'name': v['name'], 'port': v['port']} for k, v in TRACCAR_BRANDS.items()],
         'osmand_url': f'{base}/osmand' if base else '',
-        'owntracks_url': f'{base}/owntracks' if base else '',
         'admin_email': s.get('traccar_admin_email', ''),
         'oidc': bool(s.get('traccar_oidc')),
         'version': s.get('traccar_version') or '', 'latest': TRACCAR_VERSION,

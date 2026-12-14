@@ -35,7 +35,7 @@ def test_console_and_cloudtak_ports_are_never_in_the_catalog():
     ports = {b['port'] for b in T.TRACCAR_BRANDS.values()}
     assert 5001 not in ports      # infra-TAK console
     assert 5002 not in ports      # CloudTAK loopback bind
-    assert not ports & {T.WEB_PORT, T.OSMAND_PORT, T.OWNTRACKS_PORT}
+    assert not ports & {T.WEB_PORT, T.OSMAND_PORT, 5144}
 
 
 def test_every_catalog_port_is_one_port_not_a_range_and_unique():
@@ -121,8 +121,8 @@ def test_deploy_validate_returns_params():
 
 
 def test_protocols_enable_lists_phone_apps_and_only_ticked_brands():
-    assert T.protocols_enable([]) == 'osmand,owntracks'
-    assert T.protocols_enable(['teltonika', 'meitrack']) == 'osmand,owntracks,teltonika,meitrack'
+    assert T.protocols_enable([]) == 'osmand'
+    assert T.protocols_enable(['teltonika', 'meitrack']) == 'osmand,teltonika,meitrack'
 
 
 # ── compose and config ───────────────────────────────────────────────────────────
@@ -140,14 +140,14 @@ def _published(compose):
 
 def test_compose_publishes_loopback_only_when_nothing_is_ticked():
     pubs = _published(T.render_compose(PASS, []))
-    assert sorted(pubs) == sorted(['127.0.0.1:8082:8082', '127.0.0.1:5055:5055', '127.0.0.1:5144:5144'])
+    assert sorted(pubs) == sorted(['127.0.0.1:8082:8082', '127.0.0.1:5055:5055'])
 
 
 def test_compose_opens_exactly_the_ticked_brand_ports():
     pubs = _published(T.render_compose(PASS, ['teltonika', 'h02']))
     public = sorted(p for p in pubs if p.startswith('0.0.0.0:'))
     assert public == ['0.0.0.0:5013:5013', '0.0.0.0:5027:5027']
-    assert len(pubs) == 5
+    assert len(pubs) == 4
 
 
 def test_database_has_no_host_port_and_sits_on_the_internal_network():
@@ -170,7 +170,7 @@ def test_compose_refuses_a_password_that_is_not_alphanumeric():
 
 def test_config_has_protocols_enable_and_web_url_and_escapes_values():
     xml = T.render_config(PASS, ['teltonika'], 'https://track.example.org')
-    assert "<entry key='protocols.enable'>osmand,owntracks,teltonika</entry>" in xml
+    assert "<entry key='protocols.enable'>osmand,teltonika</entry>" in xml
     assert "<entry key='web.url'>https://track.example.org</entry>" in xml
     xml = T.render_config(PASS, [], 'https://a.example/?x=1&y=<2>')
     assert '&amp;' in xml and '&lt;2&gt;' in xml and '<2>' not in xml
@@ -446,3 +446,11 @@ def test_template_calls_only_routes_the_module_serves():
     used = set(re.findall(r'/api/traccar/([a-z-]+)', html))
     assert used and used <= served, used - served
     assert 'Run any container' not in html and 'docker run' not in html
+
+
+def test_no_owntracks_route_or_protocol():
+    # OwnTracks Android (HTTP mode) sends the id 'owntracks/http/<tid>'; Traccar 6.16 refuses a
+    # device identifier with '/', so an OwnTracks route would only ever answer 400 (box find).
+    assert 'owntracks' not in T.protocols_enable(['teltonika'])
+    assert '5144' not in T.render_compose(PASS, ['teltonika'])
+    assert 'handle_path /owntracks' not in APP and '/owntracks' not in (REPO / 'templates' / 'traccar.html').read_text(encoding='utf-8')
