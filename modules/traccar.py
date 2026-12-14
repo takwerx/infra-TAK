@@ -654,34 +654,78 @@ def uninstall(ctx, job, params):
 _update_status = {'running': False, 'complete': False, 'error': False, 'log': []}
 
 
+#: Bytes read back from the db container per `docker exec`. ⚠️ **Never the whole dump at once.**
+#: On a non-root console `docker` is the broker shim: the broker returns a command's WHOLE stdout,
+#: base64-encoded, in one reply capped at 32 MiB (`MAX_MSG`). A Traccar database with months of
+#: positions is past that, and every Update would stop at its backup with "response exceeds
+#: MAX_MSG". Same size as ATLAS (`atlas_backup.CHUNK`, CORAZ, Dec 5 2026).
+BACKUP_CHUNK = 8 * 1024 * 1024
+#: Where pg_dump writes INSIDE the db container before it is read back in parts. Fixed name:
+#: one update runs at a time, and a stale file is overwritten.
+BACKUP_STAGE = '/tmp/infratak-traccar-backup.dump'
+
+
 def _backup(ctx, plog):
-    """pg_dump -Fc inside the db container, copied out to ~/traccar/backups (dir 700, file 600).
+    """pg_dump -Fc inside the db container, staged there, then read back in BACKUP_CHUNK parts
+    into ~/traccar/backups (dir 700, file 600).
     Raises when it fails: an update never runs without a restore point."""
     bdir = os.path.join(TRACCAR_DIR, 'backups')
     os.makedirs(bdir, mode=0o700, exist_ok=True)
     os.chmod(bdir, 0o700)
     stamp = time.strftime('%Y%m%d-%H%M%S')
     dest = os.path.join(bdir, f'traccar-{stamp}.dump')
-    # pg_dump streams to OUR file: the file belongs to the console user from the start and is mode 600.
+
+    def run(argv, timeout):
+        r = subprocess.run(ctx['_sudo_wrap'](argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=timeout)
+        return r.returncode, r.stdout or b'', (r.stderr or b'').decode('utf-8', 'replace')[-200:]
+
+    def fail(why):
+        raise RuntimeError('database backup failed: ' + why)
+
+    # The parts go into OUR file: it belongs to the console user from the start and is mode 600.
     # (docker cp made a root-owned file; the console, which is not root, then could not chmod it.)
     fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    ok = False
     try:
         with os.fdopen(fd, 'wb') as out:
-            r = subprocess.run(ctx['_sudo_wrap'](['docker', 'exec', DB_CONTAINER, 'pg_dump', '-U', DB_USER,
-                                                  '-d', DB_NAME, '-Fc']),
-                               stdout=out, stderr=subprocess.PIPE, timeout=1800)
-    except Exception:
+            rc, _, err = run(['docker', 'exec', DB_CONTAINER, 'sh', '-c', 'pg_dump -U "$1" -d "$2" -Fc -f "$3"',
+                              'sh', DB_USER, DB_NAME, BACKUP_STAGE], 1800)
+            if rc != 0:
+                fail(err)
+            rc, so, err = run(['docker', 'exec', DB_CONTAINER, 'sh', '-c', 'wc -c < "$1"', 'sh', BACKUP_STAGE], 60)
+            if rc != 0:
+                fail('cannot read the dump size: ' + err)
+            try:
+                total = int(so.decode('ascii', 'replace').strip())
+            except ValueError:
+                fail('cannot read the dump size: %r' % (so[:80],))
+            if total <= 0:
+                fail('the dump is empty')
+            got = index = 0
+            while got < total:
+                want = min(BACKUP_CHUNK, total - got)
+                rc, part, err = run(['docker', 'exec', DB_CONTAINER, 'sh', '-c',
+                                     'dd if="$1" bs="$2" skip="$3" count=1 2>/dev/null', 'sh',
+                                     BACKUP_STAGE, str(BACKUP_CHUNK), str(index)], 300)
+                if rc != 0:
+                    fail('reading part %d of the dump: %s' % (index, err))
+                if len(part) != want:
+                    fail('part %d of the dump is %d bytes, expected %d' % (index, len(part), want))
+                out.write(part)
+                got += want
+                index += 1
+        ok = True
+    finally:
         try:
-            os.unlink(dest)
-        except OSError:
+            run(['docker', 'exec', DB_CONTAINER, 'rm', '-f', BACKUP_STAGE], 60)
+        except Exception:
             pass
-        raise
-    if r.returncode != 0 or os.path.getsize(dest) == 0:
-        try:
-            os.unlink(dest)
-        except OSError:
-            pass
-        raise RuntimeError('database backup failed: ' + (r.stderr or b'').decode('utf-8', 'replace')[-200:])
+        if not ok:
+            try:
+                os.unlink(dest)
+            except OSError:
+                pass
     dumps = sorted(f for f in os.listdir(bdir) if f.startswith('traccar-') and f.endswith('.dump'))
     for old in dumps[:-3]:
         try:

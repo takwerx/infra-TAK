@@ -406,31 +406,83 @@ def test_backup_is_mode_600_and_keeps_three():
     assert re.search(r'\[:?-?3\]|\[3:\]|\[-3:\]', body)
 
 
-def test_backup_streams_pg_dump_into_a_file_the_console_owns(tmp_path, monkeypatch):
-    """Found on a box (ops #115): `docker cp` made a root-owned dump and the non-root console could
-    not chmod it, so every Update failed. The dump now streams into our own mode-600 file."""
-    monkeypatch.setattr(T, 'TRACCAR_DIR', str(tmp_path))
-    calls = []
+class FakeDb:
+    """The traccar-db container as `_backup` sees it: pg_dump writes a staged file, `wc -c` gives
+    its size, `dd` returns one part, `rm` deletes it. Records every argv after `_sudo_wrap`."""
 
-    def fake_run(argv, **kw):
-        calls.append(argv)
+    def __init__(self, data, fail_on=None, short_part=None):
+        self.data, self.fail_on, self.short_part = data, fail_on, short_part
+        self.staged = None
+        self.calls = []
+
+    def __call__(self, argv, **kw):
+        self.calls.append(argv)
+        assert kw.get('stdout') == T.subprocess.PIPE, 'stdout is read in parts, never streamed whole'
         assert 'cp' not in argv, 'no docker cp: it creates a root-owned file'
-        kw['stdout'].write(b'PGDMP-fake')
-        return type('R', (), {'returncode': 0, 'stderr': b''})()
-    monkeypatch.setattr(T.subprocess, 'run', fake_run)
+        script = argv[argv.index('-c') + 1] if '-c' in argv else ' '.join(argv)
+        out = b''
+        if self.fail_on and self.fail_on in script:
+            return type('R', (), {'returncode': 1, 'stdout': b'', 'stderr': b'no such container'})()
+        if 'pg_dump' in script:
+            self.staged = self.data
+        elif script.startswith('wc -c'):
+            out = str(len(self.staged)).encode()
+        elif script.startswith('dd '):
+            bs, skip = int(argv[-2]), int(argv[-1])
+            out = self.staged[bs * skip: bs * (skip + 1)]
+            if self.short_part is not None and skip == self.short_part:
+                out = out[:-1]
+        elif 'rm' in argv:
+            self.staged = None
+        return type('R', (), {'returncode': 0, 'stdout': out, 'stderr': b''})()
+
+
+def test_backup_is_staged_in_the_container_and_read_back_in_parts(tmp_path, monkeypatch):
+    """ops #115 CI: pg_dump on docker exec stdout goes through the broker in ONE reply capped at
+    32 MiB on a non-root console, so a real Traccar database would block every Update. The dump is
+    staged in the db container and read back in BACKUP_CHUNK parts into our own mode-600 file
+    (`docker cp` made a root-owned file the non-root console could not chmod)."""
+    monkeypatch.setattr(T, 'TRACCAR_DIR', str(tmp_path))
+    monkeypatch.setattr(T, 'BACKUP_CHUNK', 4)
+    data = b'PGDMP-fake-dump-of-ten+'          # 23 bytes: 5 full parts and one of 3
+    db = FakeDb(data)
+    monkeypatch.setattr(T.subprocess, 'run', db)
     log = []
     T._backup({'_sudo_wrap': lambda a: ['sudo'] + a}, log.append)
     dumps = list((tmp_path / 'backups').glob('traccar-*.dump'))
-    assert len(dumps) == 1 and dumps[0].read_bytes() == b'PGDMP-fake'
+    assert len(dumps) == 1 and dumps[0].read_bytes() == data
     assert stat.S_IMODE(dumps[0].stat().st_mode) == 0o600
-    assert 'pg_dump' in calls[0] and '-Fc' in calls[0]
+    dump_call = db.calls[0]
+    assert dump_call[:4] == ['sudo', 'docker', 'exec', T.DB_CONTAINER]
+    assert '-Fc' in dump_call[dump_call.index('-c') + 1] and T.BACKUP_STAGE in dump_call
+    assert sum(1 for c in db.calls if 'dd if="$1"' in ' '.join(c)) == 6
+    assert db.calls[-1][-3:] == ['rm', '-f', T.BACKUP_STAGE], 'staged dump is removed from the container'
+    assert db.staged is None
 
 
 def test_backup_failure_leaves_no_empty_dump(tmp_path, monkeypatch):
     monkeypatch.setattr(T, 'TRACCAR_DIR', str(tmp_path))
-    monkeypatch.setattr(T.subprocess, 'run',
-                        lambda argv, **kw: type('R', (), {'returncode': 1, 'stderr': b'no such container'})())
+    db = FakeDb(b'x', fail_on='pg_dump')
+    monkeypatch.setattr(T.subprocess, 'run', db)
     with pytest.raises(RuntimeError, match='database backup failed'):
+        T._backup({'_sudo_wrap': lambda a: a}, lambda m: None)
+    assert not list((tmp_path / 'backups').glob('*.dump'))
+    assert db.calls[-1][-3:] == ['rm', '-f', T.BACKUP_STAGE]
+
+
+def test_backup_short_part_is_an_error_never_a_short_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, 'TRACCAR_DIR', str(tmp_path))
+    monkeypatch.setattr(T, 'BACKUP_CHUNK', 4)
+    monkeypatch.setattr(T.subprocess, 'run', FakeDb(b'0123456789', short_part=1))
+    with pytest.raises(RuntimeError, match='part 1 of the dump is 3 bytes, expected 4'):
+        T._backup({'_sudo_wrap': lambda a: a}, lambda m: None)
+    assert not list((tmp_path / 'backups').glob('*.dump'))
+
+
+def test_backup_empty_dump_is_an_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, 'TRACCAR_DIR', str(tmp_path))
+    monkeypatch.setattr(T.subprocess, 'run', FakeDb(b''))
+    with pytest.raises(RuntimeError, match='the dump is empty'):
         T._backup({'_sudo_wrap': lambda a: a}, lambda m: None)
     assert not list((tmp_path / 'backups').glob('*.dump'))
 
