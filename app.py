@@ -64942,6 +64942,8 @@ def _cloudtak_go_live_port_note(settings, cloudtak_dir=None):
     operator's, and the console cannot see it. Empty text when the box uses 8189 or has no Go Live.
     Text only: changes nothing on the box. Never raises."""
     try:
+        if _cloudtak_webrtc_remote_video(settings):
+            return ''   # a CloudTAK on a second server always uses 8189 there (ops #2122): no 8190 text
         if _cloudtak_webrtc_wanted(settings, cloudtak_dir) \
                 and _cloudtak_webrtc_ice_port() == CLOUDTAK_WEBRTC_ICE_PORT_ALT:
             return CLOUDTAK_GO_LIVE_PORT_NOTE
