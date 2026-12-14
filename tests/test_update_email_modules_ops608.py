@@ -272,3 +272,47 @@ def test_installed_but_unreadable_version_is_unknown_not_fixed():
 
 def test_node_red_is_left_out_on_purpose():
     assert 'nodered' not in {r[0] for r in _table('_MODULE_UPDATE_ROWS')}
+
+
+# ── ops #2178: the MediaMTX mail names the real editor path and button ────────────────────
+# The editor's labels (mediamtx-installer config-editor): sidebar group "System", tab
+# "Versions", buttons "Upgrade MediaMTX" (the binary) and "Update Web Editor" (the editor).
+BOTH_MTX = {'version': '1.20.0', 'latest': '1.21.3', 'binary_update_available': True,
+            'update_available': True, 'editor_version': '2.1.26', 'editor_latest': '2.1.27',
+            'editor_update_available': True}
+
+
+def test_mediamtx_mail_names_the_editor_path_and_button_for_each_item():
+    pending, unknown = _items({'mediamtx': dict(BOTH_MTX)})
+    by_key = {p['key']: p for p in pending}
+    assert sorted(by_key) == ['mediamtx', 'mediamtx-editor'] and not unknown
+    binary, editor = by_key['mediamtx']['how'], by_key['mediamtx-editor']['how']
+    for how in (binary, editor):
+        assert how.startswith('MediaMTX page → open the web editor')
+        assert 'System → Versions →' in how
+        assert 'does not update MediaMTX itself' in how
+        assert 'Console page' not in how and 'Update Now' not in how  # not the editor's labels
+    assert 'Upgrade MediaMTX' in binary and 'Update Web Editor' not in binary
+    assert 'Update Web Editor' in editor and 'Upgrade MediaMTX' not in editor
+    assert 'swaps only the web editor' in editor and 'does not restart MediaMTX' in editor
+
+
+def test_mediamtx_mail_shows_both_paths_once_and_is_not_resent_for_the_same_versions():
+    pending, _ = _items({'mediamtx': dict(BOTH_MTX)})
+    r, sent, saved = _sweep(pending, {})
+    assert r['emailed'] is True and len(sent) == 1
+    body = sent[0][1]
+    assert body.count('To install: MediaMTX page → open the web editor') == 2
+    assert body.count('→ System → Versions → Upgrade MediaMTX.') == 1
+    assert body.count('→ System → Versions → Update Web Editor.') == 1
+    # the dedup key is the target version, not the wording: the same versions are not mailed twice
+    assert {p['identity'] for p in pending} == {'1.21.3', '2.1.27'}
+    r2, sent2, _ = _sweep(pending, saved[-1])
+    assert r2['emailed'] is False and sent2 == []
+
+
+def test_mediamtx_editor_only_update_shows_only_the_editor_button():
+    info = dict(BOTH_MTX, binary_update_available=False, update_available=False)
+    pending, _ = _items({'mediamtx': info})
+    assert [p['key'] for p in pending] == ['mediamtx-editor']
+    assert 'Update Web Editor' in pending[0]['how'] and 'Upgrade MediaMTX' not in pending[0]['how']
