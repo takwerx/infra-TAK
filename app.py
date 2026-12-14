@@ -25294,6 +25294,34 @@ def guarddog_deploy_api():
     threading.Thread(target=run_guarddog_deploy, args=(alert_email,), daemon=True).start()
     return jsonify({'success': True})
 
+def _ufw_deny_verify_sh(db_port):
+    """Shell snippet (ops #2222): after the two `ufw deny` calls, check that BOTH denies exist,
+    retry the missing ones once, and print `FW_WARN: ...` (also to the box's syslog) if one is
+    still missing. The calls above throw all output away, so a ufw call that failed once left
+    8080 and the database port without their deny and nothing said so (split test
+    fi-20261214-144247: allow rules present, no deny for 5432 or 8080).
+
+    ufw active: the rules come from `ufw status`. ufw installed but inactive (stock cloud
+    images): `ufw status` lists no rules, so read `ufw show added` instead rather than warn
+    for nothing. Never fails the deploy: it only prints, and the chain goes on to AGENT_OK."""
+    dp = int(db_port)
+    return (
+        '_dn() { _fo=$(sudo ufw status 2>/dev/null); '
+        'case "$_fo" in *"Status: active"*) printf "%s\\n" "$_fo" | grep -Eq "^$1/tcp[[:space:]]+DENY";; '
+        '*) _fo=$(sudo ufw show added 2>/dev/null); printf "%s\\n" "$_fo" | grep -Eq "^ufw deny $1/tcp";; esac; }; '
+        '_FWM=""; for _P in 8080 ' + str(dp) + '; do _dn $_P || _FWM="$_FWM $_P"; done; '
+        'if [ -n "$_FWM" ]; then sleep 1; '
+        'for _P in $_FWM; do sudo ufw deny $_P/tcp >/dev/null 2>&1; done; '
+        '_FWM2=""; for _P in $_FWM; do _dn $_P || _FWM2="$_FWM2 $_P"; done; '
+        'if [ -n "$_FWM2" ]; then '
+        '_FWW="FW_WARN: ufw deny rule missing after retry for port(s):$_FWM2"; echo "$_FWW"; '
+        'logger -t infra-tak "$_FWW" >/dev/null 2>&1; fi; fi; '
+    )
+
+def _fw_warn_text(out):
+    """The `FW_WARN: ...` lines from _ufw_deny_verify_sh, as one string ('' when none)."""
+    return ' '.join(l.strip() for l in (out or '').splitlines() if l.strip().startswith('FW_WARN:'))
+
 def _remote_healthagent_fw_step(db_port, extra_src_ip=''):
     """Shell snippet (run over SSH on Server One with sudo NOPASSWD) that opens 8080 — and,
     on ufw, converges db_port — for the console's source IP(s), on whichever host firewall
@@ -25327,6 +25355,7 @@ def _remote_healthagent_fw_step(db_port, extra_src_ip=''):
         + esi_ufw +
         'sudo ufw deny 8080/tcp >/dev/null 2>&1; '
         f'sudo ufw deny {dp}/tcp >/dev/null 2>&1; '
+        + _ufw_deny_verify_sh(dp)
     )
     return ('if command -v firewall-cmd >/dev/null 2>&1 && sudo firewall-cmd --state >/dev/null 2>&1; then '
             + fd + 'elif command -v ufw >/dev/null 2>&1; then ' + ufw + 'fi; ')
@@ -25420,6 +25449,9 @@ def _deploy_health_agent_to_server_one(s1_cfg):
         _module_stage_release(_stage_cfg)
     if not ok or 'AGENT_OK' not in (out or ''):
         return False, f'Setup failed: {(out or "")[:150]}'
+    _fw_warn = _fw_warn_text(out)
+    if _fw_warn:
+        return True, 'Health agent deployed (port 8080/health for Guard Dog). ⚠ ' + _fw_warn
     return True, 'Health agent deployed (port 8080/health for Guard Dog).'
 
 
@@ -38993,6 +39025,8 @@ def run_guarddog_deploy(alert_email, keep_off=False):
                         _module_stage_release(_gd_stage_cfg)
                     if ok and 'AGENT_OK' in (out or ''):
                         plog(f"✓ Health agent running on Server One — http://{s1_host}:8080/health")
+                        if _fw_warn_text(out):
+                            plog(f"⚠ Server One firewall: {_fw_warn_text(out)}")
                     else:
                         plog(f"⚠ Health agent install on Server One had issues: {(out or '')[:200]}")
                 else:
