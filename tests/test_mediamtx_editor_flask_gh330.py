@@ -75,7 +75,7 @@ class Box:
             '_read_priv': lambda p: box.files.get(p), '_write_priv': write, '_sudo_wrap': lambda c: c,
             'print': lambda *a, **k: None,
             '_MEDIAMTX_EDITOR_USER': 'takwerx', '_MEDIAMTX_EDITOR_HOME_DROPIN': DROPIN,
-            '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.32.5', 'psutil==7.2.2'),
+            '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.33.0', 'psutil==7.2.2'),
             '_MEDIAMTX_EDITOR_LOCK': '/repo/requirements-mediamtx-editor.txt',   # ops #1872: the hash-locked file
             '_MEDIAMTX_EDITOR_CERTIFI': 'certifi==2026.10.23',
             '_MEDIAMTX_EDITOR_PY_IMPORTS': 'import flask, ruamel.yaml, requests, psutil',
@@ -224,7 +224,7 @@ def test_remote_install_gets_past_the_apt_owned_blinker(tmp_path):
     lock.write_text('flask==3.1.3 --hash=sha256:00\n')
     import base64
     ns = {'_module_run': module_run, '_module_run_root': module_run, 'shlex': shlex, '_b64': base64,
-          '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.32.5', 'psutil==7.2.2'),
+          '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.33.0', 'psutil==7.2.2'),
           '_MEDIAMTX_EDITOR_LOCK': str(lock),     # ops #1872: the hash-locked file travels inside the command
           '_MEDIAMTX_EDITOR_CERTIFI': 'certifi==2026.10.23',
           '_MEDIAMTX_PIP_DISTRO_OWNED': 'Cannot uninstall',

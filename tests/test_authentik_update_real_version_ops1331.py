@@ -169,7 +169,8 @@ class Box:
         raise AssertionError('unexpected docker call: %r' % (a,))
 
 
-def run_update(box, monkeypatch, home, channel='main', dev_latest=None, store=None, files=None, vetted=None):
+def run_update(box, monkeypatch, home, channel='main', dev_latest=None, store=None, files=None, vetted=None,
+               live='same'):
     """`store` is the console's settings.json (kept across presses by passing the same dict);
     `files` maps a root-owned path to the text `_read_priv` returns for it; `vetted` stands in for
     AUTHENTIK_VETTED_RELEASE (ops #1751: the dev-channel cap of ops #1742 stops a move to a new family
@@ -227,6 +228,8 @@ def run_update(box, monkeypatch, home, channel='main', dev_latest=None, store=No
         '_sudo_wrap': lambda c: list(c),
         '_run_priv_chain': run_chain, '_write_priv': write_priv, '_read_priv': read_priv,
         '_get_authentik_latest_release_tag': lambda use_cache=True: dev_latest,
+        # ops #2096: what GitHub answers right now (`live_only`); 'same' = the answer above, None = the lookup failed
+        '_gh_latest_release_tag': lambda repo, fresh=False, live_only=False: dev_latest if live == 'same' else live,
         '_patch_authentik_compose_network': lambda *a, **k: None,
         '_authentik_compose_lock': lock,
         '_guarddog_authentik_update_begin': lambda why: False,
