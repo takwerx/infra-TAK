@@ -181,7 +181,7 @@ def test_patch_leaves_a_current_remote_unit_as_it_is(tmp_path):
 def test_the_remote_deploy_writes_the_pre_start_and_the_flag_into_its_unit():
     src = _fn_src('_run_mediamtx_deploy_remote')
     unit = next(ln for ln in src.split('\n') if ln.lstrip().startswith('editor_svc = '))
-    assert '{_prestart_line}ExecStart=' in unit        # pre-start right before ExecStart
+    assert '{_prestart_line}{_mediamtx_editor_exec_line(_editor_interp)}' in unit        # pre-start right before ExecStart
     assert '{_MEDIAMTX_EDITOR_REMOTE_ENV}' in unit      # the flag the script reads
     assert 'Environment=PORT=5080' in unit
     # the script is on the host before the unit that names it, and the host's own account

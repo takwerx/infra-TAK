@@ -10,6 +10,9 @@ that keeps rules in a file, so they check the exact arguments the relay would pa
 iptables, in order. The golden file `fixtures/relay_slot1_rules.txt` was made by running
 the PRE-change script (v10.4.8, the one every existing relay runs) through the same fakes:
 box 1's rules must never change, byte for byte.
+
+ops #2242 added tcp+udp 8189 and 8190 to the golden file, and nothing else: a new forwarded port is
+the only reason this file may change, and every rule already in it stays as it was.
 """
 import json
 import os
