@@ -296,3 +296,157 @@ def test_a_deb_upload_still_goes_on_to_the_old_checks():
     _exec(['upload_fedhub_package'], ns)
     out = ns['upload_fedhub_package']()
     assert saved and out['success'] is True
+
+
+# ── a local hub: the broker shim is not apt (ops #1953, found in the 10.4.15 T&E on a Rocky 9 console) ──
+# The non-root console has `.shims` first on PATH, and install-shims.sh writes an apt-get and a dpkg shim on
+# every box. `command -v apt-get` found the shim on Rocky, said apt=yes, and the deploy ran on to
+# "No Federation Hub .deb in uploads". A local target now asks _host_has_bin(), which skips the shim dir.
+
+class _FakeShutil:
+    """shutil.which that only sees folders under `root`, so the test does not depend on the real /usr/bin
+    of the machine running it (CI is Ubuntu and has a real apt-get). The folder list still comes from
+    _host_has_bin(), so the shim skip is the code under test."""
+
+    def __init__(self, root):
+        self.root = str(root)
+
+    def which(self, name, path=None):
+        for d in (path or '').split(os.pathsep):
+            p = os.path.join(d, name)
+            if d.startswith(self.root) and os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
+        return None
+
+
+def _exe(folder, *names):
+    folder.mkdir(parents=True, exist_ok=True)
+    for n in names:
+        p = folder / n
+        p.write_text('#!/bin/sh\nexit 0\n')
+        p.chmod(0o755)
+
+
+def _local_ns(tmp_path, monkeypatch, path_dirs, os_release=None):
+    """The real probe functions, with PATH = path_dirs and a fake /etc/os-release."""
+    root = tmp_path.resolve()
+    shim = root / 'shims'
+    monkeypatch.setenv('PATH', os.pathsep.join(str(d) for d in path_dirs))
+    rel = root / 'os-release'
+    if os_release is not None:
+        rel.write_text(os_release)
+    real_open = open
+    calls = []
+
+    def fake_open(path, *a, **k):
+        return real_open(rel if path == '/etc/os-release' else path, *a, **k)
+
+    def shell_run(cfg, cmd, timeout=120, log_fn=None):  # stands in for _module_run: a shell with the console's PATH
+        calls.append((cfg, cmd))
+        r = subprocess.run(['/bin/sh', '-c', cmd], capture_output=True, text=True)
+        return r.returncode == 0, r.stdout + r.stderr
+
+    ns = {'os': os, 're': __import__('re'), 'shutil': _FakeShutil(root), 'open': fake_open,
+          '_BROKER_SHIM_DIR': str(shim), '_module_run': shell_run}
+    exec(_const('_FEDHUB_HOST_PROBE_CMD'), ns)
+    # (a name missing from app.py is skipped here, so the checks below fail on behaviour, not on a KeyError)
+    _exec([n for n in ('_host_has_bin', '_fedhub_host_refusal_from_probe', '_fedhub_local_probe_output',
+                       '_fedhub_host_refusal') if n in _FNS], ns)
+    ns['_calls'] = calls
+    return ns
+
+
+ROCKY_RELEASE = 'NAME="Rocky Linux"\nPRETTY_NAME="Rocky Linux 9.9 (Blue Onyx)"\nID="rocky"\n'
+UBUNTU_RELEASE = 'NAME="Ubuntu"\nPRETTY_NAME="Ubuntu 22.04.5 LTS"\nID=ubuntu\n'
+LOCAL = {'target_mode': 'local'}
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='runs shell')
+def test_the_shell_probe_is_fooled_by_the_shims_which_is_why_a_local_hub_does_not_use_it(tmp_path, monkeypatch):
+    shim, empty = tmp_path.resolve() / 'shims', tmp_path.resolve() / 'empty'
+    _exe(shim, 'apt-get', 'dpkg', 'ufw', 'firewall-cmd')
+    empty.mkdir()
+    ns = _local_ns(tmp_path, monkeypatch, [shim, empty], ROCKY_RELEASE)
+    out = subprocess.run(['/bin/sh', '-c', ns['_FEDHUB_HOST_PROBE_CMD']], capture_output=True, text=True,
+                         env={'PATH': f'{shim}{os.pathsep}{empty}'}).stdout
+    assert 'apt=yes dpkg=yes' in out, out   # the bug: the shim answers `command -v`
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='runs shell')
+def test_local_rocky_console_with_only_shims_is_refused_and_the_shell_probe_is_not_used(tmp_path, monkeypatch):
+    shim, empty = tmp_path.resolve() / 'shims', tmp_path.resolve() / 'empty'
+    _exe(shim, 'apt-get', 'dpkg', 'ufw', 'firewall-cmd')
+    empty.mkdir()
+    ns = _local_ns(tmp_path, monkeypatch, [shim, empty], ROCKY_RELEASE)
+    msg = ns['_fedhub_host_refusal'](dict(LOCAL))
+    assert msg and 'This host is Rocky Linux and has no apt' in msg and 'Nothing was changed on this host' in msg
+    assert ns['_calls'] == []              # a local target never goes through the shim PATH shell
+    assert ns['_fedhub_local_probe_output']() == 'FEDHUB_HOST apt=no dpkg=no name=Rocky Linux 9.9 (Blue Onyx)'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='runs shell')
+def test_local_ubuntu_console_with_shims_first_and_a_real_apt_get_is_not_refused(tmp_path, monkeypatch):
+    shim, real = tmp_path.resolve() / 'shims', tmp_path.resolve() / 'usr-bin'
+    _exe(shim, 'apt-get', 'dpkg')
+    _exe(real, 'apt-get', 'dpkg')
+    ns = _local_ns(tmp_path, monkeypatch, [shim, real], UBUNTU_RELEASE)
+    assert ns['_fedhub_local_probe_output']() == 'FEDHUB_HOST apt=yes dpkg=yes name=Ubuntu 22.04.5 LTS'
+    assert ns['_fedhub_host_refusal'](dict(LOCAL)) is None
+
+
+def test_local_root_console_without_shims_and_a_real_apt_get_is_not_refused(tmp_path, monkeypatch):
+    real = tmp_path.resolve() / 'usr-bin'
+    _exe(real, 'apt-get', 'dpkg')
+    ns = _local_ns(tmp_path, monkeypatch, [real], UBUNTU_RELEASE)
+    assert ns['_fedhub_host_refusal'](dict(LOCAL)) is None
+
+
+def test_local_host_with_apt_get_but_no_dpkg_is_refused(tmp_path, monkeypatch):
+    shim, real = tmp_path.resolve() / 'shims', tmp_path.resolve() / 'usr-bin'
+    _exe(shim, 'apt-get', 'dpkg')
+    _exe(real, 'apt-get')
+    ns = _local_ns(tmp_path, monkeypatch, [shim, real], UBUNTU_RELEASE)
+    assert ns['_fedhub_host_refusal'](dict(LOCAL))
+
+
+def test_local_probe_with_no_os_release_still_decides_by_the_binaries(tmp_path, monkeypatch):
+    real = tmp_path.resolve() / 'usr-bin'
+    _exe(real, 'apt-get', 'dpkg')
+    ns = _local_ns(tmp_path, monkeypatch, [real], None)   # no os-release file written
+    assert ns['_fedhub_local_probe_output']() == 'FEDHUB_HOST apt=yes dpkg=yes name=unknown'
+    assert ns['_fedhub_host_refusal'](dict(LOCAL)) is None
+
+
+def test_local_target_mode_missing_is_treated_as_local(tmp_path, monkeypatch):
+    shim = tmp_path.resolve() / 'shims'
+    _exe(shim, 'apt-get', 'dpkg')
+    ns = _local_ns(tmp_path, monkeypatch, [shim], ROCKY_RELEASE)
+    assert ns['_fedhub_host_refusal']({})   # the same default _module_run uses: anything but 'remote' is this box
+
+
+def test_a_failure_inside_the_local_probe_never_refuses(tmp_path, monkeypatch):
+    ns = _local_ns(tmp_path, monkeypatch, [tmp_path.resolve()], ROCKY_RELEASE)
+
+    def boom(name):
+        raise OSError('no')
+    ns['_host_has_bin'] = boom
+    assert ns['_fedhub_host_refusal'](dict(LOCAL)) is None
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='runs shell')
+def test_a_remote_target_still_asks_the_remote_host_with_the_shell_probe(tmp_path, monkeypatch):
+    # The remote host has no shims on its PATH: it keeps the shell probe over SSH, same answer, same text.
+    empty = tmp_path.resolve() / 'empty'
+    empty.mkdir()
+    ns = _local_ns(tmp_path, monkeypatch, [empty], UBUNTU_RELEASE)
+    asked = []
+    ns['_module_run'] = lambda cfg, cmd, timeout=120, log_fn=None: asked.append((cfg, cmd)) or (True, ROCKY)
+    msg = ns['_fedhub_host_refusal']({'target_mode': 'remote', 'remote': {'host': 'rocky'}})
+    assert msg and 'This host is Rocky Linux and has no apt' in msg
+    assert asked and asked[0][1] == ns['_FEDHUB_HOST_PROBE_CMD']
+
+
+def test_the_local_probe_does_not_use_command_v_in_a_shell():
+    src = _fn('_fedhub_local_probe_output')
+    assert "_host_has_bin('apt-get')" in src and "_host_has_bin('dpkg')" in src
+    assert 'command -v' not in src.split('"""')[2]   # only the docstring explains why not
