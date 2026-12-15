@@ -139,7 +139,7 @@ def _run_drift(tmp_path, monkeypatch, idle_s):
     ns['datetime'] = datetime.datetime
     exec(compile(_cut('_authentik_fix_pg_idle_timeout'), 'app.py', 'exec'), ns)
     try:
-        res = ns['_authentik_fix_pg_idle_timeout']()
+        res = ns['_authentik_fix_pg_idle_timeout'](plog)
     except _Stop:
         res = 'drift'
     return res, logs, saved
