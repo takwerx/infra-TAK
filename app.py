@@ -124896,6 +124896,113 @@ def _tak_deploy_local_db_state():
     return major, role > 0, db > 0
 
 
+def _tak_deploy_core_db_conn():
+    """(host, port, db, user, password) from the <connection> element TAK Server will log
+    in to its database with. CoreConfig.xml first; before TAK's first start only
+    CoreConfig.example.xml exists (the package writes the generated password there, and
+    TAK copies the file on first start), so fall back to it. ('127.0.0.1', 5432, 'cot',
+    'martiuser', '') when neither names one. Password XML-unescaped; never logged."""
+    for path in (CORECONFIG_PATH, CORECONFIG_EXAMPLE_PATH):
+        try:
+            cc = _read_coreconfig(path) or ''
+        except Exception:
+            continue
+        m = re.search(r'<connection\b[^>]*>', cc)
+        if not m:
+            continue
+        elem = m.group(0)
+        u = re.search(r'jdbc:postgresql://([^:/"\'?]+)(?::(\d+))?/([A-Za-z0-9_]+)', elem)
+        un = re.search(r'\busername\s*=\s*["\']([^"\']*)["\']', elem)
+        pm = re.search(r'\bpassword\s*=\s*["\']([^"\']*)["\']', elem)
+        if not pm or not pm.group(1).strip():
+            continue
+        return ((u.group(1) if u else '127.0.0.1'), int((u.group(2) if u and u.group(2) else 5432)),
+                (u.group(3) if u else 'cot'), (html.unescape(un.group(1)) if un else 'martiuser'),
+                html.unescape(pm.group(1)))
+    return '127.0.0.1', 5432, 'cot', 'martiuser', ''
+
+
+def _tak_deploy_martiuser_login(say, tries=3):
+    """Can TAK Server log in to its database with the password in its config? Returns
+    'ok', 'denied' (the server refused the login) or 'unchecked' (could not ask; said why).
+
+    ops #2275 (run fi-20261215-154151): the package install hit the console's 600 s limit,
+    the dpkg retry ran again, and SchemaManager logged `password authentication failed for
+    user "martiuser"`. The deploy still said "Database ready" and "DEPLOYMENT COMPLETE":
+    the readiness check asks PostgreSQL as the postgres user (peer auth), which never uses
+    martiuser's password, so it cannot see this. TAK Server then ran with a pool timeout.
+    This logs in the way TAK does: TCP, martiuser, the password from its config."""
+    host, port, db, user, pw = _tak_deploy_core_db_conn()
+    if not pw:
+        say("  ⚠ Could not read the database password from CoreConfig — not checking "
+            "that TAK Server can log in to its database.")
+        return 'unchecked'
+    psql = _psql_client_bin()
+    if not psql:
+        say("  ⚠ No PostgreSQL client on this box — not checking that TAK Server can log in "
+            "to its database.")
+        return 'unchecked'
+    env = dict(os.environ, PGPASSWORD=pw, PGCONNECT_TIMEOUT='10')
+    argv = [psql, '-X', '-h', host, '-p', str(port), '-U', user, '-d', db, '-tAc', 'select 1']
+    err = ''
+    for attempt in range(max(1, tries)):
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=30, env=env)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            err = str(e)
+        else:
+            if r.returncode == 0 and (r.stdout or '').strip() == '1':
+                return 'ok'
+            err = (r.stderr or '').strip()
+            low = err.lower()
+            if 'password authentication failed' in low or 'no pg_hba.conf entry' in low:
+                return 'denied'
+        if attempt + 1 < max(1, tries):
+            time.sleep(5)            # PostgreSQL may still be restarting after the package's setup
+    say("  ⚠ Could not test TAK Server's database login (%s) — not counting it as a pass."
+        % (err.splitlines()[-1][:160] if err else 'no answer'))
+    return 'unchecked'
+
+
+def _tak_deploy_check_martiuser_login(say):
+    """Gate for the deploy: True when TAK Server can log in to its database (or the login
+    could not be tested and the deploy already said so). A refused login gets ONE repair,
+    the one the rollback uses: set the role's password to the one in the config (TAK logs
+    in with what its config says, so the role must match it), run TAK's schema setup again
+    (the failed SchemaManager run did not finish), and test again. False stops the deploy."""
+    st = _tak_deploy_martiuser_login(say)
+    if st == 'ok':
+        say("✓ TAK Server can log in to its database (martiuser)")
+        return True
+    if st != 'denied':
+        return True
+    say("  ⚠ The database refuses martiuser's login with the password in TAK Server's config "
+        "(an interrupted first install can leave a different password in the role). "
+        "Setting the role's password to match the config and running TAK's schema setup again...")
+    _h, _p, _d, user, pw = _tak_deploy_core_db_conn()
+    tag = '$takdeploypw$'
+    if user != 'martiuser' or not pw or tag.strip('$') in pw:
+        say("✗ The database refuses TAK Server's login and the password cannot be re-set "
+            "automatically. Not starting a TAK Server that cannot reach its database.")
+        return False
+    r = _pg_exec(['psql', '-q', '-d', 'postgres', '-c',
+                  "SET password_encryption = 'scram-sha-256'; "
+                  "ALTER ROLE martiuser PASSWORD %s%s%s;" % (tag, pw, tag)], timeout=60)
+    if not r or r.returncode != 0:
+        say("✗ Could not re-set martiuser's password: %s"
+            % ((getattr(r, 'stderr', '') or '').strip()[:200] or 'no answer'))
+        return False
+    rc = _tak58_run_setup_db()
+    if rc != 0:
+        say("  ⚠ takserver-setup-db.sh exited %d after the password repair." % rc)
+    if _tak_deploy_martiuser_login(say) == 'ok':
+        say("✓ TAK Server can log in to its database (martiuser, password re-set to match its config)")
+        return True
+    say("✗ The database still refuses TAK Server's login (martiuser) after re-setting the "
+        "password. The deploy stops here rather than start a server that cannot reach its database.")
+    return False
+
+
 def _tak_deploy_ensure_local_db(pkg_path, say, log):
     """Single-server native deploy, after the package is installed: make sure TAK Server
     has its database — a `martiuser` role, a `cot` database, and a schema at least as new
@@ -124937,7 +125044,7 @@ def _tak_deploy_ensure_local_db(pkg_path, say, log):
     major, has_role, has_db = st
     if has_role and has_db and sv is not None and sv >= min_sv:
         say("✓ Database ready (PostgreSQL %d, schema_version %d)" % (major, sv))
-        return True
+        return _tak_deploy_check_martiuser_login(say)
 
     missing = [n for n, ok in (('martiuser role', has_role), ('cot database', has_db)) if not ok]
     say("  Found: PostgreSQL %d, %s." % (major, ', '.join(missing) + ' missing' if missing else
@@ -124975,7 +125082,7 @@ def _tak_deploy_ensure_local_db(pkg_path, say, log):
     if st and st[1] and st[2] and sv is not None and sv >= min_sv:
         say("✓ Database ready (PostgreSQL %d, martiuser and cot present, schema_version %d)"
             % (st[0], sv))
-        return True
+        return _tak_deploy_check_martiuser_login(say)
     say("✗ TAK Server still has no usable database (PostgreSQL %s, martiuser %s, cot %s, "
         "schema_version %s, needs >= %d)."
         % (st[0] if st else '?', 'present' if st and st[1] else 'MISSING',
