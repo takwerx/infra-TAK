@@ -84,6 +84,7 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-11-30 on test6 (Ubuntu 24.04), nuc and aws-arm (aarch64): a floating `redis:alpine` that already runs 8.12.0 (RDB v17) is set to `redis:8.12.0-alpine` with its keys kept. `redis:8.12.0-alpine` has linux/arm64 and runs on aws-arm.
 - ✅ verified 2026-11-30 on test6 and aws-arm: the WebODM broker (`wo_broker`) has no volume. Its `/data` is in the container's own layer, so a recreate on a new image starts with no dump. Rolling the console back to a release that pins 8.10.3 recreates `wo_broker` on 8.10.3 and it starts clean; the worker reconnects (`celery inspect ping` answers). `docker restart` keeps the same container and its dump.
 - ✅ verified 2026-11-30 on test6: rolling the console back to 10.4.10 leaves Authentik's redis on the exact `8.12.0-alpine` tag (that release leaves a newer exact tag alone) and keeps its data.
+- ✅ verified 2026-12-14 on test6 (Ubuntu 24.04) and nuc (Rocky 9.9, non-root console) (ops #2198): the pin moves from `redis:8.12.0-alpine` to `redis:8.12.2-alpine` for Authentik's `redis` service and the WebODM broker (`wo_broker`). Redis 8.12.2 reads the RDB v17 dump that 8.12.0 saved (the canary key is kept, 0 RDB error lines). On test6 it also reads a dump from 8.10.3, and the broker moves from 7.0.10 and from 8.10.2 to 8.12.2. A Celery `inspect ping` over the new broker answers and the WebODM node is online. Rolling the console back to the previous release leaves Authentik's redis on 8.12.2 (no downgrade) and the canary stays. Authentik 2026.8.7 does not use Redis, so an `ak shell` cache check does not prove Redis use; only the canary key and `redis-cli INFO` show it.
 
 ## Docker: bridge interface names, and what the DOCKER-USER chain sees (ops #1628)
 
@@ -167,6 +168,12 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified Dec 5, 2026 on a fresh Rocky 9 box (fresh-install run fi-20261205-150715): with Java 17 as the default the schema step fails with `UnsupportedClassVersionError ... class file version 69.0, only recognizes up to 61.0`, and the installer still prints "Database updated".
 - Read from the package, not yet run on a box: PostgreSQL stays 18 (db scripts identical to 5.8), schema goes V106 to V109, `makeCert.sh` makes 4096-bit RSA keys, `enable_admin.sh` and `start.sh` are gone from `/opt/tak`, CoreConfig `updateinterval` is documented in seconds (the 5.8 guide said milliseconds), the hardened Docker bundle moves to Temurin 25.
 - What infra-TAK does about it: refuses 5.9 packages until the upgrade path is built (plan: `docs/TAK-SERVER-5.9-UPGRADE-PATH.md` in the private takwerx/infra-TAK-notes repo).
+
+## TAK Server 5.8: never restart `takserver-messaging` alone (ops #2223, infra-TAK #1087)
+
+**Source:** TAK Server's own logs and API on a native box. TAK runs five JVMs. The messaging JVM is the only Apache Ignite server node. The API, plugin-manager (`takserver-pm`) and retention JVMs join it as Ignite clients.
+- ✅ verified Dec 14, 2026 on test6 (Ubuntu 24.04, native TAK 5.8-RELEASE-105): after `systemctl restart takserver-messaging` alone, the API JVM throws `CacheStoppedException` for `certificate-cache` and `video-cache`. The plugin manager is gone (no `distributed-plugin-manager`), `/Marti/api/plugins/info/all` answers HTTP 500 and the video list is empty. It stays like that until a full TAK Server restart. The clean full restart (stop, end the left-over JVMs, start) brought back all five JVMs, `/Marti/api/plugins/info/all` answered 200 and the video list was full again (same box, same day). The field report (infra-TAK #1087, TAK 5.8-RELEASE-104) showed the same errors and a broken user management tool.
+- What infra-TAK does about it: the Guard Dog groupless-client heal restarts TAK Server cleanly (`_tak_restart_and_wait`: stop, end the left-over JVMs, start), never the messaging unit alone. ✅ verified Dec 14, 2026 on test6 (same box): with a client named by TAK but given no groups, Guard Dog dropped its connection, then restarted TAK Server cleanly. 8089 was up 100 s and 8443 115 s after the restart. All five JVMs were new, and plugins, video and groups answered 200 with no `CacheStoppedException`.
 
 ## MediaMTX 1.22.1: the WebRTC audio panic (ops #1743)
 
@@ -256,6 +263,14 @@ Official: keytool takes `-storepass:env NAME` and `-storepass:file FILE` besides
 - The prompts go to stderr, so `keytool -list` output on stdout parses as before.
 - `docker exec` and `docker run` pass stdin only with `-i`. `runuser` and `sudo` pass it as is. `-storepass:file /dev/stdin` was not used: after `runuser` drops to `tak`, re-opening a pipe through /dev/stdin can be refused (assumed, not tested).
 
+## sudo-rs (Ubuntu 25.10 and later, incl. 26.04): no `Defaults logfile` (ops #2052)
+
+Official: sudo-rs is the Rust rewrite of sudo that Ubuntu ships as `sudo` from 25.10. It reads `/etc/sudoers.d` but supports only part of sudo's `Defaults` settings (project: https://github.com/trifectatechfoundation/sudo-rs; the list of supported settings was not read, only what the box did). What we saw, ✅ verified Thu Dec 10, 2026 on a throwaway Ubuntu 26.04.1 LTS ARM VM (sudo-rs 0.2.13-0ubuntu1.2):
+- `Defaults logfile="/var/log/sudo.log"` is refused by `visudo -cf`: `syntax error: unknown setting: 'logfile'`. sudo-rs writes no sudo log file; it logs to the system log.
+- `Defaults timestamp_timeout=5` is accepted (`visudo -c`: parsed OK). That it is honoured at the prompt was not tested.
+- `sudo --version` prints `sudo-rs 0.2.13-0ubuntu1.2`, `visudo --version` prints `visudo-rs 0.2.13`. Classic sudo prints `Sudo version 1.9.x` and `visudo version 1.9.x` (Ubuntu 24.04.5: 1.9.15p5). On 26.04 `/usr/bin/sudo` and `/usr/sbin/visudo` are links to `/usr/lib/cargo/bin/sudo` and `/usr/lib/cargo/bin/visudo`.
+- A classic `visudo` would accept `logfile` that sudo-rs cannot read, so the broker treats a box as sudo-rs when either binary says so (`_access_sudo_is_rs`).
+
 ## ATAK: the 8446 enrollment certificate is checked against ATAK's own root list (ops #2170)
 
 Official: none found. This comes from reading the ATAK-CIV APKs and one enrollment run. ✅ verified Sun Dec 13, 2026 (APKs read on the dev Mac; enrollment through `tak-dev-emu` against test12 in infra-TAK 10.4.15-alpha, branch `claude/issue-2170`).
@@ -273,6 +288,15 @@ Official: none found. This comes from reading the ATAK-CIV APKs and one enrollme
 - ✅ verified Dec 13, 2026: Traccar refuses a device `uniqueId` that has `/`. OwnTracks HTTP sends `user/device` as the id, so OwnTracks cannot report to Traccar. The module does not offer it.
 - ✅ verified Dec 13, 2026: a position is stored about 3 seconds after the tracker packet is acknowledged. A test must poll `GET /api/positions`, not read it once.
 - ✅ verified Dec 13, 2026: a fresh 6.16 install has `registration` false (`GET /api/server`). The module also sets it off and checks it.
+
+## Rocky 9.9 and SELinux: a root console in /root needs `admin_home_t` rules (ops #2230)
+
+Official: none found. This comes from one box (Rocky-9-EC2-Base-9.9-20261112.0, selinux-policy 38.1.86, Enforcing) and the audit log.
+- A root install keeps the clone and the venv in `/root/infra-TAK`. Files in `/root` are `admin_home_t`. A clone in `/home` is `user_home_t`. Module `takwerx_console` 1.1 only had rules for `user_home_t`.
+- ✅ verified 2026-12-14 on fresh-install rocky-9 (Rocky 9.9 AMI, Enforcing, root console): with module 1.1, `takwerx-console` ends in a crash loop with status 203/EXEC. The AVC is `init_t execute admin_home_t` for `(gunicorn)`. A permissive pass shows two more: `init_t read open admin_home_t` and `unconfined_service_t entrypoint admin_home_t`. No other AVC appears.
+- ✅ verified 2026-12-14 on the same box: module 1.2 (the same read, execute and entrypoint rules on `admin_home_t`, installed by hand) starts the console under Enforcing with 0 AVCs, https 200 and `NRestarts=0`. The console runs as `unconfined_service_t`. `gunicorn` keeps the label `admin_home_t`.
+- A `chcon -t bin_t` on `gunicorn` also works, but pip or a venv rebuild makes new files with the label of `/root` again. So the fix is a policy rule, not a relabel.
+- Assumed, not tested: an older Rocky 9.x policy let this pass.
 
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 

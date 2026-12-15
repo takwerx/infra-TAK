@@ -161,8 +161,9 @@ def test_the_check_relabels_before_it_loads_a_single_file():
                os=types.SimpleNamespace(path=types.SimpleNamespace(isdir=lambda p: True)),
                subprocess=types.SimpleNamespace(
                    run=lambda argv, **k: order.append(('python', argv[0])) or types.SimpleNamespace(returncode=0)),
-               _mediamtx_editor_relabel_pylib=lambda: order.append(('relabel',)),
-               _MEDIAMTX_EDITOR_PY_IMPORTS='import flask')
+               _mediamtx_editor_relabel_pylib=lambda path=None: order.append(('relabel',)),
+               _MEDIAMTX_EDITOR_PY_IMPORTS='import flask',
+               _mediamtx_editor_unit_python=lambda: '/usr/bin/python3')
     assert ns['_mediamtx_editor_pylib_ok']() is True
     assert order == [('relabel',), ('python', '/usr/bin/python3')]
 
@@ -172,7 +173,8 @@ def test_no_folder_means_no_relabel_and_not_ok():
     ns = _load('_mediamtx_editor_pylib_ok',
                os=types.SimpleNamespace(path=types.SimpleNamespace(isdir=lambda p: False)),
                subprocess=types.SimpleNamespace(run=lambda *a, **k: order.append('run')),
-               _mediamtx_editor_relabel_pylib=lambda: order.append('relabel'))
+               _mediamtx_editor_relabel_pylib=lambda path=None: order.append('relabel'),
+               _mediamtx_editor_unit_python=lambda: '/usr/bin/python3')
     assert ns['_mediamtx_editor_pylib_ok']() is False
     assert order == []
 
@@ -231,5 +233,5 @@ def test_remote_patch_still_edits_the_unit_with_sed_over_ssh(monkeypatch):
 def test_the_route_still_calls_the_package_check_that_relabels():
     """Patch -> _mediamtx_editor_ensure_py_deps -> _mediamtx_editor_pylib_ok (which relabels)."""
     ensure = _fn('_mediamtx_editor_ensure_py_deps')
-    assert '_mediamtx_editor_pylib_ok()' in ensure
+    assert '_mediamtx_editor_pylib_ok(py)' in ensure
     assert '_mediamtx_editor_ensure_py_deps()' in _fn('mediamtx_recovery')

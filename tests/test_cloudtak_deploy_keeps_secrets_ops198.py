@@ -96,7 +96,7 @@ def _ns(settings, **stubs):
         'load_settings': lambda: settings, 'save_settings': lambda s: None,
         '_get_cloudtak_deployment_config': lambda s: s['cloudtak_deployment'],
         '_get_service_domain': lambda s, k: '',
-        '_get_cloudtak_target_release_tag': lambda use_cache=True: 'v13.113.0',
+        '_get_cloudtak_target_release_tag': lambda use_cache=True, allow_fallback=True: 'v13.113.0',
         '_cloudtak_tag_for_minio_store': lambda tag, store_present: (tag, False),   # ops #1074: not under test here
         '_cloudtak_needs_minio_hop': lambda tag: False, '_cloudtak_minio_hop_tag': lambda: None,   # ops #1074
         '_cloudtak_running_version': lambda *a, **k: '', '_cloudtak_version_is_newer': lambda have, tag: False,   # ops #1334
@@ -217,6 +217,7 @@ def _remote_deploy(settings, remote_env, env_read_ok=True):
         _ssh_probe=_ssh_probe, _scp_to_host=_scp_to_host,
         _ensure_docker_log_limits_remote=lambda cfg, log_fn=None: None,
         _cloudtak_remote_media_bufs=lambda cfg, plog: None,
+        _cloudtak_webrtc_remote_sync=lambda *a, **k: False,   # ops #2122, tested on its own
         _remote_ensure_git=lambda cfg, plog=None: (True, ''),   # ops #796: the git step has its own test file
         _cloudtak_remote_reclone_sh=lambda tag, src=None: 'RECLONE',
         _cloudtak_remote_store_endpoint=lambda cfg: 'http://store:3900',

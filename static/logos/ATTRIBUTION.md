@@ -36,3 +36,9 @@ The "Traccar" lettering from [traccar/traccar-web](https://github.com/traccar/tr
 **Modification:** only the lettering paths are kept and the viewBox is cropped to them. The
 console uses the file as a CSS mask, so the lettering takes the theme text colour. AJ asked
 for Traccar's own font (ops #115, Dec 14, 2026).
+
+## `meshrelay-logo.png`
+
+The MeshRelay logo: a 128 px copy of `web/logo.png` from
+[RyanR3/MeshRelayServer](https://github.com/RyanR3/MeshRelayServer), supplied by the
+MeshRelay author for the MeshRelay module tile and sidebar link.

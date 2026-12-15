@@ -9,6 +9,8 @@ This file imports NOTHING from app.py — every seam (settings, privileged
 file IO, package shim, sudo wrap, Authentik SMTP hook, portal push) arrives
 through the ctx dict handed to register(ctx).
 """
+import ipaddress
+import json
 import os
 import re
 import subprocess
@@ -29,6 +31,133 @@ PROVIDERS = {
 # The three hosted providers always need a login, whatever the request says.
 TLS_MODES = ('may', 'encrypt', 'none')   # opportunistic (the old fixed value), required, off
 _CTRL_RE = re.compile(r'[\x00-\x20\x7f]')
+# ops #2206: a control character (line break, NUL, tab, ESC ...) in a field that goes into
+# main.cf, sasl_passwd or the debconf pre-seed would add a second line there. A plain space
+# is NOT in this set: a password or a display name may hold one. `#`, `$` and `:` are fine too.
+_FIELD_CTRL_RE = re.compile(r'[\x00-\x1f\x7f-\x9f  ]')
+
+
+def field_problem(label, value):
+    """A plain message when `value` holds a control character, else None."""
+    if _FIELD_CTRL_RE.search(value or ''):
+        return ('%s has a line break or another control character. '
+                'Remove it and try again.' % label)
+    return None
+
+
+# ops #2206: the relay used to trust all of 172.16.0.0/12 (about a million addresses). It now
+# trusts loopback plus the subnets of the Docker bridge networks that exist on this box.
+LOOPBACK_NETS = ('127.0.0.0/8', '[::1]/128')
+OLD_DOCKER_RANGE = '172.16.0.0/12'
+_NET_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
+# Docker networks are private ranges. Never wider than the old /12, whatever Docker reports.
+# (RFC 1918: 10/8, 172.16/12, 192.168/16, written as integers)
+_PRIVATE_V4 = (ipaddress.IPv4Network((0x0A000000, 8)), ipaddress.IPv4Network((0xAC100000, 12)),
+               ipaddress.IPv4Network((0xC0A80000, 16)))
+_MIN_PREFIX = 12
+
+
+def _usable_subnet(text):
+    """The normal form of a Docker subnet we may trust, or None (public, IPv6, loopback,
+    link-local or wider than /12)."""
+    try:
+        n = ipaddress.ip_network(str(text or '').strip(), strict=False)
+    except ValueError:
+        return None
+    if n.version != 4 or n.prefixlen < _MIN_PREFIX:
+        return None
+    if not any(n.subnet_of(p) for p in _PRIVATE_V4):
+        return None
+    return str(n)
+
+
+def docker_subnets(ctx):
+    """Sorted IPv4 subnets of the Docker bridge networks on this box, as strings.
+    [] when Docker is not installed, is stopped or does not answer: the caller then
+    changes nothing it did not have to. Read-only; never raises."""
+    try:
+        run, wrap = ctx.get('probe_run') or subprocess.run, ctx['_sudo_wrap']
+        r = run(wrap(['docker', 'network', 'ls', '--filter', 'driver=bridge',
+                      '--format', '{{.Name}}']), capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            return []
+        names = [n.strip() for n in (r.stdout or '').splitlines() if _NET_NAME_RE.match(n.strip())]
+        if not names:
+            return []
+        r = run(wrap(['docker', 'network', 'inspect', '-f', '{{json .IPAM.Config}}'] + sorted(set(names))),
+                capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            return []
+    except Exception:
+        return []
+    nets = set()
+    for line in (r.stdout or '').splitlines():
+        try:
+            cfg = json.loads(line.strip() or 'null') or []
+        except ValueError:
+            continue
+        for c in cfg:
+            n = _usable_subnet((c or {}).get('Subnet') if isinstance(c, dict) else '')
+            if n:
+                nets.add(n)
+    return sorted(nets, key=lambda s: ipaddress.ip_network(s))
+
+
+def mynetworks_line(networks=()):
+    """The `mynetworks` line: loopback, then each Docker subnet. Nothing else is trusted."""
+    return 'mynetworks = ' + ' '.join(list(LOOPBACK_NETS) + [n for n in (networks or ())])
+
+
+def set_mynetworks(cf, networks):
+    """main.cf text with one `mynetworks` line holding loopback plus `networks`. Returns
+    (text, changed). An earlier line is replaced where it stands (the last one is what
+    Postfix reads, so earlier ones go). No line yet: it is added at the end."""
+    cf = cf or ''
+    want = mynetworks_line(networks)
+    lines = cf.split('\n')
+    hits = [i for i, ln in enumerate(lines) if re.match(r'\s*mynetworks\s*=', ln)]
+    if hits:
+        lines[hits[-1]] = want
+        for i in reversed(hits[:-1]):
+            del lines[i]
+        new = '\n'.join(lines)
+    else:
+        new = cf.rstrip('\n') + ('\n' if cf.strip() else '') + want + '\n'
+    return new, new != cf
+
+
+def ensure_docker_networks(ctx, plog=None):
+    """ops #2206: an Email Relay main.cf from before this fix trusts all of 172.16.0.0/12.
+    Replace that with the Docker networks that exist now. Safe to repeat, never raises.
+    Changes nothing when Docker does not answer (the old line stays until it does) or when
+    main.cf has no block of ours. Checks the new file with `postconf -n` and puts the old one
+    back if Postfix cannot read it. Returns the new subnet list when it changed main.cf."""
+    plog = plog or (lambda m: None)
+    try:
+        nets = docker_subnets(ctx)
+        if not nets:
+            plog('Docker networks: Docker gave no answer, so the mail trust list is unchanged')
+            return None
+        cf = ctx['_read_priv'](MAIN_CF)
+        if MAIN_CF_MARKER not in (cf or ''):
+            return None
+        new_cf, changed = set_mynetworks(cf, nets)
+        if not changed:
+            return None
+        ctx['_write_priv'](MAIN_CF, new_cf)
+        chk = subprocess.run(ctx['_sudo_wrap'](['postconf', '-n']), capture_output=True,
+                             text=True, timeout=30)
+        if chk.returncode != 0 or 'mynetworks' not in (chk.stdout or ''):
+            ctx['_write_priv'](MAIN_CF, cf)
+            plog('⚠ Docker networks: main.cf not accepted by postconf, put back as it was')
+            return None
+        subprocess.run(ctx['_sudo_wrap'](['systemctl', 'reload', 'postfix']),
+                       capture_output=True, text=True, timeout=60)
+        plog('✓ Email relay trusts only this box and its Docker networks (%s)' % ', '.join(nets))
+        return nets
+    except Exception as e:
+        plog(f'⚠ Docker networks skipped: {str(e)[:160]}')
+        return None
 
 
 def relay_configured(relay):
@@ -41,10 +170,11 @@ def relay_configured(relay):
     return bool(relay.get('smtp_user')) or relay.get('smtp_auth') is False
 
 
-def render_main_cf_block(relay_host, relay_port, smtp_auth=True, tls='may', harden=()):
+def render_main_cf_block(relay_host, relay_port, smtp_auth=True, tls='may', harden=(), networks=()):
     """The TAKWERX block appended to main.cf. With smtp_auth False there is no SASL map, so
     Postfix never looks for credentials. TLS is its own setting and does not depend on the
-    login (ops #1200). Access control is unchanged: mynetworks stays local plus Docker.
+    login (ops #1200). `networks` are the Docker subnets docker_subnets() found: mynetworks is
+    this box plus those, never the whole 172.16.0.0/12 range (ops #2206).
     `harden` is the list harden_lines() returns for this main.cf (ops #1103, Lynis MAIL-8818
     and MAIL-8820): a banner that does not name the software, and VRFY off."""
     tls = tls if tls in TLS_MODES else 'may'
@@ -52,7 +182,7 @@ def render_main_cf_block(relay_host, relay_port, smtp_auth=True, tls='may', hard
         '',
         '# TAKWERX Email Relay \u2014 managed by TAK-infra',
         'inet_interfaces = all',
-        'mynetworks = 127.0.0.0/8 [::1]/128 172.16.0.0/12',
+        mynetworks_line(networks),
         '# Send-only smarthost: never treat the base domain as a local destination',
         '# (default mydestination includes $mydomain -> 550 "User unknown in local',
         '# recipient table" for any address at the TAK base domain, GH #48)',
@@ -497,6 +627,12 @@ def deploy_validate(data):
     from_addr = (data.get('from_addr') or '').strip()
     from_name = (data.get('from_name') or '').strip()
     smtp_auth = not (provider == 'custom' and data.get('smtp_auth') in (False, 'false', 'no', 0, '0'))
+    # ops #2206: refuse a line break or other control character in every typed field.
+    for _label, _val in (('SMTP username', smtp_user), ('SMTP password', smtp_pass),
+                         ('From address', from_addr), ('From name', from_name)):
+        _bad = field_problem(_label, _val)
+        if _bad:
+            return None, _bad
     if smtp_auth:
         if not smtp_user or not smtp_pass or not from_addr:
             return None, 'SMTP username, password, and from address are required'
@@ -541,6 +677,11 @@ def deploy(ctx, job, params):
             ctx['wait_for_apt_lock'](plog, job['log'])
             # Mail name: see _resolve_fqdn (ops #1142 shares it with the generic map below).
             fqdn, _ = _resolve_fqdn(settings)
+            _bad = field_problem('The server name (FQDN)', fqdn) or (
+                'The server name (FQDN) has a space in it. Fix it in Settings and try again.'
+                if _CTRL_RE.search(fqdn or '') else None)
+            if _bad:
+                raise ValueError(_bad)
             # `fqdn` comes from settings.json — an administrator types it into the
             # console. It used to be interpolated into a root shell string here
             # (v10.1.48 W2). The pre-seed lines go in on STDIN instead: no shell,
@@ -598,8 +739,13 @@ def deploy(ctx, job, params):
         harden = harden_lines(existing)
         if HARDEN_BANNER in harden:
             existing = drop_stock_banner(existing + '\n').rstrip()
+        # ops #2206: trust this box and the Docker networks that exist on it, nothing wider.
+        docker_nets = docker_subnets(ctx)
+        if not docker_nets:
+            plog("ℹ No Docker networks found: the relay trusts this box only. Apps in Docker "
+                 "(Authentik) are added when Docker answers: at the next console start or update.")
         main_cf_additions = render_main_cf_block(relay_host, relay_port, smtp_auth, smtp_tls,
-                                                 harden=harden)
+                                                 harden=harden, networks=docker_nets)
         ctx['_write_priv'](main_cf_path, existing + '\n' + main_cf_additions)
         plog("✓ main.cf configured")
 
@@ -722,6 +868,13 @@ def uninstall(ctx, job, params):
     # It holds addresses only, no secret.
     subprocess.run(ctx['_sudo_wrap'](['rm', '-f', '/etc/postfix/sasl_passwd', '/etc/postfix/sasl_passwd.db']), capture_output=True, timeout=15)
     ctx['_pkg_remove']('postfix', timeout=120)
+    # ops #2206: the port 25 firewall rules for the Docker networks go with the relay.
+    close_25 = ctx.get('_emailrelay_port25_close')
+    if close_25:
+        try:
+            close_25()
+        except Exception:
+            pass
     settings = ctx['load_settings']()
     settings.pop('email_relay', None)
     settings.pop(NOTIFY_KEY, None)

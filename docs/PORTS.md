@@ -17,6 +17,8 @@ Back to the [README](../README.md).
 | MediaMTX / TAK Video Restreamer | 8554 | RTSP | Video streaming clients (publish + play) |
 | MediaMTX | 8322 | RTSPS | TLS-wrapped RTSP |
 | MediaMTX | 8890 | SRT | SRT streaming clients |
+| MediaMTX / CloudTAK Go Live | 8189 | TCP+UDP | WebRTC media (ICE). MediaMTX "WebRTC over TCP" listens here, and CloudTAK Go Live uses it for browser video |
+| CloudTAK Go Live | 8190 | TCP+UDP | WebRTC media, alternate port — used when a stand-alone MediaMTX already holds 8189 |
 | MediaMTX | 8000/8001 | UDP | RTP/RTCP companion ports for RTSP |
 | CloudTAK Media | 18554 | RTSP | CloudTAK video tab — RTSP clients |
 | CloudTAK Media | 11935 | RTMP | CloudTAK video tab — RTMP publishers |

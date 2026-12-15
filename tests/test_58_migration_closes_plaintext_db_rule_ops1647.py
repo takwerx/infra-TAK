@@ -207,7 +207,7 @@ def test_the_migration_reaches_the_real_removal_script_on_server_one():
     n = _load(
         ['_tak_artifact_version', 'run_takserver_58_two_server_migration',
          '_split_db_confirm_tak_connected', '_enable_server_one_db_tls',
-         '_tak58_db_tls_expected_and_core_ip'],
+         '_server_one_core_ips', '_tak58_db_tls_expected_and_core_ip'],
         consts=('_TAK_VER_RE',),
         extra={
             'subprocess': types.SimpleNamespace(run=_Run(handler)),

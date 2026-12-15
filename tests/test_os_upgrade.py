@@ -30,6 +30,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import threading
 import types
 
 import pytest
@@ -611,6 +612,7 @@ class Boot:
             print=lambda *a, **k: None,
             _kernel_patch_unit_state=lambda unit: (self.poststart.pop(0) if len(self.poststart) > 1 else self.poststart[0]),
             _os_upgrade_boot_apps_down=self._apps,
+            _os_upgrade_collation_wait=lambda: '',     # ops #2113: no repair job installed
         )
         self.ns['_OS_UPGRADE_VERIFY_WAIT_S'] = wait_s
         self.ns['_OS_UPGRADE_POSTSTART_WAIT_S'] = 3600
@@ -1231,9 +1233,14 @@ class EditorBox:
             'threading': types.SimpleNamespace(Thread=_T),
             '_sudo_wrap': lambda c: c,
             '_mediamtx_editor_python_ok': lambda: self.ok_seq.pop(0) if self.ok_seq else True,
+            # ops #2214: the heal first tries the python3.12 move (nothing to move here), then rechecks
+            '_mediamtx_editor_migrate_python': lambda log=None: 'already',
+            '_MEDIAMTX_EDITOR_PY_LOCK': threading.Lock(),
+            '_mediamtx_editor_unit_python': lambda: '/usr/bin/python3',
+            '_mediamtx_editor_py_version': lambda py: (3, 12),
             '_mediamtx_editor_ensure_py_deps': lambda: (self.installs.append(1) or (install_ok, 'packages reinstalled' if install_ok else 'E: no network')),
             'print': lambda *a, **k: self.logs.append(' '.join(map(str, a))),
-            '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.32.5', 'psutil==7.2.2'),
+            '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.33.0', 'psutil==7.2.2'),
             '_MEDIAMTX_EDITOR_UNIT': '/etc/systemd/system/mediamtx-webeditor.service',
             '_MEDIAMTX_EDITOR_SRC': '/opt/mediamtx-webeditor/mediamtx_config_editor.py',
         }
@@ -1242,7 +1249,7 @@ class EditorBox:
 
 
 def test_editor_heal_reinstalls_and_restarts_when_imports_fail():
-    e = EditorBox(ok_seq=(False, True))
+    e = EditorBox(ok_seq=(False, False))      # the gate, then the recheck after the (no-op) python move
     assert e.fn() is True
     assert e.installs == [1] and e.restarts == [['systemctl', 'restart', 'mediamtx-webeditor']]
     assert any('Python 3.12' in l for l in e.logs) and any('✓' in l for l in e.logs)
@@ -1264,15 +1271,17 @@ def test_editor_heal_never_restarts_on_a_failed_install():
 def test_one_package_list_everywhere():
     """deploy, Patch and the remote deploy all install the same list through the constant."""
     assert "pip3 install Flask" not in APP
-    assert APP.count('_mediamtx_editor_install_py_deps()') >= 3        # deploy, patch, heal
-    assert 'pip3 install --require-hashes -r "$_lk"' in APP and "_MEDIAMTX_EDITOR_LOCK = " in APP  # remote deploy + Patch (ops #1872: one hash-locked file)
+    assert APP.count('_mediamtx_editor_install_py_deps(py=') >= 3      # deploy, patch, ensure (heal) — ops #2214: each names its interpreter
+    assert '$_pp install --require-hashes -r "$_lk"' in APP and "_MEDIAMTX_EDITOR_LOCK = " in APP  # remote deploy + Patch (ops #1872: one hash-locked file)
     assert '_startup_heal_mediamtx_editor_python()' in _fn('_startup_migrations')
 
 
 def test_editor_installer_uses_an_argv_not_a_shell_string():
     body = _fn('_mediamtx_editor_install_py_deps')
     assert 'shell=True' not in body
-    assert "['pip3', 'install', '--require-hashes', '-r', _MEDIAMTX_EDITOR_LOCK]" in body and "['--break-system-packages']" in body
+    # ops #2214: the system python3 keeps `pip3` (Ubuntu runs the command it always did); python3.12 runs `<py> -m pip`
+    assert "['pip3'] if py == _MEDIAMTX_EDITOR_PY_SYSTEM else [py, '-m', 'pip']" in body
+    assert "pip + ['install', '--require-hashes', '-r', _MEDIAMTX_EDITOR_LOCK]" in body and "['--break-system-packages']" in body
 
 
 def test_baseline_skips_os_alias_links_and_snap_units():

@@ -254,6 +254,7 @@ class Host:
         self.install_calls = []
         self.install_ok = True
         self.started_service = 0
+        self.start_rc = 0                              # exit code of the cert-sync service (ops #2118)
         self.settings = {'fqdn': 'ops.example.gov', 'ssl_mode': 'custom'}
         self.settings.update(settings or {})
         self.cfg = {'target_mode': 'remote', 'deployed': True, 'remote': {'host': HOST}}
@@ -303,6 +304,7 @@ class Host:
                 return types.SimpleNamespace(returncode=0 if h.timer_enabled else 1, stdout='', stderr='')
             if argv[:2] == ['systemctl', 'start']:
                 h.started_service += 1
+                return types.SimpleNamespace(returncode=h.start_rc, stdout='', stderr='')
             return types.SimpleNamespace(returncode=0, stdout='', stderr='')
 
         def exists(p):
@@ -616,6 +618,20 @@ def test_switch_back_turns_the_daily_sync_on_and_runs_it_once_caddy_has_the_cert
     assert h.timer == ['enable'] and h.started_service == 1
 
 
+def test_switch_back_does_not_say_synced_when_the_sync_service_failed(certs):
+    """ops #2118: the sync unit exits 1 when the host refuses the copy (a non-root SSH user used
+    to hit this). The exit code was ignored and the console printed `synced` while the host kept
+    the custom certificate."""
+    h = Host(certs, settings={'ssl_mode': 'fqdn'})
+    h.cache_ready = True
+    h.start_rc = 1
+    res = h.automatic()
+    assert res.startswith('failed'), res
+    assert 'journalctl -u mediamtx-cert-sync' in res
+    assert any('did NOT reach' in m for m in h.log)
+    assert not any('sent to' in m for m in h.log), 'no success line for a sync that failed'
+
+
 def test_switch_back_waits_when_caddy_has_not_issued_yet(certs):
     h = Host(certs, settings={'ssl_mode': 'fqdn'})
     assert h.automatic(wait_s=10) == 'waiting'
@@ -677,6 +693,7 @@ def test_the_install_helper_fills_the_script_writes_both_units_and_enables_the_t
         calls['script'] = (name, dict(vals))
     ns = {'os': os, 'BrokerError': BrokerError, '_makedirs_priv': lambda p, exist_ok=True: None,
           '_gd_install_script': gd_install, '_gd_template': lambda n: 'tpl',
+          '_mediamtx_record_host_key': lambda h, p, plog=None: calls.setdefault('hostkey', (h, p)),
           '_write_priv': lambda p, c, *a, **k: calls['units'].__setitem__(p, c),
           '_run_priv_chain': lambda cmds, mode='and', **k: calls.__setitem__('chain', cmds)}
     exec(_src('_mediamtx_remote_cert_sync_install'), ns)
@@ -685,6 +702,7 @@ def test_the_install_helper_fills_the_script_writes_both_units_and_enables_the_t
     assert calls['script'][1] == {'MTX_DOMAIN_PLACEHOLDER': DOMAIN, 'MTX_HOST_PLACEHOLDER': HOST,
                                   'MTX_USER_PLACEHOLDER': 'fiops', 'MTX_PORT_PLACEHOLDER': '2222',
                                   'MTX_KEYFILE_PLACEHOLDER': ''}
+    assert calls['hostkey'] == (HOST, 2222), 'the console records the host key for the sync (ops #2206)'
     assert set(calls['units']) == {'/etc/systemd/system/mediamtx-cert-sync.service',
                                    '/etc/systemd/system/mediamtx-cert-sync.timer'}
     assert calls['chain'] == [['systemctl', 'daemon-reload'], ['systemctl', 'enable', '--now', 'mediamtx-cert-sync.timer']]

@@ -154,6 +154,7 @@ class _Box:
     def install(self, m):
         m.CERTIFI_EDITOR_DIR = str(self.editor)
         m.CERTIFI_PYTHON = '/bin/sh'                        # any root-owned file
+        m.CERTIFI_PYTHON_EXTRA = ()                         # ops #2214: a CI runner has /usr/bin/python3.12; these boxes do not
         m.CERTIFI_ROOT_PIP_PREFIX = os.path.realpath(self.local) + '/'
         m._sudoers_safe_binaries = lambda name: ['/usr/sbin/runuser'] if name == 'runuser' else []
         m.pwd = types.SimpleNamespace(getpwnam=self._getpwnam)
@@ -314,7 +315,10 @@ def test_op_takes_no_arguments_and_is_audited(tmp_path):
 def test_editor_constants_match_the_service_unit():
     m = _broker()
     assert 'User=takwerx' in APP and m.CERTIFI_EDITOR_USER == 'takwerx'
-    assert f'ExecStart={m.CERTIFI_PYTHON} {m.CERTIFI_EDITOR_DIR}/mediamtx_config_editor.py' in APP
+    # ops #2214: the unit's interpreter is a choice (python3.12 on Rocky/RHEL 9); the broker checks each one
+    assert f'ExecStart={{py}} {{_MEDIAMTX_EDITOR_SRC}}' in APP or "return f'ExecStart={py} {_MEDIAMTX_EDITOR_SRC}'" in APP
+    assert f'{m.CERTIFI_EDITOR_DIR}/mediamtx_config_editor.py' in APP
+    assert {m.CERTIFI_PYTHON, *m.CERTIFI_PYTHON_EXTRA} == {'/usr/bin/python3', '/usr/bin/python3.12'}
 
 
 # ── console side ────────────────────────────────────────────────────────────
