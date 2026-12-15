@@ -462,11 +462,34 @@ def test_startup_rebuilds_once_when_the_image_is_older_than_the_console(tmp_path
     assert simmod.converge_startup(ctx, lambda m: None) is False and started == [1]
 
 
-def test_startup_does_not_rebuild_when_versions_match_but_checks_the_entry(tmp_path, monkeypatch):
+def test_startup_does_not_rebuild_when_versions_match_and_engine_is_new(tmp_path, monkeypatch):
     seen = []
     ctx, started = _startup_ctx(tmp_path, monkeypatch, '10.6.0', entry=lambda log: seen.append(1) or True)
+    monkeypatch.setattr(simmod, '_ctl', lambda *a, **k: (200, {'ok': True, 'test_video': True}))
     assert simmod.converge_startup(ctx, lambda m: None) is True
     assert started == [] and seen == [1]
+
+
+def test_startup_rebuilds_once_when_versions_match_but_engine_is_old(tmp_path, monkeypatch):
+    # nuc case: dev build, same version string, image built before the publisher code existed
+    ctx, started = _startup_ctx(tmp_path, monkeypatch, '10.6.0')
+    monkeypatch.setattr(simmod, '_ctl', lambda *a, **k: (200, {'ok': True, 'version': '10.6.0'}))
+    assert simmod.converge_startup(ctx, lambda m: None) is True and started == [1]
+    assert ctx['_st']['simulator_auto_rebuild_version'] == '10.6.0'
+    # rebuild did not help: the marker stops a second try on the same console version
+    assert simmod.converge_startup(ctx, lambda m: None) is False and started == [1]
+
+
+def test_startup_leaves_an_engine_that_does_not_answer_alone(tmp_path, monkeypatch):
+    ctx, started = _startup_ctx(tmp_path, monkeypatch, '10.6.0')
+    monkeypatch.setattr(simmod, '_ctl', lambda *a, **k: (0, {}))
+    simmod.converge_startup(ctx, lambda m: None)
+    assert started == [] and 'simulator_auto_rebuild_version' not in ctx['_st']
+
+
+def test_engine_health_reports_the_test_video_capability():
+    body = (REPO / 'simulator' / 'engine' / 'control.py').read_text()
+    assert "'test_video': True" in body
 
 
 def test_startup_does_nothing_without_a_simulator(tmp_path, monkeypatch):

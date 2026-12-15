@@ -991,8 +991,8 @@ def converge_startup(ctx, log=None):
     """ops #2287, at console start. (1) A box whose Simulator image was built by an older console
     has no ffmpeg: rebuild it once, so Update Now is enough and nobody has to know about Rebuild
     Now. Tried ONCE per console version (`simulator_auto_rebuild_version`), never in a loop: a
-    failed rebuild is shown on the page and Rebuild Now retries it. No change when the versions
-    already match. (2) Otherwise only the MediaMTX publish entry is checked (a MediaMTX redeploy
+    failed rebuild is shown on the page and Rebuild Now retries it. When the versions match, the
+    engine's /health decides: no `test_video` key means an older image. (2) Otherwise only the MediaMTX publish entry is checked (a MediaMTX redeploy
     rewrites its yml and the entry is gone)."""
     _log = log or (lambda m: print(m, flush=True))
     settings = ctx['load_settings']()
@@ -1000,14 +1000,22 @@ def converge_startup(ctx, log=None):
         return False
     have = (settings.get('simulator_version') or '').strip()
     want = str(ctx.get('VERSION', 'dev'))
-    if have and have != want and settings.get('simulator_auto_rebuild_version') != want:
-        s = ctx['load_settings']()
-        s['simulator_auto_rebuild_version'] = want
-        ctx['save_settings'](s)
-        if start_rebuild(ctx):
-            _log(f'  TAK Simulator: engine v{have} is older than the console v{want}; rebuilding it once (test video needs ffmpeg)')
-            return True
-        return False
+    if have and settings.get('simulator_auto_rebuild_version') != want:
+        old_engine = have != want
+        if not old_engine:
+            # Same version string, but the image may still be older than this console (a box on
+            # a dev build between two releases). Ask the engine: one that has no `test_video`
+            # key cannot publish. An engine that does not answer is left alone (no guess).
+            st, res = _ctl(settings, 'GET', '/health', timeout=5)
+            old_engine = st == 200 and isinstance(res, dict) and 'test_video' not in res
+        if old_engine:
+            s = ctx['load_settings']()
+            s['simulator_auto_rebuild_version'] = want
+            ctx['save_settings'](s)
+            if start_rebuild(ctx):
+                _log(f'  TAK Simulator: engine (v{have}) cannot publish test video; rebuilding it once with the console v{want} (needs ffmpeg)')
+                return True
+            return False
     return _sync_publish_entry(ctx, _log)
 
 
