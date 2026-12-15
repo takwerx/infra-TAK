@@ -1048,6 +1048,11 @@ function instanceRow(i){
   row.appendChild(rowButton(i.renewal_enabled ? 'Renewal: on' : 'Renewal: off',
                             'btn-secondary',
                             function(){ toggleRenewal(i); }));
+  // Database backup before every Update (ops #1825). On by default. Off means a
+  // failed update has no restore point, so the click asks first.
+  row.appendChild(rowButton(i.backup_enabled ? 'Backup: on' : 'Backup: off',
+                            'btn-secondary',
+                            function(){ toggleBackup(i); }));
   // Authentik administrators are also ATLAS administrators (ops #1416). On by
   // default. Off leaves only the groups the operator owns; the server refuses
   // unless one of them exists and has a member.
@@ -1114,6 +1119,27 @@ function toggleRenewal(i){
     .then(function(r){ return r.json(); })
     .then(function(d){
       if (!d.success) { alert(d.error || 'Could not change certificate renewal.'); return; }
+      setTimeout(function(){ location.reload(); }, 1200);
+    }).catch(function(){});
+}
+
+function toggleBackup(i){
+  const on = !i.backup_enabled;
+  const ask = on
+    ? 'Turn the database backup on? Every update saves a copy of this deployment\'s '
+      + 'database first (the newest 3 are kept), and stops if the copy fails.'
+    : 'Turn the database backup off? Updates will NOT save a copy of the database first. '
+      + 'ATLAS only moves its database forward, so if an update goes wrong there is no '
+      + 'copy to go back to. Copies already saved stay on disk. You can turn this back on '
+      + 'at any time.';
+  if (!confirm(ask)) return;
+  fetch('/api/atlas/instances/' + encodeURIComponent(i.slug || 'atlas') + '/backup',
+        {method: 'POST', credentials: 'same-origin',
+         headers: {'Content-Type': 'application/json'},
+         body: JSON.stringify({enabled: on})})
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      if (!d.success) { alert(d.error || 'Could not change the database backup setting.'); return; }
       setTimeout(function(){ location.reload(); }, 1200);
     }).catch(function(){});
 }

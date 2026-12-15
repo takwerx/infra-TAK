@@ -125,6 +125,11 @@ def test_no_bare_lsb_release_in_shell_fragments():
 def test_shell_twin_guards_empty_codename():
     ns = {}
     exec(_const('_APT_CODENAME_SH'), ns)
+    # ops #1872: the remote fragment builds its key fetch with the checked-key helpers
+    for const in ('PGDG_APT_KEY_FPR', '_SH_PRIMARY_FPRS', 'KEY_CHANGED_ADVICE'):
+        exec(re.search(r'^%s = .*?(?=^\S)' % const, APP, re.S | re.M).group(0), ns)
+    for fn in ('_vendor_key_verify_sh', '_vendor_apt_key_sh'):
+        exec(re.search(r'^def %s\(.*?(?=^\S)' % fn, APP, re.S | re.M).group(0), ns)
     s = APP[APP.index('_PGDG_APT_HOST = '):]
     s = s[:s.index('\n)\n', s.index('_PGDG_REMOTE_SETUP_SH = (')) + 3]
     exec(s, ns)

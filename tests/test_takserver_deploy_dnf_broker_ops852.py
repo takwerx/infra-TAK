@@ -201,7 +201,7 @@ def test_no_dnf_repolist_call_is_left_in_app():
 
 def test_module_disable_uses_separate_short_options():
     texts = [(n, t) for n, t in _string_literals() if 'module disable' in t]
-    assert len(texts) >= 5, texts
+    assert len(texts) >= 4, texts        # ops #1872: 5 before the repo RPMs were built by a helper (it splits one adjacent-literal string in two)
     bundled = [f'app.py:{n}' for n, t in texts if re.search(r'dnf\s+-[a-zA-Z]{2,}\s+module\s+disable', t)]
     assert not bundled, bundled
     assert all('dnf -q -y module disable postgresql' in t for _, t in texts)

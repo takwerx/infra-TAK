@@ -23,7 +23,12 @@ def _deps_sh():
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
                 isinstance(t, ast.Name) and t.id == '_MEDIAMTX_REMOTE_DEPS_SH' for t in node.targets):
-            return ast.literal_eval(node.value)
+            # ops #1872: the constant is built with the shared key-checked EPEL install helper, so run the assignment
+            # with the helpers from app.py instead of reading it as a literal
+            from _vendor_ns import load_vendor_helpers
+            ns = load_vendor_helpers({})
+            exec(compile(ast.Module([node], []), 'app.py', 'exec'), ns)
+            return ns['_MEDIAMTX_REMOTE_DEPS_SH']
     raise AssertionError('_MEDIAMTX_REMOTE_DEPS_SH not found in app.py')
 
 
@@ -52,6 +57,14 @@ def _host(tmp_path, tools, uid='0', fail=(), rhel='9', has_epel=True):
            '#!/bin/sh\n'
            f'case "$1" in -E) echo {rhel}; exit 0;; -q) {"exit 0" if has_epel else "exit 1"};; esac\n'
            'exit 0\n')
+    # ops #1872: the EPEL-by-URL step fetches the vendor key, checks its fingerprint and imports it first. A stub curl writes a
+    # key-looking file; a stub gpg reports the pinned EPEL 9 fingerprint (the real fingerprint check is tested in
+    # test_install_hardening_ops1872 with a real key).
+    from _vendor_ns import load_vendor_helpers
+    _fpr = load_vendor_helpers({})['EPEL9_RPM_KEY_FPR']
+    _write(bindir / 'curl', '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\n'
+                            f'echo "curl key" >> "{log}"; echo KEY > "$out"; exit 0\n')
+    _write(bindir / 'gpg', f'#!/bin/sh\necho "pub:-:255:22:AAAA:1:::::::::"; echo "fpr:::::::::{_fpr}:"\n')
     # Only these programs: no host apt-get / dnf can leak in. /bin and /usr/bin supply sh, env, grep.
     # The real ones in them are shadowed by ours, and dnf / apt-get are removed from the rest.
     return bindir, log
@@ -62,14 +75,15 @@ def _run(tmp_path, tools, **kw):
     # A PATH with our fakes first and a scratch copy of the basics, with no real dnf or apt-get.
     basics = tmp_path / 'basics'
     basics.mkdir()
-    for prog in ('sh', 'env', 'grep', 'cat', 'echo', 'printf', 'test'):
+    for prog in ('sh', 'env', 'grep', 'cat', 'echo', 'printf', 'test', 'mktemp', 'rm', 'awk'):
         for d in ('/bin', '/usr/bin'):
             src = pathlib.Path(d) / prog
             if src.exists():
                 (basics / prog).symlink_to(src)
                 break
     env = {'PATH': f'{bindir}:{basics}', 'HOME': str(tmp_path)}
-    r = subprocess.run(['/bin/sh', '-c', _deps_sh()], capture_output=True, text=True, env=env, timeout=30)
+    script = _deps_sh().replace('/usr/bin/gpg', str(bindir / 'gpg'))       # ops #1872: the key check uses gpg by absolute path
+    r = subprocess.run(['/bin/sh', '-c', script], capture_output=True, text=True, env=env, timeout=30)
     return r, log.read_text().splitlines()
 
 
@@ -174,6 +188,9 @@ def _const(name):
             return ev(consts[n.id])
         if isinstance(n, ast.BinOp):
             return ev(n.left) + ev(n.right)
+        if isinstance(n, ast.Call):      # ops #1872: _vendor_rpm_install_sh(...)
+            from _vendor_ns import load_vendor_helpers
+            return eval(compile(ast.Expression(n), 'app.py', 'eval'), load_vendor_helpers({}))
         return ast.literal_eval(n)
     return ev(consts[name])
 

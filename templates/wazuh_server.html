@@ -1,0 +1,319 @@
+{% extends 'base.html' %}
+{% block title %}Wazuh Server — infra-TAK{% endblock %}
+{% block page_css %}<style>
+*{margin:0;padding:0;box-sizing:border-box}
+.section-title{font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;color:var(--text-dim);letter-spacing:2px;text-transform:uppercase;margin-bottom:16px;margin-top:24px}
+.status-banner{background:var(--bg-card);border:1px solid var(--border);border-top:none;border-radius:12px;padding:24px;margin-bottom:24px;display:flex;align-items:center;justify-content:space-between}
+.status-info{display:flex;align-items:center;gap:16px}
+.status-logo-wrap{display:flex;align-items:center;gap:10px}
+.status-name{font-family:'JetBrains Mono',monospace;font-weight:600;font-size:18px;color:var(--text-primary)}
+.status-text{font-family:'JetBrains Mono',monospace;font-size:18px;font-weight:600}
+.status-detail{font-size:13px;color:var(--text-dim);margin-top:4px}
+.controls{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.control-btn{padding:10px 20px;border:1px solid var(--border);border-radius:8px;background:var(--bg-card);color:var(--text-secondary);font-family:'JetBrains Mono',monospace;font-size:13px;cursor:pointer;transition:all 0.2s}
+.control-btn:hover{border-color:var(--border-hover);color:var(--text-primary)}
+.control-btn:disabled{opacity:.4;cursor:not-allowed}
+.control-btn.btn-stop{border-color:rgba(239,68,68,0.3)}.control-btn.btn-stop:hover{background:rgba(239,68,68,0.1);color:var(--red)}
+.control-btn.btn-start{border-color:rgba(16,185,129,0.3)}.control-btn.btn-start:hover{background:rgba(16,185,129,0.1);color:var(--green)}
+.control-btn.btn-remove{border-color:rgba(239,68,68,0.2)}.control-btn.btn-remove:hover{background:rgba(239,68,68,0.1);color:var(--red)}
+.deploy-log{background:#0c0f1a;border:1px solid var(--border);border-radius:12px;padding:20px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);max-height:400px;overflow-y:auto;line-height:1.6;white-space:pre-wrap;margin-top:16px}
+.input-field{width:100%;padding:12px 16px;background:var(--bg-surface);border:1px solid var(--border);border-radius:8px;color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:14px;outline:none;transition:border-color 0.2s}
+.input-field:focus{border-color:var(--accent)}
+textarea.input-field{height:90px;font-size:12px}
+.input-label{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-dim);margin-bottom:8px;display:block}
+.form-group{display:flex;flex-direction:column;margin-bottom:16px}
+.help{font-size:12px;color:var(--text-dim);margin-top:6px;line-height:1.5}
+.card-box{background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px}
+.info-box{background:rgba(59,130,246,0.07);border:1px solid rgba(59,130,246,0.2);border-radius:10px;padding:16px;font-size:13px;color:var(--text-secondary);line-height:1.6;margin-bottom:16px}
+.warn-box{background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.25);border-radius:10px;padding:14px 16px;font-size:13px;color:#f59e0b;line-height:1.6;margin-bottom:16px}
+.ok-box{background:rgba(34,197,94,.08);border:1px solid rgba(34,197,94,.25);border-radius:10px;padding:14px 16px;font-size:13px;color:#22c55e;line-height:1.6;margin-bottom:16px}
+.config-table{width:100%;border-collapse:collapse;font-family:'JetBrains Mono',monospace;font-size:12px}
+.config-table td,.config-table th{padding:10px 14px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
+.config-table td:first-child{color:var(--text-dim);width:170px}
+.config-table td:last-child{color:var(--cyan)}
+.alerts-table td:last-child{color:var(--text-secondary)}
+.alerts-table td:first-child{width:auto}
+.config-table td:not(:first-child){overflow-wrap:anywhere}
+@media(max-width:700px){
+.config-table td:first-child{width:auto}
+.alerts-table thead{display:none}
+.alerts-table tr{display:block;padding:8px 0;border-bottom:1px solid var(--border)}
+.alerts-table td{display:block;border:0;padding:2px 14px}
+.alerts-table td:nth-child(2)::before{content:'Level ';color:var(--text-dim)}
+.alerts-table td:nth-child(3)::before{content:'Server ';color:var(--text-dim)}
+}
+.radio-row{display:flex;gap:10px;align-items:flex-start;padding:10px 0;font-size:13px;color:var(--text-secondary);line-height:1.5}
+.radio-row.off{opacity:.55}
+.tag{display:inline-block;padding:3px 8px;border-radius:4px;font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:600;margin-right:6px}
+.tag-green{background:rgba(16,185,129,0.1);color:var(--green);border:1px solid rgba(16,185,129,0.2)}
+.tag-red{background:rgba(239,68,68,0.1);color:var(--red);border:1px solid rgba(239,68,68,0.2)}
+.tag-yellow{background:rgba(245,158,11,.12);color:#f59e0b;border:1px solid rgba(245,158,11,.25)}
+.deploy-big{padding:14px 40px;background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff;border:none;border-radius:10px;font-family:'JetBrains Mono',monospace;font-size:16px;font-weight:600;cursor:pointer}
+.deploy-big:disabled{opacity:.4;cursor:not-allowed}
+.secret{font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--text-primary);word-break:break-all;user-select:all}
+details.more{margin-bottom:16px}
+details.more summary{cursor:pointer;font-size:13px;color:var(--accent)}
+details.more p{font-size:12px;color:var(--text-dim);line-height:1.6;margin-top:10px}
+.material-symbols-outlined{font-family:'Material Symbols Outlined';font-weight:400;font-style:normal;font-size:20px;line-height:1;letter-spacing:normal;white-space:nowrap;direction:ltr;-webkit-font-smoothing:antialiased}
+.main{flex:1;min-width:0;overflow-y:auto;padding:32px}
+@media(max-width:700px){.status-banner{flex-direction:column;align-items:flex-start;gap:16px}}
+</style>{% endblock %}
+{% block content %}<div class="main">
+
+<div class="status-banner">
+{% if wsrv.get('installed') %}
+<div class="status-info"><div class="status-logo-wrap"><img src="/static/logos/wazuh-server-memory-alt.svg" alt="" class="status-icon" style="width:36px;height:36px"><span class="status-name">Wazuh Server</span></div><div>
+<div class="status-text" id="bannerState" style="color:{% if wsrv.get('running') %}var(--green){% else %}var(--red){% endif %}">{% if wsrv.get('running') %}Running{% else %}Stopped{% endif %}</div>
+<div class="status-detail">Collects and shows security alerts from your servers</div>
+</div></div>
+<div id="pills"><span class="tag tag-yellow">reading status…</span></div>
+{% else %}
+<div class="status-info"><div class="status-logo-wrap"><img src="/static/logos/wazuh-server-memory-alt.svg" alt="" class="status-icon" style="width:36px;height:36px"><span class="status-name">Wazuh Server</span></div><div>
+<div class="status-text" style="color:var(--text-dim)">Not Installed</div>
+<div class="status-detail">Collects and shows security alerts from your servers</div>
+</div></div>
+{% endif %}
+</div>
+
+{% if not wsrv.get('installed') %}
+<div class="section-title">Deploy</div>
+<div class="card-box">
+  <div class="input-label">Where should the Wazuh server run?</div>
+  <label class="radio-row"><input type="radio" name="where" value="same" checked disabled>
+    <span>On this server<br><span class="help" id="fitText">Checking memory and disk …</span></span></label>
+  <label class="radio-row off"><input type="radio" name="where" value="other" disabled>
+    <span>On another server<br><span class="help">{{ ws_other }}</span></span></label>
+  <div id="fitBox"></div>
+
+  <div class="form-group" style="margin-top:16px">
+    <label class="input-label" for="i_server">Name or address other servers use to reach this Wazuh server</label>
+    <input class="input-field" id="i_server" autocomplete="off" spellcheck="false" value="{{ ws_default_server }}" placeholder="wazuh.example.org">
+    <div class="help">It goes into the Wazuh server's own sign-up certificate. Use a name or address the servers you connect can reach.</div>
+  </div>
+  <div class="form-group">
+    <label class="input-label" for="i_allow">Addresses of other servers that may send events (IPv4, one per line, may be empty)</label>
+    <textarea class="input-field" id="i_allow" spellcheck="false" placeholder="203.0.113.10"></textarea>
+    <div class="help">Port 1514 is closed to every address that is not listed. This server's own agent does not need to be listed.</div>
+  </div>
+  <label style="font-size:13px;color:var(--text-secondary);display:flex;gap:8px;align-items:center;margin-bottom:16px"><input type="checkbox" id="i_connect" checked>
+    <span>Also connect the Wazuh agent on this server. It signs up by itself, nothing to paste.</span></label>
+  <div class="warn-box">{{ ws_disk_note }}</div>
+  <div style="margin-top:20px"><button class="deploy-big" id="deployBtn" onclick="startInstall()" disabled>Deploy Wazuh Server</button></div>
+  <details class="more" style="margin-top:20px">
+    <summary>What this installs</summary>
+    <p>{{ ws_scope }}</p>
+    <p>Three containers, Wazuh {{ ws_pin }}, from fixed image digests: the manager, the data store (indexer) and the dashboard.
+    Passwords and certificates are made on this server and never leave it. No port is opened to everyone: ports 1514 (events) and 1515 (sign-up) are closed
+    except to the addresses you list, and 1515 is open only while a sign-up window runs (15 minutes at most).</p>
+  </details>
+</div>
+{% else %}
+<div class="section-title" style="margin-top:20px">Controls</div>
+<div class="card-box" style="padding:16px 20px">
+  <div class="controls">
+    {% if wsrv.get('running') %}<button class="control-btn btn-stop" onclick="svc('stop')">■ Stop</button>{% else %}<button class="control-btn btn-start" onclick="svc('start')">▶ Start</button>{% endif %}
+    <button class="control-btn" id="updBtn" onclick="doUpdate()" disabled>Update to {{ ws_pin }}</button>
+    <button class="control-btn" onclick="doPrune()">Delete old log files</button>
+    <button class="control-btn btn-remove" onclick="showRemove()">🗑 Remove</button>
+  </div>
+  <div id="busyNote" class="warn-box" style="display:none;margin:16px 0 0 0"></div>
+  <div id="removeBox" style="display:none;margin-top:16px">
+    <div class="warn-box">Removing stops the three containers and closes the ports. By default the alert history, certificates and passwords stay on this server, so a later install finds everything as it was.</div>
+    <label style="font-size:13px;color:var(--text-secondary);display:flex;gap:8px;align-items:center;margin-bottom:12px"><input type="checkbox" id="r_purge" onchange="el('r_confirm_wrap').style.display = this.checked ? 'block' : 'none'">
+      <span>Also delete the alert history, certificates and passwords. This cannot be undone.</span></label>
+    <div id="r_confirm_wrap" style="display:none;margin-bottom:12px"><label class="input-label" for="r_confirm">Type exactly: {{ ws_confirm }}</label><input class="input-field" id="r_confirm" autocomplete="off"></div>
+    <button class="control-btn btn-remove" onclick="doUninstall()">Remove the Wazuh server</button>
+  </div>
+</div>
+
+<div class="section-title">Current State</div>
+<div class="card-box">
+  <table class="config-table">
+    <tr><td>Version</td><td id="v_ver">…</td></tr>
+    <tr><td>Containers</td><td id="v_cont">…</td></tr>
+    <tr><td>Image digests (fixed)</td><td id="v_images" style="font-family:monospace;font-size:12px">…</td></tr>
+    <tr><td>Server name</td><td id="v_server">…</td></tr>
+    <tr><td>Disk free</td><td id="v_disk">…</td></tr>
+    <tr><td>Memory free</td><td id="v_ram">…</td></tr>
+    <tr><td>Port guard</td><td id="v_guard">…</td></tr>
+    <tr><td>Agent on this server</td><td id="v_agent">…</td></tr>
+  </table>
+  <div id="v_problems" style="margin-top:16px"></div>
+  <details class="more" style="margin-top:16px"><summary>What this is</summary><p>{{ ws_scope }}</p></details>
+  <div style="margin-top:12px" id="agentBox"></div>
+</div>
+
+<div class="section-title">Which servers may send events</div>
+<div class="card-box">
+  <div class="input-label" for="a_list">Addresses allowed to reach port 1514 (IPv4, one per line)</div>
+  <textarea class="input-field" id="a_list" spellcheck="false"></textarea>
+  <div class="help">Replaces the list. Servers on any other address are refused.</div>
+  <div style="margin-top:16px"><button class="control-btn" onclick="saveAllow()">Save the list</button> <span id="a_msg" class="help"></span></div>
+</div>
+
+<div class="section-title">Add an agent on another server</div>
+<div class="card-box">
+  <div class="help" style="margin:0 0 16px 0">Opens the sign-up window (port 1515) for the addresses you name, for 15 minutes at most. You get a one-time password and the server certificate to paste into the Wazuh agent page of that server. The password is shown once, here. The window closes when you press the button below, or by itself. Opening and closing it restarts the Wazuh manager, so connected agents are quiet for about a minute each time and then reconnect by themselves.</div>
+  <div class="form-group"><label class="input-label" for="e_list">Addresses that may sign up (IPv4, one per line)</label><textarea class="input-field" id="e_list" spellcheck="false"></textarea></div>
+  <div class="controls"><button class="control-btn" onclick="openWindow()">Open the sign-up window</button><button class="control-btn" id="closeBtn" onclick="closeWindow()">Close it now</button></div>
+  <div id="e_out" style="margin-top:16px"></div>
+</div>
+
+<div class="section-title">Recent alerts</div>
+<div class="card-box">
+  <div id="alertsMsg" class="help">Loading …</div>
+  <table class="config-table alerts-table" id="alertsTable" style="display:none">
+    <thead><tr><th>Time</th><th>Level</th><th>Server</th><th>What happened</th></tr></thead><tbody id="alertsBody"></tbody>
+  </table>
+  <div class="help" style="margin-top:12px">Shows rule text only. Log lines are never shown here, because they can hold callsigns and addresses.</div>
+</div>
+{% endif %}
+
+<div id="logCard" style="{% if not deploying %}display:none{% endif %}">
+  <div class="section-title">Log</div>
+  <div class="deploy-log" id="logBox">Starting …</div>
+</div>
+
+<script>
+const J = {'Content-Type':'application/json'};
+const el = id => document.getElementById(id);
+function say(node, cls, text){ node.textContent = ''; const d = document.createElement('div'); d.className = cls; d.textContent = text; node.appendChild(d); }
+function pill(text, cls){ const s = document.createElement('span'); s.className = 'tag ' + cls; s.textContent = text; return s; }
+const post = (url, body) => fetch(url, {method:'POST', headers:J, body: JSON.stringify(body || {})}).then(r => r.json()).catch(() => ({success:false, error:'The console did not answer.'}));
+
+function followLog(btn){
+  el('logCard').style.display = 'block';
+  const box = el('logBox');
+  const t = setInterval(async () => {
+    const d = await (await fetch('/api/wazuh-server/log')).json().catch(()=>({}));
+    box.textContent = (d.entries||[]).join('\n'); box.scrollTop = box.scrollHeight;
+    if(d.complete || d.error){ clearInterval(t); if(d.complete) setTimeout(()=>location.reload(), 1500); else if(btn){ btn.textContent = 'Failed — see the log'; } }
+  }, 1500);
+}
+
+async function startInstall(){
+  const btn = el('deployBtn'); btn.disabled = true; btn.textContent = 'Deploying …';
+  const d = await post('/api/wazuh-server/deploy', {where:'same', server: el('i_server').value.trim(), allow: el('i_allow').value, connect_agent: el('i_connect').checked});
+  if(!d.success){ alert(d.error || 'failed'); btn.textContent = 'Deploy Wazuh Server'; btn.disabled = false; return; }
+  followLog(btn);
+}
+function busy(text){
+  document.querySelectorAll('.controls button').forEach(b => { b.disabled = true; });
+  const n = el('busyNote'); if(n){ n.textContent = text; n.style.display = 'block'; }
+}
+async function svc(v){
+  busy(v === 'stop' ? 'Stopping. This can take about 90 seconds: the three parts get time to finish writing.' : 'Starting. This can take a minute or two.');
+  const d = await post('/api/wazuh-server/service', {verb:v});
+  if(!d.success) alert(d.error || 'failed');
+  setTimeout(()=>location.reload(), 1200);
+}
+async function doUpdate(){
+  busy('Updating. This can take several minutes.');
+  const d = await post('/api/wazuh-server/update', {});
+  if(!d.success) alert(d.error || 'failed');
+  location.reload();
+}
+async function doPrune(){
+  const d = await post('/api/wazuh-server/prune', {});
+  alert(d.success ? ('Deleted ' + d.files + ' old log files (' + Math.round((d.bytes||0)/1048576) + ' MB).') : (d.error || 'failed'));
+  loadStatus();
+}
+function showRemove(){ el('removeBox').style.display = 'block'; }
+async function doUninstall(){
+  const purge = el('r_purge').checked;
+  if(!confirm(purge ? 'Remove the Wazuh server AND delete all its alert history, certificates and passwords?' : 'Remove the Wazuh server? The alert history stays on this server.')) return;
+  const pw = prompt('Confirm with your infra-TAK admin password:');
+  if(!pw) return;
+  busy('Removing. This can take about two minutes.');
+  const d = await post('/api/wazuh-server/uninstall', {password: pw, purge: purge, confirm: el('r_confirm').value});
+  if(d.error && !d.success){ alert(d.error); location.reload(); return; }
+  setTimeout(()=>location.reload(), 1500);
+}
+async function connectAgent(){
+  const d = await post('/api/wazuh-server/connect', {});
+  if(!d.success){ alert(d.error || 'failed'); return; }
+  followLog(null);
+}
+async function saveAllow(){
+  const d = await post('/api/wazuh-server/allow', {addresses: el('a_list').value});
+  el('a_msg').textContent = d.success ? 'Saved.' : (d.error || 'failed');
+}
+async function openWindow(){
+  const out = el('e_out'); say(out, 'warn-box', 'Opening …');
+  const d = await post('/api/wazuh-server/enroll-open', {addresses: el('e_list').value});
+  if(!d.success){ say(out, 'warn-box', d.error || 'failed'); return; }
+  out.textContent = '';
+  const box = document.createElement('div'); box.className = 'ok-box';
+  const mk = (label, text) => { const p = document.createElement('div'); p.style.marginBottom = '10px'; const l = document.createElement('div'); l.className = 'help'; l.textContent = label; const v = document.createElement('div'); v.className = 'secret'; v.textContent = text; p.appendChild(l); p.appendChild(v); return p; };
+  box.appendChild(mk('One-time sign-up password (shown once)', d.password));
+  const c = document.createElement('textarea'); c.className = 'input-field'; c.readOnly = true; c.value = d.certificate; c.style.height = '140px';
+  const cl = document.createElement('div'); cl.className = 'help'; cl.textContent = 'Server certificate (paste it into the agent page on the other server)';
+  box.appendChild(cl); box.appendChild(c);
+  const n = document.createElement('div'); n.className = 'help'; n.style.marginTop = '10px'; n.textContent = 'The window closes by itself in ' + Math.round(d.seconds/60) + ' minutes, or when you press "Close it now".';
+  box.appendChild(n); out.appendChild(box);
+}
+async function closeWindow(){
+  const d = await post('/api/wazuh-server/enroll-close', {});
+  say(el('e_out'), d.success ? 'ok-box' : 'warn-box', d.success ? 'Sign-up window closed. The password no longer works.' : (d.error || 'failed'));
+  el('e_out').scrollIntoView({block:'nearest'});
+}
+
+async function loadAlerts(){
+  if(!el('alertsBody')) return;
+  const d = await (await fetch('/api/wazuh-server/alerts')).json().catch(()=>null);
+  const msg = el('alertsMsg'), tb = el('alertsBody');
+  if(!d || !d.ok){ msg.textContent = (d && d.error) ? ('Could not read alerts: ' + d.error) : 'No alerts yet.'; el('alertsTable').style.display = 'none'; return; }
+  tb.textContent = '';
+  d.rows.forEach(r => {
+    const tr = document.createElement('tr');
+    [r.time, String(r.level), r.agent, r.text + (r.rule ? '  (rule ' + r.rule + ')' : '')].forEach(x => { const td = document.createElement('td'); td.textContent = x; tr.appendChild(td); });
+    tb.appendChild(tr);
+  });
+  msg.textContent = d.rows.length ? '' : 'No alerts yet.';
+  el('alertsTable').style.display = d.rows.length ? '' : 'none';
+}
+
+async function loadStatus(){
+  const d = await (await fetch('/api/wazuh-server/status')).json().catch(()=>null);
+  if(!d) return;
+  if(el('deployBtn')){      // not installed: what this server can do
+    const pre = d.preflight || {ok:false, problems:[d.error || 'The check failed.']};
+    const box = el('fitBox'); box.textContent = '';
+    if(pre.ok){ el('fitText').textContent = 'This server has enough memory (' + Math.floor((d.ram_free_mb||0)/1024) + ' GiB free) and disk (' + d.disk_free_gb + ' GB free).'; el('deployBtn').disabled = false; }
+    else {
+      el('fitText').textContent = 'Not possible on this server right now.';
+      (pre.problems || []).forEach(x => { const b = document.createElement('div'); b.className = 'warn-box'; b.textContent = x; box.appendChild(b); });
+      el('deployBtn').disabled = true;
+    }
+    if(d.data_kept){ const b = document.createElement('div'); b.className = 'info-box'; b.textContent = 'An earlier Wazuh server was removed but its alert history, certificates and passwords are still on this server. A new install keeps them.'; box.appendChild(b); }
+    return;
+  }
+  if(!el('pills')) return;
+  const p = el('pills'); p.textContent = '';
+  p.appendChild(pill(d.running ? 'running' : 'not running', d.running ? 'tag-green' : 'tag-red'));
+  p.appendChild(pill(d.guard === 'active' ? 'port guard on' : 'port guard: ' + (d.guard || 'unknown'), d.guard === 'active' ? 'tag-green' : 'tag-red'));
+  if(d.enroll_open) p.appendChild(pill('sign-up window open', 'tag-yellow'));
+  el('v_ver').textContent = (d.version || 'unknown') + (d.update_available ? '  (pinned: ' + d.pinned + ', update ready)' : '');
+  el('v_cont').textContent = Object.keys(d.containers || {}).map(k => k.replace('infratak-wazuh-', '') + ': ' + d.containers[k].state).join(', ') || 'none';
+  const im = el('v_images'); im.textContent = '';
+  Object.keys(d.images || {}).forEach(k => { const row = document.createElement('div'); row.textContent = k + ': ' + d.images[k]; im.appendChild(row); });
+  if(!im.childNodes.length) im.textContent = '-';
+  el('v_server').textContent = d.server || '-';
+  el('v_disk').textContent = (d.disk_free_gb != null ? d.disk_free_gb + ' GB' : '-') + '  (the data store stops writing at 10 GB)';
+  el('v_ram').textContent = d.ram_free_mb != null ? Math.floor(d.ram_free_mb/1024) + ' GiB' : '-';
+  el('v_guard').textContent = d.guard || '-';
+  el('v_agent').textContent = d.agent_installed ? (d.agent_connected ? 'installed and connected' : 'installed, not connected') : 'not installed';
+  const ab = el('agentBox'); ab.textContent = '';
+  if(!d.agent_connected){
+    const b = document.createElement('button'); b.className = 'control-btn'; b.textContent = 'Connect the agent on this server'; b.onclick = connectAgent; ab.appendChild(b);
+  }
+  const pr = el('v_problems'); pr.textContent = '';
+  (d.problems || []).forEach(x => { const b = document.createElement('div'); b.className = 'warn-box'; b.textContent = x; pr.appendChild(b); });
+  el('updBtn').disabled = !d.update_available;
+  const a = el('a_list'); if(a && document.activeElement !== a && !a.dataset.set){ a.value = (d.allow || []).join('\n'); a.dataset.set = '1'; }
+}
+loadStatus(); loadAlerts();
+if(document.getElementById('pills')){ setInterval(loadStatus, 30000); setInterval(loadAlerts, 60000); }
+{% if deploying %}followLog(null);{% endif %}
+</script>
+</div>{% endblock %}

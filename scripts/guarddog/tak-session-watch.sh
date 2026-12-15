@@ -96,7 +96,10 @@ _log()  { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') | $1" >> "$LOGFILE"; }
 # gd_is_container and gd_tak_expected_java (the 5.9 closed-row filter below asks them) live here. Without
 # this line the filter never switched on, on a real box (10.5.0 T8, seen on a 5.9 Rocky box).
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
-_quiet_exit() { echo 0 > "$FAIL_FILE"; rm -f "$STATE_FILE" "$STATE_SINCE_FILE" "$SEEN_FILE"; exit 0; }
+# ops #1999: a clean check keeps the leftover memory ($SEEN_FILE). One clean read (a ghost row the
+# API lists badly for a moment) used to erase it, and the same entry then mailed again as news, over
+# and over (test8, Dec 6 to 9). An entry is forgotten when TAK restarts or after a day unseen (above).
+_quiet_exit() { echo 0 > "$FAIL_FILE"; rm -f "$STATE_FILE" "$STATE_SINCE_FILE"; exit 0; }
 
 _cleanup() { rm -f "$OWN_PEM" "$OWN_KEY"; }
 trap _cleanup EXIT
@@ -287,6 +290,10 @@ uid_meta = {}                           # uid -> (takClient, takVersion)
 # ss; the same device had a live subscription with 4 groups). The console automatic drop only
 # touches connections TAK gave NO user name, so this one never clears by itself.
 LEFT_SILENT_MS = 300000                 # silent 5+ min: a connection newer than the ss read can never be
+# ops #1999: socket proof needs a live client that holds channels. A box with nobody connected can never
+# give it, so an entry silent for days with no open socket was mailed as a "real" client, hourly. Silent
+# this long with no matching socket is a leftover without proof: a connected client is never quiet a day.
+LEFT_STALE_MS = 86400000
 def _norm_host(h):
     h = str(h).strip().strip("[]").lower()
     return h[7:] if h.startswith("::ffff:") else h
@@ -304,6 +311,7 @@ def row_is_local(r):    # our own containers and loopback: ss on the host does n
 sock_proven = False    # ss and the API agree on at least one channel-holding client: the match works here
 gl_named = 0           # channel-less device rows TAK knows by user name or DN
 left = []              # ...of which the socket is gone and the row is silent: leftovers
+left_stale = []        # ...of which silent a day or more: leftovers even without socket proof (ops #1999)
 seen_left = set((os.environ.get("SEEN_LEFT") or "").split())   # ops #1826: entries already mailed as leftovers
 left_sticky = []       # ...an entry already mailed as a leftover that still has no socket stays one
 gl_devs = []           # every channel-less device row: (entry, device id, client, version, silent ms)
@@ -369,6 +377,8 @@ for r in rows:
                             and a not in peer_addrs):
                         if silent >= LEFT_SILENT_MS:
                             left.append(sid)
+                            if silent >= LEFT_STALE_MS:
+                                left_stale.append(sid)
                         elif sid in seen_left:
                             left_sticky.append(sid)
     else:
@@ -406,7 +416,7 @@ if sock:
 # Only believe "no socket" when the same match finds a socket for a client that holds channels
 # (a Docker TAK behind a NAT or proxy shows other addresses in ss, and then nothing matches).
 if not sock_proven:
-    left = [x for x in left if x in seen_left]      # ops #1826: without a socket proof only an entry mailed before stays
+    left = [x for x in left if x in seen_left or x in left_stale]   # ops #1826: without a socket proof only an entry mailed before stays; ops #1999: or one silent a day
 left = left + [x for x in left_sticky if x not in left]
 left.sort(key=lambda x: (len(x), x))
 # ops #1052: one text entry per channel-less device row, longest-silent first, at most 5:

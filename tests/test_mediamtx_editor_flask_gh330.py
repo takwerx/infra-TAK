@@ -75,14 +75,19 @@ class Box:
             '_read_priv': lambda p: box.files.get(p), '_write_priv': write, '_sudo_wrap': lambda c: c,
             'print': lambda *a, **k: None,
             '_MEDIAMTX_EDITOR_USER': 'takwerx', '_MEDIAMTX_EDITOR_HOME_DROPIN': DROPIN,
-            '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.32.5', 'psutil==7.2.2'),
+            '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.33.0', 'psutil==7.2.2'),
+            '_MEDIAMTX_EDITOR_LOCK': '/repo/requirements-mediamtx-editor.txt',   # ops #1872: the hash-locked file
             '_MEDIAMTX_EDITOR_CERTIFI': 'certifi==2026.10.23',
             '_MEDIAMTX_EDITOR_PY_IMPORTS': 'import flask, ruamel.yaml, requests, psutil',
             '_MEDIAMTX_PIP_DISTRO_OWNED': 'Cannot uninstall',
+            # ops #2214: the editor's interpreter comes from its unit (system python3 when there is none)
+            '_MEDIAMTX_EDITOR_PY_SYSTEM': '/usr/bin/python3', '_MEDIAMTX_EDITOR_PY312': '/usr/bin/python3.12',
+            '_MEDIAMTX_EDITOR_PY_MIN': (3, 10), '_MEDIAMTX_EDITOR_SRC': '/opt/mediamtx-webeditor/mediamtx_config_editor.py',
+            '_MEDIAMTX_EDITOR_UNIT': '/etc/systemd/system/mediamtx-webeditor.service',
             # an editor still on takwerx (ops #643 not applied yet): the GH #330 path
             '_mediamtx_editor_uses_pylib': lambda: False,
         }
-        for name in ('_mediamtx_editor_home', '_mediamtx_editor_python_ok', '_mediamtx_editor_pin_home',
+        for name in ('_mediamtx_editor_unit_python', '_mediamtx_editor_home', '_mediamtx_editor_python_ok', '_mediamtx_editor_pin_home',
                      '_mediamtx_editor_install_py_deps', '_mediamtx_editor_ensure_py_deps'):
             exec(compile(_fn(name), 'app.py', 'exec'), self.ns)
 
@@ -162,7 +167,8 @@ def test_root_install_ignores_roots_user_site(monkeypatch):
     assert b.install_py_deps()[0] is True
     for argv, env in b.pips():
         assert env['PYTHONNOUSERSITE'] == '1', argv
-    assert [a for a, _ in b.pips()][-1][:4] == ['pip3', 'install', '-U', 'certifi==2026.10.23']
+    # ops #1872: one hash-locked file (certifi is in it), no separate `-U certifi` run
+    assert [a for a, _ in b.pips()][-1][:5] == ['pip3', 'install', '--require-hashes', '-r', '/repo/requirements-mediamtx-editor.txt']
 
 
 BLINKER = ('ERROR: Cannot uninstall blinker 1.7.0, RECORD file not found. '
@@ -187,9 +193,9 @@ def test_root_install_gets_past_the_apt_owned_blinker(monkeypatch):
     _apt_blinker_pip(b)
     assert b.install_py_deps()[0] is True
     argvs = [a for a, _ in b.pips()]
-    assert argvs[0] == ['pip3', 'install', 'Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.32.5', 'psutil==7.2.2', '--break-system-packages']
+    assert argvs[0] == ['pip3', 'install', '--require-hashes', '-r', '/repo/requirements-mediamtx-editor.txt', '--break-system-packages']
     assert argvs[1] == argvs[0] + ['--ignore-installed']
-    assert argvs[-1] == ['pip3', 'install', '-U', 'certifi==2026.10.23', '--break-system-packages', '--ignore-installed']
+    assert argvs[-1] == argvs[1]            # ops #1872: certifi is inside the locked file, so the retry is the last call
 
 
 def test_other_pip_errors_are_not_retried_with_ignore_installed(monkeypatch):
@@ -218,20 +224,26 @@ def test_remote_install_gets_past_the_apt_owned_blinker(tmp_path):
                            env={'PATH': f'{tmp_path}:/usr/bin:/bin'})
         return r.returncode == 0, r.stdout
     # ops #890: the remote install now goes through _module_run_root; this stub plays a root host.
-    ns = {'_module_run': module_run, '_module_run_root': module_run, 'shlex': shlex,
-          '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.32.5', 'psutil==7.2.2'),
+    lock = tmp_path / 'requirements-mediamtx-editor.txt'
+    lock.write_text('flask==3.1.3 --hash=sha256:00\n')
+    import base64
+    ns = {'_module_run': module_run, '_module_run_root': module_run, 'shlex': shlex, '_b64': base64,
+          '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.33.0', 'psutil==7.2.2'),
+          '_MEDIAMTX_EDITOR_LOCK': str(lock),     # ops #1872: the hash-locked file travels inside the command
           '_MEDIAMTX_EDITOR_CERTIFI': 'certifi==2026.10.23',
           '_MEDIAMTX_PIP_DISTRO_OWNED': 'Cannot uninstall',
-          '_MEDIAMTX_EDITOR_REMOTE_IMPORT_CHECK': 'runuser -u takwerx -- /usr/bin/python3 -c x'}
+          '_MEDIAMTX_EDITOR_REMOTE_IMPORT_CHECK': 'runuser -u takwerx -- "$_py" -c x',
+          '_MEDIAMTX_EDITOR_REMOTE_PICK_SH': '_py=/usr/bin/python3; ',
+          '_MEDIAMTX_EDITOR_PY_SYSTEM': '/usr/bin/python3',
+          '_MEDIAMTX_EDITOR_PY312_PKGS': ('python3.12', 'python3.12-pip')}
     exec(compile(_fn('_mediamtx_editor_remote_py_deps'), 'app.py', 'exec'), ns)
     ok, _ = ns['_mediamtx_editor_remote_py_deps']({})
     assert ok is True
     calls = log.read_text().splitlines()
-    _pk = 'Flask==3.1.3 ruamel.yaml==0.19.1 requests==2.32.5 psutil==7.2.2'
-    assert calls == [f'install {_pk} --break-system-packages',
-                     f'install {_pk} --break-system-packages --ignore-installed',
-                     'install -U certifi==2026.10.23 --break-system-packages',
-                     'install -U certifi==2026.10.23 --break-system-packages --ignore-installed']
+    # ops #1872: one hash-locked install (the file is a private mktemp copy on the host); the blinker retry adds the flag
+    assert len(calls) == 2, calls
+    assert calls[0].startswith('install --require-hashes -r ') and calls[0].endswith(' --break-system-packages'), calls
+    assert calls[1] == calls[0] + ' --ignore-installed', calls
     assert os.path.exists(log)
 
 
@@ -297,14 +309,13 @@ def test_patch_web_editor_installs_packages_before_the_restart():
 def test_deploy_and_heal_verify_as_the_editor():
     assert '_mediamtx_editor_ensure_py_deps()' in _fn('_startup_heal_mediamtx_editor_python')
     i = APP.index('\ndef run_mediamtx_deploy():')       # _fn() stops at its first f-string block
-    assert '_mediamtx_editor_ensure_py_deps()' in APP[i:APP.index('\ndef ', i + 1)]
+    assert '_mediamtx_editor_ensure_py_deps(py=_editor_interp_l)' in APP[i:APP.index('\ndef ', i + 1)]
     remote = _fn('_run_mediamtx_deploy_remote')
     assert remote.index('_ensure_takwerx_system_user_remote(') < remote.index('_mediamtx_editor_remote_py_deps(')
 
 
 def test_remote_check_imports_as_takwerx():
-    assert ("_MEDIAMTX_EDITOR_REMOTE_IMPORT_CHECK = (f'runuser -u {_MEDIAMTX_EDITOR_USER} -- /usr/bin/python3 -c '"
-            in APP)
+    assert 'runuser -u {_MEDIAMTX_EDITOR_USER} -- "$_py" -c ' in APP     # ops #2214: the host's own pick
     body = _fn('_mediamtx_editor_remote_py_deps')
     assert '_MEDIAMTX_EDITOR_REMOTE_IMPORT_CHECK' in body
 
@@ -318,7 +329,7 @@ def test_deploy_step1_no_longer_claims_packages_it_did_not_install():
     body = _deploy_body()
     i = body.index('Installing Python packages...')
     step1 = body[i:body.index('Ensuring takwerx system user', i)]
-    assert '_s1_ok, _s1_out = _mediamtx_editor_install_py_deps()' in step1
+    assert '_s1_ok, _s1_out = _mediamtx_editor_install_py_deps(py=_editor_interp_l)' in step1
     assert 'if _s1_ok:' in step1
 
 

@@ -131,11 +131,14 @@ def box(tmp_path):
     proc.mkdir()
     (proc / 'uptime').write_text('99999.00 1.00\n')
     (proc / 'loadavg').write_text('0.50 0.40 0.30 1/999 1234\n')
-    lock = tmp_path / 'takwerx-authentik-compose.lock'
+    # ops #1872: the lock lives in the console's state dir (/var/lib/takwerx-console), not in /tmp
+    (tmp_path / 'ak-state').mkdir()
+    lock = tmp_path / 'ak-state' / 'authentik-compose.lock'
 
     def sandbox(src):
         return (src.replace('/opt/tak-guarddog/', str(gd) + '/')
                    .replace('/var/lib/takguard', str(tmp_path / 'state'))
+                   .replace('/var/lib/takwerx-console', str(tmp_path / 'ak-state'))
                    .replace('/var/log/takguard', str(logs))
                    .replace('/proc/', str(proc) + '/')
                    .replace('/tmp/', str(tmp_path) + '/')

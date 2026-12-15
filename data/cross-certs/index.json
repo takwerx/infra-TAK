@@ -1,0 +1,12 @@
+{
+  "sha256_of": "DER bytes of the certificate",
+  "certs": [
+    {
+      "file": "digicert-tls-rsa4096-root-g5__by__digicert-global-root-ca.pem",
+      "subject": "CN=DigiCert TLS RSA4096 Root G5,O=DigiCert\\, Inc.,C=US",
+      "issuer": "CN=DigiCert Global Root CA,OU=www.digicert.com,O=DigiCert Inc,C=US",
+      "not_after": "Nov  9 23:59:59 2031 GMT",
+      "sha256": "a4bcda32d49cdf05f0cdd085e73c3a2e67880bd48579fed4df5940df76a076d7"
+    }
+  ]
+}

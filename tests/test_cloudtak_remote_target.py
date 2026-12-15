@@ -238,12 +238,18 @@ def _redeploy_ns(remote_env, env_read_ok=True):
             return (True, remote_env) if env_read_ok else (False, 'ssh: connect timed out')
         return True, ''
 
+    stage = '/tmp/infratak-stg.TESTSTG0'     # ops #1882: the private staging folder on the host
+
     def _scp_to_host(cfg, local, remote):
-        sent[remote] = pathlib.Path(local).read_text()
+        # the redeploy copies into the private folder; the fake files each copy under its old
+        # /tmp name, so these tests stay about what the file holds
+        sent[remote.replace(stage, '/tmp')] = pathlib.Path(local).read_text()
         return True, ''
 
     status = {'running': True}
     ns = {
+        '_module_stage_dir': lambda cfg, log_fn=None: stage,
+        '_module_stage_release': lambda cfg: None,
         '_open_secret_w': _OPEN_SECRET_W['_open_secret_w'],
         'os': __import__('os'), 'shutil': shutil, 'tempfile': __import__('tempfile'),
         'datetime': __import__('datetime').datetime, 'subprocess': subprocess,
@@ -263,6 +269,8 @@ def _redeploy_ns(remote_env, env_read_ok=True):
         '_cloudtak_remote_custom_compose_sh': lambda: ':',   # GH #261, tested on its own
         '_remote_cloudtak_port_guard': lambda *a, **k: (True, False),   # ops #631, tested on its own
         '_cloudtak_console_video_fw': lambda *a, **k: ([], []),         # ops #737, tested on its own
+        '_cloudtak_webrtc_remote_sync': lambda *a, **k: False,          # ops #2122, tested on its own
+        '_cloudtak_webrtc_remote_converge': lambda *a, **k: None,       # ops #2122, tested on its own
         'cloudtak_deploy_log': [], 'cloudtak_deploy_status': status,
     }
     exec(compile(src, 'app.py', 'exec'), ns)

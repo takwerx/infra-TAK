@@ -315,7 +315,7 @@ def test_scram_rehash_sends_its_statement_on_stdin():
             return True, '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----'
         return True, 'SRC=10.0.0.9\nCERT_EXISTS\nSSL=on\nREHASHED'
 
-    ns = _load('_redact_db_secret', '_enable_server_one_db_tls', _ssh_probe=ssh,
+    ns = _load('_redact_db_secret', '_server_one_core_ips', '_enable_server_one_db_tls', _ssh_probe=ssh,
                _valid_core_ip=lambda ip: True)
     pw = MARKER + "'q"
     ok, log, pem = ns['_enable_server_one_db_tls']({'host': '10.9.9.9'}, '10.0.0.8', db_password=pw)

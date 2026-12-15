@@ -82,13 +82,16 @@ def box(tmp_path):
     (home / 'authentik' / 'docker-compose.yml').write_text('services: {}\n')
     gd = tmp_path / 'gd'
     gd.mkdir()
-    lock = tmp_path / 'takwerx-authentik-compose.lock'
+    # ops #1872: the lock lives in the console's state dir (/var/lib/takwerx-console), not in /tmp
+    (tmp_path / 'ak-state').mkdir()
+    lock = tmp_path / 'ak-state' / 'authentik-compose.lock'
 
     def sandbox(src):
         return (src.replace('/opt/tak-guarddog/', str(gd) + '/')
                    .replace('/opt/tak/', str(tmp_path / 'absent-tak') + '/')
                    .replace('/proc/uptime', str(tmp_path / 'uptime'))
                    .replace('/run/takguard-boot-sequenced', str(tmp_path / 'boot-sequenced'))
+                   .replace('/var/lib/takwerx-console', str(tmp_path / 'ak-state'))
                    .replace('/tmp/', str(tmp_path) + '/')
                    # gd_find_stack_dir's /home/*/ glob: macOS automounts /home and hangs.
                    .replace('/home/*/', str(tmp_path / 'nohome') + '/*/')
@@ -178,9 +181,9 @@ def test_sequencer_leaves_authentik_running_when_the_console_holds_the_lock(box)
     assert 'docker stop tak-portal' in calls      # the rest of the sequence still runs
 
 
-def test_sequencer_creates_a_missing_lock_file_world_openable(box):
+def test_sequencer_creates_a_missing_lock_file_private_ops1872(box):
     out, calls = box('seq')
-    assert oct(box.lock.stat().st_mode & 0o777) == '0o666'
+    assert oct(box.lock.stat().st_mode & 0o777) == '0o600'      # ops #1872: was 0666
     assert _locked(calls, 'docker compose stop -t 10', 60)
 
 
@@ -217,7 +220,19 @@ def test_post_start_skips_compose_while_the_console_holds_the_lock(box):
 def test_lock_path_matches_the_console_and_the_watcher():
     app = (REPO / 'app.py').read_text(encoding='utf-8')
     watch = (GD / 'tak-authentik-watch.sh').read_text()
-    path = '/tmp/takwerx-authentik-compose.lock'
-    assert "_AK_COMPOSE_LOCK_PATH = '%s'" % path in app
+    path = '/var/lib/takwerx-console/authentik-compose.lock'
+    assert "_AK_COMPOSE_LOCK_DIR = '/var/lib/takwerx-console'" in app
+    assert "_AK_COMPOSE_LOCK_PATH = _AK_COMPOSE_LOCK_DIR + '/authentik-compose.lock'" in app
     assert '_AK_LOCK="%s"' % path in watch
-    assert 'GD_AK_LOCK="%s"' % path in LIB
+    assert 'GD_AK_LOCK_DIR="/var/lib/takwerx-console"' in LIB
+    assert 'GD_AK_LOCK="$GD_AK_LOCK_DIR/authentik-compose.lock"' in LIB
+    code = '\n'.join(l for l in (app + watch + LIB).splitlines() if not l.lstrip().startswith('#'))
+    assert '/tmp/takwerx-authentik-compose.lock' not in code      # ops #1872: no code uses the old /tmp path
+
+
+def test_guard_dog_refuses_a_lock_dir_others_can_write_ops1872(box):
+    import os as _os
+    _os.chmod(box.lock.parent, 0o777)
+    out, calls = box('seq')
+    assert not box.lock.exists()
+    assert 'writable by group or others' in out and 'UNLOCKED' in out

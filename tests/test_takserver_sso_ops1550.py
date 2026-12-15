@@ -288,7 +288,7 @@ def test_text_fallback_refuses_when_an_oauth_block_exists_and_still_works_withou
     wrote = []
     with_oauth = sso.insert_block(CC, block())
     for content, expect_ok in ((with_oauth, False), (CC, True)):
-        ns = _ns(TAK_LDAP_UPDATE_INTERVAL_MS=30000, _read_coreconfig=lambda p, c=content: c, _write_priv=lambda p, t: wrote.append(t))
+        ns = _ns(TAK_LDAP_UPDATE_INTERVAL_SECONDS=300, _read_coreconfig=lambda p, c=content: c, _write_priv=lambda p, t: wrote.append(t))
         exec(src, ns)
         ok, msg = ns['_apply_coreconfig_ldap_auth_text']('/opt/tak/CoreConfig.xml', '127.0.0.1', 'pw', plog=lambda m: None)
         assert ok is expect_ok, msg
@@ -304,7 +304,7 @@ def test_et_writer_keeps_the_oauth_block():
     def wp(path, text):
         store['text'] = text
         seen['wrote'] = True
-    ns = _ns(TAK_LDAP_UPDATE_INTERVAL_MS='30000', _tak_is_container=lambda: False, _read_coreconfig=lambda p: store['text'],
+    ns = _ns(TAK_LDAP_UPDATE_INTERVAL_SECONDS='300', _tak_is_container=lambda: False, _read_coreconfig=lambda p: store['text'],
              _read_priv=lambda p: store['text'], _write_priv=wp, _apply_coreconfig_ldap_auth_text=lambda *a, **k: (False, 'fallback used'))
     exec(src, ns)
     ok, msg = ns['_apply_coreconfig_ldap_auth_et']('/opt/tak/CoreConfig.xml', '127.0.0.1', 'ldappw')
@@ -316,7 +316,7 @@ def test_et_writer_keeps_the_oauth_block():
 # ── app.py: the converge, turn-off and the Authentik side, with fakes ────────────────────────────
 
 SECTION_START = '_tak_sso_lock = threading.Lock()'
-SECTION_END = 'def _heal_coreconfig_updateinterval_ms('
+SECTION_END = 'def _heal_coreconfig_updateinterval('
 
 
 class Box:

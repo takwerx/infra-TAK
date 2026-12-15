@@ -1,0 +1,36 @@
+{
+  "source": "ATAK-CIV 5.9.0.4 assets/certs (isPublic=true entries of cert_catalog.json)",
+  "sha256_of": "DER bytes of the certificate",
+  "certs": [
+    {
+      "file": "digicert-global-root-ca.pem",
+      "subject": "CN=DigiCert Global Root CA,OU=www.digicert.com,O=DigiCert Inc,C=US",
+      "not_after": "Nov 10 00:00:00 2031 GMT",
+      "sha256": "4348a0e9444c78cb265e058d5e8944b4d84f9662bd26db257f8934a443c70161"
+    },
+    {
+      "file": "digicert-global-root-g2.pem",
+      "subject": "CN=DigiCert Global Root G2,OU=www.digicert.com,O=DigiCert Inc,C=US",
+      "not_after": "Jan 15 12:00:00 2038 GMT",
+      "sha256": "cb3ccbb76031e5e0138f8dd39a23f9de47ffc35e43c1144cea27d46a5ab1cb5f"
+    },
+    {
+      "file": "digicert-high-assurance-ev-root-ca.pem",
+      "subject": "CN=DigiCert High Assurance EV Root CA,OU=www.digicert.com,O=DigiCert Inc,C=US",
+      "not_after": "Nov 10 00:00:00 2031 GMT",
+      "sha256": "7431e5f4c3c1ce4690774f0b61e05440883ba9a01ed00ba6abd7806ed3b118cf"
+    },
+    {
+      "file": "digicert-ev-rsa-ca-g2.pem",
+      "subject": "CN=DigiCert EV RSA CA G2,O=DigiCert Inc,C=US",
+      "not_after": "Jul  2 12:42:50 2030 GMT",
+      "sha256": "9588ef74199e45acefcccfc0c47010e9f2a37a1dd44c61a4e1c6b334da5af614"
+    },
+    {
+      "file": "isrg-root-x1.pem",
+      "subject": "CN=ISRG Root X1,O=Internet Security Research Group,C=US",
+      "not_after": "Jun  4 11:04:38 2035 GMT",
+      "sha256": "96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6"
+    }
+  ]
+}

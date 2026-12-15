@@ -119,5 +119,5 @@ def test_heal_runs_at_startup_and_never_restarts_tak():
     assert APP.count('_heal_coreconfig_ldap_connection_pool(') == 2   # def + startup call
     body = _fn('_heal_coreconfig_ldap_connection_pool')
     assert 'systemctl' not in body and 'restart takserver' not in body
-    start = APP.index('_heal_coreconfig_updateinterval_ms(\n')
+    start = APP.index('_heal_coreconfig_updateinterval(\n')
     assert APP.index('_heal_coreconfig_ldap_connection_pool(\n') > start

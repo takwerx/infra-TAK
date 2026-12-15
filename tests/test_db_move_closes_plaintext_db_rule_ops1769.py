@@ -70,6 +70,11 @@ def _load(names, extra=None):
         src = _cut(fn)
         if src:
             exec(compile(src, 'app.py:' + fn, 'exec'), n)
+    # ops #1981: the stop path now also ends leftover plugin-manager and retention JVMs. Nothing runs here,
+    # so the check is a stub and the real stop helper is loaded.
+    n.setdefault('_tak_reap_aux_jvms', lambda *a, **k: {'killed': [], 'left': []})
+    if '_tak_stop_and_reap' not in n:
+        exec(compile(_cut('_tak_stop_and_reap'), 'app.py:_tak_stop_and_reap', 'exec'), n)
     return n
 
 
@@ -90,6 +95,8 @@ def _run_move(tls_pem=PEM, confirm=None, tmp='/tmp'):
         c = ' '.join(cmd) if not isinstance(cmd, str) else cmd
         if 'start takserver' in c:
             order.append('start-tak')
+        if 'is-active takserver' in c:      # ops #1992: the move waits for the stop to show
+            return types.SimpleNamespace(returncode=3, stdout='inactive\n', stderr='')
         return types.SimpleNamespace(returncode=0, stdout='<connection url="jdbc:postgresql://x/cot" password="p"/>',
                                      stderr='')
 
@@ -122,6 +129,9 @@ def _run_move(tls_pem=PEM, confirm=None, tmp='/tmp'):
             '_sync_guarddog_remote_db_from_settings': lambda s: (True, 'ok'),
             '_deploy_health_agent_to_server_one': lambda s1: (True, 'health agent ok'),
             '_split_db_confirm_tak_connected': confirm or default_confirm,
+            # ops #1991: the move pauses Guard Dog's database checks (tests/test_db_move_pauses_guarddog_ops1991.py)
+            '_dbserver_standdown_begin': lambda job: 1,
+            '_dbserver_standdown_end': lambda **k: None,
         })
     n['run_takserver_two_server_db_migrate'](
         dict(OLD), dict(NEW), {'database': {'password': 'pw'}}, CORE_IP, 5432, 'martiuser', 'cot')
@@ -176,7 +186,7 @@ def test_the_move_reaches_the_real_removal_script_on_the_new_server_one(tmp_path
     log, status = [], {'running': True, 'complete': False, 'error': False}
     n = _load(
         ['_split_db_close_plaintext_after_move', '_split_db_confirm_tak_connected',
-         '_enable_server_one_db_tls'],
+         '_enable_server_one_db_tls', '_server_one_core_ips'],
         extra={
             '_ssh_probe': ssh,
             '_tak58_s1_sql': lambda s1, q, db=None: ('2/2' if "|| '/'" in q else '2'),
@@ -202,7 +212,7 @@ def test_no_removal_while_some_tak_connection_is_not_encrypted():
     log = []
     n = _load(
         ['_split_db_close_plaintext_after_move', '_split_db_confirm_tak_connected',
-         '_enable_server_one_db_tls'],
+         '_enable_server_one_db_tls', '_server_one_core_ips'],
         extra={
             '_ssh_probe': ssh,
             '_tak58_s1_sql': lambda s1, q, db=None: ('2/1' if "|| '/'" in q else '2'),

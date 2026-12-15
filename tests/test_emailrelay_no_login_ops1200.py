@@ -294,9 +294,10 @@ def test_email_relay_ready_in_app_py(relay, expected):
 
 
 def test_portal_email_settings_for_a_no_login_relay_send_no_credentials():
+    """A remote portal still gets the relay itself (GH #1048 sends an on-box portal to Postfix)."""
     ns = {}
     exec(_cut('_portal_email_settings'), ns)
-    got = ns['_portal_email_settings']({'email_relay': {
+    got = ns['_portal_email_settings']({'takportal_deployment': {'target_mode': 'remote'}, 'email_relay': {
         'relay_host': 'relay.example.org', 'relay_port': '25', 'smtp_user': '', 'smtp_pass': '',
         'smtp_auth': False, 'from_addr': FROM, 'from_name': 'TAK'}})
     assert got['EMAIL_ENABLED'] == 'true'

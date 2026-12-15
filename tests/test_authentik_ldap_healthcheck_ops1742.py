@@ -85,7 +85,7 @@ def _load():
         'os': __import__('os'), 're': re,
         '_authentik_pg_command_for_ram': lambda ram: ('postgres -c max_connections=500 -c shared_buffers=2GB', 'test-tier'),
         '_local_ram_mb': lambda: 16000,
-        'AUTHENTIK_REDIS_IMAGE': 'docker.io/library/redis:8.12.0-alpine',
+        'AUTHENTIK_REDIS_IMAGE': 'docker.io/library/redis:8.12.2-alpine',
         '_ensure_authentik_compose_patches_legacy': lambda *a, **k: pytest.fail('legacy patcher reached'),
     }
     exec(compile('\n\n'.join(consts + parts), 'app.py', 'exec'), ns)

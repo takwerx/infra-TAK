@@ -487,7 +487,7 @@ def test_ca_pem_download_does_not_follow_a_link(tmp_path):
 
 def test_node_red_heal_changes_regular_files_only():
     src = _func('_heal_nodered_cert_read_access')
-    assert "'%F|%a'" in src and "startswith('regular')" in src
+    assert "'%F|%a|%g'" in src and "startswith('regular')" in src
 
 
 def test_cert_folder_ownership_commands_do_not_follow_links():

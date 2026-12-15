@@ -198,5 +198,7 @@ def test_a_box_that_heals_after_the_recreate_is_quiet(box):
 
 
 def test_script_still_parses_and_keeps_the_gate_release():
-    assert 'trap release_client_gate EXIT' in POST
+    # ops #1877: the exit trap releases the gate AND starts the containers the boot sequencer stopped
+    assert 'trap _cleanup EXIT' in POST
+    assert '_cleanup() { release_client_gate; start_deferred_containers; }' in POST
     assert POST.rindex('Late LDAP group check') < POST.rindex('Boot sequence complete')

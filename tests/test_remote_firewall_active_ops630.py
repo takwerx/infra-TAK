@@ -66,6 +66,8 @@ def _ns(names, **extra):
     ns = {'re': re, 'os': os, 'json': json, 'shlex': shlex, 'time': __import__('time'),
           'socket': __import__('socket')}
     ns.update(extra)
+    from _vendor_ns import load_vendor_helpers  # ops #1872
+    load_vendor_helpers(ns)
     exec(compile(_src(*names), 'app.py', 'exec'), ns)
     return ns
 
@@ -425,7 +427,7 @@ def _rhel_db(box, port=22):
         if 'pg_roles' in cmd or 'pg_database' in cmd:
             return True, '1\n1'
         return True, 'ACTIVE=active PG_OK REPO_DONE EPEL_OK'
-    ns = _ns(('_setup_server_one_rhel',),
+    ns = _ns(('_setup_server_one_rhel', '_server_one_core_ips', '_server_one_firewalld_db_rules'),
              _ssh_probe=ssh_probe, _valid_core_ip=lambda ip: True,
              _PG_REMOTE_PGDATA_SH='PGDATA=/var/lib/pgsql/18/data',
              _PG_REMOTE_PGSVC_SH='PGSVC=postgresql-18', _pg_keepalive_sh=lambda p: 'true',
