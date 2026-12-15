@@ -103,8 +103,10 @@ def test_operator_entries_are_never_removed_or_reordered():
 def test_required_set_is_our_accounts_and_groups():
     req = _ns()['TAKPORTAL_REQUIRED_PREFIXES']
     assert set(req) == {'USERS_HIDDEN_PREFIXES', 'USERS_ACTIONS_HIDDEN_PREFIXES', 'GROUPS_HIDDEN_PREFIXES'}
-    assert set(req['USERS_HIDDEN_PREFIXES']) == set(req['USERS_ACTIONS_HIDDEN_PREFIXES']) == {'akadmin', 'webadmin'}
-    assert 'tak_ROLE_' in req['GROUPS_HIDDEN_PREFIXES']
+    assert set(req['USERS_ACTIONS_HIDDEN_PREFIXES']) == {'akadmin', 'webadmin'}
+    # MeshRelay's read-only directory account and its group (modules/meshrelay.py DIR_USER, DIR_GROUP)
+    assert set(req['USERS_HIDDEN_PREFIXES']) == {'akadmin', 'webadmin', 'meshrelay-directory'}
+    assert set(req['GROUPS_HIDDEN_PREFIXES']) == {'tak_ROLE_', 'vid_', 'svc-meshrelay-directory'}
 
 
 # ── the single writer ────────────────────────────────────────────────────────────────────────
@@ -125,21 +127,21 @@ def _merge(existing):
 
 def test_a_fresh_portal_2x_install_gets_our_entries_added_to_its_own():
     out = _merge(PORTAL_2X)
-    assert out['USERS_HIDDEN_PREFIXES'] == 'ak-,adm_,nodered-,ma-,akadmin,webadmin'
-    assert out['GROUPS_HIDDEN_PREFIXES'] == 'authentik, MA -, tak_ROLE_, vid_'
+    assert out['USERS_HIDDEN_PREFIXES'] == 'ak-,adm_,nodered-,ma-,akadmin,webadmin,meshrelay-directory'
+    assert out['GROUPS_HIDDEN_PREFIXES'] == 'authentik, MA -, tak_ROLE_, vid_, svc-meshrelay-directory'
     assert out['USERS_ACTIONS_HIDDEN_PREFIXES'] == 'akadmin,webadmin'
     assert out['GROUPS_ACTIONS_HIDDEN_PREFIXES'] == ''              # not ours — untouched
 
 
 def test_an_operator_list_keeps_everything_and_gains_only_ours():
     out = _merge(dict(PORTAL_2X, USERS_HIDDEN_PREFIXES='svc-,bot_', GROUPS_HIDDEN_PREFIXES='lab-'))
-    assert out['USERS_HIDDEN_PREFIXES'] == 'svc-,bot_,akadmin,webadmin'
-    assert out['GROUPS_HIDDEN_PREFIXES'] == 'lab-,tak_ROLE_,vid_'
+    assert out['USERS_HIDDEN_PREFIXES'] == 'svc-,bot_,akadmin,webadmin,meshrelay-directory'
+    assert out['GROUPS_HIDDEN_PREFIXES'] == 'lab-,tak_ROLE_,vid_,svc-meshrelay-directory'
 
 
 def test_a_healthy_box_is_written_back_byte_identical():
-    healthy = dict(PORTAL_2X, USERS_HIDDEN_PREFIXES='akadmin,webadmin,ak-',
-                   GROUPS_HIDDEN_PREFIXES='authentik, MA -, vid_, tak_ROLE_')
+    healthy = dict(PORTAL_2X, USERS_HIDDEN_PREFIXES='akadmin,webadmin,ak-,meshrelay-directory',
+                   GROUPS_HIDDEN_PREFIXES='authentik, MA -, vid_, tak_ROLE_, svc-meshrelay-directory')
     out = _merge(healthy)
     for k in ('USERS_HIDDEN_PREFIXES', 'GROUPS_HIDDEN_PREFIXES', 'USERS_ACTIONS_HIDDEN_PREFIXES'):
         assert out[k] == healthy[k], k
@@ -162,15 +164,15 @@ def _guardrail(states, push_ok=True):
 
 
 def test_guardrail_is_silent_on_a_healthy_box():
-    healthy = dict(PORTAL_2X, USERS_HIDDEN_PREFIXES='akadmin,webadmin',
-                   GROUPS_HIDDEN_PREFIXES='tak_ROLE_, vid_')
+    healthy = dict(PORTAL_2X, USERS_HIDDEN_PREFIXES='akadmin,webadmin,meshrelay-directory',
+                   GROUPS_HIDDEN_PREFIXES='tak_ROLE_, vid_, svc-meshrelay-directory')
     logs, pushes = _guardrail([healthy])
     assert logs == [] and pushes == []
 
 
 def test_guardrail_reports_success_only_when_the_readback_has_them():
-    fixed = dict(PORTAL_2X, USERS_HIDDEN_PREFIXES='ak-,akadmin,webadmin',
-                 GROUPS_HIDDEN_PREFIXES='authentik, MA -, tak_ROLE_, vid_')
+    fixed = dict(PORTAL_2X, USERS_HIDDEN_PREFIXES='ak-,akadmin,webadmin,meshrelay-directory',
+                 GROUPS_HIDDEN_PREFIXES='authentik, MA -, tak_ROLE_, vid_, svc-meshrelay-directory')
     logs, pushes = _guardrail([PORTAL_2X, fixed])
     assert pushes == [1]
     assert 'hidden + action-locked' in logs[-1]

@@ -223,6 +223,44 @@ export function parseLogLines(text) {
     });
 }
 
+// Docker's own timestamp on a log line, as a BigInt of nanoseconds since the epoch (null when the line has none).
+const LOG_TS_RE = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)\s/;
+export function logLineNs(line) {
+    const m = LOG_TS_RE.exec(line);
+    if (!m) return null;
+    const ms = Date.parse(`${m[1]}${m[3]}`);
+    if (Number.isNaN(ms)) return null;
+    // ms from the whole-second part (the fraction is added below), 1 ms = 1,000,000 ns
+    return BigInt(ms) * 1000000n + BigInt((m[2] || '').padEnd(9, '0') || '0');
+}
+// `docker logs --since` is whole epoch seconds: start one second before the newest line filed (0 for a cold container).
+export function logSinceSecs(mark) {
+    if (!mark) return 0;
+    const s = Number(mark.ns / 1000000000n) - 1;
+    return s > 0 ? s : 0;
+}
+// The lines of one container's log that no earlier collection took. `mark` is what the last call
+// returned ({ ns, n }: the newest timestamp seen and how many lines carried it), or null for a
+// container nobody has collected yet. A warm container keeps its log between runs, and `docker logs
+// --since` reaches back to the start of the second, so each run must skip what a run already filed
+// (ops #2127, infra-TAK #1059). A line with no timestamp belongs to the line before it.
+export function newLogLines(text, mark) {
+    const out = [];
+    let ns = null, seen = 0, last = mark || null;
+    for (const raw of String(text || '').split('\n')) {
+        if (!raw) continue;
+        const own = logLineNs(raw);
+        if (own !== null && own !== ns) { ns = own; seen = 0; }
+        if (own !== null || ns !== null) seen++;
+        const skip = mark && ns !== null && (ns < mark.ns || (ns === mark.ns && seen <= mark.n));
+        if (ns !== null) last = { ns, n: seen };
+        if (skip) continue;
+        const l = parseLogLines(raw)[0];
+        if (l) out.push(l);
+    }
+    return { lines: out, mark: last };
+}
+
 // ---- IPv4 subnet guard: the ETL network must never reach the AWS API ----
 export const ip4 = (a) => a.replace(/^::ffff:/, '').split('.').reduce((n, o) => (n << 8) + Number(o), 0) >>> 0;
 

@@ -1,19 +1,19 @@
 {
   "schema": 1,
-  "serial": 202611240417,
+  "serial": 202612121034,
   "entries": [
     {
       "prefix": "etl-active911",
       "name": "Active 911",
       "description": "Active 911 is a service that provides real-time emergency dispatch information to first responders. Alerts are written to CloudTAK Events with the responders of each alert as Assignments.",
       "source": "dfpc-coe/etl-active911",
-      "ref": "v4.13.0",
-      "sha": "68b546bd992e80e980657c71e2d9acc13fa52923",
-      "version": "4.13.0",
+      "ref": "v4.16.0",
+      "sha": "46ae46d477e5d94dc81b0e1e70d1b9f91ab19625",
+      "version": "4.16.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/68b546bd992e80e980657c71e2d9acc13fa52923/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/68b546bd992e80e980657c71e2d9acc13fa52923/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/46ae46d477e5d94dc81b0e1e70d1b9f91ab19625/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/46ae46d477e5d94dc81b0e1e70d1b9f91ab19625/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-active911",
       "compute": {
         "memory": 256,
@@ -27,7 +27,7 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-12 ops #2148 security review"
     },
     {
       "prefix": "etl-adsbx",
@@ -304,13 +304,13 @@
       "name": "COtrip Dynamic Message Signs",
       "description": "Ingests dynamic message sign locations and messages from the Colorado COtrip system and posts them to the map.",
       "source": "dfpc-coe/etl-cotrip-signs",
-      "ref": "v4.14.0",
-      "sha": "d60cc42f90228714ab4665b796b426d4e9e6b976",
-      "version": "4.14.0",
+      "ref": "v4.16.1",
+      "sha": "5e440aa8071c2d6abb169b44b3f5be685be1aaa6",
+      "version": "4.16.1",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-signs/d60cc42f90228714ab4665b796b426d4e9e6b976/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-signs/d60cc42f90228714ab4665b796b426d4e9e6b976/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-signs/5e440aa8071c2d6abb169b44b3f5be685be1aaa6/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-signs/5e440aa8071c2d6abb169b44b3f5be685be1aaa6/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cotrip-signs",
       "compute": {
         "memory": 512,
@@ -324,20 +324,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": null
+      "reviewed": "2026-12-14 /module-scan (ops #2203)"
     },
     {
       "prefix": "etl-cotrip-incidents",
       "name": "COtrip Incidents",
       "description": "Ingests road incident and closure data from the Colorado COtrip system and posts them to the map.",
       "source": "dfpc-coe/etl-cotrip-incidents",
-      "ref": "v5.16.0",
-      "sha": "484793886100b592b9468b48200a8249d50fa632",
-      "version": "5.16.0",
+      "ref": "v5.16.1",
+      "sha": "5575769e622a62393ee7e1872c2aed6d00c48869",
+      "version": "5.16.1",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-incidents/484793886100b592b9468b48200a8249d50fa632/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-incidents/484793886100b592b9468b48200a8249d50fa632/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-incidents/5575769e622a62393ee7e1872c2aed6d00c48869/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-incidents/5575769e622a62393ee7e1872c2aed6d00c48869/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cotrip-incidents",
       "compute": {
         "memory": 512,
@@ -351,20 +351,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-12 ops #2148 security review"
     },
     {
       "prefix": "etl-cotrip-plows",
       "name": "COtrip Snowplows",
       "description": "Ingests snowplow locations from the Colorado COtrip system and posts them to the map.",
       "source": "dfpc-coe/etl-cotrip-plows",
-      "ref": "v4.16.0",
-      "sha": "604add5ef167707c5a11b102242a7ebe379579d1",
-      "version": "4.16.0",
+      "ref": "v4.16.1",
+      "sha": "0e2cd7b58bb126b41eadf64861f765431522db1d",
+      "version": "4.16.1",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-plows/604add5ef167707c5a11b102242a7ebe379579d1/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-plows/604add5ef167707c5a11b102242a7ebe379579d1/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-plows/0e2cd7b58bb126b41eadf64861f765431522db1d/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-plows/0e2cd7b58bb126b41eadf64861f765431522db1d/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cotrip-plows",
       "compute": {
         "memory": 512,
@@ -378,7 +378,7 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-12 ops #2148 security review"
     },
     {
       "prefix": "etl-cotrip-cameras",
@@ -412,13 +412,13 @@
       "name": "COtrip Weather Stations",
       "description": "Ingests roadside weather station observations from the Colorado COtrip system and posts them to the map.",
       "source": "dfpc-coe/etl-cotrip-weather",
-      "ref": "v3.13.0",
-      "sha": "87cc720c22b1b9b1cf78c7a3577eea13537666c8",
-      "version": "3.13.0",
+      "ref": "v3.15.1",
+      "sha": "b7e6499d04a33441cf607b76fc1e380803ed49d5",
+      "version": "3.15.1",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-weather/87cc720c22b1b9b1cf78c7a3577eea13537666c8/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-weather/87cc720c22b1b9b1cf78c7a3577eea13537666c8/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-weather/b7e6499d04a33441cf607b76fc1e380803ed49d5/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-weather/b7e6499d04a33441cf607b76fc1e380803ed49d5/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cotrip-weather",
       "compute": {
         "memory": 512,
@@ -432,7 +432,7 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": null
+      "reviewed": "2026-12-14 /module-scan (ops #2203)"
     },
     {
       "prefix": "etl-cot",

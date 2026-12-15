@@ -41,6 +41,16 @@ updates:
         versions: [">=26.4"]
       - dependency-name: "pyyaml"
         versions: [">=6.0.4"]
+      # requests, certifi and ruamel.yaml are in the root folder ONLY through requirements-mediamtx-editor.txt. Their pins
+      # live in app.py (_MEDIAMTX_EDITOR_PY_PKGS, _MEDIAMTX_EDITOR_CERTIFI) and that file is the hash lock of them.
+      # Dependabot moves the lock and not app.py, so the pytest job fails the editor-lock test (PR 1081), and
+      # requests 2.33 and up need Python 3.10 while the editor runs on RHEL/Rocky 9's Python 3.9. Move them by
+      # hand: change the pin in app.py, then run tools/relock-mediamtx-editor-requirements.sh (ops #2211).
+      # A pin the console shares with that file (flask, psutil) is still bumped by Dependabot; if its PR goes
+      # red on the editor-lock test, run the same script on the PR branch.
+      - dependency-name: "requests"
+      - dependency-name: "certifi"
+      - dependency-name: "ruamel.yaml"
   - package-ecosystem: "pip"
     directory: "/.github/ci"
     schedule:

@@ -558,6 +558,8 @@ PATH_ALLOW_EXACT = (
     # inherent near-root as writing the unit itself). Exact paths only, NOT the
     # /usr/local/sbin prefix (which stays denied as a root-PATH escalation surface).
     '/usr/local/sbin/tak-console-restart.sh',   # daily console-restart timer
+    '/etc/needrestart/restart.d/takwerx-console.service',  # ops #2079: needrestart gate script (run by
+    '/etc/needrestart/restart.d/takwerx-broker.service',   # needrestart as root in place of `systemctl restart`)
     '/usr/local/sbin/infratak-f2b-notify',       # fail2ban off-box notify hook
     '/usr/local/sbin/infratak-f2b-watch',        # ops #1406: the same script, run by the watch timer
     '/usr/local/sbin/takserver-renew-letsencrypt.sh',  # ops #633: daily LE renewal
@@ -785,6 +787,8 @@ PATH_CLASS = {
     '/usr/bin/caddy': DEST_ASSET,
     '/usr/local/bin/mediamtx': DEST_ASSET,
     '/usr/local/sbin/tak-console-restart.sh': DEST_ASSET,
+    '/etc/needrestart/restart.d/takwerx-console.service': DEST_ASSET,
+    '/etc/needrestart/restart.d/takwerx-broker.service': DEST_ASSET,
     '/usr/local/sbin/infratak-f2b-notify': DEST_ASSET,
     '/usr/local/sbin/infratak-f2b-watch': DEST_ASSET,
     '/usr/local/sbin/takserver-renew-letsencrypt.sh': DEST_ASSET,
@@ -813,6 +817,8 @@ PATH_CLASS_PENDING = {
     '/opt/tak-guarddog/': 'W2 part 2b', '/usr/sbin/ufw': 'W2 part 2',
     '/usr/bin/caddy': 'W2 part 2', '/usr/local/bin/mediamtx': 'W2 part 2',
     '/usr/local/sbin/tak-console-restart.sh': 'W2 part 2',
+    '/etc/needrestart/restart.d/takwerx-console.service': 'W2 part 2',
+    '/etc/needrestart/restart.d/takwerx-broker.service': 'W2 part 2',
     '/usr/local/sbin/infratak-f2b-notify': 'W2 part 2',
     '/usr/local/sbin/infratak-f2b-watch': 'W2 part 2',
     '/usr/local/sbin/takserver-renew-letsencrypt.sh': 'W2 part 2',
@@ -6561,6 +6567,9 @@ def _do_java_cacerts_sync(req):
 CERTIFI_EDITOR_DIR = '/opt/mediamtx-webeditor'
 CERTIFI_EDITOR_USER = 'takwerx'          # mediamtx-webeditor.service User=
 CERTIFI_PYTHON = '/usr/bin/python3'      # and its ExecStart interpreter
+# ops #2214: on Rocky/RHEL 9 the editor's ExecStart interpreter is python3.12 (system python3 is 3.9). Its
+# pip site is a different one, so it gets the same look. Skipped quietly where it is not installed.
+CERTIFI_PYTHON_EXTRA = ('/usr/bin/python3.12',)
 CERTIFI_ROOT_PIP_PREFIX = '/usr/local/'  # where root's `pip3 install` puts packages
 # sha256 of the root's DER SubjectPublicKeyInfo. Add the next distrusted root here.
 CERTIFI_DISTRUSTED_SPKI = {
@@ -6624,12 +6633,18 @@ def _bundle_distrusted(path):
     return found
 
 
-def _certifi_runner(user):
+def _certifi_runner(user, py=None):
     """(argv prefix, python flags, env, home) to run CERTIFI_PYTHON as `user` (None: root),
     or None. Root runs -I: pip's root installs go to /usr/local, never /root/.local. The
-    editor user runs -E only, because the service runs without -I and its user site counts."""
+    editor user runs -E only, because the service runs without -I and its user site counts.
+
+    ops #2214: Rocky/RHEL's python3.12 adds /usr/local/lib/python3.12/site-packages only
+    when the user site is on (measured on Rocky 9, 2026-12-15: -I and -s both drop it), so
+    root's -I would never see the certifi that root's pip put there. For those interpreters
+    root runs -E -P: no environment, no cwd on the path, and /usr/local stays."""
     if user is None:
-        return [], ['-I'], dict(_CERTIFI_ENV, HOME='/root'), None
+        flags = ['-E', '-P'] if py in CERTIFI_PYTHON_EXTRA else ['-I']
+        return [], flags, dict(_CERTIFI_ENV, HOME='/root'), None
     try:
         home = pwd.getpwnam(user).pw_dir
     except KeyError:
@@ -6641,15 +6656,15 @@ def _certifi_runner(user):
             dict(_CERTIFI_ENV, HOME=home, USER=user, LOGNAME=user), home)
 
 
-def _certifi_view(user):
+def _certifi_view(user, py=None):
     """What `user`'s python3 loads: {'where', 'pip', 'distrusted'}; {} for no certifi or a
     distro one; None when it could not be asked."""
-    run = _certifi_runner(user)
+    run = _certifi_runner(user, py)
     if run is None:
         return None
     prefix, flags, env, home = run
     try:
-        r = subprocess.run(prefix + [CERTIFI_PYTHON] + flags + ['-c', _CERTIFI_WHERE],
+        r = subprocess.run(prefix + [py or CERTIFI_PYTHON] + flags + ['-c', _CERTIFI_WHERE],
                            capture_output=True, text=True, encoding='utf-8', errors='replace',
                            timeout=60, env=env, cwd='/')
     except (OSError, subprocess.TimeoutExpired):
@@ -6667,10 +6682,10 @@ def _certifi_view(user):
     return {'where': where, 'pip': pip_copy, 'distrusted': _bundle_distrusted(where) or []}
 
 
-def _certifi_pip_upgrade(user):
+def _certifi_pip_upgrade(user, py=None):
     """(ok, output tail) of `python3 -m pip install -U certifi` as `user` (None: root)."""
-    prefix, flags, env, _home = _certifi_runner(user)
-    argv = (prefix + [CERTIFI_PYTHON] + flags +
+    prefix, flags, env, _home = _certifi_runner(user, py)
+    argv = (prefix + [py or CERTIFI_PYTHON] + flags +
             ['-m', 'pip', 'install', '--upgrade', '--only-binary', ':all:',
              '--timeout', '30', '--retries', '2'] + ([] if user is None else ['--user']) +
             ['certifi'])
@@ -6714,23 +6729,32 @@ def _do_certifi_upgrade(req):
     except KeyError:
         pass
     upgraded, still, errors = [], [], []
-    for user in users:                            # root first: the editor may share its copy
-        label = user or 'root'
-        before = _certifi_view(user)
-        if not before or not before['distrusted']:
+    pythons = [CERTIFI_PYTHON]
+    for extra in CERTIFI_PYTHON_EXTRA:               # ops #2214: only a root-owned file that is there
+        try:
+            xst = os.stat(extra)
+        except OSError:
             continue
-        if not before['pip']:
-            still.append({'user': label, 'path': before['where'], 'roots': before['distrusted']})
-            continue
-        ok, out = _certifi_pip_upgrade(user)
-        after = _certifi_view(user) or {}
-        left = after.get('distrusted') or []
-        if left or after.get('where') is None:
-            still.append({'user': label, 'path': after.get('where') or before['where'],
-                          'roots': left or before['distrusted']})
-            errors.append(f'{label}: ' + (out if not ok else 'certifi still holds ' + ', '.join(left)))
-        else:
-            upgraded.append({'user': label, 'path': before['where'], 'removed': before['distrusted']})
+        if stat.S_ISREG(xst.st_mode) and xst.st_uid == 0 and not (xst.st_mode & 0o022):
+            pythons.append(extra)
+    for py in pythons:
+        for user in users:                            # root first: the editor may share its copy
+            label = user or 'root'
+            before = _certifi_view(user, py)
+            if not before or not before['distrusted']:
+                continue
+            if not before['pip']:
+                still.append({'user': label, 'path': before['where'], 'roots': before['distrusted']})
+                continue
+            ok, out = _certifi_pip_upgrade(user, py)
+            after = _certifi_view(user, py) or {}
+            left = after.get('distrusted') or []
+            if left or after.get('where') is None:
+                still.append({'user': label, 'path': after.get('where') or before['where'],
+                              'roots': left or before['distrusted']})
+                errors.append(f'{label}: ' + (out if not ok else 'certifi still holds ' + ', '.join(left)))
+            else:
+                upgraded.append({'user': label, 'path': before['where'], 'removed': before['distrusted']})
     return {'ok': not errors, 'upgraded': upgraded, 'still_stale': still,
             **({'error': '; '.join(errors)[-600:]} if errors else {})}
 
@@ -7793,6 +7817,10 @@ ACCESS_SUDO_LINES = (
     'Defaults logfile="%s"' % ACCESS_SUDO_LOG,
     'Defaults timestamp_timeout=5',
 )
+# sudo-rs (Ubuntu 25.10 and later, ops #2052) has no `logfile` setting: visudo refuses the file
+# ("unknown setting: 'logfile'"), so Hardened could never be turned on. It logs to the system log
+# only. On sudo-rs the file carries the timeout line alone, and no sudo log or logrotate file is made.
+ACCESS_SUDO_LINES_RS = tuple(ln for ln in ACCESS_SUDO_LINES if not ln.startswith('Defaults logfile'))
 ACCESS_CRON = (('/etc/cron.d', 0o700), ('/etc/cron.daily', 0o700), ('/etc/cron.hourly', 0o700),
                ('/etc/cron.monthly', 0o700), ('/etc/cron.weekly', 0o700), ('/etc/crontab', 0o600))
 _ACCESS_LOCK = threading.Lock()
@@ -7808,9 +7836,24 @@ def _access_sshd_text():
             + ''.join('%s %s\n' % kv for kv in ACCESS_SSHD_LINES))
 
 
+def _access_sudo_is_rs():
+    """True when `sudo` or `visudo` is the Rust rewrite (sudo-rs). Either one counts: visudo checks the
+    file but sudo reads it, and a classic visudo accepts `logfile` that sudo-rs then cannot read."""
+    for name in ('sudo', 'visudo'):
+        for path in _sudoers_safe_binaries(name)[:1]:
+            try:
+                rc, out = _access_run([path, '--version'], timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if rc == 0 and '-rs' in out.split('\n', 1)[0].lower():
+                return True
+    return False
+
+
 def _access_sudo_text():
+    lines = ACCESS_SUDO_LINES_RS if _access_sudo_is_rs() else ACCESS_SUDO_LINES
     return ('# Written by infra-TAK (ops #1103, Hardened posture). Turn Hardened off in the\n'
-            '# console to remove this file.\n' + '\n'.join(ACCESS_SUDO_LINES) + '\n')
+            '# console to remove this file.\n' + '\n'.join(lines) + '\n')
 
 
 def _access_logrotate_text():
@@ -8132,10 +8175,13 @@ def _access_apply_sudo(notes, skips):
         notes.append('no visudo or no /etc/sudoers.d: sudo not changed')
         skips.append('sudo')
         return ''
-    if not _access_sudo_log_ok():
+    rs = _access_sudo_is_rs()
+    if not rs and not _access_sudo_log_ok():
         notes.append(f'{ACCESS_SUDO_LOG} is not a plain file root owns: sudo not changed')
         skips.append('sudo')
         return ''
+    if rs:
+        notes.append('sudo-rs has no log file setting: password timeout set, no /var/log/sudo.log')
     # A name with a dot is not read by sudo, so the file is checked before sudo can see it.
     new = ACCESS_SUDOERS + '.new'
     _write_root_file(new, _access_sudo_text().encode(), 0o440)
@@ -8150,7 +8196,7 @@ def _access_apply_sudo(notes, skips):
         _access_remove(ACCESS_SUDOERS)
         return 'visudo -c failed after the sudo drop-in went in (removed): ' + out[-300:]
     _access_restorecon(ACCESS_SUDOERS)
-    if os.path.isdir(os.path.dirname(ACCESS_LOGROTATE)):
+    if not rs and os.path.isdir(os.path.dirname(ACCESS_LOGROTATE)):
         _write_root_file(ACCESS_LOGROTATE, _access_logrotate_text().encode(), 0o644)
         _access_restorecon(ACCESS_LOGROTATE)
     return ''
