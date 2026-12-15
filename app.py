@@ -55756,7 +55756,6 @@ def _takportal_write_settings_json(settings_json, plog=None):
         return False, str(e)[:300]
 
 
-_POSTFIX_DOCKER_SRC = '172.16.0.0/12'   # every Docker bridge subnet; never the internet
 _POSTFIX_MAIN_CF = '/etc/postfix/main.cf'
 
 
@@ -55766,33 +55765,38 @@ def _ensure_host_postfix_open_to_docker(plog=None):
     networks, and the firewall must let them reach port 25. The Email Relay deploy sets the
     first two; the firewall rule only came from the Authentik SMTP step, so a box with no
     local Authentik (remote Authentik, or none) had port 25 closed to the portal container.
-    Idempotent and best-effort: opens port 25 to Docker bridge sources only, changes
-    main.cf only when it lacks the Docker network, and never raises. Returns True when
-    nothing was left undone."""
+    ops #2206: "the Docker networks" are the bridge subnets that exist on this box now (the
+    portal's own network included), never the whole 172.16.0.0/12 range. Idempotent and
+    best-effort: changes main.cf only when its trust list differs, never raises. Docker
+    silent: nothing is changed and False comes back. Returns True when nothing was left
+    undone."""
     _log = plog or (lambda m: print(m, flush=True))
     ok = True
     try:
+        nets = mod_registry.emailrelay.docker_subnets(_MODULE_CTX)
+        if not nets:
+            _log("  Postfix: Docker gave no network list, so the mail trust list and port 25 are unchanged")
+            return False
         main_cf_path = _POSTFIX_MAIN_CF
         if os.path.exists(main_cf_path):
             with open(main_cf_path) as f:
                 mc = f.read()
-            if _POSTFIX_DOCKER_SRC not in mc:
-                mc = re.sub(r'^\s*mynetworks\s*=.*$', '', mc, flags=re.MULTILINE)
-                mc = mc.rstrip() + '\nmynetworks = 127.0.0.0/8 [::1]/128 ' + _POSTFIX_DOCKER_SRC + '\n'
-                if re.search(r'^\s*inet_interfaces\s*=\s*(localhost|loopback-only)', mc, flags=re.MULTILINE):
-                    mc = re.sub(r'^\s*inet_interfaces\s*=.*$', 'inet_interfaces = all', mc, flags=re.MULTILINE)
-                elif not re.search(r'^\s*inet_interfaces\s*=', mc, flags=re.MULTILINE):
-                    mc += 'inet_interfaces = all\n'
+            mc, changed = mod_registry.emailrelay.set_mynetworks(mc, nets)
+            if re.search(r'^\s*inet_interfaces\s*=\s*(localhost|loopback-only)', mc, flags=re.MULTILINE):
+                mc = re.sub(r'^\s*inet_interfaces\s*=.*$', 'inet_interfaces = all', mc, flags=re.MULTILINE)
+                changed = True
+            elif not re.search(r'^\s*inet_interfaces\s*=', mc, flags=re.MULTILINE):
+                mc += 'inet_interfaces = all\n'
+                changed = True
+            if changed:
                 _write_priv(main_cf_path, mc)
                 subprocess.run(_sudo_wrap(['systemctl', 'restart', 'postfix']),
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
-                _log("  Postfix: now trusts the Docker networks")
-        # Both backends take the same call; a rule that already exists is not added twice
-        # (ufw skips it, firewalld says ALREADY_ENABLED). No firewall present: a no-op.
+                _log("  Postfix: now trusts this box's Docker networks")
+        # One rule per Docker network (ufw skips a rule that exists, firewalld says
+        # ALREADY_ENABLED); the old wide rule goes once the new ones are in. No firewall: a no-op.
         if _fw_backend() is not None:
-            ok, msg = _fw_allow_from(_POSTFIX_DOCKER_SRC, 25)
-            if not ok:
-                _log(f"  firewall: could not allow Docker networks to port 25: {(msg or '').strip()[:120]}")
+            ok = _emailrelay_port25_open(nets, _log)
     except Exception as e:
         _log(f"  host Postfix open-to-Docker check error (non-fatal): {e}")
         ok = False
