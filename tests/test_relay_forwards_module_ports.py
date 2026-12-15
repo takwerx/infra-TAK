@@ -371,3 +371,38 @@ def test_9997_is_on_every_port_list_the_note_points_at():
     assert 9997 in _table_ports(PORTS_DOC)
     assert 9997 in _table_ports(DDNS_DOC)
     assert 'Opening one more port' in RELAY_DOC
+
+
+WEBRTC_ICE_PORTS = (8189, 8190)
+
+
+@pytest.mark.parametrize('port', WEBRTC_ICE_PORTS)
+def test_relay_forwards_and_documents_webrtc_ice_ports(port):
+    """ops #2242: MediaMTX "WebRTC over TCP" (8189/tcp) and CloudTAK Go Live ICE media (8189, or
+    8190 when a stand-alone MediaMTX holds 8189) are public on the box but no relay forwarded
+    them, so WebRTC over TCP broke behind a relay. 8189 is in no module manifest, so the
+    manifest scan above cannot catch it: this test names the ports."""
+    assert port in _relay_tcp_forwards(), '%d/tcp is in no relay forward list (%s)' % (port, BOOTSTRAP_PATH)
+    assert port in _relay_udp_forwards(), '%d/udp is in no relay forward list (%s)' % (port, BOOTSTRAP_PATH)
+    assert port in _ingress_ports('tcp'), '%d/tcp missing from the ingress.json block in docs/RELAY-SETUP.md' % port
+    assert port in _ingress_ports('udp'), '%d/udp missing from the ingress.json block in docs/RELAY-SETUP.md' % port
+    assert port in _table_ports(RELAY_DOC), '%d missing from the port table in docs/RELAY-SETUP.md' % port
+    assert port in _table_ports(_readme_tier1()), '%d missing from the docs/PORTS.md Tier 1 table' % port
+    assert port in _table_ports(DDNS_DOC), '%d missing from the router table in docs/DDNS-SETUP.md' % port
+
+
+def test_webrtc_ice_ports_match_the_cloudtak_constants():
+    """The ports the relay carries are the ones CloudTAK Go Live opens on the box."""
+    assert (_app_const('CLOUDTAK_WEBRTC_ICE_PORT'), _app_const('CLOUDTAK_WEBRTC_ICE_PORT_ALT')) == WEBRTC_ICE_PORTS
+
+
+def test_relay_doc_tells_existing_relays_to_add_the_webrtc_ports():
+    """ops #2242: a relay set up before 8189/8190 joined the list needs new cloud firewall rules
+    as well as Update Relay. The note sits next to Paste 2, like the 9997 note."""
+    start = RELAY_DOC.index('**Set your relay up before Dec 2026?**')
+    note = RELAY_DOC[start:].split('\n### ', 1)[0].split('\n\n', 1)[0]
+    assert '8189' in note and '8190' in note
+    assert 'Paste 2' in note
+    assert 'Update Relay' in note
+    assert start > RELAY_DOC.index('**Paste 2')
+    assert start < RELAY_DOC.index('### The manual way')

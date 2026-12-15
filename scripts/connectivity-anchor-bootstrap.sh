@@ -38,7 +38,8 @@
 # provider firewall (OCI Security List / NSG) for BOTH udp/51820 and udp/443 (the
 # tunnel and its alternate — the box dials the one it was configured with, so the
 # other being closed strands it), plus tcp/{80,443,8089,8443,8446} and, if you
-# stream, tcp/{8554,8322} + udp/8890, and tcp/8449 if you run ATLAS MDM. The setup
+# stream, tcp/{8554,8322} + udp/8890, tcp+udp/{8189,8190} for WebRTC (MediaMTX
+# WebRTC-over-TCP, CloudTAK Go Live), and tcp/8449 if you run ATLAS MDM. The setup
 # run prints the exact list at the end. (The :5099 prober is tunnel-only since
 # v10.1.3 — no cloud ingress.)
 
@@ -110,14 +111,21 @@ VIDEO_PORTS="${VIDEO_PORTS:-8555 1935 18554 11935 9997}"   # TVR RTSPS · TVR RT
 # box, closed by Hardening W1, which drops it at the box's own firewall whether it
 # arrives over the tunnel or off the LAN.
 CONSOLE_PORT="${CONSOLE_PORT:-5001}"       # infra-TAK console (W1 closes it box-side)
-FWD_PORTS="$WEB_PORTS $TAK_PORTS $MEDIA_PORTS $RA_PORTS $MDM_PORTS $VIDEO_PORTS $CONSOLE_PORT"   # TCP forwards
+# ops #2242: WebRTC media. MediaMTX's "WebRTC over TCP" option listens on 8189/tcp (the
+# mediamtx-installer v2.1.28 release, ops #2224), and CloudTAK Go Live opens 8189 on tcp and
+# udp for its ICE media (ops #1813), or 8190 when a stand-alone MediaMTX already holds 8189
+# (ops #2123). No forward list here named either port, so behind a relay the browser could
+# reach the page on 443 but its ICE connection to :8189 was refused (lab check: tcp/443 and
+# tcp/8554 passed, tcp/8189 refused). Both ports go in the TCP and the UDP lists below.
+WEBRTC_PORTS="${WEBRTC_PORTS:-8189 8190}"  # WebRTC ICE: MediaMTX over TCP + CloudTAK Go Live (8190 = alternate)
+FWD_PORTS="$WEB_PORTS $TAK_PORTS $MEDIA_PORTS $RA_PORTS $MDM_PORTS $VIDEO_PORTS $WEBRTC_PORTS $CONSOLE_PORT"   # TCP forwards
 # UDP forwards. SRT is UDP by protocol design, and until v10.1.10 this script only ever
 # wrote `-p tcp` rules — which made SRT look like something a relay fundamentally could
 # not carry. It isn't: DNAT handles UDP, the MASQUERADE and ESTABLISHED/RELATED rules
 # below are protocol-agnostic, and WireGuard carries UDP natively. It was simply never
 # written. RTSP's UDP transport (8000/8001) stays out on purpose — our MediaMTX ships
 # `rtspTransports: [tcp]`, so no client negotiates it.
-UDP_FWD_PORTS="${UDP_FWD_PORTS:-8890 3479 18890 5000}"   # 8890 SRT · 3479 CoTURN control · 18890 CloudTAK SRT · 5000 MeshRelay phones
+UDP_FWD_PORTS="${UDP_FWD_PORTS:-8890 3479 18890 5000 8189 8190}"   # 8890 SRT · 3479 CoTURN control · 18890 CloudTAK SRT · 5000 MeshRelay phones · 8189/8190 WebRTC ICE (ops #2242)
 PROBER_PORT="5099"
 PROBER_DIR="/opt/takwerx-prober"
 PROBER_TOKEN_FILE="/etc/takwerx-prober.token"
