@@ -136,6 +136,8 @@ the only part you do by hand.
 | TCP | 8554 | MediaMTX **RTSP** video |
 | TCP | 8322 | MediaMTX **RTSPS** video |
 | UDP | 8890 | MediaMTX **SRT** video |
+| TCP + UDP | 8189 | **WebRTC** media — MediaMTX WebRTC over TCP, and CloudTAK Go Live |
+| TCP + UDP | 8190 | **WebRTC** media, alternate port — CloudTAK Go Live when a stand-alone MediaMTX already holds 8189 |
 | TCP | 8555 | TAK Video Restreamer **RTSPS** video |
 | TCP | 1935 | TAK Video Restreamer **RTMP** video |
 | TCP | 18554 | CloudTAK video **RTSP** |
@@ -205,6 +207,10 @@ cat > ingress.json <<'EOF'
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"MediaMTX RTSP video","tcpOptions":{"destinationPortRange":{"min":8554,"max":8554}}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"MediaMTX RTSPS video","tcpOptions":{"destinationPortRange":{"min":8322,"max":8322}}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"17","isStateless":false,"description":"MediaMTX SRT video","udpOptions":{"destinationPortRange":{"min":8890,"max":8890}}},
+  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"WebRTC ICE over TCP (MediaMTX, CloudTAK Go Live)","tcpOptions":{"destinationPortRange":{"min":8189,"max":8189}}},
+  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"17","isStateless":false,"description":"WebRTC ICE over UDP (CloudTAK Go Live)","udpOptions":{"destinationPortRange":{"min":8189,"max":8189}}},
+  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"WebRTC ICE alternate over TCP (CloudTAK Go Live)","tcpOptions":{"destinationPortRange":{"min":8190,"max":8190}}},
+  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"17","isStateless":false,"description":"WebRTC ICE alternate over UDP (CloudTAK Go Live)","udpOptions":{"destinationPortRange":{"min":8190,"max":8190}}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"TAK Video Restreamer RTSPS video","tcpOptions":{"destinationPortRange":{"min":8555,"max":8555}}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"TAK Video Restreamer RTMP video","tcpOptions":{"destinationPortRange":{"min":1935,"max":1935}}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"CloudTAK video RTSP","tcpOptions":{"destinationPortRange":{"min":18554,"max":18554}}},
@@ -227,7 +233,7 @@ oci network security-list update \
   --force
 ```
 
-Refresh the **Security rules** page and you should see 26 ingress rules.
+Refresh the **Security rules** page and you should see 30 ingress rules.
 
 > **Why two pastes?** Editing a long command in a terminal is miserable — the arrow keys scroll
 > through command history instead of moving the cursor, so a mis-paste is easier to start over than
@@ -240,6 +246,12 @@ Refresh the **Security rules** page and you should see 26 ingress rules.
 >
 > `"protocol"` is the IP protocol number: **6** = TCP, **17** = UDP, **1** = ICMP. The port lives
 > inside `tcpOptions`/`udpOptions`, which is why this route can't hit the port-field trap below.
+
+> **Set your relay up before Dec 2026?** WebRTC video (MediaMTX "WebRTC over TCP" and CloudTAK
+> Go Live) needs **TCP and UDP 8189 and 8190**, and older versions of this guide didn't list them.
+> Re-run **Paste 2** above: it replaces the list, so it adds the four rules and keeps every other
+> rule. Then press **Update Relay** in the console. Until you do both, WebRTC over TCP fails behind
+> the relay.
 
 > **Set your relay up before Nov 2026?** Video from a map marker in CloudTAK needs **TCP 9997**, and
 > older versions of this guide didn't list it. Re-run **Paste 2** above: it replaces the list, so it
