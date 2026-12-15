@@ -49,7 +49,7 @@ def test_the_sso_block_is_refused_for_a_name_a_certificate_could_not_match(bad):
 
 
 def test_the_updateinterval_healer_does_not_branch_on_the_tak_version():
-    m = re.search(r'^def _heal_coreconfig_updateinterval_ms\(.*?(?=^def )', APP, re.S | re.M)
+    m = re.search(r'^def _heal_coreconfig_updateinterval\(.*?(?=^def )', APP, re.S | re.M)
     assert m, 'the healer was renamed or removed'
     body = m.group(0)
     for name in ('_get_takserver_version_info', '_tak_artifact_version', '_tak_required_java', 'TAK_GATE_BLOCK_FROM'):
