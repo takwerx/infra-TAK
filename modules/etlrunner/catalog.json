@@ -1,19 +1,19 @@
 {
   "schema": 1,
-  "serial": 202611240417,
+  "serial": 202612121034,
   "entries": [
     {
       "prefix": "etl-active911",
       "name": "Active 911",
       "description": "Active 911 is a service that provides real-time emergency dispatch information to first responders. Alerts are written to CloudTAK Events with the responders of each alert as Assignments.",
       "source": "dfpc-coe/etl-active911",
-      "ref": "v4.13.0",
-      "sha": "68b546bd992e80e980657c71e2d9acc13fa52923",
-      "version": "4.13.0",
+      "ref": "v4.16.0",
+      "sha": "46ae46d477e5d94dc81b0e1e70d1b9f91ab19625",
+      "version": "4.16.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/68b546bd992e80e980657c71e2d9acc13fa52923/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/68b546bd992e80e980657c71e2d9acc13fa52923/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/46ae46d477e5d94dc81b0e1e70d1b9f91ab19625/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/46ae46d477e5d94dc81b0e1e70d1b9f91ab19625/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-active911",
       "compute": {
         "memory": 256,
@@ -27,7 +27,7 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-12 ops #2148 security review"
     },
     {
       "prefix": "etl-adsbx",
@@ -331,13 +331,13 @@
       "name": "COtrip Incidents",
       "description": "Ingests road incident and closure data from the Colorado COtrip system and posts them to the map.",
       "source": "dfpc-coe/etl-cotrip-incidents",
-      "ref": "v5.16.0",
-      "sha": "484793886100b592b9468b48200a8249d50fa632",
-      "version": "5.16.0",
+      "ref": "v5.16.1",
+      "sha": "5575769e622a62393ee7e1872c2aed6d00c48869",
+      "version": "5.16.1",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-incidents/484793886100b592b9468b48200a8249d50fa632/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-incidents/484793886100b592b9468b48200a8249d50fa632/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-incidents/5575769e622a62393ee7e1872c2aed6d00c48869/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-incidents/5575769e622a62393ee7e1872c2aed6d00c48869/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cotrip-incidents",
       "compute": {
         "memory": 512,
@@ -351,20 +351,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-12 ops #2148 security review"
     },
     {
       "prefix": "etl-cotrip-plows",
       "name": "COtrip Snowplows",
       "description": "Ingests snowplow locations from the Colorado COtrip system and posts them to the map.",
       "source": "dfpc-coe/etl-cotrip-plows",
-      "ref": "v4.16.0",
-      "sha": "604add5ef167707c5a11b102242a7ebe379579d1",
-      "version": "4.16.0",
+      "ref": "v4.16.1",
+      "sha": "0e2cd7b58bb126b41eadf64861f765431522db1d",
+      "version": "4.16.1",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-plows/604add5ef167707c5a11b102242a7ebe379579d1/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-plows/604add5ef167707c5a11b102242a7ebe379579d1/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-plows/0e2cd7b58bb126b41eadf64861f765431522db1d/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-plows/0e2cd7b58bb126b41eadf64861f765431522db1d/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cotrip-plows",
       "compute": {
         "memory": 512,
@@ -378,7 +378,7 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-12 ops #2148 security review"
     },
     {
       "prefix": "etl-cotrip-cameras",
