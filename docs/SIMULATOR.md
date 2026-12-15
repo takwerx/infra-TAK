@@ -87,11 +87,29 @@ and message rate. The engine log is the container's log.
 
 Video links point at the box's MediaMTX or TAK Video Restreamer, by the same name the MediaMTX
 editor hands out (`rtsp://stream.<your domain>:8554/<stream>`, or the name you chose on the Domains
-card; a box with no domain uses its address) when one is installed. The Simulator does not make
-the picture: publish a stream under the name the entity uses (`uas1` in the showcase and drone
-presets) and the video button in ATAK/CloudTAK opens it. Without a media server the link is
-simply omitted. The link is written when the Simulator is deployed or rebuilt, so after a console
-update press Rebuild Now on the Simulator page to pick up a changed name.
+card; a box with no domain uses its address) when one is installed.
+
+**The Simulator makes its own test picture** (ops #2287). For each stream a running scenario names
+(`uas1`, `cam-north` in the presets) the engine starts one `ffmpeg` inside its container and
+publishes a generated test picture to the MediaMTX on the same box. The video button in
+ATAK, iTAK and CloudTAK plays it. The publishers stop with the scenario. Nothing runs while no
+scenario runs. At most 8 streams run at one time. A stream name must be letters, digits, `_` or `-`
+(64 characters at most); `ffmpeg` runs with a fixed argument list, never through a shell.
+
+- **MediaMTX on this box:** the console adds one entry to `mediamtx.yml`, marked with a comment line
+  that starts with `# infra-TAK: the TAK Simulator`. It lets the Simulator's Docker network
+  publish, and only publish. Your own users stay as they are. The entry goes away when you remove
+  the Simulator. MediaMTX restarts once when the entry is added (streams drop for about 2 seconds).
+  If MediaMTX does not start with the entry, the old file goes back.
+- **TAK Video Restreamer only:** the engine logs in as the TVR `publish` user. The password is in
+  the Simulator `.env` (mode 600) and never in a log or on the page.
+- **No MediaMTX or TVR, or MediaMTX on another box (split server):** the link is written, but
+  nothing publishes. The page shows video links only.
+
+The link and the publish login are written when the Simulator is deployed or rebuilt. After a
+console update the console rebuilds the Simulator once by itself (the new image needs `ffmpeg`), so
+Update Now is enough. If that rebuild fails, the page shows the error: press Rebuild Now to try
+again. Press Rebuild Now also to pick up a changed stream host name.
 
 ## Writing a scenario
 

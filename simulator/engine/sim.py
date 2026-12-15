@@ -241,8 +241,9 @@ class Entity:
 
 class Run:
     def __init__(self, doc, params, lanes, log, video_base=None, default_channel='tak_simulation',
-                 live=False):
+                 live=False, publishers=None):
         self.doc = doc
+        self.publishers = publishers            # ops #2287: test-video publishers (None = links only)
         self.params = params
         self.lanes = lanes                      # lane_id -> Lane
         self.log = log
@@ -327,6 +328,8 @@ class Run:
         v = ent.spec.get('video')
         if not v or not self.video_base:
             return None
+        if self.publishers is not None:
+            self.publishers.ensure(v['stream'])     # ops #2287: the link needs a picture behind it
         return f'{self.video_base}/{v["stream"]}'
 
     # ── lifecycle ───────────────────────────────────────────────────────────
@@ -361,6 +364,8 @@ class Run:
                 return
             self._cleanup_done = True
         self.state = 'stopping'
+        if self.publishers is not None:
+            self.publishers.stop()          # ops #2287: no test video outlives its scenario
         n = 0
         for uid, (lane_id, etype) in list(self.emitted.items()):
             lane = self.lanes.get(lane_id)
@@ -382,6 +387,7 @@ class Run:
     def _loop(self):
         tick = 0.1
         last = time.monotonic()
+        last_watch = last
         n_silent = sum(1 for e in self.entities if e.silent)
         n_detect = sum(1 for e in self.entities if e.spec['sensor'] and e.spec['sensor']['detect'])
         self.log(f'run {self.name}: started — {len(self.entities)} entities'
@@ -393,6 +399,9 @@ class Run:
             dt = now - last
             last = now
             self._drain_commands()
+            if self.publishers is not None and now - last_watch >= 2.0:
+                last_watch = now
+                self.publishers.watch()
             if self.state != 'running':
                 time.sleep(tick)
                 continue
@@ -980,6 +989,7 @@ class Run:
         seen = self._seen_by()
         return {
             'state': self.state, 'run': self.stats(),
+            'video': (self.publishers.status() if self.publishers is not None else {'enabled': False, 'streams': []}),
             'entities': [self._entity_state(e, seen) for e in list(self.entities)],
             'objects': [self._object_state(uid, p) for uid, p in list(self.persistent.items())],
             'detections': [self._detection_state(tr) for tr in list(self.tracks.values())],
