@@ -60,6 +60,13 @@ AK_LOCK_WAIT=180            # app.py _AK_COMPOSE_LOCK_WAIT_S
 # of script run time; a kill by systemd would lose the alert altogether.
 LDAP_LATE_WINDOW=600
 LDAP_LATE_CAP=1080
+# ops #1877 / #1778: how long a not-yet-resolving outpost that is still STARTING (or has served
+# binds for less than LDAP_LISTEN_GRACE s) is waited for before it is recreated, and the script
+# second after which no more waiting happens (leaves room for the recreate, the late check and the
+# steps after it inside the unit's 1200 s).
+LDAP_START_HOLD=300
+LDAP_LISTEN_GRACE=120
+LDAP_HOLD_HARD_END=700
 _ldap_late=0
 _ldap_late_since=0
 _now() { echo "$SECONDS"; }   # seconds since this script started (the tests swap in a fake clock)
@@ -86,8 +93,20 @@ release_client_gate() {
   fi
   return 0
 }
-trap release_client_gate EXIT
-trap 'release_client_gate; exit 143' TERM INT
+# ops #1877: the containers tak-boot-sequencer.sh stopped for the boot (WebODM, ATLAS MDM, EUD Remote Assist, Print, the simulators and
+# the like) are started as the LAST step of this script, and by every way out of it: the trap below
+# covers a failure, a kill by systemd's timeout and a signal; the saved list covers the rest.
+start_deferred_containers() {
+  local _n
+  # a shutdown during boot (the TERM trap): Docker is stopping, leave the saved list for the next boot
+  [ "$(systemctl is-system-running 2>/dev/null)" = stopping ] && return 0
+  _n="$(gd_boot_start_deferred 2>/dev/null)"
+  [ -n "$_n" ] && [ "$_n" != 0 ] && _log "$_n optional container(s) started (they waited for TAK Server, Authentik and the modules)"
+  return 0
+}
+_cleanup() { release_client_gate; start_deferred_containers; }
+trap _cleanup EXIT
+trap '_cleanup; exit 143' TERM INT
 
 # ── 1. Start Authentik FIRST — TAK cannot authenticate anyone without LDAP ──
 # v10.1.44 (W2): $HOME is EMPTY in a systemd unit — never resolve the stack
@@ -221,7 +240,44 @@ elif [ -n "$AK_DIR" ]; then
     _t=$((_t + INTERVAL))
   done
 
-  if [ $_ldap_ok -eq 0 ] && [ $_core_ready -eq 0 ]; then
+  # ops #1877 / #1778: do NOT recreate an outpost that is still starting. On a slow box (test6:
+  # load 10 to 15) a fresh outpost needs 80 to 130 s from `docker start` to a group search that
+  # works, and the check above can run out while it is still doing that. The recreate then
+  # restarts the same clock: two of five test6 boots took 12 to 13 minutes, the rule is 10.
+  # Wait for it while it is starting (or has been serving binds for under LDAP_LISTEN_GRACE s),
+  # up to LDAP_START_HOLD s. GH #64 is an outpost that is LISTENING and still fails every group
+  # search: past the grace it is recreated as before. A dead outpost is recreated at once.
+  if [ $_ldap_ok -eq 0 ] && [ $_core_ready -eq 1 ]; then
+    _hold_end=$(( $(_now) + LDAP_START_HOLD ))
+    [ $_hold_end -le $LDAP_HOLD_HARD_END ] || _hold_end=$LDAP_HOLD_HARD_END
+    _hold_from=$(_now)
+    _hold_logged=-60
+    while [ "$(_now)" -lt "$_hold_end" ]; do
+      read -r _ox_state _ox_age <<EOF
+$(gd_ldap_outpost_state "$AK_DIR")
+EOF
+      if [ "$_ox_state" = "starting" ] || { [ "$_ox_state" = "listening" ] && [ "${_ox_age:-0}" -lt "$LDAP_LISTEN_GRACE" ]; }; then
+        if [ $(( $(_now) - _hold_logged )) -ge 60 ]; then
+          _hold_logged=$(_now)
+          _log "LDAP outpost is $_ox_state (${_ox_age}s), not resolving groups yet — waiting, not recreating it. It said: $(gd_ldap_outpost_events "$AK_DIR")"
+        fi
+        sleep $INTERVAL
+        gd_ldap_groups_ok "$AK_DIR"; _rc=$?
+        if [ $_rc -eq 0 ]; then
+          _ldap_ok=1
+          _log "LDAP outpost resolving groups $(( $(_now) - _hold_from ))s after the 120 s check ran out (it was still $_ox_state; no recreate needed)"
+          break
+        fi
+      else
+        _log "LDAP outpost is ${_ox_state:-unknown} (${_ox_age:-0}s) and not resolving groups — not waiting longer"
+        break
+      fi
+    done
+  fi
+
+  if [ $_ldap_ok -eq 1 ]; then
+    :
+  elif [ $_core_ready -eq 0 ]; then
     # ops #1039: the core never answered ready in the budget above, so a recreate would start
     # the outpost into the same core and only reset TAK's connections to it. Leave it: the
     # outpost serves from its cache or recovers when the core is up, the Guard Dog watcher
@@ -393,58 +449,66 @@ else
   fi
 fi
 
+# ── 4-7. Start TAK Portal, CloudTAK, Node-RED, MediaMTX ──
+# ops #1877 (AJ, Dec 8, 2026: the reboot rule is 10 minutes and test6 took 10.6). Until 10.4.14
+# the gaps here were 10 + (30, 15) + (30, 15) + (10, 5) s = 115 s of sleeping, one module at
+# a time, after the client gate had already opened. test6 boot, Dec 8: gate open at +8:04, last
+# module up at +10:30; nothing in these four waits for Authentik or for the next module, only the
+# firewall churn of a Docker start (e2468153, Apr 10: keep CloudTAK and Node-RED from touching
+# TAK's connections together). A gap of 10 to 15 s keeps them apart in time; 30 s did not buy
+# more. Order is kept: TAK Portal (part of the critical trio) first, then CloudTAK, Node-RED,
+# MediaMTX last.
+_GAP_PORTAL=10        # TAK Portal started, settle before the heavier stacks
+_GAP_CLOUDTAK=15      # CloudTAK compose up, settle before Node-RED
+_GAP_NODERED=5        # Node-RED compose up, settle before MediaMTX
+_GAP_MEDIAMTX=5       # MediaMTX start, settle before the active check
+
 # ── 4. Start TAK Portal ──
 if type gd_hands_off >/dev/null 2>&1 && gd_hands_off takportal; then
   _log "TAK Portal is set to hands off — not starting it"
 elif docker ps -a --format '{{.Names}}' 2>/dev/null | grep -q '^tak-portal$'; then
   _log "Starting TAK Portal..."
   docker start tak-portal 2>/dev/null
-  sleep 10
+  sleep $_GAP_PORTAL
   _log "TAK Portal started"
 else
   _log "TAK Portal not found, skipping"
 fi
 
 # ── 5. Start CloudTAK ──
-# Stagger Docker starts to avoid iptables churn that disrupts TAK Server connections
-# v10.1.44 (W2): $HOME is EMPTY in a systemd unit — never resolve the stack
-# dir from it alone. gd_find_stack_dir() asks the container itself first.
+# $HOME is EMPTY in a systemd unit — never resolve the stack dir from it alone
+# (v10.1.44, W2): gd_find_stack_dir() asks the container itself first.
 CT_DIR="$(gd_find_stack_dir CloudTAK cloudtak-api-1)"
 
 if type gd_hands_off >/dev/null 2>&1 && gd_hands_off cloudtak; then
   _log "CloudTAK is set to hands off — not starting it"
 elif [ -n "$CT_DIR" ]; then
-  _log "Starting CloudTAK (30s stagger to protect TAK connections)..."
-  sleep 30
+  _log "Starting CloudTAK..."
   cd "$CT_DIR" && docker compose up -d 2>/dev/null
-  sleep 15
+  sleep $_GAP_CLOUDTAK
   _log "CloudTAK started"
 else
   _log "CloudTAK not installed, skipping"
 fi
 
 # ── 6. Start Node-RED ──
-# v10.1.44 (W2): $HOME is EMPTY in a systemd unit — never resolve the stack
-# dir from it alone. gd_find_stack_dir() asks the container itself first.
 NR_DIR="$(gd_find_stack_dir node-red nodered)"
 
 if [ -n "$NR_DIR" ]; then
-  _log "Starting Node-RED (30s stagger to protect TAK connections)..."
-  sleep 30
+  _log "Starting Node-RED..."
   cd "$NR_DIR" && docker compose up -d 2>/dev/null
-  sleep 15
+  sleep $_GAP_NODERED
   _log "Node-RED started"
 else
   _log "Node-RED not installed, skipping"
 fi
 
 # ── 7. Start MediaMTX ──
-# MediaMTX is systemd-native (no Docker iptables impact), shorter stagger is fine
+# MediaMTX is systemd-native (no Docker firewall changes).
 if systemctl list-unit-files mediamtx.service &>/dev/null; then
   _log "Starting MediaMTX..."
-  sleep 10
   systemctl start mediamtx 2>/dev/null
-  sleep 5
+  sleep $_GAP_MEDIAMTX
   if systemctl is-active --quiet mediamtx 2>/dev/null; then
     _log "MediaMTX running"
   else
@@ -484,5 +548,6 @@ if [ "$_ldap_late" -eq 1 ]; then
   fi
 fi
 
+start_deferred_containers
 _log "Boot sequence complete — all services started"
 exit 0

@@ -8,12 +8,12 @@ name: PR checks
 #   python3 -m pytest -q -n auto --basetemp ~/pytest-tmp tests   (basetemp must not be under /tmp; needs pytest-xdist, see .github/ci/requirements-test.txt)
 on:
   pull_request:
-    branches: [dev, main]
+    branches: [dev, main, claude/dev-next, next]
     types: [opened, synchronize, reopened, ready_for_review]
   # ops #691: also run on the merged tip. Two PRs can each pass alone and break together; only a
   # run on dev (and main) after the merge sees that.
   push:
-    branches: [dev, main]
+    branches: [dev, main, claude/dev-next, next]
 
 concurrency:
   # ops #1189: a newer push to a PR cancels that PR's older run (nobody needs the old result), but a run

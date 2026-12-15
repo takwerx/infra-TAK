@@ -150,8 +150,8 @@
       <div class="info-item"><div class="info-label">Tile Server</div><div class="info-value">https://tiles.map.{{ settings.fqdn }}</div></div>
       <div class="info-item"><div class="info-label">Video (MediaMTX)</div><div class="info-value"><a href="https://video.{{ settings.fqdn }}" target="_blank" rel="noopener noreferrer" style="color:var(--cyan);text-decoration:none">https://video.{{ settings.fqdn }}</a></div></div>
       {% else %}
-      <div class="info-item"><div class="info-label">Web UI</div><div class="info-value"><a href="http://{{ settings.server_ip }}:5000" target="_blank" rel="noopener noreferrer" style="color:var(--cyan);text-decoration:none">http://{{ settings.server_ip }}:5000</a> <span style="color:var(--text-dim);font-size:11px">↗</span></div></div>
-      <div class="info-item"><div class="info-label">Tile Server</div><div class="info-value">http://{{ settings.server_ip }}:5002</div></div>
+      <!-- ops #2124: no domain = no web address. Ports 5000 and 5002 are bound to 127.0.0.1 only (port policy), so http://<ip>:5000 is refused. -->
+      <div class="info-item" id="ct-no-domain-note" style="grid-column:1 / -1"><div class="info-label">Web UI</div><div class="info-value" style="color:var(--text-secondary)">No web address yet: this box has no domain. CloudTAK listens on this box only (port 5000 is private), so <code>http://{{ settings.server_ip }}:5000</code> does not open. Set a domain in Settings, then Redeploy CloudTAK. After that it opens at <code>https://map.&lt;your domain&gt;</code>.{% if cloudtak_go_live_needs_domain %}<br><span id="ct-go-live-needs-domain" style="color:var(--yellow)">Go Live (camera) needs a domain and https. Without them the button shows in CloudTAK but cannot go live.</span>{% endif %}</div></div>
       {% endif %}
       <div class="info-item"><div class="info-label">Install Dir</div><div class="info-value">~/CloudTAK</div></div>
     </div>

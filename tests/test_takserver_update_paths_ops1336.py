@@ -99,6 +99,11 @@ def _load(names, extra=None, consts=()):
         src = _cut(fn)
         if src:
             exec(compile(src, 'app.py:' + fn, 'exec'), n)
+    # ops #1981: the stop path now also ends leftover plugin-manager and retention JVMs. Nothing runs here,
+    # so the check is a stub and the real stop helper is loaded.
+    n.setdefault('_tak_reap_aux_jvms', lambda *a, **k: {'killed': [], 'left': []})
+    if '_tak_stop_and_reap' not in n:
+        exec(compile(_cut('_tak_stop_and_reap'), 'app.py:_tak_stop_and_reap', 'exec'), n)
     return n
 
 
@@ -319,6 +324,8 @@ def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
 
     def handler(cmd):
         c = cmd if isinstance(cmd, str) else ' '.join(cmd)
+        if 'is-active takserver' in c:
+            return 'inactive'                       # ops #1996: the stop waits for systemd to say so
         if 'systemctl stop takserver' in c or c.endswith('stop'):
             events.append('stop')
         if c.startswith('rpm -qp --qf'):
@@ -341,7 +348,7 @@ def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
 
     n = _load(
         ['_tak_release_key', '_tak_fmt_release', '_tak_remote_db_pkg_matches', '_tak_rpm_installed_matches',
-         '_s1_db_apt_install_cmd', fn],
+         '_s1_db_apt_install_cmd', '_tak_stop_and_wait', '_tak_start_for_update', fn],
         consts=('_TAK_RELEASE_RE',),
         extra={
             'subprocess': types.SimpleNamespace(run=_Run(handler), TimeoutExpired=TimeoutError),

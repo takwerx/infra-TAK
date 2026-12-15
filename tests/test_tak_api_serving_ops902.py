@@ -68,6 +68,11 @@ def _load(*names, **extra):
         m = re.search(rf'^def {name}\(.*?(?=^\S)', APP, re.S | re.M)
         if m:                      # absent on the base branch: the test then fails on its assertion
             exec(compile(m.group(0), 'app.py:' + name, 'exec'), n)
+    # ops #1981: the stop path now also ends leftover plugin-manager and retention JVMs. Nothing runs here,
+    # so the check is a stub and the real stop helper is loaded.
+    n.setdefault('_tak_reap_aux_jvms', lambda *a, **k: {'killed': [], 'left': []})
+    if '_tak_stop_and_reap' not in n:
+        exec(compile(_cut('_tak_stop_and_reap'), 'app.py:_tak_stop_and_reap', 'exec'), n)
     return n
 
 
@@ -188,8 +193,9 @@ def _migrate(api_ports_up):
         'TAK_PG_MAJOR': 18,
         '_TAK58_UPGRADE_DB_SH': '/nonexistent/upgrade-db.sh',
         '_TAK58_MANAGED_STORAGE': 'provider-managed',
+        '_tak_reap_aux_jvms': lambda *a, **k: {'killed': [], 'left': []},   # ops #1981: no JVMs here
     }
-    for helper in ('_tak58_fmt_measured', '_tak58_preflight_summary_line') + HELPERS:
+    for helper in ('_tak_stop_and_reap', '_tak58_fmt_measured', '_tak58_preflight_summary_line') + HELPERS:
         m = re.search(rf'^def {helper}\(.*?(?=^\S)', APP, re.S | re.M)
         if m:
             exec(compile(m.group(0), 'app.py:' + helper, 'exec'), n)

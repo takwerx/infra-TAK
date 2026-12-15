@@ -58,7 +58,8 @@ _NEW = {
     'AK_POSTGRES_CONTAINER',
     # ops #1751
     'AK_PREMOVE_KEY', '_ak_premove_reusable', '_ak_premove_record',
-    '_ak_premove_set_started', '_ak_premove_was_restored', '_ak_restore_hint',
+    '_ak_premove_set_started', '_ak_premove_was_restored', '_operator_script_path',
+    '_ak_restore_hint',
 }
 
 

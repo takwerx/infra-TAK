@@ -127,6 +127,10 @@ def _ns(box):
           '_sudo_wrap': lambda cmd: list(cmd),
           '_apt_failure_is_transient': lambda out: False,   # ops #1124
           '_apt_ensure_lists': lambda log_fn=None: True}   # ops #1545: tested in test_apt_lists_after_stall_ops1545
+    from _vendor_ns import load_vendor_helpers  # ops #1872: EPEL by URL goes through the checked install
+    load_vendor_helpers(ns)
+    ns['_vendor_rpm_key_import'] = lambda name: (True, '')       # the key import is tested in test_install_hardening_ops1872
+    ns['_broker_shim_env'] = lambda: None
     for name in ('_distro_family', '_pkg_mgr', '_apt_stalled', '_apt_retry_stalled',
                  '_pkg_install', '_pkg_ensure_epel', '_fail2ban_install_and_configure'):
         src = _func(name, required=(name != '_pkg_ensure_epel'))
@@ -158,7 +162,7 @@ def test_genuine_rhel_without_epel_release_package_uses_the_fedora_rpm():
     box = FakeBox('rhel', epel=False, epel_release_pkg=False)
     log = _run_install(box)
     assert box.fail2ban, f'fail2ban was not installed; log: {log}'
-    assert ['dnf', 'install', '-y', EPEL_URL] in box.cmds, box.cmds
+    assert ['dnf', 'install', '-y', '--setopt=localpkg_gpgcheck=1', EPEL_URL] in box.cmds, box.cmds
 
 
 def test_genuine_rhel_10_asks_for_the_el10_epel_rpm():
@@ -166,7 +170,7 @@ def test_genuine_rhel_10_asks_for_the_el10_epel_rpm():
     box = FakeBox('rhel', epel=False, epel_release_pkg=False, version_id='10.0')
     _run_install(box)
     assert box.fail2ban
-    assert ['dnf', 'install', '-y', EPEL_URL_10] in box.cmds, box.cmds
+    assert ['dnf', 'install', '-y', '--setopt=localpkg_gpgcheck=1', EPEL_URL_10] in box.cmds, box.cmds
 
 
 def test_epel_already_present_is_left_alone():

@@ -122,7 +122,7 @@ class Engine:
             entry = {'name': name, 'file': os.path.basename(path)}
             try:
                 with open(path, 'rb') as f:
-                    doc = sc.validate_bytes(f.read(), name)
+                    doc = sc.validate_bytes(f.read(), name, sc.MAX_STORED_BYTES)
                 entry.update(sc.summarize(doc))
                 entry['valid'] = True
             except sc.ScenarioError as e:
@@ -141,7 +141,7 @@ class Engine:
         if not os.path.isfile(path):
             raise sc.ScenarioError([f'no scenario named {ref!r}'])
         with open(path, 'rb') as f:
-            return sc.validate_bytes(f.read(), ref)
+            return sc.validate_bytes(f.read(), ref, sc.MAX_STORED_BYTES)
 
     # ── runs ──────────────────────────────────────────────────────────────
     def start_run(self, payload):
@@ -390,7 +390,7 @@ class Engine:
         tmp = f'{path}.tmp'
         try:
             with open(tmp, 'w', encoding='utf-8') as f:
-                json.dump(doc, f, indent=1)
+                json.dump(doc, f, separators=(',', ':'))
             os.replace(tmp, path)
         except OSError as e:
             try:

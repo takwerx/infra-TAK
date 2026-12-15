@@ -748,16 +748,16 @@ def test_an_empty_pin_fails_closed():
     assert M.pin_problem(empty) != ''
 
 
-def test_the_shipped_pin_is_ryans_public_v4150_with_the_hashes_of_its_files():
+def test_the_shipped_pin_is_ryans_public_v4160_with_the_hashes_of_its_files():
     """The values come from files downloaded from the public release and equal its
-    SHA256SUMS (ops #1737, Thu Dec 3, 2026). A drifted value would refuse every install."""
-    assert M.RELEASE['tag'] == 'v4.15.0'
+    SHA256SUMS (ops #1864, Mon Dec 7, 2026). A drifted value would refuse every install."""
+    assert M.RELEASE['tag'] == 'v4.16.0'
     assert M.RELEASE['assets']['amd64'] == (
-        'ptt-server-linux', 'c74751f4142bbd41fc57a5b980199dfd30ecf17ef80a3a5c03513f3b856fff2b')
+        'ptt-server-linux', 'e508f472995b585887426fce9acb62067c4451c74024ade213e7be50ac8f79aa')
     assert M.RELEASE['assets']['arm64'] == (
-        'ptt-server-linux-arm64', '344052ed24db47e60dbc8fc89d024db8cb080a00a567006ab7c9dd17511c2e56')
+        'ptt-server-linux-arm64', '1bf2447aebc613a4135c2e7d4ad82e55406a5d9184f6c8800eb4018094b14d0c')
     assert M.RELEASE['web'] == (
-        'web.tar.gz', 'ff3e4f6bba0a3e6aa484871dd2e1b480fa0747dc45a739403e369deec592eb1b')
+        'web.tar.gz', '8f6310f0b402855ab1bf56e33bcf0eb90b3123cd8be237b3bec078a054eb1f72')
     assert M.pin_problem(arch='amd64') == '' and M.pin_problem(arch='arm64') == ''
 
 
@@ -1697,3 +1697,35 @@ def test_a_password_file_that_cannot_be_read_gives_nothing_and_never_raises(box,
     ctx = dict(box.ctx(), _sudo_wrap=lambda argv: list(argv), _read_priv=deny)
     monkeypatch.setattr(M.subprocess, 'run', lambda argv, **kw: types.SimpleNamespace(stdout=V4150_JOURNAL, returncode=0))
     assert M.capture_initial_password(ctx, since='x') == ''
+
+
+# ── ops #1864: v4.16.0 pin. v4.15.1 changed the transcription program, and Update does not replace it ──
+
+@pytest.mark.parametrize('old,new,expected', [
+    ('v4.9.1', 'v4.16.0', True),      # the first release of the module
+    ('v4.15.0', 'v4.16.0', True),     # the previous pin
+    ('v4.15.0', 'v4.15.1', True),
+    ('v4.15.1', 'v4.16.0', False),    # already has the new program
+    ('v4.16.0', 'v4.16.0', False),
+    ('v4.9.1', 'v4.15.0', False),     # a move that stays below v4.15.1 changes nothing
+    ('', 'v4.16.0', False),           # nothing installed before: not an update
+    ('main', 'v4.16.0', False),       # a tag that cannot be compared
+])
+def test_transcribe_refresh_note_is_needed_only_when_the_update_crosses_v4151(old, new, expected):
+    assert M.transcribe_refresh_needed(old, new) is expected
+
+
+def test_update_from_before_v4151_tells_the_operator_to_press_change_model(cbox, monkeypatch):
+    monkeypatch.setitem(M.RELEASE, 'tag', 'v4.16.0')
+    for old in ('v4.9.1', 'v4.15.0'):
+        cbox.settings['meshrelay'] = {'tag': old, 'arch': 'amd64'}
+        cbox.logs.clear()
+        assert M.update(cbox.ctx(), plog=cbox.logs.append)['success'] is True
+        assert any('Change model' in line for line in cbox.logs), old
+
+
+def test_update_from_v4151_or_later_does_not_mention_change_model(cbox, monkeypatch):
+    monkeypatch.setitem(M.RELEASE, 'tag', 'v4.16.0')
+    cbox.settings['meshrelay'] = {'tag': 'v4.15.1', 'arch': 'amd64'}
+    assert M.update(cbox.ctx(), plog=cbox.logs.append)['success'] is True
+    assert not any('Change model' in line for line in cbox.logs)

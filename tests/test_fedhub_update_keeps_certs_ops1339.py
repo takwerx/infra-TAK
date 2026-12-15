@@ -72,7 +72,8 @@ exec /usr/bin/sed "${args[@]}"
 def _funcs():
     out = {}
     for n in ('_fedhub_cert_files_present', '_fedhub_read_state', '_fedhub_backup_cmd',
-              '_fedhub_run_remote_package_install', '_fedhub_sudo_refused', '_fedhub_sudo_refusal_lines'):
+              '_fedhub_run_remote_package_install', '_fedhub_sudo_refused', '_fedhub_sudo_refusal_lines',
+              '_fedhub_p12_copy_cmd'):
         try:
             out[n] = base._func(n)
         except AssertionError:
@@ -168,6 +169,7 @@ class Update(base.Hub):
             '_get_fedhub_deployment_config': lambda s: {
                 'deployed': self.deployed, 'target_mode': 'local', 'remote': {}},
             '_takserver_installed_local': lambda: False,
+            '_fedhub_host_refusal': lambda cfg: None,  # ops #1953: the stand-in host has apt
             '_find_fedhub_deb_in_uploads': lambda: ('takserver-fed-hub_5.8-RELEASE105_all.deb', '/tmp/x.deb'),
             '_fedhub_copy_file': lambda cfg, src, dst, timeout=300: (True, 'ok'),
             '_module_run': self._module_run,
@@ -187,6 +189,8 @@ class Update(base.Hub):
             '_get_authentik_env_value': lambda s, k: None,
             '_caddy_regenerate_if_fqdn': lambda: None,
         }
+        from _vendor_ns import load_vendor_helpers     # ops #1872: the MongoDB key is fingerprint-checked by a shared helper
+        load_vendor_helpers(ns)
         for seg in _assigns('_FEDHUB_SUDO_REFUSED_RE', '_FEDHUB_KEEP_UPDATE_BACKUPS'):
             exec(seg, ns)
         for n, f in funcs.items():

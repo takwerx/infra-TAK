@@ -181,7 +181,7 @@ class Hub:
                     isinstance(t, ast.Name) and t.id == '_FEDHUB_SUDO_REFUSED_RE' for t in node.targets):
                 exec(ast.get_source_segment(APP, node), ns)
         for name in ('_fedhub_next_numbered_ca_name', '_fedhub_rotate_stash_cmd', '_fedhub_rotate_unstash_cmd',
-                     '_fedhub_sudo_refused', '_fedhub_sudo_refusal_lines'):
+                     '_fedhub_sudo_refused', '_fedhub_sudo_refusal_lines', '_fedhub_p12_copy_cmd'):
             try:
                 exec(_func(name), ns)
             except AssertionError:

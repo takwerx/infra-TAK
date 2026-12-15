@@ -2498,7 +2498,7 @@ def test_gh549_settle_with_remote_authentik_does_not_wait():
 def test_same_version_start_only_carries_out_pending_requests():
     i = APP.index("'console start', check_outpost=False, final=True")
     branch_start = APP.index('if last_ver == VERSION and (cur_sha', APP.index('def _post_update_auto_deploy'))
-    branch_end = APP.index("lock_path = '/tmp/takwerx-post-update.lock'", branch_start)
+    branch_end = APP.index("lock_path = _post_update_lock_path()", branch_start)
     assert branch_start < i < branch_end                  # the same-version (no update run) branch
     assert ".get('pending')" in APP[i - 600:i]
 
