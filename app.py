@@ -20872,8 +20872,12 @@ def _conn_gen_box_keypair():
 # marked packets to a table whose only route is wg0. Everything lives in one small root
 # script that wg-quick runs; the script never fails the tunnel (a missing iptables must
 # not take a CGNAT box offline), the console checks the result instead.
+# The console reads the result from the kernel (ip rule, ip route): it cannot list the mangle
+# table, and the script cannot leave it a file. On Rocky/RHEL 9 with SELinux enforcing, wg-quick
+# runs the script as wireguard_t, which may not create files in /run (ops #2258). So the policy
+# rule that sends marked packets to the table is added LAST, and only when all five mangle
+# rules are in: "the rule is there" means "the rules are in".
 _CONN_RETURN_ROUTES_PATH = '/usr/local/sbin/takwerx-relay-return-routes'
-_CONN_RETURN_ROUTES_STATE = '/run/takwerx-relay-return-routes.ok'
 _CONN_RETURN_ROUTES_SCRIPT = r'''#!/bin/sh
 # takwerx-relay-return-routes (ops #2095), written by infra-TAK. Run by wg-quick PostUp/PostDown.
 # Replies to clients that reached this box through the relay go back into the tunnel.
@@ -20882,17 +20886,16 @@ MARK=0x990000
 MASK=0xff0000
 TABLE=5959
 TUN=172.31.99.0/24
-STATE=/run/takwerx-relay-return-routes.ok
 mt() { iptables -t mangle "$@"; }
 add() { mt -C "$@" 2>/dev/null || mt -A "$@"; }
 del() { while mt -C "$@" 2>/dev/null; do mt -D "$@"; done; }
+unrule() { while ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE"; do ip -4 rule del fwmark $MARK/$MASK lookup $TABLE; done; }
 case "$1" in
 up)
     if ! command -v iptables >/dev/null 2>&1; then
         echo "takwerx-relay-return-routes: iptables is missing, the return routes are NOT set" >&2
         exit 0
     fi
-    ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE" || ip -4 rule add fwmark $MARK/$MASK lookup $TABLE priority $TABLE
     ip -4 route replace default dev $IF table $TABLE
     sysctl -q -w net.ipv4.conf.$IF.src_valid_mark=1 >/dev/null 2>&1
     add PREROUTING -i $IF ! -s $TUN -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
@@ -20900,19 +20903,23 @@ up)
     add PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j CONNMARK --save-mark --nfmask $MASK --ctmask $MASK
     add PREROUTING ! -i $IF -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
     add OUTPUT -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
-    # The console cannot list the mangle table (its broker allows no iptables), so this script
-    # says whether all five rules are in: /run/takwerx-relay-return-routes.ok, or nothing.
-    rm -f "$STATE"
-    [ "$(mt -S 2>/dev/null | grep -c -E "restore-mark|save-mark|set-xmark $MARK")" -ge 5 ] && echo ok > "$STATE" && chmod 644 "$STATE"
+    # The console cannot list the mangle table (its broker allows no iptables) and this script
+    # may not write a file (SELinux wireguard_t, ops #2258), so the console reads the policy
+    # rule: it is added only when all five rules are in, and taken away when they are not.
+    if [ "$(mt -S 2>/dev/null | grep -c -E "restore-mark|save-mark|set-xmark $MARK")" -ge 5 ]; then
+        ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE" || ip -4 rule add fwmark $MARK/$MASK lookup $TABLE priority $TABLE
+    else
+        unrule
+        echo "takwerx-relay-return-routes: the connection-mark rules are NOT all in, the return rule is not set" >&2
+    fi
     ;;
 down)
-    rm -f "$STATE"
     del OUTPUT -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
     del PREROUTING ! -i $IF -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
     del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j CONNMARK --save-mark --nfmask $MASK --ctmask $MASK
     del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j MARK --set-xmark $MARK/$MASK
     del PREROUTING -i $IF ! -s $TUN -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
-    while ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE"; do ip -4 rule del fwmark $MARK/$MASK lookup $TABLE; done
+    unrule
     ip -4 route flush table $TABLE 2>/dev/null
     ;;
 esac
@@ -20968,15 +20975,16 @@ def _conn_ensure_iptables():
     return bool(shutil.which('iptables') or os.path.exists('/usr/sbin/iptables') or os.path.exists('/sbin/iptables'))
 
 
-def _conn_install_return_routes():
+def _conn_install_return_routes(script_text=None):
     """Put the return-route script on the box. Returns True when it is there; False means the
-    caller writes the old tunnel file (no return routes) so the tunnel still comes up."""
+    caller writes the old tunnel file (no return routes) so the tunnel still comes up.
+    `script_text` is only for putting an earlier script back."""
     if not _conn_ensure_iptables():
         return False
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix='rr-', suffix='.sh')
-        os.write(fd, _CONN_RETURN_ROUTES_SCRIPT.encode())
+        os.write(fd, (_CONN_RETURN_ROUTES_SCRIPT if script_text is None else script_text).encode())
         os.close(fd)
         os.chmod(tmp_path, 0o755)
         inst = _run_priv_chain([
@@ -21636,11 +21644,12 @@ def _conn_return_routes_live():
                                capture_output=True, text=True, timeout=8).stdout
     except Exception as ex:
         return False, 'Could not read the return routes: %s' % str(ex)[:120]
+    # The script adds the policy rule only when all five connection-mark rules are in the mangle
+    # table (it cannot write a state file under SELinux on Rocky/RHEL 9, ops #2258), so the rule
+    # and the route are the whole answer.
     if 'lookup 5959' not in rules or 'dev %s' % _CONN_WG_IF not in route:
-        return False, 'The return route is not in place on this box.'
-    # The script writes this file only when all five connection-mark rules are in the mangle table.
-    if not os.path.exists(_CONN_RETURN_ROUTES_STATE):
-        return False, 'The connection-mark rules are not in place on this box (is iptables installed?).'
+        return False, ('The return route is not in place on this box (the connection-mark rules or '
+                       'the route did not come up; is iptables installed?).')
     return True, ''
 
 
@@ -21656,6 +21665,31 @@ def _conn_tunnel_fresh(max_age=25, wait=25):
         time.sleep(2)
 
 
+def _conn_refresh_return_routes_script(log_fn):
+    """The tunnel file already runs the return-route script. Make sure the script on the box is
+    the one this release ships (an earlier build of it left no result a SELinux-confined
+    wg-quick could report, ops #2258). A different script is replaced and the tunnel restarted
+    so the new `up` runs; if the tunnel does not come back the old script is put back.
+    Returns (ok, why); a script that is already current changes nothing."""
+    try:
+        have = _read_priv(_CONN_RETURN_ROUTES_PATH)
+    except Exception:
+        have = None
+    if have == _CONN_RETURN_ROUTES_SCRIPT:
+        return True, ''
+    if not _conn_install_return_routes():
+        return False, 'Could not put the return-route script on this box.'
+    log_fn('Restarting the tunnel with the current return-route script…')
+    _run_priv_chain([['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
+    if _conn_tunnel_fresh():
+        return True, ''
+    log_fn('The tunnel did not come back: putting the old return-route script back.')
+    if have:
+        _conn_install_return_routes(have)
+    _run_priv_chain([['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
+    return False, 'The tunnel did not come back with the new return-route script, so the old one was put back.'
+
+
 def _conn_move_box_to_return_routes(log_fn):
     """Give this box's tunnel file the return routes. Returns (ok, why).
 
@@ -21668,7 +21702,7 @@ def _conn_move_box_to_return_routes(log_fn):
     except Exception as ex:
         return False, 'Could not read the tunnel file: %s' % str(ex)[:120]
     if ('PostUp = %s up' % _CONN_RETURN_ROUTES_PATH) in cur:
-        return True, ''
+        return _conn_refresh_return_routes_script(log_fn)
     vals = _conn_parse_old_tunnel_conf(cur)
     if not vals:
         return False, 'The tunnel file was changed by hand, so it was left alone.'
