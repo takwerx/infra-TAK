@@ -889,25 +889,28 @@ gd_heal_compose_strays() {
 # Field (10.4.14-alpha, a day after containerd.io 2.4.2 -> 2.4.3): after a container exited under load,
 # every start of it failed with
 #   failed to create task for container: ... mkdir /run/containerd/io.containerd.runtime.v2.task/moby/<id>: file exists
-# containerd had no task for it (`ctr -n moby task ls` empty, `ctr task delete` said not found); the folder
-# was empty and had no mounts. Removing it fixed the start. Guard Dog's alert said "ok" the whole time.
+# containerd had no task for it (`ctr -n moby task ls` empty, `ctr task delete` said not found) and nothing was
+# mounted. The folder was NOT empty (reporter, GH #1103): exec *.pid files, bootstrap.json, config.json, exit.json,
+# init.pid, log, log.json, options.json, runtime, shim-binary-path, an empty rootfs/, and the links `s` and `work`.
+# `rm -rf --one-file-system` on it fixed the start. Guard Dog's alert said "ok" the whole time.
 #
 # gd_stale_task_ids <text>   -> prints each container id (64 hex) that the text names in that error.
 # gd_heal_stale_task <id>    -> removes that one folder when EVERY check below holds. Prints one line.
 #                               rc 0 only when it was removed. The path is built here from the constant and
-#                               the id, never taken from the text. Only `rmdir` runs: a folder with content stays.
+#                               the id, never taken from the text.
 #   1. the id is 64 hex and the folder is a real directory (not a symlink)
 #   2. Docker knows the container and says it is not running
 #   3. containerd answers `ctr -n moby task ls -q` and lists no task with that id (no ctr, or no answer: left alone)
-#   4. nothing is mounted at or under the folder
-#   5. the folder holds nothing but an empty `rootfs` directory
+#   4. no live process is the containerd shim for that id (`-id <id>` on its command line; no pgrep: left alone)
+#   5. nothing is mounted at or under the folder
+#   Then `rm -rf --one-file-system`: links inside (`s`, `work`) are removed, never followed, and no mount is crossed.
 # gd_heal_stale_tasks <text> -> heals every id in the text. rc 0 when at least one folder was removed.
 _GD_CTR_TASK_DIR=/run/containerd/io.containerd.runtime.v2.task/moby
 gd_stale_task_ids() {
   printf '%s\n' "$1" | sed -n 's#.*/moby/\([0-9a-f]\{64\}\): file exists.*#\1#p' | sort -u
 }
 gd_heal_stale_task() {
-  local _id="$1" _dir _run _tasks _kid
+  local _id="$1" _dir _run _tasks
   [[ "$_id" =~ ^[0-9a-f]{64}$ ]] || { echo "stale-task | left alone: not a container id"; return 1; }
   _dir="$_GD_CTR_TASK_DIR/$_id"
   if [ -L "$_dir" ] || [ ! -d "$_dir" ]; then
@@ -923,17 +926,20 @@ gd_heal_stale_task() {
   if printf '%s\n' "$_tasks" | grep -qxF -- "$_id"; then
     echo "stale-task | left alone: containerd still has a task for ${_id:0:12}"; return 1
   fi
+  if ! command -v pgrep >/dev/null 2>&1; then
+    echo "stale-task | left alone: could not look for a running shim of ${_id:0:12} (no pgrep)"; return 1
+  fi
+  if pgrep -f -- "-id ${_id}( |\$)" >/dev/null 2>&1; then
+    echo "stale-task | left alone: a containerd shim for ${_id:0:12} is still running"; return 1
+  fi
   if grep -qF -- "$_dir" /proc/self/mountinfo 2>/dev/null; then
     echo "stale-task | left alone: something is mounted under the task folder of ${_id:0:12}"; return 1
   fi
-  for _kid in $(ls -A "$_dir" 2>/dev/null); do
-    if [ "$_kid" != rootfs ] || [ -L "$_dir/rootfs" ] || [ ! -d "$_dir/rootfs" ] || [ -n "$(ls -A "$_dir/rootfs" 2>/dev/null)" ]; then
-      echo "stale-task | left alone: the task folder of ${_id:0:12} holds more than an empty rootfs"; return 1
-    fi
-  done
-  rmdir "$_dir/rootfs" 2>/dev/null
-  if rmdir "$_dir" 2>/dev/null; then
-    echo "stale-task | removed the empty leftover containerd task folder of ${_id:0:12} (no task, no mounts)"; return 0
+  # GNU rm: --one-file-system. A rm without it (BSD, local test runs) is retried plain: step 5 already showed no mount.
+  rm -rf --one-file-system -- "$_dir" 2>/dev/null
+  [ -e "$_dir" ] || [ -L "$_dir" ] && rm -rf -- "$_dir" 2>/dev/null
+  if [ ! -e "$_dir" ] && [ ! -L "$_dir" ]; then
+    echo "stale-task | removed the leftover containerd task folder of ${_id:0:12} (no task, no shim, no mounts)"; return 0
   fi
   echo "stale-task | could not remove the task folder of ${_id:0:12}"; return 1
 }
