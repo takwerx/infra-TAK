@@ -61,17 +61,41 @@ def box(tmp_path):
     bindir = tmp_path / 'bin'
     bindir.mkdir()
     calls = tmp_path / 'calls.txt'
-    state = tmp_path / 'fail'                       # "scp", "ssh" or "" in this file: which fake fails
+    # Which step fails, written in this file: "login" (the first ssh, the private-folder step),
+    # "scp" (a copy), "rootstep" (the ssh that puts the files in place and restarts MediaMTX),
+    # or "" (nothing fails).
+    state = tmp_path / 'fail'
     state.write_text('')
-    for tool in ('scp', 'ssh'):
-        _fake(bindir / tool, textwrap.dedent('''\
-            echo "%s $*" >> "%s"
-            if [ "$(cat "%s")" = "%s" ]; then
-                echo "Host key verification failed." >&2
-                exit 255
-            fi
-            exit 0
-            ''' % (tool, calls, state, tool)))
+    # ops #2118: the script asks the host for a private folder (ssh mktemp), copies the two files
+    # into it (scp), runs one root step that reads its commands from stdin (ssh sh -s), and
+    # cleans up (ssh rm -rf). The fake ssh answers mktemp with a plain path and writes the root
+    # step's stdin on its call line, so a test can see systemctl restart.
+    _fake(bindir / 'scp', textwrap.dedent('''\
+        echo "scp $*" >> "%s"
+        if [ "$(cat "%s")" = "scp" ]; then
+            echo "Host key verification failed." >&2
+            exit 255
+        fi
+        exit 0
+        ''' % (calls, state)))
+    _fake(bindir / 'ssh', textwrap.dedent('''\
+        step=other
+        case "$*" in
+            *mktemp*) step=login ;;
+            *"sh -s"*) step=rootstep ;;
+        esac
+        if [ "$step" = rootstep ]; then
+            echo "ssh $* <<< $(cat | tr '\\n' ';')" >> "%s"
+        else
+            echo "ssh $*" >> "%s"
+        fi
+        if [ "$(cat "%s")" = "$step" ]; then
+            echo "Host key verification failed." >&2
+            exit 255
+        fi
+        [ "$step" = login ] && echo /tmp/tmp.Ab3dEf9Z
+        exit 0
+        ''' % (calls, calls, state)))
     kh = tmp_path / 'mtx_known_hosts'
     log = tmp_path / 'log' / 'mediamtx-cert-sync.log'
 
@@ -118,9 +142,12 @@ def test_with_a_recorded_host_key_the_cert_is_sent_and_mediamtx_restarted(box):
     r = box.run()
     assert r.returncode == 0, r.stderr
     made = box.calls()
-    assert [c.split()[0] for c in made] == ['scp', 'scp', 'ssh']
-    assert 'stream.crt' in made[0] and 'stream.key' in made[1]
-    assert 'systemctl restart mediamtx' in made[2]
+    # a private folder on the host, the two files into it, one root step, clean-up (ops #2118)
+    assert [c.split()[0] for c in made] == ['ssh', 'scp', 'scp', 'ssh', 'ssh']
+    assert 'mktemp' in made[0]
+    assert 'stream.crt' in made[1] and 'stream.key' in made[2]
+    assert 'systemctl restart mediamtx' in made[3]
+    assert 'rm -rf' in made[4]
     assert 'sent to %s' % HOST in _log_text(box)
 
 
@@ -180,22 +207,38 @@ def test_a_key_recorded_for_port_22_does_not_open_another_port(box):
 @needs_tools
 def test_a_refused_host_key_is_logged_and_fails_the_unit(box):
     box.record_key()
-    box.state.write_text('scp')                     # ssh says the host key does not match
+    box.state.write_text('login')                   # ssh says the host key does not match
+    r = box.run()
+    assert r.returncode != 0
+    text = _log_text(box)
+    assert 'FAILED' in text and 'cannot log in to' in text
+    assert 'Host key verification failed' in text
+    assert len(box.calls()) == 1, 'it went on after the first connection was refused'
+
+
+@needs_tools
+def test_a_failed_copy_is_logged_and_fails_the_unit(box):
+    box.record_key()
+    box.state.write_text('scp')
     r = box.run()
     assert r.returncode != 0
     text = _log_text(box)
     assert 'FAILED' in text and 'could not copy the certificate' in text
     assert 'Host key verification failed' in text
-    assert len(box.calls()) == 1, 'it went on after the first copy failed'
+    made = box.calls()
+    assert [c.split()[0] for c in made] == ['ssh', 'scp', 'ssh'], 'it went on after the first copy failed'
+    assert 'rm -rf' in made[2], 'the private folder on the host was left behind'
 
 
 @needs_tools
 def test_a_failed_restart_is_logged_and_fails_the_unit(box):
     box.record_key()
-    box.state.write_text('ssh')
+    box.state.write_text('rootstep')
     r = box.run()
     assert r.returncode != 0
-    assert 'could not restart MediaMTX' in _log_text(box)
+    text = _log_text(box)
+    assert 'FAILED' in text and 'refused the certificate step' in text
+    assert 'Host key verification failed' in text
 
 
 def test_nothing_in_the_script_sends_errors_to_dev_null_or_accepts_new_keys():
