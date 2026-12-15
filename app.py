@@ -136075,6 +136075,212 @@ def _mediamtx_converge_cloudtak_read(log=None, cfg=None, probe=True):
     return True
 
 
+# ops #2289: a CloudTAK user's Go Live stream also shows in the stand-alone MediaMTX "Active Streams" list.
+# A loop adds one runtime path per Go Live lease (golive-<name>) that pulls the stream from the CloudTAK
+# media container on loopback, and removes the path when the lease ends. Runtime paths only: mediamtx.yml
+# is never written, so a MediaMTX restart drops them and the next tick adds them back. The pull URL holds the
+# lease's read password, so it is never logged: only path names are.
+GOLIVE_MIRROR_POLL_S = 10                   # one look every 10 s: a stream shows and goes within 15 s
+GOLIVE_MIRROR_PREFIX = 'golive-'            # the only paths the loop ever adds or removes
+GOLIVE_MIRROR_API = 'http://127.0.0.1:9898'  # the stand-alone MediaMTX API (loopback only)
+_GOLIVE_MIRROR_RTSP = '127.0.0.1:18554'     # CloudTAK media container's RTSP port on this box
+_GOLIVE_MIRROR_LEASES_SQL = (
+    "select coalesce(json_agg(json_build_object('path', path, 'name', name, 'user', read_user, "
+    "'pass', read_pass) order by name, path), '[]'::json)::text from video_lease "
+    "where source_type = 'personal' and (expiration is null or expiration > now())")
+_GOLIVE_LEASE_PATH_RE = re.compile(r'[A-Za-z0-9_~-][A-Za-z0-9._~/-]{0,199}')
+
+
+def _golive_mirror_name(lease_name):
+    """The MediaMTX path name for a Go Live lease: golive-<name without " Camera", lower case,
+    letters digits - _ only>. A name with nothing usable becomes golive-stream."""
+    n = re.sub(r'\s+camera\s*$', '', str(lease_name or '').strip(), flags=re.I)
+    n = re.sub(r'[^a-z0-9_]+', '-', n.lower()).strip('-')[:40].strip('-')
+    return GOLIVE_MIRROR_PREFIX + (n or 'stream')
+
+
+def _golive_mirror_source(lease):
+    """rtsp:// pull URL for one lease, or '' when the lease is not usable. Holds the read password:
+    never log it."""
+    p = str(lease.get('path') or '')
+    u, pw = str(lease.get('user') or ''), str(lease.get('pass') or '')
+    if not u or not pw or not _GOLIVE_LEASE_PATH_RE.fullmatch(p) or '..' in p or '//' in p:
+        return ''
+    return 'rtsp://%s:%s@%s/%s' % (urllib.parse.quote(u, safe=''), urllib.parse.quote(pw, safe=''),
+                                   _GOLIVE_MIRROR_RTSP, p)
+
+
+def _golive_mirror_is_ours(name, source):
+    """A path this loop made: golive- prefix AND a pull from the CloudTAK media port on loopback.
+    A hand-written path, even one called golive-x, is not ours."""
+    return (str(name).startswith(GOLIVE_MIRROR_PREFIX) and isinstance(source, str)
+            and source.startswith('rtsp://') and ('@' + _GOLIVE_MIRROR_RTSP + '/') in source)
+
+
+def _golive_mirror_plan(leases, existing):
+    """(names to delete, [(name, source)] to add) so that MediaMTX holds one path per lease.
+    leases: dicts with path, name, user, pass. existing: {path name: source} of every configured
+    path. A path whose source already matches a lease keeps its name (a stream's name does not change
+    when another stream ends). Pure: no I/O."""
+    want, seen = [], set()
+    for ls in leases or []:
+        src = _golive_mirror_source(ls) if isinstance(ls, dict) else ''
+        if src and ls['path'] not in seen:
+            seen.add(ls['path'])
+            want.append((_golive_mirror_name(ls.get('name')), ls['path'], src))
+    want.sort()
+    ours = {n: s for n, s in (existing or {}).items() if _golive_mirror_is_ours(n, s)}
+    by_src = {}
+    for n in sorted(ours):
+        by_src.setdefault(ours[n], n)
+    keep, todo = set(), []
+    for base, _p, src in want:
+        n = by_src.get(src)
+        if n and n not in keep:
+            keep.add(n)
+        else:
+            todo.append((base, src))
+    delete = sorted(n for n in ours if n not in keep)
+    used = (set(existing or {}) - set(ours)) | keep
+    add = []
+    for base, src in todo:
+        n, i = base, 2
+        while n in used:
+            n, i = '%s-%d' % (base, i), i + 1
+        used.add(n)
+        add.append((n, src))
+    return delete, add
+
+
+def _golive_mirror_api(method, path, body=None, timeout=5):
+    """(HTTP status, parsed JSON or None) from the stand-alone MediaMTX API. Status 0 = no answer.
+    Never raises, never returns or logs a response body that could hold a source URL."""
+    try:
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(GOLIVE_MIRROR_API + path, data=data, method=method,
+                                     headers={'Content-Type': 'application/json'} if data else {})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as r:
+            raw = r.read(4000000)
+            return r.status, (json.loads(raw.decode(errors='replace')) if raw.strip() else None)
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception:
+        return 0, None
+
+
+def _golive_mirror_existing():
+    """{path name: source} of every path configured in the stand-alone MediaMTX, or None when the API
+    does not answer (then the loop changes nothing)."""
+    out, page = {}, 0
+    while page < 20:
+        st, d = _golive_mirror_api('GET', '/v3/config/paths/list?itemsPerPage=500&page=%d' % page)
+        if st != 200 or not isinstance(d, dict):
+            return None
+        for it in d.get('items') or []:
+            if isinstance(it, dict) and it.get('name'):
+                out[str(it['name'])] = it.get('source') if isinstance(it.get('source'), str) else ''
+        page += 1
+        if page >= int(d.get('pageCount') or 0):
+            return out
+    return None
+
+
+def _golive_mirror_wanted(settings):
+    """True when Go Live streams should be mirrored on this box: a local CloudTAK that has Go Live
+    (_cloudtak_webrtc_wanted: 14.6.0 or newer, with a video name and domain), the stand-alone MediaMTX
+    installed, and MediaMTX not set to hands off. A remote CloudTAK is out of scope. Never raises."""
+    try:
+        if _module_hands_off('mediamtx', settings):
+            return False
+        if not (os.path.exists('/usr/local/bin/mediamtx') and os.path.exists('/usr/local/etc/mediamtx.yml')):
+            return False
+        return bool(_cloudtak_webrtc_local_video(settings) and _cloudtak_webrtc_wanted(settings))
+    except Exception:
+        return False
+
+
+def _golive_mirror_remove_ours(existing):
+    """Remove every path this loop made. Returns the names removed."""
+    gone = []
+    for n, s in sorted((existing or {}).items()):
+        if _golive_mirror_is_ours(n, s):
+            st, _d = _golive_mirror_api('DELETE', '/v3/config/paths/delete/' + urllib.parse.quote(n, safe=''))
+            if st == 200:
+                gone.append(n)
+    return gone
+
+
+def _golive_mirror_tick(st, settings=None):
+    """One look. Wanted: read the Go Live leases from the CloudTAK database and bring the MediaMTX
+    paths in line (delete first, then add). Not wanted: return at once with no docker or psql call; a
+    path this process added earlier is removed once (unless the operator set MediaMTX to hands off).
+    Any read that fails changes nothing. Returns (names added, names deleted). Logs names only."""
+    settings = settings if settings is not None else load_settings()
+    if not _golive_mirror_wanted(settings):
+        if st.get('mirrored') and not _module_hands_off('mediamtx', settings):
+            gone = _golive_mirror_remove_ours(_golive_mirror_existing())
+            st['mirrored'] = False
+            for n in gone:
+                print(f"[golive-mirror] removed {n} (Go Live is off on this box)", flush=True)
+        return [], []
+    existing = _golive_mirror_existing()
+    if existing is None:
+        return [], []
+    rc, out, _err = _cloudtak_psql(_GOLIVE_MIRROR_LEASES_SQL)
+    if rc != 0:
+        return [], []                   # CloudTAK database not answering: keep what is there
+    try:
+        leases = json.loads(out)
+    except ValueError:
+        return [], []
+    if not isinstance(leases, list):
+        return [], []
+    delete, add = _golive_mirror_plan(leases, existing)
+    warned = st.setdefault('warned', set())
+    added, deleted = [], []
+    for n in delete:
+        s, _d = _golive_mirror_api('DELETE', '/v3/config/paths/delete/' + urllib.parse.quote(n, safe=''))
+        if s == 200:
+            deleted.append(n)
+            warned.discard(n)
+            print(f"[golive-mirror] removed {n}", flush=True)
+    for n, src in add:
+        s, _d = _golive_mirror_api('POST', '/v3/config/paths/add/' + urllib.parse.quote(n, safe=''),
+                                   {'source': src, 'rtspTransport': 'tcp', 'sourceOnDemand': False})
+        if s == 200:
+            added.append(n)
+            warned.discard(n)
+            st['mirrored'] = True
+            print(f"[golive-mirror] added {n}", flush=True)
+        elif n not in warned:
+            warned.add(n)
+            print(f"[golive-mirror] could not add {n}: MediaMTX API answered {s}", flush=True)
+    if any(_golive_mirror_is_ours(n, s) for n, s in existing.items()):
+        st['mirrored'] = True
+    return added, deleted
+
+
+def _golive_mirror_loop():
+    time.sleep(30)
+    st = {}
+    while True:
+        try:
+            _golive_mirror_tick(st)
+        except Exception as e:
+            try:
+                print(f"[golive-mirror] look failed (non-fatal): {type(e).__name__}", flush=True)
+            except Exception:
+                pass
+        time.sleep(GOLIVE_MIRROR_POLL_S)
+
+
+try:
+    threading.Thread(target=_golive_mirror_loop, daemon=True, name='golive-mirror').start()
+except Exception:
+    pass
+
+
 def _startup_converge_mediamtx_moq():
     """v10.1.33: disable MoQ in an existing mediamtx.yml — on v1.20.0+ it crash-loops
     mediamtx.service wherever the unit runs as takwerx.
