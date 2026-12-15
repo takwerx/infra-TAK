@@ -28,8 +28,8 @@ The same PR moves requests 2.32.5 -> 2.33.0 and urllib3 2.6.3 -> 2.8.0 in the ha
 4. The whole pinned editor (when ruamel.yaml and requests are installed): a viewer is refused on the six
    routes and changes nothing; an admin's save and delete still work; the viewer page still loads.
 5. The Write Queue Size check of the pinned editor accepts the seven sizes MediaMTX accepts and refuses the rest.
-6. The editor lock: requests and urllib3 each have a Python 3.10+ line at the fixed version and a Python 3.9
-   line (Rocky/RHEL 9 has no newer release), nothing unmarked, and the pins in app.py match the lock.
+6. The editor lock (ops #2214 replaced the Python 3.9 split): one unmarked line per package, requests 2.33.0 and
+   urllib3 2.8.0, and the pins in app.py match the lock.
 
 Parts 2 to 5 fetch the editor from GitHub and skip when it cannot be reached.
 """
@@ -341,28 +341,23 @@ def _lock_lines(name):
             for m in re.finditer(r"^%s==([\w.]+)(?: ; ([^\\\n]+?))? \\$" % re.escape(name), LOCK, re.M)]
 
 
-def test_lock_has_a_fixed_line_for_python_3_10_and_a_python_3_9_line_ops2199():
-    req = dict((m, v) for v, m in _lock_lines('requests'))
-    assert req == {"python_full_version >= '3.10'": '2.33.0', "python_full_version < '3.10'": '2.32.5'}, req
-    url = dict((m, v) for v, m in _lock_lines('urllib3'))
-    assert url.get("python_full_version >= '3.10'") == '2.8.0', url
-    assert set(url) == {"python_full_version >= '3.10'", "python_full_version < '3.10'"}, url
-    for name in ('requests', 'urllib3'):
-        assert all(m for _, m in _lock_lines(name)), '%s has a line with no Python marker' % name
+def test_lock_has_one_line_per_package_no_python_3_9_split_ops2214():
+    """ops #2214: the editor runs on Python 3.10+ on every OS (python3.12 on Rocky/RHEL 9), so ONE lock serves
+    all of them: requests 2.33.0 and urllib3 2.8.0, no Python marker, no 3.9 line (the scanner listed those)."""
+    assert dict((m, v) for v, m in _lock_lines('requests')) == {'': '2.33.0'}
+    assert dict((m, v) for v, m in _lock_lines('urllib3')) == {'': '2.8.0'}
+    assert 'python_full_version' not in LOCK and '2.32.5' not in LOCK and '2.6.3' not in LOCK
 
 
 def test_app_pins_match_the_lock_ops2199():
     pkgs = _const('_MEDIAMTX_EDITOR_PY_PKGS')
-    py39 = _const('_MEDIAMTX_EDITOR_PY39_PINS')
     assert 'requests==2.33.0' in pkgs                       # 12 advisories: requests 2.32.5 -> 2.33.0, urllib3 -> 2.8.0
-    assert py39 == ('requests==2.32.5',)                    # newest requests that runs on Python 3.9
-    name, ver = py39[0].split('==')
-    assert (ver, "python_full_version < '3.10'") in _lock_lines(name)
-    # the Python 3.9 pin is the only way an old requests stays in the lock
-    assert all(not p.startswith('requests==2.32') for p in pkgs)
+    assert 'PY39_PINS' not in APP                           # ops #2214: no Python 3.9 split any more
+    for p in pkgs:
+        name, ver = p.split('==')
+        assert (ver, '') in _lock_lines(name.replace('.', '-').lower() if name == 'ruamel.yaml' else name.lower()), p
 
 
-def test_relock_script_knows_the_python_3_9_pins_ops2199():
+def test_relock_script_has_no_python_3_9_split_ops2214():
     text = (ROOT / 'tools' / 'relock-mediamtx-editor-requirements.sh').read_text()
-    assert '_MEDIAMTX_EDITOR_PY39_PINS' in text
-    assert "python_full_version >= '3.10'" in text and "python_full_version < '3.10'" in text
+    assert 'PY39' not in text and '--python-version 3.10' in text

@@ -130,4 +130,6 @@ def test_startup_does_not_bring_the_folder_back_when_the_unit_is_gone():
 
 def test_redeploy_creates_the_folder_when_it_is_missing():
     src = ast.get_source_segment(APP, _func('_mediamtx_editor_install_pylib'))
-    assert 'if not os.path.isdir(_MEDIAMTX_EDITOR_PYLIB)' in src and '_makedirs_priv(_MEDIAMTX_EDITOR_PYLIB)' in src
+    # ops #2214: the target folder is `dest` (the live pylib by default, a staging folder for the python3.12 move)
+    assert 'if not os.path.isdir(dest)' in src and '_makedirs_priv(dest)' in src
+    assert 'dest = dest or _MEDIAMTX_EDITOR_PYLIB' in src

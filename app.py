@@ -58468,7 +58468,18 @@ def mediamtx_recovery(_try_guarded=False):
         # GH #330: a local unit deployed before Authentik never ran ensure_overlay.py, so the
         # next editor self-update undid this patch (port 5000 -> 502). The restart below
         # daemon-reloads it in.
+        _py_note = ''
+        _remote_switch_sh = ''
         if not (deploy_cfg.get('target_mode') == 'remote' and (deploy_cfg.get('remote', {}).get('host') or '').strip()):
+            # ops #2214: Rocky/RHEL 9 editor still on python 3.9 -> python3.12 (same helper as the
+            # console start); a failure leaves the 3.9 editor running and is said in the message.
+            try:
+                if _mediamtx_editor_target_python() != _mediamtx_editor_unit_python():
+                    _mres = _mediamtx_editor_migrate_python()
+                    if _mres.startswith(('skipped: ', 'rolled back: ')) and not _mres.startswith('skipped: no local'):
+                        _py_note = f' The web editor stays on Python 3.9: {_mres.split(": ", 1)[1]}.'
+            except Exception as _me:
+                _py_note = f' The web editor python move failed: {str(_me)[:100]}.'
             try:
                 _ut = _read_priv(_tp_unit) or ''
                 # ops #1400: the dash on ExecStartPre and the trusted-proxies line are set here, in
@@ -58486,6 +58497,9 @@ def mediamtx_recovery(_try_guarded=False):
         try:
             if deploy_cfg.get('target_mode') == 'remote' and (deploy_cfg.get('remote', {}).get('host') or '').strip():
                 deps_ok, deps_detail = _mediamtx_editor_remote_py_deps(deploy_cfg)
+                # ops #2214: chosen ON the remote host; switched only when its packages import there
+                if deps_ok:
+                    _remote_switch_sh = _mediamtx_editor_remote_switch_sh(_mediamtx_editor_remote_python(deploy_cfg))
             else:
                 deps_ok, deps_detail = _mediamtx_editor_ensure_py_deps()
         except Exception as _de:
@@ -58507,13 +58521,17 @@ def mediamtx_recovery(_try_guarded=False):
               f"if grep -q '^Environment={_MEDIAMTX_TRUSTED_PROXIES_KEY}=' {_tp_unit} 2>/dev/null; then "
               f"sed -i 's|^Environment={_MEDIAMTX_TRUSTED_PROXIES_KEY}=.*|{_tp_line}|' {_tp_unit}; "
               f"else sed -i '/^\\[Service\\]/a {_tp_line}' {_tp_unit} 2>/dev/null; fi; "
-              + _mediamtx_admin_groups_remote_sh(_tp_unit, settings))
+              + _mediamtx_admin_groups_remote_sh(_tp_unit, settings) + _remote_switch_sh)
              if _is_remote else '') +
             'systemctl daemon-reload 2>/dev/null; systemctl restart mediamtx-webeditor 2>/dev/null; true'
         )
         ok_run, out = _module_run_root(deploy_cfg, cmd, timeout=25)   # ops #890: mv/sed/systemctl need root
         if not ok_run:
             return jsonify({'error': 'Failed to install or restart web editor', 'detail': (out or '')[:500]}), 500
+        if _is_remote and _remote_switch_sh:
+            _why = _mediamtx_editor_remote_switch_finish(deploy_cfg)
+            if _why:
+                _py_note = f' The web editor stays on Python 3.9: {_why}.'
         # Check if web editor actually came up
         ok_check, check_out = _module_run(deploy_cfg, 'systemctl is-active mediamtx-webeditor 2>/dev/null', timeout=10)
         active = ok_check and (check_out or '').strip() == 'active'
@@ -58543,6 +58561,7 @@ def mediamtx_recovery(_try_guarded=False):
                      'the release this console ships. ' + (_note or ''))
         if _note:
             msg = (_note + msg).strip()
+        msg += _py_note
         if _guarded or (_restart_after and 'mediamtx' not in _restart_after):
             # ops #1387: nothing in the folder needed writing, so MediaMTX itself was left alone.
             # ops #1877: and when something did, only the web editor stops; MediaMTX keeps running.
@@ -59751,6 +59770,10 @@ _MEDIAMTX_REMOTE_DEPS_SH = (
     '$S dnf config-manager --set-enabled crb >/dev/null 2>&1 || '
     '$S dnf config-manager --set-enabled powertools >/dev/null 2>&1; '
     '$S dnf install -y wget tar curl openssl python3 python3-pip git 2>&1 || exit 1; '
+    # ops #2214: the editor needs python 3.10+ (one lock for every OS); Rocky/RHEL 9 has 3.9 as python3.
+    # A missing python3.12 does not stop MediaMTX itself: the editor step below names it.
+    '/usr/bin/python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>/dev/null || '
+    '$S dnf install -y python3.12 python3.12-pip 2>&1 || echo "INFRATAK-PY312-MISSING"; '
     '$S dnf install -y "https://download1.rpmfusion.org/free/el/rpmfusion-free-release-$EL.noarch.rpm" >/dev/null 2>&1; '
     '$S dnf install -y ffmpeg >/dev/null 2>&1 || $S dnf install -y ffmpeg-free >/dev/null 2>&1 || '
     'echo "INFRATAK-FFMPEG-MISSING"; '
@@ -59832,6 +59855,9 @@ def _run_mediamtx_deploy_remote(settings, deploy_cfg, plog):
         mediamtx_deploy_status.update({'running': False, 'error': True})
         return
     plog("✓ Dependencies installed")
+    if 'INFRATAK-PY312-MISSING' in (out or ''):
+        plog("⚠ python3.12 could not be installed on the remote host (Rocky/RHEL 9 AppStream): "
+             "the web editor needs it; MediaMTX itself is not affected")
     if 'INFRATAK-FFMPEG-MISSING' in (out or ''):
         plog("⚠ ffmpeg unavailable on the remote host — MediaMTX streaming OK, but recording / "
              "MP4 download / test stream need ffmpeg (RPM Fusion repo unreachable?)")
@@ -60178,7 +60204,9 @@ paths:
     else:
         plog("⚠ Could not copy the editor's pre-start script to the remote host: Patch web editor adds it later")
     _prestart_line = (_MEDIAMTX_EDITOR_PRESTART + '\n') if _ov_staged else ''
-    editor_svc = f"[Unit]\nDescription=MediaMTX Web Configuration Editor\nAfter=network.target mediamtx.service\n\n[Service]\nType=simple\n{_prestart_line}ExecStart=/usr/bin/python3 /opt/mediamtx-webeditor/mediamtx_config_editor.py\nWorkingDirectory=/opt/mediamtx-webeditor\nEnvironment=PORT=5080\n{_MEDIAMTX_EDITOR_REMOTE_ENV}\nEnvironment=MEDIAMTX_API_URL=http://127.0.0.1:9898\n{ldap_env_lines}Restart=always\nRestartSec=5\nUser=takwerx\n\n[Install]\nWantedBy=multi-user.target\n"
+    # ops #2214: the interpreter is chosen on the remote host (its python3 version), not on this console box.
+    _editor_interp = _mediamtx_editor_remote_python(deploy_cfg)
+    editor_svc = f"[Unit]\nDescription=MediaMTX Web Configuration Editor\nAfter=network.target mediamtx.service\n\n[Service]\nType=simple\n{_prestart_line}{_mediamtx_editor_exec_line(_editor_interp)}\nWorkingDirectory=/opt/mediamtx-webeditor\nEnvironment=PORT=5080\n{_MEDIAMTX_EDITOR_REMOTE_ENV}\nEnvironment=MEDIAMTX_API_URL=http://127.0.0.1:9898\n{ldap_env_lines}Restart=always\nRestartSec=5\nUser=takwerx\n\n[Install]\nWantedBy=multi-user.target\n"
     if remote_secret_env:
         # 0600 mkstemp here; scp carries the mode to the remote /tmp copy, and install
         # puts it in place root:root 600 before the unit that reads it.
@@ -60449,6 +60477,17 @@ def run_mediamtx_deploy():
                 plog(f"✗ dnf install failed: {(out or '')[-200:]}")
                 mediamtx_deploy_status.update({'running': False, 'error': True})
                 return
+            # ops #2214: Rocky/RHEL 9 has python 3.9 as python3; the editor's lock needs 3.10+, so the
+            # editor runs on python3.12 (AppStream), as the standalone installer already does.
+            if (_mediamtx_editor_target_python() != _MEDIAMTX_EDITOR_PY_SYSTEM
+                    and not _mediamtx_editor_python_installed(_MEDIAMTX_EDITOR_PY312)):
+                _p_ok, _p_out = _pkg_install(list(_MEDIAMTX_EDITOR_PY312_PKGS), log_fn=plog, timeout=900)
+                if not (_p_ok and _mediamtx_editor_python_installed(_MEDIAMTX_EDITOR_PY312)):
+                    plog(f"✗ python3.12 could not be installed (the web editor needs Python 3.10+ and "
+                         f"this host has {_mediamtx_editor_py_version(_MEDIAMTX_EDITOR_PY_SYSTEM) or '?'}): "
+                         f"{((_p_out or '').strip().splitlines()[-1:] or ['no output'])[0][:160]}")
+                    mediamtx_deploy_status.update({'running': False, 'error': True})
+                    return
             # ffmpeg: required for recording, the MP4-download conversion, and the
             # test stream. RHEL/EPEL only ship `ffmpeg-free` (NO libx264/libx265);
             # full ffmpeg matching the Ubuntu apt build lives in RPM Fusion. Add the
@@ -60476,13 +60515,15 @@ def run_mediamtx_deploy():
                 mediamtx_deploy_status.update({'running': False, 'error': True})
                 return
         plog("✓ Dependencies installed (wget, ffmpeg, python3)")
+        # ops #2214: the interpreter the editor unit, its packages and its import checks all use
+        _editor_interp_l = _mediamtx_editor_target_python()
 
         # Install Python packages (try with --break-system-packages for newer pip, else without).
         # ops #202: certifi -U on every deploy — pip pulls it in once with requests and nothing
         # upgrades it after, so the host python kept roots the OS had since removed.
         plog("  Installing Python packages...")
         # GH #330: this said ✓ whatever pip did. Step 5 retries and checks the import as the editor.
-        _s1_ok, _s1_out = _mediamtx_editor_install_py_deps()
+        _s1_ok, _s1_out = _mediamtx_editor_install_py_deps(py=_editor_interp_l)
         if _s1_ok:
             plog("✓ Python packages installed")
         else:
@@ -61016,7 +61057,7 @@ After=network.target mediamtx.service
 
 [Service]
 Type=simple
-{exec_start_pre}ExecStart=/usr/bin/python3 /opt/mediamtx-webeditor/mediamtx_config_editor.py
+{exec_start_pre}{_mediamtx_editor_exec_line(_editor_interp_l)}
 WorkingDirectory=/opt/mediamtx-webeditor
 Environment=PORT=5080
 Environment=MEDIAMTX_API_URL=http://127.0.0.1:9898
@@ -61043,8 +61084,8 @@ WantedBy=multi-user.target
         _editor_deps_err = None
         if os.path.exists(editor_file):
             if not _mediamtx_editor_uses_pylib():
-                _mediamtx_editor_install_py_deps()
-            _ok_deps, _deps_detail = _mediamtx_editor_ensure_py_deps()
+                _mediamtx_editor_install_py_deps(py=_editor_interp_l)
+            _ok_deps, _deps_detail = _mediamtx_editor_ensure_py_deps(py=_editor_interp_l)
             if not _ok_deps:
                 _editor_deps_err = _deps_detail
                 plog(f"  ✗ Web editor Python packages ({', '.join(_MEDIAMTX_EDITOR_PY_PKGS)}) could not be installed: {_deps_detail}")
@@ -133771,7 +133812,7 @@ def _upgrade_mediamtx_pylib_certifi(_log):
     # ops #1872 (deliberately NOT hash-locked): this is ops #202's safety net. Its whole job is to move the
     # editor's certifi to the newest release when the one installed still trusts a root the OS vendors
     # removed, so a pin here would defeat it. Every other editor package comes from the locked file.
-    r = subprocess.run(['/usr/bin/python3', '-m', 'pip', 'install', '--target', _MEDIAMTX_EDITOR_PYLIB,
+    r = subprocess.run([_mediamtx_editor_unit_python(), '-m', 'pip', 'install', '--target', _MEDIAMTX_EDITOR_PYLIB,
                         '--upgrade', 'certifi'], capture_output=True, text=True, timeout=600,
                        env=dict(os.environ, PYTHONNOUSERSITE='1', PIP_DISABLE_PIP_VERSION_CHECK='1'))
     left = match(bundle)
@@ -137422,6 +137463,16 @@ def _startup_converge_mediamtx_own_account():
     """ops #643 on console start: MediaMTX + its editor off the console's account. In a
     thread — the editor's packages may need pip, and an offline box must not slow boot."""
     def _run():
+        # ops #2214: the editor's Python first (python3.12 on Rocky/RHEL 9), so the packages the
+        # account move checks and installs are the ones its interpreter will run.
+        try:
+            _py = _mediamtx_editor_migrate_python()
+        except Exception as e:
+            _py = f'error: {str(e)[:100]}'
+        if _py == 'migrated':
+            print('Startup migration: ✓ MediaMTX web editor now runs on python3.12 (ops #2214)', flush=True)
+        elif _py != 'already' and not _py.startswith('skipped: no local'):
+            print(f'Startup migration: ⚠ MediaMTX web editor python move — {_py} (ops #2214)', flush=True)
         try:
             res = _mediamtx_move_to_own_account()
         except Exception as e:
@@ -142106,13 +142157,11 @@ def _mediamtx_editor_grant_journal_access():
 # after the Python version, so an Ubuntu 22.04 -> 24.04 upgrade (3.10 -> 3.12) leaves the
 # editor unable to import Flask and it never starts. One package list and one installer for
 # deploy, Patch, the remote deploy and the heal below.
-# ops #637: exact versions, so every box gets the same packages. requests 2.33+ and urllib3 2.7+ need
-# Python 3.10, but Rocky/RHEL 9 runs the editor on Python 3.9. So the lock holds two requests pins: the one
-# below for Python 3.10 and up, and the one in _MEDIAMTX_EDITOR_PY39_PINS for Python 3.9 (2.32.5 is the
-# newest that runs there, ops #2199). The relock script writes both with markers. Bump together, after a
-# deploy on Ubuntu and Rocky.
+# ops #637: exact versions, so every box gets the same packages. One lock serves every OS (ops #2214): the
+# editor runs on Python 3.10 or newer everywhere. Rocky/RHEL 9's own python3 is 3.9, so there the editor runs on
+# python3.12 from AppStream instead (_mediamtx_editor_target_python), as the standalone installer does (ops #1030).
+# Bump together, after a deploy on Ubuntu and Rocky.
 _MEDIAMTX_EDITOR_PY_PKGS = ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.33.0', 'psutil==7.2.2')
-_MEDIAMTX_EDITOR_PY39_PINS = ('requests==2.32.5',)
 # ops #202: certifi is moved forward on every install so the host python drops roots the OS removed;
 # since ops #637 that means a named version, raised on purpose when a root is distrusted.
 _MEDIAMTX_EDITOR_CERTIFI = 'certifi==2026.10.23'
@@ -142144,6 +142193,52 @@ _MEDIAMTX_SERVICE_UNIT = '/etc/systemd/system/mediamtx.service'
 _MEDIAMTX_CONF_BACKUPS = '/usr/local/etc/mediamtx_backups'
 _MEDIAMTX_EDITOR_ENV = (('TAKWERX_BROKER_SOCKET', _MEDIAMTX_BROKER_SOCKET),
                         ('PYTHONPATH', _MEDIAMTX_EDITOR_PYLIB))
+
+
+# ops #2214: the editor runs on Python 3.10 or newer on every OS. Rocky/RHEL 9's own python3 is 3.9, so
+# there it runs on python3.12 from AppStream (the standalone installer does the same, ops #1030).
+_MEDIAMTX_EDITOR_PY_SYSTEM = '/usr/bin/python3'
+_MEDIAMTX_EDITOR_PY312 = '/usr/bin/python3.12'
+_MEDIAMTX_EDITOR_PY312_PKGS = ('python3.12', 'python3.12-pip')
+_MEDIAMTX_EDITOR_PY_MIN = (3, 10)
+_MEDIAMTX_EDITOR_PY_LOCK = threading.Lock()     # the migration and the heal never run at once
+
+
+def _mediamtx_editor_py_version(py=_MEDIAMTX_EDITOR_PY_SYSTEM):
+    """(major, minor) of interpreter `py`, or None when it is missing or does not run."""
+    try:
+        r = subprocess.run([py, '-c', 'import sys;print("%d.%d" % sys.version_info[:2])'],
+                           capture_output=True, text=True, timeout=15)
+        a, b = (r.stdout or '').strip().split('.')
+        return int(a), int(b)
+    except Exception:
+        return None
+
+
+def _mediamtx_editor_target_python():
+    """The interpreter the editor should run on this box: /usr/bin/python3.12 when the system
+    python3 is older than 3.10 (Rocky/RHEL 9: 3.9), else /usr/bin/python3 (Ubuntu, Debian, ARM).
+    Only names the path; _mediamtx_editor_migrate_python installs it."""
+    v = _mediamtx_editor_py_version(_MEDIAMTX_EDITOR_PY_SYSTEM)
+    if v is not None and v < _MEDIAMTX_EDITOR_PY_MIN:
+        return _MEDIAMTX_EDITOR_PY312
+    return _MEDIAMTX_EDITOR_PY_SYSTEM
+
+
+def _mediamtx_editor_unit_python(unit_txt=None):
+    """The interpreter the installed editor unit runs (its ExecStart=). `/usr/bin/python3` when
+    there is no unit or no ExecStart we know. Every install and import check uses this, so the
+    packages always go where the running editor looks."""
+    try:
+        txt = unit_txt if unit_txt is not None else (_read_priv(_MEDIAMTX_EDITOR_UNIT) or '')
+    except Exception:
+        txt = ''
+    m = re.search(r'(?m)^ExecStart=(/usr/bin/python3(?:\.\d+)?)[ \t]', txt or '')
+    return m.group(1) if m else _MEDIAMTX_EDITOR_PY_SYSTEM
+
+
+def _mediamtx_editor_exec_line(py):
+    return f'ExecStart={py} {_MEDIAMTX_EDITOR_SRC}'
 
 
 def _mediamtx_account_ready():
@@ -142403,66 +142498,77 @@ def _mediamtx_editor_reclaim(plog=None, stop_mediamtx=True):
     return stopped
 
 
-def _mediamtx_editor_relabel_pylib():
+def _mediamtx_editor_relabel_pylib(path=None):
     """ops #1400: give the editor's package folder the SELinux label the policy says it
     has. `pip --target` builds each wheel in /tmp and moves it, so the compiled files
     (markupsafe's `_speedups*.so`) keep the `tmp_t` label; the console's check then
     `execute`s them as `tmp_t` and the kernel logs a denial on every run (a refusal once the
     console's domain enforces). `restorecon` sets the policy default (`usr_t`). RHEL with
     SELinux on only; best effort, never raises. True when restorecon ran clean."""
-    if _distro_family() != 'rhel' or not os.path.isdir(_MEDIAMTX_EDITOR_PYLIB):
+    path = path or _MEDIAMTX_EDITOR_PYLIB
+    if _distro_family() != 'rhel' or not os.path.isdir(path):
         return False
     try:
         if (subprocess.run(['getenforce'], capture_output=True, text=True,
                            timeout=10).stdout or '').strip() in ('', 'Disabled'):
             return False
-        r = subprocess.run(_sudo_wrap(['restorecon', '-R', _MEDIAMTX_EDITOR_PYLIB]),
+        r = subprocess.run(_sudo_wrap(['restorecon', '-R', path]),
                            capture_output=True, timeout=120)
         return r.returncode == 0
     except Exception:
         return False
 
 
-def _mediamtx_editor_pylib_ok():
+def _mediamtx_editor_pylib_ok(py=None, path=None):
     """True when the editor's packages import from _MEDIAMTX_EDITOR_PYLIB with nothing else:
     no user site, no HOME, the console's own environment left out. The dir is the console's
     and world-readable, so the console's answer is the editor's answer.
 
     ops #1400: the files get their policy label first (see _mediamtx_editor_relabel_pylib), so
     the check never loads a `tmp_t` file, on a fresh install or on a box that kept the label
-    from an older install."""
-    if not os.path.isdir(_MEDIAMTX_EDITOR_PYLIB):
+    from an older install.
+
+    ops #2214: `py` is the interpreter to try (the editor unit's own by default); `path` a staging
+    dir to check before it takes the place of _MEDIAMTX_EDITOR_PYLIB."""
+    path = path or _MEDIAMTX_EDITOR_PYLIB
+    py = py or _mediamtx_editor_unit_python()
+    if not os.path.isdir(path):
         return False
-    _mediamtx_editor_relabel_pylib()
+    _mediamtx_editor_relabel_pylib(path)
     try:
-        r = subprocess.run(['/usr/bin/python3', '-s', '-c', _MEDIAMTX_EDITOR_PY_IMPORTS],
+        r = subprocess.run([py, '-s', '-c', _MEDIAMTX_EDITOR_PY_IMPORTS],
                            capture_output=True, text=True, timeout=30,
                            env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/nonexistent',
-                                'PYTHONPATH': _MEDIAMTX_EDITOR_PYLIB})
+                                'PYTHONPATH': path})
         return r.returncode == 0
     except Exception:
         return False
 
 
-def _mediamtx_editor_install_pylib(timeout=240):
+def _mediamtx_editor_install_pylib(timeout=240, py=None, dest=None):
     """(ok, output) — install the editor's packages into _MEDIAMTX_EDITOR_PYLIB with
     `pip --target` (PEP 668 does not apply to a target dir; it never touches the system
     site or anyone's HOME). The dir is created root-side once and then OWNED BY THE CONSOLE,
-    never by the editor: the console writes it and the editor only reads it."""
+    never by the editor: the console writes it and the editor only reads it.
+
+    ops #2214: `py` is the interpreter that runs pip (the editor unit's own by default); `dest` a
+    staging dir instead of _MEDIAMTX_EDITOR_PYLIB (the Python migration swaps it in later)."""
+    dest = dest or _MEDIAMTX_EDITOR_PYLIB
+    py = py or _mediamtx_editor_unit_python()
     try:
-        if not os.path.isdir(_MEDIAMTX_EDITOR_PYLIB):
-            _makedirs_priv(_MEDIAMTX_EDITOR_PYLIB)
+        if not os.path.isdir(dest):
+            _makedirs_priv(dest)
         if os.geteuid() != 0:
-            subprocess.run(_sudo_wrap(['chown', '-R', 'takwerx:takwerx', _MEDIAMTX_EDITOR_PYLIB]),
+            subprocess.run(_sudo_wrap(['chown', '-R', 'takwerx:takwerx', dest]),
                            capture_output=True, timeout=60)
-        subprocess.run(_sudo_wrap(['chmod', '755', _MEDIAMTX_EDITOR_PYLIB]),
+        subprocess.run(_sudo_wrap(['chmod', '755', dest]),
                        capture_output=True, timeout=30)
         env = dict(os.environ, PYTHONNOUSERSITE='1', PIP_DISABLE_PIP_VERSION_CHECK='1')
-        r = subprocess.run(['/usr/bin/python3', '-m', 'pip', 'install', '--target', _MEDIAMTX_EDITOR_PYLIB,
+        r = subprocess.run([py, '-m', 'pip', 'install', '--target', dest,
                             '--upgrade', '--require-hashes', '-r', _MEDIAMTX_EDITOR_LOCK],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                            timeout=timeout, env=env)
-        subprocess.run(['chmod', '-R', 'u+rwX,go+rX,go-w', _MEDIAMTX_EDITOR_PYLIB],
+        subprocess.run(['chmod', '-R', 'u+rwX,go+rX,go-w', dest],
                        capture_output=True, timeout=60)
         return r.returncode == 0, (r.stdout or '')
     except Exception as e:
@@ -142477,7 +142583,7 @@ def _mediamtx_editor_uses_pylib():
         return False
 
 
-def _mediamtx_editor_install_py_deps(timeout=120):
+def _mediamtx_editor_install_py_deps(timeout=120, py=None):
     """(ok, output) — `pip3 install … --break-system-packages` (PEP 668 on 24.04 / Debian 12),
     retried without the flag on an older pip that does not know it. Runs as the console
     process, exactly as the deploy always has: as root that is the system site, as the
@@ -142491,7 +142597,12 @@ def _mediamtx_editor_install_py_deps(timeout=120):
     distro's python3-blinker 1.7 (pulled in by software-properties-common via oauthlib) has
     no RECORD file, so pip stops with "Cannot uninstall blinker … installed by debian" and
     installs NOTHING. Retry with --ignore-installed: pip writes its copy to /usr/local, which
-    shadows /usr/lib/python3/dist-packages, and leaves the apt one alone."""
+    shadows /usr/lib/python3/dist-packages, and leaves the apt one alone.
+
+    ops #2214: `py` is the interpreter whose site gets the packages (the editor unit's own by
+    default). The system python3 keeps `pip3`, so Ubuntu runs exactly the command it always did;
+    any other interpreter (python3.12 on Rocky/RHEL 9) runs `<py> -m pip`."""
+    py = py or _mediamtx_editor_unit_python()
     env = dict(os.environ)
     if os.geteuid() == 0:
         env['PYTHONNOUSERSITE'] = '1'
@@ -142506,7 +142617,8 @@ def _mediamtx_editor_install_py_deps(timeout=120):
 
     # ops #1872: the hash-locked file (the four pins, certifi at _MEDIAMTX_EDITOR_CERTIFI and what they
     # pull in). ops #202's "certifi on every install" is part of it: the file names the certifi version.
-    base = ['pip3', 'install', '--require-hashes', '-r', _MEDIAMTX_EDITOR_LOCK]
+    pip = ['pip3'] if py == _MEDIAMTX_EDITOR_PY_SYSTEM else [py, '-m', 'pip']
+    base = pip + ['install', '--require-hashes', '-r', _MEDIAMTX_EDITOR_LOCK]
     r = _pip(base + ['--break-system-packages'])
     if r.returncode != 0 and 'no such option' in (r.stdout or ''):
         r = _pip(base)
@@ -142527,7 +142639,7 @@ def _mediamtx_editor_home():
         return None
 
 
-def _mediamtx_editor_python_ok():
+def _mediamtx_editor_python_ok(py=None):
     """True when the editor can import its packages the way it actually runs: as takwerx,
     with the HOME systemd gives it, and nothing from the console's environment.
 
@@ -142537,14 +142649,16 @@ def _mediamtx_editor_python_ok():
     the heal never ran, and the editor crash-looped on `No module named 'flask'`.
     Unknown -> True: never "heal" on a guess.
 
-    ops #643: an editor on its own account imports from _MEDIAMTX_EDITOR_PYLIB only."""
+    ops #643: an editor on its own account imports from _MEDIAMTX_EDITOR_PYLIB only.
+    ops #2214: `py` is the interpreter to try (the editor unit's own by default)."""
+    py = py or _mediamtx_editor_unit_python()
     if _mediamtx_editor_uses_pylib():
-        return _mediamtx_editor_pylib_ok()
+        return _mediamtx_editor_pylib_ok(py)
     try:
         home = _mediamtx_editor_home()
         if not home:
             return True
-        argv = ['/usr/bin/python3', '-c', _MEDIAMTX_EDITOR_PY_IMPORTS]
+        argv = [py, '-c', _MEDIAMTX_EDITOR_PY_IMPORTS]
         # sbin too: runuser lives in /usr/sbin, and subprocess looks argv[0] up in THIS PATH.
         # Without it the root check raised FileNotFoundError -> "unknown" -> True, every time.
         env = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': home}
@@ -142593,31 +142707,57 @@ def _mediamtx_editor_pin_home():
         return False
 
 
-def _mediamtx_editor_ensure_py_deps():
+def _mediamtx_editor_ensure_py_deps(py=None):
     """(ok, detail) — leave the editor able to import its packages as it runs. Shared by the
-    deploy, Patch web editor and the startup heal. Does not restart the editor."""
+    deploy, Patch web editor and the startup heal. Does not restart the editor.
+    ops #2214: `py` is the interpreter to prepare (the editor unit's own by default; the deploy
+    passes the one it is about to write into the unit)."""
+    py = py or _mediamtx_editor_unit_python()
     if _mediamtx_editor_uses_pylib():           # ops #643: its own account, its own dir
-        if _mediamtx_editor_pylib_ok():
+        if _mediamtx_editor_pylib_ok(py):
             return True, 'already importable'
-        ok, out = _mediamtx_editor_install_pylib()
-        if _mediamtx_editor_pylib_ok():
+        ok, out = _mediamtx_editor_install_pylib(py=py)
+        if _mediamtx_editor_pylib_ok(py):
             return True, 'packages reinstalled'
         tail = (out or '').strip().splitlines()[-1:] or ['no output']
         return False, (tail[0][:200] if not ok else 'installed, but the editor still cannot import them')
-    if _mediamtx_editor_python_ok():
+    if _mediamtx_editor_python_ok(py):
         return True, 'already importable'
-    if _mediamtx_editor_pin_home() and _mediamtx_editor_python_ok():
+    if _mediamtx_editor_pin_home() and _mediamtx_editor_python_ok(py):
         return True, "editor now uses the console's HOME, where its packages are"
-    ok, out = _mediamtx_editor_install_py_deps()
-    if _mediamtx_editor_python_ok():
+    ok, out = _mediamtx_editor_install_py_deps(py=py)
+    if _mediamtx_editor_python_ok(py):
         return True, 'packages reinstalled'
     tail = (out or '').strip().splitlines()[-1:] or ['no output']
     return False, (tail[0][:200] if not ok else 'installed, but the editor still cannot import them')
 
 
+# ops #2214: the remote host picks its own editor python from its OWN `python3 --version`: a console on
+# Ubuntu with a Rocky 9 remote host must use python3.12 there, and the reverse must not. Shell form
+# of _mediamtx_editor_target_python(); it sets `_py`.
+_MEDIAMTX_EDITOR_REMOTE_PICK_SH = (
+    f'_py={_MEDIAMTX_EDITOR_PY_SYSTEM}; '
+    f'{_MEDIAMTX_EDITOR_PY_SYSTEM} -c "import sys; sys.exit(0 if sys.version_info >= '
+    f'({_MEDIAMTX_EDITOR_PY_MIN[0]}, {_MEDIAMTX_EDITOR_PY_MIN[1]}) else 1)" 2>/dev/null '
+    f'|| _py={_MEDIAMTX_EDITOR_PY312}; ')
+
 # Remote MediaMTX: the SSH user is root, so the same /root/.local trap applies.
-_MEDIAMTX_EDITOR_REMOTE_IMPORT_CHECK = (f'runuser -u {_MEDIAMTX_EDITOR_USER} -- /usr/bin/python3 -c '
+_MEDIAMTX_EDITOR_REMOTE_IMPORT_CHECK = (_MEDIAMTX_EDITOR_REMOTE_PICK_SH
+                                        + f'runuser -u {_MEDIAMTX_EDITOR_USER} -- "$_py" -c '
                                         + shlex.quote(_MEDIAMTX_EDITOR_PY_IMPORTS) + ' 2>&1')
+
+_MEDIAMTX_EDITOR_PY_PATH_RE = re.compile(r'^/usr/bin/python3(?:\.\d+)?$')
+
+
+def _mediamtx_editor_remote_python(deploy_cfg):
+    """The interpreter the editor must use ON the remote host (see _MEDIAMTX_EDITOR_REMOTE_PICK_SH).
+    Falls back to the system python3 when the host does not answer: the unit text stays as before."""
+    try:
+        ok, out = _module_run(deploy_cfg, _MEDIAMTX_EDITOR_REMOTE_PICK_SH + 'echo "$_py"', timeout=20)
+    except Exception:
+        return _MEDIAMTX_EDITOR_PY_SYSTEM
+    last = ((out or '').strip().splitlines() or [''])[-1].strip()
+    return last if ok and _MEDIAMTX_EDITOR_PY_PATH_RE.match(last) else _MEDIAMTX_EDITOR_PY_SYSTEM
 
 
 def _mediamtx_editor_remote_py_deps(deploy_cfg):
@@ -142632,23 +142772,231 @@ def _mediamtx_editor_remote_py_deps(deploy_cfg):
         return False, f'editor lock file missing: {str(e)[:120]}'
 
     def _pip(flag):
-        # Same apt-owned-blinker retry as the local install (GH #330).
-        return (f'export PYTHONNOUSERSITE=1; _lk=$(mktemp) || exit 1; '
+        # Same apt-owned-blinker retry as the local install (GH #330). `pip3` stays the installer on a
+        # remote system python3 (no change there); python3.12 is installed from AppStream when absent.
+        return (_MEDIAMTX_EDITOR_REMOTE_PICK_SH +
+                f'if [ "$_py" != {_MEDIAMTX_EDITOR_PY_SYSTEM} ] && [ ! -x "$_py" ]; then '
+                f'dnf install -y {" ".join(_MEDIAMTX_EDITOR_PY312_PKGS)} 2>&1 || exit 1; fi; '
+                f'_pp=pip3; [ "$_py" = {_MEDIAMTX_EDITOR_PY_SYSTEM} ] || _pp="$_py -m pip"; '
+                f'export PYTHONNOUSERSITE=1; _lk=$(mktemp) || exit 1; '
                 f'echo {_lock_b64} | base64 -d > "$_lk"; '
-                f'_pi() {{ o=$(pip3 install --require-hashes -r "$_lk" {flag} 2>&1); rc=$?; '
+                f'_pi() {{ o=$($_pp install --require-hashes -r "$_lk" {flag} 2>&1); rc=$?; '
                 f'echo "$o"; if [ $rc -ne 0 ] && echo "$o" | grep -q {shlex.quote(_MEDIAMTX_PIP_DISTRO_OWNED)}; '
-                f'then pip3 install --require-hashes -r "$_lk" {flag} --ignore-installed 2>&1; rc=$?; fi; return $rc; }}; '
+                f'then $_pp install --require-hashes -r "$_lk" {flag} --ignore-installed 2>&1; rc=$?; fi; return $rc; }}; '
                 f'_pi; _rc=$?; rm -f "$_lk"; [ $_rc -eq 0 ]')
 
     # ops #890: pip installs system-wide and `runuser` both need root (`sudo -n` for a non-root SSH user)
-    ok, out = _module_run_root(deploy_cfg, _pip('--break-system-packages'), timeout=240)
+    ok, out = _module_run_root(deploy_cfg, _pip('--break-system-packages'), timeout=900)
     if not ok and 'no such option' in (out or ''):
-        ok, out = _module_run_root(deploy_cfg, _pip(''), timeout=240)
+        ok, out = _module_run_root(deploy_cfg, _pip(''), timeout=900)
     chk, chk_out = _module_run_root(deploy_cfg, _MEDIAMTX_EDITOR_REMOTE_IMPORT_CHECK, timeout=30)
     if chk:
         return True, out
     tail = ((chk_out or '') if ok else (out or '')).strip().splitlines()[-1:] or ['no output']
     return False, tail[0][:200]
+
+
+def _mediamtx_editor_remote_switch_sh(py):
+    """Shell for a remote host: point the unit at `py` when it holds the exact line this console wrote
+    (`ExecStart=/usr/bin/python3 <editor>`), after saving the unit. Empty for the system python3."""
+    if py == _MEDIAMTX_EDITOR_PY_SYSTEM or not _MEDIAMTX_EDITOR_PY_PATH_RE.match(py or ''):
+        return ''
+    u = _MEDIAMTX_EDITOR_UNIT
+    old = _mediamtx_editor_exec_line(_MEDIAMTX_EDITOR_PY_SYSTEM)
+    return (f'if grep -qxF {shlex.quote(old)} {u} 2>/dev/null; then cp -p {u} {u}.py39bak && '
+            f"sed -i 's|^ExecStart={_MEDIAMTX_EDITOR_PY_SYSTEM} |ExecStart={py} |' {u}; fi; ")
+
+
+def _mediamtx_editor_remote_switch_finish(deploy_cfg):
+    """After the restart: keep a switched remote unit only when the editor is active and answers on
+    port 5080; otherwise put the saved unit back and restart. Returns '' (fine, or nothing was
+    switched) or the reason the old unit is back."""
+    u = _MEDIAMTX_EDITOR_UNIT
+    cmd = (f'[ -f {u}.py39bak ] || exit 0; '
+           '_l() { if command -v ss >/dev/null 2>&1; then ss -ltn 2>/dev/null | grep -q ":5080 "; else return 0; fi; }; '
+           'sleep 2; ok=0; for i in $(seq 30); do '
+           'if systemctl is-active mediamtx-webeditor >/dev/null 2>&1 && _l; then ok=1; break; fi; sleep 1; done; '
+           f'if [ $ok = 1 ]; then rm -f {u}.py39bak; exit 0; fi; '
+           f'mv -f {u}.py39bak {u}; systemctl daemon-reload; systemctl restart mediamtx-webeditor; exit 3')
+    try:
+        ok, out = _module_run_root(deploy_cfg, cmd, timeout=90)
+    except Exception as e:
+        return f'check failed: {str(e)[:100]}'
+    return '' if ok else 'the editor did not answer on port 5080, the old unit is back'
+
+
+# ops #2214: staging and backup live INSIDE the package dir, so no broker path or rule changes:
+# `.py312-stage` holds the new packages until they pass an import check; `.py39-old` holds the
+# old ones until the editor answers on the new interpreter. A name that starts with a dot is
+# never a Python package, so neither is importable.
+_MEDIAMTX_EDITOR_PYLIB_STAGE = _MEDIAMTX_EDITOR_PYLIB + '/.py312-stage'
+_MEDIAMTX_EDITOR_PYLIB_OLD = _MEDIAMTX_EDITOR_PYLIB + '/.py39-old'
+
+
+def _mediamtx_editor_pylib_names(path, skip=()):
+    try:
+        return sorted(e for e in os.listdir(path) if e not in skip)
+    except OSError:
+        return []
+
+
+def _mediamtx_editor_pylib_move(names, src_dir, dst_dir):
+    """mv each of `names` from src_dir into dst_dir. True on success (or nothing to move)."""
+    if not names:
+        return True
+    r = subprocess.run(_sudo_wrap(['mv', '-f'] + [os.path.join(src_dir, n) for n in names] + [dst_dir + '/']),
+                       capture_output=True, timeout=120)
+    return r.returncode == 0
+
+
+_MEDIAMTX_EDITOR_PYLIB_HIDDEN = ('.py312-stage', '.py39-old')
+
+
+def _mediamtx_editor_pylib_restore_old():
+    """Put the packages in `.py39-old` back as the package dir's content, drop everything else.
+    Idempotent: nothing to do when there is no `.py39-old`. Also the recovery after a console
+    stop in the middle of a swap. True when the dir is back as it was."""
+    if not os.path.isdir(_MEDIAMTX_EDITOR_PYLIB_OLD):
+        return True
+    for n in _mediamtx_editor_pylib_names(_MEDIAMTX_EDITOR_PYLIB, skip=('.py39-old',)):
+        subprocess.run(_sudo_wrap(['rm', '-rf', os.path.join(_MEDIAMTX_EDITOR_PYLIB, n)]),
+                       capture_output=True, timeout=120)
+    ok = _mediamtx_editor_pylib_move(_mediamtx_editor_pylib_names(_MEDIAMTX_EDITOR_PYLIB_OLD),
+                                     _MEDIAMTX_EDITOR_PYLIB_OLD, _MEDIAMTX_EDITOR_PYLIB)
+    if ok:
+        subprocess.run(_sudo_wrap(['rm', '-rf', _MEDIAMTX_EDITOR_PYLIB_OLD]), capture_output=True, timeout=60)
+    return ok
+
+
+def _mediamtx_editor_pylib_swap_in():
+    """Move the package dir's current content to `.py39-old` and the staged packages in.
+    True on success; on any failure the old content is back and this returns False."""
+    new = _mediamtx_editor_pylib_names(_MEDIAMTX_EDITOR_PYLIB_STAGE)
+    old = _mediamtx_editor_pylib_names(_MEDIAMTX_EDITOR_PYLIB, skip=_MEDIAMTX_EDITOR_PYLIB_HIDDEN)
+    if not new:
+        return False
+    subprocess.run(_sudo_wrap(['mkdir', '-p', _MEDIAMTX_EDITOR_PYLIB_OLD]), capture_output=True, timeout=30)
+    if (not _mediamtx_editor_pylib_move(old, _MEDIAMTX_EDITOR_PYLIB, _MEDIAMTX_EDITOR_PYLIB_OLD)
+            or not _mediamtx_editor_pylib_move(new, _MEDIAMTX_EDITOR_PYLIB_STAGE, _MEDIAMTX_EDITOR_PYLIB)):
+        _mediamtx_editor_pylib_restore_old()
+        return False
+    subprocess.run(_sudo_wrap(['rm', '-rf', _MEDIAMTX_EDITOR_PYLIB_STAGE]), capture_output=True, timeout=60)
+    return True
+
+
+def _mediamtx_editor_listening(wait_s=30, port=5080):
+    """True when something accepts a TCP connection on 127.0.0.1:`port` within `wait_s` seconds."""
+    end = time.time() + wait_s
+    while True:
+        try:
+            socket.create_connection(('127.0.0.1', port), timeout=2).close()
+            return True
+        except OSError:
+            if time.time() >= end:
+                return False
+            time.sleep(1)
+
+
+def _mediamtx_editor_python_installed(py):
+    """True when interpreter `py` runs and has pip (`py -m pip`)."""
+    if _mediamtx_editor_py_version(py) is None:
+        return False
+    try:
+        return subprocess.run([py, '-m', 'pip', '--version'], capture_output=True,
+                              timeout=30).returncode == 0
+    except Exception:
+        return False
+
+
+def _mediamtx_editor_migrate_python(log=None):
+    """ops #2214: move an installed local web editor from the system python3 to python3.12 on a
+    box where that python3 is older than 3.10 (Rocky/RHEL 9: 3.9). One lock serves every OS, and
+    its requests 2.33.0 / urllib3 2.8.0 do not run on 3.9.
+
+    Returns 'migrated', 'already', 'skipped: <why>' or 'rolled back: <why>'. Order, and every
+    step stops with the old editor still running:
+      1. only the exact unit line we wrote (`ExecStart=/usr/bin/python3 <editor>`); a unit with
+         its own ExecStart (venv, other python) is left alone
+      2. python3.12 + pip from AppStream through _pkg_install
+      3. packages for python3.12 go to a staging place (pylib) or python3.12's own site, and must
+         import there
+      4. only then: the unit changes, the editor restarts, and must answer on 127.0.0.1:5080
+         (when it did before). If it does not, the old unit and the old packages come back.
+    MediaMTX itself is never restarted."""
+    log = log or (lambda m: print(m, flush=True))
+    if not (os.path.exists(_MEDIAMTX_EDITOR_UNIT) and os.path.exists(_MEDIAMTX_EDITOR_SRC)):
+        return 'skipped: no local web editor'
+    target = _mediamtx_editor_target_python()
+    if target == _MEDIAMTX_EDITOR_PY_SYSTEM:
+        return 'already'
+    with _MEDIAMTX_EDITOR_PY_LOCK:
+        try:
+            old_txt = _read_priv(_MEDIAMTX_EDITOR_UNIT) or ''
+        except Exception as e:
+            return f'skipped: cannot read the editor unit: {str(e)[:100]}'
+        if _mediamtx_editor_unit_python(old_txt) == target:
+            _mediamtx_editor_pylib_restore_old()        # a stop in the middle of an earlier swap
+            return 'already'
+        old_line = _mediamtx_editor_exec_line(_MEDIAMTX_EDITOR_PY_SYSTEM)
+        if old_line not in old_txt.split('\n'):
+            return 'skipped: the editor unit has its own ExecStart (left alone)'
+        _mediamtx_editor_pylib_restore_old()            # the editor still runs 3.9: its packages come first
+        if not _mediamtx_editor_python_installed(target):
+            ok, out = _pkg_install(list(_MEDIAMTX_EDITOR_PY312_PKGS), timeout=900)
+            if not _mediamtx_editor_python_installed(target):
+                tail = ((out or '').strip().splitlines()[-1:] or ['no output'])[0][:160]
+                return f'skipped: {target} could not be installed ({tail})'
+        pylib = _mediamtx_editor_uses_pylib()
+        if pylib:
+            subprocess.run(_sudo_wrap(['rm', '-rf', _MEDIAMTX_EDITOR_PYLIB_STAGE]),
+                           capture_output=True, timeout=60)
+            ok, out = _mediamtx_editor_install_pylib(py=target, dest=_MEDIAMTX_EDITOR_PYLIB_STAGE)
+            if not _mediamtx_editor_pylib_ok(target, _MEDIAMTX_EDITOR_PYLIB_STAGE):
+                subprocess.run(_sudo_wrap(['rm', '-rf', _MEDIAMTX_EDITOR_PYLIB_STAGE]),
+                               capture_output=True, timeout=60)
+                tail = ((out or '').strip().splitlines()[-1:] or ['no output'])[0][:160]
+                return f'skipped: the editor packages do not install for {target} ({tail})'
+        else:
+            ok, detail = _mediamtx_editor_ensure_py_deps(py=target)
+            if not ok:
+                return f'skipped: the editor packages do not install for {target} ({detail})'
+        if pylib and not _mediamtx_editor_pylib_swap_in():
+            return 'skipped: the new packages could not be moved into place'
+        if pylib:
+            _mediamtx_editor_relabel_pylib()
+
+        def _svc(*a):
+            return subprocess.run(_sudo_wrap(['systemctl'] + list(a)), capture_output=True,
+                                  text=True, timeout=90)
+        was_active = (_svc('is-active', 'mediamtx-webeditor').stdout or '').strip() == 'active'
+        was_listening = was_active and _mediamtx_editor_listening(wait_s=0)
+        new_txt = old_txt.replace(old_line, _mediamtx_editor_exec_line(target), 1)
+
+        def _back(why):
+            _write_priv(_MEDIAMTX_EDITOR_UNIT, old_txt)
+            if pylib:
+                _mediamtx_editor_pylib_restore_old()
+            _svc('daemon-reload')
+            if was_active:
+                _svc('restart', 'mediamtx-webeditor')
+            return f'rolled back: {why}'
+        try:
+            _write_priv(_MEDIAMTX_EDITOR_UNIT, new_txt)
+            _svc('daemon-reload')
+            if was_active:
+                _svc('restart', 'mediamtx-webeditor')
+                time.sleep(2)
+                if (_svc('is-active', 'mediamtx-webeditor').stdout or '').strip() != 'active':
+                    return _back('the editor did not start on ' + target)
+                if was_listening and not _mediamtx_editor_listening(wait_s=30):
+                    return _back('the editor does not answer on port 5080 on ' + target)
+        except Exception as e:
+            return _back(f'error: {str(e)[:100]}')
+        if pylib:
+            subprocess.run(_sudo_wrap(['rm', '-rf', _MEDIAMTX_EDITOR_PYLIB_OLD]),
+                           capture_output=True, timeout=60)
+        log(f'  ✓ web editor now runs on {target}')
+        return 'migrated'
 
 
 def _startup_heal_mediamtx_editor_python():
@@ -142662,9 +143010,26 @@ def _startup_heal_mediamtx_editor_python():
         return False
 
     def _heal():
+        # ops #2214: on Rocky/RHEL 9 a unit still on python 3.9 moves to python3.12 first: the
+        # lock no longer installs on 3.9, so a plain reinstall there would fail.
         try:
-            pyver = subprocess.run(['/usr/bin/python3', '-c', 'import sys;print("%d.%d" % sys.version_info[:2])'],
-                                   capture_output=True, text=True, timeout=10).stdout.strip() or '?'
+            _mig = _mediamtx_editor_migrate_python()
+        except Exception as e:
+            _mig = f'error: {str(e)[:100]}'
+        if _mig == 'migrated':
+            print('Startup migration: ✓ MediaMTX web editor moved to python3.12 (ops #2214)', flush=True)
+            return
+        if _mig != 'already' and not _mig.startswith('skipped: no local'):
+            print(f'Startup migration: ⚠ MediaMTX web editor python move — {_mig} (ops #2214)', flush=True)
+        if _mediamtx_editor_python_ok():
+            return
+        with _MEDIAMTX_EDITOR_PY_LOCK:
+            _heal_locked()
+
+    def _heal_locked():
+        try:
+            _v = _mediamtx_editor_py_version(_mediamtx_editor_unit_python())
+            pyver = '%d.%d' % _v if _v else '?'
         except Exception:
             pyver = '?'
         print(f"Startup migration: MediaMTX web editor cannot import its packages on Python {pyver} "
