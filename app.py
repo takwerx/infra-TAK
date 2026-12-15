@@ -72440,7 +72440,7 @@ def _email_relay_problem(configured, postfix_state, queued, reasons, provider=''
                           'The provider said: ' + auth[-1][:200],
                 'fix': (
                     # ops #2235 (GH #1091): Brevo's 535 is nearly always the wrong kind of login.
-                    f'Open the {where}. Brevo needs the SMTP login (it looks like '
+                    f'Open the {where}. Brevo needs the SMTP login (it usually looks like '
                     'name@smtp-brevo.com) and an SMTP key from Brevo\'s SMTP page, not your '
                     'Brevo account email, account password or API key. Enter both in "Switch '
                     'Provider" (keep Brevo) and press Switch Provider. Stuck mail is sent '

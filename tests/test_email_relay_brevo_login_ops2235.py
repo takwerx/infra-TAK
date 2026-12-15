@@ -41,7 +41,7 @@ def _problem(provider):
 def test_brevo_535_names_the_smtp_login_and_key():
     p = _problem('brevo')
     assert p['kind'] == 'login'
-    assert 'smtp-brevo.com' in p['fix'] and 'SMTP key' in p['fix'] and 'API key' in p['fix']
+    assert re.search(r'usually looks like name@smtp-brevo\.com', p['fix']) and 'SMTP key' in p['fix'] and 'API key' in p['fix']
     assert 'Switch Provider' in p['fix']
     assert '535 5.7.8 Authentication failed' in p['detail']
 
