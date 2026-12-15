@@ -169,6 +169,7 @@ def box(tmp_path):
         (tmp_path / 'inspect').write_text(' '.join(fields) + '\n' if running else '')
 
     def age(name, secs):
+        state.mkdir(exist_ok=True)
         (state / name).write_text('%d\n' % (time.time() - secs))
 
     def clock(secs, started=STARTED, seen=None):

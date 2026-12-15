@@ -120,6 +120,7 @@ def box(tmp_path):
         return p.read_text() if p.exists() else ''
 
     def age(name, secs):
+        state.mkdir(exist_ok=True)
         (state / name).write_text('%d\n' % (time.time() - secs))
 
     tick.log, tick.age, tick.state = log, age, state
