@@ -382,7 +382,7 @@ if ! $RESYNCED; then
 fi
 
 touch "$ALERT_SENT_FILE"
-if timeout 6 bash -c "</dev/tcp/$DB_HOST/$DB_PORT" >/dev/null 2>&1; then
+if timeout 6 bash -c '</dev/tcp/"$1"/"$2"' _ "$DB_HOST" "$DB_PORT" >/dev/null 2>&1; then   # ops #2255: arguments, not command text
   PORT_NOW="OPEN — TCP $DB_HOST:$DB_PORT answered"
 else
   PORT_NOW="CLOSED — TCP $DB_HOST:$DB_PORT did not answer"
