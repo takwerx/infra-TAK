@@ -114,6 +114,10 @@ exit 0
     # ctr: a listing of tasks (empty by default); st/ctr-rc makes it fail.
     (stubs / 'ctr').write_text('#!/bin/sh\necho "ctr $*" >> %s\n[ -f %s ] && exit 1\ncat %s 2>/dev/null\nexit 0\n' % (
         calls, st / 'ctr-rc', st / 'ctr-tasks'))
+    # pgrep: a live shim for an id exists only when st/shim-running holds that id.
+    (stubs / 'pgrep').write_text(
+        '#!/bin/sh\necho "pgrep $*" >> %s\nfor a in "$@"; do last="$a"; done\n'
+        'grep -q "$(printf %%s "$last" | grep -o "[0-9a-f]\\{64\\}")" %s 2>/dev/null\n' % (calls, st / 'shim-running'))
     (stubs / 'curl').write_text('#!/bin/sh\necho "curl $*" >> %s\nprintf "000 0.1"\nexit 7\n' % calls)
     for name in ('sleep', 'logger', 'timeout'):
         (stubs / name).write_text('#!/bin/sh\necho "%s $*" >> %s\n%sexit 0\n' % (
@@ -148,17 +152,21 @@ exit 0
                            capture_output=True, text=True, env=env(), timeout=60)
         return r.returncode, r.stdout + r.stderr
 
-    def stale(content=None, cid=ID):
-        """A leftover task folder: an empty rootfs, plus `content` (a file name) when given."""
+    def stale(cid=ID):
+        """The reporter's leftover task folder: pid files, json, a fifo-like log, an empty rootfs/, and the links s and work."""
         d = taskdir / cid
         (d / 'rootfs').mkdir(parents=True)
-        if content:
-            (d / content).write_text('x')
+        for name in ('3399debf.pid', 'a0220dda.pid', 'init.pid', 'bootstrap.json', 'config.json', 'exit.json',
+                     'log', 'log.json', 'options.json', 'runtime', 'shim-binary-path'):
+            (d / name).write_text('x')
+        (d / 's').symlink_to(tmp_path / 'run-containerd-s')
+        (d / 'work').symlink_to(tmp_path / 'var-lib-work')
         (st / 'stale-id').write_text(cid + '\n')
         return d
 
     run.lib = lib
     run.stale = stale
+    run.mkdirs = lambda: [(tmp_path / n).mkdir() or (tmp_path / n / 'keep').write_text('k') for n in ('run-containerd-s', 'var-lib-work')]
     run.taskdir = taskdir
     run.st = st
     run.mountinfo = mountinfo
@@ -182,14 +190,18 @@ def _worker_runs(box):
 
 # ── the field case ───────────────────────────────────────────────────────────
 
-def test_an_empty_leftover_folder_is_removed_and_the_worker_starts(box):
+def test_the_reporters_leftover_folder_is_removed_and_the_worker_starts(box):
+    box.mkdirs()
     d = box.stale()
     calls = box()
     assert not d.exists(), 'the empty leftover task folder should be gone'
     assert _worker_runs(box)
     assert _calls(calls).count('docker compose up -d') == 2          # failed once, then started
     assert 'alert Guard Dog: TAK Portal restarted on' in calls
-    assert 'removed the empty leftover containerd task folder' in box.restarts.read_text()
+    assert 'removed the leftover containerd task folder' in box.restarts.read_text()
+    # the links s and work were removed, never followed: what they point at is untouched
+    for n in ('run-containerd-s', 'var-lib-work'):
+        assert (box.tmp / n / 'keep').read_text() == 'k'
     assert 'ok' in box.body.read_text() and 'FAILED' not in box.body.read_text()
 
 
@@ -234,17 +246,11 @@ def test_a_mount_under_the_folder_keeps_it(box):
     _left_alone(box, 'something is mounted')
 
 
-def test_a_folder_with_content_keeps_it(box):
-    box.stale(content='init.pid')
-    d = _left_alone(box, 'more than an empty rootfs')
-    assert (d / 'init.pid').exists() and (d / 'rootfs').is_dir()
-
-
-def test_a_rootfs_with_content_keeps_it(box):
-    d = box.stale()
-    (d / 'rootfs' / 'etc').write_text('x')
-    _left_alone(box, 'more than an empty rootfs')
-    assert (d / 'rootfs' / 'etc').exists()
+def test_a_live_shim_keeps_the_folder(box):
+    box.stale()
+    (box.st / 'shim-running').write_text(ID + '\n')
+    d = _left_alone(box, 'shim for')
+    assert (d / 'init.pid').exists()
 
 
 def test_no_answer_from_containerd_keeps_it(box):
@@ -291,7 +297,7 @@ def test_only_the_named_folder_goes(box):
     d = box.stale()
     (box.taskdir / OTHER / 'rootfs').mkdir(parents=True)
     rc, out = box.lib('gd_heal_stale_task %s' % ID)
-    assert rc == 0 and 'removed the empty leftover' in out
+    assert rc == 0 and 'removed the leftover' in out
     assert not d.exists() and (box.taskdir / OTHER / 'rootfs').is_dir()
 
 
