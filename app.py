@@ -65040,6 +65040,104 @@ def _cloudtak_refresh_override(plog=None):
     return True, 'CloudTAK api container recreated with the new override'
 
 
+# ops #2266: Go Live's ICE port follows the stand-alone MediaMTX's WebRTC switch while the console runs.
+# The split (ops #2123): the stand-alone MediaMTX keeps host port 8189, and CloudTAK's media container
+# carries Go Live's ICE media on 8190 while mediamtx.yml says `webrtc: yes`. The override was only rebuilt
+# on a console start or a CloudTAK Update, so switching WebRTC on in the MediaMTX editor left Go Live on
+# 8189: MediaMTX crash-looped (`listen udp :8189: bind: address already in use`) and every stream
+# stopped. The MediaMTX editor (mediamtx-installer PR #139) now writes `webrtc: yes`, keeps MediaMTX
+# running, and waits up to 90 s for 8189 to be free before it restarts MediaMTX. This watch frees it.
+CLOUDTAK_ICE_WATCH_INTERVAL = 10      # seconds between looks (a file read and a regex each)
+CLOUDTAK_ICE_WATCH_RETRY = 120        # seconds to wait after a move that did not land
+_cloudtak_ice_watch_started = False
+
+
+def _cloudtak_override_ice_port(override_text):
+    """Host port of Go Live's ICE media in the override's media block (8189 or 8190), or None when the
+    override publishes none (no Go Live: older CloudTAK, no video name, remote CloudTAK)."""
+    block = _cloudtak_override_service_block(override_text, 'media')
+    m = re.search(r'(?m)^\s*- "(\d+):\1/udp"\s*$', block)
+    return int(m.group(1)) if m else None
+
+
+def _cloudtak_ice_move_due(settings, override_text):
+    """The ICE port Go Live must move to now, or None when the override already uses the right one or
+    the move is not this box's to make. Cheap checks first: the watch runs every 10 s."""
+    have = _cloudtak_override_ice_port(override_text)
+    if have is None:
+        return None
+    want = _cloudtak_webrtc_ice_port()
+    if want == have:
+        return None
+    try:
+        if (_get_cloudtak_deployment_config(settings).get('target_mode') or '').strip().lower() == 'remote':
+            return None
+    except Exception:
+        return None
+    if not _cloudtak_webrtc_wanted(settings):
+        return None
+    return want
+
+
+def _cloudtak_ice_watch_tick(log=None):
+    """One look: move Go Live's ICE port when the stand-alone MediaMTX's WebRTC switch changed.
+    Returns 'idle', 'busy', 'moved' or 'failed'. Never raises."""
+    _log = log or (lambda m: print(f"[cloudtak-ice-watch] {m}", flush=True))
+    try:
+        override_path = os.path.join(os.path.expanduser('~/CloudTAK'), 'docker-compose.override.yml')
+        if not os.path.exists(override_path):
+            return 'idle'
+        with open(override_path) as f:
+            text = f.read()
+        if _cloudtak_override_ice_port(text) in (None, _cloudtak_webrtc_ice_port()):
+            return 'idle'
+        settings = load_settings()
+        want = _cloudtak_ice_move_due(settings, text)
+        if want is None:
+            return 'idle'
+        if _module_hands_off('cloudtak', settings):
+            return 'idle'
+        busy = _console_busy_reason()
+        if busy:
+            return 'busy'
+        _log(f"stand-alone MediaMTX WebRTC is {'on' if want != CLOUDTAK_WEBRTC_ICE_PORT else 'off'}: "
+             f"moving CloudTAK Go Live's ICE media to port {want}")
+        _changed, msg = _cloudtak_refresh_override(_log)
+        with open(override_path) as f:
+            if _cloudtak_override_ice_port(f.read()) != want:
+                _log(f"⚠ Go Live's ICE port did not move: {msg}")
+                return 'failed'
+        if 'failed' in str(msg):
+            _log(f"⚠ {msg}")
+            return 'failed'
+        _cloudtak_open_stream_ports(_log)
+        _log(f"✓ Go Live's ICE media is on port {want}; port "
+             f"{CLOUDTAK_WEBRTC_ICE_PORT if want != CLOUDTAK_WEBRTC_ICE_PORT else CLOUDTAK_WEBRTC_ICE_PORT_ALT} is free")
+        return 'moved'
+    except Exception as e:
+        _log(f"⚠ watch error (non-fatal): {e}")
+        return 'failed'
+
+
+def _cloudtak_ice_watch_loop():
+    import time as _wt
+    _wt.sleep(30)   # console start already converges the override; let it finish
+    retry_at = 0.0
+    while True:
+        if _wt.time() >= retry_at and _cloudtak_ice_watch_tick() == 'failed':
+            retry_at = _wt.time() + CLOUDTAK_ICE_WATCH_RETRY
+        _wt.sleep(CLOUDTAK_ICE_WATCH_INTERVAL)
+
+
+def _start_cloudtak_ice_watch():
+    """Start the Go Live ICE-port watch (ops #2266). Idempotent, once per process."""
+    global _cloudtak_ice_watch_started
+    if _cloudtak_ice_watch_started:
+        return
+    _cloudtak_ice_watch_started = True
+    threading.Thread(target=_cloudtak_ice_watch_loop, daemon=True, name='cloudtak-ice-watch').start()
+
+
 # --- CloudTAK embedded-MediaMTX (cloudtak-media) self-heal scripts (v0.9.48) ----
 # Run INSIDE the cloudtak-media container via `docker exec -i … sh` (stdin-piped, so
 # no host/remote quoting concerns). THREE fixes, healed together with one restart:
@@ -145570,6 +145668,13 @@ def _startup_migrations():
             pass
         except Exception as _mwe:
             print(f"Startup: TAK Portal map-channel watchdog start failed (non-fatal): {_mwe}", flush=True)
+
+        # ops #2266: CloudTAK Go Live's ICE port follows the stand-alone MediaMTX WebRTC switch (10 s look).
+        try:
+            _start_cloudtak_ice_watch()
+            print("Startup: CloudTAK Go Live ICE-port watch started (10 s)", flush=True)
+        except Exception as _iwe:
+            print(f"Startup: CloudTAK Go Live ICE-port watch start failed (non-fatal): {_iwe}", flush=True)
 
         # v0.9.23 Phase 1 (FORENSIC): seed the Authentik audit-log scraper. On
         # first-ever run per box this sets the high-water mark silently (no log
