@@ -166,6 +166,7 @@ def _pass(box):
         '_enable_server_one_db_tls': box.enable_tls,
         '_read_priv': lambda p: box.cc, '_write_priv': lambda p, c: None,
         '_coreconfig_db_tls_converge': lambda cc, s=None: cc,
+        '_ensure_db_tls_rootcert': lambda s=None: 'ok',  # ops #2254: the cert file is already on disk
         'subprocess': types.SimpleNamespace(run=box.run),
     })
     ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True), makedirs=os.makedirs)
