@@ -143,6 +143,21 @@ textarea.form-input{resize:vertical}
         <div id="relay-boxes-list" style="font-family:'JetBrains Mono',monospace"></div>
         <div id="relay-boxes-msg" style="margin-top:6px"></div>
       </div>
+      <div id="relay-clientaddr" style="display:none;margin-top:12px;background:rgba(234,179,8,.07);border:1px solid rgba(234,179,8,.25);border-radius:10px;padding:14px 16px;font-size:13px;color:var(--text-secondary)">
+        <div><b style="color:var(--yellow)">This box still sees every client as the relay.</b> fail2ban cannot ban an outside client until the relay passes the real address.
+          <span id="relay-clientaddr-note"></span></div>
+        <div id="relay-clientaddr-form" style="margin-top:10px">
+          <span id="relay-clientaddr-help">Paste the relay SSH key once. This box gives the relay a small key that can only switch this box, then deletes the relay key again.</span>
+          <div style="display:flex;gap:8px;margin-top:8px;align-items:flex-start">
+            <span id="relay-clientaddr-fields" style="display:flex;gap:8px;flex:1;align-items:flex-start">
+              <input id="relay-clientaddr-user" type="text" value="ubuntu" style="width:110px" aria-label="Relay SSH user">
+              <textarea id="relay-clientaddr-key" rows="3" style="flex:1;font-family:'JetBrains Mono',monospace;font-size:11px" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" aria-label="Relay SSH key"></textarea>
+            </span>
+            <button class="btn btn-secondary" id="relay-clientaddr-btn" onclick="switchClientAddress()" style="flex-shrink:0">Turn on</button>
+          </div>
+        </div>
+        <div id="relay-clientaddr-msg" style="display:none;margin-top:8px;font-size:12px"></div>
+      </div>
       <div style="margin-top:14px;display:flex;gap:16px;align-items:center">
         <a href="#" onclick="reconfigureRelay(event)" style="font-size:12px;color:var(--accent);text-decoration:none">Reconfigure / use a different relay</a>
         <a href="#" onclick="disconnectRelay(event)" style="font-size:12px;color:var(--red);text-decoration:none">Disconnect</a>
@@ -474,6 +489,17 @@ async function refreshAnchorStatus(){
       }
       const stale = document.getElementById('relay-stale-banner');
       if(stale) stale.style.display = (d.can_reassert && !d.bootstrap_current) ? 'block' : 'none';
+      // ops #2280: a box 2 or later that joined before its own switch key existed asks for the relay key once.
+      const ca = document.getElementById('relay-clientaddr');
+      if(ca){
+        const need = (d.slot || 1) > 1 && d.keep_source !== 'on';
+        ca.style.display = need ? 'block' : 'none';
+        document.getElementById('relay-clientaddr-fields').style.display = d.box_key ? 'none' : 'flex';
+        document.getElementById('relay-clientaddr-help').textContent = d.box_key
+          ? 'This box has its own switch key. Press the button to try again.'
+          : 'Paste the relay SSH key once. This box gives the relay a small key that can only switch this box, then deletes the relay key again.';
+        document.getElementById('relay-clientaddr-note').textContent = d.keep_source_note ? ' ' + d.keep_source_note : '';
+      }
     } else if(!d.configured && !anchorReconfiguring){
       showRelayForm(true);
     }
@@ -486,6 +512,26 @@ async function refreshAnchorStatus(){
       el.innerHTML = '<span style="color:var(--text-dim)">Not connected to a relay yet.</span>';
     }
   }catch(e){}
+}
+async function switchClientAddress(){
+  const btn = document.getElementById('relay-clientaddr-btn');
+  const msg = document.getElementById('relay-clientaddr-msg');
+  const key = document.getElementById('relay-clientaddr-key').value;
+  const user = document.getElementById('relay-clientaddr-user').value.trim() || 'ubuntu';
+  msg.style.display = 'block'; msg.style.color = 'var(--text-secondary)';
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Working…';
+  msg.textContent = 'Working. This takes up to a minute.';
+  try{
+    const r = await fetch('/api/connectivity/anchor/keep-source', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ssh_user: user, ssh_private_key: key})});
+    const d = await r.json();
+    if(d.success){ msg.style.color = 'var(--green)'; msg.textContent = 'Done. The relay now passes the real client address to this box.';
+      document.getElementById('relay-clientaddr-key').value = ''; }
+    else { msg.style.color = 'var(--red)'; msg.textContent = d.error || 'Could not turn it on.'; }
+  }catch(e){ msg.style.color = 'var(--red)'; msg.textContent = 'Failed: ' + e; }
+  btn.disabled = false; btn.textContent = 'Turn on';
+  document.getElementById('relay-clientaddr-key').value = '';
+  refreshAnchorStatus();
 }
 async function loadRelayBoxes(ev){
   if(ev) ev.preventDefault();
