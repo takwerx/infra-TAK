@@ -571,7 +571,8 @@ def test_console_card_has_icon_and_shows_the_name():
     assert re.search(r"'icon_url':\s*TRACCAR_ICON_URL", APP)
     for t in ('console.html', 'marketplace.html'):
         html = (REPO / 'templates' / t).read_text(encoding='utf-8')
-        assert "'clientfeed', 'traccar')" in html, t
+        names = re.search(r"\{% if not mod\.get\('icon_url'\) or key in \(([^)]*)\) %\}<div class=\"module-name\">", html)
+        assert names and "'traccar'" in names.group(1), t
 
 
 def test_wordmark_helper_output():
