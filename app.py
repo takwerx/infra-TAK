@@ -94526,6 +94526,7 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
             except Exception as e:
                 verdict, summary = 'unknown', f"client heal error: {str(e)[:120]}"
         escalated = False
+        tak_restarted = False   # infra-TAK #1087: the groupless restart below restarted TAK Server
 
         def _alert(result):
             if escalated:
@@ -94535,44 +94536,45 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
                     pass
 
         # ops #1039: the heal found a client that came back with no groups again after it was dropped, with
-        # LDAP healthy: TAK's messaging process holds an empty answer for that user (test12 Nov 25: only
-        # `systemctl restart takserver-messaging` cleared it). Restart only that process, never TAK Server,
-        # at most once per `_TAK_MESSAGING_RESTART_GAP_S` (shared with the 1-minute groupless-client check).
-        # If it helped, the HTTPS check below still runs. A Docker TAK, a changed LDAP credential and a
-        # restart that can't be done (no such unit) keep the old full restart.
-        if (verdict == 'broken' and not _tak_is_container() and not must_restart
-                and not _tak_unit_not_found('takserver-messaging')):
+        # LDAP healthy: TAK's messaging process holds an empty answer for that user (test12 Nov 25: a
+        # messaging restart cleared it). infra-TAK #1087 (ops #2223): restarting takserver-messaging ALONE
+        # leaves the API, plugin and retention JVMs with stopped Ignite caches and no plugin manager, so TAK
+        # Server is restarted cleanly instead (`_tak_groupless_restart`), at most once per
+        # `_TAK_MESSAGING_RESTART_GAP_S` (shared with the 1-minute groupless-client check). If it helped, the
+        # HTTPS check below still runs, but TAK Server is not restarted a second time in this run. The clean
+        # restart works on an RPM TAK (one takserver.service, ops #2065) too, so it takes this path as well.
+        # A Docker TAK and a changed LDAP credential keep the old full restart.
+        if verdict == 'broken' and not _tak_is_container() and not must_restart:
             claimed, ago = _tak_messaging_restart_claim()
-            prev = ago
             if not claimed:
-                plog(f"  ✗ {tag}: {summary} — TAK's messaging was already restarted {ago} min ago, at most one "
+                plog(f"  ✗ {tag}: {summary} — TAK Server was already restarted for this {ago} min ago, at most one "
                      f"restart per {_TAK_MESSAGING_RESTART_GAP_S // 60} min: NOT restarting again, alert sent")
                 _tak_messaging_alert(plog, 'limited', summary, minutes_ago=ago)
-                _finish('messaging restart skipped: once per 30 min', healed_ldap_start=ldap_start,
+                _finish('groupless restart skipped: once per 30 min', healed_ldap_start=ldap_start,
                         healed_gd_restart=gd_restart)
                 return False
-            plog(f"  {tag}: {summary} — restarting only TAK's messaging process (takserver-messaging), not TAK Server")
-            m_state, m_sum = _tak_messaging_only_restart(plog, tag)
-            if m_state == 'failed':
-                _tak_messaging_restart_unclaim(prev)
-                plog(f"  {tag}: {m_sum} — falling back to restarting TAK Server")
+            plog(f"  {tag}: {summary} — restarting TAK Server (stop, end left-over JVMs, start)")
+            m_state, m_sum = _tak_groupless_restart(plog, tag)
+            tak_restarted = True
+            time.sleep(60)    # the phones reconnect by themselves
+            try:
+                v2, s2 = _tak_heal_ldap_sessions(plog, tag, ldap_pass)
+            except Exception as e:
+                v2, s2 = 'unknown', f"client heal error: {str(e)[:120]}"
+            if v2 in ('ok', 'healed'):
+                plog(f"  ✓ {tag}: clients have their groups again after the TAK Server restart; {s2}")
+                _tak_messaging_alert(plog, 'restarted', f"{summary}; {m_sum}; after it: {s2}")
+                verdict, summary = 'healed', f"{summary}; fixed by restarting TAK Server"
             else:
-                time.sleep(60)    # the phones reconnect by themselves
-                try:
-                    v2, s2 = _tak_heal_ldap_sessions(plog, tag, ldap_pass)
-                except Exception as e:
-                    v2, s2 = 'unknown', f"client heal error: {str(e)[:120]}"
-                if v2 in ('ok', 'healed'):
-                    plog(f"  ✓ {tag}: clients have their groups again after restarting only TAK's messaging process; {s2}")
-                    _tak_messaging_alert(plog, 'restarted', f"{summary}; {m_sum}; after it: {s2}")
-                    verdict, summary = 'healed', f"{summary}; fixed by restarting only TAK's messaging process"
-                else:
-                    plog(f"  ✗ {tag}: STILL no groups after restarting only TAK's messaging process: {s2}. "
-                         f"Not restarting TAK Server; open the TAK Server page and restart it by hand")
-                    _tak_messaging_alert(plog, 'still', f"{summary}; {m_sum}; after it: {s2}")
-                    _finish('messaging restarted, clients still without groups', healed_ldap_start=ldap_start,
+                plog(f"  ✗ {tag}: STILL no groups after the TAK Server restart: {s2}. Not restarting again; "
+                     f"check the LDAP outpost, then restart TAK Server by hand")
+                _tak_messaging_alert(plog, 'still', f"{summary}; {m_sum}; after it: {s2}")
+                if m_state == 'restarted':
+                    _finish('TAK restarted, clients still without groups', healed_ldap_start=ldap_start,
                             healed_gd_restart=gd_restart)
-                    return False
+                else:   # the start failed or TAK was not fully up in time: kept, so the next check looks again
+                    _finish('TAK restart failed or not up, clients still without groups', keep=reasons)
+                return True
 
         if verdict in ('ok', 'healed'):
             # ops #316: a restart drops every connected client to fix the HTTPS side alone, and
@@ -94592,15 +94594,16 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
                     fast_stuck=grouped != 0 and _tak_api_restart_due(st, must_restart))
             except Exception as e:
                 api_verdict, api_summary = 'unknown', f"HTTPS check error: {str(e)[:120]}"
-            outcome ='clients healed, no restart' if verdict == 'healed' else 'clients fine, no restart'
+            outcome = ('clients healed by a TAK Server restart' if tak_restarted else
+                       'clients healed, no restart' if verdict == 'healed' else 'clients fine, no restart')
             if api_verdict == 'ok':
                 plog(f"  ✓ {tag}: {summary}; {api_summary} — no TAK Server restart needed")
                 _finish(outcome, healed_ldap_start=ldap_start, healed_gd_restart=gd_restart)
-                return False
+                return tak_restarted
             if api_verdict == 'unknown':
                 plog(f"  {tag}: {summary}; HTTPS/API side NOT checked: {api_summary} — no TAK Server restart")
                 _finish(outcome + ' (HTTPS not checked)', healed_ldap_start=ldap_start, healed_gd_restart=gd_restart)
-                return False
+                return tak_restarted
             if grouped != 0:
                 who = (f"{grouped} connected client(s) have their groups" if grouped
                        else "TAK's client list can't be read")
@@ -94630,7 +94633,7 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
                              f"its API process; {api_s2}. No client was dropped")
                         _finish('HTTPS healed by an API-only restart', healed_ldap_start=ldap_start,
                                 healed_gd_restart=gd_restart)
-                        return False
+                        return tak_restarted
                     plog(f"  {tag}: restarting only TAK's API process did not give users their groups: {api_s2}")
                 if broken_for < _TAK_HTTPS_BROKEN_RESTART_S:
                     plog(f"  ✗ {tag}: {summary}, BUT TAK's HTTPS/API side still gives users no groups: {api_summary}. "
@@ -94640,7 +94643,7 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
                          f"{_TAK_HTTPS_BROKEN_RESTART_S // 60} min after it was first seen")
                     _finish(outcome + ' (HTTPS still broken, clients kept, re-checking)', keep=reasons,
                             https_broken_since=since)
-                    return False
+                    return tak_restarted
                 escalated = True
                 plog(f"  ✗ {tag}: TAK's HTTPS/API side still gives users no groups after "
                      f"{int(broken_for // 60)} min: {api_summary}. ATAK Data Sync and CloudTAK are broken for "
@@ -94651,6 +94654,13 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
                      f"CloudTAK get no groups (empty mission lists, 403 on create) until TAK Server restarts")
                 summary = f"HTTPS/API side gives users no groups ({api_summary}); no connected clients to drop"
 
+        if tak_restarted:
+            # infra-TAK #1087: TAK Server was restarted cleanly a minute ago for the groupless clients: never a
+            # second restart in the same run. The pending reasons stay, so the next check looks again.
+            plog(f"  ✗ {tag}: {summary}. TAK Server was restarted for the clients with no groups a moment ago, so "
+                 f"it is NOT restarted again now; checked again within 10 min")
+            _finish('TAK restarted, HTTPS still broken', keep=reasons)
+            return True
         native = not _tak_is_container()
         plog(f"  {tag}: {summary} — {'restarting' if must_restart else 'falling back to restarting'} TAK Server "
              f"({'systemd' if native else 'container'})...")
@@ -95257,16 +95267,23 @@ def _tak_stuck_clients_alert(plog, outcome, detail, after_boot=False, restarted_
 # So a 1-minute check looks for a connected cert client that TAK named but gave no groups while
 # LDAP gives that user groups. `_TAK_GROUPLESS_CHECKS` checks in a row: drop that one connection
 # (it reconnects and is looked up again). If the client comes back with no groups again for
-# `_TAK_GROUPLESS_CHECKS` checks, restart ONLY takserver-messaging: never TAK Server, never the API.
-# At most one messaging restart per `_TAK_MESSAGING_RESTART_GAP_S` per box; inside that gap the Guard Dog
+# `_TAK_GROUPLESS_CHECKS` checks, restart TAK Server cleanly (`_tak_groupless_restart`).
+# At most one such restart per `_TAK_MESSAGING_RESTART_GAP_S` per box; inside that gap the Guard Dog
 # alert goes out instead (at most hourly). No action while LDAP does not answer, while a console
 # update runs, or in the first `_TAK_STUCK_MASS_DEADLINE_S` after TAK started (the box-boot grace the
-# mass check uses). A Docker TAK has no separate messaging process to restart: the alert only.
+# mass check uses). A Docker TAK: the alert only.
+#
+# infra-TAK #1087 (ops #2223, test6 Dec 14, TAK 5.8): this used to restart ONLY takserver-messaging. The
+# messaging JVM is the only Ignite server node; the API, plugin-manager and retention JVMs are Ignite
+# clients. After a messaging-only restart they reconnect "after considered failed" with their caches
+# stopped: the API threw CacheStoppedException (certificate-cache, video-cache), /Marti/api/plugins/info/all
+# answered 500 (no distributed-plugin-manager) and the video list was empty until a full TAK restart.
+# So the heal never restarts messaging alone; the names `_TAK_MESSAGING_*` and `tak_messaging_heal` stay
+# (settings.json already holds them).
 _TAK_GROUPLESS_CHECKS = 2
 _TAK_GROUPLESS_DROP_MEMORY_S = 3600
 _TAK_MESSAGING_RESTART_GAP_S = 1800
 _TAK_MESSAGING_ALERT_GAP_S = 3600
-_TAK_MESSAGING_WAIT_S = 600
 _TAK_MESSAGING_BACK_WAIT_S = 120
 _TAK_GROUPLESS_FUTILE_S = 21600
 # streak per connection uid; dropped: cn (lower case) → (epoch, uid) of our one drop; refused: uids TAK
@@ -95291,7 +95308,8 @@ def _tak_unit_not_found(unit):
     made from /etc/init.d). The RPM (Rocky, RHEL) has ONE unit, `takserver.service`, that starts every
     process from one shell line, so `systemctl restart takserver-messaging` fails there with "Unit
     takserver-messaging.service not found". `systemctl show` is read-only and needs no sudo. Anything
-    else (loaded, masked, an error, a timeout, no systemctl) is False: the caller keeps its old behaviour."""
+    else (loaded, masked, an error, a timeout, no systemctl) is False: the caller keeps its old behaviour.
+    infra-TAK #1087: the groupless heal no longer asks (it restarts all of TAK, which works on both)."""
     try:
         r = subprocess.run(['systemctl', 'show', '-p', 'LoadState', '--value', f'{unit}.service'],
                            capture_output=True, text=True, timeout=15)
@@ -95300,39 +95318,24 @@ def _tak_unit_not_found(unit):
     return r.returncode == 0 and (r.stdout or '').strip() == 'not-found'
 
 
-def _tak_messaging_only_restart(plog, tag):
-    """ops #1039: restart ONLY TAK's messaging process (native install: `systemctl restart
-    takserver-messaging`) and wait for 8089 to accept connections again. Phones reconnect by
-    themselves; the API (8443) is not touched. Returns (state, summary): 'restarted' (8089 is up
-    again), 'not_up' (restarted, 8089 not up in time) or 'failed' (the restart itself failed, for
-    example no such unit: nothing was restarted)."""
-    try:
-        r = subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver-messaging']),
-                           capture_output=True, text=True, timeout=240)
-    except subprocess.TimeoutExpired:
-        plog(f"  {tag}: restart of takserver-messaging still running after 240s - waiting for 8089 anyway")
-        r = None
-    if r is not None and r.returncode != 0:
-        return 'failed', f"takserver-messaging could not be restarted: {((r.stderr or '') + (r.stdout or '')).strip()[-200:]}"
+def _tak_groupless_restart(plog, tag):
+    """ops #1039, infra-TAK #1087: the groupless-client restart. A clean TAK Server restart (native: stop,
+    end the left-over plugin-manager and retention JVMs, start; Docker: restart) through
+    `_tak_restart_and_wait`, which waits for 8089, 8443 and 8446. Never takserver-messaging alone: that
+    leaves the other JVMs with stopped Ignite caches (see the block comment above). Phones reconnect by
+    themselves. Returns (state, summary): 'restarted' or 'not_up' (the restart failed or a port was not
+    up in time; the log says which)."""
     t0 = time.time()
-    # The init script returns at once (test12: 1 s), while the old process may still hold 8089: wait for the
-    # port to close first (at most 60 s), then for the new process to open it.
-    while _tcp_accepts(8089) and time.time() - t0 < 60:
-        time.sleep(2)
-    while not _tcp_accepts(8089):
-        if time.time() - t0 >= _TAK_MESSAGING_WAIT_S:
-            return 'not_up', f"8089 was not accepting connections {int(time.time() - t0)}s after restarting takserver-messaging"
-        time.sleep(5)
-    plog(f"  {tag}: TAK's messaging process accepts 8089 again ({int(time.time() - t0)}s after the messaging-only restart)")
-    return 'restarted', f"8089 accepts connections again {int(time.time() - t0)}s after the messaging-only restart"
+    if _tak_restart_and_wait(plog, tag):
+        return 'restarted', f"TAK Server was restarted; 8089, 8443 and 8446 accept connections again {int(time.time() - t0)}s later"
+    return 'not_up', f"TAK Server was restarted, but it was not fully up {int(time.time() - t0)}s later"
 
 
 def _tak_messaging_restart_claim():
-    """ops #1039: the one messaging-only restart per `_TAK_MESSAGING_RESTART_GAP_S` per box. Returns
+    """ops #1039: the one groupless-client restart per `_TAK_MESSAGING_RESTART_GAP_S` per box. Returns
     (True, the previous restart's epoch) and records the restart BEFORE it is done (a console restart
     in the middle must not repeat it), or (False, minutes since the last one). When the record can't
-    be read or written the answer is no. A restart that could not be done at all gives the slot back
-    (`_tak_messaging_restart_unclaim`)."""
+    be read or written the answer is no."""
     now = time.time()
     try:
         s = load_settings()
@@ -95346,19 +95349,6 @@ def _tak_messaging_restart_claim():
     except Exception:
         return False, 0
     return True, last
-
-
-def _tak_messaging_restart_unclaim(prev):
-    """ops #1039: the restart claimed above could not be done (the restart command failed: nothing was
-    restarted), so the slot goes back to the previous restart's time."""
-    try:
-        s = load_settings()
-        st = dict(s.get('tak_messaging_heal') or {})
-        st['restart_epoch'] = prev
-        s['tak_messaging_heal'] = st
-        save_settings(s)
-    except Exception:
-        pass
 
 
 def _tak_futile_get():
@@ -95412,11 +95402,11 @@ def _tak_futile_skip(entry, now, tak_start):
 
 
 def _tak_messaging_alert(plog, kind, detail, minutes_ago=None):
-    """ops #1039: Guard Dog email in plain words, one per action. kind: 'restarted' (only TAK's
-    messaging process was restarted), 'limited' (the one restart per 30 min was used, nothing done),
-    'failed' (the restart failed), 'docker' (a Docker TAK cannot restart messaging alone), 'oneunit' (an
-    RPM TAK is one service: same, ops #2065). 'limited', 'failed', 'docker' and 'oneunit' go out at most hourly. Activity log line always; email when a recipient is
-    set. Never raises."""
+    """ops #1039: Guard Dog email in plain words, one per action. kind: 'restarted' (TAK Server was
+    restarted, infra-TAK #1087), 'still' (restarted, the phone still has no groups), 'limited' (the one
+    restart per 30 min was used, nothing done), 'docker' (a Docker TAK: nothing restarted). All but
+    'restarted' go out at most hourly. Activity log line always; email when a recipient is set. Never
+    raises."""
     when = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
     if kind != 'restarted':
         try:
@@ -95442,42 +95432,31 @@ def _tak_messaging_alert(plog, kind, detail, minutes_ago=None):
             return
         ident = _guarddog_server_identifier(settings) or socket.gethostname()
         if kind == 'restarted':
-            subj = f"⚠ TAK messaging restarted: a phone had no groups ({ident})"
+            subj = f"⚠ TAK Server restarted: a phone had no groups ({ident})"
             body = (f"A phone was connected but had no groups, so it could not see other users. Login (LDAP) was "
-                    f"working. Guard Dog restarted only TAK's messaging part. This takes about 1 minute. Phones "
-                    f"reconnect by themselves. TAK Server itself and its web side were not restarted.\n\n"
-                    f"Detail: {detail}\n\nIf a phone still sees nobody in 5 minutes, open the TAK Server page "
-                    f"and restart TAK Server.\n\nConsole: {ident}\n\n— Guard Dog")
+                    f"working. Guard Dog restarted TAK Server. This takes about 2 to 3 minutes. Phones "
+                    f"reconnect by themselves.\n\n"
+                    f"Detail: {detail}\n\nIf a phone still sees nobody in 5 minutes, open the Authentik page "
+                    f"and check the LDAP outpost.\n\nConsole: {ident}\n\n— Guard Dog")
         elif kind == 'limited':
             subj = f"⚠ A phone has no groups again: TAK NOT restarted ({ident})"
-            body = (f"A phone is connected with no groups. Guard Dog restarted TAK's messaging part "
+            body = (f"A phone is connected with no groups. Guard Dog restarted TAK Server "
                     f"{minutes_ago} min ago for the same problem. It restarts it at most once every "
                     f"{_TAK_MESSAGING_RESTART_GAP_S // 60} minutes, so it did not restart it again.\n\n"
                     f"Open the TAK Server page and restart TAK Server. If phones still have no groups after "
                     f"that, open the Authentik page and check the LDAP outpost.\n\nDetail: {detail}\n\n"
                     f"Console: {ident}\n\n— Guard Dog")
         elif kind == 'still':
-            subj = f"⚠ A phone still has no groups after TAK messaging restarted ({ident})"
-            body = (f"A phone was connected with no groups. Guard Dog restarted only TAK's messaging part, and the "
-                    f"phone still has no groups. Guard Dog did not restart TAK Server.\n\nOpen the TAK Server "
-                    f"page and restart TAK Server. If phones still have no groups after that, open the Authentik "
-                    f"page and check the LDAP outpost.\n\nDetail: {detail}\n\nConsole: {ident}\n\n— Guard Dog")
-        elif kind == 'oneunit':
-            subj = f"⚠ A phone has no groups: TAK Server needs a restart ({ident})"
-            body = (f"A phone is connected with no groups, and dropping its connection did not help. This TAK "
-                    f"Server install runs as one service, so Guard Dog cannot restart only its messaging part "
-                    f"and did not restart anything.\n\nOpen the TAK Server page and restart TAK Server.\n\n"
-                    f"Detail: {detail}\n\nConsole: {ident}\n\n— Guard Dog")
-        elif kind == 'docker':
-            subj = f"⚠ A phone has no groups: TAK Server needs a restart ({ident})"
-            body = (f"A phone is connected with no groups, and dropping its connection did not help. This TAK "
-                    f"Server runs in Docker, so Guard Dog cannot restart only its messaging part and did not "
-                    f"restart anything.\n\nOpen the TAK Server page and restart TAK Server.\n\n"
-                    f"Detail: {detail}\n\nConsole: {ident}\n\n— Guard Dog")
+            subj = f"⚠ A phone still has no groups after TAK Server restarted ({ident})"
+            body = (f"A phone was connected with no groups. Guard Dog restarted TAK Server, and the phone still "
+                    f"has no groups. Another restart is not likely to help.\n\nOpen the Authentik "
+                    f"page and check the LDAP outpost and the user's groups.\n\nDetail: {detail}\n\n"
+                    f"Console: {ident}\n\n— Guard Dog")
         else:
-            subj = f"⚠ A phone has no groups: restart of TAK messaging failed ({ident})"
-            body = (f"A phone is connected with no groups. Guard Dog tried to restart TAK's messaging part, and "
-                    f"the restart failed.\n\nOpen the TAK Server page and restart TAK Server.\n\n"
+            subj = f"⚠ A phone has no groups: TAK Server needs a restart ({ident})"
+            body = (f"A phone is connected with no groups, and dropping its connection did not help. This TAK "
+                    f"Server runs in Docker, so Guard Dog did not restart anything.\n\nOpen the TAK Server page "
+                    f"and restart TAK Server.\n\n"
                     f"Detail: {detail}\n\nConsole: {ident}\n\n— Guard Dog")
         _guarddog_send_alert_email_via_relay(to_addr, subj, body)
     except Exception as e:
@@ -95487,7 +95466,7 @@ def _tak_messaging_alert(plog, kind, detail, minutes_ago=None):
 def _tak_groupless_clients_check(plog):
     """ops #1039: one run of the 1-minute check for a connected cert client that TAK named but gave
     no groups while LDAP gives its user groups (see the block comment above). Returns what it did:
-    'dropped', 'restart' (only takserver-messaging), 'alert' (nothing restarted, mail sent) or None."""
+    'dropped', 'restart' (TAK Server restarted cleanly), 'alert' (nothing restarted, mail sent) or None."""
     tag = 'TAK groupless-client check'
     st = _tak_groupless
 
@@ -95586,52 +95565,44 @@ def _tak_groupless_clients_check(plog):
 
 def _tak_groupless_escalate(plog, stuck):
     """ops #1039: these connections came back with no groups after the console dropped them once, while
-    LDAP gives their users groups: restart only TAK's messaging process, at most once per
-    `_TAK_MESSAGING_RESTART_GAP_S`. Returns 'restart', 'alert' or None."""
+    LDAP gives their users groups: restart TAK Server cleanly (infra-TAK #1087: never messaging alone), at
+    most once per `_TAK_MESSAGING_RESTART_GAP_S`. Returns 'restart', 'alert' or None."""
     tag = 'TAK groupless-client check'
     names = sorted({s['cn'] for s in stuck})
     detail = (f"{len(names)} client(s) had no groups after their connection was dropped once, while LDAP gave "
               f"their users groups: {_ak_log_names(names, 5)}")
     if _tak_is_container():
-        plog(f"  ✗ {tag}: {detail}. A Docker TAK has no separate messaging process: nothing restarted, alert sent")
+        plog(f"  ✗ {tag}: {detail}. A Docker TAK: nothing restarted, alert sent")
         _tak_messaging_alert(plog, 'docker', detail)
         return 'alert'
-    if _tak_unit_not_found('takserver-messaging'):
-        # ops #2065: an RPM TAK (Rocky, RHEL) has one service for every process: nothing to restart alone.
-        plog(f"  ✗ {tag}: {detail}. This TAK Server runs as one service (no takserver-messaging.service), so its "
-             f"messaging process cannot be restarted alone: nothing restarted, alert sent")
-        _tak_messaging_alert(plog, 'oneunit', detail)
-        return 'alert'
+    # ops #2065 / infra-TAK #1087: an RPM TAK (Rocky, RHEL, one takserver.service) gets the same clean
+    # restart: `_tak_restart_and_wait` stops and starts takserver, which is every process there.
     if not _tak_ldap_recycle_lock.acquire(blocking=False):
         return None               # the LDAP outage heal is working on TAK right now: it owns this
     try:
         claimed, ago = _tak_messaging_restart_claim()
-        prev = ago
         if not claimed:
-            plog(f"  ✗ {tag}: {detail}. TAK's messaging was already restarted {ago} min ago; at most one restart per "
-                 f"{_TAK_MESSAGING_RESTART_GAP_S // 60} min — NOT restarting again")
+            plog(f"  ✗ {tag}: {detail}. TAK Server was already restarted for this {ago} min ago; at most one restart "
+                 f"per {_TAK_MESSAGING_RESTART_GAP_S // 60} min — NOT restarting again")
             _tak_messaging_alert(plog, 'limited', detail, minutes_ago=ago)
             return 'alert'
-        plog(f"  ✗ {tag}: {detail}. Restarting only TAK's messaging process (takserver-messaging); the API "
-             f"and TAK Server itself keep running")
-        state, summary = _tak_messaging_only_restart(plog, tag)
-        if state == 'failed':
-            _tak_messaging_restart_unclaim(prev)
-            plog(f"  ✗ {tag}: {summary}")
-            _tak_messaging_alert(plog, 'failed', f"{detail}; {summary}")
-            return 'alert'
+        plog(f"  ✗ {tag}: {detail}. Restarting TAK Server (stop, end left-over JVMs, start); phones reconnect "
+             f"by themselves")
+        state, summary = _tak_groupless_restart(plog, tag)
         _tak_groupless['seen'] = {}
         back, not_back, reconnected = _tak_wait_groups_back(plog, tag, names)
-        tak_start = _tak_started_epoch()
+        if state != 'restarted':
+            reconnected = set()            # TAK was not fully up: no proof the restart fails for them (6-hour wait)
+        tak_start = _tak_started_epoch()   # the NEW start: the futile record below holds until TAK restarts again
         now = time.time()
         _tak_futile_update(add={n.lower(): {'t': now, 'tak_start': tak_start or 0,
                                             'back': n.lower() in reconnected} for n in not_back})
         gave_up = sorted(n for n in not_back if n.lower() in reconnected)
         if gave_up:
-            plog(f"  {tag}: {_ak_log_names(gave_up, 5)} came back from the messaging restart with no groups, so "
-                 f"restarting messaging does not fix it: not restarting again for it until it has its groups "
-                 f"or TAK Server restarts")
-            detail_end = (f"; Guard Dog will not restart TAK's messaging again for "
+            plog(f"  {tag}: {_ak_log_names(gave_up, 5)} came back from the TAK Server restart with no groups, so "
+                 f"restarting does not fix it: not restarting again for it until it has its groups "
+                 f"or TAK Server is restarted by something else")
+            detail_end = (f"; Guard Dog will not restart TAK Server again for "
                           f"{_ak_log_names(gave_up, 5)} until it has its groups or TAK Server is restarted")
         else:
             detail_end = ''
@@ -95643,10 +95614,10 @@ def _tak_groupless_escalate(plog, stuck):
 
 
 def _tak_wait_groups_back(plog, tag, names):
-    """After a messaging-only restart: wait up to `_TAK_MESSAGING_BACK_WAIT_S` for these users'
-    connections to be back with their groups. Returns (one plain sentence for the log and the mail, the
-    names that are not back, those of them that are connected again with no groups: restarting
-    messaging has not fixed them, ops #1571)."""
+    """After the groupless-client restart (TAK is up again): wait up to `_TAK_MESSAGING_BACK_WAIT_S` for
+    these users' connections to be back with their groups. Returns (one plain sentence for the log and the
+    mail, the names that are not back, those of them that are connected again with no groups: the restart
+    has not fixed them, ops #1571)."""
     t0 = time.time()
     want = {n.lower() for n in names}
     back = set()
@@ -95657,12 +95628,12 @@ def _tak_wait_groups_back(plog, tag, names):
             back = {s['cn'].lower() for s in sessions if s['groups'] and s['cn'].lower() in want}
             empty = {s['cn'].lower() for s in sessions if s['cn'].lower() in want} - back
             if want <= back:
-                msg = f"all {len(want)} client(s) were back with their groups {int(time.time() - t0)}s after 8089 came up"
+                msg = f"all {len(want)} client(s) were back with their groups {int(time.time() - t0)}s after TAK Server was up"
                 plog(f"  ✓ {tag}: {msg}")
                 return msg, set(), set()
         if time.time() - t0 >= _TAK_MESSAGING_BACK_WAIT_S:
             msg = (f"{len(want - back)} client(s) were not back with groups "
-                   f"{_TAK_MESSAGING_BACK_WAIT_S}s after 8089 came up (they may be offline)")
+                   f"{_TAK_MESSAGING_BACK_WAIT_S}s after TAK Server was up (they may be offline)")
             plog(f"  {tag}: {msg}")
             return msg, want - back, empty
         time.sleep(5)

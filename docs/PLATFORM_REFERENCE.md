@@ -169,6 +169,12 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - Read from the package, not yet run on a box: PostgreSQL stays 18 (db scripts identical to 5.8), schema goes V106 to V109, `makeCert.sh` makes 4096-bit RSA keys, `enable_admin.sh` and `start.sh` are gone from `/opt/tak`, CoreConfig `updateinterval` is documented in seconds (the 5.8 guide said milliseconds), the hardened Docker bundle moves to Temurin 25.
 - What infra-TAK does about it: refuses 5.9 packages until the upgrade path is built (plan: `docs/TAK-SERVER-5.9-UPGRADE-PATH.md` in the private takwerx/infra-TAK-notes repo).
 
+## TAK Server 5.8: never restart `takserver-messaging` alone (ops #2223, infra-TAK #1087)
+
+**Source:** TAK Server's own logs and API on a native box. TAK runs five JVMs. The messaging JVM is the only Apache Ignite server node. The API, plugin-manager (`takserver-pm`) and retention JVMs join it as Ignite clients.
+- ✅ verified Dec 14, 2026 on test6 (Ubuntu 24.04, native TAK 5.8-RELEASE-105): after `systemctl restart takserver-messaging` alone, the API JVM throws `CacheStoppedException` for `certificate-cache` and `video-cache`. The plugin manager is gone (no `distributed-plugin-manager`), `/Marti/api/plugins/info/all` answers HTTP 500 and the video list is empty. It stays like that until a full TAK Server restart. The clean full restart (stop, end the left-over JVMs, start) brought back all five JVMs, `/Marti/api/plugins/info/all` answered 200 and the video list was full again (same box, same day). The field report (infra-TAK #1087, TAK 5.8-RELEASE-104) showed the same errors and a broken user management tool.
+- What infra-TAK does about it: the Guard Dog groupless-client heal restarts TAK Server cleanly (`_tak_restart_and_wait`: stop, end the left-over JVMs, start), never the messaging unit alone. ✅ verified Dec 14, 2026 on test6 (same box): with a client named by TAK but given no groups, Guard Dog dropped its connection, then restarted TAK Server cleanly. 8089 was up 100 s and 8443 115 s after the restart. All five JVMs were new, and plugins, video and groups answered 200 with no `CacheStoppedException`.
+
 ## MediaMTX 1.22.1: the WebRTC audio panic (ops #1743)
 
 **Source (official):** the v1.22.1 release notes (https://github.com/bluenviron/mediamtx/releases/tag/v1.22.1) and `git compare v1.22.0...v1.22.1` (3 commits; the only code change is `internal/protocols/webrtc/inbound_track.go`, the audio RTP reorder buffer size 5 -> 4, a power of two; upstream #6607, #6329).
