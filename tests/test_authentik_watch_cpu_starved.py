@@ -41,6 +41,14 @@ gd_find_stack_dir() { echo "%(ak)s"; }
 gd_ldap_groups_ok() { return 0; }
 '''
 
+# `docker compose ps postgresql redis`, compose v2.
+DEPS_HEALTHY = '''\
+NAME                    IMAGE                COMMAND                  SERVICE      CREATED      STATUS                PORTS
+authentik-postgresql-1  postgres:16-alpine   "docker-entrypoint.s…"   postgresql   2 days ago   Up 2 days (healthy)   5432/tcp
+authentik-redis-1       redis:alpine         "docker-entrypoint.s…"   redis        2 days ago   Up 2 days (healthy)   6379/tcp
+'''
+DEPS_PG_UNHEALTHY = DEPS_HEALTHY.replace('Up 2 days (healthy)   5432', 'Up 2 days (unhealthy) 5432')
+
 
 @pytest.fixture
 def box(tmp_path):
@@ -67,14 +75,18 @@ def box(tmp_path):
         '#!/bin/sh\nset -- $(cat %s)\nprintf "%%s %%s" "$1" "$2"\nexit "$3"\n' % (tmp_path / 'curl'))
     (stubs / 'docker').write_text(
         '#!/bin/sh\necho "docker $*" >> %s\n'
-        'case "$*" in *"ps --status running --services"*) cat %s ;; esac\nexit 0\n'
-        % (calls, tmp_path / 'running'))
+        'case "$*" in\n'
+        '  *"ps --status running --services"*) cat %s ;;\n'
+        '  *"compose ps postgresql redis"*) cat %s ;;\n'
+        'esac\nexit 0\n'
+        % (calls, tmp_path / 'running', tmp_path / 'deps'))
     (stubs / 'sleep').write_text('#!/bin/sh\nexit 0\n')
     (stubs / 'timeout').write_text('#!/bin/sh\nshift\nexec "$@"\n')
     (stubs / 'nproc').write_text('#!/bin/sh\necho 8\n')
     for f in stubs.iterdir():
         f.chmod(0o755)
     (tmp_path / 'running').write_text('postgresql\nredis\nserver\nworker\nldap\n')
+    (tmp_path / 'deps').write_text(DEPS_HEALTHY)
 
     script = (WATCH.replace('/opt/tak-guarddog/', str(gd) + '/')
                    .replace('/var/lib/takguard', str(state))
@@ -172,7 +184,17 @@ def test_missing_postgres_goes_straight_to_full_restart(box, tmp_path):
     assert 'docker compose down --timeout 30' in calls
 
 
-def test_repeat_restarts_back_off_and_escalate(box):
+def test_unhealthy_postgres_goes_straight_to_full_restart(box, tmp_path):
+    (tmp_path / 'deps').write_text(DEPS_PG_UNHEALTHY)    # running, failing pg_isready
+    for _ in range(3):
+        calls = box(psi=5.0)
+    assert 'docker compose down --timeout 30' in calls
+    assert 'restart -t 30 server worker' not in calls
+
+
+def test_repeat_restarts_back_off_without_a_full_restart(box):
+    # GH #1099: the second restart in 6h used to escalate to down + up -d with postgres and
+    # redis healthy, so a slow-starting host restarted its database every hour.
     for _ in range(3):
         box(psi=5.0)                                      # restart 1: server+worker
     box.age('authentik_last_restart', 1000)               # past the old 15-min cooldown...
@@ -181,5 +203,19 @@ def test_repeat_restarts_back_off_and_escalate(box):
     assert _restarts(calls) == []                         # ...but restart 2 now waits 30 min
     box.age('authentik_last_restart', 1801)
     calls = box(psi=5.0)
-    assert 'docker compose down --timeout 30' in calls    # second in 6h escalates to full
+    assert _restarts(calls) == ['docker compose restart -t 30 server worker']
+    assert 'compose down' not in calls
     assert 'restart 2 in 6h; next allowed after 60 min' in box.log()
+
+
+def test_gh1099_third_restart_with_healthy_deps_is_still_server_and_worker(box):
+    # The reporter's mail: "60 consecutive checks. Action: Full restart (docker compose down
+    # + up -d). Restarts in the last 6 hours: 3."
+    hist = box.state / 'authentik_restart_history'
+    box.state.mkdir(exist_ok=True)
+    hist.write_text('%d\n%d\n' % (time.time() - 9000, time.time() - 5400))
+    box.age('authentik_last_restart', 5400)               # past the 60-min backoff for restart 3
+    for _ in range(3):
+        calls = box(curl='503 0.58 0', psi=5.0)
+    assert _restarts(calls) == ['docker compose restart -t 30 server worker']
+    assert 'restart 3 in 6h' in box.log()
