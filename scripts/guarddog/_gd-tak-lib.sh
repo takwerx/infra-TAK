@@ -884,6 +884,69 @@ gd_heal_compose_strays() {
 }
 
 # ---------------------------------------------------------------------------
+# ops #2272 (GH #1103): a leftover containerd task folder blocks every `docker start`.
+#
+# Field (10.4.14-alpha, a day after containerd.io 2.4.2 -> 2.4.3): after a container exited under load,
+# every start of it failed with
+#   failed to create task for container: ... mkdir /run/containerd/io.containerd.runtime.v2.task/moby/<id>: file exists
+# containerd had no task for it (`ctr -n moby task ls` empty, `ctr task delete` said not found); the folder
+# was empty and had no mounts. Removing it fixed the start. Guard Dog's alert said "ok" the whole time.
+#
+# gd_stale_task_ids <text>   -> prints each container id (64 hex) that the text names in that error.
+# gd_heal_stale_task <id>    -> removes that one folder when EVERY check below holds. Prints one line.
+#                               rc 0 only when it was removed. The path is built here from the constant and
+#                               the id, never taken from the text. Only `rmdir` runs: a folder with content stays.
+#   1. the id is 64 hex and the folder is a real directory (not a symlink)
+#   2. Docker knows the container and says it is not running
+#   3. containerd answers `ctr -n moby task ls -q` and lists no task with that id (no ctr, or no answer: left alone)
+#   4. nothing is mounted at or under the folder
+#   5. the folder holds nothing but an empty `rootfs` directory
+# gd_heal_stale_tasks <text> -> heals every id in the text. rc 0 when at least one folder was removed.
+_GD_CTR_TASK_DIR=/run/containerd/io.containerd.runtime.v2.task/moby
+gd_stale_task_ids() {
+  printf '%s\n' "$1" | sed -n 's#.*/moby/\([0-9a-f]\{64\}\): file exists.*#\1#p' | sort -u
+}
+gd_heal_stale_task() {
+  local _id="$1" _dir _run _tasks _kid
+  [[ "$_id" =~ ^[0-9a-f]{64}$ ]] || { echo "stale-task | left alone: not a container id"; return 1; }
+  _dir="$_GD_CTR_TASK_DIR/$_id"
+  if [ -L "$_dir" ] || [ ! -d "$_dir" ]; then
+    echo "stale-task | left alone: ${_id:0:12} has no task folder to clear"; return 1
+  fi
+  _run="$(docker inspect -f '{{.State.Running}}' "$_id" 2>/dev/null)"
+  if [ "$_run" != false ]; then
+    echo "stale-task | left alone: Docker does not report ${_id:0:12} as stopped (state: ${_run:-unknown})"; return 1
+  fi
+  if ! command -v ctr >/dev/null 2>&1 || ! _tasks="$(ctr -n moby task ls -q 2>/dev/null)"; then
+    echo "stale-task | left alone: could not ask containerd about ${_id:0:12} (ctr missing or no answer)"; return 1
+  fi
+  if printf '%s\n' "$_tasks" | grep -qxF -- "$_id"; then
+    echo "stale-task | left alone: containerd still has a task for ${_id:0:12}"; return 1
+  fi
+  if grep -qF -- "$_dir" /proc/self/mountinfo 2>/dev/null; then
+    echo "stale-task | left alone: something is mounted under the task folder of ${_id:0:12}"; return 1
+  fi
+  for _kid in $(ls -A "$_dir" 2>/dev/null); do
+    if [ "$_kid" != rootfs ] || [ -L "$_dir/rootfs" ] || [ ! -d "$_dir/rootfs" ] || [ -n "$(ls -A "$_dir/rootfs" 2>/dev/null)" ]; then
+      echo "stale-task | left alone: the task folder of ${_id:0:12} holds more than an empty rootfs"; return 1
+    fi
+  done
+  rmdir "$_dir/rootfs" 2>/dev/null
+  if rmdir "$_dir" 2>/dev/null; then
+    echo "stale-task | removed the empty leftover containerd task folder of ${_id:0:12} (no task, no mounts)"; return 0
+  fi
+  echo "stale-task | could not remove the task folder of ${_id:0:12}"; return 1
+}
+gd_heal_stale_tasks() {
+  local _id _any=1
+  while IFS= read -r _id; do
+    [ -n "$_id" ] || continue
+    gd_heal_stale_task "$_id" && _any=0
+  done < <(gd_stale_task_ids "$1")
+  return "$_any"
+}
+
+# ---------------------------------------------------------------------------
 # ops #1486: TAK's database is a MANAGED / external one (Azure Flexible Server, RDS, or any
 # host named in CoreConfig.xml) and Guard Dog has no SSH path to it.
 #
