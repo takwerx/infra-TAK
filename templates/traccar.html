@@ -35,8 +35,8 @@
 {% block body_attrs %}{% endblock %}
 {% block content %}<div class="main">
 <div style="display:flex;align-items:center;gap:16px;margin-bottom:28px;padding-bottom:20px;border-bottom:1px solid var(--border)">
-  <span style="font-size:44px;line-height:1">&#128205;</span>
-  <div style="font-family:'JetBrains Mono',monospace;font-size:20px;font-weight:700;color:var(--text-primary);letter-spacing:.04em">TRACCAR</div>
+  <img src="{{ tc_icon_url }}" alt="" style="height:44px;width:44px;display:block">
+  <div style="color:var(--text-primary);display:flex;align-items:center">{{ tc_wordmark }}</div>
 </div>
 
 {% if not traccar.get('installed') %}

@@ -73,7 +73,7 @@ def test_bootstrap_forwards_exactly_the_catalog_ports():
 # ── the Teltonika SMS text ───────────────────────────────────────────────────────
 
 def test_teltonika_sms_is_exact():
-    assert T.teltonika_sms('track.example.org') == '  setparam 2001:APN;2002:;2003:;2004:track.example.org;2005:5027;2006:0'
+    assert T.teltonika_sms('traccar.example.org') == '  setparam 2001:APN;2002:;2003:;2004:traccar.example.org;2005:5027;2006:0'
 
 
 def test_teltonika_sms_keeps_the_two_leading_spaces_and_tcp_flag():
@@ -84,9 +84,9 @@ def test_teltonika_sms_keeps_the_two_leading_spaces_and_tcp_flag():
 
 
 def test_cards_show_server_port_protocol_and_sms_only_for_teltonika():
-    cards = T.brand_cards(['teltonika', 'gt06'], 'track.example.org')
+    cards = T.brand_cards(['teltonika', 'gt06'], 'traccar.example.org')
     by = {c['key']: c for c in cards}
-    assert by['teltonika']['server'] == 'track.example.org'
+    assert by['teltonika']['server'] == 'traccar.example.org'
     assert by['teltonika']['port'] == 5027 and by['teltonika']['protocol'] == 'TCP'
     assert by['teltonika']['sms'].endswith(';2005:5027;2006:0')
     assert by['gt06']['port'] == 5023 and 'sms' not in by['gt06']
@@ -94,11 +94,11 @@ def test_cards_show_server_port_protocol_and_sms_only_for_teltonika():
 
 def test_queclink_card_names_the_setup_values():
     # Lead ask (ops #115, Sun Dec 13): Queclink GV500CNA setup on the page, next to the Teltonika SMS.
-    cards = T.brand_cards(['gl200'], 'track.example.org')
+    cards = T.brand_cards(['gl200'], 'traccar.example.org')
     c = cards[0]
     assert c['port'] == 5004 and c['protocol'] == 'TCP' and 'sms' not in c
     setup = dict(c['setup'])
-    assert setup['Main server'] == 'track.example.org'
+    assert setup['Main server'] == 'traccar.example.org'
     assert setup['Main port'] == '5004'
     assert setup['Report mode'].startswith('3 ')           # 3 = TCP long connection
     assert setup['Server command'] == 'AT+GTSRI'
@@ -187,9 +187,9 @@ def test_compose_refuses_a_password_that_is_not_alphanumeric():
 
 
 def test_config_has_protocols_enable_and_web_url_and_escapes_values():
-    xml = T.render_config(PASS, ['teltonika'], 'https://track.example.org')
+    xml = T.render_config(PASS, ['teltonika'], 'https://traccar.example.org')
     assert "<entry key='protocols.enable'>osmand,teltonika</entry>" in xml
-    assert "<entry key='web.url'>https://track.example.org</entry>" in xml
+    assert "<entry key='web.url'>https://traccar.example.org</entry>" in xml
     xml = T.render_config(PASS, [], 'https://a.example/?x=1&y=<2>')
     assert '&amp;' in xml and '&lt;2&gt;' in xml and '<2>' not in xml
 
@@ -494,7 +494,7 @@ def test_broker_allowlists_the_traccar_dir():
 
 
 def test_app_hooks_exist():
-    for needle in ("'traccar': 'track'", "'/traccar'", 'traccar.html', '_ensure_authentik_traccar_oidc',
+    for needle in ("'traccar': 'traccar'", "'/traccar'", 'traccar.html', '_ensure_authentik_traccar_oidc',
                    "'traccar'"):
         assert needle in APP, needle
 
@@ -526,3 +526,60 @@ def test_no_owntracks_route_or_protocol():
     assert 'owntracks' not in T.protocols_enable(['teltonika'])
     assert '5144' not in T.render_compose(PASS, ['teltonika'])
     assert 'handle_path /owntracks' not in APP and '/owntracks' not in (REPO / 'templates' / 'traccar.html').read_text(encoding='utf-8')
+
+
+# ── branding and address (AJ on ops #115, Dec 14, 2026) ──────────────────────────
+# AJ: "use the traccar icons on the page and in the side bar menu. Use their font for Traccar
+# ... can we use traccar.fqdn?" Red on edcb2543: the default was 'track', the sidebar and page
+# header showed the pin emoji and JetBrains Mono "TRACCAR".
+
+def test_default_subdomain_is_traccar():
+    m = re.search(r'SERVICE_DOMAIN_DEFAULTS\s*=\s*\{(.*?)\n\}', APP, re.S)
+    assert m
+    assert re.search(r"'traccar':\s*'traccar'", m.group(1))
+    assert not re.search(r"'traccar':\s*'track'", m.group(1))
+
+
+def test_logo_files_exist_and_parse():
+    import xml.etree.ElementTree as ET
+    for name in ('traccar-icon.svg', 'traccar-wordmark.svg'):
+        p = REPO / 'static' / 'logos' / name
+        root = ET.fromstring(p.read_text(encoding='utf-8'))
+        assert root.tag.endswith('svg'), name
+        assert '<script' not in p.read_text(encoding='utf-8').lower()
+    attr = (REPO / 'static' / 'logos' / 'ATTRIBUTION.md').read_text(encoding='utf-8')
+    assert 'traccar-icon.svg' in attr and 'traccar-wordmark.svg' in attr
+
+
+def test_sidebar_uses_the_icon_and_wordmark():
+    m = re.search(r"link\('/traccar',(.*?)\)\s*$", APP, re.M)
+    assert m, 'sidebar Traccar link'
+    line = m.group(1)
+    assert 'TRACCAR_ICON_URL' in line and 'traccar_wordmark_html(' in line
+    assert '\\U0001F4CD' not in line and '&#128205;' not in line
+
+
+def test_page_header_uses_the_icon_and_wordmark():
+    html = (REPO / 'templates' / 'traccar.html').read_text(encoding='utf-8')
+    assert '{{ tc_icon_url }}' in html and '{{ tc_wordmark }}' in html
+    assert '&#128205;' not in html and '>TRACCAR<' not in html
+    m = re.search(r"render_template\('traccar\.html',(.*?)\n\s+resp\.headers", APP, re.S)
+    assert m and 'tc_icon_url=TRACCAR_ICON_URL' in m.group(1) and 'tc_wordmark=' in m.group(1)
+
+
+def test_console_card_has_icon_and_shows_the_name():
+    assert re.search(r"'icon_url':\s*TRACCAR_ICON_URL", APP)
+    for t in ('console.html', 'marketplace.html'):
+        html = (REPO / 'templates' / t).read_text(encoding='utf-8')
+        assert "'clientfeed', 'traccar')" in html, t
+
+
+def test_wordmark_helper_output():
+    ns = {}
+    src = re.search(r'^TRACCAR_ICON_URL = .*?\n(?=# TAK \(Team Awareness Kit\))', APP, re.S | re.M)
+    assert src and 'def traccar_wordmark_html' in src.group(0)
+    exec(compile(src.group(0), 'wordmark', 'exec'), ns)
+    out = ns['traccar_wordmark_html'](26)
+    assert 'aria-label="Traccar"' in out and 'background:currentColor' in out
+    assert 'mask:url(/static/logos/traccar-wordmark.svg)' in out
+    assert 'height:26px' in out and 'width:120.0px' in out

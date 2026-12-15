@@ -2988,6 +2988,23 @@ AUTHENTIK_LOGO_URL = "/static/logos/authentik-icon.svg"
 # Caddy official logo for dark backgrounds — white text (Wikimedia Commons)
 CADDY_LOGO_URL = "/static/logos/caddy-logo.svg"
 FAIL2BAN_LOGO_URL = "/static/logos/fail2ban-icon.png"
+# Traccar (ops #115, AJ Dec 14, 2026: "use the traccar icons ... Use their font for Traccar").
+# Icon: dashboard-icons (Apache-2.0). Wordmark: the "Traccar" lettering from traccar-web's own
+# logo.svg (Apache-2.0), cropped to the text. Both credited in static/logos/ATTRIBUTION.md.
+TRACCAR_ICON_URL = "/static/logos/traccar-icon.svg"
+TRACCAR_WORDMARK_URL = "/static/logos/traccar-wordmark.svg"
+
+
+def traccar_wordmark_html(height_px):
+    """The word "Traccar" in Traccar's own lettering, drawn in the text colour around it.
+    A CSS mask (not an <img>) so it follows the theme: light text on dark, dark on light."""
+    h = float(height_px)
+    w = round(h * 162 / 35.1, 1)   # traccar-wordmark.svg viewBox is 162 x 35.1
+    m = f'url({TRACCAR_WORDMARK_URL}) center/contain no-repeat'
+    return (f'<span role="img" aria-label="Traccar" class="traccar-wordmark" style="display:inline-block;'
+            f'width:{w}px;height:{h:g}px;background:currentColor;-webkit-mask:{m};mask:{m}"></span>')
+
+
 # TAK (Team Awareness Kit) official brand logo from tak.gov
 TAK_LOGO_URL = "/static/logos/tak-brand.svg"
 # Login page logo: put your TAKWERX logo at static/takwerx-logo.png
@@ -6886,7 +6903,7 @@ def _detect_modules_uncached():
             _tc_state = {}
         modules['traccar'] = {'name': _tc_desc['name'],
             'installed': bool(_tc_state.get('installed')), 'running': bool(_tc_state.get('running')),
-            'description': _tc_desc['description'], 'icon': _tc_desc['icon'],
+            'description': _tc_desc['description'], 'icon': _tc_desc['icon'], 'icon_url': TRACCAR_ICON_URL,
             'route': _tc_desc['route'], 'priority': _tc_desc['priority'], 'conflicts': [],
             'requires_modules': list(_tc_desc.get('requires_modules') or [])}
 
@@ -7632,7 +7649,7 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
         parts.append(link('/meshrelay', '<span class="nav-icon" style="font-size:22px;line-height:1;display:block">\U0001F4FB</span><span>MeshRelay</span>', 'MeshRelay'))
     tcm = modules.get('traccar', {})
     if tcm.get('installed'):
-        parts.append(link('/traccar', '<span class="nav-icon" style="font-size:22px;line-height:1;display:block">\U0001F4CD</span><span>Traccar</span>', 'Traccar'))
+        parts.append(link('/traccar', f'<img src="{TRACCAR_ICON_URL}" alt="" class="nav-icon" style="height:22px;width:22px;object-fit:contain;display:block">{traccar_wordmark_html(11)}', 'Traccar'))
     wzm = modules.get('wazuh', {})
     if wzm.get('installed'):
         parts.append(link('/wazuh', '<img src="/static/logos/wazuh-threat-intelligence.svg" alt="" class="nav-icon" style="height:22px;width:22px;object-fit:contain;display:block"><span>Wazuh agent</span>', 'Wazuh agent'))
@@ -43187,7 +43204,7 @@ SERVICE_DOMAIN_DEFAULTS = {
     'remote_assist': 'remote',
     'atlas': 'atlas',
     'meshrelay': 'meshrelay',
-    'traccar': 'track',
+    'traccar': 'traccar',   # ops #115: AJ asked for traccar.<fqdn> (was track.), Dec 14, 2026
 }
 
 def _get_service_domain(settings, service_key):
@@ -147362,6 +147379,7 @@ def clientfeed_page():
 def traccar_page():
     """Traccar GPS tracking server page (ops #115)."""
     from flask import abort, make_response
+    from markupsafe import Markup
     if not mod_registry.MODULES.get('traccar'):
         abort(404)
     tc = mod_registry.traccar
@@ -147371,7 +147389,8 @@ def traccar_page():
     resp = make_response(render_template('traccar.html', settings=settings, modules=modules,
                                          traccar=modules.get('traccar', {}), tc_info=tc.page_info(mod_registry.get_ctx()),
                                          tc_update_ok=bool(tc.get_version_info(mod_registry.get_ctx())['update_available']),
-                                         deploying=_job.get('running', False), version=VERSION))
+                                         deploying=_job.get('running', False), version=VERSION,
+                                         tc_icon_url=TRACCAR_ICON_URL, tc_wordmark=Markup(traccar_wordmark_html(26))))
     resp.headers['Cache-Control'] = 'no-store'
     return resp
 

@@ -22,3 +22,17 @@ The **`threat_intelligence`** (Wazuh agent) and **`memory_alt`** (Wazuh server) 
 Google's [Material Symbols](https://fonts.google.com/icons) (Outlined, weight 400), licensed
 **Apache-2.0**. Only the fill colour was added (`#3b82f6`, the console accent). They are the
 icons AJ picked for the two Wazuh modules (ops #1421, Dec 9, 2026).
+
+## `traccar-icon.svg`
+
+The **Traccar** icon from [homarr-labs/dashboard-icons](https://github.com/homarr-labs/dashboard-icons)
+(`svg/traccar.svg`, shown at https://dashboardicons.com/icons/traccar), licensed **Apache-2.0**.
+Copied unchanged. AJ picked it for the Traccar page and the sidebar (ops #115, Dec 14, 2026).
+
+## `traccar-wordmark.svg`
+
+The "Traccar" lettering from [traccar/traccar-web](https://github.com/traccar/traccar-web)
+(`src/resources/images/logo.svg`, the `logotext` group), licensed **Apache-2.0**.
+**Modification:** only the lettering paths are kept and the viewBox is cropped to them. The
+console uses the file as a CSS mask, so the lettering takes the theme text colour. AJ asked
+for Traccar's own font (ops #115, Dec 14, 2026).
