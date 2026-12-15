@@ -440,7 +440,8 @@ needs_bash = pytest.mark.skipif(not bash, reason='bash not available')
 
 
 def _fake_venv(root, argv_log):
-    """INSTALL_DIR/.venv/bin/python3 that records its argv, then runs the real python."""
+    """A python3 that records its argv, then runs the real python. The reset script takes it
+    from RESET_PW_PYTHON (ops #1875: it no longer runs the console's .venv python)."""
     b = root / '.venv' / 'bin'
     b.mkdir(parents=True)
     py = b / 'python3'
@@ -456,7 +457,8 @@ def test_reset_script_floor_and_no_argv(tmp_path, pw, ok):
     shutil.copy(REPO / 'reset-console-password.sh', root / 'reset-console-password.sh')
     argv_log = tmp_path / 'argv.log'
     _fake_venv(root, argv_log)
-    env = dict(os.environ, PATH='/usr/bin:/bin')   # no systemctl unit to redirect us
+    env = dict(os.environ, PATH='/usr/bin:/bin',   # no systemctl unit to redirect us
+               RESET_PW_PYTHON=str(root / '.venv' / 'bin' / 'python3'))
     r = subprocess.run([bash, str(root / 'reset-console-password.sh')], input='%s\n%s\n' % (pw, pw),
                        capture_output=True, text=True, timeout=60, env=env, cwd=str(root))
     auth = root / '.config' / 'auth.json'

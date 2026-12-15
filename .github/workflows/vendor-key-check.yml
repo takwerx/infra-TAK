@@ -1,0 +1,43 @@
+name: Vendor signing keys nightly
+
+# ops #1872. infra-TAK checks every package-signing key it downloads (PostgreSQL, Caddy, MongoDB, EPEL)
+# against a fingerprint kept in app.py. If a vendor rotates a key, fresh installs and module deploys stop
+# with "the <vendor> signing key changed". This job downloads each key the way infra-TAK does and goes red
+# when the vendor serves a key that is not in our list, so we hear about it before a customer does.
+#
+# The fix when it is red: read the new fingerprint from the vendor's own page, add it to the constant in
+# app.py (and VENDOR_RPM_KEYS in broker/takwerx_broker.py for an RPM key; a space-separated list keeps the old
+# key working), and ship it in the next release. tools/check_vendor_keys.py has the exit codes.
+#
+# Public repo, GitHub-hosted runner, no secrets, read-only token: no cost.
+
+on:
+  schedule:
+    - cron: '41 10 * * *'   # 3:41 AM PT (2:41 AM in winter)
+  workflow_dispatch:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - '.github/workflows/vendor-key-check.yml'
+      - 'tools/check_vendor_keys.py'
+
+concurrency:
+  group: vendor-key-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  keys:
+    name: vendor keys vs app.py
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Compare vendor keys
+        run: |
+          # exit 2 is a download blip: try once more before going red
+          python3 -I tools/check_vendor_keys.py || { rc=$?; [ "$rc" = 2 ] || exit "$rc"; sleep 60; python3 -I tools/check_vendor_keys.py; }

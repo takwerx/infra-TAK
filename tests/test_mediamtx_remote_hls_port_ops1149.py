@@ -298,6 +298,8 @@ class Console:
             '_startup_converge_mediamtx_remote_hls_road': self._road,
             # the TLS check of the editor hop runs in the same pass (its own test file)
             '_startup_converge_mediamtx_remote_editor_tls': lambda s, c, log: self.tls_calls.append(list(host.sent)),
+            # ops #1948: the certificate pass on the host runs first in the same thread (its own test file)
+            '_startup_converge_mediamtx_remote_cert': lambda: 'none',
             'print': lambda *a, **k: self.log.append(' '.join(str(x) for x in a)),
         }
         exec(_src(*NAMES), ns)

@@ -123,9 +123,10 @@ NOSUID_UNIT = '/etc/systemd/system/' + NOSUID_UNIT_NAME
 # the broker back to the copy with the hole. Security reviews check this.
 BROKER_ROOT_LAYOUT = 1
 # 1: W1 root layout. 2: W2 part 1 (unit checks, coreutils flags). 3: W2 part 2a
-# (root renders the Guard Dog scripts). Keep this line as
+# (root renders the Guard Dog scripts). 4: root keeps its own copy of the scripts
+# an operator runs as root (ops #1875). Keep this line as
 # exactly `BROKER_SECURITY_LEVEL = <n>`: root parses it from candidate commits.
-BROKER_SECURITY_LEVEL = 3
+BROKER_SECURITY_LEVEL = 4
 ROOT_CODE_DIR = '/usr/local/lib/infratak-broker'
 ROOT_CODE_CURRENT = ROOT_CODE_DIR + '/current'
 ROOT_SRC_GIT = '/var/lib/takwerx-broker/src.git'
@@ -557,6 +558,8 @@ PATH_ALLOW_EXACT = (
     # inherent near-root as writing the unit itself). Exact paths only, NOT the
     # /usr/local/sbin prefix (which stays denied as a root-PATH escalation surface).
     '/usr/local/sbin/tak-console-restart.sh',   # daily console-restart timer
+    '/etc/needrestart/restart.d/takwerx-console.service',  # ops #2079: needrestart gate script (run by
+    '/etc/needrestart/restart.d/takwerx-broker.service',   # needrestart as root in place of `systemctl restart`)
     '/usr/local/sbin/infratak-f2b-notify',       # fail2ban off-box notify hook
     '/usr/local/sbin/infratak-f2b-watch',        # ops #1406: the same script, run by the watch timer
     '/usr/local/sbin/takserver-renew-letsencrypt.sh',  # ops #633: daily LE renewal
@@ -617,6 +620,10 @@ PATH_DENY_PREFIX = (
     ROOT_CONF_DIR + '/',
 ) + tuple(d + '.git/' for d in ROOT_MODULE_DIRS)   # root-run git reads this config
 PATH_DENY_EXACT |= {ROOT_CODE_DIR, ROOT_CONF_DIR, '/var/lib/takwerx-broker'}
+# ops #1103 wave 2: the sshd drop-in the access_harden op writes (the console must not rewrite
+# it after the check, or add a key to it) and the sudo log (sudo opens it as root: a link or a
+# file the console planted there must not be followed).
+PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log'}
 
 # ops #645 W0: single files root executes or sources (same reason as above).
 PATH_DENY_EXACT |= {
@@ -780,6 +787,8 @@ PATH_CLASS = {
     '/usr/bin/caddy': DEST_ASSET,
     '/usr/local/bin/mediamtx': DEST_ASSET,
     '/usr/local/sbin/tak-console-restart.sh': DEST_ASSET,
+    '/etc/needrestart/restart.d/takwerx-console.service': DEST_ASSET,
+    '/etc/needrestart/restart.d/takwerx-broker.service': DEST_ASSET,
     '/usr/local/sbin/infratak-f2b-notify': DEST_ASSET,
     '/usr/local/sbin/infratak-f2b-watch': DEST_ASSET,
     '/usr/local/sbin/takserver-renew-letsencrypt.sh': DEST_ASSET,
@@ -808,6 +817,8 @@ PATH_CLASS_PENDING = {
     '/opt/tak-guarddog/': 'W2 part 2b', '/usr/sbin/ufw': 'W2 part 2',
     '/usr/bin/caddy': 'W2 part 2', '/usr/local/bin/mediamtx': 'W2 part 2',
     '/usr/local/sbin/tak-console-restart.sh': 'W2 part 2',
+    '/etc/needrestart/restart.d/takwerx-console.service': 'W2 part 2',
+    '/etc/needrestart/restart.d/takwerx-broker.service': 'W2 part 2',
     '/usr/local/sbin/infratak-f2b-notify': 'W2 part 2',
     '/usr/local/sbin/infratak-f2b-watch': 'W2 part 2',
     '/usr/local/sbin/takserver-renew-letsencrypt.sh': 'W2 part 2',
@@ -1615,6 +1626,15 @@ def _check_docker(argv, cwd=None):
     # ops #645 W0: `docker container run …` / `docker image save …` are the same
     # commands as `docker run …` / `docker save …`. Check them under their short
     # name, or the run/create/exec/cp checks below never see them.
+    # ops #1453: `docker rmi X` is Docker's own alias of `docker image rm X` (same
+    # flags, same effect). It takes the very same path as the long form, so the two
+    # always get the same verdict: refused wherever `image rm` is refused (a global
+    # flag before the word, no subcommand), allowed where it is allowed. No new
+    # flag and no new target. TAK Portal's Marketplace Uninstall and the TAK Server
+    # database refresh both call the short form; the broker used to refuse it.
+    if sub == 'rmi':
+        argv = [argv[0], 'image', 'rm'] + list(argv[2:])
+        sub = 'image'
     if sub in ('container', 'image'):
         argv = _docker_normalize_object(argv)
         sub = argv[1]
@@ -2771,7 +2791,10 @@ def _check_pkgmgr(argv):
     # Ops #152: the read-only OS-updates check (`dnf -C check-update`) skips a
     # repo it cannot read instead of failing whole. Allowed ONLY as this exact
     # literal — a boolean that cannot name a file, URL or command.
-    SAFE_SETOPT_EXACT = {'skip_if_unavailable=True'}
+    # ops #1872: `localpkg_gpgcheck=1` makes dnf check the signature of a package given by URL or path
+    # (it does not unless asked). A boolean that only ever TIGHTENS the check and names no file, URL or
+    # command, the same class as the one above.
+    SAFE_SETOPT_EXACT = {'skip_if_unavailable=True', 'localpkg_gpgcheck=1'}
     sub = None
     for a in argv[1:]:
         # -o KEY=VAL / --option / --setopt run arbitrary config incl. exec hooks
@@ -2812,6 +2835,9 @@ def _check_pkgmgr(argv):
             continue                     # -qq, -qy, -yq
         raise Denied(f'{argv[0]}: option not allowed: {a}')
     pos = [a for a in argv[1:] if not a.startswith('-')]
+    if any(a.startswith(('--enablerepo=', '--disablerepo=')) and 'wazuh' in a.lower() for a in argv[1:]):
+        raise Denied(f'{argv[0]}: a Wazuh repository cannot be enabled (ops #1421): '
+                     f'the agent is installed from a pinned file only')
     if sub == 'config-manager' and '--add-repo' in argv:
         for a in pos[1:]:
             if not a.startswith(_PKG_REPO_URL_PREFIXES) or '..' in a:
@@ -2828,6 +2854,12 @@ def _check_pkgmgr(argv):
     # matching Caddy's published SHA-512. Anything else is refused there.
     if sub in _PKG_INSTALL_SUBS:
         for a in pos[1:]:
+            # ops #1421 (Security #1422 C1): the Wazuh agent installs only as the pinned,
+            # SHA-256-checked file, through the wazuh_agent op. Never by package name,
+            # whatever repo the box might have.
+            if a.lower().startswith('wazuh') and not _pkg_arg_is_file(a) and '://' not in a:
+                raise Denied(f'{argv[0]} {sub}: the Wazuh agent is installed only from a pinned '
+                             f'package file through infra-TAK, never by package name: {a}')
             if '://' in a:
                 if not a.startswith(_PKG_URL_PREFIXES) or '..' in a or '@' in a.split('://', 1)[1].split('/', 1)[0]:
                     raise Denied(f'{argv[0]} {sub}: package URL not on the allow-list: {a}')
@@ -3195,7 +3227,9 @@ def _pkg_stage_verified(argv, cwd, timeout):
                     _pkg_refuse(name, _pkg_space_msg(None, None))
                 _pkg_refuse(name, f'{BROKER_USER} cannot read {src}: {err}')
             m = _CADDY_DEB_RE.fullmatch(name)
-            if m and os.path.basename(argv[0]) in ('apt', 'apt-get'):
+            if name.lower().startswith('wazuh'):
+                _verify_wazuh_pkg(dst, name)      # ops #1421 C1: pinned SHA-256, nothing else
+            elif m and os.path.basename(argv[0]) in ('apt', 'apt-get'):
                 _verify_caddy_deb(dst, name, m)
             elif name.endswith('.deb'):
                 _verify_tak_deb(dst, name, work)
@@ -6645,6 +6679,9 @@ def _do_java_cacerts_sync(req):
 CERTIFI_EDITOR_DIR = '/opt/mediamtx-webeditor'
 CERTIFI_EDITOR_USER = 'takwerx'          # mediamtx-webeditor.service User=
 CERTIFI_PYTHON = '/usr/bin/python3'      # and its ExecStart interpreter
+# ops #2214: on Rocky/RHEL 9 the editor's ExecStart interpreter is python3.12 (system python3 is 3.9). Its
+# pip site is a different one, so it gets the same look. Skipped quietly where it is not installed.
+CERTIFI_PYTHON_EXTRA = ('/usr/bin/python3.12',)
 CERTIFI_ROOT_PIP_PREFIX = '/usr/local/'  # where root's `pip3 install` puts packages
 # sha256 of the root's DER SubjectPublicKeyInfo. Add the next distrusted root here.
 CERTIFI_DISTRUSTED_SPKI = {
@@ -6708,12 +6745,18 @@ def _bundle_distrusted(path):
     return found
 
 
-def _certifi_runner(user):
+def _certifi_runner(user, py=None):
     """(argv prefix, python flags, env, home) to run CERTIFI_PYTHON as `user` (None: root),
     or None. Root runs -I: pip's root installs go to /usr/local, never /root/.local. The
-    editor user runs -E only, because the service runs without -I and its user site counts."""
+    editor user runs -E only, because the service runs without -I and its user site counts.
+
+    ops #2214: Rocky/RHEL's python3.12 adds /usr/local/lib/python3.12/site-packages only
+    when the user site is on (measured on Rocky 9, 2026-12-15: -I and -s both drop it), so
+    root's -I would never see the certifi that root's pip put there. For those interpreters
+    root runs -E -P: no environment, no cwd on the path, and /usr/local stays."""
     if user is None:
-        return [], ['-I'], dict(_CERTIFI_ENV, HOME='/root'), None
+        flags = ['-E', '-P'] if py in CERTIFI_PYTHON_EXTRA else ['-I']
+        return [], flags, dict(_CERTIFI_ENV, HOME='/root'), None
     try:
         home = pwd.getpwnam(user).pw_dir
     except KeyError:
@@ -6725,15 +6768,15 @@ def _certifi_runner(user):
             dict(_CERTIFI_ENV, HOME=home, USER=user, LOGNAME=user), home)
 
 
-def _certifi_view(user):
+def _certifi_view(user, py=None):
     """What `user`'s python3 loads: {'where', 'pip', 'distrusted'}; {} for no certifi or a
     distro one; None when it could not be asked."""
-    run = _certifi_runner(user)
+    run = _certifi_runner(user, py)
     if run is None:
         return None
     prefix, flags, env, home = run
     try:
-        r = subprocess.run(prefix + [CERTIFI_PYTHON] + flags + ['-c', _CERTIFI_WHERE],
+        r = subprocess.run(prefix + [py or CERTIFI_PYTHON] + flags + ['-c', _CERTIFI_WHERE],
                            capture_output=True, text=True, encoding='utf-8', errors='replace',
                            timeout=60, env=env, cwd='/')
     except (OSError, subprocess.TimeoutExpired):
@@ -6751,10 +6794,10 @@ def _certifi_view(user):
     return {'where': where, 'pip': pip_copy, 'distrusted': _bundle_distrusted(where) or []}
 
 
-def _certifi_pip_upgrade(user):
+def _certifi_pip_upgrade(user, py=None):
     """(ok, output tail) of `python3 -m pip install -U certifi` as `user` (None: root)."""
-    prefix, flags, env, _home = _certifi_runner(user)
-    argv = (prefix + [CERTIFI_PYTHON] + flags +
+    prefix, flags, env, _home = _certifi_runner(user, py)
+    argv = (prefix + [py or CERTIFI_PYTHON] + flags +
             ['-m', 'pip', 'install', '--upgrade', '--only-binary', ':all:',
              '--timeout', '30', '--retries', '2'] + ([] if user is None else ['--user']) +
             ['certifi'])
@@ -6798,23 +6841,32 @@ def _do_certifi_upgrade(req):
     except KeyError:
         pass
     upgraded, still, errors = [], [], []
-    for user in users:                            # root first: the editor may share its copy
-        label = user or 'root'
-        before = _certifi_view(user)
-        if not before or not before['distrusted']:
+    pythons = [CERTIFI_PYTHON]
+    for extra in CERTIFI_PYTHON_EXTRA:               # ops #2214: only a root-owned file that is there
+        try:
+            xst = os.stat(extra)
+        except OSError:
             continue
-        if not before['pip']:
-            still.append({'user': label, 'path': before['where'], 'roots': before['distrusted']})
-            continue
-        ok, out = _certifi_pip_upgrade(user)
-        after = _certifi_view(user) or {}
-        left = after.get('distrusted') or []
-        if left or after.get('where') is None:
-            still.append({'user': label, 'path': after.get('where') or before['where'],
-                          'roots': left or before['distrusted']})
-            errors.append(f'{label}: ' + (out if not ok else 'certifi still holds ' + ', '.join(left)))
-        else:
-            upgraded.append({'user': label, 'path': before['where'], 'removed': before['distrusted']})
+        if stat.S_ISREG(xst.st_mode) and xst.st_uid == 0 and not (xst.st_mode & 0o022):
+            pythons.append(extra)
+    for py in pythons:
+        for user in users:                            # root first: the editor may share its copy
+            label = user or 'root'
+            before = _certifi_view(user, py)
+            if not before or not before['distrusted']:
+                continue
+            if not before['pip']:
+                still.append({'user': label, 'path': before['where'], 'roots': before['distrusted']})
+                continue
+            ok, out = _certifi_pip_upgrade(user, py)
+            after = _certifi_view(user, py) or {}
+            left = after.get('distrusted') or []
+            if left or after.get('where') is None:
+                still.append({'user': label, 'path': after.get('where') or before['where'],
+                              'roots': left or before['distrusted']})
+                errors.append(f'{label}: ' + (out if not ok else 'certifi still holds ' + ', '.join(left)))
+            else:
+                upgraded.append({'user': label, 'path': before['where'], 'removed': before['distrusted']})
     return {'ok': not errors, 'upgraded': upgraded, 'still_stale': still,
             **({'error': '; '.join(errors)[-600:]} if errors else {})}
 
@@ -6829,6 +6881,99 @@ def _do_certifi_upgrade(req):
 # account that owns the socket and already reads this file on every reload.
 CADDY_RELOAD_FILE = '/etc/caddy/Caddyfile'
 CADDY_RELOAD_USER = 'caddy'
+
+
+# ---------------------------------------------------------------------------
+# ops #1872 — vendor RPM signing keys (fixed-shape op `rpm_import_key`)
+#
+# `dnf install https://…/epel-release-latest-9.noarch.rpm` checks no signature (a package given by URL
+# is only checked with --setopt=localpkg_gpgcheck=1, and then only against a key already in the rpm
+# database). A non-root console cannot run `rpm --import`, so this op does it: the request carries
+# only the NAME of a vendor key; the URL and the expected fingerprint are fixed here. The key is
+# downloaded to a private temp file, must be exactly one primary key with that fingerprint (a value may hold
+# several, space separated: the current key and the next), and only
+# then goes into the rpm database. The console holds the same fingerprints in app.py
+# (tests/test_vendor_key_checks_ops1872.py keeps the two tables equal).
+VENDOR_RPM_KEYS = {
+    'epel-8': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-8',
+               '94E279EB8D8F25B21810ADF121EA45AB2F86D6A1'),
+    'epel-9': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-9',
+               'FF8AD1344597106ECE813B918A3872BF3228467C'),
+    'epel-10': ('https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-10',
+                '7D8D15CBFC4E62688591FB2633D98517E37ED158'),
+    'pgdg-rpm': ('https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-RHEL',
+                 'D4BF08AE67A0B4C7A1DBCCD240BCA2B408B40D20'),
+    'pgdg-rpm-aarch64': ('https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-AARCH64-RHEL',
+                         'B031F89FC983E98262906B6E177B343BB9738825'),
+}
+_RPM_KEY_MAX_BYTES = 65536
+
+
+def _check_rpm_import_key(req):
+    vendor = req.get('vendor')
+    if vendor not in VENDOR_RPM_KEYS:
+        raise Denied(f'rpm_import_key: unknown vendor key: {str(vendor)[:40]}')
+
+
+def _rpm_key_primary_fprs(data):
+    """Primary-key fingerprints of an armored key (bytes), or None when gpg cannot read it."""
+    gpg = shutil.which('gpg')
+    if not gpg:
+        return None
+    home = tempfile.mkdtemp(prefix='rpmkey-gnupg-')
+    try:
+        os.chmod(home, 0o700)
+        r = subprocess.run([gpg, '--batch', '--homedir', home, '--with-colons', '--show-keys'],
+                           input=data, capture_output=True, timeout=30)
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+    if r.returncode != 0:
+        return None
+    out, want = [], False
+    for line in r.stdout.decode('utf-8', 'replace').splitlines():
+        f = line.split(':')
+        if f[0] == 'pub':
+            want = True
+        elif f[0] == 'fpr' and want and len(f) > 9:
+            out.append(f[9].strip().upper())
+            want = False
+    return out
+
+
+def _do_rpm_import_key(req):
+    vendor = req['vendor']
+    url, fpr = VENDOR_RPM_KEYS[vendor]
+    rpmkeys = shutil.which('rpmkeys')
+    if not rpmkeys:
+        return {'ok': False, 'error': 'rpmkeys is not installed'}
+    try:
+        import urllib.request
+        with urllib.request.urlopen(url, timeout=60) as resp:     # https only (fixed table above)
+            data = resp.read(_RPM_KEY_MAX_BYTES + 1)
+    except Exception as e:
+        return {'ok': False, 'error': f'could not download the {vendor} key: {str(e)[:120]}'}
+    if not data or len(data) > _RPM_KEY_MAX_BYTES or b'BEGIN PGP PUBLIC KEY BLOCK' not in data:
+        return {'ok': False, 'error': f'the {vendor} key download is not a PGP key'}
+    fprs = _rpm_key_primary_fprs(data)
+    if not (fprs and len(fprs) == 1 and fprs[0] in fpr.split()):     # fpr may hold several (current and next)
+        return {'ok': False, 'refused': True, 'fingerprint': ','.join(fprs or []) or 'unreadable',
+                'error': (f'the {vendor} signing key changed or could not be read (fingerprint '
+                          f'{",".join(fprs or []) or "unreadable"}, expected {" or ".join(fpr.split())}); nothing was imported')}
+    fd, path = tempfile.mkstemp(prefix='rpmkey-', suffix='.asc')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        r = subprocess.run([rpmkeys, '--import', path], capture_output=True, text=True, timeout=60)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if r.returncode != 0:
+        return {'ok': False, 'error': f'rpmkeys --import failed: {((r.stderr or r.stdout) or "").strip()[:160]}'}
+    return {'ok': True, 'vendor': vendor, 'fingerprint': fpr}
 
 
 def _check_caddy_reload(req):
@@ -6858,6 +7003,2777 @@ def _do_caddy_reload(req):
     out = ((r.stdout or '') + (r.stderr or '')).strip()[-600:]
     return {'ok': r.returncode == 0, 'rc': r.returncode,
             **({} if r.returncode == 0 else {'error': out or f'rc={r.returncode}'})}
+
+
+# ── Wazuh agent (ops #1421; Security review ops #1422, conditions C1 to C12) ──
+# ONE op, fixed actions, no generic exec. The console never sends config text: this
+# file builds ossec.conf from a fixed template and validated fields, so a hacked
+# console cannot turn active response, remote commands or remote config back on, and
+# `verify` reads the files back and says whether the lock-down is still intact.
+#   install        a pinned, SHA-256-checked package file (never a repo, never a name)
+#   configure      the five files below, at exact paths, nothing else
+#   service        start/stop/restart/enable/disable on the unit `wazuh-agent` only;
+#                  start, restart and enable are refused while the lock-down is not intact
+#   verify         lock-down problems, enrolled yes/no, last log lines (capped)
+#   drop_password  delete the enrollment password file
+#   lock           set /var/ossec/etc root:wazuh 750 once the agent holds a key (770 only while it has none)
+#   uninstall      purge (Debian) or remove + rm /var/ossec (RPM), drop-in, SELinux module
+WAZUH_VERSION = '4.14.11'
+WAZUH_HOME = '/var/ossec'
+WAZUH_ETC = WAZUH_HOME + '/etc'
+WAZUH_OSSEC_CONF = WAZUH_ETC + '/ossec.conf'
+WAZUH_LOCAL_OPTS = WAZUH_ETC + '/local_internal_options.conf'
+WAZUH_CA_PEM = WAZUH_ETC + '/infratak-server-ca.pem'
+WAZUH_PASS = WAZUH_ETC + '/authd.pass'
+WAZUH_KEYS = WAZUH_ETC + '/client.keys'
+WAZUH_MARK = WAZUH_ETC + '/.infratak-managed'
+WAZUH_LOG = WAZUH_HOME + '/logs/ossec.log'
+WAZUH_DROPIN_DIR = '/etc/systemd/system/wazuh-agent.service.d'
+WAZUH_DROPIN = WAZUH_DROPIN_DIR + '/infratak.conf'
+WAZUH_UNIT = 'wazuh-agent'
+WAZUH_GROUP = 'wazuh'
+# C1: the four files Security hashed (Nov 27, 2026). Anything else named wazuh* is refused.
+WAZUH_PKG_PINS = {
+    'wazuh-agent_4.14.11-1_amd64.deb':
+        'af1dd6e83350ecdb3e9c26a6467e3cc701766bf5519f63b3f213148dd5e8e89d',
+    'wazuh-agent_4.14.11-1_arm64.deb':
+        '28a57d4bb7cb0c441f7b8046b8f15afd37819f0d768663326b4367dd8a8e0318',
+    'wazuh-agent-4.14.11-1.x86_64.rpm':
+        '17362b1e88be0e53704c9c98664c5a92c560ab0abee8e08fcf6c95d6b7f4f316',
+    'wazuh-agent-4.14.11-1.aarch64.rpm':
+        '6e53002ecb212d35d13714c4efe87bf37d2ec1f8725852aad2f59346ded82684',
+}
+# C7: the only log sources that can be ticked. Key -> (log_format, {family: exact file}).
+WAZUH_SOURCES = {
+    'ssh_auth': ('syslog', {'debian': '/var/log/auth.log', 'rhel': '/var/log/secure'}),
+    'fail2ban': ('syslog', {'*': '/var/log/fail2ban.log'}),
+    'caddy_access': ('json', {'*': '/var/log/caddy/takportal-access.log'}),
+    'takserver_api': ('syslog', {'*': '/opt/tak/logs/takserver-api.log'}),
+    'takserver_messaging': ('syslog', {'*': '/opt/tak/logs/takserver-messaging.log'}),
+    'broker_audit': ('syslog', {'*': '/var/log/takwerx-broker/audit.log'}),
+}
+# C5: written whole, never merged. These four lines are the lock-down.
+WAZUH_LOCAL_OPTS_TEXT = (
+    '# local_internal_options.conf - written by infra-TAK. Do not edit: it is rewritten.\n'
+    'agent.remote_conf=0\n'
+    'logcollector.remote_commands=0\n'
+    'wazuh_command.remote_commands=0\n'
+    'sca.remote_commands=0\n')
+# C9: resource keys only. Fleet constants (CLAUDE.md: no per-customer tiers).
+WAZUH_DROPIN_KEYS = (
+    ('MemoryMax', '256M'), ('CPUQuota', '50%'), ('TasksMax', '256'),
+    ('OOMScoreAdjust', '500'), ('Nice', '10'), ('CPUWeight', '20'))
+WAZUH_DROPIN_TEXT = ('# Written by infra-TAK. Resource limits only: the kernel stops the agent '
+                     'before TAK Server.\n[Service]\n'
+                     + ''.join(f'{k}={v}\n' for k, v in WAZUH_DROPIN_KEYS))
+# FIM must not alert on files infra-TAK itself rewrites (C5).
+WAZUH_FIM_IGNORES = ('/etc/caddy/Caddyfile', '/etc/fail2ban/jail.d', '/etc/fail2ban/action.d',
+                     '/etc/ufw/user.rules', '/etc/ufw/user6.rules', '/etc/postfix/generic',
+                     '/etc/postfix/generic.db', '/etc/resolv.conf')
+_WAZUH_ACTIONS = {
+    'install': ({'file'}, {'upgrade'}),
+    'configure': ({'server', 'agent_name', 'sources'}, {'ca_pem', 'password'}),
+    'service': ({'verb'}, set()),
+    'verify': (set(), set()),
+    'drop_password': (set(), set()),
+    'lock': (set(), set()),
+    'uninstall': (set(), set()),
+}
+_WAZUH_VERBS = ('start', 'stop', 'restart', 'enable', 'disable')
+_WAZUH_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$')
+_WAZUH_DNS_RE = re.compile(
+    r'^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$')
+_WAZUH_PW_RE = re.compile(r'^[\x21-\x7e]([\x20-\x7e]{0,126}[\x21-\x7e])?$')
+_WAZUH_PEM_RE = re.compile(r'-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----')
+_WAZUH_OPTS_REQUIRED = ('agent.remote_conf', 'logcollector.remote_commands',
+                        'wazuh_command.remote_commands', 'sca.remote_commands')
+
+
+def _wazuh_family():
+    if shutil.which('apt-get', path=BROKER_TRUSTED_PATH) and shutil.which('dpkg', path=BROKER_TRUSTED_PATH):
+        return 'debian'
+    if shutil.which('dnf', path=BROKER_TRUSTED_PATH) or shutil.which('yum', path=BROKER_TRUSTED_PATH):
+        return 'rhel'
+    return ''
+
+
+def _wazuh_arch():
+    m = os.uname().machine
+    return {'x86_64': 'amd64', 'amd64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(m, '')
+
+
+def _wazuh_pkg_name_for(family, arch):
+    """The one pinned file name for this box, or ''."""
+    for name in WAZUH_PKG_PINS:
+        if family == 'debian' and name.endswith(f'_{arch}.deb'):
+            return name
+        if family == 'rhel' and name.endswith('.rpm') and name.endswith(
+                {'amd64': '.x86_64.rpm', 'arm64': '.aarch64.rpm'}.get(arch, '.none')):
+            return name
+    return ''
+
+
+def _verify_wazuh_pkg(path, name):
+    """C1: SHA-256 of the staged copy must equal the pinned constant for this exact name."""
+    want = WAZUH_PKG_PINS.get(name)
+    if not want:
+        _pkg_refuse(name, f'it is not one of the pinned Wazuh agent {WAZUH_VERSION} files. '
+                          f'infra-TAK installs only those exact files, never a Wazuh repository.')
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+    if h.hexdigest() != want:
+        _pkg_refuse(name, 'its SHA-256 does not match the pinned value (damaged, or changed '
+                          'after Wazuh published it). Download it again, then try again.')
+
+
+def _wazuh_valid_server(v):
+    if not isinstance(v, str) or not v or len(v) > 253:
+        return False
+    try:
+        ip = ipaddress.ip_address(v)
+        return not (ip.is_unspecified or ip.is_multicast)
+    except ValueError:
+        pass
+    return bool(_WAZUH_DNS_RE.fullmatch(v)) and not v.replace('.', '').isdigit()
+
+
+def _wazuh_xml(v):
+    return (str(v).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+            .replace('"', '&quot;').replace("'", '&apos;'))
+
+
+def _wazuh_source_path(key, family):
+    fmt, paths = WAZUH_SOURCES[key]
+    return fmt, paths.get(family) or paths.get('*')
+
+
+def _wazuh_render_ossec(server, agent_name, sources, family):
+    """The whole ossec.conf. Fixed template; only server, agent_name and the ticked
+    sources vary, and each is validated before it gets here."""
+    s, n = _wazuh_xml(server), _wazuh_xml(agent_name)
+    out = [
+        '<!-- Written by infra-TAK. Rewritten on every install, Update Now and console start: '
+        'edits are lost. -->',
+        '<ossec_config>',
+        '  <client>',
+        '    <server>',
+        f'      <address>{s}</address>',
+        '      <port>1514</port>',
+        '      <protocol>tcp</protocol>',
+        '    </server>',
+        '    <enrollment>',
+        '      <enabled>yes</enabled>',
+        f'      <manager_address>{s}</manager_address>',
+        '      <port>1515</port>',
+        f'      <agent_name>{n}</agent_name>',
+        f'      <server_ca_path>{WAZUH_CA_PEM}</server_ca_path>',
+        f'      <authorization_pass_path>{WAZUH_PASS}</authorization_pass_path>',
+        '    </enrollment>',
+        '    <notify_time>20</notify_time>',
+        '    <time-reconnect>60</time-reconnect>',
+        '    <auto_restart>yes</auto_restart>',
+        '    <crypto_method>aes</crypto_method>',
+        '  </client>',
+        '  <client_buffer>',
+        '    <disabled>no</disabled>',
+        '    <queue_size>5000</queue_size>',
+        '    <events_per_second>500</events_per_second>',
+        '  </client_buffer>',
+        '  <rootcheck>',
+        '    <disabled>yes</disabled>',
+        '  </rootcheck>',
+        '  <wodle name="cis-cat">',
+        '    <disabled>yes</disabled>',
+        '  </wodle>',
+        '  <wodle name="osquery">',
+        '    <disabled>yes</disabled>',
+        '  </wodle>',
+        '  <wodle name="syscollector">',
+        '    <disabled>no</disabled>',
+        '    <interval>1h</interval>',
+        '    <scan_on_start>yes</scan_on_start>',
+        '    <hardware>yes</hardware>',
+        '    <os>yes</os>',
+        '    <network>yes</network>',
+        '    <packages>yes</packages>',
+        '    <ports all="yes">yes</ports>',
+        '    <processes>no</processes>',
+        '    <users>no</users>',
+        '    <groups>no</groups>',
+        '    <services>no</services>',
+        '    <browser_extensions>no</browser_extensions>',
+        '    <synchronization>',
+        '      <max_eps>10</max_eps>',
+        '    </synchronization>',
+        '  </wodle>',
+        '  <sca>',
+        '    <enabled>no</enabled>',
+        '  </sca>',
+        '  <syscheck>',
+        '    <disabled>no</disabled>',
+        '    <frequency>43200</frequency>',
+        '    <scan_on_start>yes</scan_on_start>',
+        '    <directories>/etc,/usr/bin,/usr/sbin</directories>',
+        '    <directories>/bin,/sbin,/boot</directories>',
+    ]
+    for p in ('/etc/mtab', '/etc/hosts.deny', '/etc/mail/statistics', '/etc/random-seed',
+              '/etc/random.seed', '/etc/adjtime', '/etc/httpd/logs', '/etc/utmpx', '/etc/wtmpx',
+              '/etc/cups/certs', '/etc/dumpdates', '/etc/svc/volatile') + WAZUH_FIM_IGNORES:
+        out.append(f'    <ignore>{p}</ignore>')
+    out += [
+        '    <ignore type="sregex">.log$|.swp$</ignore>',
+        '    <nodiff type="sregex">^/etc/ssl/private/|^/etc/pki/tls/private/</nodiff>',
+        '    <nodiff>/etc/shadow</nodiff>',
+        '    <nodiff>/etc/shadow-</nodiff>',
+        '    <nodiff>/etc/gshadow</nodiff>',
+        '    <nodiff>/etc/gshadow-</nodiff>',
+        '    <skip_nfs>yes</skip_nfs>',
+        '    <skip_dev>yes</skip_dev>',
+        '    <skip_proc>yes</skip_proc>',
+        '    <skip_sys>yes</skip_sys>',
+        '    <process_priority>10</process_priority>',
+        '    <max_eps>50</max_eps>',
+        '    <synchronization>',
+        '      <enabled>yes</enabled>',
+        '      <interval>5m</interval>',
+        '      <max_eps>10</max_eps>',
+        '    </synchronization>',
+        '  </syscheck>',
+    ]
+    for key in sources:
+        fmt, path = _wazuh_source_path(key, family)
+        out += ['  <localfile>', f'    <log_format>{fmt}</log_format>',
+                f'    <location>{path}</location>', '  </localfile>']
+    out += [
+        '  <active-response>',
+        '    <disabled>yes</disabled>',
+        '    <ca_store>etc/wpk_root.pem</ca_store>',
+        '    <ca_verification>yes</ca_verification>',
+        '  </active-response>',
+        '  <logging>',
+        '    <log_format>plain</log_format>',
+        '  </logging>',
+        '</ossec_config>',
+        '']
+    return '\n'.join(out)
+
+
+def _wazuh_conf_problems(ossec_text, opts_text, dropin_text=None):
+    """C3/C5/C6: every way ossec.conf, local_internal_options.conf and the unit drop-in can be
+    out of the lock-down. [] = intact. Works on text, so it judges a hostile file the same
+    way it judges ours."""
+    import xml.etree.ElementTree as ET
+    p = []
+    try:
+        root = ET.fromstring(ossec_text)
+    except ET.ParseError:
+        return ['ossec.conf is not the single-block file infra-TAK writes (it does not parse)']
+    if root.tag != 'ossec_config':
+        return ['ossec.conf has no ossec_config root']
+    allowed_top = {'client', 'client_buffer', 'rootcheck', 'wodle', 'sca', 'syscheck',
+                   'localfile', 'active-response', 'logging'}
+    for el in root:
+        if el.tag not in allowed_top:
+            p.append(f'<{el.tag}> is not allowed')
+    ars = root.findall('active-response')
+    if not ars or any((a.findtext('disabled') or '').strip().lower() != 'yes' for a in ars):
+        p.append('active response is not disabled')
+    if any((a.findtext('ca_verification') or '').strip().lower() != 'yes' for a in ars):
+        p.append('active-response ca_verification is not yes')
+    rcs = root.findall('rootcheck')
+    if not rcs or any((r.findtext('disabled') or '').strip().lower() != 'yes' for r in rcs):
+        p.append('rootcheck is not disabled')
+    scas = root.findall('sca')
+    if any((s.findtext('enabled') or '').strip().lower() != 'no' for s in scas):
+        p.append('sca is not disabled')
+    for w in root.findall('wodle'):
+        name = w.get('name')
+        if name in ('cis-cat', 'osquery'):
+            if (w.findtext('disabled') or '').strip().lower() != 'yes':
+                p.append(f'wodle {name} is not disabled')
+        elif name == 'syscollector':
+            for k in ('processes', 'users', 'groups', 'services', 'browser_extensions'):
+                if (w.findtext(k) or '').strip().lower() != 'no':
+                    p.append(f'syscollector {k} is not off')
+        else:
+            p.append(f'wodle {name!r} is not allowed')
+    paths = set()
+    for key in WAZUH_SOURCES:
+        for fam in ('debian', 'rhel'):
+            paths.add(_wazuh_source_path(key, fam)[1])
+    for lf in root.findall('localfile'):
+        fmt = (lf.findtext('log_format') or '').strip()
+        loc = (lf.findtext('location') or '').strip()
+        if lf.find('command') is not None or lf.find('alias') is not None or lf.find('frequency') is not None \
+                or fmt not in ('syslog', 'json'):
+            p.append(f'localfile {loc or fmt!r} runs a command or has a format that is not allowed')
+        elif loc not in paths:
+            p.append(f'localfile {loc!r} is not one of the log sources infra-TAK offers')
+    for sc in root.findall('syscheck'):
+        for d in sc.iter('directories'):
+            for att in ('report_changes', 'whodata'):
+                if (d.get(att) or '').lower() == 'yes':
+                    p.append(f'syscheck {att} is on')
+        if sc.find('audit') is not None:
+            p.append('syscheck audit is on')
+    cl = root.findall('client')
+    if len(cl) != 1 or len(cl[0].findall('server')) != 1:
+        p.append('there must be exactly one server')
+    else:
+        proto = (cl[0].find('server').findtext('protocol') or 'tcp').strip().lower()
+        if proto != 'tcp':
+            p.append('server protocol is not tcp')
+        enr = cl[0].find('enrollment')
+        if enr is None or (enr.findtext('server_ca_path') or '').strip() != WAZUH_CA_PEM:
+            p.append('server certificate check (server_ca_path) is not set')
+    opts = {}
+    for ln in (opts_text or '').splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith('#') and '=' in ln:
+            k, v = ln.split('=', 1)
+            opts[k.strip()] = v.strip()
+    for k in _WAZUH_OPTS_REQUIRED:
+        if opts.get(k) != '0':
+            p.append(f'{k} is not 0')
+    for k, v in opts.items():
+        if k not in _WAZUH_OPTS_REQUIRED and ('remote_commands' in k or 'remote_conf' in k) and v != '0':
+            p.append(f'{k} is not 0')
+    if dropin_text is not None:
+        want = dict(WAZUH_DROPIN_KEYS)
+        got, section_ok = {}, True
+        for ln in dropin_text.splitlines():
+            ln = ln.strip()
+            if not ln or ln.startswith('#'):
+                continue
+            if ln.startswith('['):
+                section_ok = section_ok and ln == '[Service]'
+            elif '=' in ln:
+                k, v = ln.split('=', 1)
+                got[k.strip()] = v.strip()
+        if not section_ok or got != want:
+            p.append('systemd drop-in is not the resource-limit file infra-TAK writes')
+    return p
+
+
+def _wazuh_read(path, limit=1 << 20):
+    try:
+        return _read_small_nofollow(path, limit).decode('utf-8', 'replace')
+    except OSError:
+        return None
+
+
+def _wazuh_root_dir(path):
+    """A real (not symlinked), root-owned directory."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == 0
+
+
+def _wazuh_home_ok():
+    """/var/ossec must be a real, root-owned directory nobody else can write to, and
+    /var/ossec/etc a real directory owned by root or by the `wazuh` account. The 4.14.11
+    package makes etc `wazuh:wazuh 770` (read on a real box, ops #1421), so "root-owned"
+    would refuse every install. Root only writes below /var/ossec through mkstemp + rename,
+    which never follows a link, and `wazuh` cannot replace /var/ossec/etc itself (it has
+    no write access to /var/ossec)."""
+    try:
+        home, etc = os.lstat(WAZUH_HOME), os.lstat(WAZUH_ETC)
+    except OSError:
+        return False
+    try:
+        wazuh_uid = pwd.getpwnam(WAZUH_GROUP).pw_uid
+    except KeyError:
+        wazuh_uid = 0
+    return (stat.S_ISDIR(home.st_mode) and home.st_uid == 0 and not (home.st_mode & 0o022)
+            and stat.S_ISDIR(etc.st_mode) and etc.st_uid in (0, wazuh_uid))
+
+
+def _wazuh_keys_size():
+    """Bytes in client.keys (0 when it is empty, missing or not a plain file)."""
+    try:
+        st = os.lstat(WAZUH_KEYS)
+    except OSError:
+        return 0
+    return st.st_size if stat.S_ISREG(st.st_mode) else 0
+
+
+def _wazuh_etc_unlocked():
+    """Why /var/ossec/etc can still be changed by the agent's own account, or '' when it is fine.
+    The package makes it `wazuh:wazuh 770` (read on a real box, ops #1421). The network-facing
+    `wazuh-agentd` runs as `wazuh`, so it could swap ossec.conf, local_internal_options.conf or
+    wpk_root.pem there and the root daemons would read the swap at the next start (Security,
+    ops #1422). So once the agent holds a key the folder must be `root:wazuh 750`.
+    While client.keys is EMPTY the folder is root:wazuh 770 on purpose: enrollment is the one thing
+    agentd needs to write there (it creates client.keys.XXXXXX and renames it; plain 750 gave
+    EACCES and no key on Ubuntu, Rocky and ARM, Nov 28, ops #1421)."""
+    try:
+        st = os.lstat(WAZUH_ETC)
+    except OSError:
+        return 'the agent configuration folder (/var/ossec/etc) is missing'
+    if not stat.S_ISDIR(st.st_mode):
+        return 'the agent configuration folder (/var/ossec/etc) is not a real folder'
+    if st.st_mode & 0o002:
+        return 'everyone can change the agent configuration folder (/var/ossec/etc)'
+    if _wazuh_keys_size() > 0 and (st.st_uid != 0 or (st.st_mode & 0o022)):
+        return ('the agent account can change its own configuration folder '
+                '(/var/ossec/etc is not root:wazuh 750 although the agent is enrolled)')
+    return ''
+
+
+def _wazuh_lock_etc():
+    """Set /var/ossec/etc by the enrollment state and keep client.keys an existing file the agent
+    can write (wazuh:wazuh 660):
+      client.keys has content  -> root:wazuh 750   (the agent is enrolled: nothing to write there)
+      client.keys is empty     -> root:wazuh 770   (the enrollment window: agentd writes a temp file)
+    Called on install, upgrade, every configure and after every enrollment, so the open state
+    lasts only from the start of an enrollment until the key is stored. Works through a directory
+    file descriptor opened with O_NOFOLLOW, so a link is never followed. Raises OSError."""
+    gid = grp.getgrnam(WAZUH_GROUP).gr_gid
+    try:
+        uid = pwd.getpwnam(WAZUH_GROUP).pw_uid
+    except KeyError:
+        uid = 0
+    dfd = os.open(WAZUH_ETC, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+            raise OSError(f'{WAZUH_ETC} is not a directory root or the agent account owns')
+        try:
+            kfd = os.open('client.keys', os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+        except FileNotFoundError:
+            kfd = os.open('client.keys', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                          | os.O_NONBLOCK | os.O_CLOEXEC, 0o660, dir_fd=dfd)
+        try:
+            kst = os.fstat(kfd)
+            if not stat.S_ISREG(kst.st_mode):
+                raise OSError('client.keys is not a plain file')
+            os.fchown(kfd, uid, gid)
+            os.fchmod(kfd, 0o660)
+            enrolled = kst.st_size > 0
+        finally:
+            os.close(kfd)
+        os.fchown(dfd, 0, gid)
+        os.fchmod(dfd, 0o750 if enrolled else 0o770)
+    finally:
+        os.close(dfd)
+
+
+def _wazuh_close_etc():
+    """Set /var/ossec/etc to root:wazuh 750 whether or not the agent holds a key. Used when an
+    enrollment ended with no key: nothing is enrolling, so the folder must not stay open
+    (Security condition, ops #1422, Sat Nov 28, 2:07 PM PT). Same fd-based, no-link walk as
+    _wazuh_lock_etc. Raises OSError."""
+    gid = grp.getgrnam(WAZUH_GROUP).gr_gid
+    try:
+        uid = pwd.getpwnam(WAZUH_GROUP).pw_uid
+    except KeyError:
+        uid = 0
+    dfd = os.open(WAZUH_ETC, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+            raise OSError(f'{WAZUH_ETC} is not a directory root or the agent account owns')
+        os.fchown(dfd, 0, gid)
+        os.fchmod(dfd, 0o750)
+    finally:
+        os.close(dfd)
+
+
+def _wazuh_write(path, data, mode):
+    """Atomic write of one of OUR exact paths, root:wazuh `mode`. Never follows a symlink."""
+    if path not in (WAZUH_OSSEC_CONF, WAZUH_LOCAL_OPTS, WAZUH_CA_PEM, WAZUH_PASS, WAZUH_MARK):
+        raise Denied(f'wazuh_agent: {path} is not a file this op writes')
+    if not _wazuh_home_ok():
+        raise Denied('wazuh_agent: /var/ossec is missing or not a root-owned directory')
+    gid = grp.getgrnam(WAZUH_GROUP).gr_gid
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix='.infratak-')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            os.fchown(f.fileno(), 0, gid)
+            os.fchmod(f.fileno(), mode)
+            f.write(data if isinstance(data, bytes) else data.encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _wazuh_clean_pem(pem):
+    """One certificate, not expired, rebuilt from its base64 body. Returns (pem_text, why)."""
+    if not isinstance(pem, str) or not pem.strip() or len(pem) > 16384:
+        return None, 'the server certificate is empty or larger than 16 KB'
+    blocks = _WAZUH_PEM_RE.findall(pem)
+    if len(blocks) != 1 or pem.count('BEGIN') != 1:
+        return None, 'the file must hold exactly one certificate'
+    body = ''.join(blocks[0].split())
+    if not re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', body):
+        return None, 'the certificate is not valid PEM'
+    clean = '-----BEGIN CERTIFICATE-----\n' + '\n'.join(
+        body[i:i + 64] for i in range(0, len(body), 64)) + '\n-----END CERTIFICATE-----\n'
+    openssl = shutil.which('openssl', path=BROKER_TRUSTED_PATH)
+    if not openssl:
+        return None, 'openssl is not installed, so the certificate cannot be checked'
+    r = subprocess.run([openssl, 'x509', '-noout', '-checkend', '0'], input=clean.encode(),
+                       capture_output=True, timeout=30, cwd='/', env={'PATH': BROKER_TRUSTED_PATH, 'LC_ALL': 'C'})
+    if r.returncode != 0:
+        out = (r.stdout + r.stderr).decode('utf-8', 'replace')
+        return None, ('the certificate has expired' if 'will expire' in out
+                      else 'the certificate does not parse')
+    return clean, ''
+
+
+def _check_wazuh_agent(req):
+    action = req.get('action')
+    if action not in _WAZUH_ACTIONS:
+        raise Denied(f'wazuh_agent: unknown action {str(action)[:40]!r}')
+    need, opt = _WAZUH_ACTIONS[action]
+    got = set(req) - {'op', 'action', 'timeout'}
+    if got - need - opt:
+        raise Denied(f'wazuh_agent {action}: fields not allowed: {sorted(got - need - opt)}')
+    if need - got:
+        raise Denied(f'wazuh_agent {action}: missing fields: {sorted(need - got)}')
+    if action == 'install':
+        f = req.get('file')
+        if not (isinstance(f, str) and f.startswith('/') and os.path.basename(f) in WAZUH_PKG_PINS):
+            raise Denied('wazuh_agent install: file must be an absolute path to one of the pinned '
+                         f'Wazuh agent {WAZUH_VERSION} package files')
+        if 'upgrade' in req and not isinstance(req['upgrade'], bool):
+            raise Denied('wazuh_agent install: upgrade must be true or false')
+    elif action == 'configure':
+        if not _wazuh_valid_server(req.get('server')):
+            raise Denied('wazuh_agent configure: the server must be a host name or IP address')
+        if not (isinstance(req.get('agent_name'), str) and _WAZUH_NAME_RE.fullmatch(req['agent_name'])):
+            raise Denied('wazuh_agent configure: agent_name may use letters, digits, . _ - '
+                         '(2 to 63 characters)')
+        src = req.get('sources')
+        if not (isinstance(src, list) and len(src) <= len(WAZUH_SOURCES)
+                and all(isinstance(k, str) and k in WAZUH_SOURCES for k in src)
+                and len(set(src)) == len(src)):
+            raise Denied('wazuh_agent configure: sources must be a list of offered log sources')
+        if 'password' in req and not (isinstance(req['password'], str)
+                                      and _WAZUH_PW_RE.fullmatch(req['password'])):
+            raise Denied('wazuh_agent configure: the password must be 1 to 128 printable '
+                         'characters on one line')
+        if 'ca_pem' in req:
+            _clean, why = _wazuh_clean_pem(req['ca_pem'])
+            if why:
+                raise Denied(f'wazuh_agent configure: {why}')
+    elif action == 'service':
+        if req.get('verb') not in _WAZUH_VERBS:
+            raise Denied(f'wazuh_agent service: verb must be one of {", ".join(_WAZUH_VERBS)}')
+
+
+def _wazuh_run(argv, timeout=120):
+    exe = shutil.which(os.path.basename(argv[0]), path=BROKER_TRUSTED_PATH)
+    if not exe:
+        return None, f'{argv[0]} not found'
+    env = {'PATH': BROKER_TRUSTED_PATH, 'LC_ALL': 'C'}
+    try:
+        r = subprocess.run([exe] + list(argv[1:]), capture_output=True, text=True, timeout=timeout,
+                           cwd='/', env=env)
+    except subprocess.TimeoutExpired:
+        return None, f'{argv[0]} did not finish in {timeout}s'
+    except OSError as e:
+        return None, f'{argv[0]} could not run: {e}'
+    return r, ''
+
+
+def _wazuh_pkg_installed(family):
+    """True when the wazuh-agent package is installed."""
+    if family == 'debian':
+        r, _ = _wazuh_run(['dpkg-query', '-W', '-f', '${db:Status-Abbrev}', 'wazuh-agent'])
+        return bool(r and r.returncode == 0 and r.stdout[:2] in ('ii', 'hi'))
+    r, _ = _wazuh_run(['rpm', '-q', 'wazuh-agent'])
+    return bool(r and r.returncode == 0)
+
+
+def _wazuh_existing_wazuh(family):
+    """Why a fresh install must refuse: something Wazuh is already on this box."""
+    if os.path.lexists(WAZUH_HOME):
+        return f'{WAZUH_HOME} already exists. It may be an agent someone installed by hand, so infra-TAK leaves it alone.'
+    if family == 'debian':
+        r, _ = _wazuh_run(['dpkg-query', '-W', '-f', '${Package} ${db:Status-Abbrev}\n', 'wazuh*'])
+        lines = [ln for ln in ((r.stdout if r else '') or '').splitlines() if ln.strip()]
+        if any(ln.rstrip()[-3:].strip() != 'un' for ln in lines):
+            return 'a Wazuh package is already installed or has left files on this server'
+    else:
+        r, _ = _wazuh_run(['rpm', '-qa', 'wazuh*'])
+        if r and r.stdout.strip():
+            return 'a Wazuh package is already installed on this server'
+    return ''
+
+
+_WAZUH_UP_RE = re.compile(r'Connected to the server')
+_WAZUH_DOWN_RE = re.compile(r'Unable to connect to any server|Lost connection|Server unavailable')
+
+
+def _wazuh_read_log(path, window=65536):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return ''
+    try:
+        size = os.fstat(fd).st_size
+        os.lseek(fd, max(0, size - window), os.SEEK_SET)
+        return os.read(fd, window).decode('utf-8', 'replace')
+    finally:
+        os.close(fd)
+
+
+def _wazuh_connected(text):
+    """True when the newest 'Connected to the server' is newer than the newest loss. Read from a
+    64 KB window, not the 40-line tail: the file-scan start-up writes hundreds of lines after it
+    (found on the first update test, Nov 27: the card said not connected while the server saw the agent)."""
+    up = max((m.start() for m in _WAZUH_UP_RE.finditer(text)), default=-1)
+    down = max((m.start() for m in _WAZUH_DOWN_RE.finditer(text)), default=-1)
+    return up > down
+
+
+def _wazuh_tail(path, lines=40, cap=4096):
+    return '\n'.join(_wazuh_read_log(path).splitlines()[-lines:])[-cap:]
+
+
+def _wazuh_state():
+    keys = 0
+    try:
+        keys = os.lstat(WAZUH_KEYS).st_size
+    except OSError:
+        pass
+    ossec = _wazuh_read(WAZUH_OSSEC_CONF)
+    problems = (['ossec.conf is missing'] if ossec is None else
+                _wazuh_conf_problems(ossec, _wazuh_read(WAZUH_LOCAL_OPTS) or '',
+                                     _wazuh_read(WAZUH_DROPIN)))
+    if ossec is not None and _wazuh_read(WAZUH_DROPIN) is None:
+        problems.append('systemd drop-in is missing')
+    if ossec is not None and _wazuh_read(WAZUH_CA_PEM) is None:
+        problems.append('server certificate file is missing')
+    if ossec is not None:
+        why = _wazuh_etc_unlocked()
+        if why:
+            problems.append(why)
+    return {'enrolled': keys > 0, 'problems': problems,
+            'password_file': os.path.lexists(WAZUH_PASS), 'managed': os.path.lexists(WAZUH_MARK)}
+
+
+def _do_wazuh_agent(req):
+    action = req['action']
+    family = _wazuh_family()
+    if not family:
+        return {'ok': False, 'error': 'this server has neither apt-get nor dnf'}
+    if action == 'install':
+        return _wazuh_install(req, family)
+    if action == 'configure':
+        return _wazuh_configure(req, family)
+    if action == 'service':
+        return _wazuh_service(req)
+    if action == 'verify':
+        st = _wazuh_state()
+        window = _wazuh_read_log(WAZUH_LOG)
+        st.update(ok=True, log='\n'.join(window.splitlines()[-40:])[-4096:], connected=_wazuh_connected(window))
+        return st
+    if action == 'lock':
+        # Called by the console right after an enrollment ends: closes the folder as soon as the key is stored.
+        if not _wazuh_home_ok():
+            return {'ok': False, 'error': 'the Wazuh agent is not installed (no /var/ossec)'}
+        if _wazuh_keys_size() == 0:
+            # The enrollment ended and no key was stored (certificate refused, wrong password, timeout).
+            # Nothing is enrolling now, so the agent must not keep running and retrying with the
+            # folder open: stop it (and keep it from starting at boot) and close the folder. The
+            # next Deploy or Re-enroll opens it again through `configure` (Security, ops #1422).
+            for verb in ('stop', 'disable'):
+                _wazuh_run(['systemctl', verb, WAZUH_UNIT], 60)
+            try:
+                _wazuh_close_etc()
+            except OSError as e:
+                return {'ok': False, 'error': f'could not close /var/ossec/etc: {e}'}
+            # `stopped` is what systemd says now, not what we asked for (Security, ops #1422).
+            r, _ = _wazuh_run(['systemctl', 'is-active', WAZUH_UNIT], 30)
+            stopped = bool(r and (r.stdout or '').strip() in ('inactive', 'failed', 'dead'))
+            return {'ok': True, 'locked': not _wazuh_etc_unlocked(), 'enrolled': False, 'stopped': stopped}
+        try:
+            _wazuh_lock_etc()
+        except OSError as e:
+            return {'ok': False, 'error': f'could not set /var/ossec/etc: {e}'}
+        return {'ok': True, 'locked': not _wazuh_etc_unlocked(), 'enrolled': _wazuh_keys_size() > 0}
+    if action == 'drop_password':
+        try:
+            os.unlink(WAZUH_PASS)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            return {'ok': False, 'error': f'could not remove the password file: {e}'}
+        return {'ok': True}
+    return _wazuh_uninstall(family)
+
+
+def _wazuh_install(req, family):
+    arch = _wazuh_arch()
+    name = _wazuh_pkg_name_for(family, arch)
+    if not name or os.path.basename(req['file']) != name:
+        return {'ok': False, 'error': f'the pinned Wazuh file for this server is {name or "none (unsupported CPU)"}'}
+    upgrade = bool(req.get('upgrade'))
+    if upgrade:
+        if not (os.path.lexists(WAZUH_MARK) and _wazuh_pkg_installed(family)):
+            return {'ok': False, 'error': 'upgrade refused: this is not an agent infra-TAK installed'}
+    else:
+        why = _wazuh_existing_wazuh(family)
+        if why:
+            return {'ok': False, 'error': why}
+    was_enabled = False
+    if upgrade:
+        r0, _ = _wazuh_run(['systemctl', 'is-enabled', WAZUH_UNIT], 30)
+        was_enabled = bool(r0 and (r0.stdout or '').strip() == 'enabled')
+    # No --allow-downgrades (Security, ops #1422): the pin is one version, so an update is
+    # always an upgrade, and an older agent with known holes can never be put back.
+    tool = ['apt-get', 'install', '-y'] if family == 'debian' else ['dnf', 'install', '-y']
+    try:
+        res = _do_exec({'op': 'exec', 'argv': tool + [req['file']], 'timeout': 900, 'cwd': '/'})
+    except Denied as d:
+        return {'ok': False, 'error': str(d)}
+    rc = res.get('returncode')
+    out = (base64.b64decode(res.get('stderr_b64') or b'') + base64.b64decode(res.get('stdout_b64') or b'')
+           ).decode('utf-8', 'replace').strip()[-600:]
+    # C2: nothing runs until we say so. Whatever the package scripts did, stop it now.
+    for verb in ('stop', 'disable'):
+        _wazuh_run(['systemctl', verb, WAZUH_UNIT], 60)
+    _wazuh_run(['systemctl', 'daemon-reload'], 60)
+    if upgrade and was_enabled and rc == 0:
+        # an update must not turn off start-at-boot (found on the reboot test, Nov 27)
+        _wazuh_run(['systemctl', 'enable', WAZUH_UNIT], 60)
+    if rc == 0 and not upgrade and _wazuh_home_ok():
+        # We just checked nothing Wazuh was on this box, so this agent is ours: mark it now.
+        # Uninstall refuses an agent without this mark (Security, ops #1422), so a failed
+        # configure after a good install can still be uninstalled.
+        _wazuh_write(WAZUH_MARK, 'managed by infra-TAK\n', 0o640)
+    if rc == 0 and _wazuh_home_ok():
+        # The package (install and upgrade) hands /var/ossec/etc to the agent's account:
+        # take it back before anything starts (Security, ops #1422).
+        try:
+            _wazuh_lock_etc()
+        except OSError as e:
+            return {'ok': False, 'rc': rc, 'error': f'could not lock /var/ossec/etc: {e}'}
+    return {'ok': rc == 0, 'rc': rc, **({} if rc == 0 else {'error': out or f'rc={rc}'})}
+
+
+def _wazuh_configure(req, family):
+    if not _wazuh_home_ok():
+        return {'ok': False, 'error': 'the Wazuh agent is not installed (no /var/ossec)'}
+    try:
+        _wazuh_lock_etc()        # every configure (install, re-enroll, Update Now, console start) re-asserts it
+    except OSError as e:
+        return {'ok': False, 'error': f'could not lock /var/ossec/etc: {e}'}
+    if 'ca_pem' in req:
+        pem, why = _wazuh_clean_pem(req['ca_pem'])
+        if why:
+            return {'ok': False, 'error': why}
+        _wazuh_write(WAZUH_CA_PEM, pem, 0o644)
+    else:
+        pem, why = _wazuh_clean_pem(_wazuh_read(WAZUH_CA_PEM, 20000) or '')
+        if why:
+            return {'ok': False, 'error': f'no usable server certificate on file: {why}'}
+    if 'password' in req:
+        # A new enrollment (new server, new name, retry): an agent that already holds keys
+        # does not enroll again, and the old keys belong to the old server. Stop the agent
+        # and empty client.keys first (Wazuh's own way to re-register an agent).
+        _wazuh_run(['systemctl', 'stop', WAZUH_UNIT], 90)
+        try:
+            fd = os.open(WAZUH_KEYS, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.ftruncate(fd, 0)
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            return {'ok': False, 'error': f'could not reset the old agent keys: {e}'}
+        try:
+            _wazuh_lock_etc()       # keys are empty now: open the folder for this enrollment only
+        except OSError as e:
+            return {'ok': False, 'error': f'could not set /var/ossec/etc: {e}'}
+        _wazuh_write(WAZUH_PASS, req['password'] + '\n', 0o640)
+    _wazuh_write(WAZUH_OSSEC_CONF, _wazuh_render_ossec(req['server'], req['agent_name'],
+                                                       req['sources'], family), 0o640)
+    _wazuh_write(WAZUH_LOCAL_OPTS, WAZUH_LOCAL_OPTS_TEXT, 0o640)
+    _wazuh_write(WAZUH_MARK, 'managed by infra-TAK\n', 0o640)
+    # the drop-in: root-owned, 0644, in a root-owned directory
+    os.makedirs(WAZUH_DROPIN_DIR, mode=0o755, exist_ok=True)
+    if not _wazuh_root_dir(WAZUH_DROPIN_DIR):
+        return {'ok': False, 'error': f'{WAZUH_DROPIN_DIR} is not a root-owned directory'}
+    fd, tmp = tempfile.mkstemp(dir=WAZUH_DROPIN_DIR, prefix='.infratak-')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            os.fchown(f.fileno(), 0, 0)
+            os.fchmod(f.fileno(), 0o644)
+            f.write(WAZUH_DROPIN_TEXT.encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, WAZUH_DROPIN)
+        tmp = None
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    _wazuh_run(['systemctl', 'daemon-reload'], 60)
+    st = _wazuh_state()
+    return {'ok': not st['problems'], 'problems': st['problems'], 'enrolled': st['enrolled'],
+            **({} if not st['problems'] else {'error': 'lock-down check failed: ' + '; '.join(st['problems'])[:300]})}
+
+
+def _wazuh_service(req):
+    verb = req['verb']
+    if verb in ('start', 'restart', 'enable'):
+        st = _wazuh_state()
+        if st['problems']:
+            return {'ok': False, 'error': 'refused: the lock-down is not intact: '
+                    + '; '.join(st['problems'])[:300]}
+    r, err = _wazuh_run(['systemctl', verb, WAZUH_UNIT], 90)
+    if r is None:
+        return {'ok': False, 'error': err}
+    out = ((r.stdout or '') + (r.stderr or '')).strip()[-400:]
+    return {'ok': r.returncode == 0, 'rc': r.returncode, **({} if r.returncode == 0 else {'error': out})}
+
+
+def _wazuh_uninstall(family):
+    # Security, ops #1422: this op ends with rm -rf /var/ossec, so it works only on an agent
+    # infra-TAK installed (the mark file is written at install, inside /var/ossec). An operator's
+    # own hand-installed agent has no mark and is left byte-identical. A mark with no package
+    # is a half-finished uninstall of ours: it may be cleaned up again.
+    if not os.path.lexists(WAZUH_HOME) and not _wazuh_pkg_installed(family):
+        return {'ok': True, 'nothing': True}        # already gone: a second press of Uninstall is not an error
+    if not (_wazuh_root_dir(WAZUH_HOME) and os.path.isfile(WAZUH_MARK) and not os.path.islink(WAZUH_MARK)):
+        return {'ok': False, 'error': 'uninstall refused: this is not an agent infra-TAK installed, '
+                                      'so infra-TAK leaves it alone'}
+    for verb in ('stop', 'disable'):
+        _wazuh_run(['systemctl', verb, WAZUH_UNIT], 60)
+    if family == 'debian':
+        r, err = _wazuh_run(['apt-get', 'purge', '-y', 'wazuh-agent'], 600)
+    else:
+        r, err = _wazuh_run(['dnf', 'remove', '-y', 'wazuh-agent'], 600)
+        if r is not None and r.returncode == 0:
+            sm, _ = _wazuh_run(['semodule', '-l'], 60)
+            if sm is not None and re.search(r'^wazuh\b', sm.stdout or '', re.M):
+                _wazuh_run(['semodule', '-r', 'wazuh'], 120)
+    if r is None:
+        return {'ok': False, 'error': err}
+    if r.returncode != 0 and _wazuh_pkg_installed(family):
+        return {'ok': False, 'error': ((r.stderr or '') + (r.stdout or '')).strip()[-400:]}
+    try:
+        if _wazuh_root_dir(WAZUH_HOME):          # exact path, a real root-owned directory, never a link
+            shutil.rmtree(WAZUH_HOME)
+    except OSError as e:
+        return {'ok': False, 'error': f'could not remove {WAZUH_HOME}: {e}'}
+    shutil.rmtree(WAZUH_DROPIN_DIR, ignore_errors=True)
+    _wazuh_run(['systemctl', 'daemon-reload'], 60)
+    return {'ok': not os.path.lexists(WAZUH_HOME) and not _wazuh_pkg_installed(family)}
+# ── Access hardening: sshd, sudo, cron (ops #1103 wave 2, Hardened posture only) ─────────────
+# A fixed-shape op, like takportal_sudoers: the request carries an action and NOTHING else.
+# The file text lives here, not in the console, because a root-read sshd or sudoers file is a
+# way to run a command as root (`AuthorizedKeysCommand`, a sudo rule). The console cannot
+# make this broker write any other line, and the two files it leaves behind (the sshd
+# drop-in and /var/log/sudo.log) are on the deny list for the generic write path.
+#   sshd   one drop-in, /etc/ssh/sshd_config.d/99-infra-tak-hardened.conf, ACCESS_SSHD_LINES
+#          only. Never Port, PasswordAuthentication, PermitRootLogin, AllowUsers, forwarding,
+#          ciphers or a Match block. Checked with `sshd -t`, then `sshd -T` to see what is in
+#          effect, then a reload (not a restart: open sessions stay) and a probe of the real
+#          listen address for the SSH banner. Any failure puts the old state back.
+#   sudo   /etc/sudoers.d/99-infra-tak-hardened (`Defaults logfile`, `Defaults
+#          timestamp_timeout`) and a logrotate file for that log; `visudo -cf` on a file sudo
+#          does not read yet, then `visudo -c` after the rename.
+#   cron   /etc/cron.* directories and /etc/crontab: modes only ever narrowed, never a
+#          symlink, never a file root does not own, never a file with a second hard link.
+# Old modes live in ACCESS_STATE (root-only, deny-listed for the console).
+ACCESS_SSHD_DIR = '/etc/ssh/sshd_config.d'
+ACCESS_SSHD_MAIN = '/etc/ssh/sshd_config'
+ACCESS_SSHD_DROPIN = ACCESS_SSHD_DIR + '/99-infra-tak-hardened.conf'
+ACCESS_SUDOERS = '/etc/sudoers.d/99-infra-tak-hardened'
+ACCESS_SUDO_LOG = '/var/log/sudo.log'
+ACCESS_LOGROTATE = '/etc/logrotate.d/infra-tak-sudo'
+ACCESS_STATE = '/var/lib/takwerx-broker/access-harden.json'
+ACCESS_ACTIONS = ('status', 'apply', 'revert')
+# Keys and values from the CIS Ubuntu 22.04 profile (OpenSCAP). Keep this list short and
+# lock-out safe: every line is a value sshd already uses by default or only drops a dead peer.
+# MaxAuthTries is NOT here on purpose: at 4 an operator whose ssh-agent holds 5 keys or more is
+# refused ("Too many authentication failures") before the right key or the password is tried
+# (measured, Ubuntu 22.04 ARM64, ops #1103). The CIS rule sshd_set_max_auth_tries stays accepted.
+ACCESS_SSHD_LINES = (
+    ('ClientAliveInterval', '15'),
+    ('ClientAliveCountMax', '3'),
+    ('LoginGraceTime', '60'),
+    ('MaxSessions', '10'),
+    ('MaxStartups', '10:30:60'),
+    ('LogLevel', 'INFO'),
+    ('PermitEmptyPasswords', 'no'),
+    ('IgnoreRhosts', 'yes'),
+    ('PermitUserEnvironment', 'no'),
+    ('PubkeyAuthentication', 'yes'),
+    ('X11Forwarding', 'no'),
+    ('X11UseLocalhost', 'yes'),
+)
+# 5 minutes is sudo's own default (upstream and RHEL); Ubuntu's build uses 15. One value on every
+# box, and never longer than any distribution's default.
+ACCESS_SUDO_LINES = (
+    'Defaults logfile="%s"' % ACCESS_SUDO_LOG,
+    'Defaults timestamp_timeout=5',
+)
+# sudo-rs (Ubuntu 25.10 and later, ops #2052) has no `logfile` setting: visudo refuses the file
+# ("unknown setting: 'logfile'"), so Hardened could never be turned on. It logs to the system log
+# only. On sudo-rs the file carries the timeout line alone, and no sudo log or logrotate file is made.
+ACCESS_SUDO_LINES_RS = tuple(ln for ln in ACCESS_SUDO_LINES if not ln.startswith('Defaults logfile'))
+ACCESS_CRON = (('/etc/cron.d', 0o700), ('/etc/cron.daily', 0o700), ('/etc/cron.hourly', 0o700),
+               ('/etc/cron.monthly', 0o700), ('/etc/cron.weekly', 0o700), ('/etc/crontab', 0o600))
+_ACCESS_LOCK = threading.Lock()
+ACCESS_OWNER_UID = 0          # only files root owns are touched (a test sets its own uid)
+ACCESS_PROBE_WAIT = 15.0
+ACCESS_PROBE_MAX_TARGETS = 4
+
+
+def _access_sshd_text():
+    return ('# Written by infra-TAK (ops #1103, Hardened posture). Turn Hardened off in the\n'
+            '# console to remove this file. sshd uses the first value it reads, so a setting in\n'
+            '# a file that sorts before this one wins.\n'
+            + ''.join('%s %s\n' % kv for kv in ACCESS_SSHD_LINES))
+
+
+def _access_sudo_is_rs():
+    """True when `sudo` or `visudo` is the Rust rewrite (sudo-rs). Either one counts: visudo checks the
+    file but sudo reads it, and a classic visudo accepts `logfile` that sudo-rs then cannot read."""
+    for name in ('sudo', 'visudo'):
+        for path in _sudoers_safe_binaries(name)[:1]:
+            try:
+                rc, out = _access_run([path, '--version'], timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if rc == 0 and '-rs' in out.split('\n', 1)[0].lower():
+                return True
+    return False
+
+
+def _access_sudo_text():
+    lines = ACCESS_SUDO_LINES_RS if _access_sudo_is_rs() else ACCESS_SUDO_LINES
+    return ('# Written by infra-TAK (ops #1103, Hardened posture). Turn Hardened off in the\n'
+            '# console to remove this file.\n' + '\n'.join(lines) + '\n')
+
+
+def _access_logrotate_text():
+    return ('# Written by infra-TAK (ops #1103, Hardened posture).\n'
+            '%s {\n    su root root\n    weekly\n    rotate 8\n    missingok\n    notifempty\n'
+            '    compress\n    delaycompress\n    create 0600 root root\n}\n' % ACCESS_SUDO_LOG)
+
+
+def _check_access_harden(req):
+    if set(req) - {'op', 'timeout', 'action'}:
+        raise Denied('access_harden: takes only an action')
+    if req.get('action') not in ACCESS_ACTIONS:
+        raise Denied(f'access_harden: action must be one of {ACCESS_ACTIONS}')
+
+
+def _access_state_load():
+    """The saved old modes, checked: only the paths this op owns, only plain modes 0 to 0o777.
+    Anything else in the file is dropped (the file is root-only; this is defence in depth)."""
+    try:
+        with open(ACCESS_STATE) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    cron_paths = {p for p, _ in ACCESS_CRON}
+    clean = {}
+    for group in ('cron_modes', 'sshd_modes'):
+        out = {}
+        g = d.get(group)
+        for p, m in (g.items() if isinstance(g, dict) else ()):
+            if not isinstance(p, str) or isinstance(m, bool) or not isinstance(m, int) or not 0 <= m <= 0o777:
+                continue
+            if group == 'cron_modes' and p not in cron_paths:
+                continue
+            if group == 'sshd_modes' and p != ACCESS_SSHD_MAIN and os.path.dirname(p) != ACCESS_SSHD_DIR:
+                continue
+            out[p] = m
+        clean[group] = out
+    sk = d.get('skipped')
+    clean['skipped'] = [x for x in sk if x in ('ssh', 'sudo')] if isinstance(sk, list) else []
+    return clean
+
+
+def _access_state_save(st):
+    _write_root_file(ACCESS_STATE, json.dumps(st, sort_keys=True).encode(), 0o600)
+
+
+def _access_run(argv, timeout=30):
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd='/',
+                       env={'PATH': BROKER_TRUSTED_PATH, 'LANG': 'C'})
+    return r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()
+
+
+def _access_sshd_bin():
+    b = _sudoers_safe_binaries('sshd')
+    return b[0] if b else None
+
+
+def _access_sshd_effective():
+    """(dict of lower-case key -> value of `sshd -T`, listen list, error text)."""
+    sshd = _access_sshd_bin()
+    if not sshd:
+        return {}, [], 'no root-owned sshd on this server'
+    try:
+        rc, out = _access_run([sshd, '-T'], timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {}, [], f'sshd -T could not be run: {e}'
+    if rc != 0:
+        return {}, [], 'sshd -T failed: ' + out[-300:]
+    eff, listen = {}, []
+    for ln in out.splitlines():
+        k, _, v = ln.partition(' ')
+        if k == 'listenaddress':
+            listen.append(v.strip())
+        else:
+            eff.setdefault(k, v.strip())
+    return eff, listen, ''
+
+
+def _access_not_in_effect(eff):
+    """Our sshd keys whose live value is not ours (an earlier file or the main file won)."""
+    return ['%s is %s' % (k, eff.get(k.lower(), 'not set')) for k, v in ACCESS_SSHD_LINES
+            if eff.get(k.lower(), '').lower() != v.lower()]
+
+
+def _access_sshd_unit():
+    """The running sshd unit name, 'socket' when sshd is started per connection by a socket unit
+    (Ubuntu 24.04), or None (sshd is not running)."""
+    sc = _sudoers_safe_binaries('systemctl')
+    if not sc:
+        return None
+    for unit, name in (('ssh.service', 'ssh.service'), ('sshd.service', 'sshd.service'),
+                       ('ssh.socket', 'socket'), ('sshd.socket', 'socket')):
+        try:
+            rc, _out = _access_run([sc[0], 'is-active', unit], timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if rc == 0:
+            return name
+    return None
+
+
+def _access_sshd_reload():
+    """(ok, text). Reload, not restart: sessions that are open stay open. A socket-activated
+    sshd reads its config again for every connection, so there is nothing to reload."""
+    unit = _access_sshd_unit()
+    if not unit:
+        return True, 'sshd is not running: nothing to reload'
+    if unit == 'socket':
+        return True, 'sshd is socket-activated: nothing to reload'
+    sc = _sudoers_safe_binaries('systemctl')
+    try:
+        rc, out = _access_run([sc[0], 'reload', unit], timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f'reload of {unit} failed: {e}'
+    return rc == 0, ('reloaded ' + unit) if rc == 0 else f'reload of {unit} failed: {out[-200:]}'
+
+
+def _access_is_local(host):
+    """True for a loopback address or an address this box holds (a bind to it works). A name is
+    never probed: the broker connects to this box only."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    try:
+        with socket.socket(socket.AF_INET6 if ip.version == 6 else socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind((str(ip), 0))
+        return True
+    except OSError:
+        return False
+
+
+def _access_probe_targets(listen):
+    """(host, port) pairs on this box for the listen addresses sshd reports. The wildcard
+    address is asked on loopback."""
+    out = []
+    for a in listen:
+        host, _, port = a.rpartition(':')
+        host = host.strip('[]')
+        if not port.isdigit():
+            continue
+        try:
+            ip = ipaddress.ip_address(host) if host else None
+        except ValueError:
+            ip = None
+        if not host or (ip is not None and ip.is_unspecified):
+            host = '::1' if (ip is not None and ip.version == 6) else '127.0.0.1'
+        if _access_is_local(host) and (host, int(port)) not in out:
+            out.append((host, int(port)))
+    return out[:ACCESS_PROBE_MAX_TARGETS]
+
+
+def _access_sshd_probe(listen, wait=None):
+    """(ok, text): sshd answers on one of its listen addresses with an SSH banner. sshd re-executes
+    itself on a reload and its listening socket is closed for a moment, so a refused connection is
+    tried again for up to `wait` seconds (measured on Ubuntu 22.04: the first try after the reload
+    was refused). A box where sshd is not running has nothing to probe."""
+    if _access_sshd_unit() is None:
+        return True, 'sshd not running'
+    wait = ACCESS_PROBE_WAIT if wait is None else wait
+    targets = _access_probe_targets(listen)
+    last = 'no listen address on this box'
+    deadline = time.monotonic() + wait
+    while True:
+        for host, port in targets:
+            try:
+                with socket.create_connection((host, port), timeout=5) as s:
+                    s.settimeout(5)
+                    if s.recv(64).startswith(b'SSH-'):
+                        return True, f'banner on {host}:{port}'
+                    last = f'no SSH banner on {host}:{port}'
+            except OSError as e:
+                last = f'{host}:{port}: {e.strerror or type(e).__name__}'
+        if not targets or time.monotonic() >= deadline:
+            return False, last
+        time.sleep(0.5)
+
+
+def _access_open(path):
+    """(fd, stat) of a regular file or a directory that root owns, opened without following a link
+    (a swapped-in symlink is refused) and, for a file, with no second hard link. (None, None) when
+    it is anything else."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0))
+    except OSError:
+        return None, None
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None, None
+    if st.st_uid != ACCESS_OWNER_UID or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)) \
+            or (stat.S_ISREG(st.st_mode) and st.st_nlink > 1):
+        os.close(fd)
+        return None, None
+    return fd, st
+
+
+def _access_narrow(path, want, record):
+    """Drop the mode bits that are not in `want`. The old mode goes into `record` before the
+    change, so a failure part-way can be put back. Returns True when it changed the mode. Never
+    widens; refuses a link, a file root does not own and a file with another hard link."""
+    fd, st = _access_open(path)
+    if fd is None:
+        return False
+    try:
+        cur = stat.S_IMODE(st.st_mode)
+        new = cur & want
+        if new == cur:
+            return False
+        record.setdefault(path, cur)
+        os.fchmod(fd, new)
+        return True
+    finally:
+        os.close(fd)
+
+
+def _access_set_mode(path, mode):
+    fd, _st = _access_open(path)
+    if fd is None:
+        return
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _access_sshd_files():
+    files = [ACCESS_SSHD_MAIN]
+    try:
+        for n in sorted(os.listdir(ACCESS_SSHD_DIR)):
+            files.append(os.path.join(ACCESS_SSHD_DIR, n))
+    except OSError:
+        pass
+    return [p for p in files if os.path.isfile(p) and not os.path.islink(p)]
+
+
+def _access_restorecon(*paths):
+    rc = _sudoers_safe_binaries('restorecon')
+    if rc:
+        try:
+            _access_run([rc[0], '-F'] + list(paths), timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _access_remove(path):
+    try:
+        os.unlink(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _access_apply_ssh(st, notes, skips):
+    """Write the drop-in, check, reload, probe. Returns an error text, or '' when it worked
+    or there was nothing safe to do. The caller takes everything back on an error."""
+    if not os.path.isdir(ACCESS_SSHD_DIR):
+        notes.append(f'{ACCESS_SSHD_DIR} is missing: sshd not changed')
+        skips.append('ssh')
+        return ''
+    sshd = _access_sshd_bin()
+    if not sshd:
+        notes.append('no root-owned sshd: sshd not changed')
+        skips.append('ssh')
+        return ''
+    rc, out = _access_run([sshd, '-t'])
+    if rc != 0:                       # never touch a config that is already broken
+        notes.append('sshd -t fails before the change, so sshd was not changed: ' + out[-200:])
+        skips.append('ssh')
+        return ''
+    _eff0, listen0, err0 = _access_sshd_effective()
+    if not err0 and _access_sshd_unit() is not None and not _access_probe_targets(listen0):
+        notes.append('sshd listens on no address of this box that can be probed: sshd not changed')
+        skips.append('ssh')
+        return ''
+    _write_root_file(ACCESS_SSHD_DROPIN, _access_sshd_text().encode(), 0o600)
+    _access_restorecon(ACCESS_SSHD_DROPIN)
+    rc, out = _access_run([sshd, '-t'])
+    if rc != 0:
+        return 'sshd -t rejected the drop-in: ' + out[-300:]
+    eff, listen, err = _access_sshd_effective()
+    if err:
+        return err
+    modes = st.setdefault('sshd_modes', {})
+    for p in _access_sshd_files():
+        _access_narrow(p, 0o600, modes)
+    ok, text = _access_sshd_reload()
+    if not ok:
+        return text
+    ok, text = _access_sshd_probe(listen)
+    if not ok:
+        return 'sshd does not answer after the reload (' + text + ')'
+    off = _access_not_in_effect(eff)
+    if off:
+        notes.append('not in effect (an earlier file or the main file wins): ' + '; '.join(off))
+    return ''
+
+
+def _access_sudo_log_ok():
+    """True when /var/log/sudo.log is absent or a plain file root owns with one link: sudo opens
+    it as root, so a link planted there must not be followed."""
+    try:
+        st = os.lstat(ACCESS_SUDO_LOG)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_uid == ACCESS_OWNER_UID and st.st_nlink == 1
+
+
+def _access_apply_sudo(notes, skips):
+    visudo = _sudoers_safe_binaries('visudo')
+    if not visudo or not os.path.isdir(os.path.dirname(ACCESS_SUDOERS)):
+        notes.append('no visudo or no /etc/sudoers.d: sudo not changed')
+        skips.append('sudo')
+        return ''
+    rs = _access_sudo_is_rs()
+    if not rs and not _access_sudo_log_ok():
+        notes.append(f'{ACCESS_SUDO_LOG} is not a plain file root owns: sudo not changed')
+        skips.append('sudo')
+        return ''
+    if rs:
+        notes.append('sudo-rs has no log file setting: password timeout set, no /var/log/sudo.log')
+    # A name with a dot is not read by sudo, so the file is checked before sudo can see it.
+    new = ACCESS_SUDOERS + '.new'
+    _write_root_file(new, _access_sudo_text().encode(), 0o440)
+    rc, out = _access_run([visudo[0], '-cf', new])
+    if rc != 0:
+        _access_remove(new)
+        return 'visudo rejected the sudo drop-in (not installed): ' + out[-300:]
+    os.replace(new, ACCESS_SUDOERS)
+    rc, out = _access_run([visudo[0], '-c'])
+    if rc != 0:
+        # a drop-in sudo cannot read can take sudo down for every user: remove it now
+        _access_remove(ACCESS_SUDOERS)
+        return 'visudo -c failed after the sudo drop-in went in (removed): ' + out[-300:]
+    _access_restorecon(ACCESS_SUDOERS)
+    if not rs and os.path.isdir(os.path.dirname(ACCESS_LOGROTATE)):
+        _write_root_file(ACCESS_LOGROTATE, _access_logrotate_text().encode(), 0o644)
+        _access_restorecon(ACCESS_LOGROTATE)
+    return ''
+
+
+def _access_apply_cron(st):
+    modes = st.setdefault('cron_modes', {})
+    for p, want in ACCESS_CRON:
+        _access_narrow(p, want, modes)
+
+
+def _access_status():
+    eff, _listen, err = _access_sshd_effective()
+    try:
+        with open(ACCESS_SSHD_DROPIN) as f:
+            ssh_match = f.read() == _access_sshd_text()
+    except OSError:
+        ssh_match = None
+    try:
+        with open(ACCESS_SUDOERS) as f:
+            sudo_match = f.read() == _access_sudo_text()
+    except OSError:
+        sudo_match = None
+    cron = {}
+    for p, want in ACCESS_CRON:
+        try:
+            s = os.lstat(p)
+            cron[p] = {'mode': oct(stat.S_IMODE(s.st_mode)),
+                       'ok': stat.S_ISLNK(s.st_mode) or s.st_uid != ACCESS_OWNER_UID
+                             or (stat.S_IMODE(s.st_mode) & ~want) == 0}
+        except OSError:
+            cron[p] = {'mode': None, 'ok': True}
+    files_ok = True
+    for p in _access_sshd_files():
+        try:
+            s = os.lstat(p)
+        except OSError:
+            continue                  # gone since the listing
+        if s.st_uid == ACCESS_OWNER_UID and stat.S_IMODE(s.st_mode) & 0o077:
+            files_ok = False
+    return {'ok': True,
+            'ssh': {'dropin_present': ssh_match is not None, 'dropin_matches': bool(ssh_match),
+                    'not_in_effect': [] if err else _access_not_in_effect(eff),
+                    'effective_error': err, 'files_ok': files_ok},
+            'sudo': {'present': sudo_match is not None, 'matches': bool(sudo_match),
+                     'logrotate': os.path.exists(ACCESS_LOGROTATE)},
+            'cron': cron, 'saved': bool(_access_state_load()),
+            'skipped': list(_access_state_load().get('skipped') or [])}
+
+
+def _access_revert_files(st):
+    """Put everything back. Returns a list of problems (empty when clean)."""
+    problems = []
+    for p in (ACCESS_SUDOERS, ACCESS_SUDOERS + '.new', ACCESS_LOGROTATE):
+        try:
+            _access_remove(p)
+        except OSError as e:
+            problems.append(f'{p}: {e}')
+    for group in ('cron_modes', 'sshd_modes'):
+        for p, old in (st.get(group) or {}).items():
+            try:
+                _access_set_mode(p, old)
+            except OSError as e:
+                problems.append(f'{p}: {e}')
+    try:
+        if _access_remove(ACCESS_SSHD_DROPIN):
+            ok, text = _access_sshd_reload()
+            if not ok:
+                problems.append(text)
+    except OSError as e:
+        problems.append(f'{ACCESS_SSHD_DROPIN}: {e}')
+    return problems
+
+
+def _access_sshd_after_rollback():
+    """One line on whether sshd still has a good config and answers, after a rollback."""
+    sshd = _access_sshd_bin()
+    if not sshd:
+        return ''
+    try:
+        rc, out = _access_run([sshd, '-t'])
+        if rc != 0:
+            return ' | AFTER THE ROLLBACK sshd -t FAILS: ' + out[-200:]
+        _eff, listen, err = _access_sshd_effective()
+        ok, text = _access_sshd_probe(listen, wait=ACCESS_PROBE_WAIT) if not err else (True, '')
+        return '' if ok else ' | AFTER THE ROLLBACK sshd does not answer: ' + text
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f' | the sshd check after the rollback did not run: {e}'
+
+
+def _access_apply():
+    st = _access_state_load()
+    notes, skips = [], []
+    try:
+        err = _access_apply_ssh(st, notes, skips) or _access_apply_sudo(notes, skips)
+        if not err:
+            _access_apply_cron(st)
+            st['skipped'] = skips
+            _access_state_save(st)
+    except Exception as e:                  # a timeout or an OSError part-way is a failed step too
+        err = f'{type(e).__name__}: {str(e)[:200]}'
+    if err:                                 # all or nothing: take back whatever was written
+        problems = _access_revert_files(st)
+        err += _access_sshd_after_rollback()
+        if problems:
+            err += ' | not put back: ' + '; '.join(problems)[:300]
+        else:
+            _access_remove(ACCESS_STATE)
+        return {'ok': False, 'error': err[:900]}
+    out = _access_status()
+    out['notes'] = notes
+    return out
+
+
+def _do_access_harden(req):
+    action = req.get('action')
+    with _ACCESS_LOCK:
+        if action == 'status':
+            return _access_status()
+        if action == 'apply':
+            return _access_apply()
+        problems = _access_revert_files(_access_state_load())
+        if not problems:
+            _access_remove(ACCESS_STATE)
+        return {'ok': not problems, 'reverted': True,
+                **({'error': '; '.join(problems)[:300]} if problems else {})}
+
+
+# ── Wazuh SERVER (SIEM phase 2a): manager, indexer and dashboard as three containers ───────
+# ops #1421. Security approved the design on ops #1422 (Nov 28, 2026: Q1 to Q6, G1 to G6).
+# One op, `wazuh_server`, with FIXED actions. There is no generic exec, no free argv, no path in
+# any request, no `docker run` with caller text:
+#   preflight       read only: arch, free RAM and disk, Docker, ports, what is already here
+#   install         make /opt/infratak-wazuh: certificates, passwords, config files, compose file
+#                   (rendered from ONE template below), the sysctl file, the port guard files
+#   pull            `docker pull` of one of the three pinned images (by digest)
+#   up / down       `docker compose up -d` / `stop` on the one compose file
+#   status          container states, disk use, whether the enrollment window is open
+#   enroll_open     new enrollment password, port 1515 open to the named addresses for 15 minutes
+#   enroll_close    new random password (kept secret), port 1515 closed again
+#   allow           replace the list of addresses allowed to reach port 1514
+#   read_alerts     the tail of alerts.json, opened with no link at any step, size capped (G1)
+#   prune           delete rotated manager log files older than 14 days (disk)
+#   uninstall       remove the containers, files, guard and sysctl file; data only with `purge`
+# Fleet constants, never operator fields: image digests, memory limits, ports, retention, paths.
+# The operator fields are the allow-list addresses, the server address (certificate name) and
+# the typed `purge` flag. Each is validated here; the console's checks are not trusted.
+WSRV_VERSION = '4.14.11'
+WSRV_HOME = '/opt/infratak-wazuh'
+WSRV_PROJECT = 'infratak-wazuh'
+WSRV_COMPOSE = WSRV_HOME + '/compose.yml'
+WSRV_SYSCTL = '/etc/sysctl.d/99-infratak-wazuh.conf'
+WSRV_SYSCTL_TEXT = 'vm.max_map_count=262144\n'
+WSRV_GUARD_SCRIPT = '/usr/local/sbin/infratak-wazuh-guard'
+WSRV_GUARD_UNIT_NAME = 'infratak-wazuh-guard.service'
+WSRV_GUARD_UNIT = '/etc/systemd/system/' + WSRV_GUARD_UNIT_NAME
+WSRV_ALERTS = WSRV_HOME + '/logs/alerts/alerts.json'
+WSRV_ARCHES = ('x86_64',)            # arm64 images exist but no box has run them: not offered yet
+WSRV_MIN_RAM_MB = 8192               # Wazuh's table for server + indexer + dashboard on one host
+WSRV_MIN_DISK_GB = 30               # free; the indexer stops writing at 10 GB free, so at least 20 GB to work in
+WSRV_WINDOW_SECONDS = 15 * 60        # port 1515 stays open this long after enroll_open
+WSRV_WATCH_SECONDS = 60              # the broker checks the open window and the guard rules this often (Security W2, W6)
+WSRV_GUARD_CHAINS = ((1514, 'INFRATAK-WAZUHEV'), (1515, 'INFRATAK-WAZUHENR'))
+WSRV_LOG_KEEP_DAYS = 14
+WSRV_MAX_ALLOW = 64
+WSRV_ALERTS_MAX_BYTES = 256 * 1024
+WSRV_ALERTS_MAX_LINE = 16 * 1024
+WSRV_CONFIRM_PURGE = 'delete wazuh data'
+# manifest-list digests (amd64 + arm64), read from Docker Hub on Dec 1, 2026. The pin moves only
+# through an [upgrade] issue and a full test (Security Q5).
+WSRV_IMAGES = {
+    'manager': 'wazuh/wazuh-manager:4.14.11@sha256:3d0e5752ea98cb3b036530074cd9851dce6ab1fa01122e0d939226b766389a6d',
+    'indexer': 'wazuh/wazuh-indexer:4.14.11@sha256:6855bea0a883fda201cba1b9969a744d01559bb4ee05aa4703b937edee0c11e5',
+    'dashboard': 'wazuh/wazuh-dashboard:4.14.11@sha256:38ad3289540e4c5d42a4e434c82299f092ae8aeb1e10bc28a472fdc268ffb752',
+}
+WSRV_CONTAINERS = {k: f'infratak-wazuh-{k}' for k in WSRV_IMAGES}
+# Passwords Wazuh ships (every user, not only the indexer admin; Security Q2.1). A generated
+# password never equals one of these, and `status` reports any file that holds one.
+WSRV_DEFAULT_PASSWORDS = ('admin', 'SecretPassword', 'kibanaserver', 'wazuh', 'wazuh-wui',
+                          'MyS3cr37P450r.*-', 'kibanaro', 'logstash', 'readall', 'snapshotrestore')
+WSRV_DN = '/C=US/L=California/O=Wazuh/OU=Wazuh/CN='
+_WSRV_UID = 0                        # who must own /opt/infratak-wazuh (a test sets its own user)
+_WSRV_ACTIONS = {
+    'preflight': (set(), set()),
+    'install': ({'server'}, {'allow'}),
+    'pull': ({'image'}, set()),
+    'up': (set(), set()),
+    'down': (set(), set()),
+    'status': (set(), set()),
+    'enroll_open': ({'addresses'}, set()),
+    'enroll_close': (set(), set()),
+    'allow': ({'addresses'}, set()),
+    'read_alerts': (set(), set()),
+    'prune': (set(), set()),
+    'uninstall': (set(), {'purge', 'confirm'}),
+}
+_WSRV_SUBDIRS = ('certs', 'config', 'secrets', 'data', 'logs')
+
+
+def _wsrv_valid_ipv4(v):
+    """A plain dotted IPv4 address a remote agent or the box itself could have. Not 0.0.0.0, not
+    a multicast or reserved address. Never a name, never a network."""
+    if not isinstance(v, str) or not re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', v):
+        return False
+    try:
+        a = ipaddress.IPv4Address(v)
+    except ValueError:
+        return False
+    return not (a.is_unspecified or a.is_multicast or a.is_reserved or a.is_link_local) \
+        and str(a) == v
+
+
+def _wsrv_valid_addresses(v, allow_empty=True):
+    if not isinstance(v, list) or len(v) > WSRV_MAX_ALLOW or (not v and not allow_empty):
+        return False
+    return all(_wsrv_valid_ipv4(a) for a in v) and len(set(v)) == len(v)
+
+
+def _wsrv_valid_server(v):
+    """The name or address agents use to reach this server: it goes into the enrollment
+    certificate. Same rule as the agent's server field."""
+    return _wazuh_valid_server(v)
+
+
+def _check_wazuh_server(req):
+    action = req.get('action')
+    if action not in _WSRV_ACTIONS:
+        raise Denied(f'wazuh_server: unknown action {str(action)[:40]!r}')
+    need, opt = _WSRV_ACTIONS[action]
+    got = set(req) - {'op', 'action', 'timeout'}
+    if got - need - opt:
+        raise Denied(f'wazuh_server {action}: fields not allowed: {sorted(got - need - opt)}')
+    if need - got:
+        raise Denied(f'wazuh_server {action}: missing fields: {sorted(need - got)}')
+    if action == 'install':
+        if not _wsrv_valid_server(req.get('server')):
+            raise Denied('wazuh_server install: the server must be a host name or IP address')
+        if 'allow' in req and not _wsrv_valid_addresses(req['allow']):
+            raise Denied('wazuh_server install: allow must be a list of up to 64 different IPv4 addresses')
+    elif action == 'pull':
+        if req.get('image') not in WSRV_IMAGES:
+            raise Denied(f'wazuh_server pull: image must be one of {", ".join(WSRV_IMAGES)}')
+    elif action == 'enroll_open':
+        if not _wsrv_valid_addresses(req.get('addresses'), allow_empty=False):
+            raise Denied('wazuh_server enroll_open: addresses must be 1 to 64 different IPv4 addresses')
+    elif action == 'allow':
+        if not _wsrv_valid_addresses(req.get('addresses')):
+            raise Denied('wazuh_server allow: addresses must be a list of up to 64 different IPv4 addresses')
+    elif action == 'uninstall':
+        if 'purge' in req and not isinstance(req['purge'], bool):
+            raise Denied('wazuh_server uninstall: purge must be true or false')
+        if req.get('purge') and req.get('confirm') != WSRV_CONFIRM_PURGE:
+            raise Denied('wazuh_server uninstall: deleting the alert history needs the typed confirmation')
+        if 'confirm' in req and not isinstance(req['confirm'], str):
+            raise Denied('wazuh_server uninstall: confirm must be text')
+
+
+# ---- the one compose template. Nothing in it comes from a request. ------------------------
+# Hardening (Security Q1): no privileged, no host network, no host PID, no docker.sock, no host
+# bind except folders this op makes, no-new-privileges, cap_drop ALL with only the caps a box
+# test proved are needed (box test, Dec 2, 2026: the indexer and the dashboard need NONE; the
+# manager needs all nine it lists, each removed alone made it fail to start), memory and CPU
+# limits. Passwords are NOT in the compose file, in
+# `environment:` or in `env_file:` (docker inspect shows all three): each container starts through
+# a small wrapper that reads a mode-600 file mounted at /run/infratak/env and then runs the
+# image's own entrypoint (Security Q2.2). Ports: only 1514 and 1515 reach the host (IPv4
+# only, so Docker makes no IPv6 listener); the dashboard listens on 127.0.0.1; 9200, 55000 and
+# 514 are never published.
+def _wsrv_compose_text():
+    H = WSRV_HOME
+    # A label holding a hash of the config files a container reads makes `compose up` recreate that
+    # container (and only that one) when a release changes its template. The enrollment password
+    # is left out on purpose: it changes through an explicit recreate.
+    hx = hashlib.sha256(_wsrv_opensearch_yml().encode()).hexdigest()[:16]
+    hm = hashlib.sha256(_wsrv_ossec_conf().encode()).hexdigest()[:16]
+    hd = hashlib.sha256(_wsrv_dashboard_yml().encode()).hexdigest()[:16]
+    return f"""# Written by infra-TAK from one fixed template. Edits are overwritten at every Install and Start.
+name: {WSRV_PROJECT}
+services:
+  wazuh.indexer:
+    image: {WSRV_IMAGES['indexer']}
+    container_name: {WSRV_CONTAINERS['indexer']}
+    hostname: wazuh.indexer
+    restart: unless-stopped
+    labels: {{com.infratak.config: "{hx}"}}
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    mem_limit: 3g
+    cpus: 2
+    environment:
+      OPENSEARCH_JAVA_OPTS: "-Xms1g -Xmx1g"
+    ulimits:
+      memlock: {{soft: -1, hard: -1}}
+      nofile: {{soft: 65536, hard: 65536}}
+    volumes:
+      - {H}/data/indexer:/var/lib/wazuh-indexer
+      - {H}/certs/root-ca.pem:/usr/share/wazuh-indexer/config/certs/root-ca.pem:ro
+      - {H}/certs/indexer.pem:/usr/share/wazuh-indexer/config/certs/wazuh.indexer.pem:ro
+      - {H}/certs/indexer-key.pem:/usr/share/wazuh-indexer/config/certs/wazuh.indexer.key:ro
+      - {H}/certs/admin.pem:/usr/share/wazuh-indexer/config/certs/admin.pem:ro
+      - {H}/certs/admin-key.pem:/usr/share/wazuh-indexer/config/certs/admin-key.pem:ro
+      - {H}/config/opensearch.yml:/usr/share/wazuh-indexer/config/opensearch.yml:ro
+      - {H}/config/internal_users.yml:/usr/share/wazuh-indexer/config/opensearch-security/internal_users.yml:ro
+    networks: [wazuh]
+  wazuh.manager:
+    image: {WSRV_IMAGES['manager']}
+    container_name: {WSRV_CONTAINERS['manager']}
+    hostname: wazuh.manager
+    restart: unless-stopped
+    labels: {{com.infratak.config: "{hm}"}}
+    depends_on: [wazuh.indexer]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID", "SYS_CHROOT"]
+    mem_limit: 2g
+    cpus: 2
+    entrypoint: ["/bin/bash", "-c", "set -a; . /run/infratak/env; set +a; exec /init"]
+    environment:
+      INDEXER_URL: "https://wazuh.indexer:9200"
+      FILEBEAT_SSL_VERIFICATION_MODE: full
+      SSL_CERTIFICATE_AUTHORITIES: /etc/ssl/root-ca.pem
+      SSL_CERTIFICATE: /etc/ssl/filebeat.pem
+      SSL_KEY: /etc/ssl/filebeat.key
+    ulimits:
+      memlock: {{soft: -1, hard: -1}}
+      nofile: {{soft: 655360, hard: 655360}}
+    ports:
+      - "0.0.0.0:1514:1514/tcp"
+      - "0.0.0.0:1515:1515/tcp"
+    volumes:
+      - {H}/secrets/manager.env:/run/infratak/env:ro
+      - {H}/logs:/var/ossec/logs
+      - {H}/certs/root-ca.pem:/etc/ssl/root-ca.pem:ro
+      - {H}/certs/manager.pem:/etc/ssl/filebeat.pem:ro
+      - {H}/certs/manager-key.pem:/etc/ssl/filebeat.key:ro
+      - {H}/config/manager:/wazuh-config-mount:ro
+      - wazuh_api_configuration:/var/ossec/api/configuration
+      - wazuh_etc:/var/ossec/etc
+      - wazuh_queue:/var/ossec/queue
+      - wazuh_var_multigroups:/var/ossec/var/multigroups
+      - wazuh_integrations:/var/ossec/integrations
+      - wazuh_active_response:/var/ossec/active-response/bin
+      - wazuh_agentless:/var/ossec/agentless
+      - wazuh_wodles:/var/ossec/wodles
+      - filebeat_etc:/etc/filebeat
+      - filebeat_var:/var/lib/filebeat
+    networks: [wazuh]
+  wazuh.dashboard:
+    image: {WSRV_IMAGES['dashboard']}
+    container_name: {WSRV_CONTAINERS['dashboard']}
+    hostname: wazuh.dashboard
+    restart: unless-stopped
+    labels: {{com.infratak.config: "{hd}"}}
+    depends_on: [wazuh.indexer, wazuh.manager]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    mem_limit: 1g
+    cpus: 1
+    entrypoint: ["/bin/bash", "-c", "set -a; . /run/infratak/env; set +a; exec /entrypoint.sh"]
+    environment:
+      WAZUH_API_URL: "https://wazuh.manager"
+    ports:
+      - "127.0.0.1:5601:5601/tcp"
+    volumes:
+      - {H}/secrets/dashboard.env:/run/infratak/env:ro
+      - {H}/certs/dashboard.pem:/usr/share/wazuh-dashboard/certs/wazuh-dashboard.pem:ro
+      - {H}/certs/dashboard-key.pem:/usr/share/wazuh-dashboard/certs/wazuh-dashboard-key.pem:ro
+      - {H}/certs/root-ca.pem:/usr/share/wazuh-dashboard/certs/root-ca.pem:ro
+      - {H}/config/opensearch_dashboards.yml:/usr/share/wazuh-dashboard/config/opensearch_dashboards.yml:ro
+      - wazuh_dashboard_config:/usr/share/wazuh-dashboard/data/wazuh/config
+      - wazuh_dashboard_custom:/usr/share/wazuh-dashboard/plugins/wazuh/public/assets/custom
+    networks: [wazuh]
+networks:
+  wazuh:
+    name: {WSRV_PROJECT}
+volumes:
+  wazuh_api_configuration:
+  wazuh_etc:
+  wazuh_queue:
+  wazuh_var_multigroups:
+  wazuh_integrations:
+  wazuh_active_response:
+  wazuh_agentless:
+  wazuh_wodles:
+  filebeat_etc:
+  filebeat_var:
+  wazuh_dashboard_config:
+  wazuh_dashboard_custom:
+"""
+
+
+def _wsrv_opensearch_yml():
+    # Our own file (option names from Wazuh's and OpenSearch's documentation). The disk
+    # watermarks are ON with absolute free-space numbers: the indexer stops accepting writes
+    # while the disk still has room for TAK Server (lead's disk gap, ops #1421).
+    return """# Written by infra-TAK. Edits are overwritten at every Install and Start.
+network.host: "0.0.0.0"
+node.name: "wazuh.indexer"
+cluster.name: "wazuh-cluster"
+path.data: /var/lib/wazuh-indexer
+path.logs: /var/log/wazuh-indexer
+discovery.type: single-node
+compatibility.override_main_response_version: true
+plugins.security.ssl.http.pemcert_filepath: /usr/share/wazuh-indexer/config/certs/wazuh.indexer.pem
+plugins.security.ssl.http.pemkey_filepath: /usr/share/wazuh-indexer/config/certs/wazuh.indexer.key
+plugins.security.ssl.http.pemtrustedcas_filepath: /usr/share/wazuh-indexer/config/certs/root-ca.pem
+plugins.security.ssl.transport.pemcert_filepath: /usr/share/wazuh-indexer/config/certs/wazuh.indexer.pem
+plugins.security.ssl.transport.pemkey_filepath: /usr/share/wazuh-indexer/config/certs/wazuh.indexer.key
+plugins.security.ssl.transport.pemtrustedcas_filepath: /usr/share/wazuh-indexer/config/certs/root-ca.pem
+plugins.security.ssl.http.enabled: true
+plugins.security.ssl.transport.enforce_hostname_verification: false
+plugins.security.ssl.transport.resolve_hostname: false
+plugins.security.ssl.http.enabled_protocols:
+  - "TLSv1.2"
+plugins.security.authcz.admin_dn:
+  - "CN=admin,OU=Wazuh,O=Wazuh,L=California,C=US"
+plugins.security.nodes_dn:
+  - "CN=wazuh.indexer,OU=Wazuh,O=Wazuh,L=California,C=US"
+plugins.security.restapi.roles_enabled:
+  - "all_access"
+  - "security_rest_api_access"
+plugins.security.system_indices.enabled: true
+plugins.security.allow_default_init_securityindex: true
+cluster.routing.allocation.disk.threshold_enabled: true
+cluster.routing.allocation.disk.watermark.enable_for_single_data_node: true
+cluster.routing.allocation.disk.watermark.low: 20gb
+cluster.routing.allocation.disk.watermark.high: 15gb
+cluster.routing.allocation.disk.watermark.flood_stage: 10gb
+"""
+
+
+def _wsrv_dashboard_yml():
+    return """# Written by infra-TAK. Edits are overwritten at every Install and Start.
+server.host: 0.0.0.0
+server.port: 5601
+opensearch.hosts: https://wazuh.indexer:9200
+opensearch.ssl.verificationMode: certificate
+opensearch.requestHeadersWhitelist: ["securitytenant","Authorization"]
+opensearch_security.multitenancy.enabled: false
+opensearch_security.readonly_mode.roles: ["kibana_read_only"]
+server.ssl.enabled: true
+server.ssl.key: "/usr/share/wazuh-dashboard/certs/wazuh-dashboard-key.pem"
+server.ssl.certificate: "/usr/share/wazuh-dashboard/certs/wazuh-dashboard.pem"
+opensearch.ssl.certificateAuthorities: ["/usr/share/wazuh-dashboard/certs/root-ca.pem"]
+uiSettings.overrides.defaultRoute: /app/wz-home
+opensearch_security.cookie.ttl: 900000
+opensearch_security.session.ttl: 900000
+opensearch_security.session.keepalive: true
+"""
+
+
+def _wsrv_ossec_conf():
+    """The manager's own configuration, written from Wazuh's reference. Differences from the
+    image default, each on purpose: enrollment needs the password (use_password yes); no active
+    response commands at all (Security: active response stays off); no rootcheck or file
+    integrity of the container itself (the agents do that on the servers); the container-local
+    cluster section is left out. Vulnerability detection is OFF: its content database is about
+    11 GB on disk (queue/vd, measured on a real box, Dec 1, 2026) and is unpacked again at every
+    manager start (about 4 minutes). It comes back as a separate, opt-in step with its own disk
+    line, decided by the lead. `update_check` is OFF: with Wazuh's default (yes) the manager's API
+    process asks https://cti.wazuh.com/api/v1/ping for new Wazuh versions at every start and then
+    once a day, sending this install's random id, its version and a Wazuh user-agent (source:
+    framework/wazuh/core/manager.py and api/api/signals.py, tag v4.14.11). A server on a closed
+    network must not call out by itself, and the call tells the vendor that the box runs Wazuh."""
+    return """<!-- Written by infra-TAK. Edits are overwritten at every Install and Start. -->
+<ossec_config>
+  <global>
+    <update_check>no</update_check>
+    <jsonout_output>yes</jsonout_output>
+    <alerts_log>yes</alerts_log>
+    <logall>no</logall>
+    <logall_json>no</logall_json>
+    <email_notification>no</email_notification>
+    <agents_disconnection_time>10m</agents_disconnection_time>
+    <agents_disconnection_alert_time>0</agents_disconnection_alert_time>
+  </global>
+  <alerts>
+    <log_alert_level>3</log_alert_level>
+  </alerts>
+  <logging>
+    <log_format>plain</log_format>
+  </logging>
+  <remote>
+    <connection>secure</connection>
+    <port>1514</port>
+    <protocol>tcp</protocol>
+    <queue_size>131072</queue_size>
+  </remote>
+  <rootcheck>
+    <disabled>yes</disabled>
+  </rootcheck>
+  <syscheck>
+    <disabled>yes</disabled>
+  </syscheck>
+  <sca>
+    <enabled>no</enabled>
+  </sca>
+  <vulnerability-detection>
+    <enabled>no</enabled>
+  </vulnerability-detection>
+  <indexer>
+    <enabled>yes</enabled>
+    <hosts>
+      <host>https://wazuh.indexer:9200</host>
+    </hosts>
+    <ssl>
+      <certificate_authorities>
+        <ca>/etc/ssl/root-ca.pem</ca>
+      </certificate_authorities>
+      <certificate>/etc/ssl/filebeat.pem</certificate>
+      <key>/etc/ssl/filebeat.key</key>
+    </ssl>
+  </indexer>
+  <ruleset>
+    <decoder_dir>ruleset/decoders</decoder_dir>
+    <rule_dir>ruleset/rules</rule_dir>
+    <decoder_dir>etc/decoders</decoder_dir>
+    <rule_dir>etc/rules</rule_dir>
+  </ruleset>
+  <auth>
+    <disabled>no</disabled>
+    <port>1515</port>
+    <use_source_ip>no</use_source_ip>
+    <purge>yes</purge>
+    <use_password>yes</use_password>
+    <ciphers>HIGH:!ADH:!EXP:!MD5:!RC4:!3DES:!CAMELLIA:@STRENGTH</ciphers>
+    <ssl_verify_host>no</ssl_verify_host>
+    <ssl_manager_cert>etc/sslmanager.cert</ssl_manager_cert>
+    <ssl_manager_key>etc/sslmanager.key</ssl_manager_key>
+    <ssl_auto_negotiate>no</ssl_auto_negotiate>
+  </auth>
+</ossec_config>
+"""
+
+
+_WSRV_PW_ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+_WSRV_PW_SYMBOLS = '.-_*'
+
+
+def _wsrv_new_password(n=24):
+    """24 characters from `secrets`: at least one upper case, lower case, digit and symbol (the
+    Wazuh API asks for all four). No quote, dollar, hash, backslash or space, so the same text
+    is safe in an env file and in YAML. Never one of Wazuh's shipped passwords."""
+    import secrets as _secrets
+    while True:
+        chars = [_secrets.choice(_WSRV_PW_ALPHA + _WSRV_PW_SYMBOLS) for _ in range(n)]
+        pw = ''.join(chars)
+        if (any(c.isupper() for c in pw) and any(c.islower() for c in pw)
+                and any(c.isdigit() for c in pw) and any(c in _WSRV_PW_SYMBOLS for c in pw)
+                and pw not in WSRV_DEFAULT_PASSWORDS):
+            return pw
+
+
+def _wsrv_docker(args, timeout=120):
+    """`docker` with a fixed argument list built by this file. Never anything from a request."""
+    return _wazuh_run(['docker'] + list(args), timeout)
+
+
+def _wsrv_compose(args, timeout=600):
+    return _wsrv_docker(['compose', '-p', WSRV_PROJECT, '-f', WSRV_COMPOSE] + list(args), timeout)
+
+
+def _wsrv_home_ok():
+    """/opt/infratak-wazuh: a real directory owned by root and not writable by anyone else."""
+    try:
+        st = os.lstat(WSRV_HOME)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == _WSRV_UID and not (st.st_mode & 0o022)
+
+
+def _wsrv_write(rel, data, mode, uid=0, gid=0):
+    """Atomic write of one file under WSRV_HOME (relative path, no `..`), never through a link."""
+    if os.path.isabs(rel) or '..' in rel.split('/'):
+        raise Denied(f'wazuh_server: {rel} is not a file this op writes')
+    if not _wsrv_home_ok():
+        raise Denied('wazuh_server: /opt/infratak-wazuh is missing or not a root-owned folder')
+    path = os.path.join(WSRV_HOME, rel)
+    d = os.path.dirname(path)
+    # every parent below the home must be a real folder, not a link
+    cur = WSRV_HOME
+    for part in os.path.relpath(d, WSRV_HOME).split('/'):
+        if part in ('', '.'):
+            continue
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            os.mkdir(cur, 0o750)
+            st = os.lstat(cur)
+        if not stat.S_ISDIR(st.st_mode):
+            raise Denied(f'wazuh_server: {cur} is not a real folder')
+    fd, tmp = tempfile.mkstemp(dir=d, prefix='.infratak-')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            os.fchown(f.fileno(), uid, gid)
+            os.fchmod(f.fileno(), mode)
+            f.write(data if isinstance(data, bytes) else data.encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _wsrv_read(rel, limit=1 << 20):
+    try:
+        return _read_small_nofollow(os.path.join(WSRV_HOME, rel), limit).decode('utf-8', 'replace')
+    except OSError:
+        return None
+
+
+def _wsrv_meminfo_mb():
+    try:
+        for ln in open('/proc/meminfo'):
+            if ln.startswith('MemAvailable:'):
+                return int(ln.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def _wsrv_free_gb(path):
+    p = path
+    while not os.path.exists(p) and p != '/':
+        p = os.path.dirname(p)
+    st = os.statvfs(p)
+    return (st.f_bavail * st.f_frsize) // (1 << 30)
+
+
+def _wsrv_port_busy(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(('0.0.0.0', port))
+        return False
+    except OSError:
+        return True
+    finally:
+        s.close()
+
+
+def _wsrv_containers():
+    """{name: state} of this project's containers, from Docker, never from a folder."""
+    r, _ = _wsrv_docker(['ps', '-a', '--filter', f'label=com.docker.compose.project={WSRV_PROJECT}',
+                         '--format', '{{.Names}}|{{.State}}|{{.Status}}'], 60)
+    out = {}
+    if r is not None and r.returncode == 0:
+        for ln in (r.stdout or '').splitlines():
+            parts = ln.split('|', 2)
+            if len(parts) == 3:
+                out[parts[0]] = {'state': parts[1], 'status': parts[2]}
+    return out
+
+
+def _wsrv_preflight():
+    problems = []
+    arch = os.uname().machine
+    if arch not in WSRV_ARCHES:
+        problems.append(f'not available on this processor type ({arch}) yet')
+    ram = _wsrv_meminfo_mb()
+    if ram < WSRV_MIN_RAM_MB:
+        problems.append(f'this server has {ram // 1024} GiB of memory free; the Wazuh server needs '
+                        f'{WSRV_MIN_RAM_MB // 1024} GiB free after TAK Server and the other modules. '
+                        'Use another server.')
+    disk = _wsrv_free_gb('/opt')
+    if disk < WSRV_MIN_DISK_GB:
+        problems.append(f'this server has {disk} GB of disk free; the Wazuh server needs {WSRV_MIN_DISK_GB} GB')
+    r, _ = _wsrv_docker(['info', '--format', '{{.ServerVersion}}'], 30)
+    docker_ok = bool(r and r.returncode == 0 and (r.stdout or '').strip())
+    if not docker_ok:
+        problems.append('Docker is not installed or not running on this server')
+    # Security W2: the port guard is iptables rules in DOCKER-USER. Without iptables, or with Docker's
+    # nftables firewall backend (that chain is not used there), the guard would do nothing and the
+    # ports would be open to everybody. Refuse in plain words instead of installing a guard that guards nothing.
+    if not shutil.which('iptables', path=BROKER_TRUSTED_PATH):
+        problems.append('the iptables command is missing; the Wazuh server needs it to keep ports 1514 and 1515 '
+                        'closed to other computers')
+    elif docker_ok:
+        fb, _ = _wsrv_docker(['info', '--format', '{{.FirewallBackend.Driver}}'], 30)
+        driver = (fb.stdout or '').strip().lower() if (fb is not None and fb.returncode == 0) else ''
+        if driver.startswith('nft'):
+            problems.append('Docker on this server uses the nftables firewall; the Wazuh server port guard needs '
+                            'the iptables one, so it would not protect ports 1514 and 1515')
+    have = _wsrv_containers() if docker_ok else {}
+    for port in (1514, 1515):
+        if _wsrv_port_busy(port) and not have:
+            problems.append(f'port {port} is already in use on this server')
+    return {'ok': not problems, 'problems': problems, 'arch': arch, 'ram_free_mb': ram,
+            'disk_free_gb': disk, 'docker': docker_ok, 'installed': os.path.isdir(WSRV_HOME),
+            'containers': sorted(have)}
+
+
+def _wsrv_raw_chain(chain):
+    """The raw-table twin of a guard chain (a chain belongs to one table)."""
+    return f'{chain}-RAW'
+
+
+def _wsrv_raw_rule(port, chain):
+    """The raw PREROUTING jump (a string for the script, split for a direct iptables call). `raw` PREROUTING
+    runs before NAT and before Docker's FORWARD rules, on the port the stranger asked for. `! -i lo`: the agent
+    on this server, and anything else that starts on the box, comes in on lo and is exempt, as it always was
+    (DOCKER-USER never saw it). `--tcp-flags SYN,RST,ACK SYN`: only a packet that asks for a NEW connection.
+    `raw` runs before connection tracking, so a match on the port alone would also take the reply packets of an
+    outgoing connection that leaves from this source port (Security, ops #1422; same form as the other modules'
+    port guards, infra-TAK PR 921). https://man7.org/linux/man-pages/man8/iptables-extensions.8.html (tcp)"""
+    return f'-p tcp --dport {int(port)} --tcp-flags SYN,RST,ACK SYN ! -i lo -j {_wsrv_raw_chain(chain)}'
+
+
+def _wsrv_raw_rule_old(port, chain):
+    """The jump of the first 2a builds (the port alone). Only used to take it away: a box that got the guard
+    in that form is offered Update (REVISION 3), and the script must not leave both forms in the chain."""
+    return f'-p tcp --dport {int(port)} ! -i lo -j {_wsrv_raw_chain(chain)}'
+
+
+def _wsrv_guard_files(ev_ips, enr_ips):
+    """(script, unit): only the listed IPv4 addresses reach the Docker-published ports 1514
+    (events) and 1515 (enrollment). Docker publishes around ufw and firewalld, so the rule goes in
+    DOCKER-USER, matched on the port before NAT (ops #615, same method as the other modules'
+    port guards; https://docs.docker.com/engine/network/packet-filtering-firewalls/), and again in
+    `raw` PREROUTING (Security W2: a firewalld reload makes Docker skip DOCKER-USER for about 0.65 s).
+    The ports are published on 0.0.0.0 (IPv4 only), so Docker makes no IPv6 listener. The unit runs before
+    Docker starts, so no connection is accepted between a boot and the rules. Every address was
+    validated by _wsrv_valid_ipv4 before it gets here."""
+    for ip in list(ev_ips) + list(enr_ips):
+        if not _wsrv_valid_ipv4(ip):
+            raise Denied('wazuh_server: bad address in the guard list')
+    lines = ['#!/bin/sh',
+             '# Written by infra-TAK (Wazuh server). Only the listed addresses reach ports 1514 and 1515.',
+             'command -v iptables >/dev/null 2>&1 || { echo "infratak-wazuh-guard: iptables not found" >&2; exit 1; }',
+             'iptables -w -N DOCKER-USER 2>/dev/null || true']
+    for chain, port, ips in (('INFRATAK-WAZUHEV', 1514, sorted(ev_ips)), ('INFRATAK-WAZUHENR', 1515, sorted(enr_ips))):
+        lines.append(f'iptables -w -N {chain} 2>/dev/null || iptables -w -F {chain} || exit 1')
+        lines += [f'iptables -w -A {chain} -s {ip} -j RETURN || exit 1' for ip in ips]
+        lines.append(f'iptables -w -A {chain} -j DROP || exit 1')
+        m = f'-p tcp -m conntrack --ctorigdstport {port} --ctdir ORIGINAL -j {chain}'
+        lines.append(f'iptables -w -C DOCKER-USER {m} 2>/dev/null || iptables -w -I DOCKER-USER {m} || exit 1')
+        # Security W2 (ops #1422, Dec 3, measured on Rocky 9 with Docker 29): while firewalld reloads, Docker puts
+        # its own FORWARD jump ahead of DOCKER-USER for about 0.65 s, so DOCKER-USER sees nothing then. The same
+        # allow-list sits in `raw` PREROUTING too, which runs before NAT and before any FORWARD rule.
+        rc = _wsrv_raw_chain(chain)
+        lines.append(f'iptables -w -t raw -N {rc} 2>/dev/null || iptables -w -t raw -F {rc} || exit 1')
+        lines += [f'iptables -w -t raw -A {rc} -s {ip} -j RETURN || exit 1' for ip in ips]
+        lines.append(f'iptables -w -t raw -A {rc} -j DROP || exit 1')
+        r = _wsrv_raw_rule(port, chain)
+        lines.append(f'iptables -w -t raw -C PREROUTING {r} 2>/dev/null || iptables -w -t raw -I PREROUTING {r} || exit 1')
+        # the earlier form (port alone) goes only after the new one is in, so there is no gap
+        o = _wsrv_raw_rule_old(port, chain)
+        lines.append(f'while iptables -w -t raw -C PREROUTING {o} 2>/dev/null; do iptables -w -t raw -D PREROUTING {o} || break; done')
+    script = '\n'.join(lines) + '\n'
+    unit = ('[Unit]\n'
+            'Description=infra-TAK Wazuh server port guard: only listed addresses reach ports 1514 and 1515\n'
+            'Before=docker.service\n'
+            'PartOf=docker.service\n\n'
+            '[Service]\n'
+            'Type=oneshot\n'
+            'RemainAfterExit=yes\n'
+            f'ExecStart={WSRV_GUARD_SCRIPT}\n\n'
+            '[Install]\n'
+            'WantedBy=docker.service multi-user.target\n')
+    return script, unit
+
+
+def _wsrv_atomic_root_file(path, data, mode):
+    """Write a root-owned file at one of our two fixed system paths (guard script, guard unit,
+    sysctl file), never through a link."""
+    if path not in (WSRV_GUARD_SCRIPT, WSRV_GUARD_UNIT, WSRV_SYSCTL):
+        raise Denied(f'wazuh_server: {path} is not a file this op writes')
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix='.infratak-')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            os.fchown(f.fileno(), 0, 0)
+            os.fchmod(f.fileno(), mode)
+            f.write(data.encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _wsrv_state_lists():
+    """(events, enrollment, window_started) read back from the files this op wrote."""
+    ev, enr, started = [], [], 0
+    try:
+        txt = _read_small_nofollow(WSRV_GUARD_SCRIPT, 1 << 18).decode('utf-8', 'replace')
+    except OSError:
+        txt = ''
+    for chain, out in (('INFRATAK-WAZUHEV', ev), ('INFRATAK-WAZUHENR', enr)):
+        for m in re.finditer(rf'-A {chain} -s (\d{{1,3}}(?:\.\d{{1,3}}){{3}}) -j RETURN', txt):
+            if _wsrv_valid_ipv4(m.group(1)):
+                out.append(m.group(1))
+    w = _wsrv_read('secrets/enroll-window')
+    if w and w.strip().isdigit():
+        started = int(w.strip())
+    return ev, enr, started
+
+
+def _wsrv_apply_guard(ev_ips, enr_ips):
+    script, unit = _wsrv_guard_files(ev_ips, enr_ips)
+    _wsrv_atomic_root_file(WSRV_GUARD_SCRIPT, script, 0o750)
+    _wsrv_atomic_root_file(WSRV_GUARD_UNIT, unit, 0o644)
+    _wazuh_run(['systemctl', 'daemon-reload'], 60)
+    r, err = _wazuh_run(['systemctl', 'enable', WSRV_GUARD_UNIT_NAME], 60)
+    if r is None or r.returncode != 0:
+        return False, (err or ((r.stderr or '').strip()[-300:]))
+    r, err = _wazuh_run(['systemctl', 'restart', WSRV_GUARD_UNIT_NAME], 60)
+    if r is None or r.returncode != 0:
+        return False, (err or ((r.stderr or '').strip()[-300:]))
+    return True, ''
+
+
+def _wsrv_openssl(args, tmp, what):
+    r, err = _wazuh_run(['openssl'] + list(args), 120)
+    if r is None or r.returncode != 0:
+        raise OSError(f'openssl {what} failed: {err or (r.stderr or "").strip()[-200:]}')
+    return r
+
+
+def _wsrv_make_certs(tmp, server):
+    """Our own certificates, new at every first install (Security Q2.3). One CA signs the four
+    inside-the-network certificates; the CA key is deleted as soon as they exist, so nothing on
+    the box can issue another. The enrollment certificate (port 1515) is self-signed for the name
+    the agents use, so a phase 1 agent can pin it. 3650 days, like Wazuh's own tool."""
+    d = tmp
+    _wsrv_openssl(['genrsa', '-out', f'{d}/root-ca.key', '2048'], d, 'ca key')
+    _wsrv_openssl(['req', '-new', '-x509', '-sha256', '-key', f'{d}/root-ca.key', '-out', f'{d}/root-ca.pem',
+                   '-days', '3650', '-subj', WSRV_DN + 'infratak-wazuh-root-ca'], d, 'ca')
+    for node, cn, extra in (('indexer', 'wazuh.indexer', ''), ('manager', 'wazuh.manager', ''),
+                            ('dashboard', 'wazuh.dashboard', ''), ('admin', 'admin', '')):
+        _wsrv_openssl(['req', '-new', '-nodes', '-newkey', 'rsa:2048', '-keyout', f'{d}/{node}-key-temp.pem',
+                       '-out', f'{d}/{node}.csr', '-subj', WSRV_DN + cn], d, f'{node} request')
+        ext = f'{d}/{node}.ext'
+        with open(ext, 'w') as f:
+            f.write(f'subjectAltName=DNS:{cn}\n' if node != 'admin' else 'basicConstraints=CA:FALSE\n')
+        _wsrv_openssl(['x509', '-req', '-in', f'{d}/{node}.csr', '-CA', f'{d}/root-ca.pem',
+                       '-CAkey', f'{d}/root-ca.key', '-CAcreateserial', '-out', f'{d}/{node}.pem',
+                       '-days', '3650', '-sha256', '-extfile', ext], d, f'{node} certificate')
+        _wsrv_openssl(['pkcs8', '-inform', 'PEM', '-outform', 'PEM', '-in', f'{d}/{node}-key-temp.pem',
+                       '-topk8', '-nocrypt', '-out', f'{d}/{node}-key.pem'], d, f'{node} key')
+    os.unlink(f'{d}/root-ca.key')            # nothing can issue another certificate now
+    _wsrv_authd_cert(d, server)
+
+
+def _wsrv_authd_cert(d, server):
+    san = (f'IP:{server}' if re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', server) else f'DNS:{server}')
+    _wsrv_openssl(['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-days', '3650',
+                   '-keyout', f'{d}/sslmanager.key', '-out', f'{d}/sslmanager.cert',
+                   '-subj', WSRV_DN + 'wazuh-enrollment', '-addext', f'subjectAltName={san},DNS:wazuh.manager'],
+                  d, 'enrollment certificate')
+
+
+def _wsrv_hash(pw, tmp):
+    """bcrypt hash for internal_users.yml with the indexer image's own tool. The password goes
+    in through an env file (mode 600) that Docker reads; never on a command line (Security Q2.2)."""
+    envf = f'{tmp}/hash.env'
+    fd = os.open(envf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(f'WZ_HASH_PW={pw}\n')
+    try:
+        r, err = _wsrv_docker(['run', '--rm', '--env-file', envf, '--network', 'none', '--cap-drop', 'ALL',
+                               '--security-opt', 'no-new-privileges:true', '--entrypoint', 'bash',
+                               WSRV_IMAGES['indexer'], '-c',
+                               'export JAVA_HOME=/usr/share/wazuh-indexer/jdk; '
+                               'bash /usr/share/wazuh-indexer/plugins/opensearch-security/tools/hash.sh -env WZ_HASH_PW'], 300)
+    finally:
+        try:
+            os.unlink(envf)
+        except OSError:
+            pass
+    if r is None or r.returncode != 0:
+        raise OSError('could not make the password hash: ' + (err or (r.stderr or '').strip()[-200:]))
+    m = re.search(r'(\$2[aby]\$\d\d\$[./A-Za-z0-9]{53})', r.stdout or '')
+    if not m:
+        raise OSError('the hash tool printed no hash')
+    return m.group(1)
+
+
+def _wsrv_install(req):
+    server = req['server']
+    ours = os.path.isfile(os.path.join(WSRV_HOME, '.infratak-managed'))
+    pre = _wsrv_preflight()
+    problems = pre['problems']
+    if ours and pre['containers']:
+        # our own containers hold the memory and ports; judge only Docker and the processor type
+        problems = [p for p in problems if p.startswith('not available') or p.startswith('Docker')]
+    if problems:
+        return {'ok': False, 'error': 'refused: ' + '; '.join(problems)[:400], 'problems': problems}
+    if os.path.lexists(WSRV_HOME) and not (ours or _wsrv_dir_empty(WSRV_HOME)):
+        return {'ok': False, 'error': f'{WSRV_HOME} already exists and was not made by infra-TAK, so it is left alone'}
+    steps = []
+    try:
+        if not os.path.lexists(WSRV_HOME):
+            os.mkdir(WSRV_HOME, 0o750)
+        os.chown(WSRV_HOME, _WSRV_UID, 0)
+        os.chmod(WSRV_HOME, 0o750)
+        _wsrv_write('.infratak-managed', f'wazuh server {WSRV_VERSION}\n', 0o644)   # first: a cut-off install is still ours
+        for sub in _WSRV_SUBDIRS:
+            p = os.path.join(WSRV_HOME, sub)
+            if not os.path.lexists(p):
+                os.mkdir(p, 0o750)
+            elif not stat.S_ISDIR(os.lstat(p).st_mode):
+                return {'ok': False, 'error': f'{p} is not a real folder'}
+        for sub, uid in (('data/indexer', 1000),):
+            p = os.path.join(WSRV_HOME, sub)
+            if not os.path.lexists(p):
+                os.mkdir(p, 0o750)
+            os.chown(p, uid, uid)
+        os.chmod(os.path.join(WSRV_HOME, 'secrets'), 0o700)
+        # first install, or a cut-off one: certificates and passwords are made once and kept
+        if not os.path.isfile(os.path.join(WSRV_HOME, 'secrets', '.complete')):
+            _wsrv_first_time(server)
+            steps.append('made certificates and passwords')
+        elif (_wsrv_read('secrets/server') or '').strip() != server:
+            tmp = tempfile.mkdtemp(dir=WSRV_HOME, prefix='.build-')
+            try:
+                _wsrv_authd_cert(tmp, server)
+                for n in ('sslmanager.cert', 'sslmanager.key'):
+                    _wsrv_write(f'config/manager/etc/{n}', open(f'{tmp}/{n}', 'rb').read(), 0o600)
+                _wsrv_write('secrets/server', server + '\n', 0o600)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            steps.append('made a new enrollment certificate for the new server name')
+        # config and compose are written from the fixed templates at every install
+        _wsrv_write('config/opensearch.yml', _wsrv_opensearch_yml(), 0o644)
+        _wsrv_write('config/opensearch_dashboards.yml', _wsrv_dashboard_yml(), 0o644, 1000, 1000)
+        _wsrv_write('config/manager/etc/ossec.conf', _wsrv_ossec_conf(), 0o640)
+        _wsrv_write('compose.yml', _wsrv_compose_text(), 0o640)
+        steps.append('wrote the configuration and the compose file')
+        _wsrv_atomic_root_file(WSRV_SYSCTL, WSRV_SYSCTL_TEXT, 0o644)
+        r, err = _wazuh_run(['sysctl', '-w', 'vm.max_map_count=262144'], 30)
+        if r is None or r.returncode != 0:
+            return {'ok': False, 'error': 'could not set vm.max_map_count: ' + (err or (r.stderr or '').strip()[-200:])}
+        steps.append('set vm.max_map_count')
+        ev, enr, _ = _wsrv_state_lists()
+        if 'allow' in req:
+            ev = list(req['allow'])
+        ok, why = _wsrv_apply_guard(ev, [] if not ours else enr)
+        if not ok:
+            return {'ok': False, 'error': 'could not start the port guard: ' + why}
+        steps.append('closed ports 1514 and 1515 to everyone but the listed addresses')
+    except (OSError, Denied) as e:
+        return {'ok': False, 'error': f'install stopped: {e}'[:400], 'steps': steps}
+    return {'ok': True, 'steps': steps}
+
+
+def _wsrv_dir_empty(p):
+    try:
+        return stat.S_ISDIR(os.lstat(p).st_mode) and not os.listdir(p)
+    except OSError:
+        return False
+
+
+def _wsrv_first_time(server):
+    """Certificates, passwords and the user file, built in a private folder and moved into place
+    only when all of them exist. A run cut off in the middle leaves nothing half-finished that
+    the next run would trust: `.complete` is written last."""
+    tmp = tempfile.mkdtemp(dir=WSRV_HOME, prefix='.build-')
+    try:
+        os.chmod(tmp, 0o700)
+        _wsrv_make_certs(tmp, server)
+        pw_admin, pw_kibana, pw_api, pw_enroll = (_wsrv_new_password() for _ in range(4))
+        h_admin, h_kibana = _wsrv_hash(pw_admin, tmp), _wsrv_hash(pw_kibana, tmp)
+        users = ('---\n_meta:\n  type: "internalusers"\n  config_version: 2\n\n'
+                 'admin:\n  hash: "%s"\n  reserved: true\n  backend_roles:\n  - "admin"\n'
+                 '  description: "infra-TAK administrator"\n\n'
+                 'kibanaserver:\n  hash: "%s"\n  reserved: true\n  description: "dashboard service user"\n'
+                 % (h_admin, h_kibana))
+        # who reads which file: the two non-root containers run as uid 1000
+        for name, own in (('root-ca.pem', 0), ('indexer.pem', 1000), ('indexer-key.pem', 1000),
+                          ('admin.pem', 1000), ('admin-key.pem', 1000), ('manager.pem', 0),
+                          ('manager-key.pem', 0), ('dashboard.pem', 1000), ('dashboard-key.pem', 1000)):
+            _wsrv_write(f'certs/{name}', open(f'{tmp}/{name}', 'rb').read(),
+                        0o444 if not name.endswith('key.pem') else 0o400, own, own)
+        for n in ('sslmanager.cert', 'sslmanager.key'):
+            _wsrv_write(f'config/manager/etc/{n}', open(f'{tmp}/{n}', 'rb').read(), 0o600)
+        _wsrv_write('config/internal_users.yml', users, 0o644, 1000, 1000)
+        _wsrv_write('config/manager/etc/authd.pass', pw_enroll + '\n', 0o600)
+        _wsrv_write('secrets/manager.env',
+                    f'INDEXER_USERNAME=admin\nINDEXER_PASSWORD={pw_admin}\nAPI_USERNAME=wazuh-wui\nAPI_PASSWORD={pw_api}\n', 0o600)
+        # the dashboard runs as uid 1000, so it must be able to read its own file; no one else can
+        _wsrv_write('secrets/dashboard.env',
+                    f'INDEXER_USERNAME=admin\nINDEXER_PASSWORD={pw_admin}\nDASHBOARD_USERNAME=kibanaserver\n'
+                    f'DASHBOARD_PASSWORD={pw_kibana}\nAPI_USERNAME=wazuh-wui\nAPI_PASSWORD={pw_api}\n', 0o400, 1000, 1000)
+        _wsrv_write('secrets/admin.pw', pw_admin + '\n', 0o600)
+        _wsrv_write('secrets/server', server + '\n', 0o600)
+        _wsrv_write('secrets/.complete', 'ok\n', 0o600)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _wsrv_pull(req):
+    ref = WSRV_IMAGES[req['image']]
+    r, err = _wsrv_docker(['pull', ref], 1800)
+    if r is None:
+        return {'ok': False, 'error': err}
+    if r.returncode != 0:
+        return {'ok': False, 'error': ((r.stderr or '') + (r.stdout or '')).strip()[-400:]}
+    return {'ok': True, 'image': ref}
+
+
+def _wsrv_up(req):
+    if not os.path.isfile(os.path.join(WSRV_HOME, '.infratak-managed')) or not os.path.isfile(WSRV_COMPOSE):
+        return {'ok': False, 'error': 'the Wazuh server is not installed'}
+    r, err = _wsrv_compose(['up', '-d', '--no-build', '--pull', 'never', '--remove-orphans'], 600)
+    if r is None:
+        return {'ok': False, 'error': err}
+    if r.returncode != 0:
+        return {'ok': False, 'error': ((r.stderr or '') + (r.stdout or '')).strip()[-400:]}
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        c = _wsrv_containers()
+        if len(c) == 3 and all(v['state'] == 'running' for v in c.values()):
+            return {'ok': True, 'containers': c}
+        time.sleep(3)
+    return {'ok': False, 'error': 'the containers did not all reach "running" in 2 minutes',
+            'containers': _wsrv_containers()}
+
+
+def _wsrv_down(req):
+    if not os.path.isfile(WSRV_COMPOSE):
+        return {'ok': True, 'nothing': True}
+    r, err = _wsrv_compose(['stop', '--timeout', '60'], 300)
+    if r is None:
+        return {'ok': False, 'error': err}
+    return {'ok': r.returncode == 0, **({} if r.returncode == 0 else
+                                         {'error': ((r.stderr or '') + (r.stdout or '')).strip()[-400:]})}
+
+
+def _wsrv_manager_ready(seconds=150):
+    """True when the manager's enrollment service (authd) and event service (remoted) run."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        r, _ = _wsrv_docker(['exec', WSRV_CONTAINERS['manager'], '/var/ossec/bin/wazuh-control', 'status'], 30)
+        out = (r.stdout or '') if r is not None else ''
+        if 'wazuh-authd is running' in out and 'wazuh-remoted is running' in out:
+            return True
+        time.sleep(3)
+    return False
+
+
+def _wsrv_restart_manager():
+    """RECREATE the manager container. A plain `docker restart` is not enough: the image's init
+    script deletes its own data_tmp folder on the first start and then fails at the next start,
+    so the files we mount (the enrollment password) are not copied again (found on a real box,
+    Dec 1, 2026). A new container runs the whole init again; the data is in volumes."""
+    r, err = _wsrv_compose(['up', '-d', '--no-build', '--pull', 'never', '--force-recreate', '--no-deps',
+                            'wazuh.manager'], 300)
+    if r is None or r.returncode != 0:
+        return False, err or ((r.stderr or '').strip()[-200:] if r else '')
+    if not _wsrv_manager_ready():
+        return False, 'the manager did not come back in 150 seconds'
+    return True, ''
+
+
+def _wsrv_guard_missing():
+    """Ports whose guard is NOT in force right now (Security W2). `systemctl is-active` is no proof:
+    the guard unit is a one-shot, so it stays "active" after a firewall reload wiped its rules.
+    So ask iptables itself: the jump in DOCKER-USER and the jump in raw PREROUTING, and the closing DROP of each of the two chains."""
+    missing = []
+    for port, chain in WSRV_GUARD_CHAINS:
+        jump = ['iptables', '-w', '-C', 'DOCKER-USER', '-p', 'tcp', '-m', 'conntrack',
+                '--ctorigdstport', str(port), '--ctdir', 'ORIGINAL', '-j', chain]
+        drop = ['iptables', '-w', '-C', chain, '-j', 'DROP']
+        raw_jump = ['iptables', '-w', '-t', 'raw', '-C', 'PREROUTING'] + _wsrv_raw_rule(port, chain).split()
+        raw_drop = ['iptables', '-w', '-t', 'raw', '-C', _wsrv_raw_chain(chain), '-j', 'DROP']
+        ok = True
+        for argv in (jump, drop, raw_jump, raw_drop):
+            r, _ = _wazuh_run(argv, 30)
+            if r is None or r.returncode != 0:
+                ok = False
+        if not ok:
+            missing.append(port)
+    return missing
+
+
+def _wsrv_guard_repair(cont, window_open, enr):
+    """Put the guard back when rules are missing, from the lists the guard script holds. Only for a
+    server that is installed and has containers; after Remove the guard is gone on purpose.
+    Returns (still_missing, repaired). A box with no Wazuh containers pays nothing: no iptables call."""
+    if not cont or not os.path.isfile(os.path.join(WSRV_HOME, 'secrets', '.complete')):
+        return [], False
+    missing = _wsrv_guard_missing()
+    if not missing:
+        return [], False
+    ev, _, _ = _wsrv_state_lists()
+    ok, _why = _wsrv_apply_guard(ev, enr if window_open else [])
+    again = _wsrv_guard_missing() if ok else missing
+    if AUDIT:
+        AUDIT.info(json.dumps({'op': 'wazuh_server', 'verdict': 'INFO' if not again else 'ERROR',
+                               'summary': f'port guard rules were missing for {missing}; '
+                                          f'{"put back" if not again else "could NOT be put back"}'}))
+    return again, not again
+
+
+# Security W1: the logins Wazuh ships. Each is tried from INSIDE the container that serves it (the API
+# and the indexer are never published). A 401 is the answer we want; a 200 is a finding. These are the
+# public vendor defaults, not secrets, so they may appear in a command line.
+WSRV_DEFAULT_LOGINS = (
+    ('manager', 'manager API', 'wazuh', 'wazuh', ['-X', 'POST', 'https://localhost:55000/security/user/authenticate']),
+    ('manager', 'manager API', 'wazuh-wui', 'wazuh-wui', ['-X', 'POST', 'https://localhost:55000/security/user/authenticate']),
+    ('manager', 'manager API', 'wazuh-wui', 'MyS3cr37P450r.*-', ['-X', 'POST', 'https://localhost:55000/security/user/authenticate']),
+    ('indexer', 'indexer', 'admin', 'admin', ['https://localhost:9200/']),
+    ('indexer', 'indexer', 'admin', 'SecretPassword', ['https://localhost:9200/']),
+    ('indexer', 'indexer', 'kibanaserver', 'kibanaserver', ['https://localhost:9200/']),
+)
+WSRV_PROBE_EVERY = 600                 # seconds between two probes; status is read every few seconds
+_WSRV_PROBE = {'at': 0.0, 'accepted': [], 'unchecked': []}
+
+
+def _wsrv_default_logins(cont, force=False):
+    """(accepted, unchecked): the default logins that WORK, and the ones that could not be tried
+    (container not running, no curl). Cached for WSRV_PROBE_EVERY seconds. A login counts as
+    refused only on a real HTTP answer other than 200: no answer is "unchecked", never a pass."""
+    now = time.time()
+    if not force and _WSRV_PROBE['at'] and now - _WSRV_PROBE['at'] < WSRV_PROBE_EVERY:
+        return list(_WSRV_PROBE['accepted']), list(_WSRV_PROBE['unchecked'])
+    accepted, unchecked = [], []
+    for key, label, user, pw, tail in WSRV_DEFAULT_LOGINS:
+        name = WSRV_CONTAINERS[key]
+        if (cont.get(name) or {}).get('state') != 'running':
+            unchecked.append(f'{label} {user}')
+            continue
+        r, _ = _wsrv_docker(['exec', name, 'curl', '-sk', '-o', '/dev/null', '-w', '%{http_code}',
+                             '--max-time', '15', '-u', f'{user}:{pw}'] + tail, 40)
+        code = (r.stdout or '').strip() if (r is not None and r.returncode == 0) else ''
+        if code == '200':
+            accepted.append(f'{label} {user}')
+        elif not re.fullmatch(r'[1-5]\d\d', code):
+            unchecked.append(f'{label} {user}')
+    if not unchecked:          # a half answer is not cached for ten minutes: try again next time
+        _WSRV_PROBE.update(at=now, accepted=list(accepted), unchecked=[])
+    return accepted, unchecked
+
+
+def _wsrv_status():
+    ev, enr, started = _wsrv_state_lists()
+    now = int(time.time())
+    window_open = bool(enr) and started > 0 and now - started <= WSRV_WINDOW_SECONDS
+    closed_now = False
+    if enr and not window_open:          # the window ran out (or the console never closed it)
+        with _WSRV_LOCK:
+            res = _wsrv_enroll_close({})
+        closed_now = bool(res.get('ok'))
+        enr = [] if closed_now else enr
+    cont = _wsrv_containers()
+    problems = []
+    guard_missing, guard_repaired = _wsrv_guard_repair(cont, window_open, enr)
+    if guard_missing:
+        problems.append('the port guard is not in force for port ' +
+                        ' and '.join(str(p) for p in guard_missing) +
+                        ' (a firewall reload or a Docker restart removed it, and it could not be put back)')
+    if not _wsrv_home_ok():
+        problems.append('the Wazuh server folder is missing or not owned by root')
+    leaked = []
+    for rel in ('secrets/manager.env', 'secrets/dashboard.env', 'secrets/admin.pw'):
+        txt = _wsrv_read(rel) or ''
+        for ln in txt.splitlines():
+            key, sep, val = ln.partition('=')
+            if not sep:
+                key, val = 'PASSWORD', ln          # admin.pw is the bare password
+            if 'PASSWORD' in key.upper() and val.strip() in WSRV_DEFAULT_PASSWORDS:
+                leaked.append(rel)
+    if leaked:
+        problems.append('a Wazuh default password is in use: ' + ', '.join(sorted(set(leaked))))
+    running = [n for n in WSRV_CONTAINERS.values() if (cont.get(n) or {}).get('state') == 'running']
+    default_ok, default_unchecked = [], []
+    if running:
+        default_ok, default_unchecked = _wsrv_default_logins(cont)
+    if default_ok:
+        problems.append('a Wazuh default login still works: ' + ', '.join(default_ok))
+    try:
+        sysctl_ok = open('/proc/sys/vm/max_map_count').read().strip() == '262144' or \
+            int(open('/proc/sys/vm/max_map_count').read().strip()) >= 262144
+    except (OSError, ValueError):
+        sysctl_ok = False
+    g, _ = _wazuh_run(['systemctl', 'is-active', WSRV_GUARD_UNIT_NAME], 30)
+    guard = (g.stdout or '').strip() if g is not None else 'unknown'
+    return {'ok': True, 'installed': bool(cont),
+            'data_kept': os.path.isfile(os.path.join(WSRV_HOME, '.infratak-managed')) and not cont,
+            'complete': os.path.isfile(os.path.join(WSRV_HOME, 'secrets', '.complete')),
+            'containers': cont, 'allow': ev, 'enroll_open': window_open, 'enroll_addresses': enr,
+            'enroll_seconds_left': max(0, WSRV_WINDOW_SECONDS - (now - started)) if window_open else 0,
+            'enroll_closed_now': closed_now, 'guard': guard, 'guard_rules_missing': guard_missing,
+            'guard_repaired': guard_repaired, 'default_logins_working': default_ok,
+            'default_logins_unchecked': default_unchecked, 'sysctl_ok': sysctl_ok,
+            'disk_free_gb': _wsrv_free_gb('/opt'), 'ram_free_mb': _wsrv_meminfo_mb(),
+            'images': {k: v.split('@', 1)[1] for k, v in WSRV_IMAGES.items()},   # Security W4: the pinned digests
+            'problems': problems}
+
+
+def _wsrv_enroll_open(req):
+    if not os.path.isfile(os.path.join(WSRV_HOME, 'secrets', '.complete')):
+        return {'ok': False, 'error': 'the Wazuh server is not installed'}
+    pw = _wsrv_new_password()
+    ev, _, _ = _wsrv_state_lists()
+    _wsrv_write('config/manager/etc/authd.pass', pw + '\n', 0o600)
+    _wsrv_write('secrets/enroll-window', str(int(time.time())) + '\n', 0o600)
+    ok, why = _wsrv_apply_guard(ev, req['addresses'])
+    if not ok:
+        return {'ok': False, 'error': 'could not open port 1515: ' + why}
+    if _wsrv_containers():
+        ok, why = _wsrv_restart_manager()
+        if not ok:
+            return {'ok': False, 'error': 'the manager did not restart: ' + why}
+    cert = _wsrv_read('config/manager/etc/sslmanager.cert', 1 << 16) or ''
+    return {'ok': True, 'password': pw, 'certificate': cert, 'seconds': WSRV_WINDOW_SECONDS}
+
+
+def _wsrv_enroll_close(req):
+    if not os.path.isfile(os.path.join(WSRV_HOME, 'secrets', '.complete')):
+        return {'ok': True, 'nothing': True}
+    ev, _, _ = _wsrv_state_lists()
+    _wsrv_write('config/manager/etc/authd.pass', _wsrv_new_password() + '\n', 0o600)   # nobody knows it
+    try:
+        os.unlink(os.path.join(WSRV_HOME, 'secrets', 'enroll-window'))
+    except OSError:
+        pass
+    ok, why = _wsrv_apply_guard(ev, [])
+    if not ok:
+        return {'ok': False, 'error': 'could not close port 1515: ' + why}
+    if _wsrv_containers():
+        ok, why = _wsrv_restart_manager()
+        if not ok:
+            return {'ok': False, 'error': 'the manager did not restart: ' + why}
+    return {'ok': True}
+
+
+def _wsrv_allow(req):
+    _, enr, _ = _wsrv_state_lists()
+    ok, why = _wsrv_apply_guard(req['addresses'], enr)
+    return {'ok': ok, **({} if ok else {'error': why})}
+
+
+def _wsrv_read_alerts():
+    """The tail of alerts.json. A container writes that tree, so a compromised manager could
+    swap any part of it for a link to a root-only file. Each step is opened with O_NOFOLLOW from
+    a directory descriptor, the last one must be a regular file, and the read is capped in bytes,
+    in line length and in line count (Security G1)."""
+    parts = os.path.relpath(WSRV_ALERTS, WSRV_HOME).split('/')
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        dfd = os.open(WSRV_HOME, flags | os.O_DIRECTORY)
+    except OSError:
+        return {'ok': False, 'error': 'no Wazuh server folder'}
+    fd = None
+    try:
+        st = os.fstat(dfd)
+        if st.st_uid != _WSRV_UID or st.st_mode & 0o022:
+            return {'ok': False, 'error': 'the Wazuh server folder is not owned by root'}
+        for name in parts[:-1]:
+            nfd = os.open(name, flags | os.O_DIRECTORY, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nfd
+        fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=dfd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {'ok': False, 'error': 'alerts.json is not a plain file'}
+        start = max(0, st.st_size - WSRV_ALERTS_MAX_BYTES)
+        os.lseek(fd, start, os.SEEK_SET)
+        data = os.read(fd, WSRV_ALERTS_MAX_BYTES)
+    except OSError as e:
+        return {'ok': False, 'error': f'could not read alerts.json: {e.strerror or e}'}
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(dfd)
+    lines = data.decode('utf-8', 'replace').split('\n')
+    if start > 0:
+        lines = lines[1:]                  # the first line is cut in the middle
+    keep = [ln for ln in lines if ln and len(ln) <= WSRV_ALERTS_MAX_LINE]
+    return {'ok': True, 'lines': keep[-200:], 'dropped': len(lines) - len(keep)}
+
+
+_WSRV_LOG_RE = re.compile(r'ossec-(alerts|archive|firewall)-\d\d\.(json|log)(\.gz|\.sum)?')    # used with fullmatch
+
+
+def _wsrv_prune_dir(dfd, cutoff, depth, counts):
+    for name in os.listdir(dfd):
+        try:
+            st = os.lstat(name, dir_fd=dfd)
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode) and depth < 3:
+            try:
+                sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+            except OSError:
+                continue
+            try:
+                _wsrv_prune_dir(sub, cutoff, depth + 1, counts)
+            finally:
+                os.close(sub)
+        elif stat.S_ISREG(st.st_mode) and _WSRV_LOG_RE.fullmatch(name) and st.st_mtime < cutoff:
+            try:
+                os.unlink(name, dir_fd=dfd)
+                counts[0] += 1
+                counts[1] += st.st_size
+            except OSError:
+                pass
+
+
+def _wsrv_prune():
+    """Delete rotated manager log files (alerts, archives, firewall) older than 14 days. Wazuh
+    keeps them forever; on a box shared with TAK Server that is a slow disk leak. Only files with
+    Wazuh's own rotated names, found through directory descriptors that never follow a link."""
+    cutoff = time.time() - WSRV_LOG_KEEP_DAYS * 86400
+    counts = [0, 0]
+    for top in ('alerts', 'archives', 'firewall'):
+        try:
+            hfd = os.open(WSRV_HOME, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return {'ok': False, 'error': 'no Wazuh server folder'}
+        try:
+            lfd = os.open('logs', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=hfd)
+            try:
+                tfd = os.open(top, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=lfd)
+            except OSError:
+                continue
+            finally:
+                os.close(lfd)
+            try:
+                _wsrv_prune_dir(tfd, cutoff, 0, counts)
+            finally:
+                os.close(tfd)
+        except OSError:
+            continue
+        finally:
+            os.close(hfd)
+    return {'ok': True, 'files': counts[0], 'bytes': counts[1]}
+
+
+def _wsrv_remove_guard():
+    for chain, port in (('INFRATAK-WAZUHEV', 1514), ('INFRATAK-WAZUHENR', 1515)):
+        m = ['-p', 'tcp', '-m', 'conntrack', '--ctorigdstport', str(port), '--ctdir', 'ORIGINAL', '-j', chain]
+        _wazuh_run(['iptables', '-w', '-D', 'DOCKER-USER'] + m, 30)
+        _wazuh_run(['iptables', '-w', '-t', 'raw', '-D', 'PREROUTING'] + _wsrv_raw_rule(port, chain).split(), 30)
+        _wazuh_run(['iptables', '-w', '-t', 'raw', '-D', 'PREROUTING'] + _wsrv_raw_rule_old(port, chain).split(), 30)
+        _wazuh_run(['iptables', '-w', '-t', 'raw', '-F', _wsrv_raw_chain(chain)], 30)
+        _wazuh_run(['iptables', '-w', '-t', 'raw', '-X', _wsrv_raw_chain(chain)], 30)
+        _wazuh_run(['iptables', '-w', '-F', chain], 30)
+        _wazuh_run(['iptables', '-w', '-X', chain], 30)
+    for verb in ('stop', 'disable'):
+        _wazuh_run(['systemctl', verb, WSRV_GUARD_UNIT_NAME], 60)
+    for p in (WSRV_GUARD_SCRIPT, WSRV_GUARD_UNIT, WSRV_SYSCTL):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    _wazuh_run(['systemctl', 'daemon-reload'], 60)
+
+
+def _wsrv_uninstall(req):
+    """Containers, the guard and the sysctl file always go. The alert history (the indexer data,
+    the manager's volumes and logs, the certificates and passwords) goes only with `purge` and
+    the typed confirmation (Security G6). Without it a later Install finds everything as it was.
+    A folder this op did not make is never touched."""
+    purge = bool(req.get('purge'))
+    marked = os.path.isfile(os.path.join(WSRV_HOME, '.infratak-managed'))
+    if not marked and not _wsrv_containers():
+        return {'ok': True, 'nothing': True}
+    if os.path.lexists(WSRV_HOME) and not _wsrv_home_ok():
+        return {'ok': False, 'error': 'uninstall refused: the Wazuh server folder is not a root-owned folder'}
+    steps = []
+    if os.path.isfile(WSRV_COMPOSE):
+        args = ['down', '--remove-orphans', '--timeout', '60'] + (['-v'] if purge else [])
+        r, err = _wsrv_compose(args, 600)
+        if r is None or r.returncode != 0:
+            return {'ok': False, 'error': 'could not remove the containers: ' + (err or (r.stderr or '').strip()[-300:])}
+        steps.append('removed the containers' + (' and their volumes' if purge else ''))
+    _wsrv_remove_guard()
+    steps.append('removed the port guard and the sysctl file')
+    if purge:
+        for ref in WSRV_IMAGES.values():
+            _wsrv_docker(['image', 'rm', ref], 120)
+        try:
+            shutil.rmtree(WSRV_HOME)
+        except OSError as e:
+            return {'ok': False, 'error': f'could not remove {WSRV_HOME}: {e}', 'steps': steps}
+        steps.append('deleted the alert history, certificates and passwords')
+    else:
+        steps.append('kept the alert history, certificates and passwords')
+    return {'ok': True, 'steps': steps}
+
+
+_WSRV_LOCK = threading.RLock()          # one enroll_open, enroll_close or watch pass at a time
+_WSRV_WATCH = {'started': False}
+
+
+def _wsrv_watch_once():
+    """One pass of the broker's own watch (Security W2 and W6). Reading status closes a sign-up window
+    that ran out and puts missing port-guard rules back, so a console that is stopped, crashed or
+    slow never leaves port 1515 open past 15 minutes, and a firewall reload never leaves a port
+    unguarded for long. A box with no Wazuh server pays one file check."""
+    if not os.path.isfile(os.path.join(WSRV_HOME, 'secrets', '.complete')):
+        return None
+    with _WSRV_LOCK:
+        st = _wsrv_status()
+    if AUDIT and (st.get('enroll_closed_now') or st.get('guard_repaired')):
+        AUDIT.info(json.dumps({'op': 'wazuh_server', 'verdict': 'INFO',
+                               'summary': 'broker watch: ' + ('closed the sign-up window that ran out; '
+                                                              if st.get('enroll_closed_now') else '') +
+                                          ('put the port guard rules back' if st.get('guard_repaired') else '')}))
+    return st
+
+
+def _wsrv_watch():
+    while True:
+        try:
+            _wsrv_watch_once()
+        except Exception as e:  # noqa: BLE001 — the watch must outlive one bad pass
+            if AUDIT:
+                AUDIT.info(json.dumps({'op': 'wazuh_server', 'verdict': 'ERROR',
+                                       'summary': f'broker watch failed: {e}'[:300]}))
+        time.sleep(WSRV_WATCH_SECONDS)
+
+
+def _wsrv_watch_start():
+    with _WSRV_LOCK:
+        if _WSRV_WATCH['started']:
+            return False
+        _WSRV_WATCH['started'] = True
+    threading.Thread(target=_wsrv_watch, daemon=True, name='wazuh-server-watch').start()
+    return True
+
+
+def _do_wazuh_server(req):
+    action = req['action']
+    if action == 'preflight':
+        return _wsrv_preflight()
+    if action == 'install':
+        return _wsrv_install(req)
+    if action == 'pull':
+        return _wsrv_pull(req)
+    if action == 'up':
+        return _wsrv_up(req)
+    if action == 'down':
+        return _wsrv_down(req)
+    if action == 'status':
+        return _wsrv_status()
+    if action == 'enroll_open':
+        with _WSRV_LOCK:
+            return _wsrv_enroll_open(req)
+    if action == 'enroll_close':
+        with _WSRV_LOCK:
+            return _wsrv_enroll_close(req)
+    if action == 'allow':
+        return _wsrv_allow(req)
+    if action == 'read_alerts':
+        return _wsrv_read_alerts()
+    if action == 'prune':
+        return _wsrv_prune()
+    if action == 'uninstall':
+        return _wsrv_uninstall(req)
+    return {'ok': False, 'error': 'unknown action'}
 
 
 # ── Leftover PostgreSQL 15 cluster after the TAK 5.8 migration (GH #273) ──────
@@ -7735,6 +10651,8 @@ def _evaluate(req):
             _check_java_cacerts_sync(req)
         elif op == 'certifi_upgrade':
             _check_certifi_upgrade(req)
+        elif op == 'rpm_import_key':
+            _check_rpm_import_key(req)
         elif op == 'pg_old_cluster':
             _check_pg_old_cluster(req)
         elif op == 'etl':
@@ -7754,6 +10672,12 @@ def _evaluate(req):
             _check_gd_remove(req)           # ops #645 W2 part 2b
         elif op == 'caddy_reload':
             _check_caddy_reload(req)        # ops #814
+        elif op == 'wazuh_agent':
+            _check_wazuh_agent(req)         # ops #1421
+        elif op == 'wazuh_server':
+            _check_wazuh_server(req)        # ops #1421 phase 2a
+        elif op == 'access_harden':
+            _check_access_harden(req)       # ops #1103 wave 2
         else:
             return ('DENY', f'unknown op: {op}')
         return ('ALLOW', '')
@@ -7866,7 +10790,8 @@ def _dispatch(req, peer):
         return {'ok': True, 'verdict': verdict, 'reason': reason, 'enforce': ENFORCE}
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
-              'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload'):
+              'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
+              'access_harden', 'wazuh_agent', 'wazuh_server'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
             summary = req.get('container', '')
@@ -7874,6 +10799,8 @@ def _dispatch(req, peer):
             summary = JAVA_CACERTS
         elif op == 'certifi_upgrade':
             summary = CERTIFI_EDITOR_DIR
+        elif op == 'rpm_import_key':
+            summary = str(req.get('vendor'))
         elif op == 'stack_nodered_tar':
             summary = f"{_STACK_NODERED_CONTAINER} -> {req.get('path')}"
         elif op in ('stack_pg_dump', 'stack_pg_restore'):
@@ -7900,6 +10827,15 @@ def _dispatch(req, peer):
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]}"
         elif op == 'caddy_reload':
             summary = CADDY_RELOAD_FILE
+        elif op == 'wazuh_agent':
+            # never the password, the certificate text or any file text (ops #1421 C3)
+            summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]}"
+        elif op == 'wazuh_server':
+            # never a password or file text; addresses only as a count (ops #1421 phase 2a)
+            _n = len(req.get('addresses') or req.get('allow') or [])
+            summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]} addresses={_n}"
+        elif op == 'access_harden':
+            summary = f"action={req.get('action')}"
         else:
             summary = _summary(req)
         if verdict == 'DENY':
@@ -7934,6 +10870,8 @@ def _dispatch(req, peer):
             return _do_java_cacerts_sync(req)
         if op == 'certifi_upgrade':
             return _do_certifi_upgrade(req)
+        if op == 'rpm_import_key':
+            return _do_rpm_import_key(req)
         if op == 'pg_old_cluster':
             return _do_pg_old_cluster(req)
         if op == 'mediamtx_account':
@@ -7946,6 +10884,12 @@ def _dispatch(req, peer):
             return _do_gd_remove(req)
         if op == 'caddy_reload':
             return _do_caddy_reload(req)
+        if op == 'wazuh_agent':
+            return _do_wazuh_agent(req)
+        if op == 'wazuh_server':
+            return _do_wazuh_server(req)
+        if op == 'access_harden':
+            return _do_access_harden(req)
         return _do_pgminer_scan(req)
     if op == 'etl':
         # The console reaches the same verb on the main socket (status, uninstall
@@ -8947,6 +11891,7 @@ def _converge_own_unit(unit_path=BROKER_UNIT, run=None):
 # ops #645 W1 — root-owned broker code, installed only from verified GitHub commits
 # ---------------------------------------------------------------------------
 # Layout:  ROOT_CODE_DIR/<commit>/{broker,selinux}/  root 0755/0644 (git archive)
+#          ROOT_CODE_DIR/<commit>/<each of _ARCHIVE_PATHS the commit has>
 #          ROOT_CODE_CURRENT -> <commit>              (atomic symlink swap)
 #          ROOT_SRC_GIT                               bare, blob-less mirror, root 0700
 #          ROOT_CONF  console_dir=<console repo>      root 0644
@@ -8958,7 +11903,12 @@ _COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
 _SRC_REFSPECS = ('+refs/heads/main:refs/heads/main', '+refs/heads/dev:refs/heads/dev',
                  '+refs/tags/v*:refs/tags/v*')
 _SRC_ALLOWED_REFS = ('refs/heads/main', 'refs/heads/dev', 'refs/tags/v*')
-_ARCHIVE_PATHS = ('broker', 'selinux', 'scripts/guarddog')   # W2 part 2a: Guard Dog templates
+# ops #1875: the last two are scripts an OPERATOR runs as root (`sudo bash <path>`).
+# In the console repo the console user owns them; root runs only what root owns.
+# The console's text and the docs name the copy under ROOT_CODE_CURRENT. A script added here must not run anything from the console
+# repo as root (no venv python, no sourcing a file from there).
+OPERATOR_SCRIPTS = ('scripts/authentik-restore-dump.sh', 'reset-console-password.sh')
+_ARCHIVE_PATHS = ('broker', 'selinux', 'scripts/guarddog') + OPERATOR_SCRIPTS   # W2 part 2a: Guard Dog templates
 _ROOT_KEEP = 3                       # commit dirs kept (current + 2 to roll back to)
 _ROOT_LOCK = threading.Lock()
 ROOT_MOVE_STATE = {'state': 'installed' if RUNNING_FROM_ROOT else 'not-started',
@@ -9045,6 +11995,29 @@ def _fix_tree_perms(top):
     os.chmod(top, 0o755)
 
 
+def _src_unpack(commit, want, tmp, timeout=900):
+    """Unpack the paths of `want` that `commit` has from root's mirror into `tmp`,
+    root-owned 0755/0644. Returns the paths it unpacked (a path the commit does not
+    have is left out: an older commit has fewer). Raises Denied."""
+    have = _src_ok(_src_git(['ls-tree', '--name-only', commit, '--'] + list(want)),
+                   'ls-tree').split()
+    paths = [x for x in want if x in have]
+    if not paths:
+        return paths
+    tar = os.path.join(tmp, '.src.tar')
+    _src_ok(_src_git(['archive', '--format=tar', '-o', tar, commit, '--'] + paths,
+                     timeout=timeout), 'git archive')
+    tarbin = shutil.which('tar', path=BROKER_TRUSTED_PATH) or 'tar'
+    r = subprocess.run([tarbin, '-x', '-f', tar, '-C', tmp, '--no-same-owner',
+                        '--no-same-permissions'], capture_output=True, text=True,
+                       timeout=300, cwd='/', env={'PATH': BROKER_TRUSTED_PATH,
+                                                  'LC_ALL': 'C'})
+    _src_ok(r, 'unpack')
+    os.unlink(tar)
+    _fix_tree_perms(tmp)
+    return paths
+
+
 def _root_install(commit, fetch=True):
     """Fetch, verify and install `commit` under ROOT_CODE_DIR, then point `current`
     at it. Returns the install dir. Raises Denied with a plain reason."""
@@ -9060,24 +12033,11 @@ def _root_install(commit, fetch=True):
         dest = os.path.join(ROOT_CODE_DIR, commit)
         tmp = tempfile.mkdtemp(prefix='.new-', dir=ROOT_CODE_DIR)
         try:
-            tar = os.path.join(tmp, '.src.tar')
             # only the listed paths the commit has (a broker-only test commit has no
-            # scripts/; real infra-TAK commits have all three)
-            have = _src_ok(_src_git(['ls-tree', '--name-only', commit, '--']
-                                    + list(_ARCHIVE_PATHS)), 'ls-tree').split()
-            paths = [x for x in _ARCHIVE_PATHS if x in have]
+            # scripts/; an older infra-TAK commit has no operator scripts)
+            paths = _src_unpack(commit, _ARCHIVE_PATHS, tmp)
             if 'broker' not in paths:
                 raise Denied(f'broker update: commit {commit[:12]} has no broker')
-            _src_ok(_src_git(['archive', '--format=tar', '-o', tar, commit, '--'] + paths,
-                             timeout=900), 'git archive')
-            tarbin = shutil.which('tar', path=BROKER_TRUSTED_PATH) or 'tar'
-            r = subprocess.run([tarbin, '-x', '-f', tar, '-C', tmp, '--no-same-owner',
-                                '--no-same-permissions'], capture_output=True, text=True,
-                               timeout=300, cwd='/', env={'PATH': BROKER_TRUSTED_PATH,
-                                                          'LC_ALL': 'C'})
-            _src_ok(r, 'unpack')
-            os.unlink(tar)
-            _fix_tree_perms(tmp)
             src = os.path.join(tmp, 'broker', 'takwerx_broker.py')
             try:
                 with open(src) as f:
@@ -9109,6 +12069,53 @@ def _root_install(commit, fetch=True):
         os.replace(link, ROOT_CODE_CURRENT)
         _root_prune(commit)
         return dest
+
+
+def _root_complete_tree(log=None):
+    """ops #1875: add the _ARCHIVE_PATHS this broker's own commit folder does not
+    have yet. On Update Now the OLDER broker unpacks the new commit with ITS path
+    list, so a path that is new in this broker is missing until this runs. The
+    files come from the same commit in root's mirror (the commit this broker
+    already runs as root), so nothing new is trusted. Never raises: a failure is
+    logged and the next broker start tries again. Returns the paths it added."""
+    log = log or (lambda v, s: AUDIT and AUDIT.info(json.dumps(
+        {'op': 'root-complete', 'verdict': v, 'summary': s})))
+    tmp = ''
+    try:
+        commit = _installed_commit()
+        if not commit or os.geteuid() != 0:
+            return []
+        dest = os.path.join(ROOT_CODE_DIR, commit)
+        with _ROOT_LOCK:
+            missing = [x for x in _ARCHIVE_PATHS
+                       if not os.path.lexists(os.path.join(dest, x))]
+            if not missing:
+                return []
+            if _src_git(['cat-file', '-e', commit + '^{commit}']).returncode != 0:
+                raise Denied(f"commit {commit[:12]} is not in root's copy of the source")
+            tmp = tempfile.mkdtemp(prefix='.new-', dir=ROOT_CODE_DIR)
+            # a short wait: this holds _ROOT_LOCK, and an update must not queue long
+            # behind it when GitHub does not answer
+            paths = _src_unpack(commit, missing, tmp, timeout=180)
+            for x in paths:
+                parent = os.path.dirname(os.path.join(dest, x))
+                if os.path.islink(parent):
+                    raise Denied(f'{parent} is a symlink')
+                if not os.path.isdir(parent):
+                    os.makedirs(parent, mode=0o755)
+                    os.chown(parent, 0, 0)
+                    os.chmod(parent, 0o755)
+                os.rename(os.path.join(tmp, x), os.path.join(dest, x))
+        if paths:
+            log('INFO', f'added to the root-owned copy of {commit[:12]}: ' + ', '.join(paths))
+        return paths
+    except Exception as e:  # noqa: BLE001 — never let this stop the broker
+        log('ERROR', 'could not add the missing files to the root-owned copy (the next '
+                     f'broker start tries again): {type(e).__name__}: {str(e)[:300]}')
+        return []
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _root_prune(keep_commit):
@@ -9592,6 +12599,12 @@ def serve():
     # the root-owned layout (after the socket is up; a fetch can take a while).
     if not RUNNING_FROM_ROOT:
         threading.Thread(target=_root_move_first, daemon=True, name='root-move').start()
+    else:
+        # ops #1875: a broker put here by an older broker lacks the paths that are
+        # new in its own _ARCHIVE_PATHS (the operator scripts). In a thread: the
+        # files come from GitHub and the main loop must answer the boot ping first.
+        threading.Thread(target=_root_complete_tree, daemon=True,
+                         name='root-complete').start()
     _after = _recycle_after_secs()
     threading.Thread(target=_recycle_watch, args=(srv, _after, time.monotonic()),
                      kwargs={'unlink': _unlink_socket},
@@ -9603,6 +12616,7 @@ def serve():
     _audit_clean_window_cached()   # warm the readiness cache so the first ping is fast
     _etl_listener_start()          # no-op unless the ETL Runner created its user (v10.4.0)
     _etl_egress_watch_start()      # re-asserts the ETL egress block while it is configured (W5)
+    _wsrv_watch_start()            # closes a Wazuh sign-up window that ran out, re-asserts its port guard (ops #1421)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

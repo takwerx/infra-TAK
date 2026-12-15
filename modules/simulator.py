@@ -957,7 +957,7 @@ def register(ctx):
             entry = {'name': name[:-5], 'upload': name.startswith(SIM_UPLOAD_PREFIX)}
             try:
                 with open(os.path.join(d, name), 'rb') as f:
-                    doc = sc.validate_bytes(f.read(), name[:-5])
+                    doc = sc.validate_bytes(f.read(), name[:-5], sc.MAX_STORED_BYTES)
                 entry.update(sc.summarize(doc))
                 entry['valid'] = True
             except sc.ScenarioError as e:
@@ -984,7 +984,7 @@ def register(ctx):
         d = os.path.join(SIM_INSTALL_DIR, 'scenarios')
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, f'{name}.json'), 'w') as fh:
-            json.dump(doc, fh, indent=1)
+            json.dump(doc, fh, separators=(',', ':'))
         _audit(f'scenario uploaded as {name} ({doc["title"]!r}, {len(doc["entities"])} entities, {len(doc["events"])} events)')
         return jsonify({'saved': name, 'summary': sc.summarize(doc)})
 

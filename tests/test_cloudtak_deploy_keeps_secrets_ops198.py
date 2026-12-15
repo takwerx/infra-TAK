@@ -81,6 +81,9 @@ def _env(text):
     return dict(l.split('=', 1) for l in text.splitlines() if '=' in l and not l.startswith('#'))
 
 
+_STAGE = '/tmp/infratak-stg.TESTSTG0'      # ops #1882
+
+
 def _ns(settings, **stubs):
     status = {'running': True}
     fake_sub = types.SimpleNamespace(
@@ -93,7 +96,7 @@ def _ns(settings, **stubs):
         'load_settings': lambda: settings, 'save_settings': lambda s: None,
         '_get_cloudtak_deployment_config': lambda s: s['cloudtak_deployment'],
         '_get_service_domain': lambda s, k: '',
-        '_get_cloudtak_target_release_tag': lambda use_cache=True: 'v13.113.0',
+        '_get_cloudtak_target_release_tag': lambda use_cache=True, allow_fallback=True: 'v13.113.0',
         '_cloudtak_tag_for_minio_store': lambda tag, store_present: (tag, False),   # ops #1074: not under test here
         '_cloudtak_needs_minio_hop': lambda tag: False, '_cloudtak_minio_hop_tag': lambda: None,   # ops #1074
         '_cloudtak_running_version': lambda *a, **k: '', '_cloudtak_version_is_newer': lambda have, tag: False,   # ops #1334
@@ -104,6 +107,9 @@ def _ns(settings, **stubs):
         'cloudtak_deploy_log': [], 'cloudtak_deploy_status': status,
         '_cpu_preflight_local': lambda what, plog: True,          # ops #360: not under test here
         '_cpu_preflight_remote': lambda cfg, what, plog: True,
+        # ops #1882: the private staging folder on the remote host (made by mktemp -d there)
+        '_module_stage_dir': lambda cfg, log_fn=None: _STAGE,
+        '_module_stage_release': lambda cfg: None,
     }
     ns.update(stubs)
     exec(compile(_src(), 'app.py', 'exec'), ns)
@@ -198,7 +204,9 @@ def _remote_deploy(settings, remote_env, env_read_ok=True):
         return True, ''
 
     def _scp_to_host(cfg, local, remote):
-        sent[remote] = pathlib.Path(local).read_text()
+        # ops #1882: the deploy copies into a private folder on the host. The fake files each copy
+        # under its old /tmp name, so these tests stay about what the file holds.
+        sent[remote.replace(_STAGE, '/tmp')] = pathlib.Path(local).read_text()
         return True, ''
 
     def _stop():
@@ -209,6 +217,7 @@ def _remote_deploy(settings, remote_env, env_read_ok=True):
         _ssh_probe=_ssh_probe, _scp_to_host=_scp_to_host,
         _ensure_docker_log_limits_remote=lambda cfg, log_fn=None: None,
         _cloudtak_remote_media_bufs=lambda cfg, plog: None,
+        _cloudtak_webrtc_remote_sync=lambda *a, **k: False,   # ops #2122, tested on its own
         _remote_ensure_git=lambda cfg, plog=None: (True, ''),   # ops #796: the git step has its own test file
         _cloudtak_remote_reclone_sh=lambda tag, src=None: 'RECLONE',
         _cloudtak_remote_store_endpoint=lambda cfg: 'http://store:3900',

@@ -136,6 +136,9 @@ class Host:
             '_mediamtx_editor_reclaim': lambda plog=None, stop_mediamtx=True: [], '_mediamtx_hand_over_files': lambda o: None,
             '_mediamtx_owner': lambda: 'takwerx', '_sudo_wrap': lambda c: c,
             '_mediamtx_remote_clear_staging': lambda c: None,
+            # ops #1882: the private staging folder of a remote target
+            '_module_stage_dir': lambda cfg, log_fn=None: '/tmp/infratak-stg.TESTSTG0',
+            '_module_stage_release': lambda cfg: None,
             '_module_run': module_run, '_module_run_root': module_run_root,
             '_module_copy': lambda *a, **k: (True, ''),
             '_write_priv': write_priv, '_read_priv': lambda p: host.files.get(p),

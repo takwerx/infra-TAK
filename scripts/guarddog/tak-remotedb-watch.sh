@@ -57,6 +57,14 @@
 #     also ask DB_HOST:DB_PORT, and, if this SSH user cannot sudo to postgres, the local
 #     socket as itself, as before. Same livelier-answer rule.
 
+# ops #1984 (a Rocky/RHEL database host logged "pg_isready not found in PATH on Server One"
+# every 2 min and sent the "management channel degraded" alert after 3 probes, while the
+# database was healthy): PGDG on Rocky/RHEL installs the PostgreSQL tools in
+# /usr/pgsql-NN/bin, which is not in the SSH user's PATH, so `command -v pg_isready` found
+# nothing and the probe returned 127. The probe now looks in PATH first, then the newest
+# /usr/pgsql-*/bin and /usr/lib/postgresql/*/bin. `psql` gets the same lookup, but only when
+# the bare name fails with 127. Ubuntu hosts find pg_isready in PATH, so nothing changes there.
+
 # ops #488 (test8 emailed "management channel degraded" at 2:43 AM PT after ONE SSH probe
 # timed out on port 22, with the database port open and TAK using it normally; same on
 # Oct 24, 28, 31 and Nov 1):
@@ -124,7 +132,10 @@ if [ "$EXTERNAL_DB" != "true" ] && [ -n "$SSH_KEY" ] && [ -f "$SSH_KEY" ]; then
     "H=$(printf '%q' "$DB_HOST"); P=$(printf '%q' "$DB_PORT"); "'PR=127; PO=""; AS_PG=""; \
      pick() { if [ "$PR" = 127 ] || [ "$2" = 0 ] || { [ "$2" = 1 ] && [ "$PR" != 1 ]; }; then PR=$2; PO=$1; \
               else PO="$PO / $1"; fi; }; \
-     PGI=$(command -v pg_isready 2>/dev/null); \
+     fpg() { C=$(command -v "$1" 2>/dev/null); if [ -n "$C" ]; then echo "$C"; return; fi; \
+             for D in $(ls -d /usr/pgsql-*/bin /usr/lib/postgresql/*/bin 2>/dev/null | sort -rV); do \
+               if [ -x "$D/$1" ]; then echo "$D/$1"; return; fi; done; }; \
+     PGI=$(fpg pg_isready); \
      if [ -n "$PGI" ]; then \
        O=$(sudo -n -u postgres "$PGI" -p "$P" 2>&1); R=$?; \
        case "$O" in *" - accepting"*|*" - rejecting"*|*" - no response"*|*" - no attempt"*) \
@@ -132,7 +143,9 @@ if [ "$EXTERNAL_DB" != "true" ] && [ -n "$SSH_KEY" ] && [ -f "$SSH_KEY" ]; then
        if [ "$PR" != 0 ]; then O=$("$PGI" -h "$H" -p "$P" 2>&1); pick "$O" "$?"; fi; \
        if [ "$PR" != 0 ] && [ -z "$AS_PG" ]; then O=$("$PGI" -p "$P" 2>&1); pick "$O" "$?"; fi; \
      fi; \
-     sudo -n -u postgres psql -lqt >/dev/null 2>&1; SU=$?; echo "SSHOK PR=$PR SU=$SU"; \
+     sudo -n -u postgres psql -lqt >/dev/null 2>&1; SU=$?; \
+     if [ "$SU" = 127 ]; then PSQ=$(fpg psql); [ -n "$PSQ" ] && { sudo -n -u postgres "$PSQ" -lqt >/dev/null 2>&1; SU=$?; }; fi; \
+     echo "SSHOK PR=$PR SU=$SU"; \
      echo "PGOUT $PO" | tr "\n" " "' 2>&1)
   SSH_RC=$?
   if ! printf '%s' "$PROBE" | grep -q "SSHOK"; then
@@ -150,7 +163,7 @@ if [ "$EXTERNAL_DB" != "true" ] && [ -n "$SSH_KEY" ] && [ -f "$SSH_KEY" ]; then
     PR=$(printf '%s' "$OKLINE" | sed -n 's/.*PR=\([0-9]*\).*/\1/p')
     SU=$(printf '%s' "$OKLINE" | sed -n 's/.*SU=\([0-9]*\).*/\1/p')
     PG_OUT=$(printf '%s\n' "$PROBE" | sed -n 's/^PGOUT //p' | head -1 | sed 's/ *$//' | cut -c1-200)
-    [ "$PR" = "127" ] && { SSH_MGMT_OK=false; SSH_DETAIL="pg_isready not found in PATH on Server One"; }
+    [ "$PR" = "127" ] && { SSH_MGMT_OK=false; SSH_DETAIL="pg_isready not found on Server One (not in PATH, /usr/pgsql-*/bin or /usr/lib/postgresql/*/bin)"; }
     [ "$PR" != "0" ] && [ "$PR" != "127" ] && { SSH_MGMT_OK=false; SSH_DETAIL="pg_isready rc=$PR on $DB_HOST:$DB_PORT (${PG_OUT:-no output})"; }
     [ "$SU" != "0" ] && { SSH_MGMT_OK=false; SSH_DETAIL="${SSH_DETAIL:+$SSH_DETAIL; }sudo -n -u postgres psql rc=$SU (needs NOPASSWD sudo for the GD user)"; }
   fi
@@ -235,7 +248,8 @@ Reproduce from this server:
   ssh ${SSH_USER}@${DB_HOST} 'sudo -n -u postgres pg_isready -p $DB_PORT; pg_isready -h $DB_HOST -p $DB_PORT; sudo -n -u postgres psql -lqt'
 
 Fix on Server One ($DB_HOST): ensure the Guard Dog SSH user ($SSH_USER) has
-pg_isready in PATH and passwordless sudo for the postgres user, e.g.:
+pg_isready (in PATH, /usr/pgsql-*/bin or /usr/lib/postgresql/*/bin) and passwordless sudo
+for the postgres user, e.g.:
   $SSH_USER ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_isready
 
 (This alert backs off to daily after 24h of the same state.)

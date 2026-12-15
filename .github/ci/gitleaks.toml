@@ -34,3 +34,8 @@ regexes = ['''(?i)^[a-z0-9-]+(\.[a-z0-9-]+)*\.(key|pem|p12|jks|keystore|plain|ba
 description = "a Python function name in a list of names (tests/test_tak59_t4_docker_java25.py, ops #1924): it follows `_temurin_tag_key` in a quoted list, so the generic key rule reads it as a key value. Matched exactly."
 regexTarget = "secret"
 regexes = ['''^_temurin17_fixed_tag$''']
+
+[[allowlists]]
+description = "public PGP fingerprints of package-signing keys (PGDG, Caddy, MongoDB, EPEL, Docker), pinned in app.py and broker/takwerx_broker.py (ops #1872): a fingerprint is public by design; each value is matched exactly"
+regexTarget = "secret"
+regexes = ['''^(B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8|65760C51EDEA2017CEA2CA15155B6D79CA56EA34|E58830201F7DD82CD808AA84160D26BB1785BA38|20691EEC35216C63CAF66CE1656408E390CFB1F5|FF8AD1344597106ECE813B918A3872BF3228467C|D4BF08AE67A0B4C7A1DBCCD240BCA2B408B40D20|B031F89FC983E98262906B6E177B343BB9738825|94E279EB8D8F25B21810ADF121EA45AB2F86D6A1|7D8D15CBFC4E62688591FB2633D98517E37ED158|9DC858229FC7DD38854AE2D88D81803C0EBFCD88)$''']

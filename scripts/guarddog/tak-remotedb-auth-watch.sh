@@ -83,6 +83,123 @@ pg_login_ok() {
   printf '%s\n' "$1" | tr -d '\r' | grep -q -x -E '[[:space:]]*1[[:space:]]*'
 }
 
+# The database password in CoreConfig.xml is XML attribute text: TAK Server reads `&amp;` as `&`.
+# This helper has two jobs, and the password always comes on stdin (never on a command line,
+# ops #1530):
+#   decode        -> print the value that the attribute text stands for.
+#   set FILE      -> put the password, in XML form, into every <connection ... password="...">
+#                    of FILE. The file is changed in place (same owner, mode and labels).
+# The password is data only: every character of it is written as it is.
+# Exit codes of `set`: 0 written, 3 refused (empty, or a control character), 4 FILE has no
+# <connection ... password="..."> (nothing written), 5 FILE is not a regular file.
+# Kept in a variable and run with `python3 -I -c` (bash 3.2 mis-scans quotes in a heredoc that
+# is inside a pipe or <( ), see _gd-tak-lib.sh).
+read -r -d '' _CC_PW_PY <<'PY' || true
+import os, re, stat, sys
+NAMED = {"lt": "<", "gt": ">", "amp": "&", "quot": '"', "apos": "'"}
+REF = re.compile(r"&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|lt|gt|amp|quot|apos);")
+def ref(m):
+    r = m.group(1)
+    if r in NAMED:
+        return NAMED[r]
+    n = int(r[2:], 16) if r[1] in "xX" else int(r[1:])
+    if 0 < n < 0x110000 and not 0xD800 <= n <= 0xDFFF:
+        return chr(n)
+    return m.group(0)
+mode = sys.argv[1] if len(sys.argv) > 1 else ""
+pw = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+if pw.endswith("\n"):
+    pw = pw[:-1]
+if mode == "decode":
+    sys.stdout.buffer.write(REF.sub(ref, pw).encode("utf-8", "surrogateescape"))
+    sys.exit(0)
+if mode != "set" or len(sys.argv) != 3:
+    sys.exit(2)
+if pw == "" or any(ord(c) < 32 or ord(c) == 127 for c in pw):
+    sys.exit(3)
+xml = pw.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
+fd = os.open(sys.argv[2], os.O_RDWR)
+if not stat.S_ISREG(os.fstat(fd).st_mode):
+    sys.exit(5)
+with os.fdopen(fd, "r+b") as f:
+    old = f.read().decode("utf-8", "surrogateescape")
+    new, n = re.subn(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + xml + m.group(2), old)
+    if n == 0:
+        sys.exit(4)
+    if new != old:
+        f.seek(0)
+        f.write(new.encode("utf-8", "surrogateescape"))
+        f.truncate()
+        f.flush()
+        os.fsync(f.fileno())
+PY
+
+# XML attribute text ($1) -> the value TAK Server reads from it. Text with no `&` is the value.
+cc_xml_value() {
+  local v
+  case "$1" in
+    *'&'*)
+      if v=$(printf '%s\n' "$1" | python3 -I -c "$_CC_PW_PY" decode 2>/dev/null); then
+        printf '%s' "$v"
+      else
+        printf '%s' "$1"
+      fi ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# True when $1 holds a control character (tab, escape, a line break and so on).
+pw_has_control() {
+  local LC_ALL=C
+  case "$1" in *[[:cntrl:]]*) return 0 ;; esac
+  return 1
+}
+
+# ops #1991: the password and the jdbc address of the database connection in a CoreConfig.xml
+# text ($1). One place, so the first read and the read right before a patch agree.
+cc_password_of() {
+  local c="$1" p
+  p=$(echo "$c" | grep -oP '<connection[^>]*url="jdbc:postgresql://[^"]+/cot"[^>]*password="\K[^"]*' | head -1)
+  [ -n "$p" ] || p=$(echo "$c" | grep -oP '<connection[^>]*username="martiuser"[^>]*password="\K[^"]*' | head -1)
+  [ -n "$p" ] || p=$(echo "$c" | grep -oP 'password="\K[^"]*' | head -1)
+  cc_xml_value "$p"
+}
+cc_jdbc_of() {
+  echo "$1" | grep -oP 'jdbc:postgresql://\K[^"]+' | head -1
+}
+
+# ops #1991: is this run older than the setup it is about to act on? A database move rewrites
+# CoreConfig.xml and then this script (a new DB_HOST) about a second apart. A run that started
+# in that second holds the OLD host in DB_HOST and the NEW password from CoreConfig.xml, so the
+# old host refuses that password; the run took that for drift, fetched the old host's password,
+# patched it into CoreConfig.xml and restarted TAK Server (TAK then logged in to the NEW host
+# with the OLD host's password and could not store anything). The move now pauses this script
+# for its whole length (gd_dbserver_standdown, above); this is the second guard, for a run
+# that was already in flight. Stale = the installed copy of this script names another host,
+# or CoreConfig.xml's connection (address or password) is not what this run read at the start.
+# Prints why, and returns 0, when stale. If the installed copy cannot be read, that says
+# nothing about staleness (the CoreConfig.xml checks still run).
+run_is_stale() {
+  local installed_host now_cc
+  installed_host=$(cat /opt/tak-guarddog/tak-remotedb-auth-watch.sh 2>/dev/null | grep -oP 'DB_HOST="\K[^"]*' | head -1)
+  if [ -n "$installed_host" ] && [ "$installed_host" != "$DB_HOST" ]; then
+    echo "this check was started for database host $DB_HOST but the installed check now names $installed_host"
+    return 0
+  fi
+  now_cc=$(sudo cat "$CORE_CONFIG" 2>/dev/null)
+  if [ -n "$now_cc" ]; then
+    if [ "$(cc_jdbc_of "$now_cc")" != "$CC_JDBC_AT_START" ]; then
+      echo "the database address in $CORE_CONFIG changed while this check was running"
+      return 0
+    fi
+    if [ "$(cc_password_of "$now_cc")" != "$DB_PASSWORD" ]; then
+      echo "the database password in $CORE_CONFIG changed while this check was running"
+      return 0
+    fi
+  fi
+  return 1
+}
+
 LAST_RESTART_FILE="/var/lib/takguard/last_restart_time"
 if [ -f "$LAST_RESTART_FILE" ]; then
   LAST_RESTART=$(cat "$LAST_RESTART_FILE")
@@ -104,14 +221,9 @@ CORE_CONFIG="/opt/tak/CoreConfig.xml"
 CORE_CONFIG_CONTENT=$(sudo cat "$CORE_CONFIG" 2>/dev/null)
 [ -z "$CORE_CONFIG_CONTENT" ] && exit 0
 
-DB_PASSWORD=$(echo "$CORE_CONFIG_CONTENT" | grep -oP '<connection[^>]*url="jdbc:postgresql://[^"]+/cot"[^>]*password="\K[^"]*' | head -1)
-if [ -z "$DB_PASSWORD" ]; then
-  DB_PASSWORD=$(echo "$CORE_CONFIG_CONTENT" | grep -oP '<connection[^>]*username="martiuser"[^>]*password="\K[^"]*' | head -1)
-fi
-if [ -z "$DB_PASSWORD" ]; then
-  DB_PASSWORD=$(echo "$CORE_CONFIG_CONTENT" | grep -oP 'password="\K[^"]*' | head -1)
-fi
+DB_PASSWORD=$(cc_password_of "$CORE_CONFIG_CONTENT")
 [ -z "$DB_PASSWORD" ] && exit 0
+CC_JDBC_AT_START=$(cc_jdbc_of "$CORE_CONFIG_CONTENT")
 
 SSH_CMD="ssh -i $SSH_KEY -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/opt/tak-guarddog/known_hosts -o ConnectTimeout=10 ${SSH_USER}@${DB_HOST}"
 
@@ -156,6 +268,14 @@ if [ "$AUTH_RC" = "255" ]; then
   exit 0
 fi
 
+# ops #1991: a failed login from a run that is older than the setup it tested says nothing about
+# the setup that is there now. Count nothing, alert nothing, change nothing.
+if STALE_WHY=$(run_is_stale); then
+  mkdir -p /var/log/takguard
+  echo "$(date): remote DB auth check SKIPPED - $STALE_WHY. Nothing was changed." >> /var/log/takguard/restarts.log
+  exit 0
+fi
+
 # Auth failed — resync immediately when drift is proven (below); otherwise count it
 FAIL_COUNT=0
 [ -f "$FAIL_COUNT_FILE" ] && FAIL_COUNT=$(cat "$FAIL_COUNT_FILE")
@@ -163,50 +283,83 @@ FAIL_COUNT=$((FAIL_COUNT + 1))
 echo "$FAIL_COUNT" > "$FAIL_COUNT_FILE"
 
 # Fetch fresh password from Server One CoreConfig.example.xml / CoreConfig.xml
-FRESH_PW=""
+FRESH_TEXT=""
 for PW_FILE in /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml; do
   RAW=$($SSH_CMD "sudo cat $PW_FILE 2>/dev/null" 2>/dev/null)
   [ -z "$RAW" ] && continue
-  FRESH_PW=$(echo "$RAW" | grep -oP '<connection[^>]*url="jdbc:postgresql://[^"]+/cot"[^>]*password="\K[^"]*' | head -1)
-  [ -z "$FRESH_PW" ] && FRESH_PW=$(echo "$RAW" | grep -oP '<connection[^>]*username="martiuser"[^>]*password="\K[^"]*' | head -1)
-  [ -n "$FRESH_PW" ] && break
+  FRESH_TEXT=$(echo "$RAW" | grep -oP '<connection[^>]*url="jdbc:postgresql://[^"]+/cot"[^>]*password="\K[^"]*' | head -1)
+  [ -z "$FRESH_TEXT" ] && FRESH_TEXT=$(echo "$RAW" | grep -oP '<connection[^>]*username="martiuser"[^>]*password="\K[^"]*' | head -1)
+  [ -n "$FRESH_TEXT" ] && break
 done
 
 RESYNCED=false
 RESYNC_MSG="Could not fetch fresh password from Server One."
 
-if [ -n "$FRESH_PW" ] && [ "$FRESH_PW" != "$DB_PASSWORD" ]; then
-  # Verify the fresh password actually works
-  VERIFY_RAW=$(printf '%s\n' "$FRESH_PW" | $SSH_CMD "$PSQL_REMOTE" 2>/dev/null)
+# FRESH_TEXT is XML attribute text. The password it stands for is tried first. When the text
+# has an XML entity, the text as written is tried too: the database setup on Server One reads
+# that file as plain text. The one that logs in is the password (FRESH_PW), and it is the one
+# that goes into CoreConfig.xml.
+FRESH_VALUE=""
+FRESH_PW=""
+FRESH_TRIED=false
+FRESH_REFUSED=false
+FRESH_MATCHES=false
+VERIFY_RAW=""
+if [ -n "$FRESH_TEXT" ]; then
+  FRESH_VALUE=$(cc_xml_value "$FRESH_TEXT")
+  [ "$FRESH_VALUE" = "$DB_PASSWORD" ] && FRESH_MATCHES=true
+  FRESH_CANDIDATES=("$FRESH_VALUE")
+  [ "$FRESH_TEXT" != "$FRESH_VALUE" ] && FRESH_CANDIDATES+=("$FRESH_TEXT")
+  for CAND in "${FRESH_CANDIDATES[@]}"; do
+    [ -n "$CAND" ] || continue
+    [ "$CAND" = "$DB_PASSWORD" ] && continue
+    # Never tested and never written: a control character has no safe form in CoreConfig.xml.
+    if pw_has_control "$CAND"; then FRESH_REFUSED=true; continue; fi
+    FRESH_TRIED=true
+    # Verify the fresh password actually works
+    VERIFY_RAW=$(printf '%s\n' "$CAND" | $SSH_CMD "$PSQL_REMOTE" 2>/dev/null)
+    if pg_login_ok "$VERIFY_RAW"; then FRESH_PW="$CAND"; break; fi
+  done
+fi
 
-  if pg_login_ok "$VERIFY_RAW"; then
-    # Patch CoreConfig.xml with the fresh password
-    cc_private_copy "$CORE_CONFIG" "${CORE_CONFIG}.pre-resync.bak" || true
-    ESCAPED_PW=$(printf '%s\n' "$FRESH_PW" | sed 's/[&/\]/\\&/g')
-    # ops #1530: the sed program holds the new password, so sed reads it from stdin
-    # (-f /dev/stdin). On its command line every local account could read it in `ps`.
-    printf '%s\n' "s|<connection\([^>]*\)password=\"[^\"]*\"|<connection\1password=\"${ESCAPED_PW}\"|g" | sudo sed -i -f /dev/stdin "$CORE_CONFIG" 2>/dev/null
-
-    if [ $? -eq 0 ]; then
-      sudo systemctl restart takserver 2>/dev/null
-      RESYNCED=true
-      RESYNC_MSG="Auto-resynced: fetched fresh password from Server One, patched CoreConfig.xml, restarted TAK Server."
-      rm -f "$FAIL_COUNT_FILE"
-      touch "$RESYNC_COOLDOWN_FILE"
-      date +%s > "$LAST_RESTART_FILE"
-    else
-      RESYNC_MSG="Failed to patch CoreConfig.xml with fresh password."
-    fi
-  else
-    RESYNC_MSG="Fresh password from Server One also failed authentication. Manual intervention required."
-    VERIFY_ERR=$(pg_error_line "$VERIFY_RAW" "$DB_PASSWORD" "$FRESH_PW")
+if [ -n "$FRESH_PW" ]; then
+  # ops #1991: the fetch and the login above took a few seconds. If the setup changed in
+  # them (a database move), patching CoreConfig.xml and restarting TAK would undo it.
+  if STALE_WHY=$(run_is_stale); then
+    mkdir -p /var/log/takguard
+    echo "$(date): remote DB auth check SKIPPED before the resync - $STALE_WHY. CoreConfig.xml and TAK Server were not touched." >> /var/log/takguard/restarts.log
+    exit 0
   fi
-elif [ -n "$FRESH_PW" ]; then
+  # Patch CoreConfig.xml with the fresh password
+  cc_private_copy "$CORE_CONFIG" "${CORE_CONFIG}.pre-resync.bak" || true
+  # ops #1530: the password goes to the helper on stdin, never on a command line (every
+  # local account can read those in `ps`).
+  printf '%s\n' "$FRESH_PW" | sudo python3 -I -c "$_CC_PW_PY" set "$CORE_CONFIG" 2>/dev/null
+  PATCH_RC=$?
+
+  if [ "$PATCH_RC" -eq 0 ]; then
+    sudo systemctl restart takserver 2>/dev/null
+    RESYNCED=true
+    RESYNC_MSG="Auto-resynced: fetched fresh password from Server One, patched CoreConfig.xml, restarted TAK Server."
+    rm -f "$FAIL_COUNT_FILE"
+    touch "$RESYNC_COOLDOWN_FILE"
+    date +%s > "$LAST_RESTART_FILE"
+  elif [ "$PATCH_RC" -eq 4 ]; then
+    RESYNC_MSG="Failed to patch CoreConfig.xml with fresh password: it has no <connection ... password=...> to change. CoreConfig.xml and TAK Server were not touched."
+  else
+    RESYNC_MSG="Failed to patch CoreConfig.xml with fresh password (step exit $PATCH_RC). TAK Server was not restarted."
+  fi
+elif $FRESH_MATCHES; then
   RESYNC_MSG="Password on Server One matches CoreConfig.xml but auth still fails. Check pg_hba.conf or PostgreSQL status on Server One."
+elif $FRESH_TRIED; then
+  RESYNC_MSG="Fresh password from Server One also failed authentication. Manual intervention required."
+  VERIFY_ERR=$(pg_error_line "$VERIFY_RAW" "$DB_PASSWORD" "$FRESH_VALUE" "$FRESH_TEXT")
+elif $FRESH_REFUSED; then
+  RESYNC_MSG="The martiuser password in Server One's CoreConfig file has a control character in it (a tab, for example). Guard Dog did not use it: CoreConfig.xml and TAK Server were not touched. Set a martiuser password with no control characters on Server One, then use Sync DB Password."
 fi
 
 # Why the login failed, in PostgreSQL's own words (ops #511), with both passwords masked.
-AUTH_ERR=$(pg_error_line "$AUTH_RAW" "$DB_PASSWORD" "$FRESH_PW")
+AUTH_ERR=$(pg_error_line "$AUTH_RAW" "$DB_PASSWORD" "$FRESH_VALUE" "$FRESH_TEXT")
 VERIFY_NOTE=""
 [ -n "${VERIFY_ERR:-}" ] && VERIFY_NOTE="
 PostgreSQL's answer to Server One's password: $VERIFY_ERR"

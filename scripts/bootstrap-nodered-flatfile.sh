@@ -10,7 +10,7 @@
 #      with explicit groupList membership in the configured DataSync group (default:
 #      DATASYNC-FEEDS — override with NODERED_GROUP env var)
 #   3. Restart TAK Server to load the new flat-file user
-#   4. chmod 644 the cert files so the Node-RED container (UID 1000) can read them
+#   4. chmod the cert files so the Node-RED container (UID/GID 1000) can read them (key: group 1000, 640; ops #1872)
 #   5. Verify the user is loaded via UserManager.jar
 #
 # Usage:
@@ -75,7 +75,7 @@ check_state() {
   fi
   if [ -f "$CERT_DIR/nodered.key" ]; then
     perms="$(stat -c '%a' "$CERT_DIR/nodered.key" 2>/dev/null || stat -f '%A' "$CERT_DIR/nodered.key" 2>/dev/null || echo '???')"
-    echo "    nodered.key perms:  $perms (need >= 644 for Node-RED container UID 1000)"
+    echo "    nodered.key perms:  $perms (640 with group 1000, or 644 if the group could not be set; the Node-RED container is UID/GID 1000)"
   fi
 }
 
@@ -180,9 +180,18 @@ restart_takserver() {
 
 fix_perms() {
   if [ -f "$CERT_DIR/nodered.key" ]; then
-    chmod 644 "$CERT_DIR/nodered.key"
     chmod 644 "$CERT_DIR/nodered.pem"
-    echo "==> chmod 644 on $CERT_DIR/nodered.{pem,key} (so Node-RED container UID 1000 can read)"
+    # ops #1872: the private key was 644, readable by every account on the host. The Node-RED
+    # container reads it as UID/GID 1000, so give the key to GROUP 1000 and take it from everyone else
+    # (root:1000 0640). If the group cannot be changed here, keep the old 644 and say so: Node-RED
+    # losing its TAK Server certificate is worse than a world-readable key.
+    if chown ":1000" "$CERT_DIR/nodered.key" 2>/dev/null; then
+      chmod 640 "$CERT_DIR/nodered.key"
+      echo "==> $CERT_DIR/nodered.key set to group 1000, mode 640 (Node-RED container UID/GID 1000 can read); nodered.pem 644"
+    else
+      chmod 644 "$CERT_DIR/nodered.key"
+      echo "WARNING: could not set group 1000 on $CERT_DIR/nodered.key; left it 644 so Node-RED can read it" >&2
+    fi
   fi
 }
 

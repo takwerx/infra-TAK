@@ -92,7 +92,13 @@ def box(tmp_path):
     proc.mkdir()
     (proc / 'uptime').write_text('99999.00 1.00\n')
     (proc / 'loadavg').write_text('0.50 0.40 0.30 1/999 1234\n')
-    (gd / '_gd-tak-lib.sh').write_text(LIB % {'ak': ak})
+    # ops #1872: the watcher opens the lock through the REAL gd_ak_lock_prepare from _gd-tak-lib.sh
+    real = (pathlib.Path(__file__).resolve().parent.parent / 'scripts' / 'guarddog' / '_gd-tak-lib.sh').read_text()
+    real_prep = real[real.index('gd_ak_lock_prepare() {'):]
+    real_prep = real_prep[:real_prep.index('\n}\n') + 3]
+    real_prep = real_prep.replace('/var/lib/takwerx-console', str(tmp_path / 'ak-state'))
+    hdr = 'GD_AK_LOCK_DIR="%s"\nGD_AK_LOCK="$GD_AK_LOCK_DIR/authentik-compose.lock"\n' % (tmp_path / 'ak-state')
+    (gd / '_gd-tak-lib.sh').write_text(LIB % {'ak': ak} + '\n' + hdr + real_prep + '\n')
     alert = gd / 'send-alert-email.sh'
     alert.write_text('#!/bin/sh\necho "alert $1" >> %s\ncat > /dev/null\n' % calls)
     alert.chmod(0o755)
@@ -110,13 +116,16 @@ def box(tmp_path):
     for f in stubs.iterdir():
         f.chmod(0o755)
 
-    lock = tmp_path / 'takwerx-authentik-compose.lock'
+    # ops #1872: the lock lives in the console's state dir (/var/lib/takwerx-console), not in /tmp
+    (tmp_path / 'ak-state').mkdir()
+    lock = tmp_path / 'ak-state' / 'authentik-compose.lock'
 
     def run(ticks=3, wait=180):
         script = (WATCH.replace('/opt/tak-guarddog/', str(gd) + '/')
                        .replace('/var/lib/takguard', str(state))
                        .replace('/var/log/takguard', str(logs))
                        .replace('/proc/', str(proc) + '/')
+                       .replace('/var/lib/takwerx-console', str(tmp_path / 'ak-state'))
                        .replace('/tmp/', str(tmp_path) + '/')
                        .replace('_AK_LOCK_WAIT=180', '_AK_LOCK_WAIT=%d' % wait))
         sp = tmp_path / 'watch.sh'
@@ -163,10 +172,11 @@ def test_unwritable_lock_held_by_the_console_skips_the_restart(box):
     assert 'UNLOCKED' not in log
 
 
-def test_missing_lock_file_is_created_world_openable(box):
+def test_missing_lock_file_is_created_private_ops1872(box):
+    # ops #1872: 0600 (was 0666): no other account can open, hold or pre-make the lock
     assert not box.lock.exists()
     log, calls = box()
-    assert box.lock.exists() and oct(box.lock.stat().st_mode & 0o777) == '0o666'
+    assert box.lock.exists() and oct(box.lock.stat().st_mode & 0o777) == '0o600'
     assert 'UNLOCKED' not in log and 'flock -w 180 9' in calls
 
 
@@ -202,7 +212,7 @@ def test_no_write_open_or_chmod_of_the_lock_left():
 
 _LOCK_FUNCS = ('_ak_compose_lock_path', '_authentik_compose_lock', '_ak_compose_run_locked',
                '_ak_compose_lock_busy_msg', '_ak_compose_subprocess', '_ak_module_compose')
-_LOCK_CONSTS = ('_AK_COMPOSE_LOCK_PATH', '_AK_COMPOSE_LOCK_WAIT_S', '_AK_COMPOSE_LOCK_WAIT_LONG_S',
+_LOCK_CONSTS = ('_AK_COMPOSE_LOCK_DIR', '_AK_COMPOSE_LOCK_PATH', '_AK_COMPOSE_LOCK_WAIT_S', '_AK_COMPOSE_LOCK_WAIT_LONG_S',
                 '_AK_COMPOSE_LOCK_HELD', '_AK_COMPOSE_LOCK_BUSY_RC')
 
 
@@ -257,6 +267,7 @@ def console(tmp_path):
                                               CompletedProcess=subprocess.CompletedProcess,
                                               CalledProcessError=subprocess.CalledProcessError)}
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
+    ns['_AK_COMPOSE_LOCK_DIR'] = str(tmp_path)
     ns['_AK_COMPOSE_LOCK_PATH'] = str(lock)
     console = types.SimpleNamespace(ns=ns, lock=lock, ran=ran, logged=logged, raise_in_run=False,
                                     plog=logged.append, held=_held)

@@ -53,6 +53,21 @@ _NAME_RE = re.compile(r'^takmdm-v[0-9A-Za-z._-]{1,40}-\d{8}-\d{6}\.sql$')
 _VER_RE = re.compile(r'[^0-9A-Za-z._-]')
 
 
+#: The deployment-record key an operator's "Backup: off" is kept in (ops #1825, infra-TAK #950).
+#: ⚠️ Stored as the *off* answer, like `renewal_disabled`: a record with no key (every record
+#: written before this switch) reads as ON, so no box loses its backup by updating the console.
+OFF_KEY = 'backup_disabled'
+
+
+def enabled(inst):
+    """Whether the database backup before Update/Deploy runs for this deployment.
+
+    ON unless an operator turned it off. ⚠️ Only the literal key counts: a missing key, an empty
+    record or `None` (the plain deployment before it has a record) all read as ON.
+    """
+    return not (inst or {}).get(OFF_KEY)
+
+
 class BackupError(RuntimeError):
     """The backup was not made. The update must not go on."""
 

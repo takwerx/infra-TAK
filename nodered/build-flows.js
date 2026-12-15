@@ -442,19 +442,73 @@ function gjConvert(input) {
 }
 const GJ_CONVERT_SRC = gjConvert.toString();
 
+/** Distinct values per attribute, for the configurator's source filter (3B) and class mapping (3C).
+ *  Returns { key: [[value, featureCount, kinds]] } where kinds is a subset of "PAL" (point, area, line).
+ *  Capped so a big file cannot make a huge answer: at most 200 values per key, and a value longer than
+ *  120 characters is skipped (a description is not a class). Keys that go past the cap are listed in
+ *  `truncated` so the page can say the list is partial. */
+function gjDistinct(features) {
+  var out = Object.create(null), trunc = Object.create(null);
+  var MAXV = 200, MAXLEN = 120;
+  (features || []).forEach(function (f) {
+    var g = f.geometry || {};
+    var kind = (g.rings && g.rings.length) ? 'A' : ((g.paths && g.paths.length) ? 'L' : 'P');
+    var a = f.attributes || {};
+    Object.keys(a).forEach(function (k) {
+      var v = a[k];
+      if (v === null || v === undefined || typeof v === 'object') return;
+      var s = String(v).trim();
+      if (!s || s.length > MAXLEN) return;
+      if (!out[k]) out[k] = Object.create(null);
+      var e = out[k][s];
+      if (!e) {
+        if (Object.keys(out[k]).length >= MAXV) { trunc[k] = true; return; }
+        e = out[k][s] = { n: 0, k: '' };
+      }
+      e.n++;
+      if (e.k.indexOf(kind) < 0) e.k += kind;
+    });
+  });
+  var res = Object.create(null);
+  Object.keys(out).forEach(function (k) {
+    res[k] = Object.keys(out[k]).map(function (s) { return [s, out[k][s].n, out[k][s].k]; });
+  });
+  return { values: res, truncated: Object.keys(trunc) };
+}
+const GJ_DISTINCT_SRC = gjDistinct.toString();
+
+/** Source filter for a GeoJSON feed (ops #1738, infra-TAK #917). ArcGIS filters inside its query
+ *  (WHERE field IN (...)); a GeoJSON link has no query, so the same filter is applied here, after the
+ *  file is read. No field or no values = no filter, which is what every feed saved before this
+ *  had (filter {field:null, values:null}). A feature without the field is dropped by a filter. */
+function gjFilter(features, filter) {
+  if (!filter || !filter.field || !Array.isArray(filter.values) || !filter.values.length) return features;
+  var want = Object.create(null);
+  filter.values.forEach(function (v) { want[String(v).trim()] = true; });
+  return features.filter(function (f) {
+    var v = f && f.attributes ? f.attributes[filter.field] : null;
+    if (v === null || v === undefined || typeof v === 'object') return false;
+    return want[String(v).trim()] === true;
+  });
+}
+const GJ_FILTER_SRC = gjFilter.toString();
+
 /** Configurator POST /arcgis-tak/geojson/fetch — runs after the http request node has fetched the text. */
 const FN_GEOJSON_PARSE_FIELDS = [
   "var sc = msg.statusCode || 200;",
   "if (sc >= 400) { msg.payload = { error: 'HTTP ' + sc }; return msg; }",
   GJ_CONVERT_SRC,
+  GJ_DISTINCT_SRC,
   "var r = gjConvert(msg.payload);",
   "if (r.error) { msg.payload = { error: r.error }; return msg; }",
   "if (!r.features.length) {",
   "  msg.payload = { error: 'No features with usable geometry found in this GeoJSON (' + r.totalFeatures + ' feature(s), ' + r.noGeometry + ' without geometry' + (r.badCoords ? ', ' + r.badCoords + ' coordinate(s) outside longitude/latitude range' : '') + ')' };",
   "  return msg;",
   "}",
+  "var d = gjDistinct(r.features);",
   "msg.payload = { ok: true, keys: r.keys, sample: r.samples[0] || {}, samples: r.samples, featureCount: r.totalFeatures,",
-  "  featuresWithGeometry: r.withGeometry, points: r.points, areas: r.areas, lines: r.lines, badCoords: r.badCoords };",
+  "  featuresWithGeometry: r.withGeometry, points: r.points, areas: r.areas, lines: r.lines, badCoords: r.badCoords,",
+  "  distinct: d.values, distinctTruncated: d.truncated };",
   "return msg;"
 ].join('\n');
 
@@ -2301,6 +2355,9 @@ const FN_PARSE_COT = [
 "  hp.push('v' + _COT_FMT + 'g' + _PT_CAP + 'b' + Math.min(_GEOM_CEIL, _PT_CAP * 8) + 'm' + Number((cfg.mapping && cfg.mapping.minRingVerts) || 0));",
 "  hp.push('s' + _STYLE_SALT);",
 "  var _hash = djb2(hp.join('|'));",
+"  // ops #1868: the same content without the id parts (hp[0] is the geometry, the next idFields.length",
+"  // entries are the id values). Used to spot an item that came back with a new row id.",
+"  var _fpf = djb2([hp[0]].concat(hp.slice(1 + idFields.length)).join('|'));",
   "",
   "  var idVal;",
   "  if (idFields.length === 0) {",
@@ -2526,6 +2583,7 @@ const FN_PARSE_COT = [
   "    results.push({",
   "      uid: _pt.uid,",
   "      _hash: _pt._hash,",
+  "      _fp: djb2(_fpf + '|' + _pt.uid.slice(uid.length)),",
   "      cot: {",
   "        event: {",
   "          _attributes: {",
@@ -2544,6 +2602,37 @@ const FN_PARSE_COT = [
   "}",
   "",
   "var lp = layerClass ? (cfg.uidPrefix || 'arcgis') + layerClass.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' : '';",
+  "",
+  "// ops #1868: same content, new row id. Some sources rebuild their layer on a timer and number the",
+  "// rows again (POWER-OUTAGES: OBJECTID jumps every ~15 min). Every item then looks new: all of them",
+  "// are added, and the old ones are deleted 30 min later (the map shows two copies, then the old copies",
+  "// vanish). An item whose id is new but whose content (geometry, label, remarks) equals an item that",
+  "// vanished in the same poll keeps the old UID, with the old hash, so it is neither added nor deleted.",
+  "// _featureFps (uid -> [content fingerprint, hash]) is written by Reconcile with _featureHashes. Any",
+  "// error here falls back to the old behaviour. Feeds with stable ids never match: nothing vanishes.",
+  "try {",
+  "  var _prevFps = flow.get('_featureFps' + (lp ? '_' + lp : '')) || {};",
+  "  var _nowUids = {};",
+  "  for (var _ni = 0; _ni < results.length; _ni++) _nowUids[results[_ni].uid] = true;",
+  "  var _pool = {};",
+  "  for (var _pu in _prevFps) {",
+  "    if (_nowUids[_pu] || !_prevFps[_pu] || !_prevFps[_pu][0]) continue;",
+  "    (_pool[_prevFps[_pu][0]] = _pool[_prevFps[_pu][0]] || []).push(_pu);",
+  "  }",
+  "  var _nAdopt = 0;",
+  "  for (var _ai = 0; _ai < results.length; _ai++) {",
+  "    var _ar = results[_ai];",
+  "    if (_prevFps[_ar.uid]) continue;",
+  "    var _aq = _pool[_ar._fp];",
+  "    if (!_aq || _aq.length === 0) continue;",
+  "    var _ou = _aq.shift();",
+  "    _ar.uid = _ou;",
+  "    _ar.cot.event._attributes.uid = _ou;",
+  "    _ar._hash = _prevFps[_ou][1];",
+  "    _nAdopt++;",
+  "  }",
+  "  if (_nAdopt > 0) node.warn(cfg.configName + (layerClass ? ' [' + layerClass + ']' : '') + ': ' + _nAdopt + ' item(s) came back with a new row id and the same content; kept their old UID');",
+  "} catch (_ae) { node.warn(cfg.configName + ': row-id match skipped: ' + _ae.message); }",
   "node.warn(cfg.configName + (layerClass ? ' [' + layerClass + ']' : '') + ': ' + results.length + ' CoT events built from ' + features.length + ' features');",
   "msg._features = results;",
   "msg._layerPrefix = lp;",
@@ -2759,6 +2848,10 @@ function makeEngineTab(feed) {
     "}",
     "if (Object.keys(newHashes).length > 0) {",
     "  flow.set(hashKey, newHashes);",
+    "  // ops #1868: content fingerprints for Parse's row-id match (uid -> [fingerprint, hash]).",
+    "  var newFps = {};",
+    "  for (var _fi = 0; _fi < features.length; _fi++) { if (features[_fi]._fp) newFps[features[_fi].uid] = [features[_fi]._fp, features[_fi]._hash || '']; }",
+    "  flow.set('_featureFps' + (msg._layerPrefix ? '_' + msg._layerPrefix : ''), newFps);",
     "} else if (Object.keys(prevHashes).length > 0) {",
     "  node.warn(topicCfg + ': 0 features from ArcGIS — keeping previous hashes to avoid false churn');",
     "}",
@@ -3879,6 +3972,7 @@ const FN_GEOJSON_TO_FEATURES = [
   "  return msg;",
   "}",
   GJ_CONVERT_SRC,
+  GJ_FILTER_SRC,
   "var r = gjConvert(msg.payload);",
   "if (r.error) {",
   "  node.warn((cfg && cfg.configName || 'GeoJSON') + ': ' + r.error);",
@@ -3888,7 +3982,9 @@ const FN_GEOJSON_TO_FEATURES = [
   "  return msg;",
   "}",
   "if (r.badCoords) node.warn((cfg && cfg.configName || 'GeoJSON') + ': ' + r.badCoords + ' coordinate(s) outside longitude/latitude range were skipped');",
-  "msg.payload = { features: r.features };",
+  "var kept = gjFilter(r.features, cfg && cfg.filter);",
+  "if (kept.length !== r.features.length) node.warn((cfg && cfg.configName || 'GeoJSON') + ': source filter kept ' + kept.length + ' of ' + r.features.length + ' item(s)');",
+  "msg.payload = { features: kept };",
   "msg._arcgisStatus = 200;",
   "msg._layerName = '';",
   "return msg;"

@@ -138,6 +138,11 @@ elif [ "$_uptime_sec" -lt 600 ]; then
   if systemctl list-unit-files mediamtx.service &>/dev/null && systemctl is-active --quiet mediamtx 2>/dev/null; then
     systemctl stop mediamtx 2>/dev/null && _log "MediaMTX stopped"
   fi
+  # ops #1877: the heavy optional modules (WebODM, ATLAS MDM, EUD Remote Assist, Print, simulators) wait until tak-post-start.sh is done (see gd_boot_defer_others in
+  # _gd-tak-lib.sh). After the stops above, so a container Docker was still starting is counted too.
+  _own_dirs=("$_ak_d" "$_ct_d" "$_nr_d")
+  _def_n="$(gd_boot_defer_others "${_own_dirs[@]}")"
+  [ -n "$_def_n" ] && _log "$_def_n optional container(s) stopped until the boot sequence is done (tak-post-start.sh starts them last)"
 else
   _log "Runtime restart (uptime ${_uptime_sec}s) — skipping container shutdown"
 fi

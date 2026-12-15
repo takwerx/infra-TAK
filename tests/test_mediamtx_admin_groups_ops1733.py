@@ -422,7 +422,7 @@ def test_every_unit_writing_path_sets_the_admin_groups():
     assert APP.count("f'{_mediamtx_admin_groups_unit_line(settings)}\\n'") == 2
     # Patch web editor: local unit text and the remote sed
     assert "_unit_text_with_env(_ut_new, _MEDIAMTX_ADMIN_GROUPS_KEY" in APP
-    assert "+ _mediamtx_admin_groups_remote_sh(_tp_unit, settings))" in APP
+    assert "+ _mediamtx_admin_groups_remote_sh(_tp_unit, settings) + _remote_switch_sh)" in APP    # ops #2214: + the python switch
     # remote converge plan and local console-start converge
     assert "_mediamtx_editor_admin_groups(settings))" in APP
     assert "_unit_text_with_env(txt, _MEDIAMTX_ADMIN_GROUPS_KEY" in APP

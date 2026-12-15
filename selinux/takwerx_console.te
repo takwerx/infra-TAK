@@ -1,4 +1,4 @@
-module takwerx_console 1.1;
+module takwerx_console 1.2;
 
 # infra-TAK console — SELinux policy for RHEL/Rocky (EL9 family).
 #
@@ -21,6 +21,14 @@ module takwerx_console 1.1;
 # 1.1 (ops #1299): Caddy (httpd_t) may rename, create and delete files in the
 # httpd_log_t log tree, so its OWN log roll works (see the last block).
 #
+# 1.2 (ops #2230): the same three grants for admin_home_t. A root install keeps the
+# clone and its venv in /root/infra-TAK, and files in /root are admin_home_t, not
+# user_home_t. On Rocky 9.9 (selinux-policy 38.1.86) init_t is refused
+# { execute } on admin_home_t, so the root console crash-looped with 203/EXEC
+# (AVC: init_t execute admin_home_t, comm="(gunicorn)"), and then unconfined_service_t
+# is refused { entrypoint } on it. A relabel (chcon bin_t) would not last: pip and a
+# venv rebuild create new files that take the label of /root again.
+#
 # Installed by start.sh on SELinux-capable hosts (semodule -i). Built with:
 #   checkmodule -M -m -o takwerx_console.mod takwerx_console.te
 #   semodule_package -o takwerx_console.pp -m takwerx_console.mod
@@ -31,6 +39,7 @@ require {
     type unconfined_service_t;
     type user_home_t;
     type user_home_dir_t;
+    type admin_home_t;
     type httpd_t;
     type httpd_log_t;
     class dir { search getattr open read write add_name remove_name };
@@ -46,6 +55,14 @@ allow init_t user_home_t:lnk_file read;
 
 # Enter the unconfined service domain via the in-home entrypoint binary.
 allow unconfined_service_t user_home_t:file entrypoint;
+
+# ops #2230 — the same for a root install: the clone and venv are in /root
+# (admin_home_t). Read + exec only, no write, and the target is the one directory tree
+# the console already lives in.
+allow init_t admin_home_t:dir search;
+allow init_t admin_home_t:file { open read getattr execute execute_no_trans map ioctl };
+allow init_t admin_home_t:lnk_file read;
+allow unconfined_service_t admin_home_t:file entrypoint;
 
 # ops #1299 — Caddy rolls its own access logs (roll_size 10MiB in the Caddyfile
 # the console writes). The log tree /var/log/caddy is httpd_log_t and Caddy runs

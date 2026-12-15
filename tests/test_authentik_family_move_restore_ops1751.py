@@ -201,6 +201,7 @@ def test_a_failed_dump_still_stops_the_move_and_leaves_no_marker(tmp_path, monke
 def test_the_hint_says_what_to_do_and_what_not_to(dump, frm, to):
     assert '_ak_restore_hint' in base.PARTS
     ns = {'os': os, 'BASE_DIR': '/opt/infratak'}
+    exec(base.PARTS['_operator_script_path'], ns)   # ops #1875: the hint asks it for the path
     exec(base.PARTS['_ak_restore_hint'], ns)
     text = ns['_ak_restore_hint'](dump, frm, to)
     assert dump in text and SCRIPT in text and frm in text and to in text
