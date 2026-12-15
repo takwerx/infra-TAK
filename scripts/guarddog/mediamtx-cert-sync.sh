@@ -61,11 +61,40 @@ if [ -n "$SSH_KEY" ] && [ -f "$SSH_KEY" ] && [ ! -L "$SSH_KEY" ]; then
     SSH_OPTS+=(-i "$SSH_KEY")
 fi
 
-out=$(scp -P "$PORT" "${SSH_OPTS[@]}" -- "$CERT" "$REMOTE_USER@$REMOTE_HOST:/etc/mediamtx/certs/stream.crt" 2>&1) \
-    || fail "could not copy the certificate to $REMOTE_HOST: $(said "$out")"
-out=$(scp -P "$PORT" "${SSH_OPTS[@]}" -- "$KEY" "$REMOTE_USER@$REMOTE_HOST:/etc/mediamtx/certs/stream.key" 2>&1) \
-    || fail "could not copy the key to $REMOTE_HOST: $(said "$out")"
-out=$(ssh -p "$PORT" "${SSH_OPTS[@]}" -- "$REMOTE_USER@$REMOTE_HOST" "chown root:takwerx /etc/mediamtx/certs/stream.crt /etc/mediamtx/certs/stream.key && chmod 640 /etc/mediamtx/certs/stream.crt /etc/mediamtx/certs/stream.key && systemctl restart mediamtx" 2>&1) \
-    || fail "copied to $REMOTE_HOST but could not restart MediaMTX there: $(said "$out")"
-log_msg "stream certificate for $DOMAIN sent to $REMOTE_HOST"
-exit 0
+# ops #2118: every step used to run as the SSH user, and the SSH user is not always root
+# (a cloud image's sudo user). /etc/mediamtx/certs is root's, so a bare scp into it, the
+# chown and the restart all failed for that user. Now the files go into a private folder the
+# SSH user owns, and one root step (root itself, or `sudo -n`) puts them in place.
+# ops #2206: every failure is also written to the log, with what ssh or scp said.
+out=$(ssh -p "$PORT" "${SSH_OPTS[@]}" -- "$REMOTE_USER@$REMOTE_HOST" 'umask 077; mktemp -d' 2>&1) \
+    || fail "cannot log in to $REMOTE_USER@$REMOTE_HOST:$PORT (SSH key and user): $(said "$out")"
+STAGE="$out"
+# The folder name comes back from the host: use it only when it is a plain absolute path.
+[[ "$STAGE" =~ ^/[A-Za-z0-9._/-]+$ ]] || fail "the host gave an unexpected folder name: $(said "$STAGE")"
+
+clean() { ssh -p "$PORT" "${SSH_OPTS[@]}" -- "$REMOTE_USER@$REMOTE_HOST" "rm -rf '$STAGE'" >/dev/null 2>&1; }
+
+out=$(scp -P "$PORT" "${SSH_OPTS[@]}" -- "$CERT" "$REMOTE_USER@$REMOTE_HOST:$STAGE/stream.crt" 2>&1) \
+    || { clean; fail "could not copy the certificate to $REMOTE_HOST: $(said "$out")"; }
+out=$(scp -P "$PORT" "${SSH_OPTS[@]}" -- "$KEY" "$REMOTE_USER@$REMOTE_HOST:$STAGE/stream.key" 2>&1) \
+    || { clean; fail "could not copy the key to $REMOTE_HOST: $(said "$out")"; }
+
+# The root step reads its commands from stdin: the same fixed commands for root and for sudo.
+if out=$(ssh -p "$PORT" "${SSH_OPTS[@]}" -- "$REMOTE_USER@$REMOTE_HOST" \
+    'S=; [ "$(id -u)" = 0 ] || S="sudo -n"; $S sh -s' 2>&1 <<ROOTSTEP
+set -e
+mv -f '$STAGE/stream.crt' /etc/mediamtx/certs/stream.crt
+mv -f '$STAGE/stream.key' /etc/mediamtx/certs/stream.key
+chown root:takwerx /etc/mediamtx/certs/stream.crt /etc/mediamtx/certs/stream.key && chmod 640 /etc/mediamtx/certs/stream.crt /etc/mediamtx/certs/stream.key || exit 1
+if command -v restorecon >/dev/null 2>&1; then restorecon /etc/mediamtx/certs/stream.crt /etc/mediamtx/certs/stream.key || true; fi
+systemctl restart mediamtx
+ROOTSTEP
+); then
+    clean
+    log_msg "stream certificate for $DOMAIN sent to $REMOTE_HOST"
+    echo "mediamtx-cert-sync: certificate for $DOMAIN sent to $REMOTE_HOST"
+    exit 0
+else
+    clean
+    fail "the host refused the certificate step on $REMOTE_HOST: the SSH user must be root, or have passwordless sudo (sudo -n): $(said "$out")"
+fi

@@ -189,13 +189,15 @@ def test_the_plain_deployment_is_matched_by_its_exact_name(authentik):
                               'mode': 'forward_single'})]
 
 
-def test_a_missing_provider_is_said_not_made(authentik):
+def test_a_missing_provider_is_said_not_made_here(authentik):
+    """This function only looks. Making the provider is `_register_missing_console`
+    (ops #2076), which `_reconcile_access` calls on this answer."""
     fake = authentik(FakeProviders([]))
     log = []
 
     assert atlas._reconcile_provider_host(make_ctx(), YFD, log.append) == 'missing'
     assert fake.patched == []
-    assert 'redeploy' in log[-1]
+    assert 'no provider' in log[-1]
 
 
 def test_no_token_is_said(authentik):

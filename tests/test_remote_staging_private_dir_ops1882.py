@@ -215,7 +215,7 @@ def _agent_ns(h, scp_ok=True, probe=None):
         _remotedb_host_port_from_tak_settings=lambda: ('db', 5432),
         _remote_healthagent_fw_step=lambda port, ip: 'true && ',
         hashlib=__import__('hashlib'))
-    for fn in ('_s1_stage_health_agent', '_deploy_health_agent_to_server_one',
+    for fn in ('_fw_warn_text', '_s1_stage_health_agent', '_deploy_health_agent_to_server_one',
                '_refresh_health_agent_on_server_one'):
         exec(compile(_src(fn), 'app.py', 'exec'), ns)
     return ns, scp, probes

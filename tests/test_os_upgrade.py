@@ -611,6 +611,7 @@ class Boot:
             print=lambda *a, **k: None,
             _kernel_patch_unit_state=lambda unit: (self.poststart.pop(0) if len(self.poststart) > 1 else self.poststart[0]),
             _os_upgrade_boot_apps_down=self._apps,
+            _os_upgrade_collation_wait=lambda: '',     # ops #2113: no repair job installed
         )
         self.ns['_OS_UPGRADE_VERIFY_WAIT_S'] = wait_s
         self.ns['_OS_UPGRADE_POSTSTART_WAIT_S'] = 3600
@@ -1233,7 +1234,7 @@ class EditorBox:
             '_mediamtx_editor_python_ok': lambda: self.ok_seq.pop(0) if self.ok_seq else True,
             '_mediamtx_editor_ensure_py_deps': lambda: (self.installs.append(1) or (install_ok, 'packages reinstalled' if install_ok else 'E: no network')),
             'print': lambda *a, **k: self.logs.append(' '.join(map(str, a))),
-            '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.32.5', 'psutil==7.2.2'),
+            '_MEDIAMTX_EDITOR_PY_PKGS': ('Flask==3.1.3', 'ruamel.yaml==0.19.1', 'requests==2.33.0', 'psutil==7.2.2'),
             '_MEDIAMTX_EDITOR_UNIT': '/etc/systemd/system/mediamtx-webeditor.service',
             '_MEDIAMTX_EDITOR_SRC': '/opt/mediamtx-webeditor/mediamtx_config_editor.py',
         }
