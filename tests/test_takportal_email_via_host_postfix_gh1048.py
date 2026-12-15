@@ -99,13 +99,22 @@ def test_portal_container_can_resolve_host_docker_internal():
 
 def test_postfix_accepts_the_portal_container():
     """Postfix must accept the portal container. The relay's main.cf block listens on all
-    interfaces and trusts the Docker range; the Authentik SMTP step (which TAK Portal, an
-    Authentik front end, always has) opens port 25 to that range in the firewall."""
+    interfaces and trusts the Docker networks of this box (ops #2206: each subnet that exists,
+    not the whole 172.16.0.0/12 range); the Authentik SMTP step and the portal push open
+    port 25 to those same subnets in the firewall."""
+    import ipaddress
     import sys
     sys.path.insert(0, str(ROOT))
     import modules.emailrelay as er
+    nets = ['172.17.0.0/16', '172.20.0.0/16']      # the default bridge and the portal's own network
+    portal_ip = ipaddress.ip_address('172.20.0.5')
     for auth in (True, False):
-        block = er.render_main_cf_block('smtp-relay.example.org', '587', smtp_auth=auth)
+        block = er.render_main_cf_block('smtp-relay.example.org', '587', smtp_auth=auth, networks=nets)
         assert 'inet_interfaces = all' in block
-        assert 'mynetworks = 127.0.0.0/8 [::1]/128 172.16.0.0/12' in block
-    assert "'from', '172.16.0.0/12', 'to', 'any', 'port', '25'" in APP
+        assert 'mynetworks = 127.0.0.0/8 [::1]/128 172.17.0.0/16 172.20.0.0/16' in block
+        assert '172.16.0.0/12' not in block
+        assert any(portal_ip in ipaddress.ip_network(n) for n in nets)
+    assert "'from', '172.16.0.0/12'" not in APP
+    # the portal push opens port 25 through the per-network helper, never a /12 rule
+    body = _cut('_ensure_host_postfix_open_to_docker')
+    assert '_emailrelay_port25_open(nets' in body and '_fw_allow_from(' not in body

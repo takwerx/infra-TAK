@@ -205,8 +205,14 @@ def _run_cert_sync(root, tmp_path, vals, store_files):
         p.write_text(rel)
         t = time.time() - age
         os.utime(p, (t, t))
+    # ops #2206: the script only talks to a host whose key the console recorded, and logs.
+    known = tmp_path / 'mtx_known_hosts'
+    known.write_text('%s ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPlaceholderKeyForTestsOnlyNotARealKeyAAAA\n'
+                     % vals['MTX_HOST_PLACEHOLDER'])
     script = (root.gd / 'mediamtx-cert-sync.sh').read_text().replace(
-        'STORE=/var/lib/caddy/.local/share/caddy/certificates', f'STORE={store}')
+        'STORE=/var/lib/caddy/.local/share/caddy/certificates', f'STORE={store}').replace(
+        '/opt/tak-guarddog/mtx_known_hosts', str(known)).replace(
+        '/var/log/takguard', str(tmp_path / 'log'))
     run = tmp_path / 'run.sh'
     run.write_text(script)
     fake = tmp_path / 'bin'
@@ -237,8 +243,14 @@ def test_cert_sync_sends_only_the_newest_caddy_pair(root, tmp_path):
     # ops #2118: a private folder on the host (ssh mktemp), the two files into it, one root step, clean-up
     assert len(calls) == 5, calls
     assert 'zz-old-ca' not in ''.join(calls)
+    # ops #2206: every call uses the pinned host-key file, never accept-new
+    pinned = ('[-o] [UserKnownHostsFile=%s] [-o] [GlobalKnownHostsFile=/dev/null] '
+              '[-o] [StrictHostKeyChecking=yes] [-o] [BatchMode=yes] [-o] [ConnectTimeout=20] [--] '
+              % (tmp_path / 'mtx_known_hosts'))
+    assert all(pinned in c for c in calls), calls
+    assert 'accept-new' not in ''.join(calls)
     assert calls[0].startswith('ssh [-p] [22] ') and '[--] [ubuntu@10.0.0.9]' in calls[0] and 'mktemp' in calls[0]
-    assert calls[1].startswith('scp [-P] [22] [-o] [StrictHostKeyChecking=accept-new] [-o] [BatchMode=yes] ')
+    assert calls[1].startswith('scp [-P] [22] ' + pinned)
     assert f'letsencrypt.org-directory/{d}/{d}.crt] [ubuntu@10.0.0.9:/tmp/tmp.Ab3dEf9Z/stream.crt]' in calls[1]
     assert f'letsencrypt.org-directory/{d}/{d}.key] [ubuntu@10.0.0.9:/tmp/tmp.Ab3dEf9Z/stream.key]' in calls[2]
     assert calls[3].startswith('ssh [-p] [22] ') and 'sudo -n' in calls[3]

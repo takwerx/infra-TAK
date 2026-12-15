@@ -5299,6 +5299,38 @@ def _fw_allow_from(source, port, proto='tcp'):
     return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
 
 
+def _fw_remove_from(source, port, proto=None):
+    """Undo _fw_allow_from for one source. Also removes the older rule forms: ufw without
+    `proto` (what the Authentik hook wrote before ops #2206) and a firewalld rich rule in the
+    default zone. Removing a rule that is not there is not an error. (ok,msg); no-op-safe when
+    no firewall is present."""
+    be = _fw_backend()
+    if be is None:
+        return True, 'no firewall present'
+    port = int(port)
+    fam = 'ipv6' if ':' in str(source) else 'ipv4'
+    try:
+        if be == 'firewalld':
+            p = 'udp' if str(proto or 'tcp').lower() == 'udp' else 'tcp'
+            rule = (f'rule family="{fam}" source address="{source}" '
+                    f'port port="{port}" protocol="{p}" accept')
+            for zone in ([], ['--zone=public']):
+                subprocess.run(_sudo_wrap(['firewall-cmd'] + zone + ['--permanent',
+                                           f'--remove-rich-rule={rule}']),
+                               capture_output=True, text=True, timeout=20)
+            r = subprocess.run(_sudo_wrap(['firewall-cmd', '--reload']),
+                               capture_output=True, text=True, timeout=20)
+        else:
+            r = None
+            for p in ([str(proto).lower()] if proto else ['tcp', None]):
+                cmd = ['ufw', '--force', 'delete', 'allow', 'from', str(source),
+                       'to', 'any', 'port', str(port)] + (['proto', p] if p else [])
+                r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=20)
+    except Exception as e:
+        return False, str(e)[:160]
+    return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
+
+
 def _fw_deny(port, proto='tcp'):
     """Ensure a port is NOT publicly reachable. ufw: explicit `deny`. firewalld: the
     default `public` zone already drops anything not opened, so this removes any allow
@@ -25251,6 +25283,84 @@ def _emailrelay_ensure_hardening(settings=None):
             _MODULE_CTX, lambda m: print(f"[emailrelay] {m}", flush=True))
     except Exception as e:
         print(f"[emailrelay] banner and VRFY skipped: {e}", flush=True)
+        return None
+
+
+def _emailrelay_port25_open(nets, plog=None):
+    """ops #2206: let each Docker network in `nets` (and only those) reach Postfix on port 25,
+    then take the old rule for all of 172.16.0.0/12 away. The new rules go in first, so mail
+    from Authentik is never without a rule; if one cannot be added the old rule stays.
+    Returns True when the old rule is gone or was never needed. Never raises."""
+    plog = plog or (lambda m: None)
+    try:
+        if not nets or _fw_backend() is None:
+            return False
+        all_ok = True
+        for n in nets:
+            ok, msg = _fw_allow_from(n, 25, 'tcp')
+            if not ok:
+                all_ok = False
+                plog(f'⚠ could not open port 25 for Docker network {n}: {(msg or "").strip()[:120]}')
+        old = mod_registry.emailrelay.OLD_DOCKER_RANGE
+        if all_ok and old not in nets:
+            _fw_remove_from(old, 25)
+            plog('✓ Port 25 is open to this box\'s Docker networks only')
+        return all_ok
+    except Exception as e:
+        plog(f'⚠ port 25 firewall skipped: {str(e)[:120]}')
+        return False
+
+
+def _emailrelay_port25_close():
+    """Uninstall: remove the port 25 rules for the Docker networks (and the old /12 rule).
+    Best effort; never raises."""
+    try:
+        if _fw_backend() is None:
+            return
+        old = mod_registry.emailrelay.OLD_DOCKER_RANGE
+        for n in list(mod_registry.emailrelay.docker_subnets(_MODULE_CTX)) + [old]:
+            _fw_remove_from(n, 25, None if n == old else 'tcp')
+    except Exception:
+        pass
+
+
+def _emailrelay_ensure_docker_networks(settings=None):
+    """ops #2206: a relay deployed before this fix trusts all of 172.16.0.0/12, in main.cf and
+    (with Authentik) in the port 25 firewall rule. Narrow both to the Docker networks on this
+    box. Idempotent, at every console start; no-op without a relay. Best effort: never fails
+    the caller. Docker silent: nothing changes."""
+    try:
+        settings = settings if settings is not None else load_settings()
+        if not settings.get('email_relay'):
+            return None
+        if subprocess.run(['which', 'postfix'], capture_output=True, timeout=10).returncode != 0:
+            return None
+        say = lambda m: print(f"[emailrelay] {m}", flush=True)
+        nets = mod_registry.emailrelay.ensure_docker_networks(_MODULE_CTX, say)
+        if os.path.exists(os.path.expanduser('~/authentik/docker-compose.yml')):
+            _emailrelay_port25_open(mod_registry.emailrelay.docker_subnets(_MODULE_CTX), say)
+        return nets
+    except Exception as e:
+        print(f"[emailrelay] Docker networks skipped: {e}", flush=True)
+        return None
+
+
+def _emailrelay_ensure_docker_networks_when_ready(wait_s=180):
+    """ops #2206: _post_update_auto_deploy() runs at import, before _MODULE_CTX and the module
+    registry exist (the same-version branch returns right there). The refresh needs both, so wait
+    for `_registry_loaded` (set when mod_registry.load_all returns), then run it once. Gives up
+    quietly after wait_s. Meant for a daemon thread; never raises."""
+    try:
+        waited = 0
+        while '_registry_loaded' not in globals():
+            if waited >= wait_s:
+                print("[emailrelay] Docker networks skipped: the module registry did not load in time", flush=True)
+                return None
+            time.sleep(2)
+            waited += 2
+        return _emailrelay_ensure_docker_networks()
+    except Exception as e:
+        print(f"[emailrelay] Docker networks skipped: {e}", flush=True)
         return None
 
 
@@ -55671,7 +55781,6 @@ def _takportal_write_settings_json(settings_json, plog=None):
         return False, str(e)[:300]
 
 
-_POSTFIX_DOCKER_SRC = '172.16.0.0/12'   # every Docker bridge subnet; never the internet
 _POSTFIX_MAIN_CF = '/etc/postfix/main.cf'
 
 
@@ -55681,33 +55790,38 @@ def _ensure_host_postfix_open_to_docker(plog=None):
     networks, and the firewall must let them reach port 25. The Email Relay deploy sets the
     first two; the firewall rule only came from the Authentik SMTP step, so a box with no
     local Authentik (remote Authentik, or none) had port 25 closed to the portal container.
-    Idempotent and best-effort: opens port 25 to Docker bridge sources only, changes
-    main.cf only when it lacks the Docker network, and never raises. Returns True when
-    nothing was left undone."""
+    ops #2206: "the Docker networks" are the bridge subnets that exist on this box now (the
+    portal's own network included), never the whole 172.16.0.0/12 range. Idempotent and
+    best-effort: changes main.cf only when its trust list differs, never raises. Docker
+    silent: nothing is changed and False comes back. Returns True when nothing was left
+    undone."""
     _log = plog or (lambda m: print(m, flush=True))
     ok = True
     try:
+        nets = mod_registry.emailrelay.docker_subnets(_MODULE_CTX)
+        if not nets:
+            _log("  Postfix: Docker gave no network list, so the mail trust list and port 25 are unchanged")
+            return False
         main_cf_path = _POSTFIX_MAIN_CF
         if os.path.exists(main_cf_path):
             with open(main_cf_path) as f:
                 mc = f.read()
-            if _POSTFIX_DOCKER_SRC not in mc:
-                mc = re.sub(r'^\s*mynetworks\s*=.*$', '', mc, flags=re.MULTILINE)
-                mc = mc.rstrip() + '\nmynetworks = 127.0.0.0/8 [::1]/128 ' + _POSTFIX_DOCKER_SRC + '\n'
-                if re.search(r'^\s*inet_interfaces\s*=\s*(localhost|loopback-only)', mc, flags=re.MULTILINE):
-                    mc = re.sub(r'^\s*inet_interfaces\s*=.*$', 'inet_interfaces = all', mc, flags=re.MULTILINE)
-                elif not re.search(r'^\s*inet_interfaces\s*=', mc, flags=re.MULTILINE):
-                    mc += 'inet_interfaces = all\n'
+            mc, changed = mod_registry.emailrelay.set_mynetworks(mc, nets)
+            if re.search(r'^\s*inet_interfaces\s*=\s*(localhost|loopback-only)', mc, flags=re.MULTILINE):
+                mc = re.sub(r'^\s*inet_interfaces\s*=.*$', 'inet_interfaces = all', mc, flags=re.MULTILINE)
+                changed = True
+            elif not re.search(r'^\s*inet_interfaces\s*=', mc, flags=re.MULTILINE):
+                mc += 'inet_interfaces = all\n'
+                changed = True
+            if changed:
                 _write_priv(main_cf_path, mc)
                 subprocess.run(_sudo_wrap(['systemctl', 'restart', 'postfix']),
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
-                _log("  Postfix: now trusts the Docker networks")
-        # Both backends take the same call; a rule that already exists is not added twice
-        # (ufw skips it, firewalld says ALREADY_ENABLED). No firewall present: a no-op.
+                _log("  Postfix: now trusts this box's Docker networks")
+        # One rule per Docker network (ufw skips a rule that exists, firewalld says
+        # ALREADY_ENABLED); the old wide rule goes once the new ones are in. No firewall: a no-op.
         if _fw_backend() is not None:
-            ok, msg = _fw_allow_from(_POSTFIX_DOCKER_SRC, 25)
-            if not ok:
-                _log(f"  firewall: could not allow Docker networks to port 25: {(msg or '').strip()[:120]}")
+            ok = _emailrelay_port25_open(nets, _log)
     except Exception as e:
         _log(f"  host Postfix open-to-Docker check error (non-fatal): {e}")
         ok = False
@@ -59326,6 +59440,54 @@ def _mediamtx_converge_remote_custom_tls(plog=None):
         return f'failed: {_e}'
 
 
+_MTX_KNOWN_HOSTS = '/opt/tak-guarddog/mtx_known_hosts'
+
+
+def _mtx_known_hosts_name(host, port):
+    """How ssh names a host in known_hosts: the plain name on port 22, [name]:port otherwise."""
+    return str(host) if int(port) == 22 else '[%s]:%d' % (host, int(port))
+
+
+def _mediamtx_record_host_key(host, port, plog=None):
+    """ops #2206: record the remote MediaMTX host's SSH key for the daily cert sync. That sync
+    runs as root and sends the private key of the stream certificate, so it only talks to the
+    host whose key it holds here (mediamtx-cert-sync.sh, StrictHostKeyChecking=yes, in a file
+    of its own). The key is the one the console itself saw when it deployed to the host (its
+    known_hosts); only when the console has none, the host is asked now. Safe to call again:
+    the file is only written when it changes. Returns True when the file holds the host's key."""
+    _log = plog or (lambda m: print(m, flush=True))
+    try:
+        name = _mtx_known_hosts_name(host, port)
+        lines = []
+        r = subprocess.run(['ssh-keygen', '-F', name], capture_output=True, text=True, timeout=15)
+        if r.returncode == 0:
+            lines = [l for l in r.stdout.splitlines() if l.strip() and not l.startswith('#')]
+        if not lines:
+            r = subprocess.run(['ssh-keyscan', '-T', '10', '-p', str(int(port)), '-t',
+                                'ed25519,ecdsa,rsa', '--', str(host)],
+                               capture_output=True, text=True, timeout=40)
+            lines = [l for l in (r.stdout or '').splitlines() if l.strip() and not l.startswith('#')]
+        if not lines:
+            _log(f'⚠ MediaMTX host key not recorded: no key from {host}. The daily certificate sync '
+                 'will log that it needs one.')
+            return False
+        content = '\n'.join(lines) + '\n'
+        try:
+            if _read_priv(_MTX_KNOWN_HOSTS) == content:
+                return True
+        except Exception:
+            pass
+        _write_priv(_MTX_KNOWN_HOSTS, content, perm=0o600)
+        _log(f'✓ MediaMTX host key recorded for the daily certificate sync ({name})')
+        return True
+    except Exception as _e:
+        try:
+            _log(f'⚠ MediaMTX host key not recorded (non-fatal): {str(_e)[:200]}')
+        except Exception:
+            pass
+        return False
+
+
 def _mediamtx_remote_cert_sync_install(deploy_cfg, host, mtx_domain, plog):
     """Install the daily sync of Caddy's stream certificate to the remote MediaMTX host: the
     Guard Dog script (mediamtx-cert-sync.sh, filled in with the host and the SSH login) and its
@@ -59345,6 +59507,9 @@ def _mediamtx_remote_cert_sync_install(deploy_cfg, host, mtx_domain, plog):
     # in Caddy's store itself (it used to get both paths from here, so a console
     # foothold could make root send any file to any host).
     _makedirs_priv('/opt/tak-guarddog', exist_ok=True)
+    # ops #2206: the sync only talks to the host key recorded here (never fatal: the sync
+    # logs that it has no key, and the console records it again at its next start).
+    _mediamtx_record_host_key(host, ssh_port, plog)
     try:
         _gd_install_script('mediamtx-cert-sync.sh', _gd_template('mediamtx-cert-sync.sh'), {
             'MTX_DOMAIN_PLACEHOLDER': mtx_domain,
@@ -59398,6 +59563,10 @@ def _mediamtx_remote_back_to_automatic(plog=None, wait_s=120, install_missing=Fa
                                     capture_output=True, text=True, timeout=15).returncode == 0
             if was_on:
                 return 'skipped: the daily sync is already on'
+            try:
+                _mediamtx_record_host_key(host, int((cfg.get('remote') or {}).get('ssh_port', 22)), _log)
+            except Exception:
+                pass
             if not _mediamtx_cert_sync_timer(True):
                 return 'failed: could not turn the daily sync on'
         base = _caddy_acme_cert_base(name)
@@ -75690,6 +75859,7 @@ services:
         f.write(override_content)
 
     main_cf_path = '/etc/postfix/main.cf'
+    _ak_nets = []
     if os.path.exists(main_cf_path):
         with open(main_cf_path) as f:
             mc = f.read()
@@ -75703,12 +75873,14 @@ services:
                 mc = mc.rstrip() + '\n'
             mc += 'inet_interfaces = all\n'
             changed = True
-        if '172.16.0.0/12' not in mc:
-            mc = _re.sub(r'^\s*mynetworks\s*=.*$', '', mc, flags=_re.MULTILINE)
-            if mc.strip() and not mc.endswith('\n\n'):
-                mc = mc.rstrip() + '\n'
-            mc += 'mynetworks = 127.0.0.0/8 [::1]/128 172.16.0.0/12\n'
-            changed = True
+        # ops #2206: trust this box plus the Docker networks that exist now, never the whole
+        # private Docker range. Docker silent: leave the line as it is.
+        _ak_nets = mod_registry.emailrelay.docker_subnets(_MODULE_CTX)
+        if _ak_nets:
+            mc, _nets_changed = mod_registry.emailrelay.set_mynetworks(mc, _ak_nets)
+            changed = changed or _nets_changed
+        else:
+            _log("  ⚠ Docker gave no network list: the mail trust list is unchanged")
         if changed:
             _write_priv(main_cf_path, mc)   # v10.0.5 non-root: /etc/postfix/main.cf is root-owned
             subprocess.run(_sudo_wrap(['systemctl', 'restart', 'postfix']), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
@@ -75716,16 +75888,14 @@ services:
     # Allow Docker networks to reach host port 25 (Authentik worker → Postfix).
     # v10.0.5: pick the backend via _fw_backend() — the broker shims BOTH ufw and
     # firewall-cmd onto PATH, so `which` is poisoned and mis-detects on RHEL.
+    # ops #2206: one rule per Docker network that exists, not the whole private range; the old
+    # wide rule of an earlier deploy goes once the new ones are in.
     _be25 = _fw_backend()
-    if _be25 == 'ufw':
-        subprocess.run(_sudo_wrap(['ufw', 'allow', 'from', '172.16.0.0/12', 'to', 'any', 'port', '25']), capture_output=True)
-        subprocess.run(_sudo_wrap(['ufw', 'reload']), capture_output=True)
-        _log("  UFW: allowed Docker networks → port 25")
-    elif _be25 == 'firewalld':
-        subprocess.run(
-            _sudo_wrap(['firewall-cmd', '--permanent', '--add-rich-rule=rule family="ipv4" source address="172.16.0.0/12" port port="25" protocol="tcp" accept']), capture_output=True)
-        subprocess.run(_sudo_wrap(['firewall-cmd', '--reload']), capture_output=True)
-        _log("  firewalld: allowed Docker networks → port 25")
+    if _be25 is not None and _ak_nets:
+        if _emailrelay_port25_open(_ak_nets, _log):
+            _log(f"  {_be25}: allowed this box's Docker networks → port 25")
+        if _be25 == 'ufw':
+            subprocess.run(_sudo_wrap(['ufw', 'reload']), capture_output=True)
 
     # Recreate ONLY server + worker (they read the SMTP env). Recreating the whole
     # stack with --force-recreate races the LDAP outpost — which was just recreated
@@ -133963,6 +134133,18 @@ def _gd_refresh_mtx_cert_sync():
     baked = _gd_baked_mtx_values('/opt/tak-guarddog/mediamtx-cert-sync.sh')
     if not baked:
         return False
+    # ops #2206: a host deployed before the sync pinned its host key has none recorded yet.
+    # Record it before the new script (which refuses an unknown host) is written. When no key
+    # could be recorded, keep the script that is there: it still works, and the next start retries.
+    try:
+        _recorded = _mediamtx_record_host_key(baked['MTX_HOST_PLACEHOLDER'], int(baked['MTX_PORT_PLACEHOLDER']))
+    except Exception as e:
+        _recorded = False
+        print(f"Guard Dog: MediaMTX host key not recorded: {str(e)[:200]}", flush=True)
+    if not _recorded:
+        print("Guard Dog: mediamtx-cert-sync.sh kept as it is until the host key can be recorded "
+              "(retried at the next console start).", flush=True)
+        return False
     try:
         changed = bool(_gd_install_script('mediamtx-cert-sync.sh', _gd_template('mediamtx-cert-sync.sh'), baked))
     except Exception as e:
@@ -145026,6 +145208,10 @@ def _startup_migrations():
         except Exception as _step_e:
             print(f'Startup migration: step "_heal_takportal_ssh_firewall" failed, next steps still run (ops #1343): {_step_e}', flush=True)
 
+        # (ops #2206: the relay's Docker-network refresh is NOT a startup migration. It needs
+        # _MODULE_CTX and mod_registry, and those do not exist yet when this function runs at import.
+        # It runs from _post_update_auto_deploy instead, where the registry is loaded.)
+
         # v10.1.4 (WS2): persist NetBird's store-encryption key BEFORE any image converge —
         # a 0.73+ server booted without server.store.encryptionKey mints an ephemeral key
         # per start and orphans every encrypted user row on the next restart (SSO 401
@@ -145918,6 +146104,17 @@ def _post_update_auto_deploy():
                         print(f"Post-update (same-version): webadmin role re-assert error (non-fatal): {_wre}", flush=True)
             except Exception as _shce:
                 print(f"Post-update (same-version): compose self-heal error (non-fatal): {_shce}", flush=True)
+
+            # ops #2206: a relay from before the hardening trusts all of 172.16.0.0/12; narrow it (and
+            # the port 25 rule) to the Docker networks on this box. This branch runs at import,
+            # BEFORE the module registry loads, so a direct call would fail: a daemon thread waits
+            # for the registry, then runs it. Idempotent, every start. A new call in an update job:
+            # wrapped, so a failure never stops the next steps.
+            try:
+                threading.Thread(target=_emailrelay_ensure_docker_networks_when_ready,
+                                 daemon=True, name='emailrelay-networks').start()
+            except Exception as _ern_e:
+                print(f"Post-update (same-version): relay Docker-network refresh error (non-fatal): {_ern_e}", flush=True)
 
             # ops #126: no update run follows, so carry out a pending TAK client heal request
             # here (e.g. a PgBouncer swap the startup migrations retried, or one an earlier run
@@ -147795,6 +147992,14 @@ def _post_update_auto_deploy():
             except Exception as _final_orp_e:
                 print(f"Post-update: final orphan check error (non-fatal): {_final_orp_e}")
 
+            # ops #2206: the Authentik steps above can create or re-address Docker networks, so refresh
+            # the relay's trusted networks (and its port 25 rule) here, after them. Needs the module
+            # registry, so it cannot be a startup migration. Idempotent; a failure never stops the rest.
+            try:
+                _emailrelay_ensure_docker_networks_when_ready()
+            except Exception as _ern_e:
+                print(f"Post-update: relay Docker-network refresh error (non-fatal): {_ern_e}")
+
             # v0.9.19: regenerate Caddyfile + reload Caddy after every version bump so
             # Caddyfile template changes (e.g. MediaMTX HLS header_down rewrite) take
             # effect on Update Now WITHOUT needing the operator to touch the Caddy page.
@@ -148900,6 +149105,7 @@ _MODULE_CTX = {
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
     '_fw_deny': _fw_deny,
+    '_emailrelay_port25_close': _emailrelay_port25_close,   # ops #2206
     '_deregister_authentik_proxy_app': _deregister_authentik_proxy_app,
     '_w1_reassert_app_mfa': _w1_reassert_app_mfa,   # ATLAS (ops #985): a new app gets the MFA gate on a Hardened box
     # simulator seams (v10.1.61) — deployment config, Authentik API base, console VERSION;

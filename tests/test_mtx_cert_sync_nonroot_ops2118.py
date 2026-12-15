@@ -42,7 +42,8 @@ VALS = {
     'MTX_USER_PLACEHOLDER': 'fiops', 'MTX_PORT_PLACEHOLDER': '22', 'MTX_KEYFILE_PLACEHOLDER': '',
 }
 
-pytestmark = pytest.mark.skipif(not shutil.which('bash'), reason='needs bash')
+pytestmark = pytest.mark.skipif(not (shutil.which('bash') and shutil.which('ssh-keygen')),
+                                reason='needs bash and ssh-keygen')
 
 
 def _shim(path, body):
@@ -105,6 +106,12 @@ class FakeHost:
             text = text.replace(k, v)
         text = text.replace('STORE=/var/lib/caddy/.local/share/caddy/certificates', f'STORE={self.store}')
         text = text.replace('/etc/mediamtx/certs', str(self.certs))
+        # ops #2206: the script only talks to a host whose key the console recorded, and writes
+        # its failures to a log. Both live in the test folder here.
+        self.known_hosts = tmp / 'mtx_known_hosts'
+        self.known_hosts.write_text('10.0.0.9 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPlaceholderKeyForTestsOnlyNotARealKeyAAAA\n')
+        text = text.replace('/opt/tak-guarddog/mtx_known_hosts', str(self.known_hosts))
+        text = text.replace('/var/log/takguard', str(tmp / 'log'))
         self.script = tmp / 'run.sh'
         self.script.write_text(text)
 
