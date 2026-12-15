@@ -350,6 +350,19 @@ def test_bundled_catalog_has_first_due_1_6_0_serial_202611240417():
         assert (e['sha'], e['ref']) == ('ce1d4552a70ee8c2d90584f06360c9bdae0f7bdc', 'v1.6.0')
 
 
+def test_bundled_catalog_has_signed_bumps_serial_202612121034():
+    """ops #2256: the signed bumps of ops #2148 (serial 202612121034: etl-active911 4.16.0,
+    etl-cotrip-incidents 5.16.1, etl-cotrip-plows 4.16.1) went live on Dec 12 but were not copied
+    here, so a box that cannot fetch the live catalog would build the older versions. At least,
+    never exact."""
+    d = etl.bundled_catalog()
+    assert etl.catalog_serial(d) >= 202612121034
+    by = {x['prefix']: x for x in d['entries']}
+    for prefix, ver in (('etl-active911', (4, 16, 0)), ('etl-cotrip-incidents', (5, 16, 1)),
+                        ('etl-cotrip-plows', (4, 16, 1))):
+        assert tuple(int(p) for p in by[prefix]['version'].split('.')) >= ver, prefix
+
+
 def test_refresh_takes_the_commit_from_git_ls_remote_and_skips_the_api(keys, tmp_path):
     b = Box(tmp_path, keys)
     raw = _cat(160)
