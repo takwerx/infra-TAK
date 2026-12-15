@@ -86685,7 +86685,7 @@ entries:
     image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
     shm_size: 256m
-    command: postgres -c max_connections=2000 -c shared_buffers=12GB -c effective_cache_size=36GB -c work_mem=16MB -c maintenance_work_mem=2GB -c wal_buffers=64MB -c max_wal_size=4GB -c statement_timeout=120s -c idle_session_timeout=300s -c idle_in_transaction_session_timeout=300s -c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=6 -c jit=off
+    command: postgres -c max_connections=2000 -c shared_buffers=12GB -c effective_cache_size=36GB -c work_mem=16MB -c maintenance_work_mem=2GB -c wal_buffers=64MB -c max_wal_size=4GB -c statement_timeout=120s -c idle_session_timeout=300s -c idle_in_transaction_session_timeout=1800s -c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=6 -c jit=off
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -d $${POSTGRES_DB} -U $${POSTGRES_USER}"]
       start_period: 20s
@@ -91248,7 +91248,14 @@ def _authentik_pgbouncer_pg_activity_breakdown(timeout_s=6):
 #   max_wal_size=4GB          Checkpoint spacing. Was 1 GB.
 #   statement_timeout=120s    Authentik long-poll-tolerant.
 #   idle_session_timeout=300s Reap async-thread leaks; v0.9.23 default.
-#   idle_in_transaction_*=300s Christian Elsen production value.
+#   idle_in_transaction_*=1800s Authentik's startup (migrations + system checks)
+#                             holds ONE transaction open while it works. On a slow
+#                             or CPU-starved host that takes over 5 min; at 300s
+#                             Postgres killed it, gunicorn exited, Docker restarted
+#                             it into the same failure (ops #2270, infra-TAK #1101;
+#                             30s did the same on slow disks, v0.8.8). 30 min is the
+#                             value the reporter verified. Leaked idle-in-tx sessions
+#                             are cleared by the watchdog (stale > 30 s), not by this.
 #   tcp_keepalives_*          Keep LISTEN sockets alive across NAT/idle.
 _AUTHENTIK_PG_COMMAND_ENTERPRISE = (
     'postgres'
@@ -91261,7 +91268,7 @@ _AUTHENTIK_PG_COMMAND_ENTERPRISE = (
     ' -c max_wal_size=4GB'
     ' -c statement_timeout=120s'
     ' -c idle_session_timeout=300s'
-    ' -c idle_in_transaction_session_timeout=300s'
+    ' -c idle_in_transaction_session_timeout=1800s'
     ' -c tcp_keepalives_idle=60'
     ' -c tcp_keepalives_interval=10'
     ' -c tcp_keepalives_count=6'
@@ -91274,12 +91281,16 @@ _AUTHENTIK_PG_COMMAND_ENTERPRISE = (
 _AUTHENTIK_PG_COMMAND_TAIL = (
     ' -c statement_timeout=120s'
     ' -c idle_session_timeout=300s'
-    ' -c idle_in_transaction_session_timeout=300s'
+    ' -c idle_in_transaction_session_timeout=1800s'
     ' -c tcp_keepalives_idle=60'
     ' -c tcp_keepalives_interval=10'
     ' -c tcp_keepalives_count=6'
     ' -c jit=off'
 )
+
+# The idle_in_transaction_session_timeout value (seconds) the two commands above carry.
+# The drift check and the runtime probe compare against this; a test keeps all three equal.
+_AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S = 1800
 
 
 def _authentik_pg_tuning_summary(cmd):
@@ -99889,7 +99900,8 @@ def _authentik_verify_runtime_config(plog):
     # v0.8.8 probe: Postgres idle_in_transaction_session_timeout. If this is still 30s
     # the server WILL crash-loop on slow-disk migration (1795 IOPS box on ssdnodes
     # exhibited this on Apr 30 2026 — Django startup migrations >30s in idle-in-tx).
-    # 300s gives slow disks ~10x headroom while still bounding zombie idle-in-tx sessions.
+    # 300s gave slow disks ~10x headroom, but a CPU-starved host needs over 5 min (ops #2270,
+    # infra-TAK #1101), so the fleet value is now _AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S (1800s).
     try:
         r3 = subprocess.run(
             _sudo_wrap(['docker', 'exec', 'authentik-postgresql-1', 'psql', '-U', 'authentik', '-d', 'authentik', '-tAc', 'SHOW idle_in_transaction_session_timeout;']), capture_output=True, text=True, timeout=10
@@ -99903,15 +99915,15 @@ def _authentik_verify_runtime_config(plog):
                 n = int(mm.group(1))
                 unit = (mm.group(2) or 's').lower()
                 ms_actual = n if unit == 'ms' else (n * 1000 if unit == 's' else n * 60000)
-        ms_expected = 300_000
+        ms_expected = _AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S * 1000
         results['pg.idle_in_transaction_session_timeout'] = {
-            'expected': '300s',
+            'expected': f'{_AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S}s',
             'actual': raw or '?',
             'pass': ms_actual == ms_expected
         }
     except Exception as _e:
         results['pg.idle_in_transaction_session_timeout'] = {
-            'expected': '300s', 'actual': '?', 'pass': False, 'error': str(_e)[:100]
+            'expected': f'{_AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S}s', 'actual': '?', 'pass': False, 'error': str(_e)[:100]
         }
 
     # v0.8.9 probe: trusted_proxy_cidrs. If Authentik is still recording 172.18.0.1
@@ -100368,6 +100380,11 @@ def _authentik_fix_pg_idle_timeout(plog):
     """v0.8.8: Bump idle_in_transaction_session_timeout from 30s to 300s and
     unstick any in-flight crash loop caused by the old value.
 
+    ops #2270 (infra-TAK #1101): the target is now _AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S
+    (1800s). A CPU-starved host holds Authentik's startup transaction open for over 5 min,
+    so 300s crash-looped it the same way 30s did on slow disks. Everything below that says
+    300s for this setting means that constant; any other value is drift and is rewritten.
+
     Apr 30 2026 discovery on the same slow-disk ssdnodes box that surfaced the
     LDAP flow recursion bug: after the recursion was fixed, the Authentik server
     started crash-looping with `psycopg.errors.IdleInTransactionSessionTimeout:
@@ -100396,7 +100413,7 @@ def _authentik_fix_pg_idle_timeout(plog):
          fix: server + worker only, LDAP outpost untouched.
       4. Audits outcome to `settings.authentik_pg_idle_timeout_fix`.
 
-    Idempotent: returns False on already-300s boxes (every startup after first).
+    Idempotent: returns False on boxes already at the target (every startup after first).
     Returns True if the bump was applied.
     """
     ak_dir = os.path.expanduser('~/authentik')
@@ -100435,14 +100452,15 @@ def _authentik_fix_pg_idle_timeout(plog):
     _is_match = re.search(r'idle_session_timeout=(\d+)s', compose_content)
     _is_current = int(_is_match.group(1)) if _is_match else None
     _is_ok = _is_current == 300
-    if current == 300 and not _mc_drift and _st_ok and _is_ok:
-        plog(f"  pg idle timeout: {_tier_lbl} tuning current ({_authentik_pg_tuning_summary(_tier_cmd)}, idle_in_transaction=300s, statement_timeout=120s, idle_session_timeout=300s) (idempotent — no-op)")
+    _it_want = _AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S
+    if current == _it_want and not _mc_drift and _st_ok and _is_ok:
+        plog(f"  pg idle timeout: {_tier_lbl} tuning current ({_authentik_pg_tuning_summary(_tier_cmd)}, idle_in_transaction={_it_want}s, statement_timeout=120s, idle_session_timeout=300s) (idempotent — no-op)")
         try:
             s = load_settings()
             cfg = s.get('authentik_pg_idle_timeout_fix') or {}
             cfg['last_check_utc'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
             cfg['last_outcome'] = 'idempotent-noop'
-            cfg['last_value'] = '300s'
+            cfg['last_value'] = f'{_it_want}s'
             cfg['last_max_conn'] = _mc_current or '?'
             s['authentik_pg_idle_timeout_fix'] = cfg
             save_settings(s)
@@ -100451,8 +100469,8 @@ def _authentik_fix_pg_idle_timeout(plog):
         return False
 
     _drift_parts = []
-    if current != 300:
-        _drift_parts.append(f"idle_in_transaction_session_timeout={current}s→300s")
+    if current != _it_want:
+        _drift_parts.append(f"idle_in_transaction_session_timeout={current}s→{_it_want}s")
     if _mc_drift:
         _drift_parts.append(f"max_connections={_mc_current}→{_mc_want} ({_tier_lbl})")
     if not _st_ok:
@@ -100605,7 +100623,7 @@ def _authentik_fix_pg_idle_timeout(plog):
         cfg['last_check_utc'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
         cfg['last_outcome'] = 'fixed' if (restart_ok and verify_ok) else ('fixed-restart-failed' if not restart_ok else 'fixed-verify-failed')
         cfg['last_previous_value'] = f'{current}s'
-        cfg['last_new_value'] = '300s + idle_session_timeout=300s'
+        cfg['last_new_value'] = f'{_it_want}s + idle_session_timeout=300s'
         cfg['last_runtime_idle_session_timeout'] = runtime_idle or 'unknown'
         s['authentik_pg_idle_timeout_fix'] = cfg
         save_settings(s)
