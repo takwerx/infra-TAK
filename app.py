@@ -38054,6 +38054,17 @@ def guarddog_test_email():
             'Test alert from infra-TAK Guard Dog.\n\nIf you received this, email notifications are working (via Email Relay/Brevo when deployed).',
             force=True   # a test that goes silent while paused looks like a broken relay
         )
+        # ops #2235 (GH #1091): Postfix takes the message on localhost even when the provider
+        # refuses the login, so "handed to Brevo" was shown over a 535. Give Postfix a moment
+        # to try, then say so plainly if the queue holds a login failure.
+        try:
+            time.sleep(3)
+            _rh = _email_relay_health(settings, force=True)
+            if not _rh.get('ok') and _rh.get('kind') == 'login':
+                return jsonify({'success': False,
+                                'error': (_rh.get('headline', '') + '. ' + _rh.get('fix', ''))[:400]})
+        except Exception:
+            pass   # could not look: fall through to the normal answer
         paused, _u = _gd_alerts_pause_state(settings)
         # v10.2.8 W6 (GH #87): say "accepted", not "sent" — the relay cannot see delivery.
         try:
@@ -73295,7 +73306,7 @@ def _parse_postqueue(out):
     return count, reasons
 
 
-def _email_relay_problem(configured, postfix_state, queued, reasons):
+def _email_relay_problem(configured, postfix_state, queued, reasons, provider=''):
     """The plain-words problem, or None when mail is flowing. Pure: all inputs are passed in.
     Returns {'kind', 'headline', 'detail', 'fix'}."""
     if not configured:
@@ -73314,9 +73325,16 @@ def _email_relay_problem(configured, postfix_state, queued, reasons):
                 'headline': 'Your mail provider is rejecting this machine\'s email login',
                 'detail': n + 'Guard Dog\'s update and security emails are not reaching you. '
                           'The provider said: ' + auth[-1][:200],
-                'fix': f'Open the {where}, enter a new password or app password for your mail '
-                       'account in "Switch Provider" (keep the same provider), and press '
-                       'Switch Provider. Stuck mail is sent again right away.'}
+                'fix': (
+                    # ops #2235 (GH #1091): Brevo's 535 is nearly always the wrong kind of login.
+                    f'Open the {where}. Brevo needs the SMTP login (it usually looks like '
+                    'name@smtp-brevo.com) and an SMTP key from Brevo\'s SMTP page, not your '
+                    'Brevo account email, account password or API key. Enter both in "Switch '
+                    'Provider" (keep Brevo) and press Switch Provider. Stuck mail is sent '
+                    'again right away.' if provider == 'brevo' else
+                    f'Open the {where}, enter a new password or app password for your mail '
+                    'account in "Switch Provider" (keep the same provider), and press '
+                    'Switch Provider. Stuck mail is sent again right away.')}
     if queued >= EMAIL_RELAY_STUCK_MIN:
         unreachable = any(_RELAY_REACH_RE.search(r) for r in reasons)
         last = reasons[-1][:200] if reasons else ''
@@ -73350,7 +73368,8 @@ def _email_relay_health(settings=None, force=False):
                 if r.returncode != 0:
                     raise RuntimeError((r.stderr or 'postqueue failed').strip()[:120])
                 queued, reasons = _parse_postqueue(r.stdout)
-            problem = _email_relay_problem(True, state, queued, reasons)
+            problem = _email_relay_problem(True, state, queued, reasons,
+                                           (relay.get('provider') or '').strip())
             data['queued'] = queued
             if problem:
                 data.update(problem, ok=False)
