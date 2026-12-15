@@ -272,6 +272,43 @@ def test_verify_probes_cloudtak_video_control_port_9997_for_a_local_cloudtak():
     assert 9997 not in _verify_ports(remote, os=local)
 
 
+def test_verify_probes_the_go_live_media_port_for_a_local_cloudtak_with_go_live():
+    """ops #2242: Go Live behind a relay needs tcp 8189 (8190 when the stand-alone MediaMTX holds
+    8189) through the relay. The Connectivity check never probed it, so it stayed green while Go
+    Live showed no video. Probed only when this box's CloudTAK has Go Live (14.6.0 and newer),
+    is local, and has a video name (_cloudtak_webrtc_wanted); never for older CloudTAK."""
+    local = _fake_os(existing={'/home/takwerx/CloudTAK/docker-compose.yml'})
+    go_live = dict(os=local, _cloudtak_webrtc_wanted=lambda s: True,
+                   _cloudtak_webrtc_ice_port=lambda: 8189)
+    label, required = _verify_ports({}, **go_live)[8189]
+    assert required and 'Go Live' in label
+    # CloudTAK older than 14.6.0, or no video name: nothing to probe.
+    older = dict(os=local, _cloudtak_webrtc_wanted=lambda s: False,
+                 _cloudtak_webrtc_ice_port=lambda: 8189)
+    assert 8189 not in _verify_ports({}, **older) and 8190 not in _verify_ports({}, **older)
+    # No CloudTAK on this box at all.
+    assert 8189 not in _verify_ports({}, **{k: v for k, v in go_live.items() if k != 'os'})
+    # Stand-alone MediaMTX holds 8189: the media container carries Go Live on 8190, so probe that.
+    alt = dict(go_live, _cloudtak_webrtc_ice_port=lambda: 8190)
+    ports = _verify_ports({}, **alt)
+    assert 8190 in ports and 8189 not in ports
+    # CloudTAK on a second server: the relay forwards to this box, not to that host.
+    remote = {'cloudtak_deployment': {'target_mode': 'remote'}}
+    assert 8189 not in _verify_ports(remote, **go_live)
+
+
+def test_blocked_go_live_port_names_update_relay_and_the_cloud_firewall_ports():
+    """ops #2242: the red line for 8189/8190 tells the operator the two steps: Update Relay, and
+    tcp and udp 8189 and 8190 in the relay's cloud firewall."""
+    hints = _app_const('_CONN_BLOCKED_HINTS')
+    for port in (8189, 8190):
+        hint = hints[port]
+        assert 'Go Live' in hint
+        assert 'Update Relay' in hint
+        assert 'TCP and UDP' in hint and '8189' in hint and '8190' in hint
+        assert 'cloud firewall' in hint
+
+
 def test_relay_forwards_and_documents_cloudtak_video_control_port():
     assert _app_const('CLOUDTAK_VIDEO_CONTROL_PORT') == 9997
     assert 9997 in _relay_tcp_forwards()
@@ -319,14 +356,64 @@ def test_pinned_bootstrap_is_the_one_in_this_tree():
     commit = _app_const('_CONN_ANCHOR_BOOTSTRAP_COMMIT')
     digest = _app_const('_CONN_ANCHOR_BOOTSTRAP_SHA256')
     assert hashlib.sha256((REPO / BOOTSTRAP_PATH).read_bytes()).hexdigest() == digest
-    try:
-        pinned = subprocess.run(['git', '-C', str(REPO), 'show', '%s:%s' % (commit, BOOTSTRAP_PATH)],
-                                capture_output=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        pytest.skip('git is not available')
-    if pinned.returncode != 0:
-        pytest.skip('pinned commit %s is not in this clone' % commit[:7])
+    state = _pin_state(REPO, commit)
+    if state in ('no-git', 'shallow'):
+        pytest.skip('cannot check the pin here (%s)' % state)
+    assert state == 'ok', (
+        'the pinned bootstrap commit %s is %s. "Update Relay" fetches raw.githubusercontent.com at this '
+        'commit, so the relay gets a 404 once the commit is gone (a squash merge orphans a branch commit). '
+        'Re-pin to a commit that is on dev or next; the script hash does not change.' % (commit[:7], state))
+    pinned = subprocess.run(['git', '-C', str(REPO), 'show', '%s:%s' % (commit, BOOTSTRAP_PATH)],
+                            capture_output=True, timeout=30)
+    assert pinned.returncode == 0
     assert hashlib.sha256(pinned.stdout).hexdigest() == digest
+
+
+def _pin_state(repo, commit, head='HEAD'):
+    """ops #2242: 'ok' | 'missing' (commit not in the repo) | 'not-ancestor' (in the repo but not on
+    this branch's history) | 'shallow' | 'no-git'. No network."""
+    def git(*a):
+        return subprocess.run(['git', '-C', str(repo)] + list(a), capture_output=True, text=True, timeout=30)
+    try:
+        shallow = git('rev-parse', '--is-shallow-repository')
+        if shallow.returncode != 0:
+            return 'no-git'
+        if shallow.stdout.strip() == 'true':
+            return 'shallow'
+        if git('cat-file', '-e', commit + '^{commit}').returncode != 0:
+            return 'missing'
+        return 'ok' if git('merge-base', '--is-ancestor', commit, head).returncode == 0 else 'not-ancestor'
+    except (OSError, subprocess.TimeoutExpired):
+        return 'no-git'
+
+
+def test_a_pin_that_is_not_on_the_branch_is_caught(tmp_path):
+    """ops #2242: the pin pointed at a branch commit that the squash merge orphaned. The pin test skipped
+    ('not in this clone') and stayed green. Prove the check now fails for that shape of pin."""
+    def git(*a):
+        subprocess.run(['git', '-C', str(tmp_path)] + list(a), check=True, capture_output=True, timeout=30)
+    try:
+        git('init', '-q', '-b', 'dev')
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip('git is not available')
+    git('config', 'user.email', 'ci@example.invalid')
+    git('config', 'user.name', 'ci')
+    (tmp_path / 'f').write_text('1')
+    git('add', 'f')
+    git('commit', '-q', '-m', 'base')
+    git('checkout', '-q', '-b', 'feature')
+    (tmp_path / 'f').write_text('2')
+    git('commit', '-q', '-am', 'on the feature branch only')
+    orphan = subprocess.run(['git', '-C', str(tmp_path), 'rev-parse', 'HEAD'], capture_output=True,
+                            text=True, check=True).stdout.strip()
+    git('checkout', '-q', 'dev')
+    (tmp_path / 'f').write_text('2')
+    git('commit', '-q', '-am', 'squash of the feature branch')   # same bytes, other commit
+    on_branch = subprocess.run(['git', '-C', str(tmp_path), 'rev-parse', 'HEAD'], capture_output=True,
+                               text=True, check=True).stdout.strip()
+    assert _pin_state(tmp_path, on_branch) == 'ok'
+    assert _pin_state(tmp_path, orphan) == 'not-ancestor'
+    assert _pin_state(tmp_path, 'b509d8f75b032bec948ee8de47e97b409041c7dd') == 'missing'
 
 
 def _extra_port_section():
