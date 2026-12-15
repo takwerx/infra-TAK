@@ -480,6 +480,24 @@ def test_broker_certifi_step_checks_python312_too(tmp_path):
     assert str(tmp_path / 'absent') not in views                # a missing interpreter is skipped
 
 
+def test_root_certifi_view_of_python312_keeps_usr_local():
+    """Rocky 9 (measured 2026-12-15): python3.12 adds /usr/local/lib/python3.12/site-packages only
+    when the user site is on, so root's `-I` never saw the certifi root's pip put there and the
+    step reported nothing to do. python3.12 runs root with -E -P; the system python3 keeps -I."""
+    m = _broker()
+    assert m._certifi_runner(None, PY312)[1] == ['-E', '-P']
+    assert m._certifi_runner(None, SYSTEM)[1] == ['-I']                 # Ubuntu: exactly as before
+    assert m._certifi_runner(None)[1] == ['-I']
+    assert '-I' not in m._certifi_runner(None, PY312)[1] and '-s' not in m._certifi_runner(None, PY312)[1]
+    seen = []
+    m.subprocess = types.SimpleNamespace(
+        run=lambda argv, **kw: seen.append(argv) or types.SimpleNamespace(returncode=1, stdout='', stderr=''),
+        TimeoutExpired=Exception)
+    m._certifi_view(None, PY312)
+    m._certifi_pip_upgrade(None, PY312)
+    assert seen and all(a[0] == PY312 and a[1:3] == ['-E', '-P'] for a in seen)   # view and pip both
+
+
 def test_the_certifi_console_side_uses_the_units_python():
     body = _fn('_upgrade_mediamtx_pylib_certifi')
     assert '_mediamtx_editor_unit_python()' in body

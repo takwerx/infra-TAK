@@ -6633,12 +6633,18 @@ def _bundle_distrusted(path):
     return found
 
 
-def _certifi_runner(user):
+def _certifi_runner(user, py=None):
     """(argv prefix, python flags, env, home) to run CERTIFI_PYTHON as `user` (None: root),
     or None. Root runs -I: pip's root installs go to /usr/local, never /root/.local. The
-    editor user runs -E only, because the service runs without -I and its user site counts."""
+    editor user runs -E only, because the service runs without -I and its user site counts.
+
+    ops #2214: Rocky/RHEL's python3.12 adds /usr/local/lib/python3.12/site-packages only
+    when the user site is on (measured on Rocky 9, 2026-12-15: -I and -s both drop it), so
+    root's -I would never see the certifi that root's pip put there. For those interpreters
+    root runs -E -P: no environment, no cwd on the path, and /usr/local stays."""
     if user is None:
-        return [], ['-I'], dict(_CERTIFI_ENV, HOME='/root'), None
+        flags = ['-E', '-P'] if py in CERTIFI_PYTHON_EXTRA else ['-I']
+        return [], flags, dict(_CERTIFI_ENV, HOME='/root'), None
     try:
         home = pwd.getpwnam(user).pw_dir
     except KeyError:
@@ -6653,7 +6659,7 @@ def _certifi_runner(user):
 def _certifi_view(user, py=None):
     """What `user`'s python3 loads: {'where', 'pip', 'distrusted'}; {} for no certifi or a
     distro one; None when it could not be asked."""
-    run = _certifi_runner(user)
+    run = _certifi_runner(user, py)
     if run is None:
         return None
     prefix, flags, env, home = run
@@ -6678,7 +6684,7 @@ def _certifi_view(user, py=None):
 
 def _certifi_pip_upgrade(user, py=None):
     """(ok, output tail) of `python3 -m pip install -U certifi` as `user` (None: root)."""
-    prefix, flags, env, _home = _certifi_runner(user)
+    prefix, flags, env, _home = _certifi_runner(user, py)
     argv = (prefix + [py or CERTIFI_PYTHON] + flags +
             ['-m', 'pip', 'install', '--upgrade', '--only-binary', ':all:',
              '--timeout', '30', '--retries', '2'] + ([] if user is None else ['--user']) +
