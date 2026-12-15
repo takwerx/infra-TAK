@@ -47192,10 +47192,35 @@ def _fedhub_host_refusal_from_probe(ok, out):
             'at an Ubuntu host. Nothing was changed on this host.')
 
 
+def _fedhub_local_probe_output():
+    """The same FEDHUB_HOST line as _FEDHUB_HOST_PROBE_CMD, for THIS box (ops #1953, 10.4.15 T&E).
+
+    Not a shell `command -v`: the non-root console puts .shims first on PATH and install-shims.sh
+    writes an apt-get and a dpkg shim on every box, Rocky too, so `command -v apt-get` said yes on a
+    Rocky console and the hub deploy ran on to "No Federation Hub .deb in uploads".
+    _host_has_bin() skips the shim dir. A remote host has no shims on PATH, so it keeps the shell probe."""
+    name = ''
+    try:
+        kv = {}
+        with open('/etc/os-release', encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                k, sep, v = line.strip().partition('=')
+                if sep:
+                    kv[k] = v.strip().strip('"\'')
+        name = kv.get('PRETTY_NAME') or kv.get('NAME') or ''
+    except OSError:
+        pass
+    apt = 'yes' if _host_has_bin('apt-get') else 'no'
+    dpkg = 'yes' if _host_has_bin('dpkg') else 'no'
+    return f'FEDHUB_HOST apt={apt} dpkg={dpkg} name={name or "unknown"}'
+
+
 def _fedhub_host_refusal(cfg):
     """Ask the hub target (remote SSH host, or this box for a local hub) whether it can take the
     .deb. Returns the refusal text, or None when it can (or cannot be read). Read-only."""
     try:
+        if cfg.get('target_mode') != 'remote':
+            return _fedhub_host_refusal_from_probe(True, _fedhub_local_probe_output())
         ok, out = _module_run(cfg, _FEDHUB_HOST_PROBE_CMD, timeout=20)
     except Exception:
         return None
