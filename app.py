@@ -65045,8 +65045,9 @@ def _cloudtak_refresh_override(plog=None):
 # carries Go Live's ICE media on 8190 while mediamtx.yml says `webrtc: yes`. The override was only rebuilt
 # on a console start or a CloudTAK Update, so switching WebRTC on in the MediaMTX editor left Go Live on
 # 8189: MediaMTX crash-looped (`listen udp :8189: bind: address already in use`) and every stream
-# stopped. The MediaMTX editor (mediamtx-installer PR #139) now writes `webrtc: yes`, keeps MediaMTX
-# running, and waits up to 90 s for 8189 to be free before it restarts MediaMTX. This watch frees it.
+# stopped. The MediaMTX editor (mediamtx-installer PR #139, #140) now asks with a signal file (see
+# _cloudtak_standalone_webrtc_on), keeps MediaMTX running, and waits up to 90 s for 8189 to be free
+# before it writes `webrtc: yes` and restarts MediaMTX. This watch frees it.
 CLOUDTAK_ICE_WATCH_INTERVAL = 10      # seconds between looks (a file read and a regex each)
 CLOUDTAK_ICE_WATCH_RETRY = 120        # seconds to wait after a move that did not land
 _cloudtak_ice_watch_started = False
@@ -65361,13 +65362,26 @@ def _cloudtak_go_live_needs_domain(settings, cloudtak_dir=None):
         return False
 
 
-def _cloudtak_standalone_webrtc_on():
-    """True when the stand-alone MediaMTX on this box serves WebRTC (`webrtc: yes` in its yml). It then holds
-    host port 8189 (tcp and udp), so the media container must carry its ICE media on another port. Never raises;
-    an unreadable or missing file counts as off."""
+def _cloudtak_standalone_webrtc_on(now=None):
+    """True when the stand-alone MediaMTX on this box serves WebRTC (`webrtc: yes` in its yml), or is about to.
+    It then holds host port 8189 (tcp and udp), so the media container must carry its ICE media on another port.
+    ops #2266: the MediaMTX editor (mediamtx-installer PR #140) asks first with a signal file next to the yml,
+    `mediamtx-webrtc-wanted`, and writes `webrtc: yes` only once 8189 is free: MediaMTX reloads its yml by
+    itself, so the flag in the yml while Go Live held 8189 made it exit and stopped every stream. The editor
+    removes the file when the flag is in the yml or the switch failed; a file older than 5 minutes is left
+    from an editor that stopped mid-switch and counts as off. Never raises; an unreadable or missing file
+    counts as off."""
     try:
         with open(CLOUDTAK_STANDALONE_MEDIAMTX_YML) as f:
-            return bool(re.search(r'(?m)^webrtc:\s*(yes|true)\b', f.read()))
+            if re.search(r'(?m)^webrtc:\s*(yes|true)\b', f.read()):
+                return True
+    except Exception:
+        pass
+    try:
+        import time as _t
+        wanted = os.path.join(os.path.dirname(CLOUDTAK_STANDALONE_MEDIAMTX_YML), 'mediamtx-webrtc-wanted')
+        age = (_t.time() if now is None else now) - os.path.getmtime(wanted)
+        return -60 <= age <= 300
     except Exception:
         return False
 
