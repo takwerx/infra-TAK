@@ -161,8 +161,8 @@ That list is exactly what the relay forwards — nothing else would get through 
 
 **There are two ways to enter them. Pick one, not both:**
 
-- **Paste them all at once** — one command in Oracle's Cloud Shell sets every rule in the table.
-  Takes about a minute and can't be typed wrong. Carry on reading below.
+- **Paste them all at once** — one command in Oracle's Cloud Shell adds every rule in the table that
+  your list is missing. Takes about a minute and can't be typed wrong. Carry on reading below.
 - **Type them in by hand** — Oracle's rule dialog, one row at a time. Skip ahead to
   *[The manual way](#the-manual-way--oracles-dialog)*.
 
@@ -189,14 +189,13 @@ angle brackets), press Enter:
 SL=ocid1.securitylist.oc1.phx.aaaaaaaaEXAMPLEEXAMPLEEXAMPLE
 ```
 
-**Paste 2 — the rules.** Nothing in this one needs editing, so paste the whole block as-is:
+**Paste 2 — add the missing rules.** Nothing in this one needs editing, so paste the whole block as-is.
+It reads the rules your list has now, adds only the ones that are missing, and keeps all the rest.
+It prints each rule it adds. It is safe to run twice: the second run prints `Nothing to add`.
 
 ```bash
-cat > ingress.json <<'EOF'
+cat > wanted.json <<'EOF'
 [
-  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"SSH (console relay setup)","tcpOptions":{"destinationPortRange":{"min":22,"max":22}}},
-  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"1","isStateless":false,"description":"ICMP path MTU","icmpOptions":{"type":3,"code":4}},
-  {"source":"10.0.0.0/16","sourceType":"CIDR_BLOCK","protocol":"1","isStateless":false,"description":"ICMP intra-VCN","icmpOptions":{"type":3}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"17","isStateless":false,"description":"WireGuard tunnel (default port)","udpOptions":{"destinationPortRange":{"min":51820,"max":51820}}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"17","isStateless":false,"description":"WireGuard tunnel (alternate port)","udpOptions":{"destinationPortRange":{"min":443,"max":443}}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"HTTP - Lets Encrypt validation + redirect","tcpOptions":{"destinationPortRange":{"min":80,"max":80}}},
@@ -227,36 +226,117 @@ cat > ingress.json <<'EOF'
 ]
 EOF
 
-oci network security-list update \
-  --security-list-id "$SL" \
-  --ingress-security-rules file://ingress.json \
-  --force
+SL="$SL" python3 - <<'PY'
+import json, os, subprocess, sys, time
+
+sl = os.environ.get("SL", "")
+if not sl.startswith("ocid1.securitylist."):
+    sys.exit("Run Paste 1 first: SL must start with ocid1.securitylist.")
+
+
+def oci(*args):
+    r = subprocess.run(["oci"] + list(args), stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, universal_newlines=True)
+    if r.returncode:
+        sys.exit("oci failed: " + (r.stderr or r.stdout).strip())
+    return json.loads(r.stdout) if r.stdout.strip() else {}
+
+
+def camel(x):  # get prints kebab-case keys, update wants camelCase
+    if isinstance(x, dict):
+        out = {}
+        for k, v in x.items():
+            if v is not None:
+                p = k.split("-")
+                out[p[0] + "".join(w.capitalize() for w in p[1:])] = camel(v)
+        return out
+    if isinstance(x, list):
+        return [camel(i) for i in x]
+    return x
+
+
+def spans(rules):  # port ranges the list already opens, per protocol
+    out = {"tcp": [], "udp": []}
+    for r in rules:
+        proto = str(r.get("protocol"))
+        for name in {"6": ["tcp"], "17": ["udp"], "all": ["tcp", "udp"]}.get(proto, []):
+            d = (r.get(name + "Options") or {}).get("destinationPortRange")
+            out[name].append((d["min"], d["max"]) if d else (1, 65535))
+    return out
+
+
+def label(w):
+    name = "TCP" if w["protocol"] == "6" else "UDP"
+    d = w["tcpOptions" if w["protocol"] == "6" else "udpOptions"]["destinationPortRange"]
+    return "%s %s" % (name, d["min"] if d["min"] == d["max"] else "%s-%s" % (d["min"], d["max"]))
+
+
+def is_missing(w, have):
+    name = "tcp" if w["protocol"] == "6" else "udp"
+    d = w[name + "Options"]["destinationPortRange"]
+    return any(not any(a <= n <= b for a, b in have[name])
+               for n in range(d["min"], d["max"] + 1))
+
+
+wanted = json.load(open("wanted.json"))
+got = oci("network", "security-list", "get", "--security-list-id", sl)
+etag = got.get("etag")
+rules = camel(got["data"]["ingress-security-rules"])
+have = spans(rules)
+if not any(a <= 22 <= b for a, b in have["tcp"]):
+    print("Warning: no SSH rule (TCP 22) in this list. Setup cannot run without one.")
+
+add = [w for w in wanted if is_missing(w, have)]
+if not add:
+    print("Nothing to add. The list has %d rules and every wanted port is open." % len(rules))
+    sys.exit(0)
+
+stamp = time.strftime("%Y%m%d-%H%M%S")
+backup = "ingress-backup-%s.json" % stamp
+json.dump(rules, open(backup, "w"), indent=1)
+json.dump(rules + add, open("ingress-merged.json", "w"), indent=1)
+cmd = ["network", "security-list", "update", "--security-list-id", sl,
+       "--ingress-security-rules", "file://ingress-merged.json", "--force"]
+if etag:
+    cmd += ["--if-match", etag]
+oci(*cmd)
+
+after = oci("network", "security-list", "get", "--security-list-id", sl)
+now = camel(after["data"]["ingress-security-rules"])
+still = [w for w in wanted if is_missing(w, spans(now))]
+for w in add:
+    print("Added: %s  %s" % (label(w), w["description"]))
+if still or len(now) != len(rules) + len(add):
+    sys.exit("Check failed: the list has %d rules, expected %d. Old list saved in %s"
+             % (len(now), len(rules) + len(add), backup))
+print("Added %d rules. The list went from %d to %d rules. Old list saved in %s"
+      % (len(add), len(rules), len(now), backup))
+PY
 ```
 
-Refresh the **Security rules** page and you should see 30 ingress rules.
+The paste ends with one of two lines:
+
+- `Added N rules` — it lists each new rule, then checks the list again. Press **Update Relay** in the console.
+- `Nothing to add` — your list already has every rule. It changed nothing.
+
+> **After every infra-TAK update, run the paste again, then press Update Relay.**
 
 > **Why two pastes?** Editing a long command in a terminal is miserable — the arrow keys scroll
 > through command history instead of moving the cursor, so a mis-paste is easier to start over than
 > to fix. Putting the OCID in `SL` on its own line means the big block never needs touching. (If you
 > do need to move around a line: **Ctrl+A** jumps to the start, **Ctrl+E** to the end.)
 
-> **⚠️ This REPLACES the ingress list, it doesn't append.** That's why the first three entries
-> re-state the SSH and ICMP rules Oracle created with the VCN. Don't trim them — dropping the SSH row
-> locks the console out of the relay and setup can never run.
+> **What the paste does and does not do.**
 >
-> `"protocol"` is the IP protocol number: **6** = TCP, **17** = UDP, **1** = ICMP. The port lives
+> - It never removes or changes a rule. Rules you added yourself stay.
+> - It leaves the SSH and ICMP rows that Oracle made with the VCN alone. If it finds no SSH rule (TCP 22), it warns you, because setup cannot run without one.
+> - If a port already has a rule, even one limited to some addresses, the paste leaves it alone.
+> - Before it changes anything, it saves the old list to `ingress-backup-<date>.json` in Cloud Shell.
+>   To go back, run `oci network security-list update --security-list-id "$SL" --ingress-security-rules file://ingress-backup-<date>.json --force`.
+> - Oracle accepts the change only if nobody else edited the list after the paste read it. If you see a `412` error, run the paste again.
+>
+> `"protocol"` is the IP protocol number: **6** = TCP, **17** = UDP. The port lives
 > inside `tcpOptions`/`udpOptions`, which is why this route can't hit the port-field trap below.
-
-> **Set your relay up before Dec 2026?** WebRTC video (MediaMTX "WebRTC over TCP" and CloudTAK
-> Go Live) needs **TCP and UDP 8189 and 8190**, and older versions of this guide didn't list them.
-> Re-run **Paste 2** above: it replaces the list, so it adds the four rules and keeps every other
-> rule. Then press **Update Relay** in the console. Until you do both, WebRTC over TCP fails behind
-> the relay.
-
-> **Set your relay up before Nov 2026?** Video from a map marker in CloudTAK needs **TCP 9997**, and
-> older versions of this guide didn't list it. Re-run **Paste 2** above: it replaces the list, so it
-> adds 9997 and keeps every other rule. Or add that one rule by hand
-> ([Opening one more port](#opening-one-more-port)). Then press **Update Relay** in the console.
 
 ### The manual way — Oracle's dialog
 
@@ -320,10 +400,9 @@ of the rules:
 > ⚠️ The same trap as in the manual way above: the port goes in **Destination** Port Range, never
 > Source. A rule with the port in Source looks right and drops everything.
 
-Prefer Cloud Shell? Add one line to the `ingress.json` block from the fast way, then run the
-`oci network security-list update` command again. It replaces the whole list with what's in the
-file, so keep every line that's already there. If Cloud Shell has lost `ingress.json`, paste the
-block again first.
+Prefer Cloud Shell? Rules you added by hand stay when you run the paste from the fast way again,
+because the paste only adds the rules that are missing. To add a port that is not in the step 3
+table, use the dialog above.
 
 **One thing to know before you open a port that is not in the step 3 table.** The relay carries
 only the ports in that table. Oracle's rule opens the door at Oracle's end, but the relay itself
