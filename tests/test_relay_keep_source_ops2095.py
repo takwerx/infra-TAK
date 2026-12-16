@@ -495,7 +495,7 @@ def test_script_writes_no_file_so_selinux_wireguard_t_cannot_stop_it(conf_ns):
     text = conf_ns['_CONN_RETURN_ROUTES_SCRIPT']
     code = '\n'.join(l for l in text.splitlines() if not l.lstrip().startswith('#'))
     targets = re.findall(r'(?<![<>&0-9])\d?>>?\s*(?!&)(\S+)', code)
-    assert all(t == '/dev/null' for t in targets), targets
+    assert all(t.rstrip(';') == '/dev/null' for t in targets), targets
     assert '/run/' not in code and 'STATE' not in code and 'touch ' not in code and 'tee ' not in code
 
 
