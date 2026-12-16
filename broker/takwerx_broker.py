@@ -1381,7 +1381,7 @@ def _gd_norm(path):
 # this equal to the code). Root scripts read them as data, never run them. Their
 # content check is W2 part 3.
 _GD_STATE_FILES = frozenset({
-    'server_identifier', 'guarddog.conf', 'known_hosts', 'diskio_email_off',
+    'server_identifier', 'guarddog.conf', 'known_hosts', 'mtx_known_hosts', 'diskio_email_off',
     'authentik_tasklog_purge_last.txt', '.metrics_collector_applied',
 })
 

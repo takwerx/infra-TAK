@@ -76,9 +76,11 @@
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         <input class="form-input" type="number" id="fw-port" min="1" max="65535" placeholder="Port" style="max-width:120px">
         <select class="form-input" id="fw-proto" style="max-width:100px"><option value="tcp">tcp</option><option value="udp">udp</option></select>
+        <input class="form-input" type="text" id="fw-comment" maxlength="60" placeholder="Comment (optional), e.g. Web dashboard" autocomplete="off" style="flex:1 1 220px;min-width:0">
         <button class="btn" type="button" id="fw-open-btn" onclick="fwOpenPort()">Open</button>
         <button class="btn" type="button" id="fw-close-btn" onclick="fwClosePort()" style="border-color:var(--yellow);color:var(--yellow)">Close</button>
       </div>
+      <p style="margin-top:8px;color:var(--text-dim);font-size:12px">The comment is optional. It shows next to the port in "Current Rules". Close ignores it.</p>
     </div>
   </details>
 

@@ -5083,9 +5083,87 @@ def _fw_backend():
             return 'firewalld'
     return 'firewalld' if have_fwd else ('ufw' if have_ufw else None)
 
-def _fw_allow(port, proto='tcp'):
+# ops #2175 (infra-TAK #1067): an optional label for a port the operator opens on the Firewall
+# page ("Web dashboard"). The label lives in infra-TAK's own settings (`firewall_port_labels`,
+# key "PORT/proto") on every OS, because firewalld has no port comments; on ufw the same text is
+# also passed to `ufw allow ... comment`. ASCII only, 60 characters at most, and it must start
+# with a letter, digit or "(" so ufw never reads it as an option.
+_FW_COMMENT_MAX = 60
+_FW_COMMENT_RE = re.compile(r'^[A-Za-z0-9(][A-Za-z0-9 _.,:()/-]*$')
+
+
+def _fw_clean_comment(raw):
+    """Return (ok, text_or_error). Empty or missing = (True, '')."""
+    if raw is None:
+        return True, ''
+    if not isinstance(raw, str):
+        return False, 'Comment must be text'
+    text = ' '.join(raw.split())
+    if not text:
+        return True, ''
+    if len(text) > _FW_COMMENT_MAX:
+        return False, f'Comment is too long (max {_FW_COMMENT_MAX} characters)'
+    if not _FW_COMMENT_RE.match(text):
+        return False, ('Comment may use letters, numbers, spaces and - _ . , : ( ) / only, '
+                       'and must start with a letter or number')
+    return True, text
+
+
+def _fw_label_key(port, proto):
+    return f"{int(port)}/{'udp' if str(proto).lower() == 'udp' else 'tcp'}"
+
+
+def _fw_labels_load():
+    labels = (load_settings() or {}).get('firewall_port_labels')
+    if not isinstance(labels, dict):
+        return {}
+    return {str(k): str(v) for k, v in labels.items() if isinstance(v, str) and v}
+
+
+def _fw_label_set(port, proto, text):
+    s = load_settings()
+    labels = s.get('firewall_port_labels')
+    labels = dict(labels) if isinstance(labels, dict) else {}
+    labels[_fw_label_key(port, proto)] = text
+    s['firewall_port_labels'] = labels
+    save_settings(s)
+
+
+def _fw_label_tokens(rules):
+    """Port tokens ("8080/tcp") that the rule rows still hold; a bare "8080" holds both."""
+    tokens = set()
+    for line in rules or []:
+        m = re.match(r'^\s*(?:\[\s*\d+\]\s+)?(\S+)', line or '')
+        if not m:
+            continue
+        tok = re.sub(r'\s*\(v6\)$', '', m.group(1).lower())
+        if re.fullmatch(r'\d+', tok):
+            tokens.update({tok + '/tcp', tok + '/udp'})
+        elif re.fullmatch(r'\d+/(tcp|udp)', tok):
+            tokens.add(tok)
+    return tokens
+
+
+def _fw_labels_prune(st):
+    """Drop labels whose rule is gone (after Close port or Delete rule). Only when the firewall
+    answered and is active: an inactive ufw lists no rules, which says nothing about its labels."""
+    if not isinstance(st, dict) or not st.get('supported') or not st.get('enabled'):
+        return
+    s = load_settings()
+    labels = s.get('firewall_port_labels')
+    if not isinstance(labels, dict) or not labels:
+        return
+    live = _fw_label_tokens(st.get('rules_numbered') or st.get('rules'))
+    kept = {k: v for k, v in labels.items() if k in live}
+    if kept != labels:
+        s['firewall_port_labels'] = kept
+        save_settings(s)
+
+
+def _fw_allow(port, proto='tcp', comment=None):
     """Open a port in the host firewall (ufw or firewalld). Returns (ok, msg).
-    No-op-safe (ok=True) when no firewall is installed."""
+    No-op-safe (ok=True) when no firewall is installed. `comment` (already cleaned by
+    _fw_clean_comment) is written as a native ufw comment; firewalld has none."""
     be = _fw_backend()
     if be is None:
         return True, 'no firewall present'
@@ -5099,8 +5177,10 @@ def _fw_allow(port, proto='tcp'):
             r = subprocess.run(_sudo_wrap(['firewall-cmd', '--reload']),
                                capture_output=True, text=True, timeout=20)
         else:
-            r = subprocess.run(_sudo_wrap(['ufw', 'allow', f'{port}/{proto}']),
-                               capture_output=True, text=True, timeout=20)
+            cmd = ['ufw', 'allow', f'{port}/{proto}']
+            if comment:
+                cmd += ['comment', comment]
+            r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=20)
     except Exception as e:
         return False, str(e)[:160]
     return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
@@ -5294,6 +5374,38 @@ def _fw_allow_from(source, port, proto='tcp'):
             r = subprocess.run(_sudo_wrap(['ufw', 'allow', 'from', str(source),
                                            'to', 'any', 'port', str(port), 'proto', proto]),
                                capture_output=True, text=True, timeout=20)
+    except Exception as e:
+        return False, str(e)[:160]
+    return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
+
+
+def _fw_remove_from(source, port, proto=None):
+    """Undo _fw_allow_from for one source. Also removes the older rule forms: ufw without
+    `proto` (what the Authentik hook wrote before ops #2206) and a firewalld rich rule in the
+    default zone. Removing a rule that is not there is not an error. (ok,msg); no-op-safe when
+    no firewall is present."""
+    be = _fw_backend()
+    if be is None:
+        return True, 'no firewall present'
+    port = int(port)
+    fam = 'ipv6' if ':' in str(source) else 'ipv4'
+    try:
+        if be == 'firewalld':
+            p = 'udp' if str(proto or 'tcp').lower() == 'udp' else 'tcp'
+            rule = (f'rule family="{fam}" source address="{source}" '
+                    f'port port="{port}" protocol="{p}" accept')
+            for zone in ([], ['--zone=public']):
+                subprocess.run(_sudo_wrap(['firewall-cmd'] + zone + ['--permanent',
+                                           f'--remove-rich-rule={rule}']),
+                               capture_output=True, text=True, timeout=20)
+            r = subprocess.run(_sudo_wrap(['firewall-cmd', '--reload']),
+                               capture_output=True, text=True, timeout=20)
+        else:
+            r = None
+            for p in ([str(proto).lower()] if proto else ['tcp', None]):
+                cmd = ['ufw', '--force', 'delete', 'allow', 'from', str(source),
+                       'to', 'any', 'port', str(port)] + (['proto', p] if p else [])
+                r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=20)
     except Exception as e:
         return False, str(e)[:160]
     return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
@@ -18021,6 +18133,51 @@ def _server_one_tls_step(s1, core_ip, db_password, log):
 TAK_DB_TLS_ROOTCERT_PATH = '/opt/tak/certs/files/takdb-root.crt'
 
 
+def _ensure_db_tls_rootcert(settings=None):
+    """ops #2254: make sure the pinned Server One root cert is on this core box's disk.
+
+    Returns 'none' (not a two_server core, or no captured cert: nothing to do), 'ok' (the
+    file already holds the pinned cert), 'written' (the file was missing or different and
+    this call wrote it) or 'failed' (could not write or read it back). Never raises.
+
+    Why it is its own function: the cert steps of a TAK Server deploy and of Rotate CA wipe
+    /opt/tak/certs/files, and takdb-root.crt lives in that folder. A TAK Server that starts
+    with sslRootCert pointing at the missing file cannot open its database pool, so 8443
+    never comes up (Rocky 9 two-server fresh install, where CoreConfig is seeded and stamped
+    before the cert step; Ubuntu stamps it after, so it never showed there)."""
+    try:
+        s = settings if settings is not None else load_settings()
+        cfg = _get_tak_deployment_config(s)
+        if cfg.get('mode') != 'two_server':
+            return 'none'
+        pem = (cfg.get('database', {}).get('ssl_root_cert_pem') or '').strip()
+        if not pem.startswith('-----BEGIN CERTIFICATE-----'):
+            return 'none'
+        # NB: _read_priv RAISES (BrokerError / CalledProcessError) when the path
+        # doesn't exist, which is ALWAYS true on the first run. "Cannot read" means
+        # "not present yet", never a reason to abort (test8 2026-07-25).
+        try:
+            existing = (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip()
+        except Exception:
+            existing = ''
+        if existing == pem:
+            return 'ok'
+        _makedirs_priv(os.path.dirname(TAK_DB_TLS_ROOTCERT_PATH))
+        _write_priv(TAK_DB_TLS_ROOTCERT_PATH, pem + '\n')
+        subprocess.run(_sudo_wrap(['chown', 'tak:tak', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
+        subprocess.run(_sudo_wrap(['chmod', '644', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
+        try:
+            if (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip() == pem:
+                return 'written'
+            print("DB TLS root cert: written but the file does not hold the pinned cert", flush=True)
+        except Exception as _ce:
+            print(f"DB TLS root cert: unreadable after write ({_ce})", flush=True)
+        return 'failed'
+    except Exception as e:
+        print(f"DB TLS root cert: could not ensure {TAK_DB_TLS_ROOTCERT_PATH} ({e})", flush=True)
+        return 'failed'
+
+
 def _coreconfig_db_tls_converge(cc, settings=None):
     """v10.1.9 W1: stamp the TAK-documented ssl attributes (CoreConfig.xsd <connection>:
     sslEnabled/sslMode/sslRootCert — TAK Server Config Guide Appendix D) onto the DB
@@ -18042,29 +18199,8 @@ def _coreconfig_db_tls_converge(cc, settings=None):
         s1_host = (cfg.get('server_one', {}).get('host') or '').strip()
         if not s1_host:
             return cc
-        pem = (cfg.get('database', {}).get('ssl_root_cert_pem') or '').strip()
-        stamp_ok = pem.startswith('-----BEGIN CERTIFICATE-----')
-        if stamp_ok:
-            # Materialize the pinned root cert (idempotent, tak-readable).
-            # NB: _read_priv RAISES (BrokerError / CalledProcessError) when the path
-            # doesn't exist — which is ALWAYS true on the first run. Treat "cannot
-            # read" as "not present yet", never as a reason to abort: swallowing it
-            # here is what made the stamp a silent no-op on every non-root box
-            # (caught live on test8 2026-07-25, first real run of this code).
-            try:
-                existing = (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip()
-            except Exception:
-                existing = ''
-            if existing != pem:
-                _makedirs_priv(os.path.dirname(TAK_DB_TLS_ROOTCERT_PATH))
-                _write_priv(TAK_DB_TLS_ROOTCERT_PATH, pem + '\n')
-                subprocess.run(_sudo_wrap(['chown', 'tak:tak', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
-                subprocess.run(_sudo_wrap(['chmod', '644', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
-                try:
-                    stamp_ok = (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip() == pem
-                except Exception as _ce:
-                    print(f"DB TLS converge: pinned cert unreadable after write ({_ce}) — not stamping", flush=True)
-                    stamp_ok = False
+        # Materialize the pinned root cert (idempotent, tak-readable); stamp only if it is verifiably there.
+        stamp_ok = _ensure_db_tls_rootcert(s) in ('ok', 'written')
 
         def _stamp(m):
             attrs, close = m.group(1), m.group(2)
@@ -18665,6 +18801,10 @@ def _migrate_split_db_tls_run(settle_s=90):
         if not cc_orig.strip():
             _p("could not read CoreConfig — will retry next boot")
             return 'retry'
+        # ops #2254: if the cert file was missing (a cert step wiped it) this writes it. TAK read
+        # CoreConfig at its start and could not open the pool, so it needs a restart even when
+        # CoreConfig itself does not change.
+        cert_res = _ensure_db_tls_rootcert(s)
         cc_new = _coreconfig_db_tls_converge(cc_orig, s)
         r_act = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'takserver']),
                                capture_output=True, text=True, timeout=15)
@@ -18684,6 +18824,9 @@ def _migrate_split_db_tls_run(settle_s=90):
         elif 'sslEnabled="true"' not in cc_orig:
             _p("no CoreConfig change and no ssl attrs present — will retry next boot")
             return 'retry'
+        elif cert_res == 'written':
+            _p("pinned root cert was missing on disk (written now) — restarting takserver so it opens the TLS pool")
+            subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, timeout=180)
 
         # Verify the live link is actually TLS (TAK's pool comes up over ~1-3 min).
         q = ('sudo -u postgres psql -tAc "SELECT (bool_or(s.ssl))::text || \'/\' || count(*)::text '
@@ -25254,6 +25397,84 @@ def _emailrelay_ensure_hardening(settings=None):
         return None
 
 
+def _emailrelay_port25_open(nets, plog=None):
+    """ops #2206: let each Docker network in `nets` (and only those) reach Postfix on port 25,
+    then take the old rule for all of 172.16.0.0/12 away. The new rules go in first, so mail
+    from Authentik is never without a rule; if one cannot be added the old rule stays.
+    Returns True when the old rule is gone or was never needed. Never raises."""
+    plog = plog or (lambda m: None)
+    try:
+        if not nets or _fw_backend() is None:
+            return False
+        all_ok = True
+        for n in nets:
+            ok, msg = _fw_allow_from(n, 25, 'tcp')
+            if not ok:
+                all_ok = False
+                plog(f'⚠ could not open port 25 for Docker network {n}: {(msg or "").strip()[:120]}')
+        old = mod_registry.emailrelay.OLD_DOCKER_RANGE
+        if all_ok and old not in nets:
+            _fw_remove_from(old, 25)
+            plog('✓ Port 25 is open to this box\'s Docker networks only')
+        return all_ok
+    except Exception as e:
+        plog(f'⚠ port 25 firewall skipped: {str(e)[:120]}')
+        return False
+
+
+def _emailrelay_port25_close():
+    """Uninstall: remove the port 25 rules for the Docker networks (and the old /12 rule).
+    Best effort; never raises."""
+    try:
+        if _fw_backend() is None:
+            return
+        old = mod_registry.emailrelay.OLD_DOCKER_RANGE
+        for n in list(mod_registry.emailrelay.docker_subnets(_MODULE_CTX)) + [old]:
+            _fw_remove_from(n, 25, None if n == old else 'tcp')
+    except Exception:
+        pass
+
+
+def _emailrelay_ensure_docker_networks(settings=None):
+    """ops #2206: a relay deployed before this fix trusts all of 172.16.0.0/12, in main.cf and
+    (with Authentik) in the port 25 firewall rule. Narrow both to the Docker networks on this
+    box. Idempotent, at every console start; no-op without a relay. Best effort: never fails
+    the caller. Docker silent: nothing changes."""
+    try:
+        settings = settings if settings is not None else load_settings()
+        if not settings.get('email_relay'):
+            return None
+        if subprocess.run(['which', 'postfix'], capture_output=True, timeout=10).returncode != 0:
+            return None
+        say = lambda m: print(f"[emailrelay] {m}", flush=True)
+        nets = mod_registry.emailrelay.ensure_docker_networks(_MODULE_CTX, say)
+        if os.path.exists(os.path.expanduser('~/authentik/docker-compose.yml')):
+            _emailrelay_port25_open(mod_registry.emailrelay.docker_subnets(_MODULE_CTX), say)
+        return nets
+    except Exception as e:
+        print(f"[emailrelay] Docker networks skipped: {e}", flush=True)
+        return None
+
+
+def _emailrelay_ensure_docker_networks_when_ready(wait_s=180):
+    """ops #2206: _post_update_auto_deploy() runs at import, before _MODULE_CTX and the module
+    registry exist (the same-version branch returns right there). The refresh needs both, so wait
+    for `_registry_loaded` (set when mod_registry.load_all returns), then run it once. Gives up
+    quietly after wait_s. Meant for a daemon thread; never raises."""
+    try:
+        waited = 0
+        while '_registry_loaded' not in globals():
+            if waited >= wait_s:
+                print("[emailrelay] Docker networks skipped: the module registry did not load in time", flush=True)
+                return None
+            time.sleep(2)
+            waited += 2
+        return _emailrelay_ensure_docker_networks()
+    except Exception as e:
+        print(f"[emailrelay] Docker networks skipped: {e}", flush=True)
+        return None
+
+
 def _emailrelay_sync_root_alias(settings=None):
     """GH #667: point the host's mail for root at Guard Dog's alert address (else the relay
     From address). Best effort: a failure here never fails the caller's save or update."""
@@ -26802,7 +27023,9 @@ def firewall_preflight_api(module_key):
 @app.route('/api/firewall/status')
 @login_required
 def firewall_status_api():
-    return jsonify(_firewall_status_local())
+    st = _firewall_status_local()
+    st['labels'] = _fw_labels_load()   # ops #2175: operator labels, shown next to each rule
+    return jsonify(st)
 
 
 @app.route('/api/firewall/open-port', methods=['POST'])
@@ -26815,14 +27038,19 @@ def firewall_open_port_api():
         return jsonify({'success': False, 'error': 'Invalid port (1-65535 required)'}), 400
     if proto not in ('tcp', 'udp'):
         return jsonify({'success': False, 'error': 'Protocol must be tcp or udp'}), 400
+    ok_c, comment = _fw_clean_comment(data.get('comment'))
+    if not ok_c:
+        return jsonify({'success': False, 'error': comment}), 400
     st = _firewall_status_local()
     if not st.get('supported'):
         return jsonify({'success': False, 'error': st.get('error') or 'No supported firewall (UFW/firewalld) available'}), 400
     try:
-        ok, msg = _fw_allow(port, proto)
+        ok, msg = _fw_allow(port, proto, comment=comment or None)
         st2 = _firewall_status_local()
         if not ok:
             return jsonify({'success': False, 'error': (msg or 'firewall command failed')[:160], 'status': st2}), 500
+        if comment:
+            _fw_label_set(port, proto, comment)
         return jsonify({'success': True, 'message': f'Opened {port}/{proto}', 'status': st2})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
@@ -26846,6 +27074,7 @@ def firewall_close_port_api():
         st2 = _firewall_status_local()
         if not ok:
             return jsonify({'success': False, 'error': (msg or 'firewall command failed')[:160], 'status': st2}), 500
+        _fw_labels_prune(st2)
         return jsonify({'success': True, 'message': f'Closed {port}/{proto}', 'status': st2})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
@@ -26932,6 +27161,7 @@ def firewall_delete_rule_api():
             # v10.0.5 non-root: literal `sudo ufw` failed (not in sudoers) — route via broker shim.
             subprocess.run(_sudo_wrap(['ufw', '--force', 'delete', str(number)]), capture_output=True, text=True, timeout=12)
         st2 = _firewall_status_local()
+        _fw_labels_prune(st2)
         return jsonify({'success': True, 'message': f'Deleted rule #{number}', 'status': st2})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
@@ -55671,7 +55901,6 @@ def _takportal_write_settings_json(settings_json, plog=None):
         return False, str(e)[:300]
 
 
-_POSTFIX_DOCKER_SRC = '172.16.0.0/12'   # every Docker bridge subnet; never the internet
 _POSTFIX_MAIN_CF = '/etc/postfix/main.cf'
 
 
@@ -55681,33 +55910,38 @@ def _ensure_host_postfix_open_to_docker(plog=None):
     networks, and the firewall must let them reach port 25. The Email Relay deploy sets the
     first two; the firewall rule only came from the Authentik SMTP step, so a box with no
     local Authentik (remote Authentik, or none) had port 25 closed to the portal container.
-    Idempotent and best-effort: opens port 25 to Docker bridge sources only, changes
-    main.cf only when it lacks the Docker network, and never raises. Returns True when
-    nothing was left undone."""
+    ops #2206: "the Docker networks" are the bridge subnets that exist on this box now (the
+    portal's own network included), never the whole 172.16.0.0/12 range. Idempotent and
+    best-effort: changes main.cf only when its trust list differs, never raises. Docker
+    silent: nothing is changed and False comes back. Returns True when nothing was left
+    undone."""
     _log = plog or (lambda m: print(m, flush=True))
     ok = True
     try:
+        nets = mod_registry.emailrelay.docker_subnets(_MODULE_CTX)
+        if not nets:
+            _log("  Postfix: Docker gave no network list, so the mail trust list and port 25 are unchanged")
+            return False
         main_cf_path = _POSTFIX_MAIN_CF
         if os.path.exists(main_cf_path):
             with open(main_cf_path) as f:
                 mc = f.read()
-            if _POSTFIX_DOCKER_SRC not in mc:
-                mc = re.sub(r'^\s*mynetworks\s*=.*$', '', mc, flags=re.MULTILINE)
-                mc = mc.rstrip() + '\nmynetworks = 127.0.0.0/8 [::1]/128 ' + _POSTFIX_DOCKER_SRC + '\n'
-                if re.search(r'^\s*inet_interfaces\s*=\s*(localhost|loopback-only)', mc, flags=re.MULTILINE):
-                    mc = re.sub(r'^\s*inet_interfaces\s*=.*$', 'inet_interfaces = all', mc, flags=re.MULTILINE)
-                elif not re.search(r'^\s*inet_interfaces\s*=', mc, flags=re.MULTILINE):
-                    mc += 'inet_interfaces = all\n'
+            mc, changed = mod_registry.emailrelay.set_mynetworks(mc, nets)
+            if re.search(r'^\s*inet_interfaces\s*=\s*(localhost|loopback-only)', mc, flags=re.MULTILINE):
+                mc = re.sub(r'^\s*inet_interfaces\s*=.*$', 'inet_interfaces = all', mc, flags=re.MULTILINE)
+                changed = True
+            elif not re.search(r'^\s*inet_interfaces\s*=', mc, flags=re.MULTILINE):
+                mc += 'inet_interfaces = all\n'
+                changed = True
+            if changed:
                 _write_priv(main_cf_path, mc)
                 subprocess.run(_sudo_wrap(['systemctl', 'restart', 'postfix']),
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
-                _log("  Postfix: now trusts the Docker networks")
-        # Both backends take the same call; a rule that already exists is not added twice
-        # (ufw skips it, firewalld says ALREADY_ENABLED). No firewall present: a no-op.
+                _log("  Postfix: now trusts this box's Docker networks")
+        # One rule per Docker network (ufw skips a rule that exists, firewalld says
+        # ALREADY_ENABLED); the old wide rule goes once the new ones are in. No firewall: a no-op.
         if _fw_backend() is not None:
-            ok, msg = _fw_allow_from(_POSTFIX_DOCKER_SRC, 25)
-            if not ok:
-                _log(f"  firewall: could not allow Docker networks to port 25: {(msg or '').strip()[:120]}")
+            ok = _emailrelay_port25_open(nets, _log)
     except Exception as e:
         _log(f"  host Postfix open-to-Docker check error (non-fatal): {e}")
         ok = False
@@ -59326,6 +59560,54 @@ def _mediamtx_converge_remote_custom_tls(plog=None):
         return f'failed: {_e}'
 
 
+_MTX_KNOWN_HOSTS = '/opt/tak-guarddog/mtx_known_hosts'
+
+
+def _mtx_known_hosts_name(host, port):
+    """How ssh names a host in known_hosts: the plain name on port 22, [name]:port otherwise."""
+    return str(host) if int(port) == 22 else '[%s]:%d' % (host, int(port))
+
+
+def _mediamtx_record_host_key(host, port, plog=None):
+    """ops #2206: record the remote MediaMTX host's SSH key for the daily cert sync. That sync
+    runs as root and sends the private key of the stream certificate, so it only talks to the
+    host whose key it holds here (mediamtx-cert-sync.sh, StrictHostKeyChecking=yes, in a file
+    of its own). The key is the one the console itself saw when it deployed to the host (its
+    known_hosts); only when the console has none, the host is asked now. Safe to call again:
+    the file is only written when it changes. Returns True when the file holds the host's key."""
+    _log = plog or (lambda m: print(m, flush=True))
+    try:
+        name = _mtx_known_hosts_name(host, port)
+        lines = []
+        r = subprocess.run(['ssh-keygen', '-F', name], capture_output=True, text=True, timeout=15)
+        if r.returncode == 0:
+            lines = [l for l in r.stdout.splitlines() if l.strip() and not l.startswith('#')]
+        if not lines:
+            r = subprocess.run(['ssh-keyscan', '-T', '10', '-p', str(int(port)), '-t',
+                                'ed25519,ecdsa,rsa', '--', str(host)],
+                               capture_output=True, text=True, timeout=40)
+            lines = [l for l in (r.stdout or '').splitlines() if l.strip() and not l.startswith('#')]
+        if not lines:
+            _log(f'⚠ MediaMTX host key not recorded: no key from {host}. The daily certificate sync '
+                 'will log that it needs one.')
+            return False
+        content = '\n'.join(lines) + '\n'
+        try:
+            if _read_priv(_MTX_KNOWN_HOSTS) == content:
+                return True
+        except Exception:
+            pass
+        _write_priv(_MTX_KNOWN_HOSTS, content, perm=0o600)
+        _log(f'✓ MediaMTX host key recorded for the daily certificate sync ({name})')
+        return True
+    except Exception as _e:
+        try:
+            _log(f'⚠ MediaMTX host key not recorded (non-fatal): {str(_e)[:200]}')
+        except Exception:
+            pass
+        return False
+
+
 def _mediamtx_remote_cert_sync_install(deploy_cfg, host, mtx_domain, plog):
     """Install the daily sync of Caddy's stream certificate to the remote MediaMTX host: the
     Guard Dog script (mediamtx-cert-sync.sh, filled in with the host and the SSH login) and its
@@ -59345,6 +59627,9 @@ def _mediamtx_remote_cert_sync_install(deploy_cfg, host, mtx_domain, plog):
     # in Caddy's store itself (it used to get both paths from here, so a console
     # foothold could make root send any file to any host).
     _makedirs_priv('/opt/tak-guarddog', exist_ok=True)
+    # ops #2206: the sync only talks to the host key recorded here (never fatal: the sync
+    # logs that it has no key, and the console records it again at its next start).
+    _mediamtx_record_host_key(host, ssh_port, plog)
     try:
         _gd_install_script('mediamtx-cert-sync.sh', _gd_template('mediamtx-cert-sync.sh'), {
             'MTX_DOMAIN_PLACEHOLDER': mtx_domain,
@@ -59398,6 +59683,10 @@ def _mediamtx_remote_back_to_automatic(plog=None, wait_s=120, install_missing=Fa
                                     capture_output=True, text=True, timeout=15).returncode == 0
             if was_on:
                 return 'skipped: the daily sync is already on'
+            try:
+                _mediamtx_record_host_key(host, int((cfg.get('remote') or {}).get('ssh_port', 22)), _log)
+            except Exception:
+                pass
             if not _mediamtx_cert_sync_timer(True):
                 return 'failed: could not turn the daily sync on'
         base = _caddy_acme_cert_base(name)
@@ -64871,6 +65160,105 @@ def _cloudtak_refresh_override(plog=None):
     return True, 'CloudTAK api container recreated with the new override'
 
 
+# ops #2266: Go Live's ICE port follows the stand-alone MediaMTX's WebRTC switch while the console runs.
+# The split (ops #2123): the stand-alone MediaMTX keeps host port 8189, and CloudTAK's media container
+# carries Go Live's ICE media on 8190 while mediamtx.yml says `webrtc: yes`. The override was only rebuilt
+# on a console start or a CloudTAK Update, so switching WebRTC on in the MediaMTX editor left Go Live on
+# 8189: MediaMTX crash-looped (`listen udp :8189: bind: address already in use`) and every stream
+# stopped. The MediaMTX editor (mediamtx-installer PR #139, #140) now asks with a signal file (see
+# _cloudtak_standalone_webrtc_on), keeps MediaMTX running, and waits up to 90 s for 8189 to be free
+# before it writes `webrtc: yes` and restarts MediaMTX. This watch frees it.
+CLOUDTAK_ICE_WATCH_INTERVAL = 10      # seconds between looks (a file read and a regex each)
+CLOUDTAK_ICE_WATCH_RETRY = 120        # seconds to wait after a move that did not land
+_cloudtak_ice_watch_started = False
+
+
+def _cloudtak_override_ice_port(override_text):
+    """Host port of Go Live's ICE media in the override's media block (8189 or 8190), or None when the
+    override publishes none (no Go Live: older CloudTAK, no video name, remote CloudTAK)."""
+    block = _cloudtak_override_service_block(override_text, 'media')
+    m = re.search(r'(?m)^\s*- "(\d+):\1/udp"\s*$', block)
+    return int(m.group(1)) if m else None
+
+
+def _cloudtak_ice_move_due(settings, override_text):
+    """The ICE port Go Live must move to now, or None when the override already uses the right one or
+    the move is not this box's to make. Cheap checks first: the watch runs every 10 s."""
+    have = _cloudtak_override_ice_port(override_text)
+    if have is None:
+        return None
+    want = _cloudtak_webrtc_ice_port()
+    if want == have:
+        return None
+    try:
+        if (_get_cloudtak_deployment_config(settings).get('target_mode') or '').strip().lower() == 'remote':
+            return None
+    except Exception:
+        return None
+    if not _cloudtak_webrtc_wanted(settings):
+        return None
+    return want
+
+
+def _cloudtak_ice_watch_tick(log=None):
+    """One look: move Go Live's ICE port when the stand-alone MediaMTX's WebRTC switch changed.
+    Returns 'idle', 'busy', 'moved' or 'failed'. Never raises."""
+    _log = log or (lambda m: print(f"[cloudtak-ice-watch] {m}", flush=True))
+    try:
+        override_path = os.path.join(os.path.expanduser('~/CloudTAK'), 'docker-compose.override.yml')
+        if not os.path.exists(override_path):
+            return 'idle'
+        with open(override_path) as f:
+            text = f.read()
+        if _cloudtak_override_ice_port(text) in (None, _cloudtak_webrtc_ice_port()):
+            return 'idle'
+        settings = load_settings()
+        want = _cloudtak_ice_move_due(settings, text)
+        if want is None:
+            return 'idle'
+        if _module_hands_off('cloudtak', settings):
+            return 'idle'
+        busy = _console_busy_reason()
+        if busy:
+            return 'busy'
+        _log(f"stand-alone MediaMTX WebRTC is {'on' if want != CLOUDTAK_WEBRTC_ICE_PORT else 'off'}: "
+             f"moving CloudTAK Go Live's ICE media to port {want}")
+        _changed, msg = _cloudtak_refresh_override(_log)
+        with open(override_path) as f:
+            if _cloudtak_override_ice_port(f.read()) != want:
+                _log(f"⚠ Go Live's ICE port did not move: {msg}")
+                return 'failed'
+        if 'failed' in str(msg):
+            _log(f"⚠ {msg}")
+            return 'failed'
+        _cloudtak_open_stream_ports(_log)
+        _log(f"✓ Go Live's ICE media is on port {want}; port "
+             f"{CLOUDTAK_WEBRTC_ICE_PORT if want != CLOUDTAK_WEBRTC_ICE_PORT else CLOUDTAK_WEBRTC_ICE_PORT_ALT} is free")
+        return 'moved'
+    except Exception as e:
+        _log(f"⚠ watch error (non-fatal): {e}")
+        return 'failed'
+
+
+def _cloudtak_ice_watch_loop():
+    import time as _wt
+    _wt.sleep(30)   # console start already converges the override; let it finish
+    retry_at = 0.0
+    while True:
+        if _wt.time() >= retry_at and _cloudtak_ice_watch_tick() == 'failed':
+            retry_at = _wt.time() + CLOUDTAK_ICE_WATCH_RETRY
+        _wt.sleep(CLOUDTAK_ICE_WATCH_INTERVAL)
+
+
+def _start_cloudtak_ice_watch():
+    """Start the Go Live ICE-port watch (ops #2266). Idempotent, once per process."""
+    global _cloudtak_ice_watch_started
+    if _cloudtak_ice_watch_started:
+        return
+    _cloudtak_ice_watch_started = True
+    threading.Thread(target=_cloudtak_ice_watch_loop, daemon=True, name='cloudtak-ice-watch').start()
+
+
 # --- CloudTAK embedded-MediaMTX (cloudtak-media) self-heal scripts (v0.9.48) ----
 # Run INSIDE the cloudtak-media container via `docker exec -i … sh` (stdin-piped, so
 # no host/remote quoting concerns). THREE fixes, healed together with one restart:
@@ -65094,13 +65482,26 @@ def _cloudtak_go_live_needs_domain(settings, cloudtak_dir=None):
         return False
 
 
-def _cloudtak_standalone_webrtc_on():
-    """True when the stand-alone MediaMTX on this box serves WebRTC (`webrtc: yes` in its yml). It then holds
-    host port 8189 (tcp and udp), so the media container must carry its ICE media on another port. Never raises;
-    an unreadable or missing file counts as off."""
+def _cloudtak_standalone_webrtc_on(now=None):
+    """True when the stand-alone MediaMTX on this box serves WebRTC (`webrtc: yes` in its yml), or is about to.
+    It then holds host port 8189 (tcp and udp), so the media container must carry its ICE media on another port.
+    ops #2266: the MediaMTX editor (mediamtx-installer PR #140) asks first with a signal file next to the yml,
+    `mediamtx-webrtc-wanted`, and writes `webrtc: yes` only once 8189 is free: MediaMTX reloads its yml by
+    itself, so the flag in the yml while Go Live held 8189 made it exit and stopped every stream. The editor
+    removes the file when the flag is in the yml or the switch failed; a file older than 5 minutes is left
+    from an editor that stopped mid-switch and counts as off. Never raises; an unreadable or missing file
+    counts as off."""
     try:
         with open(CLOUDTAK_STANDALONE_MEDIAMTX_YML) as f:
-            return bool(re.search(r'(?m)^webrtc:\s*(yes|true)\b', f.read()))
+            if re.search(r'(?m)^webrtc:\s*(yes|true)\b', f.read()):
+                return True
+    except Exception:
+        pass
+    try:
+        import time as _t
+        wanted = os.path.join(os.path.dirname(CLOUDTAK_STANDALONE_MEDIAMTX_YML), 'mediamtx-webrtc-wanted')
+        age = (_t.time() if now is None else now) - os.path.getmtime(wanted)
+        return -60 <= age <= 300
     except Exception:
         return False
 
@@ -75690,6 +76091,7 @@ services:
         f.write(override_content)
 
     main_cf_path = '/etc/postfix/main.cf'
+    _ak_nets = []
     if os.path.exists(main_cf_path):
         with open(main_cf_path) as f:
             mc = f.read()
@@ -75703,12 +76105,14 @@ services:
                 mc = mc.rstrip() + '\n'
             mc += 'inet_interfaces = all\n'
             changed = True
-        if '172.16.0.0/12' not in mc:
-            mc = _re.sub(r'^\s*mynetworks\s*=.*$', '', mc, flags=_re.MULTILINE)
-            if mc.strip() and not mc.endswith('\n\n'):
-                mc = mc.rstrip() + '\n'
-            mc += 'mynetworks = 127.0.0.0/8 [::1]/128 172.16.0.0/12\n'
-            changed = True
+        # ops #2206: trust this box plus the Docker networks that exist now, never the whole
+        # private Docker range. Docker silent: leave the line as it is.
+        _ak_nets = mod_registry.emailrelay.docker_subnets(_MODULE_CTX)
+        if _ak_nets:
+            mc, _nets_changed = mod_registry.emailrelay.set_mynetworks(mc, _ak_nets)
+            changed = changed or _nets_changed
+        else:
+            _log("  ⚠ Docker gave no network list: the mail trust list is unchanged")
         if changed:
             _write_priv(main_cf_path, mc)   # v10.0.5 non-root: /etc/postfix/main.cf is root-owned
             subprocess.run(_sudo_wrap(['systemctl', 'restart', 'postfix']), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
@@ -75716,16 +76120,14 @@ services:
     # Allow Docker networks to reach host port 25 (Authentik worker → Postfix).
     # v10.0.5: pick the backend via _fw_backend() — the broker shims BOTH ufw and
     # firewall-cmd onto PATH, so `which` is poisoned and mis-detects on RHEL.
+    # ops #2206: one rule per Docker network that exists, not the whole private range; the old
+    # wide rule of an earlier deploy goes once the new ones are in.
     _be25 = _fw_backend()
-    if _be25 == 'ufw':
-        subprocess.run(_sudo_wrap(['ufw', 'allow', 'from', '172.16.0.0/12', 'to', 'any', 'port', '25']), capture_output=True)
-        subprocess.run(_sudo_wrap(['ufw', 'reload']), capture_output=True)
-        _log("  UFW: allowed Docker networks → port 25")
-    elif _be25 == 'firewalld':
-        subprocess.run(
-            _sudo_wrap(['firewall-cmd', '--permanent', '--add-rich-rule=rule family="ipv4" source address="172.16.0.0/12" port port="25" protocol="tcp" accept']), capture_output=True)
-        subprocess.run(_sudo_wrap(['firewall-cmd', '--reload']), capture_output=True)
-        _log("  firewalld: allowed Docker networks → port 25")
+    if _be25 is not None and _ak_nets:
+        if _emailrelay_port25_open(_ak_nets, _log):
+            _log(f"  {_be25}: allowed this box's Docker networks → port 25")
+        if _be25 == 'ufw':
+            subprocess.run(_sudo_wrap(['ufw', 'reload']), capture_output=True)
 
     # Recreate ONLY server + worker (they read the SMTP env). Recreating the whole
     # stack with --force-recreate races the LDAP outpost — which was just recreated
@@ -86685,7 +87087,7 @@ entries:
     image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
     shm_size: 256m
-    command: postgres -c max_connections=2000 -c shared_buffers=12GB -c effective_cache_size=36GB -c work_mem=16MB -c maintenance_work_mem=2GB -c wal_buffers=64MB -c max_wal_size=4GB -c statement_timeout=120s -c idle_session_timeout=300s -c idle_in_transaction_session_timeout=300s -c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=6 -c jit=off
+    command: postgres -c max_connections=2000 -c shared_buffers=12GB -c effective_cache_size=36GB -c work_mem=16MB -c maintenance_work_mem=2GB -c wal_buffers=64MB -c max_wal_size=4GB -c statement_timeout=120s -c idle_session_timeout=300s -c idle_in_transaction_session_timeout=1800s -c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=6 -c jit=off
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -d $${POSTGRES_DB} -U $${POSTGRES_USER}"]
       start_period: 20s
@@ -91248,7 +91650,14 @@ def _authentik_pgbouncer_pg_activity_breakdown(timeout_s=6):
 #   max_wal_size=4GB          Checkpoint spacing. Was 1 GB.
 #   statement_timeout=120s    Authentik long-poll-tolerant.
 #   idle_session_timeout=300s Reap async-thread leaks; v0.9.23 default.
-#   idle_in_transaction_*=300s Christian Elsen production value.
+#   idle_in_transaction_*=1800s Authentik's startup (migrations + system checks)
+#                             holds ONE transaction open while it works. On a slow
+#                             or CPU-starved host that takes over 5 min; at 300s
+#                             Postgres killed it, gunicorn exited, Docker restarted
+#                             it into the same failure (ops #2270, infra-TAK #1101;
+#                             30s did the same on slow disks, v0.8.8). 30 min is the
+#                             value the reporter verified. Leaked idle-in-tx sessions
+#                             are cleared by the watchdog (stale > 30 s), not by this.
 #   tcp_keepalives_*          Keep LISTEN sockets alive across NAT/idle.
 _AUTHENTIK_PG_COMMAND_ENTERPRISE = (
     'postgres'
@@ -91261,7 +91670,7 @@ _AUTHENTIK_PG_COMMAND_ENTERPRISE = (
     ' -c max_wal_size=4GB'
     ' -c statement_timeout=120s'
     ' -c idle_session_timeout=300s'
-    ' -c idle_in_transaction_session_timeout=300s'
+    ' -c idle_in_transaction_session_timeout=1800s'
     ' -c tcp_keepalives_idle=60'
     ' -c tcp_keepalives_interval=10'
     ' -c tcp_keepalives_count=6'
@@ -91274,12 +91683,16 @@ _AUTHENTIK_PG_COMMAND_ENTERPRISE = (
 _AUTHENTIK_PG_COMMAND_TAIL = (
     ' -c statement_timeout=120s'
     ' -c idle_session_timeout=300s'
-    ' -c idle_in_transaction_session_timeout=300s'
+    ' -c idle_in_transaction_session_timeout=1800s'
     ' -c tcp_keepalives_idle=60'
     ' -c tcp_keepalives_interval=10'
     ' -c tcp_keepalives_count=6'
     ' -c jit=off'
 )
+
+# The idle_in_transaction_session_timeout value (seconds) the two commands above carry.
+# The drift check and the runtime probe compare against this; a test keeps all three equal.
+_AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S = 1800
 
 
 def _authentik_pg_tuning_summary(cmd):
@@ -99889,7 +100302,8 @@ def _authentik_verify_runtime_config(plog):
     # v0.8.8 probe: Postgres idle_in_transaction_session_timeout. If this is still 30s
     # the server WILL crash-loop on slow-disk migration (1795 IOPS box on ssdnodes
     # exhibited this on Apr 30 2026 — Django startup migrations >30s in idle-in-tx).
-    # 300s gives slow disks ~10x headroom while still bounding zombie idle-in-tx sessions.
+    # 300s gave slow disks ~10x headroom, but a CPU-starved host needs over 5 min (ops #2270,
+    # infra-TAK #1101), so the fleet value is now _AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S (1800s).
     try:
         r3 = subprocess.run(
             _sudo_wrap(['docker', 'exec', 'authentik-postgresql-1', 'psql', '-U', 'authentik', '-d', 'authentik', '-tAc', 'SHOW idle_in_transaction_session_timeout;']), capture_output=True, text=True, timeout=10
@@ -99903,15 +100317,15 @@ def _authentik_verify_runtime_config(plog):
                 n = int(mm.group(1))
                 unit = (mm.group(2) or 's').lower()
                 ms_actual = n if unit == 'ms' else (n * 1000 if unit == 's' else n * 60000)
-        ms_expected = 300_000
+        ms_expected = _AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S * 1000
         results['pg.idle_in_transaction_session_timeout'] = {
-            'expected': '300s',
+            'expected': f'{_AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S}s',
             'actual': raw or '?',
             'pass': ms_actual == ms_expected
         }
     except Exception as _e:
         results['pg.idle_in_transaction_session_timeout'] = {
-            'expected': '300s', 'actual': '?', 'pass': False, 'error': str(_e)[:100]
+            'expected': f'{_AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S}s', 'actual': '?', 'pass': False, 'error': str(_e)[:100]
         }
 
     # v0.8.9 probe: trusted_proxy_cidrs. If Authentik is still recording 172.18.0.1
@@ -100368,6 +100782,11 @@ def _authentik_fix_pg_idle_timeout(plog):
     """v0.8.8: Bump idle_in_transaction_session_timeout from 30s to 300s and
     unstick any in-flight crash loop caused by the old value.
 
+    ops #2270 (infra-TAK #1101): the target is now _AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S
+    (1800s). A CPU-starved host holds Authentik's startup transaction open for over 5 min,
+    so 300s crash-looped it the same way 30s did on slow disks. Everything below that says
+    300s for this setting means that constant; any other value is drift and is rewritten.
+
     Apr 30 2026 discovery on the same slow-disk ssdnodes box that surfaced the
     LDAP flow recursion bug: after the recursion was fixed, the Authentik server
     started crash-looping with `psycopg.errors.IdleInTransactionSessionTimeout:
@@ -100396,7 +100815,7 @@ def _authentik_fix_pg_idle_timeout(plog):
          fix: server + worker only, LDAP outpost untouched.
       4. Audits outcome to `settings.authentik_pg_idle_timeout_fix`.
 
-    Idempotent: returns False on already-300s boxes (every startup after first).
+    Idempotent: returns False on boxes already at the target (every startup after first).
     Returns True if the bump was applied.
     """
     ak_dir = os.path.expanduser('~/authentik')
@@ -100435,14 +100854,15 @@ def _authentik_fix_pg_idle_timeout(plog):
     _is_match = re.search(r'idle_session_timeout=(\d+)s', compose_content)
     _is_current = int(_is_match.group(1)) if _is_match else None
     _is_ok = _is_current == 300
-    if current == 300 and not _mc_drift and _st_ok and _is_ok:
-        plog(f"  pg idle timeout: {_tier_lbl} tuning current ({_authentik_pg_tuning_summary(_tier_cmd)}, idle_in_transaction=300s, statement_timeout=120s, idle_session_timeout=300s) (idempotent — no-op)")
+    _it_want = _AUTHENTIK_PG_IDLE_IN_TX_TIMEOUT_S
+    if current == _it_want and not _mc_drift and _st_ok and _is_ok:
+        plog(f"  pg idle timeout: {_tier_lbl} tuning current ({_authentik_pg_tuning_summary(_tier_cmd)}, idle_in_transaction={_it_want}s, statement_timeout=120s, idle_session_timeout=300s) (idempotent — no-op)")
         try:
             s = load_settings()
             cfg = s.get('authentik_pg_idle_timeout_fix') or {}
             cfg['last_check_utc'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
             cfg['last_outcome'] = 'idempotent-noop'
-            cfg['last_value'] = '300s'
+            cfg['last_value'] = f'{_it_want}s'
             cfg['last_max_conn'] = _mc_current or '?'
             s['authentik_pg_idle_timeout_fix'] = cfg
             save_settings(s)
@@ -100451,8 +100871,8 @@ def _authentik_fix_pg_idle_timeout(plog):
         return False
 
     _drift_parts = []
-    if current != 300:
-        _drift_parts.append(f"idle_in_transaction_session_timeout={current}s→300s")
+    if current != _it_want:
+        _drift_parts.append(f"idle_in_transaction_session_timeout={current}s→{_it_want}s")
     if _mc_drift:
         _drift_parts.append(f"max_connections={_mc_current}→{_mc_want} ({_tier_lbl})")
     if not _st_ok:
@@ -100605,7 +101025,7 @@ def _authentik_fix_pg_idle_timeout(plog):
         cfg['last_check_utc'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
         cfg['last_outcome'] = 'fixed' if (restart_ok and verify_ok) else ('fixed-restart-failed' if not restart_ok else 'fixed-verify-failed')
         cfg['last_previous_value'] = f'{current}s'
-        cfg['last_new_value'] = '300s + idle_session_timeout=300s'
+        cfg['last_new_value'] = f'{_it_want}s + idle_session_timeout=300s'
         cfg['last_runtime_idle_session_timeout'] = runtime_idle or 'unknown'
         s['authentik_pg_idle_timeout_fix'] = cfg
         save_settings(s)
@@ -112101,6 +112521,10 @@ def takserver_rotate_rootca():
             changed, resync_msg = _resync_ldap_credential_to_coreconfig()
             if changed:
                 log(f"  LDAP resync: {resync_msg}")
+            # ops #2254: Step 1 cleared certs/files; a two-server core needs its database root cert back
+            # before TAK starts (CoreConfig points sslRootCert at it).
+            if _ensure_db_tls_rootcert() == 'written':
+                log("  Database TLS root cert restored")
             run('systemctl restart takserver 2>&1')
             log("  TAK Server restarting...")
 
@@ -124507,6 +124931,113 @@ def _tak_deploy_local_db_state():
     return major, role > 0, db > 0
 
 
+def _tak_deploy_core_db_conn():
+    """(host, port, db, user, password) from the <connection> element TAK Server will log
+    in to its database with. CoreConfig.xml first; before TAK's first start only
+    CoreConfig.example.xml exists (the package writes the generated password there, and
+    TAK copies the file on first start), so fall back to it. ('127.0.0.1', 5432, 'cot',
+    'martiuser', '') when neither names one. Password XML-unescaped; never logged."""
+    for path in (CORECONFIG_PATH, CORECONFIG_EXAMPLE_PATH):
+        try:
+            cc = _read_coreconfig(path) or ''
+        except Exception:
+            continue
+        m = re.search(r'<connection\b[^>]*>', cc)
+        if not m:
+            continue
+        elem = m.group(0)
+        u = re.search(r'jdbc:postgresql://([^:/"\'?]+)(?::(\d+))?/([A-Za-z0-9_]+)', elem)
+        un = re.search(r'\busername\s*=\s*["\']([^"\']*)["\']', elem)
+        pm = re.search(r'\bpassword\s*=\s*["\']([^"\']*)["\']', elem)
+        if not pm or not pm.group(1).strip():
+            continue
+        return ((u.group(1) if u else '127.0.0.1'), int((u.group(2) if u and u.group(2) else 5432)),
+                (u.group(3) if u else 'cot'), (html.unescape(un.group(1)) if un else 'martiuser'),
+                html.unescape(pm.group(1)))
+    return '127.0.0.1', 5432, 'cot', 'martiuser', ''
+
+
+def _tak_deploy_martiuser_login(say, tries=3):
+    """Can TAK Server log in to its database with the password in its config? Returns
+    'ok', 'denied' (the server refused the login) or 'unchecked' (could not ask; said why).
+
+    ops #2275 (run fi-20261215-154151): the package install hit the console's 600 s limit,
+    the dpkg retry ran again, and SchemaManager logged `password authentication failed for
+    user "martiuser"`. The deploy still said "Database ready" and "DEPLOYMENT COMPLETE":
+    the readiness check asks PostgreSQL as the postgres user (peer auth), which never uses
+    martiuser's password, so it cannot see this. TAK Server then ran with a pool timeout.
+    This logs in the way TAK does: TCP, martiuser, the password from its config."""
+    host, port, db, user, pw = _tak_deploy_core_db_conn()
+    if not pw:
+        say("  ⚠ Could not read the database password from CoreConfig — not checking "
+            "that TAK Server can log in to its database.")
+        return 'unchecked'
+    psql = _psql_client_bin()
+    if not psql:
+        say("  ⚠ No PostgreSQL client on this box — not checking that TAK Server can log in "
+            "to its database.")
+        return 'unchecked'
+    env = dict(os.environ, PGPASSWORD=pw, PGCONNECT_TIMEOUT='10')
+    argv = [psql, '-X', '-h', host, '-p', str(port), '-U', user, '-d', db, '-tAc', 'select 1']
+    err = ''
+    for attempt in range(max(1, tries)):
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=30, env=env)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            err = str(e)
+        else:
+            if r.returncode == 0 and (r.stdout or '').strip() == '1':
+                return 'ok'
+            err = (r.stderr or '').strip()
+            low = err.lower()
+            if 'password authentication failed' in low or 'no pg_hba.conf entry' in low:
+                return 'denied'
+        if attempt + 1 < max(1, tries):
+            time.sleep(5)            # PostgreSQL may still be restarting after the package's setup
+    say("  ⚠ Could not test TAK Server's database login (%s) — not counting it as a pass."
+        % (err.splitlines()[-1][:160] if err else 'no answer'))
+    return 'unchecked'
+
+
+def _tak_deploy_check_martiuser_login(say):
+    """Gate for the deploy: True when TAK Server can log in to its database (or the login
+    could not be tested and the deploy already said so). A refused login gets ONE repair,
+    the one the rollback uses: set the role's password to the one in the config (TAK logs
+    in with what its config says, so the role must match it), run TAK's schema setup again
+    (the failed SchemaManager run did not finish), and test again. False stops the deploy."""
+    st = _tak_deploy_martiuser_login(say)
+    if st == 'ok':
+        say("✓ TAK Server can log in to its database (martiuser)")
+        return True
+    if st != 'denied':
+        return True
+    say("  ⚠ The database refuses martiuser's login with the password in TAK Server's config "
+        "(an interrupted first install can leave a different password in the role). "
+        "Setting the role's password to match the config and running TAK's schema setup again...")
+    _h, _p, _d, user, pw = _tak_deploy_core_db_conn()
+    tag = '$takdeploypw$'
+    if user != 'martiuser' or not pw or tag.strip('$') in pw:
+        say("✗ The database refuses TAK Server's login and the password cannot be re-set "
+            "automatically. Not starting a TAK Server that cannot reach its database.")
+        return False
+    r = _pg_exec(['psql', '-q', '-d', 'postgres', '-c',
+                  "SET password_encryption = 'scram-sha-256'; "
+                  "ALTER ROLE martiuser PASSWORD %s%s%s;" % (tag, pw, tag)], timeout=60)
+    if not r or r.returncode != 0:
+        say("✗ Could not re-set martiuser's password: %s"
+            % ((getattr(r, 'stderr', '') or '').strip()[:200] or 'no answer'))
+        return False
+    rc = _tak58_run_setup_db()
+    if rc != 0:
+        say("  ⚠ takserver-setup-db.sh exited %d after the password repair." % rc)
+    if _tak_deploy_martiuser_login(say) == 'ok':
+        say("✓ TAK Server can log in to its database (martiuser, password re-set to match its config)")
+        return True
+    say("✗ The database still refuses TAK Server's login (martiuser) after re-setting the "
+        "password. The deploy stops here rather than start a server that cannot reach its database.")
+    return False
+
+
 def _tak_deploy_ensure_local_db(pkg_path, say, log):
     """Single-server native deploy, after the package is installed: make sure TAK Server
     has its database — a `martiuser` role, a `cot` database, and a schema at least as new
@@ -124548,7 +125079,7 @@ def _tak_deploy_ensure_local_db(pkg_path, say, log):
     major, has_role, has_db = st
     if has_role and has_db and sv is not None and sv >= min_sv:
         say("✓ Database ready (PostgreSQL %d, schema_version %d)" % (major, sv))
-        return True
+        return _tak_deploy_check_martiuser_login(say)
 
     missing = [n for n, ok in (('martiuser role', has_role), ('cot database', has_db)) if not ok]
     say("  Found: PostgreSQL %d, %s." % (major, ', '.join(missing) + ' missing' if missing else
@@ -124586,7 +125117,7 @@ def _tak_deploy_ensure_local_db(pkg_path, say, log):
     if st and st[1] and st[2] and sv is not None and sv >= min_sv:
         say("✓ Database ready (PostgreSQL %d, martiuser and cot present, schema_version %d)"
             % (st[0], sv))
-        return True
+        return _tak_deploy_check_martiuser_login(say)
     say("✗ TAK Server still has no usable database (PostgreSQL %s, martiuser %s, cot %s, "
         "schema_version %s, needs >= %d)."
         % (st[0] if st else '?', 'present' if st and st[1] else 'MISSING',
@@ -125320,6 +125851,14 @@ def run_takserver_deploy(config):
                         log_step(f"✓ JDBC URL already points to {db_host}")
                 except Exception as e:
                     log_step(f"⚠ Could not verify JDBC URL: {e}")
+        # ops #2254: Step 7 wiped /opt/tak/certs/files, and takdb-root.crt lived there. A
+        # two-server core seeded and stamped CoreConfig BEFORE Step 7 (Rocky/RHEL), so the JDBC
+        # block above found nothing to patch and never wrote the cert again. TAK is stopped here.
+        _db_cert = _ensure_db_tls_rootcert()
+        if _db_cert == 'written':
+            log_step("✓ Database TLS root cert restored after the certificate step")
+        elif _db_cert == 'failed':
+            log_step("⚠ Could not restore the database TLS root cert — TAK Server may not reach its database")
         log_step("✓ CoreConfig.xml configured")
 
         # Auto-connect to LDAP if Authentik is already deployed
@@ -133962,6 +134501,18 @@ def _gd_refresh_mtx_cert_sync():
     Returns True when the script changed. Root still checks every value (gd_render)."""
     baked = _gd_baked_mtx_values('/opt/tak-guarddog/mediamtx-cert-sync.sh')
     if not baked:
+        return False
+    # ops #2206: a host deployed before the sync pinned its host key has none recorded yet.
+    # Record it before the new script (which refuses an unknown host) is written. When no key
+    # could be recorded, keep the script that is there: it still works, and the next start retries.
+    try:
+        _recorded = _mediamtx_record_host_key(baked['MTX_HOST_PLACEHOLDER'], int(baked['MTX_PORT_PLACEHOLDER']))
+    except Exception as e:
+        _recorded = False
+        print(f"Guard Dog: MediaMTX host key not recorded: {str(e)[:200]}", flush=True)
+    if not _recorded:
+        print("Guard Dog: mediamtx-cert-sync.sh kept as it is until the host key can be recorded "
+              "(retried at the next console start).", flush=True)
         return False
     try:
         changed = bool(_gd_install_script('mediamtx-cert-sync.sh', _gd_template('mediamtx-cert-sync.sh'), baked))
@@ -145026,6 +145577,10 @@ def _startup_migrations():
         except Exception as _step_e:
             print(f'Startup migration: step "_heal_takportal_ssh_firewall" failed, next steps still run (ops #1343): {_step_e}', flush=True)
 
+        # (ops #2206: the relay's Docker-network refresh is NOT a startup migration. It needs
+        # _MODULE_CTX and mod_registry, and those do not exist yet when this function runs at import.
+        # It runs from _post_update_auto_deploy instead, where the registry is loaded.)
+
         # v10.1.4 (WS2): persist NetBird's store-encryption key BEFORE any image converge —
         # a 0.73+ server booted without server.store.encryptionKey mints an ephemeral key
         # per start and orphans every encrypted user row on the next restart (SSO 401
@@ -145366,6 +145921,13 @@ def _startup_migrations():
             pass
         except Exception as _mwe:
             print(f"Startup: TAK Portal map-channel watchdog start failed (non-fatal): {_mwe}", flush=True)
+
+        # ops #2266: CloudTAK Go Live's ICE port follows the stand-alone MediaMTX WebRTC switch (10 s look).
+        try:
+            _start_cloudtak_ice_watch()
+            print("Startup: CloudTAK Go Live ICE-port watch started (10 s)", flush=True)
+        except Exception as _iwe:
+            print(f"Startup: CloudTAK Go Live ICE-port watch start failed (non-fatal): {_iwe}", flush=True)
 
         # v0.9.23 Phase 1 (FORENSIC): seed the Authentik audit-log scraper. On
         # first-ever run per box this sets the high-water mark silently (no log
@@ -145918,6 +146480,17 @@ def _post_update_auto_deploy():
                         print(f"Post-update (same-version): webadmin role re-assert error (non-fatal): {_wre}", flush=True)
             except Exception as _shce:
                 print(f"Post-update (same-version): compose self-heal error (non-fatal): {_shce}", flush=True)
+
+            # ops #2206: a relay from before the hardening trusts all of 172.16.0.0/12; narrow it (and
+            # the port 25 rule) to the Docker networks on this box. This branch runs at import,
+            # BEFORE the module registry loads, so a direct call would fail: a daemon thread waits
+            # for the registry, then runs it. Idempotent, every start. A new call in an update job:
+            # wrapped, so a failure never stops the next steps.
+            try:
+                threading.Thread(target=_emailrelay_ensure_docker_networks_when_ready,
+                                 daemon=True, name='emailrelay-networks').start()
+            except Exception as _ern_e:
+                print(f"Post-update (same-version): relay Docker-network refresh error (non-fatal): {_ern_e}", flush=True)
 
             # ops #126: no update run follows, so carry out a pending TAK client heal request
             # here (e.g. a PgBouncer swap the startup migrations retried, or one an earlier run
@@ -147795,6 +148368,14 @@ def _post_update_auto_deploy():
             except Exception as _final_orp_e:
                 print(f"Post-update: final orphan check error (non-fatal): {_final_orp_e}")
 
+            # ops #2206: the Authentik steps above can create or re-address Docker networks, so refresh
+            # the relay's trusted networks (and its port 25 rule) here, after them. Needs the module
+            # registry, so it cannot be a startup migration. Idempotent; a failure never stops the rest.
+            try:
+                _emailrelay_ensure_docker_networks_when_ready()
+            except Exception as _ern_e:
+                print(f"Post-update: relay Docker-network refresh error (non-fatal): {_ern_e}")
+
             # v0.9.19: regenerate Caddyfile + reload Caddy after every version bump so
             # Caddyfile template changes (e.g. MediaMTX HLS header_down rewrite) take
             # effect on Update Now WITHOUT needing the operator to touch the Caddy page.
@@ -148900,6 +149481,7 @@ _MODULE_CTX = {
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
     '_fw_deny': _fw_deny,
+    '_emailrelay_port25_close': _emailrelay_port25_close,   # ops #2206
     '_deregister_authentik_proxy_app': _deregister_authentik_proxy_app,
     '_w1_reassert_app_mfa': _w1_reassert_app_mfa,   # ATLAS (ops #985): a new app gets the MFA gate on a Hardened box
     # simulator seams (v10.1.61) — deployment config, Authentik API base, console VERSION;

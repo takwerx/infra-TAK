@@ -25,6 +25,10 @@ check below found the same gap for TAK Video Restreamer's and CloudTAK's video p
 The rule these tests enforce is docs/MODULE-DEVELOPMENT.md section 9.3: a public port
 is in the module's `ports`, the relay's forward lists, RELAY-SETUP.md (table and the
 paste-in rule JSON), the Tier 1 table in docs/PORTS.md and DDNS-SETUP.md's router table.
+
+ops #2296 adds the rest of the firewall story: the paste MERGES (adds only the missing
+rules, keeps every other rule, is safe to run twice), the paste, the step 3 table and the
+relay table in docs/PORTS.md list the same ports, and the per-setup tables in PORTS.md agree.
 """
 
 import ast
@@ -87,7 +91,7 @@ def _relay_udp_forwards():
 
 
 def _ingress_rules():
-    block = re.search(r"cat > ingress\.json <<'EOF'\n(.*?)\nEOF", RELAY_DOC, re.S).group(1)
+    block = re.search(r"cat > wanted\.json <<'EOF'\n(.*?)\nEOF", RELAY_DOC, re.S).group(1)
     return json.loads(block)
 
 
@@ -180,7 +184,7 @@ def test_every_declared_module_port_reaches_relays_and_the_docs(module, port, pr
     relayed = _relay_tcp_forwards() if proto == 'tcp' else _relay_udp_forwards()
     assert port in relayed, '%s: %d/%s is in no relay forward list (%s)' % (module, port, proto, BOOTSTRAP_PATH)
     assert port in _table_ports(RELAY_DOC), '%s: %d missing from the port table in docs/RELAY-SETUP.md' % (module, port)
-    assert port in _ingress_ports(proto), '%s: %d/%s missing from the ingress.json block in docs/RELAY-SETUP.md' % (module, port, proto)
+    assert port in _ingress_ports(proto), '%s: %d/%s missing from the wanted.json block in docs/RELAY-SETUP.md' % (module, port, proto)
     assert port in _table_ports(_readme_tier1()), '%s: %d missing from the docs/PORTS.md Tier 1 ports table' % (module, port)
     assert port in _table_ports(DDNS_DOC), '%s: %d missing from the router table in docs/DDNS-SETUP.md' % (module, port)
 
@@ -198,8 +202,9 @@ def test_relay_guide_opens_every_forwarded_port_in_the_cloud_firewall():
     assert '| TCP | 8449 |' in RELAY_DOC
     assert _relay_tcp_forwards() <= _ingress_ports('tcp')
     assert _relay_udp_forwards() <= _ingress_ports('udp')
-    stated = int(re.search(r'you should see (\d+) ingress rules', RELAY_DOC).group(1))
-    assert stated == len(_ingress_rules())
+    # The paste merges, so the guide no longer states a fixed rule count (a list holds the
+    # operator's own rules too). The paste itself prints what it added.
+    assert 'you should see' not in RELAY_DOC
 
 
 def _fake_os(existing=()):
@@ -340,27 +345,36 @@ def test_relay_doc_explains_opening_one_more_port():
 
 
 def test_relay_doc_extra_port_section_leaves_the_parsed_blocks_alone():
-    """The port table and the ingress.json block are what the tests above read. The new
-    section must not add a table row or a second ingress block that would change them."""
+    """The port table and the wanted.json block are what the tests above read. The new
+    section must not add a table row or a second rules block that would change them."""
     sec = _extra_port_section()
     assert not any(line.startswith('|') for line in sec.splitlines())
-    assert 'cat > ingress.json' not in sec
+    assert 'cat > wanted.json' not in sec
 
 
-def test_relay_doc_tells_existing_relays_to_add_9997():
-    """ops #442: relays set up before 9997 joined the list have no way to know they need it,
-    and videos opened from a map marker fail with "Failed to generate proxy stream". The
-    note sits next to Paste 2, says what to do (re-run Paste 2 or add one rule), and says to
-    press Update Relay afterwards."""
-    start = RELAY_DOC.index('**Set your relay up before Nov 2026?**')
-    note = RELAY_DOC[start:].split('\n### ', 1)[0].split('\n\n', 1)[0]
-    assert '9997' in note
-    assert 'Paste 2' in note
-    assert '(#opening-one-more-port)' in note
-    assert 'Update Relay' in note
-    # It belongs to the Cloud Shell paste, not further down the page.
-    assert start > RELAY_DOC.index('**Paste 2')
-    assert start < RELAY_DOC.index('### The manual way')
+def _paste_section():
+    return RELAY_DOC.split('### The fast way', 1)[1].split('\n### ', 1)[0]
+
+
+ONE_LINE = 'After every infra-TAK update, run the paste again, then press Update Relay.'
+
+
+def test_relay_doc_has_one_line_for_existing_relays_not_dated_notes():
+    """ops #442 and ops #2242 each added a "Set your relay up before <month>" note under the
+    paste, and every new port would add another. ops #2296: one line replaces them. The paste
+    merges, so running it again is safe and adds whatever the update needs."""
+    sec = _paste_section()
+    assert ONE_LINE in sec
+    assert 'Set your relay up before' not in RELAY_DOC
+    assert 'REPLACES the ingress list' not in RELAY_DOC
+    assert sec.index(ONE_LINE) > sec.index('**Paste 2')
+    assert RELAY_DOC.index(ONE_LINE) < RELAY_DOC.index('### The manual way')
+
+
+def test_ports_doc_and_release_rule_carry_the_same_line():
+    assert ONE_LINE in PORTS_DOC
+    dev = (REPO / 'docs' / 'MODULE-DEVELOPMENT.md').read_text(encoding='utf-8')
+    assert '`Firewall:` line' in dev and 'docs/PORTS.md' in dev
 
 
 def test_9997_is_on_every_port_list_the_note_points_at():
@@ -384,8 +398,8 @@ def test_relay_forwards_and_documents_webrtc_ice_ports(port):
     manifest scan above cannot catch it: this test names the ports."""
     assert port in _relay_tcp_forwards(), '%d/tcp is in no relay forward list (%s)' % (port, BOOTSTRAP_PATH)
     assert port in _relay_udp_forwards(), '%d/udp is in no relay forward list (%s)' % (port, BOOTSTRAP_PATH)
-    assert port in _ingress_ports('tcp'), '%d/tcp missing from the ingress.json block in docs/RELAY-SETUP.md' % port
-    assert port in _ingress_ports('udp'), '%d/udp missing from the ingress.json block in docs/RELAY-SETUP.md' % port
+    assert port in _ingress_ports('tcp'), '%d/tcp missing from the wanted.json block in docs/RELAY-SETUP.md' % port
+    assert port in _ingress_ports('udp'), '%d/udp missing from the wanted.json block in docs/RELAY-SETUP.md' % port
     assert port in _table_ports(RELAY_DOC), '%d missing from the port table in docs/RELAY-SETUP.md' % port
     assert port in _table_ports(_readme_tier1()), '%d missing from the docs/PORTS.md Tier 1 table' % port
     assert port in _table_ports(DDNS_DOC), '%d missing from the router table in docs/DDNS-SETUP.md' % port
@@ -396,13 +410,351 @@ def test_webrtc_ice_ports_match_the_cloudtak_constants():
     assert (_app_const('CLOUDTAK_WEBRTC_ICE_PORT'), _app_const('CLOUDTAK_WEBRTC_ICE_PORT_ALT')) == WEBRTC_ICE_PORTS
 
 
-def test_relay_doc_tells_existing_relays_to_add_the_webrtc_ports():
-    """ops #2242: a relay set up before 8189/8190 joined the list needs new cloud firewall rules
-    as well as Update Relay. The note sits next to Paste 2, like the 9997 note."""
-    start = RELAY_DOC.index('**Set your relay up before Dec 2026?**')
-    note = RELAY_DOC[start:].split('\n### ', 1)[0].split('\n\n', 1)[0]
-    assert '8189' in note and '8190' in note
-    assert 'Paste 2' in note
-    assert 'Update Relay' in note
-    assert start > RELAY_DOC.index('**Paste 2')
-    assert start < RELAY_DOC.index('### The manual way')
+# ---------------------------------------------------------------------------
+# ops #2296: one source for the firewall ports, and a paste that merges.
+# ---------------------------------------------------------------------------
+
+TUNNEL_ONLY = {('udp', 51820), ('udp', 443)}   # WireGuard to the relay: the box never opens these
+
+
+def _expand(proto_text, port_text):
+    """{(proto, port)} for one table row. `TCP + UDP` is both; `50000–50050` is the range."""
+    protos = {p.lower() for p in re.findall(r'TCP|UDP', proto_text.upper())}
+    port_text = port_text.replace('*', '')
+    ports = set()
+    for lo, hi in re.findall(r'(\d+)\s*[–-]\s*(\d+)', port_text):
+        ports.update(range(int(lo), int(hi) + 1))
+    port_text = re.sub(r'(\d+)\s*[–-]\s*(\d+)', ' ', port_text)
+    ports.update(int(p) for p in re.findall(r'\d+', port_text))
+    return {(proto, port) for proto in protos for port in ports}
+
+
+def _rows(markdown):
+    for line in markdown.splitlines():
+        if line.startswith('|'):
+            yield [c.strip() for c in line.strip().strip('|').split('|')]
+
+
+def _paste_pairs():
+    pairs = set()
+    for r in _ingress_rules():
+        proto = {'6': 'tcp', '17': 'udp'}[r['protocol']]
+        rng = r[proto + 'Options']['destinationPortRange']
+        pairs.update((proto, n) for n in range(rng['min'], rng['max'] + 1))
+    return pairs
+
+
+def _step3_pairs():
+    sec = RELAY_DOC.split('## 3. Open the ports', 1)[1].split('\n###', 1)[0]
+    pairs = set()
+    for cells in _rows(sec):
+        if len(cells) >= 2 and re.search(r'TCP|UDP', cells[0].upper()) and re.search(r'\d', cells[1]):
+            pairs |= _expand(cells[0], cells[1])
+    return pairs
+
+
+def _ports_section(heading):
+    return PORTS_DOC.split('### ' + heading, 1)[1].split('\n### ', 1)[0].split('\n## ', 1)[0]
+
+
+def _ports_table_pairs(heading):
+    """Port is the second column and Protocol the third in every PORTS.md setup table."""
+    pairs = set()
+    for cells in _rows(_ports_section(heading)):
+        if len(cells) >= 3 and re.search(r'TCP|UDP', cells[2].upper()):
+            pairs |= _expand(cells[2], cells[1])
+    return pairs
+
+
+RELAY_H = 'Behind a connectivity relay'
+ROUTER_H = 'Home router'
+ENTERPRISE_H = 'Enterprise or cloud firewall'
+
+
+def test_paste_step3_table_and_ports_doc_list_the_same_ports():
+    """ops #2296: one source for the ports. The paste, the step 3 table and the relay table in
+    docs/PORTS.md name the same ports and protocols, so adding a port in one place and not the
+    others fails here and not on an operator's relay."""
+    paste, step3, relay = _paste_pairs(), _step3_pairs(), _ports_table_pairs(RELAY_H)
+    assert len(paste) > 60, 'the paste parse found almost nothing, so this test would pass for nothing'
+    assert paste == step3, 'paste vs step 3 table differ: %s' % sorted(paste ^ step3)
+    assert paste == relay, 'paste vs docs/PORTS.md relay table differ: %s' % sorted(paste ^ relay)
+
+
+@pytest.mark.parametrize('heading', [ROUTER_H, ENTERPRISE_H])
+def test_router_and_enterprise_tables_list_every_port_the_relay_table_does_but_the_tunnel(heading):
+    assert _ports_table_pairs(heading) == _ports_table_pairs(RELAY_H) - TUNNEL_ONLY
+
+
+def test_the_relay_carries_every_port_the_paste_opens_but_the_tunnel():
+    tcp, udp = _relay_tcp_forwards(), _relay_udp_forwards()
+    for proto, port in sorted(_paste_pairs() - TUNNEL_ONLY):
+        assert port in (tcp if proto == 'tcp' else udp), '%d/%s is opened by the paste but no relay forwards it' % (port, proto)
+
+
+def test_tier1_ports_match_the_setup_tables():
+    tier1 = _table_ports(_readme_tier1()) - set(NOT_RELAYED)
+    relay_ports = {p for _, p in _ports_table_pairs(RELAY_H)} - {51820}
+    assert tier1 == relay_ports, sorted(tier1 ^ relay_ports)
+
+
+def test_every_setup_table_row_says_how_it_was_proved():
+    for heading in (RELAY_H, ROUTER_H, ENTERPRISE_H):
+        rows = [c for c in _rows(_ports_section(heading)) if len(c) >= 3 and re.search(r'TCP|UDP', c[2].upper())]
+        assert rows, heading
+        for cells in rows:
+            assert len(cells) == 5, (heading, cells)
+            assert cells[3] and cells[4], (heading, cells)
+            assert any(k in cells[4] for k in ('probes', 'Relay lab', 'not proven yet')), (heading, cells)
+    outbound = [c for c in _rows(_ports_section('Outbound ports the box needs')) if len(c) >= 6 and 'TCP' in c[2] or 'UDP' in c[2]]
+    assert len(outbound) >= 8
+    assert {'80 / 443', '53', '123'} <= {c[1] for c in outbound}
+
+
+# --- the merge, run for real against a fake `oci` ---------------------------------------
+
+FAKE_OCI = r'''#!%(python)s
+import json, os, sys
+state_path = os.environ['FAKE_OCI_STATE']
+state = json.load(open(state_path))
+args = sys.argv[1:]
+def opt(name):
+    return args[args.index(name) + 1] if name in args else None
+def kebab(k):
+    out = ''
+    for ch in k:
+        out += ('-' + ch.lower()) if ch.isupper() else ch
+    return out
+def conv(x):
+    return {kebab(k): conv(v) if isinstance(v, dict) else v for k, v in x.items()}
+def to_kebab(rule):
+    out = conv(rule)
+    for k in ('icmp-options', 'tcp-options', 'udp-options'):
+        out.setdefault(k, None)
+    for k in ('tcp-options', 'udp-options'):
+        if out[k] is not None:
+            out[k].setdefault('source-port-range', None)
+    return out
+with open(state['log'], 'a') as log:
+    log.write(' '.join(args) + '\n')
+if args[:3] == ['network', 'security-list', 'get']:
+    out = {'data': {'id': opt('--security-list-id'), 'display-name': 'Default Security List for TAK-RELAY-VCN',
+                    'ingress-security-rules': state['rules'], 'egress-security-rules': state['egress']},
+           'etag': state['etag']}
+    print(json.dumps(out))
+    if state.get('race'):               # somebody else edits the list after this read
+        state['etag'] = state['etag'] + 'x'
+        json.dump(state, open(state_path, 'w'))
+    sys.exit(0)
+if args[:3] == ['network', 'security-list', 'update']:
+    if opt('--if-match') is not None and opt('--if-match') != state['etag']:
+        sys.stderr.write('ServiceError: 412 IncorrectState, if-match does not match the etag\n')
+        sys.exit(1)
+    text = open(opt('--ingress-security-rules')[len('file://'):]).read()
+    rules = json.loads(text)
+    def check(x):                        # the real CLI takes camelCase keys in a file, not kebab-case
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if '-' in k or v is None:
+                    sys.stderr.write('ServiceError: 400 InvalidParameter %%s\n' %% k)
+                    sys.exit(1)
+                check(v)
+        elif isinstance(x, list):
+            for i in x:
+                check(i)
+    check(rules)
+    state['rules'] = [to_kebab(r) for r in rules]      # REPLACES the whole list, like Oracle
+    state['etag'] = state['etag'] + 'u'
+    json.dump(state, open(state_path, 'w'))
+    print(json.dumps({'data': {'ingress-security-rules': state['rules']}, 'etag': state['etag']}))
+    sys.exit(0)
+sys.stderr.write('fake oci: unsupported %%s\n' %% args)
+sys.exit(2)
+'''
+
+SL_LINE = 'SL=ocid1.securitylist.oc1.phx.aaaaaaaaTESTTESTTEST'
+
+
+def _paste2_block():
+    sec = RELAY_DOC.split('**Paste 2', 1)[1]
+    return sec.split('```bash\n', 1)[1].split('\n```', 1)[0]
+
+
+def _rule(proto, lo, hi=None, source='0.0.0.0/0', description='x'):
+    key = {'tcp': 'tcpOptions', 'udp': 'udpOptions'}[proto]
+    return {'source': source, 'sourceType': 'CIDR_BLOCK', 'protocol': {'tcp': '6', 'udp': '17'}[proto],
+            'isStateless': False, 'description': description,
+            key: {'destinationPortRange': {'min': lo, 'max': hi or lo}}}
+
+
+def _base_rules():
+    return [
+        _rule('tcp', 22, description='SSH (console relay setup)'),
+        {'source': '0.0.0.0/0', 'sourceType': 'CIDR_BLOCK', 'protocol': '1', 'isStateless': False,
+         'description': 'ICMP path MTU', 'icmpOptions': {'type': 3, 'code': 4}},
+        {'source': '10.0.0.0/16', 'sourceType': 'CIDR_BLOCK', 'protocol': '1', 'isStateless': False,
+         'description': 'ICMP intra-VCN', 'icmpOptions': {'type': 3}},
+    ]
+
+
+def _without(rules, *pairs):
+    out = []
+    for r in rules:
+        proto = {'6': 'tcp', '17': 'udp'}[r['protocol']]
+        rng = r[proto + 'Options']['destinationPortRange']
+        if (proto, rng['min']) in pairs and rng['min'] == rng['max']:
+            continue
+        out.append(r)
+    return out
+
+
+class _FakeRelay:
+    def __init__(self, tmp_path, monkeypatch, rules, race=False):
+        self.dir = tmp_path
+        bindir = tmp_path / 'bin'
+        bindir.mkdir()
+        exe = bindir / 'oci'
+        exe.write_text(FAKE_OCI % {'python': __import__('sys').executable}, encoding='utf-8')
+        exe.chmod(0o755)
+        self.state = tmp_path / 'oci-state.json'
+        self.log = tmp_path / 'oci.log'
+        self.write(rules, race)
+        work = tmp_path / 'cloudshell'
+        work.mkdir()
+        self.work = work
+        self.env = dict(os.environ, PATH='%s:%s' % (bindir, os.environ['PATH']), FAKE_OCI_STATE=str(self.state))
+
+    def write(self, rules, race=False):
+        self.state.write_text(json.dumps({
+            'rules': [self._kebab(r) for r in rules], 'egress': [{'protocol': 'all', 'destination': '0.0.0.0/0'}],
+            'etag': 'e1', 'log': str(self.log), 'race': race}), encoding='utf-8')
+
+    @staticmethod
+    def _kebab(rule):
+        def k(name):
+            return ''.join('-' + c.lower() if c.isupper() else c for c in name)
+        def conv(x):
+            return {k(a): conv(b) if isinstance(b, dict) else b for a, b in x.items()}
+        out = conv(rule)
+        for key in ('icmp-options', 'tcp-options', 'udp-options'):
+            out.setdefault(key, None)
+        for key in ('tcp-options', 'udp-options'):
+            if out[key]:
+                out[key].setdefault('source-port-range', None)
+        return out
+
+    def paste(self, sl_line=SL_LINE):
+        # Cloud Shell: Paste 1 sets a shell variable, Paste 2 runs in the same shell.
+        r = subprocess.run(['bash', '-c', sl_line + '\n' + _paste2_block()], cwd=str(self.work), env=self.env,
+                           capture_output=True, text=True, timeout=60)
+        return r
+
+    def rules(self):
+        return json.loads(self.state.read_text(encoding='utf-8'))['rules']
+
+    def updates(self):
+        return [l for l in self.log.read_text(encoding='utf-8').splitlines() if ' update ' in ' %s ' % l] if self.log.exists() else []
+
+
+def _key(kebab_rule):
+    """A rule as (protocol, source, low, high): enough to say two rules are the same one."""
+    for opt in ('tcp-options', 'udp-options'):
+        if kebab_rule.get(opt):
+            d = kebab_rule[opt]['destination-port-range']
+            return (kebab_rule['protocol'], kebab_rule['source'], d['min'], d['max'])
+    return (kebab_rule['protocol'], kebab_rule['source'], None, None)
+
+
+@pytest.fixture
+def relay_missing_webrtc(tmp_path, monkeypatch):
+    """A list as an operator set it up before 8189/8190 joined the guide, plus a rule of their own."""
+    wanted = json.loads(re.search(r"cat > wanted\.json <<'EOF'\n(.*?)\nEOF", RELAY_DOC, re.S).group(1))
+    rules = _base_rules() + _without(wanted, ('tcp', 8189), ('udp', 8189), ('tcp', 8190), ('udp', 8190))
+    mine = _rule('udp', 9999, source='198.51.100.0/24', description='my own rule')
+    rules.append(mine)
+    return _FakeRelay(tmp_path, monkeypatch, rules), mine
+
+
+def test_paste_adds_only_the_missing_rules_and_the_second_run_adds_nothing(relay_missing_webrtc):
+    relay, mine = relay_missing_webrtc
+    before = relay.rules()
+    first = relay.paste()
+    assert first.returncode == 0, first.stdout + first.stderr
+    added = [l for l in first.stdout.splitlines() if l.startswith('Added: ')]
+    assert sorted(l.split('  ')[0] for l in added) == ['Added: TCP 8189', 'Added: TCP 8190', 'Added: UDP 8189', 'Added: UDP 8190']
+    assert 'Added 4 rules' in first.stdout and 'ingress-backup-' in first.stdout
+    after = relay.rules()
+    assert len(after) == len(before) + 4
+    assert after[:len(before)] == before, 'the existing rules must keep their order and content'
+    assert _key(relay._kebab(mine)) in [_key(r) for r in after], 'the operator\'s own rule must survive'
+    assert len(relay.updates()) == 1 and '--if-match e1' in relay.updates()[0]
+    saved = json.loads(next(relay.work.glob('ingress-backup-*.json')).read_text(encoding='utf-8'))
+    assert len(saved) == len(before), 'the backup is the list as it was before the paste'
+
+    second = relay.paste()
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert 'Nothing to add' in second.stdout and 'Added' not in second.stdout
+    assert relay.rules() == after, 'the second run must not change the list'
+    assert len(relay.updates()) == 1, 'the second run must not call update at all'
+
+
+def test_paste_on_a_bare_list_adds_every_rule_once(tmp_path, monkeypatch):
+    relay = _FakeRelay(tmp_path, monkeypatch, _base_rules())
+    first = relay.paste()
+    assert first.returncode == 0, first.stdout + first.stderr
+    wanted_count = len(_ingress_rules())
+    assert 'Added %d rules' % wanted_count in first.stdout
+    got = {p for r in relay.rules() for p in _pairs_of(r)} - {('tcp', 22)}   # 22 is the base list's own SSH rule
+    assert got == _paste_pairs()
+    assert 'Nothing to add' in relay.paste().stdout
+
+
+def _pairs_of(kebab_rule):
+    for proto, opt in (('tcp', 'tcp-options'), ('udp', 'udp-options')):
+        if kebab_rule.get(opt):
+            d = kebab_rule[opt]['destination-port-range']
+            for n in range(d['min'], d['max'] + 1):
+                yield (proto, n)
+
+
+def test_paste_leaves_a_port_alone_when_the_operator_limited_it_to_some_addresses(tmp_path, monkeypatch):
+    wanted = json.loads(re.search(r"cat > wanted\.json <<'EOF'\n(.*?)\nEOF", RELAY_DOC, re.S).group(1))
+    scoped = _rule('tcp', 8089, source='203.0.113.7/32', description='only our office')
+    rules = _base_rules() + [scoped] + [w for w in wanted if not (w['protocol'] == '6' and w['tcpOptions']['destinationPortRange']['min'] == 8089)]
+    relay = _FakeRelay(tmp_path, monkeypatch, rules)
+    out = relay.paste()
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert 'Nothing to add' in out.stdout, 'a limited rule must not be widened to the whole internet'
+    assert len(relay.updates()) == 0
+
+
+def test_paste_counts_a_wide_port_range_as_covering_the_ports_inside_it(tmp_path, monkeypatch):
+    wanted = json.loads(re.search(r"cat > wanted\.json <<'EOF'\n(.*?)\nEOF", RELAY_DOC, re.S).group(1))
+    rest = [w for w in wanted if not (w['protocol'] == '17' and w['udpOptions']['destinationPortRange']['min'] == 50000)]
+    relay = _FakeRelay(tmp_path, monkeypatch, _base_rules() + rest + [_rule('udp', 50000, 50010), _rule('udp', 50011, 50100)])
+    out = relay.paste()
+    assert 'Nothing to add' in out.stdout, out.stdout + out.stderr
+
+
+def test_paste_stops_when_somebody_else_edits_the_list_while_it_runs(tmp_path, monkeypatch):
+    relay = _FakeRelay(tmp_path, monkeypatch, _base_rules(), race=True)
+    before = relay.rules()
+    out = relay.paste()
+    assert out.returncode != 0
+    assert '412' in out.stderr
+    assert relay.rules() == before, 'a stale write must not change the list'
+
+
+def test_paste_warns_when_the_list_has_no_ssh_rule_but_does_not_add_one(tmp_path, monkeypatch):
+    relay = _FakeRelay(tmp_path, monkeypatch, _base_rules()[1:])
+    out = relay.paste()
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert 'no SSH rule' in out.stdout
+    assert (('tcp', 22) not in {p for r in relay.rules() for p in _pairs_of(r)})
+
+
+def test_paste_refuses_without_the_ocid(tmp_path, monkeypatch):
+    relay = _FakeRelay(tmp_path, monkeypatch, _base_rules())
+    out = relay.paste(sl_line='SL=')
+    assert out.returncode != 0 and 'Paste 1' in out.stderr
+    assert not relay.log.exists(), 'no oci call before the OCID is checked'
