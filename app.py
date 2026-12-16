@@ -1875,6 +1875,37 @@ def _exists_priv(path):
         return False
 
 
+# ops #2255: the database password sits in an XML ATTRIBUTE (<connection ... password="...">).
+# Written raw, a `&` or `<` makes CoreConfig.xml not well-formed and TAK Server will not start;
+# a `"` ends the attribute early. Every console write goes through _coreconfig_set_db_password
+# (XML form: & -> &amp;, < -> &lt;, > -> &gt;, " -> &quot;) and every read through
+# _coreconfig_db_password (decodes it back). Do not write `m.group(1) + <password> + m.group(2)`.
+_CORECONFIG_DB_PW_RE = re.compile(r'(<connection[^>]*password=")([^"]*)(")')
+
+
+def _coreconfig_xml_attr(value):
+    """Return `value` in XML attribute form. Raises ValueError for a control character
+    (a newline or NUL cannot be kept in an attribute and is never a valid password here)."""
+    s = '' if value is None else str(value)
+    if re.search(r'[\x00-\x1f\x7f]', s):
+        raise ValueError('database password has a control character')
+    return html.escape(s, quote=True)
+
+
+def _coreconfig_set_db_password(cc, password, count=0):
+    """Return CoreConfig text `cc` with the <connection password="..."> value set to `password`
+    (XML form). `count=0` changes every <connection>; `count=1` only the first."""
+    esc = _coreconfig_xml_attr(password)
+    return _CORECONFIG_DB_PW_RE.sub(lambda m: m.group(1) + esc + m.group(3), cc, count=count)
+
+
+def _coreconfig_db_password(cc):
+    """Return the decoded password from the first <connection password="..."> in CoreConfig text
+    `cc`, or None when there is no such attribute. An empty attribute returns ''."""
+    m = _CORECONFIG_DB_PW_RE.search(cc or '')
+    return html.unescape(m.group(2)) if m else None
+
+
 def _read_coreconfig(path=CORECONFIG_PATH):
     """Read CoreConfig.xml as text — the ONE way the console is allowed to read it.
 
@@ -1927,7 +1958,6 @@ def _read_coreconfig(path=CORECONFIG_PATH):
 
 
 _CORECONFIG_CACHE = {}   # path -> ((ino, mtime_ns, ctime_ns, size), text); see _read_coreconfig
-
 
 def _makedirs_priv(path, mode=None, exist_ok=True):
     """Create a directory on a privileged path. Routes through the broker (mkdir
@@ -19128,7 +19158,8 @@ def _fetch_db_password_from_server_one(s1_cfg):
         ):
             match = re.search(pattern, out)
             if match:
-                candidate = (match.group(1) or '').strip()
+                # ops #2255: the attribute is in XML form in the file (&amp; &lt; &quot;); decode it
+                candidate = html.unescape((match.group(1) or '').strip())
                 if candidate:
                     return candidate, None
         for pwd_cmd in (
@@ -19136,7 +19167,7 @@ def _fetch_db_password_from_server_one(s1_cfg):
             f"sudo sed -n 's/.*password=\"\\([^\"]*\\)\".*/\\1/p' {pw_file} 2>/dev/null | head -1",
         ):
             ok2, pwd_out = _ssh_probe(s1_cfg, pwd_cmd, timeout=10)
-            candidate = (pwd_out or '').strip() if ok2 else ''
+            candidate = html.unescape((pwd_out or '').strip()) if ok2 else ''   # ops #2255: XML form -> text
             if candidate:
                 return candidate, None
     if first_ssh_error:
@@ -19601,11 +19632,8 @@ def takserver_two_server_deploy_server_two():
             content = content.replace('jdbc:postgresql://127.0.0.1:5432/cot', jdbc_new)
 
             if db_password:
-                content = re.sub(
-                    r'(<connection[^>]*password=")[^"]*(")',
-                    lambda m: m.group(1) + db_password + m.group(2),
-                    content
-                )
+                # ops #2255: XML form (a `&` or `<` raw here makes CoreConfig.xml not well-formed)
+                content = _coreconfig_set_db_password(content, db_password)
 
             # v10.1.9 W1: stamp the documented ssl attrs when Server One captured a TLS cert.
             content = _coreconfig_db_tls_converge(content)
@@ -19643,6 +19671,16 @@ def takserver_two_server_sync_db_password():
             'error': 'No DB password provided. Paste the martiuser password from Server One in the "DB password" field (from /opt/tak/CoreConfig.example.xml on Server One), or add it in Settings → TAK deployment → Server One / Database.'
         }), 400
 
+    # ops #2255: a control character (newline, NUL) cannot be kept in the XML attribute.
+    # Refuse it here, before anything is sent to Server One or written.
+    try:
+        _coreconfig_xml_attr(db_pass)
+    except ValueError:
+        return jsonify({
+            'success': False,
+            'error': 'The DB password has a control character (for example a new line). Paste the password again on one line.'
+        }), 400
+
     # Validate the provided password against Server One before writing CoreConfig.
     s1 = cfg.get('server_one', {})
     db_port = int(cfg.get('database', {}).get('port') or 5432)
@@ -19666,7 +19704,7 @@ def takserver_two_server_sync_db_password():
         content = _read_priv('/opt/tak/CoreConfig.xml')
         if not content:
             return jsonify({'success': False, 'error': 'Could not read CoreConfig.xml'}), 400
-        content = re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + db_pass + m.group(2), content)
+        content = _coreconfig_set_db_password(content, db_pass)   # ops #2255: XML form
         _write_priv('/opt/tak/CoreConfig.xml', content)
         cfg.setdefault('database', {})['password'] = db_pass
         settings['tak_deployment'] = cfg
@@ -21038,8 +21076,12 @@ def _conn_gen_box_keypair():
 # marked packets to a table whose only route is wg0. Everything lives in one small root
 # script that wg-quick runs; the script never fails the tunnel (a missing iptables must
 # not take a CGNAT box offline), the console checks the result instead.
+# The console reads the result from the kernel (ip rule, ip route): it cannot list the mangle
+# table, and the script cannot leave it a file. On Rocky/RHEL 9 with SELinux enforcing, wg-quick
+# runs the script as wireguard_t, which may not create files in /run (ops #2258). So the policy
+# rule that sends marked packets to the table is added LAST, and only when all five mangle
+# rules are in: "the rule is there" means "the rules are in".
 _CONN_RETURN_ROUTES_PATH = '/usr/local/sbin/takwerx-relay-return-routes'
-_CONN_RETURN_ROUTES_STATE = '/run/takwerx-relay-return-routes.ok'
 _CONN_RETURN_ROUTES_SCRIPT = r'''#!/bin/sh
 # takwerx-relay-return-routes (ops #2095), written by infra-TAK. Run by wg-quick PostUp/PostDown.
 # Replies to clients that reached this box through the relay go back into the tunnel.
@@ -21048,17 +21090,16 @@ MARK=0x990000
 MASK=0xff0000
 TABLE=5959
 TUN=172.31.99.0/24
-STATE=/run/takwerx-relay-return-routes.ok
 mt() { iptables -t mangle "$@"; }
 add() { mt -C "$@" 2>/dev/null || mt -A "$@"; }
 del() { while mt -C "$@" 2>/dev/null; do mt -D "$@"; done; }
+unrule() { while ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE"; do ip -4 rule del fwmark $MARK/$MASK lookup $TABLE; done; }
 case "$1" in
 up)
     if ! command -v iptables >/dev/null 2>&1; then
         echo "takwerx-relay-return-routes: iptables is missing, the return routes are NOT set" >&2
         exit 0
     fi
-    ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE" || ip -4 rule add fwmark $MARK/$MASK lookup $TABLE priority $TABLE
     ip -4 route replace default dev $IF table $TABLE
     sysctl -q -w net.ipv4.conf.$IF.src_valid_mark=1 >/dev/null 2>&1
     add PREROUTING -i $IF ! -s $TUN -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
@@ -21066,19 +21107,23 @@ up)
     add PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j CONNMARK --save-mark --nfmask $MASK --ctmask $MASK
     add PREROUTING ! -i $IF -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
     add OUTPUT -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
-    # The console cannot list the mangle table (its broker allows no iptables), so this script
-    # says whether all five rules are in: /run/takwerx-relay-return-routes.ok, or nothing.
-    rm -f "$STATE"
-    [ "$(mt -S 2>/dev/null | grep -c -E "restore-mark|save-mark|set-xmark $MARK")" -ge 5 ] && echo ok > "$STATE" && chmod 644 "$STATE"
+    # The console cannot list the mangle table (its broker allows no iptables) and this script
+    # may not write a file (SELinux wireguard_t, ops #2258), so the console reads the policy
+    # rule: it is added only when all five rules are in, and taken away when they are not.
+    if [ "$(mt -S 2>/dev/null | grep -c -E "restore-mark|save-mark|set-xmark $MARK")" -ge 5 ]; then
+        ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE" || ip -4 rule add fwmark $MARK/$MASK lookup $TABLE priority $TABLE
+    else
+        unrule
+        echo "takwerx-relay-return-routes: the connection-mark rules are NOT all in, the return rule is not set" >&2
+    fi
     ;;
 down)
-    rm -f "$STATE"
     del OUTPUT -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
     del PREROUTING ! -i $IF -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
     del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j CONNMARK --save-mark --nfmask $MASK --ctmask $MASK
     del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j MARK --set-xmark $MARK/$MASK
     del PREROUTING -i $IF ! -s $TUN -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
-    while ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE"; do ip -4 rule del fwmark $MARK/$MASK lookup $TABLE; done
+    unrule
     ip -4 route flush table $TABLE 2>/dev/null
     ;;
 esac
@@ -21134,15 +21179,16 @@ def _conn_ensure_iptables():
     return bool(shutil.which('iptables') or os.path.exists('/usr/sbin/iptables') or os.path.exists('/sbin/iptables'))
 
 
-def _conn_install_return_routes():
+def _conn_install_return_routes(script_text=None):
     """Put the return-route script on the box. Returns True when it is there; False means the
-    caller writes the old tunnel file (no return routes) so the tunnel still comes up."""
+    caller writes the old tunnel file (no return routes) so the tunnel still comes up.
+    `script_text` is only for putting an earlier script back."""
     if not _conn_ensure_iptables():
         return False
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix='rr-', suffix='.sh')
-        os.write(fd, _CONN_RETURN_ROUTES_SCRIPT.encode())
+        os.write(fd, (_CONN_RETURN_ROUTES_SCRIPT if script_text is None else script_text).encode())
         os.close(fd)
         os.chmod(tmp_path, 0o755)
         inst = _run_priv_chain([
@@ -21802,11 +21848,12 @@ def _conn_return_routes_live():
                                capture_output=True, text=True, timeout=8).stdout
     except Exception as ex:
         return False, 'Could not read the return routes: %s' % str(ex)[:120]
+    # The script adds the policy rule only when all five connection-mark rules are in the mangle
+    # table (it cannot write a state file under SELinux on Rocky/RHEL 9, ops #2258), so the rule
+    # and the route are the whole answer.
     if 'lookup 5959' not in rules or 'dev %s' % _CONN_WG_IF not in route:
-        return False, 'The return route is not in place on this box.'
-    # The script writes this file only when all five connection-mark rules are in the mangle table.
-    if not os.path.exists(_CONN_RETURN_ROUTES_STATE):
-        return False, 'The connection-mark rules are not in place on this box (is iptables installed?).'
+        return False, ('The return route is not in place on this box (the connection-mark rules or '
+                       'the route did not come up; is iptables installed?).')
     return True, ''
 
 
@@ -21822,6 +21869,31 @@ def _conn_tunnel_fresh(max_age=25, wait=25):
         time.sleep(2)
 
 
+def _conn_refresh_return_routes_script(log_fn):
+    """The tunnel file already runs the return-route script. Make sure the script on the box is
+    the one this release ships (an earlier build of it left no result a SELinux-confined
+    wg-quick could report, ops #2258). A different script is replaced and the tunnel restarted
+    so the new `up` runs; if the tunnel does not come back the old script is put back.
+    Returns (ok, why); a script that is already current changes nothing."""
+    try:
+        have = _read_priv(_CONN_RETURN_ROUTES_PATH)
+    except Exception:
+        have = None
+    if have == _CONN_RETURN_ROUTES_SCRIPT:
+        return True, ''
+    if not _conn_install_return_routes():
+        return False, 'Could not put the return-route script on this box.'
+    log_fn('Restarting the tunnel with the current return-route script…')
+    _run_priv_chain([['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
+    if _conn_tunnel_fresh():
+        return True, ''
+    log_fn('The tunnel did not come back: putting the old return-route script back.')
+    if have:
+        _conn_install_return_routes(have)
+    _run_priv_chain([['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
+    return False, 'The tunnel did not come back with the new return-route script, so the old one was put back.'
+
+
 def _conn_move_box_to_return_routes(log_fn):
     """Give this box's tunnel file the return routes. Returns (ok, why).
 
@@ -21834,7 +21906,7 @@ def _conn_move_box_to_return_routes(log_fn):
     except Exception as ex:
         return False, 'Could not read the tunnel file: %s' % str(ex)[:120]
     if ('PostUp = %s up' % _CONN_RETURN_ROUTES_PATH) in cur:
-        return True, ''
+        return _conn_refresh_return_routes_script(log_fn)
     vals = _conn_parse_old_tunnel_conf(cur)
     if not vals:
         return False, 'The tunnel file was changed by hand, so it was left alone.'
@@ -115206,12 +115278,11 @@ def _tak58_heal_md5_scram(say):
         cc = _read_coreconfig() or ''
     except Exception:
         cc = ''
-    m = re.search(r'<connection[^>]*password="([^"]+)"', cc)
-    if not m:
+    pw = _coreconfig_db_password(cc)   # ops #2255: decoded from XML form
+    if not pw:
         say('  Could not read the database password from CoreConfig.xml — cannot repair '
             'authentication automatically.')
         return False
-    pw = m.group(1)
     say('  The new cluster requires scram-sha-256 but the migrated password is an md5 hash, '
         'so TAK could not authenticate to update the schema. Re-encoding the same password '
         'under scram-sha-256…')
@@ -115272,8 +115343,7 @@ _TAK58_EXPORT_NAME = 'cot_data.sql'
 def _tak58_db_password():
     """The cot DB password from CoreConfig, or None. Never logged."""
     try:
-        m = re.search(r'<connection[^>]*password="([^"]+)"', _read_coreconfig() or '')
-        return m.group(1) if m else None
+        return _coreconfig_db_password(_read_coreconfig() or '') or None   # ops #2255: decoded
     except Exception:
         return None
 
@@ -122115,7 +122185,7 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 if '127.0.0.1' in cc and db_host not in cc:
                     cc = _re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
                     if db_password:
-                        cc = _re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + db_password + m.group(2), cc)
+                        cc = _coreconfig_set_db_password(cc, db_password)   # ops #2255: XML form
                     cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: re-stamp ssl attrs the upgrade reset
                     _write_priv('/opt/tak/CoreConfig.xml', cc)
                     ulog(f"✓ CoreConfig.xml JDBC restored to {db_host}:{db_port}")
@@ -122175,7 +122245,7 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 ulog("⚠ DB password changed during upgrade — re-patching CoreConfig.xml")
                 try:
                     cc = _read_coreconfig()
-                    cc = _re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + fresh_pw + m.group(2), cc)
+                    cc = _coreconfig_set_db_password(cc, fresh_pw)   # ops #2255: XML form
                     _write_priv('/opt/tak/CoreConfig.xml', cc)
                     db_password = fresh_pw
                     tak_cfg.setdefault('database', {})['password'] = fresh_pw
@@ -122390,7 +122460,7 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
                 if cc and '127.0.0.1' in cc and s1_host not in cc:
                     cc = _re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
                     if db_password:
-                        cc = _re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + db_password + m.group(2), cc)
+                        cc = _coreconfig_set_db_password(cc, db_password)   # ops #2255: XML form
                     cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: re-stamp ssl attrs the upgrade reset
                     _write_priv('/opt/tak/CoreConfig.xml', cc)
                     ulog(f"✓ CoreConfig.xml JDBC restored to {s1_host}:{db_port}")
@@ -122440,7 +122510,7 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
                 ulog("⚠ DB password changed during upgrade — re-patching CoreConfig.xml")
                 try:
                     cc = _read_priv('/opt/tak/CoreConfig.xml')
-                    cc = _re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + fresh_pw + m.group(2), cc)
+                    cc = _coreconfig_set_db_password(cc, fresh_pw)   # ops #2255: XML form
                     _write_priv('/opt/tak/CoreConfig.xml', cc)
                     db_password = fresh_pw
                     tak_cfg.setdefault('database', {})['password'] = fresh_pw
@@ -122929,7 +122999,7 @@ def run_takserver_two_server_db_migrate(
             if not cc.strip():
                 raise RuntimeError('empty CoreConfig')
             cc = re.sub(r'jdbc:postgresql://[^"\']+', jdbc_url, cc, count=1)
-            cc = re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + pw_verify + m.group(2), cc, count=1)
+            cc = _coreconfig_set_db_password(cc, pw_verify, count=1)   # ops #2255: XML form
             _write_priv('/opt/tak/CoreConfig.xml', cc)   # v10.0.5 non-root: broker (was literal `sudo tee`)
             mlog(f'✓ JDBC → {new_host}:{db_port}')
         except Exception as e:
@@ -125616,8 +125686,7 @@ def run_takserver_deploy(config):
                     _cc = _re_early.sub(r'jdbc:postgresql://[^"]*', _jdbc_early, _cc)
                     _cc = _re_early.sub(r'(<connection[^>]*username=")[^"]*(")', lambda m: m.group(1) + _edb_user_early + m.group(2), _cc)
                     if _edb_pass_early:
-                        _edb_pass_xml = html.escape(_edb_pass_early, quote=True)
-                        _cc = _re_early.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + _edb_pass_xml + m.group(2), _cc)
+                        _cc = _coreconfig_set_db_password(_cc, _edb_pass_early)
                     _write_priv('/opt/tak/CoreConfig.xml', _cc)
                     log_step(f"✓ CoreConfig JDBC pre-patched to {_edb_host_early}:{_edb_port_early}")
                 except Exception as _e:
@@ -125915,8 +125984,7 @@ def run_takserver_deploy(config):
                     if needs_patch:
                         cc = re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
                         if db_pass:
-                            db_pass_xml = html.escape(db_pass, quote=True)
-                            cc = re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + db_pass_xml + m.group(2), cc)
+                            cc = _coreconfig_set_db_password(cc, db_pass)
                         cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: stamp ssl attrs on the split link
                         subprocess.run(_sudo_wrap(['tee', '/opt/tak/CoreConfig.xml']), input=cc, capture_output=True, text=True, timeout=5)
                         log_step(f"✓ JDBC URL and password set for {db_host}:{db_port}")
@@ -126010,9 +126078,7 @@ def run_takserver_deploy(config):
                         _cc_late = re.sub(r'jdbc:postgresql://[^"]*',
                                           f'jdbc:postgresql://{_h_late}:{_p_late}/cot', _cc_late)
                         if _pw_late:
-                            _pw_late_xml = html.escape(_pw_late, quote=True)
-                            _cc_late = re.sub(r'(<connection[^>]*password=")[^"]*(")',
-                                              lambda m: m.group(1) + _pw_late_xml + m.group(2), _cc_late)
+                            _cc_late = _coreconfig_set_db_password(_cc_late, _pw_late)
                         _cc_late = _coreconfig_db_tls_converge(_cc_late)
                         _write_priv('/opt/tak/CoreConfig.xml', _cc_late)
                         log_step(f"✓ JDBC re-asserted → {_h_late}:{_p_late}")

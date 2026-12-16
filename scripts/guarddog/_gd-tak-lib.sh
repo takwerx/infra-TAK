@@ -155,7 +155,7 @@ gd_boot_start_deferred() {
 # `nc -z host port` exited 127 on every call there — a false "port down" that drove
 # an endless LDAP-recreate loop on Rocky. bash /dev/tcp is a builtin, identical on
 # Ubuntu / RHEL / ARM. Usage: gd_tcp_up 127.0.0.1 389  -> rc 0 if accepting connects.
-gd_tcp_up() { timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+gd_tcp_up() { timeout 4 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$1" "$2" 2>/dev/null; }   # ops #2255: host and port are arguments, not command text (a host comes from settings)
 
 # v10.1.55 (W5): does the Authentik LDAP outpost actually RESOLVE GROUPS?
 #
