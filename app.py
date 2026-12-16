@@ -148009,7 +148009,9 @@ def _post_update_auto_deploy():
                         print(f"Post-update: TAK Portal reconfigure error: {e}")
 
             def _auto_cloudtak():
-                if _hands_off_skip('cloudtak', 'the post-update CloudTAK redeploy'):
+                # ops #2276: this step runs `docker compose up -d`, which starts a CloudTAK container the
+                # operator stopped on purpose. Hands-off and Guard Dog maintenance mode both stop it.
+                if _cloudtak_standdown('the post-update CloudTAK redeploy'):
                     return
                 _auto_deploy_active['cloudtak'] = True
                 try:

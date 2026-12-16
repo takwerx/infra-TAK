@@ -587,3 +587,18 @@ def test_the_post_update_sweep_still_starts_a_stopped_container_when_maintenance
     out = sweep(lambda *_: None)
     assert ['docker', 'start', 'cloudtak-api-1'] in calls
     assert out['containers_started'] == ['cloudtak-api-1']
+
+
+# The post-update CloudTAK redeploy runs `docker compose up -d` in ~/CloudTAK. On test6 (trial 3) it
+# started the CloudTAK API container 4 minutes into maintenance, 3 seconds after the sweep fix.
+
+def test_the_post_update_cloudtak_redeploy_stands_down_before_it_runs_compose_up():
+    node = _func('_auto_cloudtak')
+    body = [b for b in node.body if not (isinstance(b, ast.Expr) and isinstance(getattr(b, 'value', None), ast.Constant))]
+    first = body[0]
+    assert isinstance(first, ast.If), ast.unparse(first)
+    assert '_cloudtak_standdown' in ast.unparse(first.test)
+    assert 'the post-update CloudTAK redeploy' in ast.unparse(first.test)
+    assert isinstance(first.body[0], ast.Return)
+    src = ast.unparse(node)
+    assert src.index('_cloudtak_standdown') < src.index("'compose', 'up'")
