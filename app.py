@@ -136117,11 +136117,24 @@ def _golive_mirror_is_ours(name, source):
             and source.startswith('rtsp://') and ('@' + _GOLIVE_MIRROR_RTSP + '/') in source)
 
 
-def _golive_mirror_plan(leases, existing):
+def _golive_mirror_key(source):
+    """The lease path inside one of our pull sources. MediaMTX 1.22 hides the user and password when it
+    reports a path (rtsp://<redacted>:<redacted>@host/path), so the path is the only part that can be
+    matched to a lease."""
+    return str(source).split('@' + _GOLIVE_MIRROR_RTSP + '/', 1)[-1]
+
+
+def _golive_mirror_sig(source):
+    """Short hash of a pull URL. The loop remembers it (never logs it) to see a changed password."""
+    return hashlib.sha256(source.encode()).hexdigest()[:16]
+
+
+def _golive_mirror_plan(leases, existing, sigs=None):
     """(names to delete, [(name, source)] to add) so that MediaMTX holds one path per lease.
     leases: dicts with path, name, user, pass. existing: {path name: source} of every configured
-    path. A path whose source already matches a lease keeps its name (a stream's name does not change
-    when another stream ends). Pure: no I/O."""
+    path, as MediaMTX reports it (user and password hidden). sigs: {name: hash of the pull URL this
+    process added}, to see a changed password. A path that already pulls a lease keeps its name (a
+    stream's name does not change when another stream ends). Pure: no I/O."""
     want, seen = [], set()
     for ls in leases or []:
         src = _golive_mirror_source(ls) if isinstance(ls, dict) else ''
@@ -136130,13 +136143,13 @@ def _golive_mirror_plan(leases, existing):
             want.append((_golive_mirror_name(ls.get('name')), ls['path'], src))
     want.sort()
     ours = {n: s for n, s in (existing or {}).items() if _golive_mirror_is_ours(n, s)}
-    by_src = {}
+    by_key = {}
     for n in sorted(ours):
-        by_src.setdefault(ours[n], n)
+        by_key.setdefault(_golive_mirror_key(ours[n]), n)
     keep, todo = set(), []
-    for base, _p, src in want:
-        n = by_src.get(src)
-        if n and n not in keep:
+    for base, path, src in want:
+        n = by_key.get(path)
+        if n and n not in keep and (sigs or {}).get(n, _golive_mirror_sig(src)) == _golive_mirror_sig(src):
             keep.add(n)
         else:
             todo.append((base, src))
@@ -136236,7 +136249,8 @@ def _golive_mirror_tick(st, settings=None):
         return [], []
     if not isinstance(leases, list):
         return [], []
-    delete, add = _golive_mirror_plan(leases, existing)
+    sigs = st.setdefault('sigs', {})
+    delete, add = _golive_mirror_plan(leases, existing, sigs)
     warned = st.setdefault('warned', set())
     added, deleted = [], []
     for n in delete:
@@ -136244,6 +136258,7 @@ def _golive_mirror_tick(st, settings=None):
         if s == 200:
             deleted.append(n)
             warned.discard(n)
+            sigs.pop(n, None)
             print(f"[golive-mirror] removed {n}", flush=True)
     for n, src in add:
         s, _d = _golive_mirror_api('POST', '/v3/config/paths/add/' + urllib.parse.quote(n, safe=''),
@@ -136251,6 +136266,7 @@ def _golive_mirror_tick(st, settings=None):
         if s == 200:
             added.append(n)
             warned.discard(n)
+            sigs[n] = _golive_mirror_sig(src)
             st['mirrored'] = True
             print(f"[golive-mirror] added {n}", flush=True)
         elif n not in warned:

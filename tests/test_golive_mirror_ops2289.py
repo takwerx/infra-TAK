@@ -38,7 +38,8 @@ APP = (pathlib.Path(__file__).resolve().parent.parent / 'app.py').read_text(enco
 TREE = ast.parse(APP)
 NAMES = ('GOLIVE_MIRROR_POLL_S', 'GOLIVE_MIRROR_PREFIX', 'GOLIVE_MIRROR_API', '_GOLIVE_MIRROR_RTSP',
          '_GOLIVE_MIRROR_LEASES_SQL', '_GOLIVE_LEASE_PATH_RE',
-         '_golive_mirror_name', '_golive_mirror_source', '_golive_mirror_is_ours', '_golive_mirror_plan',
+         '_golive_mirror_name', '_golive_mirror_source', '_golive_mirror_is_ours', '_golive_mirror_key',
+         '_golive_mirror_sig', '_golive_mirror_plan',
          '_golive_mirror_api', '_golive_mirror_existing', '_golive_mirror_wanted',
          '_golive_mirror_remove_ours', '_golive_mirror_tick', '_golive_mirror_loop')
 
@@ -53,6 +54,11 @@ def _seg(name):
 
 
 PW = 'S3cr3t-Pass/word+1'
+
+
+def redact(src):
+    """What MediaMTX 1.22.1 reports for a source with a user and password (seen on test6, ops #2289)."""
+    return re.sub(r'^(rtsp://)[^@/]*@', r'\1<redacted>:<redacted>@', src) if isinstance(src, str) else src
 
 
 class Box:
@@ -71,6 +77,7 @@ class Box:
         self.local_video = True
         self.golive = True
         self.installed = True
+        self.pw = PW
 
     def api(self, method, path, body=None, timeout=5):
         self.calls.append((method, path))
@@ -78,7 +85,7 @@ class Box:
             return 0, None
         if method == 'GET':
             return 200, {'pageCount': 1, 'itemCount': len(self.paths),
-                         'items': [{'name': n, 'source': s} for n, s in self.paths.items()]}
+                         'items': [{'name': n, 'source': redact(s)} for n, s in self.paths.items()]}
         name = urllib.parse.unquote(path.rsplit('/', 1)[1])
         if method == 'POST':
             if self.add_status != 200:
@@ -93,7 +100,7 @@ class Box:
         self.psql_calls += 1
         if not self.db_up:
             return 1, '', 'down'
-        return 0, json.dumps([{'path': p, 'name': n, 'user': u, 'pass': PW} for p, n, u in self.leases]), ''
+        return 0, json.dumps([{'path': p, 'name': n, 'user': u, 'pass': self.pw} for p, n, u in self.leases]), ''
 
     def go_live(self, path, name, user='u1'):
         self.leases.append((path, name, user))
@@ -113,7 +120,7 @@ def box():
 @pytest.fixture
 def ns(box, monkeypatch):
     g = {'re': re, 'json': json, 'urllib': urllib, 'os': __import__('os'), 'time': __import__('time'),
-         'threading': __import__('threading')}
+         'threading': __import__('threading'), 'hashlib': __import__('hashlib')}
     exists = lambda p: box.installed and p in ('/usr/local/bin/mediamtx', '/usr/local/etc/mediamtx.yml')
     g['os'] = type('OS', (), {'path': type('P', (), {'exists': staticmethod(exists)})})
     g['print'] = lambda *a, **k: box.logs.append(' '.join(str(x) for x in a))
@@ -191,12 +198,12 @@ def test_plan_adds_one_path_per_lease(ns):
 
 
 def test_plan_no_change_when_in_line(ns):
-    ex = {'golive-alice': ns['_golive_mirror_source'](lease())}
+    ex = {'golive-alice': redact(ns['_golive_mirror_source'](lease()))}
     assert ns['_golive_mirror_plan']([lease()], ex) == ([], [])
 
 
 def test_plan_removes_when_lease_ends(ns):
-    ex = {'golive-alice': ns['_golive_mirror_source'](lease())}
+    ex = {'golive-alice': redact(ns['_golive_mirror_source'](lease()))}
     assert ns['_golive_mirror_plan']([], ex) == (['golive-alice'], [])
 
 
@@ -207,7 +214,7 @@ def test_plan_same_names_get_numbers(ns):
 
 
 def test_plan_a_name_does_not_move_when_another_stream_ends(ns):
-    s = ns['_golive_mirror_source']
+    s = lambda ls: redact(ns['_golive_mirror_source'](ls))
     ex = {'golive-alice': s(lease('p1')), 'golive-alice-2': s(lease('p2'))}
     assert ns['_golive_mirror_plan']([lease('p2')], ex) == (['golive-alice'], [])
 
@@ -226,8 +233,22 @@ def test_plan_does_not_reuse_a_name_held_by_a_foreign_path(ns):
 
 
 def test_plan_changed_password_replaces_the_path(ns):
-    ex = {'golive-alice': ns['_golive_mirror_source'](lease(pw='old'))}
-    d, a = ns['_golive_mirror_plan']([lease()], ex)
+    """MediaMTX hides the password, so the loop compares the hash of the URL it added."""
+    ex = {'golive-alice': redact(ns['_golive_mirror_source'](lease(pw='old')))}
+    sigs = {'golive-alice': ns['_golive_mirror_sig'](ns['_golive_mirror_source'](lease(pw='old')))}
+    d, a = ns['_golive_mirror_plan']([lease()], ex, sigs)
+    assert d == ['golive-alice'] and [n for n, _s in a] == ['golive-alice']
+
+
+def test_plan_keeps_a_path_whose_password_is_hidden_and_unknown(ns):
+    """After a console restart the loop has no hash; a hidden source with the right lease path stays."""
+    ex = {'golive-alice': redact(ns['_golive_mirror_source'](lease(pw='old')))}
+    assert ns['_golive_mirror_plan']([lease()], ex, {}) == ([], [])
+
+
+def test_plan_replaces_a_path_that_pulls_another_lease(ns):
+    ex = {'golive-alice': redact(ns['_golive_mirror_source'](lease('old-path')))}
+    d, a = ns['_golive_mirror_plan']([lease('new-path')], ex)
     assert d == ['golive-alice'] and [n for n, _s in a] == ['golive-alice']
 
 
@@ -286,6 +307,29 @@ def test_go_live_shows_and_stop_removes(ns, box):
     assert tick(ns, st) == ([], ['golive-alice'])
     assert 'golive-alice' not in box.paths
     assert box.paths['cam1'] == 'rtsp://10.0.0.5/live'    # hand-written path untouched
+
+
+def test_a_running_stream_is_left_alone_tick_after_tick(ns, box):
+    """Regression (ops #2289, seen on test6): MediaMTX hides the password in its path list, so a
+    matching test on the full URL deleted and re-added the stream on every tick."""
+    st = {}
+    box.go_live('p1', 'Alice Camera')
+    assert tick(ns, st) == (['golive-alice'], [])
+    box.calls.clear()
+    for _ in range(5):
+        assert tick(ns, st) == ([], [])
+    assert [c for c in box.calls if c[0] in ('POST', 'DELETE')] == []
+    assert not [l for l in box.logs if 'removed' in l] and len([l for l in box.logs if 'added' in l]) == 1
+
+
+def test_a_changed_lease_password_replaces_the_path_once(ns, box):
+    st = {}
+    box.go_live('p1', 'Alice Camera')
+    tick(ns, st)
+    box.pw = 'another-password'
+    assert tick(ns, st) == (['golive-alice'], ['golive-alice'])
+    assert tick(ns, st) == ([], [])
+    assert 'another-password' in box.paths['golive-alice']
 
 
 def test_mediamtx_restart_brings_it_back(ns, box):
