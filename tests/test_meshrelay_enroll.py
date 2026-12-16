@@ -128,8 +128,8 @@ def test_the_exception_comes_after_the_header_strip_and_before_forward_auth():
 
 def test_nothing_else_in_the_site_skips_forward_auth():
     """Every line before forward_auth that sends a request somewhere is one of: the outpost's own
-    paths, the rescue page (the console's, stubbed here), the /enroll handle, or the sign-in
-    return (GET /api/oidc/callback) that page needs."""
+    paths, the rescue page (the console's, stubbed here), the /enroll handle, the page's two files
+    (/style.css and /logo.png), or the sign-in return (GET /api/oidc/callback) that page needs."""
     lines = [ln.strip() for ln in _site(enroll=True)]
     fa = next(i for i, ln in enumerate(lines) if ln.startswith('forward_auth '))
     before = lines[lines.index('route {') + 1:fa]
@@ -137,9 +137,10 @@ def test_nothing_else_in_the_site_skips_forward_auth():
                                                       'redir', 'rewrite', 'route ', 'php_fastcgi'))]
     assert proxies == [f'reverse_proxy /outpost.goauthentik.io/* {AK}',
                        f'handle {M.ENROLL_MATCHER} {{', WEB,
+                       f'handle {M.ENROLL_ASSETS_MATCHER} {{', WEB,
                        f'handle {M.OIDC_CALLBACK_MATCHER} {{', WEB]
     matchers = [ln.split()[0] for ln in before if ln.startswith('@')]
-    assert matchers == [M.ENROLL_MATCHER, M.OIDC_CALLBACK_MATCHER]
+    assert matchers == [M.ENROLL_MATCHER, M.ENROLL_ASSETS_MATCHER, M.OIDC_CALLBACK_MATCHER]
     # after forward_auth: only the lock's refusal and the dashboard
     after = [ln for ln in lines[fa:] if ln.startswith(('reverse_proxy', 'handle'))]
     assert after == [WEB]
@@ -255,12 +256,54 @@ def test_the_module_adds_no_console_route_for_the_page_and_every_route_needs_a_l
     assert 'add_url_rule' not in src and '.route(' not in src
 
 
+# ── the page's two files (/style.css and /logo.png), ops #2317 ──────────────────────────────────
+
+def _defs(text):
+    return dict(re.findall(r'^\s+(@\S+) \{\n((?:\s+[a-z_]+ [^\n]*\n)+)\s+\}', text, re.M))
+
+
+def test_the_page_files_are_exactly_style_css_and_logo_png_get_and_head_only():
+    """The /enroll page links /style.css and /logo.png from the site root. Without a matcher for
+    them they got the Authentik redirect and the page showed with no styles and no logo."""
+    defs = _defs('\n'.join(_site(enroll=True)))
+    assert M.ENROLL_ASSET_PATHS == ('/style.css', '/logo.png')
+    assert [ln.strip() for ln in defs[M.ENROLL_ASSETS_MATCHER].splitlines()] == [
+        'method GET HEAD', 'path /style.css /logo.png']
+    # exact paths: no wildcard, nothing else of the site's files (app.js, login.html, favicon)
+    body = defs[M.ENROLL_ASSETS_MATCHER]
+    assert '*' not in body
+    for other in ('app.js', 'login.html', 'favicon.ico', 'index.html', 'dispatch', 'vendor', '/api'):
+        assert other not in body, other
+
+
+def test_the_page_files_go_to_the_loopback_dashboard_after_the_strip_and_before_forward_auth():
+    lines = [ln.strip() for ln in _site(enroll=True)]
+    strip = lines.index(STRIP)
+    start = lines.index(f'{M.ENROLL_ASSETS_MATCHER} {{')
+    handle = lines.index(f'handle {M.ENROLL_ASSETS_MATCHER} {{')
+    fa = lines.index(f'forward_auth {AK} {{')
+    assert strip < start < handle < fa
+    assert lines[handle + 1] == WEB and lines[handle + 2] == '}'
+
+
+def test_the_page_files_are_written_only_with_the_page_and_authentik():
+    assert M.ENROLL_ASSETS_MATCHER not in '\n'.join(_site(enroll=False))
+    assert 'style.css' not in '\n'.join(_site(enroll=False))
+    assert 'style.css' not in '\n'.join(_site(authentik=False, enroll=True))
+
+
+def test_the_page_matches_the_files_the_enroll_page_loads():
+    """The MeshRelay server writes the page's <link> and <img> itself (self_enroll.go). If a future
+    MeshRelay page loaded a third root file, this list must grow: this test names today's two."""
+    assert set(M.ENROLL_ASSET_PATHS) == {'/style.css', '/logo.png'}
+
+
 # ── the sign-in return the page needs (GET /api/oidc/callback) ──────────────────────────────────
 
 def test_the_sign_in_return_is_its_own_matcher_get_only_exact_path():
     text = '\n'.join(_site(enroll=True))
     defs = dict(re.findall(r'^\s+(@\S+) \{\n((?:\s+[a-z_]+ [^\n]*\n)+)\s+\}', text, re.M))
-    assert set(defs) == {M.ENROLL_MATCHER, M.OIDC_CALLBACK_MATCHER}
+    assert set(defs) == {M.ENROLL_MATCHER, M.ENROLL_ASSETS_MATCHER, M.OIDC_CALLBACK_MATCHER}
     assert [ln.strip() for ln in defs[M.OIDC_CALLBACK_MATCHER].splitlines()] == ['method GET',
                                                                                  'path /api/oidc/callback']
     assert M.OIDC_CALLBACK == '/api/oidc/callback'
