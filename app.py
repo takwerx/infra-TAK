@@ -147303,6 +147303,12 @@ def _post_update_service_recovery_sweep(plog):
     started_units = []
     errors = []
 
+    # ops #2276: this sweep starts whatever is stopped, including what the operator stopped on
+    # purpose. While Guard Dog maintenance mode is on, leave everything as it is.
+    if _maintenance_skip('the post-update sweep that starts stopped services'):
+        plog("  Guard Dog maintenance mode is on: not starting stopped services")
+        return {'containers_started': started_containers, 'units_started': started_units, 'errors': errors}
+
     try:
         r = subprocess.run(
             _sudo_wrap(['docker', 'ps', '-a', '--format', '{{.Names}}\t{{.State}}']),

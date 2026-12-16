@@ -552,3 +552,38 @@ new Promise(function(r){setTimeout(r,10);}).then(function(){
   console.log(JSON.stringify({msg:__els['gd-maint-msg'].textContent, state:__el('gd-maint-state').innerHTML}));});'''))
     assert 'Say how many hours' in out['msg']
     assert out['state'] == ''
+
+
+# ── the post-update sweep that starts stopped services waits too (found on test6, ops #2276) ─────
+# A box trial showed the console starting a CloudTAK container the operator had stopped on purpose,
+# 8 minutes into maintenance: the post-update chain sweeps every stopped infra container.
+
+def _sweep(until):
+    calls, logged = [], []
+
+    class _SP:
+        TimeoutExpired = subprocess.TimeoutExpired
+
+        @staticmethod
+        def run(cmd, *a, **k):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout='cloudtak-api-1\texited\n', stderr='')
+
+    ns = {'subprocess': _SP, '_sudo_wrap': lambda c: c, '_hands_off_container': lambda n: False,
+          '_maintenance_skip': lambda what: bool(until), 'plog': logged.append}
+    exec(compile(_src('_post_update_service_recovery_sweep'), 'app.py', 'exec'), ns)
+    return ns['_post_update_service_recovery_sweep'], calls, logged
+
+
+def test_the_post_update_sweep_starts_nothing_during_maintenance():
+    sweep, calls, logged = _sweep(until=1800003600)
+    assert sweep(logged.append) == {'containers_started': [], 'units_started': [], 'errors': []}
+    assert calls == []                                  # no docker ps, no docker start, no systemctl
+    assert any('maintenance' in l for l in logged)
+
+
+def test_the_post_update_sweep_still_starts_a_stopped_container_when_maintenance_is_off():
+    sweep, calls, _ = _sweep(until=None)
+    out = sweep(lambda *_: None)
+    assert ['docker', 'start', 'cloudtak-api-1'] in calls
+    assert out['containers_started'] == ['cloudtak-api-1']
