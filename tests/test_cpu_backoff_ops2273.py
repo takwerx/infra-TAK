@@ -38,6 +38,7 @@ import pathlib
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 import types
 
@@ -223,7 +224,11 @@ def test_a_state_dir_that_cannot_be_written_does_not_skip_for_ever(box):
 def _collector():
     spec = importlib.util.spec_from_file_location('tak_metrics_collector_2273', GD / 'tak-metrics-collector.py')
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    old, sys.dont_write_bytecode = sys.dont_write_bytecode, True   # a __pycache__ in scripts/guarddog breaks the template scans
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = old
     return mod
 
 
@@ -354,7 +359,7 @@ def test_collector_skips_docker_and_jcmd_while_starved_but_not_for_ever(tmp_path
     assert n['scrape'] == 1                  # 4 ticks skipped, the 5th runs
     assert len(rows['marti']) == 1           # a skipped tick leaves a gap, not a row of zeros
     assert len(rows['docker']) == 1
-    assert n['bridge'] == 1                  # the bridge map refresh is a docker call too
+    assert n['bridge'] == 2                  # one at start, one on the 5th tick: none on the 4 skipped ticks (a docker call)
     assert len(rows['host_sys']) == 5        # /proc-only samples keep going
 
 

@@ -28,11 +28,11 @@ UPTIME_SECS=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
 # installs that do not match it and this watchdog exited 0 without ever watching.
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
 type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown tak-cloudtak-watch && exit 0
+# ops #2273: same CPU back-off as the TAK Portal guard (see gd_backoff_skip in the lib), placed
+# BEFORE gd_find_stack_dir because that function starts with a `docker inspect`.
+type gd_backoff_skip >/dev/null 2>&1 && gd_backoff_skip cloudtak && exit 0
 CT_DIR="$(gd_find_stack_dir CloudTAK cloudtak-api-1)"
 [ -z "$CT_DIR" ] && exit 0
-
-# ops #2273: same CPU back-off as the TAK Portal guard (see gd_backoff_skip in the lib).
-type gd_backoff_skip >/dev/null 2>&1 && gd_backoff_skip cloudtak && exit 0
 
 # ops #1273: the operator set CloudTAK to "hands off" in the console. Look, mail, change nothing:
 # no drift repair, no ETL Runner start, no restart. Same 3 failures and mail spacing as a restart, but its own spacing file.

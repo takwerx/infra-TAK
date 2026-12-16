@@ -28,13 +28,14 @@ UPTIME_SECS=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
 # installs that do not match it and this watchdog exited 0 without ever watching.
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
 type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown tak-takportal-watch && exit 0
-PORTAL_DIR="$(gd_find_stack_dir TAK-Portal tak-portal)"
-[ -z "$PORTAL_DIR" ] && exit 0
-
 # ops #2273: while the CPU is starved every docker call here only deepens the queue (this guard
 # used 13-41 s of CPU per run in public #1104). Skip the run, keep the failure count, and still
-# run at least every 5th minute. Nothing is changed or restarted by a skipped run.
+# run at least every 5th minute. Nothing is changed or restarted by a skipped run. This comes
+# BEFORE gd_find_stack_dir: that function's first step is a `docker inspect`, one docker CLI call.
+# A box without TAK Portal skips too (and logs one back-off line per streak): the timer exists there.
 type gd_backoff_skip >/dev/null 2>&1 && gd_backoff_skip takportal && exit 0
+PORTAL_DIR="$(gd_find_stack_dir TAK-Portal tak-portal)"
+[ -z "$PORTAL_DIR" ] && exit 0
 
 # Compose project name: COMPOSE_PROJECT_NAME from the project .env, else the directory
 # basename the way Compose normalizes it (TAK-Portal -> tak-portal).
