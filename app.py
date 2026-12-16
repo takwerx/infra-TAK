@@ -1820,6 +1820,37 @@ def _exists_priv(path):
         return False
 
 
+# ops #2255: the database password sits in an XML ATTRIBUTE (<connection ... password="...">).
+# Written raw, a `&` or `<` makes CoreConfig.xml not well-formed and TAK Server will not start;
+# a `"` ends the attribute early. Every console write goes through _coreconfig_set_db_password
+# (XML form: & -> &amp;, < -> &lt;, > -> &gt;, " -> &quot;) and every read through
+# _coreconfig_db_password (decodes it back). Do not write `m.group(1) + <password> + m.group(2)`.
+_CORECONFIG_DB_PW_RE = re.compile(r'(<connection[^>]*password=")([^"]*)(")')
+
+
+def _coreconfig_xml_attr(value):
+    """Return `value` in XML attribute form. Raises ValueError for a control character
+    (a newline or NUL cannot be kept in an attribute and is never a valid password here)."""
+    s = '' if value is None else str(value)
+    if re.search(r'[\x00-\x1f\x7f]', s):
+        raise ValueError('database password has a control character')
+    return html.escape(s, quote=True)
+
+
+def _coreconfig_set_db_password(cc, password, count=0):
+    """Return CoreConfig text `cc` with the <connection password="..."> value set to `password`
+    (XML form). `count=0` changes every <connection>; `count=1` only the first."""
+    esc = _coreconfig_xml_attr(password)
+    return _CORECONFIG_DB_PW_RE.sub(lambda m: m.group(1) + esc + m.group(3), cc, count=count)
+
+
+def _coreconfig_db_password(cc):
+    """Return the decoded password from the first <connection password="..."> in CoreConfig text
+    `cc`, or None when there is no such attribute. An empty attribute returns ''."""
+    m = _CORECONFIG_DB_PW_RE.search(cc or '')
+    return html.unescape(m.group(2)) if m else None
+
+
 def _read_coreconfig(path=CORECONFIG_PATH):
     """Read CoreConfig.xml as text — the ONE way the console is allowed to read it.
 
@@ -1872,7 +1903,6 @@ def _read_coreconfig(path=CORECONFIG_PATH):
 
 
 _CORECONFIG_CACHE = {}   # path -> ((ino, mtime_ns, ctime_ns, size), text); see _read_coreconfig
-
 
 def _makedirs_priv(path, mode=None, exist_ok=True):
     """Create a directory on a privileged path. Routes through the broker (mkdir
@@ -19073,7 +19103,8 @@ def _fetch_db_password_from_server_one(s1_cfg):
         ):
             match = re.search(pattern, out)
             if match:
-                candidate = (match.group(1) or '').strip()
+                # ops #2255: the attribute is in XML form in the file (&amp; &lt; &quot;); decode it
+                candidate = html.unescape((match.group(1) or '').strip())
                 if candidate:
                     return candidate, None
         for pwd_cmd in (
@@ -19081,7 +19112,7 @@ def _fetch_db_password_from_server_one(s1_cfg):
             f"sudo sed -n 's/.*password=\"\\([^\"]*\\)\".*/\\1/p' {pw_file} 2>/dev/null | head -1",
         ):
             ok2, pwd_out = _ssh_probe(s1_cfg, pwd_cmd, timeout=10)
-            candidate = (pwd_out or '').strip() if ok2 else ''
+            candidate = html.unescape((pwd_out or '').strip()) if ok2 else ''   # ops #2255: XML form -> text
             if candidate:
                 return candidate, None
     if first_ssh_error:
@@ -19546,11 +19577,8 @@ def takserver_two_server_deploy_server_two():
             content = content.replace('jdbc:postgresql://127.0.0.1:5432/cot', jdbc_new)
 
             if db_password:
-                content = re.sub(
-                    r'(<connection[^>]*password=")[^"]*(")',
-                    lambda m: m.group(1) + db_password + m.group(2),
-                    content
-                )
+                # ops #2255: XML form (a `&` or `<` raw here makes CoreConfig.xml not well-formed)
+                content = _coreconfig_set_db_password(content, db_password)
 
             # v10.1.9 W1: stamp the documented ssl attrs when Server One captured a TLS cert.
             content = _coreconfig_db_tls_converge(content)
@@ -19588,6 +19616,16 @@ def takserver_two_server_sync_db_password():
             'error': 'No DB password provided. Paste the martiuser password from Server One in the "DB password" field (from /opt/tak/CoreConfig.example.xml on Server One), or add it in Settings → TAK deployment → Server One / Database.'
         }), 400
 
+    # ops #2255: a control character (newline, NUL) cannot be kept in the XML attribute.
+    # Refuse it here, before anything is sent to Server One or written.
+    try:
+        _coreconfig_xml_attr(db_pass)
+    except ValueError:
+        return jsonify({
+            'success': False,
+            'error': 'The DB password has a control character (for example a new line). Paste the password again on one line.'
+        }), 400
+
     # Validate the provided password against Server One before writing CoreConfig.
     s1 = cfg.get('server_one', {})
     db_port = int(cfg.get('database', {}).get('port') or 5432)
@@ -19611,7 +19649,7 @@ def takserver_two_server_sync_db_password():
         content = _read_priv('/opt/tak/CoreConfig.xml')
         if not content:
             return jsonify({'success': False, 'error': 'Could not read CoreConfig.xml'}), 400
-        content = re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + db_pass + m.group(2), content)
+        content = _coreconfig_set_db_password(content, db_pass)   # ops #2255: XML form
         _write_priv('/opt/tak/CoreConfig.xml', content)
         cfg.setdefault('database', {})['password'] = db_pass
         settings['tak_deployment'] = cfg
@@ -115133,12 +115171,11 @@ def _tak58_heal_md5_scram(say):
         cc = _read_coreconfig() or ''
     except Exception:
         cc = ''
-    m = re.search(r'<connection[^>]*password="([^"]+)"', cc)
-    if not m:
+    pw = _coreconfig_db_password(cc)   # ops #2255: decoded from XML form
+    if not pw:
         say('  Could not read the database password from CoreConfig.xml — cannot repair '
             'authentication automatically.')
         return False
-    pw = m.group(1)
     say('  The new cluster requires scram-sha-256 but the migrated password is an md5 hash, '
         'so TAK could not authenticate to update the schema. Re-encoding the same password '
         'under scram-sha-256…')
@@ -115199,8 +115236,7 @@ _TAK58_EXPORT_NAME = 'cot_data.sql'
 def _tak58_db_password():
     """The cot DB password from CoreConfig, or None. Never logged."""
     try:
-        m = re.search(r'<connection[^>]*password="([^"]+)"', _read_coreconfig() or '')
-        return m.group(1) if m else None
+        return _coreconfig_db_password(_read_coreconfig() or '') or None   # ops #2255: decoded
     except Exception:
         return None
 
@@ -122042,7 +122078,7 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 if '127.0.0.1' in cc and db_host not in cc:
                     cc = _re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
                     if db_password:
-                        cc = _re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + db_password + m.group(2), cc)
+                        cc = _coreconfig_set_db_password(cc, db_password)   # ops #2255: XML form
                     cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: re-stamp ssl attrs the upgrade reset
                     _write_priv('/opt/tak/CoreConfig.xml', cc)
                     ulog(f"✓ CoreConfig.xml JDBC restored to {db_host}:{db_port}")
@@ -122102,7 +122138,7 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 ulog("⚠ DB password changed during upgrade — re-patching CoreConfig.xml")
                 try:
                     cc = _read_coreconfig()
-                    cc = _re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + fresh_pw + m.group(2), cc)
+                    cc = _coreconfig_set_db_password(cc, fresh_pw)   # ops #2255: XML form
                     _write_priv('/opt/tak/CoreConfig.xml', cc)
                     db_password = fresh_pw
                     tak_cfg.setdefault('database', {})['password'] = fresh_pw
@@ -122317,7 +122353,7 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
                 if cc and '127.0.0.1' in cc and s1_host not in cc:
                     cc = _re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
                     if db_password:
-                        cc = _re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + db_password + m.group(2), cc)
+                        cc = _coreconfig_set_db_password(cc, db_password)   # ops #2255: XML form
                     cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: re-stamp ssl attrs the upgrade reset
                     _write_priv('/opt/tak/CoreConfig.xml', cc)
                     ulog(f"✓ CoreConfig.xml JDBC restored to {s1_host}:{db_port}")
@@ -122367,7 +122403,7 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
                 ulog("⚠ DB password changed during upgrade — re-patching CoreConfig.xml")
                 try:
                     cc = _read_priv('/opt/tak/CoreConfig.xml')
-                    cc = _re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + fresh_pw + m.group(2), cc)
+                    cc = _coreconfig_set_db_password(cc, fresh_pw)   # ops #2255: XML form
                     _write_priv('/opt/tak/CoreConfig.xml', cc)
                     db_password = fresh_pw
                     tak_cfg.setdefault('database', {})['password'] = fresh_pw
@@ -122856,7 +122892,7 @@ def run_takserver_two_server_db_migrate(
             if not cc.strip():
                 raise RuntimeError('empty CoreConfig')
             cc = re.sub(r'jdbc:postgresql://[^"\']+', jdbc_url, cc, count=1)
-            cc = re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + pw_verify + m.group(2), cc, count=1)
+            cc = _coreconfig_set_db_password(cc, pw_verify, count=1)   # ops #2255: XML form
             _write_priv('/opt/tak/CoreConfig.xml', cc)   # v10.0.5 non-root: broker (was literal `sudo tee`)
             mlog(f'✓ JDBC → {new_host}:{db_port}')
         except Exception as e:
@@ -125543,8 +125579,7 @@ def run_takserver_deploy(config):
                     _cc = _re_early.sub(r'jdbc:postgresql://[^"]*', _jdbc_early, _cc)
                     _cc = _re_early.sub(r'(<connection[^>]*username=")[^"]*(")', lambda m: m.group(1) + _edb_user_early + m.group(2), _cc)
                     if _edb_pass_early:
-                        _edb_pass_xml = html.escape(_edb_pass_early, quote=True)
-                        _cc = _re_early.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + _edb_pass_xml + m.group(2), _cc)
+                        _cc = _coreconfig_set_db_password(_cc, _edb_pass_early)
                     _write_priv('/opt/tak/CoreConfig.xml', _cc)
                     log_step(f"✓ CoreConfig JDBC pre-patched to {_edb_host_early}:{_edb_port_early}")
                 except Exception as _e:
@@ -125842,8 +125877,7 @@ def run_takserver_deploy(config):
                     if needs_patch:
                         cc = re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
                         if db_pass:
-                            db_pass_xml = html.escape(db_pass, quote=True)
-                            cc = re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + db_pass_xml + m.group(2), cc)
+                            cc = _coreconfig_set_db_password(cc, db_pass)
                         cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: stamp ssl attrs on the split link
                         subprocess.run(_sudo_wrap(['tee', '/opt/tak/CoreConfig.xml']), input=cc, capture_output=True, text=True, timeout=5)
                         log_step(f"✓ JDBC URL and password set for {db_host}:{db_port}")
@@ -125937,9 +125971,7 @@ def run_takserver_deploy(config):
                         _cc_late = re.sub(r'jdbc:postgresql://[^"]*',
                                           f'jdbc:postgresql://{_h_late}:{_p_late}/cot', _cc_late)
                         if _pw_late:
-                            _pw_late_xml = html.escape(_pw_late, quote=True)
-                            _cc_late = re.sub(r'(<connection[^>]*password=")[^"]*(")',
-                                              lambda m: m.group(1) + _pw_late_xml + m.group(2), _cc_late)
+                            _cc_late = _coreconfig_set_db_password(_cc_late, _pw_late)
                         _cc_late = _coreconfig_db_tls_converge(_cc_late)
                         _write_priv('/opt/tak/CoreConfig.xml', _cc_late)
                         log_step(f"✓ JDBC re-asserted → {_h_late}:{_p_late}")
