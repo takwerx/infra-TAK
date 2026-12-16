@@ -7759,6 +7759,115 @@ def _render_notice_bars_inner(settings):
     return '<style>' + ''.join(css) + '</style>' + ''.join(divs) + script
 
 
+# Upgrade status bar under the version card (see _update_progress_snapshot). Static: the live data
+# comes from the JSON block render_sidebar() puts next to it and from /api/update/progress. No
+# Material Symbols glyph on purpose (the bundled font is a subset): the spinner is CSS.
+_UPDATE_BAR_SNIPPET = r'''<div id="upd-bar" class="upd-bar" role="status" aria-live="polite" style="display:none"></div>
+<style>
+.upd-bar{margin:6px 12px 12px;padding:10px 12px;border:1px solid rgba(6,182,212,.35);border-radius:10px;background:rgba(6,182,212,.07);font-size:11px;line-height:1.4;color:var(--text-secondary)}
+.upd-bar.done{border-color:rgba(16,185,129,.45);background:rgba(16,185,129,.08)}
+.upd-bar.failed{border-color:rgba(239,68,68,.45);background:rgba(239,68,68,.08)}
+.upd-job+.upd-job{margin-top:10px;padding-top:10px;border-top:1px solid var(--border)}
+.upd-head{display:flex;align-items:center;gap:7px;font-weight:700;font-size:12px;color:var(--text-primary)}
+.upd-spin{flex:0 0 auto;width:11px;height:11px;border:2px solid rgba(6,182,212,.25);border-top-color:var(--cyan);border-radius:50%;animation:upd-spin .9s linear infinite}
+.upd-bar.done .upd-spin{animation:none;border-color:var(--green)}
+.upd-bar.failed .upd-spin{animation:none;border-color:var(--red)}
+@keyframes upd-spin{to{transform:rotate(360deg)}}
+.upd-ver{margin-top:3px;color:var(--text-dim);font-size:10px;overflow-wrap:anywhere}
+.upd-track{margin-top:8px;height:6px;border-radius:3px;background:rgba(148,163,184,.18);overflow:hidden}
+.upd-fill{height:100%;width:0;border-radius:3px;background:linear-gradient(90deg,var(--accent),var(--cyan));transition:width .9s linear}
+.upd-bar.done .upd-fill{background:var(--green)}
+.upd-bar.failed .upd-fill{background:var(--red)}
+.upd-step{margin-top:6px;color:var(--text-secondary)}
+.upd-eta{margin-top:2px;display:flex;justify-content:space-between;gap:6px;color:var(--text-dim);font-size:10px}
+.upd-eta b{color:var(--cyan);font-weight:600}
+.upd-bar.done .upd-eta b{color:var(--green)}
+.upd-bar a{color:var(--cyan)}
+@media (prefers-reduced-motion:reduce){.upd-spin{animation:none}.upd-fill{transition:none}}
+</style>
+<script>
+(function(){
+var bar=document.getElementById('upd-bar');if(!bar)return;
+var snap=null,got=0,fails=0,timer=null;
+try{var pre=document.getElementById('upd-bar-data');if(pre){snap=JSON.parse(pre.textContent);got=Date.now();}}catch(e){}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function clock(s){s=Math.max(0,Math.floor(s));var m=Math.floor(s/60),x=s%60;return m+':'+(x<10?'0':'')+x}
+function left(s,over){
+  if(over&&s<=60)return 'taking longer than usual';
+  if(s<60)return 'less than a minute left';
+  var m=Math.ceil(s/60);if(m<60)return 'about '+m+' min left';
+  var h=Math.floor(m/60);m=m%60;return 'about '+h+' h'+(m?' '+m+' min':'')+' left';
+}
+function jobHtml(j,dt,offline){
+  var title=j.state==='done'?(j.kind==='console'?'infra-TAK updated':esc(j.name)+' updated')
+           :j.state==='failed'?'Update failed':'Upgrading '+esc(j.name);
+  var ver='';
+  if(j.from&&j.to&&j.from!==j.to)ver=esc(j.from)+' → '+esc(j.to);
+  else if(j.to)ver=(j.state==='done'?'now on ':'to ')+esc(j.to);
+  var pct=j.percent||0,eta=j.eta_s,el=j.elapsed_s||0;
+  if(j.state==='running'){
+    el+=dt;
+    if(eta!=null){var r=Math.max(0,eta-dt);pct=Math.min(97,pct+(100-pct)*Math.min(1,dt/Math.max(1,eta)));eta=r;}
+  }
+  var step='';
+  if(j.state==='failed')step=esc(j.step)+' <a href="/console">Details</a>';
+  else if(j.state==='done')step='All steps finished';
+  else{
+    var name=j.step||'Working';
+    if(offline&&j.kind==='console'&&(j.phase==='install'||j.phase==='restart'))name='Restarting the console';
+    step=(j.step_index&&j.step_count?'Step '+j.step_index+' of '+j.step_count+' · ':'')+esc(name);
+  }
+  var tip=j.estimate==='history'?'Estimate from how long recent updates took on this server':'Estimate from typical update times (this server has no history yet)';
+  var etaLine='';
+  if(j.state==='running')etaLine='<div class="upd-eta" title="'+tip+'"><b>'+(eta!=null?left(eta,j.overdue||(eta===0)):'estimating...')+'</b><span>'+clock(el)+'</span></div>';
+  else if(j.state==='done'&&j.elapsed_s)etaLine='<div class="upd-eta"><b>Done</b><span>took '+clock(j.elapsed_s)+'</span></div>';
+  return '<div class="upd-job"><div class="upd-head"><span class="upd-spin"></span><span>'+title+'</span></div>'
+    +(ver?'<div class="upd-ver">'+ver+'</div>':'')
+    +'<div class="upd-track"><div class="upd-fill" style="width:'+(j.state==='failed'?100:pct.toFixed(1))+'%"></div></div>'
+    +'<div class="upd-step">'+step+'</div>'+etaLine+'</div>';
+}
+function render(){
+  var jobs=(snap&&snap.jobs)||[];
+  if(!jobs.length){bar.style.display='none';bar.innerHTML='';return;}
+  var dt=got?(Date.now()-got)/1000:0,offline=fails>0;
+  var lead=jobs[0];
+  bar.className='upd-bar'+(lead.state==='done'?' done':lead.state==='failed'?' failed':'');
+  var html='';for(var i=0;i<jobs.length&&i<2;i++)html+=jobHtml(jobs[i],dt,offline);
+  if(jobs.length>2)html+='<div class="upd-step" style="margin-top:8px">+'+(jobs.length-2)+' more update'+(jobs.length>3?'s':'')+' running</div>';
+  bar.innerHTML=html;bar.style.display='block';
+}
+function schedule(){clearTimeout(timer);timer=setTimeout(poll,(snap&&snap.active)||fails?3000:20000);}
+async function poll(){
+  if(document.hidden){schedule();return;}
+  try{
+    var r=await fetch('/api/update/progress',{credentials:'same-origin',cache:'no-store'});
+    if(!r.ok||(r.headers.get('content-type')||'').indexOf('application/json')<0)throw new Error('down');
+    var d=await r.json();
+    /* a finished update is shown until the server stops reporting it; a dropped connection keeps the last picture */
+    snap=d;got=Date.now();fails=0;
+  }catch(e){
+    if(snap&&snap.active){fails++;}else{fails=0;}
+  }
+  render();schedule();
+}
+window.infraTakUpdateBarPoll=function(){clearTimeout(timer);poll();};
+document.addEventListener('visibilitychange',function(){if(!document.hidden)window.infraTakUpdateBarPoll();});
+render();setInterval(function(){if(snap&&snap.active)render();},1000);schedule();
+})();
+</script>'''
+
+
+def _update_bar_html():
+    """The upgrade status bar, with the current snapshot inlined so it paints on first load."""
+    try:
+        snap = _update_progress_snapshot()
+        data = ('<script type="application/json" id="upd-bar-data">'
+                + json.dumps(snap).replace('<', '\\u003c') + '</script>') if snap.get('jobs') else ''
+    except Exception:
+        data = ''
+    return data + _UPDATE_BAR_SNIPPET
+
+
 def render_sidebar(modules, active_path, takwerx_logo_url=None):
     """Build sidebar nav HTML: Console and Marketplace always; tool links only when installed.
     active_path is the current path (e.g. 'console', 'nodered') for highlighting.
@@ -7771,7 +7880,7 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
         return f'<a href="{href}" class="{cls}"{t}>{content}</a>'
     tw_logo_img = f'<img src="{html.escape(takwerx_logo_url)}" alt="TAKWERX" style="display:block;margin-top:2px;max-width:100%;height:auto;max-height:168px;object-fit:contain">' if takwerx_logo_url else ''
     logo = f'<div class="sidebar-logo" style="padding-bottom:4px;margin-bottom:4px"><span>infra-TAK</span><small>Infrastructure Platform</small><small style="display:block;margin-top:2px">v{VERSION}</small>{tw_logo_img}</div>'
-    parts = [logo]
+    parts = [logo, _update_bar_html()]
     parts.append(link('/console', '<span class="nav-icon material-symbols-outlined">dashboard</span>Console'))
     parts.append(link('/firewall', '<span class="nav-icon material-symbols-outlined">shield_locked</span>Firewall'))
     parts.append(link('/hardening', '<span class="nav-icon material-symbols-outlined" style="font-size:26px">shield_toggle</span>Cyber Controls'))
@@ -14909,9 +15018,14 @@ def _update_status_read():
 def _update_apply_start(update_lock):
     """Start the update job in the background and answer 202 with its id."""
     job_id = secrets.token_hex(6)
+    _now = time.time()
     _update_status_write({
         'job': job_id, 'state': 'running', 'step': 'Checking the new release...',
         'boot': _UPDATE_BOOT_ID, 'from_version': VERSION,
+        # Upgrade status bar: the release the check offered (corrected once the job knows the
+        # tag), and the phase clock the bar's time estimate is built from.
+        'to_version': str(update_cache.get('latest') or ''),
+        'started_ts': _now, 'phase': 'fetch', 'phase_started': _now, 'phase_done': {},
         'started_utc': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'), 'result': None})
     t = threading.Thread(target=_update_apply_job, args=(update_lock, job_id),
                          name='update-now', daemon=True)
@@ -14937,17 +15051,22 @@ def _update_apply_job(update_lock, job_id):
     if payload.get('success'):
         # The restart was scheduled and 'restarting' is saved already; keep it.
         if rec.get('state') != 'restarting':
+            _update_phase_enter(rec, 'restart')
             rec.update({'state': 'restarting', 'step': 'Restarting the console...', 'result': payload})
             _update_status_write(rec)
         return
-    rec.update({'state': 'failed', 'step': '', 'result': payload})
+    rec.update({'state': 'failed', 'step': '', 'result': payload, 'ended_ts': time.time()})
     _update_status_write(rec)
 
 
-def _update_set_step(job_id, step):
+def _update_set_step(job_id, step, phase=None, to_version=None):
     rec = _update_status_read() or {}
     if rec.get('job') == job_id and rec.get('state') == 'running':
         rec['step'] = step
+        if phase:
+            _update_phase_enter(rec, phase)
+        if to_version:
+            rec['to_version'] = str(to_version)
         _update_status_write(rec)
 
 
@@ -15019,6 +15138,314 @@ def _start_boot_deferred_containers():
     except Exception:
         pass
     return started
+
+
+# --- Upgrade status bar (sidebar, every page) ----------------------------------------------------
+# While an upgrade runs, the sidebar shows what is being upgraded (from -> to), the step it is on
+# and how long it should still take. Update Now is five phases; the first four run in the old
+# console and the last in the new one (the post-update re-deploy of Guard Dog, Authentik, Node-RED
+# and the rest). Each phase's real duration on this box is kept (last few runs), and the estimate
+# is the median of those, or a typical figure until the box has history. Module updates (TAK
+# Portal, CloudTAK, ...) come from the module-results record and are estimated from that module's
+# own past updates the same way.
+_UPDATE_PHASES = (
+    ('fetch', 'Downloading the release'),
+    ('preflight', 'Checking the new release'),
+    ('install', 'Installing the new release'),
+    ('restart', 'Restarting the console'),
+    ('finishing', 'Re-deploying services'),
+)
+_UPDATE_PHASE_KEYS = tuple(k for k, _ in _UPDATE_PHASES)
+_UPDATE_PHASE_TYPICAL_S = {'fetch': 20, 'preflight': 90, 'install': 15, 'restart': 30, 'finishing': 240}
+_UPDATE_DURATIONS_PATH = os.path.join(CONFIG_DIR, 'update-phase-durations.json')
+_UPDATE_DURATIONS_KEEP = 7
+_UPDATE_BAR_DONE_SHOW_S = 90       # "Updated to vX" stays this long, then the bar hides
+_UPDATE_BAR_FAILED_SHOW_S = 300
+_UPDATE_BAR_MODULE_TYPICAL_S = 300
+_CONSOLE_BOOT_TS = time.time()
+_UPDATE_DURATIONS_LOCK = threading.Lock()
+
+
+def _update_durations_load():
+    try:
+        with open(_UPDATE_DURATIONS_PATH) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _update_durations_add(phase, seconds):
+    """Remember how long a phase took on this box (best effort, never raises)."""
+    try:
+        seconds = float(seconds)
+        if phase not in _UPDATE_PHASE_KEYS or not (0 < seconds < 3 * 3600):
+            return
+        with _UPDATE_DURATIONS_LOCK:
+            d = _update_durations_load()
+            hist = [x for x in (d.get(phase) or []) if isinstance(x, (int, float))]
+            d[phase] = (hist + [round(seconds, 1)])[-_UPDATE_DURATIONS_KEEP:]
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            tmp = _UPDATE_DURATIONS_PATH + '.tmp'
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(d, f)
+            os.replace(tmp, _UPDATE_DURATIONS_PATH)
+    except Exception as e:
+        print(f"Update Now: could not save phase timing (non-fatal): {e}", flush=True)
+
+
+def _median(values):
+    v = sorted(values)
+    if not v:
+        return None
+    mid = len(v) // 2
+    return v[mid] if len(v) % 2 else (v[mid - 1] + v[mid]) / 2.0
+
+
+def _update_phase_estimates(durations=None):
+    """{phase: seconds} and whether any of it came from this box's own history."""
+    d = _update_durations_load() if durations is None else durations
+    est, learned = {}, False
+    for k in _UPDATE_PHASE_KEYS:
+        m = _median([x for x in (d.get(k) or []) if isinstance(x, (int, float)) and x > 0])
+        if m is not None:
+            learned = True
+        est[k] = float(m if m is not None else _UPDATE_PHASE_TYPICAL_S[k])
+    return est, learned
+
+
+def _update_phase_enter(rec, phase, now=None, started=None):
+    """Close the record's current phase (its duration goes to the history) and open `phase`.
+    Changes `rec` in place; the caller saves it. `started` backdates the new phase (the new
+    console's own start time for 'finishing')."""
+    now = time.time() if now is None else now
+    cur = rec.get('phase')
+    if cur == phase:
+        return rec
+    t0 = rec.get('phase_started')
+    if cur in _UPDATE_PHASE_KEYS and isinstance(t0, (int, float)):
+        end = started if started is not None else now
+        dur = end - t0
+        if dur > 0:
+            rec.setdefault('phase_done', {})[cur] = round(dur, 1)
+            _update_durations_add(cur, dur)
+    rec['phase'] = phase
+    rec['phase_started'] = started if started is not None else now
+    return rec
+
+
+def _update_progress_finishing_begin():
+    """New console: the post-update re-deploy starts. Called from _run_post_update_guarded."""
+    try:
+        rec = _update_status_read() or {}
+        if rec.get('state') == 'restarting' and rec.get('boot') != _UPDATE_BOOT_ID \
+                and rec.get('phase') == 'restart':
+            # The restart ended when this console started, not when the re-deploy thread got going.
+            _update_phase_enter(rec, 'finishing', started=_CONSOLE_BOOT_TS)
+            _update_status_write(rec)
+    except Exception as e:
+        print(f"Update Now: could not record the finishing phase (non-fatal): {e}", flush=True)
+
+
+def _update_progress_finishing_end(ok):
+    """New console: the post-update re-deploy ended. A failed run is not kept as a timing."""
+    try:
+        rec = _update_status_read() or {}
+        if rec.get('phase') != 'finishing' or rec.get('boot') == _UPDATE_BOOT_ID:
+            return
+        now = time.time()
+        if ok:
+            _update_phase_enter(rec, 'complete', now=now)
+        else:
+            rec['phase'] = 'complete'
+        rec['finished_ts'] = now
+        _update_status_write(rec)
+    except Exception as e:
+        print(f"Update Now: could not record the end of the update (non-fatal): {e}", flush=True)
+
+
+def _vlabel(v):
+    v = str(v or '').strip()
+    return ('v' + v) if v and v[0].isdigit() else v
+
+
+def _update_bar_console_job(now, est, learned):
+    """The Update Now job as the bar shows it, or None."""
+    rec = _update_status_read() or {}
+    post_age = None
+    try:
+        post_age = _post_update_in_progress()
+    except Exception:
+        pass
+    post_on = bool(_POST_UPDATE_ACTIVE.get('on')) if '_POST_UPDATE_ACTIVE' in globals() else False
+    post_running = post_on or post_age is not None
+    state = rec.get('state')
+    started = rec.get('started_ts')
+    same_boot = rec.get('boot') == _UPDATE_BOOT_ID
+    if not isinstance(started, (int, float)) or now - started > 3 * 3600:
+        rec, state = {}, None
+
+    job = {'kind': 'console', 'name': 'infra-TAK', 'from': _vlabel(rec.get('from_version')),
+           'to': _vlabel(rec.get('to_version') or (VERSION if not same_boot else '')),
+           'step_count': len(_UPDATE_PHASES), 'estimate': 'history' if learned else 'typical'}
+
+    if state == 'failed':
+        ended = rec.get('ended_ts')
+        if isinstance(ended, (int, float)) and now - ended < _UPDATE_BAR_FAILED_SHOW_S and same_boot:
+            err = ((rec.get('result') or {}).get('error') or 'The update did not finish.')
+            job.update({'state': 'failed', 'active': False, 'step': str(err)[:160], 'percent': 0,
+                        'eta_s': None, 'elapsed_s': int((ended or now) - started)})
+            return job
+        return None
+
+    phase, phase_t0 = None, None
+    if state == 'running' and same_boot:
+        phase, phase_t0 = rec.get('phase') or 'fetch', rec.get('phase_started')
+    elif state == 'restarting' and same_boot:
+        phase, phase_t0 = 'restart', rec.get('phase_started')
+    elif state == 'restarting':                      # this console is the new one
+        if rec.get('phase') == 'complete':
+            fin = rec.get('finished_ts') or now
+            if now - fin < _UPDATE_BAR_DONE_SHOW_S:
+                job.update({'state': 'done', 'active': False, 'step': 'Update complete',
+                            'step_index': len(_UPDATE_PHASES), 'percent': 100, 'eta_s': 0,
+                            'elapsed_s': int(fin - started), 'to': _vlabel(VERSION)})
+                return job
+            return None
+        if post_running or now - _CONSOLE_BOOT_TS < 20:
+            phase = 'finishing'
+            phase_t0 = rec.get('phase_started') if rec.get('phase') == 'finishing' else _CONSOLE_BOOT_TS
+        else:
+            # Nothing to re-deploy on this start (same version, or the re-deploy is off): done.
+            try:
+                if rec.get('phase') == 'restart':
+                    _update_phase_enter(rec, 'complete', started=_CONSOLE_BOOT_TS)
+                rec['phase'] = 'complete'
+                rec['finished_ts'] = _CONSOLE_BOOT_TS
+                _update_status_write(rec)
+            except Exception:
+                pass
+            if now - _CONSOLE_BOOT_TS < _UPDATE_BAR_DONE_SHOW_S:
+                job.update({'state': 'done', 'active': False, 'step': 'Update complete',
+                            'step_index': len(_UPDATE_PHASES), 'percent': 100, 'eta_s': 0,
+                            'elapsed_s': int(_CONSOLE_BOOT_TS - started), 'to': _vlabel(VERSION)})
+                return job
+            return None
+    elif post_running:
+        # A re-deploy after a restart that did not come from Update Now (an update over SSH).
+        phase = 'finishing'
+        phase_t0 = now - (post_age or 0)
+        started = phase_t0
+        job.update({'from': '', 'to': _vlabel(VERSION)})
+        rec = {}
+    if phase not in _UPDATE_PHASE_KEYS:
+        return None
+
+    if not isinstance(phase_t0, (int, float)):
+        phase_t0 = now
+    idx = _UPDATE_PHASE_KEYS.index(phase)
+    done = rec.get('phase_done') or {}
+    done_s = sum(float(done.get(k) or est[k]) for k in _UPDATE_PHASE_KEYS[:idx])
+    in_phase = max(0.0, now - phase_t0)
+    left_here = est[phase] - in_phase
+    overdue = left_here < 0
+    remaining = max(0.0, left_here) + sum(est[k] for k in _UPDATE_PHASE_KEYS[idx + 1:])
+    if overdue:
+        # Running past the usual time: never claim "0 s left" while work is still going on.
+        remaining += min(60.0, max(10.0, est[phase] * 0.25))
+    pct = 100.0 * (done_s + in_phase) / max(1.0, done_s + in_phase + remaining)
+    job.update({'state': 'running', 'active': True, 'phase': phase, 'step_index': idx + 1,
+                'step': _UPDATE_PHASES[idx][1], 'detail': rec.get('step') or '',
+                'elapsed_s': int(max(0.0, now - started)) if isinstance(started, (int, float)) else int(in_phase),
+                'eta_s': int(round(remaining)), 'overdue': overdue,
+                'percent': int(max(2, min(97, pct)))})
+    return job
+
+
+_UPDATE_BAR_MODULE_NAMES = {
+    'takserver': 'TAK Server', 'takportal': 'TAK Portal', 'cloudtak': 'CloudTAK', 'authentik': 'Authentik',
+    'mediamtx': 'MediaMTX', 'nodered': 'Node-RED', 'guarddog': 'Guard Dog', 'caddy': 'Caddy',
+    'fedhub': 'Federation Hub', 'netbird': 'NetBird', 'webodm': 'WebODM', 'atlas': 'ATLAS MDM',
+    'remote_assist': 'EUD Remote Assist', 'tak_video_restreamer': 'TAK Video Restreamer',
+    'cesium_tiles': 'Cesium 3D Tiles', 'emailrelay': 'Email Relay', 'meshrelay': 'MeshRelay',
+    'clientfeed': 'TAK Client Feed', 'simulator': 'TAK Simulator',
+}
+
+
+def _iso_ts(s):
+    from datetime import timezone as _dt_timezone
+    try:
+        return datetime.strptime(str(s), '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=_dt_timezone.utc).timestamp()
+    except Exception:
+        return None
+
+
+def _update_bar_module_jobs(now):
+    """Module updates in flight, from the module-results record."""
+    jobs = []
+    try:
+        data = _mod_results_load()
+    except Exception:
+        return jobs
+    for key, m in (data or {}).items():
+        last = (m or {}).get('last') or {}
+        if last.get('outcome') != 'running' or last.get('kind') != 'update':
+            continue
+        t0 = _iso_ts(last.get('started_at'))
+        if t0 is None or now - t0 > 6 * 3600:
+            continue
+        past = []
+        for h in (m.get('history') or []):
+            if h.get('outcome') == 'ok' and h.get('kind') == 'update':
+                a, b = _iso_ts(h.get('started_at')), _iso_ts(h.get('finished_at'))
+                if a and b and 0 < b - a < 3 * 3600:
+                    past.append(b - a)
+        med = _median(past[:_UPDATE_DURATIONS_KEEP])
+        est = float(med if med is not None else _UPDATE_BAR_MODULE_TYPICAL_S)
+        elapsed = max(0.0, now - t0)
+        remaining = est - elapsed
+        overdue = remaining < 0
+        if overdue:
+            remaining = min(120.0, max(15.0, est * 0.25))
+        step = str(last.get('step') or '')
+        jobs.append({'kind': 'module', 'module': key,
+                     'name': _UPDATE_BAR_MODULE_NAMES.get(key, key.replace('_', ' ').title()),
+                     'from': _vlabel(last.get('from')), 'to': _vlabel(last.get('to')),
+                     'state': 'running', 'active': True,
+                     'step': '' if step in ('', 'started') else step, 'step_index': None, 'step_count': None,
+                     'elapsed_s': int(elapsed), 'eta_s': int(round(remaining)), 'overdue': overdue,
+                     'estimate': 'history' if med is not None else 'typical',
+                     'percent': int(max(2, min(97, 100.0 * elapsed / max(1.0, elapsed + remaining))))})
+    jobs.sort(key=lambda j: -j['elapsed_s'])
+    return jobs
+
+
+def _update_progress_snapshot(now=None):
+    """Everything the sidebar's upgrade status bar shows. Never raises."""
+    now = time.time() if now is None else now
+    jobs = []
+    try:
+        est, learned = _update_phase_estimates()
+        cj = _update_bar_console_job(now, est, learned)
+        if cj:
+            jobs.append(cj)
+    except Exception as e:
+        print(f"[update-bar] console job: {e}", flush=True)
+    try:
+        jobs.extend(_update_bar_module_jobs(now))
+    except Exception as e:
+        print(f"[update-bar] module jobs: {e}", flush=True)
+    return {'active': any(j.get('active') for j in jobs), 'jobs': jobs, 'boot': _UPDATE_BOOT_ID}
+
+
+@app.route('/api/update/progress')
+@login_required
+def update_progress():
+    """The sidebar's upgrade status bar polls this: what is being upgraded and the time left."""
+    resp = jsonify(_update_progress_snapshot())
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
 
 
 def _update_apply_run(_update_lock, _job_id):
@@ -15138,7 +15565,9 @@ def _update_apply_run(_update_lock, _job_id):
 
         # ops #1329 (items 1-3): with HEAD still where it was, read the new tree, install the
         # libraries it pins and compile-check it. A verdict of "no" stops here, nothing changed.
-        _update_set_step(_job_id, 'Checking the new release before installing it...')
+        _update_set_step(_job_id, 'Checking the new release before installing it...',
+                         phase='preflight',
+                         to_version=None if _apply_dev else target_label)
         _pf_ok, _pf_msg = _update_preflight_tree(console_dir, target_ref, git_cfg=git_cfg)
         if not _pf_ok:
             return _fail_release_lock({'success': False, 'error': _pf_msg})
@@ -15173,7 +15602,7 @@ def _update_apply_run(_update_lock, _job_id):
             _start_boot_deferred_containers()      # ops #1877
         except Exception:
             pass
-        _update_set_step(_job_id, 'Installing the new release...')
+        _update_set_step(_job_id, 'Installing the new release...', phase='install')
         checkout = _git(['checkout', '--force', target_ref], timeout=30)
         if checkout.returncode != 0 and '.lock' in _git_err(checkout).lower():
             if _update_clear_stale_git_locks(console_dir):
@@ -15216,6 +15645,7 @@ def _update_apply_run(_update_lock, _job_id):
         # at once, and the new console reads this record to tell the page how the job ended.
         _rec = _update_status_read() or {}
         if _rec.get('job') == _job_id:
+            _update_phase_enter(_rec, 'restart')
             _rec.update({'state': 'restarting', 'step': 'Restarting the console...',
                          'result': {'success': True, 'output': f'Updated to {target_label}',
                                     'restart_required': True}})
@@ -148501,6 +148931,7 @@ def _post_update_auto_deploy():
                     time.sleep(10)
                     _w += 10
                 _POST_UPDATE_ACTIVE['on'] = True
+                _update_progress_finishing_begin()
                 _run_post_update()
                 _pu_ok = True
             except Exception as _e:
@@ -148508,6 +148939,7 @@ def _post_update_auto_deploy():
                 print(f"Post-update: migration thread error: {_e}", flush=True)
             finally:
                 _POST_UPDATE_ACTIVE['on'] = False
+                _update_progress_finishing_end(_pu_ok)
                 try:
                     s_done = load_settings()
                     _pu_stamped, _pu_msg = _post_update_finish_settings(
