@@ -1046,6 +1046,19 @@ def converge_startup(ctx, log=None):
     return _sync_publish_entry(ctx, _log)
 
 
+def resync_publish_entry(ctx, log=None):
+    """ops #2287: MediaMTX was just (re)deployed. Its yml is new and has no Simulator entry, so
+    the next scenario would publish nothing until a console restart. The MediaMTX deploy calls
+    this at its end. No Simulator installed: nothing to do. Never raises. True if the yml changed."""
+    try:
+        settings = ctx['load_settings']()
+        if not settings.get('simulator_enabled') or not os.path.isfile(os.path.join(SIM_INSTALL_DIR, 'docker-compose.yml')):
+            return False
+        return _sync_publish_entry(ctx, log or (lambda m: print(m, flush=True)))
+    except Exception:
+        return False
+
+
 # ── registration ──────────────────────────────────────────────────────────────
 
 def register(ctx):

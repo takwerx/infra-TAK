@@ -710,3 +710,31 @@ def test_target_when_detection_fails_is_links_only_and_does_not_raise():
         raise RuntimeError('x')
     assert simmod._publish_target({'detect_modules': boom}, {})['mode'] == 'none'
     assert simmod._publish_target({}, {})['mode'] == 'none'
+
+
+def test_resync_puts_the_entry_back_after_a_mediamtx_redeploy(tmp_path, monkeypatch):
+    """Box test, Dec 15 (ops #2287): Remove then Deploy MediaMTX writes a new yml without the
+    Simulator's entry, and nothing put it back until a console restart: scenarios ran with no video."""
+    monkeypatch.setattr(simmod, 'SIM_INSTALL_DIR', str(tmp_path))
+    (tmp_path / 'docker-compose.yml').write_text('x')
+    seen = {}
+    ctx = _ctx({}, {'simulator_enabled': True, 'simulator_publish_password': PW})
+    ctx['_mediamtx_converge_simulator_publish'] = lambda log, password='', path_re='': seen.update(p=password, r=path_re) or True
+    assert simmod.resync_publish_entry(ctx, lambda m: None) is True
+    assert seen == {'p': PW, 'r': simmod.SIM_PUBLISH_PATH_RE}
+
+
+def test_resync_does_nothing_without_a_simulator_and_never_raises(tmp_path, monkeypatch):
+    monkeypatch.setattr(simmod, 'SIM_INSTALL_DIR', str(tmp_path))     # no compose file here
+    called = []
+    ctx = _ctx({}, {'simulator_enabled': True})
+    ctx['_mediamtx_converge_simulator_publish'] = lambda *a, **k: called.append(1) or True
+    assert simmod.resync_publish_entry(ctx, lambda m: None) is False and not called
+    assert simmod.resync_publish_entry({}, lambda m: None) is False
+
+
+def test_mediamtx_deploy_calls_the_simulator_resync_before_it_reports_done():
+    i = APP.index("mod_registry.simulator.resync_publish_entry(mod_registry.get_ctx(), plog)")
+    seg = APP[APP.rindex('plog("━━━', 0, i):APP.index("mediamtx_deploy_status.update({'running': False, 'complete': True", i)]
+    assert "_mediamtx_converge_cloudtak_read(plog)" in seg and 'except Exception' in seg
+    assert "mod_registry.MODULES.get('simulator')" in seg
