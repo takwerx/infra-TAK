@@ -40,6 +40,22 @@ Back to the [README](../README.md).
 
 > **Cloud servers and relays:** infra-TAK opens these ports in the server's own firewall, but it can't reach your cloud provider's firewall (AWS security group, Oracle security list, Azure NSG). Allow the ones you use there yourself, module ports included: a tablet that can't reach 8449 installs the ATLAS agent and then times out. On an Oracle relay, the paste-in rule block in [RELAY-SETUP.md](RELAY-SETUP.md#the-fast-way--cloud-shell-recommended) covers all of them.
 
+### Traccar tracker ports: where to open them
+
+Open only the ports of the brands you tick in the Traccar module. infra-TAK opens them in the box's own firewall (ufw or firewalld) when you deploy. The phone apps (Traccar Client, OwnTracks) use HTTPS 443 and need nothing here.
+
+| Port (TCP) | Brand | Cloud server (AWS security group, Oracle security list, Azure NSG) | Home server (router port forward to the box) | Behind a relay (relay's cloud firewall; the relay forwards it already) |
+|------------|-------|-------------------------------------------------------------------|----------------------------------------------|-------------------------------------------------------------------------|
+| 5027 | Teltonika | Allow 5027/tcp from anywhere | Forward 5027/tcp, see [DDNS-SETUP.md](DDNS-SETUP.md) | Allow 5027/tcp, see [RELAY-SETUP.md](RELAY-SETUP.md) |
+| 5023 | GT06 | Allow 5023/tcp from anywhere | Forward 5023/tcp | Allow 5023/tcp |
+| 5013 | H02 | Allow 5013/tcp from anywhere | Forward 5013/tcp | Allow 5013/tcp |
+| 5004 | Queclink GL200 | Allow 5004/tcp from anywhere | Forward 5004/tcp | Allow 5004/tcp |
+| 5020 | Meitrack | Allow 5020/tcp from anywhere | Forward 5020/tcp | Allow 5020/tcp |
+| 5011 | Suntech | Allow 5011/tcp from anywhere | Forward 5011/tcp | Allow 5011/tcp |
+| 5093 | Watch | Allow 5093/tcp from anywhere | Forward 5093/tcp | Allow 5093/tcp |
+
+A relay set up before Traccar came out gets the new forward rules when the console starts after the update. If a tracker connects to the relay and gets no answer, press **Update Relay** on the Connectivity page.
+
 ## Tier 3 — Caddy-loopback (bound to `127.0.0.1`, **deny in UFW**)
 
 Reached only through Caddy on 443 via the public FQDN. Raw ports are NOT reachable from the internet. v0.9.12 enforces this via `!reset` Docker port overrides plus UFW deny rules.
