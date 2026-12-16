@@ -144017,15 +144017,10 @@ def _startup_migrations():
         except Exception as _mtx_ct_e:
             print(f"Startup migration: mediamtx CloudTAK-read converge error (non-fatal): {_mtx_ct_e}", flush=True)
 
-        # ops #2287 — the TAK Simulator's own test video: its MediaMTX publish entry, and one
-        # automatic engine rebuild after a console update (the image needs ffmpeg; without this
-        # the operator would have to know to press Rebuild Now). After the converges above: both
-        # may restart MediaMTX, and the rebuild runs in its own thread.
-        try:
-            mod_registry.simulator.converge_startup(mod_registry.get_ctx(),
-                                                    lambda m: print(f"Startup migration:{m}", flush=True))
-        except Exception as _sim_vid_e:
-            print(f"Startup migration: Simulator test-video converge error (non-fatal): {_sim_vid_e}", flush=True)
+        # ops #2287 — the TAK Simulator's test-video converge does NOT run here: this function runs
+        # before the module registry is loaded, so `mod_registry.simulator` does not exist yet
+        # (box test, Dec 15: "module 'modules' has no attribute 'simulator'", nothing rebuilt).
+        # It starts as a thread after the registry load: `_simulator_video_converge_on_start`.
 
         # v10.1.32 — heal apt sources left pointing at a vanished install medium
         # (USB/ISO installs; see _apt_disable_dead_local_sources). One converge here
@@ -149392,6 +149387,26 @@ def _wazuh_reassert_on_start():
 
 
 threading.Thread(target=_wazuh_reassert_on_start, daemon=True, name='wazuh-reassert').start()
+
+
+def _simulator_video_converge_on_start():
+    """ops #2287: the TAK Simulator's own test video at console start, and so after every Update
+    Now: (1) one automatic engine rebuild when the image is older than this console (the image
+    needs ffmpeg; the operator must not have to know about Rebuild Now), (2) otherwise the MediaMTX
+    publish entry is put back (a MediaMTX redeploy rewrites its yml). It starts here, after the
+    module registry is loaded, like the Wazuh check above: _startup_migrations runs earlier and
+    finds no module. The converges there have settled MediaMTX by now. The rebuild runs in its
+    own thread and is tried once per console version."""
+    time.sleep(20)           # let the broker, the console and the MediaMTX converges settle
+    try:
+        if mod_registry.MODULES.get('simulator'):
+            mod_registry.simulator.converge_startup(mod_registry.get_ctx(),
+                                                    lambda m: print(f"Startup migration:{m}", flush=True))
+    except Exception as _sim_vid_e:
+        print(f"Simulator test-video converge error (non-fatal): {_sim_vid_e}", flush=True)
+
+
+threading.Thread(target=_simulator_video_converge_on_start, daemon=True, name='simulator-video-converge').start()
 print(f"[startup] module registry loaded: {_registry_loaded}", flush=True)
 _caddy_registry_loaded()
 

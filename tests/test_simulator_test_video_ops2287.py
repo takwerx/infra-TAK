@@ -686,8 +686,23 @@ def test_hooks_are_wired_in_deploy_rebuild_uninstall_and_console_start():
         seg = body[body.index(fn):]
         seg = seg[:seg.index('\ndef ', 10)] if '\ndef ' in seg[10:] else seg
         assert '_sync_publish_entry(' in seg, fn
-    assert 'converge_startup(' in APP[APP.index('def _startup_migrations'):]
     assert "'_mediamtx_converge_simulator_publish': _mediamtx_converge_simulator_publish" in APP
+
+
+def test_startup_converge_runs_after_the_module_registry_is_loaded():
+    """Box test, Dec 15 (ops #2287): `_startup_migrations` runs BEFORE the module registry loads, so
+    `mod_registry.simulator` did not exist there ("module 'modules' has no attribute 'simulator'")
+    and Update Now never rebuilt the old image. The converge must start as a thread after
+    `init_registry` (same as the Wazuh check), and must not sit in `_startup_migrations`."""
+    mig = APP[APP.index('def _startup_migrations'):]
+    mig = mig[:mig.index('\ndef ', 10)]
+    assert 'converge_startup(' not in mig
+    init = APP.index('mod_registry.init_registry(app, _MODULE_CTX, login_required)')
+    hook = APP.index("threading.Thread(target=_simulator_video_converge_on_start, daemon=True, name='simulator-video-converge').start()")
+    assert hook > init
+    fn = APP[APP.index('def _simulator_video_converge_on_start'):hook]
+    assert "mod_registry.MODULES.get('simulator')" in fn and 'converge_startup(mod_registry.get_ctx()' in fn
+    assert 'except Exception' in fn         # never stops the console
 
 
 def test_target_when_detection_fails_is_links_only_and_does_not_raise():
