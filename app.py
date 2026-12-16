@@ -135906,28 +135906,38 @@ def _mediamtx_cloudtak_read_patch(text, subnets):
 
 
 # ops #2287: the TAK Simulator makes its own test video and PUBLISHES it to this MediaMTX. Only
-# localhost may publish, and the Simulator container is not localhost, so it gets its own entry
-# (publish only, only from its Docker network), found again by this marker line. Same method as
-# the CloudTAK read entry above (kept as its own function: tests load that one by name).
-_MTX_SIM_PUBLISH_MARK = ('# infra-TAK: the TAK Simulator (its Docker network) may publish its test '
-                         'video without a password (ops #2287)')
+# localhost may publish, and the Simulator container is not localhost, so it gets its own entry,
+# found again by this marker line (same method as the CloudTAK read entry above; kept as its own
+# function: tests load that one by name). Security conditions: a dedicated user with a generated
+# password (stored hashed here, plain text only in the Simulator's .env, mode 600), `publish`
+# only, and `path` limited to the Simulator's stream names (never `all`). The Docker network
+# (`ips`) stays as a second lock only: the `infratak` network is shared with other containers.
+_MTX_SIM_PUBLISH_MARK = ('# infra-TAK: the TAK Simulator may publish its test video, with its own login, '
+                         'to its own stream names only (ops #2287)')
+_MTX_SIM_PUBLISH_USER = 'simulator'
+_MTX_SIM_PUBLISH_PASS_RE = re.compile(r'sha256:[A-Za-z0-9+/]{43}=')
+_MTX_SIM_PUBLISH_PATH_RE = re.compile(r'~\^[A-Za-z0-9|()\[\]{},_^$-]{1,400}\$')   # no `.` or `+`: no wildcard
 
 
-def _mediamtx_simulator_publish_patch(text, subnets):
+def _mediamtx_simulator_publish_patch(text, subnets, pass_hash='', path_re=''):
     """Return mediamtx.yml text with the Simulator publish entry set to `subnets` (removed when
-    `subnets` is empty). Only the entry under our marker line is touched; the removal takes an
-    entry only when it ends after its one `publish` line. No top-level `authInternalUsers:`
-    list → text unchanged."""
-    out = re.sub(r'(?m)^' + re.escape(_MTX_SIM_PUBLISH_MARK) + r'\n- user: any\n'
-                 r'  ips: \[[^\]\n]*\]\n  permissions:\n  - action: publish\n(?![ \t]+\S)', '', text)
+    `subnets` is empty). `pass_hash` is MediaMTX's `sha256:<base64>` form of the Simulator's
+    login and `path_re` its `~^...$` path rule; a missing or malformed one removes the entry and
+    writes none (never a wide-open entry). Only the entry under our marker line is touched; the
+    removal takes an entry only when it ends after its one `publish` rule. No top-level
+    `authInternalUsers:` list -> text unchanged."""
+    out = re.sub(r'(?m)^' + re.escape(_MTX_SIM_PUBLISH_MARK) + r'\n- user: ' + _MTX_SIM_PUBLISH_USER + r'\n'
+                 r'  pass: [^\n]*\n  ips: \[[^\]\n]*\]\n  permissions:\n  - action: publish\n'
+                 r'    path: [^\n]*\n(?![ \t]+\S)', '', text)
     out = re.sub(r'(?m)^' + re.escape(_MTX_SIM_PUBLISH_MARK) + r'[ \t]*\n', '', out)
-    if subnets:
+    if subnets and _MTX_SIM_PUBLISH_PASS_RE.fullmatch(pass_hash or '') and _MTX_SIM_PUBLISH_PATH_RE.fullmatch(path_re or ''):
         m = re.search(r'(?m)^authInternalUsers:[ \t]*(?:#[^\n]*)?\n(?=(?:[ \t]*(?:#[^\n]*)?\n)*- )', out)
         if not m:
             return text
         ips = ', '.join(f"'{s}'" for s in subnets)
-        out = (out[:m.end()] + f'{_MTX_SIM_PUBLISH_MARK}\n- user: any\n  ips: [{ips}]\n'
-               '  permissions:\n  - action: publish\n' + out[m.end():])
+        out = (out[:m.end()] + f'{_MTX_SIM_PUBLISH_MARK}\n- user: {_MTX_SIM_PUBLISH_USER}\n'
+               f'  pass: {pass_hash}\n  ips: [{ips}]\n'
+               f"  permissions:\n  - action: publish\n    path: '{path_re}'\n" + out[m.end():])
     return out
 
 
@@ -136102,7 +136112,7 @@ def _mediamtx_converge_cloudtak_read(log=None, cfg=None, probe=True):
     return True
 
 
-def _mediamtx_converge_simulator_publish(log=None):
+def _mediamtx_converge_simulator_publish(log=None, password='', path_re=''):
     """ops #2287: keep the standalone MediaMTX's Simulator publish entry matching where the
     TAK Simulator container sits (its Docker networks). Simulator gone (no container, no
     ~/tak-simulator compose) -> the entry is removed; container missing mid-deploy or Docker
@@ -136110,7 +136120,9 @@ def _mediamtx_converge_simulator_publish(log=None):
     The old file is kept; when MediaMTX is not active after the restart the old text goes back
     and MediaMTX restarts again, so a bad edit never leaves the box without its streams.
     Restarts MediaMTX only when the file changed and the operator has not stopped it.
-    Returns True if changed."""
+    `password` is the Simulator's generated login (the file keeps only its sha256 form) and
+    `path_re` the `~^...$` rule for the stream names it may publish; without both, no entry is
+    written (an existing one is removed). Returns True if changed."""
     _log = log or (lambda m: print(m, flush=True))
     cfg_path = '/usr/local/etc/mediamtx.yml'
     if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
@@ -136125,7 +136137,9 @@ def _mediamtx_converge_simulator_publish(log=None):
             cur = _cf.read()
     except OSError:
         cur = _read_priv(cfg_path)
-    patched = _mediamtx_simulator_publish_patch(cur, subnets)
+    pass_hash = ('sha256:' + _b64.b64encode(hashlib.sha256(password.encode()).digest()).decode()
+                 if password else '')
+    patched = _mediamtx_simulator_publish_patch(cur, subnets, pass_hash, path_re)
     if patched == cur:
         return False
     _write_priv(cfg_path + '.bak-simulator', cur)
@@ -136149,8 +136163,11 @@ def _mediamtx_converge_simulator_publish(log=None):
             _log("  ✗ MediaMTX did not start with the Simulator publish entry; the old file is back "
                  "(the Simulator shows video links only)")
             return False
-    if subnets:
-        _log(f"  ✓ MediaMTX: the TAK Simulator ({', '.join(subnets)}) may now publish its test video (publish only)")
+    if subnets and pass_hash and path_re:
+        _log(f"  ✓ MediaMTX: the TAK Simulator ({', '.join(subnets)}) may publish its own stream names "
+             "with its own login (publish only)")
+    elif subnets:
+        _log("  ⚠ MediaMTX: no Simulator login or stream rule given; the Simulator publish entry is removed")
     else:
         _log("  ✓ MediaMTX: Simulator publish access removed (the Simulator is not on this box)")
     return True

@@ -18,8 +18,9 @@
 
 Every Simulator video (the drone feed `uas1`, CAM NORTH `cam-north`) stayed on "Buffering" in
 CloudTAK: the scenario wrote a link, and nothing published the stream to MediaMTX. The engine
-now runs one fixed-argument `ffmpeg` publisher per stream the running scenario names, stops it
-with the scenario, and MediaMTX gets one publish-only entry for the Simulator's Docker network.
+now runs one fixed-argument `ffmpeg` publisher per stream the running scenario names and stops it
+with the scenario. MediaMTX gets one entry for it: its own user with a generated password,
+`publish` only, on the Simulator's stream names only (never `all`).
 
 Proof test: test_a_scenario_with_video_publishes_its_streams fails on the base (no publisher
 code in the engine) and passes with the fix.
@@ -32,6 +33,7 @@ import re
 import subprocess
 import sys
 import types
+from urllib.parse import quote
 
 import yaml
 
@@ -90,8 +92,18 @@ def test_argv_is_a_fixed_list_and_the_stream_is_its_last_part():
     assert '-nostdin' in argv
 
 
+def test_ffmpeg_gets_one_lavfi_input_one_protocol_set_and_one_thread():
+    argv = video.build_argv('uas1', 'rtsp://host.docker.internal:8554', 'simulator', 'pw')
+    assert argv.count('-i') == 1 and argv[argv.index('-i') - 2:argv.index('-i') + 2] == ['-f', 'lavfi', '-i', argv[argv.index('-i') + 1]]
+    assert argv[argv.index('-i') + 1].split('=')[0] in ('testsrc2', 'smptebars')
+    assert argv[argv.index('-protocol_whitelist') + 1] == 'rtsp,tcp,rtp'
+    assert argv[argv.index('-threads') + 1] == '1'
+    assert not any('drawtext' in a or 'fontfile' in a or 'text=' in a for a in argv)   # no scenario text on screen
+
+
 def test_bad_stream_names_never_reach_ffmpeg():
-    for bad in ('', 'a b', 'a;b', 'a/b', '../x', '-f', '$(id)', 'a\nb', 'a' * 65, '`id`', 'a?x=1', 'ü'):
+    for bad in ('', 'a b', 'a;b', 'a/b', '../x', '-f', '$(id)', 'a\nb', 'a' * 33, '`id`', 'a?x=1', 'ü',
+                'UAS 1; rm -rf /', 'CAM NORTH', 'Cam', 'a_b', '-x', 'x\n', 'a:b@c'):
         assert not video.valid_stream(bad), bad
         try:
             video.build_argv(bad, 'rtsp://h:8554')
@@ -99,12 +111,12 @@ def test_bad_stream_names_never_reach_ffmpeg():
             pass
         else:
             raise AssertionError(f'built a command for {bad!r}')
-    for good in ('uas1', 'cam-north', 'A_b-9'):
+    for good in ('uas1', 'cam-north', 'sim-a-9', 'a' * 32):
         assert video.valid_stream(good)
 
 
 def test_bad_publish_urls_are_refused():
-    for bad in ('', 'http://h:8554', 'rtsp://h:8554/x', 'rtsp://h:8554 -f x', 'rtsp://a@h:8554',
+    for bad in ('', 'http://h:8554', 'rtsp://h:8554/x', 'rtsp://h:8554 -f x', 'rtsp://a@h:8554', 'rtsps://h:8555',
                 'rtsp://h:8554;id', 'file:///etc/passwd', 'rtsp://'):
         assert not video.valid_base(bad), bad
     p, procs, logs = _pubs(base='rtsp://h:8554/../x')
@@ -134,6 +146,56 @@ def test_a_failed_start_logs_without_the_password():
     p = video.Publishers('rtsp://h:8554', 'publish', 'sekret', logs.append, popen=boom)
     assert p.ensure('uas1') is False
     assert logs and all('sekret' not in m for m in logs)
+
+
+def test_the_password_is_in_no_log_line_no_status_and_no_page_text():
+    """PROOF (Security 5): force a publish failure (start error, then a publisher that dies at
+    once, over and over) and read everything the engine shows: log, publishers status, run status."""
+    secret = 'S3cretPubPw9'
+    logs = []
+
+    def boom(argv, **k):
+        raise OSError(f'cannot run {argv}')
+    p = video.Publishers('rtsp://h:8554', 'simulator', secret, logs.append, popen=boom)
+    assert p.ensure('uas1') is False
+    q, procs, qlogs = _pubs(user='simulator', password=secret)
+    run = _run_with_video(q)
+    for _ in range(3):
+        for e in run.entities:
+            run._emit_pli(e)
+        for x in procs:
+            x.dead = True
+        q.watch()
+    shown = repr(logs) + repr(qlogs) + repr(q.status()) + repr(run.snapshot())
+    import json
+    shown += json.dumps(run.snapshot(), default=str)
+    assert secret not in shown and quote(secret, safe='') not in shown
+    assert not re.search(r'simulator:(?!\*\*\*)', shown)      # the login name may show; its password never
+    assert any('stopped right after it started' in m for m in qlogs)     # the hint names no login
+
+
+def test_a_hostile_callsign_or_stream_reaches_no_ffmpeg_argument():
+    """PROOF (Security 3): scenario text is untrusted. A hostile callsign is never used in the
+    command; a stream name that is valid for the scenario but not publishable gets no process."""
+    import json
+    from engine.sim import Run
+    hostile = "x';$(id)`touch /tmp/pwn` \\n -f lavfi -i /etc/passwd"
+    raw = json.loads((REPO / 'simulator' / 'scenarios' / 'drone-patrol.json').read_text())
+    raw['entities'].append({'id': 'h1', 'callsign': hostile[:32], 'type': 'b-m-p-s-p-loc', 'team': 'Cyan',
+                            'interval_s': 5, 'stale_s': 60, 'video': {'stream': 'Cam_North'},
+                            'path': {'kind': 'static', 'at': [10, 10]}})
+    doc = sc.validate(raw, 'hostile')
+    p, procs, logs = _pubs()
+    lane = types.SimpleNamespace(exercise=False, channel='tak_simulation', send=lambda *a, **k: True,
+                                 flush=lambda **k: None, stop=lambda: None, connected=True, stats=lambda: {})
+    run = Run(doc, {'center': (0.0, 0.0), 'tempo': 1.0, 'loop': None, 'params': {'max_msgs_per_sec': 50}},
+              {'1': lane}, lambda m: None, 'rtsp://stream.x:8554', 'tak_simulation', publishers=p)
+    for e in run.entities:
+        run._emit_pli(e)
+    streams = sorted(x.argv[-1].rsplit('/', 1)[1] for x in procs)
+    assert streams == ['uas1']                                   # 'Cam_North' got no process
+    assert all(hostile[:10] not in ' '.join(x.argv) for x in procs)
+    assert any('not publishable' in m for m in logs)
 
 
 # ── life cycle ────────────────────────────────────────────────────────────────
@@ -175,6 +237,36 @@ def test_no_more_than_the_cap_of_streams():
     p, procs, _ = _pubs(max_streams=2)
     assert p.ensure('a1') and p.ensure('a2') and not p.ensure('a3')
     assert len(procs) == 2
+
+
+def _scenario_with_streams(n):
+    import json
+    raw = json.loads((REPO / 'simulator' / 'scenarios' / 'drone-patrol.json').read_text())
+    for i in range(n):
+        raw['entities'].append({'id': f'v{i}', 'callsign': f'V{i}', 'type': 'b-m-p-s-p-loc', 'team': 'Cyan',
+                                'interval_s': 5, 'stale_s': 60, 'video': {'stream': f'cam-{i}'},
+                                'path': {'kind': 'static', 'at': [10, 10]}})
+    for e in raw['entities']:
+        if e.get('video') and e['id'] != 'v0' and not e['id'].startswith('v'):
+            e.pop('video')
+    return raw
+
+
+def test_a_scenario_that_names_more_than_eight_streams_is_refused_with_a_plain_message():
+    """PROOF (Security 6): the cap is checked when the scenario is read, so no run starts."""
+    sc.validate(_scenario_with_streams(8), 'eight')
+    try:
+        sc.validate(_scenario_with_streams(9), 'nine')
+    except sc.ScenarioError as e:
+        assert any('at most 8 test pictures' in m for m in e.errors), e.errors
+    else:
+        raise AssertionError('nine streams were accepted')
+    # entities that share a stream count once
+    raw = _scenario_with_streams(9)
+    for e in raw['entities']:
+        if e['id'].startswith('v'):
+            e['video'] = {'stream': 'cam-0'}
+    sc.validate(raw, 'shared')
 
 
 def test_no_publish_url_means_links_only():
@@ -237,7 +329,20 @@ def test_the_dockerfile_installs_ffmpeg_from_the_pinned_base_and_checks_it():
     assert 'curl' not in df and 'wget' not in df and 'http' not in df.split('FROM', 1)[1].replace('https://', '')
 
 
+def test_the_container_has_process_and_memory_limits_and_keeps_its_lock_down():
+    c = yaml.safe_load(simmod.SIM_DOCKER_COMPOSE.format(version='x', uid=1000, gid=1000, port=5090,
+                                                       infratak_net='infratak'))['services']['simulator']
+    assert c['pids_limit'] == 256 and c['mem_limit'] == '1g'
+    assert c['read_only'] is True and c['cap_drop'] == ['ALL'] and c['security_opt'] == ['no-new-privileges:true']
+    assert c['tmpfs'] == ['/tmp'] and not any('docker.sock' in v for v in c['volumes'])
+
+
 # ── MediaMTX publish entry ────────────────────────────────────────────────────
+
+import base64, hashlib  # noqa: E402
+PW = 'f0e1d2c3b4a5968778695a4b3c2d1e0f'
+PASS_HASH = 'sha256:' + base64.b64encode(hashlib.sha256(PW.encode()).digest()).decode()
+PATH_RE = simmod.SIM_PUBLISH_PATH_RE
 
 MTX = """logLevel: info
 authMethod: internal
@@ -269,18 +374,53 @@ def _load(*names, **extra):
     return ns
 
 
-def _patch(text, subnets):
-    ns = _load('_MTX_SIM_PUBLISH_MARK', '_mediamtx_simulator_publish_patch')
-    return ns['_mediamtx_simulator_publish_patch'](text, subnets)
+_SIM_NAMES = ('_MTX_SIM_PUBLISH_MARK', '_MTX_SIM_PUBLISH_USER', '_MTX_SIM_PUBLISH_PASS_RE',
+              '_MTX_SIM_PUBLISH_PATH_RE', '_mediamtx_simulator_publish_patch')
 
 
-def test_entry_lets_the_simulator_network_publish_and_nothing_else():
+def _patch(text, subnets, pass_hash=PASS_HASH, path_re=PATH_RE):
+    ns = _load(*_SIM_NAMES)
+    return ns['_mediamtx_simulator_publish_patch'](text, subnets, pass_hash, path_re)
+
+
+def test_entry_is_its_own_user_with_a_password_publish_only_on_its_own_paths():
+    """PROOF (Security 4): not `any`, not passwordless, not `all` paths."""
     out = _patch(MTX, ['172.18.0.0/16'])
     users = yaml.safe_load(out)['authInternalUsers']
     new = users[0]
-    assert new['user'] == 'any' and new['ips'] == ['172.18.0.0/16']
-    assert new['permissions'] == [{'action': 'publish'}]
+    assert new['user'] == 'simulator' and new['user'] != 'any'
+    assert new['pass'] == PASS_HASH and PW not in out                 # only the hash is in the yml
+    assert new['ips'] == ['172.18.0.0/16']                            # second lock, not the only one
+    assert len(new['permissions']) == 1 and new['permissions'][0]['action'] == 'publish'
+    path = new['permissions'][0]['path']
+    assert path == PATH_RE and path.startswith('~^') and path.endswith('$') and path != 'all'
     assert users[1:] == yaml.safe_load(MTX)['authInternalUsers']      # operator entries untouched
+
+
+def test_no_entry_is_written_without_a_valid_password_hash_and_path_rule():
+    """A missing or odd login or path never turns into a wider entry."""
+    for h, r in (('', PATH_RE), (PASS_HASH, ''), ('plain', PATH_RE), (PASS_HASH, 'all'), (PASS_HASH, '~.+'),
+                 (PASS_HASH, '~^.+$'), (PASS_HASH, "~^a$'\n- user: any"), (PASS_HASH, '~^a\n$')):
+        assert _patch(MTX, ['172.18.0.0/16'], h, r) == MTX, (h, r)
+
+
+def test_path_rule_covers_every_preset_stream_and_sim_names_and_nothing_else():
+    import json
+    rule = re.compile(PATH_RE[1:])
+    names = set()
+    for f in (REPO / 'simulator' / 'scenarios').glob('*.json'):
+        for e in json.loads(f.read_text()).get('entities', []):
+            if e.get('video'):
+                names.add(e['video']['stream'])
+    assert names and all(rule.search(n) for n in names), names
+    assert set(simmod.SIM_PRESET_STREAMS) >= names
+    for good in ('sim-a', 'sim-my-cam-2', 'sim-' + 'a' * 28):
+        assert rule.search(good), good
+    for bad in ('', 'all', 'sim-', 'sim', 'sim-' + 'a' * 29, 'front-door', 'tvr-main', 'uas10', 'xuas1',
+                'uas1/x', 'cam-north2', 'Sim-a', 'sim-a\nx', 'live', 'cloudtak'):
+        assert not rule.search(bad), bad
+    assert all(video.valid_stream(n) for n in names)      # the engine can publish each one
+    assert video.valid_stream('sim-' + 'a' * 28)
 
 
 def test_entry_is_idempotent_follows_the_subnet_and_comes_out_again():
@@ -289,6 +429,9 @@ def test_entry_is_idempotent_follows_the_subnet_and_comes_out_again():
     moved = _patch(once, ['172.20.0.0/16'])
     assert moved.count('ops #2287') == 1 and '172.18' not in moved and '172.20.0.0/16' in moved
     assert _patch(moved, []) == MTX
+    other = 'sha256:' + base64.b64encode(hashlib.sha256(b'other').digest()).decode()
+    changed = _patch(once, ['172.18.0.0/16'], other)                   # a new password: one entry, new hash
+    assert changed.count('ops #2287') == 1 and other in changed and PASS_HASH not in changed
 
 
 def test_a_yml_without_the_user_list_is_never_touched():
@@ -297,10 +440,9 @@ def test_a_yml_without_the_user_list_is_never_touched():
 
 
 def test_both_marker_entries_live_side_by_side():
-    ns = _load('_MTX_CLOUDTAK_READ_MARK', '_mediamtx_cloudtak_read_patch',
-               '_MTX_SIM_PUBLISH_MARK', '_mediamtx_simulator_publish_patch')
+    ns = _load('_MTX_CLOUDTAK_READ_MARK', '_mediamtx_cloudtak_read_patch', *_SIM_NAMES)
     both = ns['_mediamtx_simulator_publish_patch'](
-        ns['_mediamtx_cloudtak_read_patch'](MTX, ['172.19.0.0/16']), ['172.18.0.0/16'])
+        ns['_mediamtx_cloudtak_read_patch'](MTX, ['172.19.0.0/16']), ['172.18.0.0/16'], PASS_HASH, PATH_RE)
     users = yaml.safe_load(both)['authInternalUsers']
     assert {u['ips'][0]: u['permissions'][0]['action'] for u in users[:2]} == {
         '172.18.0.0/16': 'publish', '172.19.0.0/16': 'read'}
@@ -336,9 +478,8 @@ def _converge_ns(tmp_path, subnets, active_after, calls, cfg_text=MTX):
 
     def fake_open(path, *a, **k):
         return real_open(cfg if path == '/usr/local/etc/mediamtx.yml' else path, *a, **k)
-    ns = _load('_MTX_SIM_PUBLISH_MARK', '_mediamtx_simulator_publish_patch',
-               '_mediamtx_converge_simulator_publish',
-               os=fake_os, re=re, time=types.SimpleNamespace(sleep=lambda s: None),
+    ns = _load(*_SIM_NAMES, '_mediamtx_converge_simulator_publish',
+               _b64=base64, hashlib=hashlib, os=fake_os, re=re, time=types.SimpleNamespace(sleep=lambda s: None),
                subprocess=types.SimpleNamespace(run=run), open=fake_open,
                _write_priv=lambda path, text: pathlib.Path(
                    str(cfg) + path[len('/usr/local/etc/mediamtx.yml'):]).write_text(text),
@@ -351,17 +492,31 @@ def test_converge_writes_the_entry_restarts_once_and_is_quiet_when_current(tmp_p
     calls = []
     ns, cfg, state = _converge_ns(tmp_path, ['172.18.0.0/16'], lambda n: True, calls)
     logs = []
-    assert ns['_mediamtx_converge_simulator_publish'](logs.append) is True
-    assert 'ops #2287' in cfg.read_text() and state['restarts'] == 1
-    assert ns['_mediamtx_converge_simulator_publish'](logs.append) is False      # idempotent
+    conv = ns['_mediamtx_converge_simulator_publish']
+    assert conv(logs.append, password=PW, path_re=PATH_RE) is True
+    text = cfg.read_text()
+    assert 'ops #2287' in text and state['restarts'] == 1
+    assert PASS_HASH in text and PW not in text and PW not in repr(logs)     # hash in the file, never the password
+    assert conv(logs.append, password=PW, path_re=PATH_RE) is False          # idempotent
     assert state['restarts'] == 1
+    assert (tmp_path / 'mediamtx.yml.bak-simulator').read_text() == MTX      # the old file is kept
+
+
+def test_converge_without_a_login_writes_no_entry_and_removes_an_old_one(tmp_path):
+    calls = []
+    ns, cfg, state = _converge_ns(tmp_path, ['172.18.0.0/16'], lambda n: True, calls)
+    conv = ns['_mediamtx_converge_simulator_publish']
+    assert conv(lambda m: None) is False and cfg.read_text() == MTX and state['restarts'] == 0
+    assert conv(lambda m: None, password=PW) is False and cfg.read_text() == MTX      # no path rule
+    assert conv(lambda m: None, password=PW, path_re=PATH_RE) is True
+    assert conv(lambda m: None) is True and cfg.read_text() == MTX                 # login lost: entry out
 
 
 def test_converge_puts_the_old_file_back_when_mediamtx_will_not_start(tmp_path):
     calls = []
     ns, cfg, state = _converge_ns(tmp_path, ['172.18.0.0/16'], lambda n: False, calls)
     logs = []
-    assert ns['_mediamtx_converge_simulator_publish'](logs.append) is False
+    assert ns['_mediamtx_converge_simulator_publish'](logs.append, password=PW, path_re=PATH_RE) is False
     assert cfg.read_text() == MTX                       # the box keeps its streams
     assert state['restarts'] == 2                       # one try, one restore
     assert any('old file is back' in m for m in logs)
@@ -370,7 +525,7 @@ def test_converge_puts_the_old_file_back_when_mediamtx_will_not_start(tmp_path):
 def test_converge_changes_nothing_when_docker_does_not_answer_or_mid_deploy(tmp_path):
     calls = []
     ns, cfg, state = _converge_ns(tmp_path, None, lambda n: True, calls)
-    assert ns['_mediamtx_converge_simulator_publish'](lambda m: None) is False
+    assert ns['_mediamtx_converge_simulator_publish'](lambda m: None, password=PW, path_re=PATH_RE) is False
     assert cfg.read_text() == MTX and state['restarts'] == 0
 
 
@@ -378,8 +533,8 @@ def test_converge_removes_the_entry_when_the_simulator_is_gone(tmp_path):
     calls = []
     with_entry = _patch(MTX, ['172.18.0.0/16'])
     ns, cfg, state = _converge_ns(tmp_path, [], lambda n: True, calls, cfg_text=with_entry)
-    assert ns['_mediamtx_converge_simulator_publish'](lambda m: None) is True
-    assert cfg.read_text() == MTX
+    assert ns['_mediamtx_converge_simulator_publish'](lambda m: None) is True      # uninstall passes no login
+    assert cfg.read_text() == MTX and 'simulator' not in cfg.read_text()
 
 
 def test_mediamtx_is_never_restarted_when_the_operator_stopped_it(tmp_path):
@@ -387,7 +542,7 @@ def test_mediamtx_is_never_restarted_when_the_operator_stopped_it(tmp_path):
     ns, cfg, state = _converge_ns(tmp_path, ['172.18.0.0/16'], lambda n: True, calls)
     ns['subprocess'].run = lambda cmd, **kw: (calls.append(cmd) or types.SimpleNamespace(
         returncode=3, stdout='inactive\n' if 'is-active' in cmd else '', stderr=''))
-    assert ns['_mediamtx_converge_simulator_publish'](lambda m: None) is True
+    assert ns['_mediamtx_converge_simulator_publish'](lambda m: None, password=PW, path_re=PATH_RE) is True
     assert not any('restart' in c for c in calls)
 
 
@@ -399,10 +554,14 @@ def _ctx(modules, settings=None, calls=None):
             'save_settings': lambda s: st.update(s), 'VERSION': '10.6.0', '_st': st}
 
 
-def test_target_mediamtx_on_this_box_publishes_without_a_login(monkeypatch):
+def test_target_mediamtx_on_this_box_uses_its_own_generated_login(monkeypatch):
     monkeypatch.setattr(simmod.os.path, 'exists', lambda p: True)
-    t = simmod._publish_target(_ctx({'mediamtx': {'installed': True}}), {})
-    assert t == {'mode': 'mediamtx', 'url': 'rtsp://host.docker.internal:8554', 'user': '', 'password': ''}
+    ctx = _ctx({'mediamtx': {'installed': True}})
+    t = simmod._publish_target(ctx, {})
+    assert (t['mode'], t['url'], t['user']) == ('mediamtx', 'rtsp://host.docker.internal:8554', 'simulator')
+    assert re.fullmatch(r'[0-9a-f]{32}', t['password']) and ctx['_st']['simulator_publish_password'] == t['password']
+    assert simmod._publish_target(ctx, {})['password'] == t['password']        # generated once, then kept
+    assert simmod._publish_password(_ctx({}), create=False) == ''               # reading never creates
 
 
 def test_target_remote_mediamtx_is_links_only(monkeypatch):
@@ -441,6 +600,29 @@ def test_env_file_carries_the_publish_settings_and_is_private(tmp_path, monkeypa
     assert all('ab12cd' not in m for m in logs)
 
 
+def test_env_file_for_mediamtx_has_the_simulator_login_in_a_private_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(simmod, 'SIM_INSTALL_DIR', str(tmp_path))
+    monkeypatch.setattr(simmod.os.path, 'exists', lambda p: p == '/usr/local/bin/mediamtx')
+    ctx = _ctx({'mediamtx': {'installed': True}})
+    ctx['_get_service_domain'] = lambda s, k: 'stream.example.org'
+    logs = []
+    simmod._write_env(ctx, {'fqdn': 'example.org'}, 'tok', '10.6.0', logs.append)
+    pw = ctx['_st']['simulator_publish_password']
+    env = (tmp_path / '.env').read_text()
+    assert 'SIM_VIDEO_PUBLISH_USER=simulator\n' in env and f'SIM_VIDEO_PUBLISH_PASS={pw}\n' in env
+    assert oct((tmp_path / '.env').stat().st_mode & 0o777) == '0o600'
+    assert all(pw not in m for m in logs)
+
+
+def test_sync_hands_the_login_and_the_path_rule_to_the_mediamtx_entry_and_uninstall_clears_it():
+    seen = {}
+    ctx = _ctx({}, {'simulator_publish_password': PW})
+    ctx['_mediamtx_converge_simulator_publish'] = lambda log, password='', path_re='': seen.update(p=password, r=path_re) or True
+    assert simmod._sync_publish_entry(ctx, lambda m: None) is True
+    assert seen == {'p': PW, 'r': simmod.SIM_PUBLISH_PATH_RE}
+    assert 'simulator_publish_password' in simmod.SIM_SETTINGS_KEYS      # uninstall pops it
+
+
 def _startup_ctx(tmp_path, monkeypatch, have, tried=None, entry=None):
     monkeypatch.setattr(simmod, 'SIM_INSTALL_DIR', str(tmp_path))
     (tmp_path / 'docker-compose.yml').write_text('x')
@@ -448,7 +630,7 @@ def _startup_ctx(tmp_path, monkeypatch, have, tried=None, entry=None):
     if tried:
         st['simulator_auto_rebuild_version'] = tried
     ctx = _ctx({}, st)
-    ctx['_mediamtx_converge_simulator_publish'] = entry or (lambda log: False)
+    ctx['_mediamtx_converge_simulator_publish'] = entry or (lambda log, password='', path_re='': False)
     started = []
     monkeypatch.setattr(simmod, 'start_rebuild', lambda c: started.append(1) or True)
     return ctx, started
@@ -464,7 +646,7 @@ def test_startup_rebuilds_once_when_the_image_is_older_than_the_console(tmp_path
 
 def test_startup_does_not_rebuild_when_versions_match_and_engine_is_new(tmp_path, monkeypatch):
     seen = []
-    ctx, started = _startup_ctx(tmp_path, monkeypatch, '10.6.0', entry=lambda log: seen.append(1) or True)
+    ctx, started = _startup_ctx(tmp_path, monkeypatch, '10.6.0', entry=lambda log, password='', path_re='': seen.append(1) or True)
     monkeypatch.setattr(simmod, '_ctl', lambda *a, **k: (200, {'ok': True, 'test_video': True}))
     assert simmod.converge_startup(ctx, lambda m: None) is True
     assert started == [] and seen == [1]

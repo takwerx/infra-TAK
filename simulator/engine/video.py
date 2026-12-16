@@ -11,10 +11,17 @@
 # Safety rules (security gate):
 #   * ffmpeg runs from a FIXED argument list, never through a shell. The only variable
 #     parts are the stream name and the publish URL; both are checked first.
-#   * the stream name must match the scenario's own strict pattern (STREAM_RE) in full.
-#   * the publish URL must be rtsp:// or rtsps:// with a plain host and port.
-#   * the publish password never reaches a log line, the status API or an error text.
-#   * at most MAX_STREAMS publishers at one time; they die with the scenario.
+#   * the stream name must match PUBLISH_STREAM_RE in full (lowercase letters, digits, hyphen,
+#     32 characters at most) before it goes into the publish URL. A scenario is untrusted input.
+#   * the picture is a built-in ffmpeg test source. No text is drawn, so no callsign, title or
+#     other scenario text ever reaches ffmpeg (no drawtext, no font file, no input file).
+#   * the publish URL must be rtsp:// with a plain host and port; `-protocol_whitelist` limits
+#     ffmpeg to the rtsp, tcp and rtp protocols.
+#   * ffmpeg's output goes to /dev/null, so the publish password never reaches a log line,
+#     the status API or an error text (a start error is also scrubbed). It is in the argument
+#     list of the ffmpeg process inside this container, which is the only way ffmpeg takes a login.
+#   * at most MAX_STREAMS publishers at one time (the scenario check refuses more), one thread
+#     each; they die with the scenario.
 import collections
 import re
 import subprocess
@@ -22,11 +29,13 @@ import threading
 import time
 from urllib.parse import quote
 
-from .scenario import STREAM_RE
+from .scenario import MAX_VIDEO_STREAMS
 
-MAX_STREAMS = 8
+MAX_STREAMS = MAX_VIDEO_STREAMS
 FFMPEG = 'ffmpeg'
-_URL_RE = re.compile(r'rtsps?://[A-Za-z0-9][A-Za-z0-9._-]{0,252}(?::[0-9]{1,5})?')
+PUBLISH_STREAM_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,31}')
+_URL_RE = re.compile(r'rtsp://[A-Za-z0-9][A-Za-z0-9._-]{0,252}(?::[0-9]{1,5})?')
+EARLY_EXIT_S = 5.0                      # a publisher that dies this soon was probably refused
 RESTART_DELAY_S = (2, 5, 10, 30)        # watchdog back-off; the last value repeats
 STOP_WAIT_S = 3.0
 
@@ -41,7 +50,7 @@ def _source_for(stream):
 
 
 def valid_stream(name):
-    return isinstance(name, str) and len(name) <= 64 and STREAM_RE.fullmatch(name) is not None
+    return isinstance(name, str) and PUBLISH_STREAM_RE.fullmatch(name) is not None
 
 
 def valid_base(url):
@@ -61,7 +70,8 @@ def build_argv(stream, base, user='', password=''):
     return [FFMPEG, '-hide_banner', '-loglevel', 'error', '-nostdin',
             '-re', '-f', 'lavfi', '-i', _source_for(stream),
             '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
-            '-pix_fmt', 'yuv420p', '-g', '30', '-b:v', '400k',
+            '-threads', '1', '-pix_fmt', 'yuv420p', '-g', '30', '-b:v', '400k',
+            '-protocol_whitelist', 'rtsp,tcp,rtp',
             '-f', 'rtsp', '-rtsp_transport', 'tcp', target]
 
 
@@ -82,6 +92,7 @@ class Publishers:
         self._procs = {}                   # stream -> Popen
         self._fails = collections.Counter()
         self._next_try = {}                # stream -> monotonic time
+        self._started = {}                 # stream -> monotonic start time
         self._stopped = False
         self._warned = set()
         if self.base and not valid_base(self.base):
@@ -116,7 +127,8 @@ class Publishers:
             if self._stopped:
                 return False
             if not valid_stream(stream):
-                self._warn_once(('name', stream), 'video: refused a stream name that does not match the allowed pattern')
+                self._warn_once(('name', stream), 'video: a stream name is not publishable (use lowercase letters, '
+                                'digits and hyphens, 32 characters at most); it keeps its link and gets no test picture')
                 return False
             if p is None and len(self._procs) >= self.max_streams:
                 self._warn_once('max', f'video: more than {self.max_streams} streams; the extra ones get no test picture')
@@ -137,9 +149,13 @@ class Publishers:
             if p is not None:
                 self._fails[stream] += 1
                 self._next_try[stream] = now + self._delay(stream)
+                if now - self._started.get(stream, 0) < EARLY_EXIT_S:
+                    self._warn_once(('early', stream), f'video: the publisher for {stream} stopped right after it '
+                                    'started; MediaMTX may refuse this stream name or login. It tries again.')
                 self.log(f'video: publisher for {stream} had stopped; started again')
             else:
                 self.log(f'video: publishing test video {stream}')
+            self._started[stream] = now
             return True
 
     def _delay(self, stream):

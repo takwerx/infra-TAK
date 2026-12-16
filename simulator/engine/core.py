@@ -295,9 +295,12 @@ class Engine:
                 lanes[lid] = Lane(lid, spec['channel'], self._lane_cert(lid), self.cfg['ca_file'],
                                   self.cfg['tak_host'], self.cfg['tak_port'], self.cfg['tak_api_port'],
                                   exercise=exercise, log=self.log, dry_run=self.cfg['dry_run'])
+            lane_text = ', '.join(
+                '%s->%s%s' % (k, v.channel, ' (EXERCISE)' if v.exercise else '')
+                for k, v in lanes.items())
             self.log(f'{"live session" if live else "run"} request: scenario={doc["name"]} '
                      f'center={params["center"][0]:.5f},{params["center"][1]:.5f} '
-                     f'tempo={params["tempo"]}x lanes={{{", ".join(f"{k}->{v.channel}{" (EXERCISE)" if v.exercise else ""}" for k, v in lanes.items())}}}')
+                     f'tempo={params["tempo"]}x lanes={{{lane_text}}}')
             for ln in lanes.values():
                 ln.start()
             deadline = time.monotonic() + self.cfg['connect_wait_s']

@@ -55,7 +55,7 @@ SIM_UPLOAD_PREFIX = 'upload-'
 SIM_MAX_UPLOAD_BYTES = 1_000_000
 SIM_SETTINGS_KEYS = ['simulator_enabled', 'simulator_control_token', 'simulator_lanes',
                      'simulator_default_channel', 'simulator_version',
-                     'simulator_auto_rebuild_version']
+                     'simulator_auto_rebuild_version', 'simulator_publish_password']
 
 _LANE_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 _CHANNEL_RE = re.compile(r'tak_[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}')
@@ -111,6 +111,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
     restart: unless-stopped
     logging:
       driver: json-file
@@ -619,16 +621,40 @@ def _video_base(ctx, settings):
 
 SIM_PUBLISH_HOST = 'host.docker.internal'      # compose maps it to the host gateway (extra_hosts)
 SIM_PUBLISH_PORT = 8554
+SIM_PUBLISH_USER = 'simulator'                  # the dedicated MediaMTX login (publish only)
 TVR_PUBLISH_USER = 'publish'                    # == modules/tvr.py TVR_PUBLISH_USER
+SIM_PUBLISH_PW_KEY = 'simulator_publish_password'
+_SIM_PUBLISH_PW_RE = re.compile(r'[0-9a-f]{32}')
+# The stream names the Simulator may publish on a MediaMTX that holds real feeds too. The preset
+# scenarios use the first six; a scenario you write or upload uses `sim-<name>` for a picture.
+# Any other name keeps its link, with no picture (the MediaMTX rule refuses it; the page says so).
+SIM_PRESET_STREAMS = ('uas1', 'cam-north', 'cam-south', 'air3', 'sar-uas', 'survey1')
+SIM_PUBLISH_PATH_RE = ('~^(sim-[a-z0-9][a-z0-9-]{0,27}|' + '|'.join(SIM_PRESET_STREAMS) + ')$')
+
+
+def _publish_password(ctx, create=False):
+    """The Simulator's own MediaMTX login: generated once, kept in settings (mode 600) and in the
+    Simulator's .env. MediaMTX's yml holds only its sha256 form. '' when there is none."""
+    s = ctx['load_settings']()
+    pw = str(s.get(SIM_PUBLISH_PW_KEY) or '')
+    if _SIM_PUBLISH_PW_RE.fullmatch(pw):
+        return pw
+    if not create:
+        return ''
+    pw = secrets.token_hex(16)
+    s[SIM_PUBLISH_PW_KEY] = pw
+    ctx['save_settings'](s)
+    return pw
 
 
 def _publish_target(ctx, settings):
     """ops #2287: where the engine publishes its own test video, so the link in the CoT has a
     picture behind it. Returns {'mode', 'url', 'user', 'password'}; `url` '' = links only.
 
-      mediamtx  MediaMTX on this box. No login: the console adds a MediaMTX entry that lets this
-                container's Docker network publish (and only publish).
-      tvr       TAK Video Restreamer only: its `publish` user and this box's password.
+      mediamtx  MediaMTX on this box. Its own login (`simulator`, generated), publish only, and
+                only on the stream names in SIM_PUBLISH_PATH_RE (the console writes that entry).
+      tvr       TAK Video Restreamer only: its `publish` user and this box's password. That login
+                can publish to ANY Video Restreamer path; Video Restreamer has no per-path rule.
       none      no MediaMTX or TVR, or a MediaMTX on another box (split server / remote): the
                 engine cannot publish there, so the page shows video links only. Not hidden."""
     try:
@@ -638,7 +664,8 @@ def _publish_target(ctx, settings):
     url = f'rtsp://{SIM_PUBLISH_HOST}:{SIM_PUBLISH_PORT}'
     if modules.get('mediamtx', {}).get('installed'):
         if os.path.exists('/usr/local/bin/mediamtx'):
-            return {'mode': 'mediamtx', 'url': url, 'user': '', 'password': ''}
+            return {'mode': 'mediamtx', 'url': url, 'user': SIM_PUBLISH_USER,
+                    'password': _publish_password(ctx, create=True)}
         return {'mode': 'none', 'url': '', 'user': '', 'password': ''}
     pw = str(settings.get('tak_video_restreamer_publish_password') or '')
     if modules.get('tak_video_restreamer', {}).get('installed') and pw and re.fullmatch(r'[A-Za-z0-9_.~-]{1,128}', pw):
@@ -653,7 +680,7 @@ def _sync_publish_entry(ctx, plog):
     if not fn:
         return False
     try:
-        return bool(fn(plog))
+        return bool(fn(plog, password=_publish_password(ctx), path_re=SIM_PUBLISH_PATH_RE))
     except Exception as e:
         plog(f'  ⚠ MediaMTX publish entry skipped (non-fatal): {str(e)[:200]}')
         return False
@@ -684,7 +711,7 @@ def _write_env(ctx, settings, token, version, plog):
     with open(path, 'w') as f:
         f.write('\n'.join(lines) + '\n')
     plog('  ✓ .env written (600)')
-    plog({'mediamtx': '  ✓ test video: the engine publishes to the MediaMTX on this box',
+    plog({'mediamtx': '  ✓ test video: the engine publishes to the MediaMTX on this box (own login, own stream names)',
           'tvr': '  ✓ test video: the engine publishes to TAK Video Restreamer (publish login in .env)',
           'none': '  · test video: no MediaMTX or Video Restreamer on this box, or MediaMTX is on '
                   'another box: video links only (no picture)'}[pub['mode']])
