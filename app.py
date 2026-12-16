@@ -5083,9 +5083,87 @@ def _fw_backend():
             return 'firewalld'
     return 'firewalld' if have_fwd else ('ufw' if have_ufw else None)
 
-def _fw_allow(port, proto='tcp'):
+# ops #2175 (infra-TAK #1067): an optional label for a port the operator opens on the Firewall
+# page ("Web dashboard"). The label lives in infra-TAK's own settings (`firewall_port_labels`,
+# key "PORT/proto") on every OS, because firewalld has no port comments; on ufw the same text is
+# also passed to `ufw allow ... comment`. ASCII only, 60 characters at most, and it must start
+# with a letter, digit or "(" so ufw never reads it as an option.
+_FW_COMMENT_MAX = 60
+_FW_COMMENT_RE = re.compile(r'^[A-Za-z0-9(][A-Za-z0-9 _.,:()/-]*$')
+
+
+def _fw_clean_comment(raw):
+    """Return (ok, text_or_error). Empty or missing = (True, '')."""
+    if raw is None:
+        return True, ''
+    if not isinstance(raw, str):
+        return False, 'Comment must be text'
+    text = ' '.join(raw.split())
+    if not text:
+        return True, ''
+    if len(text) > _FW_COMMENT_MAX:
+        return False, f'Comment is too long (max {_FW_COMMENT_MAX} characters)'
+    if not _FW_COMMENT_RE.match(text):
+        return False, ('Comment may use letters, numbers, spaces and - _ . , : ( ) / only, '
+                       'and must start with a letter or number')
+    return True, text
+
+
+def _fw_label_key(port, proto):
+    return f"{int(port)}/{'udp' if str(proto).lower() == 'udp' else 'tcp'}"
+
+
+def _fw_labels_load():
+    labels = (load_settings() or {}).get('firewall_port_labels')
+    if not isinstance(labels, dict):
+        return {}
+    return {str(k): str(v) for k, v in labels.items() if isinstance(v, str) and v}
+
+
+def _fw_label_set(port, proto, text):
+    s = load_settings()
+    labels = s.get('firewall_port_labels')
+    labels = dict(labels) if isinstance(labels, dict) else {}
+    labels[_fw_label_key(port, proto)] = text
+    s['firewall_port_labels'] = labels
+    save_settings(s)
+
+
+def _fw_label_tokens(rules):
+    """Port tokens ("8080/tcp") that the rule rows still hold; a bare "8080" holds both."""
+    tokens = set()
+    for line in rules or []:
+        m = re.match(r'^\s*(?:\[\s*\d+\]\s+)?(\S+)', line or '')
+        if not m:
+            continue
+        tok = re.sub(r'\s*\(v6\)$', '', m.group(1).lower())
+        if re.fullmatch(r'\d+', tok):
+            tokens.update({tok + '/tcp', tok + '/udp'})
+        elif re.fullmatch(r'\d+/(tcp|udp)', tok):
+            tokens.add(tok)
+    return tokens
+
+
+def _fw_labels_prune(st):
+    """Drop labels whose rule is gone (after Close port or Delete rule). Only when the firewall
+    answered and is active: an inactive ufw lists no rules, which says nothing about its labels."""
+    if not isinstance(st, dict) or not st.get('supported') or not st.get('enabled'):
+        return
+    s = load_settings()
+    labels = s.get('firewall_port_labels')
+    if not isinstance(labels, dict) or not labels:
+        return
+    live = _fw_label_tokens(st.get('rules_numbered') or st.get('rules'))
+    kept = {k: v for k, v in labels.items() if k in live}
+    if kept != labels:
+        s['firewall_port_labels'] = kept
+        save_settings(s)
+
+
+def _fw_allow(port, proto='tcp', comment=None):
     """Open a port in the host firewall (ufw or firewalld). Returns (ok, msg).
-    No-op-safe (ok=True) when no firewall is installed."""
+    No-op-safe (ok=True) when no firewall is installed. `comment` (already cleaned by
+    _fw_clean_comment) is written as a native ufw comment; firewalld has none."""
     be = _fw_backend()
     if be is None:
         return True, 'no firewall present'
@@ -5099,8 +5177,10 @@ def _fw_allow(port, proto='tcp'):
             r = subprocess.run(_sudo_wrap(['firewall-cmd', '--reload']),
                                capture_output=True, text=True, timeout=20)
         else:
-            r = subprocess.run(_sudo_wrap(['ufw', 'allow', f'{port}/{proto}']),
-                               capture_output=True, text=True, timeout=20)
+            cmd = ['ufw', 'allow', f'{port}/{proto}']
+            if comment:
+                cmd += ['comment', comment]
+            r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=20)
     except Exception as e:
         return False, str(e)[:160]
     return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
@@ -26912,7 +26992,9 @@ def firewall_preflight_api(module_key):
 @app.route('/api/firewall/status')
 @login_required
 def firewall_status_api():
-    return jsonify(_firewall_status_local())
+    st = _firewall_status_local()
+    st['labels'] = _fw_labels_load()   # ops #2175: operator labels, shown next to each rule
+    return jsonify(st)
 
 
 @app.route('/api/firewall/open-port', methods=['POST'])
@@ -26925,14 +27007,19 @@ def firewall_open_port_api():
         return jsonify({'success': False, 'error': 'Invalid port (1-65535 required)'}), 400
     if proto not in ('tcp', 'udp'):
         return jsonify({'success': False, 'error': 'Protocol must be tcp or udp'}), 400
+    ok_c, comment = _fw_clean_comment(data.get('comment'))
+    if not ok_c:
+        return jsonify({'success': False, 'error': comment}), 400
     st = _firewall_status_local()
     if not st.get('supported'):
         return jsonify({'success': False, 'error': st.get('error') or 'No supported firewall (UFW/firewalld) available'}), 400
     try:
-        ok, msg = _fw_allow(port, proto)
+        ok, msg = _fw_allow(port, proto, comment=comment or None)
         st2 = _firewall_status_local()
         if not ok:
             return jsonify({'success': False, 'error': (msg or 'firewall command failed')[:160], 'status': st2}), 500
+        if comment:
+            _fw_label_set(port, proto, comment)
         return jsonify({'success': True, 'message': f'Opened {port}/{proto}', 'status': st2})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
@@ -26956,6 +27043,7 @@ def firewall_close_port_api():
         st2 = _firewall_status_local()
         if not ok:
             return jsonify({'success': False, 'error': (msg or 'firewall command failed')[:160], 'status': st2}), 500
+        _fw_labels_prune(st2)
         return jsonify({'success': True, 'message': f'Closed {port}/{proto}', 'status': st2})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
@@ -27042,6 +27130,7 @@ def firewall_delete_rule_api():
             # v10.0.5 non-root: literal `sudo ufw` failed (not in sudoers) — route via broker shim.
             subprocess.run(_sudo_wrap(['ufw', '--force', 'delete', str(number)]), capture_output=True, text=True, timeout=12)
         st2 = _firewall_status_local()
+        _fw_labels_prune(st2)
         return jsonify({'success': True, 'message': f'Deleted rule #{number}', 'status': st2})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
