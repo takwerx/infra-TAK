@@ -67,7 +67,9 @@ def _helpers(installed, calls):
         return True
 
     ns = {'re': re, '_read_priv': read, '_gd_install_script': install,
-          '_gd_template': lambda name: TEMPLATE}
+          '_gd_template': lambda name: TEMPLATE,
+          # ops #2206: the refresh records the host key first; here it is recorded
+          '_mediamtx_record_host_key': lambda host, port, plog=None: True}
     exec(compile(m.group(0), 'app.py:mtx', 'exec'), ns)
     return ns
 
