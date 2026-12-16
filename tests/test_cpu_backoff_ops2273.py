@@ -334,7 +334,9 @@ def _run_collector(tmp_path, monkeypatch, starved, ticks):
     monkeypatch.setattr(c, 'read_host_sys', lambda prev: (
         dict(cpu_pct=1.0, mem_used_mb=1, mem_avail_mb=1, swap_used_mb=0, disk_used_pct=1.0,
              load_1=1.0, load_5=1.0, load_15=1.0), prev))
-    monkeypatch.setattr(c.time, 'sleep', sleep)
+    # The collector gets its own time stand-in (ops #1446): patching time.sleep on the shared module
+    # would record other threads' sleeps too.
+    monkeypatch.setattr(c, 'time', types.SimpleNamespace(time=time.time, sleep=sleep))
     with pytest.raises(_Stop):
         c.main()
     db = sqlite3.connect(c.DB_PATH)

@@ -303,7 +303,8 @@ def test_snapshot_reads_json_so_no_name_can_split_a_row():
         return types.SimpleNamespace(returncode=0, stdout=raw)
     ns = {'subprocess': types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired,
                                               DEVNULL=subprocess.DEVNULL),
-          '_sudo_wrap': lambda c: c, 'json': _json}
+          '_sudo_wrap': lambda c: c, '_broker_env_for': lambda t: {'TAKWERX_BROKER_TIMEOUT': str(t - 2)},
+          'json': _json}
     exec(compile(_src('_ak_directory_snapshot'), 'app.py:_ak_directory_snapshot', 'exec'), ns)
     snap = ns['_ak_directory_snapshot']()
     assert snap == {'miketestfire': frozenset({'FIRE1 Main', 'FIRE1 OPS'}), 'adm_ldapservice': frozenset(),
