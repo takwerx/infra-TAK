@@ -18133,6 +18133,51 @@ def _server_one_tls_step(s1, core_ip, db_password, log):
 TAK_DB_TLS_ROOTCERT_PATH = '/opt/tak/certs/files/takdb-root.crt'
 
 
+def _ensure_db_tls_rootcert(settings=None):
+    """ops #2254: make sure the pinned Server One root cert is on this core box's disk.
+
+    Returns 'none' (not a two_server core, or no captured cert: nothing to do), 'ok' (the
+    file already holds the pinned cert), 'written' (the file was missing or different and
+    this call wrote it) or 'failed' (could not write or read it back). Never raises.
+
+    Why it is its own function: the cert steps of a TAK Server deploy and of Rotate CA wipe
+    /opt/tak/certs/files, and takdb-root.crt lives in that folder. A TAK Server that starts
+    with sslRootCert pointing at the missing file cannot open its database pool, so 8443
+    never comes up (Rocky 9 two-server fresh install, where CoreConfig is seeded and stamped
+    before the cert step; Ubuntu stamps it after, so it never showed there)."""
+    try:
+        s = settings if settings is not None else load_settings()
+        cfg = _get_tak_deployment_config(s)
+        if cfg.get('mode') != 'two_server':
+            return 'none'
+        pem = (cfg.get('database', {}).get('ssl_root_cert_pem') or '').strip()
+        if not pem.startswith('-----BEGIN CERTIFICATE-----'):
+            return 'none'
+        # NB: _read_priv RAISES (BrokerError / CalledProcessError) when the path
+        # doesn't exist, which is ALWAYS true on the first run. "Cannot read" means
+        # "not present yet", never a reason to abort (test8 2026-07-25).
+        try:
+            existing = (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip()
+        except Exception:
+            existing = ''
+        if existing == pem:
+            return 'ok'
+        _makedirs_priv(os.path.dirname(TAK_DB_TLS_ROOTCERT_PATH))
+        _write_priv(TAK_DB_TLS_ROOTCERT_PATH, pem + '\n')
+        subprocess.run(_sudo_wrap(['chown', 'tak:tak', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
+        subprocess.run(_sudo_wrap(['chmod', '644', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
+        try:
+            if (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip() == pem:
+                return 'written'
+            print("DB TLS root cert: written but the file does not hold the pinned cert", flush=True)
+        except Exception as _ce:
+            print(f"DB TLS root cert: unreadable after write ({_ce})", flush=True)
+        return 'failed'
+    except Exception as e:
+        print(f"DB TLS root cert: could not ensure {TAK_DB_TLS_ROOTCERT_PATH} ({e})", flush=True)
+        return 'failed'
+
+
 def _coreconfig_db_tls_converge(cc, settings=None):
     """v10.1.9 W1: stamp the TAK-documented ssl attributes (CoreConfig.xsd <connection>:
     sslEnabled/sslMode/sslRootCert — TAK Server Config Guide Appendix D) onto the DB
@@ -18154,29 +18199,8 @@ def _coreconfig_db_tls_converge(cc, settings=None):
         s1_host = (cfg.get('server_one', {}).get('host') or '').strip()
         if not s1_host:
             return cc
-        pem = (cfg.get('database', {}).get('ssl_root_cert_pem') or '').strip()
-        stamp_ok = pem.startswith('-----BEGIN CERTIFICATE-----')
-        if stamp_ok:
-            # Materialize the pinned root cert (idempotent, tak-readable).
-            # NB: _read_priv RAISES (BrokerError / CalledProcessError) when the path
-            # doesn't exist — which is ALWAYS true on the first run. Treat "cannot
-            # read" as "not present yet", never as a reason to abort: swallowing it
-            # here is what made the stamp a silent no-op on every non-root box
-            # (caught live on test8 2026-07-25, first real run of this code).
-            try:
-                existing = (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip()
-            except Exception:
-                existing = ''
-            if existing != pem:
-                _makedirs_priv(os.path.dirname(TAK_DB_TLS_ROOTCERT_PATH))
-                _write_priv(TAK_DB_TLS_ROOTCERT_PATH, pem + '\n')
-                subprocess.run(_sudo_wrap(['chown', 'tak:tak', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
-                subprocess.run(_sudo_wrap(['chmod', '644', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
-                try:
-                    stamp_ok = (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip() == pem
-                except Exception as _ce:
-                    print(f"DB TLS converge: pinned cert unreadable after write ({_ce}) — not stamping", flush=True)
-                    stamp_ok = False
+        # Materialize the pinned root cert (idempotent, tak-readable); stamp only if it is verifiably there.
+        stamp_ok = _ensure_db_tls_rootcert(s) in ('ok', 'written')
 
         def _stamp(m):
             attrs, close = m.group(1), m.group(2)
@@ -18777,6 +18801,10 @@ def _migrate_split_db_tls_run(settle_s=90):
         if not cc_orig.strip():
             _p("could not read CoreConfig — will retry next boot")
             return 'retry'
+        # ops #2254: if the cert file was missing (a cert step wiped it) this writes it. TAK read
+        # CoreConfig at its start and could not open the pool, so it needs a restart even when
+        # CoreConfig itself does not change.
+        cert_res = _ensure_db_tls_rootcert(s)
         cc_new = _coreconfig_db_tls_converge(cc_orig, s)
         r_act = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'takserver']),
                                capture_output=True, text=True, timeout=15)
@@ -18796,6 +18824,9 @@ def _migrate_split_db_tls_run(settle_s=90):
         elif 'sslEnabled="true"' not in cc_orig:
             _p("no CoreConfig change and no ssl attrs present — will retry next boot")
             return 'retry'
+        elif cert_res == 'written':
+            _p("pinned root cert was missing on disk (written now) — restarting takserver so it opens the TLS pool")
+            subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, timeout=180)
 
         # Verify the live link is actually TLS (TAK's pool comes up over ~1-3 min).
         q = ('sudo -u postgres psql -tAc "SELECT (bool_or(s.ssl))::text || \'/\' || count(*)::text '
@@ -112490,6 +112521,10 @@ def takserver_rotate_rootca():
             changed, resync_msg = _resync_ldap_credential_to_coreconfig()
             if changed:
                 log(f"  LDAP resync: {resync_msg}")
+            # ops #2254: Step 1 cleared certs/files; a two-server core needs its database root cert back
+            # before TAK starts (CoreConfig points sslRootCert at it).
+            if _ensure_db_tls_rootcert() == 'written':
+                log("  Database TLS root cert restored")
             run('systemctl restart takserver 2>&1')
             log("  TAK Server restarting...")
 
@@ -125816,6 +125851,14 @@ def run_takserver_deploy(config):
                         log_step(f"✓ JDBC URL already points to {db_host}")
                 except Exception as e:
                     log_step(f"⚠ Could not verify JDBC URL: {e}")
+        # ops #2254: Step 7 wiped /opt/tak/certs/files, and takdb-root.crt lived there. A
+        # two-server core seeded and stamped CoreConfig BEFORE Step 7 (Rocky/RHEL), so the JDBC
+        # block above found nothing to patch and never wrote the cert again. TAK is stopped here.
+        _db_cert = _ensure_db_tls_rootcert()
+        if _db_cert == 'written':
+            log_step("✓ Database TLS root cert restored after the certificate step")
+        elif _db_cert == 'failed':
+            log_step("⚠ Could not restore the database TLS root cert — TAK Server may not reach its database")
         log_step("✓ CoreConfig.xml configured")
 
         # Auto-connect to LDAP if Authentik is already deployed
