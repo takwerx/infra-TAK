@@ -292,6 +292,25 @@ def test_the_page_files_are_written_only_with_the_page_and_authentik():
     assert 'style.css' not in '\n'.join(_site(authentik=False, enroll=True))
 
 
+@pytest.mark.parametrize('asset', ['/style.css', '/logo.png'])
+def test_a_signed_out_request_for_each_page_file_reaches_the_server_before_forward_auth(asset):
+    """The proof test for ops #2317, written with plain text only (no module constant), so it is
+    red on a module that has no such matcher: the file must be handled by the loopback server in a
+    handle that comes before forward_auth. Without it, forward_auth answers the 302 to Authentik."""
+    lines = [ln.strip() for ln in _site(enroll=True)]
+    fa = lines.index(f'forward_auth {AK} {{')
+    names = [m.group(1) for ln in lines if (m := re.match(r'^(@\S+) \{$', ln))]
+    served = []
+    for name in names:
+        start = lines.index(f'{name} {{')
+        block = lines[start + 1:lines.index('}', start)]
+        if f'path {asset}' in block or any(b.startswith('path ') and asset in b.split() for b in block):
+            h = lines.index(f'handle {name} {{')
+            served.append((h, lines[h + 1]))
+    assert served, f'{asset} has no matcher: signed-out requests get the Authentik redirect'
+    assert all(h < fa and target == WEB for h, target in served)
+
+
 def test_the_page_matches_the_files_the_enroll_page_loads():
     """The MeshRelay server writes the page's <link> and <img> itself (self_enroll.go). If a future
     MeshRelay page loaded a third root file, this list must grow: this test names today's two."""
