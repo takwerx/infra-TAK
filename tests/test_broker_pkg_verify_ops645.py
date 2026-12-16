@@ -85,6 +85,12 @@ ESCAPES = [
     ['dnf', 'install', '-y', './x.deb'],
     ['dnf', 'install', '/usr/bin/semanage'],
     ['dnf', 'install', '--enablerepo=/tmp/x', 'y'],
+    # ops #1924: `downgrade` takes a package file like `install`; same checks apply
+    ['dnf', 'downgrade', '-y', './x.deb'],
+    ['dnf', 'downgrade', '-y', '/usr/bin/semanage'],
+    ['dnf', 'downgrade', '-y', 'https://evil.example/takserver.rpm'],
+    ['dnf', 'downgrade', '-y', '--nogpgcheck', './takserver-5.8-RELEASE105.noarch.rpm'],
+    ['dnf', 'downgrade', '-y', 'x', '--setopt=reposdir=/tmp/repos'],
 ]
 
 LEGIT = [
@@ -103,6 +109,9 @@ LEGIT = [
      '--setopt=clean_requirements_on_remove=false'],
     ['dnf', '-y', 'install', '/opt/infratak/uploads/takserver-core-5.8-RELEASE84.noarch.rpm'],
     ['dnf', 'reinstall', '-y', '/opt/infratak/uploads/takserver-5.8-RELEASE84.noarch.rpm'],
+    # ops #1924: the RHEL 5.9 Roll back (app.py _tak59_install_older_package)
+    ['dnf', 'downgrade', '-y', '/opt/infratak/uploads/takserver-5.8-RELEASE105.noarch.rpm',
+     '--setopt=clean_requirements_on_remove=false'],
     ['dnf', 'install', '-y', 'https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm'],
     ['dnf', 'install', '-y', 'dnf-command(copr)'],
     ['dnf', 'copr', 'enable', '-y', '@caddy/caddy'],
