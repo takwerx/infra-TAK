@@ -31,6 +31,9 @@ type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown ta
 CT_DIR="$(gd_find_stack_dir CloudTAK cloudtak-api-1)"
 [ -z "$CT_DIR" ] && exit 0
 
+# ops #2273: same CPU back-off as the TAK Portal guard (see gd_backoff_skip in the lib).
+type gd_backoff_skip >/dev/null 2>&1 && gd_backoff_skip cloudtak && exit 0
+
 # ops #1273: the operator set CloudTAK to "hands off" in the console. Look, mail, change nothing:
 # no drift repair, no ETL Runner start, no restart. Same 3 failures and mail spacing as a restart, but its own spacing file.
 if type gd_hands_off >/dev/null 2>&1 && gd_hands_off cloudtak; then

@@ -31,6 +31,11 @@ type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown ta
 PORTAL_DIR="$(gd_find_stack_dir TAK-Portal tak-portal)"
 [ -z "$PORTAL_DIR" ] && exit 0
 
+# ops #2273: while the CPU is starved every docker call here only deepens the queue (this guard
+# used 13-41 s of CPU per run in public #1104). Skip the run, keep the failure count, and still
+# run at least every 5th minute. Nothing is changed or restarted by a skipped run.
+type gd_backoff_skip >/dev/null 2>&1 && gd_backoff_skip takportal && exit 0
+
 # Compose project name: COMPOSE_PROJECT_NAME from the project .env, else the directory
 # basename the way Compose normalizes it (TAK-Portal -> tak-portal).
 PROJECT="$(grep -m1 '^COMPOSE_PROJECT_NAME=' "$PORTAL_DIR/.env" 2>/dev/null | cut -d= -f2- | tr -d '"'"'")"

@@ -424,6 +424,61 @@ def _sudo_wrap(cmd):
     return cmd
 
 
+def _broker_env_for(timeout):
+    """os.environ plus TAKWERX_BROKER_TIMEOUT a little under `timeout` (seconds), for a call
+    that goes through _sudo_wrap. ops #2273 (public #1104): when the console gives up on a
+    poll it kills only its own brokerctl; the root broker kept the `docker exec ... psql` for
+    its 600 s default, and a poll every 15 s piled those up on a box that was already short
+    of CPU. With this value the broker stops the command at about the same time."""
+    return {**os.environ, 'TAKWERX_BROKER_TIMEOUT': str(max(int(timeout) - 2, 3))}
+
+
+# CPU back-off for the console's own background polls (ops #2273, public #1104). Same rule as
+# gd_cpu_starved in scripts/guarddog/_gd-tak-lib.sh: PSI "some avg60" >= 50 %, else load average
+# >= 3 x CPUs. Module values so a test can point them at a fixture file.
+_CPU_PSI_FILE = '/proc/pressure/cpu'
+_CPU_LOADAVG_FILE = '/proc/loadavg'
+_CPU_PSI_LIMIT = 50
+_CPU_LOAD_FACTOR = 3
+_CPU_BACKOFF_MAX_SKIPS = 4        # skip at most 4 ticks in a row: the poll still runs every 5th tick
+_cpu_backoff_skips = {}
+
+
+def _cpu_starved():
+    """True while the host CPU is starved. False when it cannot tell (never blocks work on a guess)."""
+    try:
+        with open(_CPU_PSI_FILE) as f:
+            for line in f:
+                if line.startswith('some'):
+                    for tok in line.split():
+                        if tok.startswith('avg60='):
+                            return int(float(tok[6:])) >= _CPU_PSI_LIMIT
+    except Exception:
+        pass
+    try:                                           # kernel without PSI
+        with open(_CPU_LOADAVG_FILE) as f:
+            load = int(float(f.read().split()[0]))
+        return load >= _CPU_LOAD_FACTOR * max(1, os.cpu_count() or 1)
+    except Exception:
+        return False
+
+
+def _cpu_backoff_skip(name, max_skips=None):
+    """True = skip this tick of the background poll `name` because the CPU is starved. After
+    `max_skips` skips in a row (default 4) it returns False once, so the poll never stops for
+    good; a calm CPU resets the count."""
+    cap = _CPU_BACKOFF_MAX_SKIPS if max_skips is None else max_skips
+    if not _cpu_starved():
+        _cpu_backoff_skips.pop(name, None)
+        return False
+    n = _cpu_backoff_skips.get(name, 0)
+    if n >= cap:
+        _cpu_backoff_skips.pop(name, None)
+        return False
+    _cpu_backoff_skips[name] = n + 1
+    return True
+
+
 # The one lock every ufw call on the box holds — broker/takwerx_broker.py UFW_LOCK_PATH
 # carries the test6 incident; fail2ban takes it through the infratak-ufw action.
 _UFW_LOCK_PATH = '/run/infratak-ufw.lock'
@@ -33021,6 +33076,11 @@ def _f2b_manual_loop():
     """Lift expired bans and re-apply any that fail2ban lost, once a minute."""
     time.sleep(45)
     while True:
+        # ops #2273: while the CPU is starved the reconcile (several fail2ban-client calls) waits
+        # a tick. At most 2 in a row, so an expired ban is lifted at most 3 minutes late.
+        if _cpu_backoff_skip('f2b-manual-bans', 2):
+            time.sleep(60)
+            continue
         try:
             if _f2b_is_available() and (_f2b_manual_load() or os.path.exists(_F2B_MANUAL_JAIL_PATH)):
                 res = _f2b_manual_reconcile()
@@ -33693,7 +33753,12 @@ def _guarddog_background_loop():
     """Daemon thread: refresh Guard Dog page cache every 25s so page load is instant."""
     time.sleep(2)  # Let first request do cold load, then we keep cache warm
     while True:
-        _guarddog_refresh_page_cache()
+        # ops #2273: the refresh runs every Guard Dog health check (docker, systemctl, ports).
+        # While the CPU is starved, skip it (at most 4 times in a row), so the cached health is
+        # at most about 2 minutes old, and only while the box is starved. A cold load still
+        # computes it on demand.
+        if not _cpu_backoff_skip('guarddog-page-cache'):
+            _guarddog_refresh_page_cache()
         time.sleep(_GD_PAGE_CACHE_TTL)
 
 
@@ -34024,7 +34089,7 @@ def _monitor_health_check(monitor_id):
                  '-d', 'authentik', '-tA', '-c',
                  "SELECT COALESCE(pg_total_relation_size(to_regclass("
                  "'django_channels_postgres_message')),-1)"]),
-                capture_output=True, text=True, timeout=10)
+                capture_output=True, text=True, timeout=10, env=_broker_env_for(10))
             if r.returncode != 0:
                 return None
             try:
@@ -34875,7 +34940,7 @@ def guarddog_update():
         tp_svc_path = '/etc/systemd/system/taktakportalguard.service'
         tp_tmr_path = '/etc/systemd/system/taktakportalguard.timer'
         if os.path.isfile(tp_script) and not os.path.isfile(tp_tmr_path):
-            _write_priv(tp_svc_path, f'[Unit]\nDescription=Guard Dog TAK Portal Monitor\n\n[Service]\nType=oneshot\nExecStart={tp_script}\n')
+            _write_priv(tp_svc_path, f'[Unit]\nDescription=Guard Dog TAK Portal Monitor\n\n[Service]\nType=oneshot\nTimeoutStartSec=900\nExecStart={tp_script}\n')
             _write_priv(tp_tmr_path, '[Unit]\nDescription=Run TAK Portal guard every 1 minute\n\n[Timer]\nOnBootSec=15min\nOnUnitActiveSec=1min\nUnit=taktakportalguard.service\n\n[Install]\nWantedBy=timers.target\n')
         # Authentik task log purge timer — install if Authentik is present but timer doesn't exist yet
         _ak_tl_svc_path = '/etc/systemd/system/takauthentiktasklogpurge.service'
@@ -38991,12 +39056,12 @@ def run_guarddog_deploy(alert_email, keep_off=False):
             ])
         if 'tak-mediamtx-watch.sh' in script_files:
             units.extend([
-                ('takmediamtxguard.service', '[Unit]\nDescription=Guard Dog MediaMTX Monitor\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/tak-mediamtx-watch.sh\n'),
+                ('takmediamtxguard.service', '[Unit]\nDescription=Guard Dog MediaMTX Monitor\n\n[Service]\nType=oneshot\nTimeoutStartSec=900\nExecStart=/opt/tak-guarddog/tak-mediamtx-watch.sh\n'),
                 ('takmediamtxguard.timer', '[Unit]\nDescription=Run MediaMTX guard every 1 minute\n\n[Timer]\nOnBootSec=15min\nOnUnitActiveSec=1min\nUnit=takmediamtxguard.service\n\n[Install]\nWantedBy=timers.target\n'),
             ])
         if 'tak-nodered-watch.sh' in script_files:
             units.extend([
-                ('taknoderedguard.service', '[Unit]\nDescription=Guard Dog Node-RED Monitor\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/tak-nodered-watch.sh\n'),
+                ('taknoderedguard.service', '[Unit]\nDescription=Guard Dog Node-RED Monitor\n\n[Service]\nType=oneshot\nTimeoutStartSec=900\nExecStart=/opt/tak-guarddog/tak-nodered-watch.sh\n'),
                 ('taknoderedguard.timer', '[Unit]\nDescription=Run Node-RED guard every 1 minute\n\n[Timer]\nOnBootSec=15min\nOnUnitActiveSec=1min\nUnit=taknoderedguard.service\n\n[Install]\nWantedBy=timers.target\n'),
             ])
         if 'tak-feedsource-watch.sh' in script_files:
@@ -39009,17 +39074,17 @@ def run_guarddog_deploy(alert_email, keep_off=False):
             ])
         if 'tak-cloudtak-watch.sh' in script_files:
             units.extend([
-                ('takcloudtakguard.service', '[Unit]\nDescription=Guard Dog CloudTAK Monitor\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/tak-cloudtak-watch.sh\n'),
+                ('takcloudtakguard.service', '[Unit]\nDescription=Guard Dog CloudTAK Monitor\n\n[Service]\nType=oneshot\nTimeoutStartSec=900\nExecStart=/opt/tak-guarddog/tak-cloudtak-watch.sh\n'),
                 ('takcloudtakguard.timer', '[Unit]\nDescription=Run CloudTAK guard every 1 minute\n\n[Timer]\nOnBootSec=15min\nOnUnitActiveSec=1min\nUnit=takcloudtakguard.service\n\n[Install]\nWantedBy=timers.target\n'),
             ])
         if 'tak-takportal-watch.sh' in script_files:
             units.extend([
-                ('taktakportalguard.service', '[Unit]\nDescription=Guard Dog TAK Portal Monitor\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/tak-takportal-watch.sh\n'),
+                ('taktakportalguard.service', '[Unit]\nDescription=Guard Dog TAK Portal Monitor\n\n[Service]\nType=oneshot\nTimeoutStartSec=900\nExecStart=/opt/tak-guarddog/tak-takportal-watch.sh\n'),
                 ('taktakportalguard.timer', '[Unit]\nDescription=Run TAK Portal guard every 1 minute\n\n[Timer]\nOnBootSec=15min\nOnUnitActiveSec=1min\nUnit=taktakportalguard.service\n\n[Install]\nWantedBy=timers.target\n'),
             ])
         if 'tak-fedhub-watch.sh' in script_files:
             units.extend([
-                ('takfedhubguard.service', '[Unit]\nDescription=Guard Dog Federation Hub Monitor\nAfter=network-online.target\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/tak-fedhub-watch.sh\n'),
+                ('takfedhubguard.service', '[Unit]\nDescription=Guard Dog Federation Hub Monitor\nAfter=network-online.target\n\n[Service]\nType=oneshot\nTimeoutStartSec=900\nExecStart=/opt/tak-guarddog/tak-fedhub-watch.sh\n'),
                 ('takfedhubguard.timer', '[Unit]\nDescription=Run Federation Hub guard every 1 minute\n\n[Timer]\nOnBootSec=15min\nOnUnitActiveSec=1min\nUnit=takfedhubguard.service\n\n[Install]\nWantedBy=timers.target\n'),
             ])
         # v10.1.46 (W1) — the client gate's INDEPENDENT backstop. It must not depend
@@ -96178,7 +96243,8 @@ def _ak_directory_snapshot():
     try:
         r = subprocess.run(_sudo_wrap(['docker', 'exec', 'authentik-postgresql-1', 'psql', '-U', 'authentik',
                                        '-d', 'authentik', '-tA', '-c', sql]),
-                           capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+                           capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+                           env=_broker_env_for(15))
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:
@@ -96347,7 +96413,8 @@ def _ak_user_credential_snapshot():
     try:
         r = subprocess.run(_sudo_wrap(['docker', 'exec', 'authentik-postgresql-1', 'psql', '-U', 'authentik',
                                        '-d', 'authentik', '-tA', '-c', sql]),
-                           capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+                           capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+                           env=_broker_env_for(15))
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:
@@ -96723,6 +96790,12 @@ def _tak_offboard_tick(plog):
 def _ak_directory_watch_loop():
     log = lambda m: print(f"[ak-directory-watch] {m}", flush=True)
     while True:
+        # ops #2273: three database reads every 15 s are the first thing to drop while the CPU is
+        # starved. A switched-off user is still caught: at most 2 ticks in a row are skipped, so
+        # the check is at most 45 s late instead of 15 s, and only while the box is starved.
+        if _cpu_backoff_skip('ak-directory-watch', 2):
+            time.sleep(_AK_DIR_WATCH_TICK_S)
+            continue
         try:
             _ak_directory_watch_tick(log)
         except Exception as e:
