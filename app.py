@@ -20913,6 +20913,11 @@ up)
         echo "takwerx-relay-return-routes: iptables is missing, the return routes are NOT set" >&2
         exit 0
     fi
+    # ops #2242: marked packets must NOT take the table-$TABLE default for a destination the main table
+    # knows better. A client's connection to a Docker-published port (CloudTAK Go Live, 8189/8190) is
+    # DNAT-ed to a container address AFTER it was marked; without this rule the forward went back out
+    # wg0 and was dropped. "suppress_prefixlength 0" skips only the main default route.
+    ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup main suppress_prefixlength 0" || ip -4 rule add fwmark $MARK/$MASK lookup main suppress_prefixlength 0 priority $((TABLE - 1))
     ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE" || ip -4 rule add fwmark $MARK/$MASK lookup $TABLE priority $TABLE
     ip -4 route replace default dev $IF table $TABLE
     sysctl -q -w net.ipv4.conf.$IF.src_valid_mark=1 >/dev/null 2>&1
@@ -20933,6 +20938,7 @@ down)
     del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j CONNMARK --save-mark --nfmask $MASK --ctmask $MASK
     del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j MARK --set-xmark $MARK/$MASK
     del PREROUTING -i $IF ! -s $TUN -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    while ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup main suppress_prefixlength 0"; do ip -4 rule del fwmark $MARK/$MASK lookup main suppress_prefixlength 0; done
     while ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE"; do ip -4 rule del fwmark $MARK/$MASK lookup $TABLE; done
     ip -4 route flush table $TABLE 2>/dev/null
     ;;
@@ -21659,6 +21665,8 @@ def _conn_return_routes_live():
         return False, 'Could not read the return routes: %s' % str(ex)[:120]
     if 'lookup 5959' not in rules or 'dev %s' % _CONN_WG_IF not in route:
         return False, 'The return route is not in place on this box.'
+    if 'suppress_prefixlength 0' not in rules:
+        return False, 'The return route is an older one: it sends forwarded container ports (Go Live) back into the tunnel.'
     # The script writes this file only when all five connection-mark rules are in the mangle table.
     if not os.path.exists(_CONN_RETURN_ROUTES_STATE):
         return False, 'The connection-mark rules are not in place on this box (is iptables installed?).'
@@ -21677,6 +21685,25 @@ def _conn_tunnel_fresh(max_age=25, wait=25):
         time.sleep(2)
 
 
+def _conn_refresh_return_routes(log_fn):
+    """A box that already has the return routes may run the script of an earlier release (ops #2242:
+    no rule for forwarded container ports). Put the current script on the box and restart the tunnel
+    so wg-quick runs it. Returns (ok, why). Does nothing when the script is already current."""
+    try:
+        cur = _read_priv(_CONN_RETURN_ROUTES_PATH)
+    except Exception as ex:
+        return False, 'Could not read the return-route script: %s' % str(ex)[:120]
+    if cur == _CONN_RETURN_ROUTES_SCRIPT:
+        return True, ''
+    if not _conn_install_return_routes():
+        return False, 'Could not put the new return-route script on this box.'
+    log_fn('Restarting the tunnel with the new return-route script…')
+    _run_priv_chain([['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
+    if _conn_tunnel_fresh():
+        return True, ''
+    return False, 'The tunnel did not come back after the return-route script was replaced.'
+
+
 def _conn_move_box_to_return_routes(log_fn):
     """Give this box's tunnel file the return routes. Returns (ok, why).
 
@@ -21689,7 +21716,7 @@ def _conn_move_box_to_return_routes(log_fn):
     except Exception as ex:
         return False, 'Could not read the tunnel file: %s' % str(ex)[:120]
     if ('PostUp = %s up' % _CONN_RETURN_ROUTES_PATH) in cur:
-        return True, ''
+        return _conn_refresh_return_routes(log_fn)
     vals = _conn_parse_old_tunnel_conf(cur)
     if not vals:
         return False, 'The tunnel file was changed by hand, so it was left alone.'
@@ -21843,6 +21870,11 @@ def _startup_reassert_relay():
             state, note = _conn_keep_source_enable()
             print("Startup migration: client address through the relay %s%s"
                   % (state, (' — ' + note) if note else ''), flush=True)
+        elif ok and anchor.get('keep_source') == 'on' and (anchor.get('slot') or 1) == 1:
+            # ops #2242: a box switched by an earlier release has the old return-route script.
+            rok, rwhy = _conn_refresh_return_routes(lambda m: print('Startup migration: ' + m, flush=True))
+            print("Startup migration: return-route script %s%s"
+                  % ('current' if rok else 'NOT updated', (' — ' + rwhy) if rwhy else ''), flush=True)
     except Exception as e:
         print("Startup migration: relay re-assert error (non-fatal): %s" % e, flush=True)
 
