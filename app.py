@@ -21756,7 +21756,7 @@ def connectivity_anchor_disconnect_api():
 # remote code (CLAUDE.md supply-chain rule). WHEN YOU EDIT connectivity-anchor-
 # bootstrap.sh: commit it, then update BOTH the commit SHA in the URL and the digest
 # below (`git show <sha>:scripts/connectivity-anchor-bootstrap.sh | shasum -a 256`).
-_CONN_ANCHOR_BOOTSTRAP_COMMIT = 'b509d8f75b032bec948ee8de47e97b409041c7dd'
+_CONN_ANCHOR_BOOTSTRAP_COMMIT = 'fba511e1f088f570c5be69dbc8da637313900e1f'
 _CONN_ANCHOR_BOOTSTRAP_SHA256 = '97debccc6b869d80583fa0344f32018d70a3a423e4810233c3f6cf93440f3696'
 _CONN_ANCHOR_BOOTSTRAP_RAW = ('https://raw.githubusercontent.com/takwerx/infra-TAK/'
                               + _CONN_ANCHOR_BOOTSTRAP_COMMIT
@@ -22538,6 +22538,13 @@ _CONN_BLOCKED_HINTS = {
     9997: ('CloudTAK cannot start any video from a map marker while this is blocked '
            '("Failed to generate proxy stream"). Open TCP 9997 in the relay\'s cloud firewall, '
            'then press Update Relay so it forwards 9997'),
+    # ops #2242: CloudTAK Go Live sends its video through 8189 (8190 when the stand-alone MediaMTX holds
+    # 8189). Caddy carries 443 only, so behind a relay these two ports must be forwarded AND open in the
+    # cloud firewall. Written out twice (no shared name) because the test reads this dict as a literal.
+    8189: ('CloudTAK Go Live shows no video while this is blocked. Press Update Relay so the relay '
+           'forwards 8189 and 8190, then open TCP and UDP 8189 and 8190 in the relay\'s cloud firewall'),
+    8190: ('CloudTAK Go Live shows no video while this is blocked. Press Update Relay so the relay '
+           'forwards 8189 and 8190, then open TCP and UDP 8189 and 8190 in the relay\'s cloud firewall'),
 }
 
 
@@ -22623,6 +22630,13 @@ def _conn_verify_ports(settings):
             # marker fails with "Failed to generate proxy stream" while the stream itself is fine.
             ports.append((CLOUDTAK_VIDEO_CONTROL_PORT,
                           'CloudTAK video control (opening a video from a map marker)', True))
+            # ops #2242: Go Live (CloudTAK 14.6+) sends its video to tcp 8189 (8190 when the
+            # stand-alone MediaMTX holds 8189). Caddy carries 443 only, so behind a relay this port
+            # must be forwarded and open in the cloud firewall. Blocked, the Go Live page opens and
+            # says LIVE never appears, while this check stayed green before.
+            if _cloudtak_webrtc_wanted(settings):
+                ports.append((_cloudtak_webrtc_ice_port(),
+                              'CloudTAK Go Live video (browser camera to the media server)', True))
     except Exception:
         pass
     return ports
