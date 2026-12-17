@@ -20787,6 +20787,42 @@ def _ct_video_bind_addrs(settings, lan_ip):
     return ' '.join(addrs)
 
 
+def _conn_apply_caddy_bind(log_fn=None):
+    """ops #2350: make Caddy's CloudTAK video listener (:9997) match the relay settings now.
+
+    `bind` of :9997 is written by generate_caddyfile() from connectivity_anchor
+    (_ct_video_bind_addrs). Every relay step saved connectivity_anchor and stopped, so a box
+    that already had Caddy kept a Caddyfile with the LAN address only until some later
+    regeneration (the Caddy Reload button): the relay forwarded 9997 to the tunnel address,
+    nothing listened there, and the Connectivity check showed 9997 red. A box that connected
+    the relay first (a `--relay` install) never showed it.
+
+    Rewrites the Caddyfile and loads it only if Caddy runs another config (a no-op when the
+    file is already right, so nothing is dropped on a box that needs no change). Does nothing
+    on a box with no Caddy deployment. Returns (state, note): 'applied', 'skipped' or 'failed'.
+    NEVER raises and never fails the relay step that calls it: the relay works either way."""
+    def _log(m):
+        if log_fn:
+            try:
+                log_fn(m)
+            except Exception:
+                pass
+    try:
+        s = load_settings()
+        if not (s.get('fqdn') or '').strip() or not shutil.which('caddy') or not os.path.exists(CADDYFILE_PATH):
+            return 'skipped', 'Caddy is not deployed on this box.'
+        generate_caddyfile(s)
+        ok, detail = _caddy_reload_if_changed(timeout=60)
+        if not ok:
+            _log('Caddy did not take the new relay address: %s' % (detail or 'reload failed')[:160])
+            return 'failed', (detail or 'reload failed')[:160]
+        _log('Caddy now listens for CloudTAK video on the relay address as well.')
+        return 'applied', ''
+    except Exception as e:
+        _log('Caddy did not take the new relay address: %s' % str(e)[:160])
+        return 'failed', str(e)[:160]
+
+
 def _conn_wg_conf_path():
     return '/etc/wireguard/%s.conf' % _CONN_WG_IF
 
@@ -21084,6 +21120,8 @@ def connectivity_anchor_configure_api():
         'wg_port': wg_port, 'box_pubkey': pub,
     }
     save_settings(settings)
+    # ops #2350: Caddy binds :9997 to the tunnel address now, not at the next regeneration.
+    threading.Thread(target=_conn_apply_caddy_bind, daemon=True).start()
     return jsonify({
         'success': True,
         'box_pubkey': pub,
@@ -21108,6 +21146,8 @@ def connectivity_anchor_disconnect_api():
     settings = load_settings()
     settings.pop('connectivity_anchor', None)
     save_settings(settings)
+    # ops #2350: the tunnel address leaves Caddy's :9997 bind with the relay.
+    threading.Thread(target=_conn_apply_caddy_bind, daemon=True).start()
     _resp = {'success': True}
     if _shared:
         # This box has no login to the relay by design, so its place there is still held.
@@ -21255,6 +21295,9 @@ def _run_connectivity_provision(anchor_ip, ssh_user, wg_port):
                 _conn_prov_log('Client addresses are not passed through yet: %s' % _ks_note)
         except Exception as _ks_err:
             _conn_prov_log('Client addresses are not passed through yet: %s' % str(_ks_err)[:120])
+        # ops #2350: a box that already has Caddy binds :9997 to the tunnel address now.
+        # Never fatal (the helper does not raise): the relay works either way.
+        _conn_apply_caddy_bind(_conn_prov_log)
         _conn_prov_log('Done. The tunnel is dialing — status will show connected shortly.')
         st.update({'running': False, 'complete': True, 'error': ''})
     except Exception as ex:
@@ -21481,6 +21524,8 @@ def _run_connectivity_join_inner(anchor_ip, ssh_user, public_ip, private_addr):
         }
         save_settings(settings)
         held_slot_key = None
+        # ops #2350: this box's own tunnel address (.3 and up) goes on Caddy's :9997 bind now.
+        _conn_apply_caddy_bind(_conn_prov_log)
         _conn_prov_log('Done. Point this box\'s DNS names at %s. The tunnel is dialing — status will show connected shortly.' % public_ip)
         st.update({'running': False, 'complete': True, 'error': ''})
     except Exception as ex:
@@ -21626,6 +21671,18 @@ def _conn_reassert_relay(log_fn=None):
     save_settings(s2)
     _log('Relay re-asserted and up to date.')
     return True, 'Relay updated.'
+
+
+def _conn_reassert_relay_and_caddy(log_fn=None):
+    """Update Relay (button): re-assert the relay, then make Caddy's :9997 bind match it (ops #2350).
+
+    A box connected before this fix still has a Caddyfile with no tunnel address; Update Relay
+    is the button its operator presses, so it heals that box. The startup re-assert does not
+    use this: the boot already regenerates the Caddyfile."""
+    ok, msg = _conn_reassert_relay(log_fn)
+    if ok:
+        _conn_apply_caddy_bind(log_fn)
+    return ok, msg
 
 
 # ── ops #2095 — move one box (and then its relay) to the client's real address ────
@@ -21882,7 +21939,7 @@ def _startup_reassert_relay():
 @app.route('/api/connectivity/anchor/reassert', methods=['POST'])
 @login_required
 def connectivity_anchor_reassert_api():
-    ok, msg = _conn_reassert_relay()
+    ok, msg = _conn_reassert_relay_and_caddy()
     return jsonify({'success': ok, 'message' if ok else 'error': msg}), (200 if ok else 400)
 
 
