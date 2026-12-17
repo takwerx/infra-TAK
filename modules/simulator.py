@@ -55,7 +55,8 @@ SIM_UPLOAD_PREFIX = 'upload-'
 SIM_MAX_UPLOAD_BYTES = 1_000_000
 SIM_SETTINGS_KEYS = ['simulator_enabled', 'simulator_control_token', 'simulator_lanes',
                      'simulator_default_channel', 'simulator_version',
-                     'simulator_auto_rebuild_version', 'simulator_publish_password']
+                     'simulator_auto_rebuild_version', 'simulator_auto_rebuild_tries',
+                     'simulator_publish_password']
 
 _LANE_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 _CHANNEL_RE = re.compile(r'tak_[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}')
@@ -963,6 +964,35 @@ def uninstall(ctx, job, params):
 _rebuild_status = {'running': False, 'complete': False, 'error': False, 'log': []}
 
 
+# ops #2287: `docker compose` runs through the privileged broker. Update Now restarts the broker
+# about 20 s after the console starts, in the same minute as the start-up rebuild, and the call then
+# fails with "cannot reach broker" before it did anything. That is a wait-and-retry, not a failure.
+_BROKER_DOWN_MARKS = ('cannot reach broker', 'broker unreachable')
+REBUILD_BROKER_RETRIES = 6
+REBUILD_BROKER_WAIT_SECS = 15
+AUTO_REBUILD_MAX_TRIES = 3
+
+
+def _broker_unreachable(r):
+    text = ((getattr(r, 'stdout', '') or '') + (getattr(r, 'stderr', '') or '')).lower()
+    return getattr(r, 'returncode', 0) != 0 and any(m in text for m in _BROKER_DOWN_MARKS)
+
+
+def _compose_up(ctx, action, plog):
+    """`docker compose <action>` for the Simulator. Retries while the broker is unreachable
+    (at most REBUILD_BROKER_RETRIES times, REBUILD_BROKER_WAIT_SECS apart); any other
+    result, good or bad, is returned at once."""
+    r = ctx['_broker_compose'](SIM_INSTALL_DIR, action, timeout=600)
+    for n in range(1, REBUILD_BROKER_RETRIES + 1):
+        if not _broker_unreachable(r):
+            break
+        plog(f'  the privileged broker is not reachable (restarting?); waiting {REBUILD_BROKER_WAIT_SECS} s, '
+             f'then trying again ({n}/{REBUILD_BROKER_RETRIES})')
+        time.sleep(REBUILD_BROKER_WAIT_SECS)
+        r = ctx['_broker_compose'](SIM_INSTALL_DIR, action, timeout=600)
+    return r
+
+
 def _run_rebuild(ctx):
     log = []
 
@@ -985,16 +1015,25 @@ def _run_rebuild(ctx):
         _ensure_network(ctx, plog)
         # A replaced certs folder is a new directory: the running container still mounts the
         # one that was set aside, so it is recreated even when the image did not change.
-        r = ctx['_broker_compose'](SIM_INSTALL_DIR, 'up -d --build --force-recreate' if healed else 'up -d --build', timeout=600)
+        r = _compose_up(ctx, 'up -d --build --force-recreate' if healed else 'up -d --build', plog)
         plog((r.stdout + r.stderr).strip()[-600:] or '(no output)')
         if r.returncode != 0:
             raise RuntimeError('docker compose build failed')
-        if not _wait_healthy(settings, plog):
+        health = _wait_healthy(settings, plog)
+        if not health:
             raise RuntimeError('engine did not come back healthy')
         _sync_publish_entry(ctx, plog)      # ops #2287: MediaMTX lets this container publish
         plog('━━━ Step 3/3: Saving version + CloudTAK link ━━━')
         s = ctx['load_settings']()
         s['simulator_version'] = version
+        # ops #2287: the "tried this console version" marker is saved ONLY here, after the engine
+        # came back and says it can publish test video. A failed rebuild must never leave a marker
+        # that says done while ffmpeg is missing (the Rocky 9 update lost its one rebuild that way).
+        if isinstance(health, dict) and 'test_video' in health:
+            s['simulator_auto_rebuild_version'] = version
+            s.pop('simulator_auto_rebuild_tries', None)
+        else:
+            plog('  ⚠ the rebuilt engine does not report test video; the console tries again at its next start')
         ctx['save_settings'](s)
         changed, msg = _link_cloudtak(ctx, plog)      # W10: an upgraded install links CloudTAK too
         plog(f'  {"✓" if changed else "·"} {msg}')
@@ -1014,35 +1053,57 @@ def start_rebuild(ctx):
     return True
 
 
+def _auto_tries(settings, want):
+    """Failed or unconfirmed start-up rebuilds already made for this console version ('VERSION:N')."""
+    v, _, n = str(settings.get('simulator_auto_rebuild_tries') or '').rpartition(':')
+    try:
+        return int(n) if v == want else 0
+    except ValueError:
+        return 0
+
+
 def converge_startup(ctx, log=None):
     """ops #2287, at console start. (1) A box whose Simulator image was built by an older console
-    has no ffmpeg: rebuild it once, so Update Now is enough and nobody has to know about Rebuild
-    Now. Tried ONCE per console version (`simulator_auto_rebuild_version`), never in a loop: a
-    failed rebuild is shown on the page and Rebuild Now retries it. When the versions match, the
-    engine's /health decides: no `test_video` key means an older image. (2) Otherwise only the MediaMTX publish entry is checked (a MediaMTX redeploy
-    rewrites its yml and the entry is gone)."""
+    has no ffmpeg: rebuild it, so Update Now is enough and nobody has to know about Rebuild Now.
+    The "tried" marker (`simulator_auto_rebuild_version`) is saved by the rebuild itself, only after
+    it worked; until then every console start tries again, at most AUTO_REBUILD_MAX_TRIES times per
+    console version (`simulator_auto_rebuild_tries`), so a rebuild that cannot work is not run in a
+    loop. A failed rebuild is shown on the page and Rebuild Now retries it. The engine's /health
+    decides: a different version, or no `test_video` key, means an older image. (2) Otherwise only
+    the MediaMTX publish entry is checked (a MediaMTX redeploy rewrites its yml and the entry is gone)."""
     _log = log or (lambda m: print(m, flush=True))
     settings = ctx['load_settings']()
     if not settings.get('simulator_enabled') or not os.path.isfile(os.path.join(SIM_INSTALL_DIR, 'docker-compose.yml')):
         return False
     have = (settings.get('simulator_version') or '').strip()
     want = str(ctx.get('VERSION', 'dev'))
-    if have and settings.get('simulator_auto_rebuild_version') != want:
+    if have:
         old_engine = have != want
         if not old_engine:
             # Same version string, but the image may still be older than this console (a box on
-            # a dev build between two releases). Ask the engine: one that has no `test_video`
-            # key cannot publish. An engine that does not answer is left alone (no guess).
+            # a dev build between two releases, or a rebuild that was lost). Ask the engine: one
+            # that has no `test_video` key cannot publish. An engine that does not answer is left
+            # alone (no guess).
             st, res = _ctl(settings, 'GET', '/health', timeout=5)
             old_engine = st == 200 and isinstance(res, dict) and 'test_video' not in res
         if old_engine:
-            s = ctx['load_settings']()
-            s['simulator_auto_rebuild_version'] = want
-            ctx['save_settings'](s)
-            if start_rebuild(ctx):
-                _log(f'  TAK Simulator: engine (v{have}) cannot publish test video; rebuilding it once with the console v{want} (needs ffmpeg)')
-                return True
-            return False
+            tries = _auto_tries(settings, want)
+            if tries >= AUTO_REBUILD_MAX_TRIES:
+                _log(f'  TAK Simulator: engine (v{have}) cannot publish test video and {tries} automatic rebuilds did not fix it; use Rebuild Now')
+            else:
+                s = ctx['load_settings']()
+                s['simulator_auto_rebuild_tries'] = f'{want}:{tries + 1}'
+                ctx['save_settings'](s)
+                if start_rebuild(ctx):
+                    _log(f'  TAK Simulator: engine (v{have}) cannot publish test video; rebuilding it with the console v{want} (needs ffmpeg; try {tries + 1} of {AUTO_REBUILD_MAX_TRIES})')
+                    return True
+                s = ctx['load_settings']()      # one is already running: this call did not count
+                if tries:
+                    s['simulator_auto_rebuild_tries'] = f'{want}:{tries}'
+                else:
+                    s.pop('simulator_auto_rebuild_tries', None)
+                ctx['save_settings'](s)
+                return False
     return _sync_publish_entry(ctx, _log)
 
 

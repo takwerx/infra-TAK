@@ -32,6 +32,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
 import types
 from urllib.parse import quote
 
@@ -639,9 +640,15 @@ def _startup_ctx(tmp_path, monkeypatch, have, tried=None, entry=None):
 def test_startup_rebuilds_once_when_the_image_is_older_than_the_console(tmp_path, monkeypatch):
     ctx, started = _startup_ctx(tmp_path, monkeypatch, '10.5.0')
     assert simmod.converge_startup(ctx, lambda m: None) is True and started == [1]
-    assert ctx['_st']['simulator_auto_rebuild_version'] == '10.6.0'
-    # the rebuild failed (version still old): the next start of the SAME console never tries again
-    assert simmod.converge_startup(ctx, lambda m: None) is False and started == [1]
+    # ops #2287: the start only COUNTS the try; the "done" marker is saved by a rebuild that worked
+    assert 'simulator_auto_rebuild_version' not in ctx['_st']
+    assert ctx['_st']['simulator_auto_rebuild_tries'] == '10.6.0:1'
+    # the rebuild failed (version still old): the next starts of the SAME console try again,
+    # but only AUTO_REBUILD_MAX_TRIES times in all, never in a loop
+    for _ in range(simmod.AUTO_REBUILD_MAX_TRIES - 1):
+        assert simmod.converge_startup(ctx, lambda m: None) is True
+    assert len(started) == simmod.AUTO_REBUILD_MAX_TRIES
+    assert simmod.converge_startup(ctx, lambda m: None) is False and len(started) == simmod.AUTO_REBUILD_MAX_TRIES
 
 
 def test_startup_does_not_rebuild_when_versions_match_and_engine_is_new(tmp_path, monkeypatch):
@@ -657,9 +664,11 @@ def test_startup_rebuilds_once_when_versions_match_but_engine_is_old(tmp_path, m
     ctx, started = _startup_ctx(tmp_path, monkeypatch, '10.6.0')
     monkeypatch.setattr(simmod, '_ctl', lambda *a, **k: (200, {'ok': True, 'version': '10.6.0'}))
     assert simmod.converge_startup(ctx, lambda m: None) is True and started == [1]
-    assert ctx['_st']['simulator_auto_rebuild_version'] == '10.6.0'
-    # rebuild did not help: the marker stops a second try on the same console version
-    assert simmod.converge_startup(ctx, lambda m: None) is False and started == [1]
+    assert 'simulator_auto_rebuild_version' not in ctx['_st']
+    # rebuild did not help: the try counter stops it on the same console version
+    for _ in range(simmod.AUTO_REBUILD_MAX_TRIES):
+        simmod.converge_startup(ctx, lambda m: None)
+    assert len(started) == simmod.AUTO_REBUILD_MAX_TRIES
 
 
 def test_startup_leaves_an_engine_that_does_not_answer_alone(tmp_path, monkeypatch):
@@ -678,6 +687,114 @@ def test_startup_does_nothing_without_a_simulator(tmp_path, monkeypatch):
     monkeypatch.setattr(simmod, 'SIM_INSTALL_DIR', str(tmp_path))
     ctx = _ctx({}, {})
     assert simmod.converge_startup(ctx, lambda m: None) is False
+
+
+# ── ops #2287 (Rocky 9 update): the one automatic rebuild was lost ────────────
+# After Update Now the console starts, the converge thread runs ~20 s later, and the post-update
+# steps restart takwerx-broker in the same minute. `docker compose` then failed with "cannot reach
+# broker", and the marker had been saved BEFORE the rebuild, so no later start tried again: the
+# box kept an image without ffmpeg (video "Buffering") until someone pressed Rebuild Now.
+
+BROKER_DOWN = 'takwerx_broker: cannot reach broker: broker unreachable: [Errno 2] No such file or directory\n'
+
+
+def _res(rc=0, out='', err=''):
+    return types.SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+
+
+def _rebuild_env(tmp_path, monkeypatch, compose, health, have='10.5.0'):
+    """_run_rebuild with every box-touching step stubbed. `compose` is a list of results handed out
+    one per `docker compose` call; `health` is what the engine answers after the build."""
+    monkeypatch.setattr(simmod, 'SIM_INSTALL_DIR', str(tmp_path))
+    for name in ('_stage_build_dir', '_copy_presets', '_write_env', '_write_compose', '_write_lanes_json',
+                 '_ensure_network', '_sync_publish_entry'):
+        monkeypatch.setattr(simmod, name, lambda *a, **k: None)
+    monkeypatch.setattr(simmod, '_heal_and_reenroll', lambda *a, **k: False)
+    monkeypatch.setattr(simmod, '_ctl', lambda *a, **k: (200, {}))
+    monkeypatch.setattr(simmod, '_wait_healthy', lambda *a, **k: health)
+    monkeypatch.setattr(simmod, '_link_cloudtak', lambda *a, **k: (False, 'no CloudTAK'))
+    naps = []
+    # The module gets its own time stand-in, so no other thread's sleep can land in `naps` (ops #1446).
+    fake_time = types.SimpleNamespace(**{k: getattr(time, k) for k in ('time', 'strftime', 'gmtime', 'monotonic')},
+                                      sleep=lambda n: naps.append(n))
+    monkeypatch.setattr(simmod, 'time', fake_time)
+    calls = []
+    ctx = _ctx({}, {'simulator_enabled': True, 'simulator_version': have,
+                    'simulator_auto_rebuild_tries': '10.6.0:1'})
+    ctx['_broker_compose'] = lambda d, action, timeout=0: calls.append(action) or compose.pop(0)
+    simmod._rebuild_status.update({'running': True, 'complete': False, 'error': False, 'log': []})
+    return ctx, calls, naps
+
+
+def test_a_rebuild_that_worked_saves_the_marker_and_clears_the_tries(tmp_path, monkeypatch):
+    ctx, calls, _ = _rebuild_env(tmp_path, monkeypatch, [_res()], {'ok': True, 'test_video': True})
+    simmod._run_rebuild(ctx)
+    assert simmod._rebuild_status['complete'] is True
+    assert ctx['_st']['simulator_auto_rebuild_version'] == '10.6.0'
+    assert ctx['_st']['simulator_version'] == '10.6.0'
+    assert 'simulator_auto_rebuild_tries' not in ctx['_st']
+
+
+def test_a_failed_rebuild_never_saves_the_marker(tmp_path, monkeypatch):
+    ctx, calls, naps = _rebuild_env(tmp_path, monkeypatch, [_res(1, '', 'build failed: no space left')], None)
+    simmod._run_rebuild(ctx)
+    assert simmod._rebuild_status['error'] and 'simulator_auto_rebuild_version' not in ctx['_st']
+    assert len(calls) == 1 and naps == []                  # not a broker error: no retry
+
+
+def test_a_rebuilt_engine_without_test_video_does_not_count_as_done(tmp_path, monkeypatch):
+    ctx, _, _ = _rebuild_env(tmp_path, monkeypatch, [_res()], {'ok': True})
+    simmod._run_rebuild(ctx)
+    assert 'simulator_auto_rebuild_version' not in ctx['_st']
+    assert ctx['_st']['simulator_auto_rebuild_tries'] == '10.6.0:1'      # kept: counts toward the limit
+
+
+def test_the_rebuild_waits_for_the_broker_and_tries_again(tmp_path, monkeypatch):
+    """The Rocky 9 failure: the broker is down at first, back on the retry."""
+    ctx, calls, naps = _rebuild_env(tmp_path, monkeypatch,
+                                    [_res(125, '', BROKER_DOWN), _res(125, '', BROKER_DOWN), _res(0, 'built')],
+                                    {'ok': True, 'test_video': True})
+    simmod._run_rebuild(ctx)
+    assert len(calls) == 3 and naps == [simmod.REBUILD_BROKER_WAIT_SECS] * 2
+    assert simmod._rebuild_status['complete'] is True
+    assert ctx['_st']['simulator_auto_rebuild_version'] == '10.6.0'
+
+
+def test_a_broker_that_stays_down_ends_in_an_error_with_no_marker(tmp_path, monkeypatch):
+    n = simmod.REBUILD_BROKER_RETRIES + 1
+    ctx, calls, naps = _rebuild_env(tmp_path, monkeypatch, [_res(125, '', BROKER_DOWN) for _ in range(n)], None)
+    simmod._run_rebuild(ctx)
+    assert len(calls) == n and len(naps) == simmod.REBUILD_BROKER_RETRIES      # bounded
+    assert simmod._rebuild_status['error'] and 'simulator_auto_rebuild_version' not in ctx['_st']
+
+
+def test_the_marker_is_saved_nowhere_before_the_rebuild_works():
+    """Every writer of the marker, read from the source: only the rebuild's success path may save it.
+    `converge_startup` and `start_rebuild` must not."""
+    body = (REPO / 'modules' / 'simulator.py').read_text()
+    for fn in ('def converge_startup(', 'def start_rebuild('):
+        seg = body[body.index(fn):]
+        seg = seg[:seg.index('\ndef ', 10)]
+        assert "['simulator_auto_rebuild_version']" not in seg, fn
+    seg = body[body.index('def _run_rebuild('):]
+    seg = seg[:seg.index('\ndef ', 10)]
+    assert seg.count("['simulator_auto_rebuild_version']") == 1
+    assert seg.index("'test_video' in health") < seg.index("['simulator_auto_rebuild_version']")
+    assert 'simulator_auto_rebuild_tries' in simmod.SIM_SETTINGS_KEYS and 'simulator_auto_rebuild_version' in simmod.SIM_SETTINGS_KEYS
+
+
+def test_startup_tries_again_when_the_marker_says_done_but_the_engine_cannot_publish(tmp_path, monkeypatch):
+    """A box left by the old code: marker = this version, image without ffmpeg."""
+    ctx, started = _startup_ctx(tmp_path, monkeypatch, '10.6.0', tried='10.6.0')
+    monkeypatch.setattr(simmod, '_ctl', lambda *a, **k: (200, {'ok': True, 'version': '10.6.0'}))
+    assert simmod.converge_startup(ctx, lambda m: None) is True and started == [1]
+
+
+def test_startup_does_not_count_a_try_when_a_rebuild_is_already_running(tmp_path, monkeypatch):
+    ctx, started = _startup_ctx(tmp_path, monkeypatch, '10.5.0')
+    monkeypatch.setattr(simmod, 'start_rebuild', lambda c: False)
+    assert simmod.converge_startup(ctx, lambda m: None) is False
+    assert 'simulator_auto_rebuild_tries' not in ctx['_st']
 
 
 def test_hooks_are_wired_in_deploy_rebuild_uninstall_and_console_start():
