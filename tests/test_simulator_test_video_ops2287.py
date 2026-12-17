@@ -93,7 +93,7 @@ def test_argv_is_a_fixed_list_and_the_stream_is_its_last_part():
 
 
 def test_ffmpeg_gets_one_lavfi_input_one_protocol_set_and_one_thread():
-    argv = video.build_argv('uas1', 'rtsp://host.docker.internal:8554', 'simulator', 'pw')
+    argv = video.build_argv('uas1', 'rtsp://host.docker.internal:8554')
     assert argv.count('-i') == 1 and argv[argv.index('-i') - 2:argv.index('-i') + 2] == ['-f', 'lavfi', '-i', argv[argv.index('-i') + 1]]
     assert argv[argv.index('-i') + 1].split('=')[0] in ('testsrc2', 'smptebars')
     assert argv[argv.index('-protocol_whitelist') + 1] == 'rtsp,tcp,rtp'
@@ -131,10 +131,12 @@ def test_popen_gets_a_list_and_no_shell():
     assert 'shell=True' not in src and 'os.system' not in src and 'os.popen' not in src
 
 
-def test_login_goes_into_the_url_encoded_and_never_into_a_log():
+def test_login_goes_to_the_local_relay_and_never_into_a_log():
+    # ops #2332: the login is not in the ffmpeg arguments any more; the relay adds it.
     p, procs, logs = _pubs(user='publish', password='p@ss:w/rd#1')
     assert p.ensure('uas1')
-    assert procs[0].argv[-1] == 'rtsp://publish:p%40ss%3Aw%2Frd%231@host.docker.internal:8554/uas1'
+    assert re.fullmatch(r'rtsp://127\.0\.0\.1:[0-9]+/uas1', procs[0].argv[-1])
+    p.stop()
     assert all('p@ss' not in m and 'p%40ss' not in m for m in logs)
     assert 'p@ss' not in repr(p.status()) and 'publish' not in repr(p.status())
 
@@ -647,7 +649,7 @@ def test_startup_rebuilds_once_when_the_image_is_older_than_the_console(tmp_path
 def test_startup_does_not_rebuild_when_versions_match_and_engine_is_new(tmp_path, monkeypatch):
     seen = []
     ctx, started = _startup_ctx(tmp_path, monkeypatch, '10.6.0', entry=lambda log, password='', path_re='': seen.append(1) or True)
-    monkeypatch.setattr(simmod, '_ctl', lambda *a, **k: (200, {'ok': True, 'test_video': True}))
+    monkeypatch.setattr(simmod, '_ctl', lambda *a, **k: (200, {'ok': True, 'test_video': True, 'video_login': 'relay'}))
     assert simmod.converge_startup(ctx, lambda m: None) is True
     assert started == [] and seen == [1]
 

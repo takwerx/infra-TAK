@@ -1019,7 +1019,7 @@ def converge_startup(ctx, log=None):
     has no ffmpeg: rebuild it once, so Update Now is enough and nobody has to know about Rebuild
     Now. Tried ONCE per console version (`simulator_auto_rebuild_version`), never in a loop: a
     failed rebuild is shown on the page and Rebuild Now retries it. When the versions match, the
-    engine's /health decides: no `test_video` key means an older image. (2) Otherwise only the MediaMTX publish entry is checked (a MediaMTX redeploy
+    engine's /health decides: no `test_video` or `video_login` key means an older image. (2) Otherwise only the MediaMTX publish entry is checked (a MediaMTX redeploy
     rewrites its yml and the entry is gone)."""
     _log = log or (lambda m: print(m, flush=True))
     settings = ctx['load_settings']()
@@ -1032,9 +1032,11 @@ def converge_startup(ctx, log=None):
         if not old_engine:
             # Same version string, but the image may still be older than this console (a box on
             # a dev build between two releases). Ask the engine: one that has no `test_video`
-            # key cannot publish. An engine that does not answer is left alone (no guess).
+            # key cannot publish, and one that has no `video_login` key still puts the publish login
+            # into the ffmpeg arguments (ops #2332). An engine that does not answer is left alone.
             st, res = _ctl(settings, 'GET', '/health', timeout=5)
-            old_engine = st == 200 and isinstance(res, dict) and 'test_video' not in res
+            old_engine = (st == 200 and isinstance(res, dict)
+                          and not ('test_video' in res and 'video_login' in res))
         if old_engine:
             s = ctx['load_settings']()
             s['simulator_auto_rebuild_version'] = want
