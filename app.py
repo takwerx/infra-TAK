@@ -11534,6 +11534,9 @@ def _ensure_host_hardening(plog=None):
 #   /etc/sudoers.d/99-infra-tak-hardened                `Defaults logfile`, `timestamp_timeout`
 #   /etc/logrotate.d/infra-tak-sudo                     rotates that log
 #   /etc/cron.* and /etc/crontab                        modes narrowed (0700 and 0600)
+#   /etc/cron.allow and /etc/at.allow (wave 3)           root, takwerx and every user with a crontab or
+#                                                       `at` job at that moment. A new user is refused.
+#                                                       Made once. An operator file is never changed.
 # Deliberately NOT here: Port, PasswordAuthentication, PermitRootLogin, AllowUsers, TCP and
 # agent forwarding (operators tunnel to the console on :5001 and hop through boxes), ciphers,
 # the umask, PAM, MaxAuthTries (4 refuses an ssh-agent with 5 or more keys). The row for each is in
@@ -11629,6 +11632,11 @@ def _ac_verify(h):
             problems.append('%s is %s' % (p, c.get('mode')))
     if 'ssh' not in skipped and not ssh.get('files_ok', True):
         problems.append('an sshd config file is readable by others')
+    # wave 3: cron.allow and at.allow. An older broker sends no `allow` key: not a fault, the next
+    # start checks again. A file the operator removed after we made it stays removed.
+    for p, c in (r.get('allow') or {}).items():
+        if not c.get('present') and not c.get('removed'):
+            problems.append('%s missing' % p)
     if problems:
         return (False, '; '.join(problems)[:300])
     extra = list(ssh.get('not_in_effect') or [])
@@ -11640,7 +11648,8 @@ def _hardening_control_w9():
     return {'key': 'W9_access', 'title': 'SSH, sudo and cron hardening',
             'desc': 'A short sshd drop-in (login time, attempt and session limits, keep-alive, no X11 '
                     'forwarding), a 5-minute sudo password timeout (and a sudo log file where sudo supports one), and cron files closed to other '
-                    'users. Port, password and key logins, root login and forwarding are not touched. '
+                    'users. Only root, takwerx and users who already have a crontab may run crontab and at '
+                    '(add a name to /etc/cron.allow to let another user in). Port, password and key logins, root login and forwarding are not touched. '
                     'A bad sshd file is rolled back before anyone is cut off. Turning Hardened off '
                     'puts everything back.',
             'apply': _ac_apply, 'verify': _ac_verify, 'revert': _ac_revert}
