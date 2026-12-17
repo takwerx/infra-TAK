@@ -288,3 +288,105 @@ test('newLogLines: sub-millisecond ties, lines without a timestamp, empty output
     assert.equal(logSinceSecs(a.mark), Date.parse('2026-12-12T02:25:25Z') / 1000 - 1);
     assert.equal(logSinceSecs({ ns: 500n, n: 1 }), 0);
 });
+
+// ---- ops #2370: long runs hold at most LONG_MAX_CONCURRENT of the MAX_CONCURRENT slots ----
+import { makeGate, isLongRun, LONG_RUN_SEC, LONG_MAX_CONCURRENT, MAX_CONCURRENT } from '../lib.mjs';
+const tick = () => new Promise((r) => setImmediate(r));
+
+test('isLongRun: a Timeout of LONG_RUN_SEC or more is long', () => {
+    assert.equal(LONG_RUN_SEC, 300);
+    assert.equal(isLongRun({ Timeout: 60 }), false);
+    assert.equal(isLongRun({ Timeout: 120 }), false);
+    assert.equal(isLongRun({ Timeout: 299 }), false);
+    assert.equal(isLongRun({ Timeout: 300 }), true);
+    assert.equal(isLongRun({ Timeout: 900 }), true);
+    assert.equal(isLongRun({}), false);
+    assert.equal(isLongRun(undefined), false);
+});
+
+test('the long cap leaves one slot free', () => {
+    assert.equal(MAX_CONCURRENT, 4);
+    assert.equal(LONG_MAX_CONCURRENT, 3);
+});
+
+test('makeGate: waits when full, hands the slot to the oldest waiter, keeps active at max', async () => {
+    const g = makeGate(2);
+    await g.acquire(); await g.acquire();
+    assert.equal(g.active, 2);
+    const order = [];
+    const a = g.acquire().then(() => order.push('a'));
+    const b = g.acquire().then(() => order.push('b'));
+    await tick();
+    assert.equal(g.queued, 2); assert.deepEqual(order, []);
+    g.release(); await a;
+    assert.deepEqual(order, ['a']); assert.equal(g.active, 2); assert.equal(g.queued, 1);
+    g.release(); await b;
+    assert.deepEqual(order, ['a', 'b']);
+    g.release(); g.release();
+    assert.equal(g.active, 0); assert.equal(g.queued, 0);
+});
+
+// The #2328 measurement: long runs (DJI, timeout 900) must not make a short run (geojson) wait.
+test('3 long runs fill the cap, a short run still gets the last slot at once', async () => {
+    const g = makeGate(MAX_CONCURRENT, LONG_MAX_CONCURRENT);
+    for (let i = 0; i < LONG_MAX_CONCURRENT; i++) await g.acquire(true);
+    assert.equal(g.longActive, 3); assert.equal(g.active, 3);
+    let ran = false;
+    await g.acquire(false); ran = true;                       // would hang with 4 long runs holding all slots
+    assert.ok(ran); assert.equal(g.active, 4);
+});
+
+test('a 4th long run waits for a long slot, even while a slot is free; a short run behind it does not wait', async () => {
+    const g = makeGate(MAX_CONCURRENT, LONG_MAX_CONCURRENT);
+    for (let i = 0; i < 3; i++) await g.acquire(true);
+    let fourth = false, short = false;
+    const p4 = g.acquire(true).then(() => { fourth = true; });
+    await tick();
+    assert.equal(fourth, false); assert.equal(g.longQueued, 1); assert.equal(g.active, 3);   // 4th slot stays free
+    await g.acquire(false); short = true;                     // queued behind the 4th long run, but not held back by it
+    assert.ok(short); assert.equal(g.active, 4);
+    g.release(true); await p4;                                // a long run ends: the waiting long run takes its place
+    assert.equal(fourth, true); assert.equal(g.longActive, 3); assert.equal(g.longQueued, 0);
+});
+
+test('a short run that waits on a full gate gets the slot a long run frees, a waiting long run keeps waiting for the cap', async () => {
+    const g = makeGate(MAX_CONCURRENT, LONG_MAX_CONCURRENT);
+    for (let i = 0; i < 3; i++) await g.acquire(true);
+    await g.acquire(false);                                   // 4 of 4
+    const order = [];
+    const l = g.acquire(true).then(() => order.push('long'));
+    const s = g.acquire(false).then(() => order.push('short'));
+    await tick(); assert.equal(g.queued, 2);
+    g.release(false); await s;                                // the short slot frees: the short waiter runs, the long one cannot (cap)
+    assert.deepEqual(order, ['short']); assert.equal(g.queued, 1);
+    g.release(true); await l;                                 // a long slot frees: the long waiter runs
+    assert.deepEqual(order, ['short', 'long']);
+    assert.equal(g.active, 4); assert.equal(g.longActive, 3);
+});
+
+test('release returns every counter to zero', async () => {
+    const g = makeGate(MAX_CONCURRENT, LONG_MAX_CONCURRENT);
+    await g.acquire(true); await g.acquire(false);
+    g.release(true); g.release(false);
+    assert.equal(g.active, 0); assert.equal(g.longActive, 0); assert.equal(g.queued, 0);
+});
+
+test('one shared pool with no cap starves the short run (the bug, same scenario)', async () => {
+    const shared = makeGate(MAX_CONCURRENT);                  // old behaviour: no long cap
+    for (let i = 0; i < 4; i++) await shared.acquire(true);   // 4 DJI layers
+    let ran = false;
+    const p = shared.acquire(false).then(() => { ran = true; });  // geojson waits
+    await tick();
+    assert.equal(ran, false); assert.equal(shared.queued, 1);
+    shared.release(true); await p;
+});
+
+test('shim.mjs wiring: invokeNow takes a long-aware slot and /_status reports the long counters', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(new URL('../shim.mjs', import.meta.url), 'utf8');
+    assert.match(src, /const gate = makeGate\(MAX_CONCURRENT, LONG_MAX_CONCURRENT\);/);
+    assert.match(src, /const long = isLongRun\(fn\);\s+await gate\.acquire\(long\);/);
+    assert.match(src, /gate\.release\(long\);/);
+    assert.doesNotMatch(src, /\bungate\(\)/);
+    assert.match(src, /long_active: gate\.longActive, long_queued: gate\.longQueued/);
+});
