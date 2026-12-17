@@ -15,6 +15,20 @@ code, and infra-TAK gives it as little as it needs.
 | One service | `infratak-mod-<id>.service`, written by infra-TAK from the manifest: the command, the user, the same sandbox, and `SocketBindAllow=` for its one port only. |
 | One port | Above 1024, on `127.0.0.1`. After the service starts, infra-TAK checks what it listens on and stops it if it listens on anything but loopback. The firewall never opens the port. |
 | One route | `https://<subdomain>.<your domain>`, through Caddy, behind a login. infra-TAK writes the Caddy block itself. |
+| A network | The internet, yes. The cloud metadata address (`169.254.0.0/16`, `fe80::/10`: instance credentials on a VPS), never. The private network (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`), only if the manifest sets `network.private_lan`, which the operator sees before install. The DNS servers in `/etc/resolv.conf` stay reachable. |
+
+**A module is trusted code.** It cannot read the console's files, gain root, or reach the
+metadata service, but it **can reach every port on this server's `127.0.0.1`**: Authentik,
+PostgreSQL, Node-RED and the other loopback services listen there, and Caddy reaches the module
+the same way. The install page says so before you install. Only install modules you trust.
+
+**What the module sees of a request.** Caddy removes, before the request reaches it: the
+client's `X-Authentik-*` and `X-Infratak-Proxy-Auth` headers, the `Authorization` header of the
+module's own login, and the Authentik and console cookies. Those matter because Authentik's
+cookies are scoped to the parent domain (`.<your domain>`, for single sign-on across the
+sites), so the browser sends them to every subdomain. The console's own session cookie is
+`__Host-` and host-only, so the browser never sends it to a module. A `Domain=` on a cookie the
+module sets is removed, so its cookies stay on its own host.
 
 The module never gives infra-TAK unit text, Caddy text or a script for root. It lists what it
 needs in `infratak-module.json`; infra-TAK does every root step itself, as small jobs of the
@@ -33,9 +47,10 @@ privileged broker (op `custom_module`): `create_user`, `install`, `write_unit`, 
    the web address. Nothing has been downloaded yet.
 4. Enter the console admin password and press **Install this commit**. Exactly that commit is
    installed, even if the branch moves in the meantime.
-5. When it is done the module's row shows its web address and a **login** (user `admin` and a
-   generated password). Save the password: it is shown until you press **Hide**.
-   **New login** makes another one.
+5. The answer to Install shows the module's **login** (user `admin` and a generated password),
+   once: save it then. Only its hash is kept, and the module list never returns it.
+   **New login** makes another one (and shows it once). When it is done the module's row shows
+   its web address.
 
 **Check for update** asks GitHub where the branch is now and shows that commit beside the
 installed one, with the same summary. **Update to this commit** installs it: the service stops,
@@ -47,7 +62,8 @@ and deletes its unit, its route, its folder and its user. **Restart** restarts t
 reaches git through the environment (never a command line, never a file), and the module gets
 `git archive` output: no `.git`, no remote URL, no credentials. It is kept for updates only if you
 tick **Remember the token** (off by default), in `.config/custom_module_tokens.json` (mode 600).
-**Forget token** deletes it.
+**Forget token** deletes it (it asks for the admin password, like every button here that
+changes something).
 
 The module's log is `/var/log/infratak-mod-<id>.log` (install and service output); the page
 shows the end of it during a job.
@@ -68,7 +84,7 @@ shows the end of it during a job.
 |---|---|
 | `.config/custom_modules.json` (600) | What is installed: repo, branch, commit, and the checked manifest fields |
 | `.config/custom_module_tokens.json` (600) | Tokens the operator chose to keep |
-| `.config/custom_module_logins.json` (600) | Login per module (hash; the password only until hidden) |
+| `.config/custom_module_logins.json` (600) | Login per module (its bcrypt hash only) |
 | `.config/custom-modules/<id>/` (700) | The download during a job (deleted after) |
 | `/opt/infratak-mod-<id>/` | The module's folder |
 | `/etc/systemd/system/infratak-mod-<id>.service` | Its unit, written by infra-TAK |

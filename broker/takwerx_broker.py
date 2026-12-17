@@ -11246,8 +11246,8 @@ _CMOD_RESERVED_PORTS = frozenset((
     9090, 9100, 9443, 9896, 9897, 9898, 9996, 9997, 9998, 9999, 1880, 18888))
 _CMOD_ACTIONS = {
     'create_user': (set(), set()),
-    'install': ({'install', 'install_args'}, set()),
-    'write_unit': ({'exec', 'env', 'port'}, set()),
+    'install': ({'install', 'install_args', 'private_lan'}, set()),
+    'write_unit': ({'exec', 'env', 'port', 'private_lan'}, set()),
     'service': ({'verb'}, set()),
     'remove': (set(), set()),
 }
@@ -11256,6 +11256,34 @@ _CMOD_VERBS = ('start', 'stop', 'restart', 'status')
 # config and keys, the console's state, the broker's audit log, certificates, backups.
 _CMOD_HIDDEN = ('/etc/caddy', '/var/lib/caddy', '/var/lib/takwerx-console', '/var/log/takwerx-broker',
                 '/etc/letsencrypt', '/var/lib/infratak-backups', '/etc/takwerx', '/root')
+# Outbound addresses a module never reaches: the cloud metadata service (169.254.169.254 hands
+# out instance credentials on a VPS) and the rest of link-local. The private LAN ranges too,
+# unless the manifest asked for them (the operator saw that before install). Loopback stays
+# reachable: Caddy reaches the module there, and the module can reach this server's other
+# loopback services (documented: a module is trusted code). The DNS servers in
+# /etc/resolv.conf are allowed by address, so name lookups work wherever they point.
+_CMOD_METADATA_DENY = ('169.254.0.0/16', 'fe80::/10')
+_CMOD_LAN_DENY = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7')
+CMOD_RESOLV_CONF = '/etc/resolv.conf'
+
+
+def _cmod_dns_servers(path=None):
+    """The nameserver addresses of resolv.conf, as host prefixes (max 3, like libc)."""
+    out = []
+    try:
+        with open(path or CMOD_RESOLV_CONF) as f:
+            for ln in f:
+                parts = ln.split()
+                if len(parts) >= 2 and parts[0] == 'nameserver':
+                    try:
+                        ip = ipaddress.ip_address(parts[1].split('%', 1)[0])
+                    except ValueError:
+                        continue
+                    if not ip.is_loopback:
+                        out.append(f'{ip}/{ip.max_prefixlen}')
+    except OSError:
+        pass
+    return out[:3]
 
 
 def _cmod_names(mod_id):
@@ -11288,6 +11316,8 @@ def _check_custom_module(req):
     mod_id = req.get('id')
     if not isinstance(mod_id, str) or not _CMOD_ID_RE.fullmatch(mod_id):
         raise Denied('custom_module: bad module id')
+    if 'private_lan' in req and not isinstance(req['private_lan'], bool):
+        raise Denied(f'custom_module {action}: private_lan must be true or false')
     if action == 'install':
         if not _cmod_rel_ok(req['install']):
             raise Denied('custom_module install: the install script must be a path inside the repository')
@@ -11317,9 +11347,10 @@ def _check_custom_module(req):
             raise Denied(f'custom_module service: verb must be one of {_CMOD_VERBS}')
 
 
-def _cmod_sandbox(mod_id, console_dir=None):
+def _cmod_sandbox(mod_id, console_dir=None, private_lan=False, dns=None):
     """systemd settings shared by the service and the install job: the module sees its own
-    folder under an empty /opt, no /home, none of _CMOD_HIDDEN, and cannot gain privileges."""
+    folder under an empty /opt, no /home, none of _CMOD_HIDDEN, cannot gain privileges, and
+    cannot reach the metadata service (nor the private LAN unless private_lan)."""
     n = _cmod_names(mod_id)
     hidden = list(_CMOD_HIDDEN)
     cdir = console_dir if console_dir is not None else _console_repo_dir()
@@ -11333,10 +11364,19 @@ def _cmod_sandbox(mod_id, console_dir=None):
             ('LockPersonality', 'yes'), ('CapabilityBoundingSet', ''), ('AmbientCapabilities', ''),
             ('RestrictAddressFamilies', 'AF_INET AF_INET6 AF_UNIX'), ('UMask', '0077'),
             ('TemporaryFileSystem', '/opt:ro'), ('BindPaths', n['dir']),
-            ('InaccessiblePaths', ' '.join('-' + p for p in hidden))]
+            ('InaccessiblePaths', ' '.join('-' + p for p in hidden))] + _cmod_ip_rules(private_lan, dns)
 
 
-def _cmod_unit_text(mod_id, exe, env, port, console_dir=None):
+def _cmod_ip_rules(private_lan, dns=None):
+    deny = list(_CMOD_METADATA_DENY) + ([] if private_lan else list(_CMOD_LAN_DENY))
+    rules = [('IPAddressDeny', ' '.join(deny))]
+    allow = _cmod_dns_servers() if dns is None else list(dns)
+    if allow:
+        rules.append(('IPAddressAllow', ' '.join(allow)))
+    return rules
+
+
+def _cmod_unit_text(mod_id, exe, env, port, console_dir=None, private_lan=False, dns=None):
     """The whole unit, from fields. exe[0] is relative to src/; nothing in exe or env can
     hold a space, quote, %, $, ; or backslash (_check_custom_module)."""
     n = _cmod_names(mod_id)
@@ -11356,14 +11396,14 @@ def _cmod_unit_text(mod_id, exe, env, port, console_dir=None):
     lines += [f'Environment={k}={v}' for k, v in sorted(env.items())]
     lines += ['Restart=on-failure', 'RestartSec=5',
               f'StandardOutput=append:{n["log"]}', f'StandardError=append:{n["log"]}']
-    lines += [f'{k}={v}' for k, v in _cmod_sandbox(mod_id, console_dir)]
+    lines += [f'{k}={v}' for k, v in _cmod_sandbox(mod_id, console_dir, private_lan, dns)]
     # The one port it may bind: anything else fails in bind(2).
     lines += [f'SocketBindAllow=tcp:{port}', 'SocketBindDeny=any', '',
               '[Install]', 'WantedBy=multi-user.target', '']
     return '\n'.join(lines)
 
 
-def _cmod_install_argv(mod_id, script, args, uid, gid, console_dir=None):
+def _cmod_install_argv(mod_id, script, args, uid, gid, console_dir=None, private_lan=False, dns=None):
     """systemd-run for install.sh as the module user: waits, sandboxed, killed after
     CMOD_INSTALL_TIMEOUT, output appended to the module log."""
     n = _cmod_names(mod_id)
@@ -11377,7 +11417,7 @@ def _cmod_install_argv(mod_id, script, args, uid, gid, console_dir=None):
             f'--setenv=HOME={n["dir"]}/data', '--setenv=PATH=/usr/local/bin:/usr/bin:/bin',
             '--setenv=LC_ALL=C.UTF-8', f'--setenv=INFRATAK_MODULE_DATA={n["dir"]}/data',
             f'--setenv=INFRATAK_MODULE_ID={mod_id}']
-    argv += [f'--property={k}={v}' for k, v in _cmod_sandbox(mod_id, console_dir)]
+    argv += [f'--property={k}={v}' for k, v in _cmod_sandbox(mod_id, console_dir, private_lan, dns)]
     return argv + ['--', '/bin/bash', f'{src}/{script}'] + list(args)
 
 
@@ -11571,7 +11611,8 @@ def _cmod_install(req):
             return _cmod_rollback(n, had_src, f'{req["install"]} is not in the repository')
         _cmod_run([systemctl, 'reset-failed', n['install_unit']], timeout=30)
         argv = [systemd_run] + _cmod_install_argv(mod_id, req['install'], req['install_args'],
-                                                  pw.pw_uid, pw.pw_gid)[1:]
+                                                  pw.pw_uid, pw.pw_gid,
+                                                  private_lan=req['private_lan'])[1:]
         _cmod_log(n['log'], f'==> [infra-TAK] running {req["install"]} as {n["user"]}')
         rc, out = _cmod_run(argv, timeout=CMOD_INSTALL_TIMEOUT + 120)
         if rc != 0:
@@ -11650,7 +11691,7 @@ def _cmod_write_unit(req, wait=15.0, sleep=time.sleep):
     exe_path = f'{n["dir"]}/src/{req["exec"][0]}'
     if not os.path.isfile(exe_path):
         return {'ok': False, 'code': 'ERROR', 'error': f'{req["exec"][0]} is not there after install.sh'}
-    text = _cmod_unit_text(mod_id, req['exec'], req['env'], req['port'])
+    text = _cmod_unit_text(mod_id, req['exec'], req['env'], req['port'], private_lan=req['private_lan'])
     path = f'{CMOD_UNIT_DIR}/{n["unit"]}'
     tmp = f'{CMOD_UNIT_DIR}/.{n["unit"]}.tmp{os.getpid()}'
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)

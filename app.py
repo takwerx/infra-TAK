@@ -12123,7 +12123,8 @@ def _cm_summary(manifest, host):
                                 + manifest['exec'][1:]),
             'env': sorted(manifest['env']), 'port': manifest['port'],
             'address': f'127.0.0.1:{manifest["port"]}',
-            'url': _pub_url(host) if host else '', 'subdomain': manifest['subdomain']}
+            'url': _pub_url(host) if host else '', 'subdomain': manifest['subdomain'],
+            'private_lan': manifest['private_lan']}
 
 
 def _cm_preview(owner, repo, ref, token):
@@ -12157,23 +12158,23 @@ def _cm_job_end(ok, error=''):
     _CM_JOB.update({'running': False, 'ok': bool(ok), 'error': error, 'ended': time.time()})
 
 
-def _cm_edge_login(mod_id, create=False, rotate=False):
-    """The Caddy login in front of a module ({'user','hash','reveal'}). The password is shown
-    on the page until the operator hides it, then only its hash is kept."""
-    logins = _cm_logins()
-    have = logins.get(mod_id) or {}
-    if not rotate and _cm.LOGIN_HASH_RE.match(have.get('hash') or ''):
-        return have
-    if not (create or rotate):
-        return {}
+def _cm_has_login(mod_id):
+    return bool(_cm.LOGIN_HASH_RE.match((_cm_logins().get(mod_id) or {}).get('hash') or ''))
+
+
+def _cm_new_login(mod_id):
+    """A new Caddy login in front of a module. Only its hash is kept; the password is in the
+    return value, for the ONE response that made it (install or New login), and nowhere else.
+    Returns {'user', 'password'} or {} when caddy hash-password failed."""
     password = secrets.token_urlsafe(18)
     hashed = _caddy_hash_password(password)
     if not _cm.LOGIN_HASH_RE.match(hashed or ''):
         return {}
-    logins[mod_id] = {'user': _cm.LOGIN_USER, 'hash': hashed, 'reveal': password,
-                      'created': int(time.time())}
-    _cm_save_logins(logins)
-    return logins[mod_id]
+    with _CM_LOCK:
+        logins = _cm_logins()
+        logins[mod_id] = {'user': _cm.LOGIN_USER, 'hash': hashed, 'created': int(time.time())}
+        _cm_save_logins(logins)
+    return {'user': _cm.LOGIN_USER, 'password': password}
 
 
 def _cm_caddy_site_lines(settings):
@@ -12255,14 +12256,17 @@ def _cm_install_job(entry, token, sha, remember):
         _cm_broker('create_user', mod_id)
         _cm_step(f"Running {manifest['install']} as {user} (not root)")
         _cm_broker('install', mod_id, timeout=_cm_install_timeout(),
-                   install=manifest['install'], install_args=manifest['install_args'])
+                   install=manifest['install'], install_args=manifest['install_args'],
+                   private_lan=manifest['private_lan'])
         _cm_step(f"Writing and starting {_cm.unit_for(mod_id)} on 127.0.0.1:{manifest['port']}")
         res = _cm_broker('write_unit', mod_id, timeout=300, exec=manifest['exec'],
-                         env=manifest['env'], port=manifest['port'])
+                         env=manifest['env'], port=manifest['port'],
+                         private_lan=manifest['private_lan'])
         if not res.get('listening'):
             _cm_step(f"Note: nothing listens on 127.0.0.1:{manifest['port']} yet; check the log below")
-        if not _cm_edge_login(mod_id, create=True):
-            _cm_step('Note: no login could be made (caddy hash-password failed); the route answers 503')
+        if not _cm_has_login(mod_id):
+            _cm_step('Note: there is no login (caddy hash-password failed); the route answers 503 '
+                     'until you press New login')
         with _CM_LOCK:
             registry, _tok = _cm_load()
             e = dict(registry.get(mod_id) or {})
@@ -12270,7 +12274,8 @@ def _cm_install_job(entry, token, sha, remember):
             e.update({'id': mod_id, 'name': manifest['name'], 'description': manifest['description'],
                       'install': manifest['install'], 'install_args': manifest['install_args'],
                       'exec': manifest['exec'], 'env': manifest['env'], 'port': manifest['port'],
-                      'subdomain': manifest['subdomain'], 'commit': sha, 'installed': True,
+                      'subdomain': manifest['subdomain'], 'private_lan': manifest['private_lan'],
+                      'commit': sha, 'installed': True,
                       'installed_at': int(time.time()), 'last_result': 'ok'})
             registry[mod_id] = e
             _cm_save_registry(registry)
@@ -12350,13 +12355,15 @@ def _cm_job_view():
 
 
 def _cm_public_entry(e, tokens, logins, settings):
+    """A module as the list shows it. Never a token and never a login password."""
     login = logins.get(e.get('id')) or {}
     host = _cm.host_for(e.get('subdomain') or '', settings.get('fqdn'))
     return {k: e.get(k) for k in ('id', 'name', 'description', 'repo_url', 'ref', 'commit', 'port',
-                                  'installed', 'last_result', 'installed_at')} | {
+                                  'installed', 'last_result', 'installed_at', 'private_lan')} | {
         'token_saved': bool(tokens.get(e.get('id'))), 'url': _pub_url(host) if host else '',
         'user': _cm.user_for(e.get('id') or ''), 'folder': _cm.module_dir(e.get('id') or ''),
-        'login_user': login.get('user') or '', 'login_reveal': login.get('reveal') or ''}
+        'login_user': login.get('user') or '',
+        'has_login': bool(_cm.LOGIN_HASH_RE.match(login.get('hash') or ''))}
 
 
 def _cm_entry_for(owner, repo, url, ref):
@@ -12422,10 +12429,15 @@ def custom_modules_add_api():
         if mod_id in registry:
             return jsonify({'success': False, 'error': f'"{mod_id}" is already installed.'}), 409
         _cm_job_start('install', mod_id)
+    # The login is made here, so its password goes out in THIS response only (never in a list).
+    login = _cm_new_login(mod_id)
     entry = dict(_cm_entry_for(owner, repo, url, ref), id=mod_id)
     threading.Thread(target=_cm_install_job, args=(entry, token, sha, data.get('remember_token') is True),
                      daemon=True, name=f'custom-module-{mod_id}').start()
-    return jsonify({'success': True, 'message': f'Installing {owner}/{repo} at {sha[:12]}.'})
+    resp = jsonify({'success': True, 'message': f'Installing {owner}/{repo} at {sha[:12]}.',
+                    'login': login})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
 
 
 def _cm_installed(mod_id):
@@ -12536,27 +12548,24 @@ def custom_modules_login_api(mod_id):
         return _denied
     if not _cm_installed(mod_id):
         return jsonify({'success': False, 'error': 'No such custom module.'}), 404
-    if not _cm_edge_login(mod_id, rotate=True):
+    login = _cm_new_login(mod_id)
+    if not login:
         return jsonify({'success': False, 'error': 'caddy hash-password failed; the login is unchanged.'}), 500
     ok, detail = _cm_publish()
-    return jsonify({'success': True, 'message': 'New login made.' + ('' if ok else f' {detail}')})
-
-
-@app.route('/api/marketplace/custom-modules/<mod_id>/login-hide', methods=['POST'])
-@login_required
-def custom_modules_login_hide_api(mod_id):
-    """Stop showing the login password (only its hash stays)."""
-    with _CM_LOCK:
-        logins = _cm_logins()
-        if isinstance(logins.get(mod_id), dict) and logins[mod_id].pop('reveal', None) is not None:
-            _cm_save_logins(logins)
-    return jsonify({'success': True})
+    resp = jsonify({'success': True, 'message': 'New login made.' + ('' if ok else f' {detail}'),
+                    'login': login})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
 
 
 @app.route('/api/marketplace/custom-modules/<mod_id>/forget-token', methods=['POST'])
 @login_required
 def custom_modules_forget_token_api(mod_id):
     """Delete the saved token (updates will then ask for one)."""
+    data = request.get_json(silent=True) or {}
+    _denied = _require_admin_password(data)
+    if _denied:
+        return _denied
     with _CM_LOCK:
         _registry, tokens = _cm_load()
         if tokens.pop(mod_id, None) is not None:

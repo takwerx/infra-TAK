@@ -51,7 +51,8 @@ is part of the console's generated Caddyfile (`caddy_lines`).
         "env": {"LOG_LEVEL": "info"}
       },
       "port": 8790,                                  1025-65535, bound to 127.0.0.1
-      "route": {"subdomain": "demo"}                 https://demo.<fqdn>, behind a login
+      "route": {"subdomain": "demo"},                https://demo.<fqdn>, behind a login
+      "network": {"private_lan": false}              optional; metadata is always blocked
     }
 
 Pure helpers only (no import from app.py, no Flask). broker/takwerx_broker.py repeats the
@@ -98,6 +99,12 @@ PORT_PLACEHOLDER = '{port}'
 ENV_DENY_PREFIXES = ('INFRATAK_', 'LD_', 'SYSTEMD_')
 ENV_DENY = frozenset({'HOME', 'USER', 'LOGNAME', 'SHELL', 'PATH', 'NOTIFY_SOCKET'})
 MAX_ARGS, MAX_ENV = 30, 30
+# Outbound addresses a module never reaches: the cloud metadata service (instance
+# credentials on a VPS) and the rest of link-local. Always. The private LAN ranges too,
+# unless the manifest asks for them (`network.private_lan`), which the operator sees first.
+# The DNS servers in /etc/resolv.conf stay reachable (the broker allows them by address).
+METADATA_DENY = ('169.254.0.0/16', 'fe80::/10')
+LAN_DENY = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7')
 _TOKEN_SHAPES = re.compile(r'(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})')
 MAX_LOG_TAIL = 64 * 1024
 MAX_MANIFEST = 16 * 1024
@@ -193,7 +200,7 @@ def check_manifest(raw):
     if not isinstance(raw, dict):
         raise CustomModuleError(f'The repository needs an {MANIFEST_NAME} (a JSON object) at its top.')
     known = {'manifest_version', 'id', 'name', 'description', 'install', 'install_args',
-             'service', 'port', 'route'}
+             'service', 'port', 'route', 'network'}
     extra = sorted(set(raw) - known)
     if extra:
         raise CustomModuleError(f'{MANIFEST_NAME}: unknown field(s) {", ".join(extra)[:200]}. '
@@ -245,11 +252,15 @@ def check_manifest(raw):
     sub = route.get('subdomain', mod_id)
     if not isinstance(sub, str) or not SUBDOMAIN_RE.match(sub):
         raise CustomModuleError(f'{MANIFEST_NAME}: "route.subdomain" must be one DNS label (a-z, 0-9, -).')
+    network = raw.get('network', {})
+    if not isinstance(network, dict) or set(network) - {'private_lan'} or \
+            not isinstance(network.get('private_lan', False), bool):
+        raise CustomModuleError(f'{MANIFEST_NAME}: "network" must be {{"private_lan": true|false}}.')
     return {'id': mod_id, 'name': name.strip(), 'description': desc.strip(), 'install': install,
             'install_args': list(args), 'port': port,
             'exec': [fill_port(w, port) for w in exe],
             'env': {k: fill_port(v, port) for k, v in sorted(env.items())},
-            'subdomain': sub}
+            'subdomain': sub, 'private_lan': network.get('private_lan', False)}
 
 
 def parse_manifest_text(text):
@@ -443,10 +454,24 @@ STRIP_HEADERS = ('X-Authentik-Username', 'X-Authentik-Groups', 'X-Authentik-Emai
                  'X-Authentik-Name', 'X-Authentik-Uid', 'X-Authentik-Jwt', 'X-Infratak-Proxy-Auth')
 
 
+# Cookies a module must never see. The console's session cookie is host-only (__Host-), so
+# the browser does not send it to a module's subdomain; `session` is its pre-ops #634 name,
+# once scoped to .<fqdn>. Authentik's cookies ARE scoped to .<fqdn> (AUTHENTIK_COOKIE_DOMAIN
+# and every proxy provider's cookie_domain: single sign-on across the sites), so the browser
+# sends them to every subdomain, a module's too: they are cut out of the Cookie header here.
+# Go regexp (RE2), written without backslashes so the Caddyfile needs no escapes.
+COOKIE_STRIP_RE = '(^|;[ ]*)(authentik_[^=;]*|__Host-infratak_session|infratak_session|session)=[^;]*'
+# A Domain attribute on a cookie the module sets would put it on the parent domain, where
+# the browser sends it to the console and every other site: it is removed, so the cookie
+# stays on the module's own host.
+SET_COOKIE_DOMAIN_RE = '(?i);[ ]*domain=[^;]*'
+
+
 def caddy_lines(entry, host, login):
     """The site block for one installed module: client identity headers stripped, a login
-    (Caddy basic_auth), then 127.0.0.1:<port>. With no usable login it answers 503: the
-    module is never published without one."""
+    (Caddy basic_auth), the login's own Authorization header and the parent-domain cookies
+    taken out, then 127.0.0.1:<port>. With no usable login it answers 503: the module is
+    never published without one."""
     port = entry.get('port')
     if not (host and isinstance(port, int) and PORT_MIN <= port <= PORT_MAX
             and ID_RE.match(entry.get('id') or '')):
@@ -456,7 +481,11 @@ def caddy_lines(entry, host, login):
     user, hashed = (login or {}).get('user'), (login or {}).get('hash') or ''
     if user == LOGIN_USER and LOGIN_HASH_RE.match(hashed):
         out += ['        basic_auth {', f'            {user} {hashed}', '        }',
-                f'        reverse_proxy 127.0.0.1:{port}']
+                '        request_header -Authorization',
+                f'        request_header Cookie "{COOKIE_STRIP_RE}" ""',
+                f'        reverse_proxy 127.0.0.1:{port} {{',
+                f'            header_down Set-Cookie "{SET_COOKIE_DOMAIN_RE}" ""',
+                '        }']
     else:
         out += ['        respond "This module has no login set up yet. Open the infra-TAK console, '
                 'Marketplace, Custom modules." 503']

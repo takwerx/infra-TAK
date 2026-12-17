@@ -38,8 +38,13 @@ folder and the user. There is no uninstall script: everything you made is inside
   version 1 does not allow it. Bring your own files: a Python venv built from the system
   `python3`, a Node.js tree, static binaries. Use only what a plain Ubuntu 22.04 / Rocky 9 has
   (`bash`, `python3`, `tar`, `curl`), and check for it.
-- The network is open for downloads during install (pip, npm, release files). Pin versions and
-  check checksums.
+- The internet is open (pip, npm, release files during install). Pin versions and check
+  checksums. The cloud metadata address (`169.254.0.0/16`, `fe80::/10`) is always blocked. The
+  private network (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`) is blocked unless
+  you set `"network": {"private_lan": true}`; the operator sees that before install, so ask only
+  if the module really talks to devices on the LAN. DNS works either way.
+- This server's `127.0.0.1` is reachable (other services listen there). Do not connect to
+  anything you were not set up for: the operator installs you as trusted code.
 - Environment: `HOME=/opt/infratak-mod-<id>/data`, `INFRATAK_MODULE_DATA` (same),
   `INFRATAK_MODULE_ID`; the service also gets `INFRATAK_MODULE_HOST=127.0.0.1` and
   `INFRATAK_MODULE_PORT`.
@@ -76,6 +81,7 @@ folder and the user. There is no uninstall script: everything you made is inside
 | `service.env` | optional, at most 30 names: `A-Z 0-9 _`, not `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`, and not starting with `INFRATAK_`, `LD_` or `SYSTEMD_`. Values are plain words (`{port}` allowed) |
 | `port` | number from 1025 to 65535, not one this server already uses (infra-TAK checks) |
 | `route.subdomain` | one DNS label, default the `id`. Not a name an infra-TAK service uses (`infratak`, `tak`, `takserver`, `nodered`, `map`, …) |
+| `network.private_lan` | optional, `true` or `false` (default). `true` lets the module reach the private LAN ranges; the operator sees it before install |
 
 Any other field is refused. There is **no** field for packages, unit text, Caddy text, a
 folder or an uninstall script.
@@ -107,8 +113,13 @@ folder or an uninstall script.
   TLS and the login.
 - Stay in the foreground (systemd runs it; `Restart=on-failure`). Log to stdout/stderr: it goes
   to `/var/log/infratak-mod-<id>.log`.
-- Users reach it at `https://<subdomain>.<domain>/` after a login. Serve from `/` (no path
-  prefix). Do not trust `X-Authentik-*` headers: Caddy removes them.
+- Users reach it at `https://<subdomain>.<domain>/` after a login (Caddy basic_auth, user
+  `admin`). Serve from `/` (no path prefix).
+- What Caddy removes before a request reaches you: `X-Authentik-*` and `X-Infratak-Proxy-Auth`
+  headers, the `Authorization` header (the login's own; you never see it, so do not build your
+  own auth on it), and the Authentik and console cookies. Your own cookies arrive as set.
+- A `Domain=` attribute on a cookie you set is removed: your cookies stay on your own host.
+  Use host-only cookies.
 
 ## 7. Checklist
 
@@ -116,5 +127,6 @@ folder or an uninstall script.
 - [ ] `install.sh` runs as a normal user with no `sudo`, no `apt`/`dnf`, and writes only inside the repo folder and `$INFRATAK_MODULE_DATA`.
 - [ ] Running `install.sh` twice in a row works.
 - [ ] The service listens on `127.0.0.1` only, on the manifest's port.
+- [ ] `network.private_lan` is set only if the module needs the LAN, and nothing reads `169.254.169.254`.
 - [ ] No secret is in the repository; tokens the module needs are set by the operator after install, inside `data/`.
 - [ ] README says what the module does and which commit/version is current.

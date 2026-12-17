@@ -100,6 +100,7 @@ body{display:flex;flex-direction:row;min-height:100vh}
 .cm-dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;font-size:12px;margin:6px 0 10px}
 .cm-dl dt{color:var(--text-dim)}
 .cm-dl dd{margin:0;color:var(--text-secondary);word-break:break-all;font-family:'JetBrains Mono',monospace}
+.cm-warn{font-size:12px;color:#fcd34d;margin:4px 0 10px;line-height:1.5}
 .cm-login{font-size:12px;color:#fcd34d;margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;word-break:break-all}
 </style>{% endblock %}
 {% block body_attrs %}{% endblock %}
@@ -150,7 +151,7 @@ body{display:flex;flex-direction:row;min-height:100vh}
 </div>
 <div class="section-title" id="custom-modules">Custom modules</div>
 <div class="cm-card">
-<div class="cm-intro">Bring in your own module from a <strong>private GitHub repository</strong>. The repository describes itself in an <code>infratak-module.json</code>: one service, one port and one web address. infra-TAK gives the module <strong>its own user</strong> (<code>infratak-mod-&lt;id&gt;</code>, no login, no access to the console's files) and its own folder (<code>/opt/infratak-mod-&lt;id&gt;</code>). Its <code>install.sh</code> runs as that user, <strong>never as root</strong>, and installs no system packages. The service listens on <code>127.0.0.1</code> only, and Caddy publishes it behind a login. You see the exact commit before you install, and again before every update. Make a token on GitHub that can read the repo (fine-grained: <em>Contents → Read-only</em> on that one repository). Building a module? <a href="/marketplace/custom-module-guide.md" download style="color:var(--accent)">Download the packaging guide</a> and hand it to your coding agent.</div>
+<div class="cm-intro">Bring in your own module from a <strong>private GitHub repository</strong>. The repository describes itself in an <code>infratak-module.json</code>: one service, one port and one web address. infra-TAK gives the module <strong>its own user</strong> (<code>infratak-mod-&lt;id&gt;</code>, no login, no access to the console's files) and its own folder (<code>/opt/infratak-mod-&lt;id&gt;</code>). Its <code>install.sh</code> runs as that user, <strong>never as root</strong>, and installs no system packages. The service listens on <code>127.0.0.1</code> only, and Caddy publishes it behind a login. It cannot reach the cloud metadata address (instance credentials), nor your private network unless its manifest asks (you see that first). <strong>A module is trusted code:</strong> it can reach every port on this server's <code>127.0.0.1</code>, where Authentik, the databases and Node-RED listen. Only install modules you trust. You see the exact commit before you install, and again before every update. Make a token on GitHub that can read the repo (fine-grained: <em>Contents → Read-only</em> on that one repository). Building a module? <a href="/marketplace/custom-module-guide.md" download style="color:var(--accent)">Download the packaging guide</a> and hand it to your coding agent.</div>
 <form id="cm-form" autocomplete="off" onsubmit="return cmCheck(event)">
 <div class="cm-grid">
 <div class="form-field"><label for="cm-url">Repository URL</label><input type="text" id="cm-url" placeholder="https://github.com/owner/repo" spellcheck="false" autocomplete="off"></div>
@@ -162,10 +163,12 @@ body{display:flex;flex-direction:row;min-height:100vh}
 <div id="cm-preview" class="cm-preview" style="display:none">
 <div class="cm-job-head" id="cm-pv-head"></div>
 <dl class="cm-dl" id="cm-pv-list"></dl>
+<div class="cm-warn">Trusted code only: this module runs on this server and can reach every port on its <code>127.0.0.1</code> (Authentik, the databases, Node-RED). It cannot reach the cloud metadata address, the console's files, Caddy's keys or the certificates.</div>
 <label class="cm-check"><input type="checkbox" id="cm-remember"> Remember the token on this server for updates (off by default; kept only in the console's private config, mode 600; never sent to the module)</label>
 <div class="cm-grid"><div class="form-field"><label for="cm-pw">Console admin password</label><input type="password" id="cm-pw" autocomplete="current-password"></div></div>
 <div class="cm-actions"><button type="button" class="cm-btn" id="cm-go-btn">Install this commit</button><button type="button" class="cm-btn-sm" id="cm-cancel-btn">Cancel</button></div>
 </div>
+<div id="cm-login-box" class="cm-login" style="display:none"></div>
 <div id="cm-list"></div>
 <div id="cm-job" style="display:none"><div class="cm-job-head" id="cm-job-head"></div><pre class="cm-log" id="cm-steps"></pre><pre class="cm-log" id="cm-log"></pre></div>
 </div>
@@ -186,18 +189,23 @@ function showPreview(d,mode,id,token){
   const rows=[['Commit',c.sha],['Commit message',c.subject],['Committed',(c.date||'')+(c.author?' by '+c.author:'')],['Branch or tag',d.ref]];
   if(mode==='update')rows.splice(1,0,['Installed now',d.installed_commit||'?']);
   rows.push(['Module user',m.user+' (not root)'],['Folder',m.folder],['Install script',m.install+(m.install_args.length?' '+m.install_args.join(' '):'')+' (runs as '+m.user+')'],['Service',m.service],['Listens on',m.address],['Web address',(m.url||'(set a domain on the Caddy page)')+' behind a login']);
+  rows.push(['Network','internet: yes · private network (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7): '+(m.private_lan?'YES, the manifest asks for it':'no')+' · cloud metadata (169.254.0.0/16): never · this server\'s 127.0.0.1 ports: yes']);
   if(m.env.length)rows.push(['Service settings',m.env.join(', ')]);
   rows.forEach(([k,v])=>{dl.appendChild(el('dt',null,k));dl.appendChild(el('dd',null,v||''));});
   $('cm-go-btn').textContent=mode==='update'?'Update to this commit':'Install this commit';
   $('cm-remember').checked=false;$('cm-pw').value='';$('cm-preview').style.display='';
 }
+function showLogin(id,login){const box=$('cm-login-box');box.replaceChildren();
+  if(!login||!login.password){box.appendChild(el('span',null,'No login could be made for '+id+'. Press New login on its row.'));box.style.display='';return;}
+  box.appendChild(el('span',null,'Login for '+id+': '+login.user+' / '+login.password+'. Save it now: it is not shown again (New login makes another). '));
+  const b=el('button','cm-btn-sm','I saved it');b.onclick=()=>{box.replaceChildren();box.style.display='none';};box.appendChild(b);box.style.display='';}
 function hidePreview(){pending=null;$('cm-preview').style.display='none';$('cm-pw').value='';}
 $('cm-cancel-btn').onclick=hidePreview;
 $('cm-go-btn').onclick=async()=>{if(!pending)return;const p=pending;
   const body={password:$('cm-pw').value,commit:p.commit,token:p.token||undefined,remember_token:$('cm-remember').checked};
   try{let d;if(p.mode==='update'){d=await post('/api/marketplace/custom-modules/'+encodeURIComponent(p.id)+'/update',body);}
     else{d=await post('/api/marketplace/custom-modules',Object.assign(body,{repo_url:p.repo_url,ref:p.ref,id:p.id}));}
-    hidePreview();$('cm-token').value='';msg(d.message);refresh(true);}
+    hidePreview();$('cm-token').value='';msg(d.message);if(d.login)showLogin(p.id,d.login);refresh(true);}
   catch(e){msg(e.message,true);}};
 function render(d){
   const list=$('cm-list');list.replaceChildren();
@@ -207,13 +215,13 @@ function render(d){
     if(m.description)left.appendChild(el('div','cm-row-meta',m.description));
     left.appendChild(el('div','cm-row-meta',m.repo_url+(m.ref?' ('+m.ref+')':'')+' @ '+String(m.commit||'?').slice(0,12)+' · runs as '+m.user+' in '+m.folder+' · 127.0.0.1:'+m.port+(m.last_result&&m.last_result!=='ok'?' · '+m.last_result:'')+' · token '+(m.token_saved?'saved':'not saved')));
     if(m.url){const a=el('a','cm-row-meta',m.url);a.href=m.url;a.target='_blank';a.rel='noopener';left.appendChild(a);}
-    if(m.login_reveal){const lg=el('div','cm-login');lg.appendChild(el('span',null,'Login for '+m.id+': '+m.login_user+' / '+m.login_reveal+' (save it now; it is shown until you press Hide) '));const h=el('button','cm-btn-sm','Hide');h.onclick=async()=>{try{await post('/api/marketplace/custom-modules/'+encodeURIComponent(m.id)+'/login-hide',{});refresh();}catch(e){msg(e.message,true);}};lg.appendChild(h);left.appendChild(lg);}
+    if(!m.has_login)left.appendChild(el('div','cm-row-meta','No login: the address answers 503 until you press New login.'));
     const btns=el('div','cm-row-btns');
     const up=el('button','cm-btn-sm','Check for update');up.onclick=async()=>{let tok;if(!m.token_saved){tok=window.prompt('No token is saved for '+m.id+'. Paste a GitHub token:');if(!tok)return;}msg('Asking GitHub…');try{const d=await post('/api/marketplace/custom-modules/'+encodeURIComponent(m.id)+'/check-update',{token:tok});msg('');showPreview(d,'update',m.id,tok);}catch(e){msg(e.message,true);}};
     btns.appendChild(up);
     const rs=el('button','cm-btn-sm','Restart');rs.onclick=async()=>{const pw=askPw('restart '+m.id);if(!pw)return;try{await post('/api/marketplace/custom-modules/'+encodeURIComponent(m.id)+'/service',{password:pw,verb:'restart'});msg(m.id+' restarted');}catch(e){msg(e.message,true);}};btns.appendChild(rs);
-    const nl=el('button','cm-btn-sm','New login');nl.onclick=async()=>{const pw=askPw('make a new login for '+m.id);if(!pw)return;try{await post('/api/marketplace/custom-modules/'+encodeURIComponent(m.id)+'/login',{password:pw});refresh();}catch(e){msg(e.message,true);}};btns.appendChild(nl);
-    if(m.token_saved){const f=el('button','cm-btn-sm','Forget token');f.onclick=async()=>{try{await post('/api/marketplace/custom-modules/'+encodeURIComponent(m.id)+'/forget-token',{});refresh();}catch(e){msg(e.message,true);}};btns.appendChild(f);}
+    const nl=el('button','cm-btn-sm','New login');nl.onclick=async()=>{const pw=askPw('make a new login for '+m.id);if(!pw)return;try{const r=await post('/api/marketplace/custom-modules/'+encodeURIComponent(m.id)+'/login',{password:pw});showLogin(m.id,r.login);refresh();}catch(e){msg(e.message,true);}};btns.appendChild(nl);
+    if(m.token_saved){const f=el('button','cm-btn-sm','Forget token');f.onclick=async()=>{const pw=askPw('forget the token of '+m.id);if(!pw)return;try{await post('/api/marketplace/custom-modules/'+encodeURIComponent(m.id)+'/forget-token',{password:pw});refresh();}catch(e){msg(e.message,true);}};btns.appendChild(f);}
     const rm=el('button','cm-btn-sm danger','Remove');rm.onclick=async()=>{if(!window.confirm('Remove '+m.id+'? This stops its service and deletes its route, '+m.folder+' and the user '+m.user+'.'))return;const pw=askPw('remove '+m.id);if(!pw)return;try{await post('/api/marketplace/custom-modules/'+encodeURIComponent(m.id)+'/remove',{password:pw});refresh(true);}catch(e){msg(e.message,true);}};
     btns.appendChild(rm);
     row.appendChild(left);row.appendChild(btns);list.appendChild(row);

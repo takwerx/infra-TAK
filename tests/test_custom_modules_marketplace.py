@@ -103,6 +103,8 @@ def test_manifest_good():
     assert m['id'] == 'demo' and m['port'] == 18790 and m['subdomain'] == 'demo'
     assert m['exec'] == ['venv/bin/python', 'server.py', '--port', '18790']
     assert m['env'] == {'LOG_LEVEL': 'info'}
+    assert m['private_lan'] is False
+    assert cm.check_manifest(_m(network={'private_lan': True}))['private_lan'] is True
     assert cm.check_manifest(_m(route=None))['subdomain'] == 'demo'
     assert cm.parse_manifest_text(json.dumps(GOOD))['id'] == 'demo'
 
@@ -147,6 +149,9 @@ def test_manifest_good():
     ('route extra', _m(route={'subdomain': 'x', 'caddy': 'y'})),
     ('route two labels', _m(route={'subdomain': 'a.b'})),
     ('route brace', _m(route={'subdomain': 'a{'})),
+    ('network text', _m(network={'private_lan': 'yes'})),
+    ('network extra', _m(network={'private_lan': False, 'metadata': True})),
+    ('network list', _m(network=['lan'])),
 ])
 def test_manifest_refused(label, raw):
     with pytest.raises(cm.CustomModuleError):
@@ -245,6 +250,11 @@ def test_caddy_block_is_behind_a_login():
     assert lines[1] == 'demo.ex.org {'
     assert text.index('request_header -X-Authentik-Username') < text.index('basic_auth')
     assert text.index('basic_auth') < text.index('reverse_proxy 127.0.0.1:18790')
+    # the login's own header and the parent-domain cookies never reach the module
+    assert text.index('basic_auth') < text.index('request_header -Authorization') < text.index('reverse_proxy')
+    assert f'request_header Cookie "{cm.COOKIE_STRIP_RE}" ""' in lines[lines.index('        request_header -Authorization') + 1]
+    assert f'header_down Set-Cookie "{cm.SET_COOKIE_DOMAIN_RE}" ""' in text
+    assert '\\' not in cm.COOKIE_STRIP_RE + cm.SET_COOKIE_DOMAIN_RE      # no Caddyfile escapes needed
     assert text.count('{') == text.count('}')
     # no login: never published without one
     for bad in ({}, None, {'user': 'admin', 'hash': 'x y'}, {'user': 'root', 'hash': login['hash']}):
@@ -253,6 +263,41 @@ def test_caddy_block_is_behind_a_login():
     assert cm.caddy_lines(e, '', login) == []
     assert cm.caddy_lines({'id': 'demo', 'port': 80}, 'demo.ex.org', login) == []
     assert cm.caddy_lines({'id': '../x', 'port': 18790}, 'demo.ex.org', login) == []
+
+
+def _strip_cookies(header):
+    # What Caddy does with the pattern (Go RE2; the pattern uses nothing RE2 and Python differ on).
+    return re.sub(cm.COOKIE_STRIP_RE, '', header).lstrip('; ')
+
+
+@pytest.mark.parametrize('header,left', [
+    ('authentik_session=abc; theme=dark', 'theme=dark'),
+    ('theme=dark; authentik_proxy_1f2e=xyz; authentik_csrf=q', 'theme=dark'),
+    ('session=legacy; mod=1', 'mod=1'),
+    ('mod=1;infratak_session=x;__Host-infratak_session=y', 'mod=1'),
+    ('my_authentik_session=keep; sessionid=keep', 'my_authentik_session=keep; sessionid=keep'),
+    ('authentik_session=a', ''),
+])
+def test_cookie_strip_pattern(header, left):
+    assert _strip_cookies(header) == left
+
+
+def test_set_cookie_domain_is_removed():
+    v = 'sid=1; Path=/; DOMAIN=.ex.org; HttpOnly'
+    assert re.sub(cm.SET_COOKIE_DOMAIN_RE, '', v) == 'sid=1; Path=/; HttpOnly'
+
+
+def test_cookie_scopes_on_this_server():
+    """The console's session cookie is host-only (a module's subdomain never gets it);
+    Authentik's are on the parent domain (single sign-on), which is why the module's Caddy
+    block strips them."""
+    iface = APP[APP.index('class _ConsoleSessionInterface'):APP.index('app.session_interface = _ConsoleSessionInterface()')]
+    assert re.search(r"def get_cookie_domain\(self, app\):\n\s+return None", iface)
+    assert "'__Host-infratak_session'" in iface
+    assert "SESSION_COOKIE_DOMAIN" not in APP
+    assert "cookie_domain = f'.{fqdn.split(\":\")[0]}'" in APP          # Authentik: .<fqdn>
+    for name in ('authentik_session', 'authentik_csrf', 'authentik_proxy_abc123'):
+        assert _strip_cookies(name + '=v') == ''
 
 
 # ── broker: op custom_module ─────────────────────────────────────────────────
@@ -285,9 +330,9 @@ def _console_shapes():
     return [
         {'op': 'custom_module', 'action': 'create_user', 'id': 'demo'},
         {'op': 'custom_module', 'action': 'install', 'id': 'demo', 'install': m['install'],
-         'install_args': m['install_args'], 'timeout': 2100},
+         'install_args': m['install_args'], 'private_lan': False, 'timeout': 2100},
         {'op': 'custom_module', 'action': 'write_unit', 'id': 'demo', 'exec': m['exec'], 'env': m['env'],
-         'port': m['port']},
+         'port': m['port'], 'private_lan': True},
         {'op': 'custom_module', 'action': 'service', 'id': 'demo', 'verb': 'restart'},
         {'op': 'custom_module', 'action': 'remove', 'id': 'demo'},
     ]
@@ -312,6 +357,10 @@ def _variants():
     yield 'install arg $', dict(cs[1], install_args=['$(id)'])
     yield 'install missing args', {k: v for k, v in cs[1].items() if k != 'install_args'}
     yield 'install as', dict(cs[1], uid=0)
+    yield 'install lan text', dict(cs[1], private_lan='yes')
+    yield 'install lan missing', {k: v for k, v in cs[1].items() if k != 'private_lan'}
+    yield 'unit lan missing', {k: v for k, v in unit.items() if k != 'private_lan'}
+    yield 'unit metadata allowed', dict(unit, metadata=True)
     yield 'unit text', dict(unit, text='[Service]\nUser=root')
     yield 'unit user', dict(unit, user='root')
     yield 'unit port low', dict(unit, port=1024)
@@ -345,7 +394,8 @@ def test_broker_has_no_generic_root_job_for_modules(broker):
 
 def test_unit_text_runs_as_the_module_user(broker):
     m = cm.check_manifest(_m())
-    text = broker._cmod_unit_text('demo', m['exec'], m['env'], m['port'], console_dir='/srv/infratak')
+    text = broker._cmod_unit_text('demo', m['exec'], m['env'], m['port'], console_dir='/srv/infratak',
+                                  dns=['10.0.0.2/32'])
     lines = text.splitlines()
     assert 'User=infratak-mod-demo' in lines and 'Group=infratak-mod-demo' in lines
     assert 'ExecStart=/opt/infratak-mod-demo/src/venv/bin/python server.py --port 18790' in lines
@@ -361,6 +411,37 @@ def test_unit_text_runs_as_the_module_user(broker):
     assert not any(ln.startswith(('User=root', 'ExecStartPre', 'ExecStartPost', 'PermissionsStartOnly'))
                    for ln in lines)
     assert not any(ln.startswith('ExecStart=+') or ln.startswith('ExecStart=!') for ln in lines)
+
+
+def _ipdeny(lines):
+    return next(ln for ln in lines if ln.startswith('IPAddressDeny=')).split('=', 1)[1].split()
+
+
+def test_metadata_is_always_blocked_and_lan_only_on_request(broker):
+    m = cm.check_manifest(_m())
+    assert set(broker._CMOD_METADATA_DENY) == set(cm.METADATA_DENY) == {'169.254.0.0/16', 'fe80::/10'}
+    assert set(broker._CMOD_LAN_DENY) == set(cm.LAN_DENY)
+    closed = broker._cmod_unit_text('demo', m['exec'], m['env'], m['port'], dns=['10.0.0.2/32']).splitlines()
+    assert set(_ipdeny(closed)) == set(cm.METADATA_DENY) | set(cm.LAN_DENY)
+    assert 'IPAddressAllow=10.0.0.2/32' in closed               # DNS keeps working
+    lan = broker._cmod_unit_text('demo', m['exec'], m['env'], m['port'], private_lan=True, dns=[]).splitlines()
+    assert set(_ipdeny(lan)) == set(cm.METADATA_DENY)
+    assert not any(ln.startswith('IPAddressAllow=') for ln in lan)
+    argv = broker._cmod_install_argv('demo', 'install.sh', [], 991, 991, dns=['169.254.169.253/32'])
+    deny = next(a for a in argv if a.startswith('--property=IPAddressDeny='))
+    assert '169.254.0.0/16' in deny and '10.0.0.0/8' in deny
+    # a DNS server allowed by address is that one host, never the metadata service
+    assert '--property=IPAddressAllow=169.254.169.253/32' in argv
+    import ipaddress
+    assert ipaddress.ip_address('169.254.169.254') not in ipaddress.ip_network('169.254.169.253/32')
+
+
+def test_dns_servers_from_resolv_conf(broker, tmp_path):
+    f = tmp_path / 'resolv.conf'
+    f.write_text('# x\nnameserver 127.0.0.53\nnameserver 10.0.0.2\nnameserver fe80::1%eth0\n'
+                 'nameserver bogus\nnameserver 1.1.1.1\nnameserver 8.8.8.8\nsearch ex.org\n')
+    assert broker._cmod_dns_servers(str(f)) == ['10.0.0.2/32', 'fe80::1/128', '1.1.1.1/32']
+    assert broker._cmod_dns_servers(str(tmp_path / 'none')) == []
 
 
 def test_install_job_runs_as_the_module_user(broker):
@@ -503,11 +584,15 @@ def test_console_check_install_update_remove(console):
     assert c.post('/api/marketplace/custom-modules', json=dict(add, password='no')).status_code == 403
     r = c.post('/api/marketplace/custom-modules', json=dict(add, password='pw'))
     assert r.status_code == 200, r.get_json()
+    login = r.get_json()['login']
+    assert login['user'] == 'admin' and len(login['password']) >= 20
+    assert r.headers['Cache-Control'] == 'no-store'
     job = _wait(console)
     assert job['ok'], job
     assert [b['action'] for b in seen['broker']] == ['create_user', 'install', 'write_unit']
     inst, unit = seen['broker'][1], seen['broker'][2]
-    assert inst['install'] == 'install.sh' and inst['install_args'] == ['--a']
+    assert inst['install'] == 'install.sh' and inst['install_args'] == ['--a'] and inst['private_lan'] is False
+    assert unit['private_lan'] is False
     assert unit['port'] == 18790 and unit['exec'] == ['venv/bin/python', 'server.py', '--port', '18790']
     assert sorted(seen['tars'][0]) == ['infratak-module.json', 'install.sh']      # sha1: no x.txt, no .git
     assert seen['caddy'] == 1
@@ -518,15 +603,24 @@ def test_console_check_install_update_remove(console):
         if f.is_file():
             assert TOKEN not in f.read_text(errors='replace'), f
     assert not pathlib.Path(console['_cfg'], 'custom-modules', 'demo', 'src.tar').exists()
-    listing = c.get('/api/marketplace/custom-modules').get_json()
+    listing_raw = c.get('/api/marketplace/custom-modules')
+    listing = listing_raw.get_json()
     (m,) = listing['modules']
     assert m['installed'] and m['commit'] == console['_sha1'] and not m['token_saved']
-    assert m['url'] == 'https://demo.ex.org' and m['login_user'] == 'admin' and m['login_reveal']
+    assert m['url'] == 'https://demo.ex.org' and m['login_user'] == 'admin' and m['has_login']
+    # the password was in the install answer only: never in a list, never on disk
+    assert login['password'] not in listing_raw.get_data(as_text=True)
+    for f in pathlib.Path(console['_cfg']).rglob('*'):
+        if f.is_file():
+            assert login['password'] not in f.read_text(errors='replace'), f
     lines = '\n'.join(console['_cm_caddy_site_lines']({'fqdn': 'ex.org'}))
     assert 'demo.ex.org {' in lines and 'basic_auth' in lines and 'reverse_proxy 127.0.0.1:18790' in lines
-    # hide the password: only the hash stays
-    assert c.post('/api/marketplace/custom-modules/demo/login-hide').status_code == 200
-    assert not c.get('/api/marketplace/custom-modules').get_json()['modules'][0]['login_reveal']
+    # New login: password-gated, the new password in that answer only
+    assert c.post('/api/marketplace/custom-modules/demo/login', json={'password': 'no'}).status_code == 403
+    r = c.post('/api/marketplace/custom-modules/demo/login', json={'password': 'pw'})
+    new = r.get_json()['login']['password']
+    assert new != login['password'] and new not in c.get('/api/marketplace/custom-modules').get_data(as_text=True)
+    assert c.post('/api/marketplace/custom-modules/demo/login-hide').status_code in (404, 405)
     # a second check of the same module says use update
     assert c.post('/api/marketplace/custom-modules/check', json=body).status_code == 400
     # update: no token saved, so it asks for one; then it shows both commits
@@ -543,6 +637,7 @@ def test_console_check_install_update_remove(console):
     assert sorted(seen['tars'][1]) == ['infratak-module.json', 'install.sh', 'x.txt']
     m = c.get('/api/marketplace/custom-modules').get_json()['modules'][0]
     assert m['commit'] == console['_sha2'] and m['token_saved']
+    assert c.post('/api/marketplace/custom-modules/demo/forget-token', json={'password': 'no'}).status_code == 403
     tok_file = pathlib.Path(console['_cfg'], cm.TOKENS_NAME)
     assert oct(tok_file.stat().st_mode & 0o777) == '0o600'
     # a failed install keeps the installed commit
@@ -599,6 +694,10 @@ def test_page_rules():
     assert '<input type="checkbox" id="cm-remember">' in html          # off by default
     assert "remember_token:$('cm-remember').checked" in html
     assert 'never as root' in html
+    # the operator is told before install that a module reaches every local port
+    pv = html[html.index('id="cm-preview"'):html.index('id="cm-go-btn"')]
+    assert 'Trusted code only' in pv and '127.0.0.1' in pv and 'Authentik' in pv
+    assert 'login_reveal' not in html and 'login-hide' not in html
 
 
 def test_every_write_route_is_password_gated():
@@ -606,8 +705,7 @@ def test_every_write_route_is_password_gated():
     for path, fn in re.findall(r"@app\.route\('([^']+)', methods=\['POST'\]\)\n@login_required\ndef (\w+)", block):
         body = block[block.index('def ' + fn):]
         body = body[:body.index('\n\n\n') if '\n\n\n' in body else len(body)]
-        if fn in ('custom_modules_forget_token_api', 'custom_modules_login_hide_api',
-                  'custom_modules_check_api', 'custom_modules_check_update_api'):
+        if fn in ('custom_modules_check_api', 'custom_modules_check_update_api'):
             assert '_cm_broker(' not in body and '_cm_job_start' not in body, fn   # change nothing on the box
             continue
         assert '_require_admin_password(data)' in body, fn
