@@ -20899,6 +20899,7 @@ def netbird_control_api():
                 _s.pop('netbird_finalize_pending', None)
                 save_settings(_s)
             _heal_netbird_account_domain()  # ops #1534 (never raises)
+            _heal_netbird_sso_admins()  # ops #2348 (never raises)
         except Exception as ex:
             if not _same:
                 _netbird_revert_compose(nb_dir, _old_txt, lambda _m: None)
@@ -80117,6 +80118,118 @@ def _heal_netbird_account_domain(plog=None):
         return False
 
 
+# ops #2348: the NetBird app in Authentik is bound to `authentik Admins` (_ensure_app_access_policies),
+# so everybody who can use "Continue with Authentik" is an Authentik administrator. NetBird gives a
+# first sign-in from an outside identity provider the role "user" (NetBird matches nobody to the
+# owner the console made, whose email is akadmin@<name>), and a "user" sees an empty Peers page.
+NETBIRD_SSO_PROMOTE_SECONDS = 180
+
+
+def _authentik_email_admin_verdict(email):
+    """Is the Authentik user with this email an active administrator right now (a superuser or a
+    member of `authentik Admins`)? 'admin', 'denied' (a clear no, or no such user) or 'unknown' (no
+    usable answer). Two Authentik users with one email: 'admin' only when every one of them is.
+    Never raises."""
+    try:
+        ak_url, ak_headers = _sso_directory_ctx()
+        if not ak_url:
+            return 'unknown'
+
+        def _get(path):
+            r = urllib.request.Request(f'{ak_url}/api/v3/{path}', headers=ak_headers)
+            return json.loads(urllib.request.urlopen(
+                r, timeout=SSO_LOOKUP_TIMEOUT_SECONDS).read().decode())
+
+        want = (email or '').strip().lower()
+        if not want:
+            return 'denied'
+        data = _get('core/users/?email=%s&include_groups=true' % urllib.parse.quote(want, safe=''))
+        results = data.get('results') if isinstance(data, dict) else None
+        if not isinstance(results, list):
+            return 'unknown'
+        # `email=` is a filter Authentik may ignore; compare the answer itself.
+        users = [u for u in results
+                 if isinstance(u, dict) and (u.get('email') or '').strip().lower() == want]
+        if not users:
+            return 'denied'
+        for user in users:
+            if user.get('is_active') is not True:
+                return 'denied'
+            if user.get('is_superuser') is True:
+                continue
+            groups = user.get('groups_obj')
+            if not isinstance(groups, list):
+                full = _get('core/users/%s/' % int(user['pk']))
+                groups = full.get('groups_obj') if isinstance(full, dict) else None
+                if not isinstance(groups, list):
+                    return 'unknown'
+            names = {(g.get('name') or '') for g in groups if isinstance(g, dict)}
+            if CONSOLE_SSO_ADMIN_GROUP not in names:
+                return 'denied'
+        return 'admin'
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            _sso_directory_ctx(drop=True)
+        return 'unknown'
+    except Exception:
+        return 'unknown'
+
+
+def _heal_netbird_sso_admins(plog=None):
+    """ops #2348: make an Authentik administrator who signed in to NetBird an admin there, once.
+
+    Looks at the NetBird users with the role `user` and, for each one Authentik says is an active
+    administrator by the same email, sets the role to `admin` through the NetBird API (the owner's
+    saved PAT, loopback). Each user id is promoted ONCE and written to settings
+    (`netbird_sso_admin_promoted`): a person an operator sets back to `user` stays there.
+    Never touches the owner or any other role, a blocked user, a service user, or a user Authentik
+    does not confirm (a clear no, or no answer: tried again at the next run). Quiet when there is
+    nothing to do (no PAT, NetBird down, nobody to promote). Idempotent, never raises.
+    Returns the list of emails promoted this run."""
+    _log = plog or (lambda m: None)
+    promoted = []
+    try:
+        settings = load_settings()
+        pat = (settings.get('netbird_pat') or '').strip()
+        if not pat or pat == '__already_done__':
+            return promoted
+        resp = _netbird_mgmt_request('/api/users', token=pat, timeout=8)
+        users = json.loads(resp.read().decode())
+        if not isinstance(users, list):
+            return promoted
+        done = set(settings.get('netbird_sso_admin_promoted') or [])
+        changed = False
+        for u in users:
+            if not isinstance(u, dict) or u.get('role') != 'user':
+                continue
+            uid = str(u.get('id') or '')
+            email = (u.get('email') or '').strip()
+            if (not uid or not email or u.get('is_service_user') or u.get('is_blocked')
+                    or uid in done):
+                continue
+            if _authentik_email_admin_verdict(email) != 'admin':
+                continue
+            body = json.dumps({'role': 'admin', 'auto_groups': u.get('auto_groups') or [],
+                               'is_blocked': False}).encode()
+            try:
+                _netbird_mgmt_request('/api/users/%s' % urllib.parse.quote(uid, safe=''),
+                                      method='PUT', data=body, token=pat, timeout=10)
+            except Exception as ex:
+                _log(f'  ⚠ NetBird: could not make {email} an admin: {str(ex)[:120]}')
+                continue
+            done.add(uid)
+            changed = True
+            promoted.append(email)
+            _log(f'  ✓ NetBird: {email} is an Authentik administrator, so it is now a NetBird admin')
+        if changed:
+            fresh = load_settings()
+            fresh['netbird_sso_admin_promoted'] = sorted(done)
+            save_settings(fresh)
+    except Exception:
+        pass
+    return promoted
+
+
 def _netbird_admin_credentials(settings):
     """Initial setup owner mirrors Authentik administrator (akadmin)."""
     fqdn = (settings.get('fqdn') or '').strip()
@@ -80683,6 +80796,7 @@ def _run_netbird_deploy(settings):
         else:
             plog('  ✓ Account approval settings left as they are')
         _heal_netbird_account_domain(plog)  # ops #1534
+        _heal_netbird_sso_admins(plog)  # ops #2348
         plog('✓ Click Authentik on the NetBird login page to sign in')
 
         plog('')
@@ -146199,6 +146313,24 @@ def _startup_migrations():
             _heal_netbird_account_domain(lambda m: print(f"Startup migration: {m}", flush=True))
         except Exception as nb_dom_err:
             print(f"Startup migration: netbird account domain error (non-fatal): {nb_dom_err}")
+
+        # ops #2348 — an Authentik administrator who signs in to NetBird starts as role "user" and sees
+        # an empty Peers page. Make them a NetBird admin (once per person). A person signs in at any
+        # time after Deploy, so this is a small watch, not only a boot step; it is one local API call
+        # per pass on a box with nobody to promote, and does nothing without NetBird.
+        try:
+            import threading as _threading_nbsso
+            def _netbird_sso_admin_watch():
+                while True:
+                    try:
+                        _heal_netbird_sso_admins(lambda m: print(f"NetBird: {m.strip()}", flush=True))
+                    except Exception:
+                        pass
+                    time.sleep(NETBIRD_SSO_PROMOTE_SECONDS)
+            _threading_nbsso.Thread(target=_netbird_sso_admin_watch,
+                                    daemon=True, name='netbird-sso-admin-promote').start()
+        except Exception as nb_sso_err:
+            print(f"Startup migration: netbird sso-admin watch spawn error (non-fatal): {nb_sso_err}")
 
         # ops #202 — NetBird server trusts the host CA bundle, not its image's frozen one.
         try:
