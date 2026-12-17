@@ -708,6 +708,58 @@ gd_hands_off() {
   return 1
 }
 
+# ops #2273 (public #1104): a starved CPU is no time to start more processes. Every docker CLI
+# call costs 40-77% of a core, and a guard that runs while the run queue is 60-100 on 8 CPUs only
+# adds to the queue it is trying to report on. gd_cpu_starved says "yes" when the CPU is
+# saturated; gd_backoff_skip lets a NON-CRITICAL per-minute check skip its run, then runs it
+# anyway on every (GD_BACKOFF_MAX_SKIPS+1)-th minute so a service that is really down is still
+# found. Critical self-heal guards (TAK Server process, 8089, OOM, disk) do not call it.
+# Starved = PSI "some avg60" >= 50 (the Authentik guard's rule); no PSI (RHEL 9 default kernels,
+# containers) -> load average >= 3 x CPUs. Sets GD_CPU_DESC either way. Numbers are digits only.
+gd_cpu_starved() {
+  local psi="${GD_PSI_CPU_FILE:-/proc/pressure/cpu}" some ncpu load
+  some=$(awk '/^some/ { for (i = 2; i <= NF; i++) if ($i ~ /^avg60=/) { sub("avg60=", "", $i); print int($i) } }' "$psi" 2>/dev/null | head -n 1 | tr -cd '0-9')
+  if [ -n "$some" ]; then
+    GD_CPU_DESC="CPU pressure ${some}% (avg60)"
+    [ "$some" -ge "${GD_CPU_PSI_LIMIT:-50}" ]
+    return
+  fi
+  ncpu="${GD_NCPU:-$(nproc 2>/dev/null)}"
+  ncpu="$(printf '%s' "$ncpu" | tr -cd '0-9')"
+  [ -n "$ncpu" ] && [ "$ncpu" -ge 1 ] 2>/dev/null || ncpu=1
+  load=$(awk '{ print int($1) }' "${GD_LOADAVG_FILE:-/proc/loadavg}" 2>/dev/null | head -n 1 | tr -cd '0-9')
+  load="${load:-0}"
+  GD_CPU_DESC="load average ${load} on ${ncpu} CPUs"
+  [ "$load" -ge $(( ncpu * 3 )) ]
+}
+
+# gd_backoff_skip NAME -> return 0 = "skip this run". The caller exits 0 and leaves its failure
+# count alone. The skip count is per NAME in the guard state dir; a calm CPU clears it.
+gd_backoff_skip() {
+  local name="${1//[^A-Za-z0-9_-]/}" dir="${GD_BACKOFF_DIR:-/var/lib/takguard}"
+  local max="${GD_BACKOFF_MAX_SKIPS:-4}" f n
+  [ -n "$name" ] || return 1
+  f="$dir/backoff-$name.count"
+  if ! gd_cpu_starved; then
+    rm -f "$f" 2>/dev/null
+    return 1
+  fi
+  n="$(head -c 8 "$f" 2>/dev/null | tr -cd '0-9')"
+  n="${n:-0}"
+  if [ "$n" -ge "$max" ] 2>/dev/null; then
+    rm -f "$f" 2>/dev/null
+    return 1                                 # the capped run: do the check this minute
+  fi
+  mkdir -p "$dir" 2>/dev/null
+  # If the count cannot be kept the cap cannot work: run the check rather than skip for ever.
+  echo $(( n + 1 )) > "$f" 2>/dev/null || return 1
+  if [ "$n" -eq 0 ]; then                    # one log line per streak, not one per minute
+    mkdir -p /var/log/takguard 2>/dev/null
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') | backoff | ${name}: skipping this check while the CPU is starved (${GD_CPU_DESC}); it runs again at least every $(( max + 1 )) minutes" >> /var/log/takguard/restarts.log 2>/dev/null
+  fi
+  return 0
+}
+
 gd_dbserver_standdown() {
   local f=/var/lib/takguard/dbserver-maintenance name="${1:-guarddog}" until now seen
   [ -f "$f" ] || return 1
