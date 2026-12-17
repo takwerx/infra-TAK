@@ -87,11 +87,50 @@ and message rate. The engine log is the container's log.
 
 Video links point at the box's MediaMTX or TAK Video Restreamer, by the same name the MediaMTX
 editor hands out (`rtsp://stream.<your domain>:8554/<stream>`, or the name you chose on the Domains
-card; a box with no domain uses its address) when one is installed. The Simulator does not make
-the picture: publish a stream under the name the entity uses (`uas1` in the showcase and drone
-presets) and the video button in ATAK/CloudTAK opens it. Without a media server the link is
-simply omitted. The link is written when the Simulator is deployed or rebuilt, so after a console
-update press Rebuild Now on the Simulator page to pick up a changed name.
+card; a box with no domain uses its address) when one is installed.
+
+**The Simulator makes its own test picture** (ops #2287). For each stream a running scenario names
+(`uas1`, `cam-north` in the presets) the engine starts one `ffmpeg` inside its container and
+publishes a generated test picture to the MediaMTX on the same box. The video button in
+ATAK, iTAK and CloudTAK plays it. The publishers stop with the scenario. Nothing runs while no
+scenario runs.
+
+Rules for the stream names and the picture:
+
+- A stream name that gets a picture is lowercase letters, digits and `-` (32 characters at most).
+  On a MediaMTX box it must be a preset name (`uas1`, `cam-north`, `cam-south`, `air3`, `sar-uas`,
+  `survey1`) or start with `sim-` (for a scenario you write or upload, for example `sim-front-gate`).
+  Any other name keeps its link but gets no picture. The log says so. The MediaMTX rule refuses
+  other names, so the Simulator cannot take over a real camera feed.
+- A scenario can name at most 8 different streams. A scenario with more is refused with a message.
+  Entities can share one stream.
+- The picture is a built-in `ffmpeg` test pattern. No text from the scenario (callsign, title) is
+  drawn or passed to `ffmpeg`. `ffmpeg` runs with a fixed argument list, never through a shell, and
+  it can only use the `rtsp`, `tcp` and `rtp` protocols.
+- The container has a limit of 256 processes and 1 GB of memory. Its root stays read-only with all
+  capabilities dropped.
+
+- **MediaMTX on this box:** the console adds one entry to `mediamtx.yml`, marked with a comment line
+  that starts with `# infra-TAK: the TAK Simulator`. It is its own user, `simulator`, with a
+  password the console generates once. `mediamtx.yml` holds only the hash. The password is in the
+  Simulator `.env` (mode 600) and never in a log or on the page. The user can publish and nothing
+  else, and only on the stream names above. The Simulator's Docker network must also match, as a
+  second lock. Your own users stay as they are. The entry and the password go away when you remove
+  the Simulator. MediaMTX restarts once when the entry is added (streams drop for about 2 seconds).
+  If MediaMTX does not start with the entry, the old file goes back.
+- **TAK Video Restreamer only:** the engine logs in as the TVR `publish` user. That user can publish
+  to any Video Restreamer path (TVR has no rule per path). The password is in the Simulator `.env`
+  (mode 600) and never in a log or on the page.
+- **No MediaMTX or TVR, or MediaMTX on another box (split server):** the link is written, but
+  nothing publishes. The page shows video links only.
+- The password is in the argument list of the `ffmpeg` process inside the Simulator container
+  (`ffmpeg` takes a login only in the URL). Anyone who is root on the box or in the `docker` group
+  can read it. It allows publishing on the Simulator's stream names only.
+
+The link and the publish login are written when the Simulator is deployed or rebuilt. After a
+console update the console rebuilds the Simulator once by itself (the new image needs `ffmpeg`), so
+Update Now is enough. If that rebuild fails, the page shows the error: press Rebuild Now to try
+again. Press Rebuild Now also to pick up a changed stream host name.
 
 ## Writing a scenario
 

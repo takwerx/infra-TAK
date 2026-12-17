@@ -54,7 +54,8 @@ SIM_LANE_USER_PREFIX = 'sim-lane-'
 SIM_UPLOAD_PREFIX = 'upload-'
 SIM_MAX_UPLOAD_BYTES = 1_000_000
 SIM_SETTINGS_KEYS = ['simulator_enabled', 'simulator_control_token', 'simulator_lanes',
-                     'simulator_default_channel', 'simulator_version']
+                     'simulator_default_channel', 'simulator_version',
+                     'simulator_auto_rebuild_version', 'simulator_publish_password']
 
 _LANE_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 _CHANNEL_RE = re.compile(r'tak_[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}')
@@ -110,6 +111,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
     restart: unless-stopped
     logging:
       driver: json-file
@@ -616,7 +619,75 @@ def _video_base(ctx, settings):
     return f'rtsp://{host}:8554' if host else ''
 
 
+SIM_PUBLISH_HOST = 'host.docker.internal'      # compose maps it to the host gateway (extra_hosts)
+SIM_PUBLISH_PORT = 8554
+SIM_PUBLISH_USER = 'simulator'                  # the dedicated MediaMTX login (publish only)
+TVR_PUBLISH_USER = 'publish'                    # == modules/tvr.py TVR_PUBLISH_USER
+SIM_PUBLISH_PW_KEY = 'simulator_publish_password'
+_SIM_PUBLISH_PW_RE = re.compile(r'[0-9a-f]{32}')
+# The stream names the Simulator may publish on a MediaMTX that holds real feeds too. The preset
+# scenarios use the first six; a scenario you write or upload uses `sim-<name>` for a picture.
+# Any other name keeps its link, with no picture (the MediaMTX rule refuses it; the page says so).
+SIM_PRESET_STREAMS = ('uas1', 'cam-north', 'cam-south', 'air3', 'sar-uas', 'survey1')
+SIM_PUBLISH_PATH_RE = ('~^(sim-[a-z0-9][a-z0-9-]{0,27}|' + '|'.join(SIM_PRESET_STREAMS) + ')$')
+
+
+def _publish_password(ctx, create=False):
+    """The Simulator's own MediaMTX login: generated once, kept in settings (mode 600) and in the
+    Simulator's .env. MediaMTX's yml holds only its sha256 form. '' when there is none."""
+    s = ctx['load_settings']()
+    pw = str(s.get(SIM_PUBLISH_PW_KEY) or '')
+    if _SIM_PUBLISH_PW_RE.fullmatch(pw):
+        return pw
+    if not create:
+        return ''
+    pw = secrets.token_hex(16)
+    s[SIM_PUBLISH_PW_KEY] = pw
+    ctx['save_settings'](s)
+    return pw
+
+
+def _publish_target(ctx, settings):
+    """ops #2287: where the engine publishes its own test video, so the link in the CoT has a
+    picture behind it. Returns {'mode', 'url', 'user', 'password'}; `url` '' = links only.
+
+      mediamtx  MediaMTX on this box. Its own login (`simulator`, generated), publish only, and
+                only on the stream names in SIM_PUBLISH_PATH_RE (the console writes that entry).
+      tvr       TAK Video Restreamer only: its `publish` user and this box's password. That login
+                can publish to ANY Video Restreamer path; Video Restreamer has no per-path rule.
+      none      no MediaMTX or TVR, or a MediaMTX on another box (split server / remote): the
+                engine cannot publish there, so the page shows video links only. Not hidden."""
+    try:
+        modules = ctx['detect_modules']() or {}
+    except Exception:
+        modules = {}            # cannot tell what is installed: links only, the job goes on
+    url = f'rtsp://{SIM_PUBLISH_HOST}:{SIM_PUBLISH_PORT}'
+    if modules.get('mediamtx', {}).get('installed'):
+        if os.path.exists('/usr/local/bin/mediamtx'):
+            return {'mode': 'mediamtx', 'url': url, 'user': SIM_PUBLISH_USER,
+                    'password': _publish_password(ctx, create=True)}
+        return {'mode': 'none', 'url': '', 'user': '', 'password': ''}
+    pw = str(settings.get('tak_video_restreamer_publish_password') or '')
+    if modules.get('tak_video_restreamer', {}).get('installed') and pw and re.fullmatch(r'[A-Za-z0-9_.~-]{1,128}', pw):
+        return {'mode': 'tvr', 'url': url, 'user': TVR_PUBLISH_USER, 'password': pw}
+    return {'mode': 'none', 'url': '', 'user': '', 'password': ''}
+
+
+def _sync_publish_entry(ctx, plog):
+    """Add (or, when the container is gone, remove) the MediaMTX entry for this container.
+    Never fails the Simulator job: without it the scenario still runs, video is links only."""
+    fn = ctx.get('_mediamtx_converge_simulator_publish')
+    if not fn:
+        return False
+    try:
+        return bool(fn(plog, password=_publish_password(ctx), path_re=SIM_PUBLISH_PATH_RE))
+    except Exception as e:
+        plog(f'  ⚠ MediaMTX publish entry skipped (non-fatal): {str(e)[:200]}')
+        return False
+
+
 def _write_env(ctx, settings, token, version, plog):
+    pub = _publish_target(ctx, settings)
     lines = [
         f'SIM_CONTROL_TOKEN={token}',
         f'SIM_CONTROL_BIND=0.0.0.0:{SIM_CONTROL_PORT}',
@@ -627,6 +698,9 @@ def _write_env(ctx, settings, token, version, plog):
         'SIM_CA_FILE=/certs/ca.pem',
         'SIM_SCENARIO_DIR=/scenarios',
         f'SIM_VIDEO_RTSP_BASE={_video_base(ctx, settings)}',
+        f'SIM_VIDEO_PUBLISH_URL={pub["url"]}',
+        f'SIM_VIDEO_PUBLISH_USER={pub["user"]}',
+        f'SIM_VIDEO_PUBLISH_PASS={pub["password"]}',
         f'SIM_DEFAULT_CHANNEL={SIM_DEFAULT_CHANNEL}',
         f'SIM_VERSION={version}',
     ]
@@ -637,6 +711,10 @@ def _write_env(ctx, settings, token, version, plog):
     with open(path, 'w') as f:
         f.write('\n'.join(lines) + '\n')
     plog('  ✓ .env written (600)')
+    plog({'mediamtx': '  ✓ test video: the engine publishes to the MediaMTX on this box (own login, own stream names)',
+          'tvr': '  ✓ test video: the engine publishes to TAK Video Restreamer (publish login in .env)',
+          'none': '  · test video: no MediaMTX or Video Restreamer on this box, or MediaMTX is on '
+                  'another box: video links only (no picture)'}[pub['mode']])
 
 
 def _write_compose(version, plog):
@@ -808,6 +886,7 @@ def deploy(ctx, job, params):
         if not health:
             raise RuntimeError('engine did not answer on 127.0.0.1:5090 within 90 s — see docker logs tak-simulator')
         plog(f'  ✓ engine healthy (version {health.get("version")})')
+        _sync_publish_entry(ctx, plog)      # ops #2287: MediaMTX lets this container publish
 
         plog('')
         plog('━━━ Step 6/7: Registering module ━━━')
@@ -845,6 +924,11 @@ def uninstall(ctx, job, params):
     if os.path.isfile(os.path.join(SIM_INSTALL_DIR, 'docker-compose.yml')):
         ctx['_broker_compose'](SIM_INSTALL_DIR, 'down --rmi local', timeout=120)
         steps.append('Container and image removed')
+        if os.path.isdir(SIM_INSTALL_DIR):
+            shutil.rmtree(SIM_INSTALL_DIR, ignore_errors=True)    # ops #2287: so the sync below sees it gone
+            steps.append('Install directory removed (certs, scenarios, uploads)')
+        if _sync_publish_entry(ctx, lambda m: None):
+            steps.append('MediaMTX publish entry for the Simulator removed')
     base, headers = _ak(ctx, settings)
     if base:
         n = 0
@@ -907,6 +991,7 @@ def _run_rebuild(ctx):
             raise RuntimeError('docker compose build failed')
         if not _wait_healthy(settings, plog):
             raise RuntimeError('engine did not come back healthy')
+        _sync_publish_entry(ctx, plog)      # ops #2287: MediaMTX lets this container publish
         plog('━━━ Step 3/3: Saving version + CloudTAK link ━━━')
         s = ctx['load_settings']()
         s['simulator_version'] = version
@@ -918,6 +1003,60 @@ def _run_rebuild(ctx):
     except Exception as exc:
         plog(f'ERROR: {exc}')
         _rebuild_status.update({'running': False, 'complete': False, 'error': str(exc)})
+
+
+def start_rebuild(ctx):
+    """Start the engine rebuild in its own slot. False when one is already running."""
+    if _rebuild_status.get('running'):
+        return False
+    _rebuild_status.update({'running': True, 'complete': False, 'error': False, 'log': []})
+    threading.Thread(target=_run_rebuild, args=(ctx,), daemon=True).start()
+    return True
+
+
+def converge_startup(ctx, log=None):
+    """ops #2287, at console start. (1) A box whose Simulator image was built by an older console
+    has no ffmpeg: rebuild it once, so Update Now is enough and nobody has to know about Rebuild
+    Now. Tried ONCE per console version (`simulator_auto_rebuild_version`), never in a loop: a
+    failed rebuild is shown on the page and Rebuild Now retries it. When the versions match, the
+    engine's /health decides: no `test_video` key means an older image. (2) Otherwise only the MediaMTX publish entry is checked (a MediaMTX redeploy
+    rewrites its yml and the entry is gone)."""
+    _log = log or (lambda m: print(m, flush=True))
+    settings = ctx['load_settings']()
+    if not settings.get('simulator_enabled') or not os.path.isfile(os.path.join(SIM_INSTALL_DIR, 'docker-compose.yml')):
+        return False
+    have = (settings.get('simulator_version') or '').strip()
+    want = str(ctx.get('VERSION', 'dev'))
+    if have and settings.get('simulator_auto_rebuild_version') != want:
+        old_engine = have != want
+        if not old_engine:
+            # Same version string, but the image may still be older than this console (a box on
+            # a dev build between two releases). Ask the engine: one that has no `test_video`
+            # key cannot publish. An engine that does not answer is left alone (no guess).
+            st, res = _ctl(settings, 'GET', '/health', timeout=5)
+            old_engine = st == 200 and isinstance(res, dict) and 'test_video' not in res
+        if old_engine:
+            s = ctx['load_settings']()
+            s['simulator_auto_rebuild_version'] = want
+            ctx['save_settings'](s)
+            if start_rebuild(ctx):
+                _log(f'  TAK Simulator: engine (v{have}) cannot publish test video; rebuilding it once with the console v{want} (needs ffmpeg)')
+                return True
+            return False
+    return _sync_publish_entry(ctx, _log)
+
+
+def resync_publish_entry(ctx, log=None):
+    """ops #2287: MediaMTX was just (re)deployed. Its yml is new and has no Simulator entry, so
+    the next scenario would publish nothing until a console restart. The MediaMTX deploy calls
+    this at its end. No Simulator installed: nothing to do. Never raises. True if the yml changed."""
+    try:
+        settings = ctx['load_settings']()
+        if not settings.get('simulator_enabled') or not os.path.isfile(os.path.join(SIM_INSTALL_DIR, 'docker-compose.yml')):
+            return False
+        return _sync_publish_entry(ctx, log or (lambda m: print(m, flush=True)))
+    except Exception:
+        return False
 
 
 # ── registration ──────────────────────────────────────────────────────────────
@@ -1083,10 +1222,8 @@ def register(ctx):
             return jsonify({'lines': [], 'error': str(e)})
 
     def rebuild_view():
-        if _rebuild_status.get('running'):
+        if not start_rebuild(ctx):
             return jsonify({'started': False, 'error': 'Rebuild already in progress'})
-        _rebuild_status.update({'running': True, 'complete': False, 'error': False, 'log': []})
-        threading.Thread(target=_run_rebuild, args=(ctx,), daemon=True).start()
         return jsonify({'started': True})
 
     def rebuild_status_view():

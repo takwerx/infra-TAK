@@ -73,6 +73,7 @@ MAX_DETECT_SENSORS = 50           # sensors with a `detect` block in one run
 MAX_DETECTABLE = 500              # silent targets in one run
 MAX_ERROR_M = 5000.0              # Gaussian position error a sensor may report with
 MAX_OBSERVE = 8                   # real-traffic CoT type prefixes one sensor may observe
+MAX_VIDEO_STREAMS = 8              # different `video.stream` names in one run (one ffmpeg publisher each; ops #2287)
 
 ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,31}')
 NAME_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,40}')
@@ -577,6 +578,10 @@ def validate(doc, name=None, live=False):
     n_silent = sum(1 for e in entities if e['silent'])
     if n_silent > MAX_DETECTABLE:
         v.err('$.entities', f'more than {MAX_DETECTABLE} silent targets')
+    n_streams = len({e['video']['stream'] for e in entities if e.get('video')})
+    if n_streams > MAX_VIDEO_STREAMS:
+        v.err('$.entities', f'{n_streams} different video streams; the Simulator makes at most '
+                            f'{MAX_VIDEO_STREAMS} test pictures at one time. Let some entities share a stream.')
 
     evs_in = o.get('events', [])
     if not isinstance(evs_in, list):
