@@ -42,7 +42,14 @@ jobs:
         with:
           python-version: '3.9'
       - run: python -I .github/ci/compile_check.py
-      # simulator/ runs in its own python:3.12 container (simulator/Dockerfile).
+      # simulator/ runs in its own python:3.12 container (simulator/Dockerfile), but the pytest job
+      # (Python 3.10) imports simulator/engine. Code the tests import must compile on the test Python:
+      # a 3.12-only f-string here passed this job and failed pytest 24 minutes later (ops #2295, ops #2287).
+      # Same rule as the 3.9 run above, so it fails in seconds, before pytest starts.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.10'
+      - run: python -I .github/ci/compile_check.py --only simulator/
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
