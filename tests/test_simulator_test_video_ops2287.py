@@ -32,6 +32,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
 import types
 from urllib.parse import quote
 
@@ -713,7 +714,10 @@ def _rebuild_env(tmp_path, monkeypatch, compose, health, have='10.5.0'):
     monkeypatch.setattr(simmod, '_wait_healthy', lambda *a, **k: health)
     monkeypatch.setattr(simmod, '_link_cloudtak', lambda *a, **k: (False, 'no CloudTAK'))
     naps = []
-    monkeypatch.setattr(simmod.time, 'sleep', lambda n: naps.append(n))
+    # The module gets its own time stand-in, so no other thread's sleep can land in `naps` (ops #1446).
+    fake_time = types.SimpleNamespace(**{k: getattr(time, k) for k in ('time', 'strftime', 'gmtime', 'monotonic')},
+                                      sleep=lambda n: naps.append(n))
+    monkeypatch.setattr(simmod, 'time', fake_time)
     calls = []
     ctx = _ctx({}, {'simulator_enabled': True, 'simulator_version': have,
                     'simulator_auto_rebuild_tries': '10.6.0:1'})
