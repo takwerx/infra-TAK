@@ -378,6 +378,7 @@ Additional admins: Authentik → Groups → authentik Admins → Users.
   <span style="font-size:11px;color:var(--text-dim)">Failed login = −1. Success = +1. Block when score ≤ threshold. Only IPs with negative scores are shown below.</span>
   <button class="btn-primary" onclick="toggleReputation()" style="white-space:nowrap">Save</button>
 </div>
+<div id="rep-limit-warn" style="display:none;font-size:12px;color:var(--yellow);background:rgba(234,179,8,0.1);border:1px solid rgba(234,179,8,0.3);border-radius:6px;padding:8px 10px;margin:-8px 0 16px"></div>
 <div style="font-size:11px;font-weight:600;color:var(--text-dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px">Flagged IPs <span style="font-size:9px;color:var(--red);background:rgba(239,68,68,0.1);padding:2px 6px;border-radius:4px;border:1px solid rgba(239,68,68,0.3);text-transform:none;letter-spacing:0">negative score only</span></div>
 <table style="width:100%;border-collapse:collapse">
   <thead><tr>
@@ -1224,7 +1225,14 @@ document.addEventListener('DOMContentLoaded', function() {
       if(!d.ok){return;}
       _applyRepState(d.enabled);
       var threshEl=document.getElementById('rep-threshold');
-      if(threshEl&&d.threshold!==undefined){threshEl.value=d.threshold;}
+      if(threshEl&&d.threshold!==undefined&&document.activeElement!==threshEl){threshEl.value=d.threshold;}
+      var warn=document.getElementById('rep-limit-warn');
+      if(warn){
+        if(d.unreachable){
+          warn.textContent='This threshold ('+d.threshold+') is below Authentik\'s reputation lower limit ('+d.lower_limit+'). Scores never go below the limit, so this policy never blocks anyone. Click Save to set the lower limit to match.';
+          warn.style.display='block';
+        }else{warn.style.display='none';}
+      }
       _renderRepScores(d.scores||[]);
     }).catch(function(){});
   }
@@ -1254,7 +1262,7 @@ document.addEventListener('DOMContentLoaded', function() {
     var thr=parseInt(document.getElementById('rep-threshold').value||-5,10);
     fetch('/api/authentik/reputation/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:en,threshold:thr})})
       .then(function(r){return r.json();}).then(function(d){
-        if(d.ok){_applyRepState(en);_repShowToast('Reputation policy '+(en?'enabled':'disabled')+'.','success');_repLoad();}
+        if(d.ok){_applyRepState(en);_repShowToast('Reputation policy '+(en?'enabled':'disabled')+'.'+(d.lower_limit_changed?' Authentik reputation lower limit set to '+d.lower_limit+'.':''),'success');_repLoad();}
         else{_repShowToast(d.error||'Failed','error');_applyRepState(!en);}
       }).catch(function(){_repShowToast('Network error','error');_applyRepState(!en);});
   };
