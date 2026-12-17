@@ -309,6 +309,78 @@ def test_blocked_go_live_port_names_update_relay_and_the_cloud_firewall_ports():
         assert 'cloud firewall' in hint
 
 
+def _run_verify(settings, blocked=(), **overrides):
+    """Run the real _run_connectivity_verify with a relay and a fake TCP probe.
+
+    `blocked` ports answer red from the relay's public address (the cloud firewall drops them)
+    and green on 127.0.0.1 (the service listens on the box). Returns the stored result."""
+    names = ('_CONN_VERIFY_PORTS', 'ATLAS_DEVICE_PORT', 'REMOTE_ASSIST_DEVICE_PORT',
+             'CLOUDTAK_VIDEO_CONTROL_PORT', '_CONN_BLOCKED_HINTS', '_connectivity_verify_status')
+    funcs = ('_conn_verify_ports', '_run_connectivity_verify')
+    parts = []
+    for n in ast.parse(APP).body:
+        if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in names for t in n.targets):
+            parts.append(ast.get_source_segment(APP, n))
+        if isinstance(n, ast.FunctionDef) and n.name in funcs:
+            parts.append(ast.get_source_segment(APP, n))
+
+    def fake_tcp(host, port, timeout=5):
+        if host != '127.0.0.1' and port in blocked:
+            return {'state': 'red', 'ms': timeout * 1000, 'detail': 'timed out'}
+        return {'state': 'green', 'ms': 1, 'detail': ''}
+
+    local = _fake_os(existing={'/home/takwerx/CloudTAK/docker-compose.yml'})
+    ns = {
+        'os': local, 'time': __import__('time'),
+        'REMOTE_ASSIST_INSTALL_DIR': '/nonexistent/eud-remote-assist',
+        '_get_module_deployment_config': lambda s, k: s.get(k),
+        '_get_cloudtak_deployment_config': lambda s: s.get('cloudtak_deployment') or {},
+        '_caddy_https_port': lambda s=None: 443,
+        '_caddy_http_port': lambda s=None: 80,
+        '_cloudtak_webrtc_wanted': lambda s: True,
+        '_cloudtak_webrtc_ice_port': lambda: 8189,
+        '_conn_verify_tcp': fake_tcp,
+    }
+    ns.update(overrides)
+    exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
+    settings = dict(settings, connectivity_anchor={'anchor_ip': '10.8.0.1', 'public_ip': '203.0.113.9'})
+    ns['_run_connectivity_verify'](settings)
+    st = ns['_connectivity_verify_status']
+    assert st['complete'] and not st['error'], st
+    return st['result']
+
+
+@pytest.mark.parametrize('port', [8189, 8190])
+def test_connectivity_check_goes_red_when_go_live_media_port_is_blocked_at_the_relay(port):
+    """ops #2242 (lead, Thu Dec 17, 2026): behind a relay, a blocked 8189 (8190 with a stand-alone
+    MediaMTX) must turn the Connectivity check red with the Update Relay and cloud firewall hint,
+    and green when the port is open. Before ops #2242 the port was not probed, so it stayed green."""
+    ice = dict(_cloudtak_webrtc_ice_port=lambda: port)
+    blocked = _run_verify({}, blocked={port}, **ice)
+    probe = blocked['ports'][str(port)]
+    assert probe['state'] == 'red' and probe['required']
+    assert probe['local_listener'] is True
+    assert 'Update Relay' in probe['hint'] and 'cloud firewall' in probe['hint']
+    assert blocked['all_green'] is False and blocked['required_red'] == 1
+    other = 8190 if port == 8189 else 8189
+    assert str(other) not in blocked['ports'], 'only the port Go Live really uses is probed'
+    opened = _run_verify({}, blocked=set(), **ice)
+    assert opened['ports'][str(port)]['state'] == 'green'
+    assert opened['all_green'] is True and opened['required_red'] == 0
+
+
+def test_connectivity_check_says_deploy_first_when_nothing_listens_on_the_go_live_port():
+    """A red 8189 with nothing listening on the box is a module problem, not a relay one: the
+    hint must not send the operator to the cloud firewall."""
+    def no_listener(host, port, timeout=5):
+        return {'state': 'red', 'ms': 1, 'detail': 'refused'} if port == 8189 else \
+            {'state': 'green', 'ms': 1, 'detail': ''}
+    res = _run_verify({}, _conn_verify_tcp=no_listener)
+    probe = res['ports']['8189']
+    assert probe['state'] == 'red' and probe['local_listener'] is False
+    assert 'deploy the module' in probe['hint'] and 'cloud firewall' not in probe['hint']
+
+
 def test_relay_forwards_and_documents_cloudtak_video_control_port():
     assert _app_const('CLOUDTAK_VIDEO_CONTROL_PORT') == 9997
     assert 9997 in _relay_tcp_forwards()
