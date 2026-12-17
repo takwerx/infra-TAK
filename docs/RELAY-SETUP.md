@@ -145,6 +145,13 @@ the only part you do by hand.
 | UDP | 18890 | CloudTAK video **SRT** |
 | UDP | 5000 | MeshRelay **push-to-talk** phones |
 | TCP | 9997 | CloudTAK video **control** — CloudTAK calls this to start every video opened from a map marker |
+| TCP | 5027 | Traccar Teltonika tracker protocol — only if you tick this brand |
+| TCP | 5023 | Traccar GT06 tracker protocol — only if you tick this brand |
+| TCP | 5013 | Traccar H02 tracker protocol — only if you tick this brand |
+| TCP | 5004 | Traccar Queclink GL200 tracker protocol — only if you tick this brand |
+| TCP | 5020 | Traccar Meitrack tracker protocol — only if you tick this brand |
+| TCP | 5011 | Traccar Suntech tracker protocol — only if you tick this brand |
+| TCP | 5093 | Traccar Watch tracker protocol — only if you tick this brand |
 | TCP | 8448 | **EUD Remote Assist device API — the enrolment QR points here** |
 | TCP | 8449 | **ATLAS MDM device channel — enrolled tablets connect here** |
 | TCP + UDP | 3479 | CoTURN control channel — EUD Remote Assist |
@@ -218,6 +225,13 @@ cat > ingress.json <<'EOF'
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"17","isStateless":false,"description":"CloudTAK video SRT","udpOptions":{"destinationPortRange":{"min":18890,"max":18890}}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"17","isStateless":false,"description":"MeshRelay push-to-talk phones","udpOptions":{"destinationPortRange":{"min":5000,"max":5000}}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"CloudTAK video control","tcpOptions":{"destinationPortRange":{"min":9997,"max":9997}}},
+  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"Traccar Teltonika tracker","tcpOptions":{"destinationPortRange":{"min":5027,"max":5027}}},
+  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"Traccar GT06 tracker","tcpOptions":{"destinationPortRange":{"min":5023,"max":5023}}},
+  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"Traccar H02 tracker","tcpOptions":{"destinationPortRange":{"min":5013,"max":5013}}},
+  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"Traccar Queclink GL200 tracker","tcpOptions":{"destinationPortRange":{"min":5004,"max":5004}}},
+  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"Traccar Meitrack tracker","tcpOptions":{"destinationPortRange":{"min":5020,"max":5020}}},
+  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"Traccar Suntech tracker","tcpOptions":{"destinationPortRange":{"min":5011,"max":5011}}},
+  {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"Traccar Watch tracker","tcpOptions":{"destinationPortRange":{"min":5093,"max":5093}}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"EUD Remote Assist device API (QR target)","tcpOptions":{"destinationPortRange":{"min":8448,"max":8448}}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"ATLAS MDM device channel","tcpOptions":{"destinationPortRange":{"min":8449,"max":8449}}},
   {"source":"0.0.0.0/0","sourceType":"CIDR_BLOCK","protocol":"6","isStateless":false,"description":"CoTURN control (Remote Assist)","tcpOptions":{"destinationPortRange":{"min":3479,"max":3479}}},
@@ -233,7 +247,7 @@ oci network security-list update \
   --force
 ```
 
-Refresh the **Security rules** page and you should see 30 ingress rules.
+Refresh the **Security rules** page and you should see 37 ingress rules.
 
 > **Why two pastes?** Editing a long command in a terminal is miserable — the arrow keys scroll
 > through command history instead of moving the cursor, so a mis-paste is easier to start over than

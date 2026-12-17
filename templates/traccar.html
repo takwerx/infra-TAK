@@ -1,0 +1,297 @@
+{% extends 'base.html' %}
+{% block title %}Traccar — infra-TAK{% endblock %}
+{% block page_css %}<style>
+*{box-sizing:border-box;margin:0;padding:0}
+.main{flex:1;padding:32px;overflow-y:auto;min-height:100vh}
+.card{background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:22px 24px;margin-bottom:20px}
+.card-title{font-size:11px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--text-dim);margin-bottom:16px}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:9px 18px;border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;cursor:pointer;border:none;transition:all .2s}
+.btn-primary{background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff}.btn-primary:hover{opacity:.9}.btn-primary:disabled{opacity:.4;cursor:not-allowed}
+.btn-danger{background:rgba(239,68,68,.1);color:var(--red);border:1px solid rgba(239,68,68,.2)}.btn-danger:hover{background:rgba(239,68,68,.2)}
+.btn-secondary{background:var(--border);color:var(--text-secondary);border:1px solid var(--border)}.btn-secondary:hover{background:#253040}
+.log-box{background:#050810;border:1px solid var(--border);border-radius:8px;padding:14px;height:340px;overflow-y:auto;font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.6;color:#94a3b8}
+.url-row{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid var(--border)}
+.url-row:last-child{border-bottom:none}
+.url-label{width:96px;font-size:11px;font-weight:700;color:var(--text-dim);text-transform:uppercase;letter-spacing:.06em;flex-shrink:0}
+.url-val{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--cyan);word-break:break-all;flex:1}
+.brand-row{display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--border);font-size:13px;color:var(--text-primary);cursor:pointer}
+.brand-row:last-child{border-bottom:none}
+.brand-row .port{margin-left:auto;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-dim)}
+.sms{background:#050810;border:1px solid var(--border);border-radius:8px;padding:12px 14px;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-primary);white-space:pre;overflow-x:auto;margin:8px 0}
+.note{font-size:12px;color:var(--text-dim);line-height:1.6}
+.warn{background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.3);border-radius:10px;padding:12px 18px;margin-bottom:16px;font-size:12px;color:var(--text-primary)}
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1000;display:none;align-items:center;justify-content:center}
+.modal-overlay.open{display:flex}
+.modal{background:var(--bg-card);border:1px solid var(--border);border-radius:14px;padding:28px;width:420px;max-width:90vw}
+.modal h3{font-size:16px;font-weight:700;margin-bottom:8px;color:var(--red)}
+.modal p{font-size:13px;color:var(--text-secondary);margin-bottom:20px}
+.modal-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:16px}
+.form-label{display:block;font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:6px}
+.form-input{width:100%;padding:10px 14px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;color:var(--text-primary);font-size:13px}
+.uninstall-spinner{display:inline-block;width:18px;height:18px;border:2px solid var(--border);border-top-color:var(--cyan);border-radius:50%;animation:uninstall-spin .7s linear infinite;vertical-align:middle;margin-right:8px}
+@keyframes uninstall-spin{to{transform:rotate(360deg)}}
+.uninstall-progress-row{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;color:var(--text-secondary)}
+</style>{% endblock %}
+{% block body_attrs %}{% endblock %}
+{% block content %}<div class="main">
+<div style="display:flex;align-items:center;gap:16px;margin-bottom:28px;padding-bottom:20px;border-bottom:1px solid var(--border)">
+  <img src="{{ tc_icon_url }}" alt="" style="height:44px;width:44px;display:block">
+  <div style="color:var(--text-primary);display:flex;align-items:center">{{ tc_wordmark }}</div>
+</div>
+
+{% if not traccar.get('installed') %}
+<div class="card">
+  <div class="card-title">Deploy Traccar</div>
+  <p style="color:var(--text-secondary);font-size:13px;margin-bottom:14px">GPS tracking server with its own database. Phones use the Traccar Client app and report over HTTPS through your domain, with no extra port. Hardware trackers need a TCP port: tick the brands you use. Only those ports open.</p>
+  {% if not tc_info.is_domain %}
+  <div class="warn">No domain is set. Traccar still installs, and tracker ports still open. The web UI stays on this box until you set a domain, and phone apps need the domain.</div>
+  {% endif %}
+  <div style="margin-bottom:16px">
+    <div class="form-label">Tracker brands (hardware trackers)</div>
+    {% for b in tc_info.catalog %}
+    <label class="brand-row"><input type="checkbox" class="brand-box" value="{{ b.key }}"{% if b.key == 'teltonika' %} checked{% endif %}> {{ b.name }}<span class="port">{{ b.port }}/TCP</span></label>
+    {% endfor %}
+  </div>
+  <p class="note" style="margin-bottom:14px"><span style="color:var(--yellow)">First deploy pulls two images from Docker Hub. Allow 3-5 minutes.</span> This module owns <span style="font-family:'JetBrains Mono',monospace">~/traccar/docker-compose.yml</span> and writes it again on every change. Edits there are lost.</p>
+  <button class="btn btn-primary" id="deployBtn" onclick="startDeploy()"><span class="material-symbols-outlined" style="font-size:16px">rocket_launch</span>Deploy</button>
+</div>
+<div class="card" id="logCard" style="display:none">
+  <div class="card-title">Deploy Log</div>
+  <div class="log-box" id="logBox"></div>
+  <div id="deployError" style="display:none;margin-top:12px;color:var(--red);font-size:13px">✗ Deploy failed — see log above.</div>
+</div>
+
+{% else %}
+
+{% if tc_update_ok %}
+<div style="background:rgba(6,182,212,.08);border:1px solid rgba(6,182,212,.3);border-radius:10px;padding:12px 18px;margin-bottom:16px;display:flex;align-items:center;gap:14px">
+  <span style="color:var(--cyan);font-size:13px;font-weight:600">⬆ Update available — Traccar {{ tc_info.latest }}. The module saves a database backup first.</span>
+  <button class="btn btn-primary" style="font-size:11px;margin-left:auto" id="updateBtn" onclick="startUpdate()">Update Now</button>
+</div>
+{% endif %}
+<div id="updateCard" style="display:none" class="card">
+  <div class="card-title">Update Log</div>
+  <div class="log-box" id="updateLogBox"></div>
+</div>
+{% from '_module_result.html' import last_update_result %}{{ last_update_result('traccar') }}
+
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px">
+  <div class="card" style="margin-bottom:0">
+    <div class="card-title">Status</div>
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
+      <span style="width:8px;height:8px;border-radius:50%;display:inline-block;background:{% if traccar.get('running') %}var(--green){% else %}var(--red){% endif %}"></span>
+      <span style="font-weight:600">{% if traccar.get('running') %}Running{% else %}Stopped{% endif %}</span>
+      {% if tc_info.version %}<span style="margin-left:auto;font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--text-dim)">Traccar {{ tc_info.version }}</span>{% endif %}
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <button class="btn btn-primary" style="font-size:11px" onclick="control('start')">Start</button>
+      <button class="btn btn-danger" style="font-size:11px" onclick="control('stop')">Stop</button>
+      <button class="btn btn-secondary" style="font-size:11px" onclick="control('restart')">Restart</button>
+      <button class="btn btn-danger" style="font-size:11px;margin-left:auto" onclick="doUninstall()">Remove</button>
+    </div>
+  </div>
+  <div class="card" style="margin-bottom:0">
+    <div class="card-title">Web UI Access</div>
+    {% if tc_info.web_url %}
+    <div style="margin-bottom:10px"><a href="{{ tc_info.web_url }}/" target="_blank" rel="noopener" style="color:var(--cyan);font-family:'JetBrains Mono',monospace;font-size:12px">{{ tc_info.web_url }}/</a></div>
+    {% else %}
+    <div class="note" style="margin-bottom:10px">No domain is set. Set a domain to reach the web UI and to use phone apps. Until then it listens on this box only (127.0.0.1:8082).</div>
+    {% endif %}
+    <div style="font-size:12px;color:var(--text-dim);margin-bottom:4px">Login: <span style="font-family:'JetBrains Mono',monospace;color:var(--text-primary)">{{ tc_info.admin_email }}</span></div>
+    <div style="font-size:12px;color:var(--text-dim);margin-bottom:8px">Password: <span id="pwField" style="font-family:'JetBrains Mono',monospace;color:var(--text-primary)">••••••••</span>
+      <button onclick="togglePw()" style="background:none;border:none;cursor:pointer;color:var(--text-dim);font-size:11px;margin-left:6px">show</button>
+    </div>
+    <div class="note">Add more users in Traccar (Settings &gt; Users).{% if tc_info.oidc %} Administrators can also sign in with Authentik.{% else %} Authentik sign-in is off: it needs an Authentik with a public https address.{% endif %} Self-registration is off.</div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-title">Tracker Brands</div>
+  <p class="note" style="margin-bottom:10px">Tick the brands you use. Only these TCP ports open in the firewall (and must be forwarded by a relay). Phone apps need no port.</p>
+  {% for b in tc_info.catalog %}
+  <label class="brand-row"><input type="checkbox" class="brand-box" value="{{ b.key }}"{% if b.key in tc_info.brands %} checked{% endif %}> {{ b.name }}<span class="port">{{ b.port }}/TCP</span></label>
+  {% endfor %}
+  <div style="margin-top:14px"><button class="btn btn-primary" style="font-size:11px" id="brandBtn" onclick="applyBrands()">Apply</button>
+  <span id="brandMsg" style="margin-left:12px;font-size:12px"></span></div>
+  <div class="card" id="brandLogCard" style="display:none;margin-top:14px;margin-bottom:0"><div class="log-box" id="brandLogBox" style="height:200px"></div></div>
+</div>
+
+{% for c in tc_info.cards %}
+<div class="card">
+  <div class="card-title">{{ c.name }} — set the tracker to</div>
+  <div class="url-row"><span class="url-label">Server</span><span class="url-val">{{ c.server }}</span></div>
+  <div class="url-row"><span class="url-label">Port</span><span class="url-val">{{ c.port }}</span></div>
+  <div class="url-row"><span class="url-label">Protocol</span><span class="url-val">{{ c.protocol }}</span></div>
+  {% if c.sms %}
+  <div class="note" style="margin-top:12px">Teltonika: send this SMS to the tracker. Replace <span style="font-family:'JetBrains Mono',monospace">APN</span> with the APN of your SIM. Keep the two spaces at the start.</div>
+  <div class="sms" id="smsText">{{ c.sms }}</div>
+  <button class="btn btn-secondary" style="font-size:11px" onclick="copySms()">Copy</button>
+  {% endif %}
+  {% if c.setup %}
+  <div class="note" style="margin-top:12px">Queclink: send these by SMS to the tracker. The field order of each command depends on your model and firmware: take it from your model's @Track protocol sheet. The default password is usually the model name in lower case (for example gv500).</div>
+  {% for label, value in c.setup %}
+  <div class="url-row"><span class="url-label">{{ label }}</span><span class="url-val">{{ value }}</span></div>
+  {% endfor %}
+  {% endif %}
+</div>
+{% endfor %}
+
+<div class="card">
+  <div class="card-title">Phone Apps (over HTTPS, no port)</div>
+  {% if tc_info.web_url %}
+  <div class="url-row"><span class="url-label">Traccar Client</span><span class="url-val">{{ tc_info.osmand_url }}</span></div>
+  {% else %}
+  <div class="note">Set a domain first. Phone apps report to <span style="font-family:'JetBrains Mono',monospace">https://&lt;your domain&gt;/osmand</span>.</div>
+  {% endif %}
+  <div class="note" style="margin-top:10px">Add each device in the Traccar web UI first. Use the same <b>device identifier</b> in Traccar Client (its Device identifier setting). Use a long random identifier: anyone who knows an identifier can send positions for that device.</div>
+</div>
+
+<div class="card">
+  <div class="card-title">Container Logs</div>
+  <div style="margin-bottom:10px"><button class="btn btn-secondary" style="font-size:11px" onclick="fetchLogs()">Refresh</button></div>
+  <div class="log-box" id="logBox">Loading...</div>
+</div>
+
+<div class="modal-overlay" id="tc-uninstall-modal">
+<div class="modal">
+<h3>⚠ Uninstall Traccar?</h3>
+<p>This stops and removes the Traccar containers, closes the tracker ports, and removes its Caddy subdomain and Authentik application. Positions and accounts are <b>kept</b> unless you tick the box below. You can deploy again afterwards.</p>
+<label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-primary);margin-bottom:16px;cursor:pointer"><input type="checkbox" id="tc-delete-data"> Also delete all data (positions, devices, accounts)</label>
+<label class="form-label">Admin Password</label>
+<div style="position:relative">
+<input class="form-input" id="tc-uninstall-password" type="password" placeholder="Confirm your password" autocomplete="off" style="padding-right:56px">
+<button type="button" onclick="tcTogglePw()" id="tc-uninstall-reveal" style="position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;color:var(--text-dim);font-size:11px">show</button>
+</div>
+<div class="modal-actions">
+<button type="button" class="btn btn-secondary" id="tc-uninstall-cancel" onclick="document.getElementById('tc-uninstall-modal').classList.remove('open')">Cancel</button>
+<button type="button" class="btn btn-danger" id="tc-uninstall-confirm" onclick="doUninstallTc()">Uninstall</button>
+</div>
+<div id="tc-uninstall-msg" style="margin-top:10px;font-size:12px;color:var(--red)"></div>
+<div id="tc-uninstall-progress" class="uninstall-progress-row" style="display:none;margin-top:10px" aria-live="polite"></div>
+</div>
+</div>
+
+{% endif %}
+</div>
+<script>
+function esc(l){return String(l).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+function pickedBrands(){return Array.from(document.querySelectorAll('.brand-box:checked')).map(function(b){return b.value;});}
+{% if not traccar.get('installed') %}
+let polling = false;
+function startDeploy(){
+  document.getElementById('deployBtn').disabled = true;
+  document.getElementById('logCard').style.display = '';
+  fetch('/api/traccar/deploy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({brands:pickedBrands()}),credentials:'same-origin'})
+    .then(r=>r.json()).then(d=>{
+      if(d.success){ polling=true; poll(); }
+      else{ document.getElementById('deployBtn').disabled=false; alert('Deploy failed: '+(d.error||'unknown')); }
+    });
+}
+function poll(){
+  if(!polling) return;
+  fetch('/api/traccar/deploy-status',{credentials:'same-origin'}).then(r=>r.json()).then(d=>{
+    let box=document.getElementById('logBox');
+    if(box){ box.innerHTML=(d.log||[]).map(l=>'<div>'+esc(l)+'</div>').join(''); box.scrollTop=box.scrollHeight; }
+    if(d.complete){
+      polling=false;
+      let banner=document.createElement('div');
+      banner.style.cssText='margin-top:14px;padding:12px 16px;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.3);border-radius:8px;color:#10b981;font-size:13px;font-weight:600';
+      banner.textContent='✓ Traccar deployed. Reloading…';
+      document.getElementById('logCard').appendChild(banner);
+      setTimeout(()=>location.reload(),2500);
+    }
+    else if(d.error&&!d.running){ polling=false; let e=document.getElementById('deployError'); if(e) e.style.display=''; document.getElementById('deployBtn').disabled=false; }
+    else{ setTimeout(poll,2000); }
+  }).catch(()=>setTimeout(poll,3000));
+}
+{% else %}
+function control(action){
+  fetch('/api/traccar/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:action}),credentials:'same-origin'})
+    .then(r=>r.json()).then(d=>{ if(d.success){ setTimeout(()=>location.reload(),1500); } else{ alert(d.error||'Failed'); } });
+}
+function fetchLogs(){
+  fetch('/api/traccar/logs',{credentials:'same-origin'}).then(r=>r.json()).then(d=>{
+    let box=document.getElementById('logBox');
+    if(box){ box.innerHTML=(d.lines||[]).map(l=>'<div>'+esc(l)+'</div>').join(''); box.scrollTop=box.scrollHeight; }
+  });
+}
+function togglePw(){
+  let f=document.getElementById('pwField');
+  if(!f.textContent.startsWith('•')){ f.textContent='••••••••'; return; }
+  fetch('/api/traccar/credentials',{credentials:'same-origin'}).then(r=>r.json()).then(d=>{ f.textContent=d.password||''; });
+}
+function copySms(){
+  let t=document.getElementById('smsText').textContent;
+  if(navigator.clipboard){ navigator.clipboard.writeText(t); }
+}
+function applyBrands(){
+  let msg=document.getElementById('brandMsg'), btn=document.getElementById('brandBtn');
+  btn.disabled=true; msg.style.color='var(--text-dim)'; msg.textContent='Applying…';
+  fetch('/api/traccar/brands',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({brands:pickedBrands()}),credentials:'same-origin'})
+    .then(r=>r.json()).then(d=>{
+      if(d.started){ document.getElementById('brandLogCard').style.display=''; pollUpdate('brandLogBox'); }
+      else{ btn.disabled=false; msg.style.color='var(--red)'; msg.textContent=d.error||'Failed'; }
+    });
+}
+function doUninstall(){
+  document.getElementById('tc-uninstall-msg').textContent='';
+  document.getElementById('tc-uninstall-password').value='';
+  document.getElementById('tc-delete-data').checked=false;
+  document.getElementById('tc-uninstall-modal').classList.add('open');
+}
+function tcTogglePw(){
+  let i=document.getElementById('tc-uninstall-password'), b=document.getElementById('tc-uninstall-reveal');
+  if(i.type==='password'){ i.type='text'; b.textContent='hide'; } else { i.type='password'; b.textContent='show'; }
+}
+async function doUninstallTc(){
+  var pw=document.getElementById('tc-uninstall-password').value;
+  var msgEl=document.getElementById('tc-uninstall-msg');
+  if(!pw){ msgEl.textContent='Please enter your password'; return; }
+  var progressEl=document.getElementById('tc-uninstall-progress');
+  var cancelBtn=document.getElementById('tc-uninstall-cancel');
+  var confirmBtn=document.getElementById('tc-uninstall-confirm');
+  msgEl.textContent='';
+  progressEl.style.display='flex';
+  progressEl.innerHTML='<span class="uninstall-spinner"></span><span>Uninstalling...</span>';
+  confirmBtn.disabled=true; cancelBtn.disabled=true;
+  try{
+    var r=await fetch('/api/traccar/uninstall',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw,delete_data:document.getElementById('tc-delete-data').checked}),credentials:'same-origin'});
+    var d=await r.json();
+    if(d.success){
+      progressEl.innerHTML='<span class="uninstall-spinner"></span><span>Done. Redirecting...</span>';
+      setTimeout(function(){window.location.href='/marketplace';},800);
+    }else{
+      msgEl.textContent=d.error||'Uninstall failed';
+      progressEl.style.display='none'; progressEl.innerHTML='';
+      confirmBtn.disabled=false; cancelBtn.disabled=false;
+    }
+  }catch(e){
+    msgEl.textContent='Request failed: '+e.message;
+    progressEl.style.display='none'; progressEl.innerHTML='';
+    confirmBtn.disabled=false; cancelBtn.disabled=false;
+  }
+}
+let updatePolling=false;
+function startUpdate(){
+  let btn=document.getElementById('updateBtn');
+  if(btn) btn.disabled=true;
+  document.getElementById('updateCard').style.display='';
+  fetch('/api/traccar/update',{method:'POST',credentials:'same-origin'})
+    .then(r=>r.json()).then(d=>{
+      if(d.started){ pollUpdate('updateLogBox'); }
+      else{ if(btn) btn.disabled=false; alert('Update failed: '+(d.error||'unknown')); }
+    });
+}
+function pollUpdate(boxId){
+  fetch('/api/traccar/update-status',{credentials:'same-origin'}).then(r=>r.json()).then(d=>{
+    let box=document.getElementById(boxId);
+    if(box){ box.innerHTML=(d.log||[]).map(l=>'<div>'+esc(l)+'</div>').join(''); box.scrollTop=box.scrollHeight; }
+    if(d.complete){ setTimeout(()=>location.reload(),2000); }
+    else if(d.error&&!d.running){ let m=document.getElementById('brandMsg'); if(m){ m.style.color='var(--red)'; m.textContent='Failed — see log.'; } let b=document.getElementById('brandBtn'); if(b) b.disabled=false; }
+    else{ setTimeout(function(){pollUpdate(boxId);},2000); }
+  }).catch(()=>setTimeout(function(){pollUpdate(boxId);},3000));
+}
+fetchLogs();
+{% endif %}
+</script>
+{% endblock %}

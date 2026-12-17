@@ -213,6 +213,7 @@ TAK_BUNDLE_DIR = os.path.join(_NONROOT_HOME, 'tak-docker')
 MODULE_DIR_NAMES = (
     'tak-video-restreamer', 'webodm', 'netbird', 'cesium-tiles',
     'TAK-Portal', 'CloudTAK', 'node-red', 'authentik', 'eud-remote-assist',
+    'traccar',   # ops #115: ~/traccar/docker-compose.yml + traccar.xml + backups/
     # ⚠️ **ATLAS MDM, and one entry covers every deployment on the box.**
     # It runs one deployment per agency, and they used to sit side by side as
     # `atlas`, `atlas-corona`, `atlas-redlands` -- siblings, which this list
