@@ -21,8 +21,7 @@ nuc (Rocky 9.9, TAK 5.8 RPM), Thu Dec 10: Guard Dog found a phone with no groups
 ONE unit, takserver.service, that starts every process from one shell line (checked on nuc: LoadState
 not-found for takserver-messaging and takserver-api, loaded for takserver). The .deb (Ubuntu, ARM) has one
 unit per process (checked on test6: loaded). Now systemd is asked first (`systemctl show -p LoadState`):
-only `not-found` skips the per-process restart. infra-TAK #1087 (Mon Dec 14): the groupless heal no
-longer restarts messaging alone on any TAK, so it no longer asks; the API-only restart still does.
+only `not-found` skips the per-process restart, and the mail says the real cause.
 """
 
 import re
@@ -31,7 +30,7 @@ import types
 from pathlib import Path
 
 from test_tak_ldap_recycle import APP, Box, HOUR, T0, _src
-from test_groupless_client_ops1039 import checker, run_until, stuck_named_box, sess
+from test_groupless_client_ops1039 import checker, run_until, stuck_named_box, sess, _alert_ns
 
 GD = Path(__file__).resolve().parent.parent / 'scripts' / 'guarddog'
 
@@ -69,39 +68,37 @@ def test_the_question_is_read_only_and_never_goes_through_sudo_or_a_shell():
     assert 'shell=True' not in src and 'sudo' not in src.replace('no sudo', '')
 
 
-# ── the groupless heal: a clean TAK restart on both (infra-TAK #1087) ───────────────────
-# ops #2065 first sent an alert and restarted nothing on an RPM TAK, because it could not restart messaging
-# alone there. infra-TAK #1087 (ops #2223) never restarts messaging alone (it leaves the other JVMs with
-# stopped Ignite caches): the heal restarts all of TAK cleanly, which works on the RPM's one unit too.
+# ── the proof: an RPM box (no units) ────────────────────────────────────────────────────
 
-def test_rpm_tak_phone_with_no_groups_gets_the_clean_restart_and_no_failed_restart():
-    box = stuck_named_box(rpm=True)
+def test_rpm_tak_phone_with_no_groups_gets_a_true_alert_and_no_failed_restart():
+    box = stuck_named_box(messaging_restart='unavailable')
     tick = checker(box)
-    out = run_until(tick, 'restart')
-    assert 'restart' in out
-    assert box.clean_restarts() == [['systemctl', 'start', 'takserver']]
+    out = run_until(tick, 'alert')
+    assert 'alert' in out
     assert box.messaging_restarts() == [] and box.restarts() == []
-    assert [k for k, _d, _a in box.msg_alerts] == ['restarted']
-    assert not any('could not be restarted' in l or 'runs as one service' in l for l in box.log)
+    assert [k for k, _d, _a in box.msg_alerts] == ['oneunit']
+    assert any('runs as one service' in l for l in box.log)
+    assert not any('could not be restarted' in l for l in box.log)
 
 
-def test_deb_tak_with_the_units_gets_the_same_clean_restart():
+def test_deb_tak_with_the_units_still_gets_only_messaging_restarted():
     box = stuck_named_box(messaging_restart='fixes')
     tick = checker(box)
     out = run_until(tick, 'restart')
     assert 'restart' in out
-    assert box.clean_restarts() == [['systemctl', 'start', 'takserver']]
-    assert box.messaging_restarts() == [] and box.restarts() == []
+    assert box.messaging_restarts() == [['systemctl', 'restart', 'takserver-messaging']]
+    assert box.restarts() == []
     assert [k for k, _d, _a in box.msg_alerts] == ['restarted']
 
 
-def test_rpm_heal_never_tries_a_messaging_restart():
+def test_rpm_heal_goes_straight_to_the_old_full_restart_and_claims_nothing():
     box = stuck_named_box(messaging_restart='unavailable', tak_ldap_ok=False, stuck_cache=())
     box.subs = [s for s in box.subs if s['_cn'] != 'takdev-emu'] + [sess(16, 'takdev-emu', (), unmapped=True)]
     box.request('PgBouncer image swap')
     assert box.recycle() is True
+    assert box.restarts() == [['systemctl', 'restart', 'takserver']]
     assert box.messaging_restarts() == []
-    assert len(box.restarts() + box.clean_restarts()) == 1
+    assert not box.settings.get('tak_messaging_heal', {}).get('restart_epoch')
 
 
 def test_api_only_restart_is_not_due_on_an_rpm_tak_and_still_due_on_a_deb():
@@ -112,9 +109,23 @@ def test_api_only_restart_is_not_due_on_an_rpm_tak_and_still_due_on_a_deb():
     assert deb['_tak_api_restart_due'](st, False, T0) is True
 
 
-def test_the_one_service_alert_is_gone():
-    """infra-TAK #1087: an RPM TAK is healed by the clean restart, so the "runs as one service" mail is gone."""
-    assert "'oneunit'" not in APP and 'runs as one service' not in APP
+# ── the mail ────────────────────────────────────────────────────────────────────────────
+
+def test_the_mail_names_the_true_cause_in_plain_words():
+    sent, settings = [], {'guarddog_alert_email': 'ops@example.org'}
+    ns, clock = _alert_ns(sent, settings)
+    ns['_tak_messaging_alert'](lambda *_: None, 'oneunit', '1 client(s) had no groups: takdev-emu')
+    subj, body = sent[0]
+    assert 'TAK Server needs a restart' in subj and 'box1' in subj
+    assert 'runs as one service' in body and 'did not restart anything' in body
+    assert 'Open the TAK Server page and restart TAK Server' in body
+    assert 'not found' not in body and 'systemctl' not in body and 'takserver-messaging' not in body
+    # at most hourly, like the other alerts that restart nothing
+    ns['_tak_messaging_alert'](lambda *_: None, 'oneunit', 'again')
+    assert len(sent) == 1
+    clock.now += ns['_TAK_MESSAGING_ALERT_GAP_S']
+    ns['_tak_messaging_alert'](lambda *_: None, 'oneunit', 'again')
+    assert len(sent) == 2
 
 
 # ── the boot-time restart in tak-post-start.sh ─────────────────────────────────────────
