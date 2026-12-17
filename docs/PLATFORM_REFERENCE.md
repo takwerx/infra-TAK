@@ -97,6 +97,7 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-01 on the Rocky 9.9 host with firewalld running: `firewall-cmd --reload` leaves a chain that DOCKER-USER jumps to, and the jumps, in place.
 - ✅ verified 2026-12-01 on both: iptables rules are gone after a reboot, and Docker has published its ports before a unit ordered `After=docker.service` runs. The port guard unit ran 3 to 4 s after Docker became active.
 - ✅ verified 2026-12-01 on the Ubuntu 22.04 host: Docker published the Authentik LDAP ports 389 and 636 on IPv4 and on `[::]`, and 9090, 1880 and 8765 on IPv4 only.
+- ✅ verified Dec 16, 2026 on fi-20261216-065912 (Ubuntu 22.04, behind a relay): Docker publishes a port with a DNAT rule in the `nat` table, after the `mangle` PREROUTING chain. The relay CONNMARK (0x990000) is set on the packet before the DNAT. The reply to the container leaves with that mark. Policy rule `fwmark 0x990000/0xff0000 lookup 5959` sends it out `wg0`, and FORWARD drops it. Rule `ip rule add fwmark 0x990000/0xff0000 lookup main suppress_prefixlength 0 priority 5958` sends marked replies by the connected routes (the Docker bridge) and leaves only the default route to table 5959. Traccar 5027 got a Teltonika ack after the rule, and none before it.
 
 ## Docker: `log-opts` in daemon.json reach only containers made after the change (ops #1747)
 
