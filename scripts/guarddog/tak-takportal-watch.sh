@@ -155,14 +155,45 @@ tp_service_running() {
   fi
   [ "$_st" = "running" ]
 }
+# Start one service's container directly (no compose), found by its compose labels like the check.
+# TAK Portal 1.x has no labels: the web service falls back to the container named tak-portal.
+tp_start_service() {
+  local _svc="$1" _cid
+  _cid="$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT}" \
+                      --filter "label=com.docker.compose.service=${_svc}" \
+                      --filter "label=com.docker.compose.oneoff=False" \
+                      --format '{{.ID}}' 2>/dev/null | head -1)"
+  if [ -z "$_cid" ] && [ "$_svc" = "$WEB_SERVICE" ]; then
+    _cid="$(docker ps -a --filter 'name=^tak-portal$' --format '{{.ID}}' 2>/dev/null | head -1)"
+  fi
+  if [ -z "$_cid" ]; then
+    echo "no container for ${_svc}: only docker compose can create it" >> "$RECOVER_LOG"
+    return 1
+  fi
+  docker start "$_cid" >>"$RECOVER_LOG" 2>&1
+}
 tp_recover() {
   : > "$RECOVER_LOG"
   ACTION="docker compose up -d (in $PORTAL_DIR)"
   if [ -f "$PORTAL_DIR/docker-compose.yml" ] && (cd "$PORTAL_DIR" && docker compose up -d >>"$RECOVER_LOG" 2>&1); then
     RESULT="ok"
   else
-    ACTION="docker start tak-portal (compose unavailable — web container only)"
-    if docker start tak-portal >>"$RECOVER_LOG" 2>&1; then RESULT="ok"; else RESULT="FAILED"; fi
+    # ops #2271 (GH #1102): compose failed. The old fallback started `tak-portal` (web) only, and
+    # that returns 0 while the web container already runs, so the worker stayed down. Start each
+    # service that was down by its own container instead, Postgres first. The check below decides ok.
+    ACTION="docker start per stopped service (docker compose up -d failed)"
+    RESULT="ok"
+    for _pass in db rest; do
+      _started=""
+      for _t in $DOWN; do
+        _s="${_t%%(*}"
+        case "$_s" in *postgres*|*-db|db) _kind=db;; *) _kind=rest;; esac
+        [ "$_kind" = "$_pass" ] || continue
+        tp_start_service "$_s" || RESULT="FAILED"
+        _started=1
+      done
+      [ "$_pass" = "db" ] && [ -n "$_started" ] && sleep 5
+    done
   fi
   cat "$RECOVER_LOG" >> /var/log/takguard/restarts.log 2>/dev/null
   # The command returning 0 is not enough: wait, then look at every service that was down.
