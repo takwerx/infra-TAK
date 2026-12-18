@@ -45,6 +45,8 @@ HQ_TALK = (                     # JINGLE BELLE at North Pole HQ, used in turn
     'Workshop is quiet. Every elf is watching the map.',
     'Santa, the naughty list is checked twice. You are good to go.',
     'Sleigh bells are loud and clear on our end.',
+    'Roger that, Santa. Your track is solid on the TAK Server. HQ has you.',
+    'Roger, elves. HQ sees both of you on the TAK Server. Good spacing.',
     'Gingerbread is out of the oven at HQ. Save some room, Santa.',
     'Blitzen reports a tailwind. Enjoy the free speed.',
     'Weather check: light snow and a full moon. Perfect sleigh weather.',
@@ -279,6 +281,7 @@ def main(src, dst):
     chat(t_launch - 20, 'elf1', f'Prep team is moving. First stop {stops[0]["name"]} at {hhmmz(stops[0]["t"])}.')
     chat(t_launch - 60, 'hq', 'Santa, you are cleared for takeoff. Have a good flight.')
     chat(t_launch, 'santa', 'Wheels up from the North Pole.')
+    chat(t_launch + 15, 'hq', 'Roger that, Santa. HQ has got you. Tracking you on the TAK Server.')
     chat(t_launch + 30, 'elf2', 'This is soo tinsel!')
     chat(t_launch + 60, 'elf1', f'Kids: want to ask where Santa is? Call NORAD Tracks Santa at {HOTLINE}.')
     nxt = t_launch + CHAT_EVERY_S
@@ -287,6 +290,7 @@ def main(src, dst):
         if s['kind'] == 'rp':
             chat(t - 300, 'santa', 'Five minutes to the join-up point. Escorts, call when you see me.')
             chat(t, 'escort1', 'JINGLE 1 and 2 have the sleigh. Escort is on.')
+            chat(t + 30, 'hq', 'Roger that. HQ has all three of you on the TAK Server.')
             continue
         while nxt < t:
             n = len(events)
@@ -310,6 +314,7 @@ def main(src, dst):
     chat(t_detach + 60, 'hq', 'Escort, thanks for the help. HQ has Santa from here.')
     chat(t_detach, 'escort1', 'JINGLE flight is detaching. Merry Christmas, Santa.')
     chat(last_stop_t + 60, 'santa', 'Last stop is done. Heading home to the North Pole.')
+    chat(last_stop_t + 90, 'hq', 'Roger that, Santa. We have you on the TAK Server all the way home.')
     chat(t_end - 30, 'hq', 'Welcome home, Santa. Mission complete. Merry Christmas, everyone.')
     chat(t_end - 60, 'santa', 'Sleigh is down at the North Pole. Merry Christmas to all, and to all a good night.')
     events.sort(key=lambda e: e['at_s'])

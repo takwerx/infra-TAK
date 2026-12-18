@@ -74,8 +74,13 @@ drive it. Outbound it reaches only TAK Server (8089, and 8443 to switch its own 
 4. Pick a tempo (1×, 2×, 4×, 10×, or 60× / 600× to rehearse a long scenario). Tempo scales both
    movement and the event timeline.
    A scenario with a `clock` also shows **Start at**: the beginning, **Live** (follow the real UTC
-   clock, refused outside the scenario's window), or a number of hours in. Chat and other events
-   before the start point are skipped, not sent in a burst.
+   clock), or a number of hours in. Chat and other events before the start point are skipped,
+   not sent in a burst.
+   **Live is a timer.** Outside the window, Start schedules the run: the status shows
+   `scheduled` and the open time, and the engine starts it by itself when the window opens
+   (Santa: Dec 24 03:40 UTC). Inside the window it starts at once. The schedule is saved
+   (`scenarios/.schedule-live`) until the window closes, so an engine rebuild, a container
+   restart or a reboot on the night starts Santa again at the right place. **Stop** cancels it.
 5. Start. Pause/Resume freeze and release the simulated clock; Stop sends the deletes.
 
 The **Live** card shows the simulated clock, entities alive, events fired, and per-lane link state

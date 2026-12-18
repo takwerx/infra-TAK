@@ -1055,7 +1055,8 @@ def _run_rebuild(ctx):
     try:
         settings = ctx['load_settings']()
         version = ctx.get('VERSION', 'dev')
-        st, _ = _ctl(settings, 'POST', '/stop', {}, timeout=40)
+        # S-W4: a rebuild keeps a scheduled live run; the new engine picks it up at start
+        st, _ = _ctl(settings, 'POST', '/stop', {'keep_schedule': True}, timeout=40)
         plog('━━━ Step 1/3: Re-staging engine source ━━━')
         healed = _heal_and_reenroll(ctx, plog)      # GH #772: certs folder owned by another user
         settings = ctx['load_settings']()
@@ -1341,7 +1342,11 @@ def register(ctx):
         }
         settings = ctx['load_settings']()
         st, res = _ctl(settings, 'POST', '/run', payload, timeout=90)
-        if st == 200:
+        if st == 200 and res.get('scheduled'):
+            sch = res.get('schedule') or {}
+            _audit(f'run scheduled: {res.get("scenario")} opens={sch.get("opens_at")} lanes={sch.get("channels")} '
+                   f'tempo={payload["tempo"]} start=live{" EXERCISE on real channel(s) " + ", ".join(real) if real else ""}')
+        elif st == 200:
             _audit(f'run started: {res.get("scenario")} lanes={res.get("lanes")} tempo={payload["tempo"]} start={payload["start"]}'
                    f'{" EXERCISE on real channel(s) " + ", ".join(real) if real else ""}')
         return jsonify(res), (200 if st == 200 else (st or 503))

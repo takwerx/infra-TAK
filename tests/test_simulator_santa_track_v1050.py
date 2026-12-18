@@ -289,3 +289,100 @@ def test_a_saved_layout_keeps_phone_and_contact():
     assert santa['contact'] is True and santa['phone'] == '1-877-446-6723'
     assert santa['path']['kind'] == 'track'
     sc.validate(json.loads(json.dumps(lay)))                      # and it loads again
+
+
+# ── S-W4: scheduled live start (the timer) ────────────────────────────────
+def _ts(month, day, hh, mm=0, year=2026):
+    return datetime(year, month, day, hh, mm, tzinfo=timezone.utc).timestamp()
+
+
+def _sched_engine(tmp_path, now, fun_list=('tak_XMAS',)):
+    import threading
+    eng = _engine(tmp_path, list(fun_list) if fun_list is not None else None)
+    if not eng.lane_ids_available():
+        pytest.skip('engine config names certs differently')
+    eng._now = lambda: now[0]
+    eng._sched_thread = threading.current_thread()     # no background loop: the test ticks
+    return eng
+
+
+def test_live_start_while_closed_is_scheduled_and_saved(tmp_path):
+    now = [_ts(12, 1, 12)]
+    eng = _sched_engine(tmp_path, now)
+    res = eng.start_run(_payload(start='live'))
+    assert res['scheduled'] and not res['started'] and eng.run is None
+    assert res['schedule']['opens_at'] == '2026-12-24 03:40 UTC'
+    assert res['schedule']['channels'] == ['tak_XMAS']
+    path = tmp_path / 'scen' / core.SCHEDULE_FILE
+    assert path.is_file() and (path.stat().st_mode & 0o777) == 0o600
+    assert eng.status()['state'] == 'scheduled'
+    assert eng.schedule_tick() == 'waiting'
+    assert [s['name'] for s in eng.list_scenarios() if s['name'].startswith('.')] == []
+
+
+def test_schedule_starts_the_run_at_the_live_offset_and_stop_cancels_it(tmp_path):
+    now = [_ts(12, 1, 12)]
+    eng = _sched_engine(tmp_path, now)
+    eng.start_run(_payload(start='live'))
+    now[0] = _ts(12, 24, 5, 40)                         # two hours into the window
+    assert eng.schedule_tick() == 'started'
+    try:
+        assert eng.run.state == 'running' and 7100 < eng.run.sim_t < 7300
+        assert eng.schedule_tick() == 'running'         # never a second run
+    finally:
+        assert eng.stop()
+    assert eng._schedule is None and not (tmp_path / 'scen' / core.SCHEDULE_FILE).exists()
+    assert eng.schedule_tick() == 'none'                # operator Stop: it does not come back
+
+
+def test_rebuild_stop_keeps_the_schedule_and_a_new_engine_picks_it_up(tmp_path):
+    now = [_ts(12, 20, 8)]
+    eng = _sched_engine(tmp_path, now)
+    eng.start_run(_payload(start='live'))
+    eng.stop(keep_schedule=True)                        # the console's rebuild
+    assert eng._schedule is not None
+    eng2 = core.Engine(eng.cfg)                         # the engine after a restart or reboot
+    import threading
+    eng2._now = lambda: now[0]
+    eng2._sched_thread = threading.current_thread()
+    assert eng2.resume_schedule() and eng2.status()['state'] == 'scheduled'
+    now[0] = _ts(12, 26, 0)                             # window over while the engine was down
+    eng3 = core.Engine(eng.cfg)
+    eng3._now = lambda: now[0]
+    eng3._sched_thread = threading.current_thread()
+    assert not eng3.resume_schedule()
+    assert not (tmp_path / 'scen' / core.SCHEDULE_FILE).exists()
+
+
+def test_schedule_is_dropped_when_the_window_closes(tmp_path):
+    now = [_ts(12, 1, 12)]
+    eng = _sched_engine(tmp_path, now)
+    eng.start_run(_payload(start='live'))
+    now[0] = _ts(12, 25, 23)                            # 34.5 h trip: closed by now
+    assert eng.schedule_tick() == 'closed' and eng.status()['state'] == 'idle'
+
+
+def test_live_start_inside_the_window_runs_now_and_keeps_the_schedule(tmp_path):
+    now = [_ts(12, 24, 4, 40)]
+    eng = _sched_engine(tmp_path, now)
+    res = eng.start_run(_payload(start='live'))
+    try:
+        assert res['started'] and res['schedule']['open']
+        assert 3500 < eng.run.sim_t < 3700
+    finally:
+        eng.stop()
+
+
+def test_a_schedule_is_checked_like_a_start(tmp_path):
+    # a real channel without the typed confirmation is refused at arm time, not on Dec 24
+    now = [_ts(12, 1, 12)]
+    eng = _sched_engine(tmp_path, now, fun_list=None)
+    with pytest.raises(sc.ScenarioError):
+        eng.start_run(_payload(start='live'))
+    assert eng._schedule is None and not (tmp_path / 'scen' / core.SCHEDULE_FILE).exists()
+
+
+def test_rebuild_passes_keep_schedule_and_operator_stop_does_not():
+    src = open(os.path.join(ROOT, 'modules', 'simulator.py')).read()
+    assert "'/stop', {'keep_schedule': True}" in src
+    assert "_passthrough('/stop', 'stop')" in src and "_ctl(settings, 'POST', path, {}" in src
