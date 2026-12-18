@@ -18,7 +18,7 @@ import path from 'node:path';
 import { randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import {
     compile, normalizeFn, ValidationError, rateMs, parseCron, cronMatch, wantsWarm, warmBudgetMb, planEviction,
-    parseLogLines, newLogLines, logSinceSecs, parseSubnet, inSubnet, KEEPWARM_MS, MAX_CONCURRENT, REPO, hookRoute, HOOK_MAX_BODY, HOOK_SECRET_RE,
+    parseLogLines, newLogLines, logSinceSecs, parseSubnet, inSubnet, KEEPWARM_MS, MAX_CONCURRENT, LONG_MAX_CONCURRENT, LONG_RUN_SEC, isLongRun, makeGate, REPO, hookRoute, HOOK_MAX_BODY, HOOK_SECRET_RE,
     sqsReplay, sqsSnapshot, sqsBytes, SQS_MAX_PER_LAYER, SQS_MAX_DEAD, SQS_MAX_BYTES,
     hookResponse, hookEventHeaders, hookCookie, HOOK_FIXED_HEADERS, sigv4Verify, parseState, serializeState, STATE_FORMAT,
 } from './lib.mjs';
@@ -117,10 +117,9 @@ const running = new Set();  // FunctionName of scheduled runs in flight (skip-if
 let WARM_BUDGET_MB = 0;
 try { WARM_BUDGET_MB = warmBudgetMb(fs.readFileSync('/proc/meminfo', 'utf8')); } catch { /* no warm */ }
 
-// ---- global concurrency gate ----
-let active = 0; const waiters = [];
-async function gate() { if (active < MAX_CONCURRENT) { active++; return; } await new Promise((r) => waiters.push(r)); active++; }
-function ungate() { active--; const w = waiters.shift(); if (w) w(); }
+// ---- concurrency gate: MAX_CONCURRENT slots; at most LONG_MAX_CONCURRENT of them for long runs ----
+// Long runs (Timeout of LONG_RUN_SEC or more) can never take the last slot, so a short ETL always has one (ops #2370).
+const gate = makeGate(MAX_CONCURRENT, LONG_MAX_CONCURRENT);
 
 // ---- the broker: one JSON request per connection, half-close, read to EOF ----
 function brokerOnce(req, timeoutMs) {
@@ -264,7 +263,8 @@ async function invokeNow(fnName, payload, type) {
     const s = Object.values(stacks).find((x) => x.fn.FunctionName === fnName);
     if (!s) { const e = new Error(`Function not found: ${fnName}`); e.code = 404; throw e; }
     const fn = s.fn, t0 = Date.now(), st = (status[fnName] ||= { runs: 0, errors: 0, skipped: 0, streak: 0 });
-    await gate();
+    const long = isLongRun(fn);
+    await gate.acquire(long);
     let c = warm[fnName], cold = false, result, err;
     try {
         if (c) { clearTimeout(c.idle); delete warm[fnName]; }
@@ -282,7 +282,7 @@ async function invokeNow(fnName, payload, type) {
     if (result) { try { const j = JSON.parse(result.toString()); if (j && j.errorType) fnError = `${j.errorType}: ${j.errorMessage}`; } catch { /* non-JSON */ } }
     // a timed-out or failed container is never reused
     if (c && (err || !keepWarm(fn, c))) await stopContainer(c);
-    ungate();
+    gate.release(long);
     // `streak` = consecutive failed runs; Guard Dog alerts on it (one bad run is weather, five is a broken layer)
     st.runs++;
     if (err || fnError) { st.errors++; st.streak = (st.streak || 0) + 1; st.failing_since ||= new Date(t0).toISOString(); }
@@ -538,7 +538,8 @@ const fromEtlNet = (addr) => etlNets.some((n) => inSubnet(addr, n));
 
 function statusDoc() {
     return { hooks: { secret: HOOK_SECRET_RE.test(HOOK_SECRET), layers: Object.values(stacks).filter((s) => s.fn.Webhook).length },
-        active, queued: waiters.length, max_concurrent: MAX_CONCURRENT, keepwarm_sec: KEEPWARM_MS / 1000, warm_budget_mb: WARM_BUDGET_MB,
+        active: gate.active, queued: gate.queued, max_concurrent: MAX_CONCURRENT,
+        long_active: gate.longActive, long_queued: gate.longQueued, long_max_concurrent: LONG_MAX_CONCURRENT, long_run_min_sec: LONG_RUN_SEC, keepwarm_sec: KEEPWARM_MS / 1000, warm_budget_mb: WARM_BUDGET_MB,
         functions: Object.values(stacks).map((s) => ({ name: s.fn.FunctionName, image: s.fn.Image, schedule: s.fn.Schedule, outgoing: s.fn.Outgoing,
             webhook: s.fn.Webhook, warm: Boolean(warm[s.fn.FunctionName]), outgoing_backlog: queues[s.fn.FunctionName]?.q.length || 0,
             dead_letters: queues[s.fn.FunctionName]?.dead.length || 0, ...(status[s.fn.FunctionName] || { runs: 0, errors: 0, skipped: 0 }) })) };
@@ -657,7 +658,7 @@ async function main() {
             .listen(443, () => log('etl-shim TLS on :443 (SQS QueueUrl host)'));
     }
     http.createServer(apiHandler).listen(PORT, () => {
-        log(`etl-shim on :${PORT} api=${ETL_API} max=${MAX_CONCURRENT} keepwarm=${KEEPWARM_MS / 1000}s warm_budget=${WARM_BUDGET_MB}MiB broker=${BROKER_SOCK}`);
+        log(`etl-shim on :${PORT} api=${ETL_API} max=${MAX_CONCURRENT} long_max=${LONG_MAX_CONCURRENT} (timeout ${LONG_RUN_SEC}s or more) keepwarm=${KEEPWARM_MS / 1000}s warm_budget=${WARM_BUDGET_MB}MiB broker=${BROKER_SOCK}`);
         Object.keys(stacks).forEach(arm);
         Object.keys(queues).forEach(pump);           // redeliver what a previous shim had queued
     });
