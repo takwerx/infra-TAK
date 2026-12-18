@@ -31,6 +31,10 @@ def check(scen, plan):
         stops.setdefault(s['name'], (s['lat'], s['lon']))
     name_of = {v.upper(): k for k, v in B.US_STATES.items()}
     kind_of = {x['name']: x['kind'] for x in plan['stops']}
+    for _, _, chain in B.CANADA:                 # the builder's provinces and territories
+        for n, la, lo in chain:
+            stops[n] = (la, lo)
+            kind_of[n] = 'state'
     for k, v in B.DISPLAY.items():
         if v:
             name_of.setdefault(v.upper(), k)

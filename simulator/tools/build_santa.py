@@ -23,9 +23,35 @@ from datetime import datetime, timezone
 # Not 90°: flat maps (ATAK, CloudTAK) stop near 85°, and a unit at the pole is drawn nowhere
 POLE = (84.5, 0.0)
 KEEP_KINDS = ('country', 'state', 'rp')
-# The plan visits Canada (one stop, New Brunswick) between the Caribbean and Mexico: Santa flew
-# north to Canada and back down to Panama. It belongs with New England, between Maine and Vermont.
-MOVE_BETWEEN = {'Canada': ('ME', 'VT')}
+# The plan has one stop for all of Canada (New Brunswick, timed between the Caribbean and
+# Mexico). It is replaced by the 13 provinces and territories, at their capitals, each put
+# between the two US states of its time zone it fits between (AJ, test12 Dec 18).
+CANADA = (   # (after, before, [(name, lat, lon), ...])
+    ('ME', 'VT', [('New Brunswick', 45.9636, -66.6431), ('Prince Edward Island', 46.2382, -63.1311),
+                  ('Nova Scotia', 44.6488, -63.5752), ('Newfoundland and Labrador', 47.5615, -52.7126),
+                  ('Nunavut', 63.7467, -68.5170), ('Quebec', 46.8139, -71.2080)]),
+    ('NY', 'NJ', [('Ontario', 45.4215, -75.6972)]),
+    ('MN', 'ND', [('Manitoba', 49.8951, -97.1384), ('Saskatchewan', 50.4452, -104.6189)]),
+    ('MT', 'ID', [('Alberta', 53.5461, -113.4938), ('Northwest Territories', 62.4540, -114.3718)]),
+    ('WA', 'OR', [('British Columbia', 48.4284, -123.3656)]),
+    ('CA', 'AK', [('Yukon', 60.7212, -135.0568)]),
+)
+CANADA_NAMES = {n for _, _, chain in CANADA for n, _, _ in chain}
+
+
+def add_canada(stops):
+    """Drop the plan's single 'Canada' stop; add the provinces and territories, spread
+    evenly in time between their two US neighbours (smooth() then re-times them by distance)."""
+    out = [x for x in stops if x['name'] != 'Canada']
+    byname = {x['name']: x for x in out}
+    for after, before, chain in CANADA:
+        if after not in byname or before not in byname:
+            continue
+        ta, tb = byname[after]['t'], byname[before]['t']
+        for i, (name, lat, lon) in enumerate(chain, 1):
+            out.append({'name': name, 'kind': 'state', 'lat': lat, 'lon': lon,
+                        't': ta + (tb - ta) * i / (len(chain) + 1)})
+    return sorted(out, key=lambda x: x['t'])
 SMOOTH_BLOCK_S = int(os.environ.get('SANTA_SMOOTH_BLOCK_S', 2 * 3600))   # see smooth()
 ELF_PREP_LEAD_S = 3600          # LITTLE DRUMMER BOY (prep elf) flies 60:00 ahead of Santa
 ELF_LZ_LEAD_S = 3510            # TREE SKIRT (landing elf) flies 58:30 ahead
@@ -77,7 +103,7 @@ DISPLAY = {
     'Dominican Rep.': 'the Dominican Republic', 'Eq. Guinea': 'Equatorial Guinea',
     'Marshall Is.': 'the Marshall Islands', 'S. Sudan': 'South Sudan', 'Solomon Is.': 'the Solomon Islands',
     'St. Kitts and Nevis': 'Saint Kitts and Nevis', 'St. Vin. and Gren.': 'Saint Vincent and the Grenadines',
-    'Bahamas': 'the Bahamas', 'N. Cyprus': None, 'Somaliland': None,
+    'Bahamas': 'the Bahamas', 'Northwest Territories': 'the Northwest Territories', 'N. Cyprus': None, 'Somaliland': None,
 }
 
 
@@ -301,18 +327,13 @@ def main(src, dst):
 
     stops = sorted((s for s in plan['stops'] if s['kind'] in KEEP_KINDS), key=lambda s: s['t'])
     stops, shift_from, shift = retime(stops, m['t0'])
-    for name, (before, after) in MOVE_BETWEEN.items():
-        byname = {x['name']: x for x in stops}
-        if name in byname and before in byname and after in byname:
-            byname[name] = dict(byname[name], t=(byname[before]['t'] + byname[after]['t']) / 2)
-            stops = sorted((byname[x['name']] if x['name'] == name else x for x in stops), key=lambda x: x['t'])
-            print(f'moved {name} between {before} and {after}')
+    stops = add_canada(stops)
     stops = smooth(stops, SMOOTH_BLOCK_S)
 
     def shifted_meta(key):           # a plan time after the splice point moves with the stops
         t = m[key]
         return t + shift if shift_from is not None and t >= shift_from else t
-    dropped = len(plan['stops']) - len(stops)
+    dropped = sum(1 for x in plan['stops'] if x['kind'] not in KEEP_KINDS)
     t_launch, t_end = rel(m['t_launch']), rel(shifted_meta('t_end'))
 
     # ── Santa's track: Pole → stops → Pole ──
@@ -468,6 +489,9 @@ def main(src, dst):
         who, text = DELIVERY_TALK[k % len(DELIVERY_TALK)]
         chat(t, who, text.format(places=join_places([show(n) for _, n in g])))
         said_at = t
+    t_ca = next((vt for vt, n in visit_t if n in CANADA_NAMES), None)
+    if t_ca is not None:
+        chat(t_ca - 60, 'hq', 'Santa is over Canada. Hello and bonjour to all the kids in Canada!')
     # the Atlantic: the first long leg from Africa west to the Americas
     for i, (a, b) in enumerate(zip(pts, pts[1:])):
         if a[2] > -26 and b[2] < -32 and abs(a[1]) < 60:
