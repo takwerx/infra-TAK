@@ -16,6 +16,7 @@ US leg; chat to All Chat Rooms. Standard library only:
 """
 import json
 import math
+import os
 import sys
 from datetime import datetime, timezone
 
@@ -25,6 +26,7 @@ KEEP_KINDS = ('country', 'state', 'rp')
 # The plan visits Canada (one stop, New Brunswick) between the Caribbean and Mexico: Santa flew
 # north to Canada and back down to Panama. It belongs with New England, between Maine and Vermont.
 MOVE_BETWEEN = {'Canada': ('ME', 'VT')}
+SMOOTH_BLOCK_S = int(os.environ.get('SANTA_SMOOTH_BLOCK_S', 2 * 3600))   # see smooth()
 ELF_PREP_LEAD_S = 3600          # LITTLE DRUMMER BOY (prep elf) flies 60:00 ahead of Santa
 ELF_LZ_LEAD_S = 3510            # TREE SKIRT (landing elf) flies 58:30 ahead
 ESCORT_OFFSET_DEG = 0.06        # escorts sit about 6–7 km either side of Santa
@@ -186,6 +188,37 @@ def retime(stops, plan_t0):
     return rest[:i + 1] + placed + after, b['t'], shift
 
 
+def smooth(stops, block_s):
+    """Even out Santa's speed. The plan flies about 630 m/s between close stops and up to
+    5 km/s on long legs, so on the map he goes slow, fast, slow, fast. Anchor stops keep
+    their time: the first, the last, the escort join-up (rp) and the first stop of each
+    `block_s` of the trip. Between two anchors the stops are re-timed by distance, so the
+    speed is the same for the whole block and each stop moves less than one block."""
+    if len(stops) < 3:
+        return stops
+    t_first = stops[0]['t']
+    anchors, next_block = {0, len(stops) - 1}, t_first
+    for i, st in enumerate(stops):
+        if st['kind'] == 'rp':
+            anchors.add(i)
+        if st['t'] >= next_block:
+            anchors.add(i)
+            next_block = st['t'] + block_s
+    anchors = sorted(anchors)
+    out = [dict(st) for st in stops]
+    for i, j in zip(anchors, anchors[1:]):
+        legs = [gc_m((stops[k]['lat'], stops[k]['lon']), (stops[k + 1]['lat'], stops[k + 1]['lon']))
+                for k in range(i, j)]
+        total = sum(legs)
+        if total <= 0:
+            continue
+        span, run = stops[j]['t'] - stops[i]['t'], 0.0
+        for k in range(i + 1, j):
+            run += legs[k - i - 1]
+            out[k]['t'] = stops[i]['t'] + span * run / total
+    return out
+
+
 def hhmmz(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).strftime('%H%MZ')
 
@@ -211,6 +244,7 @@ def main(src, dst):
             byname[name] = dict(byname[name], t=(byname[before]['t'] + byname[after]['t']) / 2)
             stops = sorted((byname[x['name']] if x['name'] == name else x for x in stops), key=lambda x: x['t'])
             print(f'moved {name} between {before} and {after}')
+    stops = smooth(stops, SMOOTH_BLOCK_S)
 
     def shifted_meta(key):           # a plan time after the splice point moves with the stops
         t = m[key]

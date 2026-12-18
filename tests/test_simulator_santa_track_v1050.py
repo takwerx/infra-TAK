@@ -399,3 +399,14 @@ def test_santa_does_not_fly_from_the_caribbean_to_canada_and_back():
     # after the join-up off Cape Cod, Santa never goes back south of 25° N until the US is done
     after = [p for p in pts if t_rp <= p[0] <= t_canada]
     assert min(p[1] for p in after) > 40
+
+
+def test_santa_speed_is_smooth_not_slow_fast_slow_fast():
+    # test12 Dec 18 (AJ): the plan flew ~630 m/s between close stops and up to 5 km/s on long
+    # legs, 48 times a jump of more than 1.5x from one leg to the next. smooth() evens it out.
+    d = json.load(open(SANTA))
+    pts = next(e for e in d['entities'] if e['id'] == 'santa')['path']['points']
+    v = [geo.gc_distance_m(a[1], a[2], b[1], b[2]) / (b[0] - a[0])
+         for a, b in zip(pts, pts[1:]) if b[0] > a[0] and a[1] != 84.5 and b[1] != 84.5]
+    jumps = sum(1 for a, b in zip(v, v[1:]) if min(a, b) > 10 and max(a, b) / min(a, b) > 1.5)
+    assert jumps <= 10 and max(v) < 5200
