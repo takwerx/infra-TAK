@@ -202,3 +202,67 @@ def test_phone_is_checked():
     d['entities'][0]['phone'] = '555-0100; rm -rf'
     with pytest.raises(sc.ScenarioError):
         sc.validate(d)
+
+
+# ── fun channels: no EX-, no EXERCISE label, no typed confirm (console-written list only) ──
+from simulator.engine import cot  # noqa: E402
+from simulator.engine.lane import Lane  # noqa: E402
+
+
+def test_strip_exercise_remark():
+    x = cot.pli_event('u', 'a-f-G-U-C', 'SANTA', 1, 2, 0, 0, 0, 'Red', 'Team Lead', 60, remarks='Ho ho ho')
+    assert 'EXERCISE' in x
+    y = cot.strip_exercise_remark(x)
+    assert 'EXERCISE' not in y and '<remarks>Ho ho ho</remarks>' in y
+    bare = cot.strip_exercise_remark(cot.pli_event('u', 'a-f-G-U-C', 'S', 1, 2, 0, 0, 0, 'Red', 'Team Lead', 60))
+    assert 'EXERCISE' not in bare
+
+
+def test_fun_lane_strips_and_an_exercise_lane_never_does():
+    fun = Lane('1', 'tak_XMAS', 'c', 'ca', 'h', dry_run=True, fun=True)
+    assert fun.fun
+    real = Lane('1', 'tak_OPS', 'c', 'ca', 'h', dry_run=True, exercise=True, fun=True)
+    assert not real.fun                      # exercise wins: a real channel keeps its labels
+
+
+def _engine(tmp_path, fun_list=None, lanes=None):
+    certs = tmp_path / 'certs'
+    certs.mkdir()
+    (certs / 'lane-1.pem').write_text('x')
+    (certs / 'lanes.json').write_text(json.dumps(lanes or {'1': 'tak_XMAS'}))
+    if fun_list is not None:
+        (certs / 'fun_channels.json').write_text(json.dumps(fun_list))
+    scen = tmp_path / 'scen'
+    scen.mkdir()
+    (scen / 'santa-tracker.json').write_text(open(SANTA).read())
+    cfg = core.config_from_env({'SIM_CERT_DIR': str(certs), 'SIM_SCENARIO_DIR': str(scen),
+                                'SIM_DRY_RUN': '1', 'SIM_TAK_HOST': 'h'})
+    return core.Engine(cfg)
+
+
+def _payload(**kw):
+    p = {'scenario': 'santa-tracker', 'center': {'lat': 0, 'lon': 0}, 'tempo': 600, 'start': 3600,
+         'lanes': {'1': {'channel': 'tak_XMAS'}}}
+    p.update(kw)
+    return p
+
+
+def test_engine_fun_channel_needs_no_confirm_and_has_no_ex_prefix(tmp_path):
+    eng = _engine(tmp_path, ['tak_XMAS'])
+    if not eng.lane_ids_available():
+        pytest.skip('engine config names certs differently')
+    res = eng.start_run(_payload())
+    try:
+        assert res['started'] and res['exercise'] == {'1': False}
+        ln = eng.run.lanes['1']
+        assert ln.fun and eng.run._callsign('1', 'SANTA') == 'SANTA'
+    finally:
+        eng.stop()
+
+
+def test_engine_without_the_list_still_guards_the_channel(tmp_path):
+    eng = _engine(tmp_path, None)
+    if not eng.lane_ids_available():
+        pytest.skip('engine config names certs differently')
+    with pytest.raises(sc.ScenarioError):
+        eng.start_run(_payload())            # no typed confirmation: refused, as before

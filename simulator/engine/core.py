@@ -34,6 +34,7 @@ from .lane import Lane
 from .sim import Run, _plain
 
 LANE_FILE_RE = re.compile(r'lane-([A-Za-z0-9][A-Za-z0-9_-]{0,15})\.pem')
+FUN_FILE = 'fun_channels.json'     # [channel, …] an admin marked "fun" on the console (Santa Tracker)
 LANES_FILE = 'lanes.json'          # {lane_id: channel}, written by the console next to the certs
 
 # The director's empty session (W9 /live): no entities, no timeline — units arrive by /cmd.
@@ -118,6 +119,21 @@ class Engine:
         avail = set(self.lane_ids_available())
         return {str(k): {'channel': v} for k, v in m.items()
                 if str(k) in avail and isinstance(v, str) and sc.CHANNEL_RE.fullmatch(v)}
+
+    def fun_channels(self):
+        """`/certs/fun_channels.json`: channels an admin marked "fun" on the console (for
+        example XMAS for the Santa Tracker). On them a run acts as on the simulation channel:
+        no typed confirmation, no EX- prefix, and no EXERCISE label. Only the console writes
+        the file (next to lanes.json), so a request cannot add to it."""
+        try:
+            with open(os.path.join(self.cfg['cert_dir'], FUN_FILE), 'rb') as f:
+                v = json.loads(f.read().decode('utf-8'))
+        except (OSError, ValueError):
+            return set()
+        if not isinstance(v, list):
+            return set()
+        return {c for c in v if isinstance(c, str) and sc.CHANNEL_RE.fullmatch(c)
+                and c != self.cfg['default_channel']}
 
     # ── scenarios ─────────────────────────────────────────────────────────
     def list_scenarios(self):
@@ -278,11 +294,13 @@ class Engine:
             # The simulation channel is engine configuration, not a request field: the body's
             # default_channel (kept for the console's compatibility) is ignored.
             default_channel = self.cfg['default_channel']
+            fun = self.fun_channels()
             # Isolation policy, enforced here so every front end (console page, CloudTAK
             # plugin, curl) meets the same gate: a lane on anything but the simulation
             # channel needs the channel names typed back, exactly (W9).
             real = sorted({spec['channel'] for lid, spec in params['lanes'].items()
-                           if lid in needed and spec['channel'] != default_channel})
+                           if lid in needed and spec['channel'] != default_channel
+                           and spec['channel'] not in fun})
             if real and params['confirm_exercise'] != ', '.join(real):
                 raise sc.ScenarioError([f'run.confirm_exercise: sending on a real channel needs the typed '
                                         f'confirmation {", ".join(real)!r}'])
@@ -291,13 +309,17 @@ class Engine:
             for lid, spec in params['lanes'].items():
                 if lid not in needed:
                     continue
-                exercise = bool(spec['exercise'] or params['exercise']
-                                or spec['channel'] != default_channel)
+                if spec['channel'] in fun:
+                    exercise = bool(spec['exercise'])
+                else:
+                    exercise = bool(spec['exercise'] or params['exercise']
+                                    or spec['channel'] != default_channel)
                 lanes[lid] = Lane(lid, spec['channel'], self._lane_cert(lid), self.cfg['ca_file'],
                                   self.cfg['tak_host'], self.cfg['tak_port'], self.cfg['tak_api_port'],
-                                  exercise=exercise, log=self.log, dry_run=self.cfg['dry_run'])
+                                  exercise=exercise, log=self.log, dry_run=self.cfg['dry_run'],
+                                  fun=spec['channel'] in fun)
             lane_text = ', '.join(
-                '%s->%s%s' % (k, v.channel, ' (EXERCISE)' if v.exercise else '')
+                '%s->%s%s' % (k, v.channel, ' (EXERCISE)' if v.exercise else (' (fun)' if v.fun else ''))
                 for k, v in lanes.items())
             self.log(f'{"live session" if live else "run"} request: scenario={doc["name"]} '
                      f'center={params["center"][0]:.5f},{params["center"][1]:.5f} '

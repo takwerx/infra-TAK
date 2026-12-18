@@ -67,6 +67,10 @@ drive it. Outbound it reaches only TAK Server (8089, and 8443 to switch its own 
    Every preset is built from offsets around that center, so it runs anywhere.
 3. Assign each lane the scenario uses to a channel. `simulation` is preselected, unless the
    scenario names its own channel (`channel`) and that channel exists: then that one is.
+   Under the dropdown, **Fun channel** (shown for any channel but `simulation`) marks that
+   channel as a fun one, for example XMAS for the Santa Tracker. On a fun channel units show
+   as they are: no `EX-` prefix, no EXERCISE label, and no typed confirmation. Only an admin on
+   this page can mark one; leave every real operations channel unmarked.
 4. Pick a tempo (1×, 2×, 4×, 10×, or 60× / 600× to rehearse a long scenario). Tempo scales both
    movement and the event timeline.
    A scenario with a `clock` also shows **Start at**: the beginning, **Live** (follow the real UTC

@@ -56,7 +56,7 @@ SIM_MAX_UPLOAD_BYTES = 1_000_000
 SIM_SETTINGS_KEYS = ['simulator_enabled', 'simulator_control_token', 'simulator_lanes',
                      'simulator_default_channel', 'simulator_version',
                      'simulator_auto_rebuild_version', 'simulator_auto_rebuild_tries',
-                     'simulator_publish_password']
+                     'simulator_publish_password', 'simulator_fun_channels']
 
 _LANE_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 _CHANNEL_RE = re.compile(r'tak_[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}')
@@ -421,6 +421,15 @@ def _owner_fix_hint():
             f'server, then try again')
 
 
+def _fun_channels(settings):
+    """Channels an admin marked "fun" (Santa Tracker, PLAN v10.5.0): a run there acts as on
+    the simulation channel — no typed confirmation, no EX- prefix, no EXERCISE label. Same
+    name rules as a lane; never the simulation channel itself, never an admin group."""
+    return sorted({c for c in (settings.get('simulator_fun_channels') or [])
+                   if isinstance(c, str) and _CHANNEL_RE.fullmatch(c) and not _is_admin_group(c)
+                   and c != SIM_DEFAULT_CHANNEL})
+
+
 def _write_lanes_json(settings):
     """`~/tak-simulator/certs/lanes.json` = {lane_id: channel} for the engine (W9): it
     defaults `/live` and a lane-less `/run` to every enrolled lane on its recorded channel.
@@ -430,7 +439,13 @@ def _write_lanes_json(settings):
         return
     m = {str(r['id']): r['channel'] for r in (settings.get('simulator_lanes') or [])
          if r.get('id') and r.get('channel')}
-    path = os.path.join(d, 'lanes.json')
+    _write_cert_json(d, 'lanes.json', m)
+    # the engine's fun-channel list lives beside it and is rewritten with it (one writer)
+    _write_cert_json(d, 'fun_channels.json', _fun_channels(settings))
+
+
+def _write_cert_json(d, name, obj):
+    path = os.path.join(d, name)
     tmp = f'{path}.tmp'
     try:
         # A leftover tmp the console cannot open for writing (another user's file) is removed
@@ -440,7 +455,7 @@ def _write_lanes_json(settings):
         except FileNotFoundError:
             pass
         with open(tmp, 'w') as f:
-            json.dump(m, f)
+            json.dump(obj, f)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except PermissionError as e:
@@ -1137,11 +1152,38 @@ def register(ctx):
         if st != 200:
             return jsonify({'channels': [], 'error': f'Authentik HTTP {st}'}), 502
         out = []
+        fun = set(_fun_channels(settings))
         for g in (res or {}).get('results', []):
             n = g.get('name') or ''
             if n.startswith('tak_') and not _is_admin_group(n) and _CHANNEL_RE.fullmatch(n):
-                out.append({'name': n, 'channel': n[4:], 'is_simulation': n == SIM_DEFAULT_CHANNEL})
-        return jsonify({'channels': out, 'default': SIM_DEFAULT_CHANNEL})
+                out.append({'name': n, 'channel': n[4:], 'is_simulation': n == SIM_DEFAULT_CHANNEL,
+                            'is_fun': n in fun})
+        return jsonify({'channels': out, 'default': SIM_DEFAULT_CHANNEL, 'fun': sorted(fun)})
+
+    def fun_channels_view():
+        """GET/POST the fun-channel list (admin on the console only; the engine reads the file
+        the console writes, so a CloudTAK request cannot change it)."""
+        settings = ctx['load_settings']()
+        if request.method == 'GET':
+            return jsonify({'fun': _fun_channels(settings)})
+        data = request.get_json(silent=True) or {}
+        want = data.get('fun')
+        if not isinstance(want, list) or len(want) > 50:
+            return jsonify({'error': 'fun must be a list of channels'}), 400
+        for c in want:
+            if (not isinstance(c, str) or not _CHANNEL_RE.fullmatch(c) or _is_admin_group(c)
+                    or c == SIM_DEFAULT_CHANNEL):
+                return jsonify({'error': f'not a channel that can be fun: {str(c)[:64]!r}'}), 400
+        before = _fun_channels(settings)
+        settings['simulator_fun_channels'] = sorted(set(want))
+        ctx['save_settings'](settings)
+        try:
+            _write_lanes_json(settings)
+        except RuntimeError as e:
+            return jsonify({'error': str(e)}), 500
+        after = _fun_channels(settings)
+        _audit(f'fun channels {before} -> {after} (no EX- prefix, no EXERCISE label, no typed confirmation)')
+        return jsonify({'fun': after})
 
     def scenarios_view():
         sc = _scenario_mod()
@@ -1222,7 +1264,8 @@ def register(ctx):
         for lid, ch in lanes_in.items():
             if not _LANE_ID_RE.fullmatch(str(lid)) or not isinstance(ch, str) or not _CHANNEL_RE.fullmatch(ch) or _is_admin_group(ch):
                 return jsonify({'error': f'bad lane assignment {lid!r}'}), 400
-        real = sorted({ch for ch in lanes_in.values() if ch != SIM_DEFAULT_CHANNEL})
+        fun = set(_fun_channels(ctx['load_settings']()))
+        real = sorted({ch for ch in lanes_in.values() if ch != SIM_DEFAULT_CHANNEL and ch not in fun})
         typed = ''
         if real:
             typed = str(data.get('confirm_exercise') or '').strip()
@@ -1244,7 +1287,8 @@ def register(ctx):
             'exercise': bool(real),
             'confirm_exercise': typed,      # the engine re-checks it (W9 double gate)
             'default_channel': SIM_DEFAULT_CHANNEL,
-            'lanes': {str(lid): {'channel': ch, 'exercise': ch != SIM_DEFAULT_CHANNEL} for lid, ch in lanes_in.items()},
+            'lanes': {str(lid): {'channel': ch, 'exercise': ch != SIM_DEFAULT_CHANNEL and ch not in fun}
+                      for lid, ch in lanes_in.items()},
             'params': data.get('params') or {},
             'start': data.get('start', 0),  # S-W2: seconds in, or "live" (the engine validates it)
         }
@@ -1320,6 +1364,7 @@ def register(ctx):
             {'url': '/api/simulator/scenarios/upload', 'methods': ['POST'], 'endpoint': 'simulator_scenario_upload', 'view': upload_view},
             {'url': '/api/simulator/scenarios/<name>', 'methods': ['DELETE'], 'endpoint': 'simulator_scenario_delete', 'view': delete_scenario_view},
             {'url': '/api/simulator/lanes', 'methods': ['GET', 'POST'], 'endpoint': 'simulator_lanes', 'view': lanes_view},
+            {'url': '/api/simulator/fun-channels', 'methods': ['GET', 'POST'], 'endpoint': 'simulator_fun_channels', 'view': fun_channels_view},
             {'url': '/api/simulator/run', 'methods': ['POST'], 'endpoint': 'simulator_run', 'view': run_view},
             {'url': '/api/simulator/pause', 'methods': ['POST'], 'endpoint': 'simulator_pause', 'view': _passthrough('/pause', 'pause')},
             {'url': '/api/simulator/resume', 'methods': ['POST'], 'endpoint': 'simulator_resume', 'view': _passthrough('/resume', 'resume')},

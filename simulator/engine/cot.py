@@ -95,6 +95,14 @@ def build_event(uid, etype, lat, lon, hae=0.0, how='m-g', stale_s=60, now=None,
     return XML_DECL + ET.tostring(ev, encoding='unicode')
 
 
+def strip_exercise_remark(xml):
+    """A "fun channel" (an admin-marked channel such as XMAS, Santa Tracker) shows the units
+    as they are: the EXERCISE label goes from every remark. Real channels never get here."""
+    return (xml.replace(f'<remarks>{EXERCISE_REMARK}</remarks>', '<remarks />')
+               .replace(f'<remarks>{EXERCISE_REMARK} ', '<remarks>')
+               .replace(f'{EXERCISE_REMARK}', '').replace(' — </remarks>', '</remarks>'))
+
+
 # ── detail fragments ─────────────────────────────────────────────────────────
 
 def d_contact(callsign, endpoint=None, phone=None):
