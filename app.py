@@ -58778,7 +58778,7 @@ def _mtx_login_capture(settings, deploy_cfg, steps):
             return False
         settings[_ml.SAVED_KEY] = kept
         steps.append(f'Saved your MediaMTX login rules (authMethod {_ml.method_of(kept)}) for the next deploy'
-                     if kept else 'No custom MediaMTX login rules found (authMethod is internal); nothing saved')
+                     if kept else 'No custom MediaMTX login rules to keep (authMethod is internal or missing, or the file could not be read as YAML); nothing saved')
         return True
     except Exception as e:
         steps.append(f'Could not save the MediaMTX login rules: {str(e)[:120]}')

@@ -178,7 +178,9 @@ def apply(generated_yml, kept):
     ndoc = _load(new)
     if not ndoc or str(ndoc.get('authMethod') or '').strip().lower() != method:
         return generated_yml, False
-    gdoc = _load(generated_yml) or {}
+    gdoc = _load(generated_yml)
+    if gdoc is None:   # the generated file itself does not parse: change nothing
+        return generated_yml, False
     # nothing but the carried keys may differ from the generated file
     for k in set(gdoc) | set(ndoc):
         if k in CARRIED:

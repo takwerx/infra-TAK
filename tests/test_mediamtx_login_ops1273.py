@@ -142,11 +142,17 @@ def test_extract_refuses_a_huge_block():
 
 def test_extract_survives_comments_odd_spacing_and_quotes():
     yml = ('# header\n\nauthMethod:   "HTTP"   # my auth\n\n# where to ask\n'
-           'authHTTPAddress:\thttp://127.0.0.1:9990/auth\n'
+           'authHTTPAddress:    http://127.0.0.1:9990/auth\n'
            'authHTTPExclude:\n  - action: api\n  - action: metrics\n  - action: pprof\napi: yes\n')
     d = _doc(ml.extract(yml))
     assert d['authMethod'].lower() == 'http' and d['authHTTPAddress'] == 'http://127.0.0.1:9990/auth'
     assert ml.method_of(ml.extract(yml)) == 'http'
+
+
+def test_extract_fails_closed_on_a_tab_after_the_colon():
+    # PyYAML refuses a tab there, so nothing is saved (the deploy then writes the generated login)
+    yml = 'authMethod: http\nauthHTTPAddress:\thttp://127.0.0.1:9990/auth\n'
+    assert ml.extract(yml) == ''
 
 
 # ── apply: put the keys back into a freshly generated file ───────────────────
