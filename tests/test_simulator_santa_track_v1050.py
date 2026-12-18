@@ -410,3 +410,26 @@ def test_santa_speed_is_smooth_not_slow_fast_slow_fast():
          for a, b in zip(pts, pts[1:]) if b[0] > a[0] and a[1] != 84.5 and b[1] != 84.5]
     jumps = sum(1 for a, b in zip(v, v[1:]) if min(a, b) > 10 and max(a, b) / min(a, b) > 1.5)
     assert jumps <= 10 and max(v) < 5200
+
+
+def test_escorts_fly_on_his_wings_not_on_top_of_him():
+    # test12 Dec 18 (AJ): a fixed ±0.06° latitude offset put both jets on Santa's line when
+    # he flew north or south. Now they sit 20 km to his left and right, square to his heading.
+    import bisect
+    d = json.load(open(SANTA))
+    tr = {e['id']: e['path']['points'] for e in d['entities']}
+
+    def at(p, t):
+        i = max(1, min(len(p) - 1, bisect.bisect([x[0] for x in p], t)))
+        a, b = p[i - 1], p[i]
+        f = 0 if b[0] == a[0] else min(1, max(0, (t - a[0]) / (b[0] - a[0])))
+        return a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f
+    e = tr['escort1']
+    n = close = 0
+    for t in range(int(e[0][0]), int(e[-1][0]), 10):
+        s = at(tr['santa'], t)
+        for k in ('escort1', 'escort2'):
+            j = at(tr[k], t)
+            n += 1
+            close += geo.gc_distance_m(s[0], s[1], j[0], j[1]) < 15_000
+    assert close / n < 0.02

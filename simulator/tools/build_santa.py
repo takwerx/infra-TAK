@@ -29,7 +29,9 @@ MOVE_BETWEEN = {'Canada': ('ME', 'VT')}
 SMOOTH_BLOCK_S = int(os.environ.get('SANTA_SMOOTH_BLOCK_S', 2 * 3600))   # see smooth()
 ELF_PREP_LEAD_S = 3600          # LITTLE DRUMMER BOY (prep elf) flies 60:00 ahead of Santa
 ELF_LZ_LEAD_S = 3510            # TREE SKIRT (landing elf) flies 58:30 ahead
-ESCORT_OFFSET_DEG = 0.06        # escorts sit about 6–7 km either side of Santa
+ESCORT_SIDE_M = 20_000          # escorts fly on Santa's wings: 20 km to his left and right,
+ESCORT_BACK_M = 5_000           # 5 km behind him, square to his heading (not a fixed lat offset)
+ESCORT_TURN_S = 10              # each leg starts and ends with a wing point, 10 s from the stop
 CHAT_EVERY_S = 1200             # a "next stop" chat every 20 min of the trip
 HQ_TALK = (                     # JINGLE BELLE at North Pole HQ, used in turn
     'Sleigh is on schedule. Weather is good along the route.',
@@ -132,6 +134,27 @@ def gc_m(a, b):
     dl = math.radians(b[1] - a[1])
     h = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
     return 2 * R * math.asin(min(1.0, math.sqrt(h)))
+
+
+def gc_bearing(a, b):
+    p1, p2 = math.radians(a[0]), math.radians(b[0])
+    dl = math.radians(b[1] - a[1])
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return math.degrees(math.atan2(y, x)) % 360
+
+
+def gc_dest(a, brg, d):
+    p1, l1, b, dr = math.radians(a[0]), math.radians(a[1]), math.radians(brg), d / R
+    p2 = math.asin(math.sin(p1) * math.cos(dr) + math.cos(p1) * math.sin(dr) * math.cos(b))
+    l2 = l1 + math.atan2(math.sin(b) * math.sin(dr) * math.cos(p1), math.cos(dr) - math.sin(p1) * math.sin(p2))
+    return math.degrees(p2), (math.degrees(l2) + 540) % 360 - 180
+
+
+def wing(pt, heading, side):
+    """Where an escort sits for Santa at `pt` flying `heading`: side +1 = right, -1 = left."""
+    back = gc_dest((pt[1], pt[2]), (heading + 180) % 360, ESCORT_BACK_M)
+    return gc_dest(back, (heading + 90 * side) % 360, ESCORT_SIDE_M)
 
 
 def gc_mid(a, b):
@@ -274,8 +297,22 @@ def main(src, dst):
         out = [[r(p[0] - lead, 1)] + p[1:] for p in pts if p[0] - lead > 0]
         return out
 
-    def offset(lat_off, t_from, t_to):
-        out = [[p[0], r(max(-90.0, min(90.0, p[1] + lat_off))), p[2], p[3]] for p in pts if t_from <= p[0] <= t_to]
+    def escort(side, t_from, t_to):
+        """An escort's track on Santa's wing. Each leg of Santa's track gives two points: one
+        just after its start and one just before its end, both square to that leg's heading,
+        so the jet holds its place along the leg and swings round with him at a stop."""
+        legs = [(a, b) for a, b in zip(pts, pts[1:]) if t_from <= a[0] and b[0] <= t_to and b[0] > a[0]]
+        out = []
+        for a, b in legs:
+            hdg = gc_bearing((a[1], a[2]), (b[1], b[2]))
+            span = b[0] - a[0]
+            times = (a[0] + ESCORT_TURN_S, b[0] - ESCORT_TURN_S) if span > 3 * ESCORT_TURN_S else (a[0],)
+            for t in times:
+                f = (t - a[0]) / span          # 10 s into a leg: a straight line is close enough
+                lat, lon = wing([t, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f], hdg, side)
+                t = r(t, 1)
+                if not out or t > out[-1][0]:
+                    out.append([t, r(lat), r(lon), a[3] if f < 0.5 else b[3]])
         return out
 
     t_rp = rel(m['t_rp'])
@@ -302,12 +339,12 @@ def main(src, dst):
          'spawn_at_s': t_launch, 'despawn_at_s': r(last_stop_t - ELF_LZ_LEAD_S, 1),
          'remarks': 'Landing elf: marks the rooftop for the sleigh, 58 minutes ahead of Santa.'},
     ]
-    esc = offset(0, t_rp, t_detach)
+    esc = escort(1, t_rp, t_detach)
     if len(esc) >= 2:
-        for i, lat_off in ((1, ESCORT_OFFSET_DEG), (2, -ESCORT_OFFSET_DEG)):
+        for i, side in ((1, -1), (2, 1)):           # JINGLE 1 on the left wing, JINGLE 2 on the right
             entities.append({
                 'id': f'escort{i}', 'callsign': f'JINGLE {i}', 'type': 'a-f-A-M-F-F',
-                'path': {'kind': 'track', 'points': offset(lat_off, t_rp, t_detach)},
+                'path': {'kind': 'track', 'points': escort(side, t_rp, t_detach)},
                 'interval_s': 2, 'stale_s': 30, 'spawn_at_s': esc[0][0], 'despawn_at_s': esc[-1][0],
                 'remarks': 'Holiday escort over North America.'})
 
