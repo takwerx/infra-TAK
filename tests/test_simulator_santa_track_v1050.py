@@ -433,3 +433,18 @@ def test_escorts_fly_on_his_wings_not_on_top_of_him():
             n += 1
             close += geo.gc_distance_m(s[0], s[1], j[0], j[1]) < 15_000
     assert close / n < 0.02
+
+
+def test_every_unit_talks_only_while_it_is_on_the_map():
+    # test12 Dec 18: the jets talked 15 min before they were on the map, an elf after it left
+    d = json.load(open(SANTA))
+    win = {e['id']: (e.get('spawn_at_s', 0), e.get('despawn_at_s', float('inf'))) for e in d['entities']}
+    for ev in d['events']:
+        if ev['kind'] == 'chat':
+            lo, hi = win[ev['from']]
+            assert lo <= ev['at_s'] <= hi, ev
+
+
+def test_the_call_out_checker_is_wired_into_the_builder():
+    src = open(os.path.join(ROOT, 'simulator', 'tools', 'build_santa.py')).read()
+    assert 'check_santa.check(' in src and 'sys.exit(' in src
