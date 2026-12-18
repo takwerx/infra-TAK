@@ -3,8 +3,10 @@
    out, where the Google Fonts @import silently failed and Material Symbols
    ligatures rendered as raw words ('visibility' instead of the eye icon).
    Latin subsets only. The icon font is subset to exactly the ligatures the console
-   renders — regenerate it with tools/build-icon-font.sh, never by hand. The list
-   lives in that script so a missing glyph shows up in a diff: the previous ad-hoc
+   renders — regenerate it with scripts/regen-icon-font.sh, never by hand. The list
+   lives in material-symbols-outlined.icons.txt (next to this file) so a missing
+   glyph shows up in a diff, and tests/test_icon_font_ops2286.py fails when a template,
+   module or script uses a name that is not listed. The previous ad-hoc
    subset omitted `dark_mode` (the console is dark by default, so only `light_mode`
    was ever captured), and light-mode users got a giant literal "DARK_MODE" in the
    sidebar instead of an icon.
