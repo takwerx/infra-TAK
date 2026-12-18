@@ -757,7 +757,30 @@ def _ensure_network(ctx, plog):
         plog(f'  ✓ docker network {SIM_INFRATAK_NETWORK} present')
 
 
-SIM_CLOUDTAK_PLUGIN_DIR = os.path.expanduser('~/CloudTAK/api/web/plugins/taksim')   # catalog install_dir 'taksim'
+SIM_CLOUDTAK_PLUGIN_KEY = 'taksim'   # catalog install_dir
+
+
+def _cloudtak_plugin_installed(ctx):
+    """Is the `taksim` plugin folder in the directory CloudTAK's Vite build reads? (ops #2400)
+
+    CloudTAK 13.102.0 moved the web app from api/web/ to app/, and the installer follows the
+    tree (`_cloudtak_plugins_dir`). This page used to look only in api/web/plugins/taksim, so a
+    good install on 13.102.0 or later showed "Install" again. Ask the installer's own function
+    through the ctx seam so the two can never disagree. Without the seam (an old ctx), use the
+    same rule: app/src present means the app/ tree, else api/web/.
+    """
+    ct_dir = os.path.expanduser('~/CloudTAK')
+    fn = ctx.get('_cloudtak_plugins_dir')
+    try:
+        if fn:
+            base = fn(ct_dir)
+        elif os.path.isdir(os.path.join(ct_dir, 'app', 'src')):
+            base = os.path.join(ct_dir, 'app', 'plugins')
+        else:
+            base = os.path.join(ct_dir, 'api', 'web', 'plugins')
+    except Exception:
+        return False
+    return os.path.isdir(os.path.join(base, SIM_CLOUDTAK_PLUGIN_KEY))
 
 
 def _cloudtak_state(ctx, settings):
@@ -781,8 +804,8 @@ def _cloudtak_state(ctx, settings):
         'installed': installed,
         'map_url': f'https://{_pub}' if host and installed else '',
         'panel_url': f'https://{_pub}/menu/taksim' if host and installed else '',
-        'plugin_installed': os.path.isdir(SIM_CLOUDTAK_PLUGIN_DIR),
-        'plugin_key': 'taksim',
+        'plugin_installed': _cloudtak_plugin_installed(ctx),
+        'plugin_key': SIM_CLOUDTAK_PLUGIN_KEY,
     }
 
 
