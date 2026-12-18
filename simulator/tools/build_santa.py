@@ -285,23 +285,46 @@ def main(src, dst):
     chat(t_launch + 30, 'elf2', 'This is soo tinsel!')
     chat(t_launch + 60, 'elf1', f'Kids: want to ask where Santa is? Call NORAD Tracks Santa at {HOTLINE}.')
     nxt = t_launch + CHAT_EVERY_S
+    called, slot = set(), [0]
     for s in stops:
         t = rel(s['t'])
         if s['kind'] == 'rp':
+            chat(t - 900, 'hq', 'JINGLE flight, this is HQ. Santa is inbound over the Atlantic. '
+                                'Join-up point is off Cape Cod.')
+            chat(t - 840, 'escort1', 'HQ, JINGLE 1. Two jets airborne, on station at the join-up point.')
             chat(t - 300, 'santa', 'Five minutes to the join-up point. Escorts, call when you see me.')
+            chat(t - 120, 'escort2', 'JINGLE 2. Tally ho. One sleigh, nine reindeer and a red nose.')
             chat(t, 'escort1', 'JINGLE 1 and 2 have the sleigh. Escort is on.')
             chat(t + 30, 'hq', 'Roger that. HQ has all three of you on the TAK Server.')
+            chat(t + 90, 'santa', 'Good to see you, JINGLE. Stay out of Rudolph\'s glare. Ho ho ho.')
+            chat(t + 150, 'hq', 'Escort, welcome to the team. Bring him safe across America.')
+            chat(t + 1800, 'escort2', 'JINGLE 2. All quiet. The reindeer are faster than we are. Do not tell the Air Force.')
+            chat(t + 5400, 'escort1', 'JINGLE 1. Still on his wing. Santa just waved at us.')
             continue
+        first = s['name'] not in called          # a long leg: one stop call, then the others talk
+        called.add(s['name'])
         while nxt < t:
-            n = len(events)
-            chat(nxt, ('santa', 'elf1', 'elf2')[n % 3],
-                 f'Next stop {s["name"]}, time over target {hhmmz(s["t"])}.')
+            n = slot[0]
+            slot[0] += 1
+            if first:
+                chat(nxt, ('santa', 'elf1', 'elf2')[n % 3],
+                     f'Next stop {US_STATES.get(s["name"], s["name"])}, time over target {hhmmz(s["t"])}.')
+                first = False
             if n % 4 == 0:                       # some elf talk between the stop calls
                 who, text = ELF_TALK[(n // 4) % len(ELF_TALK)]
                 chat(nxt + 90, who, text)
             if n % 5 == 2:                       # and a word from HQ now and then
                 chat(nxt + 300, 'hq', HQ_TALK[(n // 5) % len(HQ_TALK)].format(stop=US_STATES.get(s['name'], s['name'])))
             nxt += CHAT_EVERY_S
+    # the Atlantic: the first long leg from Africa west to the Americas
+    for i, (a, b) in enumerate(zip(pts, pts[1:])):
+        if a[2] > -26 and b[2] < -32 and abs(a[1]) < 60:
+            land = next((p for p in pts[i + 1:] if p[3] == LAND_HAE_M), b)
+            chat(a[0] + 60, 'santa', 'Feet wet over the Atlantic. Long water crossing, no rooftops for a while.')
+            chat(a[0] + 120, 'hq', 'Roger, Santa. HQ has you over the ocean on the TAK Server. Reindeer, pace yourselves.')
+            chat(a[0] + 240, 'elf2', 'Landing team is already on the other side. The Americas are ready for you.')
+            chat(land[0] - 120, 'santa', 'Feet dry. Hello, Americas.')
+            break
     last, said = {}, {}
     for t, kind, side in crossings(pts):
         if kind == 'equator' and t - last.get(kind, -CROSSING_GAP_S) < CROSSING_GAP_S:
