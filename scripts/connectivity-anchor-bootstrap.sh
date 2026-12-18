@@ -847,8 +847,11 @@ reapply_box_rules() {
     fi
     tab=$(printf '\t')
     while IFS="$tab" read -r s t i k; do
-        [ "$t" = "$ip" ] && forward_rules_for_box "$t" "$i"
+        # An `if`, not `[ ] && cmd`: with another box's place after this one, the last pass
+        # would leave status 1 and `set -e` would stop keep-source before it saves (ops #2280).
+        if [ "$t" = "$ip" ]; then forward_rules_for_box "$t" "$i"; fi
     done < "$SLOTS_FILE"
+    return 0
 }
 
 cmd_keep_source() {
@@ -903,13 +906,13 @@ cmd_authorize_box_key() {
     [[ "$ip" =~ ^172\.31\.99\.([3-9]|1[0-7])$ ]] || { echo "✗ That is not the tunnel address of a box 2 to 16."; exit 1; }
     known_tunnel_ip "$ip" || { echo "✗ No box on this relay has tunnel address ${ip}."; exit 1; }
     [ "$ktype" = "ssh-ed25519" ] || { echo "✗ Only an ssh-ed25519 key is accepted."; exit 1; }
-    [[ "$kb64" =~ ^AAAAC3NzaC1lZDI1NTE5AAAA[A-Za-z0-9+/]{43}$ ]] || { echo "✗ That is not an ssh-ed25519 public key."; exit 1; }
+    [[ "$kb64" =~ ^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$ ]] || { echo "✗ That is not an ssh-ed25519 public key."; exit 1; }
     if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || [ "$user" = "root" ]; then
         echo "✗ Run this through sudo from the relay's login user (not root)."; exit 1
     fi
     home=$(getent passwd "$user" | cut -d: -f6)
     [ -n "$home" ] && [ -d "$home" ] || { echo "✗ No home folder for ${user}."; exit 1; }
-    self=$(readlink -f "$0")
+    self=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null) || self=""
     [[ "$self" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "✗ The script path has characters this command does not accept."; exit 1; }
     ak="$home/.ssh/authorized_keys"
     mkdir -p "$home/.ssh"; chmod 700 "$home/.ssh"; chown "$user" "$home/.ssh" 2>/dev/null || true

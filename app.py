@@ -22322,7 +22322,7 @@ def _conn_anchor_ssh(anchor_ip, ssh_user, remote_cmd, timeout=180, key_path=None
     return _ssh_probe(host_cfg, remote_cmd, timeout=timeout)
 
 
-_CONN_BOX_KEY_PUB_RE = re.compile(r'^ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5AAAA[A-Za-z0-9+/]{43})(?: .*)?$')
+_CONN_BOX_KEY_PUB_RE = re.compile(r'^ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43})(?: .*)?$')
 
 
 def _conn_forget_box_key():
