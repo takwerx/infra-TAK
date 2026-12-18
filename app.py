@@ -35541,6 +35541,26 @@ NODE_SECURITY_RELEASES = (
      'fixed': {22: '22.24.0', 24: '24.24.0', 26: '26.15.0'},
      'upstream_pending': ('nodered', 'cloudtak-print'),
      'reason': 'several flaws in how Node.js handles HTTP/2 and TLS'},
+    # ops #2377: CVE-2026-143945 (Critical). A JSON.parse() that rejects a deeply nested,
+    # malformed document leaves memory corrupted in the V8 that Node 26 ships; a remote
+    # attacker can crash the process or possibly run code. Fixed in 26.15.1 (a regular
+    # release on 2026-12-12; the advisory came 2026-12-17). Node 22 and 24 ship an older V8
+    # and are not affected, so only line 26 is listed. No attack in the wild is known, but a
+    # working exploit exists. https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability
+    # `upstream_pending`: takportal. Its newest SIGNED release is 2.1.8 (Node 26.15.0), and
+    # the console's TAK Portal Update takes only the signed release (takportal-verified.json),
+    # so Update cannot clear a flag for it. TAK Portal 2.1.11 (2026-12-17) already pins Node
+    # 26.15.1, so remove the key the day a signed release of 2.1.11 or later is offered.
+    # `cloudtak-print` is Node 24 and not affected. CloudTAK (api, events, tiles, retention)
+    # and Remote Assist build FROM floating tags (node:26-alpine3.24) and Update pulls the base
+    # first (ops #135), so they are NOT pending. Docker Hub had 26.15.1 under node:26-alpine3.24
+    # on 2026-12-17. The CloudTAK media helper (ghcr.io/dfpc-coe/media-infra v9.16.0, Node
+    # 26.14.0) is not probed; upstream has no newer release, so it stays out of the flag.
+    {'id': 'CVE-2026-143945', 'released': '2026-12-17',
+     'fixed': {26: '26.15.1'},
+     'upstream_pending': ('takportal',),
+     'reason': 'a flaw in how Node.js 26 reads malformed JSON that can crash the service '
+               'or let an attacker run code'},
 )
 
 # Node-based modules whose containers are checked: module key (as in /api/modules/version) →
