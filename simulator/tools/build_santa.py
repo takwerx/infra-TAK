@@ -36,6 +36,18 @@ HQ_TALK = (                     # JINGLE BELLE at North Pole HQ, used in turn
     'Airspace over {stop} is clear. Santa, you are cleared through.',
     'Air traffic over {stop} is holding for the sleigh. Clear airspace ahead.',
     'Cocoa break at HQ. Do not tell Santa.',
+    'It is a bit foggy out there. Glad we have Rudolph and his red nose to guide the way.',
+    'Mrs. Claus says to wear your scarf, Santa. It is cold up high.',
+    'Toy shop reports the sack is still half full. Plenty of presents left.',
+    'Comet and Cupid are asking for a carrot break. Request denied. Keep flying.',
+    'Snow line ahead. Reindeer, keep your hooves warm.',
+    'Northern lights are bright tonight. Beautiful view from HQ.',
+    'Workshop is quiet. Every elf is watching the map.',
+    'Santa, the naughty list is checked twice. You are good to go.',
+    'Sleigh bells are loud and clear on our end.',
+    'Gingerbread is out of the oven at HQ. Save some room, Santa.',
+    'Blitzen reports a tailwind. Enjoy the free speed.',
+    'Weather check: light snow and a full moon. Perfect sleigh weather.',
 )
 US_STATES = dict(zip(
     'AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ '
@@ -81,6 +93,14 @@ ELF_TALK = (                    # (sender, text), used in turn between the stop 
     ('elf1', 'One kid is still awake. Holding until lights out.'),
     ('elf2', 'All quiet. Bring him in.'),
     ('elf1', 'Dog is asleep by the fire. Approach is clear.'),
+    ('elf2', 'Chimney is clear. No fire in the fireplace.'),
+    ('elf1', 'Tree is lit and the presents spot is ready.'),
+    ('elf2', 'Found a note for Santa. It says please bring a puppy.'),
+    ('elf1', 'Carrots out for the reindeer. Dasher will be happy.'),
+    ('elf2', 'Mistletoe on the porch. Landing lights are on.'),
+    ('elf1', 'Cat on the roof. Moving it to the porch. Stand by.'),
+    ('elf2', 'Rooftop has fresh snow. Soft landing for the sleigh.'),
+    ('elf1', 'Cookie count is good. Chocolate chip, his favorite.'),
 )
 OCEAN_LEG_M = 600_000           # legs longer than this get a mid point at cruise altitude
 CRUISE_HAE_M = 7620.0           # 25,000 ft
