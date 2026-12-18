@@ -313,7 +313,7 @@ def test_live_start_while_closed_is_scheduled_and_saved(tmp_path):
     eng = _sched_engine(tmp_path, now)
     res = eng.start_run(_payload(start='live'))
     assert res['scheduled'] and not res['started'] and eng.run is None
-    assert res['schedule']['opens_at'] == '2026-12-24 08:15 UTC'
+    assert res['schedule']['opens_at'] == '2026-12-24 07:46 UTC'
     assert res['schedule']['channels'] == ['tak_XMAS']
     path = tmp_path / 'scen' / core.SCHEDULE_FILE
     assert path.is_file() and (path.stat().st_mode & 0o777) == 0o600
@@ -326,7 +326,7 @@ def test_schedule_starts_the_run_at_the_live_offset_and_stop_cancels_it(tmp_path
     now = [_ts(12, 1, 12)]
     eng = _sched_engine(tmp_path, now)
     eng.start_run(_payload(start='live'))
-    now[0] = _ts(12, 24, 10, 15)                        # two hours into the window
+    now[0] = _ts(12, 24, 9, 46)                        # two hours into the window
     assert eng.schedule_tick() == 'started'
     try:
         assert eng.run.state == 'running' and 7100 < eng.run.sim_t < 7300
@@ -365,7 +365,7 @@ def test_schedule_is_dropped_when_the_window_closes(tmp_path):
 
 
 def test_live_start_inside_the_window_runs_now_and_keeps_the_schedule(tmp_path):
-    now = [_ts(12, 24, 9, 15)]
+    now = [_ts(12, 24, 8, 46)]
     eng = _sched_engine(tmp_path, now)
     res = eng.start_run(_payload(start='live'))
     try:

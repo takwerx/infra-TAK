@@ -14,6 +14,7 @@ checks every call-out against the track and the build fails on a problem. Stdlib
 
     python3 -I simulator/tools/build_santa.py simulator/tools/santa_route.json simulator/scenarios/santa-tracker.json
 """
+import bisect
 import json
 import math
 import os
@@ -178,6 +179,37 @@ R = 6371008.8
 # NORAD's announcements). Re-check noradsanta.org each year before Christmas Eve.
 HOTLINE = '1-877-HI-NORAD (1-877-446-6723)'
 HOTLINE_DIAL = '1-877-446-6723'     # on SANTA's contact: ATAK shows it with a call button
+
+# ── v2 cast (show ideas from the friend's v2, Dec 18; numbers re-made here on our route) ──
+NM = 1852.0
+KT = NM / 3600.0
+FT = 0.3048
+ARTIC_POS = (84.45, 2.0)        # ARTIC10, Red: the TOC at the Pole (runs the launch)
+FROSTY_POS = (84.55, -2.0)      # FROSTY99, Green: the Pole landing zone
+HUNTRESS_POS = (43.2336, -75.4070)   # east air defense sector, Rome NY
+BIGFOOT_POS = (47.1376, -122.4760)   # west air defense sector, JBLM WA
+OTIS = (41.6584, -70.5214)
+AR_AXIS, AR_LEG_NM, AR_R_NM, TANKER_KT, TANKER_FT = 60.0, 50.0, 10.0, 330.0, 25000.0
+TANKER_ON_S = 2700              # tanker and jets on the AR track 45 min before the join-up
+TANKER_OFF_S = 1500             # tanker leaves for Otis 25 min after it
+TRAIL_NM = (3.0, 6.0)           # JINGLE 1 and 2 in trail behind the tanker
+AW_FT, AW_KT, AW_LEG_NM, AW_R_NM, AW_RTB_KT = 29000.0, 420.0, 40.0, 15.0, 450.0
+AW_SQUAWK = 1225
+AW_ATL = (40.5, -64.0)          # NOMAN08 waits here for the join-up, then moves to mid-US
+AW_CONUS = (38.0, -100.0)
+ORBIT_STEP_S = 30
+BASES = [('EIELSON', 64.6656, -147.1014), ('ELMENDORF', 61.2506, -149.8064), ('HICKAM', 21.3187, -157.9225),
+         ('ANDERSEN', 13.584, 144.93), ('KADENA', 26.3516, 127.7692), ('YOKOTA', 35.7485, 139.3487),
+         ('MISAWA', 40.7032, 141.3686), ('OSAN', 37.0906, 127.0303), ('DIEGO GARCIA', 7.3133, 72.4108),
+         ('AL UDEID', 25.1173, 51.315), ('INCIRLIK', 37.0021, 35.4259), ('CAMP LEMONNIER', 11.5473, 43.1595),
+         ('RAMSTEIN', 49.4369, 7.6003), ('AVIANO', 46.0319, 12.5965), ('ROTA', 36.6452, -6.3494),
+         ('LAJES', 38.7618, -27.0908), ('PITUFFIK', 76.5312, -68.7032), ('GUANTANAMO', 19.9065, -75.2072),
+         ('TINKER', 35.4147, -97.3864), ('TRAVIS', 38.2627, -121.9275)]
+
+
+def cardinal(h):
+    return ('NORTH', 'NORTHEAST', 'EAST', 'SOUTHEAST', 'SOUTH', 'SOUTHWEST', 'WEST',
+            'NORTHWEST')[int(((h + 22.5) % 360) // 45)] + 'BOUND'
 # Stops the source plan flies outside the night (Central America at about 0600 local, Mexico
 # at about 2000): UTC offset in hours. They are moved into the North America sweep at about
 # NIGHT_LOCAL_H local time, where the detour from the route is shortest.
@@ -215,6 +247,37 @@ def gc_mid(a, b):
     y = math.cos(p1) * math.sin(l1) + math.cos(p2) * math.sin(l2)
     z = math.sin(p1) + math.sin(p2)
     return math.degrees(math.atan2(z, math.hypot(x, y))), math.degrees(math.atan2(y, x))
+
+
+def racetrack(c, axis, t_on, t_off, kt, leg_nm, r_nm, hae_m, step=ORBIT_STEP_S):
+    """A left-hand oval around point c as timed track points [t, lat, lon, hae]. The long
+    legs run along `axis`; one lap is 2 legs and 2 half-circles flown at `kt`."""
+    L, Rr, v = leg_nm * NM, r_nm * NM, kt * KT
+    per = 2 * L + 2 * math.pi * Rr
+    out, t = [], float(t_on)
+    while True:
+        s = ((t - t_on) * v) % per
+        if s < L:
+            x, y = -L / 2 + s, -Rr
+        elif s < L + math.pi * Rr:
+            a = -math.pi / 2 + (s - L) / Rr
+            x, y = L / 2 + Rr * math.cos(a), Rr * math.sin(a)
+        elif s < 2 * L + math.pi * Rr:
+            x, y = L / 2 - (s - L - math.pi * Rr), Rr
+        else:
+            a = math.pi / 2 + (s - 2 * L - math.pi * Rr) / Rr
+            x, y = -L / 2 + Rr * math.cos(a), Rr * math.sin(a)
+        p = gc_dest(gc_dest(c, axis, x), (axis - 90) % 360, y)
+        out.append([r(t, 1), r(p[0]), r(p[1]), hae_m])
+        if t >= t_off:
+            return out
+        t = min(t + step, t_off)
+
+
+def fly(p0, p1, t0, kt, hae_m):
+    """A straight flight p0 -> p1 at `kt`: two track points (the engine flies the great circle)."""
+    t1 = t0 + gc_m(p0, p1) / (kt * KT)
+    return [[r(t0, 1), r(p0[0]), r(p0[1]), hae_m], [r(t1, 1), r(p1[0]), r(p1[1]), hae_m]]
 
 
 def smooth(stops, block_s):
@@ -259,7 +322,7 @@ def r(x, n=5):
 def main(src, dst):
     plan = json.load(open(src))
     m = plan['meta']
-    t0_epoch = math.floor(m['t0'] / 60) * 60          # the clock starts on a whole minute
+    t0_epoch = math.floor(min(m['t0'], m['t_launch'] - 1800) / 60) * 60   # whole minute, 30 min for the Pole launch talk
     t0 = datetime.fromtimestamp(t0_epoch, timezone.utc)
 
     def rel(epoch):
@@ -337,17 +400,82 @@ def main(src, dst):
          'spawn_at_s': t_launch, 'despawn_at_s': r(last_stop_t - ELF_LZ_LEAD_S, 1),
          'remarks': 'Landing elf: marks the rooftop for the sleigh, 58 minutes ahead of Santa.'},
     ]
+    def fixed(pos):
+        return {'kind': 'track', 'points': [[0, pos[0], pos[1], 0.0], [t_end, pos[0], pos[1], 0.0]]}
+
+    entities += [
+        {'id': 'artic', 'callsign': 'ARTIC10', 'type': 'a-f-G-U-C', 'team': 'Red', 'role': 'HQ',
+         'contact': True, 'interval_s': 10, 'stale_s': 60, 'path': fixed(ARTIC_POS),
+         'remarks': 'Tactical operations center at the North Pole. Runs the launch and the AWACS.'},
+        {'id': 'frosty', 'callsign': 'FROSTY99', 'type': 'a-f-G-U-C', 'team': 'Green', 'role': 'Team Lead',
+         'contact': True, 'interval_s': 10, 'stale_s': 60, 'path': fixed(FROSTY_POS),
+         'remarks': 'North Pole landing zone, runway 18.'},
+        {'id': 'huntress', 'callsign': 'HUNTRESS', 'type': 'a-f-G-U-C', 'team': 'Blue', 'role': 'HQ',
+         'interval_s': 10, 'stale_s': 60, 'path': fixed(HUNTRESS_POS),
+         'remarks': 'East air defense sector, Rome NY. Simulated.'},
+        {'id': 'bigfoot', 'callsign': 'BIGFOOT', 'type': 'a-f-G-U-C', 'team': 'Blue', 'role': 'HQ',
+         'interval_s': 10, 'stale_s': 60, 'path': fixed(BIGFOOT_POS),
+         'remarks': 'West air defense sector, JBLM WA. Simulated.'},
+    ]
+    times = [p[0] for p in pts]
+
+    def santa_at(t):
+        """Santa's nearest track point at t, and his heading on that leg."""
+        i = min(max(bisect.bisect_left(times, t), 1), len(pts) - 1)
+        a, b = pts[i - 1], pts[i]
+        p = a if t - a[0] < b[0] - t else b
+        return p, gc_bearing((a[1], a[2]), (b[1], b[2])) if (a[1], a[2]) != (b[1], b[2]) else 0.0
+
+    # ── the tanker on the AR track at the join-up point, the jets in trail behind it ──
+    rp_stop = next(s for s in stops if s['kind'] == 'rp')
+    rp_ll = (rp_stop['lat'], rp_stop['lon'])
+    tk_on, tk_off = t_rp - TANKER_ON_S, t_rp + TANKER_OFF_S
+    tk = racetrack(rp_ll, AR_AXIS, tk_on, tk_off, TANKER_KT, AR_LEG_NM, AR_R_NM, TANKER_FT * FT)
+    tk_home = fly((tk[-1][1], tk[-1][2]), OTIS, tk_off, TANKER_KT, TANKER_FT * FT)
+    tk_land = tk_home[-1][0]
+    entities.append({'id': 'tanker', 'callsign': 'KRINGL25', 'type': 'a-f-A-M-F-K',
+                     'path': {'kind': 'track', 'points': tk + tk_home[1:]},
+                     'interval_s': 2, 'stale_s': 30, 'spawn_at_s': tk_on, 'despawn_at_s': tk_land,
+                     'remarks': 'Holiday tanker on the East Coast AR track. Home base Otis.'})
     esc = escort(1, t_rp, t_detach)
-    esc_on, esc_off = r(t_rp - ESCORT_WAIT_S, 1), esc[-1][0] if esc else t_detach
+    esc_off = esc[-1][0] if esc else t_detach
     if len(esc) >= 2:
         for i, side in ((1, -1), (2, 1)):           # JINGLE 1 on the left wing, JINGLE 2 on the right
-            trk = escort(side, t_rp, t_detach)
-            trk.insert(0, [esc_on] + trk[0][1:])    # waiting on station at the join-up point
+            lag = TRAIL_NM[i - 1] * NM / (TANKER_KT * KT)
+            trail = [[r(p[0] + lag, 1)] + p[1:] for p in tk if p[0] + lag <= t_rp - 120]
+            trk = trail + escort(side, t_rp, t_detach)
             entities.append({
                 'id': f'escort{i}', 'callsign': f'JINGLE {i}', 'type': 'a-f-A-M-F-F',
                 'path': {'kind': 'track', 'points': trk},
-                'interval_s': 2, 'stale_s': 30, 'spawn_at_s': esc_on, 'despawn_at_s': esc_off,
+                'interval_s': 2, 'stale_s': 30, 'spawn_at_s': trk[0][0], 'despawn_at_s': esc_off,
                 'remarks': 'Holiday escort over North America.'})
+
+    # ── AWACS: NOMAN01-07 fly an oval on Santa's route, each hands him to the next and
+    #    flies home to the nearest US base; NOMAN08 waits off the join-up, then works mid-US ──
+    aw_b = [t_launch, t_launch + 5760.0]
+    step = (t_rp - aw_b[1]) / 7.0
+    aw_b += [aw_b[1] + step * k for k in range(1, 8)]    # NOMANk owns aw_b[k-1]..aw_b[k]; NOMAN08 from aw_b[7]
+    aw = {}                                         # k -> (spawn, land, base name)
+    for k in range(1, 9):
+        on = max(0.0, (t_launch - 3600) if k == 1 else aw_b[k - 1] - 1800)
+        if k < 8:
+            c = santa_at(t_launch + 1500 if k == 1 else (aw_b[k - 1] + aw_b[k]) / 2)[0][1:3]
+            orbit = racetrack(c, 90.0, on, aw_b[k] + 120, AW_KT, AW_LEG_NM, AW_R_NM, AW_FT * FT)
+            last = (orbit[-1][1], orbit[-1][2])
+            base = min(BASES, key=lambda x: gc_m(last, (x[1], x[2])))
+            trk = orbit + fly(last, (base[1], base[2]), orbit[-1][0], AW_RTB_KT, AW_FT * FT)[1:]
+        else:
+            o1 = racetrack(AW_ATL, 90.0, on, t_rp + 900, AW_KT, AW_LEG_NM, AW_R_NM, AW_FT * FT)
+            hop = fly((o1[-1][1], o1[-1][2]), AW_CONUS, o1[-1][0], AW_RTB_KT, AW_FT * FT)
+            o2 = racetrack(AW_CONUS, 90.0, hop[-1][0], max(t_detach, hop[-1][0] + 60), AW_KT,
+                           AW_LEG_NM, AW_R_NM, AW_FT * FT)
+            base = next(x for x in BASES if x[0] == 'TINKER')
+            trk = o1 + o2 + fly((o2[-1][1], o2[-1][2]), (base[1], base[2]), o2[-1][0], AW_RTB_KT, AW_FT * FT)[1:]
+        aw[k] = (trk[0][0], trk[-1][0], base[0])
+        entities.append({'id': f'noman{k}', 'callsign': f'NOMAN{k:02d}', 'type': 'a-f-A-M-F-R-W',
+                         'path': {'kind': 'track', 'points': trk}, 'interval_s': 5, 'stale_s': 60,
+                         'spawn_at_s': trk[0][0], 'despawn_at_s': trk[-1][0],
+                         'remarks': f'Holiday AWACS, GIFTBOX {k:02d}. Home base {base[0]}.'})
     on_map = {e['id']: (e.get('spawn_at_s', 0), e.get('despawn_at_s', float('inf'))) for e in entities}
     visit_t = [(rel(st['t']), chat_name(st)) for st in stops if st['kind'] in STOP_KINDS]
 
@@ -365,13 +493,106 @@ def main(src, dst):
         if 0 <= t < duration:
             events.append({'at_s': r(t, 1), 'kind': 'chat', 'from': who, 'text': text.upper()})
 
+    def next_visit(t):
+        return next(((vt, n) for vt, n in visit_t if vt > t and n), (None, None))
+
+    def tot(t):
+        """'NEXT STOP X, TOT 0845Z' for the stop Santa reaches next after t (empty at the end)."""
+        vt, n = next_visit(t)
+        return f'NEXT STOP {n}, TOT {hhmmz(t0_epoch + vt)}' if n else 'HEADING HOME'
+
+    def status(t):
+        p, h = santa_at(t)
+        return f'{cardinal(h)} HEADING {int(round(h)) % 360:03d}, ANGELS {round(p[3] / FT / 1000)}'
+
+    def launch(chat):
+        tl = t_launch
+        for dt_, who, text in (
+                (-1500, 'artic', 'SANTA, ARTIC10. RADIO CHECK ON GREEN SAT.'),
+                (-1485, 'santa', 'ARTIC10, SANTA. LIMA CHARLIE, HOW ME?'),
+                (-1470, 'artic', 'SANTA, ARTIC10. FIVE BY FIVE.'),
+                (-1200, 'artic', 'FROSTY99, ARTIC10. RADIO CHECK, LZ STATUS.'),
+                (-1185, 'frosty', 'ARTIC10, FROSTY99. LIMA CHARLIE. LZ IS GREEN, RUNWAY 18 SWEPT AND LIT.'),
+                (-600, 'artic', 'SANTA, ARTIC10. HAVE YOU LIMA CHARLIE, ADVISE STATUS.'),
+                (-585, 'santa', 'ARTIC10, SANTA. LIMA CHARLIE. THE MAIDS ARE MILKING AND THE GOLDEN RINGS '
+                                'ARE LOADED. READY TO LIFT.'),
+                (-570, 'artic', 'SANTA, ARTIC10. COPY ALL. STAND BY FOR EXECUTE.'),
+                (-120, 'artic', 'ALL PLAYERS, ARTIC10. EXECUTE, EXECUTE, EXECUTE. SANTA PUSH 237.65 FOR FROSTY99.'),
+                (-105, 'santa', 'ARTIC10, SANTA. COPY EXECUTE. PUSHING 237.65 FOR FROSTY99.'),
+                (-90, 'frosty', 'ARTIC10, FROSTY99. COPY EXECUTE. SANTA IS WITH ME, LZ IS CLEAR.'),
+                (-60, 'santa', 'FROSTY99, SANTA. READY TO LIFT.'),
+                (-45, 'frosty', 'SANTA, FROSTY99. WINDS 180 AT 12, RUNWAY 18 CLEARED TO LIFT. THE SKY IS YOURS.'),
+                (-30, 'santa', 'FROSTY99, SANTA. CLEARED TO LIFT, RUNWAY 18.'),
+                (0, 'santa', 'FROSTY99, SANTA. SKIDS UP.'),
+                (40, 'frosty', 'SANTA, FROSTY99. PUSH TAD25, CONTACT NOMAN01.'),
+                (49, 'santa', 'PUSH TAD25, SANTA.'),
+                (75, 'santa', f'NOMAN01, SANTA. CHECKING IN, {status(tl + 75)}. {tot(tl + 75)}.'),
+                (90, 'noman1', 'SANTA, NOMAN01. RADAR CONTACT, GIFTBOX 01. PICTURE CLEAN.'),
+                (130, 'artic', f'SANTA, ARTIC10. TOC SHOWS YOU AIRBORNE {hhmmz(t0_epoch + tl)}. GOOD HUNTING.')):
+            chat(tl + dt_, who, text)
+
+    def v2_talk(chat):
+        # AWACS: one picture call per stretch, a handoff at each boundary, RTB and landing
+        for k in range(1, 9):
+            mid = (aw_b[k - 1] + (aw_b[k] if k < 8 else t_rp)) / 2
+            if k < 8 or mid > t_launch:
+                chat(mid, f'noman{k}', f'SANTA, NOMAN{k:02d}. PICTURE CLEAN, CLEAR INTO GIFTBOX {k:02d}. {tot(mid)}.')
+                chat(mid + 12, 'santa', f'NOMAN{k:02d}, SANTA. COPY, {status(mid + 12)}.')
+            if k < 8:
+                t, n2 = aw_b[k], k + 1
+                chat(t, f'noman{k}', f'SANTA, NOMAN{k:02d}. PUSH TAD{24 + n2}, CONTACT NOMAN{n2:02d}.')
+                chat(t + 9, 'santa', f'PUSH TAD{24 + n2}, SANTA.')
+                chat(t + 16, f'noman{k}', f'NOMAN{n2:02d}, NOMAN{k:02d}. HANDOFF, SANTA ONE BY SLEIGH HEAVY, '
+                                          f'SQUAWK {AW_SQUAWK}, {status(t + 16)}. PICTURE CLEAN.')
+                chat(t + 26, f'noman{n2}', f'NOMAN{k:02d}, NOMAN{n2:02d}. RADAR CONTACT, SANTA IS MINE.')
+                chat(t + 110, f'noman{k}', f'ARTIC10, NOMAN{k:02d}. SANTA IS WITH NOMAN{n2:02d}. '
+                                           f'NOMAN{k:02d} RTB {aw[k][2]}.')
+                chat(t + 122, 'artic', f'NOMAN{k:02d}, ARTIC10. COPY, THANKS FOR THE WATCH. SAFE RTB.')
+            chat(aw[k][1], f'noman{k}', f'ARTIC10, NOMAN{k:02d}. LANDED {aw[k][2]}. NOMAN{k:02d} IS DOWN AND SAFE.')
+        # the tanker and the east sector up to the join-up
+        rp = hhmmz(t0_epoch + t_rp)
+        for dt_, who, text in (
+                (60, 'tanker', 'HUNTRESS, KRINGL25. ESTABLISHED, EAST COAST AR TRACK, FLIGHT LEVEL 250. '
+                               'TWO RECEIVERS IN TRAIL.'),
+                (75, 'huntress', f'KRINGL25, HUNTRESS. RADAR CONTACT. SANTA TOT THE RP {rp}.'),
+                (300, 'escort1', 'KRINGL25, JINGLE 1. PRE-CONTACT.'),
+                (310, 'tanker', 'JINGLE 1, KRINGL25. CLEARED CONTACT.'),
+                (400, 'escort1', 'JINGLE 1. CONTACT, TAKING GAS.'),
+                (700, 'escort2', 'KRINGL25, JINGLE 2. PRE-CONTACT.'),
+                (710, 'tanker', 'JINGLE 2, KRINGL25. CLEARED CONTACT.'),
+                (800, 'escort2', 'JINGLE 2. CONTACT, TAKING GAS.'),
+                (1200, 'tanker', 'HUNTRESS, KRINGL25. JINGLE 1 AND 2 ARE TOPPED OFF. COOKIES FOR THE BOOM OPERATOR.'),
+                (1500, 'huntress', f'JINGLE 1, HUNTRESS. SANTA TOT THE RP {rp}, 20 MINUTES. PICTURE CLEAN.'),
+                (1515, 'escort1', f'HUNTRESS, JINGLE 1. COPY {rp}.'),
+                (2100, 'huntress', f'JINGLE 1, HUNTRESS. SANTA TOT THE RP {rp}, 10 MINUTES. SANTA IS {status(t_rp - 600)}.'),
+                (2400, 'huntress', 'JINGLE FLIGHT, HUNTRESS. SANTA 5 MINUTES, BEARING 060 FOR 40, PICTURE CLEAN.'),
+                (2760, 'huntress', 'ALL PLAYERS, HUNTRESS. JOIN-UP COMPLETE. EAST SECTOR HAS THE PICTURE.')):
+            chat(tk_on + dt_, who, text)
+        chat(tk_off, 'tanker', 'HUNTRESS, KRINGL25. OFF STATION, RTB OTIS. MERRY CHRISTMAS.')
+        chat(tk_land, 'tanker', 'HUNTRESS, KRINGL25. LANDED OTIS. KRINGL25 IS DOWN AND SAFE.')
+        # east to west: HUNTRESS hands Santa to BIGFOOT when he crosses 100 W
+        t_west = next((p[0] for p in pts if p[0] > t_rp and p[2] < -100), None)
+        if t_west and t_west < t_detach:
+            chat(t_west, 'huntress', 'BIGFOOT, HUNTRESS. SANTA IS CROSSING 100 WEST. HE IS YOURS.')
+            chat(t_west + 15, 'bigfoot', 'HUNTRESS, BIGFOOT. CONTACT. WEST SECTOR HAS SANTA. MERRY CHRISTMAS, EAST.')
+        # BIGFOOT and NOMAN08 every 30 min over the US
+        t, n = t_rp + 1800, 0
+        while t < t_detach - 600:
+            who = 'bigfoot' if t_west and t >= t_west else 'huntress'
+            name = 'BIGFOOT' if who == 'bigfoot' else 'HUNTRESS'
+            chat(t, who, f'NOMAN08, {name}. SANTA {tot(t)}. SECTOR HAS THE PICTURE.')
+            if n % 2 == 0:
+                chat(t + 15, 'noman8', f'{name}, NOMAN08. COPY, SANTA ON TIME, PICTURE CLEAN.')
+            t, n = t + 1800, n + 1
+        chat(t_end - 900, 'frosty', 'ARTIC10, FROSTY99. LZ IS GREEN. COCOA IS HOT, RUNWAY 18 STANDING BY.')
+        chat(t_end - 885, 'artic', 'FROSTY99, ARTIC10. COPY, KEEP IT WARM.')
+        chat(t_end - 120, 'santa', 'FROSTY99, SANTA. SKIDS DOWN, RUNWAY 18. THE REINDEER ARE HOME.')
+
     nstops = sum(1 for s in stops if s['kind'] in STOP_KINDS)
     chat(10, 'hq', 'North Pole HQ is up. All stations, radio check.')
     chat(30, 'santa', f'Sleigh is loaded. {nstops} stops tonight. Reindeer are hot.')
     chat(t_launch - 20, 'elf1', f'Prep team is moving. First stop {chat_name(stops[0])} at {hhmmz(stops[0]["t"])}.')
-    chat(t_launch - 60, 'hq', 'Santa, you are cleared for takeoff. Have a good flight.')
-    chat(t_launch, 'santa', 'Wheels up from the North Pole.')
-    chat(t_launch + 15, 'hq', 'Roger that, Santa. HQ has got you. Tracking you on the TAK Server.')
+    launch(chat)
     chat(t_launch + 30, 'elf2', 'This is soo tinsel!')
     chat(t_launch + 60, 'elf1', f'Kids: want to ask where Santa is? Call NORAD Tracks Santa at {HOTLINE}.')
     nxt = t_launch + CHAT_EVERY_S
@@ -381,7 +602,7 @@ def main(src, dst):
         if s['kind'] == 'rp':
             chat(t - 900, 'hq', 'JINGLE flight, this is HQ. Santa is inbound over the Atlantic. '
                                 'Join-up point is off Cape Cod.')
-            chat(t - 840, 'escort1', 'HQ, JINGLE 1. Two jets airborne, on station at the join-up point.')
+            chat(t - 840, 'escort1', 'HQ, JINGLE 1. Two jets on the tanker track with KRINGL25, ready for the join-up.')
             chat(t - 300, 'santa', 'Five minutes to the join-up point. Escorts, call when you see me.')
             chat(t - 120, 'escort2', 'JINGLE 2. Tally ho. One sleigh, nine reindeer and a red nose.')
             chat(t, 'escort1', 'JINGLE 1 and 2 have the sleigh. Escort is on.')
@@ -399,7 +620,7 @@ def main(src, dst):
             slot[0] += 1
             if first:
                 chat(nxt, ('santa', 'elf1', 'elf2')[n % 3],
-                     f'Next stop {cname}, time over target {hhmmz(s["t"])}.')
+                     f'Next stop {cname}, TOT {hhmmz(s["t"])}.')
                 first = False
             if n % 4 == 0:                       # some elf talk between the stop calls
                 who, text = ELF_TALK[(n // 4) % len(ELF_TALK)]
@@ -457,6 +678,7 @@ def main(src, dst):
     chat(last_stop_t + 90, 'hq', 'Roger that, Santa. We have you on the TAK Server all the way home.')
     chat(t_end - 30, 'hq', 'Welcome home, Santa. Mission complete. Merry Christmas, everyone.')
     chat(t_end - 60, 'santa', 'Sleigh is down at the North Pole. Merry Christmas to all, and to all a good night.')
+    v2_talk(chat)
     events.sort(key=lambda e: e['at_s'])
 
     doc = {

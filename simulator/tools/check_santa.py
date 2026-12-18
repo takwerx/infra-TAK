@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Check every Santa Tracker chat line that names a place or a time against Santa's track:
-chat names countries, US states and Canadian provinces (never a city): "next stop X, time over target HHMMZ" names the country of the
+chat names countries, US states and Canadian provinces (never a city): "next stop X, TOT HHMMZ" names the country of the
 stop he reaches next and the right time, "airspace over X" the country of his next stop,
 "delivered" names each country once, after his last stop there, the equator / date line / prime meridian calls come
 where he crosses them, the Atlantic and escort calls come where and when they happen, and
@@ -87,7 +87,7 @@ def check(scen, plan):
     for ev in scen['events']:
         if ev['kind'] != 'chat': continue
         tx, t = ev['text'], ev['at_s']
-        m = re.match(r'(?:NEXT STOP|FIRST STOP) (.+?),? (?:TIME OVER TARGET|AT) (\d{4})Z', tx) or \
+        m = re.match(r'(?:NEXT STOP|FIRST STOP) (.+?),? (?:TIME OVER TARGET|TOT|AT) (\d{4})Z', tx) or \
             re.match(r'PREP TEAM IS MOVING\. FIRST STOP (.+?) AT (\d{4})Z', tx)
         m2 = re.match(r'(?:AIRSPACE|AIR TRAFFIC) OVER (.+?) IS', tx)
         md = next((x.match(tx) for x in delivery_res if x.match(tx)), None)
@@ -181,7 +181,7 @@ def check(scen, plan):
         if delivered.get(c, 0) != 1:
             problems.append(f'{vt / 3600:6.2f}h {c}: named in {delivered.get(c, 0)} delivered lines, want 1')
     called = [ev for ev in scen['events'] if ev['kind'] == 'chat' and ev['text'].startswith('NEXT STOP ')]
-    said = [re.match(r'NEXT STOP (.+?), TIME', ev['text']).group(1) for ev in called]
+    said = [re.match(r'NEXT STOP (.+?), (?:TIME|TOT)', ev['text']).group(1) for ev in called]
     if len(said) != len(set(said)):
         problems.append(f'a country gets two next-stop calls: {sorted({x for x in said if said.count(x) > 1})}')
     return checked, problems
