@@ -481,8 +481,22 @@ def test_puerto_rico_and_the_territories_are_delivered():
     d = json.load(open(SANTA))
     text = ' '.join(e['text'] for e in d['events'] if e['kind'] == 'chat').replace('SÃO', 'SAO')
     for name in ('PUERTO RICO', 'THE U.S. VIRGIN ISLANDS', 'GUAM', 'AMERICAN SAMOA', 'BERMUDA',
-                 'MOSCOW (RUSSIA)', 'BEIJING (CHINA)', 'NEW DELHI (INDIA)', 'SAO PAULO', 'COLOMBIA'):
+                 'RUSSIA', 'CHINA', 'INDIA', 'BRAZIL', 'COLOMBIA'):
         assert name in text, name
+
+
+def test_chat_names_countries_states_and_provinces_never_a_city():
+    # AJ Dec 18: "city (country) was getting out of hand in the chat" — Santa still flies to
+    # every city; the chat names its country (each one once), a US state or a province.
+    d = json.load(open(SANTA))
+    chats = [e['text'] for e in d['events'] if e['kind'] == 'chat']
+    text = ' '.join(chats)
+    for city in ('MOSCOW', 'BEIJING', 'NEW DELHI', 'SAO PAULO', 'AUCKLAND', 'SHANGHAI'):
+        assert city not in text, city
+    assert not [c for c in chats if '(' in c and 'NORAD' not in c]
+    assert 'THE COUNTRY OF GEORGIA' in text          # never mixed up with the state
+    calls = [c.split(',')[0] for c in chats if c.startswith('NEXT STOP ')]
+    assert len(calls) == len(set(calls))             # one next-stop call per place
 
 
 def test_every_call_out_matches_the_track_and_every_stop_is_at_bedtime():
