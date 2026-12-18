@@ -37,6 +37,45 @@ CANADA = (   # (after, before, [(name, lat, lon), ...])
     ('CA', 'AK', [('Yukon', 60.7212, -135.0568)]),
 )
 CANADA_NAMES = {n for _, _, chain in CANADA for n, _, _ in chain}
+# The plan's map has countries only: territories are not on it (AJ: "when does puerto rico get
+# delivered?" - never). Each is put where it adds the least flying (cheapest insertion), so it
+# lands between its neighbours. Capital or main town. The Falklands are left out (disputed).
+TERRITORIES = (
+    ('Puerto Rico', 18.4655, -66.1057), ('U.S. Virgin Islands', 18.3419, -64.9307),
+    ('Guam', 13.4443, 144.7937), ('Northern Mariana Islands', 15.2123, 145.7545),
+    ('American Samoa', -14.2756, -170.7020), ('Bermuda', 32.2949, -64.7814),
+    ('Cayman Islands', 19.2869, -81.3674), ('Turks and Caicos Islands', 21.4612, -71.1419),
+    ('British Virgin Islands', 18.4207, -64.6400), ('Anguilla', 18.2206, -63.0686),
+    ('Montserrat', 16.7425, -62.1874), ('Guadeloupe', 16.2411, -61.5331), ('Martinique', 14.6161, -61.0588),
+    ('French Guiana', 4.9224, -52.3135), ('Reunion', -20.8823, 55.4504), ('Mayotte', -12.7806, 45.2279),
+    ('New Caledonia', -22.2758, 166.4580), ('French Polynesia', -17.5516, -149.5585),
+    ('Cook Islands', -21.2367, -159.7777), ('Niue', -19.0544, -169.8672), ('Faroe Islands', 62.0079, -6.7900),
+    ('Gibraltar', 36.1408, -5.3536),
+    ('Saint Pierre and Miquelon', 46.7811, -56.1764), ('Saint Helena', -15.9244, -5.7181),
+)
+TERRITORY_NAMES = {n for n, _, _ in TERRITORIES}
+
+
+def add_territories(stops):
+    """Insert each territory between the two stops where it adds the least distance; its
+    time is half way between them (smooth() then re-times by distance). Never before the
+    first stop or after the last."""
+    out = list(stops)
+    for name, lat, lon in TERRITORIES:
+        best = None
+        for i in range(len(out) - 1):
+            a, b = out[i], out[i + 1]
+            if a['kind'] == 'rp':
+                continue                       # the escorts join at the rp: nothing right after it
+            here = (lat, lon)
+            extra = gc_m((a['lat'], a['lon']), here) + gc_m(here, (b['lat'], b['lon'])) \
+                - gc_m((a['lat'], a['lon']), (b['lat'], b['lon']))
+            if best is None or extra < best[0]:
+                best = (extra, i)
+        i = best[1]
+        out.insert(i + 1, {'name': name, 'kind': 'country', 'lat': lat, 'lon': lon,
+                           't': (out[i]['t'] + out[i + 1]['t']) / 2})
+    return out
 
 
 def add_canada(stops):
@@ -103,7 +142,10 @@ DISPLAY = {
     'Dominican Rep.': 'the Dominican Republic', 'Eq. Guinea': 'Equatorial Guinea',
     'Marshall Is.': 'the Marshall Islands', 'S. Sudan': 'South Sudan', 'Solomon Is.': 'the Solomon Islands',
     'St. Kitts and Nevis': 'Saint Kitts and Nevis', 'St. Vin. and Gren.': 'Saint Vincent and the Grenadines',
-    'Bahamas': 'the Bahamas', 'Northwest Territories': 'the Northwest Territories', 'N. Cyprus': None, 'Somaliland': None,
+    'Bahamas': 'the Bahamas', 'U.S. Virgin Islands': 'the U.S. Virgin Islands',
+    'Northern Mariana Islands': 'the Northern Mariana Islands', 'Cayman Islands': 'the Cayman Islands',
+    'Turks and Caicos Islands': 'the Turks and Caicos Islands', 'British Virgin Islands': 'the British Virgin Islands',
+    'Cook Islands': 'the Cook Islands', 'Faroe Islands': 'the Faroe Islands', 'Northwest Territories': 'the Northwest Territories', 'N. Cyprus': None, 'Somaliland': None,
 }
 
 
@@ -328,6 +370,7 @@ def main(src, dst):
     stops = sorted((s for s in plan['stops'] if s['kind'] in KEEP_KINDS), key=lambda s: s['t'])
     stops, shift_from, shift = retime(stops, m['t0'])
     stops = add_canada(stops)
+    stops = add_territories(stops)
     stops = smooth(stops, SMOOTH_BLOCK_S)
 
     def shifted_meta(key):           # a plan time after the splice point moves with the stops
