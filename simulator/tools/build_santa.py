@@ -184,7 +184,7 @@ HOTLINE_DIAL = '1-877-446-6723'     # on SANTA's contact: ATAK shows it with a c
 NM = 1852.0
 KT = NM / 3600.0
 FT = 0.3048
-ARTIC_POS = (84.45, 2.0)        # ARTIC10, Red: the TOC at the Pole (runs the launch)
+ARTIC_POS = (84.45, 2.0)        # ARTIC10, White (Santa is the only Red): the TOC at the Pole (runs the launch)
 FROSTY_POS = (84.55, -2.0)      # FROSTY99, Green: the Pole landing zone
 HUNTRESS_POS = (43.2336, -75.4070)   # east air defense sector, Rome NY
 BIGFOOT_POS = (47.1376, -122.4760)   # west air defense sector, JBLM WA
@@ -404,7 +404,7 @@ def main(src, dst):
         return {'kind': 'track', 'points': [[0, pos[0], pos[1], 0.0], [t_end, pos[0], pos[1], 0.0]]}
 
     entities += [
-        {'id': 'artic', 'callsign': 'ARTIC10', 'type': 'a-f-G-U-C', 'team': 'Red', 'role': 'HQ',
+        {'id': 'artic', 'callsign': 'ARTIC10', 'type': 'a-f-G-U-C', 'team': 'White', 'role': 'HQ',
          'contact': True, 'interval_s': 10, 'stale_s': 60, 'path': fixed(ARTIC_POS),
          'remarks': 'Tactical operations center at the North Pole. Runs the launch and the AWACS.'},
         {'id': 'frosty', 'callsign': 'FROSTY99', 'type': 'a-f-G-U-C', 'team': 'Green', 'role': 'Team Lead',
