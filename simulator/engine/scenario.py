@@ -363,7 +363,7 @@ def _validate_entity(v, e, path, areas, defaults):
     o = v.obj(e, path, allowed=('id', 'callsign', 'type', 'team', 'role', 'lane', 'path',
                                 'interval_s', 'stale_s', 'hae_m', 'spawn_at_s', 'despawn_at_s',
                                 'sensor', 'video', 'remarks',
-                                'silent', 'detected_type', 'detected_callsign', 'eud', 'phone'),
+                                'silent', 'detected_type', 'detected_callsign', 'eud', 'phone', 'contact'),
               required=('id', 'callsign', 'type', 'path'))
     if o is None:
         return None
@@ -388,6 +388,8 @@ def _validate_entity(v, e, path, areas, defaults):
         # a phone number on the unit's contact: ATAK shows it with a call button
         'phone': (None if o.get('phone') is None
                   else v.string(o.get('phone'), f'{path}.phone', 32, PHONE_RE)),
+        # listed under ATAK Contacts as well as on the map (an EUD only)
+        'contact': v.boolean(o.get('contact', False), f'{path}.contact'),
         'sensor': None, 'video': None,
         # v2: a silent entity never reports itself — it exists on the wire only as the
         # track(s) of the sensor(s) that see it, typed `detected_type` (default: the
