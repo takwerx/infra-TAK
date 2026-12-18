@@ -363,7 +363,7 @@ def _validate_entity(v, e, path, areas, defaults):
     o = v.obj(e, path, allowed=('id', 'callsign', 'type', 'team', 'role', 'lane', 'path',
                                 'interval_s', 'stale_s', 'hae_m', 'spawn_at_s', 'despawn_at_s',
                                 'sensor', 'video', 'remarks',
-                                'silent', 'detected_type', 'detected_callsign', 'eud', 'phone'),
+                                'silent', 'detected_type', 'detected_callsign', 'eud', 'phone', 'contact'),
               required=('id', 'callsign', 'type', 'path'))
     if o is None:
         return None
@@ -388,6 +388,8 @@ def _validate_entity(v, e, path, areas, defaults):
         # a phone number on the unit's contact: ATAK shows it with a call button
         'phone': (None if o.get('phone') is None
                   else v.string(o.get('phone'), f'{path}.phone', 32, PHONE_RE)),
+        # listed under ATAK Contacts as well as on the map (an EUD only)
+        'contact': v.boolean(o.get('contact', False), f'{path}.contact'),
         'sensor': None, 'video': None,
         # v2: a silent entity never reports itself — it exists on the wire only as the
         # track(s) of the sensor(s) that see it, typed `detected_type` (default: the
@@ -554,7 +556,7 @@ def validate(doc, name=None, live=False):
     v = _V()
     o = v.obj(doc, '$', allowed=('name', 'title', 'story', 'version', 'duration_s', 'loop',
                                  'defaults', 'areas', 'entities', 'events', 'generate', 'warn',
-                                 'default_tempo', 'center', 'clock', 'channel'),
+                                 'default_tempo', 'center', 'clock'),
               required=('title', 'duration_s'))
     if o is None:
         raise ScenarioError(v.errors)
@@ -570,11 +572,6 @@ def validate(doc, name=None, live=False):
         # v2: where the layout was made (written by /save) so it can be reopened there
         # (W3 `recenter: false`); a preset has none — it runs wherever the operator centers it.
         'center': None,
-        # S-W3 (PLAN v10.5.0 Santa): the channel (Authentik group, e.g. tak_XMAS) the page
-        # pre-selects for this scenario's lanes. A hint only: the operator still picks, and the
-        # console refuses admin groups and asks for the EXERCISE confirm as for any channel.
-        'channel': (None if o.get('channel') is None
-                    else v.string(o['channel'], '$.channel', 64, CHANNEL_RE)),
         # S-W2: the real UTC time of t=0 (this year), so a run can follow the clock ("live")
         'clock': None,
     }
@@ -941,6 +938,6 @@ def summarize(doc):
         'silent': sum(1 for e in doc['entities'] if e['silent']),
         'sensors_detecting': sum(1 for e in doc['entities'] if e['sensor'] and e['sensor'].get('detect')),
         # S-W2/S-W3: the page offers "Start at" when there is a clock, and pre-selects the channel
-        'clock': doc.get('clock'), 'channel': doc.get('channel'),
+        'clock': doc.get('clock'),
         'global': any(e['path']['kind'] == 'track' for e in doc['entities']),
     }

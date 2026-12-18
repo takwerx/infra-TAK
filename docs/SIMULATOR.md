@@ -65,8 +65,8 @@ drive it. Outbound it reaches only TAK Server (8089, and 8443 to switch its own 
 1. Pick a scenario card.
 2. Choose an **area of operations** (a city from the list, or type a center latitude/longitude).
    Every preset is built from offsets around that center, so it runs anywhere.
-3. Assign each lane the scenario uses to a channel. `simulation` is preselected, unless the
-   scenario names its own channel (`channel`) and that channel exists: then that one is.
+3. Assign each lane the scenario uses to a channel: pick it from the dropdown (`simulation` is
+   preselected). Read-only `_READ` groups are not offered: a lane there reaches no one.
    Under the dropdown, **Fun channel** (shown for any channel but `simulation`) marks that
    channel as a fun one, for example XMAS for the Santa Tracker. On a fun channel units show
    as they are: no `EX-` prefix, no EXERCISE label, and no typed confirmation. Only an admin on
@@ -197,7 +197,8 @@ Reference:
   `despawn_at_s`, optional `sensor` (`fov`, `range_m`, `vfov`, `elevation`, `sweep_deg_s`; azimuth
   follows heading, and a sweep advances it that many degrees per simulated second for a radar),
   optional `video` (`stream` name), optional `remarks`, optional `phone` (sent on the unit's
-  contact; ATAK shows it with a call button), plus the detection keys below (`silent`,
+  contact; ATAK shows it with a call button), optional `contact` (true: the unit is also listed
+  under ATAK Contacts), plus the detection keys below (`silent`,
   `detected_type`, `detected_callsign`, `eud`).
 - **Paths** — `waypoints` (`points`, `speed_mps`, `loop`, `pause_s`), `random_walk` (inside a
   named `area`, an inline `polygon`, or a `radius_m` around `start`; `speed_mps`, `turn_deg_s`),
@@ -220,8 +221,6 @@ Reference:
   a per-lane rate governor of 200 messages per second (raised per run for the load preset only).
 - **`clock`** — `{"month": 12, "day": 24, "time_utc": "03:40:00"}`: the real UTC time of t=0 this
   year, so the run can start **Live**.
-- **`channel`** — the channel the page preselects for this scenario (the Authentik group name, for
-  example `tak_XMAS`). A hint only: a real channel still needs the typed EXERCISE confirmation.
 - **`center`** — written by **Save layout**, so a saved picture reopens where it was made. Presets
   carry none; they run wherever you center them.
 

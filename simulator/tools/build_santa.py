@@ -19,9 +19,9 @@ import math
 import sys
 from datetime import datetime, timezone
 
-POLE = (90.0, 0.0)
+# Not 90°: flat maps (ATAK, CloudTAK) stop near 85°, and a unit at the pole is drawn nowhere
+POLE = (84.5, 0.0)
 KEEP_KINDS = ('country', 'state', 'rp')
-CHANNEL = 'tak_XMAS'
 ELF_PREP_LEAD_S = 3600          # LITTLE HELPER 1 flies 60:00 ahead of Santa
 ELF_LZ_LEAD_S = 3510            # LITTLE HELPER 2 flies 58:30 ahead
 ESCORT_OFFSET_DEG = 0.06        # escorts sit about 6–7 km either side of Santa
@@ -161,7 +161,7 @@ def main(src, dst):
     t_detach = rel(shifted_meta('t_hi'))
     entities = [
         {'id': 'santa', 'callsign': 'SANTA', 'type': 'a-f-G-U-C', 'team': 'Red', 'role': 'Team Lead',
-         'path': {'kind': 'track', 'points': pts}, 'interval_s': 2, 'stale_s': 60, 'phone': HOTLINE_DIAL,
+         'path': {'kind': 'track', 'points': pts}, 'interval_s': 2, 'stale_s': 60, 'phone': HOTLINE_DIAL, 'contact': True,
          'remarks': ('Santa Claus, sleigh and nine reindeer. Simulated for the holidays. '
                      f'Kids: call NORAD Tracks Santa at {HOTLINE} on Dec 24 (4 AM to midnight '
                      'Mountain Time), or see noradsanta.org.')},
@@ -224,7 +224,6 @@ def main(src, dst):
         'loop': False,
         'default_tempo': 1,
         'clock': {'month': t0.month, 'day': t0.day, 'time_utc': t0.strftime('%H:%M:%S')},
-        'channel': CHANNEL,
         'defaults': {'interval_s': 5, 'stale_s': 60, 'team': 'Red', 'role': 'Team Member', 'lane': '1'},
         'entities': entities,
         'events': events,

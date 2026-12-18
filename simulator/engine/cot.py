@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 EXERCISE_REMARK = 'EXERCISE EXERCISE EXERCISE'
+CONTACT_ENDPOINT = '*:-1:stcp'      # "reached through the TAK Server stream", as ATAK reports itself
 ENGINE_VERSION = os.environ.get('SIM_VERSION', 'dev')
 # `how` for a sensor's track of a detected target (PLAN v10.1.62 W2). The CoT spec's
 # machine-derived codes (MITRE, "Cursor-on-Target Message Router User's Guide", the `how`
@@ -196,7 +197,7 @@ def d_archive():
 
 def pli_event(uid, etype, callsign, lat, lon, hae, speed_mps, course_deg, team, role,
               stale_s, now=None, sensor=None, video=None, remarks=None, sensor_azimuth=None,
-              eud=True, phone=None):
+              eud=True, phone=None, contact=False):
     """A unit's position report (what ATAK calls SA / PLI). `sensor_azimuth` overrides the
     cone's look direction (a sweeping radar); it defaults to the course.
 
@@ -207,7 +208,10 @@ def pli_event(uid, etype, callsign, lat, lon, hae, speed_mps, course_deg, team, 
     (CloudTAK `renderedIcon`: a report WITH a group is "its team coloured skittle" and
     never a symbol; ATAK does the same)."""
     if eud:
-        details = [d_contact(callsign, phone=phone), d_group(team, role), d_track(speed_mps, course_deg),
+        # `contact`: the server-reached endpoint a real phone reports, so ATAK lists the unit
+        # under Contacts too (Santa Tracker); without it the unit is a map marker only
+        details = [d_contact(callsign, endpoint=CONTACT_ENDPOINT if contact else None, phone=phone),
+                   d_group(team, role), d_track(speed_mps, course_deg),
                    d_takv(), d_uid(callsign), d_status(), d_precision()]
     else:
         details = [d_contact(callsign, phone=phone), d_track(speed_mps, course_deg), d_precision()]

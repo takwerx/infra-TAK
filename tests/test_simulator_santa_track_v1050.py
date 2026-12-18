@@ -159,10 +159,11 @@ def test_run_params_accept_start_and_fast_tempo():
 def test_santa_scenario_is_valid_and_global():
     d = sc.validate(json.load(open(SANTA)))
     s = sc.summarize(d)
-    assert s['channel'] == 'tak_XMAS' and s['global'] and s['clock']['month'] == 12
+    assert s['global'] and s['clock']['month'] == 12
+    assert 'channel' not in json.load(open(SANTA))           # the operator picks the channel
     assert d['duration_s'] > 86400                                    # longer than the old 24 h cap
     santa = d['entities'][0]['path']['points']
-    assert santa[0][1] == 90.0 and santa[-1][1] == 90.0               # Pole to Pole
+    assert santa[0][1] == 84.5 and santa[-1][1] == 84.5               # Pole to Pole, drawn on a flat map
 
 
 def test_santa_scenario_has_no_private_stop():
@@ -195,6 +196,7 @@ def test_santa_carries_the_hotline_as_a_contact_phone():
     xml = run.lanes['1'].sent[-1]
     xml = xml.decode() if isinstance(xml, bytes) else xml
     assert re.search(r'<contact [^>]*phone="1-877-446-6723"', xml)
+    assert re.search(r'<contact [^>]*endpoint="\*:-1:stcp"', xml)   # listed under ATAK Contacts
 
 
 def test_phone_is_checked():
@@ -266,3 +268,24 @@ def test_engine_without_the_list_still_guards_the_channel(tmp_path):
         pytest.skip('engine config names certs differently')
     with pytest.raises(sc.ScenarioError):
         eng.start_run(_payload())            # no typed confirmation: refused, as before
+
+
+def test_read_only_tak_portal_groups_are_never_a_lane_channel():
+    # a lane in `<channel>_READ` sends to no one (test12, Dec 17: 'CA-COR XMAS_READ')
+    import modules.simulator as simmod
+    assert simmod._is_read_only_group('tak_CA-COR XMAS_READ')
+    assert not simmod._is_read_only_group('tak_CA-COR XMAS')
+    assert not simmod._is_read_only_group('tak_CA-COR XMAS_WRITE')
+    src = open(os.path.join(ROOT, 'modules', 'simulator.py')).read()
+    assert src.count('_is_read_only_group(') >= 4      # channel list, run, lane route, and the def
+
+
+def test_a_saved_layout_keeps_phone_and_contact():
+    d = sc.validate(json.load(open(SANTA)))
+    run = _run(d, start_s=3600.0)
+    run.entities[0].alive = True                                 # Save keeps the live units
+    lay = run.layout_doc('Santa saved', 'santa-saved')
+    santa = next(e for e in lay['entities'] if e['id'] == 'santa')
+    assert santa['contact'] is True and santa['phone'] == '1-877-446-6723'
+    assert santa['path']['kind'] == 'track'
+    sc.validate(json.loads(json.dumps(lay)))                      # and it loads again
