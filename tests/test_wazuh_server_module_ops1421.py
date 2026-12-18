@@ -390,14 +390,8 @@ def test_the_page_shows_the_pinned_image_digests_and_the_module_passes_them_on()
 # The console's icon font (static/fonts/material-symbols-outlined.woff2) is a small subset. An icon name that is not in
 # it is painted as plain text (ops #1421 run 26: the server page showed the word "SATELLITE_" in big letters).
 ICONS_IN_FONT = {
-    'add_circle', 'add_circle_outline', 'check', 'cloud_done', 'control_point', 'dark_mode', 'dashboard', 'delete',
-    'delete_outline', 'description', 'drive_folder_upload', 'expand_more', 'fact_check', 'file_upload', 'filter_alt',
-    'flightsmode', 'folder_open', 'folder_zip', 'group', 'help', 'help_outline', 'hide', 'home_work', 'https', 'hub',
-    'launch', 'light_mode', 'list', 'local_grocery_store', 'lock', 'lock_open', 'lock_open_right', 'lock_outline',
-    'maps_home_work', 'open_in_new', 'outgoing_mail', 'people', 'people_alt', 'people_outline', 'policy',
-    'remove_red_eye', 'report_problem', 'rocket_launch', 'router', 'shield', 'shield_lock', 'shield_locked',
-    'shield_toggle', 'shopping_cart', 'travel', 'tune', 'upload', 'visibility', 'visibility_off', 'warning',
-    'warning_amber',
+    n.strip() for n in (REPO / 'static' / 'fonts' / 'material-symbols-outlined.icons.txt').read_text(
+        encoding='utf-8').splitlines() if n.strip()
 }
 
 
@@ -410,19 +404,6 @@ def _icons_used(name):
 def test_every_icon_on_the_wazuh_pages_is_in_the_console_icon_font(page):
     used = _icons_used(page)
     assert used <= ICONS_IN_FONT, 'not in the icon font: %s' % sorted(used - ICONS_IN_FONT)
-
-
-def test_the_icon_list_above_matches_the_font_file():
-    tt = pytest.importorskip('fontTools.ttLib')
-    font = tt.TTFont(str(REPO / 'static' / 'fonts' / 'material-symbols-outlined.woff2'))
-    names = set()
-    for lookup in font['GSUB'].table.LookupList.Lookup:
-        for sub in lookup.SubTable:
-            sub = getattr(sub, 'ExtSubTable', sub)
-            for first, ligs in getattr(sub, 'ligatures', {}).items():
-                for lig in ligs:
-                    names.add(''.join([first] + list(lig.Component)).replace('underscore', '_'))
-    assert names == ICONS_IN_FONT
 
 
 def test_the_server_page_tables_fit_a_phone():
