@@ -140,7 +140,8 @@ fi
 # failed (a leftover containerd task folder blocked the worker), the fallback `docker start tak-portal`
 # returned 0 because the web container was already running, and the mail said "restarted" while the
 # worker stayed down. Now: (1) the output of the start is kept; (2) the containerd "mkdir ...: file exists"
-# error is healed by gd_heal_stale_tasks (every safety check is in the lib) and the start runs once more;
+# error (or its second form, "could not delete stale containerd task object" with an empty shim) is healed by
+# gd_heal_stale_tasks (every safety check is in the lib) and the start runs once more;
 # (3) after a short wait EVERY service that was down is checked again. Only then is the result "ok".
 RECOVER_LOG="$(mktemp /tmp/gd-takportal-recover.XXXXXX)"
 tp_service_running() {
@@ -177,7 +178,7 @@ tp_recover() {
 HEAL_NOTE=""
 tp_recover
 if [ "$RESULT" != "ok" ] && type gd_heal_stale_tasks >/dev/null 2>&1 \
-   && grep -q '/moby/[0-9a-f]\{64\}: file exists' "$RECOVER_LOG" 2>/dev/null; then
+   && grep -qE '/moby/[0-9a-f]{64}(: file exists|/log\.json: no such file or directory)' "$RECOVER_LOG" 2>/dev/null; then
   HEAL_OUT="$(gd_heal_stale_tasks "$(cat "$RECOVER_LOG")")"
   HEAL_RC=$?
   HEAL_NOTE="$(printf '%s' "$HEAL_OUT" | tr -d '\\' | cut -c1-300)"
@@ -195,7 +196,7 @@ if [ "$RESULT" = "ok" ]; then
   RESULT_LINE="${RESULT}"
 else
   SUBJ="Guard Dog: could not restart TAK Portal on $SERVER_IDENTIFIER"
-  ERR_LINE="$(grep -E 'Error response from daemon|file exists' "$RECOVER_LOG" 2>/dev/null | tail -n 1 | tr -d '\\' | cut -c1-400)"
+  ERR_LINE="$(grep -E 'Error response from daemon|file exists|stale containerd task' "$RECOVER_LOG" 2>/dev/null | tail -n 1 | tr -d '\\' | cut -c1-400)"
   RESULT_LINE="FAILED — still not running: ${STILL_DOWN:-unknown}"
   [ -n "$ERR_LINE" ] && RESULT_LINE="${RESULT_LINE}
 Docker said: ${ERR_LINE}"
@@ -203,6 +204,10 @@ Docker said: ${ERR_LINE}"
     RESULT_LINE="${RESULT_LINE}
 Cause: containerd left an old task folder for the container, so Docker cannot start it. ${HEAL_NOTE:-Guard Dog did not check the folder.}
 A person must clear it (see public issue #1103)."
+  elif grep -q 'stale containerd task object' "$RECOVER_LOG" 2>/dev/null; then
+    RESULT_LINE="${RESULT_LINE}
+Cause: containerd still lists a task for the container, but the task folder is gone and an empty containerd shim holds the task, so Docker cannot start it. ${HEAL_NOTE:-Guard Dog did not check the shim.}
+A person must stop that empty shim (containerd-shim-runc-v2 with the container id; kill -TERM) and start the container again (see public issue #1103)."
   fi
 fi
 rm -f "$RECOVER_LOG"

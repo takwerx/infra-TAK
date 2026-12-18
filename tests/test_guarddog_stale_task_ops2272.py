@@ -29,6 +29,7 @@ what Guard Dog removes (and what it leaves) is checked on disk, not guessed from
 
 import os
 import pathlib
+import signal
 import subprocess
 
 import pytest
@@ -44,7 +45,7 @@ REAL_TASK_DIR = '/run/containerd/io.containerd.runtime.v2.task/moby'
 
 
 @pytest.fixture
-def box(tmp_path):
+def box(tmp_path, request):
     calls = tmp_path / 'calls.log'
     state = tmp_path / 'state'
     logs = tmp_path / 'log'
@@ -57,6 +58,8 @@ def box(tmp_path):
     stack = tmp_path / 'stack'
     stack.mkdir()
     (stack / 'docker-compose.yml').write_text('services: {}\n')
+    procdir = tmp_path / 'proc'
+    procdir.mkdir()
     mountinfo = tmp_path / 'mountinfo'
     mountinfo.write_text('26 1 8:1 / / rw - ext4 /dev/sda1 rw\n')
 
@@ -66,6 +69,7 @@ def box(tmp_path):
                     .replace('/opt/tak-guarddog/', str(gd) + '/')
                     .replace('/proc/uptime', str(tmp_path / 'uptime'))
                     .replace('/proc/self/mountinfo', str(mountinfo))
+                    .replace('_GD_PROC=/proc', '_GD_PROC=' + str(procdir))
                     .replace(REAL_TASK_DIR, str(taskdir)))
 
     (gd / '_gd-tak-lib.sh').write_text(sandbox(LIB))
@@ -97,6 +101,11 @@ case "$1" in
           echo "Error response from daemon: failed to create task for container: failed to create shim task: OCI runtime create failed: mkdir /run/containerd/io.containerd.runtime.v2.task/moby/$id: file exists: unknown" >&2
           exit 1
         fi
+        sp="$(cat "$T/shim-pid" 2>/dev/null)"
+        if [ -n "$sp" ] && kill -0 "$sp" 2>/dev/null; then
+          echo "Error response from daemon: could not delete stale containerd task object: unknown error after kill: runc did not terminate successfully: exit status 1: unknown: open /run/containerd/io.containerd.runtime.v2.task/moby/$(cat "$T/dead-id")/log.json: no such file or directory" >&2
+          exit 1
+        fi
         [ "$(cat "$T/upmode" 2>/dev/null)" = noop ] || echo running > "$T/tak-portal-worker"
         exit 0 ;;
     esac ;;
@@ -114,10 +123,15 @@ exit 0
     # ctr: a listing of tasks (empty by default); st/ctr-rc makes it fail.
     (stubs / 'ctr').write_text('#!/bin/sh\necho "ctr $*" >> %s\n[ -f %s ] && exit 1\ncat %s 2>/dev/null\nexit 0\n' % (
         calls, st / 'ctr-rc', st / 'ctr-tasks'))
-    # pgrep: a live shim for an id exists only when st/shim-running holds that id.
+    # pgrep: -P <pid> lists a child only when st/children exists. -f lists the pids in st/pgrep-pids when that file
+    # exists; otherwise a live shim for an id exists only when st/shim-running holds that id (rc only, no output).
     (stubs / 'pgrep').write_text(
-        '#!/bin/sh\necho "pgrep $*" >> %s\nfor a in "$@"; do last="$a"; done\n'
-        'grep -q "$(printf %%s "$last" | grep -o "[0-9a-f]\\{64\\}")" %s 2>/dev/null\n' % (calls, st / 'shim-running'))
+        '#!/bin/sh\necho "pgrep $*" >> %s\n'
+        'if [ "$1" = "-P" ]; then [ -f %s ] && echo 4242 && exit 0; exit 1; fi\n'
+        'if [ -f %s ]; then cat %s; exit 0; fi\n'
+        'for a in "$@"; do last="$a"; done\n'
+        'grep -q "$(printf %%s "$last" | grep -o "[0-9a-f]\\{64\\}")" %s 2>/dev/null\n' % (
+            calls, st / 'children', st / 'pgrep-pids', st / 'pgrep-pids', st / 'shim-running'))
     (stubs / 'curl').write_text('#!/bin/sh\necho "curl $*" >> %s\nprintf "000 0.1"\nexit 7\n' % calls)
     for name in ('sleep', 'logger', 'timeout'):
         (stubs / name).write_text('#!/bin/sh\necho "%s $*" >> %s\n%sexit 0\n' % (
@@ -164,6 +178,42 @@ exit 0
         (st / 'stale-id').write_text(cid + '\n')
         return d
 
+    sleepers = []
+
+    def shim(cid=ID, cwd_deleted=True, argv=None, pid_list=None):
+        """The 46-hour shim: a real idle process (so a kill is real), shown to Guard Dog as a containerd shim through a
+        fake /proc: its command line, and a working folder that is (deleted)."""
+        out = subprocess.run(['sh', '-c', 'sleep 300 >/dev/null 2>&1 & echo $!'], capture_output=True, text=True).stdout
+        pid = int(out.strip())
+        sleepers.append(pid)
+        d = procdir / str(pid)
+        d.mkdir()
+        argv = argv or ['/usr/bin/containerd-shim-runc-v2', '-namespace', 'moby', '-id', cid, '-address', '/run/containerd/containerd.sock']
+        (d / 'cmdline').write_bytes(b'\0'.join(a.encode() for a in argv) + b'\0')
+        os.symlink('/run/containerd/io.containerd.runtime.v2.task/moby/%s (deleted)' % cid if cwd_deleted else str(tmp_path), d / 'cwd')
+        (st / 'dead-id').write_text(cid + '\n')
+        (st / 'shim-pid').write_text('%d\n' % pid)
+        (st / 'pgrep-pids').write_text('\n'.join(str(p) for p in (pid_list or [pid])) + '\n')
+        return pid
+
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def _cleanup():
+        for p in sleepers:
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+    request.addfinalizer(_cleanup)
+
+    run.shim = shim
+    run.alive = alive
+    run.procdir = procdir
     run.lib = lib
     run.stale = stale
     run.mkdirs = lambda: [(tmp_path / n).mkdir() or (tmp_path / n / 'keep').write_text('k') for n in ('run-containerd-s', 'var-lib-work')]
@@ -326,3 +376,112 @@ def test_hands_off_removes_nothing(box):
     assert 'docker compose up -d' not in _calls(calls)
     assert 'ctr -n moby task ls -q' not in calls
     assert 'not restarted' in _subject(calls)
+
+
+# ── the second form: an empty containerd shim holds the task (ops #2344, test12, 46 hours) ──────────────────
+
+def test_an_empty_shim_with_a_deleted_folder_is_stopped_and_the_worker_starts(box):
+    pid = box.shim()
+    calls = box()
+    assert not box.alive(pid), 'the empty shim should have got TERM'
+    assert _worker_runs(box)
+    assert _calls(calls).count('docker compose up -d') == 2          # failed once, then started
+    assert 'alert Guard Dog: TAK Portal restarted on' in calls
+    log = box.restarts.read_text()
+    assert 'stopped the empty containerd shim' in log and ID[:12] in log
+    assert 'FAILED' not in box.body.read_text()
+
+
+def _shim_left_alone(box, pid, why):
+    calls = box()
+    assert box.alive(pid), 'the process must not get a signal'
+    assert not _worker_runs(box)
+    assert 'could not restart TAK Portal' in _subject(calls)
+    assert why in box.restarts.read_text()
+    body = box.body.read_text()
+    assert 'FAILED' in body and 'empty containerd shim' in body and 'stale containerd task object' in body
+    return calls
+
+
+def test_a_shim_with_a_child_process_is_left_alone(box):
+    pid = box.shim()
+    (box.st / 'children').write_text('')
+    _shim_left_alone(box, pid, 'still has a child process')
+
+
+def test_a_shim_that_still_has_its_working_folder_is_left_alone(box):
+    pid = box.shim(cwd_deleted=False)
+    _shim_left_alone(box, pid, 'still has its working folder')
+
+
+def test_a_process_for_another_container_is_left_alone(box):
+    pid = box.shim()
+    (box.procdir / str(pid) / 'cmdline').write_bytes(
+        b'\0'.join(a.encode() for a in ['/usr/bin/containerd-shim-runc-v2', '-namespace', 'moby', '-id', OTHER]) + b'\0')
+    _shim_left_alone(box, pid, 'found 0 containerd shim')
+
+
+def test_a_process_that_is_not_a_moby_shim_is_left_alone(box):
+    for argv in (['/usr/bin/containerd-shim-runc-v2', '-namespace', 'k8s.io', '-id', ID],      # other namespace
+                 ['/usr/bin/sleep', '-namespace', 'moby', '-id', ID],                         # not a shim
+                 ['/usr/bin/containerd-shim-runc-v2', '-namespace', 'moby', '-id', ID + 'ab']):  # longer id
+        pid = box.shim(argv=argv)
+        _shim_left_alone(box, pid, 'found 0 containerd shim')
+        (box.procdir / str(pid) / 'cmdline').unlink()
+
+
+def test_two_shims_for_the_id_get_no_signal(box):
+    a = box.shim()
+    b = box.shim(pid_list=None)
+    (box.st / 'pgrep-pids').write_text('%d\n%d\n' % (a, b))
+    (box.st / 'shim-pid').write_text('%d\n' % a)
+    _shim_left_alone(box, a, 'found 2 containerd shim')
+    assert box.alive(b)
+
+
+def test_a_container_docker_says_is_running_keeps_its_shim(box):
+    pid = box.shim()
+    (box.st / ('running-' + ID)).write_text('')
+    _shim_left_alone(box, pid, 'Docker does not report')
+
+
+def test_a_task_folder_that_still_exists_is_not_the_shim_case(box):
+    pid = box.shim()
+    (box.taskdir / ID / 'rootfs').mkdir(parents=True)
+    _shim_left_alone(box, pid, 'task folder of')
+
+
+def test_hands_off_signals_no_shim(box):
+    pid = box.shim()
+    calls = box(hands_off=True)
+    assert box.alive(pid)
+    assert 'pgrep' not in calls
+    assert 'not restarted' in _subject(calls)
+
+
+def test_only_a_64_hex_id_in_the_stale_object_error_is_taken(box):
+    good = ('Error: could not delete stale containerd task object: unknown error after kill: runc did not terminate '
+            'successfully: exit status 1: unknown: open %s/%s/log.json: no such file or directory' % (REAL_TASK_DIR, ID))
+    assert box.lib('gd_dead_shim_ids "%s"' % good)[1].strip() == ID
+    for bad in (good.replace(ID, 'abc123'),                                                       # short id
+                good.replace('stale containerd task object', 'something else'),
+                good.replace('/log.json: no such file or directory', ': file exists'),
+                good.replace(REAL_TASK_DIR, '/srv/other'),
+                good.replace(ID, '../../etc')):
+        assert box.lib('gd_dead_shim_ids "%s"' % bad)[1].strip() == '', bad
+
+
+def test_the_pid_comes_from_the_process_list_not_from_the_text(box):
+    # An error text that carries a pid or a different id never makes Guard Dog signal anything it did not find itself.
+    pid = box.shim()
+    (box.st / 'pgrep-pids').write_text('')            # the process list finds no shim
+    rc, out = box.lib('gd_heal_dead_shim %s' % ID)
+    assert rc != 0 and 'found 0 containerd shim' in out and box.alive(pid)
+    rc, out = box.lib('gd_heal_dead_shim "%d"' % pid)
+    assert rc != 0 and 'not a container id' in out and box.alive(pid)
+
+
+def test_the_healthy_case_never_looks_for_a_shim(box):
+    calls = box()
+    assert _worker_runs(box)
+    assert 'pgrep' not in calls and 'dead-shim' not in box.restarts.read_text()
