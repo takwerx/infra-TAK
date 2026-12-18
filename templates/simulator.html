@@ -133,7 +133,7 @@ table.lanes{width:100%;border-collapse:collapse;font-size:12px}table.lanes th{fo
   <div class="grid3" style="margin-bottom:14px">
     <div>
       <label class="form-label">Tempo</label>
-      <select class="form-select" id="tempo"><option value="1">1× real time</option><option value="2">2×</option><option value="4">4×</option><option value="10">10×</option><option value="60">60× (rehearse)</option><option value="600">600× (rehearse)</option></select>
+      <select class="form-select" id="tempo" onchange="tempoPicked=true"><option value="1">1× real time</option><option value="2">2×</option><option value="4">4×</option><option value="10">10×</option><option value="60">60× (rehearse)</option><option value="600">600× (rehearse)</option></select>
     </div>
     <div>
       <label class="form-label">Loop</label>
@@ -230,7 +230,8 @@ function renderScenarios(){ const box=document.getElementById('scenList'); if(!s
     '<h4>'+esc(s.title||s.name)+'</h4><p>'+esc(bad?('Invalid: '+(s.errors||[]).slice(0,2).join('; ')):(s.story||''))+'</p>'+
     (bad?'':'<div class="meta">'+esc(s.entities)+' entities · '+esc(s.events)+' events · '+Math.round(s.duration_s/60)+' min'+(s.loop?' · loop':'')+(s.video?' · video':'')+(s.sensors_detecting?' · '+esc(s.sensors_detecting)+' detecting':'')+(s.silent?' · '+esc(s.silent)+' silent':'')+(s.upload?' · upload':' · preset')+'</div>')+'</div>'; }).join('');
 }
-function selectScen(name){ selected=name; renderScenarios(); const s=scenarios.find(x=>x.name===name)||{}; document.getElementById('tempo').value=String(s.default_tempo||1);
+let tempoPicked=false;   // an operator's tempo choice survives a click on a scenario card (AJ, Dec 18)
+function selectScen(name){ selected=name; renderScenarios(); const s=scenarios.find(x=>x.name===name)||{}; if(!tempoPicked) document.getElementById('tempo').value=String(s.default_tempo||1);
   const lp=document.getElementById('loadParams'); if(s.generate){ lp.style.display=''; document.getElementById('genCount').value=s.generate.count; document.getElementById('genCount').placeholder=s.generate.count_min+'–'+s.generate.count_max; } else lp.style.display='none';
   const w=document.getElementById('warnBox'); if(s.warn){ w.style.display=''; w.textContent='⚠ '+s.warn; } else w.style.display='none';
   // S-W2: a scenario with a clock can start live (on the real UTC clock) or part-way in
