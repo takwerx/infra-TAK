@@ -22,6 +22,9 @@ from datetime import datetime, timezone
 # Not 90°: flat maps (ATAK, CloudTAK) stop near 85°, and a unit at the pole is drawn nowhere
 POLE = (84.5, 0.0)
 KEEP_KINDS = ('country', 'state', 'rp')
+# The plan visits Canada (one stop, New Brunswick) between the Caribbean and Mexico: Santa flew
+# north to Canada and back down to Panama. It belongs with New England, between Maine and Vermont.
+MOVE_BETWEEN = {'Canada': ('ME', 'VT')}
 ELF_PREP_LEAD_S = 3600          # LITTLE DRUMMER BOY (prep elf) flies 60:00 ahead of Santa
 ELF_LZ_LEAD_S = 3510            # TREE SKIRT (landing elf) flies 58:30 ahead
 ESCORT_OFFSET_DEG = 0.06        # escorts sit about 6–7 km either side of Santa
@@ -202,6 +205,12 @@ def main(src, dst):
 
     stops = sorted((s for s in plan['stops'] if s['kind'] in KEEP_KINDS), key=lambda s: s['t'])
     stops, shift_from, shift = retime(stops, m['t0'])
+    for name, (before, after) in MOVE_BETWEEN.items():
+        byname = {x['name']: x for x in stops}
+        if name in byname and before in byname and after in byname:
+            byname[name] = dict(byname[name], t=(byname[before]['t'] + byname[after]['t']) / 2)
+            stops = sorted((byname[x['name']] if x['name'] == name else x for x in stops), key=lambda x: x['t'])
+            print(f'moved {name} between {before} and {after}')
 
     def shifted_meta(key):           # a plan time after the splice point moves with the stops
         t = m[key]

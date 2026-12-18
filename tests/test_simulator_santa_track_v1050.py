@@ -386,3 +386,16 @@ def test_rebuild_passes_keep_schedule_and_operator_stop_does_not():
     src = open(os.path.join(ROOT, 'modules', 'simulator.py')).read()
     assert "'/stop', {'keep_schedule': True}" in src
     assert "_passthrough('/stop', 'stop')" in src and "_ctl(settings, 'POST', path, {}" in src
+
+
+def test_santa_does_not_fly_from_the_caribbean_to_canada_and_back():
+    # test12 Dec 18 (AJ): Santa flew from the Caribbean up to Canada (New Brunswick, next to
+    # Maine) and back down to Panama. Canada now comes after the escort join-up, in New England.
+    d = json.load(open(SANTA))
+    pts = next(e for e in d['entities'] if e['id'] == 'santa')['path']['points']
+    t_canada = next(p[0] for p in pts if abs(p[1] - 46.93) < 0.1 and abs(p[2] + 66.75) < 0.1)
+    t_rp = next(p[0] for p in pts if p[1] == 41.4 and p[2] == -68.0)
+    assert t_canada > t_rp
+    # after the join-up off Cape Cod, Santa never goes back south of 25° N until the US is done
+    after = [p for p in pts if t_rp <= p[0] <= t_canada]
+    assert min(p[1] for p in after) > 40
