@@ -69802,6 +69802,55 @@ def _patch_cloudtak_tiles_live_tests(cloudtak_dir=None):
     return True
 
 
+# ops #1924 (TAK Server 5.9-RELEASE-39): CloudTAK's `PATCH /api/server` (first-run setup and
+# "Connect CloudTAK to TAK Server") proves the cert works by asking TAK Server for its file
+# config, node-tak `Files.config()` = `GET /files/api/config`. R39 moved that endpoint to
+# `/Marti/api/files/config` and answers 404 on the old path, so CloudTAK says "TAK Server
+# resource not found" and then "Server has not been configured" at every sign-in (verified
+# 2026-12-17 on a fresh R39 box: TAK API log "404 ... GET /files/api/config"). Upstream
+# node-tak main still has the old path (2026-12-17). Until it changes, CloudTAK's server route
+# tries the old path first (R24 and older answer it, so nothing changes for them) and only on
+# an error asks the new one. One line in a tracked file: re-apply after every checkout, like
+# the tiles patches. Only `uploadSizeLimit` is read from the answer.
+_CLOUDTAK_SERVER_ROUTE_FILES = (
+    'api/stateless/routes/server.ts',
+    'api/routes/server.ts',
+)
+_CLOUDTAK_FILES_CONFIG_OLD = 'const config = await api.Files.config();'
+_CLOUDTAK_FILES_CONFIG_NEW = (
+    "const config: { uploadSizeLimit?: number } = await api.Files.config().catch(async () => "
+    "(await api.fetch(new URL('/Marti/api/files/config', api.url), { method: 'GET' })) "
+    "as { uploadSizeLimit?: number });"
+)
+# Same edit on a remote CloudTAK host: perl with | as the s||| delimiter, \x27 for each quote.
+_CLOUDTAK_REMOTE_FILES_CONFIG_PERL = (
+    "cd ~/CloudTAK && for f in " + ' '.join(_CLOUDTAK_SERVER_ROUTE_FILES) + "; do "
+    "[ -f \"$f\" ] && perl -i -pe 's|const config = await api\\.Files\\.config\\(\\);|"
+    "const config: { uploadSizeLimit?: number } = await api.Files.config().catch(async () => "
+    "(await api.fetch(new URL(\\x27/Marti/api/files/config\\x27, api.url), { method: \\x27GET\\x27 })) "
+    "as { uploadSizeLimit?: number });| unless m|Marti/api/files/config|' \"$f\"; done; true"
+)
+
+
+def _patch_cloudtak_files_config(cloudtak_dir=None):
+    """Make CloudTAK's server route fall back to TAK Server 5.9-R39's new file-config path
+    (see the ops #1924 note above). Idempotent; returns True if the file changed."""
+    if cloudtak_dir is None:
+        cloudtak_dir = os.path.expanduser('~/CloudTAK')
+    for rel in _CLOUDTAK_SERVER_ROUTE_FILES:
+        path = os.path.join(cloudtak_dir, *rel.split('/'))
+        if not os.path.isfile(path):
+            continue
+        with open(path) as f:
+            cur = f.read()
+        if '/Marti/api/files/config' in cur or cur.count(_CLOUDTAK_FILES_CONFIG_OLD) != 1:
+            return False
+        with open(path, 'w') as f:
+            f.write(cur.replace(_CLOUDTAK_FILES_CONFIG_OLD, _CLOUDTAK_FILES_CONFIG_NEW))
+        return True
+    return False
+
+
 def _cloudtak_build_arm64_media(cloudtak_dir=None, plog=None):
     """arm64 only: build media-infra from source and tag it as the exact image
     CloudTAK's compose pins, so `docker compose up` uses the local arm64 build
@@ -70489,6 +70538,9 @@ def run_cloudtak_deploy(cfg=None):
             # GH #384: the tiles build must not need outside map servers.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_LIVE_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote tiles build to skip live-network tests (non-fatal)")
+            # ops #1924: TAK Server 5.9 moved the file-config endpoint; CloudTAK must try both.
+            if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_FILES_CONFIG_PERL, timeout=30)[0]:
+                plog("  ⚠ Could not set the remote CloudTAK TAK Server 5.9 file-config fallback (non-fatal)")
 
             # ops #631: limit the published API, tiles, video, PostGIS and store ports to the
             # console BEFORE the containers start (Docker-published ports are filtered in
@@ -70923,6 +70975,11 @@ def run_cloudtak_deploy(cfg=None):
                     plog("  tiles build: skipping CloudTAK's live-network tests (they need outside map servers)")
             except Exception as _te:
                 plog(f"  ⚠ tiles live-test skip not applied (non-fatal): {str(_te)[:100]}")
+            try:
+                if _patch_cloudtak_files_config(cloudtak_dir):
+                    plog("  CloudTAK: added the TAK Server 5.9 file-config fallback (/Marti/api/files/config)")
+            except Exception as _te:
+                plog(f"  ⚠ TAK Server 5.9 file-config fallback not applied (non-fatal): {str(_te)[:100]}")
             if _patch_cloudtak_compose_ports(cloudtak_dir):
                 plog("  ✓ Compose port bindings hardened → loopback (media 9997, api 5000, tiles 5002, store 9002; events/postgis/store-9000 unpublished)")
         except Exception as _ppe:
@@ -73319,6 +73376,9 @@ def run_cloudtak_update():
             # GH #384: and put back the tiles build's live-network test skip.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_LIVE_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote tiles build to skip live-network tests (non-fatal)")
+            # ops #1924: and the TAK Server 5.9 file-config fallback.
+            if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_FILES_CONFIG_PERL, timeout=30)[0]:
+                plog("  ⚠ Could not set the remote CloudTAK TAK Server 5.9 file-config fallback (non-fatal)")
             if os.path.isdir(_cloudtak_hooks_dir()):
                 plog("  ⚠ Pre-build hooks only run for a CloudTAK on this server — not run on the remote host")
         else:
@@ -73332,6 +73392,11 @@ def run_cloudtak_update():
                     plog("  tiles build: skipping CloudTAK's live-network tests (they need outside map servers)")
             except Exception as _te:
                 plog(f"  ⚠ tiles live-test skip not applied (non-fatal): {str(_te)[:100]}")
+            try:
+                if _patch_cloudtak_files_config(cloudtak_dir):
+                    plog("  re-applied the TAK Server 5.9 file-config fallback after checkout")
+            except Exception as _te:
+                plog(f"  ⚠ TAK Server 5.9 file-config fallback not applied (non-fatal): {str(_te)[:100]}")
             try:
                 _patch_cloudtak_minio_registry(cloudtak_dir)
                 if _patch_cloudtak_compose_ports(cloudtak_dir):
