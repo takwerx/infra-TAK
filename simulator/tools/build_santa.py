@@ -184,6 +184,7 @@ HOTLINE_DIAL = '1-877-446-6723'     # on SANTA's contact: ATAK shows it with a c
 NM = 1852.0
 KT = NM / 3600.0
 FT = 0.3048
+HQ_POS = (84.42, -1.0)          # JINGLE BELLE: beside Santa's parking spot, not on it (AJ)
 ARTIC_POS = (84.45, 2.0)        # ARTIC10, White (Santa is the only Red): the TOC at the Pole (runs the launch)
 FROSTY_POS = (84.55, -2.0)      # FROSTY99, Green: the Pole landing zone
 HUNTRESS_POS = (43.2336, -75.4070)   # east air defense sector, Rome NY
@@ -387,7 +388,7 @@ def main(src, dst):
         # Command at the North Pole: a White HQ user that does not move.
         {'id': 'hq', 'callsign': 'JINGLE BELLE', 'type': 'a-f-G-U-C', 'team': 'White', 'role': 'HQ',
          'contact': True, 'interval_s': 10, 'stale_s': 60,
-         'path': {'kind': 'track', 'points': [[0, POLE[0], POLE[1], 0.0], [t_end, POLE[0], POLE[1], 0.0]]},
+         'path': {'kind': 'track', 'points': [[0, HQ_POS[0], HQ_POS[1], 0.0], [t_end, HQ_POS[0], HQ_POS[1], 0.0]]},
          'remarks': 'North Pole Christmas Eve command center. Runs the flight from the Pole.'},
         # The elves are team members like a real ATAK user: a Green team dot, listed in Contacts.
         {'id': 'elf1', 'callsign': 'LITTLE DRUMMER BOY', 'type': 'a-f-G-U-C', 'team': 'Green',
