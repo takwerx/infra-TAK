@@ -141,21 +141,87 @@ fi
 
 # Recover the WHOLE project. `up -d` starts whatever is missing (web, worker, Postgres)
 # and leaves running services and every volume alone.
-ACTION="docker compose up -d (in $PORTAL_DIR)"
-if [ -f "$PORTAL_DIR/docker-compose.yml" ] && (cd "$PORTAL_DIR" && docker compose up -d >>/var/log/takguard/restarts.log 2>&1); then
-  RESULT="ok"
-else
-  ACTION="docker start tak-portal (compose unavailable — web container only)"
-  if docker start tak-portal >>/var/log/takguard/restarts.log 2>&1; then RESULT="ok"; else RESULT="FAILED"; fi
-fi
-echo "$TS | restart | TAK Portal service(s) not running: ${DOWN}— recovered via ${ACTION}: ${RESULT}" >> /var/log/takguard/restarts.log
+#
+# ops #2272 (GH #1103): "ok" used to mean only that a command returned 0. `docker compose up -d`
+# failed (a leftover containerd task folder blocked the worker), the fallback `docker start tak-portal`
+# returned 0 because the web container was already running, and the mail said "restarted" while the
+# worker stayed down. Now: (1) the output of the start is kept; (2) the containerd "mkdir ...: file exists"
+# error (or its second form, "could not delete stale containerd task object" with an empty shim) is healed by
+# gd_heal_stale_tasks (every safety check is in the lib) and the start runs once more;
+# (3) after a short wait EVERY service that was down is checked again. Only then is the result "ok".
+RECOVER_LOG="$(mktemp /tmp/gd-takportal-recover.XXXXXX)"
+tp_service_running() {
+  local _svc="$1" _st
+  _st="$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT}" \
+                      --filter "label=com.docker.compose.service=${_svc}" \
+                      --filter "label=com.docker.compose.oneoff=False" \
+                      --format '{{.State}}' 2>/dev/null | head -1)"
+  if [ -z "$_st" ] && [ "$_svc" = "$WEB_SERVICE" ]; then
+    _st="$(docker ps -a --filter 'name=^tak-portal$' --format '{{.State}}' 2>/dev/null | head -1)"
+  fi
+  [ "$_st" = "running" ]
+}
+tp_recover() {
+  : > "$RECOVER_LOG"
+  ACTION="docker compose up -d (in $PORTAL_DIR)"
+  if [ -f "$PORTAL_DIR/docker-compose.yml" ] && (cd "$PORTAL_DIR" && docker compose up -d >>"$RECOVER_LOG" 2>&1); then
+    RESULT="ok"
+  else
+    ACTION="docker start tak-portal (compose unavailable — web container only)"
+    if docker start tak-portal >>"$RECOVER_LOG" 2>&1; then RESULT="ok"; else RESULT="FAILED"; fi
+  fi
+  cat "$RECOVER_LOG" >> /var/log/takguard/restarts.log 2>/dev/null
+  # The command returning 0 is not enough: wait, then look at every service that was down.
+  sleep 5
+  STILL_DOWN=""
+  for _t in $DOWN; do
+    _s="${_t%%(*}"
+    tp_service_running "$_s" || STILL_DOWN="${STILL_DOWN}${_s} "
+  done
+  if [ -n "$STILL_DOWN" ]; then RESULT="FAILED"; fi
+}
 
-SUBJ="Guard Dog: TAK Portal restarted on $SERVER_IDENTIFIER"
+HEAL_NOTE=""
+tp_recover
+if [ "$RESULT" != "ok" ] && type gd_heal_stale_tasks >/dev/null 2>&1 \
+   && grep -qE '/moby/[0-9a-f]{64}(: file exists|/log\.json: no such file or directory)' "$RECOVER_LOG" 2>/dev/null; then
+  HEAL_OUT="$(gd_heal_stale_tasks "$(cat "$RECOVER_LOG")")"
+  HEAL_RC=$?
+  HEAL_NOTE="$(printf '%s' "$HEAL_OUT" | tr -d '\\' | cut -c1-300)"
+  printf '%s\n' "$HEAL_OUT" | while IFS= read -r _l; do
+    [ -n "$_l" ] && echo "$TS | takportal-watch | $_l" >> /var/log/takguard/restarts.log
+  done
+  if [ "$HEAL_RC" -eq 0 ]; then
+    tp_recover   # the folder is gone: start once more
+  fi
+fi
+echo "$TS | restart | TAK Portal service(s) not running: ${DOWN}— recovered via ${ACTION}: ${RESULT}${STILL_DOWN:+ (still not running: ${STILL_DOWN% })}" >> /var/log/takguard/restarts.log
+
+if [ "$RESULT" = "ok" ]; then
+  SUBJ="Guard Dog: TAK Portal restarted on $SERVER_IDENTIFIER"
+  RESULT_LINE="${RESULT}"
+else
+  SUBJ="Guard Dog: could not restart TAK Portal on $SERVER_IDENTIFIER"
+  ERR_LINE="$(grep -E 'Error response from daemon|file exists|stale containerd task' "$RECOVER_LOG" 2>/dev/null | tail -n 1 | tr -d '\\' | cut -c1-400)"
+  RESULT_LINE="FAILED — still not running: ${STILL_DOWN:-unknown}"
+  [ -n "$ERR_LINE" ] && RESULT_LINE="${RESULT_LINE}
+Docker said: ${ERR_LINE}"
+  if grep -q '/moby/[0-9a-f]\{64\}: file exists' "$RECOVER_LOG" 2>/dev/null; then
+    RESULT_LINE="${RESULT_LINE}
+Cause: containerd left an old task folder for the container, so Docker cannot start it. ${HEAL_NOTE:-Guard Dog did not check the folder.}
+A person must clear it (see public issue #1103)."
+  elif grep -q 'stale containerd task object' "$RECOVER_LOG" 2>/dev/null; then
+    RESULT_LINE="${RESULT_LINE}
+Cause: containerd still lists a task for the container, but the task folder is gone and an empty containerd shim holds the task, so Docker cannot start it. ${HEAL_NOTE:-Guard Dog did not check the shim.}
+A person must stop that empty shim (containerd-shim-runc-v2 with the container id; kill -TERM) and start the container again (see public issue #1103)."
+  fi
+fi
+rm -f "$RECOVER_LOG"
 BODY="TAK Portal service(s) not running for $FAILS consecutive checks: ${DOWN}
 
 Server: $SERVER_IDENTIFIER
 Time (UTC): $TS
-Action: ${ACTION} — ${RESULT}
+Action: ${ACTION} — ${RESULT_LINE}
 
 Check /var/log/takguard/restarts.log for history.
 "
