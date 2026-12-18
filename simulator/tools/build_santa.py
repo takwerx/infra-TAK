@@ -178,6 +178,7 @@ R = 6371008.8
 # The real NORAD Tracks Santa phone line (public; staffed on Dec 24, 4 AM to midnight MST per
 # NORAD's announcements). Re-check noradsanta.org each year before Christmas Eve.
 HOTLINE = '1-877-HI-NORAD (1-877-446-6723)'
+CHAT_ROOM = 'OPERATION SILENT NIGHT'             # every chat goes to its own room, never All Chat Rooms (AJ, Dec 18)
 HOTLINE_DIAL = '1-877-446-6723'     # on SANTA's contact: ATAK shows it with a call button
 
 # ── v2 cast (show ideas from the friend's v2, Dec 18; numbers re-made here on our route) ──
@@ -492,7 +493,7 @@ def main(src, dst):
         if not lo <= t <= hi:            # a unit talks only while it is on the map
             return
         if 0 <= t < duration:
-            events.append({'at_s': r(t, 1), 'kind': 'chat', 'from': who, 'text': text.upper()})
+            events.append({'at_s': r(t, 1), 'kind': 'chat', 'from': who, 'text': text.upper(), 'room': CHAT_ROOM})
 
     def next_visit(t):
         return next(((vt, n) for vt, n in visit_t if vt > t and n), (None, None))
