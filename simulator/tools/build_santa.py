@@ -441,11 +441,13 @@ def main(src, dst):
     doc = {
         'name': 'santa-tracker',
         'title': 'Santa Tracker',
-        'story': ('Santa flies from the North Pole around the world on Christmas Eve, visiting about '
-                  f'{nstops} countries and states near 2100-2300 local time, then flies home. Two elves fly '
-                  'ahead of him, two escorts join him over North America, and the team talks in chat. '
-                  'Start Live on Dec 24 to follow the real clock, or pick a start time and a fast tempo '
-                  'to rehearse. Route points: Natural Earth country and state centroids.'),
+        'story': ('Santa flies from the North Pole around the world on Christmas Eve, west from the '
+                  f'International Date Line: {nstops} stops (every country and territory, big cities, '
+                  'each US state and Canadian province), each about 9 PM local time, then home. Two elves '
+                  'fly ahead of him, two jets escort him from Cape Cod to Hawaii, HQ talks from the Pole, '
+                  'and each place gets a chat line when it is delivered. Start Live to have it start by '
+                  'itself on Dec 24, or pick hours into the trip and a fast tempo to rehearse. '
+                  'Places: Natural Earth (public domain).'),
         'version': 2,
         'duration_s': duration,
         'loop': False,
