@@ -393,7 +393,7 @@ def test_santa_does_not_fly_from_the_caribbean_to_canada_and_back():
     # Maine) and back down to Panama. Canada now comes after the escort join-up, in New England.
     d = json.load(open(SANTA))
     pts = next(e for e in d['entities'] if e['id'] == 'santa')['path']['points']
-    t_canada = next(p[0] for p in pts if abs(p[1] - 46.93) < 0.1 and abs(p[2] + 66.75) < 0.1)
+    t_canada = next(p[0] for p in pts if abs(p[1] - 45.96) < 0.1 and abs(p[2] + 66.64) < 0.1)   # New Brunswick
     t_rp = next(p[0] for p in pts if p[1] == 41.4 and p[2] == -68.0)
     assert t_canada > t_rp
     # after the join-up off Cape Cod, Santa never goes back south of 25° N until the US is done
@@ -466,3 +466,15 @@ def test_every_country_gets_a_delivered_line_without_flooding_the_chat():
     ts = [e['at_s'] for e in lines]
     assert all(b - a >= B.DELIVERY_GAP_S - 0.5 for a, b in zip(ts, ts[1:]))
     assert 'N. CYPRUS' not in text and 'SOMALILAND' not in text     # breakaway regions: not named
+
+
+def test_canada_is_its_provinces_and_territories_not_one_stop():
+    # AJ Dec 18: "he barely touched canada" — the plan had one stop for all of Canada
+    d = json.load(open(SANTA))
+    text = ' '.join(e['text'] for e in d['events'] if e['kind'] == 'chat')
+    for name in ('NEW BRUNSWICK', 'PRINCE EDWARD ISLAND', 'NOVA SCOTIA', 'NEWFOUNDLAND AND LABRADOR',
+                 'NUNAVUT', 'QUEBEC', 'ONTARIO', 'MANITOBA', 'SASKATCHEWAN', 'ALBERTA',
+                 'NORTHWEST TERRITORIES', 'BRITISH COLUMBIA', 'YUKON'):
+        assert name in text, name
+    pts = next(e for e in d['entities'] if e['id'] == 'santa')['path']['points']
+    assert any(abs(p[1] - 60.72) < 0.01 and abs(p[2] + 135.06) < 0.01 for p in pts)   # Whitehorse
