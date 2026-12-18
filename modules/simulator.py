@@ -27,6 +27,7 @@ Imports NOTHING from app.py — every seam arrives through ctx. The only in-repo
 """
 import base64
 import glob
+import hashlib
 import http.client
 import json
 import os
@@ -56,7 +57,7 @@ SIM_MAX_UPLOAD_BYTES = 1_000_000
 SIM_SETTINGS_KEYS = ['simulator_enabled', 'simulator_control_token', 'simulator_lanes',
                      'simulator_default_channel', 'simulator_version',
                      'simulator_auto_rebuild_version', 'simulator_auto_rebuild_tries',
-                     'simulator_publish_password']
+                     'simulator_publish_password', 'simulator_fun_channels', 'simulator_source_hash']
 
 _LANE_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 _CHANNEL_RE = re.compile(r'tak_[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}')
@@ -421,6 +422,22 @@ def _owner_fix_hint():
             f'server, then try again')
 
 
+def _is_read_only_group(channel):
+    """TAK Portal makes `<channel>_READ` (receive only) and `<channel>_WRITE` groups next to a
+    channel. A lane in a _READ group sends to nobody (TAK Server: "server groups ['CA-COR XMAS']
+    do not include 'CA-COR XMAS_READ'", test12 Dec 17), so it is never offered or accepted."""
+    return channel.upper().endswith('_READ')
+
+
+def _fun_channels(settings):
+    """Channels an admin marked "fun" (Santa Tracker, PLAN v10.5.0): a run there acts as on
+    the simulation channel — no typed confirmation, no EX- prefix, no EXERCISE label. Same
+    name rules as a lane; never the simulation channel itself, never an admin group."""
+    return sorted({c for c in (settings.get('simulator_fun_channels') or [])
+                   if isinstance(c, str) and _CHANNEL_RE.fullmatch(c) and not _is_admin_group(c)
+                   and c != SIM_DEFAULT_CHANNEL})
+
+
 def _write_lanes_json(settings):
     """`~/tak-simulator/certs/lanes.json` = {lane_id: channel} for the engine (W9): it
     defaults `/live` and a lane-less `/run` to every enrolled lane on its recorded channel.
@@ -430,7 +447,13 @@ def _write_lanes_json(settings):
         return
     m = {str(r['id']): r['channel'] for r in (settings.get('simulator_lanes') or [])
          if r.get('id') and r.get('channel')}
-    path = os.path.join(d, 'lanes.json')
+    _write_cert_json(d, 'lanes.json', m)
+    # the engine's fun-channel list lives beside it and is rewritten with it (one writer)
+    _write_cert_json(d, 'fun_channels.json', _fun_channels(settings))
+
+
+def _write_cert_json(d, name, obj):
+    path = os.path.join(d, name)
     tmp = f'{path}.tmp'
     try:
         # A leftover tmp the console cannot open for writing (another user's file) is removed
@@ -440,7 +463,7 @@ def _write_lanes_json(settings):
         except FileNotFoundError:
             pass
         with open(tmp, 'w') as f:
-            json.dump(m, f)
+            json.dump(obj, f)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except PermissionError as e:
@@ -810,13 +833,43 @@ def detect(ctx):
     return {'installed': enabled, 'running': running}
 
 
+def _source_hash():
+    """Fingerprint of the engine source this console ships (Dockerfile, engine/*.py,
+    scenarios/*.json). A box that pulls new simulator code under the same VERSION (a dev or
+    `next` box between releases) must still get the new engine and presets: the version string
+    alone never changed there, so the image stayed old and Rebuild Now was hidden (Santa
+    Tracker on test12, Dec 17)."""
+    h = hashlib.sha256()
+    files = [os.path.join(SIM_SOURCE_DIR, 'Dockerfile')]
+    for sub, ext in (('engine', '.py'), ('scenarios', '.json')):
+        d = os.path.join(SIM_SOURCE_DIR, sub)
+        try:
+            files += [os.path.join(d, n) for n in sorted(os.listdir(d)) if n.endswith(ext)]
+        except OSError:
+            pass
+    for path in files:
+        try:
+            with open(path, 'rb') as f:
+                h.update(os.path.relpath(path, SIM_SOURCE_DIR).encode() + b'\0' + f.read() + b'\0')
+        except OSError:
+            pass
+    return h.hexdigest()[:16]
+
+
+def _engine_is_stale(settings, want):
+    """Built by an older console version, or from older source under the same version."""
+    have = (settings.get('simulator_version') or '').strip()
+    return bool(have) and (have != want or (settings.get('simulator_source_hash') or '') != _source_hash())
+
+
 def get_version_info(ctx):
     """The engine ships inside the console: 'update available' = the image was built by
-    an older console version than the one running now (rebuild re-stages the source)."""
+    an older console version, or from older simulator source, than the one running now
+    (rebuild re-stages the source)."""
     settings = ctx['load_settings']()
     have = (settings.get('simulator_version') or '').strip()
     want = ctx.get('VERSION', 'dev')
-    return {'version': have, 'latest': want, 'update_available': bool(have) and have != want}
+    return {'version': have, 'latest': want, 'update_available': _engine_is_stale(settings, want)}
 
 
 def deploy(ctx, job, params):
@@ -903,7 +956,7 @@ def deploy(ctx, job, params):
         changed, msg = _link_cloudtak(ctx, plog)
         plog(f'  {"✓" if changed else "·"} {msg}')
         if changed:
-            plog('  The CloudTAK TAK Simulator panel can be installed from this page (CloudTAK rebuild, 5–10 min).')
+            plog('  The TAK Simulator CloudTAK plugin can be installed from this page (CloudTAK rebuild, 5–10 min).')
         plog('')
         plog('✓ TAK Simulator deployed.')
         plog(f'  Viewers: add users to the "{SIM_DEFAULT_CHANNEL[4:]}" channel in TAK Portal and toggle it on in ATAK.')
@@ -1002,7 +1055,8 @@ def _run_rebuild(ctx):
     try:
         settings = ctx['load_settings']()
         version = ctx.get('VERSION', 'dev')
-        st, _ = _ctl(settings, 'POST', '/stop', {}, timeout=40)
+        # S-W4: a rebuild keeps a scheduled live run; the new engine picks it up at start
+        st, _ = _ctl(settings, 'POST', '/stop', {'keep_schedule': True}, timeout=40)
         plog('━━━ Step 1/3: Re-staging engine source ━━━')
         healed = _heal_and_reenroll(ctx, plog)      # GH #772: certs folder owned by another user
         settings = ctx['load_settings']()
@@ -1026,6 +1080,7 @@ def _run_rebuild(ctx):
         plog('━━━ Step 3/3: Saving version + CloudTAK link ━━━')
         s = ctx['load_settings']()
         s['simulator_version'] = version
+        s['simulator_source_hash'] = _source_hash()     # what this image was built from
         # ops #2287: the "tried this console version" marker is saved ONLY here, after the engine
         # came back and says it can publish test video. A failed rebuild must never leave a marker
         # that says done while ffmpeg is missing (the Rocky 9 update lost its one rebuild that way).
@@ -1078,7 +1133,11 @@ def converge_startup(ctx, log=None):
     have = (settings.get('simulator_version') or '').strip()
     want = str(ctx.get('VERSION', 'dev'))
     if have:
-        old_engine = have != want
+        old_engine = _engine_is_stale(settings, want)
+        if old_engine and have == want:
+            # same version, new simulator source: the try counter is per source, so new code
+            # gets its own tries
+            want = f'{want}+{_source_hash()}'
         if not old_engine:
             # Same version string, but the image may still be older than this console (a box on
             # a dev build between two releases, or a rebuild that was lost). Ask the engine: one
@@ -1095,7 +1154,7 @@ def converge_startup(ctx, log=None):
                 s['simulator_auto_rebuild_tries'] = f'{want}:{tries + 1}'
                 ctx['save_settings'](s)
                 if start_rebuild(ctx):
-                    _log(f'  TAK Simulator: engine (v{have}) cannot publish test video; rebuilding it with the console v{want} (needs ffmpeg; try {tries + 1} of {AUTO_REBUILD_MAX_TRIES})')
+                    _log(f'  TAK Simulator: engine (v{have}) is older than this console (v{want}); rebuilding it (try {tries + 1} of {AUTO_REBUILD_MAX_TRIES})')
                     return True
                 s = ctx['load_settings']()      # one is already running: this call did not count
                 if tries:
@@ -1137,11 +1196,39 @@ def register(ctx):
         if st != 200:
             return jsonify({'channels': [], 'error': f'Authentik HTTP {st}'}), 502
         out = []
+        fun = set(_fun_channels(settings))
         for g in (res or {}).get('results', []):
             n = g.get('name') or ''
-            if n.startswith('tak_') and not _is_admin_group(n) and _CHANNEL_RE.fullmatch(n):
-                out.append({'name': n, 'channel': n[4:], 'is_simulation': n == SIM_DEFAULT_CHANNEL})
-        return jsonify({'channels': out, 'default': SIM_DEFAULT_CHANNEL})
+            if (n.startswith('tak_') and not _is_admin_group(n) and not _is_read_only_group(n)
+                    and _CHANNEL_RE.fullmatch(n)):
+                out.append({'name': n, 'channel': n[4:], 'is_simulation': n == SIM_DEFAULT_CHANNEL,
+                            'is_fun': n in fun})
+        return jsonify({'channels': out, 'default': SIM_DEFAULT_CHANNEL, 'fun': sorted(fun)})
+
+    def fun_channels_view():
+        """GET/POST the fun-channel list (admin on the console only; the engine reads the file
+        the console writes, so a CloudTAK request cannot change it)."""
+        settings = ctx['load_settings']()
+        if request.method == 'GET':
+            return jsonify({'fun': _fun_channels(settings)})
+        data = request.get_json(silent=True) or {}
+        want = data.get('fun')
+        if not isinstance(want, list) or len(want) > 50:
+            return jsonify({'error': 'fun must be a list of channels'}), 400
+        for c in want:
+            if (not isinstance(c, str) or not _CHANNEL_RE.fullmatch(c) or _is_admin_group(c)
+                    or c == SIM_DEFAULT_CHANNEL):
+                return jsonify({'error': f'not a channel that can be fun: {str(c)[:64]!r}'}), 400
+        before = _fun_channels(settings)
+        settings['simulator_fun_channels'] = sorted(set(want))
+        ctx['save_settings'](settings)
+        try:
+            _write_lanes_json(settings)
+        except RuntimeError as e:
+            return jsonify({'error': str(e)}), 500
+        after = _fun_channels(settings)
+        _audit(f'fun channels {before} -> {after} (no EX- prefix, no EXERCISE label, no typed confirmation)')
+        return jsonify({'fun': after})
 
     def scenarios_view():
         sc = _scenario_mod()
@@ -1204,7 +1291,7 @@ def register(ctx):
         data = request.get_json(silent=True) or {}
         lane_id = str(data.get('lane') or '').strip()
         channel = str(data.get('channel') or '').strip()
-        if not _LANE_ID_RE.fullmatch(lane_id) or not _CHANNEL_RE.fullmatch(channel) or _is_admin_group(channel):
+        if not _LANE_ID_RE.fullmatch(lane_id) or not _CHANNEL_RE.fullmatch(channel) or _is_admin_group(channel) or _is_read_only_group(channel):
             return jsonify({'error': 'lane id or channel name has an invalid format'}), 400
         try:
             rec = _ensure_lane(ctx, lane_id, channel, lambda m: print(f'[tak-simulator] {m}', flush=True))
@@ -1222,7 +1309,11 @@ def register(ctx):
         for lid, ch in lanes_in.items():
             if not _LANE_ID_RE.fullmatch(str(lid)) or not isinstance(ch, str) or not _CHANNEL_RE.fullmatch(ch) or _is_admin_group(ch):
                 return jsonify({'error': f'bad lane assignment {lid!r}'}), 400
-        real = sorted({ch for ch in lanes_in.values() if ch != SIM_DEFAULT_CHANNEL})
+            if _is_read_only_group(ch):
+                return jsonify({'error': f'{ch[4:]} only receives: pick the channel without _READ, '
+                                         f'or the simulation reaches no one'}), 400
+        fun = set(_fun_channels(ctx['load_settings']()))
+        real = sorted({ch for ch in lanes_in.values() if ch != SIM_DEFAULT_CHANNEL and ch not in fun})
         typed = ''
         if real:
             typed = str(data.get('confirm_exercise') or '').strip()
@@ -1244,13 +1335,19 @@ def register(ctx):
             'exercise': bool(real),
             'confirm_exercise': typed,      # the engine re-checks it (W9 double gate)
             'default_channel': SIM_DEFAULT_CHANNEL,
-            'lanes': {str(lid): {'channel': ch, 'exercise': ch != SIM_DEFAULT_CHANNEL} for lid, ch in lanes_in.items()},
+            'lanes': {str(lid): {'channel': ch, 'exercise': ch != SIM_DEFAULT_CHANNEL and ch not in fun}
+                      for lid, ch in lanes_in.items()},
             'params': data.get('params') or {},
+            'start': data.get('start', 0),  # S-W2: seconds in, or "live" (the engine validates it)
         }
         settings = ctx['load_settings']()
         st, res = _ctl(settings, 'POST', '/run', payload, timeout=90)
-        if st == 200:
-            _audit(f'run started: {res.get("scenario")} lanes={res.get("lanes")} tempo={payload["tempo"]}'
+        if st == 200 and res.get('scheduled'):
+            sch = res.get('schedule') or {}
+            _audit(f'run scheduled: {res.get("scenario")} opens={sch.get("opens_at")} lanes={sch.get("channels")} '
+                   f'tempo={payload["tempo"]} start=live{" EXERCISE on real channel(s) " + ", ".join(real) if real else ""}')
+        elif st == 200:
+            _audit(f'run started: {res.get("scenario")} lanes={res.get("lanes")} tempo={payload["tempo"]} start={payload["start"]}'
                    f'{" EXERCISE on real channel(s) " + ", ".join(real) if real else ""}')
         return jsonify(res), (200 if st == 200 else (st or 503))
 
@@ -1319,6 +1416,7 @@ def register(ctx):
             {'url': '/api/simulator/scenarios/upload', 'methods': ['POST'], 'endpoint': 'simulator_scenario_upload', 'view': upload_view},
             {'url': '/api/simulator/scenarios/<name>', 'methods': ['DELETE'], 'endpoint': 'simulator_scenario_delete', 'view': delete_scenario_view},
             {'url': '/api/simulator/lanes', 'methods': ['GET', 'POST'], 'endpoint': 'simulator_lanes', 'view': lanes_view},
+            {'url': '/api/simulator/fun-channels', 'methods': ['GET', 'POST'], 'endpoint': 'simulator_fun_channels', 'view': fun_channels_view},
             {'url': '/api/simulator/run', 'methods': ['POST'], 'endpoint': 'simulator_run', 'view': run_view},
             {'url': '/api/simulator/pause', 'methods': ['POST'], 'endpoint': 'simulator_pause', 'view': _passthrough('/pause', 'pause')},
             {'url': '/api/simulator/resume', 'methods': ['POST'], 'endpoint': 'simulator_resume', 'view': _passthrough('/resume', 'resume')},

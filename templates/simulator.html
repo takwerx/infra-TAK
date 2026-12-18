@@ -90,6 +90,7 @@ table.lanes{width:100%;border-collapse:collapse;font-size:12px}table.lanes th{fo
       <span class="dot" style="background:{% if sim.get('running') %}var(--green){% else %}var(--red){% endif %}"></span>
       <span style="font-weight:600">{% if sim.get('running') %}Engine running{% else %}Engine stopped{% endif %}</span>
       <span id="runPill" class="pill pill-idle" style="margin-left:6px">idle</span>
+      <span id="schedNote" class="note" style="margin-left:6px"></span>
       <span style="margin-left:auto;font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--text-dim)">engine v{{ sim_vinfo.get('version')|e }}</span>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
@@ -109,7 +110,7 @@ table.lanes{width:100%;border-collapse:collapse;font-size:12px}table.lanes th{fo
       4. Direct it from the CloudTAK map — drop a radar, aircraft, vessels and ground units, steer them live: <span id="ctakRow" class="note">checking CloudTAK…</span>
     </div>
     <div id="ctakLogWrap" style="display:none;margin-top:8px"><div class="log-box" id="ctakLog" style="max-height:140px"></div></div>
-    <div class="note" style="margin-top:10px">Every simulated object carries <span class="mono">EXERCISE EXERCISE EXERCISE</span> in its remarks. Units on a real channel are prefixed <span class="mono">EX-</span>.</div>
+    <div class="note" style="margin-top:10px">Every simulated object carries <span class="mono">EXERCISE EXERCISE EXERCISE</span> in its remarks. Units on a real channel are prefixed <span class="mono">EX-</span>. On a channel you mark <strong>Fun channel</strong> (for example XMAS) they show as they are, with neither.</div>
   </div>
 </div>
 
@@ -132,11 +133,16 @@ table.lanes{width:100%;border-collapse:collapse;font-size:12px}table.lanes th{fo
   <div class="grid3" style="margin-bottom:14px">
     <div>
       <label class="form-label">Tempo</label>
-      <select class="form-select" id="tempo"><option value="1">1× real time</option><option value="2">2×</option><option value="4">4×</option><option value="10">10×</option></select>
+      <select class="form-select" id="tempo"><option value="1">1× real time</option><option value="2">2×</option><option value="4">4×</option><option value="10">10×</option><option value="60">60× (rehearse)</option><option value="600">600× (rehearse)</option></select>
     </div>
     <div>
       <label class="form-label">Loop</label>
       <select class="form-select" id="loop"><option value="">Scenario default</option><option value="true">Loop until stopped</option><option value="false">Run once</option></select>
+    </div>
+    <div id="startParams" style="display:none">
+      <label class="form-label">Start at</label>
+      <div style="display:flex;gap:8px"><select class="form-select" id="startMode" onchange="document.getElementById('startHours').style.display=this.value==='hours'?'':'none'"><option value="0">The beginning</option><option value="live">Live: follow the real clock (starts by itself)</option><option value="hours">Hours into the trip…</option></select><input class="form-input" id="startHours" placeholder="12" style="display:none;max-width:90px" title="Hours from the start of the scenario"></div>
+      <div class="note" id="startNote" style="margin-top:4px"></div>
     </div>
     <div id="loadParams" style="display:none">
       <label class="form-label">Load: entities / report interval (s)</label>
@@ -227,28 +233,38 @@ function renderScenarios(){ const box=document.getElementById('scenList'); if(!s
 function selectScen(name){ selected=name; renderScenarios(); const s=scenarios.find(x=>x.name===name)||{}; document.getElementById('tempo').value=String(s.default_tempo||1);
   const lp=document.getElementById('loadParams'); if(s.generate){ lp.style.display=''; document.getElementById('genCount').value=s.generate.count; document.getElementById('genCount').placeholder=s.generate.count_min+'–'+s.generate.count_max; } else lp.style.display='none';
   const w=document.getElementById('warnBox'); if(s.warn){ w.style.display=''; w.textContent='⚠ '+s.warn; } else w.style.display='none';
+  // S-W2: a scenario with a clock can start live (on the real UTC clock) or part-way in
+  const sp=document.getElementById('startParams'); if(s.clock){ sp.style.display=''; const pad=n=>String(n).padStart(2,'0'); document.getElementById('startNote').textContent='Live window opens '+pad(s.clock.month)+'-'+pad(s.clock.day)+' '+s.clock.time_utc+' UTC'+(s.global?'. Units fly real places; the AO center is not used.':'.'); } else { sp.style.display='none'; document.getElementById('startMode').value='0'; }
   renderLanes(); }
 function renderLanes(){ const s=scenarios.find(x=>x.name===selected); const box=document.getElementById('laneRows'); if(!s){ box.innerHTML='<div class="note" style="margin-bottom:10px">Pick a scenario to assign its lane(s) to channels.</div>'; updateExercise(); return; }
-  const opts=channels.map(c=>'<option value="'+esc(c.name)+'"'+(c.is_simulation?' selected':'')+'>'+esc(c.channel)+(c.is_simulation?' (simulation — safe default)':'')+'</option>').join('');
-  box.innerHTML='<div class="grid3" style="margin-bottom:10px">'+(s.lanes||['1']).map(l=>'<div><label class="form-label">Lane '+esc(l)+' → channel</label><select class="form-select lane-sel" data-lane="'+esc(l)+'" onchange="updateExercise()">'+opts+'</select></div>').join('')+'</div>';
+  // the operator picks the channel: simulation is the safe default (every install names its
+  // channels its own way, e.g. TAK Portal puts the agency in front)
+  const opts=channels.map(c=>'<option value="'+esc(c.name)+'"'+(c.is_simulation?' selected':'')+'>'+esc(c.channel)+(c.is_simulation?' (simulation — safe default)':'')+(c.is_fun?' (fun)':'')+'</option>').join('');
+  box.innerHTML='<div class="grid3" style="margin-bottom:10px">'+(s.lanes||['1']).map(l=>'<div><label class="form-label">Lane '+esc(l)+' → channel</label><select class="form-select lane-sel" data-lane="'+esc(l)+'" onchange="updateExercise()">'+opts+'</select><label class="note fun-row" style="display:none;margin-top:6px;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" class="fun-box" onchange="setFun(this)"> Fun channel: show units as they are (no EX-, no EXERCISE label)</label></div>').join('')+'</div>';
   updateExercise(); }
 function laneMap(){ const m={}; document.querySelectorAll('.lane-sel').forEach(el=>{ m[el.dataset.lane]=el.value; }); return m; }
-function updateExercise(){ const real=[...new Set(Object.values(laneMap()).filter(c=>c!==DEFAULT_CHANNEL))].sort(); const p=document.getElementById('exPanel'); if(real.length){ p.classList.add('open'); document.getElementById('exNames').textContent=real.join(', '); document.getElementById('exConfirm').placeholder=real.join(', '); } else { p.classList.remove('open'); document.getElementById('exConfirm').value=''; } }
+function isFun(name){ const c=channels.find(x=>x.name===name); return !!(c&&c.is_fun); }
+function setFun(box){ const sel=box.closest('div').querySelector('.lane-sel'); const ch=sel.value; let fun=channels.filter(c=>c.is_fun).map(c=>c.name); fun=box.checked?[...new Set(fun.concat([ch]))]:fun.filter(n=>n!==ch);
+  api('/api/simulator/fun-channels',{method:'POST',body:JSON.stringify({fun:fun})}).then(r=>{ if(!r.ok){ box.checked=!box.checked; document.getElementById('runMsg').textContent='✗ '+(r.d.error||'could not save'); return; } const now=r.d.fun||[]; channels.forEach(c=>{ c.is_fun=now.includes(c.name); }); const keep=laneMap(); renderLanes(); document.querySelectorAll('.lane-sel').forEach(el=>{ if(keep[el.dataset.lane]) el.value=keep[el.dataset.lane]; }); updateExercise(); }); }
+function updateExercise(){ document.querySelectorAll('.lane-sel').forEach(el=>{ const row=el.parentNode.querySelector('.fun-row'); if(!row) return; const show=el.value!==DEFAULT_CHANNEL; row.style.display=show?'flex':'none'; row.querySelector('.fun-box').checked=isFun(el.value); });
+  const real=[...new Set(Object.values(laneMap()).filter(c=>c!==DEFAULT_CHANNEL&&!isFun(c)))].sort(); const p=document.getElementById('exPanel'); if(real.length){ p.classList.add('open'); document.getElementById('exNames').textContent=real.join(', '); document.getElementById('exConfirm').placeholder=real.join(', '); } else { p.classList.remove('open'); document.getElementById('exConfirm').value=''; } }
 function runStart(){ const msg=document.getElementById('runMsg'); if(!selected){ msg.textContent='Pick a scenario first.'; return; }
   const lat=parseFloat(document.getElementById('lat').value), lon=parseFloat(document.getElementById('lon').value); if(isNaN(lat)||isNaN(lon)){ msg.textContent='Enter an AO center.'; return; }
   try{ localStorage.setItem('sim.center', JSON.stringify({lat:lat,lon:lon})); }catch(e){}
   const body={scenario:selected, center:{lat:lat,lon:lon}, tempo:parseInt(document.getElementById('tempo').value,10), lanes:laneMap(), params:{}};
   const lv=document.getElementById('loop').value; if(lv) body.loop=(lv==='true');
+  const sm=document.getElementById('startMode').value; if(sm==='live') body.start='live'; else if(sm==='hours'){ const h=parseFloat(document.getElementById('startHours').value); if(isNaN(h)||h<0){ msg.textContent='Enter the hours into the trip to start at.'; return; } body.start=Math.round(h*3600); }
   const s=scenarios.find(x=>x.name===selected)||{}; if(s.generate){ const c=parseInt(document.getElementById('genCount').value,10); if(c) body.params.count=c; const i=parseFloat(document.getElementById('genInterval').value); if(i) body.params.interval_s=i; const r=parseInt(document.getElementById('genRate').value,10); if(r) body.params.max_msgs_per_sec=r; }
   const real=Object.values(body.lanes).some(c=>c!==DEFAULT_CHANNEL); if(real) body.confirm_exercise=document.getElementById('exConfirm').value.trim();
   msg.textContent='Starting… (enrolling / connecting lanes)'; document.getElementById('btnStart').disabled=true;
-  api('/api/simulator/run',{method:'POST',body:JSON.stringify(body)}).then(r=>{ if(r.ok&&r.d.started){ msg.textContent='Running '+r.d.scenario+' — '+r.d.entities+' entities on '+Object.keys(r.d.lanes||{}).length+' lane(s).'; } else { msg.textContent='✗ '+(r.d.error||'failed')+(r.d.errors?': '+r.d.errors.slice(0,3).join('; '):''); document.getElementById('btnStart').disabled=false; } refreshStatus(); });
+  api('/api/simulator/run',{method:'POST',body:JSON.stringify(body)}).then(r=>{ if(r.ok&&r.d.scheduled){ const sc=r.d.schedule||{}; msg.textContent='Scheduled: '+(sc.title||r.d.scenario)+' starts by itself at '+sc.opens_at+'. You can close this page. Stop cancels it.'; } else if(r.ok&&r.d.started){ msg.textContent='Running '+r.d.scenario+' — '+r.d.entities+' entities on '+Object.keys(r.d.lanes||{}).length+' lane(s).'; } else { msg.textContent='✗ '+(r.d.error||'failed')+(r.d.errors?': '+r.d.errors.slice(0,3).join('; '):''); document.getElementById('btnStart').disabled=false; } refreshStatus(); });
 }
 function runCtl(verb){ api('/api/simulator/'+verb,{method:'POST',body:'{}'}).then(r=>{ document.getElementById('runMsg').textContent=r.ok?(verb+' → '+r.d.state):('✗ '+(r.d.error||'failed')); refreshStatus(); }); }
 function fmt(s){ s=Math.round(s||0); const m=Math.floor(s/60), r=s%60; return m+':'+String(r).padStart(2,'0'); }
 function refreshStatus(){ api('/api/simulator/status').then(r=>{ const e=r.d.engine; const run=e&&e.run; const state=e?e.state:'down';
-  const pill=document.getElementById('runPill'); pill.textContent=e?state:'engine down'; pill.className='pill '+(state==='running'?'pill-run':state==='paused'?'pill-pause':state==='stopping'?'pill-stop':'pill-idle');
-  const live=state==='running'||state==='paused'; document.getElementById('btnStart').disabled=live||state==='stopping'; document.getElementById('btnPause').disabled=state!=='running'; document.getElementById('btnResume').disabled=state!=='paused'; document.getElementById('btnStop').disabled=!live;
+  const pill=document.getElementById('runPill'); pill.textContent=e?state:'engine down'; pill.className='pill '+(state==='running'?'pill-run':state==='paused'||state==='scheduled'?'pill-pause':state==='stopping'?'pill-stop':'pill-idle');
+  const sch=e&&e.schedule; document.getElementById('schedNote').textContent=sch?((sch.open?'Live window open until ':'Starts by itself at ')+(sch.open?sch.closes_at:sch.opens_at)+' on '+(sch.channels||[]).join(', ')):'';
+  const live=state==='running'||state==='paused'; document.getElementById('btnStart').disabled=live||state==='stopping'; document.getElementById('btnPause').disabled=state!=='running'; document.getElementById('btnResume').disabled=state!=='paused'; document.getElementById('btnStop').disabled=!(live||sch);
   if(run){ document.getElementById('stScen').textContent=run.title||run.scenario; document.getElementById('stClock').textContent='t+'+fmt(run.sim_t)+' / '+fmt(run.duration_s)+' @'+run.tempo+'×'; document.getElementById('stElapsed').textContent=fmt(run.uptime_s); document.getElementById('stEnt').textContent=run.entities_alive+' / '+run.entities_total; document.getElementById('stEv').textContent=run.events_fired+' / '+run.events_total; document.getElementById('stLoops').textContent=run.loops_done; }
   const lanes=(run&&run.lanes)||[]; const tb=document.getElementById('laneTable');
   const rows=lanes.length?lanes:(r.d.lanes||[]).map(l=>({id:l.id,channel:l.channel,connected:null,sent:'—',msgs_per_s:'—',dropped:'—',last_error:''}));
@@ -261,9 +277,9 @@ let ctakInstalling=false;
 function renderCloudtak(c){ const row=document.getElementById('ctakRow'); if(!row||ctakInstalling) return;
   if(!c||!c.installed){ row.innerHTML='CloudTAK is not installed on this box.'; return; }
   if(c.plugin_installed){ row.innerHTML='<a href="'+esc(c.panel_url)+'" target="_blank" rel="noopener" style="color:var(--cyan)">Open in CloudTAK ↗</a> <span class="note">(menu → TAK Simulator; hard-refresh CloudTAK after an install)</span>'; return; }
-  row.innerHTML='<button class="btn btn-primary" style="font-size:11px" id="ctakInstallBtn" onclick="installPanel()">Install CloudTAK panel</button> <span class="note">rebuilds the CloudTAK API image, 5–10 min</span>'; }
+  row.innerHTML='<button class="btn btn-primary" style="font-size:11px" id="ctakInstallBtn" onclick="installPanel()">Install CloudTAK plugin</button> <span class="note">rebuilds the CloudTAK API image, 5–10 min</span>'; }
 function installPanel(){ const b=document.getElementById('ctakInstallBtn'); if(b) b.disabled=true; ctakInstalling=true;
-  document.getElementById('ctakRow').innerHTML='<span class="note">Installing the TAK Simulator panel into CloudTAK…</span>'; document.getElementById('ctakLogWrap').style.display='';
+  document.getElementById('ctakRow').innerHTML='<span class="note">Installing the TAK Simulator plugin into CloudTAK…</span>'; document.getElementById('ctakLogWrap').style.display='';
   api('/api/cloudtak/plugins/action',{method:'POST',body:JSON.stringify({plugin:'taksim',action:'install'})}).then(r=>{ if(!r.ok||!r.d.ok){ ctakInstalling=false; document.getElementById('ctakRow').innerHTML='✗ '+esc(r.d.error||'could not start the install'); return; } pollPanel(); }); }
 function pollPanel(){ api('/api/cloudtak/plugins/log?index=0').then(r=>{ const d=r.d; const box=document.getElementById('ctakLog'); box.innerHTML=(d.entries||[]).map(l=>'<div>'+esc(l)+'</div>').join(''); box.scrollTop=box.scrollHeight;
   if(d.running){ setTimeout(pollPanel,4000); return; } ctakInstalling=false;

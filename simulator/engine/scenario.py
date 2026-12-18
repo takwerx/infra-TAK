@@ -58,14 +58,15 @@ MAX_AREAS = 50
 MAX_STR = 200
 MAX_TEXT = 500
 MAX_OFFSET_M = 200_000.0        # ±200 km from center
-MAX_DURATION_S = 86_400
+MAX_DURATION_S = 172_800        # 48 h: a world tour (Santa) is about 34 h
 MAX_SPEED_MPS = 400.0
+MAX_TRACK_POINTS = 5000         # a `track` path: timed absolute points
 MIN_INTERVAL_S, MAX_INTERVAL_S = 0.5, 600.0
 MIN_STALE_S, MAX_STALE_S = 5.0, 86_400.0
 MAX_RADIUS_M = 100_000.0
 MAX_HAE_M = 30_000.0
 MAX_GENERATE = 2500
-TEMPOS = (1, 2, 4, 10)
+TEMPOS = (1, 2, 4, 10, 60, 600)   # 60/600: rehearse a long (clock) scenario in minutes
 DEFAULT_MAX_MSGS_PER_SEC = 200    # per lane — fleet constant (§4.3 rate governor)
 MAX_MSGS_PER_SEC_CEILING = 5000   # what a load run may ask for, never persisted
 # v2 detection caps (W2 performance guard: detection is O(sensors × targets) per tick)
@@ -81,6 +82,8 @@ LANE_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 COT_TYPE_RE = re.compile(r'[a-zA-Z][a-zA-Z0-9.-]{0,39}')
 CHANNEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}')
 COLOR_RE = re.compile(r'#[0-9a-fA-F]{6}')
+PHONE_RE = re.compile(r'\+?[0-9][0-9 ().-]{2,30}')
+TIME_RE = re.compile(r'([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]')
 STREAM_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 PRINTABLE_RE = re.compile(r'^[\x20-\x7e -￿]*$')
 
@@ -89,7 +92,7 @@ TEAMS = ('White', 'Yellow', 'Orange', 'Magenta', 'Red', 'Maroon', 'Purple', 'Dar
 ROLES = ('Team Member', 'Team Lead', 'HQ', 'Sniper', 'Medic', 'Forward Observer', 'RTO', 'K9')
 EMERGENCIES = ('911 Alert', 'Ring The Bell', 'In Contact', 'Geo-fence Breached')
 
-PATH_KINDS = ('waypoints', 'random_walk', 'orbit', 'static', 'heading')
+PATH_KINDS = ('waypoints', 'random_walk', 'orbit', 'static', 'heading', 'track')
 DETECT_KINDS = ('air', 'sea', 'ground')
 # CoT battle dimension (third field of an `a-…` type) -> detection domain. Subsurface and
 # space fold into the nearest of the three kinds a sensor can be told to detect.
@@ -227,6 +230,36 @@ class _V:
         out = [self.point(p, f'{path}[{i}]') for i, p in enumerate(v)]
         return None if any(p is None for p in out) else out
 
+    def track(self, v, path):
+        """`track` points: [[t_s, lat, lon], …] or [[t_s, lat, lon, hae_m], …], absolute
+        positions (the run center does not move them), t strictly increasing. One point is a
+        fixed position anywhere on the globe."""
+        if not isinstance(v, list) or not (1 <= len(v) <= MAX_TRACK_POINTS):
+            self.err(path, f'needs between 1 and {MAX_TRACK_POINTS} points [t_s, lat, lon(, hae_m)]')
+            return None
+        out, prev = [], None
+        for i, p in enumerate(v):
+            pp = f'{path}[{i}]'
+            if (not isinstance(p, list) or len(p) not in (3, 4)
+                    or any(isinstance(c, bool) or not isinstance(c, (int, float)) for c in p)):
+                self.err(pp, 'must be [t_s, lat, lon] or [t_s, lat, lon, hae_m]')
+                return None
+            t, lat, lon = float(p[0]), float(p[1]), float(p[2])
+            hae = float(p[3]) if len(p) == 4 else None
+            if not (0 <= t <= MAX_DURATION_S) or (prev is not None and t <= prev):
+                self.err(pp, 't_s must be 0…duration and strictly increasing')
+                return None
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                self.err(pp, 'lat/lon out of range')
+                return None
+            if hae is not None and not (-500 <= hae <= MAX_HAE_M):
+                self.err(pp, f'hae_m must be -500…{int(MAX_HAE_M)}')
+                return None
+            # a list (not a tuple with None) so a normalized document round-trips through JSON
+            out.append([t, lat, lon] if hae is None else [t, lat, lon, hae])
+            prev = t
+        return out
+
 
 def _validate_path(v, path, areas, spec):
     p = v.obj(spec, path, allowed=('kind', 'points', 'speed_mps', 'loop', 'pause_s', 'area',
@@ -266,6 +299,13 @@ def _validate_path(v, path, areas, spec):
         out['clockwise'] = v.boolean(p.get('clockwise', True), f'{path}.clockwise')
     elif kind == 'static':
         out['at'] = v.point(p.get('at', [0, 0]), f'{path}.at')
+    elif kind == 'track':
+        # absolute, time-driven (Santa Tracker, PLAN v10.5.0 S-W1): the unit is where the
+        # track says at sim time t — no speed cap, the run center does not move it
+        if 'points' not in p:
+            v.err(f'{path}.points', 'required for track')
+            return None
+        out['points'] = v.track(p['points'], f'{path}.points')
     elif kind == 'heading':
         # straight line from `at` on a fixed course until the director changes it (W9)
         out['at'] = v.point(p.get('at', [0, 0]), f'{path}.at')
@@ -323,7 +363,7 @@ def _validate_entity(v, e, path, areas, defaults):
     o = v.obj(e, path, allowed=('id', 'callsign', 'type', 'team', 'role', 'lane', 'path',
                                 'interval_s', 'stale_s', 'hae_m', 'spawn_at_s', 'despawn_at_s',
                                 'sensor', 'video', 'remarks',
-                                'silent', 'detected_type', 'detected_callsign', 'eud'),
+                                'silent', 'detected_type', 'detected_callsign', 'eud', 'phone', 'contact'),
               required=('id', 'callsign', 'type', 'path'))
     if o is None:
         return None
@@ -345,6 +385,11 @@ def _validate_entity(v, e, path, areas, defaults):
                          else v.number(o.get('despawn_at_s'), f'{path}.despawn_at_s', 0, MAX_DURATION_S)),
         'remarks': (None if o.get('remarks') is None
                     else v.string(o.get('remarks'), f'{path}.remarks', MAX_TEXT)),
+        # a phone number on the unit's contact: ATAK shows it with a call button
+        'phone': (None if o.get('phone') is None
+                  else v.string(o.get('phone'), f'{path}.phone', 32, PHONE_RE)),
+        # listed under ATAK Contacts as well as on the map (an EUD only)
+        'contact': v.boolean(o.get('contact', False), f'{path}.contact'),
         'sensor': None, 'video': None,
         # v2: a silent entity never reports itself — it exists on the wire only as the
         # track(s) of the sensor(s) that see it, typed `detected_type` (default: the
@@ -383,6 +428,9 @@ def _validate_entity(v, e, path, areas, defaults):
         vd = v.obj(o['video'], f'{path}.video', allowed=('stream',), required=('stream',))
         if vd is not None:
             out['video'] = {'stream': v.string(vd.get('stream'), f'{path}.video.stream', 64, STREAM_RE)}
+    if (out['path'] or {}).get('kind') == 'track' and (out['sensor'] or out['silent']):
+        # sensors and detection work on the local plane; a globe-spanning track is not on it
+        v.err(f'{path}.path', 'a track unit cannot carry a sensor or be silent')
     return out
 
 
@@ -508,7 +556,7 @@ def validate(doc, name=None, live=False):
     v = _V()
     o = v.obj(doc, '$', allowed=('name', 'title', 'story', 'version', 'duration_s', 'loop',
                                  'defaults', 'areas', 'entities', 'events', 'generate', 'warn',
-                                 'default_tempo', 'center'),
+                                 'default_tempo', 'center', 'clock'),
               required=('title', 'duration_s'))
     if o is None:
         raise ScenarioError(v.errors)
@@ -524,7 +572,16 @@ def validate(doc, name=None, live=False):
         # v2: where the layout was made (written by /save) so it can be reopened there
         # (W3 `recenter: false`); a preset has none — it runs wherever the operator centers it.
         'center': None,
+        # S-W2: the real UTC time of t=0 (this year), so a run can follow the clock ("live")
+        'clock': None,
     }
+    if o.get('clock') is not None:
+        ck = v.obj(o['clock'], '$.clock', allowed=('month', 'day', 'time_utc'),
+                   required=('month', 'day', 'time_utc'))
+        if ck is not None:
+            out['clock'] = {'month': v.number(ck.get('month'), '$.clock.month', 1, 12, True),
+                            'day': v.number(ck.get('day'), '$.clock.day', 1, 31, True),
+                            'time_utc': v.string(ck.get('time_utc'), '$.clock.time_utc', 8, TIME_RE)}
     if o.get('center') is not None:
         c = v.obj(o['center'], '$.center', allowed=('lat', 'lon'), required=('lat', 'lon'))
         if c is not None:
@@ -626,7 +683,7 @@ def validate_run_params(p, lane_ids_available):
     the request: the engine maps a lane id to /certs/lane-<id>.pem itself."""
     v = _V()
     o = v.obj(p, 'run', allowed=('scenario', 'center', 'tempo', 'loop', 'lanes', 'exercise',
-                                 'params', 'default_channel', 'confirm_exercise'),
+                                 'params', 'default_channel', 'confirm_exercise', 'start'),
               required=('scenario', 'center', 'lanes'))
     if o is None:
         raise ScenarioError(v.errors)
@@ -642,6 +699,10 @@ def validate_run_params(p, lane_ids_available):
     out['center'] = (v.number(c.get('lat'), 'run.center.lat', -90, 90),
                      v.number(c.get('lon'), 'run.center.lon', -180, 180))
     out['tempo'] = v.choice(o.get('tempo', 1), 'run.tempo', TEMPOS)
+    # S-W2: where in the scenario the run begins — seconds in, or "live" (now on the
+    # scenario's clock; resolved against the document at run start)
+    st = o.get('start', 0)
+    out['start'] = 'live' if st == 'live' else v.number(st, 'run.start', 0, MAX_DURATION_S)
     out['loop'] = None if o.get('loop') is None else v.boolean(o.get('loop'), 'run.loop')
     out['exercise'] = v.boolean(o.get('exercise', False), 'run.exercise')
     out['default_channel'] = v.string(o.get('default_channel', 'tak_simulation'), 'run.default_channel', 64, CHANNEL_RE)
@@ -876,4 +937,7 @@ def summarize(doc):
         # v2: what the picker says next to the counts ("3 sensors detecting, 5 silent targets")
         'silent': sum(1 for e in doc['entities'] if e['silent']),
         'sensors_detecting': sum(1 for e in doc['entities'] if e['sensor'] and e['sensor'].get('detect')),
+        # S-W2/S-W3: the page offers "Start at" when there is a clock, and pre-selects the channel
+        'clock': doc.get('clock'),
+        'global': any(e['path']['kind'] == 'track' for e in doc['entities']),
     }

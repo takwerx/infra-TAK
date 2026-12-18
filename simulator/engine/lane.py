@@ -43,6 +43,8 @@ import ssl
 import threading
 import time
 
+from . import cot
+
 
 class LaneError(Exception):
     pass
@@ -50,7 +52,7 @@ class LaneError(Exception):
 
 class Lane:
     def __init__(self, lane_id, channel, cert_path, ca_path, host, port=8089, api_port=8443,
-                 exercise=False, log=None, dry_run=False):
+                 exercise=False, log=None, dry_run=False, fun=False):
         self.id = str(lane_id)
         self.channel = channel
         self.cert_path = cert_path
@@ -59,6 +61,7 @@ class Lane:
         self.port = int(port)
         self.api_port = int(api_port)
         self.exercise = bool(exercise)
+        self.fun = bool(fun) and not self.exercise     # fun channel: no EXERCISE label (cot.strip_exercise_remark)
         self.log = log or (lambda m: None)
         self.dry_run = bool(dry_run)
 
@@ -171,6 +174,8 @@ class Lane:
     def send(self, xml, block=False):
         """Queue one event. Non-blocking by default (the governor is the real limiter);
         `block=True` is for stop-deletes, which must never be dropped."""
+        if self.fun:
+            xml = cot.strip_exercise_remark(xml)
         if self.dry_run:
             self.sent += 1
             self._sent_times.append(time.monotonic())
@@ -204,7 +209,7 @@ class Lane:
 
     def stats(self):
         return {
-            'id': self.id, 'channel': self.channel, 'exercise': self.exercise,
+            'id': self.id, 'channel': self.channel, 'exercise': self.exercise, 'fun': self.fun,
             'connected': self.connected, 'connected_at': self.connected_at,
             'sent': self.sent, 'received': self.received, 'dropped': self.dropped,
             'queued': self._q.qsize(), 'errors': self.errors, 'last_error': self.last_error,
