@@ -30,6 +30,10 @@ def check(scen, plan):
     for s in plan['stops']:
         stops.setdefault(s['name'], (s['lat'], s['lon']))
     name_of = {v.upper(): k for k, v in B.US_STATES.items()}
+    kind_of = {x['name']: x['kind'] for x in plan['stops']}
+    for k, v in B.DISPLAY.items():
+        if v:
+            name_of.setdefault(v.upper(), k)
 
     def at(p, t):
         ts = [x[0] for x in p]
@@ -50,7 +54,26 @@ def check(scen, plan):
         """Every stop the text can mean (GEORGIA = the state GA or the country)."""
         t = txt.strip().upper()
         out = [name_of[t]] if t in name_of else []
-        return out + [n for n in stops if n.upper() == t]
+        return out + [n for n in stops if n.upper() == t and n not in out]
+
+    def split_places(txt):
+        """'A, B AND C' -> [A, B, C]; a name with AND in it (TRINIDAD AND TOBAGO) stays whole."""
+        parts = [x.strip() for x in txt.split(', ')]
+        last = parts.pop()
+        if not resolve(last) and ' AND ' in last:
+            for i in range(len(last)):
+                if last.startswith(' AND ', i) and resolve(last[:i]) and resolve(last[i + 5:]):
+                    parts += [last[:i], last[i + 5:]]
+                    break
+            else:
+                parts.append(last)
+        else:
+            parts.append(last)
+        return parts
+
+    delivery_res = [re.compile('^' + re.escape(text.upper()).replace(re.escape('{PLACES}'), '(?P<p>.+)') + '$')
+                    for _, text in B.DELIVERY_TALK]
+    delivered = {}
 
     problems, checked = [], 0
     def bad(ev, why): problems.append(f"{ev['at_s']/3600:6.2f}h {ev['from']:8} {ev['text'][:70]} -> {why}")
@@ -61,6 +84,17 @@ def check(scen, plan):
         m = re.match(r'(?:NEXT STOP|FIRST STOP) (.+?),? (?:TIME OVER TARGET|AT) (\d{4})Z', tx) or \
             re.match(r'PREP TEAM IS MOVING\. FIRST STOP (.+?) AT (\d{4})Z', tx)
         m2 = re.match(r'(?:AIRSPACE|AIR TRAFFIC) OVER (.+?) IS', tx)
+        md = next((x.match(tx) for x in delivery_res if x.match(tx)), None)
+        if md:
+            checked += 1
+            for place in split_places(md.group('p')):
+                names = resolve(place)
+                hit = [(vt, n) for vt, n in visits if n in names and t - 1200 <= vt <= t]
+                if not hit:
+                    bad(ev, f'{place}: Santa was not there in the 20 min before this line')
+                for _, n in hit:
+                    delivered[n] = delivered.get(n, 0) + 1
+            continue
         if m or m2:
             checked += 1
             names = resolve((m or m2).group(1))
@@ -128,6 +162,9 @@ def check(scen, plan):
         if e and not (e.get('spawn_at_s', 0) - 1 <= t <= e.get('despawn_at_s', 1e9) + 1):
             bad(ev, f'{ev["from"]} is not on the map at that time')
 
+    for vt, n in visits:                     # every named stop is delivered once, none twice
+        if kind_of.get(n) in ('country', 'state') and B.show(n) and delivered.get(n, 0) != 1:
+            problems.append(f'{vt / 3600:6.2f}h {n}: named in {delivered.get(n, 0)} delivered lines, want 1')
     return checked, problems
 
 
