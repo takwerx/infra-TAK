@@ -32,6 +32,7 @@ ELF_LZ_LEAD_S = 3510            # TREE SKIRT (landing elf) flies 58:30 ahead
 ESCORT_SIDE_M = 20_000          # escorts fly on Santa's wings: 20 km to his left and right,
 ESCORT_BACK_M = 5_000           # 5 km behind him, square to his heading (not a fixed lat offset)
 ESCORT_TURN_S = 10              # each leg starts and ends with a wing point, 10 s from the stop
+ESCORT_WAIT_S = 900             # the jets are on the map, waiting at the join-up, 15 min early
 CHAT_EVERY_S = 1200             # a "next stop" chat every 20 min of the trip
 HQ_TALK = (                     # JINGLE BELLE at North Pole HQ, used in turn
     'Sleigh is on schedule. Weather is good along the route.',
@@ -340,18 +341,30 @@ def main(src, dst):
          'remarks': 'Landing elf: marks the rooftop for the sleigh, 58 minutes ahead of Santa.'},
     ]
     esc = escort(1, t_rp, t_detach)
+    esc_on, esc_off = r(t_rp - ESCORT_WAIT_S, 1), esc[-1][0] if esc else t_detach
     if len(esc) >= 2:
         for i, side in ((1, -1), (2, 1)):           # JINGLE 1 on the left wing, JINGLE 2 on the right
+            trk = escort(side, t_rp, t_detach)
+            trk.insert(0, [esc_on] + trk[0][1:])    # waiting on station at the join-up point
             entities.append({
                 'id': f'escort{i}', 'callsign': f'JINGLE {i}', 'type': 'a-f-A-M-F-F',
-                'path': {'kind': 'track', 'points': escort(side, t_rp, t_detach)},
-                'interval_s': 2, 'stale_s': 30, 'spawn_at_s': esc[0][0], 'despawn_at_s': esc[-1][0],
+                'path': {'kind': 'track', 'points': trk},
+                'interval_s': 2, 'stale_s': 30, 'spawn_at_s': esc_on, 'despawn_at_s': esc_off,
                 'remarks': 'Holiday escort over North America.'})
+    on_map = {e['id']: (e.get('spawn_at_s', 0), e.get('despawn_at_s', float('inf'))) for e in entities}
+    visit_t = [(rel(st['t']), st['name']) for st in stops if st['kind'] in ('country', 'state')]
+
+    def next_stop(t):
+        """The stop Santa reaches next after time t (what HQ talks about then)."""
+        return next((US_STATES.get(n, n) for vt, n in visit_t if vt > t), None)
 
     # ── chat ──
     events = []
 
     def chat(t, who, text):
+        lo, hi = on_map.get(who, (0, float('inf')))
+        if not lo <= t <= hi:            # a unit talks only while it is on the map
+            return
         if 0 <= t < duration:
             events.append({'at_s': r(t, 1), 'kind': 'chat', 'from': who, 'text': text.upper()})
 
@@ -394,7 +407,10 @@ def main(src, dst):
                 who, text = ELF_TALK[(n // 4) % len(ELF_TALK)]
                 chat(nxt + 90, who, text)
             if n % 5 == 2:                       # and a word from HQ now and then
-                chat(nxt + 300, 'hq', HQ_TALK[(n // 5) % len(HQ_TALK)].format(stop=US_STATES.get(s['name'], s['name'])))
+                where = next_stop(nxt + 300)
+                line = HQ_TALK[(n // 5) % len(HQ_TALK)]
+                if where or '{stop}' not in line:
+                    chat(nxt + 300, 'hq', line.format(stop=where))
             nxt += CHAT_EVERY_S
     # the Atlantic: the first long leg from Africa west to the Americas
     for i, (a, b) in enumerate(zip(pts, pts[1:])):
@@ -414,8 +430,8 @@ def main(src, dst):
         lines = CROSSING_TALK[kind]
         chat(t, 'hq', lines[said.get(kind, 0) % len(lines)].format(side=side))
         last[kind], said[kind] = t, said.get(kind, 0) + 1
-    chat(t_detach + 60, 'hq', 'Escort, thanks for the help. HQ has Santa from here.')
-    chat(t_detach, 'escort1', 'JINGLE flight is detaching. Merry Christmas, Santa.')
+    chat(esc_off - 60, 'escort1', 'JINGLE flight is detaching. Merry Christmas, Santa.')
+    chat(esc_off + 30, 'hq', 'Escort, thanks for the help. HQ has Santa from here.')
     chat(last_stop_t + 60, 'santa', 'Last stop is done. Heading home to the North Pole.')
     chat(last_stop_t + 90, 'hq', 'Roger that, Santa. We have you on the TAK Server all the way home.')
     chat(t_end - 30, 'hq', 'Welcome home, Santa. Mission complete. Merry Christmas, everyone.')
@@ -444,6 +460,14 @@ def main(src, dst):
         f.write('\n')
     print(f'{dst}: {len(pts)} track points, {len(entities)} units, {len(events)} chats, '
           f'{duration / 3600:.1f} h, clock {doc["clock"]}, dropped {dropped} stop(s) of other kinds')
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I leaves it out
+    import check_santa                   # every place / time call-out against the track
+    checked, problems = check_santa.check(json.loads(json.dumps(doc)), plan)
+    print(f'call-outs checked: {checked}, problems: {len(problems)}')
+    for p in problems:
+        print('  ', p)
+    if problems:
+        sys.exit('call-outs do not match the track: fix the builder before using this file')
 
 
 if __name__ == '__main__':
