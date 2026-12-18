@@ -478,3 +478,16 @@ def test_canada_is_its_provinces_and_territories_not_one_stop():
         assert name in text, name
     pts = next(e for e in d['entities'] if e['id'] == 'santa')['path']['points']
     assert any(abs(p[1] - 60.72) < 0.01 and abs(p[2] + 135.06) < 0.01 for p in pts)   # Whitehorse
+
+
+def test_puerto_rico_and_the_territories_are_delivered():
+    # AJ Dec 18: "when does puerto rico get delviered?" — never: the plan's map is countries only
+    d = json.load(open(SANTA))
+    text = ' '.join(e['text'] for e in d['events'] if e['kind'] == 'chat')
+    for name in ('PUERTO RICO', 'THE U.S. VIRGIN ISLANDS', 'GUAM', 'AMERICAN SAMOA', 'BERMUDA'):
+        assert name in text, name
+    assert 'MACAU' not in text                    # the plan has it already, as Macao
+    pts = next(e for e in d['entities'] if e['id'] == 'santa')['path']['points']
+    t_rp = next(p[0] for p in pts if p[1] == 41.4 and p[2] == -68.0)
+    t_bm = next(p[0] for p in pts if abs(p[1] - 32.2949) < 0.001)
+    assert t_bm < t_rp                            # Bermuda before the join-up, not an escort detour

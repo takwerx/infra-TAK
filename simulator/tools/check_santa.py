@@ -35,6 +35,9 @@ def check(scen, plan):
         for n, la, lo in chain:
             stops[n] = (la, lo)
             kind_of[n] = 'state'
+    for n, la, lo in B.TERRITORIES:              # and the territories the plan's map leaves out
+        stops[n] = (la, lo)
+        kind_of[n] = 'country'
     for k, v in B.DISPLAY.items():
         if v:
             name_of.setdefault(v.upper(), k)
