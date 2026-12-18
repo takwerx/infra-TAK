@@ -11286,7 +11286,7 @@ def _hardening_control_w1():
 #   /etc/modprobe.d/99-infra-tak-hardened.conf `install NAME COMMAND` for 10 modules nothing
 #                                              of ours uses (the broker accepts no other line)
 # ops #2412: `tls` (kernel TLS, CVE-2026-145930 "Dirty Wrap") is the 10th. It is the only one with
-# `/bin/false`: `modprobe tls` must FAIL, and `/bin/true` makes it exit 0. Nothing of ours uses kernel
+# `/bin/false`: loading the module by name must FAIL, and `/bin/true` makes that exit 0. Nothing of ours uses kernel
 # TLS. The file stops new loads only: a tls that is loaded now stays until the next restart (the broker
 # has no rmmod), so verify says so. An old broker refuses the tls line: apply then writes the nine
 # old modules and records `tls_pending` (verify fails with that reason until the broker is current).

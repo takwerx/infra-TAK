@@ -655,6 +655,8 @@ def test_a_deploy_keeps_a_banner_and_a_vrfy_setting_the_operator_wrote(monkeypat
 
 # ── ops #2412: kernel TLS (`tls`, CVE-2026-145930 "Dirty Wrap") ──────────────────────────────
 
+import os  # noqa: E402
+import shutil  # noqa: E402
 import subprocess  # noqa: E402
 
 
@@ -674,7 +676,11 @@ def _modprobe_exit(text, module):
     cmd = _install_cmds(text).get(module)
     if cmd is None:
         return 0, True
-    return subprocess.run([cmd], capture_output=True).returncode, False
+    # Run the program the line names. /bin/true and /bin/false are at /usr/bin on macOS: look the
+    # name up so a Mac run and the Linux CI run both execute the real program.
+    exe = cmd if os.path.exists(cmd) else shutil.which(os.path.basename(cmd))
+    assert exe, 'no %s on this machine' % cmd
+    return subprocess.run([exe], capture_output=True).returncode, False
 
 
 def test_proof_modprobe_tls_fails_with_the_posture_and_loads_without_it():
@@ -755,10 +761,12 @@ def test_a_box_hardened_before_this_version_gets_the_tls_line_at_update():
     nine = ns['_hh_modprobe_text'](ns['HOST_HARDEN_MODULES_LEGACY'])
     box.files[MODPROBE_FILE] = nine
     h['applied']['W8_host']['modules'] = list(ns['HOST_HARDEN_MODULES_LEGACY'])
+    h['posture'] = 'hardened'                    # apply() starts from an empty dict; a real box has this
     box.hard = h
     ok, detail = ns['_hh_verify'](h)
     assert ok is False and 'module file differs' in detail
-    assert ns['_ensure_host_hardening'](lambda m: None) is True
+    logs = []
+    assert ns['_ensure_host_hardening'](logs.append) is True, logs
     assert _install_cmds(box.files[MODPROBE_FILE])['tls'] == '/bin/false'
     assert ns['_hh_verify'](box.hard)[0] is True
 
