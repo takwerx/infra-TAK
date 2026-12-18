@@ -33,8 +33,45 @@ HQ_TALK = (                     # JINGLE BELLE at North Pole HQ, used in turn
     'Nice list confirmed for the next sector.',
     'Headwinds ahead. Santa, add two minutes to your next leg.',
     'Command center is all eyes on you. Great work, elves.',
+    'Airspace over {stop} is clear. Santa, you are cleared through.',
+    'Air traffic over {stop} is holding for the sleigh. Clear airspace ahead.',
     'Cocoa break at HQ. Do not tell Santa.',
 )
+US_STATES = dict(zip(
+    'AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ '
+    'NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC'.split(),
+    ['Alabama', 'Alaska', 'Arizona', 'Arkansas', 'California', 'Colorado', 'Connecticut', 'Delaware',
+     'Florida', 'Georgia', 'Hawaii', 'Idaho', 'Illinois', 'Indiana', 'Iowa', 'Kansas', 'Kentucky',
+     'Louisiana', 'Maine', 'Maryland', 'Massachusetts', 'Michigan', 'Minnesota', 'Mississippi',
+     'Missouri', 'Montana', 'Nebraska', 'Nevada', 'New Hampshire', 'New Jersey', 'New Mexico',
+     'New York', 'North Carolina', 'North Dakota', 'Ohio', 'Oklahoma', 'Oregon', 'Pennsylvania',
+     'Rhode Island', 'South Carolina', 'South Dakota', 'Tennessee', 'Texas', 'Utah', 'Vermont',
+     'Virginia', 'Washington', 'West Virginia', 'Wisconsin', 'Wyoming', 'Washington DC']))
+CROSSING_GAP_S = 3 * 3600       # at most one equator call every 3 h of the trip
+CROSSING_TALK = {
+    'equator': ('Santa, you are crossing the equator. Welcome to the {side} half of the world.',
+                'Equator crossing confirmed. Reindeer, watch the heat down there.'),
+    'dateline': ('Santa is crossing the International Date Line. It is yesterday over there. Keep going.',),
+    'prime': ('Crossing the prime meridian. Longitude zero. Nice and straight, Santa.',),
+}
+
+
+def crossings(pts):
+    """(t, kind, side) where Santa's track crosses the equator, the date line or the
+    prime meridian. Times are interpolated between two track points."""
+    out = []
+    for a, b in zip(pts, pts[1:]):
+        if (a[1] > 0) != (b[1] > 0) and abs(a[1]) < 30:
+            f = abs(a[1]) / (abs(a[1]) + abs(b[1]))
+            out.append((a[0] + f * (b[0] - a[0]), 'equator', 'south' if b[1] < 0 else 'north'))
+        if abs(b[2] - a[2]) > 180:
+            out.append(((a[0] + b[0]) / 2, 'dateline', ''))
+        elif a[2] * b[2] < 0 and a[1] < 80:
+            f = abs(a[2]) / (abs(a[2]) + abs(b[2]))
+            out.append((a[0] + f * (b[0] - a[0]), 'prime', ''))
+    return out
+
+
 ELF_TALK = (                    # (sender, text), used in turn between the stop calls
     ('elf2', 'Rooftop is clear. Landing zone marked.'),
     ('elf1', 'House is prepped. Stockings hung, everyone asleep.'),
@@ -239,8 +276,17 @@ def main(src, dst):
                 who, text = ELF_TALK[(n // 4) % len(ELF_TALK)]
                 chat(nxt + 90, who, text)
             if n % 5 == 2:                       # and a word from HQ now and then
-                chat(nxt + 300, 'hq', HQ_TALK[(n // 5) % len(HQ_TALK)])
+                chat(nxt + 300, 'hq', HQ_TALK[(n // 5) % len(HQ_TALK)].format(stop=US_STATES.get(s['name'], s['name'])))
             nxt += CHAT_EVERY_S
+    last, said = {}, {}
+    for t, kind, side in crossings(pts):
+        if kind == 'equator' and t - last.get(kind, -CROSSING_GAP_S) < CROSSING_GAP_S:
+            continue
+        if kind == 'prime' and kind in last:
+            continue
+        lines = CROSSING_TALK[kind]
+        chat(t, 'hq', lines[said.get(kind, 0) % len(lines)].format(side=side))
+        last[kind], said[kind] = t, said.get(kind, 0) + 1
     chat(t_detach + 60, 'hq', 'Escort, thanks for the help. HQ has Santa from here.')
     chat(t_detach, 'escort1', 'JINGLE flight is detaching. Merry Christmas, Santa.')
     chat(last_stop_t + 60, 'santa', 'Last stop is done. Heading home to the North Pole.')
