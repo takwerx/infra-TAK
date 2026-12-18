@@ -448,3 +448,21 @@ def test_every_unit_talks_only_while_it_is_on_the_map():
 def test_the_call_out_checker_is_wired_into_the_builder():
     src = open(os.path.join(ROOT, 'simulator', 'tools', 'build_santa.py')).read()
     assert 'check_santa.check(' in src and 'sys.exit(' in src
+
+
+def test_every_country_gets_a_delivered_line_without_flooding_the_chat():
+    # AJ Dec 18: "why dont we have colombia and all the other countries" — every country and
+    # state is named once in a 'delivered' line (check_santa.py proves each one against the
+    # track when the file is built); lines are 2 min apart at least.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('build_santa', os.path.join(ROOT, 'simulator', 'tools', 'build_santa.py'))
+    B = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(B)
+    d = json.load(open(SANTA))
+    pats = [re.compile('^' + re.escape(t.upper()).replace(re.escape('{PLACES}'), '.+') + '$') for _, t in B.DELIVERY_TALK]
+    lines = [e for e in d['events'] if e['kind'] == 'chat' and any(p.match(e['text']) for p in pats)]
+    text = ' '.join(e['text'] for e in lines)
+    assert len(lines) >= 100 and 'COLOMBIA' in text and 'MASSACHUSETTS' in text
+    ts = [e['at_s'] for e in lines]
+    assert all(b - a >= B.DELIVERY_GAP_S - 0.5 for a, b in zip(ts, ts[1:]))
+    assert 'N. CYPRUS' not in text and 'SOMALILAND' not in text     # breakaway regions: not named

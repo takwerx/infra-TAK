@@ -69,6 +69,45 @@ US_STATES = dict(zip(
      'New York', 'North Carolina', 'North Dakota', 'Ohio', 'Oklahoma', 'Oregon', 'Pennsylvania',
      'Rhode Island', 'South Carolina', 'South Dakota', 'Tennessee', 'Texas', 'Utah', 'Vermont',
      'Virginia', 'Washington', 'West Virginia', 'Wisconsin', 'Wyoming', 'Washington DC']))
+# The plan uses short map names; chat uses full names. None = Santa flies there, the chat
+# does not name it (breakaway regions: naming them in a kids' tracker takes a side).
+DISPLAY = {
+    'Antigua and Barb.': 'Antigua and Barbuda', 'Bosnia and Herz.': 'Bosnia and Herzegovina',
+    'Central African Rep.': 'the Central African Republic', 'Dem. Rep. Congo': 'DR Congo',
+    'Dominican Rep.': 'the Dominican Republic', 'Eq. Guinea': 'Equatorial Guinea',
+    'Marshall Is.': 'the Marshall Islands', 'S. Sudan': 'South Sudan', 'Solomon Is.': 'the Solomon Islands',
+    'St. Kitts and Nevis': 'Saint Kitts and Nevis', 'St. Vin. and Gren.': 'Saint Vincent and the Grenadines',
+    'Bahamas': 'the Bahamas', 'N. Cyprus': None, 'Somaliland': None,
+}
+
+
+def show(name):
+    """The name chat uses for a plan stop (None: not named)."""
+    return US_STATES.get(name) or DISPLAY.get(name, name)
+
+
+def join_places(names):
+    """'A, B and C'; only commas when a name has 'and' in it (Trinidad and Tobago)."""
+    if len(names) == 1:
+        return names[0]
+    if any(' and ' in n for n in names):
+        return ', '.join(names)
+    return ', '.join(names[:-1]) + ' and ' + names[-1]
+
+
+DELIVERY_GROUP_S = 300          # stops within 5 min of the first share one "delivered" line
+DELIVERY_MAX = 6                # at most this many places in one line
+DELIVERY_GAP_S = 120            # at least 2 min between two "delivered" lines
+DELIVERY_TALK = (               # (sender, text), used in turn; {places} = "A, B and C"
+    ('santa', 'Presents delivered: {places}. Ho ho ho!'),
+    ('hq', 'HQ copies. {places}: delivered.'),
+    ('santa', 'Stockings filled in {places}.'),
+    ('hq', 'Delivery confirmed in {places}. Nice list is happy.'),
+    ('santa', '{places}: done. The cookies were great.'),
+    ('hq', 'Gifts are under the trees in {places}.'),
+    ('santa', 'All quiet in {places}. Presents are out.'),
+    ('hq', 'Roger, Santa. {places} checked off the list.'),
+)
 CROSSING_GAP_S = 3 * 3600       # at most one equator call every 3 h of the trip
 CROSSING_TALK = {
     'equator': ('Santa, you are crossing the equator. Welcome to the {side} half of the world.',
@@ -356,7 +395,7 @@ def main(src, dst):
 
     def next_stop(t):
         """The stop Santa reaches next after time t (what HQ talks about then)."""
-        return next((US_STATES.get(n, n) for vt, n in visit_t if vt > t), None)
+        return next((show(n) for vt, n in visit_t if vt > t and show(n)), None)
 
     # ── chat ──
     events = []
@@ -394,14 +433,14 @@ def main(src, dst):
             chat(t + 1800, 'escort2', 'JINGLE 2. All quiet. The reindeer are faster than we are. Do not tell the Air Force.')
             chat(t + 5400, 'escort1', 'JINGLE 1. Still on his wing. Santa just waved at us.')
             continue
-        first = s['name'] not in called          # a long leg: one stop call, then the others talk
+        first = s['name'] not in called and bool(show(s['name']))   # one call per stop
         called.add(s['name'])
         while nxt < t:
             n = slot[0]
             slot[0] += 1
             if first:
                 chat(nxt, ('santa', 'elf1', 'elf2')[n % 3],
-                     f'Next stop {US_STATES.get(s["name"], s["name"])}, time over target {hhmmz(s["t"])}.')
+                     f'Next stop {show(s["name"])}, time over target {hhmmz(s["t"])}.')
                 first = False
             if n % 4 == 0:                       # some elf talk between the stop calls
                 who, text = ELF_TALK[(n // 4) % len(ELF_TALK)]
@@ -412,6 +451,23 @@ def main(src, dst):
                 if where or '{stop}' not in line:
                     chat(nxt + 300, 'hq', line.format(stop=where))
             nxt += CHAT_EVERY_S
+    # every country and state, named once it is delivered: stops close in time share a line
+    groups, cur = [], []
+    for vt, n in visit_t:
+        if not show(n):
+            continue
+        if cur and (vt - cur[0][0] > DELIVERY_GROUP_S or len(cur) >= DELIVERY_MAX):
+            groups.append(cur)
+            cur = []
+        cur.append((vt, n))
+    if cur:
+        groups.append(cur)
+    said_at = -DELIVERY_GAP_S
+    for k, g in enumerate(groups):
+        t = max(g[-1][0] + 20, said_at + DELIVERY_GAP_S)
+        who, text = DELIVERY_TALK[k % len(DELIVERY_TALK)]
+        chat(t, who, text.format(places=join_places([show(n) for _, n in g])))
+        said_at = t
     # the Atlantic: the first long leg from Africa west to the Americas
     for i, (a, b) in enumerate(zip(pts, pts[1:])):
         if a[2] > -26 and b[2] < -32 and abs(a[1]) < 60:
