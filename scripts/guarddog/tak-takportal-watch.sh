@@ -1,4 +1,8 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: TAK Portal health. On 3 consecutive failures: alert and recover.
 #
 # v10.1.59: TAK Portal is a Docker Compose PROJECT (web + worker + Postgres ...), not one
@@ -139,6 +143,7 @@ Check /var/log/takguard/restarts.log for history.
   exit 0
 fi
 
+type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-takportal-watch && exit 0   # ops #2276: re-check right before a change
 # Recover the WHOLE project. `up -d` starts whatever is missing (web, worker, Postgres)
 # and leaves running services and every volume alone.
 ACTION="docker compose up -d (in $PORTAL_DIR)"
