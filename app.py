@@ -150597,6 +150597,7 @@ _MODULE_CTX = {
     '_get_authentik_api_url': _get_authentik_api_url,
     '_ensure_infratak_docker_network': _ensure_infratak_docker_network,
     '_cloudtak_refresh_override': _cloudtak_refresh_override,
+    '_cloudtak_plugins_dir': _cloudtak_plugins_dir,   # ops #2400: where the installer puts a plugin
     '_mediamtx_converge_simulator_publish': _mediamtx_converge_simulator_publish,   # ops #2287
     # clientfeed seams (v10.1.76) — the cot DB reader, the private config dir the
     # token store lives in (0600), and the audit writer for mint/revoke events.
