@@ -201,9 +201,10 @@ def test_dec_9_fixed_versions_clear_every_module_and_pending_keys_hold_nothing_b
     gaps = n['_node_security_gaps']({'nodered': {'nodered': 'v22.23.0'}})
     assert [r['id'] for r in gaps['nodered']['releases']] == [
         'CVE-2026-111497', 'CVE-2026-123864', 'CVE-2026-143941']
-    # a pending module is still held to the older releases: Print on Node 24.22.0 is below the first two
+    # a pending module is still held to the older releases: Print is pending for November and
+    # December, so on Node 24.22.0 it is held to the October one only
     gaps = n['_node_security_gaps']({'cloudtak': {'cloudtak-print': 'v24.22.0'}})
-    assert [r['id'] for r in gaps['cloudtak']['releases']] == ['CVE-2026-111497', 'CVE-2026-123864']
+    assert [r['id'] for r in gaps['cloudtak']['releases']] == ['CVE-2026-111497']
     # the Node 24 line (Print, a Node-RED 5.x box) is covered by the entry too
     assert [r['id'] for r in n['_node_releases_missing']('v24.23.0')] == ['CVE-2026-143941']
     assert [r['id'] for r in n['_node_releases_missing']('v24.23.0', 'nodered')] == ['CVE-2026-143941']
@@ -370,13 +371,15 @@ def test_box_on_the_previous_fix_gets_the_email_for_the_new_release():
 def test_node_red_on_22_23_4_gets_the_email_now_that_its_image_is_rebuilt():
     # ops #935: 4.1.18-22 is on Node 22.23.5, so a box still on 4.1.17-22 (Node 22.23.4) is told to
     # press Update, and Update (the pin move in _auto_nodered) clears it. Was "no email" in ops #824.
+    # ops #2351: the pin is on Node 22.24.0 now, so the December release is named too.
     r, sent, saved = _sweep(dict(FIXED, nodered='v22.23.4'), {})
     assert r['emailed'] is True and len(sent) == 1
     subj, body = sent[0]
     assert subj == '🔒 Security update pending on tak-prod-1 — update this machine'
     assert '  • Node.js inside Node-RED is out of date' in body
     assert 'Newer Node.js fixes CVE-2026-123864:' in body and 'v22.23.4' in body
-    assert saved[-1] == {'node:nodered': 'node-CVE-2026-123864'}
+    assert 'CVE-2026-143941' in body
+    assert saved[-1] == {'node:nodered': 'node-CVE-2026-123864+CVE-2026-143941'}
 
 
 def test_remote_assist_on_22_23_5_and_node_red_get_the_dec_9_email():
@@ -436,8 +439,8 @@ def test_box_on_fixed_node_gets_no_email():
 
 def test_same_old_node_mails_once_then_again_for_the_next_release():
     old = dict(FIXED, nodered='v22.23.1')
-    # ops #935: Node-RED is claimed for both releases now, so its identity names both
-    state = {'node:nodered': 'node-CVE-2026-111497+CVE-2026-123864'}
+    # ops #935 / #2351: Node-RED is claimed for all three releases now, so its identity names all three
+    state = {'node:nodered': 'node-CVE-2026-111497+CVE-2026-123864+CVE-2026-143941'}
     r, sent, _ = _sweep(old, state)
     assert sent == [] and r['emailed'] is False
     # once the operator updated, the entry is pruned so a later regression mails again
@@ -470,7 +473,7 @@ def test_card_flag_names_the_node_the_cve_and_the_button():
     n = _ns({'nodered': 'v22.23.1'})
     gap = n['_node_security_gaps'](n['_node_container_versions']())['nodered']
     assert n['_node_card_flag'](gap) == (
-        'Security update: Node.js on this module is out of date (v22.23.1, CVE-2026-111497, CVE-2026-123864). Press Update.')
+        'Security update: Node.js on this module is out of date (v22.23.1, CVE-2026-111497, CVE-2026-123864, CVE-2026-143941). Press Update.')
 
 
 def test_card_gaps_come_from_the_same_probe_and_are_cached():
