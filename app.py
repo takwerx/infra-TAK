@@ -85436,6 +85436,21 @@ def authentik_uninstall():
     return jsonify({'success': True, 'steps': steps})
 
 
+def _authentik_reputation_lower_limit(url, headers):
+    """Return Authentik's reputation_lower_limit (System > Settings), or None.
+
+    Authentik never lets a reputation score go below this value (default -5),
+    so a ReputationPolicy threshold below it can never trigger.
+    """
+    import urllib.request as _req
+    try:
+        r = _req.Request(f'{url}/api/v3/admin/settings/', headers=headers)
+        v = json.loads(_req.urlopen(r, timeout=8).read().decode()).get('reputation_lower_limit')
+        return int(v) if v is not None else None
+    except Exception:
+        return None
+
+
 @app.route('/api/authentik/reputation/status')
 @login_required
 def authentik_reputation_status_api():
@@ -85459,6 +85474,10 @@ def authentik_reputation_status_api():
                         if p.get('name') == 'infratak-brute-force'), None)
         enabled = policy is not None
         threshold = (policy or {}).get('threshold', rep_cfg.get('threshold', -5))
+        # Authentik clamps every score at System > Settings > "Reputation: lower
+        # limit" (default -5). A threshold below that limit can never be reached,
+        # so the policy never blocks anyone. Report it so the page can say so.
+        lower_limit = _authentik_reputation_lower_limit(url, headers)
         # Fetch current scores (top offenders)
         scores = []
         try:
@@ -85473,6 +85492,9 @@ def authentik_reputation_status_api():
             'ok': True, 'enabled': enabled,
             'policy_pk': (policy or {}).get('pk'),
             'threshold': threshold,
+            'lower_limit': lower_limit,
+            'unreachable': bool(enabled and lower_limit is not None
+                                and threshold < lower_limit),
             'scores': scores,
             'last_applied': rep_cfg.get('applied_at'),
         })
@@ -85528,7 +85550,38 @@ def authentik_reputation_config_api():
         s['authentik_reputation_policy'] = rc
         save_settings(s)
         applied = _authentik_setup_reputation_policy(lambda m: None)
-        return jsonify({'ok': True, 'enabled': True, 'applied': applied, 'threshold': threshold})
+        # The setup function only creates the policy with the threshold; on an
+        # EXISTING policy it never changed it, so Save reported success and did
+        # nothing. Apply the operator's explicit value here (only here — the
+        # startup/post-update paths must not overwrite a value set in Authentik).
+        req = _req.Request(
+            f'{url}/api/v3/policies/reputation/?search=infratak-brute-force',
+            headers=headers
+        )
+        resp = json.loads(_req.urlopen(req, timeout=8).read().decode())
+        policy = next((p for p in resp.get('results', [])
+                       if p.get('name') == 'infratak-brute-force'), None)
+        if policy and policy.get('threshold') != threshold:
+            _req.urlopen(_req.Request(
+                f'{url}/api/v3/policies/reputation/{policy["pk"]}/',
+                data=json.dumps({'threshold': threshold}).encode(),
+                headers=headers, method='PATCH'
+            ), timeout=8)
+        # A threshold below Authentik's reputation lower limit can never be
+        # reached (scores are clamped there). The operator asked for this many
+        # attempts, so lower the limit to match. Never raise it.
+        lower_limit = _authentik_reputation_lower_limit(url, headers)
+        limit_changed = False
+        if lower_limit is not None and threshold < lower_limit:
+            _req.urlopen(_req.Request(
+                f'{url}/api/v3/admin/settings/',
+                data=json.dumps({'reputation_lower_limit': threshold}).encode(),
+                headers=headers, method='PATCH'
+            ), timeout=8)
+            limit_changed = True
+            lower_limit = threshold
+        return jsonify({'ok': True, 'enabled': True, 'applied': applied, 'threshold': threshold,
+                        'lower_limit': lower_limit, 'lower_limit_changed': limit_changed})
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)[:200]}), 500
 
