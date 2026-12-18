@@ -31,17 +31,18 @@ textarea.input-field{height:90px;font-size:12px}
 .config-table td,.config-table th{padding:10px 14px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
 .config-table td:first-child{color:var(--text-dim);width:170px}
 .config-table td:last-child{color:var(--cyan)}
-.alerts-table td:last-child{color:var(--text-secondary)}
-.alerts-table td:first-child{width:auto}
 .config-table td:not(:first-child){overflow-wrap:anywhere}
 @media(max-width:700px){
 .config-table td:first-child{width:auto}
-.alerts-table thead{display:none}
-.alerts-table tr{display:block;padding:8px 0;border-bottom:1px solid var(--border)}
-.alerts-table td{display:block;border:0;padding:2px 14px}
-.alerts-table td:nth-child(2)::before{content:'Level ';color:var(--text-dim)}
-.alerts-table td:nth-child(3)::before{content:'Server ';color:var(--text-dim)}
 }
+.alert-item{padding:12px 0;border-bottom:1px solid var(--border);font-size:13px;line-height:1.55;color:var(--text-secondary);overflow-wrap:anywhere}
+.alert-item .alert-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:4px}
+.alert-item .alert-title{font-weight:600;color:var(--text-primary)}
+.alert-item .alert-meta{font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim)}
+.alert-item .alert-line b{color:var(--text-dim);font-weight:600}
+.alert-item details{margin-top:6px}
+.alert-item details summary{cursor:pointer;font-size:12px;color:var(--accent)}
+.alert-item details div{font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-top:6px;line-height:1.6}
 .radio-row{display:flex;gap:10px;align-items:flex-start;padding:10px 0;font-size:13px;color:var(--text-secondary);line-height:1.5}
 .radio-row.off{opacity:.55}
 .tag{display:inline-block;padding:3px 8px;border-radius:4px;font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:600;margin-right:6px}
@@ -162,10 +163,10 @@ details.more p{font-size:12px;color:var(--text-dim);line-height:1.6;margin-top:1
 <div class="section-title">Recent alerts</div>
 <div class="card-box">
   <div id="alertsMsg" class="help">Loading …</div>
-  <table class="config-table alerts-table" id="alertsTable" style="display:none">
-    <thead><tr><th>Time</th><th>Level</th><th>Server</th><th>What happened</th></tr></thead><tbody id="alertsBody"></tbody>
-  </table>
-  <div class="help" style="margin-top:12px">Shows rule text only. Log lines are never shown here, because they can hold callsigns and addresses.</div>
+  <label class="radio-row" id="alertsFilter" style="display:none"><input type="checkbox" id="hideRoutine">
+    <span>Hide routine alerts</span></label>
+  <div id="alertsBody"></div>
+  <div class="help" style="margin-top:12px">Each alert says what happened, why it matters and what to do. Wazuh's own rule text is under Details. Log lines are never shown here, because they can hold callsigns and addresses.</div>
 </div>
 {% endif %}
 
@@ -262,16 +263,44 @@ async function loadAlerts(){
   if(!el('alertsBody')) return;
   const d = await (await fetch('/api/wazuh-server/alerts')).json().catch(()=>null);
   const msg = el('alertsMsg'), tb = el('alertsBody');
-  if(!d || !d.ok){ msg.textContent = (d && d.error) ? ('Could not read alerts: ' + d.error) : 'No alerts yet.'; el('alertsTable').style.display = 'none'; return; }
-  tb.textContent = '';
-  d.rows.forEach(r => {
-    const tr = document.createElement('tr');
-    [r.time, String(r.level), r.agent, r.text + (r.rule ? '  (rule ' + r.rule + ')' : '')].forEach(x => { const td = document.createElement('td'); td.textContent = x; tr.appendChild(td); });
-    tb.appendChild(tr);
-  });
-  msg.textContent = d.rows.length ? '' : 'No alerts yet.';
-  el('alertsTable').style.display = d.rows.length ? '' : 'none';
+  if(!d || !d.ok){ msg.textContent = (d && d.error) ? ('Could not read alerts: ' + d.error) : 'No alerts yet.'; tb.textContent = ''; el('alertsFilter').style.display = 'none'; return; }
+  window._alertRows = d.rows || [];
+  drawAlerts();
 }
+// Every alert field below goes in with textContent only (Security: alert text is untrusted).
+function alertLine(label, text){
+  const p = document.createElement('div'); p.className = 'alert-line';
+  const b = document.createElement('b'); b.textContent = label + ' ';
+  p.appendChild(b); p.appendChild(document.createTextNode(text)); return p;
+}
+function drawAlerts(){
+  const rows = window._alertRows || [], tb = el('alertsBody'), msg = el('alertsMsg');
+  const hide = el('hideRoutine') && el('hideRoutine').checked;
+  const shown = rows.filter(r => !(hide && r.priority === 3));
+  tb.textContent = '';
+  shown.forEach(r => {
+    const item = document.createElement('div'); item.className = 'alert-item';
+    const head = document.createElement('div'); head.className = 'alert-head';
+    head.appendChild(pill(r.priority_name, r.priority === 1 ? 'tag-red' : (r.priority === 2 ? 'tag-yellow' : 'tag-green')));
+    const t = document.createElement('span'); t.className = 'alert-title'; t.textContent = r.title; head.appendChild(t);
+    item.appendChild(head);
+    const meta = document.createElement('div'); meta.className = 'alert-meta';
+    meta.textContent = [r.time, r.agent ? ('server ' + r.agent) : ''].filter(Boolean).join('  ·  ');
+    item.appendChild(meta);
+    item.appendChild(alertLine('What happened:', r.what));
+    item.appendChild(alertLine('Why it matters:', r.why));
+    item.appendChild(alertLine('What to do:', r.todo));
+    const det = document.createElement('details'), sum = document.createElement('summary'), dd = document.createElement('div');
+    sum.textContent = 'Details'; det.appendChild(sum);
+    [['Wazuh rule', r.rule || 'unknown'], ['Level', String(r.level) + ' of 15'], ['Groups', (r.groups || []).join(', ') || 'none'],
+     ['Wazuh text', r.text || 'none'], ['Text chosen by', r.source]].forEach(kv => { const x = document.createElement('div'); x.textContent = kv[0] + ': ' + kv[1]; dd.appendChild(x); });
+    det.appendChild(dd); item.appendChild(det);
+    tb.appendChild(item);
+  });
+  el('alertsFilter').style.display = rows.length ? '' : 'none';
+  msg.textContent = !rows.length ? 'No alerts yet.' : (!shown.length ? 'Only routine alerts. Clear the box above to see them.' : '');
+}
+if(el('hideRoutine')) el('hideRoutine').addEventListener('change', drawAlerts);
 
 async function loadStatus(){
   const d = await (await fetch('/api/wazuh-server/status')).json().catch(()=>null);

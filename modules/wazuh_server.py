@@ -40,6 +40,7 @@ import time
 
 from . import register_module, job_log, job_start, job_state
 from . import wazuh as _agent
+from . import wazuh_alerts as _alerts
 
 KEY = 'wazuh_server'
 SETTINGS_KEY = 'wazuh_server'
@@ -151,11 +152,24 @@ def parse_alerts(lines, limit=100):
             continue
         try:
             level = int(rule.get('level', 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             level = 0
-        rows.append({'time': str(j.get('timestamp', ''))[:40], 'level': level,
-                     'rule': str(rule.get('id', ''))[:12], 'text': str(rule.get('description', ''))[:200],
-                     'agent': str(agent.get('name', ''))[:64]})
+        level = max(0, min(level, 15))
+        raw_groups = rule.get('groups')
+        groups = []
+        if isinstance(raw_groups, list):
+            for g in raw_groups[:_alerts.MAX_GROUPS]:
+                g = _alerts.clean(g, 40) if isinstance(g, str) else ''
+                if g:
+                    groups.append(g)
+        rid = _alerts.clean(rule.get('id', ''), 12)
+        text = _alerts.clean(rule.get('description', ''), 200)
+        plain = _alerts.explain(rid, level, text, groups)
+        rows.append({'time': _alerts.clean(j.get('timestamp', ''), 40), 'level': level,
+                     'rule': rid, 'text': text, 'agent': _alerts.clean(agent.get('name', ''), 64),
+                     'groups': groups, 'kind': plain['kind'], 'title': plain['title'], 'what': plain['what'],
+                     'why': plain['why'], 'todo': plain['todo'], 'priority': plain['priority'],
+                     'priority_name': _alerts.PRIORITY_NAMES[plain['priority']], 'source': plain['source']})
         if len(rows) >= limit:
             break
     return rows
