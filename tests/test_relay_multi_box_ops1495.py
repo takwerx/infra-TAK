@@ -603,13 +603,14 @@ APP = (REPO / 'app.py').read_text(encoding='utf-8')
 _CONSOLE_CONSTS = ('_CONN_WG_IF', '_CONN_BOX_WG_IP', '_CONN_ANCHOR_WG_IP', '_CONN_WG_KEY_RE', '_CONN_TUNNEL_IP_RE',
                    '_CONN_RELAY_ERR_RE', '_CONN_ANCHOR_BOOTSTRAP_COMMIT', '_CONN_ANCHOR_BOOTSTRAP_SHA256',
                    '_CONN_ANCHOR_BOOTSTRAP_RAW', '_CONN_ANCHOR_KEY_PATH', '_CONN_SSH_USER_RE',
-                   '_connectivity_provision_status', '_CONN_BOX_LINE_RE')
+                   '_connectivity_provision_status', '_CONN_BOX_LINE_RE', '_CONN_BOX_KEY_PATH', '_CONN_BOX_KEY_PUB_RE')
 _CONSOLE_FUNCS = ('_conn_forget_relay_key', '_startup_forget_relay_key_on_extra_box', '_run_connectivity_join_inner', '_conn_relay_admin',
                   'connectivity_anchor_boxes_api', 'connectivity_anchor_boxes_remove_api', '_conn_wg_conf_path', '_conn_box_wg_ip', '_conn_validate_join_inputs', '_conn_relay_error',
                   '_conn_relay_remove_box', '_run_connectivity_join', '_conn_prov_log',
                   '_ct_video_bind_addrs', 'connectivity_anchor_disconnect_api',
                   '_conn_validate_anchor_inputs', '_conn_reassert_relay',
-                  '_rollback_relay_slot_hazard', '_rollback_relay_slot_hazard_here')
+                  '_rollback_relay_slot_hazard', '_rollback_relay_slot_hazard_here',
+                  '_conn_forget_box_key', '_conn_make_box_key', '_conn_authorize_box_key')
 
 
 def _console():
@@ -638,6 +639,10 @@ def _console():
     keyfile.write_text('key')
     ns['_CONN_ANCHOR_KEY_PATH'] = str(keyfile)
     ns['_CONN_JOIN_MARKER_PATH'] = str(keyfile) + '.join-pending'
+    # ops #2280: the box makes its own small relay key during Join. Keep it in the temp folder
+    # and do not run ssh-keygen here (the new test file covers the real key).
+    ns['_CONN_BOX_KEY_PATH'] = str(keyfile.parent / 'infratak_relay_box')
+    ns['_conn_make_box_key'] = lambda: ('AAAAC3NzaC1lZDI1NTE5AAAAI' + 'k' * 43, '')
     return ns
 
 

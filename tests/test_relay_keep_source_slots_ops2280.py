@@ -29,9 +29,9 @@ APP = REPO / 'app.py'
 _SRC = APP.read_text()
 _TREE = ast.parse(_SRC)
 
-B64_1 = 'AAAAC3NzaC1lZDI1NTE5AAAAI' + 'a' * 42      # 25 + 42 chars: shape of a real ed25519 key
-B64_2 = 'AAAAC3NzaC1lZDI1NTE5AAAAI' + 'b' * 42
-assert re.fullmatch(r'AAAAC3NzaC1lZDI1NTE5AAAA[A-Za-z0-9+/]{43}', B64_1)
+B64_1 = 'AAAAC3NzaC1lZDI1NTE5AAAAI' + 'a' * 43      # 25 + 43 chars: shape of a real ed25519 key
+B64_2 = 'AAAAC3NzaC1lZDI1NTE5AAAAI' + 'b' * 43
+assert re.fullmatch(r'AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}', B64_1)
 OTHER_KEY_LINE = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIother0000000000000000000000000000000000000 ops@laptop'
 
 FAKE_GETENT = '#!/bin/sh\necho "$2:x:1000:1000::$FAKE_HOME:/bin/bash"\n'
@@ -287,7 +287,12 @@ def test_a_setup_rerun_keeps_every_switched_box_on(relay):
     relay.run('cmd_box_switch 172.31.99.4 keep-source')
     first = relay.dump()
     relay.run('apply_forward_rules')
-    assert relay.dump() == first
+    second = relay.dump()
+    # The setup puts its box-to-box DROP back on top of FORWARD on every run (ops #1495), so
+    # the order of the two DROP rules can change once. The rules themselves must not.
+    assert sorted(second.splitlines()) == sorted(first.splitlines())
+    relay.run('apply_forward_rules')
+    assert relay.dump() == second
 
 
 def test_the_return_rule_stays_above_the_masquerade_for_each_box(relay):
@@ -466,7 +471,7 @@ def test_box_key_is_a_fresh_ed25519_key_made_on_the_box(tmp_path):
     path = str(tmp_path / 'ssh' / 'infratak_relay_box')
     ns = _ns(KEY_NAMES, _CONN_BOX_KEY_PATH=path)
     b64, err = ns['_conn_make_box_key']()
-    assert err == '' and re.fullmatch(r'AAAAC3NzaC1lZDI1NTE5AAAA[A-Za-z0-9+/]{43}', b64)
+    assert err == '' and re.fullmatch(r'AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}', b64)
     assert oct(os.stat(path).st_mode & 0o777) == '0o600'
     b64_2, _ = ns['_conn_make_box_key']()
     assert b64_2 != b64, 'every Join makes a new key'
