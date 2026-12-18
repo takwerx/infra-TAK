@@ -78,7 +78,7 @@ drive it. Outbound it reaches only TAK Server (8089, and 8443 to switch its own 
    not sent in a burst.
    **Live is a timer.** Outside the window, Start schedules the run: the status shows
    `scheduled` and the open time, and the engine starts it by itself when the window opens
-   (Santa: Dec 24 03:40 UTC). Inside the window it starts at once. The schedule is saved
+   (Santa: Dec 24 08:15 UTC, which is Dec 24 00:15 Pacific). Inside the window it starts at once. The schedule is saved
    (`scenarios/.schedule-live`) until the window closes, so an engine rebuild, a container
    restart or a reboot on the night starts Santa again at the right place. **Stop** cancels it.
 5. Start. Pause/Resume freeze and release the simulated clock; Stop sends the deletes.
@@ -91,7 +91,7 @@ and message rate. The engine log is the container's log.
 | preset | story | shows off |
 |---|---|---|
 | `demo-showcase` | 15-minute loop: engines, a helicopter, a drone with video and a sensor cone, two fixed cameras, a mesh node, a patrol car, chat, a CASEVAC at t+5, a hostile marker at t+8, a route | the technology demo |
-| `santa-tracker` | Christmas Eve: Santa flies from the North Pole round the world (about 258 countries and US states near 2100–2300 local), two elves ahead of him, two escorts over North America, team chat; about 34 h, **Live** on Dec 24 or rehearse at 600× | `track` paths, the clock, a scenario channel (`XMAS`) |
+| `santa-tracker` | Christmas Eve: Santa flies from the North Pole round the world, west from the Date Line: 412 stops (every country and territory at its capital, more cities in big countries, each US state and Canadian province), each reached about 9 PM local by its real time zone. Two elves ahead of him, two escorts from Cape Cod to Hawaii, HQ at the Pole, a chat line for each place delivered; about 26 h, **Live** on Dec 24 or rehearse at 600×. Route: `simulator/tools/santa_route.json` from Natural Earth (public domain) by `make_santa_route.py`; `build_santa.py` makes the scenario and `check_santa.py` checks every call-out | `track` paths, the clock, a fun channel |
 | `wildfire-ia` | initial attack: crews on the perimeter, engines on roads, air attack orbiting, retardant drops, division chat | ICS-style training |
 | `wilderness-sar` | four teams on assigned segments, K9, a drone sweep, a find, a CASEVAC | SAR training |
 | `le-perimeter` | patrol units converging, a perimeter, a suspect track, a 911 beacon and its cancel | LE training (keep it on `simulation`) |

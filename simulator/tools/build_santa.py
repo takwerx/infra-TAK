@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # infra-TAK — TAK Infrastructure Platform
 # Copyright (C) 2026 Andreas Johansson (TAKWERX)
-"""Build simulator/scenarios/santa-tracker.json from a Santa stop list (PLAN v10.5.0 S-W4).
+"""Build simulator/scenarios/santa-tracker.json from Santa's route (PLAN v10.5.0).
 
-Input: a plan JSON with `meta` (t0, t_launch, t_rp, t_hi, t_end as UNIX times), `track`
-(`alt` sampled every `meta.dt` seconds from t0) and `stops` ([{name, t, lat, lon, kind}],
-kind = country | state | rp | …). Only `country`, `state` and `rp` stops are used; any other
-kind (a private landing point, for example) is dropped, so the route never goes there.
+Input: simulator/tools/santa_route.json, made by make_santa_route.py from Natural Earth
+(public domain): `meta` (t0, t_launch, t_rp, t_hi, t_end as UNIX times) and `stops`
+([{name, kind, t, lat, lon, tz, country}], kind = country | state | city | rp).
 
 Output: one scenario — SANTA on a `track` path from the North Pole, round the world in
-time order, back to the Pole; two elves flying ahead of him; two escort fighters over the
-US leg; chat to All Chat Rooms. Standard library only:
+time order, back to the Pole; two elves flying ahead of him; two escort fighters from the
+join-up off Cape Cod to Hawaii; HQ at the Pole; chat to All Chat Rooms. check_santa.py
+checks every call-out against the track and the build fails on a problem. Stdlib only:
 
-    python3 simulator/tools/build_santa.py PLAN.json simulator/scenarios/santa-tracker.json
+    python3 -I simulator/tools/build_santa.py simulator/tools/santa_route.json simulator/scenarios/santa-tracker.json
 """
 import json
 import math
@@ -22,75 +22,8 @@ from datetime import datetime, timezone
 
 # Not 90°: flat maps (ATAK, CloudTAK) stop near 85°, and a unit at the pole is drawn nowhere
 POLE = (84.5, 0.0)
-KEEP_KINDS = ('country', 'state', 'rp')
-# The plan has one stop for all of Canada (New Brunswick, timed between the Caribbean and
-# Mexico). It is replaced by the 13 provinces and territories, at their capitals, each put
-# between the two US states of its time zone it fits between (AJ, test12 Dec 18).
-CANADA = (   # (after, before, [(name, lat, lon), ...])
-    ('ME', 'VT', [('New Brunswick', 45.9636, -66.6431), ('Prince Edward Island', 46.2382, -63.1311),
-                  ('Nova Scotia', 44.6488, -63.5752), ('Newfoundland and Labrador', 47.5615, -52.7126),
-                  ('Nunavut', 63.7467, -68.5170), ('Quebec', 46.8139, -71.2080)]),
-    ('NY', 'NJ', [('Ontario', 45.4215, -75.6972)]),
-    ('MN', 'ND', [('Manitoba', 49.8951, -97.1384), ('Saskatchewan', 50.4452, -104.6189)]),
-    ('MT', 'ID', [('Alberta', 53.5461, -113.4938), ('Northwest Territories', 62.4540, -114.3718)]),
-    ('WA', 'OR', [('British Columbia', 48.4284, -123.3656)]),
-    ('CA', 'AK', [('Yukon', 60.7212, -135.0568)]),
-)
-CANADA_NAMES = {n for _, _, chain in CANADA for n, _, _ in chain}
-# The plan's map has countries only: territories are not on it (AJ: "when does puerto rico get
-# delivered?" - never). Each is put where it adds the least flying (cheapest insertion), so it
-# lands between its neighbours. Capital or main town. The Falklands are left out (disputed).
-TERRITORIES = (
-    ('Puerto Rico', 18.4655, -66.1057), ('U.S. Virgin Islands', 18.3419, -64.9307),
-    ('Guam', 13.4443, 144.7937), ('Northern Mariana Islands', 15.2123, 145.7545),
-    ('American Samoa', -14.2756, -170.7020), ('Bermuda', 32.2949, -64.7814),
-    ('Cayman Islands', 19.2869, -81.3674), ('Turks and Caicos Islands', 21.4612, -71.1419),
-    ('British Virgin Islands', 18.4207, -64.6400), ('Anguilla', 18.2206, -63.0686),
-    ('Montserrat', 16.7425, -62.1874), ('Guadeloupe', 16.2411, -61.5331), ('Martinique', 14.6161, -61.0588),
-    ('French Guiana', 4.9224, -52.3135), ('Reunion', -20.8823, 55.4504), ('Mayotte', -12.7806, 45.2279),
-    ('New Caledonia', -22.2758, 166.4580), ('French Polynesia', -17.5516, -149.5585),
-    ('Cook Islands', -21.2367, -159.7777), ('Niue', -19.0544, -169.8672), ('Faroe Islands', 62.0079, -6.7900),
-    ('Gibraltar', 36.1408, -5.3536),
-    ('Saint Pierre and Miquelon', 46.7811, -56.1764), ('Saint Helena', -15.9244, -5.7181),
-)
-TERRITORY_NAMES = {n for n, _, _ in TERRITORIES}
-
-
-def add_territories(stops):
-    """Insert each territory between the two stops where it adds the least distance; its
-    time is half way between them (smooth() then re-times by distance). Never before the
-    first stop or after the last."""
-    out = list(stops)
-    for name, lat, lon in TERRITORIES:
-        best = None
-        for i in range(len(out) - 1):
-            a, b = out[i], out[i + 1]
-            if a['kind'] == 'rp':
-                continue                       # the escorts join at the rp: nothing right after it
-            here = (lat, lon)
-            extra = gc_m((a['lat'], a['lon']), here) + gc_m(here, (b['lat'], b['lon'])) \
-                - gc_m((a['lat'], a['lon']), (b['lat'], b['lon']))
-            if best is None or extra < best[0]:
-                best = (extra, i)
-        i = best[1]
-        out.insert(i + 1, {'name': name, 'kind': 'country', 'lat': lat, 'lon': lon,
-                           't': (out[i]['t'] + out[i + 1]['t']) / 2})
-    return out
-
-
-def add_canada(stops):
-    """Drop the plan's single 'Canada' stop; add the provinces and territories, spread
-    evenly in time between their two US neighbours (smooth() then re-times them by distance)."""
-    out = [x for x in stops if x['name'] != 'Canada']
-    byname = {x['name']: x for x in out}
-    for after, before, chain in CANADA:
-        if after not in byname or before not in byname:
-            continue
-        ta, tb = byname[after]['t'], byname[before]['t']
-        for i, (name, lat, lon) in enumerate(chain, 1):
-            out.append({'name': name, 'kind': 'state', 'lat': lat, 'lon': lon,
-                        't': ta + (tb - ta) * i / (len(chain) + 1)})
-    return sorted(out, key=lambda x: x['t'])
+KEEP_KINDS = ('country', 'state', 'city', 'rp')
+STOP_KINDS = ('country', 'state', 'city')     # a place kids live (not the escort join-up)
 SMOOTH_BLOCK_S = int(os.environ.get('SANTA_SMOOTH_BLOCK_S', 2 * 3600))   # see smooth()
 ELF_PREP_LEAD_S = 3600          # LITTLE DRUMMER BOY (prep elf) flies 60:00 ahead of Santa
 ELF_LZ_LEAD_S = 3510            # TREE SKIRT (landing elf) flies 58:30 ahead
@@ -230,13 +163,6 @@ HOTLINE_DIAL = '1-877-446-6723'     # on SANTA's contact: ATAK shows it with a c
 # Stops the source plan flies outside the night (Central America at about 0600 local, Mexico
 # at about 2000): UTC offset in hours. They are moved into the North America sweep at about
 # NIGHT_LOCAL_H local time, where the detour from the route is shortest.
-RETIME = {'Mexico': -6, 'Guatemala': -6, 'Belize': -6, 'El Salvador': -6, 'Honduras': -6,
-          'Nicaragua': -6, 'Costa Rica': -6}
-NIGHT_LOCAL_H = 22.5
-RETIME_WINDOW_S = 2 * 3600       # look for the splice point within ±2 h of that time
-RETIME_SPEED_MPS = 3000.0        # the detour gets this much time; every later stop moves later by it
-
-
 def gc_m(a, b):
     p1, p2 = math.radians(a[0]), math.radians(b[0])
     dl = math.radians(b[1] - a[1])
@@ -271,52 +197,6 @@ def gc_mid(a, b):
     y = math.cos(p1) * math.sin(l1) + math.cos(p2) * math.sin(l2)
     z = math.sin(p1) + math.sin(p2)
     return math.degrees(math.atan2(z, math.hypot(x, y))), math.degrees(math.atan2(y, x))
-
-
-def retime(stops, plan_t0):
-    """Move the RETIME stops into the night: as one group, nearest-neighbor ordered, spliced
-    between the two consecutive stops (within ±RETIME_WINDOW_S of the target time) where the
-    detour is shortest. Their times are spread over that gap by distance."""
-    group = [s for s in stops if s['name'] in RETIME]
-    rest = [s for s in stops if s['name'] not in RETIME]
-    if not group:
-        return stops, None, 0.0
-    # the night of Dec 24 at that offset, as a UNIX time
-    day = datetime.fromtimestamp(plan_t0, timezone.utc).replace(hour=0, minute=0, second=0)
-    target = day.timestamp() + (NIGHT_LOCAL_H - RETIME[group[0]['name']]) * 3600
-    best = None
-    for i in range(len(rest) - 1):
-        a, b = rest[i], rest[i + 1]
-        if abs((a['t'] + b['t']) / 2 - target) > RETIME_WINDOW_S or a['kind'] == 'rp' or b['kind'] == 'rp':
-            continue
-        todo, cur, order = list(group), (a['lat'], a['lon']), []
-        while todo:
-            n = min(todo, key=lambda s: gc_m(cur, (s['lat'], s['lon'])))
-            order.append(n)
-            todo.remove(n)
-            cur = (n['lat'], n['lon'])
-        path = [(a['lat'], a['lon'])] + [(s['lat'], s['lon']) for s in order] + [(b['lat'], b['lon'])]
-        legs = [gc_m(p, q) for p, q in zip(path, path[1:])]
-        detour = sum(legs) - gc_m(path[0], path[-1])
-        if best is None or detour < best[0]:
-            best = (detour, i, order, legs)
-    if best is None:
-        return stops, None, 0.0
-    _, i, order, legs = best
-    a, b = rest[i], rest[i + 1]
-    total, run = sum(legs), 0.0
-    shift = max(0.0, total / RETIME_SPEED_MPS - (b['t'] - a['t']))
-    span = (b['t'] - a['t']) + shift
-    placed = []
-    for s, leg in zip(order, legs):
-        run += leg
-        placed.append(dict(s, t=a['t'] + span * run / total))
-    after = [dict(s, t=s['t'] + shift) for s in rest[i + 1:]]
-    print(f'retimed {len(order)} stops between {a["name"]} and {b["name"]} '
-          f'(+{best[0] / 1000:.0f} km detour, {datetime.fromtimestamp(placed[0]["t"], timezone.utc):%H:%MZ}'
-          f'–{datetime.fromtimestamp(placed[-1]["t"], timezone.utc):%H:%MZ})')
-    print(f'  later stops move {shift / 60:.0f} min later')
-    return rest[:i + 1] + placed + after, b['t'], shift
 
 
 def smooth(stops, block_s):
@@ -368,16 +248,12 @@ def main(src, dst):
         return r(epoch - t0_epoch, 1)
 
     stops = sorted((s for s in plan['stops'] if s['kind'] in KEEP_KINDS), key=lambda s: s['t'])
-    stops, shift_from, shift = retime(stops, m['t0'])
-    stops = add_canada(stops)
-    stops = add_territories(stops)
-    stops = smooth(stops, SMOOTH_BLOCK_S)
+    if not m.get('source'):
+        sys.exit(f'{src}: not a route from make_santa_route.py (no meta.source)')
+    stops = smooth(stops, SMOOTH_BLOCK_S)   # 37 speed jumps -> 7; arrivals stay 8-11 PM local
 
-    def shifted_meta(key):           # a plan time after the splice point moves with the stops
-        t = m[key]
-        return t + shift if shift_from is not None and t >= shift_from else t
     dropped = sum(1 for x in plan['stops'] if x['kind'] not in KEEP_KINDS)
-    t_launch, t_end = rel(m['t_launch']), rel(shifted_meta('t_end'))
+    t_launch, t_end = rel(m['t_launch']), rel(m['t_end'])
 
     # ── Santa's track: Pole → stops → Pole ──
     pts = [[0.0, POLE[0], POLE[1], 0.0], [t_launch, POLE[0], POLE[1], 0.0]]
@@ -420,7 +296,7 @@ def main(src, dst):
         return out
 
     t_rp = rel(m['t_rp'])
-    t_detach = rel(shifted_meta('t_hi'))
+    t_detach = rel(m['t_hi'])
     entities = [
         {'id': 'santa', 'callsign': 'SANTA', 'type': 'a-f-G-U-C', 'team': 'Red', 'role': 'Team Lead',
          'path': {'kind': 'track', 'points': pts}, 'interval_s': 2, 'stale_s': 60, 'phone': HOTLINE_DIAL, 'contact': True,
@@ -455,7 +331,7 @@ def main(src, dst):
                 'interval_s': 2, 'stale_s': 30, 'spawn_at_s': esc_on, 'despawn_at_s': esc_off,
                 'remarks': 'Holiday escort over North America.'})
     on_map = {e['id']: (e.get('spawn_at_s', 0), e.get('despawn_at_s', float('inf'))) for e in entities}
-    visit_t = [(rel(st['t']), st['name']) for st in stops if st['kind'] in ('country', 'state')]
+    visit_t = [(rel(st['t']), st['name']) for st in stops if st['kind'] in STOP_KINDS]
 
     def next_stop(t):
         """The stop Santa reaches next after time t (what HQ talks about then)."""
@@ -471,7 +347,7 @@ def main(src, dst):
         if 0 <= t < duration:
             events.append({'at_s': r(t, 1), 'kind': 'chat', 'from': who, 'text': text.upper()})
 
-    nstops = sum(1 for s in stops if s['kind'] in ('country', 'state'))
+    nstops = sum(1 for s in stops if s['kind'] in STOP_KINDS)
     chat(10, 'hq', 'North Pole HQ is up. All stations, radio check.')
     chat(30, 'santa', f'Sleigh is loaded. {nstops} stops tonight. Reindeer are hot.')
     chat(t_launch - 20, 'elf1', f'Prep team is moving. First stop {stops[0]["name"]} at {hhmmz(stops[0]["t"])}.')
@@ -532,7 +408,8 @@ def main(src, dst):
         who, text = DELIVERY_TALK[k % len(DELIVERY_TALK)]
         chat(t, who, text.format(places=join_places([show(n) for _, n in g])))
         said_at = t
-    t_ca = next((vt for vt, n in visit_t if n in CANADA_NAMES), None)
+    ca = {x['name'] for x in stops if x.get('country') == 'Canada'}
+    t_ca = next((vt for vt, n in visit_t if n in ca), None)
     if t_ca is not None:
         chat(t_ca - 60, 'hq', 'Santa is over Canada. Hello and bonjour to all the kids in Canada!')
     # the Atlantic: the first long leg from Africa west to the Americas
