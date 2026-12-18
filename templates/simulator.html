@@ -276,9 +276,9 @@ let ctakInstalling=false;
 function renderCloudtak(c){ const row=document.getElementById('ctakRow'); if(!row||ctakInstalling) return;
   if(!c||!c.installed){ row.innerHTML='CloudTAK is not installed on this box.'; return; }
   if(c.plugin_installed){ row.innerHTML='<a href="'+esc(c.panel_url)+'" target="_blank" rel="noopener" style="color:var(--cyan)">Open in CloudTAK ↗</a> <span class="note">(menu → TAK Simulator; hard-refresh CloudTAK after an install)</span>'; return; }
-  row.innerHTML='<button class="btn btn-primary" style="font-size:11px" id="ctakInstallBtn" onclick="installPanel()">Install CloudTAK panel</button> <span class="note">rebuilds the CloudTAK API image, 5–10 min</span>'; }
+  row.innerHTML='<button class="btn btn-primary" style="font-size:11px" id="ctakInstallBtn" onclick="installPanel()">Install CloudTAK plugin</button> <span class="note">rebuilds the CloudTAK API image, 5–10 min</span>'; }
 function installPanel(){ const b=document.getElementById('ctakInstallBtn'); if(b) b.disabled=true; ctakInstalling=true;
-  document.getElementById('ctakRow').innerHTML='<span class="note">Installing the TAK Simulator panel into CloudTAK…</span>'; document.getElementById('ctakLogWrap').style.display='';
+  document.getElementById('ctakRow').innerHTML='<span class="note">Installing the TAK Simulator plugin into CloudTAK…</span>'; document.getElementById('ctakLogWrap').style.display='';
   api('/api/cloudtak/plugins/action',{method:'POST',body:JSON.stringify({plugin:'taksim',action:'install'})}).then(r=>{ if(!r.ok||!r.d.ok){ ctakInstalling=false; document.getElementById('ctakRow').innerHTML='✗ '+esc(r.d.error||'could not start the install'); return; } pollPanel(); }); }
 function pollPanel(){ api('/api/cloudtak/plugins/log?index=0').then(r=>{ const d=r.d; const box=document.getElementById('ctakLog'); box.innerHTML=(d.entries||[]).map(l=>'<div>'+esc(l)+'</div>').join(''); box.scrollTop=box.scrollHeight;
   if(d.running){ setTimeout(pollPanel,4000); return; } ctakInstalling=false;

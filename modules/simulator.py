@@ -949,7 +949,7 @@ def deploy(ctx, job, params):
         changed, msg = _link_cloudtak(ctx, plog)
         plog(f'  {"✓" if changed else "·"} {msg}')
         if changed:
-            plog('  The CloudTAK TAK Simulator panel can be installed from this page (CloudTAK rebuild, 5–10 min).')
+            plog('  The TAK Simulator CloudTAK plugin can be installed from this page (CloudTAK rebuild, 5–10 min).')
         plog('')
         plog('✓ TAK Simulator deployed.')
         plog(f'  Viewers: add users to the "{SIM_DEFAULT_CHANNEL[4:]}" channel in TAK Portal and toggle it on in ATAK.')

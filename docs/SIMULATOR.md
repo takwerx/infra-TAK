@@ -57,7 +57,7 @@ The container is plain Python 3.12 from a digest-pinned image with no third-part
 runs as an unprivileged user with a read-only root filesystem and no capabilities, has no
 host networking, no Docker socket, and no public port. Its control API listens on
 `127.0.0.1:5090` only, behind a bearer token the console generates at deploy, and — when CloudTAK
-is on the same box — on the private `infratak` Docker network so the CloudTAK panel below can
+is on the same box — on the private `infratak` Docker network so the CloudTAK plugin below can
 drive it. Outbound it reaches only TAK Server (8089, and 8443 to switch its own channels on).
 
 ## Running a scenario
@@ -270,14 +270,14 @@ also sees it, so two radars on one contact give you two tracks.
 
 ## Directing it from the CloudTAK map
 
-With CloudTAK on the same box, the Simulator page offers **Install CloudTAK panel** (it rebuilds
+With CloudTAK on the same box, the Simulator page offers **Install CloudTAK plugin** (it rebuilds
 the CloudTAK API image, 5–10 minutes; close every CloudTAK tab afterwards, its service worker
 caches the old bundle). CloudTAK then has a **TAK Simulator** tool in its menu:
 
 - **Session** — start an empty live session at the map center, **Run at map center** with a preset,
   or **Open for editing**, which places a preset at the center as a live session you can move,
   add to, thin out and save again as a new layout. Tempo, pause, resume, and **Stop (clears
-  everything)**. The panel warns when you are not in the channel the traffic goes to, because then
+  everything)**. The plugin warns when you are not in the channel the traffic goes to, because then
   you would see nothing.
 - **Add unit** — pick a type (ground, vehicle, hostile, helicopter, fixed wing, UAS, ADS-B
   aircraft, vessel, AIS vessel, radar site, fixed camera), callsign, team, altitude in feet, speed
@@ -303,13 +303,13 @@ caches the old bundle). CloudTAK then has a **TAK Simulator** tool in its menu:
 Nothing is sent from the browser. Every action goes to the engine on the box, which sends on
 its enrolled lane exactly as a scripted run does: the same channel isolation, the same
 `EXERCISE` marking, the same delete-on-stop. A lane keeps the channel the console enrolled it on
-— a request cannot relabel it — and a real channel still needs its name typed back, in the panel
+— a request cannot relabel it — and a real channel still needs its name typed back, in the plugin
 as on this page. Any signed-in CloudTAK user can direct; making it admin-only is a one-line
 switch in the server route (`DIRECTOR_ADMIN_ONLY`).
 
 The same commands are available to anything else on the box through the control API (`POST
 /live`, `POST /cmd`, `GET /state`, `POST /save` on `127.0.0.1:5090` with the bearer token from
-`settings.json`), which is what the panel's server route uses.
+`settings.json`), which is what the plugin's server route uses.
 
 ## Multiple channels
 
