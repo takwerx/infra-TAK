@@ -5,7 +5,7 @@
 where he crosses them, the Atlantic and escort calls come where and when they happen, and
 no unit talks while it is not on the map. build_santa.py runs it and fails on a problem.
 
-    python3 -I simulator/tools/check_santa.py <scenario.json> <santa_plan.json>
+    python3 -I simulator/tools/check_santa.py simulator/scenarios/santa-tracker.json simulator/tools/santa_route.json
 """
 import bisect
 import json
@@ -31,13 +31,10 @@ def check(scen, plan):
         stops.setdefault(s['name'], (s['lat'], s['lon']))
     name_of = {v.upper(): k for k, v in B.US_STATES.items()}
     kind_of = {x['name']: x['kind'] for x in plan['stops']}
-    for _, _, chain in B.CANADA:                 # the builder's provinces and territories
-        for n, la, lo in chain:
-            stops[n] = (la, lo)
-            kind_of[n] = 'state'
-    for n, la, lo in B.TERRITORIES:              # and the territories the plan's map leaves out
-        stops[n] = (la, lo)
-        kind_of[n] = 'country'
+    names = [x['name'] for x in plan['stops']]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        raise SystemExit(f'two stops share a name, chat cannot tell them apart: {dup}')
     for k, v in B.DISPLAY.items():
         if v:
             name_of.setdefault(v.upper(), k)
@@ -169,8 +166,19 @@ def check(scen, plan):
         if e and not (e.get('spawn_at_s', 0) - 1 <= t <= e.get('despawn_at_s', 1e9) + 1):
             bad(ev, f'{ev["from"]} is not on the map at that time')
 
+    # bedtime: Santa reaches each stop between 8 PM and midnight by its own clock (NORAD:
+    # "between 9:00 p.m. and midnight"; an hour of slack for the even-speed re-timing)
+    from zoneinfo import ZoneInfo
+    tz_of = {x['name']: x.get('tz') for x in plan['stops']}
+    for vt, n in visits:
+        if tz_of.get(n):
+            checked += 1
+            local = (t0 + timedelta(seconds=vt)).astimezone(ZoneInfo(tz_of[n]))
+            if not (local.hour >= 20 or (local.hour == 0 and local.minute == 0)):
+                problems.append(f'{vt / 3600:6.2f}h {n}: Santa arrives {local.strftime("%H:%M")} local, '
+                                f'not between 20:00 and midnight')
     for vt, n in visits:                     # every named stop is delivered once, none twice
-        if kind_of.get(n) in ('country', 'state') and B.show(n) and delivered.get(n, 0) != 1:
+        if kind_of.get(n) in B.STOP_KINDS and B.show(n) and delivered.get(n, 0) != 1:
             problems.append(f'{vt / 3600:6.2f}h {n}: named in {delivered.get(n, 0)} delivered lines, want 1')
     return checked, problems
 
