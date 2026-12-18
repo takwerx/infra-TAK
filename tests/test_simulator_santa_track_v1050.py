@@ -159,7 +159,8 @@ def test_run_params_accept_start_and_fast_tempo():
 def test_santa_scenario_is_valid_and_global():
     d = sc.validate(json.load(open(SANTA)))
     s = sc.summarize(d)
-    assert s['channel'] == 'tak_XMAS' and s['global'] and s['clock']['month'] == 12
+    assert s['global'] and s['clock']['month'] == 12
+    assert 'channel' not in json.load(open(SANTA))           # the operator picks the channel
     assert d['duration_s'] > 86400                                    # longer than the old 24 h cap
     santa = d['entities'][0]['path']['points']
     assert santa[0][1] == 90.0 and santa[-1][1] == 90.0               # Pole to Pole

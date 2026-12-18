@@ -21,7 +21,6 @@ from datetime import datetime, timezone
 
 POLE = (90.0, 0.0)
 KEEP_KINDS = ('country', 'state', 'rp')
-CHANNEL = 'tak_XMAS'
 ELF_PREP_LEAD_S = 3600          # LITTLE HELPER 1 flies 60:00 ahead of Santa
 ELF_LZ_LEAD_S = 3510            # LITTLE HELPER 2 flies 58:30 ahead
 ESCORT_OFFSET_DEG = 0.06        # escorts sit about 6–7 km either side of Santa
@@ -224,7 +223,6 @@ def main(src, dst):
         'loop': False,
         'default_tempo': 1,
         'clock': {'month': t0.month, 'day': t0.day, 'time_utc': t0.strftime('%H:%M:%S')},
-        'channel': CHANNEL,
         'defaults': {'interval_s': 5, 'stale_s': 60, 'team': 'Red', 'role': 'Team Member', 'lane': '1'},
         'entities': entities,
         'events': events,
