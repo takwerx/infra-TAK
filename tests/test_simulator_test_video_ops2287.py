@@ -627,7 +627,9 @@ def test_sync_hands_the_login_and_the_path_rule_to_the_mediamtx_entry_and_uninst
 def _startup_ctx(tmp_path, monkeypatch, have, tried=None, entry=None):
     monkeypatch.setattr(simmod, 'SIM_INSTALL_DIR', str(tmp_path))
     (tmp_path / 'docker-compose.yml').write_text('x')
-    st = {'simulator_enabled': True, 'simulator_version': have}
+    # built from the source this console ships (a missing or different fingerprint is an
+    # older engine: see the Santa Tracker tests below)
+    st = {'simulator_enabled': True, 'simulator_version': have, 'simulator_source_hash': simmod._source_hash()}
     if tried:
         st['simulator_auto_rebuild_version'] = tried
     ctx = _ctx({}, st)
@@ -855,3 +857,27 @@ def test_mediamtx_deploy_calls_the_simulator_resync_before_it_reports_done():
     seg = APP[APP.rindex('plog("━━━', 0, i):APP.index("mediamtx_deploy_status.update({'running': False, 'complete': True", i)]
     assert "_mediamtx_converge_cloudtak_read(plog)" in seg and 'except Exception' in seg
     assert "mod_registry.MODULES.get('simulator')" in seg
+
+
+# ── same VERSION, new simulator source (Santa Tracker on test12, Dec 17) ──
+def test_startup_rebuilds_when_the_source_changed_under_the_same_version(tmp_path, monkeypatch):
+    ctx, started = _startup_ctx(tmp_path, monkeypatch, '10.6.0')
+    ctx['_st']['simulator_source_hash'] = 'older-source'
+    monkeypatch.setattr(simmod, '_ctl', lambda *a, **k: (200, {'ok': True, 'test_video': True}))
+    assert simmod.converge_startup(ctx, lambda m: None) is True and started == [1]
+    assert ctx['_st']['simulator_auto_rebuild_tries'].startswith('10.6.0+')
+
+
+def test_startup_rebuilds_a_box_that_never_saved_a_source_fingerprint(tmp_path, monkeypatch):
+    ctx, started = _startup_ctx(tmp_path, monkeypatch, '10.6.0')
+    ctx['_st'].pop('simulator_source_hash')
+    monkeypatch.setattr(simmod, '_ctl', lambda *a, **k: (200, {'ok': True, 'test_video': True}))
+    assert simmod.converge_startup(ctx, lambda m: None) is True and started == [1]
+
+
+def test_rebuild_now_shows_when_the_source_changed():
+    ctx = _ctx({}, {'simulator_version': '10.6.0', 'simulator_source_hash': 'older-source'})
+    ctx['VERSION'] = '10.6.0'
+    assert simmod.get_version_info(ctx)['update_available'] is True
+    ctx['_st']['simulator_source_hash'] = simmod._source_hash()
+    assert simmod.get_version_info(ctx)['update_available'] is False

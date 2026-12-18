@@ -27,6 +27,7 @@ Imports NOTHING from app.py — every seam arrives through ctx. The only in-repo
 """
 import base64
 import glob
+import hashlib
 import http.client
 import json
 import os
@@ -56,7 +57,7 @@ SIM_MAX_UPLOAD_BYTES = 1_000_000
 SIM_SETTINGS_KEYS = ['simulator_enabled', 'simulator_control_token', 'simulator_lanes',
                      'simulator_default_channel', 'simulator_version',
                      'simulator_auto_rebuild_version', 'simulator_auto_rebuild_tries',
-                     'simulator_publish_password', 'simulator_fun_channels']
+                     'simulator_publish_password', 'simulator_fun_channels', 'simulator_source_hash']
 
 _LANE_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 _CHANNEL_RE = re.compile(r'tak_[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}')
@@ -825,13 +826,43 @@ def detect(ctx):
     return {'installed': enabled, 'running': running}
 
 
+def _source_hash():
+    """Fingerprint of the engine source this console ships (Dockerfile, engine/*.py,
+    scenarios/*.json). A box that pulls new simulator code under the same VERSION (a dev or
+    `next` box between releases) must still get the new engine and presets: the version string
+    alone never changed there, so the image stayed old and Rebuild Now was hidden (Santa
+    Tracker on test12, Dec 17)."""
+    h = hashlib.sha256()
+    files = [os.path.join(SIM_SOURCE_DIR, 'Dockerfile')]
+    for sub, ext in (('engine', '.py'), ('scenarios', '.json')):
+        d = os.path.join(SIM_SOURCE_DIR, sub)
+        try:
+            files += [os.path.join(d, n) for n in sorted(os.listdir(d)) if n.endswith(ext)]
+        except OSError:
+            pass
+    for path in files:
+        try:
+            with open(path, 'rb') as f:
+                h.update(os.path.relpath(path, SIM_SOURCE_DIR).encode() + b'\0' + f.read() + b'\0')
+        except OSError:
+            pass
+    return h.hexdigest()[:16]
+
+
+def _engine_is_stale(settings, want):
+    """Built by an older console version, or from older source under the same version."""
+    have = (settings.get('simulator_version') or '').strip()
+    return bool(have) and (have != want or (settings.get('simulator_source_hash') or '') != _source_hash())
+
+
 def get_version_info(ctx):
     """The engine ships inside the console: 'update available' = the image was built by
-    an older console version than the one running now (rebuild re-stages the source)."""
+    an older console version, or from older simulator source, than the one running now
+    (rebuild re-stages the source)."""
     settings = ctx['load_settings']()
     have = (settings.get('simulator_version') or '').strip()
     want = ctx.get('VERSION', 'dev')
-    return {'version': have, 'latest': want, 'update_available': bool(have) and have != want}
+    return {'version': have, 'latest': want, 'update_available': _engine_is_stale(settings, want)}
 
 
 def deploy(ctx, job, params):
@@ -1041,6 +1072,7 @@ def _run_rebuild(ctx):
         plog('━━━ Step 3/3: Saving version + CloudTAK link ━━━')
         s = ctx['load_settings']()
         s['simulator_version'] = version
+        s['simulator_source_hash'] = _source_hash()     # what this image was built from
         # ops #2287: the "tried this console version" marker is saved ONLY here, after the engine
         # came back and says it can publish test video. A failed rebuild must never leave a marker
         # that says done while ffmpeg is missing (the Rocky 9 update lost its one rebuild that way).
@@ -1093,7 +1125,11 @@ def converge_startup(ctx, log=None):
     have = (settings.get('simulator_version') or '').strip()
     want = str(ctx.get('VERSION', 'dev'))
     if have:
-        old_engine = have != want
+        old_engine = _engine_is_stale(settings, want)
+        if old_engine and have == want:
+            # same version, new simulator source: the try counter is per source, so new code
+            # gets its own tries
+            want = f'{want}+{_source_hash()}'
         if not old_engine:
             # Same version string, but the image may still be older than this console (a box on
             # a dev build between two releases, or a rebuild that was lost). Ask the engine: one
@@ -1110,7 +1146,7 @@ def converge_startup(ctx, log=None):
                 s['simulator_auto_rebuild_tries'] = f'{want}:{tries + 1}'
                 ctx['save_settings'](s)
                 if start_rebuild(ctx):
-                    _log(f'  TAK Simulator: engine (v{have}) cannot publish test video; rebuilding it with the console v{want} (needs ffmpeg; try {tries + 1} of {AUTO_REBUILD_MAX_TRIES})')
+                    _log(f'  TAK Simulator: engine (v{have}) is older than this console (v{want}); rebuilding it (try {tries + 1} of {AUTO_REBUILD_MAX_TRIES})')
                     return True
                 s = ctx['load_settings']()      # one is already running: this call did not count
                 if tries:
