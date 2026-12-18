@@ -30,6 +30,9 @@ OCEAN_LEG_M = 600_000           # legs longer than this get a mid point at cruis
 CRUISE_HAE_M = 7620.0           # 25,000 ft
 LAND_HAE_M = 1524.0             # 5,000 ft over a stop
 R = 6371008.8
+# The real NORAD Tracks Santa phone line (public; staffed on Dec 24, 4 AM to midnight MST per
+# NORAD's announcements). Re-check noradsanta.org each year before Christmas Eve.
+HOTLINE = '1-877-HI-NORAD (1-877-446-6723)'
 # Stops the source plan flies outside the night (Central America at about 0600 local, Mexico
 # at about 2000): UTC offset in hours. They are moved into the North America sweep at about
 # NIGHT_LOCAL_H local time, where the detour from the route is shortest.
@@ -158,7 +161,9 @@ def main(src, dst):
     entities = [
         {'id': 'santa', 'callsign': 'SANTA', 'type': 'a-f-G-U-C', 'team': 'Red', 'role': 'Team Lead',
          'path': {'kind': 'track', 'points': pts}, 'interval_s': 2, 'stale_s': 60,
-         'remarks': 'Santa Claus, sleigh and nine reindeer. Simulated for the holidays.'},
+         'remarks': ('Santa Claus, sleigh and nine reindeer. Simulated for the holidays. '
+                     f'Kids: call NORAD Tracks Santa at {HOTLINE} on Dec 24 (4 AM to midnight '
+                     'Mountain Time), or see noradsanta.org.')},
         {'id': 'elf1', 'callsign': 'LITTLE HELPER 1', 'type': 'a-f-G-U-C', 'team': 'Green',
          'path': {'kind': 'track', 'points': shifted(ELF_PREP_LEAD_S)}, 'interval_s': 5, 'stale_s': 60,
          'spawn_at_s': t_launch, 'despawn_at_s': r(last_stop_t - ELF_PREP_LEAD_S, 1),
@@ -188,6 +193,7 @@ def main(src, dst):
     chat(30, 'santa', f'Sleigh is loaded. {nstops} stops tonight. Reindeer are hot.')
     chat(t_launch - 20, 'elf1', f'Advance team is moving. First stop {stops[0]["name"]} at {hhmmz(stops[0]["t"])}.')
     chat(t_launch, 'santa', 'Wheels up from the North Pole.')
+    chat(t_launch + 60, 'elf1', f'Kids: want to ask where Santa is? Call NORAD Tracks Santa at {HOTLINE}.')
     nxt = t_launch + CHAT_EVERY_S
     for s in stops:
         t = rel(s['t'])
