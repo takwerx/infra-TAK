@@ -441,13 +441,11 @@ def main(src, dst):
     doc = {
         'name': 'santa-tracker',
         'title': 'Santa Tracker',
-        'story': ('Santa flies from the North Pole around the world on Christmas Eve, west from the '
-                  f'International Date Line: {nstops} stops (every country and territory, big cities, '
-                  'each US state and Canadian province), each about 9 PM local time, then home. Two elves '
-                  'fly ahead of him, two jets escort him from Cape Cod to Hawaii, HQ talks from the Pole, '
-                  'and each place gets a chat line when it is delivered. Start Live to have it start by '
-                  'itself on Dec 24, or pick hours into the trip and a fast tempo to rehearse. '
-                  'Places: Natural Earth (public domain).'),
+        'story': (f'Santa flies west from the Date Line on Christmas Eve: {nstops} stops (every country, '
+                  'big cities, US states, Canadian provinces), each about 9 PM local. Elves fly ahead, '
+                  'jets escort him from Cape Cod to Hawaii, HQ talks from the Pole, and chat names each '
+                  'place delivered. Start Live to start by itself on Dec 24, or pick hours into the trip '
+                  'to rehearse. Places: Natural Earth.'),
         'version': 2,
         'duration_s': duration,
         'loop': False,
@@ -457,6 +455,13 @@ def main(src, dst):
         'entities': entities,
         'events': events,
     }
+    # the engine's own validator first: a file it refuses never gets written
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    from simulator.engine import scenario as sc
+    try:
+        sc.validate(json.loads(json.dumps(doc)))
+    except sc.ScenarioError as e:
+        sys.exit(f'the engine refuses this scenario: {e.errors[:5]}')
     with open(dst, 'w') as f:
         json.dump(doc, f, separators=(',', ':'))
         f.write('\n')
