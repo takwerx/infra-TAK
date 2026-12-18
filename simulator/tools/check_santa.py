@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Check every Santa Tracker chat line that names a place or a time against Santa's track:
-"next stop X, time over target HHMMZ" names the stop he reaches next and the right time,
-"airspace over X" names his next stop, the equator / date line / prime meridian calls come
+chat names countries, US states and Canadian provinces (never a city): "next stop X, time over target HHMMZ" names the country of the
+stop he reaches next and the right time, "airspace over X" the country of his next stop,
+"delivered" names each country once, after his last stop there, the equator / date line / prime meridian calls come
 where he crosses them, the Atlantic and escort calls come where and when they happen, and
 no unit talks while it is not on the map. build_santa.py runs it and fails on a problem.
 
@@ -29,15 +30,12 @@ def check(scen, plan):
     stops = {}
     for s in plan['stops']:
         stops.setdefault(s['name'], (s['lat'], s['lon']))
-    name_of = {v.upper(): k for k, v in B.US_STATES.items()}
-    kind_of = {x['name']: x['kind'] for x in plan['stops']}
+    cname = {x['name']: B.chat_name(x) for x in plan['stops'] if x['kind'] in B.STOP_KINDS}
+    countries = {c.upper(): c for c in cname.values() if c}
     names = [x['name'] for x in plan['stops']]
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:
         raise SystemExit(f'two stops share a name, chat cannot tell them apart: {dup}')
-    for k, v in B.DISPLAY.items():
-        if v:
-            name_of.setdefault(v.upper(), k)
 
     def at(p, t):
         ts = [x[0] for x in p]
@@ -54,11 +52,15 @@ def check(scen, plan):
                 break
     vt = [v[0] for v in visits]
 
+    cvisits = [(t, cname[n]) for t, n in visits if cname.get(n)]   # (t, country) of every stop
+    cvt = [v[0] for v in cvisits]
+    last_in = {}
+    for t, c in cvisits:
+        last_in[c] = t
+
     def resolve(txt):
-        """Every stop the text can mean (GEORGIA = the state GA or the country)."""
-        t = txt.strip().upper()
-        out = [name_of[t]] if t in name_of else []
-        return out + [n for n in stops if n.upper() == t and n not in out]
+        """The country the text names, or None."""
+        return countries.get(txt.strip().upper())
 
     def split_places(txt):
         """'A, B AND C' -> [A, B, C]; a name with AND in it (TRINIDAD AND TOBAGO) stays whole."""
@@ -92,29 +94,27 @@ def check(scen, plan):
         if md:
             checked += 1
             for place in split_places(md.group('p')):
-                names = resolve(place)
-                hit = [(vt, n) for vt, n in visits if n in names and t - 1200 <= vt <= t]
-                if not hit:
-                    bad(ev, f'{place}: Santa was not there in the 20 min before this line')
-                for _, n in hit:
-                    delivered[n] = delivered.get(n, 0) + 1
+                c = resolve(place)
+                if not c:
+                    bad(ev, f'{place}: not a country on the route'); continue
+                if not t - 1200 <= last_in[c] <= t:
+                    bad(ev, f'{place}: Santa\'s last stop there is at {last_in[c]/3600:.2f}h, '
+                            'not in the 20 min before this line')
+                delivered[c] = delivered.get(c, 0) + 1
             continue
         if m or m2:
             checked += 1
-            names = resolve((m or m2).group(1))
-            if not names: bad(ev, 'unknown place'); continue
-            i = bisect.bisect_right(vt, t)
-            if i >= len(visits): bad(ev, 'no stop after this'); continue
-            nxt_t, nxt = visits[i]
-            name = nxt if nxt in names else names[0]
-            if nxt != name:
-                bad(ev, f'Santa\'s next stop is {nxt} at {nxt_t/3600:.2f}h')
-            if m:
-                when = [v for v in visits[i:] if v[1] == name]
-                if when:
-                    real = (t0 + timedelta(seconds=when[0][0])).strftime('%H%M')
-                    if abs(int(real[:2])*60+int(real[2:]) - (int(m.group(2)[:2])*60+int(m.group(2)[2:]))) % 1440 > 1:
-                        bad(ev, f'says {m.group(2)}Z, Santa is there at {real}Z')
+            c = resolve((m or m2).group(1))
+            if not c: bad(ev, 'unknown country'); continue
+            i = bisect.bisect_right(cvt, t)
+            if i >= len(cvisits): bad(ev, 'no stop after this'); continue
+            nxt_t, nxt = cvisits[i]
+            if nxt != c:
+                bad(ev, f'Santa\'s next stop is in {nxt} at {nxt_t/3600:.2f}h')
+            elif m:
+                real = (t0 + timedelta(seconds=nxt_t)).strftime('%H%M')
+                if abs(int(real[:2])*60+int(real[2:]) - (int(m.group(2)[:2])*60+int(m.group(2)[2:]))) % 1440 > 1:
+                    bad(ev, f'says {m.group(2)}Z, Santa is there at {real}Z')
             continue
         lat0, lon0 = at(S, t - 120); lat1, lon1 = at(S, t + 120)
         if 'EQUATOR' in tx:
@@ -177,9 +177,13 @@ def check(scen, plan):
             if not (local.hour >= 20 or (local.hour == 0 and local.minute == 0)):
                 problems.append(f'{vt / 3600:6.2f}h {n}: Santa arrives {local.strftime("%H:%M")} local, '
                                 f'not between 20:00 and midnight')
-    for vt, n in visits:                     # every named stop is delivered once, none twice
-        if kind_of.get(n) in B.STOP_KINDS and B.show(n) and delivered.get(n, 0) != 1:
-            problems.append(f'{vt / 3600:6.2f}h {n}: named in {delivered.get(n, 0)} delivered lines, want 1')
+    for c, vt in last_in.items():            # every country is delivered once, none twice
+        if delivered.get(c, 0) != 1:
+            problems.append(f'{vt / 3600:6.2f}h {c}: named in {delivered.get(c, 0)} delivered lines, want 1')
+    called = [ev for ev in scen['events'] if ev['kind'] == 'chat' and ev['text'].startswith('NEXT STOP ')]
+    said = [re.match(r'NEXT STOP (.+?), TIME', ev['text']).group(1) for ev in called]
+    if len(said) != len(set(said)):
+        problems.append(f'a country gets two next-stop calls: {sorted({x for x in said if said.count(x) > 1})}')
     return checked, problems
 
 

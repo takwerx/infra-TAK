@@ -82,6 +82,24 @@ DISPLAY = {
 }
 
 
+# Chat names countries, US states and Canadian provinces, never a city (AJ Dec 18: "city
+# (country) was getting out of hand in the chat"): Santa still flies to every city; the chat
+# says its country.
+COUNTRY_CHAT = {
+    'Georgia (the country)': 'the country of Georgia', 'Congo (Brazzaville)': 'the Republic of the Congo',
+    'Congo (Kinshasa)': 'DR Congo', 'Guinea Bissau': 'Guinea-Bissau',
+}
+
+
+def chat_name(stop):
+    """The place the chat names for a plan stop: the state or province, else the country
+    (None: not named)."""
+    if stop['kind'] == 'state':
+        return show(stop['name'])
+    c = stop.get('country') or stop['name']
+    return COUNTRY_CHAT.get(c, show(c))
+
+
 def show(name):
     """The name chat uses for a plan stop (None: not named)."""
     return US_STATES.get(name) or DISPLAY.get(name, name)
@@ -331,11 +349,11 @@ def main(src, dst):
                 'interval_s': 2, 'stale_s': 30, 'spawn_at_s': esc_on, 'despawn_at_s': esc_off,
                 'remarks': 'Holiday escort over North America.'})
     on_map = {e['id']: (e.get('spawn_at_s', 0), e.get('despawn_at_s', float('inf'))) for e in entities}
-    visit_t = [(rel(st['t']), st['name']) for st in stops if st['kind'] in STOP_KINDS]
+    visit_t = [(rel(st['t']), chat_name(st)) for st in stops if st['kind'] in STOP_KINDS]
 
     def next_stop(t):
         """The stop Santa reaches next after time t (what HQ talks about then)."""
-        return next((show(n) for vt, n in visit_t if vt > t and show(n)), None)
+        return next((n for vt, n in visit_t if vt > t and n), None)
 
     # ── chat ──
     events = []
@@ -350,7 +368,7 @@ def main(src, dst):
     nstops = sum(1 for s in stops if s['kind'] in STOP_KINDS)
     chat(10, 'hq', 'North Pole HQ is up. All stations, radio check.')
     chat(30, 'santa', f'Sleigh is loaded. {nstops} stops tonight. Reindeer are hot.')
-    chat(t_launch - 20, 'elf1', f'Prep team is moving. First stop {stops[0]["name"]} at {hhmmz(stops[0]["t"])}.')
+    chat(t_launch - 20, 'elf1', f'Prep team is moving. First stop {chat_name(stops[0])} at {hhmmz(stops[0]["t"])}.')
     chat(t_launch - 60, 'hq', 'Santa, you are cleared for takeoff. Have a good flight.')
     chat(t_launch, 'santa', 'Wheels up from the North Pole.')
     chat(t_launch + 15, 'hq', 'Roger that, Santa. HQ has got you. Tracking you on the TAK Server.')
@@ -373,14 +391,15 @@ def main(src, dst):
             chat(t + 1800, 'escort2', 'JINGLE 2. All quiet. The reindeer are faster than we are. Do not tell the Air Force.')
             chat(t + 5400, 'escort1', 'JINGLE 1. Still on his wing. Santa just waved at us.')
             continue
-        first = s['name'] not in called and bool(show(s['name']))   # one call per stop
-        called.add(s['name'])
+        cname = chat_name(s)
+        first = cname not in called and bool(cname)   # one call per country, when he first gets there
+        called.add(cname)
         while nxt < t:
             n = slot[0]
             slot[0] += 1
             if first:
                 chat(nxt, ('santa', 'elf1', 'elf2')[n % 3],
-                     f'Next stop {show(s["name"])}, time over target {hhmmz(s["t"])}.')
+                     f'Next stop {cname}, time over target {hhmmz(s["t"])}.')
                 first = False
             if n % 4 == 0:                       # some elf talk between the stop calls
                 who, text = ELF_TALK[(n // 4) % len(ELF_TALK)]
@@ -391,11 +410,13 @@ def main(src, dst):
                 if where or '{stop}' not in line:
                     chat(nxt + 300, 'hq', line.format(stop=where))
             nxt += CHAT_EVERY_S
-    # every country and state, named once it is delivered: stops close in time share a line
-    groups, cur = [], []
+    # every country, named once after Santa's last stop there: countries close in time share a line
+    done = {}
     for vt, n in visit_t:
-        if not show(n):
-            continue
+        if n:
+            done[n] = vt
+    groups, cur = [], []
+    for n, vt in sorted(done.items(), key=lambda x: x[1]):
         if cur and (vt - cur[0][0] > DELIVERY_GROUP_S or len(cur) >= DELIVERY_MAX):
             groups.append(cur)
             cur = []
@@ -406,7 +427,7 @@ def main(src, dst):
     for k, g in enumerate(groups):
         t = max(g[-1][0] + 20, said_at + DELIVERY_GAP_S)
         who, text = DELIVERY_TALK[k % len(DELIVERY_TALK)]
-        chat(t, who, text.format(places=join_places([show(n) for _, n in g])))
+        chat(t, who, text.format(places=join_places([n for _, n in g])))
         said_at = t
     ca = {x['name'] for x in stops if x.get('country') == 'Canada'}
     t_ca = next((vt for vt, n in visit_t if n in ca), None)
@@ -444,7 +465,7 @@ def main(src, dst):
         'story': (f'Santa flies west from the Date Line on Christmas Eve: {nstops} stops (every country, '
                   'big cities, US states, Canadian provinces), each about 9 PM local. Elves fly ahead, '
                   'jets escort him from Cape Cod to Hawaii, HQ talks from the Pole, and chat names each '
-                  'place delivered. Start Live to start by itself on Dec 24, or pick hours into the trip '
+                  'country delivered. Start Live to start by itself on Dec 24, or pick hours into the trip '
                   'to rehearse. Places: Natural Earth.'),
         'version': 2,
         'duration_s': duration,
