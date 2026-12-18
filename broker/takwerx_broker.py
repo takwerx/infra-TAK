@@ -542,7 +542,7 @@ PATH_ALLOW_READONLY = (
 PATH_ALLOW_EXACT = (
     '/etc/fstab',
     '/etc/sysctl.conf',        # vm.overcommit_memory persistence (Redis BGSAVE fix)
-    '/etc/modprobe.d/99-infra-tak-hardened.conf',   # ops #1103 W8: nine `install NAME /bin/true`
+    '/etc/modprobe.d/99-infra-tak-hardened.conf',   # ops #1103 W8, #2412: ten `install NAME COMMAND`
                                                     # lines and nothing else (_check_modprobe_write)
     '/etc/docker/daemon.json',
     '/swapfile',
@@ -1282,12 +1282,19 @@ def _check_unit_write(path, content, mode):
 
 # ops #1103 W8: modprobe reads /etc/modprobe.d as root, and an `install NAME COMMAND` line
 # RUNS the command as root the next time something loads NAME. So the console may write exactly
-# one file there, and every line in it is either a comment or `install NAME /bin/true` for a
-# module on this list (file systems and protocols nothing of ours uses). Nothing else.
+# one file there, and every line in it is either a comment or `install NAME COMMAND` for a
+# module on this list (file systems and protocols nothing of ours uses), with the one command
+# that module is listed with. Nothing else.
+# ops #2412: `tls` (kernel TLS, CVE-2026-145930 "Dirty Wrap") joins with `/bin/false`, so that
+# `modprobe tls` exits non-zero. The nine old modules keep `/bin/true`. A dict, not a pattern
+# that takes either command for any module: a module can never get a command it is not listed with.
 MODPROBE_HARDEN_PATH = '/etc/modprobe.d/99-infra-tak-hardened.conf'
-MODPROBE_HARDEN_MODULES = frozenset({
-    'cramfs', 'freevxfs', 'hfs', 'hfsplus', 'jffs2', 'dccp', 'sctp', 'rds', 'tipc'})
-_MODPROBE_HARDEN_LINE_RE = re.compile(r'^install ([a-z0-9_]+) /bin/true$')
+MODPROBE_HARDEN_CMD = {
+    'cramfs': '/bin/true', 'freevxfs': '/bin/true', 'hfs': '/bin/true', 'hfsplus': '/bin/true',
+    'jffs2': '/bin/true', 'dccp': '/bin/true', 'sctp': '/bin/true', 'rds': '/bin/true',
+    'tipc': '/bin/true', 'tls': '/bin/false'}
+MODPROBE_HARDEN_MODULES = frozenset(MODPROBE_HARDEN_CMD)
+_MODPROBE_HARDEN_LINE_RE = re.compile(r'^install ([a-z0-9_]+) (/bin/true|/bin/false)$')
 
 
 def _check_modprobe_write(content):
@@ -1299,8 +1306,8 @@ def _check_modprobe_write(content):
         if not t or t.startswith('#'):
             continue
         m = _MODPROBE_HARDEN_LINE_RE.fullmatch(ln)
-        if not m or m.group(1) not in MODPROBE_HARDEN_MODULES:
-            raise Denied('modprobe: only `install NAME /bin/true` for the hardening list: %r' % t[:60])
+        if not m or MODPROBE_HARDEN_CMD.get(m.group(1)) != m.group(2):
+            raise Denied('modprobe: only `install NAME COMMAND` as the hardening list has it: %r' % t[:60])
 
 
 def _check_validated_write(req):
