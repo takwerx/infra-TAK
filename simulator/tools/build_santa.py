@@ -30,6 +30,14 @@ OCEAN_LEG_M = 600_000           # legs longer than this get a mid point at cruis
 CRUISE_HAE_M = 7620.0           # 25,000 ft
 LAND_HAE_M = 1524.0             # 5,000 ft over a stop
 R = 6371008.8
+# Stops the source plan flies outside the night (Central America at about 0600 local, Mexico
+# at about 2000): UTC offset in hours. They are moved into the North America sweep at about
+# NIGHT_LOCAL_H local time, where the detour from the route is shortest.
+RETIME = {'Mexico': -6, 'Guatemala': -6, 'Belize': -6, 'El Salvador': -6, 'Honduras': -6,
+          'Nicaragua': -6, 'Costa Rica': -6}
+NIGHT_LOCAL_H = 22.5
+RETIME_WINDOW_S = 2 * 3600       # look for the splice point within ±2 h of that time
+RETIME_SPEED_MPS = 3000.0        # the detour gets this much time; every later stop moves later by it
 
 
 def gc_m(a, b):
@@ -45,6 +53,52 @@ def gc_mid(a, b):
     y = math.cos(p1) * math.sin(l1) + math.cos(p2) * math.sin(l2)
     z = math.sin(p1) + math.sin(p2)
     return math.degrees(math.atan2(z, math.hypot(x, y))), math.degrees(math.atan2(y, x))
+
+
+def retime(stops, plan_t0):
+    """Move the RETIME stops into the night: as one group, nearest-neighbor ordered, spliced
+    between the two consecutive stops (within ±RETIME_WINDOW_S of the target time) where the
+    detour is shortest. Their times are spread over that gap by distance."""
+    group = [s for s in stops if s['name'] in RETIME]
+    rest = [s for s in stops if s['name'] not in RETIME]
+    if not group:
+        return stops, None, 0.0
+    # the night of Dec 24 at that offset, as a UNIX time
+    day = datetime.fromtimestamp(plan_t0, timezone.utc).replace(hour=0, minute=0, second=0)
+    target = day.timestamp() + (NIGHT_LOCAL_H - RETIME[group[0]['name']]) * 3600
+    best = None
+    for i in range(len(rest) - 1):
+        a, b = rest[i], rest[i + 1]
+        if abs((a['t'] + b['t']) / 2 - target) > RETIME_WINDOW_S or a['kind'] == 'rp' or b['kind'] == 'rp':
+            continue
+        todo, cur, order = list(group), (a['lat'], a['lon']), []
+        while todo:
+            n = min(todo, key=lambda s: gc_m(cur, (s['lat'], s['lon'])))
+            order.append(n)
+            todo.remove(n)
+            cur = (n['lat'], n['lon'])
+        path = [(a['lat'], a['lon'])] + [(s['lat'], s['lon']) for s in order] + [(b['lat'], b['lon'])]
+        legs = [gc_m(p, q) for p, q in zip(path, path[1:])]
+        detour = sum(legs) - gc_m(path[0], path[-1])
+        if best is None or detour < best[0]:
+            best = (detour, i, order, legs)
+    if best is None:
+        return stops, None, 0.0
+    _, i, order, legs = best
+    a, b = rest[i], rest[i + 1]
+    total, run = sum(legs), 0.0
+    shift = max(0.0, total / RETIME_SPEED_MPS - (b['t'] - a['t']))
+    span = (b['t'] - a['t']) + shift
+    placed = []
+    for s, leg in zip(order, legs):
+        run += leg
+        placed.append(dict(s, t=a['t'] + span * run / total))
+    after = [dict(s, t=s['t'] + shift) for s in rest[i + 1:]]
+    print(f'retimed {len(order)} stops between {a["name"]} and {b["name"]} '
+          f'(+{best[0] / 1000:.0f} km detour, {datetime.fromtimestamp(placed[0]["t"], timezone.utc):%H:%MZ}'
+          f'–{datetime.fromtimestamp(placed[-1]["t"], timezone.utc):%H:%MZ})')
+    print(f'  later stops move {shift / 60:.0f} min later')
+    return rest[:i + 1] + placed + after, b['t'], shift
 
 
 def hhmmz(epoch):
@@ -65,8 +119,13 @@ def main(src, dst):
         return r(epoch - t0_epoch, 1)
 
     stops = sorted((s for s in plan['stops'] if s['kind'] in KEEP_KINDS), key=lambda s: s['t'])
+    stops, shift_from, shift = retime(stops, m['t0'])
+
+    def shifted_meta(key):           # a plan time after the splice point moves with the stops
+        t = m[key]
+        return t + shift if shift_from is not None and t >= shift_from else t
     dropped = len(plan['stops']) - len(stops)
-    t_launch, t_end = rel(m['t_launch']), rel(m['t_end'])
+    t_launch, t_end = rel(m['t_launch']), rel(shifted_meta('t_end'))
 
     # ── Santa's track: Pole → stops → Pole ──
     pts = [[0.0, POLE[0], POLE[1], 0.0], [t_launch, POLE[0], POLE[1], 0.0]]
@@ -95,7 +154,7 @@ def main(src, dst):
         return out
 
     t_rp = rel(m['t_rp'])
-    t_detach = rel(m['t_hi'])
+    t_detach = rel(shifted_meta('t_hi'))
     entities = [
         {'id': 'santa', 'callsign': 'SANTA', 'type': 'a-f-G-U-C', 'team': 'Red', 'role': 'Team Lead',
          'path': {'kind': 'track', 'points': pts}, 'interval_s': 2, 'stale_s': 60,
