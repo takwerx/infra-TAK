@@ -248,6 +248,7 @@ class Engine:
                 needed = {e['lane'] for e in doc['entities']} | {ev.get('lane') or doc['defaults']['lane'] for ev in doc['events']}
                 if doc['generate']:
                     needed.add(doc['generate']['lane'])
+            params['start_s'] = 0.0 if live else self._resolve_start(params['start'], doc)
             missing = sorted(needed - set(params['lanes']))
             if missing:
                 raise sc.ScenarioError([f'scenario uses lane {m!r} but no channel was assigned to it' for m in missing])
@@ -330,6 +331,37 @@ class Engine:
             return {'started': True, 'live': live, 'scenario': doc['name'], 'entities': len(run.entities),
                     'events': len(run.events), 'lanes': {k: v.channel for k, v in lanes.items()},
                     'exercise': {k: v.exercise for k, v in lanes.items()}}
+
+    @staticmethod
+    def _resolve_start(start, doc, now=None):
+        """S-W2: seconds into the scenario to begin at. A number is used as it is (a
+        rehearsal); "live" = now on the scenario's clock (t=0 = clock month/day/time UTC of
+        this year, or of last year when this year's has not come and last year's run is
+        still going — a Dec 24 run carries over into Jan 1 only if it is that long)."""
+        dur = float(doc['duration_s'])
+        if start != 'live':
+            s = float(start or 0)
+            if s >= dur:
+                raise sc.ScenarioError([f'run.start: {s:.0f}s is past the end of the scenario ({dur:.0f}s)'])
+            return s
+        ck = doc.get('clock')
+        if not ck:
+            raise sc.ScenarioError(['run.start: "live" needs a scenario with a clock'])
+        now = datetime.now(timezone.utc) if now is None else now
+        hh, mm, ss = (int(x) for x in ck['time_utc'].split(':'))
+
+        def t0(year):
+            return datetime(year, ck['month'], ck['day'], hh, mm, ss, tzinfo=timezone.utc)
+        for year in (now.year, now.year - 1):
+            try:
+                off = (now - t0(year)).total_seconds()
+            except ValueError:          # e.g. Feb 29 in a non-leap year
+                continue
+            if 0 <= off < dur:
+                return off
+        nxt = t0(now.year) if t0(now.year) > now else t0(now.year + 1)
+        raise sc.ScenarioError([f'run.start: not running now — the live window opens '
+                                f'{nxt.strftime("%Y-%m-%d %H:%M UTC")}. Pick a start time to rehearse.'])
 
     def _activate_all(self, run, lanes):
         time.sleep(1.5)

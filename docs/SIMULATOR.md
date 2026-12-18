@@ -65,8 +65,13 @@ drive it. Outbound it reaches only TAK Server (8089, and 8443 to switch its own 
 1. Pick a scenario card.
 2. Choose an **area of operations** (a city from the list, or type a center latitude/longitude).
    Every preset is built from offsets around that center, so it runs anywhere.
-3. Assign each lane the scenario uses to a channel. `simulation` is preselected.
-4. Pick a tempo (1×, 2×, 4×, 10×). Tempo scales both movement and the event timeline.
+3. Assign each lane the scenario uses to a channel. `simulation` is preselected, unless the
+   scenario names its own channel (`channel`) and that channel exists: then that one is.
+4. Pick a tempo (1×, 2×, 4×, 10×, or 60× / 600× to rehearse a long scenario). Tempo scales both
+   movement and the event timeline.
+   A scenario with a `clock` also shows **Start at**: the beginning, **Live** (follow the real UTC
+   clock, refused outside the scenario's window), or a number of hours in. Chat and other events
+   before the start point are skipped, not sent in a burst.
 5. Start. Pause/Resume freeze and release the simulated clock; Stop sends the deletes.
 
 The **Live** card shows the simulated clock, entities alive, events fired, and per-lane link state
@@ -77,6 +82,7 @@ and message rate. The engine log is the container's log.
 | preset | story | shows off |
 |---|---|---|
 | `demo-showcase` | 15-minute loop: engines, a helicopter, a drone with video and a sensor cone, two fixed cameras, a mesh node, a patrol car, chat, a CASEVAC at t+5, a hostile marker at t+8, a route | the technology demo |
+| `santa-tracker` | Christmas Eve: Santa flies from the North Pole round the world (about 258 countries and US states near 2100–2300 local), two elves ahead of him, two escorts over North America, team chat; about 34 h, **Live** on Dec 24 or rehearse at 600× | `track` paths, the clock, a scenario channel (`XMAS`) |
 | `wildfire-ia` | initial attack: crews on the perimeter, engines on roads, air attack orbiting, retardant drops, division chat | ICS-style training |
 | `wilderness-sar` | four teams on assigned segments, K9, a drone sweep, a find, a CASEVAC | SAR training |
 | `le-perimeter` | patrol units converging, a perimeter, a suspect track, a 911 beacon and its cancel | LE training (keep it on `simulation`) |
@@ -192,7 +198,11 @@ Reference:
   named `area`, an inline `polygon`, or a `radius_m` around `start`; `speed_mps`, `turn_deg_s`),
   `orbit` (`center`, `radius_m`, `speed_mps`, `clockwise`), `static` (`at`), `heading` (`at`,
   `heading_deg`, `speed_mps` — a straight course held until something changes it, which is what
-  the panel's **Set course** writes).
+  the panel's **Set course** writes), `track` (`points`: `[[t_s, lat, lon], …]` or
+  `[[t_s, lat, lon, hae_m], …]`, absolute positions anywhere on the globe and not moved by the
+  center; the unit is wherever the track says at simulated time `t_s`, flown along the great
+  circle, with no speed cap; one point = a fixed absolute position; up to 5000 points; a `track`
+  unit cannot carry a sensor or be silent).
 - **Events** — `chat`, `casevac`, `emergency` / `emergency_cancel` (`alert`: `911 Alert`, `Ring The
   Bell`, `In Contact`, `Geo-fence Breached`), `marker`, `route`, `polygon`, `circle`, `spawn`,
   `despawn`, `callsign`, `team`, `remove`. Markers, shapes, routes and CASEVACs persist (they are
@@ -200,9 +210,13 @@ Reference:
 - **`generate`** — for load runs: `count`, `count_min`, `count_max`, `callsign_prefix`, `type`,
   `team`, `role`, `lane`, `radius_m`, `interval_s`, `stale_s`, `speed_mps`. The page exposes
   count, interval and the per-lane rate cap as run parameters.
-- **Caps** — 2500 entities, 500 events, 500 points per path or shape, 50 sensors with detection
+- **Caps** — 2500 entities, 500 events, 500 points per path or shape (5000 per `track`), 48 hours, 50 sensors with detection
   enabled, 500 hidden targets, 1 MB per file, offsets within ±200 km, 400 m/s, 30 km altitude, and
   a per-lane rate governor of 200 messages per second (raised per run for the load preset only).
+- **`clock`** — `{"month": 12, "day": 24, "time_utc": "03:40:00"}`: the real UTC time of t=0 this
+  year, so the run can start **Live**.
+- **`channel`** — the channel the page preselects for this scenario (the Authentik group name, for
+  example `tak_XMAS`). A hint only: a real channel still needs the typed EXERCISE confirmation.
 - **`center`** — written by **Save layout**, so a saved picture reopens where it was made. Presets
   carry none; they run wherever you center them.
 

@@ -1,0 +1,185 @@
+"""Santa Tracker (PLAN v10.5.0 S-W1…S-W4): the `track` path kind, the clock / start offset,
+the scenario channel hint, and the shipped santa-tracker scenario."""
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from simulator.engine import core, geo  # noqa: E402
+from simulator.engine import scenario as sc  # noqa: E402
+from simulator.engine.sim import Run  # noqa: E402
+
+SANTA = os.path.join(ROOT, 'simulator', 'scenarios', 'santa-tracker.json')
+
+
+class FakeLane:
+    def __init__(self, lid, channel='tak_XMAS', exercise=False):
+        self.id, self.channel, self.exercise = lid, channel, exercise
+        self.sent = []
+
+    def send(self, xml, block=False):
+        self.sent.append(xml)
+        return True
+
+    def stats(self):
+        return {}
+
+    def stop(self):
+        pass
+
+
+def _doc(points, **extra):
+    d = {'title': 't', 'duration_s': 1000,
+         'entities': [{'id': 'u', 'callsign': 'U', 'type': 'a-f-G-U-C',
+                       'path': {'kind': 'track', 'points': points}}]}
+    d.update(extra)
+    return d
+
+
+def _run(doc, start_s=0.0, tempo=1):
+    params = {'center': (0.0, 0.0), 'tempo': tempo, 'loop': None, 'start_s': start_s,
+              'params': {'max_msgs_per_sec': 5000}}
+    return Run(doc, params, {'1': FakeLane('1')}, lambda m: None)
+
+
+# ── S-W1 validator ──
+def test_track_validates_and_round_trips():
+    d = sc.validate(_doc([[0, 10, 20], [100, 11, 21, 500]]))
+    assert d['entities'][0]['path']['points'] == [[0.0, 10.0, 20.0], [100.0, 11.0, 21.0, 500.0]]
+    sc.validate(json.loads(json.dumps(d)))          # the normalized document reloads
+
+
+@pytest.mark.parametrize('pts,msg', [
+    ([[0, 10, 20], [0, 11, 21]], 'strictly increasing'),
+    ([[0, 91, 20]], 'out of range'),
+    ([[0, 10, 200]], 'out of range'),
+    ([[0, 10]], 'must be'),
+    ([], 'between'),
+])
+def test_track_rejects_bad_points(pts, msg):
+    with pytest.raises(sc.ScenarioError) as ex:
+        sc.validate(_doc(pts))
+    assert msg in ' '.join(ex.value.errors)
+
+
+def test_track_unit_cannot_carry_a_sensor():
+    d = _doc([[0, 10, 20]])
+    d['entities'][0]['sensor'] = {'fov': 60}
+    with pytest.raises(sc.ScenarioError):
+        sc.validate(d)
+
+
+def test_old_scenarios_still_validate():
+    folder = os.path.join(ROOT, 'simulator', 'scenarios')
+    for f in sorted(os.listdir(folder)):
+        if f.endswith('.json'):
+            sc.validate(json.load(open(os.path.join(folder, f))))
+
+
+# ── S-W1 engine ──
+def test_track_unit_moves_on_the_great_circle_by_time():
+    doc = sc.validate(_doc([[0, 0, 0, 0], [100, 0, 90, 1000]]))
+    run = _run(doc)
+    e = run.entities[0]
+    run.sim_t = 50.0
+    run._advance(0.1)
+    assert e.abs_ll == pytest.approx((0.0, 45.0), abs=1e-6)
+    assert e.abs_hae == pytest.approx(500.0)
+    assert e.heading == pytest.approx(90.0, abs=1e-6)
+    assert e.speed == pytest.approx(geo.gc_distance_m(0, 0, 0, 90) / 100)   # far above 400 m/s: no cap
+    run.sim_t = 500.0
+    run._advance(0.1)
+    assert e.abs_ll == (0.0, 90.0) and e.speed == 0.0                       # holds the last point
+
+
+def test_track_unit_reports_absolute_position_not_the_run_center():
+    doc = sc.validate(_doc([[0, -33.9, 151.2]]))
+    run = _run(doc)
+    run.center = (40.0, -105.0)
+    e = run.entities[0]
+    e.alive = True
+    run._emit_pli(e)
+    xml = run.lanes['1'].sent[-1]
+    xml = xml.decode() if isinstance(xml, bytes) else xml
+    assert re.search(r'lat="-33\.9', xml) and re.search(r'lon="151\.2', xml)
+
+
+def test_a_plane_unit_still_reports_from_the_run_center():
+    # regression: _ent_latlon once called itself for every non-track unit (RecursionError)
+    doc = sc.validate({'title': 't', 'duration_s': 100, 'entities': [
+        {'id': 'p', 'callsign': 'P', 'type': 'a-f-G-U-C', 'path': {'kind': 'static', 'at': [0, 0]}}]})
+    run = _run(doc)
+    run.center = (40.0, -105.0)
+    e = run.entities[0]
+    assert run._ent_latlon(e) == pytest.approx((40.0, -105.0))
+    assert run._entity_state(e)['lat'] == pytest.approx(40.0)
+
+
+# ── S-W2 start offset and clock ──
+def test_start_offset_skips_past_events_and_places_track_units():
+    doc = sc.validate(_doc([[0, 0, 0], [1000, 0, 10]], events=[
+        {'at_s': 10, 'kind': 'chat', 'from': 'u', 'text': 'old'},
+        {'at_s': 600, 'kind': 'chat', 'from': 'u', 'text': 'new'}]))
+    run = _run(doc, start_s=500.0)
+    assert run.sim_t == 500.0
+    assert run.events[run.ev_idx]['text'] == 'new'                     # 'old' is skipped, not fired
+    assert run.entities[0].abs_ll[1] == pytest.approx(5.0, abs=0.01)
+
+
+def test_resolve_start_live_and_offset():
+    doc = {'duration_s': 120000, 'clock': {'month': 12, 'day': 24, 'time_utc': '03:40:00'}}
+    rs = core.Engine._resolve_start
+    assert rs(3600, doc) == 3600.0
+    assert rs('live', doc, datetime(2026, 12, 24, 4, 40, tzinfo=timezone.utc)) == 3600.0
+    with pytest.raises(sc.ScenarioError) as ex:
+        rs('live', doc, datetime(2026, 12, 17, tzinfo=timezone.utc))
+    assert '2026-12-24 03:40 UTC' in ' '.join(ex.value.errors)
+    with pytest.raises(sc.ScenarioError):
+        rs('live', {'duration_s': 100}, datetime(2026, 12, 24, tzinfo=timezone.utc))
+    with pytest.raises(sc.ScenarioError):
+        rs(200000, doc)
+
+
+def test_run_params_accept_start_and_fast_tempo():
+    p = sc.validate_run_params({'scenario': 'x', 'center': {'lat': 0, 'lon': 0}, 'tempo': 600,
+                                'start': 'live', 'lanes': {'1': {'channel': 'tak_XMAS'}}}, {'1'})
+    assert p['start'] == 'live' and p['tempo'] == 600
+    with pytest.raises(sc.ScenarioError):
+        sc.validate_run_params({'scenario': 'x', 'center': {'lat': 0, 'lon': 0}, 'start': 'soon',
+                                'lanes': {'1': {'channel': 'tak_XMAS'}}}, {'1'})
+
+
+# ── S-W3 / S-W4 the shipped scenario ──
+def test_santa_scenario_is_valid_and_global():
+    d = sc.validate(json.load(open(SANTA)))
+    s = sc.summarize(d)
+    assert s['channel'] == 'tak_XMAS' and s['global'] and s['clock']['month'] == 12
+    assert d['duration_s'] > 86400                                    # longer than the old 24 h cap
+    santa = d['entities'][0]['path']['points']
+    assert santa[0][1] == 90.0 and santa[-1][1] == 90.0               # Pole to Pole
+
+
+def test_santa_scenario_has_no_private_stop():
+    raw = open(SANTA).read().lower()
+    assert 'paso' not in raw and '35.6358' not in raw and '-120.675' not in raw
+
+
+def test_santa_rehearsal_runs_and_chats():
+    d = sc.validate(json.load(open(SANTA)))
+    run = _run(d, start_s=43200.0, tempo=600)
+    for _ in range(50):
+        run.sim_t += 60.0
+        run._advance(60.0)
+        run._emit_due()
+        run._fire_events()
+    sent = [x.decode() if isinstance(x, bytes) else x for x in run.lanes['1'].sent]
+    assert any('SANTA' in x for x in sent)
+    assert any('b-t-f' in x for x in sent)                           # a chat went out
+    lat, lon = run.entities[0].abs_ll
+    assert -90 <= lat <= 90 and -180 <= lon <= 180

@@ -1246,11 +1246,12 @@ def register(ctx):
             'default_channel': SIM_DEFAULT_CHANNEL,
             'lanes': {str(lid): {'channel': ch, 'exercise': ch != SIM_DEFAULT_CHANNEL} for lid, ch in lanes_in.items()},
             'params': data.get('params') or {},
+            'start': data.get('start', 0),  # S-W2: seconds in, or "live" (the engine validates it)
         }
         settings = ctx['load_settings']()
         st, res = _ctl(settings, 'POST', '/run', payload, timeout=90)
         if st == 200:
-            _audit(f'run started: {res.get("scenario")} lanes={res.get("lanes")} tempo={payload["tempo"]}'
+            _audit(f'run started: {res.get("scenario")} lanes={res.get("lanes")} tempo={payload["tempo"]} start={payload["start"]}'
                    f'{" EXERCISE on real channel(s) " + ", ".join(real) if real else ""}')
         return jsonify(res), (200 if st == 200 else (st or 503))
 
