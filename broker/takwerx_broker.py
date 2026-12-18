@@ -401,6 +401,11 @@ EXEC_ALLOW = {
 # the `-o`/`--setopt` hook-command vector) is denied.
 PKGMGR_SUBCMDS = {
     'install', 'remove', 'purge', 'reinstall', 'autoremove', 'erase',
+    # ops #1924: `dnf downgrade -y <older takserver .rpm>` is the RHEL 5.9 Roll back
+    # (_tak59_install_older_package). Same class as `install`: it is also in
+    # _PKG_INSTALL_SUBS, so a local .rpm is staged and signature-checked as root and a
+    # URL must be on the allow-list. Without it an enforcing broker refuses Roll back.
+    'downgrade',
     'update', 'upgrade', 'makecache', 'clean', 'list', 'info', 'check-update',
     'module', 'group', 'mark',
     # `dnf copr enable @caddy/caddy` — enables a COPR repo (RHEL caddy install
@@ -1381,7 +1386,7 @@ def _gd_norm(path):
 # this equal to the code). Root scripts read them as data, never run them. Their
 # content check is W2 part 3.
 _GD_STATE_FILES = frozenset({
-    'server_identifier', 'guarddog.conf', 'known_hosts', 'diskio_email_off',
+    'server_identifier', 'guarddog.conf', 'known_hosts', 'mtx_known_hosts', 'diskio_email_off',
     'authentik_tasklog_purge_last.txt', '.metrics_collector_applied',
 })
 
@@ -2880,7 +2885,7 @@ _PKG_URL_PREFIXES = (
 )
 
 # ops #645 W0 part 2 — package-manager options, repos and local package files.
-_PKG_INSTALL_SUBS = ('install', 'reinstall', 'upgrade', 'localinstall')
+_PKG_INSTALL_SUBS = ('install', 'reinstall', 'upgrade', 'localinstall', 'downgrade')
 # Options the console uses (static scan of app.py/modules + test6/test12 audit logs),
 # plus harmless output/answer switches. Everything else is refused, above all
 # -c/--config, --installroot, --repofrompath, --nogpgcheck, --allow-unauthenticated,

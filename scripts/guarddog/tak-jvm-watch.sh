@@ -135,8 +135,27 @@ TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 SUBJ="TAK Server is running on the WRONG JVM on $SERVER_IDENTIFIER"
 if [ "$WANT_JAVA" = "17" ]; then
   WHY_NOW="New client enrollments are failing RIGHT NOW, and nothing else will look wrong."
+  WHAT_BREAKS="What breaks:
+  POST /Marti/api/tls/signClient/v2 returns HTTP 500
+  java.lang.NoSuchMethodError: sun.security.x509.X509CertInfo.set(String, Object)
+
+TAK 5.7 reaches into a JDK-internal class that Java 21 changed. Existing clients, port
+8089, federation, CloudTAK and the map are all UNAFFECTED — which is exactly why this can
+run for days unnoticed. Only NEW enrollments fail."
+  PIN_NOW="JDK 17"
+  LAST_STEP="Verify enrollment works again by enrolling one client."
 else
+  # ops #2331: the 5.7 / JDK 21 enrollment text is wrong for a release that needs Java 25.
   WHY_NOW="This TAK Server release needs Java $WANT_JAVA. On an older JVM it can fail to start or to update its database."
+  WHAT_BREAKS="What breaks:
+  TAK's database tool is built for Java $WANT_JAVA. On an older JVM it stops with
+  UnsupportedClassVersionError, so TAK can fail to start after its next restart and a
+  TAK update can leave the database not updated.
+
+TAK may look healthy until that restart, because it keeps running on the JVM it already
+loaded. Do not wait for the restart to find out."
+  PIN_NOW="JDK $WANT_JAVA"
+  LAST_STEP="Verify TAK Server is up: the Marti API answers on port 8443 and the console shows TAK running."
 fi
 BODY="TAK Server is running on a JVM other than Java $WANT_JAVA. $WHY_NOW
 
@@ -146,27 +165,21 @@ TAK API PID: $PID
 JVM in use: $JVM_EXE
 Reported as: $JVM_VER
 
-What breaks:
-  POST /Marti/api/tls/signClient/v2 returns HTTP 500
-  java.lang.NoSuchMethodError: sun.security.x509.X509CertInfo.set(String, Object)
-
-TAK 5.7 reaches into a JDK-internal class that Java 21 changed. Existing clients, port
-8089, federation, CloudTAK and the map are all UNAFFECTED — which is exactly why this can
-run for days unnoticed. Only NEW enrollments fail.
+$WHAT_BREAKS
 
 How this usually happens: something installed a newer JDK (often as a dependency of an
 unrelated tool) and update-alternatives moved /usr/bin/java to it on priority. TAK then
 picks it up at its next restart, which can be days later.
 
 Action Required:
-1. Restart the infra-TAK console — it re-applies the JDK 17 pin automatically:
+1. Restart the infra-TAK console — it re-applies the $PIN_NOW pin automatically:
      sudo systemctl restart takwerx-console
 2. Confirm the pin took (Java $WANT_JAVA):
      readlink -f /usr/bin/java
      systemctl cat takserver | grep JAVA_HOME
 3. Restart TAK Server so it picks up Java $WANT_JAVA:
      sudo systemctl restart takserver
-4. Verify enrollment works again by enrolling one client.
+4. $LAST_STEP
 "
 
 echo -e "$BODY" | /opt/tak-guarddog/send-alert-email.sh "$SUBJ" "ALERT_EMAIL_PLACEHOLDER"

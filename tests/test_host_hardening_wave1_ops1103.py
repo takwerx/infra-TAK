@@ -584,7 +584,7 @@ def test_ensure_hardening_never_raises(monkeypatch):
 def test_the_update_path_calls_the_postfix_converge_and_the_deploy_uses_the_helper():
     assert re.search(r'_emailrelay_sync_root_alias\(\)\n\s+_emailrelay_ensure_hardening\(\)', APP)
     src = (REPO / 'modules' / 'emailrelay.py').read_text()
-    assert 'harden = harden_lines(existing)' in src and 'harden=harden)' in src
+    assert 'harden = harden_lines(existing)' in src and 'harden=harden,' in src
 
 
 # ── deploy() end to end, and the stock banner line ───────────────────────────

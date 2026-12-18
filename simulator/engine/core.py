@@ -29,6 +29,7 @@ import time
 from datetime import datetime, timezone
 
 from . import scenario as sc
+from . import video
 from .lane import Lane
 from .sim import Run, _plain
 
@@ -57,6 +58,10 @@ def config_from_env(env=None):
         'ca_file': env.get('SIM_CA_FILE', '/certs/ca.pem'),
         'scenario_dir': env.get('SIM_SCENARIO_DIR', '/scenarios'),
         'video_base': env.get('SIM_VIDEO_RTSP_BASE', ''),
+        # ops #2287: where the engine publishes its own test video ('' = links only)
+        'video_publish_url': env.get('SIM_VIDEO_PUBLISH_URL', ''),
+        'video_publish_user': env.get('SIM_VIDEO_PUBLISH_USER', ''),
+        'video_publish_pass': env.get('SIM_VIDEO_PUBLISH_PASS', ''),
         'default_channel': env.get('SIM_DEFAULT_CHANNEL', 'tak_simulation'),
         'activate_groups': env.get('SIM_ACTIVATE_GROUPS', '1') not in ('0', 'false', 'no'),
         'dry_run': env.get('SIM_DRY_RUN', '') in ('1', 'true', 'yes'),
@@ -290,9 +295,12 @@ class Engine:
                 lanes[lid] = Lane(lid, spec['channel'], self._lane_cert(lid), self.cfg['ca_file'],
                                   self.cfg['tak_host'], self.cfg['tak_port'], self.cfg['tak_api_port'],
                                   exercise=exercise, log=self.log, dry_run=self.cfg['dry_run'])
+            lane_text = ', '.join(
+                '%s->%s%s' % (k, v.channel, ' (EXERCISE)' if v.exercise else '')
+                for k, v in lanes.items())
             self.log(f'{"live session" if live else "run"} request: scenario={doc["name"]} '
                      f'center={params["center"][0]:.5f},{params["center"][1]:.5f} '
-                     f'tempo={params["tempo"]}x lanes={{{", ".join(f"{k}->{v.channel}{" (EXERCISE)" if v.exercise else ""}" for k, v in lanes.items())}}}')
+                     f'tempo={params["tempo"]}x lanes={{{lane_text}}}')
             for ln in lanes.values():
                 ln.start()
             deadline = time.monotonic() + self.cfg['connect_wait_s']
@@ -304,7 +312,12 @@ class Engine:
                     ln.stop()
                 errs = '; '.join(f'lane {ln.id}: {ln.last_error or "no connection"}' for ln in dead)
                 raise RuntimeError(f'could not connect to TAK Server {self.cfg["tak_host"]}:{self.cfg["tak_port"]} — {errs}')
-            run = Run(doc, params, lanes, self.log, self.cfg['video_base'], default_channel, live=live)
+            pub = None
+            if self.cfg.get('video_base') and self.cfg.get('video_publish_url') and not self.cfg.get('dry_run'):
+                pub = video.Publishers(self.cfg['video_publish_url'], self.cfg.get('video_publish_user', ''),
+                                       self.cfg.get('video_publish_pass', ''), self.log)
+            run = Run(doc, params, lanes, self.log, self.cfg['video_base'], default_channel, live=live,
+                      publishers=pub)
             run.start()
             self.run = run
             if self.cfg['activate_groups']:
