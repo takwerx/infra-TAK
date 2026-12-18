@@ -61,11 +61,11 @@ PS = (
     'eud-remote-assist-server-1|eud-remote-assist|server\n'
     'eud-remote-assist-web-1|eud-remote-assist|web\n'
 )
-# ops #1998: Node-RED (no 22.24.0 tag yet) is upstream_pending for the 2026-12-09 release, so its
-# fixed Node is still the one from 2026-11-11. TAK Portal left the pending list with 2.1.8 (ops #2018),
-# so its fixed Node is the December one.
+# ops #1998: Node-RED was upstream_pending for the 2026-12-09 release until its 4.1.19-22 image
+# shipped (ops #2351), so its fixed Node is now the December one like the rest. TAK Portal left the
+# pending list with 2.1.8 (ops #2018).
 FIXED = {'tak-portal': 'v22.24.0', 'tak-portal-worker': 'v22.24.0', 'cloudtak-api-1': 'v26.15.0',
-         'cloudtak-events-1': 'v26.15.0', 'nodered': 'v22.23.5',
+         'cloudtak-events-1': 'v26.15.0', 'nodered': 'v22.24.0',
          'eud-remote-assist-server-1': 'v22.24.0',
          'cloudtak-media-1': 'v24.22.0'}   # upstream image: must never be looked at
 
@@ -143,12 +143,15 @@ def test_node_red_is_claimed_now_that_its_pin_is_on_a_node_22_23_5_image():
     # clear the flag and Node-RED on 22.23.4 is flagged like every other module (it was left out
     # in ops #824 while its upstream had no rebuild). Red when 'nodered' is still upstream_pending.
     n = _ns({})
-    assert [r['id'] for r in n['_node_releases_missing']('v22.23.4', 'nodered')] == ['CVE-2026-123864']
+    assert [r['id'] for r in n['_node_releases_missing']('v22.23.4', 'nodered')] == [
+        'CVE-2026-123864', 'CVE-2026-143941']
     assert [r['id'] for r in n['_node_releases_missing']('v22.23.3', 'nodered')] == [
-        'CVE-2026-111497', 'CVE-2026-123864']
-    assert n['_node_releases_missing']('v22.23.5', 'nodered') == []
+        'CVE-2026-111497', 'CVE-2026-123864', 'CVE-2026-143941']
+    # ops #2351: 22.23.5 is below the December fix now that 4.1.19-22 (Node 22.24.0) exists
+    assert [r['id'] for r in n['_node_releases_missing']('v22.23.5', 'nodered')] == ['CVE-2026-143941']
+    assert n['_node_releases_missing']('v22.24.0', 'nodered') == []
     assert sorted(n['_node_security_gaps']({'nodered': {'nodered': 'v22.23.4'}})) == ['nodered']
-    assert n['_node_security_gaps']({'nodered': {'nodered': 'v22.23.5'}}) == {}
+    assert n['_node_security_gaps']({'nodered': {'nodered': 'v22.24.0'}}) == {}
     # Print (Node 24, never built by CloudTAK Update) is still the one left out
     assert n['NODE_SECURITY_RELEASES'][1]['upstream_pending'] == ('cloudtak-print',)
 
@@ -167,7 +170,8 @@ def test_a_module_on_the_previous_fix_is_flagged_for_the_new_release():
 def test_dec_9_release_flags_a_module_on_the_november_fix_unless_its_upstream_is_pending():
     # ops #1998: the proof test. Red on dev (no 2026-12-09 entry, 22.23.5 / 26.13.1 count as fixed),
     # green with it. Remote Assist and CloudTAK build FROM floating tags, so Update clears them;
-    # Node-RED (no 22.24.0 tag yet) is upstream_pending. ops #2018: TAK Portal 2.1.8 moved onto
+    # ops #2351: Node-RED 4.1.19-22 is on Node 22.24.0, so a Node-RED still on 22.23.5 is flagged
+    # too (red on dev, where its key was upstream_pending). ops #2018: TAK Portal 2.1.8 moved onto
     # Node 26.15.0, so a TAK Portal still on 26.13.1 is flagged too (its Update takes 2.1.8).
     n = _ns({})
     gaps = n['_node_security_gaps']({
@@ -176,7 +180,8 @@ def test_dec_9_release_flags_a_module_on_the_november_fix_unless_its_upstream_is
         'takportal': {'tak-portal': 'v26.13.1', 'tak-portal-worker': 'v26.13.1'},
         'nodered': {'nodered': 'v22.23.5'},
     })
-    assert sorted(gaps) == ['cloudtak', 'remote_assist', 'takportal']
+    assert sorted(gaps) == ['cloudtak', 'nodered', 'remote_assist', 'takportal']
+    assert [r['id'] for r in gaps['nodered']['releases']] == ['CVE-2026-143941']
     assert [r['id'] for r in gaps['takportal']['releases']] == ['CVE-2026-143941']
     assert [r['id'] for r in gaps['remote_assist']['releases']] == ['CVE-2026-143941']
     items = n['_node_security_items']({'remote_assist': {'eud-remote-assist-server-1': 'v22.23.5'}})
@@ -192,33 +197,40 @@ def test_dec_9_fixed_versions_clear_every_module_and_pending_keys_hold_nothing_b
              'takportal': {'tak-portal': 'v26.15.0', 'tak-portal-worker': 'v26.15.0'},
              'nodered': {'nodered': 'v22.24.0'}}
     assert n['_node_security_gaps'](fixed) == {}
-    # a pending module is still held to the older releases: Node-RED on 22.23.0 is below both
+    # Node-RED on 22.23.0 is below all three (ops #2351: its key left the pending list)
     gaps = n['_node_security_gaps']({'nodered': {'nodered': 'v22.23.0'}})
-    assert [r['id'] for r in gaps['nodered']['releases']] == ['CVE-2026-111497', 'CVE-2026-123864']
+    assert [r['id'] for r in gaps['nodered']['releases']] == [
+        'CVE-2026-111497', 'CVE-2026-123864', 'CVE-2026-143941']
+    # a pending module is still held to the older releases: Print on Node 24.22.0 is below the first two
+    gaps = n['_node_security_gaps']({'cloudtak': {'cloudtak-print': 'v24.22.0'}})
+    assert [r['id'] for r in gaps['cloudtak']['releases']] == ['CVE-2026-111497', 'CVE-2026-123864']
     # the Node 24 line (Print, a Node-RED 5.x box) is covered by the entry too
     assert [r['id'] for r in n['_node_releases_missing']('v24.23.0')] == ['CVE-2026-143941']
-    assert n['_node_releases_missing']('v24.23.0', 'nodered') == []
+    assert [r['id'] for r in n['_node_releases_missing']('v24.23.0', 'nodered')] == ['CVE-2026-143941']
     assert n['_node_releases_missing']('v24.23.0', container='cloudtak-print') == []
 
 
 def test_dec_9_pending_keys_are_exactly_the_modules_whose_upstream_has_not_shipped():
     dec = _ns({})['NODE_SECURITY_RELEASES'][-1]
     # ops #2018: TAK Portal 2.1.8 ships Node 26.15.0, so its key left the list
-    assert dec['upstream_pending'] == ('nodered', 'cloudtak-print')
+    # ops #2351: nodered/node-red:4.1.19-22 ships Node 22.24.0, so Node-RED's key left it too
+    assert dec['upstream_pending'] == ('cloudtak-print',)
+    assert 'nodered' not in dec['upstream_pending']
     assert 'takportal' not in dec['upstream_pending']
     # Remote Assist and CloudTAK are never pending: Update pulls their floating base first (ops #135)
     assert 'remote_assist' not in dec['upstream_pending'] and 'cloudtak' not in dec['upstream_pending']
 
 
 def test_removing_a_pending_key_flags_that_module_with_a_new_mail_identity():
-    # the day Node-RED ships a rebuilt image the key leaves the entry, so a box still on 22.23.5
-    # is flagged and gets one more email (identity names the new release)
+    # the day Node-RED shipped a rebuilt image (ops #2351) the key left the entry, so a box still
+    # on 22.23.5 is flagged and gets one more email (identity names the new release). The key put
+    # back (what dev had) keeps that box quiet: this is the proof test, red on dev, green here.
     n = _ns({})
     versions = {'nodered': {'nodered': 'v22.23.5'}}
-    assert n['_node_security_items'](versions) == []
-    dec = dict(n['NODE_SECURITY_RELEASES'][-1], upstream_pending=('cloudtak-print',))
-    n['NODE_SECURITY_RELEASES'] = n['NODE_SECURITY_RELEASES'][:-1] + (dec,)
     assert n['_node_security_items'](versions)[0]['identity'] == 'node-CVE-2026-143941'
+    dec = dict(n['NODE_SECURITY_RELEASES'][-1], upstream_pending=('nodered', 'cloudtak-print'))
+    n['NODE_SECURITY_RELEASES'] = n['NODE_SECURITY_RELEASES'][:-1] + (dec,)
+    assert n['_node_security_items'](versions) == []
 
 
 # ── which containers are looked at ────────────────────────────────────────────
@@ -229,7 +241,7 @@ def test_only_the_node_containers_of_the_four_modules_are_probed():
     assert got == {
         'takportal': {'tak-portal': 'v22.24.0', 'tak-portal-worker': 'v22.24.0'},
         'cloudtak': {'cloudtak-api-1': 'v26.15.0', 'cloudtak-events-1': 'v26.15.0'},
-        'nodered': {'nodered': 'v22.23.5'},
+        'nodered': {'nodered': 'v22.24.0'},
         'remote_assist': {'eud-remote-assist-server-1': 'v22.24.0'},
     }
     # not Postgres, nginx, Authentik, or the CloudTAK media helper
@@ -367,9 +379,10 @@ def test_node_red_on_22_23_4_gets_the_email_now_that_its_image_is_rebuilt():
     assert saved[-1] == {'node:nodered': 'node-CVE-2026-123864'}
 
 
-def test_remote_assist_on_22_23_5_gets_the_dec_9_email_but_node_red_does_not():
-    # ops #1998: Remote Assist and CloudTAK are told to press Update (it pulls the new base);
-    # Node-RED on the November fix gets nothing, its Update could not clear it. ops #2018: TAK Portal
+def test_remote_assist_on_22_23_5_and_node_red_get_the_dec_9_email():
+    # ops #1998: Remote Assist and CloudTAK are told to press Update (it pulls the new base).
+    # ops #2351: Node-RED on the November fix is told too, its Update moves it to 4.1.19-22 (Node
+    # 22.24.0); on dev it got nothing, its Update could not clear it. ops #2018: TAK Portal
     # on 26.13.1 is told too, its Update takes 2.1.8 (Node 26.15.0)
     old = dict(FIXED, **{'eud-remote-assist-server-1': 'v22.23.5', 'cloudtak-api-1': 'v26.13.1',
                          'cloudtak-events-1': 'v26.13.1', 'tak-portal': 'v26.13.1',
@@ -381,9 +394,10 @@ def test_remote_assist_on_22_23_5_gets_the_dec_9_email_but_node_red_does_not():
     assert '  • Node.js inside Remote Assist is out of date' in body
     assert '  • Node.js inside CloudTAK is out of date' in body
     assert '  • Node.js inside TAK Portal is out of date' in body
-    assert 'Node.js inside Node-RED' not in body
+    assert '  • Node.js inside Node-RED is out of date' in body
     assert 'Newer Node.js fixes CVE-2026-143941: several flaws in how Node.js handles HTTP/2 and TLS' in body
     assert saved[-1] == {'node:cloudtak': 'node-CVE-2026-143941',
+                         'node:nodered': 'node-CVE-2026-143941',
                          'node:remote_assist': 'node-CVE-2026-143941',
                          'node:takportal': 'node-CVE-2026-143941'}
     # the same box after Update (Node 22.24.0 / 26.15.0) is quiet and the state entry is pruned
