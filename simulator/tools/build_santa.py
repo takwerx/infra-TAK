@@ -33,6 +33,7 @@ R = 6371008.8
 # The real NORAD Tracks Santa phone line (public; staffed on Dec 24, 4 AM to midnight MST per
 # NORAD's announcements). Re-check noradsanta.org each year before Christmas Eve.
 HOTLINE = '1-877-HI-NORAD (1-877-446-6723)'
+HOTLINE_DIAL = '1-877-446-6723'     # on SANTA's contact: ATAK shows it with a call button
 # Stops the source plan flies outside the night (Central America at about 0600 local, Mexico
 # at about 2000): UTC offset in hours. They are moved into the North America sweep at about
 # NIGHT_LOCAL_H local time, where the detour from the route is shortest.
@@ -160,7 +161,7 @@ def main(src, dst):
     t_detach = rel(shifted_meta('t_hi'))
     entities = [
         {'id': 'santa', 'callsign': 'SANTA', 'type': 'a-f-G-U-C', 'team': 'Red', 'role': 'Team Lead',
-         'path': {'kind': 'track', 'points': pts}, 'interval_s': 2, 'stale_s': 60,
+         'path': {'kind': 'track', 'points': pts}, 'interval_s': 2, 'stale_s': 60, 'phone': HOTLINE_DIAL,
          'remarks': ('Santa Claus, sleigh and nine reindeer. Simulated for the holidays. '
                      f'Kids: call NORAD Tracks Santa at {HOTLINE} on Dec 24 (4 AM to midnight '
                      'Mountain Time), or see noradsanta.org.')},

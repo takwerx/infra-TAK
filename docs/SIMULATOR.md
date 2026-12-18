@@ -192,7 +192,8 @@ Reference:
   `role`, `lane`, `path`, `interval_s` (0.5–600), `stale_s` (5–86400), `hae_m`, `spawn_at_s`,
   `despawn_at_s`, optional `sensor` (`fov`, `range_m`, `vfov`, `elevation`, `sweep_deg_s`; azimuth
   follows heading, and a sweep advances it that many degrees per simulated second for a radar),
-  optional `video` (`stream` name), optional `remarks`, plus the detection keys below (`silent`,
+  optional `video` (`stream` name), optional `remarks`, optional `phone` (sent on the unit's
+  contact; ATAK shows it with a call button), plus the detection keys below (`silent`,
   `detected_type`, `detected_callsign`, `eud`).
 - **Paths** — `waypoints` (`points`, `speed_mps`, `loop`, `pause_s`), `random_walk` (inside a
   named `area`, an inline `polygon`, or a `radius_m` around `start`; `speed_mps`, `turn_deg_s`),

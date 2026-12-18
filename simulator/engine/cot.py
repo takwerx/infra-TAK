@@ -97,10 +97,13 @@ def build_event(uid, etype, lat, lon, hae=0.0, how='m-g', stale_s=60, now=None,
 
 # ── detail fragments ─────────────────────────────────────────────────────────
 
-def d_contact(callsign, endpoint=None):
+def d_contact(callsign, endpoint=None, phone=None):
     el = ET.Element('contact', callsign=callsign)
     if endpoint:
         el.set('endpoint', endpoint)
+    if phone:
+        # ATAK shows it in the unit's details with a call button (Santa Tracker)
+        el.set('phone', phone)
     return el
 
 
@@ -185,7 +188,7 @@ def d_archive():
 
 def pli_event(uid, etype, callsign, lat, lon, hae, speed_mps, course_deg, team, role,
               stale_s, now=None, sensor=None, video=None, remarks=None, sensor_azimuth=None,
-              eud=True):
+              eud=True, phone=None):
     """A unit's position report (what ATAK calls SA / PLI). `sensor_azimuth` overrides the
     cone's look direction (a sweeping radar); it defaults to the course.
 
@@ -196,10 +199,10 @@ def pli_event(uid, etype, callsign, lat, lon, hae, speed_mps, course_deg, team, 
     (CloudTAK `renderedIcon`: a report WITH a group is "its team coloured skittle" and
     never a symbol; ATAK does the same)."""
     if eud:
-        details = [d_contact(callsign), d_group(team, role), d_track(speed_mps, course_deg),
+        details = [d_contact(callsign, phone=phone), d_group(team, role), d_track(speed_mps, course_deg),
                    d_takv(), d_uid(callsign), d_status(), d_precision()]
     else:
-        details = [d_contact(callsign), d_track(speed_mps, course_deg), d_precision()]
+        details = [d_contact(callsign, phone=phone), d_track(speed_mps, course_deg), d_precision()]
     if sensor:
         az = course_deg if sensor_azimuth is None else sensor_azimuth
         details.append(d_sensor(az, sensor.get('fov', 60.0), sensor.get('range_m', 1000.0),

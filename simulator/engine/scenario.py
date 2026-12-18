@@ -82,6 +82,7 @@ LANE_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 COT_TYPE_RE = re.compile(r'[a-zA-Z][a-zA-Z0-9.-]{0,39}')
 CHANNEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}')
 COLOR_RE = re.compile(r'#[0-9a-fA-F]{6}')
+PHONE_RE = re.compile(r'\+?[0-9][0-9 ().-]{2,30}')
 TIME_RE = re.compile(r'([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]')
 STREAM_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 PRINTABLE_RE = re.compile(r'^[\x20-\x7e -￿]*$')
@@ -362,7 +363,7 @@ def _validate_entity(v, e, path, areas, defaults):
     o = v.obj(e, path, allowed=('id', 'callsign', 'type', 'team', 'role', 'lane', 'path',
                                 'interval_s', 'stale_s', 'hae_m', 'spawn_at_s', 'despawn_at_s',
                                 'sensor', 'video', 'remarks',
-                                'silent', 'detected_type', 'detected_callsign', 'eud'),
+                                'silent', 'detected_type', 'detected_callsign', 'eud', 'phone'),
               required=('id', 'callsign', 'type', 'path'))
     if o is None:
         return None
@@ -384,6 +385,9 @@ def _validate_entity(v, e, path, areas, defaults):
                          else v.number(o.get('despawn_at_s'), f'{path}.despawn_at_s', 0, MAX_DURATION_S)),
         'remarks': (None if o.get('remarks') is None
                     else v.string(o.get('remarks'), f'{path}.remarks', MAX_TEXT)),
+        # a phone number on the unit's contact: ATAK shows it with a call button
+        'phone': (None if o.get('phone') is None
+                  else v.string(o.get('phone'), f'{path}.phone', 32, PHONE_RE)),
         'sensor': None, 'video': None,
         # v2: a silent entity never reports itself — it exists on the wire only as the
         # track(s) of the sensor(s) that see it, typed `detected_type` (default: the

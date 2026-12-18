@@ -518,7 +518,7 @@ class Run:
         xml = cot.pli_event(e.uid, e.type, self._callsign(e.lane, e.callsign), lat, lon,
                             self._ent_hae(e), e.speed, e.heading, e.team, e.role, e.spec['stale_s'],
                             sensor=sensor, video=self._video_url(e),
-                            remarks=e.spec.get('remarks'), sensor_azimuth=azimuth,
+                            remarks=e.spec.get('remarks'), sensor_azimuth=azimuth, phone=e.spec.get('phone'),
                             eud=e.spec.get('eud', True))
         e.emitted = True
         self._send(e.lane, e.uid, e.type, xml)
@@ -1095,7 +1095,7 @@ class Run:
             ent = {'id': spec['id'], 'callsign': e.callsign, 'type': e.type, 'team': e.team,
                    'role': e.role, 'lane': e.lane, 'path': self._layout_path(e),
                    'interval_s': spec['interval_s'], 'stale_s': spec['stale_s'], 'hae_m': spec['hae_m']}
-            for k in ('remarks', 'sensor', 'video'):
+            for k in ('remarks', 'sensor', 'video', 'phone'):
                 if spec.get(k):
                     ent[k] = spec[k] if isinstance(spec[k], str) else dict(spec[k])
             if e.silent:

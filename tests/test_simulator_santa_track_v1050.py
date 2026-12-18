@@ -183,3 +183,22 @@ def test_santa_rehearsal_runs_and_chats():
     assert any('b-t-f' in x for x in sent)                           # a chat went out
     lat, lon = run.entities[0].abs_ll
     assert -90 <= lat <= 90 and -180 <= lon <= 180
+
+
+def test_santa_carries_the_hotline_as_a_contact_phone():
+    d = sc.validate(json.load(open(SANTA)))
+    assert d['entities'][0]['phone'] == '1-877-446-6723'
+    run = _run(d, start_s=3600.0)
+    e = run.entities[0]
+    e.alive = True
+    run._emit_pli(e)
+    xml = run.lanes['1'].sent[-1]
+    xml = xml.decode() if isinstance(xml, bytes) else xml
+    assert re.search(r'<contact [^>]*phone="1-877-446-6723"', xml)
+
+
+def test_phone_is_checked():
+    d = _doc([[0, 10, 20]])
+    d['entities'][0]['phone'] = '555-0100; rm -rf'
+    with pytest.raises(sc.ScenarioError):
+        sc.validate(d)
