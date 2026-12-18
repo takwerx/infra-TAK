@@ -266,3 +266,13 @@ def test_engine_without_the_list_still_guards_the_channel(tmp_path):
         pytest.skip('engine config names certs differently')
     with pytest.raises(sc.ScenarioError):
         eng.start_run(_payload())            # no typed confirmation: refused, as before
+
+
+def test_read_only_tak_portal_groups_are_never_a_lane_channel():
+    # a lane in `<channel>_READ` sends to no one (test12, Dec 17: 'CA-COR XMAS_READ')
+    import modules.simulator as simmod
+    assert simmod._is_read_only_group('tak_CA-COR XMAS_READ')
+    assert not simmod._is_read_only_group('tak_CA-COR XMAS')
+    assert not simmod._is_read_only_group('tak_CA-COR XMAS_WRITE')
+    src = open(os.path.join(ROOT, 'modules', 'simulator.py')).read()
+    assert src.count('_is_read_only_group(') >= 4      # channel list, run, lane route, and the def

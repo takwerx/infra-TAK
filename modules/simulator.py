@@ -422,6 +422,13 @@ def _owner_fix_hint():
             f'server, then try again')
 
 
+def _is_read_only_group(channel):
+    """TAK Portal makes `<channel>_READ` (receive only) and `<channel>_WRITE` groups next to a
+    channel. A lane in a _READ group sends to nobody (TAK Server: "server groups ['CA-COR XMAS']
+    do not include 'CA-COR XMAS_READ'", test12 Dec 17), so it is never offered or accepted."""
+    return channel.upper().endswith('_READ')
+
+
 def _fun_channels(settings):
     """Channels an admin marked "fun" (Santa Tracker, PLAN v10.5.0): a run there acts as on
     the simulation channel — no typed confirmation, no EX- prefix, no EXERCISE label. Same
@@ -1191,7 +1198,8 @@ def register(ctx):
         fun = set(_fun_channels(settings))
         for g in (res or {}).get('results', []):
             n = g.get('name') or ''
-            if n.startswith('tak_') and not _is_admin_group(n) and _CHANNEL_RE.fullmatch(n):
+            if (n.startswith('tak_') and not _is_admin_group(n) and not _is_read_only_group(n)
+                    and _CHANNEL_RE.fullmatch(n)):
                 out.append({'name': n, 'channel': n[4:], 'is_simulation': n == SIM_DEFAULT_CHANNEL,
                             'is_fun': n in fun})
         return jsonify({'channels': out, 'default': SIM_DEFAULT_CHANNEL, 'fun': sorted(fun)})
@@ -1282,7 +1290,7 @@ def register(ctx):
         data = request.get_json(silent=True) or {}
         lane_id = str(data.get('lane') or '').strip()
         channel = str(data.get('channel') or '').strip()
-        if not _LANE_ID_RE.fullmatch(lane_id) or not _CHANNEL_RE.fullmatch(channel) or _is_admin_group(channel):
+        if not _LANE_ID_RE.fullmatch(lane_id) or not _CHANNEL_RE.fullmatch(channel) or _is_admin_group(channel) or _is_read_only_group(channel):
             return jsonify({'error': 'lane id or channel name has an invalid format'}), 400
         try:
             rec = _ensure_lane(ctx, lane_id, channel, lambda m: print(f'[tak-simulator] {m}', flush=True))
@@ -1300,6 +1308,9 @@ def register(ctx):
         for lid, ch in lanes_in.items():
             if not _LANE_ID_RE.fullmatch(str(lid)) or not isinstance(ch, str) or not _CHANNEL_RE.fullmatch(ch) or _is_admin_group(ch):
                 return jsonify({'error': f'bad lane assignment {lid!r}'}), 400
+            if _is_read_only_group(ch):
+                return jsonify({'error': f'{ch[4:]} only receives: pick the channel without _READ, '
+                                         f'or the simulation reaches no one'}), 400
         fun = set(_fun_channels(ctx['load_settings']()))
         real = sorted({ch for ch in lanes_in.values() if ch != SIM_DEFAULT_CHANNEL and ch not in fun})
         typed = ''

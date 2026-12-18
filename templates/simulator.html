@@ -237,8 +237,13 @@ function selectScen(name){ selected=name; renderScenarios(); const s=scenarios.f
   renderLanes(); }
 function renderLanes(){ const s=scenarios.find(x=>x.name===selected); const box=document.getElementById('laneRows'); if(!s){ box.innerHTML='<div class="note" style="margin-bottom:10px">Pick a scenario to assign its lane(s) to channels.</div>'; updateExercise(); return; }
   // S-W3: a scenario may name its channel (e.g. tak_XMAS); pre-select it when it exists
-  const want=(s.channel&&channels.some(c=>c.name===s.channel))?s.channel:null;
-  const opts=channels.map(c=>{ const sel=want?(c.name===want):c.is_simulation; return '<option value="'+esc(c.name)+'"'+(sel?' selected':'')+'>'+esc(c.channel)+(c.is_simulation?' (simulation — safe default)':'')+(c.is_fun?' (fun)':'')+(c.name===s.channel?' (this scenario\'s channel)':'')+'</option>'; }).join('');
+  // TAK Portal names a channel with the agency in front ("CA-COR XMAS") and adds _WRITE/_READ
+  // copies: match the scenario's channel on the name without those, plain channel first
+  const base=n=>n.replace(/^tak_/,'').replace(/_(READ|WRITE)$/i,'').toUpperCase();
+  const sw=s.channel?base(s.channel):null;
+  const hit=sw?(channels.find(c=>c.name===s.channel)||channels.filter(c=>{ const b=base(c.name); return b===sw||b.endsWith(' '+sw); }).sort((a,b)=>(/_WRITE$/i.test(a.name)?1:0)-(/_WRITE$/i.test(b.name)?1:0))[0]):null;
+  const want=hit?hit.name:null;
+  const opts=channels.map(c=>{ const sel=want?(c.name===want):c.is_simulation; return '<option value="'+esc(c.name)+'"'+(sel?' selected':'')+'>'+esc(c.channel)+(c.is_simulation?' (simulation — safe default)':'')+(c.is_fun?' (fun)':'')+(c.name===want?' (this scenario\'s channel)':'')+'</option>'; }).join('');
   const hint=(s.channel&&!want)?'<div class="note" style="margin-bottom:10px;color:var(--yellow)">This scenario is made for the <span class="mono">'+esc(s.channel.replace(/^tak_/,''))+'</span> channel. Create it in TAK Portal, add the viewers to it, then reload this page.</div>':'';
   box.innerHTML=hint+'<div class="grid3" style="margin-bottom:10px">'+(s.lanes||['1']).map(l=>'<div><label class="form-label">Lane '+esc(l)+' → channel</label><select class="form-select lane-sel" data-lane="'+esc(l)+'" onchange="updateExercise()">'+opts+'</select><label class="note fun-row" style="display:none;margin-top:6px;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" class="fun-box" onchange="setFun(this)"> Fun channel: show units as they are (no EX-, no EXERCISE label)</label></div>').join('')+'</div>';
   updateExercise(); }
