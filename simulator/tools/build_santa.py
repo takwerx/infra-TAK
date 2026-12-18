@@ -26,6 +26,15 @@ ELF_PREP_LEAD_S = 3600          # LITTLE DRUMMER BOY (prep elf) flies 60:00 ahea
 ELF_LZ_LEAD_S = 3510            # TREE SKIRT (landing elf) flies 58:30 ahead
 ESCORT_OFFSET_DEG = 0.06        # escorts sit about 6–7 km either side of Santa
 CHAT_EVERY_S = 1200             # a "next stop" chat every 20 min of the trip
+HQ_TALK = (                     # JINGLE BELLE at North Pole HQ, used in turn
+    'Sleigh is on schedule. Weather is good along the route.',
+    'Reindeer status green. Rudolph has the lead.',
+    'Gift count is on track. Keep it moving, team.',
+    'Nice list confirmed for the next sector.',
+    'Headwinds ahead. Santa, add two minutes to your next leg.',
+    'Command center is all eyes on you. Great work, elves.',
+    'Cocoa break at HQ. Do not tell Santa.',
+)
 ELF_TALK = (                    # (sender, text), used in turn between the stop calls
     ('elf2', 'Rooftop is clear. Landing zone marked.'),
     ('elf1', 'House is prepped. Stockings hung, everyone asleep.'),
@@ -175,6 +184,11 @@ def main(src, dst):
          'remarks': ('Santa Claus, sleigh and nine reindeer. Simulated for the holidays. '
                      f'Kids: call NORAD Tracks Santa at {HOTLINE} on Dec 24 (4 AM to midnight '
                      'Mountain Time), or see noradsanta.org.')},
+        # Command at the North Pole: a White HQ user that does not move.
+        {'id': 'hq', 'callsign': 'JINGLE BELLE', 'type': 'a-f-G-U-C', 'team': 'White', 'role': 'HQ',
+         'contact': True, 'interval_s': 10, 'stale_s': 60,
+         'path': {'kind': 'track', 'points': [[0, POLE[0], POLE[1], 0.0], [t_end, POLE[0], POLE[1], 0.0]]},
+         'remarks': 'North Pole Christmas Eve command center. Runs the flight from the Pole.'},
         # The elves are team members like a real ATAK user: a Green team dot, listed in Contacts.
         {'id': 'elf1', 'callsign': 'LITTLE DRUMMER BOY', 'type': 'a-f-G-U-C', 'team': 'Green',
          'role': 'Team Lead', 'contact': True,
@@ -203,8 +217,10 @@ def main(src, dst):
             events.append({'at_s': r(t, 1), 'kind': 'chat', 'from': who, 'text': text.upper()})
 
     nstops = sum(1 for s in stops if s['kind'] in ('country', 'state'))
+    chat(10, 'hq', 'North Pole HQ is up. All stations, radio check.')
     chat(30, 'santa', f'Sleigh is loaded. {nstops} stops tonight. Reindeer are hot.')
     chat(t_launch - 20, 'elf1', f'Prep team is moving. First stop {stops[0]["name"]} at {hhmmz(stops[0]["t"])}.')
+    chat(t_launch - 60, 'hq', 'Santa, you are cleared for takeoff. Have a good flight.')
     chat(t_launch, 'santa', 'Wheels up from the North Pole.')
     chat(t_launch + 30, 'elf2', 'This is soo tinsel!')
     chat(t_launch + 60, 'elf1', f'Kids: want to ask where Santa is? Call NORAD Tracks Santa at {HOTLINE}.')
@@ -222,9 +238,13 @@ def main(src, dst):
             if n % 4 == 0:                       # some elf talk between the stop calls
                 who, text = ELF_TALK[(n // 4) % len(ELF_TALK)]
                 chat(nxt + 90, who, text)
+            if n % 5 == 2:                       # and a word from HQ now and then
+                chat(nxt + 300, 'hq', HQ_TALK[(n // 5) % len(HQ_TALK)])
             nxt += CHAT_EVERY_S
+    chat(t_detach + 60, 'hq', 'Escort, thanks for the help. HQ has Santa from here.')
     chat(t_detach, 'escort1', 'JINGLE flight is detaching. Merry Christmas, Santa.')
     chat(last_stop_t + 60, 'santa', 'Last stop is done. Heading home to the North Pole.')
+    chat(t_end - 30, 'hq', 'Welcome home, Santa. Mission complete. Merry Christmas, everyone.')
     chat(t_end - 60, 'santa', 'Sleigh is down at the North Pole. Merry Christmas to all, and to all a good night.')
     events.sort(key=lambda e: e['at_s'])
 
