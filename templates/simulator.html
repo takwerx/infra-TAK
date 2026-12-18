@@ -281,11 +281,20 @@ function renderCloudtak(c){ const row=document.getElementById('ctakRow'); if(!ro
   row.innerHTML='<button class="btn btn-primary" style="font-size:11px" id="ctakInstallBtn" onclick="installPanel()">Install CloudTAK plugin</button> <span class="note">rebuilds the CloudTAK API image, 5–10 min</span>'; }
 function installPanel(){ const b=document.getElementById('ctakInstallBtn'); if(b) b.disabled=true; ctakInstalling=true;
   document.getElementById('ctakRow').innerHTML='<span class="note">Installing the TAK Simulator plugin into CloudTAK…</span>'; document.getElementById('ctakLogWrap').style.display='';
-  api('/api/cloudtak/plugins/action',{method:'POST',body:JSON.stringify({plugin:'taksim',action:'install'})}).then(r=>{ if(!r.ok||!r.d.ok){ ctakInstalling=false; document.getElementById('ctakRow').innerHTML='✗ '+esc(r.d.error||'could not start the install'); return; } pollPanel(); }); }
-function pollPanel(){ api('/api/cloudtak/plugins/log?index=0').then(r=>{ const d=r.d; const box=document.getElementById('ctakLog'); box.innerHTML=(d.entries||[]).map(l=>'<div>'+esc(l)+'</div>').join(''); box.scrollTop=box.scrollHeight;
+  api('/api/cloudtak/plugins/action',{method:'POST',body:JSON.stringify({plugin:'taksim',action:'install'})}).then(r=>{ if(!r.ok||!r.d.ok){ ctakInstalling=false; document.getElementById('ctakRow').innerHTML='✗ '+esc(r.d.error||'could not start the install'); return; } pollPanel(); })
+    .catch(()=>{ ctakInstalling=false; document.getElementById('ctakRow').innerHTML='✗ could not reach the console — reload the page and try again'; }); }
+// ops #2417: a refresh during the CloudTAK rebuild showed the Install button again (the install
+// state lived only in this page). On load, ask the server whether a plugin action is running.
+function resumePanel(){ api('/api/cloudtak/plugins/log?index=0').then(r=>{ const d=r.d||{}; if(!d.running) return; const row=document.getElementById('ctakRow'); if(!row) return;
+  ctakInstalling=true;
+  if(d.plugin!=='taksim'){ row.innerHTML='<span class="note">Another CloudTAK plugin action is running — this row updates when it ends.</span>'; (function waitOther(){ api('/api/cloudtak/plugins/log?index=0').then(q=>{ if(q.d&&q.d.running){ setTimeout(waitOther,5000); return; } ctakInstalling=false; refreshStatus(); }).catch(()=>setTimeout(waitOther,5000)); })(); return; }
+  row.innerHTML='<span class="note">Installing the TAK Simulator plugin into CloudTAK…</span>'; document.getElementById('ctakLogWrap').style.display=''; pollPanel(); }).catch(()=>{}); }
+let ctakPollFails=0;
+function pollPanel(){ api('/api/cloudtak/plugins/log?index=0').then(r=>{ const d=r.d; ctakPollFails=0; const box=document.getElementById('ctakLog'); box.innerHTML=(d.entries||[]).map(l=>'<div>'+esc(l)+'</div>').join(''); box.scrollTop=box.scrollHeight;
   if(d.running){ setTimeout(pollPanel,4000); return; } ctakInstalling=false;
   if(d.complete&&!d.error){ document.getElementById('ctakRow').innerHTML='<span style="color:var(--green)">✓ installed</span> — close every CloudTAK tab and reopen it (its service worker caches the old bundle).'; refreshStatus(); }
-  else document.getElementById('ctakRow').innerHTML='✗ install failed — see the log above (the plugin catalog on the CloudTAK page has the same log).'; }).catch(()=>setTimeout(pollPanel,5000)); }
+  else document.getElementById('ctakRow').innerHTML='✗ install failed — see the log above (the plugin catalog on the CloudTAK page has the same log).'; })
+    .catch(()=>{ ctakPollFails++; if(ctakPollFails>=5) document.getElementById('ctakRow').innerHTML='<span class="note">Cannot reach the console to read the install progress — still trying. The install keeps running on the server.</span>'; setTimeout(pollPanel,5000); }); }
 function fetchLogs(){ api('/api/simulator/logs').then(r=>{ const box=document.getElementById('engLog'); box.innerHTML=(r.d.lines||[]).map(l=>'<div>'+esc(l)+'</div>').join('')||'<div class="note">(no log lines yet)</div>'; box.scrollTop=box.scrollHeight; }); }
 function uploadScenario(inp){ const f=inp.files[0]; if(!f) return; const msg=document.getElementById('uploadMsg'); if(f.size>1000000){ msg.textContent='✗ larger than 1 MB'; return; } const fd=new FormData(); fd.append('file',f); msg.textContent='Validating…';
   api('/api/simulator/scenarios/upload',{method:'POST',body:fd}).then(r=>{ if(r.ok){ msg.textContent='✓ saved as '+r.d.saved; loadScenarios().then(()=>selectScen(r.d.saved)); } else msg.textContent='✗ '+(r.d.error||'rejected')+(r.d.errors?': '+r.d.errors.slice(0,3).join('; '):''); inp.value=''; }); }
@@ -303,7 +312,7 @@ function startRebuild(){ const b=document.getElementById('rebuildBtn'); if(b) b.
   api('/api/simulator/rebuild',{method:'POST',body:'{}'}).then(r=>{ if(r.d.started){ rebuildPolling=true; pollRebuild(); } else alert('Rebuild failed: '+(r.d.error||'unknown')); }); }
 function pollRebuild(){ if(!rebuildPolling) return; api('/api/simulator/rebuild-status').then(r=>{ const d=r.d; const box=document.getElementById('rebuildLogBox'); box.innerHTML=(d.log||[]).map(l=>'<div>'+esc(l)+'</div>').join(''); box.scrollTop=box.scrollHeight;
   if(d.complete){ rebuildPolling=false; setTimeout(()=>location.reload(),2000); } else if(d.error&&!d.running){ rebuildPolling=false; } else setTimeout(pollRebuild,2000); }).catch(()=>setTimeout(pollRebuild,3000)); }
-initCities(); Promise.all([loadScenarios(), loadChannels()]).then(()=>{ if(scenarios.length&&scenarios[0].valid) selectScen(scenarios[0].name); }); refreshStatus(); fetchLogs();
+initCities(); Promise.all([loadScenarios(), loadChannels()]).then(()=>{ if(scenarios.length&&scenarios[0].valid) selectScen(scenarios[0].name); }); refreshStatus(); fetchLogs(); resumePanel();
 {% endif %}
 </script>
 {% endblock %}
