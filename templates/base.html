@@ -97,6 +97,10 @@ html body{flex-direction:column}  /* html+body: most page_css blocks re-declare 
 body .main{padding:16px}
 body .header{padding:12px 16px;flex-wrap:wrap;gap:10px}
 .nav-item{min-height:44px}
+/* Tap targets: console buttons run 19-35px tall (Reboot and Power Off are 23px, the update
+   channel pills 19px), under the ~40px a thumb hits reliably. min-height only, so padding and
+   width stay each page's own; the round colour swatches keep their circle. */
+body .main button:not(.color-swatch){min-height:40px}
 }
 </style>
 {% block page_css %}{% endblock %}

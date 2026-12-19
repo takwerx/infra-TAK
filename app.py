@@ -7664,7 +7664,9 @@ def _render_notice_bars_inner(settings):
     # relayout() below mirrors this: it only writes the inline body padding on desktop.
     css.append('@media (max-width: 900px){body{padding-top:0!important}'
                '.itk-notice{position:static;height:auto;top:auto;padding:6px 10px;flex-wrap:wrap;'
-               'overflow:visible;font-size:12px;line-height:1.3;text-align:left;justify-content:flex-start}}')
+               'overflow:visible;font-size:12px;line-height:1.3;text-align:left;justify-content:flex-start}'
+               # the 15px dismiss x is a 40px target on phones; the negative margin keeps the bar's height
+               '.itk-notice-x{min-width:40px;min-height:40px;margin:-10px -8px -10px 0;font-size:20px!important}}')
     script = (
         '<script>(function(){'
         'var bars=[].slice.call(document.querySelectorAll(".itk-notice"));'
