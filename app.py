@@ -11453,18 +11453,20 @@ def _hh_unload_tls():
 _HH_UNLOAD_FINAL = ('not Linux', 'broker too old', 'neither root')
 
 
-def _hh_unload_tls_until_free(tries=60, first=0.5, wait=1.0, sleep=time.sleep):
+def _hh_unload_tls_until_free(tries=60, first=0.5, wait=1.0, grace=15, sleep=time.sleep):
     """Retry the unload until tls is gone (ops #2412). `modprobe -r tls` fails with "in use" while
     a TLS connection holds the module: OpenSSL 3 attaches the kernel TLS layer to a socket for as
     long as it is open, and the HTTPS request that carries "Apply Hardened" is one of them. The
     holder lets go in seconds, so we try again until it does. Stops when tls is gone (True),
-    Hardened is off, or the failure cannot change (old broker). Never raises."""
+    Hardened is off, or the failure cannot change (old broker). Never raises.
+    `grace`: Apply saves posture=hardened only AFTER all controls ran, so for the first tries
+    "not Hardened yet" is normal and must not stop the retry (found on a real box, ops #2412)."""
     try:
         sleep(first)
-        for _ in range(tries):
+        for n in range(tries):
             if not _hh_tls_loaded():
                 return True
-            if not is_hardened():
+            if n >= grace and not is_hardened():
                 return False
             ok, why = _hh_unload_tls()
             if ok and not _hh_tls_loaded():

@@ -1063,8 +1063,26 @@ def test_the_retry_stops_when_hardened_was_turned_off_meanwhile():
     ns, h, ok, _ = apply(box)
     n = len(box.unload_calls)
     box.hard = {}                             # Hardened off
-    assert ns['_hh_unload_tls_until_free'](sleep=lambda s: None) is False
-    assert len(box.unload_calls) == n
+    assert ns['_hh_unload_tls_until_free'](grace=3, sleep=lambda s: None) is False
+    assert len(box.unload_calls) == n + 3     # only the grace tries, then it stops
+
+
+def test_the_retry_survives_the_posture_being_saved_late_by_apply():
+    """Real box (ops #2412): Apply saves posture=hardened AFTER the controls ran, so the
+    retry's first look sees Standard. It must keep trying and still end green."""
+    box = Box(loaded=('tls',), unload='busy')
+    ns, h, ok, _ = apply(box)
+    saved = dict(box.hard)
+    box.hard = {}                             # posture not saved yet
+    calls = []
+
+    def sleep(sec):
+        calls.append(sec)
+        if len(calls) == 3: box.hard = saved  # Apply saved the posture
+        if len(calls) == 5: box.unload = 'ok' # the holder closed its connection
+
+    assert ns['_hh_unload_tls_until_free'](sleep=sleep) is True
+    assert 'tls' not in box.loaded
 
 
 def test_the_retry_stops_at_once_on_an_old_broker():
