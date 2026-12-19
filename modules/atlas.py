@@ -4578,7 +4578,10 @@ def _resolve_install_target(ctx, plog):
         plog(f'  ⚠ Could not list the mirror ({str(e)[:120]}) — installing '
              f'the pinned {ATLAS_TAG}')
         return ATLAS_TAG, ATLAS_SHA
-    commit = _channel_commit(refs, channel, tag)
+    try:
+        commit = _channel_commit(refs, channel, tag)
+    except RuntimeError as refused:
+        tag, commit = _tip_release_instead(channel, tag, refused, plog)
     plog(f'  {channel} channel offers {tag} = {commit[:12]} (tag and branch agree)')
     return tag, commit
 
@@ -4752,6 +4755,52 @@ def _channel_commit(refs, channel, tag):
             f'{(tip or "nothing")[:12]} — refusing to install a tag that is '
             f'not the {channel} release')
     return commit
+
+
+def _tip_release(channel):
+    """``(tag, commit)`` of the release the `channel` branch tip is, from git alone.
+
+    None when no version tag sits on the tip. Raises when the mirror cannot be
+    listed. The highest version wins when two tags point at the tip.
+    """
+    branch_ref = 'refs/heads/' + channel
+    refs = _ls_remote([branch_ref, 'refs/tags/v*', 'refs/tags/v*^{}'])
+    tip = refs.get(branch_ref)
+    best = None
+    for ref, sha in refs.items():
+        if not tip or not ref.startswith('refs/tags/v') or ref.endswith('^{}'):
+            continue
+        number = _parse_version(ref[len('refs/tags/'):])
+        if number and (refs.get(ref + '^{}') or sha) == tip \
+                and (best is None or number > best[0]):
+            best = (number, ref[len('refs/tags/'):])
+    return (best[1], tip) if best else None
+
+
+def _tip_release_instead(channel, asked, refused, plog):
+    """``(tag, commit)`` to use when the tag `asked` for is not the channel's tip.
+
+    ⚠️ **The version number comes from a lookup that can be old (ops #2407).**
+    `VERSION` is read through the GitHub API, and a saved or cached answer can
+    name the release before the one now on the branch: fresh installs refused
+    with "v2.44.0 is not the main release" while `main` was at v2.45.1. The
+    branch tip is read with git, which has no saved copy, so when the two
+    disagree the tag that sits on the tip is the answer.
+
+    This only picks a tag. It must still be signed by a trusted key
+    (`_verify_release`) and the clone must be its commit (`_verify_checkout`),
+    so a moved tag is no easier to install than before: when the tip carries no
+    version tag, or only `asked` itself, the original refusal is raised.
+    """
+    try:
+        found = _tip_release(channel)
+    except Exception:
+        found = None
+    if not found or found[0] == asked:
+        raise refused
+    plog(f'  ⚠ The version lookup said {asked}, but the {channel} branch is at '
+         f'{found[0]} ({found[1][:12]}): the lookup was out of date. Using {found[0]}.')
+    return found
 
 
 def deploy(ctx, job, params):
@@ -5998,6 +6047,15 @@ def _latest_version(use_cache=True, channel=None):
     so `main` would have meant nothing at all. Tag *reachability* is not an
     alternative here: the mirror publishes one orphan commit per release, so no
     tag is reachable from any branch but its own.
+
+    ⚠️ **`use_cache=False` never answers from the cache, not even when GitHub
+    fails (ops #2407).** An install or an update asks for the number it will
+    fetch. On a failed lookup this used to hand back the last number it had
+    seen, up to a whole cache life old. A release made in between then made the
+    install refuse ("v2.44.0 is not the main release") while `main` was at
+    v2.45.1. A forced lookup that fails is *unknown* (None), which the callers
+    already handle; only the page's badge (`use_cache=True`) may show the last
+    number it saw.
     """
     import urllib.request
 
@@ -6017,7 +6075,7 @@ def _latest_version(use_cache=True, channel=None):
     except Exception:
         # Including a 404, which is what a mirror with no `dev` branch yet
         # answers. Unknown, and the page says so — never "up to date".
-        return slot['value']
+        return slot['value'] if use_cache else None
 
     text = body.strip()
     if text.startswith('{'):
@@ -6031,10 +6089,10 @@ def _latest_version(use_cache=True, channel=None):
             text = base64.b64decode(payload.get('content') or '').decode(
                 'utf-8', 'replace').strip()
         except Exception:
-            return slot['value']
+            return slot['value'] if use_cache else None
 
     if not _parse_version(text):
-        return slot['value']
+        return slot['value'] if use_cache else None
     slot.update({'value': text, 'at': now})
     return text
 
@@ -6792,7 +6850,16 @@ def _run_update(ctx, inst=None):
         # signed by a trusted key, and the checkout must be its commit. All of
         # it before the working tree is touched, so a refusal leaves the
         # running deployment exactly as it was.
-        commit = _channel_commit(_ls_remote(_channel_refs(channel, tag)), channel, tag)
+        try:
+            commit = _channel_commit(_ls_remote(_channel_refs(channel, tag)), channel, tag)
+        except RuntimeError as refused:
+            # ops #2407: the number came from a lookup that was out of date. Take the
+            # release on the branch tip, unless it is not newer than what is installed.
+            tag, commit = _tip_release_instead(channel, tag, refused, plog)
+            if here and _parse_version(tag) <= here:
+                raise refused
+            target = tag.lstrip('v')
+            plog('━━━ Step 1/3: Fetching ' + tag + ' ━━━')
         r = subprocess.run(
             _fetch_tag_argv(dirpath, tag),
             capture_output=True, text=True, timeout=600,
