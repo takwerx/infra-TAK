@@ -52,7 +52,7 @@ B = _broker()
 
 _FUNCS = ('_hh_read', '_hh_ipv6_on_ra', '_hh_docker_ipv6', '_hh_sysctl_items', '_hh_sysctl_text',
           '_hh_modprobe_text', '_hh_tls_loaded', '_hh_unload_tls', '_hh_unload_tls_until_free',
-          '_hh_unload_tls_later', '_hh_rm', '_hh_apply', '_hh_revert',
+          '_hh_unload_tls_later', '_hh_tls_file_wants_unload', '_hh_rm', '_hh_apply', '_hh_revert',
           '_hh_check', '_hh_verify', '_hardening_control_w8', '_ensure_host_hardening')
 _CONSTS = ('HOST_HARDEN_SYSCTL_PATH', 'HOST_HARDEN_MODPROBE_PATH', 'HOST_HARDEN_MODULES',
            'HOST_HARDEN_MODULES_LEGACY', 'HOST_HARDEN_MODULE_CMD',
@@ -1062,24 +1062,22 @@ def test_the_retry_stops_when_hardened_was_turned_off_meanwhile():
     box = Box(loaded=('tls',), unload='busy')
     ns, h, ok, _ = apply(box)
     n = len(box.unload_calls)
-    box.hard = {}                             # Hardened off
-    assert ns['_hh_unload_tls_until_free'](grace=3, sleep=lambda s: None) is False
-    assert len(box.unload_calls) == n + 3     # only the grace tries, then it stops
+    box.files.pop('/etc/modprobe.d/99-infra-tak-hardened.conf')     # Hardened off: revert deletes it
+    assert ns['_hh_unload_tls_until_free'](sleep=lambda s: None) is False
+    assert len(box.unload_calls) == n
 
 
 def test_the_retry_survives_the_posture_being_saved_late_by_apply():
-    """Real box (ops #2412): Apply saves posture=hardened AFTER the controls ran, so the
-    retry's first look sees Standard. It must keep trying and still end green."""
+    """Real boxes (ops #2412): Apply saves posture=hardened only AFTER all controls ran: 1 s on a
+    fast box, over 15 s on the ARM box. The retry must not read the posture, only the module file."""
     box = Box(loaded=('tls',), unload='busy')
     ns, h, ok, _ = apply(box)
-    saved = dict(box.hard)
-    box.hard = {}                             # posture not saved yet
+    box.hard = {}                             # posture NOT saved, however long Apply takes
     calls = []
 
     def sleep(sec):
         calls.append(sec)
-        if len(calls) == 3: box.hard = saved  # Apply saved the posture
-        if len(calls) == 5: box.unload = 'ok' # the holder closed its connection
+        if len(calls) == 40: box.unload = 'ok'   # the holder closed its connection, 40 s later
 
     assert ns['_hh_unload_tls_until_free'](sleep=sleep) is True
     assert 'tls' not in box.loaded
@@ -1087,6 +1085,7 @@ def test_the_retry_survives_the_posture_being_saved_late_by_apply():
 
 def test_the_retry_stops_at_once_on_an_old_broker():
     box = Box(loaded=('tls',), old_broker=True)
+    box.files['/etc/modprobe.d/99-infra-tak-hardened.conf'] = 'install tls /bin/false\n'
     ns = box.ns()
     assert ns['_hh_unload_tls_until_free'](sleep=lambda s: None) is False
     assert len(box.unload_calls) == 1
