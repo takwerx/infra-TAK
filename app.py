@@ -631,9 +631,9 @@ def _caddy_serves_cert(hostname, settings=None, timeout=5):
     Connects to 127.0.0.1 and sends `hostname` as the SNI name, so the answer is what Caddy
     itself holds for that name. Public DNS and a router with no NAT hairpin cannot change it.
     The certificate must verify for the name. In custom-certificate mode (ssl_mode 'custom')
-    the operator's own chain may not be in this box's trust store, so there any certificate
-    counts: Caddy has the one it was given."""
-    custom = ((settings or {}).get('ssl_mode') or '').strip().lower() == 'custom'
+    the operator's own chain may not be in this box's trust store, and Caddy's own CA
+    ('internal') is not in it either, so there any certificate counts."""
+    custom = ((settings or {}).get('ssl_mode') or '').strip().lower() in ('custom', 'internal')
     try:
         ctx = ssl.create_default_context()
         if custom:
@@ -2496,6 +2496,8 @@ CADDYFILE_FIRST_COPY_PATH = CADDYFILE_PATH + ".infratak-prev"
 # Caddy namespaces the store by the ACME directory URL, so the issuer name is NOT a
 # constant — see _caddy_acme_cert_base(). Never hardcode the LE name at a call site.
 CADDY_CERT_STORE = "/var/lib/caddy/.local/share/caddy/certificates"
+# ssl_mode 'internal': the root of Caddy's own CA, made the first time it issues a certificate.
+CADDY_LOCAL_CA_ROOT = "/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt"
 CADDY_LE_ISSUER_DIR = "acme-v02.api.letsencrypt.org-directory"
 # Marker in Caddyfile: content below this line is preserved when infra-TAK regenerates the file (e.g. health.tntak.net for Uptime Robot).
 CADDYFILE_USER_BLOCKS_MARKER = "# --- User-added blocks (do not remove) ---"
@@ -11969,6 +11971,9 @@ def _hardening_tls_posture(settings):
                 'pass')
     if mode in ('fqdn', 'letsencrypt'):
         return ("Let's Encrypt CA-issued certificate.", 'pass')
+    if mode == 'internal':
+        return ("Certificate from this server's own CA (Caddy local CA); trusted only where its "
+                "root is installed.", 'warn')
     return ('Self-signed certificate — browsers will warn. Remediate with a CA-issued '
             'or DNS-validated cert (Caddy/custom-cert module) before review.', 'warn')
 
@@ -41279,6 +41284,8 @@ def _caddy_letsencrypt_days_left(settings):
     In custom mode (ssl_mode='custom') this reads the uploaded custom cert's expiry instead of
     an ACME-issued cert, so the page countdown + Guard Dog expiry alerting keep working."""
     from datetime import datetime
+    if _caddy_local_ca(settings):
+        return None   # Caddy's own CA: hours-long certificates it renews itself
     # v0.9.51 — custom (bring-your-own) cert: expiry comes from the stored PEM, not ACME.
     if (settings.get('ssl_mode') or '') == 'custom':
         cert_path, _ = _custom_cert_paths()
@@ -41557,6 +41564,8 @@ def caddy_deploy():
                         'port_conflicts': conflicts}), 409
 
     settings = load_settings()
+    if ssl_mode == 'internal' and _tak_8446_on_caddy_cert():
+        return jsonify({'success': False, 'error': _LOCAL_CA_8446_REFUSAL}), 409
     settings['fqdn'] = domain
     warnings = []
     # ops #125 — and refuse before Caddy asks Let's Encrypt for names that do not point
@@ -41587,6 +41596,8 @@ def caddy_deploy():
             return jsonify({'success': False, 'error': f'Failed to store certificate files: {e}'}), 500
         settings['ssl_mode'] = 'custom'
         warnings = v.get('warnings') or []
+    elif ssl_mode == 'internal':
+        settings['ssl_mode'] = 'internal'
     else:
         settings['ssl_mode'] = 'fqdn'
     save_settings(settings)
@@ -42281,11 +42292,60 @@ def _caddy_global_options_lines(cfg=None, grpc_streams=False, settings=None):
         # ops #814: the admin API is a unix socket, not 127.0.0.1:2019.
         out.append(f'    admin unix/{CADDY_ADMIN_SOCKET}|{CADDY_ADMIN_SOCKET_MODE}')
     out += _caddy_port_option_lines(settings)
-    out += _caddy_acme_inner_lines(cfg)
+    out += _caddy_local_ca_lines(settings) if _caddy_local_ca(settings) else _caddy_acme_inner_lines(cfg)
     out += _caddy_read_body_idle_lines(grpc_streams)
     out.append('}')
     out.append('')
     return out
+
+
+def _caddy_local_ca(settings):
+    """ssl_mode 'internal': every site's certificate comes from Caddy's own CA."""
+    return ((settings or {}).get('ssl_mode') or '').strip().lower() == 'internal'
+
+
+def _caddy_local_ca_lines(settings):
+    """Global options for ssl_mode 'internal': Caddy's own CA issues every certificate.
+
+    For a lab or a closed network with no public name: Caddy makes a root (ten years) and an
+    intermediate the first time it needs them, and issues and renews short-lived site
+    certificates from them itself. Browsers and devices trust the sites once the root is
+    installed on them (the Caddy page offers it for download). `local_certs` covers every
+    site, the ones with a `tls {` block of their own included, so nothing is injected per
+    site. `skip_install_trust` because Caddy runs unprivileged and must not try to put the
+    root in this box's own trust store. The names carry the base domain, so two labs' roots
+    can be told apart; they apply when the root is made, and a root already made keeps its
+    name."""
+    fqdn = ((settings or {}).get('fqdn') or '').strip().lower()
+    tag = f' ({fqdn})' if re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?', fqdn) else ''
+    return ['    local_certs',
+            '    skip_install_trust',
+            '    pki {',
+            '        ca local {',
+            '            name "infra-TAK local CA"',
+            f'            root_cn "infra-TAK local root CA{tag}"',
+            f'            intermediate_cn "infra-TAK local intermediate CA{tag}"',
+            '        }',
+            '    }']
+
+
+def _caddy_local_ca_root():
+    """The PEM of Caddy's own root CA, or '' when Caddy has not made one (yet)."""
+    try:
+        pem = _read_priv(CADDY_LOCAL_CA_ROOT)
+    except Exception:
+        return ''
+    m = re.search(r'-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----', pem or '', re.S)
+    return m.group(0) + '\n' if m else ''
+
+
+def _tak_8446_on_caddy_cert():
+    """Does TAK Server's 8446 serve Caddy's (or an uploaded) certificate? False with no TAK
+    Server or an unreadable CoreConfig."""
+    try:
+        return _tak_8446_connector_has_le(_read_priv('/opt/tak/CoreConfig.xml'))
+    except Exception:
+        return False
 
 
 def _caddy_acme_validate_isolated(cfg):
@@ -42653,19 +42713,92 @@ def _rewire_8446_after_acme_flip():
     return True
 
 
+# A box whose 8446 serves Caddy's or an uploaded certificate cannot take the local CA: its
+# site certificates live hours, too short for TAK's keystore, and nothing here puts 8446 back
+# on TAK Server's own certificate. Left alone, the old one would expire with no renewal.
+_LOCAL_CA_8446_REFUSAL = (
+    "TAK Server's enrollment port 8446 serves this box's Let's Encrypt or uploaded certificate. "
+    "This server's own CA cannot take that over (its certificates live hours, too short for "
+    "TAK's keystore), and the console cannot yet put 8446 back on TAK Server's own "
+    "certificate, so the old one would expire with no renewal. Keep Let's Encrypt or a "
+    "custom certificate on this box.")
+
+
+def _caddy_switch_to_local_ca(settings):
+    """ssl_mode -> 'internal'. 8446 is not touched (see _LOCAL_CA_8446_REFUSAL)."""
+    if _tak_8446_on_caddy_cert():
+        return jsonify({'success': False, 'error': _LOCAL_CA_8446_REFUSAL}), 409
+    settings['ssl_mode'] = 'internal'
+    save_settings(settings)
+    try:
+        generate_caddyfile(settings)
+    except Exception as e:
+        return jsonify({'success': False, 'error': f'Caddyfile regeneration failed: {e}'}), 500
+    _rl_ok, _rl_detail = _caddy_reload_checked(timeout=60)
+    if not _rl_ok:
+        return jsonify({'success': False, 'error': f'Switched setting, but Caddy reload failed: {_rl_detail[:300]}'}), 500
+    return jsonify({'success': True, 'message': (
+        "Switched to this server's own CA. Caddy issues and renews every site's certificate "
+        "itself. Download the root on this page and install it on each device that opens "
+        "these sites.")})
+
+
+@app.route('/api/caddy/local-ca')
+@login_required
+def caddy_local_ca_info():
+    """Caddy's own root CA: present, subject, expiry and SHA-256 fingerprint."""
+    pem = _caddy_local_ca_root()
+    if not pem:
+        return jsonify({'present': False, 'active': _caddy_local_ca(load_settings())})
+    info = {'present': True, 'active': _caddy_local_ca(load_settings()),
+            'subject': '', 'not_after': '', 'sha256': ''}
+    try:
+        r = subprocess.run(['openssl', 'x509', '-noout', '-subject', '-enddate', '-fingerprint',
+                            '-sha256', '-nameopt', 'oneline'],
+                           input=pem, capture_output=True, text=True, timeout=10)
+        for ln in (r.stdout or '').splitlines():
+            k, _, v = ln.partition('=')
+            if k == 'subject':
+                info['subject'] = v.strip()
+            elif k == 'notAfter':
+                info['not_after'] = v.strip()
+            elif 'Fingerprint' in k:
+                info['sha256'] = v.strip()
+    except Exception:
+        pass
+    return jsonify(info)
+
+
+@app.route('/api/caddy/local-ca/root.crt')
+@login_required
+def caddy_local_ca_root_download():
+    """Caddy's own root CA, to install on the devices that open this box's sites."""
+    pem = _caddy_local_ca_root()
+    if not pem:
+        return jsonify({'error': "Caddy has not made its CA yet (it does when it first serves a site)."}), 404
+    fqdn = (load_settings().get('fqdn') or '').strip().lower()
+    name = (fqdn if re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?', fqdn) else 'infratak') + '-root-ca.crt'
+    resp = make_response(pem)
+    resp.headers['Content-Type'] = 'application/x-x509-ca-cert'
+    resp.headers['Content-Disposition'] = f'attachment; filename="{name}"'
+    return resp
+
+
 @app.route('/api/caddy/ssl-mode', methods=['POST'])
 @login_required
 def caddy_set_ssl_mode():
-    """Switch back to automatic HTTPS (Let's Encrypt) from custom mode. Regenerates the
-    Caddyfile without the custom `tls` directives so Caddy resumes ACME, then reloads.
-    (Switching INTO custom mode is done via /api/caddy/custom-cert, which needs the cert.)"""
+    """Switch to automatic HTTPS (Let's Encrypt) or to this server's own CA ('internal').
+    Regenerates the Caddyfile and reloads. (Switching INTO custom mode is done via
+    /api/caddy/custom-cert, which needs the cert.)"""
     settings = load_settings()
     data = request.get_json(silent=True) or {}
     mode = (data.get('mode') or '').strip()
-    if mode != 'fqdn':
-        return jsonify({'success': False, 'error': 'Only switching back to automatic is supported here; use the custom-cert upload to enable custom mode.'}), 400
+    if mode not in ('fqdn', 'internal'):
+        return jsonify({'success': False, 'error': "Switch to automatic ('fqdn') or this server's own CA ('internal') here; use the custom-cert upload to enable custom mode."}), 400
     if not (settings.get('fqdn') or '').strip():
         return jsonify({'success': False, 'error': 'No base domain configured — deploy Caddy first.'}), 400
+    if mode == 'internal':
+        return _caddy_switch_to_local_ca(settings)
     settings['ssl_mode'] = 'fqdn'
     save_settings(settings)
     try:
@@ -44596,10 +44729,10 @@ def _dns_precheck(settings, modules, resolve=None, timeout=DNS_PRECHECK_TIMEOUT,
 
 def _dns_precheck_gate(settings, data, ssl_mode=None):
     """Run the pre-check for a save/deploy. Returns (blocked_response_or_None, result).
-    Skipped for a custom certificate (Caddy never asks Let's Encrypt). With
+    Skipped for a custom certificate and for Caddy's own CA (Caddy never asks Let's Encrypt). With
     skip_dns_check (the operator chose "continue anyway" — NAT / proxy) the result is
     still returned so the caller can log it."""
-    if (ssl_mode or settings.get('ssl_mode') or 'fqdn') == 'custom' or not settings.get('fqdn'):
+    if (ssl_mode or settings.get('ssl_mode') or 'fqdn') in ('custom', 'internal') or not settings.get('fqdn'):
         return None, None
     res = _dns_precheck(settings, detect_modules())
     if res['ok'] or str(data.get('skip_dns_check') or '').lower() in ('1', 'true', 'yes', 'on'):
@@ -52124,6 +52257,10 @@ def install_le_cert_on_8446(takserver_host, log_fn, wait_for_cert=True):
         log_fn:         Logging function (plog or log_step)
         wait_for_cert:  If True, poll up to 120s for cert files before giving up
     """
+    if _caddy_local_ca(load_settings()):
+        log_fn("  8446 keeps TAK Server's own certificate: this server's own CA issues hours-long "
+               "certificates, too short for TAK's keystore.")
+        return False
     # v10.0.1: Docker TAK uses a container-adapted path (keytool via docker exec,
     # JKS on the shared /opt/tak mount, docker lifecycle). Native .deb path below
     # is byte-identical to pre-v10.
@@ -52500,6 +52637,8 @@ def _selfheal_takserver_le_cert(plog=None):
         else:
             print(m, flush=True)
     try:
+        if _caddy_local_ca(load_settings()):
+            return  # this server's own CA: 8446 keeps TAK Server's own certificate
         _renew_unit   = LE_RENEW_UNIT
         # ops #633: the old /opt/tak path still counts until _startup_move_le_renewal_script ran.
         script_present = os.path.exists(LE_RENEW_SCRIPT) or os.path.exists(LE_RENEW_SCRIPT_OLD)
@@ -52669,7 +52808,7 @@ def _install_le_cert_on_8446_at_deploy(host, log_step):
     """Deploy-time 8446 install. If the cert is not issued yet, hand off to
     _le8446_install_when_issued() instead of leaving 8446 on TAK's own cert."""
     ok = install_le_cert_on_8446(host, log_step, wait_for_cert=True)
-    if not ok and (load_settings().get('ssl_mode') or '') != 'custom':
+    if not ok and (load_settings().get('ssl_mode') or '') not in ('custom', 'internal'):
         log_step(f"  ↻ Let's Encrypt has not issued {host} yet — the console will put it on 8446 "
                  f"automatically as soon as it arrives (checks every minute for 30 min). "
                  f"Until then phones cannot enroll by QR.")
@@ -52935,7 +53074,8 @@ def run_caddy_deploy(domain):
         # Update settings — preserve a custom SSL mode chosen at deploy time; only the
         # Let's Encrypt path owns ssl_mode='fqdn' (v0.9.51).
         custom_mode = (settings.get('ssl_mode') or '') == 'custom'
-        if not custom_mode:
+        local_ca = _caddy_local_ca(settings)
+        if not custom_mode and not local_ca:
             settings['ssl_mode'] = 'fqdn'
         save_settings(settings)
 
@@ -52953,6 +53093,9 @@ def run_caddy_deploy(domain):
         plog(f"  Domain: https://{_pub_hostport(domain)}")
         if custom_mode:
             plog(f"  SSL: Custom certificate (your uploaded cert — no ACME)")
+        elif local_ca:
+            plog("  SSL: this server's own CA (Caddy) — devices trust it once its root is installed;")
+            plog("       download the root on the Caddy page")
         else:
             plog(f"  SSL: Let's Encrypt (automatic)")
             plog("  Note: DNS must point to this server's IP for SSL to activate")
@@ -89499,7 +89642,7 @@ def _ldap_outpost_fqdn_precheck(fqdn, timeout=5):
         # on a custom-cert box with an insecure-mode outpost is waived, and the handshake still
         # has to complete: a name Caddy has no certificate for is still refused.
         if (getattr(e, 'verify_code', None) not in _LDAP_UNTRUSTED_CHAIN_CODES
-                or (load_settings().get('ssl_mode') or '') != 'custom'
+                or (load_settings().get('ssl_mode') or '') not in ('custom', 'internal')
                 or not _ldap_outpost_skips_tls_verify()):
             return False, f"Caddy's certificate for {fqdn} is not valid ({getattr(e, 'verify_message', '') or e})", ''
         try:
@@ -137501,11 +137644,11 @@ def _startup_ensure_console_ports():
                       '(not re-adding the blanket allow)' % _cport, flush=True)
             else:
                 _fw_allow(_cport, 'tcp')
-        # 80 + 443: Caddy fronts the FQDN/console vhost whenever ssl is fqdn/custom —
+        # 80 + 443: Caddy fronts the FQDN/console vhost whenever ssl is fqdn/custom/internal —
         # needed on BOTH postures (a Hardened box reaches the console via Caddy 443).
         # GH #206: on whatever ports Caddy was moved to.
         _s = load_settings()
-        if (_s.get('ssl_mode') or '') in ('fqdn', 'custom'):
+        if (_s.get('ssl_mode') or '') in ('fqdn', 'custom', 'internal'):
             _fw_allow(_caddy_http_port(_s), 'tcp')
             _fw_allow(_caddy_https_port(_s), 'tcp')
     except Exception as _e:

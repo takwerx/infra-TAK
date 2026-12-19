@@ -103,6 +103,7 @@ def _global_lines(private):
     ns = _consts({'CADDY_GRACE_PERIOD': '10s', '_caddy_private': lambda: private,
                   '_caddy_port_option_lines': lambda settings=None: [],
                   '_caddy_acme_inner_lines': lambda cfg=None: [],
+                  '_caddy_local_ca': lambda s: False,
                   '_caddy_read_body_idle_lines': lambda grpc: []})
     return _load(['_caddy_global_options_lines'], ns)['_caddy_global_options_lines']()
 
