@@ -36,6 +36,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 
 import pytest
@@ -91,7 +92,7 @@ class _Done:
 
 def _validate(rc, out):
     """Run the shipped `_caddy_validate_config` with `caddy validate` stubbed out."""
-    ns = {'os': os, 'json': json, 'CADDYFILE_PATH': '/etc/caddy/Caddyfile',
+    ns = {'os': os, 'json': json, 'tempfile': tempfile, 'CADDYFILE_PATH': '/etc/caddy/Caddyfile',
           '_caddy_acme_env': lambda: {},
           'shutil': SimpleNamespace(which=lambda n: '/usr/bin/caddy'),
           'subprocess': SimpleNamespace(run=lambda *a, **k: _Done(rc, out),

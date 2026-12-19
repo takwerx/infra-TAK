@@ -76,7 +76,7 @@ def _load(installed=()):
     }
     for name in ('SERVICE_DOMAIN_DEFAULTS', '_get_service_domain', 'DNS_PRECHECK_TIMEOUT',
                  '_relay_public_ip', '_dns_resolve_ipv4','_dns_precheck_hosts', '_dns_precheck_message',
-                 '_dns_precheck', '_dns_precheck_gate'):
+                 '_caddy_local_ca', '_dns_precheck', '_dns_precheck_gate'):
         exec(compile(_segment(name), 'app.py', 'exec'), ns)
     return ns
 
