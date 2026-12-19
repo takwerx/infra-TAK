@@ -107,7 +107,8 @@ def _catchup(pkg, versions, setup_rc=0):
         calls.append(1)
         return setup_rc
 
-    ns = _ns(VER + ['_tak_local_schema_catchup'], _tak58_schema_version=_sv, _tak58_run_setup_db=_setup)
+    ns = _ns(VER + ['_tak_local_schema_catchup'], _tak58_schema_version=_sv, _tak58_run_setup_db=_setup,
+             _tak_setup_db_guard=lambda say: True)      # ops #2423: the guard has its own tests
     ok = ns['_tak_local_schema_catchup'](pkg, said.append)
     return ok, said, calls, reads
 

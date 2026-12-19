@@ -121181,12 +121181,29 @@ def run_takserver_upgrade(pkg_path):
                 return
         # 10.5.0 T2: the package prints "Database updated" and exits 0 even when its schema step
         # could not run on this Java. Read what it printed, and ask the database.
-        _why = _tak_schema_output_failure('\n'.join(str(x) for x in upgrade_log[_schema_log_from:]))
+        _pkg_text = '\n'.join(str(x) for x in upgrade_log[_schema_log_from:])
+        _why = _tak_schema_output_failure(_pkg_text)
         _need_sv = _tak_min_schema_version(pkg_name)
         _sv_now = _tak58_schema_version() if _need_sv > 1 else None
-        if _why or (_sv_now is not None and _sv_now < _need_sv):
-            ulog("✗ " + (_why or f"The database is on schema_version {_sv_now}; this TAK Server "
-                                 f"needs >= {_need_sv}. The schema update did not apply."))
+        _catch_failed = False
+        # ops #2423: a box that moved from PostgreSQL 15 to 18 still has the 15 binaries. The 5.9
+        # package sees them, skips its own database setup ("A pg15 install has been detected") and
+        # leaves the schema on 106. Run TAK's setup ourselves, on the 18 cluster only, then read the
+        # schema again. 5.8 and older ask for nothing here (_need_sv <= 100).
+        _pg15_skip = bool(_TAK_PG15_SKIP_RE.search(_pkg_text))
+        if (not _why and _need_sv > 100
+                and (_pg15_skip or _sv_now is None or _sv_now < _need_sv)):
+            if _pg15_skip:
+                ulog("  The package skipped its database setup because PostgreSQL 15 files are still "
+                     "on this box. Finishing the database update here.")
+            _catch_failed = not _tak_local_schema_catchup(pkg_name, ulog)
+            _sv_now = _tak58_schema_version()
+        if _why or _catch_failed or (_sv_now is not None and _sv_now < _need_sv):
+            ulog("✗ " + (_why or (f"The database is on schema_version {_sv_now}; this TAK Server "
+                                  f"needs >= {_need_sv}. The schema update did not apply."
+                                  if _sv_now is not None else
+                                  "The database schema could not be read or updated; this TAK Server "
+                                  f"needs schema_version >= {_need_sv}.")))
             ulog("  The update is NOT complete. Fix the cause above and run Update again, or roll "
                  "back from the pre-upgrade snapshot.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
@@ -121261,6 +121278,43 @@ def _tak_rpm_installed_matches(rpm_path, name='takserver'):
     return None, want, have
 
 
+_TAK_PG15_SKIP_RE = re.compile(r'pg15 install has been detected', re.I)
+
+
+def _tak_setup_db_guard(say):
+    """ops #2423: True only when it is safe to run TAK's takserver-setup-db.sh on THIS box.
+
+    That script rewrites postgresql.conf and pg_hba.conf of whatever cluster answers on port 5432
+    and restarts PostgreSQL. So it runs only on a box whose own database is the PostgreSQL 18
+    cluster, with the martiuser role and the cot database in it. A remote or split database, a
+    live PostgreSQL 15 cluster, a box with no cluster that answers, or a cluster without the
+    TAK role and database all return False with the reason said. Nothing is changed then."""
+    try:
+        host = _tak_db_host_from_coreconfig()
+        if _tak_db_is_remote(host):
+            say(f"  TAK Server's database is on another machine ({host}). The update does not run "
+                f"database setup on this box for it.")
+            return False
+        st = _tak_deploy_local_db_state()
+    except Exception as e:
+        say(f"  Could not ask the local PostgreSQL about TAK Server's database ({str(e)[:120]}).")
+        return False
+    if st is None:
+        say("  No PostgreSQL cluster answers on port 5432 on this box, so the update does not run "
+            "database setup.")
+        return False
+    major, has_role, has_db = st
+    if major != TAK_PG_MAJOR:
+        say(f"  Port 5432 is PostgreSQL {major}, not {TAK_PG_MAJOR}. The update does not run TAK's "
+            f"database setup against that cluster (it would rewrite its configuration).")
+        return False
+    if not (has_role and has_db):
+        say("  The PostgreSQL 18 cluster has no martiuser role or no cot database. The update does "
+            "not run database setup on it.")
+        return False
+    return True
+
+
 def _tak_local_schema_catchup(pkg_name, say):
     """10.5.0 T5 (open question 1): after a native update, make sure a LOCAL database really is on
     the schema this package needs. Returns True when it is (or nothing is asked of it), False with
@@ -121280,7 +121334,10 @@ def _tak_local_schema_catchup(pkg_name, say):
         say(f"\u2713 Database schema is current (schema_version {sv}).")
         return True
     say(f"  The database is on schema_version {sv if sv is not None else 'unreadable'}; this TAK Server "
-        f"needs >= {need}. Running TAK's database setup (takserver-setup-db.sh)\u2026")
+        f"needs >= {need}.")
+    if not _tak_setup_db_guard(say):
+        return False
+    say("  Running TAK's database setup (takserver-setup-db.sh)\u2026")
     rc = _tak58_run_setup_db(say=say)
     sv2 = _tak58_schema_version()
     if sv2 is not None and sv2 >= need:
