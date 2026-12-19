@@ -7,28 +7,29 @@
 # instead of a cart (2026-08-09, caused by subsetting from templates/ alone while
 # the sidebar nav is emitted from app.py).
 #
-# So: whenever you add a new <span class="material-symbols-outlined">name</span>
-# ANYWHERE — app.py, templates/, static/ — re-run this.
-#
-#   ./scripts/regen-icon-font.sh
-#
-# Prints the icon list it found; diff it against the previous run if surprised.
+# The list of icons in the font is ONE file: static/fonts/material-symbols-outlined.icons.txt
+# (one name per line). A test (tests/test_icon_font_ops2286.py) fails when any page, module
+# or script uses an icon name that is not in that file (ops #2286: the Simulator Start
+# button showed the word PLAY_ARROW). So when you add an icon name ANYWHERE (app.py,
+# templates/, modules/, static/), do both:
+#   1. add the name to the .icons.txt file,
+#   2. run ./scripts/regen-icon-font.sh and commit the new woff2.
+# The scan below only CHECKS the file; it never adds names by itself.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36'
+LIST=static/fonts/material-symbols-outlined.icons.txt
 
-# Names set from JavaScript (el.textContent = 'visibility_off') are invisible to a
-# markup scan — the password toggle rendered an eye followed by the literal text
-# "_off" because of exactly this. Keep such names here, explicitly.
-EXTRA_ICONS='visibility_off'
+ICONS=$(grep -vE '^[[:space:]]*(#|$)' "$LIST" | tr -d ' \t' | grep -E '^[a-z0-9_]+$' | sort -u)
 
-ICONS=$( { grep -rhoE 'material-symbols-outlined[^>]*>[^<]{1,40}' app.py templates/ static/ 2>/dev/null \
-    | sed 's/.*>//'
-  # any string assigned to .textContent that looks like an icon ligature
-  grep -rhoE "textContent\s*=\s*(show \? )?'[a-z0-9_]{3,30}'" app.py templates/ static/ 2>/dev/null \
-    | grep -oE "'[a-z0-9_]+'" | tr -d "'"
-  printf '%s\n' $EXTRA_ICONS
-  } | tr -d ' \t' | grep -E '^[a-z0-9_]+$' | sort -u)
+# Names the markup uses (a scan that misses JavaScript-set names, which is why the list is explicit).
+USED=$(grep -rhoE 'material-symbols-outlined[^>]*>[^<]{1,40}' app.py templates/ modules/ static/ 2>/dev/null \
+    | sed 's/.*>//' | tr -d ' \t' | grep -E '^[a-z0-9_]+$' | sort -u)
+NOT_LISTED=$(comm -13 <(printf '%s\n' "$ICONS") <(printf '%s\n' "$USED"))
+if [ -n "$NOT_LISTED" ]; then
+  echo "ERROR: used in the console but not in $LIST:"; printf '%s\n' "$NOT_LISTED" | sed 's/^/  /'
+  echo "Add them to that file, then run this script again."; exit 1
+fi
 COUNT=$(printf '%s\n' "$ICONS" | wc -l | tr -d ' ')
 echo "Found $COUNT distinct icons:"; printf '%s\n' "$ICONS" | tr '\n' ' '; echo
 CSV=$(printf '%s\n' "$ICONS" | tr '\n' ',' | sed 's/,$//')

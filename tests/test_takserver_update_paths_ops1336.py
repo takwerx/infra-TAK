@@ -41,6 +41,8 @@ import types
 
 import pytest
 
+from tak59_stubs import merge_tak59
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 
@@ -91,6 +93,7 @@ def _load(names, extra=None, consts=()):
     n = {'os': os, 're': re, 'json': json, 'shlex': shlex, 'datetime': datetime.datetime,
          'time': _Time(), '_sudo_wrap': lambda a: a, 'print': lambda *a, **k: None}
     n.update(extra or {})
+    merge_tak59(n)          # 10.5.0 T1/T2 helpers
     for c in consts:
         m = re.search(rf'^{c} = .*?(?=^\S)', APP, re.S | re.M)
         if m:

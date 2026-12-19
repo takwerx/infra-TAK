@@ -46,6 +46,7 @@ def main(argv):
         return 2
     engine = Engine(cfg)
     srv = serve(engine, cfg['bind'], cfg['token'])
+    engine.resume_schedule()           # S-W4: a live run armed before a restart or reboot
     engine.log(f'tak-simulator {cfg["version"]} — control API on {cfg["bind"]}, TAK {cfg["tak_host"] or "(unset)"}:'
                f'{cfg["tak_port"]}, lanes enrolled: {engine.lane_ids_available() or "none"}'
                f'{" — DRY RUN" if cfg["dry_run"] else ""}')
