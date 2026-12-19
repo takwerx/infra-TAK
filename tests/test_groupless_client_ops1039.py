@@ -422,13 +422,16 @@ def test_a_docker_tak_gets_the_alert_and_no_restart():
 
 
 def test_no_takserver_messaging_unit_gives_the_alert_and_never_restarts_tak_server():
+    # ops #2065: an RPM TAK has one takserver.service. Systemd is asked first, so no restart is even tried
+    # (it used to be tried every minute and fail), and the mail says the true cause, not "restart failed".
     box = stuck_named_box(messaging_restart='unavailable')
     tick = checker(box)
     out = run_until(tick, 'alert')
     assert 'alert' in out
-    assert box.restarts() == [] and [k for k, _d, _a in box.msg_alerts] == ['failed']
-    # a restart that could not be done leaves the slot free
-    assert box.settings['tak_messaging_heal']['restart_epoch'] == 0
+    assert box.restarts() == [] and box.messaging_restarts() == []
+    assert [k for k, _d, _a in box.msg_alerts] == ['oneunit']
+    # nothing was claimed
+    assert not box.settings.get('tak_messaging_heal', {}).get('restart_epoch')
 
 
 def test_a_console_restart_does_not_repeat_the_restart():
@@ -491,7 +494,8 @@ def test_heal_with_no_messaging_unit_keeps_the_old_full_restart_once():
     box.request('PgBouncer image swap')
     assert box.recycle() is True
     assert box.restarts() == [['systemctl', 'restart', 'takserver']]
-    assert box.settings['tak_messaging_heal']['restart_epoch'] == 0
+    assert box.messaging_restarts() == []        # ops #2065: not even tried on an RPM TAK
+    assert not box.settings.get('tak_messaging_heal', {}).get('restart_epoch')
 
 
 def test_heal_on_a_docker_tak_keeps_the_old_full_restart():

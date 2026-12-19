@@ -14,7 +14,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""MediaMTX web editor pin v2.1.17 -> v2.1.22 (ops #1467); the pin is v2.1.24 since ops #1866.
+"""MediaMTX web editor pin v2.1.17 -> v2.1.22 (ops #1467); the pin is v2.1.26 since ops #2199.
 
 v2.1.22 is the first editor release that T&E (mediamtx-installer ops #1429) passed as one unit
 after v2.1.17. Moving the console's pin brings these to every console box:
@@ -76,7 +76,7 @@ def _version_tuple(ref):
 
 
 def test_editor_pin_is_v2_1_22_or_newer_and_a_commit_ops1467():
-    # The pin moved on to v2.1.24 in ops #1866 (tests/test_mediamtx_editor_pin_ops1866.py); what
+    # The pin moved on in ops #1866 and #2199 (tests/test_mediamtx_editor_pin_ops2199.py); what
     # v2.1.22 brought stays in every newer editor, so these checks hold for any pin from v2.1.22 up.
     ref = _const('MEDIAMTX_EDITOR_REF')
     assert _version_tuple(ref) >= (2, 1, 22), ref

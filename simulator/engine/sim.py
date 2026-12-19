@@ -90,7 +90,7 @@ class Entity:
                  'speed', 'alive', 'next_emit', 'wp_idx', 'wp_pause_until', 'angle', 'walk_area',
                  'walk_center', 'walk_radius', 'start_pos', 'emitted', 'lostlink', 'orbit_entry',
                  'silent', 'detected_type', 'detected_callsign', 'domain', 'trk_n', 'next_look',
-                 'sweep_prev')
+                 'sweep_prev', 'abs_ll', 'abs_hae', 'trk_idx')
 
     def __init__(self, spec, uid, rng, areas):
         self.spec = spec
@@ -112,7 +112,12 @@ class Entity:
         self.walk_area = None
         self.walk_center = None
         self.walk_radius = None
-        if p['kind'] == 'waypoints':
+        self.abs_ll = None          # S-W1: (lat, lon) of a `track` unit — absolute, not on the plane
+        self.abs_hae = None
+        self.trk_idx = 0
+        if p['kind'] == 'track':
+            self.start_pos = (0.0, 0.0)     # unused: a track unit reports abs_ll
+        elif p['kind'] == 'waypoints':
             self.start_pos = tuple(p['points'][0])
         elif p['kind'] == 'orbit':
             self.start_pos = geo.orbit_point(p['center'], p['radius_m'], 0.0)
@@ -144,6 +149,11 @@ class Entity:
         self.trk_n = 0              # acquisitions this sensor has made (names its tracks T1, T2, …)
         self.next_look = self.spec['spawn_at_s']
         self.sweep_prev = None      # beam azimuth at the previous tick (sweeping sensor)
+        if self.spec['path']['kind'] == 'track':
+            self.trk_idx = 0
+            self.place_on_track(self.spec['spawn_at_s'])
+        else:
+            self.abs_ll = self.abs_hae = None
 
     def set_path(self, path):
         """Live re-path (director command): keep the position, pick the new path up from
@@ -153,6 +163,10 @@ class Entity:
         ahead by `radius_m` when it sits at the center) and then circles."""
         self.spec['path'] = path
         kind = path['kind']
+        if kind != 'track':
+            # a director command re-paths a track unit onto the local plane: it leaves the
+            # globe track and continues from the plane point it was given
+            self.abs_ll = self.abs_hae = None
         self.wp_idx = 1 if kind == 'waypoints' else 0
         self.wp_pause_until = 0.0
         self.orbit_entry = None
@@ -166,9 +180,39 @@ class Entity:
                 self.angle = ang
                 self.orbit_entry = geo.orbit_point(c, path['radius_m'], ang)
 
+    def place_on_track(self, sim_t):
+        """S-W1: put a `track` unit where its track says at `sim_t` — interpolated along the
+        great circle between the two points around it; before the first point it waits on
+        the first, after the last it holds the last. Heading = bearing of the leg, speed =
+        leg length / leg time (no cap: time drives it)."""
+        pts = self.spec['path']['points']
+        if len(pts) == 1 or sim_t <= pts[0][0]:
+            q = pts[0]
+            self.abs_ll, self.abs_hae, self.speed = (q[1], q[2]), (q[3] if len(q) == 4 else None), 0.0
+            return
+        if sim_t >= pts[-1][0]:
+            q = pts[-1]
+            self.abs_ll, self.abs_hae, self.speed = (q[1], q[2]), (q[3] if len(q) == 4 else None), 0.0
+            return
+        i = self.trk_idx if 0 <= self.trk_idx < len(pts) - 1 and pts[self.trk_idx][0] <= sim_t else 0
+        while pts[i + 1][0] < sim_t:
+            i += 1
+        self.trk_idx = i
+        a, b = pts[i], pts[i + 1]
+        f = (sim_t - a[0]) / (b[0] - a[0])
+        self.abs_ll = geo.gc_interpolate(a[1], a[2], b[1], b[2], f)
+        ha = a[3] if len(a) == 4 else None
+        hb = b[3] if len(b) == 4 else None
+        self.abs_hae = None if ha is None or hb is None else ha + (hb - ha) * f
+        self.heading = geo.gc_bearing_deg(self.abs_ll[0], self.abs_ll[1], b[1], b[2])
+        self.speed = geo.gc_distance_m(a[1], a[2], b[1], b[2]) / (b[0] - a[0])
+
     def advance(self, sim_dt, sim_t, rng):
         p = self.spec['path']
         kind = p['kind']
+        if kind == 'track':
+            self.place_on_track(sim_t)
+            return
         if kind == 'static' or sim_dt <= 0:
             self.speed = 0.0
             return
@@ -241,8 +285,9 @@ class Entity:
 
 class Run:
     def __init__(self, doc, params, lanes, log, video_base=None, default_channel='tak_simulation',
-                 live=False):
+                 live=False, publishers=None):
         self.doc = doc
+        self.publishers = publishers            # ops #2287: test-video publishers (None = links only)
         self.params = params
         self.lanes = lanes                      # lane_id -> Lane
         self.log = log
@@ -293,6 +338,18 @@ class Run:
         self.tracks = {}            # (sensor id, target key) -> track (W2); runtime only, never saved
         self.tracks_total = 0
         self.sim_t = 0.0
+        # S-W2: a run may begin part-way in ("live" on the scenario clock, or a rehearsal
+        # offset). Events before that point are skipped, not fired in a burst; track units
+        # are placed where they are at that time. Other paths start fresh at their start.
+        start_s = float(params.get('start_s') or 0.0)
+        if start_s > 0:
+            self.sim_t = start_s
+            while self.ev_idx < len(self.events) and self.events[self.ev_idx]['at_s'] < start_s:
+                self.ev_idx += 1
+            for e in self.entities:
+                if e.spec['path']['kind'] == 'track':
+                    e.place_on_track(start_s)
+        self.start_s = start_s
         self.loops_done = 0
         self.events_fired = 0
         self.state = 'idle'
@@ -314,6 +371,13 @@ class Run:
     def _latlon(self, pos):
         return geo.to_latlon(self.center, pos[0], pos[1])
 
+    def _ent_latlon(self, e):
+        """Where a unit is: a `track` unit's absolute position, else its plane point."""
+        return e.abs_ll if e.abs_ll is not None else self._latlon(e.pos)
+
+    def _ent_hae(self, e):
+        return e.abs_hae if e.abs_hae is not None else e.spec['hae_m']
+
     def _plane(self, lat, lon):
         return geo.from_latlon(self.center, lat, lon)
 
@@ -327,6 +391,8 @@ class Run:
         v = ent.spec.get('video')
         if not v or not self.video_base:
             return None
+        if self.publishers is not None:
+            self.publishers.ensure(v['stream'])     # ops #2287: the link needs a picture behind it
         return f'{self.video_base}/{v["stream"]}'
 
     # ── lifecycle ───────────────────────────────────────────────────────────
@@ -361,6 +427,8 @@ class Run:
                 return
             self._cleanup_done = True
         self.state = 'stopping'
+        if self.publishers is not None:
+            self.publishers.stop()          # ops #2287: no test video outlives its scenario
         n = 0
         for uid, (lane_id, etype) in list(self.emitted.items()):
             lane = self.lanes.get(lane_id)
@@ -382,6 +450,7 @@ class Run:
     def _loop(self):
         tick = 0.1
         last = time.monotonic()
+        last_watch = last
         n_silent = sum(1 for e in self.entities if e.silent)
         n_detect = sum(1 for e in self.entities if e.spec['sensor'] and e.spec['sensor']['detect'])
         self.log(f'run {self.name}: started — {len(self.entities)} entities'
@@ -393,6 +462,9 @@ class Run:
             dt = now - last
             last = now
             self._drain_commands()
+            if self.publishers is not None and now - last_watch >= 2.0:
+                last_watch = now
+                self.publishers.watch()
             if self.state != 'running':
                 time.sleep(tick)
                 continue
@@ -437,16 +509,17 @@ class Run:
             e.next_emit = self.sim_t + e.spec['interval_s']
 
     def _emit_pli(self, e):
-        lat, lon = self._latlon(e.pos)
+        lat, lon = self._ent_latlon(e)
         sensor = e.spec.get('sensor')
         azimuth = None
         if sensor and sensor.get('sweep_deg_s'):
             # radar sweep: the cone rotates at sweep_deg_s on top of the heading (W9)
             azimuth = (e.heading + self.sim_t * sensor['sweep_deg_s']) % 360.0
         xml = cot.pli_event(e.uid, e.type, self._callsign(e.lane, e.callsign), lat, lon,
-                            e.spec['hae_m'], e.speed, e.heading, e.team, e.role, e.spec['stale_s'],
+                            self._ent_hae(e), e.speed, e.heading, e.team, e.role, e.spec['stale_s'],
                             sensor=sensor, video=self._video_url(e),
-                            remarks=e.spec.get('remarks'), sensor_azimuth=azimuth,
+                            remarks=e.spec.get('remarks'), sensor_azimuth=azimuth, phone=e.spec.get('phone'),
+                            contact=bool(e.spec.get('contact')),
                             eud=e.spec.get('eud', True))
         e.emitted = True
         self._send(e.lane, e.uid, e.type, xml)
@@ -665,7 +738,7 @@ class Run:
         lane_id = ev.get('lane') or self.doc['defaults']['lane']
         if kind == 'chat':
             e = self.by_id[ev['from']]
-            lat, lon = self._latlon(e.pos)
+            lat, lon = self._ent_latlon(e)
             xml = cot.chat_event(e.uid, e.type, self._callsign(e.lane, e.callsign), ev['text'], lat, lon, ev['room'])
             self._send(e.lane, None, 'b-t-f', xml)
             self.log(f't+{ev["at_s"]:.0f}s chat [{ev["room"]}] {e.callsign}: {ev["text"][:60]}')
@@ -685,12 +758,12 @@ class Run:
             cs = self._callsign(e.lane, e.callsign)
             if cancel:
                 self._remove_persistent(uid)
-                lat, lon = self._latlon(e.pos)
+                lat, lon = self._ent_latlon(e)
                 self._send(e.lane, None, 'b-a-o-can', cot.emergency_event(e.uid, e.type, cs, lat, lon, ev['alert'], True))
                 self.log(f't+{ev["at_s"]:.0f}s emergency CANCEL {e.callsign}')
             else:
                 def build(e=e, cs=cs, alert=ev['alert']):
-                    lat, lon = self._latlon(e.pos)
+                    lat, lon = self._ent_latlon(e)
                     return cot.emergency_event(e.uid, e.type, cs, lat, lon, alert, False)
                 self._add_persistent(uid, e.lane, cot.EMERGENCY_TYPES.get(ev['alert'], 'b-a-o-tbl'), build, 90.0,
                                      {'id': f'{ev["from"]}-911', 'kind': 'emergency', 'callsign': e.callsign,
@@ -949,13 +1022,13 @@ class Run:
         return {k: sorted(v) for k, v in seen.items()}
 
     def _entity_state(self, e, seen=None):
-        lat, lon = self._latlon(e.pos)
+        lat, lon = self._ent_latlon(e)
         if seen is None:
             seen = self._seen_by()
         return {
             'id': e.spec['id'], 'uid': e.uid, 'callsign': e.callsign, 'type': e.type,
             'team': e.team, 'role': e.role, 'lane': e.lane,
-            'lat': round(lat, 7), 'lon': round(lon, 7), 'hae_m': e.spec['hae_m'],
+            'lat': round(lat, 7), 'lon': round(lon, 7), 'hae_m': self._ent_hae(e),
             'heading': round(e.heading, 1), 'speed_mps': round(e.speed, 2),
             'alive': e.alive, 'lostlink': e.lostlink, 'emitted': e.emitted,
             'path_kind': e.spec['path']['kind'],
@@ -980,6 +1053,7 @@ class Run:
         seen = self._seen_by()
         return {
             'state': self.state, 'run': self.stats(),
+            'video': (self.publishers.status() if self.publishers is not None else {'enabled': False, 'streams': []}),
             'entities': [self._entity_state(e, seen) for e in list(self.entities)],
             'objects': [self._object_state(uid, p) for uid, p in list(self.persistent.items())],
             'detections': [self._detection_state(tr) for tr in list(self.tracks.values())],
@@ -988,6 +1062,8 @@ class Run:
     def _layout_path(self, e):
         p = e.spec['path']
         kind = p['kind']
+        if kind == 'track':
+            return {'kind': 'track', 'points': [list(q) for q in p['points']]}
         if kind == 'static':
             return {'kind': 'static', 'at': list(e.pos)}
         if kind == 'heading':
@@ -1020,9 +1096,9 @@ class Run:
             ent = {'id': spec['id'], 'callsign': e.callsign, 'type': e.type, 'team': e.team,
                    'role': e.role, 'lane': e.lane, 'path': self._layout_path(e),
                    'interval_s': spec['interval_s'], 'stale_s': spec['stale_s'], 'hae_m': spec['hae_m']}
-            for k in ('remarks', 'sensor', 'video'):
+            for k in ('remarks', 'sensor', 'video', 'phone', 'contact'):
                 if spec.get(k):
-                    ent[k] = spec[k] if isinstance(spec[k], str) else dict(spec[k])
+                    ent[k] = spec[k] if isinstance(spec[k], (str, bool)) else dict(spec[k])
             if e.silent:
                 ent['silent'] = True
                 ent['detected_type'] = e.detected_type

@@ -29,7 +29,11 @@ import builtins
 import json
 import os
 import re
+import tempfile
+import threading
+import time
 import types
+import urllib.error
 import urllib.request
 
 import pytest
@@ -49,6 +53,17 @@ API_REPO = _const('REMOTE_ASSIST_API_REPO')
 OTHER = 'a017dbb' + '0' * 33
 TAG_SHA = '56815a8' + '0' * 33
 REL = {'tag': 'eud_3.4.1', 'version': '3.4.1'}
+
+
+def _above(version):
+    """A version one minor release above `version`: the floor moves up with each bump (ops #2037),
+    so the tests that need "newer than the floor" must not hard-code a number."""
+    major, minor, _patch = (int(x) for x in version.split('.'))
+    return f'{major}.{minor + 1}.0'
+
+
+NEWER = _above(FLOOR_VERSION)
+REL_NEWER = {'tag': f'eud_{NEWER}', 'version': NEWER}
 
 
 def _func(name):
@@ -110,7 +125,16 @@ def _ns(fake_sp, **extra):
          'TAKPORTAL_UPSTREAM_CACHE_TTL': 600, **extra}
     n['_REMOTE_ASSIST_TAG_RE'] = re.compile(re.search(
         r"^_REMOTE_ASSIST_TAG_RE = re\.compile\((r'[^']+')\)", APP, re.M).group(1)[2:-1])
-    n['_remote_assist_upstream_cache'] = {'ts': 0, 'release': None}
+    n['_remote_assist_upstream_cache'] = {'ts': 0, 'release': None, 'why': ''}
+    # ops #2083: the release tag now comes from the shared lookup (ops #1217), run as it is in app.py
+    n.update({'time': time, 'threading': threading, 'urllib': urllib, 'tempfile': tempfile,
+              'CONFIG_DIR': tempfile.mkdtemp(prefix='ra-2083-')})
+    for c in ('_GH_LATEST_TTL', '_GH_LATEST_RETRY', '_GH_LATEST_FILE', '_GH_REPO_RE', '_GH_TAG_RE',
+              '_gh_latest_mem', '_gh_latest_lock'):
+        exec(compile(re.search(rf'^{c} = .*?(?=^\S)', APP, re.S | re.M).group(0), 'app.py', 'exec'), n)
+    for f in ('_gh_latest_from_redirect', '_gh_latest_from_api', '_gh_latest_disk_read',
+              '_gh_latest_disk_write', '_gh_latest_release_tag'):
+        exec(compile(re.search(rf'^def {f}\(.*?(?=^\S)', APP, re.S | re.M).group(0), 'app.py', 'exec'), n)
     for f in ('_remote_assist_read_version_file', '_remote_assist_version_tuple',
               '_remote_assist_latest_release', '_remote_assist_checkout_release',
               '_get_remote_assist_version_info'):
@@ -129,6 +153,20 @@ def _clone(tmp_path, version=None):
 
 # ── the floor itself ────────────────────────────────────────────────────────────────────────
 
+def test_floor_is_the_release_that_was_box_tested():
+    # ops #2037: v3.5.1 (eud_3.5.1) was box-tested: Update from 3.1.4 and 3.4.1, fresh Deploy on
+    # Ubuntu 22.04 and Rocky 9, the device port, a device back after a portal restart.
+    assert FLOOR_VERSION == '3.5.1'
+    assert FLOOR == 'de1d3af6f49080f90760817f4f4805ba99bc8620'
+
+
+def test_an_offline_update_on_a_box_on_v3_5_1_is_not_refused(tmp_path):
+    # With the floor at v3.1.4 a box on 3.2 or newer that pressed Update with no route to GitHub
+    # stopped with "not downgrading" (box-tested, ops #2037). On v3.5.1 the floor equals what is installed.
+    (head, version), _log, _g = _checkout(tmp_path, FakeGit(head=FLOOR, version=FLOOR_VERSION), None, installed='3.5.1')
+    assert version == FLOOR_VERSION
+
+
 def test_floor_is_a_full_sha_and_a_release():
     assert re.fullmatch(r'[0-9a-f]{40}', FLOOR)
     assert re.fullmatch(r'\d+\.\d+\.\d+', FLOOR_VERSION)
@@ -139,8 +177,9 @@ def test_floor_is_a_full_sha_and_a_release():
 # ── _remote_assist_latest_release ───────────────────────────────────────────────────────────
 
 class _Resp:
-    def __init__(self, body):
+    def __init__(self, body='', url=''):
         self._b = body.encode()
+        self._u = url
 
     def __enter__(self):
         return self
@@ -148,19 +187,34 @@ class _Resp:
     def __exit__(self, *a):
         return False
 
+    def geturl(self):
+        return self._u
+
     def read(self, n=-1):
         return self._b if n < 0 else self._b[:n]
 
 
-def _upstream(monkeypatch, tag, version_file, calls=None, boom=None):
+def _upstream(monkeypatch, tag, version_file, calls=None, boom=None, api_limited=True, web=True):
+    """GitHub as ops #2083 found it: api.github.com refuses us (HTTP 403, the 60-an-hour quota is
+    used up) while the github.com /releases/latest page and the raw VERSION file still answer.
+    `boom` takes everything down; `api_limited=False` lets the API answer; `web=False` takes
+    the github.com release page down but leaves the raw host up."""
     def urlopen(req, timeout=None):
+        url = req.full_url
         if calls is not None:
-            calls.append(req.full_url)
+            calls.append(url)
         if boom:
             raise boom
-        if req.full_url.endswith('/releases/latest'):
+        if url == f'https://api.github.com/repos/{API_REPO}/releases/latest':
+            if api_limited:
+                raise urllib.error.HTTPError(url, 403, 'rate limit exceeded', {}, None)
             return _Resp(json.dumps({'tag_name': tag}))
-        assert req.full_url.endswith(f'/refs/tags/{tag}/VERSION'), req.full_url
+        if url == f'https://github.com/{API_REPO}/releases/latest':
+            if not web:
+                raise urllib.error.URLError('github.com unreachable')
+            return _Resp(url=f'https://github.com/{API_REPO}/releases/tag/{tag}' if tag else
+                         f'https://github.com/{API_REPO}/releases')
+        assert url.endswith(f'/refs/tags/{tag}/VERSION'), url
         return _Resp(version_file)
 
     monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
@@ -183,7 +237,7 @@ def test_a_tag_that_is_not_a_plain_version_is_ignored(monkeypatch, tag):
     calls = []
     _upstream(monkeypatch, tag, '3.4.1\n', calls)
     assert _ns(None)['_remote_assist_latest_release'](fresh=True) is None
-    assert len(calls) == 1   # never fetched a VERSION file for a tag that is not a version
+    assert not any('/VERSION' in u for u in calls)   # never fetched a VERSION file for a tag that is not a version
 
 
 def test_unreachable_github_is_none_not_the_floor(monkeypatch):
@@ -197,7 +251,7 @@ def test_the_answer_is_cached_and_fresh_bypasses_it(monkeypatch):
     n = _ns(None)
     assert n['_remote_assist_latest_release']() == REL
     assert n['_remote_assist_latest_release']() == REL
-    assert len(calls) == 2            # one releases call + one VERSION call, then the cache
+    assert len(calls) == 2            # one release-page call + one VERSION call, then the cache
     n['_remote_assist_latest_release'](fresh=True)
     assert len(calls) == 4
 
@@ -208,15 +262,18 @@ def test_a_failed_lookup_backs_off_for_the_ttl(monkeypatch):
     n = _ns(None)
     assert n['_remote_assist_latest_release']() is None
     assert n['_remote_assist_latest_release']() is None
-    assert len(calls) == 1
+    first = len(calls)
+    assert first >= 1
+    assert len(calls) == first        # the second call was the cache
 
 
 # ── _remote_assist_checkout_release ─────────────────────────────────────────────────────────
 
-def _checkout(tmp_path, git, release, installed=None):
+def _checkout(tmp_path, git, release, installed=None, why='unreachable'):
     d = _clone(tmp_path, installed)
     git.ra_dir = d
     n = _ns(types.SimpleNamespace(run=git.run), _remote_assist_latest_release=lambda fresh=False: release)
+    n['_remote_assist_upstream_cache']['why'] = why if release is None else ''
     log = []
     return n['_remote_assist_checkout_release'](d, log.append), log, git
 
@@ -278,16 +335,119 @@ def test_a_newer_checkout_is_not_downgraded_to_a_release(tmp_path):
     assert not any(c[0] in ('fetch', 'reset') for c in g.calls)
 
 
-def test_a_newer_checkout_is_not_downgraded_to_the_floor(tmp_path):
+# ── ops #2083: a lookup that failed is not "upstream has nothing newer" ─────────────────────
+
+def test_a_failed_lookup_above_the_floor_says_so_and_changes_nothing(tmp_path):
+    # ops #2083 (nuc, Thu Dec 10): installed v3.4.1, upstream had 3.5.1, the GitHub lookup failed
+    # (HTTP 403 rate limit, then a timeout), and the console said "installed v3.4.1 is newer than
+    # the floor release v3.1.4 — not downgrading. It moves again when upstream publishes a newer
+    # release." The lookup failed; upstream had published. The operator must be told that.
     g = FakeGit(version=FLOOR_VERSION)
-    with pytest.raises(RuntimeError, match='not downgrading'):
-        _checkout(tmp_path, g, None, installed='3.4.1')
+    with pytest.raises(RuntimeError) as e:
+        _checkout(tmp_path, g, None, installed=NEWER)
+    msg = str(e.value)
+    assert 'cannot reach GitHub releases' in msg and 'try again later' in msg
+    assert f'v{NEWER}' in msg
+    for wrong in ('downgrad', 'newer than', 'floor', 'publishes'):
+        assert wrong not in msg
+    assert not any(c[0] in ('fetch', 'reset', 'remote') for c in g.calls)   # nothing touched
+
+
+def test_a_release_that_does_not_check_out_is_not_called_unreachable(tmp_path):
+    # the lookup read GitHub fine: the newest tag and its VERSION file disagree (upstream eud_3.4.0)
+    g = FakeGit(version=FLOOR_VERSION)
+    with pytest.raises(RuntimeError) as e:
+        _checkout(tmp_path, g, None, installed=NEWER, why='bad-release')
+    assert 'does not check out' in str(e.value) and 'cannot reach' not in str(e.value)
+    assert 'downgrad' not in str(e.value)
     assert not any(c[0] in ('fetch', 'reset') for c in g.calls)
 
 
+def test_a_first_deploy_with_no_network_still_installs_the_floor(tmp_path):
+    # no clone yet (nothing installed), no route to GitHub: the floor is what the floor is for
+    (head, version), log, g = _checkout(tmp_path, FakeGit(version=FLOOR_VERSION), None, installed=None)
+    assert (head, version) == (FLOOR, FLOOR_VERSION)
+    assert ('reset', '--hard', FLOOR) in g.calls
+    assert any('floor' in m for m in log)
+
+
+def test_a_box_below_the_floor_with_no_network_goes_to_the_floor(tmp_path):
+    (head, version), _l, _g = _checkout(tmp_path, FakeGit(version=FLOOR_VERSION), None, installed='3.0.2')
+    assert (head, version) == (FLOOR, FLOOR_VERSION)
+
+
+def test_the_real_lookup_failing_then_the_checkout_gives_the_cannot_reach_message(tmp_path, monkeypatch):
+    # end to end with nothing faked inside app.py: GitHub down for every call, box above the floor
+    _upstream(monkeypatch, 'eud_3.5.1', '3.5.1\n', boom=OSError('timed out'))
+    g = FakeGit(version=FLOOR_VERSION)
+    d = _clone(tmp_path, NEWER)
+    g.ra_dir = d
+    n = _ns(types.SimpleNamespace(run=g.run))
+    with pytest.raises(RuntimeError, match='cannot reach GitHub releases'):
+        n['_remote_assist_checkout_release'](d, lambda m: None)
+    assert not any(c[0] in ('fetch', 'reset') for c in g.calls)
+
+
+def test_a_release_that_is_published_is_still_not_downgraded_to(tmp_path):
+    # the lookup worked and upstream's newest really is older than what is installed: the old
+    # refusal stays, and its wording is true there
+    g = FakeGit(version=FLOOR_VERSION)
+    with pytest.raises(RuntimeError, match='not downgrading'):
+        _checkout(tmp_path, g, {'tag': 'eud_3.4.0', 'version': '3.4.0'}, installed=NEWER)
+    assert not any(c[0] in ('fetch', 'reset') for c in g.calls)
+
+
+# ── ops #2083: the newest release is read without the 60-an-hour API quota ─────────────────
+
+def test_a_rate_limited_api_does_not_hide_the_release(monkeypatch):
+    calls = []
+    _upstream(monkeypatch, 'eud_3.5.1', '3.5.1\n', calls, api_limited=True)
+    assert _ns(None)['_remote_assist_latest_release'](fresh=True) == {'tag': 'eud_3.5.1', 'version': '3.5.1'}
+    assert not any('api.github.com' in u for u in calls)    # the release page answered: no API call spent
+
+
+def test_the_api_is_the_second_source_when_the_release_page_is_down(monkeypatch):
+    _upstream(monkeypatch, 'eud_3.5.1', '3.5.1\n', api_limited=False, web=False)
+    assert _ns(None)['_remote_assist_latest_release'](fresh=True) == {'tag': 'eud_3.5.1', 'version': '3.5.1'}
+
+
+def test_both_sources_down_is_unreachable_not_a_remembered_release(monkeypatch):
+    # live_only: an answer from an hour ago (memory or disk) is not today's answer
+    n = _ns(None)
+    _upstream(monkeypatch, 'eud_3.5.1', '3.5.1\n')
+    assert n['_remote_assist_latest_release'](fresh=True) == {'tag': 'eud_3.5.1', 'version': '3.5.1'}
+    _upstream(monkeypatch, 'eud_3.5.1', '3.5.1\n', boom=OSError('down'))
+    assert n['_remote_assist_latest_release'](fresh=True) is None
+    assert n['_remote_assist_upstream_cache']['why'] == 'unreachable'
+
+
+def test_the_raw_version_file_down_is_unreachable(monkeypatch):
+    def urlopen(req, timeout=None):
+        if req.full_url.startswith('https://github.com/'):
+            return _Resp(url=f'https://github.com/{API_REPO}/releases/tag/eud_3.5.1')
+        raise OSError('raw host down')
+    monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
+    n = _ns(None)
+    assert n['_remote_assist_latest_release'](fresh=True) is None
+    assert n['_remote_assist_upstream_cache']['why'] == 'unreachable'
+
+
+def test_a_broken_release_is_marked_bad_not_unreachable(monkeypatch):
+    _upstream(monkeypatch, 'eud_3.4.0', '3.1.4\n')
+    n = _ns(None)
+    assert n['_remote_assist_latest_release'](fresh=True) is None
+    assert n['_remote_assist_upstream_cache']['why'] == 'bad-release'
+
+
+def test_the_lookup_never_calls_the_api_directly():
+    body = _func('_remote_assist_latest_release')
+    assert 'api.github.com' not in body
+    assert "_gh_latest_release_tag(REMOTE_ASSIST_API_REPO, fresh=True, live_only=True)" in body
+
+
 def test_updating_from_the_floor_to_a_newer_release_moves_forward(tmp_path):
-    (head, version), _l, _g = _checkout(tmp_path, FakeGit(head=FLOOR, version='3.4.1'), REL, installed=FLOOR_VERSION)
-    assert (head, version) == (TAG_SHA, '3.4.1')
+    (head, version), _l, _g = _checkout(tmp_path, FakeGit(head=FLOOR, version=NEWER), REL_NEWER, installed=FLOOR_VERSION)
+    assert (head, version) == (TAG_SHA, NEWER)
 
 
 # ── wiring: Deploy and Update both follow the release, never main ──────────────────────────
@@ -348,7 +508,7 @@ def test_a_newer_checkout_is_not_offered_a_downgrade(tmp_path):
 
 def test_without_a_verified_release_the_floor_is_never_an_update_target(tmp_path):
     # offline, or the newest tag is broken: a box at or above the floor is not offered anything
-    for ver in (FLOOR_VERSION, '3.4.1'):
+    for ver in (FLOOR_VERSION, NEWER):
         info = _vinfo(tmp_path / ver, OTHER, ver, None)
         assert not info['update_available']
         assert info['latest'] == FLOOR_VERSION and info['latest_tag'] is None

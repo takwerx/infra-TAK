@@ -32,6 +32,8 @@ import subprocess as _real_subprocess
 import time
 import types
 
+from tak59_stubs import merge_tak59
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 
@@ -80,6 +82,7 @@ def _run(versions, install_rc, held=True):
     }
     for helper in ('_tak_stop_and_reap', '_tak58_fmt_measured', '_tak58_preflight_summary_line', '_dpkg_pkg_is_held', '_dpkg_pkg_unhold'):
         exec(compile(_cut(helper), 'app.py:' + helper, 'exec'), n)
+    merge_tak59(n)           # 10.5.0 T1/T2 helpers
     exec(compile(_cut('run_takserver_58_migration'), 'app.py:run_takserver_58_migration',
                  'exec'), n)
     n['run_takserver_58_migration']('/tmp/takserver_5.8-RELEASE92_all.deb', log=log,

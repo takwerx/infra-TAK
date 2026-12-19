@@ -4,6 +4,36 @@ All notable changes to infra-TAK, newest first. Each entry opens with a plain-la
 
 Back to the [README](README.md).
 
+## v10.5.0-alpha — 2026-12-18 — TAK Server 5.9 with Java 25, a Santa Tracker for the TAK Simulator, and two-server fixes on Rocky 9
+
+**Headline: TAK Server 5.9 with Java 25 is an opt-in upgrade on the TAK Server page. The TAK Simulator has a Santa Tracker scenario. A two-server TAK Server on Rocky 9 keeps its database certificate. Relay, Go Live and Guard Dog fixes. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.5.0-alpha))
+
+**TAK Server 5.9 and Java 25.**
+- A TAK Server page card upgrades to 5.9, with Repair and Roll back. Update Now never installs 5.9. Roll back works on Rocky and RHEL.
+- Java 25 for 5.9, Java 17 for 5.8 and older. Docker 5.9 builds on Temurin 25. Guard Dog expects Java 25 on 5.9. TAK Server 6.0 is refused.
+- CloudTAK works with TAK Server 5.9-R39.
+
+**TAK Server two-server and database.**
+- A Rocky 9 two-server core keeps its database certificate, also through Rotate CA, so port 8443 comes up.
+- Server One opens its database port for every core address. Database TLS is set up again when Server One changes. Guard Dog repairs any database password.
+
+**TAK Simulator.**
+- Santa Tracker scenario, with chat in its own OPERATION SILENT NIGHT room. Fun channels. Live start sets a timer.
+- Install CloudTAK plugin shows errors and keeps its progress after a refresh. Simulator video plays.
+
+**Relay, CloudTAK and video.**
+- Behind a relay on Ubuntu, the real client address is kept. Go Live, RTMP and RTSP answer from outside. A relay added after install works at once.
+- CloudTAK Go Live releases port 8189 to a stand-alone MediaMTX with WebRTC. CloudTAK Deploy stops on a box with no domain. ETL log lines are filed once (#1059).
+- MediaMTX web editor 2.1.26 on Rocky 9. Remote MediaMTX certificate sync works for a non-root user.
+
+**TAK Portal, Authentik and modules.**
+- TAK Portal on Rocky 9 stays available through a many-user template change (#940). TAK Portal email goes through the server's mail relay (#1048).
+- Authentik no longer restarts in a loop on a slow server (#1101). Guard Dog restarts messaging correctly on Rocky and RHEL. The Brevo 535 error is explained (#1091).
+- MeshRelay Authentik sign-in and directory connection (#954). ATLAS 8449 client certificate check (#1019). Remote Assist 3.5.1 (#1026).
+
+**Security.**
+- Redis 8.12.2. SELinux console policy 2.5 on Rocky 9.
+
 ## v10.4.15-alpha — 2026-12-15 — Two-server TAK Server updates and database moves that finish, faster recovery after a reboot, Custom Certificate on a remote MediaMTX, and install hardening
 
 **Headline: Two-server TAK Server updates and database moves finish cleanly, also with a Rocky or RHEL database host. Reboot recovery is faster. Custom Certificate works on a remote MediaMTX host. Installs and second-server deploys no longer use shared temp files. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.4.15-alpha))

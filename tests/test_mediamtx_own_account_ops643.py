@@ -25,6 +25,7 @@ never back to takwerx, and never follows a link that account could plant.
 import os
 import pathlib
 import re
+import threading
 import types
 
 import pytest
@@ -59,7 +60,7 @@ def _const(name):
 
 
 def _ns(**extra):
-    ns = {'os': os, 're': re}
+    ns = {'os': os, 're': re, 'threading': threading}
     for c in ('_MEDIAMTX_EDITOR_UNIT', '_MEDIAMTX_EDITOR_HOME_DROPIN', '_MEDIAMTX_CONF_DIR',
               '_MEDIAMTX_TRUSTED_PROXIES_KEY', '_MEDIAMTX_CUSTOM_CERT_DIR'):
         exec(f'{c} = {_const(c)}', ns)
@@ -435,8 +436,8 @@ def test_editor_packages_come_from_its_own_dir_once_moved():
     ens = _fn('_mediamtx_editor_ensure_py_deps')
     assert ens.index('_mediamtx_editor_uses_pylib()') < ens.index('_mediamtx_editor_pin_home()')
     inst = _fn('_mediamtx_editor_install_pylib')
-    assert "'--target', _MEDIAMTX_EDITOR_PYLIB" in inst
-    assert "'chown', '-R', 'takwerx:takwerx', _MEDIAMTX_EDITOR_PYLIB" in inst   # never the editor's
+    assert "'--target', dest" in inst and 'dest = dest or _MEDIAMTX_EDITOR_PYLIB' in inst   # ops #2214: staging dir
+    assert "'chown', '-R', 'takwerx:takwerx', dest" in inst   # never the editor's
     cert = _fn('_upgrade_mediamtx_certifi')
     assert cert.index('_mediamtx_editor_uses_pylib()') < cert.index("{'op': 'certifi_upgrade'}")
 
