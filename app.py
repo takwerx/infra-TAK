@@ -35671,9 +35671,10 @@ NODE_SECURITY_RELEASES = (
     # stdin); CVE-2026-143941 is the first. None is known to be attacked and none reaches our
     # services as they run, so this is a next-release flag, not a patch-now one.
     # https://nodejs.org/en/blog/vulnerability/december-2026-security-releases
-    # `upstream_pending`: Node-RED (no `-22` tag on Node 22.24.0 yet; the last one took 6 days)
-    # and `cloudtak-print` as above. Remove each key the day its upstream ships and the pin moves
-    # (Node-RED: NODERED_IMAGE). TAK Portal left the list on 2026-12-09 (ops #2018): its 2.1.8
+    # `upstream_pending`: `cloudtak-print` as above. Node-RED was pending until 2026-12-16, when
+    # nodered/node-red:4.1.19-22 shipped on Node 22.24.0 (7 days) and NODERED_IMAGE moved, so
+    # its key left this list (ops #2351; the pin is now 4.1.20-22, same Node 22.24.0). Remove
+    # each key the day its upstream ships and the pin moves. TAK Portal left the list on 2026-12-09 (ops #2018): its 2.1.8
     # release moved the Dockerfile onto Node 26.15.0, and the console's TAK Portal Update takes
     # the newest signed release, so a box still on 26.13.1 can clear the flag by pressing Update.
     # Remote Assist and CloudTAK build FROM floating tags (node:22-alpine, node:26-alpine3.24) and
@@ -35682,7 +35683,7 @@ NODE_SECURITY_RELEASES = (
     # 12:05 PM PT (checked from the image configs); do not release before both are there.
     {'id': 'CVE-2026-143941', 'released': '2026-12-09',
      'fixed': {22: '22.24.0', 24: '24.24.0', 26: '26.15.0'},
-     'upstream_pending': ('nodered', 'cloudtak-print'),
+     'upstream_pending': ('cloudtak-print',),
      'reason': 'several flaws in how Node.js handles HTTP/2 and TLS'},
 )
 
@@ -81239,15 +81240,19 @@ def _nodered_port_holders_as_conflicts(port=1880):
 # (built 2025-03-17). Node 20 went end of life 2026-04-30, and the image carries jsonata
 # 2.0.5 (CVE-2026-77413/14/15, code execution from an attacker-controlled expression,
 # fixed 2.2.1), multer 1.4.5-lts.1 (DoS via http-in uploads) and ws 7.5.10 (CVE-2026-48779).
-# 4.1.18-22 = Node-RED 4.1.18 on Node 22.23.5 (2026-11-17), amd64 + arm64. 22.23.5 is
-# Node's November 2026 security release (4.1.17-22 shipped Node 22.23.4, 4.1.16-22 shipped
-# 22.23.3). 4.1.18 is also a Node-RED hardening release: the editor's live-update channel
-# checks the session token, Projects file paths stay inside their folder, package and SSH key
-# names are validated, prototype writes are blocked (ops #935). Exact tag on purpose: the
-# plain `4.1` tag is stale and there is no bare `4.1.18`. Fresh deploys write it, and Update
-# moves every existing box onto it (_auto_nodered). Stay on the 4.x / Node 22 line: 5.0.x is
-# on Node 24, a bigger change.
-NODERED_IMAGE = 'nodered/node-red:4.1.18-22'
+# 4.1.20-22 = Node-RED 4.1.20 on Node 22.24.0 (2026-12-18), amd64 + arm64 + arm/v7. 22.24.0 is
+# Node's December 2026 security release (4.1.18-22 shipped Node 22.23.5, 4.1.17-22 shipped
+# 22.23.4; 4.1.19-22 shipped 22.24.0 first, on 2026-12-16). 4.1.19 and 4.1.20 are Node-RED
+# hardening releases: prototype pollution fixes, a comms origin check, no admin CORS, login rate
+# limits, owner-only runtime files, credentials stay encrypted on a duplicate API deploy,
+# Projects symlinks are validated (4.1.19); the editor admin routes get their body parser back
+# with an origin check, the credential request checks the node type, and a crash on the comms
+# auth packet with no adminAuth is fixed (4.1.20, upstream PRs 6219, 6224, 6225). Upstream has
+# no CVE or GHSA for these yet (ops #2351; the earlier 4.1.18 hardening was ops #935). Exact tag
+# on purpose: the plain `4.1` tag is stale and there is no bare `4.1.20`. Fresh deploys write
+# it, and Update moves every existing box onto it (_auto_nodered). Stay on the 4.x / Node 22
+# line: 5.0.x is on Node 24, a bigger change.
+NODERED_IMAGE = 'nodered/node-red:4.1.20-22'
 _NODERED_IMAGE_LINE_RE = re.compile(r'^(\s*image:\s*)nodered/node-red:\S+[ \t]*$', re.M)
 
 
