@@ -115,6 +115,7 @@ class _Box:
             'shlex': shlex,
             'subprocess': types.SimpleNamespace(run=self.run),
             'load_settings': lambda: {},
+            '_caddy_local_ca': lambda s: False,
             '_get_service_domain': lambda s, k: 'tak.example.com',
             '_caddy_acme_cert_base': lambda h: '/var/lib/caddy/certificates/acme',
             '_get_tak_cert_password': lambda s: 'atakatak',
