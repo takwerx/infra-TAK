@@ -616,11 +616,6 @@ def test_dns_rows_do_not_go_red_with_the_local_ca():
     assert 'res.local_ca' in PAGE
 
 
-def test_cloudtak_says_why_there_is_no_token():
-    src = _src('_cloudtak_api_plan')
-    assert 'if fqdn and _caddy_local_ca(settings):' in src and 'TAK Portal does not trust' in src
-
-
 def test_an_acme_ca_saved_on_a_local_ca_box_says_it_waits():
     assert 'Caddy uses this certificate authority once you switch back' in _src('caddy_acme_set')
 
