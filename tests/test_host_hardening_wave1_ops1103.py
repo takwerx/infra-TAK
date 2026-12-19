@@ -51,11 +51,12 @@ def _broker():
 B = _broker()
 
 _FUNCS = ('_hh_read', '_hh_ipv6_on_ra', '_hh_docker_ipv6', '_hh_sysctl_items', '_hh_sysctl_text',
-          '_hh_modprobe_text', '_hh_tls_loaded', '_hh_unload_tls', '_hh_rm', '_hh_apply', '_hh_revert',
+          '_hh_modprobe_text', '_hh_tls_loaded', '_hh_unload_tls', '_hh_unload_tls_until_free',
+          '_hh_unload_tls_later', '_hh_rm', '_hh_apply', '_hh_revert',
           '_hh_check', '_hh_verify', '_hardening_control_w8', '_ensure_host_hardening')
 _CONSTS = ('HOST_HARDEN_SYSCTL_PATH', 'HOST_HARDEN_MODPROBE_PATH', 'HOST_HARDEN_MODULES',
            'HOST_HARDEN_MODULES_LEGACY', 'HOST_HARDEN_MODULE_CMD',
-           'HOST_HARDEN_SYSCTL', 'HOST_HARDEN_SYSCTL_RA', 'HOST_HARDEN_SYSCTL_FWD')
+           'HOST_HARDEN_SYSCTL', 'HOST_HARDEN_SYSCTL_RA', 'HOST_HARDEN_SYSCTL_FWD', '_HH_UNLOAD_FINAL')
 
 SYSCTL_FILE = '/etc/sysctl.d/99-infra-tak-hardened.conf'
 MODPROBE_FILE = '/etc/modprobe.d/99-infra-tak-hardened.conf'
@@ -111,6 +112,7 @@ class Box:
         self.unload = unload                 # 'ok' | 'busy' (module in use) | 'dead' (socket error)
         self.broker_route = broker_route     # True: console routes through the broker; False: root console
         self.unload_calls = []               # what reached the broker for `unload_tls`
+        self.started = []                    # threads the code asked for; they never run here
         if docker_json is not None:
             self.files['/etc/docker/daemon.json'] = docker_json
         self.commands = []
@@ -190,6 +192,13 @@ class Box:
             def _do_unload_tls(req):
                 return _unload_result(req)
 
+        class _FakeThread:
+            def __init__(self, target=None, daemon=None, name=''):
+                self.name, self.target = name, target
+
+            def start(self):
+                box.started.append(self)
+
         def save_hardening(h):
             box.saved += 1
             box.hard = h
@@ -202,6 +211,8 @@ class Box:
             '_broker_module': lambda: _RootBroker,
             '_sys': types.SimpleNamespace(platform=box.platform),
             'json': json,
+            'time': types.SimpleNamespace(sleep=lambda s: None),
+            'threading': types.SimpleNamespace(Thread=_FakeThread, enumerate=lambda: list(box.started)),
             'BrokerError': BrokerError,
             'subprocess': types.SimpleNamespace(run=run),
             '_sudo_wrap': lambda cmd: ['SUDO'] + list(cmd),
@@ -989,3 +1000,86 @@ def test_the_broker_dispatches_unload_tls_to_the_fixed_function(monkeypatch):
     monkeypatch.setattr(B, '_do_unload_tls', lambda req: pytest.fail('ran with a caller field'))
     r = B._dispatch({'op': 'unload_tls', 'module': 'sctp'}, 'peer')
     assert r.get('ok') is False
+
+
+# ── ops #2412: the unload is tried again while a TLS connection holds the module ─────────────
+# Real boxes (fi-20261219-043129, Ubuntu 22.04 and 24.04): `modprobe -r tls` failed with "Module
+# tls is in use" at Hardened apply, because OpenSSL 3 attaches kernel TLS to every open HTTPS
+# socket, the apply request's own included. The holder lets go in seconds.
+
+def test_a_busy_tls_at_apply_starts_one_background_retry_and_never_blocks_apply():
+    box = Box(loaded=('ext4', 'tls'), unload='busy')
+    ns, h, ok, logs = apply(box)
+    assert ok is True and [t.name for t in box.started] == ['hh-unload-tls']
+    assert any('tls is loaded now: restart the server to finish' in m for m in logs)
+    assert any('trying again' in m for m in logs)
+    assert len(box.unload_calls) == 1                       # apply itself tried once, no loop in the request
+    assert ns['_hh_unload_tls_later']('') is False          # a second thread is not started
+    assert len(box.started) == 1
+
+
+def test_no_retry_is_started_when_the_first_unload_worked():
+    box = Box(loaded=('tls',))
+    apply(box)
+    assert box.started == []
+
+
+@pytest.mark.parametrize('why', ['broker too old, restart pending',
+                                 'console is neither root nor broker-routed', 'not Linux'])
+def test_no_retry_is_started_for_a_failure_that_cannot_change(why):
+    box = Box(loaded=('tls',))
+    assert box.ns()['_hh_unload_tls_later'](why) is False and box.started == []
+
+
+def test_the_retry_ends_green_once_the_holder_lets_go():
+    """Busy for three tries, then free: the loop unloads tls and stops; W8 verifies."""
+    box = Box(loaded=('ext4', 'tls'), unload='busy')
+    ns, h, ok, _ = apply(box)
+    calls = []
+
+    def sleep(sec):
+        calls.append(sec)
+        if len(calls) == 4:                  # the holder closed its connection
+            box.unload = 'ok'
+
+    assert ns['_hh_unload_tls_until_free'](sleep=sleep) is True
+    assert 'tls' not in box.loaded and ns['_hh_verify'](h)[0] is True
+    assert box.unload_calls[-1] == {'op': 'unload_tls'}      # same fixed request every time
+
+
+def test_the_retry_gives_up_after_its_tries_and_leaves_the_files_alone():
+    box = Box(loaded=('tls',), unload='busy')
+    ns, h, ok, _ = apply(box)
+    files = dict(box.files)
+    n = len(box.unload_calls)
+    assert ns['_hh_unload_tls_until_free'](tries=5, sleep=lambda s: None) is False
+    assert len(box.unload_calls) == n + 5 and box.files == files and 'tls' in box.loaded
+    ok, detail = ns['_hh_verify'](h)
+    assert ok is False and 'restart the server to finish' in detail
+
+
+def test_the_retry_stops_when_hardened_was_turned_off_meanwhile():
+    box = Box(loaded=('tls',), unload='busy')
+    ns, h, ok, _ = apply(box)
+    n = len(box.unload_calls)
+    box.hard = {}                             # Hardened off
+    assert ns['_hh_unload_tls_until_free'](sleep=lambda s: None) is False
+    assert len(box.unload_calls) == n
+
+
+def test_the_retry_stops_at_once_on_an_old_broker():
+    box = Box(loaded=('tls',), old_broker=True)
+    ns = box.ns()
+    assert ns['_hh_unload_tls_until_free'](sleep=lambda s: None) is False
+    assert len(box.unload_calls) == 1
+
+
+def test_update_now_with_tls_still_busy_starts_the_retry_and_changes_no_file():
+    box = Box(loaded=('tls',), unload='busy')
+    ns, h, ok, _ = apply(box)
+    h['posture'] = 'hardened'
+    box.hard = h
+    box.started.clear()
+    files = dict(box.files)
+    assert ns['_ensure_host_hardening'](lambda m: None) is False
+    assert [t.name for t in box.started] == ['hh-unload-tls'] and box.files == files
