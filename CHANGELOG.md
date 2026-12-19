@@ -4,6 +4,12 @@ All notable changes to infra-TAK, newest first. Each entry opens with a plain-la
 
 Back to the [README](README.md).
 
+## v10.5.1-alpha — 2026-12-18 — The TAK Server 5.9 update now finishes on boxes that moved from PostgreSQL 15 to 18
+
+**Headline: The TAK Server 5.9 update now finishes on boxes that moved from PostgreSQL 15 to 18. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.5.1-alpha))
+
+- TAK Server 5.9 skips its own database setup when the old PostgreSQL 15 files are still on the box, and the update stopped with TAK Server down. The update now runs TAK's database setup itself and checks the result.
+
 ## v10.5.0-alpha — 2026-12-18 — TAK Server 5.9 with Java 25, a Santa Tracker for the TAK Simulator, and two-server fixes on Rocky 9
 
 **Headline: TAK Server 5.9 with Java 25 is an opt-in upgrade on the TAK Server page. The TAK Simulator has a Santa Tracker scenario. A two-server TAK Server on Rocky 9 keeps its database certificate. Relay, Go Live and Guard Dog fixes. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.5.0-alpha))
