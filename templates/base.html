@@ -77,6 +77,11 @@ body .main table{display:block;overflow-x:auto;max-width:100%}
 body .main .table-wrap table{display:table}
 body .main pre{white-space:pre-wrap;overflow-wrap:anywhere}
 body .main input,body .main select,body .main textarea{max-width:100%}
+/* iOS Safari zooms the whole page into any field whose text is under 16px and stays zoomed
+   after the keyboard closes. Every console field is 12-14px, so on a phone each tap into a form
+   threw the layout sideways. 16px on phones only; the :not() chain also outranks the per-page
+   one-class field rules that page_css declares after this sheet. */
+body .main :is(input,select,textarea):not([type=checkbox]):not([type=radio]):not([type=range]){font-size:16px}
 body .main .cert-btn,body .main .control-btn,body .main .btn{white-space:normal}
 /* a SOLID top bar, not a floating button: content scrolls cleanly under an opaque strip
    (operator 2026-10-12: a fixed button over scrolling content "looks like it is hiding
