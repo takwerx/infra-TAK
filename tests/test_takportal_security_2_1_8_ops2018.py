@@ -165,5 +165,6 @@ def test_the_mail_for_a_portal_on_node_26_13_1_names_the_node_release_once():
 
 
 def test_node_red_and_print_stay_pending_so_their_updates_never_promise_a_fix_they_cannot_give():
-    dec = node_t._ns({})['NODE_SECURITY_RELEASES'][-1]
+    # ops #2377: pick the 2026-12-09 entry by id; a later entry (CVE-2026-143945) follows it
+    dec = [r for r in node_t._ns({})['NODE_SECURITY_RELEASES'] if r['id'] == 'CVE-2026-143941'][0]
     assert dec['upstream_pending'] == ('nodered', 'cloudtak-print')
