@@ -167,7 +167,7 @@ Rotating backs up the current value and Caddyfile, writes the new Caddyfile, che
 <button onclick="applyLocalCa()" id="apply-local-ca-btn" style="padding:10px 24px;background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff;border:none;border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;cursor:pointer;{% if _sslmode == 'internal' %}display:none{% endif %}">Switch to this server's own CA</button>
 <span id="apply-local-ca-status" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);line-height:1.5"></span>
 </div>
-<div style="font-size:11px;color:var(--text-dim);margin-top:12px;line-height:1.6">Install the root once on each device: Windows — double-click it, Install Certificate, Local Machine, "Trusted Root Certification Authorities"; macOS — open it in Keychain Access and set it to Always Trust; Linux — <code>sudo trust anchor &lt;file&gt;</code> (Arch, Fedora) or copy it to /usr/local/share/ca-certificates/ and run <code>sudo update-ca-certificates</code> (Debian, Ubuntu); Android and iOS — install it as a CA certificate from Settings. Compare its SHA-256 fingerprint with the one above.</div>
+<div style="font-size:11px;color:var(--text-dim);margin-top:12px;line-height:1.6">Install the root once on each device: Windows — double-click it, Install Certificate, Local Machine, "Trusted Root Certification Authorities"; macOS — open it in Keychain Access and set it to Always Trust; Ubuntu and Debian — copy it to /usr/local/share/ca-certificates/ (ending in .crt) and run <code>sudo update-ca-certificates</code>; Rocky and RHEL — copy it to /etc/pki/ca-trust/source/anchors/ and run <code>sudo update-ca-trust</code>; iOS — open the file, install the profile under Settings › General › VPN &amp; Device Management, then turn on full trust under Settings › General › About › Certificate Trust Settings; Android — Settings › Security › Encryption &amp; credentials › Install a certificate › CA certificate. On Android, browsers use a CA installed this way but most apps ignore it, ATAK among them: ATAK trusts TAK Server through its own enrollment, not through this root. Firefox on Linux keeps its own list: import the root there under Settings › Privacy &amp; Security › Certificates. Compare its SHA-256 fingerprint with the one above.</div>
 </div>
 <div id="custom-cert-panel" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);{% if _sslmode != 'custom' %}display:none{% endif %}">
 <div id="custom-cert-status" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-bottom:16px">Checking current certificate…</div>
@@ -397,6 +397,7 @@ function renderDnsCheck(box,res,button){
     top.style.cssText='font-size:13px;line-height:1.6;margin-bottom:12px;white-space:pre-wrap';
     if(res.message){top.style.color='var(--red)';top.textContent=button?res.message.replace(/press Retry\.$/,'press '+button+'.'):res.message}
     else if(res.custom_cert){top.style.color='var(--text-dim)';top.textContent='Custom certificate: Caddy does not ask Let\u2019s Encrypt, so your names do not have to point at this server. Names that point to another address (a gateway, WAF or proxy) are fine.'}
+    else if(res.local_ca){top.style.color='var(--text-dim)';top.textContent='This server\u2019s own CA: Caddy asks nobody for its certificates, so a name only has to resolve to this server on the devices that open it. What this server itself resolves is shown for reference.'}
     else{top.style.color='var(--green)';top.textContent=res.relay_ip?'✓ Every name Caddy serves points to this server or its relay ('+res.relay_ip+').':'✓ Every name Caddy serves points to this server ('+(res.server_ip||'IP unknown')+').'}
     box.appendChild(top);
     var grid=document.createElement('div');
@@ -409,6 +410,7 @@ function renderDnsCheck(box,res,button){
             color=h.status==='mismatch'?'var(--yellow)':'var(--text-dim)';
             label=(h.status==='missing'?'— no record':st[0])+' (not used yet)';
         }
+        else if(res.local_ca&&h.status!=='ok'&&h.status!=='local'){color='var(--text-dim)';if(h.status==='missing')label='— no record here';}
         grid.appendChild(_dnsCell(h.host,h.needed?'var(--text-primary)':'var(--text-dim)'));
         grid.appendChild(_dnsCell((h.ips||[]).join(', ')||'—',''));
         var s=_dnsCell(label,color);if(h.error)s.title=h.error;grid.appendChild(s);
