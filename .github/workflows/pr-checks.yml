@@ -8,12 +8,12 @@ name: PR checks
 #   python3 -m pytest -q -n auto --basetemp ~/pytest-tmp tests   (basetemp must not be under /tmp; needs pytest-xdist, see .github/ci/requirements-test.txt)
 on:
   pull_request:
-    branches: [dev, main, claude/dev-next, next]
+    branches: [dev, main, claude/dev-next, next, claude/hotfix-10.5.1]
     types: [opened, synchronize, reopened, ready_for_review]
   # ops #691: also run on the merged tip. Two PRs can each pass alone and break together; only a
   # run on dev (and main) after the merge sees that.
   push:
-    branches: [dev, main, claude/dev-next, next]
+    branches: [dev, main, claude/dev-next, next, claude/hotfix-10.5.1]
 
 concurrency:
   # ops #1189: a newer push to a PR cancels that PR's older run (nobody needs the old result), but a run
@@ -42,7 +42,14 @@ jobs:
         with:
           python-version: '3.9'
       - run: python -I .github/ci/compile_check.py
-      # simulator/ runs in its own python:3.12 container (simulator/Dockerfile).
+      # simulator/ runs in its own python:3.12 container (simulator/Dockerfile), but the pytest job
+      # (Python 3.10) imports simulator/engine. Code the tests import must compile on the test Python:
+      # a 3.12-only f-string here passed this job and failed pytest 24 minutes later (ops #2295, ops #2287).
+      # Same rule as the 3.9 run above, so it fails in seconds, before pytest starts.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.10'
+      - run: python -I .github/ci/compile_check.py --only simulator/
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
