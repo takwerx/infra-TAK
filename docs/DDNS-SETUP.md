@@ -33,6 +33,8 @@ and internal port:
 | TCP | 8554 | RTSP video — only if you deploy MediaMTX or TAK Video Restreamer |
 | TCP | 8322 | MediaMTX RTSPS video — only if you deploy MediaMTX |
 | UDP | 8890 | SRT video — only if you deploy MediaMTX or TAK Video Restreamer |
+| TCP + UDP | 8189 | WebRTC media — only if you deploy MediaMTX (WebRTC over TCP) or CloudTAK Go Live |
+| TCP + UDP | 8190 | WebRTC media, alternate port — only if you deploy CloudTAK Go Live next to a stand-alone MediaMTX |
 | TCP | 8555 | TAK Video Restreamer RTSPS video — only if you deploy it |
 | TCP | 1935 | TAK Video Restreamer RTMP video — only if you deploy it |
 | TCP | 18554 | CloudTAK video RTSP — only if you deploy CloudTAK |

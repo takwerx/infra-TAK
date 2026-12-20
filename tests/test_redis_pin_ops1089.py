@@ -1,4 +1,4 @@
-"""Redis 8.10.3 -> 8.12.0 (ops #1525, earlier 8.10.2 -> 8.10.3 in ops #1089): both pins move together, and the WebODM broker follows on restart.
+"""Redis 8.12.0 -> 8.12.2 (ops #2198; earlier 8.10.3 -> 8.12.0 in ops #1525 and 8.10.2 -> 8.10.3 in ops #1089): both pins move together, and the WebODM broker follows on restart.
 
 Redis is pinned in two places: AUTHENTIK_REDIS_IMAGE (fresh Authentik deploys, and boxes whose
 compose has no redis service) and WEBODM_IMAGES['wo_broker'] (every WebODM box, moved in place by the
@@ -14,7 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 APP = (ROOT / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
 
-REDIS_RELEASE = '8.12.0'
+REDIS_RELEASE = '8.12.2'
 
 
 def _assign(name):
@@ -57,11 +57,11 @@ def test_no_other_redis_pin_is_left_in_app():
     assert tags - {'7.0.10'} == {f'{REDIS_RELEASE}-alpine'}, tags
 
 
-@pytest.mark.parametrize('old_tag', ['8.10.2-alpine', '8.10.3-alpine', '7.0.10'])
+@pytest.mark.parametrize('old_tag', ['8.10.2-alpine', '8.10.3-alpine', '8.12.0-alpine', '8.12.1-alpine', '7.0.10'])
 def test_webodm_broker_on_an_older_pin_moves_to_the_new_one(old_tag):
-    """8.10.3 is what every 10.4.9 and 10.4.10 box holds, 8.10.2 the box from before ops #1089 and
-    7.0.10 the EOL broker WebODM ships. All three go up; the data file of an older redis is read
-    by 8.12.0."""
+    """8.12.0 is what every 10.4.14 and dev box holds, 8.10.3 every 10.4.9 to 10.4.13 box, 8.10.2 the box
+    from before ops #1089 and 7.0.10 the EOL broker WebODM ships. All go up; the data file of an older
+    redis is read by 8.12.2."""
     pin = _pin_function()
     old = (
         "services:\n"

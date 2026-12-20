@@ -5,8 +5,9 @@
 #
 #   tools/relock-mediamtx-editor-requirements.sh      # needs `uv` on PATH (pip install uv, in a scratch venv)
 #
-# The editor runs on the box's system Python (3.9 on RHEL/Rocky 9 up to 3.12+), so the file is resolved for 3.9 and up
-# with markers. Keeps the leading comment block; rewrites everything below it.
+# ops #2214: the editor runs on Python 3.10 or newer on every OS (python3.12 on Rocky/RHEL 9, where the system
+# python3 is 3.9), so the file is resolved for 3.10 and up, with no 3.9 split and no markers for it.
+# Keeps the leading comment block; rewrites everything below it.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -29,10 +30,11 @@ for n in tree.body:
             certifi = ast.literal_eval(n.value)
 if not pins or not certifi:
     sys.exit('could not read _MEDIAMTX_EDITOR_PY_PKGS / _MEDIAMTX_EDITOR_CERTIFI from app.py')
-open(sys.argv[1], 'w').write('\n'.join(pins + [certifi]) + '\n')
+lines = list(pins)
+open(sys.argv[1], 'w').write('\n'.join(lines + [certifi]) + '\n')
 PYEOF
 
 awk '/^#/ {print; next} {exit}' "$REQ" > "$work/req.head"
-uv pip compile "$work/req.in" --universal --python-version 3.9 --generate-hashes --no-header --no-annotate -o "$work/req.body"
+uv pip compile "$work/req.in" --universal --python-version 3.10 --generate-hashes --no-header --no-annotate -o "$work/req.body"
 cat "$work/req.head" "$work/req.body" > "$REQ"
 echo "rewrote $REQ"

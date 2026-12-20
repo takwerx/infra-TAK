@@ -18,7 +18,7 @@ import path from 'node:path';
 import { randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import {
     compile, normalizeFn, ValidationError, rateMs, parseCron, cronMatch, wantsWarm, warmBudgetMb, planEviction,
-    parseLogLines, parseSubnet, inSubnet, KEEPWARM_MS, MAX_CONCURRENT, REPO, hookRoute, HOOK_MAX_BODY, HOOK_SECRET_RE,
+    parseLogLines, newLogLines, logSinceSecs, parseSubnet, inSubnet, KEEPWARM_MS, MAX_CONCURRENT, REPO, hookRoute, HOOK_MAX_BODY, HOOK_SECRET_RE,
     sqsReplay, sqsSnapshot, sqsBytes, SQS_MAX_PER_LAYER, SQS_MAX_DEAD, SQS_MAX_BYTES,
     hookResponse, hookEventHeaders, hookCookie, HOOK_FIXED_HEADERS, sigv4Verify, parseState, serializeState, STATE_FORMAT,
 } from './lib.mjs';
@@ -227,9 +227,13 @@ function post(ip, body, timeoutMs) {
         r.write(body); r.end();
     });
 }
-async function collectLogs(fnName, c, sinceMs, t0) {
-    const r = await broker('logs', { id: c.id, since: Math.floor(sinceMs / 1000) });
-    const lines = parseLogLines(r.logs).slice(-RUN_LOG_MAX_LINES);
+// A warm container keeps its log from run to run, so each run files only the lines after the last
+// ones it filed (`c.logMark`), never the whole second the last run ended in (ops #2127).
+async function collectLogs(fnName, c, t0) {
+    const r = await broker('logs', { id: c.id, since: logSinceSecs(c.logMark) });
+    const got = newLogLines(r.logs, c.logMark);
+    c.logMark = got.mark;
+    const lines = got.lines.slice(-RUN_LOG_MAX_LINES);
     (runs[fnName] ||= []).unshift({ stream: `${new Date(t0).toISOString().slice(0, 10)}/[$LATEST]${c.cname}-${t0}`, ts: t0, lines });
     runs[fnName] = runs[fnName].slice(0, 20);
 }
@@ -273,7 +277,7 @@ async function invokeNow(fnName, payload, type) {
         }
         if (!result && !err) err = new Error('RIE never listened');
     } catch (e) { err = e; }
-    if (c) { try { await collectLogs(fnName, c, cold ? 0 : t0 - 1000, t0); } catch { /* container may be gone */ } }
+    if (c) { try { await collectLogs(fnName, c, t0); } catch { /* container may be gone */ } }
     let fnError = null;
     if (result) { try { const j = JSON.parse(result.toString()); if (j && j.errorType) fnError = `${j.errorType}: ${j.errorMessage}`; } catch { /* non-JSON */ } }
     // a timed-out or failed container is never reused

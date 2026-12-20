@@ -33,6 +33,8 @@ import re
 import shlex
 import types
 
+from tak59_stubs import merge_tak59
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 
@@ -73,6 +75,7 @@ def _load(names, extra=None, consts=()):
     n = {'os': os, 're': re, 'json': json, 'shlex': shlex, 'datetime': datetime.datetime,
          'time': _Time(), '_sudo_wrap': lambda a: a, 'print': lambda *a, **k: None}
     n.update(extra or {})
+    merge_tak59(n)          # 10.5.0 T1/T2 helpers
     for c in consts:
         m = re.search(rf'^{c} = .*?(?=^\S)', APP, re.S | re.M)
         if m:
@@ -207,7 +210,7 @@ def test_the_migration_reaches_the_real_removal_script_on_server_one():
     n = _load(
         ['_tak_artifact_version', 'run_takserver_58_two_server_migration',
          '_split_db_confirm_tak_connected', '_enable_server_one_db_tls',
-         '_tak58_db_tls_expected_and_core_ip'],
+         '_server_one_core_ips', '_tak58_db_tls_expected_and_core_ip'],
         consts=('_TAK_VER_RE',),
         extra={
             'subprocess': types.SimpleNamespace(run=_Run(handler)),

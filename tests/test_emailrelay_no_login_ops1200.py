@@ -142,9 +142,11 @@ def test_tls_does_not_depend_on_the_login(auth):
 
 @pytest.mark.parametrize('auth', [True, False])
 def test_local_access_restriction_is_the_same_with_or_without_a_login(auth):
-    """Nobody else on the network may use the relay: mynetworks stays local plus Docker."""
-    cf = er.render_main_cf_block('h', '25', auth)
-    assert 'mynetworks = 127.0.0.0/8 [::1]/128 172.16.0.0/12' in cf.splitlines()
+    """Nobody else on the network may use the relay: mynetworks stays local plus the Docker
+    networks that exist (ops #2206: never the whole 172.16.0.0/12)."""
+    cf = er.render_main_cf_block('h', '25', auth, networks=['172.18.0.0/16'])
+    assert 'mynetworks = 127.0.0.0/8 [::1]/128 172.18.0.0/16' in cf.splitlines()
+    assert '172.16.0.0/12' not in cf
     assert 'mydestination = $myhostname, localhost.localdomain, localhost' in cf.splitlines()
 
 
@@ -294,9 +296,10 @@ def test_email_relay_ready_in_app_py(relay, expected):
 
 
 def test_portal_email_settings_for_a_no_login_relay_send_no_credentials():
+    """A remote portal still gets the relay itself (GH #1048 sends an on-box portal to Postfix)."""
     ns = {}
     exec(_cut('_portal_email_settings'), ns)
-    got = ns['_portal_email_settings']({'email_relay': {
+    got = ns['_portal_email_settings']({'takportal_deployment': {'target_mode': 'remote'}, 'email_relay': {
         'relay_host': 'relay.example.org', 'relay_port': '25', 'smtp_user': '', 'smtp_pass': '',
         'smtp_auth': False, 'from_addr': FROM, 'from_name': 'TAK'}})
     assert got['EMAIL_ENABLED'] == 'true'

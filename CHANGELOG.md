@@ -4,6 +4,82 @@ All notable changes to infra-TAK, newest first. Each entry opens with a plain-la
 
 Back to the [README](README.md).
 
+## v10.5.1-alpha — 2026-12-18 — The TAK Server 5.9 update now finishes on boxes that moved from PostgreSQL 15 to 18
+
+**Headline: The TAK Server 5.9 update now finishes on boxes that moved from PostgreSQL 15 to 18. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.5.1-alpha))
+
+- TAK Server 5.9 skips its own database setup when the old PostgreSQL 15 files are still on the box, and the update stopped with TAK Server down. The update now runs TAK's database setup itself and checks the result.
+
+## v10.5.0-alpha — 2026-12-18 — TAK Server 5.9 with Java 25, a Santa Tracker for the TAK Simulator, and two-server fixes on Rocky 9
+
+**Headline: TAK Server 5.9 with Java 25 is an opt-in upgrade on the TAK Server page. The TAK Simulator has a Santa Tracker scenario. A two-server TAK Server on Rocky 9 keeps its database certificate. Relay, Go Live and Guard Dog fixes. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.5.0-alpha))
+
+**TAK Server 5.9 and Java 25.**
+- A TAK Server page card upgrades to 5.9, with Repair and Roll back. Update Now never installs 5.9. Roll back works on Rocky and RHEL.
+- Java 25 for 5.9, Java 17 for 5.8 and older. Docker 5.9 builds on Temurin 25. Guard Dog expects Java 25 on 5.9. TAK Server 6.0 is refused.
+- CloudTAK works with TAK Server 5.9-R39.
+
+**TAK Server two-server and database.**
+- A Rocky 9 two-server core keeps its database certificate, also through Rotate CA, so port 8443 comes up.
+- Server One opens its database port for every core address. Database TLS is set up again when Server One changes. Guard Dog repairs any database password.
+
+**TAK Simulator.**
+- Santa Tracker scenario, with chat in its own OPERATION SILENT NIGHT room. Fun channels. Live start sets a timer.
+- Install CloudTAK plugin shows errors and keeps its progress after a refresh. Simulator video plays.
+
+**Relay, CloudTAK and video.**
+- Behind a relay on Ubuntu, the real client address is kept. Go Live, RTMP and RTSP answer from outside. A relay added after install works at once.
+- CloudTAK Go Live releases port 8189 to a stand-alone MediaMTX with WebRTC. CloudTAK Deploy stops on a box with no domain. ETL log lines are filed once (#1059).
+- MediaMTX web editor 2.1.26 on Rocky 9. Remote MediaMTX certificate sync works for a non-root user.
+
+**TAK Portal, Authentik and modules.**
+- TAK Portal on Rocky 9 stays available through a many-user template change (#940). TAK Portal email goes through the server's mail relay (#1048).
+- Authentik no longer restarts in a loop on a slow server (#1101). Guard Dog restarts messaging correctly on Rocky and RHEL. The Brevo 535 error is explained (#1091).
+- MeshRelay Authentik sign-in and directory connection (#954). ATLAS 8449 client certificate check (#1019). Remote Assist 3.5.1 (#1026).
+
+**Security.**
+- Redis 8.12.2. SELinux console policy 2.5 on Rocky 9.
+
+## v10.4.15-alpha — 2026-12-15 — Two-server TAK Server updates and database moves that finish, faster recovery after a reboot, Custom Certificate on a remote MediaMTX, and install hardening
+
+**Headline: Two-server TAK Server updates and database moves finish cleanly, also with a Rocky or RHEL database host. Reboot recovery is faster. Custom Certificate works on a remote MediaMTX host. Installs and second-server deploys no longer use shared temp files. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.4.15-alpha))
+
+**Security.**
+- Install steps check vendor signing keys with the real gpg, use hash-locked pip fallbacks, and keep lock, log and key files private.
+- Second-server deploys and the MediaMTX install use private folders, not fixed `/tmp` names. The Authentik restore script does not follow planted links.
+- Docker TAK Server: other local accounts can no longer write TAK's certificate scripts. Hardened mode also hardens sshd, sudo and cron.
+- A settings save that would drop keys keeps the old file. Node.js below the Dec 9 security release is flagged. MeshRelay v4.16.0.
+- Uploading a certificate warns when ATAK will not trust the 8446 enrollment chain.
+
+**TAK Server two-server and database move.**
+- Two-server update waits until TAK Server has really stopped. A slow last start no longer marks a finished update as failed.
+- Leftover plugin-manager and retention Java processes end after a stop.
+- A database move works with a Rocky or RHEL database host, never leaves TAK Server stopped, and never keeps the old host's password.
+- TAK Server deploy no longer says "did not install" when the package manager finishes a few seconds late.
+- An offboarded or disabled Authentik user loses access on a connected client within minutes.
+
+**Federation Hub.**
+- On a Rocky or RHEL host, deploy stops early with a plain message.
+
+**Guard Dog, boot and network.**
+- Reboot recovery is faster: optional modules start last, and boot waits for the LDAP outpost.
+- Guard Dog mail: DOWN alerts retry until delivered, a mailed leftover entry does not come back as news, and TAK Portal 2.1.8 and 2.1.9 show as security updates.
+- Setup AP rejoins the saved wifi when the hotspot stops. The Network dot checks port 443, not port 53.
+
+**MediaMTX and video.**
+- Custom Certificate works on a remote MediaMTX host, and RTSPS and RTMPS use it.
+- CloudTAK video: an old marker in the MediaMTX config no longer causes a 401.
+
+**Node-RED feeds.**
+- GeoJSON feeds get a source filter and per-class icons (#917).
+- A feed keeps an item's UID when the source renumbers its rows. Feeds reach TAK on Docker TAK and non-root boxes.
+
+**CloudTAK, Caddy and consoles.**
+- CloudTAK Deploy and Update accept up to 14.10.0. Go Live works on a remote CloudTAK host and with a stand-alone MediaMTX; with no domain, it says it needs one.
+- The DNS check shows a name behind a gateway as a front door, not red.
+- The TAK Simulator loads a saved upload over 1 MB again (#986). ATLAS can skip the database backup before Update (#950).
+- Marketplace Uninstall removes the plugin container.
+
 ## v10.4.14-alpha — 2026-12-09 — TAK Server deploys that work with Java 25 on the box, Caddy behind a relay, one Guard Dog mail instead of one an hour, and passwords off the command line
 
 **Headline: TAK Server deploys no longer fail when Java 25 is on the server, and TAK Server 5.9 is refused with a plain message. The Caddy DNS check works behind a relay. Guard Dog sends one mail for a leftover TAK entry, not one every hour. Passwords stay off command lines. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.4.14-alpha))

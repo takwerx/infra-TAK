@@ -401,6 +401,11 @@ EXEC_ALLOW = {
 # the `-o`/`--setopt` hook-command vector) is denied.
 PKGMGR_SUBCMDS = {
     'install', 'remove', 'purge', 'reinstall', 'autoremove', 'erase',
+    # ops #1924: `dnf downgrade -y <older takserver .rpm>` is the RHEL 5.9 Roll back
+    # (_tak59_install_older_package). Same class as `install`: it is also in
+    # _PKG_INSTALL_SUBS, so a local .rpm is staged and signature-checked as root and a
+    # URL must be on the allow-list. Without it an enforcing broker refuses Roll back.
+    'downgrade',
     'update', 'upgrade', 'makecache', 'clean', 'list', 'info', 'check-update',
     'module', 'group', 'mark',
     # `dnf copr enable @caddy/caddy` — enables a COPR repo (RHEL caddy install
@@ -558,6 +563,8 @@ PATH_ALLOW_EXACT = (
     # inherent near-root as writing the unit itself). Exact paths only, NOT the
     # /usr/local/sbin prefix (which stays denied as a root-PATH escalation surface).
     '/usr/local/sbin/tak-console-restart.sh',   # daily console-restart timer
+    '/etc/needrestart/restart.d/takwerx-console.service',  # ops #2079: needrestart gate script (run by
+    '/etc/needrestart/restart.d/takwerx-broker.service',   # needrestart as root in place of `systemctl restart`)
     '/usr/local/sbin/infratak-f2b-notify',       # fail2ban off-box notify hook
     '/usr/local/sbin/infratak-f2b-watch',        # ops #1406: the same script, run by the watch timer
     '/usr/local/sbin/takserver-renew-letsencrypt.sh',  # ops #633: daily LE renewal
@@ -785,6 +792,8 @@ PATH_CLASS = {
     '/usr/bin/caddy': DEST_ASSET,
     '/usr/local/bin/mediamtx': DEST_ASSET,
     '/usr/local/sbin/tak-console-restart.sh': DEST_ASSET,
+    '/etc/needrestart/restart.d/takwerx-console.service': DEST_ASSET,
+    '/etc/needrestart/restart.d/takwerx-broker.service': DEST_ASSET,
     '/usr/local/sbin/infratak-f2b-notify': DEST_ASSET,
     '/usr/local/sbin/infratak-f2b-watch': DEST_ASSET,
     '/usr/local/sbin/takserver-renew-letsencrypt.sh': DEST_ASSET,
@@ -813,6 +822,8 @@ PATH_CLASS_PENDING = {
     '/opt/tak-guarddog/': 'W2 part 2b', '/usr/sbin/ufw': 'W2 part 2',
     '/usr/bin/caddy': 'W2 part 2', '/usr/local/bin/mediamtx': 'W2 part 2',
     '/usr/local/sbin/tak-console-restart.sh': 'W2 part 2',
+    '/etc/needrestart/restart.d/takwerx-console.service': 'W2 part 2',
+    '/etc/needrestart/restart.d/takwerx-broker.service': 'W2 part 2',
     '/usr/local/sbin/infratak-f2b-notify': 'W2 part 2',
     '/usr/local/sbin/infratak-f2b-watch': 'W2 part 2',
     '/usr/local/sbin/takserver-renew-letsencrypt.sh': 'W2 part 2',
@@ -1375,7 +1386,7 @@ def _gd_norm(path):
 # this equal to the code). Root scripts read them as data, never run them. Their
 # content check is W2 part 3.
 _GD_STATE_FILES = frozenset({
-    'server_identifier', 'guarddog.conf', 'known_hosts', 'diskio_email_off',
+    'server_identifier', 'guarddog.conf', 'known_hosts', 'mtx_known_hosts', 'diskio_email_off',
     'authentik_tasklog_purge_last.txt', '.metrics_collector_applied',
 })
 
@@ -2874,7 +2885,7 @@ _PKG_URL_PREFIXES = (
 )
 
 # ops #645 W0 part 2 — package-manager options, repos and local package files.
-_PKG_INSTALL_SUBS = ('install', 'reinstall', 'upgrade', 'localinstall')
+_PKG_INSTALL_SUBS = ('install', 'reinstall', 'upgrade', 'localinstall', 'downgrade')
 # Options the console uses (static scan of app.py/modules + test6/test12 audit logs),
 # plus harmless output/answer switches. Everything else is refused, above all
 # -c/--config, --installroot, --repofrompath, --nogpgcheck, --allow-unauthenticated,
@@ -4931,6 +4942,118 @@ def _do_tak58_upgrade_db(req):
     return _do_tak58_script(req, _TAK58_UPGRADE_DB, 'tak58_upgrade_db')
 
 
+# ── TAK Server Java default (infra-TAK 10.5.0 T1) ───────────────────────────
+# TAK Server 5.9 needs Java 25. Its package scripts, db scripts and SchemaManager run a BARE
+# `java`, so the box-wide `java` alternative must already point at Java 25 when the package
+# installs; with Java 17 as the default the schema step dies (class file version 69) and the
+# installer still prints "Database updated" (ops #1816). Rolling back to 5.8 sets it to 17.
+#
+# The grant is narrow on purpose. A generic `update-alternatives --set java <path>` would let
+# anything that reaches the console point the system java at any file, so it stays off
+# EXEC_ALLOW. This op takes ONE field, a major version from a fixed set, and the broker picks
+# the path itself:
+#   * only a path ALREADY REGISTERED as a `java` alternative by the distro's packages,
+#   * only the distro OpenJDK layout /usr/lib/jvm/java-<major>-openjdk*/bin/java,
+#   * the resolved file must be root-owned, not group/world-writable, a regular file, and
+#     under /usr/lib/jvm/,
+#   * and it must report that major in `java -version` before it is made the default.
+_TAK_JAVA_MAJORS = (17, 25)
+_JVM_ROOT = '/usr/lib/jvm/'
+
+
+def _tak_java_family():
+    return 'debian' if os.path.exists('/etc/debian_version') else 'rhel'
+
+
+def _tak_java_registered():
+    """Paths registered as `java` alternatives on this box (read-only query)."""
+    if _tak_java_family() == 'debian':
+        tool = shutil.which('update-alternatives', path=BROKER_TRUSTED_PATH)
+        argv = [tool, '--list', 'java'] if tool else None
+    else:
+        tool = shutil.which('alternatives', path=BROKER_TRUSTED_PATH)
+        argv = [tool, '--display', 'java'] if tool else None
+    if not argv:
+        return []
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    except Exception:
+        return []
+    out = []
+    for line in (r.stdout or '').splitlines():
+        tok = line.strip().split(' ', 1)[0] if line.strip().startswith('/') else ''
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _tak_java_major_of(jbin):
+    try:
+        r = subprocess.run([jbin, '-version'], capture_output=True, text=True, timeout=30,
+                           env={'PATH': BROKER_TRUSTED_PATH})
+    except Exception:
+        return None
+    m = re.search(r'version "(\d+)', (r.stderr or '') + (r.stdout or ''))
+    return int(m.group(1)) if m else None
+
+
+def _tak_java_pick(major):
+    """The registered distro OpenJDK `java` for this major that is safe to make the default,
+    or (None, why)."""
+    pat = re.compile(r'^/usr/lib/jvm/java-%d-openjdk[^/]*/(?:jre/)?bin/java$' % major)
+    why = f'no Java {major} is registered as a java alternative (is its package installed?)'
+    for path in _tak_java_registered():
+        if not pat.match(path):
+            continue
+        real = os.path.realpath(path)
+        if not real.startswith(_JVM_ROOT):
+            why = f'{path} resolves outside {_JVM_ROOT}'
+            continue
+        try:
+            st = os.lstat(real)
+        except OSError:
+            why = f'{path} does not exist'
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            why = f'{real} is not a root-owned, non-writable regular file'
+            continue
+        if _tak_java_major_of(real) != major:
+            why = f'{real} does not report Java {major}'
+            continue
+        return path, ''
+    return None, why
+
+
+def _check_tak_java_default(req):
+    extra = set(req) - {'op', 'major', 'timeout'}
+    if extra:
+        raise Denied('tak_java_default: unexpected fields: ' + ', '.join(sorted(extra)))
+    major = req.get('major')
+    if isinstance(major, bool) or not isinstance(major, int) or major not in _TAK_JAVA_MAJORS:
+        raise Denied(f'tak_java_default: major must be one of {_TAK_JAVA_MAJORS}: {major!r}')
+    return True
+
+
+def _do_tak_java_default(req):
+    _check_tak_java_default(req)
+    major = req['major']
+    path, why = _tak_java_pick(major)
+    if not path:
+        return {'ok': False, 'error': why}
+    tool = shutil.which('update-alternatives' if _tak_java_family() == 'debian' else 'alternatives',
+                        path=BROKER_TRUSTED_PATH)
+    if not tool:
+        return {'ok': False, 'error': 'alternatives tool not found on trusted PATH'}
+    try:
+        r = subprocess.run([tool, '--set', 'java', path], capture_output=True, text=True, timeout=60)
+    except Exception as e:
+        return {'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}
+    if r.returncode != 0:
+        return {'ok': False, 'error': ((r.stderr or r.stdout) or '').strip()[:300],
+                'returncode': r.returncode}
+    return {'ok': True, 'path': path, 'returncode': 0}
+
+
 def _do_tak58_setup_db(req):
     return _do_tak58_script(req, _TAK58_SETUP_DB, 'tak58_setup_db')
 
@@ -6561,6 +6684,9 @@ def _do_java_cacerts_sync(req):
 CERTIFI_EDITOR_DIR = '/opt/mediamtx-webeditor'
 CERTIFI_EDITOR_USER = 'takwerx'          # mediamtx-webeditor.service User=
 CERTIFI_PYTHON = '/usr/bin/python3'      # and its ExecStart interpreter
+# ops #2214: on Rocky/RHEL 9 the editor's ExecStart interpreter is python3.12 (system python3 is 3.9). Its
+# pip site is a different one, so it gets the same look. Skipped quietly where it is not installed.
+CERTIFI_PYTHON_EXTRA = ('/usr/bin/python3.12',)
 CERTIFI_ROOT_PIP_PREFIX = '/usr/local/'  # where root's `pip3 install` puts packages
 # sha256 of the root's DER SubjectPublicKeyInfo. Add the next distrusted root here.
 CERTIFI_DISTRUSTED_SPKI = {
@@ -6624,12 +6750,18 @@ def _bundle_distrusted(path):
     return found
 
 
-def _certifi_runner(user):
+def _certifi_runner(user, py=None):
     """(argv prefix, python flags, env, home) to run CERTIFI_PYTHON as `user` (None: root),
     or None. Root runs -I: pip's root installs go to /usr/local, never /root/.local. The
-    editor user runs -E only, because the service runs without -I and its user site counts."""
+    editor user runs -E only, because the service runs without -I and its user site counts.
+
+    ops #2214: Rocky/RHEL's python3.12 adds /usr/local/lib/python3.12/site-packages only
+    when the user site is on (measured on Rocky 9, 2026-12-15: -I and -s both drop it), so
+    root's -I would never see the certifi that root's pip put there. For those interpreters
+    root runs -E -P: no environment, no cwd on the path, and /usr/local stays."""
     if user is None:
-        return [], ['-I'], dict(_CERTIFI_ENV, HOME='/root'), None
+        flags = ['-E', '-P'] if py in CERTIFI_PYTHON_EXTRA else ['-I']
+        return [], flags, dict(_CERTIFI_ENV, HOME='/root'), None
     try:
         home = pwd.getpwnam(user).pw_dir
     except KeyError:
@@ -6641,15 +6773,15 @@ def _certifi_runner(user):
             dict(_CERTIFI_ENV, HOME=home, USER=user, LOGNAME=user), home)
 
 
-def _certifi_view(user):
+def _certifi_view(user, py=None):
     """What `user`'s python3 loads: {'where', 'pip', 'distrusted'}; {} for no certifi or a
     distro one; None when it could not be asked."""
-    run = _certifi_runner(user)
+    run = _certifi_runner(user, py)
     if run is None:
         return None
     prefix, flags, env, home = run
     try:
-        r = subprocess.run(prefix + [CERTIFI_PYTHON] + flags + ['-c', _CERTIFI_WHERE],
+        r = subprocess.run(prefix + [py or CERTIFI_PYTHON] + flags + ['-c', _CERTIFI_WHERE],
                            capture_output=True, text=True, encoding='utf-8', errors='replace',
                            timeout=60, env=env, cwd='/')
     except (OSError, subprocess.TimeoutExpired):
@@ -6667,10 +6799,10 @@ def _certifi_view(user):
     return {'where': where, 'pip': pip_copy, 'distrusted': _bundle_distrusted(where) or []}
 
 
-def _certifi_pip_upgrade(user):
+def _certifi_pip_upgrade(user, py=None):
     """(ok, output tail) of `python3 -m pip install -U certifi` as `user` (None: root)."""
-    prefix, flags, env, _home = _certifi_runner(user)
-    argv = (prefix + [CERTIFI_PYTHON] + flags +
+    prefix, flags, env, _home = _certifi_runner(user, py)
+    argv = (prefix + [py or CERTIFI_PYTHON] + flags +
             ['-m', 'pip', 'install', '--upgrade', '--only-binary', ':all:',
              '--timeout', '30', '--retries', '2'] + ([] if user is None else ['--user']) +
             ['certifi'])
@@ -6714,23 +6846,32 @@ def _do_certifi_upgrade(req):
     except KeyError:
         pass
     upgraded, still, errors = [], [], []
-    for user in users:                            # root first: the editor may share its copy
-        label = user or 'root'
-        before = _certifi_view(user)
-        if not before or not before['distrusted']:
+    pythons = [CERTIFI_PYTHON]
+    for extra in CERTIFI_PYTHON_EXTRA:               # ops #2214: only a root-owned file that is there
+        try:
+            xst = os.stat(extra)
+        except OSError:
             continue
-        if not before['pip']:
-            still.append({'user': label, 'path': before['where'], 'roots': before['distrusted']})
-            continue
-        ok, out = _certifi_pip_upgrade(user)
-        after = _certifi_view(user) or {}
-        left = after.get('distrusted') or []
-        if left or after.get('where') is None:
-            still.append({'user': label, 'path': after.get('where') or before['where'],
-                          'roots': left or before['distrusted']})
-            errors.append(f'{label}: ' + (out if not ok else 'certifi still holds ' + ', '.join(left)))
-        else:
-            upgraded.append({'user': label, 'path': before['where'], 'removed': before['distrusted']})
+        if stat.S_ISREG(xst.st_mode) and xst.st_uid == 0 and not (xst.st_mode & 0o022):
+            pythons.append(extra)
+    for py in pythons:
+        for user in users:                            # root first: the editor may share its copy
+            label = user or 'root'
+            before = _certifi_view(user, py)
+            if not before or not before['distrusted']:
+                continue
+            if not before['pip']:
+                still.append({'user': label, 'path': before['where'], 'roots': before['distrusted']})
+                continue
+            ok, out = _certifi_pip_upgrade(user, py)
+            after = _certifi_view(user, py) or {}
+            left = after.get('distrusted') or []
+            if left or after.get('where') is None:
+                still.append({'user': label, 'path': after.get('where') or before['where'],
+                              'roots': left or before['distrusted']})
+                errors.append(f'{label}: ' + (out if not ok else 'certifi still holds ' + ', '.join(left)))
+            else:
+                upgraded.append({'user': label, 'path': before['where'], 'removed': before['distrusted']})
     return {'ok': not errors, 'upgraded': upgraded, 'still_stale': still,
             **({'error': '; '.join(errors)[-600:]} if errors else {})}
 
@@ -7793,6 +7934,10 @@ ACCESS_SUDO_LINES = (
     'Defaults logfile="%s"' % ACCESS_SUDO_LOG,
     'Defaults timestamp_timeout=5',
 )
+# sudo-rs (Ubuntu 25.10 and later, ops #2052) has no `logfile` setting: visudo refuses the file
+# ("unknown setting: 'logfile'"), so Hardened could never be turned on. It logs to the system log
+# only. On sudo-rs the file carries the timeout line alone, and no sudo log or logrotate file is made.
+ACCESS_SUDO_LINES_RS = tuple(ln for ln in ACCESS_SUDO_LINES if not ln.startswith('Defaults logfile'))
 ACCESS_CRON = (('/etc/cron.d', 0o700), ('/etc/cron.daily', 0o700), ('/etc/cron.hourly', 0o700),
                ('/etc/cron.monthly', 0o700), ('/etc/cron.weekly', 0o700), ('/etc/crontab', 0o600))
 _ACCESS_LOCK = threading.Lock()
@@ -7808,9 +7953,24 @@ def _access_sshd_text():
             + ''.join('%s %s\n' % kv for kv in ACCESS_SSHD_LINES))
 
 
+def _access_sudo_is_rs():
+    """True when `sudo` or `visudo` is the Rust rewrite (sudo-rs). Either one counts: visudo checks the
+    file but sudo reads it, and a classic visudo accepts `logfile` that sudo-rs then cannot read."""
+    for name in ('sudo', 'visudo'):
+        for path in _sudoers_safe_binaries(name)[:1]:
+            try:
+                rc, out = _access_run([path, '--version'], timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if rc == 0 and '-rs' in out.split('\n', 1)[0].lower():
+                return True
+    return False
+
+
 def _access_sudo_text():
+    lines = ACCESS_SUDO_LINES_RS if _access_sudo_is_rs() else ACCESS_SUDO_LINES
     return ('# Written by infra-TAK (ops #1103, Hardened posture). Turn Hardened off in the\n'
-            '# console to remove this file.\n' + '\n'.join(ACCESS_SUDO_LINES) + '\n')
+            '# console to remove this file.\n' + '\n'.join(lines) + '\n')
 
 
 def _access_logrotate_text():
@@ -8132,10 +8292,13 @@ def _access_apply_sudo(notes, skips):
         notes.append('no visudo or no /etc/sudoers.d: sudo not changed')
         skips.append('sudo')
         return ''
-    if not _access_sudo_log_ok():
+    rs = _access_sudo_is_rs()
+    if not rs and not _access_sudo_log_ok():
         notes.append(f'{ACCESS_SUDO_LOG} is not a plain file root owns: sudo not changed')
         skips.append('sudo')
         return ''
+    if rs:
+        notes.append('sudo-rs has no log file setting: password timeout set, no /var/log/sudo.log')
     # A name with a dot is not read by sudo, so the file is checked before sudo can see it.
     new = ACCESS_SUDOERS + '.new'
     _write_root_file(new, _access_sudo_text().encode(), 0o440)
@@ -8150,7 +8313,7 @@ def _access_apply_sudo(notes, skips):
         _access_remove(ACCESS_SUDOERS)
         return 'visudo -c failed after the sudo drop-in went in (removed): ' + out[-300:]
     _access_restorecon(ACCESS_SUDOERS)
-    if os.path.isdir(os.path.dirname(ACCESS_LOGROTATE)):
+    if not rs and os.path.isdir(os.path.dirname(ACCESS_LOGROTATE)):
         _write_root_file(ACCESS_LOGROTATE, _access_logrotate_text().encode(), 0o644)
         _access_restorecon(ACCESS_LOGROTATE)
     return ''
@@ -10487,6 +10650,8 @@ def _evaluate(req):
             _check_tak58_upgrade_db(req)
         elif op == 'tak58_setup_db':
             _check_tak58_setup_db(req)
+        elif op == 'tak_java_default':
+            _check_tak_java_default(req)    # 10.5.0 T1
         elif op == 'java_cacerts_sync':
             _check_java_cacerts_sync(req)
         elif op == 'certifi_upgrade':
@@ -10629,7 +10794,7 @@ def _dispatch(req, peer):
         verdict, reason = _evaluate(inner)
         return {'ok': True, 'verdict': verdict, 'reason': reason, 'enforce': ENFORCE}
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
-              'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'java_cacerts_sync', 'certifi_upgrade',
+              'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
               'access_harden', 'wazuh_agent', 'wazuh_server'):
         verdict, reason = _evaluate(req)
@@ -10659,6 +10824,8 @@ def _dispatch(req, peer):
             summary = _TAK58_UPGRADE_DB
         elif op == 'tak58_setup_db':
             summary = _TAK58_SETUP_DB
+        elif op == 'tak_java_default':
+            summary = f"java -> {str(req.get('major'))[:8]}"
         elif op == 'gd_render':
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]} keys={','.join(sorted(map(str, req.get('values') or {})))[:200]}"
         elif op == 'gd_remove':
@@ -10702,6 +10869,8 @@ def _dispatch(req, peer):
             return _do_tak58_upgrade_db(req)
         if op == 'tak58_setup_db':
             return _do_tak58_setup_db(req)
+        if op == 'tak_java_default':
+            return _do_tak_java_default(req)
         if op == 'java_cacerts_sync':
             return _do_java_cacerts_sync(req)
         if op == 'certifi_upgrade':
