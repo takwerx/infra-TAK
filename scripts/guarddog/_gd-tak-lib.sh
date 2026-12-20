@@ -965,7 +965,7 @@ gd_dead_shim_ids() {
   printf '%s\n' "$1" | sed -n 's#.*stale containerd task object.*/moby/\([0-9a-f]\{64\}\)/log\.json: no such file or directory.*#\1#p' | sort -u
 }
 gd_heal_dead_shim() {
-  local _id="$1" _dir _run _p _cmd _pids="" _n=0 _pid _i
+  local _id="$1" _dir _run _p _cmd _a0 _pids="" _n=0 _pid _i
   [[ "$_id" =~ ^[0-9a-f]{64}$ ]] || { echo "dead-shim | left alone: not a container id"; return 1; }
   _dir="$_GD_CTR_TASK_DIR/$_id"
   if [ -e "$_dir" ] || [ -L "$_dir" ]; then
@@ -980,10 +980,13 @@ gd_heal_dead_shim() {
   fi
   for _p in $(pgrep -f -- "-id ${_id}( |\$)" 2>/dev/null); do
     [[ "$_p" =~ ^[0-9]+$ ]] || continue
-    _cmd="$(tr '\0' ' ' < "$_GD_PROC/$_p/cmdline" 2>/dev/null) "
-    case "$_cmd" in
-      *containerd-shim-*" -namespace moby "*" -id ${_id} "*) _pids="$_p"; _n=$((_n + 1)) ;;
-    esac
+    # Each flag is matched alone: in the real command line "moby" and "-id" share ONE space, so a single
+    # pattern with both flags (each padded with spaces) can never match.
+    _cmd=" $(tr '\0' ' ' < "$_GD_PROC/$_p/cmdline" 2>/dev/null) "
+    _a0="${_cmd# }"; _a0="${_a0%% *}"; _a0="${_a0##*/}"
+    if [[ "$_a0" == containerd-shim-* && "$_cmd" == *" -namespace moby "* && "$_cmd" == *" -id ${_id} "* ]]; then
+      _pids="$_p"; _n=$((_n + 1))
+    fi
   done
   if [ "$_n" -ne 1 ]; then
     echo "dead-shim | left alone: found $_n containerd shim(s) for ${_id:0:12}, need exactly one"; return 1
