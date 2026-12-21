@@ -73868,12 +73868,13 @@ def _parse_postqueue(out, from_addr=''):
     parenthesised line under each queue entry; an empty queue says so on one line.
     ops #2235 (GH #1091): a message keeps the From address it was queued with. When the user
     has since changed the From address, a "sender refused" reason on a message queued with the
-    OLD address is history, not the current problem: leave it out (the message stays counted)."""
+    OLD address is history, not the current problem: leave it out, and do not count that message
+    (a Retry cannot send it, and the banner must not stay red over it)."""
     out = out or ''
     if 'Mail queue is empty' in out:
         return 0, []
     fa = (from_addr or '').strip().lower()
-    reasons, sender = [], ''
+    reasons, sender, old = [], '', 0
     for l in out.splitlines():
         h = re.match(r'^[0-9A-Za-z]{6,}[*!]?\s+\d+\s+\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+(\S+)\s*$', l)
         if h:
@@ -73881,12 +73882,13 @@ def _parse_postqueue(out, from_addr=''):
         elif l.strip().startswith('('):
             r = l.strip().strip('()')
             if fa and '@' in sender and sender != fa and _RELAY_SENDER_RE.search(r):
+                old += 1
                 continue
             reasons.append(r)
     m = re.search(r'--\s*[\d.]+\s*\w*bytes? in (\d+) Requests?', out, re.I)
     count = int(m.group(1)) if m else len(re.findall(
         r'^[0-9A-Za-z]{6,}[*!]?\s+\d+\s', out, re.M))
-    return count, reasons
+    return max(0, count - old), reasons
 
 
 def _email_relay_problem(configured, postfix_state, queued, reasons, provider='', from_addr=''):

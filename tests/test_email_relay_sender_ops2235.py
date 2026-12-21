@@ -142,11 +142,22 @@ def _parse(queue, from_addr):
     return n['_parse_postqueue'](queue, from_addr)
 
 
+def _problem_with_from(queue, from_addr):
+    n = {'re': re}
+    exec(CONSTS, n)
+    exec(_cut('_parse_postqueue'), n)
+    exec(_cut('_email_relay_problem'), n)
+    count, reasons = n['_parse_postqueue'](queue, from_addr)
+    return n['_email_relay_problem'](True, 'active', count, reasons, 'brevo', from_addr)
+
+
 def test_mail_stuck_with_the_old_from_address_is_history_after_the_address_is_fixed():
     # Box proof (ops #2235): Postfix keeps retrying old mail with its old sender, so the red
     # banner and the test email must not blame the NEW (accepted) From address for it.
     count, reasons = _parse(BREVO_INVALID_FROM, 'nonreply@cmftak.com')
-    assert count == 1 and reasons == []
+    assert count == 0 and reasons == []
+    # the reporter had 11 such messages: after the fix the banner must be clear, not "piling up"
+    assert _problem_with_from(_queue('host x[1.2.3.4] said: 451 4.0.0 Invalid from', n=11), 'nonreply@cmftak.com') is None
 
 
 def test_mail_stuck_with_the_current_from_address_still_counts():
