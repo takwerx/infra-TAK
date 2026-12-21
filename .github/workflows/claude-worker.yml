@@ -14,15 +14,15 @@ on:
   pull_request_review_comment:
     types: [created]
 
-concurrency:
-  group: claude-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: false
-
 jobs:
   claude:
     if: github.event_name != 'workflow_dispatch' && contains(github.event.comment.body, '@claude') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && !(github.event.comment.user.login == 'takwerx' && contains(github.event.comment.body, 'ship it'))
     runs-on: [self-hosted, macOS, tak-worker]
     timeout-minutes: 120
+    # Run queue: one for each issue or pull request, set on the job (not on the workflow).
+    concurrency:
+      group: claude-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
@@ -68,6 +68,9 @@ jobs:
   ship:
     if: github.event_name == 'issue_comment' && github.event.comment.user.login == 'takwerx' && contains(github.event.comment.body, 'ship it')
     runs-on: ubuntu-latest
+    concurrency:
+      group: ship-${{ github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write

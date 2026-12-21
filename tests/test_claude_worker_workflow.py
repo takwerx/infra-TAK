@@ -13,7 +13,8 @@ What it holds:
     from the branch claude/issue-N in this repository, and it merges the commit it saw;
   * a comment on the pull request itself merges that pull request when its branch is in this repository;
   * the comment must be only the two words;
-  * the worker job starts only for a comment by an owner, member or collaborator.
+  * the worker job starts only for a comment by an owner, member or collaborator;
+  * the run queues are set on the jobs: none on the workflow, one on the worker job, its own on the ship job.
 """
 import json
 import os
@@ -285,6 +286,46 @@ class WorkerJob(unittest.TestCase):
         roles = set(json.loads('[' + checks[0].group(1) + ']'))
         self.assertTrue(roles, 'the list of roles is empty')
         self.assertLessEqual(roles, {'OWNER', 'MEMBER', 'COLLABORATOR'})
+
+
+def _concurrency(job):
+    """The `concurrency:` block of one job as a dict (group, cancel-in-progress), or None."""
+    m = re.search(r'(?m)^    concurrency:[ \t]*\n((?:      \S.*\n)+)', job)
+    if not m:
+        return None
+    block = {}
+    for line in m.group(1).splitlines():
+        key, _, value = line.strip().partition(':')
+        block[key] = value.strip()
+    return block
+
+
+class RunQueues(unittest.TestCase):
+    def test_no_queue_on_the_workflow(self):
+        self.assertIsNone(re.search(r'(?m)^concurrency:', WORKFLOW.read_text(encoding='utf-8')),
+                          'set the run queue on the jobs, not on the workflow')
+
+    def test_worker_job_has_one_queue_for_each_issue_or_pull_request(self):
+        queue = _concurrency(_job('claude'))
+        self.assertIsNotNone(queue, 'the worker job has no concurrency block')
+        self.assertEqual(queue.get('group'),
+                         'claude-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}')
+        self.assertEqual(queue.get('cancel-in-progress'), 'false')
+
+    def test_ship_job_has_its_own_queue(self):
+        queue = _concurrency(_job('ship'))
+        self.assertIsNotNone(queue, 'the ship job has no concurrency block')
+        self.assertEqual(queue.get('group'), 'ship-${{ github.event.issue.number }}')
+        self.assertEqual(queue.get('cancel-in-progress'), 'false')
+        self.assertNotEqual(queue.get('group'), _concurrency(_job('claude')).get('group'))
+
+    def test_no_other_job_has_a_queue(self):
+        text = WORKFLOW.read_text(encoding='utf-8')
+        jobs = re.findall(r'(?m)^  ([A-Za-z0-9_-]+):[ \t]*$', text.split('\njobs:\n', 1)[1])
+        self.assertEqual(sorted(jobs), sorted(set(jobs)))
+        for name in jobs:
+            if name not in ('claude', 'ship'):
+                self.assertIsNone(_concurrency(_job(name)), 'job %s has a concurrency block' % name)
 
 
 if __name__ == '__main__':
