@@ -246,11 +246,15 @@ def test_chmod_and_chown_refuse_what_they_cannot_check(tree):
     for argv in (['chmod', '-w,o+w', f],                    # a mode that looks like an option
                  ['chown', '--reference=/etc/hostname', f],
                  ['chown', '-L', '-R', ME, root / 'certs'],
+                 ['chmod', '644', '--', '-odd-name'],            # relative to the folder
                  ['chmod', '644', str(root) + '/certs/../CoreConfig.xml'],
                  ['chmod', '644', str(root) + '/../outside/target'],
                  ['chmod', '644', '../outside/target']):
-        with pytest.raises(B.Denied):
+        try:
             _exec(argv, cwd=root)
+        except B.Denied:
+            continue
+        pytest.fail('not refused: %r' % (argv,))
     assert _untouched(out) and _stat.S_IMODE(f.stat().st_mode) & 0o002 == 0
 
 

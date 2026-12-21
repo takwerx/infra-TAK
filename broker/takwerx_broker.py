@@ -4753,28 +4753,36 @@ def _tak_tree_operands(base, argv, cwd):
     chmod or tee argv that is below TAK_TREE_ROOT. Raises Denied for an operand
     there that cannot be handled without a risk ('..', an option that is not known)."""
     base_cwd = cwd if (cwd and isinstance(cwd, str) and cwd.startswith('/')) else '/'
-    skip_first = base in ('chmod', 'chown')
+    first_word = base in ('chmod', 'chown')      # the mode or the owner
     known = _COREUTIL_FLAGS.get(base) or set()
-    odd, out = None, []
+    odd, out, first_below, plain = None, [], False, False
     for i, a in enumerate(argv[1:], 1):
         if not isinstance(a, str):
             return []
-        if a.startswith('-'):
-            if a != '--' and a not in known and not (base == 'chown' and a.startswith('--from=')):
+        if a.startswith('-') and not plain:
+            if a == '--':
+                plain = True
+            elif a not in known and not (base == 'chown' and a.startswith('--from=')):
                 odd = a
-            continue
-        if skip_first:
-            skip_first = False
             continue
         target = a if a.startswith('/') else os.path.join(base_cwd, a)
         raw = '/' + target.lstrip('/')
         p = _tak_tree_norm(target)
         dotdot = '..' in target.split('/')
-        if _tak_tree_parts(p) or (dotdot and _tak_tree_parts(raw)):
+        below = bool(_tak_tree_parts(p) or (dotdot and _tak_tree_parts(raw)))
+        if first_word:
+            # With an option that is not known (a mode such as -w, --reference=)
+            # the tool takes this word as a path, so remember where it points.
+            first_word = False
+            first_below = below
+            continue
+        if below:
             if dotdot:
                 raise Denied(f'{base}: ".." in a path below {TAK_TREE_ROOT}: {a}')
+            if a.startswith('-'):
+                raise Denied(f'{base}: name not allowed below {TAK_TREE_ROOT}: {a}')
             out.append((i, p))
-    if out and odd is not None:
+    if odd is not None and (out or first_below):
         raise Denied(f'{base}: option not allowed for a path below {TAK_TREE_ROOT}: {odd}')
     return out
 
