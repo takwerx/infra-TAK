@@ -179,10 +179,12 @@ def test_failed_swap_from_the_shipped_pin_rolls_back_to_it(tmp_path):
     assert settings['authentik_pgbouncer']['image_last_outcome'] == 'rolled-back'
 
 
-def test_pin_adds_no_published_port_and_no_auth_query_or_hba_settings():
+def test_pin_adds_no_published_port_and_no_new_auth_settings():
     # ops #2483 reach check: the sidecar the console writes has no `ports:` key, so only
-    # containers on the Authentik compose network reach it, and it sets no auth_query,
-    # auth_hba_file or auth_user (the PgBouncer 1.26.2 auth_query and hba fixes do not reach us).
+    # containers on the Authentik compose network reach it. The console sets no AUTH_QUERY,
+    # AUTH_HBA_FILE, AUTH_USER or LISTEN_ADDR itself. The edoburu image still writes
+    # auth_user=authentik into pgbouncer.ini (seen on 4 boxes), so the PgBouncer 1.26.2
+    # auth_query fixes DO apply; the bump covers them (the reach is the compose network only).
     src = _src('_ensure_authentik_pgbouncer')
     block = re.search(r"services_root\['pgbouncer'\] = \{.*?\n        \}\n", src, re.S).group(0)
     assert "'ports'" not in block
