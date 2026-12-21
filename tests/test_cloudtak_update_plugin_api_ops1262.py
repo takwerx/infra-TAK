@@ -31,6 +31,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -51,12 +52,12 @@ def _src(name):
 
 def _load(**extra):
     consts = ('_CT_IMPORT_RE', '_CT_NPM_NAME_RE', '_CT_NODE_BUILTINS', '_CT_API_SKIP_DIRS',
-              '_CT_MODULE_MISSING_RE')
+              '_CT_MODULE_MISSING_RE', '_CT_REPLAY_V1_FILE_RE')
     funcs = ('_cloudtak_api_plugin_missing_packages', '_cloudtak_api_plugin_preflight',
              '_cloudtak_api_stability_watch', '_cloudtak_web_dir', '_cloudtak_plugins_dir',
-             '_cloudtak_lint_files_from_plugins')
+             '_cloudtak_lint_files_from_plugins', '_cloudtak_marketplace_owner_of_api_files')
     src = '\n\n'.join(_src(n) for n in consts + funcs)
-    ns = {'os': os, 're': re, 'json': json, 'subprocess': subprocess,
+    ns = {'os': os, 're': re, 'json': json, 'subprocess': subprocess, 'shlex': shlex,
           'time': type('T', (), {'sleep': staticmethod(lambda s: None)})}
     ns.update(extra)
     exec(compile(src, 'app.py', 'exec'), ns)
@@ -125,9 +126,12 @@ def test_preflight_refuses_and_names_the_plugin_the_package_and_the_way_out(tmp_
     ok = _ns()['_cloudtak_api_plugin_preflight'](str(ct), log.append, 'v14.1.1')
     text = '\n'.join(log)
     assert ok is False
-    assert 'replay needs the npm package csv-stringify' in text, text
+    assert 'Replay needs the npm package csv-stringify' in text, text
     assert 'CloudTAK v14.1.1 no longer includes' in text, text
-    assert 'uninstall replay' in text and 'then press Update again' in text, text
+    # ops #2415 (box test, Dec 21, 2026): Replay v1 gets its own 3 steps. The Marketplace copy is
+    # not there in this tree, so step 1 clones Replay v1.5.2 first. Details: the ops2415 test.
+    assert 'install.sh' in text and '--remove --no-build' in text and 'Press CloudTAK Update again' in text, text
+    assert 'press Update on Replay' in text, text
 
 
 def test_preflight_passes_when_the_new_api_still_has_the_package(tmp_path):
