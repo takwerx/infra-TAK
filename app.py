@@ -50469,6 +50469,13 @@ def _caddy_save_first_copy(prev_text):
         return False
 
 
+# ops #2510: what the console password page (templates/login.html) loads. These skip
+# Authentik's forward_auth together with /login*, because a signed-out browser has no session
+# to send. Keep this list to the page's own files: fonts.css and its font files, and the
+# logo (LOGIN_LOGO_FILENAME). Never widen it to all of /static.
+_CONSOLE_LOGIN_PUBLIC_PATHS = ('/login*', '/static/fonts/*', '/static/takwerx-logo.png')
+
+
 def generate_caddyfile(settings=None):
     """Generate Caddyfile based on current settings and deployed services.
     Each service gets its own domain (customizable per-service, defaults to subdomain of base FQDN)."""
@@ -50642,7 +50649,11 @@ def generate_caddyfile(settings=None):
         # shared-password page is no longer a network ingress — SSO+MFA only.
         # Standard posture keeps it so password login works without Authentik.
         if not _w1_console_locked():
-            lines.append(f"    route /login* {{")
+            # ops #2510: the password page's own fonts and logo ride the same bypass.
+            # Without it Caddy sent them to the Authentik sign-in (302) and the page
+            # showed a broken logo and a fallback font. Exact paths, not all of /static.
+            lines.append(f"    @console_login_public path {' '.join(_CONSOLE_LOGIN_PUBLIC_PATHS)}")
+            lines.append(f"    route @console_login_public {{")
             _emit_ak_header_strip("        ")
             lines.append(f"        reverse_proxy 127.0.0.1:5001 {{")
             lines.append(f"            transport http {{")
