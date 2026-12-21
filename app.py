@@ -74,7 +74,7 @@ if __name__ == '__main__':
 
 from flask import (Flask, render_template, request, jsonify,
     redirect, url_for, session, send_from_directory, make_response,
-    g, has_request_context)
+    g, has_request_context, template_rendered)
 # GH #137: the werkzeug pair is wrapped below (verify_password / hash_password, next to
 # load_auth) and the plain names re-bound to the wrappers, so every existing
 # check_password_hash() call site gets the fail-closed check without being touched.
@@ -99,6 +99,7 @@ import modules as mod_registry
 from modules import atlas_access as _atlas_access
 from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branch
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
+from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
@@ -2400,6 +2401,20 @@ def ensure_sso_session_current():
         session.clear()
 
 
+# ops #897 (4b): pages whose script-src drops 'unsafe-inline'. A response gets the
+# strict policy only when every template it rendered is in this set; anything else
+# (other pages, JSON, redirects, a page built from a string) keeps the old policy.
+# A template joins only with no inline <script>, no on*= handler, no javascript: URL
+# and no extends/include (tests/test_console_csp_strict_login_ops897.py checks it).
+_CSP_STRICT_TEMPLATES = frozenset({'login.html'})
+
+
+@template_rendered.connect_via(app)
+def _note_rendered_template(sender, template, context, **extra):
+    """Record each top-level template a response renders, for apply_security_headers."""
+    g.setdefault('_rendered_templates', []).append(template.name)
+
+
 @app.after_request
 def apply_security_headers(response):
     """Baseline browser hardening headers with compatibility for current inline-heavy UI."""
@@ -2414,9 +2429,13 @@ def apply_security_headers(response):
     # ops #897: script-src lost `https:`. No console page loads a script from another
     # host (tests/test_console_csp_script_src_ops897.py keeps it so), and with `https:`
     # a script injected into a page could load a second script from anywhere.
+    # ops #897 (4b): pages in _CSP_STRICT_TEMPLATES run no inline script at all.
+    rendered = g.get('_rendered_templates') or []
+    strict = bool(rendered) and all(name in _CSP_STRICT_TEMPLATES for name in rendered)
+    script_src = "'self'" if strict else "'self' 'unsafe-inline'"
     csp = (
         "default-src 'self' https: data: blob:; "
-        "script-src 'self' 'unsafe-inline'; "
+        f"script-src {script_src}; "
         "style-src 'self' 'unsafe-inline' https:; "
         "img-src 'self' data: https:; "
         "font-src 'self' data: https:; "
@@ -7623,6 +7642,26 @@ def _gd_alert_bar(settings):
             'html': body}
 
 
+def _gd_delivery_bar(settings):
+    """ops #2385: red bar when Guard Dog's alerts are NOT reaching anyone — even with every
+    monitor green, because that is exactly when nobody is looking at the page. None when
+    delivery looks fine, is unknown (no record yet), or Guard Dog is not deployed. Reads one
+    small file; no subprocess."""
+    try:
+        s = settings or {}
+        if not (s.get('guarddog_deployed_version') or '').strip():
+            return None
+        st = _gd_alert_delivery_state(s)
+        if not st.get('red'):
+            return None
+        return {'cls': 'gd-gap-banner', 'key': 'gddeliv:%s:%s' % (st['kind'], st['channel']),
+                'fg': '#ef4444', 'bg': '#2b1414', 'border': 'rgba(239,68,68,.45)',
+                'html': ('⚠ %s. <a href="/guarddog" style="color:inherit;text-decoration:underline">'
+                         'Fix it →</a>' % html.escape(st['headline']))}
+    except Exception:
+        return None
+
+
 def _no_retention_bar(settings):
     """Spec for the "TAK Server has no CoT retention policy" bar, or None.
 
@@ -7770,7 +7809,7 @@ def render_notice_bars(settings):
 
 
 def _render_notice_bars_inner(settings):
-    specs = [b for b in (_gd_alert_bar(settings), _no_retention_bar(settings),
+    specs = [b for b in (_gd_delivery_bar(settings), _gd_alert_bar(settings), _no_retention_bar(settings),
                          _tak_cert_names_bar(settings), _root_console_bar(settings),
                          _legacy_remote_assist_bar(settings)) if b]
     if not specs:
@@ -11565,8 +11604,13 @@ def _hardening_control_w1():
 # Hardened posture only. Lynis KRNL-6000, NETW-3200, OpenSCAP CIS sysctl and kernel_module
 # rules. Two small files:
 #   /etc/sysctl.d/99-infra-tak-hardened.conf   network and memory settings from the CIS profile
-#   /etc/modprobe.d/99-infra-tak-hardened.conf `install NAME /bin/true` for 9 modules nothing
+#   /etc/modprobe.d/99-infra-tak-hardened.conf `install NAME COMMAND` for 10 modules nothing
 #                                              of ours uses (the broker accepts no other line)
+# ops #2412: `tls` (kernel TLS, CVE-2026-145930 "Dirty Wrap") is the 10th. It is the only one with
+# `/bin/false`: loading the module by name must FAIL, and `/bin/true` makes that exit 0. Nothing of ours uses kernel
+# TLS. The file stops new loads only: a tls that is loaded now stays until the next restart (the broker
+# has no rmmod), so verify says so. An old broker refuses the tls line: apply then writes the nine
+# old modules and records `tls_pending` (verify fails with that reason until the broker is current).
 # `sysctl -w` goes through the broker, which allows net., vm., fs. and dev. only: a kernel.
 # value is written to the file and takes effect at the next boot (Ubuntu already runs both
 # at the target). Deliberately NOT here: ip_forward and both rp_filter keys (Docker, NetBird
@@ -11580,7 +11624,12 @@ def _hardening_control_w1():
 HOST_HARDEN_SYSCTL_PATH = '/etc/sysctl.d/99-infra-tak-hardened.conf'
 HOST_HARDEN_MODPROBE_PATH = '/etc/modprobe.d/99-infra-tak-hardened.conf'
 HOST_HARDEN_MODULES = ('cramfs', 'freevxfs', 'hfs', 'hfsplus', 'jffs2',   # file systems
-                       'dccp', 'sctp', 'rds', 'tipc')                    # protocols
+                       'dccp', 'sctp', 'rds', 'tipc',                    # protocols
+                       'tls')                                            # kernel TLS (ops #2412)
+# The nine modules the broker took before ops #2412: what apply writes when the broker is old.
+HOST_HARDEN_MODULES_LEGACY = tuple(m for m in HOST_HARDEN_MODULES if m != 'tls')
+# `modprobe NAME` exits 0 with /bin/true (the module is simply not loaded) and non-zero with /bin/false.
+HOST_HARDEN_MODULE_CMD = {'tls': '/bin/false'}
 HOST_HARDEN_SYSCTL = (
     ('net.ipv4.conf.all.accept_source_route', '0'),
     ('net.ipv6.conf.all.accept_source_route', '0'),
@@ -11669,10 +11718,113 @@ def _hh_sysctl_text(items):
             + ''.join('%s = %s\n' % kv for kv in items))
 
 
-def _hh_modprobe_text():
-    return ('# Written by infra-TAK (ops #1103, Hardened posture). File systems and protocols\n'
-            '# nothing here uses stay unloadable. Turn Hardened off in the console to remove this file.\n'
-            + ''.join('install %s /bin/true\n' % m for m in HOST_HARDEN_MODULES))
+def _hh_modprobe_text(modules=None):
+    return ('# Written by infra-TAK (ops #1103, #2412, Hardened posture). File systems, protocols and\n'
+            '# kernel TLS nothing here uses stay unloadable. Turn Hardened off in the console to remove\n'
+            '# this file.\n'
+            + ''.join('install %s %s\n' % (m, HOST_HARDEN_MODULE_CMD.get(m, '/bin/true'))
+                      for m in (HOST_HARDEN_MODULES if modules is None else modules)))
+
+
+def _hh_tls_loaded():
+    """True when the kernel TLS module is loaded now (/proc/modules is world-readable).
+    The modprobe file stops new loads; it cannot unload this one. Only a restart does."""
+    try:
+        with open('/proc/modules') as f:
+            return any(ln.split(' ', 1)[0] == 'tls' for ln in f)
+    except Exception:
+        return False
+
+
+def _hh_unload_tls():
+    """Take the kernel TLS module out of the running kernel (ops #2412). Returns (ok, text).
+    The root broker's op `unload_tls` runs exactly `modprobe -r tls`: the console sends no module
+    name or flag, so this cannot unload anything else. Never raises. It fails harmlessly when the
+    module is in use or the broker is older than this console (it answers `unknown op`): the
+    caller then says 'restart to finish'."""
+    if not _sys.platform.startswith('linux'):
+        return False, 'not Linux'
+    if _broker_should_route() and _broker_available():
+        try:
+            r = _broker_request({'op': 'unload_tls'}, timeout=60)
+        except BrokerError as e:
+            return False, 'broker unreachable: %s' % str(e)[:160]
+        except Exception as e:
+            return False, 'broker request failed: %s' % str(e)[:160]
+        if not r.get('ok'):
+            err = (r.get('error') or 'broker refused the request')[:200]
+            if 'unknown op' in err:
+                return False, 'broker too old, restart pending'
+            return False, err
+        return True, ''
+    if os.getuid() != 0:
+        return False, 'console is neither root nor broker-routed'
+    try:
+        m = _broker_module()
+        m._check_unload_tls({'op': 'unload_tls'})
+        r = m._do_unload_tls({'op': 'unload_tls'})
+    except Exception as e:
+        return False, str(e)[:200]
+    if not r.get('ok'):
+        return False, (r.get('error') or 'modprobe -r tls failed')[:200]
+    return True, ''
+
+
+# Words in an unload failure that retrying cannot fix (an old broker, no broker route, not Linux).
+_HH_UNLOAD_FINAL = ('not Linux', 'broker too old', 'neither root')
+
+
+def _hh_tls_file_wants_unload():
+    """True while the Hardened module file on disk blocks tls. Apply writes it before the first
+    unload; turning Hardened off deletes it. Not the saved posture: Apply saves that only AFTER
+    all controls ran, and on a slow box that takes longer than the retry's first tries (ops #2412)."""
+    try:
+        return 'install tls ' in (_read_priv(HOST_HARDEN_MODPROBE_PATH) or '')
+    except Exception:
+        return False
+
+
+def _hh_unload_tls_until_free(tries=60, first=0.5, wait=1.0, sleep=time.sleep):
+    """Retry the unload until tls is gone (ops #2412). `modprobe -r tls` fails with "in use" while
+    a TLS connection holds the module: OpenSSL 3 attaches the kernel TLS layer to a socket for as
+    long as it is open, and the HTTPS request that carries "Apply Hardened" is one of them. The
+    holder lets go in seconds, so we try again until it does. Stops when tls is gone (True),
+    Hardened is off (the module file is gone), or the failure cannot change (old broker). Never raises."""
+    try:
+        sleep(first)
+        for _ in range(tries):
+            if not _hh_tls_loaded():
+                return True
+            if not _hh_tls_file_wants_unload():
+                return False
+            ok, why = _hh_unload_tls()
+            if ok and not _hh_tls_loaded():
+                return True
+            if any(t in (why or '') for t in _HH_UNLOAD_FINAL):
+                return False
+            sleep(wait)
+        return not _hh_tls_loaded()
+    except Exception:
+        return False
+
+
+def _hh_unload_tls_later(why=''):
+    """Start the retry above in a thread, one at a time. The caller never waits for it: the
+    request that asked may be the one holding tls. Returns True when a thread was started."""
+    try:
+        if any(t.name == 'hh-unload-tls' for t in threading.enumerate()):
+            return False
+        if any(t in (why or '') for t in _HH_UNLOAD_FINAL):
+            return False
+
+        def _go():
+            if _hh_unload_tls_until_free():
+                print('W8: kernel TLS module unloaded after its last connection closed (ops #2412)', flush=True)
+
+        threading.Thread(target=_go, daemon=True, name='hh-unload-tls').start()
+        return True
+    except Exception:
+        return False        # never a reason to fail Hardened apply
 
 
 def _hh_rm(path):
@@ -11697,6 +11849,7 @@ def _hh_apply(h, log):
             before[k] = _hh_read(k)         # record our own value as the original
     state = {'sysctl_keys': [k for k, _ in items], 'before': before, 'notes': notes,
              'modules': list(HOST_HARDEN_MODULES)}
+    state_modules = list(HOST_HARDEN_MODULES)
     try:
         if os.path.isdir('/etc/sysctl.d'):
             _write_priv(HOST_HARDEN_SYSCTL_PATH, _hh_sysctl_text(items), perm=0o644)
@@ -11709,13 +11862,41 @@ def _hh_apply(h, log):
             if r.returncode != 0:
                 raise RuntimeError('sysctl -w failed: %s' % ((r.stderr or r.stdout or '')[:160]))
         if os.path.isdir('/etc/modprobe.d'):
-            _write_priv(HOST_HARDEN_MODPROBE_PATH, _hh_modprobe_text(), perm=0o644)
+            try:
+                _write_priv(HOST_HARDEN_MODPROBE_PATH, _hh_modprobe_text(), perm=0o644)
+            except BrokerError as e:
+                # ops #2412: a broker older than this console has the nine-module list and refuses
+                # the tls line. Keep the nine (never lose W8 for a tenth) and say tls is still open.
+                if 'denied' not in str(e):
+                    raise
+                _write_priv(HOST_HARDEN_MODPROBE_PATH, _hh_modprobe_text(HOST_HARDEN_MODULES_LEGACY),
+                            perm=0o644)
+                state['tls_pending'] = True
+                state['modules'] = list(HOST_HARDEN_MODULES_LEGACY)
+                state_modules = state['modules']
+                notes.append('tls NOT blocked: the root broker is older than the console and refused it')
         else:
             notes.append('/etc/modprobe.d is missing: module file not written')
+        tls_note = ''
+        if 'tls' in state_modules and _hh_tls_loaded():
+            # The file only stops later loads (Ubuntu 22.04 loads tls at the first TLS call, so
+            # it is usually loaded already). Ask the broker to take it out now. If that fails the
+            # files stay: the module goes at the next restart. Never a reason to roll back.
+            ok_u, why_u = _hh_unload_tls()
+            if ok_u and not _hh_tls_loaded():
+                tls_note = 'tls was loaded: unloaded now'
+            else:
+                tls_note = 'tls is loaded now: restart the server to finish' + (
+                    ' (%s)' % why_u if why_u else '')
+                # A TLS connection (this request's own) holds it for now: try again in the background.
+                if _hh_unload_tls_later(why_u):
+                    tls_note += '; trying again for a minute'
         h.setdefault('applied', {})['W8_host'] = state
         log('W8: %d kernel settings, %d unused modules blocked%s' % (
-            len(items), len(HOST_HARDEN_MODULES),
+            len(items), len(state_modules),
             ('; left out: ' + '; '.join(notes)) if notes else ''))
+        if tls_note:
+            log('W8: ' + tls_note)
         return True
     except Exception as e:
         log('W8: failed (%s); putting back what it wrote' % str(e)[:200])
@@ -11742,10 +11923,9 @@ def _hh_revert(h, log):
     return True
 
 
-def _hh_verify(h):
-    st = (h.get('applied') or {}).get('W8_host')
-    if not st:
-        return (False, 'host kernel hardening not applied')
+def _hh_check(h):
+    """The file problems of W8 (what a second apply can fix): (problems, sysctl keys, state)."""
+    st = (h.get('applied') or {}).get('W8_host') or {}
     want = dict(HOST_HARDEN_SYSCTL + HOST_HARDEN_SYSCTL_RA + (HOST_HARDEN_SYSCTL_FWD,))
     keys = st.get('sysctl_keys') or []
     problems = []
@@ -11762,12 +11942,29 @@ def _hh_verify(h):
             problems.append('%s is %s now' % (k, _hh_read(k)))
     if st.get('modules'):
         try:
-            if _read_priv(HOST_HARDEN_MODPROBE_PATH) != _hh_modprobe_text():
+            # tls_pending: apply wrote the nine-module file because the broker was old. That file
+            # is what it should be now; the problem is reported below, not as "differs".
+            want_mods = HOST_HARDEN_MODULES_LEGACY if st.get('tls_pending') else HOST_HARDEN_MODULES
+            if _read_priv(HOST_HARDEN_MODPROBE_PATH) != _hh_modprobe_text(want_mods):
                 problems.append('module file differs')
         except Exception:
             problems.append('module file missing')
-    if problems:
-        return (False, '; '.join(problems)[:300])
+    return problems, keys, st
+
+
+def _hh_verify(h):
+    st = (h.get('applied') or {}).get('W8_host')
+    if not st:
+        return (False, 'host kernel hardening not applied')
+    problems, keys, st = _hh_check(h)
+    # ops #2412: the two reasons below are not a file to write again.
+    notes = []
+    if st.get('tls_pending'):
+        notes.append('tls NOT blocked yet: the root broker is older than the console')
+    if 'tls' in (st.get('modules') or []) and _hh_tls_loaded():
+        notes.append('tls is loaded now: restart the server to finish')
+    if problems or notes:
+        return (False, '; '.join(problems + notes)[:300])
     return (True, '%d kernel settings, %d unused modules blocked%s' % (
         len(keys), len(st.get('modules') or []),
         ('; left out: ' + '; '.join(st.get('notes') or [])) if st.get('notes') else ''))
@@ -11777,7 +11974,8 @@ def _hardening_control_w8():
     """W8 — host kernel settings, unused file systems and protocols off."""
     return {'key': 'W8_host', 'title': 'Host kernel hardening',
             'desc': 'Network and memory settings from the CIS profile, rarely used file systems '
-                    '(cramfs, hfs, jffs2 and others) and protocols (dccp, sctp, rds, tipc) blocked. '
+                    '(cramfs, hfs, jffs2 and others), protocols (dccp, sctp, rds, tipc) and kernel '
+                    'TLS (tls, CVE-2026-145930) blocked. '
                     'Docker, TAK Server and VPN settings are not touched. Turning Hardened off '
                     'puts everything back.',
             'apply': _hh_apply, 'verify': _hh_verify, 'revert': _hh_revert}
@@ -11793,6 +11991,19 @@ def _ensure_host_hardening(plog=None):
         h = load_hardening()
         verdict = _hh_verify(h)
         if verdict[0]:
+            return False
+        st = (h.get('applied') or {}).get('W8_host')
+        if st and not st.get('tls_pending') and not _hh_check(h)[0]:
+            # ops #2412: the files are right; only a loaded tls module is left, and writing the
+            # files again cannot unload it. Ask the broker to unload it (an old broker, or a
+            # module in use, fails harmlessly); otherwise a restart does it. Change no file.
+            ok_u, why_u = _hh_unload_tls()
+            if ok_u and _hh_verify(h)[0]:
+                log('Startup migration: kernel TLS module unloaded, host kernel hardening is complete (ops #2412)')
+                return True
+            log('Startup migration: host kernel hardening files are in place (ops #2412): %s%s' % (
+                verdict[1], (' (unload: %s)' % why_u) if why_u else ''))
+            _hh_unload_tls_later(why_u)
             return False
         lines = ['was: %s' % verdict[1]]
         done = _hh_apply(h, lines.append)
@@ -20706,6 +20917,7 @@ def mediamtx_page():
         settings=settings, mtx=mtx, version=VERSION,
         cloudtak_installed=cloudtak_installed,
         mediamtx_admin_groups=_mediamtx_editor_admin_groups(settings),
+        mediamtx_keep_login=_ml.is_on(settings),   # ops #1273
         mediamtx_deploy_cfg=mediamtx_deploy_cfg,
         deploying=mediamtx_deploy_status.get('running', False),
         deploy_done=mediamtx_deploy_status.get('complete', False),
@@ -25959,7 +26171,7 @@ def guarddog_page():
             {'name': 'Container / HTTP', 'id': 'authentik_http', 'interval': '1 min', 'desc': 'Checks Authentik HTTP (9090). Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'},
             {'name': 'Channels table', 'id': 'authentik_channels', 'interval': '10 min', 'desc': 'Size of the django_channels_postgres_message table (websocket message backlog). Green under 1GB; red at 1GB+ means the in-process reaper is failing and the table is bloating toward a disk-fill (the NE-TAK 605GB incident). Size-based check — never count(*).'},
         ]},
-        {'id': 'takportal', 'name': 'TAK Portal', 'monitored': modules.get('takportal', {}).get('installed'), 'monitors': [{'name': 'Container', 'id': 'takportal_ctr', 'interval': '1 min', 'desc': 'Checks TAK Portal container is running. Alert and auto-restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'}]},
+        {'id': 'takportal', 'name': 'TAK Portal', 'monitored': modules.get('takportal', {}).get('installed'), 'monitors': [{'name': 'Container', 'id': 'takportal_ctr', 'interval': '1 min', 'desc': 'Checks the whole TAK Portal stack: the web container, the worker and Postgres. Red when any of them is not running, or when Guard Dog has restarted it 3 or more times in 6 hours and it is still down (a restart loop). Alert and auto-restart after 3 failures. 15 min boot skip + cooldown. One extra "restart loop" alert is sent per loop.'}]},
         {'id': 'mediamtx', 'name': 'MediaMTX', 'monitored': modules.get('mediamtx', {}).get('installed'), 'monitors': [{'name': 'Service', 'id': 'mediamtx_svc', 'interval': '1 min', 'desc': 'Checks systemd mediamtx. Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'}]},
         {'id': 'tak_video_restreamer', 'name': 'TAK Video Restreamer', 'monitored': modules.get('tak_video_restreamer', {}).get('installed'), 'monitors': [{'name': 'Container / HTTP', 'id': 'tvr_http', 'interval': '1 min', 'desc': 'Checks tak-video-restreamer container health (GET /login on port 3100). Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'}]},
         {'id': 'meshrelay', 'name': 'MeshRelay', 'monitored': modules.get('meshrelay', {}).get('installed'), 'monitors': [{'name': 'Service / login / dashboard', 'id': 'meshrelay_http', 'interval': '1 min', 'desc': 'Checks the ptt-server service is running, the dashboard answers on its loopback port, and config.json still requires a login (auth_enabled true) and keeps the dashboard on 127.0.0.1 (web_bind). Fails if anyone turns the login off or opens the dashboard port to the outside.'}]},
@@ -26009,6 +26221,7 @@ def guarddog_page():
         guarddog_services=guarddog_services,
         guarddog_docs_url=guarddog_docs_url,
         notifications_configured=notifications_configured,
+        gd_delivery=_gd_alert_delivery_state(settings),
         email_relay_configured=email_relay_configured,
         health_url=_guarddog_health_url(settings),
         deploying=guarddog_deploy_status.get('running', False),
@@ -26063,6 +26276,52 @@ def _alert_email_rejects(value):
     """Non-empty tokens in `value` that are NOT valid addresses — for error messages."""
     return [t for t in re.split(r'[,;\s]+', (value or '').strip())
             if t and not _safe_alert_email(t)]
+
+
+# ops #2385: an address that is well-formed but can never receive mail (RFC 2606 / RFC 6761
+# reserved names). A box sat 46 hours with `nobody@example.invalid` as its alert address: every
+# alert was "sent", none arrived, and nothing said so. `.local` is NOT here: it is a real
+# mDNS/LAN name that an internal mail host can serve.
+_ALERT_EMAIL_RESERVED_TLDS = ('invalid', 'test', 'example', 'localhost')
+_ALERT_EMAIL_RESERVED_DOMAINS = ('example.com', 'example.org', 'example.net', 'localhost')
+
+
+def _alert_email_is_reserved(addr):
+    dom = (addr or '').rsplit('@', 1)[-1].strip().lower().rstrip('.')
+    if not dom:
+        return False
+    if dom.rsplit('.', 1)[-1] in _ALERT_EMAIL_RESERVED_TLDS:
+        return True
+    return any(dom == d or dom.endswith('.' + d) for d in _ALERT_EMAIL_RESERVED_DOMAINS)
+
+
+def _alert_email_reserved(value):
+    """Well-formed addresses in `value` whose domain can never receive mail."""
+    return [a for a in _safe_alert_emails(value) if _alert_email_is_reserved(a)]
+
+
+def _alert_email_save_error(value, allow_stored=False, settings=None):
+    """The 400 text for a value being SAVED, or '' when it may be saved. Format errors first,
+    then reserved domains. Only SAVE paths call this; the readers (_safe_alert_emails) and the
+    scripts never do, so a bad address that is already stored can never fail an Update.
+    allow_stored=True lets an address that is ALREADY stored through (the deploy form re-posts
+    the stored value on every Update)."""
+    bad = _alert_email_rejects(value)
+    if bad:
+        return 'Invalid alert email address: ' + ', '.join(bad[:3])
+    res = _alert_email_reserved(value)
+    if res and allow_stored:
+        try:
+            s = settings if settings is not None else load_settings()
+            stored = {a.lower() for a in _safe_alert_emails(s.get('guarddog_alert_email') or '')}
+        except Exception:
+            stored = set()
+        res = [a for a in res if a.lower() not in stored]
+    if res:
+        return ('Alert address cannot receive mail: ' + ', '.join(res[:3])
+                + ' is a reserved name (.invalid, .test, .example, .localhost, example.com/.org/.net). '
+                  'Enter a real address.')
+    return ''
 
 
 def _emailrelay_ensure_hardening(settings=None):
@@ -26181,9 +26440,12 @@ def guarddog_deploy_api():
         return jsonify({'error': 'Deployment already in progress'}), 409
     data = request.json or {}
     alert_email = (data.get('alert_email') or '').strip()
-    _bad = _alert_email_rejects(alert_email)
-    if _bad:
-        return jsonify({'error': 'Invalid alert email address: ' + ', '.join(_bad[:3])}), 400
+    # ops #2385: a reserved address (nobody@example.invalid) is refused when it is NEW. One that
+    # is already stored passes: the Update form re-posts the stored value, and an Update must
+    # never fail because of an address someone saved earlier. The page flags a stored one.
+    _err = _alert_email_save_error(alert_email, allow_stored=True)
+    if _err:
+        return jsonify({'error': _err}), 400
     alert_email = _safe_alert_email_list(alert_email)
     settings = load_settings()
     if not alert_email:
@@ -33939,7 +34201,7 @@ def _guarddog_health_check(service_id):
             with urllib.request.urlopen(req, timeout=8) as resp:
                 return resp.status in (200, 302, 301)
         if service_id == 'takportal':
-            return _takportal_web_running()  # v10.1.59: the WEB service, exact — not a substring
+            return _takportal_stack_running()  # ops #2385: same answer as the takportal_ctr monitor (whole stack + restart loop)
         if service_id == 'mediamtx':
             settings = load_settings()
             mtx_cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
@@ -34774,7 +35036,7 @@ def _monitor_health_check(monitor_id):
                                capture_output=True, text=True, timeout=5)
             return (r.stdout or '').strip() == 'true'
         if monitor_id == 'takportal_ctr':
-            return _takportal_web_running()  # v10.1.59: the WEB service, exact — not a substring
+            return _takportal_stack_running()  # v10.1.59 exact WEB match; ops #2385: the whole stack + restart loop
         if monitor_id == 'cloudtak_ctr':
             settings = load_settings()
             cfg = _get_cloudtak_deployment_config(settings)
@@ -35713,6 +35975,95 @@ def _gd_alerts_pause_state(settings=None):
     return True, until
 
 
+# ── ops #2385: "alerts not delivered" — a failed alert must be visible ──────────
+# A box ran 46 hours with TAK Portal down, every monitor green, and no alert reached anyone:
+# the alert address was `nobody@example.invalid` and each send ended in the journal only.
+# The Guard Dog scripts (send-alert-email.sh, sms_send.py) now append one line per real attempt
+# to GD_DELIVERY_FILE: `epoch ok|fail email|sms reason`. HELD and SUPPRESSED (paused, no
+# recipient) are not attempts and write nothing. This function turns the record into one
+# answer for the page and the banner.
+#
+# Red means: a channel has >= GD_DELIVERY_RED_MIN_FAILS failures since its last ok AND its
+# newest failure is under GD_DELIVERY_RED_MAX_AGE_S old (a week-old failure is not news), OR the
+# stored alert address is a reserved name that can never receive mail. One failure is not red:
+# the console restarts, and a watcher retries. A missing or unreadable file is "unknown",
+# never red. The console cannot always write the script state dir (non-root box), so a
+# successful Test email writes a marker under CONFIG_DIR and counts as an ok for email.
+# PURE read: never writes, never raises.
+GD_DELIVERY_FILE = '/var/lib/takguard/alert_delivery'
+GD_DELIVERY_RED_MIN_FAILS = 2
+GD_DELIVERY_RED_MAX_AGE_S = 24 * 3600
+
+
+def _gd_delivery_ok_marker_path():
+    return os.path.join(CONFIG_DIR, 'guarddog_delivery_ok')
+
+
+def _gd_delivery_mark_ok():
+    """A real send (Test email) went through the relay: counts as an ok for email."""
+    try:
+        with open(_gd_delivery_ok_marker_path(), 'w') as f:
+            f.write(str(int(time.time())))
+    except Exception:
+        pass
+
+
+def _gd_alert_delivery_state(settings=None, now=None, path=None):
+    out = {'red': False, 'kind': '', 'headline': '', 'detail': '', 'channel': '',
+           'fails': 0, 'last_fail': 0, 'last_ok': 0, 'reserved': []}
+    try:
+        s = settings if settings is not None else load_settings()
+        now = int(now if now is not None else time.time())
+        out['reserved'] = _alert_email_reserved(s.get('guarddog_alert_email') or '')
+        ok_at, fails, last_reason = {}, {}, {}
+        try:
+            with open(path or GD_DELIVERY_FILE) as f:
+                lines = f.read().splitlines()
+        except Exception:
+            lines = []
+        recs = []
+        for ln in lines[-200:]:
+            p = ln.split(None, 3)
+            if len(p) < 3 or p[1] not in ('ok', 'fail') or not p[0].isdigit():
+                continue
+            recs.append((int(p[0]), p[1], p[2], p[3] if len(p) > 3 else ''))
+        try:
+            with open(_gd_delivery_ok_marker_path()) as f:
+                recs.append((int((f.read() or '0').strip() or 0), 'ok', 'email', 'test email'))
+        except Exception:
+            pass
+        recs.sort(key=lambda r: r[0])
+        for ts, res, ch, why in recs:
+            if res == 'ok':
+                ok_at[ch] = ts
+                fails[ch] = []
+            else:
+                fails.setdefault(ch, []).append(ts)
+                last_reason[ch] = why
+        out['last_ok'] = max(ok_at.values()) if ok_at else 0
+        worst = None
+        for ch, fl in fails.items():
+            if len(fl) >= GD_DELIVERY_RED_MIN_FAILS and now - fl[-1] <= GD_DELIVERY_RED_MAX_AGE_S:
+                if worst is None or len(fl) > len(fails[worst]):
+                    worst = ch
+        if out['reserved']:
+            out.update(red=True, kind='address', channel='email',
+                       headline='Alerts cannot be delivered: the alert address is not a real mailbox',
+                       detail=(', '.join(out['reserved'][:3]) + ' is a reserved name that can never receive mail. '
+                               'Guard Dog alerts go nowhere. Enter a real address and press Save.'))
+        elif worst:
+            fl = fails[worst]
+            out.update(red=True, kind='delivery', channel=worst, fails=len(fl), last_fail=fl[-1],
+                       headline='Alerts not delivered: %d %s alerts failed since the last one that worked'
+                                % (len(fl), 'email' if worst == 'email' else 'text'),
+                       detail=('Last error: %s. %s' % ((last_reason.get(worst) or 'unknown')[:120],
+                               'Fix the email relay, then press Send test email.' if worst == 'email'
+                               else 'Fix the SMS provider. The next text that works clears this.')))
+    except Exception:
+        pass
+    return out
+
+
 # ── ops #228: quiet window — hold alert delivery while planned work runs ──────
 # 2026-10-25: 25 of the 27 emails the dev fleet's Guard Dog sent in 14 hours were our own
 # work — T&E plugin rounds (a TAK Portal marketplace install recreates CloudTAK, so
@@ -36247,6 +36598,15 @@ KNOWN_SECURITY_RELEASES = (
     {'component': 'cloudtak', 'fixed_in': '13.113.0',
      'reason': 'body-parser security fix GHSA-27r3-jxmh-p828 (an unauthenticated request '
                'could crash the API)'},
+    # ops #2361: 13.108.1 is the first CloudTAK tag whose lockfile has handlebars 4.7.10
+    # (13.100.0 to 13.108.0 lock 4.7.9). GHSA-8r5x-fm3f-whwj and GHSA-p8wg-vrv2-v86f are
+    # critical in handlebars 4.7.9 and below. CloudTAK hands handlebars only strings and default
+    # options, so its layer routes do not reach either hole; the flag tells a box on an old
+    # CloudTAK to update. Both pins we ship (CLOUDTAK_VETTED_RELEASE, CLOUDTAK_MAX_VERSION) are
+    # above it: tests/test_cloudtak_handlebars_ops2361.py keeps them there.
+    {'component': 'cloudtak', 'fixed_in': '13.108.1',
+     'reason': 'handlebars security fixes GHSA-8r5x-fm3f-whwj and GHSA-p8wg-vrv2-v86f '
+               '(a template library in the API)'},
     # ops #606: WebODM 4.0.0 replaces the end-of-life Django 2.2 that 3.x runs.
     {'component': 'webodm', 'fixed_in': '4.0.0',
      'reason': 'an end-of-life Django with known flaws'},
@@ -38539,6 +38899,18 @@ def _update_notify_check_once(fast=False):
     etl_known_in = state.get('_etl_known')
     etl = {'known': list(etl_known_in) if isinstance(etl_known_in, list) else None}
     pending = [] if fast else _collect_pending_updates(settings, seen=seen, unknown=unknown, etl=etl)
+    if fast and (settings.get('update_channel') or 'main').strip().lower() != 'dev':
+        # ops #2438: the hourly check also reads the newest console release. A release that came
+        # out just after a full sweep used to wait up to six hours for its mail (10.5.1 on
+        # garesponder). Main channel only: a dev box would mail every new dev commit each hour.
+        # A source that cannot be read is "unknown": nothing mailed, nothing saved.
+        try:
+            c = _console_pending_update(settings)
+            if c:
+                pending.append(_apply_security_identity({**c, 'key': 'console'}))
+        except Exception as e:
+            unknown.add('console')
+            print(f"[update-notify] console check failed (hourly check): {e}", flush=True)
     feed = state.get('_patch_now_feed')
     try:
         pn_found, feed = _collect_patch_now_items(feed, unknown, now)
@@ -38575,6 +38947,7 @@ def _update_notify_check_once(fast=False):
 
     new_items = [p for p in pending if (_pn_due(p) if p.get('patch_now') else not _mailed(p))]
     emailed = False
+    mail_status = 'none needed'
     if new_items:
         server_id = _guarddog_server_identifier(settings) or socket.gethostname()
         # ops #345: the email is about what is NEW. Updates mailed before are not listed
@@ -38650,19 +39023,36 @@ def _update_notify_check_once(fast=False):
             # notification pause is on or no valid address is left. That is NOT a sent mail:
             # recording it as mailed lost 10.4.11 to 10.4.13 on a paused box for good.
             if _guarddog_send_alert_email_via_relay(to_addr, subj, '\n'.join(lines)) is False:
+                mail_status = 'held back'
                 print(f"[update-notify] mail not sent: held back (notifications paused or no valid "
                       f"address). {len(new_items)} new update(s) will be mailed once it is resumed",
                       flush=True)
             else:
                 emailed = True
+                mail_status = 'sent'
                 print(f"[update-notify] emailed {len(new_items)} new update(s) to {to_addr} "
                       f"({len(pending)} pending in all)", flush=True)
         except Exception as e:
+            mail_status = 'send failed'
             print(f"[update-notify] email send failed: {e}", flush=True)
+    # ops #2438: one line per full sweep (and per hourly check that found something new), so the
+    # next "why no mail" is answered from the journal: what was pending, what was new, the console
+    # item's identity, and whether the mail went out. 10.5.1 on garesponder had no such line.
+    if not fast or new_items:
+        _con = next((p['identity'] for p in pending if p.get('key') == 'console'), 'none pending')
+        _unk = (' unreadable=' + ','.join(sorted(unknown))) if unknown else ''
+        print(f"[update-notify] {'hourly check' if fast else 'full sweep'}: {len(pending)} pending, "
+              f"{len(new_items)} new, console={_con}, mail={mail_status}{_unk}", flush=True)
     # Persist ONLY what was successfully mailed (a failed send retries next sweep);
     # prune entries no longer pending so the same target re-mails if it reappears.
     if fast:
         new_state = {k: v for k, v in state.items() if k not in ('_patch_now_sent', '_patch_now_feed')}
+        # ops #2438: the console item the hourly check mailed is recorded like a full sweep does,
+        # so the next full sweep sees it as already mailed and sends no second mail.
+        if emailed:
+            for p in new_items:
+                if p['key'] == 'console':
+                    new_state['console'] = p['identity']
     else:
         new_state = {p['key']: (state[p['key']] if _mailed(p) else p['identity'])
                      for p in pending if not p.get('patch_now')}
@@ -38965,10 +39355,9 @@ def guarddog_test_email():
     to_addr = data.get('to', '').strip() or (settings.get('guarddog_alert_email') or '').strip()
     if not to_addr:
         return jsonify({'success': False, 'error': 'No email address configured'}), 400
-    _bad = _alert_email_rejects(to_addr)
-    if _bad:
-        return jsonify({'success': False,
-                        'error': 'Invalid alert email address: ' + ', '.join(_bad[:3])}), 400
+    _err = _alert_email_save_error(to_addr)
+    if _err:
+        return jsonify({'success': False, 'error': _err}), 400
     to_addr = _safe_alert_email_list(to_addr)
     if data.get('save'):
         settings['guarddog_alert_email'] = to_addr
@@ -38986,11 +39375,12 @@ def guarddog_test_email():
         try:
             time.sleep(3)
             _rh = _email_relay_health(settings, force=True)
-            if not _rh.get('ok') and _rh.get('kind') == 'login':
+            if not _rh.get('ok') and _rh.get('kind') in ('login', 'sender'):
                 return jsonify({'success': False,
                                 'error': (_rh.get('headline', '') + '. ' + _rh.get('fix', ''))[:400]})
         except Exception:
             pass   # could not look: fall through to the normal answer
+        _gd_delivery_mark_ok()   # ops #2385: a test that went through the relay clears "alerts not delivered"
         paused, _u = _gd_alerts_pause_state(settings)
         # v10.2.8 W6 (GH #87): say "accepted", not "sent" — the relay cannot see delivery.
         try:
@@ -39011,10 +39401,9 @@ def guarddog_notifications_save():
     data = request.json or {}
     settings = load_settings()
     email = (data.get('alert_email') or '').strip()
-    _bad = _alert_email_rejects(email)
-    if _bad:
-        return jsonify({'success': False,
-                        'error': 'Invalid alert email address: ' + ', '.join(_bad[:3])}), 400
+    _err = _alert_email_save_error(email)
+    if _err:
+        return jsonify({'success': False, 'error': _err}), 400
     # Store canonicalised (validated, de-duplicated, comma-joined) so every consumer —
     # including scripts baked at deploy time — reads one predictable shape.
     email = _safe_alert_email_list(email)
@@ -47980,7 +48369,8 @@ def _takportal_project_containers(all_states=True):
     works when .env is missing. Falls back to an EXACT-name `docker ps` (`^tak-portal$`)
     for a pre-compose or foreign checkout — never a substring match."""
     out = []
-    fmt = '{{.ID}}|||{{.Names}}|||{{.Status}}|||{{.State}}|||{{.Label "com.docker.compose.service"}}'
+    fmt = ('{{.ID}}|||{{.Names}}|||{{.Status}}|||{{.State}}|||{{.Label "com.docker.compose.service"}}'
+           '|||{{.Label "com.docker.compose.oneoff"}}')
     try:
         cmd = ['docker', 'ps'] + (['-a'] if all_states else []) + \
               ['--filter', f'label=com.docker.compose.project={_takportal_project_name()}', '--format', fmt]
@@ -47992,7 +48382,8 @@ def _takportal_project_containers(all_states=True):
             out.append({'id': parts[0] or parts[1], 'name': parts[1],
                         'status': parts[2] if len(parts) > 2 else '',
                         'running': (parts[3].strip().lower() == 'running') if len(parts) > 3 else False,
-                        'service': parts[4].strip() if len(parts) > 4 else ''})
+                        'service': parts[4].strip() if len(parts) > 4 else '',
+                        'oneoff': parts[5].strip().lower() == 'true' if len(parts) > 5 else False})
     except Exception:
         out = []
     if out:
@@ -48026,6 +48417,62 @@ def _takportal_web_container(all_states=False):
 
 def _takportal_web_running():
     return _takportal_web_container() is not None
+
+
+# ops #2385: the `takportal_ctr` monitor used to look at the WEB container only. A TAK Portal
+# whose worker or Postgres is down still has a running web container (it serves its stack-down
+# page), so the monitor stayed green for 46 hours. The monitor now needs EVERY compose service
+# running, and a restart loop turns it red too.
+#
+# Restart loop: tak-takportal-watch.sh appends one epoch line to TAKPORTAL_RESTARTS_FILE per
+# restart it does. 3 or more in 6 hours, the newest under 30 minutes ago = a loop. The newest-
+# restart limit lets the monitor go green again by itself once the portal stays up.
+TAKPORTAL_RESTARTS_FILE = '/var/lib/takguard/takportal_restarts'
+TAKPORTAL_LOOP_RESTARTS = 3
+TAKPORTAL_LOOP_WINDOW_S = 6 * 3600
+TAKPORTAL_LOOP_RECENT_S = 1800
+
+
+def _takportal_restart_loop(now=None, path=None):
+    """(in_loop: bool, restarts_in_window: int). PURE read of the watcher's restart record. A
+    missing or unreadable file is (False, 0): no record is not a loop."""
+    try:
+        now = int(now if now is not None else time.time())
+        with open(path or TAKPORTAL_RESTARTS_FILE) as f:
+            ts = [int(x.split()[0]) for x in f.read().splitlines()[-100:] if x.strip()[:1].isdigit()]
+        recent = [t for t in ts if 0 <= now - t <= TAKPORTAL_LOOP_WINDOW_S]
+        if len(recent) >= TAKPORTAL_LOOP_RESTARTS and now - max(recent) <= TAKPORTAL_LOOP_RECENT_S:
+            return True, len(recent)
+        return False, len(recent)
+    except Exception:
+        return False, 0
+
+
+def _takportal_stack_running():
+    """True when every service of the TAK Portal project is running and Guard Dog is not
+    restarting it in a loop. Services come from `docker compose config --services`, so a 1.x
+    single-service checkout and a 2.x web + worker + Postgres stack are both right, and a
+    service whose container is MISSING counts as down. When compose cannot read the project,
+    every non-one-off container in it must be running (web-only for a pre-compose checkout)."""
+    conts = [c for c in _takportal_project_containers(all_states=True) if not c.get('oneoff')]
+    web_ok = any(c['running'] and (c['service'] == TAKPORTAL_WEB_SERVICE
+                                    or (not c['service'] and c['name'] == 'tak-portal')) for c in conts)
+    if not web_ok:
+        return False
+    svcs = []
+    try:
+        r = _takportal_compose(['config', '--services'], timeout=15)
+        if r.returncode == 0:
+            svcs = [x.strip() for x in (r.stdout or '').splitlines() if x.strip()]
+    except Exception:
+        svcs = []
+    if svcs:
+        for svc in svcs:
+            if not any(c['running'] and c['service'] == svc for c in conts):
+                return False
+    elif not all(c['running'] for c in conts):
+        return False
+    return not _takportal_restart_loop()[0]
 
 
 def _takportal_web_status():
@@ -50929,6 +51376,13 @@ def _caddy_save_first_copy(prev_text):
         return False
 
 
+# ops #2510: what the console password page (templates/login.html) loads. These skip
+# Authentik's forward_auth together with /login*, because a signed-out browser has no session
+# to send. Keep this list to the page's own files: fonts.css and its font files, and the
+# logo (LOGIN_LOGO_FILENAME). Never widen it to all of /static.
+_CONSOLE_LOGIN_PUBLIC_PATHS = ('/login*', '/static/fonts/*', '/static/takwerx-logo.png')
+
+
 def generate_caddyfile(settings=None):
     """Generate Caddyfile based on current settings and deployed services.
     Each service gets its own domain (customizable per-service, defaults to subdomain of base FQDN)."""
@@ -51102,7 +51556,11 @@ def generate_caddyfile(settings=None):
         # shared-password page is no longer a network ingress — SSO+MFA only.
         # Standard posture keeps it so password login works without Authentik.
         if not _w1_console_locked():
-            lines.append(f"    route /login* {{")
+            # ops #2510: the password page's own fonts and logo ride the same bypass.
+            # Without it Caddy sent them to the Authentik sign-in (302) and the page
+            # showed a broken logo and a fallback font. Exact paths, not all of /static.
+            lines.append(f"    @console_login_public path {' '.join(_CONSOLE_LOGIN_PUBLIC_PATHS)}")
+            lines.append(f"    route @console_login_public {{")
             _emit_ak_header_strip("        ")
             lines.append(f"        reverse_proxy 127.0.0.1:5001 {{")
             lines.append(f"            transport http {{")
@@ -59579,6 +60037,90 @@ def mediamtx_logs():
     entries = [l for l in (r.stdout.strip().split('\n') if r.stdout.strip() else []) if l.strip()]
     return jsonify({'entries': entries})
 
+_MTX_YML_PATH = '/usr/local/etc/mediamtx.yml'
+
+
+def _mtx_login_capture(settings, deploy_cfg, steps):
+    """ops #1273 (public #739): save the operator's own MediaMTX login keys before Remove deletes
+    the file. Only with the switch ON, only when the file has authMethod http or jwt (see
+    modules/mediamtx_login.py). Changes `settings` in memory and returns True when it did; the
+    caller saves. A file that cannot be read leaves what was saved before as it is. Never raises:
+    Remove must go on."""
+    try:
+        if not _ml.is_on(settings):
+            return False
+        if deploy_cfg.get('target_mode') == 'remote':
+            remote = deploy_cfg.get('remote', {})
+            if not (remote.get('host') or '').strip():
+                return False
+            ok, text = _ssh_probe(remote, _as_root_sh(f'cat {_MTX_YML_PATH}'), timeout=15)
+            if not ok:
+                steps.append('Could not read the MediaMTX login rules to keep them; the earlier saved copy, if any, is unchanged')
+                return False
+        else:
+            try:
+                text = _read_priv(_MTX_YML_PATH)
+            except Exception:
+                steps.append('Could not read the MediaMTX login rules to keep them; the earlier saved copy, if any, is unchanged')
+                return False
+        kept = _ml.extract(text)
+        if (settings.get(_ml.SAVED_KEY) or '') == kept:
+            return False
+        settings[_ml.SAVED_KEY] = kept
+        steps.append(f'Saved your MediaMTX login rules (authMethod {_ml.method_of(kept)}) for the next deploy'
+                     if kept else 'No custom MediaMTX login rules to keep (authMethod is internal or missing, or the file could not be read as YAML); nothing saved')
+        return True
+    except Exception as e:
+        steps.append(f'Could not save the MediaMTX login rules: {str(e)[:120]}')
+        return False
+
+
+def _mtx_login_for_deploy(generated_yml, plog):
+    """ops #1273: the generated mediamtx.yml with the operator's saved login keys put back.
+    Returns (text, kept). With the switch OFF, or nothing saved, or any doubt: the generated text
+    and False, so a deploy never gets worse than it is today. The saved text is never logged."""
+    try:
+        settings = load_settings()
+        if not _ml.is_on(settings):
+            return generated_yml, False
+        saved = settings.get(_ml.SAVED_KEY) or ''
+        if not saved:
+            return generated_yml, False
+        new, ok = _ml.apply(generated_yml, saved)
+        if ok:
+            plog(f"✓ Kept your MediaMTX login rules (authMethod {_ml.method_of(saved)}); "
+                 "api, metrics and pprof stay open on this host")
+            return new, True
+        plog("⚠ Your saved MediaMTX login rules could not be used safely, so the generated login is used. "
+             "Set them again in the web editor.")
+    except Exception as e:
+        plog(f"⚠ Could not apply the saved MediaMTX login rules: {str(e)[:120]}")
+    return generated_yml, False
+
+
+@app.route('/api/mediamtx/keep-login', methods=['GET'])
+@login_required
+def mediamtx_keep_login_get():
+    settings = load_settings()
+    return jsonify({'on': _ml.is_on(settings), 'saved': _ml.method_of(settings.get(_ml.SAVED_KEY) or '')})
+
+
+@app.route('/api/mediamtx/keep-login', methods=['POST'])
+@login_required
+def mediamtx_keep_login_set():
+    """Switch "keep my MediaMTX login rules" on or off. {on: bool}. OFF also forgets the saved copy."""
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body.get('on'), bool):
+        return jsonify({'error': 'Say on or off.'}), 400
+    settings = load_settings()
+    settings[_ml.KEEP_KEY] = body['on']
+    if not body['on']:
+        settings.pop(_ml.SAVED_KEY, None)
+    save_settings(settings)
+    print(f"MediaMTX keep login rules: {'ON' if body['on'] else 'OFF'} (operator)", flush=True)
+    return jsonify({'success': True, 'on': body['on']})
+
+
 @app.route('/api/mediamtx/uninstall', methods=['POST'])
 @login_required
 def mediamtx_uninstall():
@@ -59590,6 +60132,10 @@ def mediamtx_uninstall():
     steps = []
     settings = load_settings()
     deploy_cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
+    # ops #1273: with "Keep my login rules" ON, save the box's own login keys BEFORE the file is
+    # deleted. Saved here, saved with the settings below; nothing else is changed by this step.
+    if _mtx_login_capture(settings, deploy_cfg, steps) and deploy_cfg.get('target_mode') != 'remote':
+        save_settings(settings)
     if deploy_cfg.get('target_mode') == 'remote':
         remote = deploy_cfg.get('remote', {})
         if (remote.get('host') or '').strip():
@@ -61051,20 +61597,29 @@ paths:
   teststream: {{}}
   all_others: {{}}
 """
-    tmp_yml = _local_private_tmp(mediamtx_yml, 'mediamtx-remote-', '.yml')
-    ok, _ = _module_copy(deploy_cfg, tmp_yml, f'{stage}/mediamtx.yml', log_fn=plog)
-    try:
-        os.remove(tmp_yml)
-    except Exception:
-        pass
+    # ops #1273: with "Keep my login rules" ON and rules saved at Remove, put them back.
+    _mtx_generated_yml = mediamtx_yml
+    mediamtx_yml, _mtx_login_kept = _mtx_login_for_deploy(mediamtx_yml, plog)
+
+    def _put_remote_yml(_text):
+        """Copy `_text` to the remote host as /usr/local/etc/mediamtx.yml. Returns (ok, error text)."""
+        _tmp = _local_private_tmp(_text, 'mediamtx-remote-', '.yml')
+        _ok, _ = _module_copy(deploy_cfg, _tmp, f'{stage}/mediamtx.yml', log_fn=plog)
+        try:
+            os.remove(_tmp)
+        except Exception:
+            pass
+        if not _ok:
+            return False, "✗ Failed to copy config to remote"
+        # ops #890: root:root in place, whoever the SSH user is (a plain `mv` kept the SSH user as owner).
+        _ok, _out = _module_run_root(deploy_cfg, f'install -D -m 644 -o root -g root {stage}/mediamtx.yml /usr/local/etc/mediamtx.yml && rm -f {stage}/mediamtx.yml', timeout=10)
+        if not _ok:
+            return False, f"✗ Could not write /usr/local/etc/mediamtx.yml on the remote host: {(_out or '')[-200:]}"
+        return True, ''
+
+    ok, _put_err = _put_remote_yml(mediamtx_yml)
     if not ok:
-        plog("✗ Failed to copy config to remote")
-        mediamtx_deploy_status.update({'running': False, 'error': True})
-        return
-    # ops #890: root:root in place, whoever the SSH user is (a plain `mv` kept the SSH user as owner).
-    ok, out = _module_run_root(deploy_cfg, f'install -D -m 644 -o root -g root {stage}/mediamtx.yml /usr/local/etc/mediamtx.yml && rm -f {stage}/mediamtx.yml', timeout=10)
-    if not ok:
-        plog(f"✗ Could not write /usr/local/etc/mediamtx.yml on the remote host: {(out or '')[-200:]}")
+        plog(_put_err)
         mediamtx_deploy_status.update({'running': False, 'error': True})
         return
     plog("✓ Configuration written")
@@ -61285,6 +61840,18 @@ paths:
     # ops #892: "Services started" used to print whatever systemd said. Check MediaMTX itself
     # (as root: a non-root SSH user cannot read the journal).
     _mtx_up, _mtx_out = _module_run_root(deploy_cfg, _MEDIAMTX_REMOTE_ACTIVE_SH, timeout=40)
+    if not _mtx_up and _mtx_login_kept:
+        # ops #1273: MediaMTX did not start with the operator's saved login rules. Put back the
+        # login this deploy generated and start again. The saved copy stays as it is.
+        plog("⚠ MediaMTX did not start with your saved login rules. Using the generated login instead.")
+        _fb_ok, _fb_err = _put_remote_yml(_mtx_generated_yml)
+        if _fb_ok:
+            _module_run_root(deploy_cfg, 'systemctl restart mediamtx', timeout=30)
+            _mtx_up, _mtx_out = _module_run_root(deploy_cfg, _MEDIAMTX_REMOTE_ACTIVE_SH, timeout=40)
+            if _mtx_up:
+                plog("✓ MediaMTX is active with the generated login. Check your login rules in the web editor.")
+        else:
+            plog(_fb_err)
     if not _mtx_up:
         plog(f"✗ MediaMTX did not start on the remote host: {(_mtx_out or '')[-300:]}")
         mediamtx_deploy_status.update({'running': False, 'error': True})
@@ -61765,6 +62332,9 @@ paths:
     runOnReady: ffmpeg -i rtsp://localhost:8554/live/$G1 -c copy -f rtsp rtsp://localhost:8554/$G1
     runOnReadyRestart: true
 """
+        # ops #1273: with "Keep my login rules" ON and rules saved at Remove, put them back.
+        _mtx_generated_yml = mediamtx_yml
+        mediamtx_yml, _mtx_login_kept = _mtx_login_for_deploy(mediamtx_yml, plog)
         _write_priv('/usr/local/etc/mediamtx.yml', mediamtx_yml)
         plog("✓ Configuration written to /usr/local/etc/mediamtx.yml")
         plog(f"  HLS viewer password: {'*' * max(0, len(hls_pass) - 4) + hls_pass[-4:]}")
@@ -62348,6 +62918,24 @@ WantedBy=multi-user.target
                     plog("✓ MediaMTX is active")
                     break
             time.sleep(2)
+        if not mtx_active and _mtx_login_kept:
+            # ops #1273: MediaMTX did not start with the operator's saved login rules. Put back the
+            # login this deploy generated, so the box comes up. The saved copy stays as it is.
+            plog("⚠ MediaMTX did not start with your saved login rules. Using the generated login instead.")
+            try:
+                _cur_yml = _read_priv('/usr/local/etc/mediamtx.yml')
+                _fb_yml = _ml.fallback(_cur_yml, _mtx_generated_yml)
+                _write_priv('/usr/local/etc/mediamtx.yml', _fb_yml)
+                subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True)
+                for _i in range(10):
+                    time.sleep(3)
+                    r = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']), capture_output=True, text=True)
+                    if r.stdout.strip() == 'active':
+                        mtx_active = True
+                        plog("✓ MediaMTX is active with the generated login. Check your login rules in the web editor.")
+                        break
+            except Exception as _fb_e:
+                plog(f"⚠ Could not put back the generated login: {str(_fb_e)[:120]}")
         if not mtx_active:
             plog("⚠ MediaMTX did not become active within 30s — check: systemctl status mediamtx")
         if mtx_active:
@@ -70968,11 +71556,30 @@ def _cloudtak_build_failure_hint(lines, cloudtak_dir=None):
                     _mp = [n for n in _pn if n not in ours]
                     _own = [n for n in _pn if n in ours]
                     out.append('  CloudTAK itself is not the problem.')
-                    out.append('  %s open TAK Portal → CloudTAK Marketplace, uninstall %s, then press Update again.'
-                               % (_CT_PLUGIN_STEP_PREFIX, ', '.join(_mp) if _mp else 'the plugin that added these files'))
-                    if _own:
-                        out.append('  %s: remove it on the CloudTAK page.' % ', '.join(_own))
-                    out.append('  Install it again when its author supports this CloudTAK version.')
+                    # ops #2415: Replay v1 (its api files are named replay*.ts). The Marketplace
+                    # uninstall of Replay v1 failed twice on a box, so it gets the three steps
+                    # with Replay's own remover, the same text as the Update guard. Replay v2 has
+                    # no such api files and keeps the old line. Half-installed (app/plugins/replay
+                    # gone): no name from the plugin folder, but every file is a Replay v1 file.
+                    _rp = [n for n in _mp if n.lower() == 'replay']
+                    _v1 = bool(_pf) and any(_CT_REPLAY_V1_FILE_RE.search(f) for f in _pf) and (
+                        bool(_rp) or (not _pn and all(_CT_REPLAY_V1_FILE_RE.search(f) for f in _pf)))
+                    if _v1:
+                        _mp = [n for n in _mp if n.lower() != 'replay']
+                        out.extend(_cloudtak_replay_v1_steps(
+                            cloudtak_dir, _cloudtak_replay_marketplace_dir(cloudtak_dir)))
+                        if _mp:
+                            out.append('  Also uninstall %s in the Marketplace before step 2. '
+                                       'Install it again when its author supports this CloudTAK version.'
+                                       % ', '.join(_mp))
+                        if _own:
+                            out.append('  %s: remove it on the CloudTAK page.' % ', '.join(_own))
+                    else:
+                        out.append('  %s open TAK Portal → CloudTAK Marketplace, uninstall %s, then press Update again.'
+                                   % (_CT_PLUGIN_STEP_PREFIX, ', '.join(_mp) if _mp else 'the plugin that added these files'))
+                        if _own:
+                            out.append('  %s: remove it on the CloudTAK page.' % ', '.join(_own))
+                        out.append('  Install it again when its author supports this CloudTAK version.')
             if lint_plugins:
                 out.append('  Errors are in CloudTAK plugin folder(s): %s (app/plugins/)'
                            % ', '.join(lint_plugins))
@@ -73083,6 +73690,70 @@ def _cloudtak_api_plugin_missing_packages(cloudtak_dir):
         return {}
 
 
+# ops #2415: the api files Replay v1 copies into CloudTAK (replay-export.ts, replay-player.ts,
+# replay-recorder.ts, retention/replay.ts, routes/replay.ts). Used only when the Marketplace
+# copy is gone and nothing else names the plugin.
+_CT_REPLAY_V1_FILE_RE = re.compile(r'(?:^|/)replay(?:-[a-z]+)?\.[cm]?[jt]s$')
+
+
+def _cloudtak_marketplace_owner_of_api_files(files, cloudtak_dir):
+    """ops #2415: names of the folders in cloudtak-marketplace-plugins/ whose core-integration/api/
+    holds one of these api files. This names a plugin that is only half installed (its api files
+    are in the tree, but app/plugins/<name> is gone). Read-only. Never raises: [] on any problem."""
+    names = []
+    try:
+        root = os.path.join(cloudtak_dir, 'cloudtak-marketplace-plugins')
+        safe = [f for f in files if f and not f.startswith('/') and '..' not in f.split('/')]
+        for d in sorted(os.listdir(root)):
+            ci = os.path.join(root, d, 'core-integration', 'api')
+            if d.startswith('.') or not os.path.isdir(ci):
+                continue
+            if any(os.path.isfile(os.path.join(ci, f)) for f in safe):
+                names.append(d)
+    except Exception:
+        return []
+    return names
+
+
+def _cloudtak_replay_marketplace_dir(cloudtak_dir):
+    """ops #2415: the folder name of Replay's Marketplace copy (it holds Replay's own install.sh),
+    or '' when there is none. Never raises."""
+    try:
+        root = os.path.join(cloudtak_dir, 'cloudtak-marketplace-plugins')
+        for d in sorted(os.listdir(root)):
+            if (not d.startswith('.') and d.lower() == 'replay'
+                    and os.path.isfile(os.path.join(root, d, 'install.sh'))):
+                return d
+    except Exception:
+        pass
+    return ''
+
+
+def _cloudtak_replay_v1_steps(cloudtak_dir, replay_dir=''):
+    """ops #2415: the three steps that get a box off Replay v1, as log lines (no plog, no I/O).
+    replay_dir is the folder of Replay's Marketplace copy, or '' when that copy is gone.
+
+    Box test (Mon Dec 21): the Marketplace uninstall of Replay v1 FAILED twice (the API lint
+    stops on Replay's own api/stateless/lib/retention/replay.ts and blames "cots") and it deletes
+    the plugin copy. Replay's own remover worked: Update then passed, and the Marketplace then
+    showed Replay as installed with an Update that installs v2. The first line keeps the
+    "To update:" prefix that _cloudtak_update_failed_note looks for."""
+    ct = shlex.quote(cloudtak_dir)
+    lines = ["  To update: do these 3 steps in order.",
+             "    1. Remove Replay v1. Run this on this server (the Marketplace uninstall can fail on Replay v1):"]
+    if not replay_dir:
+        # A private folder that is new each time (scanner finding, ops #1871): never a fixed name in /tmp.
+        lines.append('       d=$(mktemp -d) && git clone --depth 1 --branch v1.5.2 https://github.com/dfndr13/cloudtak-replay-plugin "$d"')
+        lines.append(f'       sudo "$d/install.sh" --remove --no-build {ct}; rm -rf "$d"')
+    else:
+        src = shlex.quote(os.path.join(cloudtak_dir, 'cloudtak-marketplace-plugins', replay_dir))
+        lines.append(f"       cd {src} && sudo ./install.sh --remove --no-build {ct}")
+    lines.append("    2. Press CloudTAK Update again.")
+    lines.append("    3. Open TAK Portal → CloudTAK Marketplace and press Update on Replay (install Replay if it is not listed as installed).")
+    lines.append("       Replay becomes v2, which supports this CloudTAK.")
+    return lines
+
+
 def _cloudtak_api_plugin_preflight(cloudtak_dir, plog, release_tag=''):
     """ops #1262: True when the plugin files in api/ can start on the NEW tree. False (with the
     reason and the way out already logged) when one imports a package the new api lacks: the
@@ -73093,14 +73764,48 @@ def _cloudtak_api_plugin_preflight(cloudtak_dir, plog, release_tag=''):
             return True
         files = sorted({f for fl in missing.values() for f in fl})
         _f, names = _cloudtak_lint_files_from_plugins(files, cloudtak_dir)
+        names = list(names)
+        # ops #2415: name a half-installed plugin (app/plugins/<name> gone) from its Marketplace copy.
+        try:
+            market = _cloudtak_marketplace_owner_of_api_files(files, cloudtak_dir)
+        except Exception:
+            market = []
+        # Replay v1 is the one plugin with its own way out. Its mark is a core-integration copy in
+        # the Marketplace folder; Replay v2 has none, so v2 never gets these steps.
+        replay_dir = next((n for n in market if n.lower() == 'replay'), '')
+        replay_v1 = bool(replay_dir)
+        # A failed Marketplace uninstall deletes that copy (box test, ops #2415) and leaves the
+        # api files. Then only the file names say it is Replay v1.
+        replay_copy_gone = False
+        if not market and all(n.lower() == 'replay' for n in names):
+            replay_copy_gone = any(_CT_REPLAY_V1_FILE_RE.search(f) for f in files)
+            replay_v1 = replay_copy_gone
+            if replay_copy_gone and not names:
+                names.append('Replay')
+        for n in market:
+            if n.lower() not in [x.lower() for x in names]:
+                names.append(n)
+        if replay_v1:
+            names = ['Replay' if n.lower() == 'replay' else n for n in names]
+        others = [n for n in names if n != 'Replay']
         who = ', '.join(names) if names else 'a plugin you installed'
         pk = ', '.join(sorted(missing))
         target = f"CloudTAK {release_tag}" if release_tag else 'the new CloudTAK'
         plog(f"✗ Update stopped before the build: {who} needs the npm package {pk}, which {target} no longer includes.")
         plog("  If the update went on, CloudTAK would restart again and again and the map and video would not load.")
         plog(f"  Files: {', '.join('api/' + f for f in files[:6])}" + (' …' if len(files) > 6 else ''))
-        plog(f"  To update: open TAK Portal → CloudTAK Marketplace, uninstall {who if names else 'that plugin'}, then press Update again.")
-        plog("  Install it again when its author supports this CloudTAK version.")
+        if replay_v1:
+            # AJ, Dec 18 (ops #2415): remove Replay, Update, then Replay v2. The guard only shows
+            # this and removes nothing. The first line keeps the "To update:" prefix that
+            # _cloudtak_update_failed_note looks for. The steps are one text for the guard and
+            # for the build-failure hint (_cloudtak_replay_v1_steps).
+            for _ln in _cloudtak_replay_v1_steps(cloudtak_dir, replay_dir):
+                plog(_ln)
+            if others:
+                plog(f"  Also uninstall {', '.join(others)} in the Marketplace before step 2. Install it again when its author supports this CloudTAK version.")
+        else:
+            plog(f"  To update: open TAK Portal → CloudTAK Marketplace, uninstall {who if names else 'that plugin'}, then press Update again.")
+            plog("  Install it again when its author supports this CloudTAK version.")
         return False
     except Exception as e:
         plog(f"  ⚠ Plugin package check skipped (non-fatal): {str(e)[:160]}")
@@ -74537,6 +75242,12 @@ EMAIL_RELAY_STUCK_MIN = 5      # this many queued messages, whatever the reason,
 _RELAY_AUTH_RE = re.compile(
     r'SASL authentication failed|authentication (?:failed|rejected|required)|'
     r'Username and Password not accepted|Application-specific password|\b53[45][-. ]\d', re.I)
+# ops #2235 (GH #1091): the provider took the login but refuses the From address
+# (Brevo: `451 4.0.0 Invalid from`, a subdomain that is not the authenticated domain).
+_RELAY_SENDER_RE = re.compile(
+    r'Invalid from\b|Sender address rejected|'
+    r'sender\b.{0,40}\b(?:not valid|not verified|unverified|not allowed|not authori[sz]ed)|'
+    r'from address\b.{0,40}\b(?:not|un)verified', re.I)
 _RELAY_REACH_RE = re.compile(
     r'Connection (?:timed out|refused)|Network is unreachable|No route to host|'
     r'Host or domain name not found|Name or service not known|conversation with .* timed out|'
@@ -74544,20 +75255,35 @@ _RELAY_REACH_RE = re.compile(
 _email_relay_health_cache = {'at': 0.0, 'data': None}
 
 
-def _parse_postqueue(out):
+def _parse_postqueue(out, from_addr=''):
     """`postqueue -p` text -> (messages queued, [deferral reason, ...]). The reason is the
-    parenthesised line under each queue entry; an empty queue says so on one line."""
+    parenthesised line under each queue entry; an empty queue says so on one line.
+    ops #2235 (GH #1091): a message keeps the From address it was queued with. When the user
+    has since changed the From address, a "sender refused" reason on a message queued with the
+    OLD address is history, not the current problem: leave it out, and do not count that message
+    (a Retry cannot send it, and the banner must not stay red over it)."""
     out = out or ''
     if 'Mail queue is empty' in out:
         return 0, []
-    reasons = [l.strip().strip('()') for l in out.splitlines() if l.strip().startswith('(')]
+    fa = (from_addr or '').strip().lower()
+    reasons, sender, old = [], '', 0
+    for l in out.splitlines():
+        h = re.match(r'^[0-9A-Za-z]{6,}[*!]?\s+\d+\s+\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+(\S+)\s*$', l)
+        if h:
+            sender = h.group(1).strip().lower()
+        elif l.strip().startswith('('):
+            r = l.strip().strip('()')
+            if fa and '@' in sender and sender != fa and _RELAY_SENDER_RE.search(r):
+                old += 1
+                continue
+            reasons.append(r)
     m = re.search(r'--\s*[\d.]+\s*\w*bytes? in (\d+) Requests?', out, re.I)
     count = int(m.group(1)) if m else len(re.findall(
         r'^[0-9A-Za-z]{6,}[*!]?\s+\d+\s', out, re.M))
-    return count, reasons
+    return max(0, count - old), reasons
 
 
-def _email_relay_problem(configured, postfix_state, queued, reasons, provider=''):
+def _email_relay_problem(configured, postfix_state, queued, reasons, provider='', from_addr=''):
     """The plain-words problem, or None when mail is flowing. Pure: all inputs are passed in.
     Returns {'kind', 'headline', 'detail', 'fix'}."""
     if not configured:
@@ -74586,6 +75312,33 @@ def _email_relay_problem(configured, postfix_state, queued, reasons, provider=''
                     f'Open the {where}, enter a new password or app password for your mail '
                     'account in "Switch Provider" (keep the same provider), and press '
                     'Switch Provider. Stuck mail is sent again right away.')}
+    sender = [r for r in reasons if _RELAY_SENDER_RE.search(r)]
+    if sender:
+        # ops #2235 (GH #1091): login works, the From address is refused. Name the address and
+        # its domain so the user sees which name Brevo has to know.
+        n = f'{queued:,} message{"s are" if queued != 1 else " is"} stuck. ' if queued else ''
+        fa = (from_addr or '').strip()
+        dom = fa.rsplit('@', 1)[1] if fa.count('@') == 1 and fa.rsplit('@', 1)[1] else ''
+        who = f'Your From address is {fa}. ' if dom else ''
+        return {'kind': 'sender',
+                'headline': 'Your mail provider is refusing the From address',
+                'detail': n + who + 'Guard Dog\'s update and security emails are not reaching you. '
+                          'The provider said: ' + sender[-1][:200],
+                'fix': (
+                    f'Open the {where}. In Brevo, the From address must be on a domain you '
+                    'authenticated there, written exactly the same'
+                    + (f' (a sub-name such as {dom} is a different name from its parent domain)'
+                       if dom and dom.count('.') >= 2 else '')
+                    + ', or be a sender you added and confirmed in Brevo (Senders, Domains & '
+                    'Dedicated IPs). Enter that address as the From address in "Switch Provider" '
+                    '(keep Brevo) and press Switch Provider. Mail already stuck keeps the old From address '
+                    'and is not sent; new mail uses the new one.'
+                    if provider == 'brevo' else
+                    f'Open the {where}. Your mail provider only accepts a From address on a '
+                    'domain or sender you verified with them. Enter such an address as the From '
+                    'address in "Switch Provider" (keep the same provider) and press Switch '
+                    'Provider. Mail already stuck keeps the old From address and is not sent; '
+                    'new mail uses the new one.')}
     if queued >= EMAIL_RELAY_STUCK_MIN:
         unreachable = any(_RELAY_REACH_RE.search(r) for r in reasons)
         last = reasons[-1][:200] if reasons else ''
@@ -74618,9 +75371,10 @@ def _email_relay_health(settings=None, force=False):
                 r = subprocess.run(['postqueue', '-p'], capture_output=True, text=True, timeout=20)
                 if r.returncode != 0:
                     raise RuntimeError((r.stderr or 'postqueue failed').strip()[:120])
-                queued, reasons = _parse_postqueue(r.stdout)
+                queued, reasons = _parse_postqueue(r.stdout, (relay.get('from_addr') or '').strip())
             problem = _email_relay_problem(True, state, queued, reasons,
-                                           (relay.get('provider') or '').strip())
+                                           (relay.get('provider') or '').strip(),
+                                           (relay.get('from_addr') or '').strip())
             data['queued'] = queued
             if problem:
                 data.update(problem, ok=False)
@@ -85630,6 +86384,33 @@ def authentik_uninstall():
     return jsonify({'success': True, 'steps': steps})
 
 
+# Reputation threshold limits. Authentik blocks a sign-in when the IP score is at or
+# below the threshold, and a new IP starts at 0, so 0 or more would block everyone.
+_AK_REP_THRESHOLD_MIN = -100
+_AK_REP_THRESHOLD_MAX = -1
+
+
+def _authentik_reputation_parse_threshold(raw):
+    """Return (threshold, None), or (None, plain error message) for a bad value."""
+    msg = ('Score threshold must be a whole number from %d to %d.'
+           % (_AK_REP_THRESHOLD_MIN, _AK_REP_THRESHOLD_MAX))
+    if isinstance(raw, bool):
+        return None, msg
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and len(raw.strip()) <= 7 and re.fullmatch(r'-?\d{1,6}', raw.strip()):
+        val = int(raw.strip())
+    else:
+        return None, msg
+    if val > _AK_REP_THRESHOLD_MAX:
+        return None, ('Score threshold must be below 0. A threshold of 0 or more '
+                      'would block every sign-in. Use %d to %d.'
+                      % (_AK_REP_THRESHOLD_MIN, _AK_REP_THRESHOLD_MAX))
+    if val < _AK_REP_THRESHOLD_MIN:
+        return None, msg
+    return val, None
+
+
 def _authentik_reputation_lower_limit(url, headers):
     """Return Authentik's reputation_lower_limit (System > Settings), or None.
 
@@ -85708,9 +86489,15 @@ def authentik_reputation_config_api():
         return jsonify({'ok': False, 'error': 'Authentik token not found'}), 400
     url     = _get_authentik_api_url(settings)
     headers = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
-    data      = request.get_json(force=True) or {}
+    data      = request.get_json(force=True, silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({'ok': False, 'error': 'Send a JSON object with enabled and threshold.'}), 400
     enabled   = bool(data.get('enabled', True))
-    threshold = int(data.get('threshold', -5))
+    threshold, bad = _authentik_reputation_parse_threshold(data.get('threshold', -5))
+    if bad:
+        return jsonify({'ok': False, 'error': bad}), 400
     try:
         req  = _req.Request(
             f'{url}/api/v3/policies/reputation/?search=infratak-brute-force',
@@ -85756,9 +86543,17 @@ def authentik_reputation_config_api():
         policy = next((p for p in resp.get('results', [])
                        if p.get('name') == 'infratak-brute-force'), None)
         if policy and policy.get('threshold') != threshold:
+            # Authentik's reputation serializer checks "IP or Username must be
+            # checked" on the PATCH body, not on the stored policy, so a body with
+            # only the threshold gets a 400 (seen live on test12, ops #2364). Send
+            # the two flags back with their current values; they do not change.
+            patch_body = {'threshold': threshold}
+            for flag in ('check_ip', 'check_username'):
+                if isinstance(policy.get(flag), bool):
+                    patch_body[flag] = policy[flag]
             _req.urlopen(_req.Request(
                 f'{url}/api/v3/policies/reputation/{policy["pk"]}/',
-                data=json.dumps({'threshold': threshold}).encode(),
+                data=json.dumps(patch_body).encode(),
                 headers=headers, method='PATCH'
             ), timeout=8)
         # A threshold below Authentik's reputation lower limit can never be
@@ -85767,11 +86562,24 @@ def authentik_reputation_config_api():
         lower_limit = _authentik_reputation_lower_limit(url, headers)
         limit_changed = False
         if lower_limit is not None and threshold < lower_limit:
-            _req.urlopen(_req.Request(
-                f'{url}/api/v3/admin/settings/',
-                data=json.dumps({'reputation_lower_limit': threshold}).encode(),
-                headers=headers, method='PATCH'
-            ), timeout=8)
+            try:
+                _req.urlopen(_req.Request(
+                    f'{url}/api/v3/admin/settings/',
+                    data=json.dumps({'reputation_lower_limit': threshold}).encode(),
+                    headers=headers, method='PATCH'
+                ), timeout=8)
+            except Exception:
+                # The policy threshold is already saved. Say so, so the operator
+                # does not think nothing changed. The exception text stays out of
+                # the answer (CodeQL py/stack-trace-exposure).
+                return jsonify({
+                    'ok': False,
+                    'threshold_saved': True,
+                    'error': ('The threshold %d was saved, but Authentik would not lower its '
+                              'reputation lower limit, so the policy cannot block yet. '
+                              'Set System > Settings > Reputation: lower limit to %d in Authentik.'
+                              % (threshold, threshold))
+                }), 502
             limit_changed = True
             lower_limit = threshold
         return jsonify({'ok': True, 'enabled': True, 'applied': applied, 'threshold': threshold,
@@ -92430,9 +93238,14 @@ def _authentik_apply_official_tunings(plog):
 # its own, after the v10.2.25 LDAP recycle/heal fix and in a later release than the
 # Authentik 2026.8.4 bump, so an LDAP regression points at one change. Gated on a
 # 3-box swap/reconnect/rollback T&E.
+# ops #2483: v1.26.1-p0 → v1.26.2-p0 (PgBouncer 1.26.2 of 2026-12-15, edoburu build of
+# 2026-12-17, amd64+arm64): ten security fixes, CVE-2026-145678 to CVE-2026-145687
+# (SCRAM and auth_query sign-in, double free and use-after-free, SCRAM nonce overflow,
+# StartupMessage read). Same minor line, no new settings, no changed defaults.
+# https://www.pgbouncer.org/changelog.html
 # Existing boxes are moved onto this pin by _ensure_authentik_pgbouncer_image()
 # (the install path only writes it when it first adds the service), in either
-# direction, so re-pinning v1.25.1-p0 is the rollback.
+# direction, so re-pinning the previous tag is the rollback.
 #
 # Note on tag format: edoburu/pgbouncer used unprefixed `1.22.0-p0` style tags
 # through early 2024, then switched to `v1.23.0-p0` style (with `v` prefix)
@@ -92440,7 +93253,7 @@ def _authentik_apply_official_tunings(plog):
 # for that pgbouncer version. Tags MUST be the exact DockerHub tag —
 # `edoburu/pgbouncer:1.25.1` (no `v`, no `-p0`) returns 404. Verified against
 # `https://hub.docker.com/v2/repositories/edoburu/pgbouncer/tags`.
-_AUTHENTIK_PGBOUNCER_IMAGE = 'edoburu/pgbouncer:v1.26.1-p0'
+_AUTHENTIK_PGBOUNCER_IMAGE = 'edoburu/pgbouncer:v1.26.2-p0'
 
 
 def _authentik_pgbouncer_pg_activity_breakdown(timeout_s=6):
@@ -114936,6 +115749,11 @@ def upload_takserver_package():
             #
             # arm64 remains container-ONLY, enforced above: .deb and .rpm are still
             # rejected there. This widens amd64; it does not loosen arm64.
+            if _tak_old_hardened_zip(fn):
+                # ops #2435: the 5.7 hardened bundle builds its database image from Iron Bank,
+                # which refuses anonymous pulls. Refuse it now, not at the first build.
+                os.remove(fp)
+                return jsonify({'error': _tak_old_hardened_msg(fn)}), 400
             results['packages'].append({'filename': fn, 'filepath': fp, 'pkg_type': 'docker', 'size_mb': sz})
         elif fn.endswith('.key') or 'gpg' in fn.lower():
             results['gpg_key'] = {'filename': fn, 'filepath': fp, 'size_mb': sz}
@@ -117592,6 +118410,37 @@ def _tak_artifact_version(filename):
         return None
 
 
+_TAK_OLD_HARDENED_ZIP_RE = re.compile(r'^takserver-docker-hardened-5\.7[-.]', re.I)
+
+
+def _tak_old_hardened_zip(filename):
+    """ops #2435: True for the 5.7 hardened bundle (takserver-docker-hardened-5.7-*).
+
+    Its database Dockerfile builds FROM registry1.dso.mil (Iron Bank), which now refuses
+    anonymous pulls (401), so the build stops. The standard 5.7 zip and the 5.8 or later
+    hardened zips use public base images and are not matched."""
+    return bool(_TAK_OLD_HARDENED_ZIP_RE.match(os.path.basename(str(filename or ''))))
+
+
+def _tak_old_hardened_msg(filename):
+    """Plain-words refusal for the 5.7 hardened bundle."""
+    return (f"{os.path.basename(str(filename or ''))} is the 5.7 hardened bundle. Its database image comes "
+            "from Iron Bank (registry1.dso.mil), which no longer lets this server pull it, so the install "
+            "would stop at the first build. Use the standard 5.7 zip (takserver-docker-5.7-RELEASE-NN.zip) "
+            "or the 5.8 or later hardened zip (takserver-docker-hardened-5.8-RELEASE-NN.zip) from tak.gov.")
+
+
+def _tak_usable_docker_zips(names):
+    """ops #2435: drop the 5.7 hardened zips from a list of takserver-docker zip names.
+    Returns (kept, message). `message` is the refusal text when NOTHING usable is left but a
+    5.7 hardened zip was there; otherwise None."""
+    kept = [f for f in names if not _tak_old_hardened_zip(f)]
+    dropped = [f for f in names if _tak_old_hardened_zip(f)]
+    if not kept and dropped:
+        return kept, _tak_old_hardened_msg(dropped[0])
+    return kept, None
+
+
 def _tak_msg_for_release(text, label):
     """10.5.0 T5: the 5.8 routes now also carry a 5.9 package (5.7 on PostgreSQL 15 goes to 5.9 through the
     same guided upgrade). Their messages name "5.8"; for another release the same message names that
@@ -118163,6 +119012,9 @@ def takserver_update():
             return jsonify({'error': 'Update already in progress'}), 409
         _zips = [f for f in os.listdir(UPLOAD_DIR)
                  if f.lower().endswith('.zip') and 'docker' in f.lower()]
+        _zips, _old_msg = _tak_usable_docker_zips(_zips)      # ops #2435
+        if _old_msg and not _resume58:
+            return jsonify({'error': _old_msg}), 400
         if not _zips and not _resume58:
             return jsonify({'error': _tak_msg_for_release('Container 5.8 upgrade: upload the takserver-docker '
                                                           'hardened .zip bundle.', _lbl58)}), 400
@@ -118258,6 +119110,9 @@ def takserver_update():
         if upgrade_status['running']:
             return jsonify({'error': 'Update already in progress'}), 409
         _zips = [f for f in os.listdir(UPLOAD_DIR) if f.lower().endswith('.zip') and 'docker' in f.lower()]
+        _zips, _old_msg = _tak_usable_docker_zips(_zips)      # ops #2435
+        if _old_msg:
+            return jsonify({'error': _old_msg}), 400
         if not _zips:
             return jsonify({'error': 'Container upgrade: upload the new takserver-docker-*.zip bundle (not a .deb).'}), 400
         _zip = os.path.join(UPLOAD_DIR, sorted(_zips, key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)))[-1])
@@ -125011,6 +125866,9 @@ def deploy_takserver():
             _method = 'container'
     if _method == 'container':
         zips = [f for f in os.listdir(UPLOAD_DIR) if f.lower().endswith('.zip') and 'docker' in f.lower()]
+        zips, _old_msg = _tak_usable_docker_zips(zips)        # ops #2435
+        if _old_msg:
+            return jsonify({'error': _old_msg}), 400
         if not zips:
             return jsonify({'error': 'No takserver-docker .zip found. Upload the official takserver-docker-*.zip bundle (container deploy — required on arm64).'}), 400
         selected_zip = sorted(zips)[-1]

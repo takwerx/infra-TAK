@@ -547,7 +547,7 @@ PATH_ALLOW_READONLY = (
 PATH_ALLOW_EXACT = (
     '/etc/fstab',
     '/etc/sysctl.conf',        # vm.overcommit_memory persistence (Redis BGSAVE fix)
-    '/etc/modprobe.d/99-infra-tak-hardened.conf',   # ops #1103 W8: nine `install NAME /bin/true`
+    '/etc/modprobe.d/99-infra-tak-hardened.conf',   # ops #1103 W8, #2412: ten `install NAME COMMAND`
                                                     # lines and nothing else (_check_modprobe_write)
     '/etc/docker/daemon.json',
     '/swapfile',
@@ -1288,12 +1288,19 @@ def _check_unit_write(path, content, mode):
 
 # ops #1103 W8: modprobe reads /etc/modprobe.d as root, and an `install NAME COMMAND` line
 # RUNS the command as root the next time something loads NAME. So the console may write exactly
-# one file there, and every line in it is either a comment or `install NAME /bin/true` for a
-# module on this list (file systems and protocols nothing of ours uses). Nothing else.
+# one file there, and every line in it is either a comment or `install NAME COMMAND` for a
+# module on this list (file systems and protocols nothing of ours uses), with the one command
+# that module is listed with. Nothing else.
+# ops #2412: `tls` (kernel TLS, CVE-2026-145930 "Dirty Wrap") joins with `/bin/false`, so that
+# `modprobe tls` exits non-zero. The nine old modules keep `/bin/true`. A dict, not a pattern
+# that takes either command for any module: a module can never get a command it is not listed with.
 MODPROBE_HARDEN_PATH = '/etc/modprobe.d/99-infra-tak-hardened.conf'
-MODPROBE_HARDEN_MODULES = frozenset({
-    'cramfs', 'freevxfs', 'hfs', 'hfsplus', 'jffs2', 'dccp', 'sctp', 'rds', 'tipc'})
-_MODPROBE_HARDEN_LINE_RE = re.compile(r'^install ([a-z0-9_]+) /bin/true$')
+MODPROBE_HARDEN_CMD = {
+    'cramfs': '/bin/true', 'freevxfs': '/bin/true', 'hfs': '/bin/true', 'hfsplus': '/bin/true',
+    'jffs2': '/bin/true', 'dccp': '/bin/true', 'sctp': '/bin/true', 'rds': '/bin/true',
+    'tipc': '/bin/true', 'tls': '/bin/false'}
+MODPROBE_HARDEN_MODULES = frozenset(MODPROBE_HARDEN_CMD)
+_MODPROBE_HARDEN_LINE_RE = re.compile(r'^install ([a-z0-9_]+) (/bin/true|/bin/false)$')
 
 
 def _check_modprobe_write(content):
@@ -1305,8 +1312,8 @@ def _check_modprobe_write(content):
         if not t or t.startswith('#'):
             continue
         m = _MODPROBE_HARDEN_LINE_RE.fullmatch(ln)
-        if not m or m.group(1) not in MODPROBE_HARDEN_MODULES:
-            raise Denied('modprobe: only `install NAME /bin/true` for the hardening list: %r' % t[:60])
+        if not m or MODPROBE_HARDEN_CMD.get(m.group(1)) != m.group(2):
+            raise Denied('modprobe: only `install NAME COMMAND` as the hardening list has it: %r' % t[:60])
 
 
 def _check_validated_write(req):
@@ -7011,6 +7018,38 @@ def _do_caddy_reload(req):
             **({} if r.returncode == 0 else {'error': out or f'rc={r.returncode}'})}
 
 
+# ops #2412: the kernel TLS module (`tls`, CVE-2026-145930 "Dirty Wrap") loads by itself on Ubuntu
+# 22.04 at the first TLS client call, so it is already loaded when Hardened writes the modprobe
+# file, and the file only stops later loads. This op takes it out of the running kernel. FIXED:
+# the argv is exactly `modprobe -r tls`. The request carries no module name, no flag, no path and
+# no text, so a hacked console cannot unload any other module. modprobe is the root-owned one, run
+# with the trusted PATH and a clean environment. It fails (and nothing else happens) when the module
+# is in use; the console then asks for a restart.
+UNLOAD_TLS_ARGV_TAIL = ('-r', 'tls')
+
+
+def _check_unload_tls(req):
+    if set(req) - {'op'}:
+        raise Denied('unload_tls: takes no fields')
+
+
+def _do_unload_tls(req):
+    modprobe = _sudoers_safe_binaries('modprobe')
+    if not modprobe:
+        return {'ok': False, 'error': 'no root-owned modprobe on this server'}
+    argv = [modprobe[0], *UNLOAD_TLS_ARGV_TAIL]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30, cwd='/',
+                           env={'PATH': BROKER_TRUSTED_PATH, 'LANG': 'C'})
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'error': 'modprobe -r tls did not return in 30s'}
+    except OSError as e:
+        return {'ok': False, 'error': f'modprobe -r tls could not be run: {e}'}
+    out = ((r.stdout or '') + (r.stderr or '')).strip()[-300:]
+    return {'ok': r.returncode == 0, 'rc': r.returncode,
+            **({} if r.returncode == 0 else {'error': out or f'rc={r.returncode}'})}
+
+
 # ── Wazuh agent (ops #1421; Security review ops #1422, conditions C1 to C12) ──
 # ONE op, fixed actions, no generic exec. The console never sends config text: this
 # file builds ossec.conf from a fixed template and validated fields, so a hacked
@@ -10813,6 +10852,8 @@ def _evaluate(req):
             _check_gd_remove(req)           # ops #645 W2 part 2b
         elif op == 'caddy_reload':
             _check_caddy_reload(req)        # ops #814
+        elif op == 'unload_tls':
+            _check_unload_tls(req)          # ops #2412
         elif op == 'wazuh_agent':
             _check_wazuh_agent(req)         # ops #1421
         elif op == 'wazuh_server':
@@ -10932,7 +10973,7 @@ def _dispatch(req, peer):
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'access_harden', 'wazuh_agent', 'wazuh_server'):
+              'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
             summary = req.get('container', '')
@@ -10968,6 +11009,8 @@ def _dispatch(req, peer):
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]}"
         elif op == 'caddy_reload':
             summary = CADDY_RELOAD_FILE
+        elif op == 'unload_tls':
+            summary = 'modprobe -r tls'
         elif op == 'wazuh_agent':
             # never the password, the certificate text or any file text (ops #1421 C3)
             summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]}"
@@ -11025,6 +11068,8 @@ def _dispatch(req, peer):
             return _do_gd_remove(req)
         if op == 'caddy_reload':
             return _do_caddy_reload(req)
+        if op == 'unload_tls':
+            return _do_unload_tls(req)
         if op == 'wazuh_agent':
             return _do_wazuh_agent(req)
         if op == 'wazuh_server':

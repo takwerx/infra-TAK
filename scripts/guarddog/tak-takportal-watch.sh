@@ -15,6 +15,17 @@ COOLDOWN_FILE="$STATE_DIR/takportal_last_restart"
 MAX_FAILS=3
 COOLDOWN_SECS=900
 WEB_SERVICE="tak-portal"   # upstream's SERVICE_NAME in ./takportal
+# ops #2385: restart-loop escalation. Every restart is recorded (epoch per line). LOOP_MIN
+# restarts inside LOOP_WINDOW_SECS is a loop: ONE extra mail + text per loop. The loop ends,
+# and the record and the "already told" flag are cleared, only after the stack has been up for
+# UP_CLEAR_CHECKS checks in a row (1 min each) — more than the 15 min cooldown, so a portal that
+# crashes again after a short good spell is still the same loop, not a new one.
+RESTARTS_FILE="$STATE_DIR/takportal_restarts"
+ESCALATED_FILE="$STATE_DIR/takportal_escalated"
+UPSTREAK_FILE="$STATE_DIR/takportal.upstreak"
+LOOP_MIN=3
+LOOP_WINDOW_SECS=21600
+UP_CLEAR_CHECKS=30
 
 mkdir -p "$STATE_DIR"
 
@@ -90,10 +101,21 @@ else
 fi
 if [ -z "$DOWN" ]; then
   echo 0 > "$FAIL_FILE"
+  # Up. Once it has stayed up long enough the loop (if any) is over.
+  if [ -f "$RESTARTS_FILE" ] || [ -f "$ESCALATED_FILE" ]; then
+    UPS=$(( $(cat "$UPSTREAK_FILE" 2>/dev/null || echo 0) + 1 ))
+    if [ "$UPS" -ge "$UP_CLEAR_CHECKS" ]; then
+      type gd_restart_episode_end >/dev/null 2>&1 && gd_restart_episode_end "$RESTARTS_FILE" "$ESCALATED_FILE"
+      rm -f "$UPSTREAK_FILE"
+    else
+      echo "$UPS" > "$UPSTREAK_FILE"
+    fi
+  fi
   exit 0
 fi
 
 # Failure
+echo 0 > "$UPSTREAK_FILE" 2>/dev/null
 FAILS=$(( $(cat "$FAIL_FILE" 2>/dev/null || echo 0) + 1 ))
 echo "$FAILS" > "$FAIL_FILE"
 
@@ -169,3 +191,34 @@ fi
 
 echo 0 > "$FAIL_FILE"
 date +%s > "$COOLDOWN_FILE"
+
+# ops #2385: restart-loop escalation. Record this restart. At LOOP_MIN restarts inside the window,
+# send ONE louder mail + text for the whole loop. The "already told" flag is set only when the mail
+# was handed to the sender (exit 0): if it failed, the next restart tries again.
+if type gd_restart_record >/dev/null 2>&1; then
+  gd_restart_record "$RESTARTS_FILE"
+  LOOP_N="$(gd_restart_count "$RESTARTS_FILE" "$LOOP_WINDOW_SECS")"
+  if [ "${LOOP_N:-0}" -ge "$LOOP_MIN" ] && [ ! -f "$ESCALATED_FILE" ]; then
+    LSUBJ="Guard Dog: TAK Portal restart loop on $SERVER_IDENTIFIER (${LOOP_N} restarts in 6 h)"
+    LBODY="TAK Portal has been restarted ${LOOP_N} times in the last 6 hours on $SERVER_IDENTIFIER.
+Restarting does not keep it up. Something is wrong that Guard Dog cannot fix.
+
+Last cause: TAK Portal service(s) not running: ${DOWN}
+Time (UTC): $TS
+
+This is the only loop alert. Guard Dog keeps restarting it, but sends no more mail about this loop.
+The TAK Portal monitor on the Guard Dog page shows red until TAK Portal stays up.
+Look at: docker compose logs (in $PORTAL_DIR) and /var/log/takguard/restarts.log
+"
+    if echo -e "$LBODY" | /opt/tak-guarddog/send-alert-email.sh "$LSUBJ" "ALERT_EMAIL_PLACEHOLDER"; then
+      date +%s > "$ESCALATED_FILE"
+    fi
+    if [ -f /opt/tak-guarddog/sms_send.sh ]; then
+      TMPF="$(mktemp /tmp/gd-sms.XXXXXX)"
+      printf '%s' "$LBODY" > "$TMPF"
+      /opt/tak-guarddog/sms_send.sh "$LSUBJ" "$TMPF" 2>/dev/null || true
+      rm -f "$TMPF"
+    fi
+    echo "$TS | escalate | TAK Portal restart loop: ${LOOP_N} restarts in 6 h — loop alert sent" >> /var/log/takguard/restarts.log
+  fi
+fi
