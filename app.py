@@ -38313,7 +38313,7 @@ def guarddog_test_email():
         try:
             time.sleep(3)
             _rh = _email_relay_health(settings, force=True)
-            if not _rh.get('ok') and _rh.get('kind') == 'login':
+            if not _rh.get('ok') and _rh.get('kind') in ('login', 'sender'):
                 return jsonify({'success': False,
                                 'error': (_rh.get('headline', '') + '. ' + _rh.get('fix', ''))[:400]})
         except Exception:
@@ -73850,6 +73850,12 @@ EMAIL_RELAY_STUCK_MIN = 5      # this many queued messages, whatever the reason,
 _RELAY_AUTH_RE = re.compile(
     r'SASL authentication failed|authentication (?:failed|rejected|required)|'
     r'Username and Password not accepted|Application-specific password|\b53[45][-. ]\d', re.I)
+# ops #2235 (GH #1091): the provider took the login but refuses the From address
+# (Brevo: `451 4.0.0 Invalid from`, a subdomain that is not the authenticated domain).
+_RELAY_SENDER_RE = re.compile(
+    r'Invalid from\b|Sender address rejected|'
+    r'sender\b.{0,40}\b(?:not valid|not verified|unverified|not allowed|not authori[sz]ed)|'
+    r'from address\b.{0,40}\b(?:not|un)verified', re.I)
 _RELAY_REACH_RE = re.compile(
     r'Connection (?:timed out|refused)|Network is unreachable|No route to host|'
     r'Host or domain name not found|Name or service not known|conversation with .* timed out|'
@@ -73870,7 +73876,7 @@ def _parse_postqueue(out):
     return count, reasons
 
 
-def _email_relay_problem(configured, postfix_state, queued, reasons, provider=''):
+def _email_relay_problem(configured, postfix_state, queued, reasons, provider='', from_addr=''):
     """The plain-words problem, or None when mail is flowing. Pure: all inputs are passed in.
     Returns {'kind', 'headline', 'detail', 'fix'}."""
     if not configured:
@@ -73899,6 +73905,31 @@ def _email_relay_problem(configured, postfix_state, queued, reasons, provider=''
                     f'Open the {where}, enter a new password or app password for your mail '
                     'account in "Switch Provider" (keep the same provider), and press '
                     'Switch Provider. Stuck mail is sent again right away.')}
+    sender = [r for r in reasons if _RELAY_SENDER_RE.search(r)]
+    if sender:
+        # ops #2235 (GH #1091): login works, the From address is refused. Name the address and
+        # its domain so the user sees which name Brevo has to know.
+        n = f'{queued:,} message{"s are" if queued != 1 else " is"} stuck. ' if queued else ''
+        fa = (from_addr or '').strip()
+        dom = fa.rsplit('@', 1)[1] if fa.count('@') == 1 and fa.rsplit('@', 1)[1] else ''
+        who = f'Your From address is {fa}. ' if dom else ''
+        return {'kind': 'sender',
+                'headline': 'Your mail provider is refusing the From address',
+                'detail': n + who + 'Guard Dog\'s update and security emails are not reaching you. '
+                          'The provider said: ' + sender[-1][:200],
+                'fix': (
+                    f'Open the {where}. In Brevo, the From address must be on a domain you '
+                    'authenticated there, written exactly the same'
+                    + (f' (a sub-name such as {dom} is a different name from its parent domain)'
+                       if dom and dom.count('.') >= 2 else '')
+                    + ', or be a sender you added and confirmed in Brevo (Senders, Domains & '
+                    'Dedicated IPs). Enter that address as the From address in "Switch Provider" '
+                    '(keep Brevo) and press Switch Provider. Stuck mail is sent again right away.'
+                    if provider == 'brevo' else
+                    f'Open the {where}. Your mail provider only accepts a From address on a '
+                    'domain or sender you verified with them. Enter such an address as the From '
+                    'address in "Switch Provider" (keep the same provider) and press Switch '
+                    'Provider. Stuck mail is sent again right away.')}
     if queued >= EMAIL_RELAY_STUCK_MIN:
         unreachable = any(_RELAY_REACH_RE.search(r) for r in reasons)
         last = reasons[-1][:200] if reasons else ''
@@ -73933,7 +73964,8 @@ def _email_relay_health(settings=None, force=False):
                     raise RuntimeError((r.stderr or 'postqueue failed').strip()[:120])
                 queued, reasons = _parse_postqueue(r.stdout)
             problem = _email_relay_problem(True, state, queued, reasons,
-                                           (relay.get('provider') or '').strip())
+                                           (relay.get('provider') or '').strip(),
+                                           (relay.get('from_addr') or '').strip())
             data['queued'] = queued
             if problem:
                 data.update(problem, ok=False)
