@@ -27,11 +27,21 @@ This file only decides WHAT to mail and WHAT the mail says:
   * Caps (fleet constants): 1 mail per 15 minutes, 8 alerts per mail, 6 mails per day.
 """
 
+import hashlib
+import math
 import re
 
 MIN_GAP_S = 900            # one mail per 15 minutes
 PER_MAIL = 8               # alerts listed in one mail
 PER_DAY = 6                # mails per day
+PER_DAY_NEW = 3            # extra mails per day, only for a kind of alert (rule + server) not mailed today
+MAX_PAIRS = 60             # kinds remembered for the day
+VIEW_FULL = 190            # the broker shows at most 200 lines; this many means the view is full
+NOTE_GAP = ('Some alerts may have been missed: more alerts came in since the last look than this console can '
+            'read at once. Open the Wazuh server page in the infra-TAK console and look at the full list.')
+NOTE_DROPPED = 'Some alert lines were too long to read here. Open the Wazuh server page and look at the full list.'
+NOTE_RESERVE = ('The daily mail limit was reached. This mail lists only alerts of a kind not mailed today. '
+                'Open the Wazuh server page for the rest.')
 SEEN_KEEP = 600            # alert ids remembered; the broker hands us at most 200 lines
 STATE_VERSION = 1
 
@@ -65,7 +75,8 @@ def alert_key(row):
 
 
 def new_state():
-    return {'v': STATE_VERSION, 'init': False, 'seen': [], 'last_mail': 0.0, 'day': '', 'day_count': 0}
+    return {'v': STATE_VERSION, 'init': False, 'seen': [], 'last_mail': 0.0, 'day': '', 'day_count': 0,
+            'held_key': '', 'cap_notice': '', 'pairs': [], 'extra': 0}
 
 
 def load_state(raw):
@@ -79,13 +90,23 @@ def load_state(raw):
     try:
         last = float(raw.get('last_mail', 0.0))
         cnt = int(raw.get('day_count', 0))
+        extra = int(raw.get('extra', 0))
     except (TypeError, ValueError, OverflowError):
+        return new_state()
+    if not math.isfinite(last):          # NaN and Infinity are not times
         return new_state()
     day = raw.get('day')
     if not isinstance(day, str) or len(day) > 10 or not isinstance(raw.get('init'), bool):
         return new_state()
+    pairs = raw.get('pairs')
+    if not isinstance(pairs, list) or not all(isinstance(x, str) and len(x) <= 160 for x in pairs):
+        pairs = []
+    held, notice = raw.get('held_key'), raw.get('cap_notice')
     return {'v': STATE_VERSION, 'init': raw['init'], 'seen': seen[-SEEN_KEEP:], 'last_mail': last,
-            'day': day, 'day_count': max(0, cnt)}
+            'day': day, 'day_count': max(0, cnt),
+            'held_key': held if isinstance(held, str) and len(held) <= 40 else '',
+            'cap_notice': notice if isinstance(notice, str) and len(notice) <= 10 else '',
+            'pairs': pairs[-MAX_PAIRS:], 'extra': max(0, extra)}
 
 
 def severe(rows):
@@ -93,12 +114,37 @@ def severe(rows):
     return [r for r in (rows or []) if isinstance(r, dict) and r.get('priority') == 1]
 
 
+def pair_key(row):
+    """One kind of alert: the rule on one server."""
+    return '%s|%s' % (safe_number(row.get('rule')), safe_token(row.get('agent'), 64))
+
+
+def set_key(rows, gap=False):
+    """A short name for a set of alerts to mail, so one held set is not offered to Guard Dog again each sweep."""
+    h = hashlib.sha1('\n'.join(sorted(alert_key(r) for r in rows or [])).encode('utf-8', 'replace'))
+    return ('g' if gap else 'a') + h.hexdigest()[:30]
+
+
+def missed(state, rows):
+    """True when the view of the alerts moved past everything we remembered: more than about 200 lines came
+    in since the last look, so a severe alert may have left the view without a mail (Security, 2d-b item 1)."""
+    st = load_state(state)
+    keys = {alert_key(r) for r in (rows or []) if isinstance(r, dict)}
+    return bool(st['init'] and st['seen'] and len(keys) >= VIEW_FULL and not (keys & set(st['seen'])))
+
+
+def _new_day(st, today):
+    if st['day'] != today:
+        st['day'], st['day_count'], st['extra'], st['pairs'], st['cap_notice'] = today, 0, 0, [], ''
+
+
 def decide(state, rows, now, today):
     """What to do for this sweep. Returns (action, rows_to_mail, new_state).
 
     action: 'init' (first sweep: remember what is there, send nothing), 'nothing', 'wait' (inside the 15
-    minutes), 'day-cap', or 'send'. The state returned is what to store NOW; after a successful send the
-    caller uses `after_send`."""
+    minutes), 'day-cap', 'cap-notice' (the one "limit reached" mail of the day), or 'send'. At the day cap
+    a 'send' lists only kinds of alert (rule + server) not mailed today, up to PER_DAY_NEW times. The state
+    returned is what to store NOW; after a successful send the caller uses `after_send`."""
     st = load_state(state)
     keys = [alert_key(r) for r in (rows or []) if isinstance(r, dict)]
     if not st['init']:
@@ -107,14 +153,20 @@ def decide(state, rows, now, today):
         return 'init', [], st
     seen = set(st['seen'])
     fresh = [r for r in severe(rows) if alert_key(r) not in seen]
-    # keep the memory in step with what the broker shows, so it never grows
-    if not fresh:
+    gap = missed(st, rows)
+    if not fresh and not gap:
+        # nothing severe: remember the view, so a long quiet spell is not mistaken for a gap
+        st['seen'] = sorted(seen | set(keys))[-SEEN_KEEP:]
         return 'nothing', [], st
-    if st['day'] != today:
-        st['day'], st['day_count'] = today, 0
+    _new_day(st, today)
     if now - st['last_mail'] < MIN_GAP_S and now >= st['last_mail']:
         return 'wait', fresh, st
     if st['day_count'] >= PER_DAY:
+        novel = [r for r in fresh if pair_key(r) not in st['pairs']]
+        if novel and st['extra'] < PER_DAY_NEW:
+            return 'send', novel, st
+        if st['cap_notice'] != today:
+            return 'cap-notice', fresh, st
         return 'day-cap', fresh, st
     return 'send', fresh, st
 
@@ -125,14 +177,43 @@ def after_send(state, rows, fresh, now, today):
     st = load_state(state)
     st['seen'] = sorted(set(st['seen']) | {alert_key(r) for r in (rows or []) if isinstance(r, dict)})[-SEEN_KEEP:]
     st['last_mail'] = float(now)
-    if st['day'] != today:
-        st['day'], st['day_count'] = today, 0
-    st['day_count'] += 1
+    _new_day(st, today)
+    if st['day_count'] >= PER_DAY:
+        st['extra'] += 1
+    else:
+        st['day_count'] += 1
+    st['pairs'] = (st['pairs'] + [pair_key(r) for r in (fresh or []) if isinstance(r, dict)])[-MAX_PAIRS:]
+    st['held_key'] = ''
     return st
+
+
+def after_cap_notice(state, now, today):
+    st = load_state(state)
+    _new_day(st, today)
+    st['last_mail'] = float(now)
+    st['cap_notice'] = today
+    st['held_key'] = ''
+    return st
+
+
+def cap_subject(ident):
+    return 'Wazuh: daily alert mail limit reached on %s' % (safe_token(ident, 80) or 'your server')
+
+
+def cap_body(ident):
+    return '\n'.join([
+        'Wazuh alert mail from %s reached its limit of %d mails today.' % (safe_token(ident, 80) or 'your server', PER_DAY),
+        '',
+        'More alerts may follow. Until tomorrow (UTC) this console mails only up to %d more mails, and only about '
+        'a kind of alert it has not mailed today.' % PER_DAY_NEW,
+        'Open the Wazuh server page in the infra-TAK console to see every alert.',
+        'This mail uses the Guard Dog alert address and its pause setting.'])
 
 
 def subject(count, ident):
     n = int(count)
+    if n == 0:
+        return 'Wazuh: some alerts may have been missed on %s' % (safe_token(ident, 80) or 'your server')
     return 'Wazuh: %d alert%s to look at first on %s' % (n, '' if n == 1 else 's', safe_token(ident, 80) or 'your server')
 
 
@@ -154,23 +235,28 @@ def _one(i, r):
         '   What happened: %s' % what,
         '   Why it matters: %s' % why,
         '   What to do: %s' % todo,
-        '   Server: %s. Wazuh rule %s, level %d. Time: %s' % (safe_token(r.get('agent')) or '?', rid or '?', lvl,
-                                                              safe_time(r.get('time')) or '?'),
+        # dots are written [.] so a mail program does not turn a host name into a link
+        '   Server: %s. Wazuh rule %s, level %d. Time: %s' % (
+            safe_token(r.get('agent')).replace('.', '[.]') or '?', rid or '?', lvl, safe_time(r.get('time')) or '?'),
         '',
     ]
 
 
-def body(rows, ident):
-    """The plain-text mail. `rows` are severe rows, newest first."""
+def body(rows, ident, notes=()):
+    """The plain-text mail. `rows` are severe rows, newest first. `notes` are fixed sentences from this file."""
     n = len(rows)
     shown = rows[:PER_MAIL]
-    out = ['Wazuh found %d alert%s that need a look first on %s.' % (n, '' if n == 1 else 's',
-                                                                      safe_token(ident, 80) or 'your server'), '']
+    who = safe_token(ident, 80) or 'your server'
+    out = (['Wazuh found %d alert%s that need a look first on %s.' % (n, '' if n == 1 else 's', who), ''] if n
+           else ['Wazuh may have missed some alerts on %s.' % who, ''])
     for i, r in enumerate(shown, 1):
         out.extend(_one(i, r))
     if n > len(shown):
         out.append('And %d more. Open the Wazuh server page in the infra-TAK console to see them.' % (n - len(shown)))
         out.append('')
+    for note in notes:
+        if note in (NOTE_GAP, NOTE_DROPPED, NOTE_RESERVE):
+            out.extend([note, ''])
     out.append('Open the Wazuh server page in the infra-TAK console for the full list.')
     out.append('This mail uses the Guard Dog alert address and its pause setting. It is sent at most once every '
                '15 minutes.')

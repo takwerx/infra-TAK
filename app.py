@@ -78087,7 +78087,7 @@ def _wazuh_server_op(req, timeout=900):
     return _b._do_wazuh_server(req)
 
 
-def _wazuh_alert_mail(subject, body):
+def _wazuh_alert_mail(subject, body, repeat=False):
     """ops #1421 phase 2 step 2d-b: the one way the Wazuh server module sends mail. It goes to the Guard Dog
     alert address by the Guard Dog path (Email Relay on localhost:25), so the pause and quiet-window rules
     apply as they do for every other alert. Returns 'sent', 'held' (paused or quiet window) or
@@ -78095,6 +78095,8 @@ def _wazuh_alert_mail(subject, body):
     to_addr = (load_settings().get('guarddog_alert_email') or '').strip()
     if not to_addr or not _safe_alert_emails(to_addr):
         return 'no-recipient'
+    if repeat and (_gd_alerts_pause_state()[0] or _gd_quiet_state()[0]):
+        return 'held'      # this set is already held: no second hold record (Security, ops #1421 2d-b item 6)
     return 'sent' if _guarddog_send_alert_email_via_relay(to_addr, subject, body) else 'held'
 
 

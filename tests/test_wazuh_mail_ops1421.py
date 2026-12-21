@@ -57,15 +57,18 @@ class Console:
         self.sent, self.audits, self.calls = [], [], []
         self.fail = False
         self.hold = False
+        self.dropped = 0
+        self.repeats = []
         self.ctx = {'load_settings': lambda: self.settings, 'save_settings': lambda s: None,
                     '_wazuh_server_op': self._op, 'audit': lambda e, d='': self.audits.append((e, d)),
                     'CONFIG_DIR': str(tmp_path), '_wazuh_alert_mail': mail or self._mail}
 
     def _op(self, req, timeout):
         self.calls.append(req['action'])
-        return {'ok': True, 'lines': list(self.lines)}
+        return {'ok': True, 'lines': list(self.lines)[-200:], 'dropped': self.dropped}   # the broker shows the last 200
 
-    def _mail(self, subject, body):
+    def _mail(self, subject, body, repeat=False):
+        self.repeats.append(repeat)
         if self.fail:
             raise OSError('smtp down')
         if not self.to:
@@ -167,7 +170,8 @@ def test_six_mails_a_day_at_most(tmp_path):
         c.lines.append(line(k, level=14))
         r = sweep(c, 20 * k)
         n += r == 'sent'
-    assert n == M.PER_DAY == len(c.sent)
+    assert n == M.PER_DAY == len(c.sent) - 1
+    assert 'limit' in c.sent[-1][0], 'the seventh mail is the one limit notice'
     assert r == 'day-cap'
     # the next day the held alerts go out in one mail
     assert S.mail_sweep(c.ctx, now=T0 + 20 * 60 * 10, today='2026-12-21') == 'sent'
@@ -361,3 +365,147 @@ def test_the_two_mail_files_stay_in_step_with_the_alert_rows():
     row = S.parse_alerts([line(1, level=14)])[0]
     for k in ('id', 'time', 'level', 'rule', 'agent', 'title', 'what', 'why', 'todo', 'priority', 'source'):
         assert k in row
+
+
+# ── Security's read of 2d-b (ops #1422, comment 7906337073) ──────────────────────
+
+def test_item1_a_severe_alert_pushed_out_of_the_view_by_300_low_alerts_is_reported_as_possibly_missed(tmp_path):
+    c = Console(tmp_path, [line(0, level=3, rule='99999')])
+    assert sweep(c) == 'init'
+    c.lines += [line(1, level=14, rule='99990')] + [line(i, level=3, rule='99999') for i in range(2, 302)]
+    assert sweep(c, 20) == 'sent'
+    subj, text = c.sent[-1]
+    assert 'may have been missed' in subj and M.NOTE_GAP in text
+    assert 'CALLSIGN' not in text
+    # the gap is closed by that mail: the same view says nothing the next time
+    assert sweep(c, 40) == 'nothing'
+
+
+def test_item1_a_long_quiet_spell_is_not_mistaken_for_a_gap(tmp_path):
+    c = Console(tmp_path, [line(0, level=3, rule='99999')])
+    sweep(c)
+    n = 1
+    for k in range(1, 8):                         # 150 low alerts between looks: never a full view of new lines
+        c.lines += [line(n + i, level=3, rule='99999') for i in range(150)]
+        n += 150
+        assert sweep(c, 5 * k) == 'nothing'
+    assert c.sent == []
+
+
+def test_item1_a_gap_with_a_new_severe_alert_lists_it_and_says_alerts_may_be_missed(tmp_path):
+    c = Console(tmp_path, [line(0, level=3, rule='99999')])
+    sweep(c)
+    c.lines += [line(i, level=3, rule='99999') for i in range(1, 260)] + [line(900, level=14, rule='99990')]
+    assert sweep(c, 20) == 'sent'
+    assert 'Wazuh found 1 alert' in c.sent[-1][1] and M.NOTE_GAP in c.sent[-1][1]
+
+
+def test_item2_six_sends_then_a_seventh_severe_alert_is_not_silent(tmp_path):
+    c = Console(tmp_path, [])
+    sweep(c)
+    for k in range(1, 7):
+        c.lines.append(line(k, level=14, rule='5712'))
+        assert sweep(c, 20 * k) == 'sent'
+    assert len(c.sent) == M.PER_DAY
+    c.lines.append(line(7, level=14, rule='5712'))
+    assert sweep(c, 20 * 7) == 'cap-notice'
+    assert 'limit' in c.sent[-1][0] and 'CALLSIGN' not in c.sent[-1][1]
+    assert ('wazuh_server_alert_mail', 'daily-limit notice') in c.audits
+    c.lines.append(line(8, level=14, rule='5712'))
+    assert sweep(c, 20 * 8) == 'day-cap' and len(c.sent) == M.PER_DAY + 1, 'one notice a day, not one a sweep'
+
+
+def test_item2_a_new_kind_of_alert_still_gets_through_after_the_cap_but_the_repeated_kind_does_not(tmp_path):
+    c = Console(tmp_path, [])
+    sweep(c)
+    for k in range(1, 7):
+        c.lines.append(line(k, level=14, rule='5712', agent='srv1'))
+        sweep(c, 20 * k)
+    c.lines.append(line(50, level=14, rule='5712', agent='srv1'))          # the same kind: not new
+    assert sweep(c, 140) == 'cap-notice'
+    c.lines.append(line(51, level=14, rule='87105', agent='srv2'))         # a new kind
+    assert sweep(c, 160) == 'sent'
+    assert 'level 14' in c.sent[-1][1] and 'rule 87105' in c.sent[-1][1] and 'rule 5712' not in c.sent[-1][1]
+    assert M.NOTE_RESERVE in c.sent[-1][1]
+    for k in range(3):                                                      # the extra budget is small
+        c.lines.append(line(60 + k, level=14, rule='9%d' % k, agent='srv3'))
+        sweep(c, 180 + 20 * k)
+    assert len(c.sent) <= M.PER_DAY + 1 + M.PER_DAY_NEW
+
+
+def test_item3_a_line_too_long_to_read_adds_one_fixed_sentence_to_the_mail(tmp_path):
+    c = Console(tmp_path, [])
+    sweep(c)
+    c.dropped = 2
+    c.lines.append(line(1, level=14))
+    assert sweep(c, 20) == 'sent' and M.NOTE_DROPPED in c.sent[-1][1]
+
+
+def test_item4_a_host_name_as_the_agent_name_is_not_a_link_in_the_mail(tmp_path):
+    c = Console(tmp_path, [])
+    sweep(c)
+    c.lines.append(line(1, level=14, agent='www.example.com'))
+    assert sweep(c, 20) == 'sent'
+    text = c.sent[-1][1]
+    assert 'www[.]example[.]com' in text and 'www.example.com' not in text
+
+
+def test_item5_a_deeply_nested_line_is_skipped_and_the_sweep_goes_on(tmp_path):
+    deep = '[' * 100000 + ']' * 100000
+    assert S.parse_alerts([deep, line(1, level=14)]) and len(S.parse_alerts([deep])) == 0
+    c = Console(tmp_path, [])
+    sweep(c)
+    c.lines += [deep, line(1, level=14)]
+    assert sweep(c, 20) == 'sent'
+    (tmp_path / S.MAIL_STATE_FILE).write_text(deep)                          # a hostile state file is a fresh state
+    S._MAIL_MEM.clear()
+    assert S._mail_state_read(c.ctx)['init'] is False               # no raise; a fresh state
+
+
+def test_item6_a_held_set_is_offered_to_guard_dog_once_then_only_asked_about(tmp_path):
+    c = Console(tmp_path, [])
+    sweep(c)
+    c.lines.append(line(1, level=14))
+    c.hold = True
+    for k in range(1, 6):
+        assert sweep(c, k) == 'held'
+    assert c.repeats == [False, True, True, True, True]
+    # the window ends: the same set goes out, with a normal call
+    c.hold = False
+    assert sweep(c, 10) == 'sent' and c.repeats[-1] is True and len(c.sent) == 1
+    c.lines.append(line(2, level=14))
+    c.hold = True
+    assert sweep(c, 40) == 'held' and c.repeats[-1] is False, 'a new set is a new offer'
+
+
+def test_item6_the_seam_makes_no_hold_record_for_a_repeat():
+    blk = APP.split('def _wazuh_alert_mail(')[1].split('\n\n\n')[0]
+    assert 'repeat' in blk and blk.index('repeat') < blk.index('_guarddog_send_alert_email_via_relay')
+    assert '_gd_quiet_hold' not in blk
+
+
+def test_item7_nan_and_infinity_are_not_times_and_a_sweep_in_an_uninstall_writes_nothing(tmp_path):
+    for bad in (float('nan'), float('inf')):
+        raw = M.new_state()
+        raw['init'] = True
+        raw['last_mail'] = bad
+        assert M.load_state(raw) == M.new_state()
+    c = Console(tmp_path, [])
+    sweep(c)
+    state_file = tmp_path / S.MAIL_STATE_FILE
+    assert state_file.exists()
+    c.lines.append(line(1, level=14))
+    state_file.unlink()
+    S._MAIL_MEM.clear()
+    orig = S._saved
+    calls = {'n': 0}
+
+    def saved_then_gone(ctx):
+        calls['n'] += 1
+        return orig(ctx) if calls['n'] == 1 else None       # uninstalled while the sweep ran
+    S._saved = saved_then_gone
+    try:
+        sweep(c, 20)
+    finally:
+        S._saved = orig
+    assert not state_file.exists(), 'the sweep must not bring the state file back after an uninstall'

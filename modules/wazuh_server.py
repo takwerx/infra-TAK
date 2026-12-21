@@ -159,7 +159,7 @@ def parse_alerts(lines, limit=100):
     for ln in reversed(lines or []):
         try:
             j = json.loads(ln)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):       # a deeply nested line is skipped, never fatal
             continue
         if not isinstance(j, dict):
             continue
@@ -213,7 +213,7 @@ def _mail_state_read(ctx):
     try:
         with open(_mail_state_path(ctx)) as f:
             st = _mail.load_state(json.load(f))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         st = _mail.new_state()
     mem = _MAIL_MEM.get(_mail_state_path(ctx))
     if mem and mem['init'] and (not st['init'] or mem['last_mail'] > st['last_mail']):
@@ -254,6 +254,9 @@ def _mail_state_delete(ctx):
         pass
 
 
+_SWEEP_NOTED = {'dropped': 0, 'read_failed': False}     # so a repeating condition is written to the journal once
+
+
 def mail_sweep(ctx, now=None, today=None):
     """One look at the alerts; mail the severe new ones. Returns a short word (tests and the journal use it).
     Never raises. Nothing is sent unless a server is installed and the Guard Dog address is set."""
@@ -264,16 +267,55 @@ def mail_sweep(ctx, now=None, today=None):
         today = today or time.strftime('%Y-%m-%d', time.gmtime(now))
         r = op(ctx, {'action': 'read_alerts'}, 60)
         if not r.get('ok'):
+            if not _SWEEP_NOTED['read_failed']:
+                print('[wazuh_server] severe-alert mail: the alerts could not be read', flush=True)
+            _SWEEP_NOTED['read_failed'] = True
             return 'read-failed'
+        _SWEEP_NOTED['read_failed'] = False
         rows = parse_alerts(r.get('lines'), limit=200)
-        action, fresh, st = _mail.decide(_mail_state_read(ctx), rows, now, today)
-        if action in ('init', 'nothing', 'wait', 'day-cap'):
-            if action == 'init' and not _mail_state_write(ctx, st):
+        try:
+            dropped = max(0, int(r.get('dropped') or 0))
+        except (TypeError, ValueError, OverflowError):
+            dropped = 0
+        if dropped != _SWEEP_NOTED['dropped']:
+            _SWEEP_NOTED['dropped'] = dropped
+            if dropped:
+                print(f'[wazuh_server] severe-alert mail: {dropped} alert line(s) were too long to read', flush=True)
+
+        def save(state):
+            # an uninstall that began during this sweep must not get its state file back (Security, item 7)
+            if not _saved(ctx):
+                return False
+            return _mail_state_write(ctx, state)
+
+        prev = _mail_state_read(ctx)
+        gap = _mail.missed(prev, rows)
+        action, fresh, st = _mail.decide(prev, rows, now, today)
+        if action == 'init':
+            if not save(st):
                 print('[wazuh_server] severe-alert mail: the state file could not be saved', flush=True)
             return action
+        if action == 'nothing':
+            if st != prev:
+                save(st)
+            return action
+        if action == 'wait':
+            return action
+        if action == 'day-cap':
+            return action
         ident = default_server(ctx) or (_saved(ctx).get('server') or '')
+        if action == 'cap-notice':
+            subj, text, key = _mail.cap_subject(ident), _mail.cap_body(ident), 'cap-notice'
+        else:
+            notes = ([_mail.NOTE_GAP] if gap else []) + ([_mail.NOTE_DROPPED] if dropped else []) \
+                + ([_mail.NOTE_RESERVE] if st['day_count'] >= _mail.PER_DAY else [])
+            subj, text, key = _mail.subject(len(fresh), ident), _mail.body(fresh, ident, notes), _mail.set_key(fresh, gap)
+            if gap:
+                print('[wazuh_server] severe-alert mail: alerts may have been missed (the view moved on)', flush=True)
+        repeat = prev.get('held_key') == key
         try:
-            res = ctx['_wazuh_alert_mail'](_mail.subject(len(fresh), ident), _mail.body(fresh, ident))
+            # a set Guard Dog already holds is asked about again without a new hold record
+            res = ctx['_wazuh_alert_mail'](subj, text, repeat=True) if repeat else ctx['_wazuh_alert_mail'](subj, text)
         except Exception as e:      # noqa: BLE001 — not marked as sent: the next sweep tries again
             print(f'[wazuh_server] severe-alert mail failed: {_kind(e)}', flush=True)
             return 'send-failed'
@@ -281,8 +323,17 @@ def mail_sweep(ctx, now=None, today=None):
             print('[wazuh_server] severe-alert mail not sent: no Guard Dog alert address is set', flush=True)
             return 'no-recipient'
         if res != 'sent':
-            return 'held'          # paused or in a quiet window: Guard Dog's own rule
-        if not _mail_state_write(ctx, _mail.after_send(st, rows, fresh, now, today)):
+            if not repeat:
+                st['held_key'] = key           # paused or in a quiet window: Guard Dog's own rule
+                save(st)
+            return 'held'
+        if action == 'cap-notice':
+            if not save(_mail.after_cap_notice(st, now, today)):
+                print('[wazuh_server] daily-limit mail sent but the state file could not be saved', flush=True)
+            _audit(ctx, 'wazuh_server_alert_mail', 'daily-limit notice')
+            print('[wazuh_server] severe-alert mail: the daily limit was reached; one notice sent', flush=True)
+            return 'cap-notice'
+        if not save(_mail.after_send(st, rows, fresh, now, today)):
             print('[wazuh_server] severe-alert mail sent but the state file could not be saved', flush=True)
         _audit(ctx, 'wazuh_server_alert_mail', f'alerts={len(fresh)}')
         print(f'[wazuh_server] severe-alert mail sent ({len(fresh)} alerts)', flush=True)
