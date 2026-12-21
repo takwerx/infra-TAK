@@ -52040,7 +52040,9 @@ def _startup_le_renewal_pass_off_argv():
     not on a command line. This boot path does not regenerate the script (that needs the
     certificate paths), so it edits the installed text with _le_renew_text_pass_from_env and
     checks the copy. Idempotent and non-fatal: on any doubt the script stays as it is."""
-    path = LE_RENEW_SCRIPT if os.path.exists(LE_RENEW_SCRIPT) else LE_RENEW_SCRIPT_OLD
+    # Only the root-only path. A script still at the old path is moved first
+    # (_startup_move_le_renewal_script); root does not write in /opt/tak here.
+    path = LE_RENEW_SCRIPT
     try:
         if not os.path.exists(path):
             return
@@ -52048,11 +52050,7 @@ def _startup_le_renewal_pass_off_argv():
         out = _le_renew_text_pass_from_env(src)
         if out == src:
             return
-        if path == LE_RENEW_SCRIPT:
-            _le_renew_write(out)
-        else:
-            _write_priv(path, out)
-            subprocess.run(_sudo_wrap(['chmod', '+x', path]), capture_output=True)
+        _le_renew_write(out)
         if (_read_priv(path) or '') != out:
             print('Startup migration: ⚠ LE renewal script: the password change did not verify', flush=True)
             return
@@ -52169,7 +52167,9 @@ def _startup_le_renewal_account_write():
     installed text with _le_renew_text_account_write and checks the copy. It runs after the
     ops #1530 step, which gives a Docker script the text this step knows. Idempotent and
     non-fatal: on any doubt the script stays as it is, with a log line."""
-    path = LE_RENEW_SCRIPT if os.path.exists(LE_RENEW_SCRIPT) else LE_RENEW_SCRIPT_OLD
+    # Only the root-only path. A script still at the old path is moved first
+    # (_startup_move_le_renewal_script); root does not write in /opt/tak here.
+    path = LE_RENEW_SCRIPT
     try:
         if not os.path.exists(path):
             return
@@ -52181,11 +52181,7 @@ def _startup_le_renewal_account_write():
             print('Startup migration: ⚠ LE renewal script: text not known, left as it is. '
                   'Run the TAK Server 8446 certificate step again to write a new one.', flush=True)
             return
-        if path == LE_RENEW_SCRIPT:
-            _le_renew_write(out)
-        else:
-            _write_priv(path, out)
-            subprocess.run(_sudo_wrap(['chmod', '+x', path]), capture_output=True)
+        _le_renew_write(out)
         if (_read_priv(path) or '') != out:
             print('Startup migration: ⚠ LE renewal script: the keystore write change did not verify', flush=True)
             return
@@ -144520,8 +144516,9 @@ def _startup_heal_le_renewal_script():
     delivery ([[feedback-console-path-delivery]]): existing boxes must not have to re-run
     cert setup to stop carrying a latent outage. Idempotent and non-fatal.
     """
-    # ops #633: the script now lives at LE_RENEW_SCRIPT; the old path only until it is moved.
-    path = LE_RENEW_SCRIPT if os.path.exists(LE_RENEW_SCRIPT) else LE_RENEW_SCRIPT_OLD
+    # ops #633: the script lives at LE_RENEW_SCRIPT. A script still at the old path is moved
+    # first (_startup_move_le_renewal_script); root does not write in /opt/tak here.
+    path = LE_RENEW_SCRIPT
     try:
         if not os.path.exists(path):
             return
@@ -144554,11 +144551,7 @@ def _startup_heal_le_renewal_script():
 
         if out == src:
             return
-        if path == LE_RENEW_SCRIPT:
-            _le_renew_write(out)
-        else:
-            _write_priv(path, out)
-            subprocess.run(_sudo_wrap(['chmod', '+x', path]), capture_output=True)
+        _le_renew_write(out)
         print('Startup migration: LE renewal script healed — imports to a temp keystore and '
               'no longer deletes the live one before a fallible import', flush=True)
     except Exception as _e:

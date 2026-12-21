@@ -511,12 +511,21 @@ def test_start_up_turns_the_last_release_text_into_the_text_of_a_new_install(tmp
                    [ln for ln in generated.splitlines() if not ln.startswith('#')]
 
 
-def test_start_up_changes_a_script_that_is_still_at_the_old_path(tmp_path):
+@pytest.mark.parametrize('name', ['native-v10.3.5', 'native-v10.4.12', 'container-v10.4.12'])
+def test_start_up_steps_leave_a_file_at_the_old_path_alone(tmp_path, name):
+    """The old path is in /opt/tak. The steps that edit the script text work on the root-only
+    path and nowhere else: a file at the old path is not read, not written, not made executable."""
     console = Console(tmp_path, path=OLD)
-    console.put(_old('native-v10.3.5'))
-    new = console.start()
-    assert console.ns['LE_RENEW_NATIVE_WRITE'] in new
+    old = _old(name)
+    console.put(old)
+    read, seen = console.ns['_read_priv'], []
+    console.ns['_read_priv'] = lambda p: (seen.append(p), read(p))[1]
+    console.ns['_sudo_wrap'] = lambda c: (seen.append(c), ['true'])[1]
+    assert console.start() == old
+    assert seen == [] and console.modes == [] and console.log == []
     assert not os.path.exists(tmp_path / NEW.lstrip('/'))
+    for step in Console.STEPS:
+        assert 'LE_RENEW_SCRIPT_OLD' not in _fn(step), step
 
 
 def test_start_up_does_nothing_on_a_box_with_no_script_or_the_new_script(tmp_path):
