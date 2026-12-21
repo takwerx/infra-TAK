@@ -6359,7 +6359,11 @@ function makePPEngineTab(feed) {
 // ════════════════════════════════════════════════════════════════
 //  Skydio feed (ops #2548)
 //  Live Telemetry (one websocket per drone) + REST pollers -> CoT.
-//  Docs: https://apidocs.skydio.com (REST: /api/v0/..., websocket: wss://stream.skydio.com/data/<serial>)
+//  Docs (read Mon Dec 21, 2026): https://apidocs.skydio.com/reference/live-telemetry.md ,
+//  https://apidocs.skydio.com/reference/rtsp-streaming.md , https://apidocs.skydio.com/reference/authentication.md ,
+//  https://apidocs.skydio.com/reference/vehicles_get_v0_vehicles.md . REST: https://api.skydio.com/api/v0/...
+//  (Authorization header = raw token). Live Telemetry: wss://stream.skydio.com/data/<serial>.
+//  RTSP: rtsps://<token id>:<token>@stream.skydio.com:322/<serial>/<color|thermal> (digest auth).
 //
 //  The function bodies below are written as real JS functions (so `node --check` and an
 //  editor see them) and turned into function-node source with skydioBody(). They are
@@ -6586,6 +6590,9 @@ function skydioManagerFn() {
 function skydioBuildFn() {
   var P = msg.payload || {};
   var cfg = P.cfg || {};
+  // Defensive: the Manager strips the token before it sends. If a token ever arrives here
+  // anyway, send nothing (a wrong feed is better than a token in CoT).
+  if (cfg.skydioToken || cfg.skydioTokenId) { node.warn('Skydio: config reached the builder with a token; nothing sent'); return null; }
   var now = P.now || Date.now();
   var events = P.events || [];
   var RAD = Math.PI / 180;
