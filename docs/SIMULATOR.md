@@ -57,7 +57,7 @@ The container is plain Python 3.12 from a digest-pinned image with no third-part
 runs as an unprivileged user with a read-only root filesystem and no capabilities, has no
 host networking, no Docker socket, and no public port. Its control API listens on
 `127.0.0.1:5090` only, behind a bearer token the console generates at deploy, and — when CloudTAK
-is on the same box — on the private `infratak` Docker network so the CloudTAK panel below can
+is on the same box — on the private `infratak` Docker network so the CloudTAK plugin below can
 drive it. Outbound it reaches only TAK Server (8089, and 8443 to switch its own channels on).
 
 ## Running a scenario
@@ -65,8 +65,22 @@ drive it. Outbound it reaches only TAK Server (8089, and 8443 to switch its own 
 1. Pick a scenario card.
 2. Choose an **area of operations** (a city from the list, or type a center latitude/longitude).
    Every preset is built from offsets around that center, so it runs anywhere.
-3. Assign each lane the scenario uses to a channel. `simulation` is preselected.
-4. Pick a tempo (1×, 2×, 4×, 10×). Tempo scales both movement and the event timeline.
+3. Assign each lane the scenario uses to a channel: pick it from the dropdown (`simulation` is
+   preselected). Read-only `_READ` groups are not offered: a lane there reaches no one.
+   Under the dropdown, **Fun channel** (shown for any channel but `simulation`) marks that
+   channel as a fun one, for example XMAS for the Santa Tracker. On a fun channel units show
+   as they are: no `EX-` prefix, no EXERCISE label, and no typed confirmation. Only an admin on
+   this page can mark one; leave every real operations channel unmarked.
+4. Pick a tempo (1×, 2×, 4×, 10×, or 60× / 600× to rehearse a long scenario). Tempo scales both
+   movement and the event timeline.
+   A scenario with a `clock` also shows **Start at**: the beginning, **Live** (follow the real UTC
+   clock), or a number of hours in. Chat and other events before the start point are skipped,
+   not sent in a burst.
+   **Live is a timer.** Outside the window, Start schedules the run: the status shows
+   `scheduled` and the open time, and the engine starts it by itself when the window opens
+   (Santa: Dec 24 08:15 UTC, which is Dec 24 00:15 Pacific). Inside the window it starts at once. The schedule is saved
+   (`scenarios/.schedule-live`) until the window closes, so an engine rebuild, a container
+   restart or a reboot on the night starts Santa again at the right place. **Stop** cancels it.
 5. Start. Pause/Resume freeze and release the simulated clock; Stop sends the deletes.
 
 The **Live** card shows the simulated clock, entities alive, events fired, and per-lane link state
@@ -77,6 +91,7 @@ and message rate. The engine log is the container's log.
 | preset | story | shows off |
 |---|---|---|
 | `demo-showcase` | 15-minute loop: engines, a helicopter, a drone with video and a sensor cone, two fixed cameras, a mesh node, a patrol car, chat, a CASEVAC at t+5, a hostile marker at t+8, a route | the technology demo |
+| `santa-tracker` | Christmas Eve: Santa flies from the North Pole round the world, west from the Date Line: 412 stops (every country and territory at its capital, more cities in big countries, each US state and Canadian province), each reached about 9 PM local by its real time zone. Two elves ahead of him, two escorts from Cape Cod to Hawaii, HQ at the Pole, chat names each country, US state and province once delivered (never a city); about 26 h, **Live** on Dec 24 or rehearse at 600×. Route: `simulator/tools/santa_route.json` from Natural Earth (public domain) by `make_santa_route.py`; `build_santa.py` makes the scenario and `check_santa.py` checks every call-out | `track` paths, the clock, a fun channel |
 | `wildfire-ia` | initial attack: crews on the perimeter, engines on roads, air attack orbiting, retardant drops, division chat | ICS-style training |
 | `wilderness-sar` | four teams on assigned segments, K9, a drone sweep, a find, a CASEVAC | SAR training |
 | `le-perimeter` | patrol units converging, a perimeter, a suspect track, a 911 beacon and its cancel | LE training (keep it on `simulation`) |
@@ -87,11 +102,50 @@ and message rate. The engine log is the container's log.
 
 Video links point at the box's MediaMTX or TAK Video Restreamer, by the same name the MediaMTX
 editor hands out (`rtsp://stream.<your domain>:8554/<stream>`, or the name you chose on the Domains
-card; a box with no domain uses its address) when one is installed. The Simulator does not make
-the picture: publish a stream under the name the entity uses (`uas1` in the showcase and drone
-presets) and the video button in ATAK/CloudTAK opens it. Without a media server the link is
-simply omitted. The link is written when the Simulator is deployed or rebuilt, so after a console
-update press Rebuild Now on the Simulator page to pick up a changed name.
+card; a box with no domain uses its address) when one is installed.
+
+**The Simulator makes its own test picture** (ops #2287). For each stream a running scenario names
+(`uas1`, `cam-north` in the presets) the engine starts one `ffmpeg` inside its container and
+publishes a generated test picture to the MediaMTX on the same box. The video button in
+ATAK, iTAK and CloudTAK plays it. The publishers stop with the scenario. Nothing runs while no
+scenario runs.
+
+Rules for the stream names and the picture:
+
+- A stream name that gets a picture is lowercase letters, digits and `-` (32 characters at most).
+  On a MediaMTX box it must be a preset name (`uas1`, `cam-north`, `cam-south`, `air3`, `sar-uas`,
+  `survey1`) or start with `sim-` (for a scenario you write or upload, for example `sim-front-gate`).
+  Any other name keeps its link but gets no picture. The log says so. The MediaMTX rule refuses
+  other names, so the Simulator cannot take over a real camera feed.
+- A scenario can name at most 8 different streams. A scenario with more is refused with a message.
+  Entities can share one stream.
+- The picture is a built-in `ffmpeg` test pattern. No text from the scenario (callsign, title) is
+  drawn or passed to `ffmpeg`. `ffmpeg` runs with a fixed argument list, never through a shell, and
+  it can only use the `rtsp`, `tcp` and `rtp` protocols.
+- The container has a limit of 256 processes and 1 GB of memory. Its root stays read-only with all
+  capabilities dropped.
+
+- **MediaMTX on this box:** the console adds one entry to `mediamtx.yml`, marked with a comment line
+  that starts with `# infra-TAK: the TAK Simulator`. It is its own user, `simulator`, with a
+  password the console generates once. `mediamtx.yml` holds only the hash. The password is in the
+  Simulator `.env` (mode 600) and never in a log or on the page. The user can publish and nothing
+  else, and only on the stream names above. The Simulator's Docker network must also match, as a
+  second lock. Your own users stay as they are. The entry and the password go away when you remove
+  the Simulator. MediaMTX restarts once when the entry is added (streams drop for about 2 seconds).
+  If MediaMTX does not start with the entry, the old file goes back.
+- **TAK Video Restreamer only:** the engine logs in as the TVR `publish` user. That user can publish
+  to any Video Restreamer path (TVR has no rule per path). The password is in the Simulator `.env`
+  (mode 600) and never in a log or on the page.
+- **No MediaMTX or TVR, or MediaMTX on another box (split server):** the link is written, but
+  nothing publishes. The page shows video links only.
+- The password is in the argument list of the `ffmpeg` process inside the Simulator container
+  (`ffmpeg` takes a login only in the URL). Anyone who is root on the box or in the `docker` group
+  can read it. It allows publishing on the Simulator's stream names only.
+
+The link and the publish login are written when the Simulator is deployed or rebuilt. After a
+console update the console rebuilds the Simulator once by itself (the new image needs `ffmpeg`), so
+Update Now is enough. If that rebuild fails, the page shows the error: press Rebuild Now to try
+again. Press Rebuild Now also to pick up a changed stream host name.
 
 ## Writing a scenario
 
@@ -147,13 +201,19 @@ Reference:
   `role`, `lane`, `path`, `interval_s` (0.5–600), `stale_s` (5–86400), `hae_m`, `spawn_at_s`,
   `despawn_at_s`, optional `sensor` (`fov`, `range_m`, `vfov`, `elevation`, `sweep_deg_s`; azimuth
   follows heading, and a sweep advances it that many degrees per simulated second for a radar),
-  optional `video` (`stream` name), optional `remarks`, plus the detection keys below (`silent`,
+  optional `video` (`stream` name), optional `remarks`, optional `phone` (sent on the unit's
+  contact; ATAK shows it with a call button), optional `contact` (true: the unit is also listed
+  under ATAK Contacts), plus the detection keys below (`silent`,
   `detected_type`, `detected_callsign`, `eud`).
 - **Paths** — `waypoints` (`points`, `speed_mps`, `loop`, `pause_s`), `random_walk` (inside a
   named `area`, an inline `polygon`, or a `radius_m` around `start`; `speed_mps`, `turn_deg_s`),
   `orbit` (`center`, `radius_m`, `speed_mps`, `clockwise`), `static` (`at`), `heading` (`at`,
   `heading_deg`, `speed_mps` — a straight course held until something changes it, which is what
-  the panel's **Set course** writes).
+  the panel's **Set course** writes), `track` (`points`: `[[t_s, lat, lon], …]` or
+  `[[t_s, lat, lon, hae_m], …]`, absolute positions anywhere on the globe and not moved by the
+  center; the unit is wherever the track says at simulated time `t_s`, flown along the great
+  circle, with no speed cap; one point = a fixed absolute position; up to 5000 points; a `track`
+  unit cannot carry a sensor or be silent).
 - **Events** — `chat`, `casevac`, `emergency` / `emergency_cancel` (`alert`: `911 Alert`, `Ring The
   Bell`, `In Contact`, `Geo-fence Breached`), `marker`, `route`, `polygon`, `circle`, `spawn`,
   `despawn`, `callsign`, `team`, `remove`. Markers, shapes, routes and CASEVACs persist (they are
@@ -161,9 +221,11 @@ Reference:
 - **`generate`** — for load runs: `count`, `count_min`, `count_max`, `callsign_prefix`, `type`,
   `team`, `role`, `lane`, `radius_m`, `interval_s`, `stale_s`, `speed_mps`. The page exposes
   count, interval and the per-lane rate cap as run parameters.
-- **Caps** — 2500 entities, 500 events, 500 points per path or shape, 50 sensors with detection
+- **Caps** — 2500 entities, 500 events, 500 points per path or shape (5000 per `track`), 48 hours, 50 sensors with detection
   enabled, 500 hidden targets, 1 MB per file, offsets within ±200 km, 400 m/s, 30 km altitude, and
   a per-lane rate governor of 200 messages per second (raised per run for the load preset only).
+- **`clock`** — `{"month": 12, "day": 24, "time_utc": "03:40:00"}`: the real UTC time of t=0 this
+  year, so the run can start **Live**.
 - **`center`** — written by **Save layout**, so a saved picture reopens where it was made. Presets
   carry none; they run wherever you center them.
 
@@ -212,14 +274,14 @@ also sees it, so two radars on one contact give you two tracks.
 
 ## Directing it from the CloudTAK map
 
-With CloudTAK on the same box, the Simulator page offers **Install CloudTAK panel** (it rebuilds
+With CloudTAK on the same box, the Simulator page offers **Install CloudTAK plugin** (it rebuilds
 the CloudTAK API image, 5–10 minutes; close every CloudTAK tab afterwards, its service worker
 caches the old bundle). CloudTAK then has a **TAK Simulator** tool in its menu:
 
 - **Session** — start an empty live session at the map center, **Run at map center** with a preset,
   or **Open for editing**, which places a preset at the center as a live session you can move,
   add to, thin out and save again as a new layout. Tempo, pause, resume, and **Stop (clears
-  everything)**. The panel warns when you are not in the channel the traffic goes to, because then
+  everything)**. The plugin warns when you are not in the channel the traffic goes to, because then
   you would see nothing.
 - **Add unit** — pick a type (ground, vehicle, hostile, helicopter, fixed wing, UAS, ADS-B
   aircraft, vessel, AIS vessel, radar site, fixed camera), callsign, team, altitude in feet, speed
@@ -245,13 +307,13 @@ caches the old bundle). CloudTAK then has a **TAK Simulator** tool in its menu:
 Nothing is sent from the browser. Every action goes to the engine on the box, which sends on
 its enrolled lane exactly as a scripted run does: the same channel isolation, the same
 `EXERCISE` marking, the same delete-on-stop. A lane keeps the channel the console enrolled it on
-— a request cannot relabel it — and a real channel still needs its name typed back, in the panel
+— a request cannot relabel it — and a real channel still needs its name typed back, in the plugin
 as on this page. Any signed-in CloudTAK user can direct; making it admin-only is a one-line
 switch in the server route (`DIRECTOR_ADMIN_ONLY`).
 
 The same commands are available to anything else on the box through the control API (`POST
 /live`, `POST /cmd`, `GET /state`, `POST /save` on `127.0.0.1:5090` with the bearer token from
-`settings.json`), which is what the panel's server route uses.
+`settings.json`), which is what the plugin's server route uses.
 
 ## Multiple channels
 

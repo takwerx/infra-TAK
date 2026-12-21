@@ -128,8 +128,8 @@ def test_card_tells_user_issues_are_public_and_not_to_attach_the_report():
 def test_every_help_page_icon_is_in_the_subset_icon_font():
     # The icon font ships as a subset; a ligature missing from it paints as the raw
     # word ("BUG_REPORT" on this very button, caught in the PR screenshot).
-    script = (REPO / 'tools' / 'build-icon-font.sh').read_text(encoding='utf-8')
-    ligs = set(re.search(r'^LIGS="([^"]*)"', script, re.M).group(1).split())
+    ligs = set((REPO / 'static' / 'fonts' / 'material-symbols-outlined.icons.txt').read_text(
+        encoding='utf-8').split())
     page = render(full_settings())
     icons = set(re.findall(r'class="material-symbols-outlined"[^>]*>([a-z0-9_]+)<', page))
     assert icons, 'no icons found on the Help page'
