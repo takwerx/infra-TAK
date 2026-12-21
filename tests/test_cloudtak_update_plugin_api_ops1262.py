@@ -55,7 +55,8 @@ def _load(**extra):
               '_CT_MODULE_MISSING_RE', '_CT_REPLAY_V1_FILE_RE')
     funcs = ('_cloudtak_api_plugin_missing_packages', '_cloudtak_api_plugin_preflight',
              '_cloudtak_api_stability_watch', '_cloudtak_web_dir', '_cloudtak_plugins_dir',
-             '_cloudtak_lint_files_from_plugins', '_cloudtak_marketplace_owner_of_api_files')
+             '_cloudtak_lint_files_from_plugins', '_cloudtak_marketplace_owner_of_api_files',
+             '_cloudtak_replay_v1_steps', '_cloudtak_replay_marketplace_dir')   # ops #2415
     src = '\n\n'.join(_src(n) for n in consts + funcs)
     ns = {'os': os, 're': re, 'json': json, 'subprocess': subprocess, 'shlex': shlex,
           'time': type('T', (), {'sleep': staticmethod(lambda s: None)})}
