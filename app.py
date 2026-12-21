@@ -99,6 +99,7 @@ import modules as mod_registry
 from modules import atlas_access as _atlas_access
 from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branch
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
+from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
@@ -20086,6 +20087,7 @@ def mediamtx_page():
         settings=settings, mtx=mtx, version=VERSION,
         cloudtak_installed=cloudtak_installed,
         mediamtx_admin_groups=_mediamtx_editor_admin_groups(settings),
+        mediamtx_keep_login=_ml.is_on(settings),   # ops #1273
         mediamtx_deploy_cfg=mediamtx_deploy_cfg,
         deploying=mediamtx_deploy_status.get('running', False),
         deploy_done=mediamtx_deploy_status.get('complete', False),
@@ -58936,6 +58938,90 @@ def mediamtx_logs():
     entries = [l for l in (r.stdout.strip().split('\n') if r.stdout.strip() else []) if l.strip()]
     return jsonify({'entries': entries})
 
+_MTX_YML_PATH = '/usr/local/etc/mediamtx.yml'
+
+
+def _mtx_login_capture(settings, deploy_cfg, steps):
+    """ops #1273 (public #739): save the operator's own MediaMTX login keys before Remove deletes
+    the file. Only with the switch ON, only when the file has authMethod http or jwt (see
+    modules/mediamtx_login.py). Changes `settings` in memory and returns True when it did; the
+    caller saves. A file that cannot be read leaves what was saved before as it is. Never raises:
+    Remove must go on."""
+    try:
+        if not _ml.is_on(settings):
+            return False
+        if deploy_cfg.get('target_mode') == 'remote':
+            remote = deploy_cfg.get('remote', {})
+            if not (remote.get('host') or '').strip():
+                return False
+            ok, text = _ssh_probe(remote, _as_root_sh(f'cat {_MTX_YML_PATH}'), timeout=15)
+            if not ok:
+                steps.append('Could not read the MediaMTX login rules to keep them; the earlier saved copy, if any, is unchanged')
+                return False
+        else:
+            try:
+                text = _read_priv(_MTX_YML_PATH)
+            except Exception:
+                steps.append('Could not read the MediaMTX login rules to keep them; the earlier saved copy, if any, is unchanged')
+                return False
+        kept = _ml.extract(text)
+        if (settings.get(_ml.SAVED_KEY) or '') == kept:
+            return False
+        settings[_ml.SAVED_KEY] = kept
+        steps.append(f'Saved your MediaMTX login rules (authMethod {_ml.method_of(kept)}) for the next deploy'
+                     if kept else 'No custom MediaMTX login rules to keep (authMethod is internal or missing, or the file could not be read as YAML); nothing saved')
+        return True
+    except Exception as e:
+        steps.append(f'Could not save the MediaMTX login rules: {str(e)[:120]}')
+        return False
+
+
+def _mtx_login_for_deploy(generated_yml, plog):
+    """ops #1273: the generated mediamtx.yml with the operator's saved login keys put back.
+    Returns (text, kept). With the switch OFF, or nothing saved, or any doubt: the generated text
+    and False, so a deploy never gets worse than it is today. The saved text is never logged."""
+    try:
+        settings = load_settings()
+        if not _ml.is_on(settings):
+            return generated_yml, False
+        saved = settings.get(_ml.SAVED_KEY) or ''
+        if not saved:
+            return generated_yml, False
+        new, ok = _ml.apply(generated_yml, saved)
+        if ok:
+            plog(f"✓ Kept your MediaMTX login rules (authMethod {_ml.method_of(saved)}); "
+                 "api, metrics and pprof stay open on this host")
+            return new, True
+        plog("⚠ Your saved MediaMTX login rules could not be used safely, so the generated login is used. "
+             "Set them again in the web editor.")
+    except Exception as e:
+        plog(f"⚠ Could not apply the saved MediaMTX login rules: {str(e)[:120]}")
+    return generated_yml, False
+
+
+@app.route('/api/mediamtx/keep-login', methods=['GET'])
+@login_required
+def mediamtx_keep_login_get():
+    settings = load_settings()
+    return jsonify({'on': _ml.is_on(settings), 'saved': _ml.method_of(settings.get(_ml.SAVED_KEY) or '')})
+
+
+@app.route('/api/mediamtx/keep-login', methods=['POST'])
+@login_required
+def mediamtx_keep_login_set():
+    """Switch "keep my MediaMTX login rules" on or off. {on: bool}. OFF also forgets the saved copy."""
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body.get('on'), bool):
+        return jsonify({'error': 'Say on or off.'}), 400
+    settings = load_settings()
+    settings[_ml.KEEP_KEY] = body['on']
+    if not body['on']:
+        settings.pop(_ml.SAVED_KEY, None)
+    save_settings(settings)
+    print(f"MediaMTX keep login rules: {'ON' if body['on'] else 'OFF'} (operator)", flush=True)
+    return jsonify({'success': True, 'on': body['on']})
+
+
 @app.route('/api/mediamtx/uninstall', methods=['POST'])
 @login_required
 def mediamtx_uninstall():
@@ -58947,6 +59033,10 @@ def mediamtx_uninstall():
     steps = []
     settings = load_settings()
     deploy_cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
+    # ops #1273: with "Keep my login rules" ON, save the box's own login keys BEFORE the file is
+    # deleted. Saved here, saved with the settings below; nothing else is changed by this step.
+    if _mtx_login_capture(settings, deploy_cfg, steps) and deploy_cfg.get('target_mode') != 'remote':
+        save_settings(settings)
     if deploy_cfg.get('target_mode') == 'remote':
         remote = deploy_cfg.get('remote', {})
         if (remote.get('host') or '').strip():
@@ -60408,20 +60498,29 @@ paths:
   teststream: {{}}
   all_others: {{}}
 """
-    tmp_yml = _local_private_tmp(mediamtx_yml, 'mediamtx-remote-', '.yml')
-    ok, _ = _module_copy(deploy_cfg, tmp_yml, f'{stage}/mediamtx.yml', log_fn=plog)
-    try:
-        os.remove(tmp_yml)
-    except Exception:
-        pass
+    # ops #1273: with "Keep my login rules" ON and rules saved at Remove, put them back.
+    _mtx_generated_yml = mediamtx_yml
+    mediamtx_yml, _mtx_login_kept = _mtx_login_for_deploy(mediamtx_yml, plog)
+
+    def _put_remote_yml(_text):
+        """Copy `_text` to the remote host as /usr/local/etc/mediamtx.yml. Returns (ok, error text)."""
+        _tmp = _local_private_tmp(_text, 'mediamtx-remote-', '.yml')
+        _ok, _ = _module_copy(deploy_cfg, _tmp, f'{stage}/mediamtx.yml', log_fn=plog)
+        try:
+            os.remove(_tmp)
+        except Exception:
+            pass
+        if not _ok:
+            return False, "✗ Failed to copy config to remote"
+        # ops #890: root:root in place, whoever the SSH user is (a plain `mv` kept the SSH user as owner).
+        _ok, _out = _module_run_root(deploy_cfg, f'install -D -m 644 -o root -g root {stage}/mediamtx.yml /usr/local/etc/mediamtx.yml && rm -f {stage}/mediamtx.yml', timeout=10)
+        if not _ok:
+            return False, f"✗ Could not write /usr/local/etc/mediamtx.yml on the remote host: {(_out or '')[-200:]}"
+        return True, ''
+
+    ok, _put_err = _put_remote_yml(mediamtx_yml)
     if not ok:
-        plog("✗ Failed to copy config to remote")
-        mediamtx_deploy_status.update({'running': False, 'error': True})
-        return
-    # ops #890: root:root in place, whoever the SSH user is (a plain `mv` kept the SSH user as owner).
-    ok, out = _module_run_root(deploy_cfg, f'install -D -m 644 -o root -g root {stage}/mediamtx.yml /usr/local/etc/mediamtx.yml && rm -f {stage}/mediamtx.yml', timeout=10)
-    if not ok:
-        plog(f"✗ Could not write /usr/local/etc/mediamtx.yml on the remote host: {(out or '')[-200:]}")
+        plog(_put_err)
         mediamtx_deploy_status.update({'running': False, 'error': True})
         return
     plog("✓ Configuration written")
@@ -60642,6 +60741,18 @@ paths:
     # ops #892: "Services started" used to print whatever systemd said. Check MediaMTX itself
     # (as root: a non-root SSH user cannot read the journal).
     _mtx_up, _mtx_out = _module_run_root(deploy_cfg, _MEDIAMTX_REMOTE_ACTIVE_SH, timeout=40)
+    if not _mtx_up and _mtx_login_kept:
+        # ops #1273: MediaMTX did not start with the operator's saved login rules. Put back the
+        # login this deploy generated and start again. The saved copy stays as it is.
+        plog("⚠ MediaMTX did not start with your saved login rules. Using the generated login instead.")
+        _fb_ok, _fb_err = _put_remote_yml(_mtx_generated_yml)
+        if _fb_ok:
+            _module_run_root(deploy_cfg, 'systemctl restart mediamtx', timeout=30)
+            _mtx_up, _mtx_out = _module_run_root(deploy_cfg, _MEDIAMTX_REMOTE_ACTIVE_SH, timeout=40)
+            if _mtx_up:
+                plog("✓ MediaMTX is active with the generated login. Check your login rules in the web editor.")
+        else:
+            plog(_fb_err)
     if not _mtx_up:
         plog(f"✗ MediaMTX did not start on the remote host: {(_mtx_out or '')[-300:]}")
         mediamtx_deploy_status.update({'running': False, 'error': True})
@@ -61122,6 +61233,9 @@ paths:
     runOnReady: ffmpeg -i rtsp://localhost:8554/live/$G1 -c copy -f rtsp rtsp://localhost:8554/$G1
     runOnReadyRestart: true
 """
+        # ops #1273: with "Keep my login rules" ON and rules saved at Remove, put them back.
+        _mtx_generated_yml = mediamtx_yml
+        mediamtx_yml, _mtx_login_kept = _mtx_login_for_deploy(mediamtx_yml, plog)
         _write_priv('/usr/local/etc/mediamtx.yml', mediamtx_yml)
         plog("✓ Configuration written to /usr/local/etc/mediamtx.yml")
         plog(f"  HLS viewer password: {'*' * max(0, len(hls_pass) - 4) + hls_pass[-4:]}")
@@ -61705,6 +61819,24 @@ WantedBy=multi-user.target
                     plog("✓ MediaMTX is active")
                     break
             time.sleep(2)
+        if not mtx_active and _mtx_login_kept:
+            # ops #1273: MediaMTX did not start with the operator's saved login rules. Put back the
+            # login this deploy generated, so the box comes up. The saved copy stays as it is.
+            plog("⚠ MediaMTX did not start with your saved login rules. Using the generated login instead.")
+            try:
+                _cur_yml = _read_priv('/usr/local/etc/mediamtx.yml')
+                _fb_yml = _ml.fallback(_cur_yml, _mtx_generated_yml)
+                _write_priv('/usr/local/etc/mediamtx.yml', _fb_yml)
+                subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True)
+                for _i in range(10):
+                    time.sleep(3)
+                    r = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']), capture_output=True, text=True)
+                    if r.stdout.strip() == 'active':
+                        mtx_active = True
+                        plog("✓ MediaMTX is active with the generated login. Check your login rules in the web editor.")
+                        break
+            except Exception as _fb_e:
+                plog(f"⚠ Could not put back the generated login: {str(_fb_e)[:120]}")
         if not mtx_active:
             plog("⚠ MediaMTX did not become active within 30s — check: systemctl status mediamtx")
         if mtx_active:
