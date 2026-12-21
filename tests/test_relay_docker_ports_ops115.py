@@ -89,7 +89,8 @@ esac
 exit 0
 '''
 # Fake `iptables`: keeps the mangle rules in $FAKE_IPT. The script adds the policy rules only when
-# all five mangle rules are in (ops #2258), so this fake must show them back for `-S`.
+# all five mangle rules are in (ops #2258), so this fake must show them back for `-S`. No `exit 0`
+# at the end: the status of `-C` must reach the script, or it never adds a rule and `down` never ends.
 FAKE_IPTABLES = r"""#!/bin/sh
 [ "$1" = "-t" ] && shift 2
 act="$1"; shift
@@ -99,7 +100,6 @@ case "$act" in
   -D) grep -vxF -- "$*" "$FAKE_IPT" > "$FAKE_IPT.n"; mv "$FAKE_IPT.n" "$FAKE_IPT" ;;
   -S) cat "$FAKE_IPT" ;;
 esac
-exit 0
 """
 
 
