@@ -1182,6 +1182,123 @@ def _atomic_replace_local(path, data, perm=None):
     return True
 
 
+# ops #2545: the TAK Server account owns this folder and all below it. A console that
+# runs as root never resolves a name below it through a symbolic link when it writes a
+# file or sets a mode (root-console twin of the broker's TAK_TREE_ROOT steps). The folder
+# itself may be a link (a Docker install points it at the bundle); it sits in /opt.
+_TAK_TREE_ROOT = '/opt/tak'
+
+
+def _tak_tree_parts(path):
+    """The names of `path` below _TAK_TREE_ROOT, or None when it is not below it."""
+    p = '/' + os.path.normpath(str(path)).lstrip('/')
+    root = _TAK_TREE_ROOT.rstrip('/')
+    if not p.startswith(root + '/'):
+        return None
+    return [c for c in p[len(root) + 1:].split('/') if c] or None
+
+
+def _tak_tree_open_parent(path, parts):
+    """Open the folder that holds the last name of `parts`, one name at a time and never
+    through a link. Returns the dir fd (the caller closes it). Raises OSError."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0)
+    fd = os.open(_TAK_TREE_ROOT, flags)
+    try:
+        for comp in parts[:-1]:
+            try:
+                nfd = os.open(comp, flags | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+                    try:
+                        is_link = _stat.S_ISLNK(os.stat(comp, dir_fd=fd,
+                                                        follow_symlinks=False).st_mode)
+                    except OSError:
+                        is_link = False
+                    if is_link:
+                        raise OSError(errno.ELOOP, f"'{comp}' is a symbolic link; "
+                                                   f"not used", str(path)) from None
+                raise
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _tak_tree_hardlinks_protected():
+    try:
+        with open('/proc/sys/fs/protected_hardlinks') as f:
+            return f.read().strip() == '1'
+    except OSError:
+        return False
+
+
+def _tak_tree_open_last(dfd, name, path, flags):
+    """Open the last name in the folder `dfd`, never through a link, and check it."""
+    try:
+        fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0),
+                     0o644, dir_fd=dfd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EMLINK):
+            raise OSError(errno.ELOOP, 'is a symbolic link; not changed', str(path)) from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if (flags & os.O_ACCMODE) != os.O_RDONLY and not _stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, 'is not a regular file; not written', str(path))
+        if (_stat.S_ISREG(st.st_mode) and st.st_nlink > 1
+                and not _tak_tree_hardlinks_protected()):
+            raise OSError(errno.EMLINK, 'has more than one hard link; not changed', str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _tak_tree_write_local(path, parts, data, append, perm, atomic, atomic_required):
+    """The root-console write of `data` (bytes) to a path below _TAK_TREE_ROOT. In place,
+    like every other write (same inode, owner, mode, label), with no link followed."""
+    dfd = _tak_tree_open_parent(path, parts)
+    try:
+        name = parts[-1]
+        if atomic:
+            anchored = ('/proc/self/fd/%d/%s' % (dfd, name)
+                        if os.path.isdir('/proc/self/fd') else str(path))
+            if _atomic_replace_local(anchored, data, perm):
+                return
+        if atomic_required:
+            raise OSError(f"atomic write of {path} refused (a link, a non-regular file, extra "
+                          f"hard links or a mount point at the target); not writing in place")
+        fd = _tak_tree_open_last(dfd, name, path,
+                                 os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else 0))
+        try:
+            if not append:
+                os.ftruncate(fd, 0)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            if perm is not None:
+                os.fchmod(fd, int(perm))
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
+def _tak_tree_chmod_local(path, parts, mode):
+    """The root-console chmod of a path below _TAK_TREE_ROOT, with no link followed."""
+    dfd = _tak_tree_open_parent(path, parts)
+    try:
+        fd = _tak_tree_open_last(dfd, parts[-1], path, os.O_RDONLY)
+        try:
+            os.fchmod(fd, int(mode))
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
 # ops #645 W2 part 2a: Guard Dog scripts are root-run, so on a broker that runs from its
 # root-owned copy of infra-TAK, root fills in the template itself (broker op gd_render)
 # and the console sends only the values. One pass, same as the broker's _gd_fill (a test
@@ -1342,6 +1459,13 @@ def _write_priv(path, content, mode='w', perm=None, atomic=None):
     is_bytes = isinstance(content, (bytes, bytearray))
     if os.getuid() == 0:
         fmode = mode + 'b' if is_bytes else mode
+        tak_parts = _tak_tree_parts(path)
+        if tak_parts:
+            # ops #2545: below the TAK Server folder, no name is resolved through a link
+            _tak_tree_write_local(path, tak_parts,
+                                  bytes(content) if is_bytes else str(content).encode(),
+                                  'a' in mode, perm, atomic, atomic_required)
+            return
         if atomic and _atomic_replace_local(
                 path, bytes(content) if is_bytes else str(content).encode(), perm):
             return
@@ -1976,6 +2100,10 @@ def _chmod_priv(path, mode):
     non-root console fails EPERM."""
     if _broker_should_route() and _broker_available():
         subprocess.run(_sudo_wrap(['chmod', oct(int(mode))[2:], path]), capture_output=True, check=False)
+        return
+    tak_parts = _tak_tree_parts(path) if os.getuid() == 0 else None
+    if tak_parts:
+        _tak_tree_chmod_local(path, tak_parts, mode)   # ops #2545: no link followed
         return
     os.chmod(path, int(mode))
 
@@ -18301,7 +18429,7 @@ def _ensure_db_tls_rootcert(settings=None):
             return 'ok'
         _makedirs_priv(os.path.dirname(TAK_DB_TLS_ROOTCERT_PATH))
         _write_priv(TAK_DB_TLS_ROOTCERT_PATH, pem + '\n')
-        subprocess.run(_sudo_wrap(['chown', 'tak:tak', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
+        subprocess.run(_sudo_wrap(['chown', '-h', 'tak:tak', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
         subprocess.run(_sudo_wrap(['chmod', '644', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
         try:
             if (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip() == pem:
@@ -19685,7 +19813,7 @@ def takserver_two_server_deploy_server_two():
     # so the JDBC patch below runs (mirrors the single-server RHEL deploy); else TAK keeps the
     # default localhost JDBC and never connects to Server One.
     if _distro_family() == 'rhel' and not os.path.exists(core_config) and os.path.exists('/opt/tak/CoreConfig.example.xml'):
-        run_cmd('cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml 2>&1; chown tak:tak /opt/tak/CoreConfig.xml 2>/dev/null; true', check=False, quiet=True)
+        run_cmd('cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml 2>&1; chown -h tak:tak /opt/tak/CoreConfig.xml 2>/dev/null; true', check=False, quiet=True)
     if os.path.exists(core_config):
         try:
             # v10.0.5 non-root: read/write CoreConfig via the broker (literal `sudo
@@ -47339,7 +47467,7 @@ def _carry_cert_metadata(old_tak, new_tak, log=None, old_text=None):
             if _tak_is_container():
                 _container_readable(new_cm, _log)
             else:
-                _run_priv_chain([['chown', 'tak:tak', new_cm], ['chmod', '600', new_cm]], 'and')
+                _run_priv_chain([['chown', '-h', 'tak:tak', new_cm], ['chmod', '600', new_cm]], 'and')
             _log(f"  ✓ cert-metadata.sh carried over ({', '.join(changed)})")
         except Exception as e:
             _log(f"  ⚠ could not write cert-metadata.sh in the new bundle ({str(e)[:100]})")
@@ -47360,7 +47488,7 @@ def _cert_metadata_prepare_for_makecert(log=None):
     if _tak_is_container():
         _container_readable(cm, log)
     else:
-        _run_priv_chain([['chown', 'tak:tak', cm], ['chmod', '500', cm]], 'and')
+        _run_priv_chain([['chown', '-h', 'tak:tak', cm], ['chmod', '500', cm]], 'and')
 
 
 def _container_readable(path, log=None):
@@ -47386,7 +47514,7 @@ def _container_readable(path, log=None):
         # _sudo_wrap - which is exactly how the first version of this fix appeared to
         # work while leaving gid unchanged. `chown :0` is the same operation via a
         # binary the broker does permit.
-        subprocess.run(_sudo_wrap(['chown', ':0', path]), capture_output=True, timeout=20)
+        subprocess.run(_sudo_wrap(['chown', '-h', ':0', path]), capture_output=True, timeout=20)
         subprocess.run(_sudo_wrap(['chmod', '640', path]), capture_output=True, timeout=20)
         return True
     except Exception as e:
@@ -52085,7 +52213,7 @@ def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=Tru
         # ops #839: not told the container's ids, so no guess: the file keeps its owner.
         log_fn("  ⚠ Could not read the TAK container's user id: leaving the owner of takserver-le.p12 as it is")
     else:
-        subprocess.run(_sudo_wrap(['chown', f'{_tuid}:{_tgid}', p12]), capture_output=True)
+        subprocess.run(_sudo_wrap(['chown', '-h', f'{_tuid}:{_tgid}', p12]), capture_output=True)
     subprocess.run(_sudo_wrap(['chmod', '0640', p12]), capture_output=True)
     # Import into a TEMP keystore and swap it in only on success. Never delete the live one
     # first: CoreConfig's 8446 connector references it, so a failed import used to leave TAK
@@ -52104,7 +52232,7 @@ def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=Tru
     if r.returncode != 0:
         log_fn(f"  ⚠ JKS conversion failed (existing keystore left intact): "
                f"{(r.stderr or r.stdout).strip()[:200]}"); return False
-    subprocess.run(_sudo_wrap(['chown', f'{_tuid}:{_tgid}', jks, p12]))
+    subprocess.run(_sudo_wrap(['chown', '-h', f'{_tuid}:{_tgid}', jks, p12]))
     # 0640, not whatever keytool left. The JKS holds the server's TLS private key and
     # used to land 0644 — world-readable on the host, on a box that may hold CJI. The
     # p12 is already moded above; this is the same treatment for the keystore itself.
@@ -52585,7 +52713,7 @@ WantedBy=timers.target
 def _tak_coreconfig_give_to_tak():
     """chown tak:tak /opt/tak/CoreConfig.xml. True on success. Never raises."""
     try:
-        r = subprocess.run(_sudo_wrap(['chown', 'tak:tak', CORECONFIG_PATH]),
+        r = subprocess.run(_sudo_wrap(['chown', '-h', 'tak:tak', CORECONFIG_PATH]),
                            capture_output=True, text=True, timeout=15)
         return r.returncode == 0
     except Exception:
@@ -112846,7 +112974,7 @@ def takserver_rotate_intca():
 
             log("")
             log(f"Step 2/7: Creating new Intermediate CA: {new_ca_name}...")
-            run('chown tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh')
+            run('chown -h tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh')
             run(f'grep -qE "^CA_VALIDITY=" /opt/tak/certs/cert-metadata.sh 2>/dev/null && sed -i "s/^CA_VALIDITY=.*/CA_VALIDITY={int_validity_days}/" /opt/tak/certs/cert-metadata.sh || true', check=False)
             run(f'grep -qE "^INTERMEDIATE_VALIDITY" /opt/tak/certs/cert-metadata.sh 2>/dev/null && sed -i "s/^INTERMEDIATE_VALIDITY.*/INTERMEDIATE_VALIDITY={int_validity_days}/" /opt/tak/certs/cert-metadata.sh || true', check=False)
             log(f"  New intermediate validity: {int_validity_days} days (capped by root if needed)")
@@ -112875,7 +113003,7 @@ def takserver_rotate_intca():
 
             log("")
             log("Step 4/7: Regenerating all client certificates...")
-            run('chown tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh')
+            run('chown -h tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh')
             regen_count = 0
             regen_failed = []
             for name in _rotate_client_cert_names(cert_dir, skip=(old_ca_name, new_ca_name)):
@@ -113467,7 +113595,7 @@ def takserver_rotate_rootca():
                     run(f'mv {_le_keep}/{_f} /opt/tak/certs/files/{_f}')
                 if _le_files:
                     run(f'rm -rf {_le_keep}', check=False)
-                run('chown -R -h tak:tak /opt/tak/certs/')
+                run('chown -R -h tak:tak /opt/tak/certs')
             log("✓ Old cert files cleared")
             if _tak_8446_connector_has_le(_read_priv('/opt/tak/CoreConfig.xml')):
                 log("  Kept the Let's Encrypt cert TAK serves on 8446")
@@ -113476,7 +113604,7 @@ def takserver_rotate_rootca():
 
             log("")
             log(f"Step 2/8: Creating new Root CA: {new_root_name}...")
-            run('chown tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh')
+            run('chown -h tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh')
             _patch_cert_metadata_password(cert_pass)
             if not run(f'cd /opt/tak/certs && echo "{new_root_name}" | runuser -u tak -- /opt/tak/certs/makeRootCa.sh 2>&1'):
                 raise Exception('Failed to create new Root CA')
@@ -127264,7 +127392,7 @@ def run_takserver_deploy(config):
             # seds have a file to edit — without this Step 8 fails "CoreConfig.xml not
             # found" on every rpm box. Mirrors the container deploy's seed (line ~53493).
             run_cmd('[ -f /opt/tak/CoreConfig.xml ] || cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', "Seeding CoreConfig.xml from example...", check=False)
-            run_cmd('chown tak:tak /opt/tak/CoreConfig.xml 2>/dev/null; true', check=False, quiet=True)
+            run_cmd('chown -h tak:tak /opt/tak/CoreConfig.xml 2>/dev/null; true', check=False, quiet=True)
             log_step("✓ TAK Server installed")
         else:
             settings = load_settings()
@@ -127529,14 +127657,14 @@ def run_takserver_deploy(config):
                             lines[i] = f'{indent}{var}="{safe}"\n'
                         break
             _write_priv(cm_path, ''.join(lines), perm=0o600)
-            run_cmd('chown tak:tak /opt/tak/certs/cert-metadata.sh /opt/tak/certs/cert-metadata.sh.original', check=False)
+            run_cmd('chown -h tak:tak /opt/tak/certs/cert-metadata.sh /opt/tak/certs/cert-metadata.sh.original', check=False)
             log_step(f"  Intermediate CA validity: {int_validity_days} days (issued cert defaults to same)")
         except Exception as _e:
             log_step(f"  ✗ cert-metadata.sh patch failed: {_e}")
 
         _patch_openssl_string_mask(log_step)
 
-        run_cmd('chown -R -h tak:tak /opt/tak/certs/')
+        run_cmd('chown -R -h tak:tak /opt/tak/certs')
         # v10.0.5 non-root: cert gen runs AS the `tak` service user. Pre-non-root
         # this was `sudo -u tak ./makeCert.sh` (a shell pipe). The non-root console
         # has no sudo, so route `runuser -u tak -- <script>` through the broker
@@ -127739,7 +127867,7 @@ def run_takserver_deploy(config):
                             db_pass_xml = html.escape(db_pass, quote=True)
                             cc = re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + db_pass_xml + m.group(2), cc)
                         cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: stamp ssl attrs on the split link
-                        subprocess.run(_sudo_wrap(['tee', '/opt/tak/CoreConfig.xml']), input=cc, capture_output=True, text=True, timeout=5)
+                        _write_priv('/opt/tak/CoreConfig.xml', cc)
                         log_step(f"✓ JDBC URL and password set for {db_host}:{db_port}")
                     else:
                         log_step(f"✓ JDBC URL already points to {db_host}")
@@ -148618,7 +148746,7 @@ def _post_update_auto_deploy():
                         _container_readable(_cm)
                         print("Post-update: cert-metadata.sh ownership/mode re-asserted (group 0, 640 — container)")
                     else:
-                        subprocess.run(_sudo_wrap(['chown', 'tak:tak', _cm]), capture_output=True, timeout=10)
+                        subprocess.run(_sudo_wrap(['chown', '-h', 'tak:tak', _cm]), capture_output=True, timeout=10)
                         _chmod_priv(_cm, 0o600)
                         print("Post-update: cert-metadata.sh ownership/mode re-asserted (tak:tak 600)")
                     # Validate that cert-metadata.sh defines a non-empty DIR (what makeCert.sh

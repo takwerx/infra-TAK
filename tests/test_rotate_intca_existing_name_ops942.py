@@ -161,7 +161,7 @@ class Box:
             '_read_priv': lambda p: open(self._real(p)).read(),
             '_write_priv': lambda p, t: open(self._real(p), 'w').write(t),
             # the box's own commands, run in the scratch folder; the TAK account's chown/chmod are no-ops
-            '_rotate_tak_cert_cmd': lambda cmd: ('true' if 'chown tak:tak' in cmd or 'systemctl' in cmd else
+            '_rotate_tak_cert_cmd': lambda cmd: ('true' if 'chown -h tak:tak' in cmd or 'systemctl' in cmd else
                                                  cmd.replace('runuser -u tak -- ', '')
                                                     .replace('/opt/tak/certs', str(certs))),
             # steps after the CA is made: record that they ran, succeed

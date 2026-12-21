@@ -4513,6 +4513,11 @@ def _do_exec(req):
         if '--allow-downgrades' in argv[1:]:
             _dpkg_force += ',downgrade'
         env.setdefault('DPKG_FORCE', _dpkg_force)
+    # ops #2545 (both modes): chown, chmod and tee on a path below the TAK Server
+    # folder never resolve a name there through a link.
+    tak = _tak_tree_exec(argv, cwd, input_bytes, timeout, env)
+    if tak is not None:
+        return tak
     if _docker_cp_needs_stage(argv):
         # ops #645 W0 (hardening, both modes): a docker cp whose host path is not on
         # the allowlist never lets root open that path; the console user does the
@@ -4622,6 +4627,270 @@ def _atomic_replace(path, content, perm):
     return True
 
 
+# ---------------------------------------------------------------------------
+# ops #2545: file steps below the TAK Server folder.
+# The TAK Server account owns this folder and all below it, so a name there is
+# never resolved through a symbolic link when root writes it or changes its owner
+# or mode. The folder itself may be a link (a Docker install points it at the
+# bundle); it sits in root-owned /opt. Each name below it is opened one at a time,
+# relative to the folder above, without following a link.
+# ---------------------------------------------------------------------------
+TAK_TREE_ROOT = '/opt/tak'
+_PROC_FD_DIR = '/proc/self/fd'
+_HARDLINK_SYSCTL = '/proc/sys/fs/protected_hardlinks'
+
+
+def _tak_tree_norm(path):
+    """`path` with '.', doubled and trailing slashes removed ('..' is resolved as text)."""
+    return '/' + os.path.normpath(path).lstrip('/')
+
+
+def _tak_tree_parts(path):
+    """The names of `path` below TAK_TREE_ROOT, or None when it is not below it
+    (the folder itself is not 'below')."""
+    root = TAK_TREE_ROOT.rstrip('/')
+    if not path.startswith(root + '/'):
+        return None
+    return [c for c in path[len(root) + 1:].split('/') if c] or None
+
+
+def _hardlinks_protected():
+    """True when the kernel lets an account hard-link only files it could write."""
+    try:
+        with open(_HARDLINK_SYSCTL) as f:
+            return f.read().strip() == '1'
+    except OSError:
+        return False
+
+
+def _tak_tree_open_parent(path):
+    """Open the folder that holds the last name of `path` (which must be below
+    TAK_TREE_ROOT). Returns (dir_fd, last_name); the caller closes dir_fd. Raises
+    Denied when a name on the way is a symbolic link, OSError when one is missing
+    or is not a folder."""
+    parts = _tak_tree_parts(path)
+    if not parts:
+        raise Denied(f'not below {TAK_TREE_ROOT}: {path}')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    fd = os.open(TAK_TREE_ROOT, flags)
+    try:
+        at = TAK_TREE_ROOT.rstrip('/')
+        for comp in parts[:-1]:
+            at += '/' + comp
+            try:
+                nfd = os.open(comp, flags | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+                    try:
+                        is_link = stat.S_ISLNK(os.stat(comp, dir_fd=fd,
+                                                       follow_symlinks=False).st_mode)
+                    except OSError:
+                        is_link = False
+                    if is_link:
+                        raise Denied(f'{at} is a symbolic link; not used') from None
+                raise
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, parts[-1]
+
+
+def _tak_tree_refuse_hardlink(st, path):
+    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and not _hardlinks_protected():
+        raise Denied(f'{path} has more than one hard link; not changed')
+
+
+def _tak_tree_open_file(dfd, name, path, append=False):
+    """Open the file `name` in the folder `dfd` for writing, never through a link.
+    Returns the fd, positioned for the write (emptied unless `append`)."""
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+             | (os.O_APPEND if append else 0))
+    try:
+        fd = os.open(name, flags, 0o644, dir_fd=dfd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EMLINK):
+            raise Denied(f'{path} is a symbolic link; not written') from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Denied(f'{path} is not a regular file; not written')
+        _tak_tree_refuse_hardlink(st, path)
+        if not append:
+            os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _tak_tree_write(path, content, append=False, perm=None, atomic=False):
+    """The `write` op for a path below TAK_TREE_ROOT. In place, like every other
+    write (same inode, owner, mode and label), but no name is resolved through a link."""
+    dfd, name = _tak_tree_open_parent(path)
+    try:
+        if atomic and not append:
+            # temp file + rename inside the folder that was opened above
+            anchored = ('%s/%d/%s' % (_PROC_FD_DIR, dfd, name)
+                        if os.path.isdir(_PROC_FD_DIR) else path)
+            if _atomic_replace(anchored, content, perm):
+                return
+        fd = _tak_tree_open_file(dfd, name, path, append)
+        try:
+            _write_all(fd, content)
+            if perm is not None:
+                os.fchmod(fd, int(perm))
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
+def _tak_tree_operands(base, argv, cwd):
+    """[(argv index, normalised absolute path)] for each path operand of a chown,
+    chmod or tee argv that is below TAK_TREE_ROOT. Raises Denied for an operand
+    there that cannot be handled without a risk ('..', an option that is not known)."""
+    base_cwd = cwd if (cwd and isinstance(cwd, str) and cwd.startswith('/')) else '/'
+    skip_first = base in ('chmod', 'chown')
+    known = _COREUTIL_FLAGS.get(base) or set()
+    odd, out = None, []
+    for i, a in enumerate(argv[1:], 1):
+        if not isinstance(a, str):
+            return []
+        if a.startswith('-'):
+            if a != '--' and a not in known and not (base == 'chown' and a.startswith('--from=')):
+                odd = a
+            continue
+        if skip_first:
+            skip_first = False
+            continue
+        target = a if a.startswith('/') else os.path.join(base_cwd, a)
+        raw = '/' + target.lstrip('/')
+        p = _tak_tree_norm(target)
+        dotdot = '..' in target.split('/')
+        if _tak_tree_parts(p) or (dotdot and _tak_tree_parts(raw)):
+            if dotdot:
+                raise Denied(f'{base}: ".." in a path below {TAK_TREE_ROOT}: {a}')
+            out.append((i, p))
+    if out and odd is not None:
+        raise Denied(f'{base}: option not allowed for a path below {TAK_TREE_ROOT}: {odd}')
+    return out
+
+
+def _tak_tree_exec(argv, cwd, input_bytes, timeout, env):
+    """Run a chown, chmod or tee that names a path below TAK_TREE_ROOT so that no
+    name there is resolved through a link. Returns the exec response, or None when
+    this argv is not such a command (the caller then runs it as it is).
+
+    chown: the operand becomes <opened parent folder>/<last name> and -h is added,
+           so the last name is never followed and the names before it cannot change.
+    chmod: the operand is opened without following a link and passed as that open
+           file; a link is refused (chmod has no option for links on every version).
+    tee:   done here with the same write as the `write` op.
+    An operand that is missing gets the tool's own message and exit status 1."""
+    base = os.path.basename(str(argv[0]))
+    if base not in ('chown', 'chmod', 'tee'):
+        return None
+    ops = _tak_tree_operands(base, argv, cwd)
+    if not ops:
+        return None
+    if base == 'tee':
+        append = any(a in ('-a', '--append') for a in argv[1:])
+        data = input_bytes or b''
+        mine = dict(ops)
+        errs = []
+        for i, a in enumerate(argv[1:], 1):
+            if a.startswith('-'):
+                continue
+            try:
+                if i in mine:
+                    _tak_tree_write(mine[i], data, append=append)
+                else:
+                    with open(a if a.startswith('/') or not cwd else os.path.join(cwd, a),
+                              'ab' if append else 'wb') as f:
+                        f.write(data)
+            except OSError as e:
+                errs.append('tee: %s: %s\n' % (a, e.strerror or e))
+        return {'ok': True, 'returncode': 1 if errs else 0,
+                'stdout_b64': base64.b64encode(data).decode(),
+                'stderr_b64': base64.b64encode(''.join(errs).encode()).decode()}
+    use_proc = os.path.isdir(_PROC_FD_DIR)
+    new = list(argv)
+    fds, back, errs, drop = [], [], [], set()
+    try:
+        for i, p in ops:
+            try:
+                dfd, name = _tak_tree_open_parent(p)
+            except OSError as e:
+                errs.append("%s: cannot access '%s': %s\n" % (base, p, e.strerror or e))
+                drop.add(i)
+                continue
+            keep = None
+            try:
+                try:
+                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                except OSError as e:
+                    errs.append("%s: cannot access '%s': %s\n" % (base, p, e.strerror or e))
+                    drop.add(i)
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    raise Denied(f'{base}: {p} is a symbolic link; not changed')
+                _tak_tree_refuse_hardlink(st, p)
+                if not use_proc:
+                    new[i] = p                       # checked above; -h below for chown
+                elif base == 'chown':
+                    keep, dfd = dfd, None
+                    new[i] = '%s/%d/%s' % (_PROC_FD_DIR, keep, name)
+                else:
+                    keep = os.open(name, getattr(os, 'O_PATH', os.O_RDONLY) | os.O_NOFOLLOW
+                                   | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+                    st2 = os.fstat(keep)
+                    if stat.S_ISLNK(st2.st_mode):
+                        raise Denied(f'{base}: {p} is a symbolic link; not changed')
+                    _tak_tree_refuse_hardlink(st2, p)
+                    new[i] = '%s/%d' % (_PROC_FD_DIR, keep)
+                if keep is not None:
+                    fds.append(keep)
+                    back.append((new[i], p))
+                    keep = None
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.EMLINK):
+                    raise Denied(f'{base}: {p} is a symbolic link; not changed') from None
+                errs.append("%s: cannot access '%s': %s\n" % (base, p, e.strerror or e))
+                drop.add(i)
+            finally:
+                for f in (dfd, keep):
+                    if f is not None:
+                        os.close(f)
+        new = [a for i, a in enumerate(new) if i not in drop]
+        if base == 'chown' and not any(a in ('-h', '--no-dereference') for a in new[1:]):
+            new.insert(1, '-h')
+        # the mode/owner word plus one path at least, or there is nothing left to run
+        left = [a for a in new[1:] if not a.startswith('-')]
+        if len(left) >= 2:
+            proc = subprocess.run(new, input=input_bytes, capture_output=True, timeout=timeout,
+                                  cwd=cwd, env=env, pass_fds=tuple(fds))
+            rc, out, err = proc.returncode, proc.stdout or b'', proc.stderr or b''
+        else:
+            rc, out, err = 0, b'', b''
+    finally:
+        for f in fds:
+            os.close(f)
+    # the caller reads the names it sent, not the open-file names
+    for anchored, p in sorted(back, key=lambda t: -len(t[0])):
+        pat = re.compile(re.escape(anchored.encode()) + rb'(?![0-9])')
+        out, err = pat.sub(p.encode(), out), pat.sub(p.encode(), err)
+    if errs:
+        if not any(a in ('-f', '--silent', '--quiet') for a in argv[1:]):
+            err += ''.join(errs).encode()
+        rc = rc or 1
+    return {'ok': True, 'returncode': rc,
+            'stdout_b64': base64.b64encode(out).decode(),
+            'stderr_b64': base64.b64encode(err).decode()}
+
+
 def _do_write(req):
     # Decision made in _dispatch; here only normalize (reject NUL/traversal) so
     # permissive mode can still execute an off-allowlist write (console is root).
@@ -4635,6 +4904,13 @@ def _do_write(req):
     content = base64.b64decode(req.get('content_b64') or '')
     mode = req.get('mode', 'w')
     append = mode in ('a', 'ab')
+    # ops #2545 (both modes): a path below the TAK Server folder is written without
+    # resolving any name there through a link.
+    tak_path = _tak_tree_norm(path)
+    if _tak_tree_parts(tak_path):
+        _tak_tree_write(tak_path, content, append=append, perm=req.get('perm'),
+                        atomic=req.get('atomic') is True)
+        return {'ok': True}
     # ops #666: `atomic` is the console asking for temp file + rename (scripts a running
     # process may be reading). Full-file writes only; append stays in place. Opt-in per
     # request because a rename breaks a single-file bind mount into a container and a log
