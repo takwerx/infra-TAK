@@ -55,8 +55,8 @@ def test_brevo_invalid_from_names_the_address_and_the_fix():
     p = _problem(BREVO_INVALID_FROM)
     assert p and p['kind'] == 'sender'
     assert 'From address' in p['headline']
-    assert 'nonreply@ops1.cmftak.com' in p['detail'] and '451 4.0.0 Invalid from' in p['detail']
-    assert 'authenticated' in p['fix'] and 'ops1.cmftak.com' in p['fix'] and 'Switch Provider' in p['fix']
+    assert re.search(r'nonreply@ops1\.cmftak\.com', p['detail']) and '451 4.0.0 Invalid from' in p['detail']
+    assert 'authenticated' in p['fix'] and re.search(r'ops1\.cmftak\.com', p['fix']) and 'Switch Provider' in p['fix']
 
 
 def test_apex_domain_address_gets_no_sub_name_hint():
