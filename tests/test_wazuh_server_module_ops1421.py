@@ -412,8 +412,11 @@ def test_the_server_page_tables_fit_a_phone():
     cut off the right side (Containers, Disk free) and the alerts table lost its 'What happened' column. The real proof
     is the phone screenshot; this keeps the two rules that fix it from being removed."""
     assert '.config-table td:not(:first-child){overflow-wrap:anywhere}' in TEMPLATE
-    media = TEMPLATE[TEMPLATE.index('@media(max-width:700px){\n.config-table'):]
-    assert '.alerts-table tr{display:block' in media and '.alerts-table td{display:block' in media
+    # Step 2d-a (ops #1421): alerts are blocks, not a table. A block wraps at any width, so the 'What happened' text can
+    # not be cut off. Keep it that way: no table for alerts, and long words break.
+    assert 'alerts-table' not in TEMPLATE
+    assert re.search(r'\.alert-item\{[^}]*overflow-wrap:anywhere', TEMPLATE)
+    assert '.alert-item .alert-head{display:flex;flex-wrap:wrap' in TEMPLATE
 
 
 # AJ's picks (ops #1421, Wed Dec 9, 2026): Material Symbols "threat_intelligence" for the Wazuh agent and "memory_alt"

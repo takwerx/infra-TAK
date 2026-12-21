@@ -192,7 +192,14 @@ def _alerts_js():
 def test_the_page_puts_alert_text_in_with_textcontent_only():
     js = _alerts_js()
     assert 'innerHTML' not in js and 'insertAdjacentHTML' not in js and 'outerHTML' not in js
-    assert js.count('textContent') >= 8
+    # every line that reads a field of an alert row must put it in through a safe sink
+    safe = ('textContent', 'createTextNode', 'pill(', 'alertLine(', '.filter(', 'priority')
+    lines = js.splitlines()
+    for i, ln in enumerate(lines):
+        if re.search(r'\br\.\w+', ln):
+            stmt = ln + (lines[i + 1] if i + 1 < len(lines) else '')   # a statement can span two lines
+            assert any(k in stmt for k in safe), 'unsafe use of an alert field: ' + ln.strip()
+    assert 'innerHTML' not in TEMPLATE and 'insertAdjacentHTML' not in TEMPLATE
     start = TEMPLATE.index('function loadAlerts')
     end = TEMPLATE.index('function drawAlerts')
     assert 'innerHTML' not in TEMPLATE[start:end]
