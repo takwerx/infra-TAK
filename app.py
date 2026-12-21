@@ -35706,8 +35706,9 @@ NODE_SECURITY_RELEASES = (
     # on 2.1.8 (Node 26.15.0) clears the flag by pressing Update. If the signed list ever stops
     # offering a release on the fixed Node, add ('takportal',) back to this entry.
     # `cloudtak-print` is Node 24 and not affected. CloudTAK (api, events, tiles, retention)
-    # and Remote Assist build FROM floating tags (node:26-alpine3.24) and Update pulls the base
-    # first (ops #135), so they are NOT pending. Docker Hub had 26.15.1 under node:26-alpine3.24
+    # builds FROM a floating tag (node:26-alpine3.24) and Update pulls the base first
+    # (ops #135), so it is NOT pending. Remote Assist builds FROM node:22-alpine (its
+    # web and server Dockerfiles), so line 26 never reaches it. Docker Hub had 26.15.1 under node:26-alpine3.24
     # on 2026-12-17. The CloudTAK media helper (ghcr.io/dfpc-coe/media-infra v9.16.0, Node
     # 26.14.0) is not probed; upstream has no newer release, so it stays out of the flag.
     {'id': 'CVE-2026-143945', 'released': '2026-12-17',
