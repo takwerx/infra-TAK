@@ -112051,12 +112051,25 @@ def _rotate_client_cert_names(cert_dir, skip=()):
 # `subjectAltName = @alt_names` + `[alt_names] DNS.1 = <name>` appended, and OpenSSL merges a
 # repeated section. So a managed [alt_names] block placed ABOVE `[ server ]` in config.cfg adds
 # this box's names to the cert makeCert issues — verified on OpenSSL 3.0.2 (Ubuntu 22.04) and
-# 3.6. The stock script, its key/keystore handling and the broker's makeCert-only carve-out
+# 3.6.
+#
+# That `subjectAltName = @alt_names` line lands at the END of the file, so it only reaches
+# `[ server ]` when `[ server ]` is the LAST section. When anything follows it the line lands in
+# another section, openssl signs the cert with NO subjectAltName at all (not even DNS:takserver,
+# exit code 0, no message) and makeCert, which has no `set -e`, carries on — ops #2547, infra-TAK
+# #1190: every name missing, old certificate put back. So the managed block also writes the
+# `subjectAltName = @alt_names` line inside `[ server ]` itself. A repeated key in one section
+# keeps the last one, so the stock layout (where makeCert's own line follows ours) still works.
+#
+# The stock script, its key/keystore handling and the broker's makeCert-only carve-out
 # stay exactly as they were; client and CA certs never reference @alt_names. CN stays
 # `takserver` (it is what federation partners see) and so do the file names.
 _TAK_CERTS_CONFIG = '/opt/tak/certs/config.cfg'
 _TAK_SAN_BEGIN = '# >>> infra-TAK: TAK Server certificate names (managed - edits are replaced) >>>'
 _TAK_SAN_END = '# <<< infra-TAK: TAK Server certificate names <<<'
+# The one line that switches the names on, kept INSIDE `[ server ]` (ops #2547, infra-TAK #1190).
+_TAK_SAN_EXT_BEGIN = '# >>> infra-TAK: TAK Server certificate names, server section (managed - edits are replaced) >>>'
+_TAK_SAN_EXT_END = '# <<< infra-TAK: TAK Server certificate names, server section <<<'
 _TAK_SAN_HOST_RE = re.compile(r'^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
                               r'(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$')
 tak_server_cert_job = {'running': False, 'complete': False, 'error': False, 'log': [], 'started': 0.0,
@@ -112089,25 +112102,37 @@ def _tak_server_cert_names(settings):
     return names
 
 
-def _tak_config_cfg_with_names(text, names):
-    """config.cfg with the managed [alt_names] block (re)placed directly above `[ server ]`.
+def _tak_strip_managed(lines, begin, end, eat_blank=False):
+    """`lines` without the block between the `begin` and `end` marker lines (markers included).
 
-    Returns None when there is no `[ server ]` section, or a managed block with no end marker:
-    a config this code does not recognize is left alone rather than guessed at."""
+    Returns None for a block that never ends. `eat_blank` also drops the one blank line this
+    code puts after its own block, so a re-run does not grow the file."""
     kept, inside, after_block = [], False, False
-    for line in text.splitlines(keepends=True):
+    for line in lines:
         s = line.strip()
-        if s == _TAK_SAN_BEGIN:
+        if s == begin:
             inside = True
         elif inside:
-            inside = s != _TAK_SAN_END
-            after_block = not inside
+            inside = s != end
+            after_block = eat_blank and not inside
         elif after_block and not s:
-            after_block = False          # the blank line we put after our own block
+            after_block = False
         else:
             after_block = False
             kept.append(line)
-    if inside:
+    return None if inside else kept
+
+
+def _tak_config_cfg_with_names(text, names):
+    """config.cfg with the managed names in place: an [alt_names] block directly above `[ server ]`
+    and `subjectAltName = @alt_names` as the first line INSIDE `[ server ]`.
+
+    Returns None when there is no `[ server ]` section, or a managed block with no end marker:
+    a config this code does not recognize is left alone rather than guessed at."""
+    kept = _tak_strip_managed(text.splitlines(keepends=True), _TAK_SAN_BEGIN, _TAK_SAN_END, eat_blank=True)
+    if kept is not None:
+        kept = _tak_strip_managed(kept, _TAK_SAN_EXT_BEGIN, _TAK_SAN_EXT_END)
+    if kept is None:
         return None
     at = next((i for i, line in enumerate(kept) if re.match(r'^\s*\[\s*server\s*\]\s*$', line)), None)
     if at is None:
@@ -112122,9 +112147,12 @@ def _tak_config_cfg_with_names(text, names):
         counter[kind] += 1
         block.append(f'{kind}.{counter[kind]} = {value}\n')
     block += [_TAK_SAN_END + '\n', '\n']
+    if not kept[at].endswith('\n'):
+        kept[at] += '\n'
+    ext = [_TAK_SAN_EXT_BEGIN + '\n', 'subjectAltName = @alt_names\n', _TAK_SAN_EXT_END + '\n']
     if at and not kept[at - 1].endswith('\n'):
         kept[at - 1] += '\n'
-    return ''.join(kept[:at] + block + kept[at:])
+    return ''.join(kept[:at] + block + [kept[at]] + ext + kept[at + 1:])
 
 
 def _tak_server_cert_prepare(settings, log=None):
@@ -112174,6 +112202,31 @@ def _cert_san_entries(pem):
             except ValueError:
                 pass
     return out
+
+
+def _tak_server_cert_why(got, makecert_text, signed_cfg):
+    """Plain-words reasons a reissued server certificate lacks its names (ops #2547).
+
+    `got` is _cert_san_entries() of the new takserver.pem (None = openssl could not read it),
+    `makecert_text` what makeCert.sh printed, `signed_cfg` the config-takserver.cfg it signed
+    with (None = unreadable or absent). Only error-looking lines of makeCert's output are
+    kept, a few and short: this goes into the job log people paste into issues."""
+    why = []
+    if got is None:
+        why.append("openssl could not read the new takserver.pem")
+    elif not got:
+        why.append("the new certificate has no subjectAltName at all")
+    if signed_cfg is None:
+        why.append("config-takserver.cfg (the copy makeCert.sh signs with) is missing or unreadable")
+    else:
+        if not re.search(r'^\s*\[\s*server\s*\]\s*$', signed_cfg, re.M):
+            why.append("config-takserver.cfg has no [ server ] section")
+        if not re.search(r'^\s*subjectAltName\s*=\s*@alt_names\s*$', signed_cfg, re.M):
+            why.append("config-takserver.cfg has no subjectAltName line")
+    bad = [ln.strip()[:160] for ln in (makecert_text or '').splitlines()
+           if re.search(r'error|cannot|can\'t|denied|no such|not found|unable|fail', ln, re.I)]
+    why += [f"makeCert.sh printed: {ln}" for ln in bad[:4]]
+    return why or ["makeCert.sh reported no error"]
 
 
 def _tak_server_cert_live_names():
@@ -113672,6 +113725,7 @@ def takserver_server_cert_fix():
         stamp = time.strftime('%Y%m%d-%H%M%S')
         files = [f'{cert_dir}/takserver.{ext}' for ext in ('pem', 'key', 'p12', 'jks', 'csr')]
         backed = []
+        makecert_out = []
 
         # The same shell-string runner the CA rotations use: _rotate_reissue_cert() hands it
         # `cd … && echo "y" | runuser -u tak -- makeCert.sh …` and mv/rm/cp strings. NOT
@@ -113682,6 +113736,8 @@ def takserver_server_cert_fix():
             cmd = _rotate_tak_cert_cmd(cmd)  # v10.0.1: container-aware (runuser/chown/systemctl → docker)
             try:
                 r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=120)
+                if 'makeCert.sh' in cmd:
+                    makecert_out[:] = [(r.stdout or '') + (r.stderr or '')]  # for the "why" below
                 if check and r.returncode != 0:
                     log(f"  ✗ {(r.stderr or r.stdout or '').strip()[:200]}")
                     return False
@@ -113725,9 +113781,18 @@ def takserver_server_cert_fix():
                                           log, run, cert_dir):
                 restore()
                 raise Exception('makeCert.sh failed')
-            got = _cert_san_entries(_read_priv(f'{cert_dir}/takserver.pem')) or []
-            short = [n.split(':', 1)[1] for n in want if n not in got]
+            got = _cert_san_entries(_read_priv(f'{cert_dir}/takserver.pem'))
+            short = [n.split(':', 1)[1] for n in want if n not in (got or [])]
             if short:
+                # makeCert.sh has no `set -e` and its exit code is its last command's, so a
+                # failed copy or signing step is silent: say what it printed and what the
+                # config copy it signed with looked like (ops #2547).
+                try:
+                    signed_cfg = _read_priv('/opt/tak/certs/config-takserver.cfg')
+                except Exception:
+                    signed_cfg = None
+                for line in _tak_server_cert_why(got, makecert_out[0] if makecert_out else '', signed_cfg):
+                    log(f"  ⚠ {line}")
                 restore()
                 raise Exception('The new certificate is missing ' + ', '.join(short))
             log("  ✓ New certificate carries: " + ', '.join(n.split(':', 1)[1] for n in got))
