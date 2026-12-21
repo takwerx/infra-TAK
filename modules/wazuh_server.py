@@ -41,6 +41,7 @@ import time
 from . import register_module, job_log, job_start, job_state
 from . import wazuh as _agent
 from . import wazuh_alerts as _alerts
+from . import wazuh_mail as _mail
 
 KEY = 'wazuh_server'
 SETTINGS_KEY = 'wazuh_server'
@@ -165,7 +166,8 @@ def parse_alerts(lines, limit=100):
         rid = _alerts.clean(rule.get('id', ''), 12)
         text = _alerts.clean(rule.get('description', ''), 200)
         plain = _alerts.explain(rid, level, text, groups)
-        rows.append({'time': _alerts.clean(j.get('timestamp', ''), 40), 'level': level,
+        rows.append({'id': _alerts.clean(j.get('id', ''), 40), 'time': _alerts.clean(j.get('timestamp', ''), 40),
+                     'level': level,
                      'rule': rid, 'text': text, 'agent': _alerts.clean(agent.get('name', ''), 64),
                      'groups': groups, 'kind': plain['kind'], 'title': plain['title'], 'what': plain['what'],
                      'why': plain['why'], 'todo': plain['todo'], 'priority': plain['priority'],
@@ -177,6 +179,118 @@ def parse_alerts(lines, limit=100):
 
 def _kind(e):
     return e.__class__.__name__
+
+
+# ── email for severe alerts (step 2d-b) ──────────────────────────────────────────
+
+MAIL_FIRST_DELAY_S = 180      # let the box settle after a start
+MAIL_EVERY_S = 300            # fleet constant: one look at the alerts every 5 minutes
+MAIL_STATE_FILE = 'wazuh_mail_state.json'
+_MAIL_THREAD = {'started': False}
+_MAIL_MEM = {}     # state by path, kept in memory too: a full disk must not turn one mail into a mail every sweep
+
+
+def _mail_state_path(ctx):
+    return os.path.join(ctx['CONFIG_DIR'], MAIL_STATE_FILE)
+
+
+def _mail_state_read(ctx):
+    try:
+        with open(_mail_state_path(ctx)) as f:
+            st = _mail.load_state(json.load(f))
+    except (OSError, ValueError):
+        st = _mail.new_state()
+    mem = _MAIL_MEM.get(_mail_state_path(ctx))
+    if mem and mem['init'] and (not st['init'] or mem['last_mail'] > st['last_mail']):
+        return _mail.load_state(mem)
+    return st
+
+
+def _mail_state_write(ctx, state):
+    """Atomic, mode 600. Returns False when the file could not be written; the state stays in memory."""
+    import tempfile
+    _MAIL_MEM[_mail_state_path(ctx)] = _mail.load_state(state)
+    d = ctx['CONFIG_DIR']
+    tmp = None
+    try:
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix='.wazuh-mail-', suffix='.tmp')
+        with os.fdopen(fd, 'w') as f:
+            json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, _mail_state_path(ctx))
+        return True
+    except OSError:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+
+
+def _mail_state_delete(ctx):
+    _MAIL_MEM.pop(_mail_state_path(ctx), None)
+    try:
+        os.unlink(_mail_state_path(ctx))
+    except OSError:
+        pass
+
+
+def mail_sweep(ctx, now=None, today=None):
+    """One look at the alerts; mail the severe new ones. Returns a short word (tests and the journal use it).
+    Never raises. Nothing is sent unless a server is installed and the Guard Dog address is set."""
+    try:
+        if not _saved(ctx):
+            return 'not-installed'
+        now = time.time() if now is None else now
+        today = today or time.strftime('%Y-%m-%d', time.gmtime(now))
+        r = op(ctx, {'action': 'read_alerts'}, 60)
+        if not r.get('ok'):
+            return 'read-failed'
+        rows = parse_alerts(r.get('lines'), limit=200)
+        action, fresh, st = _mail.decide(_mail_state_read(ctx), rows, now, today)
+        if action in ('init', 'nothing', 'wait', 'day-cap'):
+            if action == 'init' and not _mail_state_write(ctx, st):
+                print('[wazuh_server] severe-alert mail: the state file could not be saved', flush=True)
+            return action
+        ident = default_server(ctx) or (_saved(ctx).get('server') or '')
+        try:
+            res = ctx['_wazuh_alert_mail'](_mail.subject(len(fresh), ident), _mail.body(fresh, ident))
+        except Exception as e:      # noqa: BLE001 — not marked as sent: the next sweep tries again
+            print(f'[wazuh_server] severe-alert mail failed: {_kind(e)}', flush=True)
+            return 'send-failed'
+        if res == 'no-recipient':
+            print('[wazuh_server] severe-alert mail not sent: no Guard Dog alert address is set', flush=True)
+            return 'no-recipient'
+        if res != 'sent':
+            return 'held'          # paused or in a quiet window: Guard Dog's own rule
+        if not _mail_state_write(ctx, _mail.after_send(st, rows, fresh, now, today)):
+            print('[wazuh_server] severe-alert mail sent but the state file could not be saved', flush=True)
+        _audit(ctx, 'wazuh_server_alert_mail', f'alerts={len(fresh)}')
+        print(f'[wazuh_server] severe-alert mail sent ({len(fresh)} alerts)', flush=True)
+        return 'sent'
+    except Exception as e:      # noqa: BLE001 — a bad sweep must never stop the thread
+        print(f'[wazuh_server] severe-alert sweep failed: {_kind(e)}', flush=True)
+        return 'error'
+
+
+def _mail_loop(ctx):
+    time.sleep(MAIL_FIRST_DELAY_S)
+    while True:
+        mail_sweep(ctx)
+        time.sleep(MAIL_EVERY_S)
+
+
+def start_mail_sweep(ctx):
+    """One daemon thread (the console runs one gunicorn worker). Only when the console gave us the send seam."""
+    if _MAIL_THREAD['started'] or not callable((ctx or {}).get('_wazuh_alert_mail')):
+        return False
+    _MAIL_THREAD['started'] = True
+    threading.Thread(target=_mail_loop, args=(ctx,), daemon=True, name='wazuh-alert-mail').start()
+    return True
 
 
 # ── broker, on-box facts ─────────────────────────────────────────────────────────
@@ -421,6 +535,7 @@ def uninstall(ctx, job, params):
         return {'success': False, 'error': f"Uninstall: {r.get('error') or 'refused'}"}
     steps = list(r.get('steps') or [])
     _save(ctx, None)
+    _mail_state_delete(ctx)
     _audit(ctx, 'wazuh_server_uninstall', f'purge={purge}')
     if _agent.installed_info(ctx)[0]:
         steps.append('The Wazuh agent on this server is still installed. It cannot reach its server now: '
@@ -432,6 +547,7 @@ def uninstall(ctx, job, params):
 
 def register(ctx):
     from flask import jsonify, request
+    start_mail_sweep(ctx)
 
     def _busy():
         if job_state(KEY).get('running') or not _BUSY.acquire(blocking=False):

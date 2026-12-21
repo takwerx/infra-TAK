@@ -99,7 +99,7 @@ def test_alert_rows_carry_only_the_fields_we_choose_never_the_log_line():
     assert [r['text'] for r in rows] == ['new', 'old']          # newest first
     assert rows[0]['level'] == 0
     assert 'CALLSIGN' not in json.dumps(rows) and '1.2.3.4' not in json.dumps(rows)
-    assert set(rows[0]) == {'time', 'level', 'rule', 'text', 'agent', 'groups', 'kind', 'title', 'what', 'why',
+    assert set(rows[0]) == {'id', 'time', 'level', 'rule', 'text', 'agent', 'groups', 'kind', 'title', 'what', 'why',
                             'todo', 'priority', 'priority_name', 'source'}
     assert len(S.parse_alerts([lines[0]] * 500, limit=100)) == 100
 

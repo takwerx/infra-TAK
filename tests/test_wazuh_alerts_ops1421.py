@@ -31,7 +31,7 @@ import modules.wazuh_server as S   # noqa: E402
 REPO = pathlib.Path(__file__).resolve().parent.parent
 TEMPLATE = (REPO / 'templates' / 'wazuh_server.html').read_text(encoding='utf-8')
 
-ROW_KEYS = {'time', 'level', 'rule', 'text', 'agent', 'groups', 'kind', 'title', 'what', 'why', 'todo',
+ROW_KEYS = {'id', 'time', 'level', 'rule', 'text', 'agent', 'groups', 'kind', 'title', 'what', 'why', 'todo',
             'priority', 'priority_name', 'source'}
 TEXT_FIELDS = ('time', 'rule', 'text', 'agent', 'kind', 'title', 'what', 'why', 'todo', 'priority_name', 'source')
 

@@ -78052,6 +78052,17 @@ def _wazuh_server_op(req, timeout=900):
     return _b._do_wazuh_server(req)
 
 
+def _wazuh_alert_mail(subject, body):
+    """ops #1421 phase 2 step 2d-b: the one way the Wazuh server module sends mail. It goes to the Guard Dog
+    alert address by the Guard Dog path (Email Relay on localhost:25), so the pause and quiet-window rules
+    apply as they do for every other alert. Returns 'sent', 'held' (paused or quiet window) or
+    'no-recipient'. Raises when the send itself fails."""
+    to_addr = (load_settings().get('guarddog_alert_email') or '').strip()
+    if not to_addr or not _safe_alert_emails(to_addr):
+        return 'no-recipient'
+    return 'sent' if _guarddog_send_alert_email_via_relay(to_addr, subject, body) else 'held'
+
+
 _BROKER_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'broker', 'takwerx_broker.py')
 
 _MESHRELAY_RUN_USER = 'ptt'
@@ -150737,6 +150748,7 @@ _MODULE_CTX = {
     '_ensure_meshrelay_account': _ensure_meshrelay_account,
     '_wazuh_agent_op': _wazuh_agent_op,     # ops #1421
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
+    '_wazuh_alert_mail': _wazuh_alert_mail,   # ops #1421 phase 2 step 2d-b
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
     '_fw_deny': _fw_deny,
     '_emailrelay_port25_close': _emailrelay_port25_close,   # ops #2206
