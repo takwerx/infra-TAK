@@ -32,6 +32,7 @@ import re
 import shlex
 import subprocess
 import threading
+import time as _time
 import types
 
 import pytest
@@ -50,7 +51,8 @@ FUNCS = ('_cert_file_bytes', '_rotate_coreconfig_truststore', '_pem_cn_and_expir
          '_pem_dn', '_pem_self_signed', '_pem_key', '_rotate_truststore_entries', '_rotate_client_cert_names',
          '_tak_coreconfig_keystore', '_tak_server_cert_mode', '_tak_cert_job_busy',
          '_tak_root_signed_dependents', '_tak_truststore_drop_roots', '_tak_client_truststore_rebuild',
-         'takserver_revoke_old_ca')
+         '_revoke_old_ca_start', 'takserver_revoke_old_ca',   # v10.5.2: the route calls _revoke_old_ca_start
+         'takserver_ca_rotation_finish', '_dn_cn')             # v10.5.2 (ops #2460) W3/W4: Finish rotation
 
 
 def _func(name):
@@ -146,7 +148,8 @@ def box(certs, tmp_path):
 
     ns = {'os': os, 're': re, 'html': html, 'shlex': shlex, 'subprocess': sp, 'datetime': datetime.datetime,
           'jsonify': flask.jsonify, 'request': flask.request, '_CERT_FILES_DIR': str(d),
-          'threading': types.SimpleNamespace(Thread=_Now), 'time': types.SimpleNamespace(sleep=lambda s: None),
+          'threading': types.SimpleNamespace(Thread=_Now),
+          'time': types.SimpleNamespace(sleep=lambda s: None, time=_time.time, strftime=_time.strftime),
           'mod_registry': types.SimpleNamespace(
               _check_admin_password=lambda ctx, data: None if data.get('password') == PASSWORD else 'Invalid admin password'),
           'load_auth': lambda: {}, 'verify_password': lambda h, p: False,
@@ -157,18 +160,26 @@ def box(certs, tmp_path):
           '_rotate_sh': lambda argv, stdin=None, timeout=120: (state['stdin'].append(stdin), (True, run(argv).stdout))[1],
           '_rotate_tak_live_certs_by_issuer': lambda: {},
           '_ca_rotation_state_load': lambda: {}, '_ca_rotation_state_save': lambda st: None,
+          '_ca_rotation_bridge': lambda: {},   # v10.5.2 (ops #2460): no bridge window open
           '_tak_server_cert_issue': lambda *a, **k: state['server_cert'].append(a[1]) or True,
           'TAK_CONTAINER': 'takserver', '_read_priv_bytes': lambda p: open(p, 'rb').read(),
           '_read_priv': read_priv, 'load_settings': lambda: {}, '_get_tak_cert_password': lambda s: PASSWORD,
           '_tak_is_container': lambda: False, '_rotate_tak_cert_cmd': lambda c: c, '_sudo_wrap': lambda a: a,
           '_tak_server_cert_prepare': lambda s: None, '_takportal_sync_certs': lambda plog=None, restart=False: (True, 'ok'),
-          '_cloudtak_local_with_local_tak': lambda: False}
+          '_cloudtak_local_with_local_tak': lambda: False,
+          # v10.5.2 (ops #2460): Finish rotation's own steps, replaced per test
+          '_tak_ca_migration': lambda: {'ok': True, 'rows': []},
+          '_ca_rotation_cut': lambda *a: (_ for _ in ()).throw(AssertionError('no cut expected')),
+          '_ca_rotation_unbridge': lambda *a: (_ for _ in ()).throw(AssertionError('no unbridge expected')),
+          '_rotate_refresh_integrations': lambda log: None, '_tak_server_cert_live_issuer': lambda: 'CN=x'}
     for name in FUNCS:
         src = _func(name).replace("'/opt/tak/certs/files'", '_CERT_FILES_DIR')
         exec(compile(src, 'app.py', 'exec'), ns)
     app = flask.Flask('ops174')
     app.add_url_rule('/api/takserver/ca-info', view_func=ns['takserver_ca_info'])
     app.add_url_rule('/api/takserver/revoke-old-ca', view_func=ns['takserver_revoke_old_ca'], methods=['POST'])
+    app.add_url_rule('/api/takserver/ca-rotation/finish', view_func=ns['takserver_ca_rotation_finish'],
+                     methods=['POST'])
     state['ns'] = ns
     return app.test_client(), d, state
 
@@ -249,7 +260,7 @@ def test_revoke_changes_nothing_when_the_live_truststore_cannot_be_told(box):
 
 
 def test_neither_route_picks_a_truststore_by_name_order():
-    for name in ('takserver_ca_info', 'takserver_revoke_old_ca'):
+    for name in ('takserver_ca_info', '_revoke_old_ca_start'):   # v10.5.2: Revoke's body moved here
         body = _func(name)
         assert "_live_truststore(cert_dir, '.jks')" in body, name
         assert 'truststore-*' not in body and 'ts_files' not in body, f'{name} picks a truststore itself again'
@@ -358,3 +369,140 @@ def test_revoking_the_windows_old_ca_closes_the_window_and_another_does_not(box)
     state['ns']['_ca_rotation_state_load'] = lambda: {'old_ca_cn': 'INT-CA-77', 'rotated_at': 1}
     assert _revoke(c, 'int-ca-99').status_code == 200
     assert saved == []
+
+
+# --- Finish rotation, v10.5.2 W3/W4 (ops #2460) -----------------------------------------------
+
+BRIDGE = {'old_ca_cn': 'INT-CA-99', 'new_ca_cn': LIVE, 'phase': 'bridge', 'rotated_at': 1}
+
+
+def _window(state, st=BRIDGE, moving=()):
+    """An open rotation window in the stand-in box. Returns (saved states, ordered events)."""
+    ns, window, saved, events = state['ns'], dict(st or {}), [], []
+
+    def save(s):
+        saved.append(dict(s))
+        window.clear()
+        window.update(s)
+
+    def deleted():
+        return any('-delete' in k for k in state['keytool'])
+
+    def cut(cert_dir, settings, run, log):
+        events.append(('cut', deleted()))
+        return True, 'stamp'
+
+    ns['_ca_rotation_state_load'] = lambda: dict(window)      # a fresh read of the state file each time
+    ns['_ca_rotation_state_save'] = save
+    ns['_ca_rotation_bridge'] = lambda: dict(window) if window.get('phase') == 'bridge' else {}
+    ns['_tak_ca_migration'] = lambda: {'ok': True, 'rows': [{'moving': m} for m in moving]}
+    ns['_ca_rotation_cut'] = cut
+    ns['_ca_rotation_unbridge'] = lambda d, name, pw, run, sh, log: events.append(('unbridge', name, deleted())) or True
+    ns['_rotate_refresh_integrations'] = lambda log: events.append(('refresh', deleted()))
+    return saved, events
+
+
+def _finish(c, password=PASSWORD, **kw):
+    return c.post('/api/takserver/ca-rotation/finish', json=dict(kw, password=password))
+
+
+def _status(state):
+    return state['ns']['revoke_ca_status'], '\n'.join(state['ns']['revoke_ca_log'])
+
+
+def test_finish_needs_the_password_an_open_window_and_a_readable_cert_table(box):
+    c, d, state = box
+    _window(state)
+    r = _finish(c, password='wrong')
+    assert r.status_code == 403 and r.get_json()['need_password'] is True
+    state['ns']['_tak_ca_migration'] = lambda: {'ok': False}
+    r = _finish(c)
+    assert r.status_code == 503 and 'could not be read' in r.get_json()['error']
+    state['ns']['_tak_ca_migration'] = lambda: (_ for _ in ()).throw(RuntimeError('psql'))
+    assert _finish(c).status_code == 503
+    _window(state, st={})
+    r = _finish(c)
+    assert r.status_code == 400 and 'No rotation is open' in r.get_json()['error']
+    _window(state)
+    state['ns']['rotate_intca_status']['running'] = True
+    assert _finish(c).status_code == 409
+    assert _nothing_ran(state)
+
+
+def test_finish_asks_for_the_count_of_accounts_that_still_have_to_move(box, certs):
+    c, d, state = box
+    _server_pem(certs, d, 'INT-CA-99')
+    _, events = _window(state, moving=(True, False, True))
+    for typed in (None, '', '3', 'two'):
+        r = _finish(c, **({} if typed is None else {'confirm_count': typed}))
+        assert r.status_code == 400 and r.get_json()['need_count'] == 2, typed
+    assert _nothing_ran(state) and events == []
+    r = _finish(c, confirm_count=' 2 ')
+    assert r.status_code == 200 and _status(state)[0]['complete'] and not _status(state)[0]['error'], _status(state)[1]
+
+
+def test_bridge_finish_cuts_8089_before_any_revoke_then_unbridges(box, certs):
+    c, d, state = box
+    _server_pem(certs, d, 'INT-CA-99')                  # 8089 is still on the window's old CA
+    saved, events = _window(state)
+    r = _finish(c)
+    assert r.status_code == 200, r.get_json()
+    st, log = _status(state)
+    assert st['complete'] and not st['error'], log
+    # the cut runs with nothing revoked yet; the bridge ends and integrations refresh after
+    assert events == [('cut', False), ('unbridge', LIVE, True), ('refresh', True)]
+    assert [k[k.index('-alias') + 1] for k in state['keytool'] if '-delete' in k] == ['int-ca-99', 'root-ca']
+    assert state['server_cert'] == [], 'the cut issues 8089, not the plain Revoke reissue'
+    assert st['message'].startswith('Rotation finished. Removed int-ca-99')
+    assert saved == [{}] and 'FINISH COMPLETE' in log
+
+
+def test_a_failed_cut_revokes_nothing_and_keeps_the_window(box, certs):
+    c, d, state = box
+    _server_pem(certs, d, 'INT-CA-99')
+    saved, events = _window(state)
+    state['ns']['_ca_rotation_cut'] = lambda *a: (False, 'stamp')
+    assert _finish(c).status_code == 200
+    st, log = _status(state)
+    assert st['error'] and 'nothing was revoked; the rotation stays open' in st['message']
+    assert not [k for k in state['keytool'] if '-delete' in k] and saved == [] and events == []
+    assert 'FINISH FAILED' in log
+
+
+def test_a_failed_unbridge_finishes_with_a_warning(box, certs):
+    c, d, state = box
+    _server_pem(certs, d, 'INT-CA-99')
+    saved, _ = _window(state)
+    state['ns']['_ca_rotation_unbridge'] = lambda *a: False
+    assert _finish(c).status_code == 200
+    st, log = _status(state)
+    assert st['complete'] and st['error'] and 'still hands out the bridge chain' in st['message']
+    assert saved == [{}] and 'FINISH DONE WITH WARNINGS' in log
+
+
+def test_finish_of_a_window_opened_before_10_5_2_is_revoke_of_the_old_ca(box, certs):
+    c, d, state = box
+    _server_pem(certs, d, LIVE)                         # 10.5.1 moved 8089 at Rotate
+    saved, events = _window(state, st={'old_ca_cn': 'INT-CA-99', 'rotated_at': 1})
+    assert _finish(c).status_code == 200
+    st, log = _status(state)
+    assert st['complete'] and not st['error'], log
+    assert events == [('refresh', True)] and state['server_cert'] == ['intermediate'] and saved == [{}]
+
+
+def test_plain_revoke_of_the_bridge_old_ca_is_refused(box, certs):
+    c, d, state = box
+    _server_pem(certs, d, 'INT-CA-99')
+    _window(state)
+    r = _revoke(c, 'int-ca-99')
+    assert r.status_code == 400 and 'Press Finish rotation instead' in r.get_json()['error']
+    assert _nothing_ran(state)
+
+
+def test_bridge_finish_is_refused_when_8089_is_not_on_the_old_ca(box, certs):
+    c, d, state = box
+    _server_pem(certs, d, 'root-ca')                    # someone switched 8089 to the root by hand
+    _, events = _window(state)
+    r = _finish(c)
+    assert r.status_code == 409 and 'it reads as root' in r.get_json()['error']
+    assert _nothing_ran(state) and events == []
