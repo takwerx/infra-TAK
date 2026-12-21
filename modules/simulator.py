@@ -27,6 +27,7 @@ Imports NOTHING from app.py — every seam arrives through ctx. The only in-repo
 """
 import base64
 import glob
+import hashlib
 import http.client
 import json
 import os
@@ -54,7 +55,9 @@ SIM_LANE_USER_PREFIX = 'sim-lane-'
 SIM_UPLOAD_PREFIX = 'upload-'
 SIM_MAX_UPLOAD_BYTES = 1_000_000
 SIM_SETTINGS_KEYS = ['simulator_enabled', 'simulator_control_token', 'simulator_lanes',
-                     'simulator_default_channel', 'simulator_version']
+                     'simulator_default_channel', 'simulator_version',
+                     'simulator_auto_rebuild_version', 'simulator_auto_rebuild_tries',
+                     'simulator_publish_password', 'simulator_fun_channels', 'simulator_source_hash']
 
 _LANE_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
 _CHANNEL_RE = re.compile(r'tak_[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}')
@@ -110,6 +113,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
     restart: unless-stopped
     logging:
       driver: json-file
@@ -417,6 +422,22 @@ def _owner_fix_hint():
             f'server, then try again')
 
 
+def _is_read_only_group(channel):
+    """TAK Portal makes `<channel>_READ` (receive only) and `<channel>_WRITE` groups next to a
+    channel. A lane in a _READ group sends to nobody (TAK Server: "server groups ['CA-COR XMAS']
+    do not include 'CA-COR XMAS_READ'", test12 Dec 17), so it is never offered or accepted."""
+    return channel.upper().endswith('_READ')
+
+
+def _fun_channels(settings):
+    """Channels an admin marked "fun" (Santa Tracker, PLAN v10.5.0): a run there acts as on
+    the simulation channel — no typed confirmation, no EX- prefix, no EXERCISE label. Same
+    name rules as a lane; never the simulation channel itself, never an admin group."""
+    return sorted({c for c in (settings.get('simulator_fun_channels') or [])
+                   if isinstance(c, str) and _CHANNEL_RE.fullmatch(c) and not _is_admin_group(c)
+                   and c != SIM_DEFAULT_CHANNEL})
+
+
 def _write_lanes_json(settings):
     """`~/tak-simulator/certs/lanes.json` = {lane_id: channel} for the engine (W9): it
     defaults `/live` and a lane-less `/run` to every enrolled lane on its recorded channel.
@@ -426,7 +447,13 @@ def _write_lanes_json(settings):
         return
     m = {str(r['id']): r['channel'] for r in (settings.get('simulator_lanes') or [])
          if r.get('id') and r.get('channel')}
-    path = os.path.join(d, 'lanes.json')
+    _write_cert_json(d, 'lanes.json', m)
+    # the engine's fun-channel list lives beside it and is rewritten with it (one writer)
+    _write_cert_json(d, 'fun_channels.json', _fun_channels(settings))
+
+
+def _write_cert_json(d, name, obj):
+    path = os.path.join(d, name)
     tmp = f'{path}.tmp'
     try:
         # A leftover tmp the console cannot open for writing (another user's file) is removed
@@ -436,7 +463,7 @@ def _write_lanes_json(settings):
         except FileNotFoundError:
             pass
         with open(tmp, 'w') as f:
-            json.dump(m, f)
+            json.dump(obj, f)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except PermissionError as e:
@@ -616,7 +643,75 @@ def _video_base(ctx, settings):
     return f'rtsp://{host}:8554' if host else ''
 
 
+SIM_PUBLISH_HOST = 'host.docker.internal'      # compose maps it to the host gateway (extra_hosts)
+SIM_PUBLISH_PORT = 8554
+SIM_PUBLISH_USER = 'simulator'                  # the dedicated MediaMTX login (publish only)
+TVR_PUBLISH_USER = 'publish'                    # == modules/tvr.py TVR_PUBLISH_USER
+SIM_PUBLISH_PW_KEY = 'simulator_publish_password'
+_SIM_PUBLISH_PW_RE = re.compile(r'[0-9a-f]{32}')
+# The stream names the Simulator may publish on a MediaMTX that holds real feeds too. The preset
+# scenarios use the first six; a scenario you write or upload uses `sim-<name>` for a picture.
+# Any other name keeps its link, with no picture (the MediaMTX rule refuses it; the page says so).
+SIM_PRESET_STREAMS = ('uas1', 'cam-north', 'cam-south', 'air3', 'sar-uas', 'survey1')
+SIM_PUBLISH_PATH_RE = ('~^(sim-[a-z0-9][a-z0-9-]{0,27}|' + '|'.join(SIM_PRESET_STREAMS) + ')$')
+
+
+def _publish_password(ctx, create=False):
+    """The Simulator's own MediaMTX login: generated once, kept in settings (mode 600) and in the
+    Simulator's .env. MediaMTX's yml holds only its sha256 form. '' when there is none."""
+    s = ctx['load_settings']()
+    pw = str(s.get(SIM_PUBLISH_PW_KEY) or '')
+    if _SIM_PUBLISH_PW_RE.fullmatch(pw):
+        return pw
+    if not create:
+        return ''
+    pw = secrets.token_hex(16)
+    s[SIM_PUBLISH_PW_KEY] = pw
+    ctx['save_settings'](s)
+    return pw
+
+
+def _publish_target(ctx, settings):
+    """ops #2287: where the engine publishes its own test video, so the link in the CoT has a
+    picture behind it. Returns {'mode', 'url', 'user', 'password'}; `url` '' = links only.
+
+      mediamtx  MediaMTX on this box. Its own login (`simulator`, generated), publish only, and
+                only on the stream names in SIM_PUBLISH_PATH_RE (the console writes that entry).
+      tvr       TAK Video Restreamer only: its `publish` user and this box's password. That login
+                can publish to ANY Video Restreamer path; Video Restreamer has no per-path rule.
+      none      no MediaMTX or TVR, or a MediaMTX on another box (split server / remote): the
+                engine cannot publish there, so the page shows video links only. Not hidden."""
+    try:
+        modules = ctx['detect_modules']() or {}
+    except Exception:
+        modules = {}            # cannot tell what is installed: links only, the job goes on
+    url = f'rtsp://{SIM_PUBLISH_HOST}:{SIM_PUBLISH_PORT}'
+    if modules.get('mediamtx', {}).get('installed'):
+        if os.path.exists('/usr/local/bin/mediamtx'):
+            return {'mode': 'mediamtx', 'url': url, 'user': SIM_PUBLISH_USER,
+                    'password': _publish_password(ctx, create=True)}
+        return {'mode': 'none', 'url': '', 'user': '', 'password': ''}
+    pw = str(settings.get('tak_video_restreamer_publish_password') or '')
+    if modules.get('tak_video_restreamer', {}).get('installed') and pw and re.fullmatch(r'[A-Za-z0-9_.~-]{1,128}', pw):
+        return {'mode': 'tvr', 'url': url, 'user': TVR_PUBLISH_USER, 'password': pw}
+    return {'mode': 'none', 'url': '', 'user': '', 'password': ''}
+
+
+def _sync_publish_entry(ctx, plog):
+    """Add (or, when the container is gone, remove) the MediaMTX entry for this container.
+    Never fails the Simulator job: without it the scenario still runs, video is links only."""
+    fn = ctx.get('_mediamtx_converge_simulator_publish')
+    if not fn:
+        return False
+    try:
+        return bool(fn(plog, password=_publish_password(ctx), path_re=SIM_PUBLISH_PATH_RE))
+    except Exception as e:
+        plog(f'  ⚠ MediaMTX publish entry skipped (non-fatal): {str(e)[:200]}')
+        return False
+
+
 def _write_env(ctx, settings, token, version, plog):
+    pub = _publish_target(ctx, settings)
     lines = [
         f'SIM_CONTROL_TOKEN={token}',
         f'SIM_CONTROL_BIND=0.0.0.0:{SIM_CONTROL_PORT}',
@@ -627,6 +722,9 @@ def _write_env(ctx, settings, token, version, plog):
         'SIM_CA_FILE=/certs/ca.pem',
         'SIM_SCENARIO_DIR=/scenarios',
         f'SIM_VIDEO_RTSP_BASE={_video_base(ctx, settings)}',
+        f'SIM_VIDEO_PUBLISH_URL={pub["url"]}',
+        f'SIM_VIDEO_PUBLISH_USER={pub["user"]}',
+        f'SIM_VIDEO_PUBLISH_PASS={pub["password"]}',
         f'SIM_DEFAULT_CHANNEL={SIM_DEFAULT_CHANNEL}',
         f'SIM_VERSION={version}',
     ]
@@ -637,6 +735,10 @@ def _write_env(ctx, settings, token, version, plog):
     with open(path, 'w') as f:
         f.write('\n'.join(lines) + '\n')
     plog('  ✓ .env written (600)')
+    plog({'mediamtx': '  ✓ test video: the engine publishes to the MediaMTX on this box (own login, own stream names)',
+          'tvr': '  ✓ test video: the engine publishes to TAK Video Restreamer (publish login in .env)',
+          'none': '  · test video: no MediaMTX or Video Restreamer on this box, or MediaMTX is on '
+                  'another box: video links only (no picture)'}[pub['mode']])
 
 
 def _write_compose(version, plog):
@@ -655,7 +757,30 @@ def _ensure_network(ctx, plog):
         plog(f'  ✓ docker network {SIM_INFRATAK_NETWORK} present')
 
 
-SIM_CLOUDTAK_PLUGIN_DIR = os.path.expanduser('~/CloudTAK/api/web/plugins/taksim')   # catalog install_dir 'taksim'
+SIM_CLOUDTAK_PLUGIN_KEY = 'taksim'   # catalog install_dir
+
+
+def _cloudtak_plugin_installed(ctx):
+    """Is the `taksim` plugin folder in the directory CloudTAK's Vite build reads? (ops #2400)
+
+    CloudTAK 13.102.0 moved the web app from api/web/ to app/, and the installer follows the
+    tree (`_cloudtak_plugins_dir`). This page used to look only in api/web/plugins/taksim, so a
+    good install on 13.102.0 or later showed "Install" again. Ask the installer's own function
+    through the ctx seam so the two can never disagree. Without the seam (an old ctx), use the
+    same rule: app/src present means the app/ tree, else api/web/.
+    """
+    ct_dir = os.path.expanduser('~/CloudTAK')
+    fn = ctx.get('_cloudtak_plugins_dir')
+    try:
+        if fn:
+            base = fn(ct_dir)
+        elif os.path.isdir(os.path.join(ct_dir, 'app', 'src')):
+            base = os.path.join(ct_dir, 'app', 'plugins')
+        else:
+            base = os.path.join(ct_dir, 'api', 'web', 'plugins')
+    except Exception:
+        return False
+    return os.path.isdir(os.path.join(base, SIM_CLOUDTAK_PLUGIN_KEY))
 
 
 def _cloudtak_state(ctx, settings):
@@ -679,8 +804,8 @@ def _cloudtak_state(ctx, settings):
         'installed': installed,
         'map_url': f'https://{_pub}' if host and installed else '',
         'panel_url': f'https://{_pub}/menu/taksim' if host and installed else '',
-        'plugin_installed': os.path.isdir(SIM_CLOUDTAK_PLUGIN_DIR),
-        'plugin_key': 'taksim',
+        'plugin_installed': _cloudtak_plugin_installed(ctx),
+        'plugin_key': SIM_CLOUDTAK_PLUGIN_KEY,
     }
 
 
@@ -731,13 +856,43 @@ def detect(ctx):
     return {'installed': enabled, 'running': running}
 
 
+def _source_hash():
+    """Fingerprint of the engine source this console ships (Dockerfile, engine/*.py,
+    scenarios/*.json). A box that pulls new simulator code under the same VERSION (a dev or
+    `next` box between releases) must still get the new engine and presets: the version string
+    alone never changed there, so the image stayed old and Rebuild Now was hidden (Santa
+    Tracker on test12, Dec 17)."""
+    h = hashlib.sha256()
+    files = [os.path.join(SIM_SOURCE_DIR, 'Dockerfile')]
+    for sub, ext in (('engine', '.py'), ('scenarios', '.json')):
+        d = os.path.join(SIM_SOURCE_DIR, sub)
+        try:
+            files += [os.path.join(d, n) for n in sorted(os.listdir(d)) if n.endswith(ext)]
+        except OSError:
+            pass
+    for path in files:
+        try:
+            with open(path, 'rb') as f:
+                h.update(os.path.relpath(path, SIM_SOURCE_DIR).encode() + b'\0' + f.read() + b'\0')
+        except OSError:
+            pass
+    return h.hexdigest()[:16]
+
+
+def _engine_is_stale(settings, want):
+    """Built by an older console version, or from older source under the same version."""
+    have = (settings.get('simulator_version') or '').strip()
+    return bool(have) and (have != want or (settings.get('simulator_source_hash') or '') != _source_hash())
+
+
 def get_version_info(ctx):
     """The engine ships inside the console: 'update available' = the image was built by
-    an older console version than the one running now (rebuild re-stages the source)."""
+    an older console version, or from older simulator source, than the one running now
+    (rebuild re-stages the source)."""
     settings = ctx['load_settings']()
     have = (settings.get('simulator_version') or '').strip()
     want = ctx.get('VERSION', 'dev')
-    return {'version': have, 'latest': want, 'update_available': bool(have) and have != want}
+    return {'version': have, 'latest': want, 'update_available': _engine_is_stale(settings, want)}
 
 
 def deploy(ctx, job, params):
@@ -808,6 +963,7 @@ def deploy(ctx, job, params):
         if not health:
             raise RuntimeError('engine did not answer on 127.0.0.1:5090 within 90 s — see docker logs tak-simulator')
         plog(f'  ✓ engine healthy (version {health.get("version")})')
+        _sync_publish_entry(ctx, plog)      # ops #2287: MediaMTX lets this container publish
 
         plog('')
         plog('━━━ Step 6/7: Registering module ━━━')
@@ -823,7 +979,7 @@ def deploy(ctx, job, params):
         changed, msg = _link_cloudtak(ctx, plog)
         plog(f'  {"✓" if changed else "·"} {msg}')
         if changed:
-            plog('  The CloudTAK TAK Simulator panel can be installed from this page (CloudTAK rebuild, 5–10 min).')
+            plog('  The TAK Simulator CloudTAK plugin can be installed from this page (CloudTAK rebuild, 5–10 min).')
         plog('')
         plog('✓ TAK Simulator deployed.')
         plog(f'  Viewers: add users to the "{SIM_DEFAULT_CHANNEL[4:]}" channel in TAK Portal and toggle it on in ATAK.')
@@ -845,6 +1001,11 @@ def uninstall(ctx, job, params):
     if os.path.isfile(os.path.join(SIM_INSTALL_DIR, 'docker-compose.yml')):
         ctx['_broker_compose'](SIM_INSTALL_DIR, 'down --rmi local', timeout=120)
         steps.append('Container and image removed')
+        if os.path.isdir(SIM_INSTALL_DIR):
+            shutil.rmtree(SIM_INSTALL_DIR, ignore_errors=True)    # ops #2287: so the sync below sees it gone
+            steps.append('Install directory removed (certs, scenarios, uploads)')
+        if _sync_publish_entry(ctx, lambda m: None):
+            steps.append('MediaMTX publish entry for the Simulator removed')
     base, headers = _ak(ctx, settings)
     if base:
         n = 0
@@ -879,6 +1040,35 @@ def uninstall(ctx, job, params):
 _rebuild_status = {'running': False, 'complete': False, 'error': False, 'log': []}
 
 
+# ops #2287: `docker compose` runs through the privileged broker. Update Now restarts the broker
+# about 20 s after the console starts, in the same minute as the start-up rebuild, and the call then
+# fails with "cannot reach broker" before it did anything. That is a wait-and-retry, not a failure.
+_BROKER_DOWN_MARKS = ('cannot reach broker', 'broker unreachable')
+REBUILD_BROKER_RETRIES = 6
+REBUILD_BROKER_WAIT_SECS = 15
+AUTO_REBUILD_MAX_TRIES = 3
+
+
+def _broker_unreachable(r):
+    text = ((getattr(r, 'stdout', '') or '') + (getattr(r, 'stderr', '') or '')).lower()
+    return getattr(r, 'returncode', 0) != 0 and any(m in text for m in _BROKER_DOWN_MARKS)
+
+
+def _compose_up(ctx, action, plog):
+    """`docker compose <action>` for the Simulator. Retries while the broker is unreachable
+    (at most REBUILD_BROKER_RETRIES times, REBUILD_BROKER_WAIT_SECS apart); any other
+    result, good or bad, is returned at once."""
+    r = ctx['_broker_compose'](SIM_INSTALL_DIR, action, timeout=600)
+    for n in range(1, REBUILD_BROKER_RETRIES + 1):
+        if not _broker_unreachable(r):
+            break
+        plog(f'  the privileged broker is not reachable (restarting?); waiting {REBUILD_BROKER_WAIT_SECS} s, '
+             f'then trying again ({n}/{REBUILD_BROKER_RETRIES})')
+        time.sleep(REBUILD_BROKER_WAIT_SECS)
+        r = ctx['_broker_compose'](SIM_INSTALL_DIR, action, timeout=600)
+    return r
+
+
 def _run_rebuild(ctx):
     log = []
 
@@ -888,7 +1078,8 @@ def _run_rebuild(ctx):
     try:
         settings = ctx['load_settings']()
         version = ctx.get('VERSION', 'dev')
-        st, _ = _ctl(settings, 'POST', '/stop', {}, timeout=40)
+        # S-W4: a rebuild keeps a scheduled live run; the new engine picks it up at start
+        st, _ = _ctl(settings, 'POST', '/stop', {'keep_schedule': True}, timeout=40)
         plog('━━━ Step 1/3: Re-staging engine source ━━━')
         healed = _heal_and_reenroll(ctx, plog)      # GH #772: certs folder owned by another user
         settings = ctx['load_settings']()
@@ -901,15 +1092,26 @@ def _run_rebuild(ctx):
         _ensure_network(ctx, plog)
         # A replaced certs folder is a new directory: the running container still mounts the
         # one that was set aside, so it is recreated even when the image did not change.
-        r = ctx['_broker_compose'](SIM_INSTALL_DIR, 'up -d --build --force-recreate' if healed else 'up -d --build', timeout=600)
+        r = _compose_up(ctx, 'up -d --build --force-recreate' if healed else 'up -d --build', plog)
         plog((r.stdout + r.stderr).strip()[-600:] or '(no output)')
         if r.returncode != 0:
             raise RuntimeError('docker compose build failed')
-        if not _wait_healthy(settings, plog):
+        health = _wait_healthy(settings, plog)
+        if not health:
             raise RuntimeError('engine did not come back healthy')
+        _sync_publish_entry(ctx, plog)      # ops #2287: MediaMTX lets this container publish
         plog('━━━ Step 3/3: Saving version + CloudTAK link ━━━')
         s = ctx['load_settings']()
         s['simulator_version'] = version
+        s['simulator_source_hash'] = _source_hash()     # what this image was built from
+        # ops #2287: the "tried this console version" marker is saved ONLY here, after the engine
+        # came back and says it can publish test video. A failed rebuild must never leave a marker
+        # that says done while ffmpeg is missing (the Rocky 9 update lost its one rebuild that way).
+        if isinstance(health, dict) and 'test_video' in health:
+            s['simulator_auto_rebuild_version'] = version
+            s.pop('simulator_auto_rebuild_tries', None)
+        else:
+            plog('  ⚠ the rebuilt engine does not report test video; the console tries again at its next start')
         ctx['save_settings'](s)
         changed, msg = _link_cloudtak(ctx, plog)      # W10: an upgraded install links CloudTAK too
         plog(f'  {"✓" if changed else "·"} {msg}')
@@ -918,6 +1120,86 @@ def _run_rebuild(ctx):
     except Exception as exc:
         plog(f'ERROR: {exc}')
         _rebuild_status.update({'running': False, 'complete': False, 'error': str(exc)})
+
+
+def start_rebuild(ctx):
+    """Start the engine rebuild in its own slot. False when one is already running."""
+    if _rebuild_status.get('running'):
+        return False
+    _rebuild_status.update({'running': True, 'complete': False, 'error': False, 'log': []})
+    threading.Thread(target=_run_rebuild, args=(ctx,), daemon=True).start()
+    return True
+
+
+def _auto_tries(settings, want):
+    """Failed or unconfirmed start-up rebuilds already made for this console version ('VERSION:N')."""
+    v, _, n = str(settings.get('simulator_auto_rebuild_tries') or '').rpartition(':')
+    try:
+        return int(n) if v == want else 0
+    except ValueError:
+        return 0
+
+
+def converge_startup(ctx, log=None):
+    """ops #2287, at console start. (1) A box whose Simulator image was built by an older console
+    has no ffmpeg: rebuild it, so Update Now is enough and nobody has to know about Rebuild Now.
+    The "tried" marker (`simulator_auto_rebuild_version`) is saved by the rebuild itself, only after
+    it worked; until then every console start tries again, at most AUTO_REBUILD_MAX_TRIES times per
+    console version (`simulator_auto_rebuild_tries`), so a rebuild that cannot work is not run in a
+    loop. A failed rebuild is shown on the page and Rebuild Now retries it. The engine's /health
+    decides: a different version, or no `test_video` key, means an older image. (2) Otherwise only
+    the MediaMTX publish entry is checked (a MediaMTX redeploy rewrites its yml and the entry is gone)."""
+    _log = log or (lambda m: print(m, flush=True))
+    settings = ctx['load_settings']()
+    if not settings.get('simulator_enabled') or not os.path.isfile(os.path.join(SIM_INSTALL_DIR, 'docker-compose.yml')):
+        return False
+    have = (settings.get('simulator_version') or '').strip()
+    want = str(ctx.get('VERSION', 'dev'))
+    if have:
+        old_engine = _engine_is_stale(settings, want)
+        if old_engine and have == want:
+            # same version, new simulator source: the try counter is per source, so new code
+            # gets its own tries
+            want = f'{want}+{_source_hash()}'
+        if not old_engine:
+            # Same version string, but the image may still be older than this console (a box on
+            # a dev build between two releases, or a rebuild that was lost). Ask the engine: one
+            # that has no `test_video` key cannot publish. An engine that does not answer is left
+            # alone (no guess).
+            st, res = _ctl(settings, 'GET', '/health', timeout=5)
+            old_engine = st == 200 and isinstance(res, dict) and 'test_video' not in res
+        if old_engine:
+            tries = _auto_tries(settings, want)
+            if tries >= AUTO_REBUILD_MAX_TRIES:
+                _log(f'  TAK Simulator: engine (v{have}) cannot publish test video and {tries} automatic rebuilds did not fix it; use Rebuild Now')
+            else:
+                s = ctx['load_settings']()
+                s['simulator_auto_rebuild_tries'] = f'{want}:{tries + 1}'
+                ctx['save_settings'](s)
+                if start_rebuild(ctx):
+                    _log(f'  TAK Simulator: engine (v{have}) is older than this console (v{want}); rebuilding it (try {tries + 1} of {AUTO_REBUILD_MAX_TRIES})')
+                    return True
+                s = ctx['load_settings']()      # one is already running: this call did not count
+                if tries:
+                    s['simulator_auto_rebuild_tries'] = f'{want}:{tries}'
+                else:
+                    s.pop('simulator_auto_rebuild_tries', None)
+                ctx['save_settings'](s)
+                return False
+    return _sync_publish_entry(ctx, _log)
+
+
+def resync_publish_entry(ctx, log=None):
+    """ops #2287: MediaMTX was just (re)deployed. Its yml is new and has no Simulator entry, so
+    the next scenario would publish nothing until a console restart. The MediaMTX deploy calls
+    this at its end. No Simulator installed: nothing to do. Never raises. True if the yml changed."""
+    try:
+        settings = ctx['load_settings']()
+        if not settings.get('simulator_enabled') or not os.path.isfile(os.path.join(SIM_INSTALL_DIR, 'docker-compose.yml')):
+            return False
+        return _sync_publish_entry(ctx, log or (lambda m: print(m, flush=True)))
+    except Exception:
+        return False
 
 
 # ── registration ──────────────────────────────────────────────────────────────
@@ -937,11 +1219,39 @@ def register(ctx):
         if st != 200:
             return jsonify({'channels': [], 'error': f'Authentik HTTP {st}'}), 502
         out = []
+        fun = set(_fun_channels(settings))
         for g in (res or {}).get('results', []):
             n = g.get('name') or ''
-            if n.startswith('tak_') and not _is_admin_group(n) and _CHANNEL_RE.fullmatch(n):
-                out.append({'name': n, 'channel': n[4:], 'is_simulation': n == SIM_DEFAULT_CHANNEL})
-        return jsonify({'channels': out, 'default': SIM_DEFAULT_CHANNEL})
+            if (n.startswith('tak_') and not _is_admin_group(n) and not _is_read_only_group(n)
+                    and _CHANNEL_RE.fullmatch(n)):
+                out.append({'name': n, 'channel': n[4:], 'is_simulation': n == SIM_DEFAULT_CHANNEL,
+                            'is_fun': n in fun})
+        return jsonify({'channels': out, 'default': SIM_DEFAULT_CHANNEL, 'fun': sorted(fun)})
+
+    def fun_channels_view():
+        """GET/POST the fun-channel list (admin on the console only; the engine reads the file
+        the console writes, so a CloudTAK request cannot change it)."""
+        settings = ctx['load_settings']()
+        if request.method == 'GET':
+            return jsonify({'fun': _fun_channels(settings)})
+        data = request.get_json(silent=True) or {}
+        want = data.get('fun')
+        if not isinstance(want, list) or len(want) > 50:
+            return jsonify({'error': 'fun must be a list of channels'}), 400
+        for c in want:
+            if (not isinstance(c, str) or not _CHANNEL_RE.fullmatch(c) or _is_admin_group(c)
+                    or c == SIM_DEFAULT_CHANNEL):
+                return jsonify({'error': f'not a channel that can be fun: {str(c)[:64]!r}'}), 400
+        before = _fun_channels(settings)
+        settings['simulator_fun_channels'] = sorted(set(want))
+        ctx['save_settings'](settings)
+        try:
+            _write_lanes_json(settings)
+        except RuntimeError as e:
+            return jsonify({'error': str(e)}), 500
+        after = _fun_channels(settings)
+        _audit(f'fun channels {before} -> {after} (no EX- prefix, no EXERCISE label, no typed confirmation)')
+        return jsonify({'fun': after})
 
     def scenarios_view():
         sc = _scenario_mod()
@@ -1004,7 +1314,7 @@ def register(ctx):
         data = request.get_json(silent=True) or {}
         lane_id = str(data.get('lane') or '').strip()
         channel = str(data.get('channel') or '').strip()
-        if not _LANE_ID_RE.fullmatch(lane_id) or not _CHANNEL_RE.fullmatch(channel) or _is_admin_group(channel):
+        if not _LANE_ID_RE.fullmatch(lane_id) or not _CHANNEL_RE.fullmatch(channel) or _is_admin_group(channel) or _is_read_only_group(channel):
             return jsonify({'error': 'lane id or channel name has an invalid format'}), 400
         try:
             rec = _ensure_lane(ctx, lane_id, channel, lambda m: print(f'[tak-simulator] {m}', flush=True))
@@ -1022,7 +1332,11 @@ def register(ctx):
         for lid, ch in lanes_in.items():
             if not _LANE_ID_RE.fullmatch(str(lid)) or not isinstance(ch, str) or not _CHANNEL_RE.fullmatch(ch) or _is_admin_group(ch):
                 return jsonify({'error': f'bad lane assignment {lid!r}'}), 400
-        real = sorted({ch for ch in lanes_in.values() if ch != SIM_DEFAULT_CHANNEL})
+            if _is_read_only_group(ch):
+                return jsonify({'error': f'{ch[4:]} only receives: pick the channel without _READ, '
+                                         f'or the simulation reaches no one'}), 400
+        fun = set(_fun_channels(ctx['load_settings']()))
+        real = sorted({ch for ch in lanes_in.values() if ch != SIM_DEFAULT_CHANNEL and ch not in fun})
         typed = ''
         if real:
             typed = str(data.get('confirm_exercise') or '').strip()
@@ -1044,13 +1358,19 @@ def register(ctx):
             'exercise': bool(real),
             'confirm_exercise': typed,      # the engine re-checks it (W9 double gate)
             'default_channel': SIM_DEFAULT_CHANNEL,
-            'lanes': {str(lid): {'channel': ch, 'exercise': ch != SIM_DEFAULT_CHANNEL} for lid, ch in lanes_in.items()},
+            'lanes': {str(lid): {'channel': ch, 'exercise': ch != SIM_DEFAULT_CHANNEL and ch not in fun}
+                      for lid, ch in lanes_in.items()},
             'params': data.get('params') or {},
+            'start': data.get('start', 0),  # S-W2: seconds in, or "live" (the engine validates it)
         }
         settings = ctx['load_settings']()
         st, res = _ctl(settings, 'POST', '/run', payload, timeout=90)
-        if st == 200:
-            _audit(f'run started: {res.get("scenario")} lanes={res.get("lanes")} tempo={payload["tempo"]}'
+        if st == 200 and res.get('scheduled'):
+            sch = res.get('schedule') or {}
+            _audit(f'run scheduled: {res.get("scenario")} opens={sch.get("opens_at")} lanes={sch.get("channels")} '
+                   f'tempo={payload["tempo"]} start=live{" EXERCISE on real channel(s) " + ", ".join(real) if real else ""}')
+        elif st == 200:
+            _audit(f'run started: {res.get("scenario")} lanes={res.get("lanes")} tempo={payload["tempo"]} start={payload["start"]}'
                    f'{" EXERCISE on real channel(s) " + ", ".join(real) if real else ""}')
         return jsonify(res), (200 if st == 200 else (st or 503))
 
@@ -1083,10 +1403,8 @@ def register(ctx):
             return jsonify({'lines': [], 'error': str(e)})
 
     def rebuild_view():
-        if _rebuild_status.get('running'):
+        if not start_rebuild(ctx):
             return jsonify({'started': False, 'error': 'Rebuild already in progress'})
-        _rebuild_status.update({'running': True, 'complete': False, 'error': False, 'log': []})
-        threading.Thread(target=_run_rebuild, args=(ctx,), daemon=True).start()
         return jsonify({'started': True})
 
     def rebuild_status_view():
@@ -1121,6 +1439,7 @@ def register(ctx):
             {'url': '/api/simulator/scenarios/upload', 'methods': ['POST'], 'endpoint': 'simulator_scenario_upload', 'view': upload_view},
             {'url': '/api/simulator/scenarios/<name>', 'methods': ['DELETE'], 'endpoint': 'simulator_scenario_delete', 'view': delete_scenario_view},
             {'url': '/api/simulator/lanes', 'methods': ['GET', 'POST'], 'endpoint': 'simulator_lanes', 'view': lanes_view},
+            {'url': '/api/simulator/fun-channels', 'methods': ['GET', 'POST'], 'endpoint': 'simulator_fun_channels', 'view': fun_channels_view},
             {'url': '/api/simulator/run', 'methods': ['POST'], 'endpoint': 'simulator_run', 'view': run_view},
             {'url': '/api/simulator/pause', 'methods': ['POST'], 'endpoint': 'simulator_pause', 'view': _passthrough('/pause', 'pause')},
             {'url': '/api/simulator/resume', 'methods': ['POST'], 'endpoint': 'simulator_resume', 'view': _passthrough('/resume', 'resume')},
