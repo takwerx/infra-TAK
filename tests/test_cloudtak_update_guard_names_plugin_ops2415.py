@@ -22,8 +22,14 @@ guard found the plugin name from `app/plugins/<name>`, but Replay was half-insta
 api files present, `app/plugins/replay` gone), so the message said "a plugin you installed".
 
 Fix: also match the file against `cloudtak-marketplace-plugins/<name>/core-integration/api/`.
-For Replay the message gives the three steps in order (uninstall, press Update, install again:
-it installs v2, which supports this CloudTAK). Other plugins keep the old closing line.
+For Replay the message gives the three steps in order. Box test (Mon Dec 21, 2026, home box, CloudTAK
+13.128.0, Replay v1.5.2): the first text said "uninstall Replay in the Marketplace". That uninstall
+FAILED twice (the API lint stops on Replay's own retention/replay.ts and blames "cots") and it deletes
+the Marketplace copy. What worked: (1) Replay's own `install.sh --remove --no-build` from the
+Marketplace copy, (2) CloudTAK Update (passed, 13.128.0 -> 14.10.0), (3) "Update" on Replay in the
+Marketplace (it still lists v1 as installed; the Update installs v2 and it loads in CloudTAK).
+So the steps now say that. When the Marketplace copy is gone, the file names alone say Replay v1 and
+step 1 clones Replay v1.5.2 first. Other plugins keep the old closing line.
 app.py cannot be imported in a test, so the functions are cut out of it.
 """
 
@@ -32,6 +38,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -53,19 +60,19 @@ def _src(name):
     if n is None:
         # Only the new helper may be absent (the code before the fix): the tests then fail on
         # the message, not in the loader. Any other missing name is a real error.
-        assert name == '_cloudtak_marketplace_owner_of_api_files', f'{name} not found in app.py'
+        assert name in ('_cloudtak_marketplace_owner_of_api_files', '_CT_REPLAY_V1_FILE_RE'), f'{name} not found in app.py'
         return ''
     return ast.get_source_segment(APP, n)
 
 
 def _ns():
     consts = ('_CT_IMPORT_RE', '_CT_NPM_NAME_RE', '_CT_NODE_BUILTINS', '_CT_API_SKIP_DIRS',
-              '_CT_MODULE_MISSING_RE')
+              '_CT_MODULE_MISSING_RE', '_CT_REPLAY_V1_FILE_RE')
     funcs = ('_cloudtak_api_plugin_missing_packages', '_cloudtak_api_plugin_preflight',
              '_cloudtak_plugins_dir', '_cloudtak_lint_files_from_plugins',
              '_cloudtak_marketplace_owner_of_api_files')
     src = '\n\n'.join(_src(n) for n in consts + funcs)
-    ns = {'os': os, 're': re, 'json': json, 'subprocess': subprocess}
+    ns = {'os': os, 're': re, 'json': json, 'subprocess': subprocess, 'shlex': shlex}
     exec(compile(src, 'app.py', 'exec'), ns)
     ns['_cloudtak_web_dir'] = lambda ct: os.path.join(ct, 'app')
     ns['_cloudtak_plugins_dir'] = lambda ct: os.path.join(ct, 'app', 'plugins')
@@ -127,16 +134,27 @@ def _replay_v1(tmp_path, half):
     return ct
 
 
-def _assert_three_replay_steps(text):
+def _assert_three_replay_steps(text, ct=None, gone=False):
     i1 = text.index('1. ')
     i2 = text.index('2. ')
     i3 = text.index('3. ')
     assert i1 < i2 < i3, text
     step1, step2, step3 = text[i1:i2], text[i2:i3], text[i3:]
-    assert 'TAK Portal' in step1 and 'CloudTAK Marketplace' in step1 and 'uninstall Replay' in step1, text
+    # Step 1: Replay's own remover (the Marketplace uninstall failed on the box), never the Marketplace.
+    assert 'Remove Replay v1' in step1 and 'install.sh --remove --no-build' in step1, text
+    assert 'Marketplace' not in step1.split('\n', 1)[1], text   # only the note in the first line
+    if ct is not None:
+        if gone:
+            assert 'git clone --depth 1 --branch v1.5.2 https://github.com/dfndr13/cloudtak-replay-plugin /tmp/replay-v1' in step1, text
+            assert f'sudo /tmp/replay-v1/install.sh --remove --no-build {shlex.quote(str(ct))}' in step1, text
+        else:
+            src = os.path.join(str(ct), 'cloudtak-marketplace-plugins', 'replay')
+            assert (f'cd {shlex.quote(src)} && sudo ./install.sh --remove --no-build {shlex.quote(str(ct))}') in step1, text
     assert 'Update again' in step2, text
-    assert 'Install Replay again from the Marketplace' in step3 and 'v2' in step3, text
-    assert 'supports this CloudTAK' in step3, text
+    # Step 3: the Marketplace still lists Replay v1 as installed, so the button is Update.
+    assert 'TAK Portal' in step3 and 'CloudTAK Marketplace' in step3, text
+    assert 'press Update on Replay' in step3 and 'install Replay if it is not listed' in step3, text
+    assert 'v2' in step3 and 'supports this CloudTAK' in step3, text
 
 
 # ── the half-installed tree from test8 ───────────────────────────────────────────────────────
@@ -151,18 +169,67 @@ def test_half_installed_replay_is_named_from_the_marketplace_copy(tmp_path):
 
 
 def test_half_installed_replay_gets_the_three_steps_in_order(tmp_path):
-    ok, text = _run(_replay_v1(tmp_path, half=True))
+    ct = _replay_v1(tmp_path, half=True)
+    ok, text = _run(ct)
     assert ok is False
-    _assert_three_replay_steps(text)
+    _assert_three_replay_steps(text, ct)
     assert OLD_LINE not in text, text
 
 
 def test_fully_installed_replay_gets_the_same_three_steps(tmp_path):
-    ok, text = _run(_replay_v1(tmp_path, half=False))
+    ct = _replay_v1(tmp_path, half=False)
+    ok, text = _run(ct)
     assert ok is False
     assert GENERIC not in text, text
-    _assert_three_replay_steps(text)
+    _assert_three_replay_steps(text, ct)
     assert OLD_LINE not in text, text
+
+
+# ── the Marketplace copy is gone (a failed Marketplace uninstall deletes it; box test, Dec 21) ──
+def _replay_v1_copy_gone(tmp_path, full):
+    ct = _tree(tmp_path)
+    for rel in ('stateless/lib/replay-export.ts', 'stateless/lib/retention/replay.ts'):
+        _api_file(ct, rel, CSV_IMPORT if rel.endswith('export.ts') else "export const a = 1;\n")
+    if full:
+        (ct / 'app' / 'plugins' / 'replay').mkdir()
+        (ct / 'app' / 'plugins' / 'replay' / 'index.ts').write_text('export default {};\n')
+    assert not (ct / 'cloudtak-marketplace-plugins').exists()
+    return ct
+
+
+def test_replay_v1_is_named_from_its_file_names_when_the_marketplace_copy_is_gone(tmp_path):
+    ct = _replay_v1_copy_gone(tmp_path, full=False)
+    ok, text = _run(ct)
+    assert ok is False
+    assert GENERIC not in text, text
+    assert 'Replay needs the npm package csv-stringify' in text, text
+    _assert_three_replay_steps(text, ct, gone=True)
+    assert OLD_LINE not in text, text
+
+
+def test_a_copy_gone_replay_with_its_web_folder_still_gets_the_steps(tmp_path):
+    ct = _replay_v1_copy_gone(tmp_path, full=True)
+    ok, text = _run(ct)
+    assert ok is False
+    _assert_three_replay_steps(text, ct, gone=True)
+    assert OLD_LINE not in text, text
+
+
+def test_a_file_that_only_looks_a_little_like_replay_is_not_replay_v1(tmp_path):
+    ct = _tree(tmp_path)
+    _api_file(ct, 'stateless/lib/replayer-tools.ts')
+    _api_file(ct, 'stateless/lib/my-replay-export.ts')
+    ok, text = _run(ct)
+    assert ok is False
+    assert GENERIC in text and 'Replay' not in text and '1. ' not in text, text
+
+
+def test_the_command_quotes_a_folder_name_with_spaces(tmp_path):
+    ct = _replay_v1(tmp_path / 'a b', half=True) if (tmp_path / 'a b').mkdir() is None else None
+    ok, text = _run(ct)
+    assert ok is False
+    assert shlex.quote(str(ct)) in text and "'" in shlex.quote(str(ct)), text
+    _assert_three_replay_steps(text, ct)
 
 
 # ── other plugins keep today's wording ───────────────────────────────────────────────────────
@@ -216,7 +283,7 @@ def test_two_plugins_are_both_named_and_replay_still_gets_its_steps(tmp_path):
     assert ok is False
     assert 'Replay' in text and 'acme-maps' in text, text
     assert GENERIC not in text, text
-    _assert_three_replay_steps(text)
+    _assert_three_replay_steps(text, ct)
     assert OLD_LINE in text, text   # the other plugin still waits for its author
 
 
