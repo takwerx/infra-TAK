@@ -5521,6 +5521,51 @@ def _check_disk_reclaim(req):
             raise Denied(f'disk_reclaim: refusing to remove {cl} — only a /home LV may be folded in')
 
 
+# ops #2461 W3 (PLAN-upgrade-rollback-and-offbox-backup): free VG space never grown
+# into, so an LVM rollback point (snapshot of root) has room. Fleet constant, the SAME
+# arithmetic as app.py _rollback_reserve_bytes() and start.sh _rollback_reserve_bytes()
+# (tests/test_rollback_reserve_ops2461.py pins all three).
+ROLLBACK_RESERVE_MIN_VG = 100 * 1024 ** 3   # VG under 100 GiB → no reserve (W9 small boxes)
+ROLLBACK_RESERVE_MAX = 40 * 1024 ** 3
+
+
+def _rollback_reserve_bytes(vg_size_b):
+    try:
+        v = int(vg_size_b)
+    except (TypeError, ValueError):
+        return 0
+    if v < ROLLBACK_RESERVE_MIN_VG:
+        return 0
+    return min(v // 5, ROLLBACK_RESERVE_MAX)
+
+
+def _rollback_grow_extents(vg_size_b, free_pe, pe_b):
+    """Extents root may grow by: free minus the reserve rounded UP to whole extents."""
+    try:
+        free_pe, pe_b = int(free_pe), int(pe_b)
+    except (TypeError, ValueError):
+        return 0
+    if pe_b <= 0:
+        return 0
+    keep = -(-_rollback_reserve_bytes(vg_size_b) // pe_b)
+    return max(0, free_pe - keep)
+
+
+def _vg_grow_plan(vg):
+    """(grow_extents, grow_bytes, reserve_bytes) for the volume group, read live."""
+    def _num(argv):
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+            return int(re.sub(r'\D', '', r.stdout or '') or 0) if r.returncode == 0 else 0
+        except Exception:
+            return 0
+    size_b = _num(['vgs', '--noheadings', '-o', 'vg_size', '--units', 'b', vg])
+    free_pe = _num(['vgs', '--noheadings', '-o', 'vg_free_count', vg])
+    pe_b = _num(['vgs', '--noheadings', '-o', 'vg_extent_size', '--units', 'b', vg])
+    grow_pe = _rollback_grow_extents(size_b, free_pe, pe_b)
+    return grow_pe, grow_pe * pe_b, _rollback_reserve_bytes(size_b)
+
+
 def _lvm_root_info():
     """Resolve (root_dev, root_fstype, vg, root_lv) from the live system. Returns
     None for any piece we cannot determine; callers must treat that as 'refuse'."""
@@ -5664,16 +5709,16 @@ def _do_disk_reclaim(req):
         return {'ok': False, 'error': 'root is not an LVM logical volume — nothing to reclaim', 'log': log}
 
     if mode == 'grow_free':
-        r = subprocess.run(['vgs', '--noheadings', '-o', 'vg_free', '--units', 'b', vg],
-                           capture_output=True, text=True, timeout=20)
-        free_b = int(re.sub(r'\D', '', r.stdout or '0') or 0)
-        if free_b < 1024 ** 3:
-            return {'ok': False, 'error': 'no free extents to reclaim (need ≥1 GiB)', 'log': log}
-        e = subprocess.run(['lvextend', '-l', '+100%FREE', f'{vg}/{root_lv}'],
+        grow_pe, grow_b, reserve_b = _vg_grow_plan(vg)
+        if grow_b < 1024 ** 3:
+            return {'ok': False, 'error': 'no free extents to reclaim past the rollback reserve '
+                                          f'({reserve_b // 1024 ** 3} GB kept free; need ≥1 GiB more)', 'log': log}
+        e = subprocess.run(['lvextend', '-l', f'+{grow_pe}', f'{vg}/{root_lv}'],
                            capture_output=True, text=True, timeout=300)
         if e.returncode != 0:
             return {'ok': False, 'error': 'lvextend failed: ' + (e.stderr or '')[:200], 'log': log}
-        log.append(f'Root LV extended into {free_b // 1024 ** 3} GB of free extents.')
+        log.append(f'Root LV extended into {grow_b // 1024 ** 3} GB of free extents'
+                   + (f' ({reserve_b // 1024 ** 3} GB kept free for a rollback point).' if reserve_b else '.'))
         _grow_root_fs(root_dev, root_fs, log)
         df = subprocess.run(['df', '-h', '/'], capture_output=True, text=True, timeout=15)
         return {'ok': True, 'log': log, 'df_after': (df.stdout or '').strip()}
@@ -5821,13 +5866,19 @@ def _do_disk_reclaim(req):
                                       ' — /home remounted, nothing destroyed.', 'log': log}
     log.append(f'{lv_path} removed.')
 
-    ex = subprocess.run(['lvextend', '-l', '+100%FREE', f'{vg}/{root_lv}'],
-                        capture_output=True, text=True, timeout=300)
-    if ex.returncode != 0:
-        _restore_docker()
-        return {'ok': False, 'error': 'lvextend failed after removing /home: ' + (ex.stderr or '')[:200] +
-                                      f' — data is safe in {backup}.', 'log': log}
-    _grow_root_fs(root_dev, root_fs, log)
+    # ops #2461 W3: the freed /home extents fill the rollback reserve first; root grows
+    # only by what is left past it.
+    grow_pe, grow_b, reserve_b = _vg_grow_plan(vg)
+    if grow_pe > 0:
+        ex = subprocess.run(['lvextend', '-l', f'+{grow_pe}', f'{vg}/{root_lv}'],
+                            capture_output=True, text=True, timeout=300)
+        if ex.returncode != 0:
+            _restore_docker()
+            return {'ok': False, 'error': 'lvextend failed after removing /home: ' + (ex.stderr or '')[:200] +
+                                          f' — data is safe in {backup}.', 'log': log}
+        _grow_root_fs(root_dev, root_fs, log)
+    if reserve_b:
+        log.append(f'{reserve_b // 1024 ** 3} GB of the volume group kept free for a rollback point.')
 
     # Restore the dotfiles into the now-plain /home directory.
     os.makedirs('/home', exist_ok=True)

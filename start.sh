@@ -199,11 +199,38 @@ check_disk_io() {
 # Ubuntu, RHEL and ARM. Non-LVM roots (plain partition, cloud images, many ARM
 # boards) no-op cleanly.
 # ==========================================
+# ops #2461 W3 (PLAN-upgrade-rollback-and-offbox-backup): keep a rollback reserve
+# of free VG space so an LVM rollback point (a snapshot of root) has room before an
+# upgrade. Fleet constant, the SAME arithmetic as app.py _rollback_reserve_bytes()
+# and the broker's _rollback_reserve_bytes() (tests/test_rollback_reserve_ops2461.py
+# pins all three): VG under 100 GiB → 0 (a small box needs every GB for TAK);
+# otherwise 20% of the VG, at most 40 GiB. A box that already grew (VFree 0) is
+# never shrunk — Guard Dog's Rollback readiness card reports it instead.
+_rollback_reserve_bytes() {
+    local vg_b=$1 r
+    case "$vg_b" in ''|*[!0-9]*) echo 0; return ;; esac
+    if [ "$vg_b" -lt 107374182400 ]; then echo 0; return; fi
+    r=$((vg_b / 5))
+    [ "$r" -gt 42949672960 ] && r=42949672960
+    echo "$r"
+}
+
+# Extents root may grow by: free extents minus the reserve, rounded UP to whole
+# extents (so the reserve is never short by a partial extent). Prints 0 for none.
+_rollback_grow_extents() {
+    local vg_b=$1 free_pe=$2 pe_b=$3 reserve keep
+    case "$vg_b$free_pe$pe_b" in ''|*[!0-9]*) echo 0; return ;; esac
+    [ "$pe_b" -gt 0 ] || { echo 0; return; }
+    reserve=$(_rollback_reserve_bytes "$vg_b")
+    keep=$(( (reserve + pe_b - 1) / pe_b ))
+    if [ "$free_pe" -gt "$keep" ]; then echo $((free_pe - keep)); else echo 0; fi
+}
+
 expand_root_lvm() {
     command -v lvs >/dev/null 2>&1 && command -v vgs >/dev/null 2>&1 || return 0
     command -v lvextend >/dev/null 2>&1 || return 0
 
-    local root_src root_fstype vg lv vg_free_b vg_free_g
+    local root_src root_fstype vg lv vg_size_b vg_free_pe vg_pe_b grow_pe grow_b grow_g reserve_g
     root_src=$(findmnt -no SOURCE / 2>/dev/null)
     [ -n "$root_src" ] || return 0
     # Only proceed if root really is an LV (lvs resolves the device).
@@ -213,17 +240,22 @@ expand_root_lvm() {
         return 0   # root not on LVM — nothing to do
     fi
 
-    vg_free_b=$(vgs --noheadings -o vg_free --units b "$vg" 2>/dev/null | tr -dc '0-9')
-    [ -n "$vg_free_b" ] || return 0
+    vg_size_b=$(vgs --noheadings -o vg_size --units b "$vg" 2>/dev/null | tr -dc '0-9')
+    vg_free_pe=$(vgs --noheadings -o vg_free_count "$vg" 2>/dev/null | tr -dc '0-9')
+    vg_pe_b=$(vgs --noheadings -o vg_extent_size --units b "$vg" 2>/dev/null | tr -dc '0-9')
+    [ -n "$vg_size_b" ] && [ -n "$vg_free_pe" ] && [ -n "$vg_pe_b" ] || return 0
+    grow_pe=$(_rollback_grow_extents "$vg_size_b" "$vg_free_pe" "$vg_pe_b")
+    grow_b=$((grow_pe * vg_pe_b))
     # Threshold: 1 GiB. Below that the grow isn't worth a filesystem operation.
-    if [ "$vg_free_b" -lt 1073741824 ] 2>/dev/null; then
-        return 0   # no meaningful free extents — silent no-op (the common case)
+    if [ "$grow_b" -lt 1073741824 ] 2>/dev/null; then
+        return 0   # no meaningful free extents past the reserve — silent no-op (the common case)
     fi
-    vg_free_g=$((vg_free_b / 1073741824))
+    grow_g=$((grow_b / 1073741824))
+    reserve_g=$(( $(_rollback_reserve_bytes "$vg_size_b") / 1073741824 ))
 
     echo -e "  ${BOLD}Reclaiming stranded disk for TAK...${NC}"
-    echo "  Found ${vg_free_g} GB of unallocated space in volume group '${vg}' — growing root."
-    if ! lvextend -l +100%FREE "${vg}/${lv}" >/dev/null 2>&1; then
+    echo "  Growing root by ${grow_g} GB of unallocated space in volume group '${vg}' (keeping ${reserve_g} GB free for a rollback point)."
+    if ! lvextend -l "+${grow_pe}" "${vg}/${lv}" >/dev/null 2>&1; then
         echo -e "  ${YELLOW}⚠ lvextend failed — leaving disk layout unchanged${NC}"
         return 0
     fi

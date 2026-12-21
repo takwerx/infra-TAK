@@ -455,11 +455,16 @@ body{display:flex;flex-direction:row;min-height:100vh}
         <button type="button" id="dbs-reboot-btn" onclick="dbsReboot()" style="display:none;padding:6px 14px;background:linear-gradient(135deg,#dc2626,#b91c1c);color:#fff;border:none;border-radius:6px;font-family:inherit;font-size:11px;font-weight:600;cursor:pointer">Reboot database server</button>
       </div>
     </div>
+    <!-- ops #2461 W2: what can bring this machine back, read off the machine (platform, LVM, /boot, USB). -->
+    <div id="osup-rollback" style="display:none;margin-bottom:12px;padding:10px 12px;border:1px solid rgba(59,130,246,0.3);border-radius:8px;background:rgba(59,130,246,0.05)">
+      <div style="font-size:11px;font-weight:600;color:var(--cyan);margin-bottom:4px">What can bring it back</div>
+      <ul id="osup-rollback-lines" style="font-size:11px;color:var(--text-dim);line-height:1.5;margin:0 0 0 18px;padding:0"></ul>
+    </div>
     <div id="osup-irr-head" style="font-size:11px;font-weight:600;color:var(--red);margin-bottom:4px">What cannot be undone</div>
     <ul id="osup-irreversible" style="font-size:11px;color:var(--text-dim);line-height:1.5;margin:0 0 12px 18px;padding:0"></ul>
     <div id="osup-ack-block" style="display:none">
       <label id="osup-stackbk-row" style="display:flex;gap:8px;align-items:flex-start;font-size:11px;color:var(--text-secondary);line-height:1.5;margin-bottom:10px;cursor:pointer"><input id="osup-stackbk" type="checkbox" checked style="margin-top:2px"><span><b style="color:var(--text-primary)">Take a full backup first (recommended)</b> &mdash; TAK Server, Authentik, TAK Portal, CloudTAK, Node-RED, MediaMTX and console settings, saved on this box. If the backup fails, the upgrade does not start. It is not a substitute for an off-box snapshot.</span></label>
-      <label style="display:block;font-size:11px;font-weight:600;color:var(--text-secondary);margin-bottom:6px">Type <span id="osup-ack-phrase" style="color:var(--yellow)">I have a snapshot</span> to confirm a VPS snapshot or off-box backup exists</label>
+      <label style="display:block;font-size:11px;font-weight:600;color:var(--text-secondary);margin-bottom:6px">Type <span id="osup-ack-phrase" style="color:var(--yellow)">I have a snapshot</span> <span id="osup-ack-why">to confirm a VPS snapshot or off-box backup exists</span></label>
       <input id="osup-ack-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" style="width:100%;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;padding:8px 12px;color:var(--text-primary);font-size:13px;font-family:'JetBrains Mono',monospace;box-sizing:border-box;margin-bottom:10px" placeholder="I have a snapshot">
       <label style="display:block;font-size:11px;font-weight:600;color:var(--text-secondary);margin-bottom:6px">Console password</label>
       <input id="osup-pw-input" type="password" style="width:100%;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;padding:8px 12px;color:var(--text-primary);font-size:13px;font-family:'JetBrains Mono',monospace;box-sizing:border-box" placeholder="password" onkeydown="if(event.key==='Enter')osupStart()">
@@ -645,8 +650,11 @@ function _diskRenderCard(L){
     var head=_diskEl('disk-reclaim-headline');
     if(head)head.textContent='Root is only '+L.root_pct_of_vg+'% of this disk — '+L.reclaimable_gb+' GB is reclaimable for TAK';
     var bits=[];
+    var growGb=(L.growable_gb!=null)?L.growable_gb:L.vg_free_gb;
     if(L.mode==='free_extents'||L.mode==='both')
-        bits.push('<b>'+_diskEsc(L.vg_free_gb)+' GB</b> of volume group <b>'+_diskEsc(L.vg)+'</b> is unallocated. Growing <b>'+_diskEsc(L.root_lv)+'</b> into it is non-destructive, needs no reboot, and nothing has to stop.');
+        bits.push('<b>'+_diskEsc(growGb)+' GB</b> of volume group <b>'+_diskEsc(L.vg)+'</b> is unallocated. Growing <b>'+_diskEsc(L.root_lv)+'</b> into it is non-destructive, needs no reboot, and nothing has to stop.');
+    if(L.rollback_reserve_gb>0)
+        bits.push('<b>'+_diskEsc(L.rollback_reserve_gb)+' GB</b> stays free so a rollback point can be taken before an upgrade.');
     if(L.mode==='idle_home'||L.mode==='both')
         bits.push('<b>'+_diskEsc(L.home_lv)+'</b> is a separate <b>'+_diskEsc(L.home_lv_gb)+' GB</b> volume holding only '+_diskEsc(L.home_used_mb)+' MB. Folding it into root hands that space to TAK — <b>this destroys the volume</b> and stops Docker while it runs.');
     bits.push('TAK Server, Docker, Postgres, Authentik and CloudTAK all live on root ('+_diskEsc(L.root_gb)+' GB), so space parked anywhere else is unusable.');
@@ -656,7 +664,7 @@ function _diskRenderCard(L){
     if(grow){
         var showGrow=(L.mode==='free_extents'||L.mode==='both');
         grow.style.display=showGrow?'':'none';
-        grow.textContent='Reclaim '+L.vg_free_gb+' GB';
+        grow.textContent='Reclaim '+growGb+' GB';
     }
     if(fold)fold.style.display=(L.mode==='idle_home'||L.mode==='both')?'':'none';
 }
@@ -680,7 +688,7 @@ function _diskShowResult(ok,msg,d){
 }
 async function diskReclaimGrow(){
     var L=_diskLayout;if(!L)return;
-    if(!confirm('Grow '+L.root_lv+' into '+L.vg_free_gb+' GB of unallocated space?\n\nNon-destructive: no data is touched, no reboot, nothing stops. The filesystem is grown online.'))return;
+    if(!confirm('Grow '+L.root_lv+' into '+((L.growable_gb!=null)?L.growable_gb:L.vg_free_gb)+' GB of unallocated space?\n\nNon-destructive: no data is touched, no reboot, nothing stops. The filesystem is grown online.'))return;
     _diskSetBusy(true,'Growing root — this takes a few seconds…');
     try{
         var r=await fetch('/api/console/disk/reclaim',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:'grow_free'}),credentials:'same-origin'});
@@ -1543,6 +1551,23 @@ var _osupTarget='core',_rhKey='',_rhHost='';
 // mode (Install updates / Reboot only). Only osupOpenPreflight() turns the upgrade view on.
 var _osupUpdatesOnly=false,_dbsRebootMode=false;
 var _OSUP_ACK={core:'I have a snapshot',dbserver:'I have a snapshot of the database server',remotehost:'I have a snapshot of the remote host'};
+// ops #2461 W2: the phrases the server accepts for THIS machine (from preflight's rollback.ack_options).
+var _osupAckOpts=null;
+function _osupAckList(){ return (_osupAckOpts&&_osupAckOpts.length)?_osupAckOpts:[_OSUP_ACK[_osupTarget]]; }
+function _osupRenderRollback(rb){
+    var blk=document.getElementById('osup-rollback'),ul=document.getElementById('osup-rollback-lines');
+    _osupAckOpts=(rb&&rb.ack_options&&rb.ack_options.length)?rb.ack_options.slice():null;
+    if(blk&&ul){
+        ul.innerHTML='';
+        var lines=(rb&&rb.lines)||[];
+        lines.forEach(function(t){var li=document.createElement('li');li.textContent=t;ul.appendChild(li);});
+        blk.style.display=lines.length?'block':'none';
+    }
+    var opts=_osupAckList(),ph=document.getElementById('osup-ack-phrase'),why=document.getElementById('osup-ack-why'),inp=document.getElementById('osup-ack-input');
+    if(ph)ph.textContent=opts.join('  or  ');
+    if(why)why.textContent=opts.length>1?'(one of these) to confirm what can bring it back':'to confirm what can bring it back';
+    if(inp)inp.placeholder=opts[0];
+}
 function _osupApi(p){ return (_osupTarget==='dbserver'?'/api/console/dbserver/':(_osupTarget==='remotehost'?'/api/console/remotehosts/'+encodeURIComponent(_rhKey)+'/':'/api/console/os-upgrade/'))+p; }
 function _osupShow(which){
     var card=document.getElementById('os-upgrade-card'); if(!card)return;
@@ -1684,8 +1709,8 @@ function osupOpenPreflight(target,key,host){
     if(_osupTarget==='remotehost'){ _rhKey=key||''; _rhHost=host||''; }
     var err=document.getElementById('osup-modal-err'); if(err)err.textContent='';
     var ack=document.getElementById('osup-ack-input'),pw=document.getElementById('osup-pw-input');
-    if(ack){ack.value=''; ack.placeholder=_OSUP_ACK[_osupTarget];} if(pw)pw.value='';
-    var ph=document.getElementById('osup-ack-phrase'); if(ph)ph.textContent=_OSUP_ACK[_osupTarget];
+    if(ack)ack.value=''; if(pw)pw.value='';
+    _osupRenderRollback(null);
     var sbr=document.getElementById('osup-stackbk-row'),sb=document.getElementById('osup-stackbk'); if(sbr)sbr.style.display=(_osupTarget!=='core')?'none':'flex'; if(sb)sb.checked=true;
     var t=document.getElementById('osup-modal-title');
     if(t)t.innerHTML=(_osupTarget==='dbserver')?'&#11014; Upgrade the database server'+(_dbsTargetHost?' ('+_osupEsc(_dbsTargetHost)+')':'')+' to Ubuntu 24.04 LTS':(_osupTarget==='remotehost'?'&#11014; Upgrade '+_osupEsc(_rhHost||'the remote host')+' to Ubuntu 24.04 LTS':'&#11014; Upgrade this box to Ubuntu 24.04 LTS');
@@ -1749,6 +1774,7 @@ function _osupRenderPreflight(d){
     });
     box.innerHTML=html;
     if(irr){ irr.innerHTML=''; (d.irreversible||[]).forEach(function(t){var li=document.createElement('li');li.textContent=t;irr.appendChild(li);}); }
+    _osupRenderRollback(d.rollback||null);
     var what=(_osupTarget==='dbserver')?'This database server':(_osupTarget==='remotehost'?'This machine':'This box');
     if(intro)intro.textContent=d.ok?'Every check passed. Read the list below, take your snapshot, then type the acknowledgment and your console password.':what+' is not ready — fix the red items and press Re-check. Nothing has been changed.';
     _osupSetStartEnabled(!!d.ok);
@@ -1771,7 +1797,7 @@ async function osupLoadPreflight(){
 async function osupStart(){
     if(_osupStartBusy)return;
     var ack=(document.getElementById('osup-ack-input')||{}).value||'',pw=(document.getElementById('osup-pw-input')||{}).value||'',err=document.getElementById('osup-modal-err');
-    if(ack.trim()!==_OSUP_ACK[_osupTarget]){ if(err)err.textContent='Type exactly: '+_OSUP_ACK[_osupTarget]; return; }
+    if(_osupAckList().indexOf(ack.trim())<0){ if(err)err.textContent='Type exactly: '+_osupAckList().join('  or  '); return; }
     if(!pw){ if(err)err.textContent='Console password required'; return; }
     if(err)err.textContent='';
     _osupStartBusy=true; _osupSetStartEnabled(false);
