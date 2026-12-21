@@ -84844,8 +84844,8 @@ def _authentik_reputation_parse_threshold(raw):
         return None, msg
     if isinstance(raw, int):
         val = raw
-    elif isinstance(raw, str) and re.fullmatch(r'\s*-?\d{1,6}\s*', raw):
-        val = int(raw)
+    elif isinstance(raw, str) and len(raw.strip()) <= 7 and re.fullmatch(r'-?\d{1,6}', raw.strip()):
+        val = int(raw.strip())
     else:
         return None, msg
     if val > _AK_REP_THRESHOLD_MAX:
@@ -85014,16 +85014,17 @@ def authentik_reputation_config_api():
                     data=json.dumps({'reputation_lower_limit': threshold}).encode(),
                     headers=headers, method='PATCH'
                 ), timeout=8)
-            except Exception as e:
+            except Exception:
                 # The policy threshold is already saved. Say so, so the operator
-                # does not think nothing changed.
+                # does not think nothing changed. The exception text stays out of
+                # the answer (CodeQL py/stack-trace-exposure).
                 return jsonify({
                     'ok': False,
                     'threshold_saved': True,
                     'error': ('The threshold %d was saved, but Authentik would not lower its '
-                              'reputation lower limit (%s), so the policy cannot block yet. '
+                              'reputation lower limit, so the policy cannot block yet. '
                               'Set System > Settings > Reputation: lower limit to %d in Authentik.'
-                              % (threshold, str(e)[:100], threshold))
+                              % (threshold, threshold))
                 }), 502
             limit_changed = True
             lower_limit = threshold

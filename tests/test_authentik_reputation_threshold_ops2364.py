@@ -243,3 +243,14 @@ def test_policy_patch_carries_the_flags_authentik_wants():
     patch = [c for c in env.calls if c[0] == 'PATCH' and '/policies/reputation/' in c[1]][0][2]
     assert patch['threshold'] == -10
     assert patch['check_ip'] is False and patch['check_username'] is True
+
+
+def test_long_run_of_spaces_is_refused_fast_and_error_text_stays_out():
+    """CodeQL py/polynomial-redos and py/stack-trace-exposure on PR 1166."""
+    import time
+    t = time.time()
+    out, code = _Env({'enabled': True, 'threshold': ' ' * 200000 + 'x'}).call()
+    assert code == 400 and time.time() - t < 2
+    env = _Env({'enabled': True, 'threshold': -10}, lower_limit=-5, settings_patch_fails=True)
+    out, code = env.call()
+    assert 'HTTP Error' not in out['error'] and out['threshold_saved'] is True
