@@ -51912,10 +51912,9 @@ LOG=/var/log/takserver-cert-renewal.log
 # every local account can read in `ps`.
 export {LE_RENEW_PASS_ENV}={shlex.quote(cert_pass)}
 log(){{ echo "[$(date -Is)] $*" | tee -a "$LOG"; }}
-[ -f "$CERT_CRT" ] && [ -f "$CERT_KEY" ] || {{ log "ERROR: Caddy cert files not found for $TAK_DOMAIN"; exit 1; }}
+{LE_RENEW_CONTAINER_CLEAN}[ -f "$CERT_CRT" ] && [ -f "$CERT_KEY" ] || {{ log "ERROR: Caddy cert files not found for $TAK_DOMAIN"; exit 1; }}
 CADDY_FP=$(openssl x509 -in "$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
-TAK_FP=$(docker exec -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} keytool -list -rfc -keystore "$JKS" -storepass:env {LE_RENEW_PASS_ENV} 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)
-[ -n "$TAK_FP" ] && [ "$TAK_FP" = "$CADDY_FP" ] && {{ log "TAK keystore already current."; exit 0; }}
+{LE_RENEW_CONTAINER_READ}[ -n "$TAK_FP" ] && [ "$TAK_FP" = "$CADDY_FP" ] && {{ log "TAK keystore already current."; exit 0; }}
 log "Refreshing TAK keystore from Caddy's current cert..."
 {_le_renew_container_tail()}docker restart {TAK_CONTAINER}
 log "TAK keystore refreshed and container restarted."
@@ -51969,17 +51968,55 @@ new=$(mktemp "${1%/*}/.takserver-le.jks.XXXXXXXX") || exit 1
 if cat > "$new" && mv -fT "$new" "$1"; then exit 0; fi
 rm -f "$new"
 exit 1'''
-# The lines of the native daily script that give the new keystore to TAK Server. `setsid`:
-# the `tak` process gets no terminal. A failure stops the script before the restart, so the
-# old keystore stays in use.
-LE_RENEW_NATIVE_WRITE = (
+# ops #2541: how the native daily script starts each process of the TAK Server account.
+#   env -i PATH=...      the process gets none of root's variables (the keystore password
+#                        is one of them)
+#   setsid -w            the process gets no terminal
+#   timeout -k 10 120    a time limit: TERM at 120 s, KILL 10 s later. The daily job is a
+#                        oneshot unit: a process that does not end would hold every later run.
+LE_RENEW_AS_TAK_2522 = 'setsid -w runuser -u tak --'
+LE_RENEW_AS_TAK = 'env -i PATH="$PATH" setsid -w timeout -k 10 120 runuser -u tak --'
+# The same time limit for a `docker exec` of the Docker daily script (the container runs as
+# its own account). 300 s for the step that builds the keystore.
+LE_RENEW_DOCKER_LIMIT = 'timeout -k 10 120 '
+LE_RENEW_DOCKER_WRITE_LIMIT = 'timeout -k 10 300 '
+# The lines of the native daily script that give the new keystore to TAK Server. A failure
+# stops the script before the restart, so the old keystore stays in use.
+_LE_NATIVE_WRITE_FMT = (
     '# The TAK Server account writes the keystore in its own folder (a new file, then one\n'
     '# rename). Root only gives it the bytes.\n'
-    "if ! setsid -w runuser -u tak -- sh -c '" + LE_JKS_WRITE_SH + "' sh " + LE_JKS
+    "if ! {as_tak} sh -c '" + LE_JKS_WRITE_SH.replace('{', '{{').replace('}', '}}') + "' sh " + LE_JKS
     + ' < "$WORK/takserver-le.jks"; then\n'
     '  log "ERROR: the new keystore was not written. The old keystore stays in use."\n'
     '  exit 1\n'
     'fi\n')
+LE_RENEW_NATIVE_WRITE = _LE_NATIVE_WRITE_FMT.format(as_tak=LE_RENEW_AS_TAK)
+# The text a console from before ops #2541 wrote. The ops #2522 start-up step still writes
+# it; the ops #2541 step then gives it the lines above.
+LE_RENEW_NATIVE_WRITE_2522 = _LE_NATIVE_WRITE_FMT.format(as_tak=LE_RENEW_AS_TAK_2522)
+# The native daily script reads the keystore's certificate as the TAK Server account, not as
+# root: the file is in a folder that account owns. The password goes to keytool's prompt on
+# stdin (the console's own read does the same). A read that fails stops the script, as before.
+_LE_NATIVE_READ_TAIL = ' 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)\n'
+LE_RENEW_NATIVE_READ_2522 = ('  TAK_FP=$(keytool -list -rfc -keystore "$JKS" -storepass:env '
+                             + LE_RENEW_PASS_ENV + _LE_NATIVE_READ_TAIL)
+LE_RENEW_NATIVE_READ = ("  TAK_FP=$(printf '%s\\n' \"$" + LE_RENEW_PASS_ENV + '" | ' + LE_RENEW_AS_TAK
+                        + ' keytool -list -rfc -keystore "$JKS"' + _LE_NATIVE_READ_TAIL)
+# A daily script that was killed in the middle of the write can leave its new file (native)
+# or its work folder (Docker) next to the keystore. The owner of the folder removes them at
+# the start of the next run. Only names older than 60 minutes: the console's own 8446
+# certificate step uses the same names and can run at the same time.
+_LE_NATIVE_LOG_LINE = 'log() { echo "[$(date -Is)] $*" | tee -a "$LOG_FILE"; }\n'
+_LE_CONTAINER_LOG_LINE = 'log(){ echo "[$(date -Is)] $*" | tee -a "$LOG"; }\n'
+# The folder is written out: the oldest daily scripts have no JKS variable, and with
+# `set -u` a name that is not set stops the script.
+_LE_JKS_DIR = LE_JKS.rsplit('/', 1)[0]
+_LE_CLEAN_NOTE = ('# A run that was stopped in the middle can leave a file of its own next to the keystore.\n'
+                  '# The owner of that folder removes such a file when it is older than 60 minutes.\n')
+LE_RENEW_NATIVE_CLEAN = (
+    '\n' + _LE_CLEAN_NOTE + LE_RENEW_AS_TAK
+    + f' find {_LE_JKS_DIR} -maxdepth 1 -type f -name \'.takserver-le.jks.????????\' -mmin +60 -delete'
+    ' >/dev/null 2>&1 || true\n')
 # TAK Server in Docker: the text the container's own account runs in the container, with the
 # PKCS12 on stdin and the password in LE_RENEW_PASS_ENV. It builds the keystore in a private
 # folder next to the target and renames it in; the PKCS12 is not kept. No single quote in it.
@@ -51999,6 +52036,17 @@ exit $rc'''
 # Every Docker daily script we write from here on has this word (see
 # _startup_heal_missing_le_keystore).
 LE_RENEW_CONTAINER_MARK = 'mktemp -d .takserver-le.'
+LE_RENEW_CONTAINER_CLEAN = (
+    _LE_CLEAN_NOTE + LE_RENEW_DOCKER_LIMIT + f'docker exec {TAK_CONTAINER}'
+    f' find {_LE_JKS_DIR} -maxdepth 1 -type d -name \'.takserver-le.????????\' -mmin +60 ' '-exec rm -rf {} +'
+    ' >/dev/null 2>&1 || true\n')
+_LE_CONTAINER_READ_2522 = (
+    f'TAK_FP=$(docker exec -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} keytool -list -rfc -keystore "$JKS" '
+    f'-storepass:env {LE_RENEW_PASS_ENV} 2>/dev/null | openssl x509 -noout -fingerprint -sha256 '
+    '2>/dev/null | cut -d= -f2 || true)\n')
+LE_RENEW_CONTAINER_READ = _LE_CONTAINER_READ_2522.replace('$(docker exec ', '$(' + LE_RENEW_DOCKER_LIMIT + 'docker exec ', 1)
+_LE_CONTAINER_WRITE_2522 = f"docker exec -i -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} bash -c '{LE_JKS_IN_CONTAINER_SH}'"
+LE_RENEW_CONTAINER_WRITE = LE_RENEW_DOCKER_WRITE_LIMIT + _LE_CONTAINER_WRITE_2522
 
 
 def _le_renew_text_pass_from_env(src):
@@ -52060,8 +52108,9 @@ def _startup_le_renewal_pass_off_argv():
         print(f'Startup migration: LE renewal password change error (non-fatal): {_e}', flush=True)
 
 
-def _le_renew_container_tail():
-    """The lines of the Docker daily script from the PKCS12 export to the keystore swap."""
+def _le_renew_container_tail(write=None):
+    """The lines of the Docker daily script from the PKCS12 export to the keystore swap.
+    `write`: the `docker exec` that builds the keystore (default: the one with a time limit)."""
     return (
         "# Root makes the PKCS12 in a folder of its own. The container's own account builds the\n"
         '# keystore in its folder and renames it in. A failed import leaves the old keystore in\n'
@@ -52070,8 +52119,7 @@ def _le_renew_container_tail():
         "trap 'rm -rf \"$WORK\"' EXIT\n"
         'openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$WORK/takserver-le.p12" '
         f'-name "$TAK_DOMAIN" -password env:{LE_RENEW_PASS_ENV}\n'
-        f"docker exec -i -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} bash -c '{LE_JKS_IN_CONTAINER_SH}'"
-        ' < "$WORK/takserver-le.p12"\n')
+        + (write or LE_RENEW_CONTAINER_WRITE) + ' < "$WORK/takserver-le.p12"\n')
 
 
 _LE_NATIVE_LAST_RE = re.compile(
@@ -52105,8 +52153,8 @@ def _le_renew_text_account_write_native(src):
         head = pre + old_rm + _LE_WORK_LINES + '\n' + body
     elif _LE_WORK_LINES not in head:
         return src
-    out = head + LE_RENEW_NATIVE_WRITE + tail
-    rest = out.replace(LE_RENEW_NATIVE_WRITE, '').replace(f'JKS="{LE_JKS}"', '')
+    out = head + LE_RENEW_NATIVE_WRITE_2522 + tail
+    rest = out.replace(LE_RENEW_NATIVE_WRITE_2522, '').replace(f'JKS="{LE_JKS}"', '')
     if '/opt/tak/certs/' in rest:
         return src                       # another file step in that folder: not our text
     return out
@@ -52138,7 +52186,8 @@ def _le_renew_text_account_write_container(src):
         return src
     if sum(1 for ln in mid if ln.startswith('docker exec ')) != 1:
         return src
-    out = lines[:a[0]] + _le_renew_container_tail().rstrip('\n').split('\n') + lines[b[0]:]
+    out = (lines[:a[0]] + _le_renew_container_tail(_LE_CONTAINER_WRITE_2522).rstrip('\n').split('\n')
+           + lines[b[0]:])
     p12_line = 'P12=/opt/tak/certs/files/takserver-le.p12'
     if out.count(p12_line) == 1 and not any('$P12' in ln for ln in out):
         out.remove(p12_line)
@@ -52150,9 +52199,10 @@ def _le_renew_text_account_write(src):
     does the last write of the keystore (see LE_JKS_WRITE_SH and LE_JKS_IN_CONTAINER_SH).
 
     Native: the three root lines (`rm -f`, `mv`, `chown tak:tak` on the keystore) become
-    LE_RENEW_NATIVE_WRITE; a script from before 10.3.5 also gets the private work folder.
+    LE_RENEW_NATIVE_WRITE_2522; a script from before 10.3.5 also gets the private work folder.
     Docker: the lines from the PKCS12 export to the keystore swap become
-    _le_renew_container_tail(). Nothing else changes. Returns `src` unchanged when it is
+    _le_renew_container_tail(_LE_CONTAINER_WRITE_2522). Nothing else changes. The ops #2541
+    step (_le_renew_text_tighter) then gives that text today's lines. Returns `src` unchanged when it is
     already changed, or when its text is not one we wrote: then the script stays as it is."""
     if not src.startswith('#!'):
         return src
@@ -52189,6 +52239,89 @@ def _startup_le_renewal_account_write():
               'the last write of the keystore', flush=True)
     except Exception as _e:
         print(f'Startup migration: LE renewal keystore write change error (non-fatal): {_e}', flush=True)
+
+
+def _le_renew_text_tighter_native(src):
+    if src.count(LE_RENEW_NATIVE_WRITE_2522) != 1 or src.count(_LE_NATIVE_LOG_LINE) != 1:
+        return src
+    if src.count(LE_RENEW_NATIVE_READ_2522) > 1:
+        return src
+    out = src.replace(LE_RENEW_NATIVE_WRITE_2522, LE_RENEW_NATIVE_WRITE)
+    out = out.replace(LE_RENEW_NATIVE_READ_2522, LE_RENEW_NATIVE_READ)
+    out = out.replace(_LE_NATIVE_LOG_LINE, _LE_NATIVE_LOG_LINE + LE_RENEW_NATIVE_CLEAN)
+    rest = out
+    for ours in (LE_RENEW_NATIVE_WRITE, LE_RENEW_NATIVE_READ, LE_RENEW_NATIVE_CLEAN):
+        rest = rest.replace(ours, '')
+    rest = '\n'.join(ln for ln in rest.split('\n') if not ln.lstrip().startswith('#'))
+    if 'keytool -list' in rest or 'runuser' in rest:
+        return src                       # a keystore read or a `tak` process we did not write
+    return out
+
+
+def _le_renew_text_tighter_container(src):
+    if src.count(_LE_CONTAINER_WRITE_2522) != 1 or src.count(_LE_CONTAINER_LOG_LINE) != 1:
+        return src
+    if src.count(_LE_CONTAINER_READ_2522) != 1:
+        return src
+    out = src.replace(_LE_CONTAINER_WRITE_2522, LE_RENEW_CONTAINER_WRITE)
+    out = out.replace(_LE_CONTAINER_READ_2522, LE_RENEW_CONTAINER_READ)
+    out = out.replace(_LE_CONTAINER_LOG_LINE, _LE_CONTAINER_LOG_LINE + LE_RENEW_CONTAINER_CLEAN)
+    rest = out
+    for ours in (LE_RENEW_CONTAINER_WRITE, LE_RENEW_CONTAINER_READ, LE_RENEW_CONTAINER_CLEAN):
+        rest = rest.replace(ours, '')
+    rest = '\n'.join(ln for ln in rest.split('\n') if not ln.lstrip().startswith('#'))
+    if 'docker exec' in rest:
+        return src                       # a `docker exec` we did not write: it has no time limit
+    return out
+
+
+def _le_renew_text_tighter(src):
+    """ops #2541: an installed daily renewal script that already has the ops #2522 last write,
+    changed to today's text. Three exact pieces, all of them or none:
+
+      - each process of the TAK Server account (native) or each `docker exec` (Docker) gets
+        a time limit; a native one also gets an empty environment and no terminal;
+      - the native script reads the keystore's certificate as the TAK Server account;
+      - stale work names next to the keystore are removed at the start (see
+        LE_RENEW_NATIVE_CLEAN).
+
+    Returns `src` unchanged when it is already changed, or when its text is not the text the
+    ops #2522 step writes: then the script stays as it is."""
+    if not src.startswith('#!') or f'\nexport {LE_RENEW_PASS_ENV}=' not in src:
+        return src
+    if LE_RENEW_NATIVE_WRITE in src or LE_RENEW_CONTAINER_WRITE in src:
+        return src
+    if '\ndocker restart ' in src:
+        return _le_renew_text_tighter_container(src)
+    return _le_renew_text_tighter_native(src)
+
+
+def _startup_le_renewal_tighter():
+    """ops #2541: give an existing box's daily renewal script today's text (see
+    _le_renew_text_tighter). It runs after the ops #2522 step, which writes the text this
+    step knows. Idempotent and non-fatal: on any doubt the script stays as it is, with a
+    log line."""
+    path = LE_RENEW_SCRIPT           # only the root-only path, as the ops #2522 step
+    try:
+        if not os.path.exists(path):
+            return
+        src = _read_priv(path) or ''
+        if not src or LE_RENEW_NATIVE_WRITE in src or LE_RENEW_CONTAINER_WRITE in src:
+            return
+        if LE_JKS_WRITE_SH not in src and LE_JKS_IN_CONTAINER_SH not in src:
+            return                   # the ops #2522 step did not know this text and said so
+        out = _le_renew_text_tighter(src)
+        if out == src:
+            print('Startup migration: ⚠ LE renewal script: text not known, left as it is. '
+                  'Run the TAK Server 8446 certificate step again to write a new one.', flush=True)
+            return
+        _le_renew_write(out)
+        if (_read_priv(path) or '') != out:
+            print('Startup migration: ⚠ LE renewal script: the time limit change did not verify', flush=True)
+            return
+        print('Startup migration: LE renewal script updated — tighter file handling', flush=True)
+    except Exception as _e:
+        print(f'Startup migration: LE renewal tighter file handling error (non-fatal): {_e}', flush=True)
 
 
 def _le_renew_write(content):
@@ -52439,7 +52572,7 @@ LOG_FILE="/var/log/takserver-cert-renewal.log"
 export {LE_RENEW_PASS_ENV}={shlex.quote(cert_pass)}
 
 log() {{ echo "[$(date -Is)] $*" | tee -a "$LOG_FILE"; }}
-
+{LE_RENEW_NATIVE_CLEAN}
 if [ ! -f "$CERT_CRT" ] || [ ! -f "$CERT_KEY" ]; then
   log "ERROR: Caddy cert files not found for $TAK_DOMAIN"
   exit 1
@@ -52451,8 +52584,7 @@ fi
 CADDY_FP=$(openssl x509 -in "$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
 TAK_FP=""
 if [ -f "$JKS" ]; then
-  TAK_FP=$(keytool -list -rfc -keystore "$JKS" -storepass:env {LE_RENEW_PASS_ENV} 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
-fi
+{LE_RENEW_NATIVE_READ}fi
 
 if [ -n "$TAK_FP" ] && [ "$TAK_FP" = "$CADDY_FP" ]; then
   log "TAK keystore already matches Caddy's current cert. No action."
@@ -52766,8 +52898,10 @@ def _selfheal_takserver_le_cert(plog=None):
             if caddy_fp and tak_fp and caddy_fp == tak_fp and not tak_expired and not chain_missing:
                 return True  # keystore already matches Caddy and is valid — nothing to do
             if chain_missing:
-                _log(f'takserver LE-cert self-heal: the 8446 keystore lacks {len(chain_missing)} certificate(s) '
-                     f'of the stored chain (leaf matches) — re-importing the whole chain')
+                # The line says what the leaf compare really gave.
+                _leaf_note = 'leaf matches' if (caddy_fp and tak_fp and caddy_fp == tak_fp) else 'leaf differs'
+                _log(f'takserver LE-cert self-heal: the 8446 keystore lacks {len(chain_missing)} '
+                     f'certificate(s) of the stored chain ({_leaf_note}) — re-importing the whole chain')
             _log('takserver LE-cert self-heal: 8446 keystore cert stale/expired vs Caddy '
                  '— re-syncing and restarting TAK Server...')
             return install_le_cert_on_8446(host, _log, wait_for_cert=False)
@@ -148017,6 +148151,10 @@ def _startup_migrations():
             _startup_le_renewal_account_write()      # ops #2522
         except Exception as _lr_aw_err:
             print(f"Startup migration: LE renewal keystore write change error (non-fatal): {_lr_aw_err}", flush=True)
+        try:
+            _startup_le_renewal_tighter()            # ops #2541
+        except Exception as _lr_tt_err:
+            print(f"Startup migration: LE renewal tighter file handling error (non-fatal): {_lr_tt_err}", flush=True)
 
         # v10.1.67: and revive a box the OLD script already emptied — healing the script
         # does nothing for a keystore that is already gone, and those boxes are down hard.
