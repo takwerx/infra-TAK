@@ -630,6 +630,27 @@ PATH_DENY_EXACT |= {ROOT_CODE_DIR, ROOT_CONF_DIR, '/var/lib/takwerx-broker'}
 # file the console planted there must not be followed).
 PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log'}
 
+# Caddy's own CA (ssl_mode `internal`): its root and intermediate keys sign a certificate for any
+# name, and every device that installed the root trusts it. /var/lib/caddy/ is on the allowlist
+# for the Let's Encrypt certificate reads, so the CA folder is denied as a whole; the console reads
+# only the two public certificates there (PATH_READ_ONLY_EXCEPT), and a recursive cp/mv/chmod/
+# chown/rm of a folder above it is refused (_deny_secret_ancestor), or it would carry the keys.
+CADDY_PKI_DIR = '/var/lib/caddy/.local/share/caddy/pki'
+PATH_DENY_PREFIX += (CADDY_PKI_DIR + '/',)
+PATH_DENY_EXACT |= {CADDY_PKI_DIR}
+PATH_READ_ONLY_EXCEPT = frozenset({CADDY_PKI_DIR + '/authorities/local/root.crt',
+                                   CADDY_PKI_DIR + '/authorities/local/intermediate.crt'})
+_SECRET_TREES = (CADDY_PKI_DIR,)
+
+
+def _deny_secret_ancestor(base, path):
+    """A recursive operation on `path` must not take a secret tree with it."""
+    p = os.path.normpath(path).rstrip('/') or '/'
+    for t in _SECRET_TREES:
+        if t == p or t.startswith(p + '/') or p == '/':
+            raise Denied(f'{base}: a recursive operation here would include {t}')
+
+
 # ops #645 W0: single files root executes or sources (same reason as above).
 PATH_DENY_EXACT |= {
     '/opt/tak/apply-selinux.sh',         # run as root by the gated `bash` shape
@@ -714,6 +735,8 @@ def _path_allowed(path, readonly=False):
     the deny set. Raises Denied with a reason otherwise. `readonly=True` (the
     broker `read` op) additionally admits the PATH_ALLOW_READONLY prefixes."""
     p = _abs(path)
+    if readonly and p in PATH_READ_ONLY_EXCEPT:
+        return p
     if p in PATH_DENY_EXACT:
         raise Denied(f'path is in deny-list: {p}')
     for d in PATH_DENY_PREFIX:
@@ -2330,6 +2353,7 @@ def _check_docker_cp(argv):
         # The deny-list is never a docker cp target or source, staged or not.
         if p in PATH_DENY_EXACT or any(p.startswith(d) for d in PATH_DENY_PREFIX):
             raise Denied(f'docker cp host path is in the deny-list: {p}')
+        _deny_secret_ancestor('docker cp', p)   # a folder copies everything under it
 
 
 def _docker_cp_staged(argv, timeout):
@@ -3916,10 +3940,13 @@ def _check_cp(argv, cwd=None):
         return p if p.startswith('/') else os.path.join(base_cwd, p)
     dst = _resolve(positionals[-1])
     _check_exec_into_root_run('cp', [_path_allowed(dst)])   # dest allowlisted, not a unit
+    if recursive:
+        _deny_secret_ancestor('cp', dst)
     for src in positionals[:-1]:
         sp = _resolve(src)
         if recursive:
             _path_allowed(sp)                # -r: source strictly allowlisted too
+            _deny_secret_ancestor('cp', sp)
         else:
             spn = os.path.normpath(sp)
             if spn in PATH_DENY_EXACT or any(spn.startswith(d) for d in PATH_DENY_PREFIX):
@@ -4300,6 +4327,11 @@ def _check_path_args(base, argv, cwd=None):
         target = a if a.startswith('/') else os.path.join(base_cwd, a)
         checked.append(_path_allowed(target))   # raises Denied if outside allowlist
         raw.append(a)
+        if base == 'mv' or (base in ('chmod', 'chown', 'rm') and any(
+                f in ('-R', '-r', '--recursive') or (f.startswith('-') and not f.startswith('--')
+                                                     and ('R' in f or (base == 'rm' and 'r' in f)))
+                for f in argv[1:])):
+            _deny_secret_ancestor(base, target)
     # ops #645 W2: no exec route around the content checks of root-run paths
     _check_exec_into_root_run(base, checked, link_args=raw if base == 'ln' else None)
     rr = [t for t in checked if _root_runs(t)]

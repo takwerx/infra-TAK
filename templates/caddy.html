@@ -566,12 +566,19 @@ async function loadLocalCaInfo(){
 async function applyLocalCa(){
     var status=document.getElementById('apply-local-ca-status');
     var btn=document.getElementById('apply-local-ca-btn');
-    if(!confirm('Switch to this server\'s own CA?\n\nCaddy will issue every subdomain\'s certificate itself. Browsers and devices warn until its root is installed on them.'))return;
+    if(!confirm('Switch to this server\'s own CA?\n\nCaddy will issue every subdomain\'s certificate itself. Browsers and devices warn until its root is installed on them, and a browser that has opened these names before refuses them outright (HSTS) with no way past the warning. Until the root is installed there, this console stays reachable at '+ACME_IP_URL+' (HSTS does not apply to a bare IP).'))return;
     btn.disabled=true;btn.textContent='Switching…';status.style.color='var(--text-secondary)';status.textContent='Regenerating config and reloading Caddy…';
     try{
         var r=await fetch('/api/caddy/ssl-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:'internal'})});
         var d=await r.json();
-        if(d.success){status.style.color='var(--green)';status.textContent='✓ '+(d.message||'Switched.');setTimeout(()=>location.reload(),2500);}
+        if(d.success){status.style.color='var(--green)';status.textContent='✓ '+(d.message||'Switched.');
+            // On a name, a reload would meet the new certificate and, with HSTS, a refusal: offer the
+            // root and the IP address instead. On a bare IP the reload is safe.
+            if(/^[0-9.]+$|^\[?[0-9a-f:]+\]?$/i.test(location.hostname)){setTimeout(()=>location.reload(),2500);}
+            else{var p=document.createElement('div');p.style.marginTop='6px';
+                var a=document.createElement('a');a.href='/api/caddy/local-ca/root.crt';a.textContent='Download the root now';
+                var b=document.createElement('a');b.href=ACME_IP_URL+'/caddy';b.textContent=ACME_IP_URL;
+                p.append(a,' and install it before reloading this page; until then continue at ',b,'.');status.appendChild(p);}}
         else{status.style.color='var(--red)';status.textContent='✗ '+(d.error||'Failed.');btn.disabled=false;btn.textContent='Switch to this server\'s own CA';}
     }catch(e){status.style.color='var(--red)';status.textContent='Error: '+e.message;btn.disabled=false;btn.textContent='Switch to this server\'s own CA';}
 }

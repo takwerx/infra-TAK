@@ -119,3 +119,18 @@ def test_unreadable_os_release_changes_nothing():
     box = Box(None, WHOLE)
     box.ns['_heal_settings_core_keys']()
     assert box.saved == []
+
+
+@pytest.mark.parametrize('stored', ['Internal', ' internal ', 'FQDN'])
+def test_the_ssl_mode_is_stored_lowercase(stored):
+    """A hand-edited "Internal" got the own-CA Caddyfile (that check lowercases) while the
+    firewall, the DNS gate and the page compared exactly; the boot heal stores it one way."""
+    box = Box(U2204, {**WHOLE, 'ssl_mode': stored})
+    box.ns['_heal_settings_core_keys']()
+    assert box.settings['ssl_mode'] == stored.strip().lower()
+
+
+def test_a_lowercase_ssl_mode_is_not_rewritten():
+    box = Box(U2204, dict(WHOLE))
+    box.ns['_heal_settings_core_keys']()
+    assert box.saved == []

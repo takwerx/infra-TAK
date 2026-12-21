@@ -154,6 +154,7 @@ def _api_ns(refusal, body=None):
         '_normalize_module_deployment_config': lambda c: c,
         '_deep_merge_dict': lambda a, b: {**a, **b},
         '_fedhub_host_refusal': lambda cfg: refusal,
+        '_caddy_local_ca': lambda s: False,
         '_tak_staged_unsupported_message': boom,
         '_merge_fedhub_cert_request_into_settings': boom,
         '_caddy_regenerate_if_fqdn': boom,

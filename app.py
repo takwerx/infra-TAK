@@ -3506,7 +3506,9 @@ def _heal_settings_core_keys():
     # Fast no-op: identity intact AND server_ip present AND (fqdn present OR genuinely
     # no domain to recover). server_ip is included so a value dropped by the
     # load_settings type guard (corrupted to a list on disk) gets re-derived here.
-    if not healed and all(s.get(k) for k in _identity) and s.get('server_ip') and (s.get('fqdn') or _recover_fqdn() is None):
+    _sm = s.get('ssl_mode')
+    _sm_tidy = not isinstance(_sm, str) or _sm == _sm.strip().lower()
+    if not healed and _sm_tidy and all(s.get(k) for k in _identity) and s.get('server_ip') and (s.get('fqdn') or _recover_fqdn() is None):
         return
     if not s.get('install_dir'):
         healed['install_dir'] = BASE_DIR
@@ -3531,6 +3533,10 @@ def _heal_settings_core_keys():
             _fqdn = _rec
     if not s.get('ssl_mode'):
         healed['ssl_mode'] = 'fqdn' if _fqdn else 'self-signed'
+    elif isinstance(s['ssl_mode'], str) and s['ssl_mode'] != s['ssl_mode'].strip().lower():
+        # A hand-edited "Internal" would get the own-CA Caddyfile (that check lowercases) while
+        # the firewall, the DNS gate and the page compare exactly: store it the one way.
+        healed['ssl_mode'] = s['ssl_mode'].strip().lower()
     if healed:
         s.update(healed)
         save_settings(s)
@@ -11193,21 +11199,17 @@ def _w1_caddy_regen(log):
         log('W1: Caddyfile generation error: %s' % str(e)[:160]); return False
     # Pre-validate if the caddy binary is reachable; otherwise rely on `systemctl
     # reload caddy`, which validates internally and refuses a bad config.
-    if subprocess.run('command -v caddy >/dev/null 2>&1', shell=True).returncode == 0:
-        val = subprocess.run('caddy validate --config %s --adapter caddyfile 2>&1' % CADDYFILE_PATH,
-                             shell=True, capture_output=True, text=True, timeout=30)
-        if val.returncode != 0:
-            out = (val.stdout or val.stderr or '')
-            # On custom-cert (ssl_mode='custom') + non-root boxes this validate runs as
-            # takwerx, which can't traverse /var/lib/caddy (0750 caddy:caddy) to open the
-            # deployed cert copy — a FALSE fail (the caddy service reads it fine).
-            # Permission-denied is inconclusive, not a bad config: defer to the reload
-            # below, which validates as the caddy user and refuses a bad config anyway.
-            if 'permission denied' in out.lower():
-                log("W1: caddy pre-validate inconclusive (cert unreadable by console user); "
-                    "deferring to caddy's own reload validation")
-            else:
-                log('W1: caddy validate FAILED: %s' % out[-200:]); return False
+    # _caddy_validate_config() treats permission denied as inconclusive: on custom-cert
+    # (ssl_mode='custom') + non-root boxes this validate runs as takwerx, which can't traverse
+    # /var/lib/caddy (0750 caddy:caddy) to open the deployed cert copy — a FALSE fail (the caddy
+    # service reads it fine). It also validates with a throwaway data folder, so the own-CA mode
+    # (ssl_mode='internal') leaves no CA keys in the validating user's home.
+    verdict, out = _caddy_validate_config()
+    if verdict == 'bad':
+        log('W1: caddy validate FAILED: %s' % out[-200:]); return False
+    if verdict == 'unknown' and 'permission denied' in out.lower():
+        log("W1: caddy pre-validate inconclusive (cert unreadable by console user); "
+            "deferring to caddy's own reload validation")
     _ok, _detail = _caddy_reload_checked(timeout=60)
     if not _ok:
         log('W1: caddy reload error: %s' % _detail[-160:]); return False
@@ -20437,6 +20439,8 @@ def netbird_version_api():
 def netbird_deploy_api():
     if _netbird_deploy_status.get('running'):
         return jsonify({'error': 'Deployment already in progress'}), 409
+    if _caddy_local_ca(load_settings()):
+        return jsonify({'error': _LOCAL_CA_OIDC_DEPLOY_REFUSAL.format(name='NetBird')}), 409
     
     _netbird_deploy_status.update({'running': True, 'complete': False, 'error': False, 'log': []})
     settings = load_settings()
@@ -25271,6 +25275,8 @@ def remote_assist_coturn_peer_policy():
 def remote_assist_deploy_api():
     if _remote_assist_deploy_status.get('running'):
         return jsonify({'success': False, 'error': 'Deploy already in progress'})
+    if _caddy_local_ca(load_settings()):
+        return jsonify({'success': False, 'error': _LOCAL_CA_OIDC_DEPLOY_REFUSAL.format(name='EUD Remote Assist')}), 409
     _remote_assist_deploy_status.update({'running': True, 'complete': False, 'error': False, 'log': []})
     settings = load_settings()
     threading.Thread(target=_run_remote_assist_deploy, args=(settings,), daemon=True).start()
@@ -40716,6 +40722,8 @@ def fedhub_deploy_api():
     _host_no = _fedhub_host_refusal(_dep_cfg)
     if _host_no:
         return jsonify({'error': _host_no}), 400
+    if _caddy_local_ca(load_settings()):
+        return jsonify({'error': _LOCAL_CA_OIDC_DEPLOY_REFUSAL.format(name='Federation Hub')}), 409
     # ops #1816: Federation Hub 5.9 is not supported yet (a 5.9 .deb staged before this release).
     _unsup = _tak_staged_unsupported_message(fedhub=True)
     if _unsup:
@@ -42348,14 +42356,21 @@ def _caddy_local_ca_lines(settings):
     can be told apart; they apply when the root is made, and a root already made keeps its
     name."""
     fqdn = ((settings or {}).get('fqdn') or '').strip().lower()
-    tag = f' ({fqdn})' if _LOCAL_CA_NAME_RE.fullmatch(fqdn) else ''
+    fqdn = fqdn if _LOCAL_CA_NAME_RE.fullmatch(fqdn) else ''
+
+    def _cn(words):
+        # A certificate's common name holds at most 64 characters (RFC 5280 ub-common-name);
+        # strict clients refuse a longer one. A long base domain is cut short to fit.
+        room = 64 - len(words) - 3
+        tag = fqdn if len(fqdn) <= room else fqdn[:room].rstrip('.-')
+        return f'{words} ({tag})' if tag else words
     return ['    local_certs',
             '    skip_install_trust',
             '    pki {',
             '        ca local {',
             '            name "infra-TAK local CA"',
-            f'            root_cn "infra-TAK local root CA{tag}"',
-            f'            intermediate_cn "infra-TAK local intermediate CA{tag}"',
+            f'            root_cn "{_cn("infra-TAK local root CA")}"',
+            f'            intermediate_cn "{_cn("infra-TAK local intermediate CA")}"',
             '        }',
             '    }']
 
@@ -42372,9 +42387,10 @@ def _caddy_local_ca_root():
 
 def _tak_8446_on_caddy_cert():
     """Does TAK Server's 8446 serve Caddy's (or an uploaded) certificate? False only with no
-    TAK Server here. A CoreConfig that exists but cannot be read answers True: switching on a
-    guess would leave an 8446 on Let's Encrypt with nothing renewing it."""
-    if not os.path.exists(os.path.dirname(CORECONFIG_PATH)):
+    TAK Server here (no /opt/tak, or no CoreConfig.xml in it). A CoreConfig that exists but
+    cannot be read answers True: switching on a guess would leave an 8446 on Let's Encrypt with
+    nothing renewing it."""
+    if not _takserver_installed_local():
         return False
     try:
         return _tak_8446_connector_has_le(_read_priv(CORECONFIG_PATH))
@@ -42781,12 +42797,48 @@ def _mediamtx_deployed(settings):
     return os.path.exists('/usr/local/bin/mediamtx') and os.path.exists('/usr/local/etc/mediamtx.yml')
 
 
+# These services fetch Authentik's sign-in endpoints themselves, server side, over https on this
+# box's names: Remote Assist's backend (OIDC issuer and JWKS), NetBird's management server (its
+# OIDC issuer), Federation Hub (OIDC discovery). Their runtimes trust their own CA store, not this
+# server's own CA (skip_install_trust keeps it out of the box's store too), so their sign-in would
+# stop. Neither the switch nor their deploy is offered with the other.
+def _local_ca_oidc_modules(settings):
+    """The names of the deployed services that cannot sign in through this server's own CA."""
+    settings = settings or {}
+    names = []
+    if settings.get('remote_assist_enabled'):
+        names.append('EUD Remote Assist')
+    if settings.get('netbird_enabled'):
+        names.append('NetBird')
+    fh = _get_fedhub_deployment_config(settings)
+    if fh.get('deployed') and (fh.get('remote', {}).get('host') or '').strip():
+        names.append('Federation Hub')
+    return names
+
+
+def _local_ca_oidc_refusal(names):
+    return (f"{' and '.join(names)} sign{'s' if len(names) == 1 else ''} users in through "
+            "Authentik from the server side, over https on this box's names, and "
+            f"{'it does' if len(names) == 1 else 'they do'} not trust this server's own CA, so "
+            "that sign-in would stop. Keep Let's Encrypt or a custom certificate while "
+            f"{'it is' if len(names) == 1 else 'they are'} deployed.")
+
+
+_LOCAL_CA_OIDC_DEPLOY_REFUSAL = (
+    "This box uses its own CA for its certificates, and {name} signs users in through Authentik "
+    "from the server side, over https on this box's names, without trusting that CA, so its "
+    "sign-in would not work. Switch Caddy to Let's Encrypt or a custom certificate first.")
+
+
 def _local_ca_refusal(settings):
     """The error to answer a switch to this server's own CA with, or '' when it may go ahead."""
     if _tak_8446_on_caddy_cert():
         return _LOCAL_CA_8446_REFUSAL
     if _mediamtx_deployed(settings):
         return _LOCAL_CA_MEDIAMTX_REFUSAL
+    oidc = _local_ca_oidc_modules(settings)
+    if oidc:
+        return _local_ca_oidc_refusal(oidc)
     return ''
 
 
@@ -42794,9 +42846,11 @@ def _caddy_apply_ssl_mode(settings, mode):
     """Save ssl_mode `mode`, regenerate the Caddyfile and reload Caddy. Returns '' or the error.
 
     On a failure the previous mode is saved again and the Caddyfile regenerated from it, so the
-    setting and the file agree with what Caddy still serves (a failed reload leaves Caddy on its
-    old config). Without this, the page showed the new mode while Caddy served the old one, and
-    the next unrelated reload applied it."""
+    setting and the file agree with what Caddy serves. Without this, the page showed the new mode
+    while Caddy served the old one, and the next unrelated reload applied it. The reload does not
+    fall back to a restart on an error (a refused reload leaves Caddy on its old config, a restart
+    on the new file could stop it); when the reload failed anyway, the put-back reloads the old
+    file, so Caddy is not left stopped or on the new one."""
     had, old = 'ssl_mode' in settings, settings.get('ssl_mode')
     settings['ssl_mode'] = mode
     save_settings(settings)
@@ -42808,28 +42862,35 @@ def _caddy_apply_ssl_mode(settings, mode):
         err = f'Caddyfile regeneration failed: {e}'
     else:
         if _caddy_last_validate_error.get('ts') != rejected_before:
-            # generate_caddyfile() put the old file back (GH #59): Caddy would reload that.
+            # generate_caddyfile() put the old file back (GH #59): Caddy was not reloaded.
             return _caddy_ssl_mode_put_back(
                 settings, had, old,
                 'Caddy rejected the new Caddyfile: '
                 + (_caddy_last_validate_error.get('err') or '')[-300:])
-        ok, detail = _caddy_reload_checked(timeout=60)
+        ok, detail = _caddy_reload_checked(timeout=60, restart_on_error=False)
         if not ok:
-            err = f'Caddy reload failed: {(detail or "")[:300]}'
+            return _caddy_ssl_mode_put_back(
+                settings, had, old, f'Caddy reload failed: {(detail or "")[:300]}', reload=True)
     return _caddy_ssl_mode_put_back(settings, had, old, err) if err else ''
 
 
-def _caddy_ssl_mode_put_back(settings, had, old, err):
-    """_caddy_apply_ssl_mode() failed with `err`: save the previous mode and Caddyfile again."""
+def _caddy_ssl_mode_put_back(settings, had, old, err, reload=False):
+    """_caddy_apply_ssl_mode() failed with `err`: save the previous mode and Caddyfile again, and
+    with `reload` (the new file may have reached Caddy) reload Caddy on the previous file."""
     if had:
         settings['ssl_mode'] = old
     else:
         settings.pop('ssl_mode', None)
-    save_settings(settings)
     try:
+        save_settings(settings)
         generate_caddyfile(settings)
     except Exception as e:
         return err + f' Putting the previous mode back failed too: {e}'
+    if reload:
+        ok, detail = _caddy_reload_checked(timeout=60)
+        if not ok:
+            return err + (' The previous certificate mode is saved, but Caddy did not take it '
+                          f'either and may be stopped: {(detail or "")[:200]}')
     return err + ' The previous certificate mode is kept.'
 
 
@@ -42896,7 +42957,7 @@ def caddy_set_ssl_mode():
     /api/caddy/custom-cert, which needs the cert.)"""
     settings = load_settings()
     data = request.get_json(silent=True) or {}
-    mode = (data.get('mode') or '').strip()
+    mode = (data.get('mode') or '').strip().lower()
     if mode not in ('fqdn', 'internal'):
         return jsonify({'success': False, 'error': "Switch to automatic ('fqdn') or this server's own CA ('internal') here; use the custom-cert upload to enable custom mode."}), 400
     if not (settings.get('fqdn') or '').strip():
@@ -52143,6 +52204,8 @@ def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=Tru
     # p12 is already moded above; this is the same treatment for the keystore itself.
     subprocess.run(_sudo_wrap(['chmod', '640', jks, p12]), capture_output=True)
     log_fn("  ✓ JKS installed to /opt/tak/certs/files/takserver-le.jks")
+    if _8446_local_ca_since_start(log_fn):
+        return False
     # Step C: patch CoreConfig 8446 connector → LetsEncrypt keystore (host-side via symlink).
     # TAK-in-container preserves CoreConfig across docker restart (verified), so no stop-first.
     try:
@@ -52359,6 +52422,18 @@ def _startup_move_le_renewal_script():
         print(f'Startup migration: LE renewal script move error (non-fatal): {_e}', flush=True)
 
 
+def _8446_local_ca_since_start(log_fn):
+    """True (and said so) when the box switched to this server's own CA after an 8446 install
+    began: the install checked the mode first, but waits up to minutes for Caddy's certificate,
+    and the switch only refuses a box whose 8446 is already on that certificate. Patching now
+    would put 8446 on a certificate that Caddy stops renewing."""
+    if not _caddy_local_ca(load_settings()):
+        return False
+    log_fn("  8446 keeps TAK Server's own certificate: the box switched to this server's own CA "
+           "while this install waited for Caddy's certificate.")
+    return True
+
+
 def install_le_cert_on_8446(takserver_host, log_fn, wait_for_cert=True):
     """
     Install the Caddy-managed Let's Encrypt cert on TAK Server's port 8446
@@ -52461,6 +52536,8 @@ def install_le_cert_on_8446(takserver_host, log_fn, wait_for_cert=True):
     shutil.rmtree(_tmp_dir, ignore_errors=True)  # console-owned scratch; direct
     log_fn("  ✓ JKS installed to /opt/tak/certs/files/takserver-le.jks")
 
+    if _8446_local_ca_since_start(log_fn):
+        return False
     # Step C: Stop TAK Server, patch CoreConfig.xml 8446 connector, then start.
     # TAK Server overwrites CoreConfig.xml on restart with its in-memory state,
     # so we must stop it first to prevent our patch from being reverted.
@@ -52754,7 +52831,18 @@ def _selfheal_takserver_le_cert(plog=None):
             print(m, flush=True)
     try:
         if _caddy_local_ca(load_settings()):
-            return  # this server's own CA: 8446 keeps TAK Server's own certificate
+            # This server's own CA: 8446 keeps TAK Server's own certificate. One still on the
+            # Caddy certificate (an install that raced the switch) is renewed by nothing now.
+            try:
+                if (os.path.exists(os.path.dirname(CORECONFIG_PATH))
+                        and _tak_8446_connector_has_le(_read_priv(CORECONFIG_PATH))):
+                    _log("⚠ TAK Server's 8446 still serves the Let's Encrypt or uploaded "
+                         "certificate, but this box now uses its own CA, so nothing renews it. "
+                         "Switch Caddy back to that certificate mode, or put 8446 back on TAK "
+                         "Server's own certificate, before it expires.")
+            except Exception:
+                pass
+            return
         _renew_unit   = LE_RENEW_UNIT
         # ops #633: the old /opt/tak path still counts until _startup_move_le_renewal_script ran.
         script_present = os.path.exists(LE_RENEW_SCRIPT) or os.path.exists(LE_RENEW_SCRIPT_OLD)
@@ -104002,7 +104090,18 @@ entries:
             _ak_tls_host = (_get_authentik_host(settings) or settings.get('fqdn', '')) if _ak_vhost_ok else ''
             if not _ak_vhost_ok:
                 plog("  Skipping the TLS wait — nothing is serving that hostname yet.")
-            if _ak_tls_host:
+            if _ak_tls_host and _caddy_local_ca(settings):
+                # The loop below trusts only the system roots, which never hold this server's own
+                # CA (skip_install_trust): it would always run its 300 s. Ask Caddy, against the
+                # local root.
+                _ak_tls_hostname = _ak_tls_host.split(':')[0]
+                plog(f"  Waiting for TLS cert on {_ak_tls_hostname} (this server's own CA)...")
+                _tls_ok, _tls_why, _tls_s = _caddy_wait_for_cert(_ak_tls_hostname, settings, max_wait=300)
+                if _tls_ok:
+                    plog(f"  ✓ TLS cert ready for {_ak_tls_hostname} ({_tls_s}s)")
+                else:
+                    plog(f"  ⚠ TLS cert not ready after {_tls_s}s ({_tls_why}) — LDAP outpost may take longer to connect")
+            elif _ak_tls_host:
                 _ak_tls_hostname = _ak_tls_host.split(':')[0]
                 plog(f"  Waiting for TLS cert on {_ak_tls_hostname}...")
                 _tls_ready = False

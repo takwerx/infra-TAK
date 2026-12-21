@@ -118,6 +118,17 @@ def test_the_names_carry_only_a_plain_domain(fqdn):
 
 # --- 2. the deploy, the pre-check and the switch -------------------------------------------
 
+@pytest.mark.parametrize('fqdn', ['a' * 20 + '.example.com', 'b' * 40 + '.example.org',
+                                  'c' * 61 + '.d', 'x' * 30 + '-' + 'y' * 30])
+def test_the_ca_names_fit_a_common_name(fqdn):
+    lines = _global({'ssl_mode': 'internal', 'fqdn': fqdn}, acme=True)
+    names = [re.search(r'_cn "(.*)"', l).group(1) for l in lines if '_cn "' in l]
+    assert len(names) == 2
+    for name in names:
+        assert len(name) <= 64 and name.endswith(')') and fqdn[:10] in name
+        assert not re.search(r'[.-]\)$', name)                # cut at a label edge, not on a dot
+
+
 def test_the_deploy_takes_the_mode():
     src = _src('caddy_deploy')
     assert "elif ssl_mode == 'internal':\n        settings['ssl_mode'] = 'internal'" in src
@@ -141,8 +152,14 @@ def test_run_caddy_deploy_keeps_the_mode():
 
 class _Switch:
     def __init__(self, on_caddy_cert=False, reload_ok=True, mediamtx=False, rejected=False):
-        self.saved, self.generated = [], []
+        self.saved, self.generated, self.reloads = [], [], []
         self.rejected = {'err': '', 'ts': 0.0}
+        results = list(reload_ok) if isinstance(reload_ok, (list, tuple)) else [reload_ok]
+
+        def _reload(timeout, restart_on_error=True):
+            self.reloads.append((self.generated[-1] if self.generated else None, restart_on_error))
+            ok = results.pop(0) if len(results) > 1 else results[0]
+            return ok, '' if ok else 'reload failed'
 
         def _generate(s):
             self.generated.append(s.get('ssl_mode'))
@@ -150,14 +167,16 @@ class _Switch:
                 self.rejected.update(err='Error: adapting config: bad', ts=1.0)
         self.ns = _load(['_caddy_switch_to_local_ca', '_LOCAL_CA_8446_REFUSAL',
                          '_LOCAL_CA_MEDIAMTX_REFUSAL', '_local_ca_refusal',
+                         '_local_ca_oidc_modules', '_local_ca_oidc_refusal',
                          '_caddy_apply_ssl_mode', '_caddy_ssl_mode_put_back'],
                         jsonify=lambda b: b,
                         _tak_8446_on_caddy_cert=lambda: on_caddy_cert,
                         _mediamtx_deployed=lambda s: mediamtx,
+                        _get_fedhub_deployment_config=lambda s: s.get('fedhub_deployment') or {},
                         _caddy_last_validate_error=self.rejected,
                         save_settings=lambda s: self.saved.append(dict(s)),
                         generate_caddyfile=_generate,
-                        _caddy_reload_checked=lambda timeout: (reload_ok, 'reload failed'))
+                        _caddy_reload_checked=_reload)
 
     def __call__(self, settings):
         return self.ns['_caddy_switch_to_local_ca'](settings)
@@ -194,11 +213,14 @@ class _BrokerError(Exception):
     pass
 
 
-def _guard(read, opt_tak=True):
+def _guard(read, opt_tak=True, core_config=True):
+    present = {'/opt/tak'} if opt_tak else set()
+    if opt_tak and core_config:
+        present.add('/opt/tak/CoreConfig.xml')
     fake_os = types.SimpleNamespace(path=types.SimpleNamespace(
-        dirname=os.path.dirname, exists=lambda p: opt_tak and p == '/opt/tak'))
+        dirname=os.path.dirname, exists=lambda p: p in present))
     ns = _load(['CORECONFIG_PATH', '_TAK_8446_CONNECTOR_RE', '_tak_8446_connector_has_le',
-                '_tak_8446_on_caddy_cert'], _read_priv=read, os=fake_os)
+                '_takserver_installed_local', '_tak_8446_on_caddy_cert'], _read_priv=read, os=fake_os)
     return ns['_tak_8446_on_caddy_cert']()
 
 
@@ -228,6 +250,12 @@ def test_no_tak_server_at_all():
     assert _guard(_raises(AssertionError('must not be read')), opt_tak=False) is False
 
 
+def test_opt_tak_without_a_coreconfig_is_no_tak_server():
+    # On a non-root box a read of a missing file is a broker error, not FileNotFoundError: the
+    # guard used to answer True there and refuse the switch forever, blaming 8446.
+    assert _guard(_raises(_BrokerError('broker read denied: no such file')), core_config=False) is False
+
+
 @pytest.mark.parametrize('exc', [
     PermissionError(13, 'Permission denied'),
     subprocess.CalledProcessError(1, ['sudo', '-n', 'cat'], stderr='sudo: a password is required'),
@@ -247,6 +275,58 @@ def test_a_box_with_mediamtx_is_refused():
     body, status = sw({'ssl_mode': 'fqdn', 'fqdn': 'example.org'})
     assert status == 409 and 'MediaMTX' in body['error']
     assert sw.saved == [] and sw.generated == []
+
+
+@pytest.mark.parametrize('extra,name', [
+    ({'remote_assist_enabled': True}, 'EUD Remote Assist'),
+    ({'netbird_enabled': True}, 'NetBird'),
+    ({'fedhub_deployment': {'deployed': True, 'remote': {'host': 'fh.example.com'}}}, 'Federation Hub'),
+])
+def test_a_box_with_a_server_side_sign_in_is_refused(extra, name):
+    sw = _Switch()
+    body, status = sw({'ssl_mode': 'fqdn', 'fqdn': 'example.org', **extra})
+    assert status == 409 and name in body['error'] and 'signs users in' in body['error']
+    assert sw.saved == [] and sw.generated == []
+
+
+def test_two_server_side_sign_ins_are_named_together():
+    sw = _Switch()
+    body, _ = sw({'ssl_mode': 'fqdn', 'fqdn': 'example.org', 'remote_assist_enabled': True,
+                  'netbird_enabled': True})
+    assert 'EUD Remote Assist and NetBird sign users in' in body['error']
+
+
+@pytest.mark.parametrize('extra', [
+    {'remote_assist_enabled': False, 'netbird_enabled': False},
+    {'fedhub_deployment': {'deployed': False, 'remote': {'host': 'fh.example.com'}}},
+    {'fedhub_deployment': {'deployed': True, 'remote': {'host': ' '}}},
+])
+def test_services_not_deployed_do_not_block_the_switch(extra):
+    body = _Switch()({'ssl_mode': 'fqdn', 'fqdn': 'example.org', **extra})
+    assert body['success'] is True
+
+
+@pytest.mark.parametrize('route,status_name,name', [
+    ('netbird_deploy_api', '_netbird_deploy_status', 'NetBird'),
+    ('remote_assist_deploy_api', '_remote_assist_deploy_status', 'EUD Remote Assist'),
+    ('fedhub_deploy_api', 'fedhub_deploy_status', 'Federation Hub'),
+])
+def test_their_deploy_is_refused_on_a_local_ca_box(route, status_name, name):
+    started = []
+    ns = _load(['_LOCAL_CA_OIDC_DEPLOY_REFUSAL', route],
+               jsonify=lambda b: b, load_settings=lambda: {},
+               _caddy_local_ca=lambda s: True,
+               threading=types.SimpleNamespace(Thread=lambda **kw: types.SimpleNamespace(
+                   start=lambda: started.append(kw))),
+               # Federation Hub asks its host first (ops #1953), then refuses the mode
+               fedhub_upgrade_status={},
+               request=types.SimpleNamespace(get_json=lambda silent=False: {}),
+               _get_fedhub_deployment_config=lambda s: {},
+               _fedhub_host_refusal=lambda cfg: '',
+               **{status_name: {}})
+    body, status = ns[route]()
+    assert status == 409 and name in body['error'] and "own CA" in body['error']
+    assert started == []
 
 
 def _mtx(settings, files=()):
@@ -362,7 +442,46 @@ def test_the_daily_heal_stands_down():
     try_node = next(n for n in _node('_selfheal_takserver_le_cert').body if isinstance(n, ast.Try))
     first = try_node.body[0]
     assert isinstance(first, ast.If) and ast.unparse(first.test) == '_caddy_local_ca(load_settings())'
-    assert isinstance(first.body[0], ast.Return)
+    assert isinstance(first.body[-1], ast.Return)
+
+
+def _heal(tmp_path, read):
+    (tmp_path / 'tak').mkdir()
+    logs = []
+    ns = _load(['_selfheal_takserver_le_cert'], os=os, load_settings=lambda: {},
+               _caddy_local_ca=lambda s: True,
+               CORECONFIG_PATH=str(tmp_path / 'tak' / 'CoreConfig.xml'),
+               _read_priv=read, _tak_8446_connector_has_le=lambda c: c == 'le')
+    assert ns['_selfheal_takserver_le_cert'](logs.append) is None
+    return logs
+
+
+def test_the_daily_heal_warns_about_an_8446_nothing_renews(tmp_path):
+    logs = _heal(tmp_path, lambda p: 'le')
+    assert len(logs) == 1 and 'nothing renews it' in logs[0]
+
+
+@pytest.mark.parametrize('read', [lambda p: 'own', lambda p: (_ for _ in ()).throw(OSError('denied'))])
+def test_the_daily_heal_is_quiet_otherwise(tmp_path, read):
+    assert _heal(tmp_path, read) == []
+
+
+@pytest.mark.parametrize('local_ca', [True, False])
+def test_an_8446_install_rechecks_the_mode_before_it_patches(local_ca):
+    logs = []
+    ns = _load(['_8446_local_ca_since_start'], load_settings=lambda: {},
+               _caddy_local_ca=lambda s: local_ca)
+    assert ns['_8446_local_ca_since_start'](logs.append) is local_ca
+    assert bool(logs) is local_ca
+
+
+@pytest.mark.parametrize('name,before', [
+    ('install_le_cert_on_8446', "subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver'])"),
+    ('_install_le_cert_on_8446_container', '_TAK_8446_CONNECTOR_RE.sub('),
+])
+def test_both_8446_installs_recheck_before_they_touch_tak(name, before):
+    src = _src(name)
+    assert src.index('if _8446_local_ca_since_start(log_fn):') < src.index(before)
 
 
 def test_no_expiry_countdown():
@@ -443,10 +562,15 @@ def _ca_and_leaf(tmp, host):
     def run(*a):
         subprocess.run(list(a), check=True, capture_output=True, cwd=tmp)
     run('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
-        '-keyout', 'ca.key', '-out', 'ca.crt', '-days', '2', '-subj', '/CN=test local root')
+        '-keyout', 'ca.key', '-out', 'ca.crt', '-days', '2', '-subj', '/CN=test local root',
+        '-addext', 'keyUsage=critical,keyCertSign,cRLSign')
     run('openssl', 'req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
         '-keyout', 'leaf.key', '-out', 'leaf.csr', '-subj', f'/CN={host}')
-    (tmp / 'ext').write_text(f'subjectAltName=DNS:{host}\n')
+    # Python 3.13+ verifies with VERIFY_X509_STRICT, which wants the key identifiers and the
+    # root's key usage that Caddy's own certificates carry.
+    (tmp / 'ext').write_text(f'subjectAltName=DNS:{host}\n'
+                             'authorityKeyIdentifier=keyid,issuer\n'
+                             'subjectKeyIdentifier=hash\n')
     run('openssl', 'x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key',
         '-CAcreateserial', '-out', 'leaf.crt', '-days', '1', '-extfile', 'ext')
     return (tmp / 'ca.crt').read_text()
@@ -509,6 +633,15 @@ def test_the_ldap_outpost_waives_an_untrusted_chain_as_for_a_custom_cert():
     assert "not in ('custom', 'internal')" in _src('_ldap_outpost_fqdn_precheck')
 
 
+def test_the_authentik_deploy_asks_caddy_with_the_local_ca():
+    # Its own TLS wait trusts only the system roots, which never hold this CA: in this mode it
+    # asks Caddy against the local root instead (_caddy_serves_cert, tested above).
+    src = _src('run_authentik_deploy')
+    branch = src.index('if _ak_tls_host and _caddy_local_ca(settings):')
+    assert src.index('_caddy_wait_for_cert(_ak_tls_hostname, settings', branch) < src.index(
+        'elif _ak_tls_host:', branch) < src.index('ssl.create_default_context()', branch)
+
+
 def test_the_hardening_report_names_it():
     ns = _load(['_hardening_tls_posture'])
     text, status = ns['_hardening_tls_posture']({'ssl_mode': 'internal'})
@@ -527,9 +660,17 @@ def test_the_page_offers_the_mode():
     assert "{% elif settings.get('ssl_mode') == 'internal' %}With this server's own CA nothing is asked" in PAGE
 
 
+def test_the_switch_warns_about_hsts_and_does_not_reload_into_it():
+    js = PAGE[PAGE.index('async function applyLocalCa()'):]
+    js = js[:js.index('\n}\n')]
+    assert 'HSTS' in js and 'ACME_IP_URL' in js
+    # The reload only on a bare IP; on a name the root and the IP address are offered.
+    assert js.index('location.hostname') < js.index('location.reload()') < js.index("'/api/caddy/local-ca/root.crt'")
+
+
 # --- 8. a switch that Caddy does not take -------------------------------------------------
 
-@pytest.mark.parametrize('kw', [{'reload_ok': False}, {'rejected': True}])
+@pytest.mark.parametrize('kw', [{'reload_ok': [False, True]}, {'rejected': True}])
 def test_a_failed_switch_keeps_the_old_mode(kw):
     sw = _Switch(**kw)
     body, status = sw({'ssl_mode': 'fqdn', 'fqdn': 'example.org'})
@@ -538,8 +679,49 @@ def test_a_failed_switch_keeps_the_old_mode(kw):
     assert sw.generated[-1] == 'fqdn'                       # and the Caddyfile matches it
 
 
-def test_a_failed_switch_from_no_mode_leaves_none():
+def test_the_switch_reload_does_not_restart_caddy_on_the_new_file():
+    sw = _Switch()
+    sw({'ssl_mode': 'fqdn', 'fqdn': 'example.org'})
+    assert sw.reloads == [('internal', False)]
+
+
+def test_a_failed_reload_puts_caddy_back_on_the_old_file():
+    sw = _Switch(reload_ok=[False, True])
+    body, status = sw({'ssl_mode': 'fqdn', 'fqdn': 'example.org'})
+    assert status == 500 and 'previous certificate mode is kept' in body['error']
+    # The second reload runs on the old file, and may restart Caddy to get it back.
+    assert sw.reloads == [('internal', False), ('fqdn', True)]
+
+
+def test_a_rejected_caddyfile_is_not_reloaded():
+    sw = _Switch(rejected=True)
+    sw({'ssl_mode': 'fqdn', 'fqdn': 'example.org'})
+    assert sw.reloads == []
+
+
+def test_caddy_that_takes_neither_file_is_reported():
     sw = _Switch(reload_ok=False)
+    body, status = sw({'ssl_mode': 'fqdn', 'fqdn': 'example.org'})
+    assert status == 500
+    assert 'is kept' not in body['error'] and 'may be stopped' in body['error']
+    assert sw.saved[-1]['ssl_mode'] == 'fqdn' and sw.generated[-1] == 'fqdn'
+
+
+def test_a_failed_save_while_putting_back_is_reported():
+    sw = _Switch(reload_ok=[False, True])
+    calls = []
+
+    def _save(s):
+        calls.append(dict(s))
+        if len(calls) == 2:
+            raise OSError('No space left on device')
+    sw.ns['save_settings'] = _save
+    body, status = sw({'ssl_mode': 'fqdn', 'fqdn': 'example.org'})
+    assert status == 500 and 'Putting the previous mode back failed too' in body['error']
+
+
+def test_a_failed_switch_from_no_mode_leaves_none():
+    sw = _Switch(reload_ok=[False, True])
     sw({'fqdn': 'example.org'})
     assert 'ssl_mode' not in sw.saved[-1] and sw.generated[-1] is None
 
@@ -551,6 +733,33 @@ def test_the_switch_back_to_automatic_also_rolls_back():
 
 
 # --- 9. caddy validate keeps the CA it makes off the box -----------------------------------
+
+def _w1(verdict, out=''):
+    calls = []
+    ns = _load(['_w1_caddy_regen'],
+               generate_caddyfile=lambda: calls.append('generate'),
+               _caddy_validate_config=lambda: (calls.append('validate'), (verdict, out))[1],
+               _caddy_reload_checked=lambda timeout: (calls.append('reload'), (True, ''))[1])
+    log = []
+    return ns['_w1_caddy_regen'](log.append), calls, log
+
+
+def test_the_hardening_switch_validates_through_the_throwaway_folder():
+    # _caddy_validate_config() is the validate with a scratch data folder.
+    assert 'subprocess' not in _src('_w1_caddy_regen')
+    ok, calls, _ = _w1('ok')
+    assert ok is True and calls == ['generate', 'validate', 'reload']
+
+
+def test_the_hardening_switch_stops_on_a_bad_file():
+    ok, calls, log = _w1('bad', 'Error: adapting config: bogus')
+    assert ok is False and 'reload' not in calls and 'FAILED' in log[-1]
+
+
+def test_the_hardening_switch_defers_when_validate_cannot_read():
+    ok, calls, log = _w1('unknown', 'open /var/lib/caddy/x.crt: permission denied')
+    assert ok is True and calls[-1] == 'reload' and 'inconclusive' in log[0]
+
 
 FAKE_CADDY = """#!/bin/sh
 # Stands in for `caddy validate` with a pki block: it makes the local CA in its storage.
