@@ -64,6 +64,8 @@ def _ns(**extra):
     ns.update(extra)
     from _vendor_ns import load_vendor_helpers  # ops #1872: the install snippets use the shared key helpers
     load_vendor_helpers(ns)
+    from _rollback_ns import load_rollback_helpers  # ops #2461: the preflights / probe text use the rollback helpers
+    load_rollback_helpers(ns)
     exec(compile(CONSTS, 'app.py:W4-consts', 'exec'), ns)
     for name in ('_os_upgrade_tak_version_tuple', '_os_upgrade_script', '_os_upgrade_job_state'):
         exec(compile(_fn(name), f'app.py:{name}', 'exec'), ns)

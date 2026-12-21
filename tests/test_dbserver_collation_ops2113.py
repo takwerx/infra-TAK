@@ -77,6 +77,8 @@ def _ns(*funcs, **extra):
     ns.update(extra)
     from _vendor_ns import load_vendor_helpers
     load_vendor_helpers(ns)
+    from _rollback_ns import load_rollback_helpers  # ops #2461: the preflights / probe text use the rollback helpers
+    load_rollback_helpers(ns)
     exec(compile(OS_CONSTS, 'app.py:os-consts', 'exec'), ns)
     exec(compile(DBS_CONSTS, 'app.py:dbs-consts', 'exec'), ns)
     for name in funcs:
