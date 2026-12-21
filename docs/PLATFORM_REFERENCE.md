@@ -98,6 +98,16 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-01 on both: iptables rules are gone after a reboot, and Docker has published its ports before a unit ordered `After=docker.service` runs. The port guard unit ran 3 to 4 s after Docker became active.
 - ✅ verified 2026-12-01 on the Ubuntu 22.04 host: Docker published the Authentik LDAP ports 389 and 636 on IPv4 and on `[::]`, and 9090, 1880 and 8765 on IPv4 only.
 
+## Docker: a container that calls the host's own address goes through INPUT, not FORWARD (ops #2497, found in ops #2227)
+
+**Source (official):** https://docs.docker.com/engine/network/packet-filtering-firewalls/ (Docker puts container traffic through `FORWARD`, and `DOCKER-USER` is the chain for your own rules there), https://man7.org/linux/man-pages/man8/iptables.8.html (`INPUT` is for packets destined for local sockets, `FORWARD` for packets routed through the box).
+
+- A packet from a container to another host goes through `FORWARD` (so `DOCKER-USER`). A packet from a container to an address that belongs to the host itself (its LAN address, the bridge gateway, `127.0.0.1` through the bridge) is delivered locally and goes through `INPUT`. A rule set that only sits in `DOCKER-USER` never sees it.
+- infra-TAK's ETL egress block (`broker/takwerx_broker.py`, `_etl_egress_specs`) hooks both: `DOCKER-USER` jumps to `TAKWERX-ETL` for traffic leaving the box, and `INPUT` jumps to `TAKWERX-ETL-IN` for `-i br-cloudtak-etl`. `TAKWERX-ETL-IN` lets established and related packets through and rejects the rest, by design ("nothing from ETLs reaches the host", pinned by `tests/test_etl_egress.py`). The admin allow-list (`TAKWERX-ETL`) is checked only in the forward path, so it can open another host but never a service on the same box.
+- ✅ verified 2026-12-21 (ops #2227, run fi-20261221-090507, read from the box by that worker; Traccar on the same box, ETL pointed at the box's LAN address): the ETL log shows `EHOSTUNREACH`, the same Traccar on another LAN host works once that host is on the allow-list, and the `INPUT` jump for `br-cloudtak-etl` goes to `TAKWERX-ETL-IN`. ✅ verified 2026-12-21 (ops #2497, unit test): the generated `TAKWERX-ETL-IN` rules are the established rule plus one reject, whatever the allow-list holds.
+- Not checked: the box's own public name. On a cloud box the name may not loop back to the box (the cloud's address translation sits outside the VM), so the packet may leave the box and come back on the real NIC, where the ETL rules do not apply, or it may be dropped. Treat it as unknown until someone tests it on a cloud box.
+- Customer text for this: an ETL cannot reach a service on the same server as CloudTAK, even when the address is allow-listed. Put the service on another host.
+
 ## Docker: `log-opts` in daemon.json reach only containers made after the change (ops #1747)
 
 **Source (official):** https://docs.docker.com/engine/logging/configure/ ("the default logging driver for all containers" and its options are set in `daemon.json`; "restart Docker for the changes to take effect for newly created containers. Existing containers don't use the new logging configuration"), https://docs.docker.com/engine/daemon/live-restore/.
