@@ -133,3 +133,43 @@ def test_test_email_reports_a_rejected_sender_instead_of_handed_over():
 def test_test_email_with_a_clean_queue_still_says_handed_over():
     d = _route({'ok': True, 'queued': 0, 'configured': True})
     assert d['success'] is True and 'Handed to Brevo' in d['message']
+
+
+def _parse(queue, from_addr):
+    n = {'re': re}
+    exec(CONSTS, n)
+    exec(_cut('_parse_postqueue'), n)
+    return n['_parse_postqueue'](queue, from_addr)
+
+
+def test_mail_stuck_with_the_old_from_address_is_history_after_the_address_is_fixed():
+    # Box proof (ops #2235): Postfix keeps retrying old mail with its old sender, so the red
+    # banner and the test email must not blame the NEW (accepted) From address for it.
+    count, reasons = _parse(BREVO_INVALID_FROM, 'nonreply@cmftak.com')
+    assert count == 1 and reasons == []
+
+
+def test_mail_stuck_with_the_current_from_address_still_counts():
+    count, reasons = _parse(BREVO_INVALID_FROM, 'NonReply@Ops1.cmftak.com')
+    assert count == 1 and len(reasons) == 1 and 'Invalid from' in reasons[0]
+
+
+def test_old_sender_rule_only_hides_sender_reasons():
+    count, reasons = _parse(TIMEOUT_Q, 'nonreply@cmftak.com')
+    assert count == 6 and len(reasons) == 6
+    count, reasons = _parse(BREVO_535, 'nonreply@cmftak.com')
+    assert len(reasons) == 1
+
+
+def test_without_a_saved_from_address_nothing_is_hidden():
+    assert len(_parse(BREVO_INVALID_FROM, '')[1]) == 1
+
+
+def test_health_check_gives_the_parser_the_saved_from_address():
+    assert "_parse_postqueue(r.stdout, (relay.get('from_addr')" in _cut('_email_relay_health')
+
+
+def test_sender_advice_does_not_promise_that_stuck_mail_is_resent():
+    for prov in ('brevo', 'custom'):
+        fix = _problem(BREVO_INVALID_FROM, provider=prov)['fix']
+        assert 'sent again' not in fix and 'old From address' in fix
