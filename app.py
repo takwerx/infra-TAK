@@ -11284,8 +11284,13 @@ def _hardening_control_w1():
 # Hardened posture only. Lynis KRNL-6000, NETW-3200, OpenSCAP CIS sysctl and kernel_module
 # rules. Two small files:
 #   /etc/sysctl.d/99-infra-tak-hardened.conf   network and memory settings from the CIS profile
-#   /etc/modprobe.d/99-infra-tak-hardened.conf `install NAME /bin/true` for 9 modules nothing
+#   /etc/modprobe.d/99-infra-tak-hardened.conf `install NAME COMMAND` for 10 modules nothing
 #                                              of ours uses (the broker accepts no other line)
+# ops #2412: `tls` (kernel TLS, CVE-2026-145930 "Dirty Wrap") is the 10th. It is the only one with
+# `/bin/false`: loading the module by name must FAIL, and `/bin/true` makes that exit 0. Nothing of ours uses kernel
+# TLS. The file stops new loads only: a tls that is loaded now stays until the next restart (the broker
+# has no rmmod), so verify says so. An old broker refuses the tls line: apply then writes the nine
+# old modules and records `tls_pending` (verify fails with that reason until the broker is current).
 # `sysctl -w` goes through the broker, which allows net., vm., fs. and dev. only: a kernel.
 # value is written to the file and takes effect at the next boot (Ubuntu already runs both
 # at the target). Deliberately NOT here: ip_forward and both rp_filter keys (Docker, NetBird
@@ -11299,7 +11304,12 @@ def _hardening_control_w1():
 HOST_HARDEN_SYSCTL_PATH = '/etc/sysctl.d/99-infra-tak-hardened.conf'
 HOST_HARDEN_MODPROBE_PATH = '/etc/modprobe.d/99-infra-tak-hardened.conf'
 HOST_HARDEN_MODULES = ('cramfs', 'freevxfs', 'hfs', 'hfsplus', 'jffs2',   # file systems
-                       'dccp', 'sctp', 'rds', 'tipc')                    # protocols
+                       'dccp', 'sctp', 'rds', 'tipc',                    # protocols
+                       'tls')                                            # kernel TLS (ops #2412)
+# The nine modules the broker took before ops #2412: what apply writes when the broker is old.
+HOST_HARDEN_MODULES_LEGACY = tuple(m for m in HOST_HARDEN_MODULES if m != 'tls')
+# `modprobe NAME` exits 0 with /bin/true (the module is simply not loaded) and non-zero with /bin/false.
+HOST_HARDEN_MODULE_CMD = {'tls': '/bin/false'}
 HOST_HARDEN_SYSCTL = (
     ('net.ipv4.conf.all.accept_source_route', '0'),
     ('net.ipv6.conf.all.accept_source_route', '0'),
@@ -11388,10 +11398,113 @@ def _hh_sysctl_text(items):
             + ''.join('%s = %s\n' % kv for kv in items))
 
 
-def _hh_modprobe_text():
-    return ('# Written by infra-TAK (ops #1103, Hardened posture). File systems and protocols\n'
-            '# nothing here uses stay unloadable. Turn Hardened off in the console to remove this file.\n'
-            + ''.join('install %s /bin/true\n' % m for m in HOST_HARDEN_MODULES))
+def _hh_modprobe_text(modules=None):
+    return ('# Written by infra-TAK (ops #1103, #2412, Hardened posture). File systems, protocols and\n'
+            '# kernel TLS nothing here uses stay unloadable. Turn Hardened off in the console to remove\n'
+            '# this file.\n'
+            + ''.join('install %s %s\n' % (m, HOST_HARDEN_MODULE_CMD.get(m, '/bin/true'))
+                      for m in (HOST_HARDEN_MODULES if modules is None else modules)))
+
+
+def _hh_tls_loaded():
+    """True when the kernel TLS module is loaded now (/proc/modules is world-readable).
+    The modprobe file stops new loads; it cannot unload this one. Only a restart does."""
+    try:
+        with open('/proc/modules') as f:
+            return any(ln.split(' ', 1)[0] == 'tls' for ln in f)
+    except Exception:
+        return False
+
+
+def _hh_unload_tls():
+    """Take the kernel TLS module out of the running kernel (ops #2412). Returns (ok, text).
+    The root broker's op `unload_tls` runs exactly `modprobe -r tls`: the console sends no module
+    name or flag, so this cannot unload anything else. Never raises. It fails harmlessly when the
+    module is in use or the broker is older than this console (it answers `unknown op`): the
+    caller then says 'restart to finish'."""
+    if not _sys.platform.startswith('linux'):
+        return False, 'not Linux'
+    if _broker_should_route() and _broker_available():
+        try:
+            r = _broker_request({'op': 'unload_tls'}, timeout=60)
+        except BrokerError as e:
+            return False, 'broker unreachable: %s' % str(e)[:160]
+        except Exception as e:
+            return False, 'broker request failed: %s' % str(e)[:160]
+        if not r.get('ok'):
+            err = (r.get('error') or 'broker refused the request')[:200]
+            if 'unknown op' in err:
+                return False, 'broker too old, restart pending'
+            return False, err
+        return True, ''
+    if os.getuid() != 0:
+        return False, 'console is neither root nor broker-routed'
+    try:
+        m = _broker_module()
+        m._check_unload_tls({'op': 'unload_tls'})
+        r = m._do_unload_tls({'op': 'unload_tls'})
+    except Exception as e:
+        return False, str(e)[:200]
+    if not r.get('ok'):
+        return False, (r.get('error') or 'modprobe -r tls failed')[:200]
+    return True, ''
+
+
+# Words in an unload failure that retrying cannot fix (an old broker, no broker route, not Linux).
+_HH_UNLOAD_FINAL = ('not Linux', 'broker too old', 'neither root')
+
+
+def _hh_tls_file_wants_unload():
+    """True while the Hardened module file on disk blocks tls. Apply writes it before the first
+    unload; turning Hardened off deletes it. Not the saved posture: Apply saves that only AFTER
+    all controls ran, and on a slow box that takes longer than the retry's first tries (ops #2412)."""
+    try:
+        return 'install tls ' in (_read_priv(HOST_HARDEN_MODPROBE_PATH) or '')
+    except Exception:
+        return False
+
+
+def _hh_unload_tls_until_free(tries=60, first=0.5, wait=1.0, sleep=time.sleep):
+    """Retry the unload until tls is gone (ops #2412). `modprobe -r tls` fails with "in use" while
+    a TLS connection holds the module: OpenSSL 3 attaches the kernel TLS layer to a socket for as
+    long as it is open, and the HTTPS request that carries "Apply Hardened" is one of them. The
+    holder lets go in seconds, so we try again until it does. Stops when tls is gone (True),
+    Hardened is off (the module file is gone), or the failure cannot change (old broker). Never raises."""
+    try:
+        sleep(first)
+        for _ in range(tries):
+            if not _hh_tls_loaded():
+                return True
+            if not _hh_tls_file_wants_unload():
+                return False
+            ok, why = _hh_unload_tls()
+            if ok and not _hh_tls_loaded():
+                return True
+            if any(t in (why or '') for t in _HH_UNLOAD_FINAL):
+                return False
+            sleep(wait)
+        return not _hh_tls_loaded()
+    except Exception:
+        return False
+
+
+def _hh_unload_tls_later(why=''):
+    """Start the retry above in a thread, one at a time. The caller never waits for it: the
+    request that asked may be the one holding tls. Returns True when a thread was started."""
+    try:
+        if any(t.name == 'hh-unload-tls' for t in threading.enumerate()):
+            return False
+        if any(t in (why or '') for t in _HH_UNLOAD_FINAL):
+            return False
+
+        def _go():
+            if _hh_unload_tls_until_free():
+                print('W8: kernel TLS module unloaded after its last connection closed (ops #2412)', flush=True)
+
+        threading.Thread(target=_go, daemon=True, name='hh-unload-tls').start()
+        return True
+    except Exception:
+        return False        # never a reason to fail Hardened apply
 
 
 def _hh_rm(path):
@@ -11416,6 +11529,7 @@ def _hh_apply(h, log):
             before[k] = _hh_read(k)         # record our own value as the original
     state = {'sysctl_keys': [k for k, _ in items], 'before': before, 'notes': notes,
              'modules': list(HOST_HARDEN_MODULES)}
+    state_modules = list(HOST_HARDEN_MODULES)
     try:
         if os.path.isdir('/etc/sysctl.d'):
             _write_priv(HOST_HARDEN_SYSCTL_PATH, _hh_sysctl_text(items), perm=0o644)
@@ -11428,13 +11542,41 @@ def _hh_apply(h, log):
             if r.returncode != 0:
                 raise RuntimeError('sysctl -w failed: %s' % ((r.stderr or r.stdout or '')[:160]))
         if os.path.isdir('/etc/modprobe.d'):
-            _write_priv(HOST_HARDEN_MODPROBE_PATH, _hh_modprobe_text(), perm=0o644)
+            try:
+                _write_priv(HOST_HARDEN_MODPROBE_PATH, _hh_modprobe_text(), perm=0o644)
+            except BrokerError as e:
+                # ops #2412: a broker older than this console has the nine-module list and refuses
+                # the tls line. Keep the nine (never lose W8 for a tenth) and say tls is still open.
+                if 'denied' not in str(e):
+                    raise
+                _write_priv(HOST_HARDEN_MODPROBE_PATH, _hh_modprobe_text(HOST_HARDEN_MODULES_LEGACY),
+                            perm=0o644)
+                state['tls_pending'] = True
+                state['modules'] = list(HOST_HARDEN_MODULES_LEGACY)
+                state_modules = state['modules']
+                notes.append('tls NOT blocked: the root broker is older than the console and refused it')
         else:
             notes.append('/etc/modprobe.d is missing: module file not written')
+        tls_note = ''
+        if 'tls' in state_modules and _hh_tls_loaded():
+            # The file only stops later loads (Ubuntu 22.04 loads tls at the first TLS call, so
+            # it is usually loaded already). Ask the broker to take it out now. If that fails the
+            # files stay: the module goes at the next restart. Never a reason to roll back.
+            ok_u, why_u = _hh_unload_tls()
+            if ok_u and not _hh_tls_loaded():
+                tls_note = 'tls was loaded: unloaded now'
+            else:
+                tls_note = 'tls is loaded now: restart the server to finish' + (
+                    ' (%s)' % why_u if why_u else '')
+                # A TLS connection (this request's own) holds it for now: try again in the background.
+                if _hh_unload_tls_later(why_u):
+                    tls_note += '; trying again for a minute'
         h.setdefault('applied', {})['W8_host'] = state
         log('W8: %d kernel settings, %d unused modules blocked%s' % (
-            len(items), len(HOST_HARDEN_MODULES),
+            len(items), len(state_modules),
             ('; left out: ' + '; '.join(notes)) if notes else ''))
+        if tls_note:
+            log('W8: ' + tls_note)
         return True
     except Exception as e:
         log('W8: failed (%s); putting back what it wrote' % str(e)[:200])
@@ -11461,10 +11603,9 @@ def _hh_revert(h, log):
     return True
 
 
-def _hh_verify(h):
-    st = (h.get('applied') or {}).get('W8_host')
-    if not st:
-        return (False, 'host kernel hardening not applied')
+def _hh_check(h):
+    """The file problems of W8 (what a second apply can fix): (problems, sysctl keys, state)."""
+    st = (h.get('applied') or {}).get('W8_host') or {}
     want = dict(HOST_HARDEN_SYSCTL + HOST_HARDEN_SYSCTL_RA + (HOST_HARDEN_SYSCTL_FWD,))
     keys = st.get('sysctl_keys') or []
     problems = []
@@ -11481,12 +11622,29 @@ def _hh_verify(h):
             problems.append('%s is %s now' % (k, _hh_read(k)))
     if st.get('modules'):
         try:
-            if _read_priv(HOST_HARDEN_MODPROBE_PATH) != _hh_modprobe_text():
+            # tls_pending: apply wrote the nine-module file because the broker was old. That file
+            # is what it should be now; the problem is reported below, not as "differs".
+            want_mods = HOST_HARDEN_MODULES_LEGACY if st.get('tls_pending') else HOST_HARDEN_MODULES
+            if _read_priv(HOST_HARDEN_MODPROBE_PATH) != _hh_modprobe_text(want_mods):
                 problems.append('module file differs')
         except Exception:
             problems.append('module file missing')
-    if problems:
-        return (False, '; '.join(problems)[:300])
+    return problems, keys, st
+
+
+def _hh_verify(h):
+    st = (h.get('applied') or {}).get('W8_host')
+    if not st:
+        return (False, 'host kernel hardening not applied')
+    problems, keys, st = _hh_check(h)
+    # ops #2412: the two reasons below are not a file to write again.
+    notes = []
+    if st.get('tls_pending'):
+        notes.append('tls NOT blocked yet: the root broker is older than the console')
+    if 'tls' in (st.get('modules') or []) and _hh_tls_loaded():
+        notes.append('tls is loaded now: restart the server to finish')
+    if problems or notes:
+        return (False, '; '.join(problems + notes)[:300])
     return (True, '%d kernel settings, %d unused modules blocked%s' % (
         len(keys), len(st.get('modules') or []),
         ('; left out: ' + '; '.join(st.get('notes') or [])) if st.get('notes') else ''))
@@ -11496,7 +11654,8 @@ def _hardening_control_w8():
     """W8 — host kernel settings, unused file systems and protocols off."""
     return {'key': 'W8_host', 'title': 'Host kernel hardening',
             'desc': 'Network and memory settings from the CIS profile, rarely used file systems '
-                    '(cramfs, hfs, jffs2 and others) and protocols (dccp, sctp, rds, tipc) blocked. '
+                    '(cramfs, hfs, jffs2 and others), protocols (dccp, sctp, rds, tipc) and kernel '
+                    'TLS (tls, CVE-2026-145930) blocked. '
                     'Docker, TAK Server and VPN settings are not touched. Turning Hardened off '
                     'puts everything back.',
             'apply': _hh_apply, 'verify': _hh_verify, 'revert': _hh_revert}
@@ -11512,6 +11671,19 @@ def _ensure_host_hardening(plog=None):
         h = load_hardening()
         verdict = _hh_verify(h)
         if verdict[0]:
+            return False
+        st = (h.get('applied') or {}).get('W8_host')
+        if st and not st.get('tls_pending') and not _hh_check(h)[0]:
+            # ops #2412: the files are right; only a loaded tls module is left, and writing the
+            # files again cannot unload it. Ask the broker to unload it (an old broker, or a
+            # module in use, fails harmlessly); otherwise a restart does it. Change no file.
+            ok_u, why_u = _hh_unload_tls()
+            if ok_u and _hh_verify(h)[0]:
+                log('Startup migration: kernel TLS module unloaded, host kernel hardening is complete (ops #2412)')
+                return True
+            log('Startup migration: host kernel hardening files are in place (ops #2412): %s%s' % (
+                verdict[1], (' (unload: %s)' % why_u) if why_u else ''))
+            _hh_unload_tls_later(why_u)
             return False
         lines = ['was: %s' % verdict[1]]
         done = _hh_apply(h, lines.append)
