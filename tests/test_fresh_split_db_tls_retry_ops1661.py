@@ -233,6 +233,7 @@ def _real_pass(box):
             '_enable_server_one_db_tls': box.enable_tls,
             '_read_priv': lambda p: box.cc, '_write_priv': lambda p, c: None,
             '_coreconfig_db_tls_converge': lambda cc, s=None: cc,
+            '_ensure_db_tls_rootcert': lambda s=None: 'ok',  # ops #2254: the cert file is already on disk
             'subprocess': fake_subprocess,
             '_SPLIT_DB_TLS_LOCK': threading.Lock(),
         },

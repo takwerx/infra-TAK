@@ -2365,7 +2365,7 @@ def clear_legacy_session_cookie(response):
     return response
 
 
-VERSION = "10.5.0-alpha"
+VERSION = "10.5.2-alpha"
 GITHUB_REPO = "takwerx/infra-TAK"
 
 # --- AGPL section 13: offer the Corresponding Source to network users ---------
@@ -16103,6 +16103,7 @@ def takserver_page():
     except Exception:
         _tak_tested = None
     _tak_jvm = _running_tak_jvm_version() if tak.get('installed') else ''
+    _tak_jvm_expected = _tak_expected_jvm_major() if _tak_jvm else 17
     _settings = load_settings()
     _tak_cfg = _get_tak_deployment_config(_settings)
     _is_two_server = _tak_cfg.get('mode') == 'two_server'
@@ -16125,8 +16126,9 @@ def takserver_page():
         _tak58 = None
     return render_template('takserver.html',
         tak58=_tak58, tak_db_refresh=_tak_dbr_page(tak.get('installed')),
+        tak59=(_tak59_page_state() if tak.get('installed') else None),
         settings=_settings, modules=modules, tak=tak, tak_version=tak_version,
-        tak_tested=_tak_tested, tak_jvm=_tak_jvm,
+        tak_tested=_tak_tested, tak_jvm=_tak_jvm, tak_jvm_expected=_tak_jvm_expected,
         tak_installed=tak.get('installed', False),
         show_connect_ldap=show_connect_ldap, ldap_connected=ldap_connected,
         authentik_base_url=_get_authentik_base_url(_settings),
@@ -17518,6 +17520,10 @@ def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=N
     if db_pkg_path and db_password:
         schema_cmd, schema_stdin = _schema_manager_upgrade_sh(db_port, db_password, tail=8)
         _, scout = _ssh_probe(s1, schema_cmd, timeout=240, stdin_data=schema_stdin)
+        _why = _tak_schema_output_failure(scout)                            # 10.5.0 T2
+        if _why:
+            log.append('Server One: ' + _why)
+            return False, log, ''
         if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
             log.append('TAK schema built on Server One (SchemaManager upgrade).')
         else:
@@ -18053,6 +18059,51 @@ def _server_one_tls_step(s1, core_ip, db_password, log):
 TAK_DB_TLS_ROOTCERT_PATH = '/opt/tak/certs/files/takdb-root.crt'
 
 
+def _ensure_db_tls_rootcert(settings=None):
+    """ops #2254: make sure the pinned Server One root cert is on this core box's disk.
+
+    Returns 'none' (not a two_server core, or no captured cert: nothing to do), 'ok' (the
+    file already holds the pinned cert), 'written' (the file was missing or different and
+    this call wrote it) or 'failed' (could not write or read it back). Never raises.
+
+    Why it is its own function: the cert steps of a TAK Server deploy and of Rotate CA wipe
+    /opt/tak/certs/files, and takdb-root.crt lives in that folder. A TAK Server that starts
+    with sslRootCert pointing at the missing file cannot open its database pool, so 8443
+    never comes up (Rocky 9 two-server fresh install, where CoreConfig is seeded and stamped
+    before the cert step; Ubuntu stamps it after, so it never showed there)."""
+    try:
+        s = settings if settings is not None else load_settings()
+        cfg = _get_tak_deployment_config(s)
+        if cfg.get('mode') != 'two_server':
+            return 'none'
+        pem = (cfg.get('database', {}).get('ssl_root_cert_pem') or '').strip()
+        if not pem.startswith('-----BEGIN CERTIFICATE-----'):
+            return 'none'
+        # NB: _read_priv RAISES (BrokerError / CalledProcessError) when the path
+        # doesn't exist, which is ALWAYS true on the first run. "Cannot read" means
+        # "not present yet", never a reason to abort (test8 2026-07-25).
+        try:
+            existing = (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip()
+        except Exception:
+            existing = ''
+        if existing == pem:
+            return 'ok'
+        _makedirs_priv(os.path.dirname(TAK_DB_TLS_ROOTCERT_PATH))
+        _write_priv(TAK_DB_TLS_ROOTCERT_PATH, pem + '\n')
+        subprocess.run(_sudo_wrap(['chown', 'tak:tak', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
+        subprocess.run(_sudo_wrap(['chmod', '644', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
+        try:
+            if (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip() == pem:
+                return 'written'
+            print("DB TLS root cert: written but the file does not hold the pinned cert", flush=True)
+        except Exception as _ce:
+            print(f"DB TLS root cert: unreadable after write ({_ce})", flush=True)
+        return 'failed'
+    except Exception as e:
+        print(f"DB TLS root cert: could not ensure {TAK_DB_TLS_ROOTCERT_PATH} ({e})", flush=True)
+        return 'failed'
+
+
 def _coreconfig_db_tls_converge(cc, settings=None):
     """v10.1.9 W1: stamp the TAK-documented ssl attributes (CoreConfig.xsd <connection>:
     sslEnabled/sslMode/sslRootCert — TAK Server Config Guide Appendix D) onto the DB
@@ -18074,29 +18125,8 @@ def _coreconfig_db_tls_converge(cc, settings=None):
         s1_host = (cfg.get('server_one', {}).get('host') or '').strip()
         if not s1_host:
             return cc
-        pem = (cfg.get('database', {}).get('ssl_root_cert_pem') or '').strip()
-        stamp_ok = pem.startswith('-----BEGIN CERTIFICATE-----')
-        if stamp_ok:
-            # Materialize the pinned root cert (idempotent, tak-readable).
-            # NB: _read_priv RAISES (BrokerError / CalledProcessError) when the path
-            # doesn't exist — which is ALWAYS true on the first run. Treat "cannot
-            # read" as "not present yet", never as a reason to abort: swallowing it
-            # here is what made the stamp a silent no-op on every non-root box
-            # (caught live on test8 2026-07-25, first real run of this code).
-            try:
-                existing = (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip()
-            except Exception:
-                existing = ''
-            if existing != pem:
-                _makedirs_priv(os.path.dirname(TAK_DB_TLS_ROOTCERT_PATH))
-                _write_priv(TAK_DB_TLS_ROOTCERT_PATH, pem + '\n')
-                subprocess.run(_sudo_wrap(['chown', 'tak:tak', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
-                subprocess.run(_sudo_wrap(['chmod', '644', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
-                try:
-                    stamp_ok = (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip() == pem
-                except Exception as _ce:
-                    print(f"DB TLS converge: pinned cert unreadable after write ({_ce}) — not stamping", flush=True)
-                    stamp_ok = False
+        # Materialize the pinned root cert (idempotent, tak-readable); stamp only if it is verifiably there.
+        stamp_ok = _ensure_db_tls_rootcert(s) in ('ok', 'written')
 
         def _stamp(m):
             attrs, close = m.group(1), m.group(2)
@@ -18697,6 +18727,10 @@ def _migrate_split_db_tls_run(settle_s=90):
         if not cc_orig.strip():
             _p("could not read CoreConfig — will retry next boot")
             return 'retry'
+        # ops #2254: if the cert file was missing (a cert step wiped it) this writes it. TAK read
+        # CoreConfig at its start and could not open the pool, so it needs a restart even when
+        # CoreConfig itself does not change.
+        cert_res = _ensure_db_tls_rootcert(s)
         cc_new = _coreconfig_db_tls_converge(cc_orig, s)
         r_act = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'takserver']),
                                capture_output=True, text=True, timeout=15)
@@ -18716,6 +18750,9 @@ def _migrate_split_db_tls_run(settle_s=90):
         elif 'sslEnabled="true"' not in cc_orig:
             _p("no CoreConfig change and no ssl attrs present — will retry next boot")
             return 'retry'
+        elif cert_res == 'written':
+            _p("pinned root cert was missing on disk (written now) — restarting takserver so it opens the TLS pool")
+            subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, timeout=180)
 
         # Verify the live link is actually TLS (TAK's pool comes up over ~1-3 min).
         q = ('sudo -u postgres psql -tAc "SELECT (bool_or(s.ssl))::text || \'/\' || count(*)::text '
@@ -19248,8 +19285,16 @@ def takserver_two_server_deploy_server_one():
         if not ok_ver:
             return jsonify({'success': False, 'error': ver_err}), 400
 
+    # 10.5.0 T1: Server One runs SchemaManager with its default java; 5.9 needs Java 25 there
+    # before the database package installs.
+    _j_log = []
+    if not _tak_ensure_java_remote(s1, db_pkg, _j_log.append):
+        return jsonify({'success': False, 'error': 'Java 25 could not be made the default java on '
+                        'Server One. Nothing was installed there.', 'log': _j_log}), 400
     res = _setup_server_one(s1, core_ip, db_port,
                             db_pkg_path=local_deb, db_pkg_name=db_pkg)
+    if _j_log and isinstance(res[1], list):
+        res[1][:0] = _j_log
     # Failure paths return 3-tuples; success returns a 4th element: the DB TLS root cert PEM.
     ok, log, db_password = res[0], res[1], res[2]
     tls_pem = res[3] if len(res) > 3 else ''
@@ -19381,8 +19426,12 @@ def takserver_two_server_deploy_server_two():
         run_cmd('dnf -q -y module disable postgresql 2>&1', check=False, quiet=True)
         run_cmd('dnf install -y java-17-openjdk-devel 2>&1', check=False, quiet=True)
         run_cmd('dnf config-manager --set-enabled crb 2>&1', check=False, quiet=True)
+        if not _tak_ensure_java(core_pkg, log.append):         # 10.5.0 T1
+            return jsonify({'success': False, 'error': 'Java is not ready for this TAK Server '
+                            'package on Server Two. Nothing was installed.', 'log': log}), 400
         _core_ok = run_cmd(f'cd {UPLOAD_DIR} && dnf install -y ./{core_pkg} --setopt=clean_requirements_on_remove=false 2>&1', "Installing takserver-core (dnf)...")
-        run_cmd(f'alternatives --set java java-17-openjdk.{_pg_arch} 2>/dev/null; true', check=False, quiet=True)
+        if _tak_required_java(core_pkg) < 25:                   # 5.9 keeps its Java 25 default
+            run_cmd(f'alternatives --set java java-17-openjdk.{_pg_arch} 2>/dev/null; true', check=False, quiet=True)
         # Idempotency: dnf exits non-zero on a re-install ("Transaction test error" when the
         # package is already present) or on a postinstall-scriptlet hiccup, even though the
         # package files installed fine. Don't hard-fail (which also SKIPS the JDBC patch below)
@@ -19399,6 +19448,9 @@ def takserver_two_server_deploy_server_two():
         if not _core_ok:
             return jsonify({'success': False, 'error': 'Core package install (dnf) failed on Server Two — check the deploy log for the dnf error.', 'log': log}), 400
     else:
+        if not _tak_ensure_java(core_pkg, log.append):         # 10.5.0 T1
+            return jsonify({'success': False, 'error': 'Java is not ready for this TAK Server '
+                            'package on Server Two. Nothing was installed.', 'log': log}), 400
         try:
             # --allow-downgrades: installing an OLDER core than the box currently has is a
             # downgrade, and apt refuses with "Packages were downgraded and -y was used
@@ -20766,6 +20818,42 @@ def _ct_video_bind_addrs(settings, lan_ip):
     return ' '.join(addrs)
 
 
+def _conn_apply_caddy_bind(log_fn=None):
+    """ops #2350: make Caddy's CloudTAK video listener (:9997) match the relay settings now.
+
+    `bind` of :9997 is written by generate_caddyfile() from connectivity_anchor
+    (_ct_video_bind_addrs). Every relay step saved connectivity_anchor and stopped, so a box
+    that already had Caddy kept a Caddyfile with the LAN address only until some later
+    regeneration (the Caddy Reload button): the relay forwarded 9997 to the tunnel address,
+    nothing listened there, and the Connectivity check showed 9997 red. A box that connected
+    the relay first (a `--relay` install) never showed it.
+
+    Rewrites the Caddyfile and loads it only if Caddy runs another config (a no-op when the
+    file is already right, so nothing is dropped on a box that needs no change). Does nothing
+    on a box with no Caddy deployment. Returns (state, note): 'applied', 'skipped' or 'failed'.
+    NEVER raises and never fails the relay step that calls it: the relay works either way."""
+    def _log(m):
+        if log_fn:
+            try:
+                log_fn(m)
+            except Exception:
+                pass
+    try:
+        s = load_settings()
+        if not (s.get('fqdn') or '').strip() or not shutil.which('caddy') or not os.path.exists(CADDYFILE_PATH):
+            return 'skipped', 'Caddy is not deployed on this box.'
+        generate_caddyfile(s)
+        ok, detail = _caddy_reload_if_changed(timeout=60)
+        if not ok:
+            _log('Caddy did not take the new relay address: %s' % (detail or 'reload failed')[:160])
+            return 'failed', (detail or 'reload failed')[:160]
+        _log('Caddy now listens for CloudTAK video on the relay address as well.')
+        return 'applied', ''
+    except Exception as e:
+        _log('Caddy did not take the new relay address: %s' % str(e)[:160])
+        return 'failed', str(e)[:160]
+
+
 def _conn_wg_conf_path():
     return '/etc/wireguard/%s.conf' % _CONN_WG_IF
 
@@ -20892,6 +20980,11 @@ up)
         echo "takwerx-relay-return-routes: iptables is missing, the return routes are NOT set" >&2
         exit 0
     fi
+    # ops #2242: marked packets must NOT take the table-$TABLE default for a destination the main table
+    # knows better. A client's connection to a Docker-published port (CloudTAK Go Live, 8189/8190) is
+    # DNAT-ed to a container address AFTER it was marked; without this rule the forward went back out
+    # wg0 and was dropped. "suppress_prefixlength 0" skips only the main default route.
+    ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup main suppress_prefixlength 0" || ip -4 rule add fwmark $MARK/$MASK lookup main suppress_prefixlength 0 priority $((TABLE - 1))
     ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE" || ip -4 rule add fwmark $MARK/$MASK lookup $TABLE priority $TABLE
     ip -4 route replace default dev $IF table $TABLE
     sysctl -q -w net.ipv4.conf.$IF.src_valid_mark=1 >/dev/null 2>&1
@@ -20912,6 +21005,7 @@ down)
     del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j CONNMARK --save-mark --nfmask $MASK --ctmask $MASK
     del PREROUTING -i $IF ! -s $TUN -m conntrack --ctstate NEW -j MARK --set-xmark $MARK/$MASK
     del PREROUTING -i $IF ! -s $TUN -j CONNMARK --restore-mark --nfmask $MASK --ctmask $MASK
+    while ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup main suppress_prefixlength 0"; do ip -4 rule del fwmark $MARK/$MASK lookup main suppress_prefixlength 0; done
     while ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE"; do ip -4 rule del fwmark $MARK/$MASK lookup $TABLE; done
     ip -4 route flush table $TABLE 2>/dev/null
     ;;
@@ -21057,6 +21151,8 @@ def connectivity_anchor_configure_api():
         'wg_port': wg_port, 'box_pubkey': pub,
     }
     save_settings(settings)
+    # ops #2350: Caddy binds :9997 to the tunnel address now, not at the next regeneration.
+    threading.Thread(target=_conn_apply_caddy_bind, daemon=True).start()
     return jsonify({
         'success': True,
         'box_pubkey': pub,
@@ -21081,6 +21177,8 @@ def connectivity_anchor_disconnect_api():
     settings = load_settings()
     settings.pop('connectivity_anchor', None)
     save_settings(settings)
+    # ops #2350: the tunnel address leaves Caddy's :9997 bind with the relay.
+    threading.Thread(target=_conn_apply_caddy_bind, daemon=True).start()
     _resp = {'success': True}
     if _shared:
         # This box has no login to the relay by design, so its place there is still held.
@@ -21228,6 +21326,9 @@ def _run_connectivity_provision(anchor_ip, ssh_user, wg_port):
                 _conn_prov_log('Client addresses are not passed through yet: %s' % _ks_note)
         except Exception as _ks_err:
             _conn_prov_log('Client addresses are not passed through yet: %s' % str(_ks_err)[:120])
+        # ops #2350: a box that already has Caddy binds :9997 to the tunnel address now.
+        # Never fatal (the helper does not raise): the relay works either way.
+        _conn_apply_caddy_bind(_conn_prov_log)
         _conn_prov_log('Done. The tunnel is dialing — status will show connected shortly.')
         st.update({'running': False, 'complete': True, 'error': ''})
     except Exception as ex:
@@ -21454,6 +21555,8 @@ def _run_connectivity_join_inner(anchor_ip, ssh_user, public_ip, private_addr):
         }
         save_settings(settings)
         held_slot_key = None
+        # ops #2350: this box's own tunnel address (.3 and up) goes on Caddy's :9997 bind now.
+        _conn_apply_caddy_bind(_conn_prov_log)
         _conn_prov_log('Done. Point this box\'s DNS names at %s. The tunnel is dialing — status will show connected shortly.' % public_ip)
         st.update({'running': False, 'complete': True, 'error': ''})
     except Exception as ex:
@@ -21601,6 +21704,18 @@ def _conn_reassert_relay(log_fn=None):
     return True, 'Relay updated.'
 
 
+def _conn_reassert_relay_and_caddy(log_fn=None):
+    """Update Relay (button): re-assert the relay, then make Caddy's :9997 bind match it (ops #2350).
+
+    A box connected before this fix still has a Caddyfile with no tunnel address; Update Relay
+    is the button its operator presses, so it heals that box. The startup re-assert does not
+    use this: the boot already regenerates the Caddyfile."""
+    ok, msg = _conn_reassert_relay(log_fn)
+    if ok:
+        _conn_apply_caddy_bind(log_fn)
+    return ok, msg
+
+
 # ── ops #2095 — move one box (and then its relay) to the client's real address ────
 _CONN_OLD_CONF_RE = re.compile(
     r'\[Interface\]\nAddress = (172\.31\.99\.\d{1,3})/24\nMTU = 1280\nPrivateKey = ([A-Za-z0-9+/]{43}=)\n\n'
@@ -21638,6 +21753,8 @@ def _conn_return_routes_live():
         return False, 'Could not read the return routes: %s' % str(ex)[:120]
     if 'lookup 5959' not in rules or 'dev %s' % _CONN_WG_IF not in route:
         return False, 'The return route is not in place on this box.'
+    if 'suppress_prefixlength 0' not in rules:
+        return False, 'The return route is an older one: it sends forwarded container ports (Go Live) back into the tunnel.'
     # The script writes this file only when all five connection-mark rules are in the mangle table.
     if not os.path.exists(_CONN_RETURN_ROUTES_STATE):
         return False, 'The connection-mark rules are not in place on this box (is iptables installed?).'
@@ -21656,6 +21773,25 @@ def _conn_tunnel_fresh(max_age=25, wait=25):
         time.sleep(2)
 
 
+def _conn_refresh_return_routes(log_fn):
+    """A box that already has the return routes may run the script of an earlier release (ops #2242:
+    no rule for forwarded container ports). Put the current script on the box and restart the tunnel
+    so wg-quick runs it. Returns (ok, why). Does nothing when the script is already current."""
+    try:
+        cur = _read_priv(_CONN_RETURN_ROUTES_PATH)
+    except Exception as ex:
+        return False, 'Could not read the return-route script: %s' % str(ex)[:120]
+    if cur == _CONN_RETURN_ROUTES_SCRIPT:
+        return True, ''
+    if not _conn_install_return_routes():
+        return False, 'Could not put the new return-route script on this box.'
+    log_fn('Restarting the tunnel with the new return-route script…')
+    _run_priv_chain([['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
+    if _conn_tunnel_fresh():
+        return True, ''
+    return False, 'The tunnel did not come back after the return-route script was replaced.'
+
+
 def _conn_move_box_to_return_routes(log_fn):
     """Give this box's tunnel file the return routes. Returns (ok, why).
 
@@ -21668,7 +21804,7 @@ def _conn_move_box_to_return_routes(log_fn):
     except Exception as ex:
         return False, 'Could not read the tunnel file: %s' % str(ex)[:120]
     if ('PostUp = %s up' % _CONN_RETURN_ROUTES_PATH) in cur:
-        return True, ''
+        return _conn_refresh_return_routes(log_fn)
     vals = _conn_parse_old_tunnel_conf(cur)
     if not vals:
         return False, 'The tunnel file was changed by hand, so it was left alone.'
@@ -21822,6 +21958,11 @@ def _startup_reassert_relay():
             state, note = _conn_keep_source_enable()
             print("Startup migration: client address through the relay %s%s"
                   % (state, (' — ' + note) if note else ''), flush=True)
+        elif ok and anchor.get('keep_source') == 'on' and (anchor.get('slot') or 1) == 1:
+            # ops #2242: a box switched by an earlier release has the old return-route script.
+            rok, rwhy = _conn_refresh_return_routes(lambda m: print('Startup migration: ' + m, flush=True))
+            print("Startup migration: return-route script %s%s"
+                  % ('current' if rok else 'NOT updated', (' — ' + rwhy) if rwhy else ''), flush=True)
     except Exception as e:
         print("Startup migration: relay re-assert error (non-fatal): %s" % e, flush=True)
 
@@ -21829,7 +21970,7 @@ def _startup_reassert_relay():
 @app.route('/api/connectivity/anchor/reassert', methods=['POST'])
 @login_required
 def connectivity_anchor_reassert_api():
-    ok, msg = _conn_reassert_relay()
+    ok, msg = _conn_reassert_relay_and_caddy()
     return jsonify({'success': ok, 'message' if ok else 'error': msg}), (200 if ok else 400)
 
 
@@ -33811,7 +33952,9 @@ def _monitor_health_check(monitor_id):
                 _jv = (_kv or {}).get('version', '')
             if 'version "' not in _jv:
                 return None          # no Java version string = unknown: grey, never a false red
-            return ('version "17.' in _jv) or ('version "17"' in _jv)
+            # 10.5.0 T3: the Java this TAK release needs (17 up to 5.8, 25 for 5.9), not always 17.
+            _want = _tak_expected_jvm_major()
+            return bool(re.search(r'version "%d(\.|")' % _want, _jv))
         if monitor_id == 'intca':
             for name in ('ca.pem', 'ca-do-not-delete.pem', 'intermediate-ca.pem'):
                 p = f'/opt/tak/certs/files/{name}'
@@ -39873,6 +40016,17 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             f'cd /tmp && sudo apt-get update -qq && '
             f'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y {fnq}'
         )
+        # 10.5.0 T1: Federation Hub 5.9 needs Java 25 as the default java on its host before
+        # the package installs (5.8 and older: no change).
+        if _tak_required_java(deb_fn) >= 25:
+            plog('━━━ Java for Federation Hub ━━━')
+            _j_ok = (_tak_ensure_java_remote(remote, deb_fn, plog, product='Federation Hub',
+                                             where='the hub host') if is_remote
+                     else _tak_ensure_java(deb_fn, plog, product='Federation Hub'))
+            if not _j_ok:
+                plog('✗ Stopped before the package install: Java is not ready. Federation Hub is unchanged.')
+                status_dict.update({'running': False, 'complete': True, 'error': True})
+                return
         plog('━━━ apt-get install ━━━')
         target_label = 'remote host' if is_remote else 'this machine'
         plog(f'This step installs Federation Hub on the {target_label}.')
@@ -52843,6 +52997,13 @@ def _get_takserver_version_info():
             ver = ver.replace('.noarch', '')
         if ver:
             out['version'] = ver
+    if not out['version']:
+        # A RHEL two-server core host has takserver-core, not takserver (ops #1336). Without this the page read no
+        # version there, so the 5.9 card and the 5.9 repair never saw the box (found on a Rocky pair, ops #1924).
+        try:
+            out['version'] = _tak_installed_core_release() or ''
+        except Exception:
+            pass
     # Container: TAK isn't a dpkg/rpm package — derive the version from the bundle dir name
     # (/opt/tak -> .../takserver-docker-X.X-RELEASE-XX/tak), so the cards/page show a version
     # on arm64/container the same as native dpkg/rpm.
@@ -61577,6 +61738,11 @@ WantedBy=multi-user.target
                 _mediamtx_converge_cloudtak_read(plog)
             except Exception as _ct_rd_e:
                 plog(f"  ⚠ MediaMTX: could not set CloudTAK read access: {_ct_rd_e}")
+            try:    # ops #2287: a redeploy writes a new yml; the TAK Simulator's publish entry goes back in
+                if mod_registry.MODULES.get('simulator'):
+                    mod_registry.simulator.resync_publish_entry(mod_registry.get_ctx(), plog)
+            except Exception as _sim_pub_e:
+                plog(f"  ⚠ MediaMTX: could not set the TAK Simulator publish entry: {_sim_pub_e}")
             mediamtx_deploy_status.update({'running': False, 'complete': True, 'error': False})
         else:
             plog("✗ MediaMTX service not active after deploy — check logs")
@@ -69667,6 +69833,55 @@ def _patch_cloudtak_tiles_live_tests(cloudtak_dir=None):
     return True
 
 
+# ops #1924 (TAK Server 5.9-RELEASE-39): CloudTAK's `PATCH /api/server` (first-run setup and
+# "Connect CloudTAK to TAK Server") proves the cert works by asking TAK Server for its file
+# config, node-tak `Files.config()` = `GET /files/api/config`. R39 moved that endpoint to
+# `/Marti/api/files/config` and answers 404 on the old path, so CloudTAK says "TAK Server
+# resource not found" and then "Server has not been configured" at every sign-in (verified
+# 2026-12-17 on a fresh R39 box: TAK API log "404 ... GET /files/api/config"). Upstream
+# node-tak main still has the old path (2026-12-17). Until it changes, CloudTAK's server route
+# tries the old path first (R24 and older answer it, so nothing changes for them) and only on
+# an error asks the new one. One line in a tracked file: re-apply after every checkout, like
+# the tiles patches. Only `uploadSizeLimit` is read from the answer.
+_CLOUDTAK_SERVER_ROUTE_FILES = (
+    'api/stateless/routes/server.ts',
+    'api/routes/server.ts',
+)
+_CLOUDTAK_FILES_CONFIG_OLD = 'const config = await api.Files.config();'
+_CLOUDTAK_FILES_CONFIG_NEW = (
+    "const config: { uploadSizeLimit?: number } = await api.Files.config().catch(async () => "
+    "(await api.fetch(new URL('/Marti/api/files/config', api.url), { method: 'GET' })) "
+    "as { uploadSizeLimit?: number });"
+)
+# Same edit on a remote CloudTAK host: perl with | as the s||| delimiter, \x27 for each quote.
+_CLOUDTAK_REMOTE_FILES_CONFIG_PERL = (
+    "cd ~/CloudTAK && for f in " + ' '.join(_CLOUDTAK_SERVER_ROUTE_FILES) + "; do "
+    "[ -f \"$f\" ] && perl -i -pe 's|const config = await api\\.Files\\.config\\(\\);|"
+    "const config: { uploadSizeLimit?: number } = await api.Files.config().catch(async () => "
+    "(await api.fetch(new URL(\\x27/Marti/api/files/config\\x27, api.url), { method: \\x27GET\\x27 })) "
+    "as { uploadSizeLimit?: number });| unless m|Marti/api/files/config|' \"$f\"; done; true"
+)
+
+
+def _patch_cloudtak_files_config(cloudtak_dir=None):
+    """Make CloudTAK's server route fall back to TAK Server 5.9-R39's new file-config path
+    (see the ops #1924 note above). Idempotent; returns True if the file changed."""
+    if cloudtak_dir is None:
+        cloudtak_dir = os.path.expanduser('~/CloudTAK')
+    for rel in _CLOUDTAK_SERVER_ROUTE_FILES:
+        path = os.path.join(cloudtak_dir, *rel.split('/'))
+        if not os.path.isfile(path):
+            continue
+        with open(path) as f:
+            cur = f.read()
+        if '/Marti/api/files/config' in cur or cur.count(_CLOUDTAK_FILES_CONFIG_OLD) != 1:
+            return False
+        with open(path, 'w') as f:
+            f.write(cur.replace(_CLOUDTAK_FILES_CONFIG_OLD, _CLOUDTAK_FILES_CONFIG_NEW))
+        return True
+    return False
+
+
 def _cloudtak_build_arm64_media(cloudtak_dir=None, plog=None):
     """arm64 only: build media-infra from source and tag it as the exact image
     CloudTAK's compose pins, so `docker compose up` uses the local arm64 build
@@ -70354,6 +70569,9 @@ def run_cloudtak_deploy(cfg=None):
             # GH #384: the tiles build must not need outside map servers.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_LIVE_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote tiles build to skip live-network tests (non-fatal)")
+            # ops #1924: TAK Server 5.9 moved the file-config endpoint; CloudTAK must try both.
+            if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_FILES_CONFIG_PERL, timeout=30)[0]:
+                plog("  ⚠ Could not set the remote CloudTAK TAK Server 5.9 file-config fallback (non-fatal)")
 
             # ops #631: limit the published API, tiles, video, PostGIS and store ports to the
             # console BEFORE the containers start (Docker-published ports are filtered in
@@ -70788,6 +71006,11 @@ def run_cloudtak_deploy(cfg=None):
                     plog("  tiles build: skipping CloudTAK's live-network tests (they need outside map servers)")
             except Exception as _te:
                 plog(f"  ⚠ tiles live-test skip not applied (non-fatal): {str(_te)[:100]}")
+            try:
+                if _patch_cloudtak_files_config(cloudtak_dir):
+                    plog("  CloudTAK: added the TAK Server 5.9 file-config fallback (/Marti/api/files/config)")
+            except Exception as _te:
+                plog(f"  ⚠ TAK Server 5.9 file-config fallback not applied (non-fatal): {str(_te)[:100]}")
             if _patch_cloudtak_compose_ports(cloudtak_dir):
                 plog("  ✓ Compose port bindings hardened → loopback (media 9997, api 5000, tiles 5002, store 9002; events/postgis/store-9000 unpublished)")
         except Exception as _ppe:
@@ -73184,6 +73407,9 @@ def run_cloudtak_update():
             # GH #384: and put back the tiles build's live-network test skip.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_LIVE_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote tiles build to skip live-network tests (non-fatal)")
+            # ops #1924: and the TAK Server 5.9 file-config fallback.
+            if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_FILES_CONFIG_PERL, timeout=30)[0]:
+                plog("  ⚠ Could not set the remote CloudTAK TAK Server 5.9 file-config fallback (non-fatal)")
             if os.path.isdir(_cloudtak_hooks_dir()):
                 plog("  ⚠ Pre-build hooks only run for a CloudTAK on this server — not run on the remote host")
         else:
@@ -73197,6 +73423,11 @@ def run_cloudtak_update():
                     plog("  tiles build: skipping CloudTAK's live-network tests (they need outside map servers)")
             except Exception as _te:
                 plog(f"  ⚠ tiles live-test skip not applied (non-fatal): {str(_te)[:100]}")
+            try:
+                if _patch_cloudtak_files_config(cloudtak_dir):
+                    plog("  re-applied the TAK Server 5.9 file-config fallback after checkout")
+            except Exception as _te:
+                plog(f"  ⚠ TAK Server 5.9 file-config fallback not applied (non-fatal): {str(_te)[:100]}")
             try:
                 _patch_cloudtak_minio_registry(cloudtak_dir)
                 if _patch_cloudtak_compose_ports(cloudtak_dir):
@@ -93961,6 +94192,62 @@ def _tak_device_usernames():
             if isinstance(e, dict) and e.get('uid') and e.get('username')}
 
 
+# 10.5.0 T8: TAK Server 5.9 keeps listing the subscription row of a CLOSED connection in
+# /Marti/api/subscriptions/all (HTTP 200; 5.8 answered 500). Measured on a 5.9-RELEASE24 box after 300
+# short TLS connections: the closed ones stay listed with groups [] and a clientUid, and none has a socket
+# in `ss`; live ones match `ss` on (ipAddress, port). Our readers must not count or act on them.
+# Native 5.9 only: 5.8 and older never listed them, and a Docker TAK shows NAT'd addresses in `ss`.
+_TAK_STALE_SUBS_FROM = (5, 9)
+_TAK_LOCAL_PEER_RE = re.compile(r'^(127\.|::1$|172\.(1[6-9]|2[0-9]|3[01])\.)')
+
+
+def _tak_norm_peer_host(h):
+    h = str(h or '').strip().strip('[]').lower()
+    return h[7:] if h.startswith('::ffff:') else h
+
+
+def _tak_live_peer_addrs():
+    """{'ip:port'} of the established connections on 8089 of a NATIVE TAK Server 5.9 or newer, as the
+    host sees them; None when this box does not need the check (5.8 or older, Docker) or `ss` cannot be read."""
+    try:
+        if _tak_is_container():
+            return None
+        t = _tak_version_tuple_of(_get_takserver_version_info().get('version'))
+        if not t or t < _TAK_STALE_SUBS_FROM:
+            return None
+        r = subprocess.run(['ss', '-H', '-tn', 'state', 'established', '( sport = :8089 )'],
+                           capture_output=True, text=True, timeout=8)
+        if r.returncode != 0:
+            return None
+        out = set()
+        for line in (r.stdout or '').splitlines():
+            cols = line.split()
+            if len(cols) >= 4:
+                host, _, port = cols[3].rpartition(':')
+                if host and port.isdigit():
+                    out.add(_tak_norm_peer_host(host) + ':' + port)
+        return out
+    except Exception:
+        return None
+
+
+def _tak_drop_closed_subscriptions(subs, peers):
+    """The subscriptions that are still live: with `peers` None (nothing to check) every row. A tls:/ssl:
+    row of a non-local peer whose ip:port is not among the open sockets is a closed connection."""
+    if peers is None:
+        return list(subs)
+    live = []
+    for s in subs:
+        if isinstance(s, dict):
+            host = _tak_norm_peer_host(s.get('ipAddress'))
+            port = str(s.get('port') or '').strip()
+            if (str(s.get('subscriptionUid') or '').startswith(('tls:', 'ssl:')) and host and port.isdigit()
+                    and not _TAK_LOCAL_PEER_RE.match(host) and host + ':' + port not in peers):
+                continue
+        live.append(s)
+    return live
+
+
 def _tak_client_sessions(devices=None, errs=None):
     """TAK's live cert-authenticated streaming connections (tls/ssl: ATAK, WinTAK, CloudTAK
     users, service certs) as {uid, cn, client, callsign, username, groups}; `groups` is
@@ -93975,6 +94262,7 @@ def _tak_client_sessions(devices=None, errs=None):
             errs.append(err or 'no subscription list in the answer')
         return None
     out = []
+    subs = _tak_drop_closed_subscriptions(subs, _tak_live_peer_addrs())    # 10.5.0 T8
     for s in subs:
         if not isinstance(s, dict):
             continue
@@ -94943,7 +95231,6 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
             except Exception as e:
                 verdict, summary = 'unknown', f"client heal error: {str(e)[:120]}"
         escalated = False
-        tak_restarted = False   # infra-TAK #1087: the groupless restart below restarted TAK Server
 
         def _alert(result):
             if escalated:
@@ -94953,45 +95240,44 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
                     pass
 
         # ops #1039: the heal found a client that came back with no groups again after it was dropped, with
-        # LDAP healthy: TAK's messaging process holds an empty answer for that user (test12 Nov 25: a
-        # messaging restart cleared it). infra-TAK #1087 (ops #2223): restarting takserver-messaging ALONE
-        # leaves the API, plugin and retention JVMs with stopped Ignite caches and no plugin manager, so TAK
-        # Server is restarted cleanly instead (`_tak_groupless_restart`), at most once per
-        # `_TAK_MESSAGING_RESTART_GAP_S` (shared with the 1-minute groupless-client check). If it helped, the
-        # HTTPS check below still runs, but TAK Server is not restarted a second time in this run. The clean
-        # restart works on an RPM TAK (one takserver.service, ops #2065) too, so it takes this path as well.
-        # A Docker TAK and a changed LDAP credential keep the old full restart.
-        if verdict == 'broken' and not _tak_is_container() and not must_restart:
+        # LDAP healthy: TAK's messaging process holds an empty answer for that user (test12 Nov 25: only
+        # `systemctl restart takserver-messaging` cleared it). Restart only that process, never TAK Server,
+        # at most once per `_TAK_MESSAGING_RESTART_GAP_S` (shared with the 1-minute groupless-client check).
+        # If it helped, the HTTPS check below still runs. A Docker TAK, a changed LDAP credential and a
+        # restart that can't be done (no such unit) keep the old full restart.
+        if (verdict == 'broken' and not _tak_is_container() and not must_restart
+                and not _tak_unit_not_found('takserver-messaging')):
             claimed, ago = _tak_messaging_restart_claim()
+            prev = ago
             if not claimed:
-                plog(f"  ✗ {tag}: {summary} — TAK Server was already restarted for this {ago} min ago, at most one "
+                plog(f"  ✗ {tag}: {summary} — TAK's messaging was already restarted {ago} min ago, at most one "
                      f"restart per {_TAK_MESSAGING_RESTART_GAP_S // 60} min: NOT restarting again, alert sent")
                 _tak_messaging_alert(plog, 'limited', summary, minutes_ago=ago)
-                _finish('groupless restart skipped: once per 30 min', healed_ldap_start=ldap_start,
+                _finish('messaging restart skipped: once per 30 min', healed_ldap_start=ldap_start,
                         healed_gd_restart=gd_restart)
                 return False
-            plog(f"  {tag}: {summary} — restarting TAK Server (stop, end left-over JVMs, start)")
-            m_state, m_sum = _tak_groupless_restart(plog, tag)
-            tak_restarted = True
-            time.sleep(60)    # the phones reconnect by themselves
-            try:
-                v2, s2 = _tak_heal_ldap_sessions(plog, tag, ldap_pass)
-            except Exception as e:
-                v2, s2 = 'unknown', f"client heal error: {str(e)[:120]}"
-            if v2 in ('ok', 'healed'):
-                plog(f"  ✓ {tag}: clients have their groups again after the TAK Server restart; {s2}")
-                _tak_messaging_alert(plog, 'restarted', f"{summary}; {m_sum}; after it: {s2}")
-                verdict, summary = 'healed', f"{summary}; fixed by restarting TAK Server"
+            plog(f"  {tag}: {summary} — restarting only TAK's messaging process (takserver-messaging), not TAK Server")
+            m_state, m_sum = _tak_messaging_only_restart(plog, tag)
+            if m_state == 'failed':
+                _tak_messaging_restart_unclaim(prev)
+                plog(f"  {tag}: {m_sum} — falling back to restarting TAK Server")
             else:
-                plog(f"  ✗ {tag}: STILL no groups after the TAK Server restart: {s2}. Not restarting again; "
-                     f"check the LDAP outpost, then restart TAK Server by hand")
-                _tak_messaging_alert(plog, 'still', f"{summary}; {m_sum}; after it: {s2}")
-                if m_state == 'restarted':
-                    _finish('TAK restarted, clients still without groups', healed_ldap_start=ldap_start,
+                time.sleep(60)    # the phones reconnect by themselves
+                try:
+                    v2, s2 = _tak_heal_ldap_sessions(plog, tag, ldap_pass)
+                except Exception as e:
+                    v2, s2 = 'unknown', f"client heal error: {str(e)[:120]}"
+                if v2 in ('ok', 'healed'):
+                    plog(f"  ✓ {tag}: clients have their groups again after restarting only TAK's messaging process; {s2}")
+                    _tak_messaging_alert(plog, 'restarted', f"{summary}; {m_sum}; after it: {s2}")
+                    verdict, summary = 'healed', f"{summary}; fixed by restarting only TAK's messaging process"
+                else:
+                    plog(f"  ✗ {tag}: STILL no groups after restarting only TAK's messaging process: {s2}. "
+                         f"Not restarting TAK Server; open the TAK Server page and restart it by hand")
+                    _tak_messaging_alert(plog, 'still', f"{summary}; {m_sum}; after it: {s2}")
+                    _finish('messaging restarted, clients still without groups', healed_ldap_start=ldap_start,
                             healed_gd_restart=gd_restart)
-                else:   # the start failed or TAK was not fully up in time: kept, so the next check looks again
-                    _finish('TAK restart failed or not up, clients still without groups', keep=reasons)
-                return True
+                    return False
 
         if verdict in ('ok', 'healed'):
             # ops #316: a restart drops every connected client to fix the HTTPS side alone, and
@@ -95011,16 +95297,15 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
                     fast_stuck=grouped != 0 and _tak_api_restart_due(st, must_restart))
             except Exception as e:
                 api_verdict, api_summary = 'unknown', f"HTTPS check error: {str(e)[:120]}"
-            outcome = ('clients healed by a TAK Server restart' if tak_restarted else
-                       'clients healed, no restart' if verdict == 'healed' else 'clients fine, no restart')
+            outcome ='clients healed, no restart' if verdict == 'healed' else 'clients fine, no restart'
             if api_verdict == 'ok':
                 plog(f"  ✓ {tag}: {summary}; {api_summary} — no TAK Server restart needed")
                 _finish(outcome, healed_ldap_start=ldap_start, healed_gd_restart=gd_restart)
-                return tak_restarted
+                return False
             if api_verdict == 'unknown':
                 plog(f"  {tag}: {summary}; HTTPS/API side NOT checked: {api_summary} — no TAK Server restart")
                 _finish(outcome + ' (HTTPS not checked)', healed_ldap_start=ldap_start, healed_gd_restart=gd_restart)
-                return tak_restarted
+                return False
             if grouped != 0:
                 who = (f"{grouped} connected client(s) have their groups" if grouped
                        else "TAK's client list can't be read")
@@ -95050,7 +95335,7 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
                              f"its API process; {api_s2}. No client was dropped")
                         _finish('HTTPS healed by an API-only restart', healed_ldap_start=ldap_start,
                                 healed_gd_restart=gd_restart)
-                        return tak_restarted
+                        return False
                     plog(f"  {tag}: restarting only TAK's API process did not give users their groups: {api_s2}")
                 if broken_for < _TAK_HTTPS_BROKEN_RESTART_S:
                     plog(f"  ✗ {tag}: {summary}, BUT TAK's HTTPS/API side still gives users no groups: {api_summary}. "
@@ -95060,7 +95345,7 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
                          f"{_TAK_HTTPS_BROKEN_RESTART_S // 60} min after it was first seen")
                     _finish(outcome + ' (HTTPS still broken, clients kept, re-checking)', keep=reasons,
                             https_broken_since=since)
-                    return tak_restarted
+                    return False
                 escalated = True
                 plog(f"  ✗ {tag}: TAK's HTTPS/API side still gives users no groups after "
                      f"{int(broken_for // 60)} min: {api_summary}. ATAK Data Sync and CloudTAK are broken for "
@@ -95071,13 +95356,6 @@ def _tak_recycle_after_ldap_outage(plog, trigger, check_outpost=True, final=Fals
                      f"CloudTAK get no groups (empty mission lists, 403 on create) until TAK Server restarts")
                 summary = f"HTTPS/API side gives users no groups ({api_summary}); no connected clients to drop"
 
-        if tak_restarted:
-            # infra-TAK #1087: TAK Server was restarted cleanly a minute ago for the groupless clients: never a
-            # second restart in the same run. The pending reasons stay, so the next check looks again.
-            plog(f"  ✗ {tag}: {summary}. TAK Server was restarted for the clients with no groups a moment ago, so "
-                 f"it is NOT restarted again now; checked again within 10 min")
-            _finish('TAK restarted, HTTPS still broken', keep=reasons)
-            return True
         native = not _tak_is_container()
         plog(f"  {tag}: {summary} — {'restarting' if must_restart else 'falling back to restarting'} TAK Server "
              f"({'systemd' if native else 'container'})...")
@@ -95684,23 +95962,16 @@ def _tak_stuck_clients_alert(plog, outcome, detail, after_boot=False, restarted_
 # So a 1-minute check looks for a connected cert client that TAK named but gave no groups while
 # LDAP gives that user groups. `_TAK_GROUPLESS_CHECKS` checks in a row: drop that one connection
 # (it reconnects and is looked up again). If the client comes back with no groups again for
-# `_TAK_GROUPLESS_CHECKS` checks, restart TAK Server cleanly (`_tak_groupless_restart`).
-# At most one such restart per `_TAK_MESSAGING_RESTART_GAP_S` per box; inside that gap the Guard Dog
+# `_TAK_GROUPLESS_CHECKS` checks, restart ONLY takserver-messaging: never TAK Server, never the API.
+# At most one messaging restart per `_TAK_MESSAGING_RESTART_GAP_S` per box; inside that gap the Guard Dog
 # alert goes out instead (at most hourly). No action while LDAP does not answer, while a console
 # update runs, or in the first `_TAK_STUCK_MASS_DEADLINE_S` after TAK started (the box-boot grace the
-# mass check uses). A Docker TAK: the alert only.
-#
-# infra-TAK #1087 (ops #2223, test6 Dec 14, TAK 5.8): this used to restart ONLY takserver-messaging. The
-# messaging JVM is the only Ignite server node; the API, plugin-manager and retention JVMs are Ignite
-# clients. After a messaging-only restart they reconnect "after considered failed" with their caches
-# stopped: the API threw CacheStoppedException (certificate-cache, video-cache), /Marti/api/plugins/info/all
-# answered 500 (no distributed-plugin-manager) and the video list was empty until a full TAK restart.
-# So the heal never restarts messaging alone; the names `_TAK_MESSAGING_*` and `tak_messaging_heal` stay
-# (settings.json already holds them).
+# mass check uses). A Docker TAK has no separate messaging process to restart: the alert only.
 _TAK_GROUPLESS_CHECKS = 2
 _TAK_GROUPLESS_DROP_MEMORY_S = 3600
 _TAK_MESSAGING_RESTART_GAP_S = 1800
 _TAK_MESSAGING_ALERT_GAP_S = 3600
+_TAK_MESSAGING_WAIT_S = 600
 _TAK_MESSAGING_BACK_WAIT_S = 120
 _TAK_GROUPLESS_FUTILE_S = 21600
 # streak per connection uid; dropped: cn (lower case) → (epoch, uid) of our one drop; refused: uids TAK
@@ -95725,8 +95996,7 @@ def _tak_unit_not_found(unit):
     made from /etc/init.d). The RPM (Rocky, RHEL) has ONE unit, `takserver.service`, that starts every
     process from one shell line, so `systemctl restart takserver-messaging` fails there with "Unit
     takserver-messaging.service not found". `systemctl show` is read-only and needs no sudo. Anything
-    else (loaded, masked, an error, a timeout, no systemctl) is False: the caller keeps its old behaviour.
-    infra-TAK #1087: the groupless heal no longer asks (it restarts all of TAK, which works on both)."""
+    else (loaded, masked, an error, a timeout, no systemctl) is False: the caller keeps its old behaviour."""
     try:
         r = subprocess.run(['systemctl', 'show', '-p', 'LoadState', '--value', f'{unit}.service'],
                            capture_output=True, text=True, timeout=15)
@@ -95735,24 +96005,39 @@ def _tak_unit_not_found(unit):
     return r.returncode == 0 and (r.stdout or '').strip() == 'not-found'
 
 
-def _tak_groupless_restart(plog, tag):
-    """ops #1039, infra-TAK #1087: the groupless-client restart. A clean TAK Server restart (native: stop,
-    end the left-over plugin-manager and retention JVMs, start; Docker: restart) through
-    `_tak_restart_and_wait`, which waits for 8089, 8443 and 8446. Never takserver-messaging alone: that
-    leaves the other JVMs with stopped Ignite caches (see the block comment above). Phones reconnect by
-    themselves. Returns (state, summary): 'restarted' or 'not_up' (the restart failed or a port was not
-    up in time; the log says which)."""
+def _tak_messaging_only_restart(plog, tag):
+    """ops #1039: restart ONLY TAK's messaging process (native install: `systemctl restart
+    takserver-messaging`) and wait for 8089 to accept connections again. Phones reconnect by
+    themselves; the API (8443) is not touched. Returns (state, summary): 'restarted' (8089 is up
+    again), 'not_up' (restarted, 8089 not up in time) or 'failed' (the restart itself failed, for
+    example no such unit: nothing was restarted)."""
+    try:
+        r = subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver-messaging']),
+                           capture_output=True, text=True, timeout=240)
+    except subprocess.TimeoutExpired:
+        plog(f"  {tag}: restart of takserver-messaging still running after 240s - waiting for 8089 anyway")
+        r = None
+    if r is not None and r.returncode != 0:
+        return 'failed', f"takserver-messaging could not be restarted: {((r.stderr or '') + (r.stdout or '')).strip()[-200:]}"
     t0 = time.time()
-    if _tak_restart_and_wait(plog, tag):
-        return 'restarted', f"TAK Server was restarted; 8089, 8443 and 8446 accept connections again {int(time.time() - t0)}s later"
-    return 'not_up', f"TAK Server was restarted, but it was not fully up {int(time.time() - t0)}s later"
+    # The init script returns at once (test12: 1 s), while the old process may still hold 8089: wait for the
+    # port to close first (at most 60 s), then for the new process to open it.
+    while _tcp_accepts(8089) and time.time() - t0 < 60:
+        time.sleep(2)
+    while not _tcp_accepts(8089):
+        if time.time() - t0 >= _TAK_MESSAGING_WAIT_S:
+            return 'not_up', f"8089 was not accepting connections {int(time.time() - t0)}s after restarting takserver-messaging"
+        time.sleep(5)
+    plog(f"  {tag}: TAK's messaging process accepts 8089 again ({int(time.time() - t0)}s after the messaging-only restart)")
+    return 'restarted', f"8089 accepts connections again {int(time.time() - t0)}s after the messaging-only restart"
 
 
 def _tak_messaging_restart_claim():
-    """ops #1039: the one groupless-client restart per `_TAK_MESSAGING_RESTART_GAP_S` per box. Returns
+    """ops #1039: the one messaging-only restart per `_TAK_MESSAGING_RESTART_GAP_S` per box. Returns
     (True, the previous restart's epoch) and records the restart BEFORE it is done (a console restart
     in the middle must not repeat it), or (False, minutes since the last one). When the record can't
-    be read or written the answer is no."""
+    be read or written the answer is no. A restart that could not be done at all gives the slot back
+    (`_tak_messaging_restart_unclaim`)."""
     now = time.time()
     try:
         s = load_settings()
@@ -95766,6 +96051,19 @@ def _tak_messaging_restart_claim():
     except Exception:
         return False, 0
     return True, last
+
+
+def _tak_messaging_restart_unclaim(prev):
+    """ops #1039: the restart claimed above could not be done (the restart command failed: nothing was
+    restarted), so the slot goes back to the previous restart's time."""
+    try:
+        s = load_settings()
+        st = dict(s.get('tak_messaging_heal') or {})
+        st['restart_epoch'] = prev
+        s['tak_messaging_heal'] = st
+        save_settings(s)
+    except Exception:
+        pass
 
 
 def _tak_futile_get():
@@ -95819,11 +96117,11 @@ def _tak_futile_skip(entry, now, tak_start):
 
 
 def _tak_messaging_alert(plog, kind, detail, minutes_ago=None):
-    """ops #1039: Guard Dog email in plain words, one per action. kind: 'restarted' (TAK Server was
-    restarted, infra-TAK #1087), 'still' (restarted, the phone still has no groups), 'limited' (the one
-    restart per 30 min was used, nothing done), 'docker' (a Docker TAK: nothing restarted). All but
-    'restarted' go out at most hourly. Activity log line always; email when a recipient is set. Never
-    raises."""
+    """ops #1039: Guard Dog email in plain words, one per action. kind: 'restarted' (only TAK's
+    messaging process was restarted), 'limited' (the one restart per 30 min was used, nothing done),
+    'failed' (the restart failed), 'docker' (a Docker TAK cannot restart messaging alone), 'oneunit' (an
+    RPM TAK is one service: same, ops #2065). 'limited', 'failed', 'docker' and 'oneunit' go out at most hourly. Activity log line always; email when a recipient is
+    set. Never raises."""
     when = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
     if kind != 'restarted':
         try:
@@ -95849,31 +96147,42 @@ def _tak_messaging_alert(plog, kind, detail, minutes_ago=None):
             return
         ident = _guarddog_server_identifier(settings) or socket.gethostname()
         if kind == 'restarted':
-            subj = f"⚠ TAK Server restarted: a phone had no groups ({ident})"
+            subj = f"⚠ TAK messaging restarted: a phone had no groups ({ident})"
             body = (f"A phone was connected but had no groups, so it could not see other users. Login (LDAP) was "
-                    f"working. Guard Dog restarted TAK Server. This takes about 2 to 3 minutes. Phones "
-                    f"reconnect by themselves.\n\n"
-                    f"Detail: {detail}\n\nIf a phone still sees nobody in 5 minutes, open the Authentik page "
-                    f"and check the LDAP outpost.\n\nConsole: {ident}\n\n— Guard Dog")
+                    f"working. Guard Dog restarted only TAK's messaging part. This takes about 1 minute. Phones "
+                    f"reconnect by themselves. TAK Server itself and its web side were not restarted.\n\n"
+                    f"Detail: {detail}\n\nIf a phone still sees nobody in 5 minutes, open the TAK Server page "
+                    f"and restart TAK Server.\n\nConsole: {ident}\n\n— Guard Dog")
         elif kind == 'limited':
             subj = f"⚠ A phone has no groups again: TAK NOT restarted ({ident})"
-            body = (f"A phone is connected with no groups. Guard Dog restarted TAK Server "
+            body = (f"A phone is connected with no groups. Guard Dog restarted TAK's messaging part "
                     f"{minutes_ago} min ago for the same problem. It restarts it at most once every "
                     f"{_TAK_MESSAGING_RESTART_GAP_S // 60} minutes, so it did not restart it again.\n\n"
                     f"Open the TAK Server page and restart TAK Server. If phones still have no groups after "
                     f"that, open the Authentik page and check the LDAP outpost.\n\nDetail: {detail}\n\n"
                     f"Console: {ident}\n\n— Guard Dog")
         elif kind == 'still':
-            subj = f"⚠ A phone still has no groups after TAK Server restarted ({ident})"
-            body = (f"A phone was connected with no groups. Guard Dog restarted TAK Server, and the phone still "
-                    f"has no groups. Another restart is not likely to help.\n\nOpen the Authentik "
-                    f"page and check the LDAP outpost and the user's groups.\n\nDetail: {detail}\n\n"
-                    f"Console: {ident}\n\n— Guard Dog")
-        else:
+            subj = f"⚠ A phone still has no groups after TAK messaging restarted ({ident})"
+            body = (f"A phone was connected with no groups. Guard Dog restarted only TAK's messaging part, and the "
+                    f"phone still has no groups. Guard Dog did not restart TAK Server.\n\nOpen the TAK Server "
+                    f"page and restart TAK Server. If phones still have no groups after that, open the Authentik "
+                    f"page and check the LDAP outpost.\n\nDetail: {detail}\n\nConsole: {ident}\n\n— Guard Dog")
+        elif kind == 'oneunit':
             subj = f"⚠ A phone has no groups: TAK Server needs a restart ({ident})"
             body = (f"A phone is connected with no groups, and dropping its connection did not help. This TAK "
-                    f"Server runs in Docker, so Guard Dog did not restart anything.\n\nOpen the TAK Server page "
-                    f"and restart TAK Server.\n\n"
+                    f"Server install runs as one service, so Guard Dog cannot restart only its messaging part "
+                    f"and did not restart anything.\n\nOpen the TAK Server page and restart TAK Server.\n\n"
+                    f"Detail: {detail}\n\nConsole: {ident}\n\n— Guard Dog")
+        elif kind == 'docker':
+            subj = f"⚠ A phone has no groups: TAK Server needs a restart ({ident})"
+            body = (f"A phone is connected with no groups, and dropping its connection did not help. This TAK "
+                    f"Server runs in Docker, so Guard Dog cannot restart only its messaging part and did not "
+                    f"restart anything.\n\nOpen the TAK Server page and restart TAK Server.\n\n"
+                    f"Detail: {detail}\n\nConsole: {ident}\n\n— Guard Dog")
+        else:
+            subj = f"⚠ A phone has no groups: restart of TAK messaging failed ({ident})"
+            body = (f"A phone is connected with no groups. Guard Dog tried to restart TAK's messaging part, and "
+                    f"the restart failed.\n\nOpen the TAK Server page and restart TAK Server.\n\n"
                     f"Detail: {detail}\n\nConsole: {ident}\n\n— Guard Dog")
         _guarddog_send_alert_email_via_relay(to_addr, subj, body)
     except Exception as e:
@@ -95883,7 +96192,7 @@ def _tak_messaging_alert(plog, kind, detail, minutes_ago=None):
 def _tak_groupless_clients_check(plog):
     """ops #1039: one run of the 1-minute check for a connected cert client that TAK named but gave
     no groups while LDAP gives its user groups (see the block comment above). Returns what it did:
-    'dropped', 'restart' (TAK Server restarted cleanly), 'alert' (nothing restarted, mail sent) or None."""
+    'dropped', 'restart' (only takserver-messaging), 'alert' (nothing restarted, mail sent) or None."""
     tag = 'TAK groupless-client check'
     st = _tak_groupless
 
@@ -95982,44 +96291,52 @@ def _tak_groupless_clients_check(plog):
 
 def _tak_groupless_escalate(plog, stuck):
     """ops #1039: these connections came back with no groups after the console dropped them once, while
-    LDAP gives their users groups: restart TAK Server cleanly (infra-TAK #1087: never messaging alone), at
-    most once per `_TAK_MESSAGING_RESTART_GAP_S`. Returns 'restart', 'alert' or None."""
+    LDAP gives their users groups: restart only TAK's messaging process, at most once per
+    `_TAK_MESSAGING_RESTART_GAP_S`. Returns 'restart', 'alert' or None."""
     tag = 'TAK groupless-client check'
     names = sorted({s['cn'] for s in stuck})
     detail = (f"{len(names)} client(s) had no groups after their connection was dropped once, while LDAP gave "
               f"their users groups: {_ak_log_names(names, 5)}")
     if _tak_is_container():
-        plog(f"  ✗ {tag}: {detail}. A Docker TAK: nothing restarted, alert sent")
+        plog(f"  ✗ {tag}: {detail}. A Docker TAK has no separate messaging process: nothing restarted, alert sent")
         _tak_messaging_alert(plog, 'docker', detail)
         return 'alert'
-    # ops #2065 / infra-TAK #1087: an RPM TAK (Rocky, RHEL, one takserver.service) gets the same clean
-    # restart: `_tak_restart_and_wait` stops and starts takserver, which is every process there.
+    if _tak_unit_not_found('takserver-messaging'):
+        # ops #2065: an RPM TAK (Rocky, RHEL) has one service for every process: nothing to restart alone.
+        plog(f"  ✗ {tag}: {detail}. This TAK Server runs as one service (no takserver-messaging.service), so its "
+             f"messaging process cannot be restarted alone: nothing restarted, alert sent")
+        _tak_messaging_alert(plog, 'oneunit', detail)
+        return 'alert'
     if not _tak_ldap_recycle_lock.acquire(blocking=False):
         return None               # the LDAP outage heal is working on TAK right now: it owns this
     try:
         claimed, ago = _tak_messaging_restart_claim()
+        prev = ago
         if not claimed:
-            plog(f"  ✗ {tag}: {detail}. TAK Server was already restarted for this {ago} min ago; at most one restart "
-                 f"per {_TAK_MESSAGING_RESTART_GAP_S // 60} min — NOT restarting again")
+            plog(f"  ✗ {tag}: {detail}. TAK's messaging was already restarted {ago} min ago; at most one restart per "
+                 f"{_TAK_MESSAGING_RESTART_GAP_S // 60} min — NOT restarting again")
             _tak_messaging_alert(plog, 'limited', detail, minutes_ago=ago)
             return 'alert'
-        plog(f"  ✗ {tag}: {detail}. Restarting TAK Server (stop, end left-over JVMs, start); phones reconnect "
-             f"by themselves")
-        state, summary = _tak_groupless_restart(plog, tag)
+        plog(f"  ✗ {tag}: {detail}. Restarting only TAK's messaging process (takserver-messaging); the API "
+             f"and TAK Server itself keep running")
+        state, summary = _tak_messaging_only_restart(plog, tag)
+        if state == 'failed':
+            _tak_messaging_restart_unclaim(prev)
+            plog(f"  ✗ {tag}: {summary}")
+            _tak_messaging_alert(plog, 'failed', f"{detail}; {summary}")
+            return 'alert'
         _tak_groupless['seen'] = {}
         back, not_back, reconnected = _tak_wait_groups_back(plog, tag, names)
-        if state != 'restarted':
-            reconnected = set()            # TAK was not fully up: no proof the restart fails for them (6-hour wait)
-        tak_start = _tak_started_epoch()   # the NEW start: the futile record below holds until TAK restarts again
+        tak_start = _tak_started_epoch()
         now = time.time()
         _tak_futile_update(add={n.lower(): {'t': now, 'tak_start': tak_start or 0,
                                             'back': n.lower() in reconnected} for n in not_back})
         gave_up = sorted(n for n in not_back if n.lower() in reconnected)
         if gave_up:
-            plog(f"  {tag}: {_ak_log_names(gave_up, 5)} came back from the TAK Server restart with no groups, so "
-                 f"restarting does not fix it: not restarting again for it until it has its groups "
-                 f"or TAK Server is restarted by something else")
-            detail_end = (f"; Guard Dog will not restart TAK Server again for "
+            plog(f"  {tag}: {_ak_log_names(gave_up, 5)} came back from the messaging restart with no groups, so "
+                 f"restarting messaging does not fix it: not restarting again for it until it has its groups "
+                 f"or TAK Server restarts")
+            detail_end = (f"; Guard Dog will not restart TAK's messaging again for "
                           f"{_ak_log_names(gave_up, 5)} until it has its groups or TAK Server is restarted")
         else:
             detail_end = ''
@@ -96031,10 +96348,10 @@ def _tak_groupless_escalate(plog, stuck):
 
 
 def _tak_wait_groups_back(plog, tag, names):
-    """After the groupless-client restart (TAK is up again): wait up to `_TAK_MESSAGING_BACK_WAIT_S` for
-    these users' connections to be back with their groups. Returns (one plain sentence for the log and the
-    mail, the names that are not back, those of them that are connected again with no groups: the restart
-    has not fixed them, ops #1571)."""
+    """After a messaging-only restart: wait up to `_TAK_MESSAGING_BACK_WAIT_S` for these users'
+    connections to be back with their groups. Returns (one plain sentence for the log and the mail, the
+    names that are not back, those of them that are connected again with no groups: restarting
+    messaging has not fixed them, ops #1571)."""
     t0 = time.time()
     want = {n.lower() for n in names}
     back = set()
@@ -96045,12 +96362,12 @@ def _tak_wait_groups_back(plog, tag, names):
             back = {s['cn'].lower() for s in sessions if s['groups'] and s['cn'].lower() in want}
             empty = {s['cn'].lower() for s in sessions if s['cn'].lower() in want} - back
             if want <= back:
-                msg = f"all {len(want)} client(s) were back with their groups {int(time.time() - t0)}s after TAK Server was up"
+                msg = f"all {len(want)} client(s) were back with their groups {int(time.time() - t0)}s after 8089 came up"
                 plog(f"  ✓ {tag}: {msg}")
                 return msg, set(), set()
         if time.time() - t0 >= _TAK_MESSAGING_BACK_WAIT_S:
             msg = (f"{len(want - back)} client(s) were not back with groups "
-                   f"{_TAK_MESSAGING_BACK_WAIT_S}s after TAK Server was up (they may be offline)")
+                   f"{_TAK_MESSAGING_BACK_WAIT_S}s after 8089 came up (they may be offline)")
             plog(f"  {tag}: {msg}")
             return msg, want - back, empty
         time.sleep(5)
@@ -112440,6 +112757,10 @@ def takserver_rotate_rootca():
             changed, resync_msg = _resync_ldap_credential_to_coreconfig()
             if changed:
                 log(f"  LDAP resync: {resync_msg}")
+            # ops #2254: Step 1 cleared certs/files; a two-server core needs its database root cert back
+            # before TAK starts (CoreConfig points sslRootCert at it).
+            if _ensure_db_tls_rootcert() == 'written':
+                log("  Database TLS root cert restored")
             run('systemctl restart takserver 2>&1')
             log("  TAK Server restarting...")
 
@@ -115081,21 +115402,35 @@ def _tak58_heal_md5_scram(say):
     return True
 
 
-def _tak58_run_setup_db(timeout_sec=3600):
-    """Run TAK's takserver-setup-db.sh (which runs SchemaManager). Returns exit code."""
+def _tak58_run_setup_db(timeout_sec=3600, say=None):
+    """Run TAK's takserver-setup-db.sh (which runs SchemaManager). Returns exit code.
+
+    10.5.0 T2: the script prints "Database updated" and exits 0 even when SchemaManager could
+    not run on the box's Java (ops #1816). Its output is read: a Java failure there is returned
+    as exit 1 and, with `say`, named."""
     script = '/opt/tak/db-utils/takserver-setup-db.sh'
     if not os.path.exists(script):
         return 127
+    out = ''
     if _broker_should_route() and _broker_available():
         try:
             resp = _broker_request({'op': 'tak58_setup_db', 'timeout': timeout_sec},
                                    timeout=timeout_sec + 60)
-            return int(resp.get('returncode') or (0 if resp.get('ok') else 1))
+            rc = int(resp.get('returncode') or (0 if resp.get('ok') else 1))
+            out = str(resp.get('output') or '')
         except Exception:
             return 1
-    r = subprocess.run(_sudo_wrap(['sh', script]), capture_output=True, text=True,
-                       timeout=timeout_sec)
-    return r.returncode
+    else:
+        r = subprocess.run(_sudo_wrap(['sh', script]), capture_output=True, text=True,
+                           timeout=timeout_sec)
+        rc = r.returncode
+        out = (r.stdout or '') + (r.stderr or '')
+    why = _tak_schema_output_failure(out)
+    if why:
+        if say:
+            say('✗ ' + why)
+        return rc or 1
+    return rc
 
 
 # -- 5.8 container migration: export/import between two live DB containers ---
@@ -115688,9 +116023,11 @@ def run_takserver_58_container_migration(zip_path, log=None, status=None):
             return fail('Could not read schema_version from the new database — cannot confirm '
                         'the 5.8 schema exists, so refusing to import into it.',
                         _note)
-        if sv < _TAK58_MIN_SCHEMA_VERSION:
-            return fail(f'The new database did not build the 5.8 schema (schema_version {sv}) — '
-                        f'importing data into a pre-5.8 schema would corrupt it.',
+        _need_sv = max(_TAK58_MIN_SCHEMA_VERSION, _tak_min_schema_version(zip_path))   # 10.5.0 T2
+        if sv < _need_sv:
+            return fail(f'The new database did not build the schema this TAK Server needs '
+                        f'(schema_version {sv}, needs >= {_need_sv}) — importing data into an '
+                        f'older schema would corrupt it.',
                         _note)
         _say(f'  New database: PostgreSQL {TAK_PG_MAJOR}, schema_version {sv}.')
         _tak58_container_resume_write(export_path, phase='rebuilt')
@@ -115789,19 +116126,29 @@ def _tak58_run_upgrade_db(timeout_sec=6 * 3600, log=None):
             _L('  ' + line)
         if not resp.get('ok') and resp.get('error'):
             _L('  %s' % str(resp.get('error'))[:300])
-        return int(resp.get('returncode') or (0 if resp.get('ok') else 1))
+        _rc = int(resp.get('returncode') or (0 if resp.get('ok') else 1))
+        _why = _tak_schema_output_failure(resp.get('output') or '')      # 10.5.0 T2
+        if _why:
+            _L('  ✗ ' + _why)
+            return _rc or 1
+        return _rc
     argv = _sudo_wrap(['sh', _TAK58_UPGRADE_DB_SH])
     proc = subprocess.Popen(argv, cwd='/', stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
     if proc.stdout is None:
         return 1
 
+    _seen = []
+
     def _drain():
         # No shebang + bashisms mean dash emits noise on Ubuntu while the script
-        # still works. Noise is not failure — only the exit code decides.
+        # still works. Noise is not failure — the exit code decides, and (10.5.0 T2) a
+        # schema tool that could not run on this Java, which the script hides behind exit 0.
         for line in iter(proc.stdout.readline, ''):
             if line:
                 _L('  ' + line.rstrip('\n'))
+                if _TAK_SCHEMA_JAVA_FAIL_RE.search(line):
+                    _seen.append(line)
 
     t = threading.Thread(target=_drain, daemon=True)
     t.start()
@@ -115812,7 +116159,11 @@ def _tak58_run_upgrade_db(timeout_sec=6 * 3600, log=None):
         t.join(timeout=5)
         raise
     t.join(timeout=5)
-    return proc.returncode if proc.returncode is not None else 1
+    _rc = proc.returncode if proc.returncode is not None else 1
+    if _seen:
+        _L('  ✗ ' + _tak_schema_output_failure(''.join(_seen)))
+        return _rc or 1
+    return _rc
 
 
 # ── ops #902: "service active" and "PostgreSQL 18 serving" do not say the web API came up ──
@@ -115944,6 +116295,8 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
     _status = tak58_status if status is None else status
     def _say(m):
         _log.append(m)
+    # 10.5.0 T2: the schema this package needs (100 for 5.8, 109 for 5.9), never less than 5.8's.
+    _mig_min_sv = max(_TAK58_MIN_SCHEMA_VERSION, _tak_min_schema_version(pkg_path))
 
     # What a failure leaves behind depends on how far we got. Before TAK is stopped
     # nothing changed; after the stop but before the package unpacked, the box is
@@ -116023,6 +116376,12 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
             return fail('Backup failed — refusing to migrate without one. %s'
                         % (bk.get('error') or ''))
         _say('  Backup: %s' % bk.get('snapshot_path'))
+
+        # 10.5.0 T1: the Java this package needs is the default BEFORE TAK stops and the
+        # package installs (5.9: Java 25). Failing here leaves TAK running on its old version.
+        if not _tak_ensure_java(pkg_path, _say):
+            return fail('Java is not ready for this TAK Server package. Nothing was changed '
+                        'on TAK Server; it is still running its previous version.')
 
         # 3. Stop TAK.
         _ver_before = _installed_version()
@@ -116115,15 +116474,20 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
             for _l in ((_smr.stdout or '') + (_smr.stderr or '')).strip().split('\n')[:40]:
                 if _l.strip():
                     _log.append('    %s' % _l.rstrip())
+            # 10.5.0 T2: a schema tool that could not run on this Java is a failure, whatever
+            # else it printed.
+            _why = _tak_schema_output_failure((_smr.stdout or '') + (_smr.stderr or ''))
+            if _why:
+                return fail(_why, wedged=True)
             # Ask the MANAGED instance, never the local one.
             _sv = _tak58_external_schema_version(_mig_edb)
-            if _sv is None or _sv < _TAK58_MIN_SCHEMA_VERSION:
+            if _sv is None or _sv < _mig_min_sv:
                 return fail('The 5.8 schema updates did not apply to the managed database '
                             '(schema_version %s, needed >= %d). TAK Server 5.8 must NOT be run '
                             'against a pre-5.8 schema — it will appear healthy and behave '
                             'incorrectly. See the output above.'
                             % (_sv if _sv is not None else 'unreadable',
-                               _TAK58_MIN_SCHEMA_VERSION), wedged=True)
+                               _mig_min_sv), wedged=True)
             _say('  Managed database now at schema_version %d.' % _sv)
         else:
             # Local cluster: the vendor migration. Bare, per D1.
@@ -116217,13 +116581,13 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
             # The vendor script's exit code is NOT evidence that the schema updated — it
             # exits 0 even when SchemaManager failed to authenticate. Ask the database.
             _sv = _tak58_schema_version()
-            if _sv is not None and _sv < _TAK58_MIN_SCHEMA_VERSION:
+            if _sv is not None and _sv < _mig_min_sv:
                 _say('')
-                _say('The database migrated but the 5.8 schema updates did not apply '
-                     '(schema_version %d). Repairing…' % _sv)
+                _say('The database migrated but the schema updates did not apply '
+                     '(schema_version %d, needs >= %d). Repairing…' % (_sv, _mig_min_sv))
                 _tak58_heal_md5_scram(_say)
                 _sv2 = _tak58_schema_version()
-                if _sv2 is None or _sv2 < _TAK58_MIN_SCHEMA_VERSION:
+                if _sv2 is None or _sv2 < _mig_min_sv:
                     return fail('The 5.8 schema updates could not be applied (schema_version %s). '
                                 'TAK Server 5.8 must NOT be run against a pre-5.8 schema — it will '
                                 'appear healthy and behave incorrectly. See the output above.'
@@ -116422,6 +116786,13 @@ def _tak_artifact_version(filename):
         return None
 
 
+def _tak_msg_for_release(text, label):
+    """10.5.0 T5: the 5.8 routes now also carry a 5.9 package (5.7 on PostgreSQL 15 goes to 5.9 through the
+    same guided upgrade). Their messages name "5.8"; for another release the same message names that
+    release. For 5.8 the text is returned untouched, so a 5.8 box reads what it always read."""
+    return text if (not label or label == '5.8') else text.replace('5.8', label)
+
+
 def _tak_target_version_gate(*filenames):
     """Return the STOP message if ANY artifact is >= 5.8, else None.
 
@@ -116448,25 +116819,272 @@ def _tak_target_version_gate(*filenames):
     return None
 
 
-# ── TAK Server 5.9 stop (ops #1816) ─────────────────────────────────────────
-# TAK Server 5.9 (Dec 2026) needs Java 25 and its package adds java-25 beside the Java 17 we
-# install, so its schema tool dies (class file version 69) while the installer still prints
-# "Database updated". Until the 5.9 upgrade path is built and tested, infra-TAK supports 5.8 and
-# older ONLY: a TAK Server or Federation Hub package that is 5.9 or newer is refused at every
-# place it could enter (upload, deploy, update, two-server, 5.8 migration). It reads the package
-# file NAME only and changes nothing on a box. settings['allow_tak_59'] (truthy, settings.json
-# only, no UI) lifts it on dev boxes so the 5.9 path can be built and tested.
-TAK_MAX_SUPPORTED = (5, 8)
+# ── The newest TAK Server release infra-TAK supports (ops #1816, 10.5.0 T12) ──────────────────────────
+# Support policy (AJ, Dec 5, 2026): a TAK Server release is supported only after we tested it. 5.9 (Dec
+# 2026, needs Java 25) is supported since 10.5.0: Java 25 first, the schema step read back, an opt-in
+# upgrade with a snapshot and a way back. Anything newer (6.0 and later) is refused at every place it
+# could enter (upload, deploy, update, two-server, 5.8 migration) until it is tested. It reads the package
+# file NAME only and changes nothing on a box. settings['allow_tak_59'] (truthy, settings.json only, no UI)
+# lifts it on dev boxes so a newer release can be tried.
+TAK_MAX_SUPPORTED = (5, 9)
 TAK_UNSUPPORTED_MESSAGE = (
-    'TAK Server 5.9 is not supported by infra-TAK yet. Please use TAK Server 5.8 for now '
-    '(download the newest 5.8 release from tak.gov). We are building the upgrade path to 5.9 '
-    'and will announce it when it is ready. Nothing was changed on this server.'
+    'TAK Server %s is not supported by infra-TAK yet. Please use TAK Server 5.9 or older '
+    '(download it from tak.gov). We test every TAK Server release before we support it, and will '
+    'announce it when it is ready. Nothing was changed on this server.'
 )
 FEDHUB_UNSUPPORTED_MESSAGE = (
-    'Federation Hub 5.9 is not supported by infra-TAK yet. Please use Federation Hub 5.8 for '
-    'now (download the newest 5.8 release from tak.gov). We are building the upgrade path to '
-    '5.9 and will announce it when it is ready. Nothing was changed on this server.'
+    'Federation Hub %s is not supported by infra-TAK yet. Please use Federation Hub 5.9 or older '
+    '(download it from tak.gov). We test every release before we support it, and will announce it '
+    'when it is ready. Nothing was changed on this server.'
 )
+
+
+# ── 10.5.0 T1: the Java a TAK Server release needs, installed and made the default FIRST ──
+# TAK Server 5.9 (and Federation Hub 5.9) need Java 25. Their package scripts, db scripts and
+# SchemaManager run a BARE `java`, so the box-wide default must already be 25 when the package
+# installs. Rocky 9, ops #1816: Java 17 was the default, SchemaManager.jar (class version 69) died
+# with UnsupportedClassVersionError, and the installer still printed "Database updated".
+# Java 25 is in the distro repos on every platform we support (checked Dec 7, 2026):
+# Ubuntu 22.04/24.04 openjdk-25-jdk-headless, Rocky 9 AppStream java-25-openjdk-headless
+# (x86_64 + aarch64). Java 17 is NOT removed: a rollback to 5.8 needs it.
+# 5.8 and older are unchanged: they keep the Java 17 steps the deploy paths already run.
+_TAK_JAVA25_FROM = (5, 9)
+_TAK_JAVA_PKG = {('debian', 25): 'openjdk-25-jdk-headless',
+                 ('rhel', 25): 'java-25-openjdk-headless'}
+_SYSTEM_PATH = '/usr/sbin:/usr/bin:/sbin:/bin'
+
+
+def _tak_version_tuple_of(version):
+    """(major, minor) from a tuple, a 'X.Y[-RELEASEn]' string or a package file name, else None."""
+    if isinstance(version, tuple):
+        return version if len(version) >= 2 else None
+    if not version:
+        return None
+    return _tak_artifact_version(version) or _os_upgrade_tak_version_tuple(str(version))
+
+
+def _tak_required_java(version):
+    """Java major a TAK Server / Federation Hub release needs: 25 for 5.9 and newer, else 17.
+    An unreadable version answers 17, which is what every box ran before 5.9."""
+    t = _tak_version_tuple_of(version)
+    return 25 if t and t >= _TAK_JAVA25_FROM else 17
+
+
+def _java_major_of(jbin='java'):
+    """Major version `jbin -version` reports (with the system PATH, as package scripts see it),
+    or None when it does not run."""
+    try:
+        r = subprocess.run([jbin, '-version'], capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, PATH=_SYSTEM_PATH))
+    except Exception:
+        return None
+    m = re.search(r'version "(\d+)', (r.stderr or '') + (r.stdout or ''))
+    return int(m.group(1)) if m else None
+
+
+def _java_default_major():
+    """Major of the box-wide `java` (what TAK's package scripts and SchemaManager run)."""
+    return _java_major_of('java')
+
+
+def _resolve_java_home(major):
+    """A distro OpenJDK home for this major that is really on the box and really reports it,
+    else None. Globs what exists; never builds a path and trusts it."""
+    import glob as _glob
+    for home in sorted(_glob.glob(f'/usr/lib/jvm/java-{int(major)}-openjdk*')):
+        jbin = os.path.join(home, 'bin', 'java')
+        if os.path.isfile(jbin) and _java_major_of(jbin) == int(major):
+            return home
+    return None
+
+
+def _java_registered_path(major, fam=None):
+    """The distro OpenJDK `java` registered as an alternative for this major, read unprivileged
+    (the same rule the broker's tak_java_default op applies), or ''."""
+    fam = fam or _distro_family()
+    argv = (['update-alternatives', '--list', 'java'] if fam == 'debian'
+            else ['alternatives', '--display', 'java'])
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=15,
+                           env=dict(os.environ, PATH=_SYSTEM_PATH))
+    except Exception:
+        return ''
+    pat = re.compile(r'^/usr/lib/jvm/java-%d-openjdk[^/]*/(?:jre/)?bin/java$' % int(major))
+    for line in (r.stdout or '').splitlines():
+        tok = line.strip().split(' ', 1)[0]
+        if pat.match(tok):
+            return tok
+    return ''
+
+
+def _tak_set_java_default(major):
+    """Make Java `major` (17 or 25) the box-wide default. Returns (ok, path-or-error).
+    A broker console asks the broker's narrow tak_java_default op (it picks the path itself);
+    a root console runs the same `--set` directly."""
+    if _broker_should_route() and _broker_available():
+        try:
+            resp = _broker_request({'op': 'tak_java_default', 'major': int(major)}, timeout=120)
+        except Exception as e:
+            return False, f'broker call failed: {str(e)[:200]}'
+        return bool(resp.get('ok')), str(resp.get('path') or resp.get('error') or '')
+    fam = _distro_family()
+    path = _java_registered_path(major, fam)
+    if not path:
+        return False, f'no Java {major} is registered as a java alternative'
+    alt = 'update-alternatives' if fam == 'debian' else 'alternatives'
+    try:
+        r = subprocess.run(_sudo_wrap([alt, '--set', 'java', path]),
+                           capture_output=True, text=True, timeout=60)
+    except Exception as e:
+        return False, str(e)[:200]
+    if r.returncode != 0:
+        return False, ((r.stderr or r.stdout) or '').strip()[:200]
+    return True, path
+
+
+def _tak_ensure_java(version, say, product='TAK Server'):
+    """T1: before a TAK Server / Federation Hub package installs, make sure the Java that
+    release needs is installed AND is the box-wide default. True when it is (or when the
+    release is 5.8 or older, whose Java 17 steps are unchanged); False means the caller must
+    stop BEFORE installing the package. Never raises."""
+    try:
+        need = _tak_required_java(version)
+        if need < 25:
+            return True
+        t = _tak_version_tuple_of(version)
+        label = f'{product} {t[0]}.{t[1]}' if t else product
+        fam = _distro_family()
+        cur = _java_default_major()
+        if cur == need and _resolve_java_home(need):
+            say(f"✓ Java {need} is installed and is the default ({label} needs it)")
+            return True
+        if not _resolve_java_home(need):
+            pkg = _TAK_JAVA_PKG[(fam if fam == 'debian' else 'rhel', need)]
+            say(f"Installing Java {need} ({pkg}): {label} needs it before its package installs...")
+            ok, _out = _pkg_install(pkg, log_fn=say)
+            if not ok and fam == 'debian':
+                # A box with old package lists may not know openjdk-25 yet (it came through
+                # jammy-updates / noble-updates). Refresh once and try again.
+                subprocess.run(_sudo_wrap(['apt-get', 'update']), capture_output=True,
+                               text=True, timeout=600)
+                ok, _out = _pkg_install(pkg, log_fn=say)
+            if not _resolve_java_home(need):
+                say(f"✗ Java {need} could not be installed ({pkg}). {label} cannot run without it. "
+                    f"Nothing of {product} was installed.")
+                return False
+            say(f"✓ Java {need} installed")
+        ok, detail = _tak_set_java_default(need)
+        cur = _java_default_major()
+        if cur != need:
+            say(f"✗ The box-wide java is Java {cur if cur else 'unknown'}, not {need}"
+                f"{' (' + detail + ')' if detail else ''}. {label}'s package and database scripts run "
+                f"the default java, so the install would fail. Nothing of {product} was installed.")
+            if re.search(r'denied|unknown op|not allowed', str(detail or ''), re.I):
+                # An OLD broker (a box whose console was updated but whose broker was not restarted yet)
+                # answers DENIED for the Java step it does not know (Security lead's check 1, ops #1924).
+                say("  The privilege broker on this box looks older than this console and does not know this "
+                    "step. Restart it (sudo systemctl restart takwerx-broker), then press Update again.")
+            return False
+        if ok:
+            say(f"✓ Java {need} is now the default java ({detail}). Java 17 stays installed for a "
+                f"rollback to 5.8.")
+        else:
+            # The broker (or sudo) refused the step, but the install itself already made Java 25 the
+            # default (apt registers it as the highest-priority alternative on a box in automatic mode).
+            # Say that, not the refusal text, on a line that starts with a check mark (seen on a box, ops #1924).
+            say(f"✓ Java {need} is already the default java. Java 17 stays installed for a "
+                f"rollback to 5.8.")
+        return True
+    except Exception as e:
+        say(f"✗ Could not prepare Java for {product}: {type(e).__name__}: {str(e)[:200]}")
+        return False
+
+
+def _tak_java_remote_cmd(major):
+    """Shell for a remote host (Server One, a remote Federation Hub): install distro OpenJDK
+    `major` when it is missing, make it the default java, print JAVA_DEFAULT=<java -version>.
+    `major` is an int from a fixed set; nothing caller-supplied reaches the shell."""
+    j = int(major)
+    if j not in (17, 25):
+        raise ValueError(f'unsupported Java major {major!r}')
+    return (
+        f'J={j}; '
+        'if command -v dnf >/dev/null 2>&1; then '
+        '  A=alternatives; L() { alternatives --display java 2>/dev/null; }; '
+        '  I() { sudo dnf -y install java-$J-openjdk-headless >/dev/null 2>&1; }; '
+        'else '
+        '  A=update-alternatives; L() { update-alternatives --list java 2>/dev/null; }; '
+        '  I() { sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openjdk-$J-jdk-headless >/dev/null 2>&1 '
+        '|| { sudo apt-get update -qq >/dev/null 2>&1; '
+        'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openjdk-$J-jdk-headless >/dev/null 2>&1; }; }; '
+        'fi; '
+        'P() { L | grep -oE "^/usr/lib/jvm/java-$J-openjdk[^ /]*/(jre/)?bin/java" | head -1; }; '
+        'X=$(P); [ -n "$X" ] || { I; X=$(P); }; '
+        '[ -n "$X" ] && sudo $A --set java "$X" >/dev/null 2>&1; '
+        'echo "JAVA_PATH=$X"; '
+        'echo "JAVA_DEFAULT=$(PATH=/usr/sbin:/usr/bin:/sbin:/bin java -version 2>&1 | head -1)"'
+    )
+
+
+def _tak_ensure_java_remote(host_cfg, version, say, product='TAK Server', where='Server One'):
+    """T1 for a remote host over SSH (Server One, a remote Federation Hub). Same contract as
+    _tak_ensure_java: True when ready (or 5.8 and older), False means stop before the package."""
+    need = _tak_required_java(version)
+    if need < 25:
+        return True
+    t = _tak_version_tuple_of(version)
+    label = f'{product} {t[0]}.{t[1]}' if t else product
+    say(f"Making Java {need} the default java on {where} ({label} needs it before its package installs)...")
+    try:
+        ok, out = _ssh_probe(host_cfg, _tak_java_remote_cmd(need), timeout=900)
+    except Exception as e:
+        ok, out = False, str(e)
+    # Two plain searches, not one pattern with a lazy `.*?` between them: the text comes from a remote
+    # host, and CodeQL (rightly) rates the one-pattern form as slow on a long run of repeats (PR 994).
+    jd = re.search(r'JAVA_DEFAULT=([^\n]*)', out or '')
+    m = re.search(r'version "(\d+)', jd.group(1)) if jd else None
+    got = int(m.group(1)) if m else None
+    if got == need:
+        p = re.search(r'JAVA_PATH=(\S+)', out or '')
+        say(f"✓ Java {need} is the default java on {where}" + (f" ({p.group(1)})" if p else ''))
+        return True
+    say(f"✗ {where}: the default java is {('Java %d' % got) if got else 'unreadable'}, not Java {need}. "
+        f"{label} cannot install there. Nothing of {product} was installed on {where}.")
+    for ln in (out or '').strip().splitlines()[-4:]:
+        if ln.strip():
+            say('    ' + ln.strip()[:200])
+    return False
+
+
+# ── 10.5.0 T2: the schema step tells the truth ──────────────────────────────
+# TAK's installer and its db scripts print "Database updated" and exit 0 even when SchemaManager
+# died (ops #1816: UnsupportedClassVersionError on Java 17; 2026-09-03: md5 vs scram). Two facts
+# decide instead: the schema step's own output, and the schema version the database reports.
+_TAK59_MIN_SCHEMA_VERSION = 109     # V107 signal_identity.groups, V108 .federated, V109 index
+_TAK_SCHEMA_JAVA_FAIL_RE = re.compile(
+    r'UnsupportedClassVersionError|class file version \d+(?:\.\d+)?'
+    r'|has been compiled by a more recent version of the Java Runtime')
+
+
+def _tak_min_schema_version(version):
+    """Lowest schema_version a TAK Server release runs on: 109 for 5.9+, 100 for 5.8, else 1."""
+    t = _tak_version_tuple_of(version)
+    if t and t >= _TAK_JAVA25_FROM:
+        return _TAK59_MIN_SCHEMA_VERSION
+    if t and t >= (5, 8):
+        return 100
+    return 1
+
+
+def _tak_schema_output_failure(text):
+    """A plain message when the schema step's output shows it could not run on this Java, else
+    None. Whatever else the output says ("Database updated") does not count."""
+    m = _TAK_SCHEMA_JAVA_FAIL_RE.search(text or '')
+    if not m:
+        return None
+    return (f"TAK's schema tool could not run on this box's Java ({m.group(0)}). The database "
+            f"was NOT updated, whatever the installer printed. TAK Server 5.9 needs Java 25 as "
+            f"the default java.")
 
 
 def _tak_is_fedhub_artifact(filename):
@@ -116488,7 +117106,7 @@ def _tak_unsupported_package_message(*filenames, fedhub=False):
             continue
         ver = _tak_artifact_version(fn)
         if ver and ver > TAK_MAX_SUPPORTED:
-            return (FEDHUB_UNSUPPORTED_MESSAGE if fedhub else TAK_UNSUPPORTED_MESSAGE)
+            return (FEDHUB_UNSUPPORTED_MESSAGE if fedhub else TAK_UNSUPPORTED_MESSAGE) % ('%d.%d' % ver)
     return None
 
 
@@ -116691,6 +117309,9 @@ def takserver_update():
         pass
     _is58 = any((_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM
                 for f in (_pending_zips if _tak_is_container() else _pending))
+    _lbl58 = next(('%d.%d' % v for v in (_tak_artifact_version(f) for f in
+                                          (_pending_zips if _tak_is_container() else _pending))
+                   if v and v >= TAK_GATE_BLOCK_FROM), '5.8')      # 10.5.0 T5: the release being installed
     # ops #309: a box already on 5.8 + PostgreSQL 18 has no migration to run, and the gate
     # exists only to keep the PG-15 wedge away from the plain path. Take the ordinary
     # upgrade below for it.
@@ -116737,8 +117358,8 @@ def takserver_update():
         _zips = [f for f in os.listdir(UPLOAD_DIR)
                  if f.lower().endswith('.zip') and 'docker' in f.lower()]
         if not _zips and not _resume58:
-            return jsonify({'error': 'Container 5.8 upgrade: upload the takserver-docker '
-                                     'hardened .zip bundle.'}), 400
+            return jsonify({'error': _tak_msg_for_release('Container 5.8 upgrade: upload the takserver-docker '
+                                                          'hardened .zip bundle.', _lbl58)}), 400
         _zip = (os.path.join(UPLOAD_DIR, sorted(
             _zips, key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)))[-1])
             if _zips else None)
@@ -116754,10 +117375,11 @@ def takserver_update():
                                        'the old database volume was removed. Continuing from its '
                                        'saved export — your data is not lost.'})
         return jsonify({'success': True, 'migration': True, 'container': True,
-                        'message': 'TAK Server 5.8 detected on a container deployment — '
-                                   'exporting the database, rebuilding on PostgreSQL %d, then '
-                                   'importing. The PostgreSQL 15 volume is preserved as your '
-                                   'rollback.' % TAK_PG_MAJOR})
+                        'message': _tak_msg_for_release(
+                            'TAK Server 5.8 detected on a container deployment — '
+                            'exporting the database, rebuilding on PostgreSQL %d, then '
+                            'importing. The PostgreSQL 15 volume is preserved as your '
+                            'rollback.' % TAK_PG_MAJOR, _lbl58)})
     if _is58 and not _tak_is_container():
         if upgrade_status['running']:
             return jsonify({'error': 'Update already in progress'}), 409
@@ -116783,10 +117405,11 @@ def takserver_update():
                          if 'database' in f.lower() and f.endswith(('.deb', '.rpm'))
                          and (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM), '')
             if not _core or not _dbp:
-                return jsonify({'error': 'Two-server 5.8 upgrade needs BOTH the 5.8 '
-                                         'takserver-core package for this host and the 5.8 '
-                                         'takserver-database package for Server One. Upload '
-                                         'both, then try again.'}), 400
+                return jsonify({'error': _tak_msg_for_release(
+                    'Two-server 5.8 upgrade needs BOTH the 5.8 '
+                    'takserver-core package for this host and the 5.8 '
+                    'takserver-database package for Server One. Upload '
+                    'both, then try again.', _lbl58)}), 400
             _mm = _tak_core_db_mismatch_message(_core, _dbp) or _tak_cross_minor_downgrade_message(_core, _dbp)
             if _mm:
                 return jsonify({'error': _mm}), 400
@@ -116799,13 +117422,15 @@ def takserver_update():
                              kwargs={'log': upgrade_log, 'status': upgrade_status},
                              daemon=True).start()
             return jsonify({'success': True, 'migration': True, 'two_server': True,
-                            'message': 'TAK Server 5.8 detected on a two-server deployment — '
-                                       'backing up and migrating the database on Server One '
-                                       '(%s) to PostgreSQL %d, then upgrading this core.'
-                                       % (_s1.get('host'), TAK_PG_MAJOR)})
+                            'message': _tak_msg_for_release(
+                                'TAK Server 5.8 detected on a two-server deployment — '
+                                'backing up and migrating the database on Server One '
+                                '(%s) to PostgreSQL %d, then upgrading this core.'
+                                % (_s1.get('host'), TAK_PG_MAJOR), _lbl58)})
         _pf = _tak_58_preflight()
         if not _pf.get('ready'):
-            return jsonify({'error': 'TAK Server 5.8 cannot be installed on this server yet: '
+            return jsonify({'error': _tak_msg_for_release('TAK Server 5.8 cannot be installed on this server yet: ',
+                                                          _lbl58)
                                      + '; '.join(_pf.get('blockers') or ['pre-flight failed'])}), 400
         _pkg = os.path.join(UPLOAD_DIR, sorted(
             [f for f in _pending if (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM],
@@ -116816,9 +117441,10 @@ def takserver_update():
                          args=(_pkg,), kwargs={'log': upgrade_log, 'status': upgrade_status},
                          daemon=True).start()
         return jsonify({'success': True, 'migration': True,
-                        'message': 'TAK Server 5.8 detected — running the guided upgrade '
-                                   '(backup, install, database migration to PostgreSQL '
-                                   '%d, restart) as one operation.' % TAK_PG_MAJOR})
+                        'message': _tak_msg_for_release(
+                            'TAK Server 5.8 detected — running the guided upgrade '
+                            '(backup, install, database migration to PostgreSQL '
+                            '%d, restart) as one operation.' % TAK_PG_MAJOR, _lbl58)})
     # v10.0.1: a container box must NEVER take the .deb/dpkg/apt upgrade path — it does not
     # upgrade the image and litters the host. Run the data-preserving container upgrade instead:
     # rebuild the image from the new takserver-docker-*.zip while KEEPING the DB volume + certs.
@@ -117614,6 +118240,464 @@ def _tak_downgrade_needs_dump(pkg_filename, snap_result):
             "Fix the database backup first (see the snapshot log), then run the update again.")
 
 
+# ── 10.5.0 T7 / T9 / T10: the TAK Server 5.9 card (upgrade, repair, roll back) ──────────────────────
+# TAK Server 5.9 is OPT-IN. Nothing here runs by itself: Update Now never pulls 5.9, and the card only
+# shows when an operator has uploaded a 5.9 package (upgrade), when a box on 5.9 is not set up right
+# (repair, T10: a box someone moved to 5.9 by hand, Java 17 still the default or a half-run schema step),
+# or when the box was upgraded here and the snapshot taken before is still there (roll back).
+# The upgrade itself is the ordinary update (snapshot first, Java 25 before the package, the schema
+# read back, T1/T2/T5): this card adds the plain-words list of what it will do, the plugin warning and the
+# way back. Everything here is @login_required and asks the admin password again.
+_TAK59 = (5, 9)
+_TAK59_OLDEST_UPGRADE = (5, 6)          # support policy (AJ, Dec 5, 2026): 5.6 to 5.9
+
+
+def _tak59_systemctl(action):
+    """`systemctl <action> takserver` on a NATIVE box (repair and roll back never run on Docker), as an argv
+    through the privilege broker: no shell."""
+    if action == 'stop':
+        return subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True, text=True, timeout=180)
+    if action == 'restart':
+        return subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, text=True, timeout=180)
+    raise ValueError('unsupported action: %r' % (action,))
+
+
+def _tak59_stop_lifted():
+    """The 5.9 stop is lifted (T12 raises TAK_MAX_SUPPORTED) or this is a dev box with allow_tak_59."""
+    try:
+        return TAK_MAX_SUPPORTED >= _TAK59 or bool(load_settings().get('allow_tak_59'))
+    except Exception:
+        return False
+
+
+def _tak59_problems(installed, java_default, java_running, pinned, schema):
+    """[(code, plain words)] wrong with a box that has the TAK Server 5.9 package. [] = set up right.
+    Pure: every fact is passed in, None means "could not be read" and is never called a problem."""
+    if not installed or tuple(installed) < _TAK59:
+        return []
+    out = []
+    if java_default is not None and java_default != 25:
+        out.append(('java_default', f"The box's default Java is {java_default}. TAK Server 5.9 needs Java 25."))
+    if pinned is not None and pinned != 25:
+        out.append(('pin', f"TAK Server's start file (setenv.sh) pins Java {pinned}. 5.9 needs Java 25."))
+    if java_running is not None and java_running != 25:
+        out.append(('java_running', f"TAK Server is running on Java {java_running}. It needs Java 25 (restart it after the fix)."))
+    need = _tak_min_schema_version('%d.%d' % _TAK59)
+    if schema is not None and schema < need:
+        out.append(('schema', f"The database is on schema {schema}. TAK Server 5.9 needs {need}, so its database step did not finish."))
+    return out
+
+
+def _tak59_staged():
+    """([5.9+ package names], [older 5.6 to 5.8 package names]) in the uploads folder, for this host's kind."""
+    ext = ('.zip',) if _tak_is_container() else ('.deb', '.rpm')
+    new, old = [], []
+    try:
+        names = sorted(os.listdir(UPLOAD_DIR))
+    except OSError:
+        return new, old
+    for f in names:
+        if not f.lower().endswith(ext) or _tak_is_fedhub_artifact(f):
+            continue
+        if _tak_is_container() and 'docker' not in f.lower():
+            continue
+        v = _tak_artifact_version(f)
+        if not v:
+            continue
+        if v >= _TAK59:
+            new.append(f)
+        elif v >= _TAK59_OLDEST_UPGRADE:
+            old.append(f)
+    return new, old
+
+
+def _tak59_install_pick():
+    """The file the ordinary Update installs on a one-server native box: the newest upload that is not a core or
+    database package (the same pick as `takserver_update`). None when there is none."""
+    try:
+        names = [f for f in os.listdir(UPLOAD_DIR)
+                 if f.lower().endswith(('.deb', '.rpm')) and '-core' not in f.lower() and '-database' not in f.lower()]
+        names.sort(key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True)
+    except OSError:
+        return None
+    return names[0] if names else None
+
+
+def _tak59_two_server_pick():
+    """(core, database) file names the ordinary two-server Update installs: the newest core file and the newest
+    database file by upload time, as `takserver_update` picks them. (None, None) when either is missing."""
+    try:
+        ext = '.rpm' if (_distro_family() == 'rhel' or load_settings().get('pkg_mgr') == 'dnf') else '.deb'
+        names = [f for f in os.listdir(UPLOAD_DIR) if f.endswith(ext)]
+        names.sort(key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True)
+    except OSError:
+        return None, None
+    return (next((f for f in names if 'core' in f.lower()), None),
+            next((f for f in names if 'database' in f.lower()), None))
+
+
+def _tak59_plugin_jars():
+    """File names of the server plugin jars installed in /opt/tak/lib (T9). [] when none or unreadable."""
+    try:
+        if not os.path.isdir(TAK_LIB_DIR):
+            return []
+        # A plain read, not `ls` through the root broker: /opt/tak/lib is readable by the console on every layout
+        # (native 755, Docker bundle 775), and `ls` is not on the broker's allow-list, so each card draw left a
+        # WOULD-DENY in the audit log that holds broker enforcement off for 72 h (found on boxes, ops #1924).
+        return sorted(fn for fn in os.listdir(TAK_LIB_DIR) if fn.endswith('.jar'))
+    except Exception:
+        return []
+
+
+def _tak59_java_facts():
+    """What a native box's Java looks like now: default, pinned in setenv.sh, running. Each None when unread."""
+    def _major_of(v):
+        m = re.match(r'\s*(\d+)', v or '')
+        return int(m.group(1)) if m else None
+    try:
+        cur = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else ''
+        if isinstance(cur, (bytes, bytearray)):
+            cur = cur.decode('utf-8', 'replace')
+    except Exception:
+        cur = ''
+    try:
+        running = _major_of(_running_tak_jvm_version())
+    except Exception:
+        running = None
+    return {'default': _java_default_major(), 'pinned': _tak_pinned_major_in(cur or ''), 'running': running}
+
+
+def _tak59_rollback_target(installed_mm, older_staged):
+    """The newest pre-upgrade snapshot taken on an older release, with its database dump, and the staged package
+    of that same release. None when there is no complete way back."""
+    try:
+        snaps = sorted((sn for sn in (load_settings().get('tak_snapshots') or [])
+                        if sn.get('source') == 'pre-upgrade'), key=lambda x: x.get('taken_at', ''), reverse=True)
+    except Exception:
+        return None
+    for sn in snaps:
+        snap_mm = _tak_artifact_version('takserver_' + str(sn.get('tak_version') or ''))
+        if not snap_mm or snap_mm >= _TAK59 or snap_mm < _TAK59_OLDEST_UPGRADE or not sn.get('db_dump'):
+            continue
+        same_series = [f for f in older_staged if _tak_artifact_version(f) == snap_mm]
+        # The release the snapshot was taken on wins ("5.8-RELEASE84" and not the "5.8-RELEASE104" file that
+        # sorts first by name; seen on a box that held both, fi-20261208-220638). Else any file of that series.
+        tv = str(sn.get('tak_version') or '')
+        pkg = next((f for f in same_series if tv and re.search(re.escape(tv) + r'(?!\d)', f)), None) \
+            or (same_series[0] if same_series else None)
+        if pkg:
+            return {'label': sn.get('label'), 'taken_at': sn.get('taken_at'), 'from': str(sn.get('tak_version')),
+                    'package': pkg}
+    return None
+
+
+def _tak59_page_state():
+    """The facts the 5.9 card shows, or None when the page shows no card. Never raises."""
+    try:
+        if not os.path.exists('/opt/tak/CoreConfig.xml'):
+            return None
+        inst = _tak_artifact_version('takserver_' + (_get_takserver_version_info().get('version') or ''))
+        if not inst:
+            return None
+        container = _tak_is_container()
+        cfg = _get_tak_deployment_config(load_settings()) or {}
+        two = cfg.get('mode') == 'two_server'
+        remote_db = cfg.get('mode') in ('two_server', 'external_db')
+        new, old = _tak59_staged()
+        st = {'installed': '%d.%d' % inst, 'container': container, 'two_server': two, 'kind': None,
+              'staged': None, 'will': [], 'problems': [], 'warnings': [], 'rollback': None}
+        if inst >= _TAK59:
+            if not container:
+                f = _tak59_java_facts()
+                schema = None if remote_db else _tak58_schema_version()
+                st['problems'] = [t for _c, t in _tak59_problems(inst, f['default'], f['running'], f['pinned'], schema)]
+            st['rollback'] = None if (container or two) else _tak59_rollback_target(inst, old)
+            st['kind'] = 'repair' if st['problems'] else ('rollback' if st['rollback'] else None)
+            return st if st['kind'] else None
+        if not new or not _tak59_stop_lifted() or inst < _TAK59_OLDEST_UPGRADE:
+            return None
+        if not container and not two:
+            # A one-server box installs ONE package, the newest that is not core or database. Only core and
+            # database 5.9 files, or an older single package uploaded after the 5.9 one, would make the button
+            # install the old package again and call it done (seen on a 5.8 box, fi-20261208-220630).
+            pick = _tak59_install_pick()
+            pick_v = _tak_artifact_version(pick) if pick else None
+            if not pick_v or pick_v < _TAK59:
+                return None
+            new = [pick]
+        elif not container and two:
+            # A two-server pair installs the newest core file AND the newest database file. Both must be 5.9 and of
+            # one release, else the button refuses (a lone core or database 5.9 file) or installs the old pair again
+            # and says "complete" (the 5.8 pair uploaded after the 5.9 pair; seen on a pair, fi-20261209-093157).
+            core, db = _tak59_two_server_pick()
+            c_v, d_v = (_tak_artifact_version(core) if core else None), (_tak_artifact_version(db) if db else None)
+            if not c_v or not d_v or c_v < _TAK59 or d_v < _TAK59 or _tak_release_key(core) != _tak_release_key(db):
+                return None
+            new = [core]
+        st['kind'] = 'upgrade'
+        st['staged'] = new[-1]
+        pg15 = inst < TAK_GATE_BLOCK_FROM
+        st['will'] = [
+            'Save a snapshot of your settings, certificates and database first. If the snapshot fails, nothing is changed.',
+            'Install Java 25 and make it the default. Java 17 stays installed.',
+            ('Move the database from PostgreSQL 15 to 18 (as the 5.8 upgrade does), then install TAK Server 5.9 and update the database to schema 109.'
+             if pg15 else 'Install TAK Server 5.9 and update the database to schema 109. TAK Server 5.8 and older cannot read it.'),
+            'TAK Server is down while this runs. Do not stop it halfway.',
+            'To go back: keep the %d.%d package file. Roll back restores the snapshot, Java 17 and that package.' % inst,
+        ]
+        if container:
+            st['will'][1] = "The TAK Server 5.9 image carries its own Java 25. Nothing is installed on the host."
+            st['will'][4] = 'Roll back for a Docker install is the snapshot only; keep the older bundle and your database volume.'
+        if two:
+            st['will'][3:3] = ['Two-server pair: this core is updated first, then the database on Server One over SSH. Java 25 is installed on both.']
+            st['will'][-1] = ('Roll back for a two-server pair is the snapshot only: keep both older package files. '
+                              'The Roll back button is for a single server.')
+        jars = [] if container else _tak59_plugin_jars()
+        if jars:
+            st['warnings'].append(
+                'Server plugins installed: %s. TAK Server 5.9 changed the plugin interface (two methods were removed). A simple '
+                'sender plugin built for 5.8 loaded and ran on 5.9 in our test, but check each plugin after the upgrade and ask '
+                'its author for a 5.9 build if one does not start. Roll back puts 5.8 and the plugins back.'
+                % ', '.join(jars[:6]))
+        return st
+    except Exception:
+        return None
+
+
+def run_takserver_59_repair():
+    """T10: set a box that has the 5.9 package right: Java 25 as the default, the pin, the database schema, a restart.
+    Snapshot first (abort when it fails), never touches a box that is already right."""
+    def ulog(msg):
+        entry = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
+        upgrade_log.append(entry)
+        print(entry, flush=True)
+
+    def done(ok):
+        upgrade_status.update({'running': False, 'complete': bool(ok), 'error': not ok})
+    try:
+        ulog("=" * 50)
+        ulog("TAK Server 5.9 repair")
+        ulog("=" * 50)
+        inst = _tak_artifact_version('takserver_' + (_get_takserver_version_info().get('version') or ''))
+        if not inst or inst < _TAK59:
+            ulog("TAK Server 5.9 is not installed here. Nothing to repair.")
+            return done(False)
+        cfg = _get_tak_deployment_config(load_settings()) or {}
+        remote_db = cfg.get('mode') in ('two_server', 'external_db')
+        f = _tak59_java_facts()
+        schema = None if remote_db else _tak58_schema_version()
+        problems = _tak59_problems(inst, f['default'], f['running'], f['pinned'], schema)
+        if not problems:
+            ulog("✓ Java and the database are already set up right. Nothing changed.")
+            return done(True)
+        for _c, text in problems:
+            ulog("  • " + text)
+        label = f"pre-repair-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+        ulog(f"Taking a snapshot first [{label}]…")
+        ok, res = _tak_snapshot(label, ulog)
+        if not ok:
+            ulog(f"✗ The snapshot failed, so nothing was changed. Detail: {res}")
+            return done(False)
+        try:
+            _s = load_settings()
+            for sn in (_s.get('tak_snapshots') or []):
+                if sn.get('label') == label:
+                    sn['source'] = 'pre-repair'
+            save_settings(_s)
+        except Exception:
+            pass
+        if not _tak_ensure_java('%d.%d' % inst, ulog):
+            ulog("✗ Java 25 is not ready. Nothing else was changed.")
+            return done(False)
+        need = _tak_min_schema_version('%d.%d' % _TAK59)
+        if schema is not None and schema < need:
+            ulog("Stopping TAK Server before its database step…")
+            _tak59_systemctl('stop')
+            rc = _tak58_run_setup_db(say=ulog)
+            sv = _tak58_schema_version()
+            if sv is None or sv < need:
+                ulog(f"✗ The database is still on schema {sv if sv is not None else 'unreadable'} "
+                     f"(setup exit {rc}); 5.9 needs {need}. TAK Server stays stopped. Snapshot [{label}] is in Snapshots & Recovery.")
+                return done(False)
+            ulog(f"✓ Database schema updated (schema_version {sv}).")
+        try:
+            _pin_takserver_jvm(ulog, version='%d.%d' % inst)
+        except Exception as e:
+            ulog(f"⚠ JVM pin skipped: {e}")
+        ulog("Restarting TAK Server…")
+        _tak59_systemctl('restart')
+        major = None
+        for _ in range(60):                       # up to about 10 minutes: TAK takes minutes to come up
+            time.sleep(10)
+            fr = _tak59_java_facts()
+            major = fr['running']
+            if major is not None:
+                break
+        if major != 25:
+            ulog(f"✗ TAK Server is not running on Java 25 yet (running: {major if major is not None else 'not started'}). "
+                 "Check the TAK Server page again in a few minutes.")
+            return done(False)
+        ulog("✓ TAK Server is running on Java 25.")
+        ulog("TAK Server 5.9 repair complete.")
+        done(True)
+    except Exception as e:
+        ulog("Error: " + str(e))
+        done(False)
+
+
+def _tak_ensure_java_major(major, say):
+    """Make Java `major` (17) installed and the box-wide default; read it back. The way back from 5.9."""
+    try:
+        fam = _distro_family()
+        if _java_default_major() == major and _resolve_java_home(major):
+            say(f"✓ Java {major} is installed and is the default")
+            return True
+        if not _resolve_java_home(major):
+            pkg = 'openjdk-%d-jdk-headless' % major if fam == 'debian' else 'java-%d-openjdk-headless' % major
+            say(f"Installing Java {major} ({pkg})…")
+            _pkg_install(pkg, log_fn=say)
+        if not _resolve_java_home(major):
+            say(f"✗ Java {major} could not be installed.")
+            return False
+        ok, detail = _tak_set_java_default(major)
+        if not ok:
+            say(f"✗ Could not make Java {major} the default: {detail}")
+            if re.search(r'denied|unknown op|not allowed', str(detail or ''), re.I):
+                # Same case as the update: a console updated before its broker restarted (seen on a box, ops #1924).
+                say("  The privilege broker on this box looks older than this console and does not know this "
+                    "step. Restart it (sudo systemctl restart takwerx-broker), then press Roll back again.")
+            return False
+        got = _java_default_major()
+        say((f"✓ Java {major} is the default" if got == major else f"✗ The default java is {got}, not {major}"))
+        return got == major
+    except Exception as e:
+        say(f"✗ Java {major}: {str(e)[:160]}")
+        return False
+
+
+def run_takserver_59_rollback(label, pkg_name):
+    """T7: put a single native server back on the release it had before the upgrade: Java 17, the older package,
+    then the pre-upgrade snapshot (settings, certificates, database). Logs into the rollback log."""
+    def plog(m):
+        entry = f"[{datetime.now().strftime('%H:%M:%S')}] {m}"
+        _rollback_log.append(entry)
+        print(entry, flush=True)
+    global _rollback_status
+    try:
+        plog("TAK Server 5.9 roll back")
+        pkg_path = os.path.join(UPLOAD_DIR, pkg_name)
+        want = _tak_artifact_version(pkg_name)
+        if not want or want >= _TAK59 or not os.path.isfile(pkg_path):
+            plog("✗ The older package is not in the uploads list. Nothing was changed.")
+            _rollback_status = {'running': False, 'complete': False, 'error': True}
+            return
+        if not _tak_ensure_java_major(17, plog):
+            plog("✗ Java 17 is not ready. Nothing was changed.")
+            _rollback_status = {'running': False, 'complete': False, 'error': True}
+            return
+        plog("Stopping TAK Server…")
+        _tak59_systemctl('stop')
+        plog(f"Installing the older package {pkg_name}…")
+        ok = _tak59_install_older_package(pkg_path, plog)
+        if not ok:
+            plog("✗ The older package did not install. The snapshot is untouched; TAK Server is stopped.")
+            _rollback_status = {'running': False, 'complete': False, 'error': True}
+            return
+        try:
+            _pin_takserver_jvm(plog, version='%d.%d' % want)
+        except Exception as e:
+            plog(f"⚠ JVM pin skipped: {e}")
+        ok, err = _tak_rollback(label, plog)
+        if not ok:
+            plog(f"✗ Restoring the snapshot failed: {err}")
+            _rollback_status = {'running': False, 'complete': False, 'error': True}
+            return
+        plog("TAK Server %d.%d is back, with the data from the snapshot." % want)
+        _rollback_status = {'running': False, 'complete': True, 'error': False}
+    except Exception as e:
+        plog("Error: " + str(e))
+        _rollback_status = {'running': False, 'complete': False, 'error': True}
+
+
+def _tak59_install_older_package(pkg_path, plog):
+    """Install an OLDER TAK Server package over the newer one (native deb or rpm). True when rpm/dpkg then
+    report the older version."""
+    name = os.path.basename(pkg_path)
+    want = _tak_artifact_version(name)
+    if _distro_family() == 'rhel':
+        cmd = ['dnf', 'downgrade', '-y', pkg_path, '--setopt=clean_requirements_on_remove=false']
+    else:
+        cmd = ['apt-get', 'install', '-y', '--allow-downgrades', pkg_path]
+    try:
+        # TAKWERX_BROKER_TIMEOUT: a package install can run past the broker's 600 s default (ops #160).
+        r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=3600,
+                           env=dict(os.environ, DEBIAN_FRONTEND='noninteractive', NEEDRESTART_MODE='l',
+                                    TAKWERX_BROKER_TIMEOUT='3600'))
+    except Exception as e:
+        plog(f"  {str(e)[:160]}")
+        return False
+    for ln in ((r.stdout or '') + (r.stderr or '')).strip().splitlines()[-10:]:
+        plog('    ' + ln[:170])
+    now = _tak_artifact_version('takserver_' + (_get_takserver_version_info().get('version') or ''))
+    return bool(now and want and now == want)
+
+
+@app.route('/api/takserver/59-upgrade', methods=['POST'])
+@login_required
+def takserver_59_upgrade():
+    """The Upgrade-to-5.9 button: the admin password again, then the ordinary update (snapshot first, Java 25
+    before the package, the schema read back), on the 5.9 package that is uploaded."""
+    gate = _require_admin_password()
+    if gate is not None:
+        return gate
+    st = _tak59_page_state()
+    if not st or st.get('kind') != 'upgrade':
+        return jsonify({'error': 'Nothing to upgrade: upload a TAK Server 5.9 package first, on a server running 5.6, 5.7 or 5.8.'}), 400
+    if upgrade_status.get('running'):
+        return jsonify({'error': 'Update already in progress'}), 409
+    # Dispatch to the registered view (not a direct call by name): the one Update route stays the only
+    # entry point that starts an update, so everything it checks, this checks too.
+    return app.view_functions['takserver_update']()
+
+
+@app.route('/api/takserver/59-repair', methods=['POST'])
+@login_required
+def takserver_59_repair():
+    gate = _require_admin_password()
+    if gate is not None:
+        return gate
+    st = _tak59_page_state()
+    if not st or st.get('kind') != 'repair':
+        return jsonify({'error': 'This server is already set up right for TAK Server 5.9.'}), 400
+    if upgrade_status.get('running'):
+        return jsonify({'error': 'Update already in progress'}), 409
+    upgrade_log.clear()
+    upgrade_status.update({'running': True, 'complete': False, 'error': False})
+    threading.Thread(target=_tak_update_job('5.9 repair', run_takserver_59_repair, upgrade_log, upgrade_status),
+                     daemon=True).start()
+    return jsonify({'success': True})
+
+
+@app.route('/api/takserver/59-rollback', methods=['POST'])
+@login_required
+def takserver_59_rollback():
+    """Roll a single native server back from 5.9: the older package that is uploaded and the snapshot taken before the upgrade."""
+    global _rollback_status, _rollback_log
+    gate = _require_admin_password()
+    if gate is not None:
+        return gate
+    if _rollback_status.get('running'):
+        return jsonify({'error': 'Rollback already running'}), 409
+    st = _tak59_page_state()
+    rb = (st or {}).get('rollback')
+    if not rb:
+        return jsonify({'error': 'There is no way back from here: it needs the snapshot taken before the upgrade and the older package in the uploads list.'}), 400
+    _rollback_log = []
+    _rollback_status = {'running': True, 'complete': False, 'error': False}
+    threading.Thread(target=run_takserver_59_rollback, args=(rb['label'], rb['package']), daemon=True).start()
+    return jsonify({'success': True, 'label': rb['label']})
+
+
 def _tak_snapshot(label, plog=None):
     """Create a TAK Server snapshot at /opt/tak/snapshots/<label>/.
 
@@ -118388,12 +119472,12 @@ def _tak_rollback(label, plog=None):
             plog(f"  rollback: cot database restored (schema_version {_sv})")
             _inst = _tak_artifact_version('takserver_' + (_get_takserver_version_info().get('version') or ''))
             if (not _tak_is_container() and _inst and _inst >= TAK_GATE_BLOCK_FROM
-                    and _sv < _TAK58_MIN_SCHEMA_VERSION):
+                    and _sv < _tak_min_schema_version(_inst)):
                 plog(f"  rollback: this snapshot predates TAK Server {_inst[0]}.{_inst[1]} — applying "
                      "its schema updates (TAK's takserver-setup-db.sh)…")
-                _rc = _tak58_run_setup_db()
+                _rc = _tak58_run_setup_db(say=plog)
                 _sv2 = _tak58_schema_version()
-                if _sv2 is None or _sv2 < _TAK58_MIN_SCHEMA_VERSION:
+                if _sv2 is None or _sv2 < _tak_min_schema_version(_inst):
                     _db_err = (f"the TAK Server {_inst[0]}.{_inst[1]} schema updates did not apply "
                                f"(setup exit {_rc}, schema_version {_sv2 if _sv2 is not None else 'unreadable'})")
                 else:
@@ -120117,9 +121201,16 @@ def run_takserver_upgrade(pkg_path):
             ulog(f"✗ {_dg_msg}")
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
             return
+        # 10.5.0 T1: the Java this package needs (5.9: Java 25) is the default before dpkg runs it.
+        if not _tak_ensure_java(pkg_name, ulog):
+            ulog("✗ Java is not ready for this TAK Server package. Nothing was installed; TAK "
+                 "Server is unchanged.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
 
         wait_for_unattended_upgrade_worker(ulog, upgrade_log)
         wait_for_apt_lock(ulog, upgrade_log)
+        _schema_log_from = len(upgrade_log)          # 10.5.0 T2: what the package prints from here
         dpkg_result = _tak_upgrade_dpkg_configure_a(ulog, upgrade_log, pkg_path=pkg_path)
         if not dpkg_result:
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
@@ -120141,6 +121232,35 @@ def run_takserver_upgrade(pkg_path):
                 ulog("Update failed (exit " + str(rc) + ")")
                 upgrade_status.update({'running': False, 'complete': False, 'error': True})
                 return
+        # 10.5.0 T2: the package prints "Database updated" and exits 0 even when its schema step
+        # could not run on this Java. Read what it printed, and ask the database.
+        _pkg_text = '\n'.join(str(x) for x in upgrade_log[_schema_log_from:])
+        _why = _tak_schema_output_failure(_pkg_text)
+        _need_sv = _tak_min_schema_version(pkg_name)
+        _sv_now = _tak58_schema_version() if _need_sv > 1 else None
+        _catch_failed = False
+        # ops #2423: a box that moved from PostgreSQL 15 to 18 still has the 15 binaries. The 5.9
+        # package sees them, skips its own database setup ("A pg15 install has been detected") and
+        # leaves the schema on 106. Run TAK's setup ourselves, on the 18 cluster only, then read the
+        # schema again. 5.8 and older ask for nothing here (_need_sv <= 100).
+        _pg15_skip = bool(_TAK_PG15_SKIP_RE.search(_pkg_text))
+        if (not _why and _need_sv > 100
+                and (_pg15_skip or _sv_now is None or _sv_now < _need_sv)):
+            if _pg15_skip:
+                ulog("  The package skipped its database setup because PostgreSQL 15 files are still "
+                     "on this box. Finishing the database update here.")
+            _catch_failed = not _tak_local_schema_catchup(pkg_name, ulog)
+            _sv_now = _tak58_schema_version()
+        if _why or _catch_failed or (_sv_now is not None and _sv_now < _need_sv):
+            ulog("✗ " + (_why or (f"The database is on schema_version {_sv_now}; this TAK Server "
+                                  f"needs >= {_need_sv}. The schema update did not apply."
+                                  if _sv_now is not None else
+                                  "The database schema could not be read or updated; this TAK Server "
+                                  f"needs schema_version >= {_need_sv}.")))
+            ulog("  The update is NOT complete. Fix the cause above and run Update again, or roll "
+                 "back from the pre-upgrade snapshot.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
         ne_changed, ne_msg = _sanitize_coreconfig_name_entries()
         if ne_changed:
             ulog(f"NameEntry fix: {ne_msg}")
@@ -120163,6 +121283,10 @@ def run_takserver_upgrade(pkg_path):
                 ulog(f"⚠ Could not restore heap settings: {e}")
         if cm_backup:
             _carry_cert_metadata('/opt/tak', '/opt/tak', ulog, old_text=cm_backup)
+        # 10.5.0 T3: a 5.9 package replaces /opt/tak/setenv.sh and our JVM pin with it. Pin Java 25 again before
+        # TAK restarts, so a Java a later package installs cannot move TAK off 25. 5.8 and older: unchanged.
+        if _tak_required_java(pkg_name) >= 25:
+            _tak_deploy_pin_jvm(pkg_path, ulog)
         ulog("Restarting TAK Server...")
         subprocess.run(_tak_systemctl('restart'), shell=True, capture_output=True, text=True, timeout=90)  # v10.0.1: container-aware
         if _get_authentik_env_content(settings):
@@ -120205,6 +121329,76 @@ def _tak_rpm_installed_matches(rpm_path, name='takserver'):
     if want and 'is not installed' in ((h.stdout or '') + (h.stderr or '')):
         return False, want, ''          # rpm answered: the package is not there
     return None, want, have
+
+
+_TAK_PG15_SKIP_RE = re.compile(r'pg15 install has been detected', re.I)
+
+
+def _tak_setup_db_guard(say):
+    """ops #2423: True only when it is safe to run TAK's takserver-setup-db.sh on THIS box.
+
+    That script rewrites postgresql.conf and pg_hba.conf of whatever cluster answers on port 5432
+    and restarts PostgreSQL. So it runs only on a box whose own database is the PostgreSQL 18
+    cluster, with the martiuser role and the cot database in it. A remote or split database, a
+    live PostgreSQL 15 cluster, a box with no cluster that answers, or a cluster without the
+    TAK role and database all return False with the reason said. Nothing is changed then."""
+    try:
+        host = _tak_db_host_from_coreconfig()
+        if _tak_db_is_remote(host):
+            say(f"  TAK Server's database is on another machine ({host}). The update does not run "
+                f"database setup on this box for it.")
+            return False
+        st = _tak_deploy_local_db_state()
+    except Exception as e:
+        say(f"  Could not ask the local PostgreSQL about TAK Server's database ({str(e)[:120]}).")
+        return False
+    if st is None:
+        say("  No PostgreSQL cluster answers on port 5432 on this box, so the update does not run "
+            "database setup.")
+        return False
+    major, has_role, has_db = st
+    if major != TAK_PG_MAJOR:
+        say(f"  Port 5432 is PostgreSQL {major}, not {TAK_PG_MAJOR}. The update does not run TAK's "
+            f"database setup against that cluster (it would rewrite its configuration).")
+        return False
+    if not (has_role and has_db):
+        say("  The PostgreSQL 18 cluster has no martiuser role or no cot database. The update does "
+            "not run database setup on it.")
+        return False
+    return True
+
+
+def _tak_local_schema_catchup(pkg_name, say):
+    """10.5.0 T5 (open question 1): after a native update, make sure a LOCAL database really is on
+    the schema this package needs. Returns True when it is (or nothing is asked of it), False with
+    the reason said when it is not.
+
+    Only a release that needs more than the 5.8 floor is judged (5.9: schema 109); 5.8 and older
+    return True without a single query, so their updates do exactly what they did before.
+    The .deb postinst runs TAK's schema step on an upgrade; the rpm may not. When the database is
+    below the floor after the package installed, run TAK's own takserver-setup-db.sh once (on the
+    Java T1 made the default), then read the schema version back. A database that still answers
+    below the floor, or not at all, is a failed update: the caller stops before it restarts TAK."""
+    need = _tak_min_schema_version(pkg_name)
+    if need <= 100:
+        return True
+    sv = _tak58_schema_version()
+    if sv is not None and sv >= need:
+        say(f"\u2713 Database schema is current (schema_version {sv}).")
+        return True
+    say(f"  The database is on schema_version {sv if sv is not None else 'unreadable'}; this TAK Server "
+        f"needs >= {need}.")
+    if not _tak_setup_db_guard(say):
+        return False
+    say("  Running TAK's database setup (takserver-setup-db.sh)\u2026")
+    rc = _tak58_run_setup_db(say=say)
+    sv2 = _tak58_schema_version()
+    if sv2 is not None and sv2 >= need:
+        say(f"\u2713 Database schema updated (schema_version {sv2}).")
+        return True
+    say(f"\u2717 The schema update did not apply (setup exit {rc}, schema_version "
+        f"{sv2 if sv2 is not None else 'unreadable'}, needs >= {need}).")
+    return False
 
 
 def run_takserver_upgrade_rhel(rpm_path, external_db=None):
@@ -120260,6 +121454,11 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         if _dg_msg:
             ulog(f"✗ {_dg_msg}")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+        # 10.5.0 T1: the Java this package needs (5.9: Java 25) is the default before dnf runs it.
+        if not _tak_ensure_java(pkg_name, ulog):
+            ulog("✗ Java is not ready for this TAK Server package. Nothing was installed; TAK "
+                 "Server is unchanged.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # Ensure the build repo + postgres module state the guide requires (idempotent on an
         # already-installed box; powertools/CRB on Rocky, codeready-builder on RHEL).
@@ -120271,6 +121470,7 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         # deps when swapping the takserver rpm. NEVER use --allowerasing here (it would let dnf
         # erase the DB to resolve a conflict).
         ulog(""); ulog("Installing upgrade package: " + pkg_name)
+        _schema_log_from = len(upgrade_log)          # 10.5.0 T2: what the package prints from here
         rc(f'dnf install -y {shlex.quote(rpm_path)} --setopt=clean_requirements_on_remove=false 2>&1', "Upgrading via dnf (guide §5.2.1)...")
         _dnf_ok = bool(_rc_last['ok'])
         if not os.path.exists('/opt/tak'):
@@ -120296,6 +121496,18 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
                  "continuing because dnf reported success.")
         elif not _dnf_ok:
             ulog("  The package manager exited non-zero, but rpm -q confirms the package is installed — continuing.")
+        # 10.5.0 T2: a schema tool in the package scripts that could not run on this Java.
+        _why = _tak_schema_output_failure('\n'.join(str(x) for x in upgrade_log[_schema_log_from:]))
+        if _why:
+            ulog("✗ " + _why)
+            ulog("  The update is NOT complete and TAK Server was not restarted. Fix the cause and "
+                 f"run Update again, or roll back from the pre-upgrade snapshot [{snap_label}].")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+        # 10.5.0 T5: a local database must be on the schema this package needs before TAK restarts.
+        if not external_db and not _tak_local_schema_catchup(pkg_name, ulog):
+            ulog("  The update is NOT complete and TAK Server was not restarted. Run Update again, or "
+                 f"roll back from the pre-upgrade snapshot [{snap_label}].")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # SELinux: the rpm ships apply-selinux.sh — re-apply under enforcing (postinst may reset it).
         _enf = subprocess.run('getenforce 2>/dev/null', shell=True, capture_output=True, text=True).stdout.strip()
@@ -120324,10 +121536,24 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
             _smo = (_sm.stdout or '') + (_sm.stderr or '')
             for _ln in _smo.strip().split('\n')[-12:]:
                 if _ln.strip(): upgrade_log.append("  " + _ln)
+            # 10.5.0 T2: a schema tool that could not run on this Java, or a database below the
+            # schema this package needs, is a failed update whatever SchemaManager printed.
+            _why = _tak_schema_output_failure(_smo)
+            _need_sv = _tak_min_schema_version(pkg_name)
+            _rds_sv = _tak58_external_schema_version(external_db) if _need_sv > 1 else None
+            if _why or (_need_sv > 1 and _rds_sv is not None and _rds_sv < _need_sv):
+                ulog("✗ " + (_why or f"The managed database is on schema_version {_rds_sv}; this TAK "
+                                     f"Server needs >= {_need_sv}. The schema update did not apply."))
+                ulog("  TAK Server was NOT restarted. Fix the cause above and run Update again, or "
+                     "roll back from the pre-upgrade snapshot.")
+                upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
             if _sm.returncode == 0 or 'SchemaManager complete' in _smo or 'up to date' in _smo.lower():
                 ulog("✓ SchemaManager upgrade complete (RDS schema current)")
             else:
                 ulog(f"⚠ SchemaManager exited {_sm.returncode} — check output above; TAK may still start if schema was partially applied.")
+        # 10.5.0 T3: same as the .deb update: a 5.9 package replaces setenv.sh and our JVM pin; pin Java 25 again.
+        if _tak_required_java(pkg_name) >= 25:
+            _tak_deploy_pin_jvm(rpm_path, ulog)
         ulog("Restarting TAK Server...")
         subprocess.run(_tak_systemctl('restart'), shell=True, capture_output=True, text=True, timeout=90)
         if _get_authentik_env_content(settings):
@@ -120878,7 +122104,8 @@ def run_takserver_upgrade_container(zip_path, mark_complete=True, migration=Fals
             pw = _tak58_db_password()
             pgmajor = info.get('pg_major') or TAK_PG_MAJOR        # the zip's database, 15 on a 5.7 bundle
             # 5.8 schemas are numbered from V100 up; an older bundle only has to have SOME schema.
-            need = _TAK58_MIN_SCHEMA_VERSION if pgmajor >= TAK_PG_MAJOR else 1
+            need = (max(_TAK58_MIN_SCHEMA_VERSION, _tak_min_schema_version(zip_path))
+                    if pgmajor >= TAK_PG_MAJOR else 1)                  # 10.5.0 T2: 109 on 5.9
             sv = None
             for _try in range(18):
                 pgbin = _tak58_container_pgbin(TAK_DB_CONTAINER, pgmajor) if pw else None
@@ -121375,6 +122602,15 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
             if not backup:
                 return fail('Refusing to migrate without a restorable backup.')
 
+        # 10.5.0 T1: the Java these packages need (5.9: Java 25) is the default on BOTH hosts
+        # before TAK stops and before either package installs.
+        if not _tak_ensure_java(core_pkg_path, say):
+            return fail('Java is not ready on the core for this TAK Server package. Nothing was '
+                        'changed; TAK Server is still running.')
+        if not _tak_ensure_java_remote(s1_cfg, db_pkg_path, say):
+            return fail('Java is not ready on Server One for this database package. Nothing of TAK '
+                        'Server was changed; TAK Server is still running.')
+
         say('')
         say('Stopping TAK Server on the core…')
         subprocess.run(_sudo_wrap(['systemctl', 'stop', 'takserver']), capture_output=True,
@@ -121460,7 +122696,8 @@ def run_takserver_58_two_server_migration(core_pkg_path, db_pkg_path, s1_cfg, ta
             major_after = _tak58_s1_pg_major(s1_cfg)
             sv = _tak58_s1_schema_version(s1_cfg)
             say(f'  Server One now reports PostgreSQL {major_after}, schema_version {sv}.')
-            if major_after != TAK_PG_MAJOR or sv is None or sv < _TAK58_MIN_SCHEMA_VERSION:
+            if major_after != TAK_PG_MAJOR or sv is None or \
+                    sv < max(_TAK58_MIN_SCHEMA_VERSION, _tak_min_schema_version(db_pkg_path)):
                 return fail(
                     f'Server One did not finish the migration (PostgreSQL {major_after}, '
                     f'schema_version {sv}). upgrade-db.sh exits 0 even when its schema step '
@@ -121908,6 +123145,15 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 heap_backup = None
         wait_for_unattended_upgrade_worker(ulog, upgrade_log)
 
+        # 10.5.0 T1: the Java these packages need (5.9: Java 25) is the default on BOTH hosts
+        # before TAK stops and before either package installs.
+        if not (_tak_ensure_java(core_pkg_path, ulog)
+                and _tak_ensure_java_remote(s1_cfg, db_pkg_path, ulog)):
+            ulog("✗ Java is not ready for these TAK Server packages. Nothing was installed and TAK "
+                 "Server was not stopped.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
+
         # Step 1: Update Core (local) — per TAK guide, core first
         ulog("")
         ulog("━━━ Step 1/4: Stopping TAK Server ━━━")
@@ -122049,6 +123295,10 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 ulog("✓ JVM heap settings restored")
             except Exception as e:
                 ulog(f"⚠ Could not restore heap settings: {e}")
+        # 10.5.0 T3: a 5.9 package replaces /opt/tak/setenv.sh and our JVM pin with it, and the service drop-in still
+        # holds Java 17. Pin Java 25 again before TAK starts (found on a Rocky pair: TAK 5.9 exited at once on Java 17).
+        if _tak_required_java(core_name) >= 25:
+            _tak_deploy_pin_jvm(core_pkg_path, ulog)
         ne_changed, ne_msg = _sanitize_coreconfig_name_entries()
         if ne_changed:
             ulog(f"NameEntry fix: {ne_msg}")
@@ -122184,6 +123434,14 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
            'subscription-manager repos --enable codeready-builder-for-rhel-8-x86_64-rpms 2>/dev/null; '
            'dnf -q -y module disable postgresql 2>/dev/null; true')
 
+        # 10.5.0 T1: the Java these packages need (5.9: Java 25) is the default on BOTH hosts
+        # before TAK stops and before either package installs.
+        if not (_tak_ensure_java(core_rpm_path, ulog)
+                and _tak_ensure_java_remote(s1_cfg, db_rpm_path, ulog)):
+            ulog("✗ Java is not ready for these TAK Server packages. Nothing was installed and TAK "
+                 "Server was not stopped.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+
         # ━━━ Step 1/5: Stop TAK Server ━━━
         ulog(""); ulog("━━━ Step 1/5: Stopping TAK Server ━━━")
         # ops #1996: same wait-until-down as the Ubuntu twin. _tak_systemctl keeps the container case
@@ -122306,6 +123564,12 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
             _, scout = _ssh_probe(s1_cfg, schema_cmd, timeout=300, stdin_data=schema_stdin)
             for line in (scout or '').strip().split('\n')[-12:]:
                 if line.strip(): upgrade_log.append("  " + line)
+            _why = _tak_schema_output_failure(scout)                        # 10.5.0 T2
+            if _why:
+                ulog("✗ Server One: " + _why)
+                ulog("  TAK Server is left STOPPED rather than starting a new core on an old schema. "
+                     "Fix Java on Server One and run the update again, or roll back from the backup.")
+                upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
             if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
                 ulog("✓ TAK schema applied on Server One (SchemaManager upgrade)")
             elif 'NO_SCHEMA_MANAGER' in (scout or ''):
@@ -122326,6 +123590,10 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
                 _write_priv(heap_file, heap_backup); ulog("✓ JVM heap settings restored")
             except Exception as e:
                 ulog(f"⚠ Could not restore heap settings: {e}")
+        # 10.5.0 T3: a 5.9 package replaces /opt/tak/setenv.sh and our JVM pin with it, and the service drop-in still
+        # holds Java 17. Pin Java 25 again before TAK starts (found on a Rocky pair: TAK 5.9 exited at once on Java 17).
+        if _tak_required_java(core_name) >= 25:
+            _tak_deploy_pin_jvm(core_rpm_path, ulog)
         ne_changed, ne_msg = _sanitize_coreconfig_name_entries()
         if ne_changed: ulog(f"NameEntry fix: {ne_msg}")
         changed, resync_msg = _resync_ldap_credential_to_coreconfig()
@@ -124869,7 +126137,7 @@ def _tak_deploy_ensure_local_db(pkg_path, say, log):
     ver = _tak_artifact_version(pkg_path)
     is58 = bool(ver and ver >= TAK_GATE_BLOCK_FROM)
     want_major = TAK_PG_MAJOR if is58 else 15
-    min_sv = _TAK58_MIN_SCHEMA_VERSION if is58 else 1
+    min_sv = _tak_min_schema_version(ver) if is58 else 1      # 10.5.0 T2: 109 on 5.9
     tak_label = 'TAK Server %d.%d' % ver if ver else 'TAK Server'
 
     def _ready():
@@ -124909,7 +126177,7 @@ def _tak_deploy_ensure_local_db(pkg_path, say, log):
             if not _tak_rollback_prepare_local_db(say, who='deploy'):
                 return False
         say("  Running TAK's takserver-setup-db.sh to create what is missing...")
-        rc = _tak58_run_setup_db()
+        rc = _tak58_run_setup_db(say=say)
         if rc != 0:
             say("  ⚠ takserver-setup-db.sh exited %d — checking the database anyway." % rc)
     else:
@@ -125132,6 +126400,14 @@ def run_takserver_deploy(config):
             log_step("No GPG key/policy — skipping verification")
 
         log_step(""); log_step("━━━ Step 4/9: Installing TAK Server ━━━")
+        # 10.5.0 T1: the Java this package needs (5.9: Java 25) is the default BEFORE it installs;
+        # its db scripts and SchemaManager run the default java.
+        _tak_java_need = _tak_required_java(pkg)
+        if not (config.get('two_server') and os.path.exists('/opt/tak')):
+            if not _tak_ensure_java(pkg, log_step):
+                log_step("✗ FATAL: Java is not ready for this TAK Server package (see above). "
+                         "Nothing of TAK Server was installed.")
+                deploy_status.update({'error': True, 'running': False}); return
         if config.get('two_server') and os.path.exists('/opt/tak'):
             log_step("✓ TAK Server core already installed (two-server step 6) — skipping")
         elif _distro_family() == 'rhel':
@@ -125176,9 +126452,11 @@ def run_takserver_deploy(config):
                     log_step("  ⚠ /opt/tak/apply-selinux.sh missing — TAK SELinux policy not applied")
             else:
                 log_step(f"  SELinux {_enf or 'unavailable'} — skipping TAK SELinux policy")
-            # Java default → 17 (arch-aware)
-            _jarch = 'aarch64' if _host_arch() == 'arm64' else 'x86_64'
-            run_cmd(f'alternatives --set java java-17-openjdk.{_jarch} 2>/dev/null; true', check=False, quiet=True)
+            # Java default → 17 (arch-aware) for 5.8 and older. 10.5.0 T1: a 5.9 package keeps the
+            # Java 25 default set before the install; setting 17 here would break it.
+            if _tak_java_need < 25:
+                _jarch = 'aarch64' if _host_arch() == 'arm64' else 'x86_64'
+                run_cmd(f'alternatives --set java java-17-openjdk.{_jarch} 2>/dev/null; true', check=False, quiet=True)
             # The rpm ships only CoreConfig.example.xml (the .deb postinst creates
             # CoreConfig.xml; the rpm does not). Seed it so the SHARED Step 8 CoreConfig
             # seds have a file to edit — without this Step 8 fails "CoreConfig.xml not
@@ -125243,8 +126521,14 @@ def run_takserver_deploy(config):
                 log_step("  apt-get failed, trying dpkg + dependency fix...")
                 run_cmd(f'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l dpkg -i {pkg} 2>&1', check=False)
                 run_cmd('DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -f -y 2>&1', "  Resolving dependencies...", check=False)
-            pg_check = subprocess.run('pg_lsclusters 2>/dev/null | grep -q "15"', shell=True, capture_output=True)
-            if pg_check.returncode != 0:
+            # 10.5.0 T5 (open question 2): the PG15 cluster is the pre-5.8 database. A 5.9 package
+            # brings its own PostgreSQL 18 (like 5.8), so asking for a "15" there only makes a stray
+            # cluster (or a failed pg_createcluster) beside it. 5.8 and older keep this step exactly
+            # as it was; it is dropped for 5.9 only so a 5.9 deploy changes nothing for 5.8 boxes.
+            _pg15_era_pkg = not ((_tak_artifact_version(pkg) or (0, 0)) >= _TAK_JAVA25_FROM)
+            pg_check = (subprocess.run('pg_lsclusters 2>/dev/null | grep -q "15"', shell=True, capture_output=True)
+                        if _pg15_era_pkg else None)
+            if pg_check is not None and pg_check.returncode != 0:
                 log_step("  Creating PostgreSQL 15 cluster...")
                 # v10.0.5 non-root: pg_createcluster/dpkg aren't shimmed coreutils —
                 # route the argv through the broker so they run as root.
@@ -125659,6 +126943,14 @@ def run_takserver_deploy(config):
                         log_step(f"✓ JDBC URL already points to {db_host}")
                 except Exception as e:
                     log_step(f"⚠ Could not verify JDBC URL: {e}")
+        # ops #2254: Step 7 wiped /opt/tak/certs/files, and takdb-root.crt lived there. A
+        # two-server core seeded and stamped CoreConfig BEFORE Step 7 (Rocky/RHEL), so the JDBC
+        # block above found nothing to patch and never wrote the cert again. TAK is stopped here.
+        _db_cert = _ensure_db_tls_rootcert()
+        if _db_cert == 'written':
+            log_step("✓ Database TLS root cert restored after the certificate step")
+        elif _db_cert == 'failed':
+            log_step("⚠ Could not restore the database TLS root cert — TAK Server may not reach its database")
         log_step("✓ CoreConfig.xml configured")
 
         # Auto-connect to LDAP if Authentik is already deployed
@@ -125785,7 +127077,7 @@ def run_takserver_deploy(config):
             # database correctly at 99 (az-test-rds, 2026-09-19). A version-specific
             # ceiling is not a defect to fail on.
             _pkg_ver = _tak_artifact_version(config.get('package_path') or '')
-            _min_sv = _TAK58_MIN_SCHEMA_VERSION if (_pkg_ver and _pkg_ver >= TAK_GATE_BLOCK_FROM) else 1
+            _min_sv = _tak_min_schema_version(_pkg_ver)      # 10.5.0 T2: 1 / 100 (5.8) / 109 (5.9)
             if _edb_sv is not None and _edb_sv >= _min_sv:
                 log_step(f"✓ SchemaManager complete — managed database at schema_version {_edb_sv}"
                          + (f" (>= {_min_sv} required for TAK {_pkg_ver[0]}.{_pkg_ver[1]})" if _pkg_ver else ""))
@@ -126806,6 +128098,7 @@ def _tak_bootstrap_channel_state(channels=None):
         return res
     res['channels'] = len(channels)
     cn = CLOUDTAK_BOOTSTRAP_CERT_CN
+    subs = _tak_drop_closed_subscriptions(subs, _tak_live_peer_addrs())    # 10.5.0 T8
     mine = [s for s in subs if isinstance(s, dict) and (s.get('username') or '').lower() == cn]
     if not mine:
         res['state'] = 'disconnected'
@@ -133576,33 +134869,77 @@ def _java_alternative_state(fam=None):
         return '', ''
 
 
-# ops #1343: TAK Server releases the JDK 17 pin below is known to be right for (up to 5.8). A newer
+# ops #1343: the newest TAK Server release the JVM pin below is known to be right for. A newer
 # release may need a newer Java, so the pin is left alone for it rather than forced.
-# ops #1816: TAK Server 5.9 needs Java 25 (its package depends on openjdk-25-jdk). Forcing JDK 17
-# on a 5.9 box at every console start would stop TAK from starting, so the ceiling is 5.8.
+# ops #1816 / 10.5.0 T3: TAK Server 5.9 needs Java 25 (its package depends on openjdk-25-jdk), so the
+# pin now follows the release (_tak_required_java: 17 up to 5.8, 25 for 5.9) instead of stopping at
+# 5.8. 6.0 and newer stay unpinned until they are tested.
 _TAK_JVM_PIN_MAX_MAJOR = 5
-_TAK_JVM_PIN_MAX_MINOR = 8
+_TAK_JVM_PIN_MAX_MINOR = 9
 
 
 def _tak_jvm_pin_applies(version):
-    """(True, '') when the JDK 17 pin is right for this TAK Server version string, else
+    """(True, '') when the JVM pin is right for this TAK Server version string, else
     (False, why). An unreadable version still pins: that is what every box did before."""
     t = _os_upgrade_tak_version_tuple(version)
     if t is None:
         return True, ''
     if t > (_TAK_JVM_PIN_MAX_MAJOR, _TAK_JVM_PIN_MAX_MINOR):
-        return False, f'TAK Server {t[0]}.{t[1]} is newer than the 5.8 line JDK 17 is known to suit'
+        return False, (f'TAK Server {t[0]}.{t[1]} is newer than the '
+                       f'{_TAK_JVM_PIN_MAX_MAJOR}.{_TAK_JVM_PIN_MAX_MINOR} line the JVM pin is known to suit')
     return True, ''
 
 
+def _tak_pinned_major_in(setenv_text):
+    """Java major our managed block in setenv.sh pins, or None when there is no block."""
+    m = re.search(rf'{re.escape(_TAK_SETENV_JVM_A)}.*?export JAVA_HOME=\S*?java-(\d+)',
+                  setenv_text or '', re.DOTALL)
+    return int(m.group(1)) if m else None
+
+
+def _tak_jvm_pin_major(version, setenv_text=''):
+    """Java major to pin for this TAK Server version string (10.5.0 T3). 17 up to 5.8, 25 for 5.9.
+    A version nobody can read keeps the major the box is already pinned to, so a 5.9 box whose
+    package lookup fails for a moment is never flipped back to 17 (that would stop TAK from
+    starting); a box with no pin yet gets 17, as every box did before 5.9."""
+    if _tak_version_tuple_of(version) is None:
+        return _tak_pinned_major_in(setenv_text) or 17
+    return _tak_required_java(version)
+
+
+def _tak_expected_jvm_major():
+    """Java major the INSTALLED TAK Server release should be running on (17 up to 5.8, 25 for
+    5.9). What the console card and the Guard Dog JVM monitor compare the running JVM with."""
+    try:
+        ver = _get_takserver_version_info().get('version')
+    except Exception:
+        ver = ''
+    try:
+        cur = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else ''
+        if isinstance(cur, (bytes, bytearray)):
+            cur = cur.decode('utf-8', 'replace')
+    except Exception:
+        cur = ''
+    return _tak_jvm_pin_major(ver, cur)
+
+
+def _resolve_pin_java_home(major):
+    """(java_home, java_binary) for a JDK of this major that is ACTUALLY on the box, else
+    (None, None). 17 keeps its long-standing lookup (Temurin / Corretto layouts too); 25 uses the
+    distro OpenJDK lookup T1 already wrote."""
+    if int(major) == 17:
+        return _resolve_java17_home()
+    home = _resolve_java_home(major)
+    return (home, os.path.join(home, 'bin', 'java')) if home else (None, None)
+
 _TAK_JVM_DROPIN_NEUTRAL = ('[Service]\n'
-                           '# infra-TAK: the JDK 17 pin was removed here because TAK Server 5.9 or newer needs\n'
-                           '# Java 25 (ops #1877). A 5.8 or older box gets the pin back at the next console start.\n')
+                           '# infra-TAK: the JDK 17 pin was removed here because this TAK Server release is newer than the\n'
+                           '# versions the console pins (ops #1877). A 5.9 or older box gets its pin back at the next console start.\n')
 
 
 def _unpin_takserver_jvm():
-    """Take out the JDK 17 pin this console wrote (drop-in file and the setenv.sh block), for a box
-    on TAK Server 5.9 or newer. Returns what changed, like ['drop-in', 'setenv.sh']. Idempotent.
+    """Take out the JDK pin this console wrote (drop-in file and the setenv.sh block), for a box
+    on a TAK Server release newer than the pin line (6.0 and up; 5.9 is pinned to Java 25, 10.5.0 T3). Returns what changed, like ['drop-in', 'setenv.sh']. Idempotent.
     Nothing outside our own two markers is touched. The drop-in is overwritten with a neutral
     [Service] section (the privilege broker has no delete), which systemd reads as no override."""
     changed = []
@@ -133629,7 +134966,8 @@ def _unpin_takserver_jvm():
 
 
 def _pin_takserver_jvm(plog=None, version=None):
-    """Pin native TAK Server to its own JDK 17. Idempotent; safe to re-run every startup.
+    """Pin native TAK Server to the JDK its release needs: 17 up to 5.8, 25 for 5.9 (10.5.0 T3).
+    Idempotent; safe to re-run every startup. A 5.8 or older box gets exactly what it always got.
 
     `version` (ops #1824): the TAK Server version to judge the pin by, like '5.8'. The deploy
     passes the version of the package it just installed, because the installed-version lookup
@@ -133677,12 +135015,16 @@ def _pin_takserver_jvm(plog=None, version=None):
     if _tak_is_container():
         return {'skipped': 'container TAK — JVM lives in the image'}
     try:
-        _pin_ok, _pin_why = _tak_jvm_pin_applies(version or _get_takserver_version_info().get('version'))
+        _ver = version or _get_takserver_version_info().get('version')
+    except Exception:
+        _ver = version
+    try:
+        _pin_ok, _pin_why = _tak_jvm_pin_applies(_ver)
     except Exception:
         _pin_ok, _pin_why = True, ''
     if not _pin_ok:
-        # ops #1877: a box moved to TAK Server 5.9 by hand (the console refuses a 5.9 package, so
-        # a customer does it with dnf or apt) still carries the pin an earlier console wrote. On 5.8 the
+        # ops #1877: a box moved by hand to a TAK Server release newer than the pin line (6.0 and up now;
+        # 5.9 is re-pinned to Java 25 below) still carries the pin an earlier console wrote. Field case: 5.9 over a Java 17 pin. On 5.8 the
         # drop-in never reached the JVMs; the 5.9 unit starts the five scripts itself, so the drop-in's
         # JAVA_HOME and PATH now do, and Java 17 cannot load 5.9 (class file version 69): the unit
         # failed in under a second on a Rocky 9 box (Dec 8, 2026). Take our own pin out.
@@ -133698,11 +135040,18 @@ def _pin_takserver_jvm(plog=None, version=None):
             _log(f"JDK 17 pin skipped, no change made: {_pin_why}")
         return {'skipped': _pin_why, 'removed': _gone}
 
-    home, jbin = _resolve_java17_home()
+    try:
+        _cur_setenv = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else ''
+        if isinstance(_cur_setenv, (bytes, bytearray)):
+            _cur_setenv = _cur_setenv.decode('utf-8', 'replace')
+    except Exception:
+        _cur_setenv = ''
+    major = _tak_jvm_pin_major(_ver, _cur_setenv)
+    home, jbin = _resolve_pin_java_home(major)
     if not home:
         # Never write a drop-in pointing at a JVM that is not there.
-        _log("\u26a0 JDK 17 not found under /usr/lib/jvm — JVM pin skipped (no change made)")
-        return {'skipped': 'no JDK 17 found'}
+        _log(f"\u26a0 JDK {major} not found under /usr/lib/jvm — JVM pin skipped (no change made)")
+        return {'skipped': f'no JDK {major} found'}
 
     changed = []
     fam = _distro_family()
@@ -133738,9 +135087,14 @@ def _pin_takserver_jvm(plog=None, version=None):
     except Exception:
         setenv_cur = None
     if setenv_cur:
+        if major == 17:
+            _why = ("# TAK 5.7 reaches into JDK-internal sun.security.x509, which JDK 21 removed —\n"
+                    "# enrollment breaks on any JVM but 17. Delete this block to unpin.\n")
+        else:
+            _why = (f"# TAK Server 5.9 needs Java {major} (its database tool is class version 69).\n"
+                    f"# Any older JVM stops it from starting. Delete this block to unpin.\n")
         block = (f"{_TAK_SETENV_JVM_A}\n"
-                 f"# TAK 5.7 reaches into JDK-internal sun.security.x509, which JDK 21 removed —\n"
-                 f"# enrollment breaks on any JVM but 17. Delete this block to unpin.\n"
+                 f"{_why}"
                  f"export JAVA_HOME={home}\n"
                  f"export PATH={home}/bin:$PATH\n"
                  f"{_TAK_SETENV_JVM_B}\n")
@@ -133782,17 +135136,17 @@ def _pin_takserver_jvm(plog=None, version=None):
     if alt_status == 'manual' and alt_value and \
             os.path.realpath(alt_value) == os.path.realpath(jbin):
         if changed:
-            _log(f"✓ TAK Server pinned to JDK 17 at {home} ({', '.join(changed)}). "
+            _log(f"✓ TAK Server pinned to JDK {major} at {home} ({', '.join(changed)}). "
                  f"Takes effect on the next TAK Server restart.")
         return {'java_home': home, 'changed': changed}
     if _broker_should_route() and _broker_available():
         _log(f"ℹ box-wide java alternative is not managed on a broker-mediated console "
              f"(by design — currently {alt_status or 'unknown'}"
-             f"{', ' + alt_value if alt_value else ''}). TAK Server is pinned to JDK 17 by its "
+             f"{', ' + alt_value if alt_value else ''}). TAK Server is pinned to JDK {major} by its "
              f"/opt/tak/setenv.sh entry, which its launchers source before invoking java — so "
              f"this does not depend on /usr/bin/java.")
         if changed:
-            _log(f"✓ TAK Server pinned to JDK 17 at {home} ({', '.join(changed)}). "
+            _log(f"✓ TAK Server pinned to JDK {major} at {home} ({', '.join(changed)}). "
                  f"Takes effect on the next TAK Server restart.")
         return {'java_home': home, 'changed': changed}
     alt_err = ''
@@ -133803,7 +135157,7 @@ def _pin_takserver_jvm(plog=None, version=None):
             # RHEL's jpackage registers the family name rather than the path on some builds —
             # the form the takserver deploy paths already use.
             _pg_arch = 'aarch64' if _host_arch() == 'arm64' else 'x86_64'
-            r = subprocess.run(_sudo_wrap([alt, '--set', 'java', f'java-17-openjdk.{_pg_arch}']),
+            r = subprocess.run(_sudo_wrap([alt, '--set', 'java', f'java-{major}-openjdk.{_pg_arch}']),
                                capture_output=True, text=True, timeout=30)
         if r.returncode == 0:
             changed.append('alternative')
@@ -133813,7 +135167,7 @@ def _pin_takserver_jvm(plog=None, version=None):
         alt_err = str(e)[:160]
     if alt_err:
         _log(f"\u2139 box-wide java alternative left as-is ({alt_err}). TAK Server is still "
-             f"pinned to JDK 17 by its /opt/tak/setenv.sh entry, which its launchers source "
+             f"pinned to JDK {major} by its /opt/tak/setenv.sh entry, which its launchers source "
              f"before invoking java — so this does not depend on /usr/bin/java.")
 
     # 4. NOT held. `apt-mark hold` / `dnf versionlock` on the JDK 17 packages was in the
@@ -133825,7 +135179,7 @@ def _pin_takserver_jvm(plog=None, version=None):
     #    (Operator decision, 2026-09-09. Recorded in PLAN-v10.1.63 §4 W3.)
 
     if changed:
-        _log(f"\u2713 TAK Server pinned to JDK 17 at {home} ({', '.join(changed)}). "
+        _log(f"\u2713 TAK Server pinned to JDK {major} at {home} ({', '.join(changed)}). "
              f"Takes effect on the next TAK Server restart.")
     return {'java_home': home, 'changed': changed}
 
@@ -133860,9 +135214,9 @@ def _tak_deploy_pin_jvm(pkg_path, say):
         except Exception:
             cur = ''
         if _TAK_SETENV_JVM_A in (cur or ''):
-            say(f"\u2713 TAK Server will start on JDK 17 ({res['java_home']})")
+            say(f"\u2713 TAK Server will start on JDK {_tak_required_java(ver) if ver else 17} ({res['java_home']})")
         else:
-            say(f"\u26a0 {_TAK_SETENV} has no JDK 17 pin after the pin step; TAK Server may "
+            say(f"\u26a0 {_TAK_SETENV} has no JDK {_tak_required_java(ver) if ver else 17} pin after the pin step; TAK Server may "
                 f"start on the box's default Java.")
     elif res.get('skipped'):
         say(f"\u2139 JVM pin not applied: {res['skipped']}")
@@ -134072,9 +135426,10 @@ def _tak_first_start_facts(st):
         cur = _read_priv(_TAK_SETENV) if os.path.isfile(_TAK_SETENV) else ''
         if isinstance(cur, (bytes, bytearray)):
             cur = cur.decode('utf-8', 'replace')
-        out.append('JDK 17 pin in %s: %s' % (_TAK_SETENV, 'present' if _TAK_SETENV_JVM_A in (cur or '') else 'missing'))
+        _pm = _tak_pinned_major_in(cur or '')
+        out.append('JVM pin in %s: %s' % (_TAK_SETENV, ('present (JDK %s)' % _pm) if _TAK_SETENV_JVM_A in (cur or '') else 'missing'))
     except Exception:
-        out.append('JDK 17 pin in %s: could not be read' % _TAK_SETENV)
+        out.append('JVM pin in %s: could not be read' % _TAK_SETENV)
     lines = _diag_tail('/opt/tak/logs/takserver-messaging.log', 8192)
     if lines:
         out.append('Last lines of takserver-messaging.log:')
@@ -135958,15 +137313,52 @@ def _mediamtx_cloudtak_read_patch(text, subnets):
     return out
 
 
-def _cloudtak_media_subnets():
-    """Subnets of the Docker networks the local CloudTAK media container is attached to.
+# ops #2287: the TAK Simulator makes its own test video and PUBLISHES it to this MediaMTX. Only
+# localhost may publish, and the Simulator container is not localhost, so it gets its own entry,
+# found again by this marker line (same method as the CloudTAK read entry above; kept as its own
+# function: tests load that one by name). Security conditions: a dedicated user with a generated
+# password (stored hashed here, plain text only in the Simulator's .env, mode 600), `publish`
+# only, and `path` limited to the Simulator's stream names (never `all`). The Docker network
+# (`ips`) stays as a second lock only: the `infratak` network is shared with other containers.
+_MTX_SIM_PUBLISH_MARK = ('# infra-TAK: the TAK Simulator may publish its test video, with its own login, '
+                         'to its own stream names only (ops #2287)')
+_MTX_SIM_PUBLISH_USER = 'simulator'
+_MTX_SIM_PUBLISH_PASS_RE = re.compile(r'sha256:[A-Za-z0-9+/]{43}=')
+_MTX_SIM_PUBLISH_PATH_RE = re.compile(r'~\^[A-Za-z0-9|()\[\]{},_^$-]{1,400}\$')   # no `.` or `+`: no wildcard
+
+
+def _mediamtx_simulator_publish_patch(text, subnets, pass_hash='', path_re=''):
+    """Return mediamtx.yml text with the Simulator publish entry set to `subnets` (removed when
+    `subnets` is empty). `pass_hash` is MediaMTX's `sha256:<base64>` form of the Simulator's
+    login and `path_re` its `~^...$` path rule; a missing or malformed one removes the entry and
+    writes none (never a wide-open entry). Only the entry under our marker line is touched; the
+    removal takes an entry only when it ends after its one `publish` rule. No top-level
+    `authInternalUsers:` list -> text unchanged."""
+    out = re.sub(r'(?m)^' + re.escape(_MTX_SIM_PUBLISH_MARK) + r'\n- user: ' + _MTX_SIM_PUBLISH_USER + r'\n'
+                 r'  pass: [^\n]*\n  ips: \[[^\]\n]*\]\n  permissions:\n  - action: publish\n'
+                 r'    path: [^\n]*\n(?![ \t]+\S)', '', text)
+    out = re.sub(r'(?m)^' + re.escape(_MTX_SIM_PUBLISH_MARK) + r'[ \t]*\n', '', out)
+    if subnets and _MTX_SIM_PUBLISH_PASS_RE.fullmatch(pass_hash or '') and _MTX_SIM_PUBLISH_PATH_RE.fullmatch(path_re or ''):
+        m = re.search(r'(?m)^authInternalUsers:[ \t]*(?:#[^\n]*)?\n(?=(?:[ \t]*(?:#[^\n]*)?\n)*- )', out)
+        if not m:
+            return text
+        ips = ', '.join(f"'{s}'" for s in subnets)
+        out = (out[:m.end()] + f'{_MTX_SIM_PUBLISH_MARK}\n- user: {_MTX_SIM_PUBLISH_USER}\n'
+               f'  pass: {pass_hash}\n  ips: [{ips}]\n'
+               f"  permissions:\n  - action: publish\n    path: '{path_re}'\n" + out[m.end():])
+    return out
+
+
+def _cloudtak_media_subnets(container='cloudtak-media-1'):
+    """Subnets of the Docker networks the local CloudTAK media container is attached to
+    (ops #2287: or the container named `container`, e.g. the TAK Simulator).
     [] when it does not exist, None when Docker could not be asked. Only private ranges no
     wider than a Docker pool are returned, and never the shared default `bridge` (every
     non-compose container sits there)."""
     try:
         r = subprocess.run(_sudo_wrap(['docker', 'inspect', '-f',
                                        '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}',
-                                       'cloudtak-media-1']),
+                                       container]),
                            capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return None                     # no Docker on this box, or it is not answering
@@ -136125,6 +137517,67 @@ def _mediamtx_converge_cloudtak_read(log=None, cfg=None, probe=True):
         _log("  ✓ MediaMTX: CloudTAK read access removed (the remote CloudTAK is gone)")
     else:
         _log("  ✓ MediaMTX: CloudTAK read access removed (CloudTAK is not on this box)")
+    return True
+
+
+def _mediamtx_converge_simulator_publish(log=None, password='', path_re=''):
+    """ops #2287: keep the standalone MediaMTX's Simulator publish entry matching where the
+    TAK Simulator container sits (its Docker networks). Simulator gone (no container, no
+    ~/tak-simulator compose) -> the entry is removed; container missing mid-deploy or Docker
+    not answering -> no change. No local MediaMTX (none, remote, or TVR) -> nothing to do.
+    The old file is kept; when MediaMTX is not active after the restart the old text goes back
+    and MediaMTX restarts again, so a bad edit never leaves the box without its streams.
+    Restarts MediaMTX only when the file changed and the operator has not stopped it.
+    `password` is the Simulator's generated login (the file keeps only its sha256 form) and
+    `path_re` the `~^...$` rule for the stream names it may publish; without both, no entry is
+    written (an existing one is removed). Returns True if changed."""
+    _log = log or (lambda m: print(m, flush=True))
+    cfg_path = '/usr/local/etc/mediamtx.yml'
+    if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
+        return False
+    subnets = _cloudtak_media_subnets('tak-simulator')
+    if subnets is None:
+        return False
+    if not subnets and os.path.exists(os.path.expanduser('~/tak-simulator/docker-compose.yml')):
+        return False                    # installed but the container is not there right now
+    try:
+        with open(cfg_path) as _cf:
+            cur = _cf.read()
+    except OSError:
+        cur = _read_priv(cfg_path)
+    pass_hash = ('sha256:' + _b64.b64encode(hashlib.sha256(password.encode()).digest()).decode()
+                 if password else '')
+    patched = _mediamtx_simulator_publish_patch(cur, subnets, pass_hash, path_re)
+    if patched == cur:
+        return False
+    _write_priv(cfg_path + '.bak-simulator', cur)
+    _write_priv(cfg_path, patched)
+    st = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
+                        capture_output=True, text=True, timeout=15)
+    was_active = (st.stdout or '').strip() != 'inactive'
+    if was_active:
+        subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True, timeout=60)
+        ok = False
+        for _ in range(10):
+            time.sleep(1)
+            chk = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
+                                 capture_output=True, text=True, timeout=15)
+            if (chk.stdout or '').strip() == 'active':
+                ok = True
+                break
+        if not ok:
+            _write_priv(cfg_path, cur)
+            subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True, timeout=60)
+            _log("  ✗ MediaMTX did not start with the Simulator publish entry; the old file is back "
+                 "(the Simulator shows video links only)")
+            return False
+    if subnets and pass_hash and path_re:
+        _log(f"  ✓ MediaMTX: the TAK Simulator ({', '.join(subnets)}) may publish its own stream names "
+             "with its own login (publish only)")
+    elif subnets:
+        _log("  ⚠ MediaMTX: no Simulator login or stream rule given; the Simulator publish entry is removed")
+    else:
+        _log("  ✓ MediaMTX: Simulator publish access removed (the Simulator is not on this box)")
     return True
 
 
@@ -143972,6 +145425,11 @@ def _startup_migrations():
         except Exception as _mtx_ct_e:
             print(f"Startup migration: mediamtx CloudTAK-read converge error (non-fatal): {_mtx_ct_e}", flush=True)
 
+        # ops #2287 — the TAK Simulator's test-video converge does NOT run here: this function runs
+        # before the module registry is loaded, so `mod_registry.simulator` does not exist yet
+        # (box test, Dec 15: "module 'modules' has no attribute 'simulator'", nothing rebuilt).
+        # It starts as a thread after the registry load: `_simulator_video_converge_on_start`.
+
         # v10.1.32 — heal apt sources left pointing at a vanished install medium
         # (USB/ISO installs; see _apt_disable_dead_local_sources). One converge here
         # fixes the box for EVERY downstream apt path — Docker, PGDG, Caddy, MongoDB,
@@ -149292,6 +150750,8 @@ _MODULE_CTX = {
     '_get_authentik_api_url': _get_authentik_api_url,
     '_ensure_infratak_docker_network': _ensure_infratak_docker_network,
     '_cloudtak_refresh_override': _cloudtak_refresh_override,
+    '_cloudtak_plugins_dir': _cloudtak_plugins_dir,   # ops #2400: where the installer puts a plugin
+    '_mediamtx_converge_simulator_publish': _mediamtx_converge_simulator_publish,   # ops #2287
     # clientfeed seams (v10.1.76) — the cot DB reader, the private config dir the
     # token store lives in (0600), and the audit writer for mint/revoke events.
     '_pg_exec': _pg_exec,
@@ -149336,6 +150796,26 @@ def _wazuh_reassert_on_start():
 
 
 threading.Thread(target=_wazuh_reassert_on_start, daemon=True, name='wazuh-reassert').start()
+
+
+def _simulator_video_converge_on_start():
+    """ops #2287: the TAK Simulator's own test video at console start, and so after every Update
+    Now: (1) one automatic engine rebuild when the image is older than this console (the image
+    needs ffmpeg; the operator must not have to know about Rebuild Now), (2) otherwise the MediaMTX
+    publish entry is put back (a MediaMTX redeploy rewrites its yml). It starts here, after the
+    module registry is loaded, like the Wazuh check above: _startup_migrations runs earlier and
+    finds no module. The converges there have settled MediaMTX by now. The rebuild runs in its
+    own thread and is tried once per console version."""
+    time.sleep(20)           # let the broker, the console and the MediaMTX converges settle
+    try:
+        if mod_registry.MODULES.get('simulator'):
+            mod_registry.simulator.converge_startup(mod_registry.get_ctx(),
+                                                    lambda m: print(f"Startup migration:{m}", flush=True))
+    except Exception as _sim_vid_e:
+        print(f"Simulator test-video converge error (non-fatal): {_sim_vid_e}", flush=True)
+
+
+threading.Thread(target=_simulator_video_converge_on_start, daemon=True, name='simulator-video-converge').start()
 print(f"[startup] module registry loaded: {_registry_loaded}", flush=True)
 _caddy_registry_loaded()
 

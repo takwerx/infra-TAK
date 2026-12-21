@@ -5,10 +5,12 @@ Run with the oldest Python we support (RHEL/Rocky 9 ships 3.9) so a newer-only
 construct fails here instead of on a customer box. Run it from the repo root:
 
     python3 -I .github/ci/compile_check.py                  # everything except simulator/
-    python3 -I .github/ci/compile_check.py --only simulator/  # the container's own Python
+    python3 -I .github/ci/compile_check.py --only simulator/  # simulator/ only
 
 simulator/ runs in its own python:3.12 container (simulator/Dockerfile), not on the
-host, so it is checked with 3.12 and is skipped by the host-floor run.
+host, so the host-floor run (3.9) skips it. It is checked with the container's 3.12 and
+also with 3.10, the Python the pytest job imports it with (ops #2295). One rule: code the
+tests import must compile on the test Python.
 """
 import subprocess
 import sys

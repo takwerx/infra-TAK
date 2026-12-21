@@ -1,0 +1,3722 @@
+{
+"meta": {
+"t_rp": 1798165927.0,
+"t_hi": 1798183553.1,
+"t_launch": 1798100189.0,
+"t0": 1798100129.0,
+"t_end": 1798192680.0,
+"rp": [
+41.4,
+-68.0
+],
+"source": "Natural Earth 1:10m populated places 5.1.2 (public domain)"
+},
+"stops": [
+{
+"name": "Tokelau",
+"kind": "country",
+"t": 1798101689.0,
+"lat": -8.5486,
+"lon": -172.4977,
+"tz": "Pacific/Auckland",
+"country": "Tokelau"
+},
+{
+"name": "Samoa",
+"kind": "country",
+"t": 1798101817.0,
+"lat": -13.8415,
+"lon": -171.7386,
+"tz": "Pacific/Apia",
+"country": "Samoa"
+},
+{
+"name": "Niue",
+"kind": "country",
+"t": 1798101948.8,
+"lat": -19.066,
+"lon": -169.9136,
+"tz": "Pacific/Auckland",
+"country": "Niue"
+},
+{
+"name": "Tonga",
+"kind": "country",
+"t": 1798102078.0,
+"lat": -21.1385,
+"lon": -175.2206,
+"tz": "Pacific/Tongatapu",
+"country": "Tonga"
+},
+{
+"name": "Auckland (New Zealand)",
+"kind": "city",
+"t": 1798102507.8,
+"lat": -36.8481,
+"lon": 174.763,
+"tz": "Pacific/Auckland",
+"country": "New Zealand"
+},
+{
+"name": "Wellington (New Zealand)",
+"kind": "city",
+"t": 1798102614.4,
+"lat": -41.3,
+"lon": 174.7833,
+"tz": "Pacific/Auckland",
+"country": "New Zealand"
+},
+{
+"name": "Christchurch (New Zealand)",
+"kind": "city",
+"t": 1798102680.0,
+"lat": -43.535,
+"lon": 172.63,
+"tz": "Pacific/Auckland",
+"country": "New Zealand"
+},
+{
+"name": "Fiji",
+"kind": "country",
+"t": 1798104494.2,
+"lat": -18.133,
+"lon": 178.4417,
+"tz": "Pacific/Fiji",
+"country": "Fiji"
+},
+{
+"name": "Tuvalu",
+"kind": "country",
+"t": 1798105125.9,
+"lat": -8.5167,
+"lon": 179.2166,
+"tz": "Pacific/Funafuti",
+"country": "Tuvalu"
+},
+{
+"name": "Kiribati",
+"kind": "country",
+"t": 1798105887.6,
+"lat": 1.3382,
+"lon": 173.0176,
+"tz": "Pacific/Tarawa",
+"country": "Kiribati"
+},
+{
+"name": "the Marshall Islands",
+"kind": "country",
+"t": 1798106280.0,
+"lat": 7.103,
+"lon": 171.38,
+"tz": "Pacific/Majuro",
+"country": "the Marshall Islands"
+},
+{
+"name": "Micronesia",
+"kind": "country",
+"t": 1798106734.3,
+"lat": 6.9166,
+"lon": 158.15,
+"tz": "Pacific/Pohnpei",
+"country": "Micronesia"
+},
+{
+"name": "the Solomon Islands",
+"kind": "country",
+"t": 1798107153.1,
+"lat": -9.438,
+"lon": 159.9498,
+"tz": "Pacific/Guadalcanal",
+"country": "the Solomon Islands"
+},
+{
+"name": "Vanuatu",
+"kind": "country",
+"t": 1798107448.7,
+"lat": -17.7334,
+"lon": 168.3166,
+"tz": "Pacific/Efate",
+"country": "Vanuatu"
+},
+{
+"name": "New Caledonia",
+"kind": "country",
+"t": 1798107572.4,
+"lat": -22.2625,
+"lon": 166.4443,
+"tz": "Pacific/Noumea",
+"country": "New Caledonia"
+},
+{
+"name": "Canberra (Australia)",
+"kind": "city",
+"t": 1798108080.0,
+"lat": -35.283,
+"lon": 149.129,
+"tz": "Australia/Sydney",
+"country": "Australia"
+},
+{
+"name": "Adelaide (Australia)",
+"kind": "city",
+"t": 1798109880.0,
+"lat": -34.933,
+"lon": 138.5981,
+"tz": "Australia/Adelaide",
+"country": "Australia"
+},
+{
+"name": "Brisbane (Australia)",
+"kind": "city",
+"t": 1798110518.1,
+"lat": -27.4531,
+"lon": 153.0331,
+"tz": "Australia/Brisbane",
+"country": "Australia"
+},
+{
+"name": "Papua New Guinea",
+"kind": "country",
+"t": 1798111194.4,
+"lat": -9.4647,
+"lon": 147.1925,
+"tz": "Pacific/Port_Moresby",
+"country": "Papua New Guinea"
+},
+{
+"name": "Guam",
+"kind": "country",
+"t": 1798112023.4,
+"lat": 13.47,
+"lon": 144.75,
+"tz": "Pacific/Guam",
+"country": "Guam"
+},
+{
+"name": "the Northern Mariana Islands",
+"kind": "country",
+"t": 1798112095.1,
+"lat": 15.2113,
+"lon": 145.7506,
+"tz": "Pacific/Saipan",
+"country": "the Northern Mariana Islands"
+},
+{
+"name": "Vladivostok (Russia)",
+"kind": "city",
+"t": 1798113185.2,
+"lat": 43.13,
+"lon": 131.91,
+"tz": "Asia/Vladivostok",
+"country": "Russia"
+},
+{
+"name": "Komsomolsk-on-Amur (Russia)",
+"kind": "city",
+"t": 1798113480.0,
+"lat": 50.555,
+"lon": 137.02,
+"tz": "Asia/Vladivostok",
+"country": "Russia"
+},
+{
+"name": "Sapporo (Japan)",
+"kind": "city",
+"t": 1798113936.1,
+"lat": 43.0769,
+"lon": 141.3381,
+"tz": "Asia/Tokyo",
+"country": "Japan"
+},
+{
+"name": "Sendai (Japan)",
+"kind": "city",
+"t": 1798114136.5,
+"lat": 38.2891,
+"lon": 141.0198,
+"tz": "Asia/Tokyo",
+"country": "Japan"
+},
+{
+"name": "Tokyo (Japan)",
+"kind": "city",
+"t": 1798114253.3,
+"lat": 35.687,
+"lon": 139.7495,
+"tz": "Asia/Tokyo",
+"country": "Japan"
+},
+{
+"name": "Ōsaka (Japan)",
+"kind": "city",
+"t": 1798114405.0,
+"lat": 34.752,
+"lon": 135.4582,
+"tz": "Asia/Tokyo",
+"country": "Japan"
+},
+{
+"name": "North Korea",
+"kind": "country",
+"t": 1798114775.1,
+"lat": 39.0214,
+"lon": 125.7527,
+"tz": "Asia/Pyongyang",
+"country": "North Korea"
+},
+{
+"name": "Seoul (South Korea)",
+"kind": "city",
+"t": 1798114848.3,
+"lat": 37.5683,
+"lon": 126.9978,
+"tz": "Asia/Seoul",
+"country": "South Korea"
+},
+{
+"name": "Jeju (South Korea)",
+"kind": "city",
+"t": 1798115018.8,
+"lat": 33.5101,
+"lon": 126.5219,
+"tz": "Asia/Seoul",
+"country": "South Korea"
+},
+{
+"name": "Busan (South Korea)",
+"kind": "city",
+"t": 1798115127.3,
+"lat": 35.097,
+"lon": 129.0081,
+"tz": "Asia/Seoul",
+"country": "South Korea"
+},
+{
+"name": "Fukuoka (Japan)",
+"kind": "city",
+"t": 1798115206.5,
+"lat": 33.597,
+"lon": 130.4081,
+"tz": "Asia/Tokyo",
+"country": "Japan"
+},
+{
+"name": "Palau",
+"kind": "country",
+"t": 1798116310.4,
+"lat": 7.4874,
+"lon": 134.6265,
+"tz": "Pacific/Palau",
+"country": "Palau"
+},
+{
+"name": "East Timor",
+"kind": "country",
+"t": 1798117080.0,
+"lat": -8.5594,
+"lon": 125.5795,
+"tz": "Asia/Dili",
+"country": "East Timor"
+},
+{
+"name": "Makassar (Indonesia)",
+"kind": "city",
+"t": 1798117322.2,
+"lat": -5.138,
+"lon": 119.4301,
+"tz": "Asia/Makassar",
+"country": "Indonesia"
+},
+{
+"name": "Samarinda (Indonesia)",
+"kind": "city",
+"t": 1798117412.3,
+"lat": -0.5,
+"lon": 117.15,
+"tz": "Asia/Makassar",
+"country": "Indonesia"
+},
+{
+"name": "Brunei",
+"kind": "country",
+"t": 1798117513.9,
+"lat": 4.8833,
+"lon": 114.9333,
+"tz": "Asia/Brunei",
+"country": "Brunei"
+},
+{
+"name": "Zamboanga (the Philippines)",
+"kind": "city",
+"t": 1798117643.0,
+"lat": 6.9219,
+"lon": 122.0781,
+"tz": "Asia/Manila",
+"country": "the Philippines"
+},
+{
+"name": "Davao (the Philippines)",
+"kind": "city",
+"t": 1798117704.6,
+"lat": 7.112,
+"lon": 125.6281,
+"tz": "Asia/Manila",
+"country": "the Philippines"
+},
+{
+"name": "Bacolod (the Philippines)",
+"kind": "city",
+"t": 1798117781.1,
+"lat": 10.6317,
+"lon": 122.9817,
+"tz": "Asia/Manila",
+"country": "the Philippines"
+},
+{
+"name": "Manila (the Philippines)",
+"kind": "city",
+"t": 1798117858.4,
+"lat": 14.6061,
+"lon": 120.9803,
+"tz": "Asia/Manila",
+"country": "the Philippines"
+},
+{
+"name": "Taiwan",
+"kind": "country",
+"t": 1798118040.7,
+"lat": 25.0358,
+"lon": 121.5683,
+"tz": "Asia/Taipei",
+"country": "Taiwan"
+},
+{
+"name": "Shanghai (China)",
+"kind": "city",
+"t": 1798118148.7,
+"lat": 31.2184,
+"lon": 121.4346,
+"tz": "Asia/Shanghai",
+"country": "China"
+},
+{
+"name": "Qingdao (China)",
+"kind": "city",
+"t": 1798118235.2,
+"lat": 36.0919,
+"lon": 120.3281,
+"tz": "Asia/Shanghai",
+"country": "China"
+},
+{
+"name": "Shenyang (China)",
+"kind": "city",
+"t": 1798118343.6,
+"lat": 41.8069,
+"lon": 123.448,
+"tz": "Asia/Shanghai",
+"country": "China"
+},
+{
+"name": "Harbin (China)",
+"kind": "city",
+"t": 1798118423.4,
+"lat": 45.7519,
+"lon": 126.648,
+"tz": "Asia/Shanghai",
+"country": "China"
+},
+{
+"name": "Irkutsk (Russia)",
+"kind": "city",
+"t": 1798118702.7,
+"lat": 52.32,
+"lon": 104.245,
+"tz": "Asia/Irkutsk",
+"country": "Russia"
+},
+{
+"name": "Mongolia",
+"kind": "country",
+"t": 1798118785.1,
+"lat": 47.9186,
+"lon": 106.9147,
+"tz": "Asia/Ulaanbaatar",
+"country": "Mongolia"
+},
+{
+"name": "Beijing (China)",
+"kind": "city",
+"t": 1798118968.2,
+"lat": 39.9308,
+"lon": 116.3863,
+"tz": "Asia/Shanghai",
+"country": "China"
+},
+{
+"name": "Wuhan (China)",
+"kind": "city",
+"t": 1798119134.1,
+"lat": 30.582,
+"lon": 114.2681,
+"tz": "Asia/Shanghai",
+"country": "China"
+},
+{
+"name": "Xian (China)",
+"kind": "city",
+"t": 1798119236.3,
+"lat": 34.277,
+"lon": 108.8931,
+"tz": "Asia/Shanghai",
+"country": "China"
+},
+{
+"name": "Chongqing (China)",
+"kind": "city",
+"t": 1798119325.2,
+"lat": 29.5669,
+"lon": 106.593,
+"tz": "Asia/Shanghai",
+"country": "China"
+},
+{
+"name": "Kunming (China)",
+"kind": "city",
+"t": 1798119424.4,
+"lat": 25.0719,
+"lon": 102.678,
+"tz": "Asia/Shanghai",
+"country": "China"
+},
+{
+"name": "Hechi (China)",
+"kind": "city",
+"t": 1798119510.3,
+"lat": 24.6953,
+"lon": 108.083,
+"tz": "Asia/Shanghai",
+"country": "China"
+},
+{
+"name": "Guangzhou (China)",
+"kind": "city",
+"t": 1798119598.1,
+"lat": 23.1469,
+"lon": 113.3231,
+"tz": "Asia/Shanghai",
+"country": "China"
+},
+{
+"name": "Hong Kong",
+"kind": "country",
+"t": 1798119618.3,
+"lat": 22.3069,
+"lon": 114.1831,
+"tz": "Asia/Hong_Kong",
+"country": "Hong Kong"
+},
+{
+"name": "Macau",
+"kind": "country",
+"t": 1798119628.8,
+"lat": 22.203,
+"lon": 113.545,
+"tz": "Asia/Macau",
+"country": "Macau"
+},
+{
+"name": "Malaysia",
+"kind": "country",
+"t": 1798120016.9,
+"lat": 3.1686,
+"lon": 101.698,
+"tz": "Asia/Kuala_Lumpur",
+"country": "Malaysia"
+},
+{
+"name": "Singapore",
+"kind": "country",
+"t": 1798120066.7,
+"lat": 1.295,
+"lon": 103.8539,
+"tz": "Asia/Singapore",
+"country": "Singapore"
+},
+{
+"name": "Perth (Australia)",
+"kind": "city",
+"t": 1798120680.0,
+"lat": -31.9531,
+"lon": 115.8381,
+"tz": "Australia/Perth",
+"country": "Australia"
+},
+{
+"name": "Surabaya (Indonesia)",
+"kind": "city",
+"t": 1798121126.5,
+"lat": -7.2473,
+"lon": 112.7489,
+"tz": "Asia/Jakarta",
+"country": "Indonesia"
+},
+{
+"name": "Jakarta (Indonesia)",
+"kind": "city",
+"t": 1798121205.0,
+"lat": -6.1725,
+"lon": 106.8275,
+"tz": "Asia/Jakarta",
+"country": "Indonesia"
+},
+{
+"name": "Pontianak (Indonesia)",
+"kind": "city",
+"t": 1798121292.0,
+"lat": -0.03,
+"lon": 109.32,
+"tz": "Asia/Pontianak",
+"country": "Indonesia"
+},
+{
+"name": "Padang (Indonesia)",
+"kind": "city",
+"t": 1798121410.3,
+"lat": -0.9581,
+"lon": 100.3581,
+"tz": "Asia/Jakarta",
+"country": "Indonesia"
+},
+{
+"name": "Medan (Indonesia)",
+"kind": "city",
+"t": 1798121474.0,
+"lat": 3.5819,
+"lon": 98.6481,
+"tz": "Asia/Jakarta",
+"country": "Indonesia"
+},
+{
+"name": "Hat Yai (Thailand)",
+"kind": "city",
+"t": 1798121524.7,
+"lat": 6.9964,
+"lon": 100.4714,
+"tz": "Asia/Bangkok",
+"country": "Thailand"
+},
+{
+"name": "Cambodia",
+"kind": "country",
+"t": 1798121607.7,
+"lat": 11.552,
+"lon": 104.9147,
+"tz": "Asia/Phnom_Penh",
+"country": "Cambodia"
+},
+{
+"name": "Ho Chi Minh City (Vietnam)",
+"kind": "city",
+"t": 1798121632.7,
+"lat": 10.782,
+"lon": 106.6931,
+"tz": "Asia/Ho_Chi_Minh",
+"country": "Vietnam"
+},
+{
+"name": "Da Nang (Vietnam)",
+"kind": "city",
+"t": 1798121704.8,
+"lat": 16.06,
+"lon": 108.25,
+"tz": "Asia/Ho_Chi_Minh",
+"country": "Vietnam"
+},
+{
+"name": "Bangkok (Thailand)",
+"kind": "city",
+"t": 1798121807.5,
+"lat": 13.7519,
+"lon": 100.5147,
+"tz": "Asia/Bangkok",
+"country": "Thailand"
+},
+{
+"name": "Chiang Mai (Thailand)",
+"kind": "city",
+"t": 1798121876.5,
+"lat": 18.8,
+"lon": 98.98,
+"tz": "Asia/Bangkok",
+"country": "Thailand"
+},
+{
+"name": "Laos",
+"kind": "country",
+"t": 1798121923.0,
+"lat": 17.9667,
+"lon": 102.6,
+"tz": "Asia/Vientiane",
+"country": "Laos"
+},
+{
+"name": "Hanoi (Vietnam)",
+"kind": "city",
+"t": 1798121979.9,
+"lat": 21.0353,
+"lon": 105.8481,
+"tz": "Asia/Ho_Chi_Minh",
+"country": "Vietnam"
+},
+{
+"name": "Novosibirsk (Russia)",
+"kind": "city",
+"t": 1798122480.0,
+"lat": 55.0319,
+"lon": 82.9581,
+"tz": "Asia/Novosibirsk",
+"country": "Russia"
+},
+{
+"name": "Myanmar",
+"kind": "country",
+"t": 1798124280.0,
+"lat": 19.7685,
+"lon": 96.1167,
+"tz": "Asia/Yangon",
+"country": "Myanmar"
+},
+{
+"name": "Bangladesh",
+"kind": "country",
+"t": 1798124542.0,
+"lat": 23.725,
+"lon": 90.4066,
+"tz": "Asia/Dhaka",
+"country": "Bangladesh"
+},
+{
+"name": "Bhutan",
+"kind": "country",
+"t": 1798124623.9,
+"lat": 27.473,
+"lon": 89.639,
+"tz": "Asia/Thimphu",
+"country": "Bhutan"
+},
+{
+"name": "Ürümqi (China)",
+"kind": "city",
+"t": 1798124976.4,
+"lat": 43.807,
+"lon": 87.5731,
+"tz": "Asia/Urumqi",
+"country": "China"
+},
+{
+"name": "Kyrgyzstan",
+"kind": "country",
+"t": 1798125180.0,
+"lat": 42.875,
+"lon": 74.5833,
+"tz": "Asia/Bishkek",
+"country": "Kyrgyzstan"
+},
+{
+"name": "Nepal",
+"kind": "country",
+"t": 1798126080.0,
+"lat": 27.7186,
+"lon": 85.3147,
+"tz": "Asia/Kathmandu",
+"country": "Nepal"
+},
+{
+"name": "Patna (India)",
+"kind": "city",
+"t": 1798126260.8,
+"lat": 25.6269,
+"lon": 85.1281,
+"tz": "Asia/Kolkata",
+"country": "India"
+},
+{
+"name": "Lucknow (India)",
+"kind": "city",
+"t": 1798126376.0,
+"lat": 26.857,
+"lon": 80.9131,
+"tz": "Asia/Kolkata",
+"country": "India"
+},
+{
+"name": "New Delhi (India)",
+"kind": "city",
+"t": 1798126483.7,
+"lat": 28.6,
+"lon": 77.2,
+"tz": "Asia/Kolkata",
+"country": "India"
+},
+{
+"name": "Ahmedabad (India)",
+"kind": "city",
+"t": 1798126685.0,
+"lat": 23.032,
+"lon": 72.5781,
+"tz": "Asia/Kolkata",
+"country": "India"
+},
+{
+"name": "Mumbai (India)",
+"kind": "city",
+"t": 1798126801.5,
+"lat": 19.0189,
+"lon": 72.855,
+"tz": "Asia/Kolkata",
+"country": "India"
+},
+{
+"name": "Coimbatore (India)",
+"kind": "city",
+"t": 1798127060.5,
+"lat": 11.0019,
+"lon": 76.9481,
+"tz": "Asia/Kolkata",
+"country": "India"
+},
+{
+"name": "Sri Lanka",
+"kind": "country",
+"t": 1798127204.8,
+"lat": 6.932,
+"lon": 79.8578,
+"tz": "Asia/Colombo",
+"country": "Sri Lanka"
+},
+{
+"name": "Chennai (India)",
+"kind": "city",
+"t": 1798127383.7,
+"lat": 13.0919,
+"lon": 80.2781,
+"tz": "Asia/Kolkata",
+"country": "India"
+},
+{
+"name": "Hyderabad (India)",
+"kind": "city",
+"t": 1798127518.3,
+"lat": 17.4019,
+"lon": 78.478,
+"tz": "Asia/Kolkata",
+"country": "India"
+},
+{
+"name": "Nagpur (India)",
+"kind": "city",
+"t": 1798127628.8,
+"lat": 21.1719,
+"lon": 79.088,
+"tz": "Asia/Kolkata",
+"country": "India"
+},
+{
+"name": "Kolkata (India)",
+"kind": "city",
+"t": 1798127880.0,
+"lat": 22.4969,
+"lon": 88.3227,
+"tz": "Asia/Kolkata",
+"country": "India"
+},
+{
+"name": "Multan (Pakistan)",
+"kind": "city",
+"t": 1798128225.6,
+"lat": 30.2019,
+"lon": 71.4531,
+"tz": "Asia/Karachi",
+"country": "Pakistan"
+},
+{
+"name": "Islamabad (Pakistan)",
+"kind": "city",
+"t": 1798128276.1,
+"lat": 33.7019,
+"lon": 73.1647,
+"tz": "Asia/Karachi",
+"country": "Pakistan"
+},
+{
+"name": "Tajikistan",
+"kind": "country",
+"t": 1798128356.1,
+"lat": 38.56,
+"lon": 68.7739,
+"tz": "Asia/Dushanbe",
+"country": "Tajikistan"
+},
+{
+"name": "Uzbekistan",
+"kind": "country",
+"t": 1798128393.2,
+"lat": 41.3136,
+"lon": 69.293,
+"tz": "Asia/Tashkent",
+"country": "Uzbekistan"
+},
+{
+"name": "Shymkent (Kazakhstan)",
+"kind": "city",
+"t": 1798128406.9,
+"lat": 42.32,
+"lon": 69.595,
+"tz": "Asia/Qyzylorda",
+"country": "Kazakhstan"
+},
+{
+"name": "Almaty (Kazakhstan)",
+"kind": "city",
+"t": 1798128479.6,
+"lat": 43.3269,
+"lon": 76.9131,
+"tz": "Asia/Almaty",
+"country": "Kazakhstan"
+},
+{
+"name": "Oskemen (Kazakhstan)",
+"kind": "city",
+"t": 1798128582.4,
+"lat": 49.99,
+"lon": 82.6149,
+"tz": "Asia/Almaty",
+"country": "Kazakhstan"
+},
+{
+"name": "Surgut (Russia)",
+"kind": "city",
+"t": 1798128747.3,
+"lat": 61.2599,
+"lon": 73.425,
+"tz": "Asia/Yekaterinburg",
+"country": "Russia"
+},
+{
+"name": "Yekaterinburg (Russia)",
+"kind": "city",
+"t": 1798128852.7,
+"lat": 56.852,
+"lon": 60.598,
+"tz": "Asia/Yekaterinburg",
+"country": "Russia"
+},
+{
+"name": "Nur-Sultan (Kazakhstan)",
+"kind": "city",
+"t": 1798128965.9,
+"lat": 51.1811,
+"lon": 71.4278,
+"tz": "Asia/Qyzylorda",
+"country": "Kazakhstan"
+},
+{
+"name": "Turkmenistan",
+"kind": "country",
+"t": 1798129180.6,
+"lat": 37.95,
+"lon": 58.3833,
+"tz": "Asia/Ashgabat",
+"country": "Turkmenistan"
+},
+{
+"name": "Quetta (Pakistan)",
+"kind": "city",
+"t": 1798129320.7,
+"lat": 30.2219,
+"lon": 67.023,
+"tz": "Asia/Karachi",
+"country": "Pakistan"
+},
+{
+"name": "Karachi (Pakistan)",
+"kind": "city",
+"t": 1798129391.9,
+"lat": 24.8719,
+"lon": 66.9881,
+"tz": "Asia/Karachi",
+"country": "Pakistan"
+},
+{
+"name": "the Maldives",
+"kind": "country",
+"t": 1798129680.0,
+"lat": 4.1667,
+"lon": 73.4999,
+"tz": "Indian/Maldives",
+"country": "the Maldives"
+},
+{
+"name": "Afghanistan",
+"kind": "country",
+"t": 1798131480.0,
+"lat": 34.5186,
+"lon": 69.1813,
+"tz": "Asia/Kabul",
+"country": "Afghanistan"
+},
+{
+"name": "Oman",
+"kind": "country",
+"t": 1798131797.5,
+"lat": 23.6133,
+"lon": 58.5933,
+"tz": "Asia/Muscat",
+"country": "Oman"
+},
+{
+"name": "Azerbaijan",
+"kind": "country",
+"t": 1798132050.7,
+"lat": 40.3972,
+"lon": 49.8603,
+"tz": "Asia/Baku",
+"country": "Azerbaijan"
+},
+{
+"name": "Samara (Russia)",
+"kind": "city",
+"t": 1798132227.7,
+"lat": 53.197,
+"lon": 50.1493,
+"tz": "Europe/Samara",
+"country": "Russia"
+},
+{
+"name": "Georgia (the country)",
+"kind": "country",
+"t": 1798132393.9,
+"lat": 41.727,
+"lon": 44.7888,
+"tz": "Asia/Tbilisi",
+"country": "Georgia (the country)"
+},
+{
+"name": "Armenia",
+"kind": "country",
+"t": 1798132415.4,
+"lat": 40.1831,
+"lon": 44.5116,
+"tz": "Asia/Yerevan",
+"country": "Armenia"
+},
+{
+"name": "the United Arab Emirates",
+"kind": "country",
+"t": 1798132660.9,
+"lat": 24.4667,
+"lon": 54.3666,
+"tz": "Asia/Dubai",
+"country": "the United Arab Emirates"
+},
+{
+"name": "the Seychelles",
+"kind": "country",
+"t": 1798133063.3,
+"lat": -4.6166,
+"lon": 55.45,
+"tz": "Indian/Mahe",
+"country": "the Seychelles"
+},
+{
+"name": "Mauritius",
+"kind": "country",
+"t": 1798133280.0,
+"lat": -20.1666,
+"lon": 57.5,
+"tz": "Indian/Mauritius",
+"country": "Mauritius"
+},
+{
+"name": "Shiraz (Iran)",
+"kind": "city",
+"t": 1798134596.2,
+"lat": 29.6319,
+"lon": 52.5681,
+"tz": "Asia/Tehran",
+"country": "Iran"
+},
+{
+"name": "Mashhad (Iran)",
+"kind": "city",
+"t": 1798134808.1,
+"lat": 36.272,
+"lon": 59.5681,
+"tz": "Asia/Tehran",
+"country": "Iran"
+},
+{
+"name": "Tehran (Iran)",
+"kind": "city",
+"t": 1798134966.3,
+"lat": 35.6739,
+"lon": 51.4224,
+"tz": "Asia/Tehran",
+"country": "Iran"
+},
+{
+"name": "Tabriz (Iran)",
+"kind": "city",
+"t": 1798135080.0,
+"lat": 38.0882,
+"lon": 46.2993,
+"tz": "Asia/Tehran",
+"country": "Iran"
+},
+{
+"name": "Makhachkala (Russia)",
+"kind": "city",
+"t": 1798135294.1,
+"lat": 42.98,
+"lon": 47.5,
+"tz": "Europe/Moscow",
+"country": "Russia"
+},
+{
+"name": "Krasnodar (Russia)",
+"kind": "city",
+"t": 1798135416.0,
+"lat": 45.02,
+"lon": 39.0,
+"tz": "Europe/Moscow",
+"country": "Russia"
+},
+{
+"name": "Kharkiv (Ukraine)",
+"kind": "city",
+"t": 1798135516.6,
+"lat": 50.0019,
+"lon": 36.2481,
+"tz": "Europe/Simferopol",
+"country": "Ukraine"
+},
+{
+"name": "Moscow (Russia)",
+"kind": "city",
+"t": 1798135626.5,
+"lat": 55.7541,
+"lon": 37.6136,
+"tz": "Europe/Moscow",
+"country": "Russia"
+},
+{
+"name": "Archangel (Russia)",
+"kind": "city",
+"t": 1798135795.7,
+"lat": 64.575,
+"lon": 40.545,
+"tz": "Europe/Moscow",
+"country": "Russia"
+},
+{
+"name": "Belarus",
+"kind": "country",
+"t": 1798136032.5,
+"lat": 53.9019,
+"lon": 27.5647,
+"tz": "Europe/Minsk",
+"country": "Belarus"
+},
+{
+"name": "Kyiv (Ukraine)",
+"kind": "city",
+"t": 1798136106.4,
+"lat": 50.4353,
+"lon": 30.5147,
+"tz": "Europe/Simferopol",
+"country": "Ukraine"
+},
+{
+"name": "Odessa (Ukraine)",
+"kind": "city",
+"t": 1798136181.1,
+"lat": 46.492,
+"lon": 30.7081,
+"tz": "Europe/Simferopol",
+"country": "Ukraine"
+},
+{
+"name": "Istanbul (Turkey)",
+"kind": "city",
+"t": 1798136285.6,
+"lat": 41.1069,
+"lon": 29.0081,
+"tz": "Europe/Istanbul",
+"country": "Turkey"
+},
+{
+"name": "Ankara (Turkey)",
+"kind": "city",
+"t": 1798136345.3,
+"lat": 39.9292,
+"lon": 32.8624,
+"tz": "Europe/Istanbul",
+"country": "Turkey"
+},
+{
+"name": "Antalya (Turkey)",
+"kind": "city",
+"t": 1798136411.1,
+"lat": 36.8919,
+"lon": 30.698,
+"tz": "Europe/Istanbul",
+"country": "Turkey"
+},
+{
+"name": "Adana (Turkey)",
+"kind": "city",
+"t": 1798136481.0,
+"lat": 36.9969,
+"lon": 35.3181,
+"tz": "Europe/Istanbul",
+"country": "Turkey"
+},
+{
+"name": "Syria",
+"kind": "country",
+"t": 1798136548.8,
+"lat": 33.502,
+"lon": 36.2981,
+"tz": "Asia/Damascus",
+"country": "Syria"
+},
+{
+"name": "Jordan",
+"kind": "country",
+"t": 1798136578.7,
+"lat": 31.952,
+"lon": 35.9314,
+"tz": "Asia/Amman",
+"country": "Jordan"
+},
+{
+"name": "Iraq",
+"kind": "country",
+"t": 1798136716.0,
+"lat": 33.3406,
+"lon": 44.3919,
+"tz": "Asia/Baghdad",
+"country": "Iraq"
+},
+{
+"name": "Kuwait",
+"kind": "country",
+"t": 1798136810.8,
+"lat": 29.3717,
+"lon": 47.9764,
+"tz": "Asia/Kuwait",
+"country": "Kuwait"
+},
+{
+"name": "Bahrain",
+"kind": "country",
+"t": 1798136884.4,
+"lat": 26.2361,
+"lon": 50.5831,
+"tz": "Asia/Bahrain",
+"country": "Bahrain"
+},
+{
+"name": "Qatar",
+"kind": "country",
+"t": 1798136908.6,
+"lat": 25.2866,
+"lon": 51.533,
+"tz": "Asia/Qatar",
+"country": "Qatar"
+},
+{
+"name": "Riyadh (Saudi Arabia)",
+"kind": "city",
+"t": 1798136991.2,
+"lat": 24.6428,
+"lon": 46.7708,
+"tz": "Asia/Riyadh",
+"country": "Saudi Arabia"
+},
+{
+"name": "Tabuk (Saudi Arabia)",
+"kind": "city",
+"t": 1798137178.0,
+"lat": 28.3838,
+"lon": 36.555,
+"tz": "Asia/Riyadh",
+"country": "Saudi Arabia"
+},
+{
+"name": "Jeddah (Saudi Arabia)",
+"kind": "city",
+"t": 1798137315.7,
+"lat": 21.5188,
+"lon": 39.2173,
+"tz": "Asia/Riyadh",
+"country": "Saudi Arabia"
+},
+{
+"name": "Eritrea",
+"kind": "country",
+"t": 1798137432.8,
+"lat": 15.3333,
+"lon": 38.9333,
+"tz": "Africa/Asmara",
+"country": "Eritrea"
+},
+{
+"name": "Yemen",
+"kind": "country",
+"t": 1798137529.0,
+"lat": 15.3567,
+"lon": 44.2046,
+"tz": "Asia/Aden",
+"country": "Yemen"
+},
+{
+"name": "Djibouti",
+"kind": "country",
+"t": 1798137602.7,
+"lat": 11.595,
+"lon": 43.148,
+"tz": "Africa/Djibouti",
+"country": "Djibouti"
+},
+{
+"name": "Dire Dawa (Ethiopia)",
+"kind": "city",
+"t": 1798137647.6,
+"lat": 9.59,
+"lon": 41.86,
+"tz": "Africa/Addis_Ababa",
+"country": "Ethiopia"
+},
+{
+"name": "Addis Ababa (Ethiopia)",
+"kind": "city",
+"t": 1798137707.6,
+"lat": 9.0353,
+"lon": 38.6981,
+"tz": "Africa/Addis_Ababa",
+"country": "Ethiopia"
+},
+{
+"name": "Somalia",
+"kind": "country",
+"t": 1798137889.5,
+"lat": 2.0686,
+"lon": 45.3647,
+"tz": "Africa/Mogadishu",
+"country": "Somalia"
+},
+{
+"name": "Uganda",
+"kind": "country",
+"t": 1798138133.6,
+"lat": 0.3186,
+"lon": 32.5814,
+"tz": "Africa/Kampala",
+"country": "Uganda"
+},
+{
+"name": "Mwanza (Tanzania)",
+"kind": "city",
+"t": 1798138187.7,
+"lat": -2.52,
+"lon": 32.93,
+"tz": "Africa/Dar_es_Salaam",
+"country": "Tanzania"
+},
+{
+"name": "Nairobi (Kenya)",
+"kind": "city",
+"t": 1798138264.8,
+"lat": -1.2814,
+"lon": 36.8147,
+"tz": "Africa/Nairobi",
+"country": "Kenya"
+},
+{
+"name": "Moshi (Tanzania)",
+"kind": "city",
+"t": 1798138305.0,
+"lat": -3.3396,
+"lon": 37.34,
+"tz": "Africa/Dar_es_Salaam",
+"country": "Tanzania"
+},
+{
+"name": "Mombasa (Kenya)",
+"kind": "city",
+"t": 1798138351.2,
+"lat": -4.0381,
+"lon": 39.688,
+"tz": "Africa/Nairobi",
+"country": "Kenya"
+},
+{
+"name": "Dar es Salaam (Tanzania)",
+"kind": "city",
+"t": 1798138404.1,
+"lat": -6.7981,
+"lon": 39.2664,
+"tz": "Africa/Dar_es_Salaam",
+"country": "Tanzania"
+},
+{
+"name": "the Comoros",
+"kind": "country",
+"t": 1798138522.9,
+"lat": -11.7042,
+"lon": 43.2402,
+"tz": "Indian/Comoro",
+"country": "the Comoros"
+},
+{
+"name": "Madagascar",
+"kind": "country",
+"t": 1798138680.0,
+"lat": -18.9147,
+"lon": 47.5147,
+"tz": "Indian/Antananarivo",
+"country": "Madagascar"
+},
+{
+"name": "Malawi",
+"kind": "country",
+"t": 1798139044.3,
+"lat": -13.9833,
+"lon": 33.7833,
+"tz": "Africa/Blantyre",
+"country": "Malawi"
+},
+{
+"name": "Zambia",
+"kind": "country",
+"t": 1798139140.1,
+"lat": -15.4147,
+"lon": 28.2814,
+"tz": "Africa/Lusaka",
+"country": "Zambia"
+},
+{
+"name": "Zimbabwe",
+"kind": "country",
+"t": 1798139202.2,
+"lat": -17.8158,
+"lon": 31.0428,
+"tz": "Africa/Harare",
+"country": "Zimbabwe"
+},
+{
+"name": "Botswana",
+"kind": "country",
+"t": 1798139347.1,
+"lat": -24.6463,
+"lon": 25.9119,
+"tz": "Africa/Gaborone",
+"country": "Botswana"
+},
+{
+"name": "Johannesburg (South Africa)",
+"kind": "city",
+"t": 1798139389.6,
+"lat": -26.1681,
+"lon": 28.0281,
+"tz": "Africa/Johannesburg",
+"country": "South Africa"
+},
+{
+"name": "Eswatini",
+"kind": "country",
+"t": 1798139438.1,
+"lat": -26.3167,
+"lon": 31.1333,
+"tz": "Africa/Mbabane",
+"country": "Eswatini"
+},
+{
+"name": "Mozambique",
+"kind": "country",
+"t": 1798139461.7,
+"lat": -25.9533,
+"lon": 32.5872,
+"tz": "Africa/Maputo",
+"country": "Mozambique"
+},
+{
+"name": "Durban (South Africa)",
+"kind": "city",
+"t": 1798139534.0,
+"lat": -29.8631,
+"lon": 30.9781,
+"tz": "Africa/Johannesburg",
+"country": "South Africa"
+},
+{
+"name": "Lesotho",
+"kind": "country",
+"t": 1798139587.6,
+"lat": -29.3167,
+"lon": 27.4833,
+"tz": "Africa/Maseru",
+"country": "Lesotho"
+},
+{
+"name": "Port Elizabeth (South Africa)",
+"kind": "city",
+"t": 1798139673.2,
+"lat": -33.9681,
+"lon": 25.5981,
+"tz": "Africa/Johannesburg",
+"country": "South Africa"
+},
+{
+"name": "Cape Town (South Africa)",
+"kind": "city",
+"t": 1798139776.5,
+"lat": -33.9181,
+"lon": 18.433,
+"tz": "Africa/Johannesburg",
+"country": "South Africa"
+},
+{
+"name": "Namibia",
+"kind": "country",
+"t": 1798139974.8,
+"lat": -22.57,
+"lon": 17.0835,
+"tz": "Africa/Windhoek",
+"country": "Namibia"
+},
+{
+"name": "Burundi",
+"kind": "country",
+"t": 1798140367.4,
+"lat": -3.3761,
+"lon": 29.36,
+"tz": "Africa/Bujumbura",
+"country": "Burundi"
+},
+{
+"name": "Rwanda",
+"kind": "country",
+"t": 1798140395.0,
+"lat": -1.9516,
+"lon": 30.0586,
+"tz": "Africa/Kigali",
+"country": "Rwanda"
+},
+{
+"name": "South Sudan",
+"kind": "country",
+"t": 1798140500.6,
+"lat": 4.0904,
+"lon": 30.68,
+"tz": "Africa/Juba",
+"country": "South Sudan"
+},
+{
+"name": "Khartoum (Sudan)",
+"kind": "city",
+"t": 1798140702.9,
+"lat": 15.59,
+"lon": 32.5322,
+"tz": "Africa/Khartoum",
+"country": "Sudan"
+},
+{
+"name": "Kassala (Sudan)",
+"kind": "city",
+"t": 1798140767.6,
+"lat": 15.46,
+"lon": 36.39,
+"tz": "Africa/Khartoum",
+"country": "Sudan"
+},
+{
+"name": "Port Sudan (Sudan)",
+"kind": "city",
+"t": 1798140841.1,
+"lat": 19.6158,
+"lon": 37.2164,
+"tz": "Africa/Khartoum",
+"country": "Sudan"
+},
+{
+"name": "Luxor (Egypt)",
+"kind": "city",
+"t": 1798140969.8,
+"lat": 25.7,
+"lon": 32.65,
+"tz": "Africa/Cairo",
+"country": "Egypt"
+},
+{
+"name": "Cairo (Egypt)",
+"kind": "city",
+"t": 1798141048.4,
+"lat": 30.0519,
+"lon": 31.248,
+"tz": "Africa/Cairo",
+"country": "Egypt"
+},
+{
+"name": "Palestine",
+"kind": "country",
+"t": 1798141102.6,
+"lat": 31.53,
+"lon": 34.445,
+"tz": "Asia/Gaza",
+"country": "Palestine"
+},
+{
+"name": "Israel",
+"kind": "country",
+"t": 1798141114.7,
+"lat": 31.7784,
+"lon": 35.2066,
+"tz": "Asia/Jerusalem",
+"country": "Israel"
+},
+{
+"name": "Lebanon",
+"kind": "country",
+"t": 1798141151.4,
+"lat": 33.8739,
+"lon": 35.5078,
+"tz": "Asia/Beirut",
+"country": "Lebanon"
+},
+{
+"name": "Cyprus",
+"kind": "country",
+"t": 1798141189.4,
+"lat": 35.1667,
+"lon": 33.3666,
+"tz": "Asia/Nicosia",
+"country": "Cyprus"
+},
+{
+"name": "Greece",
+"kind": "country",
+"t": 1798141332.5,
+"lat": 37.9853,
+"lon": 23.7314,
+"tz": "Europe/Athens",
+"country": "Greece"
+},
+{
+"name": "Bulgaria",
+"kind": "country",
+"t": 1798141414.4,
+"lat": 42.6853,
+"lon": 23.3147,
+"tz": "Europe/Sofia",
+"country": "Bulgaria"
+},
+{
+"name": "Romania",
+"kind": "country",
+"t": 1798141460.8,
+"lat": 44.4353,
+"lon": 26.098,
+"tz": "Europe/Bucharest",
+"country": "Romania"
+},
+{
+"name": "Moldova",
+"kind": "country",
+"t": 1798141516.6,
+"lat": 47.005,
+"lon": 28.8577,
+"tz": "Europe/Chisinau",
+"country": "Moldova"
+},
+{
+"name": "Lithuania",
+"kind": "country",
+"t": 1798141655.6,
+"lat": 54.6834,
+"lon": 25.3166,
+"tz": "Europe/Vilnius",
+"country": "Lithuania"
+},
+{
+"name": "Latvia",
+"kind": "country",
+"t": 1798141696.7,
+"lat": 56.95,
+"lon": 24.1,
+"tz": "Europe/Riga",
+"country": "Latvia"
+},
+{
+"name": "Estonia",
+"kind": "country",
+"t": 1798141740.3,
+"lat": 59.4339,
+"lon": 24.728,
+"tz": "Europe/Tallinn",
+"country": "Estonia"
+},
+{
+"name": "Finland",
+"kind": "country",
+"t": 1798141753.3,
+"lat": 60.1775,
+"lon": 24.9322,
+"tz": "Europe/Helsinki",
+"country": "Finland"
+},
+{
+"name": "the Aland Islands",
+"kind": "country",
+"t": 1798141796.5,
+"lat": 60.097,
+"lon": 19.949,
+"tz": "Europe/Mariehamn",
+"country": "the Aland Islands"
+},
+{
+"name": "Kaliningrad (Russia)",
+"kind": "city",
+"t": 1798141890.4,
+"lat": 54.7,
+"lon": 20.4973,
+"tz": "Europe/Kaliningrad",
+"country": "Russia"
+},
+{
+"name": "Libya",
+"kind": "country",
+"t": 1798142280.0,
+"lat": 32.8925,
+"lon": 13.18,
+"tz": "Africa/Tripoli",
+"country": "Libya"
+},
+{
+"name": "Malta",
+"kind": "country",
+"t": 1798142453.1,
+"lat": 35.8997,
+"lon": 14.5147,
+"tz": "Europe/Malta",
+"country": "Malta"
+},
+{
+"name": "Palermo (Italy)",
+"kind": "city",
+"t": 1798142493.1,
+"lat": 38.127,
+"lon": 13.3481,
+"tz": "Europe/Rome",
+"country": "Italy"
+},
+{
+"name": "Tunisia",
+"kind": "country",
+"t": 1798142540.2,
+"lat": 36.8028,
+"lon": 10.1797,
+"tz": "Africa/Tunis",
+"country": "Tunisia"
+},
+{
+"name": "Annaba (Algeria)",
+"kind": "city",
+"t": 1798142572.3,
+"lat": 36.92,
+"lon": 7.76,
+"tz": "Africa/Algiers",
+"country": "Algeria"
+},
+{
+"name": "Algiers (Algeria)",
+"kind": "city",
+"t": 1798142634.9,
+"lat": 36.765,
+"lon": 3.0486,
+"tz": "Africa/Algiers",
+"country": "Algeria"
+},
+{
+"name": "Monaco",
+"kind": "country",
+"t": 1798142762.9,
+"lat": 43.7396,
+"lon": 7.4069,
+"tz": "Europe/Monaco",
+"country": "Monaco"
+},
+{
+"name": "Milan (Italy)",
+"kind": "city",
+"t": 1798142798.5,
+"lat": 45.4719,
+"lon": 9.2031,
+"tz": "Europe/Rome",
+"country": "Italy"
+},
+{
+"name": "Liechtenstein",
+"kind": "country",
+"t": 1798142826.3,
+"lat": 47.1337,
+"lon": 9.5167,
+"tz": "Europe/Vaduz",
+"country": "Liechtenstein"
+},
+{
+"name": "Stuttgart (Germany)",
+"kind": "city",
+"t": 1798142853.8,
+"lat": 48.78,
+"lon": 9.2,
+"tz": "Europe/Berlin",
+"country": "Germany"
+},
+{
+"name": "Berlin (Germany)",
+"kind": "city",
+"t": 1798142929.9,
+"lat": 52.5238,
+"lon": 13.3996,
+"tz": "Europe/Berlin",
+"country": "Germany"
+},
+{
+"name": "Czechia",
+"kind": "country",
+"t": 1798142971.8,
+"lat": 50.0853,
+"lon": 14.464,
+"tz": "Europe/Prague",
+"country": "Czechia"
+},
+{
+"name": "Austria",
+"kind": "country",
+"t": 1798143009.2,
+"lat": 48.202,
+"lon": 16.3647,
+"tz": "Europe/Vienna",
+"country": "Austria"
+},
+{
+"name": "Slovakia",
+"kind": "country",
+"t": 1798143017.6,
+"lat": 48.15,
+"lon": 17.117,
+"tz": "Europe/Bratislava",
+"country": "Slovakia"
+},
+{
+"name": "Croatia",
+"kind": "country",
+"t": 1798143058.5,
+"lat": 45.8,
+"lon": 16.0,
+"tz": "Europe/Zagreb",
+"country": "Croatia"
+},
+{
+"name": "Slovenia",
+"kind": "country",
+"t": 1798143076.1,
+"lat": 46.0553,
+"lon": 14.515,
+"tz": "Europe/Ljubljana",
+"country": "Slovenia"
+},
+{
+"name": "San Marino",
+"kind": "country",
+"t": 1798143118.8,
+"lat": 43.9361,
+"lon": 12.4418,
+"tz": "Europe/San_Marino",
+"country": "San Marino"
+},
+{
+"name": "Vatican City",
+"kind": "country",
+"t": 1798143152.5,
+"lat": 41.9033,
+"lon": 12.4534,
+"tz": "Europe/Vatican",
+"country": "Vatican City"
+},
+{
+"name": "Rome (Italy)",
+"kind": "city",
+"t": 1798143152.9,
+"lat": 41.8979,
+"lon": 12.4813,
+"tz": "Europe/Rome",
+"country": "Italy"
+},
+{
+"name": "Bari (Italy)",
+"kind": "city",
+"t": 1798143208.9,
+"lat": 41.1142,
+"lon": 16.8728,
+"tz": "Europe/Rome",
+"country": "Italy"
+},
+{
+"name": "Albania",
+"kind": "country",
+"t": 1798143245.8,
+"lat": 41.3275,
+"lon": 19.8189,
+"tz": "Europe/Tirane",
+"country": "Albania"
+},
+{
+"name": "North Macedonia",
+"kind": "country",
+"t": 1798143268.7,
+"lat": 42.0,
+"lon": 21.4335,
+"tz": "Europe/Skopje",
+"country": "North Macedonia"
+},
+{
+"name": "Kosovo",
+"kind": "country",
+"t": 1798143280.2,
+"lat": 42.6667,
+"lon": 21.166,
+"tz": "Europe/Skopje",
+"country": "Kosovo"
+},
+{
+"name": "Montenegro",
+"kind": "country",
+"t": 1798143303.6,
+"lat": 42.466,
+"lon": 19.2663,
+"tz": "Europe/Podgorica",
+"country": "Montenegro"
+},
+{
+"name": "Bosnia and Herzegovina",
+"kind": "country",
+"t": 1798143328.9,
+"lat": 43.85,
+"lon": 18.383,
+"tz": "Europe/Sarajevo",
+"country": "Bosnia and Herzegovina"
+},
+{
+"name": "Serbia",
+"kind": "country",
+"t": 1798143358.4,
+"lat": 44.8206,
+"lon": 20.466,
+"tz": "Europe/Belgrade",
+"country": "Serbia"
+},
+{
+"name": "Hungary",
+"kind": "country",
+"t": 1798143405.6,
+"lat": 47.502,
+"lon": 19.0814,
+"tz": "Europe/Budapest",
+"country": "Hungary"
+},
+{
+"name": "Katowice (Poland)",
+"kind": "city",
+"t": 1798143451.3,
+"lat": 50.2604,
+"lon": 19.02,
+"tz": "Europe/Warsaw",
+"country": "Poland"
+},
+{
+"name": "Warsaw (Poland)",
+"kind": "city",
+"t": 1798143490.2,
+"lat": 52.2519,
+"lon": 20.9981,
+"tz": "Europe/Warsaw",
+"country": "Poland"
+},
+{
+"name": "Gdańsk (Poland)",
+"kind": "city",
+"t": 1798143532.2,
+"lat": 54.36,
+"lon": 18.64,
+"tz": "Europe/Warsaw",
+"country": "Poland"
+},
+{
+"name": "Sweden",
+"kind": "country",
+"t": 1798143615.1,
+"lat": 59.3527,
+"lon": 18.0954,
+"tz": "Europe/Stockholm",
+"country": "Sweden"
+},
+{
+"name": "Norway",
+"kind": "country",
+"t": 1798143677.3,
+"lat": 59.9186,
+"lon": 10.748,
+"tz": "Europe/Oslo",
+"country": "Norway"
+},
+{
+"name": "Denmark",
+"kind": "country",
+"t": 1798143749.3,
+"lat": 55.6805,
+"lon": 12.5615,
+"tz": "Europe/Copenhagen",
+"country": "Denmark"
+},
+{
+"name": "Hamburg (Germany)",
+"kind": "city",
+"t": 1798143792.3,
+"lat": 53.552,
+"lon": 9.9981,
+"tz": "Europe/Berlin",
+"country": "Germany"
+},
+{
+"name": "Essen (Germany)",
+"kind": "city",
+"t": 1798143838.3,
+"lat": 51.45,
+"lon": 7.0166,
+"tz": "Europe/Berlin",
+"country": "Germany"
+},
+{
+"name": "the Netherlands",
+"kind": "country",
+"t": 1798143864.5,
+"lat": 52.3519,
+"lon": 4.9147,
+"tz": "Europe/Amsterdam",
+"country": "the Netherlands"
+},
+{
+"name": "Belgium",
+"kind": "country",
+"t": 1798143890.4,
+"lat": 50.8353,
+"lon": 4.3314,
+"tz": "Europe/Brussels",
+"country": "Belgium"
+},
+{
+"name": "Paris (France)",
+"kind": "city",
+"t": 1798143929.3,
+"lat": 48.8686,
+"lon": 2.3314,
+"tz": "Europe/Paris",
+"country": "France"
+},
+{
+"name": "Luxembourg",
+"kind": "country",
+"t": 1798143972.2,
+"lat": 49.6117,
+"lon": 6.13,
+"tz": "Europe/Luxembourg",
+"country": "Luxembourg"
+},
+{
+"name": "Strasbourg (France)",
+"kind": "city",
+"t": 1798143996.8,
+"lat": 48.58,
+"lon": 7.75,
+"tz": "Europe/Paris",
+"country": "France"
+},
+{
+"name": "Switzerland",
+"kind": "country",
+"t": 1798144024.5,
+"lat": 46.9167,
+"lon": 7.467,
+"tz": "Europe/Zurich",
+"country": "Switzerland"
+},
+{
+"name": "Lyon (France)",
+"kind": "city",
+"t": 1798144060.1,
+"lat": 45.772,
+"lon": 4.8281,
+"tz": "Europe/Paris",
+"country": "France"
+},
+{
+"name": "Toulouse (France)",
+"kind": "city",
+"t": 1798144113.6,
+"lat": 43.6219,
+"lon": 1.448,
+"tz": "Europe/Paris",
+"country": "France"
+},
+{
+"name": "Andorra",
+"kind": "country",
+"t": 1798144132.2,
+"lat": 42.5,
+"lon": 1.5165,
+"tz": "Europe/Andorra",
+"country": "Andorra"
+},
+{
+"name": "Barcelona (Spain)",
+"kind": "city",
+"t": 1798144152.4,
+"lat": 41.3852,
+"lon": 2.1814,
+"tz": "Europe/Madrid",
+"country": "Spain"
+},
+{
+"name": "Madrid (Spain)",
+"kind": "city",
+"t": 1798144227.7,
+"lat": 40.402,
+"lon": -3.6853,
+"tz": "Europe/Madrid",
+"country": "Spain"
+},
+{
+"name": "Seville (Spain)",
+"kind": "city",
+"t": 1798144285.5,
+"lat": 37.405,
+"lon": -5.98,
+"tz": "Europe/Madrid",
+"country": "Spain"
+},
+{
+"name": "Gibraltar",
+"kind": "country",
+"t": 1798144308.0,
+"lat": 36.1324,
+"lon": -5.3781,
+"tz": "Europe/Gibraltar",
+"country": "Gibraltar"
+},
+{
+"name": "Arak (Algeria)",
+"kind": "city",
+"t": 1798144529.7,
+"lat": 25.28,
+"lon": 3.75,
+"tz": "Africa/Algiers",
+"country": "Algeria"
+},
+{
+"name": "Niger",
+"kind": "country",
+"t": 1798144726.3,
+"lat": 13.5187,
+"lon": 2.1147,
+"tz": "Africa/Niamey",
+"country": "Niger"
+},
+{
+"name": "Kano (Nigeria)",
+"kind": "city",
+"t": 1798144832.8,
+"lat": 12.0019,
+"lon": 8.5181,
+"tz": "Africa/Lagos",
+"country": "Nigeria"
+},
+{
+"name": "Abuja (Nigeria)",
+"kind": "city",
+"t": 1798144883.7,
+"lat": 9.0853,
+"lon": 7.5314,
+"tz": "Africa/Lagos",
+"country": "Nigeria"
+},
+{
+"name": "Benin",
+"kind": "country",
+"t": 1798144977.3,
+"lat": 6.402,
+"lon": 2.518,
+"tz": "Africa/Porto-Novo",
+"country": "Benin"
+},
+{
+"name": "Lagos (Nigeria)",
+"kind": "city",
+"t": 1798144991.7,
+"lat": 6.4452,
+"lon": 3.3896,
+"tz": "Africa/Lagos",
+"country": "Nigeria"
+},
+{
+"name": "Port Harcourt (Nigeria)",
+"kind": "city",
+"t": 1798145057.2,
+"lat": 4.8119,
+"lon": 7.0081,
+"tz": "Africa/Lagos",
+"country": "Nigeria"
+},
+{
+"name": "Equatorial Guinea",
+"kind": "country",
+"t": 1798145091.4,
+"lat": 3.75,
+"lon": 8.7833,
+"tz": "Africa/Malabo",
+"country": "Equatorial Guinea"
+},
+{
+"name": "Cameroon",
+"kind": "country",
+"t": 1798145136.6,
+"lat": 3.8686,
+"lon": 11.5147,
+"tz": "Africa/Douala",
+"country": "Cameroon"
+},
+{
+"name": "Gabon",
+"kind": "country",
+"t": 1798145203.6,
+"lat": 0.3854,
+"lon": 9.458,
+"tz": "Africa/Libreville",
+"country": "Gabon"
+},
+{
+"name": "Luanda (Angola)",
+"kind": "city",
+"t": 1798145368.7,
+"lat": -8.8363,
+"lon": 13.2325,
+"tz": "Africa/Luanda",
+"country": "Angola"
+},
+{
+"name": "Huambo (Angola)",
+"kind": "city",
+"t": 1798145445.4,
+"lat": -12.748,
+"lon": 15.7581,
+"tz": "Africa/Luanda",
+"country": "Angola"
+},
+{
+"name": "Congo (Kinshasa)",
+"kind": "country",
+"t": 1798145585.2,
+"lat": -4.3278,
+"lon": 15.313,
+"tz": "Africa/Kinshasa",
+"country": "Congo (Kinshasa)"
+},
+{
+"name": "Congo (Brazzaville)",
+"kind": "country",
+"t": 1798145586.4,
+"lat": -4.2572,
+"lon": 15.2827,
+"tz": "Africa/Brazzaville",
+"country": "Congo (Brazzaville)"
+},
+{
+"name": "the Central African Republic",
+"kind": "country",
+"t": 1798145739.3,
+"lat": 4.3666,
+"lon": 18.5583,
+"tz": "Africa/Bangui",
+"country": "the Central African Republic"
+},
+{
+"name": "Chad",
+"kind": "country",
+"t": 1798145880.0,
+"lat": 12.115,
+"lon": 15.0472,
+"tz": "Africa/Ndjamena",
+"country": "Chad"
+},
+{
+"name": "Sao Tome and Principe",
+"kind": "country",
+"t": 1798146370.0,
+"lat": 0.3334,
+"lon": 6.7333,
+"tz": "Africa/Sao_Tome",
+"country": "Sao Tome and Principe"
+},
+{
+"name": "Togo",
+"kind": "country",
+"t": 1798146575.7,
+"lat": 6.1339,
+"lon": 1.2208,
+"tz": "Africa/Lome",
+"country": "Togo"
+},
+{
+"name": "Ghana",
+"kind": "country",
+"t": 1798146615.5,
+"lat": 5.552,
+"lon": -0.2187,
+"tz": "Africa/Accra",
+"country": "Ghana"
+},
+{
+"name": "Cote d'Ivoire",
+"kind": "country",
+"t": 1798146713.6,
+"lat": 5.3219,
+"lon": -4.042,
+"tz": "Africa/Abidjan",
+"country": "Cote d'Ivoire"
+},
+{
+"name": "Liberia",
+"kind": "country",
+"t": 1798146888.4,
+"lat": 6.3146,
+"lon": -10.7997,
+"tz": "Africa/Monrovia",
+"country": "Liberia"
+},
+{
+"name": "Sierra Leone",
+"kind": "country",
+"t": 1798146971.7,
+"lat": 8.472,
+"lon": -13.2362,
+"tz": "Africa/Freetown",
+"country": "Sierra Leone"
+},
+{
+"name": "Guinea",
+"kind": "country",
+"t": 1798147001.3,
+"lat": 9.5335,
+"lon": -13.6822,
+"tz": "Africa/Conakry",
+"country": "Guinea"
+},
+{
+"name": "Guinea Bissau",
+"kind": "country",
+"t": 1798147078.4,
+"lat": 11.865,
+"lon": -15.5984,
+"tz": "Africa/Bissau",
+"country": "Guinea Bissau"
+},
+{
+"name": "The Gambia",
+"kind": "country",
+"t": 1798147126.3,
+"lat": 13.4539,
+"lon": -16.5917,
+"tz": "Africa/Banjul",
+"country": "The Gambia"
+},
+{
+"name": "Senegal",
+"kind": "country",
+"t": 1798147165.6,
+"lat": 14.7178,
+"lon": -17.4751,
+"tz": "Africa/Dakar",
+"country": "Senegal"
+},
+{
+"name": "Mauritania",
+"kind": "country",
+"t": 1798147259.8,
+"lat": 18.0864,
+"lon": -15.9753,
+"tz": "Africa/Nouakchott",
+"country": "Mauritania"
+},
+{
+"name": "Mali",
+"kind": "country",
+"t": 1798147502.0,
+"lat": 12.652,
+"lon": -8.002,
+"tz": "Africa/Bamako",
+"country": "Mali"
+},
+{
+"name": "Burkina Faso",
+"kind": "country",
+"t": 1798147664.8,
+"lat": 12.3723,
+"lon": -1.5267,
+"tz": "Africa/Ouagadougou",
+"country": "Burkina Faso"
+},
+{
+"name": "Agadir (Morocco)",
+"kind": "city",
+"t": 1798148167.9,
+"lat": 30.44,
+"lon": -9.62,
+"tz": "Africa/Casablanca",
+"country": "Morocco"
+},
+{
+"name": "Rabat (Morocco)",
+"kind": "city",
+"t": 1798148278.3,
+"lat": 34.0253,
+"lon": -6.8364,
+"tz": "Africa/Casablanca",
+"country": "Morocco"
+},
+{
+"name": "Oujda (Morocco)",
+"kind": "city",
+"t": 1798148384.3,
+"lat": 34.69,
+"lon": -1.91,
+"tz": "Africa/Casablanca",
+"country": "Morocco"
+},
+{
+"name": "Portugal",
+"kind": "country",
+"t": 1798148566.0,
+"lat": 38.7247,
+"lon": -9.1468,
+"tz": "Europe/Lisbon",
+"country": "Portugal"
+},
+{
+"name": "London (the United Kingdom)",
+"kind": "city",
+"t": 1798148932.7,
+"lat": 51.5019,
+"lon": -0.1187,
+"tz": "Europe/London",
+"country": "the United Kingdom"
+},
+{
+"name": "Manchester (the United Kingdom)",
+"kind": "city",
+"t": 1798148994.0,
+"lat": 53.5024,
+"lon": -2.2499,
+"tz": "Europe/London",
+"country": "the United Kingdom"
+},
+{
+"name": "Ireland",
+"kind": "country",
+"t": 1798149055.5,
+"lat": 53.335,
+"lon": -6.2509,
+"tz": "Europe/Dublin",
+"country": "Ireland"
+},
+{
+"name": "Isle of Man",
+"kind": "country",
+"t": 1798149089.6,
+"lat": 54.1504,
+"lon": -4.48,
+"tz": "Europe/Isle_of_Man",
+"country": "Isle of Man"
+},
+{
+"name": "Glasgow (the United Kingdom)",
+"kind": "city",
+"t": 1798149134.2,
+"lat": 55.8764,
+"lon": -4.2527,
+"tz": "Europe/London",
+"country": "the United Kingdom"
+},
+{
+"name": "the Faroe Islands",
+"kind": "country",
+"t": 1798149296.1,
+"lat": 62.03,
+"lon": -6.82,
+"tz": "Atlantic/Faroe",
+"country": "the Faroe Islands"
+},
+{
+"name": "Iceland",
+"kind": "country",
+"t": 1798149480.0,
+"lat": 64.15,
+"lon": -21.95,
+"tz": "Atlantic/Reykjavik",
+"country": "Iceland"
+},
+{
+"name": "Cape Verde",
+"kind": "country",
+"t": 1798153080.0,
+"lat": 14.9167,
+"lon": -23.5167,
+"tz": "Atlantic/Cape_Verde",
+"country": "Cape Verde"
+},
+{
+"name": "Fortaleza (Brazil)",
+"kind": "city",
+"t": 1798157067.8,
+"lat": -3.7481,
+"lon": -38.5819,
+"tz": "America/Fortaleza",
+"country": "Brazil"
+},
+{
+"name": "Recife (Brazil)",
+"kind": "city",
+"t": 1798157131.2,
+"lat": -8.0737,
+"lon": -34.9176,
+"tz": "America/Recife",
+"country": "Brazil"
+},
+{
+"name": "Salvador (Brazil)",
+"kind": "city",
+"t": 1798157198.6,
+"lat": -12.968,
+"lon": -38.4819,
+"tz": "America/Bahia",
+"country": "Brazil"
+},
+{
+"name": "Vitória (Brazil)",
+"kind": "city",
+"t": 1798157283.5,
+"lat": -20.322,
+"lon": -40.3679,
+"tz": "America/Sao_Paulo",
+"country": "Brazil"
+},
+{
+"name": "São Paulo (Brazil)",
+"kind": "city",
+"t": 1798157357.9,
+"lat": -23.5567,
+"lon": -46.627,
+"tz": "America/Sao_Paulo",
+"country": "Brazil"
+},
+{
+"name": "Porto Alegre (Brazil)",
+"kind": "city",
+"t": 1798157443.8,
+"lat": -30.0481,
+"lon": -51.202,
+"tz": "America/Sao_Paulo",
+"country": "Brazil"
+},
+{
+"name": "Uruguay",
+"kind": "country",
+"t": 1798157515.3,
+"lat": -34.8561,
+"lon": -56.173,
+"tz": "America/Montevideo",
+"country": "Uruguay"
+},
+{
+"name": "Buenos Aires (Argentina)",
+"kind": "city",
+"t": 1798157536.0,
+"lat": -34.6006,
+"lon": -58.3995,
+"tz": "America/Argentina/Buenos_Aires",
+"country": "Argentina"
+},
+{
+"name": "Bahía Blanca (Argentina)",
+"kind": "city",
+"t": 1798157593.9,
+"lat": -38.74,
+"lon": -62.265,
+"tz": "America/Argentina/Buenos_Aires",
+"country": "Argentina"
+},
+{
+"name": "Concepción (Chile)",
+"kind": "city",
+"t": 1798157691.8,
+"lat": -36.83,
+"lon": -73.05,
+"tz": "America/Santiago",
+"country": "Chile"
+},
+{
+"name": "Santiago (Chile)",
+"kind": "city",
+"t": 1798157735.5,
+"lat": -33.4481,
+"lon": -70.669,
+"tz": "America/Santiago",
+"country": "Chile"
+},
+{
+"name": "Córdoba (Argentina)",
+"kind": "city",
+"t": 1798157801.0,
+"lat": -31.398,
+"lon": -64.1842,
+"tz": "America/Argentina/Cordoba",
+"country": "Argentina"
+},
+{
+"name": "Antofagasta (Chile)",
+"kind": "city",
+"t": 1798157907.5,
+"lat": -23.65,
+"lon": -70.4,
+"tz": "America/Santiago",
+"country": "Chile"
+},
+{
+"name": "Tucumán (Argentina)",
+"kind": "city",
+"t": 1798157970.8,
+"lat": -26.8141,
+"lon": -65.2186,
+"tz": "America/Argentina/Tucuman",
+"country": "Argentina"
+},
+{
+"name": "Resistencia (Argentina)",
+"kind": "city",
+"t": 1798158033.3,
+"lat": -27.46,
+"lon": -58.99,
+"tz": "America/Argentina/Cordoba",
+"country": "Argentina"
+},
+{
+"name": "Paraguay",
+"kind": "country",
+"t": 1798158061.1,
+"lat": -25.2945,
+"lon": -57.6435,
+"tz": "America/Asuncion",
+"country": "Paraguay"
+},
+{
+"name": "Brasília (Brazil)",
+"kind": "city",
+"t": 1798158208.6,
+"lat": -15.7814,
+"lon": -47.918,
+"tz": "America/Sao_Paulo",
+"country": "Brazil"
+},
+{
+"name": "Belém (Brazil)",
+"kind": "city",
+"t": 1798158369.3,
+"lat": -1.4481,
+"lon": -48.482,
+"tz": "America/Belem",
+"country": "Brazil"
+},
+{
+"name": "Suriname",
+"kind": "country",
+"t": 1798158480.0,
+"lat": 5.835,
+"lon": -55.167,
+"tz": "America/Paramaribo",
+"country": "Suriname"
+},
+{
+"name": "Newfoundland and Labrador",
+"kind": "state",
+"t": 1798160280.0,
+"lat": 47.585,
+"lon": -52.681,
+"tz": "America/St_Johns",
+"country": "Canada"
+},
+{
+"name": "Prince Edward Island",
+"kind": "state",
+"t": 1798160555.6,
+"lat": 46.2493,
+"lon": -63.1313,
+"tz": "America/Moncton",
+"country": "Canada"
+},
+{
+"name": "Greenland",
+"kind": "country",
+"t": 1798160963.5,
+"lat": 64.1983,
+"lon": -51.7327,
+"tz": "America/Thule",
+"country": "Greenland"
+},
+{
+"name": "New Brunswick",
+"kind": "state",
+"t": 1798161381.5,
+"lat": 46.0833,
+"lon": -64.7667,
+"tz": "America/Moncton",
+"country": "Canada"
+},
+{
+"name": "Nova Scotia",
+"kind": "state",
+"t": 1798161416.9,
+"lat": 44.65,
+"lon": -63.6,
+"tz": "America/Halifax",
+"country": "Canada"
+},
+{
+"name": "Bermuda",
+"kind": "country",
+"t": 1798161682.6,
+"lat": 32.2942,
+"lon": -64.7839,
+"tz": "Atlantic/Bermuda",
+"country": "Bermuda"
+},
+{
+"name": "Cuba",
+"kind": "country",
+"t": 1798162069.1,
+"lat": 23.1339,
+"lon": -82.3661,
+"tz": "America/Havana",
+"country": "Cuba"
+},
+{
+"name": "the Dominican Republic",
+"kind": "country",
+"t": 1798162338.0,
+"lat": 18.472,
+"lon": -69.902,
+"tz": "America/Santo_Domingo",
+"country": "the Dominican Republic"
+},
+{
+"name": "Puerto Rico",
+"kind": "country",
+"t": 1798162414.7,
+"lat": 18.44,
+"lon": -66.13,
+"tz": "America/Puerto_Rico",
+"country": "Puerto Rico"
+},
+{
+"name": "the U.S. Virgin Islands",
+"kind": "country",
+"t": 1798162446.5,
+"lat": 17.7504,
+"lon": -64.75,
+"tz": "America/St_Thomas",
+"country": "the U.S. Virgin Islands"
+},
+{
+"name": "Saint Kitts and Nevis",
+"kind": "country",
+"t": 1798162489.2,
+"lat": 17.302,
+"lon": -62.717,
+"tz": "America/St_Kitts",
+"country": "Saint Kitts and Nevis"
+},
+{
+"name": "Antigua and Barbuda",
+"kind": "country",
+"t": 1798162507.4,
+"lat": 17.118,
+"lon": -61.85,
+"tz": "America/Antigua",
+"country": "Antigua and Barbuda"
+},
+{
+"name": "Dominica",
+"kind": "country",
+"t": 1798162547.5,
+"lat": 15.301,
+"lon": -61.387,
+"tz": "America/Dominica",
+"country": "Dominica"
+},
+{
+"name": "Saint Lucia",
+"kind": "country",
+"t": 1798162576.5,
+"lat": 14.002,
+"lon": -61.0,
+"tz": "America/St_Lucia",
+"country": "Saint Lucia"
+},
+{
+"name": "Barbados",
+"kind": "country",
+"t": 1798162611.2,
+"lat": 13.102,
+"lon": -59.6165,
+"tz": "America/Barbados",
+"country": "Barbados"
+},
+{
+"name": "Saint Vincent and the Grenadines",
+"kind": "country",
+"t": 1798162644.5,
+"lat": 13.1483,
+"lon": -61.2121,
+"tz": "America/St_Vincent",
+"country": "Saint Vincent and the Grenadines"
+},
+{
+"name": "Grenada",
+"kind": "country",
+"t": 1798162670.5,
+"lat": 12.0526,
+"lon": -61.7416,
+"tz": "America/Grenada",
+"country": "Grenada"
+},
+{
+"name": "Trinidad and Tobago",
+"kind": "country",
+"t": 1798162700.9,
+"lat": 10.652,
+"lon": -61.517,
+"tz": "America/Port_of_Spain",
+"country": "Trinidad and Tobago"
+},
+{
+"name": "Curacao",
+"kind": "country",
+"t": 1798162862.0,
+"lat": 12.2004,
+"lon": -69.02,
+"tz": "America/Curacao",
+"country": "Curacao"
+},
+{
+"name": "Aruba",
+"kind": "country",
+"t": 1798162884.3,
+"lat": 12.5304,
+"lon": -70.029,
+"tz": "America/Aruba",
+"country": "Aruba"
+},
+{
+"name": "Maracaibo (Venezuela)",
+"kind": "city",
+"t": 1798162935.9,
+"lat": 10.7319,
+"lon": -71.6619,
+"tz": "America/Caracas",
+"country": "Venezuela"
+},
+{
+"name": "Caracas (Venezuela)",
+"kind": "city",
+"t": 1798163036.0,
+"lat": 10.5029,
+"lon": -66.919,
+"tz": "America/Caracas",
+"country": "Venezuela"
+},
+{
+"name": "Ciudad Guayana (Venezuela)",
+"kind": "city",
+"t": 1798163137.8,
+"lat": 8.37,
+"lon": -62.62,
+"tz": "America/Caracas",
+"country": "Venezuela"
+},
+{
+"name": "Guyana",
+"kind": "country",
+"t": 1798163238.2,
+"lat": 6.802,
+"lon": -58.167,
+"tz": "America/Guyana",
+"country": "Guyana"
+},
+{
+"name": "Manaus (Brazil)",
+"kind": "city",
+"t": 1798163454.1,
+"lat": -3.0981,
+"lon": -60.002,
+"tz": "America/Manaus",
+"country": "Brazil"
+},
+{
+"name": "Santa Cruz (Bolivia)",
+"kind": "city",
+"t": 1798163775.6,
+"lat": -17.752,
+"lon": -63.2279,
+"tz": "America/La_Paz",
+"country": "Bolivia"
+},
+{
+"name": "La Paz (Bolivia)",
+"kind": "city",
+"t": 1798163880.0,
+"lat": -16.496,
+"lon": -68.1519,
+"tz": "America/La_Paz",
+"country": "Bolivia"
+},
+{
+"name": "Arequipa (Peru)",
+"kind": "city",
+"t": 1798164063.2,
+"lat": -16.418,
+"lon": -71.532,
+"tz": "America/Lima",
+"country": "Peru"
+},
+{
+"name": "Lima (Peru)",
+"kind": "city",
+"t": 1798164197.8,
+"lat": -12.0461,
+"lon": -77.052,
+"tz": "America/Lima",
+"country": "Peru"
+},
+{
+"name": "Trujillo (Peru)",
+"kind": "city",
+"t": 1798164283.1,
+"lat": -8.12,
+"lon": -79.02,
+"tz": "America/Lima",
+"country": "Peru"
+},
+{
+"name": "Ecuador",
+"kind": "country",
+"t": 1798164437.5,
+"lat": -0.213,
+"lon": -78.502,
+"tz": "America/Guayaquil",
+"country": "Ecuador"
+},
+{
+"name": "Cali (Colombia)",
+"kind": "city",
+"t": 1798164518.0,
+"lat": 3.4019,
+"lon": -76.5019,
+"tz": "America/Bogota",
+"country": "Colombia"
+},
+{
+"name": "Bogota (Colombia)",
+"kind": "city",
+"t": 1798164570.4,
+"lat": 4.5984,
+"lon": -74.0853,
+"tz": "America/Bogota",
+"country": "Colombia"
+},
+{
+"name": "Bucaramanga (Colombia)",
+"kind": "city",
+"t": 1798164623.2,
+"lat": 7.132,
+"lon": -73.1278,
+"tz": "America/Bogota",
+"country": "Colombia"
+},
+{
+"name": "Barranquilla (Colombia)",
+"kind": "city",
+"t": 1798164704.4,
+"lat": 10.9619,
+"lon": -74.8019,
+"tz": "America/Bogota",
+"country": "Colombia"
+},
+{
+"name": "Panama",
+"kind": "country",
+"t": 1798164803.2,
+"lat": 8.97,
+"lon": -79.535,
+"tz": "America/Panama",
+"country": "Panama"
+},
+{
+"name": "Jamaica",
+"kind": "country",
+"t": 1798164986.4,
+"lat": 17.9771,
+"lon": -76.7674,
+"tz": "America/Jamaica",
+"country": "Jamaica"
+},
+{
+"name": "Haiti",
+"kind": "country",
+"t": 1798165069.1,
+"lat": 18.543,
+"lon": -72.338,
+"tz": "America/Port-au-Prince",
+"country": "Haiti"
+},
+{
+"name": "the Turks and Caicos Islands",
+"kind": "country",
+"t": 1798165130.1,
+"lat": 21.4664,
+"lon": -71.136,
+"tz": "America/Grand_Turk",
+"country": "the Turks and Caicos Islands"
+},
+{
+"name": "the Bahamas",
+"kind": "country",
+"t": 1798165261.8,
+"lat": 25.0834,
+"lon": -77.35,
+"tz": "America/Nassau",
+"country": "the Bahamas"
+},
+{
+"name": "Florida",
+"kind": "state",
+"t": 1798165314.2,
+"lat": 25.7896,
+"lon": -80.2261,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "the Cayman Islands",
+"kind": "country",
+"t": 1798165442.6,
+"lat": 19.2804,
+"lon": -81.33,
+"tz": "America/Cayman",
+"country": "the Cayman Islands"
+},
+{
+"name": "RP",
+"kind": "rp",
+"t": 1798165927.0,
+"lat": 41.4,
+"lon": -68.0
+},
+{
+"name": "Massachusetts",
+"kind": "state",
+"t": 1798165975.2,
+"lat": 42.3319,
+"lon": -71.072,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "Rhode Island",
+"kind": "state",
+"t": 1798165986.3,
+"lat": 41.823,
+"lon": -71.4169,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "New Hampshire",
+"kind": "state",
+"t": 1798166009.1,
+"lat": 42.996,
+"lon": -71.4553,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "Maine",
+"kind": "state",
+"t": 1798166030.7,
+"lat": 43.6722,
+"lon": -70.2455,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "Quebec",
+"kind": "state",
+"t": 1798166089.2,
+"lat": 45.5019,
+"lon": -73.5852,
+"tz": "America/Toronto",
+"country": "Canada"
+},
+{
+"name": "Vermont",
+"kind": "state",
+"t": 1798166109.8,
+"lat": 44.4758,
+"lon": -73.2125,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "Connecticut",
+"kind": "state",
+"t": 1798166174.0,
+"lat": 41.1819,
+"lon": -73.2019,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "New York",
+"kind": "state",
+"t": 1798166188.2,
+"lat": 40.7519,
+"lon": -73.982,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "New Jersey",
+"kind": "state",
+"t": 1798166203.6,
+"lat": 40.217,
+"lon": -74.7434,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "Pennsylvania",
+"kind": "state",
+"t": 1798166211.2,
+"lat": 40.0019,
+"lon": -75.1719,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "Delaware",
+"kind": "state",
+"t": 1798166218.7,
+"lat": 39.7463,
+"lon": -75.5469,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "Maryland",
+"kind": "state",
+"t": 1798166237.1,
+"lat": 39.3019,
+"lon": -76.6219,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "Washington D.C.",
+"kind": "state",
+"t": 1798166246.8,
+"lat": 38.9015,
+"lon": -77.0114,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "Virginia",
+"kind": "state",
+"t": 1798166289.8,
+"lat": 36.8552,
+"lon": -75.9803,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "North Carolina",
+"kind": "state",
+"t": 1798166336.2,
+"lat": 35.8188,
+"lon": -78.6447,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "South Carolina",
+"kind": "state",
+"t": 1798166399.0,
+"lat": 32.7924,
+"lon": -79.9921,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "Georgia",
+"kind": "state",
+"t": 1798166473.6,
+"lat": 33.832,
+"lon": -84.4019,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "West Virginia",
+"kind": "state",
+"t": 1798166571.8,
+"lat": 38.3497,
+"lon": -81.6327,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "Kentucky",
+"kind": "state",
+"t": 1798166634.9,
+"lat": 38.227,
+"lon": -85.7506,
+"tz": "America/Kentucky/Louisville",
+"country": "the United States"
+},
+{
+"name": "Indiana",
+"kind": "state",
+"t": 1798166665.3,
+"lat": 39.7519,
+"lon": -86.172,
+"tz": "America/Indiana/Indianapolis",
+"country": "the United States"
+},
+{
+"name": "Michigan",
+"kind": "state",
+"t": 1798166733.0,
+"lat": 42.3319,
+"lon": -83.082,
+"tz": "America/Detroit",
+"country": "the United States"
+},
+{
+"name": "Ohio",
+"kind": "state",
+"t": 1798166759.1,
+"lat": 41.4719,
+"lon": -81.6969,
+"tz": "America/New_York",
+"country": "the United States"
+},
+{
+"name": "Ontario",
+"kind": "state",
+"t": 1798166813.5,
+"lat": 43.7019,
+"lon": -79.422,
+"tz": "America/Toronto",
+"country": "Canada"
+},
+{
+"name": "Manitoba",
+"kind": "state",
+"t": 1798167078.2,
+"lat": 49.883,
+"lon": -97.166,
+"tz": "America/Winnipeg",
+"country": "Canada"
+},
+{
+"name": "Nunavut",
+"kind": "state",
+"t": 1798167480.0,
+"lat": 63.7505,
+"lon": -68.5002,
+"tz": "America/Iqaluit",
+"country": "Canada"
+},
+{
+"name": "Northwest Territories",
+"kind": "state",
+"t": 1798168095.6,
+"lat": 62.442,
+"lon": -114.397,
+"tz": "America/Resolute",
+"country": "Canada"
+},
+{
+"name": "Alberta",
+"kind": "state",
+"t": 1798168372.1,
+"lat": 51.0849,
+"lon": -114.0819,
+"tz": "America/Edmonton",
+"country": "Canada"
+},
+{
+"name": "Saskatchewan",
+"kind": "state",
+"t": 1798168487.1,
+"lat": 52.17,
+"lon": -106.67,
+"tz": "America/Swift_Current",
+"country": "Canada"
+},
+{
+"name": "North Dakota",
+"kind": "state",
+"t": 1798168689.3,
+"lat": 46.8772,
+"lon": -96.7894,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Minnesota",
+"kind": "state",
+"t": 1798168764.8,
+"lat": 44.9819,
+"lon": -93.2537,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Wisconsin",
+"kind": "state",
+"t": 1798168869.3,
+"lat": 43.0546,
+"lon": -87.9219,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Illinois",
+"kind": "state",
+"t": 1798168899.2,
+"lat": 41.8319,
+"lon": -87.752,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Missouri",
+"kind": "state",
+"t": 1798168989.7,
+"lat": 38.637,
+"lon": -90.2419,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Iowa",
+"kind": "state",
+"t": 1798169085.0,
+"lat": 41.58,
+"lon": -93.62,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "South Dakota",
+"kind": "state",
+"t": 1798169158.5,
+"lat": 43.55,
+"lon": -96.73,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Nebraska",
+"kind": "state",
+"t": 1798169216.2,
+"lat": 41.24,
+"lon": -96.01,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Kansas",
+"kind": "state",
+"t": 1798169274.0,
+"lat": 39.1136,
+"lon": -94.6301,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Oklahoma",
+"kind": "state",
+"t": 1798169351.0,
+"lat": 36.12,
+"lon": -95.93,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Arkansas",
+"kind": "state",
+"t": 1798169430.0,
+"lat": 34.7361,
+"lon": -92.3311,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Tennessee",
+"kind": "state",
+"t": 1798169477.4,
+"lat": 35.1219,
+"lon": -90.0019,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Alabama",
+"kind": "state",
+"t": 1798169552.1,
+"lat": 33.53,
+"lon": -86.825,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Mississippi",
+"kind": "state",
+"t": 1798169627.0,
+"lat": 32.2988,
+"lon": -90.185,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Louisiana",
+"kind": "state",
+"t": 1798169683.1,
+"lat": 29.9969,
+"lon": -90.0419,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Texas",
+"kind": "state",
+"t": 1798169840.2,
+"lat": 32.822,
+"lon": -96.842,
+"tz": "America/Chicago",
+"country": "the United States"
+},
+{
+"name": "Ciudad Juárez (Mexico)",
+"kind": "city",
+"t": 1798170040.7,
+"lat": 31.6923,
+"lon": -106.492,
+"tz": "America/Chihuahua",
+"country": "Mexico"
+},
+{
+"name": "Monterrey (Mexico)",
+"kind": "city",
+"t": 1798170237.5,
+"lat": 25.6719,
+"lon": -100.3319,
+"tz": "America/Monterrey",
+"country": "Mexico"
+},
+{
+"name": "Guadalajara (Mexico)",
+"kind": "city",
+"t": 1798170376.5,
+"lat": 20.672,
+"lon": -103.332,
+"tz": "America/Mexico_City",
+"country": "Mexico"
+},
+{
+"name": "Mexico City (Mexico)",
+"kind": "city",
+"t": 1798170477.1,
+"lat": 19.4444,
+"lon": -99.1329,
+"tz": "America/Mexico_City",
+"country": "Mexico"
+},
+{
+"name": "Mérida (Mexico)",
+"kind": "city",
+"t": 1798170697.5,
+"lat": 20.9686,
+"lon": -89.6186,
+"tz": "America/Merida",
+"country": "Mexico"
+},
+{
+"name": "Belize",
+"kind": "country",
+"t": 1798170790.1,
+"lat": 17.252,
+"lon": -88.7671,
+"tz": "America/Belize",
+"country": "Belize"
+},
+{
+"name": "Guatemala",
+"kind": "country",
+"t": 1798170866.2,
+"lat": 14.6231,
+"lon": -90.5289,
+"tz": "America/Guatemala",
+"country": "Guatemala"
+},
+{
+"name": "El Salvador",
+"kind": "country",
+"t": 1798170904.5,
+"lat": 13.7119,
+"lon": -89.205,
+"tz": "America/El_Salvador",
+"country": "El Salvador"
+},
+{
+"name": "Honduras",
+"kind": "country",
+"t": 1798170952.4,
+"lat": 14.104,
+"lon": -87.2195,
+"tz": "America/Tegucigalpa",
+"country": "Honduras"
+},
+{
+"name": "Nicaragua",
+"kind": "country",
+"t": 1798171004.9,
+"lat": 12.155,
+"lon": -86.2704,
+"tz": "America/Managua",
+"country": "Nicaragua"
+},
+{
+"name": "Costa Rica",
+"kind": "country",
+"t": 1798171080.0,
+"lat": 9.937,
+"lon": -84.086,
+"tz": "America/Costa_Rica",
+"country": "Costa Rica"
+},
+{
+"name": "New Mexico",
+"kind": "state",
+"t": 1798172559.0,
+"lat": 35.105,
+"lon": -106.6413,
+"tz": "America/Denver",
+"country": "the United States"
+},
+{
+"name": "Arizona",
+"kind": "state",
+"t": 1798172757.6,
+"lat": 33.5419,
+"lon": -112.0719,
+"tz": "America/Phoenix",
+"country": "the United States"
+},
+{
+"name": "Utah",
+"kind": "state",
+"t": 1798173060.2,
+"lat": 40.777,
+"lon": -111.932,
+"tz": "America/Denver",
+"country": "the United States"
+},
+{
+"name": "Colorado",
+"kind": "state",
+"t": 1798173286.0,
+"lat": 39.7411,
+"lon": -104.986,
+"tz": "America/Denver",
+"country": "the United States"
+},
+{
+"name": "Wyoming",
+"kind": "state",
+"t": 1798173344.8,
+"lat": 41.14,
+"lon": -104.8197,
+"tz": "America/Denver",
+"country": "the United States"
+},
+{
+"name": "Montana",
+"kind": "state",
+"t": 1798173569.5,
+"lat": 45.7883,
+"lon": -108.54,
+"tz": "America/Denver",
+"country": "the United States"
+},
+{
+"name": "Idaho",
+"kind": "state",
+"t": 1798173815.4,
+"lat": 43.6086,
+"lon": -116.2275,
+"tz": "America/Boise",
+"country": "the United States"
+},
+{
+"name": "British Columbia",
+"kind": "state",
+"t": 1798174124.4,
+"lat": 49.2754,
+"lon": -123.1236,
+"tz": "America/Vancouver",
+"country": "Canada"
+},
+{
+"name": "Yukon",
+"kind": "state",
+"t": 1798174680.0,
+"lat": 60.7167,
+"lon": -135.05,
+"tz": "America/Whitehorse",
+"country": "Canada"
+},
+{
+"name": "Washington",
+"kind": "state",
+"t": 1798176385.8,
+"lat": 47.5719,
+"lon": -122.3419,
+"tz": "America/Los_Angeles",
+"country": "the United States"
+},
+{
+"name": "Oregon",
+"kind": "state",
+"t": 1798176603.2,
+"lat": 45.522,
+"lon": -122.6819,
+"tz": "America/Los_Angeles",
+"country": "the United States"
+},
+{
+"name": "Nevada",
+"kind": "state",
+"t": 1798177749.3,
+"lat": 36.2119,
+"lon": -115.222,
+"tz": "America/Los_Angeles",
+"country": "the United States"
+},
+{
+"name": "California",
+"kind": "state",
+"t": 1798178095.5,
+"lat": 33.9919,
+"lon": -118.1819,
+"tz": "America/Los_Angeles",
+"country": "the United States"
+},
+{
+"name": "Tijuana (Mexico)",
+"kind": "city",
+"t": 1798178280.0,
+"lat": 32.502,
+"lon": -117.0819,
+"tz": "America/Tijuana",
+"country": "Mexico"
+},
+{
+"name": "Alaska",
+"kind": "state",
+"t": 1798181880.0,
+"lat": 61.22,
+"lon": -149.9002,
+"tz": "America/Juneau",
+"country": "the United States"
+},
+{
+"name": "Hawaii",
+"kind": "state",
+"t": 1798183553.1,
+"lat": 21.3088,
+"lon": -157.8599,
+"tz": "Pacific/Honolulu",
+"country": "the United States"
+},
+{
+"name": "French Polynesia",
+"kind": "country",
+"t": 1798185082.6,
+"lat": -17.5334,
+"lon": -149.5667,
+"tz": "Pacific/Tahiti",
+"country": "French Polynesia"
+},
+{
+"name": "the Cook Islands",
+"kind": "country",
+"t": 1798185480.0,
+"lat": -21.1962,
+"lon": -159.7854,
+"tz": "Pacific/Rarotonga",
+"country": "the Cook Islands"
+},
+{
+"name": "American Samoa",
+"kind": "country",
+"t": 1798189080.0,
+"lat": -14.2766,
+"lon": -170.7066,
+"tz": "Pacific/Pago_Pago",
+"country": "American Samoa"
+}
+]
+}
