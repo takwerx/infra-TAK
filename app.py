@@ -84989,9 +84989,17 @@ def authentik_reputation_config_api():
         policy = next((p for p in resp.get('results', [])
                        if p.get('name') == 'infratak-brute-force'), None)
         if policy and policy.get('threshold') != threshold:
+            # Authentik's reputation serializer checks "IP or Username must be
+            # checked" on the PATCH body, not on the stored policy, so a body with
+            # only the threshold gets a 400 (seen live on test12, ops #2364). Send
+            # the two flags back with their current values; they do not change.
+            patch_body = {'threshold': threshold}
+            for flag in ('check_ip', 'check_username'):
+                if isinstance(policy.get(flag), bool):
+                    patch_body[flag] = policy[flag]
             _req.urlopen(_req.Request(
                 f'{url}/api/v3/policies/reputation/{policy["pk"]}/',
-                data=json.dumps({'threshold': threshold}).encode(),
+                data=json.dumps(patch_body).encode(),
                 headers=headers, method='PATCH'
             ), timeout=8)
         # A threshold below Authentik's reputation lower limit can never be

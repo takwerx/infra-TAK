@@ -97,9 +97,15 @@ class _Env:
             env.calls.append((r.method, r.url, payload))
             if r.method == 'GET' and '/policies/reputation/' in r.url:
                 return _Resp({'results': [{'name': 'infratak-brute-force', 'pk': 'PK1',
-                                           'threshold': env.policy_threshold}]})
+                                           'threshold': env.policy_threshold,
+                                           'check_ip': False, 'check_username': True}]})
             if r.method == 'GET' and r.url.endswith('/admin/settings/'):
                 return _Resp({'reputation_lower_limit': env.lower_limit})
+            if r.method == 'PATCH' and '/policies/reputation/' in r.url:
+                # Real Authentik (seen on test12, ops #2364): a PATCH body that lacks both
+                # flags is refused, because it checks the body and not the stored policy.
+                if not (payload.get('check_ip') or payload.get('check_username')):
+                    raise OSError('HTTP Error 400: Bad Request')
             if r.method == 'PATCH' and r.url.endswith('/admin/settings/') and env.settings_patch_fails:
                 raise OSError('HTTP Error 500')
             return _Resp({})
@@ -183,7 +189,8 @@ def test_good_threshold_saves(good):
     assert out['threshold'] == want
     patches = [c for c in env.calls if c[0] == 'PATCH' and '/policies/reputation/' in c[1]]
     if want != -5:
-        assert patches and patches[0][2] == {'threshold': want}
+        assert patches and patches[0][2] == {'threshold': want, 'check_ip': False,
+                                             'check_username': True}
 
 
 def test_missing_threshold_defaults_to_minus_5():
@@ -215,7 +222,7 @@ def test_limit_change_failure_says_the_threshold_was_saved():
     assert out['threshold_saved'] is True
     assert 'was saved' in out['error'] and '-10' in out['error']
     # the policy PATCH did go out before the limit PATCH failed
-    assert any(c[0] == 'PATCH' and '/policies/reputation/' in c[1] and c[2] == {'threshold': -10}
+    assert any(c[0] == 'PATCH' and '/policies/reputation/' in c[1] and c[2] == {'threshold': -10, 'check_ip': False, 'check_username': True}
                for c in env.calls)
 
 
@@ -226,3 +233,13 @@ def test_page_limits_match_the_server_limits():
     ns = {}
     exec(_src(set(), assigns={'_AK_REP_THRESHOLD_MIN', '_AK_REP_THRESHOLD_MAX'}), ns)
     assert (int(m.group(1)), int(m.group(2))) == (ns['_AK_REP_THRESHOLD_MIN'], ns['_AK_REP_THRESHOLD_MAX'])
+
+
+def test_policy_patch_carries_the_flags_authentik_wants():
+    """Proof for the live finding: a threshold-only PATCH is a 400 on a real Authentik."""
+    env = _Env({'enabled': True, 'threshold': -10}, policy_threshold=-5, lower_limit=-5)
+    out, code = env.call()
+    assert code == 200 and out['ok'] is True, out
+    patch = [c for c in env.calls if c[0] == 'PATCH' and '/policies/reputation/' in c[1]][0][2]
+    assert patch['threshold'] == -10
+    assert patch['check_ip'] is False and patch['check_username'] is True
