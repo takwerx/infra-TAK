@@ -72567,6 +72567,25 @@ def _cloudtak_api_plugin_missing_packages(cloudtak_dir):
         return {}
 
 
+def _cloudtak_marketplace_owner_of_api_files(files, cloudtak_dir):
+    """ops #2415: names of the folders in cloudtak-marketplace-plugins/ whose core-integration/api/
+    holds one of these api files. This names a plugin that is only half installed (its api files
+    are in the tree, but app/plugins/<name> is gone). Read-only. Never raises: [] on any problem."""
+    names = []
+    try:
+        root = os.path.join(cloudtak_dir, 'cloudtak-marketplace-plugins')
+        safe = [f for f in files if f and not f.startswith('/') and '..' not in f.split('/')]
+        for d in sorted(os.listdir(root)):
+            ci = os.path.join(root, d, 'core-integration', 'api')
+            if d.startswith('.') or not os.path.isdir(ci):
+                continue
+            if any(os.path.isfile(os.path.join(ci, f)) for f in safe):
+                names.append(d)
+    except Exception:
+        return []
+    return names
+
+
 def _cloudtak_api_plugin_preflight(cloudtak_dir, plog, release_tag=''):
     """ops #1262: True when the plugin files in api/ can start on the NEW tree. False (with the
     reason and the way out already logged) when one imports a package the new api lacks: the
@@ -72577,14 +72596,40 @@ def _cloudtak_api_plugin_preflight(cloudtak_dir, plog, release_tag=''):
             return True
         files = sorted({f for fl in missing.values() for f in fl})
         _f, names = _cloudtak_lint_files_from_plugins(files, cloudtak_dir)
+        names = list(names)
+        # ops #2415: name a half-installed plugin (app/plugins/<name> gone) from its Marketplace copy.
+        try:
+            market = _cloudtak_marketplace_owner_of_api_files(files, cloudtak_dir)
+        except Exception:
+            market = []
+        # Replay v1 is the one plugin with its own way out. Its mark is a core-integration copy in
+        # the Marketplace folder; Replay v2 has none, so v2 never gets these steps.
+        replay_v1 = any(n.lower() == 'replay' for n in market)
+        for n in market:
+            if n.lower() not in [x.lower() for x in names]:
+                names.append(n)
+        if replay_v1:
+            names = ['Replay' if n.lower() == 'replay' else n for n in names]
+        others = [n for n in names if n != 'Replay']
         who = ', '.join(names) if names else 'a plugin you installed'
         pk = ', '.join(sorted(missing))
         target = f"CloudTAK {release_tag}" if release_tag else 'the new CloudTAK'
         plog(f"✗ Update stopped before the build: {who} needs the npm package {pk}, which {target} no longer includes.")
         plog("  If the update went on, CloudTAK would restart again and again and the map and video would not load.")
         plog(f"  Files: {', '.join('api/' + f for f in files[:6])}" + (' …' if len(files) > 6 else ''))
-        plog(f"  To update: open TAK Portal → CloudTAK Marketplace, uninstall {who if names else 'that plugin'}, then press Update again.")
-        plog("  Install it again when its author supports this CloudTAK version.")
+        if replay_v1:
+            # AJ, Dec 18 (ops #2415): uninstall, Update, install again (Replay installs v2 now).
+            # The guard only shows this and removes nothing. The first line keeps the
+            # "To update:" prefix that _cloudtak_update_failed_note looks for.
+            plog("  To update: do these 3 steps in order.")
+            plog("    1. Open TAK Portal → CloudTAK Marketplace and uninstall Replay.")
+            plog("    2. Press CloudTAK Update again.")
+            plog("    3. Install Replay again from the Marketplace. It installs v2, which supports this CloudTAK.")
+            if others:
+                plog(f"  Also uninstall {', '.join(others)} in step 1. Install it again when its author supports this CloudTAK version.")
+        else:
+            plog(f"  To update: open TAK Portal → CloudTAK Marketplace, uninstall {who if names else 'that plugin'}, then press Update again.")
+            plog("  Install it again when its author supports this CloudTAK version.")
         return False
     except Exception as e:
         plog(f"  ⚠ Plugin package check skipped (non-fatal): {str(e)[:160]}")
