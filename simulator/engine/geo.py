@@ -110,3 +110,35 @@ def orbit_point(center, radius_m, angle_deg):
     """Point on a circle at compass angle `angle_deg` (0 = due north of center)."""
     a = math.radians(angle_deg)
     return (center[0] + radius_m * math.sin(a), center[1] + radius_m * math.cos(a))
+
+
+# ── great circle (S-W1, PLAN v10.5.0 Santa): `track` units fly the real globe ──
+def gc_distance_m(lat1, lon1, lat2, lon2):
+    """Great-circle distance in meters (haversine)."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * EARTH_RADIUS_M * math.asin(min(1.0, math.sqrt(a)))
+
+
+def gc_bearing_deg(lat1, lon1, lat2, lon2):
+    """Initial true bearing from point 1 to point 2, 0…360."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def gc_interpolate(lat1, lon1, lat2, lon2, f):
+    """The point a fraction `f` (0…1) of the way along the great circle from 1 to 2."""
+    p1, l1, p2, l2 = map(math.radians, (lat1, lon1, lat2, lon2))
+    d = gc_distance_m(lat1, lon1, lat2, lon2) / EARTH_RADIUS_M
+    if d < 1e-12:
+        return lat1, lon1
+    a = math.sin((1 - f) * d) / math.sin(d)
+    b = math.sin(f * d) / math.sin(d)
+    x = a * math.cos(p1) * math.cos(l1) + b * math.cos(p2) * math.cos(l2)
+    y = a * math.cos(p1) * math.sin(l1) + b * math.cos(p2) * math.sin(l2)
+    z = a * math.sin(p1) + b * math.sin(p2)
+    return math.degrees(math.atan2(z, math.hypot(x, y))), math.degrees(math.atan2(y, x))

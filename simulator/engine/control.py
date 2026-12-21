@@ -85,7 +85,9 @@ class Handler(BaseHTTPRequestHandler):
         eng = self.server.engine
         path = self.path.split('?', 1)[0]
         if path == '/health':
-            return self._send(200, {'ok': True, 'version': eng.cfg['version'],
+            # test_video: this engine can publish its own test picture (ops #2287). An engine
+            # without the key is an old image; the console rebuilds it once at start.
+            return self._send(200, {'ok': True, 'version': eng.cfg['version'], 'test_video': True,
                                     'state': eng.run.state if eng.run else 'idle'})
         if path == '/status':
             return self._send(200, eng.status())
@@ -123,7 +125,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/resume':
                 return self._send(200, {'ok': eng.resume(), 'state': eng.run.state if eng.run else 'idle'})
             if path == '/stop':
-                return self._send(200, {'ok': eng.stop(), 'state': eng.run.state if eng.run else 'idle'})
+                return self._send(200, {'ok': eng.stop(keep_schedule=bool(body.get('keep_schedule'))),
+                                        'state': eng.run.state if eng.run else 'idle'})
         except sc.ScenarioError as e:
             return self._send(400, {'error': 'invalid scenario or parameters', 'errors': e.errors[:20]})
         except LookupError as e:

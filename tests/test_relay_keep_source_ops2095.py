@@ -357,6 +357,7 @@ def test_startup_switches_after_reassert_and_only_when_not_already_on():
                  load_settings=lambda: {'connectivity_anchor': anchor},
                  _CONN_ANCHOR_KEY_PATH=str(APP),
                  _conn_reassert_relay=lambda: (calls.append('reassert') or (reassert_ok, 'x')),
+                 _conn_refresh_return_routes=lambda log: (calls.append('refresh') or (True, '')),
                  _conn_keep_source_enable=lambda: (calls.append('enable') or ('on', '')))
         ns['_CONN_ANCHOR_BOOTSTRAP_SHA256'] = 'new'
         ns['_startup_reassert_relay']()
@@ -365,7 +366,9 @@ def test_startup_switches_after_reassert_and_only_when_not_already_on():
     base = {'anchor_ip': '203.0.113.5', 'slot': 1}
     assert run(dict(base, bootstrap_sha='old')) == ['reassert', 'enable']
     assert run(dict(base, bootstrap_sha='new')) == ['enable']
-    assert run(dict(base, bootstrap_sha='new', keep_source='on')) == []
+    # ops #2242: a box switched by an earlier release gets the new return-route script, once, at startup
+    assert run(dict(base, bootstrap_sha='new', keep_source='on')) == ['refresh']
+    assert run(dict(base, bootstrap_sha='old', keep_source='on'), reassert_ok=False) == ['reassert']
     assert run(dict(base, bootstrap_sha='old'), reassert_ok=False) == ['reassert'], 'relay not updated: do not switch'
     assert run(dict(base, bootstrap_sha='new', slot=2)) == []
 
@@ -467,7 +470,7 @@ def test_return_routes_live_never_calls_iptables_and_reads_the_state_file(tmp_pa
 
     def run(cmd, **kw):
         seen.append(list(cmd))
-        out = {'rule': 'lookup 5959', 'route': 'default dev wg0'}
+        out = {'rule': 'lookup main suppress_prefixlength 0\nlookup 5959', 'route': 'default dev wg0'}
         key = 'rule' if 'rule' in cmd else 'route'
         return type('R', (), {'stdout': out[key], 'returncode': 0})()
 
@@ -480,3 +483,116 @@ def test_return_routes_live_never_calls_iptables_and_reads_the_state_file(tmp_pa
     state.write_text('ok\n')
     assert ns['_conn_return_routes_live']() == (True, '')
     assert seen and not any('iptables' in c for c in seen), 'the broker allows no iptables call from the console'
+
+
+# ── ops #2242: forwarded container ports (Go Live 8189/8190) behind the relay ──────
+# Real-kernel proof: the kept home relay box (fi-20261216-005312). tcp 8189 from outside timed out
+# until `ip rule add fwmark 0x990000/0xff0000 lookup main suppress_prefixlength 0 priority 5958`;
+# then it connected. Without the rule the marked, DNAT-ed packet was routed by table 5959
+# (default dev wg0) to the container address and dropped. These tests cover the files without a kernel.
+
+SUPPRESS = 'fwmark $MARK/$MASK lookup main suppress_prefixlength 0'
+
+
+def test_script_sends_marked_packets_for_known_networks_to_the_main_table_first(conf_ns):
+    text = conf_ns['_CONN_RETURN_ROUTES_SCRIPT']
+    up = text.split('up)')[1].split('down)')[0]
+    down = text.split('down)')[1]
+    assert 'ip -4 rule add %s priority $((TABLE - 1))' % SUPPRESS in up
+    assert 'ip -4 rule del %s' % SUPPRESS in down
+    # the suppress rule must be BEFORE the table-5959 rule (lower priority number) or it never matches
+    assert up.index(SUPPRESS) < up.index('lookup $TABLE priority $TABLE')
+
+
+def test_script_up_and_down_run_the_suppress_rule_once_and_clean_up(conf_ns, tmp_path):
+    log = tmp_path / 'ip.log'
+    state = {'rules': ''}
+    ipbin = tmp_path / 'ipbin'
+    ipbin.mkdir()
+    # a tiny fake `ip` that keeps a rule list, so "show" reflects "add" and "del"
+    (ipbin / 'ip').write_text(
+        '#!/bin/sh\nL=%s; R=%s.rules; touch $R\necho "$@" >> $L\n'
+        'case "$2" in\n'
+        '  rule) case "$3" in\n'
+        '    show) cat $R ;;\n'
+        '    add) shift 3; echo "$*" | sed "s/ priority [0-9]*//" >> $R ;;\n'
+        '    del) shift 3; grep -vxF "$(echo "$*")" $R > $R.n; mv $R.n $R ;;\n'
+        '  esac ;;\n'
+        'esac\nexit 0\n' % (log, log))
+    (ipbin / 'ip').chmod(0o755)
+    # iptables says "rule not there" (exit 1): the script's del loops end at once
+    for n, code in (('iptables', 1), ('sysctl', 0)):
+        (ipbin / n).write_text('#!/bin/sh\nexit %d\n' % code)
+        (ipbin / n).chmod(0o755)
+    script = tmp_path / 'rr.sh'
+    script.write_text(conf_ns['_CONN_RETURN_ROUTES_SCRIPT'].replace(
+        'STATE=/run/takwerx-relay-return-routes.ok', 'STATE=%s' % (tmp_path / 'ok')))
+    env = {'PATH': '%s:/usr/bin:/bin' % ipbin}
+    for _ in range(2):  # twice: idempotent
+        assert subprocess.run(['/bin/sh', str(script), 'up'], env=env).returncode == 0
+    adds = [l for l in log.read_text().splitlines() if l.startswith('-4 rule add')]
+    assert sorted(adds) == [
+        '-4 rule add fwmark 0x990000/0xff0000 lookup 5959 priority 5959',
+        '-4 rule add fwmark 0x990000/0xff0000 lookup main suppress_prefixlength 0 priority 5958',
+    ], 'each rule is added once, the second up adds nothing'
+    assert subprocess.run(['/bin/sh', str(script), 'down'], env=env).returncode == 0
+    assert (tmp_path / 'ip.log.rules').read_text().strip() == '', 'down removes both rules'
+
+
+def test_return_routes_live_says_older_when_the_suppress_rule_is_missing(tmp_path):
+    state = tmp_path / 'ok'
+    state.write_text('ok\n')
+
+    def run(cmd, **kw):
+        out = {'rule': 'from all fwmark 0x990000/0xff0000 lookup 5959', 'route': 'default dev wg0'}
+        return type('R', (), {'stdout': out['rule' if 'rule' in cmd else 'route'], 'returncode': 0})()
+
+    ns = _ns({'_conn_return_routes_live', '_CONN_RETURN_ROUTES_STATE'},
+             subprocess=type('S', (), {'run': staticmethod(run)}),
+             _sudo_wrap=lambda c: list(c), _CONN_WG_IF='wg0')
+    ns['_CONN_RETURN_ROUTES_STATE'] = str(state)
+    ok, why = ns['_conn_return_routes_live']()
+    assert ok is False and 'older' in why and 'Go Live' in why
+
+
+def _refresh(installed, install_ok=True, fresh=True, read_error=False):
+    calls = []
+
+    def read(path):
+        if read_error:
+            raise OSError('denied')
+        return installed
+
+    ns = _ns({'_conn_refresh_return_routes', '_CONN_RETURN_ROUTES_PATH', '_CONN_RETURN_ROUTES_SCRIPT'},
+             _read_priv=read,
+             _conn_install_return_routes=lambda: (calls.append('install') or install_ok),
+             _run_priv_chain=lambda cmds, mode='and', **kw: calls.append(cmds[0]),
+             _conn_tunnel_fresh=lambda: fresh, _CONN_WG_IF='wg0')
+    r = ns['_conn_refresh_return_routes'](lambda m: calls.append('log'))
+    return r, calls, ns
+
+
+def test_refresh_does_nothing_when_the_box_already_has_the_current_script():
+    ns = _ns({'_CONN_RETURN_ROUTES_PATH', '_CONN_RETURN_ROUTES_SCRIPT'})
+    r, calls, _ = _refresh(ns['_CONN_RETURN_ROUTES_SCRIPT'])
+    assert r == (True, '') and calls == []
+
+
+def test_refresh_replaces_an_old_script_and_restarts_the_tunnel_once():
+    r, calls, _ = _refresh('#!/bin/sh\n# the 10.4 script\n')
+    assert r == (True, '')
+    assert calls == ['install', 'log', ['systemctl', 'restart', 'wg-quick@wg0']]
+
+
+def test_refresh_reports_a_tunnel_that_does_not_come_back_and_a_script_that_cannot_be_written():
+    r, calls, _ = _refresh('old', fresh=False)
+    assert r[0] is False and 'did not come back' in r[1]
+    r, calls, _ = _refresh('old', install_ok=False)
+    assert r[0] is False and calls == ['install'], 'no restart when the new script is not on the box'
+    r, calls, _ = _refresh('old', read_error=True)
+    assert r[0] is False and calls == []
+
+
+def test_a_box_that_already_has_return_routes_is_refreshed_not_skipped():
+    src = _grab({'_conn_move_box_to_return_routes'})
+    assert "return _conn_refresh_return_routes(log_fn)" in src

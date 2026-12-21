@@ -16,16 +16,11 @@ cd "$(dirname "$0")/.."
 OUT="static/fonts/material-symbols-outlined.woff2"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
-# Every ligature the console renders. ADD TO THIS LIST when you use a new icon —
-# a name that is not here renders as raw text, not as a missing glyph.
-LIGS="add_circle add_circle_outline check cloud_done control_point dark_mode dashboard
-delete delete_outline description drive_folder_upload expand_more fact_check file_upload
-filter_alt folder_open folder_zip group help help_outline hide home_work https hub launch
-light_mode list local_grocery_store lock lock_open lock_open_right lock_outline
-maps_home_work open_in_new outgoing_mail people people_alt people_outline policy
-remove_red_eye report_problem rocket_launch router shield shield_lock shield_locked
-shield_toggle shopping_cart travel tune upload visibility visibility_off warning
-warning_amber"
+# Every ligature the console renders: ONE list, static/fonts/material-symbols-outlined.icons.txt
+# (also read by scripts/regen-icon-font.sh and by tests/test_icon_font_ops2286.py).
+# ADD TO THAT FILE when you use a new icon: a name that is not there renders as raw text.
+LIGS="$(grep -vE '^[[:space:]]*(#|$)' static/fonts/material-symbols-outlined.icons.txt | tr '\n' ' ')"
+export LIGS
 
 URL='https://raw.githubusercontent.com/google/material-design-icons/master/variablefont/MaterialSymbolsOutlined%5BFILL%2CGRAD%2Copsz%2Cwght%5D.ttf'
 echo "Downloading upstream variable font..."
