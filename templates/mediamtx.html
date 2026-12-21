@@ -103,6 +103,41 @@
     <div id="mtx-admin-groups-status" style="margin-top:10px;font-size:12px;color:var(--text-dim)"></div>
   </div>
 
+  <!-- ops #1273: keep the operator's own login rules (authMethod http or jwt) across Remove and Deploy -->
+  <div class="card" id="mtx-keep-login-card">
+    <div class="card-title">Keep my login rules</div>
+    <p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin:0 0 10px 0">
+      Use this if you set MediaMTX to ask your own login service (<code>authMethod: http</code>, or <code>jwt</code>) in the web editor.
+      When this is on and you press Remove, infra-TAK saves those login lines first. The next Deploy puts them back in the new
+      <code>mediamtx.yml</code>. Nothing else in the file is kept, and the built-in <code>internal</code> users are not kept.
+      The <code>api</code>, <code>metrics</code> and <code>pprof</code> actions always stay open on this host, so infra-TAK and the web editor keep working.
+      If MediaMTX does not start with your rules, Deploy goes back to the generated login and says so in its log.
+    </p>
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+      <input type="checkbox" id="mtx-keep-login-toggle" {% if mediamtx_keep_login %}checked{% endif %}>
+      <span>Keep my MediaMTX login rules when MediaMTX is removed and deployed again</span>
+    </label>
+    <div id="mtx-keep-login-msg" style="margin-top:8px;font-size:12px;color:var(--text-dim)">{% if mediamtx_keep_login %}On: your login rules are saved when you press Remove.{% else %}Off: Deploy writes the generated login.{% endif %}</div>
+  </div>
+  <script>
+  (function(){
+    var box=document.getElementById('mtx-keep-login-toggle'), msg=document.getElementById('mtx-keep-login-msg');
+    if(!box) return;
+    box.addEventListener('change', async function(){
+      var want=box.checked; box.disabled=true; msg.style.color='var(--text-dim)'; msg.textContent='Saving...';
+      try{
+        var r=await fetch('/api/mediamtx/keep-login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({on:want})});
+        var d=await r.json();
+        if(d.success){
+          msg.style.color=want?'var(--yellow)':'var(--green)';
+          msg.textContent=want?'On: your login rules are saved when you press Remove.':'Off: Deploy writes the generated login.';
+        }else{ box.checked=!want; msg.style.color='var(--red)'; msg.textContent='Not saved: '+(d.error||'unknown error'); }
+      }catch(e){ box.checked=!want; msg.style.color='var(--red)'; msg.textContent='Not saved: '+e.message; }
+      box.disabled=false;
+    });
+  })();
+  </script>
+
   <!-- Access info -->
   <div class="card">
     <div class="card-title">Access</div>
