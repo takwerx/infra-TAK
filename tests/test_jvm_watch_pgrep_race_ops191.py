@@ -207,7 +207,8 @@ def test_console_nothing_but_pgrep_is_none():
 def _jvm_monitor(version):
     ns = {'_tak_is_container': lambda: False, '_tak_api_pid': lambda: JVM_PID,
           '_trusted_java_exe': lambda pid: None,
-          '_jvm_status_from_guarddog': lambda pid: {'pid': pid, 'version': version}}
+          '_jvm_status_from_guarddog': lambda pid: {'pid': pid, 'version': version},
+          '_tak_expected_jvm_major': lambda: 17, 're': __import__('re')}   # 10.5.0 T3: expected Java per release
     return _load(['_monitor_health_check'], ns)['_monitor_health_check']('jvm')
 
 
