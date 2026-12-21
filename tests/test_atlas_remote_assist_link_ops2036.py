@@ -247,7 +247,7 @@ def test_both_installed_writes_both_sides_with_one_secret(box):
     assert ara.env_get(env, 'TAKMDM_REMOTE_ASSIST_SECRET') == t['secret']
     assert b.settings['atlas_remote_assist_secrets'] == {'atlas': t['secret']}
     # Remote Assist: server recreated, then nginx restarted. ATLAS: recreated.
-    assert b.runs == [('ra', 'up -d server'), ('ra', 'restart nginx'), ('atlas:plain', 'up -d')]
+    assert b.runs == [('ra', 'up -d server'), ('ra', 'restart nginx'), ('atlas:plain', 'up -d api')]
     assert oct((b.ra_dir / '.env').stat().st_mode & 0o777) in ('0o600', '0o644')  # fake writer keeps the mode
 
 
@@ -420,7 +420,7 @@ def test_remote_assist_removed_clears_atlas(box):
     assert b.converge() == 'unlinked'
     env = b.atlas_env()
     assert ara.env_get(env, 'TAKMDM_REMOTE_ASSIST_URL') == '' and ara.env_get(env, 'TAKMDM_REMOTE_ASSIST_SECRET') == ''
-    assert b.runs == [('atlas:plain', 'up -d')]
+    assert b.runs == [('atlas:plain', 'up -d api')]
     assert 'atlas_remote_assist_secrets' not in b.settings
 
 
@@ -493,3 +493,17 @@ def test_atlas_env_keys_are_not_in_the_template_so_deploy_never_writes_them_blan
     start demanding them of an older release."""
     assert 'TAKMDM_REMOTE_ASSIST_URL' not in atlas.env_keys_written()
     assert 'TAKMDM_REMOTE_ASSIST_SECRET' not in atlas.env_keys_written()
+
+
+def test_atlas_is_started_by_service_name_never_bare_up(box):
+    """ops #2036, found on test12 (ATLAS 2.46.1): ATLAS's compose has its own nginx (`proxy`)
+    that publishes 80 and 443, where Caddy already listens. A bare `up -d` starts it and
+    fails with "address already in use". Link and unlink must start `api` only."""
+    b = box()
+    b.converge()
+    b.settings['remote_assist_enabled'] = False
+    (b.ra_dir / '.env').unlink()
+    b.converge()
+    atlas_runs = [cmd for who, cmd in b.runs if who.startswith('atlas')]
+    assert atlas_runs == ['up -d api', 'up -d api']
+    assert all(cmd != 'up -d' for _, cmd in b.runs)

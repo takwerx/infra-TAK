@@ -2742,11 +2742,15 @@ def _set_remote_assist_env(ctx, inst, url, secret, plog=None):
     if body == before:
         return False
     _write_own(env_path, body, 0o600)
-    r = _compose(ctx, 'up -d', timeout=300, inst=inst)
+    # ⚠️ `up -d api`, never a bare `up -d`: ATLAS's compose also defines its own nginx
+    # (`proxy`) that publishes ports 80 and 443. Caddy owns those, so a bare `up -d`
+    # fails to bind (measured on test12, ATLAS 2.46.1, ops #2036) and leaves a Created
+    # container behind. See `_running_services` (ops #1266).
+    r = _compose(ctx, 'up -d api', timeout=300, inst=inst)
     if r.returncode != 0:
         _write_own(env_path, before, 0o600)
         try:
-            _compose(ctx, 'up -d', timeout=300, inst=inst)
+            _compose(ctx, 'up -d api', timeout=300, inst=inst)
         except Exception:
             pass
         raise RuntimeError(compose_error(r, 'docker compose up'))
