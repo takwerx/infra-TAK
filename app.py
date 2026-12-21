@@ -74,7 +74,7 @@ if __name__ == '__main__':
 
 from flask import (Flask, render_template, request, jsonify,
     redirect, url_for, session, send_from_directory, make_response,
-    g, has_request_context)
+    g, has_request_context, template_rendered)
 # GH #137: the werkzeug pair is wrapped below (verify_password / hash_password, next to
 # load_auth) and the plain names re-bound to the wrappers, so every existing
 # check_password_hash() call site gets the fail-closed check without being touched.
@@ -2316,6 +2316,20 @@ def ensure_sso_session_current():
         session.clear()
 
 
+# ops #897 (4b): pages whose script-src drops 'unsafe-inline'. A response gets the
+# strict policy only when every template it rendered is in this set; anything else
+# (other pages, JSON, redirects, a page built from a string) keeps the old policy.
+# A template joins only with no inline <script>, no on*= handler, no javascript: URL
+# and no extends/include (tests/test_console_csp_strict_login_ops897.py checks it).
+_CSP_STRICT_TEMPLATES = frozenset({'login.html'})
+
+
+@template_rendered.connect_via(app)
+def _note_rendered_template(sender, template, context, **extra):
+    """Record each top-level template a response renders, for apply_security_headers."""
+    g.setdefault('_rendered_templates', []).append(template.name)
+
+
 @app.after_request
 def apply_security_headers(response):
     """Baseline browser hardening headers with compatibility for current inline-heavy UI."""
@@ -2330,9 +2344,13 @@ def apply_security_headers(response):
     # ops #897: script-src lost `https:`. No console page loads a script from another
     # host (tests/test_console_csp_script_src_ops897.py keeps it so), and with `https:`
     # a script injected into a page could load a second script from anywhere.
+    # ops #897 (4b): pages in _CSP_STRICT_TEMPLATES run no inline script at all.
+    rendered = g.get('_rendered_templates') or []
+    strict = bool(rendered) and all(name in _CSP_STRICT_TEMPLATES for name in rendered)
+    script_src = "'self'" if strict else "'self' 'unsafe-inline'"
     csp = (
         "default-src 'self' https: data: blob:; "
-        "script-src 'self' 'unsafe-inline'; "
+        f"script-src {script_src}; "
         "style-src 'self' 'unsafe-inline' https:; "
         "img-src 'self' data: https:; "
         "font-src 'self' data: https:; "
