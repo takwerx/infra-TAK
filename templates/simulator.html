@@ -200,11 +200,14 @@ table.lanes{width:100%;border-collapse:collapse;font-size:12px}table.lanes th{fo
 const DEFAULT_CHANNEL = {{ default_channel|tojson }};
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function api(path, opts){ opts = opts||{}; opts.credentials='same-origin'; if(opts.body && !(opts.body instanceof FormData)){ opts.headers=Object.assign({'Content-Type':'application/json'}, opts.headers||{}); } return fetch(path, opts).then(r=>r.json().then(d=>({ok:r.ok,status:r.status,d:d})).catch(()=>({ok:false,status:r.status,d:{error:'bad response'}}))); }
+// ops #2417: api() rejects when the browser cannot reach the console (restart, SSO redirect, dropped network). Every caller shows this instead of staying silent.
+const NET_ERR='could not reach the console — reload the page and try again';
 {% if not sim.get('installed') %}
 let polling=false;
 function startDeploy(){
   document.getElementById('deployBtn').disabled=true; document.getElementById('logCard').style.display='';
-  api('/api/simulator/deploy',{method:'POST',body:'{}'}).then(r=>{ if(r.d.success){ polling=true; poll(); } else alert('Deploy failed: '+(r.d.error||'unknown')); });
+  api('/api/simulator/deploy',{method:'POST',body:'{}'}).then(r=>{ if(r.d.success){ polling=true; poll(); } else alert('Deploy failed: '+(r.d.error||'unknown')); })
+    .catch(()=>{ document.getElementById('deployBtn').disabled=false; alert('Deploy failed: '+NET_ERR); });
 }
 function poll(){
   if(!polling) return;
@@ -222,8 +225,8 @@ function pickCity(){ const v=document.getElementById('cityPick').value; if(v==='
 function initCities(){ const s=document.getElementById('cityPick'); s.innerHTML=CITIES.map((c,i)=>'<option value="'+i+'">'+esc(c[0])+'</option>').join('')+'<option value="custom">Custom (type coordinates)</option>';
   try{ const saved=JSON.parse(localStorage.getItem('sim.center')||'null'); if(saved){ s.value='custom'; document.getElementById('lat').value=saved.lat; document.getElementById('lon').value=saved.lon; return; } }catch(e){}
   pickCity(); }
-function loadScenarios(){ return api('/api/simulator/scenarios').then(r=>{ scenarios=(r.d.scenarios||[]); renderScenarios(); }); }
-function loadChannels(){ return api('/api/simulator/channels').then(r=>{ channels=(r.d.channels||[]); if(!channels.length) channels=[{name:DEFAULT_CHANNEL,channel:DEFAULT_CHANNEL.slice(4),is_simulation:true}]; renderLanes(); }); }
+function loadScenarios(){ return api('/api/simulator/scenarios').then(r=>{ scenarios=(r.d.scenarios||[]); renderScenarios(); }).catch(()=>{ document.getElementById('scenList').innerHTML='<div class="note">✗ '+NET_ERR+'</div>'; }); }
+function loadChannels(){ return api('/api/simulator/channels').then(r=>{ channels=(r.d.channels||[]); if(!channels.length) channels=[{name:DEFAULT_CHANNEL,channel:DEFAULT_CHANNEL.slice(4),is_simulation:true}]; renderLanes(); }).catch(()=>{ document.getElementById('laneRows').innerHTML='<div class="note">✗ '+NET_ERR+'</div>'; }); }
 function renderScenarios(){ const box=document.getElementById('scenList'); if(!scenarios.length){ box.innerHTML='<div class="note">No scenarios found. Rebuild the engine or upload one.</div>'; return; }
   box.innerHTML=scenarios.map(s=>{ const bad=!s.valid; return '<div class="scen-card'+(selected===s.name?' sel':'')+(bad?' bad':'')+'" onclick="'+(bad?'':'selectScen('+esc(JSON.stringify(String(s.name)))+')')+'">'+
     (s.upload?'<button class="del" title="Delete upload" onclick="event.stopPropagation();deleteScenario('+esc(JSON.stringify(String(s.name)))+')">✕</button>':'')+
@@ -249,7 +252,8 @@ function setFun(box){ const sel=box.closest('div').querySelector('.lane-sel'); c
   const payload={fun:fun};
   // ops #2399: turning Fun ON removes the EX- prefix, the EXERCISE label and the run confirmation, so type the channel name first (turning it off needs nothing)
   if(box.checked){ const typed=window.prompt('Fun channel shows units as they are: no EX- prefix, no EXERCISE label, and no typed confirmation when you start a run. Every real user in this channel will see them.\n\nType the channel name exactly to turn it on:\n'+ch); if(typed===null||typed.trim()!==ch){ box.checked=false; document.getElementById('runMsg').textContent=typed===null?'Fun channel not turned on.':'✗ Fun channel not turned on: the name you typed does not match '+ch; return; } payload.confirm_fun=typed.trim(); }
-  api('/api/simulator/fun-channels',{method:'POST',body:JSON.stringify(payload)}).then(r=>{ if(!r.ok){ box.checked=!box.checked; document.getElementById('runMsg').textContent='✗ '+(r.d.error||'could not save'); return; } const now=r.d.fun||[]; channels.forEach(c=>{ c.is_fun=now.includes(c.name); }); const keep=laneMap(); renderLanes(); document.querySelectorAll('.lane-sel').forEach(el=>{ if(keep[el.dataset.lane]) el.value=keep[el.dataset.lane]; }); updateExercise(); }); }
+  api('/api/simulator/fun-channels',{method:'POST',body:JSON.stringify(payload)}).then(r=>{ if(!r.ok){ box.checked=!box.checked; document.getElementById('runMsg').textContent='✗ '+(r.d.error||'could not save'); return; } const now=r.d.fun||[]; channels.forEach(c=>{ c.is_fun=now.includes(c.name); }); const keep=laneMap(); renderLanes(); document.querySelectorAll('.lane-sel').forEach(el=>{ if(keep[el.dataset.lane]) el.value=keep[el.dataset.lane]; }); updateExercise(); })
+    .catch(()=>{ box.checked=!box.checked; document.getElementById('runMsg').textContent='✗ '+NET_ERR; }); }
 function updateExercise(){ document.querySelectorAll('.lane-sel').forEach(el=>{ const row=el.parentNode.querySelector('.fun-row'); if(!row) return; const show=el.value!==DEFAULT_CHANNEL; row.style.display=show?'flex':'none'; row.querySelector('.fun-box').checked=isFun(el.value); });
   const real=[...new Set(Object.values(laneMap()).filter(c=>c!==DEFAULT_CHANNEL&&!isFun(c)))].sort(); const p=document.getElementById('exPanel'); if(real.length){ p.classList.add('open'); document.getElementById('exNames').textContent=real.join(', '); document.getElementById('exConfirm').placeholder=real.join(', '); } else { p.classList.remove('open'); document.getElementById('exConfirm').value=''; } }
 function runStart(){ const msg=document.getElementById('runMsg'); if(!selected){ msg.textContent='Pick a scenario first.'; return; }
@@ -261,9 +265,11 @@ function runStart(){ const msg=document.getElementById('runMsg'); if(!selected){
   const s=scenarios.find(x=>x.name===selected)||{}; if(s.generate){ const c=parseInt(document.getElementById('genCount').value,10); if(c) body.params.count=c; const i=parseFloat(document.getElementById('genInterval').value); if(i) body.params.interval_s=i; const r=parseInt(document.getElementById('genRate').value,10); if(r) body.params.max_msgs_per_sec=r; }
   const real=Object.values(body.lanes).some(c=>c!==DEFAULT_CHANNEL); if(real) body.confirm_exercise=document.getElementById('exConfirm').value.trim();
   msg.textContent='Starting… (enrolling / connecting lanes)'; document.getElementById('btnStart').disabled=true;
-  api('/api/simulator/run',{method:'POST',body:JSON.stringify(body)}).then(r=>{ if(r.ok&&r.d.scheduled){ const sc=r.d.schedule||{}; msg.textContent='Scheduled: '+(sc.title||r.d.scenario)+' starts by itself at '+sc.opens_at+'. You can close this page. Stop cancels it.'; } else if(r.ok&&r.d.started){ msg.textContent='Running '+r.d.scenario+' — '+r.d.entities+' entities on '+Object.keys(r.d.lanes||{}).length+' lane(s).'; } else { msg.textContent='✗ '+(r.d.error||'failed')+(r.d.errors?': '+r.d.errors.slice(0,3).join('; '):''); document.getElementById('btnStart').disabled=false; } refreshStatus(); });
+  api('/api/simulator/run',{method:'POST',body:JSON.stringify(body)}).then(r=>{ if(r.ok&&r.d.scheduled){ const sc=r.d.schedule||{}; msg.textContent='Scheduled: '+(sc.title||r.d.scenario)+' starts by itself at '+sc.opens_at+'. You can close this page. Stop cancels it.'; } else if(r.ok&&r.d.started){ msg.textContent='Running '+r.d.scenario+' — '+r.d.entities+' entities on '+Object.keys(r.d.lanes||{}).length+' lane(s).'; } else { msg.textContent='✗ '+(r.d.error||'failed')+(r.d.errors?': '+r.d.errors.slice(0,3).join('; '):''); document.getElementById('btnStart').disabled=false; } refreshStatus(); })
+    .catch(()=>{ msg.textContent='✗ '+NET_ERR; document.getElementById('btnStart').disabled=false; });
 }
-function runCtl(verb){ api('/api/simulator/'+verb,{method:'POST',body:'{}'}).then(r=>{ document.getElementById('runMsg').textContent=r.ok?(verb+' → '+r.d.state):('✗ '+(r.d.error||'failed')); refreshStatus(); }); }
+function runCtl(verb){ api('/api/simulator/'+verb,{method:'POST',body:'{}'}).then(r=>{ document.getElementById('runMsg').textContent=r.ok?(verb+' → '+r.d.state):('✗ '+(r.d.error||'failed')); refreshStatus(); })
+  .catch(()=>{ document.getElementById('runMsg').textContent='✗ '+NET_ERR; }); }
 function fmt(s){ s=Math.round(s||0); const m=Math.floor(s/60), r=s%60; return m+':'+String(r).padStart(2,'0'); }
 function refreshStatus(){ api('/api/simulator/status').then(r=>{ const e=r.d.engine; const run=e&&e.run; const state=e?e.state:'down';
   const pill=document.getElementById('runPill'); pill.textContent=e?state:'engine down'; pill.className='pill '+(state==='running'?'pill-run':state==='paused'||state==='scheduled'?'pill-pause':state==='stopping'?'pill-stop':'pill-idle');
@@ -298,11 +304,15 @@ function pollPanel(){ api('/api/cloudtak/plugins/log?index=0').then(r=>{ const d
   if(d.complete&&!d.error){ document.getElementById('ctakRow').innerHTML='<span style="color:var(--green)">✓ installed</span> — close every CloudTAK tab and reopen it (its service worker caches the old bundle).'; refreshStatus(); }
   else document.getElementById('ctakRow').innerHTML='✗ install failed — see the log above (the plugin catalog on the CloudTAK page has the same log).'; })
     .catch(()=>{ ctakPollFails++; if(ctakPollFails>=5) document.getElementById('ctakRow').innerHTML='<span class="note">Cannot reach the console to read the install progress — still trying. The install keeps running on the server.</span>'; setTimeout(pollPanel,5000); }); }
-function fetchLogs(){ api('/api/simulator/logs').then(r=>{ const box=document.getElementById('engLog'); box.innerHTML=(r.d.lines||[]).map(l=>'<div>'+esc(l)+'</div>').join('')||'<div class="note">(no log lines yet)</div>'; box.scrollTop=box.scrollHeight; }); }
+function fetchLogs(){ api('/api/simulator/logs').then(r=>{ const box=document.getElementById('engLog'); box.innerHTML=(r.d.lines||[]).map(l=>'<div>'+esc(l)+'</div>').join('')||'<div class="note">(no log lines yet)</div>'; box.scrollTop=box.scrollHeight; })
+  .catch(()=>{ document.getElementById('engLog').innerHTML='<div class="note">✗ '+NET_ERR+'</div>'; }); }
 function uploadScenario(inp){ const f=inp.files[0]; if(!f) return; const msg=document.getElementById('uploadMsg'); if(f.size>1000000){ msg.textContent='✗ larger than 1 MB'; return; } const fd=new FormData(); fd.append('file',f); msg.textContent='Validating…';
-  api('/api/simulator/scenarios/upload',{method:'POST',body:fd}).then(r=>{ if(r.ok){ msg.textContent='✓ saved as '+r.d.saved; loadScenarios().then(()=>selectScen(r.d.saved)); } else msg.textContent='✗ '+(r.d.error||'rejected')+(r.d.errors?': '+r.d.errors.slice(0,3).join('; '):''); inp.value=''; }); }
-function deleteScenario(name){ if(!confirm('Delete uploaded scenario '+name+'?')) return; api('/api/simulator/scenarios/'+encodeURIComponent(name),{method:'DELETE'}).then(()=>{ if(selected===name) selected=null; loadScenarios(); }); }
-function control(action){ api('/api/simulator/control',{method:'POST',body:JSON.stringify({action:action})}).then(r=>{ if(r.d.success) setTimeout(()=>location.reload(),1500); else alert(r.d.error||'Failed'); }); }
+  api('/api/simulator/scenarios/upload',{method:'POST',body:fd}).then(r=>{ if(r.ok){ msg.textContent='✓ saved as '+r.d.saved; loadScenarios().then(()=>selectScen(r.d.saved)); } else msg.textContent='✗ '+(r.d.error||'rejected')+(r.d.errors?': '+r.d.errors.slice(0,3).join('; '):''); inp.value=''; })
+  .catch(()=>{ msg.textContent='✗ '+NET_ERR; inp.value=''; }); }
+function deleteScenario(name){ if(!confirm('Delete uploaded scenario '+name+'?')) return; api('/api/simulator/scenarios/'+encodeURIComponent(name),{method:'DELETE'}).then(()=>{ if(selected===name) selected=null; loadScenarios(); })
+  .catch(()=>{ document.getElementById('uploadMsg').textContent='✗ '+NET_ERR; }); }
+function control(action){ api('/api/simulator/control',{method:'POST',body:JSON.stringify({action:action})}).then(r=>{ if(r.d.success) setTimeout(()=>location.reload(),1500); else alert(r.d.error||'Failed'); })
+  .catch(()=>{ alert('Failed: '+NET_ERR); }); }
 function openUninstall(){ document.getElementById('sim-uninstall-msg').textContent=''; document.getElementById('sim-uninstall-password').value=''; document.getElementById('sim-uninstall-modal').classList.add('open'); }
 async function doUninstall(){ const pw=document.getElementById('sim-uninstall-password').value; const msgEl=document.getElementById('sim-uninstall-msg'); if(!pw){ msgEl.textContent='Please enter your password'; return; }
   const prog=document.getElementById('sim-uninstall-progress'), c=document.getElementById('sim-uninstall-cancel'), ok=document.getElementById('sim-uninstall-confirm'); msgEl.textContent=''; prog.style.display='block'; prog.innerHTML='<span class="uninstall-spinner"></span>Removing…'; c.disabled=true; ok.disabled=true;
@@ -312,7 +322,8 @@ async function doUninstall(){ const pw=document.getElementById('sim-uninstall-pa
   catch(e){ msgEl.textContent='Request failed: '+e.message; prog.style.display='none'; c.disabled=false; ok.disabled=false; } }
 let rebuildPolling=false;
 function startRebuild(){ const b=document.getElementById('rebuildBtn'); if(b) b.disabled=true; document.getElementById('rebuildCard').style.display='';
-  api('/api/simulator/rebuild',{method:'POST',body:'{}'}).then(r=>{ if(r.d.started){ rebuildPolling=true; pollRebuild(); } else alert('Rebuild failed: '+(r.d.error||'unknown')); }); }
+  api('/api/simulator/rebuild',{method:'POST',body:'{}'}).then(r=>{ if(r.d.started){ rebuildPolling=true; pollRebuild(); } else alert('Rebuild failed: '+(r.d.error||'unknown')); })
+    .catch(()=>{ if(b) b.disabled=false; alert('Rebuild failed: '+NET_ERR); }); }
 function pollRebuild(){ if(!rebuildPolling) return; api('/api/simulator/rebuild-status').then(r=>{ const d=r.d; const box=document.getElementById('rebuildLogBox'); box.innerHTML=(d.log||[]).map(l=>'<div>'+esc(l)+'</div>').join(''); box.scrollTop=box.scrollHeight;
   if(d.complete){ rebuildPolling=false; setTimeout(()=>location.reload(),2000); } else if(d.error&&!d.running){ rebuildPolling=false; } else setTimeout(pollRebuild,2000); }).catch(()=>setTimeout(pollRebuild,3000)); }
 initCities(); Promise.all([loadScenarios(), loadChannels()]).then(()=>{ if(scenarios.length&&scenarios[0].valid) selectScen(scenarios[0].name); }); refreshStatus(); fetchLogs(); resumePanel();
