@@ -72644,8 +72644,9 @@ def _cloudtak_api_plugin_preflight(cloudtak_dir, plog, release_tag=''):
             plog("  To update: do these 3 steps in order.")
             plog("    1. Remove Replay v1. Run this on this server (the Marketplace uninstall can fail on Replay v1):")
             if replay_copy_gone:
-                plog("       git clone --depth 1 --branch v1.5.2 https://github.com/dfndr13/cloudtak-replay-plugin /tmp/replay-v1")
-                plog(f"       sudo /tmp/replay-v1/install.sh --remove --no-build {ct}")
+                # A private folder that is new each time (scanner finding, ops #1871): never a fixed name in /tmp.
+                plog('       d=$(mktemp -d) && git clone --depth 1 --branch v1.5.2 https://github.com/dfndr13/cloudtak-replay-plugin "$d"')
+                plog(f'       sudo "$d/install.sh" --remove --no-build {ct}; rm -rf "$d"')
             else:
                 src = shlex.quote(os.path.join(cloudtak_dir, 'cloudtak-marketplace-plugins', replay_dir))
                 plog(f"       cd {src} && sudo ./install.sh --remove --no-build {ct}")

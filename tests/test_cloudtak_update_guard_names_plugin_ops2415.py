@@ -141,12 +141,13 @@ def _assert_three_replay_steps(text, ct=None, gone=False):
     assert i1 < i2 < i3, text
     step1, step2, step3 = text[i1:i2], text[i2:i3], text[i3:]
     # Step 1: Replay's own remover (the Marketplace uninstall failed on the box), never the Marketplace.
-    assert 'Remove Replay v1' in step1 and 'install.sh --remove --no-build' in step1, text
+    assert 'Remove Replay v1' in step1 and 'install.sh' in step1 and '--remove --no-build' in step1, text
     assert 'Marketplace' not in step1.split('\n', 1)[1], text   # only the note in the first line
     if ct is not None:
         if gone:
-            assert 'git clone --depth 1 --branch v1.5.2 https://github.com/dfndr13/cloudtak-replay-plugin /tmp/replay-v1' in step1, text
-            assert f'sudo /tmp/replay-v1/install.sh --remove --no-build {shlex.quote(str(ct))}' in step1, text
+            assert 'd=$(mktemp -d) && git clone --depth 1 --branch v1.5.2 https://github.com/dfndr13/cloudtak-replay-plugin "$d"' in step1, text
+            assert f'sudo "$d/install.sh" --remove --no-build {shlex.quote(str(ct))}; rm -rf "$d"' in step1, text
+            assert 'replay-v1' not in step1, text   # no fixed name in a shared temp folder (scanner, ops #1871)
         else:
             src = os.path.join(str(ct), 'cloudtak-marketplace-plugins', 'replay')
             assert (f'cd {shlex.quote(src)} && sudo ./install.sh --remove --no-build {shlex.quote(str(ct))}') in step1, text

@@ -130,7 +130,7 @@ def test_preflight_refuses_and_names_the_plugin_the_package_and_the_way_out(tmp_
     assert 'CloudTAK v14.1.1 no longer includes' in text, text
     # ops #2415 (box test, Dec 21, 2026): Replay v1 gets its own 3 steps. The Marketplace copy is
     # not there in this tree, so step 1 clones Replay v1.5.2 first. Details: the ops2415 test.
-    assert 'install.sh --remove --no-build' in text and 'Press CloudTAK Update again' in text, text
+    assert 'install.sh' in text and '--remove --no-build' in text and 'Press CloudTAK Update again' in text, text
     assert 'press Update on Replay' in text, text
 
 
