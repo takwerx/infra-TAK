@@ -50947,6 +50947,8 @@ def generate_caddyfile(settings=None):
             lines, mr_host, bool(ak), ak_up, _CADDY_STRIP_AUTHENTIK_HEADERS,
             _emit_outpost_callback_rescue, f"{_pub_url(mr_host, settings)}/", mr_fa,
             enroll=mod_registry.meshrelay.enroll_page_ok(
+                settings, (settings.get('meshrelay') or {}).get('tag', '')),
+            setup=mod_registry.meshrelay.setup_page_ok(
                 settings, (settings.get('meshrelay') or {}).get('tag', '')))
         _emit_alias_redirect(_get_service_alias(settings, 'meshrelay'), mr_host)
 
