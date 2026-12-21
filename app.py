@@ -44098,6 +44098,7 @@ SERVICE_DOMAIN_DEFAULTS = {
     'remote_assist': 'remote',
     'atlas': 'atlas',
     'meshrelay': 'meshrelay',
+    'wazuh': 'wazuh',               # ops #1421 2a-ii: the Wazuh server dashboard
 }
 
 def _get_service_domain(settings, service_key):
@@ -50917,6 +50918,22 @@ def generate_caddyfile(settings=None):
             enroll=mod_registry.meshrelay.enroll_page_ok(
                 settings, (settings.get('meshrelay') or {}).get('tag', '')))
         _emit_alias_redirect(_get_service_alias(settings, 'meshrelay'), mr_host)
+
+    # ops #1421 2a-ii (Security G4): the Wazuh server dashboard. The host is written only when the
+    # module recorded the dashboard CA AND the Authentik application was confirmed admin-only
+    # (`published`), and the CA file is in place. Caddy then checks the dashboard's certificate against
+    # that CA and the name wazuh.dashboard; there is no skip-verify. Without Authentik: 503.
+    if mod_registry.wazuh_server.published(settings):
+        wz_ca = _wazuh_stage_dashboard_ca(settings)
+        if wz_ca:
+            wz_host = sd.get('wazuh') or _get_service_domain(settings, 'wazuh')
+            wz_fa = []
+            if ak:
+                wz_fa = _caddy_forward_auth_lines(ak_up, "        ", app=_fa_app(wz_host))
+            mod_registry.wazuh_server.append_caddy_vhost(
+                lines, wz_host, bool(ak), ak_up, _CADDY_STRIP_AUTHENTIK_HEADERS,
+                _emit_outpost_callback_rescue, f"{_pub_url(wz_host, settings)}/", wz_fa, ca_file=wz_ca)
+            _emit_alias_redirect(_get_service_alias(settings, 'wazuh'), wz_host)
 
     nb_mod = modules.get('netbird', {})
     if nb_mod.get('installed'):
@@ -78033,6 +78050,24 @@ def _wazuh_agent_op(req, timeout=900):
     return _b._do_wazuh_agent(req)
 
 
+def _wazuh_stage_dashboard_ca(settings):
+    """ops #1421 2a-ii: put the Wazuh dashboard's PUBLIC root CA where Caddy reads it and return the path,
+    or '' when that cannot be done (the Caddyfile then has no Wazuh host: it fails closed). The file is
+    re-written only when it differs, so a regenerated Caddyfile always finds it."""
+    cfg = (settings or {}).get(mod_registry.wazuh_server.SETTINGS_KEY) or {}
+    pem = mod_registry.wazuh_server.ca_pem(cfg.get('dashboard_ca'))
+    if not pem:
+        return ''
+    path = mod_registry.wazuh_server.CA_FILE
+    try:
+        if (_read_priv(path) or '') != pem:
+            _write_priv(path, pem, perm=0o644)
+        return path
+    except Exception as e:
+        print(f'[wazuh_server] could not stage the dashboard CA for Caddy: {type(e).__name__}', flush=True)
+        return ''
+
+
 def _wazuh_server_op(req, timeout=900):
     """ops #1421 phase 2a: one call to the broker's `wazuh_server` op (Security #1422 G2). Same
     shape as _wazuh_agent_op: the broker socket on a non-root console; a root console with no
@@ -78190,6 +78225,101 @@ def _ensure_authentik_meshrelay_app(fqdn, ak_token, plog=None, flow_pk=None, inv
         return True
     except Exception as e:
         log(f"  ⚠ Forward auth setup error: {str(e)[:100]}")
+        return False
+
+
+def _ensure_authentik_wazuh_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_pk=None, settings=None):
+    """ops #1421 2a-ii (Security G4): the Wazuh dashboard's Authentik proxy provider and application,
+    added to the embedded outpost, for the ADMIN group only. Returns True only when all of these are
+    confirmed by reading them back: the application exists, `policy_engine_mode` is `all`, and the
+    "Allow authentik Admins" policy is bound to it. Anything less returns False and the caller keeps
+    the dashboard closed. The startup converge (default-deny) would also bind it, but it runs only when
+    the console boots, so the bind is made here."""
+    if not fqdn or not ak_token:
+        return False
+    def log(msg):
+        if plog:
+            plog(msg)
+    import urllib.request as _urlreq
+    _ak_headers = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
+    _ak_url = _get_authentik_api_url(settings) if settings else 'http://127.0.0.1:9090'
+    _slug = mod_registry.wazuh_server.APP_SLUG
+    _name = mod_registry.wazuh_server.PROVIDER_NAME
+    _policy = 'Allow authentik Admins'
+
+    def _get(path):
+        return json.loads(_urlreq.urlopen(_urlreq.Request(f'{_ak_url}/api/v3/{path}', headers=_ak_headers),
+                                          timeout=10).read().decode())
+
+    def _send(path, body, method):
+        return json.loads(_urlreq.urlopen(_urlreq.Request(
+            f'{_ak_url}/api/v3/{path}', data=json.dumps(body).encode(), headers=_ak_headers, method=method),
+            timeout=10).read().decode() or '{}')
+    try:
+        if not flow_pk or not inv_flow_pk:
+            flows = _get('flows/instances/?designation=authorization&ordering=slug')['results']
+            flow_pk = next((f['pk'] for f in flows if 'implicit' in f.get('slug', '')), flows[0]['pk'] if flows else None)
+            inv_flows = _get('flows/instances/?designation=invalidation')['results']
+            inv_flow_pk = next((f['pk'] for f in inv_flows if 'provider' not in f.get('slug', '')),
+                               inv_flows[0]['pk'] if inv_flows else None)
+        if not flow_pk or not inv_flow_pk:
+            log("  ✗ No authorization/invalidation flow: the Wazuh application was not made")
+            return False
+        host = f'https://{_pub_hostport(_get_service_domain(settings, mod_registry.wazuh_server.DOMAIN_KEY) if settings else f"wazuh.{fqdn}")}'
+        cookie = f'.{fqdn.split(":")[0]}'
+        body = {'name': _name, 'authorization_flow': flow_pk, 'invalidation_flow': inv_flow_pk,
+                'external_host': host, 'mode': 'forward_single', 'cookie_domain': cookie,
+                'access_token_validity': _PROXY_SESSION_VALIDITY}
+        provider_pk = None
+        try:
+            provider_pk = _send('providers/proxy/', body, 'POST')['pk']
+            log("  ✓ Proxy provider created")
+        except Exception as e:
+            if getattr(e, 'code', None) != 400:
+                raise
+            found = [r for r in _get(f'providers/proxy/?search={urllib.parse.quote(_name)}')['results']
+                     if r.get('name') == _name]
+            if found:
+                provider_pk = found[0]['pk']
+                _send(f'providers/proxy/{provider_pk}/',
+                      dict(body, access_token_validity=_proxy_session_validity_to_write(
+                          found[0].get('access_token_validity'))), 'PATCH')
+                log("  ✓ Proxy provider already exists (updated)")
+        if not provider_pk:
+            log("  ✗ Could not create or find the Wazuh proxy provider")
+            return False
+        try:
+            _send('core/applications/', {'name': 'Wazuh', 'slug': _slug, 'provider': provider_pk,
+                                         'open_in_new_tab': True, 'policy_engine_mode': 'all'}, 'POST')
+            log("  ✓ Application 'Wazuh' created")
+        except Exception as e:
+            if getattr(e, 'code', None) != 400:
+                raise
+            _send(f'core/applications/{_slug}/', {'provider': provider_pk, 'policy_engine_mode': 'all'}, 'PATCH')
+            log("  ✓ Application 'Wazuh' updated")
+        _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
+        # Admin only: bind the admin policy now, then read everything back.
+        app = _get(f'core/applications/{_slug}/')
+        app_pk = app['pk']
+        policy_pk = next((p.get('pk') for p in _get('policies/all/?page_size=200').get('results', [])
+                          if p.get('name') == _policy), None)
+        if not policy_pk:
+            log(f"  ✗ The Wazuh dashboard is NOT restricted: there is no {_policy!r} policy in Authentik. "
+                f"Run Authentik → Reconfigure, then open the dashboard again.")
+            return False
+        bound = lambda: [b for b in _get(f'policies/bindings/?target={app_pk}&page_size=100')['results']
+                         if str(b.get('policy')) == str(policy_pk) and b.get('enabled', True)
+                         and not b.get('negate')]
+        if not bound():
+            _send('policies/bindings/', {'target': app_pk, 'policy': policy_pk, 'order': 0, 'negate': False,
+                                         'enabled': True, 'timeout': 30}, 'POST')
+        if not bound() or _get(f'core/applications/{_slug}/').get('policy_engine_mode') != 'all':
+            log("  ✗ The Wazuh dashboard is NOT confirmed admin-only, so it stays closed")
+            return False
+        log("  ✓ The Wazuh dashboard is restricted to Authentik administrators (policy mode: all)")
+        return True
+    except Exception as e:
+        log(f"  ✗ Authentik setup error: {str(e)[:100]}")
         return False
 
 
@@ -80246,7 +80376,7 @@ _AUTHENTIK_DEFAULT_ACCESS_TOKEN_VALIDITY = 'hours=1'
 # provider on the box belongs to the operator.
 _INFRATAK_PROXY_PROVIDER_NAMES = frozenset({
     'infra-TAK', 'TAK Portal Proxy', 'Node-RED Proxy', 'MediaMTX', 'Federation Hub Proxy',
-    'WebODM Proxy', 'TAK Video Restreamer Proxy', 'ATLAS MDM Proxy', 'MeshRelay Proxy',
+    'WebODM Proxy', 'TAK Video Restreamer Proxy', 'ATLAS MDM Proxy', 'MeshRelay Proxy', 'Wazuh Proxy',
 })
 
 
@@ -80947,7 +81077,7 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
         # allowlist above.
         admin_only_slugs = ['infra-tak', 'infratak', 'console', 'node-red', 'netbird',
                             'webodm', 'webodm-oidc', 'fedhub', 'federation-hub',
-                            'tak-video-restreamer', REMOTE_ASSIST_OIDC_SLUG]
+                            'tak-video-restreamer', REMOTE_ASSIST_OIDC_SLUG, 'wazuh']
 
         # superuser_full_list=true is MANDATORY here, not a nicety. Authentik's
         # ApplicationViewSet.list() runs the POLICY ENGINE against the REQUESTING user and
@@ -150750,6 +150880,7 @@ _MODULE_CTX = {
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
     '_wazuh_alert_mail': _wazuh_alert_mail,   # ops #1421 phase 2 step 2d-b
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
+    '_ensure_authentik_wazuh_app': _ensure_authentik_wazuh_app,   # ops #1421 2a-ii
     '_fw_deny': _fw_deny,
     '_emailrelay_port25_close': _emailrelay_port25_close,   # ops #2206
     '_deregister_authentik_proxy_app': _deregister_authentik_proxy_app,

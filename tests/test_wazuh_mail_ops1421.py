@@ -354,7 +354,7 @@ def test_the_mail_adds_no_route_no_port_no_shell_and_no_broker_verb():
             assert bad not in src, (f, bad)
     assert "'/api/wazuh-server/" not in (REPO / 'modules/wazuh_mail.py').read_text(encoding='utf-8')
     srv = (REPO / 'modules/wazuh_server.py').read_text(encoding='utf-8')
-    assert srv.count("'url': '/api/wazuh-server/") == 9           # the same nine routes as before 2d-b
+    assert srv.count("'url': '/api/wazuh-server/") == 10          # nine routes before 2d-b, plus open-dashboard (2a-ii)
 
 
 def test_the_two_mail_files_stay_in_step_with_the_alert_rows():

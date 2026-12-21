@@ -27,10 +27,15 @@ What this file decides, and what it does not:
     available yet, so the choice is visible and nobody installs a 8 GB stack on a box that is short.
   * The vulnerability scan is OFF (lead decision, ops #1421, Wed Dec 2, 1:10 AM PT): its database
     is 11 GB and is unpacked again at every manager start. It comes back later as its own step.
-  * The dashboard listens on 127.0.0.1 only in 2a. The way in (Authentik and Caddy) is step 2a-ii.
+  * The dashboard listens on 127.0.0.1 only. The way in is step 2a-ii: a Caddy host that sends every
+    request through Authentik (an application for the admin group only, policy mode "all") and then
+    to the dashboard on loopback over TLS. Caddy checks the dashboard's certificate against our own
+    root CA (the public half, read through the broker) and the name `wazuh.dashboard`; it never skips
+    the check (Security G4). The dashboard keeps its own login behind that.
 Module files import nothing from app.py; every seam arrives through `ctx`.
 """
 
+import base64
 import ipaddress
 import json
 import os
@@ -53,6 +58,14 @@ REVISION = 3                 # bumped when the broker's template changes; Update
 IMAGES = ('indexer', 'manager', 'dashboard')     # the broker owns the digests; these are its names
 HOME = '/opt/infratak-wazuh'
 
+# 2a-ii: the way in. The service-domain key is `wazuh` (setting `wazuh_domain`, default wazuh.<fqdn>).
+DOMAIN_KEY = 'wazuh'
+APP_SLUG = 'wazuh'
+PROVIDER_NAME = 'Wazuh Proxy'
+DASHBOARD_PORT = 5601                       # the broker's compose file publishes it on 127.0.0.1 only
+DASHBOARD_TLS_NAME = 'wazuh.dashboard'      # the one name in the dashboard certificate
+CA_FILE = '/etc/caddy/wazuh-dashboard-ca.pem'   # public certificate; Caddy reads it as the `caddy` user
+
 # The same numbers as the broker (WSRV_MIN_RAM_MB, WSRV_MIN_DISK_GB). A test keeps them equal.
 MIN_RAM_MB = 8192
 MIN_DISK_GB = 30
@@ -63,11 +76,13 @@ AGENT_DEFAULT_SOURCES = ('ssh_auth', 'fail2ban', 'broker_audit')    # none of th
 DISK_NOTE = ('The Wazuh server needs 30 GB of free disk to install. Its data store stops writing new '
              'alerts when only 10 GB is free, so that is the room it needs to work in.')
 SCOPE_NOTE = ('The Wazuh server stores and shows alerts from the servers you connect to it. In this step it '
-              'runs on this server, next to TAK Server. Its dashboard is not open to the network: the sign-in '
-              'page behind your infra-TAK login comes in the next step. The scan for known software '
+              'runs on this server, next to TAK Server. Its dashboard is not open to the network: it opens '
+              'only on its own web address, behind the Authentik sign-in for administrators. The scan for known software '
               'vulnerabilities is off for now (it needs about 12 GB more disk).')
 OTHER_SERVER_NOTE = ('Installing on another server is not available yet. If this server is short of memory or disk, '
                      'do not install here.')
+
+_DER_B64_RE = re.compile(r'^[A-Za-z0-9+/]{100,3000}={0,2}$')
 
 _BUSY = threading.Lock()
 _CACHE = {'at': 0.0, 'val': None}
@@ -332,6 +347,150 @@ def _save(ctx, value):
     _CACHE['at'] = 0.0
 
 
+# ── the way in: Authentik, then Caddy (2a-ii, Security G4 and Q3) ────────────────
+
+def valid_ca_der(v):
+    """True for one base64 DER certificate, the shape the broker's `dashboard_ca` answer has."""
+    if not isinstance(v, str) or not _DER_B64_RE.match(v) or len(v) % 4:
+        return False
+    try:
+        raw = base64.b64decode(v, validate=True)
+    except (ValueError, TypeError):
+        return False
+    return raw[:1] == b'\x30' and 64 <= len(raw) <= 2300     # a DER SEQUENCE of a sane size
+
+
+def ca_pem(der_b64):
+    """The PEM text for the file Caddy reads. Empty when the input is not a valid certificate."""
+    if not valid_ca_der(der_b64):
+        return ''
+    return ('-----BEGIN CERTIFICATE-----\n'
+            + ''.join(der_b64[i:i + 64] + '\n' for i in range(0, len(der_b64), 64))
+            + '-----END CERTIFICATE-----\n')
+
+
+def published(settings):
+    """True when the Wazuh server is installed, its Authentik application is verified admin-only, and the
+    dashboard's CA is on record. Only then does the Caddyfile get a host for it (it fails closed)."""
+    cfg = (settings or {}).get(SETTINGS_KEY) or {}
+    return bool(cfg.get('published')) and valid_ca_der(cfg.get('dashboard_ca'))
+
+
+def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=(),
+                       ca_file=CA_FILE):
+    """Append the dashboard's Caddy site block to `lines` (Security G4).
+
+    Every request goes through Authentik forward_auth (the console's one writer builds those lines and
+    hands them in). The upstream is the dashboard on loopback over TLS: Caddy checks the certificate
+    against our CA file and the name `wazuh.dashboard`, and never skips the check. Without Authentik the
+    host answers 503: the dashboard is never published bare."""
+    lines.append("# Wazuh server dashboard (ops #1421, 2a-ii)")
+    lines.append(f"{host} {{")
+    if authentik and ca_file:
+        lines.append("    route {")
+        lines.append(f"        {strip_header}")
+        emit_rescue(root_url)
+        lines.append(f"        reverse_proxy /outpost.goauthentik.io/* {ak_up}")
+        lines.extend(forward_auth_lines)
+        lines.append(f"        reverse_proxy https://127.0.0.1:{DASHBOARD_PORT} {{")
+        lines.append("            transport http {")
+        lines.append(f"                tls_trusted_ca_certs {ca_file}")
+        lines.append(f"                tls_server_name {DASHBOARD_TLS_NAME}")
+        lines.append("            }")
+        lines.append("        }")
+        lines.append("    }")
+    else:
+        lines.append('    respond "The Wazuh dashboard needs Authentik in front of it." 503')
+    lines.append("}")
+    lines.append("")
+
+
+def _dashboard_host(ctx):
+    """The host name the dashboard answers on, or '' when it is not published. Never raises."""
+    try:
+        st = ctx['load_settings']() or {}
+        return (ctx['_get_service_domain'](st, DOMAIN_KEY) or '').strip() if published(st) else ''
+    except Exception:      # noqa: BLE001 — the status page must still load
+        return ''
+
+
+def _fetch_dashboard_ca(ctx):
+    """The dashboard CA from the broker, or '' when it gives none we accept."""
+    r = op(ctx, {'action': 'dashboard_ca'}, 60)
+    v = r.get('der_b64') if r.get('ok') else ''
+    return v if valid_ca_der(v) else ''
+
+
+def _reassert_mfa(ctx, plog):
+    """A new Authentik application on a Hardened box has no MFA binding until the console's sweep runs;
+    a module install does not restart the console. Does nothing when Hardening is not applied."""
+    sweep = (ctx or {}).get('_w1_reassert_app_mfa')
+    if not sweep:
+        return False
+    try:
+        return bool(sweep(plog))
+    except Exception as e:      # noqa: BLE001
+        plog(f'  Could not check the MFA requirement: {_kind(e)}')
+        return False
+
+
+def publish(ctx, plog):
+    """Give the dashboard its way in. Order matters: the CA is recorded first, then the Authentik
+    application is made and checked admin-only, and only then is `published` set and Caddy told.
+    Returns True when the host is live. Never raises: the install is already done and the page says
+    what is missing."""
+    try:
+        ca = _fetch_dashboard_ca(ctx)
+        cfg = dict(_saved(ctx))
+        if not ca:
+            cfg['published'] = False
+            _save(ctx, cfg)
+            plog('The dashboard certificate could not be read, so the dashboard stays closed.')
+            return False
+        cfg['dashboard_ca'] = ca
+        cfg['published'] = False
+        _save(ctx, cfg)
+        s = ctx['load_settings']() or {}
+        fqdn = (s.get('fqdn') or '').strip()
+        token = (ctx['_get_authentik_env_value'](s, 'AUTHENTIK_TOKEN')
+                 or ctx['_get_authentik_env_value'](s, 'AUTHENTIK_BOOTSTRAP_TOKEN'))
+        if not (fqdn and token):
+            plog('Authentik is not set up on this server, so the dashboard stays closed (no host is published).')
+            return False
+        plog('Making the Authentik application (administrators only) …')
+        if not ctx['_ensure_authentik_wazuh_app'](fqdn, token, plog=plog, settings=s):
+            plog('The Authentik application is not confirmed admin-only, so the dashboard stays closed.')
+            return False
+        cfg['published'] = True
+        _save(ctx, cfg)
+        s = ctx['load_settings']() or {}
+        ctx['generate_caddyfile'](s)
+        if ctx['_caddy_reload'](plog):
+            plog('✓ Caddy reloaded')
+        _reassert_mfa(ctx, plog)
+        host = (ctx['_get_service_domain'](s, DOMAIN_KEY) or '').strip()
+        plog(f'✓ Dashboard: https://{host}/ (Authentik administrators only)')
+        return True
+    except Exception as e:      # noqa: BLE001
+        plog(f'The way in to the dashboard failed: {_kind(e)}. The dashboard stays closed.')
+        return False
+
+
+def unpublish(ctx, steps):
+    """Take the host and the Authentik application away. Each step is logged and none stops the next:
+    an uninstall must finish when Authentik is down."""
+    try:
+        s = ctx['load_settings']() or {}
+        ctx['generate_caddyfile'](s)        # the settings record is gone, so no host is written
+        ctx['_caddy_reload']()
+        steps.append('Caddy host removed')
+        ctx['_deregister_authentik_proxy_app'](s, APP_SLUG, PROVIDER_NAME)
+        steps.append('Authentik application removed')
+    except Exception as e:      # noqa: BLE001
+        steps.append(f'The Caddy host or the Authentik application could not be removed ({_kind(e)}). '
+                     f'Remove the "{APP_SLUG}" application in Authentik by hand.')
+
+
 def is_running(containers):
     return len(containers or {}) == len(IMAGES) and all(
         (v or {}).get('state') == 'running' for v in containers.values())
@@ -377,6 +536,7 @@ def status(ctx):
            'ram_free_mb': r.get('ram_free_mb'), 'problems': list(r.get('problems') or []),
            'images': r.get('images') or {},
            'server': s.get('server', ''), 'version': s.get('version', ''), 'pinned': PIN_VERSION,
+           'dashboard_open': bool(_dashboard_host(ctx)), 'dashboard_host': _dashboard_host(ctx),
            'update_available': get_version_info(ctx)['update_available'],
            'min_ram_gb': MIN_RAM_MB // 1024, 'min_disk_gb': MIN_DISK_GB}
     if not out['installed']:
@@ -486,6 +646,8 @@ def deploy(ctx, job, params):
     _save(ctx, {'server': params['server'], 'where': 'same', 'allow': params['allow'],
                 'version': PIN_VERSION, 'revision': REVISION, 'installed_at': int(time.time())})
     _audit(ctx, 'wazuh_server_install', f'server={params["server"]} allow={len(params["allow"])}')
+    plog('Opening the dashboard behind Authentik and Caddy …')
+    publish(ctx, plog)      # never raises; if it cannot finish, the page says the dashboard is closed
     if params.get('connect_agent'):
         plog('Connecting the Wazuh agent on this server …')
         try:
@@ -518,6 +680,7 @@ def update(ctx, plog=None):
         return {'success': False, 'error': str(e)}
     s.update({'version': PIN_VERSION, 'revision': REVISION})
     _save(ctx, s)
+    publish(ctx, plog)
     _audit(ctx, 'wazuh_server_update', f'to={PIN_VERSION}.{REVISION}')
     return {'success': True}
 
@@ -535,6 +698,7 @@ def uninstall(ctx, job, params):
         return {'success': False, 'error': f"Uninstall: {r.get('error') or 'refused'}"}
     steps = list(r.get('steps') or [])
     _save(ctx, None)
+    unpublish(ctx, steps)
     _mail_state_delete(ctx)
     _audit(ctx, 'wazuh_server_uninstall', f'purge={purge}')
     if _agent.installed_info(ctx)[0]:
@@ -641,6 +805,21 @@ def register(ctx):
             _BUSY.release()
         return jsonify(r), (200 if r.get('success') else 500)
 
+    def open_dashboard_view():
+        """Try the way in again (for example after Authentik was set up). Same steps as at install."""
+        if not _saved(ctx):
+            return jsonify({'success': False, 'error': 'Install the Wazuh server first.'})
+        refused = _busy()
+        if refused:
+            return refused
+        lines = []
+        try:
+            ok = publish(ctx, lines.append)
+        finally:
+            _BUSY.release()
+        _audit(ctx, 'wazuh_server_open_dashboard', f'ok={ok}')
+        return jsonify({'success': bool(ok), 'error': '' if ok else (lines[-1] if lines else 'Not opened.')})
+
     def prune_view():
         r = op(ctx, {'action': 'prune'}, 120)
         return jsonify({'success': bool(r.get('ok')), 'files': r.get('files', 0), 'bytes': r.get('bytes', 0),
@@ -672,6 +851,8 @@ def register(ctx):
             {'url': '/api/wazuh-server/connect', 'methods': ['POST'], 'endpoint': 'wazuh_server_connect', 'view': connect_view},
             {'url': '/api/wazuh-server/update', 'methods': ['POST'], 'endpoint': 'wazuh_server_update', 'view': update_view},
             {'url': '/api/wazuh-server/prune', 'methods': ['POST'], 'endpoint': 'wazuh_server_prune', 'view': prune_view},
+            {'url': '/api/wazuh-server/open-dashboard', 'methods': ['POST'], 'endpoint': 'wazuh_server_open_dashboard',
+             'view': open_dashboard_view},
         ],
         'ports': [],              # 1514 and 1515 are opened and closed by the broker's own guard, never by a firewall call here
         'service_units': [],

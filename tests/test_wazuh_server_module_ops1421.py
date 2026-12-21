@@ -141,7 +141,7 @@ def test_deploy_runs_the_broker_steps_in_order_and_saves_the_install(tmp_path):
     c = Console(tmp_path, {'preflight': GOOD_PRE, 'install': {'ok': True, 'steps': ['made certificates']}})
     job = {}
     S.deploy(c.ctx, job, {'where': 'same', 'server': 'wazuh.example.org', 'allow': ['10.0.0.5'], 'connect_agent': False})
-    assert c.actions() == ['preflight', 'install', 'pull', 'pull', 'pull', 'up']
+    assert c.actions() == ['preflight', 'install', 'pull', 'pull', 'pull', 'up', 'dashboard_ca']
     assert [x['image'] for x in c.calls if x['action'] == 'pull'] == list(S.IMAGES)
     assert c.calls[1] == {'action': 'install', 'server': 'wazuh.example.org', 'allow': ['10.0.0.5']}
     assert c.settings['wazuh_server']['version'] == S.PIN_VERSION and c.settings['wazuh_server']['revision'] == S.REVISION
@@ -265,7 +265,7 @@ def test_update_is_offered_only_for_an_older_pin_and_keeps_the_saved_choices(tmp
     assert S.get_version_info(c.ctx)['update_available'] is True
     assert S.update(c.ctx)['success'] is True
     assert c.calls[0] == {'action': 'install', 'server': 'w.example.org', 'allow': ['10.0.0.5']}
-    assert c.actions() == ['install', 'pull', 'pull', 'pull', 'up']
+    assert c.actions() == ['install', 'pull', 'pull', 'pull', 'up', 'dashboard_ca']
     assert S.get_version_info(c.ctx)['update_available'] is False
     c.calls.clear()
     assert S.update(c.ctx)['success'] is False and c.calls == []            # already current: nothing is sent

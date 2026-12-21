@@ -137,6 +137,7 @@ details.more p{font-size:12px;color:var(--text-dim);line-height:1.6;margin-top:1
     <tr><td>Disk free</td><td id="v_disk">…</td></tr>
     <tr><td>Memory free</td><td id="v_ram">…</td></tr>
     <tr><td>Port guard</td><td id="v_guard">…</td></tr>
+    <tr><td>Dashboard</td><td id="v_dash">…</td></tr>
     <tr><td>Agent on this server</td><td id="v_agent">…</td></tr>
   </table>
   <div id="v_problems" style="margin-top:16px"></div>
@@ -211,6 +212,12 @@ async function svc(v){
 async function doUpdate(){
   busy('Updating. This can take several minutes.');
   const d = await post('/api/wazuh-server/update', {});
+  if(!d.success) alert(d.error || 'failed');
+  location.reload();
+}
+async function openDashboard(){
+  busy('Opening the dashboard. This takes about a minute.');
+  const d = await post('/api/wazuh-server/open-dashboard', {});
   if(!d.success) alert(d.error || 'failed');
   location.reload();
 }
@@ -331,6 +338,14 @@ async function loadStatus(){
   el('v_disk').textContent = (d.disk_free_gb != null ? d.disk_free_gb + ' GB' : '-') + '  (the data store stops writing at 10 GB)';
   el('v_ram').textContent = d.ram_free_mb != null ? Math.floor(d.ram_free_mb/1024) + ' GiB' : '-';
   el('v_guard').textContent = d.guard || '-';
+  const dv = el('v_dash'); dv.textContent = '';
+  if(d.dashboard_open && d.dashboard_host){
+    const a2 = document.createElement('a'); a2.href = 'https://' + d.dashboard_host + '/'; a2.target = '_blank'; a2.rel = 'noopener';
+    a2.textContent = d.dashboard_host; dv.appendChild(a2); dv.appendChild(document.createTextNode('  (Authentik administrators only)'));
+  } else {
+    dv.appendChild(document.createTextNode('closed. '));
+    const b2 = document.createElement('button'); b2.className = 'control-btn'; b2.textContent = 'Open the dashboard'; b2.onclick = openDashboard; dv.appendChild(b2);
+  }
   el('v_agent').textContent = d.agent_installed ? (d.agent_connected ? 'installed and connected' : 'installed, not connected') : 'not installed';
   const ab = el('agentBox'); ab.textContent = '';
   if(!d.agent_connected){

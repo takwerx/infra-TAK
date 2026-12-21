@@ -8480,6 +8480,7 @@ WSRV_GUARD_CHAINS = ((1514, 'INFRATAK-WAZUHEV'), (1515, 'INFRATAK-WAZUHENR'))
 WSRV_LOG_KEEP_DAYS = 14
 WSRV_MAX_ALLOW = 64
 WSRV_ALERTS_MAX_BYTES = 256 * 1024
+WSRV_CA_MAX_BYTES = 4096                # the dashboard's root certificate (a public file)
 WSRV_ALERTS_MAX_LINE = 16 * 1024
 WSRV_CONFIRM_PURGE = 'delete wazuh data'
 # manifest-list digests (amd64 + arm64), read from Docker Hub on Dec 1, 2026. The pin moves only
@@ -8507,6 +8508,7 @@ _WSRV_ACTIONS = {
     'enroll_close': (set(), set()),
     'allow': ({'addresses'}, set()),
     'read_alerts': (set(), set()),
+    'dashboard_ca': (set(), set()),
     'prune': (set(), set()),
     'uninstall': (set(), {'purge', 'confirm'}),
 }
@@ -9599,6 +9601,50 @@ def _wsrv_read_alerts():
     return {'ok': True, 'lines': keep[-200:], 'dropped': len(lines) - len(keep)}
 
 
+def _wsrv_dashboard_ca():
+    """The public root certificate that signed the dashboard's certificate, as one line of base64
+    (the DER bytes). Caddy checks the dashboard's TLS against it, so the check is never switched
+    off (ops #1421, step 2a-ii, Security G4). The certs folder is closed to the console user, so
+    only this op can read the file. Same read as read_alerts: every step is opened with
+    O_NOFOLLOW from a directory descriptor, the file must be a plain file and small, and what
+    comes back must be exactly one PEM certificate. The reply holds no key and no secret."""
+    parts = ['certs', 'root-ca.pem']
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        dfd = os.open(WSRV_HOME, flags | os.O_DIRECTORY)
+    except OSError:
+        return {'ok': False, 'error': 'no Wazuh server folder'}
+    fd = None
+    try:
+        st = os.fstat(dfd)
+        if st.st_uid != _WSRV_UID or st.st_mode & 0o022:
+            return {'ok': False, 'error': 'the Wazuh server folder is not owned by root'}
+        for name in parts[:-1]:
+            nfd = os.open(name, flags | os.O_DIRECTORY, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nfd
+        fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=dfd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > WSRV_CA_MAX_BYTES:
+            return {'ok': False, 'error': 'root-ca.pem is not a small plain file'}
+        data = os.read(fd, WSRV_CA_MAX_BYTES + 1)
+    except OSError as e:
+        return {'ok': False, 'error': f'could not read root-ca.pem: {e.strerror or e}'}
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(dfd)
+    m = re.fullmatch(rb'-----BEGIN CERTIFICATE-----\n((?:[A-Za-z0-9+/=]{1,76}\n)+)-----END CERTIFICATE-----\n?', data)
+    if not m:
+        return {'ok': False, 'error': 'root-ca.pem is not one certificate'}
+    body = m.group(1).replace(b'\n', b'').decode('ascii')
+    try:
+        base64.b64decode(body, validate=True)
+    except Exception:
+        return {'ok': False, 'error': 'root-ca.pem is not valid base64'}
+    return {'ok': True, 'der_b64': body}
+
+
 _WSRV_LOG_RE = re.compile(r'ossec-(alerts|archive|firewall)-\d\d\.(json|log)(\.gz|\.sum)?')    # used with fullmatch
 
 
@@ -9774,6 +9820,8 @@ def _do_wazuh_server(req):
         return _wsrv_allow(req)
     if action == 'read_alerts':
         return _wsrv_read_alerts()
+    if action == 'dashboard_ca':
+        return _wsrv_dashboard_ca()
     if action == 'prune':
         return _wsrv_prune()
     if action == 'uninstall':
