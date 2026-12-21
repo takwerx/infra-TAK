@@ -4988,14 +4988,16 @@ def _rotate_tak_cert_cmd(cmd):
         tak_real = os.path.realpath('/opt/tak')
         return (f"docker run --rm -v {shlex.quote(tak_real)}:/opt/tak:z "
                 f"--entrypoint bash {TAK_CONTAINER} -c {shlex.quote(inner)} 2>&1")
-    if 'chown tak:tak' in cmd:
-        # These are native cert-metadata.sh perm-hardening lines (chown tak:tak && chmod 500).
+    _tak_chown = ('chown tak:tak', 'chown -h tak:tak')
+    if any(_c in cmd for _c in _tak_chown):
+        # These are native cert-metadata.sh perm-hardening lines (chown -h tak:tak && chmod 500).
         # On the container path there's no host tak user, the bundle file may be owned by the
         # container uid (so a host chmod would EPERM too), and it's irrelevant to in-container
         # cert-gen (makeCert reads cert-metadata.sh through the /opt/tak mount). Keep any
         # non-chown/chmod-cert-metadata parts; otherwise no-op.
         keep = [p.strip() for p in cmd.split('&&')
-                if 'chown tak:tak' not in p and not ('chmod' in p and 'cert-metadata.sh' in p)]
+                if not any(_c in p for _c in _tak_chown)
+                and not ('chmod' in p and 'cert-metadata.sh' in p)]
         return ' && '.join(keep) if keep else 'true'
     # Any remaining host coreutils op on the bundle cert dir (cp/sed/grep/mv/rm of ca.pem,
     # root-ca.pem, cert-metadata.sh, …): on container those files are ROOT-owned, so a host op

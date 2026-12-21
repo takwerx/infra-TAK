@@ -475,3 +475,26 @@ def test_app_chown_call_sites_do_not_dereference():
                     "['chown', '-h', 'tak:tak', _cm]"):
         assert snippet in APP, snippet
     assert "['tee', '/opt/tak/" not in APP
+
+
+def test_docker_tak_still_drops_the_host_owner_step():
+    """On Docker TAK there is no host `tak` account. The CA rotation's owner and mode lines for
+    cert-metadata.sh must stay a no-op there, also in their `chown -h` form."""
+    import shlex
+    start = APP.index('def _rotate_tak_cert_cmd(')
+    src = APP[start:APP.index('\ndef ', start + 1)]
+    seen = 0
+    for container in (True, False):
+        ns = {'os': os, 'shlex': shlex, 'TAK_CONTAINER': 'takserver',
+              '_tak_is_container': lambda c=container: c}
+        exec(compile(src, 'app_rotate_cmd_slice', 'exec'), ns)
+        for line in APP.splitlines():
+            m = re.search(r"\brun\('(chown [^']*cert-metadata\.sh[^']*)'", line)
+            if not m:
+                continue
+            seen += 1
+            got = ns['_rotate_tak_cert_cmd'](m.group(1))
+            assert got == ('true' if container else m.group(1)), (container, line.strip(), got)
+        old = 'chown tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh'
+        assert ns['_rotate_tak_cert_cmd'](old) == ('true' if container else old)
+    assert seen >= 6, seen
