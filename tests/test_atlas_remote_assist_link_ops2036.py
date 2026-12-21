@@ -75,7 +75,10 @@ def test_valid_secret_rules():
 @pytest.mark.parametrize('host,ok', [
     ('remote.example.com', True), ('remote.example.com:8443', True),
     ('10.0.0.5', False), ('10.0.0.5:8443', False), ('', False), (None, False),
-    ('localhost', False), ('[::1]', False), ('fe80::1', False)])
+    ('localhost', False), ('[::1]', False), ('fe80::1', False),
+    # security review: nothing that could break out of an unquoted .env value
+    ('a.example.com\nEVIL=1', False), ('a.example.com EVIL=1', False), ('a.example.com#x', False),
+    ('a.example.com"', False), ('$(id).example.com', False), ('a.example.com:99999999', False)])
 def test_usable_host(host, ok):
     assert ara.usable_host(host) is ok
 

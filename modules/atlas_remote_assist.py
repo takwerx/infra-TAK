@@ -99,6 +99,10 @@ def usable_host(host):
     h = (host or '').strip().lower()
     if h.startswith('[') or h.count(':') > 1:
         return False
+    # ⚠️ The link URL goes unquoted into an `.env` file: only host-name characters
+    # (and an optional :port) may be in it. A space, quote, `$`, `#` or a newline is refused.
+    if not re.match(r'^[a-z0-9][a-z0-9.-]*(:[0-9]{1,5})?$', h):
+        return False
     h = h.split(':')[0]
     if not h or '.' not in h:
         return False
