@@ -44,6 +44,19 @@ def _exe(path, body):
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
+_TEMPLATE = {}     # files a relay holds after box 1 + boxes 2 and 3 joined (built once: each join costs seconds)
+
+
+def _snapshot(root):
+    files = {}
+    for p in root.rglob('*'):
+        rel = p.relative_to(root)
+        if rel.parts[0] in ('bin', 'home') or not p.is_file():
+            continue
+        files[rel] = (p.read_bytes(), p.stat().st_mode)
+    return files
+
+
 @pytest.fixture
 def relay(tmp_path):
     r = Relay(tmp_path)
@@ -58,9 +71,18 @@ def relay(tmp_path):
                  SUDO_USER='ubuntu', FAKE_HOME=str(r.home))
     _exe(tmp_path / 'bin' / 'getent', FAKE_GETENT)
     _exe(tmp_path / 'bin' / 'sudo', FAKE_SUDO)
+    if _TEMPLATE:
+        old_root = _TEMPLATE['root'].encode()
+        for rel, (data, mode) in _TEMPLATE['files'].items():
+            dest = tmp_path / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data.replace(old_root, str(tmp_path).encode()))
+            dest.chmod(mode)
+        return r
     r.ready()
     r.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_B, IP2))      # box 2: 172.31.99.3
     r.run('cmd_add_box %s --public-ip-private-addr %s' % (KEY_C, IP3))      # box 3: 172.31.99.4
+    _TEMPLATE.update(root=str(tmp_path), files=_snapshot(tmp_path))
     return r
 
 
