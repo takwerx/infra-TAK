@@ -110,6 +110,8 @@ def _route(health):
         'jsonify': lambda d, *a: (d, *a),
         'load_settings': lambda: {'guarddog_alert_email': 'ops@example.com'},
         '_alert_email_rejects': lambda a: [],
+        '_alert_email_save_error': lambda v, **k: '',   # ops #2385: the route now checks the address first
+        '_gd_delivery_mark_ok': lambda *a, **k: None,
         '_safe_alert_email_list': lambda a: a,
         '_guarddog_send_alert_email_via_relay': lambda *a, **k: None,
         '_gd_alerts_pause_state': lambda s=None: (False, ''),
