@@ -102,8 +102,11 @@ MAX_ARGS, MAX_ENV = 30, 30
 # Outbound addresses a module never reaches: the cloud metadata service (instance
 # credentials on a VPS) and the rest of link-local. Always. The private LAN ranges too,
 # unless the manifest asks for them (`network.private_lan`), which the operator sees first.
-# The DNS servers in /etc/resolv.conf stay reachable (the broker allows them by address).
-METADATA_DENY = ('169.254.0.0/16', 'fe80::/10')
+# The DNS servers in /etc/resolv.conf stay reachable (the broker allows them by address),
+# unless one is a metadata host (METADATA_HOSTS): those stay closed even for DNS.
+METADATA_HOSTS = ('169.254.169.254', 'fd00:ec2::254', '168.63.129.16', '100.100.100.200')
+METADATA_DENY = ('169.254.0.0/16', 'fe80::/10', 'fd00:ec2::254/128', '168.63.129.16/32',
+                 '100.100.100.200/32')
 LAN_DENY = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7')
 _TOKEN_SHAPES = re.compile(r'(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})')
 MAX_LOG_TAIL = 64 * 1024
@@ -455,12 +458,15 @@ STRIP_HEADERS = ('X-Authentik-Username', 'X-Authentik-Groups', 'X-Authentik-Emai
 
 
 # Cookies a module must never see. The console's session cookie is host-only (__Host-), so
-# the browser does not send it to a module's subdomain; `session` is its pre-ops #634 name,
-# once scoped to .<fqdn>. Authentik's cookies ARE scoped to .<fqdn> (AUTHENTIK_COOKIE_DOMAIN
-# and every proxy provider's cookie_domain: single sign-on across the sites), so the browser
-# sends them to every subdomain, a module's too: they are cut out of the Cookie header here.
-# Go regexp (RE2), written without backslashes so the Caddyfile needs no escapes.
-COOKIE_STRIP_RE = '(^|;[ ]*)(authentik_[^=;]*|__Host-infratak_session|infratak_session|session)=[^;]*'
+# the browser does not send it to a module's subdomain. Authentik's cookies ARE scoped to
+# .<fqdn> (AUTHENTIK_COOKIE_DOMAIN and every proxy provider's cookie_domain: single sign-on
+# across the sites), so the browser sends them to every subdomain, a module's too: they are
+# cut out of the Cookie header here. Only those names: a plain `session` is the module's own
+# (Flask's login cookie is called that). Go regexp (RE2), written without backslashes so the
+# Caddyfile needs no escapes. COOKIE_LEAD_RE then drops the "; " left in front when the first
+# cookie was cut.
+COOKIE_STRIP_RE = '(^|;[ ]*)(authentik_[^=;]*|__Host-infratak_session|infratak_session)=[^;]*'
+COOKIE_LEAD_RE = '^[; ]+'
 # A Domain attribute on a cookie the module sets would put it on the parent domain, where
 # the browser sends it to the console and every other site: it is removed, so the cookie
 # stays on the module's own host.
@@ -483,6 +489,7 @@ def caddy_lines(entry, host, login):
         out += ['        basic_auth {', f'            {user} {hashed}', '        }',
                 '        request_header -Authorization',
                 f'        request_header Cookie "{COOKIE_STRIP_RE}" ""',
+                f'        request_header Cookie "{COOKIE_LEAD_RE}" ""',
                 f'        reverse_proxy 127.0.0.1:{port} {{',
                 f'            header_down Set-Cookie "{SET_COOKIE_DOMAIN_RE}" ""',
                 '        }']

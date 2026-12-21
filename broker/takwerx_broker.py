@@ -11424,13 +11424,20 @@ _CMOD_VERBS = ('start', 'stop', 'restart', 'status')
 # config and keys, the console's state, the broker's audit log, certificates, backups.
 _CMOD_HIDDEN = ('/etc/caddy', '/var/lib/caddy', '/var/lib/takwerx-console', '/var/log/takwerx-broker',
                 '/etc/letsencrypt', '/var/lib/infratak-backups', '/etc/takwerx', '/root')
-# Outbound addresses a module never reaches: the cloud metadata service (169.254.169.254 hands
-# out instance credentials on a VPS) and the rest of link-local. The private LAN ranges too,
-# unless the manifest asked for them (the operator saw that before install). Loopback stays
-# reachable: Caddy reaches the module there, and the module can reach this server's other
-# loopback services (documented: a module is trusted code). The DNS servers in
-# /etc/resolv.conf are allowed by address, so name lookups work wherever they point.
-_CMOD_METADATA_DENY = ('169.254.0.0/16', 'fe80::/10')
+# Outbound addresses a module never reaches: the cloud metadata services (they hand out
+# instance credentials on a VPS) and the rest of link-local. 169.254.169.254 serves AWS, GCP,
+# Azure IMDS, DigitalOcean and others; fd00:ec2::254 is AWS's IPv6 one; 168.63.129.16 is
+# Azure's WireServer (a public address, so no range below covers it); 100.100.100.200 is
+# Alibaba's (inside 100.64/10, so private_lan=true would open it). The private LAN ranges
+# too, unless the manifest asked for them (the operator saw that before install). Loopback
+# stays reachable: Caddy reaches the module there, and the module can reach this server's
+# other loopback services (documented: a module is trusted code). The DNS servers in
+# /etc/resolv.conf are allowed by address, so name lookups work wherever they point, except a
+# metadata host (_CMOD_METADATA_HOSTS): systemd lets IPAddressAllow= win over IPAddressDeny=,
+# and the address cannot be opened for port 53 alone.
+_CMOD_METADATA_HOSTS = ('169.254.169.254', 'fd00:ec2::254', '168.63.129.16', '100.100.100.200')
+_CMOD_METADATA_DENY = ('169.254.0.0/16', 'fe80::/10', 'fd00:ec2::254/128', '168.63.129.16/32',
+                       '100.100.100.200/32')
 _CMOD_LAN_DENY = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7')
 CMOD_RESOLV_CONF = '/etc/resolv.conf'
 
@@ -11539,6 +11546,7 @@ def _cmod_ip_rules(private_lan, dns=None):
     deny = list(_CMOD_METADATA_DENY) + ([] if private_lan else list(_CMOD_LAN_DENY))
     rules = [('IPAddressDeny', ' '.join(deny))]
     allow = _cmod_dns_servers() if dns is None else list(dns)
+    allow = [a for a in allow if a.split('/', 1)[0] not in _CMOD_METADATA_HOSTS]
     if allow:
         rules.append(('IPAddressAllow', ' '.join(allow)))
     return rules
@@ -11565,7 +11573,10 @@ def _cmod_unit_text(mod_id, exe, env, port, console_dir=None, private_lan=False,
     lines += ['Restart=on-failure', 'RestartSec=5',
               f'StandardOutput=append:{n["log"]}', f'StandardError=append:{n["log"]}']
     lines += [f'{k}={v}' for k, v in _cmod_sandbox(mod_id, console_dir, private_lan, dns)]
-    # The one port it may bind: anything else fails in bind(2).
+    # The one port it may bind, where systemd can enforce it: SocketBind*= needs a systemd
+    # built with BPF_FRAMEWORK. Ubuntu 22.04 (249), 24.04 (255) and RHEL 9 (252) are not, so
+    # there the lines are accepted and do nothing. What holds everywhere is the check in
+    # _cmod_write_unit: any listener but 127.0.0.1:<port> stops the service.
     lines += [f'SocketBindAllow=tcp:{port}', 'SocketBindDeny=any', '',
               '[Install]', 'WantedBy=multi-user.target', '']
     return '\n'.join(lines)
@@ -11847,6 +11858,14 @@ def _cmod_loopback(ip):
         return False
 
 
+def _cmod_bad_listeners(seen, port):
+    """The sockets that break the one-port rule: anything not on loopback, and any TCP listener
+    on a port other than the module's own (a loopback port it takes could be one that Authentik
+    or another stack needs after a reboot). SocketBindDeny= would refuse these in bind(2), but
+    not on every systemd (_cmod_unit_text), so this check is the rule that holds."""
+    return [s for s in seen if not _cmod_loopback(s[1]) or (s[0] == 'tcp' and s[2] != port)]
+
+
 def _cmod_write_unit(req, wait=15.0, sleep=time.sleep):
     mod_id = req['id']
     n = _cmod_names(mod_id)
@@ -11880,13 +11899,13 @@ def _cmod_write_unit(req, wait=15.0, sleep=time.sleep):
     seen = []
     while True:
         seen = _cmod_listeners(uid)
-        public = [s for s in seen if not _cmod_loopback(s[1])]
-        if public:
+        bad = _cmod_bad_listeners(seen, req['port'])
+        if bad:
             _cmod_run([systemctl, 'disable', '--now', n['unit']], timeout=120)
-            _cmod_log(n['log'], f'==> [infra-TAK] stopped: listens on {public[0][1]}:{public[0][2]}, '
-                                'not 127.0.0.1')
+            _cmod_log(n['log'], f'==> [infra-TAK] stopped: listens on {bad[0][1]}:{bad[0][2]}, '
+                                f'not 127.0.0.1:{req["port"]}')
             return {'ok': False, 'code': 'DENIED',
-                    'error': f'the service listened on {public[0][1]}:{public[0][2]}; it must bind '
+                    'error': f'the service listened on {bad[0][1]}:{bad[0][2]}; it must bind '
                              f'127.0.0.1:{req["port"]} only. It was stopped.'}
         if any(s[0] == 'tcp' and s[2] == req['port'] for s in seen) or time.monotonic() >= deadline:
             break
@@ -11934,8 +11953,10 @@ def _cmod_remove(req):
     if os.path.lexists(top):
         if os.path.islink(top) or not os.path.isdir(top):
             return {'ok': False, 'code': 'DENIED', 'error': f'{top} is not a folder; left alone'}
-        if not _cmod_rm_tree(top):
-            return {'ok': False, 'code': 'ERROR', 'error': f'could not delete {top}'}
+        # src.prev first, by name: it is the copy an update keeps for rollback.
+        for part in (top + '/src.prev', top):
+            if not _cmod_rm_tree(part):
+                return {'ok': False, 'code': 'ERROR', 'error': f'could not delete {part}'}
     if problem != 'missing':
         if problem:
             # Not an account create_user made: leave it, say so.
@@ -11949,7 +11970,13 @@ def _cmod_remove(req):
                 _cmod_run([groupdel, n['user']], timeout=30)
         except KeyError:
             pass
-    _cmod_log(n['log'], f'==> [infra-TAK] {mod_id} removed')
+    # Last: the module's log goes too (written to above while the remove ran).
+    log = n['log']
+    if os.path.lexists(log) and not os.path.isdir(log):
+        try:
+            os.unlink(log)
+        except OSError:
+            return {'ok': False, 'code': 'ERROR', 'error': f'could not delete {log}'}
     return {'ok': True}
 
 

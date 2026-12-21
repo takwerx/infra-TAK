@@ -252,9 +252,11 @@ def test_caddy_block_is_behind_a_login():
     assert text.index('basic_auth') < text.index('reverse_proxy 127.0.0.1:18790')
     # the login's own header and the parent-domain cookies never reach the module
     assert text.index('basic_auth') < text.index('request_header -Authorization') < text.index('reverse_proxy')
-    assert f'request_header Cookie "{cm.COOKIE_STRIP_RE}" ""' in lines[lines.index('        request_header -Authorization') + 1]
+    i = lines.index('        request_header -Authorization')
+    assert lines[i + 1] == f'        request_header Cookie "{cm.COOKIE_STRIP_RE}" ""'
+    assert lines[i + 2] == f'        request_header Cookie "{cm.COOKIE_LEAD_RE}" ""'   # after the strip, in order
     assert f'header_down Set-Cookie "{cm.SET_COOKIE_DOMAIN_RE}" ""' in text
-    assert '\\' not in cm.COOKIE_STRIP_RE + cm.SET_COOKIE_DOMAIN_RE      # no Caddyfile escapes needed
+    assert '\\' not in cm.COOKIE_STRIP_RE + cm.COOKIE_LEAD_RE + cm.SET_COOKIE_DOMAIN_RE   # no Caddyfile escapes
     assert text.count('{') == text.count('}')
     # no login: never published without one
     for bad in ({}, None, {'user': 'admin', 'hash': 'x y'}, {'user': 'root', 'hash': login['hash']}):
@@ -266,14 +268,18 @@ def test_caddy_block_is_behind_a_login():
 
 
 def _strip_cookies(header):
-    # What Caddy does with the pattern (Go RE2; the pattern uses nothing RE2 and Python differ on).
-    return re.sub(cm.COOKIE_STRIP_RE, '', header).lstrip('; ')
+    # What Caddy does with the two patterns, in order (Go RE2; they use nothing RE2 and Python
+    # differ on). No other trimming here: the module gets exactly this.
+    return re.sub(cm.COOKIE_LEAD_RE, '', re.sub(cm.COOKIE_STRIP_RE, '', header))
 
 
 @pytest.mark.parametrize('header,left', [
     ('authentik_session=abc; theme=dark', 'theme=dark'),
     ('theme=dark; authentik_proxy_1f2e=xyz; authentik_csrf=q', 'theme=dark'),
-    ('session=legacy; mod=1', 'mod=1'),
+    ('session=flaskcookie', 'session=flaskcookie'),                 # the module's own (Flask)
+    ('authentik_session=a; session=flask', 'session=flask'),         # no leading "; " left
+    ('session=flask; authentik_csrf=b; theme=dark', 'session=flask; theme=dark'),
+    ('authentik_csrf=a; authentik_session=b; mod=1', 'mod=1'),
     ('mod=1;infratak_session=x;__Host-infratak_session=y', 'mod=1'),
     ('my_authentik_session=keep; sessionid=keep', 'my_authentik_session=keep; sessionid=keep'),
     ('authentik_session=a', ''),
@@ -419,7 +425,9 @@ def _ipdeny(lines):
 
 def test_metadata_is_always_blocked_and_lan_only_on_request(broker):
     m = cm.check_manifest(_m())
-    assert set(broker._CMOD_METADATA_DENY) == set(cm.METADATA_DENY) == {'169.254.0.0/16', 'fe80::/10'}
+    assert set(broker._CMOD_METADATA_DENY) == set(cm.METADATA_DENY) == {
+        '169.254.0.0/16', 'fe80::/10', 'fd00:ec2::254/128', '168.63.129.16/32', '100.100.100.200/32'}
+    assert set(broker._CMOD_METADATA_HOSTS) == set(cm.METADATA_HOSTS)
     assert set(broker._CMOD_LAN_DENY) == set(cm.LAN_DENY)
     closed = broker._cmod_unit_text('demo', m['exec'], m['env'], m['port'], dns=['10.0.0.2/32']).splitlines()
     assert set(_ipdeny(closed)) == set(cm.METADATA_DENY) | set(cm.LAN_DENY)
@@ -434,6 +442,23 @@ def test_metadata_is_always_blocked_and_lan_only_on_request(broker):
     assert '--property=IPAddressAllow=169.254.169.253/32' in argv
     import ipaddress
     assert ipaddress.ip_address('169.254.169.254') not in ipaddress.ip_network('169.254.169.253/32')
+
+
+@pytest.mark.parametrize('host', ['169.254.169.254', 'fd00:ec2::254', '168.63.129.16', '100.100.100.200'])
+def test_every_metadata_host_is_denied_whatever_the_settings(broker, host):
+    import ipaddress
+    ip = ipaddress.ip_address(host)
+    m = cm.check_manifest(_m())
+    for private_lan in (False, True):
+        # resolv.conf naming the metadata host (Azure's 168.63.129.16 does DNS too) must not
+        # open it: systemd's IPAddressAllow= wins over IPAddressDeny=.
+        lines = broker._cmod_unit_text('demo', m['exec'], m['env'], m['port'], private_lan=private_lan,
+                                       dns=[f'{ip}/{ip.max_prefixlen}', '10.0.0.2/32']).splitlines()
+        assert any(ip in ipaddress.ip_network(net) for net in _ipdeny(lines)
+                   if ipaddress.ip_network(net).version == ip.version)
+        allow = next((ln for ln in lines if ln.startswith('IPAddressAllow=')), 'IPAddressAllow=')
+        assert not any(ip in ipaddress.ip_network(net) for net in allow.split('=', 1)[1].split()
+                       if ipaddress.ip_network(net).version == ip.version)
 
 
 def test_dns_servers_from_resolv_conf(broker, tmp_path):
@@ -472,6 +497,43 @@ def test_listener_check(broker, tmp_path):
     assert broker._cmod_loopback('127.0.0.1') and broker._cmod_loopback('::1')
     assert not broker._cmod_loopback('::') and not broker._cmod_loopback('0.0.0.0')
 
+
+def test_one_port_rule_is_the_listener_check(broker):
+    # SocketBindDeny= does nothing on systemd built without BPF_FRAMEWORK (Ubuntu 22.04/24.04,
+    # RHEL 9), so the check after start is what keeps a module to 127.0.0.1:<port>.
+    ok = [('tcp', '127.0.0.1', 18790), ('udp', '127.0.0.1', 40000)]
+    assert broker._cmod_bad_listeners(ok, 18790) == []
+    for bad in (('tcp', '127.0.0.1', 9000),       # a loopback port Authentik needs after a reboot
+                ('tcp', '0.0.0.0', 18790), ('tcp', '::', 18790), ('udp', '0.0.0.0', 5353)):
+        assert broker._cmod_bad_listeners(ok + [bad], 18790) == [bad]
+
+
+
+def test_remove_deletes_src_prev_and_the_log(broker, tmp_path, monkeypatch):
+    root, logs, units = tmp_path / 'opt', tmp_path / 'log', tmp_path / 'units'
+    for d in (root, logs, units):
+        d.mkdir()
+    monkeypatch.setattr(broker, 'CMOD_ROOT', str(root))
+    monkeypatch.setattr(broker, 'CMOD_LOG_DIR', str(logs))
+    monkeypatch.setattr(broker, 'CMOD_UNIT_DIR', str(units))
+    monkeypatch.setattr(broker, '_cmod_user_problem', lambda user: 'missing')
+    real_run, ran = broker._cmod_run, []
+
+    def fake_run(argv, timeout=60, **kw):
+        ran.append(argv)
+        return real_run(argv, timeout=timeout, **kw) if os.path.basename(argv[0]) == 'rm' else (0, '')
+    monkeypatch.setattr(broker, '_cmod_run', fake_run)
+    top = root / 'infratak-mod-demo'
+    for sub in ('src', 'src.prev', 'data'):
+        (top / sub).mkdir(parents=True)
+        (top / sub / 'f').write_text('x')
+    (units / 'infratak-mod-demo.service').write_text('[Unit]\n')
+    log = logs / 'infratak-mod-demo.log'
+    log.write_text('==> [infra-TAK] install demo\n')
+    assert broker._cmod_remove({'id': 'demo'}) == {'ok': True}
+    assert not top.exists() and not log.exists()
+    assert not (units / 'infratak-mod-demo.service').exists()
+    assert any(a[-1] == str(top / 'src.prev') for a in ran if os.path.basename(a[0]) == 'rm')
 
 # ── console routes, end to end against a local repository ────────────────────
 

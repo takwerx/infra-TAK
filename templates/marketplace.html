@@ -189,7 +189,7 @@ function showPreview(d,mode,id,token){
   const rows=[['Commit',c.sha],['Commit message',c.subject],['Committed',(c.date||'')+(c.author?' by '+c.author:'')],['Branch or tag',d.ref]];
   if(mode==='update')rows.splice(1,0,['Installed now',d.installed_commit||'?']);
   rows.push(['Module user',m.user+' (not root)'],['Folder',m.folder],['Install script',m.install+(m.install_args.length?' '+m.install_args.join(' '):'')+' (runs as '+m.user+')'],['Service',m.service],['Listens on',m.address],['Web address',(m.url||'(set a domain on the Caddy page)')+' behind a login']);
-  rows.push(['Network','internet: yes · private network (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7): '+(m.private_lan?'YES, the manifest asks for it':'no')+' · cloud metadata (169.254.0.0/16): never · this server\'s 127.0.0.1 ports: yes']);
+  rows.push(['Network','internet: yes · private network (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7): '+(m.private_lan?'YES, the manifest asks for it':'no')+' · cloud metadata (169.254.0.0/16, Azure 168.63.129.16, Alibaba 100.100.100.200): never · this server\'s 127.0.0.1 ports: yes']);
   if(m.env.length)rows.push(['Service settings',m.env.join(', ')]);
   rows.forEach(([k,v])=>{dl.appendChild(el('dt',null,k));dl.appendChild(el('dd',null,v||''));});
   $('cm-go-btn').textContent=mode==='update'?'Update to this commit':'Install this commit';

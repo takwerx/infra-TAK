@@ -17,8 +17,8 @@
 4. Your code is unpacked into `src/` **as your user**, and your install script runs **as your
    user** from `src/`, in a sandbox (below). It is killed after 30 minutes.
 5. infra-TAK writes `/etc/systemd/system/infratak-mod-<id>.service` from your manifest, starts
-   it, and checks it listens on `127.0.0.1` only. A service that listens on any other address
-   is stopped.
+   it, and checks it listens on `127.0.0.1:<port>` only. A service that listens on any other
+   address, or on another TCP port, is stopped.
 6. infra-TAK publishes `https://<subdomain>.<domain>` through Caddy, behind a login, to
    `127.0.0.1:<port>`.
 
@@ -39,7 +39,8 @@ folder and the user. There is no uninstall script: everything you made is inside
   `python3`, a Node.js tree, static binaries. Use only what a plain Ubuntu 22.04 / Rocky 9 has
   (`bash`, `python3`, `tar`, `curl`), and check for it.
 - The internet is open (pip, npm, release files during install). Pin versions and check
-  checksums. The cloud metadata address (`169.254.0.0/16`, `fe80::/10`) is always blocked. The
+  checksums. The cloud metadata addresses (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`,
+  Azure's `168.63.129.16`, Alibaba's `100.100.100.200`) are always blocked. The
   private network (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`) is blocked unless
   you set `"network": {"private_lan": true}`; the operator sees that before install, so ask only
   if the module really talks to devices on the LAN. DNS works either way.
@@ -48,8 +49,9 @@ folder and the user. There is no uninstall script: everything you made is inside
 - Environment: `HOME=/opt/infratak-mod-<id>/data`, `INFRATAK_MODULE_DATA` (same),
   `INFRATAK_MODULE_ID`; the service also gets `INFRATAK_MODULE_HOST=127.0.0.1` and
   `INFRATAK_MODULE_PORT`.
-- The service may `bind()` only its one TCP port. It must listen on **127.0.0.1** (not
-  `0.0.0.0`, not `::`).
+- The service listens on its one TCP port only, on **127.0.0.1** (not `0.0.0.0`, not `::`).
+  infra-TAK checks this after every install and update and stops a service that listens anywhere
+  else. Where systemd supports it, `bind()` to any other port also fails.
 
 ## 3. `infratak-module.json` (required, at the top of the repo)
 
@@ -117,7 +119,9 @@ folder or an uninstall script.
   `admin`). Serve from `/` (no path prefix).
 - What Caddy removes before a request reaches you: `X-Authentik-*` and `X-Infratak-Proxy-Auth`
   headers, the `Authorization` header (the login's own; you never see it, so do not build your
-  own auth on it), and the Authentik and console cookies. Your own cookies arrive as set.
+  own auth on it), and the Authentik and console cookies (`authentik_*`,
+  `__Host-infratak_session`, `infratak_session`). Your own cookies arrive as set, a plain
+  `session` (Flask's) included.
 - A `Domain=` attribute on a cookie you set is removed: your cookies stay on your own host.
   Use host-only cookies.
 

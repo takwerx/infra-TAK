@@ -12,10 +12,10 @@ code, and infra-TAK gives it as little as it needs.
 | A user | `infratak-mod-<id>`: a system user with no login shell and no group but its own. It cannot read the console's files. |
 | A folder | `/opt/infratak-mod-<id>/` (root's), with `src/` (the repository at the pinned commit, plus what `install.sh` builds there) and `data/` (kept across updates). Both are the module user's, mode 700. infra-TAK picks the folder; the module cannot. |
 | An install step | `install.sh` runs **as the module user, never as root**, in a sandbox: no privileges to gain, the rest of the system read-only, an empty `/opt` with only its own folder in it, no `/home`, no Caddy, console or certificate folders. It brings its own files (a venv, binaries). **No system packages in version 1.** |
-| One service | `infratak-mod-<id>.service`, written by infra-TAK from the manifest: the command, the user, the same sandbox, and `SocketBindAllow=` for its one port only. |
-| One port | Above 1024, on `127.0.0.1`. After the service starts, infra-TAK checks what it listens on and stops it if it listens on anything but loopback. The firewall never opens the port. |
+| One service | `infratak-mod-<id>.service`, written by infra-TAK from the manifest: the command, the user, the same sandbox, and `SocketBindAllow=` for its port. That last line is enforced only where systemd is built with `BPF_FRAMEWORK`: **not on Ubuntu 22.04 or 24.04, nor on Rocky/RHEL 9**, where it does nothing. The one-port rule rests on the check in the next row. |
+| One port | Above 1024, on `127.0.0.1`. After every install and update, infra-TAK checks what the module user listens on and stops the service if it listens on anything but `127.0.0.1:<port>` (another address, or another TCP port). It is a check after start, not a block: a module that opens another port later, or after a reboot, is not caught until the next check. The firewall never opens the port. |
 | One route | `https://<subdomain>.<your domain>`, through Caddy, behind a login. infra-TAK writes the Caddy block itself. |
-| A network | The internet, yes. The cloud metadata address (`169.254.0.0/16`, `fe80::/10`: instance credentials on a VPS), never. The private network (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`), only if the manifest sets `network.private_lan`, which the operator sees before install. The DNS servers in `/etc/resolv.conf` stay reachable. |
+| A network | The internet, yes. The cloud metadata services (instance credentials on a VPS), never: `169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254` (AWS IPv6), `168.63.129.16` (Azure WireServer) and `100.100.100.200` (Alibaba), whatever `private_lan` says. The private network (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`), only if the manifest sets `network.private_lan`, which the operator sees before install. The DNS servers in `/etc/resolv.conf` stay reachable, unless one is a metadata address: a box whose `resolv.conf` names `168.63.129.16` directly (Rocky on Azure, without `systemd-resolved`) gives its modules no DNS. |
 
 **A module is trusted code.** It cannot read the console's files, gain root, or reach the
 metadata service, but it **can reach every port on this server's `127.0.0.1`**: Authentik,
@@ -24,7 +24,9 @@ the same way. The install page says so before you install. Only install modules 
 
 **What the module sees of a request.** Caddy removes, before the request reaches it: the
 client's `X-Authentik-*` and `X-Infratak-Proxy-Auth` headers, the `Authorization` header of the
-module's own login, and the Authentik and console cookies. Those matter because Authentik's
+module's own login, and the Authentik and console cookies (`authentik_*`,
+`__Host-infratak_session`, `infratak_session`; any other cookie, a module's own `session` too,
+goes through). Those matter because Authentik's
 cookies are scoped to the parent domain (`.<your domain>`, for single sign-on across the
 sites), so the browser sends them to every subdomain. The console's own session cookie is
 `__Host-` and host-only, so the browser never sends it to a module. A `Domain=` on a cookie the
