@@ -358,7 +358,7 @@ def test_startup_switches_after_reassert_and_only_when_not_already_on():
                  load_settings=lambda: {'connectivity_anchor': anchor},
                  _CONN_ANCHOR_KEY_PATH=str(APP),
                  _conn_reassert_relay=lambda: (calls.append('reassert') or (reassert_ok, 'x')),
-                 _conn_refresh_return_routes=lambda log: (calls.append('refresh') or (True, '')),
+                 _conn_refresh_return_routes_script=lambda log: (calls.append('refresh') or (True, '')),
                  _conn_keep_source_enable=lambda: (calls.append('enable') or ('on', '')))
         ns['_CONN_ANCHOR_BOOTSTRAP_SHA256'] = 'new'
         ns['_startup_reassert_relay']()
@@ -442,7 +442,7 @@ FAKE_IP = r"""#!/bin/sh
 obj="$1"; act="$2"; shift 2
 case "$obj $act" in
   "rule show") cat "$FAKE_IPRULES" ;;
-  "rule add") echo "$6: from all $1 $2 $3 $4" >> "$FAKE_IPRULES" ;;
+  "rule add") a="$*"; echo "${a##* priority }: from all ${a% priority *}" >> "$FAKE_IPRULES" ;;
   "rule del") grep -vF -- "from all $*" "$FAKE_IPRULES" > "$FAKE_IPRULES.n"; mv "$FAKE_IPRULES.n" "$FAKE_IPRULES" ;;
   "route replace") echo "$*" > "$FAKE_IPROUTES" ;;
   "route flush") : > "$FAKE_IPROUTES" ;;
@@ -549,7 +549,7 @@ def _live_ns(rule, route, seen):
 
 def test_return_routes_live_reads_ip_rule_and_route_never_iptables_and_needs_no_state_file():
     seen = []
-    ns = _live_ns('5959:\tfrom all fwmark 0x990000/0xff0000 lookup 5959', 'default dev wg0 scope link', seen)
+    ns = _live_ns(OK_RULES, 'default dev wg0 scope link', seen)
     assert ns['_conn_return_routes_live']() == (True, '')
     assert seen and not any('iptables' in c for c in seen), 'the broker allows no iptables call from the console'
 
