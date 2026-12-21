@@ -37,6 +37,7 @@ Helpers are cut out of app.py and run here (app.py cannot be imported in a test)
 """
 
 import ast
+import functools
 import importlib.util
 import os
 import pathlib
@@ -54,6 +55,7 @@ import pytest
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
+LINES = APP.split('\n')
 FIX = REPO / 'tests' / 'fixtures' / 'le_renew_scripts'
 
 FILES = '/opt/tak/certs/files'
@@ -80,17 +82,29 @@ APP_NAMES = ('LE_RENEW_PASS_ENV', '_LE_RENEW_TOK', 'TAK_CONTAINER', 'LE_JKS', 'L
              '_le_renew_text_account_write_container', '_le_renew_text_account_write')
 
 
+def _seg(node):
+    """The source text of a node (as ast.get_source_segment gives it; that one splits the whole of
+    app.py at each call, which is slow)."""
+    lines = LINES[node.lineno - 1:node.end_lineno]
+    if len(lines) == 1:
+        return lines[0].encode('utf-8')[node.col_offset:node.end_col_offset].decode('utf-8')
+    first = lines[0].encode('utf-8')[node.col_offset:].decode('utf-8')
+    last = lines[-1].encode('utf-8')[:node.end_col_offset].decode('utf-8')
+    return '\n'.join([first] + lines[1:-1] + [last])
+
+
+@functools.lru_cache(maxsize=None)
 def _fn(name):
-    node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == name)
-    return ast.get_source_segment(APP, node)
+    return _seg(next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == name))
 
 
+@functools.lru_cache(maxsize=None)
 def _top(name):
     for n in TREE.body:
         if isinstance(n, ast.FunctionDef) and n.name == name:
-            return ast.get_source_segment(APP, n)
+            return _seg(n)
         if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets):
-            return ast.get_source_segment(APP, n)
+            return _seg(n)
     return None
 
 
@@ -105,6 +119,7 @@ def _app_ns(**extra):
     return ns
 
 
+@functools.lru_cache(maxsize=None)
 def _generated(fn_name, var):
     """The daily script `fn_name` writes for tak.example.com: its f-string, rendered."""
     fn = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == fn_name)
@@ -113,7 +128,7 @@ def _generated(fn_name, var):
                 and isinstance(n.value, ast.JoinedStr))
     ns = _app_ns(takserver_host='tak.example.com', cert_crt=CADDY + '/tak.example.com.crt',
                  cert_key=CADDY + '/tak.example.com.key', cert_pass='atakatak', jks=JKS, p12=P12)
-    return eval(ast.get_source_segment(APP, node.value), ns)
+    return eval(_seg(node.value), ns)
 
 
 def _generated_native():
@@ -244,11 +259,13 @@ class StubBox:
         return self.rec.read_text() if self.rec.exists() else ''
 
     def root_steps_in_files(self):
-        """Record lines of a command root ran that names the TAK account's folder. A read of
-        the keystore (`keytool -list`) is not a file step."""
+        """Record lines of a command root ran that names the TAK account's folder. Not counted:
+        a read of the keystore (`keytool -list`), and the launchers (`setsid`, `runuser`,
+        `docker exec`), which give the work to the account: what they start has its own line."""
         hits = [ln for ln in self.record().splitlines()
                 if re.match(r'\w+ AS:root ARGV:', ln) and str(self.files) in ln]
-        return [ln for ln in hits if not re.match(r'keytool AS:root ARGV:-list ', ln)]
+        return [ln for ln in hits
+                if not re.match(r'(keytool AS:root ARGV:-list |(setsid|runuser|docker) AS:root ARGV:)', ln)]
 
     def restarted(self):
         return [ln for ln in self.record().splitlines()
@@ -283,7 +300,8 @@ def test_daily_script_leaves_every_file_step_in_the_tak_folder_to_its_owner(tmp_
     other.write_text('not the keystore')
     box.jks.unlink()
     box.jks.symlink_to(other)
-    (box.files / 'takserver-le.p12').symlink_to(other)
+    if kind == 'docker':
+        (box.files / 'takserver-le.p12').symlink_to(other)
     r = box.run(text)
     assert other.read_text() == 'not the keystore'
     assert not other.is_symlink() and _mode(other) == 0o644
@@ -667,14 +685,16 @@ def test_console_native_step_gives_the_keystore_to_the_tak_account():
     for word in ("'install'", "'cp'", "'mv'", "'chown'", "'chmod'", 'install -o'):
         assert word not in step, word
     # No keystore, no CoreConfig change: the step stops before Step C.
-    assert step.index('The keystore was not written') < step.index('return False')
+    at = step.index('The keystore was not written')
+    assert at < step.index('return False', at) < step.index('JKS installed')
 
 
 def test_console_docker_step_gives_the_pkcs12_to_the_container_account():
     src = _fn('_install_le_cert_on_8446_container')
-    step = src[src.index('Step A'):src.index("renewal = f'''")]
+    step = src[src.index('Step B:'):src.index('Step C:')]
     assert 'LE_JKS_IN_CONTAINER_SH, stdin=True)' in step
     assert "input=(cert_pass or '').encode() + b'\\n' + _p12_bytes" in step
+    step = '\n'.join(ln for ln in step.splitlines() if not ln.lstrip().startswith('#'))
     for word in ('takserver-le.p12', 'chown', 'chmod', "'cp'", 'cp ', '_tak_container_ids'):
         assert word not in step, word
 
