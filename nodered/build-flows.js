@@ -37,7 +37,8 @@ const CFG_BACKUP_SNIPPET = [
   "    tc_configs:        _parseForSnap(global.get('tc_configs'))        || [],",
   "    tak_settings:      _parseForSnap(global.get('tak_settings'))      || {},",
   "    ipaws_config:      _parseForSnap(global.get('ipaws_config'))      || {},",
-  "    pp_configs:        _parseForSnap(global.get('pp_configs'))        || []",
+  "    pp_configs:        _parseForSnap(global.get('pp_configs'))        || [],",
+  "    skydio_configs:    _parseForSnap(global.get('skydio_configs'))    || []",
   "  };",
   "  // Keep rolling list of up to 10 snapshots in context (no fs required)",
   "  var _hist = global.get('ctx_backups') || [];",
@@ -52,7 +53,7 @@ const CFG_BACKUP_SNIPPET = [
   "  // from the Configurator. The on-disk copy survives all of those, and is what Auto-Restore",
   "  // and Emergency Restore read back. Written synchronously so it is durable before the",
   "  // client triggers the engine-tab redeploy. (Fixed v0.9.50.)",
-  "  try { var _fsB = global.get('fs'); if (_fsB) { _fsB.mkdirSync('/data/config-backups', { recursive: true }); _fsB.writeFileSync('/data/config-backups/latest.json', JSON.stringify(_snap, null, 2)); } } catch(_fe) { node.warn('latest.json write failed: '+_fe.message); }",
+  "  try { var _fsB = global.get('fs'); if (_fsB) { _fsB.mkdirSync('/data/config-backups', { recursive: true }); _fsB.writeFileSync('/data/config-backups/latest.json', JSON.stringify(_snap, null, 2), { mode: 0o600 }); try { _fsB.chmodSync('/data/config-backups/latest.json', 0o600); } catch(_ce) {} } } catch(_fe) { node.warn('latest.json write failed: '+_fe.message); }",
   "} catch(_be) { node.warn('Config backup failed: '+_be.message); }"
 ].join('\n');
 
@@ -683,6 +684,7 @@ const configFlows = [
       "  arcgis_configs: 'array',",
       "  tc_configs:     'array',",
       "  pp_configs:     'array',",
+      "  skydio_configs: 'array',",
       "  tak_settings:   'object',",
       "  ipaws_config:   'object'",
       "};",
@@ -1622,7 +1624,9 @@ const configFlows = [
       "    tc_count: tc.length,",
       "    has_tak: !!(d.tak_settings && Object.keys(d.tak_settings||{}).length),",
       "    has_ipaws: !!(d.ipaws_config && d.ipaws_config.activated),",
-      "    has_pulsepoint: !!(d.pp_configs && Array.isArray(d.pp_configs) && d.pp_configs.some(function(c){return c.activated;})) };",
+      "    has_pulsepoint: !!(d.pp_configs && Array.isArray(d.pp_configs) && d.pp_configs.some(function(c){return c.activated;})),",
+      "    // counts only: the list answer must never carry a Skydio token",
+      "    skydio_count: (function(){var k=_pc(d.skydio_configs); return Array.isArray(k)?k.length:0;})() };",
       "}",
       "var backups = [];",
       "// Primary: context-stored snapshots (no fs needed)",
@@ -1703,10 +1707,14 @@ const configFlows = [
       "  global.set('tak_settings',      ts);",
       "  global.set('ipaws_config',      ip);",
       "  global.set('pp_configs',        pp);",
+      "  // A backup made before the Skydio feed existed has no skydio_configs key. Keep the live",
+      "  // ones then (a restore must never shrink a type the backup does not know about).",
+      "  var sk=_pc(d.skydio_configs); if(!Array.isArray(sk)) sk=null;",
+      "  if (sk) global.set('skydio_configs', sk);",
       "  // empty:true means the file parsed fine but held no configs (e.g. a backup taken",
       "  // AFTER a wipe) — the UI surfaces this so a no-op restore isn't read as success.",
-      "  var _empty = (ac.length + tc.length + pp.length === 0) && Object.keys(ts).length === 0;",
-      "  msg.payload = { ok:true, restored_from:filename, timestamp:d.timestamp, arcgis_count:ac.length, tc_count:tc.length, pp_count:pp.length, empty:_empty };",
+      "  var _empty = (ac.length + tc.length + pp.length + (sk ? sk.length : 0) === 0) && Object.keys(ts).length === 0;",
+      "  msg.payload = { ok:true, restored_from:filename, timestamp:d.timestamp, arcgis_count:ac.length, tc_count:tc.length, pp_count:pp.length, skydio_count:(sk?sk.length:undefined), empty:_empty };",
       "} catch(e) {",
       "  msg.payload = { ok:false, error:e.message };",
       "}",
@@ -1765,6 +1773,7 @@ const configFlows = [
       "  arcgis_configs: 'array',",
       "  tc_configs:     'array',",
       "  pp_configs:     'array',",
+      "  skydio_configs: 'array',",
       "  tak_settings:   'object',",
       "  ipaws_config:   'object'",
       "};",
@@ -6348,6 +6357,586 @@ function makePPEngineTab(feed) {
 }
 
 // ════════════════════════════════════════════════════════════════
+//  Skydio feed (ops #2548)
+//  Live Telemetry (one websocket per drone) + REST pollers -> CoT.
+//  Docs: https://apidocs.skydio.com (REST: /api/v0/..., websocket: wss://stream.skydio.com/data/<serial>)
+//
+//  The function bodies below are written as real JS functions (so `node --check` and an
+//  editor see them) and turned into function-node source with skydioBody(). They are
+//  embedded in this file because deploy.sh copies only build-flows.js.
+//  They never read a token anywhere except the Manager. The Builder gets a copy of the
+//  feed config WITHOUT skydioToken / skydioTokenId, so no secret can reach CoT.
+// ════════════════════════════════════════════════════════════════
+const SKYDIO_TAB_ID = 'flow_skydio_cfg';
+
+function skydioBody(fn) {
+  const s = fn.toString();
+  return s.slice(s.indexOf('{') + 1, s.lastIndexOf('}')).replace(/^\n/, '');
+}
+
+// ── Manager: runs once a second. REST polls, websockets, watchdog. ───────────
+// Socket handlers only STORE telemetry in an in-memory registry (ws.__skydio[feedId]).
+// Nothing is written to global context at 1 Hz (localfilesystem flushInterval 0 would
+// hit the disk every write) and nothing is sent from a socket callback, so a redeploy
+// needs no On Stop hook. The tick emits. A socket whose feed stopped ticking closes itself.
+function skydioManagerFn() {
+  // The feed is named by the inject node's topic (the configurator writes the config name there).
+  // Node-RED gives every node a new id when the tab is created, so the id cannot name the feed,
+  // and a per-feed function body would never match deploy.sh's template key sync.
+  var CFG_NAME = String(msg.topic || '');
+  var FEED_ID = 'f:' + CFG_NAME;
+  var now = Date.now();
+  var cfgs = _coerceArr(global.get('skydio_configs'));
+  var cfg = null;
+  for (var ci = 0; ci < cfgs.length; ci++) { if (cfgs[ci] && cfgs[ci].configName === CFG_NAME) { cfg = cfgs[ci]; break; } }
+  var W = global.get('nodeWs');
+  var HTTPS = global.get('nodeHttps');
+  if (!W || !HTTPS) { node.status({ fill: 'red', shape: 'ring', text: 'ws/https module missing: run Update on the Node-RED page' }); return null; }
+  var ALL = W.__skydio || (W.__skydio = {});
+  var R = ALL[FEED_ID] || (ALL[FEED_ID] = { socks: {}, tel: {}, plotted: {}, launch: {}, users: {}, vmap: {}, docks: [], markers: [], media: [], at: {}, busy: {}, err: {}, openedAt: {}, retryAt: {}, lastEmit: {}, lastTelT: {}, lastShape: {}, lastPolled: 0, lastTick: 0, st: '' });
+  R.lastTick = now;
+
+  function setStatus(fill, text) { if (R.st !== fill + text) { R.st = fill + text; node.status({ fill: fill, shape: 'dot', text: text }); } }
+  function killSock(o, serial) {
+    var s = o.socks[serial];
+    if (s) { try { s.terminate(); } catch (e) { /* ignore */ } delete o.socks[serial]; }
+  }
+  // Sweep other feeds that stopped ticking (tab deleted or redeployed away): close their sockets.
+  Object.keys(ALL).forEach(function (k) {
+    var o = ALL[k];
+    if (k !== FEED_ID && o && now - (o.lastTick || 0) > 30000) {
+      Object.keys(o.socks || {}).forEach(function (sn) { killSock(o, sn); });
+      delete ALL[k];
+    }
+  });
+
+  var events = [];
+  function gone(serial) {
+    var v = R.vmap[serial] || {};
+    var t = R.tel[serial];
+    if (R.plotted[serial]) events.push({ kind: 'gone', serial: serial, name: (t && t.d && t.d.nickname) || v.name || serial });
+    killSock(R, serial);
+    delete R.plotted[serial]; delete R.tel[serial]; delete R.launch[serial];
+    delete R.lastEmit[serial]; delete R.lastTelT[serial]; delete R.lastShape[serial];
+  }
+
+  var token = cfg ? String(cfg.skydioToken || '').trim() : '';
+  if (!cfg || cfg.activated === false || !token) {
+    Object.keys(R.plotted).forEach(gone);
+    Object.keys(R.socks).forEach(function (sn) { killSock(R, sn); });
+    setStatus('grey', !cfg ? 'no config' : (cfg.activated === false ? 'deactivated' : 'no API token'));
+    return events.length ? { payload: { now: now, cfg: { configName: cfg ? cfg.configName : '' }, events: events }, topic: cfg ? cfg.configName : '' } : null;
+  }
+
+  function num(v, d) { var n = parseFloat(v); return isFinite(n) ? n : d; }
+  var COT_MS = Math.max(250, num(cfg.cotIntervalMs, 1000));
+  var STALE_SOCK_MS = Math.max(3000, num(cfg.staleSocketMs, 8000));
+  var HOT_RETRY_MS = Math.max(1000, num(cfg.hotRetryMs, 5000));
+  var IDLE_RETRY_MS = Math.max(5000, num(cfg.idleRetryMs, 30000));
+  var SHAPE_MS = Math.max(1000, num(cfg.shapeIntervalMs, 3000));
+
+  // ── REST ──
+  function api(path, cb) {
+    var done = false;
+    function fin(code, body, err) { if (done) return; done = true; cb(code, body, err); }
+    var req = HTTPS.request({ hostname: 'api.skydio.com', port: 443, path: path, method: 'GET', headers: { 'Authorization': token, 'Accept': 'application/json' }, timeout: 10000 }, function (res) {
+      var chunks = [], size = 0;
+      res.on('data', function (c) { size += c.length; if (size > 8e6) { req.destroy(); fin(0, null, 'response too large'); return; } chunks.push(c); });
+      res.on('end', function () {
+        var body = null;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (e) { /* not json */ }
+        fin(res.statusCode, body);
+      });
+    });
+    req.on('timeout', function () { req.destroy(); fin(0, null, 'timeout'); });
+    req.on('error', function (e) { fin(0, null, e && e.code ? e.code : 'network error'); });
+    req.end();
+  }
+  function poll(name, every, basePath, listKey, onOk) {
+    if (R.busy[name] || now < (R.at[name] || 0) + every) return;
+    R.busy[name] = true; R.at[name] = now;
+    var all = [], page = 1;
+    function next() {
+      api(basePath + (basePath.indexOf('?') >= 0 ? '&' : '?') + 'per_page=500&page_number=' + page, function (code, body, err) {
+        if (code !== 200 || !body || !body.data) {
+          R.busy[name] = false;
+          if (R.err[name] !== code) { R.err[name] = code; node.warn('Skydio ' + name + ': HTTP ' + code + (err ? ' ' + err : '')); }
+          if (code === 401 || code === 403 || code === 429) R.at[name] = Date.now() + 60000;
+          return;
+        }
+        R.err[name] = 0;
+        var items = body.data[listKey];
+        if (!Array.isArray(items)) { var ks = Object.keys(body.data); for (var i = 0; i < ks.length; i++) { if (Array.isArray(body.data[ks[i]])) { items = body.data[ks[i]]; break; } } }
+        if (Array.isArray(items)) all = all.concat(items);
+        var pg = body.data.pagination || {};
+        if (pg.total_pages && page < pg.total_pages && page < 5) { page++; next(); return; }
+        R.busy[name] = false;
+        try { onOk(all); } catch (e2) { node.warn('Skydio ' + name + ': ' + e2.message); }
+      });
+    }
+    next();
+  }
+  poll('vehicles', 5000, '/api/v0/vehicles', 'vehicles', function (items) {
+    var m = {};
+    items.forEach(function (v) { if (v && v.vehicle_serial) m[v.vehicle_serial] = v; });
+    R.vmap = m;
+  });
+  poll('users', 600000, '/api/v0/users', 'users', function (items) {
+    var m = {};
+    items.forEach(function (u) { if (u && u.email) m[String(u.email).toLowerCase()] = u.last_name || ''; });
+    R.users = m;
+  });
+  if (cfg.showDocks !== false) {
+    poll('docks', 300000, '/api/v0/docks', 'docks', function (items) { R.docks = items; });
+  }
+  if (cfg.showMarkers !== false) {
+    poll('markers', 30000, '/api/v0/markers?event_time_since=' + encodeURIComponent(new Date(now - 24 * 3600000).toISOString()), 'markers', function (items) { R.markers = items.slice(0, 200); });
+  }
+  if (cfg.showMedia !== false) {
+    poll('media', 30000, '/api/v0/media_files?pre_signed_download_urls=true&captured_since=' + encodeURIComponent(new Date(now - 6 * 3600000).toISOString()), 'media_files', function (items) {
+      items = items.filter(function (f) { return f && typeof f.latitude === 'number' && typeof f.longitude === 'number' && f.download_url && (/photo|image/i.test(String(f.kind || '')) || /\.(jpe?g|png|dng)$/i.test(String(f.filename || ''))); });
+      items.sort(function (a, b) { return String(b.captured_time || '').localeCompare(String(a.captured_time || '')); });
+      R.media = items.slice(0, 50);
+    });
+  }
+
+  // ── Sockets ──
+  function openSock(serial) {
+    var url = 'wss://stream.skydio.com/data/' + encodeURIComponent(serial) + '?markerInfo=true';
+    var ws;
+    try { ws = new W(url, { headers: { 'Authorization': token }, handshakeTimeout: 10000, perMessageDeflate: false, maxPayload: 4 * 1024 * 1024 }); } catch (e) { return; }
+    R.socks[serial] = ws; R.openedAt[serial] = Date.now();
+    ws.on('message', function (data) {
+      if (Date.now() - R.lastTick > 20000) { try { ws.terminate(); } catch (e) { /* ignore */ } return; }
+      var d;
+      try { d = JSON.parse(data.toString('utf8')); } catch (e) { return; }
+      if (!d || typeof d !== 'object' || (d.type && d.type !== 'status')) return;
+      if (typeof d.lat !== 'number' || typeof d.lon !== 'number') return;
+      R.tel[serial] = { t: Date.now(), d: d };
+    });
+    // Skydio answers HTTP 400 when the drone has no stream: ws emits error then close. Ignore it quietly.
+    ws.on('error', function () { /* quiet by design */ });
+    ws.on('close', function () { if (R.socks[serial] === ws) delete R.socks[serial]; });
+  }
+  Object.keys(R.socks).forEach(function (sn) { var s = R.socks[sn]; if (s && s.readyState === 3) delete R.socks[sn]; });
+  var vm = R.vmap || {};
+  Object.keys(vm).forEach(function (serial) {
+    var v = vm[serial] || {};
+    var hot = /^(FLYING|PREP)/i.test(String(v.flight_status || '')) || v.is_live_streaming === true || /^active$/i.test(String(v.remote_stream_state || ''));
+    var online = v.is_online === true || v.is_online_via_mobile === true;
+    if (!online && !hot) { if (!R.tel[serial]) killSock(R, serial); return; }
+    if (R.socks[serial] || now < (R.retryAt[serial] || 0)) return;
+    if (Object.keys(R.socks).length >= 25) return;
+    R.retryAt[serial] = now + (hot ? HOT_RETRY_MS : IDLE_RETRY_MS);
+    openSock(serial);
+  });
+  // Connected but never got data for a minute: reconnect.
+  Object.keys(R.socks).forEach(function (sn) { if (!R.tel[sn] && now - (R.openedAt[sn] || now) > 60000) killSock(R, sn); });
+
+  // ── Watchdog: telemetry older than staleSocketMs -> close and force-delete everything ──
+  Object.keys(R.plotted).forEach(function (serial) {
+    var t = R.tel[serial];
+    if (!t || now - t.t > STALE_SOCK_MS) gone(serial);
+  });
+
+  // ── Emit ──
+  var live = 0;
+  Object.keys(R.tel).forEach(function (serial) {
+    var t = R.tel[serial];
+    if (!t || now - t.t > STALE_SOCK_MS) return;
+    var d = t.d;
+    var v = vm[serial] || {};
+    if (/^(REST|POST_FLIGHT)$/i.test(String(v.flight_status || '')) && !(d.alt_above_launch > 1)) return; // grounded: not plotted
+    live++;
+    if (!R.launch[serial] && typeof d.alt_above_launch === 'number' && d.alt_above_launch < 3) {
+      R.launch[serial] = { lat: d.lat, lon: d.lon, alt_msl: typeof d.alt_msl === 'number' ? d.alt_msl : null };
+    }
+    if (now - (R.lastEmit[serial] || 0) < COT_MS || t.t === R.lastTelT[serial]) return;
+    R.lastEmit[serial] = now; R.lastTelT[serial] = t.t; R.plotted[serial] = true;
+    var withShapes = now - (R.lastShape[serial] || 0) >= SHAPE_MS;
+    if (withShapes) R.lastShape[serial] = now;
+    var pilotEmail = String(d.pilot || '').toLowerCase();
+    events.push({
+      kind: 'tel', serial: serial, tel: d, withShapes: withShapes, launch: R.launch[serial] || null,
+      veh: { name: v.name || '', flight_status: v.flight_status || '', health: v.device_health_status || '', charging: !!(v.battery_status && v.battery_status.charging), battery_pct: v.battery_status && typeof v.battery_status.percentage === 'number' ? v.battery_status.percentage : null },
+      pilotLast: R.users[pilotEmail] || ''
+    });
+  });
+  if (now - R.lastPolled >= 60000) {
+    R.lastPolled = now;
+    if (cfg.showMarkers !== false) R.markers.forEach(function (m) { events.push({ kind: 'marker', m: m }); });
+    if (cfg.showMedia !== false) R.media.forEach(function (f) { events.push({ kind: 'media', f: f }); });
+    if (cfg.showDocks !== false) R.docks.forEach(function (k) { events.push({ kind: 'dock', dock: k }); });
+  }
+
+  var authBad = (R.err.vehicles === 401 || R.err.vehicles === 403);
+  if (authBad) setStatus('red', 'Skydio rejected the API token');
+  else setStatus('green', live + ' live, ' + Object.keys(R.socks).length + ' socket(s), ' + Object.keys(vm).length + ' vehicle(s)');
+
+  if (!events.length) return null;
+  var pub = {};
+  Object.keys(cfg).forEach(function (k) { if (k !== 'skydioToken' && k !== 'skydioTokenId') pub[k] = cfg[k]; });
+  return { payload: { now: now, cfg: pub, events: events }, topic: cfg.configName };
+}
+
+
+// ── Builder: pure. events in, raw CoT XML out. Never sees a token. ───────────
+// FN_COT_TO_XML is a whitelist (no __video, sensor, track, shapes, forcedelete), so this
+// builds the XML itself and sends it as msg._rawCotXml, which FN_COT_TO_XML passes through.
+function skydioBuildFn() {
+  var P = msg.payload || {};
+  var cfg = P.cfg || {};
+  var now = P.now || Date.now();
+  var events = P.events || [];
+  var RAD = Math.PI / 180;
+  function num(v, d) { var n = parseFloat(v); return isFinite(n) ? n : d; }
+  function isNum(v) { return typeof v === 'number' && isFinite(v); }
+  function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function iso(ms) { return new Date(ms).toISOString(); }
+  function argb(a, r, g, b) { return ((a << 24) | (r << 16) | (g << 8) | b) | 0; }
+  function safe(s) { return String(s == null ? '' : s).replace(/[^A-Za-z0-9._-]/g, '_'); }
+  var GEOID = num(cfg.geoidOffsetM, -30.5);
+  var NIGHT = num(cfg.nightSunElevationDeg, -0.833);
+  var FOV = num(cfg.sensorFovDeg, 60);
+  var CONE = num(cfg.coneDefaultRangeM, 500);
+  var MAXSPI = num(cfg.maxSpiRangeM, 3000);
+  var STALE_MS = num(cfg.staleSec, 15) * 1000;
+  var SHAPE_STALE_MS = num(cfg.shapeStaleSec, 20) * 1000;
+  var POLLED_STALE_MS = num(cfg.polledStaleSec, 300) * 1000;
+  var VIDEO_ON = cfg.videoEnabled === true && cfg.videoHost && cfg.viewerUser && cfg.viewerPass;
+  var FLOW = esc(cfg.configName || '');
+  var out = [];
+
+  function hae(msl) { return isNum(msl) ? msl + GEOID : 9999999; }
+  function wrap(uid, type, lat, lon, haeV, staleMs, detail, ce, le) {
+    return '<event version="2.0" uid="' + esc(uid) + '" type="' + type + '" how="m-g" time="' + iso(now) + '" start="' + iso(now) + '" stale="' + iso(now + staleMs) + '">'
+      + '<point lat="' + Number(lat).toFixed(7) + '" lon="' + Number(lon).toFixed(7) + '" hae="' + (isNum(haeV) ? haeV.toFixed(1) : '9999999') + '" ce="' + (ce || '10.0') + '" le="' + (le || '10.0') + '"/>'
+      + '<detail>' + detail + (FLOW ? '<__nodered flow="' + FLOW + '"/>' : '') + '</detail></event>\n';
+  }
+  function dest(lat, lon, brg, dist) {
+    var Rm = 6371008.8, dd = dist / Rm, b = brg * RAD, p1 = lat * RAD, l1 = lon * RAD;
+    var p2 = Math.asin(Math.sin(p1) * Math.cos(dd) + Math.cos(p1) * Math.sin(dd) * Math.cos(b));
+    var l2 = l1 + Math.atan2(Math.sin(b) * Math.sin(dd) * Math.cos(p1), Math.cos(dd) - Math.sin(p1) * Math.sin(p2));
+    return [p2 / RAD, ((l2 / RAD + 540) % 360) - 180];
+  }
+  // Sun elevation in degrees (Astronomical Almanac low-precision formulas, about 0.01 degree).
+  function sunElev(lat, lon, ms) {
+    var D = ms / 86400000 + 2440587.5 - 2451545.0;
+    var L = (280.460 + 0.9856474 * D) % 360; if (L < 0) L += 360;
+    var g = ((357.528 + 0.9856003 * D) % 360) * RAD;
+    var lam = (L + 1.915 * Math.sin(g) + 0.020 * Math.sin(2 * g)) * RAD;
+    var eps = (23.439 - 0.0000004 * D) * RAD;
+    var dec = Math.asin(Math.sin(eps) * Math.sin(lam));
+    var ra = Math.atan2(Math.cos(eps) * Math.sin(lam), Math.cos(lam));
+    var gmst = (18.697374558 + 24.06570982441908 * D) % 24; if (gmst < 0) gmst += 24;
+    var ha = (gmst * 15 + lon) * RAD - ra;
+    return Math.asin(Math.sin(lat * RAD) * Math.sin(dec) + Math.cos(lat * RAD) * Math.cos(dec) * Math.cos(ha)) / RAD;
+  }
+  function pt(o) {
+    if (!o) return null;
+    var la = isNum(o.latitude) ? o.latitude : (isNum(o.lat) ? o.lat : null);
+    var lo = isNum(o.longitude) ? o.longitude : (isNum(o.lon) ? o.lon : (isNum(o.lng) ? o.lng : null));
+    if (la == null || lo == null) return null;
+    var al = isNum(o.altitude_msl) ? o.altitude_msl : (isNum(o.alt_msl) ? o.alt_msl : (isNum(o.altitude) ? o.altitude : null));
+    return { lat: la, lon: lo, msl: al };
+  }
+  function linkPt(p) { return '<link point="' + p.lat.toFixed(7) + ',' + p.lon.toFixed(7) + ',' + (isNum(p.msl) ? hae(p.msl).toFixed(1) : '0.0') + '"/>'; }
+  function videoXml(serial, name, lat, lon, tel) {
+    if (!VIDEO_ON) return '';
+    var color = true, thermal = true;
+    if (Array.isArray(tel.streams) && tel.streams.length) {
+      color = tel.streams.some(function (s) { return s && s.name === 'color' && s.live !== false; });
+      thermal = tel.streams.some(function (s) { return s && s.name === 'thermal' && s.live !== false; });
+    }
+    var day = sunElev(lat, lon, now) > NIGHT;
+    var pick = day ? 'color' : 'thermal';
+    if (pick === 'color' && !color && thermal) pick = 'thermal';
+    else if (pick === 'thermal' && !thermal && color) pick = 'color';
+    var port = num(cfg.videoPort, 8554);
+    var url = 'rtsp://' + encodeURIComponent(cfg.viewerUser) + ':' + encodeURIComponent(cfg.viewerPass) + '@' + cfg.videoHost + ':' + port + '/skydio_' + safe(serial) + '_' + pick;
+    var vuid = 'skydio-' + safe(serial) + '-video';
+    return '<__video uid="' + esc(vuid) + '" url="' + esc(url) + '"><ConnectionEntry uid="' + esc(vuid) + '" alias="' + esc(name + ' ' + (pick === 'color' ? 'Color' : 'Thermal')) + '" address="' + esc(url) + '" protocol="raw" port="-1" path="" networkTimeout="12000" bufferTime="-1" rtspReliable="1" roverPort="-1" ignoreEmbeddedKLV="false"/></__video>';
+  }
+  function emit(x) { out.push(x); }
+
+  function drone(e) {
+    var d = e.tel, serial = e.serial, v = e.veh || {};
+    var nick = d.nickname || v.name || serial;
+    var name = e.pilotLast ? nick + ' - ' + e.pilotLast : nick;
+    var uidBase = 'skydio-' + safe(serial);
+    var yaw = isNum(d.yaw) ? d.yaw : null;
+    var hdg = yaw == null ? null : (((90 - yaw / RAD) % 360) + 360) % 360;
+    var gpitch = isNum(d.gimbal_pitch) ? d.gimbal_pitch / RAD : null;
+    var gyawH = isNum(d.gimbal_yaw) ? (((90 - d.gimbal_yaw / RAD) % 360) + 360) % 360 : hdg;
+    var agl = isNum(d.alt_agl) ? d.alt_agl : (isNum(d.alt_above_launch) ? d.alt_above_launch : null);
+    var mission = d.mission && (d.mission.name || d.mission.state) ? d.mission : null;
+    var vid = videoXml(serial, nick, d.lat, d.lon, d);
+    var remarks = [];
+    var bat = isNum(d.battery) ? Math.round(d.battery * 100) : (isNum(v.battery_pct) ? Math.round(v.battery_pct) : null);
+    if (bat != null) remarks.push('Battery: ' + bat + '%' + (v.charging ? ' (charging)' : ''));
+    if (isNum(d.rssi)) remarks.push('Signal: ' + d.rssi);
+    if (isNum(d.gps_satellites_used)) remarks.push('GPS: ' + d.gps_satellites_used + ' sats');
+    if (agl != null || isNum(d.alt_msl)) remarks.push('Altitude: ' + (agl != null ? Math.round(agl) + ' m above ' + (isNum(d.alt_agl) ? 'ground' : 'launch') : '') + (isNum(d.alt_msl) ? (agl != null ? ', ' : '') + Math.round(d.alt_msl) + ' m MSL' : ''));
+    if (isNum(d.speed)) remarks.push('Speed: ' + d.speed.toFixed(1) + ' m/s' + (hdg != null ? ', heading ' + Math.round(hdg) + ' deg' : ''));
+    if (gpitch != null) remarks.push('Camera: ' + Math.round(gpitch) + ' deg pitch');
+    if (mission) remarks.push('Mission: ' + (mission.name || '') + (mission.state ? ' (' + mission.state + ')' : '') + (isNum(mission.waypoint_index) && isNum(mission.total_waypoints) ? ' waypoint ' + mission.waypoint_index + '/' + mission.total_waypoints : ''));
+    if (Array.isArray(d.streams) && d.streams.length) remarks.push('Video: ' + d.streams.map(function (s) { return s.name + (s.live === false ? ' (off)' : ''); }).join(', '));
+    if (v.flight_status) remarks.push('Status: ' + v.flight_status);
+    if (v.health) remarks.push('Health: ' + (typeof v.health === 'string' ? v.health : JSON.stringify(v.health)));
+    if (e.pilotLast) remarks.push('Pilot: ' + e.pilotLast);
+    var remarkXml = '<remarks>' + esc(remarks.join('\n')) + '</remarks>';
+    var contact = '<contact callsign="' + esc(name) + '"/>';
+    var sensor = '';
+    if (gpitch != null && gyawH != null) {
+      sensor = '<sensor fov="' + FOV + '" vfov="' + (FOV * 9 / 16).toFixed(1) + '" range="' + CONE + '" azimuth="' + Math.round(gyawH) + '" elevation="' + Math.round(gpitch) + '" roll="0" displayMagneticReference="0" fovRed="1.0" fovGreen="1.0" fovBlue="0.0" fovAlpha="0.3" rangeLines="0"/>';
+    }
+    var track = hdg != null || isNum(d.speed) ? '<track course="' + Math.round(hdg == null ? 0 : hdg) + '" speed="' + (isNum(d.speed) ? d.speed.toFixed(1) : '0') + '"/>' : '';
+    emit(wrap(uidBase, 'a-f-A-M-H-Q', d.lat, d.lon, hae(d.alt_msl), STALE_MS,
+      contact + remarkXml + track + sensor + vid + '<precisionlocation altsrc="GPS" geopointsrc="GPS"/>'));
+
+    // Sensor point of interest: Skydio's own ground projection, else an estimate from camera tilt.
+    var cp = d.camera_projections && pt(d.camera_projections.center);
+    var spi = null;
+    if (cp) spi = { lat: cp.lat, lon: cp.lon, msl: cp.msl };
+    else if (gpitch != null && gpitch < -1 && agl != null && agl > 0.5 && gyawH != null) {
+      var dist = Math.min(MAXSPI, agl / Math.tan(-gpitch * RAD));
+      var dp = dest(d.lat, d.lon, gyawH, dist);
+      spi = { lat: dp[0], lon: dp[1], msl: isNum(d.alt_msl) && isNum(agl) ? d.alt_msl - agl : null };
+    }
+    if (spi) emit(wrap(uidBase + '-spi', 'b-m-p-s-p-i', spi.lat, spi.lon, hae(spi.msl), STALE_MS, '<contact callsign="' + esc(nick + ' SPI') + '"/>' + remarkXml + vid));
+
+    if (!e.withShapes) return;
+    if (e.launch) {
+      emit(wrap(uidBase + '-launch', 'b-m-p-s-m', e.launch.lat, e.launch.lon, hae(e.launch.alt_msl), SHAPE_STALE_MS, '<contact callsign="' + esc(nick + ' Launch') + '"/>' + remarkXml + vid));
+    }
+    if (cfg.showFootprints !== false) {
+      [['camera_projections', 'color', 'Color', argb(255, 0, 255, 0), argb(64, 0, 255, 0)], ['ir_camera_projections', 'thermal', 'Thermal', argb(255, 255, 165, 0), argb(64, 255, 165, 0)]].forEach(function (f) {
+        var pr = d[f[0]]; if (!pr) return;
+        var tl = pt(pr.top_left), tr = pt(pr.top_right), br = pt(pr.bottom_right), bl = pt(pr.bottom_left);
+        if (!tl || !tr || !br || !bl) return;
+        var c = pt(pr.center) || { lat: (tl.lat + br.lat) / 2, lon: (tl.lon + br.lon) / 2, msl: tl.msl };
+        emit(wrap(uidBase + '-fov-' + f[1], 'u-d-f', c.lat, c.lon, hae(c.msl), SHAPE_STALE_MS,
+          '<contact callsign="' + esc(nick + ' FOV ' + f[2]) + '"/>' + linkPt(tl) + linkPt(tr) + linkPt(br) + linkPt(bl) + linkPt(tl)
+          + '<strokeColor value="' + f[3] + '"/><strokeWeight value="2.0"/><fillColor value="' + f[4] + '"/><labels_on value="false"/>'));
+      });
+    }
+    if (cfg.showTrajectory !== false && mission && Array.isArray(d.trajectory) && d.trajectory.length > 1) {
+      var pts = [];
+      d.trajectory.slice(0, 200).forEach(function (o) {
+        var p = Array.isArray(o) ? pt({ lat: o[0], lon: o[1], alt_msl: o[2] }) : pt(o);
+        if (p) pts.push(p);
+      });
+      if (pts.length > 1) {
+        emit(wrap(uidBase + '-path', 'u-d-f', pts[0].lat, pts[0].lon, hae(pts[0].msl), SHAPE_STALE_MS,
+          '<contact callsign="' + esc(nick + ' Path') + '"/>' + pts.map(linkPt).join('')
+          + '<strokeColor value="' + argb(255, 0, 255, 255) + '"/><strokeWeight value="3.0"/><labels_on value="false"/>'));
+      }
+    }
+  }
+
+  function gone(e) {
+    var base = 'skydio-' + safe(e.serial);
+    [[base, 'a-f-A-M-H-Q'], [base + '-spi', 'b-m-p-s-p-i'], [base + '-launch', 'b-m-p-s-m'], [base + '-fov-color', 'u-d-f'], [base + '-fov-thermal', 'u-d-f'], [base + '-path', 'u-d-f']].forEach(function (u) {
+      emit('<event version="2.0" uid="' + esc(u[0] + '-del-' + now) + '" type="t-x-d-d" how="m-g" time="' + iso(now) + '" start="' + iso(now) + '" stale="' + iso(now + 60000) + '">'
+        + '<point lat="0.0" lon="0.0" hae="0.0" ce="9999999.0" le="9999999.0"/><detail><link uid="' + esc(u[0]) + '" relation="p-p" type="' + u[1] + '"/><__forcedelete/>'
+        + (FLOW ? '<__nodered flow="' + FLOW + '"/>' : '') + '</detail></event>\n');
+    });
+  }
+
+  function marker(e) {
+    var m = e.m || {};
+    if (!isNum(m.latitude) || !isNum(m.longitude) || !m.uuid) return;
+    var title = m.title || m.type || 'Skydio marker';
+    var rem = [m.type, m.event_time, m.description].filter(function (x) { return x; }).join('\n');
+    emit(wrap('skydio-marker-' + safe(m.uuid), 'b-m-p-s-m', m.latitude, m.longitude, 9999999, POLLED_STALE_MS, '<contact callsign="' + esc(title) + '"/><remarks>' + esc(rem) + '</remarks>'));
+    var md = m.marker_details || {};
+    if (isNum(md.subject_latitude) && isNum(md.subject_longitude)) {
+      emit(wrap('skydio-marker-' + safe(m.uuid) + '-subject', 'a-u-G', md.subject_latitude, md.subject_longitude, hae(md.subject_altitude), POLLED_STALE_MS, '<contact callsign="' + esc(title + ' subject') + '"/><remarks>' + esc(rem) + '</remarks>'));
+    }
+  }
+  function media(e) {
+    var f = e.f || {};
+    if (!isNum(f.latitude) || !isNum(f.longitude) || !f.uuid || !f.download_url) return;
+    var mime = /\.png$/i.test(String(f.filename || '')) ? 'image/png' : 'image/jpeg';
+    emit(wrap('skydio-media-' + safe(f.uuid), 'b-i-x-i', f.latitude, f.longitude, 9999999, POLLED_STALE_MS,
+      '<contact callsign="' + esc(f.filename || 'Skydio photo') + '"/><remarks>' + esc('Captured ' + (f.captured_time || '')) + '</remarks>'
+      + '<link url="' + esc(f.download_url) + '" relation="r-u" mime="' + mime + '" remarks="Skydio photo (link valid about 1 hour)"/>'));
+  }
+  function dock(e) {
+    var k = e.dock || {};
+    var loc = k.location || {};
+    if (!isNum(loc.latitude) || !isNum(loc.longitude) || !k.dock_serial) return;
+    var rem = ['Skydio dock' + (k.dock_type ? ' ' + k.dock_type : ''), k.is_online ? 'Online' : 'Offline', k.vehicle && (k.vehicle.name || k.vehicle.vehicle_serial) ? 'Drone: ' + (k.vehicle.name || k.vehicle.vehicle_serial) : ''].filter(function (x) { return x; }).join('\n');
+    emit(wrap('skydio-dock-' + safe(k.dock_serial), 'a-f-G-I-B', loc.latitude, loc.longitude, hae(loc.elevation), POLLED_STALE_MS, '<contact callsign="' + esc(k.dock_name || k.dock_serial) + '"/><remarks>' + esc(rem) + '</remarks>'));
+  }
+
+  events.forEach(function (e) {
+    try {
+      if (e.kind === 'tel') drone(e);
+      else if (e.kind === 'gone') gone(e);
+      else if (e.kind === 'marker') marker(e);
+      else if (e.kind === 'media') media(e);
+      else if (e.kind === 'dock') dock(e);
+    } catch (err) { node.warn('Skydio build ' + e.kind + ': ' + err.message); }
+  });
+  out.forEach(function (x) { node.send({ _rawCotXml: x, topic: cfg.configName || '' }); });
+  return null;
+}
+
+
+const FN_SKYDIO_MANAGER = ARRAY_GUARD + '\n' + skydioBody(skydioManagerFn);
+const FN_SKYDIO_BUILD = skydioBody(skydioBuildFn);
+
+// ── Skydio config CRUD (array-based, like PP) ────────────────────────────────
+const FN_SKYDIO_SAVE = [
+  ARRAY_GUARD,
+  "var cfg = msg.payload || {};",
+  "if (!cfg.id) { msg.payload = { ok:false, error:'missing id' }; return msg; }",
+  "var configs = _coerceArr(global.get('skydio_configs'));",
+  "var idx = configs.findIndex(function(c){ return c.id === cfg.id; });",
+  "// The configurator never gets the token back (see Load), so a blank token on save means keep the stored one.",
+  "if (idx >= 0) {",
+  "  var old = configs[idx] || {};",
+  "  if (!cfg.skydioToken && old.skydioToken) { cfg.skydioToken = old.skydioToken; cfg.skydioTokenId = cfg.skydioTokenId || old.skydioTokenId; }",
+  "  configs[idx] = cfg;",
+  "} else { configs.push(cfg); }",
+  "global.set('skydio_configs', configs);",
+  CFG_BACKUP_SNIPPET,
+  "msg.payload = { ok: true, configCount: configs.length };",
+  "return msg;"
+].join('\n');
+
+const FN_SKYDIO_LOAD = [
+  ARRAY_GUARD,
+  "var configs = _coerceArr(global.get('skydio_configs')).map(function(c){",
+  "  var o = Object.assign({}, c);",
+  "  o.hasToken = !!(c && c.skydioToken);",
+  "  delete o.skydioToken; delete o.skydioTokenId;",
+  "  return o;",
+  "});",
+  "msg.payload = { configs: configs };",
+  "return msg;"
+].join('\n');
+
+const FN_SKYDIO_DELETE = [
+  ARRAY_GUARD,
+  "var id = (msg.payload || {}).id;",
+  "if (!id) { msg.payload = { ok:false, error:'missing id' }; return msg; }",
+  "var configs = _coerceArr(global.get('skydio_configs')).filter(function(c){ return c.id !== id; });",
+  "global.set('skydio_configs', configs);",
+  CFG_BACKUP_SNIPPET,
+  "msg.payload = { ok: true, configCount: configs.length };",
+  "return msg;"
+].join('\n');
+
+function makeSkydioTab() {
+  const Z = SKYDIO_TAB_ID;
+  return [
+    {
+      id: Z, type: 'tab',
+      label: 'Skydio Config API',
+      disabled: false,
+      info: 'CRUD endpoints for Skydio feed configs (skydio_configs[]). Per-feed engine tabs created dynamically via Configurator.'
+    },
+    {
+      id: Z + '_hi_save', type: 'http in', z: Z,
+      name: 'POST /skydio/config/save', url: '/skydio/config/save', method: 'post',
+      upload: false, swaggerDoc: '', x: 180, y: 80, wires: [[Z + '_fn_save']]
+    },
+    {
+      id: Z + '_fn_save', type: 'function', z: Z,
+      name: 'Save Skydio config', func: FN_SKYDIO_SAVE,
+      outputs: 1, timeout: '', noerr: 0, initialize: '', finalize: '', libs: [],
+      x: 420, y: 80, wires: [[Z + '_ho_save']]
+    },
+    {
+      id: Z + '_ho_save', type: 'http response', z: Z,
+      name: '', statusCode: '200', headers: { 'content-type': 'application/json' },
+      x: 640, y: 80, wires: []
+    },
+    {
+      id: Z + '_hi_load', type: 'http in', z: Z,
+      name: 'GET /skydio/config/load', url: '/skydio/config/load', method: 'get',
+      upload: false, swaggerDoc: '', x: 180, y: 140, wires: [[Z + '_fn_load']]
+    },
+    {
+      id: Z + '_fn_load', type: 'function', z: Z,
+      name: 'Load Skydio configs', func: FN_SKYDIO_LOAD,
+      outputs: 1, timeout: '', noerr: 0, initialize: '', finalize: '', libs: [],
+      x: 420, y: 140, wires: [[Z + '_ho_load']]
+    },
+    {
+      id: Z + '_ho_load', type: 'http response', z: Z,
+      name: '', statusCode: '200', headers: { 'content-type': 'application/json' },
+      x: 640, y: 140, wires: []
+    },
+    {
+      id: Z + '_hi_del', type: 'http in', z: Z,
+      name: 'POST /skydio/config/delete', url: '/skydio/config/delete', method: 'post',
+      upload: false, swaggerDoc: '', x: 180, y: 200, wires: [[Z + '_fn_del']]
+    },
+    {
+      id: Z + '_fn_del', type: 'function', z: Z,
+      name: 'Delete Skydio config', func: FN_SKYDIO_DELETE,
+      outputs: 1, timeout: '', noerr: 0, initialize: '', finalize: '', libs: [],
+      x: 420, y: 200, wires: [[Z + '_ho_del']]
+    },
+    {
+      id: Z + '_ho_del', type: 'http response', z: Z,
+      name: '', statusCode: '200', headers: { 'content-type': 'application/json' },
+      x: 640, y: 200, wires: []
+    }
+  ];
+}
+
+// ── Skydio engine tab template (one per feed, created by the configurator) ───
+// The function bodies carry no feed id: the inject node's topic names the feed
+// (see skydioManagerFn). That keeps the _templateKey values feed-independent, so
+// deploy.sh (Update Now) can refresh the code of tabs that already exist.
+function makeSkydioEngineTab(feed) {
+  const Z = 'flow_skydio_' + feed.id;
+  const cn = feed.configName;
+  return [
+    { id: Z, type: 'tab', label: 'Skydio: ' + cn, disabled: false, info: '' },
+    {
+      id: Z + '_timer', type: 'inject', z: Z,
+      name: 'Every 1 s', props: [{ p: 'payload' }, { p: 'topic', vt: 'str' }],
+      repeat: '1', crontab: '', once: true, onceDelay: '3',
+      topic: cn, payload: '', payloadType: 'date',
+      x: 160, y: 80, wires: [[Z + '_mgr']]
+    },
+    {
+      id: Z + '_mgr', type: 'function', z: Z,
+      name: 'Skydio manager', func: FN_SKYDIO_MANAGER,
+      _templateKey: 'skydio.manager',
+      outputs: 1, timeout: '', noerr: 0, initialize: '', finalize: '', libs: [],
+      x: 380, y: 80, wires: [[Z + '_build']]
+    },
+    {
+      id: Z + '_build', type: 'function', z: Z,
+      name: 'Build CoT', func: FN_SKYDIO_BUILD,
+      _templateKey: 'skydio.builder',
+      outputs: 1, timeout: '', noerr: 0, initialize: '', finalize: '', libs: [],
+      x: 600, y: 80, wires: [[Z + '_xml']]
+    },
+    {
+      id: Z + '_xml', type: 'function', z: Z,
+      name: 'CoT → XML', func: FN_COT_TO_XML,
+      _templateKey: 'shared.cot_to_xml',
+      outputs: 1, timeout: '', noerr: 0, initialize: '', finalize: '', libs: [],
+      x: 820, y: 80, wires: [[Z + '_tcp']]
+    },
+    {
+      id: Z + '_tcp', type: 'tcp out', z: Z,
+      name: 'CoT → TAK', host: 'host.docker.internal',
+      port: String(feed.cotStreamPort || 8089),
+      beserver: 'client', base64: false, doend: false, addCR: false, tls: 'tls_tak',
+      x: 1040, y: 80, wires: []
+    }
+  ];
+}
+
+// ════════════════════════════════════════════════════════════════
 //  Engine tab templates (embedded in configurator.html for dynamic creation)
 // ════════════════════════════════════════════════════════════════
 
@@ -6370,6 +6959,9 @@ const tcEngineTabTemplate = JSON.stringify(tcTemplateNodes);
 const ppTemplateNodes = makePPEngineTab({ id: '__FEED_ID__', configName: '__CONFIG_NAME__', cotStreamPort: 8089 });
 const ppEngineTabTemplate = JSON.stringify(ppTemplateNodes);
 
+const skydioTemplateNodes = makeSkydioEngineTab({ id: '__FEED_ID__', configName: '__CONFIG_NAME__', cotStreamPort: 8089 });
+const skydioEngineTabTemplate = JSON.stringify(skydioTemplateNodes);
+
 // ════════════════════════════════════════════════════════════════
 //  Assembly
 // ════════════════════════════════════════════════════════════════
@@ -6379,7 +6971,8 @@ const allFlows = [
   ...tlsNodes,
   ...FEEDS.flatMap(f => makeEngineTab(f)),
   ...makeIpawsTab(),
-  ...makePulsepointTab()
+  ...makePulsepointTab(),
+  ...makeSkydioTab()
 ];
 
 const out = path.join(__dirname, 'flows.json');
@@ -6389,7 +6982,7 @@ console.log('flows.json generated  (' + allFlows.length + ' nodes, ' + FEEDS.len
 // Write template function map (ArcGIS + TFR + KML + TC) for deploy.sh dynamic-tab sync
 // Format: { key: { func, libs } } — deploy.sh syncs both func and libs
 const templateFuncMap = {};
-[...templateNodes, ...tfrTemplateNodes, ...kmlTemplateNodes, ...geojsonTemplateNodes, ...tcTemplateNodes, ...ppTemplateNodes].forEach(n => {
+[...templateNodes, ...tfrTemplateNodes, ...kmlTemplateNodes, ...geojsonTemplateNodes, ...tcTemplateNodes, ...ppTemplateNodes, ...skydioTemplateNodes].forEach(n => {
   if (n._templateKey) templateFuncMap[n._templateKey] = { func: n.func, libs: n.libs || [] };
 });
 fs.writeFileSync(path.join(__dirname, 'template-functions.json'), JSON.stringify(templateFuncMap));
@@ -6523,8 +7116,26 @@ try {
     htmlContent = htmlContent.replace(tcEnd, tcEnd + '\n' + ppBlock);
   }
 
+  // Skydio template (ops #2548)
+  const skStart = '/* __SKYDIO_ENGINE_TAB_TEMPLATE_START__ */';
+  const skEnd   = '/* __SKYDIO_ENGINE_TAB_TEMPLATE_END__ */';
+  const skB64 = Buffer.from(skydioEngineTabTemplate, 'utf8').toString('base64');
+  const skBlock = skStart + '\n'
+    + 'var SKYDIO_ENGINE_TAB_TEMPLATE = decodeURIComponent(escape(atob("' + skB64 + '")));\n'
+    + skEnd;
+  if (htmlContent.includes(skStart)) {
+    const re6 = new RegExp(
+      skStart.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      + '[\\s\\S]*?'
+      + skEnd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    );
+    htmlContent = htmlContent.replace(re6, skBlock);
+  } else {
+    htmlContent = htmlContent.replace(ppEnd, ppEnd + '\n' + skBlock);
+  }
+
   fs.writeFileSync(htmlPath, htmlContent);
-  console.log('Engine tab templates injected into configurator.html (ArcGIS + TFR + KML + GeoJSON + TC + PP)');
+  console.log('Engine tab templates injected into configurator.html (ArcGIS + TFR + KML + GeoJSON + TC + PP + Skydio)');
 } catch(e) {
   console.log('Skipped configurator.html template injection (' + e.code + ')');
 }

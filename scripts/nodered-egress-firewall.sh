@@ -6,6 +6,8 @@
 #   * DNS (53) — required for ArcGIS hostname resolution and any other lookups
 #   * NTP (123) — clock sync
 #   * Optional: explicit IP allowlist for ArcGIS / external services (see ALLOW_DESTS below)
+#   * Skydio feed: api.skydio.com (443) and stream.skydio.com (443, 322). On by default so a
+#     Skydio feed keeps working on a locked-down box. Set NODERED_EGRESS_NO_SKYDIO=1 to leave it out.
 #
 # Anything else outbound is DROPPED.
 #
@@ -39,7 +41,15 @@ COMMENT_TAG="nodered-egress"
 # These get resolved to IPs at apply-time. Re-run 'apply' if hostnames change IPs.
 # Default: empty. Add your ArcGIS feature-service hostnames here. Examples:
 #   ALLOW_DESTS=("services.arcgis.com" "services3.arcgis.com" "services1.arcgis.com")
+# An entry is "host" (tcp 80,443) or "host:port[,port...]" for a custom list, e.g. "stream.example.com:443,322".
 ALLOW_DESTS=()
+
+# Skydio feed (infra-TAK Node-RED catalog): REST + websocket telemetry on 443, RTSPS video on 322.
+# Skydio hosts use only these ports, so unlike the generic default they get no port 80.
+SKYDIO_DESTS=("api.skydio.com:443" "stream.skydio.com:443,322")
+if [ "${NODERED_EGRESS_NO_SKYDIO:-0}" != "1" ]; then
+  ALLOW_DESTS+=("${SKYDIO_DESTS[@]}")
+fi
 
 # ----- helpers -----
 need_root() {
@@ -90,10 +100,16 @@ emit_rules() {
 
   # Allow each ALLOW_DESTS hostname (resolved to IPs at apply time)
   for dest in "${ALLOW_DESTS[@]}"; do
+    local dest_host="${dest%%:*}" dest_ports="80,443"
+    case "$dest" in *:*) dest_ports="${dest#*:}" ;; esac
+    if ! [[ "$dest_ports" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+      echo "ERROR: bad port list in ALLOW_DESTS entry '$dest'" >&2
+      exit 1
+    fi
     while IFS= read -r ip; do
       [ -z "$ip" ] && continue
-      echo "iptables -A $CHAIN -s $nr_ip -d $ip -p tcp -m multiport --dports 80,443 -j RETURN -m comment --comment ${COMMENT_TAG}-${dest}"
-    done < <(resolve_ips "$dest")
+      echo "iptables -A $CHAIN -s $nr_ip -d $ip -p tcp -m multiport --dports $dest_ports -j RETURN -m comment --comment ${COMMENT_TAG}-${dest_host}"
+    done < <(resolve_ips "$dest_host")
   done
 
   # Default DROP for everything else from Node-RED

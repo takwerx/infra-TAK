@@ -206,6 +206,7 @@ EXPECTED = {
     'arcgis_configs': 'array',
     'tc_configs':     'array',
     'pp_configs':     'array',
+    'skydio_configs': 'array',
     'tak_settings':   'object',
     'ipaws_config':   'object',
 }
@@ -312,7 +313,7 @@ def unwrap(v):
             except: return inner
         return inner
     return v
-keys = ['arcgis_configs','tak_settings','tc_configs','pp_configs','ipaws_config']
+keys = ['arcgis_configs','tak_settings','tc_configs','pp_configs','skydio_configs','ipaws_config']
 for k in keys:
     v = unwrap(d.get(k))
     if v is None:
@@ -348,7 +349,7 @@ def unwrap(v):
             except: return inner
         return inner
     return v
-keys = ['arcgis_configs','tak_settings','tc_configs','pp_configs','ipaws_config']
+keys = ['arcgis_configs','tak_settings','tc_configs','pp_configs','skydio_configs','ipaws_config']
 parts = []
 for k in keys:
     v = unwrap(d.get(k))
@@ -398,7 +399,7 @@ live = load(live_f); latest = load(latest_f)
 if not live and not latest: sys.exit(0)
 # Start from live so non-config keys (_subscribed, _lastPoll_*, caches) are preserved.
 merged = dict(live) if live else dict(latest)
-for k in ('arcgis_configs','tc_configs','pp_configs'):
+for k in ('arcgis_configs','tc_configs','pp_configs','skydio_configs'):
     out = []; seen = set()
     for src in (live, latest):              # live wins on name conflict; union of names
         lst = uw(src.get(k))
@@ -417,7 +418,7 @@ for k in ('tak_settings','ipaws_config'):
         if isinstance(v, dict) and v: chosen = v; break
     merged[k] = chosen if chosen is not None else (uw(merged.get(k)) if isinstance(uw(merged.get(k)), dict) else {})
 json.dump(merged, open(live_f, 'w'))
-print('UNION restored set: ' + ', '.join('%s=%d' % (k, len(merged.get(k, []))) for k in ('arcgis_configs','tc_configs','pp_configs')))
+print('UNION restored set: ' + ', '.join('%s=%d' % (k, len(merged.get(k, []))) for k in ('arcgis_configs','tc_configs','pp_configs','skydio_configs')))
 PYEOF
   then
     grep -E 'UNION' /tmp/_nr_union.log 2>/dev/null | sed 's/^/    /' || true
@@ -471,7 +472,7 @@ def unwrap(v):
         try: return json.loads(v)
         except: return v
     return v
-for k in ('arcgis_configs','tc_configs','pp_configs'):
+for k in ('arcgis_configs','tc_configs','pp_configs','skydio_configs'):
     v = unwrap(d.get(k))
     if isinstance(v, list) and len(v) > 0:
         print('no'); sys.exit(0)
@@ -904,6 +905,26 @@ PYEOF
   else
     echo "    settings.js: crypto + url in functionGlobalContext already present OK"
   fi
+  # Ensure the ws (websocket) module is exposed to function nodes. The Skydio feed opens one
+  # wss:// connection per drone and a function node cannot call require() itself. Node-RED
+  # bundles ws; the guarded require keeps settings.js loading on an image that does not, and
+  # the Skydio feed then reports "ws module not available" instead of Node-RED failing to start.
+  if ! grep -q 'nodeWs' "$NR_SETTINGS_HOST" 2>/dev/null; then
+    python3 - "$NR_SETTINGS_HOST" << 'PYEOF' 2>/dev/null || true
+import sys, re
+f = sys.argv[1]
+src = open(f).read()
+ins = ('\n    nodeWs: (function(){ try { return require("ws"); } catch(e) {'
+       ' try { return require("/usr/src/node-red/node_modules/ws"); } catch(e2) { return null; } } })(),')
+src2 = re.sub(r'(functionGlobalContext\s*:\s*\{)', lambda m: m.group(1) + ins, src, count=1)
+if src2 != src:
+    open(f, 'w').write(src2)
+    print('    nodeWs added to functionGlobalContext')
+PYEOF
+    echo "    settings.js: ws in functionGlobalContext OK"
+  else
+    echo "    settings.js: ws in functionGlobalContext already present OK"
+  fi
   # Ensure fs is exposed to function nodes (patch host file directly — it's volume-mounted)
   if ! grep -q 'fs: require' "$NR_SETTINGS_HOST" 2>/dev/null && ! grep -q 'fs:require' "$NR_SETTINGS_HOST" 2>/dev/null; then
     python3 - "$NR_SETTINGS_HOST" << 'PYEOF' 2>/dev/null || true
@@ -977,7 +998,7 @@ def count(v):
 old = load(sys.argv[1])
 new = load(sys.argv[2])
 shrunk = []
-for k in ('arcgis_configs','tc_configs','pp_configs','tak_settings','ipaws_config'):
+for k in ('arcgis_configs','tc_configs','pp_configs','skydio_configs','tak_settings','ipaws_config'):
     o, n = count(old.get(k)), count(new.get(k))
     if o > 0 and n == 0:
         shrunk.append(f'{k}: {o} -> 0')
@@ -1167,7 +1188,7 @@ if [ "$NR_READY" = "true" ]; then
   cat > /tmp/_nr_write_latest.js <<'JSEOF'
 var fs = require('fs');
 var http = require('http');
-var KEYS = ['arcgis_configs', 'tc_configs', 'pp_configs'];
+var KEYS = ['arcgis_configs', 'tc_configs', 'pp_configs', 'skydio_configs'];
 function uw(v){ if (v && typeof v === 'object' && !Array.isArray(v) && ('msg' in v)) { var m = v.msg; if (typeof m === 'string') { try { return JSON.parse(m); } catch(e) { return m; } } return m; } if (typeof v === 'string') { try { return JSON.parse(v); } catch(e) { return v; } } return v; }
 http.get('http://localhost:1880/context/global', function(r){
   var b = ''; r.on('data', function(c){ b += c; });
@@ -1181,7 +1202,8 @@ http.get('http://localhost:1880/context/global', function(r){
         tc_configs:     uw(d.tc_configs)     || [],
         tak_settings:   uw(d.tak_settings)   || {},
         ipaws_config:   uw(d.ipaws_config)   || {},
-        pp_configs:     uw(d.pp_configs)     || []
+        pp_configs:     uw(d.pp_configs)     || [],
+        skydio_configs: uw(d.skydio_configs) || []
       };
       KEYS.forEach(function(k){ if (!Array.isArray(snap[k])) snap[k] = []; });
       if (typeof snap.tak_settings !== 'object' || Array.isArray(snap.tak_settings) || !snap.tak_settings) snap.tak_settings = {};
@@ -1210,9 +1232,11 @@ http.get('http://localhost:1880/context/global', function(r){
       }
       fs.mkdirSync('/data/config-backups', { recursive: true });
       try { fs.unlinkSync('/data/config-backups/latest.json'); } catch(e) {}
-      fs.writeFileSync('/data/config-backups/latest.json', JSON.stringify(snap, null, 2));
+      // Mode 600: a Skydio feed keeps its API token in this file.
+      fs.writeFileSync('/data/config-backups/latest.json', JSON.stringify(snap, null, 2), { mode: 0o600 });
+      try { fs.chmodSync('/data/config-backups/latest.json', 0o600); } catch(e) {}
       console.log('Backup: wrote /data/config-backups/latest.json [' + mode + '] arcgis=' +
-        snap.arcgis_configs.length + ' tc=' + snap.tc_configs.length + ' pp=' + snap.pp_configs.length);
+        snap.arcgis_configs.length + ' tc=' + snap.tc_configs.length + ' pp=' + snap.pp_configs.length + ' skydio=' + snap.skydio_configs.length);
     } catch(e) {
       console.log('Backup: latest.json write SKIPPED: ' + e.message);
     }
