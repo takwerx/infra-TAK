@@ -415,6 +415,15 @@ def test_put_writes_the_key_back_private(pki, tmp_path):
     log = []
     assert _rk_ns(d)['_root_key_put'](str(d), b'-----BEGIN ENCRYPTED PRIVATE KEY-----\nx\n', log.append)
     assert (d / 'root-ca-do-not-share.key').stat().st_mode & 0o777 == 0o600
+    assert log[-1].endswith('for this action only')
+    log = []
+    assert _rk_ns(d)['_root_key_put'](str(d), b'-----BEGIN ENCRYPTED PRIVATE KEY-----\nx\n', log.append, keep=True)
+    assert log[-1].endswith('Root key put back')     # test12, Dec 21: the switch said "this action only"
+
+
+def test_switch_to_root_keeps_the_key_and_rotate_does_not():
+    assert APP.count('_root_key_put(cert_dir, root_key_box, log, keep=True)') == 1   # Switch to root-signed
+    assert APP.count('_root_key_put(cert_dir, root_key_box, log)') == 1              # Rotate: this job only
 
 
 # ── W5 routes: export, then offline ──────────────────────────────────────────────────────────
@@ -612,7 +621,7 @@ def signer(tmp_path):
                                                      'blockers_to_root': [], 'blockers_to_intermediate': [],
                                                      'root_key_present': False, 'intermediate_cn': NEW},
           '_root_key_from_upload': lambda data, d, pw: (b'BOXKEY', '') if data.get('root_key') else (None, 'Choose'),
-          '_root_key_put': lambda d, k, log: events.append('put') or True,
+          '_root_key_put': lambda d, k, log, keep=False: events.append('put' if keep else 'put-once') or True,
           '_root_key_drop': lambda *a, **k: events.append('drop') or ([], []),
           '_pem_dn': lambda pem, which: 'CN=ROOT-CA-01', '_read_priv': lambda p: 'pem',
           '_exists_priv': lambda p: False, 'tak_server_cert_job': job, '_rotate_tak_cert_cmd': lambda c: 'true',

@@ -113522,7 +113522,7 @@ def takserver_server_cert_signer():
             log(f"Step 2/4: Reissuing the server certificate, signed by {label}...")
             if root_key_box is not None:
                 rk_put = True
-                if not _root_key_put(cert_dir, root_key_box, log):
+                if not _root_key_put(cert_dir, root_key_box, log, keep=True):
                     raise Exception('The root key could not be put back — nothing was changed')
             if not _tak_server_cert_issue(settings, signer, log, run, cert_dir):
                 restore()
@@ -129687,9 +129687,9 @@ def _root_key_from_upload(data, cert_dir, cert_pass):
     return box, ''
 
 
-def _root_key_put(cert_dir, box_pem, plog):
+def _root_key_put(cert_dir, box_pem, plog, keep=False):
     """Write the root key back into the certificate folder, owned like root-ca.pem, mode 0600.
-    True when it is there."""
+    True when it is there. `keep`: the key stays after the job (Switch to root-signed)."""
     path = os.path.join(cert_dir, _ROOT_KEY_FILE)
     try:
         _write_priv(path, box_pem, mode='wb', perm=0o600, atomic=True)
@@ -129702,7 +129702,7 @@ def _root_key_put(cert_dir, box_pem, plog):
     if not _root_key_present(cert_dir):
         plog("  ✗ The root key could not be put back")
         return False
-    plog("  ✓ Root key put back for this action only")
+    plog("  ✓ Root key put back" + ("" if keep else " for this action only"))
     return True
 
 
