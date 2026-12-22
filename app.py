@@ -26161,7 +26161,7 @@ def guarddog_page():
         guarddog_services.append({'id': 'federation_hub', 'name': f'Federation Hub ({fh_host})', 'monitored': gd.get('installed'), 'monitors': [
             {'name': 'Service', 'id': 'fedhub_svc', 'interval': '1 min', 'desc': f'Checks federation-hub systemd service on {fh_host} via SSH. Auto-restarts after 3 consecutive failures.'},
             {'name': 'Port 9100 (UI)', 'id': 'fedhub_port', 'interval': '1 min', 'desc': f'Checks that Federation Hub UI port 9100 is listening on {fh_host}. Alerts after 3 failures.'},
-            {'name': 'MongoDB', 'id': 'fedhub_mongo', 'interval': '5 min', 'desc': f'Checks mongod service is active on {fh_host}. Alerts on failure.'},
+            {'name': 'MongoDB', 'id': 'fedhub_mongo', 'interval': '5 min', 'desc': f'Checks mongod service is active on {fh_host}, only when mission federation disruption tolerance (MFDT) is on. MongoDB is optional otherwise. Alerts on failure.'},
             {'name': 'Disk', 'id': 'fedhub_disk', 'interval': '1 hour', 'desc': f'Checks root filesystem usage on {fh_host}. Alert at 80%+ (warning) or 90%+ (critical).'},
             {'name': 'TLS certificate', 'id': 'fedhub_cert', 'interval': 'Daily', 'desc': f'Checks Federation Hub server TLS cert (<hostname>.pem) on {fh_host}. Alert when 25 days or less remaining (below auto-renewal window).'},
             {'name': 'Root CA / Intermediate CA', 'id': 'fedhub_intca', 'interval': 'Escalating', 'desc': f'Monitors Root CA and Intermediate CA expiry on {fh_host} (same 90-day escalation as TAK Server intca).'},
@@ -35076,6 +35076,16 @@ def _monitor_health_check(monitor_id):
                 ok, out = _ssh_probe(fh_remote, 'ss -ltn "sport = :9100" 2>/dev/null', timeout=8)
                 return bool(ok and out and 'LISTEN' in out)
             if monitor_id == 'fedhub_mongo':
+                # ops #2562: MongoDB on a Federation Hub is optional (5.8 guide); only MFDT uses it.
+                # Same test as tak-fedhub-watch.sh. Not needed -> None (left out of the health verdict).
+                okm, outm = _ssh_probe(fh_remote, _FEDHUB_MFDT_PROBE_SH, timeout=8)
+                mfdt = ((outm or '').strip().splitlines() or [''])[-1].strip()
+                if okm and mfdt == 'off':
+                    return None
+                if okm and mfdt != 'on':
+                    oku, outu = _ssh_probe(fh_remote, _FEDHUB_MONGO_UNIT_SH, timeout=8)
+                    if oku and (outu or '').strip().splitlines()[-1:] == ['0']:
+                        return None
                 ok, out = _ssh_probe(fh_remote, 'systemctl is-active mongod 2>/dev/null', timeout=8)
                 return bool(ok and out and out.strip() == 'active')
             if monitor_id == 'fedhub_disk':
@@ -132473,6 +132483,18 @@ def _os_upgrade_service_baseline(listdir=None, run=None, islink=None):
     except Exception:
         pass
     return out
+
+
+# ops #2562: is mongod needed on the remote Federation Hub? Prints on | off | unknown. The SAME
+# text is in scripts/guarddog/tak-fedhub-watch.sh (MFDT_PROBE); a test keeps the two equal.
+_FEDHUB_MFDT_PROBE_SH = (
+    'f=/opt/tak/federation-hub/configs/federation-hub-broker.yml; '
+    't=$(sudo -n cat "$f" 2>/dev/null || cat "$f" 2>/dev/null); '
+    'if [ -z "$t" ]; then echo unknown; '
+    'elif printf "%s\\n" "$t" | grep -qiE "^[[:space:]]*missionFederationDisruptionEnabled:[[:space:]]*true"; '
+    'then echo on; else echo off; fi'
+)
+_FEDHUB_MONGO_UNIT_SH = 'systemctl list-unit-files mongod.service --no-legend 2>/dev/null | grep -c "^mongod.service"'
 
 
 def _fedhub_mongo_state():
