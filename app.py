@@ -2204,7 +2204,7 @@ def inject_cloudtak_icon():
         # Banners are decoration; the sidebar is navigation. If any banner raises,
         # degrade to a console with no banner rather than a console with no pages —
         # this context processor runs on EVERY non-API request.
-        _pctx = g.get('portal_ctx')   # ops #2556: set only by _portal_guard
+        _pctx = g.get('portal_ctx')   # ops #2556: set only by portal_login_required
         _portal_user = bool(_pctx) and _pctx.get('via') == 'portal'
         try:
             if _portal_user:
@@ -6571,8 +6571,8 @@ def _sso_denied_message():
 
 def _authentik_header_user():
     """The Authentik username on this request, or '' when the header cannot be trusted.
-    Moved out of _apply_authentik_session unchanged (ops #2556) so the user portal trusts a
-    header by exactly the same rules."""
+    A copy of the guard at the top of _apply_authentik_session (ops #2556), so the user portal
+    trusts a header by exactly the same rules. Change both together; a test checks they match."""
     # Trust Authentik headers only when request came from local reverse proxy.
     # Prevents direct-to-app header spoofing when 5001 is exposed.
     if request.remote_addr not in ('127.0.0.1', '::1'):
@@ -6604,9 +6604,35 @@ def _authentik_header_user():
 
 def _apply_authentik_session():
     """If request has Authentik headers (from Caddy forward_auth), set session so we treat user as logged in."""
-    uname = _authentik_header_user()
+    # The spoof guard stays INLINE here, on purpose (ops #2556): the redteam-selfaudit
+    # xauthentik-bypass check reads this function's own source. _authentik_header_user()
+    # above repeats the same checks for the user portal; a test keeps the two in step.
+    # Trust Authentik headers only when request came from local reverse proxy.
+    # Prevents direct-to-app header spoofing when 5001 is exposed.
+    if request.remote_addr not in ('127.0.0.1', '::1'):
+        return False
+    uname = request.headers.get('X-Authentik-Username')
     if not uname:
         return False
+    # v10.1.1 S1: once armed, require the Caddy-injected proxy-auth secret too.
+    # Loopback alone is forgeable by any local process (and was the v10.1.0
+    # remote bypass when the client-header strip was missing) — the secret is
+    # only ever attached by Caddy AFTER forward_auth passed.
+    pa = _proxy_auth_state()
+    if pa.get('enforce'):
+        _pa_secret = (pa.get('secret') or '').strip()
+        # An empty secret must never authenticate — compare_digest('','') is True,
+        # which would silently degrade back to header-only trust. Fail closed.
+        _pa_sent = request.headers.get('X-Infratak-Proxy-Auth') or ''
+        # ops #330: while a rotation is in flight Caddy is still sending the old
+        # value until its reload lands, so the old one is accepted until the
+        # rotation finishes (it is dropped from the file then). Same empty-string
+        # rule applies.
+        _pa_prev = (pa.get('previous') or '').strip()
+        if not _pa_secret or not (
+                hmac.compare_digest(_pa_sent, _pa_secret)
+                or (_pa_prev and hmac.compare_digest(_pa_sent, _pa_prev))):
+            return False
     # ops #813: passing forward_auth proves who the person is, not that they may run the
     # console. Only a console administrator gets a session here.
     _had_password_session = bool(session.get('authenticated')) and not _session_made_by_sso()
@@ -6899,7 +6925,7 @@ def _portal_landing_redirect():
     return None
 
 
-def _portal_guard(need='read'):
+def portal_login_required(need='read'):
     """Route guard for the portal. need='read': any portal person or administrator.
     need='manage': an administrator or an agency administrator whose role Authentik just
     confirmed. While portal.json is off the answer is 404 for everyone."""
@@ -6970,7 +6996,7 @@ def render_portal_sidebar(links, active_path, takwerx_logo_url=None):
 
 
 @app.route('/portal')
-@_portal_guard('read')
+@portal_login_required('read')
 def portal_page():
     ctx = g.portal_ctx
     return render_template('portal.html', can_manage=ctx['role'] in ('admin', 'agency_admin'),
@@ -6979,13 +7005,13 @@ def portal_page():
 
 
 @app.route('/api/portal/links')
-@_portal_guard('read')
+@portal_login_required('read')
 def api_portal_links():
     return jsonify({'links': _portal_links()})
 
 
 @app.route('/api/portal/announcements')
-@_portal_guard('read')
+@portal_login_required('read')
 def api_portal_announcements():
     ctx = g.portal_ctx
     return jsonify({'announcements': _portal.visible_announcements(
@@ -6993,7 +7019,7 @@ def api_portal_announcements():
 
 
 @app.route('/api/announcements', methods=['GET'])
-@_portal_guard('manage')
+@portal_login_required('manage')
 def api_announcements_list():
     ctx = g.portal_ctx
     return jsonify({'role': ctx['role'], 'agencies': ctx['agencies'],
@@ -7009,7 +7035,7 @@ def _portal_scope_or_403(ctx, requested):
 
 
 @app.route('/api/announcements', methods=['POST'])
-@_portal_guard('manage')
+@portal_login_required('manage')
 def api_announcements_add():
     ctx = g.portal_ctx
     data = request.get_json(silent=True)
@@ -7031,7 +7057,7 @@ def api_announcements_add():
 
 
 @app.route('/api/announcements/<ann_id>', methods=['PUT'])
-@_portal_guard('manage')
+@portal_login_required('manage')
 def api_announcements_edit(ann_id):
     ctx = g.portal_ctx
     data = request.get_json(silent=True)
@@ -7055,7 +7081,7 @@ def api_announcements_edit(ann_id):
 
 
 @app.route('/api/announcements/<ann_id>', methods=['DELETE'])
-@_portal_guard('manage')
+@portal_login_required('manage')
 def api_announcements_delete(ann_id):
     ctx = g.portal_ctx
     scope, err = _portal_scope_or_403(ctx, request.args.get('scope'))

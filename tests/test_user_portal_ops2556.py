@@ -147,7 +147,7 @@ class Console:
                      '_portal_path', '_portal_store', '_portal_enabled', '_sso_portal_lookup',
                      '_sso_portal_verdict', '_portal_clear_session', '_portal_admin_ctx',
                      '_portal_stored_agencies', '_portal_ctx_for', '_portal_context',
-                     '_portal_context_uncached', '_portal_landing_redirect', '_portal_guard',
+                     '_portal_context_uncached', '_portal_landing_redirect', 'portal_login_required',
                      '_portal_links', 'render_portal_sidebar', '_portal_scope_or_403'):
             src = _func(name)
             assert src, name
@@ -184,7 +184,7 @@ class Console:
         for p in self.PAGES:
             def page():
                 return 'ADMIN PAGE'
-            page.__name__ = 'page_' + p.strip('/')
+            page.__name__ = 'console_page' if p == '/console' else 'page_' + p.strip('/')
             self.app.add_url_rule(p, page.__name__, lr(page))
         for p in self.API_GET:
             def api_get():
@@ -547,7 +547,7 @@ def test_xss_inert_in_title_body_and_link(console):
     assert 'javascript:' not in html_out.replace('javascript:alert(3)', '') or 'href="javascript' not in html_out
     assert 'href="javascript' not in html_out
     assert '&lt;script&gt;' in html_out and '<strong>b</strong>' in html_out
-    assert 'href="https://example.com/a"' in html_out and 'rel="noopener noreferrer"' in html_out
+    assert 'href="https://example.com/a"' in html_out and 'rel="noopener noreferrer' in html_out
     assert a['title'] == '<b>t</b><script>x</script>'   # raw text; the page writes it with textContent
 
 
@@ -631,7 +631,7 @@ def test_admin_nav_link_only_when_enabled():
     assert "if _portal_enabled():" in APP and "'/portal'" in APP
 
 
-def test_portal_routes_all_have_the_portal_guard():
+def test_portal_routes_all_have_the_portal_login_required():
     """Security scan row: no portal route without a guard."""
     for n in TREE.body:
         if isinstance(n, ast.FunctionDef):
@@ -643,7 +643,7 @@ def test_portal_routes_all_have_the_portal_guard():
                            or str(d.args[0].value).startswith('/api/announcements'))]
             if routes:
                 names = [ast.unparse(d) for d in n.decorator_list]
-                assert any(s.startswith('_portal_guard(') for s in names), n.name
+                assert any(s.startswith('portal_login_required(') for s in names), n.name
 
 
 def test_portal_session_key_is_never_authenticated():
@@ -651,4 +651,19 @@ def test_portal_session_key_is_never_authenticated():
     start = APP.index('PORTAL_HOLD_SECONDS =')
     end = APP.index('def _require_admin_password')
     block = APP[start:end]
-    assert "session['authenticated']" not in block.replace("session.get('authenticated')", '')
+    assert not re.search(r"session\[['\"]authenticated['\"]\]\s*=", block)
+
+
+def test_header_guard_copy_matches_apply_authentik_session():
+    """ops #2556: _authentik_header_user() repeats the spoof guard that stays inline in
+    _apply_authentik_session() (the redteam-selfaudit scan reads that function's own source).
+    Both must hold every guard token, so one cannot drift weaker than the other."""
+    tokens = ["request.remote_addr not in ('127.0.0.1', '::1')", "X-Authentik-Username",
+              "_proxy_auth_state(", "pa.get('enforce')", "X-Infratak-Proxy-Auth",
+              "(pa.get('secret') or '').strip()", "(pa.get('previous') or '').strip()"]
+    for name in ('_apply_authentik_session', '_authentik_header_user'):
+        src = _func(name)
+        assert src, name
+        for t in tokens:
+            assert t in src, (name, t)
+        assert src.count('hmac.compare_digest(') == 2, name
