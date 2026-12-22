@@ -120900,6 +120900,78 @@ def _stack_backup_prune(keep_label, plog=None):
         save_settings(s)
 
 
+# W7 (ops #2461): what a rebuilt database server needs besides the cot dump. Runs on Server One as root,
+# read-only. The PostgreSQL folders belong to the postgres account, so a name there is opened without
+# following a link and only a normal file is read: root must not be sent to another file.
+_S1_PGCONFIG_PY = r'''
+import base64, json, os, stat, subprocess, sys
+LIMIT = 262144
+def run(argv):
+    try:
+        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, cwd="/")
+        return r.stdout.decode("utf-8", "replace").strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+def show(name):
+    return run(["runuser", "-u", "postgres", "--", "psql", "-X", "-q", "-tA", "-c", "SHOW " + name])
+files, missing = {}, []
+def take(name, path, needed):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > LIMIT:
+                raise OSError("not a normal file, or too large")
+            data = b""
+            while len(data) <= LIMIT:
+                part = os.read(fd, 65536)
+                if not part:
+                    break
+                data += part
+        finally:
+            os.close(fd)
+        if len(data) > LIMIT:
+            raise OSError("too large")
+        files[name] = base64.b64encode(data).decode()
+    except OSError:
+        if needed:
+            missing.append(name)
+conf, hba, data = show("config_file"), show("hba_file"), show("data_directory")
+for name, path in (("postgresql.conf", conf), ("pg_hba.conf", hba)):
+    take(name, path, True) if path.startswith("/") else missing.append(name)
+if data.startswith("/"):
+    for name in ("infratak-db.crt", "infratak-db.key"):
+        take(name, os.path.join(data, name), False)
+# read-only listings: they change no rule, so the console's _fw_* helpers (this box only) do not apply
+fw = ""
+for listing in ("ufw status numbered", "firewall-cmd --list-all"):
+    fw = fw or run(listing.split())
+if fw:
+    files["firewall.txt"] = base64.b64encode(fw[:LIMIT].encode()).decode()
+print("INFRATAK-PGCONFIG " + json.dumps({"files": files, "missing": missing}))
+'''
+_S1_PGCONFIG_NAMES = ('postgresql.conf', 'pg_hba.conf', 'infratak-db.crt', 'infratak-db.key', 'firewall.txt')
+
+
+def _stack_s1_pgconfig():
+    """Server One's PostgreSQL settings, TLS files and firewall rules as ({name: bytes}, [missing names]).
+    None when this is not a split install with its own database server. Raises when it cannot be read;
+    the text of the error never holds file content (the TLS key is in the answer)."""
+    s1, _why = _dbserver_target()
+    if not s1:
+        return None
+    ok, out = _ssh_probe(s1, _dbserver_priv(s1) + '/usr/bin/python3 -I -c ' + shlex.quote(_S1_PGCONFIG_PY), timeout=90)
+    line = next((ln for ln in reversed((out or '').splitlines()) if ln.startswith('INFRATAK-PGCONFIG ')), '')
+    if not line:
+        raise RuntimeError('the database server did not answer' if not ok else 'the database server sent no usable answer')
+    try:
+        d = json.loads(line[len('INFRATAK-PGCONFIG '):])
+        files = {n: _b64.b64decode(d['files'][n], validate=True) for n in _S1_PGCONFIG_NAMES if n in d['files']}
+        return files, [n for n in _S1_PGCONFIG_NAMES if n in d.get('missing', [])]
+    except Exception:
+        raise RuntimeError('the database server sent an unreadable answer') from None
+
+
 def _stack_backup(label=None, plog=None):
     """Take a full-stack backup. Returns (True, manifest) or (False, manifest|error).
 
@@ -121046,6 +121118,29 @@ def _stack_backup(label=None, plog=None):
             mtx += [(f'webeditor/{n}', src) for n, src in _files('/opt/mediamtx-webeditor')
                     if n.endswith(('.json', '.yml', '.yaml', '.conf'))]
             _tar_in('mediamtx-config', mtx)
+
+        # 3b. Split install: the database server's own config (W7, ops #2461). The cot dump is in the TAK
+        #     snapshot. Kind 'reference': kept for a rebuild by hand, a restore never writes it to the
+        #     live database server. A problem here is a warning: it must not turn a backup that was
+        #     complete before this step into a failed one (the OS upgrade refuses a failed backup).
+        if _installed('takserver'):
+            try:
+                got = _stack_s1_pgconfig()
+                if got and got[0]:
+                    tar_path = os.path.join(stage, 'serverone-pgconfig.tar.gz')
+                    with _tarfile.open(tar_path, 'w:gz') as tf:
+                        for n, data in got[0].items():
+                            ti = _tarfile.TarInfo(n)
+                            ti.size, ti.mode, ti.mtime = len(data), 0o600, int(time.time())
+                            tf.addfile(ti, _io.BytesIO(data))
+                    _copy_in(tar_path, 'serverone-pgconfig.tar.gz', 'reference',
+                             'database server config, for a rebuild by hand')
+                if got and (got[1] or not got[0]):
+                    raise RuntimeError('not read: ' + (', '.join(got[1]) or 'every file'))
+            except Exception as e:
+                manifest['warnings'] = [f'database server config: {str(e)[:200]}']
+                plog(f"  stack backup: WARNING — database server config: {str(e)[:200]} "
+                     "(the backup goes on; the database itself is in the TAK snapshot)")
 
         # 4. Node-RED — global context, config-backups/ (latest.json) and the flows, as
         #    data/... paths. Archived inside the container: `docker cp nodered:/data` fails
@@ -121718,6 +121813,9 @@ def _stack_restore(label, plog=None):
     except Exception as e:
         return False, f'verification failed, nothing was changed: {str(e)[:300]}'
     plog(f"  restore: all {len(parts)} parts verified")
+    for name, p in parts.items():
+        if p['kind'] == 'reference':
+            plog(f"  restore: {name} is kept for a rebuild by hand and is not written back ({os.path.join(dest, name)})")
 
     mods = detect_modules(fresh=True) or {}
     failed, stopped = [], []
