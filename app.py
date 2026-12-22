@@ -104,6 +104,7 @@ from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
 from modules import takserver_sso as _sso
+from modules import portal_users as _portal   # ops #2556: regular-user portal (hidden until done)
 from modules import logtimes as _logtimes     # ops #1679: times on every module log panel
 from modules import logstatus as _logstatus   # ops #1679 part 2: live status rows above the panes
 
@@ -2203,14 +2204,23 @@ def inject_cloudtak_icon():
         # Banners are decoration; the sidebar is navigation. If any banner raises,
         # degrade to a console with no banner rather than a console with no pages —
         # this context processor runs on EVERY non-API request.
+        _pctx = g.get('portal_ctx')   # ops #2556: set only by _portal_guard
+        _portal_user = bool(_pctx) and _pctx.get('via') == 'portal'
         try:
-            _chrome = (render_custom_banner(_settings)
-                       + render_default_cert_password_warning(_settings)
-                       + render_notice_bars(_settings))
+            if _portal_user:
+                # a regular user sees the identification banner, never the admin warnings
+                _chrome = render_custom_banner(_settings)
+            else:
+                _chrome = (render_custom_banner(_settings)
+                           + render_default_cert_password_warning(_settings)
+                           + render_notice_bars(_settings))
         except Exception as _be:
             print(f'top banners: suppressed render error ({_be})', flush=True)
             _chrome = ''
-        _sidebar = render_sidebar(detect_modules(), request.path.strip('/') or 'console', takwerx_logo_url=_login_logo_url())
+        if _portal_user:
+            _sidebar = render_portal_sidebar(_portal_links(), request.path, takwerx_logo_url=_login_logo_url())
+        else:
+            _sidebar = render_sidebar(detect_modules(), request.path.strip('/') or 'console', takwerx_logo_url=_login_logo_url())
         d['sidebar_html'] = Markup(_chrome + _sidebar)
         # Resolve a service's public domain (custom Caddy override or default prefix.<fqdn>)
         # so templates link to the operator-configured host instead of hardcoding takportal.<fqdn>.
@@ -6559,15 +6569,17 @@ def _sso_denied_message():
             'here with the console password.' % (uname, CONSOLE_SSO_ADMIN_GROUP))
 
 
-def _apply_authentik_session():
-    """If request has Authentik headers (from Caddy forward_auth), set session so we treat user as logged in."""
+def _authentik_header_user():
+    """The Authentik username on this request, or '' when the header cannot be trusted.
+    Moved out of _apply_authentik_session unchanged (ops #2556) so the user portal trusts a
+    header by exactly the same rules."""
     # Trust Authentik headers only when request came from local reverse proxy.
     # Prevents direct-to-app header spoofing when 5001 is exposed.
     if request.remote_addr not in ('127.0.0.1', '::1'):
-        return False
+        return ''
     uname = request.headers.get('X-Authentik-Username')
     if not uname:
-        return False
+        return ''
     # v10.1.1 S1: once armed, require the Caddy-injected proxy-auth secret too.
     # Loopback alone is forgeable by any local process (and was the v10.1.0
     # remote bypass when the client-header strip was missing) — the secret is
@@ -6586,7 +6598,15 @@ def _apply_authentik_session():
         if not _pa_secret or not (
                 hmac.compare_digest(_pa_sent, _pa_secret)
                 or (_pa_prev and hmac.compare_digest(_pa_sent, _pa_prev))):
-            return False
+            return ''
+    return uname
+
+
+def _apply_authentik_session():
+    """If request has Authentik headers (from Caddy forward_auth), set session so we treat user as logged in."""
+    uname = _authentik_header_user()
+    if not uname:
+        return False
     # ops #813: passing forward_auth proves who the person is, not that they may run the
     # console. Only a console administrator gets a session here.
     _had_password_session = bool(session.get('authenticated')) and not _session_made_by_sso()
@@ -6650,6 +6670,10 @@ def _apply_authentik_session():
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
+        if not request.path.startswith('/api/'):
+            _portal_to = _portal_landing_redirect()   # ops #2556: portal off = None, nothing changes
+            if _portal_to is not None:
+                return _portal_to
         if _apply_authentik_session():
             return f(*args, **kwargs)
         if not session.get('authenticated'):
@@ -6665,6 +6689,389 @@ def login_required(f):
             return redirect(url_for('login'))
         return f(*args, **kwargs)
     return decorated
+
+
+# ---------------------------------------------------------------------------------------
+# ops #2556 (PLAN-v10.6.0-user-portal-mobile): the regular-user portal. HIDDEN until every
+# phase is done: with .config/portal.json absent (the default), every route below answers
+# 404 and nothing else in the console changes.
+#
+# The rule that keeps the console admin-only: a portal person gets session['portal_user'],
+# NEVER session['authenticated']. Every existing @login_required route, /api/forward-auth,
+# the idle lock and ensure_sso_session_current look only at 'authenticated', so they all
+# stay closed to a portal person without a per-route list. Role comes from Authentik's API
+# (same source as ops #813/#1082), never from a request header.
+# ---------------------------------------------------------------------------------------
+PORTAL_HOLD_SECONDS = SSO_UNCONFIRMED_MAX_SECONDS   # how long a stored portal role may stand in for a silent Authentik
+_portal_lock = threading.Lock()
+_portal_verdict_cache = {}     # username -> (verdict, [agencies], time checked)
+_portal_store_cache = {'sig': None, 'store': None}
+_portal_write_lock = threading.Lock()
+_PORTAL_SESSION_KEYS = ('portal_user', 'portal_role', 'portal_agencies', 'portal_ok_at')
+
+
+def _portal_path():
+    return os.path.join(CONFIG_DIR, 'portal.json')
+
+
+def _portal_store():
+    """The saved portal settings, parsed once per file change (the file can hold banner
+    images, so it is not re-read on every request). Treat the result as read-only."""
+    path = _portal_path()
+    try:
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return _portal.default_store()
+    with _portal_lock:
+        if _portal_store_cache['sig'] == sig and _portal_store_cache['store'] is not None:
+            return _portal_store_cache['store']
+    store = _portal.load_store(path)
+    with _portal_lock:
+        _portal_store_cache.update(sig=sig, store=store)
+    return store
+
+
+def _portal_enabled():
+    """True only when portal.json says "enabled": true. Any problem reading it means off."""
+    try:
+        return _portal.is_enabled(_portal_store())
+    except Exception:
+        return False
+
+
+def _sso_portal_lookup(uname):
+    """(verdict, agencies) for one Authentik user: 'admin' | 'agency_admin' | 'user' |
+    'denied' | 'unknown'. Same API and same exact-name rule as _sso_directory_lookup.
+    Never raises; no usable answer is 'unknown', which opens nothing."""
+    try:
+        ak_url, ak_headers = _sso_directory_ctx()
+        if not ak_url:
+            return ('unknown', [])
+
+        def _get(path):
+            r = urllib.request.Request(f'{ak_url}/api/v3/{path}', headers=ak_headers)
+            return json.loads(urllib.request.urlopen(
+                r, timeout=SSO_LOOKUP_TIMEOUT_SECONDS).read().decode())
+
+        data = _get('core/users/?username=%s&include_groups=true'
+                    % urllib.parse.quote(uname, safe=''))
+        results = data.get('results') if isinstance(data, dict) else None
+        if not isinstance(results, list):
+            return ('unknown', [])
+        user = next((u for u in results
+                     if isinstance(u, dict) and u.get('username') == uname), None)
+        if user is None:
+            return ('denied', [])
+        if not isinstance(user.get('groups_obj'), list) and user.get('pk') is not None:
+            full = _get('core/users/%s/' % int(user['pk']))
+            if isinstance(full, dict) and isinstance(full.get('groups_obj'), list):
+                user = dict(user, groups_obj=full['groups_obj'])
+        return _portal.role_from_user(user)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            _sso_directory_ctx(drop=True)
+        return ('unknown', [])
+    except Exception:
+        return ('unknown', [])
+
+
+def _sso_portal_verdict(uname):
+    """Cached _sso_portal_lookup(): a clear answer for SSO_RECHECK_SECONDS, 'unknown' for
+    SSO_UNKNOWN_RETRY_SECONDS."""
+    if not uname or not isinstance(uname, str):
+        return ('denied', [])
+    now = time.time()
+    with _portal_lock:
+        hit = _portal_verdict_cache.get(uname)
+    if hit:
+        ttl = SSO_UNKNOWN_RETRY_SECONDS if hit[0] == 'unknown' else SSO_RECHECK_SECONDS
+        if 0 <= now - hit[2] < ttl:
+            return (hit[0], list(hit[1]))
+    verdict, agencies = _sso_portal_lookup(uname)
+    with _portal_lock:
+        if len(_portal_verdict_cache) > 512:
+            _portal_verdict_cache.clear()
+        _portal_verdict_cache[uname] = (verdict, list(agencies), time.time())
+    return (verdict, list(agencies))
+
+
+def _portal_clear_session():
+    for k in _PORTAL_SESSION_KEYS:
+        session.pop(k, None)
+
+
+def _portal_admin_ctx():
+    _portal_clear_session()
+    return {'role': 'admin', 'agencies': [], 'via': 'admin', 'fresh': True,
+            'username': session.get('authentik_username') or ''}
+
+
+def _portal_stored_agencies():
+    ag = session.get('portal_agencies')
+    if not isinstance(ag, list):
+        return []
+    return sorted({a for a in ag if isinstance(a, str) and _portal.AGENCY_RE.fullmatch(a)})
+
+
+def _portal_ctx_for(uname, header_seen):
+    """Portal context for a person who is NOT a console admin: ask Authentik, or hold the
+    stored role for up to PORTAL_HOLD_SECONDS when Authentik says nothing. None = closed."""
+    verdict, agencies = _sso_portal_verdict(uname)
+    now = int(time.time())
+    if verdict in ('user', 'agency_admin'):
+        if session.get('authenticated') and _session_made_by_sso():
+            session.clear()   # an Authentik-made console session of someone who is no longer an administrator
+        session['portal_user'] = uname
+        session['portal_role'] = verdict
+        session['portal_agencies'] = list(agencies)
+        session['portal_ok_at'] = now
+        return {'role': verdict, 'agencies': list(agencies), 'username': uname,
+                'via': 'portal', 'fresh': True}
+    if verdict == 'unknown' and session.get('portal_user') == uname:
+        try:
+            seen = int(session.get('portal_ok_at') or 0)
+        except (TypeError, ValueError):
+            seen = 0
+        role = session.get('portal_role')
+        if role in ('user', 'agency_admin') and 0 <= now - seen <= PORTAL_HOLD_SECONDS:
+            return {'role': role, 'agencies': _portal_stored_agencies(), 'username': uname,
+                    'via': 'portal', 'fresh': False}
+    # denied, an administrator Authentik did not confirm to the console, or no answer
+    _portal_clear_session()
+    if header_seen:
+        request.environ['infratak.sso_denied'] = uname
+        if verdict == 'unknown':
+            request.environ['infratak.sso_denied_reason'] = 'no-answer'
+    return None
+
+
+def _portal_context():
+    """Who is this request, for the portal? A dict {role, agencies, username, via, fresh}
+    or None. via 'admin' = a console administrator (SSO or break-glass password session);
+    via 'portal' = a regular Authentik user. Only ever a dict while portal.json is enabled.
+    Never sets session['authenticated']."""
+    if not _portal_enabled():
+        return None
+    cached = g.get('_portal_ctx_done')
+    if cached is not None:
+        return cached[0]
+    try:
+        ctx = _portal_context_uncached()
+    except Exception as e:
+        print(f"[portal] context failed, closed: {str(e)[:120]}", flush=True)
+        ctx = None
+    g._portal_ctx_done = (ctx,)
+    return ctx
+
+
+def _portal_context_uncached():
+    uname = _authentik_header_user()
+    if uname:
+        if _sso_user_is_console_admin(uname) in ('admin', 'held') and _apply_authentik_session():
+            return _portal_admin_ctx()
+        if session.get('authenticated') and not _session_made_by_sso():
+            return _portal_admin_ctx()   # the console password session stays an admin session
+        return _portal_ctx_for(uname, True)
+    if session.get('authenticated'):
+        return _portal_admin_ctx()
+    stored = session.get('portal_user')
+    if not stored or not isinstance(stored, str):
+        return None
+    return _portal_ctx_for(stored, False)
+
+
+def _portal_landing_redirect():
+    """For / and /login and the admin pages: a signed-in Authentik user who is not a console
+    administrator goes to /portal instead of a "not an administrator" page. None when the
+    portal is off, there is no trusted Authentik user, or the person is an administrator."""
+    try:
+        if not _portal_enabled():
+            return None
+        uname = _authentik_header_user()
+        if not uname or _sso_user_is_console_admin(uname) in ('admin', 'held'):
+            return None
+        ctx = _portal_context()
+        if ctx and ctx.get('via') == 'portal':
+            return redirect('/portal')
+    except Exception as e:
+        print(f"[portal] landing check failed, console rules apply: {str(e)[:120]}", flush=True)
+    return None
+
+
+def _portal_guard(need='read'):
+    """Route guard for the portal. need='read': any portal person or administrator.
+    need='manage': an administrator or an agency administrator whose role Authentik just
+    confirmed. While portal.json is off the answer is 404 for everyone."""
+    def deco(f):
+        @wraps(f)
+        def decorated(*args, **kwargs):
+            is_api = request.path.startswith('/api/')
+            if not _portal_enabled():
+                if is_api:
+                    return jsonify({'error': 'Not found'}), 404
+                from flask import abort
+                abort(404)
+            ctx = _portal_context()
+            if ctx is None:
+                if is_api:
+                    return jsonify({'error': 'Unauthorized', 'login_required': True}), 401
+                _denied = _sso_denied_message()
+                if _denied:
+                    return render_template('login.html', error=_denied, version=VERSION,
+                                           login_logo_url=_login_logo_url()), 403
+                return redirect(url_for('login'))
+            if need == 'manage' and (ctx['role'] not in ('admin', 'agency_admin') or not ctx['fresh']):
+                return jsonify({'error': 'Forbidden'}), 403
+            g.portal_ctx = ctx
+            return f(*args, **kwargs)
+        return decorated
+    return deco
+
+
+def _portal_links():
+    """The link whitelist for this box: [{key, label, url, icon}]. See _portal.PORTAL_LINKS."""
+    settings = load_settings()
+    mods = detect_modules()
+    installed = {k: bool((mods.get(k) or {}).get('installed')) for k in _portal.PORTAL_LINK_KEYS}
+    return _portal.build_links(
+        installed, lambda svc: _pub_url(_get_service_domain(settings, svc), settings))
+
+
+def render_portal_sidebar(links, active_path, takwerx_logo_url=None):
+    """The sidebar a regular user sees: Home, the whitelisted links, theme, sign out. No
+    update bar, no version, no admin link. Same chrome as the admin sidebar (_sidebar_shell)."""
+    active = (active_path or '').strip('/')
+    tw_logo_img = (f'<img src="{html.escape(takwerx_logo_url)}" alt="TAKWERX" style="display:block;margin-top:2px;'
+                   f'max-width:100%;height:auto;max-height:168px;object-fit:contain">') if takwerx_logo_url else ''
+    logo = ('<div class="sidebar-logo" style="padding-bottom:4px;margin-bottom:4px"><span>infra-TAK</span>'
+            f'<small>User portal</small>{tw_logo_img}</div>')
+    parts = [logo,
+             '<a href="/portal" class="nav-item%s"><span class="nav-icon material-symbols-outlined">dashboard</span>Home</a>'
+             % (' active' if active == 'portal' else '')]
+    for lk in links:
+        parts.append(
+            '<a href="%s" class="nav-item" target="_blank" rel="noopener noreferrer">'
+            '<span class="nav-icon material-symbols-outlined">%s</span>%s</a>'
+            % (html.escape(lk['url']), html.escape(lk['icon']), html.escape(lk['label'])))
+    parts.append(
+        '<button type="button" onclick="toggleTheme()" class="nav-item" id="theme-toggle-btn" '
+        'style="border:none;background:none;width:100%;cursor:pointer;font-family:inherit;font-size:13px;font-weight:500;text-align:left">'
+        '<span class="nav-icon material-symbols-outlined" id="theme-icon">light_mode</span>'
+        '<span id="theme-label">Light Mode</span></button>')
+    parts.append(
+        '<button type="button" class="nav-item" id="portal-signout" '
+        'style="border:none;background:none;width:100%;cursor:pointer;font-family:inherit;font-size:13px;font-weight:500;text-align:left">'
+        '<span class="nav-icon material-symbols-outlined">lock</span>Sign out</button>'
+        '<script>document.getElementById("portal-signout").addEventListener("click",function(){'
+        'fetch("/logout",{method:"POST",credentials:"same-origin"}).finally(function(){'
+        'location.href="%s"})})</script>' % AK_FORWARD_AUTH_SIGNOUT)
+    return _sidebar_shell(parts, show_version=False)
+
+
+@app.route('/portal')
+@_portal_guard('read')
+def portal_page():
+    ctx = g.portal_ctx
+    return render_template('portal.html', can_manage=ctx['role'] in ('admin', 'agency_admin'),
+                           portal_role=ctx['role'], portal_agencies=ctx['agencies'],
+                           portal_via=ctx['via'])
+
+
+@app.route('/api/portal/links')
+@_portal_guard('read')
+def api_portal_links():
+    return jsonify({'links': _portal_links()})
+
+
+@app.route('/api/portal/announcements')
+@_portal_guard('read')
+def api_portal_announcements():
+    ctx = g.portal_ctx
+    return jsonify({'announcements': _portal.visible_announcements(
+        _portal_store(), ctx['agencies'], int(time.time()))})
+
+
+@app.route('/api/announcements', methods=['GET'])
+@_portal_guard('manage')
+def api_announcements_list():
+    ctx = g.portal_ctx
+    return jsonify({'role': ctx['role'], 'agencies': ctx['agencies'],
+                    'announcements': _portal.manageable_announcements(
+                        _portal_store(), ctx['role'], ctx['agencies'], int(time.time()))})
+
+
+def _portal_scope_or_403(ctx, requested):
+    try:
+        return _portal.scope_for_write(ctx['role'], ctx['agencies'], requested), None
+    except PermissionError:
+        return None, (jsonify({'error': 'You may not change announcements for that group.'}), 403)
+
+
+@app.route('/api/announcements', methods=['POST'])
+@_portal_guard('manage')
+def api_announcements_add():
+    ctx = g.portal_ctx
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Bad request'}), 400
+    scope, err = _portal_scope_or_403(ctx, data.get('scope'))
+    if err:
+        return err
+    try:
+        ann = _portal.clean_announcement(data)
+        with _portal_write_lock:
+            store = _portal.load_store(_portal_path())
+            rec = _portal.add_announcement(store, scope, ann, int(time.time()))
+            _portal.save_store(_portal_path(), store)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    audit('portal:announcement-add', '%s in %s by %s' % (rec['id'], scope, ctx['username'] or 'console'))
+    return jsonify({'success': True, 'announcement': _portal.public_view(rec, scope)})
+
+
+@app.route('/api/announcements/<ann_id>', methods=['PUT'])
+@_portal_guard('manage')
+def api_announcements_edit(ann_id):
+    ctx = g.portal_ctx
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Bad request'}), 400
+    scope, err = _portal_scope_or_403(ctx, data.get('scope'))
+    if err:
+        return err
+    try:
+        ann = _portal.clean_announcement(data)
+        with _portal_write_lock:
+            store = _portal.load_store(_portal_path())
+            rec = _portal.replace_announcement(store, scope, ann_id, ann)
+            if rec is None:
+                return jsonify({'error': 'Not found'}), 404
+            _portal.save_store(_portal_path(), store)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    audit('portal:announcement-edit', '%s in %s by %s' % (ann_id, scope, ctx['username'] or 'console'))
+    return jsonify({'success': True, 'announcement': _portal.public_view(rec, scope)})
+
+
+@app.route('/api/announcements/<ann_id>', methods=['DELETE'])
+@_portal_guard('manage')
+def api_announcements_delete(ann_id):
+    ctx = g.portal_ctx
+    scope, err = _portal_scope_or_403(ctx, request.args.get('scope'))
+    if err:
+        return err
+    try:
+        with _portal_write_lock:
+            store = _portal.load_store(_portal_path())
+            if not _portal.delete_announcement(store, scope, ann_id):
+                return jsonify({'error': 'Not found'}), 404
+            _portal.save_store(_portal_path(), store)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    audit('portal:announcement-delete', '%s in %s by %s' % (ann_id, scope, ctx['username'] or 'console'))
+    return jsonify({'success': True})
+
 
 def _require_admin_password(data=None):
     """Admin-password gate for a destructive route. Returns a (response, status)
@@ -7970,6 +8377,86 @@ def _update_bar_html():
     return data + _UPDATE_BAR_SNIPPET
 
 
+def _sidebar_shell(parts, show_version=True):
+    """The part of the sidebar every role shares: theme CSS and toggle, the nav element and the
+    phone top bar with its hamburger. Moved out of render_sidebar for ops #2556 unchanged,
+    so the portal sidebar has the same look and the same mobile chrome."""
+    nav_style = ''
+    _bar_version = f'<small>v{VERSION}</small>' if show_version else ''
+    light_mode_block = '''<style>
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@600;700;800&display=swap');
+.sidebar-logo>span{font-family:'Orbitron',sans-serif!important;letter-spacing:.08em}
+body.light-mode{--bg-deep:#f0f2f5;--bg-surface:#e4e7ec;--bg-card:#ffffff;--border:#bfc6d0;--border-hover:#8892a2;--text-primary:#0f172a;--text-secondary:#1e293b;--text-dim:#475569;--accent:#1d4ed8;--accent-glow:rgba(29,78,216,.12);--cyan:#0e7490;--green:#047857;--red:#b91c1c;--yellow:#a16207;--bg-primary:#f0f2f5;--bg-card-hover:#f0f4f8}
+body.light-mode::before{background-image:none!important}
+body.light-mode .sidebar{background:#dde1e8}
+body.light-mode .nav-item:hover{background:rgba(0,0,0,.05)!important}
+body.light-mode .nav-item.active{background:rgba(14,116,144,.1)!important}
+body.light-mode .info-item,body.light-mode .guard-service-row,body.light-mode .proto-item{background:#e8eaef!important}
+body.light-mode .log-box,body.light-mode .deploy-log{background:#e8eaef!important;color:#1e293b!important}
+body.light-mode .form-input,body.light-mode input[type="text"],body.light-mode input[type="password"],body.light-mode input[type="number"],body.light-mode select,body.light-mode textarea{background:#e8eaef!important;color:#0f172a!important;border-color:#bfc6d0!important}
+body.light-mode .btn-ghost{background:rgba(0,0,0,.04)!important;color:#1e293b!important}
+body.light-mode .btn-ghost:hover{background:rgba(0,0,0,.08)!important;color:#0f172a!important}
+body.light-mode .metric-card{background:#fff!important;border-color:#bfc6d0!important}
+body.light-mode .module-card{background:#fff!important;border-color:#bfc6d0!important}
+body.light-mode .module-card:hover{background:#f0f4f8!important;box-shadow:0 8px 24px rgba(0,0,0,.08)!important}
+body.light-mode .modal-overlay{background:rgba(0,0,0,.35)!important}
+body.light-mode .modal{background:#fff!important}
+body.light-mode .upload-area{background:rgba(29,78,216,.04)!important}
+body.light-mode .control-btn{background:#fff!important;color:#1e293b!important;border-color:#bfc6d0!important}
+body.light-mode .control-btn:hover{background:#f0f4f8!important;color:#0f172a!important}
+body.light-mode .status-banner{border-color:#bfc6d0!important}
+body.light-mode .status-banner.running{background:rgba(4,120,87,.1)!important;border-color:rgba(4,120,87,.3)!important}
+body.light-mode .status-banner.stopped{background:rgba(161,98,7,.1)!important;border-color:rgba(161,98,7,.3)!important}
+body.light-mode .status-banner.not-installed{background:rgba(29,78,216,.1)!important;border-color:rgba(29,78,216,.3)!important}
+body.light-mode .card{background:#fff!important;border-color:#bfc6d0!important}
+body.light-mode .os-badge{background:#fff!important;border-color:#bfc6d0!important}
+body.light-mode .cert-btn-secondary{background:rgba(29,78,216,.08)!important}
+body.light-mode [style*="background:#0c0f1a"],body.light-mode [style*="background:#0a0e1a"],body.light-mode [style*="background:#070a12"],body.light-mode [style*="background: #0c0f1a"],body.light-mode [style*="background: #0a0e1a"],body.light-mode [style*="background: #070a12"]{background:#e8eaef!important;color:#1e293b!important}
+body.light-mode [style*="background:rgba(15,23,42"]{background:#e8eaef!important;color:#1e293b!important;border-color:#bfc6d0!important}
+body.light-mode .header{border-bottom-color:#bfc6d0!important}
+body.light-mode .top-bar{background:linear-gradient(90deg,transparent,#1d4ed8,#0e7490,transparent)!important}
+body.light-mode #theme-toggle-btn{color:var(--text-secondary)}
+body.light-mode #theme-toggle-btn:hover{color:var(--text-primary);background:rgba(0,0,0,.05)}
+body.light-mode .nav-toggle{background:#fff;color:#0f172a;border-color:#bfc6d0}
+body.light-mode .mobile-bar{background:#dde1e8;border-bottom-color:#bfc6d0}
+body.light-mode .nav-scrim.open{background:rgba(0,0,0,.35)}
+</style>
+<script>
+(function(){var t=localStorage.getItem('infra-tak-theme');if(t==='light')document.body.classList.add('light-mode')})();
+function toggleTheme(){var b=document.body;b.classList.toggle('light-mode');var l=b.classList.contains('light-mode');localStorage.setItem('infra-tak-theme',l?'light':'dark');_syncThemeUI()}
+function _syncThemeUI(){var l=document.body.classList.contains('light-mode');var ic=document.getElementById('theme-icon');var lb=document.getElementById('theme-label');if(ic)ic.textContent=l?'dark_mode':'light_mode';if(lb)lb.textContent=l?'Dark Mode':'Light Mode'}
+document.addEventListener('DOMContentLoaded',_syncThemeUI);
+</script>'''
+    # v10.3.0 W8 (GH #63): the hamburger + scrim that open the off-canvas sidebar below
+    # base.html's single 900px breakpoint. Both are display:none on desktop. The glyph is
+    # U+2630 (system font), NOT a Material Symbols ligature — the bundled font is a subset
+    # and an unknown ligature paints as its raw name. No route, no static file.
+    mobile_nav = (
+        '<div class="mobile-bar" id="mobile-bar">'
+        '<button type="button" class="nav-toggle" id="nav-toggle" aria-label="Menu" '
+        'aria-controls="sidebar-nav" aria-expanded="false">&#9776;</button>'
+        f'<span class="mobile-bar-title">infra-TAK{_bar_version}</span>'
+        '</div>'
+        '<div class="nav-scrim" id="nav-scrim"></div>'
+        '<script>(function(){var s=document.getElementById("sidebar-nav"),t=document.getElementById("nav-toggle"),'
+        'c=document.getElementById("nav-scrim");if(!s||!t||!c)return;'
+        # W8b: the top bar is sticky under the in-flow banners on a phone, so its bottom edge
+        # moves with scroll; --chrome-top is measured from it when the menu opens/scrolls
+        'var mb=document.getElementById("mobile-bar");'
+        'function ct(){var b=(mb&&getComputedStyle(mb).display!=="none")?Math.max(0,mb.getBoundingClientRect().bottom):0;'
+        'document.documentElement.style.setProperty("--chrome-top",b+"px")}'
+        'ct();window.addEventListener("resize",ct);'
+        'window.addEventListener("scroll",function(){if(s.classList.contains("open"))ct()},{passive:true});'
+        'function set(o){ct();s.classList.toggle("open",o);c.classList.toggle("open",o);t.setAttribute("aria-expanded",o?"true":"false");t.innerHTML=o?"&#10005;":"&#9776;"}'
+        't.addEventListener("click",function(){set(!s.classList.contains("open"))});'
+        'c.addEventListener("click",function(){set(false)});'
+        'document.addEventListener("keydown",function(e){if(e.key==="Escape")set(false)});'
+        '})();</script>'
+    )
+    return (light_mode_block + f'<nav class="sidebar" id="sidebar-nav"{nav_style}>\n  ' + '\n  '.join(parts)
+            + '\n</nav>' + mobile_nav)
+
+
 def render_sidebar(modules, active_path, takwerx_logo_url=None):
     """Build sidebar nav HTML: Console and Marketplace always; tool links only when installed.
     active_path is the current path (e.g. 'console', 'nodered') for highlighting.
@@ -8054,6 +8541,8 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
     parts.append(link('/connectivity', '<span class="nav-icon material-symbols-outlined">router</span>Connectivity'))
     parts.append(link('/marketplace', '<span class="nav-icon material-symbols-outlined">shopping_cart</span>Marketplace'))
     parts.append(link('/customization', '<span class="nav-icon material-symbols-outlined">tune</span>Customization'))
+    if _portal_enabled():   # ops #2556: no nav item while the portal is hidden
+        parts.append(link('/portal', '<span class="nav-icon material-symbols-outlined">group</span>User portal'))
     parts.append(link('/help', '<span class="nav-icon material-symbols-outlined">help</span>Help'))
     parts.append(
         '<button type="button" onclick="toggleTheme()" class="nav-item" id="theme-toggle-btn" '
@@ -8062,79 +8551,7 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
         '<span id="theme-label">Light Mode</span></button>'
     )
     
-    nav_style = ''
-    light_mode_block = '''<style>
-@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@600;700;800&display=swap');
-.sidebar-logo>span{font-family:'Orbitron',sans-serif!important;letter-spacing:.08em}
-body.light-mode{--bg-deep:#f0f2f5;--bg-surface:#e4e7ec;--bg-card:#ffffff;--border:#bfc6d0;--border-hover:#8892a2;--text-primary:#0f172a;--text-secondary:#1e293b;--text-dim:#475569;--accent:#1d4ed8;--accent-glow:rgba(29,78,216,.12);--cyan:#0e7490;--green:#047857;--red:#b91c1c;--yellow:#a16207;--bg-primary:#f0f2f5;--bg-card-hover:#f0f4f8}
-body.light-mode::before{background-image:none!important}
-body.light-mode .sidebar{background:#dde1e8}
-body.light-mode .nav-item:hover{background:rgba(0,0,0,.05)!important}
-body.light-mode .nav-item.active{background:rgba(14,116,144,.1)!important}
-body.light-mode .info-item,body.light-mode .guard-service-row,body.light-mode .proto-item{background:#e8eaef!important}
-body.light-mode .log-box,body.light-mode .deploy-log{background:#e8eaef!important;color:#1e293b!important}
-body.light-mode .form-input,body.light-mode input[type="text"],body.light-mode input[type="password"],body.light-mode input[type="number"],body.light-mode select,body.light-mode textarea{background:#e8eaef!important;color:#0f172a!important;border-color:#bfc6d0!important}
-body.light-mode .btn-ghost{background:rgba(0,0,0,.04)!important;color:#1e293b!important}
-body.light-mode .btn-ghost:hover{background:rgba(0,0,0,.08)!important;color:#0f172a!important}
-body.light-mode .metric-card{background:#fff!important;border-color:#bfc6d0!important}
-body.light-mode .module-card{background:#fff!important;border-color:#bfc6d0!important}
-body.light-mode .module-card:hover{background:#f0f4f8!important;box-shadow:0 8px 24px rgba(0,0,0,.08)!important}
-body.light-mode .modal-overlay{background:rgba(0,0,0,.35)!important}
-body.light-mode .modal{background:#fff!important}
-body.light-mode .upload-area{background:rgba(29,78,216,.04)!important}
-body.light-mode .control-btn{background:#fff!important;color:#1e293b!important;border-color:#bfc6d0!important}
-body.light-mode .control-btn:hover{background:#f0f4f8!important;color:#0f172a!important}
-body.light-mode .status-banner{border-color:#bfc6d0!important}
-body.light-mode .status-banner.running{background:rgba(4,120,87,.1)!important;border-color:rgba(4,120,87,.3)!important}
-body.light-mode .status-banner.stopped{background:rgba(161,98,7,.1)!important;border-color:rgba(161,98,7,.3)!important}
-body.light-mode .status-banner.not-installed{background:rgba(29,78,216,.1)!important;border-color:rgba(29,78,216,.3)!important}
-body.light-mode .card{background:#fff!important;border-color:#bfc6d0!important}
-body.light-mode .os-badge{background:#fff!important;border-color:#bfc6d0!important}
-body.light-mode .cert-btn-secondary{background:rgba(29,78,216,.08)!important}
-body.light-mode [style*="background:#0c0f1a"],body.light-mode [style*="background:#0a0e1a"],body.light-mode [style*="background:#070a12"],body.light-mode [style*="background: #0c0f1a"],body.light-mode [style*="background: #0a0e1a"],body.light-mode [style*="background: #070a12"]{background:#e8eaef!important;color:#1e293b!important}
-body.light-mode [style*="background:rgba(15,23,42"]{background:#e8eaef!important;color:#1e293b!important;border-color:#bfc6d0!important}
-body.light-mode .header{border-bottom-color:#bfc6d0!important}
-body.light-mode .top-bar{background:linear-gradient(90deg,transparent,#1d4ed8,#0e7490,transparent)!important}
-body.light-mode #theme-toggle-btn{color:var(--text-secondary)}
-body.light-mode #theme-toggle-btn:hover{color:var(--text-primary);background:rgba(0,0,0,.05)}
-body.light-mode .nav-toggle{background:#fff;color:#0f172a;border-color:#bfc6d0}
-body.light-mode .mobile-bar{background:#dde1e8;border-bottom-color:#bfc6d0}
-body.light-mode .nav-scrim.open{background:rgba(0,0,0,.35)}
-</style>
-<script>
-(function(){var t=localStorage.getItem('infra-tak-theme');if(t==='light')document.body.classList.add('light-mode')})();
-function toggleTheme(){var b=document.body;b.classList.toggle('light-mode');var l=b.classList.contains('light-mode');localStorage.setItem('infra-tak-theme',l?'light':'dark');_syncThemeUI()}
-function _syncThemeUI(){var l=document.body.classList.contains('light-mode');var ic=document.getElementById('theme-icon');var lb=document.getElementById('theme-label');if(ic)ic.textContent=l?'dark_mode':'light_mode';if(lb)lb.textContent=l?'Dark Mode':'Light Mode'}
-document.addEventListener('DOMContentLoaded',_syncThemeUI);
-</script>'''
-    # v10.3.0 W8 (GH #63): the hamburger + scrim that open the off-canvas sidebar below
-    # base.html's single 900px breakpoint. Both are display:none on desktop. The glyph is
-    # U+2630 (system font), NOT a Material Symbols ligature — the bundled font is a subset
-    # and an unknown ligature paints as its raw name. No route, no static file.
-    mobile_nav = (
-        '<div class="mobile-bar" id="mobile-bar">'
-        '<button type="button" class="nav-toggle" id="nav-toggle" aria-label="Menu" '
-        'aria-controls="sidebar-nav" aria-expanded="false">&#9776;</button>'
-        f'<span class="mobile-bar-title">infra-TAK<small>v{VERSION}</small></span>'
-        '</div>'
-        '<div class="nav-scrim" id="nav-scrim"></div>'
-        '<script>(function(){var s=document.getElementById("sidebar-nav"),t=document.getElementById("nav-toggle"),'
-        'c=document.getElementById("nav-scrim");if(!s||!t||!c)return;'
-        # W8b: the top bar is sticky under the in-flow banners on a phone, so its bottom edge
-        # moves with scroll; --chrome-top is measured from it when the menu opens/scrolls
-        'var mb=document.getElementById("mobile-bar");'
-        'function ct(){var b=(mb&&getComputedStyle(mb).display!=="none")?Math.max(0,mb.getBoundingClientRect().bottom):0;'
-        'document.documentElement.style.setProperty("--chrome-top",b+"px")}'
-        'ct();window.addEventListener("resize",ct);'
-        'window.addEventListener("scroll",function(){if(s.classList.contains("open"))ct()},{passive:true});'
-        'function set(o){ct();s.classList.toggle("open",o);c.classList.toggle("open",o);t.setAttribute("aria-expanded",o?"true":"false");t.innerHTML=o?"&#10005;":"&#9776;"}'
-        't.addEventListener("click",function(){set(!s.classList.contains("open"))});'
-        'c.addEventListener("click",function(){set(false)});'
-        'document.addEventListener("keydown",function(e){if(e.key==="Escape")set(false)});'
-        '})();</script>'
-    )
-    return (light_mode_block + f'<nav class="sidebar" id="sidebar-nav"{nav_style}>\n  ' + '\n  '.join(parts)
-            + '\n</nav>' + mobile_nav)
+    return _sidebar_shell(parts)
 
 # v10.1.15: the headline CPU number is a 60s rolling average, not a raw sample.
 # psutil.cpu_percent(interval=0.5) polled every 5s is an honest half-second
@@ -9721,6 +10138,10 @@ def _console_password_length_state():
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
+    if request.method == 'GET':
+        _portal_to = _portal_landing_redirect()   # ops #2556: portal off = None
+        if _portal_to is not None:
+            return _portal_to
     if request.method == 'GET' and _apply_authentik_session():
         return redirect(url_for('console_page'))
     logo_url = _login_logo_url()
@@ -9771,6 +10192,10 @@ def logout():
 def index():
     """Landing: login at / (infratak.fqdn); when logged in redirect to console. Authentik headers = auto-login."""
     logo_url = _login_logo_url()
+    if request.method == 'GET':
+        _portal_to = _portal_landing_redirect()   # ops #2556: portal off = None
+        if _portal_to is not None:
+            return _portal_to
     if request.method == 'GET' and _apply_authentik_session():
         return redirect(url_for('console_page'))
     if request.method == 'POST':
@@ -82635,6 +83060,26 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
                     ok = False
                     _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
                          f"regular users may not be able to use MeshRelay's phone setup page")
+
+            # ops #2556: with the user portal on (.config/portal.json), the console's own
+            # Authentik application opens to every signed-in user so a regular user can reach
+            # /portal. Only this one slug, and only this one binding. The console itself stays
+            # admin-only: it checks Authentik's API for every console route (ops #813, #1082)
+            # and a portal person never gets session['authenticated']. With the portal off the
+            # default-deny below binds the admins policy again, so switching it off re-closes
+            # the application at the next converge.
+            if app_slug == 'infratak' and _portal_enabled():
+                try:
+                    for _b in _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']:
+                        if ((_b.get('policy_obj') or {}).get('name') == policy_name):
+                            _api_delete(f'policies/bindings/{_b["pk"]}/')
+                            _log(f"  ✓ {app_name}: removed {policy_name!r}, the user portal is on "
+                                 f"(the console still checks every person)")
+                except Exception as _e:
+                    ok = False
+                    _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
+                         f"regular users may not reach the user portal")
+                continue
 
             # LDAP apps are matched by provider (above), so keep them out of default-deny
             # even when the slug is not the literal 'ldap'.
