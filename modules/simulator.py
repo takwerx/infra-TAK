@@ -1243,6 +1243,17 @@ def register(ctx):
                     or c == SIM_DEFAULT_CHANNEL):
                 return jsonify({'error': f'not a channel that can be fun: {str(c)[:64]!r}'}), 400
         before = _fun_channels(settings)
+        # ops #2399: turning Fun ON for a channel drops the EX- prefix, the EXERCISE label and the
+        # run's typed confirmation, so it needs its own typed confirmation: the channel name(s),
+        # exactly, the same way a run on a real channel does. Turning it OFF, or saving a list that
+        # adds nothing (a box that already has fun channels), needs none.
+        added = sorted(set(want) - set(before))
+        typed = ''
+        if added:
+            typed = str(data.get('confirm_fun') or '').strip()
+            if typed != ', '.join(added):
+                return jsonify({'error': 'turning on Fun channel needs the channel name typed to confirm',
+                                'confirm_required': ', '.join(added)}), 400
         settings['simulator_fun_channels'] = sorted(set(want))
         ctx['save_settings'](settings)
         try:
@@ -1250,7 +1261,8 @@ def register(ctx):
         except RuntimeError as e:
             return jsonify({'error': str(e)}), 500
         after = _fun_channels(settings)
-        _audit(f'fun channels {before} -> {after} (no EX- prefix, no EXERCISE label, no typed confirmation)')
+        _audit(f'fun channels {before} -> {after} (no EX- prefix, no EXERCISE label, no run confirmation; '
+               + (f'turn-on confirmed by typing {typed!r}' if added else 'nothing turned on') + ')')
         return jsonify({'fun': after})
 
     def scenarios_view():

@@ -55,15 +55,34 @@ if [ -z "$CODE" ] || [ "$CODE" = "000" ]; then
     _post http
 fi
 
+# ops #2385: keep a short delivery record so the console can show "alerts not delivered".
+# One line per real attempt: `epoch ok|fail email reason`. HELD and SUPPRESSED are not
+# attempts, so they write nothing. The reason is cut to 80 characters and only the last 50
+# lines are kept. A write error never changes the exit code: alerting stays advisory.
+_DELIV_FILE="${GD_DELIVERY_FILE:-/var/lib/takguard/alert_delivery}"
+_record_delivery() {  # $1 = ok|fail, $2 = short reason
+    local _r
+    _r="$(printf '%s' "${2:-}" | tr '\r\n\t' '   ' | cut -c1-80)"
+    {
+        mkdir -p "$(dirname "$_DELIV_FILE")" 2>/dev/null
+        printf '%s %s email %s\n' "$(date +%s)" "$1" "${_r:-none}" >> "$_DELIV_FILE"
+        if [ "$(wc -l < "$_DELIV_FILE" 2>/dev/null || echo 0)" -gt 60 ]; then
+            tail -n 50 "$_DELIV_FILE" > "${_DELIV_FILE}.tmp" && mv -f "${_DELIV_FILE}.tmp" "$_DELIV_FILE"
+        fi
+    } 2>/dev/null || true
+}
+
 case "$RESP" in
     '') _RC=3
         if [ -z "$CODE" ] || [ "$CODE" = "000" ]; then
             # No HTTP response at all: console down, wrong port, TLS refused.
+            _record_delivery fail "console unreachable on :${CONSOLE_PORT}"
             logger -t guarddog-alert -- \
                 "NOT SENT (console unreachable on :${CONSOLE_PORT}): ${SUBJ}" 2>/dev/null
         else
             # The console answered and returned nothing. The endpoint is not bound to the
             # sender — see v10.1.57 W1. This is a code fault, not an environment fault.
+            _record_delivery fail "console returned HTTP ${CODE} with an empty body"
             logger -t guarddog-alert -- \
                 "NOT SENT (console returned HTTP ${CODE} with an EMPTY BODY on :${CONSOLE_PORT} -- alert endpoint is misrouted, this is a bug): ${SUBJ}" 2>/dev/null
         fi ;;
@@ -79,8 +98,10 @@ case "$RESP" in
         logger -t guarddog-alert -- \
             "SUPPRESSED by console (no recipient configured, or relay declined): ${SUBJ}" 2>/dev/null ;;
     *'"success": true'*|*'"success":true'*)
+        _record_delivery ok "sent"
         logger -t guarddog-alert -- "sent: ${SUBJ}" 2>/dev/null ;;
-    *)  logger -t guarddog-alert -- \
+    *)  _record_delivery fail "console error HTTP ${CODE}: ${RESP}"
+        logger -t guarddog-alert -- \
             "NOT SENT (console error HTTP ${CODE}): ${SUBJ} -- ${RESP}" 2>/dev/null
         _RC=3 ;;
 esac
