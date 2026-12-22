@@ -12613,7 +12613,209 @@ def help_page():
     _relay = settings.get('email_relay') or {}
     return render_template('help.html', settings=settings, version=VERSION, current_ssh_port=current_ssh_port,
                            diag_support_email=DIAG_SUPPORT_EMAIL,
+                           help_ask_visible=_help_ask_enabled(),
                            diag_email_ready=bool(_relay.get('relay_host') and (_relay.get('smtp_user') or _relay.get('smtp_auth') is False)))
+
+
+# ── v10.6.0 (S1–S5, ops #2557): Help → Ask box ───────────────────────────────────────────
+# PLAN-v10.6.0-support-agent. A question is matched (BM25, no model) to a reviewed article in
+# help/articles/*.md; an article may offer read-only box checks (help_checks.py). Every word the
+# customer sees comes from a reviewed article or a check result — nothing is written by a model.
+#
+# HIDDEN until the operator approves every article (ops #2557: "hidden until done"):
+#   HELP_ASK_VISIBLE = False  → no card on /help, all four routes answer 404, nothing is logged.
+# These are fleet constants, never a setting. A test fails if VISIBLE is True while an article
+# is not `reviewed: true`. Flip VISIBLE in the release that un-hides it, nowhere else.
+HELP_ASK_VISIBLE = False
+HELP_ASK_REQUIRE_REVIEWED = True     # False only in a branch trial on a test box (never committed)
+HELP_ASK_RATE_PER_MIN = 10
+_HELP_ASK_DIR = os.path.join(BASE_DIR, 'help', 'articles')
+_HELP_ASK_STATE = {'lib': None, 'tried': False}
+_HELP_ASK_LOCK = threading.Lock()
+_HELP_ASK_REPORT_URL = 'https://github.com/takwerx/infra-TAK/issues/new?'
+
+
+def _help_ask_lib():
+    """(help_ask module, help_checks module, Index) or None. The import is lazy and guarded so a
+    half-finished update (new .py or article files not yet on disk) cannot stop the console or
+    /help from loading: the Ask box just stays away until the files are there."""
+    with _HELP_ASK_LOCK:
+        if _HELP_ASK_STATE['tried']:
+            return _HELP_ASK_STATE['lib']
+        try:
+            import help_ask as _ha
+            import help_checks as _hc
+            arts, _skipped = _ha.load_articles(_HELP_ASK_DIR, log=lambda m: print(f'[help-ask] {m}', flush=True))
+            if HELP_ASK_REQUIRE_REVIEWED:
+                arts = {k: a for k, a in arts.items() if a['reviewed']}
+            _HELP_ASK_STATE['lib'] = (_ha, _hc, _ha.Index(arts)) if arts else None
+        except Exception as e:
+            print(f'[help-ask] not available: {type(e).__name__}', flush=True)
+            _HELP_ASK_STATE['lib'] = None
+        _HELP_ASK_STATE['tried'] = True
+        return _HELP_ASK_STATE['lib']
+
+
+def _help_ask_enabled():
+    """Visible only when the constant says so AND the library loaded. A False constant never
+    touches the library at all."""
+    return bool(HELP_ASK_VISIBLE and _help_ask_lib() is not None)
+
+
+def _help_ask_installed_modules():
+    try:
+        return {k for k, m in detect_modules().items() if (m or {}).get('installed')}
+    except Exception:
+        return set()
+
+
+def _help_ask_rate_ok():
+    """Per-session limit: HELP_ASK_RATE_PER_MIN requests a minute."""
+    now = time.time()
+    hits = [t for t in (session.get('help_ask_t') or []) if now - t < 60]
+    if len(hits) >= HELP_ASK_RATE_PER_MIN:
+        session['help_ask_t'] = hits
+        return False
+    hits.append(now)
+    session['help_ask_t'] = hits
+    return True
+
+
+def _help_report_base_what(settings):
+    """The same `what` skeleton help.html builds for the Report-an-issue link (a test keeps
+    them equal): version, OS and arch only."""
+    plat = ' · '.join(x for x in (settings.get('os_name'), settings.get('arch')) if x)
+    return f"What happened:\n\n\nWhat I expected:\n\n\nConsole: v{VERSION}{' · ' + plat if plat else ''}\n"
+
+
+def _help_ticket_url(settings, question, article_ids):
+    """The existing Report-an-issue link with the question and article ids added. NEVER
+    diagnostics, hostnames or addresses: the URL lands on a public site (PLAN S5)."""
+    ha = _help_ask_lib()[0]
+    what = ha.ticket_what(_help_report_base_what(settings), question, article_ids)
+    return _HELP_ASK_REPORT_URL + urllib.parse.urlencode(
+        {'template': 'bug_report.yml', 'version': 'v' + VERSION, 'what': what})
+
+
+def _help_ask_ctx(settings):
+    """What the checks may see. Each entry wraps an existing read-only helper; help_checks.py
+    imports nothing from this file."""
+    def _tls():
+        out = []
+        fqdn = settings.get('fqdn') or ''
+        hp = _caddy_https_port(settings)
+        pairs = [(f'{pre}.{fqdn}:{hp}', hp, f'{pre}.{fqdn}') for pre in ('infratak', 'tak')] if fqdn else []
+        pairs.append(('8446 (TAK web)', 8446, None))
+        for label, port, sni in pairs:
+            argv = ['openssl', 's_client', '-connect', f'127.0.0.1:{port}'] + (['-servername', sni] if sni else [])
+            raw = _diag_cmd(argv, timeout=8, priv=False, stdin='')
+            m = re.search(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', raw, re.S)
+            if m:
+                out.append((label, _diag_cert_enddate(m.group(0))))
+        return out
+
+    def _disk(path):
+        u = shutil.disk_usage(path)
+        return u.total, u.used
+
+    return {
+        'redact': lambda t: _diag_redact(t, settings),
+        'run': lambda argv, timeout=15: _diag_cmd(argv, timeout=timeout),
+        'tail': _diag_tail,
+        'modules': detect_modules,
+        'disk': _disk,
+        'tls_enddates': _tls,
+        'latest_version': _fetch_latest_tag_name,
+        'version': VERSION,
+        'bootstrap_user': _get_webadmin_defaults(settings)[0],   # the user NAME only, never the password
+        'now': time.time,
+    }
+
+
+def _help_ask_gate():
+    """None when the Ask routes may answer, else the error response. Hidden = 404, as if the
+    routes did not exist."""
+    if not _help_ask_enabled():
+        return jsonify({'error': 'not found'}), 404
+    return None
+
+
+@app.route('/api/help/ask', methods=['POST'])
+@login_required
+def api_help_ask():
+    gate = _help_ask_gate()
+    if gate:
+        return gate
+    if not _help_ask_rate_ok():
+        return jsonify({'error': 'too many questions, wait a minute'}), 429
+    body = request.get_json(silent=True) or {}
+    q = body.get('question')
+    if not isinstance(q, str) or not q.strip():
+        return jsonify({'error': 'type a question'}), 400
+    ha, _hc, index = _help_ask_lib()
+    if len(q) > ha.QUESTION_MAX:
+        return jsonify({'error': f'keep the question under {ha.QUESTION_MAX} characters'}), 400
+    res = ha.match(index, q, _help_ask_installed_modules())
+    top = res['matches'][0] if res['matches'] else None
+    ha.log_event(os.path.join(CONFIG_DIR, 'help-ask.log'), q, top and top['id'], top and top['score'])
+    out = {'none': res['none'], 'matches': res['matches']}
+    if res['none']:
+        out['ticket_url'] = _help_ticket_url(load_settings(), q, [])
+    return jsonify(out)
+
+
+@app.route('/api/help/article/<article_id>')
+@login_required
+def api_help_article(article_id):
+    gate = _help_ask_gate()
+    if gate:
+        return gate
+    ha, hc, index = _help_ask_lib()
+    if not ha.ARTICLE_ID_RE.match(article_id or ''):
+        return jsonify({'error': 'bad article id'}), 400
+    a = index.articles.get(article_id)
+    if a is None or a['audience'] == 'user' or any(m not in _help_ask_installed_modules() for m in a['modules']):
+        return jsonify({'error': 'not found'}), 404
+    checks = [c for c in hc.list_checks() if c['id'] in a['checks']]
+    return jsonify({'id': a['id'], 'title': a['title'], 'html': ha.render_markdown(a['body']), 'checks': checks})
+
+
+@app.route('/api/help/check/<check_id>', methods=['POST'])
+@login_required
+def api_help_check(check_id):
+    gate = _help_ask_gate()
+    if gate:
+        return gate
+    ha, hc, _index = _help_ask_lib()
+    if not ha.ARTICLE_ID_RE.match(check_id or ''):
+        return jsonify({'error': 'bad check id'}), 400
+    if not _help_ask_rate_ok():
+        return jsonify({'error': 'too many requests, wait a minute'}), 429
+    body = request.get_json(silent=True) or {}
+    res = hc.run_check(check_id, body.get('input'), _help_ask_ctx(load_settings()))
+    if not res.get('ok'):
+        return jsonify({'error': res.get('error') or 'failed'}), (404 if res.get('error') == 'unknown check' else 400)
+    return jsonify(res)
+
+
+@app.route('/api/help/feedback', methods=['POST'])
+@login_required
+def api_help_feedback():
+    """Did the article help? Logged as a hash + yes/no. "No" returns the report link."""
+    gate = _help_ask_gate()
+    if gate:
+        return gate
+    ha, _hc, index = _help_ask_lib()
+    body = request.get_json(silent=True) or {}
+    q, aid, helped = body.get('question'), body.get('id'), body.get('helped')
+    if not isinstance(q, str) or not q.strip() or len(q) > ha.QUESTION_MAX \
+            or aid not in index.articles or not isinstance(helped, bool):
+        return jsonify({'error': 'bad request'}), 400
+    ha.log_event(os.path.join(CONFIG_DIR, 'help-ask.log'), q, aid, 0, helped)
+    out = {'ok': True}
+    if not helped:
+        out['ticket_url'] = _help_ticket_url(load_settings(), q, [aid])
+    return jsonify(out)
 
 
 # ── v10.2.1 (W3): Help → Diagnostics ──────────────────────────────────────────
