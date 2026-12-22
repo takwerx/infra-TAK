@@ -23142,7 +23142,8 @@ def connectivity_ddns_configure():
         cfg.update(last_ip=ip, last_success_at=now, last_error=None, fail_count=0, last_outcome='updated')
     else:
         cfg.update(last_error=msg[:200], fail_count=1, last_outcome='failed')
-    _ddns.save(CONFIG_DIR, cfg)
+    with _ddns.LOCK:
+        _ddns.save(CONFIG_DIR, cfg)
     _ddns.log('configure: ' + msg, (cfg['token'],))
     return jsonify({'success': ok, 'message': msg, 'status': _ddns.public_status(cfg)})
 
@@ -23153,7 +23154,8 @@ def connectivity_ddns_disable():
     hidden = _ddns_hidden()
     if hidden:
         return hidden
-    gone = _ddns.delete(CONFIG_DIR)
+    with _ddns.LOCK:
+        gone = _ddns.delete(CONFIG_DIR)
     _ddns.log('disabled: token and config removed' if gone else 'disable FAILED: config file still present')
     return jsonify({'success': gone})
 

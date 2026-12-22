@@ -279,6 +279,23 @@ def test_failure_backs_off_exponentially_and_is_stamped(tmp_path, on):
     assert c['fail_count'] == 0 and c['last_error'] is None and c['next_retry_at'] == 0
 
 
+def test_disable_during_a_tick_is_final(tmp_path, on):
+    """The tick loaded the config, then Disable deleted it. The tick must not write it back."""
+    d = str(tmp_path)
+    ddns.save(d, _cfg())
+    def push_then_disable(cfg, ip):
+        ddns.delete(d)
+        return True, 'ok'
+    assert ddns.step(d, lambda: IP1, push_then_disable, now=1000) == 'updated'
+    assert not os.path.exists(ddns.config_path(d))
+    ddns.save(d, _cfg())
+    def fail_then_disable(cfg, ip):
+        ddns.delete(d)
+        return False, 'x'
+    assert ddns.step(d, lambda: IP1, fail_then_disable, now=1000) == 'failed'
+    assert not os.path.exists(ddns.config_path(d))
+
+
 def test_backoff_is_capped():
     assert ddns._backoff(1) == ddns.BACKOFF_BASE
     assert ddns._backoff(50) == ddns.BACKOFF_MAX

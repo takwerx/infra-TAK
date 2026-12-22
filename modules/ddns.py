@@ -67,7 +67,7 @@ _LABEL_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
 _TOKEN_RE = re.compile(r'^[A-Za-z0-9-]{8,64}$')
 _IPV4_RE = re.compile(r'^\d{1,3}(?:\.\d{1,3}){3}$')
 
-_LOCK = threading.Lock()
+LOCK = threading.Lock()   # the updater holds it for a whole tick; routes take it to save or delete
 _LOG = deque(maxlen=200)
 
 
@@ -108,6 +108,15 @@ def save(config_dir, cfg):
             pass
         raise
     os.chmod(config_path(config_dir), 0o600)
+
+
+def save_if_present(config_dir, cfg):
+    """Save only while the config file still exists. The updater uses this so a Disable that
+    lands during a tick is final: the tick must never write the deleted token back."""
+    if not os.path.exists(config_path(config_dir)):
+        return False
+    save(config_dir, cfg)
+    return True
 
 
 def delete(config_dir):
@@ -262,7 +271,7 @@ def step(config_dir, ip_fn, push_fn=None, now=None):
         return 'hidden'
     now = time.time() if now is None else now
     push_fn = push_fn or push
-    with _LOCK:
+    with LOCK:
         cfg = load(config_dir)
         if not cfg.get('token') or not cfg.get('enabled', True):
             return 'idle'
@@ -281,13 +290,13 @@ def step(config_dir, ip_fn, push_fn=None, now=None):
                  and (now - float(cfg.get('last_success_at') or 0)) < FORCE_INTERVAL)
         if fresh:
             cfg['last_outcome'] = 'unchanged'
-            save(config_dir, cfg)
+            save_if_present(config_dir, cfg)
             return 'unchanged'
         ok, msg = push_fn(cfg, ip)
         if ok:
             cfg.update(last_ip=ip, last_success_at=int(now), last_error=None, fail_count=0,
                        next_retry_at=0, last_outcome='updated')
-            save(config_dir, cfg)
+            save_if_present(config_dir, cfg)
             log(msg, secrets)
             return 'updated'
         return _fail(config_dir, cfg, now, 'failed', msg, secrets)
@@ -297,7 +306,7 @@ def _fail(config_dir, cfg, now, outcome, msg, secrets):
     n = int(cfg.get('fail_count') or 0) + 1
     cfg.update(fail_count=n, last_error=str(msg)[:200], last_outcome=outcome,
                next_retry_at=int(now + _backoff(n)))
-    save(config_dir, cfg)
+    save_if_present(config_dir, cfg)
     log(msg, secrets)
     return outcome
 
