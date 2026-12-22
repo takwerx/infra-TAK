@@ -120942,15 +120942,12 @@ for name, path in (("postgresql.conf", conf), ("pg_hba.conf", hba)):
 if data.startswith("/"):
     for name in ("infratak-db.crt", "infratak-db.key"):
         take(name, os.path.join(data, name), False)
-# read-only listings: they change no rule, so the console's _fw_* helpers (this box only) do not apply
-fw = ""
-for listing in ("ufw status numbered", "firewall-cmd --list-all"):
-    fw = fw or run(listing.split())
-if fw:
-    files["firewall.txt"] = base64.b64encode(fw[:LIMIT].encode()).decode()
+for name, path in (("ufw-user.rules", "/etc/ufw/user.rules"), ("firewalld-public.xml", "/etc/firewalld/zones/public.xml")):
+    take(name, path, False)
 print("INFRATAK-PGCONFIG " + json.dumps({"files": files, "missing": missing}))
 '''
-_S1_PGCONFIG_NAMES = ('postgresql.conf', 'pg_hba.conf', 'infratak-db.crt', 'infratak-db.key', 'firewall.txt')
+_S1_PGCONFIG_NAMES = ('postgresql.conf', 'pg_hba.conf', 'infratak-db.crt', 'infratak-db.key',
+                       'ufw-user.rules', 'firewalld-public.xml')
 
 
 def _stack_s1_pgconfig():

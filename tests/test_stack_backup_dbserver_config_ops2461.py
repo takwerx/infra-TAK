@@ -52,7 +52,7 @@ def _take(*names):
 
 @pytest.fixture
 def server_one(tmp_path):
-    """A fake database server: PostgreSQL's files, and stubs for runuser, ufw."""
+    """A fake database server: PostgreSQL's files, a stub for runuser, and ufw's saved rules."""
     pg, stubs = tmp_path / 'pg', tmp_path / 'bin'
     pg.mkdir()
     stubs.mkdir()
@@ -67,13 +67,13 @@ case "$*" in
   *data_directory*) echo "{pg}" ;;
 esac
 ''')
-    (stubs / 'ufw').write_text('#!/bin/sh\necho "Status: active"\necho "[ 1] 5432/tcp ALLOW IN 10.0.0.2"\n')
+    (pg / 'user.rules').write_text('-A ufw-user-input -p tcp --dport 5432 -s 10.0.0.2 -j ACCEPT\n')
     for f in stubs.iterdir():
         f.chmod(0o755)
     return pg, stubs
 
 
-def _reader(stubs, target=('s1', ''), user='root', answer=None):
+def _reader(stubs, target=('s1', ''), user='root', answer=None, rules='/nonexistent'):
     """The real _stack_s1_pgconfig. SSH is replaced by a local shell that sees the stubs first."""
     sent = []
 
@@ -83,6 +83,7 @@ def _reader(stubs, target=('s1', ''), user='root', answer=None):
             return answer
         argv = shlex.split(cmd)
         assert argv[:3] == ['/usr/bin/python3', '-I', '-c']
+        argv[3] = argv[3].replace('/etc/ufw/user.rules', str(rules)).replace('/etc/firewalld', '/nonexistent')
         r = subprocess.run([sys.executable] + argv[1:], capture_output=True, text=True, timeout=60,
                            env={'PATH': f'{stubs}:/usr/bin:/bin'})
         return r.returncode == 0, 'login banner\n' + r.stdout.strip()
@@ -95,11 +96,11 @@ def _reader(stubs, target=('s1', ''), user='root', answer=None):
 
 
 def test_reads_the_config_the_tls_files_and_the_firewall(server_one):
-    files, missing = _reader(server_one[1])['_stack_s1_pgconfig']()
+    files, missing = _reader(server_one[1], rules=server_one[0] / 'user.rules')['_stack_s1_pgconfig']()
     assert missing == []
     assert files['postgresql.conf'] == b'ssl = on\n' and files['infratak-db.key'] == KEY
-    assert b'5432/tcp' in files['firewall.txt'] and set(files) == {
-        'postgresql.conf', 'pg_hba.conf', 'infratak-db.crt', 'infratak-db.key', 'firewall.txt'}
+    assert b'5432' in files['ufw-user.rules'] and set(files) == {
+        'postgresql.conf', 'pg_hba.conf', 'infratak-db.crt', 'infratak-db.key', 'ufw-user.rules'}
 
 
 def test_a_link_is_never_followed(server_one, tmp_path):
