@@ -1,0 +1,5 @@
+# Two false alarms, each one exact finding: commit, file, rule, line. Both lines only compare text with the
+# header words of an encrypted key file; no key is on them. The commit is already pushed, so a
+# `gitleaks:allow` comment on the line cannot reach it. Never add a real key here: rotate it.
+14a19d34db5adb78a90610cd831c40891b08b85a:app.py:private-key:129645
+14a19d34db5adb78a90610cd831c40891b08b85a:tests/test_ca_rotation_bridge_ops2460.py:private-key:355
