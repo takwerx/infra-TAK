@@ -6991,7 +6991,7 @@ def render_portal_sidebar(links, active_path, takwerx_logo_url=None):
         '<span class="nav-icon material-symbols-outlined">lock</span>Sign out</button>'
         '<script>document.getElementById("portal-signout").addEventListener("click",function(){'
         'fetch("/logout",{method:"POST",credentials:"same-origin"}).finally(function(){'
-        'location.href="%s"})})</script>' % AK_FORWARD_AUTH_SIGNOUT)
+        'location.href="' + html.escape(AK_FORWARD_AUTH_SIGNOUT, quote=True) + '"})})</script>')
     return _sidebar_shell(parts, show_version=False)
 
 

@@ -667,3 +667,22 @@ def test_header_guard_copy_matches_apply_authentik_session():
         for t in tokens:
             assert t in src, (name, t)
         assert src.count('hmac.compare_digest(') == 2, name
+
+
+def test_portal_sidebar_really_renders():
+    """The page tests stub render_template, so this calls the real sidebar code once. It once
+    died on a stray % in a style string (width:100%) that met a % format."""
+    import html as _html
+    ns = {'html': _html, 'VERSION': 'test',
+          'AK_FORWARD_AUTH_SIGNOUT': 'https://auth.example.com/flows/-/default/invalidation/?a=1&b=2'}
+    for name in ('_sidebar_shell', 'render_portal_sidebar'):
+        src = _func(name)
+        assert src, name
+        exec(src, ns)
+    links = [{'key': 'cloudtak', 'label': 'CloudTAK <b>', 'url': 'https://cloudtak.example.com',
+              'icon': 'maps_home_work'}]
+    out = ns['render_portal_sidebar'](links, '/portal')
+    assert 'User portal' in out and 'Sign out' in out and 'CloudTAK &lt;b&gt;' in out
+    assert 'href="/console' not in out and '/settings' not in out and 'vtest' not in out
+    assert 'a=1&amp;b=2' in out        # the sign-out address is escaped, not raw
+    assert 'rel="noopener noreferrer"' in out
