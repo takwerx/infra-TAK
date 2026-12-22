@@ -449,6 +449,12 @@ REFUSED_KEYTOOL = {
     'exportcert': ['keytool', '-exportcert', '-alias', 'x', '-keystore', JKS, '-file', '/tmp/x'],
     'java-option': ['keytool', '-list', '-J-Djava.security.manager=x', '-keystore', JKS],
     'java-option-joined': ['keytool', '-list', '-keystore', JKS, '-J-javaagent:/tmp/a.jar'],
+    # The Java launcher takes `-J...` wherever it stands, also where a value is expected.
+    'java-option-as-alias': ['keytool', '-list', '-alias', '-J-javaagent:/tmp/a.jar', '-keystore', JKS],
+    'java-option-as-keystore': ['keytool', '-list', '-keystore', '-J-Dx=y'],
+    'java-option-as-file': ['keytool', '-import', '-file', '-J-Dx=y', '-keystore', JKS, '-alias', 'a'],
+    'java-option-as-password': ['keytool', '-list', '-keystore', JKS, '-storepass', '-J-Dx=y'],
+    'java-option-as-store-type': ['keytool', '-list', '-keystore', JKS, '-storetype', '-J-Dx=y'],
     'provider-path': ['keytool', '-list', '-keystore', JKS, '-providerpath', '/tmp/p.jar'],
     'provider-class': ['keytool', '-list', '-keystore', JKS, '-providerclass', 'Evil'],
     'provider-name': ['keytool', '-list', '-keystore', JKS, '-providername', 'Evil'],
@@ -562,3 +568,107 @@ def test_self_heal_log_line_says_what_the_leaf_compare_gave(tmp_path, keystore, 
     line = [m for m in logs if 'lacks 1 certificate(s) of the stored chain' in m]
     assert len(line) == 1 and f'({want})' in line[0], logs
     assert not any('error' in m for m in logs), logs
+
+
+# ══ 7. the unit of the daily job: a start time limit ═════════════════════════════════
+
+UNIT = '/etc/systemd/system/takserver-cert-renewal.service'
+UNIT_OLD = {
+    'native': ("[Unit]\nDescription=TAK Server Let's Encrypt Certificate Renewal\nAfter=network.target\n\n"
+               f"[Service]\nType=oneshot\nExecStart={NEW}\n"),
+    'docker': ('[Unit]\nDescription=TAK Server LE Cert Renewal (container)\n'
+               f'After=network.target docker.service\n\n[Service]\nType=oneshot\nExecStart={NEW}\n'),
+}
+UNIT_LEFT = {
+    'operator-limit': UNIT_OLD['native'].replace('Type=oneshot\n', 'Type=oneshot\nTimeoutStartSec=30min\n'),
+    'operator-limit-spaces': UNIT_OLD['native'] + 'TimeoutStartSec = infinity\n',
+    'no-oneshot-line': UNIT_OLD['native'].replace('Type=oneshot\n', 'Type=simple\n'),
+    'empty': '',
+}
+
+
+def _unit_box(text, verify_ok=True):
+    """The start-up step for the unit, with a unit file that holds `text` (None: no file)."""
+    box = types.SimpleNamespace(text=text, writes=[], log=[], cmds=[])
+
+    def read(p):
+        assert p == UNIT
+        return box.text if verify_ok or not box.writes else 'garbled'
+
+    def write(p, content, *a, **kw):
+        assert p == UNIT and not a and not kw
+        box.writes.append(content)
+        box.text = content
+
+    def run(cmd, **kw):
+        box.cmds.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+
+    box.ns = {'os': types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: box.text is not None)),
+              're': re, 'subprocess': types.SimpleNamespace(run=run), '_read_priv': read, '_write_priv': write,
+              '_sudo_wrap': lambda c: ['sudo'] + c, 'LE_RENEW_UNIT': UNIT,
+              'print': lambda *a, **k: box.log.append(' '.join(str(x) for x in a))}
+    for name in ('LE_RENEW_UNIT_LIMIT', '_le_renew_unit_with_limit', '_startup_le_renewal_unit_limit'):
+        exec(compile(base._top(name), f'app.py:{name}', 'exec'), box.ns)
+    box.step = box.ns['_startup_le_renewal_unit_limit']
+    return box
+
+
+def test_unit_of_a_new_install_has_a_start_time_limit():
+    """Proof test (unit). Both installs (native, Docker) write the limit, and it is above
+    the time limits of the script (3 x 130 s, Docker 2 x 130 s + 310 s) plus a slow restart."""
+    limit = _unit_box(None).ns['LE_RENEW_UNIT_LIMIT']
+    assert re.fullmatch(r'TimeoutStartSec=\d+\n', limit)
+    assert 780 <= int(limit.split('=')[1]) <= 1800
+    assert APP.count('{LE_RENEW_UNIT_LIMIT}ExecStart={LE_RENEW_SCRIPT}') == 2
+    assert 'Type=oneshot\nExecStart={LE_RENEW_SCRIPT}' not in APP
+    assert "Type=oneshot\\n'\n               f'ExecStart={LE_RENEW_SCRIPT}" not in APP
+
+
+@pytest.mark.parametrize('mode', sorted(UNIT_OLD))
+def test_start_up_gives_an_installed_unit_the_limit(mode):
+    """Proof test (unit, a box that has the job). One write, the limit after `Type=oneshot`,
+    systemd reads the unit again; the second start changes nothing."""
+    box = _unit_box(UNIT_OLD[mode])
+    box.step()
+    want = UNIT_OLD[mode].replace('Type=oneshot\n', 'Type=oneshot\nTimeoutStartSec=900\n')
+    assert box.writes == [want] and box.text == want
+    assert box.cmds == [['sudo', 'systemctl', 'daemon-reload']]
+    assert len(box.log) == 1 and 'start time limit' in box.log[0]
+    box.step()
+    assert box.writes == [want] and len(box.cmds) == 1 and len(box.log) == 1
+
+
+@pytest.mark.parametrize('case', sorted(UNIT_LEFT))
+def test_start_up_leaves_a_unit_it_does_not_know(case):
+    """An operator's own limit, or a unit that is not ours: no write, no line."""
+    box = _unit_box(UNIT_LEFT[case])
+    box.step()
+    assert box.writes == [] and box.cmds == [] and box.log == []
+
+
+def test_start_up_does_nothing_on_a_box_with_no_unit():
+    box = _unit_box(None)
+    box.ns['_read_priv'] = None  # not called
+    box.step()
+    assert box.writes == [] and box.cmds == [] and box.log == []
+
+
+def test_start_up_reports_a_unit_write_that_did_not_verify():
+    box = _unit_box(UNIT_OLD['native'], verify_ok=False)
+    box.step()
+    assert len(box.log) == 1 and 'did not verify' in box.log[0] and box.cmds == []
+
+
+def test_unit_step_never_stops_the_console():
+    box = _unit_box(UNIT_OLD['native'])
+
+    def broken(p):
+        raise OSError('disk')
+    box.ns['_read_priv'] = broken
+    box.step()
+    assert len(box.log) == 1 and 'non-fatal' in box.log[0] and box.writes == []
+    # In app.py the call has its own try: a missing name cannot stop the steps after it.
+    call = '            _startup_le_renewal_unit_limit()         # ops #2541\n'
+    before = APP[:APP.index(call)].rstrip().splitlines()[-1]
+    assert before.strip() == 'try:'

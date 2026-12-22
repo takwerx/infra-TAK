@@ -3680,6 +3680,10 @@ def _check_tak_keytool(args):
     """Allow only the keytool sub-commands and options the console sends as `tak`."""
     if not args or args[0] not in _TAK_KEYTOOL_CMDS:
         raise Denied(f'runuser: keytool sub-command not allowed as tak: {(args[0] if args else "")[:40]!r}')
+    # The Java launcher takes a word that starts with -J as a JVM option wherever it stands,
+    # also in the place of an option's value.
+    if any(a.startswith('-J') for a in args):
+        raise Denied('runuser: keytool JVM option (-J...) not allowed as tak')
     i = 1
     while i < len(args):
         a = args[i]

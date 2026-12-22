@@ -51923,7 +51923,7 @@ log "TAK keystore refreshed and container restarted."
         _le_renew_write(renewal)
         svc = ('[Unit]\nDescription=TAK Server LE Cert Renewal (container)\n'
                'After=network.target docker.service\n\n[Service]\nType=oneshot\n'
-               f'ExecStart={LE_RENEW_SCRIPT}\n')
+               f'{LE_RENEW_UNIT_LIMIT}ExecStart={LE_RENEW_SCRIPT}\n')
         timer = ('[Unit]\nDescription=TAK Server Certificate Renewal Timer\n'
                  'Requires=takserver-cert-renewal.service\n\n[Timer]\nOnCalendar=daily\n'
                  'Persistent=true\n\n[Install]\nWantedBy=timers.target\n')
@@ -52324,6 +52324,41 @@ def _startup_le_renewal_tighter():
         print(f'Startup migration: LE renewal tighter file handling error (non-fatal): {_e}', flush=True)
 
 
+# ops #2541: the unit of the daily job has a start time limit. A `oneshot` unit has none by
+# default, so a run that never ends would hold every later run. A real run takes seconds;
+# the time limits in the script plus a slow TAK Server restart stay below this.
+LE_RENEW_UNIT_LIMIT = 'TimeoutStartSec=900\n'
+
+
+def _le_renew_unit_with_limit(unit):
+    """The unit text with the start time limit after its `Type=oneshot` line. A text that
+    has a TimeoutStartSec (ours or an operator's), or no such line, comes back as it is."""
+    if not unit or re.search(r'(?m)^[ \t]*TimeoutStartSec[ \t]*=', unit):
+        return unit
+    return re.sub(r'(?m)^Type=oneshot[ \t]*\n', lambda m: m.group(0) + LE_RENEW_UNIT_LIMIT, unit, count=1)
+
+
+def _startup_le_renewal_unit_limit():
+    """ops #2541: give an existing box's renewal unit the start time limit. Idempotent and
+    non-fatal: a unit that has a limit, or a text this step does not know, stays as it is."""
+    try:
+        if not os.path.exists(LE_RENEW_UNIT):
+            return
+        unit = _read_priv(LE_RENEW_UNIT) or ''
+        out = _le_renew_unit_with_limit(unit)
+        if out == unit:
+            return
+        _write_priv(LE_RENEW_UNIT, out)
+        if (_read_priv(LE_RENEW_UNIT) or '') != out:
+            print('Startup migration: ⚠ LE renewal unit: the time limit change did not verify', flush=True)
+            return
+        subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']),
+                       capture_output=True, text=True, timeout=30)
+        print('Startup migration: LE renewal unit updated — start time limit', flush=True)
+    except Exception as _e:
+        print(f'Startup migration: LE renewal unit time limit error (non-fatal): {_e}', flush=True)
+
+
 def _le_renew_write(content):
     """Write LE_RENEW_SCRIPT root 0700. An empty 0700 file first: a new file is created
     0644 and only then chmod'd, and the script holds the keystore password."""
@@ -52616,7 +52651,7 @@ After=network.target
 
 [Service]
 Type=oneshot
-ExecStart={LE_RENEW_SCRIPT}
+{LE_RENEW_UNIT_LIMIT}ExecStart={LE_RENEW_SCRIPT}
 '''
     timer = '''[Unit]
 Description=TAK Server Certificate Renewal Timer
@@ -148155,6 +148190,10 @@ def _startup_migrations():
             _startup_le_renewal_tighter()            # ops #2541
         except Exception as _lr_tt_err:
             print(f"Startup migration: LE renewal tighter file handling error (non-fatal): {_lr_tt_err}", flush=True)
+        try:
+            _startup_le_renewal_unit_limit()         # ops #2541
+        except Exception as _lr_ul_err:
+            print(f"Startup migration: LE renewal unit time limit error (non-fatal): {_lr_ul_err}", flush=True)
 
         # v10.1.67: and revive a box the OLD script already emptied — healing the script
         # does nothing for a keystore that is already gone, and those boxes are down hard.
