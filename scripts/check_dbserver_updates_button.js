@@ -73,7 +73,7 @@ check("the card Reboot button is never hidden", !/id="dbs-card-reboot-btn"[^>]*s
 
 // 2. The modal, driven.
 const NAMES = [
-  "_osupApi", "_osupEsc", "_osupApplyMode", "osupOpenPreflight", "dbsOpenUpdates", "osupLoadPreflight",
+  "_osupAckList", "_osupRenderRollback", "_osupApi", "_osupEsc", "_osupApplyMode", "osupOpenPreflight", "dbsOpenUpdates", "osupLoadPreflight",
   "_osupSetStartEnabled", "_dbsRenderUpdatesView", "_osupRenderPreflight", "_dbsRenderActions", "dbsOpenReboot",
 ];
 const labels = (scripts.match(/var _OSUP_LABELS=\{[^\n]*\};/) || [""])[0];
@@ -96,7 +96,7 @@ async function open(openFn, preflight) {
     console,
   };
   vm.createContext(sandbox);
-  vm.runInContext(source + "\n_osupUpdatesOnly=false;_dbsRebootMode=false;", sandbox);
+  vm.runInContext(source + "\n_osupUpdatesOnly=false;_dbsRebootMode=false;_osupAckOpts=null;", sandbox);
   vm.runInContext(openFn, sandbox);
   await new Promise((r) => setTimeout(r, 0));
   return dom.els;
@@ -195,7 +195,7 @@ const shown = (e) => e && e.style.display && e.style.display !== "none";
     };
     vm.createContext(sb);
     const more = ["_dbsRenderResult", "_dbsHostLabel"].map(fn).join("\n");
-    vm.runInContext(source + "\n" + more + "\nvar _DBS_TITLE={};_osupUpdatesOnly=false;_dbsRebootMode=false;", sb);
+    vm.runInContext(source + "\n" + more + "\nvar _DBS_TITLE={};_osupUpdatesOnly=false;_dbsRebootMode=false;_osupAckOpts=null;", sb);
     vm.runInContext("_dbsRenderResult(" + JSON.stringify(d) + ")", sb);
     const nx = dom.els["dbs-result-next"];
     // the button's own handler: whatever the render set, else the inline one written in the page
