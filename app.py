@@ -116243,7 +116243,13 @@ def takserver_security_config_post():
     validity_days = _tak_issued_validity(validity_days)
     new_content = re.sub(r'(<TAKServerCAConfig[^>]*validityDays=")\d+(")', rf'\g<1>{validity_days}\g<2>', content, count=1)
     if new_content == content:
-        return jsonify({'error': 'No change applied'}), 400
+        # ops #2561: nothing to write, so no restart. Say why instead of a red "No change applied".
+        if validity_days < asked:
+            note = f'Already at the cap ({validity_days} days, what the intermediate CA has left). Nothing changed.'
+        else:
+            note = f'Already set to {validity_days} days. Nothing changed.'
+        return jsonify({'success': True, 'unchanged': True, 'validity_days': validity_days,
+                        'cap_days': _tak_issued_validity_cap(), 'message': note})
     try:
         _write_priv(coreconfig_path, new_content)  # v10.0.5 non-root: broker write (literal `sudo tee` bypassed the broker)
     except Exception as e:
