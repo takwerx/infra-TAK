@@ -155,7 +155,8 @@ def test_a_missing_token_fails_with_the_page_links_and_an_expired_token_is_told_
     # different failure from "not set": one request to the notes repo says which, in plain words, before the checkout.
     assert 'api.github.com/repos/takwerx/infra-TAK-notes' in run_body
     assert 'expired' in run_body
-    assert run_body.count('exit 1') == 2
+    # missing token, refused/unseen token, and "GitHub gave no usable answer after 3 tries" (ops #2550)
+    assert run_body.count('exit 1') == 4
 
 
 def test_the_token_is_sent_only_to_the_notes_repo_and_never_stays_in_the_checkout():
@@ -164,3 +165,136 @@ def test_the_token_is_sent_only_to_the_notes_repo_and_never_stays_in_the_checkou
     assert 'echo "$SCANNERS_READ_TOKEN"' not in job and 'echo $SCANNERS_READ_TOKEN' not in job
     co = next(s for s in _steps(job) if 'repository: takwerx/infra-TAK-notes' in s)
     assert 'persist-credentials: false' in co
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# ops #2550: the token probe ran the real step text against a stub curl.
+# On Mon Dec 21, 2026 two dev runs went red because GitHub answered HTTP 503 once, and the step said the token had "probably
+# expired". A 5xx or a network error says nothing about the token: ask again (3 tries), and say "expired" only for 401/403.
+# These tests run the real `run:` body of the guard step with a fake `curl` (answers read from a file, one per call) and a fake
+# `sleep` (no waiting), so they fail on the old one-shot probe and pass on the retrying one.
+# ---------------------------------------------------------------------------------------------------------------------------
+import os
+import subprocess
+import textwrap
+
+_FAKE_TOKEN = 'ghp_FAKE_TEST_TOKEN_NOT_REAL'
+
+
+def _guard_script():
+    guard = next(s for s in _steps(_job('scanners')) if 'run:' in s and 'secrets.SCANNERS_READ_TOKEN' in s)
+    body = guard.split('run: |\n', 1)[1]
+    return textwrap.dedent(body)
+
+
+def _run_guard(tmp_path, answers, token=_FAKE_TOKEN):
+    """Run the guard step. `answers` is the list of HTTP codes the fake curl prints, one per call (the last repeats)."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    answers_file = tmp_path / 'answers'
+    answers_file.write_text('\n'.join(answers) + '\n')
+    calls_file = tmp_path / 'calls'
+    sleeps_file = tmp_path / 'sleeps'
+    curl = bin_dir / 'curl'
+    curl.write_text(textwrap.dedent(f'''\
+        #!/bin/bash
+        echo x >> {calls_file}
+        n=$(wc -l < {calls_file})
+        total=$(wc -l < {answers_file})
+        [ "$n" -gt "$total" ] && n=$total
+        sed -n "${{n}}p" {answers_file}
+        '''))
+    sleep = bin_dir / 'sleep'
+    sleep.write_text(f'#!/bin/bash\necho "$1" >> {sleeps_file}\n')
+    for f in (curl, sleep):
+        f.chmod(0o755)
+    script = tmp_path / 'guard.sh'
+    script.write_text('set -e\n' + _guard_script())
+    env = {
+        'PATH': f'{bin_dir}:/usr/bin:/bin',
+        'GITHUB_REPOSITORY': 'takwerx/infra-TAK',
+        'SCANNERS_READ_TOKEN': token,
+    }
+    # Run it the way GitHub does: bash -e {0}, one process, no inherited environment but the three variables.
+    r = subprocess.run(['/bin/bash', '-e', str(script)], env=env, capture_output=True, text=True, timeout=60)
+    calls = calls_file.read_text().count('x') if calls_file.exists() else 0
+    sleeps = sleeps_file.read_text().split() if sleeps_file.exists() else []
+    return r.returncode, r.stdout + r.stderr, calls, sleeps
+
+
+def test_a_github_503_then_ok_passes_after_a_retry(tmp_path):
+    """The Dec 21 failure: 503 must not stop the job when GitHub answers 200 on the next try."""
+    rc, out, calls, sleeps = _run_guard(tmp_path, ['503', '503', '200'])
+    assert rc == 0, out
+    assert calls == 3
+    assert 'expired' not in out
+    assert len(sleeps) == 2, 'a short wait between tries'
+
+
+def test_three_github_5xx_answers_fail_and_do_not_blame_the_token(tmp_path):
+    rc, out, calls, _ = _run_guard(tmp_path, ['503'])
+    assert rc == 1
+    assert calls == 3, 'exactly 3 tries'
+    assert 'expired' not in out
+    assert 'not the token' in out and 'Re-run' in out
+    assert '503' in out
+
+
+def test_a_network_error_is_retried_like_a_5xx(tmp_path):
+    """curl prints 000 when it cannot connect or times out."""
+    rc, out, calls, _ = _run_guard(tmp_path, ['000', '502', '200'])
+    assert rc == 0, out
+    assert calls == 3
+
+
+def test_429_is_retried(tmp_path):
+    rc, out, calls, _ = _run_guard(tmp_path, ['429', '200'])
+    assert rc == 0, out
+    assert calls == 2
+
+
+def test_401_and_403_say_expired_and_are_not_retried(tmp_path):
+    for code in ('401', '403'):
+        d = tmp_path / code
+        d.mkdir()
+        rc, out, calls, sleeps = _run_guard(d, [code, '200'])
+        assert rc == 1
+        assert calls == 1 and sleeps == [], f'HTTP {code} is an answer about the token: no retry'
+        assert 'expired' in out and f'HTTP {code}' in out
+        assert 'personal-access-tokens/new' in out
+
+
+def test_404_means_the_token_cannot_see_the_notes_repo_and_is_not_retried(tmp_path):
+    rc, out, calls, sleeps = _run_guard(tmp_path, ['404', '200'])
+    assert rc == 1
+    assert calls == 1 and sleeps == []
+    assert 'another repo' in out and 'expired' not in out
+
+
+def test_a_good_token_costs_one_call_and_no_wait(tmp_path):
+    rc, out, calls, sleeps = _run_guard(tmp_path, ['200'])
+    assert rc == 0, out
+    assert calls == 1 and sleeps == []
+
+
+def test_a_missing_token_still_fails_without_asking_github(tmp_path):
+    rc, out, calls, _ = _run_guard(tmp_path, ['200'], token='')
+    assert rc == 1
+    assert calls == 0
+    assert 'is not set' in out and 'settings/secrets/actions' in out
+
+
+def test_the_probe_never_prints_the_token(tmp_path):
+    for answers in (['200'], ['503'], ['401'], ['404']):
+        d = tmp_path / answers[0]
+        d.mkdir()
+        _, out, _, _ = _run_guard(d, answers)
+        assert _FAKE_TOKEN not in out
+
+
+def test_every_wait_and_request_is_bounded():
+    """A hung GitHub must not hold the job: the request has a timeout and the waits are short."""
+    run_body = _guard_script()
+    assert '--max-time' in run_body and '--connect-timeout' in run_body
+    waits = re.findall(r'sleep \$\(\(attempt \* (\d+)\)\)', run_body)
+    assert waits and all(int(w) <= 10 for w in waits)
