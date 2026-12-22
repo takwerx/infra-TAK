@@ -60,7 +60,8 @@ def _src(name):
     if n is None:
         # Only the new helper may be absent (the code before the fix): the tests then fail on
         # the message, not in the loader. Any other missing name is a real error.
-        assert name in ('_cloudtak_marketplace_owner_of_api_files', '_CT_REPLAY_V1_FILE_RE'), f'{name} not found in app.py'
+        assert name in ('_cloudtak_marketplace_owner_of_api_files', '_CT_REPLAY_V1_FILE_RE',
+                        '_cloudtak_replay_v1_steps', '_cloudtak_replay_marketplace_dir'), f'{name} not found in app.py'
         return ''
     return ast.get_source_segment(APP, n)
 
@@ -70,7 +71,8 @@ def _ns():
               '_CT_MODULE_MISSING_RE', '_CT_REPLAY_V1_FILE_RE')
     funcs = ('_cloudtak_api_plugin_missing_packages', '_cloudtak_api_plugin_preflight',
              '_cloudtak_plugins_dir', '_cloudtak_lint_files_from_plugins',
-             '_cloudtak_marketplace_owner_of_api_files')
+             '_cloudtak_marketplace_owner_of_api_files',
+             '_cloudtak_replay_v1_steps', '_cloudtak_replay_marketplace_dir')
     src = '\n\n'.join(_src(n) for n in consts + funcs)
     ns = {'os': os, 're': re, 'json': json, 'subprocess': subprocess, 'shlex': shlex}
     exec(compile(src, 'app.py', 'exec'), ns)
