@@ -78284,6 +78284,13 @@ def nodered_uninstall():
             deploy_cfg['deployed'] = False
             settings['nodered_deployment'] = _normalize_module_deployment_config(deploy_cfg)
             save_settings(settings)
+            # ops #2548: the Skydio video block holds a Skydio token; it goes with the feed.
+            try:
+                _sk_st, _sk_msg = _mediamtx_converge_skydio_video()
+                if _sk_st in ('changed', 'failed'):
+                    steps.append('MediaMTX: ' + _sk_msg)
+            except Exception:
+                pass
         nodered_deploy_log.clear()
         nodered_deploy_status.update({'running': False, 'complete': False, 'error': False})
         if settings.get('fqdn'):
@@ -138437,6 +138444,139 @@ def _mediamtx_converge_simulator_publish(log=None, password='', path_re=''):
     else:
         _log("  ✓ MediaMTX: Simulator publish access removed (the Simulator is not on this box)")
     return True
+
+
+# ops #2548: Skydio live video through the standalone MediaMTX. Node-RED's Skydio feed puts an
+# `rtsp://viewer:pass@<stream name>:8554/skydio_<serial>_<color|thermal>` link in the CoT. This
+# MediaMTX answers that name by pulling `rtsps://<token id>:<token secret>@stream.skydio.com:322/
+# <serial>/<color|thermal>` from Skydio, on demand, with ONE regex path (MediaMTX fills $G1 and $G2
+# from the path name). Two blocks, each found again by its marker line, as for the entries above:
+#   * a viewer user: `read` only, `path` limited to the Skydio names, hashed password
+#   * the path itself
+# No MediaMTX API user, no new listener, no new open port: viewers use RTSP 8554 as before.
+# Docs: https://apidocs.skydio.com/reference/rtsp-streaming.md (rtsps on 322, digest auth, the
+# token needs Live Streaming read access).
+# The Skydio token is in this file in plain text (the `source` URL has to carry it). The file is
+# 0640 and the same file already holds the other logins. The token is never logged or returned.
+_MTX_SKYDIO_USER_MARK = ('# infra-TAK: Skydio video viewer, read only, Skydio stream names only (ops #2548)')
+_MTX_SKYDIO_PATH_MARK = ('  # infra-TAK: Skydio live video, pulled on demand from stream.skydio.com (ops #2548)')
+_MTX_SKYDIO_PATH_KEY = "'~^skydio_([A-Za-z0-9-]+)_(color|thermal)$'"
+_MTX_SKYDIO_USER_PATH = "~^skydio_[A-Za-z0-9-]+_(color|thermal)$"
+_MTX_SKYDIO_SECRET_RE = re.compile(r'[\x21-\x7e]{4,200}')        # printable, no space; written percent-encoded
+_MTX_SKYDIO_VIEWER_RE = re.compile(r'[A-Za-z0-9._~-]{1,64}')
+_MTX_SKYDIO_VIEWER_PASS_RE = re.compile(r'[A-Za-z0-9._~-]{8,128}')
+_MTX_SKYDIO_LOCK = threading.Lock()
+
+
+def _mediamtx_skydio_video_patch(text, token_id='', token_secret='', viewer_user='', viewer_pass=''):
+    """Return mediamtx.yml text with the Skydio video blocks set (removed when any value is
+    missing or malformed: never a half block, never an open entry). Only the blocks under our
+    marker lines are touched. No top-level `authInternalUsers:` list or no block-style `paths:`
+    -> text unchanged (the operator's own layout is never rewritten)."""
+    out = re.sub(r'(?m)^' + re.escape(_MTX_SKYDIO_USER_MARK) + r'\n- user: [^\n]*\n  pass: [^\n]*\n'
+                 r'  ips: \[[^\]\n]*\]\n  permissions:\n  - action: read\n    path: [^\n]*\n(?![ \t]+\S)', '', text)
+    out = re.sub(r'(?m)^' + re.escape(_MTX_SKYDIO_USER_MARK) + r'[ \t]*\n', '', out)
+    out = re.sub(r'(?m)^' + re.escape(_MTX_SKYDIO_PATH_MARK) + r'\n  [^\n ][^\n]*:\n(?:    [^\n]*\n)+', '', out)
+    out = re.sub(r'(?m)^' + re.escape(_MTX_SKYDIO_PATH_MARK) + r'[ \t]*\n', '', out)
+    if not (_MTX_SKYDIO_SECRET_RE.fullmatch(token_id or '') and _MTX_SKYDIO_SECRET_RE.fullmatch(token_secret or '')
+            and _MTX_SKYDIO_VIEWER_RE.fullmatch(viewer_user or '')
+            and _MTX_SKYDIO_VIEWER_PASS_RE.fullmatch(viewer_pass or '')):
+        return out
+    m_p = re.search(r'(?m)^paths:[ \t]*(?:#[^\n]*)?\n', out)
+    if not m_p:
+        return text
+    src = 'rtsps://%s:%s@stream.skydio.com:322/$G1/$G2' % (
+        urllib.parse.quote(token_id, safe=''), urllib.parse.quote(token_secret, safe=''))
+    out = (out[:m_p.end()] + _MTX_SKYDIO_PATH_MARK + '\n  ' + _MTX_SKYDIO_PATH_KEY + ':\n'
+           '    source: ' + src + '\n    sourceOnDemand: yes\n'
+           '    sourceOnDemandStartTimeout: 15s\n    sourceOnDemandCloseAfter: 30s\n' + out[m_p.end():])
+    m_u = re.search(r'(?m)^authInternalUsers:[ \t]*(?:#[^\n]*)?\n(?=(?:[ \t]*(?:#[^\n]*)?\n)*- )', out)
+    if not m_u:
+        return text
+    pass_hash = 'sha256:' + _b64.b64encode(hashlib.sha256(viewer_pass.encode()).digest()).decode()
+    return (out[:m_u.end()] + _MTX_SKYDIO_USER_MARK + '\n- user: ' + viewer_user + '\n  pass: ' + pass_hash + '\n'
+            "  ips: []\n  permissions:\n  - action: read\n    path: '" + _MTX_SKYDIO_USER_PATH + "'\n"
+            + out[m_u.end():])
+
+
+def _mediamtx_converge_skydio_video(token_id='', token_secret='', viewer_user='', viewer_pass='', log=None):
+    """ops #2548: write (or, with no values, remove) the Skydio video blocks in the local
+    MediaMTX config. Returns (status, message); status is `changed`, `unchanged`, `skipped` or
+    `failed`. The old file is kept (mode 0600, it can hold a token); MediaMTX restarts only when
+    the file changed and it was running, and when it is not active afterwards the old text goes
+    back. Never logs or returns a secret. Never raises."""
+    _log = log or (lambda m: print(m, flush=True))
+    cfg_path = '/usr/local/etc/mediamtx.yml'
+    try:
+        if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
+            return 'skipped', 'MediaMTX is not installed on this box'
+        if _get_module_deployment_config(load_settings(), 'mediamtx_deployment').get('target_mode') == 'remote':
+            return 'skipped', 'MediaMTX runs on a remote host; this version writes the Skydio video block on this box only'
+        cur = _read_own_or_priv(cfg_path)
+        patched = _mediamtx_skydio_video_patch(cur, token_id, token_secret, viewer_user, viewer_pass)
+        if patched == cur:
+            if token_id and not (_MTX_SKYDIO_PATH_MARK in cur):
+                return 'failed', 'mediamtx.yml has no block-style `paths:` or `authInternalUsers:` list, so nothing was written'
+            return 'unchanged', 'MediaMTX already has this setting'
+        _write_priv(cfg_path + '.bak-skydio', cur, perm=0o600)
+        _write_priv(cfg_path, patched)
+        _mediamtx_chown_yml(cfg_path)
+        back = _read_own_or_priv(cfg_path)
+        if back != patched:
+            _write_priv(cfg_path, cur)
+            _mediamtx_chown_yml(cfg_path)
+            return 'failed', 'mediamtx.yml could not be written; left as it was'
+        st = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
+                            capture_output=True, text=True, timeout=15)
+        if (st.stdout or '').strip() != 'inactive':
+            subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True, timeout=60)
+            if not _mediamtx_active_for(10):
+                _write_priv(cfg_path, cur)
+                _mediamtx_chown_yml(cfg_path)
+                time.sleep(12)          # systemd start-limit-hit after back-to-back restarts (ops #1861)
+                subprocess.run(_sudo_wrap(['systemctl', 'reset-failed', 'mediamtx']), capture_output=True, timeout=15)
+                subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True, timeout=60)
+                _log('  ✗ MediaMTX did not start with the Skydio video block; the old file is back')
+                return 'failed', 'MediaMTX did not start with the Skydio video block; the old file is back'
+        _log('  ✓ MediaMTX: Skydio video %s' % ('on' if token_id else 'removed'))
+        return 'changed', 'Skydio video is %s in MediaMTX' % ('on' if token_id else 'off')
+    except Exception as e:
+        return 'failed', 'Skydio video block failed: %s' % type(e).__name__
+
+
+@app.route('/api/mediamtx/skydio-video', methods=['POST'])
+@login_required
+def mediamtx_skydio_video_api():
+    """ops #2548: {enable: true, token_id, token_secret, viewer_user, viewer_pass} writes the
+    Skydio video blocks into the local MediaMTX; {enable: false} removes them. Answers with the
+    stream name and RTSP port clients use for the link (never a secret)."""
+    body = request.get_json(silent=True) or {}
+    enable = body.get('enable') is True
+    vals = {k: body.get(k) if isinstance(body.get(k), str) else '' for k in
+            ('token_id', 'token_secret', 'viewer_user', 'viewer_pass')}
+    if enable:
+        if not _MTX_SKYDIO_SECRET_RE.fullmatch(vals['token_id']) or not _MTX_SKYDIO_SECRET_RE.fullmatch(vals['token_secret']):
+            return jsonify({'error': 'Give the Skydio API token id and token secret (4 to 200 printable characters, no spaces).'}), 400
+        if not _MTX_SKYDIO_VIEWER_RE.fullmatch(vals['viewer_user']):
+            return jsonify({'error': 'Viewer user: 1 to 64 characters, letters, digits and . _ ~ - only.'}), 400
+        if not _MTX_SKYDIO_VIEWER_PASS_RE.fullmatch(vals['viewer_pass']):
+            return jsonify({'error': 'Viewer password: 8 to 128 characters, letters, digits and . _ ~ - only.'}), 400
+    else:
+        vals = {k: '' for k in vals}
+    if not _MTX_SKYDIO_LOCK.acquire(blocking=False):
+        return jsonify({'error': 'A Skydio video change is already running.'}), 409
+    try:
+        status, msg = _mediamtx_converge_skydio_video(vals['token_id'], vals['token_secret'],
+                                                      vals['viewer_user'], vals['viewer_pass'])
+    finally:
+        _MTX_SKYDIO_LOCK.release()
+    if status == 'skipped':
+        return jsonify({'error': msg}), 409
+    if status == 'failed':
+        return jsonify({'error': msg}), 500
+    settings = load_settings()
+    return jsonify({'ok': True, 'status': status, 'message': msg,
+                    'video_host': _get_service_domain(settings, 'mediamtx') or '', 'rtsp_port': 8554})
 
 
 def _startup_converge_mediamtx_moq():
