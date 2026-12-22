@@ -675,10 +675,13 @@ def test_portal_sidebar_really_renders():
     import html as _html
     ns = {'html': _html, 'VERSION': 'test',
           'AK_FORWARD_AUTH_SIGNOUT': 'https://auth.example.com/flows/-/default/invalidation/?a=1&b=2'}
+    exec(_assign('_PORTAL_ICON_SPANS'), ns)
     for name in ('_sidebar_shell', 'render_portal_sidebar'):
         src = _func(name)
         assert src, name
         exec(src, ns)
+    # every whitelisted link has a literal icon span (icon names are never built, ops #2286)
+    assert {i for _m, _s, _l, i in pu.PORTAL_LINKS} <= set(ns['_PORTAL_ICON_SPANS'])
     links = [{'key': 'cloudtak', 'label': 'CloudTAK <b>', 'url': 'https://cloudtak.example.com',
               'icon': 'maps_home_work'}]
     out = ns['render_portal_sidebar'](links, '/portal')
@@ -686,3 +689,4 @@ def test_portal_sidebar_really_renders():
     assert 'href="/console' not in out and '/settings' not in out and 'vtest' not in out
     assert 'a=1&amp;b=2' in out        # the sign-out address is escaped, not raw
     assert 'rel="noopener noreferrer"' in out
+    assert '>maps_home_work</span>' in out      # the icon of the link is drawn

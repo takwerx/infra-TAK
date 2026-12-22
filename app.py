@@ -6964,6 +6964,16 @@ def _portal_links():
         installed, lambda svc: _pub_url(_get_service_domain(settings, svc), settings))
 
 
+_PORTAL_ICON_SPANS = {
+    'group': '<span class="nav-icon material-symbols-outlined">group</span>',
+    'maps_home_work': '<span class="nav-icon material-symbols-outlined">maps_home_work</span>',
+    'visibility': '<span class="nav-icon material-symbols-outlined">visibility</span>',
+    'flightsmode': '<span class="nav-icon material-symbols-outlined">flightsmode</span>',
+    'shield': '<span class="nav-icon material-symbols-outlined">shield</span>',
+    'https': '<span class="nav-icon material-symbols-outlined">https</span>',
+}
+
+
 def render_portal_sidebar(links, active_path, takwerx_logo_url=None):
     """The sidebar a regular user sees: Home, the whitelisted links, theme, sign out. No
     update bar, no version, no admin link. Same chrome as the admin sidebar (_sidebar_shell)."""
@@ -6976,10 +6986,10 @@ def render_portal_sidebar(links, active_path, takwerx_logo_url=None):
              '<a href="/portal" class="nav-item%s"><span class="nav-icon material-symbols-outlined">dashboard</span>Home</a>'
              % (' active' if active == 'portal' else '')]
     for lk in links:
+        # Icon names stay literal words in the source (ops #2286): look the markup up, never build it.
         parts.append(
-            '<a href="%s" class="nav-item" target="_blank" rel="noopener noreferrer">'
-            '<span class="nav-icon material-symbols-outlined">%s</span>%s</a>'
-            % (html.escape(lk['url']), html.escape(lk['icon']), html.escape(lk['label'])))
+            '<a href="%s" class="nav-item" target="_blank" rel="noopener noreferrer">%s%s</a>'
+            % (html.escape(lk['url']), _PORTAL_ICON_SPANS.get(lk['icon'], ''), html.escape(lk['label'])))
     parts.append(
         '<button type="button" onclick="toggleTheme()" class="nav-item" id="theme-toggle-btn" '
         'style="border:none;background:none;width:100%;cursor:pointer;font-family:inherit;font-size:13px;font-weight:500;text-align:left">'
