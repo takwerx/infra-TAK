@@ -38913,9 +38913,14 @@ def _marketplace_plugin_items(unknown, now=None):
         if not tgt_v and not tgt_s:
             continue
         name = re.sub(r'[^\w .,()+&/-]+', ' ', names.get(pid) or pid).strip()[:60] or pid
+        inst_l, tgt_l = (f'v{inst_v}' if inst_v else inst_s) or '(unknown)', f'v{tgt_v}' if tgt_v else tgt_s
+        if inst_l == tgt_l:
+            # ops #2563: a plugin can publish new code and keep its version number (CrossTAK did).
+            # "v0.1.0 → v0.1.0" reads like no update, so show the commit, the part that did change.
+            inst_l += f' ({inst_s})' if inst_s else ''
+            tgt_l += f' ({tgt_s})' if tgt_s and tgt_s != inst_s else ' (newer build)'
         item = {'key': f'marketplace:{pid}', 'label': f'CloudTAK plugin “{name}”',
-                'installed': (f'v{inst_v}' if inst_v else inst_s) or '(unknown)',
-                'target': f'v{tgt_v}' if tgt_v else tgt_s,
+                'installed': inst_l, 'target': tgt_l,
                 'identity': tgt_v or tgt_s, 'how': _MARKETPLACE_HOW}
         known = ['Fixes ' + k for k in _known_security_fixed_by(f'plugin:{pid}', inst_v, tgt_v)]
         if known:
