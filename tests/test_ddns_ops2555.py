@@ -385,16 +385,16 @@ def _call(routes, path):
 
 
 ALL = ['/api/connectivity/ddns/status', '/api/connectivity/ddns/test', '/api/connectivity/ddns/configure',
-       '/api/connectivity/ddns/disable', '/api/connectivity/ddns/log']
+       '/api/connectivity/ddns/disable', '/api/connectivity/ddns/log', '/api/connectivity/ddns/router-steps']
 
 
-def test_five_routes_exist_in_app_py():
-    found = sorted(set(re.findall(r"@app\.route\('(/api/connectivity/ddns/[a-z]+)'", APP)))
+def test_every_route_exists_in_app_py():
+    found = sorted(set(re.findall(r"@app\.route\('(/api/connectivity/ddns/[a-z-]+)'", APP)))
     assert found == sorted(ALL)
 
 
 def test_every_ddns_route_is_login_required_in_app_py():
-    for m in re.finditer(r"@app\.route\('(/api/connectivity/ddns/[a-z]+)'[^\n]*\n(@[^\n]*\n)*def ", APP):
+    for m in re.finditer(r"@app\.route\('(/api/connectivity/ddns/[a-z-]+)'[^\n]*\n(@[^\n]*\n)*def ", APP):
         assert '@login_required' in m.group(0), m.group(1)
 
 

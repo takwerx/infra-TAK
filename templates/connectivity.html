@@ -230,6 +230,7 @@ textarea.form-input{resize:vertical}
       <span id="ddns-msg" style="font-size:12px;color:var(--text-dim)"></span>
     </div>
     <div id="ddns-state" style="font-size:12px;color:var(--text-secondary)"></div>
+    <div id="ddns-router" style="display:none;margin-top:16px;font-size:13px;line-height:1.6;color:var(--text-secondary)"></div>
   </div>
 
   <div class="card" id="reach-card">
@@ -1059,6 +1060,7 @@ async function addWifi(){
 }
 setInterval(function(){ if(document.getElementById('anchor-card').style.display !== 'none'){ refreshAnchorStatus(); } }, 5000);
 // ops #2555: Dynamic DNS card. Shown only when the server answers 200 (it answers 404 while hidden).
+var ddnsRouterAsked = false;
 async function refreshDdns(){
   var card = document.getElementById('ddns-card');
   try{
@@ -1066,6 +1068,7 @@ async function refreshDdns(){
     if(!r.ok){ card.style.display = 'none'; return; }
     var d = await r.json();
     card.style.display = '';
+    if(!ddnsRouterAsked){ ddnsRouterAsked = true; refreshDdnsRouter(); }
     document.getElementById('ddns-off-btn').style.display = d.configured ? '' : 'none';
     var st = document.getElementById('ddns-state');
     if(!d.configured){ st.textContent = 'Not set up.'; return; }
@@ -1088,6 +1091,53 @@ async function ddnsAct(what){
     if(d.success && what !== 'test'){ document.getElementById('ddns-token').value = ''; }
   }catch(e){ msg.textContent = 'Failed: ' + e; }
   refreshDdns();
+}
+// W4a: the router steps. Everything goes in as text (textContent), never as HTML.
+async function refreshDdnsRouter(){
+  var box = document.getElementById('ddns-router');
+  try{
+    var r = await fetch('/api/connectivity/ddns/router-steps');
+    if(!r.ok){ box.style.display = 'none'; return; }
+    ddnsRenderRouter(box, await r.json());
+  }catch(e){ box.style.display = 'none'; }
+}
+function ddnsRenderRouter(box, d){
+  function add(parent, tag, text, css){
+    var n = document.createElement(tag);
+    if(text) n.textContent = text;
+    if(css) n.style.cssText = css;
+    parent.appendChild(n); return n;
+  }
+  box.textContent = '';
+  if(d.cloud){ box.style.display = 'none'; return; }   // a cloud box has a cloud firewall, not a router
+  var rt = d.router;
+  add(box, 'div', 'Set up your router', 'font-weight:600;color:var(--text-primary);margin-bottom:6px');
+  add(box, 'div', rt ? 'This looks like a router from ' + rt.name + '. Menus can differ by model.'
+                     : 'We could not tell which router this is, so the steps are general.');
+  var ol = add(box, 'ol', '', 'margin:8px 0 12px 18px;padding:0');
+  var li = add(ol, 'li', '');
+  if(d.gateway){
+    add(li, 'span', 'Open your router: ');
+    var a = add(li, 'a', 'http://' + d.gateway, 'color:var(--accent)');
+    a.href = 'http://' + d.gateway; a.target = '_blank'; a.rel = 'noopener noreferrer';
+  } else { li.textContent = 'Open your router\u2019s admin page.'; }
+  add(ol, 'li', 'First, reserve this box\u2019s address' + (d.lan_ip ? ' (' + d.lan_ip + ')' : '') + '. '
+    + (rt ? 'Usually under ' + rt.reserve + '.' : 'Look for DHCP reservation or static lease.')
+    + ' Without this the address can change weeks later and every forward stops working, with no warning.');
+  add(ol, 'li', 'Then add one port forward for each row below. '
+    + (rt ? 'Usually under ' + rt.forward + '.' : 'Look for Port Forwarding or Virtual Server.')
+    + ' Never use \u201cDMZ host\u201d instead: it opens every port.');
+  add(ol, 'li', 'Last, press Verify Reachability on this page. It cannot check UDP rows.');
+  if(!d.lan_ip) add(box, 'div', 'We could not tell which LAN address the router uses for this box. Pick it under Reaching This Box.', 'color:var(--yellow);margin-bottom:8px');
+  var wrap = add(box, 'div', '', 'overflow-x:auto');
+  var tb = add(wrap, 'table', '', 'border-collapse:collapse;font-size:12px;min-width:420px');
+  function row(cells, tag){
+    var tr = add(tb, 'tr', '');
+    cells.forEach(function(c){ add(tr, tag, c, 'text-align:left;padding:5px 14px 5px 0;border-bottom:1px solid var(--border);user-select:text'); });
+  }
+  row(['Protocol', 'External port', 'Forward to', 'What it is for'], 'th');
+  (d.rows || []).forEach(function(x){ row([x.proto, x.port, x.target || 'this box, port ' + x.port, x.label], 'td'); });
+  box.style.display = '';
 }
 refreshDdns();
 // On landing, surface an already-configured relay without needing to Run Detection.

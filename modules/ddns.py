@@ -366,6 +366,92 @@ def check_drift(config_dir, ip_fn, alert_fn, resolver=None, now=None):
         return 'alert-failed'
 
 
+# ── W4a: the port-forward step, spelled out for this router ─────────────────
+# (pattern, name, reservation path, forward path). The pattern reads the `Server` header and page title of the
+# router's own web page. Menus move between firmware versions, so the card says "usually". A router that is not
+# here gets the general words: never a wrong guess. First match wins, so the narrow names come first.
+_ROUTERS = (
+    (r'\bedgeos\b|\bedgerouter\b', 'Ubiquiti EdgeRouter', 'Services > DHCP Server > View Leases > Map Static IP', 'Firewall/NAT > Port Forwarding'),
+    (r'\bunifi\b', 'Ubiquiti UniFi', 'Client Devices > this box > Settings > Fixed IP Address', 'Settings > Port Forwarding (search the settings for it)'),
+    (r'\bnetgear\b', 'Netgear', 'Advanced > Setup > LAN Setup > Address Reservation', 'Advanced > Advanced Setup > Port Forwarding / Port Triggering'),
+    (r'\basus\b|\brt-a[cx]\d', 'ASUS', 'LAN > DHCP Server > Manual Assignment', 'WAN > Virtual Server / Port Forwarding'),
+    (r'\btp-link\b|\barcher\b', 'TP-Link', 'Advanced > Network > DHCP Server > Address Reservation', 'Advanced > NAT Forwarding > Port Forwarding (older models: Virtual Servers)'),
+    (r'\blinksys\b', 'Linksys', 'Connectivity > Local Network > DHCP Reservations', 'Security > Apps and Gaming > Single Port Forwarding'),
+    (r'\bpfsense\b', 'pfSense', 'Services > DHCP Server > Static Mappings', 'Firewall > NAT > Port Forward'),
+    (r'\bopnsense\b', 'OPNsense', 'Services > the DHCP server you use > Reservations', 'Firewall > NAT > Port Forward'),
+    (r'\brouteros\b|\bmikrotik\b', 'MikroTik', 'IP > DHCP Server > Leases > Make Static', 'IP > Firewall > NAT (dst-nat rules)'),
+    (r'\bopenwrt\b|\bluci\b', 'OpenWrt', 'Network > DHCP and DNS > Static Leases', 'Network > Firewall > Port Forwards'),
+    (r'fritz!box', 'FRITZ!Box', 'Home Network > Network > this box > Always assign the same IPv4 address', 'Internet > Permit Access > Port Sharing'),
+)
+
+
+def match_router(fingerprint):
+    """{'name', 'reserve', 'forward'} for a router we know, else None. Only our own text comes back: the header
+    and the title are written by another device and are never shown."""
+    fp = fingerprint if isinstance(fingerprint, dict) else {}
+    text = ('%s %s' % (fp.get('title') or '', fp.get('server') or ''))[:400].lower()
+    for pattern, name, reserve, forward in _ROUTERS:
+        if re.search(pattern, text):
+            return {'name': name, 'reserve': reserve, 'forward': forward}
+    return None
+
+
+def lan_ip(local):
+    """The address of this box that the router sees: on the interface that holds the default route, in the
+    router's own subnet when there are several. '' when that is not certain."""
+    local = local if isinstance(local, dict) else {}
+    mine = [i for i in local.get('interfaces') or [] if i.get('iface') == local.get('gateway_iface')]
+    for i in mine:
+        try:
+            if ipaddress.ip_address(local.get('gateway')) in ipaddress.ip_network(
+                    '%s/%s' % (i['ip'], i['prefix']), strict=False):
+                return i['ip']
+        except (KeyError, TypeError, ValueError):
+            continue
+    return mine[0].get('ip') or '' if len(mine) == 1 else ''
+
+
+# Ports the reachability check cannot probe (UDP), by the TCP port that shows the same module is deployed.
+_ALSO_UDP = {8189: None, 8190: None}
+_UDP_WITH = {
+    8322: ('8890', 'Video SRT (MediaMTX)'),
+    8555: ('8890', 'Video SRT (TAK Video Restreamer)'),
+    18554: ('18890', 'CloudTAK video SRT'),
+}
+
+
+def forward_rows(ports, box_ip):
+    """One row per forward to type into the router, from the console's own list of (port, label, required)."""
+    rows, seen = [], set()
+
+    def add(port, proto, label):
+        if (port, proto) not in seen:
+            seen.add((port, proto))
+            rows.append({'port': port, 'proto': proto, 'label': label,
+                         'target': '%s:%s' % (box_ip, port) if box_ip else ''})
+    for port, label, _required in ports:
+        add(str(port), 'TCP + UDP' if port in _ALSO_UDP else 'TCP', label)
+        if port in _UDP_WITH:
+            add(_UDP_WITH[port][0], 'UDP', _UDP_WITH[port][1])
+        if port == 8448:
+            add('3479', 'TCP + UDP', 'EUD Remote Assist: control')
+            add('50000-50050', 'UDP', 'EUD Remote Assist: screen video')
+    return rows
+
+
+def router_steps(local, fingerprint, ports):
+    """What the card shows: the router, this box's LAN address and the exact forwards. The admin link is offered
+    only for a private address, so a box on a cloud network never links to somebody else's machine."""
+    local = local if isinstance(local, dict) else {}
+    try:
+        gw = ipaddress.ip_address(local.get('gateway') or '')
+        gateway = str(gw) if gw.version == 4 and gw.is_private and not gw.is_loopback else ''
+    except ValueError:
+        gateway = ''
+    box = lan_ip(local)
+    return {'gateway': gateway, 'lan_ip': box, 'router': match_router(fingerprint), 'rows': forward_rows(ports, box)}
+
+
 def run_loop(config_dir, ip_fn, sleep=time.sleep, keep_going=lambda: True, alert_fn=None):
     """The body of the `ddns-updater` thread. A tick error never ends the loop."""
     sleep(START_DELAY)

@@ -23162,6 +23162,23 @@ def connectivity_ddns_disable():
     return jsonify({'success': gone})
 
 
+@app.route('/api/connectivity/ddns/router-steps')
+@login_required
+def connectivity_ddns_router_steps():
+    """W4a: which router this is, this box's LAN address, and the forwards to type. Read only."""
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+
+    def quiet(*_a, **_k):
+        return None
+    local = _conn_local_network(quiet)
+    fp = _conn_gateway_fingerprint(local.get('gateway', ''), quiet) if local.get('gateway') else {}
+    out = _ddns.router_steps(local, fp, _conn_verify_ports(load_settings()))
+    out['cloud'] = bool(_conn_is_cloud())
+    return jsonify(out)
+
+
 @app.route('/api/connectivity/ddns/log')
 @login_required
 def connectivity_ddns_log():
