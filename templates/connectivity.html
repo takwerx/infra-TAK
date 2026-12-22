@@ -210,6 +210,28 @@ textarea.form-input{resize:vertical}
     <div id="verify-vantage" style="margin-top:12px;font-size:11px;color:var(--text-dim)"></div>
   </div>
 
+  <!-- ops #2555: Dynamic DNS. HIDDEN UNTIL EVERY PHASE IS DONE: this card stays display:none
+       unless GET /api/connectivity/ddns/status answers 200, and the server answers 404 until the
+       module is released. Nothing here is visible to a user before then. -->
+  <div class="card" id="ddns-card" style="display:none">
+    <div class="card-title">Dynamic DNS</div>
+    <p style="font-size:13px;color:var(--text-secondary);margin-bottom:14px">
+      Give this box a name that follows its public IP. Make a free name at DuckDNS, paste the name
+      and your token here, press <b>Test</b>, then <b>Save</b>. This box updates the name when its IP changes.
+    </p>
+    <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:10px">
+      <input id="ddns-host" type="text" placeholder="myname or myname.duckdns.org" autocomplete="off" style="min-width:240px">
+      <input id="ddns-token" type="password" placeholder="DuckDNS token" autocomplete="new-password" style="min-width:240px">
+    </div>
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px">
+      <button class="btn" id="ddns-test-btn" onclick="ddnsAct('test')">Test</button>
+      <button class="btn btn-primary" id="ddns-save-btn" onclick="ddnsAct('configure')">Save</button>
+      <button class="btn" id="ddns-off-btn" onclick="ddnsAct('disable')" style="display:none">Disable and remove token</button>
+      <span id="ddns-msg" style="font-size:12px;color:var(--text-dim)"></span>
+    </div>
+    <div id="ddns-state" style="font-size:12px;color:var(--text-secondary)"></div>
+  </div>
+
   <div class="card" id="reach-card">
     <div class="card-title">Reaching This Box</div>
     <div style="font-size:12px;color:var(--text-secondary);margin-bottom:14px">
@@ -1036,6 +1058,38 @@ async function addWifi(){
   btn.disabled = false; btn.textContent = 'Add Network';
 }
 setInterval(function(){ if(document.getElementById('anchor-card').style.display !== 'none'){ refreshAnchorStatus(); } }, 5000);
+// ops #2555: Dynamic DNS card. Shown only when the server answers 200 (it answers 404 while hidden).
+async function refreshDdns(){
+  var card = document.getElementById('ddns-card');
+  try{
+    var r = await fetch('/api/connectivity/ddns/status');
+    if(!r.ok){ card.style.display = 'none'; return; }
+    var d = await r.json();
+    card.style.display = '';
+    document.getElementById('ddns-off-btn').style.display = d.configured ? '' : 'none';
+    var st = document.getElementById('ddns-state');
+    if(!d.configured){ st.textContent = 'Not set up.'; return; }
+    var bits = [d.hostname + ' \u2192 ' + (d.resolves_to || 'no answer yet')];
+    if(d.last_ip){ bits.push('last sent ' + d.last_ip); }
+    if(d.last_error){ bits.push('last error: ' + d.last_error); }
+    st.textContent = bits.join(' \u00b7 ');
+  }catch(e){ card.style.display = 'none'; }
+}
+async function ddnsAct(what){
+  var msg = document.getElementById('ddns-msg');
+  msg.textContent = 'Working\u2026';
+  var body = {provider: 'duckdns', hostname: document.getElementById('ddns-host').value,
+              token: document.getElementById('ddns-token').value};
+  try{
+    var r = await fetch('/api/connectivity/ddns/' + what, {method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    var d = await r.json();
+    msg.textContent = d.message || d.error || (d.success ? 'Done.' : 'Failed.');
+    if(d.success && what !== 'test'){ document.getElementById('ddns-token').value = ''; }
+  }catch(e){ msg.textContent = 'Failed: ' + e; }
+  refreshDdns();
+}
+refreshDdns();
 // On landing, surface an already-configured relay without needing to Run Detection.
 refreshAnchorStatus();
 refreshWifiSaved();

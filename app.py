@@ -99,6 +99,7 @@ import modules as mod_registry
 from modules import atlas_access as _atlas_access
 from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branch
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
+from modules import ddns as _ddns   # ops #2555: Dynamic DNS (hidden until every phase is done)
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
@@ -23055,6 +23056,122 @@ def connectivity_verify_status_api():
     st = _connectivity_verify_status
     return jsonify({'running': st.get('running', False), 'complete': st.get('complete', False),
                     'error': st.get('error', ''), 'result': st.get('result')})
+
+
+# ── Dynamic DNS (ops #2555, PLAN-v10.6.0-ddns W1-W3) ───────────────────────────
+# Thin routes over modules/ddns.py. HIDDEN UNTIL DONE: while ddns.UI_ENABLED is False every
+# route answers 404 and the updater thread does nothing. The token is never returned.
+def _ddns_hidden():
+    """A 404 response while the module is hidden, else None."""
+    if not _ddns.enabled():
+        return jsonify({'error': 'Not found'}), 404
+    return None
+
+
+def _ddns_current_public_ip():
+    """Public IPv4 of this box: cloud metadata first (existing helper), then an echo service."""
+    try:
+        ip, _src = _detect_cloud_public_ip()
+        if ip and _ddns.is_public_ipv4(ip):
+            return ip
+    except Exception:
+        pass
+    return _ddns.public_ip_echo()
+
+
+@app.route('/api/connectivity/ddns/status')
+@login_required
+def connectivity_ddns_status():
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    cfg = _ddns.load(CONFIG_DIR)
+    out = _ddns.public_status(cfg)
+    out['providers'] = {k: v['name'] for k, v in _ddns.PROVIDERS.items()}
+    if cfg.get('hostname'):
+        out['resolves_to'] = _ddns.resolve(cfg['hostname'])
+    return jsonify(out)
+
+
+def _ddns_cfg_from_request(existing):
+    """(cfg, error) from the posted JSON. A blank token keeps the saved one."""
+    data = request.get_json(silent=True) or {}
+    provider = str(data.get('provider') or _ddns.DEFAULT_PROVIDER)
+    label, full = _ddns.normalize_hostname(provider, data.get('hostname'))
+    if not label:
+        return None, full
+    token = str(data.get('token') or '').strip()
+    if not token and existing.get('provider', provider) == provider:
+        token = existing.get('token') or ''
+    if not _ddns.valid_token(token):
+        return None, 'Enter the token from your DuckDNS page.'
+    cfg = dict(existing)
+    cfg.update(provider=provider, hostname=full, token=token, enabled=True)
+    return cfg, None
+
+
+@app.route('/api/connectivity/ddns/test', methods=['POST'])
+@login_required
+def connectivity_ddns_test():
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    cfg, err = _ddns_cfg_from_request(_ddns.load(CONFIG_DIR))
+    if err:
+        return jsonify({'success': False, 'error': err}), 400
+    ip = _ddns_current_public_ip()
+    ok, msg = _ddns.push(cfg, ip)
+    _ddns.log('test: ' + msg, (cfg['token'],))
+    return jsonify({'success': ok, 'message': msg, 'ip': ip})
+
+
+@app.route('/api/connectivity/ddns/configure', methods=['POST'])
+@login_required
+def connectivity_ddns_configure():
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    cfg, err = _ddns_cfg_from_request(_ddns.load(CONFIG_DIR))
+    if err:
+        return jsonify({'success': False, 'error': err}), 400
+    ip = _ddns_current_public_ip()
+    ok, msg = _ddns.push(cfg, ip)
+    now = int(time.time())
+    cfg.update(last_check_at=now, next_retry_at=0)
+    if ok:
+        cfg.update(last_ip=ip, last_success_at=now, last_error=None, fail_count=0, last_outcome='updated')
+    else:
+        cfg.update(last_error=msg[:200], fail_count=1, last_outcome='failed')
+    _ddns.save(CONFIG_DIR, cfg)
+    _ddns.log('configure: ' + msg, (cfg['token'],))
+    return jsonify({'success': ok, 'message': msg, 'status': _ddns.public_status(cfg)})
+
+
+@app.route('/api/connectivity/ddns/disable', methods=['POST'])
+@login_required
+def connectivity_ddns_disable():
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    gone = _ddns.delete(CONFIG_DIR)
+    _ddns.log('disabled: token and config removed' if gone else 'disable FAILED: config file still present')
+    return jsonify({'success': gone})
+
+
+@app.route('/api/connectivity/ddns/log')
+@login_required
+def connectivity_ddns_log():
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    return jsonify({'entries': _ddns.log_entries()})
+
+
+def _ddns_scheduler():
+    """In-process DDNS updater (a daemon thread named ddns-updater). Modeled on
+    _tak_snapshot_scheduler: waits first, reads the config live each tick, never ends on error.
+    modules/ddns.step() does nothing while the module is hidden."""
+    _ddns.run_loop(CONFIG_DIR, _ddns_current_public_ip)
 
 
 # ── Leg 6 — WIFI JOIN (tell the box its next network, from the browser) ────────
@@ -152345,6 +152462,12 @@ try:
     _threading_snap.Thread(target=_tak_snapshot_scheduler, daemon=True, name='tak-snapshot-scheduler').start()
 except Exception as _e:
     print(f"[startup] failed to start snapshot scheduler (non-fatal): {_e}", flush=True)
+
+# ops #2555: DDNS updater. Idle while the module is hidden or not configured.
+try:
+    threading.Thread(target=_ddns_scheduler, daemon=True, name='ddns-updater').start()
+except Exception as _e:
+    print(f"[startup] failed to start DDNS updater (non-fatal): {_e}", flush=True)
 
 # v10.1.13: heal a CloudTAK api crash-loop caused by corrupt icon rows. CloudTAK
 # regenerates iconset spritesheets at startup from base64 PNG rows in the postgis
