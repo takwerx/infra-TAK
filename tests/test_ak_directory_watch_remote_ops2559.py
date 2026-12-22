@@ -85,7 +85,8 @@ class Box:
 
 def snapshot_fn(box):
     ns = {
-        'subprocess': types.SimpleNamespace(run=box.local_run, TimeoutExpired=subprocess.TimeoutExpired),
+        'subprocess': types.SimpleNamespace(run=box.local_run, TimeoutExpired=subprocess.TimeoutExpired,
+                                            DEVNULL=subprocess.DEVNULL),
         'json': json,
         'shlex': shlex,
         '_sudo_wrap': lambda c: list(c),
