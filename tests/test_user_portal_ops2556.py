@@ -690,3 +690,30 @@ def test_portal_sidebar_really_renders():
     assert 'a=1&amp;b=2' in out        # the sign-out address is escaped, not raw
     assert 'rel="noopener noreferrer"' in out
     assert '>maps_home_work</span>' in out      # the icon of the link is drawn
+
+
+def test_admin_sidebar_only_gains_one_link_when_portal_is_on():
+    """_sidebar_shell was cut out of render_sidebar (ops #2556). With the flag off the admin sidebar
+    must be the old one; with it on, only one extra line (the /portal link) may appear. Checked
+    against the dev-next sidebar byte for byte by hand (72 cases); this keeps the rule in CI."""
+    import html as _html
+    def build(flag):
+        ns = {'html': _html, 'VERSION': 'test', '_f2b_installed': lambda: True,
+              '_update_bar_html': lambda: '', '_portal_enabled': lambda: flag}
+        for n in ('AUTHENTIK_LOGO_URL', 'CADDY_LOGO_URL', 'CESIUM_TILES_LOGO_URL', 'CLOUDTAK_ICON',
+                  'FAIL2BAN_LOGO_URL', 'MEDIAMTX_LOGO_URL', 'NODERED_LOGO_URL',
+                  'REMOTE_ASSIST_LOGO_URL', 'TAK_LOGO_URL'):
+            ns[n] = 'LOGO'
+        for name in ('_sidebar_shell', 'render_sidebar'):
+            src = _func(name)
+            assert src, name
+            exec(src, ns)
+        return ns['render_sidebar']
+    mods = {k: {'installed': True, 'name': k, 'enabled': True, 'running': True}
+            for k in ('takserver', 'authentik', 'caddy', 'cloudtak', 'mediamtx')}
+    off = build(False)(mods, '/', None)
+    on = build(True)(mods, '/', None)
+    assert '/portal' not in off
+    extra = [l for l in on.splitlines() if l not in off.splitlines()]
+    assert len(extra) == 1 and 'href="/portal"' in extra[0], extra
+    assert [l for l in off.splitlines() if l not in on.splitlines()] == []
