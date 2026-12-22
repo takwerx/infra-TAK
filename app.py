@@ -22989,7 +22989,9 @@ def _run_connectivity_verify(settings):
                                  "(internet → cloud firewall/NSG → relay forward → tunnel → this box)")
         else:
             fqdn = (settings.get('fqdn') or '').split(':')[0].strip()
-            result['target'] = fqdn or (settings.get('server_ip') or '').strip()
+            # ops #2555 W6: with Dynamic DNS set up (and released) and no FQDN yet, test by its name.
+            ddns_name = (_ddns.load(CONFIG_DIR).get('hostname') or '') if _ddns.enabled() else ''
+            result['target'] = fqdn or ddns_name or (settings.get('server_ip') or '').strip()
             result['mode'] = 'direct'
             result['vantage'] = ("this box → its own public address. On a home network without NAT "
                                  "hairpin this can show red even when outside clients connect fine — "
@@ -23173,7 +23175,16 @@ def _ddns_scheduler():
     """In-process DDNS updater (a daemon thread named ddns-updater). Modeled on
     _tak_snapshot_scheduler: waits first, reads the config live each tick, never ends on error.
     modules/ddns.step() does nothing while the module is hidden."""
-    _ddns.run_loop(CONFIG_DIR, _ddns_current_public_ip)
+    _ddns.run_loop(CONFIG_DIR, _ddns_current_public_ip, alert_fn=_ddns_drift_alert)
+
+
+def _ddns_drift_alert(subject, body):
+    """W7: mail the Guard Dog alert address (same path and pause/quiet rules as every Guard Dog mail).
+    False when no address is set or the mail was held back."""
+    to_addr = (load_settings().get('guarddog_alert_email') or '').strip()
+    if not to_addr:
+        return False
+    return _guarddog_send_alert_email_via_relay(to_addr, subject, body)
 
 
 # ── Leg 6 — WIFI JOIN (tell the box its next network, from the browser) ────────

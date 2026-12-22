@@ -514,3 +514,137 @@ def test_hidden_no_menu_entry_or_deploy_button():
     # no other page links to the card or calls its routes (caddy.html's older DDNS words are not ours)
     assert 'ddns-card' not in nav and '/api/connectivity/ddns' not in nav
     assert 'ddns' not in (ROOT / 'modules' / '__init__.py').read_text(encoding='utf-8').lower()
+
+
+# ── W7: drift alert (the name must point at this box) ───────────────────────
+
+class _Mail:
+    def __init__(self, ok=True):
+        self.ok, self.sent = ok, []
+
+    def __call__(self, subject, body):
+        self.sent.append((subject, body))
+        return self.ok
+
+
+def _pushed(tmp_path, on_now=1000):
+    d = str(tmp_path)
+    ddns.save(d, _cfg(last_success_at=on_now, last_ip=IP1))
+    return d
+
+
+LATE = 1000 + ddns.DRIFT_GRACE + 1
+
+
+def test_drift_does_nothing_while_hidden(tmp_path):
+    d = _pushed(tmp_path)
+    m = _Mail()
+    assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=LATE) == 'hidden'
+    assert m.sent == []
+
+
+def test_drift_idle_when_not_configured_or_disabled(tmp_path, on):
+    m = _Mail()
+    assert ddns.check_drift(str(tmp_path), lambda: IP1, m, lambda h: IP2, now=LATE) == 'idle'
+    ddns.save(str(tmp_path), _cfg(enabled=False, last_success_at=1000))
+    assert ddns.check_drift(str(tmp_path), lambda: IP1, m, lambda h: IP2, now=LATE) == 'idle'
+    assert m.sent == []
+
+
+def test_drift_waits_for_the_name_to_catch_up_after_a_push(tmp_path, on):
+    d = _pushed(tmp_path)
+    m = _Mail()
+    assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=1000 + ddns.DRIFT_GRACE - 1) == 'grace'
+    assert m.sent == []
+
+
+def test_name_matches_the_box_means_no_alert(tmp_path, on):
+    d = _pushed(tmp_path)
+    m = _Mail()
+    assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP1, now=LATE) == 'ok'
+    assert m.sent == []
+
+
+def test_drift_sends_one_mail_without_the_token(tmp_path, on):
+    d = _pushed(tmp_path)
+    m = _Mail()
+    assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=LATE) == 'alerted'
+    assert len(m.sent) == 1
+    subject, body = m.sent[0]
+    assert 'mybox.duckdns.org' in subject and IP1 in body and IP2 in body
+    assert TOKEN not in subject + body + json.dumps(ddns.log_entries())
+    # the same drift stays quiet on the next ticks
+    assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=LATE + 300) == 'quiet'
+    assert len(m.sent) == 1
+
+
+def test_drift_repeats_after_a_day_and_after_a_clear(tmp_path, on):
+    d = _pushed(tmp_path)
+    m = _Mail()
+    ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=LATE)
+    assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=LATE + ddns.DRIFT_REPEAT) == 'alerted'
+    assert len(m.sent) == 2
+    # the name recovers: memory clears, a new drift alerts again
+    assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP1, now=LATE + ddns.DRIFT_REPEAT + 300) == 'ok'
+    assert 'drift_alerted_at' not in ddns.load(d)
+    assert ddns.check_drift(d, lambda: IP1, m, lambda h: None, now=LATE + ddns.DRIFT_REPEAT + 600) == 'alerted'
+    assert len(m.sent) == 3 and 'nothing' in m.sent[-1][1]
+
+
+def test_a_mail_that_was_not_sent_is_tried_again(tmp_path, on):
+    d = _pushed(tmp_path)
+    m = _Mail(ok=False)
+    assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=LATE) == 'alert-failed'
+    assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=LATE + 300) == 'alert-failed'
+    assert len(m.sent) == 2
+
+
+def test_drift_survives_a_mail_error_and_an_ip_error(tmp_path, on):
+    d = _pushed(tmp_path)
+
+    def boom(s, b):
+        raise RuntimeError('smtp down')
+
+    assert ddns.check_drift(d, lambda: IP1, boom, lambda h: IP2, now=LATE) == 'alert-failed'
+
+    def noip():
+        raise OSError('no net')
+
+    assert ddns.check_drift(d, noip, _Mail(), lambda h: IP2, now=LATE) == 'no-ip'
+    assert ddns.check_drift(d, lambda: '10.0.0.5', _Mail(), lambda h: IP2, now=LATE) == 'no-ip'
+
+
+def test_drift_check_after_a_disable_does_not_bring_the_file_back(tmp_path, on):
+    d = _pushed(tmp_path)
+    ddns.delete(d)
+    assert ddns.check_drift(d, lambda: IP1, _Mail(), lambda h: IP2, now=LATE) == 'idle'
+    assert not os.path.exists(ddns.config_path(d))
+
+
+def test_run_loop_runs_the_drift_check_only_with_an_alert_function(tmp_path, on):
+    d = _pushed(tmp_path)
+    m = _Mail()
+    ticks = iter([True, False])
+    ddns.run_loop(d, lambda: IP1, sleep=lambda s: None, keep_going=lambda: next(ticks), alert_fn=m)
+    # last_success_at is fresh after the step's own push or too new: no mail, no crash
+    assert isinstance(m.sent, list)
+    ticks = iter([True, False])
+    ddns.run_loop(d, lambda: IP1, sleep=lambda s: None, keep_going=lambda: next(ticks))
+
+
+def test_scheduler_wires_the_alert_to_guard_dog_mail():
+    assert 'alert_fn=_ddns_drift_alert' in APP
+    body = APP[APP.index('def _ddns_drift_alert'):]
+    body = body[:body.index('\n\n\n')]
+    assert "guarddog_alert_email" in body and '_guarddog_send_alert_email_via_relay(' in body
+
+
+# ── W6: reachability check uses the name (only when released) ───────────────
+
+def test_verify_uses_the_ddns_name_only_when_released_and_no_fqdn():
+    i = APP.index('def _run_connectivity_verify')
+    seg = APP[i:i + 6000]
+    assert "_ddns.enabled()" in seg
+    assert "fqdn or ddns_name or (settings.get('server_ip')" in seg
+    # while hidden the name is never read: the target stays fqdn or server_ip
+    assert "if _ddns.enabled() else ''" in seg

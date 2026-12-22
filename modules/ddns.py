@@ -53,6 +53,8 @@ START_DELAY = 180               # let the console finish its startup migrations 
 BACKOFF_BASE = 300              # first retry after a failure; doubles each time
 BACKOFF_MAX = 3600
 HTTP_TIMEOUT = 10
+DRIFT_GRACE = 900               # W7: the name may lag this long after a push before it counts as drift
+DRIFT_REPEAT = 24 * 3600        # W7: one alert per drift; repeat once a day while it lasts
 
 PROVIDERS = {
     'duckdns': {
@@ -311,7 +313,60 @@ def _fail(config_dir, cfg, now, outcome, msg, secrets):
     return outcome
 
 
-def run_loop(config_dir, ip_fn, sleep=time.sleep, keep_going=lambda: True):
+def check_drift(config_dir, ip_fn, alert_fn, resolver=None, now=None):
+    """W7: alert when the hostname's A record is not this box's public IP. Returns the outcome word.
+
+    Outcomes: hidden, idle, grace, no-ip, ok, alerted, alert-failed, quiet (drift already alerted).
+    The name gets DRIFT_GRACE seconds after the last successful push to catch up. One alert per
+    drift (per IP), repeated at most once a day. `alert_fn(subject, body)` sends the mail; it never
+    gets the token. A drift that ends clears the memory, so the next drift alerts again.
+    """
+    if not enabled():
+        return 'hidden'
+    now = time.time() if now is None else now
+    with LOCK:
+        cfg = load(config_dir)
+        if not cfg.get('token') or not cfg.get('enabled', True) or not cfg.get('hostname'):
+            return 'idle'
+        if now - float(cfg.get('last_success_at') or 0) < DRIFT_GRACE:
+            return 'grace'
+        try:
+            ip = ip_fn()
+        except Exception:
+            ip = None
+        if not is_public_ipv4(ip):
+            return 'no-ip'
+        seen = resolve(cfg['hostname'], resolver)
+        if seen == ip:
+            if cfg.get('drift_alerted_ip') or cfg.get('drift_alerted_at'):
+                cfg.pop('drift_alerted_ip', None)
+                cfg.pop('drift_alerted_at', None)
+                save_if_present(config_dir, cfg)
+            return 'ok'
+        if (cfg.get('drift_alerted_ip') == ip
+                and now - float(cfg.get('drift_alerted_at') or 0) < DRIFT_REPEAT):
+            return 'quiet'
+        subject = 'Dynamic DNS: %s does not point to this box' % cfg['hostname']
+        body = ('The name %s answers %s. This box\'s public IP is %s.\n'
+                'Clients that use the name will not reach this box.\n'
+                'Open Connectivity > Dynamic DNS in the console and check the last error.'
+                % (cfg['hostname'], seen or 'nothing', ip))
+        sent = False
+        try:
+            sent = alert_fn(subject, body) is not False
+        except Exception as e:
+            log('drift alert not sent: %s' % type(e).__name__)
+        log('drift: %s answers %s, box is %s (alert %s)' % (cfg['hostname'], seen or 'nothing', ip,
+                                                           'sent' if sent else 'not sent'))
+        if sent:
+            cfg['drift_alerted_ip'] = ip
+            cfg['drift_alerted_at'] = int(now)
+            save_if_present(config_dir, cfg)
+            return 'alerted'
+        return 'alert-failed'
+
+
+def run_loop(config_dir, ip_fn, sleep=time.sleep, keep_going=lambda: True, alert_fn=None):
     """The body of the `ddns-updater` thread. A tick error never ends the loop."""
     sleep(START_DELAY)
     while keep_going():
@@ -319,4 +374,9 @@ def run_loop(config_dir, ip_fn, sleep=time.sleep, keep_going=lambda: True):
             step(config_dir, ip_fn)
         except Exception as e:
             log('updater tick error: %s' % type(e).__name__)
+        if alert_fn:
+            try:
+                check_drift(config_dir, ip_fn, alert_fn)
+            except Exception as e:
+                log('drift check error: %s' % type(e).__name__)
         sleep(TICK_SECONDS)
