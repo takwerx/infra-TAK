@@ -29,11 +29,15 @@ import time
 from datetime import datetime, timezone
 
 from . import scenario as sc
+from . import video
 from .lane import Lane
 from .sim import Run, _plain
 
 LANE_FILE_RE = re.compile(r'lane-([A-Za-z0-9][A-Za-z0-9_-]{0,15})\.pem')
+FUN_FILE = 'fun_channels.json'     # [channel, …] an admin marked "fun" on the console (Santa Tracker)
 LANES_FILE = 'lanes.json'          # {lane_id: channel}, written by the console next to the certs
+SCHEDULE_FILE = '.schedule-live'   # S-W4: an armed "live" run, kept until its window closes
+SCHEDULE_RETRY_S = 60              # a scheduled start that fails (TAK down) is tried again after this
 
 # The director's empty session (W9 /live): no entities, no timeline — units arrive by /cmd.
 # With `from` (W3, PLAN v10.1.62) the session opens ON a saved scenario instead — see
@@ -57,6 +61,10 @@ def config_from_env(env=None):
         'ca_file': env.get('SIM_CA_FILE', '/certs/ca.pem'),
         'scenario_dir': env.get('SIM_SCENARIO_DIR', '/scenarios'),
         'video_base': env.get('SIM_VIDEO_RTSP_BASE', ''),
+        # ops #2287: where the engine publishes its own test video ('' = links only)
+        'video_publish_url': env.get('SIM_VIDEO_PUBLISH_URL', ''),
+        'video_publish_user': env.get('SIM_VIDEO_PUBLISH_USER', ''),
+        'video_publish_pass': env.get('SIM_VIDEO_PUBLISH_PASS', ''),
         'default_channel': env.get('SIM_DEFAULT_CHANNEL', 'tak_simulation'),
         'activate_groups': env.get('SIM_ACTIVATE_GROUPS', '1') not in ('0', 'false', 'no'),
         'dry_run': env.get('SIM_DRY_RUN', '') in ('1', 'true', 'yes'),
@@ -73,6 +81,11 @@ class Engine:
         self._lock = threading.Lock()
         self._log = collections.deque(maxlen=1000)
         self.started_at = time.time()
+        self._schedule = None          # S-W4: {'payload', 'scenario', 'opens_at', 'closes_at'}
+        self._sched_wake = threading.Event()
+        self._sched_thread = None
+        self._sched_next_try = 0.0
+        self._now = time.time          # tests inject a clock
 
     # ── logging (ring buffer + stdout → docker logs) ──────────────────────
     def log(self, msg):
@@ -114,6 +127,21 @@ class Engine:
         return {str(k): {'channel': v} for k, v in m.items()
                 if str(k) in avail and isinstance(v, str) and sc.CHANNEL_RE.fullmatch(v)}
 
+    def fun_channels(self):
+        """`/certs/fun_channels.json`: channels an admin marked "fun" on the console (for
+        example XMAS for the Santa Tracker). On them a run acts as on the simulation channel:
+        no typed confirmation, no EX- prefix, and no EXERCISE label. Only the console writes
+        the file (next to lanes.json), so a request cannot add to it."""
+        try:
+            with open(os.path.join(self.cfg['cert_dir'], FUN_FILE), 'rb') as f:
+                v = json.loads(f.read().decode('utf-8'))
+        except (OSError, ValueError):
+            return set()
+        if not isinstance(v, list):
+            return set()
+        return {c for c in v if isinstance(c, str) and sc.CHANNEL_RE.fullmatch(c)
+                and c != self.cfg['default_channel']}
+
     # ── scenarios ─────────────────────────────────────────────────────────
     def list_scenarios(self):
         out = []
@@ -150,7 +178,130 @@ class Engine:
         A payload without `lanes` runs on every enrolled lane at its recorded channel."""
         if isinstance(payload, dict) and 'lanes' not in payload:
             payload = dict(payload, lanes=self.default_lanes())
+        if isinstance(payload, dict) and payload.get('start') == 'live':
+            return self._start_or_arm(payload)
         return self._start(payload, live=False)
+
+    # ── S-W4: scheduled live start ────────────────────────────────────────
+    def _start_or_arm(self, payload):
+        """Start at "live": check the run like a start (same lane and confirmation gate),
+        then keep it as the schedule until the window closes. Window open: start now. Window
+        closed: the schedule thread starts it at the opening. The saved schedule also brings
+        the run back after an engine restart inside the window."""
+        doc = self._start(payload, live=False, check_only=True)
+        now = datetime.fromtimestamp(self._now(), timezone.utc)
+        off, opens, closes = self._live_window(doc, now)
+        rec = {'payload': payload, 'scenario': doc['name'], 'title': doc.get('title', doc['name']),
+               'opens_at': opens.timestamp(), 'closes_at': closes.timestamp()}
+        res = None
+        if off is not None:
+            res = self._start(payload, live=False)
+        self._set_schedule(rec)
+        if res is not None:
+            return dict(res, schedule=self._schedule_view())
+        self.log(f'scheduled: {doc["name"]} starts by itself at {opens.strftime("%Y-%m-%d %H:%M UTC")}')
+        return {'started': False, 'scheduled': True, 'scenario': doc['name'], 'schedule': self._schedule_view()}
+
+    def _schedule_path(self):
+        return os.path.join(self.cfg['scenario_dir'], SCHEDULE_FILE)
+
+    def _set_schedule(self, rec):
+        self._schedule = rec
+        self._sched_next_try = 0.0
+        path = self._schedule_path()
+        try:
+            tmp = f'{path}.tmp'
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump(rec, f, separators=(',', ':'))
+            os.replace(tmp, path)
+        except OSError as e:
+            self.log(f'schedule: could not save {SCHEDULE_FILE} ({e.strerror or e}); it holds until the engine restarts')
+        if self._sched_thread is None or not self._sched_thread.is_alive():
+            self._sched_thread = threading.Thread(target=self._schedule_loop, name='schedule', daemon=True)
+            self._sched_thread.start()
+        self._sched_wake.set()
+
+    def clear_schedule(self, why):
+        had = self._schedule is not None
+        self._schedule = None
+        try:
+            os.remove(self._schedule_path())
+        except OSError:
+            pass
+        if had:
+            self.log(f'schedule cleared: {why}')
+        self._sched_wake.set()
+        return had
+
+    def resume_schedule(self):
+        """Engine start: pick up a schedule saved before a restart or a reboot."""
+        try:
+            with open(self._schedule_path(), encoding='utf-8') as f:
+                rec = json.load(f)
+            float(rec['opens_at']), float(rec['closes_at'])
+            if not isinstance(rec.get('payload'), dict):
+                raise ValueError('no payload')
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.log(f'schedule: {SCHEDULE_FILE} is not usable ({type(e).__name__}); removed')
+            self.clear_schedule('unreadable file')
+            return False
+        if self._now() >= float(rec['closes_at']):
+            self.clear_schedule('the window closed while the engine was down')
+            return False
+        self.log(f'schedule: {rec.get("scenario")} is armed (window opens '
+                 f'{datetime.fromtimestamp(float(rec["opens_at"]), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")})')
+        self._set_schedule(rec)
+        return True
+
+    def schedule_tick(self):
+        """One pass of the schedule: start the run when the window is open and nothing runs;
+        drop the schedule when the window has closed. Returns what it did (for tests)."""
+        rec = self._schedule
+        if rec is None:
+            return 'none'
+        now = self._now()
+        if now >= float(rec['closes_at']):
+            self.clear_schedule('the live window closed')
+            return 'closed'
+        if now < float(rec['opens_at']):
+            return 'waiting'
+        r = self.run
+        if r is not None and r.state in ('running', 'paused', 'stopping'):
+            return 'running'
+        if now < self._sched_next_try:
+            return 'retry-wait'
+        try:
+            res = self._start(rec['payload'], live=False)
+            self.log(f'schedule: {res.get("scenario")} started by itself (live window is open)')
+            return 'started'
+        except (sc.ScenarioError, RuntimeError, OSError) as e:
+            err = '; '.join(e.errors[:3]) if isinstance(e, sc.ScenarioError) else str(e)
+            self.log(f'schedule: start failed, trying again in {SCHEDULE_RETRY_S}s: {err[:300]}')
+            self._sched_next_try = now + SCHEDULE_RETRY_S
+            return 'failed'
+
+    def _schedule_loop(self):
+        while self._schedule is not None:
+            try:
+                self.schedule_tick()
+            except Exception as e:      # the loop must not die on a bug
+                self.log(f'schedule: tick failed: {type(e).__name__}: {str(e)[:200]}')
+            self._sched_wake.wait(15)
+            self._sched_wake.clear()
+
+    def _schedule_view(self):
+        rec = self._schedule
+        if rec is None:
+            return None
+        iso = lambda t: datetime.fromtimestamp(float(t), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+        lanes = rec['payload'].get('lanes') or {}
+        return {'scenario': rec.get('scenario'), 'title': rec.get('title'),
+                'opens_at': iso(rec['opens_at']), 'closes_at': iso(rec['closes_at']),
+                'open': float(rec['opens_at']) <= self._now() < float(rec['closes_at']),
+                'channels': sorted({str(v.get('channel')) for v in lanes.values() if isinstance(v, dict)})}
 
     def start_live(self, payload):
         """W9 `/live`: an empty run the director fills through /cmd. Same gate as /run —
@@ -224,7 +375,7 @@ class Engine:
         return _plain(doc), {'from': src['name'], 'dropped_events': len(src['events']) - len(events),
                              'delayed_units_placed': delayed, 'generate_dropped': bool(src['generate'])}
 
-    def _start(self, payload, live):
+    def _start(self, payload, live, check_only=False):
         with self._lock:
             if self.run is not None and self.run.state in ('running', 'paused', 'stopping'):
                 raise RuntimeError('a scenario is already running — stop it first')
@@ -243,6 +394,13 @@ class Engine:
                 needed = {e['lane'] for e in doc['entities']} | {ev.get('lane') or doc['defaults']['lane'] for ev in doc['events']}
                 if doc['generate']:
                     needed.add(doc['generate']['lane'])
+            if check_only and params['start'] == 'live':
+                if not doc.get('clock'):
+                    raise sc.ScenarioError(['run.start: "live" needs a scenario with a clock'])
+                params['start_s'] = 0.0
+            else:
+                params['start_s'] = 0.0 if live else self._resolve_start(
+                    params['start'], doc, datetime.fromtimestamp(self._now(), timezone.utc))
             missing = sorted(needed - set(params['lanes']))
             if missing:
                 raise sc.ScenarioError([f'scenario uses lane {m!r} but no channel was assigned to it' for m in missing])
@@ -272,27 +430,39 @@ class Engine:
             # The simulation channel is engine configuration, not a request field: the body's
             # default_channel (kept for the console's compatibility) is ignored.
             default_channel = self.cfg['default_channel']
+            fun = self.fun_channels()
             # Isolation policy, enforced here so every front end (console page, CloudTAK
             # plugin, curl) meets the same gate: a lane on anything but the simulation
             # channel needs the channel names typed back, exactly (W9).
             real = sorted({spec['channel'] for lid, spec in params['lanes'].items()
-                           if lid in needed and spec['channel'] != default_channel})
+                           if lid in needed and spec['channel'] != default_channel
+                           and spec['channel'] not in fun})
             if real and params['confirm_exercise'] != ', '.join(real):
                 raise sc.ScenarioError([f'run.confirm_exercise: sending on a real channel needs the typed '
                                         f'confirmation {", ".join(real)!r}'])
+
+            if check_only:
+                return doc
 
             lanes = {}
             for lid, spec in params['lanes'].items():
                 if lid not in needed:
                     continue
-                exercise = bool(spec['exercise'] or params['exercise']
-                                or spec['channel'] != default_channel)
+                if spec['channel'] in fun:
+                    exercise = bool(spec['exercise'])
+                else:
+                    exercise = bool(spec['exercise'] or params['exercise']
+                                    or spec['channel'] != default_channel)
                 lanes[lid] = Lane(lid, spec['channel'], self._lane_cert(lid), self.cfg['ca_file'],
                                   self.cfg['tak_host'], self.cfg['tak_port'], self.cfg['tak_api_port'],
-                                  exercise=exercise, log=self.log, dry_run=self.cfg['dry_run'])
+                                  exercise=exercise, log=self.log, dry_run=self.cfg['dry_run'],
+                                  fun=spec['channel'] in fun)
+            lane_text = ', '.join(
+                '%s->%s%s' % (k, v.channel, ' (EXERCISE)' if v.exercise else (' (fun)' if v.fun else ''))
+                for k, v in lanes.items())
             self.log(f'{"live session" if live else "run"} request: scenario={doc["name"]} '
                      f'center={params["center"][0]:.5f},{params["center"][1]:.5f} '
-                     f'tempo={params["tempo"]}x lanes={{{", ".join(f"{k}->{v.channel}{" (EXERCISE)" if v.exercise else ""}" for k, v in lanes.items())}}}')
+                     f'tempo={params["tempo"]}x lanes={{{lane_text}}}')
             for ln in lanes.values():
                 ln.start()
             deadline = time.monotonic() + self.cfg['connect_wait_s']
@@ -304,7 +474,12 @@ class Engine:
                     ln.stop()
                 errs = '; '.join(f'lane {ln.id}: {ln.last_error or "no connection"}' for ln in dead)
                 raise RuntimeError(f'could not connect to TAK Server {self.cfg["tak_host"]}:{self.cfg["tak_port"]} — {errs}')
-            run = Run(doc, params, lanes, self.log, self.cfg['video_base'], default_channel, live=live)
+            pub = None
+            if self.cfg.get('video_base') and self.cfg.get('video_publish_url') and not self.cfg.get('dry_run'):
+                pub = video.Publishers(self.cfg['video_publish_url'], self.cfg.get('video_publish_user', ''),
+                                       self.cfg.get('video_publish_pass', ''), self.log)
+            run = Run(doc, params, lanes, self.log, self.cfg['video_base'], default_channel, live=live,
+                      publishers=pub)
             run.start()
             self.run = run
             if self.cfg['activate_groups']:
@@ -317,6 +492,54 @@ class Engine:
             return {'started': True, 'live': live, 'scenario': doc['name'], 'entities': len(run.entities),
                     'events': len(run.events), 'lanes': {k: v.channel for k, v in lanes.items()},
                     'exercise': {k: v.exercise for k, v in lanes.items()}}
+
+    @staticmethod
+    def _resolve_start(start, doc, now=None):
+        """S-W2: seconds into the scenario to begin at. A number is used as it is (a
+        rehearsal); "live" = now on the scenario's clock (t=0 = clock month/day/time UTC of
+        this year, or of last year when this year's has not come and last year's run is
+        still going — a Dec 24 run carries over into Jan 1 only if it is that long)."""
+        dur = float(doc['duration_s'])
+        if start != 'live':
+            s = float(start or 0)
+            if s >= dur:
+                raise sc.ScenarioError([f'run.start: {s:.0f}s is past the end of the scenario ({dur:.0f}s)'])
+            return s
+        if not doc.get('clock'):
+            raise sc.ScenarioError(['run.start: "live" needs a scenario with a clock'])
+        off, nxt, _ = Engine._live_window(doc, now)
+        if off is not None:
+            return off
+        raise sc.ScenarioError([f'run.start: not running now — the live window opens '
+                                f'{nxt.strftime("%Y-%m-%d %H:%M UTC")}. Pick a start time to rehearse.'])
+
+    @staticmethod
+    def _live_window(doc, now=None):
+        """(offset or None, opens_at, closes_at) for the live window that is open now, or
+        else the next one. t=0 = clock month/day/time UTC of this year, or of last year when
+        last year's run is still going."""
+        ck = doc['clock']
+        dur = float(doc['duration_s'])
+        now = datetime.now(timezone.utc) if now is None else now
+        hh, mm, ss = (int(x) for x in ck['time_utc'].split(':'))
+
+        def t0(year):
+            try:
+                return datetime(year, ck['month'], ck['day'], hh, mm, ss, tzinfo=timezone.utc)
+            except ValueError:          # e.g. Feb 29 in a non-leap year
+                return None
+        for year in (now.year, now.year - 1):
+            start = t0(year)
+            if start is None:
+                continue
+            off = (now - start).total_seconds()
+            if 0 <= off < dur:
+                return off, start, datetime.fromtimestamp(start.timestamp() + dur, timezone.utc)
+        for year in range(now.year, now.year + 5):
+            start = t0(year)
+            if start is not None and start > now:
+                return None, start, datetime.fromtimestamp(start.timestamp() + dur, timezone.utc)
+        raise sc.ScenarioError(['run.start: the scenario clock has no date in the next years'])
 
     def _activate_all(self, run, lanes):
         time.sleep(1.5)
@@ -354,10 +577,13 @@ class Engine:
         r.resume()
         return True
 
-    def stop(self, reason='stopped by operator'):
+    def stop(self, reason='stopped by operator', keep_schedule=False):
+        """Operator Stop also cancels a scheduled live run (S-W4). The console's rebuild
+        passes keep_schedule, so a rebuild on Christmas Eve does not lose it."""
+        cleared = False if keep_schedule else self.clear_schedule(reason)
         r = self.run
         if r is None or r.state in ('stopped', 'idle'):
-            return False
+            return cleared
         r.stop(reason)
         return True
 
@@ -404,13 +630,17 @@ class Engine:
 
     def status(self):
         r = self.run
+        state = r.state if r is not None else 'idle'
+        if self._schedule is not None and state in ('idle', 'stopped'):
+            state = 'scheduled'        # S-W4: armed, waiting for the live window
         return {
             'version': self.cfg['version'], 'engine_uptime_s': round(time.time() - self.started_at),
             'tak_host': self.cfg['tak_host'], 'tak_port': self.cfg['tak_port'],
             'dry_run': self.cfg['dry_run'], 'lanes_enrolled': self.lane_ids_available(),
             'default_channel': self.cfg['default_channel'],
-            'state': r.state if r is not None else 'idle',
+            'state': state,
             'run': r.stats() if r is not None else None,
+            'schedule': self._schedule_view(),
         }
 
     def shutdown(self):

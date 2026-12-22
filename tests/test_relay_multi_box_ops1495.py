@@ -596,6 +596,7 @@ import ast
 import ipaddress
 import re
 import tempfile
+import threading
 import types
 
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
@@ -631,6 +632,10 @@ def _console():
         'load_settings': lambda: dict(saved.get('settings', {})),
         'save_settings': lambda s: saved.__setitem__('settings', dict(s)),
         '_run_priv_chain': lambda *a, **k: None,
+        # ops #2350: every relay step now asks Caddy to take the new bind; the real helper is tested in
+        # test_relay_caddy_bind_ops2350.py, so here it only records that it was asked.
+        'threading': threading, 'caddy_bind_calls': [],
+        '_conn_apply_caddy_bind': lambda *a, **k: ns['caddy_bind_calls'].append(1) or ('skipped', ''),
     }
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     # the uploaded relay key exists on a real box by the time any of this runs

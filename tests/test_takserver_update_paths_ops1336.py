@@ -41,6 +41,8 @@ import types
 
 import pytest
 
+from tak59_stubs import merge_tak59
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 
@@ -91,6 +93,7 @@ def _load(names, extra=None, consts=()):
     n = {'os': os, 're': re, 'json': json, 'shlex': shlex, 'datetime': datetime.datetime,
          'time': _Time(), '_sudo_wrap': lambda a: a, 'print': lambda *a, **k: None}
     n.update(extra or {})
+    merge_tak59(n)          # 10.5.0 T1/T2 helpers
     for c in consts:
         m = re.search(rf'^{c} = .*?(?=^\S)', APP, re.S | re.M)
         if m:
@@ -183,9 +186,25 @@ def test_rhel_two_server_refuses_a_cross_minor_package(tmp_path):
 
 
 def test_container_refuses_a_cross_minor_bundle(tmp_path):
-    resp, started = _route(tmp_path, ['takserver-docker-hardened-5.7-RELEASE-43.zip'],
+    resp, started = _route(tmp_path, ['takserver-docker-5.7-RELEASE-43.zip'],      # ops #2435: the standard 5.7 zip; the 5.7 hardened one has its own refusal
                            '5.8-RELEASE105', container=True)
     assert _refused(resp) and started == []
+
+
+def test_container_refuses_the_5_7_hardened_bundle_in_plain_words(tmp_path):
+    # ops #2435: its database image comes from Iron Bank, which refuses anonymous pulls.
+    resp, started = _route(tmp_path, ['takserver-docker-hardened-5.7-RELEASE-43.zip'],
+                           '5.7-RELEASE43', container=True)
+    assert started == []
+    body, code = resp
+    assert code == 400 and 'standard 5.7 zip' in body['error'] and '5.8 or later' in body['error']
+
+
+def test_container_still_updates_from_the_standard_5_7_bundle_next_to_a_5_7_hardened_one(tmp_path):
+    resp, started = _route(tmp_path, ['takserver-docker-hardened-5.7-RELEASE-43.zip',
+                                      'takserver-docker-5.7-RELEASE-43.zip'],
+                           '5.7-RELEASE43', container=True)
+    assert resp == {'success': True} and started == ['run_takserver_upgrade_container']
 
 
 def test_rhel_two_server_core_with_no_single_package_still_has_a_version_to_compare(tmp_path):

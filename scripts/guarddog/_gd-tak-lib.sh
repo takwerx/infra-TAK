@@ -57,6 +57,26 @@ fi
 # True (0) when TAK runs as a container on this box.
 gd_is_container() { [ "$GD_TAK_MODE" = "container" ]; }
 
+# 10.5.0 T3: the Java major the INSTALLED native TAK Server release needs: 25 for 5.9 and newer,
+# else 17 (what every box needed before 5.9). The JVM watchers compare the running JVM with this
+# instead of a fixed 17, so a healthy 5.9 box does not alert. Version from the package, else the
+# major our managed block in /opt/tak/setenv.sh already pins, else 17: an unreadable version never
+# flips a box's expectation to something new.
+gd_tak_expected_java() {
+  local v mm maj min p
+  v=$(dpkg-query -W -f='${Version}' takserver-core 2>/dev/null) || v=""
+  [ -n "$v" ] || v=$(dpkg-query -W -f='${Version}' takserver 2>/dev/null) || v=""
+  [ -n "$v" ] || v=$(rpm -q takserver 2>/dev/null | head -1) || v=""
+  mm=$(printf '%s' "$v" | sed -n 's/^[^0-9]*\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+  if [ -n "$mm" ]; then
+    maj=${mm% *}; min=${mm#* }
+    if [ "$maj" -gt 5 ] || { [ "$maj" -eq 5 ] && [ "$min" -ge 9 ]; }; then echo 25; else echo 17; fi
+    return 0
+  fi
+  p=$(sed -n '/>>> infra-TAK managed JVM >>>/,/<<< infra-TAK managed JVM <<</s#^export JAVA_HOME=.*/java-\([0-9][0-9]*\)[^/]*#\1#p' "${GD_TAK_SETENV:-/opt/tak/setenv.sh}" 2>/dev/null | head -1)
+  case "$p" in ''|*[!0-9]*) echo 17 ;; *) echo "$p" ;; esac
+}
+
 # ops #1877: the heavy optional modules start after TAK Server, Authentik and the modules, not with them.
 #
 # At boot dockerd starts every container with a restart policy within about two seconds, and the
@@ -155,7 +175,7 @@ gd_boot_start_deferred() {
 # `nc -z host port` exited 127 on every call there — a false "port down" that drove
 # an endless LDAP-recreate loop on Rocky. bash /dev/tcp is a builtin, identical on
 # Ubuntu / RHEL / ARM. Usage: gd_tcp_up 127.0.0.1 389  -> rc 0 if accepting connects.
-gd_tcp_up() { timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+gd_tcp_up() { timeout 4 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$1" "$2" 2>/dev/null; }   # ops #2255: host and port are arguments, not command text (a host comes from settings)
 
 # v10.1.55 (W5): does the Authentik LDAP outpost actually RESOLVE GROUPS?
 #
@@ -706,6 +726,88 @@ gd_hands_off() {
     [ "$line" = "$want" ] && return 0
   done < <(head -c 512 "$f" 2>/dev/null | tr -d '\r')
   return 1
+}
+
+# ops #2273 (public #1104): a starved CPU is no time to start more processes. Every docker CLI
+# call costs 40-77% of a core, and a guard that runs while the run queue is 60-100 on 8 CPUs only
+# adds to the queue it is trying to report on. gd_cpu_starved says "yes" when the CPU is
+# saturated; gd_backoff_skip lets a NON-CRITICAL per-minute check skip its run, then runs it
+# anyway on every (GD_BACKOFF_MAX_SKIPS+1)-th minute so a service that is really down is still
+# found. Critical self-heal guards (TAK Server process, 8089, OOM, disk) do not call it.
+# Starved = PSI "some avg60" >= 50 (the Authentik guard's rule); no PSI (RHEL 9 default kernels,
+# containers) -> load average >= 3 x CPUs. Sets GD_CPU_DESC either way. Numbers are digits only.
+gd_cpu_starved() {
+  local psi="${GD_PSI_CPU_FILE:-/proc/pressure/cpu}" some ncpu load
+  some=$(awk '/^some/ { for (i = 2; i <= NF; i++) if ($i ~ /^avg60=/) { sub("avg60=", "", $i); print int($i) } }' "$psi" 2>/dev/null | head -n 1 | tr -cd '0-9')
+  if [ -n "$some" ]; then
+    GD_CPU_DESC="CPU pressure ${some}% (avg60)"
+    [ "$some" -ge "${GD_CPU_PSI_LIMIT:-50}" ]
+    return
+  fi
+  ncpu="${GD_NCPU:-$(nproc 2>/dev/null)}"
+  ncpu="$(printf '%s' "$ncpu" | tr -cd '0-9')"
+  [ -n "$ncpu" ] && [ "$ncpu" -ge 1 ] 2>/dev/null || ncpu=1
+  load=$(awk '{ print int($1) }' "${GD_LOADAVG_FILE:-/proc/loadavg}" 2>/dev/null | head -n 1 | tr -cd '0-9')
+  load="${load:-0}"
+  GD_CPU_DESC="load average ${load} on ${ncpu} CPUs"
+  [ "$load" -ge $(( ncpu * 3 )) ]
+}
+
+# gd_backoff_skip NAME -> return 0 = "skip this run". The caller exits 0 and leaves its failure
+# count alone. The skip count is per NAME in the guard state dir; a calm CPU clears it.
+gd_backoff_skip() {
+  local name="${1//[^A-Za-z0-9_-]/}" dir="${GD_BACKOFF_DIR:-/var/lib/takguard}"
+  local max="${GD_BACKOFF_MAX_SKIPS:-4}" f n
+  [ -n "$name" ] || return 1
+  f="$dir/backoff-$name.count"
+  if ! gd_cpu_starved; then
+    rm -f "$f" 2>/dev/null
+    return 1
+  fi
+  n="$(head -c 8 "$f" 2>/dev/null | tr -cd '0-9')"
+  n="${n:-0}"
+  if [ "$n" -ge "$max" ] 2>/dev/null; then
+    rm -f "$f" 2>/dev/null
+    return 1                                 # the capped run: do the check this minute
+  fi
+  mkdir -p "$dir" 2>/dev/null
+  # If the count cannot be kept the cap cannot work: run the check rather than skip for ever.
+  echo $(( n + 1 )) > "$f" 2>/dev/null || return 1
+  if [ "$n" -eq 0 ]; then                    # one log line per streak, not one per minute
+    mkdir -p /var/log/takguard 2>/dev/null
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') | backoff | ${name}: skipping this check while the CPU is starved (${GD_CPU_DESC}); it runs again at least every $(( max + 1 )) minutes" >> /var/log/takguard/restarts.log 2>/dev/null
+  fi
+  return 0
+}
+
+# ops #2385: restart-loop episodes. A watcher that restarts a module over and over said nothing
+# new after the first mail: a TAK Portal sat in a restart loop for 46 hours. The watcher
+# appends one epoch line per restart it does (gd_restart_record), asks how many fall in the
+# window (gd_restart_count), and escalates ONCE per loop: the "already told" flag is set by the
+# caller only after the mail left (exit 0), and cleared with the record by gd_restart_episode_end
+# once the module has stayed up. Absent or unreadable file = zero restarts.
+gd_restart_record() {  # $1 = record file; keeps the last 100 lines
+  local f="${1:-}" now
+  [ -n "$f" ] || return 0
+  now="$(date +%s)"
+  { mkdir -p "$(dirname "$f")" && echo "$now" >> "$f" \
+      && { [ "$(wc -l < "$f")" -le 120 ] || { tail -n 100 "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"; }; }; } 2>/dev/null || true
+}
+
+gd_restart_count() {  # $1 = record file, $2 = window seconds (default 21600); prints a number
+  local f="${1:-}" win="${2:-21600}" now n=0 t
+  now="$(date +%s)"
+  if [ -n "$f" ] && [ -f "$f" ]; then
+    while IFS= read -r t; do
+      case "$t" in ''|*[!0-9]*) continue;; esac
+      [ $(( now - t )) -le "$win" ] && n=$(( n + 1 ))
+    done < "$f"
+  fi
+  echo "$n"
+}
+
+gd_restart_episode_end() {  # $@ = files to remove: the restart record and the "already told" flag
+  rm -f "$@" 2>/dev/null || true
 }
 
 gd_dbserver_standdown() {

@@ -17,7 +17,7 @@ Stdlib only (sqlite3, subprocess, socket, os) — no pip deps. Runs as root.
 Every interval / port / retention window below is a FLEET CONSTANT — no operator knobs.
 """
 
-import sqlite3, subprocess, os, time, json, re, urllib.request
+import sqlite3, subprocess, os, time, json, re, signal, urllib.request
 
 # ---- fleet constants -------------------------------------------------------
 DB_PATH        = '/var/lib/takguard/metrics.db'
@@ -68,11 +68,71 @@ def _conf():
     except Exception:
         return {}
 
-def _run(cmd, timeout=10):
+def _kill_group(p):
+    """SIGKILL the whole process group of a child started with start_new_session=True, then
+    reap it without waiting on a pipe that a surviving grandchild might still hold."""
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        os.killpg(p.pid, signal.SIGKILL)      # session leader: pgid == pid
     except Exception:
+        try:
+            p.kill()
+        except Exception:
+            pass
+    try:
+        p.communicate(timeout=2)
+    except Exception:
+        pass
+    for f in (p.stdout, p.stderr):
+        try:
+            if f:
+                f.close()
+        except Exception:
+            pass
+
+def _run(cmd, timeout=10):
+    """Run cmd, return a CompletedProcess, or None on error/timeout.
+
+    ops #2273 (public #1104): subprocess.run(timeout=) kills only the DIRECT child. A grandchild
+    (`sudo -u owner jcmd` -> jcmd) kept the stdout pipe open, so communicate() waited for it
+    (80 s and more on a starved box) and the orphans piled up on top of the next sample. The
+    child now leads its own session and a timeout kills the whole group."""
+    p = None
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=True)
+        out, err = p.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    except Exception:
+        if p is not None:
+            _kill_group(p)
         return None
+
+# ---- CPU back-off (ops #2273) ----------------------------------------------
+# Same rule as gd_cpu_starved in _gd-tak-lib.sh: PSI "some avg60" >= 50 %, else load average
+# >= 3 x CPUs. While starved the slow block skips the work that forks (docker, jcmd, curl): on a
+# starved box each fork is paid for out of the same CPU the TAK server is short of.
+PSI_CPU_FILE     = '/proc/pressure/cpu'
+LOADAVG_FILE     = '/proc/loadavg'
+CPU_PSI_LIMIT    = 50
+CPU_LOAD_FACTOR  = 3
+MAX_SKIPPED_SLOW = 4       # skip at most 4 slow ticks in a row -> the heavy work still runs every 5th minute
+
+def _cpu_starved():
+    try:
+        with open(PSI_CPU_FILE) as f:
+            for line in f:
+                if line.startswith('some'):
+                    for tok in line.split():
+                        if tok.startswith('avg60='):
+                            return int(float(tok[6:])) >= CPU_PSI_LIMIT
+    except Exception:
+        pass
+    try:                                       # kernel without PSI
+        with open(LOADAVG_FILE) as f:
+            load = int(float(f.read().split()[0]))
+        return load >= CPU_LOAD_FACTOR * max(1, os.cpu_count() or 1)
+    except Exception:
+        return False
 
 def default_iface():
     """External NIC = iface owning the default route. Auto-detected, not hardcoded."""
@@ -315,12 +375,78 @@ def read_jvm_heap():
             if owner and owner != 'root':
                 r = _run(['sudo', '-u', owner, 'jcmd', pid, 'GC.heap_info'], timeout=10)
                 out = (r.stdout if r else '') or ''
-        m = re.search(r'total\s+(\d+)K,\s+used\s+(\d+)K', out)   # G1: "total 724992K, used 363455K"
+        # Java 17 prints "total 724992K, used 363455K"; Java 25 (TAK Server 5.9) prints
+        # "total reserved 2615296K, committed 399360K, used 327307K". Committed is what the chart shows.
+        m = re.search(r'total\s+(?:reserved\s+\d+K,\s+committed\s+)?(\d+)K,\s+used\s+(\d+)K', out)
         if m:
             return int(m.group(2)) // 1024, int(m.group(1)) // 1024   # used_mb, committed(total)_mb
     except Exception:
         pass
     return 0, 0
+
+# 10.5.0 T8: TAK Server 5.9 keeps listing the subscription row of a CLOSED connection in
+# /Marti/api/subscriptions/all (HTTP 200; measured on a 5.9 box: rows with groups [] and no socket
+# stay listed). Counting them over-states "clients connected". On a NATIVE 5.9 box a tls:/ssl: row of a
+# non-local peer whose ip:port is not in the socket table is not counted. 5.8 and older, and Docker TAK
+# (ss shows NAT'd addresses there), count every row exactly as before.
+_LOCAL_PEER = re.compile(r'^(127\.|::1$|172\.(1[6-9]|2[0-9]|3[01])\.)')
+_t59 = {'at': 0.0, 'val': False}
+
+def _norm_host(h):
+    h = str(h).strip().strip('[]').lower()
+    return h[7:] if h.startswith('::ffff:') else h
+
+def tak_is_59_plus():
+    """True for a native TAK Server 5.9 or newer (package version read, cached 10 min)."""
+    if _now() - _t59['at'] < 600:
+        return _t59['val']
+    val = False
+    if _conf().get('tak_mode') != 'container':
+        for cmd in (['dpkg-query', '-W', '-f=${Version}', 'takserver-core'],
+                    ['dpkg-query', '-W', '-f=${Version}', 'takserver'], ['rpm', '-q', 'takserver']):
+            r = _run(cmd, 5)
+            if r and r.returncode == 0 and (r.stdout or '').strip():
+                m = re.search(r'(\d+)\.(\d+)', r.stdout)
+                if m:
+                    val = (int(m.group(1)), int(m.group(2))) >= (5, 9)
+                    break
+    _t59.update(at=_now(), val=val)
+    return val
+
+def live_peer_addrs():
+    """{'ip:port'} of established connections to 8089, or None when ss cannot be read."""
+    r = _run(['ss', '-H', '-tn', 'state', 'established', '( sport = :8089 )'], 8)
+    if not r or r.returncode != 0:
+        return None
+    out = set()
+    for line in (r.stdout or '').splitlines():
+        cols = line.split()
+        if len(cols) >= 4:
+            host, _, port = cols[3].rpartition(':')
+            if host and port.isdigit():
+                out.add(_norm_host(host) + ':' + port)
+    return out
+
+def count_live_clients(rows):
+    """len(rows), less the closed-connection rows a native 5.9 TAK still lists (see above)."""
+    if not tak_is_59_plus():
+        return len(rows)
+    peers = live_peer_addrs()
+    if peers is None:
+        return len(rows)
+    n = 0
+    for r in rows:
+        if not isinstance(r, dict):
+            n += 1
+            continue
+        host = _norm_host(r.get('ipAddress') or '')
+        port = str(r.get('port') or '').strip()
+        sid = str(r.get('subscriptionUid') or '')
+        if (sid.startswith(('tls:', 'ssl:')) and host and port.isdigit() and not _LOCAL_PEER.match(host)
+                and host + ':' + port not in peers):
+            continue
+        n += 1
+    return n
 
 def scrape_marti(cert_pass):
     """Live connected-client count from Marti subscriptions/all + JVM heap from jcmd."""
@@ -329,7 +455,7 @@ def scrape_marti(cert_pass):
         r = _run(['curl', '-sk', '--max-time', '8', '--cert', ADMIN_PEM, '--key', ADMIN_KEY, MARTI_SUBS_URL])
         if r and r.returncode == 0 and (r.stdout or '').strip():
             try:
-                clients = len(json.loads(r.stdout).get('data', []))
+                clients = count_live_clients(json.loads(r.stdout).get('data', []))
                 ok = 1
             except Exception:
                 ok = 0
@@ -362,6 +488,8 @@ def main():
 
     prev_dev = read_net_dev()
     prev_docker = read_docker_stats()
+    prev_docker_ts = _now()    # when prev_docker was read (a skipped slow tick leaves it behind)
+    slow_skipped = 0           # consecutive slow ticks skipped by the CPU back-off
     prev_cpu = (None, None)
     prev_tcp = {}              # remote_hex -> (tx_queue, unchanged_streak) for stall detection
     last_slow = 0
@@ -408,7 +536,17 @@ def main():
         if ts - last_slow >= SLOW_INTERVAL:
             dt = max(1, ts - last_slow) if last_slow else SLOW_INTERVAL
 
-            if ts - last_bridge_refresh >= 300:        # re-resolve bridges (stacks redeploy)
+            # ops #2273: while the CPU is starved skip every forking sample (docker, jcmd, curl),
+            # at most MAX_SKIPPED_SLOW ticks in a row. /proc-only samples (host_sys, bridge_net)
+            # still run, so the graphs keep their CPU / load line through the event.
+            if _cpu_starved() and slow_skipped < MAX_SKIPPED_SLOW:
+                slow_skipped += 1
+                heavy = False
+            else:
+                slow_skipped = 0
+                heavy = True
+
+            if heavy and ts - last_bridge_refresh >= 300:   # re-resolve bridges (stacks redeploy)
                 bridges = docker_bridge_map()
                 last_bridge_refresh = ts
             for iface, name in list(bridges.items()) + [('lo', 'localhost')]:
@@ -418,26 +556,33 @@ def main():
                                (ts, iface, name,
                                 (c['rx_bytes']-p['rx_bytes'])/dt, (c['tx_bytes']-p['tx_bytes'])/dt))
 
-            cur_docker = read_docker_stats()
-            for name, c in cur_docker.items():
-                p = prev_docker.get(name)
-                nrx = (c['net_rx']-p['net_rx'])/dt if p else 0.0
-                ntx = (c['net_tx']-p['net_tx'])/dt if p else 0.0
-                br  = (c['blk_r']-p['blk_r'])/dt/1e6 if p else 0.0
-                bw  = (c['blk_w']-p['blk_w'])/dt/1e6 if p else 0.0
-                db.execute("INSERT INTO docker_stats VALUES (?,?,?,?,?,?,?,?)",
-                           (ts, name, c['cpu_pct'], c['mem_mb'], max(0, nrx), max(0, ntx),
-                            max(0, br), max(0, bw)))
-            prev_docker = cur_docker
+            if heavy:
+                # The cumulative counters are compared with the LAST docker sample, which is
+                # more than one slow tick back after a skipped tick: divide by that gap.
+                ddt = max(dt, ts - prev_docker_ts)
+                cur_docker = read_docker_stats()
+                for name, c in cur_docker.items():
+                    p = prev_docker.get(name)
+                    nrx = (c['net_rx']-p['net_rx'])/ddt if p else 0.0
+                    ntx = (c['net_tx']-p['net_tx'])/ddt if p else 0.0
+                    br  = (c['blk_r']-p['blk_r'])/ddt/1e6 if p else 0.0
+                    bw  = (c['blk_w']-p['blk_w'])/ddt/1e6 if p else 0.0
+                    db.execute("INSERT INTO docker_stats VALUES (?,?,?,?,?,?,?,?)",
+                               (ts, name, c['cpu_pct'], c['mem_mb'], max(0, nrx), max(0, ntx),
+                                max(0, br), max(0, bw)))
+                prev_docker = cur_docker
+                prev_docker_ts = ts
 
             hs, prev_cpu = read_host_sys(prev_cpu)
             db.execute("INSERT INTO host_sys VALUES (?,?,?,?,?,?,?,?,?)",
                        (ts, hs['cpu_pct'], hs['mem_used_mb'], hs['mem_avail_mb'], hs['swap_used_mb'],
                         hs['disk_used_pct'], hs['load_1'], hs['load_5'], hs['load_15']))
 
-            m = scrape_marti(cert_pass)
-            db.execute("INSERT INTO marti VALUES (?,?,?,?,?)",
-                       (ts, m['heap_used_mb'], m['heap_committed_mb'], m['clients_connected'], m['scrape_ok']))
+            if heavy:
+                m = scrape_marti(cert_pass)
+                db.execute("INSERT INTO marti VALUES (?,?,?,?,?)",
+                           (ts, m['heap_used_mb'], m['heap_committed_mb'], m['clients_connected'], m['scrape_ok']))
+            # (a skipped tick writes no marti row: a gap in the graph is honest, a 0 is not)
 
             last_slow = ts
 

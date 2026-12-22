@@ -42,6 +42,7 @@ import pytest
 
 from test_tak_container_update_order_ops1326 import (   # noqa: E402
     APP, HARDENED_DB, LEGACY_DB, Box, _const, _load, _make_zip, _ns)
+from tak59_stubs import merge_tak59
 
 TOP = 'takserver-docker-hardened-5.8-RELEASE-104'
 
@@ -62,7 +63,7 @@ class Stranded(Box):
 
 
 def _stranded_ns(box):
-    ns = _ns(box)
+    ns = merge_tak59(_ns(box))          # 10.5.0 T1/T2 helpers
     ns['_TAK58_MIN_SCHEMA_VERSION'] = 100
     ns['_tak58_container_schema_version'] = lambda c, pgbin, pw: box.schema
     ns['_tak58_container_pgbin'] = lambda c, m: ('/usr/pgsql-%d/bin' % m) if m in (15, 18) else None
@@ -289,7 +290,7 @@ def test_a_different_zip_on_a_box_with_containers_still_does_the_normal_update(t
     box = Box(tmp_path)                                            # healthy 5.8 R105 box
     z = box.zip_dir / 'takserver-docker-hardened-5.8-RELEASE-106.zip'
     _make_zip(z, 'takserver-docker-hardened-5.8-RELEASE-106', HARDENED_DB)
-    ns = _ns(box)
+    ns = merge_tak59(_ns(box))          # 10.5.0 T1/T2 helpers
     ns['run_takserver_upgrade_container'](str(z))
     st = ns['upgrade_status']
     assert st['complete'], '\n'.join(ns['upgrade_log'])
@@ -335,6 +336,7 @@ def _route_env(tmp_path, *, container=True, bundle=TOP, layout=None, installed='
               '_tak_release_key', '_tak_package_downgrade', '_tak_fmt_release',
               '_tak_cross_minor_downgrade_message', '_tak_container_on_58_data'])
     src = re.search(r"^def takserver_update\(\):.*?(?=^@app\.route)", APP, re.S | re.M).group(0)
+    merge_tak59(n)           # 10.5.0 T1/T2 helpers
     exec(src, n)
     real_exists = os.path.exists
     n['os'] = types.SimpleNamespace(
