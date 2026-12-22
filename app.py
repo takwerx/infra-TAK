@@ -136191,6 +136191,13 @@ def console_password_confirm_length():
     return jsonify({'ok': True, 'meets': meets, 'min_len': CONSOLE_PASSWORD_MIN_LEN})
 
 
+# ops #2560: four passwords exist on a box (console login, Authentik akadmin, TAK Server webadmin,
+# certificate). The uninstall modal asks for the first; the error now says so.
+UNINSTALL_ALL_BAD_PASSWORD = ('Wrong password. This asks for your console login password, the one you use '
+                              'to sign in to this console on port 5001. It is not the Authentik akadmin, '
+                              'TAK Server webadmin or certificate password.')
+
+
 @app.route('/api/console/uninstall-all', methods=['POST'])
 @login_required
 def console_uninstall_all():
@@ -136200,7 +136207,7 @@ def console_uninstall_all():
     confirm = (data.get('confirm') or '').strip().upper()
     auth = load_auth()
     if not auth.get('password_hash') or not check_password_hash(auth['password_hash'], password):
-        return jsonify({'error': 'Invalid admin password'}), 403
+        return jsonify({'error': stored_hash_unusable(auth.get('password_hash')) or UNINSTALL_ALL_BAD_PASSWORD}), 403
     if confirm != 'UNINSTALL':
         return jsonify({'error': 'Type UNINSTALL in the confirmation box to proceed'}), 400
     if full_uninstall_status.get('running'):
