@@ -242,7 +242,8 @@ def _calls(text):
 
 
 def _subject(calls):
-    return [l for l in _calls(calls) if l.startswith('alert ')][-1]
+    # the restart mail, not the extra loop mail of ops #2385 (a third restart in one test sends both)
+    return [l for l in _calls(calls) if l.startswith('alert ') and 'restart loop' not in l][-1]
 
 
 def _worker_runs(box):
