@@ -11399,6 +11399,7 @@ CMOD_ROOT = '/opt'
 CMOD_UNIT_DIR = '/etc/systemd/system'
 CMOD_LOG_DIR = '/var/log'
 CMOD_INSTALL_TIMEOUT = 1800                    # seconds; install.sh is killed after this
+CMOD_SETTLE_CHECKS = 3                         # listener checks (1 s apart) after the port is up
 _CMOD_ID_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,18}')
 _CMOD_REL_RE = re.compile(r'[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}')
 _CMOD_ARG_RE = re.compile(r'[A-Za-z0-9@+=:,./_-]{1,200}')
@@ -11575,8 +11576,9 @@ def _cmod_unit_text(mod_id, exe, env, port, console_dir=None, private_lan=False,
     lines += [f'{k}={v}' for k, v in _cmod_sandbox(mod_id, console_dir, private_lan, dns)]
     # The one port it may bind, where systemd can enforce it: SocketBind*= needs a systemd
     # built with BPF_FRAMEWORK. Ubuntu 22.04 (249), 24.04 (255) and RHEL 9 (252) are not, so
-    # there the lines are accepted and do nothing. What holds everywhere is the check in
-    # _cmod_write_unit: any listener but 127.0.0.1:<port> stops the service.
+    # there the lines are accepted and do nothing. Where they do nothing, the only rule is the
+    # check _cmod_write_unit makes once, after each install and update: a listener other than
+    # 127.0.0.1:<port> stops the service. Nothing watches what the module binds later.
     lines += [f'SocketBindAllow=tcp:{port}', 'SocketBindDeny=any', '',
               '[Install]', 'WantedBy=multi-user.target', '']
     return '\n'.join(lines)
@@ -11862,7 +11864,8 @@ def _cmod_bad_listeners(seen, port):
     """The sockets that break the one-port rule: anything not on loopback, and any TCP listener
     on a port other than the module's own (a loopback port it takes could be one that Authentik
     or another stack needs after a reboot). SocketBindDeny= would refuse these in bind(2), but
-    not on every systemd (_cmod_unit_text), so this check is the rule that holds."""
+    not on every systemd (_cmod_unit_text). This check runs once, after each install and
+    update (_cmod_write_unit); it does not watch the module afterwards."""
     return [s for s in seen if not _cmod_loopback(s[1]) or (s[0] == 'tcp' and s[2] != port)]
 
 
@@ -11897,6 +11900,7 @@ def _cmod_write_unit(req, wait=15.0, sleep=time.sleep):
     uid = pwd.getpwnam(n['user']).pw_uid
     deadline = time.monotonic() + wait
     seen = []
+    settle = 0
     while True:
         seen = _cmod_listeners(uid)
         bad = _cmod_bad_listeners(seen, req['port'])
@@ -11907,7 +11911,11 @@ def _cmod_write_unit(req, wait=15.0, sleep=time.sleep):
             return {'ok': False, 'code': 'DENIED',
                     'error': f'the service listened on {bad[0][1]}:{bad[0][2]}; it must bind '
                              f'127.0.0.1:{req["port"]} only. It was stopped.'}
-        if any(s[0] == 'tcp' and s[2] == req['port'] for s in seen) or time.monotonic() >= deadline:
+        # Once its port is up, keep looking a few more seconds: a module that opens a second
+        # port just after its first is caught too. Still bounded by `wait`.
+        if any(s[0] == 'tcp' and s[2] == req['port'] for s in seen):
+            settle += 1
+        if settle > CMOD_SETTLE_CHECKS or time.monotonic() >= deadline:
             break
         sleep(1.0)
     listening = any(s[0] == 'tcp' and s[2] == req['port'] for s in seen)

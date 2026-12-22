@@ -80,19 +80,23 @@ MODULE_ROOT = '/opt'
 LOG_DIR = '/var/log'
 LOGIN_USER = 'admin'
 
-ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,18}$')      # infratak-mod-<id> fits useradd's 32
-COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
+# Every pattern ends in \Z, not $ ($ also matches before a final newline, and "demo\n" would
+# reach the Caddyfile), and every check uses fullmatch, so either one alone is enough.
+ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,18}\Z')      # infratak-mod-<id> fits useradd's 32
+COMMIT_RE = re.compile(r'^[0-9a-f]{40}\Z')
 _REPO_URL_RE = re.compile(
-    r'^https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100}?)(?:\.git)?/?$')
-_REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$')
-_TOKEN_RE = re.compile(r'^[A-Za-z0-9_]{20,255}$')
-REL_PATH_RE = re.compile(r'^[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}$')
+    r'^https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100}?)(?:\.git)?/?\Z')
+_REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z')
+_TOKEN_RE = re.compile(r'^[A-Za-z0-9_]{20,255}\Z')
+REL_PATH_RE = re.compile(r'^[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}\Z')
 # Words for a command line, a unit's ExecStart= or Environment=: no space, quote, `%`
 # (systemd specifier), `$` (variable), `;` or backslash, so nothing needs quoting.
-ARG_RE = re.compile(r'^[A-Za-z0-9@+=:,./_-]{1,200}$')
-ENV_KEY_RE = re.compile(r'^[A-Z][A-Z0-9_]{0,63}$')
-ENV_VALUE_RE = re.compile(r'^[A-Za-z0-9@+=:,./_-]{0,200}$')
-SUBDOMAIN_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$')
+ARG_RE = re.compile(r'^[A-Za-z0-9@+=:,./_-]{1,200}\Z')
+ENV_KEY_RE = re.compile(r'^[A-Z][A-Z0-9_]{0,63}\Z')
+ENV_VALUE_RE = re.compile(r'^[A-Za-z0-9@+=:,./_-]{0,200}\Z')
+# The site address written into the Caddyfile: checked again there, whatever the registry says.
+HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\Z')
+SUBDOMAIN_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\Z')
 PORT_MIN, PORT_MAX = 1025, 65535
 PORT_PLACEHOLDER = '{port}'
 # Environment names a module may not set: infra-TAK's own and the loader's.
@@ -144,7 +148,7 @@ def parse_repo_url(url):
     url = (url or '').strip() if isinstance(url, str) else ''
     if '@' in url:
         raise CustomModuleError('Put the token in the token box, not in the URL.')
-    m = _REPO_URL_RE.match(url)
+    m = _REPO_URL_RE.fullmatch(url)
     if not m:
         raise CustomModuleError('Enter the repository as https://github.com/<owner>/<repo>.')
     owner, repo = m.group(1), m.group(2)
@@ -158,7 +162,7 @@ def check_ref(ref):
     ref = (ref or '').strip() if isinstance(ref, str) else ''
     if not ref:
         return ''
-    if not _REF_RE.match(ref) or '..' in ref or ref.endswith(('/', '.lock', '.')) or '//' in ref:
+    if not _REF_RE.fullmatch(ref) or '..' in ref or ref.endswith(('/', '.lock', '.')) or '//' in ref:
         raise CustomModuleError('That branch or tag name is not valid.')
     return ref
 
@@ -166,27 +170,27 @@ def check_ref(ref):
 def check_token(token):
     """A GitHub token: classic (ghp_…), fine-grained (github_pat_…) or another gh?_ kind."""
     token = (token or '').strip() if isinstance(token, str) else ''
-    if not _TOKEN_RE.match(token):
+    if not _TOKEN_RE.fullmatch(token):
         raise CustomModuleError('That does not look like a GitHub token (ghp_… or github_pat_…).')
     return token
 
 
 def check_commit(commit):
     commit = (commit or '').strip().lower() if isinstance(commit, str) else ''
-    if not COMMIT_RE.match(commit):
+    if not COMMIT_RE.fullmatch(commit):
         raise CustomModuleError('Check the repository first: the install needs the full commit id it showed.')
     return commit
 
 
 def check_id(mod_id):
-    if not isinstance(mod_id, str) or not ID_RE.match(mod_id):
+    if not isinstance(mod_id, str) or not ID_RE.fullmatch(mod_id):
         raise CustomModuleError(f'{MANIFEST_NAME}: "id" must be 1-19 characters of a-z, 0-9 and -, '
                                 'starting with a letter or digit.')
     return mod_id
 
 
 def _rel_path(v, key):
-    if not isinstance(v, str) or not REL_PATH_RE.match(v) or v.startswith('/') \
+    if not isinstance(v, str) or not REL_PATH_RE.fullmatch(v) or v.startswith('/') \
             or '..' in v.split('/') or '//' in v:
         raise CustomModuleError(f'{MANIFEST_NAME}: "{key}" must be a path inside the repository.')
     return v
@@ -220,7 +224,7 @@ def check_manifest(raw):
     install = _rel_path(raw.get('install', 'install.sh'), 'install')
     args = raw.get('install_args', [])
     if not isinstance(args, list) or len(args) > MAX_ARGS or \
-            not all(isinstance(a, str) and ARG_RE.match(a) for a in args):
+            not all(isinstance(a, str) and ARG_RE.fullmatch(a) for a in args):
         raise CustomModuleError(f'{MANIFEST_NAME}: "install_args" must be a list of plain words '
                                 '(letters, digits and @+=:,./_-).')
     port = raw.get('port')
@@ -238,22 +242,22 @@ def check_manifest(raw):
                                 'inside the repository folder, then its arguments.')
     _rel_path(exe[0], 'service.exec[0]')
     for w in exe[1:]:
-        if not ARG_RE.match(fill_port(w, port)):
+        if not ARG_RE.fullmatch(fill_port(w, port)):
             raise CustomModuleError(f'{MANIFEST_NAME}: "service.exec" arguments must be plain words '
                                     '(letters, digits and @+=:,./_-, and {port}).')
     env = service.get('env', {})
     if not isinstance(env, dict) or len(env) > MAX_ENV:
         raise CustomModuleError(f'{MANIFEST_NAME}: "service.env" must be an object of at most {MAX_ENV} names.')
     for k, v in env.items():
-        if not ENV_KEY_RE.match(k) or k in ENV_DENY or k.startswith(ENV_DENY_PREFIXES):
+        if not ENV_KEY_RE.fullmatch(k) or k in ENV_DENY or k.startswith(ENV_DENY_PREFIXES):
             raise CustomModuleError(f'{MANIFEST_NAME}: "service.env" may not set {k[:64]!r}.')
-        if not isinstance(v, str) or not ENV_VALUE_RE.match(fill_port(v, port)):
+        if not isinstance(v, str) or not ENV_VALUE_RE.fullmatch(fill_port(v, port)):
             raise CustomModuleError(f'{MANIFEST_NAME}: "service.env" value of {k} must be a plain word.')
     route = raw.get('route', {})
     if not isinstance(route, dict) or set(route) - {'subdomain'}:
         raise CustomModuleError(f'{MANIFEST_NAME}: "route" must be {{"subdomain": "<name>"}}.')
     sub = route.get('subdomain', mod_id)
-    if not isinstance(sub, str) or not SUBDOMAIN_RE.match(sub):
+    if not isinstance(sub, str) or not SUBDOMAIN_RE.fullmatch(sub):
         raise CustomModuleError(f'{MANIFEST_NAME}: "route.subdomain" must be one DNS label (a-z, 0-9, -).')
     network = raw.get('network', {})
     if not isinstance(network, dict) or set(network) - {'private_lan'} or \
@@ -405,7 +409,7 @@ def github_commit(owner, repo, ref, token, opener=None, timeout=20):
     except Exception as e:
         raise _github_error(e, owner, repo, token, what=f'find "{ref}" in')
     sha = (data.get('sha') or '').lower() if isinstance(data, dict) else ''
-    if not COMMIT_RE.match(sha):
+    if not COMMIT_RE.fullmatch(sha):
         raise CustomModuleError('GitHub sent an answer this console cannot read.')
     c = data.get('commit') or {}
     who = (c.get('author') or {})
@@ -452,7 +456,7 @@ def show_argv(git, bare_dir, sha, path):
 
 # What `caddy hash-password` prints: bcrypt ($2a$…) or, on old Caddy, its base64 (same rule as
 # Node-RED's edge login). Nothing in it can end a Caddyfile token.
-LOGIN_HASH_RE = re.compile(r'^[A-Za-z0-9+/=$.\-_]{20,200}$')
+LOGIN_HASH_RE = re.compile(r'^[A-Za-z0-9+/=$.\-_]{20,200}\Z')
 STRIP_HEADERS = ('X-Authentik-Username', 'X-Authentik-Groups', 'X-Authentik-Email',
                  'X-Authentik-Name', 'X-Authentik-Uid', 'X-Authentik-Jwt', 'X-Infratak-Proxy-Auth')
 
@@ -479,13 +483,13 @@ def caddy_lines(entry, host, login):
     taken out, then 127.0.0.1:<port>. With no usable login it answers 503: the module is
     never published without one."""
     port = entry.get('port')
-    if not (host and isinstance(port, int) and PORT_MIN <= port <= PORT_MAX
-            and ID_RE.match(entry.get('id') or '')):
+    if not (host and HOST_RE.fullmatch(host) and isinstance(port, int) and PORT_MIN <= port <= PORT_MAX
+            and ID_RE.fullmatch(entry.get('id') or '')):
         return []
     out = [f"# Custom module {entry['id']} (Marketplace)", f'{host} {{', '    route {']
     out += [f'        request_header -{h}' for h in STRIP_HEADERS]
     user, hashed = (login or {}).get('user'), (login or {}).get('hash') or ''
-    if user == LOGIN_USER and LOGIN_HASH_RE.match(hashed):
+    if user == LOGIN_USER and LOGIN_HASH_RE.fullmatch(hashed):
         out += ['        basic_auth {', f'            {user} {hashed}', '        }',
                 '        request_header -Authorization',
                 f'        request_header Cookie "{COOKIE_STRIP_RE}" ""',

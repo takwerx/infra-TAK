@@ -12350,7 +12350,7 @@ def _cm_job_end(ok, error=''):
 
 
 def _cm_has_login(mod_id):
-    return bool(_cm.LOGIN_HASH_RE.match((_cm_logins().get(mod_id) or {}).get('hash') or ''))
+    return bool(_cm.LOGIN_HASH_RE.fullmatch((_cm_logins().get(mod_id) or {}).get('hash') or ''))
 
 
 def _cm_new_login(mod_id):
@@ -12359,7 +12359,7 @@ def _cm_new_login(mod_id):
     Returns {'user', 'password'} or {} when caddy hash-password failed."""
     password = secrets.token_urlsafe(18)
     hashed = _caddy_hash_password(password)
-    if not _cm.LOGIN_HASH_RE.match(hashed or ''):
+    if not _cm.LOGIN_HASH_RE.fullmatch(hashed or ''):
         return {}
     with _CM_LOCK:
         logins = _cm_logins()
@@ -12375,7 +12375,8 @@ def _cm_caddy_site_lines(settings):
         logins = _cm_logins()
         out = []
         for k, e in sorted(registry.items()):
-            if e.get('installed') and _cm.ID_RE.match(k):
+            if e.get('installed') and _cm.ID_RE.fullmatch(k) \
+                    and _cm.SUBDOMAIN_RE.fullmatch(e.get('subdomain') or ''):
                 host = _cm.host_for(e.get('subdomain') or '', settings.get('fqdn'))
                 out += _cm.caddy_lines(e, host, logins.get(k))
         return out
@@ -12536,7 +12537,7 @@ def _cm_job_view():
         return None
     mod_id = _CM_JOB.get('mod') or ''
     log = ''
-    if _cm.ID_RE.match(mod_id):
+    if _cm.ID_RE.fullmatch(mod_id):
         try:
             text = _read_priv(_cm.log_for(mod_id))
         except Exception:
@@ -12554,7 +12555,7 @@ def _cm_public_entry(e, tokens, logins, settings):
         'token_saved': bool(tokens.get(e.get('id'))), 'url': _pub_url(host) if host else '',
         'user': _cm.user_for(e.get('id') or ''), 'folder': _cm.module_dir(e.get('id') or ''),
         'login_user': login.get('user') or '',
-        'has_login': bool(_cm.LOGIN_HASH_RE.match(login.get('hash') or ''))}
+        'has_login': bool(_cm.LOGIN_HASH_RE.fullmatch(login.get('hash') or ''))}
 
 
 def _cm_entry_for(owner, repo, url, ref):
@@ -12632,7 +12633,7 @@ def custom_modules_add_api():
 
 
 def _cm_installed(mod_id):
-    if not isinstance(mod_id, str) or not _cm.ID_RE.match(mod_id):
+    if not isinstance(mod_id, str) or not _cm.ID_RE.fullmatch(mod_id):
         return None
     return _cm_load()[0].get(mod_id)
 

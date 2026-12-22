@@ -318,11 +318,11 @@ def broker():
 
 def test_broker_rules_match_the_module(broker):
     assert broker.CMOD_USER_PREFIX == cm.USER_PREFIX and broker.CMOD_ROOT == cm.MODULE_ROOT
-    assert '^' + broker._CMOD_ID_RE.pattern + '$' == cm.ID_RE.pattern
-    assert '^' + broker._CMOD_ARG_RE.pattern + '$' == cm.ARG_RE.pattern
-    assert '^' + broker._CMOD_REL_RE.pattern + '$' == cm.REL_PATH_RE.pattern
-    assert '^' + broker._CMOD_ENV_KEY_RE.pattern + '$' == cm.ENV_KEY_RE.pattern
-    assert '^' + broker._CMOD_ENV_VALUE_RE.pattern + '$' == cm.ENV_VALUE_RE.pattern
+    assert '^' + broker._CMOD_ID_RE.pattern + r'\Z' == cm.ID_RE.pattern
+    assert '^' + broker._CMOD_ARG_RE.pattern + r'\Z' == cm.ARG_RE.pattern
+    assert '^' + broker._CMOD_REL_RE.pattern + r'\Z' == cm.REL_PATH_RE.pattern
+    assert '^' + broker._CMOD_ENV_KEY_RE.pattern + r'\Z' == cm.ENV_KEY_RE.pattern
+    assert '^' + broker._CMOD_ENV_VALUE_RE.pattern + r'\Z' == cm.ENV_VALUE_RE.pattern
     assert broker._CMOD_ENV_DENY == cm.ENV_DENY and broker._CMOD_ENV_DENY_PREFIXES == cm.ENV_DENY_PREFIXES
     assert (broker._CMOD_PORT_MIN, broker._CMOD_PORT_MAX) == (cm.PORT_MIN, cm.PORT_MAX)
     n = broker._cmod_names('demo')
@@ -534,6 +534,78 @@ def test_remove_deletes_src_prev_and_the_log(broker, tmp_path, monkeypatch):
     assert not top.exists() and not log.exists()
     assert not (units / 'infratak-mod-demo.service').exists()
     assert any(a[-1] == str(top / 'src.prev') for a in ran if os.path.basename(a[0]) == 'rm')
+
+
+def _write_unit_env(broker, tmp_path, monkeypatch, listener_rounds):
+    root, units = tmp_path / 'opt', tmp_path / 'units'
+    (root / 'infratak-mod-demo' / 'src' / 'venv' / 'bin').mkdir(parents=True)
+    (root / 'infratak-mod-demo' / 'src' / 'venv' / 'bin' / 'python').write_text('')
+    units.mkdir()
+    monkeypatch.setattr(broker, 'CMOD_ROOT', str(root))
+    monkeypatch.setattr(broker, 'CMOD_UNIT_DIR', str(units))
+    monkeypatch.setattr(broker, 'CMOD_LOG_DIR', str(tmp_path))
+    monkeypatch.setattr(broker, '_cmod_user_problem', lambda user: '')
+    monkeypatch.setattr(broker, '_cmod_tool', lambda name: '/bin/' + name)
+    ran = []
+    monkeypatch.setattr(broker, '_cmod_run', lambda argv, timeout=60, **kw: (ran.append(argv) or (0, 'active')))
+    monkeypatch.setattr(broker.pwd, 'getpwnam', lambda u: type('P', (), {'pw_uid': 991, 'pw_gid': 991})())
+    monkeypatch.setattr(broker.os, 'fchown', lambda *a: None)
+    rounds = iter(listener_rounds)
+    monkeypatch.setattr(broker, '_cmod_listeners', lambda uid: next(rounds, listener_rounds[-1]))
+    m = cm.check_manifest(_m())
+    req = {'id': 'demo', 'exec': m['exec'], 'env': m['env'], 'port': m['port'], 'private_lan': False}
+    return req, ran
+
+
+def test_write_unit_catches_a_second_port_opened_after_the_first(broker, tmp_path, monkeypatch):
+    own = ('tcp', '127.0.0.1', 18790)
+    req, ran = _write_unit_env(broker, tmp_path, monkeypatch,
+                               [[], [own], [own, ('tcp', '127.0.0.1', 19401)]])
+    r = broker._cmod_write_unit(req, wait=30, sleep=lambda s: None)
+    assert r['code'] == 'DENIED' and '127.0.0.1:19401' in r['error']
+    assert ['/bin/systemctl', 'disable', '--now', 'infratak-mod-demo.service'] in ran
+
+
+def test_write_unit_passes_a_module_on_its_own_port(broker, tmp_path, monkeypatch):
+    own = ('tcp', '127.0.0.1', 18790)
+    req, ran = _write_unit_env(broker, tmp_path, monkeypatch, [[], [own]])
+    assert broker._cmod_write_unit(req, wait=30, sleep=lambda s: None) == {
+        'ok': True, 'active': True, 'listening': True}
+    assert not any('disable' in a for a in ran)
+
+
+@pytest.mark.parametrize('field', ['subdomain', 'id', 'exec', 'env'])
+def test_trailing_newline_is_refused(field):
+    # Python's $ matches before a final newline; "demo\n" must not reach the Caddyfile or a unit.
+    raw = _m()
+    if field == 'exec':
+        raw['service']['exec'] = raw['service']['exec'] + ['--flag\n']
+    elif field == 'env':
+        raw['service']['env']['LOG_LEVEL'] = 'info\n'
+    elif field == 'subdomain':
+        raw['route']['subdomain'] = 'demo\n'
+    else:
+        raw['id'] = 'demo\n'
+    cm.check_manifest(_m())                          # the same manifest without the newline passes
+    with pytest.raises(cm.CustomModuleError):
+        cm.check_manifest(raw)
+
+
+def test_every_console_pattern_refuses_a_trailing_newline():
+    samples = {'ID_RE': 'demo', 'COMMIT_RE': 'a' * 40, '_REF_RE': 'main', '_TOKEN_RE': 'x' * 30,
+               'REL_PATH_RE': 'install.sh', 'ARG_RE': '--port', 'ENV_KEY_RE': 'LOG_LEVEL',
+               'ENV_VALUE_RE': 'info', 'SUBDOMAIN_RE': 'demo', 'HOST_RE': 'demo.ex.org',
+               'LOGIN_HASH_RE': '$2a$14$' + 'a' * 53}
+    for name, ok in samples.items():
+        pat = getattr(cm, name)
+        assert pat.fullmatch(ok) and pat.match(ok), name
+        assert not pat.match(ok + '\n') and not pat.fullmatch(ok + '\n'), name
+
+
+def test_caddy_block_refuses_a_bad_host():
+    login = {'user': 'admin', 'hash': '$2a$14$' + 'a' * 53}
+    for host in ('demo\n.ex.org', 'demo.ex.org\n', 'demo.ex.org {', 'Demo.ex.org'):
+        assert cm.caddy_lines({'id': 'demo', 'port': 18790}, host, login) == []
 
 # ── console routes, end to end against a local repository ────────────────────
 
