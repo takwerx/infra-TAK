@@ -95,6 +95,11 @@ def test_modal_label_names_the_password_it_wants():
     assert 'Console login password' in HELP and 'Not the akadmin, webadmin or certificate password' in HELP
 
 
+def test_disabled_modal_buttons_look_disabled():
+    # the red button is off after the run; without this rule it still looked live (seen on a box, screenshot)
+    assert '#full-uninstall-modal .btn:disabled{opacity:' in HELP
+
+
 # ── 2-4. the modal JS, run in node ──────────────────────────────────────────────
 
 _HARNESS = r'''
