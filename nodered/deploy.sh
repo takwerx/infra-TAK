@@ -373,7 +373,11 @@ PYEOF
 # configs" — the bug that wiped Joe's Red Flag. Persistent (/opt/tak) is NOT in the
 # union (it is the stale source); it stays a last-resort fallback in the gate below.
 # (v0.9.50 — see CLAUDE.md "Node-RED config persistence is SACRED")
-_cp_outof /data/config-backups/latest.json /tmp/_nr_latest.json || rm -f /tmp/_nr_latest.json
+# ops #2548: latest.json can hold the Skydio token and viewer password. Remove any old file first
+# (no symlink race on the fixed name), create the copy under umask 077, then force mode 600.
+rm -f /tmp/_nr_latest.json
+( umask 077; _cp_outof /data/config-backups/latest.json /tmp/_nr_latest.json ) || rm -f /tmp/_nr_latest.json
+[ -f /tmp/_nr_latest.json ] && chmod 600 /tmp/_nr_latest.json
 if [ -f "$NR_CTX_GLOBAL" ] || [ -f /tmp/_nr_latest.json ]; then
   if python3 - "$NR_CTX_GLOBAL" /tmp/_nr_latest.json > /tmp/_nr_union.log 2>&1 <<'PYEOF'
 import json, sys, os

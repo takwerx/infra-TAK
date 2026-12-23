@@ -77,7 +77,7 @@ PASS_HASH = 'sha256:' + base64.b64encode(hashlib.sha256(VPASS.encode()).digest()
 
 _NAMES = ('_MTX_SKYDIO_USER_MARK', '_MTX_SKYDIO_PATH_MARK', '_MTX_SKYDIO_PATH_KEY', '_MTX_SKYDIO_USER_PATH',
           '_MTX_SKYDIO_SECRET_RE', '_MTX_SKYDIO_VIEWER_RE', '_MTX_SKYDIO_VIEWER_PASS_RE',
-          '_MTX_SKYDIO_LOCK', '_mediamtx_skydio_video_patch')
+          '_MTX_SKYDIO_PATH_NAME', '_MTX_SKYDIO_LOCK', '_mediamtx_skydio_video_patch', '_mediamtx_skydio_yaml_ok')
 
 
 def _load(*names, **extra):
@@ -88,7 +88,7 @@ def _load(*names, **extra):
         elif isinstance(n, ast.Assign) and any(getattr(t, 'id', '') in names for t in n.targets):
             src += ast.get_source_segment(APP, n) + '\n\n'
     ns = {'os': os, 're': re, 'hashlib': hashlib, '_b64': base64, 'urllib': urllib, 'threading': threading,
-          '_sudo_wrap': lambda c: c, 'time': types.SimpleNamespace(sleep=lambda s: None)}
+          '_sudo_wrap': lambda c: c, 'yaml': yaml, 'time': types.SimpleNamespace(sleep=lambda s: None)}
     ns.update(extra)
     exec(compile(src, 'app.py', 'exec'), ns)
     return ns
@@ -227,8 +227,8 @@ def test_converge_writes_restarts_once_and_is_quiet_when_current(tmp_path):
     assert 'skydio' in text and VPASS not in text
     blob = repr(logs) + msg
     assert SECRET not in blob and TID not in blob and VPASS not in blob       # never logged or returned
-    assert (tmp_path / 'mediamtx.yml.bak-skydio').read_text() == MTX
     assert ('/usr/local/etc/mediamtx.yml.bak-skydio', 0o600) in state['writes']  # the copy can hold a token
+    assert ['rm', '-f', '/usr/local/etc/mediamtx.yml.bak-skydio'] in state['calls']  # ... and is deleted at the end
     assert conv(TID, SECRET, VUSER, VPASS, logs.append)[0] == 'unchanged'        # idempotent
     assert state['restarts'] == 1
 
@@ -249,6 +249,7 @@ def test_converge_puts_the_old_file_back_when_mediamtx_will_not_start(tmp_path):
     assert cfg.read_text() == MTX                          # the box keeps its streams
     assert state['restarts'] == 2                          # one try, one restore
     assert any('reset-failed' in c for c in state['calls'])      # start-limit-hit (ops #1861)
+    assert ['rm', '-f', '/usr/local/etc/mediamtx.yml.bak-skydio'] in state['calls']  # no old token left behind
     assert SECRET not in repr(logs) + msg
 
 
@@ -373,3 +374,50 @@ def test_no_log_line_in_the_skydio_code_prints_a_secret():
             if '_log(' in line or 'print(' in line or 'jsonify' in line:
                 # `'on' if token_id else ...` only tests the value; it does not print it
                 assert needle not in line.replace('if %s else' % needle, ''), line
+
+
+# ── ops #2548 review fixes: YAML check before the write, quoted user, no "any" ─────────
+
+def test_viewer_user_is_quoted_and_any_is_refused():
+    out = _patch(user='null')
+    doc = yaml.safe_load(out)
+    ours = [u for u in doc['authInternalUsers'] if any(p.get('path') == "~^skydio_[A-Za-z0-9-]+_(color|thermal)$"
+                                                       for p in u.get('permissions', []))]
+    assert ours and ours[0]['user'] == 'null'                  # a string, never YAML null
+    for bad in ('any', 'ANY', 'Any'):
+        assert _patch(user=bad) == MTX                         # "any" would open the path to everybody
+
+
+def test_yaml_check_accepts_our_block_and_nothing_else_changed():
+    ok = _load(*_NAMES)['_mediamtx_skydio_yaml_ok']
+    assert ok(MTX, _patch(), True)
+    assert ok(_patch(), MTX, False)                            # removing is fine too
+
+
+def test_yaml_check_refuses_broken_yaml_and_foreign_changes():
+    ok = _load(*_NAMES)['_mediamtx_skydio_yaml_ok']
+    good = _patch()
+    assert not ok(MTX, good + '\n  : [broken', True)                          # not YAML
+    doc = yaml.safe_load(good)
+    doc['paths']['cam1'] = {'source': 'rtsp://evil'}                          # an operator path changed
+    assert not ok(MTX, yaml.safe_dump(doc), True)
+    assert not ok(MTX, MTX, True)                                              # enable, but no block
+    assert not ok(good, good, False)                                           # disable, but block still there
+    assert not ok(MTX, 'just a string', True)
+
+
+def test_converge_writes_nothing_when_the_yaml_check_fails(tmp_path):
+    ns, cfg, state = _converge_ns(tmp_path)
+    ns['_mediamtx_skydio_yaml_ok'] = lambda cur, new, enabled: False
+    st, msg = ns['_mediamtx_converge_skydio_video'](TID, SECRET, VUSER, VPASS)
+    assert st == 'failed' and 'YAML check' in msg
+    assert state['writes'] == [] and cfg.read_text() == MTX and state['restarts'] == 0
+
+
+def test_converge_checks_the_file_even_when_mediamtx_is_stopped(tmp_path):
+    ns, cfg, state = _converge_ns(tmp_path)
+    ns['subprocess'].run = lambda cmd, **kw: (state['calls'].append(cmd) or types.SimpleNamespace(
+        returncode=3, stdout='inactive\n' if 'is-active' in cmd else '', stderr=''))
+    ns['_mediamtx_skydio_yaml_ok'] = lambda cur, new, enabled: False
+    assert ns['_mediamtx_converge_skydio_video'](TID, SECRET, VUSER, VPASS)[0] == 'failed'
+    assert cfg.read_text() == MTX                              # a stopped MediaMTX cannot catch a bad file, the check must

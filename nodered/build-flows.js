@@ -6499,7 +6499,7 @@ function skydioManagerFn() {
   if (cfg.showMarkers !== false) {
     poll('markers', 30000, '/api/v0/markers?event_time_since=' + encodeURIComponent(new Date(now - 24 * 3600000).toISOString()), 'markers', function (items) { R.markers = items.slice(0, 200); });
   }
-  if (cfg.showMedia !== false) {
+  if (cfg.showMedia === true) {
     poll('media', 30000, '/api/v0/media_files?pre_signed_download_urls=true&captured_since=' + encodeURIComponent(new Date(now - 6 * 3600000).toISOString()), 'media_files', function (items) {
       items = items.filter(function (f) { return f && typeof f.latitude === 'number' && typeof f.longitude === 'number' && f.download_url && (/photo|image/i.test(String(f.kind || '')) || /\.(jpe?g|png|dng)$/i.test(String(f.filename || ''))); });
       items.sort(function (a, b) { return String(b.captured_time || '').localeCompare(String(a.captured_time || '')); });
@@ -6572,7 +6572,7 @@ function skydioManagerFn() {
   if (now - R.lastPolled >= 60000) {
     R.lastPolled = now;
     if (cfg.showMarkers !== false) R.markers.forEach(function (m) { events.push({ kind: 'marker', m: m }); });
-    if (cfg.showMedia !== false) R.media.forEach(function (f) { events.push({ kind: 'media', f: f }); });
+    if (cfg.showMedia === true) R.media.forEach(function (f) { events.push({ kind: 'media', f: f }); });
     if (cfg.showDocks !== false) R.docks.forEach(function (k) { events.push({ kind: 'dock', dock: k }); });
   }
 
@@ -6802,6 +6802,12 @@ const FN_SKYDIO_SAVE = [
   ARRAY_GUARD,
   "var cfg = msg.payload || {};",
   "if (!cfg.id) { msg.payload = { ok:false, error:'missing id' }; return msg; }",
+  "// Server-side checks (ops #2548): the browser checks are not enough, the endpoint can be called directly.",
+  "function _bad(m) { msg.payload = { ok:false, error:m }; return msg; }",
+  "if (cfg.videoHost && !/^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/.test(String(cfg.videoHost))) return _bad('invalid video host');",
+  "if (cfg.videoPort && !(/^[0-9]{1,5}$/.test(String(cfg.videoPort)) && +cfg.videoPort > 0 && +cfg.videoPort < 65536)) return _bad('invalid video port');",
+  "if (cfg.viewerUser && (!/^[A-Za-z0-9._~-]{1,64}$/.test(String(cfg.viewerUser)) || String(cfg.viewerUser).toLowerCase() === 'any')) return _bad('invalid viewer user');",
+  "if (cfg.viewerPass && !/^[A-Za-z0-9._~-]{8,128}$/.test(String(cfg.viewerPass))) return _bad('invalid viewer password');",
   "var configs = _coerceArr(global.get('skydio_configs'));",
   "var idx = configs.findIndex(function(c){ return c.id === cfg.id; });",
   "// The configurator never gets the token back (see Load), so a blank token on save means keep the stored one.",

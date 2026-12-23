@@ -620,6 +620,47 @@ def test_delete_removes_only_that_feed_and_backs_up(tmp_path, built):
     assert r2['ret']['payload']['ok'] is False and len(r2['global']['skydio_configs']) == 2
 
 
+@pytest.mark.parametrize('bad', [
+    {'videoHost': 'a b'}, {'videoHost': 'host/../x'}, {'videoHost': "h'><x"}, {'videoPort': '99999'}, {'videoPort': '0'},
+    {'videoPort': 'abc'}, {'viewerUser': 'a b'}, {'viewerUser': 'any'}, {'viewerUser': 'x' * 65},
+    {'viewerPass': 'short'}, {'viewerPass': 'long-enough\n- user: any'}, {'viewerPass': 'p@ss/word:1234'},
+])
+def test_save_refuses_bad_video_values_on_the_server(tmp_path, built, bad):
+    # ops #2548: the browser checks can be skipped by calling the endpoint directly
+    save = built['by_id']['flow_skydio_cfg_fn_save']['func']
+    stored = [_cfg()]
+    new = dict({'id': 'skydio_1', 'sourceType': 'skydio', 'configName': 'Fleet A'}, **bad)
+    r = _run_fn(tmp_path, save, {'payload': new}, {'skydio_configs': stored})
+    assert r['ret']['payload']['ok'] is False
+    assert r['global']['skydio_configs'] == stored, 'nothing is stored on a refusal'
+
+
+def test_save_accepts_good_video_values(tmp_path, built):
+    save = built['by_id']['flow_skydio_cfg_fn_save']['func']
+    new = {'id': 'skydio_1', 'sourceType': 'skydio', 'configName': 'Fleet A', 'videoEnabled': True,
+           'videoHost': 'tak.example.org', 'videoPort': 8554, 'viewerUser': 'skyviewer', 'viewerPass': 'viewer-pass-9'}
+    r = _run_fn(tmp_path, save, {'payload': new}, {'skydio_configs': [_cfg()]})
+    assert r['ret']['payload']['ok'] is True
+    assert r['global']['skydio_configs'][0]['videoHost'] == 'tak.example.org'
+
+
+def test_photo_links_are_off_unless_the_operator_turned_them_on(tmp_path):
+    # ops #2548: a pre-signed photo link opens for anyone who holds the CoT, so it is opt-in
+    steps = [{'dt': 0, 'topic': 'Fleet A'}, {'dt': 1000, 'topic': 'Fleet A'}]
+    off = _run_mgr(tmp_path, steps, [_cfg()])
+    assert not any('media_files' in q['path'] for q in off['requests'])
+    assert not any('pre_signed' in q['path'] for q in off['requests'])
+    on = _run_mgr(tmp_path, steps, [_cfg(showMedia=True)])
+    assert any('media_files' in q['path'] for q in on['requests'])
+
+
+def test_page_photos_checkbox_starts_off_and_the_name_goes_in_as_text(built):
+    html = built['html']
+    assert 'id="skShowMedia" checked' not in html
+    assert 'cfg.showMedia === true' in html
+    # a config name with "$&" must come out as typed (a replacement STRING would expand it)
+    assert ".replace(/__CONFIG_NAME__/g, function () { return safeName; })" in html
+
 # ── engine tab ──────────────────────────────────────────────────────────────────────────────────────
 
 def _engine_template(html):
@@ -687,6 +728,16 @@ def test_deploy_sh_writes_the_backup_file_private():
     text = (NR / 'deploy.sh').read_text()
     assert 'mode: 0o600' in text or '0o600' in text
     assert 'latest.json' in text
+
+
+def test_deploy_sh_copy_of_latest_json_is_private_and_not_a_symlink_target():
+    # ops #2548: latest.json holds the Skydio token; the temp copy in /tmp must be 0600 and fresh
+    text = (NR / 'deploy.sh').read_text()
+    i = text.index('/data/config-backups/latest.json /tmp/_nr_latest.json')
+    block = text[i - 400:i + 300]
+    assert 'rm -f /tmp/_nr_latest.json' in block                 # no old file or link at the fixed name
+    assert '( umask 077;' in block                                # the docker-exec fallback obeys the umask
+    assert 'chmod 600 /tmp/_nr_latest.json' in block
 
 
 def _nodews_snippet():
