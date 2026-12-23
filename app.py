@@ -65354,10 +65354,6 @@ def cloudtak_uninstall():
             settings['cloudtak_deployment'] = _normalize_cloudtak_deployment_config(cfg)
             save_settings(settings)
             try:
-                _ct_sso_turn_off(lambda m: print(f'cloudtak uninstall: {m}', flush=True), reason='cloudtak uninstalled', cloudtak_gone=True, lock_wait=60)
-            except Exception:
-                pass
-            try:
                 _cloudtak_api_remove('cloudtak uninstall')   # ops #1441: the file goes; the tokens died with the database
             except Exception:
                 pass
@@ -65367,6 +65363,11 @@ def cloudtak_uninstall():
                     _mediamtx_converge_cloudtak_read(cfg=settings['cloudtak_deployment'])
             except Exception as _rd_e:
                 print(f"cloudtak uninstall: MediaMTX read entry warning (continuing): {_rd_e}", flush=True)
+            # GH #154, ops #62: take the CloudTAK sign-in out of Authentik.
+            try:
+                _ct_sso_turn_off(lambda m: print(f'cloudtak uninstall: {m}', flush=True), reason='cloudtak uninstalled', cloudtak_gone=True, lock_wait=60)
+            except Exception:
+                pass
             cloudtak_deploy_log.clear()
             cloudtak_deploy_status.update({'running': False, 'complete': False, 'error': False})
             generate_caddyfile()
