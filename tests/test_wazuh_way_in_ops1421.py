@@ -277,6 +277,24 @@ def test_a_failure_inside_publish_never_raises_and_leaves_the_dashboard_closed()
     assert any('stays closed' in m for m in c.logs)
 
 
+@pytest.mark.parametrize('why', ['app', 'ca', 'token', 'raise'])
+def test_a_host_that_was_live_is_taken_out_of_caddy_when_it_cannot_be_confirmed_again(why):
+    c = Console()
+    assert S.publish(c.ctx, c.logs.append) is True
+    c.order.clear()
+    if why == 'app':
+        c.app_ok = False
+    elif why == 'ca':
+        c.ca = ''
+    elif why == 'token':
+        c.token = ''
+    else:
+        c.ctx['_ensure_authentik_wazuh_app'] = lambda *a, **k: (_ for _ in ()).throw(OSError('down'))
+    assert S.publish(c.ctx, c.logs.append) is False
+    assert c.order[-2:] == ['gen:closed', 'reload'], 'the running Caddy still had the old host'
+    assert not S.published(c.settings) and any('now closed' in m for m in c.logs)
+
+
 def test_published_needs_both_the_flag_and_a_valid_ca():
     assert not S.published({}) and not S.published({S.SETTINGS_KEY: {'published': True}})
     assert not S.published({S.SETTINGS_KEY: {'dashboard_ca': DER_B64}})

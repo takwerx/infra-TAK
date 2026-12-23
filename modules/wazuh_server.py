@@ -489,42 +489,73 @@ def publish(ctx, plog):
     """Give the dashboard its way in. Order matters: the CA is recorded first, then the Authentik
     application is made and checked admin-only, and only then is `published` set and Caddy told.
     Returns True when the host is live. Never raises: the install is already done and the page says
-    what is missing."""
+    what is missing. When the host was live before and this run cannot confirm it (Update, Open the
+    dashboard), the old host is taken out of Caddy too, so "stays closed" is true."""
+    was_live = published(_settings_or_empty(ctx))
+    ok = False
     try:
-        ca = _fetch_dashboard_ca(ctx)
-        cfg = dict(_saved(ctx))
-        if not ca:
-            cfg['published'] = False
-            _save(ctx, cfg)
-            plog('The dashboard certificate could not be read, so the dashboard stays closed.')
-            return False
-        cfg['dashboard_ca'] = ca
-        cfg['published'] = False
-        _save(ctx, cfg)
-        s = ctx['load_settings']() or {}
-        fqdn = (s.get('fqdn') or '').strip()
-        token = (ctx['_get_authentik_env_value'](s, 'AUTHENTIK_TOKEN')
-                 or ctx['_get_authentik_env_value'](s, 'AUTHENTIK_BOOTSTRAP_TOKEN'))
-        if not (fqdn and token):
-            plog('Authentik is not set up on this server, so the dashboard stays closed (no host is published).')
-            return False
-        plog('Making the Authentik application (administrators only) …')
-        if not ctx['_ensure_authentik_wazuh_app'](fqdn, token, plog=plog, settings=s):
-            plog('The Authentik application is not confirmed admin-only, so the dashboard stays closed.')
-            return False
-        cfg['published'] = True
-        _save(ctx, cfg)
-        s = ctx['load_settings']() or {}
-        ctx['generate_caddyfile'](s)
-        if ctx['_caddy_reload'](plog):
-            plog('✓ Caddy reloaded')
-        _reassert_mfa(ctx, plog)
-        host = (ctx['_get_service_domain'](s, DOMAIN_KEY) or '').strip()
-        plog(f'✓ Dashboard: https://{host}/ (Authentik administrators only)')
-        return True
+        ok = _publish_steps(ctx, plog)
     except Exception as e:      # noqa: BLE001
         plog(f'The way in to the dashboard failed: {_kind(e)}. The dashboard stays closed.')
+    if not ok and was_live:
+        _close_host(ctx, plog)
+    return ok
+
+
+def _settings_or_empty(ctx):
+    try:
+        return ctx['load_settings']() or {}
+    except Exception:      # noqa: BLE001
+        return {}
+
+
+def _close_host(ctx, plog):
+    """Take a host that was live out of the running Caddy config."""
+    try:
+        cfg = dict(_saved(ctx))
+        cfg['published'] = False
+        _save(ctx, cfg)
+        ctx['generate_caddyfile'](ctx['load_settings']() or {})
+        if ctx['_caddy_reload'](plog):
+            plog('The dashboard address was open before and is now closed. Press Open the dashboard to try again.')
+            return
+    except Exception as e:      # noqa: BLE001
+        plog(f'Closing the dashboard address failed: {_kind(e)}.')
+    plog('The old dashboard address may still answer until Caddy reloads.')
+
+
+def _publish_steps(ctx, plog):
+    ca = _fetch_dashboard_ca(ctx)
+    cfg = dict(_saved(ctx))
+    if not ca:
+        cfg['published'] = False
+        _save(ctx, cfg)
+        plog('The dashboard certificate could not be read, so the dashboard stays closed.')
         return False
+    cfg['dashboard_ca'] = ca
+    cfg['published'] = False
+    _save(ctx, cfg)
+    s = ctx['load_settings']() or {}
+    fqdn = (s.get('fqdn') or '').strip()
+    token = (ctx['_get_authentik_env_value'](s, 'AUTHENTIK_TOKEN')
+             or ctx['_get_authentik_env_value'](s, 'AUTHENTIK_BOOTSTRAP_TOKEN'))
+    if not (fqdn and token):
+        plog('Authentik is not set up on this server, so the dashboard stays closed (no host is published).')
+        return False
+    plog('Making the Authentik application (administrators only) …')
+    if not ctx['_ensure_authentik_wazuh_app'](fqdn, token, plog=plog, settings=s):
+        plog('The Authentik application is not confirmed admin-only, so the dashboard stays closed.')
+        return False
+    cfg['published'] = True
+    _save(ctx, cfg)
+    s = ctx['load_settings']() or {}
+    ctx['generate_caddyfile'](s)
+    if ctx['_caddy_reload'](plog):
+        plog('✓ Caddy reloaded')
+    _reassert_mfa(ctx, plog)
+    host = (ctx['_get_service_domain'](s, DOMAIN_KEY) or '').strip()
+    plog(f'✓ Dashboard: https://{host}/ (Authentik administrators only)')
+    return True
 
 
 def unpublish(ctx, steps):
