@@ -1012,6 +1012,147 @@ gd_heal_compose_strays() {
 }
 
 # ---------------------------------------------------------------------------
+# ops #2272 (GH #1103): a leftover containerd task folder blocks every `docker start`.
+#
+# Field (10.4.14-alpha, a day after containerd.io 2.4.2 -> 2.4.3): after a container exited under load,
+# every start of it failed with
+#   failed to create task for container: ... mkdir /run/containerd/io.containerd.runtime.v2.task/moby/<id>: file exists
+# containerd had no task for it (`ctr -n moby task ls` empty, `ctr task delete` said not found) and nothing was
+# mounted. The folder was NOT empty (reporter, GH #1103): exec *.pid files, bootstrap.json, config.json, exit.json,
+# init.pid, log, log.json, options.json, runtime, shim-binary-path, an empty rootfs/, and the links `s` and `work`.
+# `rm -rf --one-file-system` on it fixed the start. Guard Dog's alert said "ok" the whole time.
+#
+# gd_stale_task_ids <text>   -> prints each container id (64 hex) that the text names in that error.
+# gd_heal_stale_task <id>    -> removes that one folder when EVERY check below holds. Prints one line.
+#                               rc 0 only when it was removed. The path is built here from the constant and
+#                               the id, never taken from the text.
+#   1. the id is 64 hex and the folder is a real directory (not a symlink)
+#   2. Docker knows the container and says it is not running
+#   3. containerd answers `ctr -n moby task ls -q` and lists no task with that id (no ctr, or no answer: left alone)
+#   4. no live process is the containerd shim for that id (`-id <id>` on its command line; no pgrep: left alone)
+#   5. nothing is mounted at or under the folder
+#   Then `rm -rf --one-file-system`: links inside (`s`, `work`) are removed, never followed, and no mount is crossed.
+# gd_heal_stale_tasks <text> -> heals every id in the text. rc 0 when at least one folder was removed.
+_GD_CTR_TASK_DIR=/run/containerd/io.containerd.runtime.v2.task/moby
+gd_stale_task_ids() {
+  printf '%s\n' "$1" | sed -n 's#.*/moby/\([0-9a-f]\{64\}\): file exists.*#\1#p' | sort -u
+}
+gd_heal_stale_task() {
+  local _id="$1" _dir _run _tasks
+  [[ "$_id" =~ ^[0-9a-f]{64}$ ]] || { echo "stale-task | left alone: not a container id"; return 1; }
+  _dir="$_GD_CTR_TASK_DIR/$_id"
+  if [ -L "$_dir" ] || [ ! -d "$_dir" ]; then
+    echo "stale-task | left alone: ${_id:0:12} has no task folder to clear"; return 1
+  fi
+  _run="$(docker inspect -f '{{.State.Running}}' "$_id" 2>/dev/null)"
+  if [ "$_run" != false ]; then
+    echo "stale-task | left alone: Docker does not report ${_id:0:12} as stopped (state: ${_run:-unknown})"; return 1
+  fi
+  if ! command -v ctr >/dev/null 2>&1 || ! _tasks="$(ctr -n moby task ls -q 2>/dev/null)"; then
+    echo "stale-task | left alone: could not ask containerd about ${_id:0:12} (ctr missing or no answer)"; return 1
+  fi
+  if printf '%s\n' "$_tasks" | grep -qxF -- "$_id"; then
+    echo "stale-task | left alone: containerd still has a task for ${_id:0:12}"; return 1
+  fi
+  if ! command -v pgrep >/dev/null 2>&1; then
+    echo "stale-task | left alone: could not look for a running shim of ${_id:0:12} (no pgrep)"; return 1
+  fi
+  if pgrep -f -- "-id ${_id}( |\$)" >/dev/null 2>&1; then
+    echo "stale-task | left alone: a containerd shim for ${_id:0:12} is still running"; return 1
+  fi
+  if grep -qF -- "$_dir" /proc/self/mountinfo 2>/dev/null; then
+    echo "stale-task | left alone: something is mounted under the task folder of ${_id:0:12}"; return 1
+  fi
+  # GNU rm: --one-file-system. A rm without it (BSD, local test runs) is retried plain: step 5 already showed no mount.
+  rm -rf --one-file-system -- "$_dir" 2>/dev/null
+  [ -e "$_dir" ] || [ -L "$_dir" ] && rm -rf -- "$_dir" 2>/dev/null
+  if [ ! -e "$_dir" ] && [ ! -L "$_dir" ]; then
+    echo "stale-task | removed the leftover containerd task folder of ${_id:0:12} (no task, no shim, no mounts)"; return 0
+  fi
+  echo "stale-task | could not remove the task folder of ${_id:0:12}"; return 1
+}
+# ops #2272 / #2344 (Thu Dec 17, 2026): the second form of the same outage. `docker start` failed with
+#   could not delete stale containerd task object: unknown error after kill: runc did not terminate successfully ...
+#   open /run/containerd/io.containerd.runtime.v2.task/moby/<id>/log.json: no such file or directory
+# The task folder was already gone, but `ctr -n moby task ls` still listed the task, and a containerd-shim-runc-v2
+# for that id had run for 46 hours with no child process and its working folder deleted. `ctr task delete -f` failed
+# the same way. `kill -TERM` on that empty shim made containerd drop the task and `docker start` worked.
+#
+# gd_dead_shim_ids <text>  -> prints each container id (64 hex) named in that error.
+# gd_heal_dead_shim <id>   -> sends TERM to the shim of that one container when EVERY check below holds. One line out.
+#                             rc 0 only when TERM was sent. The pid comes from the process list, never from the text.
+#   1. the id is 64 hex and the task folder is gone (a folder that is still there is the other heal's job)
+#   2. Docker knows the container and says it is not running
+#   3. exactly one process is the shim of that id: `containerd-shim-*` with `-namespace moby` and `-id <id>` on its
+#      command line (a process that only matches the pattern is not counted)
+#   4. that shim has no child process (pgrep -P; no pgrep: left alone)
+#   5. its working folder is deleted (/proc/<pid>/cwd ends in " (deleted)")
+#   Only that one pid gets TERM. Never KILL, never a second pid, never a pattern kill.
+_GD_PROC=/proc
+gd_dead_shim_ids() {
+  printf '%s\n' "$1" | sed -n 's#.*stale containerd task object.*/moby/\([0-9a-f]\{64\}\)/log\.json: no such file or directory.*#\1#p' | sort -u
+}
+gd_heal_dead_shim() {
+  local _id="$1" _dir _run _p _cmd _a0 _pids="" _n=0 _pid _i
+  [[ "$_id" =~ ^[0-9a-f]{64}$ ]] || { echo "dead-shim | left alone: not a container id"; return 1; }
+  _dir="$_GD_CTR_TASK_DIR/$_id"
+  if [ -e "$_dir" ] || [ -L "$_dir" ]; then
+    echo "dead-shim | left alone: the task folder of ${_id:0:12} still exists"; return 1
+  fi
+  _run="$(docker inspect -f '{{.State.Running}}' "$_id" 2>/dev/null)"
+  if [ "$_run" != false ]; then
+    echo "dead-shim | left alone: Docker does not report ${_id:0:12} as stopped (state: ${_run:-unknown})"; return 1
+  fi
+  if ! command -v pgrep >/dev/null 2>&1; then
+    echo "dead-shim | left alone: could not look for the shim of ${_id:0:12} (no pgrep)"; return 1
+  fi
+  for _p in $(pgrep -f -- "-id ${_id}( |\$)" 2>/dev/null); do
+    [[ "$_p" =~ ^[0-9]+$ ]] || continue
+    # Each flag is matched alone: in the real command line "moby" and "-id" share ONE space, so a single
+    # pattern with both flags (each padded with spaces) can never match.
+    _cmd=" $(tr '\0' ' ' < "$_GD_PROC/$_p/cmdline" 2>/dev/null) "
+    _a0="${_cmd# }"; _a0="${_a0%% *}"; _a0="${_a0##*/}"
+    if [[ "$_a0" == containerd-shim-* && "$_cmd" == *" -namespace moby "* && "$_cmd" == *" -id ${_id} "* ]]; then
+      _pids="$_p"; _n=$((_n + 1))
+    fi
+  done
+  if [ "$_n" -ne 1 ]; then
+    echo "dead-shim | left alone: found $_n containerd shim(s) for ${_id:0:12}, need exactly one"; return 1
+  fi
+  _pid="$_pids"
+  if [ -n "$(pgrep -P "$_pid" 2>/dev/null)" ]; then
+    echo "dead-shim | left alone: the shim of ${_id:0:12} still has a child process"; return 1
+  fi
+  case "$(readlink "$_GD_PROC/$_pid/cwd" 2>/dev/null)" in
+    *" (deleted)") ;;
+    *) echo "dead-shim | left alone: the shim of ${_id:0:12} still has its working folder"; return 1 ;;
+  esac
+  if ! kill -TERM "$_pid" 2>/dev/null; then
+    echo "dead-shim | could not stop the empty shim (pid $_pid) of ${_id:0:12}"; return 1
+  fi
+  for _i in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$_pid" 2>/dev/null || break
+    sleep 1
+  done
+  sleep 2   # containerd needs a moment to drop the task before the next start
+  echo "dead-shim | stopped the empty containerd shim (pid $_pid) of ${_id:0:12}: no child, working folder deleted, no task folder"
+  return 0
+}
+# Heals every id either error names. rc 0 when at least one thing was cleared.
+gd_heal_stale_tasks() {
+  local _id _any=1
+  while IFS= read -r _id; do
+    [ -n "$_id" ] || continue
+    gd_heal_stale_task "$_id" && _any=0
+  done < <(gd_stale_task_ids "$1")
+  while IFS= read -r _id; do
+    [ -n "$_id" ] || continue
+    gd_heal_dead_shim "$_id" && _any=0
+  done < <(gd_dead_shim_ids "$1")
+  return "$_any"
+}
+
+# ---------------------------------------------------------------------------
 # ops #1486: TAK's database is a MANAGED / external one (Azure Flexible Server, RDS, or any
 # host named in CoreConfig.xml) and Guard Dog has no SSH path to it.
 #

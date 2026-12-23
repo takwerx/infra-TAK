@@ -181,14 +181,14 @@ def test_update_boot_stagger_service_falls_back_when_the_broker_refuses():
 
     def write_priv(path, text):
         writes.append(text)
-        if len(writes) == 1:
+        if len(writes) < 3:   # a broker from before GH #756 refuses both newer shapes
             raise BrokerError('broker write denied: unit: docker-stagger step not allowed')
 
     chains = _run_writer(write_priv, BrokerError)
-    assert len(writes) == 2 and chains, (writes, chains)
-    assert 'timeout 120 docker stop' in writes[0]
-    assert 'timeout 120' not in writes[1] and 'Wants=docker.service' in writes[1]
-    assert 'TimeoutStartSec=' in writes[1] and 'Requires=' not in writes[1]
+    assert len(writes) == 3 and chains, (writes, chains)
+    assert 'timeout 120 docker stop' in writes[0] and 'timeout 120 docker stop' in writes[1]
+    assert 'timeout 120' not in writes[2] and 'Wants=docker.service' in writes[2]
+    assert 'TimeoutStartSec=' in writes[2] and 'Requires=' not in writes[2]
 
 
 def test_every_console_update_converges_the_unit():

@@ -169,6 +169,7 @@ class Console:
         app = flask.Flask('console_under_test')
         self.app = app
         ns = {
+            '_portal_landing_redirect': lambda: None,   # ops #2556: the user portal is off here
             '__file__': str(tmp_path / 'app.py'), '__name__': 'console_under_test',
             'app': app, 'request': flask.request, 'session': flask.session,
             'jsonify': flask.jsonify, 'redirect': flask.redirect, 'url_for': flask.url_for,
