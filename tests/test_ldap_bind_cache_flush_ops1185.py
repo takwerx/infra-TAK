@@ -369,6 +369,7 @@ def test_provider_already_direct_has_no_cache_to_flush():
 
 def _snapshot_fn(stdout, rc=0):
     ns = {'json': json, '_sudo_wrap': lambda c: c,
+          '_broker_env_for': lambda timeout: None,
           'subprocess': types.SimpleNamespace(
               run=lambda *a, **k: types.SimpleNamespace(returncode=rc, stdout=stdout, stderr=''),
               DEVNULL=None, TimeoutExpired=TimeoutError)}

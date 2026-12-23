@@ -8,12 +8,12 @@ name: PR checks
 #   python3 -m pytest -q -n auto --basetemp ~/pytest-tmp tests   (basetemp must not be under /tmp; needs pytest-xdist, see .github/ci/requirements-test.txt)
 on:
   pull_request:
-    branches: [dev, main, claude/dev-next, next]
+    branches: [dev, main, claude/dev-next, next, claude/hotfix-10.5.1]
     types: [opened, synchronize, reopened, ready_for_review]
   # ops #691: also run on the merged tip. Two PRs can each pass alone and break together; only a
   # run on dev (and main) after the merge sees that.
   push:
-    branches: [dev, main, claude/dev-next, next]
+    branches: [dev, main, claude/dev-next, next, claude/hotfix-10.5.1]
 
 concurrency:
   # ops #1189: a newer push to a PR cancels that PR's older run (nobody needs the old result), but a run
@@ -42,7 +42,14 @@ jobs:
         with:
           python-version: '3.9'
       - run: python -I .github/ci/compile_check.py
-      # simulator/ runs in its own python:3.12 container (simulator/Dockerfile).
+      # simulator/ runs in its own python:3.12 container (simulator/Dockerfile), but the pytest job
+      # (Python 3.10) imports simulator/engine. Code the tests import must compile on the test Python:
+      # a 3.12-only f-string here passed this job and failed pytest 24 minutes later (ops #2295, ops #2287).
+      # Same rule as the 3.9 run above, so it fails in seconds, before pytest starts.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.10'
+      - run: python -I .github/ci/compile_check.py --only simulator/
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
@@ -94,6 +101,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          # ops #2242: a push to dev/next gets the full history. tests/test_relay_forwards_module_ports.py
+          # fails when the relay bootstrap pin is not an ancestor of the branch (a squash merge orphans a
+          # branch commit and "Update Relay" then fetches a URL that 404s). A shallow clone cannot tell,
+          # so the test skips there. PR runs stay shallow (fast); the push run catches it.
+          fetch-depth: ${{ github.event_name == 'push' && 0 || 1 }}
       # tests/test_release_hygiene_ops354.py compares app.py's VERSION with the newest release tag. For a
       # PR into dev it reads only the PR's own README, never dev's live tip, so a release cut after the
       # PR branched can't turn it red (ops #435, ops #586).

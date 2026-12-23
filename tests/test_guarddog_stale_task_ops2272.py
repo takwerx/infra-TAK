@@ -106,6 +106,17 @@ case "$1" in
           echo "Error response from daemon: could not delete stale containerd task object: unknown error after kill: runc did not terminate successfully: exit status 1: unknown: open /run/containerd/io.containerd.runtime.v2.task/moby/$(cat "$T/dead-id")/log.json: no such file or directory" >&2
           exit 1
         fi
+        # old runc state after the empty shim was stopped: the first start fails and clears it (leftover-once),
+        # or it never clears (leftover-always), or the start fails with another error (leftover-other)
+        if [ -f "$T/leftover-once" ] || [ -f "$T/leftover-always" ]; then
+          rm -f "$T/leftover-once"
+          echo "Error response from daemon: failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: container with given ID already exists: unknown" >&2
+          exit 1
+        fi
+        if [ -f "$T/leftover-other" ]; then
+          echo "Error response from daemon: driver failed programming external connectivity" >&2
+          exit 1
+        fi
         [ "$(cat "$T/upmode" 2>/dev/null)" = noop ] || echo running > "$T/tak-portal-worker"
         exit 0 ;;
     esac ;;
@@ -231,7 +242,8 @@ def _calls(text):
 
 
 def _subject(calls):
-    return [l for l in _calls(calls) if l.startswith('alert ')][-1]
+    # the restart mail, not the extra loop mail of ops #2385 (a third restart in one test sends both)
+    return [l for l in _calls(calls) if l.startswith('alert ') and 'restart loop' not in l][-1]
 
 
 def _worker_runs(box):
@@ -485,3 +497,57 @@ def test_the_healthy_case_never_looks_for_a_shim(box):
     calls = box()
     assert _worker_runs(box)
     assert 'pgrep' not in calls and 'dead-shim' not in box.restarts.read_text()
+
+
+# ── after the shim is stopped, the first start says "container with given ID already exists" (ops #2272, test12) ──
+
+def test_the_start_after_the_shim_heal_is_retried_once_for_the_id_already_exists_error(box):
+    pid = box.shim()
+    (box.st / 'leftover-once').write_text('')
+    calls = box()
+    assert not box.alive(pid)
+    assert _worker_runs(box)
+    assert _calls(calls).count('docker compose up -d') == 3          # dead shim, id already exists, then started
+    assert 'alert Guard Dog: TAK Portal restarted on' in calls
+    log = box.restarts.read_text()
+    assert 'stopped the empty containerd shim' in log and 'starting once more' in log
+    assert 'FAILED' not in box.body.read_text()
+
+
+def test_the_retry_is_never_more_than_one(box):
+    pid = box.shim()
+    (box.st / 'leftover-always').write_text('')
+    calls = box()
+    assert not box.alive(pid)
+    assert not _worker_runs(box)
+    assert _calls(calls).count('docker compose up -d') == 3          # no fourth try
+    assert 'could not restart TAK Portal' in _subject(calls)
+    assert 'FAILED' in box.body.read_text() and 'tak-portal-worker' in box.body.read_text()
+
+
+def test_another_error_after_the_heal_is_not_retried(box):
+    pid = box.shim()
+    (box.st / 'leftover-other').write_text('')
+    calls = box()
+    assert not box.alive(pid)
+    assert _calls(calls).count('docker compose up -d') == 2
+    assert 'starting once more' not in box.restarts.read_text()
+    assert 'could not restart TAK Portal' in _subject(calls)
+
+
+def test_no_retry_when_the_heal_did_nothing(box):
+    # a shim that still has a child is left alone: no heal, so no retry for any error text
+    pid = box.shim()
+    (box.st / 'children').write_text('')
+    (box.st / 'leftover-always').write_text('')
+    calls = box()
+    assert box.alive(pid)
+    assert _calls(calls).count('docker compose up -d') == 1
+    assert 'starting once more' not in box.restarts.read_text()
+
+
+def test_a_plain_start_that_works_is_never_retried(box):
+    calls = box()
+    assert _worker_runs(box)
+    assert _calls(calls).count('docker compose up -d') == 1
+    assert 'starting once more' not in box.restarts.read_text()

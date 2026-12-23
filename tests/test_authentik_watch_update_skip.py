@@ -83,6 +83,13 @@ Running migrations:
 {"event": "Booting worker with pid: 120", "logger": "gunicorn.error"}
 '''
 WAITING_FOR_LOCK = '2026-10-22 06:52:12 [info     ] waiting to acquire database lock\n'
+STARTED = '2026-10-22T06:49:50.123456789Z'
+# GH #1099 (CWegs, v10.4.14-alpha, CPU-starved cloud host): the server sat in its schema
+# check after this line for over 5 minutes on every start.
+GH1099_MIGRATING = '''\
+2026-12-15 14:20:02 [info     ] waiting to acquire database lock
+2026-12-15 14:20:03 [info     ] applying django migrations
+'''
 
 
 @pytest.fixture
@@ -155,15 +162,37 @@ def box(tmp_path):
         (state / 'authentik_update_in_progress').write_text(
             body if body is not None else '%d authentik-update 2026.5.7 -> 2026.8.4\n' % (time.time() - age))
 
-    def serverlog(text, running=True):
+    def serverlog(text, running=True, started=STARTED, restarts=None):
+        # docker inspect -f '{{.State.Running}} {{.State.StartedAt}} {{.RestartCount}}'
         (tmp_path / 'serverlog').write_text(text)
-        (tmp_path / 'inspect').write_text('true 2026-10-22T06:49:50.123456789Z\n' if running else '')
+        fields = ['true', started] + ([] if restarts is None else [str(restarts)])
+        (tmp_path / 'inspect').write_text(' '.join(fields) + '\n' if running else '')
 
     def age(name, secs):
+        state.mkdir(exist_ok=True)
         (state / name).write_text('%d\n' % (time.time() - secs))
 
+    def clock(secs, started=STARTED, seen=None):
+        """The migration clock as GH #1099 writes it: first held tick, StartedAt, last held tick."""
+        state.mkdir(exist_ok=True)
+        first = int(time.time() - secs)
+        (state / 'authentik_migrate_since').write_text(
+            '%d %s %d\n' % (first, started, first if seen is None else int(time.time() - seen)))
+
     tick.log, tick.marker, tick.serverlog, tick.age, tick.state = log, marker, serverlog, age, state
+    tick.clock = clock
     return tick
+
+
+def _iso(secs_ago):
+    """A Docker StartedAt for a start secs_ago seconds back."""
+    return time.strftime('%Y-%m-%dT%H:%M:%S.123456789Z', time.gmtime(time.time() - secs_ago))
+
+
+# The startup grace reads StartedAt with GNU date -d, as on every Ubuntu and Rocky box.
+GNU_DATE = subprocess.run(['date', '-u', '-d', '2026-10-22T06:49:50.123456789Z', '+%s'],
+                          capture_output=True).returncode == 0
+needs_gnu_date = pytest.mark.skipif(not GNU_DATE, reason='needs GNU date -d (Linux)')
 
 
 def _restarts(calls):
@@ -314,23 +343,111 @@ def test_migration_hold_is_capped_at_an_hour(box):
     box.serverlog(TEST6_MIGRATING)
     box()
     assert (box.state / 'authentik_migrate_since').exists()
-    box.age('authentik_migrate_since', 3601)
+    box.clock(3601)                                       # the same start, an hour ago
     box(); box()
     calls = box()
     assert 'still running after' in box.log()
     assert _restarts(calls) and 'alert Guard Dog: Authentik restarted' in calls
 
 
-def test_cap_survives_server_restarts_mid_migration(box):
-    # A migration that crash-loops restarts the container (new StartedAt, fresh "waiting to
-    # acquire database lock"), but the hold is timed from the first held tick, not the boot.
+def test_cap_survives_a_crash_loop_mid_migration(box):
+    # A migration that crash-loops is restarted by Docker's restart policy: new StartedAt,
+    # fresh "waiting to acquire database lock", RestartCount > 0. The clock is kept.
     box.serverlog(TEST6_MIGRATING)
     box()
-    box.age('authentik_migrate_since', 3601)
-    box.serverlog(WAITING_FOR_LOCK)
+    box.clock(3601)
+    box.serverlog(WAITING_FOR_LOCK, started='2026-10-22T07:40:00.5Z', restarts=4)
     for _ in range(3):
         calls = box()
     assert _restarts(calls)
+
+
+# ── GH #1099: the migration clock is per server start ────────────────────────
+
+def test_gh1099_stale_clock_does_not_cost_a_new_start_its_hold(box):
+    # restarts.log on the reporter's box: "Authentik migrations still running after 16644s
+    # (last: applying django migrations) — counting HTTP failures again", on a start that
+    # was minutes old. The old one-field clock from an earlier start must not count.
+    box.age('authentik_migrate_since', 16644)
+    box.serverlog(GH1099_MIGRATING, started='2026-12-15T14:20:01.5Z')
+    for _ in range(5):
+        calls = box()
+        assert _restarts(calls) == [] and 'alert' not in calls
+    assert 'still running after' not in box.log()
+    assert 'while its migrations run (last: applying django migrations)' in box.log()
+    assert _fails(box) == 0
+
+
+def test_a_new_start_gets_a_new_clock(box):
+    box.clock(3601, started='2026-12-15T13:00:00.5Z')     # an hour used up by the start before
+    box.serverlog(GH1099_MIGRATING, started='2026-12-15T14:20:01.5Z', restarts=0)
+    for _ in range(4):
+        assert _restarts(box()) == []
+    first, started, _ = (box.state / 'authentik_migrate_since').read_text().split()
+    assert started == '2026-12-15T14:20:01.5Z' and time.time() - int(first) < 60
+
+
+def test_clock_records_the_start_it_belongs_to(box):
+    box.serverlog(TEST6_MIGRATING)
+    box()
+    first, started, seen = (box.state / 'authentik_migrate_since').read_text().split()
+    assert started == STARTED and first == seen
+
+
+# ── GH #1099: startup grace ──────────────────────────────────────────────────
+
+@needs_gnu_date
+def test_gh1099_gunicorn_still_booting_is_held(box):
+    box.serverlog(TEST6_DONE, started=_iso(300), restarts=0)   # migrations done, 503 on
+    for _ in range(5):
+        calls = box()
+        assert _restarts(calls) == [] and 'alert' not in calls
+    assert 'still starting, NOT restarting (grace 15 min)' in box.log()
+    assert _fails(box) == 0
+
+
+@needs_gnu_date
+def test_grace_ends_15_minutes_after_the_start(box):
+    box.serverlog(TEST6_DONE, started=_iso(901), restarts=0)
+    box(); box()
+    calls = box()
+    assert _restarts(calls) == ['docker compose restart -t 30 server worker']
+    assert 'still starting' not in box.log()
+
+
+@needs_gnu_date
+def test_refused_connection_after_the_grace_still_restarts(box):
+    box.serverlog(TEST6_DONE, started=_iso(901), restarts=0)
+    for _ in range(3):
+        calls = box(curl='000 0.00 7')
+    assert _restarts(calls) and 'alert Guard Dog: Authentik restarted' in calls
+
+
+@needs_gnu_date
+def test_grace_runs_from_the_last_migration_tick(box):
+    started = _iso(1500)                                   # 25 min of migrations ...
+    box.clock(1500, started=started, seen=120)             # ... that ended 2 min ago
+    box.serverlog(TEST6_DONE, started=started, restarts=0)
+    for _ in range(4):
+        assert _restarts(box()) == []
+    assert 'still starting' in box.log()
+
+
+@needs_gnu_date
+def test_migration_that_used_its_hour_gets_no_grace(box):
+    started = _iso(3700)
+    box.clock(3700, started=started, seen=0)
+    box.serverlog(TEST6_MIGRATING, started=started, restarts=0)
+    box(); box()
+    calls = box()
+    assert _restarts(calls) and 'still starting' not in box.log()
+
+
+@needs_gnu_date
+def test_crash_loop_gets_no_grace(box):
+    box.serverlog(TEST6_DONE, started=_iso(60), restarts=3)
+    box(); box()
+    assert _restarts(box())
 
 
 def test_healthy_server_clears_the_migration_hold(box):

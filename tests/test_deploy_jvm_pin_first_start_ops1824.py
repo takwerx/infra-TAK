@@ -40,6 +40,7 @@ TREE = ast.parse(APP)
 PKG58 = '/opt/infratak/uploads/takserver_5.8-RELEASE105_all.deb'
 PKG59 = '/opt/infratak/uploads/takserver_5.9-RELEASE12_all.deb'
 JAVA17 = '/usr/lib/jvm/java-17-openjdk-amd64'
+JAVA25 = '/usr/lib/jvm/java-25-openjdk-amd64'
 SETENV_A = '# >>> infra-TAK managed JVM >>>'
 SETENV_B = '# <<< infra-TAK managed JVM <<<'
 # What the TAK 5.8 package leaves in /opt/tak/setenv.sh: no pin block.
@@ -69,7 +70,8 @@ def _pin_ns(tmp_path, setenv_text, installed_version=''):
     setenv.write_text(setenv_text)
     dropin_dir = tmp_path / 'takserver.service.d'
     fake_path = types.SimpleNamespace(exists=lambda p: True, isfile=_real_os.path.isfile,
-                                      realpath=_real_os.path.realpath)
+                                      realpath=_real_os.path.realpath, join=_real_os.path.join,
+                                      basename=_real_os.path.basename)
 
     def _write(path, content, **kw):
         pathlib.Path(path).write_text(content)
@@ -91,17 +93,18 @@ def _pin_ns(tmp_path, setenv_text, installed_version=''):
         '_broker_should_route': lambda: True,
         '_broker_available': lambda: True,
         '_java_alternative_state': lambda fam=None: ('auto', '/usr/lib/jvm/java-25-openjdk-amd64/bin/java'),
-        '_os_upgrade_tak_version_tuple': None,
-        '_tak_jvm_pin_applies': None,
         '_TAK_JVM_PIN_MAX_MAJOR': 5,
-        '_TAK_JVM_PIN_MAX_MINOR': 8,
+        '_TAK_JVM_PIN_MAX_MINOR': 9,
+        '_resolve_java_home': lambda major: JAVA25 if int(major) == 25 else None,
         '_TAK_JVM_DROPIN_DIR': str(dropin_dir),
         '_TAK_JVM_DROPIN': str(dropin_dir / 'jvm-pin.conf'),
         '_TAK_SETENV': str(setenv),
         '_TAK_SETENV_JVM_A': SETENV_A,
         '_TAK_SETENV_JVM_B': SETENV_B,
     }
-    _load(['_os_upgrade_tak_version_tuple', '_tak_jvm_pin_applies', '_TAK_JVM_DROPIN_NEUTRAL', '_unpin_takserver_jvm',
+    _load(['_TAK_VER_RE', '_tak_artifact_version', '_os_upgrade_tak_version_tuple', '_TAK_JAVA25_FROM',
+           '_tak_version_tuple_of', '_tak_required_java', '_tak_jvm_pin_applies', '_tak_pinned_major_in',
+           '_tak_jvm_pin_major', '_resolve_pin_java_home', '_TAK_JVM_DROPIN_NEUTRAL', '_unpin_takserver_jvm',
            '_pin_takserver_jvm'], ns)
     return ns, setenv
 
@@ -116,28 +119,37 @@ def test_pin_with_the_package_version_pins_58_though_nothing_is_installed_yet(tm
     assert '# operator line' in text                     # operator lines kept
 
 
-def test_pin_with_the_package_version_leaves_a_59_box_on_its_own_java(tmp_path):
+def test_pin_with_the_package_version_pins_java_25_on_a_59_box(tmp_path):
     # The installed-version lookup answers '' during a deploy, which used to mean "pin to 17".
+    # 10.5.0 T3: 5.9 is pinned to Java 25 (before T3 it was skipped, PR #946).
+    ns, setenv = _pin_ns(tmp_path, STOCK_SETENV)
+    res = ns['_pin_takserver_jvm'](lambda m: None, version='5.9')
+    assert res['java_home'] == JAVA25
+    assert f'export PATH={JAVA25}/bin:$PATH' in setenv.read_text()
+    assert 'java-17' not in setenv.read_text()
+
+
+def test_pin_leaves_a_release_newer_than_59_on_its_own_java(tmp_path):
     ns, setenv = _pin_ns(tmp_path, STOCK_SETENV)
     logs = []
-    res = ns['_pin_takserver_jvm'](logs.append, version='5.9')
+    res = ns['_pin_takserver_jvm'](logs.append, version='6.0')
     assert 'skipped' in res
     assert setenv.read_text() == STOCK_SETENV
     assert not (tmp_path / 'takserver.service.d').exists()
     assert any('no change made' in m for m in logs)
 
 
-def test_a_box_moved_to_59_by_hand_loses_the_old_pin_ops1877(tmp_path):
+def test_a_box_moved_to_a_newer_release_by_hand_loses_the_old_pin_ops1877(tmp_path):
     """Field, Rocky 9, Dec 8 2026: TAK 5.9 put on by hand over a box this console had pinned to JDK 17.
     The 5.9 unit starts the launch scripts itself, so the drop-in's JAVA_HOME and PATH reach the JVMs,
     and Java 17 cannot load 5.9 (class file 69): takserver.service failed in under a second. The pin
-    this console wrote has to go when it sees 5.9 or newer."""
+    this console wrote has to go when it sees a release newer than the pin line (6.0 and up; 5.9 gets Java 25, test below)."""
     ns, setenv = _pin_ns(tmp_path, STOCK_SETENV)
     dropin = tmp_path / 'takserver.service.d' / 'jvm-pin.conf'
     ns['_pin_takserver_jvm'](lambda m: None, version='5.8')
     assert 'JAVA_HOME=' in dropin.read_text() and SETENV_A in setenv.read_text()
     logs = []
-    res = ns['_pin_takserver_jvm'](logs.append, version='5.9')
+    res = ns['_pin_takserver_jvm'](logs.append, version='6.0')
     assert res['removed'] == ['drop-in', 'setenv.sh'], res
     assert 'JAVA_HOME' not in dropin.read_text() and 'PATH=' not in dropin.read_text()
     assert dropin.read_text().startswith('[Service]\n')
@@ -145,13 +157,26 @@ def test_a_box_moved_to_59_by_hand_loses_the_old_pin_ops1877(tmp_path):
     assert setenv.read_text().startswith('#!/bin/sh\n')
     assert any('pin removed' in m for m in logs)
     # a second console start finds nothing more to do
-    assert ns['_pin_takserver_jvm'](lambda m: None, version='5.9')['removed'] == []
+    assert ns['_pin_takserver_jvm'](lambda m: None, version='6.0')['removed'] == []
     # and a box that goes back to 5.8 is pinned again at the next start
     assert 'drop-in' in ns['_pin_takserver_jvm'](lambda m: None, version='5.8')['changed']
 
 
+def test_a_box_moved_to_59_by_hand_swaps_the_old_17_pin_for_25_ops1877_t3(tmp_path):
+    """The same field case with 10.5.0 T3 in place: 5.9 over a Java 17 pin. Nothing is removed; the pin
+    is rewritten to Java 25, so the 5.9 unit starts (Java 17 cannot load it, class file 69)."""
+    ns, setenv = _pin_ns(tmp_path, STOCK_SETENV)
+    dropin = tmp_path / 'takserver.service.d' / 'jvm-pin.conf'
+    ns['_pin_takserver_jvm'](lambda m: None, version='5.8')
+    assert JAVA17 in setenv.read_text()
+    res = ns['_pin_takserver_jvm'](lambda m: None, version='5.9')
+    assert res['java_home'] == JAVA25, res
+    assert JAVA25 in setenv.read_text() and JAVA17 not in setenv.read_text()
+    assert JAVA25 in dropin.read_text() and JAVA17 not in dropin.read_text()
+
+
 def test_pin_without_a_version_still_judges_by_the_installed_package(tmp_path):
-    ns, setenv = _pin_ns(tmp_path, STOCK_SETENV, installed_version='5.9-RELEASE12')
+    ns, setenv = _pin_ns(tmp_path, STOCK_SETENV, installed_version='6.0-RELEASE12')
     assert 'skipped' in ns['_pin_takserver_jvm'](lambda m: None)
     ns, setenv = _pin_ns(tmp_path, STOCK_SETENV, installed_version='5.7-RELEASE43')
     assert ns['_pin_takserver_jvm'](lambda m: None)['java_home'] == JAVA17
@@ -186,7 +211,8 @@ def _deploy_pin(pkg, pin_result=None, pin_raises=None, setenv_text=''):
         '_TAK_SETENV': '/opt/tak/setenv.sh',
         '_TAK_SETENV_JVM_A': SETENV_A,
     }
-    _load(['_TAK_VER_RE', '_tak_artifact_version', '_tak_deploy_pin_jvm'], ns)
+    _load(['_TAK_VER_RE', '_tak_artifact_version', '_os_upgrade_tak_version_tuple', '_TAK_JAVA25_FROM',
+           '_tak_version_tuple_of', '_tak_required_java', '_tak_deploy_pin_jvm'], ns)
     return ns['_tak_deploy_pin_jvm'], seen, logs
 
 

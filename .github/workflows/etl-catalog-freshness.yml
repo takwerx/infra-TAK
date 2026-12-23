@@ -8,18 +8,20 @@ name: ETL catalog freshness
 # modules/etlrunner/catalog_signing.pub, and goes red when the live serial is newer than the
 # bundled serial (tools/etl_catalog_freshness.py has the exit codes).
 #
-# Weekly on purpose, and NOT a pull_request check: the live catalog moves on its own, so a PR
-# check would turn every open PR red for something the PR did not do.
+# Daily since ops #2257 (it was weekly: three misses in a row). It is NOT a pull_request check:
+# the live catalog moves on its own, so a PR check would turn every open PR red for something
+# the PR did not do.
 #
-# The fix when it is red: copy catalog.json as it is on catalog main into
-# modules/etlrunner/catalog.json and open a PR to dev. This is the last step of every
-# signed-catalog PR. Tests that name an ETL version must ask for "at least X", never an exact pin.
+# Since ops #2257 the copy is automatic: etl-catalog-copy.yml opens the PR to dev. This job is the
+# alarm for when that job fails or its PR waits. The fix when it is red: merge that PR, or copy
+# catalog.json as it is on catalog main into modules/etlrunner/catalog.json and open a PR to dev.
+# Tests that name an ETL version must ask for "at least X", never an exact pin.
 #
 # Public repo, GitHub-hosted runner, no secrets, read-only token: no cost.
 
 on:
   schedule:
-    - cron: '17 15 * * 1'   # Mondays, 8:17 AM PT (7:17 AM in winter)
+    - cron: '17 15 * * *'   # every day, 8:17 AM PT (7:17 AM in winter)
   workflow_dispatch:
 
 concurrency:
