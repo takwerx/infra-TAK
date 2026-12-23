@@ -3680,7 +3680,10 @@ _BUILD_PROGRESS_RE = re.compile(
     r'Starting|Started|Pulling|Pulled|Recreate|Recreated|Running|Waiting|Healthy|Stopping|Stopped|Removing|'
     r'Removed|Restarting|Restarted)\s*$|'
     r'(?:DONE|CACHED|CANCELED|\[[^\]]+\]\s|\.{3}\s*$|sha256:|transferring|resolve\s|exporting|reading\s|writing image|'
-    r'naming to|load build|load metadata|load \.dockerignore|Building\s*$)|-{3,}\s*$|>\s*\[[\w.-]+\s+\d+/\d+\]|'
+    r'naming to|load build|load metadata|load \.dockerignore|Building\s*$)|-{3,}\s*$|'
+    # `docker pull`, one line for each layer: `a1b2c3d4e5f6 Pulling fs layer`, `Downloading [==>  ]  1.2MB/40MB`
+    r'(?:[0-9a-f]{12}:?\s+)?(?:Pulling fs layer|Waiting|Verifying Checksum|Download complete|Pull complete|Already exists|'
+    r'Downloading|Extracting)\b[^:]*$|[\w.-]+\s+(?:Pulling|Pulled|Interrupted)\s*$|>\s*\[[\w.-]+\s+\d+/\d+\]|'
     r'\d+(?:\.\d+)?\s*$)', re.I)
 _BUILD_STEP_PREFIX_RE = re.compile(r'^(?:#\d+\s+)?(?:\d+(?:\.\d+)?\s+)?')
 _BUILD_FAILED_STEP_RE = re.compile(
@@ -3732,6 +3735,19 @@ def _build_failure_text(output, limit=500, tail_lines=6):
         return ''
 
 
+def _compose_error(result, limit=400):
+    """Why a `docker compose up`, `pull` or `build` (or a `docker pull`) failed, in one line for a page or a log.
+
+    The start of the output is only progress ("Container x Creating"); the reason is at the end. Takes a
+    CompletedProcess or the output text. Never empty, never raises."""
+    rc = getattr(result, 'returncode', None)
+    text = result if isinstance(result, str) else '\n'.join(
+        x.decode('utf-8', 'replace') if isinstance(x, bytes) else (x or '')
+        for x in (getattr(result, 'stdout', ''), getattr(result, 'stderr', '')))
+    return (_build_failure_text(text, limit=limit, tail_lines=4) or _mod_result_scrub(_ANSI_RE.sub('', text).strip()[-limit:])
+            or ('no output' + (f', exit code {rc}' if rc is not None else '')))
+
+
 def _mod_result_scrub(text):
     """Defense in depth before command output is stored and shown on a card (which, unlike the
     Diagnostics export, is not passed through _diag_redact): credentials embedded in a URL,
@@ -3740,7 +3756,8 @@ def _mod_result_scrub(text):
         return text
     text = re.sub(r'(?<=://)[^/\s:@]+:[^/\s@]+@', '[REDACTED]@', text)
     text = re.sub(r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}', 'Bearer [REDACTED]', text)
-    return re.sub(r'(?i)\b(password|passwd|secret|token|api[_-]?key)(["\']?\s*[=:]\s*["\']?)([^\s"\',;&]{4,})',
+    # not \b before the word: POSTGRES_PASSWORD=x and DB_SECRET=x are secrets too
+    return re.sub(r'(?i)(?<![A-Za-z0-9])(password|passwd|secret|token|api[_-]?key)(["\']?\s*[=:]\s*["\']?)([^\s"\',;&]{4,})',
                   r'\1\2[REDACTED]', text)
 
 
@@ -21364,7 +21381,7 @@ def netbird_control_api():
             pull = _sp.run(_sudo_wrap(['docker', 'compose', 'pull', 'netbird-server', 'dashboard']),
                            capture_output=True, text=True, cwd=nb_dir, timeout=600)
             if pull.returncode != 0:
-                err = (pull.stderr or pull.stdout or 'docker compose pull failed').strip()[:400]
+                err = _compose_error(pull)
                 return jsonify({'success': False, 'error': err}), 500
         try:
             _netbird_recreate_containers(nb_dir, lambda _m: None)
@@ -25562,7 +25579,7 @@ def _run_remote_assist_update():
                     capture_output=True, text=True, timeout=900, cwd=ra_dir)
         plog((r.stdout + r.stderr).strip()[-600:] or '(no output)')
         if r.returncode != 0:
-            raise RuntimeError(f'docker compose build failed: {r.stderr[:300]}')
+            raise RuntimeError(f'docker compose build failed: {_compose_error(r)}')
         _remote_assist_sync_db_password(ra_dir, pg_password, plog)
         _sp.run(_remote_assist_compose_cmd(ra_dir, 'up', '-d', '--force-recreate', 'nginx'),
                 capture_output=True, text=True, timeout=120, cwd=ra_dir)
@@ -75124,7 +75141,7 @@ def run_cloudtak_update():
             build_cmd = f"cd ~/CloudTAK && {dcc} build --no-cache"
             ok, out = _ssh_probe(remote_cfg, build_cmd, timeout=5400)
             if not ok:
-                plog(f"✗ Build failed on remote: {(out or '')[:600]}")
+                plog(f"✗ Build failed on remote: {_compose_error(out or '', 600)}")
                 _cloudtak_revert_checkout(prev_sha, plog, remote_cfg=remote_cfg)
                 _cloudtak_restore_images(_ct_snap, plog, remote_cfg=remote_cfg)
                 _cloudtak_update_failed_note(plog)
@@ -77338,7 +77355,7 @@ def _webodm_restore_95(wo_dir, compose_path, old_compose, plog, cfg=None):
     _webodm_put_file(cfg, compose_path, old_compose)
     r = _webodm_compose(wo_dir, 'up -d', timeout=180, cfg=cfg)
     if r.returncode != 0:
-        raise RuntimeError(f'docker compose up failed: {(r.stderr or r.stdout or "")[:300]}')
+        raise RuntimeError(f'docker compose up failed: {_compose_error(r)}')
     ok, _why = _webodm_wait_upgraded(300, cfg)
     plog('  ✓ Previous WebODM version is running again with its data' if ok else
          '  ⚠ Previous WebODM version started but does not answer yet — check: docker logs webapp')
@@ -77823,7 +77840,7 @@ def _authentik_recover_compose_conflict(ak_dir, err, plog):
         r = subprocess.run(_sudo_wrap(['docker', 'compose', 'up', '-d', '--remove-orphans']),
                            cwd=ak_dir, capture_output=True, text=True, timeout=300)
     if r.returncode != 0:
-        raise RuntimeError(f'Authentik recovery up -d failed: {(r.stderr or r.stdout)[:400]}')
+        raise RuntimeError(f'Authentik recovery up -d failed: {_compose_error(r)}')
     plog("  ✓ Authentik stack recovered (conflicting containers removed, full up -d)")
 
 
@@ -80673,7 +80690,7 @@ def _netbird_pull_images(images, plog):
                                capture_output=True, text=True, timeout=600)
             if r.returncode == 0:
                 continue
-            err = (r.stderr or r.stdout or 'docker pull failed').strip()[:200]
+            err = _compose_error(r, 200)
         except Exception as e:
             err = str(e)[:200]
         try:
@@ -81845,7 +81862,7 @@ def _netbird_recreate_containers(nb_dir, plog):
     r = _sp.run(_sudo_wrap(['docker', 'compose', 'up', '-d', '--force-recreate']),
                 capture_output=True, text=True, cwd=nb_dir, timeout=120)
     if r.returncode != 0:
-        raise RuntimeError(f'docker compose up --force-recreate failed: {r.stderr[:300]}')
+        raise RuntimeError(f'docker compose up --force-recreate failed: {_compose_error(r)}')
     plog('  ✓ Containers recreated')
 
 
@@ -81933,7 +81950,7 @@ def _run_netbird_deploy(settings):
         if r.returncode != 0:
             if _old_txt:
                 _netbird_revert_compose(nb_dir, _old_txt, plog)
-            raise RuntimeError(f'docker compose up failed: {r.stderr[:300]}')
+            raise RuntimeError(f'docker compose up failed: {_compose_error(r)}')
         # netbird-server reads the host CA bundle through a single-file bind mount, and
         # update-ca-certificates swaps that file, so a container started before a CA was installed
         # keeps the old bundle. Recreate it so the Authentik registration in Step 5 sees the
@@ -81941,7 +81958,7 @@ def _run_netbird_deploy(settings):
         r = _sp.run(_sudo_wrap(['docker', 'compose', 'up', '-d', '--force-recreate', 'netbird-server']),
                     capture_output=True, text=True, cwd=nb_dir)
         if r.returncode != 0:
-            raise RuntimeError(f'docker compose recreate netbird-server failed: {r.stderr[:300]}')
+            raise RuntimeError(f'docker compose recreate netbird-server failed: {_compose_error(r)}')
         plog('✓ Containers running')
 
         plog('')
@@ -84102,7 +84119,7 @@ volumes:
     plog("  Pulling the Node-RED image on remote (~200 MB — the long part on a slow link)...")
     ok, out = _module_run(deploy_cfg, 'cd ~/node-red && docker compose pull 2>&1', timeout=1800, log_fn=plog)
     if not ok:
-        plog(f"✗ docker compose pull failed on remote: {(out or '')[:300]}")
+        plog(f"✗ docker compose pull failed on remote: {_compose_error(out or '')}")
         plog("  Layers that finished are cached — running Deploy again resumes from there.")
         nodered_deploy_status.update({'running': False, 'error': True})
         return
@@ -84111,7 +84128,7 @@ volumes:
     plog("  Starting Node-RED on remote...")
     ok, out = _module_run(deploy_cfg, 'cd ~/node-red && docker compose up -d 2>&1', timeout=180, log_fn=plog)
     if not ok:
-        plog(f"✗ docker compose up failed: {(out or '')[:300]}")
+        plog(f"✗ docker compose up failed: {_compose_error(out or '')}")
         nodered_deploy_status.update({'running': False, 'error': True})
         return
     plog("✓ Node-RED container started on remote")
@@ -86604,7 +86621,7 @@ def authentik_uninstall():
                 r = subprocess.run(_sudo_wrap(['docker', 'compose', 'down', '-v', '--rmi', 'all', '--remove-orphans']), cwd=ak_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
                 steps.append('Stopped and removed Docker containers/volumes/images')
                 if r.returncode != 0:
-                    steps.append(f'(compose reported: {(r.stderr or r.stdout or "").strip()[:200]})')
+                    steps.append(f'(compose reported: {_compose_error(r, 200)})')
                 subprocess.run(f'rm -rf {ak_dir}', shell=True, capture_output=True)
             steps.append('Removed ~/authentik')
         else:
@@ -89277,7 +89294,7 @@ networks:
     plog("  ✓ Previous state cleared")
     ok, out = _module_run(deploy_cfg, 'cd ~/authentik && docker compose pull 2>&1', timeout=600, log_fn=plog)
     if not ok:
-        plog(f"  ⚠ Pull had issues: {(out or '').strip()[:200]}")
+        plog(f"  ⚠ Pull had issues: {_compose_error(out or '', 200)}")
     ok, out = _module_run(deploy_cfg, 'cd ~/authentik && docker compose up -d 2>&1', timeout=600, log_fn=plog)
     if not ok:
         plog(f"✗ Docker Compose failed")
@@ -142038,7 +142055,7 @@ def _startup_harden_tak_portal_ports():
             if r.returncode == 0:
                 print("Startup migration: TAK Portal recreated with 127.0.0.1:3000 binding")
             else:
-                print(f"Startup migration: TAK Portal recreate warning: {(r.stdout or '')[:200]}")
+                print(f"Startup migration: TAK Portal recreate warning: {_compose_error(r, 200)}")
     except Exception as _e:
         print(f"Startup migration: TAK Portal port harden error (non-fatal): {_e}")
 
@@ -142305,7 +142322,7 @@ def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0, db_heal=False
         log("CloudTAK recreate finished after the wait")
         r = None
     if r is not None and r.returncode != 0:
-        log(f"CloudTAK recreate warning: {(r.stdout or '')[:200]}")
+        log(f"CloudTAK recreate warning: {_compose_error(r, 200)}")
         return 'recreate'
     log("CloudTAK recreated with hardened port bindings")
     if db_heal and not _cloudtak_db_login_heal(ct_dir, log):
@@ -148508,8 +148525,7 @@ def _startup_migrations():
                         if _r_ldap.returncode == 0:
                             print("Startup migration: LDAP outpost recreated after YAML heal — bind cache flushed", flush=True)
                         else:
-                            _out = (_r_ldap.stderr or _r_ldap.stdout or '').strip()
-                            print(f"Startup migration: LDAP recreate after heal FAILED: {_out[:600]}", flush=True)
+                            print(f"Startup migration: LDAP recreate after heal FAILED: {_compose_error(_r_ldap, 600)}", flush=True)
                     except Exception as _re_err:
                         print(f"Startup migration: LDAP recreate after heal exception: {_re_err}", flush=True)
         except Exception as _shc_err:
@@ -151697,7 +151713,7 @@ def _post_update_auto_deploy():
                                     if _cloudtak_media_hls_heal(wait=True):
                                         _ct_recreate_clear()
                                 else:
-                                    print(f"  WARNING: CloudTAK recreate returned {_rec.returncode}: {(_rec.stdout or '')[:200]}")
+                                    print(f"  WARNING: CloudTAK recreate returned {_rec.returncode}: {_compose_error(_rec, 200)}")
                             except Exception as _re:
                                 print(f"  WARNING: CloudTAK recreate failed: {_re}")
                     else:
@@ -151780,7 +151796,7 @@ def _post_update_auto_deploy():
                             if _r.returncode == 0:
                                 print("  TAK Portal recreated with 127.0.0.1:3000 binding")
                             else:
-                                print(f"  WARNING: TAK Portal recreate returned {_r.returncode}: {(_r.stdout or '')[:200]}")
+                                print(f"  WARNING: TAK Portal recreate returned {_r.returncode}: {_compose_error(_r, 200)}")
                         except Exception as _re:
                             print(f"  WARNING: TAK Portal recreate failed: {_re}")
                     else:
