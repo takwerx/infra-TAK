@@ -478,23 +478,146 @@ def test_app_chown_call_sites_do_not_dereference():
 
 
 def test_docker_tak_still_drops_the_host_owner_step():
-    """On Docker TAK there is no host `tak` account. The CA rotation's owner and mode lines for
-    cert-metadata.sh must stay a no-op there, also in their `chown -h` form."""
+    """On Docker TAK there is no host `tak` account. The CA rotation's owner and mode step for
+    cert-metadata.sh must stay a no-op there; its old shell form is gone (a root console's
+    shell chmod followed a link), and the argv helper that took its place does nothing there."""
     import shlex
     start = APP.index('def _rotate_tak_cert_cmd(')
     src = APP[start:APP.index('\ndef ', start + 1)]
-    seen = 0
     for container in (True, False):
         ns = {'os': os, 'shlex': shlex, 'TAK_CONTAINER': 'takserver',
               '_tak_is_container': lambda c=container: c}
         exec(compile(src, 'app_rotate_cmd_slice', 'exec'), ns)
-        for line in APP.splitlines():
-            m = re.search(r"\brun\('(chown [^']*cert-metadata\.sh[^']*)'", line)
-            if not m:
-                continue
-            seen += 1
-            got = ns['_rotate_tak_cert_cmd'](m.group(1))
-            assert got == ('true' if container else m.group(1)), (container, line.strip(), got)
-        old = 'chown tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh'
-        assert ns['_rotate_tak_cert_cmd'](old) == ('true' if container else old)
-    assert seen >= 6, seen
+        for old in ('chown tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh',
+                    'chown -h tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh'):
+            assert ns['_rotate_tak_cert_cmd'](old) == ('true' if container else old)
+    assert not re.search(r"\brun\(f?'[^']*chmod[^']*cert-metadata\.sh", APP)
+    assert APP.count('_cert_metadata_native_owner_mode(log)') >= 4     # 3 rotation steps + makeCert
+
+
+def _helper_ns(container, chain):
+    start = APP.index('def _cert_metadata_native_owner_mode(')
+    src = APP[start:APP.index('\ndef ', start + 1)]
+    ns = {'_tak_is_container': lambda: container, '_run_priv_chain': chain}
+    exec(compile(src, 'app_cm_helper_slice', 'exec'), ns)
+    return ns['_cert_metadata_native_owner_mode']
+
+
+def test_cert_metadata_owner_mode_helper():
+    calls, logs = [], []
+
+    def chain(cmds, mode='and', **kw):
+        calls.append((cmds, mode))
+        return subprocess.CompletedProcess(cmds[-1], 0, '', '')
+    assert _helper_ns(True, chain)(logs.append) is True and calls == []
+    assert _helper_ns(False, chain)(logs.append) is True
+    cm = '/opt/tak/certs/cert-metadata.sh'
+    assert calls == [([['chown', '-h', 'tak:tak', cm], ['chmod', '500', cm]], 'and')]
+
+    def bad(cmds, mode='and', **kw):
+        return subprocess.CompletedProcess(cmds[-1], 126, '', 'takwerx_broker: DENIED: link')
+    assert _helper_ns(False, bad)(logs.append) is False
+    assert logs and logs[-1].startswith('  \u2717 Failed (exit 126)') and 'DENIED' in logs[-1]
+
+
+# ---------------------------------------------------------------------------
+# app.py _sudo_wrap on a root console: chown/chmod/tee below /opt/tak go through
+# the broker's `tak-tree` step (box C: chmod 500 and chmod 640 followed a link)
+# ---------------------------------------------------------------------------
+def _sudo_wrap_ns(script):
+    import shutil
+    src = APP[APP.index('def _sudo_wrap('):APP.index('# The one lock every ufw call')]
+    ns = {'os': _Os(), 'shutil': shutil, '_sys': sys, '_BROKER_SCRIPT': script,
+          '_BROKER_CLIENT': '/x/brokerctl.py', '_BROKER_CLIENT_PYFLAGS': ['-I', '-S'],
+          '_UFW_LOCK_PATH': '/run/infratak-ufw.lock', '_TAK_TREE_ROOT': '/opt/tak',
+          '_broker_should_route': lambda: False, '_broker_available': lambda: False}
+    exec(compile(src, 'app_sudo_wrap_slice', 'exec'), ns)
+    return ns['_sudo_wrap']
+
+
+def test_root_console_sudo_wrap_routes_tak_tree_steps():
+    script = str(REPO / 'broker' / 'takwerx_broker.py')
+    wrap = _sudo_wrap_ns(script)
+    head = [sys.executable, '-I', script, 'tak-tree', '--']
+    cm = '/opt/tak/certs/cert-metadata.sh'
+    for cmd in (['chmod', '500', cm],                                 # client cert (box C)
+                ['chmod', '640', '/opt/tak/CoreConfig.xml'],          # hardening (box C)
+                ['chown', '-h', 'tak:tak', cm],
+                ['chown', '-R', '-h', 'tak:tak', '/opt/tak/certs/files'],
+                ['/usr/bin/chmod', '600', cm],
+                ['chmod', '-w', cm],                                  # a mode that looks like an option
+                ['chmod', '600', 'cert-metadata.sh'],                 # relative: the broker decides
+                ['chmod', '600', '/etc/../opt/tak/x'],
+                ['tee', cm], ['tee', '-a', '/opt/tak/CoreConfig.xml']):
+        assert wrap(cmd) == head + cmd, cmd
+    for cmd in (['chmod', '640', '/etc/ssh/sshd_config'],
+                ['chown', '-R', 'takwerx:takwerx', '/opt/infratak/.config'],
+                ['tee', '-a', '/etc/fail2ban/jail.local'],
+                ['cp', '/tmp/x', cm], ['systemctl', 'restart', 'takserver'],
+                ['sudo', 'chmod', '600', cm]):
+        assert wrap(cmd) == cmd, cmd
+    assert wrap(['ufw', 'status'])[:1] in (['flock'], ['ufw'])
+    # no broker script on the box: as before, rather than a command that cannot start
+    assert _sudo_wrap_ns('/nonexistent/takwerx_broker.py')(['chmod', '500', cm]) == ['chmod', '500', cm]
+
+
+def test_root_console_sudo_wrap_leaves_non_root_and_broker_paths():
+    src = APP[APP.index('def _sudo_wrap('):APP.index('def _tak_tree_root_route(')]
+    assert src.index("['sudo', '-n']") < src.index('_tak_tree_root_route(cmd)')
+    assert src.index("'exec', '--']") < src.index('_tak_tree_root_route(cmd)')
+
+
+class _Stdin:
+    def __init__(self, data):
+        import io
+        self.buffer = io.BytesIO(data)
+
+    def isatty(self):
+        return False
+
+
+def _cli(monkeypatch, argv, data=b'', euid=0):
+    monkeypatch.setattr(B.os, 'geteuid', lambda: euid)
+    monkeypatch.setattr(sys, 'stdin', _Stdin(data))
+    return B.main(['tak-tree', '--'] + [str(a) for a in argv])
+
+
+def test_broker_tak_tree_cli_refuses_a_link(tree, monkeypatch, capsysbinary):
+    root, out = tree
+    f = root / 'certs' / 'cert-metadata.sh'
+    f.unlink()
+    f.symlink_to(out / 'target')
+    for argv in (['chmod', '500', f], ['chown', ME, f], ['tee', f]):
+        assert _cli(monkeypatch, argv, b'new\n') == 126, argv
+        err = capsysbinary.readouterr().err
+        assert b'takwerx_broker: DENIED:' in err and b'symbolic link' in err, argv
+        assert _untouched(out), argv
+
+
+def test_broker_tak_tree_cli_runs_normal_names(tree, tmp_path, monkeypatch, capsysbinary):
+    root, _ = tree
+    f = root / 'certs' / 'cert-metadata.sh'
+    assert _cli(monkeypatch, ['chmod', '500', f]) == 0
+    assert _stat.S_IMODE(f.stat().st_mode) == 0o500
+    assert _cli(monkeypatch, ['chown', '-h', ME, f]) == 0
+    c = root / 'CoreConfig.xml'
+    ino = c.stat().st_ino
+    assert _cli(monkeypatch, ['tee', c], b'<t/>\n') == 0
+    assert (c.read_text(), c.stat().st_ino) == ('<t/>\n', ino)
+    assert capsysbinary.readouterr().out.endswith(b'<t/>\n')
+    other = tmp_path / 'other.txt'                         # outside the folder: as it is
+    other.write_text('x')
+    assert _cli(monkeypatch, ['chmod', '640', other]) == 0
+    assert _stat.S_IMODE(other.stat().st_mode) == 0o640
+    assert _cli(monkeypatch, ['chmod', '600', root / 'nope']) == 1
+    assert b'cannot access' in capsysbinary.readouterr().err
+
+
+def test_broker_tak_tree_cli_is_root_only(tree, monkeypatch, capsysbinary):
+    root, _ = tree
+    f = root / 'certs' / 'cert-metadata.sh'
+    before = _stat.S_IMODE(f.stat().st_mode)
+    assert _cli(monkeypatch, ['chmod', '500', f], euid=1000) == 2
+    assert b'must run as root' in capsysbinary.readouterr().err
+    assert _stat.S_IMODE(f.stat().st_mode) == before
+    assert B.main(['tak-tree']) == 2

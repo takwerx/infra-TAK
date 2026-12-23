@@ -13247,15 +13247,63 @@ def _print_selftest(results):
     return 0 if allok else 1
 
 
+def cli_tak_tree(args):
+    """`takwerx_broker.py tak-tree -- <argv...>` (ops #2545). A console that runs as
+    root has no daemon to send its chown, chmod and tee to, so _sudo_wrap runs those
+    through this command. It takes the same step as the daemon's `exec` op: a name
+    below TAK_TREE_ROOT is never resolved through a symbolic link, and a link there
+    is refused (exit 126, the `exec` exit for a DENIED). Any other argv runs as it is.
+    Root only: it runs the command with this process's own rights."""
+    if args and args[0] == '--':
+        args = args[1:]
+    if not args:
+        sys.stderr.write('takwerx_broker tak-tree: no command\n')
+        return 2
+    if os.geteuid() != 0:
+        sys.stderr.write('tak-tree must run as root\n')
+        return 2
+    stdin_data = None
+    if os.path.basename(str(args[0])) == 'tee':
+        stdin_data = b''
+        try:
+            if sys.stdin is not None and not sys.stdin.isatty():
+                stdin_data = sys.stdin.buffer.read()
+        except Exception:
+            stdin_data = b''
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = '/'
+    try:
+        resp = _tak_tree_exec(args, cwd, stdin_data, None, None)
+    except Denied as d:
+        sys.stderr.write(f'takwerx_broker: DENIED: {d}\n')
+        return 126
+    if resp is None:
+        try:
+            return subprocess.run(args, input=stdin_data).returncode
+        except FileNotFoundError:
+            sys.stderr.write(f'takwerx_broker tak-tree: {args[0]}: command not found\n')
+            return 127
+    for stream, key in ((sys.stdout, 'stdout_b64'), (sys.stderr, 'stderr_b64')):
+        data = base64.b64decode(resp.get(key) or '')
+        if data:
+            stream.buffer.write(data)
+            stream.flush()
+    return int(resp.get('returncode', 1))
+
+
 def main(argv):
     if not argv:
-        sys.stderr.write('usage: takwerx_broker.py {serve|exec -- <cmd>|ping|selftest}\n')
+        sys.stderr.write('usage: takwerx_broker.py {serve|exec -- <cmd>|tak-tree -- <cmd>|ping|selftest}\n')
         return 2
     cmd = argv[0]
     if cmd == 'serve':
         return serve()
     if cmd == 'exec':
         return cli_exec(argv[1:])
+    if cmd == 'tak-tree':
+        return cli_tak_tree(argv[1:])
     if cmd == 'ping':
         try:
             r = client_send({'op': 'ping'})

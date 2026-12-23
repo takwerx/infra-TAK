@@ -422,7 +422,40 @@ def _sudo_wrap(cmd):
         # Root console, no broker: take the box-wide ufw lock the broker takes
         # (broker UFW_LOCK_PATH — two unlocked ufw writers drop rules).
         return ['flock', '-w', '90', _UFW_LOCK_PATH] + cmd
+    if _tak_tree_root_route(cmd) and os.path.isfile(_BROKER_SCRIPT):
+        # ops #2545: root console, no broker. A chown/chmod/tee on a name below
+        # /opt/tak runs through the broker's link-safe step (`tak-tree`), as it
+        # does on a broker box, so root never follows a link there.
+        return [_sys.executable, '-I', _BROKER_SCRIPT, 'tak-tree', '--'] + cmd
     return cmd
+
+
+def _tak_tree_root_route(cmd):
+    """ops #2545: True when `cmd` is a chown, chmod or tee that can name a path below
+    _TAK_TREE_ROOT. A path that is relative or holds '..' counts too, so the broker's
+    `tak-tree` step decides it (it runs a path outside the tree as it is). Every other
+    command stays a direct call, with no extra process."""
+    if not cmd or not isinstance(cmd[0], str):
+        return False
+    base = os.path.basename(cmd[0])
+    if base not in ('chown', 'chmod', 'tee'):
+        return False
+    first_word = base in ('chown', 'chmod')      # the mode or the owner
+    plain = False
+    for a in cmd[1:]:
+        if not isinstance(a, str):
+            return False
+        if _TAK_TREE_ROOT in a:
+            return True                          # an operand, a --reference= or a mode slot
+        if a.startswith('-') and not plain:
+            plain = a == '--'
+            continue
+        if first_word:
+            first_word = False
+            continue
+        if not a.startswith('/') or '..' in a.split('/'):
+            return True
+    return False
 
 
 # The one lock every ufw call on the box holds — broker/takwerx_broker.py UFW_LOCK_PATH
@@ -47490,7 +47523,30 @@ def _cert_metadata_prepare_for_makecert(log=None):
     if _tak_is_container():
         _container_readable(cm, log)
     else:
-        _run_priv_chain([['chown', '-h', 'tak:tak', cm], ['chmod', '500', cm]], 'and')
+        _cert_metadata_native_owner_mode(log)
+
+
+def _cert_metadata_native_owner_mode(log=None):
+    """Native TAK: cert-metadata.sh back to tak:tak, mode 500, as argv steps through
+    _sudo_wrap (ops #2545: a shell-string chmod run by a root console follows a link
+    there; _sudo_wrap sends it through the link-safe step). Docker TAK: no step, as the
+    CA rotation's shell form was there (_rotate_tak_cert_cmd dropped both parts).
+    Returns True when both steps passed or there was nothing to do."""
+    if _tak_is_container():
+        return True
+    cm = '/opt/tak/certs/cert-metadata.sh'
+    try:
+        r = _run_priv_chain([['chown', '-h', 'tak:tak', cm], ['chmod', '500', cm]], 'and', timeout=60)
+    except Exception as e:
+        if log:
+            log(f"  ✗ Exception: {e}")
+        return False
+    if r is not None and r.returncode != 0:
+        if log:
+            err = (r.stderr or r.stdout or '').strip()[:200]
+            log(f"  ✗ Failed (exit {r.returncode}): {err}")
+        return False
+    return True
 
 
 def _container_readable(path, log=None):
@@ -112976,7 +113032,7 @@ def takserver_rotate_intca():
 
             log("")
             log(f"Step 2/7: Creating new Intermediate CA: {new_ca_name}...")
-            run('chown -h tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh')
+            _cert_metadata_native_owner_mode(log)
             run(f'grep -qE "^CA_VALIDITY=" /opt/tak/certs/cert-metadata.sh 2>/dev/null && sed -i "s/^CA_VALIDITY=.*/CA_VALIDITY={int_validity_days}/" /opt/tak/certs/cert-metadata.sh || true', check=False)
             run(f'grep -qE "^INTERMEDIATE_VALIDITY" /opt/tak/certs/cert-metadata.sh 2>/dev/null && sed -i "s/^INTERMEDIATE_VALIDITY.*/INTERMEDIATE_VALIDITY={int_validity_days}/" /opt/tak/certs/cert-metadata.sh || true', check=False)
             log(f"  New intermediate validity: {int_validity_days} days (capped by root if needed)")
@@ -113005,7 +113061,7 @@ def takserver_rotate_intca():
 
             log("")
             log("Step 4/7: Regenerating all client certificates...")
-            run('chown -h tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh')
+            _cert_metadata_native_owner_mode(log)
             regen_count = 0
             regen_failed = []
             for name in _rotate_client_cert_names(cert_dir, skip=(old_ca_name, new_ca_name)):
@@ -113606,7 +113662,7 @@ def takserver_rotate_rootca():
 
             log("")
             log(f"Step 2/8: Creating new Root CA: {new_root_name}...")
-            run('chown -h tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh')
+            _cert_metadata_native_owner_mode(log)
             _patch_cert_metadata_password(cert_pass)
             if not run(f'cd /opt/tak/certs && echo "{new_root_name}" | runuser -u tak -- /opt/tak/certs/makeRootCa.sh 2>&1'):
                 raise Exception('Failed to create new Root CA')
