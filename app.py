@@ -22451,6 +22451,8 @@ def _conn_anchor_status():
         # ops #2095: does the relay pass the client's real address to this box ('on'/'off')?
         out['keep_source'] = anchor.get('keep_source') or 'off'
         out['keep_source_note'] = anchor.get('keep_source_note') or ''
+        # ops #2280: a box 2..N has a switch key (no relay login) when this is true.
+        out['box_key'] = bool(anchor.get('box_key'))
         # v10.1.10: is the relay running the bootstrap we currently ship? Relays
         # provisioned by an older console keep whatever that version wrote — e.g.
         # the pre-hardening prober that bound 0.0.0.0 instead of the tunnel IP
@@ -22755,6 +22757,7 @@ def connectivity_anchor_disconnect_api():
     _shared = (_a.get('slot') or 1) > 1
     if _shared:
         _conn_forget_relay_key()
+    _conn_forget_box_key()
     _run_priv_chain([
         ['systemctl', 'disable', 'wg-quick@%s' % _CONN_WG_IF],
         ['systemctl', 'stop', 'wg-quick@%s' % _CONN_WG_IF],
@@ -22790,12 +22793,16 @@ def connectivity_anchor_disconnect_api():
 # remote code (CLAUDE.md supply-chain rule). WHEN YOU EDIT connectivity-anchor-
 # bootstrap.sh: commit it, then update BOTH the commit SHA in the URL and the digest
 # below (`git show <sha>:scripts/connectivity-anchor-bootstrap.sh | shasum -a 256`).
-_CONN_ANCHOR_BOOTSTRAP_COMMIT = 'fba511e1f088f570c5be69dbc8da637313900e1f'
-_CONN_ANCHOR_BOOTSTRAP_SHA256 = '97debccc6b869d80583fa0344f32018d70a3a423e4810233c3f6cf93440f3696'
+_CONN_ANCHOR_BOOTSTRAP_COMMIT = '33f32654adadc1deaf6f923ce63423fbb07337c9'
+_CONN_ANCHOR_BOOTSTRAP_SHA256 = '9f4bb7a6ca54b36a241b8e1ecb7138b127b81fa2cc461cb092abfb7f128c2c06'
 _CONN_ANCHOR_BOOTSTRAP_RAW = ('https://raw.githubusercontent.com/takwerx/infra-TAK/'
                               + _CONN_ANCHOR_BOOTSTRAP_COMMIT
                               + '/scripts/connectivity-anchor-bootstrap.sh')
 _CONN_ANCHOR_KEY_PATH = os.path.expanduser('~/.ssh/infratak_anchor')
+# ops #2280: a box 2..N keeps NOT the relay login but this small key. The relay stores it as an
+# authorized_keys line with a forced command, so it can only run keep-source, mask-source or
+# status for this box's own tunnel address (scripts/connectivity-anchor-bootstrap.sh box-switch).
+_CONN_BOX_KEY_PATH = os.path.expanduser('~/.ssh/infratak_relay_box')
 _CONN_SSH_USER_RE = re.compile(r'^[a-z_][a-z0-9_-]{0,31}$')
 _connectivity_provision_status = {'running': False, 'complete': False, 'error': '', 'log': []}
 
@@ -22845,11 +22852,67 @@ def _conn_write_anchor_key(key_text):
     return True, ''
 
 
-def _conn_anchor_ssh(anchor_ip, ssh_user, remote_cmd, timeout=180):
-    """Run one command on the anchor over SSH with the uploaded key. Returns (ok, output)."""
+def _conn_anchor_ssh(anchor_ip, ssh_user, remote_cmd, timeout=180, key_path=None):
+    """Run one command on the anchor over SSH with the uploaded key. Returns (ok, output).
+
+    key_path (ops #2280): the box key of a box 2..N. The relay runs only its own fixed command
+    for that key, whatever remote_cmd says."""
     host_cfg = {'host': anchor_ip, 'ssh_user': ssh_user, 'ssh_port': 22,
-                'auth_method': 'ssh_key', 'ssh_key_path': _CONN_ANCHOR_KEY_PATH}
+                'auth_method': 'ssh_key', 'ssh_key_path': key_path or _CONN_ANCHOR_KEY_PATH}
     return _ssh_probe(host_cfg, remote_cmd, timeout=timeout)
+
+
+_CONN_BOX_KEY_PUB_RE = re.compile(r'^ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43})(?: .*)?$')
+
+
+def _conn_forget_box_key():
+    """Delete this box's own small relay key and its public half. Never raises."""
+    for _p in (_CONN_BOX_KEY_PATH, _CONN_BOX_KEY_PATH + '.pub'):
+        try:
+            if os.path.exists(_p):
+                os.remove(_p)
+        except Exception:
+            pass
+
+
+def _conn_make_box_key():
+    """Make a fresh ed25519 box key. Returns (key base64, error). The private half stays on this box."""
+    _conn_forget_box_key()
+    try:
+        os.makedirs(os.path.dirname(_CONN_BOX_KEY_PATH), mode=0o700, exist_ok=True)
+        r = subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'infratak-relay-box',
+                            '-f', _CONN_BOX_KEY_PATH], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            return '', 'Could not make the box key: %s' % ((r.stderr or r.stdout or '').strip()[:200])
+        os.chmod(_CONN_BOX_KEY_PATH, 0o600)
+        with open(_CONN_BOX_KEY_PATH + '.pub') as f:
+            m = _CONN_BOX_KEY_PUB_RE.match(f.read().strip())
+        if not m:
+            _conn_forget_box_key()
+            return '', 'The box key did not look like an ssh-ed25519 key.'
+        return m.group(1), ''
+    except Exception as e:
+        _conn_forget_box_key()
+        return '', 'Could not make the box key: %s' % str(e)[:200]
+
+
+def _conn_authorize_box_key(anchor_ip, ssh_user, tun):
+    """Make this box's key and hand its public half to the relay, using the relay login that is
+    on this box right now (Join, or the one-time upload). Returns (ok, error, old_relay).
+
+    old_relay is True when the relay script has no such command: the box then keeps the relay
+    address (as before) and the note says Update Relay."""
+    b64, err = _conn_make_box_key()
+    if not b64:
+        return False, err, False
+    ok, out = _conn_anchor_ssh(
+        anchor_ip, ssh_user,
+        'sudo bash ~/connectivity-anchor-bootstrap.sh authorize-box-key %s ssh-ed25519 %s' % (tun, b64),
+        timeout=60)
+    if not ok:
+        _conn_forget_box_key()
+        return False, _conn_relay_error(out), ('Usage:' in (out or ''))
+    return True, '', False
 
 
 def _run_connectivity_provision(anchor_ip, ssh_user, wg_port):
@@ -23130,19 +23193,36 @@ def _run_connectivity_join_inner(anchor_ip, ssh_user, public_ip, private_addr):
             _conn_relay_remove_box(anchor_ip, ssh_user, pub)
             st.update({'running': False, 'complete': True, 'error': err})
             return
+        # ops #2280: hand the relay a small key that can only switch THIS box's client address,
+        # so this box can get the real client address without keeping the relay login.
+        _conn_prov_log('Giving the relay this box\'s own switch key…')
+        bk_ok, bk_err, bk_old = _conn_authorize_box_key(anchor_ip, ssh_user, tun)
+        if not bk_ok:
+            _conn_prov_log('No switch key: %s. This box keeps the relay address for now.' % (
+                'the relay needs Update Relay first' if bk_old else bk_err))
         settings = load_settings()
         settings['connectivity_anchor'] = {
             'anchor_ip': anchor_ip, 'anchor_pubkey': anchor_pubkey,
             'wg_port': wg_port, 'box_pubkey': box_pub, 'provisioned': True,
             'bootstrap_sha': _CONN_ANCHOR_BOOTSTRAP_SHA256,
-            # ops #1495: boxes 2..N on a shared relay. No ssh_user: this box keeps no relay login.
+            # ops #1495: boxes 2..N on a shared relay. No relay login stays on this box.
             'slot': int(ms.group(1)), 'box_wg_ip': tun,
             'public_ip': public_ip, 'relay_private_addr': private_addr,
         }
+        if bk_ok:
+            settings['connectivity_anchor']['box_key'] = True
+            settings['connectivity_anchor']['box_ssh_user'] = ssh_user
         save_settings(settings)
         held_slot_key = None
         # ops #2350: this box's own tunnel address (.3 and up) goes on Caddy's :9997 bind now.
         _conn_apply_caddy_bind(_conn_prov_log)
+        if bk_ok:
+            try:
+                _ks_state, _ks_note = _conn_keep_source_enable(_conn_prov_log)
+                if _ks_state != 'on':
+                    _conn_prov_log('Client address: %s' % _ks_note)
+            except Exception as _ks_e:
+                _conn_prov_log('Client address step skipped: %s' % str(_ks_e)[:150])
         _conn_prov_log('Done. Point this box\'s DNS names at %s. The tunnel is dialing — status will show connected shortly.' % public_ip)
         st.update({'running': False, 'complete': True, 'error': ''})
     except Exception as ex:
@@ -23473,18 +23553,20 @@ def _conn_keep_source_enable(log_fn=None):
         anchor = load_settings().get('connectivity_anchor') or {}
         if not anchor.get('anchor_ip'):
             return 'off', 'No relay is configured on this box.'
-        if (anchor.get('slot') or 1) > 1:
+        shared = (anchor.get('slot') or 1) > 1
+        if shared and not (anchor.get('box_key') and os.path.exists(_CONN_BOX_KEY_PATH)):
             return _conn_keep_source_record(
-                'off', 'This box shares a relay as box 2 or later. It keeps the relay address for now.')
+                'off', 'This box shares a relay as box 2 or later and has no switch key yet. '
+                       'Upload the relay .key once to turn on real client addresses.')
         ok, why = _conn_move_box_to_return_routes(_log)
         if not ok:
             return _conn_keep_source_record('off', why)
         ok, why = _conn_return_routes_live()
         if not ok:
             return _conn_keep_source_record('off', why)
-        if not os.path.exists(_CONN_ANCHOR_KEY_PATH):
+        if not shared and not os.path.exists(_CONN_ANCHOR_KEY_PATH):
             return _conn_keep_source_record('off', 'The relay login is not on this box. Use Set Up Relay with the .key file again.')
-        ssh_user = anchor.get('ssh_user') or 'ubuntu'
+        ssh_user = (anchor.get('box_ssh_user') if shared else anchor.get('ssh_user')) or 'ubuntu'
         if not _CONN_SSH_USER_RE.fullmatch(ssh_user):
             ssh_user = 'ubuntu'
         tun = _conn_box_wg_ip(anchor)
@@ -23500,8 +23582,14 @@ def _conn_keep_source_enable(log_fn=None):
                 time.sleep(4)
         if not answered:
             return _conn_keep_source_record('off', 'The relay did not answer a test connection, so nothing was changed on it.')
-        base = 'sudo bash ~/connectivity-anchor-bootstrap.sh %s ' + tun
-        okk, out = _conn_anchor_ssh(anchor['anchor_ip'], ssh_user, base % 'keep-source', timeout=60)
+        def _switch(verb):
+            if shared:
+                # The relay runs its own fixed command for the box key, for this box's address only.
+                return _conn_anchor_ssh(anchor['anchor_ip'], ssh_user, verb, timeout=60,
+                                        key_path=_CONN_BOX_KEY_PATH)
+            return _conn_anchor_ssh(anchor['anchor_ip'], ssh_user,
+                                    'sudo bash ~/connectivity-anchor-bootstrap.sh %s %s' % (verb, tun), timeout=60)
+        okk, out = _switch('keep-source')
         if not okk:
             if 'Usage:' in (out or ''):
                 return _conn_keep_source_record('off', 'The relay needs updating first (Update Relay).')
@@ -23513,15 +23601,62 @@ def _conn_keep_source_enable(log_fn=None):
                 break
             time.sleep(2)
         if not good:
-            _conn_anchor_ssh(anchor['anchor_ip'], ssh_user, base % 'mask-source', timeout=60)
+            _switch('mask-source')
             return _conn_keep_source_record('off', 'A test connection failed after the switch, so the relay was put back.')
         _log('The relay now passes the real client address to this box.')
         return _conn_keep_source_record('on', '')
 
 
+def _conn_install_box_key_with_login(anchor, ssh_user, key_text):
+    """A box 2..N that joined before ops #2280 has no switch key. Use the relay login once to
+    hand the relay one, then delete the login again. Returns (ok, error)."""
+    if not _CONN_SSH_USER_RE.fullmatch(ssh_user or ''):
+        return False, 'SSH username has invalid characters.'
+    if _connectivity_provision_status.get('running'):
+        return False, 'A provisioning run is already in progress.'
+    tun = _conn_box_wg_ip(anchor)
+    key_ok, key_err = _conn_write_anchor_key(key_text)
+    if not key_ok:
+        return False, key_err
+    try:
+        # Marker first: a restart before the delete below makes the next start-up delete the login.
+        try:
+            with open(_CONN_JOIN_MARKER_PATH, 'w') as _mf:
+                _mf.write('box key install in progress\n')
+        except Exception:
+            pass
+        ok, out = _conn_anchor_ssh(anchor['anchor_ip'], ssh_user, 'echo relay-reachable', timeout=25)
+        if not ok:
+            return False, 'Could not reach the relay: %s' % _conn_relay_error(out)
+        ok, err, old_relay = _conn_authorize_box_key(anchor['anchor_ip'], ssh_user, tun)
+        if not ok:
+            return False, ('The relay needs updating first (Update Relay on the first box).'
+                           if old_relay else 'The relay would not take the box key: %s' % err)
+        s = load_settings()
+        a = s.get('connectivity_anchor') or {}
+        a['box_key'] = True
+        a['box_ssh_user'] = ssh_user
+        s['connectivity_anchor'] = a
+        save_settings(s)
+        return True, ''
+    finally:
+        _conn_forget_relay_key()
+        try:
+            os.remove(_CONN_JOIN_MARKER_PATH)
+        except OSError:
+            pass
+
+
 @app.route('/api/connectivity/anchor/keep-source', methods=['POST'])
 @login_required
 def connectivity_anchor_keep_source_api():
+    data = request.get_json(silent=True) or {}
+    anchor = load_settings().get('connectivity_anchor') or {}
+    if (anchor.get('slot') or 1) > 1 and not anchor.get('box_key') and data.get('ssh_private_key'):
+        ok, why = _conn_install_box_key_with_login(anchor, (data.get('ssh_user') or 'ubuntu').strip(),
+                                                   data.get('ssh_private_key') or '')
+        if not ok:
+            return jsonify({'success': False, 'state': 'off', 'error': why}), 400
     state, note = _conn_keep_source_enable()
     return jsonify({'success': state == 'on', 'state': state, 'message' if state == 'on' else 'error': note or 'Done.'}), \
         (200 if state == 'on' else 400)
@@ -23534,6 +23669,15 @@ def _startup_reassert_relay():
     acts on a SHA mismatch, so it is a no-op on every boot after the first."""
     try:
         anchor = (load_settings().get('connectivity_anchor') or {})
+        # ops #2280: a box 2..N has no relay login. With its switch key it does the same steps
+        # as box 1 (return routes, relay switch, test connection); it never re-asserts the relay.
+        if (anchor.get('slot') or 1) > 1:
+            if anchor.get('box_key') and anchor.get('keep_source') != 'on' \
+                    and os.path.exists(_CONN_BOX_KEY_PATH):
+                state, note = _conn_keep_source_enable()
+                print("Startup migration: client address through the relay %s%s"
+                      % (state, (' — ' + note) if note else ''), flush=True)
+            return
         # Gate on the KEY, not the 'provisioned' flag: a box adopted from the manual
         # configure path still has a relay worth healing, and the key is what decides
         # whether we can actually reach it.
