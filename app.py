@@ -14096,9 +14096,42 @@ def _diag_section_takportal(settings):
         if stale:
             out.append('⚠ still on the server IP while the box has a domain: '
                        + ', '.join(f"{f['key']} (should be {f['suggested']})" for f in stale))
+        out.extend(_diag_takportal_address_notes(settings, existing, _takportal_build_settings_dict(settings)))
     except Exception as e:
         out.append(f'addresses: could not read ({str(e)[:100]})')
     out.extend(_diag_takportal_authentik(settings, existing))
+    return out
+
+
+def _diag_takportal_address_notes(settings, existing, built):
+    """One line for each TAK Portal address whose name is not the one infra-TAK uses for this box.
+    Field report: a customer typed bcg-tac.com for bcg-tak.com. The report showed it, but only as
+    one value among three, and nobody compared them. Read-only: an address the operator typed
+    stays theirs, and a different name can be meant, so this asks and does not accuse."""
+    def host(url):
+        try:
+            return (urllib.parse.urlsplit(str(url or '').strip()).hostname or '').rstrip('.')
+        except ValueError:
+            return ''
+    out = []
+    domain = str(settings.get('fqdn') or '').split(':')[0].strip().lower()
+    for k in TAKPORTAL_DOMAIN_KEYS:
+        name, ours = host(existing.get(k)), host(built.get(k))
+        if not name or name == ours or _url_host_is_address(existing.get(k)):
+            continue
+        notes = []
+        # A TAK Server on another box can have any name.
+        if domain and (k != 'TAK_URL' or os.path.isdir('/opt/tak')):
+            if name != domain and not name.endswith('.' + domain):
+                notes.append(f"not under this box's domain {domain} (typo?)")
+            if ours and not _url_host_is_address(built.get(k)):
+                notes.append(f'infra-TAK uses {ours}')
+        try:
+            socket.getaddrinfo(name, None)
+        except (OSError, UnicodeError):
+            notes.insert(0, 'does not resolve')
+        if notes:
+            out.append(f"  {k}: {name}   <-- {'; '.join(notes)}")
     return out
 
 
