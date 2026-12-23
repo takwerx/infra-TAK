@@ -645,6 +645,7 @@ def _video_base(ctx, settings):
 
 SIM_PUBLISH_HOST = 'host.docker.internal'      # compose maps it to the host gateway (extra_hosts)
 SIM_PUBLISH_PORT = 8554
+SIM_PUBLISH_SRT_PORT = 8890                     # synthetic videos (ops #2463): ffmpeg cannot send KLV over RTSP
 SIM_PUBLISH_USER = 'simulator'                  # the dedicated MediaMTX login (publish only)
 TVR_PUBLISH_USER = 'publish'                    # == modules/tvr.py TVR_PUBLISH_USER
 SIM_PUBLISH_PW_KEY = 'simulator_publish_password'
@@ -723,6 +724,8 @@ def _write_env(ctx, settings, token, version, plog):
         'SIM_SCENARIO_DIR=/scenarios',
         f'SIM_VIDEO_RTSP_BASE={_video_base(ctx, settings)}',
         f'SIM_VIDEO_PUBLISH_URL={pub["url"]}',
+        # MediaMTX only: Video Restreamer has no per-path rule, so it keeps the test picture
+        f'SIM_VIDEO_PUBLISH_SRT={f"srt://{SIM_PUBLISH_HOST}:{SIM_PUBLISH_SRT_PORT}" if pub["mode"] == "mediamtx" else ""}',
         f'SIM_VIDEO_PUBLISH_USER={pub["user"]}',
         f'SIM_VIDEO_PUBLISH_PASS={pub["password"]}',
         f'SIM_DEFAULT_CHANNEL={SIM_DEFAULT_CHANNEL}',

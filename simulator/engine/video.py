@@ -13,7 +13,10 @@
 #     parts are the stream name and the publish URL; both are checked first.
 #   * the stream name must match PUBLISH_STREAM_RE in full (lowercase letters, digits, hyphen,
 #     32 characters at most) before it goes into the publish URL. A scenario is untrusted input.
-#   * the picture is a built-in ffmpeg test source. No text is drawn, so no callsign, title or
+#   * a scenario may name a recorded synthetic video (`asset`, ops #2463) instead. The name must match
+#     ASSET_RE in full, the file must be a plain file <asset dir>/<name>.ts, and it is copied to the
+#     stream as it is: no decode, no encode, nothing from the scenario is drawn. It goes out over SRT.
+#   * the test picture is a built-in ffmpeg test source. No text is drawn, so no callsign, title or
 #     other scenario text ever reaches ffmpeg (no drawtext, no font file, no input file).
 #   * the publish URL must be rtsp:// with a plain host and port; `-protocol_whitelist` limits
 #     ffmpeg to the rtsp, tcp and rtp protocols.
@@ -23,18 +26,21 @@
 #   * at most MAX_STREAMS publishers at one time (the scenario check refuses more), one thread
 #     each; they die with the scenario.
 import collections
+import os
 import re
 import subprocess
 import threading
 import time
 from urllib.parse import quote
 
-from .scenario import MAX_VIDEO_STREAMS
+from .scenario import ASSET_RE, MAX_VIDEO_STREAMS
 
 MAX_STREAMS = MAX_VIDEO_STREAMS
 FFMPEG = 'ffmpeg'
+ASSET_SUBDIR = 'fmv'                    # inside the scenarios folder, so there is no new mount
 PUBLISH_STREAM_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,31}')
 _URL_RE = re.compile(r'rtsp://[A-Za-z0-9][A-Za-z0-9._-]{0,252}(?::[0-9]{1,5})?')
+_SRT_RE = re.compile(r'srt://[A-Za-z0-9][A-Za-z0-9._-]{0,252}:[0-9]{1,5}')
 EARLY_EXIT_S = 5.0                      # a publisher that dies this soon was probably refused
 RESTART_DELAY_S = (2, 5, 10, 30)        # watchdog back-off; the last value repeats
 STOP_WAIT_S = 3.0
@@ -55,6 +61,37 @@ def valid_stream(name):
 
 def valid_base(url):
     return isinstance(url, str) and _URL_RE.fullmatch(url) is not None
+
+
+def valid_srt(url):
+    return isinstance(url, str) and _SRT_RE.fullmatch(url) is not None
+
+
+def asset_file(folder, name):
+    """The path of a synthetic video, or None when the name is bad or there is no such plain file."""
+    if not folder or not isinstance(name, str) or not ASSET_RE.fullmatch(name):
+        return None
+    p = os.path.join(folder, name + '.ts')
+    return p if os.path.isfile(p) and not os.path.islink(p) else None
+
+
+def _asset_input(path):
+    # -c copy -copy_unknown keeps the KLV metadata stream; `file` is needed to read the video itself
+    return ['-re', '-protocol_whitelist', 'file', '-f', 'mpegts', '-stream_loop', '-1', '-i', path,
+            '-map', '0:v:0', '-map', '0:d?', '-c', 'copy', '-copy_unknown']
+
+
+def build_asset_argv(stream, srt, path, user='', password=''):
+    """The ffmpeg argument list that plays a synthetic video in a loop. SRT, not RTSP: ffmpeg refuses
+    to send KLV over RTSP ("Unsupported codec klv", seen on 6.1.1 and 9.0.2, ops #2463)."""
+    if not valid_stream(stream):
+        raise ValueError('invalid stream name')
+    if not valid_srt(srt):
+        raise ValueError('invalid SRT publish URL')
+    who = f':{user}:{password}' if user else ''
+    return [FFMPEG, '-hide_banner', '-loglevel', 'error', '-nostdin', *_asset_input(path),
+            '-protocol_whitelist', 'srt', '-f', 'mpegts',
+            f'{srt}?mode=caller&pkt_size=1316&streamid={quote(f"publish:{stream}{who}", safe="")}']
 
 
 def build_argv(stream, base, user='', password=''):
@@ -81,13 +118,17 @@ class Publishers:
     `base` is the publish URL (rtsp://host:8554); '' turns the whole thing off, which is
     what a box with no MediaMTX, or a MediaMTX on another box, gets."""
 
-    def __init__(self, base, user, password, log, popen=subprocess.Popen, max_streams=MAX_STREAMS):
+    def __init__(self, base, user, password, log, popen=subprocess.Popen, max_streams=MAX_STREAMS,
+                 asset_dir=None, srt=None):
         self.base = (base or '').rstrip('/')
         self.user = user or ''
         self.password = password or ''
         self.log = log
         self._popen = popen
         self.max_streams = max_streams
+        self.asset_dir = asset_dir
+        self.srt = srt if valid_srt(srt) else ''   # '' = no KLV-capable way in: the test picture is used
+        self._assets = {}                  # stream -> asset name (a restart by watch() needs it too)
         self._lock = threading.Lock()
         self._procs = {}                   # stream -> Popen
         self._fails = collections.Counter()
@@ -115,7 +156,7 @@ class Publishers:
             self._warned.add(key)
             self.log(msg)
 
-    def ensure(self, stream):
+    def ensure(self, stream, asset=None):
         """Make sure a publisher runs for `stream` (idempotent, cheap). Returns True when
         one is running after the call."""
         if not self.base or self._stopped:
@@ -136,8 +177,15 @@ class Publishers:
             now = time.monotonic()
             if now < self._next_try.get(stream, 0):
                 return False
+            if asset:
+                self._assets[stream] = asset
+            asset = self._assets.get(stream)
+            path = asset_file(self.asset_dir, asset) if asset and self.srt else None
+            if asset and path is None:
+                self._warn_once(('asset', stream), f'video: the synthetic video for {stream} is missing, or this box cannot play it; it gets the test picture')
             try:
-                argv = build_argv(stream, self.base, self.user, self.password)
+                argv = (build_asset_argv(stream, self.srt, path, self.user, self.password) if path
+                        else build_argv(stream, self.base, self.user, self.password))
                 self._procs[stream] = self._popen(argv, stdin=subprocess.DEVNULL,
                                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                                   close_fds=True, shell=False)
