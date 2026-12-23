@@ -457,7 +457,11 @@ def test_commands_with_no_name_below_the_folder_are_not_handled(tree):
     root, out = tree
     step = B._tak_tree_file_step
     assert step('cp', ['cp', str(out / 'src'), str(out / 'x')], None) is None
-    assert step('cp', ['cp', '-p', str(root / 'CoreConfig.xml'), str(out / 'x')], None) is None
+    # A copy FROM the folder is handled now too: the source name is opened the same
+    # careful way (tests/test_tak_tree_edit_read_steps_ops2610.py).
+    assert step('cp', ['cp', '-p', str(root / 'CoreConfig.xml'), str(out / 'x')], None) is not None
+    assert (out / 'x').read_text() == '<old/>\n'
+    (out / 'x').unlink()
     assert step('rm', ['rm', '-rf', str(root)], None) is None
     assert step('rm', ['rm', '-rf', str(out / 'x')], None) is None
     assert step('mkdir', ['mkdir', '-p', str(root)], None) is None

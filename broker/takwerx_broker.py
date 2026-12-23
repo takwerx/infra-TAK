@@ -4645,13 +4645,32 @@ def _tak_tree_norm(path):
     return '/' + os.path.normpath(path).lstrip('/')
 
 
-def _tak_tree_parts(path):
-    """The names of `path` below TAK_TREE_ROOT, or None when it is not below it
-    (the folder itself is not 'below')."""
+def _tak_tree_roots():
+    """The names of the TAK folder: TAK_TREE_ROOT and, when that name is a link (a
+    container install points it at the unpacked bundle), the folder it points at.
+    Both names are the same tree, so a path below either one gets the same check."""
     root = TAK_TREE_ROOT.rstrip('/')
-    if not path.startswith(root + '/'):
-        return None
-    return [c for c in path[len(root) + 1:].split('/') if c] or None
+    try:
+        real = os.path.realpath(root)
+    except (OSError, ValueError):
+        real = root
+    return [root] if real in (root, '/', '') else [root, real]
+
+
+def _tak_tree_split(path):
+    """(the root name `path` is below, its names below that root), or (None, None)."""
+    for root in _tak_tree_roots():
+        if path.startswith(root + '/'):
+            parts = [c for c in path[len(root) + 1:].split('/') if c]
+            if parts:
+                return root, parts
+    return None, None
+
+
+def _tak_tree_parts(path):
+    """The names of `path` below the TAK folder, or None when it is not below it
+    (the folder itself is not 'below')."""
+    return _tak_tree_split(path)[1]
 
 
 def _hardlinks_protected():
@@ -4668,13 +4687,12 @@ def _tak_tree_open_parent(path):
     TAK_TREE_ROOT). Returns (dir_fd, last_name); the caller closes dir_fd. Raises
     Denied when a name on the way is a symbolic link, OSError when one is missing
     or is not a folder."""
-    parts = _tak_tree_parts(path)
+    at, parts = _tak_tree_split(path)
     if not parts:
         raise Denied(f'not below {TAK_TREE_ROOT}: {path}')
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
-    fd = os.open(TAK_TREE_ROOT, flags)
+    fd = os.open(TAK_TREE_ROOT, flags)       # the same folder under either of its names
     try:
-        at = TAK_TREE_ROOT.rstrip('/')
         for comp in parts[:-1]:
             at += '/' + comp
             try:
@@ -4697,9 +4715,86 @@ def _tak_tree_open_parent(path):
     return fd, parts[-1]
 
 
-def _tak_tree_refuse_hardlink(st, path):
+def _tak_tree_refuse_hardlink(st, path, word='changed'):
     if stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and not _hardlinks_protected():
-        raise Denied(f'{path} has more than one hard link; not changed')
+        raise Denied(f'{path} has more than one hard link; not {word}')
+
+
+def _tak_tree_open_read_at(dfd, name, path, word='read'):
+    """Open the file `name` of the opened folder `dfd` for reading, never through a
+    link. ops #2610: a read as root of a name the TAK account owns gives out only the
+    file that is there. Denied for a link, for a file with a second hard link (on a
+    kernel that lets an account link a file it cannot read) and for a device or pipe."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=dfd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EMLINK):
+            raise Denied(f'{path} is a symbolic link; not {word}') from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, 'Is a directory')
+        if not stat.S_ISREG(st.st_mode):
+            raise Denied(f'{path} is not a regular file; not {word}')
+        _tak_tree_refuse_hardlink(st, path, word)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _tak_tree_open_read(path, word='read'):
+    """The same for a full path below the TAK folder: each folder name on the way is
+    opened without following a link."""
+    dfd, name = _tak_tree_open_parent(path)
+    try:
+        return _tak_tree_open_read_at(dfd, name, path, word)
+    finally:
+        os.close(dfd)
+
+
+def _tak_tree_replace(path, content):
+    """Give the file at `path` (below the TAK folder) the new `content`, as `sed -i`
+    does: a new file in the same opened folder, then one rename onto the name. The
+    new file gets the owner, the mode and the SELinux label of the old one. A link
+    or a file with a second hard link is refused and nothing is changed."""
+    dfd, name = _tak_tree_open_parent(path)
+    try:
+        old = _tak_tree_open_read_at(dfd, name, path, 'changed')
+        try:
+            st = os.fstat(old)
+            tmp = '.%s.tmp-%s' % (name[:60], os.urandom(8).hex())
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+            try:
+                try:
+                    try:
+                        os.fchown(fd, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass
+                    try:
+                        os.setxattr(fd, 'security.selinux',
+                                    os.getxattr(old, 'security.selinux'))
+                    except (OSError, AttributeError):
+                        pass
+                    _write_all(fd, content)
+                    os.fchmod(fd, stat.S_IMODE(st.st_mode))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            except BaseException:
+                try:
+                    os.unlink(tmp, dir_fd=dfd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(old)
+    finally:
+        os.close(dfd)
 
 
 def _tak_tree_open_file(dfd, name, path, append=False):
@@ -4811,7 +4906,7 @@ _TT_MKDIR_LONG = {'--parents': 'p', '--verbose': 'v'}
 
 def _tt_inside(p):
     """True when `p` is the TAK folder or a name below it."""
-    return p == TAK_TREE_ROOT.rstrip('/') or bool(_tak_tree_parts(p))
+    return p in _tak_tree_roots() or bool(_tak_tree_parts(p))
 
 
 def _tt_resolve(base, a, base_cwd):
@@ -4993,7 +5088,7 @@ def _tt_target(p, src_name, no_dir, many):
     """Where a copy or a move of `src_name` to `p` lands: (dir_fd, name, shown path).
     A folder at `p` takes the name inside it, as the tools do."""
     inside = _tt_inside(p)
-    if p == TAK_TREE_ROOT.rstrip('/'):
+    if p in _tak_tree_roots():
         # the TAK folder itself (it may be a link, it sits in root-owned /opt)
         if no_dir:
             raise Denied(f'{TAK_TREE_ROOT} itself is not replaced')
@@ -5149,6 +5244,8 @@ def _tt_copy_entry(sdfd, sname, spath, ddfd, dname, dpath, o, follow):
         sst = os.fstat(sfd)
         if not stat.S_ISREG(sst.st_mode):
             return ["cp: '%s' is not a file, a folder or a link; not copied" % spath]
+        if o.get('src_below'):
+            _tak_tree_refuse_hardlink(sst, spath, 'copied')
         dfd = _tt_open_dst_file(ddfd, dname, dpath, stat.S_IMODE(sst.st_mode) & 0o777,
                                 o['no_clobber'], (sst.st_dev, sst.st_ino))
         if dfd is None:
@@ -5200,11 +5297,10 @@ def _tt_remove(dfd, name, path, recursive, tool='rm'):
 
 def _tt_mkdirs(p, mode=None):
     """mkdir -p for `p` below the TAK folder. Denied when a name on the way is a link."""
-    parts = _tak_tree_parts(p)
+    at, parts = _tak_tree_split(p)
     os.makedirs(TAK_TREE_ROOT, exist_ok=True)
     fd = os.open(TAK_TREE_ROOT, _TT_DIR)
     try:
-        at = TAK_TREE_ROOT.rstrip('/')
         for i, comp in enumerate(parts):
             at += '/' + comp
             made = True
@@ -5288,12 +5384,37 @@ def _tt_do_rmdir(ops, o):
     return errs
 
 
+def _tt_follow_outside(ddfd, dname, shown):
+    """ops #2610: a copy from the TAK folder to a name that is not in it. When that
+    name is a link, cp writes to the file the link points at, so do the same: give
+    the (opened folder, name, path) of that file. A link whose file is in the TAK
+    folder gets the check of that folder. `ddfd` is closed when a new one is given."""
+    if _tt_inside(shown):
+        return ddfd, dname, shown
+    st = _tt_lstat(ddfd, dname)
+    if st is None or not stat.S_ISLNK(st.st_mode):
+        return ddfd, dname, shown
+    real = _tak_tree_norm(os.path.realpath(shown))
+    nfd, name = _tt_parent(real)
+    try:
+        if _tt_lstat(nfd, name) is None:
+            raise OSError(errno.ENOENT, 'not writing through a link to a missing file')
+    except BaseException:
+        os.close(nfd)
+        raise
+    os.close(ddfd)
+    return nfd, name, real
+
+
 def _tt_do_cp(ops, o):
     errs = []
     dp = ops[-1][0]
     many = len(ops) > 2
-    for sp, _ in ops[:-1]:
+    dots = o.get('dots') or ()
+    for n, (sp, _) in enumerate(ops[:-1]):
         below = bool(_tak_tree_parts(sp))
+        # `cp -a SRC/. DST`: what is in SRC goes into DST itself (ops #2610)
+        dot = n < len(dots) and dots[n]
         try:
             sdfd, sname = _tt_parent(sp)
         except OSError as e:
@@ -5303,14 +5424,22 @@ def _tt_do_cp(ops, o):
             if below:
                 _tt_refuse_link(_tt_lstat(sdfd, sname), sp, 'copied')
             try:
-                ddfd, dname, shown = _tt_target(dp, sname, o['no_dir'], many)
+                ddfd, dname, shown = _tt_target(dp, sname, o['no_dir'] or dot,
+                                                many and not dot)
             except OSError as e:
                 errs.append("cp: cannot create '%s': %s" % (dp, e.strerror or e))
                 continue
             try:
+                try:
+                    ddfd, dname, shown = _tt_follow_outside(ddfd, dname, shown)
+                except OSError as e:
+                    errs.append("cp: cannot create '%s': %s" % (shown, e.strerror or e))
+                    continue
                 _tt_refuse_link(_tt_lstat(ddfd, dname), shown, 'changed')
                 follow = not below and not (o['recursive'] or o['no_deref'])
-                errs += _tt_copy(sdfd, sname, sp, ddfd, dname, shown, o, follow)
+                # a file from the TAK folder with a second hard link is not given out
+                errs += _tt_copy(sdfd, sname, sp, ddfd, dname, shown,
+                                 dict(o, src_below=below), follow)
             finally:
                 os.close(ddfd)
         finally:
@@ -5329,12 +5458,16 @@ def _tt_install_one(sp, dp, o, uid, gid, many):
     finally:
         os.close(sdfd)
     try:
-        if not stat.S_ISREG(os.fstat(sfd).st_mode):
+        sst = os.fstat(sfd)
+        if not stat.S_ISREG(sst.st_mode):
             raise OSError(errno.EINVAL, 'not a regular file')
+        if below:
+            _tak_tree_refuse_hardlink(sst, sp, 'copied')
         ddfd, dname, shown = _tt_target(dp, sname, False, many)
         try:
             dst = _tt_lstat(ddfd, dname)
-            _tt_refuse_link(dst, shown, 'changed')
+            if _tt_inside(shown):
+                _tt_refuse_link(dst, shown, 'changed')    # elsewhere: replaced, as install does
             if dst is not None and stat.S_ISDIR(dst.st_mode):
                 raise OSError(errno.EISDIR, 'Is a directory')
             # a new file under a name nobody can know, then one rename onto the name
@@ -5451,7 +5584,9 @@ def _tak_tree_file_step(base, argv, cwd):
         if base == 'mv':
             mine = any(inside for _, inside in ops)
         else:
-            mine = bool(ops) and ops[-1][1]
+            # ops #2610: also when only a name that is copied FROM is below the folder
+            mine = bool(ops) and (ops[-1][1]
+                                  or any(_tak_tree_parts(p) for p, _ in ops[:-1]))
         if mine and len(ops) < 2 and odd is None:
             raise Denied(f'{base}: 2 names are needed for a path below {TAK_TREE_ROOT}')
     else:
@@ -5473,11 +5608,368 @@ def _tak_tree_file_step(base, argv, cwd):
         else:
             word = None             # rm, rmdir: the name itself goes, it is not followed
         _tt_probe(p, word)
+    if base == 'cp':
+        o = dict(o, dots=[a == '.' or a.rstrip('/').endswith('/.') for a in names])
     errs = {'cp': _tt_do_cp, 'mv': _tt_do_mv, 'rm': _tt_do_rm, 'mkdir': _tt_do_mkdir,
             'rmdir': _tt_do_rmdir, 'install': _tt_do_install}[base](ops, o)
     text = ''.join(e + '\n' for e in errs).encode('utf-8', 'replace')
     return {'ok': True, 'returncode': 1 if errs else 0, 'stdout_b64': '',
             'stderr_b64': base64.b64encode(text).decode('ascii')}
+
+
+# ---------------------------------------------------------------------------
+# ops #2610: cat, sed, touch and ln -s on a name below the TAK Server folder.
+# Each one opens the folder of the name without following a link, then works on
+# that opened folder or on the opened file. A command with no name below the
+# folder is not handled (the caller runs the tool as before).
+#   - cat, sed: a link at the file name is refused (the file it points at is not
+#     read and not changed)
+#   - sed -i: the result goes to a new file in the opened folder, then one rename
+#   - touch: a link at the name is refused; a new file is made only where no name is
+#   - ln -s: the link is made in the opened folder; a link to a folder at the link
+#     name is not entered
+# ---------------------------------------------------------------------------
+def _tt_resp(rc, out=b'', err=b''):
+    return {'ok': True, 'returncode': rc,
+            'stdout_b64': base64.b64encode(out).decode('ascii'),
+            'stderr_b64': base64.b64encode(err).decode('ascii')}
+
+
+def _tt_base_cwd(cwd):
+    return cwd if (cwd and isinstance(cwd, str) and cwd.startswith('/')) else '/'
+
+
+def _tak_tree_cat(argv, cwd, input_bytes, timeout, env):
+    ops = dict(_tak_tree_operands('cat', argv, cwd))
+    if not ops:
+        return None
+    base_cwd = _tt_base_cwd(cwd)
+    flags, data, errs, plain = [], [], [], False
+    for i, a in enumerate(argv[1:], 1):
+        if a.startswith('-') and not plain:
+            if a == '--':
+                plain = True
+            else:
+                flags.append(a)
+            continue
+        try:
+            if i in ops:
+                fd = _tak_tree_open_read(ops[i])
+            else:
+                fd = os.open(a if a.startswith('/') else os.path.join(base_cwd, a),
+                             os.O_RDONLY | os.O_CLOEXEC)
+            with os.fdopen(fd, 'rb') as f:
+                data.append(f.read())
+        except OSError as e:
+            errs.append('cat: %s: %s\n' % (a, e.strerror or e))
+    rc, out, err = 0, b''.join(data), b''
+    if flags:                   # -n, -A ...: the tool does it, on the bytes read above
+        proc = subprocess.run([argv[0]] + flags, input=out, capture_output=True,
+                              timeout=timeout, env=env)
+        rc, out, err = proc.returncode, proc.stdout or b'', proc.stderr or b''
+    err += ''.join(errs).encode('utf-8', 'replace')
+    return _tt_resp(rc or (1 if errs else 0), out, err)
+
+
+_TT_SED_LONG = ('--quiet', '--silent', '--regexp-extended', '--separate', '--null-data',
+                '--unbuffered')
+
+
+def _tt_sed_args(argv):
+    """Split a sed argv into (in_place, keep, script_files, names, odd).
+    keep: the options and the script words to pass on (no -i, no file name).
+    odd: the first option this code does not do (a backup suffix for -i,
+    --follow-symlinks, an option that is not known), or None."""
+    keep, script_files, names, odd = [], [], [], None
+    in_place = has_script = plain = False
+    args = list(argv[1:])
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if plain or not a.startswith('-') or a == '-':
+            names.append(a)
+            continue
+        if a == '--':
+            plain = True
+            continue
+        if a.startswith('--'):
+            key, eq, val = a.partition('=')
+            if key in _TT_SED_LONG and not eq:
+                keep.append(a)
+            elif key == '--in-place' and not eq:
+                in_place = True
+            elif key in ('--expression', '--file'):
+                if not eq:
+                    if i >= len(args):
+                        odd = odd or a
+                        continue
+                    val = args[i]
+                    i += 1
+                has_script = True
+                if key == '--file':
+                    script_files.append(val)
+                keep += ['-f' if key == '--file' else '-e', val]
+            else:
+                odd = odd or a
+            continue
+        body = a[1:]
+        j = 0
+        while j < len(body):
+            c = body[j]
+            j += 1
+            if c in 'nErsuz':
+                keep.append('-' + c)
+            elif c == 'i' and j == len(body):
+                in_place = True
+            elif c in 'ef':
+                val = body[j:]
+                j = len(body)
+                if not val:
+                    if i >= len(args):
+                        odd = odd or a
+                        break
+                    val = args[i]
+                    i += 1
+                has_script = True
+                if c == 'f':
+                    script_files.append(val)
+                keep += ['-' + c, val]
+            else:                               # -i<suffix> (a backup file), not known
+                odd = odd or a
+                break
+    if not has_script and names:
+        keep += ['-e', names.pop(0)]
+    return in_place, keep, script_files, names, odd
+
+
+def _tak_tree_sed(argv, cwd, input_bytes, timeout, env):
+    """sed on a file below the TAK folder. The file is opened without following a link
+    and sed gets that open file. With -i the result is written by _tak_tree_replace
+    (new file in the opened folder, owner, mode and SELinux label kept, one rename).
+    Each file is opened before the first change, so a refused command changes nothing."""
+    if any(not isinstance(a, str) for a in argv[1:]):
+        return None
+    base_cwd = _tt_base_cwd(cwd)
+    in_place, keep, script_files, names, odd = _tt_sed_args(argv)
+    for f in script_files:
+        # root would run the commands of a file that the TAK account can write
+        if f not in ('-', '/dev/stdin') and _tt_resolve('sed', f, base_cwd)[1]:
+            raise Denied(f'sed: a script file below {TAK_TREE_ROOT} is not allowed: {f}')
+    ops = [(a, _tt_resolve('sed', a, base_cwd)[0]) for a in names]
+    below = [bool(_tak_tree_parts(p)) for _, p in ops]
+    if not any(below):
+        return None
+    if odd is not None:
+        raise Denied(f'sed: option not allowed for a path below {TAK_TREE_ROOT}: {odd}')
+    word = 'changed' if in_place else 'read'
+    fds, errs = {}, []
+    rc, out, err = 0, b'', b''
+    try:
+        for i, (a, p) in enumerate(ops):
+            if below[i]:
+                try:
+                    fds[i] = _tak_tree_open_read(p, word)
+                except OSError as e:
+                    errs.append("sed: can't read %s: %s\n" % (a, e.strerror or e))
+        if not in_place:
+            files, back = [], []
+            for i, (a, _) in enumerate(ops):
+                if not below[i]:
+                    files.append(a)
+                elif i in fds:
+                    files.append('/dev/fd/%d' % fds[i])
+                    back.append((files[-1], a))
+            if files:
+                proc = subprocess.run([argv[0]] + keep + ['--'] + files, input=input_bytes,
+                                      capture_output=True, timeout=timeout, cwd=cwd, env=env,
+                                      pass_fds=tuple(fds.values()))
+                rc, out, err = proc.returncode, proc.stdout or b'', proc.stderr or b''
+                for anchored, a in sorted(back, key=lambda t: -len(t[0])):
+                    pat = re.compile(re.escape(anchored.encode()) + rb'(?![0-9])')
+                    out, err = pat.sub(a.encode(), out), pat.sub(a.encode(), err)
+        else:
+            for i, (a, p) in enumerate(ops):
+                if i not in fds:
+                    continue
+                anchored = '/dev/fd/%d' % fds[i]
+                proc = subprocess.run([argv[0]] + keep + ['--', anchored], input=input_bytes,
+                                      capture_output=True, timeout=timeout, cwd=cwd, env=env,
+                                      pass_fds=(fds[i],))
+                err += (proc.stderr or b'').replace(anchored.encode(), a.encode())
+                if proc.returncode != 0:
+                    rc = rc or proc.returncode          # this file is left as it is
+                    continue
+                try:
+                    _tak_tree_replace(p, proc.stdout or b'')
+                except OSError as e:
+                    errs.append("sed: couldn't write %s: %s\n" % (a, e.strerror or e))
+            rest = [a for i, (a, _) in enumerate(ops) if not below[i]]
+            if rest:                                    # files that are not in the TAK folder
+                proc = subprocess.run([argv[0], '-i'] + keep + ['--'] + rest,
+                                      input=input_bytes, capture_output=True, timeout=timeout,
+                                      cwd=cwd, env=env)
+                rc = rc or proc.returncode
+                err += proc.stderr or b''
+    finally:
+        for f in fds.values():
+            os.close(f)
+    if errs:
+        err += ''.join(errs).encode('utf-8', 'replace')
+        rc = rc or 2
+    return _tt_resp(rc, out, err)
+
+
+def _tt_touch_one(p, no_create, only):
+    dfd, name = _tak_tree_open_parent(p)
+    try:
+        st = _tt_lstat(dfd, name)
+        _tt_refuse_link(st, p, 'changed')
+        if st is None:
+            if no_create:
+                return
+            try:
+                os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                                 | os.O_CLOEXEC, 0o666, dir_fd=dfd))
+                return
+            except FileExistsError:                 # a name came in between: look again
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                _tt_refuse_link(st, p, 'changed')
+        _tak_tree_refuse_hardlink(st, p)
+        if only is None:
+            os.utime(name, dir_fd=dfd, follow_symlinks=False)
+        else:
+            now = time.time_ns()
+            os.utime(name, ns=(now if only == 'a' else st.st_atime_ns,
+                               now if only == 'm' else st.st_mtime_ns),
+                     dir_fd=dfd, follow_symlinks=False)
+    finally:
+        os.close(dfd)
+
+
+def _tak_tree_touch(argv, cwd, input_bytes, timeout, env):
+    ops = dict(_tak_tree_operands('touch', argv, cwd))
+    if not ops:
+        return None
+    flags, rest, errs, plain = [], [], [], False
+    for i, a in enumerate(argv[1:], 1):
+        if a.startswith('-') and not plain:
+            if a == '--':
+                plain = True
+            else:
+                flags.append(a)
+        elif i not in ops:
+            rest.append(a)
+    no_create = '-c' in flags or '--no-create' in flags
+    only = None
+    if ('-a' in flags) != ('-m' in flags):
+        only = 'a' if '-a' in flags else 'm'
+    for i, a in enumerate(argv[1:], 1):
+        if i in ops:
+            try:
+                _tt_touch_one(ops[i], no_create, only)
+            except OSError as e:
+                errs.append("touch: cannot touch '%s': %s\n" % (a, e.strerror or e))
+    rc, err = 0, b''
+    if rest:                                        # names that are not in the TAK folder
+        proc = subprocess.run([argv[0]] + flags + ['--'] + rest, capture_output=True,
+                              timeout=timeout, cwd=cwd, env=env)
+        rc, err = proc.returncode, proc.stderr or b''
+    err += ''.join(errs).encode('utf-8', 'replace')
+    return _tt_resp(rc or (1 if errs else 0), b'', err)
+
+
+_TT_LN_LONG = {'--symbolic': 's', '--force': 'f', '--no-dereference': 'n',
+               '--no-target-directory': 'T'}
+
+
+def _tak_tree_ln(argv, cwd, input_bytes, timeout, env):
+    """`ln -s TARGET NAME` with NAME below the TAK folder. The TAK folder name itself
+    (`ln -sfn <bundle> /opt/tak`) is not handled: that name is in a folder of root."""
+    if any(not isinstance(a, str) for a in argv[1:]):
+        return None
+    base_cwd = _tt_base_cwd(cwd)
+    known = _COREUTIL_FLAGS.get('ln') or set()
+    flags, names, odd, plain = set(), [], None, False
+    for a in argv[1:]:
+        if a.startswith('-') and a != '-' and not plain:
+            if a == '--':
+                plain = True
+            elif a not in known:
+                odd = odd or a
+                # -t DIR, --target-directory=DIR, --suffix=...: a folder can be in the word
+                val = a.partition('=')[2] if a.startswith('--') else a[2:]
+                if val and _tt_resolve('ln', val, base_cwd)[1]:
+                    raise Denied(f'ln: option not allowed for a path below {TAK_TREE_ROOT}: {a}')
+            elif a.startswith('--'):
+                flags.add(_TT_LN_LONG[a])
+            else:
+                flags.update(a[1:])
+            continue
+        names.append(a)
+    if not names:
+        return None
+    where = [_tt_resolve('ln', a, base_cwd) for a in names]
+    if len(names) == 1:                             # `ln -s TARGET`: the link goes in cwd
+        lp = _tak_tree_norm(os.path.join(base_cwd, os.path.basename(names[0].rstrip('/'))))
+    else:
+        lp = where[-1][0]
+    mine = bool(_tak_tree_parts(lp))
+    if 's' not in flags and (mine or any(_tak_tree_parts(p) for p, _ in where[:-1])):
+        raise Denied(f'ln: only a symbolic link (-s) is made for a path below {TAK_TREE_ROOT}')
+    if odd is not None and (mine or any(inside for _, inside in where)):
+        raise Denied(f'ln: option not allowed for a path below {TAK_TREE_ROOT}: {odd}')
+    if not mine:
+        return None
+    if len(names) != 2:
+        raise Denied(f'ln: 2 names are needed for a path below {TAK_TREE_ROOT}')
+    target, shown = names[0], lp
+    dfd, name = _tak_tree_open_parent(lp)
+    try:
+        try:
+            st = _tt_lstat(dfd, name)
+            if st is not None and 'T' not in flags:
+                if stat.S_ISDIR(st.st_mode):        # the link goes into this folder
+                    nfd = _tt_open_dir_at(dfd, name, lp)
+                    os.close(dfd)
+                    dfd = nfd
+                    name = os.path.basename(target.rstrip('/'))
+                    if not name:
+                        raise OSError(errno.EINVAL, 'no name for the link')
+                    shown = lp + '/' + name
+                    st = _tt_lstat(dfd, name)
+                elif stat.S_ISLNK(st.st_mode) and 'n' not in flags:
+                    try:
+                        to_dir = stat.S_ISDIR(os.stat(name, dir_fd=dfd).st_mode)
+                    except OSError:
+                        to_dir = False
+                    if to_dir:                      # ln would go into the folder it points at
+                        raise Denied(f'ln: {lp} is a symbolic link; not used')
+            if st is not None and stat.S_ISDIR(st.st_mode):
+                return _tt_resp(1, b'', ("ln: '%s': cannot overwrite directory\n"
+                                         % shown).encode('utf-8', 'replace'))
+            if st is None:
+                os.symlink(target, name, dir_fd=dfd)
+            elif 'f' not in flags:
+                raise FileExistsError(errno.EEXIST, 'File exists')
+            else:
+                tmp = '.%s.tmp-%s' % (name[:60], os.urandom(8).hex())
+                os.symlink(target, tmp, dir_fd=dfd)
+                try:
+                    os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                except BaseException:
+                    try:
+                        os.unlink(tmp, dir_fd=dfd)
+                    except OSError:
+                        pass
+                    raise
+        except OSError as e:
+            return _tt_resp(1, b'', ("ln: failed to create symbolic link '%s': %s\n"
+                                     % (shown, e.strerror or e)).encode('utf-8', 'replace'))
+    finally:
+        os.close(dfd)
+    out = ("'%s' -> '%s'\n" % (shown, target)).encode('utf-8', 'replace') if 'v' in flags else b''
+    return _tt_resp(0, out, b'')
 
 
 def _tak_tree_exec(argv, cwd, input_bytes, timeout, env):
@@ -5492,10 +5984,16 @@ def _tak_tree_exec(argv, cwd, input_bytes, timeout, env):
     tee:   done here with the same write as the `write` op.
     cp, mv, rm, mkdir, rmdir, install (ops #2605): done here by _tak_tree_file_step,
            on opened folders; a link at a name it would use is refused.
+    cat, sed, touch, ln -s (ops #2610): done by _tak_tree_cat, _tak_tree_sed,
+           _tak_tree_touch and _tak_tree_ln; a link at the name is refused.
     An operand that is missing gets the tool's own message and exit status 1."""
     base = os.path.basename(str(argv[0]))
     if base in _TAK_TREE_FILE_TOOLS:
         return _tak_tree_file_step(base, argv, cwd)
+    more = {'cat': _tak_tree_cat, 'sed': _tak_tree_sed, 'touch': _tak_tree_touch,
+            'ln': _tak_tree_ln}.get(base)
+    if more is not None:
+        return more(argv, cwd, input_bytes, timeout, env)
     if base not in ('chown', 'chmod', 'tee'):
         return None
     ops = _tak_tree_operands(base, argv, cwd)
@@ -5641,8 +6139,15 @@ def _do_write(req):
 def _do_read(req):
     path = _abs(req.get('path'))   # decision in _dispatch; normalize only here
     try:
-        with open(path, 'rb') as f:
-            data = f.read(MAX_MSG)
+        # ops #2610 (both modes): a path below the TAK Server folder is read without
+        # resolving any name there through a link.
+        tak_path = _tak_tree_norm(path)
+        if _tak_tree_parts(tak_path):
+            with os.fdopen(_tak_tree_open_read(tak_path), 'rb') as f:
+                data = f.read(MAX_MSG)
+        else:
+            with open(path, 'rb') as f:
+                data = f.read(MAX_MSG)
     except FileNotFoundError:
         # An allowlisted path that simply doesn't exist is a MISS, not a broker
         # ERROR — poll-before-exists reads (e.g. the kernel-patch log before any
@@ -13960,7 +14465,11 @@ def cli_tak_tree(args):
         sys.stderr.write('tak-tree must run as root\n')
         return 2
     stdin_data = None
-    if os.path.basename(str(args[0])) == 'tee':
+    tool = os.path.basename(str(args[0]))
+    # sed reads its script from stdin with `-f /dev/stdin` (ops #2610)
+    if tool == 'tee' or (tool == 'sed' and any(
+            str(a) in ('-', '/dev/stdin') or str(a).endswith('=/dev/stdin')
+            for a in args[1:])):
         stdin_data = b''
         try:
             if sys.stdin is not None and not sys.stdin.isatty():
