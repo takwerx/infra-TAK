@@ -106,6 +106,7 @@ def box(tmp_path):
     ufw_conf = ufwd / 'ufw.conf'
     ufw_conf.write_text('# /etc/ufw/ufw.conf\nENABLED=no\nLOGLEVEL=low\n')
     (ufwd / 'user.rules').write_text(GOOD_RULES)
+    (state / 'ufw_seen_on').write_text('')          # an earlier check saw ufw on
     return type('Box', (), dict(state=state, log=logd, opt=opt, ufw=ufwd, stubs=stubs, calls=calls,
                                 bodies=bodies, tmp=tmp_path, rewrite=rewrite, hub_cfg=hub_cfg,
                                 ufw_conf=ufw_conf))
@@ -159,6 +160,29 @@ def test_ufw_off_second_check_turns_it_on_and_mails_once(box):
     assert _enable_calls(box) == ['ufw --force enable']
     assert not (box.state / 'ufw_off_count').exists()
     assert not (box.state / 'ufw_off_alert_sent').exists()
+
+
+def test_ufw_off_since_before_this_check_existed_is_left_off(box):
+    """Ubuntu ships ENABLED=no, and an operator may keep ufw off behind a cloud firewall. The first
+    Update must not switch it on for them: one mail, no change."""
+    (box.state / 'ufw_seen_on').unlink()
+    for _ in range(6):
+        _net(box)
+    assert _enable_calls(box) == [] and 'ENABLED=no' in box.ufw_conf.read_text()
+    assert len(_mails(box)) == 1 and 'is OFF' in _mails(box)[0]
+    assert 'off on purpose' in box.bodies.read_text()
+
+
+def test_ufw_seen_on_once_is_healed_later(box):
+    (box.state / 'ufw_seen_on').unlink()
+    box.ufw_conf.write_text('ENABLED=yes\n')
+    _net(box)
+    assert (box.state / 'ufw_seen_on').exists() and _calls(box) == []
+    for _ in range(2):                                    # two episodes: the mark outlives the first
+        box.ufw_conf.write_text('ENABLED=no\n')
+        for _ in range(3):
+            _net(box)
+    assert _enable_calls(box) == ['ufw --force enable'] * 2
 
 
 def test_ufw_off_rules_without_commit_alerts_with_exact_fix_and_changes_nothing(box):
