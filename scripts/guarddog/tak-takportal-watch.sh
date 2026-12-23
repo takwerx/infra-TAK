@@ -243,6 +243,7 @@ HEAL_NOTE=""
 tp_recover
 if [ "$RESULT" != "ok" ] && type gd_heal_stale_tasks >/dev/null 2>&1 \
    && grep -qE '/moby/[0-9a-f]{64}(: file exists|/log\.json: no such file or directory)' "$RECOVER_LOG" 2>/dev/null; then
+  type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-takportal-watch && exit 0   # ops #2276: re-check right before the heal removes anything
   HEAL_OUT="$(gd_heal_stale_tasks "$(cat "$RECOVER_LOG")")"
   HEAL_RC=$?
   HEAL_NOTE="$(printf '%s' "$HEAL_OUT" | tr -d '\\' | cut -c1-300)"
@@ -250,12 +251,14 @@ if [ "$RESULT" != "ok" ] && type gd_heal_stale_tasks >/dev/null 2>&1 \
     [ -n "$_l" ] && echo "$TS | takportal-watch | $_l" >> /var/log/takguard/restarts.log
   done
   if [ "$HEAL_RC" -eq 0 ]; then
+    type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-takportal-watch && exit 0   # ops #2276: re-check before the start
     tp_recover   # the folder is gone (or the empty shim is stopped): start once more
     # After the empty shim is stopped, runc may still hold its old state for the container id. That first start fails
     # with "container with given ID already exists"; the failed start clears it and the next one works (ops #2272,
     # test12, Mon Dec 21, 2026). One more start for that one error, never a third try.
     if [ "$RESULT" != "ok" ] && grep -q 'container with given ID already exists' "$RECOVER_LOG" 2>/dev/null; then
       echo "$TS | takportal-watch | retry | the start said the container id already exists (old runc state): starting once more" >> /var/log/takguard/restarts.log
+      type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-takportal-watch && exit 0   # ops #2276: re-check before the last start
       tp_recover
     fi
   fi

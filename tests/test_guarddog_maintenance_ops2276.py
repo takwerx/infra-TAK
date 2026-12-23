@@ -245,6 +245,17 @@ def test_takportal_run_already_in_progress_stops_before_the_recovery(box):
     assert 'alert' not in calls
 
 
+def test_takportal_stale_task_heal_and_retries_recheck_maintenance_first():
+    """ops #2272 added a heal (rm of a containerd task folder) and two more starts after tp_recover.
+    A run underway when maintenance starts must stop before each of them."""
+    src = WATCH['takportal']
+    recheck = "gd_maintenance tak-takportal-watch && exit 0"
+    for needle in ('HEAL_OUT="$(gd_heal_stale_tasks', '    tp_recover   # the folder is gone',
+                   "      tp_recover\n    fi\n  fi"):
+        at = src.index(needle)
+        assert recheck in src[max(0, at - 260):at], 'no maintenance re-check just before: ' + needle
+
+
 def test_authentik_control_and_stand_down(box):
     assert any(l.startswith('docker compose') for l in _lines(box('authentik')))
     calls = box('authentik', maintenance='%d\n' % _future())
