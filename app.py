@@ -101,10 +101,10 @@ from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branc
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
 from modules import etlrunner as _etl
+from modules import cloudtak_sso as _ctsso   # GH #154, ops #62: CloudTAK sign-in through Authentik
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
 from modules import takserver_sso as _sso
-from modules import cloudtak_sso as _ctsso   # GH #154, ops #62: CloudTAK sign-in through Authentik
 from modules import logtimes as _logtimes     # ops #1679: times on every module log panel
 from modules import logstatus as _logstatus   # ops #1679 part 2: live status rows above the panes
 
