@@ -6451,6 +6451,9 @@ function skydioManagerFn() {
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (e) { /* not json */ }
         fin(res.statusCode, body);
       });
+      // A connection cut half way gives neither 'end' nor a request error: without this the poll
+      // stays "busy" for good and new drones never show.
+      res.on('close', function () { fin(0, null, 'connection closed early'); });
     });
     req.on('timeout', function () { req.destroy(); fin(0, null, 'timeout'); });
     req.on('error', function (e) { fin(0, null, e && e.code ? e.code : 'network error'); });

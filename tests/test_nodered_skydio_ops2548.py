@@ -95,8 +95,11 @@ const nodeHttps = {
       setImmediate(() => {
         const res = { statusCode: r.code, on(ev, f) { res['_' + ev] = f; return res; } };
         cb(res);
+        // `cut`: the connection drops half way. Real Node then gives 'close' only: no 'end', no error.
+        if (r.cut) { if (res._data) res._data(Buffer.from('{"da')); if (res._close) res._close(); return; }
         if (res._data) res._data(Buffer.from(JSON.stringify(r.body)));
         if (res._end) res._end();
+        if (res._close) res._close();
       });
     } };
     return req;
@@ -313,6 +316,14 @@ def test_a_rejected_token_shows_a_red_status_and_backs_off(tmp_path):
     n_vehicles = len([q for q in r['requests'] if q['path'].startswith('/api/v0/vehicles')])
     assert n_vehicles == 1, 'after a 401 the poll waits a minute, it does not hammer the API'
     assert TOKEN not in json.dumps(r['warns'])
+
+
+def test_a_reply_cut_half_way_does_not_stop_the_poll_for_good(tmp_path):
+    steps = [{'dt': 0, 'topic': 'Fleet A'}] + [{'dt': 6000, 'topic': 'Fleet A'}] * 3
+    r = _run_mgr(tmp_path, steps, [_cfg()], {'/api/v0/vehicles': {'code': 200, 'cut': True, 'body': {}}})
+    n = len([q for q in r['requests'] if q['path'].startswith('/api/v0/vehicles')])
+    assert n == 4, 'the vehicle list is asked for again every 5 s'
+    assert [w for w in r['warns'] if 'connection closed early' in w]
 
 
 def test_missing_ws_module_gives_a_plain_status_not_a_crash(tmp_path):
