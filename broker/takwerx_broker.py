@@ -3551,7 +3551,12 @@ def _check_semodule(argv):
 # its CA/keystores, and the non-root console has no su/sudo. Allow ONLY
 # `runuser -u tak -- <X>` where X is a TAK cert script under /opt/tak/certs/ or
 # `keytool`. Any other target user (esp. root) or command stays denied.
-_TAK_CERT_SCRIPTS = ('/opt/tak/certs/makeRootCa.sh', '/opt/tak/certs/makeCert.sh')
+# ops #2632: the local Federation Hub has its own copy of the same two scripts. The deploy and the
+# cert rotation run them AS `tak` by absolute path. Exact paths only: a relative path, another
+# directory or another user stays denied.
+_TAK_CERT_SCRIPTS = ('/opt/tak/certs/makeRootCa.sh', '/opt/tak/certs/makeCert.sh',
+                     '/opt/tak/federation-hub/certs/makeRootCa.sh',
+                     '/opt/tak/federation-hub/certs/makeCert.sh')
 # Postgres admin tooling run AS the postgres OS user (peer-auth) — the non-root
 # console has no `sudo -u postgres`, so TAK Server DB ops (health probes, vacuum/
 # reindex, db size/stats, snapshot pg_dump, rollback pg_restore, purge drop) route

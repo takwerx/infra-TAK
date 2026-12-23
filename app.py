@@ -40452,13 +40452,18 @@ def _fedhub_backup_cmd(fh_dir, ts, sources):
     certs/backups is not copied (older Rotate CA sets live there and would grow without end).
     Uses cp -a, mkdir and chmod, the commands the non-root console's broker already routes."""
     q = shlex.quote
-    dest = f'backups/pre-update-{ts}'
-    parts = [f'cd {q(fh_dir)}', 'sudo mkdir -p backups', 'sudo chmod 700 backups',
-             f'sudo mkdir {dest}', f'sudo chmod 700 {dest}']
+    # ops #2632: every path is absolute. The non-root console's `mkdir`, `chmod` and `cp` shims send a
+    # command to the broker only when an argument starts with /opt, /etc ... A relative `backups`
+    # ran as takwerx and stopped at "mkdir: cannot create directory 'backups': Permission denied".
+    fh = fh_dir.rstrip('/')
+    bdir = f'{fh}/backups'
+    dest = f'{bdir}/pre-update-{ts}'
+    parts = [f'cd {q(fh_dir)}', f'sudo mkdir -p {q(bdir)}', f'sudo chmod 700 {q(bdir)}',
+             f'sudo mkdir {q(dest)}', f'sudo chmod 700 {q(dest)}']
     if any(s.startswith('certs/') for s in sources):
-        parts.append(f'sudo mkdir {dest}/certs')
+        parts.append(f'sudo mkdir {q(dest + "/certs")}')
     for s in sources:
-        parts.append(f'sudo cp -a {q(s)} {dest}/{"certs/" if s.startswith("certs/") else ""}')
+        parts.append(f'sudo cp -a {q(fh + "/" + s)} {q(dest + ("/certs/" if s.startswith("certs/") else "/"))}')
     # best effort: a failed prune must never fail the update
     parts.append(f'(sudo sh -c "ls -1dr backups/pre-update-* 2>/dev/null | tail -n +{_FEDHUB_KEEP_UPDATE_BACKUPS + 1}'
                  f' | xargs -r rm -rf" || true)')
@@ -41138,10 +41143,10 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             f'cd {fh_dir}/certs && '
             f'if [ -f files/{shlex.quote(remote_hostname)}.jks ]; then echo "CERTS_EXIST"; exit 0; fi && '
             f'sudo chown -R tak:tak {fh_dir} && '
-            f'sudo -u tak ./makeRootCa.sh --ca-name {shlex.quote(root_ca)} 2>&1 && '
-            f'echo y | sudo -u tak ./makeCert.sh ca {shlex.quote(int_ca)} 2>&1 && '
-            f'sudo -u tak ./makeCert.sh server {shlex.quote(remote_hostname)} 2>&1 && '
-            f'echo y | sudo -u tak ./makeCert.sh client webadmin-fed 2>&1'
+            f'sudo -u tak {fh_dir}/certs/makeRootCa.sh --ca-name {shlex.quote(root_ca)} 2>&1 && '
+            f'echo y | sudo -u tak {fh_dir}/certs/makeCert.sh ca {shlex.quote(int_ca)} 2>&1 && '
+            f'sudo -u tak {fh_dir}/certs/makeCert.sh server {shlex.quote(remote_hostname)} 2>&1 && '
+            f'echo y | sudo -u tak {fh_dir}/certs/makeCert.sh client webadmin-fed 2>&1'
         )
         if hub_state['cert_names']:
             # ops #1339: the hub already has certificates (any keystore or CA file, whatever its
@@ -41783,10 +41788,10 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         cert_cmds = (
             f'cd {fh_dir}/certs && '
             f'sudo chown -R tak:tak {fh_dir} && '
-            f'sudo -u tak ./makeRootCa.sh --ca-name {shlex.quote(safe_root)} 2>&1 && '
-            f'echo y | sudo -u tak ./makeCert.sh ca {shlex.quote(safe_int)} 2>&1 && '
-            f'sudo -u tak ./makeCert.sh server {shlex.quote(remote_hostname)} 2>&1 && '
-            f'echo y | sudo -u tak ./makeCert.sh client webadmin-fed 2>&1'
+            f'sudo -u tak {fh_dir}/certs/makeRootCa.sh --ca-name {shlex.quote(safe_root)} 2>&1 && '
+            f'echo y | sudo -u tak {fh_dir}/certs/makeCert.sh ca {shlex.quote(safe_int)} 2>&1 && '
+            f'sudo -u tak {fh_dir}/certs/makeCert.sh server {shlex.quote(remote_hostname)} 2>&1 && '
+            f'echo y | sudo -u tak {fh_dir}/certs/makeCert.sh client webadmin-fed 2>&1'
         )
         ok_cert, cert_out = _module_run(cfg, cert_cmds, timeout=180)
         if cert_out:
@@ -45636,6 +45641,28 @@ def _fedhub_p12_copy_cmd(fh_dir):
             f'&& [ -s "$t" ] && mv -f "$t" "$HOME/webadmin-fed.p12" || rm -f "$t"; }}; true')
 
 
+# ops #2632: where a shell word can start a command. The old pattern knew the start of the line
+# and `;` `&` `|` a backquote and `(`. A `sudo` after `then`, `do`, `else`, `elif`, `if`, `while`,
+# `until`, `!` or `{` kept its `sudo`, and the non-root console (no sudo) stopped at
+# "sudo: a password is required".
+_SHELL_CMD_START = r'(^|[;&|`(]\s*|(?<![\w./-])(?:then|do|else|elif|if|while|until|!|\{)\s+)'
+_NONROOT_SUDO_RE = re.compile(_SHELL_CMD_START + r'sudo\s+(?=[^-\s])')
+_NONROOT_SUDO_TAK_RE = re.compile(_SHELL_CMD_START + r'sudo\s+-u\s+tak\s+(?=[^-\s])')
+
+
+def _module_nonroot_shell_line(cmd):
+    """The shell line a NON-ROOT console runs for a module command (broker shims first on PATH).
+
+    - `sudo -u tak X` becomes `runuser -u tak -- X`: the runuser shim sends it to the broker,
+      which allows only the TAK certificate scripts and the Federation Hub ones (ops #2632).
+      takwerx has no sudo, so the old line could not run at all. X must be an absolute path
+      for the broker to allow it.
+    - A `sudo ` at the start of a command is dropped: the bare binary goes through its shim.
+    - `sudo -n ...` and other `sudo -x` lines stay (gated remote steps)."""
+    out = _NONROOT_SUDO_TAK_RE.sub(r'\1runuser -u tak -- ', cmd)
+    return _NONROOT_SUDO_RE.sub(r'\1', out)
+
+
 def _module_run(deploy_cfg, cmd, timeout=120, log_fn=None):
     """Run a command locally or remotely based on deployment config.
 
@@ -45662,7 +45689,7 @@ def _module_run(deploy_cfg, cmd, timeout=120, log_fn=None):
             # Preserve `sudo -u X`/`sudo -n …` (run-as-user / gated-remote) — never strip those.
             _cmd = cmd
             if _env is not None:
-                _cmd = re.sub(r'(^|[;&|`(]\s*)sudo\s+(?=[^-\s])', r'\1', cmd)
+                _cmd = _module_nonroot_shell_line(cmd)   # ops #2632
             r = subprocess.run(_cmd, shell=True, capture_output=True, text=True,
                                timeout=timeout, env=_env)
             return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
