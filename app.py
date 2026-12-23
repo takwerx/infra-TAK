@@ -52391,28 +52391,31 @@ LOG=/var/log/takserver-cert-renewal.log
 # every local account can read in `ps`.
 export {LE_RENEW_PASS_ENV}={shlex.quote(cert_pass)}
 log(){{ echo "[$(date -Is)] $*" | tee -a "$LOG"; }}
+{_le_renew_file_step_sh()}
 [ -f "$CERT_CRT" ] && [ -f "$CERT_KEY" ] || {{ log "ERROR: Caddy cert files not found for $TAK_DOMAIN"; exit 1; }}
 CADDY_FP=$(openssl x509 -in "$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
 TAK_FP=$(docker exec -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} keytool -list -rfc -keystore "$JKS" -storepass:env {LE_RENEW_PASS_ENV} 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)
 [ -n "$TAK_FP" ] && [ "$TAK_FP" = "$CADDY_FP" ] && {{ log "TAK keystore already current."; exit 0; }}
 log "Refreshing TAK keystore from Caddy's current cert..."
-openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$P12" -name "$TAK_DOMAIN" -password env:{LE_RENEW_PASS_ENV}
+# ops #2605: the p12 is made in a work folder of this script, then tak_file_step puts it
+# at its name with the owner and mode the container needs.
+TAK_LE_WORK=$(mktemp -d /tmp/le8446-renew-XXXXXX)
+trap 'rm -rf "$TAK_LE_WORK"' EXIT
+openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$TAK_LE_WORK/takserver-le.p12" -name "$TAK_DOMAIN" -password env:{LE_RENEW_PASS_ENV}
 # The container must be able to READ the p12 before keytool runs, so set ownership FIRST and
 # take the uid/gid from the container rather than assuming 1000. The hardened TAK image runs as
 # uid 1001 (tak:0); a hardcoded 1000 left the p12 at mode 0640 owned by a uid the container is
 # not, and keytool died with "takserver-le.p12 (Permission denied)".
 TAK_UID=$(docker exec {TAK_CONTAINER} id -u 2>/dev/null || echo 1000)
 TAK_GID=$(docker exec {TAK_CONTAINER} id -g 2>/dev/null || echo 0)
-chown "$TAK_UID:$TAK_GID" "$P12" 2>/dev/null || true
-chmod 0640 "$P12" 2>/dev/null || true
+tak_file_step install "$TAK_LE_WORK/takserver-le.p12" "$P12" "$TAK_UID:$TAK_GID" 0640
 # Import into a TEMP keystore and swap it in only on success. NEVER delete the live keystore
 # first: CoreConfig's 8446 connector references takserver-le.jks, so when the import failed the
 # box was left with no keystore at all and TAK's entire API refused to start at the next restart
 # ("APPLICATION FAILED TO START / connector ... port 8446 failed to start"). set -e means a
 # failed import exits here with the working keystore still in place and TAK untouched.
 docker exec -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} bash -c "cd /opt/tak/certs/files && rm -f takserver-le.jks.new && keytool -importkeystore -srcstorepass:env {LE_RENEW_PASS_ENV} -deststorepass:env {LE_RENEW_PASS_ENV} -destkeystore takserver-le.jks.new -srckeystore takserver-le.p12 -srcstoretype pkcs12 -noprompt && mv -f takserver-le.jks.new takserver-le.jks"
-chown "$TAK_UID:$TAK_GID" "$JKS" 2>/dev/null || true
-chmod 0640 "$JKS" 2>/dev/null || true
+tak_file_step own "$JKS" "$TAK_UID:$TAK_GID" 0640
 docker restart {TAK_CONTAINER}
 log "TAK keystore refreshed and container restarted."
 '''
@@ -52511,6 +52514,201 @@ def _startup_le_renewal_pass_off_argv():
               'command line (it goes through the environment)', flush=True)
     except Exception as _e:
         print(f'Startup migration: LE renewal password change error (non-fatal): {_e}', flush=True)
+
+
+# ops #2605: the file steps of the daily renewal script on names below the TAK Server
+# folder. The script runs from a systemd timer with no console, so it holds the step itself.
+# The step opens each folder of the path by name from the folder above it and never through
+# a symbolic link; a link at the name or at a folder of the path stops the script with an
+# error in its log, and nothing is changed. No single quote in this text: the script holds
+# it inside one.
+_LE_RENEW_FILE_STEP_PY = r"""
+import os, stat, sys
+ROOT = "@ROOT@"
+def stop(text, code=3):
+    sys.stderr.write("ERROR: " + text + "\n")
+    sys.exit(code)
+def folder_of(path):
+    if not path.startswith(ROOT + "/"):
+        stop(path + " is not below " + ROOT + "; not changed")
+    names = path[len(ROOT) + 1:].split("/")
+    if "" in names or "." in names or ".." in names:
+        stop(path + " is not a plain path; not changed")
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    at = ROOT
+    for name in names[:-1]:
+        at = at + "/" + name
+        if stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+            stop(at + " is a symbolic link; not changed")
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    return fd, names[-1]
+def plain_file(fd, name, path, one_name):
+    try:
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        stop(path + " is a symbolic link; not changed")
+    if not stat.S_ISREG(st.st_mode):
+        stop(path + " is not a plain file; not changed")
+    if one_name and st.st_nlink != 1:
+        stop(path + " has a second name; not changed")
+    return st
+def ids(owner):
+    user, group = owner.split(":")
+    if not user.isdigit():
+        import pwd
+        user = pwd.getpwnam(user).pw_uid
+    if not group.isdigit():
+        import grp
+        group = grp.getgrnam(group).gr_gid
+    return int(user), int(group)
+def own(path, owner, mode):
+    fd, name = folder_of(path)
+    if plain_file(fd, name, path, True) is None:
+        return
+    uid, gid = ids(owner)
+    f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    st = os.fstat(f)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        stop(path + " is not a plain file with one name; not changed")
+    try:
+        os.fchown(f, uid, gid)
+        os.fchmod(f, int(mode, 8))
+    except OSError as e:
+        sys.stderr.write("owner or mode of " + path + " not set: " + str(e) + "\n")
+def install(src, path, owner, mode):
+    fd, name = folder_of(path)
+    plain_file(fd, name, path, False)
+    uid, gid = ids(owner)
+    data = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+    new = name + ".new." + str(os.getpid())
+    out = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    try:
+        while True:
+            block = os.read(data, 65536)
+            if not block:
+                break
+            while block:
+                block = block[os.write(out, block):]
+        os.fchown(out, uid, gid)
+        os.fchmod(out, int(mode, 8))
+        os.fsync(out)
+        os.rename(new, name, src_dir_fd=fd, dst_dir_fd=fd)
+    except BaseException:
+        try:
+            os.unlink(new, dir_fd=fd)
+        except OSError:
+            pass
+        raise
+try:
+    {"own": own, "install": install}[sys.argv[1]](*sys.argv[2:])
+except SystemExit:
+    raise
+except Exception as e:
+    stop(" ".join(sys.argv[1:]) + ": " + str(e) + "; not changed", 1)
+"""
+_LE_RENEW_FILE_STEP_NAME = 'tak_file_step'
+
+
+def _le_renew_file_step_sh(root='/opt/tak'):
+    """The shell function `tak_file_step` for a renewal script (no newline at the end).
+
+        tak_file_step install SRC NAME OWNER MODE   # SRC to NAME, with owner and mode
+        tak_file_step own NAME OWNER MODE           # owner and mode of the file at NAME
+
+    NAME is below `root`. What the step prints goes to the script's log(); a non-zero exit
+    stops a `set -e` script."""
+    prog = _LE_RENEW_FILE_STEP_PY.strip('\n').replace('@ROOT@', root)
+    if "'" in prog:
+        raise ValueError('the file step text must hold no single quote')
+    return (f'{_LE_RENEW_FILE_STEP_NAME}() {{\n'
+            '  local out rc=0\n'
+            f"  out=$(python3 -I -c '{prog}' \"$@\" 2>&1) || rc=$?\n"
+            '  [ -z "$out" ] || log "$out"\n'
+            '  return $rc\n'
+            '}')
+
+
+_LE_RENEW_NATIVE_OLD = ('rm -f /opt/tak/certs/files/takserver-le.jks\n'
+                        'mv "$WORK/takserver-le.jks" /opt/tak/certs/files/\n'
+                        'chown tak:tak /opt/tak/certs/files/takserver-le.jks\n')
+_LE_RENEW_NATIVE_NEW = ('tak_file_step install "$WORK/takserver-le.jks" '
+                        '/opt/tak/certs/files/takserver-le.jks tak:tak 0640\n')
+_LE_RENEW_DOCKER_P12_OLD = ('chown "$TAK_UID:$TAK_GID" "$P12" 2>/dev/null || true\n'
+                            'chmod 0640 "$P12" 2>/dev/null || true\n')
+_LE_RENEW_DOCKER_P12_NEW = ('tak_file_step install "$TAK_LE_WORK/takserver-le.p12" "$P12" '
+                            '"$TAK_UID:$TAK_GID" 0640\n')
+_LE_RENEW_DOCKER_JKS_NEW = 'tak_file_step own "$JKS" "$TAK_UID:$TAK_GID" 0640\n'
+_LE_RENEW_DOCKER_WORK = ('TAK_LE_WORK=$(mktemp -d /tmp/le8446-renew-XXXXXX)\n'
+                         'trap \'rm -rf "$TAK_LE_WORK"\' EXIT\n')
+
+
+def _le_renew_text_file_steps(src):
+    """An installed renewal script with its file steps below /opt/tak changed to
+    tak_file_step (ops #2605). The same script, changed in place: the function after the
+    log() line, then for a native TAK Server the 3 lines that put the new keystore at its
+    name, and for a TAK Server in Docker the p12 made in a work folder and put at its name,
+    and the owner and mode of the keystore. Nothing else changes. Returns `src` unchanged
+    when it is already changed, or when its shape is not one we wrote."""
+    import re as _re
+    if not src.startswith('#!') or _LE_RENEW_FILE_STEP_NAME in src:
+        return src
+    lines = src.split('\n')
+    log_at = [i for i, ln in enumerate(lines) if _re.match(r'log\s*\(\)\s*\{.*\}\s*$', ln)]
+    if len(log_at) != 1:
+        return src
+    lines.insert(log_at[0] + 1, _le_renew_file_step_sh())
+    out = '\n'.join(lines)
+    if out.count(_LE_RENEW_NATIVE_OLD) == 1:
+        out = out.replace(_LE_RENEW_NATIVE_OLD, _LE_RENEW_NATIVE_NEW)
+    else:
+        p12_re = _re.compile(r'^(openssl pkcs12 -export [^\n]*) -out "\$P12" ([^\n]*)$', _re.M)
+        jks_re = _re.compile(r'^chown "\$TAK_UID:\$TAK_GID" "\$JKS" 2>/dev/null \|\| true\n'
+                             r'(?:chmod 0640 "\$JKS" 2>/dev/null \|\| true\n)?', _re.M)
+        if (len(p12_re.findall(out)) != 1 or out.count(_LE_RENEW_DOCKER_P12_OLD) != 1
+                or len(jks_re.findall(out)) != 1 or 'trap ' in out or 'TAK_LE_WORK' in out):
+            return src
+        out = p12_re.sub(lambda m: _LE_RENEW_DOCKER_WORK + m.group(1)
+                         + ' -out "$TAK_LE_WORK/takserver-le.p12" ' + m.group(2), out)
+        out = out.replace(_LE_RENEW_DOCKER_P12_OLD, _LE_RENEW_DOCKER_P12_NEW)
+        out = jks_re.sub(lambda m: _LE_RENEW_DOCKER_JKS_NEW, out)
+    # A file tool still on a line of the script itself: a shape we do not know.
+    rest = out.replace(_le_renew_file_step_sh(), '')
+    if _re.search(r'^\s*(?:chown|chmod|cp|mv|rm|install|ln|mkdir)\s', rest, _re.M) \
+            or '-out "$P12"' in rest or '-out "$JKS"' in rest:
+        return src
+    return out
+
+
+def _startup_le_renewal_file_steps():
+    """ops #2605: change an existing box's daily renewal script so its file steps below
+    /opt/tak go through tak_file_step. Like _startup_le_renewal_pass_off_argv: this boot path
+    edits the installed text and checks the copy. Idempotent and non-fatal: on any doubt the
+    script stays as it is."""
+    path = LE_RENEW_SCRIPT if os.path.exists(LE_RENEW_SCRIPT) else LE_RENEW_SCRIPT_OLD
+    try:
+        if not os.path.exists(path):
+            return
+        src = _read_priv(path) or ''
+        out = _le_renew_text_file_steps(src)
+        if out == src:
+            if src and _LE_RENEW_FILE_STEP_NAME not in src:
+                print('Startup migration: LE renewal script has a shape this version does not '
+                      'know; left as it is (set up the 8446 certificate again to renew it)', flush=True)
+            return
+        if path == LE_RENEW_SCRIPT:
+            _le_renew_write(out)
+        else:
+            _write_priv(path, out)
+            subprocess.run(_sudo_wrap(['chmod', '+x', path]), capture_output=True)
+        if (_read_priv(path) or '') != out:
+            print('Startup migration: ⚠ LE renewal script: the file step change did not verify', flush=True)
+            return
+        print('Startup migration: LE renewal script now uses one checked file step for the '
+              'keystore files', flush=True)
+    except Exception as _e:
+        print(f'Startup migration: LE renewal file step change error (non-fatal): {_e}', flush=True)
 
 
 def _le_renew_write(content):
@@ -52747,6 +52945,7 @@ LOG_FILE="/var/log/takserver-cert-renewal.log"
 export {LE_RENEW_PASS_ENV}={shlex.quote(cert_pass)}
 
 log() {{ echo "[$(date -Is)] $*" | tee -a "$LOG_FILE"; }}
+{_le_renew_file_step_sh()}
 
 if [ ! -f "$CERT_CRT" ] || [ ! -f "$CERT_KEY" ]; then
   log "ERROR: Caddy cert files not found for $TAK_DOMAIN"
@@ -52778,9 +52977,9 @@ keytool -importkeystore -srcstorepass:env {LE_RENEW_PASS_ENV} -deststorepass:env
   -destkeystore "$WORK/takserver-le.jks" -srckeystore "$WORK/takserver-le.p12" \\
   -srcstoretype pkcs12
 
-rm -f /opt/tak/certs/files/takserver-le.jks
-mv "$WORK/takserver-le.jks" /opt/tak/certs/files/
-chown tak:tak /opt/tak/certs/files/takserver-le.jks
+# ops #2605: one step puts the new keystore at its name, owner tak, mode 0640 (the mode the
+# console gives it at certificate setup). The keystore in use stays until the new one is there.
+tak_file_step install "$WORK/takserver-le.jks" /opt/tak/certs/files/takserver-le.jks tak:tak 0640
 
 systemctl restart takserver
 log "TAK keystore refreshed and TAK Server restarted."
@@ -148393,6 +148592,10 @@ def _startup_migrations():
             _startup_le_renewal_pass_off_argv()      # ops #1530
         except Exception as _lr_arg_err:
             print(f"Startup migration: LE renewal password change error (non-fatal): {_lr_arg_err}", flush=True)
+        try:
+            _startup_le_renewal_file_steps()         # ops #2605
+        except Exception as _lr_fs_err:
+            print(f"Startup migration: LE renewal file step change error (non-fatal): {_lr_fs_err}", flush=True)
 
         # v10.1.67: and revive a box the OLD script already emptied — healing the script
         # does nothing for a keystore that is already gone, and those boxes are down hard.
