@@ -310,7 +310,7 @@ Restarting does not keep it up. Something is wrong that Guard Dog cannot fix.
 Last cause: TAK Portal service(s) not running: ${DOWN}
 Time (UTC): $TS
 
-This is the only loop alert. Guard Dog keeps restarting it, but sends no more mail about this loop.
+This is the only loop alert. Guard Dog keeps trying to restart it, at most every 15 minutes, and mails each time.
 The TAK Portal monitor on the Guard Dog page shows red until TAK Portal stays up.
 Look at: docker compose logs (in $PORTAL_DIR) and /var/log/takguard/restarts.log
 "

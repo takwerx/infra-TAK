@@ -98,6 +98,7 @@ from collections import defaultdict, deque
 import modules as mod_registry
 from modules import atlas_access as _atlas_access
 from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branch
+from modules import cloudtak_username_files as _ctuf   # ops #2569: uploads of users with capital letters in the name
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
 from modules import etlrunner as _etl
@@ -3689,7 +3690,10 @@ _BUILD_PROGRESS_RE = re.compile(
     r'Starting|Started|Pulling|Pulled|Recreate|Recreated|Running|Waiting|Healthy|Stopping|Stopped|Removing|'
     r'Removed|Restarting|Restarted)\s*$|'
     r'(?:DONE|CACHED|CANCELED|\[[^\]]+\]\s|\.{3}\s*$|sha256:|transferring|resolve\s|exporting|reading\s|writing image|'
-    r'naming to|load build|load metadata|load \.dockerignore|Building\s*$)|-{3,}\s*$|>\s*\[[\w.-]+\s+\d+/\d+\]|'
+    r'naming to|load build|load metadata|load \.dockerignore|Building\s*$)|-{3,}\s*$|'
+    # `docker pull`, one line for each layer: `a1b2c3d4e5f6 Pulling fs layer`, `Downloading [==>  ]  1.2MB/40MB`
+    r'(?:[0-9a-f]{12}:?\s+)?(?:Pulling fs layer|Waiting|Verifying Checksum|Download complete|Pull complete|Already exists|'
+    r'Downloading|Extracting)\b[^:]*$|[\w.-]+\s+(?:Pulling|Pulled|Interrupted)\s*$|>\s*\[[\w.-]+\s+\d+/\d+\]|'
     r'\d+(?:\.\d+)?\s*$)', re.I)
 _BUILD_STEP_PREFIX_RE = re.compile(r'^(?:#\d+\s+)?(?:\d+(?:\.\d+)?\s+)?')
 _BUILD_FAILED_STEP_RE = re.compile(
@@ -3741,6 +3745,19 @@ def _build_failure_text(output, limit=500, tail_lines=6):
         return ''
 
 
+def _compose_error(result, limit=400):
+    """Why a `docker compose up`, `pull` or `build` (or a `docker pull`) failed, in one line for a page or a log.
+
+    The start of the output is only progress ("Container x Creating"); the reason is at the end. Takes a
+    CompletedProcess or the output text. Never empty, never raises."""
+    rc = getattr(result, 'returncode', None)
+    text = result if isinstance(result, str) else '\n'.join(
+        x.decode('utf-8', 'replace') if isinstance(x, bytes) else (x or '')
+        for x in (getattr(result, 'stdout', ''), getattr(result, 'stderr', '')))
+    return (_build_failure_text(text, limit=limit, tail_lines=4) or _mod_result_scrub(_ANSI_RE.sub('', text).strip()[-limit:])
+            or ('no output' + (f', exit code {rc}' if rc is not None else '')))
+
+
 def _mod_result_scrub(text):
     """Defense in depth before command output is stored and shown on a card (which, unlike the
     Diagnostics export, is not passed through _diag_redact): credentials embedded in a URL,
@@ -3749,7 +3766,8 @@ def _mod_result_scrub(text):
         return text
     text = re.sub(r'(?<=://)[^/\s:@]+:[^/\s@]+@', '[REDACTED]@', text)
     text = re.sub(r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}', 'Bearer [REDACTED]', text)
-    return re.sub(r'(?i)\b(password|passwd|secret|token|api[_-]?key)(["\']?\s*[=:]\s*["\']?)([^\s"\',;&]{4,})',
+    # not \b before the word: POSTGRES_PASSWORD=x and DB_SECRET=x are secrets too
+    return re.sub(r'(?i)(?<![A-Za-z0-9])(password|passwd|secret|token|api[_-]?key)(["\']?\s*[=:]\s*["\']?)([^\s"\',;&]{4,})',
                   r'\1\2[REDACTED]', text)
 
 
@@ -11445,6 +11463,10 @@ AK_WEBAUTHN_FRIENDLY = 'Use a Passkey'
 # per-operator value, no max(cur,target)); applied as an idempotent startup migration on EVERY
 # box (pure load/hygiene fix, posture-independent). See memory authentik-event-retention-pg-cpu.
 AK_EVENT_RETENTION = 'days=30'
+# ops #2564: Authentik's stock avatar setting asks gravatar.com for a picture of every user shown in a
+# list, with a hash of the user's email address. Initials are drawn on the box.
+AK_STOCK_AVATARS = 'gravatar,initials'
+AK_AVATARS = 'initials'
 
 # v10.1.17 W3 — LDAP bind-cache session duration is a fleet-uniform constant. The LDAP
 # provider (bind_mode: cached) re-runs the FULL ldap-authentication-flow every time the
@@ -11580,6 +11602,30 @@ def _ensure_authentik_event_retention(log=None):
         return True
     except Exception as e:
         _l('Authentik event retention: %s' % str(e)[:100])
+        return False
+
+def _ensure_authentik_local_avatars(log=None):
+    """ops #2564: Authentik draws user pictures from initials and asks gravatar.com for nothing.
+    Changes only the stock value (AK_STOCK_AVATARS): any other value was picked by the operator
+    and stays. Same settings singleton as the event retention above. No restart. Never raises.
+    Returns True if it changed."""
+    def _l(m):
+        if log:
+            log(m)
+    try:
+        ak_url, ak_headers, _ = _w1_ak_ctx()
+        if not ak_url:
+            return False
+        cur = (_w1_ak_get(ak_url, 'admin/settings/', ak_headers) or {}).get('avatars')
+        if not isinstance(cur, str) or cur.replace(' ', '') != AK_STOCK_AVATARS:
+            return False
+        _ak_api_call(f'{ak_url}/api/v3/admin/settings/',
+                     data=json.dumps({'avatars': AK_AVATARS}).encode(),
+                     method='PATCH', headers=ak_headers)
+        _l('Authentik user pictures: initials only (no requests to gravatar.com)')
+        return True
+    except Exception as e:
+        _l('Authentik user pictures: %s' % str(e)[:100])
         return False
 
 def _w1_ensure_mfa_policy(ak_url, ak_headers, log):
@@ -14557,9 +14603,42 @@ def _diag_section_takportal(settings):
         if stale:
             out.append('⚠ still on the server IP while the box has a domain: '
                        + ', '.join(f"{f['key']} (should be {f['suggested']})" for f in stale))
+        out.extend(_diag_takportal_address_notes(settings, existing, _takportal_build_settings_dict(settings)))
     except Exception as e:
         out.append(f'addresses: could not read ({str(e)[:100]})')
     out.extend(_diag_takportal_authentik(settings, existing))
+    return out
+
+
+def _diag_takportal_address_notes(settings, existing, built):
+    """One line for each TAK Portal address whose name is not the one infra-TAK uses for this box.
+    Field report: a customer typed bcg-tac.com for bcg-tak.com. The report showed it, but only as
+    one value among three, and nobody compared them. Read-only: an address the operator typed
+    stays theirs, and a different name can be meant, so this asks and does not accuse."""
+    def host(url):
+        try:
+            return (urllib.parse.urlsplit(str(url or '').strip()).hostname or '').rstrip('.')
+        except ValueError:
+            return ''
+    out = []
+    domain = str(settings.get('fqdn') or '').split(':')[0].strip().lower()
+    for k in TAKPORTAL_DOMAIN_KEYS:
+        name, ours = host(existing.get(k)), host(built.get(k))
+        if not name or name == ours or _url_host_is_address(existing.get(k)):
+            continue
+        notes = []
+        # A TAK Server on another box can have any name.
+        if domain and (k != 'TAK_URL' or os.path.isdir('/opt/tak')):
+            if name != domain and not name.endswith('.' + domain):
+                notes.append(f"not under this box's domain {domain} (typo?)")
+            if ours and not _url_host_is_address(built.get(k)):
+                notes.append(f'infra-TAK uses {ours}')
+        try:
+            socket.getaddrinfo(name, None)
+        except (OSError, UnicodeError):
+            notes.insert(0, 'does not resolve')
+        if notes:
+            out.append(f"  {k}: {name}   <-- {'; '.join(notes)}")
     return out
 
 
@@ -21796,7 +21875,7 @@ def netbird_control_api():
             pull = _sp.run(_sudo_wrap(['docker', 'compose', 'pull', 'netbird-server', 'dashboard']),
                            capture_output=True, text=True, cwd=nb_dir, timeout=600)
             if pull.returncode != 0:
-                err = (pull.stderr or pull.stdout or 'docker compose pull failed').strip()[:400]
+                err = _compose_error(pull)
                 return jsonify({'success': False, 'error': err}), 500
         try:
             _netbird_recreate_containers(nb_dir, lambda _m: None)
@@ -25994,7 +26073,7 @@ def _run_remote_assist_update():
                     capture_output=True, text=True, timeout=900, cwd=ra_dir)
         plog((r.stdout + r.stderr).strip()[-600:] or '(no output)')
         if r.returncode != 0:
-            raise RuntimeError(f'docker compose build failed: {r.stderr[:300]}')
+            raise RuntimeError(f'docker compose build failed: {_compose_error(r)}')
         _remote_assist_sync_db_password(ra_dir, pg_password, plog)
         _sp.run(_remote_assist_compose_cmd(ra_dir, 'up', '-d', '--force-recreate', 'nginx'),
                 capture_output=True, text=True, timeout=120, cwd=ra_dir)
@@ -26824,7 +26903,7 @@ def guarddog_page():
         guarddog_services.append({'id': 'federation_hub', 'name': f'Federation Hub ({fh_host})', 'monitored': gd.get('installed'), 'monitors': [
             {'name': 'Service', 'id': 'fedhub_svc', 'interval': '1 min', 'desc': f'Checks federation-hub systemd service on {fh_host} via SSH. Auto-restarts after 3 consecutive failures.'},
             {'name': 'Port 9100 (UI)', 'id': 'fedhub_port', 'interval': '1 min', 'desc': f'Checks that Federation Hub UI port 9100 is listening on {fh_host}. Alerts after 3 failures.'},
-            {'name': 'MongoDB', 'id': 'fedhub_mongo', 'interval': '5 min', 'desc': f'Checks mongod service is active on {fh_host}. Alerts on failure.'},
+            {'name': 'MongoDB', 'id': 'fedhub_mongo', 'interval': '5 min', 'desc': f'Checks mongod service is active on {fh_host}, only when mission federation disruption tolerance (MFDT) is on. MongoDB is optional otherwise. Alerts on failure.'},
             {'name': 'Disk', 'id': 'fedhub_disk', 'interval': '1 hour', 'desc': f'Checks root filesystem usage on {fh_host}. Alert at 80%+ (warning) or 90%+ (critical).'},
             {'name': 'TLS certificate', 'id': 'fedhub_cert', 'interval': 'Daily', 'desc': f'Checks Federation Hub server TLS cert (<hostname>.pem) on {fh_host}. Alert when 25 days or less remaining (below auto-renewal window).'},
             {'name': 'Root CA / Intermediate CA', 'id': 'fedhub_intca', 'interval': 'Escalating', 'desc': f'Monitors Root CA and Intermediate CA expiry on {fh_host} (same 90-day escalation as TAK Server intca).'},
@@ -35739,6 +35818,16 @@ def _monitor_health_check(monitor_id):
                 ok, out = _ssh_probe(fh_remote, 'ss -ltn "sport = :9100" 2>/dev/null', timeout=8)
                 return bool(ok and out and 'LISTEN' in out)
             if monitor_id == 'fedhub_mongo':
+                # ops #2562: MongoDB on a Federation Hub is optional (5.8 guide); only MFDT uses it.
+                # Same test as tak-fedhub-watch.sh. Not needed -> None (left out of the health verdict).
+                okm, outm = _ssh_probe(fh_remote, _FEDHUB_MFDT_PROBE_SH, timeout=8)
+                mfdt = ((outm or '').strip().splitlines() or [''])[-1].strip()
+                if okm and mfdt == 'off':
+                    return None
+                if okm and mfdt != 'on':
+                    oku, outu = _ssh_probe(fh_remote, _FEDHUB_MONGO_UNIT_SH, timeout=8)
+                    if oku and (outu or '').strip().splitlines()[-1:] == ['0']:
+                        return None
                 ok, out = _ssh_probe(fh_remote, 'systemctl is-active mongod 2>/dev/null', timeout=8)
                 return bool(ok and out and out.strip() == 'active')
             if monitor_id == 'fedhub_disk':
@@ -39374,9 +39463,14 @@ def _marketplace_plugin_items(unknown, now=None):
         if not tgt_v and not tgt_s:
             continue
         name = re.sub(r'[^\w .,()+&/-]+', ' ', names.get(pid) or pid).strip()[:60] or pid
+        inst_l, tgt_l = (f'v{inst_v}' if inst_v else inst_s) or '(unknown)', f'v{tgt_v}' if tgt_v else tgt_s
+        if inst_l == tgt_l:
+            # ops #2563: a plugin can publish new code and keep its version number (CrossTAK did).
+            # "v0.1.0 → v0.1.0" reads like no update, so show the commit, the part that did change.
+            inst_l += f' ({inst_s})' if inst_s else ''
+            tgt_l += f' ({tgt_s})' if tgt_s and tgt_s != inst_s else ' (newer build)'
         item = {'key': f'marketplace:{pid}', 'label': f'CloudTAK plugin “{name}”',
-                'installed': (f'v{inst_v}' if inst_v else inst_s) or '(unknown)',
-                'target': f'v{tgt_v}' if tgt_v else tgt_s,
+                'installed': inst_l, 'target': tgt_l,
                 'identity': tgt_v or tgt_s, 'how': _MARKETPLACE_HOW}
         known = ['Fixes ' + k for k in _known_security_fixed_by(f'plugin:{pid}', inst_v, tgt_v)]
         if known:
@@ -75541,7 +75635,7 @@ def run_cloudtak_update():
             build_cmd = f"cd ~/CloudTAK && {dcc} build --no-cache"
             ok, out = _ssh_probe(remote_cfg, build_cmd, timeout=5400)
             if not ok:
-                plog(f"✗ Build failed on remote: {(out or '')[:600]}")
+                plog(f"✗ Build failed on remote: {_compose_error(out or '', 600)}")
                 _cloudtak_revert_checkout(prev_sha, plog, remote_cfg=remote_cfg)
                 _cloudtak_restore_images(_ct_snap, plog, remote_cfg=remote_cfg)
                 _cloudtak_update_failed_note(plog)
@@ -75828,8 +75922,11 @@ def run_cloudtak_update():
         # update itself reports complete immediately.
         if not is_remote:
             def _post_update_icon_watch():
+                _files_done = False
                 for _i in range(8):
                     time.sleep(90 if _i == 0 else 120)
+                    if not _files_done:
+                        _files_done = _cloudtak_username_files_heal(lambda m: print(f"[update-files] {m}", flush=True))
                     try:
                         _selfheal_cloudtak_corrupt_icons(
                             plog=lambda m: print(f"[update-iconheal] {m}", flush=True))
@@ -77752,7 +77849,7 @@ def _webodm_restore_95(wo_dir, compose_path, old_compose, plog, cfg=None):
     _webodm_put_file(cfg, compose_path, old_compose)
     r = _webodm_compose(wo_dir, 'up -d', timeout=180, cfg=cfg)
     if r.returncode != 0:
-        raise RuntimeError(f'docker compose up failed: {(r.stderr or r.stdout or "")[:300]}')
+        raise RuntimeError(f'docker compose up failed: {_compose_error(r)}')
     ok, _why = _webodm_wait_upgraded(300, cfg)
     plog('  ✓ Previous WebODM version is running again with its data' if ok else
          '  ⚠ Previous WebODM version started but does not answer yet — check: docker logs webapp')
@@ -78237,7 +78334,7 @@ def _authentik_recover_compose_conflict(ak_dir, err, plog):
         r = subprocess.run(_sudo_wrap(['docker', 'compose', 'up', '-d', '--remove-orphans']),
                            cwd=ak_dir, capture_output=True, text=True, timeout=300)
     if r.returncode != 0:
-        raise RuntimeError(f'Authentik recovery up -d failed: {(r.stderr or r.stdout)[:400]}')
+        raise RuntimeError(f'Authentik recovery up -d failed: {_compose_error(r)}')
     plog("  ✓ Authentik stack recovered (conflicting containers removed, full up -d)")
 
 
@@ -79204,10 +79301,13 @@ def _update_boot_stagger_service():
         for label, containers, sleep_after in BOOT_ORDER:
             present = [c for c in containers if c in existing]
             if present:
+                # `docker start a b` starts b and exits 1 when a is gone. The steps are one && chain
+                # after a `docker stop` of them all, so that 1 left every later module stopped.
+                go_on = f' || echo "Not every {label} container started"'
                 if label == 'TAK Portal' and _tp_compose:
-                    steps.append(f'echo "Starting {label}..." && ((cd {_tp_dir} && docker compose up -d) || docker start {" ".join(present)})')
+                    steps.append(f'echo "Starting {label}..." && ((cd {_tp_dir} && docker compose up -d) || docker start {" ".join(present)}){go_on}')
                 else:
-                    steps.append(f'echo "Starting {label}..." && docker start {" ".join(present)}')
+                    steps.append(f'echo "Starting {label}..." && docker start {" ".join(present)}{go_on}')
                 if sleep_after > 0:
                     steps.append(f'sleep {sleep_after}')
         if not steps:
@@ -79218,15 +79318,19 @@ def _update_boot_stagger_service():
         all_containers = []
         for _, containers, _ in BOOT_ORDER:
             all_containers.extend(c for c in containers if c in existing)
-        steps.append('echo "All containers started"')
-        try:
-            _write_priv('/etc/systemd/system/docker-stagger.service',
-                        _boot_stagger_unit_text(all_containers, steps))
-        except BrokerError:
-            # A broker from before GH #756 refuses the `timeout` on the stop step. Keep the
-            # rest of the fix (Wants=, the start timeout) until the broker is updated.
-            _write_priv('/etc/systemd/system/docker-stagger.service',
-                        _boot_stagger_unit_text(all_containers, steps, stop_timeout=0))
+        steps.append('echo "Boot order done"')
+        # An older broker refuses the newer steps. Then write the newest unit it takes: first without
+        # the go-on part of the start steps, then (before GH #756) also without `timeout` on the stop.
+        old_steps = [s.split(' || echo "Not every ')[0] for s in steps[:-1]] + ['echo "All containers started"']
+        for unit_steps, stop_timeout in ((steps, _BOOT_STAGGER_STOP_TIMEOUT),
+                                         (old_steps, _BOOT_STAGGER_STOP_TIMEOUT), (old_steps, 0)):
+            try:
+                _write_priv('/etc/systemd/system/docker-stagger.service',
+                            _boot_stagger_unit_text(all_containers, unit_steps, stop_timeout=stop_timeout))
+                break
+            except BrokerError:
+                if not stop_timeout:
+                    raise
         _run_priv_chain([['systemctl', 'daemon-reload'], ['systemctl', 'enable', 'docker-stagger']], 'and', timeout=10)
     except Exception:
         pass
@@ -81087,7 +81191,7 @@ def _netbird_pull_images(images, plog):
                                capture_output=True, text=True, timeout=600)
             if r.returncode == 0:
                 continue
-            err = (r.stderr or r.stdout or 'docker pull failed').strip()[:200]
+            err = _compose_error(r, 200)
         except Exception as e:
             err = str(e)[:200]
         try:
@@ -82259,7 +82363,7 @@ def _netbird_recreate_containers(nb_dir, plog):
     r = _sp.run(_sudo_wrap(['docker', 'compose', 'up', '-d', '--force-recreate']),
                 capture_output=True, text=True, cwd=nb_dir, timeout=120)
     if r.returncode != 0:
-        raise RuntimeError(f'docker compose up --force-recreate failed: {r.stderr[:300]}')
+        raise RuntimeError(f'docker compose up --force-recreate failed: {_compose_error(r)}')
     plog('  ✓ Containers recreated')
 
 
@@ -82347,7 +82451,7 @@ def _run_netbird_deploy(settings):
         if r.returncode != 0:
             if _old_txt:
                 _netbird_revert_compose(nb_dir, _old_txt, plog)
-            raise RuntimeError(f'docker compose up failed: {r.stderr[:300]}')
+            raise RuntimeError(f'docker compose up failed: {_compose_error(r)}')
         # netbird-server reads the host CA bundle through a single-file bind mount, and
         # update-ca-certificates swaps that file, so a container started before a CA was installed
         # keeps the old bundle. Recreate it so the Authentik registration in Step 5 sees the
@@ -82355,7 +82459,7 @@ def _run_netbird_deploy(settings):
         r = _sp.run(_sudo_wrap(['docker', 'compose', 'up', '-d', '--force-recreate', 'netbird-server']),
                     capture_output=True, text=True, cwd=nb_dir)
         if r.returncode != 0:
-            raise RuntimeError(f'docker compose recreate netbird-server failed: {r.stderr[:300]}')
+            raise RuntimeError(f'docker compose recreate netbird-server failed: {_compose_error(r)}')
         plog('✓ Containers running')
 
         plog('')
@@ -84536,7 +84640,7 @@ volumes:
     plog("  Pulling the Node-RED image on remote (~200 MB — the long part on a slow link)...")
     ok, out = _module_run(deploy_cfg, 'cd ~/node-red && docker compose pull 2>&1', timeout=1800, log_fn=plog)
     if not ok:
-        plog(f"✗ docker compose pull failed on remote: {(out or '')[:300]}")
+        plog(f"✗ docker compose pull failed on remote: {_compose_error(out or '')}")
         plog("  Layers that finished are cached — running Deploy again resumes from there.")
         nodered_deploy_status.update({'running': False, 'error': True})
         return
@@ -84545,7 +84649,7 @@ volumes:
     plog("  Starting Node-RED on remote...")
     ok, out = _module_run(deploy_cfg, 'cd ~/node-red && docker compose up -d 2>&1', timeout=180, log_fn=plog)
     if not ok:
-        plog(f"✗ docker compose up failed: {(out or '')[:300]}")
+        plog(f"✗ docker compose up failed: {_compose_error(out or '')}")
         nodered_deploy_status.update({'running': False, 'error': True})
         return
     plog("✓ Node-RED container started on remote")
@@ -87038,7 +87142,7 @@ def authentik_uninstall():
                 r = subprocess.run(_sudo_wrap(['docker', 'compose', 'down', '-v', '--rmi', 'all', '--remove-orphans']), cwd=ak_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
                 steps.append('Stopped and removed Docker containers/volumes/images')
                 if r.returncode != 0:
-                    steps.append(f'(compose reported: {(r.stderr or r.stdout or "").strip()[:200]})')
+                    steps.append(f'(compose reported: {_compose_error(r, 200)})')
                 subprocess.run(f'rm -rf {ak_dir}', shell=True, capture_output=True)
             steps.append('Removed ~/authentik')
         else:
@@ -89711,7 +89815,7 @@ networks:
     plog("  ✓ Previous state cleared")
     ok, out = _module_run(deploy_cfg, 'cd ~/authentik && docker compose pull 2>&1', timeout=600, log_fn=plog)
     if not ok:
-        plog(f"  ⚠ Pull had issues: {(out or '').strip()[:200]}")
+        plog(f"  ⚠ Pull had issues: {_compose_error(out or '', 200)}")
     ok, out = _module_run(deploy_cfg, 'cd ~/authentik && docker compose up -d 2>&1', timeout=600, log_fn=plog)
     if not ok:
         plog(f"✗ Docker Compose failed")
@@ -89926,6 +90030,8 @@ networks:
         _ensure_authentik_ldap_outpost_on_fqdn(plog, require_tak=False)
     except Exception as _rte:
         plog(f"  ⚠ LDAP routing move on {host} skipped (non-fatal): {str(_rte)[:120]}")
+
+    _ensure_authentik_local_avatars(lambda m: plog(f"  {m}"))   # ops #2564
 
     plog("")
     plog("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -105658,6 +105764,7 @@ entries:
             _startup_authentik_idle_load_converge(log=plog)
         except Exception as _ilc_e:
             plog(f"  ⚠ idle-load converge skipped (next console restart retries): {str(_ilc_e)[:160]}")
+        _ensure_authentik_local_avatars(lambda m: plog(f"  {m}"))   # ops #2564
         plog("  ✓ Deploy complete.")
         # v10.1.23: mark deployed like the remote path (app.py ~40797) does — consumers
         # such as Email Relay's Configure-Authentik button gate on this flag.
@@ -117785,11 +117892,12 @@ def _tak58_heal_md5_scram(say):
                       "SET password_encryption = 'scram-sha-256'; "
                       "ALTER USER martiuser PASSWORD %s%s%s;" % (tag, pw, tag)], timeout=60)
         if not r or r.returncode != 0:
+            # psql can quote the failed statement, password included: never log it as it is
             say('  Could not re-encode the password: %s'
-                % ((getattr(r, 'stderr', '') or '').strip()[:200]))
+                % _redact_db_secret((getattr(r, 'stderr', '') or '').strip(), pw)[:200])
             return False
     except Exception as e:
-        say('  Could not re-encode the password: %s' % str(e)[:200])
+        say('  Could not re-encode the password: %s' % _redact_db_secret(str(e), pw)[:200])   # the text of a timeout holds the command
         return False
     say('  Re-running TAK\'s database setup…')
     rc = _tak58_run_setup_db()
@@ -128638,12 +128746,18 @@ def _tak_deploy_check_martiuser_login(say):
         say("✗ The database refuses TAK Server's login and the password cannot be re-set "
             "automatically. Not starting a TAK Server that cannot reach its database.")
         return False
-    r = _pg_exec(['psql', '-q', '-d', 'postgres', '-c',
-                  "SET password_encryption = 'scram-sha-256'; "
-                  "ALTER ROLE martiuser PASSWORD %s%s%s;" % (tag, pw, tag)], timeout=60)
+    try:
+        r = _pg_exec(['psql', '-q', '-d', 'postgres', '-c',
+                      "SET password_encryption = 'scram-sha-256'; "
+                      "ALTER ROLE martiuser PASSWORD %s%s%s;" % (tag, pw, tag)], timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        # not str(e): the text of a timeout holds the whole command, password included
+        say("✗ Could not re-set martiuser's password: %s" % type(e).__name__)
+        return False
     if not r or r.returncode != 0:
+        # psql can quote the failed statement, password included: never log it as it is
         say("✗ Could not re-set martiuser's password: %s"
-            % ((getattr(r, 'stderr', '') or '').strip()[:200] or 'no answer'))
+            % (_redact_db_secret((getattr(r, 'stderr', '') or '').strip(), pw)[:200] or 'no answer'))
         return False
     rc = _tak58_run_setup_db()
     if rc != 0:
@@ -133246,6 +133360,18 @@ def _os_upgrade_service_baseline(listdir=None, run=None, islink=None):
     return out
 
 
+# ops #2562: is mongod needed on the remote Federation Hub? Prints on | off | unknown. The SAME
+# text is in scripts/guarddog/tak-fedhub-watch.sh (MFDT_PROBE); a test keeps the two equal.
+_FEDHUB_MFDT_PROBE_SH = (
+    'f=/opt/tak/federation-hub/configs/federation-hub-broker.yml; '
+    't=$(sudo -n cat "$f" 2>/dev/null || cat "$f" 2>/dev/null); '
+    'if [ -z "$t" ]; then echo unknown; '
+    'elif printf "%s\\n" "$t" | grep -qiE "^[[:space:]]*missionFederationDisruptionEnabled:[[:space:]]*true"; '
+    'then echo on; else echo off; fi'
+)
+_FEDHUB_MONGO_UNIT_SH = 'systemctl list-unit-files mongod.service --no-legend 2>/dev/null | grep -c "^mongod.service"'
+
+
 def _fedhub_mongo_state():
     """(mongodb-org-server version or '', MFDT enabled?) on THIS box — W4.g.2. dpkg-query and
     a read of the broker yml; both read-only. A missing package or file reads ('', False)."""
@@ -136962,6 +137088,13 @@ def console_password_confirm_length():
     return jsonify({'ok': True, 'meets': meets, 'min_len': CONSOLE_PASSWORD_MIN_LEN})
 
 
+# ops #2560: four passwords exist on a box (console login, Authentik akadmin, TAK Server webadmin,
+# certificate). The uninstall modal asks for the first; the error now says so.
+UNINSTALL_ALL_BAD_PASSWORD = ('Wrong password. This asks for your console login password, the one you use '
+                              'to sign in to this console on port 5001. It is not the Authentik akadmin, '
+                              'TAK Server webadmin or certificate password.')
+
+
 @app.route('/api/console/uninstall-all', methods=['POST'])
 @login_required
 def console_uninstall_all():
@@ -136971,7 +137104,7 @@ def console_uninstall_all():
     confirm = (data.get('confirm') or '').strip().upper()
     auth = load_auth()
     if not auth.get('password_hash') or not check_password_hash(auth['password_hash'], password):
-        return jsonify({'error': 'Invalid admin password'}), 403
+        return jsonify({'error': stored_hash_unusable(auth.get('password_hash')) or UNINSTALL_ALL_BAD_PASSWORD}), 403
     if confirm != 'UNINSTALL':
         return jsonify({'error': 'Type UNINSTALL in the confirmation box to proceed'}), 400
     if full_uninstall_status.get('running'):
@@ -140265,7 +140398,9 @@ def _golive_mirror_loop():
     st = {}
     while True:
         try:
-            _golive_mirror_tick(st)
+            # ops #2273: one `docker exec psql` per look. On a starved box skip it, at most 4 in a row.
+            if not _cpu_backoff_skip('golive-mirror'):
+                _golive_mirror_tick(st)
         except Exception as e:
             try:
                 print(f"[golive-mirror] look failed (non-fatal): {type(e).__name__}", flush=True)
@@ -142515,7 +142650,7 @@ def _startup_harden_tak_portal_ports():
             if r.returncode == 0:
                 print("Startup migration: TAK Portal recreated with 127.0.0.1:3000 binding")
             else:
-                print(f"Startup migration: TAK Portal recreate warning: {(r.stdout or '')[:200]}")
+                print(f"Startup migration: TAK Portal recreate warning: {_compose_error(r, 200)}")
     except Exception as _e:
         print(f"Startup migration: TAK Portal port harden error (non-fatal): {_e}")
 
@@ -142782,7 +142917,7 @@ def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0, db_heal=False
         log("CloudTAK recreate finished after the wait")
         r = None
     if r is not None and r.returncode != 0:
-        log(f"CloudTAK recreate warning: {(r.stdout or '')[:200]}")
+        log(f"CloudTAK recreate warning: {_compose_error(r, 200)}")
         return 'recreate'
     log("CloudTAK recreated with hardened port bindings")
     if db_heal and not _cloudtak_db_login_heal(ct_dir, log):
@@ -148985,8 +149120,7 @@ def _startup_migrations():
                         if _r_ldap.returncode == 0:
                             print("Startup migration: LDAP outpost recreated after YAML heal — bind cache flushed", flush=True)
                         else:
-                            _out = (_r_ldap.stderr or _r_ldap.stdout or '').strip()
-                            print(f"Startup migration: LDAP recreate after heal FAILED: {_out[:600]}", flush=True)
+                            print(f"Startup migration: LDAP recreate after heal FAILED: {_compose_error(_r_ldap, 600)}", flush=True)
                     except Exception as _re_err:
                         print(f"Startup migration: LDAP recreate after heal exception: {_re_err}", flush=True)
         except Exception as _shc_err:
@@ -149162,6 +149296,16 @@ def _startup_migrations():
             pass
         except Exception as ak_evt_err:
             print(f"Startup migration: authentik event retention error (non-fatal): {ak_evt_err}")
+
+        # ops #2564: user pictures from initials, not from gravatar.com. No-op once set.
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik local avatars')
+            if os.path.exists(os.path.expanduser('~/authentik/.env')) or _remote_authentik_cfg():
+                _ensure_authentik_local_avatars(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_av_err:
+            print(f"Startup migration: authentik avatars error (non-fatal): {ak_av_err}")
 
         # v0.8.8: Bump idle_in_transaction_session_timeout 30s → 300s. MUST run before
         # the recursion fix below, because the recursion fix restarts authentik-server,
@@ -152164,7 +152308,7 @@ def _post_update_auto_deploy():
                                     if _cloudtak_media_hls_heal(wait=True):
                                         _ct_recreate_clear()
                                 else:
-                                    print(f"  WARNING: CloudTAK recreate returned {_rec.returncode}: {(_rec.stdout or '')[:200]}")
+                                    print(f"  WARNING: CloudTAK recreate returned {_rec.returncode}: {_compose_error(_rec, 200)}")
                             except Exception as _re:
                                 print(f"  WARNING: CloudTAK recreate failed: {_re}")
                     else:
@@ -152247,7 +152391,7 @@ def _post_update_auto_deploy():
                             if _r.returncode == 0:
                                 print("  TAK Portal recreated with 127.0.0.1:3000 binding")
                             else:
-                                print(f"  WARNING: TAK Portal recreate returned {_r.returncode}: {(_r.stdout or '')[:200]}")
+                                print(f"  WARNING: TAK Portal recreate returned {_r.returncode}: {_compose_error(_r, 200)}")
                         except Exception as _re:
                             print(f"  WARNING: TAK Portal recreate failed: {_re}")
                     else:
@@ -153180,6 +153324,24 @@ END $heal$;
 """.replace('__MAX_BAD_ROWS__', str(_CLOUDTAK_ICON_HEAL_MAX_ROWS))
 
 
+def _cloudtak_username_files_heal(plog=None):
+    """ops #2569: after an update to CloudTAK 14.16 or newer, move the uploaded files of users whose name has capital
+    letters (see modules/cloudtak_username_files.py). True when there is nothing left to do now. Local CloudTAK only."""
+    log = plog or (lambda m: print(m, flush=True))
+    try:
+        if _hands_off_skip('cloudtak', 'the CloudTAK username file move'):
+            return True
+        r = subprocess.run(_sudo_wrap(['docker', 'exec', 'cloudtak-api-1', 'node', '-e', _ctuf.SCRIPT]),
+                           capture_output=True, text=True, timeout=900,
+                           env={**os.environ, 'TAKWERX_BROKER_TIMEOUT': '890'})
+        done, line = _ctuf.read_result(r.stdout)
+        if line:
+            log(line)
+        return done
+    except Exception:
+        return False
+
+
 def _selfheal_cloudtak_corrupt_icons(plog=None):
     """Detect a cloudtak-api-1 crash-loop with the sprite-build signature, delete
     undecodable icon rows from the postgis DB, and restart the api container.
@@ -153308,8 +153470,11 @@ try:
         # code deliberately opens was useless while the first success closed it.
         # The check is self-gating (healthy + no RECENT crash signature = no-op),
         # so keeping the watch open costs a docker inspect every 2 min.
+        _files_done = False
         for _i in range(8):
             _t.sleep(90 if _i == 0 else 120)
+            if not _files_done:
+                _files_done = _cloudtak_username_files_heal(lambda m: print(f"[startup-files] {m}", flush=True))
             try:
                 _selfheal_cloudtak_corrupt_icons(
                     plog=lambda m: print(f"[startup-iconheal] {m}", flush=True))

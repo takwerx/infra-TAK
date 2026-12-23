@@ -133,6 +133,11 @@ def test_more_restarts_in_the_same_loop_send_no_more_loop_alerts(box):
     assert len(box.record.read_text().split()) == 8
 
 
+def test_the_loop_mail_does_not_promise_silence():
+    """The plain mail still goes out after every restart (test above), so the loop mail must say so."""
+    assert 'sends no more mail' not in WATCH and 'and mails each time' in WATCH
+
+
 def test_flag_is_set_only_after_the_mail_left(box):
     """A failed send must not use up the loop's one alert: the next restart tries again."""
     _restarts(box, 2)
