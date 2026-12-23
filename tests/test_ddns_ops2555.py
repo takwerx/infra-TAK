@@ -467,6 +467,31 @@ def test_failed_first_push_is_reported_and_stamped(tmp_path, on, monkeypatch):
     assert c['last_outcome'] == 'failed' and c['fail_count'] == 1
 
 
+def test_a_changed_name_whose_first_push_failed_is_sent_again(tmp_path, on, monkeypatch):
+    # The old name was pushed a moment ago with this same IP: that must not make the new one "fresh".
+    ddns.save(str(tmp_path), _cfg(last_ip=IP1, last_success_at=int(time.time()), drift_alerted_ip=IP1,
+                                  drift_alerted_at=int(time.time())))
+    monkeypatch.setattr(ddns, 'push', lambda cfg, ip, **k: (False, 'Could not reach DuckDNS (URLError).'))
+    routes, _ = _routes(tmp_path, json_body={'hostname': 'other', 'token': ''})
+    r, _ = _call(routes, '/api/connectivity/ddns/configure')
+    assert r.body['success'] is False
+    c = ddns.load(str(tmp_path))
+    assert c['hostname'] == 'other.duckdns.org' and c['token'] == TOKEN
+    assert 'last_ip' not in c and 'drift_alerted_ip' not in c, 'these belong to the old name'
+    sent = []
+    assert ddns.step(str(tmp_path), lambda: IP1, lambda c, ip: sent.append(c['hostname']) or (True, 'ok')) == 'updated'
+    assert sent == ['other.duckdns.org']
+
+
+def test_after_an_error_the_next_try_pushes_and_clears_the_error(tmp_path, on):
+    ddns.save(str(tmp_path), _cfg(last_ip=IP1, last_success_at=900))
+    ddns.step(str(tmp_path), lambda: None, lambda c, ip: (True, 'ok'), now=1000)
+    c = ddns.load(str(tmp_path))
+    assert c['last_error']
+    assert ddns.step(str(tmp_path), lambda: IP1, lambda c, ip: (True, 'ok'), now=c['next_retry_at'] + 1) == 'updated'
+    assert ddns.load(str(tmp_path))['last_error'] is None
+
+
 def test_test_route_does_not_save(tmp_path, on, monkeypatch):
     monkeypatch.setattr(ddns, 'push', lambda cfg, ip, **k: (True, 'ok'))
     routes, _ = _routes(tmp_path, json_body={'hostname': 'x', 'token': TOKEN})

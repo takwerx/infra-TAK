@@ -267,7 +267,8 @@ def step(config_dir, ip_fn, push_fn=None, now=None):
     """One updater tick. Returns the outcome word. Reads the config live, stamps every outcome.
 
     Outcomes: hidden, idle, backoff, no-ip, unchanged, updated, failed.
-    A push happens only when the IP changed, or FORCE_INTERVAL passed since the last success.
+    A push happens only when the IP changed, the last attempt failed, or FORCE_INTERVAL passed since
+    the last success.
     """
     if not enabled():
         return 'hidden'
@@ -288,7 +289,8 @@ def step(config_dir, ip_fn, push_fn=None, now=None):
             ip = None
         if not is_public_ipv4(ip):
             return _fail(config_dir, cfg, now, 'no-ip', 'Could not find this box\'s public IP.', secrets)
-        fresh = (ip == cfg.get('last_ip')
+        # After an error always push: the last attempt did not land, and its error text stays until one does.
+        fresh = (not cfg.get('last_error') and ip == cfg.get('last_ip')
                  and (now - float(cfg.get('last_success_at') or 0)) < FORCE_INTERVAL)
         if fresh:
             cfg['last_outcome'] = 'unchanged'

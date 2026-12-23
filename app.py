@@ -23107,7 +23107,10 @@ def _ddns_cfg_from_request(existing):
         token = existing.get('token') or ''
     if not _ddns.valid_token(token):
         return None, 'Enter the token from your DuckDNS page.'
-    cfg = dict(existing)
+    # A new name starts clean: the last IP and the drift alert belong to the old name, and with them
+    # the updater would take the new name for up to date and not send it for a day.
+    same = existing.get('hostname') == full and existing.get('provider') == provider
+    cfg = dict(existing) if same else {}
     cfg.update(provider=provider, hostname=full, token=token, enabled=True)
     return cfg, None
 
