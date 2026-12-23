@@ -55,6 +55,12 @@ if [ "$(id -u)" -ne 0 ] && [ -S /run/takwerx-broker.sock ] && [ -f "$_TKX_BROKER
   # Run a privileged HOST command (mkdir/install to /opt/tak, etc.) through the
   # broker when unprivileged. No-op wrapper as root / without the broker.
   _priv() { python3 "$_TKX_BROKER" exec -- "$@"; }
+elif [ "$(id -u)" -eq 0 ] && [ -f "$_TKX_BROKER" ]; then
+  # ops #2610: run as root there is no broker daemon in the way. The TAK Server folder
+  # belongs to the TAK Server account, so a file step on a name there goes through the
+  # broker's checked step (`tak-tree`, the one the console uses when it runs as root):
+  # a name that is a link is refused with a message that names it, and nothing is changed.
+  _priv() { python3 -I "$_TKX_BROKER" tak-tree -- "$@"; }
 else
   _priv() { "$@"; }
 fi
@@ -167,8 +173,43 @@ echo "==> Backing up Node-RED context (Configurator / TAK settings)"
 NR_CTX_GLOBAL="/tmp/nr_ctx_global.json"
 NR_CTX_FLOW_CFG="/tmp/nr_ctx_flow_arcgis_cfg.json"
 PERSISTENT_CTX_BACKUP="/opt/tak/nodered-ctx-backup.json"
+PERSISTENT_CTX_READ="$PERSISTENT_CTX_BACKUP"
 rm -f "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG"
 _priv mkdir -p /opt/tak
+
+# ops #2610: the persistent snapshot sits in the TAK Server folder. Run as root, read it
+# through the broker's checked step into a private temp file and use that copy
+# ($PERSISTENT_CTX_READ). A name that is a link is not read: the deploy says so and goes on
+# as if there were no snapshot (the safety gate below then decides). As the console user the
+# file is read as before.
+_ctx_persist_fetch() {
+  PERSISTENT_CTX_READ="$PERSISTENT_CTX_BACKUP"
+  if [ "$(id -u)" -ne 0 ] || [ ! -f "$_TKX_BROKER" ]; then
+    return 0
+  fi
+  local _t _err _rc=0
+  _t="$(mktemp /tmp/nr_ctx_persist.XXXXXX)"
+  _err="$(python3 -I "$_TKX_BROKER" tak-tree -- cat "$PERSISTENT_CTX_BACKUP" 2>&1 >"$_t")" || _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    rm -f "$_t"
+    PERSISTENT_CTX_READ=""
+    if [ "$_rc" -eq 126 ]; then
+      echo "    WARNING: persistent snapshot not read: $_err"
+    fi
+    return 0
+  fi
+  # the container user (UID 1000) reads the restored file: same mode as the snapshot write (644)
+  chmod 644 "$_t"
+  PERSISTENT_CTX_READ="$_t"
+  return 0
+}
+# Remove the temp copy that _ctx_persist_fetch made (root run only).
+_ctx_persist_done() {
+  if [ -n "$PERSISTENT_CTX_READ" ] && [ "$PERSISTENT_CTX_READ" != "$PERSISTENT_CTX_BACKUP" ]; then
+    rm -f "$PERSISTENT_CTX_READ"
+  fi
+  PERSISTENT_CTX_READ="$PERSISTENT_CTX_BACKUP"
+}
 
 # Try Node-RED REST API first (live in-memory context — works for both memory and filesystem storage)
 NR_API_CTX=$(docker exec "$CONTAINER" curl -sf --max-time 8 http://localhost:1880/context/global 2>/dev/null || echo "")
@@ -433,15 +474,17 @@ if _ctx_is_valid "$NR_CTX_GLOBAL"; then
   # Good live backup — also update the persistent snapshot for next time
   _priv install -m 644 "$NR_CTX_GLOBAL" "$PERSISTENT_CTX_BACKUP"
   echo "    Persistent snapshot updated: $PERSISTENT_CTX_BACKUP"
-elif _ctx_is_valid "$PERSISTENT_CTX_BACKUP"; then
+elif _ctx_persist_fetch && _ctx_is_valid "$PERSISTENT_CTX_READ"; then
   echo "    WARNING: live context has no saved configs — falling back to persistent snapshot"
-  echo "    Snapshot keys: $(_ctx_summary "$PERSISTENT_CTX_BACKUP")"
+  echo "    Snapshot keys: $(_ctx_summary "$PERSISTENT_CTX_READ")"
   # v10.1.25: REAL cp, never the broker shim — on non-root boxes a bare `cp` resolves to
   # the shim, the broker denies /tmp/nr_ctx_global.json, and set -e killed the WHOLE deploy
   # (nuc, exit 126: fresh container left with no flows and no restore). This branch only
   # runs on volume-wipe redeploys, which is why root boxes never surfaced it.
-  "$_TKX_REALCP" "$PERSISTENT_CTX_BACKUP" "$NR_CTX_GLOBAL"
+  "$_TKX_REALCP" "$PERSISTENT_CTX_READ" "$NR_CTX_GLOBAL"
+  _ctx_persist_done
 else
+  _ctx_persist_done
   # Neither live context nor persistent snapshot has real config data.
   # Check if this is a fresh install (Node-RED has never had configs) vs
   # a corruption/loss event (Node-RED previously had configs that are now gone).
@@ -734,18 +777,26 @@ fi
 # ops #1986: every chown/chmod here gets </dev/null. On a non-root console they are the broker shim,
 # which reads its caller's stdin to the end, and this function is called from inside a
 # `while read` loop: without it the first call eats the rest of the path list.
+# ops #2610: run as root, `chown` and `chmod` are the plain tools, and the cert folder belongs to
+# the TAK Server account. There each step goes through the broker's checked step (`tak-tree`): a
+# name that is a link is refused with a message that names it, and the deploy stops before it
+# changes Node-RED. As the console user the step is the PATH tool as before (`command` runs it).
 _nr_cert_readable() {
+  local _step=(command)
+  if [ "$(id -u)" -eq 0 ] && [ -f "${_TKX_BROKER:-}" ]; then
+    _step=(python3 -I "$_TKX_BROKER" tak-tree --)
+  fi
   case "$1" in
     *.key)
-      if chown ":1000" "$1" </dev/null 2>/dev/null; then
-        chmod 640 "$1" </dev/null
+      if "${_step[@]}" chown ":1000" "$1" </dev/null 2>/dev/null; then
+        "${_step[@]}" chmod 640 "$1" </dev/null
         echo "    Certs: group 1000, mode 640 $1"
       else
-        chmod 644 "$1" </dev/null
+        "${_step[@]}" chmod 644 "$1" </dev/null
         echo "    Certs: chmod 644 $1 (could not set group 1000)"
       fi ;;
     *)
-      chmod 644 "$1" </dev/null
+      "${_step[@]}" chmod 644 "$1" </dev/null
       echo "    Certs: chmod 644 $1" ;;
   esac
 }
