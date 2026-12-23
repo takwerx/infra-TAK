@@ -918,6 +918,9 @@ cmd_authorize_box_key() {
     mkdir -p "$home/.ssh"; chmod 700 "$home/.ssh"; chown "$user" "$home/.ssh" 2>/dev/null || true
     [ -f "$ak" ] || { (umask 077; : > "$ak"); chown "$user" "$ak" 2>/dev/null || true; }
     revoke_box_key "$ip"
+    # A hand-made authorized_keys can end without a newline: the new line would then join the last
+    # key and lock out both. $(...) drops a trailing newline, so any text here means there is none.
+    if [ -n "$(tail -c 1 "$ak")" ]; then echo >> "$ak"; fi
     # The forced command passes the client's words as ONE quoted argument; box-switch only
     # accepts three exact words, so nothing the box sends is ever run as shell.
     printf 'restrict,command="sudo -n bash %s box-switch %s \\"$SSH_ORIGINAL_COMMAND\\"" ssh-ed25519 %s takwerx-box-key-%s\n' \

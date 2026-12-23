@@ -121,6 +121,13 @@ def test_authorize_stores_one_restricted_forced_command_line(relay):
     assert oct(relay.boxkeys.stat().st_mode & 0o777) == '0o600'
 
 
+def test_authorize_keeps_the_last_key_whole_when_the_file_has_no_final_newline(relay):
+    relay.ak.write_text(OTHER_KEY_LINE)
+    _authorize(relay, '172.31.99.3', B64_1)
+    assert _lines(relay)[0] == OTHER_KEY_LINE and len(_lines(relay)) == 2
+    assert _lines(relay)[1].startswith('restrict,command=')
+
+
 def test_authorize_again_replaces_the_old_key(relay):
     _authorize(relay, '172.31.99.3', B64_1)
     _authorize(relay, '172.31.99.3', B64_2)
