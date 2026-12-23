@@ -117346,11 +117346,12 @@ def _tak58_heal_md5_scram(say):
                       "SET password_encryption = 'scram-sha-256'; "
                       "ALTER USER martiuser PASSWORD %s%s%s;" % (tag, pw, tag)], timeout=60)
         if not r or r.returncode != 0:
+            # psql can quote the failed statement, password included: never log it as it is
             say('  Could not re-encode the password: %s'
-                % ((getattr(r, 'stderr', '') or '').strip()[:200]))
+                % _redact_db_secret((getattr(r, 'stderr', '') or '').strip(), pw)[:200])
             return False
     except Exception as e:
-        say('  Could not re-encode the password: %s' % str(e)[:200])
+        say('  Could not re-encode the password: %s' % _redact_db_secret(str(e), pw)[:200])   # the text of a timeout holds the command
         return False
     say('  Re-running TAK\'s database setup…')
     rc = _tak58_run_setup_db()
@@ -128199,12 +128200,18 @@ def _tak_deploy_check_martiuser_login(say):
         say("✗ The database refuses TAK Server's login and the password cannot be re-set "
             "automatically. Not starting a TAK Server that cannot reach its database.")
         return False
-    r = _pg_exec(['psql', '-q', '-d', 'postgres', '-c',
-                  "SET password_encryption = 'scram-sha-256'; "
-                  "ALTER ROLE martiuser PASSWORD %s%s%s;" % (tag, pw, tag)], timeout=60)
+    try:
+        r = _pg_exec(['psql', '-q', '-d', 'postgres', '-c',
+                      "SET password_encryption = 'scram-sha-256'; "
+                      "ALTER ROLE martiuser PASSWORD %s%s%s;" % (tag, pw, tag)], timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        # not str(e): the text of a timeout holds the whole command, password included
+        say("✗ Could not re-set martiuser's password: %s" % type(e).__name__)
+        return False
     if not r or r.returncode != 0:
+        # psql can quote the failed statement, password included: never log it as it is
         say("✗ Could not re-set martiuser's password: %s"
-            % ((getattr(r, 'stderr', '') or '').strip()[:200] or 'no answer'))
+            % (_redact_db_secret((getattr(r, 'stderr', '') or '').strip(), pw)[:200] or 'no answer'))
         return False
     rc = _tak58_run_setup_db()
     if rc != 0:
@@ -139845,7 +139852,9 @@ def _golive_mirror_loop():
     st = {}
     while True:
         try:
-            _golive_mirror_tick(st)
+            # ops #2273: one `docker exec psql` per look. On a starved box skip it, at most 4 in a row.
+            if not _cpu_backoff_skip('golive-mirror'):
+                _golive_mirror_tick(st)
         except Exception as e:
             try:
                 print(f"[golive-mirror] look failed (non-fatal): {type(e).__name__}", flush=True)
