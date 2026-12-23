@@ -104,6 +104,7 @@ from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
 from modules import takserver_sso as _sso
+from modules import cloudtak_username_files as _ctuf   # ops #2569: uploads of users with capital letters in the name
 from modules import logtimes as _logtimes     # ops #1679: times on every module log panel
 from modules import logstatus as _logstatus   # ops #1679 part 2: live status rows above the panes
 
@@ -75367,8 +75368,11 @@ def run_cloudtak_update():
         # update itself reports complete immediately.
         if not is_remote:
             def _post_update_icon_watch():
+                _files_done = False
                 for _i in range(8):
                     time.sleep(90 if _i == 0 else 120)
+                    if not _files_done:
+                        _files_done = _cloudtak_username_files_heal(lambda m: print(f"[update-files] {m}", flush=True))
                     try:
                         _selfheal_cloudtak_corrupt_icons(
                             plog=lambda m: print(f"[update-iconheal] {m}", flush=True))
@@ -152617,6 +152621,23 @@ END $heal$;
 """.replace('__MAX_BAD_ROWS__', str(_CLOUDTAK_ICON_HEAL_MAX_ROWS))
 
 
+def _cloudtak_username_files_heal(plog=None):
+    """ops #2569: after an update to CloudTAK 14.16 or newer, move the uploaded files of users whose name has capital
+    letters (see modules/cloudtak_username_files.py). True when there is nothing left to do now. Local CloudTAK only."""
+    log = plog or (lambda m: print(m, flush=True))
+    try:
+        if _hands_off_skip('cloudtak', 'the CloudTAK username file move'):
+            return True
+        r = subprocess.run(_sudo_wrap(['docker', 'exec', 'cloudtak-api-1', 'node', '-e', _ctuf.SCRIPT]),
+                           capture_output=True, text=True, timeout=900)
+        done, line = _ctuf.read_result(r.stdout)
+        if line:
+            log(line)
+        return done
+    except Exception:
+        return False
+
+
 def _selfheal_cloudtak_corrupt_icons(plog=None):
     """Detect a cloudtak-api-1 crash-loop with the sprite-build signature, delete
     undecodable icon rows from the postgis DB, and restart the api container.
@@ -152745,8 +152766,11 @@ try:
         # code deliberately opens was useless while the first success closed it.
         # The check is self-gating (healthy + no RECENT crash signature = no-op),
         # so keeping the watch open costs a docker inspect every 2 min.
+        _files_done = False
         for _i in range(8):
             _t.sleep(90 if _i == 0 else 120)
+            if not _files_done:
+                _files_done = _cloudtak_username_files_heal(lambda m: print(f"[startup-files] {m}", flush=True))
             try:
                 _selfheal_cloudtak_corrupt_icons(
                     plog=lambda m: print(f"[startup-iconheal] {m}", flush=True))
