@@ -666,6 +666,10 @@ _PLAIN_LINES = (
     (f"rm -f '{_F}/takserver-le.jks'", ['rm', '-f', _F + '/takserver-le.jks']),
     ('rm -f /opt/tak/CoreConfig.xml.backup', ['rm', '-f', '/opt/tak/CoreConfig.xml.backup']),
     (f'mkdir -p {_F}', ['mkdir', '-p', _F]),
+    # ops #2610: a plain chown, chmod or sed line takes the step too (they were in
+    # _OTHER_LINES before)
+    (f'chown -h tak:tak {_F}/ca.pem', ['chown', '-h', 'tak:tak', _F + '/ca.pem']),
+    (f'sed -i s/a/b/ {_F}/x', ['sed', '-i', 's/a/b/', _F + '/x']),
 )
 _OTHER_LINES = (
     f'cp {_F}/a {_F}/b 2>&1',
@@ -677,8 +681,7 @@ _OTHER_LINES = (
     '[ -f /opt/tak/CoreConfig.xml ] || cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml',
     f"cp '{_F}/a {_F}/b",                                  # a quote that does not close
     'cp /tmp/a /etc/b',                                    # no name below the folder
-    f'chown -h tak:tak {_F}/ca.pem',                       # not one of the six tools
-    f'sed -i s/a/b/ {_F}/x',
+    f'grep -q x {_F}/ca.pem',                              # not one of the tools of the step
     f"docker run --rm -v /srv/tak:/opt/tak:z --entrypoint bash takserver -c 'cp {_F}/a {_F}/b' 2>&1",
     'systemctl restart takserver',
 )
