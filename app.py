@@ -46285,15 +46285,18 @@ def _module_run(deploy_cfg, cmd, timeout=120, log_fn=None):
     """Run a command locally or remotely based on deployment config.
 
     Returns (ok: bool, output: str).
+
+    ops #2610: the log line names the target only, never the command text. A command can hold a
+    secret (an OAuth client secret, a password), and the deploy log is shown in the UI.
     """
     if deploy_cfg.get('target_mode') == 'remote':
         remote = deploy_cfg.get('remote', {})
         if log_fn:
-            log_fn(f"  [remote] {cmd[:80]}...")
+            log_fn("  [remote] command")
         return _ssh_probe(remote, cmd, timeout=timeout)
     else:
         if log_fn:
-            log_fn(f"  [local] {cmd[:80]}...")
+            log_fn("  [local] command")
         try:
             # v10.0.5 non-root: prepend the broker shim dir to PATH so privileged
             # binaries in this shell string (docker/systemctl/dnf/… and coreutils
@@ -46334,7 +46337,7 @@ def _module_run_root(deploy_cfg, cmd, timeout=120, log_fn=None):
     if deploy_cfg.get('target_mode') != 'remote':
         return _module_run(deploy_cfg, cmd, timeout=timeout, log_fn=log_fn)
     if log_fn:
-        log_fn(f"  [remote] {cmd[:80]}...")
+        log_fn("  [remote] command")   # ops #2610: no command text in the log (see _module_run)
     return _module_run(deploy_cfg, _as_root_sh(cmd), timeout=timeout)
 
 
