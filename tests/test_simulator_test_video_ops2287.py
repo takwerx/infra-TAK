@@ -482,7 +482,7 @@ def _converge_ns(tmp_path, subnets, active_after, calls, cfg_text=MTX):
     ns = _load(*_SIM_NAMES, '_mediamtx_converge_simulator_publish',
                _b64=base64, hashlib=hashlib, os=fake_os, re=re, time=types.SimpleNamespace(sleep=lambda s: None),
                subprocess=types.SimpleNamespace(run=run), open=fake_open,
-               _write_priv=lambda path, text: pathlib.Path(
+               _write_priv=lambda path, text, **kw: pathlib.Path(
                    str(cfg) + path[len('/usr/local/etc/mediamtx.yml'):]).write_text(text),
                _read_priv=lambda p: cfg.read_text(),
                _cloudtak_media_subnets=lambda container='x': subnets)

@@ -138415,7 +138415,9 @@ def _mediamtx_converge_simulator_publish(log=None, password='', path_re=''):
     patched = _mediamtx_simulator_publish_patch(cur, subnets, pass_hash, path_re)
     if patched == cur:
         return False
-    _write_priv(cfg_path + '.bak-simulator', cur)
+    # ops #2548: the old file can hold the Skydio token secret, so the copy is created 0600 and
+    # root-only before any content goes in (it was 0644 and readable by every local user).
+    _write_priv(cfg_path + '.bak-simulator', cur, perm=0o600, atomic=True)
     _write_priv(cfg_path, patched)
     st = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
                         capture_output=True, text=True, timeout=15)

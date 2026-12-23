@@ -511,3 +511,12 @@ def test_page_has_the_card_inside_the_installed_branch_and_never_echoes_a_secret
     # the state answer shows the viewer user and host, never a token or password
     show = js[js.index('function skydioVideoShow('):js.index('function skydioVideoLoad(')]
     assert 'token' not in show and 'pass' not in show
+
+
+def test_the_simulator_copy_of_mediamtx_yml_is_private_because_it_can_hold_the_token():
+    """The Simulator step keeps `mediamtx.yml.bak-simulator`. With the Skydio block on, that copy holds
+    the token secret, and it was written 0644 (every local user could read it). Seen on test12."""
+    src = (pathlib.Path(__file__).resolve().parent.parent / 'app.py').read_text()
+    calls = [l for l in src.splitlines() if ".bak-simulator'" in l and '_write_priv(' in l]
+    assert len(calls) == 1
+    assert 'perm=0o600' in calls[0] and 'atomic=True' in calls[0]
