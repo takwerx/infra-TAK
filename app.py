@@ -78807,10 +78807,13 @@ def _update_boot_stagger_service():
         for label, containers, sleep_after in BOOT_ORDER:
             present = [c for c in containers if c in existing]
             if present:
+                # `docker start a b` starts b and exits 1 when a is gone. The steps are one && chain
+                # after a `docker stop` of them all, so that 1 left every later module stopped.
+                go_on = f' || echo "Not every {label} container started"'
                 if label == 'TAK Portal' and _tp_compose:
-                    steps.append(f'echo "Starting {label}..." && ((cd {_tp_dir} && docker compose up -d) || docker start {" ".join(present)})')
+                    steps.append(f'echo "Starting {label}..." && ((cd {_tp_dir} && docker compose up -d) || docker start {" ".join(present)}){go_on}')
                 else:
-                    steps.append(f'echo "Starting {label}..." && docker start {" ".join(present)}')
+                    steps.append(f'echo "Starting {label}..." && docker start {" ".join(present)}{go_on}')
                 if sleep_after > 0:
                     steps.append(f'sleep {sleep_after}')
         if not steps:
@@ -78821,15 +78824,19 @@ def _update_boot_stagger_service():
         all_containers = []
         for _, containers, _ in BOOT_ORDER:
             all_containers.extend(c for c in containers if c in existing)
-        steps.append('echo "All containers started"')
-        try:
-            _write_priv('/etc/systemd/system/docker-stagger.service',
-                        _boot_stagger_unit_text(all_containers, steps))
-        except BrokerError:
-            # A broker from before GH #756 refuses the `timeout` on the stop step. Keep the
-            # rest of the fix (Wants=, the start timeout) until the broker is updated.
-            _write_priv('/etc/systemd/system/docker-stagger.service',
-                        _boot_stagger_unit_text(all_containers, steps, stop_timeout=0))
+        steps.append('echo "Boot order done"')
+        # An older broker refuses the newer steps. Then write the newest unit it takes: first without
+        # the go-on part of the start steps, then (before GH #756) also without `timeout` on the stop.
+        old_steps = [s.split(' || echo "Not every ')[0] for s in steps[:-1]] + ['echo "All containers started"']
+        for unit_steps, stop_timeout in ((steps, _BOOT_STAGGER_STOP_TIMEOUT),
+                                         (old_steps, _BOOT_STAGGER_STOP_TIMEOUT), (old_steps, 0)):
+            try:
+                _write_priv('/etc/systemd/system/docker-stagger.service',
+                            _boot_stagger_unit_text(all_containers, unit_steps, stop_timeout=stop_timeout))
+                break
+            except BrokerError:
+                if not stop_timeout:
+                    raise
         _run_priv_chain([['systemctl', 'daemon-reload'], ['systemctl', 'enable', 'docker-stagger']], 'and', timeout=10)
     except Exception:
         pass
