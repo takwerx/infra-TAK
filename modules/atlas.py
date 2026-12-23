@@ -7678,6 +7678,13 @@ def uninstall(ctx, job, params):
     are busy must not leave four others installed, and an uninstall that
     half-worked is not a thing to report as done.
     """
+    # ⚠️ This removes every deployment. A caller that names one meant only that
+    # one, and answering by destroying the others is not recoverable (ops #1033
+    # item 8): a device CA that is gone means a factory reset in person.
+    if (params or {}).get('slug'):
+        return {'success': False,
+                'error': 'Nothing was removed. This removes every ATLAS on this box, and the request named one '
+                         'deployment. Use Remove on that deployment (/api/atlas/instances/<name>/remove).'}
     steps, errs = [], []
 
     found = load_instances(ctx)
