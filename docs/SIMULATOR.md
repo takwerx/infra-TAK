@@ -141,6 +141,7 @@ Rules for the stream names and the picture:
 - The password is in the argument list of the `ffmpeg` process inside the Simulator container
   (`ffmpeg` takes a login only in the URL). Anyone who is root on the box or in the `docker` group
   can read it. It allows publishing on the Simulator's stream names only.
+  A synthetic drone video is different: `ffmpeg` gets that login through a pipe, so no process list shows it.
 
 The link and the publish login are written when the Simulator is deployed or rebuilt. After a
 console update the console rebuilds the Simulator once by itself (the new image needs `ffmpeg`), so

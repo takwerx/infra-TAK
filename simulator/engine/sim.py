@@ -392,7 +392,7 @@ class Run:
         if not v or not self.video_base:
             return None
         if self.publishers is not None:
-            self.publishers.ensure(v['stream'], v.get('asset'))     # ops #2287: the link needs a picture behind it
+            self.publishers.ensure(v['stream'], *filter(None, [v.get('asset')]))     # ops #2287: the link needs a picture behind it
         return f'{self.video_base}/{v["stream"]}'
 
     # ── lifecycle ───────────────────────────────────────────────────────────
