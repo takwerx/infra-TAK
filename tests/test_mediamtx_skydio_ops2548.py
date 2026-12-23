@@ -421,3 +421,93 @@ def test_converge_checks_the_file_even_when_mediamtx_is_stopped(tmp_path):
     ns['_mediamtx_skydio_yaml_ok'] = lambda cur, new, enabled: False
     assert ns['_mediamtx_converge_skydio_video'](TID, SECRET, VUSER, VPASS)[0] == 'failed'
     assert cfg.read_text() == MTX                              # a stopped MediaMTX cannot catch a bad file, the check must
+
+
+# ── ops #2548: the "Skydio video" card on the console Node-RED page ─────────────────────
+
+def _state_ns(tmp_path, cfg_text, exists=True, remote=False):
+    cfg = tmp_path / 'mediamtx.yml'
+    cfg.write_text(cfg_text)
+    real_exists = os.path.exists
+    fake_os = types.SimpleNamespace(path=types.SimpleNamespace(
+        exists=lambda p: exists if p in ('/usr/local/bin/mediamtx', '/usr/local/etc/mediamtx.yml') else real_exists(p)))
+    return _load(*_NAMES, '_mediamtx_skydio_video_state', os=fake_os, _read_own_or_priv=lambda p: cfg.read_text(),
+                 load_settings=lambda: {},
+                 _get_module_deployment_config=lambda s, k: {'target_mode': 'remote' if remote else 'local'})
+
+
+def test_card_state_is_off_without_the_block_and_on_with_it_and_holds_no_secret(tmp_path):
+    ns = _state_ns(tmp_path, MTX)
+    assert ns['_mediamtx_skydio_video_state']() == {'installed': True, 'remote': False, 'on': False, 'viewer_user': ''}
+    ns = _state_ns(tmp_path, _patch())
+    st = ns['_mediamtx_skydio_video_state']()
+    assert st == {'installed': True, 'remote': False, 'on': True, 'viewer_user': VUSER}
+    for secret in (TID, SECRET, VPASS, PASS_HASH):
+        assert secret not in repr(st)
+
+
+def test_card_state_after_off_is_off_and_a_second_off_changes_nothing(tmp_path):
+    on_text = _patch()
+    off_text = _patch(on_text, tid='', secret='', user='', pw='')
+    assert off_text == MTX
+    assert _patch(off_text, tid='', secret='', user='', pw='') == off_text            # idempotent
+    ns = _state_ns(tmp_path, off_text)
+    assert ns['_mediamtx_skydio_video_state']()['on'] is False
+    # half a block (path without the user) is not shown as on
+    half = on_text.replace(_load(*_NAMES)['_MTX_SKYDIO_USER_MARK'], '# not ours')
+    ns = _state_ns(tmp_path, half)
+    assert ns['_mediamtx_skydio_video_state']()['on'] is False
+
+
+def test_card_state_survives_a_rollback_and_re_update_because_it_lives_in_the_file(tmp_path):
+    # An Update Now or a rollback replaces code, never /usr/local/etc/mediamtx.yml. The state is
+    # read from the file each time, so the same file gives the same card before and after.
+    on_text = _patch()
+    a = _state_ns(tmp_path, on_text)['_mediamtx_skydio_video_state']()
+    b = _state_ns(tmp_path, on_text)['_mediamtx_skydio_video_state']()
+    assert a == b and a['on'] is True
+    assert _patch(on_text) == on_text                                              # re-save = no change
+
+
+def test_card_state_reports_a_missing_or_remote_mediamtx_without_reading_the_file(tmp_path):
+    assert _state_ns(tmp_path, MTX, exists=False)['_mediamtx_skydio_video_state']()['installed'] is False
+    st = _state_ns(tmp_path, _patch(), remote=True)['_mediamtx_skydio_video_state']()
+    assert st == {'installed': False, 'remote': True, 'on': False, 'viewer_user': ''}
+
+
+def test_card_state_route_is_get_login_required_and_has_no_secret_field():
+    i = APP.index("@app.route('/api/mediamtx/skydio-video', methods=['GET'])")
+    head = APP[i:i + 200]
+    assert '@login_required' in head.split('\n')[1]
+    body = APP[i:APP.index('def _startup_converge_mediamtx_moq():')]
+    for needle in ('token_secret', 'viewer_pass', 'token_id'):
+        assert needle not in body
+    ns = _load(*_NAMES, 'mediamtx_skydio_video_state_api',
+               app=types.SimpleNamespace(route=lambda *a, **k: (lambda f: f)), login_required=lambda f: f,
+               jsonify=lambda d: d, load_settings=lambda: {}, _get_service_domain=lambda s, k: 'stream.example.com',
+               _mediamtx_skydio_video_state=lambda: {'installed': True, 'remote': False, 'on': True, 'viewer_user': VUSER})
+    out = ns['mediamtx_skydio_video_state_api']()
+    assert out == {'installed': True, 'remote': False, 'on': True, 'viewer_user': VUSER,
+                   'video_host': 'stream.example.com', 'rtsp_port': 8554}
+    ns['_mediamtx_skydio_video_state'] = lambda: {'installed': False, 'remote': False, 'on': False, 'viewer_user': ''}
+    assert ns['mediamtx_skydio_video_state_api']()['video_host'] == ''
+
+
+def test_page_has_the_card_inside_the_installed_branch_and_never_echoes_a_secret():
+    page = (REPO / 'templates' / 'nodered.html').read_text(encoding='utf-8')
+    card_at = page.index('id="skydio-video-card"')
+    assert page.index('{% if nr.installed %}') < card_at < page.index('<div class="card"><div class="card-title">Deploy Node-RED</div>')
+    card = page[card_at:page.index('id="logs-card"')]
+    # token id, token secret and viewer password are password fields, never pre-filled
+    for field in ('skydio-token-id', 'skydio-token-secret', 'skydio-viewer-pass'):
+        assert re.search(r'<input type="password" id="%s"' % field, card), field
+    assert 'value=' not in card and '{{' not in card
+    # after Save the inputs are emptied and the page asks the state route (no secret) again
+    js = page[page.index('function skydioMsg('):page.index('function saveNoderedTarget(')]
+    assert 'skydioClear();skydioMsg(d.message' in js and 'skydioVideoLoad();' in js
+    assert "'/api/mediamtx/skydio-video'" in js and "method:'POST'" in js and "credentials:'same-origin'" in js
+    # the off button sends only {enable:false}: no field is read for it
+    assert 'if(enable){body.token_id=' in js
+    # the state answer shows the viewer user and host, never a token or password
+    show = js[js.index('function skydioVideoShow('):js.index('function skydioVideoLoad(')]
+    assert 'token' not in show and 'pass' not in show

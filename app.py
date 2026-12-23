@@ -138625,6 +138625,40 @@ def mediamtx_skydio_video_api():
                     'video_host': _get_service_domain(settings, 'mediamtx') or '', 'rtsp_port': 8554})
 
 
+def _mediamtx_skydio_video_state():
+    """ops #2548: what the Skydio video card shows. Reads the marker lines in the local
+    mediamtx.yml; never returns the token or a password (only on/off and the viewer user name)."""
+    cfg_path = '/usr/local/etc/mediamtx.yml'
+    st = {'installed': False, 'remote': False, 'on': False, 'viewer_user': ''}
+    try:
+        if _get_module_deployment_config(load_settings(), 'mediamtx_deployment').get('target_mode') == 'remote':
+            st['remote'] = True
+            return st
+        if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
+            return st
+        st['installed'] = True
+        cur = _read_own_or_priv(cfg_path)
+        m_u = re.search(r'(?m)^' + re.escape(_MTX_SKYDIO_USER_MARK) + r"\n- user: '?([A-Za-z0-9._~-]{1,64})'?[ \t]*\n", cur)
+        has_path = (_MTX_SKYDIO_PATH_MARK + '\n') in cur
+        if m_u and has_path:
+            st['on'] = True
+            st['viewer_user'] = m_u.group(1)
+    except Exception:
+        pass
+    return st
+
+
+@app.route('/api/mediamtx/skydio-video', methods=['GET'])
+@login_required
+def mediamtx_skydio_video_state_api():
+    """ops #2548: {installed, remote, on, viewer_user, video_host, rtsp_port} for the Skydio
+    video card on the Node-RED page. No secret is ever in the answer."""
+    st = _mediamtx_skydio_video_state()
+    st['video_host'] = (_get_service_domain(load_settings(), 'mediamtx') or '') if st['installed'] else ''
+    st['rtsp_port'] = 8554
+    return jsonify(st)
+
+
 def _startup_converge_mediamtx_moq():
     """v10.1.33: disable MoQ in an existing mediamtx.yml — on v1.20.0+ it crash-loops
     mediamtx.service wherever the unit runs as takwerx.
