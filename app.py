@@ -10984,6 +10984,10 @@ AK_WEBAUTHN_FRIENDLY = 'Use a Passkey'
 # per-operator value, no max(cur,target)); applied as an idempotent startup migration on EVERY
 # box (pure load/hygiene fix, posture-independent). See memory authentik-event-retention-pg-cpu.
 AK_EVENT_RETENTION = 'days=30'
+# ops #2564: Authentik's stock avatar setting asks gravatar.com for a picture of every user shown in a
+# list, with a hash of the user's email address. Initials are drawn on the box.
+AK_STOCK_AVATARS = 'gravatar,initials'
+AK_AVATARS = 'initials'
 
 # v10.1.17 W3 — LDAP bind-cache session duration is a fleet-uniform constant. The LDAP
 # provider (bind_mode: cached) re-runs the FULL ldap-authentication-flow every time the
@@ -11119,6 +11123,30 @@ def _ensure_authentik_event_retention(log=None):
         return True
     except Exception as e:
         _l('Authentik event retention: %s' % str(e)[:100])
+        return False
+
+def _ensure_authentik_local_avatars(log=None):
+    """ops #2564: Authentik draws user pictures from initials and asks gravatar.com for nothing.
+    Changes only the stock value (AK_STOCK_AVATARS): any other value was picked by the operator
+    and stays. Same settings singleton as the event retention above. No restart. Never raises.
+    Returns True if it changed."""
+    def _l(m):
+        if log:
+            log(m)
+    try:
+        ak_url, ak_headers, _ = _w1_ak_ctx()
+        if not ak_url:
+            return False
+        cur = (_w1_ak_get(ak_url, 'admin/settings/', ak_headers) or {}).get('avatars')
+        if not isinstance(cur, str) or cur.replace(' ', '') != AK_STOCK_AVATARS:
+            return False
+        _ak_api_call(f'{ak_url}/api/v3/admin/settings/',
+                     data=json.dumps({'avatars': AK_AVATARS}).encode(),
+                     method='PATCH', headers=ak_headers)
+        _l('Authentik user pictures: initials only (no requests to gravatar.com)')
+        return True
+    except Exception as e:
+        _l('Authentik user pictures: %s' % str(e)[:100])
         return False
 
 def _w1_ensure_mfa_policy(ak_url, ak_headers, log):
@@ -89461,6 +89489,8 @@ networks:
     except Exception as _rte:
         plog(f"  ⚠ LDAP routing move on {host} skipped (non-fatal): {str(_rte)[:120]}")
 
+    _ensure_authentik_local_avatars(lambda m: plog(f"  {m}"))   # ops #2564
+
     plog("")
     plog("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
     plog(f"🎉 Authentik deployed on remote host {host}!")
@@ -105192,6 +105222,7 @@ entries:
             _startup_authentik_idle_load_converge(log=plog)
         except Exception as _ilc_e:
             plog(f"  ⚠ idle-load converge skipped (next console restart retries): {str(_ilc_e)[:160]}")
+        _ensure_authentik_local_avatars(lambda m: plog(f"  {m}"))   # ops #2564
         plog("  ✓ Deploy complete.")
         # v10.1.23: mark deployed like the remote path (app.py ~40797) does — consumers
         # such as Email Relay's Configure-Authentik button gate on this flag.
@@ -148650,6 +148681,16 @@ def _startup_migrations():
             pass
         except Exception as ak_evt_err:
             print(f"Startup migration: authentik event retention error (non-fatal): {ak_evt_err}")
+
+        # ops #2564: user pictures from initials, not from gravatar.com. No-op once set.
+        try:
+            _hands_off_gate('authentik', 'the startup step: ensure authentik local avatars')
+            if os.path.exists(os.path.expanduser('~/authentik/.env')) or _remote_authentik_cfg():
+                _ensure_authentik_local_avatars(lambda m: print(f"Startup migration: {m}", flush=True))
+        except _HandsOffSkipped:
+            pass
+        except Exception as ak_av_err:
+            print(f"Startup migration: authentik avatars error (non-fatal): {ak_av_err}")
 
         # v0.8.8: Bump idle_in_transaction_session_timeout 30s → 300s. MUST run before
         # the recursion fix below, because the recursion fix restarts authentik-server,
