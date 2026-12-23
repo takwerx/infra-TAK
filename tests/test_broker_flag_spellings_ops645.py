@@ -246,6 +246,9 @@ def test_semanage_fcontext_takes_only_httpd_sys_content_t(typ):
     # every install shape in the console code and the test6/test12 audit logs
     ['install', '-m', '0755', H + '/x', '/usr/bin/caddy'],
     ['install', '-m', '644', '/tmp/nr_ctx_global.json', '/opt/tak/nodered-ctx-backup.json'],
+    # ops #2548: the snapshot holds the Skydio token: installed 600, read back through the broker
+    ['install', '-m', '600', '/tmp/nr_ctx_global.json', '/opt/tak/nodered-ctx-backup.json'],
+    ['cat', '/opt/tak/nodered-ctx-backup.json'],
     ['install', '-D', '-m', '600', '-o', 'root', '-g', 'root', '/tmp/x', '/etc/wireguard/wg0.conf'],
     ['install', '-o', 'tak', '-g', 'tak', '-m', '640', '/tmp/takserver-le.jks',
      '/opt/tak/certs/files/takserver-le.jks'],

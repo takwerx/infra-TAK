@@ -167,17 +167,42 @@ echo "==> Backing up Node-RED context (Configurator / TAK settings)"
 NR_CTX_GLOBAL="/tmp/nr_ctx_global.json"
 NR_CTX_FLOW_CFG="/tmp/nr_ctx_flow_arcgis_cfg.json"
 PERSISTENT_CTX_BACKUP="/opt/tak/nodered-ctx-backup.json"
-rm -f "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG"
+NR_CTX_PERSIST_TMP="/tmp/_nr_ctx_persist.json"
+rm -f "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG" "$NR_CTX_PERSIST_TMP"
+# ops #2548 (Security): the global context holds the Skydio token id, token and viewer password.
+# Every host copy of it is mode 600 from the first byte (umask 077 for direct writes, chmod 600 after
+# a docker cp copy-out or a mv), the persistent snapshot is installed root-only 600, and all /tmp
+# copies are removed when the deploy ends, also on an early exit. No global umask: the bind-mounted
+# settings.js and flows.json must stay readable by the container user (uid 1000).
+_ctx_lock() {
+  local _f
+  for _f in "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG" "$NR_CTX_PERSIST_TMP" /tmp/_nr_ctx_clean.json; do
+    [ -f "$_f" ] && chmod 600 "$_f" 2>/dev/null
+  done
+  return 0
+}
+_ctx_cleanup() { rm -f "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG" "$NR_CTX_PERSIST_TMP" /tmp/_nr_ctx_clean.json /tmp/_nr_ctx_normalize.log; }
+trap _ctx_cleanup EXIT
+# The persistent snapshot is root-only (600). On a non-root console the console user cannot read
+# it directly, so read it through the broker (`cat`) into a private (600) temp file.
+_persist_to_tmp() {
+  rm -f "$NR_CTX_PERSIST_TMP"
+  ( umask 077; _priv cat "$PERSISTENT_CTX_BACKUP" > "$NR_CTX_PERSIST_TMP" ) 2>/dev/null || { rm -f "$NR_CTX_PERSIST_TMP"; return 1; }
+  chmod 600 "$NR_CTX_PERSIST_TMP" 2>/dev/null
+  [ -s "$NR_CTX_PERSIST_TMP" ]
+}
 _priv mkdir -p /opt/tak
 
 # Try Node-RED REST API first (live in-memory context — works for both memory and filesystem storage)
 NR_API_CTX=$(docker exec "$CONTAINER" curl -sf --max-time 8 http://localhost:1880/context/global 2>/dev/null || echo "")
 if [ -n "$NR_API_CTX" ] && [ "$NR_API_CTX" != "{}" ] && [ "$NR_API_CTX" != "null" ]; then
-  echo "$NR_API_CTX" > "$NR_CTX_GLOBAL"
+  ( umask 077; echo "$NR_API_CTX" > "$NR_CTX_GLOBAL" )
+  _ctx_lock
   echo "    Context backup: REST API (live) — $(wc -c < "$NR_CTX_GLOBAL" | tr -d ' ') bytes"
 else
   # Fall back to file copy (localfilesystem storage)
-  _cp_outof /data/context/global/global.json "$NR_CTX_GLOBAL" || true
+  ( umask 077; _cp_outof /data/context/global/global.json "$NR_CTX_GLOBAL" ) || true
+  _ctx_lock
   if [ -f "$NR_CTX_GLOBAL" ]; then
     echo "    Context backup: file — $(wc -c < "$NR_CTX_GLOBAL" | tr -d ' ') bytes"
   else
@@ -201,7 +226,8 @@ fi
 # stderr is intentionally NOT swallowed — if the script crashes, we want to know.
 if [ -f "$NR_CTX_GLOBAL" ]; then
   if python3 - "$NR_CTX_GLOBAL" > /tmp/_nr_ctx_normalize.log 2>&1 << 'PYEOF'
-import json, sys
+import json, os, sys
+os.umask(0o077)
 EXPECTED = {
     'arcgis_configs': 'array',
     'tc_configs':     'array',
@@ -256,8 +282,13 @@ for k, exp in EXPECTED.items():
     if k not in clean:
         clean[k] = [] if exp == 'array' else {}
         warnings.append(f'  INITIALIZED {k}: missing -> {"[]" if exp=="array" else "{}"}')
+try:
+    os.unlink('/tmp/_nr_ctx_clean.json')
+except OSError:
+    pass
 with open('/tmp/_nr_ctx_clean.json', 'w') as f:
     json.dump(clean, f)
+os.chmod('/tmp/_nr_ctx_clean.json', 0o600)
 if warnings:
     print('Normalize warnings:')
     for w in warnings: print(w)
@@ -270,6 +301,7 @@ PYEOF
       | sed 's/^/    /' || true
     if [ -f /tmp/_nr_ctx_clean.json ]; then
       mv /tmp/_nr_ctx_clean.json "$NR_CTX_GLOBAL"
+      _ctx_lock
       echo "    Context backup: normalized successfully"
     else
       echo "    WARNING: normalize python ran but produced no output file — keeping raw API response"
@@ -281,7 +313,8 @@ PYEOF
   fi
   rm -f /tmp/_nr_ctx_normalize.log
 fi
-_cp_outof /data/context/flow/flow_arcgis_cfg.json "$NR_CTX_FLOW_CFG" || true
+( umask 077; _cp_outof /data/context/flow/flow_arcgis_cfg.json "$NR_CTX_FLOW_CFG" ) || true
+_ctx_lock
 
 # ── SAFETY GATE ──────────────────────────────────────────────────────────────
 # Validate the backup has meaningful content: at least one config key as an
@@ -433,19 +466,24 @@ PYEOF
 fi
 rm -f /tmp/_nr_latest.json
 
+_ctx_lock
 echo "    Context keys (live):  $(_ctx_summary "$NR_CTX_GLOBAL")"
 if _ctx_is_valid "$NR_CTX_GLOBAL"; then
-  # Good live backup — also update the persistent snapshot for next time
-  _priv install -m 644 "$NR_CTX_GLOBAL" "$PERSISTENT_CTX_BACKUP"
+  # Good live backup — also update the persistent snapshot for next time.
+  # ops #2548 (Security): root-only 600, not 644 (it holds the Skydio token and viewer password).
+  # `install -m` also corrects an older 644 snapshot on update.
+  _priv install -m 600 "$NR_CTX_GLOBAL" "$PERSISTENT_CTX_BACKUP"
   echo "    Persistent snapshot updated: $PERSISTENT_CTX_BACKUP"
-elif _ctx_is_valid "$PERSISTENT_CTX_BACKUP"; then
+elif _persist_to_tmp && _ctx_is_valid "$NR_CTX_PERSIST_TMP"; then
   echo "    WARNING: live context has no saved configs — falling back to persistent snapshot"
-  echo "    Snapshot keys: $(_ctx_summary "$PERSISTENT_CTX_BACKUP")"
+  echo "    Snapshot keys: $(_ctx_summary "$NR_CTX_PERSIST_TMP")"
   # v10.1.25: REAL cp, never the broker shim — on non-root boxes a bare `cp` resolves to
   # the shim, the broker denies /tmp/nr_ctx_global.json, and set -e killed the WHOLE deploy
   # (nuc, exit 126: fresh container left with no flows and no restore). This branch only
   # runs on volume-wipe redeploys, which is why root boxes never surfaced it.
-  "$_TKX_REALCP" "$PERSISTENT_CTX_BACKUP" "$NR_CTX_GLOBAL"
+  ( umask 077; "$_TKX_REALCP" "$NR_CTX_PERSIST_TMP" "$NR_CTX_GLOBAL" )
+  _ctx_lock
+  rm -f "$NR_CTX_PERSIST_TMP"
 else
   # Neither live context nor persistent snapshot has real config data.
   # Check if this is a fresh install (Node-RED has never had configs) vs
@@ -801,8 +839,9 @@ done
 # topology (compose adds the host-gateway mapping). Cloud boxes work either way.
 if [ -f "$CERT_HOST_DIR/admin.pem" ] || [ -f "$CERT_HOST_DIR/nodered.pem" ]; then
   if [ ! -f "$NR_CTX_GLOBAL" ]; then
-    echo '{}' > "$NR_CTX_GLOBAL"
+    ( umask 077; echo '{}' > "$NR_CTX_GLOBAL" )
   fi
+  _ctx_lock
   python3 - "$NR_CTX_GLOBAL" "host.docker.internal" <<'PYEOF' || echo "    serverUrl seed: FAILED (non-fatal)"
 import json, sys
 f, ip = sys.argv[1], sys.argv[2]
@@ -1017,7 +1056,8 @@ PYEOF
     rm -f "$EXISTING_CTX"
   else
     docker exec "$CONTAINER" sh -c "cat > /data/context/global/global.json" < "$NR_CTX_GLOBAL" 2>/dev/null \
-      || docker cp "$NR_CTX_GLOBAL" "$CONTAINER:/data/context/global/global.json"
+      || { docker cp "$NR_CTX_GLOBAL" "$CONTAINER:/data/context/global/global.json" \
+           && docker exec --user root "$CONTAINER" chown 1000:1000 /data/context/global/global.json; }
     echo "    Context file: written to /data/context/global/global.json"
     rm -f "$EXISTING_CTX"
   fi
@@ -1025,7 +1065,8 @@ PYEOF
 fi
 if [ -f "$NR_CTX_FLOW_CFG" ]; then
   docker exec "$CONTAINER" sh -c "cat > /data/context/flow/flow_arcgis_cfg.json" < "$NR_CTX_FLOW_CFG" 2>/dev/null \
-    || docker cp "$NR_CTX_FLOW_CFG" "$CONTAINER:/data/context/flow/flow_arcgis_cfg.json"
+    || { docker cp "$NR_CTX_FLOW_CFG" "$CONTAINER:/data/context/flow/flow_arcgis_cfg.json" \
+         && docker exec --user root "$CONTAINER" chown 1000:1000 /data/context/flow/flow_arcgis_cfg.json; }
   echo "    Context file: restored flow tab (legacy)"
 fi
 
@@ -1157,7 +1198,11 @@ if [ "$NR_READY" = "true" ] && [ -f "$NR_CTX_GLOBAL" ]; then
   # Copy the host backup to a temp path the container owns (Node-RED never writes here).
   # Then use -d @path inside the container — avoids all stdin/bash redirection issues.
   # v10.1.6: exec-pipe transport (RO-cert boxes fail docker-cp-into-running-container).
-  _cp_into "$NR_CTX_GLOBAL" /tmp/ctx_deploy_restore.json
+  # ops #2548 (Security): the file holds the Skydio token and viewer password, so it is mode 600
+  # inside the container too. Pipe it in as the node-red user (never docker cp: that makes a
+  # root-owned 600 file the in-container curl, also node-red, could not read). rm first so a
+  # leftover file of another owner cannot block the write.
+  docker exec -i "$CONTAINER" sh -c 'umask 077; rm -f /tmp/ctx_deploy_restore.json; cat > /tmp/ctx_deploy_restore.json' < "$NR_CTX_GLOBAL"
   _RESTORE_RESP=$(docker exec "$CONTAINER" curl -sf --max-time 15 \
     -X POST http://localhost:1880/config/deploy-restore \
     -H 'Content-Type: application/json' \
