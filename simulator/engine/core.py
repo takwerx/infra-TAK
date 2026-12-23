@@ -29,7 +29,7 @@ import time
 from datetime import datetime, timezone
 
 from . import scenario as sc
-from . import video
+from . import asset
 from .lane import Lane
 from .sim import Run, _plain
 
@@ -477,10 +477,10 @@ class Engine:
                 raise RuntimeError(f'could not connect to TAK Server {self.cfg["tak_host"]}:{self.cfg["tak_port"]} — {errs}')
             pub = None
             if self.cfg.get('video_base') and self.cfg.get('video_publish_url') and not self.cfg.get('dry_run'):
-                pub = video.Publishers(self.cfg['video_publish_url'], self.cfg.get('video_publish_user', ''),
-                                       self.cfg.get('video_publish_pass', ''), self.log,
-                                       asset_dir=os.path.join(self.cfg['scenario_dir'], video.ASSET_SUBDIR),
-                                       srt=self.cfg.get('video_publish_srt', ''))
+                pub = asset.AssetPublishers(self.cfg['video_publish_url'], self.cfg.get('video_publish_user', ''),
+                                            self.cfg.get('video_publish_pass', ''), self.log,
+                                            asset_dir=os.path.join(self.cfg['scenario_dir'], asset.ASSET_SUBDIR),
+                                            srt=self.cfg.get('video_publish_srt', ''))
             run = Run(doc, params, lanes, self.log, self.cfg['video_base'], default_channel, live=live,
                       publishers=pub)
             run.start()

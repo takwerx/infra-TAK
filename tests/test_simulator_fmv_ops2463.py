@@ -16,16 +16,18 @@ import math
 import os
 import pathlib
 import shutil
+import socket
 import struct
 import subprocess
 import sys
+import time
 
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / 'simulator'))
 
-from engine import scenario as sc, video  # noqa: E402
+from engine import asset as pl, scenario as sc  # noqa: E402
 from fmv import ao, klv, make, pose, render, tsmux  # noqa: E402
 
 PRESET = REPO / 'simulator' / 'scenarios' / 'drone-patrol.json'
@@ -308,6 +310,7 @@ class _Proc:
     def __init__(self, argv, **kw):
         assert isinstance(argv, list) and kw['shell'] is False
         self.argv, self.dead = argv, False
+        self.preset = os.read(kw['pass_fds'][0], 999).decode() if 'pass_fds' in kw else None
 
     def poll(self):
         return 0 if self.dead else None
@@ -321,7 +324,7 @@ class _Proc:
 
 def _pubs(tmp_path, srt='srt://host.docker.internal:8890'):
     procs, logs = [], []
-    p = video.Publishers('rtsp://host.docker.internal:8554', 'simulator', 's3cret', logs.append, asset_dir=str(tmp_path), srt=srt,
+    p = pl.AssetPublishers('rtsp://host.docker.internal:8554', 'simulator', 's3cret', logs.append, asset_dir=str(tmp_path), srt=srt,
                          popen=lambda a, **k: procs.append(_Proc(a, **k)) or procs[-1])
     return p, procs, logs
 
@@ -333,12 +336,56 @@ def test_the_video_is_copied_over_srt_with_its_metadata(tmp_path):
     a = procs[0].argv
     assert a[a.index('-i') + 1] == str(tmp_path / 'sim-uas1.ts') and a[a.index('-stream_loop') + 1] == '-1'
     assert a[a.index('-c') + 1] == 'copy' and '0:d?' in a and '-copy_unknown' in a
-    assert a[-1] == 'srt://host.docker.internal:8890?mode=caller&pkt_size=1316&streamid=publish%3Auas1%3Asimulator%3As3cret'
+    assert a[-1] == 'srt://host.docker.internal:8890?mode=caller&pkt_size=1316'
+    assert a[a.index('-fpre') + 1].startswith('/dev/fd/') and 's3cret' not in ' '.join(a)
+    assert procs[0].preset == 'streamid=publish:uas1:simulator:s3cret\n'
     assert not any('s3cret' in x for x in logs) and 's3cret' not in repr(p.status())
     procs[0].dead = True                       # MediaMTX restarted: watch() has only the stream name
     p._next_try.clear()
     p.watch()
-    assert len(procs) == 2 and procs[1].argv == a
+    assert len(procs) == 2 and procs[1].argv[-1] == a[-1] and procs[1].preset == procs[0].preset
+
+
+def test_a_login_cannot_add_an_ffmpeg_option():
+    assert pl.login_preset('uas1') == b'streamid=publish:uas1\n'
+    assert pl.login_preset('uas1', 'u', 'p=a#s s') == b'streamid=publish:uas1:u:p=a#s s\n'
+    for bad in ('x\nmode=listener', 'x\r', 'x\0', 'x' * 500):
+        with pytest.raises(ValueError):
+            pl.login_preset('uas1', 'u', bad)
+    with pytest.raises(ValueError):
+        pl.login_preset('../x', 'u', 'p')
+
+
+def _ffmpeg_has_srt():
+    f = shutil.which('ffmpeg')
+    return bool(f) and ' srt' in subprocess.run([f, '-hide_banner', '-protocols'], capture_output=True, text=True).stdout
+
+
+@pytest.mark.skipif(not (os.path.isdir('/proc/self/fd') and _ffmpeg_has_srt()), reason='needs Linux and ffmpeg with SRT')
+def test_real_ffmpeg_sends_the_login_and_no_process_list_shows_it(tmp_path):
+    ts, log = tmp_path / 'sim-uas1.ts', tmp_path / 'listener.log'
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=10', '-t', '2',
+                    '-c:v', 'mpeg2video', '-f', 'mpegts', str(ts)], check=True, timeout=60)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+    with open(log, 'w') as out:
+        server = subprocess.Popen(['ffmpeg', '-loglevel', 'verbose', '-nostdin', '-i', f'srt://127.0.0.1:{port}?mode=listener',
+                                   '-t', '1', '-f', 'null', '-'], stdout=out, stderr=out)
+    p = pl.AssetPublishers('rtsp://127.0.0.1:8554', 'simulator', 'p%4=a#ss', lambda m: None, asset_dir=str(tmp_path),
+                           srt=f'srt://127.0.0.1:{port}')
+    try:
+        time.sleep(1)
+        assert p.ensure('uas1', 'sim-uas1')
+        time.sleep(1)
+        pid = p._procs['uas1'].pid
+        seen = pathlib.Path(f'/proc/{pid}/cmdline').read_bytes() + pathlib.Path(f'/proc/{pid}/environ').read_bytes()
+        assert b'sim-uas1.ts' in seen and b'p%4=a#ss' not in seen
+        assert server.wait(timeout=30) == 0, log.read_text()
+    finally:
+        p.stop()
+        server.kill()
+    assert 'accept streamid [publish:uas1:simulator:p%4=a#ss]' in log.read_text()
 
 
 @pytest.mark.parametrize('make_file,srt', [(False, 'srt://h:8890'), (True, ''), (True, 'srt://h:8890?x=1')])
@@ -354,8 +401,8 @@ def test_a_link_out_of_the_folder_is_not_played(tmp_path):
     (tmp_path / 'secret').write_text('x')
     (tmp_path / 'fmv').mkdir()
     (tmp_path / 'fmv' / 'sim-a.ts').symlink_to(tmp_path / 'secret')
-    assert video.asset_file(str(tmp_path / 'fmv'), 'sim-a') is None
-    assert video.asset_file(str(tmp_path / 'fmv'), '../secret') is None
+    assert pl.asset_file(str(tmp_path / 'fmv'), 'sim-a') is None
+    assert pl.asset_file(str(tmp_path / 'fmv'), '../secret') is None
 
 
 # ── renderer ──────────────────────────────────────────────────────────────────
