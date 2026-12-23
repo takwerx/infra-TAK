@@ -197,6 +197,10 @@ fi
 #    complete (end with COMMIT, iptables-restore --test passes) AND every sshd port is
 #    allowed in them. `ufw --force enable` on a box without the SSH allow shut the console
 #    out before (ops #1621). If anything is unclear, send the exact fix and change nothing.
+#  * Self-heal ONLY when this check has seen ufw ON on this server before (UFW_SEEN_ON_FILE).
+#    Ubuntu ships with ENABLED=no and some operators keep it off on purpose (a cloud firewall
+#    in front). Without this, the first Update would switch the firewall on for them and
+#    close every port their old rules do not list. They get one mail and no change.
 # =======================================================================================
 UFW_CONF="/etc/ufw/ufw.conf"
 UFW_RULES="/etc/ufw/user.rules"
@@ -208,6 +212,7 @@ UFW_TRIED_FILE="$UFW_STATE/ufw_off_tried"
 UFW_HEALED_FILE="$UFW_STATE/ufw_off_healed"
 UFW_REPORT_FILE="$UFW_STATE/ufw_off_report"
 UFW_SENT_FILE="$UFW_STATE/ufw_off_alert_sent"
+UFW_SEEN_ON_FILE="$UFW_STATE/ufw_seen_on"      # stays for good once ufw was on: not part of an episode
 
 _ufw_is_backend() {
   command -v ufw >/dev/null 2>&1 || return 1
@@ -239,6 +244,9 @@ _ufw_rules_complete() {
 _ufw_safe_to_enable() {
   if [ -e /opt/tak-guarddog/ufw-selfheal-off ]; then
     echo "self-heal is switched off on this server (the file /opt/tak-guarddog/ufw-selfheal-off exists)"; return 1
+  fi
+  if [ ! -e "$UFW_SEEN_ON_FILE" ]; then
+    echo "it has never seen ufw on on this server, so it may be off on purpose (if it is, no action is needed)"; return 1
   fi
   if ! _ufw_rules_complete "$UFW_RULES"; then
     echo "$UFW_RULES is missing, empty or does not end with COMMIT"; return 1
@@ -281,6 +289,7 @@ _ufw_watch() {
   _st=$(_ufw_conf_state)
   [ "$_st" = unknown ] && return 0
   mkdir -p "$UFW_STATE" /var/log/takguard 2>/dev/null
+  [ "$_st" = yes ] && [ ! -e "$UFW_SEEN_ON_FILE" ] && touch "$UFW_SEEN_ON_FILE" 2>/dev/null
 
   if [ "$_st" = no ]; then
     _n=$(cat "$UFW_COUNT_FILE" 2>/dev/null); case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
