@@ -119011,6 +119011,32 @@ def _validate_snapshot_label(label):
     return True, label
 
 
+def _registered_snapshot_label(wanted):
+    """ops #2610: the label of the console's own snapshot entry (settings 'tak_snapshots')
+    that equals `wanted`, or None.
+
+    The returned string comes from the snapshot list, not from the caller, so a route can
+    pass it to a command without the request value in it (allow-list, CodeQL
+    py/command-line-injection). The stored label must also pass _validate_snapshot_label
+    (labels were typed by an operator when the snapshot was made)."""
+    if not wanted or not isinstance(wanted, str):
+        return None
+    try:
+        snaps = load_settings().get('tak_snapshots') or []
+    except Exception:
+        return None
+    for sn in snaps:
+        if not isinstance(sn, dict):
+            continue
+        stored = sn.get('label')
+        if not isinstance(stored, str) or stored != wanted:
+            continue
+        ok, checked = _validate_snapshot_label(stored)
+        if ok:
+            return checked
+    return None
+
+
 # v10.2.3: how long a snapshot's pg_dump may wait for its table locks before it gives
 # up and says so. pg_dump waits FOREVER by default, so one session holding an exclusive
 # lock on a cot table turned the 5.8 pre-migration backup into a silent 10-minute stall
@@ -121871,6 +121897,12 @@ def takserver_snapshot_download_api(label):
     if denied:
         audit('tak_snapshot_download_refused', f'label={safe_label}')
         return denied
+    # ops #2610 (CodeQL py/command-line-injection): every command below takes the
+    # snapshot name from the console's own snapshot list, never from the URL. The URL
+    # value only picks the entry; a name that is not in the list is "not found".
+    safe_label = _registered_snapshot_label(safe_label)
+    if safe_label is None:
+        return jsonify({'error': 'Snapshot not found'}), 404
     snap_path = os.path.join(SNAPSHOT_DIR, safe_label)
     if not os.path.isdir(snap_path):
         return jsonify({'error': 'Snapshot not found'}), 404
@@ -121903,12 +121935,19 @@ def takserver_snapshot_download_api(label):
         except Exception as e:
             try: subprocess.run(_sudo_wrap(['rm', '-rf', staging]), capture_output=True, timeout=60)
             except Exception: pass
-            return jsonify({'error': f'Could not stage snapshot for download: {str(e)[:200]}'}), 500
+            # ops #2610 (CodeQL py/stack-trace-exposure): the error detail goes to the
+            # console log, not to the browser.
+            print(f'[snapshot-download] staging {safe_label} failed: {type(e).__name__}: {e}',
+                  flush=True)
+            return jsonify({'error': 'Could not stage snapshot for download. '
+                                     'See the console log for the reason.'}), 500
 
     def _stream():
-        # Stream tar directly from disk — no in-memory buffering
+        # Stream tar directly from disk — no in-memory buffering.
+        # ops #2610: '--' ends the options, so a snapshot named '-I...' is a folder name to
+        # tar, never an option (the label rule allows a leading '-').
         proc = subprocess.Popen(
-            ['tar', '-czf', '-', '-C', src_dir, safe_label],
+            ['tar', '-czf', '-', '-C', src_dir, '--', safe_label],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
