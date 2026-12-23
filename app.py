@@ -152629,7 +152629,7 @@ def _cloudtak_username_files_heal(plog=None):
         if _hands_off_skip('cloudtak', 'the CloudTAK username file move'):
             return True
         r = subprocess.run(_sudo_wrap(['docker', 'exec', 'cloudtak-api-1', 'node', '-e', _ctuf.SCRIPT]),
-                           capture_output=True, text=True, timeout=900)
+                           capture_output=True, text=True, timeout=900, env=_broker_env_for(900))
         done, line = _ctuf.read_result(r.stdout)
         if line:
             log(line)
