@@ -56,6 +56,8 @@ Open only the ports of the brands you tick in the Traccar module. infra-TAK open
 
 A relay set up before Traccar came out gets the new forward rules when the console starts after the update. If a tracker connects to the relay and gets no answer, press **Update Relay** on the Connectivity page.
 
+> **Go Live (8189/8190) behind a relay:** a container-published port such as 8189 only answers from outside when the relay has the current script (press **Update Relay**) and the cloud firewall allows it. Firewall: open tcp and udp 8189 and 8190 in your cloud firewall (Oracle security list, AWS security group, Azure NSG). A relay set up before this release also needs **Update Relay** once, so forwarded container ports are not sent back into the tunnel (ops #2242).
+
 ## Tier 3 — Caddy-loopback (bound to `127.0.0.1`, **deny in UFW**)
 
 Reached only through Caddy on 443 via the public FQDN. Raw ports are NOT reachable from the internet. v0.9.12 enforces this via `!reset` Docker port overrides plus UFW deny rules.

@@ -1,7 +1,8 @@
 name: Claude worker
 
 # Starts one independent Claude worker per @claude comment, on the Mac Studio.
-# Only people with write access (AJ, takwerx-agent) can start it.
+# Only people with write access (AJ, takwerx-agent) can start it: the worker job checks who wrote the
+# comment (owner, member or collaborator) before it starts.
 on:
   workflow_dispatch:
     inputs:
@@ -13,15 +14,15 @@ on:
   pull_request_review_comment:
     types: [created]
 
-concurrency:
-  group: claude-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: false
-
 jobs:
   claude:
-    if: github.event_name != 'workflow_dispatch' && contains(github.event.comment.body, '@claude') && !(github.event.comment.user.login == 'takwerx' && contains(github.event.comment.body, 'ship it'))
+    if: github.event_name != 'workflow_dispatch' && contains(github.event.comment.body, '@claude') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && !(github.event.comment.user.login == 'takwerx' && contains(github.event.comment.body, 'ship it'))
     runs-on: [self-hosted, macOS, tak-worker]
     timeout-minutes: 120
+    # Run queue: one for each issue or pull request, set on the job (not on the workflow).
+    concurrency:
+      group: claude-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
@@ -62,28 +63,71 @@ jobs:
             --allowedTools "Read,Glob,Grep"
 
   # AJ comments "ship it" on the issue (or the PR): merge Claude's PR. Only AJ's own comment does this.
+  # The comment must be only those two words. From an issue, the job merges the one open pull request that
+  # the agent account opened from the branch claude/issue-N in this repository. Test: tests/test_claude_worker_workflow.py
   ship:
     if: github.event_name == 'issue_comment' && github.event.comment.user.login == 'takwerx' && contains(github.event.comment.body, 'ship it')
     runs-on: ubuntu-latest
+    concurrency:
+      group: ship-${{ github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
       issues: write
     steps:
       - name: Merge Claude's PR
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          AGENT: takwerx-agent
           N: ${{ github.event.issue.number }}
           IS_PR: ${{ github.event.issue.pull_request != null }}
+          BODY: ${{ github.event.comment.body }}
         run: |
-          if [ "$IS_PR" = "true" ]; then PR="$N"; else
-            PR="$(gh pr list -R "$REPO" --state open --head "claude/issue-$N" --json number --jq '.[0].number')"
-          fi
-          if [ -z "$PR" ]; then gh issue comment "$N" -R "$REPO" --body "Nothing to ship: no open Claude PR for this issue."; exit 0; fi
-          gh pr ready "$PR" -R "$REPO" || true
-          if gh pr merge "$PR" -R "$REPO" --merge --delete-branch; then
-            gh issue comment "$N" -R "$REPO" --body "Shipped: merged PR #$PR."
+          say() { gh issue comment "$N" -R "$REPO" --body "$1"; }
+          # The whole comment must be "ship it". Capital letters, "@claude" in front and "." or "!" at the end are fine.
+          words="$(jq -rn --arg b "$BODY" '$b | ascii_downcase | gsub("^\\s+|\\s+$"; "")')"
+          case "$words" in
+            "ship it"|"ship it."|"ship it!"|"@claude ship it"|"@claude ship it."|"@claude ship it!") ;;
+            *) say "Not merged: to merge, write a comment that says only \"ship it\"."; exit 0 ;;
+          esac
+          fields="number,state,isCrossRepository,headRepositoryOwner,headRefOid,baseRefName,author"
+          if [ "$IS_PR" = "true" ]; then
+            one="$(gh pr view "$N" -R "$REPO" --json "$fields")"
+            found="$(jq -c '[.]' <<<"$one")"
           else
-            gh issue comment "$N" -R "$REPO" --body "Couldn't merge PR #$PR (conflict or failing checks). It needs a look."
+            found="$(gh pr list -R "$REPO" --state open --head "claude/issue-$N" --limit 100 --json "$fields")"
+          fi
+          # Keep open pull requests whose branch is in this repository. From an issue, also only the agent account's own.
+          good="$(jq -c --arg owner "$OWNER" --arg agent "$AGENT" --arg is_pr "$IS_PR" '
+            [.[] | select(.state == "OPEN" and .isCrossRepository == false
+              and ((.headRepositoryOwner.login // "") | ascii_downcase) == ($owner | ascii_downcase)
+              and ($is_pr == "true" or (.author.login // "") == $agent))]' <<<"$found")"
+          if [ "$(jq 'length' <<<"$good")" != "1" ]; then
+            numbers="$(jq -r '[.[] | "#\(.number)"] | join(", ")' <<<"$found")"
+            if [ "$IS_PR" = "true" ] && [ "$(jq -r '.[0].state' <<<"$found")" != "OPEN" ]; then
+              say "Nothing to ship: this pull request is not open."
+            elif [ "$IS_PR" = "true" ]; then
+              say "Not merged: this pull request is from a branch in another repository. Use the merge button on the pull request page."
+            elif [ "$(jq 'length' <<<"$found")" = "0" ]; then
+              say "Nothing to ship: no open Claude PR for this issue."
+            elif [ "$(jq 'length' <<<"$good")" = "0" ]; then
+              say "Not merged: $numbers is not a pull request by $AGENT from a branch in this repository. Open the pull request and merge it there."
+            else
+              say "Not merged: more than one open Claude PR for this issue ($numbers). Comment \"ship it\" on the one to merge."
+            fi
+            exit 0
+          fi
+          PR="$(jq -r '.[0].number' <<<"$good")"
+          SHA="$(jq -r '.[0].headRefOid' <<<"$good")"
+          BASE="$(jq -r '.[0].baseRefName' <<<"$good")"
+          gh pr ready "$PR" -R "$REPO" || true
+          # --match-head-commit: merge only the commit this job saw.
+          if gh pr merge "$PR" -R "$REPO" --merge --delete-branch --match-head-commit "$SHA"; then
+            say "Shipped: merged PR #$PR into $BASE."
+          else
+            say "Couldn't merge PR #$PR (conflict, failing checks, or a new commit). It needs a look."
           fi

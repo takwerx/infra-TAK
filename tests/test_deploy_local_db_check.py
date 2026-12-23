@@ -29,6 +29,8 @@ import pathlib
 import re
 import types
 
+from tak59_stubs import merge_tak59
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 PKG58 = '/opt/infratak/uploads/takserver_5.8-RELEASE84_all.deb'
@@ -42,6 +44,7 @@ def _load(names, ns):
                  (isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
                   and n.targets[0].id in names))]
     assert len(parts) == len(names), 'a function or constant under test was renamed or removed'
+    merge_tak59(ns)          # 10.5.0 T1/T2 helpers
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     return ns
 
@@ -73,7 +76,7 @@ class _Box:
             self.major, self.role, self.db, self.sv = 18, True, True, 112
         return self.upgrade_rc
 
-    def run_setup_db(self, timeout_sec=None):
+    def run_setup_db(self, timeout_sec=None, say=None):
         self.calls.append(('takserver-setup-db.sh',))
         self.role, self.db, self.sv = True, True, (112 if self.major == 18 else 99)
         return self.setup_rc
@@ -154,7 +157,7 @@ def test_pg18_cluster_where_the_database_prep_fails_stops_before_setup_db():
 
 def test_schema_left_behind_gets_the_md5_scram_heal():
     box = _Box(major=18, role=True, db=True, sv=99)
-    box.run_setup_db = lambda timeout_sec=None: (box.calls.append(('takserver-setup-db.sh',)), 0)[1]
+    box.run_setup_db = lambda timeout_sec=None, say=None: (box.calls.append(('takserver-setup-db.sh',)), 0)[1]
     def heal(say):
         box.calls.append(('heal',)); box.sv = 112
     box.heal = heal

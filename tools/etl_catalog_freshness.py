@@ -10,7 +10,7 @@ versions. Before infra-TAK PR 576 it sat 20 hours behind.
 
 This tool fetches the live catalog.json and catalog.json.sig (both at one commit, the way the
 console does), checks the signature with modules/etlrunner/catalog_signing.pub, and compares
-serials. It runs weekly from .github/workflows/etl-catalog-freshness.yml. It is not a PR check:
+serials. It runs daily from .github/workflows/etl-catalog-freshness.yml. It is not a PR check:
 the live catalog moves on its own and would turn every open PR red.
 
     python3 tools/etl_catalog_freshness.py
@@ -18,8 +18,9 @@ the live catalog moves on its own and would turn every open PR red.
 Exit codes: 0 bundled is current (or ahead), 1 bundled is behind, 2 the live signature does not
 verify (never trust that catalog), 3 the live catalog could not be fetched or read.
 
-The fix for exit 1 is the last step of every signed-catalog PR: copy catalog.json from
-takwerx/infratak-etl-catalog main into modules/etlrunner/catalog.json, byte for byte.
+Since ops #2257 .github/workflows/etl-catalog-copy.yml (tools/etl_catalog_copy.py) opens the PR
+that fixes exit 1. By hand: copy catalog.json from takwerx/infratak-etl-catalog main into
+modules/etlrunner/catalog.json, byte for byte.
 """
 import importlib.util
 import json
