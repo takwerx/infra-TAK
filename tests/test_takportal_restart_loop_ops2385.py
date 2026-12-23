@@ -97,7 +97,8 @@ def box(tmp_path):
     b.run = run
     b.alert_lines = lambda: alerts.read_text().splitlines() if alerts.exists() else []
     b.loop_alerts = lambda: [l for l in b.alert_lines() if 'restart loop' in l]
-    b.restart_alerts = lambda: [l for l in b.alert_lines() if 'restarted' in l]
+    # Portal never comes up on this fake box, so since ops #2272 the plain mail says "could not restart"
+    b.restart_alerts = lambda: [l for l in b.alert_lines() if 'TAK Portal restarted' in l or 'could not restart TAK Portal' in l]
     b.record = state / 'takportal_restarts'
     b.flag = state / 'takportal_escalated'
     b.lib = gd / '_gd-tak-lib.sh'
