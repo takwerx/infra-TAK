@@ -422,16 +422,17 @@ def _sudo_wrap(cmd):
         # Root console, no broker: take the box-wide ufw lock the broker takes
         # (broker UFW_LOCK_PATH — two unlocked ufw writers drop rules).
         return ['flock', '-w', '90', _UFW_LOCK_PATH] + cmd
-    if cmd and isinstance(cmd[0], str) and cmd[0].rsplit('/', 1)[-1] in ('chown', 'chmod', 'tee'):
-        # ops #2545: root console, no broker. A chown/chmod/tee on a name below
+    if cmd and isinstance(cmd[0], str) and cmd[0].rsplit('/', 1)[-1] in (
+            'chown', 'chmod', 'tee', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install'):
+        # ops #2545, #2605: root console, no broker. One of these on a name below
         # /opt/tak runs through the broker's link-safe step, as on a broker box.
         return _tak_tree_root_wrap(cmd)
     return cmd
 
 
 def _tak_tree_root_wrap(cmd):
-    """ops #2545: root console, no broker. A chown, chmod or tee that can name a path
-    below /opt/tak runs as `python3 -I broker/takwerx_broker.py tak-tree -- <cmd>`: the
+    """ops #2545, #2605: root console, no broker. A chown, chmod, tee, cp, mv, rm, mkdir,
+    rmdir or install that can name a path below /opt/tak runs as `python3 -I broker/takwerx_broker.py tak-tree -- <cmd>`: the
     same link check (_tak_tree_exec) the broker runs, so root never follows a link
     there. Any other command, or a box with no broker script, gets `cmd` back."""
     if _tak_tree_root_route(cmd) and os.path.isfile(_BROKER_SCRIPT):
@@ -440,24 +441,29 @@ def _tak_tree_root_wrap(cmd):
 
 
 def _tak_tree_root_route(cmd):
-    """ops #2545: True when `cmd` is a chown, chmod or tee that can name a path below
-    _TAK_TREE_ROOT. A path that is relative or holds '..' counts too, so the broker's
+    """ops #2545: True when `cmd` is a chown, chmod or tee (ops #2605: or a cp, mv, rm,
+    mkdir, rmdir or install) that can name a path below _TAK_TREE_ROOT. A path that is relative or holds '..' counts too, so the broker's
     `tak-tree` step decides it (it runs a path outside the tree as it is). Every other
     command stays a direct call, with no extra process."""
     if not cmd or not isinstance(cmd[0], str):
         return False
     base = os.path.basename(cmd[0])
-    if base not in ('chown', 'chmod', 'tee'):
-        return False
+    if base not in ('chown', 'chmod', 'tee', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install'):
+        return False                             # ops #2605 added the last six
     first_word = base in ('chown', 'chmod')      # the mode or the owner
     plain = False
+    value = False                                # the word after install -m, -o or -g
     for a in cmd[1:]:
         if not isinstance(a, str):
             return False
         if _TAK_TREE_ROOT in a:
             return True                          # an operand, a --reference= or a mode slot
+        if value:
+            value = False
+            continue
         if a.startswith('-') and not plain:
             plain = a == '--'
+            value = base == 'install' and a in ('-m', '-o', '-g')
             continue
         if first_word:
             first_word = False
@@ -2045,7 +2051,10 @@ def _makedirs_priv(path, mode=None, exist_ok=True):
     """Create a directory on a privileged path. Routes through the broker (mkdir
     -p) when non-root; otherwise native os.makedirs. Raw os.makedirs(/etc/...) by
     the non-root console fails EPERM — use this for /etc, /opt, /var, /run dirs."""
-    if _broker_should_route() and _broker_available():
+    # ops #2605: a folder below /opt/tak takes the command path on a root console too,
+    # so the same link-safe step makes it (_sudo_wrap sends it there).
+    in_tak = os.path.normpath(str(path)).startswith(_TAK_TREE_ROOT + '/')
+    if in_tak or (_broker_should_route() and _broker_available()):
         subprocess.run(_sudo_wrap(['mkdir', '-p', path]), capture_output=True, check=True)
         if mode is not None:
             subprocess.run(_sudo_wrap(['chmod', oct(int(mode))[2:], path]), capture_output=True, check=False)

@@ -4787,6 +4787,699 @@ def _tak_tree_operands(base, argv, cwd):
     return out
 
 
+# ---------------------------------------------------------------------------
+# ops #2605: cp, mv, rm, mkdir, rmdir and install at or below the TAK Server
+# folder. These are done here, name by name inside opened folders, so no name
+# below the folder is resolved through a symbolic link. A command with no name
+# there is not handled (the caller runs the tool as before).
+#   - a link at a folder name on the way: refused
+#   - a link at the name that is copied to, moved, moved to or made: refused
+#   - rm takes a link away as a link (it is never followed)
+#   - a link inside a tree that is copied is copied as a link
+# ---------------------------------------------------------------------------
+_TAK_TREE_FILE_TOOLS = ('cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install')
+_TT_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+_TT_KEEP_P = ('mode', 'ownership', 'timestamps')
+_TT_KEEP_ALL = _TT_KEEP_P + ('xattr',)
+_TT_CP_LONG = {'--archive': 'a', '--recursive': 'r', '--force': 'f', '--no-clobber': 'n',
+               '--no-dereference': 'P', '--verbose': 'v', '--no-target-directory': 'T'}
+_TT_MV_LONG = {'--force': 'f', '--no-clobber': 'n', '--verbose': 'v',
+               '--no-target-directory': 'T'}
+_TT_RM_LONG = {'--force': 'f', '--recursive': 'r', '--verbose': 'v'}
+_TT_MKDIR_LONG = {'--parents': 'p', '--verbose': 'v'}
+
+
+def _tt_inside(p):
+    """True when `p` is the TAK folder or a name below it."""
+    return p == TAK_TREE_ROOT.rstrip('/') or bool(_tak_tree_parts(p))
+
+
+def _tt_resolve(base, a, base_cwd):
+    """(normalised path, True when it is at or below the TAK folder) for the name `a`."""
+    target = a if a.startswith('/') else os.path.join(base_cwd, a)
+    p = _tak_tree_norm(target)
+    dotdot = '..' in target.split('/')
+    inside = _tt_inside(p) or (dotdot and bool(_tak_tree_parts('/' + target.lstrip('/'))))
+    if inside and dotdot:
+        raise Denied(f'{base}: ".." in a path below {TAK_TREE_ROOT}: {a}')
+    return p, inside
+
+
+def _tt_option(base, a, o, nxt):
+    """Record the option `a` in `o`. Returns how many following words it used (0 or 1),
+    or None when the option is not one this code does."""
+    long_ = a.startswith('--')
+    letters = '' if long_ else a[1:]
+    if base == 'cp':
+        if a == '--preserve':
+            o['keep'].update(_TT_KEEP_P)
+            return 0
+        if a.startswith('--preserve=') or a.startswith('--no-preserve='):
+            for v in a.split('=', 1)[1].split(','):
+                what = _TT_KEEP_ALL if v == 'all' else (v,)
+                if a.startswith('--no'):
+                    o['keep'].difference_update(what)
+                else:
+                    o['keep'].update(what)
+            return 0
+        if long_:
+            letters = _TT_CP_LONG.get(a)
+        if not letters or not set(letters) <= _CP_SHORT:
+            return None
+        for c in letters:
+            if c == 'a':
+                o['recursive'] = o['no_deref'] = True
+                o['keep'].update(_TT_KEEP_ALL)
+            elif c in 'rR':
+                o['recursive'] = True
+            elif c == 'p':
+                o['keep'].update(_TT_KEEP_P)
+            elif c in 'Pd':
+                o['no_deref'] = True
+            elif c == 'n':
+                o['no_clobber'] = True
+            elif c == 'T':
+                o['no_dir'] = True
+        return 0
+    if base == 'mv':
+        if long_:
+            letters = _TT_MV_LONG.get(a)
+        if not letters or not set(letters) <= set('fnvT'):
+            return None
+        o['no_clobber'] = o['no_clobber'] or 'n' in letters
+        o['no_dir'] = o['no_dir'] or 'T' in letters
+        return 0
+    if base == 'rm':
+        if long_:
+            letters = _TT_RM_LONG.get(a)
+        if not letters or not set(letters) <= set('frRv'):
+            return None
+        o['force'] = o['force'] or 'f' in letters
+        o['recursive'] = o['recursive'] or 'r' in letters or 'R' in letters
+        return 0
+    if base == 'mkdir':
+        if a.startswith('--mode=') or (not long_ and a.startswith('-m') and len(a) > 2):
+            v = a.split('=', 1)[1] if long_ else a[2:]
+            if not re.fullmatch(r'[0-7]{3,4}', v):
+                return None
+            o['mode'] = int(v, 8)
+            return 0
+        if long_:
+            letters = _TT_MKDIR_LONG.get(a)
+        if not letters or not set(letters) <= set('pv'):
+            return None
+        o['parents'] = o['parents'] or 'p' in letters
+        return 0
+    if base == 'rmdir':
+        if a == '--ignore-fail-on-non-empty':
+            o['ignore_non_empty'] = True
+            return 0
+        return 0 if a in ('-v', '--verbose') else None
+    if base == 'install':
+        if a == '-D':
+            o['make_parents'] = True
+            return 0
+        if a in ('-m', '-o', '-g'):
+            if nxt is None:
+                return None
+            kind, v, used = a[1], nxt, 1
+        elif not long_ and len(a) > 2 and a[1] in 'mog':
+            kind, v, used = a[1], a[2:], 0
+        else:
+            return None
+        if kind == 'm':
+            if not _INSTALL_MODE_RE.fullmatch(v):
+                return None
+            o['mode'] = int(v, 8)
+        elif kind == 'o':
+            o['owner'] = v
+        else:
+            o['group'] = v
+        return used
+    return None
+
+
+def _tt_args(base, argv):
+    """(options, names, first option not known here) of the argv of one of the tools."""
+    o = {'recursive': False, 'keep': set(), 'no_deref': False, 'no_clobber': False,
+         'no_dir': False, 'force': False, 'parents': False, 'mode': None,
+         'ignore_non_empty': False, 'make_parents': False, 'owner': None, 'group': None}
+    names, odd, plain = [], None, False
+    args = list(argv[1:])
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if plain or a == '-' or not a.startswith('-'):
+            names.append(a)
+        elif a == '--':
+            plain = True
+        else:
+            used = _tt_option(base, a, o, args[i] if i < len(args) else None)
+            if used is None:
+                odd = odd or a
+            else:
+                i += used
+    return o, names, odd
+
+
+def _tt_lstat(dfd, name):
+    """The entry `name` of the folder `dfd` itself (a link is not followed), or None."""
+    try:
+        return os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _tt_refuse_link(st, path, word):
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        raise Denied(f'{path} is a symbolic link; not {word}')
+
+
+def _tt_parent(p):
+    """(dir_fd, last name) of `p`. Below the TAK folder each name is opened without
+    following a link; elsewhere the folder is opened as the tool would open it."""
+    if _tak_tree_parts(p):
+        return _tak_tree_open_parent(p)
+    head, name = os.path.split(p)
+    return os.open(head or '/', _TT_DIR), name
+
+
+def _tt_open_dir_at(dfd, name, path):
+    """Open the folder `name` of the folder `dfd`. Denied when the name is a link."""
+    try:
+        return os.open(name, _TT_DIR | os.O_NOFOLLOW, dir_fd=dfd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+            _tt_refuse_link(_tt_lstat(dfd, name), path, 'used')
+        raise
+
+
+def _tt_probe(p, word):
+    """Denied when a folder name of `p` is a link, or (with `word`) when its last
+    name is one. Looks only; a name that is missing is left for the step to report."""
+    try:
+        dfd, name = _tak_tree_open_parent(p)
+    except OSError:
+        return
+    try:
+        if word:
+            _tt_refuse_link(_tt_lstat(dfd, name), p, word)
+    finally:
+        os.close(dfd)
+
+
+def _tt_target(p, src_name, no_dir, many):
+    """Where a copy or a move of `src_name` to `p` lands: (dir_fd, name, shown path).
+    A folder at `p` takes the name inside it, as the tools do."""
+    inside = _tt_inside(p)
+    if p == TAK_TREE_ROOT.rstrip('/'):
+        # the TAK folder itself (it may be a link, it sits in root-owned /opt)
+        if no_dir:
+            raise Denied(f'{TAK_TREE_ROOT} itself is not replaced')
+        return os.open(TAK_TREE_ROOT, _TT_DIR), src_name, p + '/' + src_name
+    dfd, name = _tt_parent(p)
+    try:
+        st = _tt_lstat(dfd, name)
+        if inside:
+            _tt_refuse_link(st, p, 'changed')
+        elif st is not None and stat.S_ISLNK(st.st_mode):
+            try:
+                st = os.stat(name, dir_fd=dfd)      # not in the TAK folder: as the tool does
+            except OSError:
+                st = None
+        if st is not None and stat.S_ISDIR(st.st_mode) and not no_dir:
+            nfd = os.open(name, _TT_DIR | (os.O_NOFOLLOW if inside else 0), dir_fd=dfd)
+            os.close(dfd)
+            dfd = nfd
+            return dfd, src_name, p + '/' + src_name
+        if many:
+            raise OSError(errno.ENOTDIR, 'Not a directory')
+        return dfd, name, p
+    except BaseException:
+        os.close(dfd)
+        raise
+
+
+def _tt_open_dst_file(dfd, name, path, mode, no_clobber, src_id):
+    """Open `name` of the folder `dfd` to copy into it. A new file gets `mode` (less
+    the umask); a file that is there is written in place, as cp does. Never through a
+    link. Returns None when the file is there and `no_clobber` is set."""
+    for _ in range(3):
+        try:
+            return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                           | os.O_CLOEXEC, mode, dir_fd=dfd)
+        except FileExistsError:
+            pass
+        if no_clobber:
+            return None
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=dfd)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.EMLINK):
+                raise Denied(f'{path} is a symbolic link; not changed') from None
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise Denied(f'{path} is not a regular file; not changed')
+            if (st.st_dev, st.st_ino) == src_id:
+                raise OSError(errno.EINVAL, 'source and destination are the same file')
+            _tak_tree_refuse_hardlink(st, path)
+            os.ftruncate(fd, 0)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    raise OSError(errno.EBUSY, 'the name keeps changing')
+
+
+def _tt_copy_data(sfd, dfd):
+    while True:
+        buf = os.read(sfd, 1 << 20)
+        if not buf:
+            return
+        _write_all(dfd, buf)
+
+
+def _tt_preserve(fd, st, keep, sfd=None):
+    """Give the open file or folder `fd` what `keep` names of the source `st`."""
+    mode = stat.S_IMODE(st.st_mode)
+    if 'ownership' in keep:
+        try:
+            os.fchown(fd, st.st_uid, st.st_gid)
+        except OSError:
+            mode &= ~0o6000
+    if 'xattr' in keep and sfd is not None and hasattr(os, 'listxattr'):
+        try:
+            for k in os.listxattr(sfd):
+                try:
+                    os.setxattr(fd, k, os.getxattr(sfd, k))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    if 'mode' in keep:
+        os.fchmod(fd, mode)
+    if 'timestamps' in keep:
+        try:
+            os.utime(fd, ns=(st.st_atime_ns, st.st_mtime_ns))
+        except (OSError, TypeError, NotImplementedError):
+            pass
+
+
+def _tt_copy_entry(sdfd, sname, spath, ddfd, dname, dpath, o, follow):
+    errs = []
+    keep = o['keep']
+    st = os.stat(sname, dir_fd=sdfd, follow_symlinks=follow)
+    if stat.S_ISLNK(st.st_mode):
+        target = os.readlink(sname, dir_fd=sdfd)
+        dst = _tt_lstat(ddfd, dname)
+        if dst is not None:
+            if o['no_clobber']:
+                return errs
+            if stat.S_ISDIR(dst.st_mode):
+                raise OSError(errno.EISDIR, 'Is a directory')
+            os.unlink(dname, dir_fd=ddfd)
+        os.symlink(target, dname, dir_fd=ddfd)
+        if 'ownership' in keep:
+            try:
+                os.chown(dname, st.st_uid, st.st_gid, dir_fd=ddfd, follow_symlinks=False)
+            except OSError:
+                pass
+        return errs
+    if stat.S_ISDIR(st.st_mode):
+        if not o['recursive']:
+            return ["cp: -r not specified; omitting directory '%s'" % spath]
+        sfd = os.open(sname, _TT_DIR | (0 if follow else os.O_NOFOLLOW), dir_fd=sdfd)
+        try:
+            sst = os.fstat(sfd)
+            ents = sorted(os.listdir(sfd))      # read before the copy is made
+            made = True
+            try:
+                os.mkdir(dname, stat.S_IMODE(sst.st_mode) | 0o700, dir_fd=ddfd)
+            except FileExistsError:
+                made = False
+            dfd = _tt_open_dir_at(ddfd, dname, dpath)
+            try:
+                dst = os.fstat(dfd)
+                if (dst.st_dev, dst.st_ino) == (sst.st_dev, sst.st_ino):
+                    raise OSError(errno.EINVAL, 'source and destination are the same folder')
+                for ent in ents:
+                    errs += _tt_copy(sfd, ent, spath + '/' + ent, dfd, ent,
+                                     dpath + '/' + ent, o)
+                if keep:
+                    _tt_preserve(dfd, sst, keep, sfd)
+                elif made and (sst.st_mode & 0o700) != 0o700:
+                    os.fchmod(dfd, stat.S_IMODE(dst.st_mode)
+                              & (stat.S_IMODE(sst.st_mode) | 0o077))
+            finally:
+                os.close(dfd)
+        finally:
+            os.close(sfd)
+        return errs
+    if not stat.S_ISREG(st.st_mode):
+        return ["cp: '%s' is not a file, a folder or a link; not copied" % spath]
+    sfd = os.open(sname, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
+                  | (0 if follow else os.O_NOFOLLOW), dir_fd=sdfd)
+    try:
+        sst = os.fstat(sfd)
+        if not stat.S_ISREG(sst.st_mode):
+            return ["cp: '%s' is not a file, a folder or a link; not copied" % spath]
+        dfd = _tt_open_dst_file(ddfd, dname, dpath, stat.S_IMODE(sst.st_mode) & 0o777,
+                                o['no_clobber'], (sst.st_dev, sst.st_ino))
+        if dfd is None:
+            return errs
+        try:
+            _tt_copy_data(sfd, dfd)
+            if keep:
+                _tt_preserve(dfd, sst, keep, sfd)
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(sfd)
+    return errs
+
+
+def _tt_copy(sdfd, sname, spath, ddfd, dname, dpath, o, follow=False):
+    """Copy the entry `sname` of the folder `sdfd` to `dname` of the folder `ddfd`.
+    A link in the source is copied as a link and is never read through (`follow` is
+    for a named source outside the TAK folder only). Returns the messages of the
+    entries that failed."""
+    try:
+        return _tt_copy_entry(sdfd, sname, spath, ddfd, dname, dpath, o, follow)
+    except OSError as e:
+        return ["cp: cannot copy '%s' to '%s': %s" % (spath, dpath, e.strerror or e)]
+
+
+def _tt_remove(dfd, name, path, recursive, tool='rm'):
+    """Remove the entry `name` of the folder `dfd`. A link is removed as a link. A
+    folder is emptied through its own open handle, so nothing outside it is reached."""
+    errs = []
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if not stat.S_ISDIR(st.st_mode):
+            os.unlink(name, dir_fd=dfd)
+            return errs
+        if not recursive:
+            return ["%s: cannot remove '%s': Is a directory" % (tool, path)]
+        fd = os.open(name, _TT_DIR | os.O_NOFOLLOW, dir_fd=dfd)
+        try:
+            for ent in os.listdir(fd):
+                errs += _tt_remove(fd, ent, path + '/' + ent, True, tool)
+        finally:
+            os.close(fd)
+        os.rmdir(name, dir_fd=dfd)
+    except OSError as e:
+        errs.append("%s: cannot remove '%s': %s" % (tool, path, e.strerror or e))
+    return errs
+
+
+def _tt_mkdirs(p, mode=None):
+    """mkdir -p for `p` below the TAK folder. Denied when a name on the way is a link."""
+    parts = _tak_tree_parts(p)
+    os.makedirs(TAK_TREE_ROOT, exist_ok=True)
+    fd = os.open(TAK_TREE_ROOT, _TT_DIR)
+    try:
+        at = TAK_TREE_ROOT.rstrip('/')
+        for i, comp in enumerate(parts):
+            at += '/' + comp
+            made = True
+            try:
+                os.mkdir(comp, 0o777, dir_fd=fd)
+            except FileExistsError:
+                made = False
+            nfd = _tt_open_dir_at(fd, comp, at)
+            os.close(fd)
+            fd = nfd
+            if made and mode is not None and i == len(parts) - 1:
+                os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _tt_do_rm(ops, o):
+    errs = []
+    for p, _ in ops:
+        try:
+            dfd, name = _tt_parent(p)
+        except OSError as e:
+            if not (o['force'] and e.errno in (errno.ENOENT, errno.ENOTDIR)):
+                errs.append("rm: cannot remove '%s': %s" % (p, e.strerror or e))
+            continue
+        try:
+            if _tt_lstat(dfd, name) is None:
+                if not o['force']:
+                    errs.append("rm: cannot remove '%s': No such file or directory" % p)
+                continue
+            errs += _tt_remove(dfd, name, p, o['recursive'])
+        finally:
+            os.close(dfd)
+    return errs
+
+
+def _tt_do_mkdir(ops, o):
+    errs = []
+    for p, _ in ops:
+        try:
+            if not _tak_tree_parts(p):
+                there = os.path.isdir(p)
+                if o['parents']:
+                    os.makedirs(p, exist_ok=True)
+                else:
+                    os.mkdir(p)
+                if o['mode'] is not None and not there:
+                    os.chmod(p, o['mode'])
+            elif o['parents']:
+                _tt_mkdirs(p, o['mode'])
+            else:
+                dfd, name = _tak_tree_open_parent(p)
+                try:
+                    os.mkdir(name, 0o777, dir_fd=dfd)
+                    if o['mode'] is not None:
+                        fd = _tt_open_dir_at(dfd, name, p)
+                        try:
+                            os.fchmod(fd, o['mode'])
+                        finally:
+                            os.close(fd)
+                finally:
+                    os.close(dfd)
+        except OSError as e:
+            errs.append("mkdir: cannot create directory '%s': %s" % (p, e.strerror or e))
+    return errs
+
+
+def _tt_do_rmdir(ops, o):
+    errs = []
+    for p, _ in ops:
+        try:
+            dfd, name = _tt_parent(p)
+            try:
+                os.rmdir(name, dir_fd=dfd)
+            finally:
+                os.close(dfd)
+        except OSError as e:
+            if o['ignore_non_empty'] and e.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                continue
+            errs.append("rmdir: failed to remove '%s': %s" % (p, e.strerror or e))
+    return errs
+
+
+def _tt_do_cp(ops, o):
+    errs = []
+    dp = ops[-1][0]
+    many = len(ops) > 2
+    for sp, _ in ops[:-1]:
+        below = bool(_tak_tree_parts(sp))
+        try:
+            sdfd, sname = _tt_parent(sp)
+        except OSError as e:
+            errs.append("cp: cannot stat '%s': %s" % (sp, e.strerror or e))
+            continue
+        try:
+            if below:
+                _tt_refuse_link(_tt_lstat(sdfd, sname), sp, 'copied')
+            try:
+                ddfd, dname, shown = _tt_target(dp, sname, o['no_dir'], many)
+            except OSError as e:
+                errs.append("cp: cannot create '%s': %s" % (dp, e.strerror or e))
+                continue
+            try:
+                _tt_refuse_link(_tt_lstat(ddfd, dname), shown, 'changed')
+                follow = not below and not (o['recursive'] or o['no_deref'])
+                errs += _tt_copy(sdfd, sname, sp, ddfd, dname, shown, o, follow)
+            finally:
+                os.close(ddfd)
+        finally:
+            os.close(sdfd)
+    return errs
+
+
+def _tt_install_one(sp, dp, o, uid, gid, many):
+    below = bool(_tak_tree_parts(sp))
+    sdfd, sname = _tt_parent(sp)
+    try:
+        if below:
+            _tt_refuse_link(_tt_lstat(sdfd, sname), sp, 'copied')
+        sfd = os.open(sname, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
+                      | (os.O_NOFOLLOW if below else 0), dir_fd=sdfd)
+    finally:
+        os.close(sdfd)
+    try:
+        if not stat.S_ISREG(os.fstat(sfd).st_mode):
+            raise OSError(errno.EINVAL, 'not a regular file')
+        ddfd, dname, shown = _tt_target(dp, sname, False, many)
+        try:
+            dst = _tt_lstat(ddfd, dname)
+            _tt_refuse_link(dst, shown, 'changed')
+            if dst is not None and stat.S_ISDIR(dst.st_mode):
+                raise OSError(errno.EISDIR, 'Is a directory')
+            # a new file under a name nobody can know, then one rename onto the name
+            tmp = '.%s.tmp-%s' % (dname[:60], os.urandom(8).hex())
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, 0o600, dir_fd=ddfd)
+            try:
+                try:
+                    _tt_copy_data(sfd, fd)
+                    if uid != -1 or gid != -1:
+                        os.fchown(fd, uid, gid)
+                    os.fchmod(fd, 0o755 if o['mode'] is None else o['mode'])
+                finally:
+                    os.close(fd)
+                os.rename(tmp, dname, src_dir_fd=ddfd, dst_dir_fd=ddfd)
+            except BaseException:
+                try:
+                    os.unlink(tmp, dir_fd=ddfd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(ddfd)
+    finally:
+        os.close(sfd)
+
+
+def _tt_do_install(ops, o):
+    dp = ops[-1][0]
+    uid = gid = -1
+    try:
+        if o['owner'] is not None:
+            uid = int(o['owner']) if o['owner'].isdigit() else pwd.getpwnam(o['owner']).pw_uid
+        if o['group'] is not None:
+            gid = int(o['group']) if o['group'].isdigit() else grp.getgrnam(o['group']).gr_gid
+    except KeyError:
+        return ['install: invalid user or group: %s:%s' % (o['owner'] or '', o['group'] or '')]
+    errs = []
+    for sp, _ in ops[:-1]:
+        try:
+            parent = os.path.dirname(dp)
+            if o['make_parents'] and _tak_tree_parts(parent):
+                _tt_mkdirs(parent)
+            _tt_install_one(sp, dp, o, uid, gid, len(ops) > 2)
+        except OSError as e:
+            errs.append("install: cannot install '%s' to '%s': %s" % (sp, dp, e.strerror or e))
+    return errs
+
+
+def _tt_move_across(sdfd, sname, sp, ddfd, dname, shown, o):
+    """A move to a different filesystem: a full copy under a name nobody can know,
+    one rename onto the name, then the source is removed."""
+    tmp = '.%s.mv-%s' % (dname[:60], os.urandom(8).hex())
+    errs = _tt_copy(sdfd, sname, sp, ddfd, tmp, shown, o)
+    if not errs:
+        try:
+            os.rename(tmp, dname, src_dir_fd=ddfd, dst_dir_fd=ddfd)
+        except OSError as e:
+            errs.append("mv: cannot move '%s' to '%s': %s" % (sp, shown, e.strerror or e))
+    if errs:
+        _tt_remove(ddfd, tmp, shown, True, 'mv')
+        return errs
+    return _tt_remove(sdfd, sname, sp, True, 'mv')
+
+
+def _tt_do_mv(ops, o):
+    errs = []
+    dp = ops[-1][0]
+    full = dict(o, recursive=True, keep=set(_TT_KEEP_ALL), no_clobber=False)
+    for sp, _ in ops[:-1]:
+        try:
+            sdfd, sname = _tt_parent(sp)
+            try:
+                sst = os.stat(sname, dir_fd=sdfd, follow_symlinks=False)
+                if _tak_tree_parts(sp):
+                    _tt_refuse_link(sst, sp, 'moved')
+                ddfd, dname, shown = _tt_target(dp, sname, o['no_dir'], len(ops) > 2)
+                try:
+                    dst = _tt_lstat(ddfd, dname)
+                    if _tt_inside(dp):
+                        _tt_refuse_link(dst, shown, 'changed')
+                    if dst is not None and o['no_clobber']:
+                        continue
+                    try:
+                        os.rename(sname, dname, src_dir_fd=sdfd, dst_dir_fd=ddfd)
+                    except OSError as e:
+                        if e.errno != errno.EXDEV:
+                            raise
+                        errs += _tt_move_across(sdfd, sname, sp, ddfd, dname, shown, full)
+                finally:
+                    os.close(ddfd)
+            finally:
+                os.close(sdfd)
+        except OSError as e:
+            errs.append("mv: cannot move '%s' to '%s': %s" % (sp, dp, e.strerror or e))
+    return errs
+
+
+def _tak_tree_file_step(base, argv, cwd):
+    """Do a cp, mv, rm, mkdir, rmdir or install that names the TAK folder or a path
+    below it. Returns the exec response, or None when the command is not such a one
+    (the caller then runs the tool as it is): cp and install when the name copied to
+    is there, the other tools when one of the names is.
+
+    Each link is looked for before the first change, so a refused command changes
+    nothing. The steps open each name again without following a link, so a name that
+    changes after the look is not followed."""
+    if any(not isinstance(a, str) for a in argv[1:]):
+        return None
+    base_cwd = cwd if (cwd and isinstance(cwd, str) and cwd.startswith('/')) else '/'
+    o, names, odd = _tt_args(base, argv)
+    ops = [_tt_resolve(base, a, base_cwd) for a in names]
+    if base in ('cp', 'install', 'mv'):
+        if base == 'mv':
+            mine = any(inside for _, inside in ops)
+        else:
+            mine = bool(ops) and ops[-1][1]
+        if mine and len(ops) < 2 and odd is None:
+            raise Denied(f'{base}: 2 names are needed for a path below {TAK_TREE_ROOT}')
+    else:
+        mine = any(_tak_tree_parts(p) for p, _ in ops)
+    if not mine:
+        return None
+    if odd is not None:
+        raise Denied(f'{base}: option not allowed for a path below {TAK_TREE_ROOT}: {odd}')
+    last = len(ops) - 1
+    for i, (p, _) in enumerate(ops):
+        if not _tak_tree_parts(p):
+            continue
+        if base in ('cp', 'install'):
+            word = 'changed' if i == last else 'copied'
+        elif base == 'mv':
+            word = 'changed' if i == last else 'moved'
+        elif base == 'mkdir':
+            word = 'used'
+        else:
+            word = None             # rm, rmdir: the name itself goes, it is not followed
+        _tt_probe(p, word)
+    errs = {'cp': _tt_do_cp, 'mv': _tt_do_mv, 'rm': _tt_do_rm, 'mkdir': _tt_do_mkdir,
+            'rmdir': _tt_do_rmdir, 'install': _tt_do_install}[base](ops, o)
+    text = ''.join(e + '\n' for e in errs).encode('utf-8', 'replace')
+    return {'ok': True, 'returncode': 1 if errs else 0, 'stdout_b64': '',
+            'stderr_b64': base64.b64encode(text).decode('ascii')}
+
+
 def _tak_tree_exec(argv, cwd, input_bytes, timeout, env):
     """Run a chown, chmod or tee that names a path below TAK_TREE_ROOT so that no
     name there is resolved through a link. Returns the exec response, or None when
@@ -4797,8 +5490,12 @@ def _tak_tree_exec(argv, cwd, input_bytes, timeout, env):
     chmod: the operand is opened without following a link and passed as that open
            file; a link is refused (chmod has no option for links on every version).
     tee:   done here with the same write as the `write` op.
+    cp, mv, rm, mkdir, rmdir, install (ops #2605): done here by _tak_tree_file_step,
+           on opened folders; a link at a name it would use is refused.
     An operand that is missing gets the tool's own message and exit status 1."""
     base = os.path.basename(str(argv[0]))
+    if base in _TAK_TREE_FILE_TOOLS:
+        return _tak_tree_file_step(base, argv, cwd)
     if base not in ('chown', 'chmod', 'tee'):
         return None
     ops = _tak_tree_operands(base, argv, cwd)
@@ -13249,8 +13946,8 @@ def _print_selftest(results):
 
 def cli_tak_tree(args):
     """`takwerx_broker.py tak-tree -- <argv...>` (ops #2545). A console that runs as
-    root has no daemon to send its chown, chmod and tee to, so _sudo_wrap runs those
-    through this command. It takes the same step as the daemon's `exec` op: a name
+    root has no daemon to send its chown, chmod and tee to (and, from ops #2605, its
+    cp, mv, rm, mkdir, rmdir and install), so _sudo_wrap runs those through this command. It takes the same step as the daemon's `exec` op: a name
     below TAK_TREE_ROOT is never resolved through a symbolic link, and a link there
     is refused (exit 126, the `exec` exit for a DENIED). Any other argv runs as it is.
     Root only: it runs the command with this process's own rights."""
