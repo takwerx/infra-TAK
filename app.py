@@ -98228,7 +98228,8 @@ _ak_dir_watch = {'snap': None, 'pending': set(), 'last_refresh': 0.0, 'confirmed
 def _ak_directory_snapshot():
     """{username: frozenset of its tak_ group names without the prefix} for every active
     Authentik user, read from Authentik's database (one query, no API, no LDAP). None when
-    Authentik's database can't be read (no Authentik on this box, container down)."""
+    Authentik's database can't be read (no Authentik, container down, the second server
+    unreachable). Authentik on a second server (ops #2559): the read runs there over SSH."""
     # One JSON object, so no character in a user or group name can split a row.
     sql = ("SELECT coalesce(json_object_agg(username, groups), '{}') FROM ("
            "SELECT u.username, coalesce(json_agg(g.name) FILTER (WHERE g.name LIKE 'tak\\_%'), '[]') AS groups "
@@ -98236,17 +98237,33 @@ def _ak_directory_snapshot():
            "LEFT JOIN authentik_core_user_groups ug ON ug.user_id = u.id "
            "LEFT JOIN authentik_core_group g ON g.group_uuid = ug.group_id "
            "WHERE u.is_active GROUP BY u.username) d;")
+    ak_cfg = _remote_authentik_cfg()
+    if ak_cfg:
+        # ops #2559: Authentik on a SECOND server has no authentik-postgresql-1 on this box, so the
+        # local read below always failed and the watch never saw a new user: the outpost kept its
+        # old copy for up to 5 minutes. Read the same query on the Authentik host.
+        _pg = ' '.join(shlex.quote(a) for a in ('docker', 'exec', 'authentik-postgresql-1', 'psql', '-U', 'authentik',
+                                                '-d', 'authentik', '-tA', '-c', sql))
+        try:
+            ok, out = _module_run_root(ak_cfg, _pg, timeout=15)
+        except Exception:
+            return None
+        if not ok:
+            return None
+        text = ((out or '').strip().splitlines() or [''])[-1].strip() or '{}'
+    else:
+        try:
+            r = subprocess.run(_sudo_wrap(['docker', 'exec', 'authentik-postgresql-1', 'psql', '-U', 'authentik',
+                                           '-d', 'authentik', '-tA', '-c', sql]),
+                               capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+                               env=_broker_env_for(15))
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        text = (r.stdout or '').strip() or '{}'
     try:
-        r = subprocess.run(_sudo_wrap(['docker', 'exec', 'authentik-postgresql-1', 'psql', '-U', 'authentik',
-                                       '-d', 'authentik', '-tA', '-c', sql]),
-                           capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
-                           env=_broker_env_for(15))
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-        return None
-    if r.returncode != 0:
-        return None
-    try:
-        data = json.loads((r.stdout or '').strip() or '{}')
+        data = json.loads(text)
     except ValueError:
         return None
     if not isinstance(data, dict):
