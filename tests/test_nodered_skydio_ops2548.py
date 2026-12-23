@@ -915,6 +915,11 @@ def _dryrun(tmp_path, extra_env=None, dests=None):
     return subprocess.run(['bash', str(script), 'dryrun'], capture_output=True, text=True, env=env, timeout=60)
 
 
+def _names_host(text, host):
+    """True when `host` appears in `text` as a whole host name (not inside a longer one)."""
+    return re.search(r'(?<![\w.])' + re.escape(host) + r'(?![\w-])', text) is not None
+
+
 def test_egress_script_is_valid_bash():
     r = subprocess.run(['bash', '-n', str(EGRESS)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
@@ -926,9 +931,9 @@ def test_egress_allows_the_skydio_hosts_on_443_and_322(tmp_path):
     r = _dryrun(tmp_path)
     out = r.stdout + r.stderr
     assert r.returncode == 0, out
-    assert 'api.skydio.com' in out and 'stream.skydio.com' in out, out
-    api_rules = [ln for ln in out.splitlines() if 'api.skydio.com' in ln and 'iptables' in ln]
-    stream_rules = [ln for ln in out.splitlines() if 'stream.skydio.com' in ln and 'iptables' in ln]
+    assert _names_host(out, 'api.skydio.com') and _names_host(out, 'stream.skydio.com'), out
+    api_rules = [ln for ln in out.splitlines() if _names_host(ln, 'api.skydio.com') and 'iptables' in ln]
+    stream_rules = [ln for ln in out.splitlines() if _names_host(ln, 'stream.skydio.com') and 'iptables' in ln]
     assert api_rules and all('443' in ln for ln in api_rules)
     assert stream_rules and any('322' in ln for ln in stream_rules) and any('443' in ln for ln in stream_rules)
     assert not any('322' in ln for ln in api_rules), 'port 322 is for the stream host only'
@@ -938,7 +943,7 @@ def test_egress_skydio_can_be_left_out(tmp_path):
     r = _dryrun(tmp_path, {'NODERED_EGRESS_NO_SKYDIO': '1'}, dests=['example.org'])
     out = r.stdout + r.stderr
     assert r.returncode == 0, out
-    assert 'example.org' in out or '93.184.216.34' in out
+    assert _names_host(out, 'example.org') or '93.184.216.34' in out
     assert 'skydio' not in out.lower()
 
 
