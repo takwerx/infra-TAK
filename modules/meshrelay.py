@@ -434,12 +434,32 @@ ENROLL_MATCHER = '@meshrelay_enroll'
 ENROLL_PATHS = ('/enroll', '/enroll/*')
 
 
+# The /enroll page loads two files from the server's root: /style.css and /logo.png (self_enroll.go
+# writes <link href="/style.css"> and <img src="/logo.png">). A phone user has no session yet, so
+# without these two the page shows with no styles and no logo (ops #2317). The MeshRelay server
+# already serves both to anyone (its own public-path list in web.go names /style.css and /logo.png;
+# its login page uses them), so opening them here shows nothing new. Exact paths, GET and HEAD
+# only, no wildcard: /style.css/../app.js is cleaned to /app.js before matching and stays behind
+# forward_auth. The matcher is case-insensitive like ENROLL_MATCHER; the server's file server is
+# case-sensitive and 404s /STYLE.CSS.
+ENROLL_ASSETS_MATCHER = '@meshrelay_enroll_assets'
+ENROLL_ASSET_PATHS = ('/style.css', '/logo.png')
+
+
 def _enroll_lines():
     return ["        # MeshRelay self-service phone setup: the page signs people in itself",
             f"        {ENROLL_MATCHER} {{",
             f"            path {' '.join(ENROLL_PATHS)}",
             "        }",
             f"        handle {ENROLL_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }",
+            "        # the two files that page loads from the site root (styles and logo)",
+            f"        {ENROLL_ASSETS_MATCHER} {{",
+            "            method GET HEAD",
+            f"            path {' '.join(ENROLL_ASSET_PATHS)}",
+            "        }",
+            f"        handle {ENROLL_ASSETS_MATCHER} {{",
             f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
             "        }"]
 
@@ -478,7 +498,8 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
     writes its own (ops #1082, #1108).
 
     `enroll` (enroll_page_ok(), from the caller): the installed MeshRelay has the self-service
-    phone setup page, so /enroll and /enroll/* skip forward_auth (see ENROLL_PATHS), and so does
+    phone setup page, so /enroll and /enroll/* skip forward_auth (see ENROLL_PATHS), and so do
+    GET /style.css and GET /logo.png, the two files that page loads (ENROLL_ASSET_PATHS), and
     GET /api/oidc/callback, where that page's sign-in comes back (OIDC_CALLBACK_MATCHER). Only with
     Authentik; without it the host stays a 503."""
     lines.append("# MeshRelay PTT server dashboard (ops #973)")

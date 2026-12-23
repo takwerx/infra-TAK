@@ -37,6 +37,8 @@ import types
 
 import pytest
 
+from tak59_stubs import merge_tak59
+
 flask = pytest.importorskip('flask')
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -61,6 +63,7 @@ def _assign(name):
 def _load(ns, funcs, globs=(), optional=()):
     """`optional` names are helpers this change adds: when one is missing (the base branch) the
     test still runs, and fails on what the code DOES, not on a missing name."""
+    merge_tak59(ns)          # 10.5.0 T1/T2 helpers
     for g in globs:
         try:
             exec(compile(_assign(g), 'app.py', 'exec'), ns)

@@ -401,6 +401,11 @@ EXEC_ALLOW = {
 # the `-o`/`--setopt` hook-command vector) is denied.
 PKGMGR_SUBCMDS = {
     'install', 'remove', 'purge', 'reinstall', 'autoremove', 'erase',
+    # ops #1924: `dnf downgrade -y <older takserver .rpm>` is the RHEL 5.9 Roll back
+    # (_tak59_install_older_package). Same class as `install`: it is also in
+    # _PKG_INSTALL_SUBS, so a local .rpm is staged and signature-checked as root and a
+    # URL must be on the allow-list. Without it an enforcing broker refuses Roll back.
+    'downgrade',
     'update', 'upgrade', 'makecache', 'clean', 'list', 'info', 'check-update',
     'module', 'group', 'mark',
     # `dnf copr enable @caddy/caddy` — enables a COPR repo (RHEL caddy install
@@ -542,7 +547,7 @@ PATH_ALLOW_READONLY = (
 PATH_ALLOW_EXACT = (
     '/etc/fstab',
     '/etc/sysctl.conf',        # vm.overcommit_memory persistence (Redis BGSAVE fix)
-    '/etc/modprobe.d/99-infra-tak-hardened.conf',   # ops #1103 W8: nine `install NAME /bin/true`
+    '/etc/modprobe.d/99-infra-tak-hardened.conf',   # ops #1103 W8, #2412: ten `install NAME COMMAND`
                                                     # lines and nothing else (_check_modprobe_write)
     '/etc/docker/daemon.json',
     '/swapfile',
@@ -623,7 +628,8 @@ PATH_DENY_EXACT |= {ROOT_CODE_DIR, ROOT_CONF_DIR, '/var/lib/takwerx-broker'}
 # ops #1103 wave 2: the sshd drop-in the access_harden op writes (the console must not rewrite
 # it after the check, or add a key to it) and the sudo log (sudo opens it as root: a link or a
 # file the console planted there must not be followed).
-PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log'}
+PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log',
+                    '/etc/cron.allow', '/etc/at.allow'}   # wave 3: who may use crontab and at
 
 # ops #645 W0: single files root executes or sources (same reason as above).
 PATH_DENY_EXACT |= {
@@ -1282,12 +1288,19 @@ def _check_unit_write(path, content, mode):
 
 # ops #1103 W8: modprobe reads /etc/modprobe.d as root, and an `install NAME COMMAND` line
 # RUNS the command as root the next time something loads NAME. So the console may write exactly
-# one file there, and every line in it is either a comment or `install NAME /bin/true` for a
-# module on this list (file systems and protocols nothing of ours uses). Nothing else.
+# one file there, and every line in it is either a comment or `install NAME COMMAND` for a
+# module on this list (file systems and protocols nothing of ours uses), with the one command
+# that module is listed with. Nothing else.
+# ops #2412: `tls` (kernel TLS, CVE-2026-145930 "Dirty Wrap") joins with `/bin/false`, so that
+# `modprobe tls` exits non-zero. The nine old modules keep `/bin/true`. A dict, not a pattern
+# that takes either command for any module: a module can never get a command it is not listed with.
 MODPROBE_HARDEN_PATH = '/etc/modprobe.d/99-infra-tak-hardened.conf'
-MODPROBE_HARDEN_MODULES = frozenset({
-    'cramfs', 'freevxfs', 'hfs', 'hfsplus', 'jffs2', 'dccp', 'sctp', 'rds', 'tipc'})
-_MODPROBE_HARDEN_LINE_RE = re.compile(r'^install ([a-z0-9_]+) /bin/true$')
+MODPROBE_HARDEN_CMD = {
+    'cramfs': '/bin/true', 'freevxfs': '/bin/true', 'hfs': '/bin/true', 'hfsplus': '/bin/true',
+    'jffs2': '/bin/true', 'dccp': '/bin/true', 'sctp': '/bin/true', 'rds': '/bin/true',
+    'tipc': '/bin/true', 'tls': '/bin/false'}
+MODPROBE_HARDEN_MODULES = frozenset(MODPROBE_HARDEN_CMD)
+_MODPROBE_HARDEN_LINE_RE = re.compile(r'^install ([a-z0-9_]+) (/bin/true|/bin/false)$')
 
 
 def _check_modprobe_write(content):
@@ -1299,8 +1312,8 @@ def _check_modprobe_write(content):
         if not t or t.startswith('#'):
             continue
         m = _MODPROBE_HARDEN_LINE_RE.fullmatch(ln)
-        if not m or m.group(1) not in MODPROBE_HARDEN_MODULES:
-            raise Denied('modprobe: only `install NAME /bin/true` for the hardening list: %r' % t[:60])
+        if not m or MODPROBE_HARDEN_CMD.get(m.group(1)) != m.group(2):
+            raise Denied('modprobe: only `install NAME COMMAND` as the hardening list has it: %r' % t[:60])
 
 
 def _check_validated_write(req):
@@ -2880,7 +2893,7 @@ _PKG_URL_PREFIXES = (
 )
 
 # ops #645 W0 part 2 — package-manager options, repos and local package files.
-_PKG_INSTALL_SUBS = ('install', 'reinstall', 'upgrade', 'localinstall')
+_PKG_INSTALL_SUBS = ('install', 'reinstall', 'upgrade', 'localinstall', 'downgrade')
 # Options the console uses (static scan of app.py/modules + test6/test12 audit logs),
 # plus harmless output/answer switches. Everything else is refused, above all
 # -c/--config, --installroot, --repofrompath, --nogpgcheck, --allow-unauthenticated,
@@ -4937,6 +4950,118 @@ def _do_tak58_upgrade_db(req):
     return _do_tak58_script(req, _TAK58_UPGRADE_DB, 'tak58_upgrade_db')
 
 
+# ── TAK Server Java default (infra-TAK 10.5.0 T1) ───────────────────────────
+# TAK Server 5.9 needs Java 25. Its package scripts, db scripts and SchemaManager run a BARE
+# `java`, so the box-wide `java` alternative must already point at Java 25 when the package
+# installs; with Java 17 as the default the schema step dies (class file version 69) and the
+# installer still prints "Database updated" (ops #1816). Rolling back to 5.8 sets it to 17.
+#
+# The grant is narrow on purpose. A generic `update-alternatives --set java <path>` would let
+# anything that reaches the console point the system java at any file, so it stays off
+# EXEC_ALLOW. This op takes ONE field, a major version from a fixed set, and the broker picks
+# the path itself:
+#   * only a path ALREADY REGISTERED as a `java` alternative by the distro's packages,
+#   * only the distro OpenJDK layout /usr/lib/jvm/java-<major>-openjdk*/bin/java,
+#   * the resolved file must be root-owned, not group/world-writable, a regular file, and
+#     under /usr/lib/jvm/,
+#   * and it must report that major in `java -version` before it is made the default.
+_TAK_JAVA_MAJORS = (17, 25)
+_JVM_ROOT = '/usr/lib/jvm/'
+
+
+def _tak_java_family():
+    return 'debian' if os.path.exists('/etc/debian_version') else 'rhel'
+
+
+def _tak_java_registered():
+    """Paths registered as `java` alternatives on this box (read-only query)."""
+    if _tak_java_family() == 'debian':
+        tool = shutil.which('update-alternatives', path=BROKER_TRUSTED_PATH)
+        argv = [tool, '--list', 'java'] if tool else None
+    else:
+        tool = shutil.which('alternatives', path=BROKER_TRUSTED_PATH)
+        argv = [tool, '--display', 'java'] if tool else None
+    if not argv:
+        return []
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    except Exception:
+        return []
+    out = []
+    for line in (r.stdout or '').splitlines():
+        tok = line.strip().split(' ', 1)[0] if line.strip().startswith('/') else ''
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _tak_java_major_of(jbin):
+    try:
+        r = subprocess.run([jbin, '-version'], capture_output=True, text=True, timeout=30,
+                           env={'PATH': BROKER_TRUSTED_PATH})
+    except Exception:
+        return None
+    m = re.search(r'version "(\d+)', (r.stderr or '') + (r.stdout or ''))
+    return int(m.group(1)) if m else None
+
+
+def _tak_java_pick(major):
+    """The registered distro OpenJDK `java` for this major that is safe to make the default,
+    or (None, why)."""
+    pat = re.compile(r'^/usr/lib/jvm/java-%d-openjdk[^/]*/(?:jre/)?bin/java$' % major)
+    why = f'no Java {major} is registered as a java alternative (is its package installed?)'
+    for path in _tak_java_registered():
+        if not pat.match(path):
+            continue
+        real = os.path.realpath(path)
+        if not real.startswith(_JVM_ROOT):
+            why = f'{path} resolves outside {_JVM_ROOT}'
+            continue
+        try:
+            st = os.lstat(real)
+        except OSError:
+            why = f'{path} does not exist'
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            why = f'{real} is not a root-owned, non-writable regular file'
+            continue
+        if _tak_java_major_of(real) != major:
+            why = f'{real} does not report Java {major}'
+            continue
+        return path, ''
+    return None, why
+
+
+def _check_tak_java_default(req):
+    extra = set(req) - {'op', 'major', 'timeout'}
+    if extra:
+        raise Denied('tak_java_default: unexpected fields: ' + ', '.join(sorted(extra)))
+    major = req.get('major')
+    if isinstance(major, bool) or not isinstance(major, int) or major not in _TAK_JAVA_MAJORS:
+        raise Denied(f'tak_java_default: major must be one of {_TAK_JAVA_MAJORS}: {major!r}')
+    return True
+
+
+def _do_tak_java_default(req):
+    _check_tak_java_default(req)
+    major = req['major']
+    path, why = _tak_java_pick(major)
+    if not path:
+        return {'ok': False, 'error': why}
+    tool = shutil.which('update-alternatives' if _tak_java_family() == 'debian' else 'alternatives',
+                        path=BROKER_TRUSTED_PATH)
+    if not tool:
+        return {'ok': False, 'error': 'alternatives tool not found on trusted PATH'}
+    try:
+        r = subprocess.run([tool, '--set', 'java', path], capture_output=True, text=True, timeout=60)
+    except Exception as e:
+        return {'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}
+    if r.returncode != 0:
+        return {'ok': False, 'error': ((r.stderr or r.stdout) or '').strip()[:300],
+                'returncode': r.returncode}
+    return {'ok': True, 'path': path, 'returncode': 0}
+
+
 def _do_tak58_setup_db(req):
     return _do_tak58_script(req, _TAK58_SETUP_DB, 'tak58_setup_db')
 
@@ -6893,6 +7018,38 @@ def _do_caddy_reload(req):
             **({} if r.returncode == 0 else {'error': out or f'rc={r.returncode}'})}
 
 
+# ops #2412: the kernel TLS module (`tls`, CVE-2026-145930 "Dirty Wrap") loads by itself on Ubuntu
+# 22.04 at the first TLS client call, so it is already loaded when Hardened writes the modprobe
+# file, and the file only stops later loads. This op takes it out of the running kernel. FIXED:
+# the argv is exactly `modprobe -r tls`. The request carries no module name, no flag, no path and
+# no text, so a hacked console cannot unload any other module. modprobe is the root-owned one, run
+# with the trusted PATH and a clean environment. It fails (and nothing else happens) when the module
+# is in use; the console then asks for a restart.
+UNLOAD_TLS_ARGV_TAIL = ('-r', 'tls')
+
+
+def _check_unload_tls(req):
+    if set(req) - {'op'}:
+        raise Denied('unload_tls: takes no fields')
+
+
+def _do_unload_tls(req):
+    modprobe = _sudoers_safe_binaries('modprobe')
+    if not modprobe:
+        return {'ok': False, 'error': 'no root-owned modprobe on this server'}
+    argv = [modprobe[0], *UNLOAD_TLS_ARGV_TAIL]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30, cwd='/',
+                           env={'PATH': BROKER_TRUSTED_PATH, 'LANG': 'C'})
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'error': 'modprobe -r tls did not return in 30s'}
+    except OSError as e:
+        return {'ok': False, 'error': f'modprobe -r tls could not be run: {e}'}
+    out = ((r.stdout or '') + (r.stderr or '')).strip()[-300:]
+    return {'ok': r.returncode == 0, 'rc': r.returncode,
+            **({} if r.returncode == 0 else {'error': out or f'rc={r.returncode}'})}
+
+
 # ── Wazuh agent (ops #1421; Security review ops #1422, conditions C1 to C12) ──
 # ONE op, fixed actions, no generic exec. The console never sends config text: this
 # file builds ossec.conf from a fixed template and validated fields, so a hacked
@@ -7823,6 +7980,20 @@ ACCESS_SUDO_LINES = (
 ACCESS_SUDO_LINES_RS = tuple(ln for ln in ACCESS_SUDO_LINES if not ln.startswith('Defaults logfile'))
 ACCESS_CRON = (('/etc/cron.d', 0o700), ('/etc/cron.daily', 0o700), ('/etc/cron.hourly', 0o700),
                ('/etc/cron.monthly', 0o700), ('/etc/cron.weekly', 0o700), ('/etc/crontab', 0o600))
+# ops #1103 wave 3: who may use `crontab` and `at` (CIS 5.1.x cron.allow and at.allow, STIG). Written
+# once, when Hardened turns on, with root, the console user and every user that already has a
+# crontab (or an `at` job) at that moment, so no existing job and no existing user is cut off. A
+# user without one is refused afterwards: that is the control. A file the operator made first is
+# never changed and never removed. System cron (/etc/cron.d, /etc/crontab) ignores these files.
+ACCESS_CRON_ALLOW = '/etc/cron.allow'
+ACCESS_AT_ALLOW = '/etc/at.allow'
+ACCESS_ALLOW_MARK = '# Written by infra-TAK (ops #1103, Hardened posture).'
+# Debian and Ubuntu keep crontabs in /var/spool/cron/crontabs and `at` jobs in /var/spool/cron/atjobs;
+# RHEL family in /var/spool/cron and /var/spool/at. Directories inside a spool are skipped.
+ACCESS_CRON_SPOOLS = ('/var/spool/cron/crontabs', '/var/spool/cron')
+ACCESS_AT_SPOOLS = ('/var/spool/cron/atjobs', '/var/spool/at')
+ACCESS_ALLOW_USERS = ('root', BROKER_USER)
+_ACCESS_USER_RE = re.compile(r'[a-z_][a-z0-9_.-]{0,31}\$?')
 _ACCESS_LOCK = threading.Lock()
 ACCESS_OWNER_UID = 0          # only files root owns are touched (a test sets its own uid)
 ACCESS_PROBE_WAIT = 15.0
@@ -7895,6 +8066,8 @@ def _access_state_load():
         clean[group] = out
     sk = d.get('skipped')
     clean['skipped'] = [x for x in sk if x in ('ssh', 'sudo')] if isinstance(sk, list) else []
+    am = d.get('allow_made')
+    clean['allow_made'] = [x for x in am if x in (ACCESS_CRON_ALLOW, ACCESS_AT_ALLOW)] if isinstance(am, list) else []
     return clean
 
 
@@ -8202,10 +8375,113 @@ def _access_apply_sudo(notes, skips):
     return ''
 
 
-def _access_apply_cron(st):
+def _access_spool_users(dirs, by_owner):
+    """Names of the users that have a file in a crontab or `at` spool. A crontab file is named for its
+    user; an `at` job is named by a job id, so for those the owner counts. Only plain files, not a
+    link, not a hidden file, and only names that are a real account with a plain login name."""
+    names = set()
+    for d in dirs:
+        try:
+            entries = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in entries:
+            if n.startswith('.'):
+                continue
+            try:
+                s = os.lstat(os.path.join(d, n))
+            except OSError:
+                continue
+            if not stat.S_ISREG(s.st_mode):
+                continue
+            try:
+                user = pwd.getpwuid(s.st_uid).pw_name if by_owner else pwd.getpwnam(n).pw_name
+            except KeyError:
+                continue                      # no such account: cron would skip it too
+            if user == n or by_owner:
+                if _ACCESS_USER_RE.fullmatch(user):
+                    names.add(user)
+    return names
+
+
+def _access_allow_text():
+    """One list for both files: root, takwerx, every user with a crontab file and every user with
+    a waiting `at` job. A user who runs cron jobs today keeps `at` too."""
+    names = set(ACCESS_ALLOW_USERS) | _access_spool_users(ACCESS_CRON_SPOOLS, False) \
+        | _access_spool_users(ACCESS_AT_SPOOLS, True)
+    ordered = [n for n in ACCESS_ALLOW_USERS if n in names] + sorted(names - set(ACCESS_ALLOW_USERS))
+    return (ACCESS_ALLOW_MARK + '\n# Only these users may use this tool. Turn Hardened off in the console to remove\n'
+            '# this file. Add a name here to let another user in.\n' + ''.join(n + '\n' for n in ordered))
+
+
+def _access_allow_group(path):
+    """The group that must be able to read the file. `crontab` and `at` run set-group-id on Debian and
+    Ubuntu and read the list as that group, so a root-only file would refuse every user. On the
+    RHEL family they run set-user-id root and root:root is enough. Returns (gid, mode)."""
+    try:
+        if grp.getgrnam('crontab'):
+            name = 'crontab' if path == ACCESS_CRON_ALLOW else 'daemon'
+            return grp.getgrnam(name).gr_gid, 0o640
+    except KeyError:
+        pass
+    return 0, 0o600
+
+
+def _access_allow_ours(path):
+    """True when the file is a plain root-owned file that starts with our mark."""
+    fd, st = _access_open(path)
+    if fd is None:
+        return False
+    try:
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        with os.fdopen(os.dup(fd), 'rb') as f:
+            return f.read(len(ACCESS_ALLOW_MARK) + 1).decode('utf-8', 'replace') == ACCESS_ALLOW_MARK + '\n'
+    finally:
+        os.close(fd)
+
+
+def _access_apply_allow(st, notes):
+    """cron.allow and at.allow: made once, never changed after. A file that is there and is not ours is
+    the operator's: left alone and not removed. A file that is ours stays as it is (a user added by
+    hand stays in it)."""
+    made = list(st.get('allow_made') or [])
+    text = None
+    for path in (ACCESS_CRON_ALLOW, ACCESS_AT_ALLOW):
+        try:
+            os.lstat(path)
+            exists = True
+        except FileNotFoundError:
+            exists = False
+        except OSError:
+            continue
+        if not exists and path in made:
+            notes.append('%s was removed by the operator: not made again' % path)
+            continue
+        if exists:
+            if _access_allow_ours(path):
+                if path not in made:
+                    made.append(path)       # state was lost: it is still ours
+            else:
+                notes.append('%s was already there: left as it is' % path)
+            continue
+        gid, mode = _access_allow_group(path)
+        if text is None:
+            text = _access_allow_text().encode()
+        _write_root_file(path, text, mode)
+        made.append(path)                   # recorded before the group change, so a failure takes it back
+        st['allow_made'] = made
+        if gid:
+            os.chown(path, -1, gid)         # the group only: the owner is root already
+        _access_restorecon(path)
+    st['allow_made'] = made
+
+
+def _access_apply_cron(st, notes=None):
     modes = st.setdefault('cron_modes', {})
     for p, want in ACCESS_CRON:
         _access_narrow(p, want, modes)
+    _access_apply_allow(st, notes if notes is not None else [])
 
 
 def _access_status():
@@ -8237,7 +8513,17 @@ def _access_status():
             continue                  # gone since the listing
         if s.st_uid == ACCESS_OWNER_UID and stat.S_IMODE(s.st_mode) & 0o077:
             files_ok = False
+    allow = {}
+    made = _access_state_load().get('allow_made') or []
+    for p in (ACCESS_CRON_ALLOW, ACCESS_AT_ALLOW):
+        try:
+            s = os.lstat(p)
+            allow[p] = {'present': True, 'ours': p in made and _access_allow_ours(p),
+                        'mode': oct(stat.S_IMODE(s.st_mode))}
+        except OSError:
+            allow[p] = {'present': False, 'ours': False, 'mode': None, 'removed': p in made}
     return {'ok': True,
+            'allow': allow,
             'ssh': {'dropin_present': ssh_match is not None, 'dropin_matches': bool(ssh_match),
                     'not_in_effect': [] if err else _access_not_in_effect(eff),
                     'effective_error': err, 'files_ok': files_ok},
@@ -8261,6 +8547,12 @@ def _access_revert_files(st):
                 _access_set_mode(p, old)
             except OSError as e:
                 problems.append(f'{p}: {e}')
+    for p in st.get('allow_made') or []:
+        try:
+            if _access_allow_ours(p):       # only a file that still carries our mark
+                _access_remove(p)
+        except OSError as e:
+            problems.append(f'{p}: {e}')
     try:
         if _access_remove(ACCESS_SSHD_DROPIN):
             ok, text = _access_sshd_reload()
@@ -8293,7 +8585,7 @@ def _access_apply():
     try:
         err = _access_apply_ssh(st, notes, skips) or _access_apply_sudo(notes, skips)
         if not err:
-            _access_apply_cron(st)
+            _access_apply_cron(st, notes)
             st['skipped'] = skips
             _access_state_save(st)
     except Exception as e:                  # a timeout or an OSError part-way is a failed step too
@@ -10533,6 +10825,8 @@ def _evaluate(req):
             _check_tak58_upgrade_db(req)
         elif op == 'tak58_setup_db':
             _check_tak58_setup_db(req)
+        elif op == 'tak_java_default':
+            _check_tak_java_default(req)    # 10.5.0 T1
         elif op == 'java_cacerts_sync':
             _check_java_cacerts_sync(req)
         elif op == 'certifi_upgrade':
@@ -10558,6 +10852,8 @@ def _evaluate(req):
             _check_gd_remove(req)           # ops #645 W2 part 2b
         elif op == 'caddy_reload':
             _check_caddy_reload(req)        # ops #814
+        elif op == 'unload_tls':
+            _check_unload_tls(req)          # ops #2412
         elif op == 'wazuh_agent':
             _check_wazuh_agent(req)         # ops #1421
         elif op == 'wazuh_server':
@@ -10675,9 +10971,9 @@ def _dispatch(req, peer):
         verdict, reason = _evaluate(inner)
         return {'ok': True, 'verdict': verdict, 'reason': reason, 'enforce': ENFORCE}
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
-              'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'java_cacerts_sync', 'certifi_upgrade',
+              'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'access_harden', 'wazuh_agent', 'wazuh_server'):
+              'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
             summary = req.get('container', '')
@@ -10705,12 +11001,16 @@ def _dispatch(req, peer):
             summary = _TAK58_UPGRADE_DB
         elif op == 'tak58_setup_db':
             summary = _TAK58_SETUP_DB
+        elif op == 'tak_java_default':
+            summary = f"java -> {str(req.get('major'))[:8]}"
         elif op == 'gd_render':
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]} keys={','.join(sorted(map(str, req.get('values') or {})))[:200]}"
         elif op == 'gd_remove':
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]}"
         elif op == 'caddy_reload':
             summary = CADDY_RELOAD_FILE
+        elif op == 'unload_tls':
+            summary = 'modprobe -r tls'
         elif op == 'wazuh_agent':
             # never the password, the certificate text or any file text (ops #1421 C3)
             summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]}"
@@ -10748,6 +11048,8 @@ def _dispatch(req, peer):
             return _do_tak58_upgrade_db(req)
         if op == 'tak58_setup_db':
             return _do_tak58_setup_db(req)
+        if op == 'tak_java_default':
+            return _do_tak_java_default(req)
         if op == 'java_cacerts_sync':
             return _do_java_cacerts_sync(req)
         if op == 'certifi_upgrade':
@@ -10766,6 +11068,8 @@ def _dispatch(req, peer):
             return _do_gd_remove(req)
         if op == 'caddy_reload':
             return _do_caddy_reload(req)
+        if op == 'unload_tls':
+            return _do_unload_tls(req)
         if op == 'wazuh_agent':
             return _do_wazuh_agent(req)
         if op == 'wazuh_server':

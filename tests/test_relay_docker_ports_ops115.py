@@ -7,7 +7,7 @@ so the marked reply to the container was routed out wg0 too and FORWARD dropped 
 priority 5958 sends marked packets to the main table first and suppresses its default route, so
 connected routes (Docker bridges, LAN) win and only the default route goes into the tunnel.
 
-The rule is in the script since PR 1131 (ops #2242). These tests run the script with a fake `ip` that
+The rule is in the script since PR 1131 (ops #2242); the merge with ops #2258 adds it together with the table rule, behind the five-mangle-rule check. These tests run the script with a fake `ip` that
 keeps the rule list in a file, the same way the ops #2095 tests run it with a fake iptables: the rule
 is added once, ahead of the tunnel table, never stacks, and a box with only the old rule gets the new one.
 """
@@ -88,7 +88,19 @@ case "$act" in
 esac
 exit 0
 '''
-FAKE_IPTABLES = '#!/bin/sh\n[ "$1" = "-t" ] && shift 2\ncase "$1" in -C) exit 1;; esac\nexit 0\n'
+# Fake `iptables`: keeps the mangle rules in $FAKE_IPT. The script adds the policy rules only when
+# all five mangle rules are in (ops #2258), so this fake must show them back for `-S`. No `exit 0`
+# at the end: the status of `-C` must reach the script, or it never adds a rule and `down` never ends.
+FAKE_IPTABLES = r"""#!/bin/sh
+[ "$1" = "-t" ] && shift 2
+act="$1"; shift
+case "$act" in
+  -C) grep -qxF -- "$*" "$FAKE_IPT" ;;
+  -A) echo "$*" >> "$FAKE_IPT" ;;
+  -D) grep -vxF -- "$*" "$FAKE_IPT" > "$FAKE_IPT.n"; mv "$FAKE_IPT.n" "$FAKE_IPT" ;;
+  -S) cat "$FAKE_IPT" ;;
+esac
+"""
 
 
 def _run(tmp_path, verb):
@@ -99,9 +111,11 @@ def _run(tmp_path, verb):
         (bindir / name).chmod(0o755)
     rules = tmp_path / 'rules'
     rules.touch()
+    ipt = tmp_path / 'ipt'
+    ipt.touch()
     script = tmp_path / 'rr.sh'
-    script.write_text(SCRIPT.replace('STATE=/run/takwerx-relay-return-routes.ok', 'STATE=%s' % (tmp_path / 'ok')))
-    env = {'PATH': '%s:/usr/bin:/bin' % bindir, 'FAKE_RULES': str(rules)}
+    script.write_text(SCRIPT)
+    env = {'PATH': '%s:/usr/bin:/bin' % bindir, 'FAKE_RULES': str(rules), 'FAKE_IPT': str(ipt)}
 
     def go(v):
         return subprocess.run(['/bin/sh', str(script), v], env=env, capture_output=True, text=True)

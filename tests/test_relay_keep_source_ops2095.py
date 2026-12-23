@@ -358,6 +358,7 @@ def test_startup_switches_after_reassert_and_only_when_not_already_on():
                  load_settings=lambda: {'connectivity_anchor': anchor},
                  _CONN_ANCHOR_KEY_PATH=str(APP),
                  _conn_reassert_relay=lambda: (calls.append('reassert') or (reassert_ok, 'x')),
+                 _conn_refresh_return_routes_script=lambda log: (calls.append('refresh') or (True, '')),
                  _conn_keep_source_enable=lambda: (calls.append('enable') or ('on', '')))
         ns['_CONN_ANCHOR_BOOTSTRAP_SHA256'] = 'new'
         ns['_startup_reassert_relay']()
@@ -366,7 +367,9 @@ def test_startup_switches_after_reassert_and_only_when_not_already_on():
     base = {'anchor_ip': '203.0.113.5', 'slot': 1}
     assert run(dict(base, bootstrap_sha='old')) == ['reassert', 'enable']
     assert run(dict(base, bootstrap_sha='new')) == ['enable']
-    assert run(dict(base, bootstrap_sha='new', keep_source='on')) == []
+    # ops #2242: a box switched by an earlier release gets the new return-route script, once, at startup
+    assert run(dict(base, bootstrap_sha='new', keep_source='on')) == ['refresh']
+    assert run(dict(base, bootstrap_sha='old', keep_source='on'), reassert_ok=False) == ['reassert']
     assert run(dict(base, bootstrap_sha='old'), reassert_ok=False) == ['reassert'], 'relay not updated: do not switch'
     assert run(dict(base, bootstrap_sha='new', slot=2)) == []
 
@@ -439,7 +442,7 @@ FAKE_IP = r"""#!/bin/sh
 obj="$1"; act="$2"; shift 2
 case "$obj $act" in
   "rule show") cat "$FAKE_IPRULES" ;;
-  "rule add") echo "$6: from all $1 $2 $3 $4" >> "$FAKE_IPRULES" ;;
+  "rule add") a="$*"; echo "${a##* priority }: from all ${a% priority *}" >> "$FAKE_IPRULES" ;;
   "rule del") grep -vF -- "from all $*" "$FAKE_IPRULES" > "$FAKE_IPRULES.n"; mv "$FAKE_IPRULES.n" "$FAKE_IPRULES" ;;
   "route replace") echo "$*" > "$FAKE_IPROUTES" ;;
   "route flush") : > "$FAKE_IPROUTES" ;;
@@ -546,20 +549,34 @@ def _live_ns(rule, route, seen):
 
 def test_return_routes_live_reads_ip_rule_and_route_never_iptables_and_needs_no_state_file():
     seen = []
-    ns = _live_ns('5959:\tfrom all fwmark 0x990000/0xff0000 lookup 5959', 'default dev wg0 scope link', seen)
+    ns = _live_ns(OK_RULES, 'default dev wg0 scope link', seen)
     assert ns['_conn_return_routes_live']() == (True, '')
     assert seen and not any('iptables' in c for c in seen), 'the broker allows no iptables call from the console'
+
+
+SUPPRESS_RULE = '5958: from all fwmark 0x990000/0xff0000 lookup main suppress_prefixlength 0'
+TABLE_RULE = '5959: from all fwmark 0x990000/0xff0000 lookup 5959'
+OLD_SCRIPT_RULES = '5959: from all fwmark 0x990000/0xff0000 lookup 5959\n'
+
+OK_RULES = SUPPRESS_RULE + '\n' + TABLE_RULE
 
 
 def test_return_routes_live_is_false_without_the_policy_rule_or_without_the_route():
     no_rule = _live_ns('0:\tfrom all lookup local', 'default dev wg0 scope link', [])
     ok, why = no_rule['_conn_return_routes_live']()
     assert ok is False and why
-    no_route = _live_ns('5959:\tfrom all fwmark 0x990000/0xff0000 lookup 5959', '', [])
+    no_route = _live_ns(OK_RULES, '', [])
     assert no_route['_conn_return_routes_live']()[0] is False
 
 
-# ── a box that ran an earlier build keeps its old script: it is replaced (ops #2258) ──
+def test_return_routes_live_says_older_when_the_suppress_rule_is_missing():
+    # ops #2242: a box whose script is the one of 10.5.0 has the table rule but not the suppress rule.
+    older = _live_ns(OLD_SCRIPT_RULES, 'default dev wg0 scope link', [])
+    ok, why = older['_conn_return_routes_live']()
+    assert ok is False and 'older' in why and 'Go Live' in why
+
+
+# ── a box that ran an earlier build keeps its old script: it is replaced (ops #2258, ops #2242) ──
 
 def _refresh_ns(have, fresh, installed, restarts):
     def install(script_text=None):
@@ -594,3 +611,58 @@ def test_refresh_puts_the_old_script_back_when_the_tunnel_does_not_come_back():
     ok, why = ns['_conn_refresh_return_routes_script'](lambda m: None)
     assert ok is False and why
     assert installed == [None, old] and len(restarts) == 2
+
+
+def test_a_box_that_already_has_return_routes_is_refreshed_not_skipped():
+    src = _grab({'_conn_move_box_to_return_routes'})
+    assert "return _conn_refresh_return_routes_script(log_fn)" in src
+
+
+# ── ops #2242: forwarded container ports (Go Live 8189/8190) behind the relay ──────
+# Real-kernel proof: the kept home relay box (fi-20261216-005312). tcp 8189 from outside timed out
+# until `ip rule add fwmark 0x990000/0xff0000 lookup main suppress_prefixlength 0 priority 5958`;
+# then it connected. Without the rule the marked, DNAT-ed packet was routed by table 5959
+# (default dev wg0) to the container address and dropped. These tests cover the files without a kernel.
+# Merged with ops #2258 (no state file): both rules go in together, last, behind the five-rule check.
+
+SUPPRESS = 'fwmark $MARK/$MASK lookup main suppress_prefixlength 0'
+
+
+def test_script_sends_marked_packets_for_known_networks_to_the_main_table_first(conf_ns):
+    text = conf_ns['_CONN_RETURN_ROUTES_SCRIPT']
+    up = text.split('up)')[1].split('down)')[0]
+    down = text.split('down)')[1]
+    assert 'ip -4 rule add %s priority $((TABLE - 1))' % SUPPRESS in up
+    # the rule is removed by unrule(), which down calls
+    assert 'ip -4 rule del %s' % SUPPRESS in text.split('case "$1" in')[0]
+    assert 'unrule' in down
+    # the suppress rule must be BEFORE the table-5959 rule (lower priority number) or it never matches
+    assert up.index(SUPPRESS) < up.index('lookup $TABLE priority $TABLE')
+
+
+def test_script_up_adds_the_suppress_rule_once_with_the_table_rule_and_down_removes_both(conf_ns, tmp_path):
+    box = _Run(conf_ns, tmp_path)
+    for _ in range(2):  # twice: idempotent (a wg-quick restart)
+        assert box.run('up').returncode == 0
+    lines = box.iprules.read_text().splitlines()
+    assert lines == [SUPPRESS_RULE, TABLE_RULE], 'each rule is added once, the second up adds nothing'
+    d = box.run('down')
+    assert d.returncode == 0
+    assert box.iprules.read_text().strip() == '', 'down removes both rules'
+    assert box.run('down').returncode == 0, 'a second down is quiet'
+
+
+def test_script_up_sets_neither_policy_rule_when_a_mangle_rule_cannot_be_added(conf_ns, tmp_path):
+    box = _Run(conf_ns, tmp_path, refuse='--save-mark')
+    assert box.run('up').returncode == 0
+    assert box.iprules.read_text().strip() == '', 'no suppress rule without the table rule behind it'
+
+
+def test_script_up_takes_back_both_rules_an_earlier_run_left_when_the_rules_are_not_all_in(conf_ns, tmp_path):
+    box = _Run(conf_ns, tmp_path)
+    assert box.run('up').returncode == 0 and 'suppress_prefixlength' in box.iprules.read_text()
+    box.env['FAKE_IPT_REFUSE'] = '--save-mark'
+    box.rules.write_text('')  # the mangle rules are gone (iptables flushed), the policy rules are not
+    assert box.run('up').returncode == 0
+    assert box.iprules.read_text().strip() == ''
+

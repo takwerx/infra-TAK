@@ -69,6 +69,8 @@ def _pin(state, routed):
         'subprocess': types.SimpleNamespace(run=run),
         '_tak_is_container': lambda: False,
         '_resolve_java17_home': lambda: ('/usr/lib/jvm/java-17-openjdk-amd64', JBIN),
+        '_resolve_pin_java_home': lambda major: ('/usr/lib/jvm/java-17-openjdk-amd64', JBIN),
+        '_tak_jvm_pin_major': lambda ver, text='': 17,
         '_distro_family': lambda: 'debian',
         '_read_priv': lambda p: '',
         '_write_priv': lambda p, c, **k: None,

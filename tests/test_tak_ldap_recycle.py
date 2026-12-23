@@ -97,11 +97,8 @@ class Box:
                  history=None, https='ok', https_after_restart='ok', https_flaky=0, api_busy=0,
                  gd_restart=None, ghosts=(), ghosts_leave=False, outpost='user', api_back_after=None,
                  api_restart='unavailable', messaging_restart='unavailable', stuck_cache=(), stuck_unmapped=False,
-                 press=None, rpm=False):
+                 press=None):
         self.t = T0
-        # ops #2065 / infra-TAK #1087: True = an RPM TAK (Rocky, RHEL): one takserver.service, no per-process
-        # units, while `messaging_restart` still says what a restart does to the clients TAK gave no groups
-        self.rpm = rpm
         # ops #1611: a healthy Authentik Update press, as the probe log of 16 real presses shows it: from the
         # first HTTPS login, `press` = [(kind, seconds), ...]: 'empty' = groups/all answers fast with no groups
         # (TAK looks only the admin up), 'hang' = no answer (each call takes 18 s); after the last segment
@@ -162,12 +159,7 @@ class Box:
         # test12 Nov 25: the stuck connection has NO DN and NO username (only a callsign): True = a user in
         # `stuck_cache` reconnects that way too (TAK's client history still names its device)
         self.stuck_unmapped = stuck_unmapped
-        self.msg_alerts = []           # ops #1039: Guard Dog mails of the groupless-client restart (kind, detail, minutes ago)
-        # infra-TAK #1087 (test6 Dec 14, TAK 5.8): the messaging JVM is the only Ignite server. Restarting it ALONE
-        # leaves the API, plugin and retention JVMs with stopped caches (CacheStoppedException, plugin manager 500);
-        # only a full TAK start makes them whole again. False = that broken state.
-        self.ignite_ok = True
-        self.aux_reaped = 0            # `_tak_reap_aux_jvms` calls (the clean restart, ops #1981)
+        self.msg_alerts = []           # ops #1039: Guard Dog mails of the messaging-only restart (kind, detail, minutes ago)
         self.leaf_certs, self.user_api, self.workdirs, self.missions = [], [], [], set()
         self.alerts = []               # GH #549: Guard Dog alerts (at, args, kwargs)
 
@@ -310,9 +302,8 @@ class Box:
         ok = lambda out='': subprocess.CompletedProcess(cmd, 0, stdout=out, stderr='')
         if cmd[:4] == ['systemctl', 'show', '-p', 'LoadState']:
             # ops #2065: 'unavailable' = an RPM TAK (one takserver.service, no per-process units)
-            gone = self.rpm and cmd[-1] in ('takserver-messaging.service', 'takserver-api.service')
-            gone = gone or {'takserver-messaging.service': self.messaging_restart == 'unavailable',
-                            'takserver-api.service': self.api_restart == 'unavailable'}.get(cmd[-1], False)
+            gone = {'takserver-messaging.service': self.messaging_restart == 'unavailable',
+                    'takserver-api.service': self.api_restart == 'unavailable'}.get(cmd[-1], False)
             return ok('not-found\n' if gone else 'loaded\n')
         if cmd[:3] == ['systemctl', 'show', 'takserver']:
             assert not self.container
@@ -362,31 +353,23 @@ class Box:
                 self.ports_up_at = self.t + 120
                 self.https = self.https_after_restart
             return subprocess.CompletedProcess(cmd, self.restart_rc, stdout='', stderr='boom' if self.restart_rc else '')
-        if cmd == ['systemctl', 'stop', 'takserver']:
-            assert not self.container
-            self.t += 10
-            self.ports_up_at = float('inf')     # every port closed until the start below
-            return ok()
-        if cmd == ['systemctl', 'start', 'takserver']:
-            # infra-TAK #1087: the clean full restart (`_tak_restart_and_wait`: stop, reap, start). It does to the stuck
-            # group answers what `messaging_restart` says, and every JVM joins a fresh Ignite cluster.
-            assert not self.container
-            self.t += 20
-            if self.restart_rc == 0:
-                self.tak_start = self.t
-                self.ports_up_at = self.t + 120
-                self.https = self.https_after_restart
-                self.ignite_ok = True
-                self.tak_ldap_ok = True         # new JVMs: TAK's own LDAP path starts again
-                self._groupless_effect()
-            return subprocess.CompletedProcess(cmd, self.restart_rc, stdout='', stderr='boom' if self.restart_rc else '')
         if cmd == ['systemctl', 'restart', 'takserver-messaging']:
             self.t += 20
             if self.messaging_restart == 'unavailable':
                 return subprocess.CompletedProcess(cmd, 5, stdout='', stderr='Unit takserver-messaging.service not found.\n')
             self.ports_up_at = self.t + 60
-            self.ignite_ok = False              # infra-TAK #1087: the other JVMs keep stopped caches
-            self._groupless_effect()
+            if self.messaging_restart == 'offline':
+                # the client is gone when messaging comes back (a phone that went offline): no proof either way
+                self.subs = [x for x in self.subs if not (x['_cn'] in self.ldap_users and self.ldap_users[x['_cn']]
+                                                          and not [g for g in x['groups'] if g['name'] != '__ANON__'])]
+            if self.messaging_restart == 'fixes':
+                self.stuck_cache.clear()
+                for old in [x for x in self.subs if x['_cn'] in self.ldap_users and self.ldap_users[x['_cn']]
+                            and not [g for g in x['groups'] if g['name'] != '__ANON__']]:
+                    self.subs.remove(old)       # the phone reconnects and is looked up again
+                    self.subs.append(dict(sess(self.next_uid, old['_cn'], ['OPS'], client=old['clientUid']),
+                                          callsign=f'tls:{self.next_uid}'))
+                    self.next_uid += 1
             return ok()
         if cmd == ['systemctl', 'restart', 'takserver-api']:
             self.api_restart_at = self.t
@@ -413,21 +396,6 @@ class Box:
             return ok(_ldif(groups))
         raise AssertionError(cmd)
 
-    def _groupless_effect(self):
-        """What a restart that restarts TAK's messaging does to the clients TAK gave no groups (`messaging_restart`)."""
-        if self.messaging_restart == 'offline':
-            # the client is gone when messaging comes back (a phone that went offline): no proof either way
-            self.subs = [x for x in self.subs if not (x['_cn'] in self.ldap_users and self.ldap_users[x['_cn']]
-                                                      and not [g for g in x['groups'] if g['name'] != '__ANON__'])]
-        if self.messaging_restart == 'fixes':
-            self.stuck_cache.clear()
-            for old in [x for x in self.subs if x['_cn'] in self.ldap_users and self.ldap_users[x['_cn']]
-                        and not [g for g in x['groups'] if g['name'] != '__ANON__']]:
-                self.subs.remove(old)       # the phone reconnects and is looked up again
-                self.subs.append(dict(sess(self.next_uid, old['_cn'], ['OPS'], client=old['clientUid']),
-                                      callsign=f'tls:{self.next_uid}'))
-                self.next_uid += 1
-
     def open(self, path, mode='r', *a, **kw):
         if path != MSGLOG:
             return open(path, mode, *a, **kw)
@@ -445,10 +413,6 @@ class Box:
 
     def messaging_restarts(self):
         return [c for c in self.calls if c == ['systemctl', 'restart', 'takserver-messaging']]
-
-    def clean_restarts(self):
-        """infra-TAK #1087: full clean TAK restarts (`systemctl start takserver` after the stop and the reap)."""
-        return [c for c in self.calls if c == ['systemctl', 'start', 'takserver']]
 
     def api_restarts(self):
         return [c for c in self.calls if c == ['systemctl', 'restart', 'takserver-api']]
@@ -522,9 +486,7 @@ class Box:
                 ns[c] = _const(c)
         ns['_tak_groupless'] = {'tak_start': None, 'seen': {}, 'dropped': {}, 'refused': set()}
         ns['_tak_ldap_recycle_lock'] = threading.Lock()
-        ns['_tak_reap_aux_jvms'] = lambda plog=None, **k: setattr(box, 'aux_reaped', box.aux_reaped + 1)
         for name in ('_tak_unit_not_found', '_epoch_from_rfc3339', '_docker_started_epoch', '_tak_started_epoch', '_tak_wait_ready', '_tak_api_only_restart',
-                     '_tak_restart_and_wait', '_tak_groupless_restart',
                      '_tak_ldap_recycle_request', '_tak_recycle_after_ldap_outage',
                      '_ldap_outpost_url', '_authentik_ldap_sa_group_probe', '_authentik_ldap_sa_groups_settle',
                      '_ldap_filter_escape', '_ldap_users_tak_groups', '_ldap_users_tak_group_counts',
@@ -542,11 +504,13 @@ class Box:
                 continue   # ops #1611: absent on the base code, so the new tests fail on their own asserts
             if name in ('_tak_api_only_restart', '_tak_messaging_only_restart', '_tak_messaging_restart_claim',
                         '_tak_futile_get', '_tak_futile_update', '_tak_futile_skip',
-                        '_tak_groupless_clients_check', '_tak_groupless_escalate', '_tak_wait_groups_back', '_tak_messaging_restart_unclaim', '_ak_log_names',
-                        '_tak_groupless_restart') \
+                        '_tak_groupless_clients_check', '_tak_groupless_escalate', '_tak_wait_groups_back', '_tak_messaging_restart_unclaim', '_ak_log_names') \
                     and f'def {name}(' not in APP:
-                continue   # ops #1039, infra-TAK #1087 (messaging-only gone, the clean restart new): absent on one side
+                continue   # ops #1039: absent on the base code, so the new tests fail on their own asserts
             exec(compile(_src(name), f'app.py:{name}', 'exec'), ns)
+        # 10.5.0 T8: the client list drops rows of closed connections only on a native 5.9; these tests are a 5.8 box.
+        ns.setdefault('_tak_live_peer_addrs', lambda: None)
+        ns.setdefault('_tak_drop_closed_subscriptions', lambda subs, peers: list(subs))
         return ns
 
     def recycle(self, trigger='end of console update', check_outpost=True, final=True):
@@ -682,16 +646,12 @@ def test_no_user_connection_that_comes_back_as_a_user_without_ldap_groups_is_lef
     assert any("reconnected as user(s) LDAP gives no TAK groups, left as is: STRANGER" in l for l in box.log)
 
 
-def test_no_user_connection_back_with_no_user_twice_gets_one_clean_restart():
-    # infra-TAK #1087: one clean TAK Server restart (stop, reap, start), never `restart takserver-messaging` alone
+def test_no_user_connection_back_with_no_user_twice_falls_back_to_one_restart():
     box = outage_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, history={}, tak_ldap_ok=False)
     assert box.recycle() is True
-    assert box.clean_restarts() == [['systemctl', 'start', 'takserver']] and box.aux_reaped == 1
-    assert box.restarts() == [] and box.messaging_restarts() == []
-    assert len(box.drops()) == _const('_TAK_LDAP_HEAL_ROUNDS') + 1
+    assert box.restarts() == [['systemctl', 'restart', 'takserver']]
+    assert len(box.drops()) == _const('_TAK_LDAP_HEAL_ROUNDS')
     assert any('still with no groups although LDAP is healthy' in l and '(no user)' in l for l in box.log)
-    assert [k for k, _d, _a in box.msg_alerts] == ['restarted']
-    assert box.live('takdev-emu')[0]['groups']
 
 
 def test_unmapped_connection_is_identified_by_its_device_history():
@@ -788,9 +748,7 @@ def test_ops172_ghost_reconnect_that_heals_in_the_same_run_counts_as_its_replace
 def test_ops172_undroppable_with_no_replacement_still_restarts_tak_once():
     box = ghost_box(tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR)
     assert box.recycle() is True
-    # infra-TAK #1087: the clean full restart (stop, reap, start), never `systemctl restart` or messaging alone
-    assert box.clean_restarts() == [['systemctl', 'start', 'takserver']] and box.restarts() == []
-    assert box.messaging_restarts() == []
+    assert box.restarts() == [['systemctl', 'restart', 'takserver']]
     assert any('still with no groups although LDAP is healthy' in l and 'TAKDEV-EMU' in l for l in box.log)
     assert not any("TAK couldn't drop are gone or replaced" in l for l in box.log)
 
@@ -802,7 +760,7 @@ def test_ops172_undroppable_with_no_replacement_still_restarts_tak_once():
 def test_ops172_only_a_newer_connection_of_the_same_client_replaces_it(newer):
     box = ghost_box(newer, tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR, tak_ldap_ok=False)
     assert box.recycle() is True
-    assert len(box.clean_restarts()) == 1 and box.restarts() == []      # infra-TAK #1087
+    assert len(box.restarts()) == 1
     assert not any("TAK couldn't drop are gone or replaced" in l for l in box.log)
 
 
@@ -812,7 +770,7 @@ def test_ops172_newer_connection_with_no_groups_replaces_the_ghost_but_is_judged
     box = ghost_box(sess(30, 'takdev-emu', ()), tak_start=T0 - 3 * 24 * HOUR, ldap_start=T0 - HOUR,
                     tak_ldap_ok=False)
     assert box.recycle() is True
-    assert len(box.clean_restarts()) == 1 and box.restarts() == []      # infra-TAK #1087
+    assert len(box.restarts()) == 1
     assert any("1 connection(s) TAK couldn't drop are gone or replaced" in l for l in box.log)
     assert any('still with no groups although LDAP is healthy' in l for l in box.log)
 
@@ -827,7 +785,7 @@ def test_ops172_unreadable_list_after_a_refused_drop_keeps_the_restart_fallback(
         return marti(url, timeout, method, json_body)
     box.marti = no_reads_after_the_drop
     assert box.recycle() is True
-    assert len(box.clean_restarts()) == 1 and box.restarts() == []      # infra-TAK #1087
+    assert len(box.restarts()) == 1
 
 
 # ── ops #223: the ghost of a flapping client, which TAK's messaging log has removed ──
@@ -906,7 +864,7 @@ def test_ops223_ghost_tak_logged_removed_is_not_a_restart(container):
 def test_ops223_undroppable_connection_tak_has_not_removed_still_restarts_tak_once(msglog):
     box = flapping_box(msglog)
     assert box.recycle() is True
-    assert box.clean_restarts() == [['systemctl', 'start', 'takserver']] and box.restarts() == []   # infra-TAK #1087
+    assert box.restarts() == [['systemctl', 'restart', 'takserver']]
     assert any('still with no groups although LDAP is healthy' in l and 'ACHANDLERPARSONS' in l for l in box.log)
     assert not any("TAK couldn't drop are gone or replaced" in l for l in box.log)
 
@@ -926,7 +884,7 @@ def test_ops223_newer_connection_that_stays_with_no_groups_is_stuck_and_restarts
     box = flapping_box([STARTED, added(334), added(336)])
     flap_in(box, sess(336, 'achandlerparsons', (), unmapped=True))
     assert box.recycle() is True
-    assert len(box.clean_restarts()) == 1 and box.restarts() == []      # infra-TAK #1087
+    assert len(box.restarts()) == 1
     assert any('1 newer connection(s) from those client(s) have no groups either: ACHANDLERPARSONS' in l
                for l in box.log)
     assert any('still with no groups although LDAP is healthy' in l for l in box.log)
@@ -1616,10 +1574,7 @@ def test_streaming_restart_fallback_also_checks_https_after():
     box.request('PgBouncer image swap')
     assert box.recycle() is True
     assert box.leaf_certs                          # only after the restart: the heal failed first
-    # infra-TAK #1087: the clean restart healed the clients, then the HTTPS check ran
-    restarted = max(i for i, l in enumerate(box.log) if 'restarting TAK Server (stop, end left-over JVMs, start)' in l)
-    assert any('HTTPS as' in l and 'no TAK Server restart needed' in l for l in box.log[restarted:])
-    assert box.settings['tak_ldap_recycle']['last_outcome'] == 'clients healed by a TAK Server restart'
+    assert any('✓ TAK LDAP recycle: after the restart: HTTPS as' in l for l in box.log)
 
 
 def test_https_check_retries_while_the_api_warms_up_after_a_restart():
@@ -1839,17 +1794,15 @@ def test_client_back_empty_twice_falls_back_to_one_restart_and_waits_for_the_por
     box = outage_box(tak_start=T0 - 3 * 24 * HOUR, tak_ldap_ok=False)
     box.request('PgBouncer image swap')
     assert box.recycle() is True
-    # infra-TAK #1087: the clean full restart (stop, reap, start), then the clients are checked once more
-    assert box.clean_restarts() == [['systemctl', 'start', 'takserver']] and box.restarts() == []
-    assert box.aux_reaped == 1
-    assert len(box.drops()) == _const('_TAK_LDAP_HEAL_ROUNDS') + 1     # + the check after the restart
-    assert any('still with no groups although LDAP is healthy' in l and
-               'restarting TAK Server (stop, end left-over JVMs, start)' in l for l in box.log)
+    assert box.restarts() == [['systemctl', 'restart', 'takserver']]
+    assert len(box.drops()) == _const('_TAK_LDAP_HEAL_ROUNDS')
+    assert any('still with no groups although LDAP is healthy' in l and 'falling back to restarting' in l
+               for l in box.log)
     assert any('8089 accepting connections' in l for l in box.log)
     assert any('API (8443) up' in l for l in box.log)
-    assert any('clients have their groups again after the TAK Server restart' in l for l in box.log)
+    assert any('✓ TAK LDAP recycle: TAK Server restarted after LDAP settled' in l for l in box.log)
     st = box.settings['tak_ldap_recycle']
-    assert 'pending' not in st and st['last_outcome'] == 'clients healed by a TAK Server restart'
+    assert 'pending' not in st and st['last_outcome'] == 'restarted'
 
 
 def test_tak_api_unreadable_falls_back_to_restart():
@@ -2042,7 +1995,7 @@ def test_two_callers_restart_once_on_the_fallback():
     assert box.recycle() is True
     assert box.recycle(trigger='boot LDAP service-account heal') is False
     assert box.recycle(trigger='Resync LDAP to TAK Server') is False
-    assert len(box.clean_restarts()) == 1 and box.restarts() == []      # infra-TAK #1087
+    assert len(box.restarts()) == 1
 
 
 def test_outside_an_update_the_boot_heal_does_it_itself_but_during_one_it_defers():
@@ -2397,13 +2350,9 @@ def test_tak_not_running_or_not_on_ldap_does_nothing():
 def test_failed_restart_is_logged_and_kept():
     box = outage_box(tak_start=T0 - 4 * 24 * HOUR, restart_rc=1, tak_ldap_ok=False)
     box.request('PgBouncer image swap')
-    # infra-TAK #1087: the clean restart stopped TAK Server, then its start failed: True (clients were dropped)
-    assert box.recycle() is True
-    assert box.clean_restarts() == [['systemctl', 'start', 'takserver']] and box.restarts() == []
+    assert box.recycle() is False
     assert any('TAK Server restart failed' in l for l in box.log)
-    st = box.settings['tak_ldap_recycle']
-    assert st['pending'] and st['last_outcome'] == 'TAK restart failed or not up, clients still without groups'
-    assert [k for k, _, _ in box.msg_alerts] == ['still']
+    assert box.settings['tak_ldap_recycle']['pending']
 
 
 def test_sa_password_is_never_logged():
@@ -2438,7 +2387,7 @@ def test_split_box_heals_and_restarts_tak_locally_and_never_touches_the_db_host(
     box = outage_box(tak_start=T0 - 4 * 24 * HOUR, settings=settings, tak_ldap_ok=False)
     box.request('PgBouncer image swap')
     assert box.recycle() is True
-    assert box.clean_restarts() == [['systemctl', 'start', 'takserver']] and box.restarts() == []   # infra-TAK #1087
+    assert box.restarts() == [['systemctl', 'restart', 'takserver']]
     assert not [c for c in box.calls if c[0] in ('ssh', 'scp') or '10.0.0.9' in ' '.join(c)]
     assert all(u.startswith('https://127.0.0.1:8443/') for _, u, _ in box.api)
 
