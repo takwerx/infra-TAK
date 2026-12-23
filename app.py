@@ -422,10 +422,19 @@ def _sudo_wrap(cmd):
         # Root console, no broker: take the box-wide ufw lock the broker takes
         # (broker UFW_LOCK_PATH — two unlocked ufw writers drop rules).
         return ['flock', '-w', '90', _UFW_LOCK_PATH] + cmd
-    if _tak_tree_root_route(cmd) and os.path.isfile(_BROKER_SCRIPT):
+    if cmd and isinstance(cmd[0], str) and cmd[0].rsplit('/', 1)[-1] in ('chown', 'chmod', 'tee'):
         # ops #2545: root console, no broker. A chown/chmod/tee on a name below
-        # /opt/tak runs through the broker's link-safe step (`tak-tree`), as it
-        # does on a broker box, so root never follows a link there.
+        # /opt/tak runs through the broker's link-safe step, as on a broker box.
+        return _tak_tree_root_wrap(cmd)
+    return cmd
+
+
+def _tak_tree_root_wrap(cmd):
+    """ops #2545: root console, no broker. A chown, chmod or tee that can name a path
+    below /opt/tak runs as `python3 -I broker/takwerx_broker.py tak-tree -- <cmd>`: the
+    same link check (_tak_tree_exec) the broker runs, so root never follows a link
+    there. Any other command, or a box with no broker script, gets `cmd` back."""
+    if _tak_tree_root_route(cmd) and os.path.isfile(_BROKER_SCRIPT):
         return [_sys.executable, '-I', _BROKER_SCRIPT, 'tak-tree', '--'] + cmd
     return cmd
 

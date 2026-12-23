@@ -562,9 +562,24 @@ def test_root_console_sudo_wrap_routes_tak_tree_steps():
 
 
 def test_root_console_sudo_wrap_leaves_non_root_and_broker_paths():
-    src = APP[APP.index('def _sudo_wrap('):APP.index('def _tak_tree_root_route(')]
-    assert src.index("['sudo', '-n']") < src.index('_tak_tree_root_route(cmd)')
-    assert src.index("'exec', '--']") < src.index('_tak_tree_root_route(cmd)')
+    src = APP[APP.index('def _sudo_wrap('):APP.index('def _tak_tree_root_wrap(')]
+    assert src.index("['sudo', '-n']") < src.index('_tak_tree_root_wrap(cmd)')
+    assert src.index("'exec', '--']") < src.index('_tak_tree_root_wrap(cmd)')
+    # the broker path stays on the light client (test_brokerctl): only the helper names the script
+    assert '_BROKER_SCRIPT' not in src
+
+
+def test_sudo_wrap_with_only_its_old_names_still_runs():
+    """Other tests run _sudo_wrap alone, with only the names it used before (ufw parity test):
+    a command that is not chown, chmod or tee must not need the new helper."""
+    src = APP[APP.index('def _sudo_wrap('):APP.index('def _tak_tree_root_wrap(')]
+    ns = {'_broker_should_route': lambda: False, '_broker_available': lambda: False,
+          'os': type('O', (), {'getuid': staticmethod(lambda: 0)}),
+          'shutil': type('S', (), {'which': staticmethod(lambda b: None)}),
+          '_UFW_LOCK_PATH': '/run/x.lock', '_sys': None, '_BROKER_CLIENT_PYFLAGS': [], '_BROKER_CLIENT': ''}
+    exec(compile(src, 'app_sudo_wrap_only', 'exec'), ns)
+    assert ns['_sudo_wrap'](['systemctl', 'status']) == ['systemctl', 'status']
+    assert ns['_sudo_wrap'](['ufw', 'status']) == ['ufw', 'status']
 
 
 class _Stdin:
