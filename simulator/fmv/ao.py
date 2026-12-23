@@ -69,7 +69,9 @@ class Pack:
             self.west, self.east = _num(b, 'west', -180, 180), _num(b, 'east', -180, 180)
             self.south, self.north = _num(b, 'south', -85, 85), _num(b, 'north', -85, 85)
             self.rows, self.cols = int(_num(t, 'rows', 2, MAX_GRID)), int(_num(t, 'cols', 2, MAX_GRID))
-            self.geoid = _num(m, 'geoid_m', -120, 120)     # height above the ellipsoid = height above sea level + geoid_m
+            # height above the ellipsoid = height above sea level + geoid_m; null = nobody knows it for this pack
+            self.geoid_known = m['geoid_m'] is not None
+            self.geoid = _num(m, 'geoid_m', -120, 120) if self.geoid_known else 0.0
             self.imagery, files = m['imagery'], m['sha256']
             self.name, self.attribution = str(m['name']), str(m['attribution'])
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:

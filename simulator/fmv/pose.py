@@ -144,4 +144,6 @@ def view(pack, p, width, height):
              for px, py in ((-tx, ty), (tx, ty), (tx, -ty), (-tx, -ty))]
         if all(c):
             f['corners'] = [(q[0], q[1]) for q in c]
+    if not pack.geoid_known:            # heights above sea level are right; above the ellipsoid they would be a guess
+        f['alt_hae'] = f['center_hae'] = None
     return f

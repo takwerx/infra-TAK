@@ -44,6 +44,7 @@ import urllib.parse
 import urllib.request
 
 from . import register_module, job_log, job_state
+from . import simulator_fmv as fmv
 
 SIM_KEY = 'simulator'
 SIM_CONTAINER = 'tak-simulator'
@@ -142,6 +143,26 @@ def _audit(msg):
     except Exception:
         pass
     print(f'[tak-simulator] {msg}', flush=True)
+
+
+def _usgs_mod():
+    from simulator.fmv import usgs
+    return usgs
+
+
+_fmv = None
+
+
+def _fmv_of(ctx):
+    """The synthetic video part of this page (ops #2463; modules/simulator_fmv.py). One object: it holds the running job."""
+    global _fmv
+    if _fmv is None:
+        sc = _scenario_mod()
+        _fmv = fmv.Fmv(SIM_INSTALL_DIR, SIM_SOURCE_DIR, ctx.get('VERSION', 'dev'),
+                       compose=lambda d, action, timeout: ctx['_broker_compose'](d, action, timeout=timeout),
+                       docker=lambda args: subprocess.run(ctx['_sudo_wrap'](['docker'] + args), capture_output=True, text=True, timeout=60),
+                       validate=lambda raw, name: sc.validate_bytes(raw, name, sc.MAX_STORED_BYTES), audit=_audit, usgs=_usgs_mod)
+    return _fmv
 
 
 def _scenario_mod():
@@ -1001,6 +1022,10 @@ def uninstall(ctx, job, params):
     st, _ = _ctl(settings, 'POST', '/stop', {}, timeout=40)
     if st == 200:
         steps.append('Running scenario stopped (delete events sent)')
+    try:
+        _fmv_of(ctx).remove()
+    except Exception:
+        pass                # the engine must go even when the video maker does not
     if os.path.isfile(os.path.join(SIM_INSTALL_DIR, 'docker-compose.yml')):
         ctx['_broker_compose'](SIM_INSTALL_DIR, 'down --rmi local', timeout=120)
         steps.append('Container and image removed')
@@ -1463,7 +1488,7 @@ def register(ctx):
             {'url': '/api/simulator/logs', 'methods': ['GET'], 'endpoint': 'simulator_logs', 'view': logs_view},
             {'url': '/api/simulator/rebuild', 'methods': ['POST'], 'endpoint': 'simulator_rebuild', 'view': rebuild_view},
             {'url': '/api/simulator/rebuild-status', 'methods': ['GET'], 'endpoint': 'simulator_rebuild_status', 'view': rebuild_status_view},
-        ],
+        ] + fmv.routes(lambda: _fmv_of(ctx), SIM_UPLOAD_PREFIX),
         'ports': [],                  # control API is 127.0.0.1:5090 only — no firewall rule (guide §9.3)
         'service_units': [],
         'settings_keys': SIM_SETTINGS_KEYS,

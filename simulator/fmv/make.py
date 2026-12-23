@@ -76,6 +76,7 @@ def make(doc, unit, pack, out_dir, name, center=None, seconds=None, width=1280, 
         raise ValueError('fps is 5 to 30 and the bit rate 200 to 20000 kbit/s')
     center, start, began = center or pack.center, time.time() if start is None else start, time.monotonic()
     poses = plan(doc, unit, pack, center, seconds, fps, altitude)
+    log(f'0 of {len(poses)} frames')
     packets = metadata(pack, poses, fps, width, height, name, start)
     os.makedirs(out_dir, exist_ok=True)
     base = os.path.join(out_dir, name)
@@ -109,6 +110,16 @@ def make(doc, unit, pack, out_dir, name, center=None, seconds=None, width=1280, 
                 os.unlink(p)
 
 
+def status_writer(path):
+    """The console page reads this file while the job runs. state: running, done or failed."""
+    def write(state, message=''):
+        if path:
+            with open(path + '.part', 'w', encoding='utf-8') as f:
+                json.dump({'state': state, 'message': message[:300], 'at': int(time.time())}, f)
+            os.replace(path + '.part', path)
+    return write
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description='Synthetic training video from a Simulator scenario')
     ap.add_argument('--fictional', metavar='DIR')
@@ -125,10 +136,14 @@ def main(argv=None):
     ap.add_argument('--look', choices=LOOKS, default='color')
     ap.add_argument('--height', choices=('ground', 'hae'), default='ground',
                     help='ground: hae_m counts from the ground at the center (the presets fit any place); hae: as written')
+    ap.add_argument('--status', help='a file that says how far the job is')
     a = ap.parse_args(argv)
+    tell = status_writer(a.status)
     try:
         if a.fictional:
+            tell('running', 'Drawing a made-up map ...')
             print(ao.fictional(a.fictional).folder)
+            tell('done')
             return 0
         if not (a.scenario and a.unit and a.pack and a.out):
             ap.error('--scenario, --unit, --pack and --out are required')
@@ -137,11 +152,14 @@ def main(argv=None):
         w, h = (int(x) for x in a.size.split('x'))
         center = tuple(float(x) for x in a.center.split(',')) if a.center else None
         m = make(doc, a.unit, ao.Pack(a.pack), a.out, a.name or f'sim-{a.unit}'.lower().replace('_', '-'), center, a.seconds, w, h,
-                 a.fps, a.kbps, a.look, altitude=a.height, log=lambda s: print(s, file=sys.stderr, flush=True))
+                 a.fps, a.kbps, a.look, altitude=a.height,
+                 log=lambda s: (print(s, file=sys.stderr, flush=True), tell('running', s)))
         print(json.dumps(m))
+        tell('done')
         return 0
     except (ValueError, sc.ScenarioError, render.RenderError, OSError) as e:
         print(f'fmv: {e}', file=sys.stderr)
+        tell('failed', str(e))
         return 2
 
 

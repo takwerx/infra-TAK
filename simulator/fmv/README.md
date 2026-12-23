@@ -32,4 +32,6 @@ Good to know
 - A looped video repeats its times, and after the first lap the marker and the picture can drift apart.
 - A camera with a fixed place (`static`) looks in a random direction in the engine and here.
 
-Not built yet: real imagery (USGS NAIP and 3DEP), the console page, the image build in the console.
+From the console: TAK Simulator page, card "Synthetic drone video" (`modules/simulator_fmv.py`). `usgs.py` downloads a map
+from USGS (NAIP pictures and 3DEP heights, United States only). It was written from the documentation and tested with
+hand-made answers: the first real download still has to be checked.
