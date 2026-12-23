@@ -40710,7 +40710,10 @@ def _fedhub_mongo_install_nonroot(plog):
         if not _fpr_allowed(fprs, plan['fpr']):
             plog('✗ ' + _vendor_key_refusal(f'MongoDB {plan["ver"]}', plan['fpr'], fprs))
             return False
-        rg = subprocess.run(_sudo_wrap(['gpg', '--batch', '--yes', '--dearmor', '-o', plan['keyring']]),
+        # literal paths, so the broker coverage scan (tests/test_broker_escapes_ops645.py) can read both
+        rg = subprocess.run(_sudo_wrap(['gpg', '--batch', '--yes', '--dearmor', '-o',
+                                        '/usr/share/keyrings/mongodb-server-7.0.gpg' if plan['ver'] == '7.0'
+                                        else '/usr/share/keyrings/mongodb-server-4.4.gpg']),
                             input=rk.stdout, capture_output=True, timeout=60)
         if rg.returncode != 0:
             plog(f'✗ could not write the MongoDB keyring: {((rg.stderr or b"").decode(errors="replace"))[-200:]}')
@@ -40745,14 +40748,19 @@ def _fedhub_mongo_data_dir_ok():
 
 
 def _fedhub_write_mongod_conf(which):
-    """The ONE place that writes /etc/mongod.conf. `which` is 'noauth' or 'auth'. If Security picks another route for
-    this file (a drop-in, a fixed broker op), only this function changes."""
+    """The ONE place that writes /etc/mongod.conf. `which` is 'noauth' or 'auth'. Security approved option A (ops #2636,
+    Dec 23): the broker allows this exact path (PATH_ALLOW_EXACT, class data) and writes it root:root 644. If Security
+    picks another route later (a drop-in, a fixed broker op), only this function changes."""
     text = _FEDHUB_MONGOD_NOAUTH_CONF if which == 'noauth' else _FEDHUB_MONGOD_AUTH_CONF
     _write_priv(_FEDHUB_MONGOD_CONF_PATH, text)
 
 
 def _fedhub_mongo_systemctl(verb, timeout=120):
-    r = subprocess.run(_sudo_wrap(['systemctl', verb, 'mongod']), capture_output=True, text=True, timeout=timeout)
+    if verb not in ('start', 'stop', 'restart'):
+        raise ValueError(verb)
+    # literal verbs, so the broker coverage scan (tests/test_broker_escapes_ops645.py) can read the call
+    r = subprocess.run(_sudo_wrap(['systemctl', 'start' if verb == 'start' else 'stop' if verb == 'stop' else 'restart',
+                                   'mongod']), capture_output=True, text=True, timeout=timeout)
     return r.returncode == 0
 
 
