@@ -506,3 +506,60 @@ def test_bridge_finish_is_refused_when_8089_is_not_on_the_old_ca(box, certs):
     r = _finish(c)
     assert r.status_code == 409 and 'it reads as root' in r.get_json()['error']
     assert _nothing_ran(state) and events == []
+
+
+def _keytool_delete_fails(state, times=1):
+    """keytool -delete fails `times` times, then works."""
+    real, left = state['ns']['_rotate_sh'], [times]
+
+    def sh(argv, stdin=None, timeout=120):
+        if '-delete' in argv and left[0]:
+            left[0] -= 1
+            return False, 'keytool error: java.io.IOException'
+        return real(argv, stdin, timeout)
+    state['ns']['_rotate_sh'] = sh
+
+
+def test_finish_can_be_pressed_again_when_it_stopped_after_the_cut(box, certs):
+    # 8089 is on the new CA and the window is still a bridge: Revoke, Rotate and Fix names are all
+    # refused then, so a refused Finish would leave no way out.
+    c, d, state = box
+    _server_pem(certs, d, 'INT-CA-99')
+    saved, events = _window(state)
+
+    def cut(*a):
+        _server_pem(certs, d, LIVE)
+        events.append(('cut', False))
+        return True, 'stamp'
+    state['ns']['_ca_rotation_cut'] = cut
+    _keytool_delete_fails(state)
+    assert _finish(c).status_code == 200
+    st, log = _status(state)
+    assert st['error'] and 'FINISH FAILED' in log and saved == []
+    r = _finish(c)
+    assert r.status_code == 200, r.get_json()
+    st, log = _status(state)
+    assert st['complete'] and not st['error'] and 'an earlier Finish moved it' in log, log
+    assert [e[0] for e in events] == ['cut', 'unbridge', 'refresh'], 'one cut only'
+    assert state['server_cert'] == [] and saved == [{}]
+
+
+def test_finish_can_be_pressed_again_when_the_old_ca_is_already_out(box, certs):
+    c, d, state = box
+    _server_pem(certs, d, LIVE)
+    saved, events = _window(state, st=dict(BRIDGE, old_ca_cn='INT-CA-77'))
+    r = _finish(c)
+    assert r.status_code == 200, r.get_json()
+    st, log = _status(state)
+    assert st['complete'] and not st['error'] and 'already removed by an earlier Finish' in log, log
+    assert [k[k.index('-alias') + 1] for k in state['keytool'] if '-delete' in k] == ['root-ca']
+    assert [e[0] for e in events] == ['unbridge', 'refresh'] and saved == [{}]
+
+
+def test_finish_does_not_call_the_old_ca_removed_when_it_is_there_under_another_alias(box, certs):
+    c, d, state = box
+    _server_pem(certs, d, LIVE)
+    saved, _ = _window(state, st=dict(BRIDGE, old_ca_alias='other-name'))
+    r = _finish(c)
+    assert r.status_code == 400 and 'is not in' in r.get_json()['error']
+    assert _nothing_ran(state) and saved == []

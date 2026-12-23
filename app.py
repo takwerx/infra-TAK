@@ -112934,16 +112934,20 @@ def _revoke_old_ca_start(data, finish=None):
     if entries is None:
         return jsonify({'error': f'Could not read {ts_name}. Nothing was changed.'}), 500
     target = [p for a, p in entries if a.lower() == old_ca_alias.lower()]
-    if not target:
+    # An earlier Finish that stopped after Step 2 (console restart, power) already took the old CA
+    # out. Finish picks up from there; otherwise the window could never be closed.
+    already_out = bool(finish) and not target and not any(
+        _pem_cn_and_expiry(p)[0].lower() == str(finish.get('old_ca_cn')).lower() for _a, p in entries)
+    if not target and not already_out:
         return jsonify({'error': f'{old_ca_alias} is not in {ts_name}. Nothing was changed.'}), 400
     try:
         current_key = _pem_key(_read_priv(os.path.join(cert_dir, 'ca.pem')))
     except Exception:
         current_key = ''
-    if _pem_key(target[0]) == current_key:
+    if target and _pem_key(target[0]) == current_key:
         return jsonify({'error': f'{old_ca_alias} is the current intermediate CA: revoking it would cut off '
                                  'every device. Nothing was changed.'}), 400
-    if _pem_self_signed(target[0]):
+    if target and _pem_self_signed(target[0]):
         return jsonify({'error': f'{old_ca_alias} is a root CA. Revoke removes root CAs from the trust list '
                                  'on its own; pick an old intermediate. Nothing was changed.'}), 400
     live = _rotate_tak_live_certs_by_issuer()
@@ -112968,8 +112972,11 @@ def _revoke_old_ca_start(data, finish=None):
     server_signer = _tak_server_cert_mode(cert_dir) if own_cert else 'custom'
     # v10.5.2: Finish of a bridge window moves 8089 first (the cut), then revokes.
     bridge_phase = bool(finish) and finish.get('phase') == 'bridge'
+    # 'intermediate' in a bridge window: an earlier Finish moved 8089 and then stopped before the
+    # window closed. Only the revoke is left, and Finish is the only action not refused then.
+    already_cut = bridge_phase and server_signer == 'intermediate'
     cut = bridge_phase
-    if cut and server_signer not in ('bridge', 'custom'):
+    if cut and server_signer not in ('bridge', 'custom', 'intermediate'):
         return jsonify({'error': f'The rotation is open as a bridge, but port 8089 is not on '
                                  f'{finish.get("old_ca_cn")} (it reads as {server_signer}). Check the TAK '
                                  'Server certificate card. Nothing was changed.'}), 409
@@ -113014,6 +113021,8 @@ def _revoke_old_ca_start(data, finish=None):
                     raise Exception('Port 8089 could not be moved to the new CA. The old certificate is '
                                     'back and nothing was revoked; the rotation stays open')
                 log(f"✓ 8089 now signed by {new_ca_name}")
+            elif already_cut:
+                log(f"  Already signed by {new_ca_name or 'the new CA'} (an earlier Finish moved it), left as it is")
             elif server_signer == 'bridge':
                 # Revoke of an older CA during a bridge: 8089 is on the window's old CA, which stays.
                 log(f"  Signed by {bridge_st.get('old_ca_cn')} until Finish rotation, left as it is")
@@ -113024,13 +113033,16 @@ def _revoke_old_ca_start(data, finish=None):
 
             log("")
             log(f"Step 2/5: Removing {old_ca_alias} from {ts_name}...")
-            # ops #1530: the password goes to keytool's prompt on stdin, never in argv.
-            _good, _out = _rotate_sh(['keytool', '-delete', '-alias', old_ca_alias, '-keystore', ts_path],
-                                     (cert_pass or '') + '\n')
-            if not _good:
-                log(f"  ✗ Failed: {_out.strip()[-200:]}")
-                raise Exception(f'keytool could not remove {old_ca_alias}; nothing was revoked')
-            log(f"✓ {old_ca_alias} removed")
+            if already_out:
+                log(f"✓ {old_ca_alias} was already removed by an earlier Finish")
+            else:
+                # ops #1530: the password goes to keytool's prompt on stdin, never in argv.
+                _good, _out = _rotate_sh(['keytool', '-delete', '-alias', old_ca_alias, '-keystore', ts_path],
+                                         (cert_pass or '') + '\n')
+                if not _good:
+                    log(f"  ✗ Failed: {_out.strip()[-200:]}")
+                    raise Exception(f'keytool could not remove {old_ca_alias}; nothing was revoked')
+                log(f"✓ {old_ca_alias} removed")
 
             log("")
             log("Step 3/5: Removing root CAs from TAK Server's trust list...")
@@ -113125,7 +113137,8 @@ def _revoke_old_ca_start(data, finish=None):
                 msg += ' ⚠ ' + ' ⚠ '.join(p[0].upper() + p[1:] + '.' for p in problems)
             # v10.3.5 W10: revoking the window's old CA closes the window (and its reminders).
             st = _ca_rotation_state_load()
-            if st and (_pem_cn_and_expiry(target[0])[0] or old_ca_alias).lower() == str(st.get('old_ca_cn')).lower():
+            if st and (already_out or (_pem_cn_and_expiry(target[0])[0] or old_ca_alias).lower()
+                       == str(st.get('old_ca_cn')).lower()):
                 _ca_rotation_state_save({})
                 log(f"  Rotation window for {st.get('old_ca_cn')} closed; no more reminders")
             log("")
