@@ -163,6 +163,39 @@
   {% endif %}
 
   {% if cloudtak.running and not deploying %}
+  <!-- GH #154, ops #62: hidden until this box has a CloudTAK that can do it (14.20.0) -->
+  <div class="card" id="ct-sso-card" style="display:none;margin-bottom:20px">
+    <div class="card-title">🔑 Sign in to CloudTAK with Authentik</div>
+    <p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:10px">Adds a "Sign in with SSO" button to CloudTAK. Everyone keeps the CloudTAK account they have, and the password still works. Turning it on or off restarts CloudTAK (about a minute).</p>
+    <div id="ct-sso-status" style="font-family:'JetBrains Mono',monospace;font-size:13px;margin-bottom:10px"></div>
+    <button type="button" class="btn btn-ghost" id="ct-sso-btn" style="display:none"></button>
+    <pre id="ct-sso-log" style="display:none;margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-secondary);white-space:pre-wrap;max-height:220px;overflow:auto"></pre>
+  </div>
+  <script>
+  (function(){
+    var $=function(x){return document.getElementById("ct-sso-"+x);},card=$("card"),st=$("status"),btn=$("btn"),log=$("log"),timer=null;
+    function paint(d){
+      var job=d.job||{},busy=!!job.running;
+      card.style.display=(d.reason==="no-cloudtak"||d.reason==="old-cloudtak")&&d.state!=="drift"?"none":"block";
+      st.style.color=d.state==="on"?"var(--green)":d.state==="drift"?"var(--yellow)":"var(--text-dim)";
+      st.textContent=d.state==="on"?"✓ On":d.state==="off"?"Off":(d.state==="drift"?"⚠ On, but it cannot work now: ":"Not available: ")+(d.reason_text||"");
+      btn.style.display="none";
+      if(!busy&&d.state!=="unavailable"){btn.dataset.act=d.state==="off"?"enable":"disable";btn.textContent=d.state==="off"?"Turn on":"Turn off";btn.style.display="inline-block";}
+      if(busy||(job.log&&job.log.length)){log.style.display="block";log.textContent=(job.log||[]).join("\n")+(busy?"\n… working":(job.message?"\n"+job.message:""));}
+      if(busy&&!timer){timer=setInterval(load,4000);} if(!busy&&timer){clearInterval(timer);timer=null;}
+    }
+    function load(){fetch("/api/cloudtak/sso/status",{credentials:"same-origin"}).then(function(r){return r.json();}).then(paint).catch(function(){});}
+    btn.addEventListener("click",function(){
+      var act=btn.dataset.act;
+      if(!confirm((act==="enable"?"Turn on":"Turn off")+" Authentik sign-in for CloudTAK? CloudTAK restarts (about a minute).")){return;}
+      btn.style.display="none";
+      fetch("/api/cloudtak/sso/"+act,{method:"POST",credentials:"same-origin"}).then(function(r){return r.json();}).then(function(d){
+        if(!d.ok){st.textContent=d.error||"Could not start.";btn.style.display="inline-block";return;} load();
+      }).catch(function(){st.textContent="The request failed. Reload the page.";});
+    });
+    load();
+  })();
+  </script>
   <!-- v10.3.4 W9: one button connects CloudTAK to TAK Server (first-time setup) or
        reconnects it with a current certificate after a CA rotation / revoke. -->
   <div class="card" id="ct-connect-card" style="margin-bottom:20px">

@@ -17,8 +17,8 @@
 """CloudTAK sign-in through Authentik (GH #154, ops #62). CloudTAK v14.20.0 is the first release that has it.
 
 This file holds the parts that need no box: which boxes may have it, what the Authentik provider looks like,
-which settings CloudTAK gets, and `converge()`, which takes the Authentik calls as a function. NOT connected to
-the console yet: app.py does not import it. CLOUDTAK_MAX_VERSION is 14.10.0, so no box runs a CloudTAK that can use it.
+which settings CloudTAK gets, and `converge()`, which takes the Authentik calls as a function. app.py (_ct_sso_*)
+does the rest. CLOUDTAK_MAX_VERSION is 14.10.0 today, so no box has a CloudTAK that can use it and the page hides it.
 
 Facts this file relies on (read in the code of CloudTAK v14.20.0 and @tak-ps/node-tak 12.44.0, Dec 22, 2026;
 none of it was seen on a box yet):
@@ -59,6 +59,8 @@ REASONS = {
     'old-cloudtak': 'This needs CloudTAK 14.20.0 or newer. Update CloudTAK first.',
     'tak-sso-off': ('Turn on "Sign in with Authentik" on the TAK Server page first. CloudTAK gets each user\'s '
                     'certificate from TAK Server with that sign-in.'),
+    'remote': 'CloudTAK runs on another host here. This sign-in is not offered for that layout yet.',
+    'odd-port': 'Caddy on this box does not use the standard HTTPS port (443). This sign-in is not offered for that setup yet.',
     'no-domain': 'CloudTAK needs a public name with a real certificate for single sign-on.',
 }
 _ID_RE = re.compile(r'[A-Za-z0-9_-]{16,256}')
@@ -73,14 +75,14 @@ def version_tuple(text):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
-def page_state(installed, version, tak_sso_on, map_host, authentik_host, enabled):
+def page_state(installed, version, tak_sso_on, map_host, authentik_host, enabled, local=True, standard_port=True):
     """{'state': 'unavailable' | 'off' | 'on' | 'drift', 'reason', 'reason_text'}.
 
     'drift': it was turned on, and something it needs is gone (the page must say so, not hide it)."""
     v = version_tuple(version)
-    reason = ('no-cloudtak' if not installed else 'old-cloudtak' if not v or v < MIN_VERSION
+    reason = ('no-cloudtak' if not installed else 'remote' if not local else 'old-cloudtak' if not v or v < MIN_VERSION
               else 'no-domain' if not (_tak.is_public_host(map_host) and _tak.is_public_host(authentik_host))
-              else 'tak-sso-off' if not tak_sso_on else '')
+              else 'odd-port' if not standard_port else 'tak-sso-off' if not tak_sso_on else '')
     state = ('drift' if reason else 'on') if enabled else ('unavailable' if reason else 'off')
     return {'state': state, 'reason': reason, 'reason_text': REASONS.get(reason, '')}
 
@@ -175,6 +177,18 @@ def env_off():
     return dict(zip(ENV_KEYS, ('false', 'false', '', '', '', '', '', '')))
 
 
-def compose_environment(env):
-    """For the `api` service in docker-compose.override.yml: CloudTAK's own compose file does not pass these on."""
-    return [f'{k}=${{{k}}}' for k in ENV_KEYS if k in env]
+def compose_environment():
+    """Lines for the `api` service in docker-compose.override.yml, each value taken from .env. A missing value means off."""
+    return ''.join(f'      {k}: "${{{k}:-{"false" if k.endswith(("_enabled", "_enforced")) else ""}}}"\n' for k in ENV_KEYS)
+
+
+def remove(api):
+    """Takes our application, provider and scope out of Authentik; nothing else. A thing that is gone is fine."""
+    for path, name in (('core/applications/?superuser_full_list=true&page_size=100', None),
+                       ('providers/oauth2/?page_size=100&search=CloudTAK', PROVIDER_NAME),
+                       ('propertymappings/provider/scope/?page_size=200', MAPPING_NAME)):
+        for row in (api('GET', path) or {}).get('results', []):
+            if name is None and row.get('slug') == SLUG:
+                api('DELETE', f'core/applications/{SLUG}/')
+            elif name is not None and row.get('name') == name:
+                api('DELETE', f"{path.split('?')[0]}{row['pk']}/")
