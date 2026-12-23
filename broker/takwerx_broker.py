@@ -11661,6 +11661,24 @@ def _audit_line_ts(line):
         return None
 
 
+def _audit_ts_reader():
+    """_audit_line_ts with the last minute remembered, for reading a whole log in order. strptime on
+    each of about a million lines held the broker's start for 17-37 s (v10.4.0 T&E); the console
+    waits 30 s. Same answer for every line: anything but plain 'MM:SS' goes to _audit_line_ts."""
+    last_minute, base = None, None
+
+    def read(line):
+        nonlocal last_minute, base
+        sec = line[17:19]
+        if line[16:17] != ':' or len(sec) != 2 or not (sec.isascii() and sec.isdigit()) or sec > '59':
+            return _audit_line_ts(line)
+        minute = line[:16]
+        if minute != last_minute:
+            last_minute, base = minute, _audit_line_ts(minute + ':00')
+        return None if base is None else base + int(sec)
+    return read
+
+
 def _audit_clean_window(now=None):
     """Evaluate the ENFORCE flip gate against the broker's own audit history:
     returns (clean: bool, why: str, clean_since: str|None). Clean means the log
@@ -11670,13 +11688,14 @@ def _audit_clean_window(now=None):
     files = [AUDIT_LOG + (('.%d' % i) if i else '') for i in range(10, -1, -1)]
     oldest_ts = None
     newest_wd = None
+    line_ts = _audit_ts_reader()
     for fp in files:
         if not os.path.isfile(fp):
             continue
         try:
             with open(fp, errors='replace') as f:
                 for line in f:
-                    ts = _audit_line_ts(line)
+                    ts = line_ts(line)
                     if ts is None:
                         continue
                     if oldest_ts is None or ts < oldest_ts:
