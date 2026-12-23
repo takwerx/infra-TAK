@@ -957,8 +957,9 @@ _STAGGER_STEP_RES = (
     # GH #756: `timeout N` bounds a stop dockerd never answers (coreutils timeout, PATH as
     # every other step here). The bare form stays for units written before.
     re.compile(rf'(timeout [0-9]{{1,4}} )?docker stop( {_CONTAINER_RE})+ 2>/dev/null; true'),
-    re.compile(r'echo "(Starting [A-Za-z ]{1,40}\.\.\.|All containers started)"'),
-    re.compile(rf'docker start( {_CONTAINER_RE})+'),
+    re.compile(r'echo "(Starting [A-Za-z ]{1,40}\.\.\.|All containers started|Boot order done)"'),
+    # the `|| echo` keeps the chain going when a container is gone; the bare form stays
+    re.compile(rf'docker start( {_CONTAINER_RE})+( \|\| echo "Not every [A-Za-z ]{{1,40}} container started")?'),
     re.compile(r'sleep [0-9]{1,3}'),
 )
 # TAK Portal: compose up from its module dir (compose itself is W3's job)
