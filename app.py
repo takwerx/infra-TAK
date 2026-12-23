@@ -61849,7 +61849,7 @@ srtAddress: :8890
 paths:
   teststream:
     record: no
-  all_others:
+  all_others: {{}}
   ~^live/(.+)$:
     runOnReady: ffmpeg -i rtsp://localhost:8554/live/$G1 -c copy -f rtsp rtsp://localhost:8554/$G1
     runOnReadyRestart: true
@@ -62260,9 +62260,16 @@ WantedBy=multi-user.target
             except Exception as _pe:
                 plog(f"  ⚠ Could not chown web editor paths: {_pe}")
 
-        subprocess.run(_sudo_wrap(['systemctl', 'start', 'mediamtx']), capture_output=True)
+        # ops #2623: the web editor rewrites mediamtx.yml in its start-up patches, before it listens
+        # on 5080. MediaMTX started first, saw the file change at once and could read it half
+        # written: defaults, no all_others, so every publish got 400 "path is not configured"
+        # until the next reload. Start the editor first and wait for its port; then MediaMTX
+        # reads the finished file.
         if os.path.exists(editor_file):
             subprocess.run(_sudo_wrap(['systemctl', 'start', 'mediamtx-webeditor']), capture_output=True)
+            if not _mediamtx_wait_editor_patched():
+                plog("  ⚠ The web editor did not open its port in 40 seconds; starting MediaMTX anyway")
+        subprocess.run(_sudo_wrap(['systemctl', 'start', 'mediamtx']), capture_output=True)
         plog("✓ Services enabled and started")
         # ops #649: never leave the editor on admin/admin. Before Caddy publishes it below.
         if os.path.exists(editor_file):
@@ -145217,6 +145224,21 @@ def _mediamtx_unit_text_as(txt, user, editor=False):
         for key, val in _MEDIAMTX_EDITOR_ENV:
             new = _unit_text_with_env(new, key, val)
     return new
+
+
+def _mediamtx_wait_editor_patched(port=5080, timeout=40):
+    """ops #2623: True once the web editor listens on 127.0.0.1:`port`. Its start-up patches
+    (they may rewrite mediamtx.yml) all run before it listens, so after this MediaMTX can
+    read a finished file. False on timeout; the caller starts MediaMTX anyway."""
+    import socket
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=1):
+                return True
+        except OSError:
+            time.sleep(1)
+    return False
 
 
 def _mediamtx_hand_over_files(user, plog=None):
