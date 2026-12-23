@@ -598,3 +598,244 @@ def test_a_relative_name_is_resolved_from_the_working_folder(tree):
     assert _exec(['cp', str(out / 'src'), 'y.pem'], cwd=root / 'certs' / 'files') == (0, '')
     assert (root / 'certs' / 'files' / 'y.pem').read_text() == '<new/>\n'
     assert _untouched(out)
+
+
+def test_the_tak_folder_itself_may_be_a_link(tree, tmp_path, monkeypatch):
+    """Container TAK Server: /opt/tak is a link to the bundle folder. The steps work
+    below it, and a link at a name below it is refused as on a native box."""
+    root, out = tree
+    link = tmp_path / 'opt-tak'
+    os.symlink(str(root), str(link))
+    monkeypatch.setattr(B, 'TAK_TREE_ROOT', str(link), raising=False)
+    files = link / 'certs' / 'files'
+    assert _exec(['cp', out / 'src', files / 'a.pem']) == (0, '')
+    assert _exec(['mkdir', '-p', link / 'snapshots' / 's1']) == (0, '')
+    assert _exec(['mv', files / 'a.pem', link / 'snapshots' / 's1' / 'a.pem']) == (0, '')
+    assert (root / 'snapshots' / 's1' / 'a.pem').read_text() == '<new/>\n'
+    assert _exec(['rm', '-rf', link / 'snapshots']) == (0, '')
+    assert not (root / 'snapshots').exists()
+    os.symlink(str(out / 'target'), str(files / 'takserver-le.jks'))
+    with pytest.raises(B.Denied, match='symbolic link'):
+        _exec(['cp', out / 'src', files / 'takserver-le.jks'])
+    assert _untouched(out)
+
+
+# ── a console that runs as root: plain shell lines of the deploy and certificate steps ──
+
+class _UserOs(_RootOs):
+    @staticmethod
+    def getuid():
+        return 1000
+
+
+class _Runs:
+    """Stand-in for subprocess: keeps each call."""
+
+    def __init__(self):
+        self.calls = []
+
+    def run(self, cmd, **kw):
+        self.calls.append((cmd, kw))
+        return 'ran'
+
+
+def _line_ns(script, os_mod=_RootOs):
+    import shlex
+    ns = _sudo_wrap_ns(script)
+    ns.update(os=os_mod, shlex=shlex, subprocess=_Runs())
+    src = APP[APP.index('def _tak_file_line_argv('):APP.index('_BROKER_SHIM_DIR = ')]
+    exec(compile(src, 'app_shell_line_slice', 'exec'), ns)
+    return ns
+
+
+_SCRIPT = str(REPO / 'broker' / 'takwerx_broker.py')
+_F = '/opt/tak/certs/files'
+_PLAIN_LINES = (
+    (f'cp {_F}/ca.pem {_F}/ca-old.pem', ['cp', _F + '/ca.pem', _F + '/ca-old.pem']),
+    ('cp -p /var/snap/CoreConfig.xml /opt/tak/CoreConfig.xml',
+     ['cp', '-p', '/var/snap/CoreConfig.xml', '/opt/tak/CoreConfig.xml']),
+    ('cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml',
+     ['cp', '/opt/tak/CoreConfig.example.xml', '/opt/tak/CoreConfig.xml']),
+    (f'cp -rp {_F} {_F}.rb-new', ['cp', '-rp', _F, _F + '.rb-new']),
+    (f'mv -f {_F}.rb-new {_F}', ['mv', '-f', _F + '.rb-new', _F]),
+    (f'rm -rf {_F}', ['rm', '-rf', _F]),
+    (f"rm -f '{_F}/takserver-le.jks'", ['rm', '-f', _F + '/takserver-le.jks']),
+    ('rm -f /opt/tak/CoreConfig.xml.backup', ['rm', '-f', '/opt/tak/CoreConfig.xml.backup']),
+    (f'mkdir -p {_F}', ['mkdir', '-p', _F]),
+)
+_OTHER_LINES = (
+    f'cp {_F}/a {_F}/b 2>&1',
+    f'cp {_F}/a {_F}/b && chmod 600 {_F}/b',
+    f'rm -f {_F}/a; true',
+    f'rm -f {_F}/*.csr',
+    f'cp $SRC {_F}/b',
+    f'cp ~/a {_F}/b',
+    '[ -f /opt/tak/CoreConfig.xml ] || cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml',
+    f"cp '{_F}/a {_F}/b",                                  # a quote that does not close
+    'cp /tmp/a /etc/b',                                    # no name below the folder
+    f'chown -h tak:tak {_F}/ca.pem',                       # not one of the six tools
+    f'sed -i s/a/b/ {_F}/x',
+    f"docker run --rm -v /srv/tak:/opt/tak:z --entrypoint bash takserver -c 'cp {_F}/a {_F}/b' 2>&1",
+    'systemctl restart takserver',
+)
+
+
+def test_root_console_sends_a_plain_file_line_to_the_same_step():
+    import sys
+    line = _line_ns(_SCRIPT)['_tak_file_line_argv']
+    head = [sys.executable, '-I', _SCRIPT, 'tak-tree', '--']
+    for cmd, argv in _PLAIN_LINES:
+        assert line(cmd) == head + argv, cmd
+    for cmd in _OTHER_LINES:
+        assert line(cmd) is None, cmd
+    assert line(None) is None and line(['rm', '-rf', _F]) is None
+
+
+def test_a_file_line_is_as_before_where_the_console_is_not_root_or_has_no_step():
+    user = _line_ns(_SCRIPT, _UserOs)['_tak_file_line_argv']
+    old = _line_ns('/nonexistent/takwerx_broker.py')['_tak_file_line_argv']
+    for cmd, _argv in _PLAIN_LINES:
+        assert user(cmd) is None, cmd
+        assert old(cmd) is None, cmd
+
+
+def test_a_plain_file_line_becomes_the_line_that_runs_the_step():
+    import shlex
+    import sys
+    head = [sys.executable, '-I', _SCRIPT, 'tak-tree', '--']
+    root = _line_ns(_SCRIPT)['_tak_file_line']
+    user = _line_ns(_SCRIPT, _UserOs)['_tak_file_line']
+    old = _line_ns('/nonexistent/takwerx_broker.py')['_tak_file_line']
+    for cmd, argv in _PLAIN_LINES:
+        got = root(cmd)
+        assert isinstance(got, str) and shlex.split(got) == head + argv, cmd
+        assert user(cmd) == cmd and old(cmd) == cmd, cmd
+    for cmd in _OTHER_LINES:
+        assert root(cmd) == cmd and user(cmd) == cmd, cmd
+    # a name with a space stays one word on the new line
+    got = root(f"rm -f '{_F}/my cert.pem'")
+    assert shlex.split(got) == head + ['rm', '-f', _F + '/my cert.pem']
+
+
+def test_certificate_steps_keep_the_container_form_of_a_line():
+    """Container TAK Server: a certificate step's file line runs inside the image, as
+    before. Native on a root console: the same line goes to the step. Not root: no change."""
+    import shlex
+    import sys
+    head = [sys.executable, '-I', _SCRIPT, 'tak-tree', '--']
+    start = APP.index('def _rotate_tak_cert_cmd(')
+    src = APP[start:APP.index('\ndef ', start + 1)]
+    lines = (f'cp {_F}/ca.pem {_F}/ca-old.pem', f'mv -f {_F}.rb-new {_F}',
+             f'rm -rf {_F}.rb-old', f'mkdir -p {_F}')
+    for os_mod in (_RootOs, _UserOs):
+        for container in (True, False):
+            ns = {'os': os_mod, 'shlex': shlex, 'TAK_CONTAINER': 'takserver',
+                  '_tak_is_container': lambda c=container: c,
+                  '_tak_file_line': _line_ns(_SCRIPT, os_mod)['_tak_file_line']}
+            exec(compile(src, 'app_rotate_cmd_slice', 'exec'), ns)
+            for cmd in lines:
+                got = ns['_rotate_tak_cert_cmd'](cmd)
+                if container:
+                    assert got.startswith('docker run --rm ') and got.endswith(' 2>&1'), cmd
+                    assert shlex.quote(cmd) in got, cmd
+                elif os_mod is _RootOs:
+                    assert shlex.split(got) == head + cmd.split(), cmd
+                else:
+                    assert got == cmd, cmd
+            # lines the function does not change stay as they are
+            for cmd in (f'cp {_F}/ca.pem {_F}/ca-old.pem 2>&1', 'echo done'):
+                if not container:
+                    assert ns['_rotate_tak_cert_cmd'](cmd) == cmd, cmd
+    # each certificate step gives its line to this function before it runs it
+    assert APP.count('cmd = _rotate_tak_cert_cmd(cmd)') == 5
+    assert APP.count('r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=120)') >= 5
+
+
+def test_the_certificate_line_function_needs_no_new_name_where_the_console_is_not_root():
+    """Older tests run this function with their own short list of names."""
+    import shlex
+    start = APP.index('def _rotate_tak_cert_cmd(')
+    src = APP[start:APP.index('\ndef ', start + 1)]
+    for container in (True, False):
+        ns = {'os': _UserOs, 'shlex': shlex, 'TAK_CONTAINER': 'takserver',
+              '_tak_is_container': lambda c=container: c}
+        exec(compile(src, 'app_rotate_cmd_slice', 'exec'), ns)
+        assert ns['_rotate_tak_cert_cmd']('echo done') == 'echo done'
+        if not container:
+            assert ns['_rotate_tak_cert_cmd'](f'rm -rf {_F}.rb-old') == f'rm -rf {_F}.rb-old'
+
+
+def _run_cmd_ns(result, has_file=False, uid=0):
+    """run_cmd and the CoreConfig.xml seed from app.py, with `result` in place of the run."""
+    import datetime as _dt
+    import subprocess
+    import types
+    log, lines = [], []
+
+    def _run(cmd, **kw):
+        assert kw.get('shell') is True
+        lines.append(cmd)
+        return result
+
+    fake_os = types.SimpleNamespace(path=types.SimpleNamespace(isfile=lambda p: has_file),
+                                    getuid=lambda: uid)
+    fake_sub = types.SimpleNamespace(run=_run, TimeoutExpired=subprocess.TimeoutExpired)
+    ns = {'deploy_log': log, 'log_step': log.append, 'datetime': _dt.datetime,
+          'subprocess': fake_sub, 'os': fake_os, '_tak_is_container': lambda: False,
+          '_broker_shim_env': lambda: None, '_tak_reap_aux_jvms': lambda step: None}
+    if uid == 0:
+        ns['_tak_file_line'] = lambda cmd: 'STEP ' + cmd
+    src = APP[APP.index('\ndef run_cmd('):APP.index('\ndef wait_for_package_lock(')]
+    exec(compile(src, 'app_run_cmd_slice', 'exec'), ns)
+    return ns, log, lines
+
+
+def test_run_cmd_gives_its_line_to_the_step_on_a_root_console_only():
+    cp = 'cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml'
+    ns, log, lines = _run_cmd_ns(_done(0))
+    assert ns['run_cmd'](cp, check=False) is True and lines == ['STEP ' + cp]
+    # not root: the line is as before, and the new name is not needed
+    ns, log, lines = _run_cmd_ns(_done(0), uid=1000)
+    assert ns['run_cmd'](cp, check=False) is True and lines == [cp] and log == []
+
+
+def _done(code, err=''):
+    import subprocess
+    return subprocess.CompletedProcess('x', code, '', err)
+
+
+def test_run_cmd_shows_a_refused_link_also_where_a_failure_is_not_an_error():
+    refused = 'takwerx_broker: DENIED: /opt/tak/CoreConfig.xml is a symbolic link; not copied'
+    cp = 'cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml'
+    ns, log, lines = _run_cmd_ns(_done(126, refused + '\n'))
+    assert ns['run_cmd'](cp, check=False, quiet=True) is True
+    assert lines == ['STEP ' + cp] and log == ['  ✗ ' + refused]
+    # with check: one failure line and the reason, once
+    ns, log, _ = _run_cmd_ns(_done(126, refused + '\n'))
+    assert ns['run_cmd'](cp) is False
+    assert log == ['✗ Command failed (exit 126)', '  ✗ ' + refused]
+    # a different refusal, and a plain failure, stay silent without check, as before
+    for res in (_done(126, 'takwerx_broker: DENIED: sed: not on the list\n'),
+                _done(1, "rm: cannot remove '/opt/tak/x': No such file or directory\n"),
+                _done(0)):
+        ns, log, _ = _run_cmd_ns(res)
+        assert ns['run_cmd']('rm -f /opt/tak/CoreConfig.xml.backup', check=False, quiet=True) is True
+        assert log == []
+
+
+def test_coreconfig_seed_is_one_plain_copy_and_only_when_there_is_no_file():
+    cp = 'cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml'
+    ns, log, lines = _run_cmd_ns(_done(0), has_file=True)
+    ns['_seed_coreconfig_from_example']()
+    assert lines == [] and log == ['Seeding CoreConfig.xml from example...']
+    ns, log, lines = _run_cmd_ns(_done(0), has_file=False)
+    ns['_seed_coreconfig_from_example']()
+    assert lines == ['STEP ' + cp] and log == ['Seeding CoreConfig.xml from example...']
+    assert line_is_plain(cp)
+    assert APP.count('_seed_coreconfig_from_example()') == 3          # the def's own text + 2 deploys
+    assert '|| cp /opt/tak/CoreConfig.example.xml' not in APP
+    assert "run_cmd('rm -f /opt/tak/CoreConfig.xml.backup', check=False" in APP
+
+
+def line_is_plain(cmd):
+    return _line_ns(_SCRIPT)['_tak_file_line_argv'](cmd) is not None

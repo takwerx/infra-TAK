@@ -477,6 +477,36 @@ def _tak_tree_root_route(cmd):
 # carries the test6 incident; fail2ban takes it through the infratak-ufw action.
 _UFW_LOCK_PATH = '/run/infratak-ufw.lock'
 
+
+def _tak_file_line_argv(cmd):
+    """ops #2605: a console that runs as root runs a shell line direct, with no broker
+    shim in between. When `cmd` is one plain cp, mv, rm, mkdir, rmdir or install (no
+    shell operator, no expansion) that names a path below /opt/tak, return it as the
+    argv _sudo_wrap gives, so the line takes the same link-safe step as on a broker
+    box. Any other line, and every line on a console that is not root, returns None:
+    the caller runs it as before."""
+    if not isinstance(cmd, str) or _TAK_TREE_ROOT not in cmd or os.getuid() != 0:
+        return None
+    if any(c in cmd for c in '|&;<>()$`*?[]{}~#!\\\n'):
+        return None
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return None
+    if not argv or argv[0].rsplit('/', 1)[-1] not in ('cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install'):
+        return None
+    wrapped = _sudo_wrap(argv)
+    return None if wrapped == argv else wrapped
+
+
+def _tak_file_line(cmd):
+    """The shell line to run for `cmd`. ops #2605: on a root console a plain file step
+    below /opt/tak becomes the line that runs the link-safe step (_tak_file_line_argv).
+    Each other line, and each line on a console that is not root, comes back as it is."""
+    argv = _tak_file_line_argv(cmd)
+    return cmd if argv is None else shlex.join(argv)
+
+
 _BROKER_SHIM_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.shims')
 
 
@@ -5029,9 +5059,12 @@ def _rotate_tak_cert_cmd(cmd):
         owned by the console user / container uid), keep the rest of the && chain.
       - `systemctl restart takserver`    → `docker restart takserver`.
     NO-OP on native (.deb/.rpm) — that path keeps its byte-identical runuser/systemctl
-    commands. Pass a single shell-string command; returns the translated shell string."""
+    commands. Pass a single shell-string command; returns the translated shell string.
+    ops #2605: on a root console (no broker shim in front of the shell) a plain cp, mv,
+    rm or mkdir line below /opt/tak comes back as the line that runs the link-safe step
+    (_tak_file_line). A line that runs inside the image is not changed."""
     if not _tak_is_container():
-        return cmd
+        return _tak_file_line(cmd) if os.getuid() == 0 else cmd
     if 'systemctl restart takserver' in cmd:
         return 'docker restart takserver 2>&1'
     if 'runuser -u tak -- ' in cmd:
@@ -5059,7 +5092,7 @@ def _rotate_tak_cert_cmd(cmd):
         tak_real = os.path.realpath('/opt/tak')
         return (f"docker run --rm -v {shlex.quote(tak_real)}:/opt/tak:z "
                 f"--entrypoint bash {TAK_CONTAINER} -c {shlex.quote(cmd)} 2>&1")
-    return cmd
+    return _tak_file_line(cmd) if os.getuid() == 0 else cmd
 
 def _rotate_tak_cert_argv(argv, stdin=False):
     """argv twin of _rotate_tak_cert_cmd() for `runuser -u tak -- <tool ...>` (ops #163): the
@@ -19866,7 +19899,10 @@ def takserver_two_server_deploy_server_two():
     # so the JDBC patch below runs (mirrors the single-server RHEL deploy); else TAK keeps the
     # default localhost JDBC and never connects to Server One.
     if _distro_family() == 'rhel' and not os.path.exists(core_config) and os.path.exists('/opt/tak/CoreConfig.example.xml'):
-        run_cmd('cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml 2>&1; chown -h tak:tak /opt/tak/CoreConfig.xml 2>/dev/null; true', check=False, quiet=True)
+        # ops #2605: one plain command per line, so a root console sends the cp to the
+        # link-safe step (_tak_file_line); a compound line runs in the shell as it is.
+        run_cmd('cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', check=False, quiet=True)
+        run_cmd('chown -h tak:tak /opt/tak/CoreConfig.xml', check=False, quiet=True)
     if os.path.exists(core_config):
         try:
             # v10.0.5 non-root: read/write CoreConfig via the broker (literal `sudo
@@ -125403,10 +125439,18 @@ def run_cmd(cmd, desc=None, check=True, quiet=False, log=None, input=None):
             _tak_reap_aux_jvms(_step)
             cmd = 'systemctl start takserver'
             _tak_cmd = ''
+        if os.getuid() == 0:
+            # ops #2605: a root console has no broker shim in front of a shell line. A plain
+            # cp, mv, rm, mkdir, rmdir or install below /opt/tak takes the link-safe step.
+            cmd = _tak_file_line(cmd)
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=600,
                            env=_broker_shim_env(), input=input)
         if _tak_cmd == 'systemctl stop takserver':
             _tak_reap_aux_jvms(_step)
+        if not check and r.returncode == 126 and 'is a symbolic link' in (r.stderr or ''):
+            # ops #2605: a file step that was refused for a link says so, also where a
+            # failure is not an error for the caller (with check, the lines below print it).
+            sink.append(f"  ✗ {r.stderr.strip().splitlines()[-1]}")
         if not quiet and r.stdout.strip():
             for line in r.stdout.strip().split('\n'):
                 if 'NEEDRESTART' not in line:
@@ -125432,6 +125476,15 @@ def run_cmd(cmd, desc=None, check=True, quiet=False, log=None, input=None):
     except Exception as e:
         _step(f"✗ {str(e)}")
         return False
+
+def _seed_coreconfig_from_example():
+    """TAK Server deploy: make CoreConfig.xml from CoreConfig.example.xml when there is
+    none. ops #2605: the test is done here and the copy is one plain command, so a
+    root console sends it to the link-safe step (_tak_file_line)."""
+    log_step("Seeding CoreConfig.xml from example...")
+    if not os.path.isfile('/opt/tak/CoreConfig.xml'):
+        run_cmd('cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', check=False)
+
 
 def wait_for_package_lock():
     """Wait for unattended-upgrades to finish (common on fresh VPS).
@@ -126704,7 +126757,7 @@ def _deploy_takserver_container(config):
             _sdb = load_settings(); _sdb['tak_db_password'] = db_pass; save_settings(_sdb)
         except Exception:
             pass
-        run_cmd('[ -f /opt/tak/CoreConfig.xml ] || cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', "Seeding CoreConfig.xml from example...", check=False)
+        _seed_coreconfig_from_example()
         # ops #1530: the sed program holds the password, so it goes to sed on stdin; on the
         # command line every local account could read it in `ps`.
         run_cmd("sed -i -f /dev/stdin /opt/tak/CoreConfig.xml /opt/tak/CoreConfig.example.xml",
@@ -126917,7 +126970,7 @@ def _deploy_takserver_container(config):
         # ── Step 8/9: Re-run takserver WITH host ports (two-phase) ──────────
         log_step(""); log_step("━━━ Step 8/9: Final TAK Server run (publishing ports) ━━━")
         run_cmd(f'docker rm -f {TAK_CONTAINER} 2>/dev/null; true', check=False)
-        run_cmd('rm -f /opt/tak/CoreConfig.xml.backup 2>/dev/null; true', check=False)
+        run_cmd('rm -f /opt/tak/CoreConfig.xml.backup', check=False, quiet=True)   # ops #2605: plain line
         run_cmd(
             f'docker run -v {shlex.quote(tak_dir)}:/opt/tak:z --restart=always '
             f'-p 8089:8089 -p 8443:8443 -p 8446:8446 '
@@ -127467,7 +127520,7 @@ def run_takserver_deploy(config):
             # CoreConfig.xml; the rpm does not). Seed it so the SHARED Step 8 CoreConfig
             # seds have a file to edit — without this Step 8 fails "CoreConfig.xml not
             # found" on every rpm box. Mirrors the container deploy's seed (line ~53493).
-            run_cmd('[ -f /opt/tak/CoreConfig.xml ] || cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', "Seeding CoreConfig.xml from example...", check=False)
+            _seed_coreconfig_from_example()
             run_cmd('chown -h tak:tak /opt/tak/CoreConfig.xml 2>/dev/null; true', check=False, quiet=True)
             log_step("✓ TAK Server installed")
         else:
