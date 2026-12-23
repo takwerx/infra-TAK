@@ -153,9 +153,12 @@ echo "    Configurator: copied to /data/public/configurator.html"
 # Back up current flows + credentials from running container
 echo "==> Backing up current config from container"
 HAS_EXISTING=true
-_cp_outof /data/flows.json /tmp/flows_current.json || HAS_EXISTING=false
+# ops #2548 (Security): these /tmp copies are private (umask 077 in a subshell, chmod 600 after a docker cp).
+# flows_cred.json is encrypted with the Node-RED credentialSecret, but it is still kept mode 600.
+( umask 077; _cp_outof /data/flows.json /tmp/flows_current.json ) || HAS_EXISTING=false
 # Preserve encrypted credentials file (TLS cert data lives here, not in flows.json)
-_cp_outof /data/flows_cred.json /tmp/flows_cred_backup.json || true
+( umask 077; _cp_outof /data/flows_cred.json /tmp/flows_cred_backup.json ) || true
+chmod 600 /tmp/flows_current.json /tmp/flows_cred_backup.json 2>/dev/null || true
 
 # Configurator configs + TAK settings live in Node-RED context files (global + legacy flow tab).
 # We re-apply these after replacing flows.json so a hot reload cannot persist an empty global state.

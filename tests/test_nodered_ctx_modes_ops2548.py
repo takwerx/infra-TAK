@@ -34,9 +34,9 @@ pytestmark = pytest.mark.skipif(shutil.which('bash') is None or shutil.which('py
                                 reason='needs bash and python3')
 
 # Test markers only. They are not real credentials.
-TOKEN_ID = 'tidSKYDIOTEST01'
-TOKEN = 'tsecSKYDIOMARKERzz9X'
-VIEWER_PW = 'vpassMARKER-zz-77Q'
+TOKEN_ID = 'tidSKYDIOTEST01'  # gitleaks:allow
+TOKEN = 'tsecSKYDIOMARKERzz9X'  # gitleaks:allow
+VIEWER_PW = 'vpassMARKER-zz-77Q'  # gitleaks:allow
 
 CTX = {
     'skydio_configs': [{'configName': 'unit', 'tokenId': TOKEN_ID, 'token': TOKEN,
@@ -231,3 +231,20 @@ def test_no_world_readable_mode_for_the_context_in_deploy_sh():
     bad = re.findall(r'(?:install\s+-m\s*0?[0-7][0-7][4-7]|chmod\s+0?[0-7][0-7][4-7])[^\n]*'
                      r'(?:nr_ctx|CTX_BACKUP|NR_CTX|ctx_deploy_restore)', src)
     assert bad == [], bad
+
+
+def test_flows_backup_copies_in_tmp_are_600(tmp_path):
+    """The flows and flows_cred backups copied out of the container are mode 600 (default umask 022)."""
+    src = _src()
+    m = re.search(r'^(?:\( umask 077; _cp_outof /data/flows\.json[^\n]*\n(?:#[^\n]*\n)*'
+                  r'\( umask 077; _cp_outof /data/flows_cred\.json[^\n]*\n[^\n]*chmod 600[^\n]*\n)',
+                  src, re.M)
+    assert m, 'flows backup block must use umask 077 and chmod 600'
+    block = m.group(0).replace('/tmp/', str(tmp_path) + '/')
+    script = 'umask 022\nHAS_EXISTING=true\n_cp_outof() { echo data > "$2"; }\n' + block + \
+             'echo "HAS=$HAS_EXISTING"\n'
+    out = subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=True).stdout
+    assert 'HAS=true' in out
+    for name in ('flows_current.json', 'flows_cred_backup.json'):
+        mode = stat.S_IMODE(os.stat(tmp_path / name).st_mode)
+        assert mode == 0o600, (name, oct(mode))
