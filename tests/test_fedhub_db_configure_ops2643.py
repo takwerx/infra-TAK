@@ -59,8 +59,8 @@ def _assign(name):
 def _ns():
     ns = {'re': re, 'shlex': shlex}
     exec(_assign('_FEDHUB_SUDO_REFUSED_RE'), ns)
-    exec(_assign('_FEDHUB_DB_SECRET_LINE'), ns)
-    for f in ('_fedhub_sudo_refused', '_fedhub_db_configure_cmd', '_fedhub_hide_db_secrets',
+    exec(_assign('_FEDHUB_VENDOR_MASK_RE'), ns)
+    for f in ('_fedhub_sudo_refused', '_fedhub_db_configure_cmd', '_fedhub_mask_vendor_lines',
               '_fedhub_db_configure_report'):
         exec(_func(f), ns)
     return ns
@@ -247,4 +247,4 @@ def test_every_shape_that_can_hold_the_password_is_hidden(line):
 
 def test_secret_filter_is_used_by_the_report_not_only_defined():
     src = _func('_fedhub_db_configure_report')
-    assert '_fedhub_hide_db_secrets(' in src
+    assert '_fedhub_mask_vendor_lines(' in src
