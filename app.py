@@ -72787,9 +72787,9 @@ def run_cloudtak_deploy(cfg=None):
             f.write(env_content)
         try:
             _pwfile = os.path.join(cloudtak_dir, '.postgres-password')
-            with open(_pwfile, 'w') as _pf:
+            # _open_secret_w: 0600 from the first byte, atomic (CodeQL flagged the plain open() + chmod)
+            with _open_secret_w(_pwfile) as _pf:
                 _pf.write(postgres_pass + '\n')
-            os.chmod(_pwfile, 0o600)
             plog(f"  postgis password saved to {_pwfile} (chmod 600)")
         except Exception as _pwe:
             plog(f"  WARNING: could not save .postgres-password: {_pwe}")
