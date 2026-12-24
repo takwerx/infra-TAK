@@ -551,6 +551,8 @@ PATH_ALLOW_EXACT = (
                                                     # lines and nothing else (_check_modprobe_write)
     '/etc/docker/daemon.json',
     '/swapfile',
+    '/etc/mongod.conf',         # ops #2636: Federation Hub's MongoDB (auth on/off); exact path only,
+                                # root:root 644, 4 KB cap, no link followed (_check_mongod_conf_write)
     '/usr/sbin/ufw',            # ufw->firewalld shim (RHEL); see _check_install
     # Module binaries installed via `install`/`mv` to a system bin dir. EXACT
     # paths only (NOT the /usr/bin or /usr/local/bin PREFIX, which stay denied as
@@ -788,6 +790,7 @@ PATH_CLASS = {
     '/etc/sysctl.conf': DEST_VALIDATED,
     '/etc/docker/daemon.json': DEST_VALIDATED,
     '/swapfile': DEST_DATA,
+    '/etc/mongod.conf': DEST_DATA,               # ops #2636: mongod runs as `mongodb`, root never reads it
     '/usr/sbin/ufw': DEST_ASSET,
     '/usr/bin/caddy': DEST_ASSET,
     '/usr/local/bin/mediamtx': DEST_ASSET,
@@ -1315,10 +1318,65 @@ def _check_modprobe_write(content):
             raise Denied('modprobe: only `install NAME COMMAND` as the hardening list has it: %r' % t[:60])
 
 
+# ops #2636: Federation Hub's MongoDB. The console turns authorization on in /etc/mongod.conf
+# (the vendor's mongod-noauth.conf / mongod-auth.conf, about 600 bytes). mongod runs as
+# `mongodb` and no root unit reads this file, so it is data. Exact path: /etc/mongod*.*
+# and /etc/mongodb/ stay denied. Whole-file write only, small, root:root 644, written by
+# temp file + rename so a link at the name is replaced, never followed.
+MONGOD_CONF_PATH = '/etc/mongod.conf'
+MONGOD_CONF_MAX_BYTES = 4096
+
+
+def _check_mongod_conf_write(req):
+    if req.get('mode', 'w') not in ('w', 'wb'):
+        raise Denied('mongod.conf: write (not append) only')
+    content = base64.b64decode(req.get('content_b64') or '')
+    if not content or len(content) > MONGOD_CONF_MAX_BYTES:
+        raise Denied('mongod.conf: empty or longer than %d bytes' % MONGOD_CONF_MAX_BYTES)
+    if b'\x00' in content:
+        raise Denied('mongod.conf: NUL byte')
+
+
+def _mongod_conf_write(content):
+    """The broker runs as root: the new file is root:root 644 whatever the console asked."""
+    if len(content) > MONGOD_CONF_MAX_BYTES:
+        raise Denied('mongod.conf: longer than %d bytes' % MONGOD_CONF_MAX_BYTES)
+    try:
+        st = os.lstat(MONGOD_CONF_PATH)
+    except FileNotFoundError:
+        st = None
+    if st is not None and (not stat.S_ISREG(st.st_mode) or st.st_nlink > 1):
+        raise Denied('mongod.conf: not a plain file with one name; remove it by hand first')
+    tmp = os.path.join(os.path.dirname(MONGOD_CONF_PATH), '.mongod.conf.tmp-%d-%s' % (os.getpid(), os.urandom(4).hex()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o644)
+            if st is not None:
+                try:   # keep the SELinux label (Rocky), as _atomic_replace does
+                    os.setxattr(tmp, 'security.selinux', os.getxattr(MONGOD_CONF_PATH, 'security.selinux'))
+                except (OSError, AttributeError):
+                    pass
+            _write_all(fd, content)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, MONGOD_CONF_PATH)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _check_validated_write(req):
     """ops #645 W2: the `write` op into a validated destination whose parser is
     built. Others pass for now (PATH_CLASS_PENDING says which part brings them)."""
     p = _abs(req.get('path'))
+    if p == MONGOD_CONF_PATH:
+        _check_mongod_conf_write(req)
     if p == MODPROBE_HARDEN_PATH:
         if req.get('mode', 'w') not in ('w', 'wb'):
             raise Denied('modprobe: write (not append) only')
@@ -4917,6 +4975,11 @@ def _do_write(req):
     content = base64.b64decode(req.get('content_b64') or '')
     mode = req.get('mode', 'w')
     append = mode in ('a', 'ab')
+    if path == MONGOD_CONF_PATH:      # ops #2636: always root:root 644, temp file + rename, no link followed
+        if append:
+            raise Denied('mongod.conf: write (not append) only')
+        _mongod_conf_write(content)
+        return {'ok': True}
     # ops #2545 (both modes): a path below the TAK Server folder is written without
     # resolving any name there through a link.
     tak_path = _tak_tree_norm(path)
