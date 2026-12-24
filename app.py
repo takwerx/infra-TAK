@@ -74399,6 +74399,9 @@ def _cloudtak_api_plugin_preflight(cloudtak_dir, plog, release_tag=''):
 
 
 _CT_MODULE_MISSING_RE = re.compile(r"Cannot find (?:package|module) '([^']+)'")
+# ops #2665: a plugin route the new api cannot load (CloudTAK 14.21.2: `GET /cam-depot/states must
+# declare security ...` at stateless/routes/plugin-cam-depot.ts) crash-loops the api. Name the plugin.
+_CT_PLUGIN_ROUTE_LOG_RE = re.compile(r"stateless/routes/plugin-([A-Za-z0-9_.-]+?)\.(?:ts|js)\b")
 
 
 def _cloudtak_api_stability_watch(cloudtak_dir, plog, remote_cfg=None, seconds=120, interval=10,
@@ -74446,6 +74449,10 @@ def _cloudtak_api_stability_watch(cloudtak_dir, plog, remote_cfg=None, seconds=1
                         m = _CT_MODULE_MISSING_RE.search((lout or '') + '\n' + (lerr or ''))
                         if m:
                             why = f" It cannot find the package '{m.group(1)}'."
+                        else:
+                            pm = _CT_PLUGIN_ROUTE_LOG_RE.search((lout or '') + '\n' + (lerr or ''))
+                            if pm:   # ops #2665
+                                why = f" The plugin '{pm.group(1)}' (plugin-{pm.group(1)}.ts) fails to load."
                     except Exception:
                         pass
                     return False, bad + '.' + why
