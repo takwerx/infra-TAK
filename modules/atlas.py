@@ -7859,7 +7859,12 @@ def uninstall(ctx, job, params):
     # *here* — the point is to leave nothing — where in `remove_instance` it
     # would have taken a running agency's database password.
     s_now = ctx['load_settings']()
-    for key in [k for k in list(s_now) if k.startswith(f'{KEY}_')]:
+    # ⚠️ Except the Remote Assist link record (GH #1025 / ops #2036): its name starts with
+    # `atlas_` too. The console's link run, below, reads it to learn which Remote Assist
+    # tenants are ours to take out, then drops it. Cleared here first, the tenant and its
+    # shared secret stayed in Remote Assist for good (found on a Rocky 9 box).
+    for key in [k for k in list(s_now) if k.startswith(f'{KEY}_')
+                and k != atlas_remote_assist.SECRETS_KEY]:
         s_now.pop(key, None)
     s_now[f'{KEY}_enabled'] = False
     ctx['save_settings'](s_now)

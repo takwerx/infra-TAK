@@ -414,6 +414,35 @@ def test_atlas_removed_clears_remote_assist_and_the_record(box):
     assert b.runs[-2:] == [('ra', 'up -d server'), ('ra', 'restart nginx')]
 
 
+def test_atlas_uninstall_button_takes_the_tenant_out_of_remote_assist(box, monkeypatch):
+    """The real `atlas.uninstall` (the Atlas Uninstall button), not a hand-emptied list.
+    It clears every `atlas_*` setting, and the link record is named `atlas_remote_assist_secrets`.
+    Cleared before the link run, it left Remote Assist with tenant `atlas` and its secret for
+    good (found on a Rocky 9 box, ops #2036)."""
+    b = box()
+    b.converge()
+    assert b.tenants() and b.settings['atlas_remote_assist_secrets']
+    b.settings['atlas_enabled'] = True
+    b.settings['atlas_db_password'] = 'x' * 20
+    b.settings['fqdn'] = 'example.com'
+
+    def fake_remove(ctx, inst):
+        b.instances.remove(inst)
+        return ['removed ' + (inst.get('slug') or 'plain')], []
+    monkeypatch.setattr(atlas, 'remove_instance', fake_remove)
+    monkeypatch.setattr(atlas, 'atlas_root', lambda ctx=None: str(b.tmp / 'no-such-atlas-root'))
+    ctx = {'load_settings': b.ns['load_settings'], 'save_settings': b.ns['save_settings'],
+           '_fw_remove': lambda *a, **k: None, 'generate_caddyfile': lambda s: None,
+           '_caddy_reload': lambda *a, **k: None,
+           'remote_assist_converge': b.ns['_atlas_remote_assist_converge']}
+    res = atlas.uninstall(ctx, None, {})
+    assert res['success'] is True
+    assert b.tenants() == []                                   # the tenant and its secret are gone
+    assert 'atlas_remote_assist_secrets' not in b.settings     # and the record with them
+    assert 'atlas_db_password' not in b.settings               # the rest was still cleared
+    assert b.settings['atlas_enabled'] is False
+
+
 def test_remote_assist_removed_clears_atlas(box):
     b = box()
     b.converge()
