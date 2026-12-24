@@ -96,7 +96,7 @@ def test_failed_chown_says_what_it_means():
 
 def test_chown_is_argv_through_the_broker():
     src = _fn('_tak_coreconfig_give_to_tak')
-    assert "_sudo_wrap(['chown', 'tak:tak', CORECONFIG_PATH])" in src
+    assert "_sudo_wrap(['chown', '-h', 'tak:tak', CORECONFIG_PATH])" in src
     assert 'shell=True' not in src
 
 
