@@ -553,7 +553,7 @@ def test_root_console_sudo_wrap_routes_tak_tree_steps():
     for cmd in (['chmod', '640', '/etc/ssh/sshd_config'],
                 ['chown', '-R', 'takwerx:takwerx', '/opt/infratak/.config'],
                 ['tee', '-a', '/etc/fail2ban/jail.local'],
-                ['cp', '/tmp/x', cm], ['systemctl', 'restart', 'takserver'],
+                ['cp', '/tmp/x', '/etc/y'], ['systemctl', 'restart', 'takserver'],
                 ['sudo', 'chmod', '600', cm]):
         assert wrap(cmd) == cmd, cmd
     assert wrap(['ufw', 'status'])[:1] in (['flock'], ['ufw'])
