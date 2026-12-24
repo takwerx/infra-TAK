@@ -445,7 +445,13 @@ def test_old_shell_strings_are_still_in_the_deploy_function_unchanged():
     assert old and new
     new_lines = {l.strip() for l in new.split('\n')}
     missing = [l.strip() for l in old.split('\n') if l.strip() and l.strip() not in new_lines]
-    assert missing == ['if mg_out:'], missing
+    # ops #2645 moves the /tmp copy and the install line into helpers (_fedhub_install_cmd), so those lines go too.
+    allowed = {'if mg_out:', "plog('━━━ Copy .deb to /tmp/ ━━━')", "ok_scp, scp_out = _fedhub_copy_file(cfg, deb_path, '/tmp/', timeout=300)",
+               'if not ok_scp:', "plog(f'✗ Copy failed: {scp_out or \"unknown\"}')", "plog('✓ Copied .deb to /tmp/')",
+               '# Local .deb must be ./name.deb or apt treats the name as a repository package (and fails to locate it).',
+               "fnq = shlex.quote('./' + deb_fn)", 'install_cmd = (', "f'cd /tmp && sudo apt-get update -qq && '",
+               "f'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y {fnq}'"}
+    assert set(missing) <= allowed and 'if mg_out:' in missing, missing
 
 
 def test_every_new_branch_is_behind_the_gate():
