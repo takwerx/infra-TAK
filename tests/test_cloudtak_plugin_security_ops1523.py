@@ -38,7 +38,10 @@ TREE = ast.parse(APP)
 
 NAMES = ('_CT_STRICT_SECURITY_VERSION', '_CT_PLUGIN_ROUTES_SCAN_SH', '_cloudtak_version_tuple',
          '_cloudtak_plugin_routes_without_security', '_cloudtak_plugin_security_blockers',
-         '_cloudtak_plugin_blocker_lines')
+         '_cloudtak_plugin_blocker_lines',
+         # the route-block rule (second change on ops #1523, Dec 24): absent from the first guard
+         '_CT_PLUGIN_ROUTE_RE', '_CT_PLUGIN_HELPER_DEF_RE', '_CT_PLUGIN_SPREAD_RE',
+         '_CT_PLUGIN_ROUTES_SCAN_AWK', '_cloudtak_plugin_file_lacks_security')
 
 OLD_STYLE = """export default async function router(schema: Schema, config: ConfigStateless) {
     await schema.get('/cam-depot/states', {
@@ -149,3 +152,109 @@ def test_update_stops_before_the_disk_check_and_any_checkout():
 def test_preview_and_button_use_the_same_check():
     assert "'plugin_blockers': blockers" in _body('cloudtak_update_preview_api')
     assert 'pv.plugin_blockers' in APP
+
+
+# ── The guard must also accept `...routeSecurity()` (Plugins lead ask, ops #1523, Dec 24, 2026) ─────
+# The first guard counted lines that start with `security:`. A fixed plugin writes `...routeSecurity()`
+# in each route, so it counted 0 and Update stopped on a box whose plugins were all fine.
+# tests/fixtures/cloudtak_plugin_routes/ holds the route definitions of the real plugin files (handler
+# bodies removed): the four fixed ones (open fix branches of Dispatcher, CrossTAK, HAZCMDR, RapidSOS)
+# and the three that still lack security (cam-depot and sidebar-configurator before their fix,
+# terrain-data-downloader). The route counts below are the ones the Plugins lead gave.
+FIXTURES = REPO / 'tests' / 'fixtures' / 'cloudtak_plugin_routes'
+FIXED = {'dispatcher': 17, 'crosstak': 18, 'hazcmdr': 13, 'rapidsos': 10}
+NOT_FIXED = {'cam-depot': 6, 'terrain-data-downloader': 8, 'sidebar-configurator': 3}
+_ROUTE = re.compile(r'schema\.(?:get|post|put|patch|delete)[ \t]*\(')
+
+
+def _old_guard_names(txt):
+    """The first guard, as it was on this branch before the change: more routes than `security:` lines."""
+    return len(re.findall(r'schema\.(?:get|post|put|patch|delete)\s*\(', txt)) > \
+        len(re.findall(r'^\s*security\s*:', txt, re.M))
+
+
+def _fixture_tree(tmp_path, names):
+    base = tmp_path / 'CloudTAK' / 'api' / 'stateless' / 'routes'
+    base.mkdir(parents=True)
+    for n in names:
+        shutil.copy(FIXTURES / f'plugin-{n}.ts', base / f'plugin-{n}.ts')
+    return str(tmp_path / 'CloudTAK')
+
+
+@pytest.mark.parametrize('name,routes', {**FIXED, **NOT_FIXED}.items())
+def test_fixtures_are_the_real_route_files(name, routes):
+    txt = (FIXTURES / f'plugin-{name}.ts').read_text(encoding='utf-8')
+    assert len(_ROUTE.findall(txt)) == routes
+
+
+def test_proof_the_first_guard_named_every_fixed_plugin():
+    """Red on base: this is the fault. The old count names all four fixed plugins and stops Update."""
+    for n in FIXED:
+        assert _old_guard_names((FIXTURES / f'plugin-{n}.ts').read_text(encoding='utf-8')) is True, n
+
+
+@pytest.mark.parametrize('name', sorted(FIXED))
+def test_proof_a_fixed_plugin_is_not_named_on_14_21_x(tmp_path, name):
+    """Green with the fix. Red on base: the old guard returns [name]."""
+    ct = _fixture_tree(tmp_path, [name])
+    fn = _load()['_cloudtak_plugin_security_blockers']
+    for target in ('v14.21.1', 'v14.21.2', 'v14.21.3'):
+        assert fn(ct, target) == [], (name, target)
+
+
+@pytest.mark.parametrize('name', sorted(NOT_FIXED))
+def test_a_plugin_without_security_is_still_named(tmp_path, name):
+    ct = _fixture_tree(tmp_path, [name])
+    fn = _load()['_cloudtak_plugin_security_blockers']
+    assert fn(ct, 'v14.21.3') == [name]
+
+
+def test_all_seven_together_name_exactly_the_three(tmp_path):
+    ct = _fixture_tree(tmp_path, [*FIXED, *NOT_FIXED])
+    assert _load()['_cloudtak_plugin_security_blockers'](ct, 'v14.21.3') == sorted(NOT_FIXED)
+
+
+@pytest.mark.skipif(not shutil.which('awk'), reason='awk not installed')
+def test_remote_awk_agrees_with_python_on_the_real_route_files(tmp_path):
+    """The remote box runs the awk; the local tree runs the Python. Both must name the same plugins."""
+    _fixture_tree(tmp_path, [*FIXED, *NOT_FIXED])
+    ns = _load()
+    r = subprocess.run(['sh', '-c', ns['_CT_PLUGIN_ROUTES_SCAN_SH']], env=dict(os.environ, HOME=str(tmp_path)),
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert sorted(r.stdout.split()) == sorted(f'plugin-{n}.ts' for n in NOT_FIXED)
+
+
+def _both(tmp_path, txt):
+    """(python names it, awk names it) for one route file."""
+    base = tmp_path / 'CloudTAK' / 'api' / 'stateless' / 'routes'
+    base.mkdir(parents=True)
+    (base / 'plugin-x.ts').write_text(txt)
+    ns = _load()
+    py = ns['_cloudtak_plugin_file_lacks_security'](txt)
+    r = subprocess.run(['sh', '-c', ns['_CT_PLUGIN_ROUTES_SCAN_SH']], env=dict(os.environ, HOME=str(tmp_path)),
+                       capture_output=True, text=True, timeout=30)
+    return py, r.stdout.split() == ['plugin-x.ts']
+
+
+ROUTE_TS = "export default async function router(schema: Schema) {\n%s}\n"
+ONE = "    await schema.get('/x/%s', {\n        name: 'X',\n%s        description: 'x',\n    }, async () => {});\n"
+
+
+@pytest.mark.skipif(not shutil.which('awk'), reason='awk not installed')
+@pytest.mark.parametrize('label,txt,named', [
+    ('security on the line', ROUTE_TS % ONE % ('a', "        security: Auth.security({}),\n"), False),
+    ('security after other keys on one line', ROUTE_TS % ONE % ('a', "        name2: 1, security: [],\n"), False),
+    ('spread helper with security in its name', ROUTE_TS % ONE % ('a', "        ...routeSecurity(),\n"), False),
+    ('no security at all', ROUTE_TS % ONE % ('a', ""), True),
+    ('one of two routes has none', ROUTE_TS % (ONE % ('a', "        ...routeSecurity(),\n") + ONE % ('b', "")), True),
+    ('only a comment says security:', ROUTE_TS % ONE % ('a', "        // security: Auth.security({})\n"), True),
+    ('spread of a helper that has no security', "function opts() {\n    return { x: 1 };\n}\n\n"
+        + ROUTE_TS % ONE % ('a', "        ...opts(),\n"), True),
+    ('spread of a local helper that returns security', "function byeOpts() {\n    return { security: [] };\n}\n\n"
+        + ROUTE_TS % ONE % ('a', "        ...byeOpts(),\n"), False),
+    ('security helper later in the file is not the last route', ROUTE_TS % (ONE % ('a', "") ) +
+        "\nconst later = { security: [] };\n", True),
+])
+def test_rule_cases_python_and_awk_agree(tmp_path, label, txt, named):
+    assert _both(tmp_path, txt) == (named, named), label

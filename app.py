@@ -74662,16 +74662,77 @@ def _cloudtak_username_merge_preview(installed, target, remote_cfg=None):
 # restarts in a loop and the whole of CloudTAK is down. Seen on a fresh Ubuntu box, 2026-12-24.
 # Update stops BEFORE it changes anything and names the plugin files.
 _CT_STRICT_SECURITY_VERSION = (14, 21, 1)
+# The rule (ops #1523, Plugins lead ask, Dec 24, 2026): a route is covered when its block, from the
+# `schema.get(` line to the next route (or the closing brace of the router at column 0), has a
+# `security:` key anywhere (not only at the start of a line) or spreads a call whose name has
+# "security" in it (`...routeSecurity()`) or a helper function of the same file whose body has
+# `security` (`...byeRouteOptions(AuthModule)`). Whole-line comments do not count. The first version
+# counted lines that start with `security:`; a fixed plugin writes `...routeSecurity()`, so it saw 0
+# and Update stopped on a box whose plugins were all fine. Python (local) and awk (remote) must agree:
+# tests/test_cloudtak_plugin_security_ops1523.py runs both on the same files.
+_CT_PLUGIN_ROUTE_RE = re.compile(r'schema\.(?:get|post|put|patch|delete)[ \t]*\(')
+_CT_PLUGIN_HELPER_DEF_RE = re.compile(
+    r'^(?:export[ \t]+)?(?:async[ \t]+)?(?:function[ \t]+|(?:const|let|var)[ \t]+)([A-Za-z_$][A-Za-z0-9_$]*)')
+_CT_PLUGIN_SPREAD_RE = re.compile(r'\.\.\.[ \t]*([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*\(')
+_CT_PLUGIN_ROUTES_SCAN_AWK = (
+    "function fin() { if (inblk && !ok) miss++; inblk = 0 } "
+    "FNR == NR { "
+    "if ($0 ~ /^(export[ \\t]+)?(async[ \\t]+)?function[ \\t]+[A-Za-z_$]/ || "
+    "$0 ~ /^(export[ \\t]+)?(const|let|var)[ \\t]+[A-Za-z_$]/) { "
+    "d = $0; sub(/^(export[ \\t]+)?(async[ \\t]+)?(function|const|let|var)[ \\t]+/, \"\", d); "
+    "sub(/[^A-Za-z0-9_$].*$/, \"\", d); cur = d } "
+    "if (cur != \"\" && $0 ~ /security/) fn[cur] = 1; "
+    "if ($0 ~ /^}/) cur = \"\"; next } "
+    "{ if ($0 ~ /^[ \\t]*\\/\\//) next; "
+    "if ($0 ~ /^}/) { fin(); next } "
+    "if ($0 ~ /schema\\.(get|post|put|patch|delete)[ \\t]*\\(/) { fin(); inblk = 1; ok = 0 } "
+    "if (inblk) { if ($0 ~ /security[ \\t]*:/) ok = 1; s = $0; "
+    "while (match(s, /\\.\\.\\.[ \\t]*[A-Za-z_$][A-Za-z0-9_$]*[ \\t]*\\(/)) { "
+    "t = substr(s, RSTART, RLENGTH); sub(/^\\.\\.\\.[ \\t]*/, \"\", t); sub(/[ \\t]*\\($/, \"\", t); "
+    "if (t ~ /[Ss]ecurity/ || (t in fn)) ok = 1; s = substr(s, RSTART + RLENGTH) } } } "
+    "END { fin(); if (miss > 0) print n }")
 _CT_PLUGIN_ROUTES_SCAN_SH = (
     r"""for f in "$HOME"/CloudTAK/api/stateless/routes/plugin-*.ts; do [ -f "$f" ] || continue; """
-    r"""r=$(grep -cE 'schema\.(get|post|put|patch|delete)[[:space:]]*\(' "$f"); """
-    r"""s=$(grep -cE '^[[:space:]]*security[[:space:]]*:' "$f"); """
-    r"""[ "$r" -gt "$s" ] && basename "$f"; done; true""")
+    r"""awk -v n="$(basename "$f")" '""" + _CT_PLUGIN_ROUTES_SCAN_AWK + r"""' "$f" "$f"; done; true""")
+
+
+def _cloudtak_plugin_file_lacks_security(txt):
+    """True when a plugin route file has a route with no security in its block (the rule above)."""
+    helpers = set()
+    cur = None
+    for line in txt.splitlines():
+        m = _CT_PLUGIN_HELPER_DEF_RE.match(line)
+        if m:
+            cur = m.group(1)
+        if cur and 'security' in line:
+            helpers.add(cur)
+        if line.startswith('}'):
+            cur = None
+    inblk = ok = False
+    missing = 0
+    for line in txt.splitlines():
+        if re.match(r'^[ \t]*//', line):
+            continue
+        if line.startswith('}'):
+            missing += 1 if inblk and not ok else 0
+            inblk = False
+            continue
+        if _CT_PLUGIN_ROUTE_RE.search(line):
+            missing += 1 if inblk and not ok else 0
+            inblk, ok = True, False
+        if inblk:
+            if re.search(r'security[ \t]*:', line):
+                ok = True
+            for name in _CT_PLUGIN_SPREAD_RE.findall(line):
+                if 'ecurity' in name or name in helpers:
+                    ok = True
+    missing += 1 if inblk and not ok else 0
+    return missing > 0
 
 
 def _cloudtak_plugin_routes_without_security(ct_dir, remote_cfg=None):
-    """Names of Marketplace plugins (plugin-NAME.ts route files in the tree) that have more route
-    definitions than `security:` lines. [] when none, or when the tree cannot be read. Never raises."""
+    """Names of Marketplace plugins (plugin-NAME.ts route files in the tree) that have a route with no
+    security in its block (rule above). [] when none, or when the tree cannot be read. Never raises."""
     try:
         if remote_cfg:
             ok, out = _ssh_probe(remote_cfg, _CT_PLUGIN_ROUTES_SCAN_SH, timeout=30)
@@ -74684,8 +74745,7 @@ def _cloudtak_plugin_routes_without_security(ct_dir, remote_cfg=None):
                     continue
                 with open(os.path.join(base, n), encoding='utf-8', errors='replace') as f:
                     txt = f.read()
-                if len(re.findall(r'schema\.(?:get|post|put|patch|delete)\s*\(', txt)) > \
-                        len(re.findall(r'^\s*security\s*:', txt, re.M)):
+                if _cloudtak_plugin_file_lacks_security(txt):
                     files.append(n)
         return [re.sub(r'^plugin-|\.ts$', '', n) for n in files if re.fullmatch(r'plugin-[\w.-]+\.ts', n)]
     except Exception:
