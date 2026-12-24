@@ -192,7 +192,9 @@ def test_deploy_step_uses_the_helpers_and_no_longer_logs_configured_unconditiona
     src = _func('_fedhub_run_remote_package_install')
     assert '_fedhub_db_configure_cmd(db_script)' in src
     assert '_fedhub_db_configure_report(' in src
-    assert "plog('✓ MongoDB configured')" not in src
+    # PR 1223 (ops #2636) added a Python path that logs its own verdict, so look only at the shell path's step
+    step = src[src.index('# --- Run vendor DB configure script ---'):src.index('# --- Certificate generation')]
+    assert "plog('✓ MongoDB configured')" not in step
     assert '|| echo SKIP' not in src
     # a configure.sh that is not run is a warning, never a stop: MongoDB is optional (MFDT only)
     i = src.index('_fedhub_db_configure_report(')

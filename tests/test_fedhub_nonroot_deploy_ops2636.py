@@ -448,6 +448,14 @@ def test_old_shell_strings_are_still_in_the_deploy_function_unchanged():
     assert old and new
     new_lines = {l.strip() for l in new.split('\n')}
     missing = [l.strip() for l in old.split('\n') if l.strip() and l.strip() not in new_lines]
+    # ops #2643 also changed the vendor configure.sh step on purpose (the `test -x` runs under sudo and the log says
+    # what happened). Those three lines may go too; nothing else may.
+    by_2643 = {
+        "ok_dbcfg, dbcfg_out = _module_run(cfg, f'test -x {db_script} && sudo {db_script} 2>&1 || echo SKIP', timeout=60)",
+        "if dbcfg_out and 'SKIP' not in dbcfg_out:",
+        'plog(dbcfg_out[-1500:] if len(dbcfg_out) > 1500 else dbcfg_out)',
+    }
+    missing = [m for m in missing if m not in by_2643]
     assert missing == [
         '# Local .deb must be ./name.deb or apt treats the name as a repository package (and fails to locate it).',
         "fnq = shlex.quote('./' + deb_fn)",
