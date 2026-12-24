@@ -43,8 +43,8 @@ _spec = importlib.util.spec_from_file_location('ak1331', str(HERE / 'test_authen
 base = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(base)
 
-VETTED = base.VETTED          # 2026.8.7, the pin
-NEW = '2026.11.0'
+VETTED = '2026.8.7'      # the box starts here (the old pin); the move goes to NEW
+NEW = base.VETTED      # the current pin, 2026.11.1: a move across the 2026.8 to 2026.11 family
 SCRIPT = '/opt/infratak/scripts/authentik-restore-dump.sh'   # BASE_DIR in the harness is /opt/infratak
 
 
@@ -181,7 +181,7 @@ def test_a_dump_from_a_different_move_is_not_kept(tmp_path, monkeypatch):
 
 def test_an_update_inside_one_family_takes_no_dump_and_leaves_no_marker(tmp_path, monkeypatch):
     store = {}
-    box = MovingBox(tmp_path, running='2026.8.4', env='2026.8.4', compose='2026.8.4')
+    box = MovingBox(tmp_path, running='2026.11.0', env='2026.11.0', compose='2026.11.0')
     body, status, _ = base.run_update(box, monkeypatch, tmp_path, channel='main', store=store)
     assert status == 200 and body.get('success'), body
     assert box.dumps == [] and box.sidecars == [] and 'authentik_premove' not in store
@@ -196,7 +196,7 @@ def test_a_failed_dump_still_stops_the_move_and_leaves_no_marker(tmp_path, monke
 
 
 @pytest.mark.parametrize('dump,frm,to', [
-    ('/var/lib/infratak-backups/authentik-family-move-20261203-201500/authentik.pgdump', '2026.8.7', '2026.11.0'),
+    ('/var/lib/infratak-backups/authentik-family-move-20261203-201500/authentik.pgdump', '2026.8.7', '2026.11.1'),
 ])
 def test_the_hint_says_what_to_do_and_what_not_to(dump, frm, to):
     assert '_ak_restore_hint' in base.PARTS

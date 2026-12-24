@@ -188,7 +188,7 @@ def test_remote_deploy_with_the_lookup_down_still_uses_the_pin_when_the_host_is_
 
 # ── 3. Authentik Update, dev channel ──────────────────────────────────────────
 
-DEV_NEWER = '2026.11.1'          # a dev box that runs something newer than the fallback (AUTHENTIK_DEV_RELEASE)
+DEV_NEWER = '2026.12.0'          # a dev box that runs something newer than the fallback (AUTHENTIK_DEV_RELEASE)
 LOOKUP_WORDS = 'Could not look up the latest Authentik release'
 
 
