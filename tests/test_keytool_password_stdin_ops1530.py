@@ -128,10 +128,15 @@ def test_run_cmd_passes_input_to_the_command():
 
 
 def test_docker_le_import_reads_the_password_inside_the_container_shell():
-    body = APP[APP.index('Step B: PKCS12 → JKS via docker exec'):
+    # ops #2522: the import text is LE_JKS_IN_CONTAINER_SH now. The password is still the first
+    # line of stdin, read by the shell in the container; the PKCS12 follows it on stdin.
+    body = APP[APP.index('Step B: PKCS12 → JKS in the container'):
                APP.index('JKS installed to /opt/tak/certs/files/takserver-le.jks')]
-    assert 'IFS= read -r INFRATAK_KT_PASS' in body and '-srcstorepass:env INFRATAK_KT_PASS' in body
-    assert 'stdin=True' in body and "input=(cert_pass or '') + '\\n'" in body
+    assert 'IFS= read -r {LE_RENEW_PASS_ENV}' in body and 'LE_JKS_IN_CONTAINER_SH' in body
+    assert 'stdin=True' in body and "input=(cert_pass or '').encode() + b'\\n' + _p12_bytes" in body
+    block = APP[APP.index('LE_JKS_IN_CONTAINER_SH = '):APP.index('LE_RENEW_CONTAINER_MARK = ')]
+    assert '-srcstorepass:env {LE_RENEW_PASS_ENV}' in block and '-deststorepass:env {LE_RENEW_PASS_ENV}' in block
+    assert "LE_RENEW_PASS_ENV = 'INFRATAK_STOREPASS'" in APP
 
 
 @pytest.mark.parametrize('container,want', [(False, "sudo -u tak bash -c 'echo a'"),
