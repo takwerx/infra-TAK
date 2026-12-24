@@ -455,8 +455,16 @@ def test_old_shell_strings_are_still_in_the_deploy_function_unchanged():
         'plog(dbcfg_out[-1500:] if len(dbcfg_out) > 1500 else dbcfg_out)',
     }
     missing = [m for m in missing if m not in by_2643]
-    # ops #2645 is on dev now, so its five install lines are in `old` too: nothing else may go
-    assert missing == [], missing
+    moved = [
+        '# Local .deb must be ./name.deb or apt treats the name as a repository package (and fails to locate it).',
+        "fnq = shlex.quote('./' + deb_fn)",
+        'install_cmd = (',
+        "f'cd /tmp && sudo apt-get update -qq && '",
+        "f'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y {fnq}'",
+    ]
+    # Before the ops #2645 change is on origin/dev the five lines are missing from the new function. Once it is on dev,
+    # origin/dev already holds the moved form, so nothing is missing (the test compares against origin/dev, ops #2645).
+    assert missing in ([], moved), missing
 
 
 def test_every_new_branch_is_behind_the_gate():
