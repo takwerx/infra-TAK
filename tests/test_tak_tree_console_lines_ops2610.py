@@ -495,8 +495,6 @@ _KNOWN = (
     # runs on the Federation Hub host over ssh (its own change, same ops issue)
     ('/opt/tak/certs/keycloak.der', 'Federation Hub host step'),
     ('/opt/tak/federation-hub/', 'Federation Hub host step'),
-    # the certificate renewal script template (ops #2605 gave it the checked steps)
-    ('"$WORK/takserver-le.jks" /opt/tak/certs/files/', 'renewal script template'),
     # runs inside the TAK Server image, not as root on the host
     ("rm -rf /opt/tak/certs/.le-keep' 2>&1", 'runs inside the container image'),
 )
