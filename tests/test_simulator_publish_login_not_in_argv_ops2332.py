@@ -31,6 +31,9 @@ import pathlib
 import socket
 import sys
 import threading
+import time
+
+import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / 'simulator'))
@@ -303,3 +306,149 @@ def test_the_source_has_no_shell_no_file_and_no_login_in_a_command():
 def test_the_engine_health_says_it_publishes_through_the_relay():
     body = (REPO / 'simulator' / 'engine' / 'control.py').read_text()
     assert "'video_login': 'relay'" in body
+
+
+# ── PROOF 2 (box test, Mon Dec 21): idle is counted for both directions together ─────
+# On the home box every stream dropped at exactly 120 s: ffmpeg (the publisher) sends all the
+# media and MediaMTX sends almost nothing back, so a read timeout on the server side alone
+# closed a healthy stream. Scaled down here: idle limit 1.2 s, the check lasts 3.6 s.
+
+class QuietUpstream:
+    """Accepts one connection, counts what it receives, never sends, records the end of stream."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(('127.0.0.1', 0))
+        self.sock.listen(2)
+        self.port = self.sock.getsockname()[1]
+        self.received = 0
+        self.eof = threading.Event()
+        self.conn = None
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            c, _ = self.sock.accept()
+            self.conn = c
+            c.settimeout(10)
+            while True:
+                d = c.recv(65536)
+                if not d:
+                    break
+                self.received += len(d)
+        except OSError:
+            pass
+        self.eof.set()
+
+    def close(self):
+        for x in (self.conn, self.sock):
+            try:
+                if x:
+                    x.close()
+            except OSError:
+                pass
+
+
+@pytest.fixture
+def fast_idle(monkeypatch):
+    monkeypatch.setattr(rtsp_auth, 'IDLE_TIMEOUT_S', 1.2)
+    monkeypatch.setattr(rtsp_auth, 'TICK_S', 0.1, raising=False)
+
+
+def _relay_to(up):
+    r = rtsp_auth.AuthRelay('127.0.0.1', up.port, USER, SECRET, lambda m: None)
+    return r, r.start()
+
+
+def test_a_publisher_that_keeps_sending_is_never_closed_for_idle_PROOF(fast_idle):
+    """PROOF (red on 83924fe7: the relay closed the pair at the idle limit although the client
+    kept sending). The server sends nothing, the client sends media every 0.1 s for 3x the limit."""
+    up = QuietUpstream()
+    r, port = _relay_to(up)
+    try:
+        c = socket.create_connection(('127.0.0.1', port), timeout=3)
+        c.sendall(b'ANNOUNCE rtsp://127.0.0.1/uas1 RTSP/1.0\r\nCSeq: 1\r\n\r\n')
+        sent = 0
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 3.6:
+            c.sendall(b'$\x00\x00\x04abcd')
+            sent += 8
+            time.sleep(0.1)
+            assert not up.eof.is_set(), f'relay closed a live publish after {time.monotonic() - t0:.1f} s'
+        time.sleep(0.3)
+        assert not up.eof.is_set()
+        assert up.received >= sent                       # every media byte arrived, plus the login line
+        c.close()
+    finally:
+        r.stop()
+        up.close()
+
+
+def test_a_viewer_that_only_receives_is_never_closed_for_idle(fast_idle):
+    """The other direction: the server sends all the media, the client sends nothing."""
+    srv = socket.socket()
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(1)
+    stop = threading.Event()
+
+    def feed():
+        c, _ = srv.accept()
+        try:
+            while not stop.is_set():
+                c.sendall(b'$\x00\x00\x04abcd')
+                time.sleep(0.1)
+        except OSError:
+            pass
+        c.close()
+    threading.Thread(target=feed, daemon=True).start()
+    r = rtsp_auth.AuthRelay('127.0.0.1', srv.getsockname()[1], USER, SECRET, lambda m: None)
+    port = r.start()
+    try:
+        c = socket.create_connection(('127.0.0.1', port), timeout=3)
+        c.settimeout(0.5)
+        got = 0
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 3.6:
+            d = c.recv(4096)
+            assert d, f'relay closed a live stream after {time.monotonic() - t0:.1f} s'
+            got += len(d)
+        assert got > 8 * 20
+        c.close()
+    finally:
+        stop.set()
+        r.stop()
+        srv.close()
+
+
+def test_a_connection_silent_in_both_directions_is_still_closed_after_the_idle_limit(fast_idle):
+    """The limit still works: a dead pair does not hold a slot for ever."""
+    up = QuietUpstream()
+    r, port = _relay_to(up)
+    try:
+        c = socket.create_connection(('127.0.0.1', port), timeout=3)
+        c.sendall(b'OPTIONS rtsp://127.0.0.1/ RTSP/1.0\r\nCSeq: 1\r\n\r\n')
+        t0 = time.monotonic()
+        assert up.eof.wait(4), 'a pair silent in both directions was never closed'
+        assert 1.0 <= time.monotonic() - t0 <= 3.0
+        c.settimeout(2)
+        assert c.recv(10) == b''                         # the client side was closed too
+        c.close()
+    finally:
+        r.stop()
+        up.close()
+
+
+def test_a_closed_client_frees_the_upstream_at_once_not_after_the_idle_limit(fast_idle):
+    up = QuietUpstream()
+    r, port = _relay_to(up)
+    try:
+        c = socket.create_connection(('127.0.0.1', port), timeout=3)
+        c.sendall(b'OPTIONS rtsp://127.0.0.1/ RTSP/1.0\r\nCSeq: 1\r\n\r\n')
+        time.sleep(0.3)
+        c.close()
+        t0 = time.monotonic()
+        assert up.eof.wait(1.0)
+        assert time.monotonic() - t0 < 1.0
+    finally:
+        r.stop()
+        up.close()

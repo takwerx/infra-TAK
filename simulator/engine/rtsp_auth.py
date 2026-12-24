@@ -19,17 +19,23 @@
 #     interleaved media frames ($-framed) go through unchanged.
 #   * a login the client sent itself is dropped and replaced, so ffmpeg cannot choose another one.
 #   * the password is never logged; log lines carry the host, a count or a plain reason only.
+#   * idle is counted for both directions together (ops #2332, box test). A publisher sends all
+#     the media and gets almost nothing back, so a read timeout on the server side alone closed a
+#     healthy stream at exactly 120 s. Now any byte in either direction resets one shared clock.
 #   * a request head over MAX_HEAD bytes or a body over MAX_BODY bytes closes that connection.
 #     At most MAX_CONNS connections at one time. Plain standard library, no shell, no file.
 import base64
+import selectors
 import socket
 import threading
+import time
 
 MAX_HEAD = 16384
 MAX_BODY = 65536
 MAX_CONNS = 16
 CONNECT_TIMEOUT_S = 10.0
-IDLE_TIMEOUT_S = 120.0
+IDLE_TIMEOUT_S = 120.0     # a connection closes only when BOTH directions were silent this long
+TICK_S = 5.0               # how often a quiet reader looks at the shared idle clock
 _CRLF2 = b'\r\n\r\n'
 
 
@@ -65,6 +71,54 @@ def content_length(head):
                 return None
             return n if 0 <= n <= MAX_BODY else None
     return 0
+
+
+class _Activity:
+    """One clock for a connection pair. Any byte in either direction resets it."""
+
+    def __init__(self):
+        self._t = time.monotonic()
+
+    def touch(self):
+        self._t = time.monotonic()
+
+    def idle_s(self):
+        return time.monotonic() - self._t
+
+
+class _Reader:
+    """recv() on a socket that gives up only when the pair was silent for IDLE_TIMEOUT_S.
+    The socket keeps its own timeout for sends; reads wait with a selector in TICK_S steps."""
+
+    def __init__(self, sock, act):
+        self._sock = sock
+        self._act = act
+        self._sel = selectors.DefaultSelector()
+        try:
+            self._sel.register(sock, selectors.EVENT_READ)
+        except (ValueError, KeyError) as e:          # the socket was closed before we started
+            self._sel.close()
+            raise OSError('closed') from e
+
+    def recv(self, n=65536):
+        """Returns the bytes, or b'' at end of stream. Raises OSError when the pair is idle too
+        long or the socket was closed by the other side of the pair."""
+        while True:
+            if self._sock.fileno() < 0:
+                raise OSError('closed')
+            if self._sel.select(TICK_S):
+                data = self._sock.recv(n)
+                if data:
+                    self._act.touch()
+                return data
+            if self._act.idle_s() >= IDLE_TIMEOUT_S:
+                raise socket.timeout('idle')
+
+    def close(self):
+        try:
+            self._sel.close()
+        except (OSError, ValueError):
+            pass
 
 
 class RequestRewriter:
@@ -188,6 +242,10 @@ class AuthRelay:
             with self._lock:
                 self._conns.discard(x)
             try:
+                x.shutdown(socket.SHUT_RDWR)       # wakes a reader of the other thread now
+            except OSError:
+                pass
+            try:
                 x.close()
             except OSError:
                 pass
@@ -201,13 +259,16 @@ class AuthRelay:
             return
         with self._lock:
             self._conns.add(up)
-        client.settimeout(IDLE_TIMEOUT_S)
+        client.settimeout(IDLE_TIMEOUT_S)      # for sends; reads use the shared idle clock
         up.settimeout(IDLE_TIMEOUT_S)
-        threading.Thread(target=self._pump_plain, args=(up, client), name='rtsp-auth-down', daemon=True).start()
+        act = _Activity()
+        threading.Thread(target=self._pump_plain, args=(up, client, act), name='rtsp-auth-down', daemon=True).start()
         rw = RequestRewriter(self._login)
+        reader = None
         try:
+            reader = _Reader(client, act)
             while True:
-                data = client.recv(65536)
+                data = reader.recv()
                 if not data:
                     break
                 out = rw.feed(data)
@@ -218,16 +279,22 @@ class AuthRelay:
         except OSError:
             pass
         finally:
+            if reader:
+                reader.close()
             self._drop(client, up)
 
-    def _pump_plain(self, src, dst):
+    def _pump_plain(self, src, dst, act):
+        reader = None
         try:
+            reader = _Reader(src, act)
             while True:
-                data = src.recv(65536)
+                data = reader.recv()
                 if not data:
                     break
                 dst.sendall(data)
         except OSError:
             pass
         finally:
+            if reader:
+                reader.close()
             self._drop(src, dst)
