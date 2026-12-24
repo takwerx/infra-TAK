@@ -40493,6 +40493,386 @@ def _fedhub_backup_cmd(fh_dir, ts, sources):
     return ' && '.join(parts)
 
 
+# ---------------------------------------------------------------------------
+# ops #2636: a LOCAL Federation Hub deploy on a NON-ROOT console (gunicorn as `takwerx`).
+#
+# The shell steps in _fedhub_run_remote_package_install use `>`, `sed -i`, `tee -a` and the
+# vendor scripts/db/configure.sh. A shell redirect or `sed -i` on a root-owned file does not
+# go through the broker, and the broker (rightly) refuses `sed`, `openssl` and a script that
+# `tak` can change run as root. So for a hub on THIS box with a console that is not root, these
+# steps are done here in Python with the broker-routed _write_priv / _read_priv, step for step
+# what the shell did. A root console and a remote hub host keep their old shell strings.
+# ---------------------------------------------------------------------------
+
+# The two mongod.conf texts of scripts/db/configure.sh (mongod-noauth.conf, mongod-auth.conf).
+# They are byte-identical in Federation Hub 5.7, 5.8 and 5.9; a test compares them with the vendor text.
+_FEDHUB_MONGOD_NOAUTH_CONF = '# mongod.conf\n\n# for documentation of all options, see:\n#   http://docs.mongodb.org/manual/reference/configuration-options/\n\n# Where and how to store data.\nstorage:\n  dbPath: /var/lib/mongodb\n#  engine:\n#  wiredTiger:\n\n# where to write logging data.\nsystemLog:\n  destination: file\n  logAppend: true\n  path: /var/log/mongodb/mongod.log\n\n# network interfaces\nnet:\n  port: 27017\n  bindIp: 127.0.0.1\n\n\n# how the process runs\nprocessManagement:\n  timeZoneInfo: /usr/share/zoneinfo\n'
+_FEDHUB_MONGOD_AUTH_CONF = '# mongod.conf\n\n# for documentation of all options, see:\n#   http://docs.mongodb.org/manual/reference/configuration-options/\n\nsecurity:\n  authorization: "enabled"\n\n# Where and how to store data.\nstorage:\n  dbPath: /var/lib/mongodb\n#  engine:\n#  wiredTiger:\n\n# where to write logging data.\nsystemLog:\n  destination: file\n  logAppend: true\n  path: /var/log/mongodb/mongod.log\n\n# network interfaces\nnet:\n  port: 27017\n  bindIp: 127.0.0.1\n\n\n# how the process runs\nprocessManagement:\n  timeZoneInfo: /usr/share/zoneinfo\n'
+_FEDHUB_MONGOD_CONF_PATH = '/etc/mongod.conf'
+_FEDHUB_DB_USER_DEFAULT = 'martiuser'
+
+
+def _fedhub_nonroot_local(cfg):
+    """True for the one case the Python path serves: the hub is on this box and the console is not root."""
+    return (cfg or {}).get('target_mode') != 'remote' and os.geteuid() != 0
+
+
+def _fedhub_yaml_scalar(value):
+    """A value for a one-line `key: value` in a hub yml. Safe text stays as it is; anything else becomes a
+    YAML single-quoted scalar (the old shell wrote shlex.quote(value), the same text for a value without `'`)."""
+    value = str(value)
+    if re.fullmatch(r'[A-Za-z0-9_@%+=:,./-]+', value):
+        return value
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _fedhub_yml_get(text, key):
+    """The value of a top-level `key: value` line (double quotes removed, as setup-db.sh does), or ''."""
+    m = re.search(r'(?m)^' + re.escape(key) + r':[ \t]*(.*?)[ \t]*$', text or '')
+    return m.group(1).replace('"', '') if m else ''
+
+
+def _fedhub_yml_set(text, key, value):
+    """`sed -i "s/^key:.*/key: value/"` without the sed: every `key:` line becomes `key: value`.
+    The value is literal text (sed would read `&`, `\\` and the delimiter in it). Returns the new text."""
+    line = f'{key}: {value}'
+    return re.sub(r'(?m)^' + re.escape(key) + r':.*$', lambda _m: line, text)
+
+
+def _fedhub_yml_delete(text, pattern):
+    """`sed -i -E "/pattern/d"`: drop each line that matches `pattern`."""
+    return re.sub(r'(?m)^(?:' + pattern + r').*\n?', '', text)
+
+
+def _fedhub_yml_append_missing(text, key, value):
+    """`grep -q "^key:" f || echo "key: value" >> f`: add the line at the end only when no `key:` line exists."""
+    if re.search(r'(?m)^' + re.escape(key) + r':', text):
+        return text
+    if text and not text.endswith('\n'):
+        text += '\n'
+    return text + f'{key}: {value}\n'
+
+
+def _fedhub_broker_yml_db_creds(text):
+    """federation-hub-broker.yml text -> (new text, db user, db password, changed).
+    The vendor setup-db.sh keeps a user and a password that are set. A missing or empty `dbUsername` becomes
+    `martiuser`; a missing or empty `dbPassword` becomes a new random one (letters and digits).
+    An existing `dbUsername`/`dbPassword` line is replaced in place; a missing one is added at the end."""
+    user = _fedhub_yml_get(text, 'dbUsername')
+    pw = _fedhub_yml_get(text, 'dbPassword')
+    changed = False
+    if not user:
+        user = _FEDHUB_DB_USER_DEFAULT
+        text = _fedhub_yml_set(text, 'dbUsername', user) if re.search(r'(?m)^dbUsername:', text) \
+            else _fedhub_yml_append_missing(text, 'dbUsername', user)
+        changed = True
+    if not pw:
+        pw = ''.join(secrets.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')
+                     for _ in range(16))
+        text = _fedhub_yml_set(text, 'dbPassword', pw) if re.search(r'(?m)^dbPassword:', text) \
+            else _fedhub_yml_append_missing(text, 'dbPassword', pw)
+        changed = True
+    return text, user, pw, changed
+
+
+def _fedhub_cert_metadata_patch(text, dn, cert_pass):
+    """cert-metadata.sh text with the DN fields (and a non-default cert password) set: the old
+    `sed -i 's/^VAR=.*/VAR=<shlex.quote(value)>/'` lines. cert-metadata.sh is read by bash, so a value
+    with a space or a quote is shell-quoted."""
+    subs = [('COUNTRY', dn['country']), ('STATE', dn['state']), ('CITY', dn['city']),
+            ('ORGANIZATION', dn['org']), ('ORGANIZATIONAL_UNIT', dn['ou'])]
+    if cert_pass and cert_pass != 'atakatak':
+        subs += [('CAPASS', cert_pass), ('PASS', cert_pass)]
+    for var, val in subs:
+        line = f'{var}={shlex.quote(val)}'
+        text = re.sub(r'(?m)^' + var + r'=.*$', lambda _m, _l=line: _l, text)
+    return text
+
+
+def _fedhub_hub_yml_cert_patch(text, kind, int_ca, hostname, cert_pass):
+    """The yml edits after the certificates are made: `truststore-root` -> truststore-<int CA> (ui only),
+    `takserver.jks` -> <host>.jks, and a non-default cert password for `atakatak`. kind is 'ui' or 'broker'."""
+    if kind == 'ui':
+        text = text.replace('truststore-root', f'truststore-{int_ca}')
+    text = text.replace('takserver.jks', f'{hostname}.jks')
+    if cert_pass and cert_pass != 'atakatak':
+        text = text.replace('atakatak', _fedhub_yaml_scalar(cert_pass))
+    return text
+
+
+def _fedhub_ui_yml_authentik_patch(text, client_id, client_secret, ak_public, redirect_uri,
+                                   oidc_config_url, auth_endpoint_url, token_endpoint_url):
+    """federation-hub-ui.yml text for Authentik sign-in: the same edits, in the same order, as the old
+    `sed -i` / `tee -a` chain (first the lines that are replaced, then the lines that are added when missing)."""
+    text = _fedhub_yml_delete(text, r'keycloak(?:Auth|Token)Endpoint[ \t\r\f\v]*:')
+    text = _fedhub_yml_delete(text, r'keycloak(?:Access|Refresh)TokenName[ \t\r\f\v]*:')
+    text = _fedhub_yml_set(text, 'allowOauth', 'true')
+    text = _fedhub_yml_set(text, 'keycloakServerName', ak_public)
+    text = _fedhub_yml_set(text, 'keycloakClientId', _fedhub_yaml_scalar(client_id))
+    text = _fedhub_yml_set(text, 'keycloakSecret', _fedhub_yaml_scalar(client_secret))
+    text = _fedhub_yml_set(text, 'keycloakRedirectUri', redirect_uri)
+    text = _fedhub_yml_set(text, 'keycloakrRedirectUri', redirect_uri)
+    text = _fedhub_yml_set(text, 'keycloakClaimName', 'groups')
+    text = _fedhub_yml_set(text, 'keycloakAdminClaimValue', 'authentik Admins')
+    text = re.sub(r'(?m)^keycloakDerLocation:.*$', lambda _m: 'keycloakTlsCertFile: /opt/tak/certs/keycloak.der', text)
+    text = _fedhub_yml_set(text, 'keycloakTlsCertFile', '/opt/tak/certs/keycloak.der')
+    text = _fedhub_yml_set(text, 'keycloakConfigurationEndpoint', oidc_config_url)
+    if text and not text.endswith('\n'):
+        text += '\n'
+    for key, val in (('keycloakAuthEndpoint', auth_endpoint_url),
+                     ('keycloakTokenEndpoint', token_endpoint_url),
+                     ('keycloakAccessTokenName', 'access_token'),
+                     ('keycloakRefreshTokenName', 'refresh_token'),
+                     ('keycloakRedirectUri', redirect_uri),
+                     ('keycloakrRedirectUri', redirect_uri),
+                     ('keycloakConfigurationEndpoint', oidc_config_url)):
+        text = _fedhub_yml_append_missing(text, key, val)
+    return text
+
+
+def _fedhub_hub_yml_edit(fh_dir, name, fn):
+    """Read configs/<name>, apply `fn(text) -> text`, write it back in place (the file keeps its owner).
+    Returns True when the file changed."""
+    path = f'{fh_dir}/configs/{name}'
+    old = _read_priv(path)
+    new = fn(old)
+    if new == old:
+        return False
+    _write_priv(path, new)
+    return True
+
+
+def _fedhub_mongo_plan(has_avx, codename):
+    """What to install, as the old shell chose it: 7.0 (repo suite jammy) when the CPU has AVX, else 4.4 on this
+    box's own suite. Returns a dict with the version, the key URL and fingerprint, the keyring path and the apt line."""
+    if has_avx:
+        ver, suite, fpr = '7.0', 'jammy', MONGODB_70_KEY_FPR
+    else:
+        ver, suite, fpr = '4.4', codename, MONGODB_44_KEY_FPR
+    keyring = f'/usr/share/keyrings/mongodb-server-{ver}.gpg'
+    return {
+        'ver': ver, 'suite': suite, 'fpr': fpr,
+        'key_url': f'https://www.mongodb.org/static/pgp/server-{ver}.asc',
+        'keyring': keyring,
+        'list_path': f'/etc/apt/sources.list.d/mongodb-org-{ver}.list',
+        'list_line': (f'deb [ arch=amd64,arm64 signed-by={keyring} ] '
+                      f'https://repo.mongodb.org/apt/ubuntu {suite}/mongodb-org/{ver} multiverse\n'),
+    }
+
+
+def _fedhub_run_user(argv, timeout=60, input_text=None):
+    """Run a command as the console user (no broker). Returns (returncode, stdout+stderr text)."""
+    try:
+        r = subprocess.run(argv, input=input_text, capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        return 1, str(e)
+    return r.returncode, ((r.stdout or '') + (r.stderr or ''))
+
+
+def _fedhub_mongosh(script, timeout=60):
+    """Run a mongosh script on localhost as the console user. The script goes in on stdin, never in argv,
+    so a password in it is not in the process list. Returns (ok, output)."""
+    rc, out = _fedhub_run_user(['mongosh', '--quiet', '--norc', 'mongodb://127.0.0.1:27017/admin'],
+                               timeout=timeout, input_text=script)
+    return rc == 0, out
+
+
+def _fedhub_mongo_auth_ok(user, pw):
+    """True when `user` can log in to the local mongod with `pw` (the saved hub password)."""
+    ok, out = _fedhub_mongosh(
+        f"try {{ const r = db.getSiblingDB('admin').auth({json.dumps(user)}, {json.dumps(pw)}); "
+        f"print((r === 1 || (r && r.ok === 1)) ? 'FEDHUB_AUTH_OK' : 'FEDHUB_AUTH_NO'); }} "
+        f"catch (e) {{ print('FEDHUB_AUTH_NO'); }}\n", timeout=30)
+    return ok and 'FEDHUB_AUTH_OK' in out
+
+
+def _fedhub_mongo_wait(seconds=40):
+    """Wait until the local mongod answers a ping (the vendor script slept a fixed 10 seconds)."""
+    end = time.time() + seconds
+    while time.time() < end:
+        ok, out = _fedhub_mongosh("print('FEDHUB_PING_' + db.runCommand({ping: 1}).ok)\n", timeout=15)
+        if ok and 'FEDHUB_PING_1' in out:
+            return True
+        time.sleep(2)
+    return False
+
+
+def _fedhub_mongo_install_nonroot(plog):
+    """MongoDB for a local hub on a non-root console. Same choices as the old shell string (7.0 with AVX, else
+    4.4), but each step uses a broker route: the key is fetched as the console user and its fingerprint is
+    checked BEFORE it is written; gpg --dearmor, the apt line, apt-get and systemctl all go through the broker.
+    Returns True when mongod is installed and active."""
+    if not shutil.which('mongod'):
+        try:
+            with open('/proc/cpuinfo') as f:
+                has_avx = 'avx' in f.read()
+        except Exception:
+            has_avx = False
+        codename = _apt_codename()
+        if not has_avx and not codename:
+            plog('✗ could not detect the distro codename, so the MongoDB 4.4 apt line cannot be written')
+            return False
+        plan = _fedhub_mongo_plan(has_avx, codename)
+        if has_avx:
+            plog('CPU supports AVX — installing MongoDB 7.0 (Federation Hub 5.8 guide)')
+        else:
+            plog('WARNING: CPU does not support AVX — falling back to MongoDB 4.4 (LXC or older CPU)')
+        subprocess.run(_sudo_wrap(['apt-get', 'update', '-qq']), capture_output=True, text=True, timeout=300)
+        _pkg_install(['curl', 'gnupg'], log_fn=plog, timeout=300)
+        try:
+            rk = subprocess.run(['curl', '-fsSL', '--retry', '3', '--retry-delay', '5', '--retry-all-errors',
+                                 '--connect-timeout', '15', '--max-time', '60', plan['key_url']],
+                                capture_output=True, timeout=90)
+        except Exception as e:
+            plog(f'✗ could not download the MongoDB {plan["ver"]} signing key from {plan["key_url"]}: {e}')
+            return False
+        if rk.returncode != 0 or b'BEGIN PGP PUBLIC KEY' not in (rk.stdout or b''):
+            plog(f'✗ could not download the MongoDB {plan["ver"]} signing key from {plan["key_url"]}')
+            return False
+        fprs = _key_primary_fprs(rk.stdout)
+        if not _fpr_allowed(fprs, plan['fpr']):
+            plog('✗ ' + _vendor_key_refusal(f'MongoDB {plan["ver"]}', plan['fpr'], fprs))
+            return False
+        # literal paths, so the broker coverage scan (tests/test_broker_escapes_ops645.py) can read both
+        rg = subprocess.run(_sudo_wrap(['gpg', '--batch', '--yes', '--dearmor', '-o',
+                                        '/usr/share/keyrings/mongodb-server-7.0.gpg' if plan['ver'] == '7.0'
+                                        else '/usr/share/keyrings/mongodb-server-4.4.gpg']),
+                            input=rk.stdout, capture_output=True, timeout=60)
+        if rg.returncode != 0:
+            plog(f'✗ could not write the MongoDB keyring: {((rg.stderr or b"").decode(errors="replace"))[-200:]}')
+            return False
+        _write_priv(plan['list_path'], plan['list_line'])
+        ru = subprocess.run(_sudo_wrap(['apt-get', 'update', '-qq']), capture_output=True, text=True, timeout=300)
+        if ru.returncode != 0:
+            plog(f'✗ apt-get update failed after the MongoDB repo was added: {((ru.stderr or ru.stdout) or "")[-200:]}')
+            return False
+        ok_pk, pk_out = _pkg_install(['mongodb-org'], log_fn=plog, timeout=900)
+        if not ok_pk:
+            plog(f'✗ mongodb-org install failed: {(pk_out or "")[-300:]}')
+            return False
+    for verb in (['daemon-reload'], ['enable', 'mongod'], ['start', 'mongod']):
+        subprocess.run(_sudo_wrap(['systemctl'] + verb), capture_output=True, text=True, timeout=120)
+    time.sleep(2)
+    ra = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mongod']), capture_output=True, text=True, timeout=30)
+    state = (ra.stdout or '').strip()
+    plog(state)
+    return state == 'active'
+
+
+def _fedhub_mongo_data_dir_ok():
+    """/var/lib/mongodb exists and belongs to mongodb. The vendor script ran `chown -R` here as root; the
+    console does not, so a wrong owner is a stop, not something to change."""
+    try:
+        import pwd as _pwd
+        st = os.stat('/var/lib/mongodb')
+        return _stat.S_ISDIR(st.st_mode) and _pwd.getpwuid(st.st_uid).pw_name == 'mongodb'
+    except Exception:
+        return False
+
+
+def _fedhub_write_mongod_conf(which):
+    """The ONE place that writes /etc/mongod.conf. `which` is 'noauth' or 'auth'. Security approved option A (ops #2636,
+    Dec 23): the broker allows this exact path (PATH_ALLOW_EXACT, class data) and writes it root:root 644. If Security
+    picks another route later (a drop-in, a fixed broker op), only this function changes."""
+    text = _FEDHUB_MONGOD_NOAUTH_CONF if which == 'noauth' else _FEDHUB_MONGOD_AUTH_CONF
+    _write_priv(_FEDHUB_MONGOD_CONF_PATH, text)
+
+
+def _fedhub_mongo_systemctl(verb, timeout=120):
+    if verb not in ('start', 'stop', 'restart'):
+        raise ValueError(verb)
+    # literal verbs, so the broker coverage scan (tests/test_broker_escapes_ops645.py) can read the call
+    r = subprocess.run(_sudo_wrap(['systemctl', 'start' if verb == 'start' else 'stop' if verb == 'stop' else 'restart',
+                                   'mongod']), capture_output=True, text=True, timeout=timeout)
+    return r.returncode == 0
+
+
+def _fedhub_mongo_configure_nonroot(fh_dir, plog):
+    """What scripts/db/configure.sh and setup-db.sh do, without running them as root: one fixed list of steps.
+    Reads the db user and password from federation-hub-broker.yml (writes a missing one in place), and when that login
+    already works it changes nothing. Returns True when the hub's MongoDB login works at the end."""
+    yml = f'{fh_dir}/configs/federation-hub-broker.yml'
+    try:
+        old = _read_priv(yml)
+    except Exception as e:
+        plog(f'⚠ MongoDB setup skipped: cannot read {yml} ({str(e)[:120]})')
+        return False
+    new, user, pw, changed = _fedhub_broker_yml_db_creds(old)
+    if not changed and _fedhub_mongo_auth_ok(user, pw):
+        plog('✓ MongoDB login already works with the saved password — database setup skipped')
+        return True
+    if changed:
+        _write_priv(yml, new)
+        plog('✓ MongoDB password configured in broker.yml')
+    if not _fedhub_mongo_data_dir_ok():
+        plog('✗ MongoDB setup stopped: /var/lib/mongodb is missing or does not belong to mongodb. '
+             'Nothing was changed. Fix the owner (chown -R mongodb:mongodb /var/lib/mongodb) and deploy again.')
+        return False
+    stopped = False
+    try:
+        plog('Trying to setup Mongo.')
+        _fedhub_mongo_systemctl('stop')
+        stopped = True
+        time.sleep(1)
+        _fedhub_write_mongod_conf('noauth')
+        plog('Restarting Mongo...')
+        if not _fedhub_mongo_systemctl('start'):
+            plog('✗ mongod did not start with the setup configuration')
+            return False
+        stopped = False
+        if not _fedhub_mongo_wait():
+            plog('✗ mongod did not answer after it started')
+            return False
+        # The vendor script printed this script (password included) and left it in scripts/db/create_user.js.
+        # Here it goes in on stdin and is not logged.
+        ok_u, out_u = _fedhub_mongosh(
+            "const a = db.getSiblingDB('admin');\n"
+            f"if (a.getUser({json.dumps(user)})) {{ print('FEDHUB_USER_EXISTS'); }} else {{\n"
+            f"  a.createUser({{user: {json.dumps(user)}, pwd: {json.dumps(pw)}, "
+            "roles: [{role: 'root', db: 'admin'}]});\n  print('FEDHUB_USER_CREATED'); }\n", timeout=60)
+        if not ok_u or ('FEDHUB_USER_EXISTS' not in out_u and 'FEDHUB_USER_CREATED' not in out_u):
+            plog('✗ could not create the MongoDB user for the hub')
+            return False
+        if 'FEDHUB_USER_EXISTS' in out_u:
+            plog(f'MongoDB user {user} already exists; its password was not changed')
+        else:
+            plog(f'Created the MongoDB admin user {user}')
+        time.sleep(1)
+        _fedhub_write_mongod_conf('auth')
+        stopped = True
+        if not _fedhub_mongo_systemctl('restart'):
+            plog('✗ mongod did not restart with authentication on')
+            return False
+        stopped = False
+    except Exception as e:
+        plog(f'✗ MongoDB setup failed: {str(e)[:200]}')
+        return False
+    finally:
+        if stopped:
+            _fedhub_mongo_systemctl('start')
+    if not _fedhub_mongo_wait():
+        plog('✗ mongod did not answer after the restart')
+        return False
+    if _fedhub_mongo_auth_ok(user, pw):
+        plog('Mongo Setup!')
+        return True
+    plog('⚠ MongoDB runs with authentication, but the hub login did not work. Check dbUsername and dbPassword in federation-hub-broker.yml.')
+    return False
+
+
+def _fedhub_authentik_der(host, port):
+    """The TLS certificate of the Authentik host as DER bytes, or b''. Run as the console user, stdout only; the
+    caller writes it (the old shell string used `-out` and a redirect)."""
+    try:
+        s = subprocess.run(['openssl', 's_client', '-connect', f'{host}:{port}', '-servername', host],
+                           input=b'', capture_output=True, timeout=30)
+        x = subprocess.run(['openssl', 'x509', '-outform', 'DER'], input=s.stdout or b'',
+                           capture_output=True, timeout=30)
+        return x.stdout if x.returncode == 0 else b''
+    except Exception:
+        return b''
+
+
 def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deploy'):
     """Install/update Federation Hub .deb on local or remote target; register console when successful."""
     def plog(msg):
@@ -40661,6 +41041,11 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             status_dict.update({'running': False, 'complete': True, 'error': True})
             return
 
+        # ops #2636: a hub on THIS box with a console that is not root cannot run the shell steps below as root
+        # (`>` and `sed -i` bypass the broker, configure.sh is a root script). It uses Python steps instead.
+        # A root console and a remote hub host keep the shell strings, unchanged.
+        nonroot_py = _fedhub_nonroot_local(cfg)
+
         # --- MongoDB (optional for Federation Hub — MFDT only; installed so it can be enabled) ---
         plog('━━━ Install & start MongoDB ━━━')
         mongo_cmds = (
@@ -40689,8 +41074,11 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             'systemctl daemon-reload && systemctl enable mongod && systemctl start mongod && '
             'sleep 2 && systemctl is-active mongod'
         )
-        ok_mg, mg_out = _module_run(cfg, f'sudo bash -c {shlex.quote(mongo_cmds)}', timeout=300)
-        if mg_out:
+        if nonroot_py:
+            ok_mg, mg_out = _fedhub_mongo_install_nonroot(plog), 'active'   # ops #2636: Python, broker-routed
+        else:
+            ok_mg, mg_out = _module_run(cfg, f'sudo bash -c {shlex.quote(mongo_cmds)}', timeout=300)
+        if mg_out and not nonroot_py:
             plog(mg_out[-2000:] if len(mg_out) > 2000 else mg_out)
         if not ok_mg or 'active' not in (mg_out or ''):
             plog('✗ MongoDB install/start failed — Federation Hub requires MongoDB')
@@ -40698,28 +41086,36 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             return
         plog('✓ MongoDB is active')
 
-        # --- MongoDB password → federation-hub-broker.yml ---
-        plog('━━━ Configure MongoDB password ━━━')
-        mongo_pass_cmd = (
-            f'cd {fh_dir}/configs && '
-            'if ! grep -qE "^dbPassword: .+" federation-hub-broker.yml 2>/dev/null; then '
-            '  DBPW=$(openssl rand -base64 14 | tr -dc a-zA-Z0-9); '
-            '  sed -i "s/^dbPassword:.*/dbPassword: ${DBPW}/" federation-hub-broker.yml; '
-            '  echo "SET:${DBPW}"; '
-            'else echo "EXISTS"; fi'
-        )
-        ok_dbpw, dbpw_out = _module_run(cfg, f'sudo bash -c {shlex.quote(mongo_pass_cmd)}', timeout=30)
-        if not ok_dbpw:
-            plog(f'⚠ MongoDB password patch warning: {dbpw_out}')
+        if nonroot_py:
+            # ops #2636: password, user and the vendor configure.sh steps in Python (see _fedhub_mongo_configure_nonroot)
+            plog('━━━ Configure MongoDB password ━━━')
+            if _fedhub_mongo_configure_nonroot(fh_dir, plog):
+                plog('✓ MongoDB configured')
+            else:
+                plog('⚠ MongoDB was not configured — the hub runs without it (MongoDB is only used by MFDT)')
         else:
-            plog('✓ MongoDB password configured in broker.yml')
+            # --- MongoDB password → federation-hub-broker.yml ---
+            plog('━━━ Configure MongoDB password ━━━')
+            mongo_pass_cmd = (
+                f'cd {fh_dir}/configs && '
+                'if ! grep -qE "^dbPassword: .+" federation-hub-broker.yml 2>/dev/null; then '
+                '  DBPW=$(openssl rand -base64 14 | tr -dc a-zA-Z0-9); '
+                '  sed -i "s/^dbPassword:.*/dbPassword: ${DBPW}/" federation-hub-broker.yml; '
+                '  echo "SET:${DBPW}"; '
+                'else echo "EXISTS"; fi'
+            )
+            ok_dbpw, dbpw_out = _module_run(cfg, f'sudo bash -c {shlex.quote(mongo_pass_cmd)}', timeout=30)
+            if not ok_dbpw:
+                plog(f'⚠ MongoDB password patch warning: {dbpw_out}')
+            else:
+                plog('✓ MongoDB password configured in broker.yml')
 
-        # --- Run vendor DB configure script ---
-        db_script = f'{fh_dir}/scripts/db/configure.sh'
-        ok_dbcfg, dbcfg_out = _module_run(cfg, f'test -x {db_script} && sudo {db_script} 2>&1 || echo SKIP', timeout=60)
-        if dbcfg_out and 'SKIP' not in dbcfg_out:
-            plog(dbcfg_out[-1500:] if len(dbcfg_out) > 1500 else dbcfg_out)
-        plog('✓ MongoDB configured')
+            # --- Run vendor DB configure script ---
+            db_script = f'{fh_dir}/scripts/db/configure.sh'
+            ok_dbcfg, dbcfg_out = _module_run(cfg, f'test -x {db_script} && sudo {db_script} 2>&1 || echo SKIP', timeout=60)
+            if dbcfg_out and 'SKIP' not in dbcfg_out:
+                plog(dbcfg_out[-1500:] if len(dbcfg_out) > 1500 else dbcfg_out)
+            plog('✓ MongoDB configured')
 
         # --- Certificate generation (mirrors installTAK fedWizard) ---
         plog('━━━ Generate Federation Hub certificates ━━━')
@@ -40752,7 +41148,18 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         # root?", which is not the question, and it answered no for accounts whose sudoers list the
         # real commands. The first privileged step below is the check: if sudo refuses it, stop
         # before any certificate file is touched.
-        ok_meta, meta_out = _module_run(cfg, meta_cmds, timeout=30)
+        if nonroot_py:
+            # ops #2636: Python edit of cert-metadata.sh (no sed -i / cp for a root-owned file); .bak first, as the old cp did
+            try:
+                _meta_path = f'{fh_dir}/certs/cert-metadata.sh'
+                _meta_old = _read_priv(_meta_path)
+                _write_priv(_meta_path + '.bak', _meta_old)
+                _write_priv(_meta_path, _fedhub_cert_metadata_patch(_meta_old, dn, cert_pass))
+                ok_meta, meta_out = True, ''
+            except Exception as _me:
+                ok_meta, meta_out = False, str(_me)[:300]
+        else:
+            ok_meta, meta_out = _module_run(cfg, meta_cmds, timeout=30)
         if not ok_meta and _fedhub_sudo_refused(meta_out):
             for _ln in _fedhub_sudo_refusal_lines('Certificate generation', 'patching cert-metadata.sh'):
                 plog(_ln)
@@ -40804,7 +41211,18 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                 f'sudo sed -i "s/takserver\\.jks/{shlex.quote(remote_hostname)}.jks/g" federation-hub-broker.yml && '
                 f'sudo sed -i "s/takserver\\.jks/{shlex.quote(remote_hostname)}.jks/g" federation-hub-ui.yml'
             )
-            ok_patch, patch_out = _module_run(cfg, patch_cmds, timeout=30)
+            if nonroot_py:
+                # ops #2636: the same edits as the sed lines above, in Python, written in place
+                try:
+                    _fedhub_hub_yml_edit(fh_dir, 'federation-hub-ui.yml',
+                                         lambda t: _fedhub_hub_yml_cert_patch(t, 'ui', int_ca, remote_hostname, None))
+                    _fedhub_hub_yml_edit(fh_dir, 'federation-hub-broker.yml',
+                                         lambda t: _fedhub_hub_yml_cert_patch(t, 'broker', int_ca, remote_hostname, None))
+                    ok_patch, patch_out = True, ''
+                except Exception as _pe:
+                    ok_patch, patch_out = False, str(_pe)[:200]
+            else:
+                ok_patch, patch_out = _module_run(cfg, patch_cmds, timeout=30)
             if not ok_patch:
                 plog(f'⚠ Config patch warning: {patch_out}')
             else:
@@ -40817,7 +41235,14 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                     f'sudo sed -i "s/atakatak/{shlex.quote(cert_pass)}/g" federation-hub-broker.yml && '
                     f'sudo sed -i "s/atakatak/{shlex.quote(cert_pass)}/g" federation-hub-ui.yml'
                 )
-                _module_run(cfg, pw_cmd, timeout=20)
+                if nonroot_py:
+                    for _yn in ('federation-hub-broker.yml', 'federation-hub-ui.yml'):
+                        try:
+                            _fedhub_hub_yml_edit(fh_dir, _yn, lambda t: t.replace('atakatak', _fedhub_yaml_scalar(cert_pass)))
+                        except Exception as _pe2:
+                            plog(f'⚠ cert password patch for {_yn}: {str(_pe2)[:160]}')
+                else:
+                    _module_run(cfg, pw_cmd, timeout=20)
                 plog('✓ Certificate password applied to config files')
 
         # --- chown + systemd ---
@@ -40893,7 +41318,22 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                         f'chown tak:tak /opt/tak/certs/keycloak.der && '
                         f'chmod 644 /opt/tak/certs/keycloak.der'
                     )
-                    ok_der, _ = _module_run(cfg, der_cmd, timeout=30)
+                    if nonroot_py:
+                        # ops #2636: openssl runs as the console user (stdout bytes); the broker writes the file
+                        try:
+                            _der = _fedhub_authentik_der(ak_host, _caddy_https_port(settings))
+                            ok_der = bool(_der)
+                            if ok_der:
+                                subprocess.run(_sudo_wrap(['mkdir', '-p', '/opt/tak/certs']), capture_output=True, timeout=30)
+                                subprocess.run(_sudo_wrap(['chown', 'tak:tak', '/opt/tak/certs']), capture_output=True, timeout=30)
+                                _write_priv('/opt/tak/certs/keycloak.der', _der, perm=0o644)
+                                _rch = subprocess.run(_sudo_wrap(['chown', 'tak:tak', '/opt/tak/certs/keycloak.der']),
+                                                      capture_output=True, timeout=30)
+                                ok_der = _rch.returncode == 0
+                        except Exception:
+                            ok_der = False
+                    else:
+                        ok_der, _ = _module_run(cfg, der_cmd, timeout=30)
                     if ok_der:
                         plog(f'✓ keycloak.der generated from {ak_host}')
                     else:
@@ -40923,7 +41363,20 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                             f'grep -q "^keycloakrRedirectUri:" federation-hub-ui.yml || echo "keycloakrRedirectUri: {redirect_uri}" | sudo tee -a federation-hub-ui.yml > /dev/null && '
                             f'grep -q "^keycloakConfigurationEndpoint:" federation-hub-ui.yml || echo "keycloakConfigurationEndpoint: {oidc_config_url}" | sudo tee -a federation-hub-ui.yml > /dev/null'
                         )
-                        ok_patch, _ = _module_run(cfg, patch_cmd, timeout=30)
+                        if nonroot_py:
+                            # ops #2636: Python edit of federation-hub-ui.yml (no sed / tee -a for the broker)
+                            try:
+                                _fedhub_hub_yml_edit(
+                                    fh_dir, 'federation-hub-ui.yml',
+                                    lambda t: _fedhub_ui_yml_authentik_patch(
+                                        t, client_id, client_secret, ak_public, redirect_uri,
+                                        oidc_config_url, auth_endpoint_url, token_endpoint_url))
+                                ok_patch = True
+                            except Exception as _ake:
+                                plog(f'⚠ federation-hub-ui.yml patch: {str(_ake)[:160]}')
+                                ok_patch = False
+                        else:
+                            ok_patch, _ = _module_run(cfg, patch_cmd, timeout=30)
                         if ok_patch:
                             plog('✓ federation-hub-ui.yml patched for Authentik OAuth')
                             _module_run(cfg, 'sudo systemctl restart federation-hub 2>&1', timeout=90)
