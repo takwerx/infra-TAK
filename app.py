@@ -65282,8 +65282,12 @@ def cloudtak_update_preview_api():
             return jsonify({'applies': False, 'lines': []})
         target = _get_cloudtak_target_release_tag(settings, use_cache=True, allow_fallback=False) or ''
         pv = _cloudtak_username_merge_preview(installed, target, remote_cfg=remote_cfg)
+        blockers = _cloudtak_plugin_security_blockers(os.path.expanduser('~/CloudTAK'), target,
+                                                      remote_cfg=(remote_cfg if is_remote else None))
         return jsonify({'applies': pv['applies'], 'installed': pv['installed'], 'target': pv['target'],
-                        'counts': pv['counts'], 'lines': pv['lines']})
+                        'counts': pv['counts'], 'lines': pv['lines'],
+                        'plugin_blockers': blockers,
+                        'plugin_blocker_lines': _cloudtak_plugin_blocker_lines(blockers, target) if blockers else []})
     except Exception:
         return jsonify({'applies': False, 'lines': []})
 
@@ -74641,6 +74645,59 @@ def _cloudtak_username_merge_preview(installed, target, remote_cfg=None):
     return out
 
 
+# ── ops #1523: CloudTAK 14.21.1 removed the default login rule for API routes ──
+# Up to 14.21.0 every route that said nothing about `security` was protected by a default. From
+# 14.21.1 the api refuses to START when a route has no `security` line ("must declare security when
+# securityHandlers are set"). A Marketplace plugin route written for the old rule (cam-depot,
+# dispatcher, crosstak, print, terrain-data-downloader) passes lint and the image build, then the api
+# restarts in a loop and the whole of CloudTAK is down. Seen on a fresh Ubuntu box, 2026-12-24.
+# Update stops BEFORE it changes anything and names the plugin files.
+_CT_STRICT_SECURITY_VERSION = (14, 21, 1)
+_CT_PLUGIN_ROUTES_SCAN_SH = (
+    r"""for f in "$HOME"/CloudTAK/api/stateless/routes/plugin-*.ts; do [ -f "$f" ] || continue; """
+    r"""r=$(grep -cE 'schema\.(get|post|put|patch|delete)[[:space:]]*\(' "$f"); """
+    r"""s=$(grep -cE '^[[:space:]]*security[[:space:]]*:' "$f"); """
+    r"""[ "$r" -gt "$s" ] && basename "$f"; done; true""")
+
+
+def _cloudtak_plugin_routes_without_security(ct_dir, remote_cfg=None):
+    """Names of Marketplace plugins (plugin-NAME.ts route files in the tree) that have more route
+    definitions than `security:` lines. [] when none, or when the tree cannot be read. Never raises."""
+    try:
+        if remote_cfg:
+            ok, out = _ssh_probe(remote_cfg, _CT_PLUGIN_ROUTES_SCAN_SH, timeout=30)
+            files = (out or '').split() if ok else []
+        else:
+            base = os.path.join(ct_dir, 'api', 'stateless', 'routes')
+            files = []
+            for n in sorted(os.listdir(base)):
+                if not (n.startswith('plugin-') and n.endswith('.ts')):
+                    continue
+                with open(os.path.join(base, n), encoding='utf-8', errors='replace') as f:
+                    txt = f.read()
+                if len(re.findall(r'schema\.(?:get|post|put|patch|delete)\s*\(', txt)) > \
+                        len(re.findall(r'^\s*security\s*:', txt, re.M)):
+                    files.append(n)
+        return [re.sub(r'^plugin-|\.ts$', '', n) for n in files if re.fullmatch(r'plugin-[\w.-]+\.ts', n)]
+    except Exception:
+        return []
+
+
+def _cloudtak_plugin_security_blockers(ct_dir, target, remote_cfg=None):
+    """Plugin names that would stop the api from starting on `target`, or [] (target older than 14.21.1)."""
+    want = _cloudtak_version_tuple(target)
+    if not want or want < _CT_STRICT_SECURITY_VERSION:
+        return []
+    return _cloudtak_plugin_routes_without_security(ct_dir, remote_cfg=remote_cfg)
+
+
+def _cloudtak_plugin_blocker_lines(names, target):
+    return [f"These CloudTAK plugins need a newer version before CloudTAK {target} can start: {', '.join(names)}. "
+            "Their API routes have no login rule, and CloudTAK 14.21.1 and newer refuse to start with such a route. "
+            "Update stops here and changes nothing. Remove the plugin in the TAK Portal Marketplace, "
+            "or wait for its new version, then press Update again."]
+
+
 def _cloudtak_log_username_merge(plog, from_ver, release_tag, remote_cfg=None):
     """One plain-words line in the update log: how many accounts the new CloudTAK merges. The database copy
     was taken just before. Never raises."""
@@ -75249,6 +75306,17 @@ def run_cloudtak_update():
                 plog(f"✓ CloudTAK {from_ver} is newer than the version we test. Nothing to do.")
                 plog("  Nothing was changed and CloudTAK is still running as before.")
                 cloudtak_deploy_status.update({'running': False, 'error': False})
+                return
+        # ops #1523: a plugin route with no `security` line stops the 14.21.1+ api from starting. Refuse
+        # BEFORE anything is checked out or built; say which plugins. A fork has no known version.
+        if not _src['custom']:
+            _sec_block = _cloudtak_plugin_security_blockers(os.path.expanduser('~/CloudTAK'), release_tag,
+                                                            remote_cfg=(remote_cfg if is_remote and remote_host else None))
+            if _sec_block:
+                for _l in _cloudtak_plugin_blocker_lines(_sec_block, release_tag):
+                    plog(f"✗ {_l}")
+                plog("  Nothing was changed and CloudTAK is still running as before.")
+                cloudtak_deploy_status.update({'running': False, 'error': True})
                 return
         # ops #983: refuse BEFORE anything is checked out or built when the disk cannot hold the
         # rebuild. A full disk used to fail the build after minutes and leave the checkout unwritable.
@@ -85052,6 +85120,8 @@ window.startCloudtakUpdate = function() {
     .then(function(r) { return r.ok ? r.json() : {}; })
     .catch(function() { return {}; })
     .then(function(pv) {
+      // ops #1523: plugins whose routes stop CloudTAK 14.21.1+ from starting. Update would refuse too.
+      if (pv && pv.plugin_blockers && pv.plugin_blockers.length) { alert((pv.plugin_blocker_lines || []).join(" ")); return; }
       var extra = (pv && pv.applies && pv.lines && pv.lines.length) ? "\n\nUsernames: " + pv.lines.join(" ") + "\nA copy of the CloudTAK database is made first." : "";
       if (!confirm(base + extra)) return;
       window.runCloudtakUpdate();
