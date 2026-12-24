@@ -80738,14 +80738,18 @@ def _deregister_authentik_proxy_app(settings, app_slug, prov_name, plog=None):
             pass
 
     # (1) Delete the application — slug is the PK in Authentik's core/applications API.
-    if _del(f'{ak_url}/api/v3/core/applications/{app_slug}/'):
+    app_ok = _del(f'{ak_url}/api/v3/core/applications/{app_slug}/')
+    if app_ok:
         _log(f"  ✓ Authentik application '{app_slug}' removed")
     # (2) Drop the provider from the embedded outpost, then delete the provider.
+    prov_ok = True
     if provider_pk:
         _outpost_remove_providers_safe(ak_url, ak_headers, [provider_pk], plog=_log)
-        if _del(f'{ak_url}/api/v3/providers/proxy/{provider_pk}/'):
+        prov_ok = _del(f'{ak_url}/api/v3/providers/proxy/{provider_pk}/')
+        if prov_ok:
             _log(f"  ✓ Authentik proxy provider '{prov_name}' removed")
-    return True
+    # The true result (ops #1421 2a-ii, Security LOW 3): every other caller ignores it.
+    return bool(app_ok and prov_ok)
 
 
 def _repair_embedded_outpost_all_apps(ak_url, ak_headers, settings, plog=None):

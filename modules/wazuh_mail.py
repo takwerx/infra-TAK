@@ -125,12 +125,15 @@ def set_key(rows, gap=False):
     return ('g' if gap else 'a') + h.hexdigest()[:30]
 
 
-def missed(state, rows):
-    """True when the view of the alerts moved past everything we remembered: more than about 200 lines came
-    in since the last look, so a severe alert may have left the view without a mail (Security, 2d-b item 1)."""
+def missed(state, rows, truncated=False):
+    """True when the view of the alerts moved past everything we remembered: more alerts came in since the
+    last look than this console can see, so a severe alert may have left the view without a mail (Security,
+    2d-b item 1). The view is full when it holds about 200 lines, or when the broker says it cut the file
+    short (`truncated`: the byte limit, which long lines reach well before 200 lines)."""
     st = load_state(state)
     keys = {alert_key(r) for r in (rows or []) if isinstance(r, dict)}
-    return bool(st['init'] and st['seen'] and len(keys) >= VIEW_FULL and not (keys & set(st['seen'])))
+    full = len(keys) >= VIEW_FULL or bool(truncated)
+    return bool(st['init'] and st['seen'] and keys and full and not (keys & set(st['seen'])))
 
 
 def _new_day(st, today):
@@ -138,7 +141,7 @@ def _new_day(st, today):
         st['day'], st['day_count'], st['extra'], st['pairs'], st['cap_notice'] = today, 0, 0, [], ''
 
 
-def decide(state, rows, now, today):
+def decide(state, rows, now, today, truncated=False):
     """What to do for this sweep. Returns (action, rows_to_mail, new_state).
 
     action: 'init' (first sweep: remember what is there, send nothing), 'nothing', 'wait' (inside the 15
@@ -153,7 +156,7 @@ def decide(state, rows, now, today):
         return 'init', [], st
     seen = set(st['seen'])
     fresh = [r for r in severe(rows) if alert_key(r) not in seen]
-    gap = missed(st, rows)
+    gap = missed(st, rows, truncated)
     if not fresh and not gap:
         # nothing severe: remember the view, so a long quiet spell is not mistaken for a gap
         st['seen'] = sorted(seen | set(keys))[-SEEN_KEEP:]

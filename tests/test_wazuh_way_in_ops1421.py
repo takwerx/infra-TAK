@@ -28,6 +28,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import types
 import urllib.request
 
@@ -131,6 +132,23 @@ def test_anything_that_is_not_exactly_one_certificate_is_refused(home, body):
     assert r['ok'] is False and 'der_b64' not in r
 
 
+def test_a_ca_file_that_root_does_not_own_is_refused(home, monkeypatch):
+    (home / 'certs' / 'root-ca.pem').write_text(pem_of())
+    assert _ca()['ok'] is True
+    real = os.fstat
+
+    def fstat(fd):
+        st = real(fd)
+        if stat.S_ISREG(st.st_mode):         # the folder stays root's; only the file has another owner
+            l = list(st)
+            l[4] = st.st_uid + 1
+            return os.stat_result(l)
+        return st
+    monkeypatch.setattr(B.os, 'fstat', fstat)
+    r = _ca()
+    assert r['ok'] is False and 'der_b64' not in r
+
+
 def test_a_folder_that_root_does_not_own_is_refused(home, monkeypatch):
     (home / 'certs' / 'root-ca.pem').write_text(pem_of())
     monkeypatch.setattr(B, '_WSRV_UID', os.getuid() + 1)
@@ -190,6 +208,16 @@ def test_without_authentik_the_host_answers_503_and_proxies_nothing():
     assert 'respond' in t and '503' in t and 'reverse_proxy' not in t and 'forward_auth' not in t
 
 
+def test_empty_forward_auth_lines_never_give_a_host_that_proxies_without_the_check():
+    for fa in ((), [], None):
+        lines = []
+        S.append_caddy_vhost(lines, 'wazuh.example.org', True, '127.0.0.1:9000', 'request_header -X-Authentik-Username',
+                             lambda root: lines.append('        # rescue ' + root), 'https://wazuh.example.org/', fa,
+                             ca_file=S.CA_FILE)
+        t = '\n'.join(lines)
+        assert '503' in t and 'reverse_proxy' not in t and 'forward_auth' not in t, repr(fa)
+
+
 def test_without_the_ca_file_the_host_is_never_written_bare():
     t = _vhost(ca='')
     assert '503' in t and 'reverse_proxy' not in t and 'insecure' not in t
@@ -202,6 +230,7 @@ class Console:
         self.settings = settings if settings is not None else {'fqdn': 'tak.example.org'}
         self.order, self.logs = [], []
         self.app_ok = app_ok
+        self.dereg_ok = True
         self.ca = ca
         self.token = token
         self.ctx = {'CONFIG_DIR': config_dir, 'load_settings': lambda: self.settings, 'save_settings': self._save, 'audit': lambda *a: None,
@@ -231,6 +260,7 @@ class Console:
 
     def _dereg(self, s, slug, name, plog=None):
         self.order.append(f'dereg:{slug}:{name}:{"record" if S.SETTINGS_KEY in s else "gone"}')
+        return self.dereg_ok
 
 
 @pytest.fixture(autouse=True)
@@ -243,8 +273,21 @@ def _no_cache(monkeypatch):
 def test_publish_records_the_ca_makes_the_app_and_only_then_writes_the_host():
     c = Console()
     assert S.publish(c.ctx, c.logs.append) is True
-    assert c.order == ['dashboard_ca', 'app', 'gen:published', 'reload', 'mfa']
+    assert c.order == ['dashboard_ca', 'app', 'mfa', 'gen:published', 'reload']
     assert c.settings[S.SETTINGS_KEY]['dashboard_ca'] == DER_B64 and c.settings[S.SETTINGS_KEY]['published'] is True
+
+
+def test_the_mfa_binding_is_checked_before_the_host_is_written_not_after():
+    c = Console()
+    assert S.publish(c.ctx, c.logs.append) is True
+    assert c.order.index('mfa') < c.order.index('gen:published') < c.order.index('reload')
+
+
+def test_an_mfa_check_that_raises_is_said_in_the_log_and_never_raises_out_of_publish():
+    c = Console()
+    c.ctx['_w1_reassert_app_mfa'] = lambda plog: (_ for _ in ()).throw(RuntimeError('boom'))
+    assert S.publish(c.ctx, c.logs.append) is True
+    assert any('Could not check the MFA requirement' in m for m in c.logs)
 
 
 def test_an_application_that_is_not_confirmed_admin_only_keeps_the_host_unwritten():
@@ -330,6 +373,50 @@ def test_uninstall_finishes_and_says_what_to_do_by_hand_when_authentik_is_down(t
     c.ctx['_deregister_authentik_proxy_app'] = lambda *a, **k: (_ for _ in ()).throw(OSError('down'))
     r = S.uninstall(c.ctx, {}, {})
     assert r['success'] is True and any('by hand' in x for x in r['steps']) and S.SETTINGS_KEY not in c.settings
+
+
+def test_uninstall_says_the_application_was_removed_only_when_authentik_said_so(tmp_path):
+    c = Console(config_dir=str(tmp_path))
+    c.dereg_ok = False
+    r = S.uninstall(c.ctx, {}, {})
+    assert r['success'] is True
+    assert 'Authentik application removed' not in r['steps']
+    assert any('could not be removed' in x and 'by hand' in x for x in r['steps'])
+
+
+def test_a_caddy_reload_that_fails_is_not_reported_as_the_host_removed(tmp_path):
+    c = Console(config_dir=str(tmp_path))
+    c.ctx['_caddy_reload'] = lambda plog=None: False
+    r = S.uninstall(c.ctx, {}, {})
+    assert 'Caddy host removed' not in r['steps'] and any('Caddy' in x for x in r['steps'])
+    assert 'Authentik application removed' in r['steps'], 'the next step still runs'
+
+
+def test_the_authentik_removal_returns_the_true_result(monkeypatch):
+    tree = ast.parse(APP)
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_deregister_authentik_proxy_app')
+    state = {'fail': set()}
+    sent = []
+
+    def urlopen(req, timeout=0):
+        m, url = req.get_method(), req.full_url
+        sent.append((m, url))
+        if m == 'GET':
+            return _Resp({'provider': 7})
+        for key in state['fail']:
+            if key in url:
+                raise _Err(500)
+        return _Resp({})
+    monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
+    ns = {'json': json, '_get_authentik_env_value': lambda s, k: 'tok', '_get_authentik_api_url': lambda s: 'http://ak',
+          '_outpost_remove_providers_safe': lambda *a, **k: None}
+    exec(compile(ast.Module([fn], []), 'app.py', 'exec'), ns)
+    dereg = ns['_deregister_authentik_proxy_app']
+    assert dereg({}, 'wazuh', 'Wazuh Proxy') is True
+    state['fail'] = {'core/applications/wazuh/'}
+    assert dereg({}, 'wazuh', 'Wazuh Proxy') is False, 'a failed DELETE of the application is not a success'
+    state['fail'] = {'providers/proxy/7/'}
+    assert dereg({}, 'wazuh', 'Wazuh Proxy') is False, 'nor a failed DELETE of the provider'
 
 
 def test_the_page_tells_the_truth_about_the_dashboard():

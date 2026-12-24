@@ -8480,6 +8480,7 @@ WSRV_GUARD_CHAINS = ((1514, 'INFRATAK-WAZUHEV'), (1515, 'INFRATAK-WAZUHENR'))
 WSRV_LOG_KEEP_DAYS = 14
 WSRV_MAX_ALLOW = 64
 WSRV_ALERTS_MAX_BYTES = 256 * 1024
+WSRV_CA_FILE = '/etc/caddy/wazuh-dashboard-ca.pem'   # the public CA the console stages for Caddy (modules/wazuh_server.CA_FILE)
 WSRV_CA_MAX_BYTES = 4096                # the dashboard's root certificate (a public file)
 WSRV_ALERTS_MAX_LINE = 16 * 1024
 WSRV_CONFIRM_PURGE = 'delete wazuh data'
@@ -9598,7 +9599,10 @@ def _wsrv_read_alerts():
     if start > 0:
         lines = lines[1:]                  # the first line is cut in the middle
     keep = [ln for ln in lines if ln and len(ln) <= WSRV_ALERTS_MAX_LINE]
-    return {'ok': True, 'lines': keep[-200:], 'dropped': len(lines) - len(keep)}
+    # `truncated`: the view does not start at the top of the file, or more than 200 lines were cut off the
+    # front. The console uses it to tell "a full view" from "a short view of long lines" (Security 2d-b item 1).
+    return {'ok': True, 'lines': keep[-200:], 'dropped': len(lines) - len(keep),
+            'truncated': bool(start > 0 or len(keep) > 200)}
 
 
 def _wsrv_dashboard_ca():
@@ -9627,6 +9631,8 @@ def _wsrv_dashboard_ca():
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > WSRV_CA_MAX_BYTES:
             return {'ok': False, 'error': 'root-ca.pem is not a small plain file'}
+        if st.st_uid != _WSRV_UID:         # only root may have written what Caddy will trust (Security LOW 5)
+            return {'ok': False, 'error': 'root-ca.pem is not owned by root'}
         data = os.read(fd, WSRV_CA_MAX_BYTES + 1)
     except OSError as e:
         return {'ok': False, 'error': f'could not read root-ca.pem: {e.strerror or e}'}
@@ -9722,18 +9728,32 @@ def _wsrv_remove_guard():
     _wazuh_run(['systemctl', 'daemon-reload'], 60)
 
 
+def _wsrv_remove_ca_file():
+    """Remove the dashboard CA file the console staged for Caddy. Only the one named path, never
+    followed: unlink takes away a link itself and not its target. Returns a step text, or '' when
+    there was no file."""
+    try:
+        os.unlink(WSRV_CA_FILE)
+    except FileNotFoundError:
+        return ''
+    except OSError as e:
+        return f'could not remove {WSRV_CA_FILE}: {e.strerror or e}'
+    return 'removed the dashboard certificate file for Caddy'
+
+
 def _wsrv_uninstall(req):
     """Containers, the guard and the sysctl file always go. The alert history (the indexer data,
     the manager's volumes and logs, the certificates and passwords) goes only with `purge` and
     the typed confirmation (Security G6). Without it a later Install finds everything as it was.
     A folder this op did not make is never touched."""
     purge = bool(req.get('purge'))
+    ca_step = _wsrv_remove_ca_file()        # the public CA the console staged for Caddy goes first (Security LOW 4)
     marked = os.path.isfile(os.path.join(WSRV_HOME, '.infratak-managed'))
     if not marked and not _wsrv_containers():
-        return {'ok': True, 'nothing': True}
+        return {'ok': True, 'nothing': True, **({'steps': [ca_step]} if ca_step else {})}
     if os.path.lexists(WSRV_HOME) and not _wsrv_home_ok():
         return {'ok': False, 'error': 'uninstall refused: the Wazuh server folder is not a root-owned folder'}
-    steps = []
+    steps = [ca_step] if ca_step else []
     if os.path.isfile(WSRV_COMPOSE):
         args = ['down', '--remove-orphans', '--timeout', '60'] + (['-v'] if purge else [])
         r, err = _wsrv_compose(args, 600)

@@ -289,8 +289,9 @@ def mail_sweep(ctx, now=None, today=None):
             return _mail_state_write(ctx, state)
 
         prev = _mail_state_read(ctx)
-        gap = _mail.missed(prev, rows)
-        action, fresh, st = _mail.decide(prev, rows, now, today)
+        cut = r.get('truncated') is True        # the broker cut the file short (byte limit or line limit)
+        gap = _mail.missed(prev, rows, cut)
+        action, fresh, st = _mail.decide(prev, rows, now, today, cut)
         if action == 'init':
             if not save(st):
                 print('[wazuh_server] severe-alert mail: the state file could not be saved', flush=True)
@@ -433,11 +434,13 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
 
     Every request goes through Authentik forward_auth (the console's one writer builds those lines and
     hands them in). The upstream is the dashboard on loopback over TLS: Caddy checks the certificate
-    against our CA file and the name `wazuh.dashboard`, and never skips the check. Without Authentik the
-    host answers 503: the dashboard is never published bare."""
+    against our CA file and the name `wazuh.dashboard`, and never skips the check. Without Authentik,
+    without the forward_auth lines or without the CA file the host answers 503: the dashboard is never
+    published bare (Security LOW 2)."""
     lines.append("# Wazuh server dashboard (ops #1421, 2a-ii)")
     lines.append(f"{host} {{")
-    if authentik and ca_file:
+    forward_auth_lines = list(forward_auth_lines or ())
+    if authentik and ca_file and forward_auth_lines:
         lines.append("    route {")
         lines.append(f"        {strip_header}")
         emit_rescue(root_url)
@@ -546,31 +549,40 @@ def _publish_steps(ctx, plog):
     if not ctx['_ensure_authentik_wazuh_app'](fqdn, token, plog=plog, settings=s):
         plog('The Authentik application is not confirmed admin-only, so the dashboard stays closed.')
         return False
+    _reassert_mfa(ctx, plog)       # before the host exists, so it never answers without the MFA binding (Security LOW 1)
     cfg['published'] = True
     _save(ctx, cfg)
     s = ctx['load_settings']() or {}
     ctx['generate_caddyfile'](s)
     if ctx['_caddy_reload'](plog):
         plog('✓ Caddy reloaded')
-    _reassert_mfa(ctx, plog)
     host = (ctx['_get_service_domain'](s, DOMAIN_KEY) or '').strip()
     plog(f'✓ Dashboard: https://{host}/ (Authentik administrators only)')
     return True
 
 
 def unpublish(ctx, steps):
-    """Take the host and the Authentik application away. Each step is logged and none stops the next:
-    an uninstall must finish when Authentik is down."""
+    """Take the host and the Authentik application away. Each step is logged with its true result and
+    none stops the next: an uninstall must finish when Authentik is down (Security LOW 3)."""
+    by_hand = (f'Remove the "{APP_SLUG}" application in Authentik by hand.')
+    s = {}
     try:
         s = ctx['load_settings']() or {}
         ctx['generate_caddyfile'](s)        # the settings record is gone, so no host is written
-        ctx['_caddy_reload']()
-        steps.append('Caddy host removed')
-        ctx['_deregister_authentik_proxy_app'](s, APP_SLUG, PROVIDER_NAME)
-        steps.append('Authentik application removed')
+        if ctx['_caddy_reload']():
+            steps.append('Caddy host removed')
+        else:
+            steps.append('The Caddy host could not be taken out of the running Caddy. '
+                         'Reload Caddy from its page.')
     except Exception as e:      # noqa: BLE001
-        steps.append(f'The Caddy host or the Authentik application could not be removed ({_kind(e)}). '
-                     f'Remove the "{APP_SLUG}" application in Authentik by hand.')
+        steps.append(f'The Caddy host could not be removed ({_kind(e)}). Reload Caddy from its page.')
+    try:
+        if ctx['_deregister_authentik_proxy_app'](s, APP_SLUG, PROVIDER_NAME):
+            steps.append('Authentik application removed')
+        else:
+            steps.append('The Authentik application could not be removed. ' + by_hand)
+    except Exception as e:      # noqa: BLE001
+        steps.append(f'The Authentik application could not be removed ({_kind(e)}). ' + by_hand)
 
 
 def is_running(containers):

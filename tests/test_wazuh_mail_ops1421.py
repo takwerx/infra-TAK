@@ -18,6 +18,7 @@
 modules/wazuh_server.py). Each test fails on the base branch, where modules/wazuh_mail.py does not exist.
 """
 
+import ast
 import email
 import json
 import os
@@ -58,6 +59,8 @@ class Console:
         self.fail = False
         self.hold = False
         self.dropped = 0
+        self.view_limit = 200          # lines the fake broker returns; a byte cut gives fewer
+        self.truncated = None          # None: the broker does not say (an old broker); True/False as it says
         self.repeats = []
         self.ctx = {'load_settings': lambda: self.settings, 'save_settings': lambda s: None,
                     '_wazuh_server_op': self._op, 'audit': lambda e, d='': self.audits.append((e, d)),
@@ -65,7 +68,10 @@ class Console:
 
     def _op(self, req, timeout):
         self.calls.append(req['action'])
-        return {'ok': True, 'lines': list(self.lines)[-200:], 'dropped': self.dropped}   # the broker shows the last 200
+        r = {'ok': True, 'lines': list(self.lines)[-self.view_limit:], 'dropped': self.dropped}   # the broker shows the last 200
+        if self.truncated is not None:
+            r['truncated'] = self.truncated
+        return r
 
     def _mail(self, subject, body, repeat=False):
         self.repeats.append(repeat)
@@ -400,6 +406,45 @@ def test_item1_a_gap_with_a_new_severe_alert_lists_it_and_says_alerts_may_be_mis
     assert 'Wazuh found 1 alert' in c.sent[-1][1] and M.NOTE_GAP in c.sent[-1][1]
 
 
+def test_item1_long_lines_that_hit_the_byte_limit_still_report_a_gap_when_the_broker_says_truncated(tmp_path):
+    # ~2 KB lines: the 256 KB byte limit shows about 120 lines, far under the 190 the old rule needed
+    c = Console(tmp_path, [line(0, level=3, rule='99999', pad='x' * 2000)])
+    c.truncated = False
+    assert sweep(c) == 'init'
+    c.lines += [line(1, level=14, rule='99990', pad='x' * 2000)] + [line(i, level=3, rule='99999', pad='x' * 2000)
+                                                                      for i in range(2, 302)]
+    c.view_limit, c.truncated = 120, True              # the severe alert (line 1) is not in the view any more
+    assert sweep(c, 20) == 'sent'
+    subj, text = c.sent[-1]
+    assert 'may have been missed' in subj and M.NOTE_GAP in text
+
+
+def test_item1_a_short_view_that_still_overlaps_what_was_seen_is_not_a_gap(tmp_path):
+    c = Console(tmp_path, [line(i, level=3, rule='99999', pad='x' * 2000) for i in range(100)])
+    c.truncated = True
+    assert sweep(c) == 'init'
+    c.lines += [line(i, level=3, rule='99999', pad='x' * 2000) for i in range(100, 130)]
+    c.view_limit = 120
+    assert sweep(c, 20) == 'nothing' and c.sent == []
+
+
+def test_item1_without_the_flag_a_short_view_is_judged_as_before(tmp_path):
+    c = Console(tmp_path, [line(0, level=3, rule='99999')])
+    assert sweep(c) == 'init'
+    c.lines += [line(1, level=14, rule='99990')] + [line(i, level=3, rule='99999') for i in range(2, 122)]
+    c.view_limit = 100                                  # an old broker: no flag, fewer than 190 lines
+    assert sweep(c, 20) == 'nothing' and c.sent == []
+
+
+def test_item1_the_flag_is_only_true_with_the_true_value(tmp_path):
+    c = Console(tmp_path, [line(0, level=3, rule='99999')])
+    sweep(c)
+    c.lines += [line(i, level=3, rule='99999') for i in range(1, 50)]
+    c.truncated = 'yes'                                # not a bool: never read as a cut
+    c.view_limit = 20
+    assert sweep(c, 20) == 'nothing'
+
+
 def test_item2_six_sends_then_a_seventh_severe_alert_is_not_silent(tmp_path):
     c = Console(tmp_path, [])
     sweep(c)
@@ -482,6 +527,30 @@ def test_item6_the_seam_makes_no_hold_record_for_a_repeat():
     blk = APP.split('def _wazuh_alert_mail(')[1].split('\n\n\n')[0]
     assert 'repeat' in blk and blk.index('repeat') < blk.index('_guarddog_send_alert_email_via_relay')
     assert '_gd_quiet_hold' not in blk
+
+
+def test_item6_a_repeat_in_a_hold_window_makes_no_second_hold_record_and_a_first_offer_does():
+    tree = ast.parse(APP)
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_wazuh_alert_mail')
+    st = {'paused': True, 'quiet': False, 'sent': []}
+
+    def relay(to, subj, body):
+        st['sent'].append(subj)                  # in the real app this is where the hold record is made
+        return not (st['paused'] or st['quiet'])
+    ns = {'load_settings': lambda: {'guarddog_alert_email': 'ops@example.org'},
+          '_safe_alert_emails': lambda v: bool(v),
+          '_gd_alerts_pause_state': lambda: (st['paused'], ''), '_gd_quiet_state': lambda: (st['quiet'], ''),
+          '_guarddog_send_alert_email_via_relay': relay}
+    exec(compile(ast.Module([fn], []), 'app.py', 'exec'), ns)
+    mail = ns['_wazuh_alert_mail']
+    assert mail('s', 'b') == 'held' and st['sent'] == ['s'], 'the first offer goes to Guard Dog, which holds it'
+    for _ in range(3):
+        assert mail('s', 'b', repeat=True) == 'held'
+    assert st['sent'] == ['s'], 'a repeat in the same hold window makes no second hold record'
+    st['paused'], st['quiet'] = False, True
+    assert mail('s', 'b', repeat=True) == 'held' and st['sent'] == ['s'], 'the quiet window holds the same way'
+    st['quiet'] = False
+    assert mail('s', 'b', repeat=True) == 'sent' and st['sent'] == ['s', 's'], 'the window ended: the set goes out'
 
 
 def test_item7_nan_and_infinity_are_not_times_and_a_sweep_in_an_uninstall_writes_nothing(tmp_path):
