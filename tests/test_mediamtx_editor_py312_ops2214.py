@@ -441,7 +441,8 @@ def _fn_const(name):
 def test_one_lock_serves_every_os():
     lock = (ROOT / 'requirements-mediamtx-editor.txt').read_text(encoding='utf-8')
     assert 'python_full_version' not in lock and 'python_version' not in lock       # no marker, no 3.9 line
-    assert re.search(r'^requests==2\.33\.0 \\$', lock, re.M) and re.search(r'^urllib3==2\.8\.0 \\$', lock, re.M)
+    # urllib3 may move by a patch bump alone (Dependabot, ops #2211); requests moves by hand with the pin in app.py
+    assert re.search(r'^requests==2\.33\.0 \\$', lock, re.M) and re.search(r'^urllib3==2\.8\.\d+ \\$', lock, re.M)
     assert '2.32.5' not in lock and '2.6.3' not in lock                             # what the scanner listed
     text = (ROOT / 'tools' / 'relock-mediamtx-editor-requirements.sh').read_text()
     assert '--universal' in text and '--python-version 3.10' in text and 'PY39' not in text

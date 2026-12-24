@@ -27,7 +27,8 @@ def _code():
 
 
 # ops #1958: the 10.5.0 integration branch (claude/dev-next) and `next` run the same checks as dev and main.
-ALLOWED_EXTRA_BRANCHES = {'claude/dev-next', 'next'}
+# ops #2423: the 10.5.1 emergency hotfix branch (claude/hotfix-10.5.1) runs them too.
+ALLOWED_EXTRA_BRANCHES = {'claude/dev-next', 'next', 'claude/hotfix-10.5.1'}
 
 
 def _trigger_branches(trigger):

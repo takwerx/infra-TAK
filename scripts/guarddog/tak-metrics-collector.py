@@ -315,12 +315,78 @@ def read_jvm_heap():
             if owner and owner != 'root':
                 r = _run(['sudo', '-u', owner, 'jcmd', pid, 'GC.heap_info'], timeout=10)
                 out = (r.stdout if r else '') or ''
-        m = re.search(r'total\s+(\d+)K,\s+used\s+(\d+)K', out)   # G1: "total 724992K, used 363455K"
+        # Java 17 prints "total 724992K, used 363455K"; Java 25 (TAK Server 5.9) prints
+        # "total reserved 2615296K, committed 399360K, used 327307K". Committed is what the chart shows.
+        m = re.search(r'total\s+(?:reserved\s+\d+K,\s+committed\s+)?(\d+)K,\s+used\s+(\d+)K', out)
         if m:
             return int(m.group(2)) // 1024, int(m.group(1)) // 1024   # used_mb, committed(total)_mb
     except Exception:
         pass
     return 0, 0
+
+# 10.5.0 T8: TAK Server 5.9 keeps listing the subscription row of a CLOSED connection in
+# /Marti/api/subscriptions/all (HTTP 200; measured on a 5.9 box: rows with groups [] and no socket
+# stay listed). Counting them over-states "clients connected". On a NATIVE 5.9 box a tls:/ssl: row of a
+# non-local peer whose ip:port is not in the socket table is not counted. 5.8 and older, and Docker TAK
+# (ss shows NAT'd addresses there), count every row exactly as before.
+_LOCAL_PEER = re.compile(r'^(127\.|::1$|172\.(1[6-9]|2[0-9]|3[01])\.)')
+_t59 = {'at': 0.0, 'val': False}
+
+def _norm_host(h):
+    h = str(h).strip().strip('[]').lower()
+    return h[7:] if h.startswith('::ffff:') else h
+
+def tak_is_59_plus():
+    """True for a native TAK Server 5.9 or newer (package version read, cached 10 min)."""
+    if _now() - _t59['at'] < 600:
+        return _t59['val']
+    val = False
+    if _conf().get('tak_mode') != 'container':
+        for cmd in (['dpkg-query', '-W', '-f=${Version}', 'takserver-core'],
+                    ['dpkg-query', '-W', '-f=${Version}', 'takserver'], ['rpm', '-q', 'takserver']):
+            r = _run(cmd, 5)
+            if r and r.returncode == 0 and (r.stdout or '').strip():
+                m = re.search(r'(\d+)\.(\d+)', r.stdout)
+                if m:
+                    val = (int(m.group(1)), int(m.group(2))) >= (5, 9)
+                    break
+    _t59.update(at=_now(), val=val)
+    return val
+
+def live_peer_addrs():
+    """{'ip:port'} of established connections to 8089, or None when ss cannot be read."""
+    r = _run(['ss', '-H', '-tn', 'state', 'established', '( sport = :8089 )'], 8)
+    if not r or r.returncode != 0:
+        return None
+    out = set()
+    for line in (r.stdout or '').splitlines():
+        cols = line.split()
+        if len(cols) >= 4:
+            host, _, port = cols[3].rpartition(':')
+            if host and port.isdigit():
+                out.add(_norm_host(host) + ':' + port)
+    return out
+
+def count_live_clients(rows):
+    """len(rows), less the closed-connection rows a native 5.9 TAK still lists (see above)."""
+    if not tak_is_59_plus():
+        return len(rows)
+    peers = live_peer_addrs()
+    if peers is None:
+        return len(rows)
+    n = 0
+    for r in rows:
+        if not isinstance(r, dict):
+            n += 1
+            continue
+        host = _norm_host(r.get('ipAddress') or '')
+        port = str(r.get('port') or '').strip()
+        sid = str(r.get('subscriptionUid') or '')
+        if (sid.startswith(('tls:', 'ssl:')) and host and port.isdigit() and not _LOCAL_PEER.match(host)
+                and host + ':' + port not in peers):
+            continue
+        n += 1
+    return n
 
 def scrape_marti(cert_pass):
     """Live connected-client count from Marti subscriptions/all + JVM heap from jcmd."""
@@ -329,7 +395,7 @@ def scrape_marti(cert_pass):
         r = _run(['curl', '-sk', '--max-time', '8', '--cert', ADMIN_PEM, '--key', ADMIN_KEY, MARTI_SUBS_URL])
         if r and r.returncode == 0 and (r.stdout or '').strip():
             try:
-                clients = len(json.loads(r.stdout).get('data', []))
+                clients = count_live_clients(json.loads(r.stdout).get('data', []))
                 ok = 1
             except Exception:
                 ok = 0

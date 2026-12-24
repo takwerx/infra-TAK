@@ -51,10 +51,12 @@ def _broker():
 B = _broker()
 
 _FUNCS = ('_hh_read', '_hh_ipv6_on_ra', '_hh_docker_ipv6', '_hh_sysctl_items', '_hh_sysctl_text',
-          '_hh_modprobe_text', '_hh_rm', '_hh_apply', '_hh_revert',
-          '_hh_verify', '_hardening_control_w8', '_ensure_host_hardening')
+          '_hh_modprobe_text', '_hh_tls_loaded', '_hh_unload_tls', '_hh_unload_tls_until_free',
+          '_hh_unload_tls_later', '_hh_tls_file_wants_unload', '_hh_rm', '_hh_apply', '_hh_revert',
+          '_hh_check', '_hh_verify', '_hardening_control_w8', '_ensure_host_hardening')
 _CONSTS = ('HOST_HARDEN_SYSCTL_PATH', 'HOST_HARDEN_MODPROBE_PATH', 'HOST_HARDEN_MODULES',
-           'HOST_HARDEN_SYSCTL', 'HOST_HARDEN_SYSCTL_RA', 'HOST_HARDEN_SYSCTL_FWD')
+           'HOST_HARDEN_MODULES_LEGACY', 'HOST_HARDEN_MODULE_CMD',
+           'HOST_HARDEN_SYSCTL', 'HOST_HARDEN_SYSCTL_RA', 'HOST_HARDEN_SYSCTL_FWD', '_HH_UNLOAD_FINAL')
 
 SYSCTL_FILE = '/etc/sysctl.d/99-infra-tak-hardened.conf'
 MODPROBE_FILE = '/etc/modprobe.d/99-infra-tak-hardened.conf'
@@ -88,10 +90,15 @@ STATIC_ADDR = '20010db8000000000000000000000002 02 40 00 80 eth0\n'         # gl
 LOOP_ADDR = '00000000000000000000000000000001 01 80 10 80 lo\n'
 
 
+class BrokerError(RuntimeError):
+    pass
+
+
 class Box:
     def __init__(self, proc=None, files=None, dirs=('/etc/sysctl.d', '/etc/modprobe.d'),
                  route='', addrs=LOOP_ADDR, hardened=True, sysctl_rc=0,
-                 platform='linux', docker_json=None):
+                 platform='linux', docker_json=None, loaded=('ext4', 'bonding'), old_broker=False,
+                 unload='ok', broker_route=True):
         self.proc = dict(UBUNTU if proc is None else proc)
         self.files = dict(files or {})
         self.dirs = set(dirs)
@@ -100,6 +107,12 @@ class Box:
         self.hardened = hardened
         self.sysctl_rc = sysctl_rc
         self.platform = platform
+        self.loaded = list(loaded)           # /proc/modules
+        self.old_broker = old_broker         # a broker from before ops #2412: refuses the tls line
+        self.unload = unload                 # 'ok' | 'busy' (module in use) | 'dead' (socket error)
+        self.broker_route = broker_route     # True: console routes through the broker; False: root console
+        self.unload_calls = []               # what reached the broker for `unload_tls`
+        self.started = []                    # threads the code asked for; they never run here
         if docker_json is not None:
             self.files['/etc/docker/daemon.json'] = docker_json
         self.commands = []
@@ -124,6 +137,9 @@ class Box:
                 return io.StringIO(box.route)
             if path == '/proc/net/if_inet6':
                 return io.StringIO(box.addrs)
+            if path == '/proc/modules':
+                return io.StringIO(''.join('%s 16384 0 - Live 0x0000000000000000\n' % m
+                                           for m in box.loaded))
             raise FileNotFoundError(path)
 
         def read_priv(path):
@@ -132,6 +148,9 @@ class Box:
             return box.files[path]
 
         def write_priv(path, content, mode='w', perm=None):
+            if box.old_broker and path == MODPROBE_FILE and 'install tls ' in content:
+                raise BrokerError('broker write denied (%s): modprobe: only `install NAME /bin/true`'
+                                  ' for the hardening list: %r' % (path, 'install tls /bin/false'))
             box.files[path] = content
 
         def run(cmd, **kw):
@@ -149,14 +168,52 @@ class Box:
                 box.files.pop(c[2], None)
             return types.SimpleNamespace(returncode=rc, stdout=out, stderr='boom' if rc else '')
 
+        def _unload_result(req):
+            box.unload_calls.append(dict(req))
+            if box.old_broker:
+                return {'ok': False, 'error': 'unknown op: unload_tls'}
+            if box.unload == 'busy':
+                return {'ok': False, 'error': 'modprobe -r tls failed: Module tls is in use'}
+            box.loaded = [m for m in box.loaded if m != 'tls']
+            return {'ok': True}
+
+        def broker_request(req, timeout=600):
+            if box.unload == 'dead':
+                raise BrokerError('socket gone')
+            return _unload_result(req)
+
+        class _RootBroker:
+            @staticmethod
+            def _check_unload_tls(req):
+                if set(req) - {'op'}:
+                    raise ValueError('unload_tls takes no fields')
+
+            @staticmethod
+            def _do_unload_tls(req):
+                return _unload_result(req)
+
+        class _FakeThread:
+            def __init__(self, target=None, daemon=None, name=''):
+                self.name, self.target = name, target
+
+            def start(self):
+                box.started.append(self)
+
         def save_hardening(h):
             box.saved += 1
             box.hard = h
 
         ns = {
-            'os': types.SimpleNamespace(path=_Path),
+            'os': types.SimpleNamespace(path=_Path, getuid=lambda: 1000 if box.broker_route else 0),
+            '_broker_should_route': lambda: box.broker_route,
+            '_broker_available': lambda: True,
+            '_broker_request': broker_request,
+            '_broker_module': lambda: _RootBroker,
             '_sys': types.SimpleNamespace(platform=box.platform),
             'json': json,
+            'time': types.SimpleNamespace(sleep=lambda s: None),
+            'threading': types.SimpleNamespace(Thread=_FakeThread, enumerate=lambda: list(box.started)),
+            'BrokerError': BrokerError,
             'subprocess': types.SimpleNamespace(run=run),
             '_sudo_wrap': lambda cmd: ['SUDO'] + list(cmd),
             '_read_priv': read_priv, '_write_priv': write_priv,
@@ -379,7 +436,7 @@ def test_verify_says_no_before_apply_and_yes_after():
     assert ns['_hh_verify']({})[0] is False
     ns, h, _ok, _ = apply(box)
     ok, detail = ns['_hh_verify'](h)
-    assert ok and '15 kernel settings' in detail and '9 unused modules' in detail
+    assert ok and '15 kernel settings' in detail and '10 unused modules' in detail
 
 
 def test_verify_catches_a_file_an_operator_removed_and_a_value_that_moved():
@@ -637,3 +694,409 @@ def test_a_deploy_keeps_a_banner_and_a_vrfy_setting_the_operator_wrote(monkeypat
     cf = _deploy_cf(monkeypatch, tmp_path, STOCK.replace('smtpd_banner = $myhostname ESMTP $mail_name (Ubuntu)\n', '') + mine)
     assert cf.count('smtpd_banner') == 1 and 'smtpd_banner = $myhostname mail' in cf
     assert cf.count('disable_vrfy_command') == 1 and 'disable_vrfy_command = no' in cf
+
+
+# ── ops #2412: kernel TLS (`tls`, CVE-2026-145930 "Dirty Wrap") ──────────────────────────────
+
+import os  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+
+def _install_cmds(text):
+    """module -> the command of its `install` line, the way modprobe reads the file."""
+    out = {}
+    for ln in text.splitlines():
+        m = re.fullmatch(r'install (\S+) (\S+)', ln)
+        if m:
+            out[m.group(1)] = m.group(2)
+    return out
+
+
+def _modprobe_exit(text, module):
+    """What `modprobe MODULE` returns for a box with this file: the install command runs INSTEAD
+    of loading the module; no install line means the module loads (exit 0, loaded)."""
+    cmd = _install_cmds(text).get(module)
+    if cmd is None:
+        return 0, True
+    # Run the program the line names. /bin/true and /bin/false are at /usr/bin on macOS: look the
+    # name up so a Mac run and the Linux CI run both execute the real program.
+    exe = cmd if os.path.exists(cmd) else shutil.which(os.path.basename(cmd))
+    assert exe, 'no %s on this machine' % cmd
+    return subprocess.run([exe], capture_output=True).returncode, False
+
+
+def test_proof_modprobe_tls_fails_with_the_posture_and_loads_without_it():
+    """The proof the issue asks for. Without the file `modprobe tls` loads the module; with the
+    Hardened file the install line runs /bin/false: exit non-zero and the module is not loaded.
+    (The box test repeats this with the real modprobe on Ubuntu 22.04, 24.04 and Rocky 9.)"""
+    box = Box()
+    assert _modprobe_exit('', 'tls') == (0, True)                           # no file: it loads
+    apply(box)
+    rc, loaded = _modprobe_exit(box.files[MODPROBE_FILE], 'tls')
+    assert rc != 0 and loaded is False
+    # the nine old ones are unchanged: /bin/true, modprobe exits 0 and the module is not loaded
+    for m in ('cramfs', 'sctp', 'tipc'):
+        assert _modprobe_exit(box.files[MODPROBE_FILE], m) == (0, False)
+
+
+def test_tls_is_in_the_console_list_the_file_and_the_broker_with_the_same_command():
+    ns = Box().ns()
+    text = ns['_hh_modprobe_text']()
+    assert 'tls' in ns['HOST_HARDEN_MODULES'] and 'tls' in B.MODPROBE_HARDEN_MODULES
+    assert _install_cmds(text)['tls'] == '/bin/false'
+    # the console and the broker agree on every module and its command
+    assert _install_cmds(text) == dict(B.MODPROBE_HARDEN_CMD)
+    assert tuple(m for m in ns['HOST_HARDEN_MODULES'] if m != 'tls') == ns['HOST_HARDEN_MODULES_LEGACY']
+    assert B._evaluate({'op': 'write', 'path': MODPROBE_FILE, 'mode': 'w',
+                        'content_b64': base64.b64encode(text.encode()).decode()})[0] == 'ALLOW'
+
+
+@pytest.mark.parametrize('text', [
+    'install tls /bin/true\n',                 # the wrong command for tls: modprobe would exit 0
+    'install cramfs /bin/false\n',             # the nine keep theirs
+    'install tls /bin/sh\n',
+    'install tls /bin/false; id\n',
+    'install tls /bin/false\ninstall bonding /bin/false\n',     # no module outside the list
+    'install tls2 /bin/false\n',
+    'blacklist tls\n',
+])
+def test_broker_takes_tls_only_with_bin_false_and_nothing_else_new(text):
+    assert _broker_write(MODPROBE_FILE, text)[0] == 'DENY'
+
+
+def test_broker_takes_the_nine_old_lines_alone_so_an_old_console_still_works():
+    old = '# x\n' + ''.join('install %s /bin/true\n' % m for m in B.MODPROBE_HARDEN_MODULES if m != 'tls')
+    assert _broker_write(MODPROBE_FILE, old)[0] == 'ALLOW'
+    assert _broker_write(MODPROBE_FILE, 'install tls /bin/false\n')[0] == 'ALLOW'
+
+
+def test_an_old_broker_keeps_the_nine_and_says_tls_is_open():
+    """A broker from before ops #2412 refuses the tls line. W8 must not be lost for a tenth module."""
+    box = Box(old_broker=True)
+    ns, h, ok, logs = apply(box)
+    assert ok is True
+    assert box.files[MODPROBE_FILE] == ns['_hh_modprobe_text'](ns['HOST_HARDEN_MODULES_LEGACY'])
+    assert 'tls' not in _install_cmds(box.files[MODPROBE_FILE]) and SYSCTL_FILE in box.files
+    assert h['applied']['W8_host']['tls_pending'] is True
+    assert any('tls NOT blocked' in m for m in logs)
+    ok, detail = ns['_hh_verify'](h)
+    assert ok is False and 'tls NOT blocked yet' in detail and 'differs' not in detail
+
+
+def test_an_old_broker_is_retried_at_console_start_and_clears_when_the_broker_is_current():
+    box = Box(old_broker=True)
+    ns = box.ns()
+    assert ns['_ensure_host_hardening'](lambda m: None) is True            # nine written, tls pending
+    assert 'tls' not in _install_cmds(box.files[MODPROBE_FILE])
+    box.old_broker = False                                                  # broker converged
+    assert ns['_ensure_host_hardening'](lambda m: None) is True            # retried, now all ten
+    assert _install_cmds(box.files[MODPROBE_FILE])['tls'] == '/bin/false'
+    assert 'tls_pending' not in box.hard['applied']['W8_host']
+    assert ns['_hh_verify'](box.hard)[0] is True
+
+
+def test_a_box_hardened_before_this_version_gets_the_tls_line_at_update():
+    """Update Now: a box hardened with the nine-module file (state says nine modules) differs from
+    the ten-module text, so the converge at console start writes the tls line."""
+    box = Box()
+    ns, h, _ok, _ = apply(box)
+    nine = ns['_hh_modprobe_text'](ns['HOST_HARDEN_MODULES_LEGACY'])
+    box.files[MODPROBE_FILE] = nine
+    h['applied']['W8_host']['modules'] = list(ns['HOST_HARDEN_MODULES_LEGACY'])
+    h['posture'] = 'hardened'                    # apply() starts from an empty dict; a real box has this
+    box.hard = h
+    ok, detail = ns['_hh_verify'](h)
+    assert ok is False and 'module file differs' in detail
+    logs = []
+    assert ns['_ensure_host_hardening'](logs.append) is True, logs
+    assert _install_cmds(box.files[MODPROBE_FILE])['tls'] == '/bin/false'
+    assert ns['_hh_verify'](box.hard)[0] is True
+
+
+def test_a_loaded_tls_is_unloaded_at_apply_and_no_restart_is_needed():
+    """ops #2412, the Ubuntu 22.04 case: curl loaded `tls` before Hardened applied. Apply asks the
+    broker's fixed op `unload_tls`; W8 verifies at once, no reboot."""
+    box = Box(loaded=('ext4', 'tls', 'bonding'))
+    ns, h, ok, logs = apply(box)
+    assert ok is True and _install_cmds(box.files[MODPROBE_FILE])['tls'] == '/bin/false'
+    assert box.unload_calls == [{'op': 'unload_tls'}]             # one call, no module name, no args
+    assert 'tls' not in box.loaded and 'ext4' in box.loaded and 'bonding' in box.loaded
+    assert any('tls was loaded: unloaded now' in m for m in logs)
+    assert not any('restart' in m for m in logs)
+    assert ns['_hh_verify'](h)[0] is True
+
+
+def test_a_loaded_tls_is_unloaded_by_a_root_console_through_the_broker_module():
+    box = Box(loaded=('tls',), broker_route=False)
+    ns, h, ok, logs = apply(box)
+    assert ok is True and box.unload_calls == [{'op': 'unload_tls'}] and 'tls' not in box.loaded
+    assert ns['_hh_verify'](h)[0] is True
+
+
+def test_a_tls_module_in_use_keeps_hardened_applied_and_asks_for_a_restart():
+    """The unload fails (module in use): Hardened still applies, the files stay, W8 says restart."""
+    box = Box(loaded=('ext4', 'tls', 'bonding'), unload='busy')
+    ns, h, ok, logs = apply(box)
+    assert ok is True and _install_cmds(box.files[MODPROBE_FILE])['tls'] == '/bin/false'
+    assert SYSCTL_FILE in box.files and h['applied']['W8_host']['modules']
+    assert any('tls is loaded now: restart the server to finish' in m for m in logs)
+    ok, detail = ns['_hh_verify'](h)
+    assert ok is False and 'tls is loaded now: restart the server to finish' in detail
+    # a restart: the module is gone, verify passes
+    box.loaded = ['ext4', 'bonding']
+    assert ns['_hh_verify'](h)[0] is True
+
+
+def test_a_broker_that_cannot_be_reached_never_fails_apply():
+    box = Box(loaded=('tls',), unload='dead')
+    ns, h, ok, logs = apply(box)
+    assert ok is True and _install_cmds(box.files[MODPROBE_FILE])['tls'] == '/bin/false'
+    assert any('restart the server to finish' in m for m in logs)
+
+
+def test_an_old_broker_with_tls_loaded_keeps_the_nine_and_never_calls_unload():
+    """Old broker: refuses the tls line (nine-module fallback, tls_pending) and answers unknown op.
+    The file would not block tls, so an unload would only let it load again: none is tried."""
+    box = Box(loaded=('tls',), old_broker=True)
+    ns, h, ok, logs = apply(box)
+    assert ok is True and h['applied']['W8_host']['tls_pending'] is True
+    assert 'tls' not in _install_cmds(box.files[MODPROBE_FILE])
+    assert box.unload_calls == []
+    ok, detail = ns['_hh_verify'](h)
+    assert ok is False and 'tls NOT blocked yet' in detail
+
+
+def test_the_unload_helper_names_an_old_broker_and_never_raises():
+    ns = Box(loaded=('tls',), old_broker=True).ns()
+    assert ns['_hh_unload_tls']() == (False, 'broker too old, restart pending')
+    ns = Box(loaded=('tls',), unload='dead').ns()
+    ok, why = ns['_hh_unload_tls']()
+    assert ok is False and 'broker unreachable' in why
+    assert Box(platform='darwin').ns()['_hh_unload_tls']() == (False, 'not Linux')
+
+
+def test_update_now_unloads_a_loaded_tls_without_a_restart():
+    """A box hardened before the unload existed has tls loaded and the right files. The console
+    start after Update Now (broker converged) unloads it: W8 turns green, no file is rewritten."""
+    box = Box(loaded=('tls',), unload='busy')
+    ns = box.ns()
+    assert ns['_ensure_host_hardening'](lambda m: None) is True            # first start: applied, tls stuck
+    assert ns['_hh_verify'](box.hard)[0] is False
+    box.unload = 'ok'                                                       # the broker is current now
+    box.commands.clear()
+    box.saved = 0
+    logs = []
+    assert ns['_ensure_host_hardening'](logs.append) is True, logs
+    assert 'tls' not in box.loaded and ns['_hh_verify'](box.hard)[0] is True
+    assert box.saved == 0 and not any(c[1:2] == ['sysctl'] for c in box.commands)
+    assert any('unloaded' in m for m in logs)
+
+
+def test_a_loaded_tls_that_stays_does_not_make_the_console_rewrite_files_at_every_start():
+    box = Box(loaded=('tls',), unload='busy')
+    ns = box.ns()
+    assert ns['_ensure_host_hardening'](lambda m: None) is True            # first start: apply
+    box.commands.clear()
+    box.saved = 0
+    logs = []
+    assert ns['_ensure_host_hardening'](logs.append) is False              # files right: nothing to write
+    assert box.saved == 0 and box.commands == []
+    assert any('files are in place' in m and 'restart' in m for m in logs)
+
+
+def test_an_old_broker_at_update_is_not_a_failure_and_the_restart_note_stays():
+    box = Box(loaded=('tls',), unload='busy')
+    ns = box.ns()
+    assert ns['_ensure_host_hardening'](lambda m: None) is True
+    box.old_broker = True
+    logs = []
+    assert ns['_ensure_host_hardening'](logs.append) is False
+    assert any('files are in place' in m and 'broker too old' in m for m in logs)
+    assert _install_cmds(box.files[MODPROBE_FILE])['tls'] == '/bin/false'   # the file is never rolled back
+
+
+def test_a_module_named_tls_something_else_is_not_the_tls_module():
+    box = Box(loaded=('tls_foo', 'xtls', 'ext4'))
+    ns, h, _ok, _ = apply(box)
+    assert ns['_hh_tls_loaded']() is False and ns['_hh_verify'](h)[0] is True
+
+
+def test_revert_removes_the_tls_line_with_the_rest():
+    box = Box()
+    ns, h, _ok, _ = apply(box)
+    ns['_hh_revert'](h, lambda m: None)
+    assert MODPROBE_FILE not in box.files
+    assert _modprobe_exit(box.files.get(MODPROBE_FILE, ''), 'tls') == (0, True)
+
+
+def test_nothing_of_ours_uses_kernel_tls():
+    """The reason `tls` is safe to block: no code here asks the kernel for TLS (kTLS)."""
+    src = APP + ''.join(p.read_text() for p in (REPO / 'modules').glob('*.py'))
+    assert not re.search(r'TCP_ULP|SOL_TLS|setsockopt\([^)]*["\']tls["\']|modprobe\s+tls\b', src)
+
+
+# ── ops #2412: the broker op `unload_tls` is exactly `modprobe -r tls` ───────────────────────
+@pytest.mark.parametrize('extra', [
+    {'argv': ['-r', 'sctp']}, {'module': 'sctp'}, {'name': 'sctp'}, {'args': ['-f', 'tls']},
+    {'cmd': 'id'}, {'shell': True}, {'force': True}, {'action': 'remove'}, {'path': '/tmp/x'},
+])
+def test_unload_tls_takes_no_fields_from_the_caller(extra):
+    req = dict(op='unload_tls', **extra)
+    with pytest.raises(B.Denied):
+        B._check_unload_tls(req)
+    assert B._evaluate(req)[0] != 'ALLOW'
+
+
+def test_unload_tls_with_no_fields_is_allowed_and_audited():
+    assert B._evaluate({'op': 'unload_tls'})[0] == 'ALLOW'
+
+
+def test_a_caller_cannot_change_the_unload_command(monkeypatch):
+    """The command the broker runs is fixed: [root modprobe, '-r', 'tls'], no shell, whatever the
+    request carries. A field is refused before the run (above); a fake field that slips in is
+    never read."""
+    seen = []
+
+    def fake_run(argv, **kw):
+        seen.append((argv, kw))
+        return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+
+    monkeypatch.setattr(B, '_sudoers_safe_binaries', lambda name: ['/usr/sbin/modprobe'])
+    monkeypatch.setattr(B.subprocess, 'run', fake_run)
+    for req in ({'op': 'unload_tls'},
+                {'op': 'unload_tls', 'argv': ['-r', 'sctp'], 'module': 'sctp', 'args': ['-f']}):
+        assert B._do_unload_tls(req)['ok'] is True
+    assert len(seen) == 2
+    for argv, kw in seen:
+        assert argv == ['/usr/sbin/modprobe', '-r', 'tls']
+        assert not kw.get('shell')
+        assert kw['env'].get('PATH') == B.BROKER_TRUSTED_PATH and set(kw['env']) == {'PATH', 'LANG'}
+    assert B.UNLOAD_TLS_ARGV_TAIL == ('-r', 'tls')
+
+
+def test_unload_tls_without_a_root_owned_modprobe_fails_and_runs_nothing(monkeypatch):
+    monkeypatch.setattr(B, '_sudoers_safe_binaries', lambda name: [])
+    monkeypatch.setattr(B.subprocess, 'run', lambda *a, **k: pytest.fail('ran without a root modprobe'))
+    r = B._do_unload_tls({'op': 'unload_tls'})
+    assert r['ok'] is False and 'modprobe' in r['error']
+
+
+def test_unload_tls_reports_a_module_in_use_as_a_failure_not_a_crash(monkeypatch):
+    monkeypatch.setattr(B, '_sudoers_safe_binaries', lambda name: ['/usr/sbin/modprobe'])
+    monkeypatch.setattr(B.subprocess, 'run', lambda argv, **kw: types.SimpleNamespace(
+        returncode=1, stdout='', stderr='modprobe: FATAL: Module tls is in use.'))
+    r = B._do_unload_tls({'op': 'unload_tls'})
+    assert r['ok'] is False and 'in use' in r['error']
+
+
+def test_the_broker_dispatches_unload_tls_to_the_fixed_function(monkeypatch):
+    audited = []
+    monkeypatch.setattr(B, 'audit', lambda *a, **k: audited.append(a))
+    monkeypatch.setattr(B, '_do_unload_tls', lambda req: {'ok': True, 'marker': 'fixed'})
+    assert B._dispatch({'op': 'unload_tls'}, 'peer')['marker'] == 'fixed'
+    assert any('modprobe -r tls' in str(a) for a in audited)
+    # a request with a field never reaches the function
+    monkeypatch.setattr(B, '_do_unload_tls', lambda req: pytest.fail('ran with a caller field'))
+    r = B._dispatch({'op': 'unload_tls', 'module': 'sctp'}, 'peer')
+    assert r.get('ok') is False
+
+
+# ── ops #2412: the unload is tried again while a TLS connection holds the module ─────────────
+# Real boxes (fi-20261219-043129, Ubuntu 22.04 and 24.04): `modprobe -r tls` failed with "Module
+# tls is in use" at Hardened apply, because OpenSSL 3 attaches kernel TLS to every open HTTPS
+# socket, the apply request's own included. The holder lets go in seconds.
+
+def test_a_busy_tls_at_apply_starts_one_background_retry_and_never_blocks_apply():
+    box = Box(loaded=('ext4', 'tls'), unload='busy')
+    ns, h, ok, logs = apply(box)
+    assert ok is True and [t.name for t in box.started] == ['hh-unload-tls']
+    assert any('tls is loaded now: restart the server to finish' in m for m in logs)
+    assert any('trying again' in m for m in logs)
+    assert len(box.unload_calls) == 1                       # apply itself tried once, no loop in the request
+    assert ns['_hh_unload_tls_later']('') is False          # a second thread is not started
+    assert len(box.started) == 1
+
+
+def test_no_retry_is_started_when_the_first_unload_worked():
+    box = Box(loaded=('tls',))
+    apply(box)
+    assert box.started == []
+
+
+@pytest.mark.parametrize('why', ['broker too old, restart pending',
+                                 'console is neither root nor broker-routed', 'not Linux'])
+def test_no_retry_is_started_for_a_failure_that_cannot_change(why):
+    box = Box(loaded=('tls',))
+    assert box.ns()['_hh_unload_tls_later'](why) is False and box.started == []
+
+
+def test_the_retry_ends_green_once_the_holder_lets_go():
+    """Busy for three tries, then free: the loop unloads tls and stops; W8 verifies."""
+    box = Box(loaded=('ext4', 'tls'), unload='busy')
+    ns, h, ok, _ = apply(box)
+    calls = []
+
+    def sleep(sec):
+        calls.append(sec)
+        if len(calls) == 4:                  # the holder closed its connection
+            box.unload = 'ok'
+
+    assert ns['_hh_unload_tls_until_free'](sleep=sleep) is True
+    assert 'tls' not in box.loaded and ns['_hh_verify'](h)[0] is True
+    assert box.unload_calls[-1] == {'op': 'unload_tls'}      # same fixed request every time
+
+
+def test_the_retry_gives_up_after_its_tries_and_leaves_the_files_alone():
+    box = Box(loaded=('tls',), unload='busy')
+    ns, h, ok, _ = apply(box)
+    files = dict(box.files)
+    n = len(box.unload_calls)
+    assert ns['_hh_unload_tls_until_free'](tries=5, sleep=lambda s: None) is False
+    assert len(box.unload_calls) == n + 5 and box.files == files and 'tls' in box.loaded
+    ok, detail = ns['_hh_verify'](h)
+    assert ok is False and 'restart the server to finish' in detail
+
+
+def test_the_retry_stops_when_hardened_was_turned_off_meanwhile():
+    box = Box(loaded=('tls',), unload='busy')
+    ns, h, ok, _ = apply(box)
+    n = len(box.unload_calls)
+    box.files.pop('/etc/modprobe.d/99-infra-tak-hardened.conf')     # Hardened off: revert deletes it
+    assert ns['_hh_unload_tls_until_free'](sleep=lambda s: None) is False
+    assert len(box.unload_calls) == n
+
+
+def test_the_retry_survives_the_posture_being_saved_late_by_apply():
+    """Real boxes (ops #2412): Apply saves posture=hardened only AFTER all controls ran: 1 s on a
+    fast box, over 15 s on the ARM box. The retry must not read the posture, only the module file."""
+    box = Box(loaded=('tls',), unload='busy')
+    ns, h, ok, _ = apply(box)
+    box.hard = {}                             # posture NOT saved, however long Apply takes
+    calls = []
+
+    def sleep(sec):
+        calls.append(sec)
+        if len(calls) == 40: box.unload = 'ok'   # the holder closed its connection, 40 s later
+
+    assert ns['_hh_unload_tls_until_free'](sleep=sleep) is True
+    assert 'tls' not in box.loaded
+
+
+def test_the_retry_stops_at_once_on_an_old_broker():
+    box = Box(loaded=('tls',), old_broker=True)
+    box.files['/etc/modprobe.d/99-infra-tak-hardened.conf'] = 'install tls /bin/false\n'
+    ns = box.ns()
+    assert ns['_hh_unload_tls_until_free'](sleep=lambda s: None) is False
+    assert len(box.unload_calls) == 1
+
+
+def test_update_now_with_tls_still_busy_starts_the_retry_and_changes_no_file():
+    box = Box(loaded=('tls',), unload='busy')
+    ns, h, ok, _ = apply(box)
+    h['posture'] = 'hardened'
+    box.hard = h
+    box.started.clear()
+    files = dict(box.files)
+    assert ns['_ensure_host_hardening'](lambda m: None) is False
+    assert [t.name for t in box.started] == ['hh-unload-tls'] and box.files == files

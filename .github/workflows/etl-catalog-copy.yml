@@ -1,0 +1,50 @@
+name: ETL catalog copy
+
+# ops #2257 (misses: ops #975, #1588, #2256). The bundled catalog modules/etlrunner/catalog.json was copied from the live signed
+# catalog by hand, and the hand step was missed three times. Every day this job compares the live signed serial with the bundled
+# one on dev. When live is above bundled, it opens ONE draft PR to dev that copies catalog.json byte for byte. Equal: it opens
+# nothing. A PR is already open: it opens no second one (it updates the open one when live moved again).
+# No new secret: it uses only the built-in Actions token, and only in this job. No pull_request trigger, so a fork PR never runs
+# it. The live catalog repo is not touched. The signature is checked with the console's own check before anything is copied.
+# Needs: Settings > Actions > "Allow GitHub Actions to create and approve pull requests". When that is off, the job fails and
+# prints a compare link. A schedule runs only from the default branch (main): it starts after the next release; "Run workflow"
+# works at once. The PR is a draft because a PR opened with the built-in token does not start the PR checks: mark it ready.
+# Merge timing is the lead's: a merge to dev resets the T&E soak clock. The freshness check (etl-catalog-freshness.yml) stays as
+# the alarm for the case where this job itself fails.
+
+on:
+  schedule:
+    - cron: '41 14 * * *'      # every day, 6:41 AM PT (7:41 AM in summer)
+  workflow_dispatch:
+    inputs:
+      base:
+        description: 'Branch the PR goes to'
+        type: choice
+        options: ['dev', 'claude/dev-next', 'next']
+        default: 'dev'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: etl-catalog-copy
+  cancel-in-progress: false
+
+jobs:
+  copy:
+    name: copy the live catalog into the bundled one
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # the tool and the console's signature check come from the default branch; the bundled catalog is read from the base branch by API
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Copy when live is ahead
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.inputs.base || 'dev' }}
+        run: python3 -I tools/etl_catalog_copy.py --base "$BASE"

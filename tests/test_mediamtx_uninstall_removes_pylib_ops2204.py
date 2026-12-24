@@ -71,6 +71,7 @@ def _run_uninstall(deploy_cfg):
         '_ssh_probe': fake_ssh,
         'os': types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True)),
         '_f2b_remove_jail': lambda *a, **k: None,
+        '_mtx_login_capture': lambda *a, **k: False,   # ops #1273: keep-login helper, off here
         'mediamtx_deploy_log': _Log(),
         'mediamtx_deploy_status': {},
         'generate_caddyfile': lambda s: None,
