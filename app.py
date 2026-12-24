@@ -422,12 +422,133 @@ def _sudo_wrap(cmd):
         # Root console, no broker: take the box-wide ufw lock the broker takes
         # (broker UFW_LOCK_PATH — two unlocked ufw writers drop rules).
         return ['flock', '-w', '90', _UFW_LOCK_PATH] + cmd
+    if cmd and isinstance(cmd[0], str) and cmd[0].rsplit('/', 1)[-1] in (
+            'chown', 'chmod', 'tee', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install',
+            'sed', 'cat', 'touch', 'ln'):
+        # ops #2545, #2605, #2610: root console, no broker. One of these on a name below
+        # /opt/tak runs through the broker's link-safe step, as on a broker box.
+        return _tak_tree_root_wrap(cmd)
     return cmd
+
+
+def _tak_tree_root_wrap(cmd):
+    """ops #2545, #2605, #2610: root console, no broker. A chown, chmod, tee, cp, mv, rm,
+    mkdir, rmdir, install, sed, cat, touch or ln that can name a path below /opt/tak runs
+    as `python3 -I broker/takwerx_broker.py tak-tree -- <cmd>`: the
+    same link check (_tak_tree_exec) the broker runs, so root never follows a link
+    there. Any other command, or a box with no broker script, gets `cmd` back."""
+    if _tak_tree_root_route(cmd) and os.path.isfile(_BROKER_SCRIPT):
+        return [_sys.executable, '-I', _BROKER_SCRIPT, 'tak-tree', '--'] + cmd
+    return cmd
+
+
+def _tak_tree_root_route(cmd):
+    """ops #2545: True when `cmd` is a chown, chmod or tee (ops #2605: or a cp, mv, rm,
+    mkdir, rmdir or install; ops #2610: or a sed, cat, touch or ln) that can name a path
+    below the TAK folder (_tak_tree_root_names). A path that is relative or holds '..'
+    counts too, so the broker's `tak-tree` step decides it (it runs a path outside the
+    tree as it is). Every other command stays a direct call, with no extra process."""
+    if not cmd or not isinstance(cmd[0], str):
+        return False
+    base = os.path.basename(cmd[0])
+    if base not in ('chown', 'chmod', 'tee', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install',
+                    'sed', 'cat', 'touch', 'ln'):
+        return False                             # ops #2605 added six, ops #2610 the last four
+    roots = _tak_tree_root_names()
+    first_word = base in ('chown', 'chmod', 'sed')   # the mode, the owner or the sed script
+    takes_value = {'install': ('-m', '-o', '-g'), 'sed': ('-e', '-f', '-l'),
+                   'touch': ('-d', '-t'), 'ln': ('-S',)}.get(base, ())
+    plain = False
+    value = False                                # the word after one of takes_value
+    for a in cmd[1:]:
+        if not isinstance(a, str):
+            return False
+        if any(r in a for r in roots):
+            return True                          # an operand, a --reference= or a mode slot
+        if value:
+            value = False
+            continue
+        if a.startswith('-') and not plain and a != '-':
+            plain = a == '--'
+            value = a in takes_value
+            if base == 'sed' and (a in ('-e', '-f') or a.startswith(('--expression', '--file'))
+                                  or (not a.startswith('--') and ('e' in a or 'f' in a))):
+                first_word = False               # the script came with an option
+            continue
+        if first_word:
+            first_word = False
+            continue
+        if a == '-' and base in ('sed', 'cat'):
+            continue                             # stdin
+        if not a.startswith('/') or '..' in a.split('/'):
+            return True
+    return False
+
+
+def _tak_tree_root_names():
+    """The names of the TAK folder: _TAK_TREE_ROOT and, when that name is a link (a
+    container install points it at the unpacked bundle below ~/tak-docker), the folder it
+    points at. ops #2610: a step that names the bundle path gets the same check."""
+    root = _TAK_TREE_ROOT.rstrip('/')
+    try:
+        real = os.path.realpath(root)
+    except (OSError, ValueError):
+        real = root
+    return [root] if real in (root, '/', '') else [root, real]
 
 
 # The one lock every ufw call on the box holds — broker/takwerx_broker.py UFW_LOCK_PATH
 # carries the test6 incident; fail2ban takes it through the infratak-ufw action.
 _UFW_LOCK_PATH = '/run/infratak-ufw.lock'
+
+
+def _tak_file_line_argv(cmd):
+    """ops #2605: a console that runs as root runs a shell line direct, with no broker
+    shim in between. When `cmd` is one plain cp, mv, rm, mkdir, rmdir or install (ops
+    #2610: or chown, chmod, sed, cat, touch or ln) with no shell operator and no
+    expansion, and it names a path below /opt/tak, return it as the argv _sudo_wrap
+    gives, so the line takes the same link-safe step as on a broker box. Any other line,
+    and every line on a console that is not root, returns None: the caller runs it as
+    before.
+    ops #2610: the shell reads text inside single quotes as it is, so a sed script in
+    single quotes can hold these characters. Text in double quotes is still checked."""
+    if not isinstance(cmd, str) or os.getuid() != 0:
+        return None
+    if not any(r in cmd for r in _tak_tree_root_names()):
+        return None
+    bare, quote = [], ''
+    for c in cmd:
+        if quote == "'":
+            if c == "'":
+                quote = ''
+            continue
+        if c == "'" and not quote:
+            quote = "'"
+            continue
+        if c == '"':
+            quote = '' if quote else '"'
+        bare.append(c)
+    if any(c in bare for c in '|&;<>()$`*?[]{}~#!\\\n'):
+        return None
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return None
+    if not argv or argv[0].rsplit('/', 1)[-1] not in (
+            'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install',
+            'chown', 'chmod', 'sed', 'cat', 'touch', 'ln'):
+        return None
+    wrapped = _sudo_wrap(argv)
+    return None if wrapped == argv else wrapped
+
+
+def _tak_file_line(cmd):
+    """The shell line to run for `cmd`. ops #2605: on a root console a plain file step
+    below /opt/tak becomes the line that runs the link-safe step (_tak_file_line_argv).
+    Each other line, and each line on a console that is not root, comes back as it is."""
+    argv = _tak_file_line_argv(cmd)
+    return cmd if argv is None else shlex.join(argv)
+
 
 _BROKER_SHIM_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.shims')
 
@@ -1182,6 +1303,230 @@ def _atomic_replace_local(path, data, perm=None):
     return True
 
 
+# ops #2545: the TAK Server account owns this folder and all below it. A console that
+# runs as root never resolves a name below it through a symbolic link when it writes a
+# file or sets a mode (root-console twin of the broker's TAK_TREE_ROOT steps). The folder
+# itself may be a link (a Docker install points it at the bundle); it sits in /opt.
+_TAK_TREE_ROOT = '/opt/tak'
+
+# ops #2639: a package install (dpkg or rpm, and the vendor's own install scripts) runs as
+# root and writes below /opt/tak by name. It is not one of our steps, so the link-safe
+# writers above do not cover it. Before it starts, root looks for a link below the folder
+# whose target can lead out of it. A link passes only when its target stays below the
+# folder by its text alone: relative with no `..` part, or `/opt/tak/...` with no `..`
+# part. find reads the link text itself, so no name from the tree decides the result.
+_TAK_LINK_MARK = 'LINK '
+_TAK_LINK_END = 'TAKLINK-END'
+_TAK_LINK_NONE = 'TAKLINK-NONE'
+_TAK_LINK_FIND = (
+    'find', _TAK_TREE_ROOT + '/', '-ignore_readdir_race', '-type', 'l', '(',
+    '-lname', '/*', '!', '-lname', _TAK_TREE_ROOT + '/*',
+    '-o', '-lname', '..', '-o', '-lname', '../*',
+    '-o', '-lname', '*/..', '-o', '-lname', '*/../*',
+    ')', '-printf', _TAK_LINK_MARK + '%p\\n')
+
+
+def _tak_pkg_link_text(text, limit=200):
+    """Text from the box (a file name, an error line) made safe for a log line."""
+    return re.sub(r'[^A-Za-z0-9._/@%+=:,-]', '?', str(text or '').strip())[:limit]
+
+
+def _tak_pkg_link_refusal(run_remote=None, where=''):
+    """'' when a root package install may write below /opt/tak, else the line that says why
+    not. Read-only. Run it before the first change of a job that installs the TAK Server or
+    the Federation Hub package.
+
+    run_remote: None checks this host. For another host give a callable `cmd -> (ok, out)`
+    that runs the shell command there (`_module_run`, `_ssh_probe`). where: the name of that
+    host for the message. A check that does not finish is a refusal."""
+    on = f' on {where}' if where else ''
+
+    def _unfinished(why):
+        why = _tak_pkg_link_text(why, 120)
+        return (f'✗ Stopped before any change: the check for links under {_TAK_TREE_ROOT}{on} '
+                f'did not finish{" (" + why + ")" if why else ""}. Nothing was installed.')
+
+    try:
+        if run_remote is None:
+            try:
+                os.lstat(_TAK_TREE_ROOT)
+            except FileNotFoundError:
+                return ''                      # first install: no folder, so no link in it
+            r = subprocess.run(_sudo_wrap(list(_TAK_LINK_FIND)), capture_output=True, timeout=120)
+            out = (r.stdout or b'').decode('utf-8', 'replace')
+            err = (r.stderr or b'').decode('utf-8', 'replace')
+            done = r.returncode == 0
+        else:
+            script = 'if [ -e {0} ] || [ -L {0} ]; then {1} && echo {2}; else echo {3}; fi'.format(
+                shlex.quote(_TAK_TREE_ROOT), ' '.join(shlex.quote(a) for a in _TAK_LINK_FIND),
+                _TAK_LINK_END, _TAK_LINK_NONE)
+            ok, out = run_remote('sudo sh -c ' + shlex.quote(script))
+            out = err = str(out or '')
+            last = ([ln.strip() for ln in out.splitlines() if ln.strip()] or [''])[-1]
+            done = bool(ok) and last in (_TAK_LINK_END, _TAK_LINK_NONE)
+    except Exception as e:
+        return _unfinished(type(e).__name__)
+    if _TAK_LINK_MARK in out:
+        names = [_tak_pkg_link_text(ln[len(_TAK_LINK_MARK):]) for ln in out.splitlines()
+                 if ln.startswith(_TAK_LINK_MARK)]
+        shown = ', '.join(names[:5]) or 'a name'
+        more = f' and {len(names) - 5} more' if len(names) > 5 else ''
+        verb = 'is a link' if len(names) < 2 else 'are links'
+        return (f'✗ Stopped before any change: {shown}{more}{on} {verb} that can lead outside '
+                f'{_TAK_TREE_ROOT}. A package install would write through it. Remove the link '
+                '(or make it a real folder or a mount), then run again.')
+    if done:
+        return ''
+    return _unfinished(([ln for ln in err.splitlines() if ln.strip()] or [''])[-1])
+
+
+def _tak_tree_parts(path):
+    """The names of `path` below _TAK_TREE_ROOT, or None when it is not below it.
+    ops #2610: when _TAK_TREE_ROOT is a link (a container install points it at the
+    unpacked bundle), a path below the folder it points at is below it too."""
+    p = '/' + os.path.normpath(str(path)).lstrip('/')
+    root = _TAK_TREE_ROOT.rstrip('/')
+    roots = [root]
+    try:
+        real = os.path.realpath(root)
+    except (OSError, ValueError):
+        real = root
+    if real not in (root, '/', ''):
+        roots.append(real)
+    for r in roots:
+        if p.startswith(r + '/'):
+            return [c for c in p[len(r) + 1:].split('/') if c] or None
+    return None
+
+
+def _tak_tree_open_parent(path, parts):
+    """Open the folder that holds the last name of `parts`, one name at a time and never
+    through a link. Returns the dir fd (the caller closes it). Raises OSError."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0)
+    fd = os.open(_TAK_TREE_ROOT, flags)
+    try:
+        for comp in parts[:-1]:
+            try:
+                nfd = os.open(comp, flags | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+                    try:
+                        is_link = _stat.S_ISLNK(os.stat(comp, dir_fd=fd,
+                                                        follow_symlinks=False).st_mode)
+                    except OSError:
+                        is_link = False
+                    if is_link:
+                        raise OSError(errno.ELOOP, f"'{comp}' is a symbolic link; "
+                                                   f"not used", str(path)) from None
+                raise
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _tak_tree_hardlinks_protected():
+    try:
+        with open('/proc/sys/fs/protected_hardlinks') as f:
+            return f.read().strip() == '1'
+    except OSError:
+        return False
+
+
+def _tak_tree_open_last(dfd, name, path, flags):
+    """Open the last name in the folder `dfd`, never through a link, and check it."""
+    try:
+        fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0),
+                     0o644, dir_fd=dfd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EMLINK):
+            raise OSError(errno.ELOOP, 'is a symbolic link; not changed', str(path)) from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if (flags & os.O_ACCMODE) != os.O_RDONLY and not _stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, 'is not a regular file; not written', str(path))
+        if (_stat.S_ISREG(st.st_mode) and st.st_nlink > 1
+                and not _tak_tree_hardlinks_protected()):
+            raise OSError(errno.EMLINK, 'has more than one hard link; not changed', str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _tak_tree_write_local(path, parts, data, append, perm, atomic, atomic_required):
+    """The root-console write of `data` (bytes) to a path below _TAK_TREE_ROOT. In place,
+    like every other write (same inode, owner, mode, label), with no link followed."""
+    dfd = _tak_tree_open_parent(path, parts)
+    try:
+        name = parts[-1]
+        if atomic:
+            anchored = ('/proc/self/fd/%d/%s' % (dfd, name)
+                        if os.path.isdir('/proc/self/fd') else str(path))
+            if _atomic_replace_local(anchored, data, perm):
+                return
+        if atomic_required:
+            raise OSError(f"atomic write of {path} refused (a link, a non-regular file, extra "
+                          f"hard links or a mount point at the target); not writing in place")
+        fd = _tak_tree_open_last(dfd, name, path,
+                                 os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else 0))
+        try:
+            if not append:
+                os.ftruncate(fd, 0)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            if perm is not None:
+                os.fchmod(fd, int(perm))
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
+def _tak_tree_chmod_local(path, parts, mode):
+    """The root-console chmod of a path below _TAK_TREE_ROOT, with no link followed."""
+    dfd = _tak_tree_open_parent(path, parts)
+    try:
+        fd = _tak_tree_open_last(dfd, parts[-1], path, os.O_RDONLY)
+        try:
+            os.fchmod(fd, int(mode))
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
+def _tak_tree_read_local(path, parts):
+    """ops #2610: the root-console read of a file below _TAK_TREE_ROOT, with no link
+    followed (a link there can point at any file on the box). Returns bytes."""
+    dfd = _tak_tree_open_parent(path, parts)
+    try:
+        try:
+            fd = _tak_tree_open_last(dfd, parts[-1], path, os.O_RDONLY)
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.EMLINK) and 'not changed' in str(e.strerror):
+                raise OSError(e.errno, str(e.strerror).replace('not changed', 'not read'),
+                              str(path)) from None
+            raise
+        try:
+            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, 'is not a regular file; not read', str(path))
+            chunks = []
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    return b''.join(chunks)
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
 # ops #645 W2 part 2a: Guard Dog scripts are root-run, so on a broker that runs from its
 # root-owned copy of infra-TAK, root fills in the template itself (broker op gd_render)
 # and the console sends only the values. One pass, same as the broker's _gd_fill (a test
@@ -1342,6 +1687,13 @@ def _write_priv(path, content, mode='w', perm=None, atomic=None):
     is_bytes = isinstance(content, (bytes, bytearray))
     if os.getuid() == 0:
         fmode = mode + 'b' if is_bytes else mode
+        tak_parts = _tak_tree_parts(path)
+        if tak_parts:
+            # ops #2545: below the TAK Server folder, no name is resolved through a link
+            _tak_tree_write_local(path, tak_parts,
+                                  bytes(content) if is_bytes else str(content).encode(),
+                                  'a' in mode, perm, atomic, atomic_required)
+            return
         if atomic and _atomic_replace_local(
                 path, bytes(content) if is_bytes else str(content).encode(), perm):
             return
@@ -1386,6 +1738,10 @@ def _read_priv_bytes(path):
             raise BrokerError(f"broker read denied ({path}): {resp.get('error')}")
         return _b64.b64decode(resp.get('content_b64') or '')
     if os.getuid() == 0:
+        tak_parts = _tak_tree_parts(path)
+        if tak_parts:
+            # ops #2610: a name below /opt/tak is never read through a link
+            return _tak_tree_read_local(path, tak_parts)
         with open(path, 'rb') as f:
             return f.read()
     return subprocess.run(['sudo', '-n', 'cat', path], capture_output=True, check=True).stdout
@@ -1400,6 +1756,10 @@ def _read_priv(path):
             raise BrokerError(f"broker read denied ({path}): {resp.get('error')}")
         return _b64.b64decode(resp.get('content_b64') or '').decode(errors='replace')
     if os.getuid() == 0:
+        tak_parts = _tak_tree_parts(path)
+        if tak_parts:
+            # ops #2610: a name below /opt/tak is never read through a link
+            return _tak_tree_read_local(path, tak_parts).decode(errors='replace')
         with open(path) as f:
             return f.read()
     proc = subprocess.run(['sudo', '-n', 'cat', path], capture_output=True, text=True, check=True)
@@ -1879,7 +2239,10 @@ def _makedirs_priv(path, mode=None, exist_ok=True):
     """Create a directory on a privileged path. Routes through the broker (mkdir
     -p) when non-root; otherwise native os.makedirs. Raw os.makedirs(/etc/...) by
     the non-root console fails EPERM — use this for /etc, /opt, /var, /run dirs."""
-    if _broker_should_route() and _broker_available():
+    # ops #2605: a folder below /opt/tak takes the command path on a root console too,
+    # so the same link-safe step makes it (_sudo_wrap sends it there).
+    in_tak = os.path.normpath(str(path)).startswith(_TAK_TREE_ROOT + '/')
+    if in_tak or (_broker_should_route() and _broker_available()):
         subprocess.run(_sudo_wrap(['mkdir', '-p', path]), capture_output=True, check=True)
         if mode is not None:
             subprocess.run(_sudo_wrap(['chmod', oct(int(mode))[2:], path]), capture_output=True, check=False)
@@ -1976,6 +2339,10 @@ def _chmod_priv(path, mode):
     non-root console fails EPERM."""
     if _broker_should_route() and _broker_available():
         subprocess.run(_sudo_wrap(['chmod', oct(int(mode))[2:], path]), capture_output=True, check=False)
+        return
+    tak_parts = _tak_tree_parts(path) if os.getuid() == 0 else None
+    if tak_parts:
+        _tak_tree_chmod_local(path, tak_parts, mode)   # ops #2545: no link followed
         return
     os.chmod(path, int(mode))
 
@@ -4850,9 +5217,12 @@ def _rotate_tak_cert_cmd(cmd):
         owned by the console user / container uid), keep the rest of the && chain.
       - `systemctl restart takserver`    → `docker restart takserver`.
     NO-OP on native (.deb/.rpm) — that path keeps its byte-identical runuser/systemctl
-    commands. Pass a single shell-string command; returns the translated shell string."""
+    commands. Pass a single shell-string command; returns the translated shell string.
+    ops #2605: on a root console (no broker shim in front of the shell) a plain cp, mv,
+    rm or mkdir line below /opt/tak comes back as the line that runs the link-safe step
+    (_tak_file_line). A line that runs inside the image is not changed."""
     if not _tak_is_container():
-        return cmd
+        return _tak_file_line(cmd) if os.getuid() == 0 else cmd
     if 'systemctl restart takserver' in cmd:
         return 'docker restart takserver 2>&1'
     if 'runuser -u tak -- ' in cmd:
@@ -4860,14 +5230,16 @@ def _rotate_tak_cert_cmd(cmd):
         tak_real = os.path.realpath('/opt/tak')
         return (f"docker run --rm -v {shlex.quote(tak_real)}:/opt/tak:z "
                 f"--entrypoint bash {TAK_CONTAINER} -c {shlex.quote(inner)} 2>&1")
-    if 'chown tak:tak' in cmd:
-        # These are native cert-metadata.sh perm-hardening lines (chown tak:tak && chmod 500).
+    _tak_chown = ('chown tak:tak', 'chown -h tak:tak')
+    if any(_c in cmd for _c in _tak_chown):
+        # These are native cert-metadata.sh perm-hardening lines (chown -h tak:tak && chmod 500).
         # On the container path there's no host tak user, the bundle file may be owned by the
         # container uid (so a host chmod would EPERM too), and it's irrelevant to in-container
         # cert-gen (makeCert reads cert-metadata.sh through the /opt/tak mount). Keep any
         # non-chown/chmod-cert-metadata parts; otherwise no-op.
         keep = [p.strip() for p in cmd.split('&&')
-                if 'chown tak:tak' not in p and not ('chmod' in p and 'cert-metadata.sh' in p)]
+                if not any(_c in p for _c in _tak_chown)
+                and not ('chmod' in p and 'cert-metadata.sh' in p)]
         return ' && '.join(keep) if keep else 'true'
     # Any remaining host coreutils op on the bundle cert dir (cp/sed/grep/mv/rm of ca.pem,
     # root-ca.pem, cert-metadata.sh, …): on container those files are ROOT-owned, so a host op
@@ -4878,7 +5250,7 @@ def _rotate_tak_cert_cmd(cmd):
         tak_real = os.path.realpath('/opt/tak')
         return (f"docker run --rm -v {shlex.quote(tak_real)}:/opt/tak:z "
                 f"--entrypoint bash {TAK_CONTAINER} -c {shlex.quote(cmd)} 2>&1")
-    return cmd
+    return _tak_file_line(cmd) if os.getuid() == 0 else cmd
 
 def _rotate_tak_cert_argv(argv, stdin=False):
     """argv twin of _rotate_tak_cert_cmd() for `runuser -u tak -- <tool ...>` (ops #163): the
@@ -7469,6 +7841,26 @@ def _gd_alert_bar(settings):
             'html': body}
 
 
+def _gd_delivery_bar(settings):
+    """ops #2385: red bar when Guard Dog's alerts are NOT reaching anyone — even with every
+    monitor green, because that is exactly when nobody is looking at the page. None when
+    delivery looks fine, is unknown (no record yet), or Guard Dog is not deployed. Reads one
+    small file; no subprocess."""
+    try:
+        s = settings or {}
+        if not (s.get('guarddog_deployed_version') or '').strip():
+            return None
+        st = _gd_alert_delivery_state(s)
+        if not st.get('red'):
+            return None
+        return {'cls': 'gd-gap-banner', 'key': 'gddeliv:%s:%s' % (st['kind'], st['channel']),
+                'fg': '#ef4444', 'bg': '#2b1414', 'border': 'rgba(239,68,68,.45)',
+                'html': ('⚠ %s. <a href="/guarddog" style="color:inherit;text-decoration:underline">'
+                         'Fix it →</a>' % html.escape(st['headline']))}
+    except Exception:
+        return None
+
+
 def _no_retention_bar(settings):
     """Spec for the "TAK Server has no CoT retention policy" bar, or None.
 
@@ -7616,7 +8008,7 @@ def render_notice_bars(settings):
 
 
 def _render_notice_bars_inner(settings):
-    specs = [b for b in (_gd_alert_bar(settings), _no_retention_bar(settings),
+    specs = [b for b in (_gd_delivery_bar(settings), _gd_alert_bar(settings), _no_retention_bar(settings),
                          _tak_cert_names_bar(settings), _root_console_bar(settings),
                          _legacy_remote_assist_bar(settings)) if b]
     if not specs:
@@ -17819,6 +18211,12 @@ def _setup_server_one(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=None):
     # caller can reach the shell interpolation with a non-IPv4 value (injection-proofing).
     if not _valid_core_ip(core_ip):
         return False, ['Refusing to configure Server One: core IP is not a valid IPv4 address.'], ''
+    # ops #2639: with a package to install, root on Server One writes below /opt/tak.
+    # Read-only check before the first step there (both OS branches).
+    if db_pkg_path:
+        _link_no = _tak_pkg_link_refusal(lambda c: _ssh_probe(s1, c, timeout=120), where='Server One')
+        if _link_no:
+            return False, [_link_no], ''
     # v10.0.5: the DB box (Server One) can be a DIFFERENT OS family than the console. Detect its
     # OS over SSH and dispatch to the RHEL/Rocky path (dnf/PGDG/.noarch.rpm/systemctl/firewalld/
     # /var/lib/pgsql) — mirrors the Debian steps below per TAK Config Guide 5.7 + the proven
@@ -18281,7 +18679,7 @@ def _ensure_db_tls_rootcert(settings=None):
             return 'ok'
         _makedirs_priv(os.path.dirname(TAK_DB_TLS_ROOTCERT_PATH))
         _write_priv(TAK_DB_TLS_ROOTCERT_PATH, pem + '\n')
-        subprocess.run(_sudo_wrap(['chown', 'tak:tak', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
+        subprocess.run(_sudo_wrap(['chown', '-h', 'tak:tak', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
         subprocess.run(_sudo_wrap(['chmod', '644', TAK_DB_TLS_ROOTCERT_PATH]), capture_output=True, timeout=15)
         try:
             if (_read_priv(TAK_DB_TLS_ROOTCERT_PATH) or '').strip() == pem:
@@ -19559,6 +19957,10 @@ def takserver_two_server_deploy_server_two():
     local_deb = os.path.join(UPLOAD_DIR, core_pkg)
     if not os.path.isfile(local_deb):
         return jsonify({'success': False, 'error': f'Package not found: {core_pkg}'}), 400
+    # ops #2639: read-only check on this host before the core package installs.
+    _link_no = _tak_pkg_link_refusal()
+    if _link_no:
+        return jsonify({'success': False, 'error': _link_no}), 400
     log = []
 
     # If no DB password stored, try to fetch it from Server One now (same SSH as step 4)
@@ -19665,7 +20067,10 @@ def takserver_two_server_deploy_server_two():
     # so the JDBC patch below runs (mirrors the single-server RHEL deploy); else TAK keeps the
     # default localhost JDBC and never connects to Server One.
     if _distro_family() == 'rhel' and not os.path.exists(core_config) and os.path.exists('/opt/tak/CoreConfig.example.xml'):
-        run_cmd('cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml 2>&1; chown tak:tak /opt/tak/CoreConfig.xml 2>/dev/null; true', check=False, quiet=True)
+        # ops #2605: one plain command per line, so a root console sends the cp to the
+        # link-safe step (_tak_file_line); a compound line runs in the shell as it is.
+        run_cmd('cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', check=False, quiet=True)
+        run_cmd('chown -h tak:tak /opt/tak/CoreConfig.xml', check=False, quiet=True)
     if os.path.exists(core_config):
         try:
             # v10.0.5 non-root: read/write CoreConfig via the broker (literal `sudo
@@ -25497,7 +25902,7 @@ def guarddog_page():
             {'name': 'Container / HTTP', 'id': 'authentik_http', 'interval': '1 min', 'desc': 'Checks Authentik HTTP (9090). Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'},
             {'name': 'Channels table', 'id': 'authentik_channels', 'interval': '10 min', 'desc': 'Size of the django_channels_postgres_message table (websocket message backlog). Green under 1GB; red at 1GB+ means the in-process reaper is failing and the table is bloating toward a disk-fill (the NE-TAK 605GB incident). Size-based check — never count(*).'},
         ]},
-        {'id': 'takportal', 'name': 'TAK Portal', 'monitored': modules.get('takportal', {}).get('installed'), 'monitors': [{'name': 'Container', 'id': 'takportal_ctr', 'interval': '1 min', 'desc': 'Checks TAK Portal container is running. Alert and auto-restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'}]},
+        {'id': 'takportal', 'name': 'TAK Portal', 'monitored': modules.get('takportal', {}).get('installed'), 'monitors': [{'name': 'Container', 'id': 'takportal_ctr', 'interval': '1 min', 'desc': 'Checks the whole TAK Portal stack: the web container, the worker and Postgres. Red when any of them is not running, or when Guard Dog has restarted it 3 or more times in 6 hours and it is still down (a restart loop). Alert and auto-restart after 3 failures. 15 min boot skip + cooldown. One extra "restart loop" alert is sent per loop.'}]},
         {'id': 'mediamtx', 'name': 'MediaMTX', 'monitored': modules.get('mediamtx', {}).get('installed'), 'monitors': [{'name': 'Service', 'id': 'mediamtx_svc', 'interval': '1 min', 'desc': 'Checks systemd mediamtx. Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'}]},
         {'id': 'tak_video_restreamer', 'name': 'TAK Video Restreamer', 'monitored': modules.get('tak_video_restreamer', {}).get('installed'), 'monitors': [{'name': 'Container / HTTP', 'id': 'tvr_http', 'interval': '1 min', 'desc': 'Checks tak-video-restreamer container health (GET /login on port 3100). Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'}]},
         {'id': 'meshrelay', 'name': 'MeshRelay', 'monitored': modules.get('meshrelay', {}).get('installed'), 'monitors': [{'name': 'Service / login / dashboard', 'id': 'meshrelay_http', 'interval': '1 min', 'desc': 'Checks the ptt-server service is running, the dashboard answers on its loopback port, and config.json still requires a login (auth_enabled true) and keeps the dashboard on 127.0.0.1 (web_bind). Fails if anyone turns the login off or opens the dashboard port to the outside.'}]},
@@ -25547,6 +25952,7 @@ def guarddog_page():
         guarddog_services=guarddog_services,
         guarddog_docs_url=guarddog_docs_url,
         notifications_configured=notifications_configured,
+        gd_delivery=_gd_alert_delivery_state(settings),
         email_relay_configured=email_relay_configured,
         health_url=_guarddog_health_url(settings),
         deploying=guarddog_deploy_status.get('running', False),
@@ -25601,6 +26007,52 @@ def _alert_email_rejects(value):
     """Non-empty tokens in `value` that are NOT valid addresses — for error messages."""
     return [t for t in re.split(r'[,;\s]+', (value or '').strip())
             if t and not _safe_alert_email(t)]
+
+
+# ops #2385: an address that is well-formed but can never receive mail (RFC 2606 / RFC 6761
+# reserved names). A box sat 46 hours with `nobody@example.invalid` as its alert address: every
+# alert was "sent", none arrived, and nothing said so. `.local` is NOT here: it is a real
+# mDNS/LAN name that an internal mail host can serve.
+_ALERT_EMAIL_RESERVED_TLDS = ('invalid', 'test', 'example', 'localhost')
+_ALERT_EMAIL_RESERVED_DOMAINS = ('example.com', 'example.org', 'example.net', 'localhost')
+
+
+def _alert_email_is_reserved(addr):
+    dom = (addr or '').rsplit('@', 1)[-1].strip().lower().rstrip('.')
+    if not dom:
+        return False
+    if dom.rsplit('.', 1)[-1] in _ALERT_EMAIL_RESERVED_TLDS:
+        return True
+    return any(dom == d or dom.endswith('.' + d) for d in _ALERT_EMAIL_RESERVED_DOMAINS)
+
+
+def _alert_email_reserved(value):
+    """Well-formed addresses in `value` whose domain can never receive mail."""
+    return [a for a in _safe_alert_emails(value) if _alert_email_is_reserved(a)]
+
+
+def _alert_email_save_error(value, allow_stored=False, settings=None):
+    """The 400 text for a value being SAVED, or '' when it may be saved. Format errors first,
+    then reserved domains. Only SAVE paths call this; the readers (_safe_alert_emails) and the
+    scripts never do, so a bad address that is already stored can never fail an Update.
+    allow_stored=True lets an address that is ALREADY stored through (the deploy form re-posts
+    the stored value on every Update)."""
+    bad = _alert_email_rejects(value)
+    if bad:
+        return 'Invalid alert email address: ' + ', '.join(bad[:3])
+    res = _alert_email_reserved(value)
+    if res and allow_stored:
+        try:
+            s = settings if settings is not None else load_settings()
+            stored = {a.lower() for a in _safe_alert_emails(s.get('guarddog_alert_email') or '')}
+        except Exception:
+            stored = set()
+        res = [a for a in res if a.lower() not in stored]
+    if res:
+        return ('Alert address cannot receive mail: ' + ', '.join(res[:3])
+                + ' is a reserved name (.invalid, .test, .example, .localhost, example.com/.org/.net). '
+                  'Enter a real address.')
+    return ''
 
 
 def _emailrelay_ensure_hardening(settings=None):
@@ -25719,9 +26171,12 @@ def guarddog_deploy_api():
         return jsonify({'error': 'Deployment already in progress'}), 409
     data = request.json or {}
     alert_email = (data.get('alert_email') or '').strip()
-    _bad = _alert_email_rejects(alert_email)
-    if _bad:
-        return jsonify({'error': 'Invalid alert email address: ' + ', '.join(_bad[:3])}), 400
+    # ops #2385: a reserved address (nobody@example.invalid) is refused when it is NEW. One that
+    # is already stored passes: the Update form re-posts the stored value, and an Update must
+    # never fail because of an address someone saved earlier. The page flags a stored one.
+    _err = _alert_email_save_error(alert_email, allow_stored=True)
+    if _err:
+        return jsonify({'error': _err}), 400
     alert_email = _safe_alert_email_list(alert_email)
     settings = load_settings()
     if not alert_email:
@@ -33463,7 +33918,7 @@ def _guarddog_health_check(service_id):
             with urllib.request.urlopen(req, timeout=8) as resp:
                 return resp.status in (200, 302, 301)
         if service_id == 'takportal':
-            return _takportal_web_running()  # v10.1.59: the WEB service, exact — not a substring
+            return _takportal_stack_running()  # ops #2385: same answer as the takportal_ctr monitor (whole stack + restart loop)
         if service_id == 'mediamtx':
             settings = load_settings()
             mtx_cfg = _get_module_deployment_config(settings, 'mediamtx_deployment')
@@ -34293,7 +34748,7 @@ def _monitor_health_check(monitor_id):
                                capture_output=True, text=True, timeout=5)
             return (r.stdout or '').strip() == 'true'
         if monitor_id == 'takportal_ctr':
-            return _takportal_web_running()  # v10.1.59: the WEB service, exact — not a substring
+            return _takportal_stack_running()  # v10.1.59 exact WEB match; ops #2385: the whole stack + restart loop
         if monitor_id == 'cloudtak_ctr':
             settings = load_settings()
             cfg = _get_cloudtak_deployment_config(settings)
@@ -35230,6 +35685,95 @@ def _gd_alerts_pause_state(settings=None):
     if datetime.now(_tz.utc) >= dt:
         return False, until                  # snooze elapsed — auto-resumed
     return True, until
+
+
+# ── ops #2385: "alerts not delivered" — a failed alert must be visible ──────────
+# A box ran 46 hours with TAK Portal down, every monitor green, and no alert reached anyone:
+# the alert address was `nobody@example.invalid` and each send ended in the journal only.
+# The Guard Dog scripts (send-alert-email.sh, sms_send.py) now append one line per real attempt
+# to GD_DELIVERY_FILE: `epoch ok|fail email|sms reason`. HELD and SUPPRESSED (paused, no
+# recipient) are not attempts and write nothing. This function turns the record into one
+# answer for the page and the banner.
+#
+# Red means: a channel has >= GD_DELIVERY_RED_MIN_FAILS failures since its last ok AND its
+# newest failure is under GD_DELIVERY_RED_MAX_AGE_S old (a week-old failure is not news), OR the
+# stored alert address is a reserved name that can never receive mail. One failure is not red:
+# the console restarts, and a watcher retries. A missing or unreadable file is "unknown",
+# never red. The console cannot always write the script state dir (non-root box), so a
+# successful Test email writes a marker under CONFIG_DIR and counts as an ok for email.
+# PURE read: never writes, never raises.
+GD_DELIVERY_FILE = '/var/lib/takguard/alert_delivery'
+GD_DELIVERY_RED_MIN_FAILS = 2
+GD_DELIVERY_RED_MAX_AGE_S = 24 * 3600
+
+
+def _gd_delivery_ok_marker_path():
+    return os.path.join(CONFIG_DIR, 'guarddog_delivery_ok')
+
+
+def _gd_delivery_mark_ok():
+    """A real send (Test email) went through the relay: counts as an ok for email."""
+    try:
+        with open(_gd_delivery_ok_marker_path(), 'w') as f:
+            f.write(str(int(time.time())))
+    except Exception:
+        pass
+
+
+def _gd_alert_delivery_state(settings=None, now=None, path=None):
+    out = {'red': False, 'kind': '', 'headline': '', 'detail': '', 'channel': '',
+           'fails': 0, 'last_fail': 0, 'last_ok': 0, 'reserved': []}
+    try:
+        s = settings if settings is not None else load_settings()
+        now = int(now if now is not None else time.time())
+        out['reserved'] = _alert_email_reserved(s.get('guarddog_alert_email') or '')
+        ok_at, fails, last_reason = {}, {}, {}
+        try:
+            with open(path or GD_DELIVERY_FILE) as f:
+                lines = f.read().splitlines()
+        except Exception:
+            lines = []
+        recs = []
+        for ln in lines[-200:]:
+            p = ln.split(None, 3)
+            if len(p) < 3 or p[1] not in ('ok', 'fail') or not p[0].isdigit():
+                continue
+            recs.append((int(p[0]), p[1], p[2], p[3] if len(p) > 3 else ''))
+        try:
+            with open(_gd_delivery_ok_marker_path()) as f:
+                recs.append((int((f.read() or '0').strip() or 0), 'ok', 'email', 'test email'))
+        except Exception:
+            pass
+        recs.sort(key=lambda r: r[0])
+        for ts, res, ch, why in recs:
+            if res == 'ok':
+                ok_at[ch] = ts
+                fails[ch] = []
+            else:
+                fails.setdefault(ch, []).append(ts)
+                last_reason[ch] = why
+        out['last_ok'] = max(ok_at.values()) if ok_at else 0
+        worst = None
+        for ch, fl in fails.items():
+            if len(fl) >= GD_DELIVERY_RED_MIN_FAILS and now - fl[-1] <= GD_DELIVERY_RED_MAX_AGE_S:
+                if worst is None or len(fl) > len(fails[worst]):
+                    worst = ch
+        if out['reserved']:
+            out.update(red=True, kind='address', channel='email',
+                       headline='Alerts cannot be delivered: the alert address is not a real mailbox',
+                       detail=(', '.join(out['reserved'][:3]) + ' is a reserved name that can never receive mail. '
+                               'Guard Dog alerts go nowhere. Enter a real address and press Save.'))
+        elif worst:
+            fl = fails[worst]
+            out.update(red=True, kind='delivery', channel=worst, fails=len(fl), last_fail=fl[-1],
+                       headline='Alerts not delivered: %d %s alerts failed since the last one that worked'
+                                % (len(fl), 'email' if worst == 'email' else 'text'),
+                       detail=('Last error: %s. %s' % ((last_reason.get(worst) or 'unknown')[:120],
+                               'Fix the email relay, then press Send test email.' if worst == 'email'
+                               else 'Fix the SMS provider. The next text that works clears this.')))
+    except Exception:
+        pass
+    return out
 
 
 # ── ops #228: quiet window — hold alert delivery while planned work runs ──────
@@ -38523,10 +39067,9 @@ def guarddog_test_email():
     to_addr = data.get('to', '').strip() or (settings.get('guarddog_alert_email') or '').strip()
     if not to_addr:
         return jsonify({'success': False, 'error': 'No email address configured'}), 400
-    _bad = _alert_email_rejects(to_addr)
-    if _bad:
-        return jsonify({'success': False,
-                        'error': 'Invalid alert email address: ' + ', '.join(_bad[:3])}), 400
+    _err = _alert_email_save_error(to_addr)
+    if _err:
+        return jsonify({'success': False, 'error': _err}), 400
     to_addr = _safe_alert_email_list(to_addr)
     if data.get('save'):
         settings['guarddog_alert_email'] = to_addr
@@ -38549,6 +39092,7 @@ def guarddog_test_email():
                                 'error': (_rh.get('headline', '') + '. ' + _rh.get('fix', ''))[:400]})
         except Exception:
             pass   # could not look: fall through to the normal answer
+        _gd_delivery_mark_ok()   # ops #2385: a test that went through the relay clears "alerts not delivered"
         paused, _u = _gd_alerts_pause_state(settings)
         # v10.2.8 W6 (GH #87): say "accepted", not "sent" — the relay cannot see delivery.
         try:
@@ -38569,10 +39113,9 @@ def guarddog_notifications_save():
     data = request.json or {}
     settings = load_settings()
     email = (data.get('alert_email') or '').strip()
-    _bad = _alert_email_rejects(email)
-    if _bad:
-        return jsonify({'success': False,
-                        'error': 'Invalid alert email address: ' + ', '.join(_bad[:3])}), 400
+    _err = _alert_email_save_error(email)
+    if _err:
+        return jsonify({'success': False, 'error': _err}), 400
     # Store canonicalised (validated, de-duplicated, comma-joined) so every consumer —
     # including scripts baked at deploy time — reads one predictable shape.
     email = _safe_alert_email_list(email)
@@ -40036,6 +40579,29 @@ def _fedhub_copy_file(cfg, src, dst_dir, timeout=300):
         return False, str(e)
 
 
+def _fedhub_install_direct(cfg):
+    """ops #2645: True when the hub package installs straight from the uploads folder.
+
+    A local hub on a NON-ROOT console (the root broker is in the way) used to copy the .deb to /tmp
+    with `cp` and install `./name.deb` from there. /tmp is off the broker's allow-list, so ENFORCE
+    would refuse the copy. The broker already copies a local .deb (as the console user) into its own
+    root-only folder and checks the TAK signature there, so the console names the file where it
+    lies. A remote hub (scp) and a root console keep the old copy: nothing changes for them."""
+    return cfg.get('target_mode') != 'remote' and _broker_shim_env() is not None
+
+
+def _fedhub_install_cmd(deb_fn, deb_path, direct):
+    """The shell line that installs the hub package. `direct` = _fedhub_install_direct(cfg)."""
+    # Copied to /tmp: must be ./name.deb or apt treats the name as a repository package (and fails to locate it).
+    fnq = shlex.quote(deb_path if direct else './' + deb_fn)
+    cd_tmp = '' if direct else 'cd /tmp && '
+    install_cmd = (
+        f'{cd_tmp}sudo apt-get update -qq && '
+        f'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y {fnq}'
+    )
+    return install_cmd
+
+
 _FEDHUB_KEEP_UPDATE_BACKUPS = 3      # ops #1339: newest pre-update backups kept on the hub host
 
 
@@ -40122,17 +40688,459 @@ def _fedhub_backup_cmd(fh_dir, ts, sources):
     certs/backups is not copied (older Rotate CA sets live there and would grow without end).
     Uses cp -a, mkdir and chmod, the commands the non-root console's broker already routes."""
     q = shlex.quote
-    dest = f'backups/pre-update-{ts}'
-    parts = [f'cd {q(fh_dir)}', 'sudo mkdir -p backups', 'sudo chmod 700 backups',
-             f'sudo mkdir {dest}', f'sudo chmod 700 {dest}']
+    # ops #2632: every path is absolute. The non-root console's `mkdir`, `chmod` and `cp` shims send a
+    # command to the broker only when an argument starts with /opt, /etc ... A relative `backups`
+    # ran as takwerx and stopped at "mkdir: cannot create directory 'backups': Permission denied".
+    fh = fh_dir.rstrip('/')
+    bdir = f'{fh}/backups'
+    dest = f'{bdir}/pre-update-{ts}'
+    parts = [f'cd {q(fh_dir)}', f'sudo mkdir -p {q(bdir)}', f'sudo chmod 700 {q(bdir)}',
+             f'sudo mkdir {q(dest)}', f'sudo chmod 700 {q(dest)}']
     if any(s.startswith('certs/') for s in sources):
-        parts.append(f'sudo mkdir {dest}/certs')
+        parts.append(f'sudo mkdir {q(dest + "/certs")}')
     for s in sources:
-        parts.append(f'sudo cp -a {q(s)} {dest}/{"certs/" if s.startswith("certs/") else ""}')
+        parts.append(f'sudo cp -a {q(fh + "/" + s)} {q(dest + ("/certs/" if s.startswith("certs/") else "/"))}')
     # best effort: a failed prune must never fail the update
     parts.append(f'(sudo sh -c "ls -1dr backups/pre-update-* 2>/dev/null | tail -n +{_FEDHUB_KEEP_UPDATE_BACKUPS + 1}'
                  f' | xargs -r rm -rf" || true)')
     return ' && '.join(parts)
+
+
+# ---------------------------------------------------------------------------
+# ops #2636: a LOCAL Federation Hub deploy on a NON-ROOT console (gunicorn as `takwerx`).
+#
+# The shell steps in _fedhub_run_remote_package_install use `>`, `sed -i`, `tee -a` and the
+# vendor scripts/db/configure.sh. A shell redirect or `sed -i` on a root-owned file does not
+# go through the broker, and the broker (rightly) refuses `sed`, `openssl` and a script that
+# `tak` can change run as root. So for a hub on THIS box with a console that is not root, these
+# steps are done here in Python with the broker-routed _write_priv / _read_priv, step for step
+# what the shell did. A root console and a remote hub host keep their old shell strings.
+# ---------------------------------------------------------------------------
+
+# The two mongod.conf texts of scripts/db/configure.sh (mongod-noauth.conf, mongod-auth.conf).
+# They are byte-identical in Federation Hub 5.7, 5.8 and 5.9; a test compares them with the vendor text.
+_FEDHUB_MONGOD_NOAUTH_CONF = '# mongod.conf\n\n# for documentation of all options, see:\n#   http://docs.mongodb.org/manual/reference/configuration-options/\n\n# Where and how to store data.\nstorage:\n  dbPath: /var/lib/mongodb\n#  engine:\n#  wiredTiger:\n\n# where to write logging data.\nsystemLog:\n  destination: file\n  logAppend: true\n  path: /var/log/mongodb/mongod.log\n\n# network interfaces\nnet:\n  port: 27017\n  bindIp: 127.0.0.1\n\n\n# how the process runs\nprocessManagement:\n  timeZoneInfo: /usr/share/zoneinfo\n'
+_FEDHUB_MONGOD_AUTH_CONF = '# mongod.conf\n\n# for documentation of all options, see:\n#   http://docs.mongodb.org/manual/reference/configuration-options/\n\nsecurity:\n  authorization: "enabled"\n\n# Where and how to store data.\nstorage:\n  dbPath: /var/lib/mongodb\n#  engine:\n#  wiredTiger:\n\n# where to write logging data.\nsystemLog:\n  destination: file\n  logAppend: true\n  path: /var/log/mongodb/mongod.log\n\n# network interfaces\nnet:\n  port: 27017\n  bindIp: 127.0.0.1\n\n\n# how the process runs\nprocessManagement:\n  timeZoneInfo: /usr/share/zoneinfo\n'
+_FEDHUB_MONGOD_CONF_PATH = '/etc/mongod.conf'
+_FEDHUB_DB_USER_DEFAULT = 'martiuser'
+
+
+def _fedhub_nonroot_local(cfg):
+    """True for the one case the Python path serves: the hub is on this box and the console is not root."""
+    return (cfg or {}).get('target_mode') != 'remote' and os.geteuid() != 0
+
+
+def _fedhub_local_sshd_ports(read=None, listdir=None):
+    """The TCP ports this box's sshd listens on, from sshd_config and its drop-ins (ops #2648).
+
+    Every `Port N` line counts (sshd takes more than one). No `Port` line anywhere: [22], sshd's
+    own default. `read` and `listdir` are the seams for a test; by default they are `_read_priv`
+    (the file may be 0600, and a non-root console reads it through the broker) and `os.listdir`."""
+    read = read or _read_priv
+    listdir = listdir or os.listdir
+    paths = ['/etc/ssh/sshd_config']
+    try:
+        paths += ['/etc/ssh/sshd_config.d/' + n for n in sorted(listdir('/etc/ssh/sshd_config.d'))
+                  if n.endswith('.conf')]
+    except OSError:
+        pass
+    ports = []
+    for path in paths:
+        try:
+            text = read(path)
+        except Exception:
+            continue
+        for line in text.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == 'port':
+                try:
+                    p = int(parts[1].split('#')[0].strip())
+                except ValueError:
+                    continue
+                if 1 <= p <= 65535 and p not in ports:
+                    ports.append(p)
+    return ports or [22]
+
+
+def _fedhub_local_ssh_before_enable(cfg, run, allow, ssh_ports=None):
+    """Make sure SSH stays reachable BEFORE the hub deploy runs `ufw --force enable` on THIS box (ops #2648).
+
+    ufw's default input policy is DROP, so enabling it on a box whose ufw was off shuts out every
+    new SSH connection unless the sshd ports are allowed first. The allow runs only while ufw is NOT
+    active: an active firewall is left as it is (an operator may have scoped SSH to one address on
+    purpose, and a broad allow would widen that).
+
+    `run` is `_module_run` and `allow` is `_fw_allow` (the seams for a test). Returns
+    (ports, ok): the ports it allowed (empty when ufw is already active) and False when an allow
+    failed. The caller must NOT enable ufw when ok is False."""
+    ports = list(ssh_ports) if ssh_ports else _fedhub_local_sshd_ports()
+    _ok, out = run(cfg, 'sudo ufw status 2>/dev/null | grep -q "^Status: active" && echo ufw-active || echo ufw-off',
+                   timeout=15)
+    if 'ufw-active' in (out or ''):
+        return [], True
+    done = []
+    for p in ports:
+        ok, _msg = allow(p)
+        if not ok:
+            return done, False
+        done.append(p)
+    return done, True
+
+
+def _fedhub_yaml_scalar(value):
+    """A value for a one-line `key: value` in a hub yml. Safe text stays as it is; anything else becomes a
+    YAML single-quoted scalar (the old shell wrote shlex.quote(value), the same text for a value without `'`)."""
+    value = str(value)
+    if re.fullmatch(r'[A-Za-z0-9_@%+=:,./-]+', value):
+        return value
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _fedhub_yml_get(text, key):
+    """The value of a top-level `key: value` line (double quotes removed, as setup-db.sh does), or ''."""
+    m = re.search(r'(?m)^' + re.escape(key) + r':[ \t]*(.*?)[ \t]*$', text or '')
+    return m.group(1).replace('"', '') if m else ''
+
+
+def _fedhub_yml_set(text, key, value):
+    """`sed -i "s/^key:.*/key: value/"` without the sed: every `key:` line becomes `key: value`.
+    The value is literal text (sed would read `&`, `\\` and the delimiter in it). Returns the new text."""
+    line = f'{key}: {value}'
+    return re.sub(r'(?m)^' + re.escape(key) + r':.*$', lambda _m: line, text)
+
+
+def _fedhub_yml_delete(text, pattern):
+    """`sed -i -E "/pattern/d"`: drop each line that matches `pattern`."""
+    return re.sub(r'(?m)^(?:' + pattern + r').*\n?', '', text)
+
+
+def _fedhub_yml_append_missing(text, key, value):
+    """`grep -q "^key:" f || echo "key: value" >> f`: add the line at the end only when no `key:` line exists."""
+    if re.search(r'(?m)^' + re.escape(key) + r':', text):
+        return text
+    if text and not text.endswith('\n'):
+        text += '\n'
+    return text + f'{key}: {value}\n'
+
+
+def _fedhub_broker_yml_db_creds(text):
+    """federation-hub-broker.yml text -> (new text, db user, db password, changed).
+    The vendor setup-db.sh keeps a user and a password that are set. A missing or empty `dbUsername` becomes
+    `martiuser`; a missing or empty `dbPassword` becomes a new random one (letters and digits).
+    An existing `dbUsername`/`dbPassword` line is replaced in place; a missing one is added at the end."""
+    user = _fedhub_yml_get(text, 'dbUsername')
+    pw = _fedhub_yml_get(text, 'dbPassword')
+    changed = False
+    if not user:
+        user = _FEDHUB_DB_USER_DEFAULT
+        text = _fedhub_yml_set(text, 'dbUsername', user) if re.search(r'(?m)^dbUsername:', text) \
+            else _fedhub_yml_append_missing(text, 'dbUsername', user)
+        changed = True
+    if not pw:
+        pw = ''.join(secrets.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')
+                     for _ in range(16))
+        text = _fedhub_yml_set(text, 'dbPassword', pw) if re.search(r'(?m)^dbPassword:', text) \
+            else _fedhub_yml_append_missing(text, 'dbPassword', pw)
+        changed = True
+    return text, user, pw, changed
+
+
+def _fedhub_cert_metadata_patch(text, dn, cert_pass):
+    """cert-metadata.sh text with the DN fields (and a non-default cert password) set: the old
+    `sed -i 's/^VAR=.*/VAR=<shlex.quote(value)>/'` lines. cert-metadata.sh is read by bash, so a value
+    with a space or a quote is shell-quoted."""
+    subs = [('COUNTRY', dn['country']), ('STATE', dn['state']), ('CITY', dn['city']),
+            ('ORGANIZATION', dn['org']), ('ORGANIZATIONAL_UNIT', dn['ou'])]
+    if cert_pass and cert_pass != 'atakatak':
+        subs += [('CAPASS', cert_pass), ('PASS', cert_pass)]
+    for var, val in subs:
+        line = f'{var}={shlex.quote(val)}'
+        text = re.sub(r'(?m)^' + var + r'=.*$', lambda _m, _l=line: _l, text)
+    return text
+
+
+def _fedhub_hub_yml_cert_patch(text, kind, int_ca, hostname, cert_pass):
+    """The yml edits after the certificates are made: `truststore-root` -> truststore-<int CA> (ui only),
+    `takserver.jks` -> <host>.jks, and a non-default cert password for `atakatak`. kind is 'ui' or 'broker'."""
+    if kind == 'ui':
+        text = text.replace('truststore-root', f'truststore-{int_ca}')
+    text = text.replace('takserver.jks', f'{hostname}.jks')
+    if cert_pass and cert_pass != 'atakatak':
+        text = text.replace('atakatak', _fedhub_yaml_scalar(cert_pass))
+    return text
+
+
+def _fedhub_ui_yml_authentik_patch(text, client_id, client_secret, ak_public, redirect_uri,
+                                   oidc_config_url, auth_endpoint_url, token_endpoint_url):
+    """federation-hub-ui.yml text for Authentik sign-in: the same edits, in the same order, as the old
+    `sed -i` / `tee -a` chain (first the lines that are replaced, then the lines that are added when missing)."""
+    text = _fedhub_yml_delete(text, r'keycloak(?:Auth|Token)Endpoint[ \t\r\f\v]*:')
+    text = _fedhub_yml_delete(text, r'keycloak(?:Access|Refresh)TokenName[ \t\r\f\v]*:')
+    text = _fedhub_yml_set(text, 'allowOauth', 'true')
+    text = _fedhub_yml_set(text, 'keycloakServerName', ak_public)
+    text = _fedhub_yml_set(text, 'keycloakClientId', _fedhub_yaml_scalar(client_id))
+    text = _fedhub_yml_set(text, 'keycloakSecret', _fedhub_yaml_scalar(client_secret))
+    text = _fedhub_yml_set(text, 'keycloakRedirectUri', redirect_uri)
+    text = _fedhub_yml_set(text, 'keycloakrRedirectUri', redirect_uri)
+    text = _fedhub_yml_set(text, 'keycloakClaimName', 'groups')
+    text = _fedhub_yml_set(text, 'keycloakAdminClaimValue', 'authentik Admins')
+    text = re.sub(r'(?m)^keycloakDerLocation:.*$', lambda _m: 'keycloakTlsCertFile: /opt/tak/certs/keycloak.der', text)
+    text = _fedhub_yml_set(text, 'keycloakTlsCertFile', '/opt/tak/certs/keycloak.der')
+    text = _fedhub_yml_set(text, 'keycloakConfigurationEndpoint', oidc_config_url)
+    if text and not text.endswith('\n'):
+        text += '\n'
+    for key, val in (('keycloakAuthEndpoint', auth_endpoint_url),
+                     ('keycloakTokenEndpoint', token_endpoint_url),
+                     ('keycloakAccessTokenName', 'access_token'),
+                     ('keycloakRefreshTokenName', 'refresh_token'),
+                     ('keycloakRedirectUri', redirect_uri),
+                     ('keycloakrRedirectUri', redirect_uri),
+                     ('keycloakConfigurationEndpoint', oidc_config_url)):
+        text = _fedhub_yml_append_missing(text, key, val)
+    return text
+
+
+def _fedhub_hub_yml_edit(fh_dir, name, fn):
+    """Read configs/<name>, apply `fn(text) -> text`, write it back in place (the file keeps its owner).
+    Returns True when the file changed."""
+    path = f'{fh_dir}/configs/{name}'
+    old = _read_priv(path)
+    new = fn(old)
+    if new == old:
+        return False
+    _write_priv(path, new)
+    return True
+
+
+def _fedhub_mongo_plan(has_avx, codename):
+    """What to install, as the old shell chose it: 7.0 (repo suite jammy) when the CPU has AVX, else 4.4 on this
+    box's own suite. Returns a dict with the version, the key URL and fingerprint, the keyring path and the apt line."""
+    if has_avx:
+        ver, suite, fpr = '7.0', 'jammy', MONGODB_70_KEY_FPR
+    else:
+        ver, suite, fpr = '4.4', codename, MONGODB_44_KEY_FPR
+    keyring = f'/usr/share/keyrings/mongodb-server-{ver}.gpg'
+    return {
+        'ver': ver, 'suite': suite, 'fpr': fpr,
+        'key_url': f'https://www.mongodb.org/static/pgp/server-{ver}.asc',
+        'keyring': keyring,
+        'list_path': f'/etc/apt/sources.list.d/mongodb-org-{ver}.list',
+        'list_line': (f'deb [ arch=amd64,arm64 signed-by={keyring} ] '
+                      f'https://repo.mongodb.org/apt/ubuntu {suite}/mongodb-org/{ver} multiverse\n'),
+    }
+
+
+def _fedhub_run_user(argv, timeout=60, input_text=None):
+    """Run a command as the console user (no broker). Returns (returncode, stdout+stderr text)."""
+    try:
+        r = subprocess.run(argv, input=input_text, capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        return 1, str(e)
+    return r.returncode, ((r.stdout or '') + (r.stderr or ''))
+
+
+def _fedhub_mongosh(script, timeout=60):
+    """Run a mongosh script on localhost as the console user. The script goes in on stdin, never in argv,
+    so a password in it is not in the process list. Returns (ok, output)."""
+    rc, out = _fedhub_run_user(['mongosh', '--quiet', '--norc', 'mongodb://127.0.0.1:27017/admin'],
+                               timeout=timeout, input_text=script)
+    return rc == 0, out
+
+
+def _fedhub_mongo_auth_ok(user, pw):
+    """True when `user` can log in to the local mongod with `pw` (the saved hub password)."""
+    ok, out = _fedhub_mongosh(
+        f"try {{ const r = db.getSiblingDB('admin').auth({json.dumps(user)}, {json.dumps(pw)}); "
+        f"print((r === 1 || (r && r.ok === 1)) ? 'FEDHUB_AUTH_OK' : 'FEDHUB_AUTH_NO'); }} "
+        f"catch (e) {{ print('FEDHUB_AUTH_NO'); }}\n", timeout=30)
+    return ok and 'FEDHUB_AUTH_OK' in out
+
+
+def _fedhub_mongo_wait(seconds=40):
+    """Wait until the local mongod answers a ping (the vendor script slept a fixed 10 seconds)."""
+    end = time.time() + seconds
+    while time.time() < end:
+        ok, out = _fedhub_mongosh("print('FEDHUB_PING_' + db.runCommand({ping: 1}).ok)\n", timeout=15)
+        if ok and 'FEDHUB_PING_1' in out:
+            return True
+        time.sleep(2)
+    return False
+
+
+def _fedhub_mongo_install_nonroot(plog):
+    """MongoDB for a local hub on a non-root console. Same choices as the old shell string (7.0 with AVX, else
+    4.4), but each step uses a broker route: the key is fetched as the console user and its fingerprint is
+    checked BEFORE it is written; gpg --dearmor, the apt line, apt-get and systemctl all go through the broker.
+    Returns True when mongod is installed and active."""
+    if not shutil.which('mongod'):
+        try:
+            with open('/proc/cpuinfo') as f:
+                has_avx = 'avx' in f.read()
+        except Exception:
+            has_avx = False
+        codename = _apt_codename()
+        if not has_avx and not codename:
+            plog('✗ could not detect the distro codename, so the MongoDB 4.4 apt line cannot be written')
+            return False
+        plan = _fedhub_mongo_plan(has_avx, codename)
+        if has_avx:
+            plog('CPU supports AVX — installing MongoDB 7.0 (Federation Hub 5.8 guide)')
+        else:
+            plog('WARNING: CPU does not support AVX — falling back to MongoDB 4.4 (LXC or older CPU)')
+        subprocess.run(_sudo_wrap(['apt-get', 'update', '-qq']), capture_output=True, text=True, timeout=300)
+        _pkg_install(['curl', 'gnupg'], log_fn=plog, timeout=300)
+        try:
+            rk = subprocess.run(['curl', '-fsSL', '--retry', '3', '--retry-delay', '5', '--retry-all-errors',
+                                 '--connect-timeout', '15', '--max-time', '60', plan['key_url']],
+                                capture_output=True, timeout=90)
+        except Exception as e:
+            plog(f'✗ could not download the MongoDB {plan["ver"]} signing key from {plan["key_url"]}: {e}')
+            return False
+        if rk.returncode != 0 or b'BEGIN PGP PUBLIC KEY' not in (rk.stdout or b''):
+            plog(f'✗ could not download the MongoDB {plan["ver"]} signing key from {plan["key_url"]}')
+            return False
+        fprs = _key_primary_fprs(rk.stdout)
+        if not _fpr_allowed(fprs, plan['fpr']):
+            plog('✗ ' + _vendor_key_refusal(f'MongoDB {plan["ver"]}', plan['fpr'], fprs))
+            return False
+        # literal paths, so the broker coverage scan (tests/test_broker_escapes_ops645.py) can read both
+        rg = subprocess.run(_sudo_wrap(['gpg', '--batch', '--yes', '--dearmor', '-o',
+                                        '/usr/share/keyrings/mongodb-server-7.0.gpg' if plan['ver'] == '7.0'
+                                        else '/usr/share/keyrings/mongodb-server-4.4.gpg']),
+                            input=rk.stdout, capture_output=True, timeout=60)
+        if rg.returncode != 0:
+            plog(f'✗ could not write the MongoDB keyring: {((rg.stderr or b"").decode(errors="replace"))[-200:]}')
+            return False
+        _write_priv(plan['list_path'], plan['list_line'])
+        ru = subprocess.run(_sudo_wrap(['apt-get', 'update', '-qq']), capture_output=True, text=True, timeout=300)
+        if ru.returncode != 0:
+            plog(f'✗ apt-get update failed after the MongoDB repo was added: {((ru.stderr or ru.stdout) or "")[-200:]}')
+            return False
+        ok_pk, pk_out = _pkg_install(['mongodb-org'], log_fn=plog, timeout=900)
+        if not ok_pk:
+            plog(f'✗ mongodb-org install failed: {(pk_out or "")[-300:]}')
+            return False
+    for verb in (['daemon-reload'], ['enable', 'mongod'], ['start', 'mongod']):
+        subprocess.run(_sudo_wrap(['systemctl'] + verb), capture_output=True, text=True, timeout=120)
+    time.sleep(2)
+    ra = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mongod']), capture_output=True, text=True, timeout=30)
+    state = (ra.stdout or '').strip()
+    plog(state)
+    return state == 'active'
+
+
+def _fedhub_mongo_data_dir_ok():
+    """/var/lib/mongodb exists and belongs to mongodb. The vendor script ran `chown -R` here as root; the
+    console does not, so a wrong owner is a stop, not something to change."""
+    try:
+        import pwd as _pwd
+        st = os.stat('/var/lib/mongodb')
+        return _stat.S_ISDIR(st.st_mode) and _pwd.getpwuid(st.st_uid).pw_name == 'mongodb'
+    except Exception:
+        return False
+
+
+def _fedhub_write_mongod_conf(which):
+    """The ONE place that writes /etc/mongod.conf. `which` is 'noauth' or 'auth'. Security approved option A (ops #2636,
+    Dec 23): the broker allows this exact path (PATH_ALLOW_EXACT, class data) and writes it root:root 644. If Security
+    picks another route later (a drop-in, a fixed broker op), only this function changes."""
+    text = _FEDHUB_MONGOD_NOAUTH_CONF if which == 'noauth' else _FEDHUB_MONGOD_AUTH_CONF
+    _write_priv(_FEDHUB_MONGOD_CONF_PATH, text)
+
+
+def _fedhub_mongo_systemctl(verb, timeout=120):
+    if verb not in ('start', 'stop', 'restart'):
+        raise ValueError(verb)
+    # literal verbs, so the broker coverage scan (tests/test_broker_escapes_ops645.py) can read the call
+    r = subprocess.run(_sudo_wrap(['systemctl', 'start' if verb == 'start' else 'stop' if verb == 'stop' else 'restart',
+                                   'mongod']), capture_output=True, text=True, timeout=timeout)
+    return r.returncode == 0
+
+
+def _fedhub_mongo_configure_nonroot(fh_dir, plog):
+    """What scripts/db/configure.sh and setup-db.sh do, without running them as root: one fixed list of steps.
+    Reads the db user and password from federation-hub-broker.yml (writes a missing one in place), and when that login
+    already works it changes nothing. Returns True when the hub's MongoDB login works at the end."""
+    yml = f'{fh_dir}/configs/federation-hub-broker.yml'
+    try:
+        old = _read_priv(yml)
+    except Exception as e:
+        plog(f'⚠ MongoDB setup skipped: cannot read {yml} ({str(e)[:120]})')
+        return False
+    new, user, pw, changed = _fedhub_broker_yml_db_creds(old)
+    if not changed and _fedhub_mongo_auth_ok(user, pw):
+        plog('✓ MongoDB login already works with the saved password — database setup skipped')
+        return True
+    if changed:
+        _write_priv(yml, new)
+        plog('✓ MongoDB password configured in broker.yml')
+    if not _fedhub_mongo_data_dir_ok():
+        plog('✗ MongoDB setup stopped: /var/lib/mongodb is missing or does not belong to mongodb. '
+             'Nothing was changed. Fix the owner (chown -R mongodb:mongodb /var/lib/mongodb) and deploy again.')
+        return False
+    stopped = False
+    try:
+        plog('Trying to setup Mongo.')
+        _fedhub_mongo_systemctl('stop')
+        stopped = True
+        time.sleep(1)
+        _fedhub_write_mongod_conf('noauth')
+        plog('Restarting Mongo...')
+        if not _fedhub_mongo_systemctl('start'):
+            plog('✗ mongod did not start with the setup configuration')
+            return False
+        stopped = False
+        if not _fedhub_mongo_wait():
+            plog('✗ mongod did not answer after it started')
+            return False
+        # The vendor script printed this script (password included) and left it in scripts/db/create_user.js.
+        # Here it goes in on stdin and is not logged.
+        ok_u, out_u = _fedhub_mongosh(
+            "const a = db.getSiblingDB('admin');\n"
+            f"if (a.getUser({json.dumps(user)})) {{ print('FEDHUB_USER_EXISTS'); }} else {{\n"
+            f"  a.createUser({{user: {json.dumps(user)}, pwd: {json.dumps(pw)}, "
+            "roles: [{role: 'root', db: 'admin'}]});\n  print('FEDHUB_USER_CREATED'); }\n", timeout=60)
+        if not ok_u or ('FEDHUB_USER_EXISTS' not in out_u and 'FEDHUB_USER_CREATED' not in out_u):
+            plog('✗ could not create the MongoDB user for the hub')
+            return False
+        if 'FEDHUB_USER_EXISTS' in out_u:
+            plog(f'MongoDB user {user} already exists; its password was not changed')
+        else:
+            plog(f'Created the MongoDB admin user {user}')
+        time.sleep(1)
+        _fedhub_write_mongod_conf('auth')
+        stopped = True
+        if not _fedhub_mongo_systemctl('restart'):
+            plog('✗ mongod did not restart with authentication on')
+            return False
+        stopped = False
+    except Exception as e:
+        plog(f'✗ MongoDB setup failed: {str(e)[:200]}')
+        return False
+    finally:
+        if stopped:
+            _fedhub_mongo_systemctl('start')
+    if not _fedhub_mongo_wait():
+        plog('✗ mongod did not answer after the restart')
+        return False
+    if _fedhub_mongo_auth_ok(user, pw):
+        plog('Mongo Setup!')
+        return True
+    plog('⚠ MongoDB runs with authentication, but the hub login did not work. Check dbUsername and dbPassword in federation-hub-broker.yml.')
+    return False
+
+
+def _fedhub_authentik_der(host, port):
+    """The TLS certificate of the Authentik host as DER bytes, or b''. Run as the console user, stdout only; the
+    caller writes it (the old shell string used `-out` and a redirect)."""
+    try:
+        s = subprocess.run(['openssl', 's_client', '-connect', f'{host}:{port}', '-servername', host],
+                           input=b'', capture_output=True, timeout=30)
+        x = subprocess.run(['openssl', 'x509', '-outform', 'DER'], input=s.stdout or b'',
+                           capture_output=True, timeout=30)
+        return x.stdout if x.returncode == 0 else b''
+    except Exception:
+        return b''
 
 
 def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deploy'):
@@ -40162,6 +41170,14 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         _host_no = _fedhub_host_refusal(cfg)
         if _host_no:
             plog(f'✗ {_host_no}')
+            status_dict.update({'running': False, 'complete': True, 'error': True})
+            return
+        # ops #2639: the package install runs as root on the hub host. Read-only check first.
+        _link_no = (_tak_pkg_link_refusal(lambda c: _module_run(cfg, c, timeout=120),
+                                          where='the hub host') if is_remote
+                    else _tak_pkg_link_refusal())
+        if _link_no:
+            plog(_link_no)
             status_dict.update({'running': False, 'complete': True, 'error': True})
             return
         # On fresh remote VPS images, unattended-upgrades frequently grabs apt locks.
@@ -40222,13 +41238,18 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             _ok_u, out_u = _module_run(cfg, _fedhub_remote_apt_unlock_cmd(), timeout=90)
             if out_u:
                 plog(out_u[:2000])
-        plog('━━━ Copy .deb to /tmp/ ━━━')
-        ok_scp, scp_out = _fedhub_copy_file(cfg, deb_path, '/tmp/', timeout=300)
-        if not ok_scp:
-            plog(f'✗ Copy failed: {scp_out or "unknown"}')
-            status_dict.update({'running': False, 'complete': True, 'error': True})
-            return
-        plog('✓ Copied .deb to /tmp/')
+        # ops #2645: a local hub on a non-root console installs from the uploads folder; no /tmp copy.
+        install_direct = _fedhub_install_direct(cfg)
+        if install_direct:
+            plog(f'✓ Package stays in the uploads folder ({deb_fn}); the install step reads it from there')
+        else:
+            plog('━━━ Copy .deb to /tmp/ ━━━')
+            ok_scp, scp_out = _fedhub_copy_file(cfg, deb_path, '/tmp/', timeout=300)
+            if not ok_scp:
+                plog(f'✗ Copy failed: {scp_out or "unknown"}')
+                status_dict.update({'running': False, 'complete': True, 'error': True})
+                return
+            plog('✓ Copied .deb to /tmp/')
         # takserver-fed-hub preinst backs up policies/*; missing dir or empty glob makes cp fail (first install).
         plog('━━━ Prepare /opt/tak/federation-hub/policies (vendor preinst) ━━━')
         prep_policies = (
@@ -40241,12 +41262,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             plog(f'✗ Could not prepare policies dir: {prep_out or "failed"}')
             status_dict.update({'running': False, 'complete': True, 'error': True})
             return
-        # Local .deb must be ./name.deb or apt treats the name as a repository package (and fails to locate it).
-        fnq = shlex.quote('./' + deb_fn)
-        install_cmd = (
-            f'cd /tmp && sudo apt-get update -qq && '
-            f'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y {fnq}'
-        )
+        install_cmd = _fedhub_install_cmd(deb_fn, deb_path, install_direct)
         # 10.5.0 T1: Federation Hub 5.9 needs Java 25 as the default java on its host before
         # the package installs (5.8 and older: no change).
         if _tak_required_java(deb_fn) >= 25:
@@ -40303,6 +41319,11 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             status_dict.update({'running': False, 'complete': True, 'error': True})
             return
 
+        # ops #2636: a hub on THIS box with a console that is not root cannot run the shell steps below as root
+        # (`>` and `sed -i` bypass the broker, configure.sh is a root script). It uses Python steps instead.
+        # A root console and a remote hub host keep the shell strings, unchanged.
+        nonroot_py = _fedhub_nonroot_local(cfg)
+
         # --- MongoDB (optional for Federation Hub — MFDT only; installed so it can be enabled) ---
         plog('━━━ Install & start MongoDB ━━━')
         mongo_cmds = (
@@ -40331,8 +41352,11 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             'systemctl daemon-reload && systemctl enable mongod && systemctl start mongod && '
             'sleep 2 && systemctl is-active mongod'
         )
-        ok_mg, mg_out = _module_run(cfg, f'sudo bash -c {shlex.quote(mongo_cmds)}', timeout=300)
-        if mg_out:
+        if nonroot_py:
+            ok_mg, mg_out = _fedhub_mongo_install_nonroot(plog), 'active'   # ops #2636: Python, broker-routed
+        else:
+            ok_mg, mg_out = _module_run(cfg, f'sudo bash -c {shlex.quote(mongo_cmds)}', timeout=300)
+        if mg_out and not nonroot_py:
             plog(mg_out[-2000:] if len(mg_out) > 2000 else mg_out)
         if not ok_mg or 'active' not in (mg_out or ''):
             plog('✗ MongoDB install/start failed — Federation Hub requires MongoDB')
@@ -40340,28 +41364,36 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             return
         plog('✓ MongoDB is active')
 
-        # --- MongoDB password → federation-hub-broker.yml ---
-        plog('━━━ Configure MongoDB password ━━━')
-        mongo_pass_cmd = (
-            f'cd {fh_dir}/configs && '
-            'if ! grep -qE "^dbPassword: .+" federation-hub-broker.yml 2>/dev/null; then '
-            '  DBPW=$(openssl rand -base64 14 | tr -dc a-zA-Z0-9); '
-            '  sed -i "s/^dbPassword:.*/dbPassword: ${DBPW}/" federation-hub-broker.yml; '
-            '  echo "SET:${DBPW}"; '
-            'else echo "EXISTS"; fi'
-        )
-        ok_dbpw, dbpw_out = _module_run(cfg, f'sudo bash -c {shlex.quote(mongo_pass_cmd)}', timeout=30)
-        if not ok_dbpw:
-            plog(f'⚠ MongoDB password patch warning: {dbpw_out}')
+        if nonroot_py:
+            # ops #2636: password, user and the vendor configure.sh steps in Python (see _fedhub_mongo_configure_nonroot)
+            plog('━━━ Configure MongoDB password ━━━')
+            if _fedhub_mongo_configure_nonroot(fh_dir, plog):
+                plog('✓ MongoDB configured')
+            else:
+                plog('⚠ MongoDB was not configured — the hub runs without it (MongoDB is only used by MFDT)')
         else:
-            plog('✓ MongoDB password configured in broker.yml')
+            # --- MongoDB password → federation-hub-broker.yml ---
+            plog('━━━ Configure MongoDB password ━━━')
+            mongo_pass_cmd = (
+                f'cd {fh_dir}/configs && '
+                'if ! grep -qE "^dbPassword: .+" federation-hub-broker.yml 2>/dev/null; then '
+                '  DBPW=$(openssl rand -base64 14 | tr -dc a-zA-Z0-9); '
+                '  sed -i "s/^dbPassword:.*/dbPassword: ${DBPW}/" federation-hub-broker.yml; '
+                '  echo "SET:${DBPW}"; '
+                'else echo "EXISTS"; fi'
+            )
+            ok_dbpw, dbpw_out = _module_run(cfg, f'sudo bash -c {shlex.quote(mongo_pass_cmd)}', timeout=30)
+            if not ok_dbpw:
+                plog(f'⚠ MongoDB password patch warning: {dbpw_out}')
+            else:
+                plog('✓ MongoDB password configured in broker.yml')
 
-        # --- Run vendor DB configure script ---
-        db_script = f'{fh_dir}/scripts/db/configure.sh'
-        ok_dbcfg, dbcfg_out = _module_run(cfg, f'test -x {db_script} && sudo {db_script} 2>&1 || echo SKIP', timeout=60)
-        if dbcfg_out and 'SKIP' not in dbcfg_out:
-            plog(dbcfg_out[-1500:] if len(dbcfg_out) > 1500 else dbcfg_out)
-        plog('✓ MongoDB configured')
+            # --- Run vendor DB configure script ---
+            db_script = f'{fh_dir}/scripts/db/configure.sh'
+            ok_dbcfg, dbcfg_out = _module_run(cfg, f'test -x {db_script} && sudo {db_script} 2>&1 || echo SKIP', timeout=60)
+            if dbcfg_out and 'SKIP' not in dbcfg_out:
+                plog(dbcfg_out[-1500:] if len(dbcfg_out) > 1500 else dbcfg_out)
+            plog('✓ MongoDB configured')
 
         # --- Certificate generation (mirrors installTAK fedWizard) ---
         plog('━━━ Generate Federation Hub certificates ━━━')
@@ -40394,7 +41426,18 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         # root?", which is not the question, and it answered no for accounts whose sudoers list the
         # real commands. The first privileged step below is the check: if sudo refuses it, stop
         # before any certificate file is touched.
-        ok_meta, meta_out = _module_run(cfg, meta_cmds, timeout=30)
+        if nonroot_py:
+            # ops #2636: Python edit of cert-metadata.sh (no sed -i / cp for a root-owned file); .bak first, as the old cp did
+            try:
+                _meta_path = f'{fh_dir}/certs/cert-metadata.sh'
+                _meta_old = _read_priv(_meta_path)
+                _write_priv(_meta_path + '.bak', _meta_old)
+                _write_priv(_meta_path, _fedhub_cert_metadata_patch(_meta_old, dn, cert_pass))
+                ok_meta, meta_out = True, ''
+            except Exception as _me:
+                ok_meta, meta_out = False, str(_me)[:300]
+        else:
+            ok_meta, meta_out = _module_run(cfg, meta_cmds, timeout=30)
         if not ok_meta and _fedhub_sudo_refused(meta_out):
             for _ln in _fedhub_sudo_refusal_lines('Certificate generation', 'patching cert-metadata.sh'):
                 plog(_ln)
@@ -40409,10 +41452,10 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             f'cd {fh_dir}/certs && '
             f'if [ -f files/{shlex.quote(remote_hostname)}.jks ]; then echo "CERTS_EXIST"; exit 0; fi && '
             f'sudo chown -R tak:tak {fh_dir} && '
-            f'sudo -u tak ./makeRootCa.sh --ca-name {shlex.quote(root_ca)} 2>&1 && '
-            f'echo y | sudo -u tak ./makeCert.sh ca {shlex.quote(int_ca)} 2>&1 && '
-            f'sudo -u tak ./makeCert.sh server {shlex.quote(remote_hostname)} 2>&1 && '
-            f'echo y | sudo -u tak ./makeCert.sh client webadmin-fed 2>&1'
+            f'sudo -u tak {fh_dir}/certs/makeRootCa.sh --ca-name {shlex.quote(root_ca)} 2>&1 && '
+            f'echo y | sudo -u tak {fh_dir}/certs/makeCert.sh ca {shlex.quote(int_ca)} 2>&1 && '
+            f'sudo -u tak {fh_dir}/certs/makeCert.sh server {shlex.quote(remote_hostname)} 2>&1 && '
+            f'echo y | sudo -u tak {fh_dir}/certs/makeCert.sh client webadmin-fed 2>&1'
         )
         if hub_state['cert_names']:
             # ops #1339: the hub already has certificates (any keystore or CA file, whatever its
@@ -40446,7 +41489,18 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                 f'sudo sed -i "s/takserver\\.jks/{shlex.quote(remote_hostname)}.jks/g" federation-hub-broker.yml && '
                 f'sudo sed -i "s/takserver\\.jks/{shlex.quote(remote_hostname)}.jks/g" federation-hub-ui.yml'
             )
-            ok_patch, patch_out = _module_run(cfg, patch_cmds, timeout=30)
+            if nonroot_py:
+                # ops #2636: the same edits as the sed lines above, in Python, written in place
+                try:
+                    _fedhub_hub_yml_edit(fh_dir, 'federation-hub-ui.yml',
+                                         lambda t: _fedhub_hub_yml_cert_patch(t, 'ui', int_ca, remote_hostname, None))
+                    _fedhub_hub_yml_edit(fh_dir, 'federation-hub-broker.yml',
+                                         lambda t: _fedhub_hub_yml_cert_patch(t, 'broker', int_ca, remote_hostname, None))
+                    ok_patch, patch_out = True, ''
+                except Exception as _pe:
+                    ok_patch, patch_out = False, str(_pe)[:200]
+            else:
+                ok_patch, patch_out = _module_run(cfg, patch_cmds, timeout=30)
             if not ok_patch:
                 plog(f'⚠ Config patch warning: {patch_out}')
             else:
@@ -40459,7 +41513,14 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                     f'sudo sed -i "s/atakatak/{shlex.quote(cert_pass)}/g" federation-hub-broker.yml && '
                     f'sudo sed -i "s/atakatak/{shlex.quote(cert_pass)}/g" federation-hub-ui.yml'
                 )
-                _module_run(cfg, pw_cmd, timeout=20)
+                if nonroot_py:
+                    for _yn in ('federation-hub-broker.yml', 'federation-hub-ui.yml'):
+                        try:
+                            _fedhub_hub_yml_edit(fh_dir, _yn, lambda t: t.replace('atakatak', _fedhub_yaml_scalar(cert_pass)))
+                        except Exception as _pe2:
+                            plog(f'⚠ cert password patch for {_yn}: {str(_pe2)[:160]}')
+                else:
+                    _module_run(cfg, pw_cmd, timeout=20)
                 plog('✓ Certificate password applied to config files')
 
         # --- chown + systemd ---
@@ -40535,7 +41596,22 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                         f'chown tak:tak /opt/tak/certs/keycloak.der && '
                         f'chmod 644 /opt/tak/certs/keycloak.der'
                     )
-                    ok_der, _ = _module_run(cfg, der_cmd, timeout=30)
+                    if nonroot_py:
+                        # ops #2636: openssl runs as the console user (stdout bytes); the broker writes the file
+                        try:
+                            _der = _fedhub_authentik_der(ak_host, _caddy_https_port(settings))
+                            ok_der = bool(_der)
+                            if ok_der:
+                                subprocess.run(_sudo_wrap(['mkdir', '-p', '/opt/tak/certs']), capture_output=True, timeout=30)
+                                subprocess.run(_sudo_wrap(['chown', 'tak:tak', '/opt/tak/certs']), capture_output=True, timeout=30)
+                                _write_priv('/opt/tak/certs/keycloak.der', _der, perm=0o644)
+                                _rch = subprocess.run(_sudo_wrap(['chown', 'tak:tak', '/opt/tak/certs/keycloak.der']),
+                                                      capture_output=True, timeout=30)
+                                ok_der = _rch.returncode == 0
+                        except Exception:
+                            ok_der = False
+                    else:
+                        ok_der, _ = _module_run(cfg, der_cmd, timeout=30)
                     if ok_der:
                         plog(f'✓ keycloak.der generated from {ak_host}')
                     else:
@@ -40565,7 +41641,20 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                             f'grep -q "^keycloakrRedirectUri:" federation-hub-ui.yml || echo "keycloakrRedirectUri: {redirect_uri}" | sudo tee -a federation-hub-ui.yml > /dev/null && '
                             f'grep -q "^keycloakConfigurationEndpoint:" federation-hub-ui.yml || echo "keycloakConfigurationEndpoint: {oidc_config_url}" | sudo tee -a federation-hub-ui.yml > /dev/null'
                         )
-                        ok_patch, _ = _module_run(cfg, patch_cmd, timeout=30)
+                        if nonroot_py:
+                            # ops #2636: Python edit of federation-hub-ui.yml (no sed / tee -a for the broker)
+                            try:
+                                _fedhub_hub_yml_edit(
+                                    fh_dir, 'federation-hub-ui.yml',
+                                    lambda t: _fedhub_ui_yml_authentik_patch(
+                                        t, client_id, client_secret, ak_public, redirect_uri,
+                                        oidc_config_url, auth_endpoint_url, token_endpoint_url))
+                                ok_patch = True
+                            except Exception as _ake:
+                                plog(f'⚠ federation-hub-ui.yml patch: {str(_ake)[:160]}')
+                                ok_patch = False
+                        else:
+                            ok_patch, _ = _module_run(cfg, patch_cmd, timeout=30)
                         if ok_patch:
                             plog('✓ federation-hub-ui.yml patched for Authentik OAuth')
                             _module_run(cfg, 'sudo systemctl restart federation-hub 2>&1', timeout=90)
@@ -40623,10 +41712,20 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             plog('✓ Firewall: SSH; 8080/9100 scoped to console (broad allow removed); 9101-9103 public (federation peers)')
         else:
             # Local: open federation protocol ports; Caddy handles 8080/9100 via localhost
+            # ops #2648: allow SSH BEFORE `ufw --force enable` (the old step did not: a box whose ufw
+            # was off dropped every new SSH connection once the deploy turned ufw on). If the SSH
+            # allow fails, ufw is NOT enabled.
+            _ssh_done, _ssh_ok = _fedhub_local_ssh_before_enable(cfg, _module_run, _fw_allow)
             for p in ('9101/tcp', '9102/tcp', '9103/tcp'):
                 _module_run(cfg, f'sudo ufw allow {p} > /dev/null 2>&1; true', timeout=15)
-            _module_run(cfg, 'sudo ufw --force enable > /dev/null 2>&1; true', timeout=15)
-            plog('✓ Firewall: 9101-9103 open for federation peers (8080/9100 not exposed — Caddy proxies locally)')
+            if _ssh_ok:
+                _module_run(cfg, 'sudo ufw --force enable > /dev/null 2>&1; true', timeout=15)
+                plog('✓ Firewall: 9101-9103 open for federation peers (8080/9100 not exposed — Caddy proxies locally)')
+                if _ssh_done:
+                    plog(f'✓ Firewall: SSH ({", ".join(str(s) for s in _ssh_done)}/tcp) allowed before ufw was enabled')
+            else:
+                plog('⚠ Firewall: could not allow SSH, so ufw was NOT enabled (it would lock SSH out). '
+                     '9101-9103 are allowed. Allow SSH in the firewall, then turn the firewall on.')
 
         plog('━━━ Verify ━━━')
         ok_9100, out_9100 = _module_run(cfg, 'ss -tlnp | grep :9100 || true', timeout=15)
@@ -41008,10 +42107,10 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         cert_cmds = (
             f'cd {fh_dir}/certs && '
             f'sudo chown -R tak:tak {fh_dir} && '
-            f'sudo -u tak ./makeRootCa.sh --ca-name {shlex.quote(safe_root)} 2>&1 && '
-            f'echo y | sudo -u tak ./makeCert.sh ca {shlex.quote(safe_int)} 2>&1 && '
-            f'sudo -u tak ./makeCert.sh server {shlex.quote(remote_hostname)} 2>&1 && '
-            f'echo y | sudo -u tak ./makeCert.sh client webadmin-fed 2>&1'
+            f'sudo -u tak {fh_dir}/certs/makeRootCa.sh --ca-name {shlex.quote(safe_root)} 2>&1 && '
+            f'echo y | sudo -u tak {fh_dir}/certs/makeCert.sh ca {shlex.quote(safe_int)} 2>&1 && '
+            f'sudo -u tak {fh_dir}/certs/makeCert.sh server {shlex.quote(remote_hostname)} 2>&1 && '
+            f'echo y | sudo -u tak {fh_dir}/certs/makeCert.sh client webadmin-fed 2>&1'
         )
         ok_cert, cert_out = _module_run(cfg, cert_cmds, timeout=180)
         if cert_out:
@@ -44861,6 +45960,28 @@ def _fedhub_p12_copy_cmd(fh_dir):
             f'&& [ -s "$t" ] && mv -f "$t" "$HOME/webadmin-fed.p12" || rm -f "$t"; }}; true')
 
 
+# ops #2632: where a shell word can start a command. The old pattern knew the start of the line
+# and `;` `&` `|` a backquote and `(`. A `sudo` after `then`, `do`, `else`, `elif`, `if`, `while`,
+# `until`, `!` or `{` kept its `sudo`, and the non-root console (no sudo) stopped at
+# "sudo: a password is required".
+_SHELL_CMD_START = r'(^|[;&|`(]\s*|(?<![\w./-])(?:then|do|else|elif|if|while|until|!|\{)\s+)'
+_NONROOT_SUDO_RE = re.compile(_SHELL_CMD_START + r'sudo\s+(?=[^-\s])')
+_NONROOT_SUDO_TAK_RE = re.compile(_SHELL_CMD_START + r'sudo\s+-u\s+tak\s+(?=[^-\s])')
+
+
+def _module_nonroot_shell_line(cmd):
+    """The shell line a NON-ROOT console runs for a module command (broker shims first on PATH).
+
+    - `sudo -u tak X` becomes `runuser -u tak -- X`: the runuser shim sends it to the broker,
+      which allows only the TAK certificate scripts and the Federation Hub ones (ops #2632).
+      takwerx has no sudo, so the old line could not run at all. X must be an absolute path
+      for the broker to allow it.
+    - A `sudo ` at the start of a command is dropped: the bare binary goes through its shim.
+    - `sudo -n ...` and other `sudo -x` lines stay (gated remote steps)."""
+    out = _NONROOT_SUDO_TAK_RE.sub(r'\1runuser -u tak -- ', cmd)
+    return _NONROOT_SUDO_RE.sub(r'\1', out)
+
+
 def _module_run(deploy_cfg, cmd, timeout=120, log_fn=None):
     """Run a command locally or remotely based on deployment config.
 
@@ -44887,7 +46008,7 @@ def _module_run(deploy_cfg, cmd, timeout=120, log_fn=None):
             # Preserve `sudo -u X`/`sudo -n …` (run-as-user / gated-remote) — never strip those.
             _cmd = cmd
             if _env is not None:
-                _cmd = re.sub(r'(^|[;&|`(]\s*)sudo\s+(?=[^-\s])', r'\1', cmd)
+                _cmd = _module_nonroot_shell_line(cmd)   # ops #2632
             r = subprocess.run(_cmd, shell=True, capture_output=True, text=True,
                                timeout=timeout, env=_env)
             return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
@@ -47181,7 +48302,7 @@ def _carry_cert_metadata(old_tak, new_tak, log=None, old_text=None):
             if _tak_is_container():
                 _container_readable(new_cm, _log)
             else:
-                _run_priv_chain([['chown', 'tak:tak', new_cm], ['chmod', '600', new_cm]], 'and')
+                _run_priv_chain([['chown', '-h', 'tak:tak', new_cm], ['chmod', '600', new_cm]], 'and')
             _log(f"  ✓ cert-metadata.sh carried over ({', '.join(changed)})")
         except Exception as e:
             _log(f"  ⚠ could not write cert-metadata.sh in the new bundle ({str(e)[:100]})")
@@ -47202,7 +48323,30 @@ def _cert_metadata_prepare_for_makecert(log=None):
     if _tak_is_container():
         _container_readable(cm, log)
     else:
-        _run_priv_chain([['chown', 'tak:tak', cm], ['chmod', '500', cm]], 'and')
+        _cert_metadata_native_owner_mode(log)
+
+
+def _cert_metadata_native_owner_mode(log=None):
+    """Native TAK: cert-metadata.sh back to tak:tak, mode 500, as argv steps through
+    _sudo_wrap (ops #2545: a shell-string chmod run by a root console follows a link
+    there; _sudo_wrap sends it through the link-safe step). Docker TAK: no step, as the
+    CA rotation's shell form was there (_rotate_tak_cert_cmd dropped both parts).
+    Returns True when both steps passed or there was nothing to do."""
+    if _tak_is_container():
+        return True
+    cm = '/opt/tak/certs/cert-metadata.sh'
+    try:
+        r = _run_priv_chain([['chown', '-h', 'tak:tak', cm], ['chmod', '500', cm]], 'and', timeout=60)
+    except Exception as e:
+        if log:
+            log(f"  ✗ Exception: {e}")
+        return False
+    if r is not None and r.returncode != 0:
+        if log:
+            err = (r.stderr or r.stdout or '').strip()[:200]
+            log(f"  ✗ Failed (exit {r.returncode}): {err}")
+        return False
+    return True
 
 
 def _container_readable(path, log=None):
@@ -47228,7 +48372,7 @@ def _container_readable(path, log=None):
         # _sudo_wrap - which is exactly how the first version of this fix appeared to
         # work while leaving gid unchanged. `chown :0` is the same operation via a
         # binary the broker does permit.
-        subprocess.run(_sudo_wrap(['chown', ':0', path]), capture_output=True, timeout=20)
+        subprocess.run(_sudo_wrap(['chown', '-h', ':0', path]), capture_output=True, timeout=20)
         subprocess.run(_sudo_wrap(['chmod', '640', path]), capture_output=True, timeout=20)
         return True
     except Exception as e:
@@ -47538,7 +48682,8 @@ def _takportal_project_containers(all_states=True):
     works when .env is missing. Falls back to an EXACT-name `docker ps` (`^tak-portal$`)
     for a pre-compose or foreign checkout — never a substring match."""
     out = []
-    fmt = '{{.ID}}|||{{.Names}}|||{{.Status}}|||{{.State}}|||{{.Label "com.docker.compose.service"}}'
+    fmt = ('{{.ID}}|||{{.Names}}|||{{.Status}}|||{{.State}}|||{{.Label "com.docker.compose.service"}}'
+           '|||{{.Label "com.docker.compose.oneoff"}}')
     try:
         cmd = ['docker', 'ps'] + (['-a'] if all_states else []) + \
               ['--filter', f'label=com.docker.compose.project={_takportal_project_name()}', '--format', fmt]
@@ -47550,7 +48695,8 @@ def _takportal_project_containers(all_states=True):
             out.append({'id': parts[0] or parts[1], 'name': parts[1],
                         'status': parts[2] if len(parts) > 2 else '',
                         'running': (parts[3].strip().lower() == 'running') if len(parts) > 3 else False,
-                        'service': parts[4].strip() if len(parts) > 4 else ''})
+                        'service': parts[4].strip() if len(parts) > 4 else '',
+                        'oneoff': parts[5].strip().lower() == 'true' if len(parts) > 5 else False})
     except Exception:
         out = []
     if out:
@@ -47584,6 +48730,62 @@ def _takportal_web_container(all_states=False):
 
 def _takportal_web_running():
     return _takportal_web_container() is not None
+
+
+# ops #2385: the `takportal_ctr` monitor used to look at the WEB container only. A TAK Portal
+# whose worker or Postgres is down still has a running web container (it serves its stack-down
+# page), so the monitor stayed green for 46 hours. The monitor now needs EVERY compose service
+# running, and a restart loop turns it red too.
+#
+# Restart loop: tak-takportal-watch.sh appends one epoch line to TAKPORTAL_RESTARTS_FILE per
+# restart it does. 3 or more in 6 hours, the newest under 30 minutes ago = a loop. The newest-
+# restart limit lets the monitor go green again by itself once the portal stays up.
+TAKPORTAL_RESTARTS_FILE = '/var/lib/takguard/takportal_restarts'
+TAKPORTAL_LOOP_RESTARTS = 3
+TAKPORTAL_LOOP_WINDOW_S = 6 * 3600
+TAKPORTAL_LOOP_RECENT_S = 1800
+
+
+def _takportal_restart_loop(now=None, path=None):
+    """(in_loop: bool, restarts_in_window: int). PURE read of the watcher's restart record. A
+    missing or unreadable file is (False, 0): no record is not a loop."""
+    try:
+        now = int(now if now is not None else time.time())
+        with open(path or TAKPORTAL_RESTARTS_FILE) as f:
+            ts = [int(x.split()[0]) for x in f.read().splitlines()[-100:] if x.strip()[:1].isdigit()]
+        recent = [t for t in ts if 0 <= now - t <= TAKPORTAL_LOOP_WINDOW_S]
+        if len(recent) >= TAKPORTAL_LOOP_RESTARTS and now - max(recent) <= TAKPORTAL_LOOP_RECENT_S:
+            return True, len(recent)
+        return False, len(recent)
+    except Exception:
+        return False, 0
+
+
+def _takportal_stack_running():
+    """True when every service of the TAK Portal project is running and Guard Dog is not
+    restarting it in a loop. Services come from `docker compose config --services`, so a 1.x
+    single-service checkout and a 2.x web + worker + Postgres stack are both right, and a
+    service whose container is MISSING counts as down. When compose cannot read the project,
+    every non-one-off container in it must be running (web-only for a pre-compose checkout)."""
+    conts = [c for c in _takportal_project_containers(all_states=True) if not c.get('oneoff')]
+    web_ok = any(c['running'] and (c['service'] == TAKPORTAL_WEB_SERVICE
+                                    or (not c['service'] and c['name'] == 'tak-portal')) for c in conts)
+    if not web_ok:
+        return False
+    svcs = []
+    try:
+        r = _takportal_compose(['config', '--services'], timeout=15)
+        if r.returncode == 0:
+            svcs = [x.strip() for x in (r.stdout or '').splitlines() if x.strip()]
+    except Exception:
+        svcs = []
+    if svcs:
+        for svc in svcs:
+            if not any(c['running'] and c['service'] == svc for c in conts):
+                return False
+    elif not all(c['running'] for c in conts):
+        return False
+    return not _takportal_restart_loop()[0]
 
 
 def _takportal_web_status():
@@ -50487,6 +51689,13 @@ def _caddy_save_first_copy(prev_text):
         return False
 
 
+# ops #2510: what the console password page (templates/login.html) loads. These skip
+# Authentik's forward_auth together with /login*, because a signed-out browser has no session
+# to send. Keep this list to the page's own files: fonts.css and its font files, and the
+# logo (LOGIN_LOGO_FILENAME). Never widen it to all of /static.
+_CONSOLE_LOGIN_PUBLIC_PATHS = ('/login*', '/static/fonts/*', '/static/takwerx-logo.png')
+
+
 def generate_caddyfile(settings=None):
     """Generate Caddyfile based on current settings and deployed services.
     Each service gets its own domain (customizable per-service, defaults to subdomain of base FQDN)."""
@@ -50660,7 +51869,11 @@ def generate_caddyfile(settings=None):
         # shared-password page is no longer a network ingress — SSO+MFA only.
         # Standard posture keeps it so password login works without Authentik.
         if not _w1_console_locked():
-            lines.append(f"    route /login* {{")
+            # ops #2510: the password page's own fonts and logo ride the same bypass.
+            # Without it Caddy sent them to the Authentik sign-in (302) and the page
+            # showed a broken logo and a fallback font. Exact paths, not all of /static.
+            lines.append(f"    @console_login_public path {' '.join(_CONSOLE_LOGIN_PUBLIC_PATHS)}")
+            lines.append(f"    route @console_login_public {{")
             _emit_ak_header_strip("        ")
             lines.append(f"        reverse_proxy 127.0.0.1:5001 {{")
             lines.append(f"            transport http {{")
@@ -51146,6 +52359,8 @@ def generate_caddyfile(settings=None):
             lines, mr_host, bool(ak), ak_up, _CADDY_STRIP_AUTHENTIK_HEADERS,
             _emit_outpost_callback_rescue, f"{_pub_url(mr_host, settings)}/", mr_fa,
             enroll=mod_registry.meshrelay.enroll_page_ok(
+                settings, (settings.get('meshrelay') or {}).get('tag', '')),
+            setup=mod_registry.meshrelay.setup_page_ok(
                 settings, (settings.get('meshrelay') or {}).get('tag', '')))
         _emit_alias_redirect(_get_service_alias(settings, 'meshrelay'), mr_host)
 
@@ -52514,7 +53729,7 @@ WantedBy=timers.target
 def _tak_coreconfig_give_to_tak():
     """chown tak:tak /opt/tak/CoreConfig.xml. True on success. Never raises."""
     try:
-        r = subprocess.run(_sudo_wrap(['chown', 'tak:tak', CORECONFIG_PATH]),
+        r = subprocess.run(_sudo_wrap(['chown', '-h', 'tak:tak', CORECONFIG_PATH]),
                            capture_output=True, text=True, timeout=15)
         return r.returncode == 0
     except Exception:
@@ -61572,7 +62787,7 @@ srtAddress: :8890
 paths:
   teststream:
     record: no
-  all_others:
+  all_others: {{}}
   ~^live/(.+)$:
     runOnReady: ffmpeg -i rtsp://localhost:8554/live/$G1 -c copy -f rtsp rtsp://localhost:8554/$G1
     runOnReadyRestart: true
@@ -61983,9 +63198,16 @@ WantedBy=multi-user.target
             except Exception as _pe:
                 plog(f"  ⚠ Could not chown web editor paths: {_pe}")
 
-        subprocess.run(_sudo_wrap(['systemctl', 'start', 'mediamtx']), capture_output=True)
+        # ops #2623: the web editor rewrites mediamtx.yml in its start-up patches, before it listens
+        # on 5080. MediaMTX started first, saw the file change at once and could read it half
+        # written: defaults, no all_others, so every publish got 400 "path is not configured"
+        # until the next reload. Start the editor first and wait for its port; then MediaMTX
+        # reads the finished file.
         if os.path.exists(editor_file):
             subprocess.run(_sudo_wrap(['systemctl', 'start', 'mediamtx-webeditor']), capture_output=True)
+            if not _mediamtx_wait_editor_patched():
+                plog("  ⚠ The web editor did not open its port in 40 seconds; starting MediaMTX anyway")
+        subprocess.run(_sudo_wrap(['systemctl', 'start', 'mediamtx']), capture_output=True)
         plog("✓ Services enabled and started")
         # ops #649: never leave the editor on admin/admin. Before Caddy publishes it below.
         if os.path.exists(editor_file):
@@ -70787,11 +72009,30 @@ def _cloudtak_build_failure_hint(lines, cloudtak_dir=None):
                     _mp = [n for n in _pn if n not in ours]
                     _own = [n for n in _pn if n in ours]
                     out.append('  CloudTAK itself is not the problem.')
-                    out.append('  %s open TAK Portal → CloudTAK Marketplace, uninstall %s, then press Update again.'
-                               % (_CT_PLUGIN_STEP_PREFIX, ', '.join(_mp) if _mp else 'the plugin that added these files'))
-                    if _own:
-                        out.append('  %s: remove it on the CloudTAK page.' % ', '.join(_own))
-                    out.append('  Install it again when its author supports this CloudTAK version.')
+                    # ops #2415: Replay v1 (its api files are named replay*.ts). The Marketplace
+                    # uninstall of Replay v1 failed twice on a box, so it gets the three steps
+                    # with Replay's own remover, the same text as the Update guard. Replay v2 has
+                    # no such api files and keeps the old line. Half-installed (app/plugins/replay
+                    # gone): no name from the plugin folder, but every file is a Replay v1 file.
+                    _rp = [n for n in _mp if n.lower() == 'replay']
+                    _v1 = bool(_pf) and any(_CT_REPLAY_V1_FILE_RE.search(f) for f in _pf) and (
+                        bool(_rp) or (not _pn and all(_CT_REPLAY_V1_FILE_RE.search(f) for f in _pf)))
+                    if _v1:
+                        _mp = [n for n in _mp if n.lower() != 'replay']
+                        out.extend(_cloudtak_replay_v1_steps(
+                            cloudtak_dir, _cloudtak_replay_marketplace_dir(cloudtak_dir)))
+                        if _mp:
+                            out.append('  Also uninstall %s in the Marketplace before step 2. '
+                                       'Install it again when its author supports this CloudTAK version.'
+                                       % ', '.join(_mp))
+                        if _own:
+                            out.append('  %s: remove it on the CloudTAK page.' % ', '.join(_own))
+                    else:
+                        out.append('  %s open TAK Portal → CloudTAK Marketplace, uninstall %s, then press Update again.'
+                                   % (_CT_PLUGIN_STEP_PREFIX, ', '.join(_mp) if _mp else 'the plugin that added these files'))
+                        if _own:
+                            out.append('  %s: remove it on the CloudTAK page.' % ', '.join(_own))
+                        out.append('  Install it again when its author supports this CloudTAK version.')
             if lint_plugins:
                 out.append('  Errors are in CloudTAK plugin folder(s): %s (app/plugins/)'
                            % ', '.join(lint_plugins))
@@ -72927,6 +74168,45 @@ def _cloudtak_marketplace_owner_of_api_files(files, cloudtak_dir):
     return names
 
 
+def _cloudtak_replay_marketplace_dir(cloudtak_dir):
+    """ops #2415: the folder name of Replay's Marketplace copy (it holds Replay's own install.sh),
+    or '' when there is none. Never raises."""
+    try:
+        root = os.path.join(cloudtak_dir, 'cloudtak-marketplace-plugins')
+        for d in sorted(os.listdir(root)):
+            if (not d.startswith('.') and d.lower() == 'replay'
+                    and os.path.isfile(os.path.join(root, d, 'install.sh'))):
+                return d
+    except Exception:
+        pass
+    return ''
+
+
+def _cloudtak_replay_v1_steps(cloudtak_dir, replay_dir=''):
+    """ops #2415: the three steps that get a box off Replay v1, as log lines (no plog, no I/O).
+    replay_dir is the folder of Replay's Marketplace copy, or '' when that copy is gone.
+
+    Box test (Mon Dec 21): the Marketplace uninstall of Replay v1 FAILED twice (the API lint
+    stops on Replay's own api/stateless/lib/retention/replay.ts and blames "cots") and it deletes
+    the plugin copy. Replay's own remover worked: Update then passed, and the Marketplace then
+    showed Replay as installed with an Update that installs v2. The first line keeps the
+    "To update:" prefix that _cloudtak_update_failed_note looks for."""
+    ct = shlex.quote(cloudtak_dir)
+    lines = ["  To update: do these 3 steps in order.",
+             "    1. Remove Replay v1. Run this on this server (the Marketplace uninstall can fail on Replay v1):"]
+    if not replay_dir:
+        # A private folder that is new each time (scanner finding, ops #1871): never a fixed name in /tmp.
+        lines.append('       d=$(mktemp -d) && git clone --depth 1 --branch v1.5.2 https://github.com/dfndr13/cloudtak-replay-plugin "$d"')
+        lines.append(f'       sudo "$d/install.sh" --remove --no-build {ct}; rm -rf "$d"')
+    else:
+        src = shlex.quote(os.path.join(cloudtak_dir, 'cloudtak-marketplace-plugins', replay_dir))
+        lines.append(f"       cd {src} && sudo ./install.sh --remove --no-build {ct}")
+    lines.append("    2. Press CloudTAK Update again.")
+    lines.append("    3. Open TAK Portal → CloudTAK Marketplace and press Update on Replay (install Replay if it is not listed as installed).")
+    lines.append("       Replay becomes v2, which supports this CloudTAK.")
+    return lines
+
+
 def _cloudtak_api_plugin_preflight(cloudtak_dir, plog, release_tag=''):
     """ops #1262: True when the plugin files in api/ can start on the NEW tree. False (with the
     reason and the way out already logged) when one imports a package the new api lacks: the
@@ -72970,24 +74250,10 @@ def _cloudtak_api_plugin_preflight(cloudtak_dir, plog, release_tag=''):
         if replay_v1:
             # AJ, Dec 18 (ops #2415): remove Replay, Update, then Replay v2. The guard only shows
             # this and removes nothing. The first line keeps the "To update:" prefix that
-            # _cloudtak_update_failed_note looks for.
-            # Box test (Mon Dec 21): the Marketplace uninstall of Replay v1 FAILED twice (the API
-            # lint stops on Replay's own api/stateless/lib/retention/replay.ts and blames "cots"),
-            # and it deletes the plugin copy. Replay's own remover worked: Update then passed, and
-            # the Marketplace then showed Replay as installed with an Update that installs v2.
-            ct = shlex.quote(cloudtak_dir)
-            plog("  To update: do these 3 steps in order.")
-            plog("    1. Remove Replay v1. Run this on this server (the Marketplace uninstall can fail on Replay v1):")
-            if replay_copy_gone:
-                # A private folder that is new each time (scanner finding, ops #1871): never a fixed name in /tmp.
-                plog('       d=$(mktemp -d) && git clone --depth 1 --branch v1.5.2 https://github.com/dfndr13/cloudtak-replay-plugin "$d"')
-                plog(f'       sudo "$d/install.sh" --remove --no-build {ct}; rm -rf "$d"')
-            else:
-                src = shlex.quote(os.path.join(cloudtak_dir, 'cloudtak-marketplace-plugins', replay_dir))
-                plog(f"       cd {src} && sudo ./install.sh --remove --no-build {ct}")
-            plog("    2. Press CloudTAK Update again.")
-            plog("    3. Open TAK Portal → CloudTAK Marketplace and press Update on Replay (install Replay if it is not listed as installed).")
-            plog("       Replay becomes v2, which supports this CloudTAK.")
+            # _cloudtak_update_failed_note looks for. The steps are one text for the guard and
+            # for the build-failure hint (_cloudtak_replay_v1_steps).
+            for _ln in _cloudtak_replay_v1_steps(cloudtak_dir, replay_dir):
+                plog(_ln)
             if others:
                 plog(f"  Also uninstall {', '.join(others)} in the Marketplace before step 2. Install it again when its author supports this CloudTAK version.")
         else:
@@ -92312,9 +93578,14 @@ def _authentik_apply_official_tunings(plog):
 # its own, after the v10.2.25 LDAP recycle/heal fix and in a later release than the
 # Authentik 2026.8.4 bump, so an LDAP regression points at one change. Gated on a
 # 3-box swap/reconnect/rollback T&E.
+# ops #2483: v1.26.1-p0 → v1.26.2-p0 (PgBouncer 1.26.2 of 2026-12-15, edoburu build of
+# 2026-12-17, amd64+arm64): ten security fixes, CVE-2026-145678 to CVE-2026-145687
+# (SCRAM and auth_query sign-in, double free and use-after-free, SCRAM nonce overflow,
+# StartupMessage read). Same minor line, no new settings, no changed defaults.
+# https://www.pgbouncer.org/changelog.html
 # Existing boxes are moved onto this pin by _ensure_authentik_pgbouncer_image()
 # (the install path only writes it when it first adds the service), in either
-# direction, so re-pinning v1.25.1-p0 is the rollback.
+# direction, so re-pinning the previous tag is the rollback.
 #
 # Note on tag format: edoburu/pgbouncer used unprefixed `1.22.0-p0` style tags
 # through early 2024, then switched to `v1.23.0-p0` style (with `v` prefix)
@@ -92322,7 +93593,7 @@ def _authentik_apply_official_tunings(plog):
 # for that pgbouncer version. Tags MUST be the exact DockerHub tag —
 # `edoburu/pgbouncer:1.25.1` (no `v`, no `-p0`) returns 404. Verified against
 # `https://hub.docker.com/v2/repositories/edoburu/pgbouncer/tags`.
-_AUTHENTIK_PGBOUNCER_IMAGE = 'edoburu/pgbouncer:v1.26.1-p0'
+_AUTHENTIK_PGBOUNCER_IMAGE = 'edoburu/pgbouncer:v1.26.2-p0'
 
 
 def _authentik_pgbouncer_pg_activity_breakdown(timeout_s=6):
@@ -112726,9 +113997,12 @@ def takserver_rotate_intca():
 
             log("")
             log(f"Step 2/7: Creating new Intermediate CA: {new_ca_name}...")
-            run('chown tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh')
-            run(f'grep -qE "^CA_VALIDITY=" /opt/tak/certs/cert-metadata.sh 2>/dev/null && sed -i "s/^CA_VALIDITY=.*/CA_VALIDITY={int_validity_days}/" /opt/tak/certs/cert-metadata.sh || true', check=False)
-            run(f'grep -qE "^INTERMEDIATE_VALIDITY" /opt/tak/certs/cert-metadata.sh 2>/dev/null && sed -i "s/^INTERMEDIATE_VALIDITY.*/INTERMEDIATE_VALIDITY={int_validity_days}/" /opt/tak/certs/cert-metadata.sh || true', check=False)
+            _cert_metadata_native_owner_mode(log)
+            # ops #2610: one plain sed line each (no grep in front, no `|| true`), so a root
+            # console sends it to the link-safe step. A line that is not in the file is
+            # no change, and check=False keeps a failure quiet, as before.
+            run(f"sed -i 's/^CA_VALIDITY=.*/CA_VALIDITY={int(int_validity_days)}/' /opt/tak/certs/cert-metadata.sh", check=False)
+            run(f"sed -i 's/^INTERMEDIATE_VALIDITY.*/INTERMEDIATE_VALIDITY={int(int_validity_days)}/' /opt/tak/certs/cert-metadata.sh", check=False)
             log(f"  New intermediate validity: {int_validity_days} days (capped by root if needed)")
             _patch_cert_metadata_password(cert_pass)
             if not run(f'cd /opt/tak/certs && echo "y" | runuser -u tak -- /opt/tak/certs/makeCert.sh ca "{new_ca_name}" 2>&1'):
@@ -112755,7 +114029,7 @@ def takserver_rotate_intca():
 
             log("")
             log("Step 4/7: Regenerating all client certificates...")
-            run('chown tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh')
+            _cert_metadata_native_owner_mode(log)
             regen_count = 0
             regen_failed = []
             for name in _rotate_client_cert_names(cert_dir, skip=(old_ca_name, new_ca_name)):
@@ -113347,7 +114621,7 @@ def takserver_rotate_rootca():
                     run(f'mv {_le_keep}/{_f} /opt/tak/certs/files/{_f}')
                 if _le_files:
                     run(f'rm -rf {_le_keep}', check=False)
-                run('chown -R -h tak:tak /opt/tak/certs/')
+                run('chown -R -h tak:tak /opt/tak/certs')
             log("✓ Old cert files cleared")
             if _tak_8446_connector_has_le(_read_priv('/opt/tak/CoreConfig.xml')):
                 log("  Kept the Let's Encrypt cert TAK serves on 8446")
@@ -113356,7 +114630,7 @@ def takserver_rotate_rootca():
 
             log("")
             log(f"Step 2/8: Creating new Root CA: {new_root_name}...")
-            run('chown tak:tak /opt/tak/certs/cert-metadata.sh && chmod 500 /opt/tak/certs/cert-metadata.sh')
+            _cert_metadata_native_owner_mode(log)
             _patch_cert_metadata_password(cert_pass)
             if not run(f'cd /opt/tak/certs && echo "{new_root_name}" | runuser -u tak -- /opt/tak/certs/makeRootCa.sh 2>&1'):
                 raise Exception('Failed to create new Root CA')
@@ -114810,6 +116084,11 @@ def upload_takserver_package():
             #
             # arm64 remains container-ONLY, enforced above: .deb and .rpm are still
             # rejected there. This widens amd64; it does not loosen arm64.
+            if _tak_old_hardened_zip(fn):
+                # ops #2435: the 5.7 hardened bundle builds its database image from Iron Bank,
+                # which refuses anonymous pulls. Refuse it now, not at the first build.
+                os.remove(fp)
+                return jsonify({'error': _tak_old_hardened_msg(fn)}), 400
             results['packages'].append({'filename': fn, 'filepath': fp, 'pkg_type': 'docker', 'size_mb': sz})
         elif fn.endswith('.key') or 'gpg' in fn.lower():
             results['gpg_key'] = {'filename': fn, 'filepath': fp, 'size_mb': sz}
@@ -114983,6 +116262,24 @@ def _tak_update_record(kind, pkg, log, status, started, exc=None, running=False,
         os.replace(tmp, TAK_UPDATE_HISTORY)
 
 
+def _tak_update_link_refusal(kind, a, kw):
+    """ops #2639: '' when the update worker of `kind` may install its packages, else the stop
+    line. `a` and `kw` are the worker's arguments (a two-server worker gets the database
+    host as its third argument)."""
+    if 'container' in kind:
+        return ''                  # the packages install in a container, not on this host
+    no = _tak_pkg_link_refusal()
+    if no or 'two-server' not in kind:
+        return no
+    s1 = kw.get('s1_cfg') or (a[2] if len(a) > 2 else None)
+
+    def _on_db_host(cmd):
+        if not isinstance(s1, dict):
+            return False, 'no database host given'
+        return _ssh_probe(s1, cmd, timeout=120)
+    return _tak_pkg_link_refusal(_on_db_host, where='the database host')
+
+
 def _tak_update_job(kind, target, log, status):
     """Thread target for a TAK Server update worker: run it, then record how it ended —
     success, failure, or an exception (recorded, then re-raised)."""
@@ -115025,8 +116322,17 @@ def _tak_update_job(kind, target, log, status):
                             pass
                 stop.wait(15)
         threading.Thread(target=checkpoint, daemon=True).start()
+        started_target = False
         try:
-            target(*a, **kw)
+            # ops #2639: read-only check before the worker changes anything. A refusal is a
+            # failed run with one line in its log; the worker does not start.
+            _link_no = _tak_update_link_refusal(kind, a, kw)
+            if _link_no:
+                log.append(f"[{datetime.now().strftime('%H:%M:%S')}] {_link_no}")
+                status.update({'running': False, 'complete': False, 'error': True})
+            else:
+                started_target = True
+                target(*a, **kw)
         except BaseException as e:
             exc = e
             raise
@@ -115034,8 +116340,9 @@ def _tak_update_job(kind, target, log, status):
             # ops #1530: a TAK Server package puts CoreConfig.example.xml back at its packaged
             # mode (674) with the database password in it. After every update, also a failed
             # one (the package may be on the box already). Before the record is saved, so its
-            # lines are in the saved log.
-            _coreconfig_private_after_tak_change(log.append)
+            # lines are in the saved log. Not after an ops #2639 refusal: that run changed nothing.
+            if started_target:
+                _coreconfig_private_after_tak_change(log.append)
             with ck_lock:
                 stop.set()
             try:
@@ -115304,11 +116611,24 @@ def takserver_security_config_post():
         _write_priv(coreconfig_path, new_content)  # v10.0.5 non-root: broker write (literal `sudo tee` bypassed the broker)
     except Exception as e:
         return jsonify({'error': str(e)[:200]}), 500
-    subprocess.run(_tak_systemctl('restart'), shell=True, capture_output=True, timeout=90)  # v10.0.1: container-aware
+    # ops #2591: the value is saved above, so a slow restart must not turn the answer into an HTTP 500.
+    # `systemctl restart takserver` blocks until the unit has started, and on a slow box (TAK 5.x on
+    # Rocky with SELinux) that takes over 90 s; the old 90 s limit with no try sent TimeoutExpired up to
+    # Flask. 240 s is the limit of the other native TAK restarts (_tak_restart_and_wait, the LDAP
+    # connect) and stays under the gunicorn worker timeout of 300 s in start.sh. If it still runs
+    # long, TAK Server finishes starting on its own: say so, do not call a saved change a failure.
+    restart_pending = False
+    try:
+        subprocess.run(_tak_systemctl('restart'), shell=True, capture_output=True, timeout=240)  # v10.0.1: container-aware
+    except subprocess.TimeoutExpired:
+        restart_pending = True
     capped = (f' ({asked} asked; capped to the {validity_days} days the intermediate CA has left)'
               if validity_days < asked else '')
+    restart_msg = ('TAK Server restart is still in progress. It can take a few minutes on a slow box.'
+                   if restart_pending else 'TAK Server restarted.')
     return jsonify({'success': True, 'validity_days': validity_days, 'cap_days': _tak_issued_validity_cap(),
-                    'message': f'Issued cert validity set to {validity_days} days{capped}. TAK Server restarted.'})
+                    'restart_pending': restart_pending,
+                    'message': f'Issued cert validity set to {validity_days} days{capped}. {restart_msg}'})
 
 
 # ── TAK 5.8 pre-flight (v10.2.0 W2) ─────────────────────────────────────────
@@ -117468,6 +118788,37 @@ def _tak_artifact_version(filename):
         return None
 
 
+_TAK_OLD_HARDENED_ZIP_RE = re.compile(r'^takserver-docker-hardened-5\.7[-.]', re.I)
+
+
+def _tak_old_hardened_zip(filename):
+    """ops #2435: True for the 5.7 hardened bundle (takserver-docker-hardened-5.7-*).
+
+    Its database Dockerfile builds FROM registry1.dso.mil (Iron Bank), which now refuses
+    anonymous pulls (401), so the build stops. The standard 5.7 zip and the 5.8 or later
+    hardened zips use public base images and are not matched."""
+    return bool(_TAK_OLD_HARDENED_ZIP_RE.match(os.path.basename(str(filename or ''))))
+
+
+def _tak_old_hardened_msg(filename):
+    """Plain-words refusal for the 5.7 hardened bundle."""
+    return (f"{os.path.basename(str(filename or ''))} is the 5.7 hardened bundle. Its database image comes "
+            "from Iron Bank (registry1.dso.mil), which no longer lets this server pull it, so the install "
+            "would stop at the first build. Use the standard 5.7 zip (takserver-docker-5.7-RELEASE-NN.zip) "
+            "or the 5.8 or later hardened zip (takserver-docker-hardened-5.8-RELEASE-NN.zip) from tak.gov.")
+
+
+def _tak_usable_docker_zips(names):
+    """ops #2435: drop the 5.7 hardened zips from a list of takserver-docker zip names.
+    Returns (kept, message). `message` is the refusal text when NOTHING usable is left but a
+    5.7 hardened zip was there; otherwise None."""
+    kept = [f for f in names if not _tak_old_hardened_zip(f)]
+    dropped = [f for f in names if _tak_old_hardened_zip(f)]
+    if not kept and dropped:
+        return kept, _tak_old_hardened_msg(dropped[0])
+    return kept, None
+
+
 def _tak_msg_for_release(text, label):
     """10.5.0 T5: the 5.8 routes now also carry a 5.9 package (5.7 on PostgreSQL 15 goes to 5.9 through the
     same guided upgrade). Their messages name "5.8"; for another release the same message names that
@@ -118039,6 +119390,9 @@ def takserver_update():
             return jsonify({'error': 'Update already in progress'}), 409
         _zips = [f for f in os.listdir(UPLOAD_DIR)
                  if f.lower().endswith('.zip') and 'docker' in f.lower()]
+        _zips, _old_msg = _tak_usable_docker_zips(_zips)      # ops #2435
+        if _old_msg and not _resume58:
+            return jsonify({'error': _old_msg}), 400
         if not _zips and not _resume58:
             return jsonify({'error': _tak_msg_for_release('Container 5.8 upgrade: upload the takserver-docker '
                                                           'hardened .zip bundle.', _lbl58)}), 400
@@ -118134,6 +119488,9 @@ def takserver_update():
         if upgrade_status['running']:
             return jsonify({'error': 'Update already in progress'}), 409
         _zips = [f for f in os.listdir(UPLOAD_DIR) if f.lower().endswith('.zip') and 'docker' in f.lower()]
+        _zips, _old_msg = _tak_usable_docker_zips(_zips)      # ops #2435
+        if _old_msg:
+            return jsonify({'error': _old_msg}), 400
         if not _zips:
             return jsonify({'error': 'Container upgrade: upload the new takserver-docker-*.zip bundle (not a .deb).'}), 400
         _zip = os.path.join(UPLOAD_DIR, sorted(_zips, key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)))[-1])
@@ -118641,6 +119998,32 @@ def _validate_snapshot_label(label):
     if snap_real == base_real:
         return False, 'invalid label'
     return True, label
+
+
+def _registered_snapshot_label(wanted):
+    """ops #2610: the label of the console's own snapshot entry (settings 'tak_snapshots')
+    that equals `wanted`, or None.
+
+    The returned string comes from the snapshot list, not from the caller, so a route can
+    pass it to a command without the request value in it (allow-list, CodeQL
+    py/command-line-injection). The stored label must also pass _validate_snapshot_label
+    (labels were typed by an operator when the snapshot was made)."""
+    if not wanted or not isinstance(wanted, str):
+        return None
+    try:
+        snaps = load_settings().get('tak_snapshots') or []
+    except Exception:
+        return None
+    for sn in snaps:
+        if not isinstance(sn, dict):
+            continue
+        stored = sn.get('label')
+        if not isinstance(stored, str) or stored != wanted:
+            continue
+        ok, checked = _validate_snapshot_label(stored)
+        if ok:
+            return checked
+    return None
 
 
 # v10.2.3: how long a snapshot's pg_dump may wait for its table locks before it gives
@@ -121503,6 +122886,12 @@ def takserver_snapshot_download_api(label):
     if denied:
         audit('tak_snapshot_download_refused', f'label={safe_label}')
         return denied
+    # ops #2610 (CodeQL py/command-line-injection): every command below takes the
+    # snapshot name from the console's own snapshot list, never from the URL. The URL
+    # value only picks the entry; a name that is not in the list is "not found".
+    safe_label = _registered_snapshot_label(safe_label)
+    if safe_label is None:
+        return jsonify({'error': 'Snapshot not found'}), 404
     snap_path = os.path.join(SNAPSHOT_DIR, safe_label)
     if not os.path.isdir(snap_path):
         return jsonify({'error': 'Snapshot not found'}), 404
@@ -121535,12 +122924,19 @@ def takserver_snapshot_download_api(label):
         except Exception as e:
             try: subprocess.run(_sudo_wrap(['rm', '-rf', staging]), capture_output=True, timeout=60)
             except Exception: pass
-            return jsonify({'error': f'Could not stage snapshot for download: {str(e)[:200]}'}), 500
+            # ops #2610 (CodeQL py/stack-trace-exposure): the error detail goes to the
+            # console log, not to the browser.
+            print(f'[snapshot-download] staging {safe_label} failed: {type(e).__name__}: {e}',
+                  flush=True)
+            return jsonify({'error': 'Could not stage snapshot for download. '
+                                     'See the console log for the reason.'}), 500
 
     def _stream():
-        # Stream tar directly from disk — no in-memory buffering
+        # Stream tar directly from disk — no in-memory buffering.
+        # ops #2610: '--' ends the options, so a snapshot named '-I...' is a folder name to
+        # tar, never an option (the label rule allows a leading '-').
         proc = subprocess.Popen(
-            ['tar', '-czf', '-', '-C', src_dir, safe_label],
+            ['tar', '-czf', '-', '-C', src_dir, '--', safe_label],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
@@ -124887,6 +126283,9 @@ def deploy_takserver():
             _method = 'container'
     if _method == 'container':
         zips = [f for f in os.listdir(UPLOAD_DIR) if f.lower().endswith('.zip') and 'docker' in f.lower()]
+        zips, _old_msg = _tak_usable_docker_zips(zips)        # ops #2435
+        if _old_msg:
+            return jsonify({'error': _old_msg}), 400
         if not zips:
             return jsonify({'error': 'No takserver-docker .zip found. Upload the official takserver-docker-*.zip bundle (container deploy — required on arm64).'}), 400
         selected_zip = sorted(zips)[-1]
@@ -125079,10 +126478,18 @@ def run_cmd(cmd, desc=None, check=True, quiet=False, log=None, input=None):
             _tak_reap_aux_jvms(_step)
             cmd = 'systemctl start takserver'
             _tak_cmd = ''
+        if os.getuid() == 0:
+            # ops #2605: a root console has no broker shim in front of a shell line. A plain
+            # cp, mv, rm, mkdir, rmdir or install below /opt/tak takes the link-safe step.
+            cmd = _tak_file_line(cmd)
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=600,
                            env=_broker_shim_env(), input=input)
         if _tak_cmd == 'systemctl stop takserver':
             _tak_reap_aux_jvms(_step)
+        if not check and r.returncode == 126 and 'is a symbolic link' in (r.stderr or ''):
+            # ops #2605: a file step that was refused for a link says so, also where a
+            # failure is not an error for the caller (with check, the lines below print it).
+            sink.append(f"  ✗ {r.stderr.strip().splitlines()[-1]}")
         if not quiet and r.stdout.strip():
             for line in r.stdout.strip().split('\n'):
                 if 'NEEDRESTART' not in line:
@@ -125108,6 +126515,15 @@ def run_cmd(cmd, desc=None, check=True, quiet=False, log=None, input=None):
     except Exception as e:
         _step(f"✗ {str(e)}")
         return False
+
+def _seed_coreconfig_from_example():
+    """TAK Server deploy: make CoreConfig.xml from CoreConfig.example.xml when there is
+    none. ops #2605: the test is done here and the copy is one plain command, so a
+    root console sends it to the link-safe step (_tak_file_line)."""
+    log_step("Seeding CoreConfig.xml from example...")
+    if not os.path.isfile('/opt/tak/CoreConfig.xml'):
+        run_cmd('cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', check=False)
+
 
 def wait_for_package_lock():
     """Wait for unattended-upgrades to finish (common on fresh VPS).
@@ -126116,20 +127532,46 @@ def _tak_bundle_repair_exec_bits(root, log=None):
     meant to be runnable, and chmod +x on an already-executable file is a no-op.
     Shared by the fresh container deploy and the container upgrade — the upgrade
     unpacks the same bundle and would otherwise hit the same exit 126.
+
+    ops #2610: the account that runs TAK Server owns names in this folder, so a name
+    that is a link is not followed (a link can point at any file on the box). Each file
+    is opened in its own folder with no link followed, and the mode is set on that open
+    file. A file with a second hard link is left alone where the kernel does not guard
+    hard links.
     """
     fixed = 0
-    for _root, _dirs, _files in os.walk(root):
-        for _f in _files:
-            if not _f.endswith('.sh'):
-                continue
-            _fp = os.path.join(_root, _f)
-            try:
-                _m = os.stat(_fp).st_mode
-                if not (_m & 0o111):
-                    os.chmod(_fp, _m | 0o755 & 0o7777)
-                    fixed += 1
-            except OSError:
-                pass
+    try:
+        with open('/proc/sys/fs/protected_hardlinks') as _pf:
+            _links_guarded = _pf.read().strip() == '1'
+    except OSError:
+        _links_guarded = False
+    _flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        # The bundle folder itself can be a link the operator made (a bigger disk): the
+        # walk starts at the folder it points at. No link below it is followed.
+        for _root, _dirs, _files, _dfd in os.fwalk(os.path.realpath(root)):
+            for _f in _files:
+                if not _f.endswith('.sh'):
+                    continue
+                try:
+                    _fd = os.open(_f, _flags, dir_fd=_dfd)
+                except OSError:
+                    continue                     # a link, or gone
+                try:
+                    _st = os.fstat(_fd)
+                    if (_st.st_mode & 0o170000) != 0o100000:
+                        continue                 # not a regular file
+                    if _st.st_nlink > 1 and not _links_guarded:
+                        continue
+                    if not (_st.st_mode & 0o111):
+                        os.fchmod(_fd, (_st.st_mode & 0o7777) | 0o755)
+                        fixed += 1
+                except OSError:
+                    pass
+                finally:
+                    os.close(_fd)
+    except OSError:
+        pass                                     # no such folder: nothing to repair
     if fixed and log:
         log(f"  repaired {fixed} bundle script(s) shipped without the execute bit "
             f"(upstream packaging issue — the DB container entrypoint is one of them)")
@@ -126380,7 +127822,7 @@ def _deploy_takserver_container(config):
             _sdb = load_settings(); _sdb['tak_db_password'] = db_pass; save_settings(_sdb)
         except Exception:
             pass
-        run_cmd('[ -f /opt/tak/CoreConfig.xml ] || cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', "Seeding CoreConfig.xml from example...", check=False)
+        _seed_coreconfig_from_example()
         # ops #1530: the sed program holds the password, so it goes to sed on stdin; on the
         # command line every local account could read it in `ps`.
         run_cmd("sed -i -f /dev/stdin /opt/tak/CoreConfig.xml /opt/tak/CoreConfig.example.xml",
@@ -126492,7 +127934,8 @@ def _deploy_takserver_container(config):
         # 1000 when the container cannot be asked, which is the historical behaviour.
         _mu, _mg = _tak_container_ids()
         if _mu is not None:
-            run_cmd(f'chown -R -h {_mu}:{_mg} /opt/tak/certs 2>/dev/null; true', check=False)
+            # ops #2610: one plain line, so a root console sends it to the link-safe step
+            run_cmd(f'chown -R -h {_mu}:{_mg} /opt/tak/certs', check=False, quiet=True)
         else:
             log_step("  ⚠ Could not read the TAK container's user id: certificate folder owner left as it is")
         # v10.0.1/v10.0.5 (ARM container): generate certs in a ONE-SHOT `docker run` container
@@ -126593,7 +128036,7 @@ def _deploy_takserver_container(config):
         # ── Step 8/9: Re-run takserver WITH host ports (two-phase) ──────────
         log_step(""); log_step("━━━ Step 8/9: Final TAK Server run (publishing ports) ━━━")
         run_cmd(f'docker rm -f {TAK_CONTAINER} 2>/dev/null; true', check=False)
-        run_cmd('rm -f /opt/tak/CoreConfig.xml.backup 2>/dev/null; true', check=False)
+        run_cmd('rm -f /opt/tak/CoreConfig.xml.backup', check=False, quiet=True)   # ops #2605: plain line
         run_cmd(
             f'docker run -v {shlex.quote(tak_dir)}:/opt/tak:z --restart=always '
             f'-p 8089:8089 -p 8443:8443 -p 8446:8446 '
@@ -126898,6 +128341,13 @@ def run_takserver_deploy(config):
         log_step("=" * 50); log_step("TAK Server Deployment Starting"); log_step("=" * 50)
         pkg = config['package_path']; pkg_name = os.path.basename(pkg)
 
+        # ops #2639: a redeploy meets the folder an earlier install left. Read-only check
+        # before the first step; a first install has no folder and passes.
+        _link_no = _tak_pkg_link_refusal()
+        if _link_no:
+            log_step(_link_no)
+            deploy_status.update({'error': True, 'running': False}); return
+
         wait_for_package_lock()
         if deploy_status.get('cancelled'): return
 
@@ -127143,8 +128593,9 @@ def run_takserver_deploy(config):
             # CoreConfig.xml; the rpm does not). Seed it so the SHARED Step 8 CoreConfig
             # seds have a file to edit — without this Step 8 fails "CoreConfig.xml not
             # found" on every rpm box. Mirrors the container deploy's seed (line ~53493).
-            run_cmd('[ -f /opt/tak/CoreConfig.xml ] || cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', "Seeding CoreConfig.xml from example...", check=False)
-            run_cmd('chown tak:tak /opt/tak/CoreConfig.xml 2>/dev/null; true', check=False, quiet=True)
+            _seed_coreconfig_from_example()
+            # ops #2610: one plain line, so a root console sends it to the link-safe step
+            run_cmd('chown -h tak:tak /opt/tak/CoreConfig.xml', check=False, quiet=True)
             log_step("✓ TAK Server installed")
         else:
             settings = load_settings()
@@ -127409,14 +128860,14 @@ def run_takserver_deploy(config):
                             lines[i] = f'{indent}{var}="{safe}"\n'
                         break
             _write_priv(cm_path, ''.join(lines), perm=0o600)
-            run_cmd('chown tak:tak /opt/tak/certs/cert-metadata.sh /opt/tak/certs/cert-metadata.sh.original', check=False)
+            run_cmd('chown -h tak:tak /opt/tak/certs/cert-metadata.sh /opt/tak/certs/cert-metadata.sh.original', check=False)
             log_step(f"  Intermediate CA validity: {int_validity_days} days (issued cert defaults to same)")
         except Exception as _e:
             log_step(f"  ✗ cert-metadata.sh patch failed: {_e}")
 
         _patch_openssl_string_mask(log_step)
 
-        run_cmd('chown -R -h tak:tak /opt/tak/certs/')
+        run_cmd('chown -R -h tak:tak /opt/tak/certs')
         # v10.0.5 non-root: cert gen runs AS the `tak` service user. Pre-non-root
         # this was `sudo -u tak ./makeCert.sh` (a shell pipe). The non-root console
         # has no sudo, so route `runuser -u tak -- <script>` through the broker
@@ -127619,7 +129070,7 @@ def run_takserver_deploy(config):
                             db_pass_xml = html.escape(db_pass, quote=True)
                             cc = re.sub(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + db_pass_xml + m.group(2), cc)
                         cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: stamp ssl attrs on the split link
-                        subprocess.run(_sudo_wrap(['tee', '/opt/tak/CoreConfig.xml']), input=cc, capture_output=True, text=True, timeout=5)
+                        _write_priv('/opt/tak/CoreConfig.xml', cc)
                         log_step(f"✓ JDBC URL and password set for {db_host}:{db_port}")
                     else:
                         log_step(f"✓ JDBC URL already points to {db_host}")
@@ -144845,6 +146296,21 @@ def _mediamtx_unit_text_as(txt, user, editor=False):
     return new
 
 
+def _mediamtx_wait_editor_patched(port=5080, timeout=40):
+    """ops #2623: True once the web editor listens on 127.0.0.1:`port`. Its start-up patches
+    (they may rewrite mediamtx.yml) all run before it listens, so after this MediaMTX can
+    read a finished file. False on timeout; the caller starts MediaMTX anyway."""
+    import socket
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=1):
+                return True
+        except OSError:
+            time.sleep(1)
+    return False
+
+
 def _mediamtx_hand_over_files(user, plog=None):
     """Give MediaMTX's files to `user` (`mediamtx`, or takwerx when rolling back).
 
@@ -148499,7 +149965,7 @@ def _post_update_auto_deploy():
                         _container_readable(_cm)
                         print("Post-update: cert-metadata.sh ownership/mode re-asserted (group 0, 640 — container)")
                     else:
-                        subprocess.run(_sudo_wrap(['chown', 'tak:tak', _cm]), capture_output=True, timeout=10)
+                        subprocess.run(_sudo_wrap(['chown', '-h', 'tak:tak', _cm]), capture_output=True, timeout=10)
                         _chmod_priv(_cm, 0o600)
                         print("Post-update: cert-metadata.sh ownership/mode re-asserted (tak:tak 600)")
                     # Validate that cert-metadata.sh defines a non-empty DIR (what makeCert.sh
