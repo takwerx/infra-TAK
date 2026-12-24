@@ -3620,6 +3620,18 @@ _TAK_CERT_SCRIPTS = ('/opt/tak/certs/makeRootCa.sh', '/opt/tak/certs/makeCert.sh
 # console never passes anything else, so nothing else is allowed (not `java` in general).
 _FEDHUB_ADMIN_CERT_ARGV = ('java', '-jar', '/opt/tak/federation-hub/jars/federation-hub-manager.jar',
                            '/opt/tak/federation-hub/certs/files/webadmin-fed.pem')
+# ops #2522: the 8446 keystore is in a folder of the `tak` account, so that account writes it
+# (never root in a folder another account owns). Exactly one shape: `sh -c` with this fixed
+# text, the keystore on stdin, and this one target name. The text makes a new 0600 file next
+# to the keystore and renames it in. app.py holds the same text (a test keeps them equal).
+# `tak` may already run `keytool` here, which writes keystores of its own: this hands the
+# caller nothing new.
+LE_JKS = '/opt/tak/certs/files/takserver-le.jks'
+LE_JKS_WRITE_SH = '''umask 077
+new=$(mktemp "${1%/*}/.takserver-le.jks.XXXXXXXX") || exit 1
+if cat > "$new" && mv -fT "$new" "$1"; then exit 0; fi
+rm -f "$new"
+exit 1'''
 # Postgres admin tooling run AS the postgres OS user (peer-auth) — the non-root
 # console has no `sudo -u postgres`, so TAK Server DB ops (health probes, vacuum/
 # reindex, db size/stats, snapshot pg_dump, rollback pg_restore, purge drop) route
@@ -3716,6 +3728,8 @@ def _check_runuser(argv):
     target, cmd = argv[2], argv[4]
     if target == 'tak':
         if cmd in _TAK_CERT_SCRIPTS or os.path.basename(cmd) == 'keytool':
+            return
+        if argv[4:] == ['sh', '-c', LE_JKS_WRITE_SH, 'sh', LE_JKS]:
             return
         # ops #2645: the Federation Hub admin-certificate step. Exactly one argv, nothing else:
         # `java` is NOT allowed as tak in general (Security, ops #2636). The jar and the one

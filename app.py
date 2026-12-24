@@ -53082,10 +53082,10 @@ def _tak_8446_webtak_on():
 def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=True):
     """v10.0.1 — container variant of install_le_cert_on_8446. Same outcome (wire
     the Caddy LE / custom cert onto TAK's 8446 enrollment connector so clients
-    trust it), adapted for the Docker TAK path: openssl on the host writes the p12
-    to the SHARED /opt/tak mount, keytool runs via `docker exec` (no Java on the
-    host), ownership is the container uid (1000), and lifecycle uses `docker` not
-    systemctl. Mirrors the live-validated sequence. Returns True on success."""
+    trust it), adapted for the Docker TAK path: openssl on the host makes the p12
+    in a folder of the console's own, keytool runs via `docker exec` (no Java on the
+    host) and takes the p12 on stdin, the container's own account writes the
+    keystore, and lifecycle uses `docker` not systemctl. Returns True on success."""
     import re, shutil, time as _t
     s = load_settings()
     cert_pass = _get_tak_cert_password(s)
@@ -53109,12 +53109,9 @@ def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=Tru
         log_fn(f"  ⚠ {cert_label} cert not readable at {cert_dir} — skipping 8446 cert wire-up")
         return False
     log_fn(f"  ✓ {cert_label} cert files found for {takserver_host}")
-    p12 = '/opt/tak/certs/files/takserver-le.p12'
-    jks = '/opt/tak/certs/files/takserver-le.jks'
-    # Step A: cert → PKCS12. v10.0.5 non-root: takwerx can't write into tak-owned
-    # /opt/tak/certs/files, so write the p12 to a host-writable /tmp path, then broker-cp it
-    # onto the shared mount where the container's keytool (Step B) reads it. (Raw -out into
-    # /opt/tak EPERM'd with an empty error -> "PKCS12 conversion failed" -> no 8446 LE cert.)
+    jks = LE_JKS
+    # Step A: cert → PKCS12, in a folder of the console's own. The container's keytool gets
+    # it on stdin in Step B; it is never a file in the shared /opt/tak/certs/files.
     # Per-run console-owned dir, not a fixed /tmp name: the root-run renewal script leaves a
     # root-owned 0600 /tmp/takserver-le.p12 behind, which takwerx cannot overwrite (nuc
     # 2026-11-02: "PKCS12 conversion failed:" every minute, 8446 never got the LE cert).
@@ -53128,49 +53125,30 @@ def _install_le_cert_on_8446_container(takserver_host, log_fn, wait_for_cert=Tru
     if r.returncode != 0:
         log_fn(f"  ⚠ PKCS12 conversion failed: {(r.stdout or r.stderr).strip()[:200]}")
         shutil.rmtree(_tmp_dir, ignore_errors=True); return False
-    subprocess.run(_sudo_wrap(['cp', _tmp_p12, p12]), capture_output=True)
-    # The hardened 5.8 images run as tak:0, NOT root, so a root-owned 0600 p12 is
-    # unreadable by the keytool in Step B:
-    #   keytool error: java.io.FileNotFoundException: takserver-le.p12 (Permission denied)
-    # and the deploy silently falls back to the self-signed cert on 8446 - the port
-    # ATAK ENROLLS against. Measured on a fresh hardened container deploy, dev-4
-    # 2026-09-03: 8446 served CN=INT-CA-01 instead of the ACME cert.
-    # _container_own_tree() cannot cover this file: it runs during the deploy, and this
-    # cert is installed afterwards. The ownership is set from the container's real ids
-    # just below, which supersedes the group-0 model this lane originally used.
+    try:
+        with open(_tmp_p12, 'rb') as _f:
+            _p12_bytes = _f.read()
+    except OSError as _e:
+        log_fn(f"  ⚠ PKCS12 not readable: {_e}")
+        shutil.rmtree(_tmp_dir, ignore_errors=True); return False
     shutil.rmtree(_tmp_dir, ignore_errors=True)
-    # Step B: PKCS12 → JKS via docker exec (the container has Java/keytool; host arm64 does not)
-    # The container must be able to READ the p12, so set ownership from the container's real
-    # uid FIRST — 1000 is only correct for the stock image; the hardened one runs as 1001.
-    _tuid, _tgid = _tak_container_ids()
-    if _tuid is None:
-        # ops #839: not told the container's ids, so no guess: the file keeps its owner.
-        log_fn("  ⚠ Could not read the TAK container's user id: leaving the owner of takserver-le.p12 as it is")
-    else:
-        subprocess.run(_sudo_wrap(['chown', '-h', f'{_tuid}:{_tgid}', p12]), capture_output=True)
-    subprocess.run(_sudo_wrap(['chmod', '0640', p12]), capture_output=True)
-    # Import into a TEMP keystore and swap it in only on success. Never delete the live one
-    # first: CoreConfig's 8446 connector references it, so a failed import used to leave TAK
-    # with no keystore and its whole API refusing to start at the next restart.
-    # ops #1530: the password goes in on stdin and keytool takes it from a variable of the
-    # shell inside the TAK context (-storepass:env). On the command line every local account
+    # Step B: PKCS12 → JKS in the container (it has Java/keytool; host arm64 does not).
+    # ops #2522: the container's own account does every file step in the shared folder
+    # (LE_JKS_IN_CONTAINER_SH): it takes the PKCS12 on stdin, builds the keystore in a private
+    # folder and renames it in. No file is made, copied, chowned or chmodded there from the
+    # host, so the ids of the container account are not needed (stock image 1000, hardened
+    # image 1001: both own what they make). A failed import leaves the live keystore in place:
+    # CoreConfig's 8446 connector references it, and without it TAK's whole API does not start.
+    # ops #1530: the password is the first line of stdin and keytool takes it from a variable
+    # of the shell in the container (-storepass:env). On the command line every local account
     # could read it in `ps`.
     r = subprocess.run(
-        _tak_exec('cd /opt/tak/certs/files && rm -f takserver-le.jks.new && '
-                  'IFS= read -r INFRATAK_KT_PASS && export INFRATAK_KT_PASS && '
-                  'keytool -importkeystore -srcstorepass:env INFRATAK_KT_PASS '
-                  '-deststorepass:env INFRATAK_KT_PASS -destkeystore takserver-le.jks.new '
-                  '-srckeystore takserver-le.p12 -srcstoretype pkcs12 -noprompt && '
-                  'mv -f takserver-le.jks.new takserver-le.jks', stdin=True) + ' 2>&1',
-        shell=True, capture_output=True, text=True, input=(cert_pass or '') + '\n')
+        _tak_exec(f'IFS= read -r {LE_RENEW_PASS_ENV} || exit 1\nexport {LE_RENEW_PASS_ENV}\n'
+                  + LE_JKS_IN_CONTAINER_SH, stdin=True) + ' 2>&1',
+        shell=True, capture_output=True, input=(cert_pass or '').encode() + b'\n' + _p12_bytes)
     if r.returncode != 0:
-        log_fn(f"  ⚠ JKS conversion failed (existing keystore left intact): "
-               f"{(r.stderr or r.stdout).strip()[:200]}"); return False
-    subprocess.run(_sudo_wrap(['chown', '-h', f'{_tuid}:{_tgid}', jks, p12]))
-    # 0640, not whatever keytool left. The JKS holds the server's TLS private key and
-    # used to land 0644 — world-readable on the host, on a box that may hold CJI. The
-    # p12 is already moded above; this is the same treatment for the keystore itself.
-    subprocess.run(_sudo_wrap(['chmod', '640', jks, p12]), capture_output=True)
+        _out = (r.stderr or r.stdout or b'').decode('utf-8', 'replace').strip()[:200]
+        log_fn(f"  ⚠ JKS conversion failed (existing keystore left intact): {_out}"); return False
     log_fn("  ✓ JKS installed to /opt/tak/certs/files/takserver-le.jks")
     # Step C: patch CoreConfig 8446 connector → LetsEncrypt keystore (host-side via symlink).
     # TAK-in-container preserves CoreConfig across docker restart (verified), so no stop-first.
@@ -53205,7 +53183,6 @@ set -euo pipefail
 TAK_DOMAIN={shlex.quote(takserver_host)}
 CERT_CRT={shlex.quote(cert_crt)}
 CERT_KEY={shlex.quote(cert_key)}
-P12={p12}
 JKS={jks}
 LOG=/var/log/takserver-cert-renewal.log
 # ops #1530: the keystore password reaches keytool and openssl through the environment
@@ -53213,32 +53190,12 @@ LOG=/var/log/takserver-cert-renewal.log
 # every local account can read in `ps`.
 export {LE_RENEW_PASS_ENV}={shlex.quote(cert_pass)}
 log(){{ echo "[$(date -Is)] $*" | tee -a "$LOG"; }}
-{_le_renew_file_step_sh()}
 [ -f "$CERT_CRT" ] && [ -f "$CERT_KEY" ] || {{ log "ERROR: Caddy cert files not found for $TAK_DOMAIN"; exit 1; }}
 CADDY_FP=$(openssl x509 -in "$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
 TAK_FP=$(docker exec -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} keytool -list -rfc -keystore "$JKS" -storepass:env {LE_RENEW_PASS_ENV} 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)
 [ -n "$TAK_FP" ] && [ "$TAK_FP" = "$CADDY_FP" ] && {{ log "TAK keystore already current."; exit 0; }}
 log "Refreshing TAK keystore from Caddy's current cert..."
-# ops #2605: the p12 is made in a work folder of this script, then tak_file_step puts it
-# at its name with the owner and mode the container needs.
-TAK_LE_WORK=$(mktemp -d /tmp/le8446-renew-XXXXXX)
-trap 'rm -rf "$TAK_LE_WORK"' EXIT
-openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$TAK_LE_WORK/takserver-le.p12" -name "$TAK_DOMAIN" -password env:{LE_RENEW_PASS_ENV}
-# The container must be able to READ the p12 before keytool runs, so set ownership FIRST and
-# take the uid/gid from the container rather than assuming 1000. The hardened TAK image runs as
-# uid 1001 (tak:0); a hardcoded 1000 left the p12 at mode 0640 owned by a uid the container is
-# not, and keytool died with "takserver-le.p12 (Permission denied)".
-TAK_UID=$(docker exec {TAK_CONTAINER} id -u 2>/dev/null || echo 1000)
-TAK_GID=$(docker exec {TAK_CONTAINER} id -g 2>/dev/null || echo 0)
-tak_file_step install "$TAK_LE_WORK/takserver-le.p12" "$P12" "$TAK_UID:$TAK_GID" 0640
-# Import into a TEMP keystore and swap it in only on success. NEVER delete the live keystore
-# first: CoreConfig's 8446 connector references takserver-le.jks, so when the import failed the
-# box was left with no keystore at all and TAK's entire API refused to start at the next restart
-# ("APPLICATION FAILED TO START / connector ... port 8446 failed to start"). set -e means a
-# failed import exits here with the working keystore still in place and TAK untouched.
-docker exec -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} bash -c "cd /opt/tak/certs/files && rm -f takserver-le.jks.new && keytool -importkeystore -srcstorepass:env {LE_RENEW_PASS_ENV} -deststorepass:env {LE_RENEW_PASS_ENV} -destkeystore takserver-le.jks.new -srckeystore takserver-le.p12 -srcstoretype pkcs12 -noprompt && mv -f takserver-le.jks.new takserver-le.jks"
-tak_file_step own "$JKS" "$TAK_UID:$TAK_GID" 0640
-docker restart {TAK_CONTAINER}
+{_le_renew_container_tail()}docker restart {TAK_CONTAINER}
 log "TAK keystore refreshed and container restarted."
 '''
     try:
@@ -53275,6 +53232,51 @@ LE_RENEW_UNIT = '/etc/systemd/system/takserver-cert-renewal.service'
 LE_RENEW_PASS_ENV = 'INFRATAK_STOREPASS'
 # One word as shlex.quote() writes it: bare safe characters, or '...' pieces joined by "'".
 _LE_RENEW_TOK = r"""(?:'[^']*'|"'"|[A-Za-z0-9_@%+=:,./-])+"""
+
+# ops #2522: who writes the 8446 keystore. /opt/tak/certs/files belongs to the TAK Server
+# account, so that account does every file step there: a new 0600 file next to the keystore,
+# then one rename. Root (the daily job, the broker) builds the keystore in a folder of its
+# own and gives the bytes on stdin. Root does no rm, mv, cp, chown or chmod in that folder.
+LE_JKS = '/opt/tak/certs/files/takserver-le.jks'
+# Native install: the text the `tak` account runs, with the keystore on stdin and LE_JKS as
+# $1. The broker holds the same text (LE_JKS_WRITE_SH there): `runuser -u tak -- sh -c <this>
+# sh <LE_JKS>` is the one `sh` command it runs as `tak`. No single quote in it (the daily
+# script puts it in '...').
+LE_JKS_WRITE_SH = '''umask 077
+new=$(mktemp "${1%/*}/.takserver-le.jks.XXXXXXXX") || exit 1
+if cat > "$new" && mv -fT "$new" "$1"; then exit 0; fi
+rm -f "$new"
+exit 1'''
+# The lines of the native daily script that give the new keystore to TAK Server. `setsid`:
+# the `tak` process gets no terminal. A failure stops the script before the restart, so the
+# old keystore stays in use.
+LE_RENEW_NATIVE_WRITE = (
+    '# The TAK Server account writes the keystore in its own folder (a new file, then one\n'
+    '# rename). Root only gives it the bytes.\n'
+    "if ! setsid -w runuser -u tak -- sh -c '" + LE_JKS_WRITE_SH + "' sh " + LE_JKS
+    + ' < "$WORK/takserver-le.jks"; then\n'
+    '  log "ERROR: the new keystore was not written. The old keystore stays in use."\n'
+    '  exit 1\n'
+    'fi\n')
+# TAK Server in Docker: the text the container's own account runs in the container, with the
+# PKCS12 on stdin and the password in LE_RENEW_PASS_ENV. It builds the keystore in a private
+# folder next to the target and renames it in; the PKCS12 is not kept. No single quote in it.
+LE_JKS_IN_CONTAINER_SH = f'''umask 077
+cd /opt/tak/certs/files || exit 1
+d=$(mktemp -d .takserver-le.XXXXXXXX) || exit 1
+if cat > "$d/le.p12" &&
+   keytool -importkeystore -srcstorepass:env {LE_RENEW_PASS_ENV} -deststorepass:env {LE_RENEW_PASS_ENV} -destkeystore "$d/le.jks" -srckeystore "$d/le.p12" -srcstoretype pkcs12 -noprompt &&
+   mv -fT "$d/le.jks" takserver-le.jks; then
+  rc=0
+  rm -f takserver-le.p12 takserver-le.jks.new
+else
+  rc=1
+fi
+rm -rf "$d"
+exit $rc'''
+# Every Docker daily script we write from here on has this word (see
+# _startup_heal_missing_le_keystore).
+LE_RENEW_CONTAINER_MARK = 'mktemp -d .takserver-le.'
 
 
 def _le_renew_text_pass_from_env(src):
@@ -53316,7 +53318,9 @@ def _startup_le_renewal_pass_off_argv():
     not on a command line. This boot path does not regenerate the script (that needs the
     certificate paths), so it edits the installed text with _le_renew_text_pass_from_env and
     checks the copy. Idempotent and non-fatal: on any doubt the script stays as it is."""
-    path = LE_RENEW_SCRIPT if os.path.exists(LE_RENEW_SCRIPT) else LE_RENEW_SCRIPT_OLD
+    # Only the root-only path. A script still at the old path is moved first
+    # (_startup_move_le_renewal_script); root does not write in /opt/tak here.
+    path = LE_RENEW_SCRIPT
     try:
         if not os.path.exists(path):
             return
@@ -53324,11 +53328,7 @@ def _startup_le_renewal_pass_off_argv():
         out = _le_renew_text_pass_from_env(src)
         if out == src:
             return
-        if path == LE_RENEW_SCRIPT:
-            _le_renew_write(out)
-        else:
-            _write_priv(path, out)
-            subprocess.run(_sudo_wrap(['chmod', '+x', path]), capture_output=True)
+        _le_renew_write(out)
         if (_read_priv(path) or '') != out:
             print('Startup migration: ⚠ LE renewal script: the password change did not verify', flush=True)
             return
@@ -53338,199 +53338,135 @@ def _startup_le_renewal_pass_off_argv():
         print(f'Startup migration: LE renewal password change error (non-fatal): {_e}', flush=True)
 
 
-# ops #2605: the file steps of the daily renewal script on names below the TAK Server
-# folder. The script runs from a systemd timer with no console, so it holds the step itself.
-# The step opens each folder of the path by name from the folder above it and never through
-# a symbolic link; a link at the name or at a folder of the path stops the script with an
-# error in its log, and nothing is changed. No single quote in this text: the script holds
-# it inside one.
-_LE_RENEW_FILE_STEP_PY = r"""
-import os, stat, sys
-ROOT = "@ROOT@"
-def stop(text, code=3):
-    sys.stderr.write("ERROR: " + text + "\n")
-    sys.exit(code)
-def folder_of(path):
-    if not path.startswith(ROOT + "/"):
-        stop(path + " is not below " + ROOT + "; not changed")
-    names = path[len(ROOT) + 1:].split("/")
-    if "" in names or "." in names or ".." in names:
-        stop(path + " is not a plain path; not changed")
-    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
-    at = ROOT
-    for name in names[:-1]:
-        at = at + "/" + name
-        if stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
-            stop(at + " is a symbolic link; not changed")
-        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-    return fd, names[-1]
-def plain_file(fd, name, path, one_name):
-    try:
-        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    if stat.S_ISLNK(st.st_mode):
-        stop(path + " is a symbolic link; not changed")
-    if not stat.S_ISREG(st.st_mode):
-        stop(path + " is not a plain file; not changed")
-    if one_name and st.st_nlink != 1:
-        stop(path + " has a second name; not changed")
-    return st
-def ids(owner):
-    user, group = owner.split(":")
-    if not user.isdigit():
-        import pwd
-        user = pwd.getpwnam(user).pw_uid
-    if not group.isdigit():
-        import grp
-        group = grp.getgrnam(group).gr_gid
-    return int(user), int(group)
-def own(path, owner, mode):
-    fd, name = folder_of(path)
-    if plain_file(fd, name, path, True) is None:
-        return
-    uid, gid = ids(owner)
-    f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-    st = os.fstat(f)
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        stop(path + " is not a plain file with one name; not changed")
-    try:
-        os.fchown(f, uid, gid)
-        os.fchmod(f, int(mode, 8))
-    except OSError as e:
-        sys.stderr.write("owner or mode of " + path + " not set: " + str(e) + "\n")
-def install(src, path, owner, mode):
-    fd, name = folder_of(path)
-    plain_file(fd, name, path, False)
-    uid, gid = ids(owner)
-    data = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
-    new = name + ".new." + str(os.getpid())
-    out = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-    try:
-        while True:
-            block = os.read(data, 65536)
-            if not block:
-                break
-            while block:
-                block = block[os.write(out, block):]
-        os.fchown(out, uid, gid)
-        os.fchmod(out, int(mode, 8))
-        os.fsync(out)
-        os.rename(new, name, src_dir_fd=fd, dst_dir_fd=fd)
-    except BaseException:
-        try:
-            os.unlink(new, dir_fd=fd)
-        except OSError:
-            pass
-        raise
-try:
-    {"own": own, "install": install}[sys.argv[1]](*sys.argv[2:])
-except SystemExit:
-    raise
-except Exception as e:
-    stop(" ".join(sys.argv[1:]) + ": " + str(e) + "; not changed", 1)
-"""
-_LE_RENEW_FILE_STEP_NAME = 'tak_file_step'
+def _le_renew_container_tail():
+    """The lines of the Docker daily script from the PKCS12 export to the keystore swap."""
+    return (
+        "# Root makes the PKCS12 in a folder of its own. The container's own account builds the\n"
+        '# keystore in its folder and renames it in. A failed import leaves the old keystore in\n'
+        "# place (CoreConfig's 8446 connector needs that file, or TAK Server's API does not start).\n"
+        'WORK=$(mktemp -d /tmp/le8446-renew-XXXXXX)\n'
+        "trap 'rm -rf \"$WORK\"' EXIT\n"
+        'openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$WORK/takserver-le.p12" '
+        f'-name "$TAK_DOMAIN" -password env:{LE_RENEW_PASS_ENV}\n'
+        f"docker exec -i -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} bash -c '{LE_JKS_IN_CONTAINER_SH}'"
+        ' < "$WORK/takserver-le.p12"\n')
 
 
-def _le_renew_file_step_sh(root='/opt/tak'):
-    """The shell function `tak_file_step` for a renewal script (no newline at the end).
-
-        tak_file_step install SRC NAME OWNER MODE   # SRC to NAME, with owner and mode
-        tak_file_step own NAME OWNER MODE           # owner and mode of the file at NAME
-
-    NAME is below `root`. What the step prints goes to the script's log(); a non-zero exit
-    stops a `set -e` script."""
-    prog = _LE_RENEW_FILE_STEP_PY.strip('\n').replace('@ROOT@', root)
-    if "'" in prog:
-        raise ValueError('the file step text must hold no single quote')
-    return (f'{_LE_RENEW_FILE_STEP_NAME}() {{\n'
-            '  local out rc=0\n'
-            f"  out=$(python3 -I -c '{prog}' \"$@\" 2>&1) || rc=$?\n"
-            '  [ -z "$out" ] || log "$out"\n'
-            '  return $rc\n'
-            '}')
+_LE_NATIVE_LAST_RE = re.compile(
+    r'^rm -f /opt/tak/certs/files/takserver-le\.jks\n'
+    r'mv (/tmp/takserver-le\.jks|"\$WORK/takserver-le\.jks") /opt/tak/certs/files/\n'
+    r'chown tak:tak /opt/tak/certs/files/takserver-le\.jks\n', re.M)
+_LE_WORK_LINES = ('WORK=$(mktemp -d /tmp/le8446-renew-XXXXXX)\n'
+                  "trap 'rm -rf \"$WORK\"' EXIT\n")
 
 
-_LE_RENEW_NATIVE_OLD = ('rm -f /opt/tak/certs/files/takserver-le.jks\n'
-                        'mv "$WORK/takserver-le.jks" /opt/tak/certs/files/\n'
-                        'chown tak:tak /opt/tak/certs/files/takserver-le.jks\n')
-_LE_RENEW_NATIVE_NEW = ('tak_file_step install "$WORK/takserver-le.jks" '
-                        '/opt/tak/certs/files/takserver-le.jks tak:tak 0640\n')
-_LE_RENEW_DOCKER_P12_OLD = ('chown "$TAK_UID:$TAK_GID" "$P12" 2>/dev/null || true\n'
-                            'chmod 0640 "$P12" 2>/dev/null || true\n')
-_LE_RENEW_DOCKER_P12_NEW = ('tak_file_step install "$TAK_LE_WORK/takserver-le.p12" "$P12" '
-                            '"$TAK_UID:$TAK_GID" 0640\n')
-_LE_RENEW_DOCKER_JKS_NEW = 'tak_file_step own "$JKS" "$TAK_UID:$TAK_GID" 0640\n'
-_LE_RENEW_DOCKER_WORK = ('TAK_LE_WORK=$(mktemp -d /tmp/le8446-renew-XXXXXX)\n'
-                         'trap \'rm -rf "$TAK_LE_WORK"\' EXIT\n')
-
-
-def _le_renew_text_file_steps(src):
-    """An installed renewal script with its file steps below /opt/tak changed to
-    tak_file_step (ops #2605). The same script, changed in place: the function after the
-    log() line, then for a native TAK Server the 3 lines that put the new keystore at its
-    name, and for a TAK Server in Docker the p12 made in a work folder and put at its name,
-    and the owner and mode of the keystore. Nothing else changes. Returns `src` unchanged
-    when it is already changed, or when its shape is not one we wrote."""
-    import re as _re
-    if not src.startswith('#!') or _LE_RENEW_FILE_STEP_NAME in src:
+def _le_renew_text_account_write_native(src):
+    found = list(_LE_NATIVE_LAST_RE.finditer(src))
+    if len(found) != 1 or 'log() {' not in src:
         return src
-    lines = src.split('\n')
-    log_at = [i for i, ln in enumerate(lines) if _re.match(r'log\s*\(\)\s*\{.*\}\s*$', ln)]
-    if len(log_at) != 1:
-        return src
-    lines.insert(log_at[0] + 1, _le_renew_file_step_sh())
-    out = '\n'.join(lines)
-    if out.count(_LE_RENEW_NATIVE_OLD) == 1:
-        out = out.replace(_LE_RENEW_NATIVE_OLD, _LE_RENEW_NATIVE_NEW)
-    else:
-        p12_re = _re.compile(r'^(openssl pkcs12 -export [^\n]*) -out "\$P12" ([^\n]*)$', _re.M)
-        jks_re = _re.compile(r'^chown "\$TAK_UID:\$TAK_GID" "\$JKS" 2>/dev/null \|\| true\n'
-                             r'(?:chmod 0640 "\$JKS" 2>/dev/null \|\| true\n)?', _re.M)
-        if (len(p12_re.findall(out)) != 1 or out.count(_LE_RENEW_DOCKER_P12_OLD) != 1
-                or len(jks_re.findall(out)) != 1 or 'trap ' in out or 'TAK_LE_WORK' in out):
+    m = found[0]
+    head, tail = src[:m.start()], src[m.end():]
+    if m.group(1).startswith('/tmp/'):
+        # Scripts before 10.3.5 built the keystore under two fixed /tmp names. Give them the
+        # private folder the newer scripts have.
+        start = '\nopenssl pkcs12 -export '
+        if head.count(start) != 1 or '$WORK' in src or '\ntrap ' in src:
             return src
-        out = p12_re.sub(lambda m: _LE_RENEW_DOCKER_WORK + m.group(1)
-                         + ' -out "$TAK_LE_WORK/takserver-le.p12" ' + m.group(2), out)
-        out = out.replace(_LE_RENEW_DOCKER_P12_OLD, _LE_RENEW_DOCKER_P12_NEW)
-        out = jks_re.sub(lambda m: _LE_RENEW_DOCKER_JKS_NEW, out)
-    # A file tool still on a line of the script itself: a shape we do not know.
-    rest = out.replace(_le_renew_file_step_sh(), '')
-    if _re.search(r'^\s*(?:chown|chmod|cp|mv|rm|install|ln|mkdir)\s', rest, _re.M) \
-            or '-out "$P12"' in rest or '-out "$JKS"' in rest:
+        i = head.index(start) + 1
+        old_rm = 'rm -f /tmp/takserver-le.p12 /tmp/takserver-le.jks\n'
+        pre = head[:i].replace(old_rm, '')
+        if '/tmp/takserver-le.' in pre:
+            return src
+        body = head[i:]
+        for name in ('takserver-le.p12', 'takserver-le.jks'):
+            body = body.replace('/tmp/' + name, '"$WORK/' + name + '"')
+        head = pre + old_rm + _LE_WORK_LINES + '\n' + body
+    elif _LE_WORK_LINES not in head:
         return src
+    out = head + LE_RENEW_NATIVE_WRITE + tail
+    rest = out.replace(LE_RENEW_NATIVE_WRITE, '').replace(f'JKS="{LE_JKS}"', '')
+    if '/opt/tak/certs/' in rest:
+        return src                       # another file step in that folder: not our text
     return out
 
 
-def _startup_le_renewal_file_steps():
-    """ops #2605: change an existing box's daily renewal script so its file steps below
-    /opt/tak go through tak_file_step. Like _startup_le_renewal_pass_off_argv: this boot path
-    edits the installed text and checks the copy. Idempotent and non-fatal: on any doubt the
-    script stays as it is."""
-    path = LE_RENEW_SCRIPT if os.path.exists(LE_RENEW_SCRIPT) else LE_RENEW_SCRIPT_OLD
+def _le_renew_text_account_write_container(src):
+    env, ct = LE_RENEW_PASS_ENV, re.escape(TAK_CONTAINER)
+    first = ('openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$P12" '
+             f'-name "$TAK_DOMAIN" -password env:{env}')
+    known = (
+        r'#.*',
+        r'TAK_UID=\$\(docker exec ' + ct + r' id -u 2>/dev/null \|\| echo 1000\)',
+        r'TAK_GID=\$\(docker exec ' + ct + r' id -g 2>/dev/null \|\| echo 0\)',
+        r'chown (?:"\$TAK_UID:\$TAK_GID"|1000:1000)(?: "\$(?:JKS|P12)")+ 2>/dev/null \|\| true',
+        r'chmod 0640 "\$(?:JKS|P12)" 2>/dev/null \|\| true',
+        r'docker exec -e ' + env + ' ' + ct + r' bash -c "cd /opt/tak/certs/files && '
+        r'rm -f takserver-le\.jks(?:\.new)? && keytool -importkeystore -srcstorepass:env ' + env
+        + ' -deststorepass:env ' + env + r' -destkeystore takserver-le\.jks(?:\.new)? '
+        r'-srckeystore takserver-le\.p12 -srcstoretype pkcs12 -noprompt'
+        r'(?: && mv -f takserver-le\.jks\.new takserver-le\.jks)?"',
+    )
+    lines = src.split('\n')
+    a = [i for i, ln in enumerate(lines) if ln == first]
+    b = [i for i, ln in enumerate(lines) if ln == f'docker restart {TAK_CONTAINER}']
+    if len(a) != 1 or len(b) != 1 or a[0] > b[0] or f'\nexport {env}=' not in src:
+        return src
+    mid = lines[a[0] + 1:b[0]]
+    if not all(any(re.fullmatch(p, ln) for p in known) for ln in mid):
+        return src
+    if sum(1 for ln in mid if ln.startswith('docker exec ')) != 1:
+        return src
+    out = lines[:a[0]] + _le_renew_container_tail().rstrip('\n').split('\n') + lines[b[0]:]
+    p12_line = 'P12=/opt/tak/certs/files/takserver-le.p12'
+    if out.count(p12_line) == 1 and not any('$P12' in ln for ln in out):
+        out.remove(p12_line)
+    return '\n'.join(out)
+
+
+def _le_renew_text_account_write(src):
+    """ops #2522: an installed daily renewal script, changed so that the TAK Server account
+    does the last write of the keystore (see LE_JKS_WRITE_SH and LE_JKS_IN_CONTAINER_SH).
+
+    Native: the three root lines (`rm -f`, `mv`, `chown tak:tak` on the keystore) become
+    LE_RENEW_NATIVE_WRITE; a script from before 10.3.5 also gets the private work folder.
+    Docker: the lines from the PKCS12 export to the keystore swap become
+    _le_renew_container_tail(). Nothing else changes. Returns `src` unchanged when it is
+    already changed, or when its text is not one we wrote: then the script stays as it is."""
+    if not src.startswith('#!'):
+        return src
+    if '\ndocker restart ' in src:
+        return _le_renew_text_account_write_container(src)
+    return _le_renew_text_account_write_native(src)
+
+
+def _startup_le_renewal_account_write():
+    """ops #2522: give an existing box's daily renewal script the new last write. This boot
+    path does not regenerate the script (that needs the certificate paths), so it edits the
+    installed text with _le_renew_text_account_write and checks the copy. It runs after the
+    ops #1530 step, which gives a Docker script the text this step knows. Idempotent and
+    non-fatal: on any doubt the script stays as it is, with a log line."""
+    # Only the root-only path. A script still at the old path is moved first
+    # (_startup_move_le_renewal_script); root does not write in /opt/tak here.
+    path = LE_RENEW_SCRIPT
     try:
         if not os.path.exists(path):
             return
         src = _read_priv(path) or ''
-        out = _le_renew_text_file_steps(src)
+        if not src or LE_JKS_WRITE_SH in src or LE_JKS_IN_CONTAINER_SH in src:
+            return
+        out = _le_renew_text_account_write(src)
         if out == src:
-            if src and _LE_RENEW_FILE_STEP_NAME not in src:
-                print('Startup migration: LE renewal script has a shape this version does not '
-                      'know; left as it is (set up the 8446 certificate again to renew it)', flush=True)
+            print('Startup migration: ⚠ LE renewal script: text not known, left as it is. '
+                  'Run the TAK Server 8446 certificate step again to write a new one.', flush=True)
             return
-        if path == LE_RENEW_SCRIPT:
-            _le_renew_write(out)
-        else:
-            _write_priv(path, out)
-            subprocess.run(_sudo_wrap(['chmod', '+x', path]), capture_output=True)
+        _le_renew_write(out)
         if (_read_priv(path) or '') != out:
-            print('Startup migration: ⚠ LE renewal script: the file step change did not verify', flush=True)
+            print('Startup migration: ⚠ LE renewal script: the keystore write change did not verify', flush=True)
             return
-        print('Startup migration: LE renewal script now uses one checked file step for the '
-              'keystore files', flush=True)
+        print('Startup migration: LE renewal script updated — the TAK Server account now does '
+              'the last write of the keystore', flush=True)
     except Exception as _e:
-        print(f'Startup migration: LE renewal file step change error (non-fatal): {_e}', flush=True)
+        print(f'Startup migration: LE renewal keystore write change error (non-fatal): {_e}', flush=True)
 
 
 def _le_renew_write(content):
@@ -53672,16 +53608,30 @@ def install_le_cert_on_8446(takserver_host, log_fn, wait_for_cert=True):
         shutil.rmtree(_tmp_dir, ignore_errors=True)
         return False
 
-    # install(1) reads the /tmp source (broker source-permissive) and writes the
-    # allowlisted /opt/tak dest as tak:tak in one step (replaces mv + chown).
-    # Mode 0640, not 0644: this keystore holds the server's TLS PRIVATE KEY, and TAK
-    # runs as `tak`, so nothing needs world read. (The container path had the same
-    # 0644 and is now 0640 too.)
-    subprocess.run(_sudo_wrap([
-        'install', '-o', 'tak', '-g', 'tak', '-m', '640',
-        _tmp_jks, '/opt/tak/certs/files/takserver-le.jks']),
-        capture_output=True, text=True)
+    # ops #2522: the `tak` account writes the keystore in its own folder (LE_JKS_WRITE_SH: a
+    # new 0600 file next to it, then one rename). The console only gives it the bytes on
+    # stdin; root does no file step in /opt/tak/certs/files. The keystore holds the server's
+    # TLS private key and TAK runs as `tak`, so no one else needs to read it.
+    try:
+        with open(_tmp_jks, 'rb') as _f:
+            _jks_bytes = _f.read()
+    except OSError:
+        _jks_bytes = b''
     shutil.rmtree(_tmp_dir, ignore_errors=True)  # console-owned scratch; direct
+    _why = 'keytool made no keystore'
+    if _jks_bytes:
+        try:
+            r = subprocess.run(
+                _sudo_wrap(['runuser', '-u', 'tak', '--', 'sh', '-c', LE_JKS_WRITE_SH, 'sh', LE_JKS]),
+                input=_jks_bytes, capture_output=True, start_new_session=True, timeout=120)
+            _why = '' if r.returncode == 0 else (
+                (r.stderr or r.stdout or b'').decode('utf-8', 'replace').strip()[:200]
+                or f'exit code {r.returncode}')
+        except Exception as _e:
+            _why = str(_e)[:200]
+    if _why:
+        log_fn(f"  ⚠ The keystore was not written (the one in use stays as it is): {_why}")
+        return False
     log_fn("  ✓ JKS installed to /opt/tak/certs/files/takserver-le.jks")
 
     # Step C: Stop TAK Server, patch CoreConfig.xml 8446 connector, then start.
@@ -53767,7 +53717,6 @@ LOG_FILE="/var/log/takserver-cert-renewal.log"
 export {LE_RENEW_PASS_ENV}={shlex.quote(cert_pass)}
 
 log() {{ echo "[$(date -Is)] $*" | tee -a "$LOG_FILE"; }}
-{_le_renew_file_step_sh()}
 
 if [ ! -f "$CERT_CRT" ] || [ ! -f "$CERT_KEY" ]; then
   log "ERROR: Caddy cert files not found for $TAK_DOMAIN"
@@ -53799,10 +53748,7 @@ keytool -importkeystore -srcstorepass:env {LE_RENEW_PASS_ENV} -deststorepass:env
   -destkeystore "$WORK/takserver-le.jks" -srckeystore "$WORK/takserver-le.p12" \\
   -srcstoretype pkcs12
 
-# ops #2605: one step puts the new keystore at its name, owner tak, mode 0640 (the mode the
-# console gives it at certificate setup). The keystore in use stays until the new one is there.
-tak_file_step install "$WORK/takserver-le.jks" /opt/tak/certs/files/takserver-le.jks tak:tak 0640
-
+{LE_RENEW_NATIVE_WRITE}
 systemctl restart takserver
 log "TAK keystore refreshed and TAK Server restarted."
 '''
@@ -146088,8 +146034,9 @@ def _startup_heal_le_renewal_script():
     delivery ([[feedback-console-path-delivery]]): existing boxes must not have to re-run
     cert setup to stop carrying a latent outage. Idempotent and non-fatal.
     """
-    # ops #633: the script now lives at LE_RENEW_SCRIPT; the old path only until it is moved.
-    path = LE_RENEW_SCRIPT if os.path.exists(LE_RENEW_SCRIPT) else LE_RENEW_SCRIPT_OLD
+    # ops #633: the script lives at LE_RENEW_SCRIPT. A script still at the old path is moved
+    # first (_startup_move_le_renewal_script); root does not write in /opt/tak here.
+    path = LE_RENEW_SCRIPT
     try:
         if not os.path.exists(path):
             return
@@ -146122,11 +146069,7 @@ def _startup_heal_le_renewal_script():
 
         if out == src:
             return
-        if path == LE_RENEW_SCRIPT:
-            _le_renew_write(out)
-        else:
-            _write_priv(path, out)
-            subprocess.run(_sudo_wrap(['chmod', '+x', path]), capture_output=True)
+        _le_renew_write(out)
         print('Startup migration: LE renewal script healed — imports to a temp keystore and '
               'no longer deletes the live one before a fallible import', flush=True)
     except Exception as _e:
@@ -146163,7 +146106,7 @@ def _startup_heal_missing_le_keystore():
         if 'takserver-le.jks' not in cfg:
             return                      # CoreConfig does not use it; its absence is fine
         body = _read_priv(script) or ''
-        if 'TAK_UID=' not in body:
+        if 'TAK_UID=' not in body and LE_RENEW_CONTAINER_MARK not in body:
             # the script has not been healed yet, so running it would delete nothing but
             # could still fail on the old permission bug - let the heal migration go first
             print('Startup migration: TAK LE keystore is MISSING but the renewal script is '
@@ -149604,9 +149547,9 @@ def _startup_migrations():
         except Exception as _lr_arg_err:
             print(f"Startup migration: LE renewal password change error (non-fatal): {_lr_arg_err}", flush=True)
         try:
-            _startup_le_renewal_file_steps()         # ops #2605
-        except Exception as _lr_fs_err:
-            print(f"Startup migration: LE renewal file step change error (non-fatal): {_lr_fs_err}", flush=True)
+            _startup_le_renewal_account_write()      # ops #2522
+        except Exception as _lr_aw_err:
+            print(f"Startup migration: LE renewal keystore write change error (non-fatal): {_lr_aw_err}", flush=True)
 
         # v10.1.67: and revive a box the OLD script already emptied — healing the script
         # does nothing for a keystore that is already gone, and those boxes are down hard.
