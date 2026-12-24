@@ -1,0 +1,197 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# infra-TAK — TAK Infrastructure Platform
+# Copyright (C) 2026 Andreas Johansson (TAKWERX)
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""Federation Hub on a remote host runs the vendor DB configure.sh and says what happened (ops #2643).
+
+The deploy step was `test -x <hub>/scripts/db/configure.sh && sudo <script> || echo SKIP`. The vendor
+scripts are `-rwxr--r-- tak tak`, so `test -x` run as the SSH user (not root, not `tak`) was false:
+the step fell to SKIP, MongoDB kept the package default (no login) and the log still said
+"MongoDB configured".
+
+Now the test runs under sudo, and the log says "NOT configured" for a skip or a failure.
+"""
+
+import ast
+import os
+import pathlib
+import re
+import shlex
+import stat
+import subprocess
+import tempfile
+
+import pytest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+APP = (REPO / 'app.py').read_text(encoding='utf-8')
+TREE = ast.parse(APP)
+
+pytestmark = pytest.mark.skipif(os.name != 'posix', reason='runs shell scripts')
+
+
+def _func(name):
+    for n in TREE.body:
+        if isinstance(n, ast.FunctionDef) and n.name == name:
+            return ast.get_source_segment(APP, n)
+    raise AssertionError(f'{name} was renamed or removed')
+
+
+def _assign(name):
+    for n in TREE.body:
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets):
+            return ast.get_source_segment(APP, n)
+    raise AssertionError(f'{name} was renamed or removed')
+
+
+def _ns():
+    ns = {'re': re, 'shlex': shlex}
+    exec(_assign('_FEDHUB_SUDO_REFUSED_RE'), ns)
+    for f in ('_fedhub_sudo_refused', '_fedhub_db_configure_cmd', '_fedhub_db_configure_report'):
+        exec(_func(f), ns)
+    return ns
+
+
+NS = _ns()
+SCRIPT = '/opt/tak/federation-hub/scripts/db/configure.sh'
+
+# Stand-in for the SSH user's sudo: it sees what root sees. `test -x FILE` is true when the file
+# exists (root runs a file that has any execute bit; the vendor script has one, for `tak`), and a
+# command is run as is. Without sudo, `test -x` as the SSH user is false: the file is mode 0644 here.
+STAND_IN_SUDO = '''#!/bin/sh
+echo "$@" >> "$(dirname "$0")/sudo-calls.log"
+if [ -e "$(dirname "$0")/REFUSE" ]; then echo "sudo: a password is required" >&2; exit 1; fi
+if [ "$1" = "test" ] && [ "$2" = "-x" ]; then [ -e "$3" ]; exit $?; fi
+exec sh "$@"
+'''
+
+
+class Host:
+    def __init__(self, root, script_body):
+        self.root = pathlib.Path(root)
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        self.script = self.root / 'configure.sh'
+        self.script.write_text(script_body)
+        self.script.chmod(0o644)          # the SSH user cannot execute it
+        sudo = self.bin / 'sudo'
+        sudo.write_text(STAND_IN_SUDO)
+        sudo.chmod(0o755)
+
+    def run(self, cmd):
+        env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}')
+        r = subprocess.run(['sh', '-c', cmd], capture_output=True, text=True, env=env, timeout=30)
+        return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
+
+
+@pytest.fixture()
+def host():
+    with tempfile.TemporaryDirectory() as d:
+        yield lambda body='echo configuring mongo\nexit 0\n': Host(d, body)
+
+
+def _report(ok, out):
+    return '\n'.join(NS['_fedhub_db_configure_report'](ok, out, SCRIPT))
+
+
+# --- the real command text -------------------------------------------------------------------
+
+def test_old_command_skips_when_the_ssh_user_cannot_execute_the_script(host):
+    """Red on base: this is the old step, and it never ran the script."""
+    h = host()
+    ok, out = h.run(f'test -x {h.script} && sudo {h.script} 2>&1 || echo SKIP')
+    assert 'SKIP' in out and 'configuring mongo' not in out
+
+
+def test_new_command_runs_the_script_the_ssh_user_cannot_execute(host):
+    h = host()
+    ok, out = h.run(NS['_fedhub_db_configure_cmd'](str(h.script)))
+    assert 'configuring mongo' in out, out
+    assert re.search(r'^CFG_RC=0$', out, re.M), out
+    assert '✓ MongoDB configured' in _report(ok, out)
+
+
+def test_new_command_reports_the_exit_code_of_a_failing_script(host):
+    h = host('echo "mongosh: not authorized"\nexit 3\n')
+    ok, out = h.run(NS['_fedhub_db_configure_cmd'](str(h.script)))
+    assert re.search(r'^CFG_RC=3$', out, re.M), out
+    text = _report(ok, out)
+    assert 'NOT configured' in text and 'code 3' in text and 'not authorized' in text
+    assert '✓ MongoDB configured' not in text
+
+
+def test_new_command_reports_a_missing_script(host):
+    h = host()
+    ok, out = h.run(NS['_fedhub_db_configure_cmd'](str(h.root / 'nope.sh')))
+    assert 'CFG_SKIP' in out and 'CFG_RC' not in out
+    text = _report(ok, out)
+    assert 'NOT configured' in text and 'not found or is not executable' in text
+    assert '✓ MongoDB configured' not in text
+
+
+def test_refused_sudo_is_named_not_called_configured(host):
+    h = host()
+    (h.bin / 'REFUSE').write_text('x')
+    ok, out = h.run(NS['_fedhub_db_configure_cmd'](str(h.script)))
+    text = _report(ok, out)
+    assert 'NOT configured' in text and 'asked for a password' in text, (out, text)
+    assert '✓ MongoDB configured' not in text
+
+
+def test_the_test_and_the_script_both_run_under_sudo(host):
+    h = host()
+    h.run(NS['_fedhub_db_configure_cmd'](str(h.script)))
+    calls = (h.bin / 'sudo-calls.log').read_text().splitlines()
+    assert f'test -x {h.script}' in calls and str(h.script) in calls, calls
+
+
+def test_local_form_loses_only_the_sudo_words():
+    """On the console's own box _module_run strips a leading `sudo ` at each command start (broker
+    shim), so the local command must still read `test -x S && (S ...`: what the step ran before."""
+    cmd = NS['_fedhub_db_configure_cmd'](SCRIPT)
+    stripped = re.sub(r'(^|[;&|`(]\s*)sudo\s+(?=[^-\s])', r'\1', cmd)
+    assert stripped.startswith(f'test -x {SCRIPT} && ({SCRIPT} 2>&1;'), stripped
+    assert 'sudo' not in stripped
+
+
+# --- the log text ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize('ok,out', [
+    (False, ''),                                   # ssh failed or timed out
+    (False, 'ssh: connect to host x port 22: Connection timed out'),
+    (True, 'CFG_SKIP\n'),
+    (True, 'boom\nCFG_RC=1\n'),
+])
+def test_anything_but_a_clean_run_is_never_logged_as_configured(ok, out):
+    assert '✓ MongoDB configured' not in _report(ok, out)
+    assert 'NOT configured' in _report(ok, out)
+
+
+def test_clean_run_prints_the_script_output_without_the_marker():
+    text = _report(True, 'created user martiuser\nCFG_RC=0\n')
+    assert 'created user martiuser' in text and 'CFG_RC' not in text and '✓ MongoDB configured' in text
+
+
+# --- the deploy uses it ------------------------------------------------------------------------
+
+def test_deploy_step_uses_the_helpers_and_no_longer_logs_configured_unconditionally():
+    src = _func('_fedhub_run_remote_package_install')
+    assert '_fedhub_db_configure_cmd(db_script)' in src
+    assert '_fedhub_db_configure_report(' in src
+    assert "plog('✓ MongoDB configured')" not in src
+    assert '|| echo SKIP' not in src
+    # a configure.sh that is not run is a warning, never a stop: MongoDB is optional (MFDT only)
+    i = src.index('_fedhub_db_configure_report(')
+    assert 'status_dict.update' not in src[i:i + 200]

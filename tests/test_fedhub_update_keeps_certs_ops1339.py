@@ -75,7 +75,8 @@ def _funcs():
     out = {}
     for n in ('_fedhub_cert_files_present', '_fedhub_read_state', '_fedhub_backup_cmd',
               '_fedhub_run_remote_package_install', '_fedhub_sudo_refused', '_fedhub_sudo_refusal_lines',
-              '_fedhub_p12_copy_cmd', '_fedhub_install_direct', '_fedhub_install_cmd'):   # ops #2645
+              '_fedhub_p12_copy_cmd', '_fedhub_install_direct', '_fedhub_install_cmd',   # ops #2645
+              '_fedhub_db_configure_cmd', '_fedhub_db_configure_report'):
         try:
             out[n] = base._func(n)
         except AssertionError:
