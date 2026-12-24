@@ -94,9 +94,21 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # 2. The pytest suite in tests/ (Ubuntu 22.04 ships Python 3.10).
+  # ops #2603: four shard jobs, not one. The suite grew to about 18,000 tests and one job took 18 to 29
+  # minutes against a 30-minute cap; on Dec 23 PR 1123 was cancelled at 29 min 52 s with no failing test.
+  # A shard is a set of whole test files (.github/ci/pytest_shard.py), so every test runs once. Each shard
+  # has its own runner and the same `-n 2` as before, so the memory use of one runner is unchanged
+  # (tests/conftest.py, ops #1152). To add a shard, add its number here AND change SHARDS to match;
+  # tests/test_pytest_shards_ops2603.py goes red if the two disagree.
   pytest:
+    name: pytest (shard ${{ matrix.shard }} of 4)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      # A red shard must not hide a second red shard: let all four finish and report.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -131,7 +143,16 @@ jobs:
       # the same baseline as a PR into dev, and main to the newest tag.
       - env:
           INFRATAK_CI_BRANCH: ${{ github.base_ref || github.ref_name }}
-        run: python -m pytest -q -n 2 --timeout 300 --durations=10 -p no:cacheprovider --basetemp "$RUNNER_TEMP/pytest" tests
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 4
+        run: |
+          mapfile -t files < <(python3 -I .github/ci/pytest_shard.py --shard "$SHARD" --of "$SHARDS" tests)
+          echo "shard $SHARD of $SHARDS: ${#files[@]} test files"
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::shard $SHARD has no test files"; exit 1; }
+          python -m pytest -q -n 2 --timeout 300 --durations=10 -p no:cacheprovider --basetemp "$RUNNER_TEMP/pytest" --junitxml "$RUNNER_TEMP/junit.xml" "${files[@]}"
+      # Time per test FILE, so the next slow run shows which files to look at (--durations shows single tests).
+      - if: always()
+        run: python3 -I .github/ci/pytest_file_times.py "$RUNNER_TEMP/junit.xml" >> "$GITHUB_STEP_SUMMARY"
 
   # 2b. The console's requirements.txt installs by hash on every Python a customer box can have (ops #1113):
   # 3.9 (RHEL/Rocky 9 python3), 3.10 (Ubuntu 22.04) and 3.12 (Ubuntu 24.04). A Dependabot bump to a
