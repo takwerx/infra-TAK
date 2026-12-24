@@ -100,6 +100,7 @@ from modules import atlas_access as _atlas_access
 from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branch
 from modules import cloudtak_username_files as _ctuf   # ops #2569: uploads of users with capital letters in the name
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
+from modules import ddns as _ddns   # ops #2555: Dynamic DNS (hidden until every phase is done)
 from modules import guarddog_maintenance as _gdm   # ops #2276: Guard Dog maintenance switch with an end time
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
 from modules import etlrunner as _etl
@@ -23875,7 +23876,9 @@ def _run_connectivity_verify(settings):
                                  "(internet → cloud firewall/NSG → relay forward → tunnel → this box)")
         else:
             fqdn = (settings.get('fqdn') or '').split(':')[0].strip()
-            result['target'] = fqdn or (settings.get('server_ip') or '').strip()
+            # ops #2555 W6: with Dynamic DNS set up (and released) and no FQDN yet, test by its name.
+            ddns_name = (_ddns.load(CONFIG_DIR).get('hostname') or '') if _ddns.enabled() else ''
+            result['target'] = fqdn or ddns_name or (settings.get('server_ip') or '').strip()
             result['mode'] = 'direct'
             result['vantage'] = ("this box → its own public address. On a home network without NAT "
                                  "hairpin this can show red even when outside clients connect fine — "
@@ -23942,6 +23945,156 @@ def connectivity_verify_status_api():
     st = _connectivity_verify_status
     return jsonify({'running': st.get('running', False), 'complete': st.get('complete', False),
                     'error': st.get('error', ''), 'result': st.get('result')})
+
+
+# ── Dynamic DNS (ops #2555, PLAN-v10.6.0-ddns W1-W3) ───────────────────────────
+# Thin routes over modules/ddns.py. HIDDEN UNTIL DONE: while ddns.UI_ENABLED is False every
+# route answers 404 and the updater thread does nothing. The token is never returned.
+def _ddns_hidden():
+    """A 404 response while the module is hidden, else None."""
+    if not _ddns.enabled():
+        return jsonify({'error': 'Not found'}), 404
+    return None
+
+
+def _ddns_current_public_ip():
+    """Public IPv4 of this box: cloud metadata first (existing helper), then an echo service."""
+    try:
+        ip, _src = _detect_cloud_public_ip()
+        if ip and _ddns.is_public_ipv4(ip):
+            return ip
+    except Exception:
+        pass
+    return _ddns.public_ip_echo()
+
+
+@app.route('/api/connectivity/ddns/status')
+@login_required
+def connectivity_ddns_status():
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    cfg = _ddns.load(CONFIG_DIR)
+    out = _ddns.public_status(cfg)
+    out['providers'] = {k: v['name'] for k, v in _ddns.PROVIDERS.items()}
+    if cfg.get('hostname'):
+        out['resolves_to'] = _ddns.resolve(cfg['hostname'])
+    return jsonify(out)
+
+
+def _ddns_cfg_from_request(existing):
+    """(cfg, error) from the posted JSON. A blank token keeps the saved one."""
+    data = request.get_json(silent=True) or {}
+    provider = str(data.get('provider') or _ddns.DEFAULT_PROVIDER)
+    label, full = _ddns.normalize_hostname(provider, data.get('hostname'))
+    if not label:
+        return None, full
+    token = str(data.get('token') or '').strip()
+    if not token and existing.get('provider', provider) == provider:
+        token = existing.get('token') or ''
+    if not _ddns.valid_token(token):
+        return None, 'Enter the token from your DuckDNS page.'
+    # A new name starts clean: the last IP and the drift alert belong to the old name, and with them
+    # the updater would take the new name for up to date and not send it for a day.
+    same = existing.get('hostname') == full and existing.get('provider') == provider
+    cfg = dict(existing) if same else {}
+    cfg.update(provider=provider, hostname=full, token=token, enabled=True)
+    return cfg, None
+
+
+@app.route('/api/connectivity/ddns/test', methods=['POST'])
+@login_required
+def connectivity_ddns_test():
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    cfg, err = _ddns_cfg_from_request(_ddns.load(CONFIG_DIR))
+    if err:
+        return jsonify({'success': False, 'error': err}), 400
+    ip = _ddns_current_public_ip()
+    ok, msg = _ddns.push(cfg, ip)
+    _ddns.log('test: ' + msg, (cfg['token'],))
+    return jsonify({'success': ok, 'message': msg, 'ip': ip})
+
+
+@app.route('/api/connectivity/ddns/configure', methods=['POST'])
+@login_required
+def connectivity_ddns_configure():
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    cfg, err = _ddns_cfg_from_request(_ddns.load(CONFIG_DIR))
+    if err:
+        return jsonify({'success': False, 'error': err}), 400
+    ip = _ddns_current_public_ip()
+    ok, msg = _ddns.push(cfg, ip)
+    now = int(time.time())
+    cfg.update(last_check_at=now, next_retry_at=0)
+    if ok:
+        cfg.update(last_ip=ip, last_success_at=now, last_error=None, fail_count=0, last_outcome='updated')
+    else:
+        cfg.update(last_error=msg[:200], fail_count=1, last_outcome='failed')
+    with _ddns.LOCK:
+        _ddns.save(CONFIG_DIR, cfg)
+    _ddns.log('configure: ' + msg, (cfg['token'],))
+    return jsonify({'success': ok, 'message': msg, 'status': _ddns.public_status(cfg)})
+
+
+@app.route('/api/connectivity/ddns/disable', methods=['POST'])
+@login_required
+def connectivity_ddns_disable():
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    with _ddns.LOCK:
+        gone = _ddns.delete(CONFIG_DIR)
+    _ddns.log('disabled: token and config removed' if gone else 'disable FAILED: config file still present')
+    return jsonify({'success': gone})
+
+
+@app.route('/api/connectivity/ddns/router-steps')
+@login_required
+def connectivity_ddns_router_steps():
+    """W4a: which router this is, this box's LAN address, and the forwards to type. Read only."""
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+
+    def quiet(*_a, **_k):
+        return None
+    local = _conn_local_network(quiet)
+    fp = _conn_gateway_fingerprint(local.get('gateway', ''), quiet) if local.get('gateway') else {}
+    out = _ddns.router_steps(local, fp, _conn_verify_ports(load_settings()))
+    out['cloud'] = bool(_conn_is_cloud())
+    return jsonify(out)
+
+
+@app.route('/api/connectivity/ddns/log')
+@login_required
+def connectivity_ddns_log():
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    return jsonify({'entries': _ddns.log_entries()})
+
+
+def _ddns_scheduler():
+    """In-process DDNS updater (a daemon thread named ddns-updater). Modeled on
+    _tak_snapshot_scheduler: waits first, reads the config live each tick, never ends on error.
+    modules/ddns.step() does nothing while the module is hidden."""
+    # Guard Dog maintenance mode (ops #2276): the IP push keeps running (it changes nothing on this box and
+    # a skipped push would leave the name stale); only the drift MAIL waits until maintenance ends.
+    _ddns.run_loop(CONFIG_DIR, _ddns_current_public_ip, alert_fn=_ddns_drift_alert,
+                   hold_fn=lambda: bool(_guarddog_maintenance_active()))
+
+
+def _ddns_drift_alert(subject, body):
+    """W7: mail the Guard Dog alert address (same path and pause/quiet rules as every Guard Dog mail).
+    False when no address is set or the mail was held back."""
+    to_addr = (load_settings().get('guarddog_alert_email') or '').strip()
+    if not to_addr:
+        return False
+    return _guarddog_send_alert_email_via_relay(to_addr, subject, body)
 
 
 # ── Leg 6 — WIFI JOIN (tell the box its next network, from the browser) ────────
@@ -153564,6 +153717,12 @@ try:
     _threading_snap.Thread(target=_tak_snapshot_scheduler, daemon=True, name='tak-snapshot-scheduler').start()
 except Exception as _e:
     print(f"[startup] failed to start snapshot scheduler (non-fatal): {_e}", flush=True)
+
+# ops #2555: DDNS updater. Idle while the module is hidden or not configured.
+try:
+    threading.Thread(target=_ddns_scheduler, daemon=True, name='ddns-updater').start()
+except Exception as _e:
+    print(f"[startup] failed to start DDNS updater (non-fatal): {_e}", flush=True)
 
 # v10.1.13: heal a CloudTAK api crash-loop caused by corrupt icon rows. CloudTAK
 # regenerates iconset spritesheets at startup from base64 PNG rows in the postgis
