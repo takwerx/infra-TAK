@@ -728,6 +728,36 @@ gd_hands_off() {
   return 1
 }
 
+# ops #2385: restart-loop episodes. A watcher that restarts a module over and over said nothing
+# new after the first mail: a TAK Portal sat in a restart loop for 46 hours. The watcher
+# appends one epoch line per restart it does (gd_restart_record), asks how many fall in the
+# window (gd_restart_count), and escalates ONCE per loop: the "already told" flag is set by the
+# caller only after the mail left (exit 0), and cleared with the record by gd_restart_episode_end
+# once the module has stayed up. Absent or unreadable file = zero restarts.
+gd_restart_record() {  # $1 = record file; keeps the last 100 lines
+  local f="${1:-}" now
+  [ -n "$f" ] || return 0
+  now="$(date +%s)"
+  { mkdir -p "$(dirname "$f")" && echo "$now" >> "$f" \
+      && { [ "$(wc -l < "$f")" -le 120 ] || { tail -n 100 "$f" > "$f.tmp" && mv -f "$f.tmp" "$f"; }; }; } 2>/dev/null || true
+}
+
+gd_restart_count() {  # $1 = record file, $2 = window seconds (default 21600); prints a number
+  local f="${1:-}" win="${2:-21600}" now n=0 t
+  now="$(date +%s)"
+  if [ -n "$f" ] && [ -f "$f" ]; then
+    while IFS= read -r t; do
+      case "$t" in ''|*[!0-9]*) continue;; esac
+      [ $(( now - t )) -le "$win" ] && n=$(( n + 1 ))
+    done < "$f"
+  fi
+  echo "$n"
+}
+
+gd_restart_episode_end() {  # $@ = files to remove: the restart record and the "already told" flag
+  rm -f "$@" 2>/dev/null || true
+}
+
 gd_dbserver_standdown() {
   local f=/var/lib/takguard/dbserver-maintenance name="${1:-guarddog}" until now seen
   [ -f "$f" ] || return 1
