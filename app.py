@@ -40366,6 +40366,29 @@ def _fedhub_copy_file(cfg, src, dst_dir, timeout=300):
         return False, str(e)
 
 
+def _fedhub_install_direct(cfg):
+    """ops #2645: True when the hub package installs straight from the uploads folder.
+
+    A local hub on a NON-ROOT console (the root broker is in the way) used to copy the .deb to /tmp
+    with `cp` and install `./name.deb` from there. /tmp is off the broker's allow-list, so ENFORCE
+    would refuse the copy. The broker already copies a local .deb (as the console user) into its own
+    root-only folder and checks the TAK signature there, so the console names the file where it
+    lies. A remote hub (scp) and a root console keep the old copy: nothing changes for them."""
+    return cfg.get('target_mode') != 'remote' and _broker_shim_env() is not None
+
+
+def _fedhub_install_cmd(deb_fn, deb_path, direct):
+    """The shell line that installs the hub package. `direct` = _fedhub_install_direct(cfg)."""
+    # Copied to /tmp: must be ./name.deb or apt treats the name as a repository package (and fails to locate it).
+    fnq = shlex.quote(deb_path if direct else './' + deb_fn)
+    cd_tmp = '' if direct else 'cd /tmp && '
+    install_cmd = (
+        f'{cd_tmp}sudo apt-get update -qq && '
+        f'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y {fnq}'
+    )
+    return install_cmd
+
+
 _FEDHUB_KEEP_UPDATE_BACKUPS = 3      # ops #1339: newest pre-update backups kept on the hub host
 
 
@@ -40557,13 +40580,18 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             _ok_u, out_u = _module_run(cfg, _fedhub_remote_apt_unlock_cmd(), timeout=90)
             if out_u:
                 plog(out_u[:2000])
-        plog('━━━ Copy .deb to /tmp/ ━━━')
-        ok_scp, scp_out = _fedhub_copy_file(cfg, deb_path, '/tmp/', timeout=300)
-        if not ok_scp:
-            plog(f'✗ Copy failed: {scp_out or "unknown"}')
-            status_dict.update({'running': False, 'complete': True, 'error': True})
-            return
-        plog('✓ Copied .deb to /tmp/')
+        # ops #2645: a local hub on a non-root console installs from the uploads folder; no /tmp copy.
+        install_direct = _fedhub_install_direct(cfg)
+        if install_direct:
+            plog(f'✓ Package stays in the uploads folder ({deb_fn}); the install step reads it from there')
+        else:
+            plog('━━━ Copy .deb to /tmp/ ━━━')
+            ok_scp, scp_out = _fedhub_copy_file(cfg, deb_path, '/tmp/', timeout=300)
+            if not ok_scp:
+                plog(f'✗ Copy failed: {scp_out or "unknown"}')
+                status_dict.update({'running': False, 'complete': True, 'error': True})
+                return
+            plog('✓ Copied .deb to /tmp/')
         # takserver-fed-hub preinst backs up policies/*; missing dir or empty glob makes cp fail (first install).
         plog('━━━ Prepare /opt/tak/federation-hub/policies (vendor preinst) ━━━')
         prep_policies = (
@@ -40576,12 +40604,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             plog(f'✗ Could not prepare policies dir: {prep_out or "failed"}')
             status_dict.update({'running': False, 'complete': True, 'error': True})
             return
-        # Local .deb must be ./name.deb or apt treats the name as a repository package (and fails to locate it).
-        fnq = shlex.quote('./' + deb_fn)
-        install_cmd = (
-            f'cd /tmp && sudo apt-get update -qq && '
-            f'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y {fnq}'
-        )
+        install_cmd = _fedhub_install_cmd(deb_fn, deb_path, install_direct)
         # 10.5.0 T1: Federation Hub 5.9 needs Java 25 as the default java on its host before
         # the package installs (5.8 and older: no change).
         if _tak_required_java(deb_fn) >= 25:
