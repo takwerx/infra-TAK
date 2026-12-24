@@ -71582,6 +71582,49 @@ def _patch_cloudtak_tiles_live_tests(cloudtak_dir=None):
     return True
 
 
+# ops #1523 (CloudTAK 14.21.1 and 14.21.2): the tiles image runs `npm run test` inside the build,
+# and tasks/pmtiles/test/access.test.ts loads ../../../api/common/access.ts to compare the tiles
+# access rules with the API's. Upstream's Dockerfile.compose copies only derived-types.d.ts from
+# api/, so that import fails with ERR_MODULE_NOT_FOUND, the tiles build stops, and the Update
+# rolls back (verified 2026-12-24, Ubuntu 22.04 box, 14.10.0 -> 14.21.2). v14.21.0 and older have
+# no such test. access.ts has no imports, so one COPY line is enough. Only added when both the
+# test and the file exist, so older tags keep their Dockerfile. Tracked file: re-apply after
+# every checkout, like the other tiles patches.
+_CLOUDTAK_TILES_ACCESS_TEST = os.path.join('tasks', 'pmtiles', 'test', 'access.test.ts')
+_CLOUDTAK_TILES_ACCESS_SRC = os.path.join('api', 'common', 'access.ts')
+_CLOUDTAK_TILES_ACCESS_COPY = 'COPY api/common/access.ts $APP_ROOT/api/common/access.ts'
+_CLOUDTAK_TILES_DERIVED_RE = re.compile(r'(?m)^(COPY[ \t]+api/derived-types\.d\.ts[^\n]*)$')
+_CLOUDTAK_REMOTE_TILES_ACCESS_PERL = (
+    "cd ~/CloudTAK && f=" + _CLOUDTAK_TILES_DOCKERFILE + " && [ -f \"$f\" ] && "
+    "[ -f " + _CLOUDTAK_TILES_ACCESS_TEST + " ] && [ -f " + _CLOUDTAK_TILES_ACCESS_SRC + " ] && "
+    "! grep -q 'api/common/access.ts' \"$f\" && "
+    "perl -i -pe 's#^(COPY[ \\t]+api/derived-types\\.d\\.ts[^\\n]*)\\n#$1\\n"
+    "COPY api/common/access.ts \\$APP_ROOT/api/common/access.ts\\n#' \"$f\"; true"
+)
+
+
+def _patch_cloudtak_tiles_access_copy(cloudtak_dir=None):
+    """Let CloudTAK's tiles image build find api/common/access.ts for its own access test
+    (ops #1523, see the note above). Idempotent; returns True if the file changed."""
+    if cloudtak_dir is None:
+        cloudtak_dir = os.path.expanduser('~/CloudTAK')
+    path = os.path.join(cloudtak_dir, _CLOUDTAK_TILES_DOCKERFILE)
+    if not (os.path.isfile(path)
+            and os.path.isfile(os.path.join(cloudtak_dir, _CLOUDTAK_TILES_ACCESS_TEST))
+            and os.path.isfile(os.path.join(cloudtak_dir, _CLOUDTAK_TILES_ACCESS_SRC))):
+        return False
+    with open(path) as f:
+        cur = f.read()
+    if 'api/common/access.ts' in cur:
+        return False
+    new = _CLOUDTAK_TILES_DERIVED_RE.sub(r'\1\n' + _CLOUDTAK_TILES_ACCESS_COPY, cur, count=1)
+    if new == cur:
+        return False
+    with open(path, 'w') as f:
+        f.write(new)
+    return True
+
+
 # ops #1924 (TAK Server 5.9-RELEASE-39): CloudTAK's `PATCH /api/server` (first-run setup and
 # "Connect CloudTAK to TAK Server") proves the cert works by asking TAK Server for its file
 # config, node-tak `Files.config()` = `GET /files/api/config`. R39 moved that endpoint to
@@ -72337,6 +72380,9 @@ def run_cloudtak_deploy(cfg=None):
             # GH #384: the tiles build must not need outside map servers.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_LIVE_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote tiles build to skip live-network tests (non-fatal)")
+            # ops #1523: CloudTAK 14.21.1+ tiles test needs api/common/access.ts in the image.
+            if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_ACCESS_PERL, timeout=30)[0]:
+                plog("  ⚠ Could not set the remote tiles build to copy api/common/access.ts (non-fatal)")
             # ops #1924: TAK Server 5.9 moved the file-config endpoint; CloudTAK must try both.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_FILES_CONFIG_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote CloudTAK TAK Server 5.9 file-config fallback (non-fatal)")
@@ -72774,6 +72820,11 @@ def run_cloudtak_deploy(cfg=None):
                     plog("  tiles build: skipping CloudTAK's live-network tests (they need outside map servers)")
             except Exception as _te:
                 plog(f"  ⚠ tiles live-test skip not applied (non-fatal): {str(_te)[:100]}")
+            try:
+                if _patch_cloudtak_tiles_access_copy(cloudtak_dir):
+                    plog("  tiles build: copying api/common/access.ts into the image (CloudTAK 14.21.1+ tiles test needs it)")
+            except Exception as _te:
+                plog(f"  ⚠ tiles access.ts copy not applied (non-fatal): {str(_te)[:100]}")
             try:
                 if _patch_cloudtak_files_config(cloudtak_dir):
                     plog("  CloudTAK: added the TAK Server 5.9 file-config fallback (/Marti/api/files/config)")
@@ -75421,6 +75472,9 @@ def run_cloudtak_update():
             # GH #384: and put back the tiles build's live-network test skip.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_LIVE_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote tiles build to skip live-network tests (non-fatal)")
+            # ops #1523: CloudTAK 14.21.1+ tiles test needs api/common/access.ts in the image.
+            if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_ACCESS_PERL, timeout=30)[0]:
+                plog("  ⚠ Could not set the remote tiles build to copy api/common/access.ts (non-fatal)")
             # ops #1924: and the TAK Server 5.9 file-config fallback.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_FILES_CONFIG_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote CloudTAK TAK Server 5.9 file-config fallback (non-fatal)")
@@ -75437,6 +75491,11 @@ def run_cloudtak_update():
                     plog("  tiles build: skipping CloudTAK's live-network tests (they need outside map servers)")
             except Exception as _te:
                 plog(f"  ⚠ tiles live-test skip not applied (non-fatal): {str(_te)[:100]}")
+            try:
+                if _patch_cloudtak_tiles_access_copy(cloudtak_dir):
+                    plog("  tiles build: copying api/common/access.ts into the image (CloudTAK 14.21.1+ tiles test needs it)")
+            except Exception as _te:
+                plog(f"  ⚠ tiles access.ts copy not applied (non-fatal): {str(_te)[:100]}")
             try:
                 if _patch_cloudtak_files_config(cloudtak_dir):
                     plog("  re-applied the TAK Server 5.9 file-config fallback after checkout")
