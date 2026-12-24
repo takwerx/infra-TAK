@@ -71542,6 +71542,13 @@ def _patch_cloudtak_tiles_arm64(cloudtak_dir=None):
         cur = f.read()
     new = re.sub(r'(?m)^FROM\s+node:([\w.\-]+)-alpine[\w.\-]*',
                  r'FROM node:\1-bookworm-slim', cur, count=1)
+    # ops #1523: CloudTAK 14.20.1+ adds `RUN apk add --no-cache gcompat` to this Dockerfile.
+    # Debian has no `apk` (exit 127), so the tiles build stopped on arm64 (fresh install on
+    # 14.21.2, Ubuntu 22.04 ARM64, 2026-12-24). gcompat only gives musl a glibc shim; on glibc
+    # it is not needed. Drop only that one line, and only once the base is glibc.
+    if re.search(r'(?m)^FROM\s+node:\S*bookworm-slim', new):
+        new = re.sub(r'(?m)^RUN[ \t]+apk[ \t]+add[ \t]+(?:--no-cache[ \t]+)?gcompat[ \t]*\n(?:[ \t]*\n)?',
+                     '', new)
     if new == cur:
         return False
     with open(path, 'w') as f:
