@@ -115642,11 +115642,24 @@ def takserver_security_config_post():
         _write_priv(coreconfig_path, new_content)  # v10.0.5 non-root: broker write (literal `sudo tee` bypassed the broker)
     except Exception as e:
         return jsonify({'error': str(e)[:200]}), 500
-    subprocess.run(_tak_systemctl('restart'), shell=True, capture_output=True, timeout=90)  # v10.0.1: container-aware
+    # ops #2591: the value is saved above, so a slow restart must not turn the answer into an HTTP 500.
+    # `systemctl restart takserver` blocks until the unit has started, and on a slow box (TAK 5.x on
+    # Rocky with SELinux) that takes over 90 s; the old 90 s limit with no try sent TimeoutExpired up to
+    # Flask. 240 s is the limit of the other native TAK restarts (_tak_restart_and_wait, the LDAP
+    # connect) and stays under the gunicorn worker timeout of 300 s in start.sh. If it still runs
+    # long, TAK Server finishes starting on its own: say so, do not call a saved change a failure.
+    restart_pending = False
+    try:
+        subprocess.run(_tak_systemctl('restart'), shell=True, capture_output=True, timeout=240)  # v10.0.1: container-aware
+    except subprocess.TimeoutExpired:
+        restart_pending = True
     capped = (f' ({asked} asked; capped to the {validity_days} days the intermediate CA has left)'
               if validity_days < asked else '')
+    restart_msg = ('TAK Server restart is still in progress. It can take a few minutes on a slow box.'
+                   if restart_pending else 'TAK Server restarted.')
     return jsonify({'success': True, 'validity_days': validity_days, 'cap_days': _tak_issued_validity_cap(),
-                    'message': f'Issued cert validity set to {validity_days} days{capped}. TAK Server restarted.'})
+                    'restart_pending': restart_pending,
+                    'message': f'Issued cert validity set to {validity_days} days{capped}. {restart_msg}'})
 
 
 # ── TAK 5.8 pre-flight (v10.2.0 W2) ─────────────────────────────────────────
