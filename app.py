@@ -115505,8 +115505,17 @@ def takserver_server_cert_fix():
                 log(f"  ✗ {str(e)[:200]}")
                 return False
 
+        def close_keys():
+            # ops #2564: makeCert.sh writes takserver.p12 / .jks at 0644 and a backup keeps the mode
+            # of its original: close them (native tak:tak 0640) before TAK Server restarts on them.
+            try:
+                _tak_ca_private_lockdown(lambda m: log(f"  {m}"), cert_dir=cert_dir)
+            except Exception:
+                pass
+
         def restore():
             ok = all(run(f'cp -p {shlex.quote(p + "." + stamp)} {shlex.quote(p)}') for p in backed)
+            close_keys()
             log("  ✓ Previous certificate restored" if ok else "  ✗ Restore incomplete — backups are "
                 f"{cert_dir}/takserver.*.{stamp}")
             return ok
@@ -115555,6 +115564,7 @@ def takserver_server_cert_fix():
                 restore()
                 raise Exception('The new certificate is missing ' + ', '.join(short))
             log("  ✓ New certificate carries: " + ', '.join(n.split(':', 1)[1] for n in got))
+            close_keys()
 
             log("Step 4/4: Restarting TAK Server (devices reconnect on their own)...")
             if not run('systemctl restart takserver 2>&1'):
@@ -115693,8 +115703,17 @@ def takserver_server_cert_signer():
                 log(f"  ✗ {str(e)[:200]}")
                 return False
 
+        def close_keys():
+            # ops #2564: makeCert.sh writes takserver.p12 / .jks at 0644 and a backup keeps the mode
+            # of its original: close them (native tak:tak 0640) before TAK Server restarts on them.
+            try:
+                _tak_ca_private_lockdown(lambda m: log(f"  {m}"), cert_dir=cert_dir)
+            except Exception:
+                pass
+
         def restore():
             ok = all([run(f'cp -p {shlex.quote(p + "." + stamp)} {shlex.quote(p)}') for p in backed])
+            close_keys()
             log("  ✓ Previous certificate restored" if ok else "  ✗ Restore incomplete — backups are "
                 f"{cert_dir}/takserver.*.{stamp}")
             return ok
@@ -115718,6 +115737,7 @@ def takserver_server_cert_signer():
                 restore()
                 raise Exception(f'The new certificate is signed by {got or "nobody"}, not {want}')
             log("  ✓ New certificate written")
+            close_keys()
 
             log("Step 3/4: Restarting TAK Server (devices reconnect on their own)...")
             if not run('systemctl restart takserver 2>&1'):
@@ -131689,6 +131709,10 @@ def _tak_ca_private_lockdown(plog=None, cert_dir=None, live=True):
     modes: Node-RED reads admin.pem/admin.key as uid 1000 through its bind mount (see
     _heal_nodered_cert_read_access), and the folder stays 0755. Only regular files are changed.
 
+    ops #2564: the server's own keystores (takserver.p12, takserver.jks, takserver.key and their
+    dated backups) get the same step with one difference: native mode is 0640 (owner and group
+    `tak`), not 0600. Nothing else of the server (takserver.pem, .csr, takserver-le.jks) changes.
+
     Native TAK Server reads the keystore as `tak` (the owner makeCert.sh gives it): owner tak,
     mode 0600. A TAK container reads the bundle as its own uid or through group 0
     (_container_own_tree): the group bits stay, the "other" bits go. Modes only ever get
@@ -131702,10 +131726,15 @@ def _tak_ca_private_lockdown(plog=None, cert_dir=None, live=True):
         (plog or (lambda x: print(f"CA key lockdown: {x}", flush=True)))(m)
 
     container = _tak_is_container()
-    keep = 0o770 if container else 0o700
+    keep_ca = 0o770 if container else 0o700
+    keep_srv = 0o770 if container else 0o640        # ops #2564: the server keystores
+    srv_names = set()
+
+    def _keep(n):
+        return keep_srv if n in srv_names else keep_ca
 
     def _open_mode(path):
-        """The file's mode when it grants more than `keep`, else None (also when it is gone
+        """The file's mode when it grants more than its `keep`, else None (also when it is gone
         or is not a regular file)."""
         try:
             st = os.lstat(path)
@@ -131714,10 +131743,18 @@ def _tak_ca_private_lockdown(plog=None, cert_dir=None, live=True):
         if not _stat.S_ISREG(st.st_mode):
             return None
         cur = _stat.S_IMODE(st.st_mode)
-        return cur if cur & ~keep & 0o777 else None
+        return cur if cur & ~_keep(os.path.basename(path)) & 0o777 else None
 
     try:
         names = sorted(n for n, kind in _ca_private_files(d, deep=False).items() if kind == 'ca')
+        # ops #2564 — the server's own private-key keystores: takserver.p12 and takserver.jks hold the
+        # server key (makeCert.sh gives them 0644; the key is only password-protected), and so do the
+        # copies the signer switch and the names fix make (takserver.p12.20261224-010101). Not CA
+        # files (so they stay in the download list), not takserver.pem / .csr (no key), not
+        # takserver-le.jks (another name).
+        srv_re = re.compile(r'^takserver\.(?:p12|jks|key)(?:\.[A-Za-z0-9_-]+)*$')
+        srv_names = {n for n in os.listdir(d) if srv_re.match(n)} - set(names)
+        names = sorted(set(names) | srv_names)
     except Exception as e:
         _say(f"⚠ could not read {d}: {str(e)[:120]}")
         return [], []
@@ -131770,12 +131807,12 @@ def _tak_ca_private_lockdown(plog=None, cert_dir=None, live=True):
                     continue
             if _open_mode(path) is None:        # replaced by something else meanwhile: leave it
                 continue
-            subprocess.run(_sudo_wrap(['chmod', oct(cur & keep)[2:].zfill(3), path]),
+            subprocess.run(_sudo_wrap(['chmod', oct(cur & _keep(n))[2:].zfill(3), path]),
                            capture_output=True, timeout=20)
         except Exception:
             pass
         if _open_mode(path) is None:
-            fixed.append(f'{n} {oct(cur)[2:]}->{oct(cur & keep)[2:].zfill(3)}')
+            fixed.append(f'{n} {oct(cur)[2:]}->{oct(cur & _keep(n))[2:].zfill(3)}')
     left = [n for n in names if _open_mode(os.path.join(d, n)) is not None]
     if left and container and not unknown_owner:
         # A host chmod on the bundle tree can report success and change nothing
@@ -131793,7 +131830,7 @@ def _tak_ca_private_lockdown(plog=None, cert_dir=None, live=True):
                 left.remove(n)
                 fixed.append(f'{n} o-rwx')
     if fixed:
-        _say(f"{len(fixed)} CA private key file(s) in {d} set to the TAK Server account only: "
+        _say(f"{len(fixed)} CA and server private key file(s) in {d} set to the TAK Server account only: "
              + '; '.join(fixed[:8]) + (f' (+{len(fixed) - 8} more)' if len(fixed) > 8 else ''))
         try:
             audit('ca_private_lockdown', f'dir={d} files={len(fixed)}')
@@ -131801,7 +131838,7 @@ def _tak_ca_private_lockdown(plog=None, cert_dir=None, live=True):
             pass
     left += odd
     if left:
-        _say(f"⚠ {len(left)} CA private key file(s) in {d} could not be set to the TAK Server "
+        _say(f"⚠ {len(left)} CA and server private key file(s) in {d} could not be set to the TAK Server "
              f"account only: {', '.join(left[:8])}")
     return fixed, left
 
