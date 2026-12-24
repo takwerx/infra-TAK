@@ -1,0 +1,82 @@
+{% extends 'base.html' %}
+{% block title %}Home — infra-TAK{% endblock %}
+{% block page_css %}<style>
+/* ops #2556: the user portal. Mobile first: one column by default, wider below. */
+.portal-main{flex:1;min-width:0;overflow-y:auto;padding:16px;max-width:960px}
+.portal-h{font-size:18px;font-weight:700;margin-bottom:4px}
+.portal-sub{font-size:12px;color:var(--text-dim);margin-bottom:16px}
+.portal-sec{font-size:12px;color:var(--text-dim);text-transform:uppercase;letter-spacing:1.5px;margin:20px 0 10px;font-weight:600}
+.portal-links{display:grid;grid-template-columns:1fr;gap:10px}
+.portal-link{display:flex;align-items:center;gap:12px;min-height:56px;padding:12px 14px;background:var(--bg-card);border:1px solid var(--border);border-radius:12px;color:var(--text-primary);text-decoration:none;font-size:14px;font-weight:600}
+.portal-link:hover{border-color:var(--border-hover)}
+.portal-link .material-symbols-outlined{font-size:24px;color:var(--accent)}
+.portal-empty{font-size:13px;color:var(--text-dim);padding:12px 0}
+.ann{background:var(--bg-card);border:1px solid var(--border);border-left:4px solid var(--accent);border-radius:12px;padding:14px;margin-bottom:12px;overflow-wrap:anywhere}
+.ann.warn{border-left-color:var(--yellow)}
+.ann.urgent{border-left-color:#ef4444}
+.ann h3{font-size:15px;margin-bottom:6px}
+.ann .meta{font-size:11px;color:var(--text-dim);margin-bottom:8px}
+.ann .abody{font-size:13px;color:var(--text-secondary);line-height:1.5}
+.ann .abody p{margin-bottom:8px}
+.ann .abody ul{margin:0 0 8px 18px}
+.ann .abody a{color:var(--accent)}
+.ann img.banner{display:block;width:100%;max-height:220px;object-fit:cover;border-radius:8px;margin-bottom:10px}
+.pform{display:grid;gap:10px;background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:14px}
+.pform label{font-size:12px;color:var(--text-dim);display:grid;gap:4px}
+.pform input[type=text],.pform input[type=datetime-local],.pform select,.pform textarea{width:100%;min-height:44px;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-primary);color:var(--text-primary);font-family:inherit;font-size:14px}
+.pform textarea{min-height:120px}
+.pbtn{min-height:44px;padding:10px 16px;border-radius:8px;border:1px solid var(--border-hover);background:var(--bg-card);color:var(--text-primary);font-family:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.pbtn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.pbtn.danger{color:#ef4444}
+.prow{display:flex;gap:8px;flex-wrap:wrap}
+.pmsg{font-size:12px;min-height:16px}
+.pmsg.err{color:#ef4444}
+@media (min-width: 640px){
+.portal-main{padding:24px}
+.portal-links{grid-template-columns:repeat(2,1fr)}
+}
+</style>{% endblock %}
+{% block content %}
+<div class="portal-main" id="portal-main" data-can-manage="{{ 'yes' if can_manage else 'no' }}" data-role="{{ portal_role }}" data-agencies="{{ portal_agencies|join(',') }}">
+  <div class="portal-h">Home</div>
+  <div class="portal-sub">Your tools and the latest news.</div>
+
+  <div class="portal-sec">Announcements</div>
+  <div id="portal-anns"><div class="portal-empty">Loading…</div></div>
+
+  <div class="portal-sec">Your tools</div>
+  <div class="portal-links" id="portal-links"></div>
+  <div class="portal-empty" id="portal-links-empty" style="display:none">No tools are set up yet.</div>
+
+  {% if can_manage %}
+  <div class="portal-sec">Manage announcements</div>
+  <form class="pform" id="pform" autocomplete="off">
+    <label>Who sees it
+      <select id="pf-scope"></select>
+    </label>
+    <label id="pf-agency-wrap" style="display:none">Agency abbreviation
+      <input type="text" id="pf-agency" maxlength="24" placeholder="for example ACME">
+    </label>
+    <label>Title <input type="text" id="pf-title" maxlength="120" required></label>
+    <label>Text (**bold**, *italic*, - list, [label](https://link))
+      <textarea id="pf-body" maxlength="4000"></textarea>
+    </label>
+    <label>Style
+      <select id="pf-style"><option value="info">Info</option><option value="warn">Warning</option><option value="urgent">Urgent</option></select>
+    </label>
+    <label><span><input type="checkbox" id="pf-pinned"> Keep at the top</span></label>
+    <label>Show from (optional) <input type="datetime-local" id="pf-pub"></label>
+    <label>Hide after (optional) <input type="datetime-local" id="pf-exp"></label>
+    <label>Banner image (optional, PNG, JPEG or WebP, 512 KB at most) <input type="file" id="pf-img" accept="image/png,image/jpeg,image/webp"></label>
+    <div class="prow">
+      <button type="submit" class="pbtn primary" id="pf-save">Publish</button>
+      <button type="button" class="pbtn" id="pf-cancel" style="display:none">Cancel edit</button>
+    </div>
+    <div class="pmsg" id="pf-msg"></div>
+  </form>
+  <div class="portal-sec">Your announcements</div>
+  <div id="portal-manage"></div>
+  {% endif %}
+</div>
+<script src="/static/portal.js"></script>
+{% endblock %}

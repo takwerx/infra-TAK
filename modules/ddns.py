@@ -315,10 +315,12 @@ def _fail(config_dir, cfg, now, outcome, msg, secrets):
     return outcome
 
 
-def check_drift(config_dir, ip_fn, alert_fn, resolver=None, now=None):
+def check_drift(config_dir, ip_fn, alert_fn, resolver=None, now=None, hold_fn=None):
     """W7: alert when the hostname's A record is not this box's public IP. Returns the outcome word.
 
-    Outcomes: hidden, idle, grace, no-ip, ok, alerted, alert-failed, quiet (drift already alerted).
+    Outcomes: hidden, idle, grace, no-ip, ok, alerted, alert-failed, quiet (drift already alerted),
+    held (`hold_fn()` is true: Guard Dog maintenance mode is on, so no mail and no log line; the
+    next tick looks again, and a drift that is still there when maintenance ends gets its mail).
     The name gets DRIFT_GRACE seconds after the last successful push to catch up. One alert per
     drift (per IP), repeated at most once a day. `alert_fn(subject, body)` sends the mail; it never
     gets the token. A drift that ends clears the memory, so the next drift alerts again.
@@ -348,6 +350,11 @@ def check_drift(config_dir, ip_fn, alert_fn, resolver=None, now=None):
         if (cfg.get('drift_alerted_ip') == ip
                 and now - float(cfg.get('drift_alerted_at') or 0) < DRIFT_REPEAT):
             return 'quiet'
+        try:
+            if hold_fn and hold_fn():
+                return 'held'
+        except Exception:
+            pass
         subject = 'Dynamic DNS: %s does not point to this box' % cfg['hostname']
         body = ('The name %s answers %s. This box\'s public IP is %s.\n'
                 'Clients that use the name will not reach this box.\n'
@@ -454,7 +461,7 @@ def router_steps(local, fingerprint, ports):
     return {'gateway': gateway, 'lan_ip': box, 'router': match_router(fingerprint), 'rows': forward_rows(ports, box)}
 
 
-def run_loop(config_dir, ip_fn, sleep=time.sleep, keep_going=lambda: True, alert_fn=None):
+def run_loop(config_dir, ip_fn, sleep=time.sleep, keep_going=lambda: True, alert_fn=None, hold_fn=None):
     """The body of the `ddns-updater` thread. A tick error never ends the loop."""
     sleep(START_DELAY)
     while keep_going():
@@ -464,7 +471,7 @@ def run_loop(config_dir, ip_fn, sleep=time.sleep, keep_going=lambda: True, alert
             log('updater tick error: %s' % type(e).__name__)
         if alert_fn:
             try:
-                check_drift(config_dir, ip_fn, alert_fn)
+                check_drift(config_dir, ip_fn, alert_fn, hold_fn=hold_fn)
             except Exception as e:
                 log('drift check error: %s' % type(e).__name__)
         sleep(TICK_SECONDS)

@@ -219,6 +219,7 @@ class Box:
             '_guarddog_server_identifier': lambda s: 'test-box (10.0.0.1)',
             '_guarddog_send_alert_email_via_relay': lambda to, subj, body: self.mails.append((to, subj, body)) or True,
             # ops #222: TAK Portal's Print is not installed on this box (its tests load the real ones)
+            '_compose_error': lambda r, limit=400: (r.stdout or r.stderr or '')[-limit:],   # its own test: test_compose_error_text.py
             '_cloudtak_print_drift': lambda d: [],
             '_cloudtak_print_converge': lambda d, plog=None: 'absent',
         }

@@ -664,6 +664,57 @@ def test_scheduler_wires_the_alert_to_guard_dog_mail():
     assert "guarddog_alert_email" in body and '_guarddog_send_alert_email_via_relay(' in body
 
 
+# ── Guard Dog maintenance mode (ops #2276) ──────────────────────────────────
+
+def test_drift_mail_waits_while_maintenance_is_on_then_goes_out(tmp_path, on):
+    d = _pushed(tmp_path)
+    m = _Mail()
+    ddns.log_clear()
+    hold = {'on': True}
+    for t in range(3):   # a long maintenance window: no mail, no log line, no state change
+        assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=LATE + t * 300,
+                                hold_fn=lambda: hold['on']) == 'held'
+    assert m.sent == [] and ddns.log_entries() == []
+    assert 'drift_alerted_at' not in ddns.load(d)
+    hold['on'] = False   # maintenance ends and the name still points elsewhere
+    assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=LATE + 900,
+                            hold_fn=lambda: hold['on']) == 'alerted'
+    assert len(m.sent) == 1
+
+
+def test_drift_hold_never_hides_a_recovered_name_or_breaks_on_error(tmp_path, on):
+    d = _pushed(tmp_path)
+    # the name is right: nothing to hold
+    assert ddns.check_drift(d, lambda: IP1, _Mail(), lambda h: IP1, now=LATE, hold_fn=lambda: True) == 'ok'
+
+    def boom():
+        raise RuntimeError('x')
+    # a broken maintenance check must not stop the alert
+    m = _Mail()
+    assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=LATE, hold_fn=boom) == 'alerted'
+
+
+def test_the_ip_push_keeps_running_during_maintenance(tmp_path, on, monkeypatch):
+    """Maintenance only holds the drift mail. The push changes nothing on the box."""
+    d = str(tmp_path)
+    ddns.save(d, _cfg())
+    pushed = []
+    monkeypatch.setattr(ddns, 'push', lambda cfg, ip, *a, **k: (pushed.append(ip) or (True, 'updated')))
+    monkeypatch.setattr(ddns, 'START_DELAY', 0)
+    m = _Mail()
+    ticks = iter([True, False])
+    ddns.run_loop(d, lambda: IP1, sleep=lambda s: None, keep_going=lambda: next(ticks),
+                  alert_fn=m, hold_fn=lambda: True)
+    assert pushed == [IP1]
+    assert m.sent == []
+
+
+def test_scheduler_holds_the_drift_mail_on_guard_dog_maintenance():
+    body = APP[APP.index('def _ddns_scheduler'):]
+    body = body[:body.index('\n\n\n')]
+    assert 'hold_fn=lambda: bool(_guarddog_maintenance_active())' in body
+
+
 # ── W6: reachability check uses the name (only when released) ───────────────
 
 def test_verify_uses_the_ddns_name_only_when_released_and_no_fqdn():

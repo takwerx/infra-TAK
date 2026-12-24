@@ -2996,6 +2996,27 @@ def _probe_pause(seconds):
     time.sleep(seconds)
 
 
+def _app_answers(port, wait=None):
+    """True once ATLAS answers HTTP on its loopback port, False after `wait` seconds. The log said
+    "deployed" about 15 seconds before that, so an operator who opened the page at once got a
+    502 (ops 1279). A login page or a 404 is an answer; only no answer, or a 5xx, is not."""
+    import urllib.request as _urlreq
+    import urllib.error as _urlerr
+    deadline = time.monotonic() + (_PROBE_WAIT if wait is None else wait)
+    while True:
+        try:
+            with _urlreq.urlopen('http://127.0.0.1:%d/' % int(port), timeout=5):
+                return True
+        except _urlerr.HTTPError as err:
+            if err.code < 500:
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        _probe_pause(2)
+
+
 def _probe_until_answered(ctx, inst, secret, wait=None):
     """`_probe_device_gate`, repeated until ATLAS answers or `wait` seconds pass.
     Returns `'unknown'` only when ATLAS never answered."""
@@ -5319,7 +5340,12 @@ def deploy(ctx, job, params):
             plog(f'      ssh -L {_app_port}:127.0.0.1:{_app_port} <this host>')
 
         plog('')
-        plog('✓ ATLAS deployed.')
+        plog('  Waiting for ATLAS to answer...')
+        if _app_answers(_app_port):
+            plog('✓ ATLAS deployed.')
+        else:
+            plog('✓ ATLAS deployed, but it is still starting. The page shows an error until it is up;')
+            plog('  if that lasts more than a few minutes, look at Logs on this page.')
         if fqdn:
             plog(f'  Console:  https://{_pub_host(ctx, fqdn, None)}/')
             plog(f'  Devices:  https://{fqdn}:{DEVICE_PORT}/  (mutual TLS)')
@@ -7678,6 +7704,13 @@ def uninstall(ctx, job, params):
     are busy must not leave four others installed, and an uninstall that
     half-worked is not a thing to report as done.
     """
+    # ⚠️ This removes every deployment. A caller that names one meant only that
+    # one, and answering by destroying the others is not recoverable (ops #1033
+    # item 8): a device CA that is gone means a factory reset in person.
+    if (params or {}).get('slug'):
+        return {'success': False,
+                'error': 'Nothing was removed. This removes every ATLAS on this box, and the request named one '
+                         'deployment. Use Remove on that deployment (/api/atlas/instances/<name>/remove).'}
     steps, errs = [], []
 
     found = load_instances(ctx)
