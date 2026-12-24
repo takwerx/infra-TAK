@@ -163,12 +163,25 @@ def test_set_route_takes_only_the_three_modules_and_a_real_boolean():
 
 # ── nothing runs unguarded: post-update ──────────────────────────────────────
 
+def _is_hands_off_text(seg, key=None):
+    """True when `seg` holds the hands-off check. For CloudTAK the check can also be
+    `_cloudtak_standdown(...)`: it is `_hands_off_skip('cloudtak', ...)` or the Guard Dog maintenance
+    check (ops #2276). The test below pins that wrapper."""
+    if 'hands_off_skip' in seg and (key is None or f"'{key}'" in seg):
+        return True
+    return '_cloudtak_standdown(' in seg and key in (None, 'cloudtak')
+
+
 def _first_stmt_is_guard(fn, key):
     body = [n for n in fn.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))]   # skip docstring
     node = body[0]
-    return (isinstance(node, ast.If) and 'hands_off_skip' in ast.get_source_segment(APP, node.test)
-            and f"'{key}'" in ast.get_source_segment(APP, node.test)
+    return (isinstance(node, ast.If) and _is_hands_off_text(ast.get_source_segment(APP, node.test), key)
             and isinstance(node.body[0], ast.Return))
+
+
+def test_cloudtak_standdown_is_the_hands_off_check_plus_maintenance():
+    s = _src('_cloudtak_standdown')
+    assert "_hands_off_skip('cloudtak'" in s and '_maintenance_skip(' in s
 
 
 @pytest.mark.parametrize('fn,key', [
@@ -207,7 +220,7 @@ def _ancestors_with_guard(tree_root, call):
     n = call
     while n in parents:
         child, n = n, parents[n]
-        if isinstance(n, ast.If) and 'hands_off_skip' in ast.get_source_segment(APP, n.test):
+        if isinstance(n, ast.If) and _is_hands_off_text(ast.get_source_segment(APP, n.test)):
             return True
         if _is_gate_try(n) and child in n.body[1:]:
             return True
@@ -420,7 +433,7 @@ def _post_update_guarded(fn, call):
         child, n = n, parents[n]
         if isinstance(n, (ast.If, ast.IfExp, ast.BoolOp)):
             test = n.test if not isinstance(n, ast.BoolOp) else n
-            if 'hands_off_skip' in ast.get_source_segment(APP, test):
+            if _is_hands_off_text(ast.get_source_segment(APP, test)):
                 return True
         if _is_gate_try(n) and child in n.body[1:]:
             return True
@@ -428,11 +441,13 @@ def _post_update_guarded(fn, call):
         # act on: the same-version compose self-heal sets `_heal_msg = None` and every step below
         # is under `if _heal_msg`)
         if (isinstance(n, ast.Try) and n.body and child in n.body[1:]
-                and 'hands_off_skip' in ast.get_source_segment(APP, n.body[0])):
+                and _is_hands_off_text(ast.get_source_segment(APP, n.body[0]))):
             return True
         if isinstance(n, ast.FunctionDef) and n is not fn and n.name != call.func.id:
             src = ast.get_source_segment(APP, n)
             if "_hands_off_skip('" in src and _first_stmt_is_guard(n, src.split("_hands_off_skip('", 1)[1].split("'", 1)[0]):
+                return True
+            if '_cloudtak_standdown(' in src and _first_stmt_is_guard(n, 'cloudtak'):
                 return True
     return False
 

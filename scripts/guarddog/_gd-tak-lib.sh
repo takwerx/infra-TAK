@@ -780,6 +780,32 @@ gd_backoff_skip() {
   return 0
 }
 
+# ops #2276 (public #1108): the operator's maintenance mode, with an END TIME. The console writes
+# the end time (epoch seconds) to /var/lib/takguard/maintenance. While now < end time, Guard Dog
+# changes nothing and sends no mail. Every acting watcher has the same check inline at the top of
+# the script (no lib needed there). A watcher that is already running calls this function right
+# before each restart, start or repair, so a run that began before the operator pressed the switch
+# stops before its next change:
+#     gd_maintenance tak-cloudtak-watch && exit 0
+# Same rules as the inline check and as modules/guarddog_maintenance.py (a test keeps all three in
+# step): one number, 10 digits at most, in the future, no more than 73 hours ahead. Anything else
+# (no file, empty, text, a past time, a far-future time) returns 1: act as before.
+gd_maintenance() {
+  local f=/var/lib/takguard/maintenance name="${1:-guarddog}" until now seen
+  [ -f "$f" ] || return 1
+  until="$(head -c 12 "$f" 2>/dev/null | tr -cd '0-9')"
+  [ -n "$until" ] && [ "${#until}" -le 10 ] || return 1
+  now="$(date +%s)"
+  [ "$now" -lt "$until" ] 2>/dev/null || return 1
+  [ "$until" -le $(( now + 262800 )) ] 2>/dev/null || return 1
+  seen="/var/lib/takguard/maintenance.${name//[^a-z0-9-]/}.logged"
+  if [ "$(cat "$seen" 2>/dev/null)" != "$until" ]; then
+    echo "$(date): ${name}: stand-down — maintenance mode is on (until $(date -d "@$until" 2>/dev/null || echo "$until"))" >> /var/log/takguard/restarts.log 2>/dev/null
+    echo "$until" > "$seen" 2>/dev/null
+  fi
+  return 0
+}
+
 # ops #2385: restart-loop episodes. A watcher that restarts a module over and over said nothing
 # new after the first mail: a TAK Portal sat in a restart loop for 46 hours. The watcher
 # appends one epoch line per restart it does (gd_restart_record), asks how many fall in the

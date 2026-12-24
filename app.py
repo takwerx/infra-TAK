@@ -100,6 +100,7 @@ from modules import atlas_access as _atlas_access
 from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branch
 from modules import cloudtak_username_files as _ctuf   # ops #2569: uploads of users with capital letters in the name
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
+from modules import guarddog_maintenance as _gdm   # ops #2276: Guard Dog maintenance switch with an end time
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
@@ -40753,6 +40754,8 @@ def run_guarddog_deploy(alert_email, keep_off=False):
             'send-alert-email.sh', 'tak-boot-sequencer.sh', 'tak-post-start.sh',
             # ops #228: opens/closes the quiet window for T&E, drills and box tests.
             'gd-quiet.sh',
+            # ops #2276: Guard Dog maintenance mode from the command line (console may be down).
+            'gd-maintenance.sh',
             # v10.1.46 (W1/W2): the boot client gate on 8089 and the session
             # visibility watcher. Both are fleet-wide — the gate no-ops on a box
             # with no firewall backend, the watcher no-ops until TAK is up.
@@ -65846,6 +65849,105 @@ def hands_off_set_api():
     return jsonify({'success': True, 'module': key, 'on': body['on'], 'guarddog_synced': bool(synced)})
 
 
+# ── ops #2276 (public #1108): Guard Dog maintenance mode ─────────────────────────────────────
+# One switch with an END TIME. The only state is /var/lib/takguard/maintenance (epoch seconds), read by
+# every acting Guard Dog watcher. See modules/guarddog_maintenance.py for the rules both sides share.
+def _guarddog_maintenance_text():
+    """The maintenance file text, or None when there is no file (or it cannot be read)."""
+    try:
+        return _read_priv(_gdm.GUARDDOG_FILE)
+    except Exception:
+        return None
+
+
+def _guarddog_maintenance_active():
+    """End time (epoch) when maintenance is on right now, else None. Never raises."""
+    try:
+        return _gdm.active_until(_guarddog_maintenance_text(), time.time())
+    except Exception:
+        return None
+
+
+def _guarddog_maintenance_scripts_ready():
+    """True when the installed watchers know about the end time (an older box has scripts that ignore it)."""
+    seen = 0
+    for name in ('tak-cloudtak-watch.sh', 'tak-process-watch.sh'):
+        p = '/opt/tak-guarddog/' + name
+        try:
+            txt = _read_priv(p)
+        except Exception:
+            continue
+        seen += 1
+        if _gdm.SCRIPT_MARKER not in txt:
+            return False
+    return seen > 0
+
+
+def _guarddog_maintenance_status():
+    return _gdm.status(_guarddog_maintenance_text(), time.time(), _guarddog_maintenance_scripts_ready())
+
+
+def _maintenance_skip(what):
+    """True (and one journal line) when `what` must wait because Guard Dog maintenance mode is on.
+    For the console's OWN recurring and start-up actors that change CloudTAK (auto-repair, heals,
+    converges). Never for something the operator asked for with a button. Never raises."""
+    until = _guarddog_maintenance_active()
+    if until:
+        print(f"Guard Dog maintenance mode is on (until {until}): skipping {what}", flush=True)
+        return True
+    return False
+
+
+def _cloudtak_standdown(what):
+    """Hands off for CloudTAK, or maintenance mode: the console's own CloudTAK actors skip `what`."""
+    return _hands_off_skip('cloudtak', what) or _maintenance_skip(what)
+
+
+@app.route('/api/guarddog/maintenance', methods=['GET'])
+@login_required
+def guarddog_maintenance_get():
+    if not os.path.exists('/opt/tak-guarddog'):
+        return jsonify({'error': 'Guard Dog is not installed'}), 400
+    return jsonify(_guarddog_maintenance_status())
+
+
+@app.route('/api/guarddog/maintenance', methods=['POST'])
+@login_required
+def guarddog_maintenance_set():
+    """Start maintenance mode. {hours: whole number 1..72}. The end time is required: no open-ended mode."""
+    if not os.path.exists('/opt/tak-guarddog'):
+        return jsonify({'error': 'Guard Dog is not installed'}), 400
+    body = request.get_json(silent=True) or {}
+    hours = _gdm.clean_hours(body.get('hours'))
+    if hours is None:
+        return jsonify({'error': f'Say how many hours, a whole number from 1 to {_gdm.MAX_HOURS}.'}), 400
+    try:
+        _write_priv(_gdm.GUARDDOG_FILE, _gdm.file_text(time.time(), hours), perm=0o644)
+    except Exception as e:
+        print(f"Guard Dog maintenance: could not write the end time ({str(e)[:160]})", flush=True)
+        return jsonify({'error': 'Could not write the maintenance end time.'}), 500
+    st = _guarddog_maintenance_status()
+    audit('guarddog:maintenance', f'on for {hours}h')
+    print(f"Guard Dog maintenance: ON for {hours} h, ends {st.get('until')} (operator)", flush=True)
+    return jsonify(dict(st, success=True))
+
+
+@app.route('/api/guarddog/maintenance', methods=['DELETE'])
+@login_required
+def guarddog_maintenance_end():
+    """End maintenance mode now. Writes 0 (a past time), the same as an end time that has passed."""
+    if not os.path.exists('/opt/tak-guarddog'):
+        return jsonify({'error': 'Guard Dog is not installed'}), 400
+    try:
+        _write_priv(_gdm.GUARDDOG_FILE, '0\n', perm=0o644)
+    except Exception as e:
+        print(f"Guard Dog maintenance: could not end it ({str(e)[:160]})", flush=True)
+        return jsonify({'error': 'Could not end maintenance mode.'}), 500
+    audit('guarddog:maintenance', 'ended by operator')
+    print("Guard Dog maintenance: OFF (operator)", flush=True)
+    return jsonify(dict(_guarddog_maintenance_status(), success=True))
+
+
 @app.route('/api/cloudtak/control', methods=['POST'])
 @login_required
 def cloudtak_control():
@@ -67424,7 +67526,7 @@ def _cloudtak_ice_watch_tick(log=None):
         want = _cloudtak_ice_move_due(settings, text)
         if want is None:
             return 'idle'
-        if _module_hands_off('cloudtak', settings):
+        if _module_hands_off('cloudtak', settings) or _guarddog_maintenance_active():   # ops #2276
             return 'idle'
         busy = _console_busy_reason()
         if busy:
@@ -69408,12 +69510,14 @@ def _etlrunner_startup_converge():
 def _etlrunner_hooks_loop():
     time.sleep(90)
     try:
-        _etlrunner_startup_converge()
+        if not _maintenance_skip('the ETL Runner start-up converge'):   # ops #2276: it rebuilds and starts etl-shim
+            _etlrunner_startup_converge()
     except Exception as e:
         print(f"[etlrunner] startup converge: {e}", flush=True)
     while True:
         try:
-            if _etlrunner_cfg().get('enabled') or _etlrunner_cfg().get('hooks_route'):
+            if (_etlrunner_cfg().get('enabled') or _etlrunner_cfg().get('hooks_route')) \
+                    and not _guarddog_maintenance_active():   # ops #2276: it edits the Caddy route and reloads
                 _etlrunner_hooks_converge()
         except Exception as e:
             print(f"[etlrunner] webhooks route check: {e}", flush=True)
@@ -143113,7 +143217,7 @@ def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0, db_heal=False
 
 
 def _startup_harden_cloudtak_ports():
-    if _hands_off_skip('cloudtak', 'the CloudTAK port hardening'):
+    if _cloudtak_standdown('the CloudTAK port hardening'):
         return
     try:
         _ct_dir = os.path.expanduser('~/CloudTAK')
@@ -143227,7 +143331,7 @@ def _startup_heal_cloudtak_media_hls():
     back to the image default (e.g. an out-of-band `docker compose up`). This is the
     Guard-Dog-independent backbone of the self-heal — the recreate hooks just make
     convergence immediate instead of waiting for the next boot."""
-    if _hands_off_skip('cloudtak', 'the CloudTAK media heal'):
+    if _cloudtak_standdown('the CloudTAK media heal'):
         return
     try:
         _ct_dir = os.path.expanduser('~/CloudTAK')
@@ -143248,7 +143352,7 @@ def _startup_heal_cloudtak_etl_layer():
     """ops #969: the same check-before-apply heal as above for the ETL layer routes, after every console
     start, but off the start path (an edit restarts the api, a minute or two) and only when no compose
     or build run is changing the stack. If it is busy, Guard Dog's drift check ('etl') repairs it later."""
-    if _hands_off_skip('cloudtak', 'the CloudTAK ETL layer heal'):
+    if _cloudtak_standdown('the CloudTAK ETL layer heal'):
         return
     def _run():
         try:
@@ -143279,7 +143383,8 @@ def _startup_cloudtak_api_token():
             gate = threading.Event()
             gate.wait(90)
             while True:
-                _cloudtak_api_ensure('console start' if not gate.is_set() else 'periodic')
+                if not _maintenance_skip('the CloudTAK API token check'):   # ops #2276
+                    _cloudtak_api_ensure('console start' if not gate.is_set() else 'periodic')
                 gate.set()
                 threading.Event().wait(600)
         except Exception as _e:
@@ -143509,6 +143614,8 @@ def _cloudtak_autorepair_request(settle_s=None, job=False):
     ops #1273: hands off for CloudTAK answers ok and changes nothing."""
     if _module_hands_off('cloudtak'):
         return {'state': 'ok', 'detail': 'hands off is ON for CloudTAK: nothing was changed'}
+    if _guarddog_maintenance_active():   # ops #2276: Guard Dog maintenance mode
+        return {'state': 'ok', 'detail': 'Guard Dog maintenance mode is ON: nothing was changed'}
     ct_dir = os.path.expanduser('~/CloudTAK')
     with _cloudtak_autorepair_lock:
         if cloudtak_autorepair_status.get('running'):
@@ -143604,10 +143711,16 @@ def _cloudtak_autorepair_run(ct_dir, drift):
     by a fresh drift check, not by exit codes."""
     def _log(m):
         print(f"[cloudtak-autorepair] {str(m).strip()}", flush=True)
-    result, why = 'failed', ''
+    result, why, stood_down = 'failed', '', False
     try:
         first = drift
         for _pass in range(CLOUDTAK_AUTOREPAIR_PASSES):
+            if _guarddog_maintenance_active():
+                # ops #2276: the operator started maintenance after this repair began. Change nothing more,
+                # and do not count it as a failure (a failure sends Guard Dog's "action needed" mail).
+                _log('Guard Dog maintenance mode is on: repair stopped before its next change')
+                result, stood_down = 'stood_down', True
+                break
             if drift['kind'] == 'db' or (drift.get('db_login') is False and drift['kind'] != 'recreate'):
                 # ops #1615: the database refuses the .env password (a TAK Portal job made it with
                 # CloudTAK's own `docker`). No recreate changes that; set the role, restart the api,
@@ -143669,7 +143782,9 @@ def _cloudtak_autorepair_run(ct_dir, drift):
             if not after['kind']:
                 break    # the job left the stack clean: nothing more to repair
             _log(f'another job changed CloudTAK during the repair — repairing again (pass {_pass + 2})')
-        if not why:
+        if stood_down:
+            pass
+        elif not why:
             result = 'repaired'
             if first['kind'] == 'recreate' or drift['kind'] == 'recreate':
                 _ct_recreate_clear()
@@ -150604,6 +150719,12 @@ def _post_update_service_recovery_sweep(plog):
     started_units = []
     errors = []
 
+    # ops #2276: this sweep starts whatever is stopped, including what the operator stopped on
+    # purpose. While Guard Dog maintenance mode is on, leave everything as it is.
+    if _maintenance_skip('the post-update sweep that starts stopped services'):
+        plog("  Guard Dog maintenance mode is on: not starting stopped services")
+        return {'containers_started': started_containers, 'units_started': started_units, 'errors': errors}
+
     try:
         r = subprocess.run(
             _sudo_wrap(['docker', 'ps', '-a', '--format', '{{.Names}}\t{{.State}}']),
@@ -151304,7 +151425,9 @@ def _post_update_auto_deploy():
                         print(f"Post-update: TAK Portal reconfigure error: {e}")
 
             def _auto_cloudtak():
-                if _hands_off_skip('cloudtak', 'the post-update CloudTAK redeploy'):
+                # ops #2276: this step runs `docker compose up -d`, which starts a CloudTAK container the
+                # operator stopped on purpose. Hands-off and Guard Dog maintenance mode both stop it.
+                if _cloudtak_standdown('the post-update CloudTAK redeploy'):
                     return
                 _auto_deploy_active['cloudtak'] = True
                 try:
@@ -153528,7 +153651,7 @@ def _selfheal_cloudtak_corrupt_icons(plog=None):
     undecodable icon rows from the postgis DB, and restart the api container.
     Idempotent no-op on healthy boxes / boxes without CloudTAK. Returns True only
     when a heal was performed."""
-    if _hands_off_skip('cloudtak', 'the CloudTAK icon self-heal'):
+    if _cloudtak_standdown('the CloudTAK icon self-heal'):
         return False
     _log = plog or (lambda m: print(m, flush=True))
     try:
