@@ -40494,6 +40494,63 @@ def _fedhub_nonroot_local(cfg):
     return (cfg or {}).get('target_mode') != 'remote' and os.geteuid() != 0
 
 
+def _fedhub_local_sshd_ports(read=None, listdir=None):
+    """The TCP ports this box's sshd listens on, from sshd_config and its drop-ins (ops #2648).
+
+    Every `Port N` line counts (sshd takes more than one). No `Port` line anywhere: [22], sshd's
+    own default. `read` and `listdir` are the seams for a test; by default they are `_read_priv`
+    (the file may be 0600, and a non-root console reads it through the broker) and `os.listdir`."""
+    read = read or _read_priv
+    listdir = listdir or os.listdir
+    paths = ['/etc/ssh/sshd_config']
+    try:
+        paths += ['/etc/ssh/sshd_config.d/' + n for n in sorted(listdir('/etc/ssh/sshd_config.d'))
+                  if n.endswith('.conf')]
+    except OSError:
+        pass
+    ports = []
+    for path in paths:
+        try:
+            text = read(path)
+        except Exception:
+            continue
+        for line in text.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == 'port':
+                try:
+                    p = int(parts[1].split('#')[0].strip())
+                except ValueError:
+                    continue
+                if 1 <= p <= 65535 and p not in ports:
+                    ports.append(p)
+    return ports or [22]
+
+
+def _fedhub_local_ssh_before_enable(cfg, run, allow, ssh_ports=None):
+    """Make sure SSH stays reachable BEFORE the hub deploy runs `ufw --force enable` on THIS box (ops #2648).
+
+    ufw's default input policy is DROP, so enabling it on a box whose ufw was off shuts out every
+    new SSH connection unless the sshd ports are allowed first. The allow runs only while ufw is NOT
+    active: an active firewall is left as it is (an operator may have scoped SSH to one address on
+    purpose, and a broad allow would widen that).
+
+    `run` is `_module_run` and `allow` is `_fw_allow` (the seams for a test). Returns
+    (ports, ok): the ports it allowed (empty when ufw is already active) and False when an allow
+    failed. The caller must NOT enable ufw when ok is False."""
+    ports = list(ssh_ports) if ssh_ports else _fedhub_local_sshd_ports()
+    _ok, out = run(cfg, 'sudo ufw status 2>/dev/null | grep -q "^Status: active" && echo ufw-active || echo ufw-off',
+                   timeout=15)
+    if 'ufw-active' in (out or ''):
+        return [], True
+    done = []
+    for p in ports:
+        ok, _msg = allow(p)
+        if not ok:
+            return done, False
+        done.append(p)
+    return done, True
+
+
 def _fedhub_yaml_scalar(value):
     """A value for a one-line `key: value` in a hub yml. Safe text stays as it is; anything else becomes a
     YAML single-quoted scalar (the old shell wrote shlex.quote(value), the same text for a value without `'`)."""
@@ -41411,10 +41468,20 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             plog('✓ Firewall: SSH; 8080/9100 scoped to console (broad allow removed); 9101-9103 public (federation peers)')
         else:
             # Local: open federation protocol ports; Caddy handles 8080/9100 via localhost
+            # ops #2648: allow SSH BEFORE `ufw --force enable` (the old step did not: a box whose ufw
+            # was off dropped every new SSH connection once the deploy turned ufw on). If the SSH
+            # allow fails, ufw is NOT enabled.
+            _ssh_done, _ssh_ok = _fedhub_local_ssh_before_enable(cfg, _module_run, _fw_allow)
             for p in ('9101/tcp', '9102/tcp', '9103/tcp'):
                 _module_run(cfg, f'sudo ufw allow {p} > /dev/null 2>&1; true', timeout=15)
-            _module_run(cfg, 'sudo ufw --force enable > /dev/null 2>&1; true', timeout=15)
-            plog('✓ Firewall: 9101-9103 open for federation peers (8080/9100 not exposed — Caddy proxies locally)')
+            if _ssh_ok:
+                _module_run(cfg, 'sudo ufw --force enable > /dev/null 2>&1; true', timeout=15)
+                plog('✓ Firewall: 9101-9103 open for federation peers (8080/9100 not exposed — Caddy proxies locally)')
+                if _ssh_done:
+                    plog(f'✓ Firewall: SSH ({", ".join(str(s) for s in _ssh_done)}/tcp) allowed before ufw was enabled')
+            else:
+                plog('⚠ Firewall: could not allow SSH, so ufw was NOT enabled (it would lock SSH out). '
+                     '9101-9103 are allowed. Allow SSH in the firewall, then turn the firewall on.')
 
         plog('━━━ Verify ━━━')
         ok_9100, out_9100 = _module_run(cfg, 'ss -tlnp | grep :9100 || true', timeout=15)
