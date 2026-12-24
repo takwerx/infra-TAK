@@ -436,10 +436,9 @@ def _fn_source(src_text, name):
 
 
 def test_old_shell_strings_are_still_in_the_deploy_function_unchanged():
-    """Every line of the dev function is still there (compared without indent), except the five install-command lines.
+    """Every line of the dev function is still there (compared without indent), except the vendor configure.sh step.
 
-    ops #2645 moved those five lines into `_fedhub_install_cmd` (the install reads the .deb from the uploads folder
-    on a non-root console). The old `/tmp` form stays covered by tests/test_fedhub_broker_routes_ops2645.py."""
+    ops #2643 changed that step on purpose. The ops #2645 install lines are in dev now, so they are not an exception."""
     r = subprocess.run(['git', '-C', str(REPO), 'show', 'origin/dev:app.py'], capture_output=True, text=True)
     if r.returncode != 0:
         pytest.skip('origin/dev is not available here')
@@ -448,6 +447,14 @@ def test_old_shell_strings_are_still_in_the_deploy_function_unchanged():
     assert old and new
     new_lines = {l.strip() for l in new.split('\n')}
     missing = [l.strip() for l in old.split('\n') if l.strip() and l.strip() not in new_lines]
+    # ops #2643 also changed the vendor configure.sh step on purpose (the `test -x` runs under sudo and the log says
+    # what happened). Those three lines may go too; nothing else may.
+    by_2643 = {
+        "ok_dbcfg, dbcfg_out = _module_run(cfg, f'test -x {db_script} && sudo {db_script} 2>&1 || echo SKIP', timeout=60)",
+        "if dbcfg_out and 'SKIP' not in dbcfg_out:",
+        'plog(dbcfg_out[-1500:] if len(dbcfg_out) > 1500 else dbcfg_out)',
+    }
+    missing = [m for m in missing if m not in by_2643]
     moved = [
         '# Local .deb must be ./name.deb or apt treats the name as a repository package (and fails to locate it).',
         "fnq = shlex.quote('./' + deb_fn)",

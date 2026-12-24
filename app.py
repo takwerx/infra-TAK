@@ -41389,11 +41389,13 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                 plog('✓ MongoDB password configured in broker.yml')
 
             # --- Run vendor DB configure script ---
+            # ops #2643: the vendor scripts are mode 0744 owned by `tak`, so `test -x` as the SSH user
+            # said "no", the step fell to SKIP and the log still said "configured". The test runs under
+            # sudo now, and the log says what happened.
             db_script = f'{fh_dir}/scripts/db/configure.sh'
-            ok_dbcfg, dbcfg_out = _module_run(cfg, f'test -x {db_script} && sudo {db_script} 2>&1 || echo SKIP', timeout=60)
-            if dbcfg_out and 'SKIP' not in dbcfg_out:
-                plog(dbcfg_out[-1500:] if len(dbcfg_out) > 1500 else dbcfg_out)
-            plog('✓ MongoDB configured')
+            ok_dbcfg, dbcfg_out = _module_run(cfg, _fedhub_db_configure_cmd(db_script), timeout=60)
+            for _ln in _fedhub_db_configure_report(ok_dbcfg, dbcfg_out, db_script):
+                plog(_ln)
 
         # --- Certificate generation (mirrors installTAK fedWizard) ---
         plog('━━━ Generate Federation Hub certificates ━━━')
@@ -41922,6 +41924,66 @@ def _fedhub_sudo_refusal_lines(action, step):
         '  Allowing them is close to full root. If your policy cannot allow that, SSH as root for this task only.',
         '  Then retry.',
     ]
+
+
+def _fedhub_db_configure_cmd(db_script):
+    """ops #2643 — shell text that runs the vendor `scripts/db/configure.sh` on the hub host and
+    always prints one marker: `CFG_RC=<exit code>` when it ran, `CFG_SKIP` when it did not.
+
+    The vendor scripts are `-rwxr--r-- tak tak`, so the executable test must run under sudo: as
+    the SSH user (not root, not `tak`) `test -x` is false and the step used to be skipped without
+    a word. On this console's own box `_module_run` drops a leading `sudo ` (broker shim), so the
+    local form is the bare `test -x` and `configure.sh` it always was."""
+    q = shlex.quote(db_script)
+    return f'sudo test -x {q} && (sudo {q} 2>&1; echo CFG_RC=$?) || echo CFG_SKIP'
+
+
+_FEDHUB_VENDOR_MASK_RE = re.compile(r'(?i)pwd|pass(?:word|wd)|createUser|secret|token')
+
+
+def _fedhub_mask_vendor_lines(text):
+    """ops #2643 — the vendor `scripts/db/setup-db.sh` (run by configure.sh) prints the whole
+    `db.createUser({user: '..', pwd: '<the DB password>', ...})` line, and mongosh echoes the
+    statement when it fails. Any line that could hold a credential is replaced by a fixed note, so the
+    password never reaches the deploy log, the API reply or the browser. Whole lines, not a regex
+    on the value: a changed vendor format must not bring the password back."""
+    out = []
+    for ln in (text or '').splitlines():
+        out.append('[line hidden: it may hold a password]' if _FEDHUB_VENDOR_MASK_RE.search(ln) else ln)
+    return '\n'.join(out)
+
+
+def _fedhub_db_configure_report(ok, out, db_script):
+    """ops #2643 — log lines for the configure.sh step. A success says `✓ MongoDB configured`;
+    a skip or a failure is a warning (MongoDB is optional, MFDT only), never a success.
+    The vendor script prints the DB password, so every line goes through `_fedhub_mask_vendor_lines`."""
+    out = out or ''
+    m = None
+    for m in re.finditer(r'^CFG_RC=(\d+)\s*$', out, re.M):
+        pass
+    body = _fedhub_mask_vendor_lines(re.sub(r'^CFG_(RC=\d+|SKIP)\s*$', '', out, flags=re.M)).strip()
+    tail = body[-1500:] if len(body) > 1500 else body
+    lines = []
+    if m and m.group(1) == '0':
+        if tail:
+            lines.append(tail)
+        lines.append('✓ MongoDB configured')
+        return lines
+    if m:
+        if tail:
+            lines.append(tail)
+        lines.append(f'⚠ MongoDB was NOT configured: {db_script} exited with code {m.group(1)}. '
+                     'The Federation Hub still runs; MongoDB (used by MFDT only) has no login set up yet.')
+        return lines
+    if _fedhub_sudo_refused(out):
+        why = 'sudo on the hub host asked for a password'
+    elif re.search(r'^CFG_SKIP\s*$', out, re.M):
+        why = f'{db_script} was not found or is not executable'
+    else:
+        why = f'the command did not finish ({(body or "no output")[-200:]})'
+    lines.append(f'⚠ MongoDB was NOT configured: {why}. '
+                 'The Federation Hub still runs; MongoDB (used by MFDT only) has no login set up yet. Run Update to retry.')
+    return lines
 
 
 def _fedhub_ca_lockdown(cfg, fh_dir, plog=None):
