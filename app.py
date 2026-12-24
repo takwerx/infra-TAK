@@ -24103,6 +24103,33 @@ def _pull_base_images(build_dir, wrap=None, plog=None, timeout=300, extra_docker
     return failed
 
 
+# ops #2680: `docker image prune -f` after a good rebuild is housekeeping. On a box with many
+# images (test12 holds CloudTAK and TAK MDM) it took over 30 s; the old bare call raised
+# TimeoutExpired, the update thread recorded "failed", and the operator saw "Update failed" over
+# a portal that had updated fine.
+_IMAGE_PRUNE_TIMEOUT = 180
+
+
+def _prune_images_best_effort(cwd=None, wrap=None, timeout=_IMAGE_PRUNE_TIMEOUT):
+    """`docker image prune -f` (argv passed through `wrap`, e.g. _sudo_wrap). Returns '' when it
+    ran clean, else one line saying why not. Never raises: a slow or failed prune only leaves
+    dangling images behind, and the next update prunes them."""
+    _wrap = wrap or (lambda argv: argv)
+    try:
+        r = subprocess.run(_wrap(['docker', 'image', 'prune', '-f']), cwd=cwd,
+                           capture_output=True, text=True, timeout=timeout)
+        if r.returncode == 0:
+            return ''
+        lines = (r.stderr or r.stdout or '').strip().splitlines()
+        why = (lines[-1] if lines else f'rc={r.returncode}')[-300:]
+    except subprocess.TimeoutExpired:
+        why = f'timed out after {timeout}s'
+    except OSError as e:
+        why = str(e)[-300:] or 'could not run docker image prune'
+    print(f'[docker] image prune skipped (housekeeping, not an error): {why}', flush=True)
+    return why
+
+
 # ops #190 (GHSA-27r3-jxmh-p828, High): body-parser below 1.20.9 / 2.4.0 lets one request
 # with a compressed body crash the whole Node process. Parsing runs before routing, so it
 # needs no login and no real route. TAK Portal (2.3.0) and Remote Assist (1.20.5) are built
@@ -58920,7 +58947,8 @@ def _takportal_run_update(portal_dir):
                 settings_sync_error = cp_err or 'docker cp failed'
     except Exception as e:
         settings_sync_error = settings_sync_error or str(e)[:300]
-    subprocess.run(_sudo_wrap(['docker', 'image', 'prune', '-f']), cwd=portal_dir, capture_output=True, text=True, timeout=30)
+    # ops #2680: the build is done and good; a slow prune must not turn it into "failed".
+    _prune_images_best_effort(cwd=portal_dir, wrap=_sudo_wrap)
     _update_boot_stagger_service()  # v10.1.59: the project may have gained services
     time.sleep(3)
     vinfo = _get_takportal_version_info()
