@@ -517,6 +517,7 @@ def test_remove_deletes_src_prev_and_the_log(broker, tmp_path, monkeypatch):
     monkeypatch.setattr(broker, 'CMOD_LOG_DIR', str(logs))
     monkeypatch.setattr(broker, 'CMOD_UNIT_DIR', str(units))
     monkeypatch.setattr(broker, '_cmod_user_problem', lambda user: 'missing')
+    monkeypatch.setattr(broker.os, 'fchown', lambda *a: None)     # the log is root's; CI is not root
     real_run, ran = broker._cmod_run, []
 
     def fake_run(argv, timeout=60, **kw):
