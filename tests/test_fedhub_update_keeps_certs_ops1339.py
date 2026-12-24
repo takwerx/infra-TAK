@@ -172,6 +172,7 @@ class Update(base.Hub):
                 'deployed': self.deployed, 'target_mode': 'local', 'remote': {}},
             '_takserver_installed_local': lambda: False,
             '_fedhub_host_refusal': lambda cfg: None,  # ops #1953: the stand-in host has apt
+            '_tak_pkg_link_refusal': lambda run_remote=None, where='': '',  # ops #2639: no link
             '_fedhub_nonroot_local': lambda cfg: False,  # ops #2636: these tests cover the shell path (root console)
             '_find_fedhub_deb_in_uploads': lambda: ('takserver-fed-hub_5.8-RELEASE105_all.deb', '/tmp/x.deb'),
             '_fedhub_copy_file': lambda cfg, src, dst, timeout=300: (True, 'ok'),
