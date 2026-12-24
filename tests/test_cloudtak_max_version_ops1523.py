@@ -14,15 +14,16 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""infra-TAK holds CloudTAK at 14.10.0, the newest version tested (ops #1523).
+"""infra-TAK holds CloudTAK at 14.21.2, the newest version tested (ops #1523).
 
 CloudTAK 14.6.0 (Nov 30, 2026) added "Go Live" (a personal stream from a phone). It was held back
 while Go Live could not publish on our stack and the camera link stayed on the position report after
 "Stop Streaming". Go Live now goes through Caddy and port 8189 (ops #1813) and upstream fixed Stop,
-so Deploy and the Update button take up to 14.10.0 (tested Dec 7, 2026). Newer releases stay out until
-the same tests pass for them.
+so Deploy and the Update button took up to 14.10.0 (tested Dec 7, 2026). Dec 24, 2026: the ceiling moved to
+14.21.2 because the CloudTAK security fixes (GHSA-fw4q-9p2x-mxvg in 14.20.4, GHSA-8fg2-h3h3-r2hr in 14.21.1) exist
+only in newer versions. Newer releases stay out until the same tests pass for them.
 
-Without the ceiling the lookup returns the newest release, so every test below that names v14.10.0
+Without the ceiling the lookup returns the newest release, so every test below that names v14.21.2
 fails on the base code. A box that already runs a newer CloudTAK (it holds forward-only database
 migrations) is never moved back: the version card shows no update and the never-downgrade guards
 end Update and Deploy with "newer than the version we test".
@@ -100,8 +101,12 @@ class _Proc:
 
 # What GitHub could say once a release newer than the ceiling is out. Newest first, as GitHub sends it.
 RELEASES = [
-    {'tag_name': 'v14.11.0', 'draft': False, 'prerelease': False},
-    {'tag_name': 'v14.10.1', 'draft': False, 'prerelease': False},
+    {'tag_name': 'v14.22.0', 'draft': False, 'prerelease': False},
+    {'tag_name': 'v14.21.3', 'draft': False, 'prerelease': False},
+    {'tag_name': 'v14.21.2', 'draft': False, 'prerelease': False},
+    {'tag_name': 'v14.21.1', 'draft': False, 'prerelease': False},
+    {'tag_name': 'v14.20.4', 'draft': False, 'prerelease': False},
+    {'tag_name': 'v14.17.4', 'draft': False, 'prerelease': False},
     {'tag_name': 'v14.10.0', 'draft': False, 'prerelease': False},
     {'tag_name': 'v14.9.0', 'draft': False, 'prerelease': False},
     {'tag_name': 'v14.5.2', 'draft': False, 'prerelease': False},
@@ -111,7 +116,8 @@ RELEASES = [
 ]
 
 LS_REMOTE = '\n'.join('x\trefs/tags/' + t for t in
-                      ['v13.128.0', 'v14.1.1', 'v14.5.1', 'v14.5.2', 'v14.9.0', 'v14.10.0', 'v14.10.1', 'v14.11.0', 'nightly'])
+                      ['v13.128.0', 'v14.1.1', 'v14.5.1', 'v14.5.2', 'v14.9.0', 'v14.10.0', 'v14.17.4', 'v14.20.4',
+                       'v14.21.1', 'v14.21.2', 'v14.21.3', 'v14.22.0', 'nightly'])
 
 
 def _api_returns(monkeypatch, payload):
@@ -126,8 +132,10 @@ def _api_refuses(monkeypatch):
     monkeypatch.setattr(urllib.request, 'urlopen', boom)
 
 
-def test_ceiling_is_14_10_0_and_under_the_major_cap():
-    assert _top_level('CLOUDTAK_MAX_VERSION') == '14.10.0'
+def test_ceiling_is_14_21_2_and_under_the_major_cap():
+    assert _top_level('CLOUDTAK_MAX_VERSION') == '14.21.2'
+    # the security fixes: events-worker file read and URL fetch (14.20.4), private basemap data (14.21.1)
+    assert tuple(int(x) for x in _top_level('CLOUDTAK_MAX_VERSION').split('.')) >= (14, 21, 1)
     ceiling = tuple(int(x) for x in _top_level('CLOUDTAK_MAX_VERSION').split('.'))
     assert ceiling[0] <= _top_level('CLOUDTAK_MAX_MAJOR')
     # the offline pin must stay under the ceiling, or an offline Deploy would install above it
@@ -138,38 +146,38 @@ def test_ceiling_is_14_10_0_and_under_the_major_cap():
 def test_release_list_never_gives_a_release_above_the_ceiling(monkeypatch):
     ns = _ns()
     _api_returns(monkeypatch, RELEASES)
-    assert ns['_get_cloudtak_latest_release_tag'](use_cache=False) == 'v14.10.0'
-    assert ns['_cloudtak_release_cache']['tag'] == 'v14.10.0'
+    assert ns['_get_cloudtak_latest_release_tag'](use_cache=False) == 'v14.21.2'
+    assert ns['_cloudtak_release_cache']['tag'] == 'v14.21.2'
 
 
 def test_git_fallback_never_gives_a_release_above_the_ceiling(monkeypatch):
     ns = _ns()
     _api_refuses(monkeypatch)
     ns['subprocess'].run = staticmethod(lambda argv, **kw: _Proc(LS_REMOTE))
-    assert ns['_cloudtak_latest_tag_from_git']() == 'v14.10.0'
-    assert ns['_get_cloudtak_latest_release_tag'](use_cache=False) == 'v14.10.0'
+    assert ns['_cloudtak_latest_tag_from_git']() == 'v14.21.2'
+    assert ns['_get_cloudtak_latest_release_tag'](use_cache=False) == 'v14.21.2'
 
 
-def test_deploy_and_update_targets_are_14_10_0(monkeypatch):
+def test_deploy_and_update_targets_are_14_21_2(monkeypatch):
     ns = _ns()
     _api_returns(monkeypatch, RELEASES)
-    assert ns['_get_cloudtak_target_release_tag'](use_cache=False) == 'v14.10.0'
-    assert ns['_get_cloudtak_target_release_tag'](use_cache=False, allow_fallback=False) == 'v14.10.0'
+    assert ns['_get_cloudtak_target_release_tag'](use_cache=False) == 'v14.21.2'
+    assert ns['_get_cloudtak_target_release_tag'](use_cache=False, allow_fallback=False) == 'v14.21.2'
 
 
-def test_a_later_14_10_patch_and_14_11_x_stay_out_until_the_ceiling_is_raised():
+def test_a_later_14_21_patch_and_14_22_x_stay_out_until_the_ceiling_is_raised():
     pick = _ns()['_cloudtak_newest_allowed_tag']
-    assert pick(['v14.11.0', 'v14.10.1', 'v14.10.0', 'v14.9.0', 'v14.5.2']) == 'v14.10.0'
-    assert pick(['v14.11.0', 'v14.12.0', 'v15.0.0']) is None
+    assert pick(['v14.22.0', 'v14.21.3', 'v14.21.2', 'v14.21.1', 'v14.10.0']) == 'v14.21.2'
+    assert pick(['v14.22.0', 'v14.23.0', 'v15.0.0']) is None
     # older releases still count: a box is never skipped past what we tested
-    assert pick(['v14.11.0', 'v14.5.1', 'v13.128.0']) == 'v14.5.1'
+    assert pick(['v14.22.0', 'v14.5.1', 'v13.128.0']) == 'v14.5.1'
 
 
 def test_the_13_stop_for_an_old_minio_box_is_not_changed(monkeypatch):
     ns = _ns()
     _api_returns(monkeypatch, RELEASES)
-    assert ns['_cloudtak_tag_for_minio_store']('v14.10.0', True) == ('v13.128.0', True)
-    assert ns['_cloudtak_tag_for_minio_store']('v14.10.0', False) == ('v14.10.0', False)
+    assert ns['_cloudtak_tag_for_minio_store']('v14.21.2', True) == ('v13.128.0', True)
+    assert ns['_cloudtak_tag_for_minio_store']('v14.21.2', False) == ('v14.21.2', False)
 
 
 # --- what the console shows on each kind of box -------------------------------------------------
@@ -181,46 +189,46 @@ def _card(monkeypatch, installed):
     return ns['_get_cloudtak_version_info']()
 
 
-def test_box_on_14_11_0_is_not_offered_a_downgrade(monkeypatch):
-    info = _card(monkeypatch, '14.11.0')
-    assert info['version'] == '14.11.0'
-    assert info['latest'] == '14.10.0'
+def test_box_on_14_22_0_is_not_offered_a_downgrade(monkeypatch):
+    info = _card(monkeypatch, '14.22.0')
+    assert info['version'] == '14.22.0'
+    assert info['latest'] == '14.21.2'
     assert info['update_available'] is False
 
 
-def test_box_on_14_5_2_the_old_pin_is_offered_14_10_0(monkeypatch):
+def test_box_on_14_5_2_the_old_pin_is_offered_14_21_2(monkeypatch):
     info = _card(monkeypatch, '14.5.2')
-    assert info['latest'] == '14.10.0' and info['update_available'] is True
+    assert info['latest'] == '14.21.2' and info['update_available'] is True
 
 
-def test_box_on_14_1_1_is_offered_14_10_0(monkeypatch):
+def test_box_on_14_1_1_is_offered_14_21_2(monkeypatch):
     info = _card(monkeypatch, '14.1.1')
-    assert info['latest'] == '14.10.0' and info['update_available'] is True
+    assert info['latest'] == '14.21.2' and info['update_available'] is True
 
 
-def test_box_on_13_x_is_offered_14_10_0(monkeypatch):
+def test_box_on_13_x_is_offered_14_21_2(monkeypatch):
     info = _card(monkeypatch, '13.128.0')
-    assert info['latest'] == '14.10.0' and info['update_available'] is True
+    assert info['latest'] == '14.21.2' and info['update_available'] is True
 
 
-def test_box_on_14_7_0_is_offered_14_10_0(monkeypatch):
+def test_box_on_14_7_0_is_offered_14_21_2(monkeypatch):
     # boxes that went to 14.6.x or 14.7.0 by hand move forward, never back
     info = _card(monkeypatch, '14.7.0')
-    assert info['latest'] == '14.10.0' and info['update_available'] is True
+    assert info['latest'] == '14.21.2' and info['update_available'] is True
 
 
-def test_box_on_14_10_0_is_current(monkeypatch):
-    info = _card(monkeypatch, '14.10.0')
-    assert info['latest'] == '14.10.0' and info['update_available'] is False
+def test_box_on_14_21_2_is_current(monkeypatch):
+    info = _card(monkeypatch, '14.21.2')
+    assert info['latest'] == '14.21.2' and info['update_available'] is False
 
 
 def test_never_downgrade_guard_stops_update_and_deploy_on_a_newer_box():
     # Update and local/remote Deploy all call this with the running version and the target tag
     is_newer = _ns()['_cloudtak_version_is_newer']
-    assert is_newer('14.11.0', 'v14.10.0') is True
-    assert is_newer('14.10.0', 'v14.10.0') is False
-    assert is_newer('14.5.2', 'v14.10.0') is False
-    assert is_newer('', 'v14.10.0') is False
+    assert is_newer('14.22.0', 'v14.21.2') is True
+    assert is_newer('14.21.2', 'v14.21.2') is False
+    assert is_newer('14.5.2', 'v14.21.2') is False
+    assert is_newer('', 'v14.21.2') is False
     guarded = [m.start() for m in re.finditer(r'_cloudtak_version_is_newer\(', APP)]
     assert len(guarded) >= 3  # the definition and the two Deploy calls
     assert 'is newer than the version we test' in APP

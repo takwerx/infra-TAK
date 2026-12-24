@@ -2851,10 +2851,15 @@ CLOUDTAK_MAX_MAJOR = 14
 # (ops #1813) and upstream fixed Stop, so the ceiling moved from 14.5.2 to 14.10.0 (tested Dec 7, 2026 on
 # Ubuntu 22.04, Rocky 9 and ARM64: fresh Deploy, Update from 14.5.2 with older Marketplace plugins installed,
 # all 17 Marketplace plugins, Go Live, video, console rollback). 14.10.0 adds database migrations 0234 and 0235.
+# ops #1523, Dec 24, 2026 (SECURITY): 14.10.0 -> 14.21.2. Upstream fixed the events-worker file read and URL fetch
+# (GHSA-fw4q-9p2x-mxvg, 14.20.4), private basemap data (GHSA-8fg2-h3h3-r2hr, 14.21.1) and four DoS bugs (14.20.1 to
+# 14.20.3) only in newer versions. 14.16.0 lowercases usernames and merges accounts that differ only by case (no undo):
+# the Update button shows the count first (/api/cloudtak/update-preview) and moves old uploads afterwards
+# (_cloudtak_profile_prefix_move). 14.17.0 moves `channel` to `scim_group`. Box-test results are on ops #1523.
 # A box that already runs a newer CloudTAK is never downgraded (migrations only go forward): the
 # never-downgrade guards in Update and Deploy (ops #1134, #1334) end with "newer than the version we test".
 # Raise this only after the same tests pass for the next version. tests/test_cloudtak_max_version_ops1523.py
-CLOUDTAK_MAX_VERSION = "14.10.0"
+CLOUDTAK_MAX_VERSION = "14.21.2"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
@@ -65252,6 +65257,37 @@ def cloudtak_update_api():
                          daemon=True).start()
     return jsonify({'success': True, 'message': 'CloudTAK update started'})
 
+@app.route('/api/cloudtak/update-preview', methods=['GET'])
+@login_required
+def cloudtak_update_preview_api():
+    """ops #1523: what the Update button will do that cannot be undone. Read-only. Used by the button
+    before it asks "Update CloudTAK?". applies False = nothing extra to say."""
+    try:
+        settings = load_settings()
+        cfg = _get_cloudtak_deployment_config(settings)
+        is_remote = cfg.get('target_mode') == 'remote'
+        remote_cfg = cfg.get('remote', {}) if is_remote else None
+        if _cts.resolve(settings)['custom']:
+            return jsonify({'applies': False, 'lines': []})   # a fork's version is not known before the build
+        if is_remote:
+            if not (remote_cfg.get('host') or '').strip():
+                return jsonify({'applies': False, 'lines': []})
+            store_now = bool(_ssh_probe(remote_cfg, "test -d ~/CloudTAK/.docker-store && echo yes", timeout=20)[0])
+            installed = _cloudtak_running_version(None, remote_cfg=remote_cfg)
+        else:
+            store_now = os.path.isdir(os.path.expanduser('~/CloudTAK/.docker-store'))
+            installed = _cloudtak_running_version(os.path.expanduser('~/CloudTAK'))
+        if store_now:
+            # an old MinIO folder: this Update stops at the newest 13.x, the next one crosses 14.16.0
+            return jsonify({'applies': False, 'lines': []})
+        target = _get_cloudtak_target_release_tag(settings, use_cache=True, allow_fallback=False) or ''
+        pv = _cloudtak_username_merge_preview(installed, target, remote_cfg=remote_cfg)
+        return jsonify({'applies': pv['applies'], 'installed': pv['installed'], 'target': pv['target'],
+                        'counts': pv['counts'], 'lines': pv['lines']})
+    except Exception:
+        return jsonify({'applies': False, 'lines': []})
+
+
 @app.route('/api/cloudtak/source', methods=['GET'])
 @login_required
 def cloudtak_source_get_api():
@@ -74487,6 +74523,154 @@ def _cloudtak_update_db_moved_lines(guard):
     return lines
 
 
+# ── ops #1523: CloudTAK 14.16.0 made usernames case-insensitive ──
+# The new api, at its first start, lowercases every profile username and MERGES profiles that
+# differ only by case (migration 0239, no undo). User uploads in the object store sit under
+# profile/<username>/, which that migration cannot move: upstream ships a script for it
+# (migrations/v14.16.0). Two helpers: a count the operator sees BEFORE pressing Update, and the
+# prefix move that runs after the update (safe to repeat).
+_CT_USERNAME_CANON_VERSION = (14, 16, 0)
+_CT_MERGE_SQL = ("SELECT count(*), coalesce(sum(n - 1), 0) FROM (SELECT count(*) AS n FROM profile "
+                 "GROUP BY lower(btrim(username)) HAVING count(*) > 1) t")
+_CT_NONCANON_SQL = "SELECT count(*) FROM profile WHERE username <> lower(btrim(username))"
+_CT_PREFIX_SCRIPT_REL = 'migrations/v14.16.0/index.ts'
+_CT_PREFIX_SCRIPT_IN_CONTAINER = '/home/etl/api/profile-prefix-move.ts'
+
+
+def _cloudtak_version_tuple(v):
+    """(14, 16, 0) from '14.16.0' or 'v14.16.0-rc.1'; () when unreadable."""
+    m = re.match(r'v?(\d+)\.(\d+)\.(\d+)', (v or '').strip())
+    return tuple(int(x) for x in m.groups()) if m else ()
+
+
+def _cloudtak_username_merge_applies(installed, target):
+    """True when this update crosses 14.16.0: the box runs something older, the target is 14.16.0 or newer.
+    An unreadable version is False (nothing is claimed that we cannot back up)."""
+    have, want = _cloudtak_version_tuple(installed), _cloudtak_version_tuple(target)
+    return bool(have and want and have < _CT_USERNAME_CANON_VERSION <= want)
+
+
+def _cloudtak_username_merge_counts(remote_cfg=None):
+    """{'groups': n, 'accounts': n, 'mixed': n} from the CloudTAK database, or None when it cannot be read.
+    groups = names that more than one account shares once case is ignored; accounts = how many accounts
+    disappear into another one; mixed = accounts whose name is not lowercase (they are renamed).
+    Read-only. Never raises."""
+    try:
+        rc, out, _e = _cloudtak_psql(_CT_MERGE_SQL, remote_cfg)
+        m = re.fullmatch(r'(\d+)\|(\d+)', out or '')
+        if rc != 0 or not m:
+            return None
+        rc2, out2, _e2 = _cloudtak_psql(_CT_NONCANON_SQL, remote_cfg)
+        if rc2 != 0 or not re.fullmatch(r'\d+', out2 or ''):
+            return None
+        return {'groups': int(m.group(1)), 'accounts': int(m.group(2)), 'mixed': int(out2)}
+    except Exception:
+        return None
+
+
+def _cloudtak_username_merge_preview(installed, target, remote_cfg=None):
+    """What the operator must see before Update: {'applies', 'installed', 'target', 'counts', 'lines'}.
+    counts is None when the update does not cross 14.16.0, or the database could not be read."""
+    out = {'applies': False, 'installed': installed or '', 'target': target or '', 'counts': None, 'lines': []}
+    if not _cloudtak_username_merge_applies(installed, target):
+        return out
+    out['applies'] = True
+    c = _cloudtak_username_merge_counts(remote_cfg)
+    out['counts'] = c
+    if c is None:
+        out['lines'] = ["CloudTAK 14.16.0 and newer treat usernames in lowercase only, and merge accounts whose "
+                        "names differ only by case. There is no undo. The number of accounts that would merge "
+                        "could not be read."]
+    elif c['accounts'] == 0:
+        out['lines'] = [f"No accounts merge. {c['mixed']} account name(s) are renamed to lowercase."]
+    else:
+        out['lines'] = [f"{c['accounts']} account(s) would merge into another account "
+                        f"({c['groups']} name(s) are shared once case is ignored). There is no undo. "
+                        f"{c['mixed']} account name(s) are renamed to lowercase."]
+    return out
+
+
+def _cloudtak_log_username_merge(plog, from_ver, release_tag, remote_cfg=None):
+    """One plain-words line in the update log: how many accounts the new CloudTAK merges. The database copy
+    was taken just before. Never raises."""
+    try:
+        pv = _cloudtak_username_merge_preview(from_ver, release_tag, remote_cfg=remote_cfg)
+        if pv['applies']:
+            for _l in pv['lines']:
+                plog(f"  Usernames: {_l}")
+    except Exception:
+        pass
+
+
+def _cloudtak_parse_prefix_move_output(text):
+    """(prefixes, moved, failed) from the upstream script's stderr lines, or None when it printed no summary."""
+    prefixes = moved = failed = None
+    for line in (text or '').splitlines():
+        m = re.match(r'ok - (\d+) profile prefixes are not lowercase', line.strip())
+        if m:
+            prefixes = int(m.group(1))
+        m = re.match(r'ok - (\d+) objects (?:moved|copied), (\d+) failed', line.strip())
+        if m:
+            moved, failed = int(m.group(1)), int(m.group(2))
+    if prefixes is None or moved is None:
+        return None
+    return prefixes, moved, failed
+
+
+def _cloudtak_profile_prefix_move(cloudtak_dir, plog, remote_cfg=None):
+    """Run upstream's 14.16.0 script inside the api container (it has the S3 libraries and the store
+    keys in its environment): every profile/<Name>/ in the bucket moves to profile/<name>/. Safe to repeat.
+    Called after the update held. A failure is told in plain words and NEVER undoes the update.
+    Returns True when nothing is left to move (or there is nothing to do). Never raises."""
+    try:
+        if remote_cfg is not None:
+            has = _ssh_probe(remote_cfg, f'test -f "$HOME/CloudTAK/{_CT_PREFIX_SCRIPT_REL}" && echo yes', timeout=20)[0]
+        else:
+            has = os.path.isfile(os.path.join(cloudtak_dir, _CT_PREFIX_SCRIPT_REL))
+        if not has:
+            return True   # a CloudTAK older than 14.16.0 has no such script and no such need
+        rc, out = _cloudtak_compose_at(cloudtak_dir, ['ps', '-q', 'api'], remote_cfg=remote_cfg, timeout=30)
+        cid = (out.strip().splitlines() or [''])[0].strip() if rc == 0 else ''
+        if not re.fullmatch(r'[0-9a-f]{12,64}', cid):
+            plog("  ⚠ Old uploads were not checked: the CloudTAK API container was not found. Press Update again to retry.")
+            return False
+        plog("  Moving user uploads to lowercase folders (CloudTAK 14.16.0 and newer)…")
+        if remote_cfg is not None:
+            ok, o = _ssh_probe(remote_cfg, f'docker cp "$HOME/CloudTAK/{_CT_PREFIX_SCRIPT_REL}" '
+                                           f'{cid}:{_CT_PREFIX_SCRIPT_IN_CONTAINER}', timeout=60)
+            cprc, cperr = (0 if ok else 1), (o or '')
+        else:
+            cprc, _o, cperr = _cloudtak_docker(['docker', 'cp', os.path.join(cloudtak_dir, _CT_PREFIX_SCRIPT_REL),
+                                                f'{cid}:{_CT_PREFIX_SCRIPT_IN_CONTAINER}'], remote_cfg=None, timeout=60)
+        if cprc != 0:
+            plog(f"  ⚠ Old uploads were not moved: could not copy the script ({(cperr or '')[-120:].strip()}). Press Update again to retry.")
+            return False
+        try:
+            # AWS_REGION: the Garage store needs one set, the value is not used. Keep a real one if the container has it.
+            rc, so, se = _cloudtak_docker(['docker', 'exec', '-w', '/home/etl/api', cid, 'sh', '-c',
+                                           f'AWS_REGION="${{AWS_REGION:-us-east-1}}" exec node {_CT_PREFIX_SCRIPT_IN_CONTAINER}'],
+                                          remote_cfg=remote_cfg, timeout=1800)
+        finally:
+            _cloudtak_docker(['docker', 'exec', cid, 'rm', '-f', _CT_PREFIX_SCRIPT_IN_CONTAINER],
+                             remote_cfg=remote_cfg, timeout=30)
+        parsed = _cloudtak_parse_prefix_move_output((se or '') + '\n' + (so or ''))
+        if parsed is None:
+            plog(f"  ⚠ Old uploads were not moved: the script gave no result ({((se or so or '')[-160:]).strip()}). "
+                 "Press Update again to retry.")
+            return False
+        prefixes, moved, failed = parsed
+        if rc != 0 or failed:
+            plog(f"  ⚠ {moved} upload(s) moved, {failed} could not be moved. CloudTAK itself is fine. "
+                 "Press Update again to retry: the move is safe to repeat.")
+            return False
+        plog(f"  ✓ {prefixes} user folder(s) were not lowercase; {moved} upload(s) moved." if prefixes
+             else "  ✓ All user upload folders are lowercase already.")
+        return True
+    except Exception as e:
+        plog(f"  ⚠ Old uploads were not moved ({str(e)[:160]}). Press Update again to retry.")
+        return False
+
+
 def _cloudtak_update_failed_note(plog, hints=None):
     plog("  CloudTAK is still running on the previous build — nothing was removed.")
     if any(str(h).strip().startswith(_CT_PLUGIN_STEP_PREFIX) for h in (hints or ())):
@@ -75331,6 +75515,7 @@ def run_cloudtak_update():
                 plog("  CloudTAK is still running on the previous version — nothing was changed. Fix the cause above, then press Update again.")
                 cloudtak_deploy_status.update({'running': False, 'error': True})
                 return
+            _cloudtak_log_username_merge(plog, from_ver, release_tag, remote_cfg=remote_cfg)   # ops #1523
             _r_store_sh = "test -d ~/CloudTAK/.docker-store && echo yes"
             _had_minio_store = _ssh_probe(remote_cfg, _r_store_sh, timeout=20)[0]
             if _cloudtak_remote_compose_is_garage(remote_cfg):
@@ -75472,6 +75657,7 @@ def run_cloudtak_update():
                 plog("  CloudTAK is still running on the previous version — nothing was changed. Fix the cause above, then press Update again.")
                 cloudtak_deploy_status.update({'running': False, 'error': True})
                 return
+            _cloudtak_log_username_merge(plog, from_ver, release_tag)   # ops #1523
             # v10.2.7: CloudTAK >= 13.102.0 keeps its files in Garage. Upstream's migrate-store
             # procedure, AFTER the build succeeded and BEFORE anything is recreated: the old
             # containers kept serving through the build, and if the move fails they are started
@@ -75575,6 +75761,10 @@ def run_cloudtak_update():
             plog(f"✗ CloudTAK update failed: {_why_unstable}")
             cloudtak_deploy_status.update({'running': False, 'error': True})
             return
+        # ops #1523: CloudTAK 14.16.0 and newer read user uploads from lowercase folders. The update held, so
+        # move the old ones now. A problem here is told in words and never undoes the update.
+        _cloudtak_profile_prefix_move(None if is_remote else cloudtak_dir, plog,
+                                      remote_cfg=(remote_cfg if is_remote else None))
         _cloudtak_drop_rollback_pins(_ct_snap, remote_cfg=(remote_cfg if is_remote else None))
         # ops #1452: the build cache this Update just wrote (about 10 GB) is never read again:
         # every CloudTAK build is --no-cache. Give the disk back now, not at the next Update.
@@ -84797,7 +84987,19 @@ window.startRedeploy = function() {
 };
 
 window.startCloudtakUpdate = function() {
-  if (!confirm("Update CloudTAK to the latest stable release? This will rebuild images and restart containers. Your config and data are preserved.")) return;
+  // ops #1523: when this Update crosses CloudTAK 14.16.0, tell the operator how many accounts merge (no undo) BEFORE asking.
+  var base = "Update CloudTAK to the latest stable release? This will rebuild images and restart containers. Your config and data are preserved.";
+  fetch("/api/cloudtak/update-preview", {credentials: "same-origin"})
+    .then(function(r) { return r.ok ? r.json() : {}; })
+    .catch(function() { return {}; })
+    .then(function(pv) {
+      var extra = (pv && pv.applies && pv.lines && pv.lines.length) ? "\n\nUsernames: " + pv.lines.join(" ") + "\nA copy of the CloudTAK database is made first." : "";
+      if (!confirm(base + extra)) return;
+      window.runCloudtakUpdate();
+    });
+};
+
+window.runCloudtakUpdate = function() {
   var btn = document.getElementById("cloudtak-update-btn");
   var logCard = document.getElementById("log-card");
   var dyn = document.getElementById("deploy-log-dyn");
