@@ -76,7 +76,7 @@ def _funcs():
     for n in ('_fedhub_cert_files_present', '_fedhub_read_state', '_fedhub_backup_cmd',
               '_fedhub_run_remote_package_install', '_fedhub_sudo_refused', '_fedhub_sudo_refusal_lines',
               '_fedhub_p12_copy_cmd', '_fedhub_install_direct', '_fedhub_install_cmd',   # ops #2645
-              '_fedhub_db_configure_cmd', '_fedhub_db_configure_report'):
+              '_fedhub_db_configure_cmd', '_fedhub_db_configure_report', '_fedhub_hide_db_secrets'):
         try:
             out[n] = base._func(n)
         except AssertionError:
@@ -197,7 +197,7 @@ class Update(base.Hub):
         }
         from _vendor_ns import load_vendor_helpers     # ops #1872: the MongoDB key is fingerprint-checked by a shared helper
         load_vendor_helpers(ns)
-        for seg in _assigns('_FEDHUB_SUDO_REFUSED_RE', '_FEDHUB_KEEP_UPDATE_BACKUPS'):
+        for seg in _assigns('_FEDHUB_SUDO_REFUSED_RE', '_FEDHUB_KEEP_UPDATE_BACKUPS', '_FEDHUB_DB_SECRET_LINE'):
             exec(seg, ns)
         for n, f in funcs.items():
             if n != '_fedhub_run_remote_package_install':

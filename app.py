@@ -41871,14 +41871,30 @@ def _fedhub_db_configure_cmd(db_script):
     return f'sudo test -x {q} && (sudo {q} 2>&1; echo CFG_RC=$?) || echo CFG_SKIP'
 
 
+_FEDHUB_DB_SECRET_LINE = re.compile(r'(?i)pwd|pass(?:word|wd)|createUser|secret|token')
+
+
+def _fedhub_hide_db_secrets(text):
+    """ops #2643 — the vendor `scripts/db/setup-db.sh` (run by configure.sh) prints the whole
+    `db.createUser({user: '..', pwd: '<the DB password>', ...})` line, and mongosh echoes the
+    statement when it fails. Any line that could hold a credential is replaced by a fixed note, so the
+    password never reaches the deploy log, the API reply or the browser. Whole lines, not a regex
+    on the value: a changed vendor format must not bring the password back."""
+    out = []
+    for ln in (text or '').splitlines():
+        out.append('[line hidden: it may hold a password]' if _FEDHUB_DB_SECRET_LINE.search(ln) else ln)
+    return '\n'.join(out)
+
+
 def _fedhub_db_configure_report(ok, out, db_script):
     """ops #2643 — log lines for the configure.sh step. A success says `✓ MongoDB configured`;
-    a skip or a failure is a warning (MongoDB is optional, MFDT only), never a success."""
+    a skip or a failure is a warning (MongoDB is optional, MFDT only), never a success.
+    The vendor script prints the DB password, so every line goes through `_fedhub_hide_db_secrets`."""
     out = out or ''
     m = None
     for m in re.finditer(r'^CFG_RC=(\d+)\s*$', out, re.M):
         pass
-    body = re.sub(r'^CFG_(RC=\d+|SKIP)\s*$', '', out, flags=re.M).strip()
+    body = _fedhub_hide_db_secrets(re.sub(r'^CFG_(RC=\d+|SKIP)\s*$', '', out, flags=re.M)).strip()
     tail = body[-1500:] if len(body) > 1500 else body
     lines = []
     if m and m.group(1) == '0':

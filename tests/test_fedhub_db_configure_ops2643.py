@@ -59,7 +59,9 @@ def _assign(name):
 def _ns():
     ns = {'re': re, 'shlex': shlex}
     exec(_assign('_FEDHUB_SUDO_REFUSED_RE'), ns)
-    for f in ('_fedhub_sudo_refused', '_fedhub_db_configure_cmd', '_fedhub_db_configure_report'):
+    exec(_assign('_FEDHUB_DB_SECRET_LINE'), ns)
+    for f in ('_fedhub_sudo_refused', '_fedhub_db_configure_cmd', '_fedhub_hide_db_secrets',
+              '_fedhub_db_configure_report'):
         exec(_func(f), ns)
     return ns
 
@@ -195,3 +197,54 @@ def test_deploy_step_uses_the_helpers_and_no_longer_logs_configured_unconditiona
     # a configure.sh that is not run is a warning, never a stop: MongoDB is optional (MFDT only)
     i = src.index('_fedhub_db_configure_report(')
     assert 'status_dict.update' not in src[i:i + 200]
+
+
+# --- the vendor script prints the DB password: it must never reach the deploy log (lead, ops #2643) ---
+
+PW = 'Zq8xK2mVn4TpR7wB'
+# The real output of the vendor setup-db.sh (Federation Hub 5.8 RELEASE105): it cats create_user.js.
+VENDOR_OUT = (
+    'Configuring DB\nTrying to setup Mongo.\nRestarting Mongo...\n'
+    'Creating the following admin user within mongo:\n'
+    f"db.createUser({{user: 'martiuser', pwd: '{PW}', roles: [ {{ role: 'root', db: 'admin' }} ]}})\n"
+    'Mongo Setup!\nCFG_RC=0\n'
+)
+
+
+def test_password_line_of_the_vendor_script_never_reaches_the_log():
+    text = _report(True, VENDOR_OUT)
+    assert PW not in text and 'createUser' not in text and 'pwd' not in text, text
+    assert 'Mongo Setup!' in text and '✓ MongoDB configured' in text
+
+
+@pytest.mark.parametrize('rc', [0, 1, 3])
+def test_password_is_hidden_on_success_and_on_failure(rc):
+    out = VENDOR_OUT.replace('CFG_RC=0', f'CFG_RC={rc}')
+    text = _report(True, out)
+    assert PW not in text, text
+    assert ('✓ MongoDB configured' in text) == (rc == 0)
+
+
+def test_password_is_hidden_when_the_command_did_not_finish():
+    """No CFG_RC marker (ssh dropped): the tail of the output goes into the warning text."""
+    out = VENDOR_OUT.split('Mongo Setup!')[0]
+    text = _report(False, out)
+    assert PW not in text, text
+    assert 'NOT configured' in text
+
+
+@pytest.mark.parametrize('line', [
+    f"MongoServerError: bad {{pwd: '{PW}'}}",
+    f'"pwd": "{PW}"',
+    f'dbPassword: {PW}',
+    f'password={PW}',
+    f"db.createUser({{user: 'martiuser', roles: [], x: '{PW}'}})",   # a changed vendor format
+])
+def test_every_shape_that_can_hold_the_password_is_hidden(line):
+    text = _report(True, f'before\n{line}\nafter\nCFG_RC=2\n')
+    assert PW not in text and 'before' in text and 'after' in text, text
+
+
+def test_secret_filter_is_used_by_the_report_not_only_defined():
+    src = _func('_fedhub_db_configure_report')
+    assert '_fedhub_hide_db_secrets(' in src
