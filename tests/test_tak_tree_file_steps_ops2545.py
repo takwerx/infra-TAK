@@ -469,8 +469,8 @@ def test_app_chown_call_sites_do_not_dereference():
                     "['chown', '-h', 'tak:tak', new_cm]",
                     "['chown', '-h', 'tak:tak', cm]",
                     "['chown', '-h', ':0', path]",
-                    "['chown', '-h', f'{_tuid}:{_tgid}', p12]",
-                    "['chown', '-h', f'{_tuid}:{_tgid}', jks, p12]",
+                    # (ops #2522: the Docker 8446 step has no host chown of the
+                    # .jks/.p12 now; the TAK account in the container writes them)
                     "['chown', '-h', 'tak:tak', CORECONFIG_PATH]",
                     "['chown', '-h', 'tak:tak', _cm]"):
         assert snippet in APP, snippet
