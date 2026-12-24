@@ -422,16 +422,19 @@ def _sudo_wrap(cmd):
         # Root console, no broker: take the box-wide ufw lock the broker takes
         # (broker UFW_LOCK_PATH — two unlocked ufw writers drop rules).
         return ['flock', '-w', '90', _UFW_LOCK_PATH] + cmd
-    if cmd and isinstance(cmd[0], str) and cmd[0].rsplit('/', 1)[-1] in ('chown', 'chmod', 'tee'):
-        # ops #2545: root console, no broker. A chown/chmod/tee on a name below
+    if cmd and isinstance(cmd[0], str) and cmd[0].rsplit('/', 1)[-1] in (
+            'chown', 'chmod', 'tee', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install',
+            'sed', 'cat', 'touch', 'ln'):
+        # ops #2545, #2605, #2610: root console, no broker. One of these on a name below
         # /opt/tak runs through the broker's link-safe step, as on a broker box.
         return _tak_tree_root_wrap(cmd)
     return cmd
 
 
 def _tak_tree_root_wrap(cmd):
-    """ops #2545: root console, no broker. A chown, chmod or tee that can name a path
-    below /opt/tak runs as `python3 -I broker/takwerx_broker.py tak-tree -- <cmd>`: the
+    """ops #2545, #2605, #2610: root console, no broker. A chown, chmod, tee, cp, mv, rm,
+    mkdir, rmdir, install, sed, cat, touch or ln that can name a path below /opt/tak runs
+    as `python3 -I broker/takwerx_broker.py tak-tree -- <cmd>`: the
     same link check (_tak_tree_exec) the broker runs, so root never follows a link
     there. Any other command, or a box with no broker script, gets `cmd` back."""
     if _tak_tree_root_route(cmd) and os.path.isfile(_BROKER_SCRIPT):
@@ -440,36 +443,112 @@ def _tak_tree_root_wrap(cmd):
 
 
 def _tak_tree_root_route(cmd):
-    """ops #2545: True when `cmd` is a chown, chmod or tee that can name a path below
-    _TAK_TREE_ROOT. A path that is relative or holds '..' counts too, so the broker's
-    `tak-tree` step decides it (it runs a path outside the tree as it is). Every other
-    command stays a direct call, with no extra process."""
+    """ops #2545: True when `cmd` is a chown, chmod or tee (ops #2605: or a cp, mv, rm,
+    mkdir, rmdir or install; ops #2610: or a sed, cat, touch or ln) that can name a path
+    below the TAK folder (_tak_tree_root_names). A path that is relative or holds '..'
+    counts too, so the broker's `tak-tree` step decides it (it runs a path outside the
+    tree as it is). Every other command stays a direct call, with no extra process."""
     if not cmd or not isinstance(cmd[0], str):
         return False
     base = os.path.basename(cmd[0])
-    if base not in ('chown', 'chmod', 'tee'):
-        return False
-    first_word = base in ('chown', 'chmod')      # the mode or the owner
+    if base not in ('chown', 'chmod', 'tee', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install',
+                    'sed', 'cat', 'touch', 'ln'):
+        return False                             # ops #2605 added six, ops #2610 the last four
+    roots = _tak_tree_root_names()
+    first_word = base in ('chown', 'chmod', 'sed')   # the mode, the owner or the sed script
+    takes_value = {'install': ('-m', '-o', '-g'), 'sed': ('-e', '-f', '-l'),
+                   'touch': ('-d', '-t'), 'ln': ('-S',)}.get(base, ())
     plain = False
+    value = False                                # the word after one of takes_value
     for a in cmd[1:]:
         if not isinstance(a, str):
             return False
-        if _TAK_TREE_ROOT in a:
+        if any(r in a for r in roots):
             return True                          # an operand, a --reference= or a mode slot
-        if a.startswith('-') and not plain:
+        if value:
+            value = False
+            continue
+        if a.startswith('-') and not plain and a != '-':
             plain = a == '--'
+            value = a in takes_value
+            if base == 'sed' and (a in ('-e', '-f') or a.startswith(('--expression', '--file'))
+                                  or (not a.startswith('--') and ('e' in a or 'f' in a))):
+                first_word = False               # the script came with an option
             continue
         if first_word:
             first_word = False
             continue
+        if a == '-' and base in ('sed', 'cat'):
+            continue                             # stdin
         if not a.startswith('/') or '..' in a.split('/'):
             return True
     return False
 
 
+def _tak_tree_root_names():
+    """The names of the TAK folder: _TAK_TREE_ROOT and, when that name is a link (a
+    container install points it at the unpacked bundle below ~/tak-docker), the folder it
+    points at. ops #2610: a step that names the bundle path gets the same check."""
+    root = _TAK_TREE_ROOT.rstrip('/')
+    try:
+        real = os.path.realpath(root)
+    except (OSError, ValueError):
+        real = root
+    return [root] if real in (root, '/', '') else [root, real]
+
+
 # The one lock every ufw call on the box holds — broker/takwerx_broker.py UFW_LOCK_PATH
 # carries the test6 incident; fail2ban takes it through the infratak-ufw action.
 _UFW_LOCK_PATH = '/run/infratak-ufw.lock'
+
+
+def _tak_file_line_argv(cmd):
+    """ops #2605: a console that runs as root runs a shell line direct, with no broker
+    shim in between. When `cmd` is one plain cp, mv, rm, mkdir, rmdir or install (ops
+    #2610: or chown, chmod, sed, cat, touch or ln) with no shell operator and no
+    expansion, and it names a path below /opt/tak, return it as the argv _sudo_wrap
+    gives, so the line takes the same link-safe step as on a broker box. Any other line,
+    and every line on a console that is not root, returns None: the caller runs it as
+    before.
+    ops #2610: the shell reads text inside single quotes as it is, so a sed script in
+    single quotes can hold these characters. Text in double quotes is still checked."""
+    if not isinstance(cmd, str) or os.getuid() != 0:
+        return None
+    if not any(r in cmd for r in _tak_tree_root_names()):
+        return None
+    bare, quote = [], ''
+    for c in cmd:
+        if quote == "'":
+            if c == "'":
+                quote = ''
+            continue
+        if c == "'" and not quote:
+            quote = "'"
+            continue
+        if c == '"':
+            quote = '' if quote else '"'
+        bare.append(c)
+    if any(c in bare for c in '|&;<>()$`*?[]{}~#!\\\n'):
+        return None
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return None
+    if not argv or argv[0].rsplit('/', 1)[-1] not in (
+            'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install',
+            'chown', 'chmod', 'sed', 'cat', 'touch', 'ln'):
+        return None
+    wrapped = _sudo_wrap(argv)
+    return None if wrapped == argv else wrapped
+
+
+def _tak_file_line(cmd):
+    """The shell line to run for `cmd`. ops #2605: on a root console a plain file step
+    below /opt/tak becomes the line that runs the link-safe step (_tak_file_line_argv).
+    Each other line, and each line on a console that is not root, comes back as it is."""
+    argv = _tak_file_line_argv(cmd)
+    return cmd if argv is None else shlex.join(argv)
+
 
 _BROKER_SHIM_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.shims')
 
@@ -1232,12 +1311,22 @@ _TAK_TREE_ROOT = '/opt/tak'
 
 
 def _tak_tree_parts(path):
-    """The names of `path` below _TAK_TREE_ROOT, or None when it is not below it."""
+    """The names of `path` below _TAK_TREE_ROOT, or None when it is not below it.
+    ops #2610: when _TAK_TREE_ROOT is a link (a container install points it at the
+    unpacked bundle), a path below the folder it points at is below it too."""
     p = '/' + os.path.normpath(str(path)).lstrip('/')
     root = _TAK_TREE_ROOT.rstrip('/')
-    if not p.startswith(root + '/'):
-        return None
-    return [c for c in p[len(root) + 1:].split('/') if c] or None
+    roots = [root]
+    try:
+        real = os.path.realpath(root)
+    except (OSError, ValueError):
+        real = root
+    if real not in (root, '/', ''):
+        roots.append(real)
+    for r in roots:
+        if p.startswith(r + '/'):
+            return [c for c in p[len(r) + 1:].split('/') if c] or None
+    return None
 
 
 def _tak_tree_open_parent(path, parts):
@@ -1335,6 +1424,33 @@ def _tak_tree_chmod_local(path, parts, mode):
         fd = _tak_tree_open_last(dfd, parts[-1], path, os.O_RDONLY)
         try:
             os.fchmod(fd, int(mode))
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
+def _tak_tree_read_local(path, parts):
+    """ops #2610: the root-console read of a file below _TAK_TREE_ROOT, with no link
+    followed (a link there can point at any file on the box). Returns bytes."""
+    dfd = _tak_tree_open_parent(path, parts)
+    try:
+        try:
+            fd = _tak_tree_open_last(dfd, parts[-1], path, os.O_RDONLY)
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.EMLINK) and 'not changed' in str(e.strerror):
+                raise OSError(e.errno, str(e.strerror).replace('not changed', 'not read'),
+                              str(path)) from None
+            raise
+        try:
+            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, 'is not a regular file; not read', str(path))
+            chunks = []
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    return b''.join(chunks)
+                chunks.append(chunk)
         finally:
             os.close(fd)
     finally:
@@ -1552,6 +1668,10 @@ def _read_priv_bytes(path):
             raise BrokerError(f"broker read denied ({path}): {resp.get('error')}")
         return _b64.b64decode(resp.get('content_b64') or '')
     if os.getuid() == 0:
+        tak_parts = _tak_tree_parts(path)
+        if tak_parts:
+            # ops #2610: a name below /opt/tak is never read through a link
+            return _tak_tree_read_local(path, tak_parts)
         with open(path, 'rb') as f:
             return f.read()
     return subprocess.run(['sudo', '-n', 'cat', path], capture_output=True, check=True).stdout
@@ -1566,6 +1686,10 @@ def _read_priv(path):
             raise BrokerError(f"broker read denied ({path}): {resp.get('error')}")
         return _b64.b64decode(resp.get('content_b64') or '').decode(errors='replace')
     if os.getuid() == 0:
+        tak_parts = _tak_tree_parts(path)
+        if tak_parts:
+            # ops #2610: a name below /opt/tak is never read through a link
+            return _tak_tree_read_local(path, tak_parts).decode(errors='replace')
         with open(path) as f:
             return f.read()
     proc = subprocess.run(['sudo', '-n', 'cat', path], capture_output=True, text=True, check=True)
@@ -2045,7 +2169,10 @@ def _makedirs_priv(path, mode=None, exist_ok=True):
     """Create a directory on a privileged path. Routes through the broker (mkdir
     -p) when non-root; otherwise native os.makedirs. Raw os.makedirs(/etc/...) by
     the non-root console fails EPERM — use this for /etc, /opt, /var, /run dirs."""
-    if _broker_should_route() and _broker_available():
+    # ops #2605: a folder below /opt/tak takes the command path on a root console too,
+    # so the same link-safe step makes it (_sudo_wrap sends it there).
+    in_tak = os.path.normpath(str(path)).startswith(_TAK_TREE_ROOT + '/')
+    if in_tak or (_broker_should_route() and _broker_available()):
         subprocess.run(_sudo_wrap(['mkdir', '-p', path]), capture_output=True, check=True)
         if mode is not None:
             subprocess.run(_sudo_wrap(['chmod', oct(int(mode))[2:], path]), capture_output=True, check=False)
@@ -5020,9 +5147,12 @@ def _rotate_tak_cert_cmd(cmd):
         owned by the console user / container uid), keep the rest of the && chain.
       - `systemctl restart takserver`    → `docker restart takserver`.
     NO-OP on native (.deb/.rpm) — that path keeps its byte-identical runuser/systemctl
-    commands. Pass a single shell-string command; returns the translated shell string."""
+    commands. Pass a single shell-string command; returns the translated shell string.
+    ops #2605: on a root console (no broker shim in front of the shell) a plain cp, mv,
+    rm or mkdir line below /opt/tak comes back as the line that runs the link-safe step
+    (_tak_file_line). A line that runs inside the image is not changed."""
     if not _tak_is_container():
-        return cmd
+        return _tak_file_line(cmd) if os.getuid() == 0 else cmd
     if 'systemctl restart takserver' in cmd:
         return 'docker restart takserver 2>&1'
     if 'runuser -u tak -- ' in cmd:
@@ -5050,7 +5180,7 @@ def _rotate_tak_cert_cmd(cmd):
         tak_real = os.path.realpath('/opt/tak')
         return (f"docker run --rm -v {shlex.quote(tak_real)}:/opt/tak:z "
                 f"--entrypoint bash {TAK_CONTAINER} -c {shlex.quote(cmd)} 2>&1")
-    return cmd
+    return _tak_file_line(cmd) if os.getuid() == 0 else cmd
 
 def _rotate_tak_cert_argv(argv, stdin=False):
     """argv twin of _rotate_tak_cert_cmd() for `runuser -u tak -- <tool ...>` (ops #163): the
@@ -19857,7 +19987,10 @@ def takserver_two_server_deploy_server_two():
     # so the JDBC patch below runs (mirrors the single-server RHEL deploy); else TAK keeps the
     # default localhost JDBC and never connects to Server One.
     if _distro_family() == 'rhel' and not os.path.exists(core_config) and os.path.exists('/opt/tak/CoreConfig.example.xml'):
-        run_cmd('cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml 2>&1; chown -h tak:tak /opt/tak/CoreConfig.xml 2>/dev/null; true', check=False, quiet=True)
+        # ops #2605: one plain command per line, so a root console sends the cp to the
+        # link-safe step (_tak_file_line); a compound line runs in the shell as it is.
+        run_cmd('cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', check=False, quiet=True)
+        run_cmd('chown -h tak:tak /opt/tak/CoreConfig.xml', check=False, quiet=True)
     if os.path.exists(core_config):
         try:
             # v10.0.5 non-root: read/write CoreConfig via the broker (literal `sudo
@@ -52837,28 +52970,31 @@ LOG=/var/log/takserver-cert-renewal.log
 # every local account can read in `ps`.
 export {LE_RENEW_PASS_ENV}={shlex.quote(cert_pass)}
 log(){{ echo "[$(date -Is)] $*" | tee -a "$LOG"; }}
+{_le_renew_file_step_sh()}
 [ -f "$CERT_CRT" ] && [ -f "$CERT_KEY" ] || {{ log "ERROR: Caddy cert files not found for $TAK_DOMAIN"; exit 1; }}
 CADDY_FP=$(openssl x509 -in "$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
 TAK_FP=$(docker exec -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} keytool -list -rfc -keystore "$JKS" -storepass:env {LE_RENEW_PASS_ENV} 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)
 [ -n "$TAK_FP" ] && [ "$TAK_FP" = "$CADDY_FP" ] && {{ log "TAK keystore already current."; exit 0; }}
 log "Refreshing TAK keystore from Caddy's current cert..."
-openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$P12" -name "$TAK_DOMAIN" -password env:{LE_RENEW_PASS_ENV}
+# ops #2605: the p12 is made in a work folder of this script, then tak_file_step puts it
+# at its name with the owner and mode the container needs.
+TAK_LE_WORK=$(mktemp -d /tmp/le8446-renew-XXXXXX)
+trap 'rm -rf "$TAK_LE_WORK"' EXIT
+openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$TAK_LE_WORK/takserver-le.p12" -name "$TAK_DOMAIN" -password env:{LE_RENEW_PASS_ENV}
 # The container must be able to READ the p12 before keytool runs, so set ownership FIRST and
 # take the uid/gid from the container rather than assuming 1000. The hardened TAK image runs as
 # uid 1001 (tak:0); a hardcoded 1000 left the p12 at mode 0640 owned by a uid the container is
 # not, and keytool died with "takserver-le.p12 (Permission denied)".
 TAK_UID=$(docker exec {TAK_CONTAINER} id -u 2>/dev/null || echo 1000)
 TAK_GID=$(docker exec {TAK_CONTAINER} id -g 2>/dev/null || echo 0)
-chown "$TAK_UID:$TAK_GID" "$P12" 2>/dev/null || true
-chmod 0640 "$P12" 2>/dev/null || true
+tak_file_step install "$TAK_LE_WORK/takserver-le.p12" "$P12" "$TAK_UID:$TAK_GID" 0640
 # Import into a TEMP keystore and swap it in only on success. NEVER delete the live keystore
 # first: CoreConfig's 8446 connector references takserver-le.jks, so when the import failed the
 # box was left with no keystore at all and TAK's entire API refused to start at the next restart
 # ("APPLICATION FAILED TO START / connector ... port 8446 failed to start"). set -e means a
 # failed import exits here with the working keystore still in place and TAK untouched.
 docker exec -e {LE_RENEW_PASS_ENV} {TAK_CONTAINER} bash -c "cd /opt/tak/certs/files && rm -f takserver-le.jks.new && keytool -importkeystore -srcstorepass:env {LE_RENEW_PASS_ENV} -deststorepass:env {LE_RENEW_PASS_ENV} -destkeystore takserver-le.jks.new -srckeystore takserver-le.p12 -srcstoretype pkcs12 -noprompt && mv -f takserver-le.jks.new takserver-le.jks"
-chown "$TAK_UID:$TAK_GID" "$JKS" 2>/dev/null || true
-chmod 0640 "$JKS" 2>/dev/null || true
+tak_file_step own "$JKS" "$TAK_UID:$TAK_GID" 0640
 docker restart {TAK_CONTAINER}
 log "TAK keystore refreshed and container restarted."
 '''
@@ -52957,6 +53093,201 @@ def _startup_le_renewal_pass_off_argv():
               'command line (it goes through the environment)', flush=True)
     except Exception as _e:
         print(f'Startup migration: LE renewal password change error (non-fatal): {_e}', flush=True)
+
+
+# ops #2605: the file steps of the daily renewal script on names below the TAK Server
+# folder. The script runs from a systemd timer with no console, so it holds the step itself.
+# The step opens each folder of the path by name from the folder above it and never through
+# a symbolic link; a link at the name or at a folder of the path stops the script with an
+# error in its log, and nothing is changed. No single quote in this text: the script holds
+# it inside one.
+_LE_RENEW_FILE_STEP_PY = r"""
+import os, stat, sys
+ROOT = "@ROOT@"
+def stop(text, code=3):
+    sys.stderr.write("ERROR: " + text + "\n")
+    sys.exit(code)
+def folder_of(path):
+    if not path.startswith(ROOT + "/"):
+        stop(path + " is not below " + ROOT + "; not changed")
+    names = path[len(ROOT) + 1:].split("/")
+    if "" in names or "." in names or ".." in names:
+        stop(path + " is not a plain path; not changed")
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    at = ROOT
+    for name in names[:-1]:
+        at = at + "/" + name
+        if stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+            stop(at + " is a symbolic link; not changed")
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    return fd, names[-1]
+def plain_file(fd, name, path, one_name):
+    try:
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        stop(path + " is a symbolic link; not changed")
+    if not stat.S_ISREG(st.st_mode):
+        stop(path + " is not a plain file; not changed")
+    if one_name and st.st_nlink != 1:
+        stop(path + " has a second name; not changed")
+    return st
+def ids(owner):
+    user, group = owner.split(":")
+    if not user.isdigit():
+        import pwd
+        user = pwd.getpwnam(user).pw_uid
+    if not group.isdigit():
+        import grp
+        group = grp.getgrnam(group).gr_gid
+    return int(user), int(group)
+def own(path, owner, mode):
+    fd, name = folder_of(path)
+    if plain_file(fd, name, path, True) is None:
+        return
+    uid, gid = ids(owner)
+    f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    st = os.fstat(f)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        stop(path + " is not a plain file with one name; not changed")
+    try:
+        os.fchown(f, uid, gid)
+        os.fchmod(f, int(mode, 8))
+    except OSError as e:
+        sys.stderr.write("owner or mode of " + path + " not set: " + str(e) + "\n")
+def install(src, path, owner, mode):
+    fd, name = folder_of(path)
+    plain_file(fd, name, path, False)
+    uid, gid = ids(owner)
+    data = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+    new = name + ".new." + str(os.getpid())
+    out = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    try:
+        while True:
+            block = os.read(data, 65536)
+            if not block:
+                break
+            while block:
+                block = block[os.write(out, block):]
+        os.fchown(out, uid, gid)
+        os.fchmod(out, int(mode, 8))
+        os.fsync(out)
+        os.rename(new, name, src_dir_fd=fd, dst_dir_fd=fd)
+    except BaseException:
+        try:
+            os.unlink(new, dir_fd=fd)
+        except OSError:
+            pass
+        raise
+try:
+    {"own": own, "install": install}[sys.argv[1]](*sys.argv[2:])
+except SystemExit:
+    raise
+except Exception as e:
+    stop(" ".join(sys.argv[1:]) + ": " + str(e) + "; not changed", 1)
+"""
+_LE_RENEW_FILE_STEP_NAME = 'tak_file_step'
+
+
+def _le_renew_file_step_sh(root='/opt/tak'):
+    """The shell function `tak_file_step` for a renewal script (no newline at the end).
+
+        tak_file_step install SRC NAME OWNER MODE   # SRC to NAME, with owner and mode
+        tak_file_step own NAME OWNER MODE           # owner and mode of the file at NAME
+
+    NAME is below `root`. What the step prints goes to the script's log(); a non-zero exit
+    stops a `set -e` script."""
+    prog = _LE_RENEW_FILE_STEP_PY.strip('\n').replace('@ROOT@', root)
+    if "'" in prog:
+        raise ValueError('the file step text must hold no single quote')
+    return (f'{_LE_RENEW_FILE_STEP_NAME}() {{\n'
+            '  local out rc=0\n'
+            f"  out=$(python3 -I -c '{prog}' \"$@\" 2>&1) || rc=$?\n"
+            '  [ -z "$out" ] || log "$out"\n'
+            '  return $rc\n'
+            '}')
+
+
+_LE_RENEW_NATIVE_OLD = ('rm -f /opt/tak/certs/files/takserver-le.jks\n'
+                        'mv "$WORK/takserver-le.jks" /opt/tak/certs/files/\n'
+                        'chown tak:tak /opt/tak/certs/files/takserver-le.jks\n')
+_LE_RENEW_NATIVE_NEW = ('tak_file_step install "$WORK/takserver-le.jks" '
+                        '/opt/tak/certs/files/takserver-le.jks tak:tak 0640\n')
+_LE_RENEW_DOCKER_P12_OLD = ('chown "$TAK_UID:$TAK_GID" "$P12" 2>/dev/null || true\n'
+                            'chmod 0640 "$P12" 2>/dev/null || true\n')
+_LE_RENEW_DOCKER_P12_NEW = ('tak_file_step install "$TAK_LE_WORK/takserver-le.p12" "$P12" '
+                            '"$TAK_UID:$TAK_GID" 0640\n')
+_LE_RENEW_DOCKER_JKS_NEW = 'tak_file_step own "$JKS" "$TAK_UID:$TAK_GID" 0640\n'
+_LE_RENEW_DOCKER_WORK = ('TAK_LE_WORK=$(mktemp -d /tmp/le8446-renew-XXXXXX)\n'
+                         'trap \'rm -rf "$TAK_LE_WORK"\' EXIT\n')
+
+
+def _le_renew_text_file_steps(src):
+    """An installed renewal script with its file steps below /opt/tak changed to
+    tak_file_step (ops #2605). The same script, changed in place: the function after the
+    log() line, then for a native TAK Server the 3 lines that put the new keystore at its
+    name, and for a TAK Server in Docker the p12 made in a work folder and put at its name,
+    and the owner and mode of the keystore. Nothing else changes. Returns `src` unchanged
+    when it is already changed, or when its shape is not one we wrote."""
+    import re as _re
+    if not src.startswith('#!') or _LE_RENEW_FILE_STEP_NAME in src:
+        return src
+    lines = src.split('\n')
+    log_at = [i for i, ln in enumerate(lines) if _re.match(r'log\s*\(\)\s*\{.*\}\s*$', ln)]
+    if len(log_at) != 1:
+        return src
+    lines.insert(log_at[0] + 1, _le_renew_file_step_sh())
+    out = '\n'.join(lines)
+    if out.count(_LE_RENEW_NATIVE_OLD) == 1:
+        out = out.replace(_LE_RENEW_NATIVE_OLD, _LE_RENEW_NATIVE_NEW)
+    else:
+        p12_re = _re.compile(r'^(openssl pkcs12 -export [^\n]*) -out "\$P12" ([^\n]*)$', _re.M)
+        jks_re = _re.compile(r'^chown "\$TAK_UID:\$TAK_GID" "\$JKS" 2>/dev/null \|\| true\n'
+                             r'(?:chmod 0640 "\$JKS" 2>/dev/null \|\| true\n)?', _re.M)
+        if (len(p12_re.findall(out)) != 1 or out.count(_LE_RENEW_DOCKER_P12_OLD) != 1
+                or len(jks_re.findall(out)) != 1 or 'trap ' in out or 'TAK_LE_WORK' in out):
+            return src
+        out = p12_re.sub(lambda m: _LE_RENEW_DOCKER_WORK + m.group(1)
+                         + ' -out "$TAK_LE_WORK/takserver-le.p12" ' + m.group(2), out)
+        out = out.replace(_LE_RENEW_DOCKER_P12_OLD, _LE_RENEW_DOCKER_P12_NEW)
+        out = jks_re.sub(lambda m: _LE_RENEW_DOCKER_JKS_NEW, out)
+    # A file tool still on a line of the script itself: a shape we do not know.
+    rest = out.replace(_le_renew_file_step_sh(), '')
+    if _re.search(r'^\s*(?:chown|chmod|cp|mv|rm|install|ln|mkdir)\s', rest, _re.M) \
+            or '-out "$P12"' in rest or '-out "$JKS"' in rest:
+        return src
+    return out
+
+
+def _startup_le_renewal_file_steps():
+    """ops #2605: change an existing box's daily renewal script so its file steps below
+    /opt/tak go through tak_file_step. Like _startup_le_renewal_pass_off_argv: this boot path
+    edits the installed text and checks the copy. Idempotent and non-fatal: on any doubt the
+    script stays as it is."""
+    path = LE_RENEW_SCRIPT if os.path.exists(LE_RENEW_SCRIPT) else LE_RENEW_SCRIPT_OLD
+    try:
+        if not os.path.exists(path):
+            return
+        src = _read_priv(path) or ''
+        out = _le_renew_text_file_steps(src)
+        if out == src:
+            if src and _LE_RENEW_FILE_STEP_NAME not in src:
+                print('Startup migration: LE renewal script has a shape this version does not '
+                      'know; left as it is (set up the 8446 certificate again to renew it)', flush=True)
+            return
+        if path == LE_RENEW_SCRIPT:
+            _le_renew_write(out)
+        else:
+            _write_priv(path, out)
+            subprocess.run(_sudo_wrap(['chmod', '+x', path]), capture_output=True)
+        if (_read_priv(path) or '') != out:
+            print('Startup migration: ⚠ LE renewal script: the file step change did not verify', flush=True)
+            return
+        print('Startup migration: LE renewal script now uses one checked file step for the '
+              'keystore files', flush=True)
+    except Exception as _e:
+        print(f'Startup migration: LE renewal file step change error (non-fatal): {_e}', flush=True)
 
 
 def _le_renew_write(content):
@@ -53193,6 +53524,7 @@ LOG_FILE="/var/log/takserver-cert-renewal.log"
 export {LE_RENEW_PASS_ENV}={shlex.quote(cert_pass)}
 
 log() {{ echo "[$(date -Is)] $*" | tee -a "$LOG_FILE"; }}
+{_le_renew_file_step_sh()}
 
 if [ ! -f "$CERT_CRT" ] || [ ! -f "$CERT_KEY" ]; then
   log "ERROR: Caddy cert files not found for $TAK_DOMAIN"
@@ -53224,9 +53556,9 @@ keytool -importkeystore -srcstorepass:env {LE_RENEW_PASS_ENV} -deststorepass:env
   -destkeystore "$WORK/takserver-le.jks" -srckeystore "$WORK/takserver-le.p12" \\
   -srcstoretype pkcs12
 
-rm -f /opt/tak/certs/files/takserver-le.jks
-mv "$WORK/takserver-le.jks" /opt/tak/certs/files/
-chown tak:tak /opt/tak/certs/files/takserver-le.jks
+# ops #2605: one step puts the new keystore at its name, owner tak, mode 0640 (the mode the
+# console gives it at certificate setup). The keystore in use stays until the new one is there.
+tak_file_step install "$WORK/takserver-le.jks" /opt/tak/certs/files/takserver-le.jks tak:tak 0640
 
 systemctl restart takserver
 log "TAK keystore refreshed and TAK Server restarted."
@@ -113540,8 +113872,11 @@ def takserver_rotate_intca():
             log("")
             log(f"Step 2/7: Creating new Intermediate CA: {new_ca_name}...")
             _cert_metadata_native_owner_mode(log)
-            run(f'grep -qE "^CA_VALIDITY=" /opt/tak/certs/cert-metadata.sh 2>/dev/null && sed -i "s/^CA_VALIDITY=.*/CA_VALIDITY={int_validity_days}/" /opt/tak/certs/cert-metadata.sh || true', check=False)
-            run(f'grep -qE "^INTERMEDIATE_VALIDITY" /opt/tak/certs/cert-metadata.sh 2>/dev/null && sed -i "s/^INTERMEDIATE_VALIDITY.*/INTERMEDIATE_VALIDITY={int_validity_days}/" /opt/tak/certs/cert-metadata.sh || true', check=False)
+            # ops #2610: one plain sed line each (no grep in front, no `|| true`), so a root
+            # console sends it to the link-safe step. A line that is not in the file is
+            # no change, and check=False keeps a failure quiet, as before.
+            run(f"sed -i 's/^CA_VALIDITY=.*/CA_VALIDITY={int(int_validity_days)}/' /opt/tak/certs/cert-metadata.sh", check=False)
+            run(f"sed -i 's/^INTERMEDIATE_VALIDITY.*/INTERMEDIATE_VALIDITY={int(int_validity_days)}/' /opt/tak/certs/cert-metadata.sh", check=False)
             log(f"  New intermediate validity: {int_validity_days} days (capped by root if needed)")
             _patch_cert_metadata_password(cert_pass)
             if not run(f'cd /opt/tak/certs && echo "y" | runuser -u tak -- /opt/tak/certs/makeCert.sh ca "{new_ca_name}" 2>&1'):
@@ -125989,10 +126324,18 @@ def run_cmd(cmd, desc=None, check=True, quiet=False, log=None, input=None):
             _tak_reap_aux_jvms(_step)
             cmd = 'systemctl start takserver'
             _tak_cmd = ''
+        if os.getuid() == 0:
+            # ops #2605: a root console has no broker shim in front of a shell line. A plain
+            # cp, mv, rm, mkdir, rmdir or install below /opt/tak takes the link-safe step.
+            cmd = _tak_file_line(cmd)
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=600,
                            env=_broker_shim_env(), input=input)
         if _tak_cmd == 'systemctl stop takserver':
             _tak_reap_aux_jvms(_step)
+        if not check and r.returncode == 126 and 'is a symbolic link' in (r.stderr or ''):
+            # ops #2605: a file step that was refused for a link says so, also where a
+            # failure is not an error for the caller (with check, the lines below print it).
+            sink.append(f"  ✗ {r.stderr.strip().splitlines()[-1]}")
         if not quiet and r.stdout.strip():
             for line in r.stdout.strip().split('\n'):
                 if 'NEEDRESTART' not in line:
@@ -126018,6 +126361,15 @@ def run_cmd(cmd, desc=None, check=True, quiet=False, log=None, input=None):
     except Exception as e:
         _step(f"✗ {str(e)}")
         return False
+
+def _seed_coreconfig_from_example():
+    """TAK Server deploy: make CoreConfig.xml from CoreConfig.example.xml when there is
+    none. ops #2605: the test is done here and the copy is one plain command, so a
+    root console sends it to the link-safe step (_tak_file_line)."""
+    log_step("Seeding CoreConfig.xml from example...")
+    if not os.path.isfile('/opt/tak/CoreConfig.xml'):
+        run_cmd('cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', check=False)
+
 
 def wait_for_package_lock():
     """Wait for unattended-upgrades to finish (common on fresh VPS).
@@ -127026,20 +127378,46 @@ def _tak_bundle_repair_exec_bits(root, log=None):
     meant to be runnable, and chmod +x on an already-executable file is a no-op.
     Shared by the fresh container deploy and the container upgrade — the upgrade
     unpacks the same bundle and would otherwise hit the same exit 126.
+
+    ops #2610: the account that runs TAK Server owns names in this folder, so a name
+    that is a link is not followed (a link can point at any file on the box). Each file
+    is opened in its own folder with no link followed, and the mode is set on that open
+    file. A file with a second hard link is left alone where the kernel does not guard
+    hard links.
     """
     fixed = 0
-    for _root, _dirs, _files in os.walk(root):
-        for _f in _files:
-            if not _f.endswith('.sh'):
-                continue
-            _fp = os.path.join(_root, _f)
-            try:
-                _m = os.stat(_fp).st_mode
-                if not (_m & 0o111):
-                    os.chmod(_fp, _m | 0o755 & 0o7777)
-                    fixed += 1
-            except OSError:
-                pass
+    try:
+        with open('/proc/sys/fs/protected_hardlinks') as _pf:
+            _links_guarded = _pf.read().strip() == '1'
+    except OSError:
+        _links_guarded = False
+    _flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        # The bundle folder itself can be a link the operator made (a bigger disk): the
+        # walk starts at the folder it points at. No link below it is followed.
+        for _root, _dirs, _files, _dfd in os.fwalk(os.path.realpath(root)):
+            for _f in _files:
+                if not _f.endswith('.sh'):
+                    continue
+                try:
+                    _fd = os.open(_f, _flags, dir_fd=_dfd)
+                except OSError:
+                    continue                     # a link, or gone
+                try:
+                    _st = os.fstat(_fd)
+                    if (_st.st_mode & 0o170000) != 0o100000:
+                        continue                 # not a regular file
+                    if _st.st_nlink > 1 and not _links_guarded:
+                        continue
+                    if not (_st.st_mode & 0o111):
+                        os.fchmod(_fd, (_st.st_mode & 0o7777) | 0o755)
+                        fixed += 1
+                except OSError:
+                    pass
+                finally:
+                    os.close(_fd)
+    except OSError:
+        pass                                     # no such folder: nothing to repair
     if fixed and log:
         log(f"  repaired {fixed} bundle script(s) shipped without the execute bit "
             f"(upstream packaging issue — the DB container entrypoint is one of them)")
@@ -127290,7 +127668,7 @@ def _deploy_takserver_container(config):
             _sdb = load_settings(); _sdb['tak_db_password'] = db_pass; save_settings(_sdb)
         except Exception:
             pass
-        run_cmd('[ -f /opt/tak/CoreConfig.xml ] || cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', "Seeding CoreConfig.xml from example...", check=False)
+        _seed_coreconfig_from_example()
         # ops #1530: the sed program holds the password, so it goes to sed on stdin; on the
         # command line every local account could read it in `ps`.
         run_cmd("sed -i -f /dev/stdin /opt/tak/CoreConfig.xml /opt/tak/CoreConfig.example.xml",
@@ -127402,7 +127780,8 @@ def _deploy_takserver_container(config):
         # 1000 when the container cannot be asked, which is the historical behaviour.
         _mu, _mg = _tak_container_ids()
         if _mu is not None:
-            run_cmd(f'chown -R -h {_mu}:{_mg} /opt/tak/certs 2>/dev/null; true', check=False)
+            # ops #2610: one plain line, so a root console sends it to the link-safe step
+            run_cmd(f'chown -R -h {_mu}:{_mg} /opt/tak/certs', check=False, quiet=True)
         else:
             log_step("  ⚠ Could not read the TAK container's user id: certificate folder owner left as it is")
         # v10.0.1/v10.0.5 (ARM container): generate certs in a ONE-SHOT `docker run` container
@@ -127503,7 +127882,7 @@ def _deploy_takserver_container(config):
         # ── Step 8/9: Re-run takserver WITH host ports (two-phase) ──────────
         log_step(""); log_step("━━━ Step 8/9: Final TAK Server run (publishing ports) ━━━")
         run_cmd(f'docker rm -f {TAK_CONTAINER} 2>/dev/null; true', check=False)
-        run_cmd('rm -f /opt/tak/CoreConfig.xml.backup 2>/dev/null; true', check=False)
+        run_cmd('rm -f /opt/tak/CoreConfig.xml.backup', check=False, quiet=True)   # ops #2605: plain line
         run_cmd(
             f'docker run -v {shlex.quote(tak_dir)}:/opt/tak:z --restart=always '
             f'-p 8089:8089 -p 8443:8443 -p 8446:8446 '
@@ -128053,8 +128432,9 @@ def run_takserver_deploy(config):
             # CoreConfig.xml; the rpm does not). Seed it so the SHARED Step 8 CoreConfig
             # seds have a file to edit — without this Step 8 fails "CoreConfig.xml not
             # found" on every rpm box. Mirrors the container deploy's seed (line ~53493).
-            run_cmd('[ -f /opt/tak/CoreConfig.xml ] || cp /opt/tak/CoreConfig.example.xml /opt/tak/CoreConfig.xml', "Seeding CoreConfig.xml from example...", check=False)
-            run_cmd('chown -h tak:tak /opt/tak/CoreConfig.xml 2>/dev/null; true', check=False, quiet=True)
+            _seed_coreconfig_from_example()
+            # ops #2610: one plain line, so a root console sends it to the link-safe step
+            run_cmd('chown -h tak:tak /opt/tak/CoreConfig.xml', check=False, quiet=True)
             log_step("✓ TAK Server installed")
         else:
             settings = load_settings()
@@ -148941,6 +149321,10 @@ def _startup_migrations():
             _startup_le_renewal_pass_off_argv()      # ops #1530
         except Exception as _lr_arg_err:
             print(f"Startup migration: LE renewal password change error (non-fatal): {_lr_arg_err}", flush=True)
+        try:
+            _startup_le_renewal_file_steps()         # ops #2605
+        except Exception as _lr_fs_err:
+            print(f"Startup migration: LE renewal file step change error (non-fatal): {_lr_fs_err}", flush=True)
 
         # v10.1.67: and revive a box the OLD script already emptied — healing the script
         # does nothing for a keystore that is already gone, and those boxes are down hard.
