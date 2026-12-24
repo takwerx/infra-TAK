@@ -3615,6 +3615,11 @@ def _check_semodule(argv):
 _TAK_CERT_SCRIPTS = ('/opt/tak/certs/makeRootCa.sh', '/opt/tak/certs/makeCert.sh',
                      '/opt/tak/federation-hub/certs/makeRootCa.sh',
                      '/opt/tak/federation-hub/certs/makeCert.sh')
+# ops #2645: the Federation Hub's admin-certificate step (deploy and cert rotation) runs the hub
+# manager jar AS `tak`, which authorizes webadmin-fed.pem as the hub admin. One fixed argv: the
+# console never passes anything else, so nothing else is allowed (not `java` in general).
+_FEDHUB_ADMIN_CERT_ARGV = ('java', '-jar', '/opt/tak/federation-hub/jars/federation-hub-manager.jar',
+                           '/opt/tak/federation-hub/certs/files/webadmin-fed.pem')
 # Postgres admin tooling run AS the postgres OS user (peer-auth) — the non-root
 # console has no `sudo -u postgres`, so TAK Server DB ops (health probes, vacuum/
 # reindex, db size/stats, snapshot pg_dump, rollback pg_restore, purge drop) route
@@ -3711,6 +3716,12 @@ def _check_runuser(argv):
     target, cmd = argv[2], argv[4]
     if target == 'tak':
         if cmd in _TAK_CERT_SCRIPTS or os.path.basename(cmd) == 'keytool':
+            return
+        # ops #2645: the Federation Hub admin-certificate step. Exactly one argv, nothing else:
+        # `java` is NOT allowed as tak in general (Security, ops #2636). The jar and the one
+        # certificate it registers have fixed absolute paths; no other argument, no -cp, no
+        # output file, no relative path.
+        if argv[4:] == list(_FEDHUB_ADMIN_CERT_ARGV):
             return
         raise Denied(f'runuser: command not allowed as tak: {cmd}')
     if target == 'postgres':
