@@ -427,6 +427,12 @@ def test_atlas_uninstall_button_takes_the_tenant_out_of_remote_assist(box, monke
     b.settings['fqdn'] = 'example.com'
 
     def fake_remove(ctx, inst):
+        # Same settings step as the real `remove_instance`: clear the keys this deployment owns.
+        # (A fake that skipped it hid the plain deployment taking the link record, Rocky 9 box.)
+        s = ctx['load_settings']()
+        for key in ai.owned_settings_keys(inst, list(s), b.instances):
+            s.pop(key, None)
+        ctx['save_settings'](s)
         b.instances.remove(inst)
         return ['removed ' + (inst.get('slug') or 'plain')], []
     monkeypatch.setattr(atlas, 'remove_instance', fake_remove)
@@ -441,6 +447,17 @@ def test_atlas_uninstall_button_takes_the_tenant_out_of_remote_assist(box, monke
     assert 'atlas_remote_assist_secrets' not in b.settings     # and the record with them
     assert 'atlas_db_password' not in b.settings               # the rest was still cleared
     assert b.settings['atlas_enabled'] is False
+
+
+def test_link_record_is_a_box_setting_no_deployment_teardown_takes():
+    """Removing the plain deployment (inside Uninstall, or alone while agencies stay) must keep the
+    link record: it is how the link run finds the tenants to take out. The plain deployment's
+    `atlas_` prefix matched it (found on a Rocky 9 box, ops #2036)."""
+    assert ara.SECRETS_KEY in ai.BOX_SETTINGS_KEYS
+    keys = [ara.SECRETS_KEY, 'atlas_db_password', 'atlas_commit_sha', 'atlas_corona_db_password']
+    plain = ai.owned_settings_keys(None, keys, [{'slug': 'corona'}])
+    assert ara.SECRETS_KEY not in plain and 'atlas_db_password' in plain
+    assert ara.SECRETS_KEY not in ai.owned_settings_keys({'slug': 'corona'}, keys, [{'slug': 'corona'}])
 
 
 def test_remote_assist_removed_clears_atlas(box):
