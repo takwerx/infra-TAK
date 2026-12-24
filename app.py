@@ -1230,6 +1230,76 @@ def _atomic_replace_local(path, data, perm=None):
 # itself may be a link (a Docker install points it at the bundle); it sits in /opt.
 _TAK_TREE_ROOT = '/opt/tak'
 
+# ops #2639: a package install (dpkg or rpm, and the vendor's own install scripts) runs as
+# root and writes below /opt/tak by name. It is not one of our steps, so the link-safe
+# writers above do not cover it. Before it starts, root looks for a link below the folder
+# whose target can lead out of it. A link passes only when its target stays below the
+# folder by its text alone: relative with no `..` part, or `/opt/tak/...` with no `..`
+# part. find reads the link text itself, so no name from the tree decides the result.
+_TAK_LINK_MARK = 'LINK '
+_TAK_LINK_END = 'TAKLINK-END'
+_TAK_LINK_NONE = 'TAKLINK-NONE'
+_TAK_LINK_FIND = (
+    'find', _TAK_TREE_ROOT + '/', '-ignore_readdir_race', '-type', 'l', '(',
+    '-lname', '/*', '!', '-lname', _TAK_TREE_ROOT + '/*',
+    '-o', '-lname', '..', '-o', '-lname', '../*',
+    '-o', '-lname', '*/..', '-o', '-lname', '*/../*',
+    ')', '-printf', _TAK_LINK_MARK + '%p\\n')
+
+
+def _tak_pkg_link_text(text, limit=200):
+    """Text from the box (a file name, an error line) made safe for a log line."""
+    return re.sub(r'[^A-Za-z0-9._/@%+=:,-]', '?', str(text or '').strip())[:limit]
+
+
+def _tak_pkg_link_refusal(run_remote=None, where=''):
+    """'' when a root package install may write below /opt/tak, else the line that says why
+    not. Read-only. Run it before the first change of a job that installs the TAK Server or
+    the Federation Hub package.
+
+    run_remote: None checks this host. For another host give a callable `cmd -> (ok, out)`
+    that runs the shell command there (`_module_run`, `_ssh_probe`). where: the name of that
+    host for the message. A check that does not finish is a refusal."""
+    on = f' on {where}' if where else ''
+
+    def _unfinished(why):
+        why = _tak_pkg_link_text(why, 120)
+        return (f'✗ Stopped before any change: the check for links under {_TAK_TREE_ROOT}{on} '
+                f'did not finish{" (" + why + ")" if why else ""}. Nothing was installed.')
+
+    try:
+        if run_remote is None:
+            try:
+                os.lstat(_TAK_TREE_ROOT)
+            except FileNotFoundError:
+                return ''                      # first install: no folder, so no link in it
+            r = subprocess.run(_sudo_wrap(list(_TAK_LINK_FIND)), capture_output=True, timeout=120)
+            out = (r.stdout or b'').decode('utf-8', 'replace')
+            err = (r.stderr or b'').decode('utf-8', 'replace')
+            done = r.returncode == 0
+        else:
+            script = 'if [ -e {0} ] || [ -L {0} ]; then {1} && echo {2}; else echo {3}; fi'.format(
+                shlex.quote(_TAK_TREE_ROOT), ' '.join(shlex.quote(a) for a in _TAK_LINK_FIND),
+                _TAK_LINK_END, _TAK_LINK_NONE)
+            ok, out = run_remote('sudo sh -c ' + shlex.quote(script))
+            out = err = str(out or '')
+            last = ([ln.strip() for ln in out.splitlines() if ln.strip()] or [''])[-1]
+            done = bool(ok) and last in (_TAK_LINK_END, _TAK_LINK_NONE)
+    except Exception as e:
+        return _unfinished(type(e).__name__)
+    if _TAK_LINK_MARK in out:
+        names = [_tak_pkg_link_text(ln[len(_TAK_LINK_MARK):]) for ln in out.splitlines()
+                 if ln.startswith(_TAK_LINK_MARK)]
+        shown = ', '.join(names[:5]) or 'a name'
+        more = f' and {len(names) - 5} more' if len(names) > 5 else ''
+        verb = 'is a link' if len(names) < 2 else 'are links'
+        return (f'✗ Stopped before any change: {shown}{more}{on} {verb} that can lead outside '
+                f'{_TAK_TREE_ROOT}. A package install would write through it. Remove the link '
+                '(or make it a real folder or a mount), then run again.')
+    if done:
+        return ''
+    return _unfinished(([ln for ln in err.splitlines() if ln.strip()] or [''])[-1])
+
 
 def _tak_tree_parts(path):
     """The names of `path` below _TAK_TREE_ROOT, or None when it is not below it."""
@@ -18011,6 +18081,12 @@ def _setup_server_one(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=None):
     # caller can reach the shell interpolation with a non-IPv4 value (injection-proofing).
     if not _valid_core_ip(core_ip):
         return False, ['Refusing to configure Server One: core IP is not a valid IPv4 address.'], ''
+    # ops #2639: with a package to install, root on Server One writes below /opt/tak.
+    # Read-only check before the first step there (both OS branches).
+    if db_pkg_path:
+        _link_no = _tak_pkg_link_refusal(lambda c: _ssh_probe(s1, c, timeout=120), where='Server One')
+        if _link_no:
+            return False, [_link_no], ''
     # v10.0.5: the DB box (Server One) can be a DIFFERENT OS family than the console. Detect its
     # OS over SSH and dispatch to the RHEL/Rocky path (dnf/PGDG/.noarch.rpm/systemctl/firewalld/
     # /var/lib/pgsql) — mirrors the Debian steps below per TAK Config Guide 5.7 + the proven
@@ -19751,6 +19827,10 @@ def takserver_two_server_deploy_server_two():
     local_deb = os.path.join(UPLOAD_DIR, core_pkg)
     if not os.path.isfile(local_deb):
         return jsonify({'success': False, 'error': f'Package not found: {core_pkg}'}), 400
+    # ops #2639: read-only check on this host before the core package installs.
+    _link_no = _tak_pkg_link_refusal()
+    if _link_no:
+        return jsonify({'success': False, 'error': _link_no}), 400
     log = []
 
     # If no DB password stored, try to fetch it from Server One now (same SSH as step 4)
@@ -40492,6 +40572,14 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         _host_no = _fedhub_host_refusal(cfg)
         if _host_no:
             plog(f'✗ {_host_no}')
+            status_dict.update({'running': False, 'complete': True, 'error': True})
+            return
+        # ops #2639: the package install runs as root on the hub host. Read-only check first.
+        _link_no = (_tak_pkg_link_refusal(lambda c: _module_run(cfg, c, timeout=120),
+                                          where='the hub host') if is_remote
+                    else _tak_pkg_link_refusal())
+        if _link_no:
+            plog(_link_no)
             status_dict.update({'running': False, 'complete': True, 'error': True})
             return
         # On fresh remote VPS images, unattended-upgrades frequently grabs apt locks.
@@ -115321,6 +115409,24 @@ def _tak_update_record(kind, pkg, log, status, started, exc=None, running=False,
         os.replace(tmp, TAK_UPDATE_HISTORY)
 
 
+def _tak_update_link_refusal(kind, a, kw):
+    """ops #2639: '' when the update worker of `kind` may install its packages, else the stop
+    line. `a` and `kw` are the worker's arguments (a two-server worker gets the database
+    host as its third argument)."""
+    if 'container' in kind:
+        return ''                  # the packages install in a container, not on this host
+    no = _tak_pkg_link_refusal()
+    if no or 'two-server' not in kind:
+        return no
+    s1 = kw.get('s1_cfg') or (a[2] if len(a) > 2 else None)
+
+    def _on_db_host(cmd):
+        if not isinstance(s1, dict):
+            return False, 'no database host given'
+        return _ssh_probe(s1, cmd, timeout=120)
+    return _tak_pkg_link_refusal(_on_db_host, where='the database host')
+
+
 def _tak_update_job(kind, target, log, status):
     """Thread target for a TAK Server update worker: run it, then record how it ended —
     success, failure, or an exception (recorded, then re-raised)."""
@@ -115363,8 +115469,17 @@ def _tak_update_job(kind, target, log, status):
                             pass
                 stop.wait(15)
         threading.Thread(target=checkpoint, daemon=True).start()
+        started_target = False
         try:
-            target(*a, **kw)
+            # ops #2639: read-only check before the worker changes anything. A refusal is a
+            # failed run with one line in its log; the worker does not start.
+            _link_no = _tak_update_link_refusal(kind, a, kw)
+            if _link_no:
+                log.append(f"[{datetime.now().strftime('%H:%M:%S')}] {_link_no}")
+                status.update({'running': False, 'complete': False, 'error': True})
+            else:
+                started_target = True
+                target(*a, **kw)
         except BaseException as e:
             exc = e
             raise
@@ -115372,8 +115487,9 @@ def _tak_update_job(kind, target, log, status):
             # ops #1530: a TAK Server package puts CoreConfig.example.xml back at its packaged
             # mode (674) with the database password in it. After every update, also a failed
             # one (the package may be on the box already). Before the record is saved, so its
-            # lines are in the saved log.
-            _coreconfig_private_after_tak_change(log.append)
+            # lines are in the saved log. Not after an ops #2639 refusal: that run changed nothing.
+            if started_target:
+                _coreconfig_private_after_tak_change(log.append)
             with ck_lock:
                 stop.set()
             try:
@@ -127314,6 +127430,13 @@ def run_takserver_deploy(config):
         cert_pass = _get_tak_cert_password(load_settings())
         log_step("=" * 50); log_step("TAK Server Deployment Starting"); log_step("=" * 50)
         pkg = config['package_path']; pkg_name = os.path.basename(pkg)
+
+        # ops #2639: a redeploy meets the folder an earlier install left. Read-only check
+        # before the first step; a first install has no folder and passes.
+        _link_no = _tak_pkg_link_refusal()
+        if _link_no:
+            log_step(_link_no)
+            deploy_status.update({'error': True, 'running': False}); return
 
         wait_for_package_lock()
         if deploy_status.get('cancelled'): return
