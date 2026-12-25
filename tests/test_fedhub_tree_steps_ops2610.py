@@ -445,7 +445,9 @@ def test_deploy_stops_with_one_plain_line_when_python3_is_missing():
     log, status = [], {'running': True, 'complete': False, 'error': False}
     ns = _ns('_fedhub_run_remote_package_install', datetime=datetime, load_settings=lambda: {},
              _get_fedhub_deployment_config=lambda s: dict(REMOTE), _takserver_installed_local=lambda: False,
-             _fedhub_host_refusal=lambda cfg: '', _module_run=probe, **_NO_CHANGE)
+             _fedhub_host_refusal=lambda cfg: '', _module_run=probe,
+             _tak_pkg_link_refusal=lambda run_remote=None, where='': '',  # ops #2639: no link
+             **_NO_CHANGE)
     ns['_fedhub_run_remote_package_install'](log, status, phase_label='Deploy')
     errors = [ln.split('] ', 1)[1] for ln in log if '✗' in ln]
     assert errors == [f'✗ {NO_PY}'], log
@@ -540,7 +542,9 @@ def test_link_safe_update_keeps_the_hub_and_writes_no_root_step_in_the_hub_folde
 
 
 def test_non_root_console_update_keeps_the_old_steps(tmp_path):
-    """Lead call 1 (ops #2632): a local hub on a non-root console is not changed by ops #2610."""
+    """Lead call 1 (ops #2632): when the link-safe form is off (a local hub, root console with the
+    broker shims), ops #2610 does not change the Update steps. The ops #1339 stand-in sets
+    _fedhub_nonroot_local to False, so this runs the shell steps."""
     hub = upd.Update(str(tmp_path))
     cmds = []
     hub.extra_ns = {
@@ -555,7 +559,7 @@ def test_non_root_console_update_keeps_the_old_steps(tmp_path):
     assert hub.status['error'] is False, '\n'.join(hub.log)
     assert len(hub.backups()) == 1, 'the old path keeps its backup in the hub folder'
     assert not any('sudo -n -u tak sh -c' in c for c in cmds)
-    assert any(c.startswith(f'cd {hub.fh} && sudo mkdir -p backups') for c in cmds)
+    assert any(c.startswith(f'cd {hub.fh} && sudo mkdir -p {hub.fh}/backups') for c in cmds)   # ops #2632: absolute
     assert any('sudo sed -i "s/^allowOauth:.*/allowOauth: true/"' in c for c in cmds)
 
 
