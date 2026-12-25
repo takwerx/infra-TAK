@@ -12440,6 +12440,8 @@ def _evaluate(req):
             _check_wazuh_server(req)        # ops #1421 phase 2a
         elif op == 'access_harden':
             _check_access_harden(req)       # ops #1103 wave 2
+        elif op == 'custom_module':
+            _check_custom_module(req)       # Marketplace custom modules
         else:
             return ('DENY', f'unknown op: {op}')
         return ('ALLOW', '')
@@ -12553,7 +12555,7 @@ def _dispatch(req, peer):
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls'):
+              'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls', 'custom_module'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
             summary = req.get('container', '')
@@ -12600,6 +12602,9 @@ def _dispatch(req, peer):
             summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]} addresses={_n}"
         elif op == 'access_harden':
             summary = f"action={req.get('action')}"
+        elif op == 'custom_module':
+            # fields only, never file text (there is none)
+            summary = f"action={str(req.get('action'))[:20]} id={str(req.get('id'))[:20]}"
         else:
             summary = _summary(req)
         if verdict == 'DENY':
@@ -12656,6 +12661,8 @@ def _dispatch(req, peer):
             return _do_wazuh_server(req)
         if op == 'access_harden':
             return _do_access_harden(req)
+        if op == 'custom_module':
+            return _do_custom_module(req)
         return _do_pgminer_scan(req)
     if op == 'etl':
         # The console reaches the same verb on the main socket (status, uninstall
@@ -13084,6 +13091,630 @@ def _do_meshrelay_account(req):
         return {'ok': False, 'code': 'ERROR', 'error': problem}
     pw = pwd.getpwnam(MESHRELAY_USER)
     return {'ok': True, 'created': created, 'uid': pw.pw_uid, 'gid': pw.pw_gid}
+
+
+# ── Custom modules (Marketplace → Custom modules) ─────────────────────────────
+# A module the operator installs from their own private GitHub repository. Root never runs
+# the module's code: each module has its own system user (infratak-mod-<id>: no login shell,
+# no group but its own), install.sh runs as that user in a sandboxed transient unit, and the
+# module's service runs as that user from a unit THIS file writes from validated fields. The
+# console never sends unit text, Caddy text or a script for root. The Caddy route is part of
+# the console's generated Caddyfile (modules/custom_modules.caddy_lines). One op, fixed
+# actions, each a small job:
+#   create_user  the account and /opt/infratak-mod-<id>/{src,data}
+#   install      unpack the console's download (git archive of the pinned commit, no .git)
+#                as the module user, then run install.sh as the module user; on failure the
+#                previous src/ comes back
+#   write_unit   /etc/systemd/system/infratak-mod-<id>.service, then (re)start it and check
+#                that it listens on 127.0.0.1 only
+#   service      start / stop / restart / status of that unit only
+#   remove       stop and delete the unit, the folder and the account
+# Every check here repeats modules/custom_modules.py (tests keep them in step).
+CMOD_USER_PREFIX = 'infratak-mod-'
+CMOD_ROOT = '/opt'
+CMOD_UNIT_DIR = '/etc/systemd/system'
+CMOD_LOG_DIR = '/var/log'
+CMOD_INSTALL_TIMEOUT = 1800                    # seconds; install.sh is killed after this
+CMOD_SETTLE_CHECKS = 3                         # listener checks (1 s apart) after the port is up
+_CMOD_ID_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,18}')
+_CMOD_REL_RE = re.compile(r'[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}')
+_CMOD_ARG_RE = re.compile(r'[A-Za-z0-9@+=:,./_-]{1,200}')
+_CMOD_ENV_KEY_RE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
+_CMOD_ENV_VALUE_RE = re.compile(r'[A-Za-z0-9@+=:,./_-]{0,200}')
+_CMOD_ENV_DENY_PREFIXES = ('INFRATAK_', 'LD_', 'SYSTEMD_')
+_CMOD_ENV_DENY = frozenset({'HOME', 'USER', 'LOGNAME', 'SHELL', 'PATH', 'NOTIFY_SOCKET'})
+_CMOD_PORT_MIN, _CMOD_PORT_MAX = 1025, 65535
+# Ports a module may never take, whatever the console says: SSH/HTTP(S), Caddy's admin API
+# and the loopback services of infra-TAK and the stacks it deploys.
+_CMOD_RESERVED_PORTS = frozenset((
+    2019, 3000, 5001, 5080, 5432, 6432, 8080, 8089, 8443, 8444, 8446, 8888, 9000, 9001,
+    9090, 9100, 9443, 9896, 9897, 9898, 9996, 9997, 9998, 9999, 1880, 18888))
+_CMOD_ACTIONS = {
+    'create_user': (set(), set()),
+    'install': ({'install', 'install_args', 'private_lan'}, set()),
+    'write_unit': ({'exec', 'env', 'port', 'private_lan'}, set()),
+    'service': ({'verb'}, set()),
+    'remove': (set(), set()),
+}
+_CMOD_VERBS = ('start', 'stop', 'restart', 'status')
+# Paths a module never sees, on top of ProtectHome= and the private /opt: the edge's
+# config and keys, the console's state, the broker's audit log, certificates, backups.
+_CMOD_HIDDEN = ('/etc/caddy', '/var/lib/caddy', '/var/lib/takwerx-console', '/var/log/takwerx-broker',
+                '/etc/letsencrypt', '/var/lib/infratak-backups', '/etc/takwerx', '/root')
+# Outbound addresses a module never reaches: the cloud metadata services (they hand out
+# instance credentials on a VPS) and the rest of link-local. 169.254.169.254 serves AWS, GCP,
+# Azure IMDS, DigitalOcean and others; fd00:ec2::254 is AWS's IPv6 one; 168.63.129.16 is
+# Azure's WireServer (a public address, so no range below covers it); 100.100.100.200 is
+# Alibaba's (inside 100.64/10, so private_lan=true would open it). The private LAN ranges
+# too, unless the manifest asked for them (the operator saw that before install). Loopback
+# stays reachable: Caddy reaches the module there, and the module can reach this server's
+# other loopback services (documented: a module is trusted code). The DNS servers in
+# /etc/resolv.conf are allowed by address, so name lookups work wherever they point, except a
+# metadata host (_CMOD_METADATA_HOSTS): systemd lets IPAddressAllow= win over IPAddressDeny=,
+# and the address cannot be opened for port 53 alone.
+_CMOD_METADATA_HOSTS = ('169.254.169.254', 'fd00:ec2::254', '168.63.129.16', '100.100.100.200')
+_CMOD_METADATA_DENY = ('169.254.0.0/16', 'fe80::/10', 'fd00:ec2::254/128', '168.63.129.16/32',
+                       '100.100.100.200/32')
+_CMOD_LAN_DENY = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7')
+CMOD_RESOLV_CONF = '/etc/resolv.conf'
+
+
+def _cmod_dns_servers(path=None):
+    """The nameserver addresses of resolv.conf, as host prefixes (max 3, like libc)."""
+    out = []
+    try:
+        with open(path or CMOD_RESOLV_CONF) as f:
+            for ln in f:
+                parts = ln.split()
+                if len(parts) >= 2 and parts[0] == 'nameserver':
+                    try:
+                        ip = ipaddress.ip_address(parts[1].split('%', 1)[0])
+                    except ValueError:
+                        continue
+                    if not ip.is_loopback:
+                        out.append(f'{ip}/{ip.max_prefixlen}')
+    except OSError:
+        pass
+    return out[:3]
+
+
+def _cmod_names(mod_id):
+    user = CMOD_USER_PREFIX + mod_id
+    return {'user': user, 'dir': f'{CMOD_ROOT}/{user}', 'unit': f'{user}.service',
+            'install_unit': f'{user}-install', 'log': f'{CMOD_LOG_DIR}/{user}.log'}
+
+
+def _cmod_rel_ok(v):
+    return (isinstance(v, str) and bool(_CMOD_REL_RE.fullmatch(v)) and not v.startswith('/')
+            and '..' not in v.split('/') and '//' not in v)
+
+
+def _cmod_port_ok(port):
+    return (isinstance(port, int) and not isinstance(port, bool)
+            and _CMOD_PORT_MIN <= port <= _CMOD_PORT_MAX and port not in _CMOD_RESERVED_PORTS)
+
+
+def _check_custom_module(req):
+    action = req.get('action')
+    if action not in _CMOD_ACTIONS:
+        raise Denied(f'custom_module: unknown action: {str(action)[:40]}')
+    required, optional = _CMOD_ACTIONS[action]
+    extra = set(req) - {'op', 'action', 'id', 'timeout'} - required - optional
+    if extra:
+        raise Denied(f'custom_module {action}: unexpected fields {sorted(extra)}')
+    missing = required - set(req)
+    if missing:
+        raise Denied(f'custom_module {action}: missing fields {sorted(missing)}')
+    mod_id = req.get('id')
+    if not isinstance(mod_id, str) or not _CMOD_ID_RE.fullmatch(mod_id):
+        raise Denied('custom_module: bad module id')
+    if 'private_lan' in req and not isinstance(req['private_lan'], bool):
+        raise Denied(f'custom_module {action}: private_lan must be true or false')
+    if action == 'install':
+        if not _cmod_rel_ok(req['install']):
+            raise Denied('custom_module install: the install script must be a path inside the repository')
+        args = req['install_args']
+        if not isinstance(args, list) or len(args) > 30 or not all(
+                isinstance(a, str) and _CMOD_ARG_RE.fullmatch(a) for a in args):
+            raise Denied('custom_module install: install_args must be plain words')
+    elif action == 'write_unit':
+        if not _cmod_port_ok(req['port']):
+            raise Denied(f'custom_module write_unit: port must be {_CMOD_PORT_MIN}-{_CMOD_PORT_MAX} '
+                         'and not one infra-TAK uses')
+        exe, env = req['exec'], req['env']
+        if not isinstance(exe, list) or not 1 <= len(exe) <= 30 or not _cmod_rel_ok(exe[0]) or not all(
+                isinstance(w, str) and _CMOD_ARG_RE.fullmatch(w) for w in exe[1:]):
+            raise Denied('custom_module write_unit: exec must be a program inside the module folder, '
+                         'then plain words')
+        if not isinstance(env, dict) or len(env) > 30:
+            raise Denied('custom_module write_unit: env must be an object')
+        for k, v in env.items():
+            if (not isinstance(k, str) or not _CMOD_ENV_KEY_RE.fullmatch(k) or k in _CMOD_ENV_DENY
+                    or k.startswith(_CMOD_ENV_DENY_PREFIXES)):
+                raise Denied(f'custom_module write_unit: env name not allowed: {str(k)[:64]}')
+            if not isinstance(v, str) or not _CMOD_ENV_VALUE_RE.fullmatch(v):
+                raise Denied(f'custom_module write_unit: env value of {k} must be a plain word')
+    elif action == 'service':
+        if req['verb'] not in _CMOD_VERBS:
+            raise Denied(f'custom_module service: verb must be one of {_CMOD_VERBS}')
+
+
+def _cmod_sandbox(mod_id, console_dir=None, private_lan=False, dns=None):
+    """systemd settings shared by the service and the install job: the module sees its own
+    folder under an empty /opt, no /home, none of _CMOD_HIDDEN, cannot gain privileges, and
+    cannot reach the metadata service (nor the private LAN unless private_lan)."""
+    n = _cmod_names(mod_id)
+    hidden = list(_CMOD_HIDDEN)
+    cdir = console_dir if console_dir is not None else _console_repo_dir()
+    if cdir and cdir.startswith('/') and not cdir.startswith(('/opt/', '/home/')) and cdir != '/nonexistent':
+        hidden.append(cdir)
+    return [('NoNewPrivileges', 'yes'), ('ProtectSystem', 'strict'), ('ProtectHome', 'yes'),
+            ('PrivateTmp', 'yes'), ('PrivateDevices', 'yes'), ('ProtectKernelTunables', 'yes'),
+            ('ProtectKernelModules', 'yes'), ('ProtectKernelLogs', 'yes'),
+            ('ProtectControlGroups', 'yes'), ('ProtectClock', 'yes'), ('ProtectHostname', 'yes'),
+            ('RestrictSUIDSGID', 'yes'), ('RestrictRealtime', 'yes'), ('RestrictNamespaces', 'yes'),
+            ('LockPersonality', 'yes'), ('CapabilityBoundingSet', ''), ('AmbientCapabilities', ''),
+            ('RestrictAddressFamilies', 'AF_INET AF_INET6 AF_UNIX'), ('UMask', '0077'),
+            ('TemporaryFileSystem', '/opt:ro'), ('BindPaths', n['dir']),
+            ('InaccessiblePaths', ' '.join('-' + p for p in hidden))] + _cmod_ip_rules(private_lan, dns)
+
+
+def _cmod_ip_rules(private_lan, dns=None):
+    deny = list(_CMOD_METADATA_DENY) + ([] if private_lan else list(_CMOD_LAN_DENY))
+    rules = [('IPAddressDeny', ' '.join(deny))]
+    allow = _cmod_dns_servers() if dns is None else list(dns)
+    allow = [a for a in allow if a.split('/', 1)[0] not in _CMOD_METADATA_HOSTS]
+    if allow:
+        rules.append(('IPAddressAllow', ' '.join(allow)))
+    return rules
+
+
+def _cmod_unit_text(mod_id, exe, env, port, console_dir=None, private_lan=False, dns=None):
+    """The whole unit, from fields. exe[0] is relative to src/; nothing in exe or env can
+    hold a space, quote, %, $, ; or backslash (_check_custom_module)."""
+    n = _cmod_names(mod_id)
+    src = n['dir'] + '/src'
+    lines = [f'# Written by infra-TAK for custom module {mod_id} from its infratak-module.json.',
+             '# Do not edit: infra-TAK rewrites it on every install and update.',
+             '[Unit]', f'Description=infra-TAK custom module {mod_id}',
+             'After=network-online.target', 'Wants=network-online.target', '',
+             '[Service]', 'Type=simple', f'User={n["user"]}', f'Group={n["user"]}',
+             f'WorkingDirectory={src}',
+             'ExecStart=' + ' '.join([f'{src}/{exe[0]}'] + list(exe[1:])),
+             f'Environment=HOME={n["dir"]}/data',
+             'Environment=PATH=/usr/local/bin:/usr/bin:/bin',
+             'Environment=INFRATAK_MODULE_HOST=127.0.0.1',
+             f'Environment=INFRATAK_MODULE_PORT={port}',
+             f'Environment=INFRATAK_MODULE_DATA={n["dir"]}/data']
+    lines += [f'Environment={k}={v}' for k, v in sorted(env.items())]
+    lines += ['Restart=on-failure', 'RestartSec=5',
+              f'StandardOutput=append:{n["log"]}', f'StandardError=append:{n["log"]}']
+    lines += [f'{k}={v}' for k, v in _cmod_sandbox(mod_id, console_dir, private_lan, dns)]
+    # The one port it may bind, where systemd can enforce it: SocketBind*= needs a systemd
+    # built with BPF_FRAMEWORK. Ubuntu 22.04 (249), 24.04 (255) and RHEL 9 (252) are not, so
+    # there the lines are accepted and do nothing. Where they do nothing, the only rule is the
+    # check _cmod_write_unit makes once, after each install and update: a listener other than
+    # 127.0.0.1:<port> stops the service. Nothing watches what the module binds later.
+    lines += [f'SocketBindAllow=tcp:{port}', 'SocketBindDeny=any', '',
+              '[Install]', 'WantedBy=multi-user.target', '']
+    return '\n'.join(lines)
+
+
+def _cmod_install_argv(mod_id, script, args, uid, gid, console_dir=None, private_lan=False, dns=None):
+    """systemd-run for install.sh as the module user: waits, sandboxed, killed after
+    CMOD_INSTALL_TIMEOUT, output appended to the module log."""
+    n = _cmod_names(mod_id)
+    src = n['dir'] + '/src'
+    argv = ['systemd-run', '--quiet', '--wait', '--collect', f'--unit={n["install_unit"]}',
+            f'--description=infra-TAK custom module {mod_id}: install.sh as {n["user"]}',
+            f'--uid={uid}', f'--gid={gid}', f'--working-directory={src}',
+            f'--property=RuntimeMaxSec={CMOD_INSTALL_TIMEOUT}',
+            f'--property=StandardOutput=append:{n["log"]}',
+            f'--property=StandardError=append:{n["log"]}',
+            f'--setenv=HOME={n["dir"]}/data', '--setenv=PATH=/usr/local/bin:/usr/bin:/bin',
+            '--setenv=LC_ALL=C.UTF-8', f'--setenv=INFRATAK_MODULE_DATA={n["dir"]}/data',
+            f'--setenv=INFRATAK_MODULE_ID={mod_id}']
+    argv += [f'--property={k}={v}' for k, v in _cmod_sandbox(mod_id, console_dir, private_lan, dns)]
+    return argv + ['--', '/bin/bash', f'{src}/{script}'] + list(args)
+
+
+def _cmod_user_problem(user):
+    """Why the account is unfit to run a module, or 'missing'/''. Exactly what create_user
+    makes: not uid/gid 0, no login shell, own group, in no other group."""
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return 'missing'
+    if pw.pw_uid == 0 or pw.pw_gid == 0:
+        return f'{user} is uid/gid 0'
+    if pw.pw_shell not in _NO_LOGIN_SHELLS:
+        return f'{user} has a login shell: {pw.pw_shell}'
+    try:
+        primary = grp.getgrgid(pw.pw_gid).gr_name
+    except KeyError:
+        return f'{user} has a primary group that does not exist'
+    if primary != user:
+        return f'{user} has primary group {primary}, not {user}'
+    extra = sorted(g.gr_name for g in grp.getgrall() if user in g.gr_mem and g.gr_name != user)
+    if extra:
+        return f'{user} is in other groups: {", ".join(extra)}'
+    return ''
+
+
+def _cmod_tool(name):
+    return shutil.which(name, path=BROKER_TRUSTED_PATH)
+
+
+def _cmod_run(argv, timeout=60, **kw):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd='/',
+                           env={'PATH': BROKER_TRUSTED_PATH, 'LC_ALL': 'C'}, **kw)
+        return r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()[-600:]
+    except subprocess.TimeoutExpired:
+        return 124, f'{os.path.basename(argv[0])} did not return in {timeout}s'
+    except OSError as e:
+        return 127, str(e)
+
+
+def _cmod_plain_dir(path, uid=0, gid=0):
+    """True when path is a real directory (not a link) owned by uid:gid."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid and st.st_gid == gid
+
+
+def _cmod_log(path, line):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return
+    try:
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o600)
+        os.write(fd, (line.rstrip('\n') + '\n').encode('utf-8', 'replace'))
+    finally:
+        os.close(fd)
+
+
+def _cmod_create_user(mod_id):
+    n = _cmod_names(mod_id)
+    user = n['user']
+    created = False
+    if _cmod_user_problem(user) == 'missing':
+        groupadd, useradd = _cmod_tool('groupadd'), _cmod_tool('useradd')
+        if not groupadd or not useradd:
+            return {'ok': False, 'code': 'ERROR', 'error': 'groupadd/useradd not found'}
+        try:
+            grp.getgrnam(user)
+        except KeyError:
+            _cmod_run([groupadd, '--system', user], timeout=30)
+        nologin = '/usr/sbin/nologin' if os.path.exists('/usr/sbin/nologin') else '/sbin/nologin'
+        rc, out = _cmod_run([useradd, '--system', '-g', user, '-M', '-d', n['dir'] + '/data',
+                             '-s', nologin, user], timeout=30)
+        if rc != 0 and _cmod_user_problem(user) == 'missing':
+            return {'ok': False, 'code': 'ERROR', 'error': f'useradd failed: {out[-200:]}'}
+        created = True
+    problem = _cmod_user_problem(user)
+    if problem:
+        return {'ok': False, 'code': 'ERROR', 'error': problem}
+    pw = pwd.getpwnam(user)
+    # /opt/infratak-mod-<id> is root's (the module cannot rename or replace what is in it);
+    # src/ and data/ are the module's, 0700, so other modules cannot read them either.
+    top = n['dir']
+    if os.path.lexists(top) and not _cmod_plain_dir(top):
+        return {'ok': False, 'code': 'DENIED',
+                'error': f'{top} exists and is not a root-owned folder: move it aside first'}
+    os.makedirs(top, mode=0o755, exist_ok=True)
+    os.chmod(top, 0o755)
+    for sub in ('src', 'data'):
+        p = f'{top}/{sub}'
+        if os.path.islink(p) or (os.path.lexists(p) and not os.path.isdir(p)):
+            return {'ok': False, 'code': 'DENIED', 'error': f'{p} is not a folder'}
+        if not os.path.lexists(p):
+            os.mkdir(p, 0o700)
+        fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchown(fd, pw.pw_uid, pw.pw_gid)
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    _cmod_log(n['log'], f'==> [infra-TAK] {user} ready ({"created" if created else "already there"})')
+    return {'ok': True, 'created': created, 'uid': pw.pw_uid, 'gid': pw.pw_gid, 'dir': top}
+
+
+def _cmod_download_fd(mod_id):
+    """Open the console's download <console>/.config/custom-modules/<id>/src.tar without
+    following a link at any step below the console folder. It must be a plain file the
+    console user owns."""
+    base = _console_repo_dir()
+    parts = ['.config', 'custom-modules', mod_id, 'src.tar']
+    try:
+        console_uid = pwd.getpwnam(BROKER_USER).pw_uid
+    except KeyError:
+        console_uid = None
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for i, part in enumerate(parts):
+            last = i == len(parts) - 1
+            flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_NONBLOCK if last else os.O_DIRECTORY)
+            nfd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError('not a file')
+        if console_uid is not None and st.st_uid not in (console_uid, 0):
+            raise OSError('not the console\'s file')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _cmod_rm_tree(path):
+    """rm never follows a link; the parent is root's, so nothing can be swapped under it."""
+    rm = _cmod_tool('rm')
+    if rm and os.path.lexists(path):
+        _cmod_run([rm, '-rf', '--one-file-system', '--', path], timeout=600)
+    return not os.path.lexists(path)
+
+
+def _cmod_install(req):
+    mod_id = req['id']
+    n = _cmod_names(mod_id)
+    problem = _cmod_user_problem(n['user'])
+    if problem:
+        return {'ok': False, 'code': 'DENIED',
+                'error': 'run create_user first' if problem == 'missing' else problem}
+    pw = pwd.getpwnam(n['user'])
+    top, src, prev = n['dir'], n['dir'] + '/src', n['dir'] + '/src.prev'
+    if not _cmod_plain_dir(top):
+        return {'ok': False, 'code': 'DENIED', 'error': f'{top} is not a root-owned folder'}
+    tar, systemd_run, systemctl = _cmod_tool('tar'), _cmod_tool('systemd-run'), _cmod_tool('systemctl')
+    if not (tar and systemd_run and systemctl):
+        return {'ok': False, 'code': 'ERROR', 'error': 'tar/systemd-run/systemctl not found'}
+    try:
+        tfd = _cmod_download_fd(mod_id)
+    except OSError as e:
+        return {'ok': False, 'code': 'DENIED', 'error': f'the console\'s download is missing or unusable: {e}'}
+    _cmod_log(n['log'], f'==> [infra-TAK] install {mod_id} '
+                        f'({time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})')
+    try:
+        _cmod_run([systemctl, 'stop', n['unit']], timeout=120)
+        _cmod_rm_tree(prev)
+        had_src = os.path.isdir(src) and not os.path.islink(src)
+        if had_src:
+            os.rename(src, prev)
+        elif os.path.lexists(src):
+            _cmod_rm_tree(src)
+        os.mkdir(src, 0o700)
+        os.chown(src, pw.pw_uid, pw.pw_gid, follow_symlinks=False)
+        # tar reads the download on stdin and writes as the module user: root never parses it.
+        try:
+            r = subprocess.run([tar, '-x', '-f', '-', '--no-same-owner', '--no-same-permissions', '-C', src],
+                               stdin=tfd, capture_output=True, text=True, timeout=600, cwd='/',
+                               user=pw.pw_uid, group=pw.pw_gid, extra_groups=[], umask=0o077,
+                               env={'PATH': BROKER_TRUSTED_PATH, 'LC_ALL': 'C'})
+            rc, out = r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()[-400:]
+        except subprocess.TimeoutExpired:
+            rc, out = 124, 'tar did not finish in 600s'
+        if rc != 0:
+            _cmod_log(n['log'], f'==> [infra-TAK] unpack failed: {out}')
+            return _cmod_rollback(n, had_src, f'unpacking the download failed: {out[-200:]}')
+        script = f'{src}/{req["install"]}'
+        if not os.path.isfile(script):
+            return _cmod_rollback(n, had_src, f'{req["install"]} is not in the repository')
+        _cmod_run([systemctl, 'reset-failed', n['install_unit']], timeout=30)
+        argv = [systemd_run] + _cmod_install_argv(mod_id, req['install'], req['install_args'],
+                                                  pw.pw_uid, pw.pw_gid,
+                                                  private_lan=req['private_lan'])[1:]
+        _cmod_log(n['log'], f'==> [infra-TAK] running {req["install"]} as {n["user"]}')
+        rc, out = _cmod_run(argv, timeout=CMOD_INSTALL_TIMEOUT + 120)
+        if rc != 0:
+            _cmod_log(n['log'], f'==> [infra-TAK] {req["install"]} failed (exit {rc}) {out}')
+            return _cmod_rollback(n, had_src, f'{req["install"]} failed (exit {rc}); see the log')
+        _cmod_log(n['log'], f'==> [infra-TAK] {req["install"]} finished')
+        return {'ok': True, 'rc': 0}
+    finally:
+        os.close(tfd)
+
+
+def _cmod_rollback(n, had_src, error):
+    """Put the previous src/ back and start the service again when there was one."""
+    src, prev = n['dir'] + '/src', n['dir'] + '/src.prev'
+    restored = False
+    if had_src and os.path.isdir(prev) and not os.path.islink(prev):
+        _cmod_rm_tree(src)
+        try:
+            os.rename(prev, src)
+            restored = True
+        except OSError:
+            pass
+    if restored and os.path.exists(f'{CMOD_UNIT_DIR}/{n["unit"]}'):
+        _cmod_run([_cmod_tool('systemctl') or 'systemctl', 'start', n['unit']], timeout=120)
+    _cmod_log(n['log'], f'==> [infra-TAK] {"previous version restored" if restored else "nothing to restore"}')
+    return {'ok': False, 'code': 'ERROR', 'error': error, 'restored': restored}
+
+
+def _cmod_listeners(uid, proc_net='/proc/net'):
+    """[(proto, ip, port)] of the sockets uid has bound for listening (TCP LISTEN, any UDP),
+    read from /proc/net/{tcp,tcp6,udp,udp6} (the uid column is the socket owner)."""
+    out = []
+    for name in ('tcp', 'tcp6', 'udp', 'udp6'):
+        try:
+            with open(os.path.join(proc_net, name)) as f:
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            cols = row.split()
+            if len(cols) < 8 or cols[7] != str(uid):
+                continue
+            if name.startswith('tcp') and cols[3] != '0A':
+                continue
+            addr, _, port = cols[1].partition(':')
+            try:
+                raw = bytes.fromhex(addr)
+                if len(raw) == 4:
+                    ip = str(ipaddress.IPv4Address(raw[::-1]))
+                else:
+                    words = b''.join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+                    ip6 = ipaddress.IPv6Address(words)
+                    ip = str(ip6.ipv4_mapped or ip6)
+                out.append((name.rstrip('6'), ip, int(port, 16)))
+            except ValueError:
+                continue
+    return out
+
+
+def _cmod_loopback(ip):
+    try:
+        return ipaddress.ip_address(ip).is_loopback
+    except ValueError:
+        return False
+
+
+def _cmod_bad_listeners(seen, port):
+    """The sockets that break the one-port rule: anything not on loopback, and any TCP listener
+    on a port other than the module's own (a loopback port it takes could be one that Authentik
+    or another stack needs after a reboot). SocketBindDeny= would refuse these in bind(2), but
+    not on every systemd (_cmod_unit_text). This check runs once, after each install and
+    update (_cmod_write_unit); it does not watch the module afterwards."""
+    return [s for s in seen if not _cmod_loopback(s[1]) or (s[0] == 'tcp' and s[2] != port)]
+
+
+def _cmod_write_unit(req, wait=15.0, sleep=time.sleep):
+    mod_id = req['id']
+    n = _cmod_names(mod_id)
+    problem = _cmod_user_problem(n['user'])
+    if problem:
+        return {'ok': False, 'code': 'DENIED', 'error': problem}
+    systemctl = _cmod_tool('systemctl')
+    if not systemctl:
+        return {'ok': False, 'code': 'ERROR', 'error': 'systemctl not found'}
+    exe_path = f'{n["dir"]}/src/{req["exec"][0]}'
+    if not os.path.isfile(exe_path):
+        return {'ok': False, 'code': 'ERROR', 'error': f'{req["exec"][0]} is not there after install.sh'}
+    text = _cmod_unit_text(mod_id, req['exec'], req['env'], req['port'], private_lan=req['private_lan'])
+    path = f'{CMOD_UNIT_DIR}/{n["unit"]}'
+    tmp = f'{CMOD_UNIT_DIR}/.{n["unit"]}.tmp{os.getpid()}'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        os.write(fd, text.encode())
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o644)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    for verb in (['daemon-reload'], ['enable', n['unit']], ['restart', n['unit']]):
+        rc, out = _cmod_run([systemctl] + verb, timeout=120)
+        if rc != 0:
+            return {'ok': False, 'code': 'ERROR', 'error': f'systemctl {verb[0]} failed: {out[-200:]}'}
+    uid = pwd.getpwnam(n['user']).pw_uid
+    deadline = time.monotonic() + wait
+    seen = []
+    settle = 0
+    while True:
+        seen = _cmod_listeners(uid)
+        bad = _cmod_bad_listeners(seen, req['port'])
+        if bad:
+            _cmod_run([systemctl, 'disable', '--now', n['unit']], timeout=120)
+            _cmod_log(n['log'], f'==> [infra-TAK] stopped: listens on {bad[0][1]}:{bad[0][2]}, '
+                                f'not 127.0.0.1:{req["port"]}')
+            return {'ok': False, 'code': 'DENIED',
+                    'error': f'the service listened on {bad[0][1]}:{bad[0][2]}; it must bind '
+                             f'127.0.0.1:{req["port"]} only. It was stopped.'}
+        # Once its port is up, keep looking a few more seconds: a module that opens a second
+        # port just after its first is caught too. Still bounded by `wait`.
+        if any(s[0] == 'tcp' and s[2] == req['port'] for s in seen):
+            settle += 1
+        if settle > CMOD_SETTLE_CHECKS or time.monotonic() >= deadline:
+            break
+        sleep(1.0)
+    listening = any(s[0] == 'tcp' and s[2] == req['port'] for s in seen)
+    rc, state = _cmod_run([systemctl, 'is-active', n['unit']], timeout=30)
+    return {'ok': True, 'active': state.strip() == 'active', 'listening': listening}
+
+
+def _cmod_service(req):
+    n = _cmod_names(req['id'])
+    systemctl = _cmod_tool('systemctl')
+    if not systemctl:
+        return {'ok': False, 'code': 'ERROR', 'error': 'systemctl not found'}
+    if not os.path.exists(f'{CMOD_UNIT_DIR}/{n["unit"]}'):
+        return {'ok': True, 'unit': False, 'active': False, 'state': 'not installed'}
+    if req['verb'] != 'status':
+        rc, out = _cmod_run([systemctl, req['verb'], n['unit']], timeout=120)
+        if rc != 0:
+            return {'ok': False, 'code': 'ERROR', 'error': f'systemctl {req["verb"]} failed: {out[-200:]}'}
+    rc, state = _cmod_run([systemctl, 'is-active', n['unit']], timeout=30)
+    return {'ok': True, 'unit': True, 'active': state.strip() == 'active', 'state': state.strip()[:40]}
+
+
+def _cmod_remove(req):
+    mod_id = req['id']
+    n = _cmod_names(mod_id)
+    systemctl = _cmod_tool('systemctl')
+    if not systemctl:
+        return {'ok': False, 'code': 'ERROR', 'error': 'systemctl not found'}
+    _cmod_log(n['log'], f'==> [infra-TAK] remove {mod_id}')
+    _cmod_run([systemctl, 'stop', n['install_unit']], timeout=120)
+    _cmod_run([systemctl, 'disable', '--now', n['unit']], timeout=120)
+    unit_path = f'{CMOD_UNIT_DIR}/{n["unit"]}'
+    if os.path.lexists(unit_path):
+        os.unlink(unit_path)
+    _cmod_run([systemctl, 'daemon-reload'], timeout=120)
+    _cmod_run([systemctl, 'reset-failed', n['unit']], timeout=30)
+    problem = _cmod_user_problem(n['user'])
+    if problem == '':
+        pkill = _cmod_tool('pkill')
+        if pkill:
+            _cmod_run([pkill, '-KILL', '-u', n['user']], timeout=30)
+    top = n['dir']
+    if os.path.lexists(top):
+        if os.path.islink(top) or not os.path.isdir(top):
+            return {'ok': False, 'code': 'DENIED', 'error': f'{top} is not a folder; left alone'}
+        # src.prev first, by name: it is the copy an update keeps for rollback.
+        for part in (top + '/src.prev', top):
+            if not _cmod_rm_tree(part):
+                return {'ok': False, 'code': 'ERROR', 'error': f'could not delete {part}'}
+    if problem != 'missing':
+        if problem:
+            # Not an account create_user made: leave it, say so.
+            return {'ok': False, 'code': 'DENIED', 'error': f'{problem}; the account was left alone'}
+        userdel, groupdel = _cmod_tool('userdel'), _cmod_tool('groupdel')
+        if userdel:
+            _cmod_run([userdel, n['user']], timeout=30)
+        try:
+            grp.getgrnam(n['user'])
+            if groupdel:
+                _cmod_run([groupdel, n['user']], timeout=30)
+        except KeyError:
+            pass
+    # Last: the module's log goes too (written to above while the remove ran).
+    log = n['log']
+    if os.path.lexists(log) and not os.path.isdir(log):
+        try:
+            os.unlink(log)
+        except OSError:
+            return {'ok': False, 'code': 'ERROR', 'error': f'could not delete {log}'}
+    return {'ok': True}
+
+
+def _do_custom_module(req):
+    action = req['action']
+    if action == 'create_user':
+        return _cmod_create_user(req['id'])
+    if action == 'install':
+        return _cmod_install(req)
+    if action == 'write_unit':
+        return _cmod_write_unit(req)
+    if action == 'service':
+        return _cmod_service(req)
+    return _cmod_remove(req)
 
 
 def _unlink_mediamtx_socket():
