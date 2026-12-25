@@ -81,6 +81,15 @@ input:checked+.toggle-slider:before{transform:translateX(20px);background:var(--
 .toast.success{background:rgba(16,185,129,.15);border:1px solid rgba(16,185,129,.4);color:var(--green)}
 .toast.error{background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.4);color:var(--red)}
 @keyframes fadeIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+/* On a phone the real banner (app.py, custom banner CSS) drops to 28px logos, wraps its text and
+   caps the size at 16px. The preview kept the desktop strip, so its text ran off the card and was
+   cut mid-word. Mirror the phone banner here; updatePreview() applies the same 16px cap. */
+@media (max-width: 900px){
+.banner-preview{padding:8px 12px;gap:10px;letter-spacing:.04em;min-height:0}
+.banner-preview-text{white-space:normal;min-width:0}
+#preview-text{overflow-wrap:anywhere;text-align:center}
+.banner-preview-logo{height:28px;max-height:28px}
+}
 </style>{% endblock %}
 {% block body_attrs %}{% endblock %}
 {% block content %}<div class="main">
@@ -245,7 +254,9 @@ function updatePreview() {
   document.getElementById('preview-text').textContent = t;
   p.style.fontFamily = _fontFamilyMap[_currentFont] || "'JetBrains Mono', monospace";
   p.style.color = _currentColor;
-  p.style.fontSize = _sizePxMap[_currentSize] || '20px';
+  var px = parseInt(_sizePxMap[_currentSize] || '20px', 10);
+  if (window.matchMedia && window.matchMedia('(max-width: 900px)').matches) px = Math.min(px, 16);
+  p.style.fontSize = px + 'px';
 }
 
 function selectSize(size) {

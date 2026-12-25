@@ -119,7 +119,7 @@ PRELUDE = textwrap.dedent('''\
     ''')
 
 
-def _run(tmp_path, api=True, ct_files=None, backup_before=None, script_tail=''):
+def _run(tmp_path, api=True, ct_files=None, backup_before=None, script_tail='', root_only_snapshot=False):
     tmp = tmp_path / 'tmp'
     opt = tmp_path / 'opt'
     ct = tmp_path / 'ct'
@@ -133,7 +133,7 @@ def _run(tmp_path, api=True, ct_files=None, backup_before=None, script_tail=''):
     backup = opt / 'nodered-ctx-backup.json'
     if backup_before is not None:
         backup.write_text(backup_before)
-        backup.chmod(0o644)
+        backup.chmod(0o000 if root_only_snapshot else 0o644)
     src = _src()
     cp_into = _slice(src, CP_INTO_START, CP_OUTOF_START)
     cp_outof = _slice(src, CP_OUTOF_START, CP_OUTOF_END)
@@ -141,6 +141,12 @@ def _run(tmp_path, api=True, ct_files=None, backup_before=None, script_tail=''):
     restore = _slice(src, RESTORE_START, RESTORE_END, include_end=True)
     restore_dest = tmp / 'ctr_ctx_deploy_restore.json'
     script = PRELUDE.replace('$FAKE_CT_DIR_RESTORE', str(restore_dest))
+    if root_only_snapshot:
+        # stand-in for the broker as root: it can read a snapshot the console user cannot
+        script += textwrap.dedent('''\
+            _priv() { printf '%s\\n' "$*" >> "$FAKE_LOG"
+              if [ "$1" = cat ]; then chmod 600 "$2"; command cat "$2"; else "$@"; fi; }
+            ''')
     script += cp_into + cp_outof + '\n'
     script += _redirect(ctx_block, tmp, opt) + '\n'
     script += 'NR_READY=true\n'
@@ -195,7 +201,8 @@ def test_file_copy_backup_path_is_600(tmp_path):
 def test_fallback_reads_root_only_snapshot_through_priv_cat_and_stays_600(tmp_path):
     """Live context empty: the snapshot is the source. On a non-root console it is root-only 600,
     so it is read through the broker (`_priv cat`) into a private copy."""
-    r, modes, log, tmp, opt = _run(tmp_path, api=False, backup_before=json.dumps(CTX))
+    r, modes, log, tmp, opt = _run(tmp_path, api=False, backup_before=json.dumps(CTX),
+                                   root_only_snapshot=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert 'falling back to persistent snapshot' in r.stdout, r.stdout
     assert modes.get('nr_ctx_global.json') == '600', (modes, r.stdout)

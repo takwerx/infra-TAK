@@ -55,6 +55,12 @@ if [ "$(id -u)" -ne 0 ] && [ -S /run/takwerx-broker.sock ] && [ -f "$_TKX_BROKER
   # Run a privileged HOST command (mkdir/install to /opt/tak, etc.) through the
   # broker when unprivileged. No-op wrapper as root / without the broker.
   _priv() { python3 "$_TKX_BROKER" exec -- "$@"; }
+elif [ "$(id -u)" -eq 0 ] && [ -f "$_TKX_BROKER" ]; then
+  # ops #2610: run as root there is no broker daemon in the way. The TAK Server folder
+  # belongs to the TAK Server account, so a file step on a name there goes through the
+  # broker's checked step (`tak-tree`, the one the console uses when it runs as root):
+  # a name that is a link is refused with a message that names it, and nothing is changed.
+  _priv() { python3 -I "$_TKX_BROKER" tak-tree -- "$@"; }
 else
   _priv() { "$@"; }
 fi
@@ -170,8 +176,8 @@ echo "==> Backing up Node-RED context (Configurator / TAK settings)"
 NR_CTX_GLOBAL="/tmp/nr_ctx_global.json"
 NR_CTX_FLOW_CFG="/tmp/nr_ctx_flow_arcgis_cfg.json"
 PERSISTENT_CTX_BACKUP="/opt/tak/nodered-ctx-backup.json"
-NR_CTX_PERSIST_TMP="/tmp/_nr_ctx_persist.json"
-rm -f "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG" "$NR_CTX_PERSIST_TMP"
+PERSISTENT_CTX_READ="$PERSISTENT_CTX_BACKUP"
+rm -f "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG"
 # ops #2548 (Security): the global context holds the Skydio token id, token and viewer password.
 # Every host copy of it is mode 600 from the first byte (umask 077 for direct writes, chmod 600 after
 # a docker cp copy-out or a mv), the persistent snapshot is installed root-only 600, and all /tmp
@@ -179,22 +185,70 @@ rm -f "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG" "$NR_CTX_PERSIST_TMP"
 # settings.js and flows.json must stay readable by the container user (uid 1000).
 _ctx_lock() {
   local _f
-  for _f in "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG" "$NR_CTX_PERSIST_TMP" /tmp/_nr_ctx_clean.json; do
+  for _f in "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG" /tmp/_nr_ctx_clean.json; do
     [ -f "$_f" ] && chmod 600 "$_f" 2>/dev/null
   done
   return 0
 }
-_ctx_cleanup() { rm -f "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG" "$NR_CTX_PERSIST_TMP" /tmp/_nr_ctx_clean.json /tmp/_nr_ctx_normalize.log; }
-trap _ctx_cleanup EXIT
-# The persistent snapshot is root-only (600). On a non-root console the console user cannot read
-# it directly, so read it through the broker (`cat`) into a private (600) temp file.
-_persist_to_tmp() {
-  rm -f "$NR_CTX_PERSIST_TMP"
-  ( umask 077; _priv cat "$PERSISTENT_CTX_BACKUP" > "$NR_CTX_PERSIST_TMP" ) 2>/dev/null || { rm -f "$NR_CTX_PERSIST_TMP"; return 1; }
-  chmod 600 "$NR_CTX_PERSIST_TMP" 2>/dev/null
-  [ -s "$NR_CTX_PERSIST_TMP" ]
+_ctx_cleanup() {
+  rm -f "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG" /tmp/_nr_ctx_clean.json /tmp/_nr_ctx_normalize.log
+  # the ops #2610 temp copy of the persistent snapshot (root run); defined below, so guard the call
+  if declare -F _ctx_persist_done >/dev/null 2>&1; then _ctx_persist_done; fi
 }
+trap _ctx_cleanup EXIT
 _priv mkdir -p /opt/tak
+
+# ops #2610: the persistent snapshot sits in the TAK Server folder. Run as root, read it
+# through the broker's checked step into a private temp file and use that copy
+# ($PERSISTENT_CTX_READ). A name that is a link is not read: the deploy says so and goes on
+# as if there were no snapshot (the safety gate below then decides). As the console user the
+# file is read as before.
+_ctx_persist_fetch() {
+  PERSISTENT_CTX_READ="$PERSISTENT_CTX_BACKUP"
+  local _t _err _rc=0
+  if [ "$(id -u)" -ne 0 ]; then
+    # ops #2548 (Security): the snapshot is root-only 600 now (it holds the Skydio token). A console
+    # user that can read it (an old 644 file) reads it as before; otherwise read it through the
+    # broker (`cat`) into a private temp copy.
+    if [ -r "$PERSISTENT_CTX_BACKUP" ] || [ ! -e "$PERSISTENT_CTX_BACKUP" ]; then
+      return 0
+    fi
+    _t="$(mktemp /tmp/nr_ctx_persist.XXXXXX)"
+    if ( umask 077; _priv cat "$PERSISTENT_CTX_BACKUP" > "$_t" ) 2>/dev/null && [ -s "$_t" ]; then
+      chmod 600 "$_t"
+      PERSISTENT_CTX_READ="$_t"
+    else
+      rm -f "$_t"
+      PERSISTENT_CTX_READ=""
+    fi
+    return 0
+  fi
+  if [ ! -f "$_TKX_BROKER" ]; then
+    return 0
+  fi
+  _t="$(mktemp /tmp/nr_ctx_persist.XXXXXX)"
+  _err="$(python3 -I "$_TKX_BROKER" tak-tree -- cat "$PERSISTENT_CTX_BACKUP" 2>&1 >"$_t")" || _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    rm -f "$_t"
+    PERSISTENT_CTX_READ=""
+    if [ "$_rc" -eq 126 ]; then
+      echo "    WARNING: persistent snapshot not read: $_err"
+    fi
+    return 0
+  fi
+  # ops #2548 (Security): the snapshot holds the Skydio token. mktemp makes it 600 and root reads it
+  # (the cp below), so keep it 600; the container only ever sees the copy that is pushed in.
+  chmod 600 "$_t"
+  PERSISTENT_CTX_READ="$_t"
+  return 0
+}
+# Remove the temp copy that _ctx_persist_fetch made (root run only).
+_ctx_persist_done() {
+  if [ -n "$PERSISTENT_CTX_READ" ] && [ "$PERSISTENT_CTX_READ" != "$PERSISTENT_CTX_BACKUP" ]; then
+    rm -f "$PERSISTENT_CTX_READ"
+  fi
+  PERSISTENT_CTX_READ="$PERSISTENT_CTX_BACKUP"
+}
 
 # Try Node-RED REST API first (live in-memory context — works for both memory and filesystem storage)
 NR_API_CTX=$(docker exec "$CONTAINER" curl -sf --max-time 8 http://localhost:1880/context/global 2>/dev/null || echo "")
@@ -477,17 +531,18 @@ if _ctx_is_valid "$NR_CTX_GLOBAL"; then
   # `install -m` also corrects an older 644 snapshot on update.
   _priv install -m 600 "$NR_CTX_GLOBAL" "$PERSISTENT_CTX_BACKUP"
   echo "    Persistent snapshot updated: $PERSISTENT_CTX_BACKUP"
-elif _persist_to_tmp && _ctx_is_valid "$NR_CTX_PERSIST_TMP"; then
+elif _ctx_persist_fetch && _ctx_is_valid "$PERSISTENT_CTX_READ"; then
   echo "    WARNING: live context has no saved configs — falling back to persistent snapshot"
-  echo "    Snapshot keys: $(_ctx_summary "$NR_CTX_PERSIST_TMP")"
+  echo "    Snapshot keys: $(_ctx_summary "$PERSISTENT_CTX_READ")"
   # v10.1.25: REAL cp, never the broker shim — on non-root boxes a bare `cp` resolves to
   # the shim, the broker denies /tmp/nr_ctx_global.json, and set -e killed the WHOLE deploy
   # (nuc, exit 126: fresh container left with no flows and no restore). This branch only
   # runs on volume-wipe redeploys, which is why root boxes never surfaced it.
-  ( umask 077; "$_TKX_REALCP" "$NR_CTX_PERSIST_TMP" "$NR_CTX_GLOBAL" )
+  ( umask 077; "$_TKX_REALCP" "$PERSISTENT_CTX_READ" "$NR_CTX_GLOBAL" )
   _ctx_lock
-  rm -f "$NR_CTX_PERSIST_TMP"
+  _ctx_persist_done
 else
+  _ctx_persist_done
   # Neither live context nor persistent snapshot has real config data.
   # Check if this is a fresh install (Node-RED has never had configs) vs
   # a corruption/loss event (Node-RED previously had configs that are now gone).
@@ -780,18 +835,26 @@ fi
 # ops #1986: every chown/chmod here gets </dev/null. On a non-root console they are the broker shim,
 # which reads its caller's stdin to the end, and this function is called from inside a
 # `while read` loop: without it the first call eats the rest of the path list.
+# ops #2610: run as root, `chown` and `chmod` are the plain tools, and the cert folder belongs to
+# the TAK Server account. There each step goes through the broker's checked step (`tak-tree`): a
+# name that is a link is refused with a message that names it, and the deploy stops before it
+# changes Node-RED. As the console user the step is the PATH tool as before (`command` runs it).
 _nr_cert_readable() {
+  local _step=(command)
+  if [ "$(id -u)" -eq 0 ] && [ -f "${_TKX_BROKER:-}" ]; then
+    _step=(python3 -I "$_TKX_BROKER" tak-tree --)
+  fi
   case "$1" in
     *.key)
-      if chown ":1000" "$1" </dev/null 2>/dev/null; then
-        chmod 640 "$1" </dev/null
+      if "${_step[@]}" chown ":1000" "$1" </dev/null 2>/dev/null; then
+        "${_step[@]}" chmod 640 "$1" </dev/null
         echo "    Certs: group 1000, mode 640 $1"
       else
-        chmod 644 "$1" </dev/null
+        "${_step[@]}" chmod 644 "$1" </dev/null
         echo "    Certs: chmod 644 $1 (could not set group 1000)"
       fi ;;
     *)
-      chmod 644 "$1" </dev/null
+      "${_step[@]}" chmod 644 "$1" </dev/null
       echo "    Certs: chmod 644 $1" ;;
   esac
 }

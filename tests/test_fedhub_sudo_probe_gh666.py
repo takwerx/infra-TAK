@@ -133,7 +133,7 @@ def test_no_sudo_true_probe_is_left_in_the_app():
 
 def test_deploy_checks_for_a_refusal_at_its_first_privileged_certificate_step():
     src = base._func('_fedhub_run_remote_package_install')
-    i_meta = src.index("_module_run(cfg, meta_cmds")
+    i_meta = re.search(r'(_module_run|_fedhub_tak_step)\(cfg, meta_cmds', src).start()   # ops #2610: as tak
     i_check = src.index('_fedhub_sudo_refused(meta_out)')
     i_certs = src.index('makeRootCa.sh')
     assert i_meta < i_check < i_certs

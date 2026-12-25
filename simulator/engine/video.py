@@ -18,8 +18,12 @@
 #   * the publish URL must be rtsp:// with a plain host and port; `-protocol_whitelist` limits
 #     ffmpeg to the rtsp, tcp and rtp protocols.
 #   * ffmpeg's output goes to /dev/null, so the publish password never reaches a log line,
-#     the status API or an error text (a start error is also scrubbed). It is in the argument
-#     list of the ffmpeg process inside this container, which is the only way ffmpeg takes a login.
+#     the status API or an error text (a start error is also scrubbed).
+#   * the publish password is NOT in the ffmpeg argument list (ops #2332): ffmpeg has no login
+#     option for RTSP output, so it publishes to a local relay (rtsp_auth.AuthRelay, 127.0.0.1)
+#     with no login, and the relay adds the login to each request. `docker top` and the host
+#     `ps` show only rtsp://127.0.0.1:PORT/NAME. If the relay cannot start, nothing is published
+#     (it never falls back to a login in the arguments).
 #   * at most MAX_STREAMS publishers at one time (the scenario check refuses more), one thread
 #     each; they die with the scenario.
 import collections
@@ -29,6 +33,7 @@ import threading
 import time
 from urllib.parse import quote
 
+from . import rtsp_auth
 from .scenario import MAX_VIDEO_STREAMS
 
 MAX_STREAMS = MAX_VIDEO_STREAMS
@@ -57,16 +62,15 @@ def valid_base(url):
     return isinstance(url, str) and _URL_RE.fullmatch(url) is not None
 
 
-def build_argv(stream, base, user='', password=''):
+def build_argv(stream, base):
     """The ffmpeg argument list for one stream. Raises ValueError on a bad name or URL.
-    The result is a list: it is never joined or passed to a shell."""
+    The result is a list: it is never joined or passed to a shell. It carries no login:
+    `base` is the plain publish URL, or the local relay that adds the login (ops #2332)."""
     if not valid_stream(stream):
         raise ValueError('invalid stream name')
     if not valid_base(base):
         raise ValueError('invalid publish URL')
-    scheme, rest = base.split('://', 1)
-    auth = f'{quote(user, safe="")}:{quote(password, safe="")}@' if user else ''
-    target = f'{scheme}://{auth}{rest}/{stream}'
+    target = f'{base}/{stream}'
     return [FFMPEG, '-hide_banner', '-loglevel', 'error', '-nostdin',
             '-re', '-f', 'lavfi', '-i', _source_for(stream),
             '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
@@ -95,6 +99,7 @@ class Publishers:
         self._started = {}                 # stream -> monotonic start time
         self._stopped = False
         self._warned = set()
+        self._relay = None                 # AuthRelay, made on first use when a login is set
         if self.base and not valid_base(self.base):
             self.log('video: publish URL is not valid; no test video will be published')
             self.base = ''
@@ -109,6 +114,19 @@ class Publishers:
             if secret:
                 text = text.replace(secret, '***')
         return text
+
+    def _publish_base(self):
+        """The URL ffmpeg publishes to. With a login that is the local relay (started on first
+        use), so the login is never in an ffmpeg argument. Raises OSError when the relay cannot
+        start: the caller publishes nothing then, it never puts the login in the arguments."""
+        if not (self.user or self.password):
+            return self.base
+        if self._relay is None:
+            host, _, port = self.base.split('://', 1)[1].partition(':')
+            relay = rtsp_auth.AuthRelay(host, int(port or 554), self.user, self.password, self.log)
+            relay.start()
+            self._relay = relay
+        return f'rtsp://127.0.0.1:{self._relay.local_port}'
 
     def _warn_once(self, key, msg):
         if key not in self._warned:
@@ -137,7 +155,7 @@ class Publishers:
             if now < self._next_try.get(stream, 0):
                 return False
             try:
-                argv = build_argv(stream, self.base, self.user, self.password)
+                argv = build_argv(stream, self._publish_base())
                 self._procs[stream] = self._popen(argv, stdin=subprocess.DEVNULL,
                                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                                   close_fds=True, shell=False)
@@ -187,6 +205,9 @@ class Publishers:
                     p.kill()
                 except OSError:
                     pass
+        if self._relay is not None:
+            self._relay.stop()
+            self._relay = None
         if procs:
             self.log(f'video: stopped {len(procs)} test video publisher(s)')
 
