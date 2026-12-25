@@ -251,7 +251,9 @@ expand_root_lvm() {
         return 0   # no meaningful free extents past the reserve — silent no-op (the common case)
     fi
     grow_g=$((grow_b / 1073741824))
-    reserve_g=$(( $(_rollback_reserve_bytes "$vg_size_b") / 1073741824 ))
+    # What really stays free: the reserve rounded UP to whole extents (a real 200 GiB VG
+    # loses a few MiB to metadata, so 20% of it is just under 40 GiB, but 40 GiB stays free).
+    reserve_g=$(( (vg_free_pe - grow_pe) * vg_pe_b / 1073741824 ))
 
     echo -e "  ${BOLD}Reclaiming stranded disk for TAK...${NC}"
     echo "  Growing root by ${grow_g} GB of unallocated space in volume group '${vg}' (keeping ${reserve_g} GB free for a rollback point)."

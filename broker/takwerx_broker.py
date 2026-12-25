@@ -5559,7 +5559,12 @@ def _rollback_grow_extents(vg_size_b, free_pe, pe_b):
 
 
 def _vg_grow_plan(vg):
-    """(grow_extents, grow_bytes, reserve_bytes) for the volume group, read live."""
+    """(grow_extents, grow_bytes, reserve_bytes) for the volume group, read live.
+
+    reserve_bytes is what really stays free: the reserve rounded UP to whole extents,
+    as _rollback_grow_extents keeps it (a real 200 GiB VG is a few MiB short, so 20% of
+    it is just under 40 GiB, but exactly 40 GiB stays free and the log must say 40).
+    """
     def _num(argv):
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=20)
@@ -5570,7 +5575,10 @@ def _vg_grow_plan(vg):
     free_pe = _num(['vgs', '--noheadings', '-o', 'vg_free_count', vg])
     pe_b = _num(['vgs', '--noheadings', '-o', 'vg_extent_size', '--units', 'b', vg])
     grow_pe = _rollback_grow_extents(size_b, free_pe, pe_b)
-    return grow_pe, grow_pe * pe_b, _rollback_reserve_bytes(size_b)
+    reserve_b = _rollback_reserve_bytes(size_b)
+    if pe_b > 0:
+        reserve_b = -(-reserve_b // pe_b) * pe_b
+    return grow_pe, grow_pe * pe_b, reserve_b
 
 
 def _lvm_root_info():

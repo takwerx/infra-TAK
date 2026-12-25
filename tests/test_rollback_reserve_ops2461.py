@@ -199,6 +199,25 @@ def test_start_sh_expand_root_keeps_reserve(tmp_path):
     assert 'keeping 40 GB free for a rollback point' in out
 
 
+# A real "200 GiB" VG is 4 MiB short (lvm2 metadata): vgs on a 200G loop file said
+# 214744170496 B and 48639 free extents (ops #2461 box test, Thu Dec 24, 2026). 20% of it is
+# just under 40 GiB, the extents kept round UP to exactly 40 GiB, and the message must say 40.
+REAL_200G_VG_B, REAL_200G_FREE_PE = 214744170496, 48639
+
+
+def test_start_sh_real_vg_size_says_what_stays_free(tmp_path):
+    out, calls = _expand(tmp_path, REAL_200G_VG_B, REAL_200G_FREE_PE)
+    assert calls.splitlines() == ['LVEXTEND -l +38399 vg0/root', 'XFS_GROWFS']
+    assert 'keeping 40 GB free for a rollback point' in out, out
+
+
+def test_broker_real_vg_size_says_what_stays_free(monkeypatch):
+    res, ext = _reclaim(monkeypatch, REAL_200G_VG_B, REAL_200G_FREE_PE)
+    assert res['ok'] is True, res
+    assert ext == [['lvextend', '-l', '+38399', 'vg0/root']]
+    assert any('40 GB kept free for a rollback point' in l for l in res['log']), res['log']
+
+
 def test_start_sh_expand_root_small_vg_and_inside_reserve(tmp_path):
     out, calls = _expand(tmp_path, 80 * GIB, 7680)
     assert calls.splitlines()[0] == 'LVEXTEND -l +7680 vg0/root'
