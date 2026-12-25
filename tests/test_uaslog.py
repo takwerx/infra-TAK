@@ -285,6 +285,12 @@ class TestSignature:
             U.check_signature(raw, 'v4.13.0', 'd' * 40, signers)
 
 
+def test_no_atlas_key_can_sign_a_release():
+    atlas = (REPO / 'modules' / 'atlas.py').read_text(encoding='utf-8')
+    assert 'ssh-ed25519 ' in atlas
+    assert U.ALLOWED_SIGNERS and not [who for who, key in U.ALLOWED_SIGNERS if key.split()[1] in atlas]
+
+
 def test_an_unsigned_tag_is_refused():
     with pytest.raises(U.UaslogError, match='not signed'):
         U.check_signature(b'object x\ntag v4.13.0\n\nRelease\n', 'v4.13.0', 'x')

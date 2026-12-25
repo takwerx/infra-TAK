@@ -54,11 +54,11 @@ PIN_SHA = 'd48f4ef2b61688234780be297d5caa14a3facdc8'
 
 # The publisher's release keys. Changing this list is a security change: add a new key
 # before removing the old one, so that no release in between is unverifiable.
+# The key is this project's own, so whoever signs ATLAS releases cannot sign these. There is
+# no recovery key yet: when this key is lost, updates wait for a new infra-TAK version.
 ALLOWED_SIGNERS = (
     ('release',
-     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICuwbHw1KwWuJJC51192Fp6599U0PtTAR/6uiv1kAV7K'),
-    ('recovery',
-     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILq692pIw13m8WaBZxOa7W4ExBXXB86qdUrstI14ctVv'),
+     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGOt7AAsbuIkE8ZmrKKfDi4LzJXrc+3zqLquHUIsK1/G'),
 )
 
 DATA_PATH = '/data/drone-logbook'
