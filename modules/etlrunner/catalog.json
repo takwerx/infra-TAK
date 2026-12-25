@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "serial": 202612121034,
+  "serial": 202612211052,
   "entries": [
     {
       "prefix": "etl-active911",
@@ -1136,6 +1136,33 @@
       "has_capabilities": true,
       "note": "Fork of COE CalTopo: adds TAK->CalTopo Mission Sync, PLI forwarding to CalTopo Trackable Devices, and CalTopo App Tracks as live positions. Pinned to a branch SHA because the fork has no release tag yet.",
       "reviewed": "2026-11-08 /module-scan"
+    },
+    {
+      "prefix": "etl-traccar",
+      "name": "Traccar",
+      "description": "Reads the devices and last positions from a Traccar server and posts each device to the map as a marker. The user picks the channel in CloudTAK.",
+      "source": "takwerx/etl-traccar",
+      "ref": "main",
+      "sha": "b9ff5576333d5eb29b5f587377e200c40570c2d0",
+      "version": "0.1.0",
+      "author": "takwerx",
+      "community": true,
+      "logo": null,
+      "readme": "https://raw.githubusercontent.com/takwerx/etl-traccar/b9ff5576333d5eb29b5f587377e200c40570c2d0/README.md",
+      "repo_url": "https://github.com/takwerx/etl-traccar",
+      "compute": {
+        "memory": 512,
+        "timeout": 60
+      },
+      "flags": {
+        "schedule": true,
+        "webhook": false,
+        "email": false,
+        "outgoing": true,
+        "installable": true
+      },
+      "has_capabilities": true,
+      "reviewed": "2026-12-17 /module-scan (ops #2227)"
     }
   ]
 }

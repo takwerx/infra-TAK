@@ -164,6 +164,8 @@ def test_the_mail_for_a_portal_on_node_26_13_1_names_the_node_release_once():
     assert saved[-1] == {'node:takportal': 'node-CVE-2026-143941'}
 
 
-def test_node_red_and_print_stay_pending_so_their_updates_never_promise_a_fix_they_cannot_give():
+def test_only_print_stays_pending_so_its_update_never_promises_a_fix_it_cannot_give():
+    # ops #2351: Node-RED 4.1.20-22 ships Node 22.24.0, so `nodered` left upstream_pending.
+    # CloudTAK print still has no rebuilt image.
     dec = node_t._ns({})['NODE_SECURITY_RELEASES'][-1]
-    assert dec['upstream_pending'] == ('nodered', 'cloudtak-print')
+    assert dec['upstream_pending'] == ('cloudtak-print',)

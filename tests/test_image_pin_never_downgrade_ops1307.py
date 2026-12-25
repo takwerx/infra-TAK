@@ -22,7 +22,7 @@ direction check:
 
   * Node-RED (`_auto_nodered`, and the remote copy `_auto_nodered_image_remote`): every box
     "converges on NODERED_IMAGE", `:latest` included. Upstream `latest` is Node-RED 5.0.x on
-    Node 24 today; the pin is 4.1.18-22.
+    Node 24 today; the pin is 4.1.20-22.
   * WebODM (`_webodm_pin_images`, called by Update): every service goes to its pin, so a webapp
     newer than the pin is set back against a database the newer WebODM already migrated.
 
@@ -81,7 +81,7 @@ def _need(name):
 
 
 PIN = NS['NODERED_IMAGE']
-assert PIN == 'nodered/node-red:4.1.18-22', PIN
+assert PIN == 'nodered/node-red:4.1.20-22', PIN
 
 
 # ---------------------------------------------------------------------------------------------
@@ -90,21 +90,23 @@ assert PIN == 'nodered/node-red:4.1.18-22', PIN
 
 @pytest.mark.parametrize('current, pin, ran, expect', [
     # an exact tag newer than the pin: never moved back
-    ('nodered/node-red:4.1.19-22', PIN, None, True),
+    ('nodered/node-red:4.1.21-22', PIN, None, True),
     ('nodered/node-red:5.0.10-24', PIN, None, True),
-    ('nodered/node-red:4.1.18-24', PIN, None, True),            # same Node-RED, newer Node build
+    ('nodered/node-red:4.1.20-24', PIN, None, True),            # same Node-RED, newer Node build
     ('nodered/node-red:4.2.0-22-minimal', PIN, None, True),
     # equal or older: moved to the pin as before
+    ('nodered/node-red:4.1.20-22', PIN, None, False),
+    ('nodered/node-red:4.1.19-22', PIN, None, False),
     ('nodered/node-red:4.1.18-22', PIN, None, False),
     ('nodered/node-red:4.1.17-22', PIN, None, False),
     ('nodered/node-red:4.0.9', PIN, None, False),
     ('nodered/node-red:3.1.9', PIN, None, False),
-    ('nodered/node-red:4.1.18-20', PIN, None, False),
+    ('nodered/node-red:4.1.20-20', PIN, None, False),
     # floating tags: the compose cannot say, so the version Docker really ran decides
     ('nodered/node-red:latest', PIN, (5, 0, 10), True),
     ('nodered/node-red', PIN, (5, 0, 10), True),                 # no tag means latest
-    ('nodered/node-red:4', PIN, (4, 1, 19), True),
-    ('nodered/node-red:latest', PIN, (4, 1, 18), False),         # ran the pin's own version
+    ('nodered/node-red:4', PIN, (4, 1, 21), True),
+    ('nodered/node-red:latest', PIN, (4, 1, 20), False),         # ran the pin's own version
     ('nodered/node-red:latest', PIN, (4, 0, 9), False),
     ('nodered/node-red:latest', PIN, None, False),               # unknown: the old behaviour
     ('nodered/node-red:4.1', PIN, None, False),
@@ -216,8 +218,8 @@ def _run_nodered_block(image, ran=None):
     return ns, out, asked
 
 
-@pytest.mark.parametrize('image', ['nodered/node-red:4.1.19-22', 'nodered/node-red:5.0.10-24',
-                                   'nodered/node-red:4.1.18-24'])
+@pytest.mark.parametrize('image', ['nodered/node-red:4.1.21-22', 'nodered/node-red:5.0.10-24',
+                                   'nodered/node-red:4.1.20-24'])
 def test_update_keeps_a_node_red_that_is_newer_than_the_pin(image):
     ns, out, asked = _run_nodered_block(image)
     assert f'image: {image}\n' in ns['content']
@@ -234,12 +236,14 @@ def test_update_keeps_a_floating_node_red_that_ran_5x():
 
 
 @pytest.mark.parametrize('image, ran', [
-    ('nodered/node-red:latest', (4, 1, 18)),
+    ('nodered/node-red:latest', (4, 1, 20)),
     ('nodered/node-red:latest', None),
     ('nodered/node-red:4.0', None),
     ('nodered/node-red:4.0.9', None),
     ('nodered/node-red:3.1.9', None),
     ('nodered/node-red:4.1.17-22', None),
+    ('nodered/node-red:4.1.18-22', None),
+    ('nodered/node-red:4.1.19-22', None),   # ops #2351: the pin before this one
 ])
 def test_update_still_moves_an_older_or_unknown_node_red_onto_the_pin(image, ran):
     ns, out, _ = _run_nodered_block(image, ran=ran)
@@ -298,8 +302,8 @@ def _run_remote(tmp_path, image, ran_version=None):
     return r, compose.read_text(), log
 
 
-@pytest.mark.parametrize('image', ['nodered/node-red:4.1.19-22', 'nodered/node-red:5.0.10-24',
-                                   'nodered/node-red:4.1.18-24'])
+@pytest.mark.parametrize('image', ['nodered/node-red:4.1.21-22', 'nodered/node-red:5.0.10-24',
+                                   'nodered/node-red:4.1.20-24'])
 def test_remote_update_keeps_an_exact_tag_newer_than_the_pin(tmp_path, image):
     r, compose, log = _run_remote(tmp_path, image)
     assert r.returncode == 0, r.stderr
@@ -319,7 +323,9 @@ def test_remote_update_keeps_a_floating_tag_whose_container_ran_5x(tmp_path):
 @pytest.mark.parametrize('image, ran', [
     ('nodered/node-red:4.0.9', None),
     ('nodered/node-red:4.1.17-22', None),
-    ('nodered/node-red:latest', '4.1.18'),
+    ('nodered/node-red:4.1.18-22', None),
+    ('nodered/node-red:4.1.19-22', None),   # ops #2351: the pin before this one
+    ('nodered/node-red:latest', '4.1.20'),
     ('nodered/node-red:latest', None),
 ])
 def test_remote_update_still_moves_an_older_or_unknown_node_red_onto_the_pin(tmp_path, image, ran):
