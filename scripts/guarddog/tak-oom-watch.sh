@@ -146,14 +146,25 @@ Consider reviewing Data Retention settings in TAK Server UI.
     _rot_ts="$(date +%Y%m%d-%H%M%S)"
     _GD_ROTATE_PY='import os, stat, sys
 path, ts = sys.argv[1], sys.argv[2]
+follow = sys.argv[3:] == ["follow"]
 folder, name = os.path.split(path)
-def stop(why):
+def stop(why, code=3):
     sys.stderr.write(why + "\n")
-    sys.exit(3)
+    sys.exit(code)
+if follow and os.geteuid() == 0:
+    stop(folder + " is a link; it is not followed as root")
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+if follow:
+    flags = os.O_RDONLY | os.O_DIRECTORY
 try:
-    dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    dfd = os.open(folder, flags)
 except OSError as e:
-    stop(folder + " is not a plain folder (" + (e.strerror or "error") + ")")
+    why = folder + " is not a plain folder (" + (e.strerror or "error") + ")"
+    try:
+        is_link = not follow and stat.S_ISLNK(os.lstat(folder).st_mode)
+    except OSError:
+        is_link = False
+    stop(why, 4 if is_link else 3)
 try:
     st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
 except OSError as e:
@@ -183,9 +194,19 @@ for _, n in old[3:]:
     # One step for each log, on the open log folder: a link at the folder name stops it, a
     # link at a file name is renamed or removed as a link (never followed), and a folder at
     # a copy name is left alone. A step that stops is written to the system log.
+    # A log folder that is a link (exit 4) is rotated as the owner of the TAK folder, through
+    # the link: that account reaches only what it reaches already. With a root owner the step
+    # refuses to follow the link, and the system log says so (the logs stay as they are).
     for _f in $HIT_FILES; do
-      _rot_why=$(python3 -I -c "$_GD_ROTATE_PY" "$_f" "$_rot_ts" 2>&1 >/dev/null) \
-        || logger -t takguard "tak-oom-watch: log not rotated: ${_rot_why:-no reason given}"
+      _rot_why=$(python3 -I -c "$_GD_ROTATE_PY" "$_f" "$_rot_ts" 2>&1 >/dev/null)
+      _rot_rc=$?
+      if [ "$_rot_rc" = 4 ]; then
+        _rot_first=$_rot_why
+        _rot_why=$(gd_tak_owner_run python3 -I -c "$_GD_ROTATE_PY" "$_f" "$_rot_ts" follow 2>&1 >/dev/null)
+        _rot_rc=$?
+        _rot_why=${_rot_why:-$_rot_first; the owner of the TAK folder is not known}
+      fi
+      [ "$_rot_rc" = 0 ] || logger -t takguard "tak-oom-watch: log not rotated: ${_rot_why:-no reason given}"
     done
     gd_tak_start
   fi

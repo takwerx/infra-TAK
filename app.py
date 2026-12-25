@@ -1500,9 +1500,11 @@ def _tak_tree_chmod_local(path, parts, mode):
         os.close(dfd)
 
 
-def _tak_tree_read_local(path, parts):
+def _tak_tree_read_local(path, parts, limit=None):
     """ops #2610: the root-console read of a file below _TAK_TREE_ROOT, with no link
-    followed (a link there can point at any file on the box). Returns bytes."""
+    followed (a link there can point at any file on the box). Returns bytes.
+    ops #2612: with `limit`, the read stops after `limit` bytes (the caller passes its
+    largest size + 1 and refuses a longer answer), so a very large file is not held."""
     dfd = _tak_tree_open_parent(path, parts)
     try:
         try:
@@ -1516,11 +1518,15 @@ def _tak_tree_read_local(path, parts):
             if not _stat.S_ISREG(os.fstat(fd).st_mode):
                 raise OSError(errno.EINVAL, 'is not a regular file; not read', str(path))
             chunks = []
-            while True:
-                chunk = os.read(fd, 1 << 20)
+            left = None if limit is None else max(0, int(limit))
+            while left is None or left > 0:
+                chunk = os.read(fd, 1 << 20 if left is None else min(left, 1 << 20))
                 if not chunk:
-                    return b''.join(chunks)
+                    break
                 chunks.append(chunk)
+                if left is not None:
+                    left -= len(chunk)
+            return b''.join(chunks)
         finally:
             os.close(fd)
     finally:
@@ -1550,11 +1556,16 @@ def _tak_tree_create_local(path, perm=0o644):
             os.unlink(name, dir_fd=dfd)
         except FileNotFoundError:
             pass
-        except OSError:
-            # Linux answers EISDIR for a folder, macOS EPERM: say what is there.
-            if _stat.S_ISDIR(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
+        except OSError as first:
+            # Linux answers EISDIR for a folder, macOS EPERM: say what is there. If the
+            # name is gone or cannot be read now, the first error is the one raised.
+            try:
+                is_dir = _stat.S_ISDIR(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode)
+            except OSError:
+                is_dir = False
+            if is_dir:
                 raise OSError(errno.EISDIR, 'is a folder; not written', str(path)) from None
-            raise
+            raise first
         try:
             fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | cloexec,
                          int(perm), dir_fd=dfd)
@@ -1792,23 +1803,26 @@ def _read_priv_bytes(path):
     return subprocess.run(['sudo', '-n', 'cat', path], capture_output=True, check=True).stdout
 
 
-def _read_priv(path):
+def _read_priv(path, limit=None):
     """Read a privileged path. Routes through the broker when active; otherwise
-    direct (root) or 'sudo cat' (legacy non-root). Returns text."""
+    direct (root) or 'sudo cat' (legacy non-root). Returns text.
+    ops #2612: with `limit`, at most `limit` bytes are returned. The root read of a name
+    below /opt/tak stops there; the other paths cut the answer to that size."""
     if _broker_should_route() and _broker_available():
         resp = _broker_request({'op': 'read', 'path': path})
         if not resp.get('ok'):
             raise BrokerError(f"broker read denied ({path}): {resp.get('error')}")
-        return _b64.b64decode(resp.get('content_b64') or '').decode(errors='replace')
+        raw = _b64.b64decode(resp.get('content_b64') or '')
+        return (raw if limit is None else raw[:max(0, int(limit))]).decode(errors='replace')
     if os.getuid() == 0:
         tak_parts = _tak_tree_parts(path)
         if tak_parts:
             # ops #2610: a name below /opt/tak is never read through a link
-            return _tak_tree_read_local(path, tak_parts).decode(errors='replace')
+            return _tak_tree_read_local(path, tak_parts, limit=limit).decode(errors='replace')
         with open(path) as f:
-            return f.read()
+            return f.read() if limit is None else f.read(max(0, int(limit)))
     proc = subprocess.run(['sudo', '-n', 'cat', path], capture_output=True, text=True, check=True)
-    return proc.stdout
+    return proc.stdout if limit is None else proc.stdout[:max(0, int(limit))]
 
 
 def _open_secret_w(path):
@@ -20533,6 +20547,10 @@ def _merge_takserver_heap_defaults(existing, heap_gb, heaps_mb):
 
 
 _TAKSERVER_HEAP_SNAP_MAX = 64 * 1024   # the real file is a few hundred bytes
+# ops #2612: the numbers a rollback takes from a snapshot copy. set-heap writes a total of
+# 2 to 64 GB; its split gives each process about 140 MB (2 GB total) up to about 25 GB.
+_TAKSERVER_HEAP_MB_RANGE = (128, 65536)
+_TAKSERVER_HEAP_GB_RANGE = (2, 64)
 
 
 def _takserver_heap_restore_text(existing, snap_text):
@@ -20547,14 +20565,19 @@ def _takserver_heap_restore_text(existing, snap_text):
     the caller then leaves the file as it is (to go on would remove the heap setting). All
     other lines come from `existing`, the file that is on the box now (GH #282: an
     operator's own variables stay). `found` is the number of heap names taken from the
-    snapshot copy. With 0 the heap lines are removed from the text, which is the state
-    the snapshot recorded (no heap set)."""
+    snapshot copy. With 0, `existing` is returned as it is: the live heap lines stay
+    (a copy with no heap line is not a reason to remove the heap setting of the box).
+    Each number must be in _TAKSERVER_HEAP_MB_RANGE and the total in
+    _TAKSERVER_HEAP_GB_RANGE; a number outside raises ValueError (file not changed)."""
     import re as _re
     existing = existing or ''
-    snap_text = (snap_text or '').replace('\r\n', '\n')    # a copy with Windows line ends
-    if len(snap_text) > _TAKSERVER_HEAP_SNAP_MAX:
+    snap_text = snap_text or ''
+    # Size in bytes (a byte that is not UTF-8 is read as U+FFFD, 3 bytes, so a cut read of
+    # MAX + 1 bytes is always over the limit here).
+    if len(snap_text.encode('utf-8', 'replace')) > _TAKSERVER_HEAP_SNAP_MAX:
         raise ValueError('the snapshot copy is larger than %d KiB; the file is not changed'
                          % (_TAKSERVER_HEAP_SNAP_MAX // 1024))
+    snap_text = snap_text.replace('\r\n', '\n')    # a copy with Windows line ends
     heaps = {}
     for name in TAKSERVER_HEAP_VARS:
         # A file an operator edited by hand can hold quotes or a comment after the number.
@@ -20569,10 +20592,20 @@ def _takserver_heap_restore_text(existing, snap_text):
                              'the file is not changed' % name)
         if hits:
             heaps[name] = int(hits[-1][1])
+            lo, hi = _TAKSERVER_HEAP_MB_RANGE
+            if not lo <= heaps[name] <= hi:
+                raise ValueError('the %s value in the snapshot copy is outside %d to %d MB; '
+                                 'the file is not changed' % (name, lo, hi))
+    if not heaps:
+        return existing, 0          # the copy sets no heap: the live heap lines stay
     if len(heaps) == len(TAKSERVER_HEAP_VARS):
         totals = _re.findall(r'^# infra-TAK total heap: (\d{1,3})g[ \t]*$', snap_text,
                              flags=_re.MULTILINE)
         heap_gb = int(totals[-1]) if totals else max(1, round(sum(heaps.values()) / 1024))
+        lo, hi = _TAKSERVER_HEAP_GB_RANGE
+        if totals and not lo <= heap_gb <= hi:
+            raise ValueError('the total heap in the snapshot copy is outside %d to %d GB; '
+                             'the file is not changed' % (lo, hi))
         return _merge_takserver_heap_defaults(existing, heap_gb, heaps), len(heaps)
     text = _re.sub(rf'{_re.escape(_TAKSERVER_HEAP_BLOCK_A)}.*?{_re.escape(_TAKSERVER_HEAP_BLOCK_B)}\n?',
                    '', existing, flags=_re.DOTALL)
@@ -20580,8 +20613,6 @@ def _takserver_heap_restore_text(existing, snap_text):
     legacy = ('# infra-TAK total heap:', '# Proportional split across TAK Server processes')
     kept = [ln for ln in text.splitlines()
             if not owned.match(ln) and not ln.strip().startswith(legacy)]
-    if len(kept) == len(existing.splitlines()) and not heaps:
-        return existing, 0          # no heap line on the box, none in the snapshot
     while kept and not kept[-1].strip():
         kept.pop()
     # Fewer than five names: an operator's own lines, not a console block. They go back
@@ -121261,15 +121292,19 @@ def _tak_snapshot(label, plog=None):
                     _err = _p.communicate(timeout=_dump_to)[1]
                     r2 = subprocess.CompletedProcess(_p.args, _p.returncode, None, _err)
                 except subprocess.TimeoutExpired:
-                    try: _wrote = os.fstat(_dump_fd).st_size
-                    except OSError: _wrote = 0
-                    plog(f"  snapshot: pg_dump did not finish within {_dump_win} — it had written "
-                         f"{_wrote // 1024} KB. db_dump=False.")
-                    for _l in _cot_stall_report():   # before the kill: shows what pg_dump was doing
-                        plog('  ' + _l)
-                    try: os.killpg(_p.pid, _signal.SIGKILL)
-                    except OSError: pass
-                    _p.communicate()
+                    try:
+                        try: _wrote = os.fstat(_dump_fd).st_size
+                        except OSError: _wrote = 0
+                        plog(f"  snapshot: pg_dump did not finish within {_dump_win} — it had written "
+                             f"{_wrote // 1024} KB. db_dump=False.")
+                        for _l in _cot_stall_report():   # before the kill: shows what pg_dump was doing
+                            plog('  ' + _l)
+                    finally:
+                        # ops #2612: the kill runs also when the report fails, so the step
+                        # below never removes the dump name while pg_dump still writes.
+                        try: os.killpg(_p.pid, _signal.SIGKILL)
+                        except OSError: pass
+                        _p.communicate()
                 _dump_sz = os.fstat(_dump_fd).st_size
                 if r2 is not None and r2.returncode == 0 and _dump_sz > 0:
                     _dump_kept = True
@@ -121586,11 +121621,14 @@ def _tak_rollback(label, plog=None):
             if os.lstat(heap_src).st_size > _TAKSERVER_HEAP_SNAP_MAX:
                 raise ValueError('the snapshot copy is larger than %d KiB; the file is not changed'
                                  % (_TAKSERVER_HEAP_SNAP_MAX // 1024))
-            _heap_new, _heap_n = _takserver_heap_restore_text(_heap_now, _read_priv(heap_src))
+            # The read stops after MAX + 1 bytes: a file that grew after the lstat is
+            # not held in memory, and _takserver_heap_restore_text refuses the long text.
+            _heap_snap = _read_priv(heap_src, limit=_TAKSERVER_HEAP_SNAP_MAX + 1)
+            _heap_new, _heap_n = _takserver_heap_restore_text(_heap_now, _heap_snap)
             if _heap_new != _heap_now:
                 _write_priv(_heap_live, _heap_new)
             plog("  rollback: takserver.default restored"
-                 + ('' if _heap_n else ' (the snapshot holds no heap setting)'))
+                 + ('' if _heap_n else ' (the snapshot holds no heap setting; the live heap lines stay)'))
         except Exception as e:
             plog(f"  rollback: takserver.default restore failed: {e}")
             _file_errs.append('takserver.default')

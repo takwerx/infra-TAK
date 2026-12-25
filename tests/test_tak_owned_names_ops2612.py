@@ -229,6 +229,10 @@ def test_oom_log_rotation_is_one_step_that_follows_no_link():
     loop = '\n'.join(lines[start + 1:end])
     assert 'python3 -I -c "$_GD_ROTATE_PY" "$_f" "$_rot_ts"' in loop
     assert '|| logger -t takguard "tak-oom-watch: log not rotated: ' in loop
+    # the step that follows a link at the folder name runs only as the owner of the TAK folder
+    second = 'gd_tak_owner_run python3 -I -c "$_GD_ROTATE_PY" "$_f" "$_rot_ts" follow'
+    assert second in loop and loop.count(' follow') == 1
+    assert 'if follow and os.geteuid() == 0:' in _rotate_py()
     for word in ('mv ', 'ls ', 'rm ', 'xargs', 'cp '):
         assert word not in loop, word
     prog = _rotate_py()
@@ -266,10 +270,132 @@ def test_rotation_stops_at_a_link_at_the_folder_name_and_names_it(tmp_path):
     (outside / 'takserver-messaging.log.pre-oom-20200101-000000').write_text('keep')
     os.symlink(str(outside), str(tmp_path / 'logs'))
     r = _rotate(tmp_path / 'logs' / 'takserver-messaging.log')
-    assert r.returncode == 3
+    assert r.returncode == 4, 'a link at the folder name has its own exit code'
     assert r.stderr.startswith('%s is not a plain folder' % (tmp_path / 'logs'))
     assert sorted(os.listdir(str(outside))) == ['takserver-messaging.log',
                                                 'takserver-messaging.log.pre-oom-20200101-000000']
+    # a file at the folder name, or no folder: exit 3 (no second try)
+    os.unlink(str(tmp_path / 'logs'))
+    (tmp_path / 'logs').write_text('a file')
+    assert _rotate(tmp_path / 'logs' / 'takserver-messaging.log').returncode == 3
+    assert _rotate(tmp_path / 'none' / 'takserver-messaging.log').returncode == 3
+
+
+def _rotate_follow(path, as_root=False, ts='20261225-010203'):
+    """The second try, as the owner of the TAK folder. `as_root` makes the step see uid 0."""
+    pre = 'import os, sys\n' + ('os.geteuid = lambda: 0\n' if as_root else '')
+    return subprocess.run([sys.executable, '-I', '-c', pre + 'exec(sys.argv.pop(1))',
+                           _rotate_py(), str(path), ts, 'follow'],
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_second_try_as_the_owner_rotates_through_a_linked_log_folder(tmp_path):
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'takserver-messaging.log').write_text('java.lang.OutOfMemoryError')
+    os.symlink(str(outside), str(tmp_path / 'logs'))
+    r = _rotate_follow(tmp_path / 'logs' / 'takserver-messaging.log')
+    assert r.returncode == 0, r.stderr
+    assert sorted(os.listdir(str(outside))) == ['takserver-messaging.log.pre-oom-20261225-010203']
+
+
+def test_second_try_never_follows_a_link_as_root(tmp_path):
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'takserver-messaging.log').write_text('not ours')
+    os.symlink(str(outside), str(tmp_path / 'logs'))
+    r = _rotate_follow(tmp_path / 'logs' / 'takserver-messaging.log', as_root=True)
+    assert r.returncode == 3
+    assert r.stderr.strip() == '%s is a link; it is not followed as root' % (tmp_path / 'logs')
+    assert os.listdir(str(outside)) == ['takserver-messaging.log']
+
+
+def test_second_try_still_follows_no_link_at_a_file_name(tmp_path):
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    target = tmp_path / 'root-file'
+    target.write_text('root only')
+    os.symlink(str(target), str(outside / 'takserver-messaging.log'))
+    os.symlink(str(outside), str(tmp_path / 'logs'))
+    r = _rotate_follow(tmp_path / 'logs' / 'takserver-messaging.log')
+    assert r.returncode == 3 and r.stderr.strip().endswith('is not a regular file')
+    assert target.read_text() == 'root only'
+
+
+def _rotation_loop():
+    lines = (GD / 'tak-oom-watch.sh').read_text().splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.strip().startswith('_rot_ts='))
+    end = next(i for i in range(start, len(lines)) if lines[i].strip() == 'done')
+    return '\n'.join(lines[start:end + 1])
+
+
+def _run_loop(tmp_path, owner_run, files):
+    """The rotation lines of the script as they ship, with logger and gd_tak_owner_run
+    replaced by functions that write what they get to files in tmp_path."""
+    script = ('logger() { shift 2; printf "%%s\\n" "$*" >> "%s/syslog"; }\n' % tmp_path
+              + owner_run + '\nHIT_FILES="%s"\n' % ' '.join(str(f) for f in files)
+              + _rotation_loop() + '\n')
+    r = subprocess.run([BASH, '-c', script], capture_output=True, text=True, timeout=60,
+                       env=dict(os.environ, PATH=os.path.dirname(sys.executable) + ':' + os.environ['PATH']))
+    log = tmp_path / 'syslog'
+    return r, (log.read_text() if log.exists() else '')
+
+
+@pytest.fixture
+def linked_logs(tmp_path):
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'takserver-api.log').write_text('java.lang.OutOfMemoryError')
+    os.symlink(str(outside), str(tmp_path / 'logs'))
+    return tmp_path, outside, tmp_path / 'logs' / 'takserver-api.log'
+
+
+def test_watch_rotates_a_linked_log_folder_as_the_owner(linked_logs):
+    """The lead's call (ops #2612): a log folder that is a link is rotated as the owner of
+    the TAK folder. Before, the rotation stopped and the OOM text stayed in the log, so the
+    state file stayed and Guard Dog did no more OOM restarts."""
+    tmp, outside, log = linked_logs
+    owner = ('gd_tak_owner_run() { printf "%%s\\n" "$*" >> "%s/owner"; "$@"; }' % tmp)
+    r, syslog = _run_loop(tmp, owner, [log])
+    assert r.returncode == 0, r.stderr
+    assert syslog == ''
+    assert [n.split('.pre-oom-')[0] for n in os.listdir(str(outside))] == ['takserver-api.log']
+    assert (tmp / 'owner').read_text().startswith('python3 -I -c ')
+    assert (tmp / 'owner').read_text().rstrip().endswith(' follow')
+
+
+def test_watch_with_a_root_owner_keeps_the_refusal_and_the_syslog_line(linked_logs):
+    tmp, outside, log = linked_logs
+    # a root owner: gd_tak_owner_run runs the plain command as root. Its arguments are
+    # python3 -I -c PROGRAM LOG TIME follow; the stub runs PROGRAM where uid 0 is seen.
+    owner = ('gd_tak_owner_run() { python3 -I -c "import os, sys; os.geteuid = lambda: 0; '
+             'exec(sys.argv.pop(1))" "$4" "$5" "$6" "$7"; }')
+    r, syslog = _run_loop(tmp, owner, [log])
+    assert r.returncode == 0, r.stderr
+    assert syslog.strip() == ('tak-oom-watch: log not rotated: %s is a link; it is not followed as root'
+                              % (tmp / 'logs'))
+    assert os.listdir(str(outside)) == ['takserver-api.log']
+
+
+def test_watch_with_no_known_owner_logs_both_reasons(linked_logs):
+    tmp, outside, log = linked_logs
+    r, syslog = _run_loop(tmp, 'gd_tak_owner_run() { return 1; }', [log])
+    assert r.returncode == 0, r.stderr
+    assert syslog.startswith('tak-oom-watch: log not rotated: %s is not a plain folder' % (tmp / 'logs'))
+    assert syslog.rstrip().endswith('; the owner of the TAK folder is not known')
+    assert os.listdir(str(outside)) == ['takserver-api.log']
+
+
+def test_watch_rotates_a_plain_folder_with_no_second_try(tmp_path):
+    (tmp_path / 'logs').mkdir()
+    log = tmp_path / 'logs' / 'takserver-api.log'
+    log.write_text('java.lang.OutOfMemoryError')
+    r, syslog = _run_loop(tmp_path, 'gd_tak_owner_run() { echo called >> "%s/owner"; }' % tmp_path,
+                          [log, tmp_path / 'logs' / 'takserver-api-console.log'])
+    assert r.returncode == 0, r.stderr
+    assert not log.exists() and not (tmp_path / 'owner').exists()
+    assert syslog.strip() == ('tak-oom-watch: log not rotated: %s: No such file or directory'
+                              % (tmp_path / 'logs' / 'takserver-api-console.log'))
 
 
 def test_rotation_never_follows_a_link_at_a_file_name(tmp_path):
@@ -485,6 +611,44 @@ def test_a_dump_that_did_not_start_leaves_no_empty_file():
     assert root.index('_dump_kept = True') < root.index("meta['db_dump'] = True")
 
 
+def test_the_first_error_is_raised_when_the_name_is_gone_at_the_check(create, monkeypatch):
+    """The unlink fails, and the name is gone when the step looks at what was there: the
+    unlink's own error is raised, not the FileNotFoundError of the look."""
+    make, root, _ = create
+    path = root / 'snapshots' / 'snap1' / 'cot.pgdump'
+    path.write_text('old')
+
+    def refuse(name, *a, **kw):
+        raise PermissionError(errno.EPERM, 'Operation not permitted', name)
+
+    def gone(name, *a, **kw):
+        raise FileNotFoundError(errno.ENOENT, 'No such file or directory', name)
+
+    monkeypatch.setattr(os, 'unlink', refuse)
+    monkeypatch.setattr(os, 'stat', gone)
+    with pytest.raises(OSError) as e:
+        make(str(path))
+    assert e.value.errno == errno.EPERM and not isinstance(e.value, FileNotFoundError)
+    monkeypatch.undo()
+    assert path.read_text() == 'old'
+
+
+def test_a_dump_timeout_kills_pg_dump_also_when_the_report_fails():
+    """The kill is in a `finally` around the timeout report: an error in the report cannot
+    reach the step that removes the dump name while pg_dump still writes to the file."""
+    node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == '_tak_snapshot')
+    handlers = [h for h in ast.walk(node) if isinstance(h, ast.ExceptHandler)
+                and ast.get_source_segment(APP, h.type or h) == 'subprocess.TimeoutExpired'
+                and 'os.killpg(_p.pid' in ast.get_source_segment(APP, h)]
+    assert len(handlers) == 1, 'the root dump timeout step is gone'
+    tries = [t for t in handlers[0].body if isinstance(t, ast.Try) and t.finalbody]
+    assert len(tries) == 1
+    body = '\n'.join(ast.get_source_segment(APP, s) for s in tries[0].body)
+    final = '\n'.join(ast.get_source_segment(APP, s) for s in tries[0].finalbody)
+    assert '_cot_stall_report()' in body and 'plog(' in body and 'os.killpg' not in body
+    assert 'os.killpg(_p.pid, _signal.SIGKILL)' in final and '_p.communicate()' in final
+
+
 def test_a_link_at_a_folder_name_is_refused_and_named(create):
     make, root, tmp = create
     outside = tmp / 'outside'
@@ -563,7 +727,8 @@ def test_dump_check_by_name_is_unchanged(tmp_path):
 # ── rollback: only the heap numbers go back to /etc/default/takserver ───────────────────
 
 HEAP_NS = _load(('TAKSERVER_HEAP_VARS', '_TAKSERVER_HEAP_BLOCK_A', '_TAKSERVER_HEAP_BLOCK_B',
-                 '_TAKSERVER_HEAP_SNAP_MAX', '_merge_takserver_heap_defaults',
+                 '_TAKSERVER_HEAP_SNAP_MAX', '_TAKSERVER_HEAP_MB_RANGE', '_TAKSERVER_HEAP_GB_RANGE',
+                 '_merge_takserver_heap_defaults',
                  '_takserver_heap_restore_text'), {})
 restore_text = HEAP_NS['_takserver_heap_restore_text']
 merge = HEAP_NS['_merge_takserver_heap_defaults']
@@ -661,7 +826,88 @@ def test_a_very_large_snapshot_copy_is_refused():
     step = _segment('_tak_rollback')
     step = step[step.index('# 4. Restore JVM heap settings'):]
     assert (step.index('os.lstat(heap_src).st_size > _TAKSERVER_HEAP_SNAP_MAX')
-            < step.index('_read_priv(heap_src)'))
+            < step.index('_read_priv(heap_src, limit=_TAKSERVER_HEAP_SNAP_MAX + 1)'))
+
+
+def test_a_cut_read_of_one_byte_more_than_the_limit_is_refused():
+    """The rollback reads at most 64 KiB + 1 bytes. That text is refused, also when it holds
+    characters of more than one byte or bytes that are not UTF-8 (read as U+FFFD)."""
+    limit = 64 * 1024
+    for raw in (b'#' * (limit + 1),
+                b'export API_MAX_HEAP=2276\n' + 'é'.encode() * ((limit + 1) // 2),
+                b'\xff' * (limit + 1)):
+        cut = raw[:limit + 1].decode(errors='replace')
+        with pytest.raises(ValueError) as e:
+            restore_text(OPERATOR, cut)
+        assert 'larger than 64 KiB' in str(e.value)
+    # a copy of exactly 64 KiB is still read
+    snap = merge('', 6, HEAPS)
+    snap += '#' * (limit - len(snap.encode()))
+    assert restore_text(OPERATOR, snap)[1] == 5
+
+
+@pytest.fixture
+def tree_read(tmp_path):
+    root = tmp_path / 'tak'
+    (root / 'snapshots' / 'snap1').mkdir(parents=True)
+    ns = _load(('_tak_tree_parts', '_tak_tree_open_parent', '_tak_tree_hardlinks_protected',
+                '_tak_tree_open_last', '_tak_tree_read_local'),
+               {'os': os, 'errno': errno, '_stat': _stat, '_TAK_TREE_ROOT': str(root)})
+    return ns, root
+
+
+def test_the_root_read_stops_at_the_limit(tree_read, monkeypatch):
+    ns, root = tree_read
+    path = root / 'snapshots' / 'snap1' / 'takserver.default'
+    path.write_bytes(b'x' * (3 << 20))
+    parts = ns['_tak_tree_parts'](str(path))
+    read = ns['_tak_tree_read_local']
+    real_read = os.read
+    got = []
+
+    def counted(fd, n):
+        b = real_read(fd, n)
+        got.append(len(b))
+        return b
+
+    monkeypatch.setattr(os, 'read', counted)
+    assert read(str(path), parts, limit=64 * 1024 + 1) == b'x' * (64 * 1024 + 1)
+    assert sum(got) == 64 * 1024 + 1, 'the read went on after the limit'
+    monkeypatch.setattr(os, 'read', real_read)
+    assert len(read(str(path), parts)) == 3 << 20          # no limit: the whole file
+    assert read(str(path), parts, limit=0) == b''
+    path.write_bytes(b'short')
+    assert read(str(path), parts, limit=100) == b'short'
+
+
+def test_read_priv_passes_the_limit_on_every_path():
+    import types
+    seen = {}
+
+    def local(path, parts, limit=None):
+        seen['limit'] = limit
+        return b'y' * (limit or 10)
+
+    base = {'_tak_tree_parts': lambda p: ['x'] if p.startswith('/opt/tak/') else None,
+            '_tak_tree_read_local': local, 'BrokerError': RuntimeError,
+            '_b64': __import__('base64'), 'subprocess': None}
+    ns = _load(('_read_priv',), dict(base, _broker_should_route=lambda: False,
+                                     os=types.SimpleNamespace(getuid=lambda: 0)))
+    assert ns['_read_priv']('/opt/tak/snapshots/s/takserver.default', limit=7) == 'y' * 7
+    assert seen['limit'] == 7
+    assert ns['_read_priv']('/opt/tak/snapshots/s/takserver.default') == 'y' * 10
+    assert seen['limit'] is None
+    blob = __import__('base64').b64encode(b'z' * 100).decode()
+    ns = _load(('_read_priv',), dict(base, _broker_should_route=lambda: True,
+                                     _broker_available=lambda: True,
+                                     _broker_request=lambda req: {'ok': True, 'content_b64': blob}))
+    assert ns['_read_priv']('/opt/tak/x', limit=5) == 'z' * 5
+    assert ns['_read_priv']('/opt/tak/x') == 'z' * 100
+    run = types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(stdout='w' * 50))
+    ns = _load(('_read_priv',), dict(base, _broker_should_route=lambda: False, subprocess=run,
+                                     os=types.SimpleNamespace(getuid=lambda: 1000)))
+    assert ns['_read_priv']('/opt/tak/x', limit=3) == 'www'
+    assert ns['_read_priv']('/opt/tak/x') == 'w' * 50
 
 
 @pytest.mark.parametrize('line', CRAFTED)
@@ -694,13 +940,50 @@ def test_operator_lines_of_the_live_file_stay():
     assert found == 5 and text.startswith(OPERATOR)
 
 
-def test_snapshot_with_no_heap_setting_takes_the_heap_lines_out():
-    """The snapshot recorded a server with no heap setting: the rollback returns to that."""
+def test_snapshot_with_no_heap_setting_keeps_the_live_heap_lines():
+    """The snapshot folder is the TAK Server account's: a copy with no heap line (emptied or
+    cut by that account) is not a reason to take the heap setting off the box."""
     live = merge(OPERATOR, 12, OTHER)
-    text, found = restore_text(live, '# nothing here\nexport TAKSERVER_EXTRA_OPTS="x"\n')
-    assert found == 0
-    assert text == OPERATOR
-    assert not any(n in text for n in VARS)
+    for snap in ('# nothing here\nexport TAKSERVER_EXTRA_OPTS="x"\n', '', '\n\n', '# infra-TAK total heap: 6g\n'):
+        assert restore_text(live, snap) == (live, 0)
+    plain = OPERATOR + ''.join(f'export {n}={OTHER[n]}\n' for n in VARS)
+    assert restore_text(plain, 'JAVA_HOME=/x\n') == (plain, 0)
+    step = _segment('_tak_rollback')
+    assert '(the snapshot holds no heap setting; the live heap lines stay)' in step
+
+
+@pytest.mark.parametrize('value', [0, 5, 127, 65537, 99999, 999999])
+@pytest.mark.parametrize('base', ['managed', 'plain'])
+def test_a_heap_number_outside_the_range_stops_the_restore(value, base):
+    """set-heap writes 2 to 64 GB in total; a number far outside that (a JVM that cannot
+    start, or one that takes all the memory) is not put in the root-owned file."""
+    heaps = dict(HEAPS, API_MAX_HEAP=value)
+    snap = {'managed': merge('', 6, heaps),
+            'plain': ''.join(f'export {n}={heaps[n]}\n' for n in VARS)}[base]
+    live = merge(OPERATOR, 12, OTHER)
+    with pytest.raises(ValueError) as e:
+        restore_text(live, snap)
+    assert str(e.value) == ('the API_MAX_HEAP value in the snapshot copy is outside 128 to '
+                            '65536 MB; the file is not changed')
+    with pytest.raises(ValueError):           # one name alone is checked too
+        restore_text(live, 'export API_MAX_HEAP=%d\n' % value)
+
+
+@pytest.mark.parametrize('value', [128, 141, 25206, 65536])
+def test_heap_numbers_at_the_ends_of_the_range_are_read(value):
+    heaps = dict(HEAPS, API_MAX_HEAP=value)
+    text, found = restore_text(OPERATOR, merge('', 6, heaps))
+    assert found == 5 and text == merge(OPERATOR, 6, heaps)
+
+
+@pytest.mark.parametrize('total', [0, 1, 65, 999])
+def test_a_total_outside_the_range_stops_the_restore(total):
+    with pytest.raises(ValueError) as e:
+        restore_text(OPERATOR, merge('', total, HEAPS))
+    assert str(e.value) == ('the total heap in the snapshot copy is outside 2 to 64 GB; '
+                            'the file is not changed')
+    for total in (2, 64):
+        assert restore_text(OPERATOR, merge('', total, HEAPS)) == (merge(OPERATOR, total, HEAPS), 5)
 
 
 def test_nothing_to_do_gives_the_live_text_back_unchanged():
@@ -735,7 +1018,8 @@ def test_rollback_step_reads_with_no_link_followed_and_never_copies_the_file():
     body = _segment('_tak_rollback')
     step = body[body.index('# 4. Restore JVM heap settings'):]
     step = step[:step.index("_file_errs.append('takserver.default')")]
-    assert '_takserver_heap_restore_text(_heap_now, _read_priv(heap_src))' in step
+    assert '_heap_snap = _read_priv(heap_src, limit=_TAKSERVER_HEAP_SNAP_MAX + 1)' in step
+    assert '_takserver_heap_restore_text(_heap_now, _heap_snap)' in step
     assert "_write_priv(_heap_live, _heap_new)" in step
     assert "'cp'" not in step and 'shutil.copy' not in step and 'open(heap_src' not in step
     assert not re.search(r"cp[^\n]*takserver\.default[^\n]*/etc/default/takserver", body)
