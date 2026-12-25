@@ -491,6 +491,43 @@ gd_tak_pgrep() {
   fi
 }
 
+# gd_tak_owner_run CMD...  -> run CMD as the account that owns the TAK folder, never as root.
+# That account can put a link at any name below its folder at any moment. A step that runs as
+# the owner reaches only what the owner reaches already, so a link there gains nothing.
+# The owner is read as numbers from the folder itself (Docker TAK has no `tak` account on the
+# host). The folder's own name is safe to resolve: only root can change a name in /opt.
+# The plain command runs when root owns the folder (no other account can change a name in it)
+# and when the caller is not root. Returns the command's exit code, or 1 when the owner is not
+# known (the step is then not done; it is never done as root instead).
+# tak-8089-watch.sh does not source this file and holds the same function, word for word.
+GD_TAK_DIR="${GD_TAK_DIR:-/opt/tak}"
+gd_tak_owner_run() {
+  local ug uid gid
+  if [ "$(id -u)" != "0" ]; then
+    "$@"
+    return
+  fi
+  ug=$(stat -L -c '%u:%g' "$GD_TAK_DIR" 2>/dev/null) || return 1
+  case "$ug" in *:*:*) return 1 ;; *:*) ;; *) return 1 ;; esac
+  uid=${ug%%:*}
+  gid=${ug##*:}
+  case "$uid" in ''|*[!0-9]*) return 1 ;; esac
+  case "$gid" in ''|*[!0-9]*) return 1 ;; esac
+  if [ "$uid" = "0" ]; then
+    "$@"
+    return
+  fi
+  if command -v setpriv >/dev/null 2>&1; then
+    ( cd / && exec setpriv --reuid "$uid" --regid "$gid" --clear-groups -- "$@" )
+  else
+    ( cd / && exec python3 -I -c 'import os, sys
+os.setgroups([])
+os.setgid(int(sys.argv[2]))
+os.setuid(int(sys.argv[1]))
+os.execvp(sys.argv[3], sys.argv[3:])' "$uid" "$gid" "$@" )
+  fi
+}
+
 # gd_tak_restart   -> clean restart of TAK Server.
 #   native    : stop -> kill orphan java (tak user) -> clear Ignite -> start
 #   container : docker restart (entrypoint re-launches the JVMs; the work/
@@ -503,7 +540,8 @@ gd_tak_restart() {
     sleep 2
     pkill -9 -u tak 2>/dev/null || true
     sleep 1
-    rm -rf /opt/tak/work
+    gd_tak_owner_run rm -rf "$GD_TAK_DIR/work" \
+      || logger -t takguard "could not clear $GD_TAK_DIR/work as the owner of $GD_TAK_DIR"
     systemctl start takserver
   fi
 }

@@ -1527,6 +1527,46 @@ def _tak_tree_read_local(path, parts):
         os.close(dfd)
 
 
+def _tak_tree_create_local(path, perm=0o644):
+    """ops #2612: make a new, empty file at `path` for the root console and return
+    (fd, dir_fd, name). The caller closes both. For a large file that a child process
+    writes (the fd is its stdout); _write_priv is for content held in memory.
+
+    A name that is already there is removed first (a link is removed, never followed),
+    and the file is made with O_EXCL, so the bytes cannot go to a file that another
+    account put at that name. The caller uses the fd for the size and the read-back,
+    and `os.unlink(name, dir_fd=dir_fd)` to remove it: never the path again."""
+    cloexec = getattr(os, 'O_CLOEXEC', 0)
+    parts = _tak_tree_parts(path)
+    if parts:
+        dfd = _tak_tree_open_parent(path, parts)
+        name = parts[-1]
+    else:
+        dfd = os.open(os.path.dirname(str(path)) or '/',
+                      os.O_RDONLY | os.O_DIRECTORY | cloexec)
+        name = os.path.basename(str(path))
+    try:
+        try:
+            os.unlink(name, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+        try:
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | cloexec,
+                         int(perm), dir_fd=dfd)
+        except FileExistsError:
+            raise OSError(errno.EEXIST, 'came back while it was made; not written',
+                          str(path)) from None
+        try:
+            os.fchmod(fd, int(perm))
+        except BaseException:
+            os.close(fd)
+            raise
+    except BaseException:
+        os.close(dfd)
+        raise
+    return fd, dfd, name
+
+
 # ops #645 W2 part 2a: Guard Dog scripts are root-run, so on a broker that runs from its
 # root-owned copy of infra-TAK, root fills in the template itself (broker op gd_render)
 # and the console sends only the values. One pass, same as the broker's _gd_fill (a test
@@ -20485,6 +20525,49 @@ def _merge_takserver_heap_defaults(existing, heap_gb, heaps_mb):
     block += [f'export {name}={int(heaps_mb[name])}' for name in TAKSERVER_HEAP_VARS]
     block.append(_TAKSERVER_HEAP_BLOCK_B)
     return '\n'.join(kept + ([''] if kept else []) + block) + '\n'
+
+
+def _takserver_heap_restore_text(existing, snap_text):
+    """ops #2612: the text of /etc/default/takserver for a rollback, as (text, found).
+
+    The snapshot copy of the file is in a folder that another account can change, and
+    /etc/default/takserver is a root-owned file that sets the environment of the TAK
+    Server start. So a rollback does not copy the file back. It takes only numbers from
+    the snapshot copy: the value of each name in TAKSERVER_HEAP_VARS (the last line that
+    sets it, digits only) and the total from the `# infra-TAK total heap: Ng` line. All
+    other lines come from `existing`, the file that is on the box now (GH #282: an
+    operator's own variables stay). `found` is the number of heap names taken from the
+    snapshot copy. With 0 the heap lines are removed from the text, which is the state
+    the snapshot recorded (no heap set)."""
+    import re as _re
+    existing = existing or ''
+    snap_text = snap_text or ''
+    heaps = {}
+    for name in TAKSERVER_HEAP_VARS:
+        hits = _re.findall(r'^[ \t]*(?:export[ \t]+)?%s=(\d{1,6})[ \t]*$' % name,
+                           snap_text, flags=_re.MULTILINE)
+        if hits:
+            heaps[name] = int(hits[-1])
+    if len(heaps) == len(TAKSERVER_HEAP_VARS):
+        totals = _re.findall(r'^# infra-TAK total heap: (\d{1,3})g[ \t]*$', snap_text,
+                             flags=_re.MULTILINE)
+        heap_gb = int(totals[-1]) if totals else max(1, round(sum(heaps.values()) / 1024))
+        return _merge_takserver_heap_defaults(existing, heap_gb, heaps), len(heaps)
+    text = _re.sub(rf'{_re.escape(_TAKSERVER_HEAP_BLOCK_A)}.*?{_re.escape(_TAKSERVER_HEAP_BLOCK_B)}\n?',
+                   '', existing, flags=_re.DOTALL)
+    owned = _re.compile(r'^\s*(?:export\s+)?(?:%s)=' % '|'.join(TAKSERVER_HEAP_VARS))
+    legacy = ('# infra-TAK total heap:', '# Proportional split across TAK Server processes')
+    kept = [ln for ln in text.splitlines()
+            if not owned.match(ln) and not ln.strip().startswith(legacy)]
+    if len(kept) == len(existing.splitlines()) and not heaps:
+        return existing, 0          # no heap line on the box, none in the snapshot
+    while kept and not kept[-1].strip():
+        kept.pop()
+    # Fewer than five names: an operator's own lines, not a console block. They go back
+    # as plain lines, with no total (the console did not write one).
+    lines = [f'export {name}={heaps[name]}' for name in TAKSERVER_HEAP_VARS if name in heaps]
+    out = kept + ([''] if kept and lines else []) + lines
+    return ('\n'.join(out) + '\n') if out else '', len(heaps)
 
 
 @app.route('/api/takserver/heap-info')
@@ -117278,8 +117361,12 @@ def takserver_58_preflight():
 # was about; this is the same fault with a database attached.
 
 
-def _pg_restore_toc(dump_path, timeout=600):
+def _pg_restore_toc(dump_path, timeout=600, stdin_fd=None):
     """(toc_entries, error) from `pg_restore --list dump_path`, run by THIS process.
+
+    ops #2612: with `stdin_fd`, pg_restore reads the archive from that open file (set to
+    its start by the caller) and `dump_path` is not opened again. The snapshot branch
+    uses it, because the name is in a folder that another account can change.
 
     For dumps this process wrote itself — the root console's snapshot branch. Reading a
     table of contents needs no database, and with no privilege boundary between the console
@@ -117296,8 +117383,12 @@ def _pg_restore_toc(dump_path, timeout=600):
     if not prbin:
         return 0, 'no pg_restore client found on this box to verify the dump'
     try:
-        r = subprocess.run([prbin, '--list', dump_path], capture_output=True, text=True,
-                           timeout=timeout, cwd='/')
+        if stdin_fd is None:
+            r = subprocess.run([prbin, '--list', dump_path], capture_output=True, text=True,
+                               timeout=timeout, cwd='/')
+        else:
+            r = subprocess.run([prbin, '--list'], stdin=stdin_fd, capture_output=True,
+                               text=True, timeout=timeout, cwd='/')
     except subprocess.TimeoutExpired:
         return 0, 'pg_restore --list did not finish within %d s' % timeout
     except Exception as e:
@@ -121134,16 +121225,20 @@ def _tak_snapshot(label, plog=None):
             # broker's does — 600 s flat killed a healthy 14 GB dump mid-COPY (#126).
             import signal as _signal
             r2 = None
-            with open(pg_dump_path, 'wb') as _f:
+            # ops #2612: the dump name is in a folder that the TAK account can change, so the
+            # console makes the file itself (new, never through a link) and uses that one
+            # open file for the write, the size and the read-back. The name is not opened again.
+            _dump_fd, _dump_dir, _dump_name = _tak_tree_create_local(pg_dump_path)
+            try:
                 _p = subprocess.Popen(['runuser', '-u', 'postgres', '--', 'pg_dump',
                                        '--lock-wait-timeout=' + _COT_DUMP_LOCK_WAIT, '-Fc', 'cot'],
-                                      stdout=_f, stderr=subprocess.PIPE, cwd='/',
+                                      stdout=_dump_fd, stderr=subprocess.PIPE, cwd='/',
                                       start_new_session=True)
                 try:
                     _err = _p.communicate(timeout=_dump_to)[1]
                     r2 = subprocess.CompletedProcess(_p.args, _p.returncode, None, _err)
                 except subprocess.TimeoutExpired:
-                    try: _wrote = os.path.getsize(pg_dump_path)
+                    try: _wrote = os.fstat(_dump_fd).st_size
                     except OSError: _wrote = 0
                     plog(f"  snapshot: pg_dump did not finish within {_dump_win} — it had written "
                          f"{_wrote // 1024} KB. db_dump=False.")
@@ -121152,34 +121247,39 @@ def _tak_snapshot(label, plog=None):
                     try: os.killpg(_p.pid, _signal.SIGKILL)
                     except OSError: pass
                     _p.communicate()
-            if r2 is not None and r2.returncode == 0 and os.path.getsize(pg_dump_path) > 0:
-                meta['db_dump'] = True
-                meta['db_dump_via'] = 'root'
-                meta['db_dump_bytes'] = os.path.getsize(pg_dump_path)
-                plog(f"  snapshot: cot pg_dump written ({os.path.getsize(pg_dump_path) // 1024} KB)")
-                # v10.2.7: prove it reads HERE, the way the external-DB branch above does. Only
-                # the broker's own dumps carry the HMAC sidecar its pg_restore op demands, so a
-                # root console's dump was refused by the 5.8 pre-migration check every time
-                # ("dump failed authenticity check — not a broker-produced snapshot", lutak2.net
-                # 2026-10-03) — a root console could never reach 5.8. This process wrote the
-                # file; there is no privilege boundary between it and the file to protect.
-                _toc_n, _why = _pg_restore_toc(pg_dump_path)
-                if _toc_n:
-                    meta['db_dump_toc'] = _toc_n
+                _dump_sz = os.fstat(_dump_fd).st_size
+                if r2 is not None and r2.returncode == 0 and _dump_sz > 0:
+                    meta['db_dump'] = True
+                    meta['db_dump_via'] = 'root'
+                    meta['db_dump_bytes'] = _dump_sz
+                    plog(f"  snapshot: cot pg_dump written ({_dump_sz // 1024} KB)")
+                    # v10.2.7: prove it reads HERE, the way the external-DB branch above does. Only
+                    # the broker's own dumps carry the HMAC sidecar its pg_restore op demands, so a
+                    # root console's dump was refused by the 5.8 pre-migration check every time
+                    # ("dump failed authenticity check — not a broker-produced snapshot", lutak2.net
+                    # 2026-10-03) — a root console could never reach 5.8. This process wrote the
+                    # file; there is no privilege boundary between it and the file to protect.
+                    os.lseek(_dump_fd, 0, os.SEEK_SET)
+                    _toc_n, _why = _pg_restore_toc(pg_dump_path, stdin_fd=_dump_fd)
+                    if _toc_n:
+                        meta['db_dump_toc'] = _toc_n
+                    else:
+                        meta['db_dump_verify_error'] = _why
+                        plog(f"  snapshot: cot dump did NOT verify ({_why})")
                 else:
-                    meta['db_dump_verify_error'] = _why
-                    plog(f"  snapshot: cot dump did NOT verify ({_why})")
-            else:
-                if r2 is not None:
-                    _stderr = (r2.stderr or b'').decode(errors='replace').strip()
-                    plog(f"  snapshot: pg_dump FAILED (exit {r2.returncode}): {_stderr[:300]}")
-                    if _cot_dump_lock_gave_up(_stderr):
-                        plog(f"  snapshot: pg_dump waited {_COT_DUMP_LOCK_WAIT} for its table locks and "
-                             f"gave up — another session is holding one.")
-                    for _l in _cot_stall_report():
-                        plog('  ' + _l)
-                try: os.remove(pg_dump_path)
-                except Exception: pass
+                    if r2 is not None:
+                        _stderr = (r2.stderr or b'').decode(errors='replace').strip()
+                        plog(f"  snapshot: pg_dump FAILED (exit {r2.returncode}): {_stderr[:300]}")
+                        if _cot_dump_lock_gave_up(_stderr):
+                            plog(f"  snapshot: pg_dump waited {_COT_DUMP_LOCK_WAIT} for its table locks and "
+                                 f"gave up — another session is holding one.")
+                        for _l in _cot_stall_report():
+                            plog('  ' + _l)
+                    try: os.unlink(_dump_name, dir_fd=_dump_dir)
+                    except Exception: pass
+            finally:
+                os.close(_dump_fd)
+                os.close(_dump_dir)
     except Exception as e:
         plog(f"  snapshot: pg_dump exception: {e}")
 
@@ -121446,11 +121546,18 @@ def _tak_rollback(label, plog=None):
         plog("  rollback: snapshot has no UserAuthenticationFile.xml — leaving current file in place")
 
     # 4. Restore JVM heap settings
+    # ops #2612: only the heap numbers go back (_takserver_heap_restore_text). The snapshot
+    # copy is read with no link followed and is never copied over the root-owned file.
     heap_src = os.path.join(snap_path, 'takserver.default')
-    if os.path.exists(heap_src):
+    if os.path.lexists(heap_src):
         try:
-            subprocess.run(_sudo_wrap(['cp','-p',heap_src,'/etc/default/takserver']), capture_output=True, check=True)
-            plog("  rollback: takserver.default restored")
+            _heap_live = '/etc/default/takserver'
+            _heap_now = (_read_own_or_priv(_heap_live) if _exists_priv(_heap_live) else '') or ''
+            _heap_new, _heap_n = _takserver_heap_restore_text(_heap_now, _read_priv(heap_src))
+            if _heap_new != _heap_now:
+                _write_priv(_heap_live, _heap_new)
+            plog("  rollback: takserver.default restored"
+                 + ('' if _heap_n else ' (the snapshot holds no heap setting)'))
         except Exception as e:
             plog(f"  rollback: takserver.default restore failed: {e}")
             _file_errs.append('takserver.default')

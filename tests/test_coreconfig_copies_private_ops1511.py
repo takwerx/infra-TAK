@@ -373,20 +373,6 @@ def test_snapshot_copy_is_private():
 
 # --- Guard Dog's own copy ------------------------------------------------------------------
 
-def _cp_is_gnu():
-    """The script runs on Linux (GNU cp). macOS cp has no --remove-destination, so the
-    behaviour tests below skip on the Studio and run in CI and on the boxes."""
-    try:
-        r = subprocess.run(['cp', '--remove-destination', '/dev/null', os.devnull + '.x'],
-                           capture_output=True, text=True)
-        return 'unrecognized option' not in r.stderr and 'illegal option' not in r.stderr
-    except OSError:
-        return False
-
-
-needs_gnu_cp = pytest.mark.skipif(not _cp_is_gnu(), reason='needs GNU cp (--remove-destination)')
-
-
 def _gd_function():
     m = re.search(r'^cc_private_copy\(\) \{.*?^\}\n', GD_SCRIPT, re.S | re.M)
     assert m, 'cc_private_copy is gone from tak-remotedb-auth-watch.sh'
@@ -398,7 +384,6 @@ def _gd_run(tmp_path, body):
     return subprocess.run(['bash', '-c', script], capture_output=True, text=True, cwd=str(tmp_path))
 
 
-@needs_gnu_cp
 def test_guard_dog_copy_is_640_from_a_wide_live_file(tmp_path):
     src = tmp_path / 'CoreConfig.xml'
     src.write_text('password="p"')
@@ -409,7 +394,6 @@ def test_guard_dog_copy_is_640_from_a_wide_live_file(tmp_path):
     assert pathlib.Path(str(src) + '.pre-resync.bak').read_text() == 'password="p"'
 
 
-@needs_gnu_cp
 def test_guard_dog_copy_fixes_an_older_wide_copy(tmp_path):
     src = tmp_path / 'CoreConfig.xml'
     src.write_text('new')
@@ -421,7 +405,6 @@ def test_guard_dog_copy_fixes_an_older_wide_copy(tmp_path):
     assert dst.read_text() == 'new' and _mode(dst) == 0o640
 
 
-@needs_gnu_cp
 def test_guard_dog_copy_replaces_a_link_and_leaves_its_target_alone(tmp_path):
     src = tmp_path / 'CoreConfig.xml'
     src.write_text('data')
@@ -538,15 +521,69 @@ def test_atomic_append_is_not_strict(live, tmp_path):
     assert dst.read_text() == 'ab'
 
 
-def test_guard_dog_copy_uses_remove_destination_and_no_separate_rm():
-    """Security point 2: cp --remove-destination unlinks and creates in one step, so a link planted
-    after a separate rm is never written through."""
+def test_guard_dog_copy_is_one_checked_step_with_no_cp_and_no_rm():
+    """Security point 2, and ops #2612: the copy is one step that holds the folder open. It
+    opens the live file with no link followed, removes the old copy by name in that folder
+    and makes the new one with O_EXCL, so a link put at either name is never read or written
+    through. No `cp` and no `rm` by name is left (each of them resolves the name again)."""
     fn = _gd_function()
-    assert 'cp --remove-destination "$src" "$dst"' in fn
-    assert not re.search(r'^\s*[^#\n]*\brm\b', fn, re.M), 'a separate rm leaves a gap before the cp'
+    shell = fn.split("python3 -I -c '")[0] + fn.rsplit("' \"$src\" \"$dst\"", 1)[1]
+    assert not re.search(r'^\s*[^#\n]*\b(cp|rm|mv|chmod|chown)\b', shell, re.M), shell
+    assert 'os.O_RDONLY | os.O_NOFOLLOW' in fn
+    assert 'os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW' in fn
+    assert 'os.unlink(dname, dir_fd=dfd)' in fn
+    assert 'os.fchmod(out, 0o640)' in fn
 
 
-@needs_gnu_cp
+def test_guard_dog_copy_refuses_a_link_at_the_live_file_and_names_it(tmp_path):
+    """ops #2612: the live file name is in a folder that the TAK account owns. A link there
+    must not make root read another file into the copy."""
+    other = tmp_path / 'other-file'
+    other.write_text('root only')
+    src = tmp_path / 'CoreConfig.xml'
+    os.symlink(str(other), str(src))
+    dst = tmp_path / 'CoreConfig.xml.pre-resync.bak'
+    r = _gd_run(tmp_path, 'cc_private_copy %s %s\n' % (src, dst))
+    assert r.returncode == 1
+    assert 'cc_private_copy: %s is a link or cannot be opened, not copied' % src in r.stderr
+    assert not os.path.lexists(str(dst)) and other.read_text() == 'root only'
+
+
+def test_guard_dog_copy_refuses_a_live_file_with_a_second_hard_link(tmp_path):
+    other = tmp_path / 'other-file'
+    other.write_text('root only')
+    src = tmp_path / 'CoreConfig.xml'
+    os.link(str(other), str(src))
+    dst = tmp_path / 'CoreConfig.xml.pre-resync.bak'
+    r = _gd_run(tmp_path, 'cc_private_copy %s %s\n' % (src, dst))
+    assert r.returncode == 1
+    assert '%s has more than one hard link, not copied' % src in r.stderr
+    assert not os.path.lexists(str(dst))
+
+
+def test_guard_dog_copy_refuses_a_pipe_at_the_live_file_and_does_not_wait(tmp_path):
+    src = tmp_path / 'CoreConfig.xml'
+    os.mkfifo(str(src))
+    dst = tmp_path / 'CoreConfig.xml.pre-resync.bak'
+    r = subprocess.run(['bash', '-c', 'sudo() { "$@"; }\n' + _gd_function()
+                        + 'cc_private_copy %s %s\n' % (src, dst)],
+                       capture_output=True, text=True, cwd=str(tmp_path), timeout=30)
+    assert r.returncode == 1
+    assert '%s is not a regular file, not copied' % src in r.stderr
+    assert not os.path.lexists(str(dst))
+
+
+def test_guard_dog_copy_refuses_a_copy_name_in_another_folder(tmp_path):
+    src = tmp_path / 'CoreConfig.xml'
+    src.write_text('data')
+    (tmp_path / 'elsewhere').mkdir()
+    dst = tmp_path / 'elsewhere' / 'CoreConfig.xml.bak'
+    r = _gd_run(tmp_path, 'cc_private_copy %s %s\n' % (src, dst))
+    assert r.returncode == 1
+    assert 'must be in the folder of %s' % src in r.stderr
+    assert not dst.exists()
+
+
 def test_guard_dog_copy_replaces_a_link_it_never_saw_first(tmp_path):
     """The link is there when cp runs (no earlier check to catch it): replaced, target untouched."""
     src = tmp_path / 'CoreConfig.xml'

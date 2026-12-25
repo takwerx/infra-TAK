@@ -134,13 +134,16 @@ Consider reviewing Data Retention settings in TAK Server UI.
     sleep 2
     gd_is_container || pkill -9 -u tak 2>/dev/null || true
     sleep 1
-    rm -rf /opt/tak/work
+    # ops #2612: the names below are in folders that the TAK account owns, so each step runs
+    # as that account (gd_tak_owner_run in _gd-tak-lib.sh), never as root.
+    gd_tak_owner_run rm -rf /opt/tak/work \
+      || logger -t takguard "could not clear /opt/tak/work as the owner of the TAK folder"
     # TAK writes to a new file on startup; rotate ONLY the log file(s) that tripped
     # (a main log and/or a -console log) and keep the last 3 pre-OOM copies of each.
     _rot_ts="$(date +%Y%m%d-%H%M%S)"
     for _f in $HIT_FILES; do
-      mv "$_f" "$_f.pre-oom-$_rot_ts" 2>/dev/null || true
-      ls -t "$_f.pre-oom-"* 2>/dev/null | tail -n +4 | xargs rm -f 2>/dev/null || true
+      gd_tak_owner_run mv -- "$_f" "$_f.pre-oom-$_rot_ts" 2>/dev/null || true
+      gd_tak_owner_run bash -c 'ls -t -- "$1".pre-oom-* 2>/dev/null | tail -n +4 | while IFS= read -r _old; do rm -f -- "$_old"; done' _ "$_f" 2>/dev/null || true
     done
     gd_tak_start
   fi
