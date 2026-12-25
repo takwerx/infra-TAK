@@ -55,7 +55,7 @@ def override(ice):
             '    environment:\n'
             '      CLOUDTAK_Config_media_url: "https://video.example.net"\n'
             '  media:\n'
-            '    image: ghcr.io/dfpc-coe/media-infra:v9.16.0\n'
+            '    image: ghcr.io/dfpc-coe/media-infra:v9.19.0\n'
             '    environment:\n'
             '      MTX_WEBRTCADDRESS: ":443"\n'
             + ports)

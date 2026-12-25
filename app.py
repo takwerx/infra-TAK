@@ -66425,7 +66425,15 @@ MEDIA_PORT_SRT=18890
 # touches only the Dockerfile base-image args, package.json/lock and the changelog; mediamtx.yml, persist.ts and
 # payload.ts are unchanged. It moves the image off the ffmpeg and mbedtls3 versions of v9.15.1 that carry new
 # CVEs and ends the WebRTC audio-reorder panic of 1.22.0. amd64 + arm64 index checked 2026-12-07.
-MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.16.0'
+# ops #1523, Dec 25, 2026 (SECURITY): v9.19.0 is the media-server half of the camera-redirect SSRF fix
+# (BTY-2026-12-23-Media-Server-Camera-Redirect-SSRF; v9.17.0 and v9.18.0 close the HLS segment SSRF and the secure-lease
+# read check). MediaMTX is built with a source guard: a Video Lease source (RTSP, RTMP, SRT, outside HLS) is refused when it
+# points at an internal address, at connect time and after a redirect. Internal sources on CloudTAK's `media::proxy::allow`
+# list are allowed: the image reads `GET /api/video/proxy` on every sync. CloudTAK 14.21.12 and later has that route and
+# infra-TAK writes that list (private-address video). On a CloudTAK without the route every internal source is refused.
+# Upstream diff from v9.16.0: mediamtx.yml unchanged; persist.ts keeps `'ephemeral', 'all'`; payload.ts keeps
+# `source: path.proxy,` (both our patches still match). amd64 + arm64 index checked 2026-12-25.
+MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.19.0'
 MEDIA_INFRA_MULTIARCH = True
 
 # ops #110: the postgis image the CloudTAK override pins (wins over CloudTAK's own pin).
