@@ -178,16 +178,51 @@ def scope_for_write(role, agencies, requested):
 
 # ---------------------------------------------------------- announcements ----
 
+# Every message a caller can see is written here. A route answers from this table by code, so the
+# reply never carries the text of a caught exception (CodeQL py/stack-trace-exposure).
+INPUT_ERRORS = {
+    'bad_request': 'bad request',
+    'bad_scope': 'bad scope',
+    'bad_style': 'style must be info, warn or urgent',
+    'bad_order': 'expire_at must be after publish_at',
+    'banner_big': 'banner image is too big (max 512 KB)',
+    'banner_b64': 'banner image is not valid base64',
+    'banner_kind': 'banner image must be PNG, JPEG or WebP',
+    'too_many': 'at most %d announcements per list' % MAX_PER_SCOPE,
+}
+for _f, _lim in (('title', MAX_TITLE), ('body', MAX_BODY)):
+    INPUT_ERRORS['text:' + _f] = '%s must be text' % _f
+    INPUT_ERRORS['required:' + _f] = '%s is required' % _f
+    INPUT_ERRORS['long:' + _f] = '%s is too long (max %d)' % (_f, _lim)
+    INPUT_ERRORS['control:' + _f] = '%s has control characters' % _f
+for _f in ('publish_at', 'expire_at'):
+    INPUT_ERRORS['time:' + _f] = '%s must be a time in seconds' % _f
+    INPUT_ERRORS['range:' + _f] = '%s is out of range' % _f
+
+
+class PortalInputError(ValueError):
+    """A request field the portal refuses. `code` is a key of INPUT_ERRORS."""
+
+    def __init__(self, code):
+        super().__init__(INPUT_ERRORS[code])
+        self.code = code
+
+
+def input_error_text(code):
+    """The fixed message for a code. An unknown code gives 'bad request'."""
+    return INPUT_ERRORS.get(code, INPUT_ERRORS['bad_request'])
+
+
 def _clean_text(s, limit, name, required=True):
     if not isinstance(s, str):
-        raise ValueError(f'{name} must be text')
+        raise PortalInputError('text:' + name)
     s = s.replace('\r\n', '\n').replace('\r', '\n').strip()
     if required and not s:
-        raise ValueError(f'{name} is required')
+        raise PortalInputError('required:' + name)
     if len(s) > limit:
-        raise ValueError(f'{name} is too long (max {limit})')
+        raise PortalInputError('long:' + name)
     if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', s):
-        raise ValueError(f'{name} has control characters')
+        raise PortalInputError('control:' + name)
     return s
 
 
@@ -195,10 +230,10 @@ def _epoch(v, name):
     if v in (None, '', 0):
         return None
     if isinstance(v, bool) or not isinstance(v, (int, float)):
-        raise ValueError(f'{name} must be a time in seconds')
+        raise PortalInputError('time:' + name)
     v = int(v)
     if not 0 < v <= MAX_EPOCH:
-        raise ValueError(f'{name} is out of range')
+        raise PortalInputError('range:' + name)
     return v
 
 
@@ -218,15 +253,15 @@ def check_banner(b64):
     if b64 in (None, ''):
         return ''
     if not isinstance(b64, str) or len(b64) > MAX_BANNER_BYTES * 4 // 3 + 8:
-        raise ValueError('banner image is too big (max 512 KB)')
+        raise PortalInputError('banner_big')
     try:
         raw = base64.b64decode(b64, validate=True)
     except Exception:
-        raise ValueError('banner image is not valid base64')
+        raise PortalInputError('banner_b64')
     if len(raw) > MAX_BANNER_BYTES:
-        raise ValueError('banner image is too big (max 512 KB)')
+        raise PortalInputError('banner_big')
     if not image_kind(raw):
-        raise ValueError('banner image must be PNG, JPEG or WebP')
+        raise PortalInputError('banner_kind')
     return b64
 
 
@@ -234,14 +269,14 @@ def clean_announcement(raw, now=None):
     """The announcement the server will store, built field by field from the request.
     Unknown fields are dropped. Raises ValueError with a plain message."""
     if not isinstance(raw, dict):
-        raise ValueError('bad request')
+        raise PortalInputError('bad_request')
     style = raw.get('style') or 'info'
     if style not in STYLES:
-        raise ValueError('style must be info, warn or urgent')
+        raise PortalInputError('bad_style')
     pub = _epoch(raw.get('publish_at'), 'publish_at')
     exp = _epoch(raw.get('expire_at'), 'expire_at')
     if pub and exp and exp <= pub:
-        raise ValueError('expire_at must be after publish_at')
+        raise PortalInputError('bad_order')
     return {
         'title': _clean_text(raw.get('title'), MAX_TITLE, 'title'),
         'body': _clean_text(raw.get('body', ''), MAX_BODY, 'body', required=False),
@@ -257,7 +292,7 @@ def _block(store, scope, create=False):
     if scope == 'global':
         return store['global']
     if not AGENCY_RE.fullmatch(scope or ''):
-        raise ValueError('bad scope')
+        raise PortalInputError('bad_scope')
     if create:
         return store['agencies'].setdefault(scope, {'announcements': []})
     return store['agencies'].get(scope)
@@ -266,7 +301,7 @@ def _block(store, scope, create=False):
 def add_announcement(store, scope, ann, now):
     blk = _block(store, scope, create=True)
     if len(blk['announcements']) >= MAX_PER_SCOPE:
-        raise ValueError(f'at most {MAX_PER_SCOPE} announcements per list')
+        raise PortalInputError('too_many')
     rec = dict(ann, id=secrets.token_hex(6), created_at=int(now))
     blk['announcements'].append(rec)
     return rec
@@ -388,7 +423,7 @@ def video_url(url):
         return ''
     if host == 'youtu.be':
         vid = u.path.strip('/').split('/')[0]
-    elif host.endswith('youtube.com'):
+    elif host == 'youtube.com' or host.endswith('.youtube.com'):
         vid = (urllib.parse.parse_qs(u.query).get('v') or [''])[0]
     else:
         vid = u.path.strip('/').split('/')[0]

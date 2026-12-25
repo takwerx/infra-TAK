@@ -7453,8 +7453,10 @@ def api_announcements_add():
             store = _portal.load_store(_portal_path())
             rec = _portal.add_announcement(store, scope, ann, int(time.time()))
             _portal.save_store(_portal_path(), store)
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
+    except _portal.PortalInputError as e:
+        return jsonify({'error': _portal.input_error_text(e.code)}), 400
+    except ValueError:
+        return jsonify({'error': 'Bad request'}), 400
     audit('portal:announcement-add', '%s in %s by %s' % (rec['id'], scope, ctx['username'] or 'console'))
     return jsonify({'success': True, 'announcement': _portal.public_view(rec, scope)})
 
@@ -7477,8 +7479,10 @@ def api_announcements_edit(ann_id):
             if rec is None:
                 return jsonify({'error': 'Not found'}), 404
             _portal.save_store(_portal_path(), store)
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
+    except _portal.PortalInputError as e:
+        return jsonify({'error': _portal.input_error_text(e.code)}), 400
+    except ValueError:
+        return jsonify({'error': 'Bad request'}), 400
     audit('portal:announcement-edit', '%s in %s by %s' % (ann_id, scope, ctx['username'] or 'console'))
     return jsonify({'success': True, 'announcement': _portal.public_view(rec, scope)})
 
@@ -7496,8 +7500,10 @@ def api_announcements_delete(ann_id):
             if not _portal.delete_announcement(store, scope, ann_id):
                 return jsonify({'error': 'Not found'}), 404
             _portal.save_store(_portal_path(), store)
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
+    except _portal.PortalInputError as e:
+        return jsonify({'error': _portal.input_error_text(e.code)}), 400
+    except ValueError:
+        return jsonify({'error': 'Bad request'}), 400
     audit('portal:announcement-delete', '%s in %s by %s' % (ann_id, scope, ctx['username'] or 'console'))
     return jsonify({'success': True})
 

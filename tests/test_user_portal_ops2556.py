@@ -717,3 +717,84 @@ def test_admin_sidebar_only_gains_one_link_when_portal_is_on():
     extra = [l for l in on.splitlines() if l not in off.splitlines()]
     assert len(extra) == 1 and 'href="/portal"' in extra[0], extra
     assert [l for l in off.splitlines() if l not in on.splitlines()] == []
+
+
+# ---- CodeQL fixes (ops #2556, PR 1164) --------------------------------------------------------
+
+@pytest.mark.parametrize('url,want', [
+    ('https://www.youtube.com/watch?v=abcdefghijk', 'https://www.youtube.com/watch?v=abcdefghijk'),
+    ('https://youtube.com/watch?v=abcdefghijk', 'https://www.youtube.com/watch?v=abcdefghijk'),
+    ('https://m.youtube.com/watch?v=abcdefghijk', 'https://www.youtube.com/watch?v=abcdefghijk'),
+    ('https://youtu.be/abcdefghijk', 'https://www.youtube.com/watch?v=abcdefghijk'),
+    ('https://vimeo.com/123456', 'https://vimeo.com/123456'),
+    ('https://notyoutube.com/watch?v=abcdefghijk', ''),
+    ('https://evilyoutube.com/watch?v=abcdefghijk', ''),
+    ('https://youtube.com.evil.example/watch?v=abcdefghijk', ''),
+    ('https://youtube.com@evil.example/watch?v=abcdefghijk', ''),
+    ('http://www.youtube.com/watch?v=abcdefghijk', ''),
+])
+def test_video_url_matches_the_host_not_a_substring(url, want):
+    assert pu.video_url(url) == want
+
+
+def test_video_url_code_compares_a_parsed_host():
+    src = pathlib.Path(pu.__file__).read_text()
+    assert "host.endswith('youtube.com')" not in src
+    assert "host == 'youtube.com' or host.endswith('.youtube.com')" in src
+
+
+@pytest.mark.parametrize('raw,code', [
+    ('x', 'bad_request'),
+    ({'title': 5}, 'text:title'),
+    ({'title': ' '}, 'required:title'),
+    ({'title': 't' * 121}, 'long:title'),
+    ({'title': 't\x01'}, 'control:title'),
+    ({'title': 't', 'body': 'b' * 4001}, 'long:body'),
+    ({'title': 't', 'style': 'loud'}, 'bad_style'),
+    ({'title': 't', 'publish_at': 'soon'}, 'time:publish_at'),
+    ({'title': 't', 'expire_at': 10 ** 15}, 'range:expire_at'),
+    ({'title': 't', 'publish_at': 200, 'expire_at': 100}, 'bad_order'),
+    ({'title': 't', 'banner_image_b64': '@@@'}, 'banner_b64'),
+])
+def test_input_errors_carry_a_code_with_a_fixed_message(raw, code):
+    with pytest.raises(pu.PortalInputError) as ei:
+        pu.clean_announcement(raw)
+    assert ei.value.code == code
+    assert isinstance(ei.value, ValueError)
+    assert pu.input_error_text(code) == str(ei.value)
+
+
+def test_input_error_text_unknown_code_is_plain():
+    assert pu.input_error_text('anything else') == 'bad request'
+    assert all(isinstance(v, str) and v for v in pu.INPUT_ERRORS.values())
+
+
+def test_too_many_announcements_uses_the_fixed_message():
+    store = pu.default_store()
+    for _ in range(pu.MAX_PER_SCOPE):
+        pu.add_announcement(store, 'global', pu.clean_announcement({'title': 't'}), 1)
+    with pytest.raises(pu.PortalInputError) as ei:
+        pu.add_announcement(store, 'global', pu.clean_announcement({'title': 't'}), 1)
+    assert ei.value.code == 'too_many' and '50' in str(ei.value)
+    with pytest.raises(pu.PortalInputError) as ei:
+        pu.add_announcement(store, 'not a scope!', pu.clean_announcement({'title': 't'}), 1)
+    assert ei.value.code == 'bad_scope'
+
+
+def test_routes_answer_from_the_message_table_not_the_exception(console):
+    b = console.browser()
+    through_authentik(b, '/portal', 'alice', ALICE_GROUPS)
+    r = _post(b, 'global', title='')
+    assert r.status_code == 400
+    assert r.get_json()['error'] == pu.INPUT_ERRORS['required:title']
+    r = _post(b, 'global', title='t', style='loud')
+    assert r.status_code == 400 and r.get_json()['error'] == pu.INPUT_ERRORS['bad_style']
+
+
+def test_portal_routes_never_return_the_text_of_a_caught_exception():
+    src = pathlib.Path(__file__).resolve().parent.parent.joinpath('app.py').read_text()
+    for name in ('api_announcements_add', 'api_announcements_edit', 'api_announcements_delete'):
+        i = src.index('def %s(' % name)
+        body = src[i:src.index('\n\n\n', i)]   # a route ends at the next blank-line gap
+        assert "str(e)" not in body, name
+        assert 'PortalInputError' in body, name
