@@ -198,7 +198,7 @@ def test_proof_a_fixed_plugin_is_not_named_on_14_21_x(tmp_path, name):
     """Green with the fix. Red on base: the old guard returns [name]."""
     ct = _fixture_tree(tmp_path, [name])
     fn = _load()['_cloudtak_plugin_security_blockers']
-    for target in ('v14.21.1', 'v14.21.2', 'v14.21.3'):
+    for target in ('v14.21.1', 'v14.21.2', 'v14.21.3', 'v14.21.10'):
         assert fn(ct, target) == [], (name, target)
 
 
@@ -206,12 +206,12 @@ def test_proof_a_fixed_plugin_is_not_named_on_14_21_x(tmp_path, name):
 def test_a_plugin_without_security_is_still_named(tmp_path, name):
     ct = _fixture_tree(tmp_path, [name])
     fn = _load()['_cloudtak_plugin_security_blockers']
-    assert fn(ct, 'v14.21.3') == [name]
+    assert fn(ct, 'v14.21.10') == [name]
 
 
 def test_all_seven_together_name_exactly_the_three(tmp_path):
     ct = _fixture_tree(tmp_path, [*FIXED, *NOT_FIXED])
-    assert _load()['_cloudtak_plugin_security_blockers'](ct, 'v14.21.3') == sorted(NOT_FIXED)
+    assert _load()['_cloudtak_plugin_security_blockers'](ct, 'v14.21.10') == sorted(NOT_FIXED)
 
 
 @pytest.mark.skipif(not shutil.which('awk'), reason='awk not installed')
