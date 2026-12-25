@@ -1550,6 +1550,11 @@ def _tak_tree_create_local(path, perm=0o644):
             os.unlink(name, dir_fd=dfd)
         except FileNotFoundError:
             pass
+        except OSError:
+            # Linux answers EISDIR for a folder, macOS EPERM: say what is there.
+            if _stat.S_ISDIR(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
+                raise OSError(errno.EISDIR, 'is a folder; not written', str(path)) from None
+            raise
         try:
             fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | cloexec,
                          int(perm), dir_fd=dfd)
@@ -20527,6 +20532,9 @@ def _merge_takserver_heap_defaults(existing, heap_gb, heaps_mb):
     return '\n'.join(kept + ([''] if kept else []) + block) + '\n'
 
 
+_TAKSERVER_HEAP_SNAP_MAX = 64 * 1024   # the real file is a few hundred bytes
+
+
 def _takserver_heap_restore_text(existing, snap_text):
     """ops #2612: the text of /etc/default/takserver for a rollback, as (text, found).
 
@@ -20534,20 +20542,33 @@ def _takserver_heap_restore_text(existing, snap_text):
     /etc/default/takserver is a root-owned file that sets the environment of the TAK
     Server start. So a rollback does not copy the file back. It takes only numbers from
     the snapshot copy: the value of each name in TAKSERVER_HEAP_VARS (the last line that
-    sets it, digits only) and the total from the `# infra-TAK total heap: Ng` line. All
+    sets it, digits only) and the total from the `# infra-TAK total heap: Ng` line. A line
+    that sets one of those names to something that is not a number raises ValueError, and
+    the caller then leaves the file as it is (to go on would remove the heap setting). All
     other lines come from `existing`, the file that is on the box now (GH #282: an
     operator's own variables stay). `found` is the number of heap names taken from the
     snapshot copy. With 0 the heap lines are removed from the text, which is the state
     the snapshot recorded (no heap set)."""
     import re as _re
     existing = existing or ''
-    snap_text = snap_text or ''
+    snap_text = (snap_text or '').replace('\r\n', '\n')    # a copy with Windows line ends
+    if len(snap_text) > _TAKSERVER_HEAP_SNAP_MAX:
+        raise ValueError('the snapshot copy is larger than %d KiB; the file is not changed'
+                         % (_TAKSERVER_HEAP_SNAP_MAX // 1024))
     heaps = {}
     for name in TAKSERVER_HEAP_VARS:
-        hits = _re.findall(r'^[ \t]*(?:export[ \t]+)?%s=(\d{1,6})[ \t]*$' % name,
+        # A file an operator edited by hand can hold quotes or a comment after the number.
+        # Only the number is used.
+        hits = _re.findall(r'^[ \t]*(?:export[ \t]+)?%s=(["\']?)(\d{1,6})\1[ \t]*(?:#[^\n]*)?$' % name,
                            snap_text, flags=_re.MULTILINE)
+        said = _re.findall(r'^[ \t]*(?:export[ \t]+)?%s=' % name, snap_text, flags=_re.MULTILINE)
+        if len(said) != len(hits):
+            # A heap line that is there but is not a plain number: to go on would remove the
+            # heap setting of the box. The caller leaves the file as it is and says so.
+            raise ValueError('the %s line in the snapshot copy is not a number of megabytes; '
+                             'the file is not changed' % name)
         if hits:
-            heaps[name] = int(hits[-1])
+            heaps[name] = int(hits[-1][1])
     if len(heaps) == len(TAKSERVER_HEAP_VARS):
         totals = _re.findall(r'^# infra-TAK total heap: (\d{1,3})g[ \t]*$', snap_text,
                              flags=_re.MULTILINE)
@@ -121228,7 +121249,9 @@ def _tak_snapshot(label, plog=None):
             # ops #2612: the dump name is in a folder that the TAK account can change, so the
             # console makes the file itself (new, never through a link) and uses that one
             # open file for the write, the size and the read-back. The name is not opened again.
-            _dump_fd, _dump_dir, _dump_name = _tak_tree_create_local(pg_dump_path)
+            # Mode 0600, as the broker writes its dump: the archive holds every row of `cot`.
+            _dump_fd, _dump_dir, _dump_name = _tak_tree_create_local(pg_dump_path, perm=0o600)
+            _dump_kept = False
             try:
                 _p = subprocess.Popen(['runuser', '-u', 'postgres', '--', 'pg_dump',
                                        '--lock-wait-timeout=' + _COT_DUMP_LOCK_WAIT, '-Fc', 'cot'],
@@ -121249,6 +121272,7 @@ def _tak_snapshot(label, plog=None):
                     _p.communicate()
                 _dump_sz = os.fstat(_dump_fd).st_size
                 if r2 is not None and r2.returncode == 0 and _dump_sz > 0:
+                    _dump_kept = True
                     meta['db_dump'] = True
                     meta['db_dump_via'] = 'root'
                     meta['db_dump_bytes'] = _dump_sz
@@ -121277,6 +121301,12 @@ def _tak_snapshot(label, plog=None):
                             plog('  ' + _l)
                     try: os.unlink(_dump_name, dir_fd=_dump_dir)
                     except Exception: pass
+            except BaseException:
+                # pg_dump did not start, or the step stopped: leave no empty or part file.
+                if not _dump_kept:
+                    try: os.unlink(_dump_name, dir_fd=_dump_dir)
+                    except Exception: pass
+                raise
             finally:
                 os.close(_dump_fd)
                 os.close(_dump_dir)
@@ -121553,6 +121583,9 @@ def _tak_rollback(label, plog=None):
         try:
             _heap_live = '/etc/default/takserver'
             _heap_now = (_read_own_or_priv(_heap_live) if _exists_priv(_heap_live) else '') or ''
+            if os.lstat(heap_src).st_size > _TAKSERVER_HEAP_SNAP_MAX:
+                raise ValueError('the snapshot copy is larger than %d KiB; the file is not changed'
+                                 % (_TAKSERVER_HEAP_SNAP_MAX // 1024))
             _heap_new, _heap_n = _takserver_heap_restore_text(_heap_now, _read_priv(heap_src))
             if _heap_new != _heap_now:
                 _write_priv(_heap_live, _heap_new)

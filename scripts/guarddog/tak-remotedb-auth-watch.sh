@@ -88,6 +88,8 @@ while True:
     if not part:
         break
     data += part
+    if len(data) > (8 << 20):
+        stop(src + " is larger than 8 MiB, not copied")
 try:
     os.unlink(dname, dir_fd=dfd)
 except FileNotFoundError:

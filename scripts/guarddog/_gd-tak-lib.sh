@@ -496,8 +496,9 @@ gd_tak_pgrep() {
 # the owner reaches only what the owner reaches already, so a link there gains nothing.
 # The owner is read as numbers from the folder itself (Docker TAK has no `tak` account on the
 # host). The folder's own name is safe to resolve: only root can change a name in /opt.
-# The plain command runs when root owns the folder (no other account can change a name in it)
-# and when the caller is not root. Returns the command's exit code, or 1 when the owner is not
+# The plain command runs when root owns the folder and when the caller is not root. With a
+# root-owned folder (Docker TAK with a root console) the group can still change names in it,
+# so pass only a command that does not follow a link at its last name (`rm -rf` of one name). Returns the command's exit code, or 1 when the owner is not
 # known (the step is then not done; it is never done as root instead).
 # tak-8089-watch.sh does not source this file and holds the same function, word for word.
 GD_TAK_DIR="${GD_TAK_DIR:-/opt/tak}"
