@@ -2865,6 +2865,9 @@ CLOUDTAK_MAX_MAJOR = 14
 # A box that already runs a newer CloudTAK is never downgraded (migrations only go forward): the
 # never-downgrade guards in Update and Deploy (ops #1134, #1334) end with "newer than the version we test".
 # Raise this only after the same tests pass for the next version. tests/test_cloudtak_max_version_ops1523.py
+# 14.21.13 (Dec 25, 2026) is NOT usable: its own lint step fails (oxlint no-base-to-string in
+# api/stateless/routes/marti-mission-logs.ts:15), so the CloudTAK image never builds. Seen on Ubuntu and
+# ARM64 (fresh-install run fi-20261225-221533). Move past 14.21.12 only to a release that builds.
 CLOUDTAK_MAX_VERSION = "14.21.12"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
