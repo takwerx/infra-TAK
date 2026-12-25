@@ -25034,11 +25034,28 @@ _TAKPORTAL_VERIFIED_LOCK = threading.Lock()
 _takportal_verified_attempt = {'ts': 0.0}
 
 
+# ops #2723: raw.githubusercontent.com sometimes answers HTTP 503 "Backend.max_conn reached" (GitHub's
+# own edge is full) for a second or two. Two fresh-install runs on the shared home IP failed the
+# TAK Portal Update button on exactly that, because a new box has no saved copy of the signed file
+# and the fetch tried only once. A short retry on those answers fixes it. A timeout is NOT retried
+# (a slow link would make a page wait 3 x 8 s), and a 404 or a bad file is never retried.
+_TAKPORTAL_VERIFIED_RETRY_CODES = (429, 500, 502, 503, 504)
+_TAKPORTAL_VERIFIED_RETRY_PAUSE = (1.0, 3.0)
+
+
 def _takportal_verified_http(url, limit, timeout=8):
     import urllib.request as _ur
+    import urllib.error as _ue
     req = _ur.Request(url, headers={'User-Agent': 'infra-TAK-takportal-verified'})
-    with _ur.urlopen(req, timeout=timeout) as r:
-        data = r.read(limit + 1)
+    for _pause in _TAKPORTAL_VERIFIED_RETRY_PAUSE + (None,):
+        try:
+            with _ur.urlopen(req, timeout=timeout) as r:
+                data = r.read(limit + 1)
+            break
+        except _ue.HTTPError as e:
+            if _pause is None or e.code not in _TAKPORTAL_VERIFIED_RETRY_CODES:
+                raise
+            time.sleep(_pause)
     if len(data) > limit:
         raise ValueError(f'{url.rsplit("/", 1)[-1]} is larger than {limit} bytes')
     return data
