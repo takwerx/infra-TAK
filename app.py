@@ -100,6 +100,7 @@ from modules import atlas_access as _atlas_access
 from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branch
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
+from modules import custom_modules as _cm   # Marketplace: custom modules from private GitHub repos
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
@@ -8095,7 +8096,9 @@ def _render_notice_bars_inner(settings):
     # relayout() below mirrors this: it only writes the inline body padding on desktop.
     css.append('@media (max-width: 900px){body{padding-top:0!important}'
                '.itk-notice{position:static;height:auto;top:auto;padding:6px 10px;flex-wrap:wrap;'
-               'overflow:visible;font-size:12px;line-height:1.3;text-align:left;justify-content:flex-start}}')
+               'overflow:visible;font-size:12px;line-height:1.3;text-align:left;justify-content:flex-start}'
+               # the 15px dismiss x is a 40px target on phones; the negative margin keeps the bar's height
+               '.itk-notice-x{min-width:40px;min-height:40px;margin:-10px -8px -10px 0;font-size:20px!important}}')
     script = (
         '<script>(function(){'
         'var bars=[].slice.call(document.querySelectorAll(".itk-notice"));'
@@ -12651,6 +12654,578 @@ def marketplace_page():
     r = make_response(resp)
     r.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
     return r
+
+# ── Marketplace → Custom modules (private GitHub repository + token) ─────────────────
+# modules/custom_modules.py holds the rules (URL, token, manifest v1, the Caddy block); the
+# broker op `custom_module` does the root steps as small jobs (create_user, install as the
+# module user, write_unit, service, remove). Root never runs the module's code.
+# The token stays in this process: it goes to GitHub in an HTTP header and to git through
+# GIT_CONFIG_* env, never to the module (it gets `git archive` output, no .git). It is saved
+# (.config/custom_module_tokens.json, 0600) only when the operator ticks "Remember the token",
+# which is off by default. It is never returned by an API, never logged.
+# Every install and update installs ONE commit, the one the operator was shown and confirmed.
+_CM_LOCK = threading.Lock()
+_CM_JOB = {}           # the current/last job: in memory, shown on the page
+
+
+def _cm_paths():
+    return (os.path.join(CONFIG_DIR, _cm.REGISTRY_NAME), os.path.join(CONFIG_DIR, _cm.TOKENS_NAME),
+            os.path.join(CONFIG_DIR, _cm.LOGINS_NAME), os.path.join(CONFIG_DIR, _cm.STATE_DIR_NAME))
+
+
+def _cm_load():
+    reg, tok, _l, _s = _cm_paths()
+    return _cm.load_json(reg, {}), _cm.load_json(tok, {})
+
+
+def _cm_logins():
+    return _cm.load_json(_cm_paths()[2], {})
+
+
+def _cm_save_registry(registry):
+    _cm.save_json_private(_cm_paths()[0], registry)
+
+
+def _cm_save_tokens(tokens):
+    _cm.save_json_private(_cm_paths()[1], tokens)
+
+
+def _cm_save_logins(logins):
+    _cm.save_json_private(_cm_paths()[2], logins)
+
+
+def _cm_git():
+    """The real git, never a broker shim: the download runs as the console user, by design."""
+    return shutil.which('git', path='/usr/bin:/bin:/usr/local/bin')
+
+
+def _cm_broker(action, mod_id, timeout=180, **fields):
+    """One custom_module job. Returns the broker's answer; raises CustomModuleError on a refusal."""
+    req = {'op': 'custom_module', 'action': action, 'id': mod_id}
+    req.update(fields)
+    try:
+        resp = _broker_request(req, timeout=timeout)
+    except Exception as e:
+        raise _cm.CustomModuleError(f'The privileged broker did not answer ({type(e).__name__}).')
+    if not isinstance(resp, dict) or not resp.get('ok'):
+        raise _cm.CustomModuleError(str((resp or {}).get('error') or f'{action} failed')[:400])
+    return resp
+
+
+def _cm_listening_ports():
+    """{port: 'another program'} for every TCP port something listens on now."""
+    out = {}
+    for name in ('tcp', 'tcp6'):
+        try:
+            with open(f'/proc/net/{name}') as f:
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            cols = row.split()
+            if len(cols) > 3 and cols[3] == '0A':
+                try:
+                    out[int(cols[1].rsplit(':', 1)[1], 16)] = 'another program on this server'
+                except ValueError:
+                    pass
+    return out
+
+
+def _cm_placement(manifest, registry, settings):
+    """Check port and subdomain against this box; returns the public host ('' without an FQDN)."""
+    own = registry.get(manifest['id']) or {}
+    taken_ports = dict(_cm_listening_ports())
+    try:
+        taken_ports.update({p: who for p, who in _caddy_reserved_ports(settings).items()})
+    except Exception:
+        pass
+    taken_hosts = {}
+    try:
+        taken_hosts = {h: k for k, h in _get_all_service_domains(settings).items() if h}
+    except Exception:
+        pass
+    for k, e in registry.items():
+        if k == manifest['id']:
+            continue
+        if isinstance(e.get('port'), int):
+            taken_ports[e['port']] = f'custom module {k}'
+        h = _cm.host_for(e.get('subdomain') or '', settings.get('fqdn'))
+        if h:
+            taken_hosts[h] = f'custom module {k}'
+    labels = {v.split('.')[0] for v in SERVICE_DOMAIN_DEFAULTS.values()} | set(SERVICE_DOMAIN_DEFAULTS)
+    return _cm.check_placement(manifest, taken_ports, taken_hosts, labels, settings.get('fqdn'),
+                               own_id=own.get('id'), own_port=own.get('port'),
+                               own_host=_cm.host_for(own.get('subdomain') or '', settings.get('fqdn')))
+
+
+def _cm_summary(manifest, host):
+    """What will be set up, as the page shows it before install and before every update."""
+    return {'id': manifest['id'], 'name': manifest['name'], 'description': manifest['description'],
+            'user': _cm.user_for(manifest['id']), 'folder': _cm.module_dir(manifest['id']),
+            'install': manifest['install'], 'install_args': manifest['install_args'],
+            'service': ' '.join([f"{_cm.module_dir(manifest['id'])}/src/{manifest['exec'][0]}"]
+                                + manifest['exec'][1:]),
+            'env': sorted(manifest['env']), 'port': manifest['port'],
+            'address': f'127.0.0.1:{manifest["port"]}',
+            'url': _pub_url(host) if host else '', 'subdomain': manifest['subdomain'],
+            'private_lan': manifest['private_lan']}
+
+
+def _cm_preview(owner, repo, ref, token):
+    """Ask GitHub which commit `ref` is now, and read that commit's manifest. Nothing is
+    downloaded or installed here."""
+    info = _cm.github_repo_info(owner, repo, token)
+    ref = ref or info['default_branch']
+    if not ref:
+        raise _cm.CustomModuleError('GitHub did not say which branch is the default. Enter one.')
+    commit = _cm.github_commit(owner, repo, ref, token)
+    manifest = _cm.parse_manifest_text(_cm.github_manifest(owner, repo, commit['sha'], token))
+    return info, ref, commit, manifest
+
+
+def _cm_busy():
+    return 'A custom module job is already running. Wait for it to finish.' if _CM_JOB.get('running') else ''
+
+
+def _cm_job_start(action, mod_id):
+    _CM_JOB.clear()
+    _CM_JOB.update({'id': secrets.token_hex(6), 'action': action, 'mod': mod_id, 'running': True,
+                    'ok': False, 'error': '', 'steps': [], 'started': time.time()})
+
+
+def _cm_step(text):
+    _CM_JOB.setdefault('steps', []).append(text)
+    print(f"[custom-module] {_CM_JOB.get('mod')}: {text}", flush=True)
+
+
+def _cm_job_end(ok, error=''):
+    _CM_JOB.update({'running': False, 'ok': bool(ok), 'error': error, 'ended': time.time()})
+
+
+def _cm_has_login(mod_id):
+    return bool(_cm.LOGIN_HASH_RE.fullmatch((_cm_logins().get(mod_id) or {}).get('hash') or ''))
+
+
+def _cm_new_login(mod_id):
+    """A new Caddy login in front of a module. Only its hash is kept; the password is in the
+    return value, for the ONE response that made it (install or New login), and nowhere else.
+    Returns {'user', 'password'} or {} when caddy hash-password failed."""
+    password = secrets.token_urlsafe(18)
+    hashed = _caddy_hash_password(password)
+    if not _cm.LOGIN_HASH_RE.fullmatch(hashed or ''):
+        return {}
+    with _CM_LOCK:
+        logins = _cm_logins()
+        logins[mod_id] = {'user': _cm.LOGIN_USER, 'hash': hashed, 'created': int(time.time())}
+        _cm_save_logins(logins)
+    return {'user': _cm.LOGIN_USER, 'password': password}
+
+
+def _cm_caddy_site_lines(settings):
+    """Site blocks for the installed custom modules (generate_caddyfile). Never raises."""
+    try:
+        registry, _t = _cm_load()
+        logins = _cm_logins()
+        out = []
+        for k, e in sorted(registry.items()):
+            if e.get('installed') and _cm.ID_RE.fullmatch(k) \
+                    and _cm.SUBDOMAIN_RE.fullmatch(e.get('subdomain') or ''):
+                host = _cm.host_for(e.get('subdomain') or '', settings.get('fqdn'))
+                out += _cm.caddy_lines(e, host, logins.get(k))
+        return out
+    except Exception as ex:
+        print(f'[custom-module] Caddy lines skipped: {ex}', flush=True)
+        return []
+
+
+def _cm_publish():
+    """Rewrite the Caddyfile (the module routes are part of it) and reload Caddy."""
+    settings = load_settings()
+    if not (settings.get('fqdn') or '').strip():
+        return False, 'no domain is set on the Caddy page, so the module is not published yet'
+    generate_caddyfile(settings)
+    ok, detail = _caddy_reload_checked(restart_on_error=False)
+    return ok, detail
+
+
+def _cm_install_job(entry, token, sha, remember):
+    """Download one commit, then the root jobs, then the route. Runs in a thread."""
+    mod_id = entry['id']
+    _r, _t, _l, state = _cm_paths()
+    job_dir = os.path.join(state, mod_id)
+    bare = os.path.join(job_dir, 'repo.git')
+    tar = os.path.join(job_dir, _cm.TAR_NAME)
+    try:
+        os.makedirs(job_dir, mode=0o700, exist_ok=True)
+        os.chmod(job_dir, 0o700)
+        shutil.rmtree(bare, ignore_errors=True)
+        git = _cm_git()
+        if not git:
+            raise _cm.CustomModuleError('git is not installed on this server.')
+        _cm_step(f"Downloading {entry['owner']}/{entry['repo']} at commit {sha[:12]}")
+        for argv in _cm.fetch_argvs(git, entry['repo_url'], bare, sha):
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=900,
+                               env=_cm.git_env(token), cwd=job_dir)
+            if r.returncode != 0:
+                raise _cm.CustomModuleError('The download failed (git): ' + _cm.redact(
+                    (r.stderr or r.stdout or '').strip(), [token])[-400:])
+        got = subprocess.run([git, '-C', bare, 'rev-parse', '--verify', '-q', sha + '^{commit}'],
+                             capture_output=True, text=True, timeout=30, env=_cm.git_env('')).stdout.strip()
+        if got != sha:
+            raise _cm.CustomModuleError(f'GitHub did not send commit {sha[:12]}.')
+        r = subprocess.run(_cm.show_argv(git, bare, sha, _cm.MANIFEST_NAME), capture_output=True,
+                           text=True, timeout=30, env=_cm.git_env(''))
+        manifest = _cm.parse_manifest_text(r.stdout if r.returncode == 0 else None)
+        if manifest['id'] != mod_id:
+            raise _cm.CustomModuleError(f'This commit says it is module "{manifest["id"]}", not "{mod_id}".')
+        with _CM_LOCK:
+            registry, _tok = _cm_load()
+        host = _cm_placement(manifest, registry, load_settings())
+        try:
+            os.unlink(tar)
+        except FileNotFoundError:
+            pass
+        r = subprocess.run(_cm.archive_argv(git, bare, sha, tar), capture_output=True, text=True,
+                           timeout=600, env=_cm.git_env(''))
+        shutil.rmtree(bare, ignore_errors=True)
+        if r.returncode != 0:
+            raise _cm.CustomModuleError('Could not pack the download: ' + (r.stderr or '').strip()[-300:])
+        os.chmod(tar, 0o600)
+        if remember:
+            with _CM_LOCK:
+                _reg, tokens = _cm_load()
+                tokens[mod_id] = token
+                _cm_save_tokens(tokens)
+        user = _cm.user_for(mod_id)
+        _cm_step(f'Creating the module user {user} and {_cm.module_dir(mod_id)}')
+        _cm_broker('create_user', mod_id)
+        _cm_step(f"Running {manifest['install']} as {user} (not root)")
+        _cm_broker('install', mod_id, timeout=_cm_install_timeout(),
+                   install=manifest['install'], install_args=manifest['install_args'],
+                   private_lan=manifest['private_lan'])
+        _cm_step(f"Writing and starting {_cm.unit_for(mod_id)} on 127.0.0.1:{manifest['port']}")
+        res = _cm_broker('write_unit', mod_id, timeout=300, exec=manifest['exec'],
+                         env=manifest['env'], port=manifest['port'],
+                         private_lan=manifest['private_lan'])
+        if not res.get('listening'):
+            _cm_step(f"Note: nothing listens on 127.0.0.1:{manifest['port']} yet; check the log below")
+        if not _cm_has_login(mod_id):
+            _cm_step('Note: there is no login (caddy hash-password failed); the route answers 503 '
+                     'until you press New login')
+        with _CM_LOCK:
+            registry, _tok = _cm_load()
+            e = dict(registry.get(mod_id) or {})
+            e.update({k: entry[k] for k in ('repo_url', 'owner', 'repo', 'ref')})
+            e.update({'id': mod_id, 'name': manifest['name'], 'description': manifest['description'],
+                      'install': manifest['install'], 'install_args': manifest['install_args'],
+                      'exec': manifest['exec'], 'env': manifest['env'], 'port': manifest['port'],
+                      'subdomain': manifest['subdomain'], 'private_lan': manifest['private_lan'],
+                      'commit': sha, 'installed': True,
+                      'installed_at': int(time.time()), 'last_result': 'ok'})
+            registry[mod_id] = e
+            _cm_save_registry(registry)
+        _cm_step(f"Adding the Caddy route {host or '(no domain set)'} behind a login")
+        ok, detail = _cm_publish()
+        if not ok:
+            _cm_step(f'Note: the route is not live yet: {detail}')
+        try:
+            os.unlink(tar)
+        except FileNotFoundError:
+            pass
+        try:
+            audit('custom-module:install', f'{mod_id} {sha}')
+        except Exception:
+            pass
+        _cm_step('Done')
+        _cm_job_end(True)
+    except Exception as ex:
+        shutil.rmtree(bare, ignore_errors=True)
+        msg = str(ex) if isinstance(ex, _cm.CustomModuleError) else f'{type(ex).__name__}: {ex}'
+        msg = _cm.redact(msg, [token])[:500]
+        print(f'[custom-module] install of {mod_id} failed: {msg}', flush=True)
+        with _CM_LOCK:
+            registry, _tok = _cm_load()
+            if mod_id in registry:
+                registry[mod_id]['last_result'] = 'install failed'
+                _cm_save_registry(registry)
+        _cm_job_end(False, msg)
+
+
+def _cm_install_timeout():
+    return 1800 + 300
+
+
+def _cm_remove_job(mod_id):
+    try:
+        _cm_step(f'Stopping and deleting {_cm.unit_for(mod_id)}, {_cm.module_dir(mod_id)} '
+                 f'and the user {_cm.user_for(mod_id)}')
+        _cm_broker('remove', mod_id, timeout=900)
+        with _CM_LOCK:
+            registry, tokens = _cm_load()
+            registry.pop(mod_id, None)
+            _cm_save_registry(registry)
+            if tokens.pop(mod_id, None) is not None:
+                _cm_save_tokens(tokens)
+            logins = _cm_logins()
+            if logins.pop(mod_id, None) is not None:
+                _cm_save_logins(logins)
+            shutil.rmtree(os.path.join(_cm_paths()[3], mod_id), ignore_errors=True)
+        _cm_step('Removing the Caddy route')
+        ok, detail = _cm_publish()
+        if not ok:
+            _cm_step(f'Note: {detail}')
+        try:
+            audit('custom-module:remove', mod_id)
+        except Exception:
+            pass
+        _cm_step('Done')
+        _cm_job_end(True)
+    except Exception as ex:
+        msg = str(ex) if isinstance(ex, _cm.CustomModuleError) else f'{type(ex).__name__}: {ex}'
+        _cm_job_end(False, msg[:500])
+
+
+def _cm_job_view():
+    if not _CM_JOB:
+        return None
+    mod_id = _CM_JOB.get('mod') or ''
+    log = ''
+    if _cm.ID_RE.fullmatch(mod_id):
+        try:
+            text = _read_priv(_cm.log_for(mod_id))
+        except Exception:
+            text = ''
+        log = _cm.redact(_cm.log_tail(text, f"==> [infra-TAK] {_CM_JOB.get('action')} {mod_id}"))
+    return {k: _CM_JOB.get(k) for k in ('mod', 'action', 'running', 'ok', 'error', 'steps')} | {'log': log}
+
+
+def _cm_public_entry(e, tokens, logins, settings):
+    """A module as the list shows it. Never a token and never a login password."""
+    login = logins.get(e.get('id')) or {}
+    host = _cm.host_for(e.get('subdomain') or '', settings.get('fqdn'))
+    return {k: e.get(k) for k in ('id', 'name', 'description', 'repo_url', 'ref', 'commit', 'port',
+                                  'installed', 'last_result', 'installed_at', 'private_lan')} | {
+        'token_saved': bool(tokens.get(e.get('id'))), 'url': _pub_url(host) if host else '',
+        'user': _cm.user_for(e.get('id') or ''), 'folder': _cm.module_dir(e.get('id') or ''),
+        'login_user': login.get('user') or '',
+        'has_login': bool(_cm.LOGIN_HASH_RE.fullmatch(login.get('hash') or ''))}
+
+
+def _cm_entry_for(owner, repo, url, ref):
+    return {'repo_url': url, 'owner': owner, 'repo': repo, 'ref': ref}
+
+
+@app.route('/api/marketplace/custom-modules', methods=['GET'])
+@login_required
+def custom_modules_list_api():
+    registry, tokens = _cm_load()
+    logins, settings = _cm_logins(), load_settings()
+    return jsonify({'success': True,
+                    'modules': [_cm_public_entry(e, tokens, logins, settings)
+                                for _k, e in sorted(registry.items())],
+                    'job': _cm_job_view()})
+
+
+@app.route('/api/marketplace/custom-modules/check', methods=['POST'])
+@login_required
+def custom_modules_check_api():
+    """Step 1: which commit would be installed, and what it would set up. Changes nothing."""
+    data = request.get_json(silent=True) or {}
+    try:
+        owner, repo, url = _cm.parse_repo_url(data.get('repo_url'))
+        ref = _cm.check_ref(data.get('ref'))
+        token = _cm.check_token(data.get('token'))
+        _info, ref, commit, manifest = _cm_preview(owner, repo, ref, token)
+        registry, _tok = _cm_load()
+        have = registry.get(manifest['id'])
+        if have and have.get('repo_url') != url:
+            raise _cm.CustomModuleError(f'A custom module "{manifest["id"]}" from {have.get("repo_url")} '
+                                        'is already installed. Remove it first.')
+        if have:
+            raise _cm.CustomModuleError(f'"{manifest["id"]}" is already installed: use its Check for update.')
+        host = _cm_placement(manifest, registry, load_settings())
+    except _cm.CustomModuleError as e:
+        return jsonify({'success': False, 'error': _cm.redact(str(e))}), 400
+    return jsonify({'success': True, 'repo_url': url, 'ref': ref, 'commit': commit,
+                    'module': _cm_summary(manifest, host)})
+
+
+@app.route('/api/marketplace/custom-modules', methods=['POST'])
+@login_required
+def custom_modules_add_api():
+    """Step 2: install exactly the commit the operator was shown."""
+    data = request.get_json(silent=True) or {}
+    _denied = _require_admin_password(data)
+    if _denied:
+        return _denied
+    try:
+        owner, repo, url = _cm.parse_repo_url(data.get('repo_url'))
+        ref = _cm.check_ref(data.get('ref'))
+        token = _cm.check_token(data.get('token'))
+        sha = _cm.check_commit(data.get('commit'))
+        mod_id = _cm.check_id(data.get('id'))
+    except _cm.CustomModuleError as e:
+        return jsonify({'success': False, 'error': _cm.redact(str(e))}), 400
+    with _CM_LOCK:
+        busy = _cm_busy()
+        if busy:
+            return jsonify({'success': False, 'error': busy}), 409
+        registry, _tok = _cm_load()
+        if mod_id in registry:
+            return jsonify({'success': False, 'error': f'"{mod_id}" is already installed.'}), 409
+        _cm_job_start('install', mod_id)
+    # The login is made here, so its password goes out in THIS response only (never in a list).
+    login = _cm_new_login(mod_id)
+    entry = dict(_cm_entry_for(owner, repo, url, ref), id=mod_id)
+    threading.Thread(target=_cm_install_job, args=(entry, token, sha, data.get('remember_token') is True),
+                     daemon=True, name=f'custom-module-{mod_id}').start()
+    resp = jsonify({'success': True, 'message': f'Installing {owner}/{repo} at {sha[:12]}.',
+                    'login': login})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+def _cm_installed(mod_id):
+    if not isinstance(mod_id, str) or not _cm.ID_RE.fullmatch(mod_id):
+        return None
+    return _cm_load()[0].get(mod_id)
+
+
+@app.route('/api/marketplace/custom-modules/<mod_id>/check-update', methods=['POST'])
+@login_required
+def custom_modules_check_update_api(mod_id):
+    """Which commit the module's branch points at now, beside the installed one. Changes nothing."""
+    data = request.get_json(silent=True) or {}
+    entry = _cm_installed(mod_id)
+    if not entry:
+        return jsonify({'success': False, 'error': 'No such custom module.'}), 404
+    try:
+        token = _cm.check_token(data.get('token') or _cm_load()[1].get(mod_id))
+    except _cm.CustomModuleError:
+        return jsonify({'success': False, 'error': 'No token is saved for this module: enter one.',
+                        'need_token': True}), 400
+    try:
+        _info, ref, commit, manifest = _cm_preview(entry['owner'], entry['repo'], entry.get('ref') or '', token)
+        if manifest['id'] != mod_id:
+            raise _cm.CustomModuleError(f'The repository now says it is module "{manifest["id"]}".')
+        host = _cm_placement(manifest, _cm_load()[0], load_settings())
+    except _cm.CustomModuleError as e:
+        return jsonify({'success': False, 'error': _cm.redact(str(e), [token])}), 400
+    return jsonify({'success': True, 'repo_url': entry['repo_url'], 'ref': ref, 'commit': commit,
+                    'installed_commit': entry.get('commit') or '', 'same': commit['sha'] == entry.get('commit'),
+                    'module': _cm_summary(manifest, host)})
+
+
+@app.route('/api/marketplace/custom-modules/<mod_id>/update', methods=['POST'])
+@login_required
+def custom_modules_update_api(mod_id):
+    """Install the commit the operator was shown by Check for update."""
+    data = request.get_json(silent=True) or {}
+    _denied = _require_admin_password(data)
+    if _denied:
+        return _denied
+    entry = _cm_installed(mod_id)
+    if not entry:
+        return jsonify({'success': False, 'error': 'No such custom module.'}), 404
+    try:
+        sha = _cm.check_commit(data.get('commit'))
+        token = _cm.check_token(data.get('token') or _cm_load()[1].get(mod_id))
+    except _cm.CustomModuleError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    with _CM_LOCK:
+        busy = _cm_busy()
+        if busy:
+            return jsonify({'success': False, 'error': busy}), 409
+        _cm_job_start('install', mod_id)
+    remember = data.get('remember_token') is True or bool(_cm_load()[1].get(mod_id))
+    threading.Thread(target=_cm_install_job, args=(dict(entry), token, sha, remember),
+                     daemon=True, name=f'custom-module-{mod_id}').start()
+    return jsonify({'success': True, 'message': f'Updating {mod_id} to {sha[:12]}.'})
+
+
+@app.route('/api/marketplace/custom-modules/<mod_id>/remove', methods=['POST'])
+@login_required
+def custom_modules_remove_api(mod_id):
+    """Stop and delete the service, the route, the folder and the module user."""
+    data = request.get_json(silent=True) or {}
+    _denied = _require_admin_password(data)
+    if _denied:
+        return _denied
+    if not _cm_installed(mod_id):
+        return jsonify({'success': False, 'error': 'No such custom module.'}), 404
+    with _CM_LOCK:
+        busy = _cm_busy()
+        if busy:
+            return jsonify({'success': False, 'error': busy}), 409
+        _cm_job_start('remove', mod_id)
+    threading.Thread(target=_cm_remove_job, args=(mod_id,), daemon=True,
+                     name=f'custom-module-rm-{mod_id}').start()
+    return jsonify({'success': True, 'message': f'Removing {mod_id}.'})
+
+
+@app.route('/api/marketplace/custom-modules/<mod_id>/service', methods=['POST'])
+@login_required
+def custom_modules_service_api(mod_id):
+    """Start, stop or restart the module's service."""
+    data = request.get_json(silent=True) or {}
+    _denied = _require_admin_password(data)
+    if _denied:
+        return _denied
+    if not _cm_installed(mod_id):
+        return jsonify({'success': False, 'error': 'No such custom module.'}), 404
+    verb = data.get('verb')
+    if verb not in ('start', 'stop', 'restart'):
+        return jsonify({'success': False, 'error': 'verb must be start, stop or restart'}), 400
+    try:
+        res = _cm_broker('service', mod_id, verb=verb)
+    except _cm.CustomModuleError as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+    return jsonify({'success': True, 'active': bool(res.get('active'))})
+
+
+@app.route('/api/marketplace/custom-modules/<mod_id>/login', methods=['POST'])
+@login_required
+def custom_modules_login_api(mod_id):
+    """A new password for the login in front of the module (shown once on the page)."""
+    data = request.get_json(silent=True) or {}
+    _denied = _require_admin_password(data)
+    if _denied:
+        return _denied
+    if not _cm_installed(mod_id):
+        return jsonify({'success': False, 'error': 'No such custom module.'}), 404
+    login = _cm_new_login(mod_id)
+    if not login:
+        return jsonify({'success': False, 'error': 'caddy hash-password failed; the login is unchanged.'}), 500
+    ok, detail = _cm_publish()
+    resp = jsonify({'success': True, 'message': 'New login made.' + ('' if ok else f' {detail}'),
+                    'login': login})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@app.route('/api/marketplace/custom-modules/<mod_id>/forget-token', methods=['POST'])
+@login_required
+def custom_modules_forget_token_api(mod_id):
+    """Delete the saved token (updates will then ask for one)."""
+    data = request.get_json(silent=True) or {}
+    _denied = _require_admin_password(data)
+    if _denied:
+        return _denied
+    with _CM_LOCK:
+        _registry, tokens = _cm_load()
+        if tokens.pop(mod_id, None) is not None:
+            _cm_save_tokens(tokens)
+    return jsonify({'success': True})
+
+
+@app.route('/marketplace/custom-module-guide.md')
+@login_required
+def custom_module_guide_download():
+    """The packaging guide a module author hands to their coding agent (docs/INFRATAK-MODULE-AGENT-GUIDE.md)."""
+    return send_from_directory(os.path.join(BASE_DIR, 'docs'), 'INFRATAK-MODULE-AGENT-GUIDE.md',
+                               as_attachment=True, mimetype='text/markdown',
+                               download_name='INFRATAK-MODULE-AGENT-GUIDE.md')
+
 
 @app.route('/customization')
 @login_required
@@ -41404,16 +41979,17 @@ def _fedhub_backup_link_safe(cfg, fh_dir, ts, sources):
 
 def _fedhub_der_cmd(ak_host, port, s, listing=False):
     """Shell text that saves the Authentik TLS certificate as keycloak.der (the hub's OAuth
-    trust). `s` is 'sudo ' for the old form; '' gives the link-safe form (ops #2610): run as
+    trust). `s` is 'sudo ' for the old form (its chowns carry -h, ops #2553); '' gives the
+    link-safe form (ops #2610): run as
     `tak` in /opt/tak/certs, written to a new name and moved into place, so a link at
     keycloak.der is replaced, not followed. The caller makes and owns the folder first."""
     fetch = (f'echo | openssl s_client -connect {ak_host}:{port} -servername {ak_host} 2>/dev/null '
              f'| openssl x509 -outform DER -out ')
     if s:
         return (f'{s}mkdir -p /opt/tak/certs && '
-                f'{s}chown tak:tak /opt/tak/certs && '
+                f'{s}chown -h tak:tak /opt/tak/certs && '
                 f'{fetch}/opt/tak/certs/keycloak.der 2>/dev/null && '
-                f'chown tak:tak /opt/tak/certs/keycloak.der && '
+                f'chown -h tak:tak /opt/tak/certs/keycloak.der && '
                 f'chmod 644 /opt/tak/certs/keycloak.der'
                 + (' && ls -la /opt/tak/certs/keycloak.der' if listing else ''))
     return _fedhub_as_tak(
@@ -41427,7 +42003,8 @@ def _fedhub_write_der(cfg, ak_host, port, listing=False):
     /opt/tak/certs and gives it to `tak`, then `tak` writes the file. Returns (ok, output)."""
     if not _fedhub_link_safe(cfg):
         return _module_run(cfg, _fedhub_der_cmd(ak_host, port, 'sudo ', listing), timeout=30)
-    for argv in (['mkdir', '-p', '/opt/tak/certs'], ['chown', 'tak:tak', '/opt/tak/certs']):
+    # ops #2553: -h, so a link at the folder name is re-owned, never followed.
+    for argv in (['mkdir', '-p', '/opt/tak/certs'], ['chown', '-h', 'tak:tak', '/opt/tak/certs']):
         ok, out = _fedhub_root_run(cfg, argv, timeout=30)
         if not ok:
             return ok, out
@@ -52429,6 +53006,9 @@ def generate_caddyfile(settings=None):
         lines.append(f"}}")
         lines.append("")
         _emit_alias_redirect(_get_service_alias(settings, 'nodered'), nodered_host)
+
+    # Marketplace custom modules: one site each, built from validated fields, behind a login.
+    lines += _cm_caddy_site_lines(settings)
 
     tak = modules.get('takserver', {})
     if tak.get('installed'):
