@@ -262,18 +262,14 @@ KNOWN_APP_STEPS = {
     ('_fedhub_run_remote_package_install', 'chown tak:tak /opt/tak/certs/keycloak.der'): REMOTE,
     ('_fedhub_run_remote_package_install', 'mkdir -p /opt/tak/certs'): REMOTE,
     ('_fedhub_run_remote_package_install',
-     'sudo mkdir -p /opt/tak/certs && sudo chown tak:tak /opt/tak/certs && echo | openssl s_client '
-     '-connect {}:{} -servername {} 2>/dev/null | openssl x509 -outform DER -out '
-     '/opt/tak/certs/keycloak.der 2>/dev/null && chown tak:tak /opt/tak/certs/keycloak.der && '
-     'chmod 644 /opt/tak/certs/keycloak.der'): REMOTE,
-    ('_fedhub_run_remote_package_install',
      'sudo mkdir -p /opt/tak/federation-hub/policies && if [ -z "$(ls /opt/tak/federation-hub/policies '
      '2>/dev/null)" ]; then sudo touch /opt/tak/federation-hub/policies/fedhub-install-placeholder; fi'): REMOTE,
-    ('fedhub_enable_authentik_api',
-     'sudo mkdir -p /opt/tak/certs && sudo chown tak:tak /opt/tak/certs && echo | openssl s_client '
-     '-connect {}:{} -servername {} 2>/dev/null | openssl x509 -outform DER -out '
-     '/opt/tak/certs/keycloak.der 2>/dev/null && chown tak:tak /opt/tak/certs/keycloak.der && '
-     'chmod 644 /opt/tak/certs/keycloak.der && ls -la /opt/tak/certs/keycloak.der'): REMOTE,
+    ('_fedhub_der_cmd',
+     '{}mkdir -p /opt/tak/certs && {}chown tak:tak /opt/tak/certs && {}/opt/tak/certs/keycloak.der '
+     '2>/dev/null && chown tak:tak /opt/tak/certs/keycloak.der && '
+     'chmod 644 /opt/tak/certs/keycloak.der'): REMOTE,
+    ('_fedhub_write_der', 'chown tak:tak /opt/tak/certs'): REMOTE,
+    ('_fedhub_write_der', 'mkdir -p /opt/tak/certs'): REMOTE,
 
     ('_tak_rollback', 'chmod -R g+rwX /opt/tak/certs/files'): NEXT,
     ('_tak_rollback', 'chmod 640 /opt/tak/UserAuthenticationFile.xml'): NEXT,
