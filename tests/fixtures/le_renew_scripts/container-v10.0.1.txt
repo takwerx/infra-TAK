@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+TAK_DOMAIN="tak.example.com"
+CERT_CRT="/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/tak.example.com/tak.example.com.crt"
+CERT_KEY="/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/tak.example.com/tak.example.com.key"
+P12=/opt/tak/certs/files/takserver-le.p12
+JKS=/opt/tak/certs/files/takserver-le.jks
+LOG=/var/log/takserver-cert-renewal.log
+log(){ echo "[$(date -Is)] $*" | tee -a "$LOG"; }
+[ -f "$CERT_CRT" ] && [ -f "$CERT_KEY" ] || { log "ERROR: Caddy cert files not found for $TAK_DOMAIN"; exit 1; }
+CADDY_FP=$(openssl x509 -in "$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
+TAK_FP=$(docker exec takserver keytool -list -rfc -keystore "$JKS" -storepass atakatak 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)
+[ -n "$TAK_FP" ] && [ "$TAK_FP" = "$CADDY_FP" ] && { log "TAK keystore already current."; exit 0; }
+log "Refreshing TAK keystore from Caddy's current cert..."
+openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$P12" -name "$TAK_DOMAIN" -password pass:atakatak
+docker exec takserver bash -c "cd /opt/tak/certs/files && rm -f takserver-le.jks && keytool -importkeystore -srcstorepass atakatak -deststorepass atakatak -destkeystore takserver-le.jks -srckeystore takserver-le.p12 -srcstoretype pkcs12 -noprompt"
+chown 1000:1000 "$JKS" "$P12" 2>/dev/null || true
+docker restart takserver
+log "TAK keystore refreshed and container restarted."

@@ -85,9 +85,12 @@ class Handler(BaseHTTPRequestHandler):
         eng = self.server.engine
         path = self.path.split('?', 1)[0]
         if path == '/health':
-            # test_video: this engine can publish its own test picture (ops #2287). An engine
-            # without the key is an old image; the console rebuilds it once at start.
+            # test_video: this engine can publish its own test picture (ops #2287).
+            # video_login: it publishes through the local relay, so the login is not in an ffmpeg
+            # argument (ops #2332). An engine without a key is an old image; the console rebuilds
+            # it once at start.
             return self._send(200, {'ok': True, 'version': eng.cfg['version'], 'test_video': True,
+                                    'video_login': 'relay',
                                     'state': eng.run.state if eng.run else 'idle'})
         if path == '/status':
             return self._send(200, eng.status())
