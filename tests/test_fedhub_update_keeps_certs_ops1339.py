@@ -197,6 +197,7 @@ class Update(base.Hub):
             '_get_authentik_env_value': lambda s, k: None,
             '_caddy_regenerate_if_fqdn': lambda: None,
         }
+        ns.update(getattr(self, 'extra_ns', None) or {})   # ops #2610: a test can stand in for a helper
         from _vendor_ns import load_vendor_helpers     # ops #1872: the MongoDB key is fingerprint-checked by a shared helper
         load_vendor_helpers(ns)
         for seg in _assigns('_FEDHUB_SUDO_REFUSED_RE', '_FEDHUB_KEEP_UPDATE_BACKUPS', '_FEDHUB_VENDOR_MASK_RE'):
@@ -205,6 +206,8 @@ class Update(base.Hub):
             if n != '_fedhub_run_remote_package_install':
                 exec(f, ns)
         merge_tak59(ns)          # 10.5.0 T1/T2 helpers
+        from _fedhub_ns import load_fedhub_tree_helpers   # ops #2610: the step helpers of the hub functions
+        load_fedhub_tree_helpers(ns, replace={'/opt/tak': str(self.opt)})
         exec(src, ns)
         self.status.update({'running': True, 'complete': False, 'error': False})
         ns['_fedhub_run_remote_package_install'](self.log, self.status, phase_label=phase)

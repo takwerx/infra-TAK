@@ -40514,16 +40514,8 @@ def fedhub_enable_authentik_api():
     # Use the same Authentik host for cert generation and OIDC URLs (consistency prevents domain mismatch)
     ak_host = _get_authentik_host(settings) or f'authentik.{fqdn}'
     ak_public = f'https://{_pub_hostport(ak_host)}'
-    der_cmd = (
-        f'sudo mkdir -p /opt/tak/certs && '
-        f'sudo chown tak:tak /opt/tak/certs && '
-        f'echo | openssl s_client -connect {ak_host}:{_caddy_https_port(settings)} -servername {ak_host} 2>/dev/null '
-        f'| openssl x509 -outform DER -out /opt/tak/certs/keycloak.der 2>/dev/null && '
-        f'chown tak:tak /opt/tak/certs/keycloak.der && '
-        f'chmod 644 /opt/tak/certs/keycloak.der && '
-        f'ls -la /opt/tak/certs/keycloak.der'
-    )
-    ok_der, out_der = _module_run(cfg, der_cmd, timeout=30)
+    # ops #2610: link-safe form on a hub host (see _fedhub_write_der)
+    ok_der, out_der = _fedhub_write_der(cfg, ak_host, _caddy_https_port(settings), listing=True)
     if ok_der:
         steps.append(f'  ✓ keycloak.der generated from {ak_host}')
     else:
@@ -40535,31 +40527,9 @@ def fedhub_enable_authentik_api():
     token_endpoint_url = f'{ak_public}/application/o/token/'
 
     if client_id and client_secret:
-        patch_cmd = (
-            f'cd {fh_dir}/configs && '
-            # Normalize known OAuth keys first (including malformed "key : value" variants)
-            f'sudo sed -i -E "/^keycloak(Auth|Token)Endpoint[[:space:]]*:/d; /^keycloak(Access|Refresh)TokenName[[:space:]]*:/d" federation-hub-ui.yml && '
-            f'sudo sed -i "s/^allowOauth:.*/allowOauth: true/" federation-hub-ui.yml && '
-            f'sudo sed -i "s|^keycloakServerName:.*|keycloakServerName: {ak_public}|" federation-hub-ui.yml && '
-            f'sudo sed -i "s|^keycloakClientId:.*|keycloakClientId: {shlex.quote(client_id)}|" federation-hub-ui.yml && '
-            f'sudo sed -i "s|^keycloakSecret:.*|keycloakSecret: {shlex.quote(client_secret)}|" federation-hub-ui.yml && '
-            f'sudo sed -i "s|^keycloakRedirectUri:.*|keycloakRedirectUri: {redirect_uri}|" federation-hub-ui.yml && '
-            f'sudo sed -i "s|^keycloakrRedirectUri:.*|keycloakrRedirectUri: {redirect_uri}|" federation-hub-ui.yml && '
-            f'sudo sed -i "s|^keycloakClaimName:.*|keycloakClaimName: groups|" federation-hub-ui.yml && '
-            f'sudo sed -i "s|^keycloakAdminClaimValue:.*|keycloakAdminClaimValue: authentik Admins|" federation-hub-ui.yml && '
-            f'sudo sed -i "s|^keycloakDerLocation:.*|keycloakTlsCertFile: /opt/tak/certs/keycloak.der|" federation-hub-ui.yml && '
-            f'sudo sed -i "s|^keycloakTlsCertFile:.*|keycloakTlsCertFile: /opt/tak/certs/keycloak.der|" federation-hub-ui.yml && '
-            f'sudo sed -i "s|^keycloakConfigurationEndpoint:.*|keycloakConfigurationEndpoint: {oidc_config_url}|" federation-hub-ui.yml && '
-            f'sudo sed -i -e \'$a\\\' federation-hub-ui.yml && '
-            f'grep -q "^keycloakAuthEndpoint:" federation-hub-ui.yml || echo "keycloakAuthEndpoint: {auth_endpoint_url}" | sudo tee -a federation-hub-ui.yml > /dev/null && '
-            f'grep -q "^keycloakTokenEndpoint:" federation-hub-ui.yml || echo "keycloakTokenEndpoint: {token_endpoint_url}" | sudo tee -a federation-hub-ui.yml > /dev/null && '
-            f'grep -q "^keycloakAccessTokenName:" federation-hub-ui.yml || echo "keycloakAccessTokenName: access_token" | sudo tee -a federation-hub-ui.yml > /dev/null && '
-            f'grep -q "^keycloakRefreshTokenName:" federation-hub-ui.yml || echo "keycloakRefreshTokenName: refresh_token" | sudo tee -a federation-hub-ui.yml > /dev/null && '
-            f'grep -q "^keycloakRedirectUri:" federation-hub-ui.yml || echo "keycloakRedirectUri: {redirect_uri}" | sudo tee -a federation-hub-ui.yml > /dev/null && '
-            f'grep -q "^keycloakrRedirectUri:" federation-hub-ui.yml || echo "keycloakrRedirectUri: {redirect_uri}" | sudo tee -a federation-hub-ui.yml > /dev/null && '
-            f'grep -q "^keycloakConfigurationEndpoint:" federation-hub-ui.yml || echo "keycloakConfigurationEndpoint: {oidc_config_url}" | sudo tee -a federation-hub-ui.yml > /dev/null'
-        )
-        ok_patch, _ = _module_run(cfg, patch_cmd, timeout=30)
+        ok_patch, _ = _fedhub_tak_step(cfg, lambda s: _fedhub_oauth_patch_cmd(
+            fh_dir, s, ak_public, client_id, client_secret, redirect_uri,
+            oidc_config_url, auth_endpoint_url, token_endpoint_url), timeout=30)
         if ok_patch:
             steps.append('  ✓ federation-hub-ui.yml patched with OAuth settings')
         else:
@@ -40655,9 +40625,11 @@ def _fedhub_read_state(cfg, fh_dir):
     rather than guess that the hub has no certificates."""
     st = {'error': '', 'has_hub': False, 'cert_names': [], 'keystores': [], 'sso_flag': None, 'sources': []}
     q = shlex.quote
+    # ops #2610: link-safe, the reads run as `tak` (root before the first install, see _fedhub_read_cmd)
+    rd = _fedhub_read_cmd if _fedhub_link_safe(cfg) else (lambda inner: f'sudo {inner}')
 
     def _ls(path):
-        ok, out = _module_run(cfg, f'sudo ls -1A {q(path)} 2>&1', timeout=30)
+        ok, out = _module_run(cfg, rd(f'ls -1A {q(path)} 2>&1'), timeout=30)
         text = (out or '').strip()
         if ok:
             return [n for n in text.splitlines() if n and not n.startswith('ls: ')], ''
@@ -40691,9 +40663,9 @@ def _fedhub_read_state(cfg, fh_dir):
     if 'configs' in top:
         st['sources'].append('configs')
         ok, out = _module_run(
-            cfg, f'sudo grep -hE "^(keystoreFile|allowOauth):" '
-                 f'{q(fh_dir + "/configs/federation-hub-broker.yml")} '
-                 f'{q(fh_dir + "/configs/federation-hub-ui.yml")} 2>&1', timeout=30)
+            cfg, rd(f'grep -hE "^(keystoreFile|allowOauth):" '
+                    f'{q(fh_dir + "/configs/federation-hub-broker.yml")} '
+                    f'{q(fh_dir + "/configs/federation-hub-ui.yml")} 2>&1'), timeout=30)
         for ln in (out or '').splitlines():
             m = re.match(r'^keystoreFile:\s*(\S+)', ln)
             if m:
@@ -41171,6 +41143,181 @@ def _fedhub_authentik_der(host, port):
         return b''
 
 
+# ops #2610 (step 2b, item 1): Federation Hub steps that do not follow a link in /opt/tak.
+# Every name below /opt/tak on a hub host is owned by `tak` after the vendor install, so a
+# root step there could follow a link that `tak` made. When the path is link-safe
+# (_fedhub_link_safe), each step that reads or writes in the hub folder runs as `tak`
+# (_fedhub_as_tak), and the few that must be root (chown -R, mkdir and chown of /opt/tak/certs,
+# the copy for the backup) run through the broker's checked `tak-tree` step (_fedhub_root_run).
+# Backups go to _FEDHUB_BACKUP_DIR, outside the tree. A local hub on a non-root console is not
+# link-safe here: it takes the ops #2632/#2636 path (_fedhub_nonroot_local) and its own steps.
+_FEDHUB_BACKUP_DIR = '/var/lib/infratak-fedhub-backups'
+_FEDHUB_NO_PYTHON3 = 'python3 is missing on the hub host, install it and retry'
+
+
+def _fedhub_link_safe(cfg):
+    """ops #2610: True when the Federation Hub steps take the link-safe form: a remote hub host,
+    or a local hub on a console that runs as root with no broker routing. A local hub on a
+    non-root console is False (it takes the ops #2632/#2636 path, _fedhub_nonroot_local)."""
+    if (cfg or {}).get('target_mode') == 'remote':
+        return True
+    return os.geteuid() == 0 and _broker_shim_env() is None
+
+
+def _fedhub_as_tak(inner):
+    """ops #2610: shell text that runs `inner` as the hub account `tak` (it owns the hub
+    folder). `tak` follows a link with its own rights only, never root's."""
+    return f'sudo -n -u tak sh -c {shlex.quote(inner)}'
+
+
+def _fedhub_read_cmd(inner):
+    """ops #2610: shell text for a read in the hub folder: as `tak` when that account exists.
+    Before the first install there is no `tak`, and root owns /opt/tak, so root reads it."""
+    q = shlex.quote(inner)
+    return f'if id -u tak >/dev/null 2>&1; then sudo -n -u tak sh -c {q}; else sudo -n sh -c {q}; fi'
+
+
+def _fedhub_no_python3(out):
+    """True when `out` is a shell or sudo saying python3 is not on the host."""
+    return bool(out and re.search(r'\bpython3\b[^\n]*(not found|No such file or directory)', out))
+
+
+def _fedhub_python3_guard(cfg):
+    """ops #2610: the checked root steps run the broker file with the hub host's python3.
+    Returns _FEDHUB_NO_PYTHON3 when a remote hub host has no python3, else ''. A host that
+    cannot be reached gives '' here: the next step names that error itself."""
+    if (cfg or {}).get('target_mode') != 'remote':
+        return ''
+    _ok, out = _module_run(cfg, 'if command -v python3 >/dev/null 2>&1; then echo PY_OK; else echo PY_MISSING; fi',
+                           timeout=15)
+    return _FEDHUB_NO_PYTHON3 if 'PY_MISSING' in (out or '') else ''
+
+
+def _fedhub_root_run(cfg, argv, timeout=120):
+    """ops #2610: run one root step (`argv`: chown, mkdir, cp, touch ...) on the hub host through
+    the broker's `tak-tree` step: a name below /opt/tak is never resolved through a link, and a
+    link there is refused. A remote host gets the broker file on SSH stdin and runs it with its
+    own python3 (root, or `sudo -n`). A local hub on a root console runs the console's own copy.
+    Returns (ok, output); a host with no python3 gives _FEDHUB_NO_PYTHON3 as the output."""
+    words = ' '.join(shlex.quote(str(a)) for a in argv)
+    if (cfg or {}).get('target_mode') == 'remote':
+        try:
+            with open(_BROKER_SCRIPT, encoding='utf-8') as f:
+                src = f.read()
+        except OSError as e:
+            return False, f'the broker file is not readable on the console: {e}'
+        cmd = (f'if [ "$(id -u)" = 0 ]; then python3 -I - tak-tree -- {words}; '
+               f'else sudo -n python3 -I - tak-tree -- {words}; fi')
+        ok, out = _ssh_probe(cfg.get('remote', {}), cmd, timeout=timeout, stdin_data=src)
+    else:
+        try:
+            r = subprocess.run(_sudo_wrap([str(a) for a in argv]), capture_output=True, text=True,
+                               timeout=timeout)
+            ok, out = r.returncode == 0, (r.stdout or '') + (r.stderr or '')
+        except Exception as e:
+            ok, out = False, str(e)[:200]
+    if not ok and _fedhub_no_python3(out):
+        return False, _FEDHUB_NO_PYTHON3
+    return ok, out
+
+
+def _fedhub_backup_link_safe(cfg, fh_dir, ts, sources):
+    """ops #2610: the pre-update backup of _fedhub_backup_cmd, made outside the hub folder.
+    The folder is _FEDHUB_BACKUP_DIR/pre-update-<ts> (root only, mode 700). Each source is
+    copied by the checked `cp -a` (a link at a source is refused). Only the newest
+    _FEDHUB_KEEP_UPDATE_BACKUPS are kept there; old backup folders in the hub folder are left
+    as they are (root does not remove anything there). Returns (ok, output, folder)."""
+    q = shlex.quote
+    dest = f'{_FEDHUB_BACKUP_DIR}/pre-update-{ts}'
+    mk = [f'umask 077', f'mkdir -p {q(_FEDHUB_BACKUP_DIR)}', f'chmod 700 {q(_FEDHUB_BACKUP_DIR)}',
+          f'mkdir {q(dest)}', f'chmod 700 {q(dest)}']
+    if any(s.startswith('certs/') for s in sources):
+        mk.append(f'mkdir {q(dest + "/certs")}')
+    ok, out = _module_run_root(cfg, ' && '.join(mk), timeout=60)
+    if not ok:
+        return False, out, dest
+    for s in sources:
+        ok, out = _fedhub_root_run(cfg, ['cp', '-a', f'{fh_dir}/{s}',
+                                         f'{dest}/{"certs/" if s.startswith("certs/") else ""}'], timeout=120)
+        if not ok:
+            return False, out, dest
+    # best effort: a failed prune must never fail the update
+    _module_run_root(cfg, f'ls -1dr {q(_FEDHUB_BACKUP_DIR)}/pre-update-* 2>/dev/null | tail -n '
+                          f'+{_FEDHUB_KEEP_UPDATE_BACKUPS + 1} | xargs -r rm -rf; true', timeout=60)
+    return True, out, dest
+
+
+def _fedhub_der_cmd(ak_host, port, s, listing=False):
+    """Shell text that saves the Authentik TLS certificate as keycloak.der (the hub's OAuth
+    trust). `s` is 'sudo ' for the old form; '' gives the link-safe form (ops #2610): run as
+    `tak` in /opt/tak/certs, written to a new name and moved into place, so a link at
+    keycloak.der is replaced, not followed. The caller makes and owns the folder first."""
+    fetch = (f'echo | openssl s_client -connect {ak_host}:{port} -servername {ak_host} 2>/dev/null '
+             f'| openssl x509 -outform DER -out ')
+    if s:
+        return (f'{s}mkdir -p /opt/tak/certs && '
+                f'{s}chown tak:tak /opt/tak/certs && '
+                f'{fetch}/opt/tak/certs/keycloak.der 2>/dev/null && '
+                f'chown tak:tak /opt/tak/certs/keycloak.der && '
+                f'chmod 644 /opt/tak/certs/keycloak.der'
+                + (' && ls -la /opt/tak/certs/keycloak.der' if listing else ''))
+    return _fedhub_as_tak(
+        f'cd /opt/tak/certs && rm -f keycloak.der.new && {fetch}keycloak.der.new 2>/dev/null && '
+        f'chmod 644 keycloak.der.new && mv -f keycloak.der.new keycloak.der'
+        + (' && ls -la keycloak.der' if listing else ''))
+
+
+def _fedhub_write_der(cfg, ak_host, port, listing=False):
+    """ops #2610: make keycloak.der on the hub host. Link-safe: the checked root step makes
+    /opt/tak/certs and gives it to `tak`, then `tak` writes the file. Returns (ok, output)."""
+    if not _fedhub_link_safe(cfg):
+        return _module_run(cfg, _fedhub_der_cmd(ak_host, port, 'sudo ', listing), timeout=30)
+    for argv in (['mkdir', '-p', '/opt/tak/certs'], ['chown', 'tak:tak', '/opt/tak/certs']):
+        ok, out = _fedhub_root_run(cfg, argv, timeout=30)
+        if not ok:
+            return ok, out
+    return _module_run(cfg, _fedhub_der_cmd(ak_host, port, '', listing), timeout=30)
+
+
+def _fedhub_oauth_patch_cmd(fh_dir, s, ak_public, client_id, client_secret, redirect_uri,
+                            oidc_config_url, auth_endpoint_url, token_endpoint_url):
+    """Shell text that writes the Authentik OAuth settings into federation-hub-ui.yml.
+    `s` is 'sudo ' for the old form, '' for the link-safe form (the caller runs it as `tak`)."""
+    ui = 'federation-hub-ui.yml'
+    return (
+        f'cd {fh_dir}/configs && '
+        # Normalize known OAuth keys first (including malformed "key : value" variants)
+        f'{s}sed -i -E "/^keycloak(Auth|Token)Endpoint[[:space:]]*:/d; /^keycloak(Access|Refresh)TokenName[[:space:]]*:/d" {ui} && '
+        f'{s}sed -i "s/^allowOauth:.*/allowOauth: true/" {ui} && '
+        f'{s}sed -i "s|^keycloakServerName:.*|keycloakServerName: {ak_public}|" {ui} && '
+        f'{s}sed -i "s|^keycloakClientId:.*|keycloakClientId: {shlex.quote(client_id)}|" {ui} && '
+        f'{s}sed -i "s|^keycloakSecret:.*|keycloakSecret: {shlex.quote(client_secret)}|" {ui} && '
+        f'{s}sed -i "s|^keycloakRedirectUri:.*|keycloakRedirectUri: {redirect_uri}|" {ui} && '
+        f'{s}sed -i "s|^keycloakrRedirectUri:.*|keycloakrRedirectUri: {redirect_uri}|" {ui} && '
+        f'{s}sed -i "s|^keycloakClaimName:.*|keycloakClaimName: groups|" {ui} && '
+        f'{s}sed -i "s|^keycloakAdminClaimValue:.*|keycloakAdminClaimValue: authentik Admins|" {ui} && '
+        f'{s}sed -i "s|^keycloakDerLocation:.*|keycloakTlsCertFile: /opt/tak/certs/keycloak.der|" {ui} && '
+        f'{s}sed -i "s|^keycloakTlsCertFile:.*|keycloakTlsCertFile: /opt/tak/certs/keycloak.der|" {ui} && '
+        f'{s}sed -i "s|^keycloakConfigurationEndpoint:.*|keycloakConfigurationEndpoint: {oidc_config_url}|" {ui} && '
+        f'{s}sed -i -e \'$a\\\' {ui} && '
+        f'grep -q "^keycloakAuthEndpoint:" {ui} || echo "keycloakAuthEndpoint: {auth_endpoint_url}" | {s}tee -a {ui} > /dev/null && '
+        f'grep -q "^keycloakTokenEndpoint:" {ui} || echo "keycloakTokenEndpoint: {token_endpoint_url}" | {s}tee -a {ui} > /dev/null && '
+        f'grep -q "^keycloakAccessTokenName:" {ui} || echo "keycloakAccessTokenName: access_token" | {s}tee -a {ui} > /dev/null && '
+        f'grep -q "^keycloakRefreshTokenName:" {ui} || echo "keycloakRefreshTokenName: refresh_token" | {s}tee -a {ui} > /dev/null && '
+        f'grep -q "^keycloakRedirectUri:" {ui} || echo "keycloakRedirectUri: {redirect_uri}" | {s}tee -a {ui} > /dev/null && '
+        f'grep -q "^keycloakrRedirectUri:" {ui} || echo "keycloakrRedirectUri: {redirect_uri}" | {s}tee -a {ui} > /dev/null && '
+        f'grep -q "^keycloakConfigurationEndpoint:" {ui} || echo "keycloakConfigurationEndpoint: {oidc_config_url}" | {s}tee -a {ui} > /dev/null'
+    )
+
+
+def _fedhub_tak_step(cfg, inner_s, timeout=30):
+    """ops #2610: run a step in the hub folder. `inner_s(s)` builds its shell text with `s` as
+    the sudo prefix. Link-safe: the text with no sudo, run as `tak`. Else the old text."""
+    if _fedhub_link_safe(cfg):
+        return _module_run(cfg, _fedhub_as_tak(inner_s('')), timeout=timeout)
+    return _module_run(cfg, inner_s('sudo '), timeout=timeout)
+
+
 def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deploy'):
     """Install/update Federation Hub .deb on local or remote target; register console when successful."""
     def plog(msg):
@@ -41206,6 +41353,13 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                     else _tak_pkg_link_refusal())
         if _link_no:
             plog(_link_no)
+            status_dict.update({'running': False, 'complete': True, 'error': True})
+            return
+        # ops #2610: the root steps in the hub folder run the broker's checked step with the hub
+        # host's python3. No python3: stop here, before anything on the host is changed.
+        link_safe = _fedhub_link_safe(cfg)
+        if link_safe and _fedhub_python3_guard(cfg):
+            plog(f'✗ {_FEDHUB_NO_PYTHON3}')
             status_dict.update({'running': False, 'complete': True, 'error': True})
             return
         # On fresh remote VPS images, unattended-upgrades frequently grabs apt locks.
@@ -41254,13 +41408,20 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                 plog(f"  Certificates found on the hub ({len(hub_state['cert_names'])} files): they stay as they are.")
             if hub_state['sources']:
                 bk_ts = datetime.utcnow().strftime('%Y%m%d-%H%M%S')
-                ok_bk, bk_out = _module_run(cfg, _fedhub_backup_cmd(fh_dir, bk_ts, hub_state['sources']), timeout=120)
+                if link_safe:   # ops #2610: outside the hub folder, copied by the checked step
+                    ok_bk, bk_out, bk_dir = _fedhub_backup_link_safe(cfg, fh_dir, bk_ts, hub_state['sources'])
+                else:
+                    ok_bk, bk_out = _module_run(cfg, _fedhub_backup_cmd(fh_dir, bk_ts, hub_state['sources']), timeout=120)
+                    bk_dir = f'{fh_dir}/backups/pre-update-{bk_ts}'
                 if not ok_bk:
                     plog(f'✗ Could not copy the hub certificates and config aside: {(bk_out or "")[-300:].strip()}')
-                    plog('✗ Stopped before any change. Free disk space on the hub host and try again.')
+                    if bk_out == _FEDHUB_NO_PYTHON3:
+                        plog('✗ Stopped before any change.')
+                    else:
+                        plog('✗ Stopped before any change. Free disk space on the hub host and try again.')
                     status_dict.update({'running': False, 'complete': True, 'error': True})
                     return
-                plog(f'✓ Backup of {", ".join(hub_state["sources"])} saved in {fh_dir}/backups/pre-update-{bk_ts} (root only)')
+                plog(f'✓ Backup of {", ".join(hub_state["sources"])} saved in {bk_dir} (root only)')
         if is_remote:
             plog('━━━ Apt lock cleanup on target ━━━')
             _ok_u, out_u = _module_run(cfg, _fedhub_remote_apt_unlock_cmd(), timeout=90)
@@ -41285,7 +41446,18 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             'if [ -z "$(ls /opt/tak/federation-hub/policies 2>/dev/null)" ]; then '
             'sudo touch /opt/tak/federation-hub/policies/fedhub-install-placeholder; fi'
         )
-        ok_prep, prep_out = _module_run(cfg, prep_policies, timeout=30)
+        if link_safe:
+            # ops #2610: make the folder and the placeholder with the checked root step
+            # (/opt/tak is root's before the first install; after it, `tak` owns every name there)
+            _pol = '/opt/tak/federation-hub/policies'
+            ok_prep, prep_out = _fedhub_root_run(cfg, ['mkdir', '-p', _pol], timeout=30)
+            if ok_prep:
+                _ok_e, _e_out = _module_run(cfg, f'if [ -z "$(ls {_pol} 2>/dev/null)" ]; then echo EMPTY; fi', timeout=30)
+                if 'EMPTY' in (_e_out or ''):
+                    ok_prep, prep_out = _fedhub_root_run(
+                        cfg, ['touch', f'{_pol}/fedhub-install-placeholder'], timeout=30)
+        else:
+            ok_prep, prep_out = _module_run(cfg, prep_policies, timeout=30)
         if not ok_prep:
             plog(f'✗ Could not prepare policies dir: {prep_out or "failed"}')
             status_dict.update({'running': False, 'complete': True, 'error': True})
@@ -41346,6 +41518,18 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             plog(f'✗ {fh_dir} not found after install — package may be broken')
             status_dict.update({'running': False, 'complete': True, 'error': True})
             return
+        if link_safe:
+            # ops #2610: `tak` owns the hub folder before the steps below run as `tak`. The
+            # checked step does not follow a link (the old `sudo chown -R` ran in the cert step).
+            ok_own, own_out = _fedhub_root_run(cfg, ['chown', '-R', 'tak:tak', fh_dir], timeout=60)
+            if not ok_own:
+                if _fedhub_sudo_refused(own_out):
+                    for _ln in _fedhub_sudo_refusal_lines('Certificate generation', f'giving {fh_dir} to user tak'):
+                        plog(_ln)
+                else:
+                    plog(f'✗ Could not give {fh_dir} to the tak account: {(own_out or "")[-300:].strip()}')
+                status_dict.update({'running': False, 'complete': True, 'error': True})
+                return
 
         # ops #2636: a hub on THIS box with a console that is not root cannot run the shell steps below as root
         # (`>` and `sed -i` bypass the broker, configure.sh is a root script). It uses Python steps instead.
@@ -41410,7 +41594,8 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                 '  echo "SET:${DBPW}"; '
                 'else echo "EXISTS"; fi'
             )
-            ok_dbpw, dbpw_out = _module_run(cfg, f'sudo bash -c {shlex.quote(mongo_pass_cmd)}', timeout=30)
+            _as = 'sudo -n -u tak bash -c' if link_safe else 'sudo bash -c'   # ops #2610: as tak
+            ok_dbpw, dbpw_out = _module_run(cfg, f'{_as} {shlex.quote(mongo_pass_cmd)}', timeout=30)
             if not ok_dbpw:
                 plog(f'⚠ MongoDB password patch warning: {dbpw_out}')
             else:
@@ -41445,13 +41630,15 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             ('ORGANIZATION', dn['org']),
             ('ORGANIZATIONAL_UNIT', dn['ou']),
         ]
-        meta_cmds = f'cd {fh_dir}/certs && sudo cp cert-metadata.sh cert-metadata.sh.bak 2>/dev/null; true'
-        for var, val in meta_subs:
-            safe_val = shlex.quote(val)
-            meta_cmds += f" && sudo sed -i 's/^{var}=.*/{var}={safe_val}/' cert-metadata.sh"
-        if cert_pass and cert_pass != 'atakatak':
-            meta_cmds += f" && sudo sed -i 's/^CAPASS=.*/CAPASS={shlex.quote(cert_pass)}/' cert-metadata.sh"
-            meta_cmds += f" && sudo sed -i 's/^PASS=.*/PASS={shlex.quote(cert_pass)}/' cert-metadata.sh"
+        def meta_cmds_s(s):   # ops #2610: `s` = 'sudo ' (old text) or '' (run as tak)
+            m = f'cd {fh_dir}/certs && {s}cp cert-metadata.sh cert-metadata.sh.bak 2>/dev/null; true'
+            for var, val in meta_subs:
+                safe_val = shlex.quote(val)
+                m += f" && {s}sed -i 's/^{var}=.*/{var}={safe_val}/' cert-metadata.sh"
+            if cert_pass and cert_pass != 'atakatak':
+                m += f" && {s}sed -i 's/^CAPASS=.*/CAPASS={shlex.quote(cert_pass)}/' cert-metadata.sh"
+                m += f" && {s}sed -i 's/^PASS=.*/PASS={shlex.quote(cert_pass)}/' cert-metadata.sh"
+            return m
         # gh #666: no `sudo -n true` probe here. It asks "may this account run /usr/bin/true as
         # root?", which is not the question, and it answered no for accounts whose sudoers list the
         # real commands. The first privileged step below is the check: if sudo refuses it, stop
@@ -41467,7 +41654,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             except Exception as _me:
                 ok_meta, meta_out = False, str(_me)[:300]
         else:
-            ok_meta, meta_out = _module_run(cfg, meta_cmds, timeout=30)
+            ok_meta, meta_out = _fedhub_tak_step(cfg, meta_cmds_s, timeout=30)
         if not ok_meta and _fedhub_sudo_refused(meta_out):
             for _ln in _fedhub_sudo_refusal_lines('Certificate generation', 'patching cert-metadata.sh'):
                 plog(_ln)
@@ -41481,8 +41668,8 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         cert_cmds = (
             f'cd {fh_dir}/certs && '
             f'if [ -f files/{shlex.quote(remote_hostname)}.jks ]; then echo "CERTS_EXIST"; exit 0; fi && '
-            f'sudo chown -R tak:tak {fh_dir} && '
-            f'sudo -u tak {fh_dir}/certs/makeRootCa.sh --ca-name {shlex.quote(root_ca)} 2>&1 && '
+            + ('' if link_safe else f'sudo chown -R tak:tak {fh_dir} && ')   # ops #2610: done above, checked
+            + f'sudo -u tak {fh_dir}/certs/makeRootCa.sh --ca-name {shlex.quote(root_ca)} 2>&1 && '
             f'echo y | sudo -u tak {fh_dir}/certs/makeCert.sh ca {shlex.quote(int_ca)} 2>&1 && '
             f'sudo -u tak {fh_dir}/certs/makeCert.sh server {shlex.quote(remote_hostname)} 2>&1 && '
             f'echo y | sudo -u tak {fh_dir}/certs/makeCert.sh client webadmin-fed 2>&1'
@@ -41513,11 +41700,11 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         # --- Patch config YAMLs: truststore name + keystore name ---
         if not certs_existed:
             plog('━━━ Patch Federation Hub config files ━━━')
-            patch_cmds = (
+            patch_cmds_s = lambda s: (   # ops #2610: run as tak on the link-safe path
                 f'cd {fh_dir}/configs && '
-                f'sudo sed -i "s/truststore-root/truststore-{shlex.quote(int_ca)}/g" federation-hub-ui.yml && '
-                f'sudo sed -i "s/takserver\\.jks/{shlex.quote(remote_hostname)}.jks/g" federation-hub-broker.yml && '
-                f'sudo sed -i "s/takserver\\.jks/{shlex.quote(remote_hostname)}.jks/g" federation-hub-ui.yml'
+                f'{s}sed -i "s/truststore-root/truststore-{shlex.quote(int_ca)}/g" federation-hub-ui.yml && '
+                f'{s}sed -i "s/takserver\\.jks/{shlex.quote(remote_hostname)}.jks/g" federation-hub-broker.yml && '
+                f'{s}sed -i "s/takserver\\.jks/{shlex.quote(remote_hostname)}.jks/g" federation-hub-ui.yml'
             )
             if nonroot_py:
                 # ops #2636: the same edits as the sed lines above, in Python, written in place
@@ -41530,7 +41717,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                 except Exception as _pe:
                     ok_patch, patch_out = False, str(_pe)[:200]
             else:
-                ok_patch, patch_out = _module_run(cfg, patch_cmds, timeout=30)
+                ok_patch, patch_out = _fedhub_tak_step(cfg, patch_cmds_s, timeout=30)
             if not ok_patch:
                 plog(f'⚠ Config patch warning: {patch_out}')
             else:
@@ -41538,10 +41725,10 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
 
             # Cert password: if non-default, replace atakatak in broker.yml + ui.yml
             if cert_pass and cert_pass != 'atakatak':
-                pw_cmd = (
+                pw_cmd_s = lambda s: (   # ops #2610: run as tak on the link-safe path
                     f'cd {fh_dir}/configs && '
-                    f'sudo sed -i "s/atakatak/{shlex.quote(cert_pass)}/g" federation-hub-broker.yml && '
-                    f'sudo sed -i "s/atakatak/{shlex.quote(cert_pass)}/g" federation-hub-ui.yml'
+                    f'{s}sed -i "s/atakatak/{shlex.quote(cert_pass)}/g" federation-hub-broker.yml && '
+                    f'{s}sed -i "s/atakatak/{shlex.quote(cert_pass)}/g" federation-hub-ui.yml'
                 )
                 if nonroot_py:
                     for _yn in ('federation-hub-broker.yml', 'federation-hub-ui.yml'):
@@ -41550,19 +41737,27 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                         except Exception as _pe2:
                             plog(f'⚠ cert password patch for {_yn}: {str(_pe2)[:160]}')
                 else:
-                    _module_run(cfg, pw_cmd, timeout=20)
+                    _fedhub_tak_step(cfg, pw_cmd_s, timeout=20)
                 plog('✓ Certificate password applied to config files')
 
         # --- chown + systemd ---
         plog('━━━ Start Federation Hub services ━━━')
-        _module_run(cfg, f'sudo chown -R tak:tak {fh_dir}', timeout=30)
+        if link_safe:   # ops #2610: the checked step does not follow a link in the hub folder
+            ok_own2, own2_out = _fedhub_root_run(cfg, ['chown', '-R', 'tak:tak', fh_dir], timeout=60)
+            if not ok_own2:
+                plog(f'⚠ Could not give {fh_dir} to the tak account: {(own2_out or "")[-300:].strip()}')
+        else:
+            _module_run(cfg, f'sudo chown -R tak:tak {fh_dir}', timeout=30)
         try:
             _fedhub_ca_lockdown(cfg, fh_dir, plog)          # ops #839 (also heals an install made before)
         except Exception as _lk_e:
             plog(f'⚠ CA key lockdown skipped: {str(_lk_e)[:120]}')
         _module_run(cfg, 'sudo systemctl daemon-reload', timeout=90)
         _module_run(cfg, 'sudo systemctl enable federation-hub 2>/dev/null; true', timeout=90)
-        _module_run(cfg, f'sudo touch {fh_dir}/logs/federation-hub-ui.log && sudo chown tak:tak {fh_dir}/logs/federation-hub-ui.log', timeout=15)
+        if link_safe:   # ops #2610: `tak` makes its own log file (no root step on a name in its folder)
+            _module_run(cfg, _fedhub_as_tak(f'touch {fh_dir}/logs/federation-hub-ui.log'), timeout=15)
+        else:
+            _module_run(cfg, f'sudo touch {fh_dir}/logs/federation-hub-ui.log && sudo chown tak:tak {fh_dir}/logs/federation-hub-ui.log', timeout=15)
         _module_run(cfg, 'sudo systemctl restart federation-hub 2>&1', timeout=90)
 
         # Wait for UI to start (up to ~90s, checking log for "Started FederationHubUIServer")
@@ -41618,14 +41813,6 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                     auth_endpoint_url = f'{ak_public}/application/o/authorize/'
                     token_endpoint_url = f'{ak_public}/application/o/token/'
 
-                    der_cmd = (
-                        f'sudo mkdir -p /opt/tak/certs && '
-                        f'sudo chown tak:tak /opt/tak/certs && '
-                        f'echo | openssl s_client -connect {ak_host}:{_caddy_https_port(settings)} -servername {ak_host} 2>/dev/null '
-                        f'| openssl x509 -outform DER -out /opt/tak/certs/keycloak.der 2>/dev/null && '
-                        f'chown tak:tak /opt/tak/certs/keycloak.der && '
-                        f'chmod 644 /opt/tak/certs/keycloak.der'
-                    )
                     if nonroot_py:
                         # ops #2636: openssl runs as the console user (stdout bytes); the broker writes the file
                         try:
@@ -41641,36 +41828,13 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                         except Exception:
                             ok_der = False
                     else:
-                        ok_der, _ = _module_run(cfg, der_cmd, timeout=30)
+                        ok_der, _ = _fedhub_write_der(cfg, ak_host, _caddy_https_port(settings))   # ops #2610
                     if ok_der:
                         plog(f'✓ keycloak.der generated from {ak_host}')
                     else:
                         plog('⚠ keycloak.der generation failed (OAuth may fail until fixed)')
 
                     if client_id and client_secret and not oauth_left_alone:
-                        patch_cmd = (
-                            f'cd {fh_dir}/configs && '
-                            f'sudo sed -i -E "/^keycloak(Auth|Token)Endpoint[[:space:]]*:/d; /^keycloak(Access|Refresh)TokenName[[:space:]]*:/d" federation-hub-ui.yml && '
-                            f'sudo sed -i "s/^allowOauth:.*/allowOauth: true/" federation-hub-ui.yml && '
-                            f'sudo sed -i "s|^keycloakServerName:.*|keycloakServerName: {ak_public}|" federation-hub-ui.yml && '
-                            f'sudo sed -i "s|^keycloakClientId:.*|keycloakClientId: {shlex.quote(client_id)}|" federation-hub-ui.yml && '
-                            f'sudo sed -i "s|^keycloakSecret:.*|keycloakSecret: {shlex.quote(client_secret)}|" federation-hub-ui.yml && '
-                            f'sudo sed -i "s|^keycloakRedirectUri:.*|keycloakRedirectUri: {redirect_uri}|" federation-hub-ui.yml && '
-                            f'sudo sed -i "s|^keycloakrRedirectUri:.*|keycloakrRedirectUri: {redirect_uri}|" federation-hub-ui.yml && '
-                            f'sudo sed -i "s|^keycloakClaimName:.*|keycloakClaimName: groups|" federation-hub-ui.yml && '
-                            f'sudo sed -i "s|^keycloakAdminClaimValue:.*|keycloakAdminClaimValue: authentik Admins|" federation-hub-ui.yml && '
-                            f'sudo sed -i "s|^keycloakDerLocation:.*|keycloakTlsCertFile: /opt/tak/certs/keycloak.der|" federation-hub-ui.yml && '
-                            f'sudo sed -i "s|^keycloakTlsCertFile:.*|keycloakTlsCertFile: /opt/tak/certs/keycloak.der|" federation-hub-ui.yml && '
-                            f'sudo sed -i "s|^keycloakConfigurationEndpoint:.*|keycloakConfigurationEndpoint: {oidc_config_url}|" federation-hub-ui.yml && '
-                            f'sudo sed -i -e \'$a\\\' federation-hub-ui.yml && '
-                            f'grep -q "^keycloakAuthEndpoint:" federation-hub-ui.yml || echo "keycloakAuthEndpoint: {auth_endpoint_url}" | sudo tee -a federation-hub-ui.yml > /dev/null && '
-                            f'grep -q "^keycloakTokenEndpoint:" federation-hub-ui.yml || echo "keycloakTokenEndpoint: {token_endpoint_url}" | sudo tee -a federation-hub-ui.yml > /dev/null && '
-                            f'grep -q "^keycloakAccessTokenName:" federation-hub-ui.yml || echo "keycloakAccessTokenName: access_token" | sudo tee -a federation-hub-ui.yml > /dev/null && '
-                            f'grep -q "^keycloakRefreshTokenName:" federation-hub-ui.yml || echo "keycloakRefreshTokenName: refresh_token" | sudo tee -a federation-hub-ui.yml > /dev/null && '
-                            f'grep -q "^keycloakRedirectUri:" federation-hub-ui.yml || echo "keycloakRedirectUri: {redirect_uri}" | sudo tee -a federation-hub-ui.yml > /dev/null && '
-                            f'grep -q "^keycloakrRedirectUri:" federation-hub-ui.yml || echo "keycloakrRedirectUri: {redirect_uri}" | sudo tee -a federation-hub-ui.yml > /dev/null && '
-                            f'grep -q "^keycloakConfigurationEndpoint:" federation-hub-ui.yml || echo "keycloakConfigurationEndpoint: {oidc_config_url}" | sudo tee -a federation-hub-ui.yml > /dev/null'
-                        )
                         if nonroot_py:
                             # ops #2636: Python edit of federation-hub-ui.yml (no sed / tee -a for the broker)
                             try:
@@ -41684,7 +41848,9 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
                                 plog(f'⚠ federation-hub-ui.yml patch: {str(_ake)[:160]}')
                                 ok_patch = False
                         else:
-                            ok_patch, _ = _module_run(cfg, patch_cmd, timeout=30)
+                            ok_patch, _ = _fedhub_tak_step(cfg, lambda s: _fedhub_oauth_patch_cmd(   # ops #2610
+                                fh_dir, s, ak_public, client_id, client_secret, redirect_uri,
+                                oidc_config_url, auth_endpoint_url, token_endpoint_url), timeout=30)
                         if ok_patch:
                             plog('✓ federation-hub-ui.yml patched for Authentik OAuth')
                             _module_run(cfg, 'sudo systemctl restart federation-hub 2>&1', timeout=90)
@@ -41722,7 +41888,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             else:
                 plog('⚠ Admin cert registration returned non-zero — you may need to register manually')
             # Copy webadmin-fed.p12 to $HOME for easy download
-            _module_run(cfg, _fedhub_p12_copy_cmd(fh_dir), timeout=15)   # ops #1872: owner = SSH user, mode 600
+            _module_run(cfg, _fedhub_p12_copy_cmd(fh_dir, safe=link_safe), timeout=15)   # ops #1872, ops #2610
 
         # --- Firewall ---
         # Web UI (8080 HTTP / 9100 HTTPS): for remote hosts, scope to console IP.
@@ -41930,7 +42096,8 @@ def fedhub_update_log_api():
 # steps run over SSH with no terminal, so a refused `sudo` ends with one of these lines.
 _FEDHUB_SUDO_REFUSED_RE = re.compile(
     r'a password is required|a terminal is required to read the password|no tty present and no askpass'
-    r'|no askpass program|is not in the sudoers file|may not run sudo', re.I)
+    r'|no askpass program|is not in the sudoers file|may not run sudo'
+    r'|is not allowed to execute', re.I)   # ops #2610: a sudoers list without `sudo -u tak sh`
 
 
 def _fedhub_sudo_refused(out):
@@ -42025,7 +42192,11 @@ def _fedhub_ca_lockdown(cfg, fh_dir, plog=None):
     (_ca_private_names_only), and only tightened. Returns the names it changed."""
     say = plog or (lambda m: print(f"Federation Hub CA lockdown: {m}", flush=True))
     d = f'{fh_dir}/certs/files'
-    ok, out = _module_run(cfg, f'sudo ls -1A {shlex.quote(d)} 2>/dev/null', timeout=30)
+    # ops #2610: on the link-safe path the steps run as `tak` (it owns the files), not as root
+    safe = _fedhub_link_safe(cfg)
+    s = '' if safe else 'sudo '
+    wrap = _fedhub_as_tak if safe else (lambda t: t)
+    ok, out = _module_run(cfg, wrap(f'{s}ls -1A {shlex.quote(d)} 2>/dev/null'), timeout=30)
     if not ok:
         say(f'⚠ could not list {d}: CA key files not checked')
         return []
@@ -42039,9 +42210,9 @@ def _fedhub_ca_lockdown(cfg, fh_dir, plog=None):
     chains = []
     for n in names:
         q = shlex.quote('./' + n)           # ./ so a name that starts with - is never an option
-        chains.append(f'[ -f {q} ] && [ ! -L {q} ] && m=$(sudo stat -c %a {q}) && [ "${{m#?}}" != 00 ] '
-                      f'&& sudo chmod go-rwx {q} && echo "FIXED {n} $m"')
-    ok, out = _module_run(cfg, f'cd {shlex.quote(d)} || exit 0; ' + '; '.join(chains) + '; true', timeout=60)
+        chains.append(f'[ -f {q} ] && [ ! -L {q} ] && m=$({s}stat -c %a {q}) && [ "${{m#?}}" != 00 ] '
+                      f'&& {s}chmod go-rwx {q} && echo "FIXED {n} $m"')
+    ok, out = _module_run(cfg, wrap(f'cd {shlex.quote(d)} || exit 0; ' + '; '.join(chains) + '; true'), timeout=60)
     fixed = [ln.split(None, 1)[1] for ln in (out or '').splitlines() if ln.startswith('FIXED ')]
     if fixed:
         say(f'✓ {len(fixed)} CA key file(s) set to the Federation Hub account only: ' + '; '.join(fixed[:8]))
@@ -42064,7 +42235,7 @@ def _fedhub_next_numbered_ca_name(current_name, default_stem):
     return f'{name}-01'
 
 
-def _fedhub_rotate_stash_cmd(fh_dir, ts):
+def _fedhub_rotate_stash_cmd(fh_dir, ts, safe=False):
     """Shell command: move the hub's old certificate files out of the way before new ones are made.
 
     The vendor's makeRootCa.sh stops with "ca.pem file already exists!  Please delete it before
@@ -42074,28 +42245,32 @@ def _fedhub_rotate_stash_cmd(fh_dir, ts):
     from a clean folder. The backups folder is made root-only: it now holds the old CA keys.
     """
     old = f'backups/pre-rotate-{ts}-files'
+    s = '' if safe else 'sudo '   # ops #2610: safe = run as `tak` (it owns the hub folder), no root
     # The folder stays; only what is in it moves, so its owner and mode do not change.
-    return (
+    cmd = (
         f'cd {fh_dir}/certs && '
-        f'sudo mkdir -p backups && sudo chmod 700 backups && '
-        f'if [ -d files ] && [ -n "$(sudo ls -A files 2>/dev/null)" ]; then '
-        f'sudo rm -rf {old} && sudo mkdir {old} && '
-        f'sudo find files -mindepth 1 -maxdepth 1 -exec mv {{}} {old}/ \\; ; '
+        f'{s}mkdir -p backups && {s}chmod 700 backups && '
+        f'if [ -d files ] && [ -n "$({s}ls -A files 2>/dev/null)" ]; then '
+        f'{s}rm -rf {old} && {s}mkdir {old} && '
+        f'{s}find files -mindepth 1 -maxdepth 1 -exec mv {{}} {old}/ \\; ; '
         f'fi'
     )
+    return _fedhub_as_tak(cmd) if safe else cmd
 
 
-def _fedhub_rotate_unstash_cmd(fh_dir, ts):
+def _fedhub_rotate_unstash_cmd(fh_dir, ts, safe=False):
     """Shell command: put the old certificate files back when the new ones could not be made."""
     old = f'backups/pre-rotate-{ts}-files'
-    return (
+    s = '' if safe else 'sudo '   # ops #2610: safe = run as `tak`, no root
+    cmd = (
         f'cd {fh_dir}/certs && '
         f'if [ -d {old} ]; then '
-        f'sudo find files -mindepth 1 -maxdepth 1 -exec rm -rf {{}} \\; && '
-        f'sudo find {old} -mindepth 1 -maxdepth 1 -exec mv {{}} files/ \\; && '
-        f'sudo rmdir {old}; '
+        f'{s}find files -mindepth 1 -maxdepth 1 -exec rm -rf {{}} \\; && '
+        f'{s}find {old} -mindepth 1 -maxdepth 1 -exec mv {{}} files/ \\; && '
+        f'{s}rmdir {old}; '
         f'fi'
     )
+    return _fedhub_as_tak(cmd) if safe else cmd
 
 
 def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
@@ -42120,6 +42295,11 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         ok_dir, out_dir = _module_run(cfg, f'test -d {fh_dir} && echo OK', timeout=20)
         if not ok_dir or 'OK' not in (out_dir or ''):
             plog(f'✗ {fh_dir} not found on target host')
+            fedhub_rotate_status.update({'running': False, 'complete': True, 'error': True})
+            return
+        link_safe = _fedhub_link_safe(cfg)   # ops #2610
+        if link_safe and _fedhub_python3_guard(cfg):
+            plog(f'✗ {_FEDHUB_NO_PYTHON3}')
             fedhub_rotate_status.update({'running': False, 'complete': True, 'error': True})
             return
 
@@ -42151,13 +42331,39 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         plog(f'  New Root CA: {safe_root}')
         plog(f'  New Intermediate CA: {safe_int}')
 
-        backup_cmd = (
-            f'cd {fh_dir}/certs && '
-            f'sudo mkdir -p backups && '
-            f'sudo tar -czf backups/pre-rotate-{ts}.tgz files 2>/dev/null || true'
-        )
-        _module_run(cfg, backup_cmd, timeout=45)
-        plog(f'✓ Backup created: {fh_dir}/certs/backups/pre-rotate-{ts}.tgz')
+        if link_safe:
+            # ops #2610: `tak` owns the hub folder before the steps below run as `tak` (the
+            # checked step does not follow a link). The tar backup goes outside the hub folder:
+            # `tak` reads the files, root writes the archive in its own folder.
+            ok_own, own_out = _fedhub_root_run(cfg, ['chown', '-R', 'tak:tak', fh_dir], timeout=60)
+            if not ok_own:
+                if _fedhub_sudo_refused(own_out):
+                    for _ln in _fedhub_sudo_refusal_lines('Certificate rotation', f'giving {fh_dir} to user tak'):
+                        plog(_ln)
+                else:
+                    plog(f'✗ Could not give {fh_dir} to the tak account: {(own_out or "")[-300:].strip()}')
+                    plog('✗ Stopped before any change.')
+                fedhub_rotate_status.update({'running': False, 'complete': True, 'error': True})
+                return
+            _b = shlex.quote(_FEDHUB_BACKUP_DIR)
+            _tgz = f'{_FEDHUB_BACKUP_DIR}/pre-rotate-{ts}.tgz'
+            ok_tar, tar_out = _module_run_root(
+                cfg, f'umask 077 && mkdir -p {_b} && chmod 700 {_b} && '
+                     f'sudo -n -u tak tar -czf - -C {shlex.quote(fh_dir + "/certs")} files > {shlex.quote(_tgz)}',
+                timeout=45)
+            if ok_tar:
+                plog(f'✓ Backup created: {_tgz} (root only)')
+            else:
+                plog(f'⚠ Backup archive not made ({(tar_out or "")[-200:].strip()}). The old files are '
+                     f'also kept in {fh_dir}/certs/backups/pre-rotate-{ts}-files.')
+        else:
+            backup_cmd = (
+                f'cd {fh_dir}/certs && '
+                f'sudo mkdir -p backups && '
+                f'sudo tar -czf backups/pre-rotate-{ts}.tgz files 2>/dev/null || true'
+            )
+            _module_run(cfg, backup_cmd, timeout=45)
+            plog(f'✓ Backup created: {fh_dir}/certs/backups/pre-rotate-{ts}.tgz')
 
         meta_subs = [
             ('COUNTRY', dn['country']),
@@ -42166,16 +42372,18 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
             ('ORGANIZATION', dn['org']),
             ('ORGANIZATIONAL_UNIT', dn['ou']),
         ]
-        meta_cmds = f'cd {fh_dir}/certs && sudo cp cert-metadata.sh cert-metadata.sh.bak 2>/dev/null; true'
-        for var, val in meta_subs:
-            meta_cmds += f" && sudo sed -i 's/^{var}=.*/{var}={shlex.quote(val)}/' cert-metadata.sh"
-        if cert_pass and cert_pass != 'atakatak':
-            meta_cmds += f" && sudo sed -i 's/^CAPASS=.*/CAPASS={shlex.quote(cert_pass)}/' cert-metadata.sh"
-            meta_cmds += f" && sudo sed -i 's/^PASS=.*/PASS={shlex.quote(cert_pass)}/' cert-metadata.sh"
+        def meta_cmds_s(s):   # ops #2610: `s` = 'sudo ' (old text) or '' (run as tak)
+            m = f'cd {fh_dir}/certs && {s}cp cert-metadata.sh cert-metadata.sh.bak 2>/dev/null; true'
+            for var, val in meta_subs:
+                m += f" && {s}sed -i 's/^{var}=.*/{var}={shlex.quote(val)}/' cert-metadata.sh"
+            if cert_pass and cert_pass != 'atakatak':
+                m += f" && {s}sed -i 's/^CAPASS=.*/CAPASS={shlex.quote(cert_pass)}/' cert-metadata.sh"
+                m += f" && {s}sed -i 's/^PASS=.*/PASS={shlex.quote(cert_pass)}/' cert-metadata.sh"
+            return m
         # gh #666: no `sudo -n true` probe (see the deploy path). The first privileged step is the
         # check; the old certificate files are only moved aside after it, so a refusal here leaves
         # them exactly as they were.
-        ok_meta, meta_out = _module_run(cfg, meta_cmds, timeout=30)
+        ok_meta, meta_out = _fedhub_tak_step(cfg, meta_cmds_s, timeout=30)
         if not ok_meta and _fedhub_sudo_refused(meta_out):
             for _ln in _fedhub_sudo_refusal_lines('Certificate rotation', 'patching cert-metadata.sh'):
                 plog(_ln)
@@ -42186,7 +42394,7 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         else:
             plog('✓ cert-metadata patched')
 
-        ok_stash, stash_out = _module_run(cfg, _fedhub_rotate_stash_cmd(fh_dir, ts), timeout=60)
+        ok_stash, stash_out = _module_run(cfg, _fedhub_rotate_stash_cmd(fh_dir, ts, safe=link_safe), timeout=60)
         if not ok_stash:
             plog(f'✗ Could not move the old certificate files aside: {(stash_out or "")[:240]}')
             plog('✗ Certificate rotation failed')
@@ -42196,8 +42404,8 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
 
         cert_cmds = (
             f'cd {fh_dir}/certs && '
-            f'sudo chown -R tak:tak {fh_dir} && '
-            f'sudo -u tak {fh_dir}/certs/makeRootCa.sh --ca-name {shlex.quote(safe_root)} 2>&1 && '
+            + ('' if link_safe else f'sudo chown -R tak:tak {fh_dir} && ')   # ops #2610: done above, checked
+            + f'sudo -u tak {fh_dir}/certs/makeRootCa.sh --ca-name {shlex.quote(safe_root)} 2>&1 && '
             f'echo y | sudo -u tak {fh_dir}/certs/makeCert.sh ca {shlex.quote(safe_int)} 2>&1 && '
             f'sudo -u tak {fh_dir}/certs/makeCert.sh server {shlex.quote(remote_hostname)} 2>&1 && '
             f'echo y | sudo -u tak {fh_dir}/certs/makeCert.sh client webadmin-fed 2>&1'
@@ -42206,7 +42414,7 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         if cert_out:
             plog(cert_out[-3000:] if len(cert_out) > 3000 else cert_out)
         if not ok_cert:
-            ok_back, back_out = _module_run(cfg, _fedhub_rotate_unstash_cmd(fh_dir, ts), timeout=60)
+            ok_back, back_out = _module_run(cfg, _fedhub_rotate_unstash_cmd(fh_dir, ts, safe=link_safe), timeout=60)
             if ok_back:
                 plog('✓ Old certificate files put back, nothing changed')
             else:
@@ -42221,28 +42429,28 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         except Exception as _lk_e:
             plog(f'⚠ CA key lockdown skipped: {str(_lk_e)[:120]}')
 
-        patch_cfg_cmd = (
+        patch_cfg_cmd_s = lambda s: (   # ops #2610: run as tak on the link-safe path
             f'cd {fh_dir}/configs && '
             # the name part only, and the .jks stays (the old pattern ate it: truststore-X.jks became truststore-Y and the
             # hub no longer found its truststore). A name an earlier rotation left without .jks is repaired too (ops #865).
-            f'sudo sed -i -E "s#truststore-[A-Za-z0-9._-]+\\.jks#truststore-{safe_int}.jks#g; '
+            f'{s}sed -i -E "s#truststore-[A-Za-z0-9._-]+\\.jks#truststore-{safe_int}.jks#g; '
             f's#truststore-[A-Za-z0-9_-]+([^A-Za-z0-9._-]|$)#truststore-{safe_int}.jks\\1#g" federation-hub-ui.yml && '
-            f'sudo sed -i "s/takserver\\.jks/{shlex.quote(remote_hostname)}.jks/g" federation-hub-broker.yml && '
-            f'sudo sed -i "s/takserver\\.jks/{shlex.quote(remote_hostname)}.jks/g" federation-hub-ui.yml'
+            f'{s}sed -i "s/takserver\\.jks/{shlex.quote(remote_hostname)}.jks/g" federation-hub-broker.yml && '
+            f'{s}sed -i "s/takserver\\.jks/{shlex.quote(remote_hostname)}.jks/g" federation-hub-ui.yml'
         )
-        ok_cfg, cfg_out = _module_run(cfg, patch_cfg_cmd, timeout=30)
+        ok_cfg, cfg_out = _fedhub_tak_step(cfg, patch_cfg_cmd_s, timeout=30)
         if not ok_cfg:
             plog(f'⚠ Config patch warning: {(cfg_out or "")[:240]}')
         else:
             plog('✓ Federation Hub config files updated')
 
         if cert_pass and cert_pass != 'atakatak':
-            pw_cmd = (
+            pw_cmd_s = lambda s: (   # ops #2610: run as tak on the link-safe path
                 f'cd {fh_dir}/configs && '
-                f'sudo sed -i "s/atakatak/{shlex.quote(cert_pass)}/g" federation-hub-broker.yml && '
-                f'sudo sed -i "s/atakatak/{shlex.quote(cert_pass)}/g" federation-hub-ui.yml'
+                f'{s}sed -i "s/atakatak/{shlex.quote(cert_pass)}/g" federation-hub-broker.yml && '
+                f'{s}sed -i "s/atakatak/{shlex.quote(cert_pass)}/g" federation-hub-ui.yml'
             )
-            _module_run(cfg, pw_cmd, timeout=20)
+            _fedhub_tak_step(cfg, pw_cmd_s, timeout=20)
             plog('✓ Certificate password re-applied to config files')
 
         mgr_cmd = (
@@ -42257,7 +42465,7 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         else:
             plog('⚠ webadmin-fed registration returned non-zero')
 
-        _module_run(cfg, _fedhub_p12_copy_cmd(fh_dir), timeout=15)   # ops #1872: owner = SSH user, mode 600
+        _module_run(cfg, _fedhub_p12_copy_cmd(fh_dir, safe=link_safe), timeout=15)   # ops #1872, ops #2610
         plog('✓ webadmin-fed.p12 copied to $HOME/')
 
         ok_restart, restart_out = _module_run(cfg, 'sudo systemctl restart federation-hub 2>&1', timeout=90)
@@ -46041,12 +46249,13 @@ def _remote_docker_group(deploy_cfg, plog=None):
     return ok
 
 
-def _fedhub_p12_copy_cmd(fh_dir):
+def _fedhub_p12_copy_cmd(fh_dir, safe=False):
     """ops #1872: shell that copies the Federation Hub admin certificate (webadmin-fed.p12) into the SSH user's
     home for download. The copy is made by that user (mktemp: owner = the user, mode 600), with only the read
     done as root, and moved into place only when it has content. The old `sudo cp` left a root-owned file in
     the user's home with the source's mode."""
-    return (f't=$(mktemp "$HOME/.webadmin-fed.XXXXXX") && {{ sudo cat {fh_dir}/certs/files/webadmin-fed.p12 > "$t" 2>/dev/null '
+    rd = 'sudo -n -u tak cat' if safe else 'sudo cat'   # ops #2610: safe = read as `tak`, not root
+    return (f't=$(mktemp "$HOME/.webadmin-fed.XXXXXX") && {{ {rd} {fh_dir}/certs/files/webadmin-fed.p12 > "$t" 2>/dev/null '
             f'&& [ -s "$t" ] && mv -f "$t" "$HOME/webadmin-fed.p12" || rm -f "$t"; }}; true')
 
 
@@ -46076,15 +46285,18 @@ def _module_run(deploy_cfg, cmd, timeout=120, log_fn=None):
     """Run a command locally or remotely based on deployment config.
 
     Returns (ok: bool, output: str).
+
+    ops #2610: the log line names the target only, never the command text. A command can hold a
+    secret (an OAuth client secret, a password), and the deploy log is shown in the UI.
     """
     if deploy_cfg.get('target_mode') == 'remote':
         remote = deploy_cfg.get('remote', {})
         if log_fn:
-            log_fn(f"  [remote] {cmd[:80]}...")
+            log_fn("  [remote] command")
         return _ssh_probe(remote, cmd, timeout=timeout)
     else:
         if log_fn:
-            log_fn(f"  [local] {cmd[:80]}...")
+            log_fn("  [local] command")
         try:
             # v10.0.5 non-root: prepend the broker shim dir to PATH so privileged
             # binaries in this shell string (docker/systemctl/dnf/… and coreutils
@@ -46125,7 +46337,7 @@ def _module_run_root(deploy_cfg, cmd, timeout=120, log_fn=None):
     if deploy_cfg.get('target_mode') != 'remote':
         return _module_run(deploy_cfg, cmd, timeout=timeout, log_fn=log_fn)
     if log_fn:
-        log_fn(f"  [remote] {cmd[:80]}...")
+        log_fn("  [remote] command")   # ops #2610: no command text in the log (see _module_run)
     return _module_run(deploy_cfg, _as_root_sh(cmd), timeout=timeout)
 
 
