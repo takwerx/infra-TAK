@@ -128,15 +128,52 @@ def test_tak_step_runs_the_text_as_tak_when_link_safe_and_the_old_text_else():
 
 
 # ---- the old path keeps its exact text (non-root console, ops #2632) ------------------------------
+# One change on purpose: its two chowns carry -h (ops #2553, the `root-chown-follows-link` rule).
+# The broker's tak-tree step adds -h to a chown below /opt/tak anyway, so the box does the same.
 
 OLD_DER = (
     'sudo mkdir -p /opt/tak/certs && '
-    'sudo chown tak:tak /opt/tak/certs && '
+    'sudo chown -h tak:tak /opt/tak/certs && '
     'echo | openssl s_client -connect ak.example:443 -servername ak.example 2>/dev/null '
     '| openssl x509 -outform DER -out /opt/tak/certs/keycloak.der 2>/dev/null && '
-    'chown tak:tak /opt/tak/certs/keycloak.der && '
+    'chown -h tak:tak /opt/tak/certs/keycloak.der && '
     'chmod 644 /opt/tak/certs/keycloak.der'
 )
+
+
+def _chowns_of_opt_tak(text):
+    """Each chown word list in `text` (shell text or an argv list literal) that names a /opt/tak path."""
+    found = []
+    text = '\n'.join(l for l in text.split('\n') if not l.lstrip().startswith('#'))
+    for m in re.finditer(r"chown(?:'\s*,\s*'|\s+)((?:[^&|;\]\n])*)", text):
+        rest = m.group(1)
+        if '/opt/tak' in rest:
+            found.append(rest)
+    return found
+
+
+def test_every_chown_of_an_opt_tak_name_in_the_der_steps_does_not_follow_a_link():
+    """PROOF (dev a098d7ff, scanners red): `f'{s}chown tak:tak /opt/tak/certs && '` and the root
+    step `['chown', 'tak:tak', '/opt/tak/certs']` had no -h. A plain chown as root follows a link
+    at the name and re-owns its target (ops #2553). Both forms must say -h or --no-dereference."""
+    for name in ('_fedhub_der_cmd', '_fedhub_write_der'):
+        hits = _chowns_of_opt_tak(_src(name))
+        assert hits, f'{name}: no chown of a /opt/tak name found (the check looks at nothing)'
+        for rest in hits:
+            words = re.split(r"[\s',]+", rest)
+            assert '-h' in words or '--no-dereference' in words, (name, rest)
+
+
+def test_write_der_root_steps_on_a_root_console_and_a_remote_host():
+    for cfg in (LOCAL, REMOTE):
+        ran, root = [], []
+        ns = _ns(_module_run=lambda cfg, cmd, timeout=120, log_fn=None: (ran.append(cmd) or (True, '')),
+                 _broker_shim_env=lambda: None)
+        ns['os'] = _euid(0)
+        ns['_fedhub_root_run'] = lambda cfg, argv, timeout=120: (root.append(argv) or (True, ''))
+        assert ns['_fedhub_write_der'](cfg, 'ak.example', 443)[0]
+        assert root == [['mkdir', '-p', '/opt/tak/certs'], ['chown', '-h', 'tak:tak', '/opt/tak/certs']], cfg
+        assert ran == [ns['_fedhub_der_cmd']('ak.example', 443, '')], cfg
 
 
 def _old_patch(fh_dir, ak_public, client_id, client_secret, redirect_uri, oidc, auth, token):

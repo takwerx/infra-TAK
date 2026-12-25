@@ -41844,16 +41844,17 @@ def _fedhub_backup_link_safe(cfg, fh_dir, ts, sources):
 
 def _fedhub_der_cmd(ak_host, port, s, listing=False):
     """Shell text that saves the Authentik TLS certificate as keycloak.der (the hub's OAuth
-    trust). `s` is 'sudo ' for the old form; '' gives the link-safe form (ops #2610): run as
+    trust). `s` is 'sudo ' for the old form (its chowns carry -h, ops #2553); '' gives the
+    link-safe form (ops #2610): run as
     `tak` in /opt/tak/certs, written to a new name and moved into place, so a link at
     keycloak.der is replaced, not followed. The caller makes and owns the folder first."""
     fetch = (f'echo | openssl s_client -connect {ak_host}:{port} -servername {ak_host} 2>/dev/null '
              f'| openssl x509 -outform DER -out ')
     if s:
         return (f'{s}mkdir -p /opt/tak/certs && '
-                f'{s}chown tak:tak /opt/tak/certs && '
+                f'{s}chown -h tak:tak /opt/tak/certs && '
                 f'{fetch}/opt/tak/certs/keycloak.der 2>/dev/null && '
-                f'chown tak:tak /opt/tak/certs/keycloak.der && '
+                f'chown -h tak:tak /opt/tak/certs/keycloak.der && '
                 f'chmod 644 /opt/tak/certs/keycloak.der'
                 + (' && ls -la /opt/tak/certs/keycloak.der' if listing else ''))
     return _fedhub_as_tak(
@@ -41867,7 +41868,8 @@ def _fedhub_write_der(cfg, ak_host, port, listing=False):
     /opt/tak/certs and gives it to `tak`, then `tak` writes the file. Returns (ok, output)."""
     if not _fedhub_link_safe(cfg):
         return _module_run(cfg, _fedhub_der_cmd(ak_host, port, 'sudo ', listing), timeout=30)
-    for argv in (['mkdir', '-p', '/opt/tak/certs'], ['chown', 'tak:tak', '/opt/tak/certs']):
+    # ops #2553: -h, so a link at the folder name is re-owned, never followed.
+    for argv in (['mkdir', '-p', '/opt/tak/certs'], ['chown', '-h', 'tak:tak', '/opt/tak/certs']):
         ok, out = _fedhub_root_run(cfg, argv, timeout=30)
         if not ok:
             return ok, out
