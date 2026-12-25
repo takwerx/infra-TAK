@@ -99314,7 +99314,10 @@ def _ak_directory_watch_tick(plog):
             return did
         st['last_refresh'] = now
         did['refreshed'] = users
-        want = {u: snap[u] for u in users if u in snap}    # removed users: nothing to wait for
+        # Removed users: nothing to wait for. AnonymousUser (ops #2600): Authentik's user list leaves
+        # it out (exclude_anonymous), so LDAP never answers for it; waiting for it always ran the
+        # full 30 s and logged "LDAP didn't show it" on the first change after install.
+        want = {u: snap[u] for u in users if u in snap and u != 'AnonymousUser'}
         if not want:
             # Only removals / deactivations: nobody new to look up, so no drop window.
             plog(f"  LDAP outpost refreshed (directory changed: {_ak_log_names(users)})")
@@ -99398,20 +99401,37 @@ _ak_ldap_cache_watch = {'snap': None, 'pending': set(), 'last_flush': 0.0, 'trie
 def _ak_user_credential_snapshot():
     """{username: (is_active, password_change_date text)} for every Authentik user, from
     Authentik's database (one query). None when it can't be read (no Authentik here,
-    container down)."""
+    container down, the second server unreachable). Authentik on a second server (ops #2600):
+    the read runs there over SSH."""
     sql = ("SELECT coalesce(json_object_agg(username, json_build_array(is_active, password_change_date::text)), "
            "'{}') FROM authentik_core_user;")
+    ak_cfg = _remote_authentik_cfg()
+    if ak_cfg:
+        # ops #2600: Authentik on a SECOND server has no authentik-postgresql-1 on this box, so the
+        # local read below always failed and the sign-in cache flush (and the offboarding watch)
+        # never saw a changed password. Same fix as _ak_directory_snapshot (ops #2559).
+        _pg = ' '.join(shlex.quote(a) for a in ('docker', 'exec', 'authentik-postgresql-1', 'psql', '-U', 'authentik',
+                                                '-d', 'authentik', '-tA', '-c', sql))
+        try:
+            ok, out = _module_run_root(ak_cfg, _pg, timeout=15)
+        except Exception:
+            return None
+        if not ok:
+            return None
+        text = ((out or '').strip().splitlines() or [''])[-1].strip() or '{}'
+    else:
+        try:
+            r = subprocess.run(_sudo_wrap(['docker', 'exec', 'authentik-postgresql-1', 'psql', '-U', 'authentik',
+                                           '-d', 'authentik', '-tA', '-c', sql]),
+                               capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+                               env=_broker_env_for(15))
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        text = (r.stdout or '').strip() or '{}'
     try:
-        r = subprocess.run(_sudo_wrap(['docker', 'exec', 'authentik-postgresql-1', 'psql', '-U', 'authentik',
-                                       '-d', 'authentik', '-tA', '-c', sql]),
-                           capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
-                           env=_broker_env_for(15))
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-        return None
-    if r.returncode != 0:
-        return None
-    try:
-        data = json.loads((r.stdout or '').strip() or '{}')
+        data = json.loads(text)
     except ValueError:
         return None
     if not isinstance(data, dict):
@@ -99444,15 +99464,29 @@ def _ak_ldap_binders_built(since_epoch):
     """How many times the LDAP outpost logged 'initialized direct binder' since since_epoch.
     It logs that when it builds a direct binder AND when it builds a new bind cache (a cache
     is built on top of a new direct binder); it logs nothing when it keeps the old cache.
-    None when the log can't be read."""
-    try:
-        r = subprocess.run(_sudo_wrap(['docker', 'logs', '--since', str(int(since_epoch)), 'authentik-ldap-1']),
-                           capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-        return None
-    if r.returncode != 0:
-        return None
-    return sum(1 for ln in ((r.stdout or '') + (r.stderr or '')).splitlines() if '"initialized direct binder"' in ln)
+    None when the log can't be read. Authentik on a second server (ops #2600): the outpost
+    container runs there, so the log is read there over SSH."""
+    since = str(int(since_epoch))
+    ak_cfg = _remote_authentik_cfg()
+    if ak_cfg:
+        _cmd = ' '.join(shlex.quote(a) for a in ('docker', 'logs', '--since', since, 'authentik-ldap-1')) + ' 2>&1'
+        try:
+            ok, out = _module_run_root(ak_cfg, _cmd, timeout=20)
+        except Exception:
+            return None
+        if not ok:
+            return None
+        text = out or ''
+    else:
+        try:
+            r = subprocess.run(_sudo_wrap(['docker', 'logs', '--since', since, 'authentik-ldap-1']),
+                               capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        text = (r.stdout or '') + (r.stderr or '')
+    return sum(1 for ln in text.splitlines() if '"initialized direct binder"' in ln)
 
 
 def _ak_ldap_set_bind_mode(base, headers, pks, mode):
