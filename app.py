@@ -71643,11 +71643,25 @@ def _patch_cloudtak_tiles_arm64(cloudtak_dir=None):
 # NODE_OPTIONS, not `npm run test -- --test-skip-pattern`: tsx --test ignores the trailing flag
 # (✅ verified 2026-11-02 in node:26-alpine3.24 on test6). Tracked file: re-apply after every
 # checkout, like the arm64 base patch.
-_CLOUDTAK_TILES_LIVE_SKIP = 'NODE_OPTIONS=--test-skip-pattern=live.network '
+#
+# ops #2703 (CloudTAK v14.21.2): one more test fails in that same build, offline. "Access:
+# canReadScoped agrees with the CloudTAK API" imports api/common/access.ts, but upstream's
+# Dockerfile.compose copies only tasks/pmtiles/ and api/derived-types.d.ts into the image, so the
+# import has no file ("Cannot find module '/workspace/api/common/access.ts'"). The test only
+# compares two copies of one function for upstream developers; skipping it by its exact name
+# leaves the other canReadScoped test and every other offline test running (✅ verified
+# 2026-12-25: tiles built and CloudTAK signed in on a fresh box with this pattern, run
+# fi-20261225-092711). The value is quoted because it holds `(`, `|` and so no space for
+# NODE_OPTIONS (it splits on spaces).
+_CLOUDTAK_TILES_LIVE_SKIP = 'NODE_OPTIONS="--test-skip-pattern=(live.network|canReadScoped.agrees)" '
+# The first form of this patch (live.network only). A box an older infra-TAK patched keeps it
+# when upstream's Dockerfile did not change between two tags: upgrade it in place.
+_CLOUDTAK_TILES_LIVE_SKIP_OLD = 'NODE_OPTIONS=--test-skip-pattern=live.network '
 _CLOUDTAK_TILES_TEST_RE = re.compile(r'(?m)(^RUN[ \t]+|&&[ \t]*)(npm run test\b)')
 _CLOUDTAK_REMOTE_TILES_LIVE_PERL = (
     "cd ~/CloudTAK && f=" + _CLOUDTAK_TILES_DOCKERFILE + " && [ -f \"$f\" ] && "
-    "perl -i -pe 's/(^RUN[ \\t]+|&&[ \\t]*)(npm run test\\b)/${1}" + _CLOUDTAK_TILES_LIVE_SKIP + "$2/ "
+    "perl -i -pe 's/\\Q" + _CLOUDTAK_TILES_LIVE_SKIP_OLD + "\\E/" + _CLOUDTAK_TILES_LIVE_SKIP + "/; "
+    "s/(^RUN[ \\t]+|&&[ \\t]*)(npm run test\\b)/${1}" + _CLOUDTAK_TILES_LIVE_SKIP + "$2/ "
     "unless /test-skip-pattern/' \"$f\"; true"
 )
 
@@ -71662,9 +71676,13 @@ def _patch_cloudtak_tiles_live_tests(cloudtak_dir=None):
         return False
     with open(path) as f:
         cur = f.read()
-    if 'test-skip-pattern' in cur:
+    if _CLOUDTAK_TILES_LIVE_SKIP_OLD in cur:
+        new = cur.replace(_CLOUDTAK_TILES_LIVE_SKIP_OLD, _CLOUDTAK_TILES_LIVE_SKIP)
+    elif 'test-skip-pattern' in cur:
         return False
-    new = _CLOUDTAK_TILES_TEST_RE.sub(r'\1' + _CLOUDTAK_TILES_LIVE_SKIP + r'\2', cur, count=1)
+    else:
+        new = _CLOUDTAK_TILES_TEST_RE.sub(lambda m: m.group(1) + _CLOUDTAK_TILES_LIVE_SKIP + m.group(2),
+                                          cur, count=1)
     if new == cur:
         return False
     with open(path, 'w') as f:

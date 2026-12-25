@@ -21,6 +21,11 @@ A customer box failed 13.116.1 -> 13.117.1 four times at
 "... (live network)" fetch real tiles from maps.six.nsw.gov.au and sampleserver6.arcgisonline.com,
 and when the box can't reach them the tile route answers 400 ("actual: 400, expected: 200").
 infra-TAK now skips only those tests in the image build, after every checkout.
+
+ops #2703: CloudTAK v14.21.2 added a test that fails with no network at all. "Access: canReadScoped
+agrees with the CloudTAK API" imports ../../../api/common/access.ts, and tasks/pmtiles/Dockerfile.compose
+copies no api/common, so the tiles build died with ERR_MODULE_NOT_FOUND and every Deploy or Update
+rolled back. The same patch now skips that one test by its name too.
 """
 
 import ast
@@ -58,9 +63,13 @@ RUN npm run lint \\
 
 CMD ["npm", "run", "prod"]
 """
-PATCHED_TEST_LINE = '    && NODE_OPTIONS=--test-skip-pattern=live.network npm run test \\\n'
+SKIP = 'NODE_OPTIONS="--test-skip-pattern=(live.network|canReadScoped.agrees)"'
+OLD_SKIP = 'NODE_OPTIONS=--test-skip-pattern=live.network'
+PATCHED_TEST_LINE = f'    && {SKIP} npm run test \\\n'
+OLD_PATCHED_TEST_LINE = f'    && {OLD_SKIP} npm run test \\\n'
 
-NAMES = ('_CLOUDTAK_TILES_DOCKERFILE', '_CLOUDTAK_TILES_LIVE_SKIP', '_CLOUDTAK_TILES_TEST_RE',
+NAMES = ('_CLOUDTAK_TILES_DOCKERFILE', '_CLOUDTAK_TILES_LIVE_SKIP', '_CLOUDTAK_TILES_LIVE_SKIP_OLD',
+         '_CLOUDTAK_TILES_TEST_RE',
          '_CLOUDTAK_REMOTE_TILES_LIVE_PERL', '_patch_cloudtak_tiles_live_tests',
          '_patch_cloudtak_tiles_arm64')
 
@@ -111,7 +120,7 @@ def test_idempotent(tmp_path):
 def test_plain_run_test_line(tmp_path):
     ct = _box(tmp_path, df='FROM node:26-alpine\nRUN npm run test\n')
     _load()['_patch_cloudtak_tiles_live_tests'](str(ct))
-    assert _df(ct) == 'FROM node:26-alpine\nRUN NODE_OPTIONS=--test-skip-pattern=live.network npm run test\n'
+    assert _df(ct) == f'FROM node:26-alpine\nRUN {SKIP} npm run test\n'
 
 
 def test_no_test_step_or_no_file_is_a_noop(tmp_path):
@@ -169,6 +178,62 @@ def test_patched_command_really_skips_live_tests(tmp_path):
     assert stock.returncode != 0
     assert patched.returncode == 0, patched.stdout + patched.stderr
     assert re.search(r'pass 1\b', patched.stdout)
+
+
+def test_skips_the_access_test_that_needs_api_common_ops2703(tmp_path):
+    """The skip list names both tests, as one quoted value with no space (NODE_OPTIONS splits on spaces)."""
+    ct = _box(tmp_path)
+    _load()['_patch_cloudtak_tiles_live_tests'](str(ct))
+    line = next(ln for ln in _df(ct).splitlines() if 'npm run test' in ln)
+    assert 'canReadScoped.agrees' in line and 'live.network' in line
+    value = re.search(r'NODE_OPTIONS="([^"]*)"', line).group(1)
+    assert ' ' not in value
+    assert 'canReadScoped.agrees' in value
+
+
+def test_upgrades_a_box_the_first_patch_already_edited_ops2703(tmp_path):
+    """Upstream's file did not change between two tags, so the checkout keeps the old edit: upgrade it."""
+    old = UPSTREAM_DF.replace('    && npm run test \\\n', OLD_PATCHED_TEST_LINE)
+    ct = _box(tmp_path, df=old)
+    fn = _load()['_patch_cloudtak_tiles_live_tests']
+    assert fn(str(ct)) is True
+    assert _df(ct) == UPSTREAM_DF.replace('    && npm run test \\\n', PATCHED_TEST_LINE)
+    assert fn(str(ct)) is False
+
+
+@pytest.mark.skipif(not shutil.which('perl'), reason='perl not installed')
+def test_remote_perl_upgrades_the_old_edit_ops2703(tmp_path):
+    old = UPSTREAM_DF.replace('    && npm run test \\\n', OLD_PATCHED_TEST_LINE)
+    ct = _box(tmp_path, df=old)
+    cmd = _load()['_CLOUDTAK_REMOTE_TILES_LIVE_PERL']
+    env = dict(os.environ, HOME=str(tmp_path))
+    for _ in range(2):
+        r = subprocess.run(['sh', '-c', cmd], env=env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stderr
+        assert _df(ct) == UPSTREAM_DF.replace('    && npm run test \\\n', PATCHED_TEST_LINE)
+
+
+@pytest.mark.skipif(not _node_has_skip_pattern(), reason='needs node >= 22.1 (--test-skip-pattern)')
+def test_patched_command_skips_the_missing_api_common_import_ops2703(tmp_path):
+    """The shape of tasks/pmtiles/test/access.test.ts at v14.21.2: the second test imports a file the
+    image does not hold. Stock fails; patched passes, and the sibling test with the same prefix still runs."""
+    (tmp_path / 'a.test.mjs').write_text(
+        "import test from 'node:test';\n"
+        "test('Access: canReadScoped', () => {});\n"
+        "test('Access: canReadScoped agrees with the CloudTAK API', async () => {\n"
+        "  await import(new URL('../../../api/common/access.ts', import.meta.url).href);\n"
+        "});\n")
+    ct = _box(tmp_path)
+    _load()['_patch_cloudtak_tiles_live_tests'](str(ct))
+    line = next(ln for ln in _df(ct).splitlines() if 'npm run test' in ln)
+    prefix = line.split('npm run test')[0].replace('&&', '').strip()
+    stock = subprocess.run(['sh', '-c', 'node --test a.test.mjs'], cwd=tmp_path,
+                           capture_output=True, text=True, timeout=60)
+    patched = subprocess.run(['sh', '-c', f'{prefix} node --test a.test.mjs'], cwd=tmp_path,
+                             capture_output=True, text=True, timeout=60)
+    assert stock.returncode != 0
+    assert patched.returncode == 0, patched.stdout + patched.stderr
+    assert re.search(r'pass 1\b', patched.stdout) and 'ERR_MODULE_NOT_FOUND' not in patched.stdout
 
 
 def _body(name):
