@@ -1,0 +1,212 @@
+{% extends 'base.html' %}
+{% block title %}TAK UAS Log — infra-TAK{% endblock %}
+{% block page_css %}<style>
+*{box-sizing:border-box;margin:0;padding:0}
+.main{flex:1;padding:32px;overflow-y:auto;min-height:100vh}
+.card{background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:22px 24px;margin-bottom:20px}
+.card-title{font-size:11px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--text-dim);margin-bottom:16px}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:9px 18px;border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;cursor:pointer;border:none;transition:all .2s;text-transform:none;letter-spacing:normal}
+.btn:disabled{opacity:.4;cursor:not-allowed}
+.btn-primary{background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff}
+.btn-danger{background:rgba(239,68,68,.1);color:var(--red);border:1px solid rgba(239,68,68,.2)}
+.btn-secondary{background:var(--border);color:var(--text-secondary);border:1px solid var(--border)}
+.mono{font-family:'JetBrains Mono',monospace}
+.text{font-size:13px;color:var(--text-secondary);line-height:1.7}
+.dim{font-size:12px;color:var(--text-dim);line-height:1.7}
+.log-box{background:#050810;border:1px solid var(--border);border-radius:8px;padding:14px;max-height:340px;min-height:120px;overflow-y:auto;font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.6;color:#94a3b8;white-space:pre-wrap;word-break:break-word}
+.warn-box{background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.25);border-radius:8px;padding:12px 14px;font-size:12px;color:#f59e0b;line-height:1.6;margin-bottom:16px}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+.field{margin-top:14px;max-width:460px}
+.field label{display:block;font-size:12px;color:var(--text-dim);margin-bottom:6px}
+.field input{width:100%;background:#050810;border:1px solid var(--border);border-radius:8px;padding:10px 12px;color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:12px}
+.choice{display:block;font-size:13px;color:var(--text-secondary);line-height:1.6;margin-bottom:8px;cursor:pointer}
+.inst{border:1px solid var(--border);border-radius:10px;padding:16px 18px;margin-bottom:14px}
+.inst a{color:var(--cyan);word-break:break-all}
+[hidden]{display:none!important}
+</style>{% endblock %}
+{% block content %}<div class="main">
+
+<div style="display:flex;align-items:center;gap:16px;margin-bottom:28px;padding-bottom:20px;border-bottom:1px solid var(--border)">
+  <img src="/static/logos/uaslog-logo.png" alt="" style="width:44px;height:44px;object-fit:contain">
+  <div>
+    <div class="mono" style="font-size:20px;font-weight:700;color:var(--text-primary);letter-spacing:.04em">TAK UAS Log</div>
+    <div class="dim" style="margin-top:4px">Drone flight logs, pilots, equipment and maintenance</div>
+  </div>
+</div>
+
+<div class="card" id="listCard" {% if not uaslog.get('installed') %}hidden{% endif %}>
+  <div class="card-title">Deployments</div>
+  <div id="list"><p class="dim">Loading…</p></div>
+  <div class="row"><button class="btn btn-primary" id="updateAll" onclick="job('/api/uaslog/update-all', {}, 'Update every deployment to the newest release?\n\nEach one is stopped, backed up and started again. If the new version does not start, the old one is put back.')" disabled>Update all</button></div>
+</div>
+
+<div class="card" id="logCard" {% if not deploying and not ops_running %}hidden{% endif %}>
+  <div class="card-title" id="logTitle">Log</div>
+  <div class="log-box" id="logBox"></div>
+</div>
+
+<div class="card">
+  <div class="card-title">New deployment</div>
+  {% if not ul_authentik %}<div class="warn-box">Deploy Authentik first. It protects the sign-in.</div>{% endif %}
+  {% if not settings.get('fqdn') %}<div class="warn-box">Set up a domain on the Caddy page first.</div>{% endif %}
+  <label class="choice" id="mainChoice"><input type="radio" name="kind" value="main" onchange="showKind()"> Main: one flight log for this server</label>
+  <label class="choice"><input type="radio" name="kind" value="agency" onchange="showKind()"> Agency: its own data, address and access group</label>
+  <label class="choice" id="adoptChoice" hidden><input type="radio" name="kind" value="adopt" onchange="showKind()"> Take over the TAK UAS Log that already runs on this server</label>
+
+  <div id="agencyFields" hidden>
+    <div class="field"><label for="slug">Short name, used in the address (for example corona)</label><input id="slug" maxlength="32" autocomplete="off" oninput="showAddress()"></div>
+    <div class="field"><label for="agencyName">Agency name (for example Corona)</label><input id="agencyName" maxlength="60" autocomplete="off"></div>
+  </div>
+  <div id="adoptFields" hidden>
+    <p class="text" id="adoptInfo" style="margin-top:10px"></p>
+    <div class="warn-box" id="adoptProblem" style="margin-top:10px" hidden></div>
+    <div class="field"><label for="host">Address people use for it now</label><input id="host" autocomplete="off" placeholder="{{ ul_host }}"></div>
+    <p class="dim" style="margin-top:10px">Its data is backed up first and the flights are counted before and after. The old container is stopped and kept. If anything fails, it is started again.</p>
+  </div>
+  <p class="dim" id="address" style="margin-top:12px"></p>
+  <p class="dim">Authentik admins and members of its access group can sign in. The group is created for you.</p>
+  <div class="row"><button class="btn btn-primary" id="deployBtn" onclick="startDeploy()" disabled>Deploy</button></div>
+</div>
+
+<p class="dim">TAK UAS Log is free software (AGPL-3.0): <a href="https://github.com/cfd2474/open-dronelog" rel="noopener" target="_blank" style="color:var(--text-dim);text-decoration:underline">github.com/cfd2474/open-dronelog</a></p>
+
+<script>
+const MAIN_HOST = {{ (ul_host or '')|tojson }};
+const READY = {{ (ul_authentik and settings.get('fqdn'))|tojson }};
+const $ = id => document.getElementById(id);
+let busy = {{ (deploying or ops_running)|tojson }}, adoptOk = false, hasMain = false;
+
+async function api(url, data){
+  try {
+    const r = await fetch(url, data === undefined ? {} :
+      {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+    return await r.json();
+  } catch(e) { return {error:'The console did not answer. Reload the page and try again.'}; }
+}
+// Text only: names and log lines never reach the page as HTML.
+function el(tag, cls, text){
+  const e = document.createElement(tag);
+  if(cls) e.className = cls;
+  if(text !== undefined) e.textContent = text;
+  return e;
+}
+function size(n){ return n > 1e9 ? (n/1e9).toFixed(1)+' GB' : n > 1e6 ? (n/1e6).toFixed(1)+' MB' : Math.ceil(n/1e3)+' kB'; }
+function kind(){ const c = document.querySelector('input[name=kind]:checked'); return c ? c.value : ''; }
+
+function showAddress(){
+  const [first, ...rest] = MAIN_HOST.split('.'), slug = $('slug').value.trim();
+  const host = !MAIN_HOST || !kind() ? '' : kind() === 'main' ? MAIN_HOST
+    : kind() === 'agency' && slug ? [first, slug, ...rest].join('.') : '';
+  $('address').textContent = host ? 'Address: https://' + host + '. This name needs a DNS record that points to this server.' : '';
+}
+function showKind(){
+  $('agencyFields').hidden = kind() !== 'agency';
+  $('adoptFields').hidden = kind() !== 'adopt';
+  $('deployBtn').textContent = kind() === 'adopt' ? 'Take over' : 'Deploy';
+  $('deployBtn').disabled = busy || !READY || !kind() || (kind() === 'adopt' && !adoptOk);
+  showAddress();
+}
+async function startDeploy(){
+  const k = kind(), body = k === 'agency'
+    ? {agency_specific:true, slug:$('slug').value.trim(), agency_name:$('agencyName').value.trim()}
+    : k === 'adopt' ? {adopt:true, host:$('host').value.trim() || MAIN_HOST} : {};
+  if(k === 'adopt' && !confirm('Take over the existing TAK UAS Log?\n\nIt is offline for a few minutes while its data is backed up.')) return;
+  const d = await api('/api/uaslog/deploy', body);
+  if(d.error){ alert(d.error); return; }
+  follow('/api/uaslog/log', 'Deploy');
+}
+async function job(url, data, question){
+  if(question && !confirm(question)) return;
+  const d = await api(url, data);
+  if(d.error){ alert(d.error); return; }
+  follow('/api/uaslog/ops', 'Log');
+}
+function follow(url, title){
+  busy = true; $('logCard').hidden = false; $('logTitle').textContent = title;
+  document.querySelectorAll('.btn').forEach(b => { b.disabled = true; });
+  const t = setInterval(async () => {
+    const d = await api(url);
+    if(d.error && d.running === undefined) return;        // the console restarts: keep asking
+    const box = $('logBox');
+    box.textContent = (d.log || d.entries || []).join('\n');
+    box.scrollTop = box.scrollHeight;
+    if(d.running) return;
+    clearInterval(t); busy = false;
+    $('logTitle').textContent = title + (d.error ? ': failed' : ': finished');
+    load();
+  }, 1500);
+}
+async function withPassword(question, send){
+  if(question && !confirm(question)) return;
+  const pw = prompt('Confirm with your infra-TAK admin password:');
+  if(pw) await send(pw);
+}
+
+function card(i){
+  const base = '/api/uaslog/instances/' + encodeURIComponent(i.id) + '/';
+  const c = el('div', 'inst'), head = el('p', 'text');
+  head.append(el('b', '', i.label), ' · ' + (i.running ? 'running' : 'stopped') + ' · version ' + (i.version || 'unknown'));
+  if(i.update_available) head.append(el('span', '', ' · update available'));
+  const link = el('a', 'mono', i.url); link.href = i.url; link.target = '_blank'; link.rel = 'noopener';
+  const address = el('p', 'dim'); address.append(link);
+  c.append(head, address, el('p', 'dim', 'Access group in Authentik: ' + i.group));
+  c.append(el('p', 'dim', i.backups.length
+    ? 'Newest backup: ' + new Date(i.backups[0].time * 1000).toLocaleString() + ', ' + size(i.backups[0].bytes) + ' (' + i.backups.length + ' kept)'
+    : 'No backup yet'));
+  if(i.caddy_by_hand) c.append(el('p', 'dim', 'Your own entry in the Caddyfile serves this address. infra-TAK does not change it.'));
+  const row = el('div', 'row'), box = el('div', 'log-box'); box.hidden = true; box.style.marginTop = '14px';
+  const add = (text, fn, cls) => { const b = el('button', 'btn ' + (cls || 'btn-secondary'), text); b.disabled = busy; b.onclick = fn; row.append(b); };
+  const control = async a => {
+    const d = await api(base + 'control', {action:a});
+    if(!d.success) alert(d.error || d.output || 'That did not work.');
+    load();
+  };
+  if(i.update_available) add('Update', () => job(base + 'update', {}, 'Update ' + i.label + '?\n\nIt is stopped, backed up and started again. If the new version does not start, the old one is put back.'), 'btn-primary');
+  if(i.running) { add('Restart', () => control('restart')); add('Stop', () => control('stop')); }
+  else add('Start', () => control('start'));
+  add('Logs', async () => {
+    if(!box.hidden){ box.hidden = true; return; }
+    const d = await api(base + 'logs');
+    box.textContent = d.error || (d.lines || []).join('\n') || 'No log lines.';
+    box.hidden = false; box.scrollTop = box.scrollHeight;
+  });
+  add('Back up', () => job(base + 'backup', {}, 'Back up ' + i.label + '?\n\nIt is offline while the backup is made.'));
+  add('Repair sign-in', () => job(base + 'repair', {}));
+  add('Profile password', () => withPassword('', async pw => {
+    const d = await api(base + 'master-password', {password:pw});
+    if(d.error){ alert(d.error); return; }
+    box.textContent = 'Password for creating and deleting profiles: ' + (d.password || 'none is set');
+    box.hidden = false;
+  }));
+  add('Remove', () => withPassword('Remove ' + i.label + '?\n\nIts address stops working. The next question asks about the flight data.', async pw => {
+    const wipe = prompt('Type DELETE to also delete all flight data and backups. Leave this empty to keep them.');
+    if(wipe === null) return;
+    if(wipe && wipe !== 'DELETE'){ alert('Nothing was removed. Type DELETE, or leave it empty.'); return; }
+    await job(base + 'remove', {password:pw, delete_data:wipe === 'DELETE'});
+  }), 'btn-danger');
+  c.append(row, box);
+  return c;
+}
+async function load(){
+  const d = await api('/api/uaslog/instances');
+  const list = $('list'), rows = d.instances || [];
+  $('listCard').hidden = !rows.length && !d.error;
+  list.replaceChildren(...(d.error ? [el('p', 'dim', d.error)] : rows.map(card)));
+  $('updateAll').disabled = busy || !rows.some(i => i.update_available);
+  hasMain = rows.some(i => i.id === 'main');
+  $('mainChoice').hidden = hasMain;
+  const a = hasMain ? {found:false} : await api('/api/uaslog/adoptable');
+  $('adoptChoice').hidden = !a.found;
+  adoptOk = !!a.found && !a.problem;
+  if(a.found){
+    $('adoptInfo').textContent = 'Found: version ' + (a.version || 'unknown') + ', data volume ' + (a.volume || 'unknown') + '.';
+    $('adoptProblem').hidden = !a.problem; $('adoptProblem').textContent = a.problem;
+  }
+  const c = document.querySelector('input[name=kind]:checked');
+  if(!c || c.closest('label').hidden) document.querySelector('input[name=kind][value=' + (hasMain ? 'agency' : 'main') + ']').checked = true;
+  showKind();
+}
+load();
+{% if deploying %}follow('/api/uaslog/log', 'Deploy');{% elif ops_running %}follow('/api/uaslog/ops', 'Log');{% endif %}
+</script>
+</div>{% endblock %}

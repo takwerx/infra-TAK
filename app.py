@@ -97,6 +97,7 @@ from collections import defaultdict, deque
 # built at the bottom of this file (mod_registry.load_all/init_registry).
 import modules as mod_registry
 from modules import atlas_access as _atlas_access
+from modules import uaslog_access as _uaslog_access
 from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branch
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
@@ -7354,6 +7355,19 @@ def _detect_modules_uncached():
             'route': _mr_desc['route'], 'priority': _mr_desc['priority'], 'conflicts': [],
             'requires_modules': list(_mr_desc.get('requires_modules') or [])}
 
+    # TAK UAS Log — registry-resident (modules/uaslog.py).
+    _ul_desc = mod_registry.MODULES.get('uaslog')
+    if _ul_desc:
+        try:
+            _ul_state = _ul_desc['detect'](mod_registry.get_ctx())
+        except Exception:
+            _ul_state = {}
+        modules['uaslog'] = {'name': _ul_desc['name'],
+            'installed': bool(_ul_state.get('installed')), 'running': bool(_ul_state.get('running')),
+            'description': _ul_desc['description'], 'icon': _ul_desc['icon'],
+            'icon_url': _ul_desc.get('icon_url'),
+            'route': _ul_desc['route'], 'priority': _ul_desc['priority'], 'conflicts': []}
+
     # Wazuh agent — registry-resident (modules/wazuh.py), ops #1421. Installed means the real
     # package is installed (dpkg/rpm), never that a folder exists.
     _wz_desc = mod_registry.MODULES.get('wazuh')
@@ -8114,6 +8128,9 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
     mrm = modules.get('meshrelay', {})
     if mrm.get('installed'):
         parts.append(link('/meshrelay', '<img src="/static/logos/meshrelay-logo.png" alt="" class="nav-icon" style="height:24px;width:24px;object-fit:contain;display:block"><span>MeshRelay</span>', 'MeshRelay'))
+    ulm = modules.get('uaslog', {})
+    if ulm.get('installed'):
+        parts.append(link('/uaslog', '<img src="/static/logos/uaslog-logo.png" alt="" class="nav-icon" style="height:24px;width:24px;object-fit:contain;display:block"><span>TAK UAS Log</span>', 'TAK UAS Log'))
     wzm = modules.get('wazuh', {})
     if wzm.get('installed'):
         parts.append(link('/wazuh', '<img src="/static/logos/wazuh-threat-intelligence.svg" alt="" class="nav-icon" style="height:22px;width:22px;object-fit:contain;display:block"><span>Wazuh agent</span>', 'Wazuh agent'))
@@ -25933,6 +25950,7 @@ def guarddog_page():
         {'id': 'mediamtx', 'name': 'MediaMTX', 'monitored': modules.get('mediamtx', {}).get('installed'), 'monitors': [{'name': 'Service', 'id': 'mediamtx_svc', 'interval': '1 min', 'desc': 'Checks systemd mediamtx. Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'}]},
         {'id': 'tak_video_restreamer', 'name': 'TAK Video Restreamer', 'monitored': modules.get('tak_video_restreamer', {}).get('installed'), 'monitors': [{'name': 'Container / HTTP', 'id': 'tvr_http', 'interval': '1 min', 'desc': 'Checks tak-video-restreamer container health (GET /login on port 3100). Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'}]},
         {'id': 'meshrelay', 'name': 'MeshRelay', 'monitored': modules.get('meshrelay', {}).get('installed'), 'monitors': [{'name': 'Service / login / dashboard', 'id': 'meshrelay_http', 'interval': '1 min', 'desc': 'Checks the ptt-server service is running, the dashboard answers on its loopback port, and config.json still requires a login (auth_enabled true) and keeps the dashboard on 127.0.0.1 (web_bind). Fails if anyone turns the login off or opens the dashboard port to the outside.'}]},
+        {'id': 'uaslog', 'name': 'TAK UAS Log', 'monitored': modules.get('uaslog', {}).get('installed'), 'monitors': [{'name': 'Web app', 'id': 'uaslog_http', 'interval': '1 min', 'desc': 'Checks that every TAK UAS Log deployment answers on its loopback port, including its database.'}]},
         {'id': 'simulator', 'name': 'TAK Simulator', 'monitored': modules.get('simulator', {}).get('installed'), 'monitors': [{'name': 'Container', 'id': 'simulator_ctr', 'interval': '1 min', 'desc': 'Checks the tak-simulator container is running (liveness only). A scenario that is not running is normal and never alerts.'}]},
         {'id': 'nodered', 'name': 'Node-RED', 'monitored': modules.get('nodered', {}).get('installed'), 'monitors': [{'name': 'Container / HTTP', 'id': 'nodered_http', 'interval': '1 min', 'desc': 'Checks Node-RED HTTP (1880). Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'}]},
         {'id': 'cloudtak', 'name': 'CloudTAK', 'monitored': modules.get('cloudtak', {}).get('installed'), 'monitors': [{'name': 'Container', 'id': 'cloudtak_ctr', 'interval': '1 min', 'desc': "Checks CloudTAK container. Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops. Also repairs CloudTAK by itself when it was recreated without the infra-TAK settings (e.g. by a TAK Portal marketplace install), at most 3 times an hour; emails only if that repair does not work."}]},
@@ -34040,6 +34058,7 @@ def _guarddog_service_monitor_ids(settings):
         'mediamtx': ['mediamtx_svc'],
         'tak_video_restreamer': ['tvr_http'],
         'meshrelay': ['meshrelay_http'],
+        'uaslog': ['uaslog_http'],
         'simulator': ['simulator_ctr'],
         'nodered': ['nodered_http'],
         'cloudtak': ['cloudtak_ctr'],
@@ -34074,6 +34093,8 @@ def _guarddog_monitored_service_ids(settings):
         ids.append('simulator')
     if modules.get('meshrelay', {}).get('installed'):
         ids.append('meshrelay')
+    if modules.get('uaslog', {}).get('installed'):
+        ids.append('uaslog')
     if modules.get('nodered', {}).get('installed'):
         ids.append('nodered')
     if modules.get('cloudtak', {}).get('installed'):
@@ -34767,6 +34788,11 @@ def _monitor_health_check(monitor_id):
                 except Exception:
                     pass
                 return bool(mod_registry.meshrelay.health(mod_registry.get_ctx())[0])
+            except Exception:
+                return False
+        if monitor_id == 'uaslog_http':
+            try:
+                return bool(mod_registry.uaslog.health(mod_registry.get_ctx()))
             except Exception:
                 return False
         if monitor_id == 'simulator_ctr':
@@ -38256,6 +38282,7 @@ _MODULE_UPDATE_ROWS = (
      'TAK Video Restreamer page → Update Now.'),
     ('simulator', 'TAK Simulator', None, False, 'TAK Simulator page → Rebuild Now.'),
     ('meshrelay', 'MeshRelay', None, False, 'MeshRelay page → Update.'),
+    ('uaslog', 'TAK UAS Log', None, False, 'TAK UAS Log page → Update all.'),
     # ops #1421 (Security #1422 C10): gated, so it is mailed only for the version infra-TAK pins
     ('wazuh', 'Wazuh agent', None, True, 'Wazuh agent page → Update.'),
     ('wazuh_server', 'Wazuh server', None, True, 'Wazuh server page → Update.'),
@@ -38286,6 +38313,8 @@ def _module_update_info(key):
         return mod_registry.simulator.get_version_info(mod_registry.get_ctx())
     if key == 'meshrelay':
         return mod_registry.meshrelay.get_version_info(mod_registry.get_ctx())
+    if key == 'uaslog':
+        return mod_registry.uaslog.get_version_info(mod_registry.get_ctx())
     if key == 'wazuh':
         return mod_registry.wazuh.get_version_info(mod_registry.get_ctx())
     if key == 'wazuh_server':
@@ -45518,6 +45547,7 @@ SERVICE_DOMAIN_DEFAULTS = {
     'remote_assist': 'remote',
     'atlas': 'atlas',
     'meshrelay': 'meshrelay',
+    'uaslog': 'uaslog',
 }
 
 def _get_service_domain(settings, service_key):
@@ -52454,6 +52484,23 @@ def generate_caddyfile(settings=None):
                 settings, (settings.get('meshrelay') or {}).get('tag', '')))
         _emit_alias_redirect(_get_service_alias(settings, 'meshrelay'), mr_host)
 
+    if modules.get('uaslog', {}).get('installed'):
+        # One site per deployment. A site the operator wrote for the same name in the blocks
+        # below the marker wins: Caddy refuses a file that names one site twice.
+        _ul = mod_registry.uaslog
+        _ul_ctx = mod_registry.get_ctx()
+        _ul_by_hand = _ul.operator_blocks(_ul_ctx)
+        for _ul_inst in _ul.ready_instances(settings):
+            ul_host = _ul.host_of(_ul_ctx, settings, _ul_inst)
+            if not ul_host or _ul.served_by_hand(ul_host, _ul_by_hand):
+                continue
+            _ul.append_caddy_site(
+                lines, ul_host, _ul_inst['port'], bool(ak.get('installed')), ak_up,
+                _CADDY_STRIP_AUTHENTIK_HEADERS, _emit_outpost_callback_rescue,
+                f"{_pub_url(ul_host, settings)}/",
+                _caddy_forward_auth_lines(ak_up, "        ", app=_fa_app(ul_host)))
+        _emit_alias_redirect(_get_service_alias(settings, 'uaslog'), _ul.main_host(_ul_ctx, settings))
+
     nb_mod = modules.get('netbird', {})
     if nb_mod.get('installed'):
         nb_host = sd.get('netbird') or _get_service_domain(settings, 'netbird')
@@ -56417,6 +56464,8 @@ def get_all_module_versions():
         _set('simulator', lambda: mod_registry.simulator.get_version_info(mod_registry.get_ctx()))
     if modules.get('meshrelay', {}).get('installed'):
         _set('meshrelay', lambda: mod_registry.meshrelay.get_version_info(mod_registry.get_ctx()))
+    if modules.get('uaslog', {}).get('installed'):
+        _set('uaslog', lambda: mod_registry.uaslog.get_version_info(mod_registry.get_ctx()))
     if modules.get('wazuh', {}).get('installed'):
         _set('wazuh', lambda: mod_registry.wazuh.get_version_info(mod_registry.get_ctx()))
     if modules.get('wazuh_server', {}).get('installed'):
@@ -82221,12 +82270,13 @@ _AUTHENTIK_DEFAULT_ACCESS_TOKEN_VALIDITY = 'hours=1'
 _INFRATAK_PROXY_PROVIDER_NAMES = frozenset({
     'infra-TAK', 'TAK Portal Proxy', 'Node-RED Proxy', 'MediaMTX', 'Federation Hub Proxy',
     'WebODM Proxy', 'TAK Video Restreamer Proxy', 'ATLAS MDM Proxy', 'MeshRelay Proxy',
+    'TAK UAS Log Proxy',
 })
 
 
 def _is_infratak_proxy_provider_name(name):
     name = (name or '').strip()
-    return name in _INFRATAK_PROXY_PROVIDER_NAMES or name.startswith('ATLAS MDM Proxy (')
+    return name in _INFRATAK_PROXY_PROVIDER_NAMES or name.startswith(('ATLAS MDM Proxy (', 'TAK UAS Log Proxy ('))
 
 
 def _proxy_session_validity_to_write(current):
@@ -82962,6 +83012,9 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             # one more requirement under policy_engine_mode=all (Hardened posture),
             # which turns the agency's administrators away (ops #979).
             if any(_atlas_access.is_access_binding(b) for b in bindings):
+                return 'already'
+            # The same for TAK UAS Log, with its own policy (modules/uaslog_access.py).
+            if any(_uaslog_access.is_access_binding(b) for b in bindings):
                 return 'already'
             try:
                 _api_post('policies/bindings/', {
@@ -136445,6 +136498,14 @@ def run_full_uninstall():
             plog(f"⚠ MeshRelay removal error (non-fatal): {e}")
         plog("✓ MeshRelay removed")
 
+        # 1b2. TAK UAS Log — registry uninstall path (modules/uaslog.py). The flight data volumes stay.
+        plog("━━━ TAK UAS Log ━━━")
+        try:
+            mod_registry.uninstall_module('uaslog', log_fn=plog)
+        except Exception as e:
+            plog(f"⚠ TAK UAS Log removal error (non-fatal): {e}")
+        plog("✓ TAK UAS Log removed")
+
         # 1b2. Wazuh server — ops #1421 phase 2a: containers, port guard and sysctl file removed. The alert
         # history goes too, because the whole box is being wiped (typed words come from this very action).
         if mod_registry.MODULES.get('wazuh_server') and modules.get('wazuh_server', {}).get('installed'):
@@ -152983,6 +153044,9 @@ _MODULE_CTX = {
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
     '_fw_deny': _fw_deny,
+    # TAK UAS Log: its newest release, and where the operator's own Caddy blocks start
+    '_gh_latest_release_tag': _gh_latest_release_tag,
+    'CADDYFILE_USER_BLOCKS_MARKER': CADDYFILE_USER_BLOCKS_MARKER,
     '_emailrelay_port25_close': _emailrelay_port25_close,   # ops #2206
     '_deregister_authentik_proxy_app': _deregister_authentik_proxy_app,
     '_w1_reassert_app_mfa': _w1_reassert_app_mfa,   # ATLAS (ops #985): a new app gets the MFA gate on a Hardened box
@@ -153331,6 +153395,24 @@ def clientfeed_page():
         feed_host = f'{_ip}:5001' if _ip else ''
     return render_template('clientfeed.html', settings=settings, modules=modules,
                            clientfeed=state, feed_host=feed_host, version=VERSION)
+
+@app.route('/uaslog')
+@login_required
+def uaslog_page():
+    """TAK UAS Log page (modules/uaslog.py)."""
+    from flask import abort
+    if not mod_registry.MODULES.get('uaslog'):
+        abort(404)
+    settings = load_settings()
+    modules = detect_modules()
+    return render_template('uaslog.html', settings=settings, modules=modules,
+                           uaslog=modules.get('uaslog', {}),
+                           ul_host=mod_registry.uaslog.main_host(mod_registry.get_ctx(), settings),
+                           ul_authentik=bool(modules.get('authentik', {}).get('installed')),
+                           deploying=mod_registry.job_state('uaslog').get('running', False),
+                           ops_running=mod_registry.job_state('uaslog_ops').get('running', False),
+                           version=VERSION)
+
 
 @app.route('/meshrelay')
 @login_required
