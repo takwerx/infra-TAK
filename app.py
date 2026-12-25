@@ -49170,6 +49170,102 @@ def _takportal_up(extra=None, timeout=180, **kw):
     return _takportal_compose(['up', '-d'] + list(extra or []), timeout=timeout, **kw)
 
 
+# ops #2705: the deploy creates the stack with `up --no-start`, seeds settings.json, then runs
+# `docker compose start`. That call threw away its exit code and output. In fi-20261225-074722
+# the start returned in under 5 s and left tak-portal-postgres "Created": web and worker then
+# crashed on `getaddrinfo EAI_AGAIN postgres`, the cert copy was skipped, and the deploy still
+# said "deployed successfully". Now the start output is logged, every compose service must be
+# running, one `up -d` retry follows, and the deploy stops with a plain line when it is still down.
+TAKPORTAL_START_WAIT_S = 90
+
+
+def _takportal_not_running(portal_dir=None):
+    """[(container_or_service, status)] for each TAK Portal compose service with no running
+    container. [] means every service runs. Services come from `docker compose config
+    --services`; a service with no container at all is reported as 'no container'. When
+    compose cannot read the project, every non-one-off container must run."""
+    conts = [c for c in _takportal_project_containers(all_states=True) if not c.get('oneoff')]
+    svcs = []
+    try:
+        r = _takportal_compose(['config', '--services'], timeout=15, portal_dir=portal_dir)
+        if r.returncode == 0:
+            svcs = [x.strip() for x in (r.stdout or '').splitlines() if x.strip()]
+    except Exception:
+        svcs = []
+    if not svcs:
+        if not conts:
+            return [('tak-portal', 'no container')]
+        return [(c['name'], c.get('status') or 'not running') for c in conts if not c['running']]
+    down = []
+    for svc in svcs:
+        mine = [c for c in conts if c['service'] == svc]
+        if any(c['running'] for c in mine):
+            continue
+        down.append((mine[0]['name'], mine[0].get('status') or 'not running') if mine
+                    else (svc, 'no container'))
+    return down
+
+
+def _takportal_log_compose(plog, label, fn):
+    """Run one compose call `fn()` (stdout+stderr merged) and log its exit code and its last
+    output lines to the deploy log. Returns the exit code, or None on a timeout or error."""
+    try:
+        r = fn()
+        rc, out = r.returncode, r.stdout or ''
+    except subprocess.TimeoutExpired as e:
+        rc, out = None, e.output or ''
+        if isinstance(out, bytes):
+            out = out.decode('utf-8', 'replace')
+        out = (out + f"\n(timed out after {int(e.timeout)} s)").strip()
+    except Exception as e:
+        rc, out = None, f"{type(e).__name__}: {e}"
+    lines = [ln.rstrip() for ln in str(out).splitlines() if ln.strip()]
+    plog(f"  {label}: exit {rc if rc is not None else 'none (did not finish)'}"
+         + ('' if lines else ', no output'))
+    for ln in lines[-20:]:
+        plog(f"    {ln[:300]}")
+    return rc
+
+
+def _takportal_wait_stack(portal_dir, wait_s):
+    """Poll until every TAK Portal service runs. [] on success, else the last down list."""
+    deadline = time.time() + max(0, wait_s)
+    while True:
+        down = _takportal_not_running(portal_dir)
+        if not down or time.time() >= deadline:
+            return down
+        time.sleep(3)
+
+
+def _takportal_start_stack(portal_dir, plog, wait_s=None):
+    """Start the created TAK Portal stack and prove every service runs (ops #2705).
+    `docker compose start`, then wait for every service; if one is still down, log which and
+    try `docker compose up -d` once (no --build: the images exist). Both calls log their exit
+    code and output. Returns (ok, reason); reason names each container that is not running."""
+    wait_s = TAKPORTAL_START_WAIT_S if wait_s is None else wait_s
+    # No _gd_maintenance_begin here: the deploy already holds a long window, and a new
+    # call would REPLACE (shorten) it.
+    _takportal_log_compose(plog, 'docker compose start', lambda: _takportal_compose(
+        ['start'], timeout=120, portal_dir=portal_dir,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+    plog("  Waiting for every TAK Portal container to run...")
+    down = _takportal_wait_stack(portal_dir, wait_s)
+    if not down:
+        return True, ''
+    plog("  ⚠ Not running after docker compose start: "
+         + ', '.join(f"{n} ({s})" for n, s in down) + " — trying docker compose up -d once")
+    _takportal_log_compose(plog, 'docker compose up -d', lambda: _takportal_up(
+        timeout=180, portal_dir=portal_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+    try:
+        _ensure_infratak_network_for_portal()
+    except Exception:
+        pass
+    down = _takportal_wait_stack(portal_dir, wait_s)
+    if not down:
+        return True, ''
+    return False, ', '.join(f"{n} is {s}" for n, s in down)
+
+
 def _takportal_app_services(portal_dir=None):
     """Compose services that run the TAK Portal APP image — the ones that need our
     extra_hosts / infratak network: any service with a `build:`, plus any service whose
@@ -59882,16 +59978,18 @@ def run_takportal_deploy():
         except Exception as _seed_e:
             plog(f"  ⚠ Could not pre-seed settings.json: {str(_seed_e)[:80]} (first boot may log a harmless placeholder error)")
 
-        # Start the container now that real settings are in place
-        subprocess.run(_sudo_wrap(['docker', 'compose', 'start']), cwd=portal_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
-
-        # Wait for container to be healthy
-        plog("  Waiting for container...")
-        time.sleep(5)
-        if _takportal_web_running():
-            plog("\u2713 TAK Portal is running")
-        else:
-            plog("\u26a0 Container may not be fully started yet")
+        # Start the stack now that real settings are in place. ops #2705: log the start's exit
+        # code and output, prove EVERY service runs (not only the web container), and stop
+        # here with a plain line when one stays down: the cert copy and the restart below
+        # cannot work without a running stack, and "deployed successfully" would be false.
+        _start_ok, _start_why = _takportal_start_stack(portal_dir, plog)
+        if not _start_ok:
+            plog(f"\u2717 TAK Portal did not start: {_start_why}. "
+                 "The docker compose lines above say why. The deploy stopped before the "
+                 "certificate copy. Fix the cause, then deploy TAK Portal again.")
+            takportal_deploy_status.update({'running': False, 'error': True})
+            return
+        plog("\u2713 TAK Portal is running (every container is up)")
 
         # Step 5: Copy TAK Server certs into container
         plog("")
