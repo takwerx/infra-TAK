@@ -306,7 +306,7 @@ class Box:
         self.argv, self.compose, self.log = [], [], []
         self.volumes, self.broken, self.up = set(), set(), {}
         self.latest, self.legacy = '', None
-        self.pinned, self.attested = U.PIN_IMAGE, True
+        self.attested = True
         self.sign_in_fails = self.restore_needed = False
         monkeypatch.setattr(U, 'base_dir', lambda: str(tmp_path / 'uaslog'))
         monkeypatch.setattr(U, 'START_TIMEOUT', 0)
@@ -351,7 +351,7 @@ class Box:
         if args[:2] == ('volume', 'rm'):
             self.volumes.discard(args[2])
         if args[:2] == ('image', 'inspect'):
-            return self.result(0, json.dumps([self.pinned if args[-1].endswith(':4.13.0') else DIGEST]))
+            return self.result(0, json.dumps([DIGEST]))
         if args[0] == 'run':
             return self.result(0) if self.attested else self.result(1, err='no matching attestations')
         if args[0] == 'inspect':
@@ -421,10 +421,9 @@ def test_main_and_agency_deploy_side_by_side(box):
         U.deploy_params(box.ctx, {'agency_specific': True, 'slug': 'corona'})[1]
 
 
-def test_another_image_under_the_pinned_version_is_not_started(box):
-    box.pinned = DIGEST
-    assert box.deploy()['error']
-    assert not box.compose and not box.volumes and not box.settings.get('uaslog_instances')
+def test_the_pinned_image_is_downloaded_by_its_digest(box):
+    assert box.deploy()['complete']
+    assert [a[-1] for a in box.argv if a[1] == 'pull'] == [U.PIN_IMAGE]
 
 
 def test_a_newer_release_is_deployed_only_with_an_attestation(box, monkeypatch):

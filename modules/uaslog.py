@@ -340,15 +340,20 @@ def release_to_deploy(ctx, plog):
 def pull_image(ctx, rel, plog):
     """Download the release and return it by digest, so nothing can change under the tag.
 
-    The pinned release must be exactly the recorded image. Any other needs GitHub's own
-    statement that the release workflow built this image from the commit of the tag."""
-    ref = '%s:%s' % (IMAGE, rel['version'])
+    The pinned release is downloaded by its recorded digest, so it does not depend on the
+    tag. Any other needs GitHub's own statement that the release workflow built this image
+    from the commit of the tag."""
+    pinned = rel['commit'] == PIN_SHA
+    ref = PIN_IMAGE if pinned else '%s:%s' % (IMAGE, rel['version'])
     if shutil.disk_usage(base_dir()).free < MIN_FREE_BYTES:
         raise UaslogError('at least 3 GB of free disk space is needed')
     plog('  Downloading %s ...' % ref)
     r = _docker(ctx, 'pull', '-q', ref, timeout=1800)
     if r.returncode != 0:
         raise UaslogError('the image could not be downloaded: ' + _tail(r))
+    if pinned:
+        plog('  ✓ Image is the one tested with infra-TAK')
+        return PIN_IMAGE
     r = _docker(ctx, 'image', 'inspect', '--format', '{{json .RepoDigests}}', ref)
     try:
         image = next((d for d in json.loads(r.stdout or '') or [] if _DIGEST_RE.fullmatch(d)), None)
@@ -356,13 +361,8 @@ def pull_image(ctx, rel, plog):
         image = None
     if not image:
         raise UaslogError('the image of %s has no digest' % rel['version'])
-    if rel['commit'] == PIN_SHA:
-        if image != PIN_IMAGE:
-            raise UaslogError('the image of %s is not the one tested with infra-TAK' % rel['version'])
-        plog('  ✓ Image is the one tested with infra-TAK')
-    else:
-        check_attestation(ctx, image, rel)
-        plog('  ✓ Image was built by the release workflow from commit %s' % rel['commit'][:12])
+    check_attestation(ctx, image, rel)
+    plog('  ✓ Image was built by the release workflow from commit %s' % rel['commit'][:12])
     return image
 
 
