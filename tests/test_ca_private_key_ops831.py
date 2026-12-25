@@ -57,7 +57,7 @@ NEW_FUNCS = ('_ca_cert_fact', '_ca_pem_key_pubs', '_ca_der_key_pub', '_ca_p12_ke
              '_ca_private_files', '_is_ca_private_file',
              '_ca_private_verdict_or_refuse_all', '_tak_ca_private_lockdown', '_tak_ca_private_lockdown_all')
 OLD_FUNCS = ('_is_ca_private_material', '_cert_file_bytes', '_private_key_pubkey', '_send_cert_file_priv',
-             '_validate_snapshot_label', '_require_admin_password',
+             '_validate_snapshot_label', '_require_admin_password', '_registered_snapshot_label',
              'list_cert_files', 'download_cert_file', 'certs_page', 'takserver_snapshot_download_api')
 NEW_GLOBALS = ('_CA_SCAN_LOCK', '_CA_SCAN_FACTS', '_CA_SCAN_DIRS', '_CA_CERT_EXTS', '_CA_KEYSTORE_EXTS',
                '_CA_NAME_LEFTOVER_RE', '_CA_SCAN_MAX_BYTES', '_CA_PEM_KEY_RE', '_CA_OID_P7_DATA', '_CA_OID_PBE')
@@ -306,7 +306,9 @@ class _Harness:
             '_SNAPSHOT_LABEL_RE': re.compile(r'^[A-Za-z0-9._-]+$'),
             'TAK_CONTAINER': 'takserver',
             '_read_priv_bytes': _read_priv_bytes, '_sudo_wrap': _sudo_wrap,
-            'load_settings': lambda: {}, '_get_tak_cert_password': lambda s: PASSWORD,
+            # ops #2610: a snapshot downloads only when the console's list holds it.
+            'load_settings': lambda: {'tak_snapshots': [{'label': 'pre-upgrade-1'}]},
+            '_get_tak_cert_password': lambda s: PASSWORD,
             '_tak_is_container': lambda: self.container,
             '_tak_container_ids': lambda: (str(os.getuid()), str(os.getgid())),
             '_broker_should_route': lambda: False, '_broker_available': lambda: False,
