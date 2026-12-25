@@ -99,7 +99,7 @@ def fake_duckdns():
 def test_push_ok_sends_label_token_and_ip(fake_duckdns):
     url, fake = fake_duckdns
     ok, msg = ddns.push(_cfg(), IP1, base_url=url)
-    assert ok and IP1 in msg and 'mybox.duckdns.org' in msg
+    assert ok and msg == 'mybox.duckdns.org now points to %s.' % IP1
     assert len(fake.seen) == 1
     q = fake.seen[0]
     assert 'domains=mybox' in q and 'token=' + TOKEN in q and 'ip=' + IP1 in q
@@ -596,7 +596,8 @@ def test_drift_sends_one_mail_without_the_token(tmp_path, on):
     assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=LATE) == 'alerted'
     assert len(m.sent) == 1
     subject, body = m.sent[0]
-    assert 'mybox.duckdns.org' in subject and IP1 in body and IP2 in body
+    assert subject == 'Dynamic DNS: mybox.duckdns.org does not point to this box'
+    assert IP1 in body and IP2 in body
     assert TOKEN not in subject + body + json.dumps(ddns.log_entries())
     # the same drift stays quiet on the next ticks
     assert ddns.check_drift(d, lambda: IP1, m, lambda h: IP2, now=LATE + 300) == 'quiet'
