@@ -65,6 +65,7 @@
   </div>
   <p class="dim" id="address" style="margin-top:12px"></p>
   <p class="dim">Authentik admins and members of its access group can sign in. The group is created for you.</p>
+  <p class="dim">The group is the boundary: every member can open every profile in the instance that has no password, and can make upload keys there.</p>
   <div class="row"><button class="btn btn-primary" id="deployBtn" onclick="startDeploy()" disabled>Deploy</button></div>
 </div>
 
@@ -149,7 +150,7 @@ function card(i){
   if(i.update_available) head.append(el('span', '', ' · update available'));
   const link = el('a', 'mono', i.url); link.href = i.url; link.target = '_blank'; link.rel = 'noopener';
   const address = el('p', 'dim'); address.append(link);
-  c.append(head, address, el('p', 'dim', 'Access group in Authentik: ' + i.group));
+  c.append(head, address, el('p', 'dim', 'Access group in Authentik: ' + i.group + '. Members can open every profile that has no password.'));
   c.append(el('p', 'dim', i.backups.length
     ? 'Newest backup: ' + new Date(i.backups[0].time * 1000).toLocaleString() + ', ' + size(i.backups[0].bytes) + ' (' + i.backups.length + ' kept)'
     : 'No backup yet'));

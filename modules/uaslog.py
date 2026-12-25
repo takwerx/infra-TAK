@@ -20,9 +20,9 @@ One container and one data volume per instance. A box holds one main instance, o
 agency, or both; each has its own data, address, Authentik application and access group.
 
 Releases: Update follows the newest GitHub release, like EUD Remote Assist. A release is
-installed only when its tag is signed by a trusted key and the image says it was built
-from the commit of that tag. The pinned release below needs no signature (its commit is
-recorded here) and is what a box installs when GitHub names nothing usable.
+installed only when its tag is signed by a trusted key and GitHub attests that the release
+workflow built the image from the commit of that tag. The pinned release below is what a
+box installs when GitHub names nothing usable; its commit and its image are recorded here.
 
 Imports nothing from app.py; every seam arrives through ctx.
 """
@@ -49,8 +49,15 @@ REPO = 'cfd2474/TAK_UAS_Log'
 REPO_URL = 'https://github.com/%s.git' % REPO
 IMAGE = 'ghcr.io/cfd2474/open-dronelog'      # the image kept the project's earlier name
 
-PIN_TAG = 'v4.12.0'
-PIN_SHA = 'd48f4ef2b61688234780be297d5caa14a3facdc8'
+PIN_TAG = 'v4.13.0'
+PIN_SHA = '8bfb59602f84f8c6d85e0340dc10b53e6184a976'
+PIN_IMAGE = IMAGE + '@sha256:18a4373c567d0c9255b85c0670a0303aac711ea2a2e8f4fd958e417e8f39ede7'
+
+# The workflow that builds the images. An attestation of any other file is refused.
+RELEASE_WORKFLOW = '.github/workflows/release.yml'
+# cosign v3.1.7 (amd64 and arm64), which checks the attestations
+COSIGN = ('ghcr.io/sigstore/cosign/cosign'
+          '@sha256:14c59b6bf8c81a92558aef3628978860e0ca4997797cff8d1bb363d61266134d')
 
 # The publisher's release keys. Changing this list is a security change: add a new key
 # before removing the old one, so that no release in between is unverifiable.
@@ -296,8 +303,9 @@ def _verified_commit(tag):
         raise UaslogError('release %s could not be read from GitHub: %s'
                           % (tag, r.stderr.decode('utf-8', 'replace').strip()[-200:]))
     commit = _git('rev-parse', ref + '^{commit}').stdout.decode().strip()
-    if (tag, commit) != (PIN_TAG, PIN_SHA):
-        check_signature(_git('cat-file', 'tag', ref).stdout, tag, commit)
+    check_signature(_git('cat-file', 'tag', ref).stdout, tag, commit)
+    if tag == PIN_TAG and commit != PIN_SHA:
+        raise UaslogError('release %s was moved to another commit' % tag)
     version = _git('show', commit + ':VERSION').stdout.decode('utf-8', 'replace').strip()
     if 'v' + version != tag:
         raise UaslogError('release %s holds version %s' % (tag, version[:20] or 'nothing'))
@@ -319,15 +327,21 @@ def newest_release(ctx, plog):
 
 
 def release_to_deploy(ctx, plog):
+    """`(release, image)`: the newest release, or the pinned one when that is unusable."""
     try:
-        return newest_release(ctx, plog)
+        rel = newest_release(ctx, plog)
+        return rel, pull_image(ctx, rel, plog)
     except (UaslogError, OSError, subprocess.SubprocessError) as e:
         plog('  ⚠ %s. Installing the release tested with infra-TAK, %s.' % (e, PIN_TAG))
-        return {'version': PIN_TAG[1:], 'commit': PIN_SHA}
+        rel = {'version': PIN_TAG[1:], 'commit': PIN_SHA}
+        return rel, pull_image(ctx, rel, plog)
 
 
 def pull_image(ctx, rel, plog):
-    """Download the release and return it by digest, so nothing can change under the tag."""
+    """Download the release and return it by digest, so nothing can change under the tag.
+
+    The pinned release must be exactly the recorded image. Any other needs GitHub's own
+    statement that the release workflow built this image from the commit of the tag."""
     ref = '%s:%s' % (IMAGE, rel['version'])
     if shutil.disk_usage(base_dir()).free < MIN_FREE_BYTES:
         raise UaslogError('at least 3 GB of free disk space is needed')
@@ -335,19 +349,37 @@ def pull_image(ctx, rel, plog):
     r = _docker(ctx, 'pull', '-q', ref, timeout=1800)
     if r.returncode != 0:
         raise UaslogError('the image could not be downloaded: ' + _tail(r))
-    r = _docker(ctx, 'image', 'inspect', '--format',
-                '{{json .Config.Labels}}|{{json .RepoDigests}}', ref)
-    labels, _, digests = (r.stdout or '').strip().partition('|')
+    r = _docker(ctx, 'image', 'inspect', '--format', '{{json .RepoDigests}}', ref)
     try:
-        revision = (json.loads(labels) or {}).get('org.opencontainers.image.revision')
-        digest = next((d for d in json.loads(digests) or [] if _DIGEST_RE.fullmatch(d)), None)
+        image = next((d for d in json.loads(r.stdout or '') or [] if _DIGEST_RE.fullmatch(d)), None)
     except ValueError:
-        revision = digest = None
-    if revision != rel['commit'] or not digest:
-        raise UaslogError('the image of %s was not built from the source of that release'
-                          % rel['version'])
-    plog('  ✓ Image built from commit %s' % revision[:12])
-    return digest
+        image = None
+    if not image:
+        raise UaslogError('the image of %s has no digest' % rel['version'])
+    if rel['commit'] == PIN_SHA:
+        if image != PIN_IMAGE:
+            raise UaslogError('the image of %s is not the one tested with infra-TAK' % rel['version'])
+        plog('  ✓ Image is the one tested with infra-TAK')
+    else:
+        check_attestation(ctx, image, rel)
+        plog('  ✓ Image was built by the release workflow from commit %s' % rel['commit'][:12])
+    return image
+
+
+def check_attestation(ctx, image, rel):
+    """Refuse an image without a valid build attestation. cosign runs in a container that has
+    no capabilities, no host folder and nothing it can write to; its exit code is the answer."""
+    r = _docker(ctx, 'run', '--rm', '--read-only', '--tmpfs', '/tmp', '--cap-drop', 'ALL',
+                '--security-opt', 'no-new-privileges:true', '-m', '512m',
+                '-e', 'HOME=/tmp', '-e', 'TUF_ROOT=/tmp/tuf', COSIGN,
+                'verify-attestation', '--type', 'slsaprovenance1',
+                '--certificate-oidc-issuer', 'https://token.actions.githubusercontent.com',
+                '--certificate-identity', 'https://github.com/%s/%s@refs/tags/v%s'
+                % (REPO, RELEASE_WORKFLOW, rel['version']),
+                '--certificate-github-workflow-sha', rel['commit'], image, timeout=300)
+    if r.returncode != 0:
+        raise UaslogError('the image of %s has no valid build attestation: %s'
+                          % (rel['version'], (_tail(r) or 'cosign gave no reason').splitlines()[-1]))
 
 
 # ── Files of one instance ────────────────────────────────────────────────────
@@ -404,6 +436,9 @@ def compose_text(inst, image, env_keys):
         '    labels: ' + q({'infratak.module': KEY, 'infratak.instance': d['id']}),
         '    mem_limit: 2g',
         '    security_opt: ["no-new-privileges:true"]',
+        # nginx starts as root, opens its logs and hands its workers to www-data
+        '    cap_drop: [ALL]',
+        '    cap_add: [CHOWN, DAC_OVERRIDE, SETGID, SETUID]',
         '    logging: {driver: json-file, options: {max-size: "10m", max-file: "5"}}',
         '    healthcheck:',
         '      test: ' + q(['CMD', 'node', '-e', probe]),
@@ -415,6 +450,10 @@ def compose_text(inst, image, env_keys):
         '    image: ' + q(image),
         '    profiles: [tools]',
         '    network_mode: none',
+        '    security_opt: ["no-new-privileges:true"]',
+        # tar restores owners and modes
+        '    cap_drop: [ALL]',
+        '    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]',
         '    entrypoint: ' + q(['/bin/sh', '-c', script, 'backup']),
         '    volumes: ' + q(['data:' + DATA_PATH, './backups:/backups:z']),
         # external: Compose must never offer to recreate a volume that holds flight logs
@@ -742,12 +781,11 @@ def deploy(ctx, job, params):
         plog('✓ %s, local port %d' % (d['label'], inst['port']))
 
         plog('━━━ Step 2/6: Release ━━━')
-        rel = release_to_deploy(ctx, plog)
+        os.makedirs(base_dir(), mode=0o700, exist_ok=True)
+        rel, image = release_to_deploy(ctx, plog)
         if adopt and version_tuple(legacy['version']) > version_tuple(rel['version']):
             raise UaslogError('the existing deployment runs %s, which is newer than %s'
                               % (legacy['version'], rel['version']))
-        os.makedirs(base_dir(), mode=0o700, exist_ok=True)
-        image = pull_image(ctx, rel, plog)
         inst.update(version=rel['version'], image=image)
 
         plog('━━━ Step 3/6: Starting ━━━')

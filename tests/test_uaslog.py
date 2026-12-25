@@ -305,7 +305,8 @@ class Box:
         self.settings = {'fqdn': 'example.com'}
         self.argv, self.compose, self.log = [], [], []
         self.volumes, self.broken, self.up = set(), set(), {}
-        self.revision, self.latest, self.legacy = U.PIN_SHA, '', None
+        self.latest, self.legacy = '', None
+        self.pinned, self.attested = U.PIN_IMAGE, True
         self.sign_in_fails = self.restore_needed = False
         monkeypatch.setattr(U, 'base_dir', lambda: str(tmp_path / 'uaslog'))
         monkeypatch.setattr(U, 'START_TIMEOUT', 0)
@@ -350,8 +351,9 @@ class Box:
         if args[:2] == ('volume', 'rm'):
             self.volumes.discard(args[2])
         if args[:2] == ('image', 'inspect'):
-            return self.result(0, '%s|%s' % (json.dumps({'org.opencontainers.image.revision': self.revision}),
-                                             json.dumps([DIGEST])))
+            return self.result(0, json.dumps([self.pinned if args[-1].endswith(':4.13.0') else DIGEST]))
+        if args[0] == 'run':
+            return self.result(0) if self.attested else self.result(1, err='no matching attestations')
         if args[0] == 'inspect':
             return self.result(0, json.dumps([self.legacy])) if self.legacy else self.result(1)
         if args[0] == 'stop' and args[-1] == U.LEGACY_CONTAINER:
@@ -365,7 +367,7 @@ class Box:
         text = pathlib.Path(folder, 'docker-compose.yml').read_text()
         port = int(re.search(r'127\.0\.0\.1:(\d+):80', text).group(1))
         if action.startswith('up'):
-            version = '4.11.0' if OLD_DIGEST in text else '4.12.0'
+            version = '4.11.0' if OLD_DIGEST in text else '4.14.0' if DIGEST in text else '4.13.0'
             if version in self.broken or (version == '4.11.0' and self.restore_needed):
                 self.up.pop(port, None)
             else:
@@ -398,7 +400,7 @@ def box(tmp_path, monkeypatch):
     return Box(tmp_path, monkeypatch)
 
 
-NEW = {'version': '4.12.0', 'commit': U.PIN_SHA}
+NEW = {'version': '4.14.0', 'commit': 'e' * 40}
 
 
 def _quiet(_msg):
@@ -412,17 +414,37 @@ def test_main_and_agency_deploy_side_by_side(box):
     assert box.deploy(agency_specific=True, slug='corona', agency_name='Corona PD')['complete']
     rows = box.settings['uaslog_instances']
     assert [(r['slug'], r['port'], r['ready'], r['image']) for r in rows] == [
-        (None, 8790, True, DIGEST), ('corona', 8791, True, DIGEST)]
+        (None, 8790, True, U.PIN_IMAGE), ('corona', 8791, True, U.PIN_IMAGE)]
     assert box.volumes == {'uaslog-main-data', 'uaslog-corona-data'}
     assert box.settings['uaslog_enabled'] is True
     assert U.deploy_params(box.ctx, {})[1] and \
         U.deploy_params(box.ctx, {'agency_specific': True, 'slug': 'corona'})[1]
 
 
-def test_an_image_from_another_commit_is_not_started(box):
-    box.revision = 'f' * 40
+def test_another_image_under_the_pinned_version_is_not_started(box):
+    box.pinned = DIGEST
     assert box.deploy()['error']
     assert not box.compose and not box.volumes and not box.settings.get('uaslog_instances')
+
+
+def test_a_newer_release_is_deployed_only_with_an_attestation(box, monkeypatch):
+    monkeypatch.setattr(U, 'newest_release', lambda ctx, plog: dict(NEW))
+    assert box.deploy()['complete']
+    assert box.settings['uaslog_instances'][0]['image'] == DIGEST
+    box.attested = False
+    assert box.deploy(agency_specific=True, slug='corona')['complete']
+    row = box.settings['uaslog_instances'][1]
+    assert (row['version'], row['image']) == ('4.13.0', U.PIN_IMAGE)      # the pinned one instead
+
+
+def test_the_attestation_must_name_this_image_workflow_tag_and_commit(box):
+    U.check_attestation(box.ctx, DIGEST, NEW)
+    argv = box.argv[-1]
+    assert argv[-1] == DIGEST and argv[argv.index('--certificate-github-workflow-sha') + 1] == 'e' * 40
+    assert argv[argv.index('--certificate-identity') + 1] == (
+        'https://github.com/cfd2474/TAK_UAS_Log/.github/workflows/release.yml@refs/tags/v4.14.0')
+    assert re.search(r'@sha256:[0-9a-f]{64}$', U.COSIGN) and U.COSIGN in argv
+    assert '-v' not in argv and argv[argv.index('--cap-drop') + 1] == 'ALL'
 
 
 def test_a_failed_sign_in_leaves_nothing_published(box):
@@ -446,13 +468,13 @@ def test_update_backs_up_then_moves(box):
     U.update_instance(box.ctx, inst, NEW, _quiet)
     assert [a.split()[0] for a in box.compose] == ['stop', 'run', 'up']
     row = box.settings['uaslog_instances'][0]
-    assert (row['version'], row['image'], box.up[8790]) == ('4.12.0', DIGEST, '4.12.0')
+    assert (row['version'], row['image'], box.up[8790]) == ('4.14.0', DIGEST, '4.14.0')
 
 
 @pytest.mark.parametrize('needs_restore', [False, True])
 def test_a_version_that_does_not_start_is_taken_back(box, needs_restore):
     inst = box.add()
-    box.broken.add('4.12.0')
+    box.broken.add('4.14.0')
     box.restore_needed = needs_restore
     with pytest.raises(U.UaslogError, match='4.11.0 is running again'):
         U.update_instance(box.ctx, inst, NEW, _quiet)
@@ -462,8 +484,16 @@ def test_a_version_that_does_not_start_is_taken_back(box, needs_restore):
     assert any(' restore ' in a for a in box.compose) is needs_restore
 
 
+def test_an_update_without_an_attestation_leaves_the_instance_running(box):
+    inst = box.add()
+    box.attested = False
+    with pytest.raises(U.UaslogError, match='no valid build attestation: no matching'):
+        U.update_instance(box.ctx, inst, NEW, _quiet)
+    assert not box.compose and box.up[8790] == '4.11.0'
+
+
 def test_no_downgrade(box):
-    inst = box.add('4.13.0')
+    inst = box.add('4.15.0')
     with pytest.raises(U.UaslogError, match='newer'):
         U.update_instance(box.ctx, inst, NEW, _quiet)
     assert not box.compose
@@ -515,7 +545,7 @@ def test_take_over_keeps_volume_port_and_settings(box):
 def test_a_failed_take_over_starts_the_old_container_again(box, monkeypatch, fault):
     box.legacy, box.up[8095] = _legacy(), '4.11.0'
     if fault == 'start':
-        box.broken.add('4.12.0')
+        box.broken.add('4.13.0')
     elif fault == 'sign_in':
         box.sign_in_fails = True
     else:
@@ -562,6 +592,7 @@ def test_the_web_port_is_local_and_secrets_are_private(box):
     folder = pathlib.Path(U.instance_dir(inst))
     text = (folder / 'docker-compose.yml').read_text()
     assert re.findall(r'ports: (.*)', text) == ['["127.0.0.1:8790:80"]']
+    assert text.count('cap_drop: [ALL]') == 2 and 'privileged' not in text.replace('no-new-privileges', '')
     assert 'external: true' in text and 'no-new-privileges:true' in text
     password = U.read_env(inst)[U.MASTER_KEY]
     assert len(password) >= 20 and password not in text
@@ -588,6 +619,7 @@ def test_the_broker_accepts_every_docker_command(box):
     U.remove_instance(box.ctx, N.by_id(U.ready_instances(box.settings), 'corona'), True, _quiet)
     box.argv += [U._control_argv(box.ctx, v) for v in ('start', 'stop', 'restart')]
     box.argv.append(['docker', 'logs', '--tail', '200', 'uaslog-main'])
+    U.check_attestation(box.ctx, DIGEST, NEW)
     folder = broker._NONROOT_HOME + '/uaslog/main'
     box.argv += [['docker', 'compose', '--project-directory', folder] + a.split() for a in box.compose]
     for argv in box.argv:
