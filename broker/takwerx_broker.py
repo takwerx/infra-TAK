@@ -3721,13 +3721,65 @@ def _check_psql_flags(args):
         i += 1
 
 
+# ops #2541: `runuser -u tak -- keytool ...` takes the `keytool` of the box's PATH (or that
+# name in a folder of BROKER_TRUSTED_PATH), and only the sub-commands and options the
+# console sends: list a truststore, import into one, delete an alias. Every other word is
+# refused. keytool has options that load code (-providerpath, -providerclass, -J-...) or
+# read a file of options or a password (-conf, -storepass:file); none is needed here.
+# The console gives the password on stdin; consoles before 10.4.13 gave it after
+# -storepass / -srcstorepass, so those stay.
+_TAK_KEYTOOL_CMDS = frozenset(('-list', '-import', '-importcert', '-importkeystore', '-delete'))
+_TAK_KEYTOOL_BOOL = frozenset(('-rfc', '-noprompt', '-trustcacerts'))
+_TAK_KEYTOOL_VALUE = frozenset(('-alias', '-srcalias', '-destalias', '-file',
+                                '-keystore', '-srckeystore', '-destkeystore',
+                                '-storepass', '-srcstorepass', '-deststorepass'))
+_TAK_KEYTOOL_TYPE = frozenset(('-storetype', '-srcstoretype', '-deststoretype'))
+_TAK_KEYTOOL_TYPES = frozenset(('JKS', 'PKCS12'))
+
+
+def _is_tak_keytool(cmd):
+    if cmd == 'keytool':
+        return True
+    folder, name = os.path.split(cmd)
+    return name == 'keytool' and folder in BROKER_TRUSTED_PATH.split(':')
+
+
+def _check_tak_keytool(args):
+    """Allow only the keytool sub-commands and options the console sends as `tak`."""
+    if not args or args[0] not in _TAK_KEYTOOL_CMDS:
+        raise Denied(f'runuser: keytool sub-command not allowed as tak: {(args[0] if args else "")[:40]!r}')
+    # The Java launcher takes a word that starts with -J as a JVM option wherever it stands,
+    # also in the place of an option's value.
+    if any(a.startswith('-J') for a in args):
+        raise Denied('runuser: keytool JVM option (-J...) not allowed as tak')
+    i = 1
+    while i < len(args):
+        a = args[i]
+        if a in _TAK_KEYTOOL_BOOL:
+            i += 1
+            continue
+        if a in _TAK_KEYTOOL_VALUE or a in _TAK_KEYTOOL_TYPE:
+            if i + 1 >= len(args):
+                raise Denied(f'runuser: keytool {a} needs a value')
+            if a in _TAK_KEYTOOL_TYPE and args[i + 1].upper() not in _TAK_KEYTOOL_TYPES:
+                raise Denied(f'runuser: keytool store type not allowed as tak: {args[i + 1][:20]!r}')
+            i += 2
+            continue
+        raise Denied(f'runuser: keytool option not allowed as tak: {a[:40]!r}')
+
+
 def _check_runuser(argv):
     # form: runuser -u <tak|postgres> -- CMD [args...]
     if len(argv) < 5 or argv[1] != '-u' or argv[3] != '--':
         raise Denied('runuser: only `runuser -u <tak|postgres> -- <cmd>` allowed')
     target, cmd = argv[2], argv[4]
     if target == 'tak':
-        if cmd in _TAK_CERT_SCRIPTS or os.path.basename(cmd) == 'keytool':
+        if cmd in _TAK_CERT_SCRIPTS:
+            return
+        if os.path.basename(cmd) == 'keytool':
+            if not _is_tak_keytool(cmd):
+                raise Denied(f'runuser: keytool path not allowed as tak: {cmd[:80]!r}')
+            _check_tak_keytool(argv[5:])
             return
         if argv[4:] == ['sh', '-c', LE_JKS_WRITE_SH, 'sh', LE_JKS]:
             return
