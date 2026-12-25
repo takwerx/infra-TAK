@@ -14,7 +14,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""TAK UAS Log: drone flight logs, equipment and maintenance (cfd2474/open-dronelog).
+"""TAK UAS Log: drone flight logs, equipment and maintenance (cfd2474/TAK_UAS_Log).
 
 One container and one data volume per instance. A box holds one main instance, one per
 agency, or both; each has its own data, address, Authentik application and access group.
@@ -45,9 +45,9 @@ from . import uaslog_instances as names
 
 KEY = 'uaslog'
 OPS = 'uaslog_ops'          # job slot of everything but deploy: update, backup, repair, remove
-REPO = 'cfd2474/open-dronelog'
+REPO = 'cfd2474/TAK_UAS_Log'
 REPO_URL = 'https://github.com/%s.git' % REPO
-IMAGE = 'ghcr.io/cfd2474/open-dronelog'
+IMAGE = 'ghcr.io/cfd2474/open-dronelog'      # the image kept the project's earlier name
 
 PIN_TAG = 'v4.12.0'
 PIN_SHA = 'd48f4ef2b61688234780be297d5caa14a3facdc8'

@@ -32,4 +32,4 @@ MeshRelay author for the MeshRelay module tile and sidebar link.
 ## `uaslog-logo.png`
 
 The TAK UAS Log icon: an unmodified copy of `src/assets/icon-small.png` from
-[cfd2474/open-dronelog](https://github.com/cfd2474/open-dronelog), licensed **AGPL-3.0**.
+[cfd2474/TAK_UAS_Log](https://github.com/cfd2474/TAK_UAS_Log), licensed **AGPL-3.0**.
