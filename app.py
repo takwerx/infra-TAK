@@ -5327,6 +5327,35 @@ def _rotate_tak_cert_argv(argv, stdin=False):
     return (['docker', 'run', '--rm'] + (['-i'] if stdin else []) + ['-v', f'{tak_real}:/opt/tak:z',
             '--entrypoint', 'bash', TAK_CONTAINER, '-c', shlex.join(argv) + ' 2>&1'])
 
+def _tak_jar_argv(argv, cwd=None):
+    """ops #2612 P1: the argv that runs one of TAK's own jars (UserManager.jar, SchemaManager.jar)
+    on this host. The jars are owned by the tak account, so root must never run them: the tak
+    account can put any code in the file, and root would then run that code.
+      container       → `docker exec <TAK_CONTAINER> bash -c '<argv>'` (java lives in the image)
+      native, root    → `runuser -u tak -- <argv>` (the same account that owns the jar)
+      native, console → argv as is. A non-root console runs java as its own account; the broker
+                        has no java step, so no root step is in the path.
+    cwd: for a jar that reads CoreConfig.xml from the current folder (SchemaManager). The caller
+    also passes cwd= to subprocess.run (runuser keeps the folder); the container form changes to
+    that folder inside the image."""
+    argv = list(argv)
+    if _tak_is_container():
+        inner = shlex.join(argv)
+        if cwd:
+            inner = f'cd {shlex.quote(cwd)} && {inner}'
+        return ['docker', 'exec', TAK_CONTAINER, 'bash', '-c', inner]
+    if os.getuid() == 0:
+        return ['runuser', '-u', 'tak', '--'] + argv
+    return argv
+
+def _tak_schema_upgrade_run(timeout):
+    """ops #2612 P1: `java -jar SchemaManager.jar upgrade` from /opt/tak (it reads CoreConfig.xml
+    there), never as root (_tak_jar_argv). An argv list, no shell. stderr joins stdout, as the
+    old `2>&1` did. Returns the CompletedProcess."""
+    return subprocess.run(
+        _tak_jar_argv(['java', '-jar', '/opt/tak/db-utils/SchemaManager.jar', 'upgrade'], cwd='/opt/tak'),
+        cwd='/opt/tak', stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+
 def _tak_systemctl(action):
     """Return a shell string for a TAK Server lifecycle action.
       native    → `systemctl <action> takserver`
@@ -18490,16 +18519,24 @@ def _schema_manager_upgrade_sh(db_port, db_password, tail=8):
     a pipe whatever sshd handed the session, so /dev/stdin can be opened as a file.
 
     JCommander drops a line that starts with `#` and trims each line, so a password it could
-    not carry whole (a `#` first, any white space, a line break) keeps the old argument form."""
+    not carry whole (a `#` first, any white space, a line break) keeps the old argument form.
+
+    ops #2612 P1: the jar is owned by the tak account, so java runs as tak (sudo -u tak), never
+    as root. Only a host with no tak account (then the jar is not tak's) keeps root. In the stdin
+    form `cat |` runs as tak too (sh -c): tak cannot open /dev/stdin on a pipe another account
+    made."""
     pw = db_password or ''
     head = ('if [ -f /opt/tak/db-utils/SchemaManager.jar ]; then '
-            'cd /opt/tak/db-utils && ')
-    java = (f'sudo java -jar SchemaManager.jar '
+            'cd /opt/tak/db-utils && SM_AS=root; id -u tak >/dev/null 2>&1 && SM_AS=tak; ')
+    java = (f'java -jar SchemaManager.jar '
             f'-url jdbc:postgresql://127.0.0.1:{db_port}/cot -user martiuser ')
-    end = f'upgrade 2>&1 | tail -{int(tail)}; else echo NO_SCHEMA_MANAGER; fi'
+    tail_end = f' | tail -{int(tail)}; else echo NO_SCHEMA_MANAGER; fi'
     if not pw or pw.startswith('#') or re.search(r'\s', pw):
-        return head + java + f'-password {shlex.quote(pw)} ' + end, None
-    return head + 'cat | ' + java + '@/dev/stdin ' + end, '-password\n' + pw + '\n'
+        return (head + 'sudo -u "$SM_AS" ' + java + f'-password {shlex.quote(pw)} upgrade 2>&1'
+                + tail_end), None
+    inner = 'cat | ' + java + '@/dev/stdin upgrade 2>&1'
+    return (head + 'sudo -u "$SM_AS" sh -c ' + shlex.quote(inner) + tail_end,
+            '-password\n' + pw + '\n')
 
 
 def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=None):
@@ -65198,9 +65235,10 @@ def _local_bootstrap_cert_ensure(settings):
         # ROLE_ADMIN flip — the entire point of this cert (assignAdminAllGroups
         # then feeds it every channel). Unlike the best-effort group assignment
         # in create-client-cert, a failure here is surfaced, not swallowed.
-        cmd = f'java -jar /opt/tak/utils/UserManager.jar certmod -A {shlex.quote(pem_path)}'
-        full = _tak_exec(cmd) if _tak_is_container() else (cmd + ' 2>&1')
-        gr = subprocess.run(full, shell=True, capture_output=True, text=True, timeout=60)
+        # ops #2612 P1: never root on the tak-owned jar (_tak_jar_argv); an argv list, no shell.
+        gr = subprocess.run(
+            _tak_jar_argv(['java', '-jar', '/opt/tak/utils/UserManager.jar', 'certmod', '-A', pem_path]),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         certmod_ok = gr.returncode == 0
         # Canary — never assume the jar wrote the UAF entry (native non-root
         # consoles can't write the tak-owned UAF from a bare java run).
@@ -66058,12 +66096,13 @@ def cloudtak_generate_bootstrap_cert_api():
         # Split deploy: certs + UserManager live on the remote TAK core. One SSH
         # round-trip: generate if missing, then (always) converge the admin flip.
         # CN is a fixed constant — nothing request-controlled enters the command.
+        # ops #2612 P1: the jar is tak's, so it runs as tak (sudo -u tak), never as root.
         cmd = (
             f'cd /opt/tak/certs && '
             f'if [ -f files/{cn}.p12 ]; then echo P12_EXISTS; else '
             f'echo y | sudo -u tak ./makeCert.sh client {cn} 2>&1; fi && '
             f'test -f files/{cn}.p12 && echo P12_OK && '
-            f'sudo java -jar /opt/tak/utils/UserManager.jar certmod -A /opt/tak/certs/files/{cn}.pem 2>&1 '
+            f'sudo -u tak java -jar /opt/tak/utils/UserManager.jar certmod -A /opt/tak/certs/files/{cn}.pem 2>&1 '
             f'&& echo CERTMOD_OK'
         )
         ok, out = _ssh_probe(s2, cmd, timeout=120)
@@ -98724,9 +98763,8 @@ def _tak_remove_flatfile_user(name):
     call for it (/user-management/api/delete-user) answers 404 when TAK's auth is LDAP. A Docker
     TAK has java and the jar only inside its container, so the call goes through `docker exec`,
     as for the certificate groups (create-client-cert). An argv list, never a shell string."""
-    argv = ['java', '-jar', '/opt/tak/utils/UserManager.jar', 'usermod', '-D', name]
-    full = (['docker', 'exec', TAK_CONTAINER, 'bash', '-c', shlex.join(argv)]
-            if _tak_is_container() else argv)
+    # ops #2612 P1: as the tak account on a root console (_tak_jar_argv).
+    full = _tak_jar_argv(['java', '-jar', '/opt/tak/utils/UserManager.jar', 'usermod', '-D', name])
     err = ''
     try:
         r = subprocess.run(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
@@ -111482,8 +111520,8 @@ def takserver_set_webadmin_password():
     if os.path.exists('/opt/tak/utils/UserManager.jar'):
         try:
             r = subprocess.run(
-                ['java', '-jar', '/opt/tak/utils/UserManager.jar',
-                 'usermod', '-A', '-p', pw, 'webadmin'],
+                _tak_jar_argv(['java', '-jar', '/opt/tak/utils/UserManager.jar',
+                               'usermod', '-A', '-p', pw, 'webadmin']),
                 capture_output=True, text=True, timeout=30)
             flatfile_ok = r.returncode == 0
         except Exception:
@@ -116200,8 +116238,8 @@ def takserver_create_client_cert():
             # (no host JDK), so run the group-assignment in-container (the same `docker exec ...
             # bash -c` form _tak_exec() builds). v10.2.26: an argv list with no host shell, so a
             # group name is always one word and never re-parsed.
-            full = (['docker', 'exec', TAK_CONTAINER, 'bash', '-c', shlex.join(argv)]
-                    if _tak_is_container() else argv)
+            # ops #2612 P1: _tak_jar_argv adds runuser -u tak on a root console.
+            full = _tak_jar_argv(argv)
             # v10.2.26: 15 s was a JVM start on an idle box. test12 under load took 16.1 s, the
             # TimeoutExpired fell to the outer except and the page said the create FAILED while
             # the cert existed with no groups. Give it room, and when the groups don't land, say
@@ -119520,9 +119558,7 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
             if not os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
                 return fail('The 5.8 package did not provide SchemaManager.jar — cannot apply '
                             'the schema updates.', wedged=True)
-            _smr = subprocess.run(
-                'cd /opt/tak && java -jar /opt/tak/db-utils/SchemaManager.jar upgrade 2>&1',
-                shell=True, capture_output=True, text=True, timeout=3600)
+            _smr = _tak_schema_upgrade_run(3600)
             for _l in ((_smr.stdout or '') + (_smr.stderr or '')).strip().split('\n')[:40]:
                 if _l.strip():
                     _log.append('    %s' % _l.rstrip())
@@ -124895,8 +124931,7 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         # 'upgrade': "already up to date" on a no-op jump.
         if external_db and (external_db.get('host') or '').strip() and os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
             ulog("External DB: running SchemaManager against RDS (applying schema deltas)...")
-            _sm = subprocess.run('cd /opt/tak && java -jar /opt/tak/db-utils/SchemaManager.jar upgrade 2>&1',
-                                 shell=True, capture_output=True, text=True, timeout=300)
+            _sm = _tak_schema_upgrade_run(300)
             _smo = (_sm.stdout or '') + (_sm.stderr or '')
             for _ln in _smo.strip().split('\n')[-12:]:
                 if _ln.strip(): upgrade_log.append("  " + _ln)
@@ -130463,10 +130498,7 @@ def run_takserver_deploy(config):
         # already-patched CoreConfig.xml there rather than falling back to example.xml.
         if config.get('external_db') and os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
             log_step("External DB: running SchemaManager against RDS (ensuring schema is current)...")
-            sm_r = subprocess.run(
-                'cd /opt/tak && java -jar /opt/tak/db-utils/SchemaManager.jar upgrade 2>&1',
-                shell=True, capture_output=True, text=True, timeout=300
-            )
+            sm_r = _tak_schema_upgrade_run(300)
             sm_out = (sm_r.stdout or '') + (sm_r.stderr or '')
             for line in sm_out.strip().split('\n')[:30]:
                 if line.strip():
@@ -130545,7 +130577,10 @@ def run_takserver_deploy(config):
         log_step("\u2713 Initialization wait complete")
 
         log_step(""); log_step("━━━ Step 9/9: Promoting Admin ━━━")
-        run_cmd('java -jar /opt/tak/utils/UserManager.jar certmod -A /opt/tak/certs/files/admin.pem 2>&1', "Promoting admin certificate...", check=False)
+        # ops #2612 P1: _tak_jar_argv runs the tak-owned jar as tak on a root console.
+        run_cmd(shlex.join(_tak_jar_argv(['java', '-jar', '/opt/tak/utils/UserManager.jar', 'certmod', '-A',
+                                          '/opt/tak/certs/files/admin.pem'])) + ' 2>&1',
+                "Promoting admin certificate...", check=False)
         webadmin_pass = config.get('webadmin_password', '')
         settings_for_ak = load_settings()
         authentik_for_webadmin = bool(webadmin_pass and _get_authentik_env_content(settings_for_ak))
@@ -130558,8 +130593,10 @@ def run_takserver_deploy(config):
                 # value with shell metacharacters is safely literalized instead of
                 # being interpreted by bash. webadmin_pass should already pass
                 # _validate_cert_password upstream, but defense-in-depth.
+                # ops #2612: shlex.join quotes every word, the password too.
                 log_step("Creating webadmin user (flat-file)...")
-                run_cmd(f"java -jar /opt/tak/utils/UserManager.jar usermod -A -p {shlex.quote(webadmin_pass)} webadmin 2>&1", check=False)
+                run_cmd(shlex.join(_tak_jar_argv(['java', '-jar', '/opt/tak/utils/UserManager.jar', 'usermod',
+                                                  '-A', '-p', webadmin_pass, 'webadmin'])) + ' 2>&1', check=False)
                 log_step("✓ webadmin user created")
         # v10.0.1: sync the LDAP service-account (adm_ldapservice) password into
         # Authentik on this NATIVE (.deb/.rpm) deploy. Without it the SA password
