@@ -123294,13 +123294,267 @@ def takserver_snapshot_download_api(label):
     )
 
 
+def _tak_snapshot_dir_fd():
+    """ops #2610: open SNAPSHOT_DIR (made when missing) with no link followed below the
+    TAK Server folder. Returns the dir fd (the caller closes it). Raises OSError."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    parts = _tak_tree_parts(SNAPSHOT_DIR)
+    if not parts:
+        os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+        return os.open(SNAPSHOT_DIR, flags)
+    try:
+        pfd = _tak_tree_open_parent(SNAPSHOT_DIR, parts)
+    except FileNotFoundError:
+        raise OSError(errno.ENOENT, 'the TAK Server folder is not there; '
+                                    'install TAK Server first', _TAK_TREE_ROOT) from None
+    try:
+        try:
+            os.mkdir(parts[-1], 0o755, dir_fd=pfd)
+        except FileExistsError:
+            pass
+        try:
+            return os.open(parts[-1], flags, dir_fd=pfd)
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+                try:
+                    is_link = _stat.S_ISLNK(os.stat(parts[-1], dir_fd=pfd,
+                                                    follow_symlinks=False).st_mode)
+                except OSError:
+                    is_link = False
+                raise OSError(errno.ELOOP if is_link else errno.ENOTDIR,
+                              'is a symbolic link; not used' if is_link
+                              else 'is not a folder; not used', SNAPSHOT_DIR) from None
+            raise
+    finally:
+        os.close(pfd)
+
+
+def _tak_tree_empty_folder_fd(dfd):
+    """Remove everything in the folder that `dfd` holds open. No link is followed."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    for name in os.listdir(dfd):
+        try:
+            fd = os.open(name, flags, dir_fd=dfd)
+        except OSError:
+            try:
+                os.unlink(name, dir_fd=dfd)
+            except OSError:
+                pass
+            continue
+        try:
+            _tak_tree_empty_folder_fd(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.rmdir(name, dir_fd=dfd)
+        except OSError:
+            pass
+
+
+def _tak_snapshot_member_ids(member, cache):
+    """The owner of an archive member on this box: by name when the box knows the name,
+    else the number in the archive (what `tar -x` does when root runs it)."""
+    import pwd as _pwd
+    import grp as _grp
+    ids = []
+    for kind, name, num, look in (('u', member.uname, member.uid, _pwd.getpwnam),
+                                  ('g', member.gname, member.gid, _grp.getgrnam)):
+        key = (kind, name, num)
+        if key not in cache:
+            val = num
+            if name:
+                try:
+                    val = look(name)[2]
+                except (KeyError, ValueError, OSError):
+                    pass
+            cache[key] = val
+        ids.append(cache[key])
+    return ids[0], ids[1]
+
+
+def _tak_snapshot_unpack(archive_path):
+    """ops #2610: unpack an uploaded snapshot archive into a NEW folder below SNAPSHOT_DIR.
+
+    A snapshot archive holds one top folder (its name is the snapshot label) with plain
+    files and folders in it. Anything else is refused with ValueError before a byte is
+    written: a link or a special file, a name that leaves the top folder, a second top
+    folder, the same file twice, a top folder name the label rule refuses.
+    Each name is then made relative to a folder this function holds open, never through
+    a link, and the new folder stays owner-only until every file is in it.
+    Returns (label, bytes_written). Raises OSError when a file step fails; the new
+    folder is removed again."""
+    import tarfile as _tarfile
+    try:
+        tf = _tarfile.open(archive_path, 'r:gz')
+    except Exception as e:
+        raise ValueError(f'Invalid tar.gz archive: {e}') from None
+    with tf:
+        try:
+            members = tf.getmembers()
+        except Exception as e:
+            raise ValueError(f'Invalid tar.gz archive: {e}') from None
+        names = [m.name for m in members]
+        if (not any('CoreConfig.xml' in n for n in names)
+                and not any('cot.pgdump' in n for n in names)):
+            raise ValueError('Archive does not appear to be a TAK Server snapshot '
+                             '(missing CoreConfig.xml and cot.pgdump)')
+        try:
+            _safe_tar_check(tf, SNAPSHOT_DIR)
+        except ValueError as e:
+            raise ValueError(f'Unsafe archive: {e}') from None
+
+        # The plan: every member is a plain file or a folder below ONE top folder.
+        top = None
+        top_member = None
+        kinds = {}                                  # names below the top folder -> is a folder
+        plan = []
+        for m in members:
+            parts = _safe_archive_name(m.name)
+            if not parts:
+                continue
+            if not (m.isdir() or m.isreg()):
+                what = ('a symbolic link' if m.issym() else 'a hard link' if m.islnk()
+                        else 'a special file')
+                raise ValueError(f'Unsafe archive: {m.name!r} is {what}. A snapshot archive '
+                                 f'holds only files and folders.')
+            if top is None:
+                top = parts[0]
+            elif parts[0] != top:
+                raise ValueError(f'Unsafe archive: more than one top folder '
+                                 f'({top!r} and {parts[0]!r}). A snapshot archive holds one.')
+            rel = tuple(parts[1:])
+            if not rel:
+                if not m.isdir():
+                    raise ValueError(f'Unsafe archive: {m.name!r} is not inside a snapshot '
+                                     f'folder. Upload the .tar.gz the Download button made.')
+                top_member = m
+                continue
+            if rel in kinds and not (kinds[rel] and m.isdir()):
+                raise ValueError(f'Unsafe archive: {m.name!r} is in the archive twice.')
+            kinds[rel] = m.isdir()
+            plan.append((m, rel))
+        for rel in kinds:
+            for i in range(1, len(rel)):
+                if kinds.get(rel[:i]) is False:
+                    raise ValueError(f'Unsafe archive: {"/".join(rel[:i])!r} is a file and '
+                                     f'a folder in the same archive.')
+        if top is None or top in ('.', '..') or not _SNAPSHOT_LABEL_RE.fullmatch(top):
+            raise ValueError(f'Unsafe archive: the snapshot folder name {top!r} is not a '
+                             f'valid label (letters, digits, dot, dash and underscore only).')
+
+        dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+        fflags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                  | getattr(os, 'O_CLOEXEC', 0))
+        as_root = os.geteuid() == 0
+        id_cache = {}
+
+        def _attrs(fd, member, mode):
+            if as_root and member is not None:
+                uid, gid = _tak_snapshot_member_ids(member, id_cache)
+                os.fchown(fd, uid, gid)
+            os.fchmod(fd, mode)
+            if member is not None:
+                try:
+                    os.utime(fd, (member.mtime, member.mtime))
+                except (OSError, NotImplementedError, TypeError):
+                    pass
+
+        def _open_dir(top_fd, rel, make):
+            fd = os.dup(top_fd)
+            try:
+                for comp in rel:
+                    if make:
+                        try:
+                            os.mkdir(comp, 0o700, dir_fd=fd)
+                        except FileExistsError:
+                            pass
+                    nfd = os.open(comp, dflags, dir_fd=fd)
+                    os.close(fd)
+                    fd = nfd
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
+
+        sfd = _tak_snapshot_dir_fd()
+        try:
+            label = top
+            try:
+                os.stat(label, dir_fd=sfd, follow_symlinks=False)
+                label = top + '_' + str(int(time.time()))[-6:]      # the name is in use
+            except FileNotFoundError:
+                pass
+            os.mkdir(label, 0o700, dir_fd=sfd)      # fails when the name is in use: never merged
+            tfd = None
+            total = 0
+            try:
+                tfd = os.open(label, dflags, dir_fd=sfd)
+                st = os.fstat(tfd)
+                if st.st_uid != os.geteuid() or (st.st_mode & 0o077) or os.listdir(tfd):
+                    tfd_bad, tfd = tfd, None
+                    os.close(tfd_bad)
+                    raise OSError(errno.EBUSY, 'changed while the upload ran; not used',
+                                  os.path.join(SNAPSHOT_DIR, label))
+                for m, rel in plan:
+                    if m.isdir():
+                        os.close(_open_dir(tfd, rel, True))
+                        continue
+                    pfd = _open_dir(tfd, rel[:-1], True)
+                    try:
+                        fd = os.open(rel[-1], fflags, 0o600, dir_fd=pfd)
+                    finally:
+                        os.close(pfd)
+                    try:
+                        src = tf.extractfile(m)
+                        while True:
+                            chunk = src.read(1 << 20)
+                            if not chunk:
+                                break
+                            view = memoryview(chunk)
+                            while view:
+                                view = view[os.write(fd, view):]
+                            total += len(chunk)
+                        _attrs(fd, m, m.mode & 0o777)
+                    finally:
+                        os.close(fd)
+                # Folders last, the deepest first: until here only this console can enter them.
+                dir_members = {rel: m for m, rel in plan if m.isdir()}
+                all_dirs = set(dir_members)
+                for rel in kinds:
+                    for i in range(1, len(rel)):
+                        all_dirs.add(rel[:i])
+                for rel in sorted(all_dirs, key=len, reverse=True):
+                    dfd = _open_dir(tfd, rel, False)
+                    try:
+                        dm = dir_members.get(rel)
+                        _attrs(dfd, dm, (dm.mode & 0o777) if dm is not None else 0o755)
+                    finally:
+                        os.close(dfd)
+                # The new folder itself stays this console's own (an on-box snapshot folder
+                # is root's too), with no write bit for group or others.
+                os.fchmod(tfd, (top_member.mode & 0o755) if top_member is not None else 0o755)
+            except BaseException:
+                # Nothing half-made stays. The new folder is emptied through the fd this
+                # function holds, then its (now empty) name is removed.
+                try:
+                    if tfd is not None:
+                        _tak_tree_empty_folder_fd(tfd)
+                    os.rmdir(label, dir_fd=sfd)
+                except OSError:
+                    pass
+                raise
+            finally:
+                if tfd is not None:
+                    os.close(tfd)
+        finally:
+            os.close(sfd)
+    return label, total
+
+
 @app.route('/api/takserver/snapshot/upload', methods=['POST'])
 @login_required
 def takserver_snapshot_upload_api():
     """Accept a snapshot .tar.gz, validate its structure, extract to SNAPSHOT_DIR, and register it."""
-    import shutil as _shutil
-    import tarfile as _tarfile
-
     uploaded = request.files.get('file')
     if not uploaded or not uploaded.filename:
         return jsonify({'ok': False, 'error': 'No file provided'}), 400
@@ -123322,70 +123576,18 @@ def takserver_snapshot_upload_api():
             'console. On-box snapshots and download still work — use those, or import '
             'the archive on a root console.'}), 501
 
-    # Derive label from filename (strip .tar.gz)
-    raw_label = filename[:-7]
-    # Sanitise — only allow chars valid in a directory name
-    import re as _re_ul
-    safe_label = _re_ul.sub(r'[^A-Za-z0-9._-]', '_', raw_label)
-    if not safe_label:
-        safe_label = 'uploaded'
-
-    # Ensure the label doesn't collide; append a suffix if needed
-    dest_path = os.path.join(SNAPSHOT_DIR, safe_label)
-    if os.path.exists(dest_path):
-        import time as _t_ul
-        safe_label = safe_label + '_' + str(int(_t_ul.time()))[-6:]
-        dest_path = os.path.join(SNAPSHOT_DIR, safe_label)
-
-    tmp_path = dest_path + '.tmp.tar.gz'
+    # ops #2610: the upload is saved in a folder only this console can enter, outside
+    # the TAK Server folder. _tak_snapshot_unpack then checks the archive and writes it
+    # into a new folder itself: no `tar -x` runs in a folder another account can change.
+    tmp_dir = tempfile.mkdtemp(prefix='infratak-snapshot-upload-')
+    tmp_path = os.path.join(tmp_dir, 'upload.tar.gz')
     try:
-        os.makedirs(SNAPSHOT_DIR, exist_ok=True)
         uploaded.save(tmp_path)
-
-        # Validate: must be a valid tar.gz and contain at least CoreConfig.xml or cot.pgdump
         try:
-            with _tarfile.open(tmp_path, 'r:gz') as tf:
-                names = tf.getnames()
-        except Exception as e:
-            return jsonify({'ok': False, 'error': f'Invalid tar.gz archive: {e}'}), 400
-
-        has_core   = any('CoreConfig.xml'  in n for n in names)
-        has_pgdump = any('cot.pgdump'      in n for n in names)
-        if not has_core and not has_pgdump:
-            return jsonify({'ok': False, 'error': 'Archive does not appear to be a TAK Server snapshot (missing CoreConfig.xml and cot.pgdump)'}), 400
-
-        # Refuse an archive that would write outside SNAPSHOT_DIR (../, absolute names,
-        # links pointing out, device files) before anything is extracted
-        try:
-            with _tarfile.open(tmp_path, 'r:gz') as tf:
-                _safe_tar_check(tf, SNAPSHOT_DIR)
+            extracted_label, total = _tak_snapshot_unpack(tmp_path)
         except ValueError as e:
-            return jsonify({'ok': False, 'error': f'Unsafe archive: {e}'}), 400
-
-        # Extract — honour the top-level directory inside the archive (tar -C SNAPSHOT_DIR)
-        result = subprocess.run(
-            ['tar', '-xzf', tmp_path, '-C', SNAPSHOT_DIR],
-            capture_output=True, timeout=120
-        )
-        if result.returncode != 0:
-            return jsonify({'ok': False, 'error': f'Extraction failed: {(result.stderr or b"").decode()[:200]}'}), 500
-
-        # The archive may have a different top-level name than safe_label; find it
-        # (tar extracts the directory that was originally tarred)
-        extracted_label = safe_label
-        for n in names:
-            parts = n.split('/')
-            if parts[0]:
-                extracted_label = parts[0]
-                break
+            return jsonify({'ok': False, 'error': str(e)[:300]}), 400
         extracted_path = os.path.join(SNAPSHOT_DIR, extracted_label)
-
-        # Compute size and build metadata
-        total = 0
-        for dirpath, _, filenames in os.walk(extracted_path):
-            for fn in filenames:
-                try: total += os.path.getsize(os.path.join(dirpath, fn))
-                except Exception: pass
         size_mb = round(total / (1024 * 1024), 1)
 
         # Probe installed TAK version (dpkg then rpm) for the upload metadata
@@ -123435,8 +123637,7 @@ def takserver_snapshot_upload_api():
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)[:300]}), 500
     finally:
-        try: os.remove(tmp_path)
-        except Exception: pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @app.route('/api/takserver/snapshot/<label>', methods=['DELETE'])
