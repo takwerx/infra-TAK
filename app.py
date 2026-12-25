@@ -100532,14 +100532,24 @@ def _ak_directory_watch_tick(plog):
         removed = {u: (old or {}).get(u, frozenset()) - snap.get(u, frozenset()) for u in want}
         ldap_pass = _get_authentik_env_value(load_settings(), 'AUTHENTIK_BOOTSTRAP_LDAPSERVICE_PASSWORD')
         t0 = time.time()
+        ldap_answered = False
         while True:
             seen = _ldap_users_tak_groups(ldap_pass, list(want)) if (ldap_pass and want) else {}
             if seen is not None:
+                ldap_answered = True
                 low = {cn.lower(): set(g) for cn, g in seen.items()}
                 if all(u.lower() in low and want[u] <= low[u.lower()] and not (removed[u] & low[u.lower()])
                        for u in want):
                     break
             if time.time() - t0 >= _AK_DIR_CONFIRM_WAIT_S:
+                if not ldap_answered:
+                    # ops #2600: at install the first change lands while the outpost container is
+                    # being recreated, so LDAP can't be read at all for the whole wait. That is not
+                    # a user waiting on a stale directory; say so instead of "didn't show it".
+                    plog(f"  LDAP outpost refresh: directory changed ({_ak_log_names(users)}); LDAP "
+                         f"was not answering for {_AK_DIR_CONFIRM_WAIT_S} s (outpost still starting); "
+                         f"the 10-min check stays the safety net")
+                    return did
                 plog(f"  LDAP outpost refresh: directory changed ({_ak_log_names(users)}) but LDAP "
                      f"didn't show it within {_AK_DIR_CONFIRM_WAIT_S} s; the 10-min check stays the safety net")
                 return did

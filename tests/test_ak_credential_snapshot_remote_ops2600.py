@@ -26,7 +26,10 @@ cache expired. The flush then confirms its steps in the outpost's log (_ak_ldap_
 
 Second part (ops #2600, item 2): the directory watch's "LDAP answers" check waited for
 AnonymousUser, which LDAP never lists, so the first change after install always ran the full
-30 s and logged "LDAP didn't show it".
+30 s and logged "LDAP didn't show it". Box fi-20261225-024625 then showed the other cause of the same
+line: at install the first change lands while the outpost container is recreated, so LDAP cannot be
+read at all. The line now says "LDAP was not answering" for that, and keeps "didn't show it" for an
+outpost that answers without the user.
 
 The functions are cut out of app.py and run against a fake console box (no Authentik container)
 and a fake Authentik host (the containers).
@@ -312,3 +315,35 @@ def test_a_real_user_that_ldap_never_shows_still_times_out():
     fake.db['ghost'] = {'FIRE1 OPS'}
     did = tick()
     assert not did['confirmed'] and any("didn't show it" in line for line in fake.log)
+
+
+def test_an_outpost_that_is_still_starting_is_not_reported_as_a_stale_directory():
+    """Box fi-20261225-024625 (install, outpost recreated 03:06:52, wait ran 03:06:44 to 03:07:14):
+    LDAP could not be read once. The line must say so, not "LDAP didn't show it"."""
+    fake = _first_change_fake()
+    fake.ldap = lambda pw, cns: None                 # connection refused / bind fails: unreadable
+    tick, _ = watch(fake)
+    tick(0)
+    for u in ('AnonymousUser', 'adm_ldapservice', 'akadmin'):
+        fake.db[u] = set()
+    did = tick()
+    assert not did['confirmed']
+    assert any('LDAP was not answering' in line and 'outpost still starting' in line for line in fake.log), fake.log
+    assert not any("didn't show it" in line for line in fake.log)
+
+
+def test_an_outpost_that_answers_late_still_confirms():
+    """Unreadable at first, then up: the wait ends as soon as LDAP shows the user."""
+    fake = _first_change_fake()
+    real = fake.ldap
+    calls = {'n': 0}
+
+    def ldap(pw, cns):
+        calls['n'] += 1
+        return None if calls['n'] <= 3 else real(pw, cns)
+    fake.ldap = ldap
+    tick, _ = watch(fake)
+    tick(0)
+    fake.db['adm_ldapservice'] = set()
+    did = tick()
+    assert did['confirmed'] and any('LDAP answers in' in line for line in fake.log)
