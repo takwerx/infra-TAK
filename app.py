@@ -68278,6 +68278,131 @@ def _cloudtak_etl_layer_heal(plog=None, remote_cfg=None, wait=False):
         _cloudtak_etl_heal_lock.release()
 
 
+# ops #1523 / #2677: CloudTAK 14.21.3 closes the Docker Compose SSRF hole. A video lease whose source
+# is a private address (a MediaMTX on this box's LAN address, rtsp://10.x.x.x:8554) is refused with
+# HTTP 400 "Blocked URL: blocked IP address" unless the host is in the CloudTAK setting
+# `media::proxy::allow`. infra-TAK runs CloudTAK with CLOUDTAK_Mode=docker-compose and no StackName,
+# so it has to write that setting itself. The setting lives in CloudTAK's database: it survives a
+# recreate, and writing it twice changes nothing. Entries the operator added stay; ours are appended.
+# The script runs inside the api container (node, global fetch) and reads its token from stdin.
+_CLOUDTAK_MEDIA_ALLOW_MIN_VERSION = (14, 21, 3)
+_CT_MEDIA_ALLOW_JS = r"""
+const TOKEN = __TOKEN__, WANT = __WANT__, MIN = __MIN__;
+const ver = String(require('/home/etl/api/package.json').version).split(/[-+]/)[0].split('.').map(Number);
+const older = (a, b) => { for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== b[i]) return (a[i] || 0) < b[i]; } return false; };
+(async () => {
+  if (older(ver, MIN)) { console.log('OLD'); return; }
+  const h = { Authorization: 'Bearer ' + TOKEN };
+  const url = 'http://localhost:5000/api/config';
+  let r = await fetch(url + '?keys=' + encodeURIComponent('media::proxy::allow'), { headers: h });
+  if (!r.ok) { console.log('FAIL GET ' + r.status); return; }
+  const cur = (await r.json())['media::proxy::allow'];
+  const list = Array.isArray(cur) ? cur.map(String) : [];
+  const add = WANT.filter(x => !list.includes(x));
+  if (!add.length) { console.log('OK'); return; }
+  r = await fetch(url, { method: 'PUT', headers: Object.assign({ 'Content-Type': 'application/json' }, h),
+                         body: JSON.stringify({ 'media::proxy::allow': list.concat(add) }) });
+  console.log(r.ok ? 'SET ' + add.join(',') : 'FAIL PUT ' + r.status);
+})().catch(e => console.log('FAIL ' + String(e && e.message).slice(0, 80)));
+"""
+_cloudtak_media_allow_lock = threading.Lock()
+
+
+def _cloudtak_media_allow_hosts(settings=None):
+    """The hosts a private-address video source can name: this box's own address (the one Caddy's
+    :9997 listener and MediaMTX use) and the loopback address. Only literal IP addresses."""
+    import ipaddress
+    hosts = []
+    try:
+        ip = _cloudtak_caddy_bind_ip(settings if settings is not None else load_settings())
+    except Exception:
+        ip = ''
+    for cand in (ip, '127.0.0.1'):
+        try:
+            cand = str(ipaddress.ip_address((cand or '').strip()))
+        except ValueError:
+            continue
+        if cand not in hosts:
+            hosts.append(cand)
+    return hosts
+
+
+def _cloudtak_media_allow_script(token, hosts):
+    return (_CT_MEDIA_ALLOW_JS.replace('__TOKEN__', json.dumps(token))
+            .replace('__WANT__', json.dumps(list(hosts)))
+            .replace('__MIN__', json.dumps(list(_CLOUDTAK_MEDIA_ALLOW_MIN_VERSION))))
+
+
+def _cloudtak_media_allow_heal(plog=None, remote_cfg=None, wait=False, settings=None):
+    """ops #1523: keep this box's own address in CloudTAK's `media::proxy::allow` so a video lease
+    with a private-address source plays on CloudTAK 14.21.3 and newer. Convergence like
+    _cloudtak_etl_layer_heal: it reads the setting first and writes only when one of our hosts is
+    missing (no restart, nothing else in the setting changes). CloudTAK older than 14.21.3 has no such
+    setting: nothing is written. `wait=True` waits for the api (use it right after `up -d`).
+    Returns True when converged (already there, written, or not needed), False on error or no api."""
+    def _log(m):
+        (plog or (lambda x: print(x, flush=True)))(m)
+    tries = 30 if wait else 1
+    hosts = _cloudtak_media_allow_hosts(settings)
+    if not hosts:
+        return True
+    if not _cloudtak_media_allow_lock.acquire(timeout=120):
+        _log("  ⚠ CloudTAK video allow-list: another run is still going; left for the next check")
+        return False
+    try:
+        out = 'NOCONTAINER'
+        if remote_cfg:
+            ok, sec = _ssh_probe(remote_cfg, "sed -n 's/^SigningSecret=//p' ~/CloudTAK/.env | head -n1", timeout=30)
+            secret = (sec or '').strip().splitlines()[0].strip() if ok and (sec or '').strip() else ''
+            if not secret:
+                _log("  ⚠ CloudTAK video allow-list not set: the remote CloudTAK's SigningSecret is not readable")
+                return False
+            script = _cloudtak_media_allow_script(_cloudtak_admin_token(secret, ttl=120), hosts)
+            cmd = (
+                "IFS= read -r B64; "
+                "for i in $(seq 1 %d); do "
+                "m=$(docker ps --filter name=cloudtak-api- --format '{{.Names}}' | head -n1); "
+                "[ -n \"$m\" ] && out=$(echo \"$B64\" | base64 -d | docker exec -i \"$m\" node - 2>/dev/null) "
+                "&& case \"$out\" in OK*|SET*|OLD*) break;; esac; sleep 3; done; "
+                "echo \"${out:-NOCONTAINER}\""
+            ) % tries
+            ok, res = _ssh_probe(remote_cfg, cmd, timeout=60 + 5 * tries,
+                                 stdin_data=_b64.b64encode(script.encode()).decode() + '\n')
+            out = ((res or '').strip().splitlines()[-1:] or [''])[0] if ok else 'FAIL ssh'
+        else:
+            secret = _cloudtak_signing_secret()
+            if not secret:
+                _log("  ⚠ CloudTAK video allow-list not set: CloudTAK's SigningSecret is not readable")
+                return False
+            script = _cloudtak_media_allow_script(_cloudtak_admin_token(secret, ttl=120), hosts)
+            for n in range(tries):
+                r = subprocess.run(
+                    _sudo_wrap(['docker', 'ps', '--filter', 'name=cloudtak-api-', '--format', '{{.Names}}']),
+                    capture_output=True, text=True, timeout=15)
+                names = [x for x in (r.stdout or '').split() if x.strip()]
+                if names:
+                    ap = subprocess.run(_sudo_wrap(['docker', 'exec', '-i', names[0], 'node', '-']),
+                                        input=script, capture_output=True, text=True, timeout=40)
+                    out = ((ap.stdout or '').strip().splitlines()[-1:] or [''])[0]
+                    if out.startswith(('OK', 'SET', 'OLD')):
+                        break
+                if n + 1 < tries:
+                    time.sleep(3)
+        if out.startswith('SET'):
+            _log("  ✓ CloudTAK video: this box's address is allowed as a private video source (media::proxy::allow)")
+            return True
+        if out.startswith(('OK', 'OLD')):
+            return True   # already there, or a CloudTAK without the setting: silent
+        if wait:
+            _log(f"  ⚠ CloudTAK video allow-list not set ({out or 'no answer'}); a video lease whose source is a private address may fail on CloudTAK 14.21.3")
+        return False
+    except Exception as e:
+        _log(f"  ⚠ CloudTAK video allow-list error (non-fatal): {e}")
+        return False
+    finally:
+        _cloudtak_media_allow_lock.release()
+
+
 def _compose_cmd(remote_cfg=None):
     """Return the working Docker Compose invocation ('docker compose' or
     'docker-compose'), preferring v2, or None if neither is present.
@@ -72484,6 +72609,7 @@ def run_cloudtak_deploy(cfg=None):
             # v0.9.48 (Part B+C/D): self-heal cloudtak-media (HLS config + ephemeral-aware reaper) on the remote.
             _cloudtak_etl_layer_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #969
             _cloudtak_upload_limit_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #470
+            _cloudtak_media_allow_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #1523: private-address video source on 14.21.3
             _cloudtak_media_hls_heal(plog=plog, remote_cfg=remote_cfg, wait=True)
             _cloudtak_webrtc_remote_converge(settings, cfg, plog, caddy=False)   # ops #2122: Go Live's port on the remote host
             plog("✓ CloudTAK remote deployment complete")
@@ -73321,6 +73447,7 @@ def run_cloudtak_deploy(cfg=None):
         # reaper) — a fresh install creates the container from the image default.
         _cloudtak_etl_layer_heal(plog=plog, wait=True)   # ops #969
         _cloudtak_upload_limit_heal(plog=plog, wait=True)   # ops #470
+        _cloudtak_media_allow_heal(plog=plog, wait=True)   # ops #1523: private-address video source on 14.21.3
         _cloudtak_media_hls_heal(plog=plog, wait=True)
         _cloudtak_print_converge(cloudtak_dir, plog)   # ops #222: TAK Portal's Print + /print-api
 
@@ -73504,6 +73631,7 @@ def run_cloudtak_redeploy(cfg=None):
             # v0.9.48 (Part B+C/D): re-apply cloudtak-media self-heal (HLS + reaper) on remote.
             _cloudtak_etl_layer_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #969
             _cloudtak_upload_limit_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #470
+            _cloudtak_media_allow_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #1523: private-address video source on 14.21.3
             _cloudtak_media_hls_heal(plog=plog, remote_cfg=remote_cfg, wait=True)
             _cloudtak_webrtc_remote_converge(settings, cfg, plog, caddy=False)   # ops #2122: Go Live's port on the remote host
             plog("✓ Update config & restart done (remote)")
@@ -73625,6 +73753,7 @@ def run_cloudtak_redeploy(cfg=None):
         # default — re-apply the self-heal (HLS config + ephemeral-aware reaper).
         _cloudtak_etl_layer_heal(plog=plog, wait=True)   # ops #969
         _cloudtak_upload_limit_heal(plog=plog, wait=True)   # ops #470
+        _cloudtak_media_allow_heal(plog=plog, wait=True)   # ops #1523: private-address video source on 14.21.3
         _cloudtak_media_hls_heal(plog=plog, wait=True)
         _cloudtak_print_converge(cloudtak_dir, plog)   # ops #222: TAK Portal's Print + /print-api
         try:
@@ -75920,6 +76049,7 @@ def run_cloudtak_update():
         # default — re-apply the self-heal (HLS config + ephemeral-aware reaper).
         _cloudtak_etl_layer_heal(plog=plog, remote_cfg=(remote_cfg if is_remote else None), wait=True)   # ops #969
         _cloudtak_upload_limit_heal(plog=plog, remote_cfg=(remote_cfg if is_remote else None), wait=True)   # ops #470
+        _cloudtak_media_allow_heal(plog=plog, remote_cfg=(remote_cfg if is_remote else None), wait=True)   # ops #1523: private-address video source on 14.21.3
         _cloudtak_media_hls_heal(plog=plog, remote_cfg=(remote_cfg if is_remote else None), wait=True)
         if not is_remote:
             _cloudtak_print_converge(cloudtak_dir, plog)   # ops #222: TAK Portal's Print + /print-api
@@ -142703,6 +142833,7 @@ def _startup_heal_cloudtak_etl_layer():
             if busy is None or busy:
                 return
             _cloudtak_etl_layer_heal()
+            _cloudtak_media_allow_heal()   # ops #1523: a box updated or moved outside this console
         except Exception as _e:
             print(f"Startup self-heal: CloudTAK ETL layer fix error (non-fatal): {_e}", flush=True)
     threading.Thread(target=_run, daemon=True, name='cloudtak-etl-heal').start()
