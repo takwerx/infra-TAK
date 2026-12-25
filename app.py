@@ -36457,6 +36457,26 @@ NODE_SECURITY_RELEASES = (
      'fixed': {22: '22.24.0', 24: '24.24.0', 26: '26.15.0'},
      'upstream_pending': ('cloudtak-print',),
      'reason': 'several flaws in how Node.js handles HTTP/2 and TLS'},
+    # ops #2377: CVE-2026-143945 (Critical). A JSON.parse() that rejects a deeply nested,
+    # malformed document leaves memory corrupted in the V8 that Node 26 ships; a remote
+    # attacker can crash the process or possibly run code. Fixed in 26.15.1 (a regular
+    # release on 2026-12-12; the advisory came 2026-12-17). Node 22 and 24 ship an older V8
+    # and are not affected, so only line 26 is listed. No attack in the wild is known, but a
+    # working exploit exists. https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability
+    # No `upstream_pending`. TAK Portal's Update takes only the newest SIGNED release
+    # (takportal-verified.json). 2.1.11 (Node 26.15.1) is signed and live (ops #2380), so a box
+    # on 2.1.8 (Node 26.15.0) clears the flag by pressing Update. If the signed list ever stops
+    # offering a release on the fixed Node, add ('takportal',) back to this entry.
+    # `cloudtak-print` is Node 24 and not affected. CloudTAK (api, events, tiles, retention)
+    # builds FROM a floating tag (node:26-alpine3.24) and Update pulls the base first
+    # (ops #135), so it is NOT pending. Remote Assist builds FROM node:22-alpine (its
+    # web and server Dockerfiles), so line 26 never reaches it. Docker Hub had 26.15.1 under node:26-alpine3.24
+    # on 2026-12-17. The CloudTAK media helper (ghcr.io/dfpc-coe/media-infra v9.16.0, Node
+    # 26.14.0) is not probed; upstream has no newer release, so it stays out of the flag.
+    {'id': 'CVE-2026-143945', 'released': '2026-12-17',
+     'fixed': {26: '26.15.1'},
+     'reason': 'a flaw in how Node.js 26 reads malformed JSON that can crash the service '
+               'or let an attacker run code'},
 )
 
 # Node-based modules whose containers are checked: module key (as in /api/modules/version) →
