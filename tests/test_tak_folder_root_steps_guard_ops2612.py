@@ -265,10 +265,10 @@ KNOWN_APP_STEPS = {
      'sudo mkdir -p /opt/tak/federation-hub/policies && if [ -z "$(ls /opt/tak/federation-hub/policies '
      '2>/dev/null)" ]; then sudo touch /opt/tak/federation-hub/policies/fedhub-install-placeholder; fi'): REMOTE,
     ('_fedhub_der_cmd',
-     '{}mkdir -p /opt/tak/certs && {}chown tak:tak /opt/tak/certs && {}/opt/tak/certs/keycloak.der '
-     '2>/dev/null && chown tak:tak /opt/tak/certs/keycloak.der && '
+     '{}mkdir -p /opt/tak/certs && {}chown -h tak:tak /opt/tak/certs && {}/opt/tak/certs/keycloak.der '
+     '2>/dev/null && chown -h tak:tak /opt/tak/certs/keycloak.der && '
      'chmod 644 /opt/tak/certs/keycloak.der'): REMOTE,
-    ('_fedhub_write_der', 'chown tak:tak /opt/tak/certs'): REMOTE,
+    ('_fedhub_write_der', 'chown -h tak:tak /opt/tak/certs'): REMOTE,
     ('_fedhub_write_der', 'mkdir -p /opt/tak/certs'): REMOTE,
 
     ('_tak_rollback', 'chmod -R g+rwX /opt/tak/certs/files'): NEXT,
