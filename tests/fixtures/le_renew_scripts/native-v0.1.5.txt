@@ -1,0 +1,51 @@
+#!/bin/bash
+# TAK Server Let's Encrypt Certificate Renewal
+# Triggered monthly by systemd timer. Rebuilds TAK JKS from Caddy cert when
+# within 40 days of expiry, then restarts TAK Server.
+set -euo pipefail
+
+TAK_DOMAIN="tak.example.com"
+CERT_DIR="/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/tak.example.com"
+CERT_CRT="$CERT_DIR/$TAK_DOMAIN.crt"
+CERT_KEY="$CERT_DIR/$TAK_DOMAIN.key"
+RENEW_WINDOW_DAYS=40
+LOG_FILE="/var/log/takserver-cert-renewal.log"
+
+log() { echo "[$(date -Is)] $*" | tee -a "$LOG_FILE"; }
+
+if [ ! -f "$CERT_CRT" ] || [ ! -f "$CERT_KEY" ]; then
+  log "ERROR: Caddy cert files not found for $TAK_DOMAIN"
+  exit 1
+fi
+
+END_DATE_RAW=$(openssl x509 -enddate -noout -in "$CERT_CRT" | cut -d= -f2)
+END_EPOCH=$(date -d "$END_DATE_RAW" +%s)
+NOW_EPOCH=$(date +%s)
+DAYS_LEFT=$(( (END_EPOCH - NOW_EPOCH) / 86400 ))
+log "Certificate days remaining for $TAK_DOMAIN: ${DAYS_LEFT} day(s)"
+
+if [ "$DAYS_LEFT" -gt "$RENEW_WINDOW_DAYS" ]; then
+  log "Outside renewal window (${RENEW_WINDOW_DAYS}d). No action taken."
+  exit 0
+fi
+
+log "Within renewal window. Triggering Caddy reload and refreshing TAK keystore..."
+if ! systemctl reload caddy; then
+  log "Caddy reload failed; restarting..."
+  systemctl restart caddy
+fi
+sleep 15
+
+openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" \
+  -out /tmp/takserver-le.p12 -name "$TAK_DOMAIN" -password pass:atakatak
+
+keytool -importkeystore -srcstorepass atakatak -deststorepass atakatak \
+  -destkeystore /tmp/takserver-le.jks -srckeystore /tmp/takserver-le.p12 \
+  -srcstoretype pkcs12
+
+rm -f /opt/tak/certs/files/takserver-le.jks
+mv /tmp/takserver-le.jks /opt/tak/certs/files/
+chown tak:tak /opt/tak/certs/files/takserver-le.jks
+
+systemctl restart takserver
+log "TAK keystore refreshed and TAK Server restarted."

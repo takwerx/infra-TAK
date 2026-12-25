@@ -212,11 +212,28 @@ jobs:
             echo "::error::secret SCANNERS_READ_TOKEN is not set. Make a fine-grained read-only token for takwerx/infra-TAK-notes (https://github.com/settings/personal-access-tokens/new) and save it as that secret (https://github.com/${GITHUB_REPOSITORY}/settings/secrets/actions), or set TIER1_SCANNERS to false."
             exit 1
           fi
-          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $SCANNERS_READ_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/repos/takwerx/infra-TAK-notes || true)
-          if [ "$code" != "200" ]; then
-            echo "::error::secret SCANNERS_READ_TOKEN cannot read takwerx/infra-TAK-notes (GitHub answered HTTP ${code}). It has probably expired (it lasts one year) or was made for another repo. Make a new one at https://github.com/settings/personal-access-tokens/new and replace the secret."
-            exit 1
-          fi
+          # ops #2550: a GitHub 5xx or a network error (curl prints 000) says nothing about the token.
+          # Ask up to 3 times, with a short wait. Only an answer from GitHub about the token ends the loop early:
+          # 200 (fine), 401 or 403 (expired or refused), 404 (the token cannot see that repo).
+          code=000
+          for attempt in 1 2 3; do
+            code=$(curl -s --connect-timeout 10 --max-time 20 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $SCANNERS_READ_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/repos/takwerx/infra-TAK-notes || true)
+            case "$code" in 200|401|403|404) break ;; esac
+            echo "::warning::GitHub answered HTTP ${code} on try ${attempt} of 3 (not an answer about the token)."
+            if [ "$attempt" -lt 3 ]; then sleep $((attempt * 5)); fi
+          done
+          case "$code" in
+            200) ;;
+            401|403)
+              echo "::error::secret SCANNERS_READ_TOKEN was refused by GitHub (HTTP ${code}). It has probably expired (it lasts one year). Make a new one at https://github.com/settings/personal-access-tokens/new and replace the secret."
+              exit 1 ;;
+            404)
+              echo "::error::secret SCANNERS_READ_TOKEN cannot see takwerx/infra-TAK-notes (HTTP 404). It was probably made for another repo. Make a new one for takwerx/infra-TAK-notes at https://github.com/settings/personal-access-tokens/new and replace the secret."
+              exit 1 ;;
+            *)
+              echo "::error::GitHub did not give a usable answer after 3 tries (last answer: HTTP ${code}). This is a GitHub problem, not the token. Re-run the job."
+              exit 1 ;;
+          esac
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: pr

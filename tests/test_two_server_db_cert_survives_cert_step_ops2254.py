@@ -103,7 +103,7 @@ def test_a_wiped_cert_file_is_written_again():
     assert ns['_ensure_db_tls_rootcert']({}) == 'written'
     assert disk.files[PATH].strip() == PEM
     assert os.path.dirname(PATH) in disk.dirs
-    assert ['chown', 'tak:tak', PATH] in disk.cmds and ['chmod', '644', PATH] in disk.cmds
+    assert ['chown', '-h', 'tak:tak', PATH] in disk.cmds and ['chmod', '644', PATH] in disk.cmds
 
 
 def test_a_good_cert_file_is_left_alone():
