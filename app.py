@@ -28276,6 +28276,18 @@ def takserver_js():
     resp.headers['Expires'] = '0'
     return resp
 
+# v10.5.2 (ops #2460): the CA rotation window, Finish rotation and the root-key dialog.
+# Split out of takserver.js to keep that file under the size limit; loaded before it.
+# Only the TAK Server page (login required) loads it, so the file needs a login too.
+@app.route('/takserver-ca-rotation.js')
+@login_required
+def takserver_ca_rotation_js():
+    resp = send_from_directory(os.path.join(BASE_DIR, 'static'), 'takserver-ca-rotation.js', mimetype='application/javascript')
+    resp.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    resp.headers['Pragma'] = 'no-cache'
+    resp.headers['Expires'] = '0'
+    return resp
+
 @app.route('/firewall')
 @login_required
 def firewall_page():
@@ -116880,6 +116892,15 @@ def _ca_rotation_state_save(state):
                 pass
 
 
+def _ca_rotation_bridge():
+    """v10.5.2 (ops #2460): the open window when it is a bridge window, else {}. In a bridge
+    window Rotate made the new intermediate and a bridge cert A (NEW key signed by OLD) but left
+    8089 on OLD, so every enrolled device keeps connecting until Finish moves 8089 to NEW. A
+    10.5.1 window has no `phase` (8089 already moved at Rotate) and is not a bridge."""
+    st = _ca_rotation_state_load()
+    return st if st.get('phase') == 'bridge' else {}
+
+
 def _email_relay_ready(settings=None):
     """Email Relay is configured (the test every Email Relay card uses)."""
     relay = (settings or load_settings()).get('email_relay') or {}
@@ -116897,7 +116918,8 @@ _CA_ROTATION_CLOUDTAK_NOTE = ('CloudTAK users have nothing to do: they are signe
 
 def _ca_rotation_day0_text(cutoff_at, signer):
     """The Day-0 notice. Root-signed: devices still connect and people have the window.
-    Intermediate-signed: they've already dropped (W4)."""
+    Intermediate-signed (v10.5.2 bridge, ops #2460): devices also keep connecting, until the
+    admin presses Finish rotation."""
     # CloudTAK re-issues a login cert only when TAK rejects the old one or it is expiring
     # (stateless/lib/provider.ts valid()), so logging out and back in during the window does
     # nothing (test6 2026-11-03). Revoke signs those users out (W13); their next login gets one.
@@ -116905,8 +116927,9 @@ def _ca_rotation_day0_text(cutoff_at, signer):
            + _CA_ROTATION_CLOUDTAK_NOTE)
     if signer == 'root':
         return f'You have {CA_ROTATION_WINDOW_DAYS} days (until {_ca_rotation_date(cutoff_at)}): {how}'
-    return ("TAK Server's certificates were replaced and devices are disconnected until they move: "
-            f"{how} Old certificates stop working for good by {_ca_rotation_date(cutoff_at)}.")
+    return (f'You have {CA_ROTATION_WINDOW_DAYS} days (until {_ca_rotation_date(cutoff_at)}): {how} '
+            'Devices keep connecting until the admin presses Finish rotation; after that, devices '
+            'that did not move cannot connect.')
 
 
 def _ca_rotation_user_emails():
@@ -116965,7 +116988,9 @@ def _ca_rotation_send(kind, state, notice, log=None):
     if res['no_email']:
         lines += ['', f'No email on file ({len(res["no_email"])}), so they were not emailed: '
                   + ', '.join(res['no_email'][:100]) + (' …' if len(res['no_email']) > 100 else '')]
-    lines += ['', f'Revoke {old} on the TAK Server page once everyone has moved.', '', f'Server: {ident}']
+    lines += ['', (f'Press Finish rotation on the TAK Server page once everyone has moved (it moves port 8089 '
+                   f'to {new} and revokes {old}).' if state.get('phase') == 'bridge'
+                   else f'Revoke {old} on the TAK Server page once everyone has moved.'), '', f'Server: {ident}']
     admin = _safe_alert_email_list(settings.get('guarddog_alert_email'))
     errors = []
     if admin:
@@ -117027,6 +117052,10 @@ def takserver_ca_rotation():
     if st:
         out['accounts'] = len(mig.get('rows') or [])
         out['todo_count'] = sum(1 for r in mig.get('rows') or [] if r['moving'])
+        # v10.5.2 W4: who drops at Finish (shown in the Finish and Revoke dialogs).
+        out['todo'] = [{'user': r['user'], 'moving': list(r['moving'])[:10]}
+                       for r in mig.get('rows') or [] if r['moving']][:200]
+        out['migration_ok'] = bool(mig.get('ok'))
     return jsonify(out)
 
 
@@ -117040,10 +117069,15 @@ _ca_rotation_lock = threading.Lock()
 
 def _ca_rotation_reminder_text(st):
     left = max(0, int(((st.get('cutoff_at') or 0) - time.time()) // 86400))
-    return (f'{left} day{"" if left == 1 else "s"} left (until {_ca_rotation_date(st.get("cutoff_at") or 0)}) '
+    old = st.get("old_ca_cn") or "the old certificate authority"
+    head = (f'{left} day{"" if left == 1 else "s"} left (until {_ca_rotation_date(st.get("cutoff_at") or 0)}) '
             f'to move to the new TAK certificates: on mobile (ATAK, iTAK, TAK Aware) scan a new QR code '
-            f'from TAK Portal. After that date '
-            f'{st.get("old_ca_cn") or "the old certificate authority"} can be revoked at any time, and certificates '
+            f'from TAK Portal. ')
+    if st.get('phase') == 'bridge':
+        # v10.5.2 (ops #2460): devices still connect; Finish rotation is the cut.
+        return (head + f'Devices still connect for now. After that date the admin can press Finish rotation at '
+                f'any time; certificates from {old} then stop working. {_CA_ROTATION_CLOUDTAK_NOTE}')
+    return (head + f'After that date {old} can be revoked at any time, and certificates '
             f'from it then stop working. {_CA_ROTATION_CLOUDTAK_NOTE}')
 
 
@@ -117507,7 +117541,9 @@ def _pem_dn(pem, which):
 
 
 def _tak_server_cert_mode(cert_dir='/opt/tak/certs/files'):
-    """Who signed takserver.pem: 'root', 'intermediate' (the current working CA, ca.pem) or 'unknown'.
+    """Who signed takserver.pem: 'root', 'intermediate' (the current working CA, ca.pem),
+    'bridge' (v10.5.2: a bridge window is open and 8089 is still on the OLD intermediate, which
+    Finish rotation moves to the new one) or 'unknown'.
 
     Read from the cert itself, never from settings: the box's certificate is the only source of
     truth (fleet-uniform), and a settings key would drift the first time someone reissued by hand.
@@ -117524,7 +117560,19 @@ def _tak_server_cert_mode(cert_dir='/opt/tak/certs/files'):
         return 'root'
     if working and issuer == working and working != root:
         return 'intermediate'
+    old = str(_ca_rotation_bridge().get('old_ca_cn') or '')
+    if old and _dn_cn(issuer).lower() == old.lower():
+        return 'bridge'
     return 'unknown'
+
+
+def _dn_cn(dn):
+    """The CN of an RFC 2253 DN string ('' if none)."""
+    for part in (dn or '').split(','):
+        part = part.strip()
+        if part.upper().startswith('CN='):
+            return part[3:].strip()
+    return ''
 
 
 def _tak_server_cert_signer_or_default(cert_dir='/opt/tak/certs/files'):
@@ -117533,7 +117581,7 @@ def _tak_server_cert_signer_or_default(cert_dir='/opt/tak/certs/files'):
     return 'root' if _tak_server_cert_mode(cert_dir) == 'root' else 'intermediate'
 
 
-def _tak_server_cert_issue(settings, signer, log, run, cert_dir='/opt/tak/certs/files'):
+def _tak_server_cert_issue(settings, signer, log, run, cert_dir='/opt/tak/certs/files', bridge_cut=False):
     """THE one writer of TAK Server's own 8089/8443 certificate (`makeCert.sh server takserver`).
 
     signer='intermediate' signs with the working CA, as every reissue always has. signer='root'
@@ -117552,10 +117600,19 @@ def _tak_server_cert_issue(settings, signer, log, run, cert_dir='/opt/tak/certs/
     deploy); it must log its own failures. `/redteam-selfaudit` fails on any
     `makeCert.sh server takserver` outside this function — that is how the next rotation is kept
     from silently going back to dropping everyone. Returns True only when the cert was reissued
-    AND (for 'root') the working CA is back."""
+    AND (for 'root') the working CA is back.
+
+    v10.5.2 (ops #2460): while a bridge window is open, an intermediate reissue would sign 8089
+    with the NEW intermediate and cut every device that has not moved. Only Finish rotation may
+    do that, and it says so with bridge_cut=True. Every other caller (Fix names, deploy, signer
+    switch, Revoke) is refused here, so no path can cut by accident."""
     say = log or (lambda _m: None)
     if signer not in TAK_SERVER_CERT_SIGNERS:
         say(f"  ✗ Unknown server certificate signer {signer!r}")
+        return False
+    if signer == 'intermediate' and not bridge_cut and _ca_rotation_bridge():
+        say("  ✗ A rotation bridge is open: the server certificate stays on the old CA until "
+            "Finish rotation. Nothing was changed.")
         return False
     _tak_server_cert_prepare(settings, say)
     if signer == 'intermediate':
@@ -117911,6 +117968,103 @@ def _rotate_log_dropped_cas(ts_path, storepass, live, sh, log):
         log(f"    {alias}: {_live_count_text(live, cn)}")
 
 
+def _rotate_bridge_plan(cert_dir, old_ca_name):
+    """v10.5.2 (ops #2460): how Rotate treats port 8089 on this box.
+    ('keep', '')    root-signed 8089, or a custom / Let's Encrypt keystore on 8089: today's flow.
+    ('bridge', '')  intermediate-signed takserver.jks: 8089 stays on OLD until Finish rotation.
+    ('refuse', why) anything else (8089 from an older CA, the old signing keystore missing, a
+                    bridge already open): Rotate changes nothing and says why."""
+    if _ca_rotation_bridge():
+        return 'refuse', ('A rotation is already open. Press Finish rotation on the TAK Server page '
+                          'before you start another one.')
+    try:
+        ks = _tak_coreconfig_keystore(_read_priv('/opt/tak/CoreConfig.xml'))
+    except Exception:
+        ks = ''
+    if ks and os.path.basename(ks) != 'takserver.jks':
+        return 'keep', ''
+    mode = _tak_server_cert_mode(cert_dir)
+    if mode == 'root':
+        return 'keep', ''
+    if mode != 'intermediate':
+        return 'refuse', ("TAK Server's certificate is not signed by this server's current CA, so a "
+                          "rotation would disconnect devices. Use Switch to root-signed (or Sign with "
+                          "the root CA) on the TAK Server page first. Nothing was changed.")
+    if not _exists_priv(os.path.join(cert_dir, f'{old_ca_name}-signing.jks')):
+        return 'refuse', (f'{old_ca_name}-signing.jks is not in the certificate folder, so the bridge '
+                          f'certificate cannot be made. Use Switch to root-signed on the TAK Server page '
+                          f'first, then Rotate. Nothing was changed.')
+    return 'bridge', ''
+
+
+def _rotate_bridge_build(cert_dir, old_ca_name, new_ca_name, cert_pass, validity_days, sh, log):
+    """v10.5.2 (ops #2460) W2: make bridge cert A (the NEW intermediate's key, signed by OLD) and
+    give the NEW signing keystore the chain [A, OLD, Root].
+
+    Why: ATAK trusts 8089 only through its own truststore, which it fills at enrollment from the
+    signing keystore's chain (signClient ca0..caN). With A in that chain, a device that enrolls
+    during the bridge trusts OLD (8089 now) and gets a client cert from NEW; at Finish, 8089
+    moves to NEW and verifies through A (same subject and key as B). Proven on test6 (W0).
+
+    keytool only, as the tak user, password on stdin (no openssl or java through runuser, so the
+    non-root broker allows it). A is `<NEW>-bridge.crt`, never a `.pem`: ATLAS bundles every CA
+    `.pem` in the cert folder (PLAN W5b). Returns True when the keystore reads back [A, OLD, Root]."""
+    old_jks = os.path.join(cert_dir, f'{old_ca_name}-signing.jks')
+    new_jks = os.path.join(cert_dir, f'{new_ca_name}-signing.jks')
+    csr = os.path.join(cert_dir, f'{new_ca_name}.csr')
+    bridge = os.path.join(cert_dir, f'{new_ca_name}-bridge.crt')
+    old_pem = os.path.join(cert_dir, f'{old_ca_name}.pem')
+    for p in (old_jks, new_jks, csr, old_pem):
+        if not _exists_priv(p):
+            log(f"  ✗ {os.path.basename(p)} not found")
+            return False
+    pw = f'{cert_pass or ""}\n'
+    good, out = sh(['keytool', '-gencert', '-alias', old_ca_name.lower(), '-keystore', old_jks,
+                    '-infile', csr, '-outfile', bridge, '-rfc', '-validity', str(int(validity_days)),
+                    '-sigalg', 'SHA256withRSA',
+                    '-ext', 'BasicConstraints:critical=ca:true,pathlen:0',
+                    '-ext', 'KeyUsage:critical=keyCertSign,cRLSign'], pw)
+    if not good:
+        log(f"  ✗ keytool could not make the bridge certificate: {out.strip()[-200:]}")
+        return False
+    try:
+        a_pem = _read_priv(bridge)
+        old_chain = _read_priv(old_pem)
+    except Exception as e:
+        log(f"  ✗ Could not read the bridge certificate back: {str(e)[:160]}")
+        return False
+    if _dn_cn(_pem_dn(a_pem, 'issuer')).lower() != old_ca_name.lower() or \
+            _dn_cn(_pem_dn(a_pem, 'subject')).lower() != new_ca_name.lower():
+        log("  ✗ The bridge certificate does not name the expected CAs")
+        return False
+    log(f"  ✓ Bridge certificate {os.path.basename(bridge)}: {new_ca_name}, signed by {old_ca_name}")
+    # The CA reply [A, OLD, Root] replaces the [B, Root] chain makeCert.sh wrote. keytool checks
+    # that A carries the entry's own public key (same key as B), so a wrong A is refused here.
+    good, out = sh(['keytool', '-importcert', '-noprompt', '-trustcacerts', '-alias', new_ca_name.lower(),
+                    '-keystore', new_jks], pw + a_pem.strip() + '\n' + old_chain.strip() + '\n')
+    if not good:
+        log(f"  ✗ keytool could not set the bridge chain: {out.strip()[-200:]}")
+        return False
+    chain = _signing_jks_chain(new_jks, new_ca_name, cert_pass, sh)
+    want = [new_ca_name.lower(), old_ca_name.lower()]
+    got = [_dn_cn(_pem_dn(c, 'subject')).lower() for c in chain[:2]]
+    if len(chain) < 3 or got != want or _dn_cn(_pem_dn(chain[0], 'issuer')).lower() != old_ca_name.lower():
+        log(f"  ✗ {os.path.basename(new_jks)} does not hold [bridge, {old_ca_name}, root] after the import")
+        return False
+    log(f"  ✓ {os.path.basename(new_jks)} chain: {new_ca_name} (bridge) → {old_ca_name} → root")
+    return True
+
+
+def _signing_jks_chain(jks, alias, cert_pass, sh):
+    """The PEM certificates of `alias`'s chain in a signing keystore, leaf first ([] if unreadable).
+    keytool as the tak user, password on stdin."""
+    good, out = sh(['keytool', '-list', '-rfc', '-alias', alias.lower(), '-keystore', jks],
+                   f'{cert_pass or ""}\n')
+    if not good:
+        return []
+    return re.findall(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', out, re.S)
+
+
 @app.route('/api/takserver/rotate-intca', methods=['POST'])
 @login_required
 def takserver_rotate_intca():
@@ -117959,8 +118113,22 @@ def takserver_rotate_intca():
         return jsonify({'error': f'A certificate named {new_ca_name} is already in the certificate '
                                  f'folder, choose another name (for example the next number after '
                                  f'your earlier CAs).'}), 400
+    # v10.5.2 (ops #2460): an intermediate-signed 8089 stays on the old CA (bridge) until Finish
+    # rotation. Decided here, before anything changes, so a refusal writes nothing.
+    bridge_plan, bridge_why = _rotate_bridge_plan(cert_dir, old_ca_name)
+    if bridge_plan == 'refuse':
+        return jsonify({'error': bridge_why}), 400
+    bridge = bridge_plan == 'bridge'
 
     cert_pass = _get_tak_cert_password(load_settings())
+
+    # v10.5.2 (ops #2460) W5: the root key signs the new intermediate. When it is off the box the
+    # admin uploads the saved file; it goes back for this job only and is deleted after it.
+    root_key_box = None
+    if not _root_key_present(cert_dir):
+        root_key_box, rk_err = _root_key_from_upload(data, cert_dir, cert_pass)
+        if not root_key_box:
+            return jsonify({'error': rk_err, 'need_root_key': True}), 400
 
     # Root CA days left — cap new intermediate validity to this
     root_days_left = None
@@ -118011,6 +118179,24 @@ def takserver_rotate_intca():
                 log(f"  ✗ Exception: {e}")
                 return False
 
+        rk = {'put': False, 'keep': False}
+
+        def rk_drop():
+            # W5: the key was off the box before this job, so it goes again, also on failure,
+            # with every working-slot copy of it (a failed Step 2 leaves one in ca-do-not-share.key).
+            if not rk['put']:
+                return
+            if rk['keep']:
+                log("  The root key stays on this box: the server certificate is root-signed and "
+                    "every renewal of it needs the key.")
+                return
+            try:
+                _, left = _root_key_drop(cert_dir, lambda m: log(f"  {m}"))
+            except Exception as _rk_e:
+                left = [str(_rk_e)[:120]]
+            if not left:
+                log("  ✓ Root key deleted from this box again")
+
         try:
             log(f"━━━ Rotating Intermediate CA ━━━")
             log(f"  Old CA: {old_ca_name}")
@@ -118033,6 +118219,12 @@ def takserver_rotate_intca():
             # Read before Step 1 puts the root in the working slot: afterwards ca.pem no longer
             # names the intermediate the server cert was signed by.
             server_signer = _tak_server_cert_signer_or_default(cert_dir)
+
+            if root_key_box is not None:
+                rk['put'] = True
+                rk['keep'] = server_signer == 'root'
+                if not _root_key_put(cert_dir, root_key_box, log):
+                    raise Exception('The root key could not be put back. Nothing was changed')
 
             log("Step 1/7: Restoring Root CA as working CA...")
             run(f'cp {cert_dir}/root-ca.pem {cert_dir}/ca.pem')
@@ -118068,11 +118260,23 @@ def takserver_rotate_intca():
                 log(f"  ⚠ CA key lockdown skipped: {str(_lk_e)[:120]}")
 
             log("")
-            log("Step 3/7: Creating new server certificate...")
-            if not _tak_server_cert_issue(load_settings(), server_signer, log, run, cert_dir):
-                raise Exception('Failed to create new server certificate')
-            log("✓ Server certificate regenerated (signed by "
-                + ("the root CA" if server_signer == 'root' else "the new CA") + ")")
+            if bridge:
+                # v10.5.2 (ops #2460): 8089 keeps its OLD-signed certificate, so no device
+                # disconnects. New enrollments get [bridge, OLD, Root] and so trust 8089 before
+                # and after Finish rotation moves it to the new CA.
+                log("Step 3/7: Making the bridge certificate (server certificate stays on "
+                    f"{old_ca_name} until Finish rotation)...")
+                if not _rotate_bridge_build(cert_dir, old_ca_name, new_ca_name, cert_pass,
+                                            int_validity_days, _rotate_sh, log):
+                    raise Exception('The bridge certificate could not be made. CoreConfig.xml still '
+                                    f'signs with {old_ca_name}; TAK Server was not restarted')
+                log(f"✓ Bridge ready; port 8089 still presents the {old_ca_name} certificate")
+            else:
+                log("Step 3/7: Creating new server certificate...")
+                if not _tak_server_cert_issue(load_settings(), server_signer, log, run, cert_dir):
+                    raise Exception('Failed to create new server certificate')
+                log("✓ Server certificate regenerated (signed by "
+                    + ("the root CA" if server_signer == 'root' else "the new CA") + ")")
 
             log("")
             log("Step 4/7: Regenerating all client certificates...")
@@ -118185,17 +118389,28 @@ def takserver_rotate_intca():
                 log(f"  Server cert signed by the root CA, client certs by {new_ca_name}")
                 log(f"  Devices keep connecting; users move to {new_ca_name} by scanning a new QR "
                     "(mobile) or logging out and back in (CloudTAK)")
+            elif bridge:
+                log(f"  Server cert still signed by {old_ca_name}; client certs by {new_ca_name}")
+                log(f"  Devices keep connecting; users move to {new_ca_name} by scanning a new QR "
+                    "(mobile) or logging out and back in (CloudTAK)")
             else:
                 log(f"  Server cert + all client certs signed by {new_ca_name}")
                 log(f"  Every device is disconnected until it scans a new QR: none of them trusts "
                     f"{new_ca_name} yet")
-            log(f"  When everyone has re-enrolled, use 'Revoke Old CA' to remove {old_ca_name}")
+            if bridge:
+                log(f"  When everyone has moved, press 'Finish rotation': it moves the server cert to "
+                    f"{new_ca_name} and removes {old_ca_name}")
+            else:
+                log(f"  When everyone has re-enrolled, use 'Revoke Old CA' to remove {old_ca_name}")
             # v10.3.5 W10: open the window and send the Day-0 notice.
             log("")
             now = time.time()
             state = {'old_ca_cn': old_ca_name, 'old_ca_alias': old_ca_name.lower(), 'new_ca_cn': new_ca_name,
                      'rotated_at': int(now), 'cutoff_at': int(now + CA_ROTATION_WINDOW_DAYS * 86400),
                      'server_signer': server_signer, 'notices_sent': ['day0'], 'user_email_opt_in': email_users}
+            if bridge:
+                # v10.5.2: Finish rotation reads this; 10.5.1 ignores the field (PLAN W2).
+                state['phase'] = 'bridge'
             _ca_rotation_state_save(state)
             text = notice or _ca_rotation_day0_text(state['cutoff_at'], server_signer)
             log(f"Rotation window: {CA_ROTATION_WINDOW_DAYS} days, until {_ca_rotation_date(state['cutoff_at'])} (UTC)")
@@ -118205,10 +118420,12 @@ def takserver_rotate_intca():
                 sent = {'sent': False, 'message': f'The notice could not be sent: {str(e)[:160]}'}
             log(f"  {'✓' if sent.get('sent') else '⚠'} Notice: {sent.get('message')}")
             rotate_intca_status['notice'] = {'text': text, 'sent': bool(sent.get('sent')), 'message': sent.get('message', '')}
+            rk_drop()
             rotate_intca_status.update({'running': False, 'complete': True, 'error': False})
         except Exception as e:
             log(f"")
             log(f"✗ ROTATION FAILED: {e}")
+            rk_drop()
             rotate_intca_status.update({'running': False, 'complete': True, 'error': True})
 
     import threading
@@ -118341,7 +118558,138 @@ def takserver_revoke_old_ca():
     can't get back in by sending the revoked intermediate in its own chain. Refused when a
     client cert is signed by the root directly, since that would cut it off too. The 8089
     reissue is decided by what 8089 serves (W5)."""
+    return _revoke_old_ca_start(request.get_json(silent=True) or {})
+
+
+@app.route('/api/takserver/ca-rotation/finish', methods=['POST'])
+@login_required
+def takserver_ca_rotation_finish():
+    """v10.5.2 (ops #2460) W3: Finish rotation = the cut + Revoke of the window's old CA, one job.
+
+    During a bridge window (phase 'bridge') 8089 still presents the OLD-signed certificate. Finish
+    reissues it from the new intermediate, restarts and checks the live issuer (old files back on
+    any failure, nothing revoked), then runs Revoke's airtight path, sets the new signing chain to
+    [B, Root] and deletes the bridge certificate. For a window opened before 10.5.2 (no phase)
+    8089 already moved at Rotate, so Finish is Revoke of the old CA.
+
+    W4: while accounts still have to move, the admin types how many; no silent cut. Same job,
+    status and log as Revoke (/api/takserver/revoke-old-ca/status)."""
     data = request.get_json(silent=True) or {}
+    if mod_registry._check_admin_password({'load_auth': load_auth,
+                                           'verify_password': verify_password}, data):
+        return jsonify({'error': 'Incorrect console password.', 'need_password': True}), 403
+    st = _ca_rotation_state_load()
+    if not st or not st.get('old_ca_cn'):
+        return jsonify({'error': 'No rotation is open. Nothing was changed.'}), 400
+    if _tak_cert_job_busy():
+        return jsonify({'error': 'A certificate operation is already running.'}), 409
+    try:
+        mig = _tak_ca_migration()
+        todo = sum(1 for r in mig.get('rows') or [] if r['moving']) if mig.get('ok') else None
+    except Exception:
+        todo = None
+    if todo is None:
+        return jsonify({'error': "TAK Server's certificate table could not be read, so the accounts that "
+                                 'still have to move cannot be counted. Try again in a minute. Nothing was '
+                                 'changed.'}), 503
+    if todo:
+        try:
+            typed = int(str(data.get('confirm_count') or '').strip())
+        except ValueError:
+            typed = None
+        if typed != todo:
+            return jsonify({'error': f'{todo} account(s) still have to move and lose their connection at '
+                                     f'Finish. Type {todo} to confirm. Nothing was changed.',
+                            'need_count': todo}), 400
+    alias = str(st.get('old_ca_alias') or st['old_ca_cn']).lower()
+    return _revoke_old_ca_start(dict(data, old_ca_alias=alias), finish=st)
+
+
+def _ca_rotation_cut(cert_dir, settings, run, log):
+    """v10.5.2 (ops #2460) W3 step 1: move 8089 from the OLD intermediate to the current one
+    (ca.pem), the same way the signer switch does: back up takserver.*, reissue, restart, wait
+    until the LIVE certificate is signed by it, and put the old files back on any failure.
+    Returns (ok, stamp)."""
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    q = shlex.quote
+    backed = []
+    want = _pem_dn(_read_priv(os.path.join(cert_dir, 'ca.pem')), 'subject')
+    if not want:
+        log("  ✗ Could not read ca.pem")
+        return False, stamp
+
+    def restore():
+        ok = all([run(f'cp -p {q(p + "." + stamp)} {q(p)}') for p in backed])
+        log("  ✓ Previous server certificate restored" if ok else "  ✗ Restore incomplete — backups are "
+            f"{cert_dir}/takserver.*.{stamp}")
+        return ok
+
+    for p in [f'{cert_dir}/takserver.{ext}' for ext in ('pem', 'key', 'p12', 'jks', 'csr')]:
+        if _exists_priv(p):
+            if not run(f'cp -p {q(p)} {q(p + "." + stamp)}'):
+                log("  ✗ Backup failed — nothing was changed")
+                return False, stamp
+            backed.append(p)
+    log(f"  ✓ Server certificate saved as {cert_dir}/takserver.*.{stamp}")
+    if not _tak_server_cert_issue(settings, 'intermediate', log, run, cert_dir, bridge_cut=True):
+        restore()
+        return False, stamp
+    got = _pem_dn(_read_priv(f'{cert_dir}/takserver.pem'), 'issuer')
+    if got != want:
+        log(f"  ✗ The new certificate is signed by {got or 'nobody'}, not {want}")
+        restore()
+        return False, stamp
+    log("  Restarting TAK Server...")
+    if not run('systemctl restart takserver 2>&1'):
+        restore()
+        run('systemctl restart takserver 2>&1')
+        return False, stamp
+    live, end = None, time.time() + 300
+    while time.time() < end:
+        time.sleep(5)
+        live = _tak_server_cert_live_issuer()
+        if live == want:
+            break
+    if live != want:
+        log("  ✗ TAK Server didn't come back presenting the new certificate within 5 minutes")
+        restore()
+        run('systemctl restart takserver 2>&1')
+        return False, stamp
+    log(f"  ✓ TAK Server presents a certificate signed by {_dn_cn(want)}")
+    return True, stamp
+
+
+def _ca_rotation_unbridge(cert_dir, new_ca_name, cert_pass, run, sh, log):
+    """v10.5.2 (ops #2460) W3 step 3: after the cut, new enrollments get [B, Root] (B = the new
+    intermediate as the root signed it, `<NEW>.pem` from makeCert.sh), not the bridge, and the
+    bridge certificate file goes. Returns True when the keystore reads back [B, Root]."""
+    q = shlex.quote
+    new_jks = os.path.join(cert_dir, f'{new_ca_name}-signing.jks')
+    try:
+        b_chain = _read_priv(os.path.join(cert_dir, f'{new_ca_name}.pem'))
+        root_dn = _pem_dn(_read_priv(os.path.join(cert_dir, 'root-ca.pem')), 'subject')
+    except Exception as e:
+        log(f"  ✗ Could not read {new_ca_name}.pem or root-ca.pem: {str(e)[:160]}")
+        return False
+    good, out = sh(['keytool', '-importcert', '-noprompt', '-trustcacerts', '-alias', new_ca_name.lower(),
+                    '-keystore', new_jks], f'{cert_pass or ""}\n' + b_chain.strip() + '\n')
+    if not good:
+        log(f"  ✗ keytool could not set the chain: {out.strip()[-200:]}")
+        return False
+    chain = _signing_jks_chain(new_jks, new_ca_name, cert_pass, sh)
+    if len(chain) < 2 or not root_dn or _pem_dn(chain[0], 'issuer') != root_dn:
+        log(f"  ✗ {os.path.basename(new_jks)} does not hold [{new_ca_name}, root] after the import")
+        return False
+    log(f"  ✓ {os.path.basename(new_jks)} chain: {new_ca_name} → root")
+    bridge = os.path.join(cert_dir, f'{new_ca_name}-bridge.crt')
+    if _exists_priv(bridge) and run(f'rm -f {q(bridge)}'):
+        log(f"  ✓ {os.path.basename(bridge)} deleted")
+    return True
+
+
+def _revoke_old_ca_start(data, finish=None):
+    """Revoke's checks and job, shared by Revoke Old CA and (v10.5.2) Finish rotation.
+    `finish` is the open window's state when Finish called it."""
     if mod_registry._check_admin_password({'load_auth': load_auth,
                                            'verify_password': verify_password}, data):
         return jsonify({'error': 'Incorrect console password.', 'need_password': True}), 403
@@ -118350,6 +118698,11 @@ def takserver_revoke_old_ca():
         return jsonify({'error': 'Old CA alias is required'}), 400
     if _tak_cert_job_busy():
         return jsonify({'error': 'A certificate operation is already running.'}), 409
+    bridge_st = _ca_rotation_bridge()
+    if bridge_st and not finish and old_ca_alias.lower() == str(bridge_st.get('old_ca_cn') or '').lower():
+        return jsonify({'error': f"Port 8089 still presents the {bridge_st.get('old_ca_cn')} certificate. "
+                                 'Press Finish rotation instead: it moves 8089 to the new CA, then revokes '
+                                 'the old one. Nothing was changed.'}), 400
 
     cert_dir = '/opt/tak/certs/files'
     cert_pass = _get_tak_cert_password(load_settings())
@@ -118364,16 +118717,20 @@ def takserver_revoke_old_ca():
     if entries is None:
         return jsonify({'error': f'Could not read {ts_name}. Nothing was changed.'}), 500
     target = [p for a, p in entries if a.lower() == old_ca_alias.lower()]
-    if not target:
+    # An earlier Finish that stopped after Step 2 (console restart, power) already took the old CA
+    # out. Finish picks up from there; otherwise the window could never be closed.
+    already_out = bool(finish) and not target and not any(
+        _pem_cn_and_expiry(p)[0].lower() == str(finish.get('old_ca_cn')).lower() for _a, p in entries)
+    if not target and not already_out:
         return jsonify({'error': f'{old_ca_alias} is not in {ts_name}. Nothing was changed.'}), 400
     try:
         current_key = _pem_key(_read_priv(os.path.join(cert_dir, 'ca.pem')))
     except Exception:
         current_key = ''
-    if _pem_key(target[0]) == current_key:
+    if target and _pem_key(target[0]) == current_key:
         return jsonify({'error': f'{old_ca_alias} is the current intermediate CA: revoking it would cut off '
                                  'every device. Nothing was changed.'}), 400
-    if _pem_self_signed(target[0]):
+    if target and _pem_self_signed(target[0]):
         return jsonify({'error': f'{old_ca_alias} is a root CA. Revoke removes root CAs from the trust list '
                                  'on its own; pick an old intermediate. Nothing was changed.'}), 400
     live = _rotate_tak_live_certs_by_issuer()
@@ -118396,6 +118753,19 @@ def takserver_revoke_old_ca():
         ks_8089 = ''
     own_cert = ks_8089 in ('', 'takserver.jks')
     server_signer = _tak_server_cert_mode(cert_dir) if own_cert else 'custom'
+    # v10.5.2: Finish of a bridge window moves 8089 first (the cut), then revokes.
+    bridge_phase = bool(finish) and finish.get('phase') == 'bridge'
+    # 'intermediate' in a bridge window: an earlier Finish moved 8089 and then stopped before the
+    # window closed. Only the revoke is left, and Finish is the only action not refused then.
+    already_cut = bridge_phase and server_signer == 'intermediate'
+    cut = bridge_phase
+    if cut and server_signer not in ('bridge', 'custom', 'intermediate'):
+        return jsonify({'error': f'The rotation is open as a bridge, but port 8089 is not on '
+                                 f'{finish.get("old_ca_cn")} (it reads as {server_signer}). Check the TAK '
+                                 'Server certificate card. Nothing was changed.'}), 409
+    cut = cut and server_signer == 'bridge'
+    new_ca_name = str((finish or {}).get('new_ca_cn') or '')
+    job = 'Finishing the rotation' if finish else 'Revoking'
 
     revoke_ca_log.clear()
     revoke_ca_status.update({'running': True, 'complete': False, 'error': False, 'message': '', 'ct_running': False})
@@ -118417,13 +118787,28 @@ def takserver_revoke_old_ca():
                 return False
 
         try:
-            log(f"━━━ Revoking {old_ca_alias} ━━━")
+            log(f"━━━ {job} {old_ca_alias} ━━━" if not finish else
+                f"━━━ {job}: {finish.get('old_ca_cn')} → {new_ca_name} ━━━")
             log("")
             log("Step 1/5: Server certificate (8089)...")
             if server_signer == 'root':
                 log("  Signed by the root CA: it doesn't depend on the CA being revoked, left as it is")
             elif server_signer == 'custom':
                 log(f"  Port 8089 presents {ks_8089} (a custom or Let's Encrypt certificate), left as it is")
+            elif cut:
+                # v10.5.2 (ops #2460): the cut. On any failure the old certificate is back and
+                # nothing is revoked, so the bridge stays open and devices keep connecting.
+                log(f"  Moving 8089 from {finish.get('old_ca_cn')} to {new_ca_name}...")
+                ok_cut, _stamp = _ca_rotation_cut(cert_dir, load_settings(), run, log)
+                if not ok_cut:
+                    raise Exception('Port 8089 could not be moved to the new CA. The old certificate is '
+                                    'back and nothing was revoked; the rotation stays open')
+                log(f"✓ 8089 now signed by {new_ca_name}")
+            elif already_cut:
+                log(f"  Already signed by {new_ca_name or 'the new CA'} (an earlier Finish moved it), left as it is")
+            elif server_signer == 'bridge':
+                # Revoke of an older CA during a bridge: 8089 is on the window's old CA, which stays.
+                log(f"  Signed by {bridge_st.get('old_ca_cn')} until Finish rotation, left as it is")
             else:
                 if not _tak_server_cert_issue(load_settings(), 'intermediate', log, run, cert_dir):
                     raise Exception('Creating the new server certificate failed; nothing was revoked')
@@ -118431,13 +118816,16 @@ def takserver_revoke_old_ca():
 
             log("")
             log(f"Step 2/5: Removing {old_ca_alias} from {ts_name}...")
-            # ops #1530: the password goes to keytool's prompt on stdin, never in argv.
-            _good, _out = _rotate_sh(['keytool', '-delete', '-alias', old_ca_alias, '-keystore', ts_path],
-                                     (cert_pass or '') + '\n')
-            if not _good:
-                log(f"  ✗ Failed: {_out.strip()[-200:]}")
-                raise Exception(f'keytool could not remove {old_ca_alias}; nothing was revoked')
-            log(f"✓ {old_ca_alias} removed")
+            if already_out:
+                log(f"✓ {old_ca_alias} was already removed by an earlier Finish")
+            else:
+                # ops #1530: the password goes to keytool's prompt on stdin, never in argv.
+                _good, _out = _rotate_sh(['keytool', '-delete', '-alias', old_ca_alias, '-keystore', ts_path],
+                                         (cert_pass or '') + '\n')
+                if not _good:
+                    log(f"  ✗ Failed: {_out.strip()[-200:]}")
+                    raise Exception(f'keytool could not remove {old_ca_alias}; nothing was revoked')
+                log(f"✓ {old_ca_alias} removed")
 
             log("")
             log("Step 3/5: Removing root CAs from TAK Server's trust list...")
@@ -118456,6 +118844,14 @@ def takserver_revoke_old_ca():
                 problems.append(f'{ts_name[:-4]}.p12 was not rebuilt and may still list {old_ca_alias}')
                 log(f"  ⚠ {ts_name[:-4]}.p12 not rebuilt")
 
+            if bridge_phase and new_ca_name:
+                log("")
+                log("Ending the bridge (new enrollments get the new CA as the root signed it)...")
+                if not _ca_rotation_unbridge(cert_dir, new_ca_name, cert_pass, run, _rotate_sh, log):
+                    problems.append(f'{new_ca_name}-signing.jks still hands out the bridge chain (devices '
+                                    'that enroll now still connect, through the root CA); the log has '
+                                    'the keytool error')
+
             log("")
             log("Step 5/5: Restarting TAK Server...")
             run('systemctl restart takserver 2>&1')
@@ -118467,6 +118863,16 @@ def takserver_revoke_old_ca():
             # client cert + CA; restart so the portal picks up the new chain).
             _tp_ok, _tp_msg = _takportal_sync_certs(plog=log, restart=True)
             log(f"  {'✓' if _tp_ok else '⚠'} TAK Portal cert sync: {_tp_msg}")
+
+            if finish:
+                # v10.5.2 W3 step 4: same refresh as Rotate (Node-RED, CloudTAK, ATLAS CA list),
+                # once TAK Server answers again.
+                end = time.time() + 180
+                while time.time() < end and _tak_server_cert_live_issuer() is None:
+                    time.sleep(5)
+                log("")
+                log("Refreshing integrations that hold a client certificate...")
+                _rotate_refresh_integrations(log)
 
             # v10.3.4 W8: CloudTAK's own connection and every user cert came from the CA just
             # revoked, so nobody could log in (UND_ERR_SOCKET), and the only documented fix needed
@@ -118504,21 +118910,27 @@ def takserver_revoke_old_ca():
                 'root': 'Server cert is signed by the root CA and was not changed.',
                 'custom': f'Port 8089 presents {ks_8089} (a custom or Let\'s Encrypt certificate); unchanged.',
             }.get(server_signer, 'Server cert is now signed by the current CA.')
-            msg = (f'Removed {old_ca_alias} from the trust list and restarted TAK Server. {server_note} '
+            if server_signer == 'bridge' and not cut:
+                server_note = (f"Server cert is still signed by {bridge_st.get('old_ca_cn')} until Finish "
+                               'rotation; unchanged.')
+            msg = (('Rotation finished. ' if finish else '')
+                   + f'Removed {old_ca_alias} from the trust list and restarted TAK Server. {server_note} '
                    f'Clients still using certs signed by {old_ca_alias} must re-enroll.' + ct_note)
             if problems:
                 msg += ' ⚠ ' + ' ⚠ '.join(p[0].upper() + p[1:] + '.' for p in problems)
             # v10.3.5 W10: revoking the window's old CA closes the window (and its reminders).
             st = _ca_rotation_state_load()
-            if st and (_pem_cn_and_expiry(target[0])[0] or old_ca_alias).lower() == str(st.get('old_ca_cn')).lower():
+            if st and (already_out or (_pem_cn_and_expiry(target[0])[0] or old_ca_alias).lower()
+                       == str(st.get('old_ca_cn')).lower()):
                 _ca_rotation_state_save({})
                 log(f"  Rotation window for {st.get('old_ca_cn')} closed; no more reminders")
             log("")
-            log("━━━ REVOKE COMPLETE ━━━" if not problems else "━━━ REVOKE DONE WITH WARNINGS ━━━")
+            word = 'FINISH' if finish else 'REVOKE'
+            log(f"━━━ {word} COMPLETE ━━━" if not problems else f"━━━ {word} DONE WITH WARNINGS ━━━")
             revoke_ca_status.update({'running': False, 'complete': True, 'error': bool(problems), 'message': msg})
         except Exception as e:
             log("")
-            log(f"✗ REVOKE FAILED: {e}")
+            log(f"✗ {'FINISH' if finish else 'REVOKE'} FAILED: {e}")
             revoke_ca_status.update({'running': False, 'complete': True, 'error': True, 'message': str(e)[:300]})
 
     threading.Thread(target=do_revoke, daemon=True, name='tak-revoke-ca').start()
@@ -118566,6 +118978,12 @@ def takserver_rotate_rootca():
     cert_dir = '/opt/tak/certs/files'
     if not os.path.exists(os.path.join(cert_dir, 'root-ca.pem')):
         return jsonify({'error': 'root-ca.pem not found — no current Root CA detected'}), 400
+    # v10.5.2 (ops #2460): a new root during a bridge would leave the bridge chain pointing at
+    # a root nobody trusts any more. Finish rotation first.
+    _br = _ca_rotation_bridge()
+    if _br:
+        return jsonify({'error': f"A rotation from {_br.get('old_ca_cn')} to {_br.get('new_ca_cn')} is open. "
+                                 'Press Finish rotation on the TAK Server page first. Nothing was changed.'}), 400
 
     # Detect current names
     old_root_name = ''
@@ -118851,6 +119269,12 @@ def takserver_server_cert_fix():
                         'need_password': True}), 403
     if _tak_cert_job_busy():
         return jsonify({'success': False, 'error': 'A certificate operation is already running.'}), 409
+    # v10.5.2 (ops #2460): a reissue now would sign 8089 with the new CA, which is Finish's cut.
+    _br = _ca_rotation_bridge()
+    if _br:
+        return jsonify({'success': False, 'error': f"A rotation from {_br.get('old_ca_cn')} is open and the "
+                        'server certificate stays on it until Finish rotation. Finish the rotation first, '
+                        'then fix the names. Nothing was changed.'}), 400
     settings = load_settings()
     want = _tak_server_cert_names(settings)
     tak_server_cert_job.update(running=True, complete=False, error=False, log=[], started=time.time(),
@@ -118990,6 +119414,10 @@ def _tak_server_cert_live_issuer():
     return (_pem_dn(m.group(0), 'issuer') or None) if m else None
 
 
+_ROOT_KEY_MISSING_MSG = ("The root CA's private key isn't on this server, so the certificate can't be "
+                         "signed by it.")
+
+
 def _tak_server_cert_signer_info(cert_dir='/opt/tak/certs/files'):
     """What the TAK Server page's "signed by" row shows, plus why a switch would be refused."""
     def cn(dn):
@@ -119008,9 +119436,12 @@ def _tak_server_cert_signer_info(cert_dir='/opt/tak/certs/files'):
     except Exception:
         srv_issuer = ''
     mode = _tak_server_cert_mode(cert_dir)
-    blockers = []
-    if not _exists_priv(os.path.join(cert_dir, 'root-ca-do-not-share.key')):
-        blockers.append("The root CA's private key isn't on this server, so the certificate can't be signed by it.")
+    # `blockers` stop both switches. v10.5.2 (ops #2460) adds one list per direction, so the
+    # page can offer the switch that is still safe (a missing root key only stops "to root").
+    blockers, to_root, to_int = [], [], []
+    root_key = _root_key_present(cert_dir)
+    if not root_key:
+        to_root.append(_ROOT_KEY_MISSING_MSG)
     try:
         ks = _tak_coreconfig_keystore(_read_priv('/opt/tak/CoreConfig.xml'))
     except Exception:
@@ -119020,8 +119451,27 @@ def _tak_server_cert_signer_info(cert_dir='/opt/tak/certs/files'):
                         "(a custom or Let's Encrypt certificate). Switching does not apply.")
     if _tak_cert_job_busy():
         blockers.append('A certificate operation is already running.')
+    st = _ca_rotation_state_load()
+    if st.get('phase') == 'bridge':
+        blockers.append(f"A rotation from {st.get('old_ca_cn')} to {st.get('new_ca_cn')} is open. "
+                        "Finish rotation first; the server certificate moves then.")
+    elif st:
+        # Any open window: an intermediate-signed 8089 from the new CA drops every device that
+        # still holds only the old one. Root-signed is still safe (every device trusts the root).
+        try:
+            todo = sum(1 for r in _tak_ca_migration().get('rows') or [] if r['moving'])
+        except Exception:
+            todo = None
+        to_int.append(f"A rotation from {st.get('old_ca_cn')} is open"
+                      + (f" and {todo} account(s) still have to move" if todo else '')
+                      + ". Switching to intermediate-signed now would disconnect them. "
+                      "Finish the rotation first.")
     return {'mode': mode, 'root_cn': cn(root_dn), 'intermediate_cn': cn(int_dn),
-            'issuer_cn': cn(srv_issuer), 'blockers': blockers}
+            'issuer_cn': cn(srv_issuer), 'blockers': blockers,
+            'blockers_to_root': blockers + to_root, 'blockers_to_intermediate': blockers + to_int,
+            # v10.5.2 W5: the root key row in the same card.
+            'root_key_present': root_key,
+            'root_key_offline_why': _root_key_offline_why(cert_dir) if root_key else ''}
 
 
 @app.route('/api/takserver/server-cert/signer', methods=['GET', 'POST'])
@@ -119050,11 +119500,20 @@ def takserver_server_cert_signer():
     info = _tak_server_cert_signer_info(cert_dir)
     if any('already running' in b for b in info['blockers']):
         return jsonify({'success': False, 'error': 'A certificate operation is already running.'}), 409
-    if info['blockers']:
-        return jsonify({'success': False, 'error': ' '.join(info['blockers'])}), 400
+    why = info['blockers_to_root'] if signer == 'root' else info['blockers_to_intermediate']
+    why = [b for b in why if b != _ROOT_KEY_MISSING_MSG]
+    if why:
+        return jsonify({'success': False, 'error': ' '.join(why)}), 400
     if info['mode'] == signer:
         return jsonify({'success': False, 'error': f'The certificate is already signed by the {signer} CA.'}), 400
     settings = load_settings()
+    # v10.5.2 (ops #2460) W5: the root key is off the box. The admin uploads the saved file; it
+    # goes back for this switch and stays after it (a root-signed 8089 needs it to renew).
+    root_key_box = None
+    if signer == 'root' and not info.get('root_key_present'):
+        root_key_box, rk_err = _root_key_from_upload(data, cert_dir, _get_tak_cert_password(settings))
+        if not root_key_box:
+            return jsonify({'success': False, 'error': rk_err, 'need_root_key': True}), 400
     want = _pem_dn(_read_priv(os.path.join(cert_dir, 'root-ca.pem' if signer == 'root' else 'ca.pem')),
                    'subject')
     if not want:
@@ -119096,6 +119555,7 @@ def takserver_server_cert_signer():
                 f"{cert_dir}/takserver.*.{stamp}")
             return ok
 
+        rk_put = False
         try:
             log(f"━━━ Switching TAK Server's certificate to {label} ━━━")
             log("Step 1/4: Backing up the current server certificate...")
@@ -119107,6 +119567,10 @@ def takserver_server_cert_signer():
             log(f"  ✓ Saved as {cert_dir}/takserver.*.{stamp}")
 
             log(f"Step 2/4: Reissuing the server certificate, signed by {label}...")
+            if root_key_box is not None:
+                rk_put = True
+                if not _root_key_put(cert_dir, root_key_box, log, keep=True):
+                    raise Exception('The root key could not be put back — nothing was changed')
             if not _tak_server_cert_issue(settings, signer, log, run, cert_dir):
                 restore()
                 raise Exception('Reissuing the certificate failed')
@@ -119153,16 +119617,110 @@ def takserver_server_cert_signer():
             else:
                 _tp_ok, _tp_msg = _takportal_sync_certs(plog=log, restart=True)
                 log(f"  {'✓' if _tp_ok else '⚠'} {_tp_msg}")
+            if rk_put:
+                log("  The root key stays on this box: every renewal of a root-signed server "
+                    "certificate needs it.")
             log("")
             log("━━━ DONE ━━━")
             tak_server_cert_job.update(running=False, complete=True, error=False)
         except Exception as e:
+            if rk_put:
+                # W5: it was off the box before this switch; it goes again (also on failure).
+                _root_key_drop(cert_dir, lambda m: log(f"  {m}"), root_key=None)
             log("")
             log(f"✗ FAILED: {e}")
             tak_server_cert_job.update(running=False, complete=True, error=True)
 
     threading.Thread(target=do_switch, daemon=True).start()
     return jsonify({'success': True, 'started': True})
+
+
+def _root_key_snapshot_dirs():
+    try:
+        labels = sorted(os.listdir(SNAPSHOT_DIR))
+    except OSError:
+        return []
+    return [os.path.join(SNAPSHOT_DIR, l, 'certs') for l in labels
+            if not l.startswith('.dl-') and os.path.isdir(os.path.join(SNAPSHOT_DIR, l, 'certs'))]
+
+
+@app.route('/api/takserver/root-key/export', methods=['POST'])
+@login_required
+def takserver_root_key_export():
+    """v10.5.2 (ops #2460) W5, step 1 of 2: the root CA key, encrypted with a passphrase the admin
+    types (PKCS#8, AES-256-CBC), for the admin to save. Nothing on the box changes: step 2
+    (/offline) deletes the key only after the admin gives the saved file back."""
+    data = request.get_json(silent=True) or {}
+    if mod_registry._check_admin_password({'load_auth': load_auth,
+                                           'verify_password': verify_password}, data):
+        return jsonify({'success': False, 'error': 'Incorrect console password.',
+                        'need_password': True}), 403
+    cert_dir = _CERT_FILES_DIR
+    if not _root_key_present(cert_dir):
+        return jsonify({'success': False, 'error': 'The root key is not on this box.'}), 400
+    why = _root_key_offline_why(cert_dir)
+    if why:
+        return jsonify({'success': False, 'error': why}), 400
+    pp = data.get('passphrase')
+    if not isinstance(pp, str) or len(pp) < _ROOT_KEY_MIN_PASSPHRASE or len(pp) > 1024:
+        return jsonify({'success': False, 'error': f'Use a passphrase of {_ROOT_KEY_MIN_PASSPHRASE} '
+                                                   'characters or more.'}), 400
+    try:
+        key = _read_priv_bytes(os.path.join(cert_dir, _ROOT_KEY_FILE))
+    except Exception:
+        return jsonify({'success': False, 'error': 'The root key could not be read.'}), 500
+    out = _root_key_recrypt(key, _get_tak_cert_password(load_settings()), pp)
+    root_pub = _root_ca_pubkey(cert_dir)
+    if not out or not root_pub or _root_key_pubkey(out, pp) != root_pub:
+        return jsonify({'success': False, 'error': 'The root key does not open with the TAK '
+                        "certificate password or is not root-ca.pem's key. Nothing was changed."}), 500
+    try:
+        cn = _dn_cn(_pem_dn(_read_priv(os.path.join(cert_dir, 'root-ca.pem')), 'subject'))
+    except Exception:
+        cn = ''
+    name = re.sub(r'[^A-Za-z0-9._-]', '_', cn or 'root-ca')[:64]
+    audit('root_key_export', f'root={name}')
+    return jsonify({'success': True, 'key': out.decode(),
+                    'filename': f'{name}-root-key-{time.strftime("%Y%m%d")}.pem'})
+
+
+@app.route('/api/takserver/root-key/offline', methods=['POST'])
+@login_required
+def takserver_root_key_offline():
+    """W5, step 2 of 2: the admin gives the saved file and its passphrase back. When it opens and
+    is root-ca.pem's key, the box deletes the root key from the certificate folder and from every
+    snapshot (the CA key lockdown owns these files)."""
+    data = request.get_json(silent=True) or {}
+    if mod_registry._check_admin_password({'load_auth': load_auth,
+                                           'verify_password': verify_password}, data):
+        return jsonify({'success': False, 'error': 'Incorrect console password.',
+                        'need_password': True}), 403
+    cert_dir = _CERT_FILES_DIR
+    if not _root_key_present(cert_dir):
+        return jsonify({'success': False, 'error': 'The root key is not on this box.'}), 400
+    why = _root_key_offline_why(cert_dir)
+    if why:
+        return jsonify({'success': False, 'error': why}), 400
+    box, err = _root_key_from_upload(data, cert_dir, _get_tak_cert_password(load_settings()))
+    if not box:
+        return jsonify({'success': False, 'error': err, 'need_root_key': True}), 400
+    try:
+        keyb = _read_priv_bytes(os.path.join(cert_dir, _ROOT_KEY_FILE))
+    except Exception:
+        return jsonify({'success': False, 'error': 'The root key could not be read.'}), 500
+    msgs = []
+    _tak_ca_private_lockdown_all(msgs.append, drop_root_key=True, root_key=keyb)
+    still = [d for d in [cert_dir] + _root_key_snapshot_dirs()
+             if _exists_priv(os.path.join(d, _ROOT_KEY_FILE))]
+    audit('root_key_offline', f'ok={not still} left={len(still)}')
+    warn = ("Backups you downloaded before now still hold the root key. Delete them, or keep them "
+            "as safe as the key file.")
+    if still:
+        return jsonify({'success': False, 'log': msgs, 'warning': warn,
+                        'error': 'The root key could not be deleted from: ' + ', '.join(still)}), 500
+    return jsonify({'success': True, 'log': msgs, 'warning': warn,
+                    'message': 'The root key is off this box. Rotate Intermediate CA and Switch to '
+                               'root-signed now ask for the key file.'})
 
 
 @app.route('/api/takserver/create-client-cert', methods=['POST'])
@@ -132260,8 +132818,11 @@ def _deploy_takserver_container(config):
             inner = cmd.replace('runuser -u tak -- ', '')
             return run_cmd(f"docker run --rm -v {shlex.quote(tak_dir)}:/opt/tak:z "
                            f"--entrypoint bash {TAK_CONTAINER} -c {shlex.quote(inner)} 2>&1", quiet=True)
+        # A deploy makes a new root CA: a rotation window left from an earlier install is stale, so it
+        # is closed and cannot hold the server cert (ops #2460 bridge guard).
+        _ca_rotation_state_save({})
         if not _tak_server_cert_issue(load_settings(), config.get('server_cert_signer') or 'intermediate',
-                                      log_step, _certrun_sh):
+                                      log_step, _certrun_sh, bridge_cut=True):
             log_step("✗ Certificate generation FAILED at: server cert — aborting (TAK is unusable without certs)")
             deploy_status.update({'running': False, 'error': True})
             return
@@ -133309,8 +133870,10 @@ def run_takserver_deploy(config):
                         if not _tak_cert(argv, inp=inp, desc=desc)]
         if not _cert_failed:
             log_step("Creating server certificate...")
+            # New root CA: a rotation window from an earlier install is stale (ops #2460 bridge guard).
+            _ca_rotation_state_save({})
             if not _tak_server_cert_issue(load_settings(), config.get('server_cert_signer') or 'intermediate',
-                                          log_step, lambda c: run_cmd(c, quiet=True)):
+                                          log_step, lambda c: run_cmd(c, quiet=True), bridge_cut=True):
                 _cert_failed.append("server cert")
         _cert_failed += [name for name, argv, inp, desc in _client_steps
                          if not _tak_cert(argv, inp=inp, desc=desc)]
@@ -135554,13 +136117,21 @@ def _tak_ca_private_lockdown(plog=None, cert_dir=None, live=True):
     return fixed, left
 
 
-def _tak_ca_private_lockdown_all(plog=None):
-    """The live certificate folder and every snapshot's copy of it (startup converge)."""
+def _tak_ca_private_lockdown_all(plog=None, drop_root_key=False, root_key=None):
+    """The live certificate folder and every snapshot's copy of it (startup converge).
+
+    v10.5.2 (ops #2460) W5: `drop_root_key=True` also deletes the root CA key from both
+    (_root_key_drop); `root_key` is its bytes, read before the live copy goes, so a snapshot
+    copy is found by content too."""
     fixed, left = [], []
     if os.path.isdir(_CERT_FILES_DIR):
         f, l = _tak_ca_private_lockdown(plog)
         fixed += f
         left += l
+        if drop_root_key:
+            f, l = _root_key_drop(_CERT_FILES_DIR, plog, root_key=root_key)
+            fixed += f
+            left += l
     try:
         labels = sorted(os.listdir(SNAPSHOT_DIR))
     except OSError:
@@ -135572,7 +136143,175 @@ def _tak_ca_private_lockdown_all(plog=None):
         f, l = _tak_ca_private_lockdown(plog, cert_dir=snap_certs, live=False)
         fixed += f
         left += l
+        if drop_root_key:
+            f, l = _root_key_drop(snap_certs, plog, root_key=root_key)
+            fixed += f
+            left += l
     return fixed, left
+
+
+# ── v10.5.2 (ops #2460) W5: the root CA key can live off the box ─────────────────────────────
+# On an intermediate-signed box the root key signs only a new intermediate (Rotate) and a
+# root-signed 8089 certificate (switch to root). The admin downloads it encrypted with a
+# passphrase only they know, and the box deletes it. An action that needs it asks for the file,
+# uses it and deletes it again. The console runs openssl itself on in-memory data: the key and
+# the passwords go on stdin and in the environment, never in argv or in a temp file.
+_ROOT_KEY_FILE = 'root-ca-do-not-share.key'
+_ROOT_KEY_MAX = 20000
+_ROOT_KEY_MIN_PASSPHRASE = 12
+_RK_IN, _RK_OUT = 'INFRATAK_RK_IN', 'INFRATAK_RK_OUT'
+
+
+def _root_key_openssl(args, data, pass_in=None, pass_out=None):
+    """openssl on in-memory data. Returns stdout bytes, or None on failure."""
+    env = dict(os.environ, **{_RK_IN: pass_in or '', _RK_OUT: pass_out or ''})
+    try:
+        r = subprocess.run(['openssl'] + list(args), input=data, capture_output=True, env=env,
+                           timeout=60)
+    except Exception:
+        return None
+    return r.stdout if r.returncode == 0 and r.stdout else None
+
+
+def _root_key_present(cert_dir=None):
+    return _exists_priv(os.path.join(cert_dir or _CERT_FILES_DIR, _ROOT_KEY_FILE))
+
+
+def _root_ca_pubkey(cert_dir):
+    """The public key of root-ca.pem (PEM bytes), or None."""
+    try:
+        pem = _read_priv_bytes(os.path.join(cert_dir, 'root-ca.pem'))
+    except Exception:
+        return None
+    out = _root_key_openssl(['x509', '-noout', '-pubkey'], pem)
+    return out.strip() if out else None
+
+
+def _root_key_pubkey(key_pem, passphrase):
+    """The public key of an encrypted private key (PEM bytes), or None when it does not open."""
+    out = _root_key_openssl(['pkey', '-pubout', '-passin', f'env:{_RK_IN}'], key_pem,
+                            pass_in=passphrase)
+    return out.strip() if out else None
+
+
+def _root_key_recrypt(key_pem, pass_in, pass_out):
+    """The key as PKCS#8 encrypted with `pass_out` (AES-256-CBC), or None."""
+    out = _root_key_openssl(['pkcs8', '-topk8', '-v2', 'aes-256-cbc', '-iter', '200000',
+                             '-passin', f'env:{_RK_IN}', '-passout', f'env:{_RK_OUT}'],
+                            key_pem, pass_in=pass_in, pass_out=pass_out)
+    return out if out and b'-----BEGIN ENCRYPTED PRIVATE KEY-----' in out else None
+
+
+def _root_key_offline_why(cert_dir=None):
+    """Why the root key cannot be taken off this box ('' when it can)."""
+    d = cert_dir or _CERT_FILES_DIR
+    mode = _tak_server_cert_mode(d)
+    if mode == 'root':
+        return ("The server certificate (8089) is signed by the root CA. Every renewal of it "
+                "needs the root key, so the key stays on this box. Switch to intermediate-signed "
+                "first.")
+    if mode not in ('intermediate', 'bridge'):
+        return ("The console cannot tell who signed the server certificate (8089), so the root "
+                "key stays on this box.")
+    if _tak_cert_job_busy():
+        return 'A certificate operation is already running.'
+    return ''
+
+
+def _root_key_from_upload(data, cert_dir, cert_pass):
+    """The uploaded root key (`root_key` + `root_key_passphrase`) re-encrypted with the TAK
+    certificate password, as the box keeps it: (pem_bytes, '') or (None, why)."""
+    text = data.get('root_key')
+    pp = data.get('root_key_passphrase')
+    if not isinstance(text, str) or not text.strip():
+        return None, 'Choose the root key file you saved when you took the key off this box.'
+    if not isinstance(pp, str) or not pp:
+        return None, 'Type the passphrase of the root key file.'
+    if len(text) > _ROOT_KEY_MAX or '-----BEGIN ENCRYPTED PRIVATE KEY-----' not in text:
+        return None, 'This is not an encrypted root key file from this console.'
+    key = text.strip().encode() + b'\n'
+    pub = _root_key_pubkey(key, pp)
+    if not pub:
+        return None, 'The root key file does not open with this passphrase.'
+    root_pub = _root_ca_pubkey(cert_dir)
+    if not root_pub:
+        return None, 'root-ca.pem could not be read, so the key cannot be checked.'
+    if pub != root_pub:
+        return None, "This key is not the private key of this box's root CA (root-ca.pem)."
+    box = _root_key_recrypt(key, pp, cert_pass)
+    if not box:
+        return None, 'The root key could not be prepared for TAK Server.'
+    return box, ''
+
+
+def _root_key_put(cert_dir, box_pem, plog, keep=False):
+    """Write the root key back into the certificate folder, owned like root-ca.pem, mode 0600.
+    True when it is there. `keep`: the key stays after the job (Switch to root-signed)."""
+    path = os.path.join(cert_dir, _ROOT_KEY_FILE)
+    try:
+        _write_priv(path, box_pem, mode='wb', perm=0o600, atomic=True)
+        st = os.stat(os.path.join(cert_dir, 'root-ca.pem'))
+        subprocess.run(_sudo_wrap(['chown', '-h', f'{st.st_uid}:{st.st_gid}', path]),
+                       capture_output=True, timeout=20)
+    except Exception as e:
+        plog(f"  ✗ The root key could not be put back: {str(e)[:160]}")
+        return False
+    if not _root_key_present(cert_dir):
+        plog("  ✗ The root key could not be put back")
+        return False
+    plog("  ✓ Root key put back" + ("" if keep else " for this action only"))
+    return True
+
+
+def _root_key_drop(cert_dir, plog=None, root_key=None):
+    """Delete the root CA key from a certificate folder: root-ca-do-not-share.key, and every
+    ca-do-not-share.key* that holds the same bytes (Rotate copies it into the working slot; a
+    failed Rotate or a crash can leave it there). Part of the CA key lockdown (one owner for
+    these files). `root_key`: the bytes to match when root-ca-do-not-share.key is gone already.
+    Returns (dropped, still_there)."""
+    def _say(m):
+        (plog or (lambda x: print(f"CA key lockdown: {x}", flush=True)))(m)
+    path = os.path.join(cert_dir, _ROOT_KEY_FILE)
+    keys = {root_key} if root_key else set()
+    if _exists_priv(path):
+        try:
+            keys.add(_read_priv_bytes(path))
+        except Exception:
+            pass
+    keys.discard(b'')
+    try:
+        names = sorted(os.listdir(cert_dir))
+    except OSError:
+        names = []
+    targets = [_ROOT_KEY_FILE] if _exists_priv(path) else []
+    if keys:
+        for n in names:
+            if n == _ROOT_KEY_FILE or not n.startswith('ca-do-not-share.key'):
+                continue
+            if not re.match(r'^[A-Za-z0-9._-]+$', n):
+                continue
+            try:
+                if _read_priv_bytes(os.path.join(cert_dir, n)) in keys:
+                    targets.append(n)
+            except Exception:
+                pass
+    dropped, left = [], []
+    for n in targets:
+        p = os.path.join(cert_dir, n)
+        try:
+            subprocess.run(_sudo_wrap(['rm', '-f', p]), capture_output=True, timeout=20)
+        except Exception:
+            pass
+        (left if _exists_priv(p) else dropped).append(n)
+    if dropped:
+        _say(f"Root CA key deleted from {cert_dir}: {', '.join(dropped)}")
+        try:
+            audit('root_key_drop', f'dir={cert_dir} files={len(dropped)}')
+        except Exception:
+            pass
+    if left:
+        _say(f"⚠ Root CA key still in {cert_dir}: {', '.join(left)} could not be deleted")
+    return dropped, left
 
 
 @app.route('/api/deploy/log')

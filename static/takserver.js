@@ -468,26 +468,48 @@ async function loadTakSignerRow(){
   if(!d||!d.success){el.style.display='none';return;}
   _takSignerInfo=d;
   var root=escapeHtml(d.root_cn||'root CA'),inter=escapeHtml(d.intermediate_cn||'intermediate CA');
-  var who,sub,btns='';
+  // v10.5.2 (ops #2460): both ways keep devices connecting at Rotate. Each button has its own
+  // blockers (a missing root key stops only "to root"; an open rotation stops "to intermediate").
+  var toRoot=d.blockers_to_root||d.blockers||[],toInt=d.blockers_to_intermediate||d.blockers||[];
+  // W5: a root key that is off the box does not block "to root"; the switch asks for the file.
+  if(d.root_key_present===false)toRoot=toRoot.filter(function(b){return b.indexOf('private key isn')<0;});
+  var both='At Rotate no device disconnects. Every device scans a new QR code before the old CA expires.';
+  var who,sub,want=[];
   if(d.mode==='root'){
-    who='<span style="color:var(--green)">Root CA</span> <span style="color:var(--text-dim)">('+root+')</span>';
-    sub='Rotating the intermediate CA won\'t disconnect devices: they keep connecting while users move to the new CA.';
-    btns=_takSignerBtn('intermediate','Switch to intermediate-signed');
+    who='<span style="color:var(--green)">Root CA</span> <span style="color:var(--text-dim)">('+root+') — Root-signed (simplest)</span>';
+    sub=both;
+    want=[['intermediate','Switch to intermediate-signed',toInt]];
   }else if(d.mode==='intermediate'){
-    who='<span style="color:var(--yellow)">Intermediate CA</span> <span style="color:var(--text-dim)">('+inter+')</span>';
-    sub='Rotating the intermediate CA will disconnect every device until it scans a new QR code. Signing with the root CA avoids that.';
-    btns=_takSignerBtn('root','Switch to root-signed');
+    who='<span style="color:var(--green)">Intermediate CA</span> <span style="color:var(--text-dim)">('+inter+') — Intermediate-signed (standard PKI; Root key can go offline)</span>';
+    sub=both+' After Rotate, press Finish rotation to move the server certificate to the new CA.';
+    want=[['root','Switch to root-signed',toRoot]];
+  }else if(d.mode==='bridge'){
+    who='<span style="color:var(--yellow)">'+escapeHtml(d.issuer_cn||'old intermediate CA')+'</span> <span style="color:var(--text-dim)">(the old intermediate CA, until Finish rotation)</span>';
+    sub='A rotation is open. Devices keep connecting. Finish rotation moves the server certificate to '+inter+'.';
   }else{
     who='<span style="color:var(--yellow)">'+escapeHtml(d.issuer_cn||'unknown')+'</span> <span style="color:var(--text-dim)">(not this server\'s current CA)</span>';
     sub='Reissue it with one of this server\'s CAs.';
-    btns=_takSignerBtn('root','Sign with the root CA')+' '+_takSignerBtn('intermediate','Sign with the intermediate CA');
+    want=[['root','Sign with the root CA',toRoot],['intermediate','Sign with the intermediate CA',toInt]];
   }
-  var blocked=(d.blockers||[]);
+  var btns=want.filter(function(w){return !w[2].length;}).map(function(w){return _takSignerBtn(w[0],w[1]);}).join(' ');
+  var blocked=[];
+  want.forEach(function(w){w[2].forEach(function(b){if(blocked.indexOf(b)<0)blocked.push(b);});});
+  if(!want.length)(d.blockers||[]).forEach(function(b){if(blocked.indexOf(b)<0)blocked.push(b);});
+  // v10.5.2 (ops #2460) W5: where the root key is.
+  var rk;
+  if(d.root_key_present===false){
+    rk='<span style="color:var(--green)">Root key: off this box.</span> Rotate Intermediate CA and Switch to root-signed ask for the key file you saved.';
+  }else if(d.root_key_present&&!d.root_key_offline_why){
+    rk='Root key: on this box. <button type="button" id="root-key-offline-btn" onclick="takeRootKeyOffline()" style="margin-left:6px;padding:3px 10px;background:var(--bg-input,#0a0e1a);color:var(--text-primary);border:1px solid var(--border);border-radius:6px;font-size:11px;cursor:pointer">Take the root key off this box</button>';
+  }else if(d.root_key_present){
+    rk='Root key: on this box. '+escapeHtml(d.root_key_offline_why);
+  }
   el.innerHTML='<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">'
     +'<div><div style="font-weight:600;color:var(--text-secondary)">Server certificate signed by: '+who+'</div>'
     +'<div style="font-size:12px;color:var(--text-dim);margin-top:4px">'+sub+'</div>'
     +(blocked.length?'<div style="font-size:12px;color:var(--yellow);margin-top:4px">'+blocked.map(escapeHtml).join(' ')+'</div>':'')
-    +'</div>'+(blocked.length?'':'<div style="display:flex;gap:8px;flex-wrap:wrap">'+btns+'</div>')+'</div>';
+    +(rk?'<div style="font-size:12px;color:var(--text-dim);margin-top:4px">'+rk+'</div>':'')
+    +'</div>'+(btns?'<div style="display:flex;gap:8px;flex-wrap:wrap">'+btns+'</div>':'')+'</div>';
   el.style.display='block';
   _takRotateCardText();
 }
@@ -495,29 +517,44 @@ async function loadTakSignerRow(){
 // the mode, and anything not root-signed is reissued with the new intermediate.
 function _takRotateCardText(){
   var el=document.getElementById('rotate-ca-desc'),d=_takSignerInfo;if(!el||!d)return;
-  var base='Create a new Intermediate CA signed by your Root CA. New client certs are signed by the new CA; the old CA stays trusted until you use Revoke Old CA. ';
+  var base='Create a new Intermediate CA signed by your Root CA. New client certs are signed by the new CA; the old CA stays trusted until the rotation ends. ';
+  // v10.5.2 (ops #2460): an intermediate-signed Rotate opens a bridge; 8089 moves at Finish rotation.
   el.innerHTML=d.mode==='root'
     ?base+'<strong style="color:var(--green)">Devices keep connecting. Users have 30 days to move.</strong>'
-    :base+'<strong style="color:var(--red)">Every device disconnects</strong> until it scans a new QR code. <a href="#tak-signer-row" style="color:var(--cyan)">Switch to root-signed</a> first to avoid this.';
+    :d.mode==='intermediate'
+    ?base+'<strong style="color:var(--green)">Devices keep connecting until you press Finish rotation.</strong> Users have 30 days to move.'
+    :d.mode==='bridge'
+    ?base+'<strong style="color:var(--yellow)">A rotation is open.</strong> Finish it before you start another one.'
+    :base+'<strong style="color:var(--yellow)">The server certificate is not signed by this server\'s current CA.</strong> <a href="#tak-signer-row" style="color:var(--cyan)">Sign it with the root CA</a> first.';
 }
 function _takRotateConfirmText(newName){
-  var head='This will create a new Intermediate CA "'+newName+'", regenerate server/admin/user certificates, and restart TAK Server.\n\n';
+  var head='This will create a new Intermediate CA "'+newName+'", regenerate admin/user certificates, and restart TAK Server.\n\n';
   if(_takSignerInfo&&_takSignerInfo.mode==='root')
     return head+'The server certificate stays signed by the root CA, so devices keep connecting. Users then have 30 days to scan a new QR code (mobile); CloudTAK users have nothing to do.\n\nContinue?';
-  return head+'⚠ EVERY DEVICE WILL DISCONNECT until it scans a new QR code: the server certificate is signed by the intermediate CA, and no device trusts the new one yet.\n\nTo avoid this, cancel and use "Switch to root-signed" at the top of this page first.\n\nRotate anyway?';
+  return head+'The server certificate stays on the current intermediate CA, so devices keep connecting. Users then have 30 days to scan a new QR code (mobile); CloudTAK users have nothing to do.\n\nWhen everyone has moved, press Finish rotation: it moves the server certificate to "'+newName+'" and revokes the old CA. Devices that did not move disconnect then.\n\nContinue?';
 }
 async function switchTakSigner(to){
   var d=_takSignerInfo||{},root=d.root_cn||'the root CA',inter=d.intermediate_cn||'the intermediate CA';
   var msg=to==='root'
     ?'Sign TAK Server\'s certificate with the root CA ('+root+')?\n\n• Enrolled devices keep working; TAK Server restarts and they reconnect in about 1–2 minutes\n• Afterwards, rotating the intermediate CA no longer disconnects every device\n• If this server federates, peers must trust this server\'s root CA, not only its intermediate\n• The current certificate is backed up first and restored if anything fails'
     :'Sign TAK Server\'s certificate with the intermediate CA ('+inter+')?\n\n• Devices enrolled on '+inter+' keep working; TAK Server restarts and they reconnect in about 1–2 minutes\n• Devices still enrolled on an older intermediate CA will be disconnected\n• Afterwards, rotating the intermediate CA disconnects every device until it scans a new QR code\n• The current certificate is backed up first and restored if anything fails';
+  if(to==='root'&&d.root_key_present===false)msg+='\n• The root key is off this box: you give the key file next. It stays on this box after the switch, because every renewal of a root-signed certificate needs it';
   if(!confirm(msg))return;
   var pw=prompt('Enter the infra-TAK admin password to continue:');if(!pw)return;
   document.querySelectorAll('.tak-signer-btn').forEach(function(b){b.disabled=true;});
+  var body={signer:to,password:pw};
   try{
-    var r=await fetch('/api/takserver/server-cert/signer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({signer:to,password:pw})});
-    var j=await r.json();
-    if(!j.success){alert(j.error||'Could not start the switch');loadTakSignerRow();return;}
+    for(;;){
+      var r=await fetch('/api/takserver/server-cert/signer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      var j=await r.json();
+      if(j.success)break;
+      if(j.need_root_key){
+        var k=await _rootKeyAsk(body.root_key?j.error:'The root key is off this box. Give the key file you saved and its passphrase.');
+        if(!k){loadTakSignerRow();return;}
+        body.root_key=k.root_key;body.root_key_passphrase=k.root_key_passphrase;continue;
+      }
+      alert(j.error||'Could not start the switch');loadTakSignerRow();return;
+    }
   }catch(e){alert('Error: '+e.message);loadTakSignerRow();return;}
   _takCertSawRun=true;loadTakCertRow();
 }
@@ -715,8 +752,16 @@ async function rotateIntCA(){
   if(msg){msg.textContent='Starting rotation...';msg.style.color='var(--text-dim)';}
   if(logEl){logEl.style.display='block';logEl.textContent='Starting...\n';}
   try{
-    var r=await fetch('/api/takserver/rotate-intca',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-    var d=await r.json();
+    var r,d;
+    for(;;){
+      r=await fetch('/api/takserver/rotate-intca',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+      d=await r.json();
+      if(!d.need_root_key)break;
+      // v10.5.2 (ops #2460) W5: the root key is off the box; it comes back for this job only.
+      var k=await _rootKeyAsk(payload.root_key?d.error:'The root key is off this box. Give the key file you saved and its passphrase. The box deletes the key again when the rotation ends.');
+      if(!k){d={error:'Rotation not started: the root key is needed.'};break;}
+      payload.root_key=k.root_key;payload.root_key_passphrase=k.root_key_passphrase;
+    }
     if(d.error){
       _takHideStartLog(logEl);
       if(msg){msg.textContent=d.error;msg.style.color='var(--red)';}
@@ -755,73 +800,6 @@ function pollRotateLog(){
   }).catch(function(){setTimeout(pollRotateLog,2000);});
 }
 
-// v10.3.5 W10: the rotation window (30 days, fleet constant) and the Day-0 notice.
-var _caRotNoticeEdited=false;
-async function loadCaRotation(){
-  var d;
-  try{d=await (await fetch('/api/takserver/ca-rotation')).json();}catch(e){return;}
-  var esc=escapeHtml;
-  var ta=document.getElementById('rotate-ca-notice');
-  if(ta){
-    if(!_caRotNoticeEdited)ta.value=d.day0_text||'';
-    ta.oninput=function(){_caRotNoticeEdited=true;};
-  }
-  var cnt=document.getElementById('rotate-ca-email-count'),cb=document.getElementById('rotate-ca-email-users');
-  if(cnt)cnt.textContent=d.users_with_email==null?'no Authentik, so no user addresses':d.users_with_email+' with an email on file';
-  if(cb)cb.disabled=!d.users_with_email;
-  var note=document.getElementById('rotate-ca-notice-note');
-  if(note){
-    var n=[];
-    if(!d.relay_ready)n.push('Email Relay isn\'t set up, so nothing will be emailed: the notice is shown here to copy.');
-    else if(!d.admin_email_set)n.push('No Guard Dog alert email is set, so there is no admin copy.');
-    n.push('The admin gets every account still to move, now and on day 23 and 29 of the '+d.window_days+'-day window.');
-    note.textContent=n.join(' ');
-  }
-  // W12: with no Email Relay nobody gets reminded, so the page says it instead.
-  var bn=document.getElementById('ca-rotation-banner');
-  if(bn){
-    if(d.active&&!d.relay_ready&&d.todo_count){
-      bn.style.display='block';
-      bn.innerHTML='<strong style="color:var(--yellow)">Certificate rotation: '+d.days_left+' day'+(d.days_left===1?'':'s')+' left</strong> (until '+esc(d.cutoff_date)+'). '
-        +d.todo_count+' of '+d.accounts+' accounts are still on '+esc(d.old_ca_cn)+'. Email Relay isn\'t set up, so nobody is being reminded. '
-        +'<a href="#" id="ca-rotation-banner-show" style="color:var(--cyan)">Show the list</a>';
-      document.getElementById('ca-rotation-banner-show').onclick=function(e){
-        e.preventDefault();
-        var body=document.getElementById('rotate-ca-body');
-        if(body&&body.style.display==='none')takToggleSection('rotate-ca');
-        loadCaMigration();
-        document.getElementById('ca-mig-section').scrollIntoView({behavior:'smooth'});
-      };
-    }else bn.style.display='none';
-  }
-  var w=document.getElementById('ca-rotation-window');
-  if(!w)return;
-  if(!d.active){w.style.display='none';return;}
-  w.style.display='block';
-  w.innerHTML='<div><strong style="color:var(--yellow)">Rotation window: '+esc(d.old_ca_cn)+' → '+esc(d.new_ca_cn)+'</strong></div>'
-    +'<div>'+d.days_left+' day'+(d.days_left===1?'':'s')+' left (until '+esc(d.cutoff_date)+'). Notices sent: '+esc((d.notices_sent||[]).join(', ')||'none')
-    +(d.relay_ready?'':' · Email Relay isn\'t set up, so reminders are not emailed')+'</div>'
-    +'<label style="display:flex;align-items:center;gap:8px;margin-top:6px;cursor:pointer"><input type="checkbox" id="ca-rotation-opt-in"'+(d.user_email_opt_in?' checked':'')+'> Also email each affected user their own reminder</label>';
-  document.getElementById('ca-rotation-opt-in').onchange=async function(){
-    var on=this.checked;
-    try{
-      var r=await fetch('/api/takserver/ca-rotation',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_email_opt_in:on})});
-      if(!r.ok)throw new Error((await r.json()).error||('HTTP '+r.status));
-    }catch(e){alert('Could not change it: '+e.message);this.checked=!on;}
-  };
-}
-function _caRotShowNotice(n){
-  var el=document.getElementById('rotate-ca-notice-result');if(!el||!n)return;
-  el.style.display='block';
-  var h='<div style="color:'+(n.sent?'var(--green)':'var(--yellow)')+';margin-bottom:6px">'+escapeHtml(n.message||'')+'</div>';
-  if(!n.sent){
-    h+='<pre id="rotate-ca-notice-text" style="white-space:pre-wrap;margin:0 0 8px 0;font-family:\'JetBrains Mono\',monospace;color:var(--text-primary)">'+escapeHtml(n.text||'')+'</pre>';
-    h+='<button type="button" id="rotate-ca-notice-copy" style="padding:6px 14px;background:rgba(6,182,212,0.12);color:var(--cyan);border:1px solid rgba(6,182,212,0.3);border-radius:6px;font-family:\'JetBrains Mono\',monospace;font-size:11px;cursor:pointer">Copy</button>';
-  }
-  el.innerHTML=h;
-  var b=document.getElementById('rotate-ca-notice-copy');
-  if(b)b.onclick=function(){navigator.clipboard.writeText(n.text||'').then(function(){b.textContent='Copied';},function(){b.textContent='Select the text and copy it';});};
-}
 
 // v10.3.5 W11: who is still on the old CA — per account, devices and CloudTAK login.
 var _caMig=null,_caMigFilter='todo',_takOldCaNames={};
@@ -939,6 +917,11 @@ async function _caMigRevokeWarning(alias){
 
 async function revokeOldCA(alias){
   var mig=await _caMigRevokeWarning(alias);
+  // v10.5.2 W4: when this is the open window's old CA, list who drops, by name.
+  try{
+    var rw=await (await fetch('/api/takserver/ca-rotation')).json();
+    if(rw.active&&String(rw.old_ca_cn||'').toLowerCase()===String(_takOldCaNames[alias]||alias).toLowerCase())mig+=_caRotTodoText(rw);
+  }catch(e){}
   if(!confirm('REVOKE "'+alias+'" from the truststore?\n\nAll clients with certificates signed by this CA will be DISCONNECTED and must re-enroll.\n\nThe root CA also leaves TAK Server\'s trust list, so nothing can get back in through '+alias+'.'+mig+'\n\nThis cannot be undone.'))return;
   var pw=prompt('Enter the infra-TAK admin password to continue:');if(!pw)return;
   var msgEl=document.getElementById('revoke-ca-msg');
@@ -963,10 +946,14 @@ function pollRevokeLog(){
   fetch('/api/takserver/revoke-old-ca/status').then(function(r){return r.json();}).then(function(d){
     if(logEl&&d.log&&d.log.length){logEl.style.display='block';logEl.textContent=d.log.join('\n');logEl.scrollTop=logEl.scrollHeight;}
     if(!d.running&&d.complete){
-      if(msgEl){msgEl.innerHTML='<span style="color:'+(d.error?'var(--yellow)':'var(--green)')+'">'+escapeHtml(d.message||'')+'</span>'
-        +(d.ct_running?' <span style="color:var(--text-dim)">(CloudTAK step still running…)</span>':'');}
+      var done='<span style="color:'+(d.error?'var(--yellow)':'var(--green)')+'">'+escapeHtml(d.message||'')+'</span>'
+        +(d.ct_running?' <span style="color:var(--text-dim)">(CloudTAK step still running…)</span>':'');
+      if(msgEl)msgEl.innerHTML=done;
+      // v10.5.2: Finish rotation shares this job; its message sits in the rotation window.
+      var finEl=document.getElementById('ca-rotation-finish-msg');
+      if(finEl)finEl.innerHTML=done;
       // W13: CloudTAK's reconnect + sign-out finishes after the job; keep its lines coming.
-      if(!pollRevokeLog._refreshed){pollRevokeLog._refreshed=true;loadCAInfo();loadCertExpiry();loadTakSignerRow();}
+      if(!pollRevokeLog._refreshed){pollRevokeLog._refreshed=true;loadCAInfo();loadCertExpiry();loadTakSignerRow();loadCaRotation();}
       if(d.ct_running){setTimeout(pollRevokeLog,3000);return;}
       pollRevokeLog._refreshed=false;
     }else{

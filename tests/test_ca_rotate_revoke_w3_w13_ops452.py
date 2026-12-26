@@ -183,7 +183,9 @@ def test_day0_text_depends_on_who_signed_the_server_cert():
     root = ns['_ca_rotation_day0_text'](cutoff, 'root')
     assert root.startswith('You have 30 days (until December 3, 2026)') and 'scan a new QR code' in root
     inter = ns['_ca_rotation_day0_text'](cutoff, 'intermediate')
-    assert 'disconnected until they move' in inter and 'December 3, 2026' in inter
+    # v10.5.2 (ops #2460): the bridge keeps intermediate-signed devices connecting until Finish rotation
+    assert 'keep connecting until the admin presses Finish rotation' in inter and 'December 3, 2026' in inter
+    assert 'disconnected until they move' not in inter
 
 
 def test_email_relay_ready_needs_host_and_user():
