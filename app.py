@@ -108277,6 +108277,11 @@ def _ct_sso_converge(plog, trigger='boot', turn_on=False):
         settings = load_settings()
         st = _ct_sso_setting(settings)
         enabled = bool(st.get('enabled'))
+        if enabled and st.get('clearing'):
+            # A turn-off began and did not finish (the api did not come back). The admin asked for OFF:
+            # a console restart must finish that, never write the sign-in on again.
+            plog('  CloudTAK sign-in: a turn-off did not finish; finishing it now.')
+            return _ct_sso_turn_off_locked(plog, reason='turn-off finished at start')
         if not (enabled or turn_on):
             return {'ok': True, 'changed': False, 'message': 'off'}
         view = _ct_sso_state(settings, probe_cert=(turn_on and not enabled))
@@ -108295,11 +108300,15 @@ def _ct_sso_converge(plog, trigger='boot', turn_on=False):
             ak = _ct_sso_ensure_authentik(settings, plog)
         except Exception as e:
             plog(f'  ✗ CloudTAK sign-in: Authentik side failed ({_tak_sso_why(e)}); CloudTAK not touched')
+            if not enabled:
+                _ct_sso_remove_authentik(plog, settings)    # a first turn-on that stops half way leaves no objects behind
             return {'ok': False, 'changed': False, 'message': f'Authentik: {_tak_sso_why(e)}'}
         try:
             env_text = _sso.cloudtak_env_text(_sso.discovery_uri(ak_host, _sso.CT_SLUG), ak['client_id'], ak['client_secret'])
         except ValueError:
             plog('  ✗ CloudTAK sign-in: Authentik gave a client id or secret that cannot go in the env file; nothing written')
+            if not enabled:
+                _ct_sso_remove_authentik(plog, settings)    # the setting is still off, so the button could not remove them
             return {'ok': False, 'changed': False, 'message': 'the Authentik client id or secret has characters that cannot be used'}
         env_changed = (_ct_sso_read_env() != env_text)
         # Saved BEFORE the write: ownership comes from our setting (never from the file), so a crash between the

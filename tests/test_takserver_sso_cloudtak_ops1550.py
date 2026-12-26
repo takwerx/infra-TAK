@@ -573,6 +573,45 @@ def test_off_switch_that_cannot_recreate_leaves_everything_for_a_retry(tmp_path)
     assert r2['ok'] and not box.env.exists() and box.settings['tak_sso_cloudtak']['enabled'] is False
 
 
+def test_a_console_start_after_a_failed_turn_off_finishes_the_turn_off_and_never_turns_it_on(tmp_path):
+    """Security review (ops #1550): a failed turn-off left enabled+clearing; the boot converge then wrote enabled=true again."""
+    box = CtBox(tmp_path)
+    ns, _ = _on(box)
+    box.recreate_fail = True
+    assert not ns['_ct_sso_turn_off'](box.plog)['ok']
+    box.recreate_fail = False
+    r = ns['_ct_sso_converge'](box.plog, trigger='boot')
+    assert r['ok'], r
+    st = box.settings['tak_sso_cloudtak']
+    assert st['enabled'] is False and st['clearing'] is False
+    assert not box.env.exists(), 'the file with the secret is gone, not rewritten as on'
+    assert [c for c in box.ak_calls if isinstance(c, tuple) and c[0] == 'DELETE'], 'the Authentik objects are removed'
+    assert ns['_ct_sso_state'](box.settings)['state'] == 'off'
+
+
+def test_a_first_turn_on_that_stops_after_authentik_made_its_objects_removes_them(tmp_path):
+    """Security review (ops #1550): the setting is still off then, so no Turn off button could ever remove them."""
+    box = CtBox(tmp_path)
+    box.secret = 'has$dollar'
+    ns, r = _on(box)
+    assert not r['ok'] and not box.env.exists()
+    deletes = [c for c in box.ak_calls if isinstance(c, tuple) and c[0] == 'DELETE']
+    assert deletes == [('DELETE', 'core/applications/cloudtak-sso/'), ('DELETE', 'providers/oauth2/7/'),
+                       ('DELETE', 'propertymappings/provider/scope/m1/')]
+    assert 'tak_sso_cloudtak' not in box.settings or box.settings['tak_sso_cloudtak'].get('enabled') is not True
+
+
+def test_a_turn_on_that_is_already_on_is_not_cleaned_up_when_authentik_blips(tmp_path):
+    box = CtBox(tmp_path)
+    ns, _ = _on(box)
+    box.ak_fail = 'connection refused'
+    n = len(box.ak_calls)
+    r = ns['_ct_sso_converge'](box.plog, trigger='boot')
+    assert not r['ok'] and r['message'].startswith('Authentik')
+    assert not [c for c in box.ak_calls[n:] if isinstance(c, tuple) and c[0] == 'DELETE'], 'a working sign-in is never deleted by a blip'
+    assert box.settings['tak_sso_cloudtak']['enabled'] is True
+
+
 def test_turn_off_when_it_was_never_on_does_nothing(tmp_path):
     box = CtBox(tmp_path)
     ns = box.namespace()
