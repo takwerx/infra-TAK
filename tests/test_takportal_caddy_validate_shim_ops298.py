@@ -251,3 +251,33 @@ def test_hooks_are_wired():
     assert '_takportal_install_caddy_validate_shim(log_fn=log_fn)' in setup
     startup = _segment('_startup_migrations')
     assert '_takportal_install_caddy_validate_shim(' in startup
+
+
+def test_validate_makes_its_ca_in_a_throwaway_folder(tmp_path):
+    """With this server's own CA (ssl_mode 'internal') the Caddyfile has a pki block, and
+    validating it makes a CA, keys included, in the validating user's data folder. The shim
+    gives the real caddy a scratch folder and removes it, so no key stays in the home."""
+    real = tmp_path / 'usr-bin'
+    real.mkdir()
+    seen = tmp_path / 'seen'
+    (real / 'caddy').write_text(
+        '#!/bin/bash\n'
+        'd="${XDG_DATA_HOME:-$HOME/.local/share}/caddy/pki/authorities/local"\n'
+        'mkdir -p "$d" && echo key > "$d/root.key" && echo "$XDG_DATA_HOME" > "' + str(seen) + '"\n'
+        'echo "Valid configuration" >&2\nexit 0\n')
+    (real / 'caddy').chmod(0o755)
+    home = tmp_path / 'home'
+    home_bin = home / '.local' / 'bin'
+    home_bin.mkdir(parents=True)
+    shutil.copy(SHIM, home_bin / 'caddy')
+    (home_bin / 'caddy').chmod(0o755)
+    scratch_root = tmp_path / 'tmp'
+    scratch_root.mkdir()
+    env = {'PATH': f'{home_bin}:{real}:/usr/bin:/bin', 'HOME': str(home), 'TMPDIR': str(scratch_root)}
+    r = subprocess.run(['bash', '-lc', 'caddy validate --config /tmp/x --adapter caddyfile'],
+                       env=env, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    used = seen.read_text().strip()
+    assert used.startswith(str(scratch_root) + '/caddy-validate-')
+    assert not (home / '.local' / 'share' / 'caddy').exists()
+    assert list(scratch_root.iterdir()) == []                   # removed afterwards

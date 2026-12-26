@@ -153,7 +153,7 @@ def _refresh(tmp_path, monkeypatch, old, new):
         ran.append(action)
         return types.SimpleNamespace(returncode=0, stdout='', stderr='')
 
-    ns = _load('_cloudtak_override_service_block', '_cloudtak_refresh_override',
+    ns = _load('_cloudtak_override_service_block', '_cloudtak_icon_watch_bg', '_cloudtak_refresh_override',
                load_settings=lambda: {}, _get_cloudtak_deployment_config=lambda s: {'target_mode': 'local'},
                _cloudtak_build_override_yml=lambda s: new, _broker_compose=compose,
                _cloudtak_media_hls_heal=lambda log, **kw: healed.append(kw) or True,

@@ -469,6 +469,7 @@ class DeployBox:
             'mediamtx_deploy_log': [], 'jsonify': lambda d: d, 'detect_modules': detect_modules,
             'request': types.SimpleNamespace(get_json=lambda: {'config': {'target_mode': 'local'}}),
             'load_settings': lambda: {}, 'save_settings': lambda s: box.saved.append(dict(s)),
+            '_caddy_local_ca': lambda s: False,
             '_normalize_module_deployment_config': lambda c: c, 'run_mediamtx_deploy': lambda: None,
             'threading': types.SimpleNamespace(Thread=Thread),
         }

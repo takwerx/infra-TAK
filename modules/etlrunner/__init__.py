@@ -64,10 +64,12 @@ def _q(s):
 
 
 def overlay_yml(ct_dir, uid, gid, socket_dir, data_dir, tls_dir, hook_secret=None, webhooks_url=None,
-                aws_secret=None):
+                aws_secret=None, ca_digest=''):
     """The whole overlay file. `uid`/`gid` are the takwerx-etl ids etl_setup returned.
     W7: `hook_secret` goes to the shim only; `webhooks_url` (webhooks_base()) to api, so the URL
-    CloudTAK shows on a layer is the working one. The file therefore holds a secret: 0600."""
+    CloudTAK shows on a layer is the working one. The file therefore holds a secret: 0600.
+    `ca_digest` (own-CA mode only): a changed CA bundle recreates api and events, which read it
+    once, at start."""
     uid, gid = int(uid), int(gid)
     bundle = os.path.join(os.path.abspath(ct_dir), CA_BUNDLE)
     # The shim's AWS API verifies SigV4 with this per-box secret; api/events sign with it.
@@ -80,6 +82,8 @@ def overlay_yml(ct_dir, uid, gid, socket_dir, data_dir, tls_dir, hook_secret=Non
                   '      AWS_ACCESS_KEY_ID: "local"',
                   f'      AWS_SECRET_ACCESS_KEY: {_q(aws_key or "local")}',
                   f'      NODE_EXTRA_CA_CERTS: {_q(BUNDLE_IN_CONTAINER)}']
+        if ca_digest:
+            lines.append(f'      INFRATAK_CA_BUNDLE: {_q(ca_digest)}')
         return '\n'.join(lines)
 
     return f"""\

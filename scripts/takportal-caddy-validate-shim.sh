@@ -37,7 +37,11 @@ if [ "${1:-}" != "validate" ]; then
   exec "$REAL" "$@"
 fi
 
-OUT=$("$REAL" "$@" 2>&1)
+# Validating sets up the pki app, which makes Caddy's own CA (ssl_mode 'internal'): root and
+# intermediate KEYS, in the validating user's home. A throwaway data folder keeps them off the box.
+SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/caddy-validate-XXXXXX") || exit 1
+trap 'rm -rf -- "$SCRATCH"' EXIT
+OUT=$(XDG_DATA_HOME="$SCRATCH" XDG_CONFIG_HOME="$SCRATCH" "$REAL" "$@" 2>&1)
 RC=$?
 printf '%s\n' "$OUT" >&2
 [ "$RC" -eq 0 ] && exit 0

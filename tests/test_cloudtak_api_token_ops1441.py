@@ -168,7 +168,7 @@ CONSOLE_NAMES = (
     '_cloudtak_api_rows', '_cloudtak_api_delete_rows', '_cloudtak_api_gone', '_cloudtak_api_gone_saved', '_cloudtak_api_ours_fps', '_cloudtak_api_portal_req',
     '_cloudtak_api_plan', '_cloudtak_api_foreign', '_cloudtak_api_is_good', '_cloudtak_api_set',
     '_cloudtak_api_mint', '_cloudtak_api_take_back', '_cloudtak_api_ensure', '_cloudtak_api_remove',
-    '_cloudtak_admin_token',
+    '_cloudtak_admin_token', '_caddy_local_ca',
 )
 CONSOLE_CONSTS = ('CLOUDTAK_API_TOKEN_NAME', 'CLOUDTAK_API_MIN_VERSION', '_CLOUDTAK_API_BASE',
                   '_CLOUDTAK_API_SSL_MODES', '_CLOUDTAK_API_STATE_KEY', '_CLOUDTAK_API_LAST_KEY', '_CLOUDTAK_API_GONE_KEY',
@@ -760,6 +760,7 @@ def test_tak_portal_uninstall_deletes_our_rows_and_state_and_needs_no_portal(box
     ({'version': '13.124.0'}, 'older than 14.2.0'),
     ({'remote': True}, 'another host'),
     ({'ssl_mode': 'self-signed'}, 'no https name'),
+    ({'ssl_mode': 'internal'}, 'does not trust'),             # this server's own CA
     ({'fqdn': ''}, 'no https name'),
     ({'cert_problem': 'The certificate for map.example.org is not valid (self-signed).'}, 'not valid'),
     ({'admins': ()}, 'no admin'),
