@@ -164,6 +164,43 @@ table.lanes{width:100%;border-collapse:collapse;font-size:12px}table.lanes th{fo
   </div>
 </div>
 
+<div class="card" id="fmvCard">
+  <div class="card-title">Synthetic drone video</div>
+  <p class="note" style="margin-bottom:12px">Makes the video that a drone in a scenario would see, with the position data (KLV) that ATAK reads. No drone and no real footage. Every frame says SIMULATED.</p>
+  <div id="fmvJob" class="note" style="display:none;margin-bottom:12px"></div>
+  <div id="fmvSetup" style="display:none">
+    <p class="note" style="margin-bottom:10px">Needs one more part: about 1.5 GB of disk and a few minutes, one time. It runs only while it makes a video.</p>
+    <button class="btn btn-primary" id="fmvSetupBtn" onclick="fmvPost('/setup',{})">Set up the video maker</button>
+  </div>
+  <div id="fmvMain" style="display:none">
+    <div id="fmvVideos"></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:20px;margin-top:16px">
+      <div>
+        <label class="form-label">1. Map</label>
+        <div id="fmvMaps" class="note" style="margin-bottom:8px"></div>
+        <div style="display:grid;gap:8px">
+          <input class="form-input" id="fmvMapName" placeholder="name, for example station-1" maxlength="40">
+          <select class="form-select" id="fmvMapKind" onchange="fmvKind()"><option value="usgs">Real aerial pictures (USGS, United States)</option><option value="fictional">Made-up place (no internet)</option></select>
+          <div id="fmvMapWhere" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px"><input class="form-input" id="fmvLat" placeholder="latitude"><input class="form-input" id="fmvLon" placeholder="longitude"><select class="form-select" id="fmvKm"><option value="2">2 km wide</option><option value="3" selected>3 km wide</option><option value="5">5 km wide</option></select></div>
+          <button class="btn btn-secondary" id="fmvMapBtn" onclick="fmvNewMap()">Add map</button>
+        </div>
+      </div>
+      <div>
+        <label class="form-label">2. Video</label>
+        <div style="display:grid;gap:8px">
+          <input class="form-input" id="fmvName" placeholder="name, for example sim-patrol" maxlength="40">
+          <select class="form-select" id="fmvUnit"></select>
+          <select class="form-select" id="fmvPack"></select>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px"><select class="form-select" id="fmvSize"></select><select class="form-select" id="fmvLook"><option value="color">Color</option><option value="gray">Black and white</option><option value="ir">Infrared look</option></select><input class="form-input" id="fmvSecs" placeholder="seconds" title="Empty: one full lap"></div>
+          <button class="btn btn-primary" id="fmvGo" onclick="fmvRender()">Make video</button>
+        </div>
+        <div class="note" style="margin-top:8px">It takes much longer than the video runs: plan on 10 to 45 minutes for each minute of video. Make it before the exercise.</div>
+      </div>
+    </div>
+  </div>
+  <div id="fmvMsg" class="note" style="margin-top:10px;color:var(--red)"></div>
+</div>
+
 <div class="card">
   <div class="card-title">Live</div>
   <div class="grid3" style="margin-bottom:14px;grid-template-columns:repeat(6,1fr)">
@@ -270,6 +307,27 @@ function runStart(){ const msg=document.getElementById('runMsg'); if(!selected){
 }
 function runCtl(verb){ api('/api/simulator/'+verb,{method:'POST',body:'{}'}).then(r=>{ document.getElementById('runMsg').textContent=r.ok?(verb+' → '+r.d.state):('✗ '+(r.d.error||'failed')); refreshStatus(); })
   .catch(()=>{ document.getElementById('runMsg').textContent='✗ '+NET_ERR; }); }
+let fmvTimer=null, fmvCams=[], fmvWas='';
+const $f=id=>document.getElementById(id);
+function jsArg(v){ return esc(JSON.stringify(v==null?'':String(v))); }
+function fmvPost(path,body,method){ $f('fmvMsg').textContent=''; return api('/api/simulator/fmv'+path,{method:method||'POST',body:method==='DELETE'?undefined:JSON.stringify(body||{})}).then(r=>{ if(!r.ok) $f('fmvMsg').textContent='✗ '+(r.d.error||'failed'); loadFmv(); return r; }).catch(()=>{ $f('fmvMsg').textContent='✗ '+NET_ERR; return {ok:false,d:{}}; }); }
+function fmvKind(){ $f('fmvMapWhere').style.display=$f('fmvMapKind').value==='usgs'?'grid':'none'; }
+function fmvNewMap(){ fmvPost('/maps',{name:$f('fmvMapName').value.trim(),kind:$f('fmvMapKind').value,lat:$f('fmvLat').value,lon:$f('fmvLon').value,km:$f('fmvKm').value}); }
+function fmvRender(){ const u=($f('fmvUnit').value||'').split('|'); fmvPost('/videos',{name:$f('fmvName').value.trim(),scenario:u[0],unit:u[1]||'',pack:$f('fmvPack').value,size:$f('fmvSize').value,look:$f('fmvLook').value,seconds:$f('fmvSecs').value.trim()}); }
+function fmvAsk(q,path){ if(confirm(q)) fmvPost(path,null,'DELETE'); }
+function fmvUse(name,unit){ const s=fmvCams.filter(c=>c.units.some(u=>u.id===unit)); if(!s.length){ $f('fmvMsg').textContent='✗ No scenario has the unit '+unit+'.'; return; }
+  const pick=s.find(c=>c.scenario===selected)||s.find(c=>!c.scenario.startsWith('upload-'))||s[0]; if(!confirm('Make a copy of "'+pick.title+'" in which '+unit+' plays this video? The original stays as it is.')) return;
+  fmvPost('/videos/'+encodeURIComponent(name)+'/use',{scenario:pick.scenario}).then(r=>{ if(!r.ok) return; if(r.d.center){ $f('cityPick').value='custom'; $f('lat').value=r.d.center[0]; $f('lon').value=r.d.center[1]; } loadScenarios().then(()=>{ selectScen(r.d.saved); $f('runMsg').textContent='Ready: press Start. Keep the center where it is, so the marker and the video fit.'; $f('scenList').scrollIntoView({behavior:'smooth'}); }); }); }
+function fmvOptions(el,rows){ const old=el.value; el.innerHTML=rows.map(r=>'<option value="'+esc(r[0])+'">'+esc(r[1])+'</option>').join(''); if(rows.some(r=>r[0]===old)) el.value=old; }
+function loadFmv(){ clearTimeout(fmvTimer); return api('/api/simulator/fmv').then(r=>{ if(!r.ok) return; const d=r.d, j=d.job||{}, busy=j.state==='running', ready=d.image==='ready';
+  $f('fmvSetup').style.display=ready?'none':''; $f('fmvMain').style.display=ready?'':'none'; ['fmvSetupBtn','fmvMapBtn','fmvGo'].forEach(i=>{ $f(i).disabled=busy; });
+  const jb=$f('fmvJob'); jb.style.display=j.state==='idle'?'none':''; jb.style.color=j.state==='failed'?'var(--red)':'var(--cyan)';
+  jb.innerHTML=busy?('⏳ '+esc(j.name?j.name+': ':'')+esc(j.message||'working …')+(j.kind==='setup'?'':' <button class="btn btn-secondary" style="font-size:11px;padding:3px 10px;margin-left:8px" onclick="fmvPost(\'/cancel\')">Cancel</button>')):('✗ '+esc(j.message||''));
+  $f('fmvVideos').innerHTML=(d.videos||[]).map(v=>'<div style="display:flex;gap:14px;align-items:center;padding:10px 0;border-bottom:1px solid var(--border);flex-wrap:wrap"><img src="/api/simulator/fmv/videos/'+esc(v.name)+'.jpg" alt="" style="width:128px;border-radius:6px"><div style="flex:1;min-width:180px"><div style="font-weight:600;font-size:13px">'+esc(v.name)+'</div><div class="note">'+fmt(v.seconds)+' min · '+esc(v.width)+'×'+esc(v.height)+' · '+Math.round((v.bytes||0)/1e6)+' MB · '+esc(v.unit)+' · '+esc(v.attribution||'')+'</div></div><button class="btn btn-primary" style="font-size:11px" onclick="fmvUse('+jsArg(v.name)+','+jsArg(v.unit)+')">Use in a scenario</button><a class="btn btn-secondary" style="font-size:11px;text-decoration:none" href="/api/simulator/fmv/videos/'+esc(v.name)+'.ts">Download</a><button class="btn btn-danger" style="font-size:11px" onclick="fmvAsk(\'Delete this video?\',\'/videos/\'+encodeURIComponent('+jsArg(v.name)+'))">Delete</button></div>').join('')||'<div class="note">No videos yet.</div>';
+  $f('fmvMaps').innerHTML=(d.packs||[]).map(p=>'<div>'+esc(p.name)+' · '+esc(p.source||'')+' <button class="btn btn-secondary" style="font-size:10px;padding:2px 8px" onclick="fmvAsk(\'Delete this map?\',\'/maps/\'+encodeURIComponent('+jsArg(p.name)+'))">Delete</button></div>').join('')||'No maps yet.';
+  fmvOptions($f('fmvPack'),(d.packs||[]).map(p=>[p.name,'Map: '+p.name])); if(!$f('fmvSize').options.length){ fmvOptions($f('fmvSize'),(d.sizes||[]).map(s=>[s,s.replace('x','×')])); $f('fmvSize').value='1280x720'; }
+  if(fmvWas&&!busy) loadScenarios(); fmvWas=busy?'1':''; fmvTimer=setTimeout(loadFmv,busy?4000:30000); }).catch(()=>{ fmvTimer=setTimeout(loadFmv,15000); }); }
+function loadFmvCams(){ api('/api/simulator/fmv/cameras').then(r=>{ fmvCams=r.d.scenarios||[]; fmvOptions($f('fmvUnit'),fmvCams.flatMap(c=>c.units.map(u=>[c.scenario+'|'+u.id,c.title+': '+u.callsign]))); }).catch(()=>{}); }
 function fmt(s){ s=Math.round(s||0); const m=Math.floor(s/60), r=s%60; return m+':'+String(r).padStart(2,'0'); }
 function refreshStatus(){ api('/api/simulator/status').then(r=>{ const e=r.d.engine; const run=e&&e.run; const state=e?e.state:'down';
   const pill=document.getElementById('runPill'); pill.textContent=e?state:'engine down'; pill.className='pill '+(state==='running'?'pill-run':state==='paused'||state==='scheduled'?'pill-pause':state==='stopping'?'pill-stop':'pill-idle');
@@ -326,7 +384,7 @@ function startRebuild(){ const b=document.getElementById('rebuildBtn'); if(b) b.
     .catch(()=>{ if(b) b.disabled=false; alert('Rebuild failed: '+NET_ERR); }); }
 function pollRebuild(){ if(!rebuildPolling) return; api('/api/simulator/rebuild-status').then(r=>{ const d=r.d; const box=document.getElementById('rebuildLogBox'); box.innerHTML=(d.log||[]).map(l=>'<div>'+esc(l)+'</div>').join(''); box.scrollTop=box.scrollHeight;
   if(d.complete){ rebuildPolling=false; setTimeout(()=>location.reload(),2000); } else if(d.error&&!d.running){ rebuildPolling=false; } else setTimeout(pollRebuild,2000); }).catch(()=>setTimeout(pollRebuild,3000)); }
-initCities(); Promise.all([loadScenarios(), loadChannels()]).then(()=>{ if(scenarios.length&&scenarios[0].valid) selectScen(scenarios[0].name); }); refreshStatus(); fetchLogs(); resumePanel();
+initCities(); Promise.all([loadScenarios(), loadChannels()]).then(()=>{ if(scenarios.length&&scenarios[0].valid) selectScen(scenarios[0].name); }); refreshStatus(); fetchLogs(); resumePanel(); loadFmv(); loadFmvCams();
 {% endif %}
 </script>
 {% endblock %}
