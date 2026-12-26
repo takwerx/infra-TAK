@@ -42694,6 +42694,7 @@ def caddy_custom_cert():
     if not reloaded:
         return jsonify({'success': False,
                         'error': f'Cert stored, but Caddy reload failed: {reload_detail[:300]}'}), 500
+    _cloudtak_follow_own_ca_bg()
 
     # If TAK Server is installed, re-wire its 8446 enrollment keystore to the custom cert
     # in the background (stops/restarts TAK — disruptive, so it runs off the request).
@@ -42871,7 +42872,10 @@ def _caddy_apply_ssl_mode(settings, mode):
         if not ok:
             return _caddy_ssl_mode_put_back(
                 settings, had, old, f'Caddy reload failed: {(detail or "")[:300]}', reload=True)
-    return _caddy_ssl_mode_put_back(settings, had, old, err) if err else ''
+    if err:
+        return _caddy_ssl_mode_put_back(settings, had, old, err)
+    _cloudtak_follow_own_ca_bg()
+    return ''
 
 
 def _caddy_ssl_mode_put_back(settings, had, old, err, reload=False):
@@ -53304,6 +53308,7 @@ def run_caddy_deploy(domain):
             plog(f"  SSL: Let's Encrypt (automatic)")
             plog("  Note: DNS must point to this server's IP for SSL to activate")
         plog("=" * 50)
+        _cloudtak_follow_own_ca_bg()
         caddy_deploy_status.update({'running': False, 'complete': True})
 
     except Exception as e:
@@ -65581,6 +65586,83 @@ def _container_ca_trust(node=False):
     return env, vols
 
 
+# ssl_mode 'internal' (this server's own CA): what CloudTAK trusts beyond the console's certificate.
+# TAK Server's 8446 keeps the certificate from TAK's own CA, and Caddy serves the media API
+# (https://video.<domain>:9997) with its own CA's; Node knows neither. NODE_EXTRA_CA_CERTS takes
+# one file, so they go in one bundle with the console's certificate. Certificates only, no key.
+CLOUDTAK_CA_BUNDLE = 'infratak-ca-bundle.pem'
+CLOUDTAK_CA_BUNDLE_IN_CONTAINER = '/etc/ssl/certs/infratak-ca-bundle.pem'
+_cloudtak_ca_bundle_lock = threading.Lock()    # its write only: a recreate can take minutes
+_cloudtak_own_ca_lock = threading.Lock()       # one _cloudtak_follow_own_ca at a time
+
+
+def _pem_certs(text):
+    """The certificates in `text` as PEM, each once. Anything else in it (a key, comments) is dropped."""
+    found = re.findall(r'-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----', text or '')
+    return ''.join(c.replace('\r', '') + '\n' for c in dict.fromkeys(found))
+
+
+def _cloudtak_own_ca_certs(settings):
+    """The CA certificates CloudTAK needs in own-CA mode (Caddy's own root, TAK Server's ca.pem and
+    root-ca.pem), '' in every other mode. TAK's are left out while no TAK Server is installed here.
+    Each has a `# from` line: when one cannot be read, the last bundle's copy of that one stays (a
+    failed read must not take away trust that works). A TAK file that is gone is left out."""
+    if not _caddy_local_ca(settings):
+        return ''
+    sources = [('Caddy', _caddy_local_ca_root)]
+    if _takserver_installed_local():
+        sources += [(n, lambda n=n: _read_priv(os.path.join('/opt/tak/certs/files', n)))
+                    for n in ('ca.pem', 'root-ca.pem')]
+    out = ''
+    for name, read in sources:
+        gone = False
+        try:
+            pem = _pem_certs(read())
+        except Exception as e:
+            # a missing file is an error from open() or cat, or the broker's 'not found'
+            pem, gone = '', bool(re.search('No such file|not found', f"{e} {getattr(e, 'stderr', '')}"))
+        if not pem and not gone:
+            for last in (CLOUDTAK_CA_BUNDLE, _etl.CA_BUNDLE):   # only the second on the no-verify fallback
+                try:
+                    with open(os.path.join(os.path.expanduser('~/CloudTAK'), last)) as f:
+                        kept = re.search(r'(?ms)^# from %s\n(.*?)(?=^# from |\Z)' % re.escape(name), f.read())
+                    pem = pem or (_pem_certs(kept.group(1)) if kept else '')
+                except (OSError, ValueError):
+                    pass
+            if pem:
+                print(f"  ⚠ CloudTAK CA bundle: {name} could not be read, kept the last copy", flush=True)
+        if pem:
+            out += f'# from {name}\n{pem}'
+    return out
+
+
+def _cloudtak_ca_digest(path):
+    """Short digest of a CA bundle, '' when there is none. It goes in the container's environment:
+    Node reads the file once, at start, so a changed bundle has to change the container's config."""
+    try:
+        with open(path, 'rb') as f:
+            return hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return ''
+
+
+def _cloudtak_write_ca_bundle(settings, console_crt):
+    """Write the own-CA bundle in ~/CloudTAK. (path, digest), or None when there is nothing to add to
+    the console's certificate: the override then stays as in the other modes. When the write fails
+    (disk full) the last bundle stays, and stays in use."""
+    path = os.path.join(os.path.expanduser('~/CloudTAK'), CLOUDTAK_CA_BUNDLE)
+    try:
+        certs = _cloudtak_own_ca_certs(settings)
+        if not certs:
+            return None
+        with open(console_crt) as f, _cloudtak_ca_bundle_lock:
+            _etlrunner_write(path, _pem_certs(f.read()) + certs)
+    except Exception as e:
+        print(f"  ⚠ CloudTAK CA bundle not written: {e}", flush=True)
+    digest = _cloudtak_ca_digest(path)
+    return (path, digest) if digest else None
+
+
 def _cloudtak_build_override_yml(settings):
     """Build docker-compose.override.yml for CloudTAK deployment.
 
@@ -65781,6 +65863,19 @@ def _cloudtak_build_override_yml(settings):
             '    volumes:\n'
             f'      - "{console_cert_src}:/etc/ssl/certs/takwerx-console.crt:ro"\n'
         )
+        own_ca = _cloudtak_write_ca_bundle(settings, console_cert_src)
+        if own_ca:
+            tls_env_block = (
+                "      # This server's own CA (Caddy page): the console's certificate, TAK Server's CA and\n"
+                "      # Caddy's own root in one bundle. Verification stays ON.\n"
+                f'      NODE_EXTRA_CA_CERTS: "{CLOUDTAK_CA_BUNDLE_IN_CONTAINER}"\n'
+                f'      INFRATAK_CA_BUNDLE: "{own_ca[1]}"\n'
+                '      CONSOLE_URL: "https://host.docker.internal:5001"\n'
+            )
+            cert_vol_block = (
+                '    volumes:\n'
+                f'      - "{own_ca[0]}:{CLOUDTAK_CA_BUNDLE_IN_CONTAINER}:ro"\n'
+            )
     else:
         # Fallback (remote deploy, or cert predates the SAN): reach the console without
         # verifying its cert. Re-run `sudo ./start.sh` to regenerate the cert with the
@@ -65843,6 +65938,19 @@ def _cloudtak_override_service_block(text, name, rest=False):
         return re.sub(pat, '', text or '')
     m = re.search(pat, text or '')
     return m.group(1) if m else ''
+
+
+def _cloudtak_icon_watch_bg():
+    """After an api recreate: look for the undecodable-icon crash loop for ~15 min (see below)."""
+    def _simlink_icon_watch():
+        for _i in range(8):
+            time.sleep(90 if _i == 0 else 120)
+            try:
+                _selfheal_cloudtak_corrupt_icons(
+                    plog=lambda m: print(f"[simlink-iconheal] {m}", flush=True))
+            except Exception:
+                pass
+    threading.Thread(target=_simlink_icon_watch, daemon=True, name='cloudtak-simlink-icon-heal').start()
 
 
 def _cloudtak_refresh_override(plog=None):
@@ -65909,15 +66017,7 @@ def _cloudtak_refresh_override(plog=None):
     # only the console boot, the CloudTAK update and the plugin-rebuild paths armed the
     # watch. This is the third recreate path; it arms the same self-gating 8-check /
     # ~15-min watch (a docker inspect every 2 min on a healthy box).
-    def _simlink_icon_watch():
-        for _i in range(8):
-            time.sleep(90 if _i == 0 else 120)
-            try:
-                _selfheal_cloudtak_corrupt_icons(
-                    plog=lambda m: print(f"[simlink-iconheal] {m}", flush=True))
-            except Exception:
-                pass
-    threading.Thread(target=_simlink_icon_watch, daemon=True, name='cloudtak-simlink-icon-heal').start()
+    _cloudtak_icon_watch_bg()
     _log('  (sprite-regen self-heal armed for the next ~15 min — dfpc-coe/CloudTAK#1623)')
     return True, 'CloudTAK api container recreated with the new override'
 
@@ -65932,6 +66032,93 @@ def _cloudtak_refresh_override(plog=None):
 CLOUDTAK_ICE_WATCH_INTERVAL = 10      # seconds between looks (a file read and a regex each)
 CLOUDTAK_ICE_WATCH_RETRY = 120        # seconds to wait after a move that did not land
 _cloudtak_ice_watch_started = False
+
+
+def _cloudtak_loaded_ca(service):
+    """The digest of the CA bundle a running CloudTAK container started with ('' = not the own-CA
+    bundle), or None when it is not running."""
+    try:
+        st = json.loads(_ct_docker_out(['inspect', f'cloudtak-{service}-1', '--format',
+                                        '{"up":{{json .State.Running}},"env":{{json .Config.Env}}}']) or '{}')
+    except ValueError:
+        return None
+    if not st.get('up'):
+        return None
+    return next((e.split('=', 1)[1] for e in st.get('env') or [] if e.startswith('INFRATAK_CA_BUNDLE=')), '')
+
+
+def _cloudtak_follow_own_ca(log=None):
+    """Put the CAs CloudTAK trusts right after this server's own CA was switched on or off, or TAK
+    Server's CA changed while it is on, and recreate the containers that started with other ones.
+    Also at console start, for a recreate that failed. A stopped CloudTAK is not started: its files
+    are ready for its next start. One that is being changed is left alone until the next call. Does
+    nothing in the other modes. Never raises."""
+    _log = log or (lambda m: print(m, flush=True))
+    try:
+        ct_dir = os.path.expanduser('~/CloudTAK')
+        path = os.path.join(ct_dir, 'docker-compose.override.yml')
+        bundle = os.path.join(ct_dir, CLOUDTAK_CA_BUNDLE)
+        if not os.path.exists(path):
+            return
+        with _cloudtak_own_ca_lock:
+            own = _caddy_local_ca(load_settings())
+            overlay = os.path.join(ct_dir, _etl.OVERLAY)
+            etl = os.path.exists(overlay)
+            if not own and not os.path.exists(bundle):
+                if not etl:
+                    return
+                with open(overlay) as f:
+                    if 'INFRATAK_CA_BUNDLE' not in f.read():
+                        return
+            if _hands_off_skip('cloudtak', 'the CloudTAK CA bundle'):
+                return
+            _etlrunner_sync_overlay(ct_dir, _log)      # its bundle wins on api and events
+            was = _cloudtak_loaded_ca('api')
+            if was is None or os.path.exists(os.path.join(ct_dir, 'COMPROMISE-DETECTED.txt')):
+                if _cloudtak_write_override_file(ct_dir):
+                    _log("  CloudTAK is stopped: the CAs it trusts changed, for its next start")
+                return
+            if cloudtak_deploy_status.get('running') or _cloudtak_stack_busy_procs() != []:   # None: could not tell
+                # the override is not written: its other changes would then never reach a container
+                _log("  CloudTAK is being changed: the CAs it trusts are checked again at the next console start")
+                return
+            _cloudtak_refresh_override(_log)
+            etl = os.path.exists(overlay)
+            with open(overlay if etl else path) as f:       # the file compose takes the value from
+                m = re.search(r'INFRATAK_CA_BUNDLE: "(\w+)"', f.read())
+            want = m.group(1) if m else ''
+            stale = [s for s in (('api', 'events') if etl else ('api',))
+                     if _cloudtak_loaded_ca(s) not in (None, want)]
+            if stale:
+                _log(f"  CloudTAK: the CAs it trusts changed, recreating {' and '.join(stale)}...")
+                r = _broker_compose(ct_dir, 'up -d --no-deps ' + ' '.join(stale), timeout=240)
+                if r.returncode != 0:
+                    _log(f"  ⚠ CloudTAK recreate failed, tried again at the next console start: "
+                         f"{(r.stderr or r.stdout or '')[-300:]}")
+                    return
+                if 'api' in stale:
+                    _cloudtak_icon_watch_bg()
+            if was != want:
+                _log("  Waiting for CloudTAK to answer (up to a few minutes)...")
+                for _ in range(48):      # what follows (the CA rotation's certificate check) needs it up
+                    code = _cloudtak_request_json('GET', 'http://127.0.0.1:5000/api/server', timeout=5)[1]
+                    if 0 < code < 500:   # 502: its nginx is up, Node is not yet
+                        break
+                    time.sleep(5)
+            if not own and os.path.exists(bundle) and _cloudtak_loaded_ca('api') == '':
+                os.unlink(bundle)            # the api runs without it
+    except Exception as e:
+        _log(f"  ⚠ CloudTAK CA bundle not refreshed: {e}")
+
+
+def _cloudtak_follow_own_ca_bg():
+    def _run():
+        for _ in range(15):      # Caddy makes its root when it first serves a site
+            if not _caddy_local_ca(load_settings()) or _caddy_local_ca_root():
+                break
+            time.sleep(2)
+        _cloudtak_follow_own_ca()
+    threading.Thread(target=_run, daemon=True, name='cloudtak-own-ca').start()
 
 
 def _cloudtak_override_ice_port(override_text):
@@ -67730,7 +67917,8 @@ def _etlrunner_sync_overlay(cloudtak_dir, log):
                 crt = f.read()
         except OSError:
             pass
-        changed = _etlrunner_write(os.path.join(cloudtak_dir, _etl.CA_BUNDLE), _etl.ca_bundle(crt, ca), in_place=True)
+        own_ca = _cloudtak_own_ca_certs(s)
+        changed = _etlrunner_write(os.path.join(cloudtak_dir, _etl.CA_BUNDLE), _etl.ca_bundle(crt, ca) + own_ca, in_place=True)
         secret = c.get('hook_secret')
         if not _etl.HOOK_SECRET_RE.match(str(c.get('aws_secret') or '')):
             # a box enabled before the shim checked signatures: create the key now. api, events
@@ -67743,7 +67931,9 @@ def _etlrunner_sync_overlay(cloudtak_dir, log):
         hooks_url = _etl.webhooks_base(_cloudtak_env_read(os.path.join(cloudtak_dir, '.env')).get('API_URL'), secret)
         if _etlrunner_write(overlay, _etl.overlay_yml(cloudtak_dir, c['uid'], c['gid'], c['socket_dir'],
                                                        c['data_dir'], c['tls_dir'], secret, hooks_url,
-                                                       c.get('aws_secret')), mode=0o600):
+                                                       c.get('aws_secret'),
+                                                       _cloudtak_ca_digest(os.path.join(cloudtak_dir, _etl.CA_BUNDLE))
+                                                       if own_ca else ''), mode=0o600):
             log(f"  ETL Runner: wrote {_etl.OVERLAY}")
             changed = True
         try:
@@ -113124,6 +113314,7 @@ def takserver_rotate_intca():
 
             log("")
             log("Refreshing integrations that hold a client certificate...")
+            _cloudtak_follow_own_ca(log)
             _rotate_refresh_integrations(log)
 
             log("")
@@ -113740,6 +113931,8 @@ def takserver_rotate_rootca():
                         log("  ⚠ 8446 Let's Encrypt cert not confirmed; the console repairs it daily")
                 except Exception as e:
                     log(f"  ⚠ 8446 Let's Encrypt check failed: {e}")
+
+            _cloudtak_follow_own_ca(log)
 
             log("")
             log("━━━ ROOT CA ROTATION COMPLETE ━━━")
@@ -114991,6 +115184,7 @@ def takserver_uninstall():
         steps.append('Regenerated Caddyfile + reloaded Caddy')
     except Exception as caddy_err:
         steps.append(f'Caddy regen warning (non-fatal): {caddy_err}')
+    _cloudtak_follow_own_ca_bg()
     return jsonify({'success': True, 'steps': steps})
 
 @app.route('/api/upload/takserver', methods=['POST'])
@@ -127010,6 +127204,7 @@ def _deploy_takserver_container(config):
                 log_step(f"  {'✓' if _tp_ok else '⚠'} TAK Portal cert sync: {_tp_msg}")
         except Exception as _tpe:
             log_step(f"  ⚠ TAK Portal cert sync skipped (non-fatal): {str(_tpe)[:120]}")
+        _cloudtak_follow_own_ca(log_step)
 
         # v10.0.1: auto-deploy Guard Dog so it runs from the start — mirrors the
         # .deb tail (run_takserver_deploy). run_guarddog_deploy() writes the
@@ -128227,6 +128422,7 @@ def run_takserver_deploy(config):
                 log_step(f"  {'✓' if _tp_ok else '⚠'} TAK Portal cert sync: {_tp_msg}")
         except Exception as _tpe:
             log_step(f"  ⚠ TAK Portal cert sync skipped (non-fatal): {str(_tpe)[:120]}")
+        _cloudtak_follow_own_ca(log_step)
 
         # ops #1530: the package made CoreConfig.example.xml (and on some versions
         # CoreConfig.xml) readable by every local account, with the database password in it.
@@ -141224,6 +141420,9 @@ def _cloudtak_stack_busy_procs():
         return None
     return [l.strip() for l in (ps.stdout or '').splitlines()
             if _CLOUDTAK_COMPOSE_BUSY_RE.search(l) or _CLOUDTAK_PORTAL_JOB_RE.search(l)]
+
+
+_cloudtak_follow_own_ca_bg()     # at console start; here because it needs the functions above
 
 
 def _cloudtak_drift(ct_dir):

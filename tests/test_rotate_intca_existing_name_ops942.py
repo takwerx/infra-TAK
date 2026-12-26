@@ -183,6 +183,7 @@ class Box:
             '_sanitize_coreconfig_name_entries': lambda: (False, ''),
             '_resync_ldap_credential_to_coreconfig': lambda: (False, ''),
             '_rotate_refresh_integrations': lambda log: None,
+            '_cloudtak_follow_own_ca': lambda log: None,
             '_ca_rotation_state_save': lambda s: steps.append('state-saved'),
             '_ca_rotation_day0_text': lambda *a, **k: 'notice',
             '_ca_rotation_date': lambda t: 'date',
