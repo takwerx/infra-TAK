@@ -154,6 +154,7 @@ class _Switch:
     def __init__(self, on_caddy_cert=False, reload_ok=True, mediamtx=False, rejected=False):
         self.saved, self.generated, self.reloads = [], [], []
         self.rejected = {'err': '', 'ts': 0.0}
+        self.cloudtak = []
         results = list(reload_ok) if isinstance(reload_ok, (list, tuple)) else [reload_ok]
 
         def _reload(timeout, restart_on_error=True):
@@ -176,6 +177,7 @@ class _Switch:
                         _caddy_last_validate_error=self.rejected,
                         save_settings=lambda s: self.saved.append(dict(s)),
                         generate_caddyfile=_generate,
+                        _cloudtak_follow_own_ca_bg=lambda: self.cloudtak.append(self.saved[-1]['ssl_mode']),
                         _caddy_reload_checked=_reload)
 
     def __call__(self, settings):
@@ -187,6 +189,7 @@ def test_the_switch_sets_the_mode_and_reloads_once():
     body = sw({'ssl_mode': 'fqdn', 'fqdn': 'example.org'})
     assert body['success'] is True
     assert sw.saved[-1]['ssl_mode'] == 'internal' and sw.generated == ['internal']
+    assert sw.cloudtak == ['internal']                # its CloudTAK CA bundle follows
 
 
 def test_the_switch_route_takes_internal_and_fqdn_only():
