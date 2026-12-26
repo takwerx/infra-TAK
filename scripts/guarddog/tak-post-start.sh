@@ -317,6 +317,13 @@ else
   _log "Authentik not installed, skipping"
 fi
 
+# TAK Server run by another tool (gd_tak_managed_externally): steps 2 and 3 still wait for it and still
+# open the 8089 gate, but neither restarts messaging nor recycles its client sessions.
+_tak_managed=0
+if type gd_tak_managed_externally >/dev/null 2>&1 && gd_tak_managed_externally tak-post-start; then
+  _tak_managed=1
+  _log "TAK Server on this host is managed by another tool - waiting for it, but not restarting it or recycling its sessions"
+fi
 # ── 2. Wait for TAK Server to be listening on 8089 ──
 _log "Waiting for TAK Server port 8089..."
 _t=0
@@ -327,7 +334,7 @@ while [ $_t -lt $MAX_WAIT_TAK ]; do
     break
   fi
 
-  if [ $_t -ge 120 ] && [ $_msg_restarted -eq 0 ] && [ $((_t % 60)) -eq 0 ]; then
+  if [ $_t -ge 120 ] && [ $_msg_restarted -eq 0 ] && [ $((_t % 60)) -eq 0 ] && [ $_tak_managed -eq 0 ]; then
     if grep -q "Started TAK Server config Microservice" /opt/tak/logs/takserver-config.log 2>/dev/null; then
       if ! gd_tak_pgrep "spring.profiles.active=messaging"; then
         _log "Config ready but messaging crashed — restarting messaging"
@@ -421,6 +428,8 @@ release_client_gate
 
 if [ $_api_ready -eq 0 ]; then
   _log "TAK API not up after ${_MAX_API}s — skipping session recycle (fail safe: change nothing)"
+elif [ $_tak_managed -eq 1 ]; then
+  _log "TAK Server is managed by another tool - not recycling its sessions"
 elif ! command -v ss >/dev/null 2>&1; then
   _log "ss not available — skipping session recycle"
 else

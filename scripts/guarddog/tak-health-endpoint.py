@@ -18,6 +18,7 @@ then the monitor reports a healthy box as down (ops #815):
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import subprocess, json, socket, os, sys, threading, time
+import stat
 
 _conf_path = '/opt/tak-guarddog/guarddog.conf'
 _conf = {}
@@ -31,6 +32,10 @@ if os.path.isfile(_conf_path):
 REQUEST_TIMEOUT_S = 5      # per read or write on a connection
 REQUEST_DEADLINE_S = 10    # per connection, from accept to the end of the answer
 CHECK_TIMEOUT_S = 5        # per command
+# TAK Server run by another tool (the console's TAK_MANAGED_EXTERNALLY_FILE, app.py): this
+# endpoint then answers for the host only. It does not say which tool: /health needs no sign-in.
+TAK_MANAGED_EXTERNALLY_FILE = '/etc/infratak/tak-managed-externally'
+TAK_MANAGED_OWNER_UID = 0
 CACHE_TTL_S = 3            # one set of checks answers every caller for this long
 MAX_CONNECTIONS = 64       # served at once
 MAX_PER_ADDRESS = 4        # served at once for one outside address (this box itself,
@@ -78,20 +83,38 @@ def _run(cmd, **kw):
         return None
 
 
+def tak_managed_externally():
+    """True when TAK_MANAGED_EXTERNALLY_FILE is there and trusted, the console's rule: a regular
+    file owned by root that nobody else can write, in a folder owned by root that nobody else can
+    write and everyone can search, neither a symlink. Never opens it."""
+    def trusted(path, kind, need=0):
+        st = os.lstat(path)
+        return (kind(st.st_mode) and st.st_uid == TAK_MANAGED_OWNER_UID and not st.st_mode & 0o022
+                and st.st_mode & need == need)
+    try:
+        return (trusted(TAK_MANAGED_EXTERNALLY_FILE, stat.S_ISREG)
+                and trusted(os.path.dirname(TAK_MANAGED_EXTERNALLY_FILE), stat.S_ISDIR, 0o001))
+    except OSError:
+        return False
+
+
 def run_checks():
     checks = {}
 
-    r = _run(['systemctl', 'is-active', 'takserver'])
-    checks['takserver'] = bool(r) and r.returncode == 0
+    if tak_managed_externally():
+        checks['tak'] = 'managed externally'
+    else:
+        r = _run(['systemctl', 'is-active', 'takserver'])
+        checks['takserver'] = bool(r) and r.returncode == 0
 
-    r = _run(['ss', '-ltn', 'sport = :8089'], text=True)
-    checks['port_8089'] = bool(r) and 'LISTEN' in (r.stdout or '')
+        r = _run(['ss', '-ltn', 'sport = :8089'], text=True)
+        checks['port_8089'] = bool(r) and 'LISTEN' in (r.stdout or '')
 
-    r = _run(['pgrep', '-f', 'spring.profiles.active=messaging'])
-    checks['messaging'] = bool(r) and r.returncode == 0
+        r = _run(['pgrep', '-f', 'spring.profiles.active=messaging'])
+        checks['messaging'] = bool(r) and r.returncode == 0
 
-    r = _run(['pgrep', '-f', 'spring.profiles.active=api'])
-    checks['api'] = bool(r) and r.returncode == 0
+        r = _run(['pgrep', '-f', 'spring.profiles.active=api'])
+        checks['api'] = bool(r) and r.returncode == 0
 
     # Two-server: check remote DB port
     db_host = _conf.get('db_host', '')

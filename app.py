@@ -2781,6 +2781,60 @@ def ensure_sso_session_current():
     if session.get('authenticated') and not _sso_session_still_current():
         session.clear()
 
+# --------------------------------------------------------------------------
+# TAK Server managed outside this console
+# --------------------------------------------------------------------------
+# Some installs have their TAK Server run by something other than this console (an Ansible
+# deployment, Kubernetes, another tool) that changes every host it manages together. Such a
+# tool writes TAK_MANAGED_EXTERNALLY_FILE; its first line names the tool. While the file is
+# there a notice bar names the tool and Guard Dog stands down its TAK Server watches (its
+# scripts read the same file). The console's buttons and background work are not changed: a
+# tool that must be sure nothing changes TAK Server behind its back does not run this console
+# on that host. No file: no change at all.
+#
+# Trust rule, the same in Guard Dog (gd_root_file_trusted) and /health: a regular file owned by
+# root that nobody else can write, in a folder owned by root that nobody else can write and
+# everyone can search, neither a symlink. Anything else counts as no file and says so once.
+TAK_MANAGED_EXTERNALLY_FILE = '/etc/infratak/tak-managed-externally'
+_TAK_MANAGED_OWNER_UID = 0
+_tak_managed_ignored = {'said': False}
+
+
+def _tak_managed_trusted(path, kind, need=0):
+    st = os.lstat(path)
+    return (kind(st.st_mode) and st.st_uid == _TAK_MANAGED_OWNER_UID and not st.st_mode & 0o022
+            and st.st_mode & need == need)
+
+
+def _tak_managed_externally():
+    """The tool named in TAK_MANAGED_EXTERNALLY_FILE ('' when it names none or the console may not
+    read it), or None when there is no trusted file. Never blocks, never raises."""
+    path = TAK_MANAGED_EXTERNALLY_FILE
+    try:   # in a trusted folder only root can change what is at the path
+        trusted = (_tak_managed_trusted(path, _stat.S_ISREG)
+                   and _tak_managed_trusted(os.path.dirname(path), _stat.S_ISDIR, 0o001))
+    except FileNotFoundError:
+        _tak_managed_ignored['said'] = False
+        return None
+    except OSError:
+        trusted = False
+    if not trusted:
+        if not _tak_managed_ignored['said']:   # one line, not one per page
+            _tak_managed_ignored['said'] = True
+            print(f'{path} ignored: it and its folder must be owned by root, writable by nobody '
+                  'else, not symlinks, the folder searchable by everyone', flush=True)
+        return None
+    _tak_managed_ignored['said'] = False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            first = os.read(fd, 4096).split(b'\n', 1)[0].decode('utf-8', 'replace')
+        finally:
+            os.close(fd)
+    except OSError:
+        return ''
+    return ''.join(ch for ch in first if ch.isprintable()).strip()[:200]
+
 
 # ops #897 (4b): pages whose script-src drops 'unsafe-inline'. A response gets the
 # strict policy only when every template it rendered is in this set; anything else
@@ -8560,6 +8614,23 @@ def _no_retention_bar(settings):
             'bg': '#2b1414', 'border': 'rgba(239,68,68,.45)', 'html': body}
 
 
+def _tak_managed_bar(settings):
+    """Spec for the "TAK Server on this host is managed by ..." bar (TAK_MANAGED_EXTERNALLY_FILE),
+    or None. Closing it hides it until the next sign-in, like _root_console_bar."""
+    try:
+        manager = _tak_managed_externally()
+        login_id = str(session.get('notice_login') or '')
+    except Exception:
+        return None
+    if manager is None:
+        return None
+    by = f'managed by {manager}' if manager else 'managed outside this console'
+    body = html.escape(f'TAK Server on this host is {by}. Make changes to it with '
+                       f'{manager or "that tool"}: a change made here applies to this host alone.')
+    return {'cls': 'takmanaged-banner', 'key': 'takmanaged:' + login_id, 'fg': '#93c5fd',
+            'bg': '#14213b', 'border': 'rgba(147,197,253,.45)', 'html': body}
+
+
 def _root_console_bar(settings):
     """Spec for the "this console runs as root" bar, or None.
 
@@ -8664,7 +8735,7 @@ def render_notice_bars(settings):
 def _render_notice_bars_inner(settings):
     specs = [b for b in (_gd_delivery_bar(settings), _gd_alert_bar(settings), _no_retention_bar(settings),
                          _tak_cert_names_bar(settings), _root_console_bar(settings),
-                         _legacy_remote_assist_bar(settings)) if b]
+                         _legacy_remote_assist_bar(settings), _tak_managed_bar(settings)) if b]
     if not specs:
         return ''
     base = _custom_banner_height(settings or {})

@@ -711,6 +711,35 @@ gd_stack_restore_standdown() {
   return 0
 }
 
+# TAK Server run by another tool (the console's TAK_MANAGED_EXTERNALLY_FILE, app.py): while the file
+# is there, something other than infra-TAK starts, stops and restarts TAK Server on this host, and the
+# watches that restart it or alert on it stand down. Trust rule, as the console's: a regular file owned
+# by root that nobody else can write, in a folder owned by root that nobody else can write, neither a
+# symlink, the folder searchable by everyone (gd_root_file_trusted); anything else counts as no file.
+# Returns 0 when managed. $1 = the caller: one line in restarts.log when its stand-down starts, one
+# when it ends, and one if an untrusted file sits at the path, never one per run.
+GD_TAK_MANAGED_FILE="${TAK_MANAGED_EXTERNALLY_FILE:-/etc/infratak/tak-managed-externally}"
+gd_root_file_trusted() {   # find does not follow a symlink it is given, so -type covers that too
+  [ -n "$(find "$1" -maxdepth 0 -type f -uid "$GD_ROOT_UID" ! -perm -0002 ! -perm -0020 -print 2>/dev/null)" ] \
+    && [ -n "$(find "$(dirname "$1")" -maxdepth 0 -type d -uid "$GD_ROOT_UID" ! -perm -0002 ! -perm -0020 -perm -0001 -print 2>/dev/null)" ]
+}
+gd_tak_managed_externally() {
+  local name="${1:-guarddog}" f="$GD_TAK_MANAGED_FILE" log=/var/log/takguard/restarts.log seen
+  seen="/var/lib/takguard/tak-managed.${name//[^a-z0-9-]/}"
+  if gd_root_file_trusted "$f"; then
+    [ -f "$seen.ignored" ] && rm -f "$seen.ignored"
+    [ -f "$seen.logged" ] || { : > "$seen.logged" && echo "$(date): ${name}: stand-down - TAK Server on this host is managed by another tool ($f)" >> "$log"; } 2>/dev/null
+    return 0
+  fi
+  [ -f "$seen.logged" ] && { rm -f "$seen.logged"; echo "$(date): ${name}: TAK Server is no longer managed by another tool - watching it again" >> "$log"; } 2>/dev/null
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+    [ -f "$seen.ignored" ] && rm -f "$seen.ignored"
+  elif [ ! -f "$seen.ignored" ]; then
+    { : > "$seen.ignored" && echo "$(date): ${name}: $f ignored - it and its folder must be owned by root, writable by nobody else, not symlinks, the folder searchable by everyone" >> "$log"; } 2>/dev/null
+  fi
+  return 1
+}
+
 # ops #1273 (public #739): the operator's "hands off" switch for a module (authentik, takportal,
 # cloudtak). The console writes the module names, one per line, to /var/lib/takguard/hands-off
 # (mode 644, root-written through the same _write_priv the stand-down files use). A module on
