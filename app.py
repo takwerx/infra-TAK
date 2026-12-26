@@ -430,9 +430,10 @@ def _sudo_wrap(cmd):
         return ['flock', '-w', '90', _UFW_LOCK_PATH] + cmd
     if cmd and isinstance(cmd[0], str) and cmd[0].rsplit('/', 1)[-1] in (
             'chown', 'chmod', 'tee', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install',
-            'sed', 'cat', 'touch', 'ln'):
+            'sed', 'cat', 'touch', 'ln', 'bash'):
         # ops #2545, #2605, #2610: root console, no broker. One of these on a name below
         # /opt/tak runs through the broker's link-safe step, as on a broker box.
+        # ops #2612: so does `bash /opt/tak/apply-selinux.sh` (a checked root-only copy).
         return _tak_tree_root_wrap(cmd)
     return cmd
 
@@ -512,6 +513,9 @@ def _tak_tree_root_route(cmd):
     if not cmd or not isinstance(cmd[0], str):
         return False
     base = os.path.basename(cmd[0])
+    if base == 'bash':
+        # ops #2612: TAK's SELinux step only; the broker runs a checked root-only copy.
+        return list(cmd[1:]) == ['/opt/tak/apply-selinux.sh']
     if base not in ('chown', 'chmod', 'tee', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install',
                     'sed', 'cat', 'touch', 'ln'):
         return False                             # ops #2605 added six, ops #2610 the last four
@@ -609,6 +613,23 @@ def _tak_file_line(cmd):
     Each other line, and each line on a console that is not root, comes back as it is."""
     argv = _tak_file_line_argv(cmd)
     return cmd if argv is None else shlex.join(argv)
+
+
+def _tak_apply_selinux(log):
+    """Run TAK's /opt/tak/apply-selinux.sh as root. ops #2612: on both console types the
+    broker runs a copy that matches the TAK Server package (it refuses a changed file).
+    A failure or a refusal goes to `log` with its last line, so the step is not silent."""
+    try:
+        r = subprocess.run(_sudo_wrap(['bash', '/opt/tak/apply-selinux.sh']), cwd='/opt/tak',
+                           capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"  ⚠ SELinux policy not applied: {e}")
+        return False
+    if r.returncode != 0:
+        last = ((r.stderr or '').strip().splitlines() or ['exit %d' % r.returncode])[-1]
+        log(f"  ⚠ SELinux policy not applied: {last[:300]}")
+        return False
+    return True
 
 
 _BROKER_SHIM_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.shims')
@@ -128201,7 +128222,7 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         _enf = subprocess.run('getenforce 2>/dev/null', shell=True, capture_output=True, text=True).stdout.strip()
         if _enf == 'Enforcing' and os.path.exists('/opt/tak/apply-selinux.sh'):
             ulog("Re-applying TAK Server SELinux policy...")
-            subprocess.run(_sudo_wrap(['bash', '/opt/tak/apply-selinux.sh']), cwd='/opt/tak', capture_output=True, text=True, timeout=120)
+            _tak_apply_selinux(ulog)
 
         ne_changed, ne_msg = _sanitize_coreconfig_name_entries()
         if ne_changed: ulog(f"NameEntry fix: {ne_msg}")
@@ -130167,7 +130188,7 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         _enf = subprocess.run('getenforce 2>/dev/null', shell=True, capture_output=True, text=True).stdout.strip()
         if _enf == 'Enforcing' and os.path.exists('/opt/tak/apply-selinux.sh'):
             ulog("Re-applying TAK Server SELinux policy...")
-            subprocess.run(_sudo_wrap(['bash', '/opt/tak/apply-selinux.sh']), cwd='/opt/tak', capture_output=True, text=True, timeout=120)
+            _tak_apply_selinux(ulog)
 
         # Restore JDBC → Server One in CoreConfig (upgrade may reset it). Idempotent guard.
         if s1_host:
@@ -133293,10 +133314,9 @@ def run_takserver_deploy(config):
                     # v10.0.5 non-root: the script compiles + `semodule -i`s TAK's own
                     # SELinux policy and uses sudo internally -> must run as root. The
                     # non-root console routes it through the broker (gated to this exact
-                    # TAK script). cwd=/opt/tak so it finds takserver-policy.te.
+                    # TAK script). ops #2612: both console types run a checked copy.
                     log_step("Applying TAK Server SELinux policy...")
-                    subprocess.run(_sudo_wrap(['bash', '/opt/tak/apply-selinux.sh']),
-                                   cwd='/opt/tak', capture_output=True, text=True, timeout=120)
+                    _tak_apply_selinux(log_step)
                     _mod = _priv_pipe(['semodule', '-l'], ['grep', '-i', 'takserver']).stdout.strip()
                     if _mod:
                         log_step(f"  ✓ SELinux policy applied ({_mod.splitlines()[0]})")
