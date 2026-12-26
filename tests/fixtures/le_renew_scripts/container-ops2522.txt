@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+TAK_DOMAIN=tak.example.com
+CERT_CRT=/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/tak.example.com/tak.example.com.crt
+CERT_KEY=/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/tak.example.com/tak.example.com.key
+JKS=/opt/tak/certs/files/takserver-le.jks
+LOG=/var/log/takserver-cert-renewal.log
+# ops #1530: the keystore password reaches keytool and openssl through the environment
+# (-storepass:env, -password env:, docker exec -e NAME), never the command line, which
+# every local account can read in `ps`.
+export INFRATAK_STOREPASS=atakatak
+log(){ echo "[$(date -Is)] $*" | tee -a "$LOG"; }
+[ -f "$CERT_CRT" ] && [ -f "$CERT_KEY" ] || { log "ERROR: Caddy cert files not found for $TAK_DOMAIN"; exit 1; }
+CADDY_FP=$(openssl x509 -in "$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
+TAK_FP=$(docker exec -e INFRATAK_STOREPASS takserver keytool -list -rfc -keystore "$JKS" -storepass:env INFRATAK_STOREPASS 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)
+[ -n "$TAK_FP" ] && [ "$TAK_FP" = "$CADDY_FP" ] && { log "TAK keystore already current."; exit 0; }
+log "Refreshing TAK keystore from Caddy's current cert..."
+# Root makes the PKCS12 in a folder of its own. The container's own account builds the
+# keystore in its folder and renames it in. A failed import leaves the old keystore in
+# place (CoreConfig's 8446 connector needs that file, or TAK Server's API does not start).
+WORK=$(mktemp -d /tmp/le8446-renew-XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$WORK/takserver-le.p12" -name "$TAK_DOMAIN" -password env:INFRATAK_STOREPASS
+docker exec -i -e INFRATAK_STOREPASS takserver bash -c 'umask 077
+cd /opt/tak/certs/files || exit 1
+d=$(mktemp -d .takserver-le.XXXXXXXX) || exit 1
+if cat > "$d/le.p12" &&
+   keytool -importkeystore -srcstorepass:env INFRATAK_STOREPASS -deststorepass:env INFRATAK_STOREPASS -destkeystore "$d/le.jks" -srckeystore "$d/le.p12" -srcstoretype pkcs12 -noprompt &&
+   mv -fT "$d/le.jks" takserver-le.jks; then
+  rc=0
+  rm -f takserver-le.p12 takserver-le.jks.new
+else
+  rc=1
+fi
+rm -rf "$d"
+exit $rc' < "$WORK/takserver-le.p12"
+docker restart takserver
+log "TAK keystore refreshed and container restarted."

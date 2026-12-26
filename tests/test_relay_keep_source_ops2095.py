@@ -117,7 +117,8 @@ def test_script_down_removes_everything_up_adds(conf_ns):
     adds = sorted(re.findall(r'^\s+add (.*)$', up, re.M))
     dels = sorted(re.findall(r'^\s+del (.*)$', down, re.M))
     assert len(adds) == 5 and adds == dels, 'every rule added on up must be removed on down'
-    assert 'ip -4 rule del' in down and 'route flush table' in down
+    assert 'unrule' in down and 'route flush table' in down
+    assert 'ip -4 rule del' in text.split('case')[0], 'unrule is what takes the policy rule away'
     # Strict rp_filter must keep working: the mark is consulted for the source check.
     assert 'src_valid_mark=1' in up
     # Only connections from outside the tunnel get the mark: the relay's own traffic does not.
@@ -357,7 +358,7 @@ def test_startup_switches_after_reassert_and_only_when_not_already_on():
                  load_settings=lambda: {'connectivity_anchor': anchor},
                  _CONN_ANCHOR_KEY_PATH=str(APP),
                  _conn_reassert_relay=lambda: (calls.append('reassert') or (reassert_ok, 'x')),
-                 _conn_refresh_return_routes=lambda log: (calls.append('refresh') or (True, '')),
+                 _conn_refresh_return_routes_script=lambda log: (calls.append('refresh') or (True, '')),
                  _conn_keep_source_enable=lambda: (calls.append('enable') or ('on', '')))
         ns['_CONN_ANCHOR_BOOTSTRAP_SHA256'] = 'new'
         ns['_startup_reassert_relay']()
@@ -414,75 +415,207 @@ def test_iptables_that_cannot_be_installed_means_no_return_routes():
 
 
 # ── the console must not list the mangle table (its broker allows no iptables) ──
-# CI (tests/test_broker_escapes_ops645.py) refused `iptables -t mangle -S` in app.py. The
-# return-route script itself says whether its rules are in, in a state file the console reads.
+# CI (tests/test_broker_escapes_ops645.py) refused `iptables -t mangle -S` in app.py. The console
+# reads the kernel (`ip rule`, `ip route`) instead. The script cannot leave it a file: on
+# Rocky/RHEL 9 with SELinux enforcing, wg-quick runs the script as wireguard_t, which may not
+# create files in /run (ops #2258). So the script adds the policy rule LAST, only when all five
+# mangle rules are in.
 
-FAKE_IPTABLES = r'''#!/bin/sh
+FAKE_IPTABLES = r"""#!/bin/sh
 # Fake iptables for the test: keeps the rules in $FAKE_RULES. Handles -t T -C/-A/-D/-S.
+# $FAKE_IPT_REFUSE (optional): a word; -A of a rule that contains it fails.
 [ "$1" = "-t" ] && shift 2
 act="$1"; shift
 case "$act" in
   -C) grep -qxF -- "$*" "$FAKE_RULES" ;;
-  -A) echo "$*" >> "$FAKE_RULES" ;;
+  -A) if [ -n "$FAKE_IPT_REFUSE" ]; then case "$*" in *"$FAKE_IPT_REFUSE"*) exit 1;; esac; fi
+      echo "$*" >> "$FAKE_RULES" ;;
   -D) grep -vxF -- "$*" "$FAKE_RULES" > "$FAKE_RULES.n"; mv "$FAKE_RULES.n" "$FAKE_RULES" ;;
   -S) cat "$FAKE_RULES" ;;
 esac
-'''
+"""
+
+# A fake `ip` that keeps the policy rules in $FAKE_IPRULES and the routes in $FAKE_IPROUTES,
+# printing them the way the real one does ("5959: from all fwmark 0x990000/0xff0000 lookup 5959").
+FAKE_IP = r"""#!/bin/sh
+[ "$1" = "-4" ] && shift
+obj="$1"; act="$2"; shift 2
+case "$obj $act" in
+  "rule show") cat "$FAKE_IPRULES" ;;
+  "rule add") a="$*"; echo "${a##* priority }: from all ${a% priority *}" >> "$FAKE_IPRULES" ;;
+  "rule del") grep -vF -- "from all $*" "$FAKE_IPRULES" > "$FAKE_IPRULES.n"; mv "$FAKE_IPRULES.n" "$FAKE_IPRULES" ;;
+  "route replace") echo "$*" > "$FAKE_IPROUTES" ;;
+  "route flush") : > "$FAKE_IPROUTES" ;;
+  "route show") cat "$FAKE_IPROUTES" ;;
+esac
+exit 0
+"""
 
 
-def _run_script(conf_ns, tmp_path, verb, fake_iptables=FAKE_IPTABLES):
-    bindir = tmp_path / 'bin'
-    bindir.mkdir(exist_ok=True)
-    for name, body in (('iptables', fake_iptables), ('ip', '#!/bin/sh\nexit 0\n'), ('sysctl', '#!/bin/sh\nexit 0\n')):
-        (bindir / name).write_text(body)
-        (bindir / name).chmod(0o755)
-    state = tmp_path / 'ok'
-    rules = tmp_path / 'rules'
-    rules.touch()
-    script = tmp_path / 'rr.sh'
+class _Run:
+    """One fake box: the script, its fake tools, and where they keep what they were told."""
+
+    def __init__(self, conf_ns, tmp_path, fake_iptables=FAKE_IPTABLES, refuse=''):
+        self.tmp = tmp_path
+        bindir = tmp_path / 'bin'
+        bindir.mkdir(exist_ok=True)
+        for name, body in (('iptables', fake_iptables), ('ip', FAKE_IP), ('sysctl', '#!/bin/sh\nexit 0\n')):
+            (bindir / name).write_text(body)
+            (bindir / name).chmod(0o755)
+        self.rules = tmp_path / 'rules'
+        self.iprules = tmp_path / 'iprules'
+        self.iproutes = tmp_path / 'iproutes'
+        for f in (self.rules, self.iprules, self.iproutes):
+            f.touch()
+        self.script = tmp_path / 'rr.sh'
+        self.script.write_text(conf_ns['_CONN_RETURN_ROUTES_SCRIPT'])
+        self.env = {'PATH': '%s:/usr/bin:/bin' % bindir, 'FAKE_RULES': str(self.rules),
+                    'FAKE_IPRULES': str(self.iprules), 'FAKE_IPROUTES': str(self.iproutes),
+                    'FAKE_IPT_REFUSE': refuse}
+
+    def run(self, verb):
+        return subprocess.run(['/bin/sh', str(self.script), verb], env=self.env, capture_output=True,
+                              text=True, cwd=str(self.tmp))
+
+    def policy_rule_in(self):
+        return 'fwmark 0x990000/0xff0000 lookup 5959' in self.iprules.read_text()
+
+
+def test_script_up_sets_the_rules_the_route_and_the_policy_rule_and_leaves_no_file(conf_ns, tmp_path):
+    box = _Run(conf_ns, tmp_path)
+    r = box.run('up')
+    assert r.returncode == 0 and r.stderr == '', r.stderr
+    assert len(box.rules.read_text().splitlines()) == 5
+    assert box.policy_rule_in() and 'dev wg0 table 5959' in box.iproutes.read_text()
+    # a second up (wg-quick restart) changes nothing: still five rules, one policy rule
+    assert box.run('up').returncode == 0
+    assert len(box.rules.read_text().splitlines()) == 5 and box.iprules.read_text().count('lookup 5959') == 1
+
+
+def test_script_writes_no_file_so_selinux_wireguard_t_cannot_stop_it(conf_ns):
+    # ops #2258: under Rocky/RHEL 9 SELinux the script runs as wireguard_t and may not create a file
+    # in /run (var_run_t). Every redirect in the script must go to /dev/null or to a descriptor.
     text = conf_ns['_CONN_RETURN_ROUTES_SCRIPT']
-    assert 'STATE=/run/takwerx-relay-return-routes.ok' in text
-    script.write_text(text.replace('STATE=/run/takwerx-relay-return-routes.ok', 'STATE=%s' % state))
-    env = {'PATH': '%s:/usr/bin:/bin' % bindir, 'FAKE_RULES': str(rules)}
-    r = subprocess.run(['/bin/sh', str(script), verb], env=env, capture_output=True, text=True)
-    return r, state, rules, script, env
+    code = '\n'.join(l for l in text.splitlines() if not l.lstrip().startswith('#'))
+    targets = re.findall(r'(?<![<>&0-9])\d?>>?\s*(?!&)(\S+)', code)
+    assert all(t.rstrip(';') == '/dev/null' for t in targets), targets
+    assert '/run/' not in code and 'STATE' not in code and 'touch ' not in code and 'tee ' not in code
 
 
-def test_script_up_writes_the_state_file_only_when_all_five_rules_are_in(conf_ns, tmp_path):
-    r, state, rules, script, env = _run_script(conf_ns, tmp_path, 'up')
-    assert r.returncode == 0
-    assert state.read_text().strip() == 'ok' and oct(state.stat().st_mode & 0o777) == '0o644'
-    assert len(rules.read_text().splitlines()) == 5
-    # down removes the rules and the state file; a second down is quiet
-    d = subprocess.run(['/bin/sh', str(script), 'down'], env=env, capture_output=True, text=True)
-    assert d.returncode == 0 and not state.exists() and rules.read_text().strip() == ''
-
-
-def test_script_up_leaves_no_state_file_when_iptables_cannot_add_the_rules(conf_ns, tmp_path):
-    broken = '#!/bin/sh\n[ "$3" = "-S" ] || [ "$4" = "-S" ] && exit 0\nexit 1\n'
-    r, state, rules, script, env = _run_script(conf_ns, tmp_path, 'up', fake_iptables=broken)
+def test_script_up_sets_no_policy_rule_when_a_mangle_rule_cannot_be_added(conf_ns, tmp_path):
+    # the connection-mark rules are the proof; with one missing, no rule: the console must say "not in"
+    box = _Run(conf_ns, tmp_path, refuse='--save-mark')
+    r = box.run('up')
     assert r.returncode == 0, 'the tunnel must still come up'
-    assert not state.exists()
+    assert 'NOT all in' in r.stderr
+    assert not box.policy_rule_in()
 
 
-def test_return_routes_live_never_calls_iptables_and_reads_the_state_file(tmp_path):
-    seen = []
+def test_script_up_takes_back_a_policy_rule_an_earlier_run_left_when_the_rules_are_not_all_in(conf_ns, tmp_path):
+    box = _Run(conf_ns, tmp_path)
+    assert box.run('up').returncode == 0 and box.policy_rule_in()
+    box.env['FAKE_IPT_REFUSE'] = '--save-mark'
+    box.rules.write_text('')  # the mangle rules are gone (iptables flushed), the policy rule is not
+    assert box.run('up').returncode == 0
+    assert not box.policy_rule_in()
 
+
+def test_script_up_changes_nothing_when_iptables_cannot_add_the_rules(conf_ns, tmp_path):
+    broken = '#!/bin/sh\n[ "$3" = "-S" ] || [ "$4" = "-S" ] && exit 0\nexit 1\n'
+    box = _Run(conf_ns, tmp_path, fake_iptables=broken)
+    r = box.run('up')
+    assert r.returncode == 0, 'the tunnel must still come up'
+    assert not box.policy_rule_in()
+
+
+def test_script_down_removes_the_rules_the_policy_rule_and_the_route(conf_ns, tmp_path):
+    box = _Run(conf_ns, tmp_path)
+    assert box.run('up').returncode == 0
+    d = box.run('down')
+    assert d.returncode == 0
+    assert box.rules.read_text().strip() == '' and not box.policy_rule_in()
+    assert box.iproutes.read_text().strip() == ''
+    assert box.run('down').returncode == 0, 'a second down is quiet'
+
+
+def _live_ns(rule, route, seen):
     def run(cmd, **kw):
         seen.append(list(cmd))
-        out = {'rule': 'lookup main suppress_prefixlength 0\nlookup 5959', 'route': 'default dev wg0'}
-        key = 'rule' if 'rule' in cmd else 'route'
-        return type('R', (), {'stdout': out[key], 'returncode': 0})()
+        return type('R', (), {'stdout': rule if 'rule' in cmd else route, 'returncode': 0})()
+    return _ns({'_conn_return_routes_live'},
+               subprocess=type('S', (), {'run': staticmethod(run)}),
+               _sudo_wrap=lambda c: list(c), _CONN_WG_IF='wg0')
 
-    state = tmp_path / 'ok'
-    ns = _ns({'_conn_return_routes_live', '_CONN_RETURN_ROUTES_STATE'},
-             subprocess=type('S', (), {'run': staticmethod(run)}),
-             _sudo_wrap=lambda c: list(c), _CONN_WG_IF='wg0')
-    ns['_CONN_RETURN_ROUTES_STATE'] = str(state)
-    assert ns['_conn_return_routes_live']()[0] is False, 'no state file: rules not in'
-    state.write_text('ok\n')
+
+def test_return_routes_live_reads_ip_rule_and_route_never_iptables_and_needs_no_state_file():
+    seen = []
+    ns = _live_ns(OK_RULES, 'default dev wg0 scope link', seen)
     assert ns['_conn_return_routes_live']() == (True, '')
     assert seen and not any('iptables' in c for c in seen), 'the broker allows no iptables call from the console'
+
+
+SUPPRESS_RULE = '5958: from all fwmark 0x990000/0xff0000 lookup main suppress_prefixlength 0'
+TABLE_RULE = '5959: from all fwmark 0x990000/0xff0000 lookup 5959'
+OLD_SCRIPT_RULES = '5959: from all fwmark 0x990000/0xff0000 lookup 5959\n'
+
+OK_RULES = SUPPRESS_RULE + '\n' + TABLE_RULE
+
+
+def test_return_routes_live_is_false_without_the_policy_rule_or_without_the_route():
+    no_rule = _live_ns('0:\tfrom all lookup local', 'default dev wg0 scope link', [])
+    ok, why = no_rule['_conn_return_routes_live']()
+    assert ok is False and why
+    no_route = _live_ns(OK_RULES, '', [])
+    assert no_route['_conn_return_routes_live']()[0] is False
+
+
+def test_return_routes_live_says_older_when_the_suppress_rule_is_missing():
+    # ops #2242: a box whose script is the one of 10.5.0 has the table rule but not the suppress rule.
+    older = _live_ns(OLD_SCRIPT_RULES, 'default dev wg0 scope link', [])
+    ok, why = older['_conn_return_routes_live']()
+    assert ok is False and 'older' in why and 'Go Live' in why
+
+
+# ── a box that ran an earlier build keeps its old script: it is replaced (ops #2258, ops #2242) ──
+
+def _refresh_ns(have, fresh, installed, restarts):
+    def install(script_text=None):
+        installed.append(script_text)
+        return True
+    ns = _ns({'_conn_refresh_return_routes_script', '_CONN_RETURN_ROUTES_PATH', '_CONN_RETURN_ROUTES_SCRIPT'},
+             _read_priv=lambda path: have, _conn_install_return_routes=install,
+             _run_priv_chain=lambda cmds, **kw: restarts.append(cmds),
+             _conn_tunnel_fresh=lambda *a, **k: fresh, _CONN_WG_IF='wg0')
+    return ns
+
+
+def test_refresh_changes_nothing_when_the_script_on_the_box_is_current():
+    installed, restarts = [], []
+    ns = _refresh_ns(None, True, installed, restarts)
+    ns['_read_priv'] = lambda path: ns['_CONN_RETURN_ROUTES_SCRIPT']
+    assert ns['_conn_refresh_return_routes_script'](lambda m: None) == (True, '')
+    assert installed == [] and restarts == []
+
+
+def test_refresh_replaces_an_old_script_and_restarts_the_tunnel():
+    installed, restarts = [], []
+    ns = _refresh_ns('#!/bin/sh\n# the old script, writes /run/takwerx-relay-return-routes.ok\n', True, installed, restarts)
+    assert ns['_conn_refresh_return_routes_script'](lambda m: None) == (True, '')
+    assert installed == [None] and len(restarts) == 1
+
+
+def test_refresh_puts_the_old_script_back_when_the_tunnel_does_not_come_back():
+    old = '#!/bin/sh\n# the old script\n'
+    installed, restarts = [], []
+    ns = _refresh_ns(old, False, installed, restarts)
+    ok, why = ns['_conn_refresh_return_routes_script'](lambda m: None)
+    assert ok is False and why
+    assert installed == [None, old] and len(restarts) == 2
+
+
+def test_a_box_that_already_has_return_routes_is_refreshed_not_skipped():
+    src = _grab({'_conn_move_box_to_return_routes'})
+    assert "return _conn_refresh_return_routes_script(log_fn)" in src
 
 
 # ── ops #2242: forwarded container ports (Go Live 8189/8190) behind the relay ──────
@@ -490,6 +623,7 @@ def test_return_routes_live_never_calls_iptables_and_reads_the_state_file(tmp_pa
 # until `ip rule add fwmark 0x990000/0xff0000 lookup main suppress_prefixlength 0 priority 5958`;
 # then it connected. Without the rule the marked, DNAT-ed packet was routed by table 5959
 # (default dev wg0) to the container address and dropped. These tests cover the files without a kernel.
+# Merged with ops #2258 (no state file): both rules go in together, last, behind the five-rule check.
 
 SUPPRESS = 'fwmark $MARK/$MASK lookup main suppress_prefixlength 0'
 
@@ -499,100 +633,36 @@ def test_script_sends_marked_packets_for_known_networks_to_the_main_table_first(
     up = text.split('up)')[1].split('down)')[0]
     down = text.split('down)')[1]
     assert 'ip -4 rule add %s priority $((TABLE - 1))' % SUPPRESS in up
-    assert 'ip -4 rule del %s' % SUPPRESS in down
+    # the rule is removed by unrule(), which down calls
+    assert 'ip -4 rule del %s' % SUPPRESS in text.split('case "$1" in')[0]
+    assert 'unrule' in down
     # the suppress rule must be BEFORE the table-5959 rule (lower priority number) or it never matches
     assert up.index(SUPPRESS) < up.index('lookup $TABLE priority $TABLE')
 
 
-def test_script_up_and_down_run_the_suppress_rule_once_and_clean_up(conf_ns, tmp_path):
-    log = tmp_path / 'ip.log'
-    state = {'rules': ''}
-    ipbin = tmp_path / 'ipbin'
-    ipbin.mkdir()
-    # a tiny fake `ip` that keeps a rule list, so "show" reflects "add" and "del"
-    (ipbin / 'ip').write_text(
-        '#!/bin/sh\nL=%s; R=%s.rules; touch $R\necho "$@" >> $L\n'
-        'case "$2" in\n'
-        '  rule) case "$3" in\n'
-        '    show) cat $R ;;\n'
-        '    add) shift 3; echo "$*" | sed "s/ priority [0-9]*//" >> $R ;;\n'
-        '    del) shift 3; grep -vxF "$(echo "$*")" $R > $R.n; mv $R.n $R ;;\n'
-        '  esac ;;\n'
-        'esac\nexit 0\n' % (log, log))
-    (ipbin / 'ip').chmod(0o755)
-    # iptables says "rule not there" (exit 1): the script's del loops end at once
-    for n, code in (('iptables', 1), ('sysctl', 0)):
-        (ipbin / n).write_text('#!/bin/sh\nexit %d\n' % code)
-        (ipbin / n).chmod(0o755)
-    script = tmp_path / 'rr.sh'
-    script.write_text(conf_ns['_CONN_RETURN_ROUTES_SCRIPT'].replace(
-        'STATE=/run/takwerx-relay-return-routes.ok', 'STATE=%s' % (tmp_path / 'ok')))
-    env = {'PATH': '%s:/usr/bin:/bin' % ipbin}
-    for _ in range(2):  # twice: idempotent
-        assert subprocess.run(['/bin/sh', str(script), 'up'], env=env).returncode == 0
-    adds = [l for l in log.read_text().splitlines() if l.startswith('-4 rule add')]
-    assert sorted(adds) == [
-        '-4 rule add fwmark 0x990000/0xff0000 lookup 5959 priority 5959',
-        '-4 rule add fwmark 0x990000/0xff0000 lookup main suppress_prefixlength 0 priority 5958',
-    ], 'each rule is added once, the second up adds nothing'
-    assert subprocess.run(['/bin/sh', str(script), 'down'], env=env).returncode == 0
-    assert (tmp_path / 'ip.log.rules').read_text().strip() == '', 'down removes both rules'
+def test_script_up_adds_the_suppress_rule_once_with_the_table_rule_and_down_removes_both(conf_ns, tmp_path):
+    box = _Run(conf_ns, tmp_path)
+    for _ in range(2):  # twice: idempotent (a wg-quick restart)
+        assert box.run('up').returncode == 0
+    lines = box.iprules.read_text().splitlines()
+    assert lines == [SUPPRESS_RULE, TABLE_RULE], 'each rule is added once, the second up adds nothing'
+    d = box.run('down')
+    assert d.returncode == 0
+    assert box.iprules.read_text().strip() == '', 'down removes both rules'
+    assert box.run('down').returncode == 0, 'a second down is quiet'
 
 
-def test_return_routes_live_says_older_when_the_suppress_rule_is_missing(tmp_path):
-    state = tmp_path / 'ok'
-    state.write_text('ok\n')
-
-    def run(cmd, **kw):
-        out = {'rule': 'from all fwmark 0x990000/0xff0000 lookup 5959', 'route': 'default dev wg0'}
-        return type('R', (), {'stdout': out['rule' if 'rule' in cmd else 'route'], 'returncode': 0})()
-
-    ns = _ns({'_conn_return_routes_live', '_CONN_RETURN_ROUTES_STATE'},
-             subprocess=type('S', (), {'run': staticmethod(run)}),
-             _sudo_wrap=lambda c: list(c), _CONN_WG_IF='wg0')
-    ns['_CONN_RETURN_ROUTES_STATE'] = str(state)
-    ok, why = ns['_conn_return_routes_live']()
-    assert ok is False and 'older' in why and 'Go Live' in why
+def test_script_up_sets_neither_policy_rule_when_a_mangle_rule_cannot_be_added(conf_ns, tmp_path):
+    box = _Run(conf_ns, tmp_path, refuse='--save-mark')
+    assert box.run('up').returncode == 0
+    assert box.iprules.read_text().strip() == '', 'no suppress rule without the table rule behind it'
 
 
-def _refresh(installed, install_ok=True, fresh=True, read_error=False):
-    calls = []
+def test_script_up_takes_back_both_rules_an_earlier_run_left_when_the_rules_are_not_all_in(conf_ns, tmp_path):
+    box = _Run(conf_ns, tmp_path)
+    assert box.run('up').returncode == 0 and 'suppress_prefixlength' in box.iprules.read_text()
+    box.env['FAKE_IPT_REFUSE'] = '--save-mark'
+    box.rules.write_text('')  # the mangle rules are gone (iptables flushed), the policy rules are not
+    assert box.run('up').returncode == 0
+    assert box.iprules.read_text().strip() == ''
 
-    def read(path):
-        if read_error:
-            raise OSError('denied')
-        return installed
-
-    ns = _ns({'_conn_refresh_return_routes', '_CONN_RETURN_ROUTES_PATH', '_CONN_RETURN_ROUTES_SCRIPT'},
-             _read_priv=read,
-             _conn_install_return_routes=lambda: (calls.append('install') or install_ok),
-             _run_priv_chain=lambda cmds, mode='and', **kw: calls.append(cmds[0]),
-             _conn_tunnel_fresh=lambda: fresh, _CONN_WG_IF='wg0')
-    r = ns['_conn_refresh_return_routes'](lambda m: calls.append('log'))
-    return r, calls, ns
-
-
-def test_refresh_does_nothing_when_the_box_already_has_the_current_script():
-    ns = _ns({'_CONN_RETURN_ROUTES_PATH', '_CONN_RETURN_ROUTES_SCRIPT'})
-    r, calls, _ = _refresh(ns['_CONN_RETURN_ROUTES_SCRIPT'])
-    assert r == (True, '') and calls == []
-
-
-def test_refresh_replaces_an_old_script_and_restarts_the_tunnel_once():
-    r, calls, _ = _refresh('#!/bin/sh\n# the 10.4 script\n')
-    assert r == (True, '')
-    assert calls == ['install', 'log', ['systemctl', 'restart', 'wg-quick@wg0']]
-
-
-def test_refresh_reports_a_tunnel_that_does_not_come_back_and_a_script_that_cannot_be_written():
-    r, calls, _ = _refresh('old', fresh=False)
-    assert r[0] is False and 'did not come back' in r[1]
-    r, calls, _ = _refresh('old', install_ok=False)
-    assert r[0] is False and calls == ['install'], 'no restart when the new script is not on the box'
-    r, calls, _ = _refresh('old', read_error=True)
-    assert r[0] is False and calls == []
-
-
-def test_a_box_that_already_has_return_routes_is_refreshed_not_skipped():
-    src = _grab({'_conn_move_box_to_return_routes'})
-    assert "return _conn_refresh_return_routes(log_fn)" in src

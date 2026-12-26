@@ -62,6 +62,7 @@ body{display:flex;flex-direction:row;min-height:100vh}
 .form-label{display:block;font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:6px}
 .btn-ghost{background:rgba(255,255,255,.05);color:var(--text-secondary);border:1px solid var(--border);padding:10px 18px;border-radius:8px;cursor:pointer;font-size:13px}
 .btn-danger{background:var(--red);color:#fff;border:none;padding:10px 18px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600}
+#full-uninstall-modal .btn:disabled{opacity:.4;cursor:not-allowed}
 </style>{% endblock %}
 {% block body_attrs %}{% endblock %}
 {% block content %}<main class="main">
@@ -79,6 +80,21 @@ What I expected:
 Console: v{{ version }}{% if _issue_platform %} · {{ _issue_platform }}{% endif %}
 {% endset %}
 {%- set report_issue_url = 'https://github.com/takwerx/infra-TAK/issues/new?' ~ {'template': 'bug_report.yml', 'version': 'v' ~ version, 'what': _issue_what|string}|urlencode %}
+{% if help_ask_visible %}
+{#- v10.6.0 S4 (ops #2557): Ask box. Rendered ONLY when HELP_ASK_VISIBLE is True in app.py (hidden until
+    every article is approved). Answers are reviewed articles, never generated text. Everything shown
+    is set with textContent, or is HTML the server already escaped (render_markdown). -#}
+<div class="help-card" id="help-ask-card">
+<div class="help-card-header" onclick="helpToggle(this)"><h2>Ask for help</h2><span class="help-card-toggle" style="transform:rotate(180deg)">&#9662;</span></div>
+<div class="help-card-body" style="display:block">
+<p>Type what is wrong. You get an answer from our reviewed help articles. Nothing here is written by a model, and nothing on this server is sent anywhere.</p>
+<div class="form-field"><label for="help-ask-q">Your question</label><input type="text" id="help-ask-q" maxlength="500" autocomplete="off" placeholder="For example: I cannot see the admin section in CloudTAK"></div>
+<button type="button" class="btn btn-primary" id="help-ask-go">Find an answer</button>
+<span id="help-ask-status" style="margin-left:12px;font-size:12px;color:var(--text-dim)"></span>
+<div id="help-ask-results" style="margin-top:14px"></div>
+<div id="help-ask-article" hidden style="margin-top:14px"></div>
+</div></div>
+{% endif %}
 <div class="help-card" id="report-issue-card">
 <div class="help-card-header" onclick="helpToggle(this)"><h2>Report an issue</h2><span class="help-card-toggle" style="transform:rotate(180deg)">&#9662;</span></div>
 <div class="help-card-body" style="display:block">
@@ -163,14 +179,16 @@ sudo systemctl restart takwerx-console</pre>
 <div class="modal" style="max-width:480px;max-height:90vh;overflow:hidden;display:flex;flex-direction:column">
 <div style="font-weight:600;margin-bottom:16px">Uninstall all deployed services</div>
 <p style="font-size:12px;color:var(--text-dim);margin-bottom:16px">This will remove TAK Server, Authentik, Caddy, TAK Portal, MediaMTX, Node-RED, CloudTAK, and Email Relay. The console and your password remain. You can redeploy from Marketplace afterward.</p>
-<div style="margin-bottom:12px"><label class="form-label" style="display:block;margin-bottom:4px;font-size:12px">Admin password</label><div style="position:relative;display:flex;align-items:center;gap:8px"><input class="form-input" id="full-uninstall-password" type="password" placeholder="Your console password" style="flex:1" oninput="fullUninstallPasswordInput()" onblur="fullUninstallValidatePassword()"><span id="full-uninstall-pw-check" style="display:none;color:var(--green);font-size:18px;flex-shrink:0" title="Password correct">&#10003;</span></div></div>
+<div style="margin-bottom:12px"><label class="form-label" style="display:block;margin-bottom:4px;font-size:12px">Console login password <span style="color:var(--text-dim)">(the one you use to sign in to this console, port 5001. Not the akadmin, webadmin or certificate password.)</span></label><div style="position:relative;display:flex;align-items:center;gap:8px"><input class="form-input" id="full-uninstall-password" type="password" placeholder="Your console login password" style="flex:1" oninput="fullUninstallPasswordInput()" onblur="fullUninstallValidatePassword()"><span id="full-uninstall-pw-check" style="display:none;color:var(--green);font-size:18px;flex-shrink:0" title="Password correct">&#10003;</span></div></div>
 <div style="margin-bottom:12px"><label class="form-label" style="display:block;margin-bottom:4px;font-size:12px">Type <strong>UNINSTALL</strong> to confirm</label><div style="position:relative;display:flex;align-items:center;gap:8px"><input class="form-input" id="full-uninstall-confirm" type="text" placeholder="UNINSTALL" autocomplete="off" style="flex:1" oninput="fullUninstallCheckFields()"><span id="full-uninstall-confirm-check" style="display:none;color:var(--green);font-size:18px;flex-shrink:0" title="UNINSTALL typed correctly">&#10003;</span></div></div>
 <div id="full-uninstall-msg" style="margin-bottom:8px;font-size:12px;color:var(--red);min-height:18px"></div>
 <div id="full-uninstall-progress" style="display:none;margin-bottom:12px;font-size:12px;color:var(--text-secondary)"></div>
+<div id="full-uninstall-result" role="status" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:8px;font-size:13px;font-weight:600"></div>
 <div id="full-uninstall-log" style="display:none;background:var(--bg-deep);border:1px solid var(--border);border-radius:8px;padding:12px;font-family:'JetBrains Mono',monospace;font-size:11px;max-height:200px;overflow-y:auto;margin-bottom:12px;white-space:pre-wrap;word-break:break-all"></div>
 <div style="display:flex;gap:8px;margin-top:8px">
 <button type="button" class="btn btn-ghost" id="full-uninstall-cancel" onclick="closeFullUninstallModal()">Cancel</button>
 <button type="button" class="btn btn-danger" id="full-uninstall-submit" onclick="doFullUninstall()">Uninstall all</button>
+<a class="btn btn-primary" id="full-uninstall-marketplace" href="/marketplace" style="display:none;text-decoration:none">Go to Marketplace</a>
 </div>
 </div>
 </div>
@@ -191,7 +209,13 @@ function fullUninstallPasswordInput(){var c=document.getElementById('full-uninst
 async function fullUninstallValidatePassword(){var p=document.getElementById('full-uninstall-password');var c=document.getElementById('full-uninstall-pw-check');if(!p||!c)return;if(!p.value.trim()){c.style.display='none';return;}try{var r=await fetch('/api/console/uninstall-all/validate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});var d=await r.json();c.style.display=d.valid?'inline':'none';}catch(e){c.style.display='none';}}
 function fullUninstallCheckFields(){var conf=document.getElementById('full-uninstall-confirm');var chk=document.getElementById('full-uninstall-confirm-check');if(chk)chk.style.display=conf&&conf.value.trim().toUpperCase()==='UNINSTALL'?'inline':'none';}
 var fullUninstallPollTimer=null;
-async function doFullUninstall(){var pw=document.getElementById('full-uninstall-password').value;var confirmVal=document.getElementById('full-uninstall-confirm').value.trim().toUpperCase();var msgEl=document.getElementById('full-uninstall-msg');var progressEl=document.getElementById('full-uninstall-progress');var logEl=document.getElementById('full-uninstall-log');var cancelBtn=document.getElementById('full-uninstall-cancel');var submitBtn=document.getElementById('full-uninstall-submit');msgEl.textContent='';if(!pw){msgEl.textContent='Enter your password';return;}if(confirmVal!=='UNINSTALL'){msgEl.textContent='Type UNINSTALL in the confirmation box to proceed';return;}progressEl.style.display='block';progressEl.textContent='Starting...';logEl.style.display='none';logEl.textContent='';cancelBtn.disabled=true;submitBtn.disabled=true;try{var r=await fetch('/api/console/uninstall-all',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw,confirm:confirmVal})});var d=await r.json();if(!d.success){msgEl.textContent=d.error||'Request failed';progressEl.style.display='none';cancelBtn.disabled=false;submitBtn.disabled=false;return;}logEl.style.display='block';function poll(){fetch('/api/console/uninstall-all/status').then(function(res){return res.json();}).then(function(s){if(s.log&&s.log.length){logEl.textContent=s.log.join('\n');logEl.scrollTop=logEl.scrollHeight;}if(s.running){progressEl.textContent='Uninstalling...';fullUninstallPollTimer=setTimeout(poll,1500);return;}if(s.done){progressEl.textContent=s.error?'Error: '+s.error:'Done. Reloading...';if(s.error)msgEl.textContent=s.error;cancelBtn.disabled=false;if(!s.error)setTimeout(function(){window.location.href='/console';},1500);}}).catch(function(){progressEl.textContent='Error polling';cancelBtn.disabled=false;submitBtn.disabled=false;});}poll();}catch(e){msgEl.textContent=e.message||'Request failed';progressEl.style.display='none';cancelBtn.disabled=false;submitBtn.disabled=false;}}
+function fullUninstallShowResult(kind,text){var el=document.getElementById('full-uninstall-result');if(!el)return;var good=kind==='ok';el.style.display='block';el.style.background=good?'rgba(34,197,94,0.12)':'rgba(239,68,68,0.12)';el.style.border='1px solid '+(good?'rgba(34,197,94,0.4)':'rgba(239,68,68,0.4)');el.style.color=good?'var(--green)':'var(--red)';el.textContent=text;}
+function fullUninstallSetBusy(busy){var ids=['full-uninstall-password','full-uninstall-confirm'];for(var k=0;k<ids.length;k++){var f=document.getElementById(ids[k]);if(f)f.disabled=busy;}}
+function fullUninstallFinishOk(){var pw=document.getElementById('full-uninstall-password');var cf=document.getElementById('full-uninstall-confirm');if(pw)pw.value='';if(cf)cf.value='';fullUninstallCheckFields();var pc=document.getElementById('full-uninstall-pw-check');if(pc)pc.style.display='none';fullUninstallSetBusy(true);document.getElementById('full-uninstall-progress').style.display='none';document.getElementById('full-uninstall-msg').textContent='';fullUninstallShowResult('ok','Done. All services are removed. The console remains. You can deploy again from the Marketplace.');document.getElementById('full-uninstall-submit').disabled=true;document.getElementById('full-uninstall-cancel').disabled=false;document.getElementById('full-uninstall-cancel').textContent='Close';document.getElementById('full-uninstall-marketplace').style.display='inline-block';}
+function fullUninstallFinishError(text){document.getElementById('full-uninstall-progress').style.display='none';fullUninstallSetBusy(false);fullUninstallShowResult('err',text);document.getElementById('full-uninstall-msg').textContent='';document.getElementById('full-uninstall-cancel').disabled=false;document.getElementById('full-uninstall-submit').disabled=false;}
+function fullUninstallLostContact(){document.getElementById('full-uninstall-progress').style.display='none';fullUninstallShowResult('err','Lost contact with the console. The uninstall may still be running. This is expected if you opened the console through its domain, because removing Caddy ends that connection. Open the console at the IP address of this server on port 5001 and look at the Marketplace.');document.getElementById('full-uninstall-cancel').disabled=false;/* the red button stays off: the run may still be going */}
+var fullUninstallPollFails=0;
+async function doFullUninstall(){var pw=document.getElementById('full-uninstall-password').value;var confirmVal=document.getElementById('full-uninstall-confirm').value.trim().toUpperCase();var msgEl=document.getElementById('full-uninstall-msg');var progressEl=document.getElementById('full-uninstall-progress');var logEl=document.getElementById('full-uninstall-log');var cancelBtn=document.getElementById('full-uninstall-cancel');var submitBtn=document.getElementById('full-uninstall-submit');var resultEl=document.getElementById('full-uninstall-result');if(submitBtn.disabled)return;msgEl.textContent='';if(resultEl)resultEl.style.display='none';if(!pw){msgEl.textContent='Enter your console login password (the one you use to sign in to this console)';return;}if(confirmVal!=='UNINSTALL'){msgEl.textContent='Type UNINSTALL in the confirmation box to proceed';return;}progressEl.style.display='block';progressEl.textContent='Starting...';logEl.style.display='none';logEl.textContent='';cancelBtn.disabled=true;submitBtn.disabled=true;fullUninstallPollFails=0;try{var r=await fetch('/api/console/uninstall-all',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw,confirm:confirmVal})});var d=await r.json();if(!d.success){msgEl.textContent=d.error||'Request failed';progressEl.style.display='none';cancelBtn.disabled=false;submitBtn.disabled=false;return;}fullUninstallSetBusy(true);logEl.style.display='block';function poll(){fetch('/api/console/uninstall-all/status').then(function(res){return res.json();}).then(function(s){fullUninstallPollFails=0;if(s.log&&s.log.length){logEl.textContent=s.log.join('\n');logEl.scrollTop=logEl.scrollHeight;}if(s.running){progressEl.textContent='Uninstalling...';fullUninstallPollTimer=setTimeout(poll,1500);return;}if(s.done){if(s.error){fullUninstallFinishError('The uninstall stopped with an error: '+s.error+'. Some services may still be installed. Read the log, then try again.');}else{fullUninstallFinishOk();}return;}fullUninstallFinishError('The console says no uninstall is running and none finished. It may have restarted. Check the Marketplace to see what is still installed.');}).catch(function(){fullUninstallPollFails++;if(fullUninstallPollFails<5){progressEl.textContent='Waiting for the console...';fullUninstallPollTimer=setTimeout(poll,2000);return;}fullUninstallLostContact();});}poll();}catch(e){msgEl.textContent=e.message||'Request failed';progressEl.style.display='none';cancelBtn.disabled=false;submitBtn.disabled=false;}}
 </script>
 <script>
 async function doResetPassword(){
@@ -339,4 +363,95 @@ async function doConsoleRollback(){
     if(d.running){runBtn.disabled=true;poll();}else{showReport(d);}
   }).catch(function(){});
 })();
-</script>{% endblock %}
+</script>
+{% if help_ask_visible %}<script>
+// v10.6.0 S4/S5 (ops #2557): Ask box. Server text is shown with textContent; article HTML is
+// already escaped by the server. The report link is built by the server and carries the
+// question and article ids only.
+(function(){
+  var qEl=document.getElementById('help-ask-q'),goBtn=document.getElementById('help-ask-go');
+  var statusEl=document.getElementById('help-ask-status'),resEl=document.getElementById('help-ask-results');
+  var artEl=document.getElementById('help-ask-article');
+  if(!goBtn)return;
+  var lastQ='';
+  function el(tag,text,attrs){var e=document.createElement(tag);if(text!=null)e.textContent=text;for(var k in (attrs||{}))e.setAttribute(k,attrs[k]);return e;}
+  function post(url,body){
+    return fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify(body)})
+      .then(function(r){return r.json().then(function(d){d._status=r.status;return d;});});
+  }
+  function reportLink(url,label){
+    var a=el('a',label,{href:url,target:'_blank',rel:'noopener noreferrer','class':'btn btn-primary'});
+    a.style.textDecoration='none';return a;
+  }
+  function ask(){
+    var q=(qEl.value||'').trim();
+    if(!q){statusEl.textContent='Type a question first.';return;}
+    lastQ=q;statusEl.textContent='Looking…';resEl.textContent='';artEl.hidden=true;artEl.textContent='';
+    post('/api/help/ask',{question:q}).then(function(d){
+      statusEl.textContent='';
+      if(d.error){statusEl.textContent=d.error;return;}
+      if(d.none){
+        resEl.appendChild(el('p','I have no answer for that in the help articles.'));
+        resEl.appendChild(el('p','You can report it, and a person will look. GitHub issues are public: check the text first. Do not put passwords or addresses in it.'));
+        if(d.ticket_url)resEl.appendChild(reportLink(d.ticket_url,'Report this question'));
+        return;
+      }
+      d.matches.forEach(function(m){
+        var b=el('button',m.title,{type:'button','class':'btn btn-ghost'});
+        b.style.cssText='display:block;margin:0 0 8px 0;text-align:left';
+        b.addEventListener('click',function(){openArticle(m.id);});
+        resEl.appendChild(b);
+      });
+    }).catch(function(){statusEl.textContent='Could not reach the console.';});
+  }
+  function openArticle(id){
+    artEl.hidden=false;artEl.textContent='Loading…';
+    fetch('/api/help/article/'+encodeURIComponent(id),{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
+      artEl.textContent='';
+      if(d.error){artEl.textContent=d.error;return;}
+      artEl.appendChild(el('h3',d.title));
+      var body=el('div');body.innerHTML=d.html;artEl.appendChild(body);   /* escaped by help_ask.render_markdown */
+      (d.checks||[]).forEach(function(c){artEl.appendChild(checkBox(c));});
+      var fb=el('div');fb.style.marginTop='14px';
+      fb.appendChild(el('strong','Did this help?'));
+      var yes=el('button','Yes',{type:'button','class':'btn btn-ghost'}),no=el('button','No',{type:'button','class':'btn btn-ghost'});
+      yes.style.marginLeft=no.style.marginLeft='8px';
+      function send(h){
+        post('/api/help/feedback',{question:lastQ,id:id,helped:h}).then(function(r){
+          fb.textContent='';
+          if(r.error){fb.textContent=r.error;return;}
+          if(h){fb.textContent='Good. Thank you.';return;}
+          fb.appendChild(el('p','Sorry. You can report it, and a person will look. GitHub issues are public: check the text first.'));
+          if(r.ticket_url)fb.appendChild(reportLink(r.ticket_url,'Report this question'));
+        }).catch(function(){fb.textContent='Could not reach the console.';});
+      }
+      yes.addEventListener('click',function(){send(true);});no.addEventListener('click',function(){send(false);});
+      fb.appendChild(yes);fb.appendChild(no);artEl.appendChild(fb);
+    }).catch(function(){artEl.textContent='Could not reach the console.';});
+  }
+  function checkBox(c){
+    var box=el('div');box.style.cssText='margin-top:14px;padding:12px;border:1px solid var(--border);border-radius:8px';
+    box.appendChild(el('strong','Check this server: '+c.title));
+    var inp=null;
+    if(c.input){
+      var lab=el('label',c.input_label||'Value');lab.style.display='block';lab.style.margin='8px 0 4px';box.appendChild(lab);
+      inp=el('input',null,{type:'text',maxlength:'64',autocomplete:'off'});box.appendChild(inp);
+    }
+    var run=el('button','Run check',{type:'button','class':'btn btn-ghost'});run.style.display='block';run.style.marginTop='8px';
+    var out=el('div');out.style.marginTop='8px';
+    run.addEventListener('click',function(){
+      out.textContent='Checking…';
+      post('/api/help/check/'+encodeURIComponent(c.id),{input:inp?inp.value.trim():''}).then(function(d){
+        out.textContent='';
+        if(d.error){out.textContent=d.error;return;}
+        out.appendChild(el('strong',{ok:'OK',problem:'Problem found',unknown:'Cannot tell'}[d.status]||'Cannot tell'));
+        (d.evidence||[]).forEach(function(l){out.appendChild(el('div',l));});
+      }).catch(function(){out.textContent='Could not reach the console.';});
+    });
+    box.appendChild(run);box.appendChild(out);return box;
+  }
+  goBtn.addEventListener('click',ask);
+  qEl.addEventListener('keydown',function(e){if(e.key==='Enter')ask();});
+})();
+</script>{% endif %}
+{% endblock %}

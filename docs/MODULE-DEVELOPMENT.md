@@ -603,11 +603,16 @@ module opens a public port:
    in `app.py` at that commit. Existing relays pick it up on their next console
    restart. Merge such a PR with a merge commit, not a squash, or the pin points
    at a commit that isn't on `dev`.
-3. In `docs/RELAY-SETUP.md`, add a row to the port table and a rule to the Cloud
-   Shell `ingress.json` block, and update the rule count stated under it.
-4. Add it to the README's **Ports → Tier 1** table and to the router table in
-   `docs/DDNS-SETUP.md`, marked as needed only when your module is deployed.
-5. For a TCP port, add a Connectivity → Verify probe in `_conn_verify_ports()`,
+3. In `docs/RELAY-SETUP.md`, add a row to the step 3 port table and a rule to the
+   Cloud Shell `wanted.json` block. The paste adds only missing rules, so existing
+   relays get the new rule when the operator runs it again.
+4. In `docs/PORTS.md`, add the port to the **Tier 1** table and to the relay, home
+   router and enterprise tables under **Firewall rules by setup**, with how it was
+   proved (or "not proven yet"). Add it to the router table in `docs/DDNS-SETUP.md`.
+   Mark each row as needed only when your module is deployed.
+5. Add a `Firewall:` line to the release notes: the port, what uses it, and who must
+   open it (the relay, the home router, or the cloud firewall).
+6. For a TCP port, add a Connectivity → Verify probe in `_conn_verify_ports()`,
    only when your module is deployed. Leave UDP out: a connectionless probe can't
    tell open from dropped.
 

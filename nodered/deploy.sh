@@ -159,9 +159,12 @@ echo "    Configurator: copied to /data/public/configurator.html"
 # Back up current flows + credentials from running container
 echo "==> Backing up current config from container"
 HAS_EXISTING=true
-_cp_outof /data/flows.json /tmp/flows_current.json || HAS_EXISTING=false
+# ops #2548 (Security): these /tmp copies are private (umask 077 in a subshell, chmod 600 after a docker cp).
+# flows_cred.json is encrypted with the Node-RED credentialSecret, but it is still kept mode 600.
+( umask 077; _cp_outof /data/flows.json /tmp/flows_current.json ) || HAS_EXISTING=false
 # Preserve encrypted credentials file (TLS cert data lives here, not in flows.json)
-_cp_outof /data/flows_cred.json /tmp/flows_cred_backup.json || true
+( umask 077; _cp_outof /data/flows_cred.json /tmp/flows_cred_backup.json ) || true
+chmod 600 /tmp/flows_current.json /tmp/flows_cred_backup.json 2>/dev/null || true
 
 # Configurator configs + TAK settings live in Node-RED context files (global + legacy flow tab).
 # We re-apply these after replacing flows.json so a hot reload cannot persist an empty global state.
@@ -175,6 +178,24 @@ NR_CTX_FLOW_CFG="/tmp/nr_ctx_flow_arcgis_cfg.json"
 PERSISTENT_CTX_BACKUP="/opt/tak/nodered-ctx-backup.json"
 PERSISTENT_CTX_READ="$PERSISTENT_CTX_BACKUP"
 rm -f "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG"
+# ops #2548 (Security): the global context holds the Skydio token id, token and viewer password.
+# Every host copy of it is mode 600 from the first byte (umask 077 for direct writes, chmod 600 after
+# a docker cp copy-out or a mv), the persistent snapshot is installed root-only 600, and all /tmp
+# copies are removed when the deploy ends, also on an early exit. No global umask: the bind-mounted
+# settings.js and flows.json must stay readable by the container user (uid 1000).
+_ctx_lock() {
+  local _f
+  for _f in "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG" /tmp/_nr_ctx_clean.json; do
+    [ -f "$_f" ] && chmod 600 "$_f" 2>/dev/null
+  done
+  return 0
+}
+_ctx_cleanup() {
+  rm -f "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG" /tmp/_nr_ctx_clean.json /tmp/_nr_ctx_normalize.log
+  # the ops #2610 temp copy of the persistent snapshot (root run); defined below, so guard the call
+  if declare -F _ctx_persist_done >/dev/null 2>&1; then _ctx_persist_done; fi
+}
+trap _ctx_cleanup EXIT
 _priv mkdir -p /opt/tak
 
 # ops #2610: the persistent snapshot sits in the TAK Server folder. Run as root, read it
@@ -184,10 +205,27 @@ _priv mkdir -p /opt/tak
 # file is read as before.
 _ctx_persist_fetch() {
   PERSISTENT_CTX_READ="$PERSISTENT_CTX_BACKUP"
-  if [ "$(id -u)" -ne 0 ] || [ ! -f "$_TKX_BROKER" ]; then
+  local _t _err _rc=0
+  if [ "$(id -u)" -ne 0 ]; then
+    # ops #2548 (Security): the snapshot is root-only 600 now (it holds the Skydio token). A console
+    # user that can read it (an old 644 file) reads it as before; otherwise read it through the
+    # broker (`cat`) into a private temp copy.
+    if [ -r "$PERSISTENT_CTX_BACKUP" ] || [ ! -e "$PERSISTENT_CTX_BACKUP" ]; then
+      return 0
+    fi
+    _t="$(mktemp /tmp/nr_ctx_persist.XXXXXX)"
+    if ( umask 077; _priv cat "$PERSISTENT_CTX_BACKUP" > "$_t" ) 2>/dev/null && [ -s "$_t" ]; then
+      chmod 600 "$_t"
+      PERSISTENT_CTX_READ="$_t"
+    else
+      rm -f "$_t"
+      PERSISTENT_CTX_READ=""
+    fi
     return 0
   fi
-  local _t _err _rc=0
+  if [ ! -f "$_TKX_BROKER" ]; then
+    return 0
+  fi
   _t="$(mktemp /tmp/nr_ctx_persist.XXXXXX)"
   _err="$(python3 -I "$_TKX_BROKER" tak-tree -- cat "$PERSISTENT_CTX_BACKUP" 2>&1 >"$_t")" || _rc=$?
   if [ "$_rc" -ne 0 ]; then
@@ -198,8 +236,9 @@ _ctx_persist_fetch() {
     fi
     return 0
   fi
-  # the container user (UID 1000) reads the restored file: same mode as the snapshot write (644)
-  chmod 644 "$_t"
+  # ops #2548 (Security): the snapshot holds the Skydio token. mktemp makes it 600 and root reads it
+  # (the cp below), so keep it 600; the container only ever sees the copy that is pushed in.
+  chmod 600 "$_t"
   PERSISTENT_CTX_READ="$_t"
   return 0
 }
@@ -214,11 +253,13 @@ _ctx_persist_done() {
 # Try Node-RED REST API first (live in-memory context — works for both memory and filesystem storage)
 NR_API_CTX=$(docker exec "$CONTAINER" curl -sf --max-time 8 http://localhost:1880/context/global 2>/dev/null || echo "")
 if [ -n "$NR_API_CTX" ] && [ "$NR_API_CTX" != "{}" ] && [ "$NR_API_CTX" != "null" ]; then
-  echo "$NR_API_CTX" > "$NR_CTX_GLOBAL"
+  ( umask 077; echo "$NR_API_CTX" > "$NR_CTX_GLOBAL" )
+  _ctx_lock
   echo "    Context backup: REST API (live) — $(wc -c < "$NR_CTX_GLOBAL" | tr -d ' ') bytes"
 else
   # Fall back to file copy (localfilesystem storage)
-  _cp_outof /data/context/global/global.json "$NR_CTX_GLOBAL" || true
+  ( umask 077; _cp_outof /data/context/global/global.json "$NR_CTX_GLOBAL" ) || true
+  _ctx_lock
   if [ -f "$NR_CTX_GLOBAL" ]; then
     echo "    Context backup: file — $(wc -c < "$NR_CTX_GLOBAL" | tr -d ' ') bytes"
   else
@@ -242,11 +283,13 @@ fi
 # stderr is intentionally NOT swallowed — if the script crashes, we want to know.
 if [ -f "$NR_CTX_GLOBAL" ]; then
   if python3 - "$NR_CTX_GLOBAL" > /tmp/_nr_ctx_normalize.log 2>&1 << 'PYEOF'
-import json, sys
+import json, os, sys
+os.umask(0o077)
 EXPECTED = {
     'arcgis_configs': 'array',
     'tc_configs':     'array',
     'pp_configs':     'array',
+    'skydio_configs': 'array',
     'tak_settings':   'object',
     'ipaws_config':   'object',
 }
@@ -296,8 +339,13 @@ for k, exp in EXPECTED.items():
     if k not in clean:
         clean[k] = [] if exp == 'array' else {}
         warnings.append(f'  INITIALIZED {k}: missing -> {"[]" if exp=="array" else "{}"}')
+try:
+    os.unlink('/tmp/_nr_ctx_clean.json')
+except OSError:
+    pass
 with open('/tmp/_nr_ctx_clean.json', 'w') as f:
     json.dump(clean, f)
+os.chmod('/tmp/_nr_ctx_clean.json', 0o600)
 if warnings:
     print('Normalize warnings:')
     for w in warnings: print(w)
@@ -310,6 +358,7 @@ PYEOF
       | sed 's/^/    /' || true
     if [ -f /tmp/_nr_ctx_clean.json ]; then
       mv /tmp/_nr_ctx_clean.json "$NR_CTX_GLOBAL"
+      _ctx_lock
       echo "    Context backup: normalized successfully"
     else
       echo "    WARNING: normalize python ran but produced no output file — keeping raw API response"
@@ -321,7 +370,8 @@ PYEOF
   fi
   rm -f /tmp/_nr_ctx_normalize.log
 fi
-_cp_outof /data/context/flow/flow_arcgis_cfg.json "$NR_CTX_FLOW_CFG" || true
+( umask 077; _cp_outof /data/context/flow/flow_arcgis_cfg.json "$NR_CTX_FLOW_CFG" ) || true
+_ctx_lock
 
 # ── SAFETY GATE ──────────────────────────────────────────────────────────────
 # Validate the backup has meaningful content: at least one config key as an
@@ -353,7 +403,7 @@ def unwrap(v):
             except: return inner
         return inner
     return v
-keys = ['arcgis_configs','tak_settings','tc_configs','pp_configs','ipaws_config']
+keys = ['arcgis_configs','tak_settings','tc_configs','pp_configs','skydio_configs','ipaws_config']
 for k in keys:
     v = unwrap(d.get(k))
     if v is None:
@@ -389,7 +439,7 @@ def unwrap(v):
             except: return inner
         return inner
     return v
-keys = ['arcgis_configs','tak_settings','tc_configs','pp_configs','ipaws_config']
+keys = ['arcgis_configs','tak_settings','tc_configs','pp_configs','skydio_configs','ipaws_config']
 parts = []
 for k in keys:
     v = unwrap(d.get(k))
@@ -413,7 +463,11 @@ PYEOF
 # configs" — the bug that wiped Joe's Red Flag. Persistent (/opt/tak) is NOT in the
 # union (it is the stale source); it stays a last-resort fallback in the gate below.
 # (v0.9.50 — see CLAUDE.md "Node-RED config persistence is SACRED")
-_cp_outof /data/config-backups/latest.json /tmp/_nr_latest.json || rm -f /tmp/_nr_latest.json
+# ops #2548: latest.json can hold the Skydio token and viewer password. Remove any old file first
+# (no symlink race on the fixed name), create the copy under umask 077, then force mode 600.
+rm -f /tmp/_nr_latest.json
+( umask 077; _cp_outof /data/config-backups/latest.json /tmp/_nr_latest.json ) || rm -f /tmp/_nr_latest.json
+[ -f /tmp/_nr_latest.json ] && chmod 600 /tmp/_nr_latest.json
 if [ -f "$NR_CTX_GLOBAL" ] || [ -f /tmp/_nr_latest.json ]; then
   if python3 - "$NR_CTX_GLOBAL" /tmp/_nr_latest.json > /tmp/_nr_union.log 2>&1 <<'PYEOF'
 import json, sys, os
@@ -439,7 +493,7 @@ live = load(live_f); latest = load(latest_f)
 if not live and not latest: sys.exit(0)
 # Start from live so non-config keys (_subscribed, _lastPoll_*, caches) are preserved.
 merged = dict(live) if live else dict(latest)
-for k in ('arcgis_configs','tc_configs','pp_configs'):
+for k in ('arcgis_configs','tc_configs','pp_configs','skydio_configs'):
     out = []; seen = set()
     for src in (live, latest):              # live wins on name conflict; union of names
         lst = uw(src.get(k))
@@ -458,7 +512,7 @@ for k in ('tak_settings','ipaws_config'):
         if isinstance(v, dict) and v: chosen = v; break
     merged[k] = chosen if chosen is not None else (uw(merged.get(k)) if isinstance(uw(merged.get(k)), dict) else {})
 json.dump(merged, open(live_f, 'w'))
-print('UNION restored set: ' + ', '.join('%s=%d' % (k, len(merged.get(k, []))) for k in ('arcgis_configs','tc_configs','pp_configs')))
+print('UNION restored set: ' + ', '.join('%s=%d' % (k, len(merged.get(k, []))) for k in ('arcgis_configs','tc_configs','pp_configs','skydio_configs')))
 PYEOF
   then
     grep -E 'UNION' /tmp/_nr_union.log 2>/dev/null | sed 's/^/    /' || true
@@ -469,10 +523,13 @@ PYEOF
 fi
 rm -f /tmp/_nr_latest.json
 
+_ctx_lock
 echo "    Context keys (live):  $(_ctx_summary "$NR_CTX_GLOBAL")"
 if _ctx_is_valid "$NR_CTX_GLOBAL"; then
-  # Good live backup — also update the persistent snapshot for next time
-  _priv install -m 644 "$NR_CTX_GLOBAL" "$PERSISTENT_CTX_BACKUP"
+  # Good live backup — also update the persistent snapshot for next time.
+  # ops #2548 (Security): root-only 600, not 644 (it holds the Skydio token and viewer password).
+  # `install -m` also corrects an older 644 snapshot on update.
+  _priv install -m 600 "$NR_CTX_GLOBAL" "$PERSISTENT_CTX_BACKUP"
   echo "    Persistent snapshot updated: $PERSISTENT_CTX_BACKUP"
 elif _ctx_persist_fetch && _ctx_is_valid "$PERSISTENT_CTX_READ"; then
   echo "    WARNING: live context has no saved configs — falling back to persistent snapshot"
@@ -481,7 +538,8 @@ elif _ctx_persist_fetch && _ctx_is_valid "$PERSISTENT_CTX_READ"; then
   # the shim, the broker denies /tmp/nr_ctx_global.json, and set -e killed the WHOLE deploy
   # (nuc, exit 126: fresh container left with no flows and no restore). This branch only
   # runs on volume-wipe redeploys, which is why root boxes never surfaced it.
-  "$_TKX_REALCP" "$PERSISTENT_CTX_READ" "$NR_CTX_GLOBAL"
+  ( umask 077; "$_TKX_REALCP" "$PERSISTENT_CTX_READ" "$NR_CTX_GLOBAL" )
+  _ctx_lock
   _ctx_persist_done
 else
   _ctx_persist_done
@@ -514,7 +572,7 @@ def unwrap(v):
         try: return json.loads(v)
         except: return v
     return v
-for k in ('arcgis_configs','tc_configs','pp_configs'):
+for k in ('arcgis_configs','tc_configs','pp_configs','skydio_configs'):
     v = unwrap(d.get(k))
     if isinstance(v, list) and len(v) > 0:
         print('no'); sys.exit(0)
@@ -847,8 +905,9 @@ done
 # topology (compose adds the host-gateway mapping). Cloud boxes work either way.
 if [ -f "$CERT_HOST_DIR/admin.pem" ] || [ -f "$CERT_HOST_DIR/nodered.pem" ]; then
   if [ ! -f "$NR_CTX_GLOBAL" ]; then
-    echo '{}' > "$NR_CTX_GLOBAL"
+    ( umask 077; echo '{}' > "$NR_CTX_GLOBAL" )
   fi
+  _ctx_lock
   python3 - "$NR_CTX_GLOBAL" "host.docker.internal" <<'PYEOF' || echo "    serverUrl seed: FAILED (non-fatal)"
 import json, sys
 f, ip = sys.argv[1], sys.argv[2]
@@ -955,6 +1014,26 @@ PYEOF
   else
     echo "    settings.js: crypto + url in functionGlobalContext already present OK"
   fi
+  # Ensure the ws (websocket) module is exposed to function nodes. The Skydio feed opens one
+  # wss:// connection per drone and a function node cannot call require() itself. Node-RED
+  # bundles ws; the guarded require keeps settings.js loading on an image that does not, and
+  # the Skydio feed then reports "ws module not available" instead of Node-RED failing to start.
+  if ! grep -q 'nodeWs' "$NR_SETTINGS_HOST" 2>/dev/null; then
+    python3 - "$NR_SETTINGS_HOST" << 'PYEOF' 2>/dev/null || true
+import sys, re
+f = sys.argv[1]
+src = open(f).read()
+ins = ('\n    nodeWs: (function(){ try { return require("ws"); } catch(e) {'
+       ' try { return require("/usr/src/node-red/node_modules/ws"); } catch(e2) { return null; } } })(),')
+src2 = re.sub(r'(functionGlobalContext\s*:\s*\{)', lambda m: m.group(1) + ins, src, count=1)
+if src2 != src:
+    open(f, 'w').write(src2)
+    print('    nodeWs added to functionGlobalContext')
+PYEOF
+    echo "    settings.js: ws in functionGlobalContext OK"
+  else
+    echo "    settings.js: ws in functionGlobalContext already present OK"
+  fi
   # Ensure fs is exposed to function nodes (patch host file directly — it's volume-mounted)
   if ! grep -q 'fs: require' "$NR_SETTINGS_HOST" 2>/dev/null && ! grep -q 'fs:require' "$NR_SETTINGS_HOST" 2>/dev/null; then
     python3 - "$NR_SETTINGS_HOST" << 'PYEOF' 2>/dev/null || true
@@ -1028,7 +1107,7 @@ def count(v):
 old = load(sys.argv[1])
 new = load(sys.argv[2])
 shrunk = []
-for k in ('arcgis_configs','tc_configs','pp_configs','tak_settings','ipaws_config'):
+for k in ('arcgis_configs','tc_configs','pp_configs','skydio_configs','tak_settings','ipaws_config'):
     o, n = count(old.get(k)), count(new.get(k))
     if o > 0 and n == 0:
         shrunk.append(f'{k}: {o} -> 0')
@@ -1043,7 +1122,8 @@ PYEOF
     rm -f "$EXISTING_CTX"
   else
     docker exec "$CONTAINER" sh -c "cat > /data/context/global/global.json" < "$NR_CTX_GLOBAL" 2>/dev/null \
-      || docker cp "$NR_CTX_GLOBAL" "$CONTAINER:/data/context/global/global.json"
+      || { docker cp "$NR_CTX_GLOBAL" "$CONTAINER:/data/context/global/global.json" \
+           && docker exec --user root "$CONTAINER" chown 1000:1000 /data/context/global/global.json; }
     echo "    Context file: written to /data/context/global/global.json"
     rm -f "$EXISTING_CTX"
   fi
@@ -1051,7 +1131,8 @@ PYEOF
 fi
 if [ -f "$NR_CTX_FLOW_CFG" ]; then
   docker exec "$CONTAINER" sh -c "cat > /data/context/flow/flow_arcgis_cfg.json" < "$NR_CTX_FLOW_CFG" 2>/dev/null \
-    || docker cp "$NR_CTX_FLOW_CFG" "$CONTAINER:/data/context/flow/flow_arcgis_cfg.json"
+    || { docker cp "$NR_CTX_FLOW_CFG" "$CONTAINER:/data/context/flow/flow_arcgis_cfg.json" \
+         && docker exec --user root "$CONTAINER" chown 1000:1000 /data/context/flow/flow_arcgis_cfg.json; }
   echo "    Context file: restored flow tab (legacy)"
 fi
 
@@ -1183,7 +1264,11 @@ if [ "$NR_READY" = "true" ] && [ -f "$NR_CTX_GLOBAL" ]; then
   # Copy the host backup to a temp path the container owns (Node-RED never writes here).
   # Then use -d @path inside the container — avoids all stdin/bash redirection issues.
   # v10.1.6: exec-pipe transport (RO-cert boxes fail docker-cp-into-running-container).
-  _cp_into "$NR_CTX_GLOBAL" /tmp/ctx_deploy_restore.json
+  # ops #2548 (Security): the file holds the Skydio token and viewer password, so it is mode 600
+  # inside the container too. Pipe it in as the node-red user (never docker cp: that makes a
+  # root-owned 600 file the in-container curl, also node-red, could not read). rm first so a
+  # leftover file of another owner cannot block the write.
+  docker exec -i "$CONTAINER" sh -c 'umask 077; rm -f /tmp/ctx_deploy_restore.json; cat > /tmp/ctx_deploy_restore.json' < "$NR_CTX_GLOBAL"
   _RESTORE_RESP=$(docker exec "$CONTAINER" curl -sf --max-time 15 \
     -X POST http://localhost:1880/config/deploy-restore \
     -H 'Content-Type: application/json' \
@@ -1218,7 +1303,7 @@ if [ "$NR_READY" = "true" ]; then
   cat > /tmp/_nr_write_latest.js <<'JSEOF'
 var fs = require('fs');
 var http = require('http');
-var KEYS = ['arcgis_configs', 'tc_configs', 'pp_configs'];
+var KEYS = ['arcgis_configs', 'tc_configs', 'pp_configs', 'skydio_configs'];
 function uw(v){ if (v && typeof v === 'object' && !Array.isArray(v) && ('msg' in v)) { var m = v.msg; if (typeof m === 'string') { try { return JSON.parse(m); } catch(e) { return m; } } return m; } if (typeof v === 'string') { try { return JSON.parse(v); } catch(e) { return v; } } return v; }
 http.get('http://localhost:1880/context/global', function(r){
   var b = ''; r.on('data', function(c){ b += c; });
@@ -1232,7 +1317,8 @@ http.get('http://localhost:1880/context/global', function(r){
         tc_configs:     uw(d.tc_configs)     || [],
         tak_settings:   uw(d.tak_settings)   || {},
         ipaws_config:   uw(d.ipaws_config)   || {},
-        pp_configs:     uw(d.pp_configs)     || []
+        pp_configs:     uw(d.pp_configs)     || [],
+        skydio_configs: uw(d.skydio_configs) || []
       };
       KEYS.forEach(function(k){ if (!Array.isArray(snap[k])) snap[k] = []; });
       if (typeof snap.tak_settings !== 'object' || Array.isArray(snap.tak_settings) || !snap.tak_settings) snap.tak_settings = {};
@@ -1261,9 +1347,11 @@ http.get('http://localhost:1880/context/global', function(r){
       }
       fs.mkdirSync('/data/config-backups', { recursive: true });
       try { fs.unlinkSync('/data/config-backups/latest.json'); } catch(e) {}
-      fs.writeFileSync('/data/config-backups/latest.json', JSON.stringify(snap, null, 2));
+      // Mode 600: a Skydio feed keeps its API token in this file.
+      fs.writeFileSync('/data/config-backups/latest.json', JSON.stringify(snap, null, 2), { mode: 0o600 });
+      try { fs.chmodSync('/data/config-backups/latest.json', 0o600); } catch(e) {}
       console.log('Backup: wrote /data/config-backups/latest.json [' + mode + '] arcgis=' +
-        snap.arcgis_configs.length + ' tc=' + snap.tc_configs.length + ' pp=' + snap.pp_configs.length);
+        snap.arcgis_configs.length + ' tc=' + snap.tc_configs.length + ' pp=' + snap.pp_configs.length + ' skydio=' + snap.skydio_configs.length);
     } catch(e) {
       console.log('Backup: latest.json write SKIPPED: ' + e.message);
     }

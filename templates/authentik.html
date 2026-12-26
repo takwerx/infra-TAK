@@ -113,10 +113,7 @@
 {% include '_hands_off_card.html' %}
 {% endif %}
 
-{% if deploying %}
-<div class="section-title">Deployment Log</div>
-<div class="deploy-log" id="deploy-log">Waiting for deployment to start...</div>
-{% elif deploy_error %}
+{% macro deploy_failed() %}
 <div class="section-title">Deployment Failed</div>
 <div style="background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.3);border-radius:12px;padding:24px;margin-bottom:24px;text-align:center">
 <div style="font-family:'JetBrains Mono',monospace;font-size:14px;color:var(--red);margin-bottom:16px">✗ Authentik deployment failed</div>
@@ -124,6 +121,12 @@
 <a href="/api/authentik/error-log" class="cert-btn cert-btn-secondary" style="text-decoration:none;display:inline-block">⬇ Download Error Log</a>
 {% endif %}
 </div>
+{% endmacro %}
+{% if deploying %}
+<div class="section-title">Deployment Log</div>
+<div class="deploy-log" id="deploy-log">Waiting for deployment to start...</div>
+{% elif deploy_error and ak.installed %}
+{{ deploy_failed() }}
 {% elif ak.installed and ak.running %}
 <div class="section-title">Access</div>
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">
@@ -244,6 +247,8 @@
   <div class="deploy-log" id="deploy-log" data-authentik-url="{{ authentik_base_url }}">Waiting...</div>
 </div>
 {% else %}
+{# Nothing installed: the failure, and the form to deploy again (its target settings with it). #}
+{% if deploy_error %}{{ deploy_failed() }}{% endif %}
 <div class="section-title" data-collapse="about-authentik" data-collapsed="1">About Authentik</div>
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">
 <div style="font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--text-secondary);line-height:1.8">
