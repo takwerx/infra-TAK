@@ -97,6 +97,7 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-01 on the Rocky 9.9 host with firewalld running: `firewall-cmd --reload` leaves a chain that DOCKER-USER jumps to, and the jumps, in place.
 - ✅ verified 2026-12-01 on both: iptables rules are gone after a reboot, and Docker has published its ports before a unit ordered `After=docker.service` runs. The port guard unit ran 3 to 4 s after Docker became active.
 - ✅ verified 2026-12-01 on the Ubuntu 22.04 host: Docker published the Authentik LDAP ports 389 and 636 on IPv4 and on `[::]`, and 9090, 1880 and 8765 on IPv4 only.
+- ✅ verified Dec 16, 2026 on fi-20261216-065912 (Ubuntu 22.04, behind a relay): Docker publishes a port with a DNAT rule in the `nat` table, after the `mangle` PREROUTING chain. The relay CONNMARK (0x990000) is set on the packet before the DNAT. The reply to the container leaves with that mark. Policy rule `fwmark 0x990000/0xff0000 lookup 5959` sends it out `wg0`, and FORWARD drops it. Rule `ip rule add fwmark 0x990000/0xff0000 lookup main suppress_prefixlength 0 priority 5958` sends marked replies by the connected routes (the Docker bridge) and leaves only the default route to table 5959. Traccar 5027 got a Teltonika ack after the rule, and none before it.
 
 ## Docker: a container that calls the host's own address goes through INPUT, not FORWARD (ops #2497, found in ops #2227)
 
@@ -312,6 +313,24 @@ Official: none found. This comes from one box (Rocky-9-EC2-Base-9.9-20261112.0, 
 - ✅ verified 2026-12-14 on the same box: module 1.2 (the same read, execute and entrypoint rules on `admin_home_t`, installed by hand) starts the console under Enforcing with 0 AVCs, https 200 and `NRestarts=0`. The console runs as `unconfined_service_t`. `gunicorn` keeps the label `admin_home_t`.
 - A `chcon -t bin_t` on `gunicorn` also works, but pip or a venv rebuild makes new files with the label of `/root` again. So the fix is a policy rule, not a relabel.
 - Assumed, not tested: an older Rocky 9.x policy let this pass.
+
+## Skydio: live telemetry and live video (ops #2548)
+
+**Source (official, read Mon Dec 21, 2026):** `https://apidocs.skydio.com/reference/live-telemetry.md`, `.../rtsp-streaming.md`, `.../authentication.md`, `.../vehicles_get_v0_vehicles.md`. REST is `https://api.skydio.com/api/v0/...` with the raw token in the `Authorization` header. Live Telemetry is a websocket at `wss://stream.skydio.com/data/<serial>`. Live video is `rtsps://<token id>:<token secret>@stream.skydio.com:322/<serial>/<color|thermal>` with digest auth.
+
+- Our design: the Node-RED Skydio feed turns telemetry into CoT. For video, the CoT carries `rtsp://<viewer>:<pass>@<stream name>:8554/skydio_<serial>_<color|thermal>`. The standalone MediaMTX answers that name with one regex path that pulls the real Skydio link on demand. The console card writes and removes that marked block in `mediamtx.yml` (`/api/mediamtx/skydio-video`). The Skydio token is in that file in plain text, so the file is mode 640 (owner `mediamtx`, group `takwerx`); the card never returns the token or the viewer password.
+- ✅ verified Dec 2026 (commit 574a5070) on test12 (Ubuntu) and nuc (Rocky 9, behind a relay): the card turns the block on, off and on again with no change; rollback then update keeps it; the web editor saves and re-reads it; the token does not appear in logs, API answers or the page; with the relay, the video host in the CoT is the relay name; a fake token gets HTTP 401 from Skydio.
+- ✅ verified Wed Dec 23, 2026 (commit 574a5070) on two fresh Ubuntu 22.04 home boxes with no domain, one x86 (nuc13-c) and one ARM (minirs1), each with the console, MediaMTX and Node-RED 4.1.18-22 just installed:
+  - MediaMTX not installed: the card state says `installed: false`; turning it on or off gives HTTP 409 "MediaMTX is not installed on this box" and no `mediamtx.yml` is made.
+  - Card on gives `changed` with 5 Skydio lines; on again gives `unchanged` with the same checksum; off gives `changed` and the file has the exact checksum it had before the card; off again gives `unchanged`. The mode stays 640 and the YAML parses.
+  - Viewer over the box's LAN address: a wrong password, no login and a stream name outside `skydio_*` are refused (401 or 404); the right viewer reaches the Skydio pull and Skydio answers 401 for the fake token (the client sees 400 after the 15 s start timeout). Requests from the box itself (127.0.0.1) skip the login by design.
+  - The token secret, the viewer password and the token id are not in the console journal, the MediaMTX journal or `settings.json`.
+  - Reboot with the card on: MediaMTX, the console and Node-RED come back, `mediamtx.yml` is byte for byte the same, `nodeWs` is still in `settings.js`.
+  - Node-RED uninstall with the card on removes the Skydio block (the answer lists "MediaMTX: Skydio video is off in MediaMTX") and the file returns to its pre-card checksum; the MediaMTX uninstall afterwards removes the config, and none of the three test strings is left on disk.
+  - The `ws` module resolves in the container (ws 7.5.13, Node 22.23.5) on x86 and on arm64.
+- ✅ verified Wed Dec 23, 2026 on the x86 box: an older Node-RED image (`nodered/node-red:4.0`, Node-RED 4.0.9, Node 20.19.0, ws 7.5.10) with no `nodeWs` in `settings.js`: `nodered/deploy.sh --no-pull` adds `nodeWs`, the container stays healthy, answers HTTP 200 on 1880 and logs no error.
+- **Assumed, not seen (no Skydio drone or real token was available):** that a live stream plays through MediaMTX with the on-demand regex path; the websocket authentication header name; the shape of `media_files` and `marker_details`; the trajectory and battery formats; how ATAK draws the `<sensor>` element. Replace each line here with a `verified` line after a test with a real token.
+- Not verified: a drone on a relay-only network with the real Skydio cloud; the websocket connection cap per token.
 
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 

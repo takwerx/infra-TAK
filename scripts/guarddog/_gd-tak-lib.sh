@@ -175,7 +175,7 @@ gd_boot_start_deferred() {
 # `nc -z host port` exited 127 on every call there — a false "port down" that drove
 # an endless LDAP-recreate loop on Rocky. bash /dev/tcp is a builtin, identical on
 # Ubuntu / RHEL / ARM. Usage: gd_tcp_up 127.0.0.1 389  -> rc 0 if accepting connects.
-gd_tcp_up() { timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+gd_tcp_up() { timeout 4 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$1" "$2" 2>/dev/null; }   # ops #2255: host and port are arguments, not command text (a host comes from settings)
 
 # v10.1.55 (W5): does the Authentik LDAP outpost actually RESOLVE GROUPS?
 #
@@ -728,6 +728,84 @@ gd_hands_off() {
   return 1
 }
 
+# ops #2273 (public #1104): a starved CPU is no time to start more processes. Every docker CLI
+# call costs 40-77% of a core, and a guard that runs while the run queue is 60-100 on 8 CPUs only
+# adds to the queue it is trying to report on. gd_cpu_starved says "yes" when the CPU is
+# saturated; gd_backoff_skip lets a NON-CRITICAL per-minute check skip its run, then runs it
+# anyway on every (GD_BACKOFF_MAX_SKIPS+1)-th minute so a service that is really down is still
+# found. Critical self-heal guards (TAK Server process, 8089, OOM, disk) do not call it.
+# Starved = PSI "some avg60" >= 50 (the Authentik guard's rule); no PSI (RHEL 9 default kernels,
+# containers) -> load average >= 3 x CPUs. Sets GD_CPU_DESC either way. Numbers are digits only.
+gd_cpu_starved() {
+  local psi="${GD_PSI_CPU_FILE:-/proc/pressure/cpu}" some ncpu load
+  some=$(awk '/^some/ { for (i = 2; i <= NF; i++) if ($i ~ /^avg60=/) { sub("avg60=", "", $i); print int($i) } }' "$psi" 2>/dev/null | head -n 1 | tr -cd '0-9')
+  if [ -n "$some" ]; then
+    GD_CPU_DESC="CPU pressure ${some}% (avg60)"
+    [ "$some" -ge "${GD_CPU_PSI_LIMIT:-50}" ]
+    return
+  fi
+  ncpu="${GD_NCPU:-$(nproc 2>/dev/null)}"
+  ncpu="$(printf '%s' "$ncpu" | tr -cd '0-9')"
+  [ -n "$ncpu" ] && [ "$ncpu" -ge 1 ] 2>/dev/null || ncpu=1
+  load=$(awk '{ print int($1) }' "${GD_LOADAVG_FILE:-/proc/loadavg}" 2>/dev/null | head -n 1 | tr -cd '0-9')
+  load="${load:-0}"
+  GD_CPU_DESC="load average ${load} on ${ncpu} CPUs"
+  [ "$load" -ge $(( ncpu * 3 )) ]
+}
+
+# gd_backoff_skip NAME -> return 0 = "skip this run". The caller exits 0 and leaves its failure
+# count alone. The skip count is per NAME in the guard state dir; a calm CPU clears it.
+gd_backoff_skip() {
+  local name="${1//[^A-Za-z0-9_-]/}" dir="${GD_BACKOFF_DIR:-/var/lib/takguard}"
+  local max="${GD_BACKOFF_MAX_SKIPS:-4}" f n
+  [ -n "$name" ] || return 1
+  f="$dir/backoff-$name.count"
+  if ! gd_cpu_starved; then
+    rm -f "$f" 2>/dev/null
+    return 1
+  fi
+  n="$(head -c 8 "$f" 2>/dev/null | tr -cd '0-9')"
+  n="${n:-0}"
+  if [ "$n" -ge "$max" ] 2>/dev/null; then
+    rm -f "$f" 2>/dev/null
+    return 1                                 # the capped run: do the check this minute
+  fi
+  mkdir -p "$dir" 2>/dev/null
+  # If the count cannot be kept the cap cannot work: run the check rather than skip for ever.
+  echo $(( n + 1 )) > "$f" 2>/dev/null || return 1
+  if [ "$n" -eq 0 ]; then                    # one log line per streak, not one per minute
+    mkdir -p /var/log/takguard 2>/dev/null
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') | backoff | ${name}: skipping this check while the CPU is starved (${GD_CPU_DESC}); it runs again at least every $(( max + 1 )) minutes" >> /var/log/takguard/restarts.log 2>/dev/null
+  fi
+  return 0
+}
+
+# ops #2276 (public #1108): the operator's maintenance mode, with an END TIME. The console writes
+# the end time (epoch seconds) to /var/lib/takguard/maintenance. While now < end time, Guard Dog
+# changes nothing and sends no mail. Every acting watcher has the same check inline at the top of
+# the script (no lib needed there). A watcher that is already running calls this function right
+# before each restart, start or repair, so a run that began before the operator pressed the switch
+# stops before its next change:
+#     gd_maintenance tak-cloudtak-watch && exit 0
+# Same rules as the inline check and as modules/guarddog_maintenance.py (a test keeps all three in
+# step): one number, 10 digits at most, in the future, no more than 73 hours ahead. Anything else
+# (no file, empty, text, a past time, a far-future time) returns 1: act as before.
+gd_maintenance() {
+  local f=/var/lib/takguard/maintenance name="${1:-guarddog}" until now seen
+  [ -f "$f" ] || return 1
+  until="$(head -c 12 "$f" 2>/dev/null | tr -cd '0-9')"
+  [ -n "$until" ] && [ "${#until}" -le 10 ] || return 1
+  now="$(date +%s)"
+  [ "$now" -lt "$until" ] 2>/dev/null || return 1
+  [ "$until" -le $(( now + 262800 )) ] 2>/dev/null || return 1
+  seen="/var/lib/takguard/maintenance.${name//[^a-z0-9-]/}.logged"
+  if [ "$(cat "$seen" 2>/dev/null)" != "$until" ]; then
+    echo "$(date): ${name}: stand-down — maintenance mode is on (until $(date -d "@$until" 2>/dev/null || echo "$until"))" >> /var/log/takguard/restarts.log 2>/dev/null
+    echo "$until" > "$seen" 2>/dev/null
+  fi
+  return 0
+}
+
 # ops #2385: restart-loop episodes. A watcher that restarts a module over and over said nothing
 # new after the first mail: a TAK Portal sat in a restart loop for 46 hours. The watcher
 # appends one epoch line per restart it does (gd_restart_record), asks how many fall in the
@@ -931,6 +1009,147 @@ gd_heal_compose_strays() {
       echo "compose-strays | could not rename leftover ${_name} back to ${_rest}"
     fi
   done < <(gd_compose_strays "$_project")
+}
+
+# ---------------------------------------------------------------------------
+# ops #2272 (GH #1103): a leftover containerd task folder blocks every `docker start`.
+#
+# Field (10.4.14-alpha, a day after containerd.io 2.4.2 -> 2.4.3): after a container exited under load,
+# every start of it failed with
+#   failed to create task for container: ... mkdir /run/containerd/io.containerd.runtime.v2.task/moby/<id>: file exists
+# containerd had no task for it (`ctr -n moby task ls` empty, `ctr task delete` said not found) and nothing was
+# mounted. The folder was NOT empty (reporter, GH #1103): exec *.pid files, bootstrap.json, config.json, exit.json,
+# init.pid, log, log.json, options.json, runtime, shim-binary-path, an empty rootfs/, and the links `s` and `work`.
+# `rm -rf --one-file-system` on it fixed the start. Guard Dog's alert said "ok" the whole time.
+#
+# gd_stale_task_ids <text>   -> prints each container id (64 hex) that the text names in that error.
+# gd_heal_stale_task <id>    -> removes that one folder when EVERY check below holds. Prints one line.
+#                               rc 0 only when it was removed. The path is built here from the constant and
+#                               the id, never taken from the text.
+#   1. the id is 64 hex and the folder is a real directory (not a symlink)
+#   2. Docker knows the container and says it is not running
+#   3. containerd answers `ctr -n moby task ls -q` and lists no task with that id (no ctr, or no answer: left alone)
+#   4. no live process is the containerd shim for that id (`-id <id>` on its command line; no pgrep: left alone)
+#   5. nothing is mounted at or under the folder
+#   Then `rm -rf --one-file-system`: links inside (`s`, `work`) are removed, never followed, and no mount is crossed.
+# gd_heal_stale_tasks <text> -> heals every id in the text. rc 0 when at least one folder was removed.
+_GD_CTR_TASK_DIR=/run/containerd/io.containerd.runtime.v2.task/moby
+gd_stale_task_ids() {
+  printf '%s\n' "$1" | sed -n 's#.*/moby/\([0-9a-f]\{64\}\): file exists.*#\1#p' | sort -u
+}
+gd_heal_stale_task() {
+  local _id="$1" _dir _run _tasks
+  [[ "$_id" =~ ^[0-9a-f]{64}$ ]] || { echo "stale-task | left alone: not a container id"; return 1; }
+  _dir="$_GD_CTR_TASK_DIR/$_id"
+  if [ -L "$_dir" ] || [ ! -d "$_dir" ]; then
+    echo "stale-task | left alone: ${_id:0:12} has no task folder to clear"; return 1
+  fi
+  _run="$(docker inspect -f '{{.State.Running}}' "$_id" 2>/dev/null)"
+  if [ "$_run" != false ]; then
+    echo "stale-task | left alone: Docker does not report ${_id:0:12} as stopped (state: ${_run:-unknown})"; return 1
+  fi
+  if ! command -v ctr >/dev/null 2>&1 || ! _tasks="$(ctr -n moby task ls -q 2>/dev/null)"; then
+    echo "stale-task | left alone: could not ask containerd about ${_id:0:12} (ctr missing or no answer)"; return 1
+  fi
+  if printf '%s\n' "$_tasks" | grep -qxF -- "$_id"; then
+    echo "stale-task | left alone: containerd still has a task for ${_id:0:12}"; return 1
+  fi
+  if ! command -v pgrep >/dev/null 2>&1; then
+    echo "stale-task | left alone: could not look for a running shim of ${_id:0:12} (no pgrep)"; return 1
+  fi
+  if pgrep -f -- "-id ${_id}( |\$)" >/dev/null 2>&1; then
+    echo "stale-task | left alone: a containerd shim for ${_id:0:12} is still running"; return 1
+  fi
+  if grep -qF -- "$_dir" /proc/self/mountinfo 2>/dev/null; then
+    echo "stale-task | left alone: something is mounted under the task folder of ${_id:0:12}"; return 1
+  fi
+  # GNU rm: --one-file-system. A rm without it (BSD, local test runs) is retried plain: step 5 already showed no mount.
+  rm -rf --one-file-system -- "$_dir" 2>/dev/null
+  [ -e "$_dir" ] || [ -L "$_dir" ] && rm -rf -- "$_dir" 2>/dev/null
+  if [ ! -e "$_dir" ] && [ ! -L "$_dir" ]; then
+    echo "stale-task | removed the leftover containerd task folder of ${_id:0:12} (no task, no shim, no mounts)"; return 0
+  fi
+  echo "stale-task | could not remove the task folder of ${_id:0:12}"; return 1
+}
+# ops #2272 / #2344 (Thu Dec 17, 2026): the second form of the same outage. `docker start` failed with
+#   could not delete stale containerd task object: unknown error after kill: runc did not terminate successfully ...
+#   open /run/containerd/io.containerd.runtime.v2.task/moby/<id>/log.json: no such file or directory
+# The task folder was already gone, but `ctr -n moby task ls` still listed the task, and a containerd-shim-runc-v2
+# for that id had run for 46 hours with no child process and its working folder deleted. `ctr task delete -f` failed
+# the same way. `kill -TERM` on that empty shim made containerd drop the task and `docker start` worked.
+#
+# gd_dead_shim_ids <text>  -> prints each container id (64 hex) named in that error.
+# gd_heal_dead_shim <id>   -> sends TERM to the shim of that one container when EVERY check below holds. One line out.
+#                             rc 0 only when TERM was sent. The pid comes from the process list, never from the text.
+#   1. the id is 64 hex and the task folder is gone (a folder that is still there is the other heal's job)
+#   2. Docker knows the container and says it is not running
+#   3. exactly one process is the shim of that id: `containerd-shim-*` with `-namespace moby` and `-id <id>` on its
+#      command line (a process that only matches the pattern is not counted)
+#   4. that shim has no child process (pgrep -P; no pgrep: left alone)
+#   5. its working folder is deleted (/proc/<pid>/cwd ends in " (deleted)")
+#   Only that one pid gets TERM. Never KILL, never a second pid, never a pattern kill.
+_GD_PROC=/proc
+gd_dead_shim_ids() {
+  printf '%s\n' "$1" | sed -n 's#.*stale containerd task object.*/moby/\([0-9a-f]\{64\}\)/log\.json: no such file or directory.*#\1#p' | sort -u
+}
+gd_heal_dead_shim() {
+  local _id="$1" _dir _run _p _cmd _a0 _pids="" _n=0 _pid _i
+  [[ "$_id" =~ ^[0-9a-f]{64}$ ]] || { echo "dead-shim | left alone: not a container id"; return 1; }
+  _dir="$_GD_CTR_TASK_DIR/$_id"
+  if [ -e "$_dir" ] || [ -L "$_dir" ]; then
+    echo "dead-shim | left alone: the task folder of ${_id:0:12} still exists"; return 1
+  fi
+  _run="$(docker inspect -f '{{.State.Running}}' "$_id" 2>/dev/null)"
+  if [ "$_run" != false ]; then
+    echo "dead-shim | left alone: Docker does not report ${_id:0:12} as stopped (state: ${_run:-unknown})"; return 1
+  fi
+  if ! command -v pgrep >/dev/null 2>&1; then
+    echo "dead-shim | left alone: could not look for the shim of ${_id:0:12} (no pgrep)"; return 1
+  fi
+  for _p in $(pgrep -f -- "-id ${_id}( |\$)" 2>/dev/null); do
+    [[ "$_p" =~ ^[0-9]+$ ]] || continue
+    # Each flag is matched alone: in the real command line "moby" and "-id" share ONE space, so a single
+    # pattern with both flags (each padded with spaces) can never match.
+    _cmd=" $(tr '\0' ' ' < "$_GD_PROC/$_p/cmdline" 2>/dev/null) "
+    _a0="${_cmd# }"; _a0="${_a0%% *}"; _a0="${_a0##*/}"
+    if [[ "$_a0" == containerd-shim-* && "$_cmd" == *" -namespace moby "* && "$_cmd" == *" -id ${_id} "* ]]; then
+      _pids="$_p"; _n=$((_n + 1))
+    fi
+  done
+  if [ "$_n" -ne 1 ]; then
+    echo "dead-shim | left alone: found $_n containerd shim(s) for ${_id:0:12}, need exactly one"; return 1
+  fi
+  _pid="$_pids"
+  if [ -n "$(pgrep -P "$_pid" 2>/dev/null)" ]; then
+    echo "dead-shim | left alone: the shim of ${_id:0:12} still has a child process"; return 1
+  fi
+  case "$(readlink "$_GD_PROC/$_pid/cwd" 2>/dev/null)" in
+    *" (deleted)") ;;
+    *) echo "dead-shim | left alone: the shim of ${_id:0:12} still has its working folder"; return 1 ;;
+  esac
+  if ! kill -TERM "$_pid" 2>/dev/null; then
+    echo "dead-shim | could not stop the empty shim (pid $_pid) of ${_id:0:12}"; return 1
+  fi
+  for _i in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$_pid" 2>/dev/null || break
+    sleep 1
+  done
+  sleep 2   # containerd needs a moment to drop the task before the next start
+  echo "dead-shim | stopped the empty containerd shim (pid $_pid) of ${_id:0:12}: no child, working folder deleted, no task folder"
+  return 0
+}
+# Heals every id either error names. rc 0 when at least one thing was cleared.
+gd_heal_stale_tasks() {
+  local _id _any=1
+  while IFS= read -r _id; do
+    [ -n "$_id" ] || continue
+    gd_heal_stale_task "$_id" && _any=0
+  done < <(gd_stale_task_ids "$1")
+  while IFS= read -r _id; do
+    [ -n "$_id" ] || continue
+    gd_heal_dead_shim "$_id" && _any=0
+  done < <(gd_dead_shim_ids "$1")
+  return "$_any"
 }
 
 # ---------------------------------------------------------------------------

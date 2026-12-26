@@ -29,7 +29,7 @@ _log() {
 
 # Portable TCP probe — RHEL ships no `nc`, so `nc -z host port` exits 127 there.
 # bash /dev/tcp is a builtin, identical on Ubuntu / RHEL / ARM.
-_tcp_up() { timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+_tcp_up() { timeout 4 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$1" "$2" 2>/dev/null; }   # ops #2255: arguments, not command text (_REMOTE_DB comes from settings)
 
 # ── 1. Stop Docker containers so TAK gets full CPU (boot only) ──
 # On a real boot, uptime is under a few minutes — stop everything so TAK
