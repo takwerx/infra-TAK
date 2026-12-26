@@ -110,12 +110,12 @@ def test_missing_store_or_a_broken_one_gives_none(tmp_path):
     assert _fn()(str(tmp_path)) is None
 
 
-def test_dev_pair_is_0_84_1_and_vetted_pair_has_not_moved():
-    # ops #1522: the 0.84.1 / v2.100.0 pair (0.84.0 before it) is under trial on dev (0.83.2 / v2.98.0 before it, ops #1088);
+def test_dev_pair_is_0_85_1_and_vetted_pair_has_not_moved():
+    # ops #2197: the 0.85.1 / v2.101.0 pair (0.84.1 / v2.100.0 before it, ops #1522) is under trial on dev;
     # main boxes stay on 0.82.1 / v2.96.0 until the lead promotes a pair after the gated T&E.
     def pin(name):
         return re.search(rf'^{name} = "[^:"]+:v?([^"]+)"', APP, re.M).group(1)
-    assert pin('NETBIRD_SERVER_DEV_IMAGE') == '0.84.1'
-    assert pin('NETBIRD_DASHBOARD_DEV_IMAGE') == '2.100.0'
+    assert pin('NETBIRD_SERVER_DEV_IMAGE') == '0.85.1'
+    assert pin('NETBIRD_DASHBOARD_DEV_IMAGE') == '2.101.0'
     assert pin('NETBIRD_SERVER_IMAGE') == '0.82.1'
     assert pin('NETBIRD_DASHBOARD_IMAGE') == '2.96.0'

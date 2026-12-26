@@ -1,13 +1,21 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: Authentik health monitor.
 # Checks both HTTP (server) and LDAP (outpost) independently.
-# - HTTP failure × 3 → restart server+worker; a second escalation within 6h → full down + up -d
+# - HTTP failure × 3 → restart server+worker; full down + up -d only when postgresql or redis is
+#   stopped or unhealthy (GH #1099: a repeat restart no longer escalates by itself)
 # - HTTP failure while the host is CPU-starved → hold and alert, do not restart (GH #111)
 # - LDAP failure × 3 → targeted LDAP recreate (doesn't nuke the whole stack)
 # - LDAP flow herd that does not drain (8 of the last 10 min busy) → same restart as HTTP (ops #38),
 #   held while it is clearly falling from its peak (ops #64)
 # - console Authentik Update in progress → skip the tick, no alert (ops #167, 30 min stale cap)
-# - HTTP failure while the server is running its migrations → hold, no restart (ops #167, max 1h)
+# - HTTP failure while the server is running its migrations → hold, no restart (ops #167, max 1h
+#   per server start, GH #1099)
+# - HTTP failure in the first 15 min after the server started, or after its last migration tick
+#   → hold, no restart (GH #1099: a slow start is not a dead server)
 # - 10-min boot grace period; HTTP cooldown 15 min, doubling per restart in the last 6h (max 2h).
 
 SERVER_IDENTIFIER=$(cat /opt/tak-guarddog/server_identifier 2>/dev/null || echo "$(hostname)")
@@ -30,6 +38,7 @@ HOLD_ALERT_EVERY_SECS=3600
 PROBE_MAX_SECS=30
 UPDATE_MAX_SECS=1800        # app.py _GD_AUTHENTIK_UPDATE_MAX_S
 MIGRATE_HOLD_MAX_SECS=3600
+STARTUP_GRACE_SECS=900
 
 mkdir -p "$STATE_DIR"
 
@@ -141,11 +150,14 @@ _top_cpu() {
 }
 
 # A targeted restart only helps when what server+worker depend on is up; otherwise the
-# full down+up is the right tool, as it was before.
+# full down+up is the right tool, as it was before. GH #1099: "up" also means not marked
+# unhealthy by its own Docker health check (pg_isready, redis-cli ping); compose prints
+# "(unhealthy)" in the status column of every compose v2 release.
 _ak_deps_running() {
   local svcs
   svcs=$(cd "$AK_DIR" && timeout 60 docker compose ps --status running --services 2>/dev/null)
-  printf '%s\n' "$svcs" | grep -qx postgresql && printf '%s\n' "$svcs" | grep -qx redis
+  printf '%s\n' "$svcs" | grep -qx postgresql && printf '%s\n' "$svcs" | grep -qx redis || return 1
+  ! (cd "$AK_DIR" && timeout 60 docker compose ps postgresql redis 2>/dev/null) | grep -q '(unhealthy)'
 }
 
 # Portable TCP liveness probe. RHEL ships NO `nc` by default, so the old
@@ -197,6 +209,7 @@ _ak_lock_open() {
 # Returns non-zero WITHOUT running anything if the lock cannot be taken in time.
 _ak_compose_locked() {
   _tag="$1"; shift
+  type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-authentik-watch && exit 0   # ops #2276: re-check right before a change
   if ! command -v flock >/dev/null 2>&1; then
     # util-linux is present on Debian and RHEL alike, so this should not happen —
     # but degrade to today's behaviour rather than stop managing Authentik.
@@ -249,6 +262,7 @@ _ak_verify_ldap_groups() {
 # the worst possible moment — it is the window that left postgresql created and
 # never started. Down and up are one critical section, not two.
 _ak_compose_restart_locked() {
+  type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-authentik-watch && exit 0   # ops #2276: re-check right before a change
   if ! command -v flock >/dev/null 2>&1; then
     _log "compose-lock | flock unavailable — running full restart UNLOCKED"
     docker compose down --timeout 30 2>&1 && docker compose up -d 2>&1
@@ -268,11 +282,13 @@ _ak_compose_restart_locked() {
 }
 
 # Postgres, Redis and the LDAP outpost were healthy through the whole field loop;
-# tearing them down added load and reset the outpost every time. The first restart
-# in 6h touches only server+worker; another one within 6h escalates to the full
-# down+up, which is what this watchdog always did. Sets ACTION and MODE.
+# tearing them down added load and reset the outpost every time. A restart touches only
+# server+worker while postgresql and redis are up. GH #1099: the second restart in 6h used
+# to escalate to the full down+up regardless; on a slow-starting host that restarted a
+# healthy database every hour and made every start slower. The backoff above still
+# spaces repeat restarts out. Sets ACTION and MODE.
 _ak_pick_restart_mode() {
-  if [ "$RECENT" -eq 0 ] && _ak_deps_running; then
+  if _ak_deps_running; then
     ACTION="Restart of server and worker only (docker compose restart server worker)"
     MODE="server-worker"
   else
@@ -418,11 +434,30 @@ _update_in_progress() {
 # text only ever sits inside an escaped JSON string, so it can neither start a line nor
 # produce an unescaped "event": key.
 _AK_MIG_RE='waiting to acquire database lock|applying django migrations|releasing database lock'
+
+# GH #1099: which start of authentik-server-1 this is. Sets AK_STARTED (StartedAt, empty when
+# the container is not running), AK_RESTARTS (RestartCount) and AK_START_EPOCH (empty when
+# StartedAt does not parse). Docker sets RestartCount back to 0 on every start by a person or
+# a tool (docker start/restart, compose restart/up, a reboot) and adds 1 only when its own
+# restart policy brings a crashed container back. So RestartCount 0 + a new StartedAt is a
+# fresh start, and RestartCount > 0 is a crash loop.
+_ak_server_state() {
+  local st running
+  AK_STARTED=""; AK_RESTARTS=0; AK_START_EPOCH=""
+  st=$(timeout 15 docker inspect -f '{{.State.Running}} {{.State.StartedAt}} {{.RestartCount}}' authentik-server-1 2>/dev/null)
+  read -r running AK_STARTED AK_RESTARTS _ <<EOF
+$st
+EOF
+  case "$AK_RESTARTS" in ''|*[!0-9]*) AK_RESTARTS=0 ;; esac
+  [ "$running" = "true" ] && [ -n "$AK_STARTED" ] || { AK_STARTED=""; return 1; }
+  AK_START_EPOCH=$(date -u -d "$AK_STARTED" +%s 2>/dev/null)
+  case "$AK_START_EPOCH" in ''|*[!0-9]*) AK_START_EPOCH="" ;; esac
+  return 0
+}
+
 _ak_migrating() {
-  local st started
-  st=$(timeout 15 docker inspect -f '{{.State.Running}} {{.State.StartedAt}}' authentik-server-1 2>/dev/null)
-  case "$st" in "true "*) started="${st#true }" ;; *) return 1 ;; esac
-  MIGRATE_LAST=$(timeout 30 docker logs --since "$started" --tail 20000 authentik-server-1 2>&1 \
+  [ -n "$AK_STARTED" ] || return 1
+  MIGRATE_LAST=$(timeout 30 docker logs --since "$AK_STARTED" --tail 20000 authentik-server-1 2>&1 \
     | grep -E "^  Applying [A-Za-z0-9_]+\.[0-9]{4}|^[0-9-]{10} [0-9:]{8} \[info +\] ($_AK_MIG_RE)|^\{.*\"event\": ?\"($_AK_MIG_RE|Starting gunicorn[^\"]*)\"" \
     | tail -n 1 \
     | grep -oE "Applying [A-Za-z0-9_]+\.[0-9]{4}[A-Za-z0-9_]*|$_AK_MIG_RE|Starting gunicorn" | head -n 1)
@@ -477,20 +512,57 @@ else
     *)  PROBE_DESC="HTTP $CODE in ${AK_LAST_SECS:-?}s" ;;
   esac
 
+  _ak_server_state
+  NOW=$(date +%s)
+  # MIGRATE_SINCE is "<first held tick> <StartedAt> <last held tick>". The old one-field file
+  # (epoch only) has no StartedAt, so it reads as a clock for some other start.
+  MIG_REC=$(cat "$MIGRATE_SINCE" 2>/dev/null)
+  read -r MIG_START MIG_BOOT MIG_SEEN _ <<EOF
+$MIG_REC
+EOF
+  case "$MIG_START" in ''|*[!0-9]*) MIG_START="" ;; esac
+  case "$MIG_SEEN" in ''|*[!0-9]*) MIG_SEEN="" ;; esac
+  MIG_CAPPED=""
+
   # ops #167: a 503 while the server migrates is expected. Hold without counting, for at
-  # most MIGRATE_HOLD_MAX_SECS from the first held tick (kept across server restarts, so a
-  # migration that crash-loops still reaches the restart and its alert below).
+  # most MIGRATE_HOLD_MAX_SECS. GH #1099: the clock belongs to one start of the server. It
+  # used to run from the first held tick ever, so on a box that started slowly more than
+  # once it read 16644s on a brand-new start and that start got no hold at all. A new start
+  # (RestartCount 0) starts a new clock. A crash loop (RestartCount > 0, Docker's restart
+  # policy) keeps it, so a migration that keeps crashing still reaches the restart below.
   if _ak_migrating; then
-    NOW=$(date +%s)
-    MIG_START=$(cat "$MIGRATE_SINCE" 2>/dev/null)
-    case "$MIG_START" in ''|*[!0-9]*) MIG_START="$NOW"; echo "$NOW" > "$MIGRATE_SINCE" ;; esac
+    if [ -z "$MIG_START" ] || { [ "$MIG_BOOT" != "$AK_STARTED" ] && [ "$AK_RESTARTS" -eq 0 ]; }; then
+      MIG_START="$NOW"
+    fi
     MIG_HELD=$(( NOW - MIG_START ))
     if [ "$MIG_HELD" -lt "$MIGRATE_HOLD_MAX_SECS" ]; then
+      echo "$MIG_START $AK_STARTED $NOW" > "$MIGRATE_SINCE"
       echo 0 > "$FAIL_HTTP"
       _log "hold | Authentik HTTP unhealthy ($PROBE_DESC) while its migrations run (last: $MIGRATE_LAST) — expected, NOT restarting (held ${MIG_HELD}s)"
       exit 0   # the LDAP and herd checks below only run when HTTP is OK
     fi
+    echo "$MIG_START $AK_STARTED ${MIG_SEEN:-$MIG_START}" > "$MIGRATE_SINCE"
+    MIG_CAPPED=1
     _log "hold | Authentik migrations still running after ${MIG_HELD}s (last: $MIGRATE_LAST) — counting HTTP failures again"
+  fi
+
+  # GH #1099: startup grace. After its migrations the server still has to boot gunicorn,
+  # and on a CPU-starved host that took minutes; it answers 503 the whole time, and three
+  # of them restarted it, so it never finished starting. Hold for STARTUP_GRACE_SECS after
+  # the server started, or after the last tick that held for its migrations, whichever is
+  # later. Only for a fresh start (RestartCount 0): a crash loop gets no grace, and neither
+  # does a migration that already used up its hour.
+  if [ -n "$AK_STARTED" ] && [ "$AK_RESTARTS" -eq 0 ] && [ -z "$MIG_CAPPED" ]; then
+    GRACE_FROM="${AK_START_EPOCH:-0}"
+    if [ "$MIG_BOOT" = "$AK_STARTED" ] && [ -n "$MIG_SEEN" ] && [ "$MIG_SEEN" -gt "$GRACE_FROM" ]; then
+      GRACE_FROM="$MIG_SEEN"
+    fi
+    GRACE_AGE=$(( NOW - GRACE_FROM ))
+    if [ "$GRACE_FROM" -gt 0 ] && [ "$GRACE_AGE" -ge 0 ] && [ "$GRACE_AGE" -lt "$STARTUP_GRACE_SECS" ]; then
+      echo 0 > "$FAIL_HTTP"
+      _log "hold | Authentik HTTP unhealthy ($PROBE_DESC) ${GRACE_AGE}s into its start — still starting, NOT restarting (grace $(( STARTUP_GRACE_SECS / 60 )) min)"
+      exit 0
+    fi
   fi
 
   FAILS=$(( $(cat "$FAIL_HTTP" 2>/dev/null || echo 0) + 1 ))
@@ -540,6 +612,7 @@ If the host is still overloaded after 2 hours, Guard Dog will restart Authentik 
 
       _ak_pick_restart_mode
       NEXT_COOLDOWN=$(_backoff_secs $(( RECENT + 1 )))
+      type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-authentik-watch && exit 0   # ops #2276: re-check before the decision is logged
       _log "restart | Authentik HTTP unhealthy ($PROBE_DESC) for $FAILS checks — $MODE restart (restart $(( RECENT + 1 )) in 6h; next allowed after $(( NEXT_COOLDOWN / 60 )) min)"
       SUBJ="Guard Dog: Authentik restarted on $SERVER_IDENTIFIER"
       BODY="Authentik server failed HTTP health check ($PROBE_DESC) for $FAILS consecutive checks.
@@ -577,6 +650,7 @@ if [ "$HTTP_OK" -eq 1 ]; then
     if [ "$LDAP_FAILS" -ge "$MAX_FAILS" ] && _ak_hands_off; then
       _ak_hands_off_alert "The Authentik LDAP outpost (port 389) failed its health check for $LDAP_FAILS consecutive checks. Authentik server HTTP is healthy."
     elif [ "$LDAP_FAILS" -ge "$MAX_FAILS" ] && _cooldown_ok "$COOLDOWN_LDAP"; then
+      type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-authentik-watch && exit 0   # ops #2276: re-check before the decision is logged
       _log "restart | LDAP outpost down for $LDAP_FAILS checks — recreating LDAP container"
       SUBJ="Guard Dog: Authentik LDAP restarted on $SERVER_IDENTIFIER"
       BODY="Authentik LDAP outpost (port 389) failed health check for $LDAP_FAILS consecutive checks.
@@ -638,6 +712,7 @@ EOF
     elif [ "${BUSY:-0}" -ge "$HERD_BUSY_MIN" ]; then
       _ak_pick_restart_mode
       NEXT_COOLDOWN=$(_backoff_secs $(( RECENT + 1 )))
+      type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-authentik-watch && exit 0   # ops #2276: re-check before the decision is logged
       _log "restart | LDAP flow herd not draining (${BUSY} of the last ${HERD_WINDOW_MIN} min ran >= ${HERD_PER_MIN} LDAP flows; the last ${HERD_TAIL_MIN} min ran ${TAIL} vs a peak of ${PEAK}/min) — $MODE restart (restart $(( RECENT + 1 )) in 6h; next allowed after $(( NEXT_COOLDOWN / 60 )) min)"
       _alert "Guard Dog: Authentik LDAP logins backed up, restarted on $SERVER_IDENTIFIER" \
 "Authentik's LDAP login flow has been running non-stop: ${BUSY} of the last ${HERD_WINDOW_MIN} minutes each ran ${HERD_PER_MIN} or more LDAP flows (a healthy box runs a short burst about once an hour).

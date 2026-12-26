@@ -630,7 +630,8 @@ PATH_DENY_EXACT |= {ROOT_CODE_DIR, ROOT_CONF_DIR, '/var/lib/takwerx-broker'}
 # ops #1103 wave 2: the sshd drop-in the access_harden op writes (the console must not rewrite
 # it after the check, or add a key to it) and the sudo log (sudo opens it as root: a link or a
 # file the console planted there must not be followed).
-PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log'}
+PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log',
+                    '/etc/cron.allow', '/etc/at.allow'}   # wave 3: who may use crontab and at
 
 # ops #645 W0: single files root executes or sources (same reason as above).
 PATH_DENY_EXACT |= {
@@ -959,8 +960,9 @@ _STAGGER_STEP_RES = (
     # GH #756: `timeout N` bounds a stop dockerd never answers (coreutils timeout, PATH as
     # every other step here). The bare form stays for units written before.
     re.compile(rf'(timeout [0-9]{{1,4}} )?docker stop( {_CONTAINER_RE})+ 2>/dev/null; true'),
-    re.compile(r'echo "(Starting [A-Za-z ]{1,40}\.\.\.|All containers started)"'),
-    re.compile(rf'docker start( {_CONTAINER_RE})+'),
+    re.compile(r'echo "(Starting [A-Za-z ]{1,40}\.\.\.|All containers started|Boot order done)"'),
+    # the `|| echo` keeps the chain going when a container is gone; the bare form stays
+    re.compile(rf'docker start( {_CONTAINER_RE})+( \|\| echo "Not every [A-Za-z ]{{1,40}} container started")?'),
     re.compile(r'sleep [0-9]{1,3}'),
 )
 # TAK Portal: compose up from its module dir (compose itself is W3's job)
@@ -9610,6 +9612,20 @@ ACCESS_SUDO_LINES = (
 ACCESS_SUDO_LINES_RS = tuple(ln for ln in ACCESS_SUDO_LINES if not ln.startswith('Defaults logfile'))
 ACCESS_CRON = (('/etc/cron.d', 0o700), ('/etc/cron.daily', 0o700), ('/etc/cron.hourly', 0o700),
                ('/etc/cron.monthly', 0o700), ('/etc/cron.weekly', 0o700), ('/etc/crontab', 0o600))
+# ops #1103 wave 3: who may use `crontab` and `at` (CIS 5.1.x cron.allow and at.allow, STIG). Written
+# once, when Hardened turns on, with root, the console user and every user that already has a
+# crontab (or an `at` job) at that moment, so no existing job and no existing user is cut off. A
+# user without one is refused afterwards: that is the control. A file the operator made first is
+# never changed and never removed. System cron (/etc/cron.d, /etc/crontab) ignores these files.
+ACCESS_CRON_ALLOW = '/etc/cron.allow'
+ACCESS_AT_ALLOW = '/etc/at.allow'
+ACCESS_ALLOW_MARK = '# Written by infra-TAK (ops #1103, Hardened posture).'
+# Debian and Ubuntu keep crontabs in /var/spool/cron/crontabs and `at` jobs in /var/spool/cron/atjobs;
+# RHEL family in /var/spool/cron and /var/spool/at. Directories inside a spool are skipped.
+ACCESS_CRON_SPOOLS = ('/var/spool/cron/crontabs', '/var/spool/cron')
+ACCESS_AT_SPOOLS = ('/var/spool/cron/atjobs', '/var/spool/at')
+ACCESS_ALLOW_USERS = ('root', BROKER_USER)
+_ACCESS_USER_RE = re.compile(r'[a-z_][a-z0-9_.-]{0,31}\$?')
 _ACCESS_LOCK = threading.Lock()
 ACCESS_OWNER_UID = 0          # only files root owns are touched (a test sets its own uid)
 ACCESS_PROBE_WAIT = 15.0
@@ -9682,6 +9698,8 @@ def _access_state_load():
         clean[group] = out
     sk = d.get('skipped')
     clean['skipped'] = [x for x in sk if x in ('ssh', 'sudo')] if isinstance(sk, list) else []
+    am = d.get('allow_made')
+    clean['allow_made'] = [x for x in am if x in (ACCESS_CRON_ALLOW, ACCESS_AT_ALLOW)] if isinstance(am, list) else []
     return clean
 
 
@@ -9989,10 +10007,113 @@ def _access_apply_sudo(notes, skips):
     return ''
 
 
-def _access_apply_cron(st):
+def _access_spool_users(dirs, by_owner):
+    """Names of the users that have a file in a crontab or `at` spool. A crontab file is named for its
+    user; an `at` job is named by a job id, so for those the owner counts. Only plain files, not a
+    link, not a hidden file, and only names that are a real account with a plain login name."""
+    names = set()
+    for d in dirs:
+        try:
+            entries = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in entries:
+            if n.startswith('.'):
+                continue
+            try:
+                s = os.lstat(os.path.join(d, n))
+            except OSError:
+                continue
+            if not stat.S_ISREG(s.st_mode):
+                continue
+            try:
+                user = pwd.getpwuid(s.st_uid).pw_name if by_owner else pwd.getpwnam(n).pw_name
+            except KeyError:
+                continue                      # no such account: cron would skip it too
+            if user == n or by_owner:
+                if _ACCESS_USER_RE.fullmatch(user):
+                    names.add(user)
+    return names
+
+
+def _access_allow_text():
+    """One list for both files: root, takwerx, every user with a crontab file and every user with
+    a waiting `at` job. A user who runs cron jobs today keeps `at` too."""
+    names = set(ACCESS_ALLOW_USERS) | _access_spool_users(ACCESS_CRON_SPOOLS, False) \
+        | _access_spool_users(ACCESS_AT_SPOOLS, True)
+    ordered = [n for n in ACCESS_ALLOW_USERS if n in names] + sorted(names - set(ACCESS_ALLOW_USERS))
+    return (ACCESS_ALLOW_MARK + '\n# Only these users may use this tool. Turn Hardened off in the console to remove\n'
+            '# this file. Add a name here to let another user in.\n' + ''.join(n + '\n' for n in ordered))
+
+
+def _access_allow_group(path):
+    """The group that must be able to read the file. `crontab` and `at` run set-group-id on Debian and
+    Ubuntu and read the list as that group, so a root-only file would refuse every user. On the
+    RHEL family they run set-user-id root and root:root is enough. Returns (gid, mode)."""
+    try:
+        if grp.getgrnam('crontab'):
+            name = 'crontab' if path == ACCESS_CRON_ALLOW else 'daemon'
+            return grp.getgrnam(name).gr_gid, 0o640
+    except KeyError:
+        pass
+    return 0, 0o600
+
+
+def _access_allow_ours(path):
+    """True when the file is a plain root-owned file that starts with our mark."""
+    fd, st = _access_open(path)
+    if fd is None:
+        return False
+    try:
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        with os.fdopen(os.dup(fd), 'rb') as f:
+            return f.read(len(ACCESS_ALLOW_MARK) + 1).decode('utf-8', 'replace') == ACCESS_ALLOW_MARK + '\n'
+    finally:
+        os.close(fd)
+
+
+def _access_apply_allow(st, notes):
+    """cron.allow and at.allow: made once, never changed after. A file that is there and is not ours is
+    the operator's: left alone and not removed. A file that is ours stays as it is (a user added by
+    hand stays in it)."""
+    made = list(st.get('allow_made') or [])
+    text = None
+    for path in (ACCESS_CRON_ALLOW, ACCESS_AT_ALLOW):
+        try:
+            os.lstat(path)
+            exists = True
+        except FileNotFoundError:
+            exists = False
+        except OSError:
+            continue
+        if not exists and path in made:
+            notes.append('%s was removed by the operator: not made again' % path)
+            continue
+        if exists:
+            if _access_allow_ours(path):
+                if path not in made:
+                    made.append(path)       # state was lost: it is still ours
+            else:
+                notes.append('%s was already there: left as it is' % path)
+            continue
+        gid, mode = _access_allow_group(path)
+        if text is None:
+            text = _access_allow_text().encode()
+        _write_root_file(path, text, mode)
+        made.append(path)                   # recorded before the group change, so a failure takes it back
+        st['allow_made'] = made
+        if gid:
+            os.chown(path, -1, gid)         # the group only: the owner is root already
+        _access_restorecon(path)
+    st['allow_made'] = made
+
+
+def _access_apply_cron(st, notes=None):
     modes = st.setdefault('cron_modes', {})
     for p, want in ACCESS_CRON:
         _access_narrow(p, want, modes)
+    _access_apply_allow(st, notes if notes is not None else [])
 
 
 def _access_status():
@@ -10024,7 +10145,17 @@ def _access_status():
             continue                  # gone since the listing
         if s.st_uid == ACCESS_OWNER_UID and stat.S_IMODE(s.st_mode) & 0o077:
             files_ok = False
+    allow = {}
+    made = _access_state_load().get('allow_made') or []
+    for p in (ACCESS_CRON_ALLOW, ACCESS_AT_ALLOW):
+        try:
+            s = os.lstat(p)
+            allow[p] = {'present': True, 'ours': p in made and _access_allow_ours(p),
+                        'mode': oct(stat.S_IMODE(s.st_mode))}
+        except OSError:
+            allow[p] = {'present': False, 'ours': False, 'mode': None, 'removed': p in made}
     return {'ok': True,
+            'allow': allow,
             'ssh': {'dropin_present': ssh_match is not None, 'dropin_matches': bool(ssh_match),
                     'not_in_effect': [] if err else _access_not_in_effect(eff),
                     'effective_error': err, 'files_ok': files_ok},
@@ -10048,6 +10179,12 @@ def _access_revert_files(st):
                 _access_set_mode(p, old)
             except OSError as e:
                 problems.append(f'{p}: {e}')
+    for p in st.get('allow_made') or []:
+        try:
+            if _access_allow_ours(p):       # only a file that still carries our mark
+                _access_remove(p)
+        except OSError as e:
+            problems.append(f'{p}: {e}')
     try:
         if _access_remove(ACCESS_SSHD_DROPIN):
             ok, text = _access_sshd_reload()
@@ -10080,7 +10217,7 @@ def _access_apply():
     try:
         err = _access_apply_ssh(st, notes, skips) or _access_apply_sudo(notes, skips)
         if not err:
-            _access_apply_cron(st)
+            _access_apply_cron(st, notes)
             st['skipped'] = skips
             _access_state_save(st)
     except Exception as e:                  # a timeout or an OSError part-way is a failed step too
@@ -13787,6 +13924,24 @@ def _audit_line_ts(line):
         return None
 
 
+def _audit_ts_reader():
+    """_audit_line_ts with the last minute remembered, for reading a whole log in order. strptime on
+    each of about a million lines held the broker's start for 17-37 s (v10.4.0 T&E); the console
+    waits 30 s. Same answer for every line: anything but plain 'MM:SS' goes to _audit_line_ts."""
+    last_minute, base = None, None
+
+    def read(line):
+        nonlocal last_minute, base
+        sec = line[17:19]
+        if line[16:17] != ':' or len(sec) != 2 or not (sec.isascii() and sec.isdigit()) or sec > '59':
+            return _audit_line_ts(line)
+        minute = line[:16]
+        if minute != last_minute:
+            last_minute, base = minute, _audit_line_ts(minute + ':00')
+        return None if base is None else base + int(sec)
+    return read
+
+
 def _audit_clean_window(now=None):
     """Evaluate the ENFORCE flip gate against the broker's own audit history:
     returns (clean: bool, why: str, clean_since: str|None). Clean means the log
@@ -13796,13 +13951,14 @@ def _audit_clean_window(now=None):
     files = [AUDIT_LOG + (('.%d' % i) if i else '') for i in range(10, -1, -1)]
     oldest_ts = None
     newest_wd = None
+    line_ts = _audit_ts_reader()
     for fp in files:
         if not os.path.isfile(fp):
             continue
         try:
             with open(fp, errors='replace') as f:
                 for line in f:
-                    ts = _audit_line_ts(line)
+                    ts = line_ts(line)
                     if ts is None:
                         continue
                     if oldest_ts is None or ts < oldest_ts:
