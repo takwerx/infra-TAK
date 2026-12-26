@@ -3744,8 +3744,50 @@ def _is_tak_keytool(cmd):
     return name == 'keytool' and folder in BROKER_TRUSTED_PATH.split(':')
 
 
+# ops #2460: Rotate Intermediate CA makes a bridge certificate. The OLD intermediate's signing
+# keystore signs the NEW intermediate's request, so devices keep trusting port 8089 across the
+# rotation. `-gencert` is allowed in exactly one shape: every word in a fixed place, the four
+# values checked, the two extensions and the algorithm fixed. The keystore, the request and the
+# output are in the TAK cert folder only. The alias is the keystore's CA name, the output is
+# `<NEW>-bridge.crt` next to `<NEW>.csr` (never a `.pem`: ATLAS bundles every CA `.pem`).
+# The password comes on stdin (no -storepass). Any other option, order or value is refused.
+_TAK_CERT_FILES = '/opt/tak/certs/files/'
+_TAK_CA_FILE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+_TAK_GENCERT_SHAPE = ('-gencert', '-alias', None, '-keystore', None, '-infile', None,
+                      '-outfile', None, '-rfc', '-validity', None, '-sigalg', 'SHA256withRSA',
+                      '-ext', 'BasicConstraints:critical=ca:true,pathlen:0',
+                      '-ext', 'KeyUsage:critical=keyCertSign,cRLSign')
+
+
+def _tak_cert_file_stem(path, suffix, what):
+    """The CA name in `/opt/tak/certs/files/<name><suffix>`, or Denied."""
+    name = path[len(_TAK_CERT_FILES):] if path.startswith(_TAK_CERT_FILES) else ''
+    stem = name[:-len(suffix)] if name.endswith(suffix) else ''
+    if not _TAK_CA_FILE_NAME.fullmatch(stem) or '..' in stem:
+        raise Denied(f'runuser: keytool -gencert {what} not allowed as tak: {path[:80]!r}')
+    return stem
+
+
+def _check_tak_keytool_gencert(args):
+    if len(args) != len(_TAK_GENCERT_SHAPE) or any(
+            want is not None and got != want for got, want in zip(args, _TAK_GENCERT_SHAPE)):
+        raise Denied('runuser: keytool -gencert allowed as tak only in the bridge-certificate shape')
+    alias, keystore, infile, outfile, validity = args[2], args[4], args[6], args[8], args[11]
+    old = _tak_cert_file_stem(keystore, '-signing.jks', 'keystore')
+    new = _tak_cert_file_stem(infile, '.csr', 'request')
+    if _tak_cert_file_stem(outfile, '-bridge.crt', 'output') != new:
+        raise Denied('runuser: keytool -gencert output must be <request name>-bridge.crt')
+    if alias != old.lower():
+        raise Denied('runuser: keytool -gencert alias must be the keystore\'s CA name')
+    if not re.fullmatch(r'[1-9][0-9]{0,4}', validity):
+        raise Denied(f'runuser: keytool -gencert validity not allowed: {validity[:20]!r}')
+
+
 def _check_tak_keytool(args):
     """Allow only the keytool sub-commands and options the console sends as `tak`."""
+    if args and args[0] == '-gencert':
+        _check_tak_keytool_gencert(args)
+        return
     if not args or args[0] not in _TAK_KEYTOOL_CMDS:
         raise Denied(f'runuser: keytool sub-command not allowed as tak: {(args[0] if args else "")[:40]!r}')
     # The Java launcher takes a word that starts with -J as a JVM option wherever it stands,

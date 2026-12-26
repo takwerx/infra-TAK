@@ -244,7 +244,114 @@ def test_bridge_build_stops_on_a_keytool_error_or_missing_file(pki, tmp_path):
     assert not ok and kt.calls == [] and f'{OLD}-signing.jks not found' in '\n'.join(log)
 
 
-# ── W3: unbridge and the cut ─────────────────────────────────────────────────────────────────
+# ── W2 on a non-root box: the broker runs the console's -gencert, and only that shape ────────
+
+TAK_FILES = '/opt/tak/certs/files'
+AS_TAK = ['runuser', '-u', 'tak', '--']
+
+
+@pytest.fixture(scope='module')
+def broker():
+    spec = importlib.util.spec_from_file_location('takwerx_broker_ops2460', REPO / 'broker' / 'takwerx_broker.py')
+    b = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b)
+    return b
+
+
+def _console_gencert(pki, tmp_path):
+    """The -gencert argv the console builds in Rotate, with the box's real cert folder."""
+    d = _files(pki, tmp_path)
+    kt = FakeKeytool(pki)
+    ok, log = _build(pki, d, kt)
+    assert ok, log
+    return [a.replace(str(d), TAK_FILES) for a in kt.calls[0][0]]
+
+
+def test_broker_allows_the_bridge_gencert_the_console_sends(pki, tmp_path, broker):
+    """Proof test (ops #2541 broker rule allowed only -list/-import*/-delete as tak, so Rotate on
+    a non-root box with the broker on enforce failed at Step 3). The console's argv passes."""
+    argv = AS_TAK + _console_gencert(pki, tmp_path)
+    assert argv[5] == '-gencert' and f'{TAK_FILES}/{OLD}-signing.jks' in argv
+    assert broker.check_exec(list(argv)) == argv
+
+
+def _swap(argv, old, new):
+    i = argv.index(old)
+    return argv[:i] + [new] + argv[i + 1:]
+
+
+@pytest.mark.parametrize('change', [
+    lambda a: _swap(a, '-rfc', '-J-Dx=1'),                                     # JVM option
+    lambda a: a + ['-providerpath', '/tmp/x.jar'],                             # extra option
+    lambda a: a[:-2],                                                          # one extension gone
+    lambda a: _swap(a, 'KeyUsage:critical=keyCertSign,cRLSign', 'KeyUsage=digitalSignature'),
+    lambda a: _swap(a, 'BasicConstraints:critical=ca:true,pathlen:0', 'BasicConstraints:critical=ca:true'),
+    lambda a: _swap(a, 'SHA256withRSA', 'MD5withRSA'),
+    lambda a: _swap(a, '30', '0'), lambda a: _swap(a, '30', '30d'), lambda a: _swap(a, '30', '-J-x'),
+    lambda a: _swap(a, OLD.lower(), 'root'),                                   # alias not the keystore's CA
+    lambda a: _swap(a, f'{TAK_FILES}/{OLD}-signing.jks', f'{TAK_FILES}/root-ca.jks'),
+    lambda a: _swap(a, f'{TAK_FILES}/{OLD}-signing.jks', f'/tmp/{OLD}-signing.jks'),
+    lambda a: _swap(a, f'{TAK_FILES}/{OLD}-signing.jks', f'{TAK_FILES}/../x/{OLD}-signing.jks'),
+    lambda a: _swap(a, f'{TAK_FILES}/{NEW}.csr', f'{TAK_FILES}/sub/{NEW}.csr'),
+    lambda a: _swap(a, f'{TAK_FILES}/{NEW}-bridge.crt', f'{TAK_FILES}/{NEW}.pem'),       # never a .pem
+    lambda a: _swap(a, f'{TAK_FILES}/{NEW}-bridge.crt', f'{TAK_FILES}/{OLD}-bridge.crt'),
+    lambda a: _swap(a, f'{TAK_FILES}/{NEW}-bridge.crt', f'/etc/{NEW}-bridge.crt'),
+    lambda a: _swap(a, f'{TAK_FILES}/{NEW}-bridge.crt', f'{TAK_FILES}/..-bridge.crt'),
+    lambda a: a[:5] + a[7:9] + a[5:7] + a[9:],                                 # same words, other order
+    lambda a: _swap(a, '-rfc', '-storepass'),
+])
+def test_broker_refuses_every_other_gencert(pki, tmp_path, broker, change):
+    argv = AS_TAK + change(_console_gencert(pki, tmp_path))
+    with pytest.raises(broker.Denied):
+        broker.check_exec(argv)
+
+
+def test_gencert_shape_gives_no_new_command_to_root_or_postgres(pki, tmp_path, broker):
+    gen = _console_gencert(pki, tmp_path)
+    for argv in (['runuser', '-u', 'root', '--'] + gen, ['runuser', '-u', 'postgres', '--'] + gen,
+                 AS_TAK + ['/tmp/keytool'] + gen[1:], ['keytool'] + gen[1:]):
+        with pytest.raises(broker.Denied):
+            broker.check_exec(argv)
+
+
+def _keytool_runs():
+    if shutil.which('keytool') is None:
+        return False
+    try:   # macOS has a /usr/bin/keytool stub that fails with no Java installed
+        return subprocess.run(['keytool', '-help'], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+@pytest.mark.skipif(not _keytool_runs(), reason='keytool (Java) not installed')
+def test_real_keytool_makes_the_bridge_with_the_allowed_argv(tmp_path, broker):
+    """The allowed argv, word for word, makes a CA certificate with real keytool: subject NEW,
+    issuer OLD, CA:TRUE pathlen 0, keyCertSign. Password only on stdin."""
+    run = lambda *a, **kw: subprocess.run(['keytool', *a], cwd=tmp_path, capture_output=True,  # noqa: E731
+                                          text=True, **kw)
+    for name in (OLD, NEW):
+        r = run('-genkeypair', '-alias', name.lower(), '-keyalg', 'RSA', '-keysize', '2048', '-dname',
+                f'CN={name}', '-validity', '30', '-keystore', f'{name}-signing.jks', '-storetype', 'JKS',
+                '-ext', 'bc:c=ca:true', input=f'{CAPASS}\n{CAPASS}\n{CAPASS}\n{CAPASS}\n')
+        assert r.returncode == 0, r.stderr + r.stdout
+    r = run('-certreq', '-alias', NEW.lower(), '-keystore', f'{NEW}-signing.jks', '-file', f'{NEW}.csr',
+            input=f'{CAPASS}\n')
+    assert r.returncode == 0, r.stderr + r.stdout
+    argv = ['keytool', '-gencert', '-alias', OLD.lower(), '-keystore', f'{TAK_FILES}/{OLD}-signing.jks',
+            '-infile', f'{TAK_FILES}/{NEW}.csr', '-outfile', f'{TAK_FILES}/{NEW}-bridge.crt', '-rfc',
+            '-validity', '30', '-sigalg', 'SHA256withRSA',
+            '-ext', 'BasicConstraints:critical=ca:true,pathlen:0', '-ext', 'KeyUsage:critical=keyCertSign,cRLSign']
+    assert broker.check_exec(AS_TAK + argv) == AS_TAK + argv
+    r = run(*[a.replace(f'{TAK_FILES}/', '') for a in argv[1:]], input=f'{CAPASS}\n')
+    assert r.returncode == 0, r.stderr + r.stdout
+    if shutil.which('openssl'):
+        txt = subprocess.run(['openssl', 'x509', '-in', str(tmp_path / f'{NEW}-bridge.crt'), '-noout', '-text'],
+                             capture_output=True, text=True, check=True).stdout
+        assert f'Subject: CN={NEW}' in txt.replace(' = ', '=') and f'Issuer: CN={OLD}' in txt.replace(' = ', '=')
+        assert re.search(r'CA:TRUE, pathlen:0', txt) and 'Certificate Sign' in txt
+
+
+# ── W3: unbridge and the cut─────────────────────────────────────────────────────────────────
 
 def _shell(cmd):
     if 'systemctl' in cmd:

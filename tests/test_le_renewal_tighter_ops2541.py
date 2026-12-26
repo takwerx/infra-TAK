@@ -497,7 +497,14 @@ def test_broker_rule_accepts_every_keytool_command_in_the_console():
     b = _broker()
     found = _app_keytool_lists()
     assert len(found) >= 9
+    # The bridge-certificate -gencert (ops #2460) is allowed only with real cert-folder paths, so
+    # its 'X' values get sample run-time values. Every fixed word stays as app.py has it.
+    gencert_x = {'-alias': 'int-ca-05', '-keystore': '/opt/tak/certs/files/INT-CA-05-signing.jks',
+                 '-infile': '/opt/tak/certs/files/INT-CA-06.csr', '-validity': '30',
+                 '-outfile': '/opt/tak/certs/files/INT-CA-06-bridge.crt'}
     for lineno, argv in found:
+        if argv[1:2] == ['-gencert']:
+            argv = [gencert_x.get(argv[i - 1], w) if w == 'X' else w for i, w in enumerate(argv)]
         try:
             b.check_exec(AS + argv)
         except b.Denied as e:
