@@ -108069,6 +108069,21 @@ def _ct_sso_db_oidc_set():
         return None
 
 
+def _ct_sso_api_has_vars():
+    """ops #1550: does the RUNNING CloudTAK api hold our sign-in variables? True / False, or None when it cannot be
+    asked (docker not answering, no such container). Only a yes/no leaves this function: no value is read out.
+    A CloudTAK plugin job recreates the api from the base compose file alone and the variables are gone, while the
+    saved setting and the env file still say on (ops #2729 is the real fix for that job)."""
+    try:
+        r = subprocess.run(_sudo_wrap(['docker', 'inspect', '-f', '{{range .Config.Env}}{{println .}}{{end}}',
+                                       'cloudtak-api-1']), capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            return None
+        return ('%senabled=true' % _sso.CT_ENV_PREFIX) in (r.stdout or '').splitlines()
+    except Exception:
+        return None
+
+
 def _ct_sso_operator_oidc():
     """True when the operator wrote CloudTAK OpenID settings by hand (the .env file, the override or CloudTAK's own
     admin page). Our own variables are in cloudtak-oidc.env and never counted."""
@@ -108081,9 +108096,10 @@ def _ct_sso_operator_oidc():
     return _sso.has_operator_oidc(*texts) or bool(_ct_sso_db_oidc_set())
 
 
-def _ct_sso_state(settings=None, probe_cert=True):
+def _ct_sso_state(settings=None, probe_cert=True, probe_api=False):
     """The status the CloudTAK button shows (see _sso.cloudtak_page_state) plus the two host names. Never raises.
-    probe_cert=False skips the two certificate checks (they only matter before the button is turned on)."""
+    probe_cert=False skips the two certificate checks (they only matter before the button is turned on).
+    probe_api=True also asks the running api whether it holds our variables (the status page only)."""
     settings = settings if settings is not None else load_settings()
     st = _ct_sso_setting(settings)
     try:
@@ -108106,8 +108122,9 @@ def _ct_sso_state(settings=None, probe_cert=True):
         operator = bool(base_ok and not enabled and _ct_sso_operator_oidc())
         text = _ct_sso_read_env()
         present = bool(text) and _sso.cloudtak_env_is_on(text) and not st.get('clearing')
+        api_has = _ct_sso_api_has_vars() if (probe_api and enabled and present and installed and not remote) else None
         out = _sso.cloudtak_page_state(tak_on, installed, remote, version, has_domain, cert_ok, standard, enabled,
-                                       present=present, operator_oidc=operator)
+                                       present=present, operator_oidc=operator, api_has_vars=api_has)
         out['map_host'], out['authentik_host'] = map_host, ak_host
         out['note'] = _sso.CT_ON_NOTE if out['state'] in ('on', 'drift') else ''
         out['version'] = '.'.join(str(x) for x in version) if version else ''
@@ -108485,7 +108502,7 @@ def _ct_sso_run_job(action):
 def takserver_sso_cloudtak_status():
     job = {k: _ct_sso_job[k] for k in ('running', 'ok', 'message', 'action')}
     job['log'] = list(_ct_sso_job['log'][-40:])
-    st = _ct_sso_state()
+    st = _ct_sso_state(probe_api=not job['running'])   # while a change runs, the api is being recreated: no false alarm
     st['job'] = job
     return jsonify(st)
 

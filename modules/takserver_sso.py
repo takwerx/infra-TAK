@@ -450,6 +450,9 @@ CT_REASONS = {
                'Update CloudTAK first; then this button appears.'),
     'ct-operator': ('CloudTAK already has an OpenID sign-in that infra-TAK did not write. '
                     'infra-TAK leaves it alone and writes nothing.'),
+    'ct-api-lost': ('The running CloudTAK api does not have the Authentik sign-in settings. '
+                    'A CloudTAK plugin job can cause this. '
+                    'Restart the infra-TAK console to put them back.'),
     'ct-no-domain': 'CloudTAK has no domain name here. Authentik sign-in needs a public name with a real certificate.',
     'ct-no-cert': ('The CloudTAK address does not have a certificate that browsers trust (for example a '
                    'self-signed one). Give it a real certificate first.'),
@@ -538,12 +541,14 @@ def cloudtak_version_ok(version):
 
 
 def cloudtak_page_state(tak_sso_on, installed, remote, version, has_domain, cert_ok, standard_port, enabled,
-                        present=True, operator_oidc=False):
+                        present=True, operator_oidc=False, api_has_vars=None):
     """{'state', 'reason', 'reason_text'} for the CloudTAK button under the TAK Server sign-in.
 
     state: 'unavailable' (no button; reason says why), 'off' (button: turn on), 'on' (button: turn off),
     'operator' (the operator's own OpenID setting; nothing is written), 'drift' (on, but a part is missing).
-    Ownership comes from `enabled` (our saved setting). `present`: our env file is in place."""
+    Ownership comes from `enabled` (our saved setting). `present`: our env file is in place.
+    `api_has_vars`: does the RUNNING api hold our variables? False = it runs without them (reason 'ct-api-lost':
+    the status must not say "on" then). None = not asked or could not be asked: never a false alarm."""
     def out(state, reason=''):
         text = CT_REASONS.get(reason, '')
         if reason == 'ct-old' and version:
@@ -559,7 +564,11 @@ def cloudtak_page_state(tak_sso_on, installed, remote, version, has_domain, cert
             return out('drift', 'ct-remote')
         if version and not cloudtak_version_ok(version):
             return out('drift', 'ct-old')
-        return out('on' if present else 'drift')
+        if not present:
+            return out('drift')
+        if api_has_vars is False:
+            return out('drift', 'ct-api-lost')
+        return out('on')
     if not installed:
         return out('unavailable', 'ct-no-cloudtak')
     if remote:

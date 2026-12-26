@@ -395,6 +395,86 @@ def test_a_new_secret_rewrites_the_file_and_recreates_once_more(tmp_path):
     assert box.recreates[1][0] == 'force', 'the override is unchanged: a forced api-only recreate'
 
 
+# ── the status must not say "on" when the running api lost the variables (a plugin job does that) ──
+
+def test_state_text_says_needs_repair_when_the_running_api_lost_the_variables():
+    r = _state(enabled=True, api_has_vars=False)
+    assert (r['state'], r['reason']) == ('drift', 'ct-api-lost')
+    assert r['reason_text'] == sso.CT_REASONS['ct-api-lost'] and 'restart the infra-tak console' in r['reason_text'].lower()
+    # asked and fine, not asked, or could not be asked: never a false alarm
+    assert _state(enabled=True, api_has_vars=True)['state'] == 'on'
+    assert _state(enabled=True, api_has_vars=None)['state'] == 'on'
+    assert _state(enabled=True)['state'] == 'on'
+    # a box that never pressed the button is not touched by this
+    assert _state(enabled=False, api_has_vars=False)['state'] == 'off'
+    # a missing env file keeps its own half-way state with no reason
+    half = _state(enabled=True, present=False, api_has_vars=False)
+    assert (half['state'], half['reason']) == ('drift', '')
+
+
+def test_status_page_asks_the_running_api_and_shows_needs_repair(tmp_path):
+    box = CtBox(tmp_path)
+    ns, _ = _on(box)
+    asked = []
+    ns['_ct_sso_api_has_vars'] = lambda: asked.append(1) or False
+    assert ns['_ct_sso_state'](box.settings)['state'] == 'on', 'the other callers (boot, enable) never ask the api'
+    assert asked == []
+    r = ns['_ct_sso_state'](box.settings, probe_api=True)
+    assert (r['state'], r['reason']) == ('drift', 'ct-api-lost') and asked == [1]
+    ns['_ct_sso_api_has_vars'] = lambda: True
+    assert ns['_ct_sso_state'](box.settings, probe_api=True)['state'] == 'on'
+    ns['_ct_sso_api_has_vars'] = lambda: None
+    assert ns['_ct_sso_state'](box.settings, probe_api=True)['state'] == 'on'
+
+
+def test_off_box_does_not_ask_the_api(tmp_path):
+    box = CtBox(tmp_path)
+    ns = box.namespace()
+    ns['_ct_sso_api_has_vars'] = lambda: (_ for _ in ()).throw(AssertionError('a box that never pressed the button is not asked'))
+    assert ns['_ct_sso_state'](box.settings, probe_api=True)['state'] == 'off'
+
+
+def test_status_route_does_not_ask_the_api_while_a_change_runs():
+    src = _slice("def takserver_sso_cloudtak_status():", "@app.route('/api/takserver/sso/cloudtak/enable'")
+    assert "_ct_sso_state(probe_api=not job['running'])" in src
+
+
+def test_a_lost_api_changes_the_status_text_only_nothing_is_recreated(tmp_path):
+    """The lead's call (ops #1550): status text only. The repair of the plugin job is ops #2729, not this change."""
+    box = CtBox(tmp_path)
+    ns, _ = _on(box)
+    n = len(box.recreates)
+    ns['_ct_sso_api_has_vars'] = lambda: False
+    r = ns['_ct_sso_converge'](box.plog, trigger='boot')
+    assert r['ok'] and len(box.recreates) == n
+
+
+def test_api_probe_reads_only_a_yes_or_no(tmp_path):
+    box = CtBox(tmp_path)
+    ns = box.namespace()
+    out = {'rc': 0, 'text': ''}
+    seen = []
+
+    def run(cmd, **k):
+        seen.append(cmd)
+        return types.SimpleNamespace(returncode=out['rc'], stdout=out['text'], stderr='')
+    ns['subprocess'] = types.SimpleNamespace(run=run, TimeoutExpired=Exception)
+    out['text'] = 'PATH=/bin\nCLOUDTAK_Config_oidc_enabled=true\nCLOUDTAK_Config_oidc_secret=%s\n' % SECRET
+    assert ns['_ct_sso_api_has_vars']() is True
+    out['text'] = 'PATH=/bin\nCONSOLE_URL=https://x\n'
+    assert ns['_ct_sso_api_has_vars']() is False
+    out['text'] = 'CLOUDTAK_Config_oidc_enabled=false\nCLOUDTAK_Config_oidc_secret=\n'
+    assert ns['_ct_sso_api_has_vars']() is False, 'after our own off-switch the api holds enabled=false: not on'
+    out['rc'] = 1
+    assert ns['_ct_sso_api_has_vars']() is None
+    assert seen and all(c[:2] == ['docker', 'inspect'] and 'cloudtak-api-1' in c for c in seen)
+
+
+def test_the_page_paints_needs_repair_for_the_lost_api_reason():
+    html = (REPO / 'templates' / 'takserver.html').read_text(encoding='utf-8')
+    assert 'd.reason==="ct-api-lost"' in html and 'Needs repair: ' in html
+
+
 @pytest.mark.parametrize('kw, reason', [
     ({'tak_on': False}, 'ct-no-tak-sso'), ({'version': (14, 19, 0)}, 'ct-old'), ({'remote': True}, 'ct-remote'),
     ({'cert_ok': False}, 'ct-no-cert'), ({'port': 8443}, 'ct-odd-port'), ({'installed': False}, 'ct-no-cloudtak'),

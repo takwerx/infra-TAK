@@ -416,6 +416,7 @@ function takPurgeFailed(){
     card.style.display="block";
     var color="var(--text-dim)", text="";
     if(d.state==="on"){color="var(--green)";text="✓ On: CloudTAK shows an Authentik button at "+(d.map_host||"your CloudTAK name");}
+    else if(d.state==="drift"&&d.reason==="ct-api-lost"){color="var(--yellow)";text="⚠ Needs repair: "+(d.reason_text||"the running CloudTAK api does not have the sign-in settings.");}
     else if(d.state==="drift"){color="var(--yellow)";text="⚠ On, but "+(d.reason_text||"the CloudTAK sign-in variables are missing. They are put back at the next console start, or turn it off and on.");}
     else if(d.state==="off"){text="Off";}
     else if(d.state==="operator"){text="Not changed: "+(d.reason_text||"");}
