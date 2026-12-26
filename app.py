@@ -66854,6 +66854,8 @@ def cloudtak_uninstall():
                 _cloudtak_api_remove('cloudtak uninstall')   # ops #1441: the file goes; the tokens died with the database
             except Exception:
                 pass
+            # ops #1550 part 2: the CloudTAK Authentik sign-in goes with CloudTAK (setting, env file, Authentik objects).
+            _ct_sso_forget(lambda m: print(f'cloudtak uninstall: {m}', flush=True), 'cloudtak uninstalled')
             # ops #797: take the remote host's read entry out of this console's MediaMTX.
             try:
                 if (cfg.get('target_mode') or '').strip().lower() == 'remote':
@@ -67826,6 +67828,27 @@ def _container_ca_trust(node=False):
     return env, vols
 
 
+def _ct_sso_env_path():
+    """Where the CloudTAK sign-in variables live (ops #1550 part 2). Own file, chmod 600,
+    written only by the CloudTAK sign-in code: the client secret never goes in settings.json
+    or in the override (many writers rebuild the override from settings alone)."""
+    return os.path.join(os.path.expanduser('~/CloudTAK'), _sso.CT_ENV_FILE)
+
+
+def _ct_sso_env_file_block(settings):
+    """The `env_file:` lines for the CloudTAK `api` service ('' when none).
+    Only for a LOCAL CloudTAK and only when the file exists: a wiped ~/CloudTAK or a remote
+    CloudTAK never gets a line that would make `docker compose` fail."""
+    try:
+        if _get_cloudtak_deployment_config(settings).get('target_mode') == 'remote':
+            return ''
+    except Exception:
+        return ''
+    if not os.path.isfile(_ct_sso_env_path()):
+        return ''
+    return f'    env_file:\n      - "{_sso.CT_ENV_FILE}"\n'
+
+
 def _cloudtak_build_override_yml(settings):
     """Build docker-compose.override.yml for CloudTAK deployment.
 
@@ -68038,13 +68061,20 @@ def _cloudtak_build_override_yml(settings):
         )
         cert_vol_block = ""
 
+    # ops #1550 part 2: one `env_file:` line, only for a box whose owner turned the CloudTAK sign-in on
+    # (local CloudTAK and the file exists). Anything unexpected = no line = the override as it always was.
+    try:
+        _ct_env_file = _ct_sso_env_file_block(settings)
+    except Exception:
+        _ct_env_file = ''
+
     return f"""# TAKWERX: CloudTAK container overrides — v0.9.11+v0.9.12 security hardening
 # Port hardening applied directly to compose.yaml by _patch_cloudtak_compose_ports().
 services:
   api:
     extra_hosts:
 {api_hosts_block}
-    environment:
+{_ct_env_file}    environment:
 {tls_env_block}{_sim_env_block}{cert_vol_block}{_sim_net_block}
   tiles:
     # ops #392: CloudTAK 13.117.0's tile server loads each basemap from the API and defaults
@@ -84617,6 +84647,9 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
         # none of its groups, and the dashboard host stays behind the forward-auth application. The
         # application has launch URL blank://blank, so it is not a tile on the users' launcher.
         user_visible_slugs.append('meshrelay-oidc')
+        # ops #1550 part 2: the CloudTAK sign-in application (= takserver_sso.CT_SLUG). Same reason as the TAK
+        # one: CloudTAK checks the user itself; Authentik must not default-deny regular users. This one slug only.
+        user_visible_slugs.append('cloudtak-sso')
         # Known admin-only slugs — kept only so the log says "restricted" rather than
         # "default-deny" for the ones we ship deliberately. Not a gate: the gate is the
         # allowlist above.
@@ -84753,6 +84786,18 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
                     ok = False
                     _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
                          f"regular users may not be able to sign in to TAK Server")
+
+            # ops #1550 part 2: the same for the CloudTAK sign-in app (only this slug).
+            if app_slug == 'cloudtak-sso':
+                try:
+                    for _b in _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']:
+                        if ((_b.get('policy_obj') or {}).get('name') == policy_name):
+                            _api_delete(f'policies/bindings/{_b["pk"]}/')
+                            _log(f"  ✓ {app_name}: removed {policy_name!r}, the CloudTAK sign-in is for every user")
+                except Exception as _e:
+                    ok = False
+                    _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
+                         f"regular users may not be able to sign in to CloudTAK with Authentik")
 
             # The same for MeshRelay's OIDC client: a box that ran default-deny after a MeshRelay
             # Deploy holds the admins binding on it. Only this slug, never 'meshrelay'.
@@ -107802,6 +107847,10 @@ def _tak_sso_turn_off(plog, reason='button', restart=True, lock_wait=0):
     if not got:
         return {'ok': False, 'changed': False, 'message': 'another sign-in change is running'}
     try:
+        # ops #1550 part 2: the CloudTAK sign-in uses this one's signing key pair. Switch it off FIRST
+        # (it takes its own lock; this code never takes the TAK lock from there, so no deadlock).
+        # A failure there is logged and does not stop this turn-off.
+        _ct_sso_cascade_off(plog, 'tak sign-in off')
         settings = load_settings()
         st = _tak_sso_setting(settings)
         if not st.get('enabled'):
@@ -107854,6 +107903,8 @@ def _tak_sso_turn_off(plog, reason='button', restart=True, lock_wait=0):
 def _tak_sso_authentik_removed(plog):
     """Authentik was uninstalled: its database (and our provider) is gone. Take the block out of TAK Server."""
     try:
+        # ops #1550 part 2: also the CloudTAK sign-in (its variables must go before they point at nothing).
+        _ct_sso_cascade_off(plog, 'authentik uninstalled')
         if _tak_sso_setting().get('enabled'):
             plog('Single sign-on was on: removing the TAK Server sign-in block (Authentik is gone) ...')
             return _tak_sso_turn_off(plog, reason='authentik uninstalled', lock_wait=300)
@@ -107954,6 +108005,514 @@ def takserver_sso_disable():
         return jsonify({'ok': False, 'error': 'Single sign-on is not turned on by infra-TAK.'}), 400
     if not _tak_sso_run_job('disable'):
         return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
+    return jsonify({'ok': True, 'started': True})
+
+
+# ═══ Open CloudTAK with the same Authentik sign-in (ops #1550 part 2) ═════════════════════════════════════════
+# An opt-in button under the TAK Server one. Off by default: Update Now changes nothing by itself.
+# What it does: one Authentik OAuth provider + one scope mapping + one hidden app (slug cloudtak-sso), and five
+# CLOUDTAK_Config_oidc_* variables in ~/CloudTAK/cloudtak-oidc.env (mode 600, our code only) that the CloudTAK
+# `api` service reads through ONE `env_file:` line (see _ct_sso_env_file_block). The client secret is never in
+# settings.json or in the override. CloudTAK upserts those variables into its own database at every start and
+# does NOT clear them when the variables go away, so "off" starts the api once with enabled=false and empty
+# values, then removes the file. Never patches CloudTAK itself. Facts and text: modules/takserver_sso.py (CT_*).
+# tests/test_takserver_sso_cloudtak_ops1550.py
+_ct_sso_lock = threading.Lock()
+_ct_sso_job_lock = threading.Lock()
+_ct_sso_job = {'running': False, 'log': [], 'ok': None, 'message': '', 'action': '', 'started': 0.0}
+
+
+def _ct_sso_setting(settings=None):
+    return dict((settings if settings is not None else load_settings()).get(_sso.CT_SETTING) or {})
+
+
+def _ct_sso_save(**kw):
+    s = load_settings()
+    cur = dict(s.get(_sso.CT_SETTING) or {})
+    cur.update(kw)
+    s[_sso.CT_SETTING] = cur
+    save_settings(s)
+
+
+def _ct_sso_read_env():
+    """Text of our env file, or '' when it is not there (never raises)."""
+    try:
+        return _read_priv(_ct_sso_env_path())
+    except Exception:
+        return ''
+
+
+def _ct_sso_write_env(text):
+    """Atomic, mode 600 (the file holds the client secret)."""
+    with _open_secret_w(_ct_sso_env_path()) as f:
+        f.write(text)
+
+
+def _ct_sso_remove_env():
+    try:
+        os.remove(_ct_sso_env_path())
+    except FileNotFoundError:
+        pass
+
+
+def _ct_sso_db_oidc_set():
+    """True when CloudTAK's own database holds an OpenID discovery/client/secret value, False when it holds none,
+    None when it cannot be asked (CloudTAK stopped). After our own off-switch these are empty, so they read False."""
+    sql = "select count(*) from settings where key in ('oidc::discovery','oidc::client','oidc::secret') and value <> ''"
+    try:
+        r = subprocess.run(_sudo_wrap(['docker', 'exec', 'cloudtak-postgis-1', 'psql', '-U', 'docker', '-d', 'gis', '-tAc', sql]),
+                           capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            return None
+        return int((r.stdout or '').strip() or 0) > 0
+    except Exception:
+        return None
+
+
+def _ct_sso_operator_oidc():
+    """True when the operator wrote CloudTAK OpenID settings by hand (the .env file, the override or CloudTAK's own
+    admin page). Our own variables are in cloudtak-oidc.env and never counted."""
+    texts = []
+    for name in ('.env', 'docker-compose.override.yml'):
+        try:
+            texts.append(_read_priv(os.path.join(os.path.expanduser('~/CloudTAK'), name)))
+        except Exception:
+            pass
+    return _sso.has_operator_oidc(*texts) or bool(_ct_sso_db_oidc_set())
+
+
+def _ct_sso_state(settings=None, probe_cert=True):
+    """The status the CloudTAK button shows (see _sso.cloudtak_page_state) plus the two host names. Never raises.
+    probe_cert=False skips the two certificate checks (they only matter before the button is turned on)."""
+    settings = settings if settings is not None else load_settings()
+    st = _ct_sso_setting(settings)
+    try:
+        mods = detect_modules()
+        installed = bool(mods.get('cloudtak', {}).get('installed'))
+        try:
+            remote = (_get_cloudtak_deployment_config(settings).get('target_mode') == 'remote')
+        except Exception:
+            remote = False
+        map_host = (_get_service_domain(settings, 'cloudtak_map') or '').strip().lower()
+        ak_host = (_get_authentik_host(settings) or '').strip().lower()
+        tak_on = bool(_tak_sso_setting(settings).get('enabled'))
+        version = _cloudtak_tree_version() if (installed and not remote) else None
+        has_domain = _sso.is_public_host(map_host) and _sso.is_public_host(ak_host)
+        standard = (_caddy_https_port(settings) == 443)
+        enabled = bool(st.get('enabled'))
+        base_ok = installed and not remote and tak_on and _sso.cloudtak_version_ok(version) and has_domain and standard
+        cert_ok = bool(probe_cert and base_ok and not enabled
+                       and _tak_sso_cert_ok(map_host, settings) and _tak_sso_cert_ok(ak_host, settings))
+        operator = bool(base_ok and not enabled and _ct_sso_operator_oidc())
+        text = _ct_sso_read_env()
+        present = bool(text) and _sso.cloudtak_env_is_on(text) and not st.get('clearing')
+        out = _sso.cloudtak_page_state(tak_on, installed, remote, version, has_domain, cert_ok, standard, enabled,
+                                       present=present, operator_oidc=operator)
+        out['map_host'], out['authentik_host'] = map_host, ak_host
+        out['note'] = _sso.CT_ON_NOTE if out['state'] in ('on', 'drift') else ''
+        out['version'] = '.'.join(str(x) for x in version) if version else ''
+        return out
+    except Exception as e:
+        _tak_sso_why(e)
+        return {'state': 'unavailable', 'reason': 'ct-unknown-version', 'reason_text': _sso.CT_REASONS['ct-unknown-version'],
+                'map_host': '', 'authentik_host': '', 'note': '', 'version': ''}
+
+
+def _ct_sso_ensure_authentik(settings, plog):
+    """Make the Authentik side exactly as wanted. Returns {client_id, client_secret, provider_pk} or raises.
+
+    The provider reuses the TAK Server sign-in signing key pair (CloudTAK only checks the signature) and gets ONE
+    scope mapping of its own that replaces the built-in `email` scope on this provider alone: TAK Portal users have
+    no email address, and CloudTAK names the TAK certificate after the email, which TAK refuses. Written whole every
+    time. Then the access converge (adds only this slug; takes a wrong "Allow authentik Admins" binding off it)."""
+    ak_url, headers = _tak_sso_ak(settings)
+    if not ak_url:
+        raise _TakSsoFail('no Authentik API token on this box')
+    map_host = (_get_service_domain(settings, 'cloudtak_map') or '').strip().lower()
+    api = lambda m, p, b=None: _tak_sso_api(ak_url, headers, m, p, b)
+    flows = api('GET', 'flows/instances/?designation=authorization&ordering=slug').get('results', [])
+    flow_pk = next((f['pk'] for f in flows if 'implicit' in f.get('slug', '')), flows[0]['pk'] if flows else None)
+    inv = api('GET', 'flows/instances/?designation=invalidation&ordering=slug').get('results', [])
+    inv_pk = inv[0]['pk'] if inv else None
+    if not flow_pk or not inv_pk:
+        raise _TakSsoFail('Authentik has no authorization or invalidation flow yet')
+    maps = api('GET', 'propertymappings/provider/scope/?ordering=scope_name&page_size=100').get('results', [])
+    scope_pks = [m['pk'] for m in maps if m.get('scope_name') in _sso.CT_SCOPES and m.get('name') != _sso.CT_MAPPING_NAME]
+    if {m.get('scope_name') for m in maps if m['pk'] in scope_pks} != set(_sso.CT_SCOPES):
+        raise _TakSsoFail('Authentik is missing the openid/profile scopes')
+    res = api('GET', 'crypto/certificatekeypairs/?page_size=100&has_key=true&name=' + urllib.parse.quote(_sso.KEYPAIR_NAME))
+    kp = next((k for k in res.get('results', []) if k.get('name') == _sso.KEYPAIR_NAME), None)
+    if not kp:
+        raise _TakSsoFail('the TAK Server sign-in key pair is missing; turn the TAK Server sign-in off and on again')
+    mp = _sso.cloudtak_mapping_payload()
+    found = api('GET', 'propertymappings/provider/scope/?page_size=100&search=' + urllib.parse.quote(_sso.CT_MAPPING_NAME)).get('results', [])
+    mapping = next((m for m in found if m.get('name') == _sso.CT_MAPPING_NAME), None)
+    if mapping:
+        api('PATCH', f"propertymappings/provider/scope/{mapping['pk']}/", mp)
+        mapping_pk = mapping['pk']
+    else:
+        mapping_pk = api('POST', 'propertymappings/provider/scope/', mp)['pk']
+        plog('  ✓ made the CloudTAK email scope in Authentik (the user name goes in as the email, for this app only)')
+    payload = _sso.cloudtak_provider_payload(map_host, flow_pk, inv_pk, kp['pk'], scope_pks, mapping_pk)
+    found = api('GET', 'providers/oauth2/?page_size=100&search=' + urllib.parse.quote(_sso.CT_PROVIDER_NAME)).get('results', [])
+    prov = next((p for p in found if p.get('name') == _sso.CT_PROVIDER_NAME), None)
+    if prov:
+        api('PATCH', f"providers/oauth2/{prov['pk']}/", payload)
+        pk = prov['pk']
+    else:
+        pk = api('POST', 'providers/oauth2/', payload)['pk']
+    try:
+        api('POST', 'core/applications/', _sso.cloudtak_app_payload(pk))
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        api('PATCH', f'core/applications/{_sso.CT_SLUG}/', {'provider': pk, 'meta_launch_url': 'blank://blank'})
+    detail = api('GET', f'providers/oauth2/{pk}/')
+    if not detail.get('client_id') or not detail.get('client_secret'):
+        raise _TakSsoFail('Authentik gave the provider no client id or secret')
+    _ensure_app_access_policies(ak_url, headers, plog)
+    try:
+        _w1_reassert_app_mfa(plog)
+    except Exception:
+        pass
+    return {'client_id': detail['client_id'], 'client_secret': detail['client_secret'], 'provider_pk': pk}
+
+
+def _ct_sso_arm_icon_watch():
+    """A recreated api container loses the sprite-regen guard the icon self-heal patches in (dfpc-coe/CloudTAK#1623):
+    arm the same self-gating ~15-minute watch the other api recreate paths arm."""
+    def watch():
+        for i in range(8):
+            time.sleep(90 if i == 0 else 120)
+            try:
+                _selfheal_cloudtak_corrupt_icons(plog=lambda m: print(f'[ct-sso-iconheal] {m}', flush=True))
+            except Exception:
+                pass
+    threading.Thread(target=watch, daemon=True, name='cloudtak-sso-icon-heal').start()
+
+
+def _ct_sso_recreate_api(plog):
+    """Recreate ONLY the api container (no other service is touched). Returns True when compose accepted it."""
+    plog('  Recreating the CloudTAK api container once (other services are not touched) ...')
+    r = _broker_compose(os.path.expanduser('~/CloudTAK'), 'up -d --no-deps --force-recreate api', timeout=240)
+    if r.returncode != 0:
+        _tak_sso_why(RuntimeError('compose: ' + (r.stderr or r.stdout or '')[-300:]))
+        plog('  ✗ the CloudTAK api container did not come back up (see the console log)')
+        return False
+    _ct_sso_arm_icon_watch()
+    return True
+
+
+def _ct_sso_apply(plog, env_changed):
+    """Put the env file's state into the override and the api container. At most ONE api recreate.
+    Returns False when the recreate failed."""
+    changed, msg = _cloudtak_refresh_override(plog)
+    if changed:
+        return 'failed' not in msg                  # the override change recreated the api itself
+    if env_changed:
+        return _ct_sso_recreate_api(plog)
+    return True
+
+
+def _ct_sso_check_link(plog, ak_host, wait_s=120, sleep=None, run=None):
+    """After the recreate: does CloudTAK's own OpenID link send the browser to Authentik? (302 to the authorize page.)
+    It asks again for up to `wait_s`: the api needs a short time to start."""
+    sleep = sleep or time.sleep
+    url = 'http://127.0.0.1:5000/api/login/oidc?challenge=' + 'A' * 43
+    run = run or (lambda: subprocess.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code} %{redirect_url}', '--max-time', '15', url],
+                                         capture_output=True, text=True, timeout=30).stdout)
+    waited, code, loc = 0, '', ''
+    while True:
+        try:
+            code, _, loc = (run() or '').partition(' ')
+        except Exception as e:
+            plog(f'  ⚠ could not test the sign-in link: {_tak_sso_why(e)}')
+            return False
+        if (code.startswith('30') and f'https://{ak_host}/' in loc) or waited >= wait_s:
+            break
+        sleep(10)
+        waited += 10
+    ok = code.startswith('30') and f'https://{ak_host}/' in loc
+    plog(f"  {'✓' if ok else '✗'} CloudTAK's Authentik link answers HTTP {code}"
+         + (f' (after {waited} s)' if ok and waited else '')
+         + ('' if ok else ' (expected a redirect to Authentik)'))
+    return ok
+
+
+def _ct_sso_env_api_url_ok(map_host):
+    """True unless CloudTAK's own .env names a different public address than the one the Authentik redirect is made for."""
+    try:
+        for ln in _read_priv(os.path.join(os.path.expanduser('~/CloudTAK'), '.env')).splitlines():
+            if ln.startswith('API_URL='):
+                return ln.split('=', 1)[1].strip().rstrip('/').lower() == f'https://{map_host}'
+    except Exception:
+        pass
+    return True
+
+
+def _ct_sso_converge(plog, trigger='boot', turn_on=False):
+    """Make the env file, the override, the api container and Authentik match the saved setting. Idempotent;
+    recreates the api only when the variables really changed. Returns {ok, changed, message}.
+    Off = nothing: a box that never pressed the button is never touched."""
+    if not _ct_sso_lock.acquire(blocking=False):
+        return {'ok': False, 'changed': False, 'message': 'another CloudTAK sign-in change is running'}
+    try:
+        settings = load_settings()
+        st = _ct_sso_setting(settings)
+        enabled = bool(st.get('enabled'))
+        if not (enabled or turn_on):
+            return {'ok': True, 'changed': False, 'message': 'off'}
+        view = _ct_sso_state(settings, probe_cert=(turn_on and not enabled))
+        if not enabled:
+            if view['state'] != 'off':
+                plog(f"  ✗ CloudTAK sign-in: {view['reason_text']} Nothing written.")
+                return {'ok': False, 'changed': False, 'message': view['reason_text']}
+        elif view.get('reason') in ('ct-old', 'ct-no-tak-sso', 'ct-no-cloudtak', 'ct-remote'):
+            plog(f"  CloudTAK sign-in is on but cannot stay on: {view['reason_text']} Turning it off.")
+            return _ct_sso_turn_off_locked(plog, reason=view['reason'])
+        map_host, ak_host = view['map_host'], view['authentik_host']
+        if not _ct_sso_env_api_url_ok(map_host):
+            plog('  ✗ CloudTAK sign-in: the CloudTAK .env API_URL is not the CloudTAK public address; nothing written')
+            return {'ok': False, 'changed': False, 'message': 'CloudTAK .env API_URL does not match its public address'}
+        try:
+            ak = _ct_sso_ensure_authentik(settings, plog)
+        except Exception as e:
+            plog(f'  ✗ CloudTAK sign-in: Authentik side failed ({_tak_sso_why(e)}); CloudTAK not touched')
+            return {'ok': False, 'changed': False, 'message': f'Authentik: {_tak_sso_why(e)}'}
+        try:
+            env_text = _sso.cloudtak_env_text(_sso.discovery_uri(ak_host, _sso.CT_SLUG), ak['client_id'], ak['client_secret'])
+        except ValueError:
+            plog('  ✗ CloudTAK sign-in: Authentik gave a client id or secret that cannot go in the env file; nothing written')
+            return {'ok': False, 'changed': False, 'message': 'the Authentik client id or secret has characters that cannot be used'}
+        env_changed = (_ct_sso_read_env() != env_text)
+        # Saved BEFORE the write: ownership comes from our setting (never from the file), so a crash between the
+        # write and the save never leaves variables that look like the operator's.
+        _ct_sso_save(enabled=True, clearing=False, provider_pk=ak['provider_pk'], trigger=trigger,
+                     **({} if enabled else {'enabled_at': int(time.time())}))
+        if env_changed:
+            try:
+                _ct_sso_write_env(env_text)
+            except Exception as e:
+                plog(f'  ✗ CloudTAK sign-in: could not write the env file ({_tak_sso_why(e)})')
+                return {'ok': False, 'changed': False, 'message': 'could not write the CloudTAK env file; press Turn off to clean up'}
+            plog('  ✓ wrote the CloudTAK sign-in variables (file mode 600)')
+        ok_apply = _ct_sso_apply(plog, env_changed)
+        if not ok_apply:
+            return {'ok': False, 'changed': True, 'message': 'the CloudTAK api did not come back; press Turn off if it stays this way'}
+        link_ok = _ct_sso_check_link(plog, ak_host)
+        return {'ok': link_ok, 'changed': env_changed, 'message': 'on' if link_ok else
+                "CloudTAK's Authentik link did not answer; press Turn off if it stays this way"}
+    except Exception as e:
+        plog(f'  ✗ CloudTAK sign-in error: {_tak_sso_why(e)}')
+        return {'ok': False, 'changed': False, 'message': _tak_sso_why(e)}
+    finally:
+        _ct_sso_lock.release()
+
+
+def _ct_sso_remove_authentik(plog, settings):
+    """Delete the Authentik app, provider and scope mapping. NOT the key pair: it belongs to the TAK Server sign-in."""
+    try:
+        ak_url, headers = _tak_sso_ak(settings)
+    except Exception:
+        return                                  # Authentik is gone (uninstall): nothing left to delete
+    if not ak_url:
+        return
+    try:
+        try:
+            _tak_sso_api(ak_url, headers, 'DELETE', f'core/applications/{_sso.CT_SLUG}/')
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+        found = _tak_sso_api(ak_url, headers, 'GET', 'providers/oauth2/?page_size=100&search=' + urllib.parse.quote(_sso.CT_PROVIDER_NAME)).get('results', [])
+        for p in found:
+            if p.get('name') == _sso.CT_PROVIDER_NAME:
+                _tak_sso_api(ak_url, headers, 'DELETE', f"providers/oauth2/{p['pk']}/")
+        found = _tak_sso_api(ak_url, headers, 'GET', 'propertymappings/provider/scope/?page_size=100&search=' + urllib.parse.quote(_sso.CT_MAPPING_NAME)).get('results', [])
+        for m in found:
+            if m.get('name') == _sso.CT_MAPPING_NAME:
+                _tak_sso_api(ak_url, headers, 'DELETE', f"propertymappings/provider/scope/{m['pk']}/")
+        plog('  ✓ removed the CloudTAK application, provider and email scope from Authentik')
+    except Exception as e:
+        plog(f'  ⚠ Authentik clean-up incomplete ({_tak_sso_why(e)}); nothing in CloudTAK depends on it')
+
+
+def _ct_sso_turn_off_locked(plog, reason='button'):
+    """The off-switch (the caller holds _ct_sso_lock). Order matters:
+    1. the env file says enabled=false with empty values, and the api starts ONCE with it (CloudTAK keeps the last
+       values it saw in its database, so removing the variables alone would leave sign-in and secret behind);
+    2. the file is removed and the override is rewritten without the `env_file:` line (file only, no second
+       recreate: a later recreate must not undo anything the operator sets in CloudTAK's admin page);
+    3. the setting goes off; 4. the Authentik objects are deleted (also when step 1 could not finish? No: when the
+       api could not be recreated the setting stays on, so the button can be pressed again)."""
+    settings = load_settings()
+    st = _ct_sso_setting(settings)
+    if not (st.get('enabled') or st.get('clearing')):
+        return {'ok': True, 'changed': False, 'message': 'was off'}
+    ct_dir = os.path.expanduser('~/CloudTAK')
+    local_ct = os.path.isdir(ct_dir) and (os.path.exists(os.path.join(ct_dir, 'docker-compose.yml'))
+                                          or os.path.exists(os.path.join(ct_dir, 'compose.yaml')))
+    try:
+        if _get_cloudtak_deployment_config(settings).get('target_mode') == 'remote':
+            local_ct = False
+    except Exception:
+        pass
+    if local_ct:
+        _ct_sso_save(clearing=True)
+        try:
+            _ct_sso_write_env(_sso.cloudtak_env_off_text())
+        except Exception as e:
+            plog(f'  ✗ could not write the CloudTAK env file ({_tak_sso_why(e)}); still on')
+            return {'ok': False, 'changed': False, 'message': 'could not write the CloudTAK env file; still on'}
+        if not _ct_sso_apply(plog, True):
+            return {'ok': False, 'changed': True, 'message': 'the CloudTAK api did not come back; press Turn off again'}
+        plog('  ✓ CloudTAK started once with the sign-in switched off')
+        _ct_sso_remove_env()
+        try:
+            override_path = os.path.join(ct_dir, 'docker-compose.override.yml')
+            new = _cloudtak_build_override_yml(load_settings())
+            with open(override_path, 'w') as f:
+                f.write(new)
+            os.chmod(override_path, 0o600)
+        except Exception as e:
+            plog(f'  ⚠ could not rewrite the CloudTAK override ({_tak_sso_why(e)}); the next CloudTAK update does it')
+    else:
+        _ct_sso_remove_env()
+    _ct_sso_save(enabled=False, clearing=False, provider_pk='', disabled_at=int(time.time()), disabled_reason=reason)
+    _ct_sso_remove_authentik(plog, settings)
+    return {'ok': True, 'changed': True, 'message': 'off'}
+
+
+def _ct_sso_forget(plog, reason):
+    """CloudTAK itself was uninstalled (its database and the whole ~/CloudTAK folder are gone, the env file with
+    them): nothing to recreate. Switch the setting off, delete any env file left, delete the Authentik objects.
+    Never raises."""
+    try:
+        st = _ct_sso_setting()
+        if not (st.get('enabled') or st.get('clearing')):
+            return
+        got = _ct_sso_lock.acquire(timeout=300)
+        if not got:
+            plog('  ⚠ another CloudTAK sign-in change is running; the CloudTAK sign-in was not switched off')
+            return
+        try:
+            settings = load_settings()
+            _ct_sso_remove_env()
+            _ct_sso_save(enabled=False, clearing=False, provider_pk='', disabled_at=int(time.time()), disabled_reason=reason)
+            _ct_sso_remove_authentik(plog, settings)
+        finally:
+            _ct_sso_lock.release()
+    except Exception as e:
+        plog(f'CloudTAK sign-in clean-up error (non-fatal): {_tak_sso_why(e)}')
+
+
+def _ct_sso_turn_off(plog, reason='button', lock_wait=0):
+    got = _ct_sso_lock.acquire(timeout=lock_wait) if lock_wait else _ct_sso_lock.acquire(blocking=False)
+    if not got:
+        return {'ok': False, 'changed': False, 'message': 'another CloudTAK sign-in change is running'}
+    try:
+        return _ct_sso_turn_off_locked(plog, reason=reason)
+    except Exception as e:
+        plog(f'  ✗ CloudTAK turn off error: {_tak_sso_why(e)}')
+        return {'ok': False, 'changed': False, 'message': _tak_sso_why(e)}
+    finally:
+        _ct_sso_lock.release()
+
+
+def _ct_sso_cascade_off(plog, reason):
+    """Before something the CloudTAK sign-in depends on goes away (the TAK Server sign-in with its key pair, Authentik,
+    CloudTAK itself): switch the CloudTAK sign-in off first. Never raises; says so when it could not."""
+    try:
+        st = _ct_sso_setting()
+        if not (st.get('enabled') or st.get('clearing')):
+            return None
+        plog('CloudTAK Authentik sign-in was on: switching it off first ...')
+        res = _ct_sso_turn_off(plog, reason=reason, lock_wait=300)
+        if not res.get('ok'):
+            plog(f"  ⚠ could not switch the CloudTAK sign-in off ({res.get('message', '')}); password sign-in is not affected")
+        return res
+    except Exception as e:
+        plog(f'CloudTAK sign-in clean-up error (non-fatal): {_tak_sso_why(e)}')
+        return None
+
+
+def _ct_sso_boot_converge():
+    """Console start (Update Now ends here): put the env file, the api and Authentik back to the saved setting.
+    A daemon thread; waits for Authentik (a reboot starts it after CloudTAK) and asks again a few times."""
+    def run():
+        try:
+            st = _ct_sso_setting()
+            if not (st.get('enabled') or st.get('clearing')):
+                return
+            say = lambda m: print(f'Startup migration: CloudTAK sign-in: {m}', flush=True)
+            time.sleep(120)
+            for attempt in range(8):
+                if _ct_sso_setting().get('clearing') and not _ct_sso_setting().get('enabled'):
+                    break
+                res = _ct_sso_converge(say, trigger='boot')
+                if res.get('ok') or not str(res.get('message', '')).startswith('Authentik'):
+                    return
+                say(f'Authentik not ready yet ({attempt + 1}/8); asking again in 2 minutes')
+                time.sleep(120)
+        except Exception as e:
+            print(f'Startup migration: CloudTAK sign-in error (non-fatal): {_tak_sso_why(e)}', flush=True)
+    threading.Thread(target=run, daemon=True, name='ct-sso-converge').start()
+
+
+def _ct_sso_run_job(action):
+    """Run enable/disable in a thread; the page polls /api/takserver/sso/cloudtak/status for the log."""
+    def plog(m):
+        _ct_sso_job['log'].append(str(m).rstrip()[:300])
+        del _ct_sso_job['log'][:-200]
+
+    def run():
+        try:
+            res = _ct_sso_converge(plog, trigger='button', turn_on=True) if action == 'enable' else _ct_sso_turn_off(plog)
+            _ct_sso_job.update({'ok': bool(res.get('ok')), 'message': res.get('message', '')})
+        except Exception as e:
+            _ct_sso_job.update({'ok': False, 'message': _tak_sso_why(e)})
+        finally:
+            _ct_sso_job['running'] = False
+    with _ct_sso_job_lock:
+        if _ct_sso_job['running']:
+            return False
+        _ct_sso_job.update({'running': True, 'log': [], 'ok': None, 'message': '', 'action': action, 'started': time.time()})
+    threading.Thread(target=run, daemon=True, name='ct-sso-' + action).start()
+    return True
+
+
+@app.route('/api/takserver/sso/cloudtak/status')
+@login_required
+def takserver_sso_cloudtak_status():
+    job = {k: _ct_sso_job[k] for k in ('running', 'ok', 'message', 'action')}
+    job['log'] = list(_ct_sso_job['log'][-40:])
+    st = _ct_sso_state()
+    st['job'] = job
+    return jsonify(st)
+
+
+@app.route('/api/takserver/sso/cloudtak/enable', methods=['POST'])
+@login_required
+def takserver_sso_cloudtak_enable():
+    if _ct_sso_job['running'] or _tak_sso_job['running']:
+        return jsonify({'ok': False, 'error': 'A sign-in change is already running.'}), 409
+    st = _ct_sso_state()
+    if st.get('state') != 'off':
+        return jsonify({'ok': False, 'error': st.get('reason_text') or 'The CloudTAK sign-in cannot be turned on here.'}), 400
+    if not _ct_sso_run_job('enable'):
+        return jsonify({'ok': False, 'error': 'A sign-in change is already running.'}), 409
+    return jsonify({'ok': True, 'started': True})
+
+
+@app.route('/api/takserver/sso/cloudtak/disable', methods=['POST'])
+@login_required
+def takserver_sso_cloudtak_disable():
+    if _ct_sso_job['running']:
+        return jsonify({'ok': False, 'error': 'A sign-in change is already running.'}), 409
+    cur = _ct_sso_setting()
+    if not (cur.get('enabled') or cur.get('clearing')):
+        return jsonify({'ok': False, 'error': 'The CloudTAK sign-in is not turned on by infra-TAK.'}), 400
+    if not _ct_sso_run_job('disable'):
+        return jsonify({'ok': False, 'error': 'A sign-in change is already running.'}), 409
     return jsonify({'ok': True, 'started': True})
 
 
@@ -151297,6 +151856,13 @@ def _startup_migrations():
             _tak_sso_boot_converge()
         except Exception as _sso_err:
             print(f"Startup migration: single sign-on error (non-fatal): {_sso_err}")
+
+        # ops #1550 part 2 — open CloudTAK with the Authentik sign-in. Does nothing on a box where that
+        # button was never pressed. Waits for Authentik, then puts the env file and the api back as saved.
+        try:
+            _ct_sso_boot_converge()
+        except Exception as _ct_sso_err:
+            print(f"Startup migration: CloudTAK sign-in error (non-fatal): {_ct_sso_err}")
 
         # v0.9.29 — self-heal mediamtx-webeditor writable paths on existing installs
         # that pre-date the deploy-time chown. The upstream mediamtx_config_editor.py

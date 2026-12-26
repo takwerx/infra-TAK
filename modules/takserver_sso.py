@@ -408,3 +408,179 @@ def page_state(tak_installed, authentik_installed, ldap_connected, two_server, h
     if not admin_group_present:
         return out('unavailable', 'no-admin-group')
     return out('off', '', admin_note)
+
+
+# ==================================================================================================
+# CloudTAK sign-in with the same Authentik (ops #1550, part 2; opt-in, off by default)
+# ==================================================================================================
+#
+# CloudTAK 14.20 and newer has OpenID Connect built in. It reads `CLOUDTAK_Config_oidc_*` from its api
+# container's environment (upstream turns each `CLOUDTAK_Config_a_b` into the setting `a::b` and writes it to
+# its database at every start; removing a variable later does NOT take the setting back out of the database).
+# The sign-in sends the user's token to the TAK Server `<oauth>` trust above and asks TAK for a client
+# certificate, so the CloudTAK provider signs with the SAME key pair as the TAK provider (✅ spike, Dec 23).
+#
+# Facts (✅ = seen on a box, Dec 23 spike on CloudTAK 14.20.3; re-checked on 14.21.10 before this ships):
+#   * a TAK Portal user has no email, and CloudTAK refuses a sign-in without one;
+#   * Authentik's built-in `email` scope says `email_verified: false`, and CloudTAK refuses that;
+#   * CloudTAK names the TAK certificate by the email, and TAK refuses a certificate whose name is not the
+#     sign-in name. So the CloudTAK provider (only that one) gets its own `email` scope that returns the user
+#     name as the email, verified. Every other Authentik app keeps the normal `email` scope;
+#   * the redirect address is https://<CloudTAK name>/api/login/oidc/callback; Caddy needs no new rule.
+
+CT_SLUG = 'cloudtak-sso'                  # the Authentik application (hidden from the launcher)
+CT_PROVIDER_NAME = 'CloudTAK SSO'
+CT_MAPPING_NAME = 'infra-TAK CloudTAK SSO email'
+CT_SETTING = 'tak_sso_cloudtak'           # key in settings.json (never holds the client secret)
+CT_MIN_VERSION = (14, 20, 0)              # the first CloudTAK with built-in OpenID Connect
+CT_ENV_FILE = 'cloudtak-oidc.env'         # in the CloudTAK folder, mode 600: the only place the secret is written
+CT_BUTTON_NAME = 'Authentik'              # the text on CloudTAK's sign-in button
+CT_SCOPES = ('openid', 'profile')         # the `email` scope is replaced by CT_EMAIL_EXPRESSION
+CT_EMAIL_EXPRESSION = 'return {"email": request.user.username, "email_verified": True}'
+CT_ENV_PREFIX = 'CLOUDTAK_Config_oidc_'
+CT_ENV_KEYS = ('enabled', 'discovery', 'client', 'secret', 'name')
+
+CT_REASONS = {
+    'ct-no-cloudtak': 'CloudTAK is not installed on this box.',
+    'ct-remote': 'CloudTAK runs on another host here. Authentik sign-in for CloudTAK is not offered for that layout yet.',
+    'ct-no-tak-sso': ('Turn on the TAK Server sign-in above first. CloudTAK uses the same sign-in to get its '
+                      'TAK Server certificate.'),
+    'ct-unknown-version': 'infra-TAK could not read the CloudTAK version.',
+    'ct-old': ('This CloudTAK is older than 14.20 and has no Authentik sign-in. '
+               'Update CloudTAK first; then this button appears.'),
+    'ct-operator': ('CloudTAK already has an OpenID sign-in that infra-TAK did not write. '
+                    'infra-TAK leaves it alone and writes nothing.'),
+    'ct-no-domain': 'CloudTAK has no domain name here. Authentik sign-in needs a public name with a real certificate.',
+    'ct-no-cert': ('The CloudTAK address does not have a certificate that browsers trust (for example a '
+                   'self-signed one). Give it a real certificate first.'),
+    'ct-odd-port': ('Caddy on this box does not use the standard HTTPS port (443). Authentik sign-in for '
+                    'CloudTAK is not offered for that setup yet.'),
+}
+
+
+def cloudtak_redirect_uri(map_host):
+    return 'https://%s/api/login/oidc/callback' % map_host.strip().lower()
+
+
+def cloudtak_mapping_payload():
+    """The scope mapping that replaces the built-in `email` scope on the CloudTAK provider only."""
+    return {'name': CT_MAPPING_NAME, 'scope_name': 'email', 'expression': CT_EMAIL_EXPRESSION}
+
+
+def cloudtak_provider_payload(map_host, flow_pk, inv_flow_pk, keypair_pk, scope_pks, mapping_pk):
+    """The CloudTAK OAuth2 provider, written whole every time (the target, never max(cur, target)).
+
+    Same signing key pair as the TAK provider (TAK checks the signature only); one exact redirect address;
+    confidential client; `openid` + `profile` from Authentik and OUR `email` scope; no `offline_access`."""
+    return {
+        'name': CT_PROVIDER_NAME,
+        'authorization_flow': flow_pk,
+        'invalidation_flow': inv_flow_pk,
+        'client_type': 'confidential',
+        'redirect_uris': [{'matching_mode': 'strict', 'url': cloudtak_redirect_uri(map_host)}],
+        'signing_key': keypair_pk,
+        'property_mappings': list(scope_pks) + [mapping_pk],
+        'sub_mode': 'user_username',
+        'issuer_mode': 'per_provider',
+        'include_claims_in_id_token': True,
+        'grant_types': list(GRANT_TYPES),
+    }
+
+
+def cloudtak_app_payload(provider_pk):
+    return {'name': CT_PROVIDER_NAME, 'slug': CT_SLUG, 'provider': provider_pk, 'meta_launch_url': 'blank://blank'}
+
+
+_ENV_VALUE_RE = re.compile(r'^[A-Za-z0-9._~+/=:-]*$')
+
+
+def cloudtak_env_text(discovery, client_id, client_secret, name=CT_BUTTON_NAME):
+    """The env file text that turns the sign-in ON (compose `env_file` format: KEY=value, one per line).
+
+    A value with a `$`, a quote, a space or a line break would be changed by compose or would break the file,
+    so it is refused (Authentik's ids and secrets are letters and digits)."""
+    vals = {'enabled': 'true', 'discovery': discovery, 'client': client_id, 'secret': client_secret, 'name': name}
+    for k, v in vals.items():
+        if not isinstance(v, str) or (k != 'name' and not v) or not _ENV_VALUE_RE.match(v):
+            raise ValueError('value for %s cannot go in the env file' % k)
+    return ''.join('%s%s=%s\n' % (CT_ENV_PREFIX, k, vals[k]) for k in CT_ENV_KEYS)
+
+
+def cloudtak_env_off_text():
+    """The env file text for ONE api start that takes the sign-in back out of CloudTAK's database.
+
+    CloudTAK keeps the last value it saw, so removing the variables is not enough: it must start once with
+    enabled=false and empty values (the secret is blanked in its database too)."""
+    return ''.join('%s%s=%s\n' % (CT_ENV_PREFIX, k, 'false' if k == 'enabled' else '') for k in CT_ENV_KEYS)
+
+
+def cloudtak_env_is_on(text):
+    return bool(re.search(r'(?m)^%senabled=true\s*$' % re.escape(CT_ENV_PREFIX), text or ''))
+
+
+def cloudtak_env_matches(text, discovery, client_id, client_secret, name=CT_BUTTON_NAME):
+    try:
+        return (text or '').strip() == cloudtak_env_text(discovery, client_id, client_secret, name).strip()
+    except ValueError:
+        return False
+
+
+def has_operator_oidc(*texts):
+    """True when any of the given file texts (CloudTAK's .env, its override) sets a CloudTAK OpenID variable.
+
+    Our own variables live in CT_ENV_FILE, which is never passed here, so a hit is the operator's own."""
+    return any(re.search(r'(?m)^\s*-?\s*["\']?%s' % re.escape(CT_ENV_PREFIX), t or '') for t in texts)
+
+
+def cloudtak_version_ok(version):
+    """True for a (major, minor, patch) tuple at or above CT_MIN_VERSION."""
+    return bool(version) and tuple(version) >= CT_MIN_VERSION
+
+
+def cloudtak_page_state(tak_sso_on, installed, remote, version, has_domain, cert_ok, standard_port, enabled,
+                        present=True, operator_oidc=False):
+    """{'state', 'reason', 'reason_text'} for the CloudTAK button under the TAK Server sign-in.
+
+    state: 'unavailable' (no button; reason says why), 'off' (button: turn on), 'on' (button: turn off),
+    'operator' (the operator's own OpenID setting; nothing is written), 'drift' (on, but a part is missing).
+    Ownership comes from `enabled` (our saved setting). `present`: our env file is in place."""
+    def out(state, reason=''):
+        text = CT_REASONS.get(reason, '')
+        if reason == 'ct-old' and version:
+            text = text.replace('This CloudTAK is', 'This CloudTAK (%d.%d.%d) is' % tuple(version), 1)
+        return {'state': state, 'reason': reason, 'reason_text': text}
+
+    if enabled:
+        if not tak_sso_on:
+            return out('drift', 'ct-no-tak-sso')
+        if not installed:
+            return out('drift', 'ct-no-cloudtak')
+        if remote:
+            return out('drift', 'ct-remote')
+        if version and not cloudtak_version_ok(version):
+            return out('drift', 'ct-old')
+        return out('on' if present else 'drift')
+    if not installed:
+        return out('unavailable', 'ct-no-cloudtak')
+    if remote:
+        return out('unavailable', 'ct-remote')
+    if not tak_sso_on:
+        return out('unavailable', 'ct-no-tak-sso')
+    if not version:
+        return out('unavailable', 'ct-unknown-version')
+    if not cloudtak_version_ok(version):
+        return out('unavailable', 'ct-old')
+    if operator_oidc:
+        return out('operator', 'ct-operator')
+    if not has_domain:
+        return out('unavailable', 'ct-no-domain')
+    if not standard_port:
+        return out('unavailable', 'ct-odd-port')
+    if not cert_ok:
+        return out('unavailable', 'ct-no-cert')
+    return out('off')
+
+
+CT_ON_NOTE = ('CloudTAK shows an "Authentik" button on its sign-in page. The password sign-in stays on. '
+              'Signing in with Authentik does not make anyone a CloudTAK admin. '
+              'If you disable a user in Authentik, they can stay signed in to CloudTAK for up to 1 hour.')

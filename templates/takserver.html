@@ -396,6 +396,51 @@ function takPurgeFailed(){
   load();
 })();
 </script>
+<div id="ctsso-card" class="card" style="display:none;margin-bottom:24px;border-color:rgba(59,130,246,.35);background:rgba(59,130,246,.06)">
+<div class="card-title">☁️ Open CloudTAK with your Authentik sign-in</div>
+<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:10px">This adds an "Authentik" button to the CloudTAK sign-in page. It is off until you turn it on. You need the Authentik sign-in for TAK Server above, CloudTAK 14.20 or newer on this server, and real certificates for the CloudTAK and Authentik names. Turning it on or off restarts the CloudTAK api once (about 1 minute). TAK Server does not restart. The CloudTAK password sign-in stays on.</p>
+<div id="ctsso-status" style="font-family:'JetBrains Mono',monospace;font-size:13px;margin-bottom:10px"></div>
+<div id="ctsso-note" style="font-size:12px;color:var(--text-dim);margin-bottom:10px"></div>
+<button type="button" id="ctsso-btn" style="display:none;padding:10px 20px;background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff;border:none;border-radius:10px;font-family:'JetBrains Mono',monospace;font-size:13px;font-weight:600;cursor:pointer"></button>
+<pre id="ctsso-log" style="display:none;margin-top:10px;padding:10px 12px;background:var(--bg-deep,rgba(0,0,0,.25));border:1px solid var(--border);border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-secondary);white-space:pre-wrap;max-height:220px;overflow:auto"></pre>
+</div>
+<script>
+(function(){
+  var card=document.getElementById("ctsso-card"),st=document.getElementById("ctsso-status"),note=document.getElementById("ctsso-note"),
+      btn=document.getElementById("ctsso-btn"),log=document.getElementById("ctsso-log"),timer=null;
+  if(!card){return;}
+  function paint(d){
+    var job=d.job||{}, busy=!!job.running;
+    // No CloudTAK on this server: the card would only be noise.
+    if(d.state==="unavailable"&&d.reason==="ct-no-cloudtak"&&!busy){card.style.display="none";return;}
+    card.style.display="block";
+    var color="var(--text-dim)", text="";
+    if(d.state==="on"){color="var(--green)";text="✓ On: CloudTAK shows an Authentik button at "+(d.map_host||"your CloudTAK name");}
+    else if(d.state==="drift"){color="var(--yellow)";text="⚠ On, but "+(d.reason_text||"the CloudTAK sign-in variables are missing. They are put back at the next console start, or turn it off and on.");}
+    else if(d.state==="off"){text="Off";}
+    else if(d.state==="operator"){text="Not changed: "+(d.reason_text||"");}
+    else {text="Not available: "+(d.reason_text||"");}
+    st.style.color=color; st.textContent=text; note.textContent=d.note||"";
+    btn.style.display="none";
+    if(!busy&&d.state==="off"){btn.textContent="Turn on (restarts the CloudTAK api once)";btn.style.display="inline-block";btn.dataset.act="enable";}
+    if(!busy&&(d.state==="on"||d.state==="drift")){btn.textContent="Turn off (restarts the CloudTAK api once)";btn.style.display="inline-block";btn.dataset.act="disable";}
+    if(busy||(job.log&&job.log.length)){log.style.display="block";log.textContent=(job.log||[]).join("\n")+(busy?"\n… working (about 1 to 3 minutes)":(job.message?"\n"+job.message:""));}
+    if(busy&&!timer){timer=setInterval(load,4000);} if(!busy&&timer){clearInterval(timer);timer=null;}
+  }
+  function load(){fetch("/api/takserver/sso/cloudtak/status",{credentials:"same-origin"}).then(function(r){return r.json();}).then(paint).catch(function(){});}
+  btn.addEventListener("click",function(){
+    var act=btn.dataset.act; if(!act){return;}
+    if(act==="disable"&&!confirm("Turn off the Authentik button on CloudTAK? The CloudTAK api restarts once. Password sign-in is not changed.")){return;}
+    if(act==="enable"&&!confirm("Turn on the Authentik button on CloudTAK? The CloudTAK api restarts once (about 1 minute). Password sign-in is not changed.")){return;}
+    btn.style.display="none";
+    fetch("/api/takserver/sso/cloudtak/"+act,{method:"POST",credentials:"same-origin"}).then(function(r){return r.json();}).then(function(d){
+      if(!d.ok){note.textContent=d.error||"Could not start.";}
+      load();
+    }).catch(function(){note.textContent="Request failed.";});
+  });
+  load();
+})();
+</script>
 <div class="section-title">Access</div>
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">
 <div class="btn-row" style="gap:10px">
