@@ -162,6 +162,7 @@ def _run_move(tmp, fail_dump=False, begin_raises=False, boom_in_setup=False):
             'load_settings': lambda: {}, 'save_settings': lambda s: None,
             '_get_tak_deployment_config': lambda s: {'database': {}, 'server_one': {}},
             '_coreconfig_db_tls_converge': lambda cc, s: cc,
+            '_coreconfig_set_db_password': lambda cc, pw, count=0: __import__('re').sub(r'(<connection[^>]*password=")([^"]*)(")', lambda m: m.group(1) + pw + m.group(3), cc, count=count),  # ops #2255 stand-in
             '_sync_guarddog_remote_db_from_settings': sync_gd,
             '_deploy_health_agent_to_server_one': lambda s1: (True, 'health agent ok'),
             '_split_db_confirm_tak_connected': lambda *a, **k: ev.append(('close-plaintext', state['paused'])) or True,

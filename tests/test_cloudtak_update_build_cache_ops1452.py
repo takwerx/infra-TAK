@@ -148,6 +148,7 @@ def _run_update_top(fake, tmp_path):
         '_get_cloudtak_deployment_config': lambda s: {'target_mode': 'local'},
         '_get_cloudtak_target_release_tag': lambda *a, **k: 'v14.4.2',
         '_cloudtak_needs_minio_hop': lambda tag: False, '_cloudtak_minio_hop_tag': lambda: None,
+        '_cloudtak_plugin_security_blockers': lambda *a, **k: [],   # ops #1523: not under test here
         '_cloudtak_running_version': lambda *a, **k: '14.0.1',
         '_mod_result_versions': lambda *a, **k: calls.append(('versions', a)),
         'subprocess': type('S', (), {'run': staticmethod(tripwire), 'Popen': staticmethod(tripwire)}),

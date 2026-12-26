@@ -674,6 +674,9 @@ async function loadSecurityConfig(){
   }catch(e){if(msg)msg.textContent='Could not load';}
 }
 
+// ops #2561: a refused or failed start leaves nothing running, so the log box must not say "Starting...".
+function _takHideStartLog(logEl){if(logEl){logEl.textContent='';logEl.style.display='none';}}
+
 async function saveSecurityConfig(){
   var input=document.getElementById('security-config-validity-days');
   var btn=document.getElementById('security-config-save-btn');
@@ -686,7 +689,7 @@ async function saveSecurityConfig(){
   try{
     var r=await fetch('/api/takserver/security-config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({validity_days:v})});
     var d=await r.json();
-    if(d.success){msg.textContent=d.message||'Saved. TAK Server restarted.';msg.style.color='var(--green)';if(d.validity_days!=null)input.value=d.validity_days;}
+    if(d.success){msg.textContent=d.message||'Saved. TAK Server restarted.';msg.style.color=d.unchanged?'var(--text-dim)':'var(--green)';if(d.validity_days!=null)input.value=d.validity_days;}
     else{msg.textContent=d.error||'Failed';msg.style.color='var(--red)';}
   }catch(e){msg.textContent=e.message||'Request failed';msg.style.color='var(--red)';}
   if(btn)btn.disabled=false;
@@ -715,6 +718,7 @@ async function rotateIntCA(){
     var r=await fetch('/api/takserver/rotate-intca',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     var d=await r.json();
     if(d.error){
+      _takHideStartLog(logEl);
       if(msg){msg.textContent=d.error;msg.style.color='var(--red)';}
       if(btn)btn.disabled=false;
       return;
@@ -722,6 +726,7 @@ async function rotateIntCA(){
     if(msg){msg.textContent='Rotation in progress...';}
     pollRotateLog();
   }catch(e){
+    _takHideStartLog(logEl);
     if(msg){msg.textContent='Error: '+e.message;msg.style.color='var(--red)';}
     if(btn)btn.disabled=false;
   }
@@ -970,6 +975,20 @@ function pollRevokeLog(){
   }).catch(function(){setTimeout(pollRevokeLog,2000);});
 }
 
+// ops #2561: a page reload in the middle of Revoke used to lose the log. The job runs on the server, so on
+// load ask for its status and, if it is still running (or CloudTAK's sign-out step is), pick the polling up again.
+function resumeRevokeLog(){
+  return fetch('/api/takserver/revoke-old-ca/status').then(function(r){return r.json();}).then(function(d){
+    if(d&&(d.running||d.ct_running)){
+      var msgEl=document.getElementById('revoke-ca-msg');
+      if(msgEl&&d.running){msgEl.textContent='Revoke in progress...';msgEl.style.color='var(--text-dim)';}
+      pollRevokeLog._refreshed=false;
+      pollRevokeLog();
+    }
+  }).catch(function(){});
+}
+if(document.getElementById('revoke-ca-msg')){resumeRevokeLog();}
+
 async function rotateRootCA(){
   var rootInput=document.getElementById('rotate-root-name');
   var intInput=document.getElementById('rotate-root-int-name');
@@ -992,6 +1011,7 @@ async function rotateRootCA(){
     var r=await fetch('/api/takserver/rotate-rootca',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     var d=await r.json();
     if(d.error){
+      _takHideStartLog(logEl);
       if(msg){msg.textContent=d.error;msg.style.color='var(--red)';}
       if(btn)btn.disabled=false;
       return;
@@ -999,6 +1019,7 @@ async function rotateRootCA(){
     if(msg){msg.textContent='Root CA rotation in progress...';}
     pollRootRotateLog();
   }catch(e){
+    _takHideStartLog(logEl);
     if(msg){msg.textContent='Error: '+e.message;msg.style.color='var(--red)';}
     if(btn)btn.disabled=false;
   }

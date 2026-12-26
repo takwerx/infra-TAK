@@ -620,3 +620,68 @@ function gdResumeAlerts(){gdSetPause(false,'');}
   gdRenderEmailChips();
   gdLoadRestarts();
 })();
+
+/* ops #2276 (public #1108): Guard Dog maintenance mode. One switch with an END TIME. The console
+   writes the end time to /var/lib/takguard/maintenance; every acting watcher stands down until
+   then. gdMaintView(st) is pure (state in, text and flags out) so a test can run it in node. */
+function gdMaintView(st){
+  st=st||{};
+  var out={active:!!st.active,warn:'',line:'',hoursButtons:[]};
+  var choices=(st.choices_hours&&st.choices_hours.length)?st.choices_hours:[1,4,8,24,72];
+  out.hoursButtons=choices.map(function(h){return {hours:h,label:h+(h===1?' hour':' hours')};});
+  if(st.active){
+    var s=+st.seconds_left||0,m=Math.max(Math.round(s/60),1),h=Math.floor(m/60);
+    var left=h>0?(h+'h '+(m%60)+'m'):(m+'m');
+    var endTxt=st.until?new Date(st.until*1000).toLocaleString():'';
+    out.line='Maintenance mode is ON. Guard Dog changes nothing and sends no repair alerts until '+endTxt+' ('+left+' left).';
+  }else{
+    out.line='Maintenance mode is off. Guard Dog is watching and repairing as normal.';
+  }
+  if(st.scripts_ready===false){
+    out.warn='The Guard Dog scripts on this server are older than this page. They do not know about maintenance mode yet, so this switch will not stop them. Update Guard Dog first.';
+  }
+  return out;
+}
+function gdMaintRender(st){
+  var box=document.getElementById('gd-maint-state');
+  if(!box)return;
+  var v=gdMaintView(st);
+  var banner=document.getElementById('gd-maint-banner');
+  box.innerHTML=(v.active?'<strong style="color:var(--yellow)">':'<span style="color:var(--green)">')+gdEsc(v.line)+(v.active?'</strong>':'</span>');
+  var w=document.getElementById('gd-maint-warn');
+  if(w){w.textContent=v.warn;w.style.display=v.warn?'block':'none';}
+  var endBtn=document.getElementById('gd-maint-end-btn');
+  if(endBtn)endBtn.style.display=v.active?'':'none';
+  var startRow=document.getElementById('gd-maint-start-row');
+  if(startRow)startRow.style.display=v.active?'none':'flex';
+  if(banner)banner.style.display=v.active?'block':'none';
+}
+function gdMaintLoad(){
+  var box=document.getElementById('gd-maint-state');
+  if(!box)return;
+  fetch('/api/guarddog/maintenance',{credentials:'same-origin'})
+    .then(function(r){return r.json();}).then(function(d){
+      if(d.error){box.textContent=d.error;return;}
+      gdMaintRender(d);
+    }).catch(function(){box.textContent='Could not read maintenance mode.';});
+}
+function gdMaintCall(method,body){
+  var msg=document.getElementById('gd-maint-msg');
+  if(msg){msg.textContent='Saving...';msg.style.color='var(--text-dim)';}
+  var opt={method:method,credentials:'same-origin'};
+  if(body){opt.headers={'Content-Type':'application/json'};opt.body=JSON.stringify(body);}
+  fetch('/api/guarddog/maintenance',opt)
+    .then(function(r){return r.json();}).then(function(d){
+      if(msg){msg.textContent=d.success?(method==='DELETE'?'Maintenance mode ended. Guard Dog works as normal.':'Maintenance mode is ON.'):(d.error||'Failed');
+              msg.style.color=d.success?'var(--green)':'var(--red)';}
+      if(!d.error)gdMaintRender(d);
+    }).catch(function(e){if(msg){msg.textContent=e.message||'Request failed';msg.style.color='var(--red)';}});
+}
+function gdMaintStart(hours){gdMaintCall('POST',{hours:+hours});}
+function gdMaintEnd(){gdMaintCall('DELETE',null);}
+(function(){
+  if(document.getElementById('gd-maint-section')){
+    gdMaintLoad();
+    setInterval(gdMaintLoad,60000);   /* picks up an end time that passed while the page sat open */
+  }
+})();

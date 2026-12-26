@@ -48,7 +48,8 @@ def check(scen, plan):
     for p in S:
         for n, (la, lo) in stops.items():
             if abs(p[1] - la) < 0.001 and abs(p[2] - lo) < 0.001:
-                visits.append((p[0], n))
+                if not visits or visits[-1][1] != n:    # a FARP hold gives two points: keep the arrival
+                    visits.append((p[0], n))
                 break
     vt = [v[0] for v in visits]
 
@@ -177,6 +178,24 @@ def check(scen, plan):
             if not (local.hour >= 20 or (local.hour == 0 and local.minute == 0)):
                 problems.append(f'{vt / 3600:6.2f}h {n}: Santa arrives {local.strftime("%H:%M")} local, '
                                 f'not between 20:00 and midnight')
+    # heights: never below the ground or above cruise (the engine allows 30000 m)
+    for p in S:
+        if not 0.0 <= p[3] <= B.CRUISE_HAE_M:
+            problems.append(f'{p[0] / 3600:6.2f}h Santa is at {p[3]} m, want 0 to {B.CRUISE_HAE_M:.0f}')
+    # FARPs: each is a fixed unit on a stop; Santa lands there (hae 0) and lifts off from the same spot later
+    farp_units = [e for e in scen['entities'] if e['id'].startswith('farp')]
+    if len(farp_units) != len(B.FARP_NAMES):
+        problems.append(f'{len(farp_units)} FARP units, want {len(B.FARP_NAMES)}')
+    for e in farp_units:
+        checked += 1
+        la, lo = e['path']['points'][0][1:3]
+        if not any(abs(la - sl) < 0.001 and abs(lo - sn) < 0.001 for sl, sn in stops.values()):
+            problems.append(f'{e["callsign"]}: not on a stop')
+        here = [p for p in S if abs(p[1] - la) < 0.001 and abs(p[2] - lo) < 0.001]
+        if len(here) != 2 or here[0][3] != 0.0 or here[1][3] != 0.0 or not 60 <= here[1][0] - here[0][0] <= 7200:
+            problems.append(f'{e["callsign"]}: Santa does not land there and wait (points: {here})')
+        elif not (e['spawn_at_s'] < here[0][0] and here[1][0] < e['despawn_at_s']):
+            problems.append(f'{e["callsign"]}: not on the map for the whole landing')
     for c, vt in last_in.items():            # every country is delivered once, none twice
         if delivered.get(c, 0) != 1:
             problems.append(f'{vt / 3600:6.2f}h {c}: named in {delivered.get(c, 0)} delivered lines, want 1')
