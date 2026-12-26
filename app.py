@@ -29285,6 +29285,11 @@ def _parse_firewalld_rich(rule):
     return (to, action, src or 'Anywhere')
 
 
+# ops #2722 (CodeQL py/stack-trace-exposure): the firewall status answers a read failure with this one
+# fixed message, never with text built from the exception. The real reason goes to the console log.
+_FW_STATUS_READ_ERROR = 'Could not read the firewall status. The console log has the reason.'
+
+
 def _firewalld_status_local():
     """Return local firewall status NORMALIZED to the exact same shape + line format
     UFW produces, so the Firewall UI renders identically on every OS — firewalld is
@@ -29327,7 +29332,8 @@ def _firewalld_status_local():
                 'rules_numbered': numbered, 'rules_meta': meta,
                 'raw': raw, 'raw_numbered': raw, 'backend': 'firewalld'}
     except Exception as e:
-        return {'supported': False, 'error': str(e)[:160], 'enabled': False, 'rules': [], 'rules_numbered': []}
+        print('Firewall status: could not read the firewall: %s' % str(e)[:300], flush=True)
+        return {'supported': False, 'error': _FW_STATUS_READ_ERROR, 'enabled': False, 'rules': [], 'rules_numbered': []}
 
 
 def _firewall_status_local():
@@ -29369,7 +29375,8 @@ def _firewall_status_local():
             rules_numbered.append(ln)
         return {'supported': True, 'enabled': enabled, 'rules': rules, 'rules_numbered': rules_numbered, 'raw': out, 'raw_numbered': out_n}
     except Exception as e:
-        return {'supported': False, 'error': str(e)[:160], 'enabled': False, 'rules': [], 'rules_numbered': []}
+        print('Firewall status: could not read the firewall: %s' % str(e)[:300], flush=True)
+        return {'supported': False, 'error': _FW_STATUS_READ_ERROR, 'enabled': False, 'rules': [], 'rules_numbered': []}
 
 
 # ==========================================================================
