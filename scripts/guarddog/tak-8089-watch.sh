@@ -3,6 +3,11 @@
 # gd_stack_restore_standdown in _gd-tak-lib.sh — this script does not source it).
 _sr="$(head -c 32 /var/lib/takguard/stack-restore 2>/dev/null | tr -cd '0-9')"
 [ -n "$_sr" ] && [ "$(date +%s)" -lt "$_sr" ] 2>/dev/null && exit 0
+# TAK Server run by another tool: not this watch's to restart. The same test as gd_root_file_trusted in
+# _gd-tak-lib.sh (this script does not source it). Exits without a restarts.log line, like the check above.
+_tm="${TAK_MANAGED_EXTERNALLY_FILE:-/etc/infratak/tak-managed-externally}"
+[ -n "$(find "$_tm" -maxdepth 0 -type f -uid "${GD_ROOT_UID:-0}" ! -perm -0002 ! -perm -0020 -print 2>/dev/null)" ] \
+  && [ -n "$(find "$(dirname "$_tm")" -maxdepth 0 -type d -uid "${GD_ROOT_UID:-0}" ! -perm -0002 ! -perm -0020 -perm -0001 -print 2>/dev/null)" ] && exit 0
 
 SERVER_IDENTIFIER=$(cat /opt/tak-guarddog/server_identifier 2>/dev/null || echo "$(hostname)")
 STATE_DIR="/var/lib/takguard"

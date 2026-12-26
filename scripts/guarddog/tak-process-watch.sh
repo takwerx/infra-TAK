@@ -14,6 +14,7 @@ if [ -s "${GD_BOOT_DEFERRED:-/var/lib/takguard/boot-deferred}" ] && type gd_boot
   _def_n="$(gd_boot_start_deferred)"
   [ -n "$_def_n" ] && [ "$_def_n" != 0 ] && echo "$(date): boot safety net: started $_def_n container(s) the boot sequencer stopped (tak-post-start.sh did not start them)" >> /var/log/takguard/restarts.log
 fi
+type gd_tak_managed_externally >/dev/null 2>&1 && gd_tak_managed_externally tak-process-watch && exit 0
 
 SERVER_IDENTIFIER=$(cat /opt/tak-guarddog/server_identifier 2>/dev/null || echo "$(hostname)")
 ALERT_SENT_FILE="/var/lib/takguard/process_alert_sent"

@@ -15,6 +15,7 @@
 # Defense until TAK fixes the leak upstream; the clean restart below clears the rows.
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
 type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown tak-oom-watch && exit 0
+type gd_tak_managed_externally >/dev/null 2>&1 && gd_tak_managed_externally tak-oom-watch && exit 0
 
 SERVER_IDENTIFIER=$(cat /opt/tak-guarddog/server_identifier 2>/dev/null || echo "$(hostname)")
 LOGDIR="/opt/tak/logs"

@@ -96,6 +96,7 @@ _log()  { echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') | $1" >> "$LOGFILE"; }
 # gd_is_container and gd_tak_expected_java (the 5.9 closed-row filter below asks them) live here. Without
 # this line the filter never switched on, on a real box (10.5.0 T8, seen on a 5.9 Rocky box).
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
+type gd_tak_managed_externally >/dev/null 2>&1 && gd_tak_managed_externally tak-session-watch && exit 0
 # ops #1999: a clean check keeps the leftover memory ($SEEN_FILE). One clean read (a ghost row the
 # API lists badly for a moment) used to erase it, and the same entry then mailed again as news, over
 # and over (test8, Dec 6 to 9). An entry is forgotten when TAK restarts or after a day unseen (above).
