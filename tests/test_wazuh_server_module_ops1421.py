@@ -99,7 +99,8 @@ def test_alert_rows_carry_only_the_fields_we_choose_never_the_log_line():
     assert [r['text'] for r in rows] == ['new', 'old']          # newest first
     assert rows[0]['level'] == 0
     assert 'CALLSIGN' not in json.dumps(rows) and '1.2.3.4' not in json.dumps(rows)
-    assert set(rows[0]) == {'time', 'level', 'rule', 'text', 'agent'}
+    assert set(rows[0]) == {'id', 'time', 'level', 'rule', 'text', 'agent', 'groups', 'kind', 'title', 'what', 'why',
+                            'todo', 'priority', 'priority_name', 'source'}
     assert len(S.parse_alerts([lines[0]] * 500, limit=100)) == 100
 
 
@@ -140,7 +141,7 @@ def test_deploy_runs_the_broker_steps_in_order_and_saves_the_install(tmp_path):
     c = Console(tmp_path, {'preflight': GOOD_PRE, 'install': {'ok': True, 'steps': ['made certificates']}})
     job = {}
     S.deploy(c.ctx, job, {'where': 'same', 'server': 'wazuh.example.org', 'allow': ['10.0.0.5'], 'connect_agent': False})
-    assert c.actions() == ['preflight', 'install', 'pull', 'pull', 'pull', 'up']
+    assert c.actions() == ['preflight', 'install', 'pull', 'pull', 'pull', 'up', 'dashboard_ca']
     assert [x['image'] for x in c.calls if x['action'] == 'pull'] == list(S.IMAGES)
     assert c.calls[1] == {'action': 'install', 'server': 'wazuh.example.org', 'allow': ['10.0.0.5']}
     assert c.settings['wazuh_server']['version'] == S.PIN_VERSION and c.settings['wazuh_server']['revision'] == S.REVISION
@@ -264,7 +265,7 @@ def test_update_is_offered_only_for_an_older_pin_and_keeps_the_saved_choices(tmp
     assert S.get_version_info(c.ctx)['update_available'] is True
     assert S.update(c.ctx)['success'] is True
     assert c.calls[0] == {'action': 'install', 'server': 'w.example.org', 'allow': ['10.0.0.5']}
-    assert c.actions() == ['install', 'pull', 'pull', 'pull', 'up']
+    assert c.actions() == ['install', 'pull', 'pull', 'pull', 'up', 'dashboard_ca']
     assert S.get_version_info(c.ctx)['update_available'] is False
     c.calls.clear()
     assert S.update(c.ctx)['success'] is False and c.calls == []            # already current: nothing is sent
@@ -411,8 +412,11 @@ def test_the_server_page_tables_fit_a_phone():
     cut off the right side (Containers, Disk free) and the alerts table lost its 'What happened' column. The real proof
     is the phone screenshot; this keeps the two rules that fix it from being removed."""
     assert '.config-table td:not(:first-child){overflow-wrap:anywhere}' in TEMPLATE
-    media = TEMPLATE[TEMPLATE.index('@media(max-width:700px){\n.config-table'):]
-    assert '.alerts-table tr{display:block' in media and '.alerts-table td{display:block' in media
+    # Step 2d-a (ops #1421): alerts are blocks, not a table. A block wraps at any width, so the 'What happened' text can
+    # not be cut off. Keep it that way: no table for alerts, and long words break.
+    assert 'alerts-table' not in TEMPLATE
+    assert re.search(r'\.alert-item\{[^}]*overflow-wrap:anywhere', TEMPLATE)
+    assert '.alert-item .alert-head{display:flex;flex-wrap:wrap' in TEMPLATE
 
 
 # AJ's picks (ops #1421, Wed Dec 9, 2026): Material Symbols "threat_intelligence" for the Wazuh agent and "memory_alt"

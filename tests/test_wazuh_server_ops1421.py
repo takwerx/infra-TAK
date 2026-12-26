@@ -303,7 +303,8 @@ def tree(tmp_path, monkeypatch):
              'WSRV_ALERTS': str(home / 'logs' / 'alerts' / 'alerts.json'),
              'WSRV_GUARD_SCRIPT': str(guard_dir / 'infratak-wazuh-guard'),
              'WSRV_GUARD_UNIT': str(unit_dir / B.WSRV_GUARD_UNIT_NAME),
-             'WSRV_SYSCTL': str(sysctl_dir / '99-infratak-wazuh.conf')}
+             'WSRV_SYSCTL': str(sysctl_dir / '99-infratak-wazuh.conf'),
+             'WSRV_CA_FILE': str(tmp_path / 'etc' / 'caddy-wazuh-dashboard-ca.pem')}
     for k, v in paths.items():
         monkeypatch.setattr(B, k, v)
     monkeypatch.setattr(B, '_WSRV_UID', os.getuid())
@@ -719,6 +720,22 @@ def test_alerts_are_read_from_a_plain_file_and_capped(tree):
     assert all(len(x) <= B.WSRV_ALERTS_MAX_LINE for x in r['lines'])
 
 
+def test_read_alerts_says_truncated_when_the_byte_limit_cut_the_file_even_with_few_lines(tree):
+    d = _alerts_dir(tree)
+    long_line = '{"pad":"' + 'x' * 2000 + '"}'
+    (d / 'alerts.json').write_text('\n'.join([long_line] * 300) + '\n')           # about 600 KB, 300 lines
+    r = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'read_alerts'})
+    assert r['ok'] and r['truncated'] is True and len(r['lines']) < 190
+
+
+def test_read_alerts_says_not_truncated_for_a_small_file_and_truncated_for_more_than_200_lines(tree):
+    d = _alerts_dir(tree)
+    (d / 'alerts.json').write_text('\n'.join('{"n":%d}' % i for i in range(50)) + '\n')
+    assert B._do_wazuh_server({'op': 'wazuh_server', 'action': 'read_alerts'})['truncated'] is False
+    (d / 'alerts.json').write_text('\n'.join('{"n":%d}' % i for i in range(250)) + '\n')
+    assert B._do_wazuh_server({'op': 'wazuh_server', 'action': 'read_alerts'})['truncated'] is True
+
+
 def test_a_big_file_is_read_only_from_its_end_and_never_in_full(tree):
     d = _alerts_dir(tree)
     with open(d / 'alerts.json', 'w') as f:
@@ -806,6 +823,35 @@ def test_uninstall_keeps_the_alert_history_unless_purge_and_a_reinstall_finds_it
     assert down and '-v' not in down[-1]
     assert _install()['ok']
     assert (tree.home / 'secrets' / 'admin.pw').read_text() == pw      # the same passwords as the history needs
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_uninstall_removes_the_ca_file_the_console_staged_for_caddy(tree):
+    assert _install()['ok']
+    ca = pathlib.Path(tree.paths['WSRV_CA_FILE'])
+    ca.write_text('public certificate')
+    (tree.home / 'compose.yml').write_text('x: 1\n')
+    r = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'uninstall'})
+    assert r['ok'] and not ca.exists()
+    assert any('certificate file' in x for x in r['steps'])
+
+
+def test_uninstall_with_nothing_installed_still_removes_a_stale_ca_file(tree, monkeypatch):
+    ca = pathlib.Path(tree.paths['WSRV_CA_FILE'])
+    ca.write_text('public certificate')
+    monkeypatch.setattr(B, '_wsrv_containers', lambda: {})
+    r = B._do_wazuh_server({'op': 'wazuh_server', 'action': 'uninstall'})
+    assert r['ok'] and r.get('nothing') is True and not ca.exists()
+
+
+def test_uninstall_removes_a_link_in_place_of_the_ca_file_and_not_its_target(tree, monkeypatch, tmp_path):
+    target = tmp_path / 'keep-me'
+    target.write_text('private')
+    ca = pathlib.Path(tree.paths['WSRV_CA_FILE'])
+    ca.symlink_to(target)
+    monkeypatch.setattr(B, '_wsrv_containers', lambda: {})
+    assert B._do_wazuh_server({'op': 'wazuh_server', 'action': 'uninstall'})['ok']
+    assert not ca.is_symlink() and target.read_text() == 'private'
 
 
 @pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
