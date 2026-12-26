@@ -637,6 +637,9 @@ def _console():
         # test_relay_caddy_bind_ops2350.py, so here it only records that it was asked.
         'threading': threading, 'caddy_bind_calls': [],
         '_conn_apply_caddy_bind': lambda *a, **k: ns['caddy_bind_calls'].append(1) or ('skipped', ''),
+        # ops #2749: disconnect takes the return-route script off (tested in test_relay_return_routes_broker_ops2749.py)
+        'rr_removed': [],
+        '_conn_remove_return_routes': lambda: ns['rr_removed'].append(1) or True,
     }
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     # the uploaded relay key exists on a real box by the time any of this runs
@@ -948,6 +951,7 @@ def test_disconnect_of_box_1_or_an_older_box_is_unchanged():
     r = c['connectivity_anchor_disconnect_api']()
     assert r == {'success': True}
     assert pathlib.Path(c['_CONN_ANCHOR_KEY_PATH']).exists()       # box 1 keeps its login, as before
+    assert c['rr_removed'] == [1]                                  # ops #2749: the script goes too
 
 
 def test_verify_probes_this_boxs_own_public_address():
@@ -973,7 +977,8 @@ def _tunnel_conf(**kw):
             parts.append(ast.get_source_segment(APP, n))
         if isinstance(n, ast.FunctionDef) and n.name in ('_conn_wg_conf_path', '_conn_gen_box_keypair',
                                                          '_conn_configure_box_tunnel', '_conn_box_tunnel_conf',
-                                                         '_conn_install_return_routes', '_conn_ensure_iptables'):
+                                                         '_conn_install_return_routes', '_conn_ensure_iptables',
+                                                         '_conn_rr_broker'):
             parts.append(ast.get_source_segment(APP, n))
     written = {}
 
@@ -982,7 +987,8 @@ def _tunnel_conf(**kw):
             written['conf'] = pathlib.Path(chains[0][-2]).read_text()
         return types.SimpleNamespace(returncode=0, stderr='')
     ns = {'re': re, 'os': os, 'shutil': types.SimpleNamespace(which=lambda n: '/usr/bin/wg'),
-          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None}
+          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None,
+          '_broker_should_route': lambda: False}
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     res = ns['_conn_configure_box_tunnel']('203.0.113.9', RELAY_PUB, 443, keypair=(BOX_PRIV, BOX_PUB), **kw)
     return res, written.get('conf', '')
@@ -1008,7 +1014,7 @@ def test_box_tunnel_config_falls_back_to_the_old_file_when_the_script_cannot_be_
             parts.append(ast.get_source_segment(APP, n))
         if isinstance(n, ast.FunctionDef) and n.name in ('_conn_wg_conf_path', '_conn_configure_box_tunnel',
                                                          '_conn_box_tunnel_conf', '_conn_install_return_routes',
-                                                         '_conn_ensure_iptables'):
+                                                         '_conn_ensure_iptables', '_conn_rr_broker'):
             parts.append(ast.get_source_segment(APP, n))
     written = []
 
@@ -1019,7 +1025,8 @@ def test_box_tunnel_config_falls_back_to_the_old_file_when_the_script_cannot_be_
             return types.SimpleNamespace(returncode=rc, stderr='denied')
         return types.SimpleNamespace(returncode=0, stderr='')
     ns = {'re': re, 'os': os, 'shutil': types.SimpleNamespace(which=lambda n: '/usr/bin/wg'),
-          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None}
+          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None,
+          '_broker_should_route': lambda: False}
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     res = ns['_conn_configure_box_tunnel']('203.0.113.9', RELAY_PUB, 443, keypair=(BOX_PRIV, BOX_PUB))
     assert res[0] is True
