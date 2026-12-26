@@ -125,9 +125,10 @@ BROKER_ROOT_LAYOUT = 1
 # 1: W1 root layout. 2: W2 part 1 (unit checks, coreutils flags). 3: W2 part 2a
 # (root renders the Guard Dog scripts). 4: root keeps its own copy of the scripts
 # an operator runs as root (ops #1875). 5: TAK's SELinux step runs as a checked copy
-# (ops #2612). Keep this line as
+# (ops #2612). 6: TAK's database scripts run as a checked copy (ops #2612 part 3).
+# Keep this line as
 # exactly `BROKER_SECURITY_LEVEL = <n>`: root parses it from candidate commits.
-BROKER_SECURITY_LEVEL = 5
+BROKER_SECURITY_LEVEL = 6
 ROOT_CODE_DIR = '/usr/local/lib/infratak-broker'
 ROOT_CODE_CURRENT = ROOT_CODE_DIR + '/current'
 ROOT_SRC_GIT = '/var/lib/takwerx-broker/src.git'
@@ -3952,7 +3953,10 @@ def _check_tak_script_trusted(path):
     the write allowlist (and may be a link into the console's own TAK bundle). Run it
     only when the file and every directory up to / are real (no symlink), owned by
     root or the TAK service user, and not writable by group/other — i.e. as the TAK
-    package installed it. Broker writes to the exact path are deny-listed too."""
+    package installed it. Broker writes to the exact path are deny-listed too.
+    This is a first filter only. The `tak` account owns these names and can change
+    them after this check, so it is not what keeps `tak` from root: ops #2612 runs a
+    copy whose bytes match the package database (_tak_selinux_checked)."""
     owners = {0}
     try:
         owners.add(pwd.getpwnam('tak').pw_uid)
@@ -6644,19 +6648,19 @@ def _check_pg_dump(req):
 # steps TAK is DOWN, so infra-TAK drives both as one operation — which means the
 # unprivileged console must be able to run that script.
 #
-# This is a real privilege grant: the script runs as root, calls pg_upgrade,
-# su - postgres, and systemctl. It is bounded as tightly as that allows:
-#   * ONE hard-coded path. Not caller-supplied, not a prefix, not a glob.
+# The script runs as root, calls pg_upgrade, su - postgres, and systemctl. It is bounded:
+#   * ONE hard-coded job per op. Not caller-supplied, not a prefix, not a glob.
 #   * NO caller argv, env, or cwd reaches it.
-#   * The file must be root-owned and not group/world-writable — checked at call
-#     time, not trusted from install time. If a non-root user can rewrite the
-#     script, running it would launder their code to root through us; refusing on
-#     a bad mode is the difference between a bounded grant and a backdoor.
-#   * It must be a regular file, not a symlink (checked with lstat), so a swapped
-#     symlink cannot redirect the grant at another executable.
-# Vendor-owned content is the residual risk we accept: we are choosing to run
-# TAK's migration script as root, deliberately, because the alternative is an
-# operator doing exactly that by hand with the server already down.
+#   * ops #2612 (part 3): root never runs the file in place. The package installs
+#     db-utils owned by `tak`, so `tak` could change a script (or a file it reads,
+#     such as setup.sql) between a check and the run. broker/tak_checked_run.py
+#     compares every file the package put in db-utils with the package database
+#     digest, copies the files it read into a root-only stage, and runs the script
+#     there through a private mount namespace (the same path, the checked bytes). A
+#     file that differs from the package is refused and named. Without a mount
+#     namespace it stops the TAK service and every `tak` process, checks in place,
+#     runs in place, and logs that it used this weaker method.
+# What stays open: the script reads /opt/tak/CoreConfig.xml, which `tak` owns.
 _TAK58_UPGRADE_DB = '/opt/tak/db-utils/upgrade-db.sh'
 # TAK's schema setup, which runs SchemaManager. Needed as its own op because the
 # 5.8 migration can leave the schema un-applied (EL md5->scram, see app.py) and the
@@ -6664,41 +6668,21 @@ _TAK58_UPGRADE_DB = '/opt/tak/db-utils/upgrade-db.sh'
 _TAK58_SETUP_DB = '/opt/tak/db-utils/takserver-setup-db.sh'
 
 
+_TAK58_JOBS = {'tak58_upgrade_db': 'tak-upgrade-db', 'tak58_setup_db': 'tak-setup-db'}
+TAK_CHECKED_RUN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tak_checked_run.py')
+
+
 def _check_tak58_script(req, path, opname):
     if req.get('argv') or req.get('cwd') or req.get('env'):
         raise Denied('%s: takes no argv/cwd/env' % opname)
     try:
-        st = os.lstat(path)
+        os.lstat(path)
     except OSError:
         raise Denied(f'{opname}: {path} not present (is TAK Server 5.8 installed?)')
-    if stat.S_ISLNK(st.st_mode):
-        raise Denied(f'{opname}: refusing a symlink')
-    if not stat.S_ISREG(st.st_mode):
-        raise Denied(f'{opname}: not a regular file')
-    # OWNERSHIP — measured, not assumed. TAK 5.8-RELEASE75 ships this script
-    # `tak:tak` mode 544 (verified on dev-4, 2026-09-01), NOT root-owned, so a
-    # root-only rule refuses every real box. Accept root or the `tak` service
-    # account that the package installs it under, and nothing else.
-    #
-    # Residual risk, stated plainly rather than engineered around: the `tak` user
-    # can chmod and rewrite a file it owns, so tak -> root is reachable through
-    # this op. That is NOT a risk we introduce — TAK's own documented instruction
-    # is `sudo /opt/tak/db-utils/upgrade-db.sh`, which grants exactly the same
-    # thing to exactly the same user, and TAK Server already runs as `tak`. We
-    # automate the vendor's step; we do not widen it. What we DO add over the
-    # manual path is the write-permission check below: a script any *other* local
-    # user could edit is refused outright.
-    _allowed_uids = {0}
-    try:
-        _allowed_uids.add(pwd.getpwnam('tak').pw_uid)
-    except KeyError:
-        pass
-    if st.st_uid not in _allowed_uids:
-        raise Denied(f'{opname}: {path} is owned by uid {st.st_uid}, expected root or the '
-                     'tak service account — refusing to run it as root')
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise Denied(f'{opname}: {path} is group/world-writable '
-                     f'(mode {oct(st.st_mode & 0o7777)}) — refusing to run it as root')
+    # ops #2612 (part 3): the owner, mode, link and content checks are in
+    # tak_checked_run.py, at run time, on the bytes that run (see the note above).
+    if not os.path.isfile(TAK_CHECKED_RUN):
+        raise Denied(f'{opname}: {TAK_CHECKED_RUN} is missing from the broker install')
     return True
 
 
@@ -6711,22 +6695,20 @@ def _check_tak58_setup_db(req):
 
 
 def _do_tak58_script(req, path, opname):
-    """Run the vendor migration, streaming combined output back to the caller.
+    """Run the vendor script as a checked copy (tak_checked_run.py), with the combined
+    output for the caller.
 
-    The script has no shebang and uses bashisms, so /bin/sh (dash on Ubuntu) emits
-    noise while still doing its job — the exit code is the only verdict, and the
-    caller is told as much. Deliberately run under `sh` exactly as the vendor's own
-    instructions do, so we reproduce the supported path rather than a variant.
+    upgrade-db.sh has no shebang and runs under `sh`, as the vendor's instructions say.
+    takserver-setup-db.sh runs under bash, its own #! line (ops #2612; it was `sh`).
+    The exit code is the verdict; 2 is a refusal from the checked-copy step.
     """
     _check_tak58_script(req, path, opname)
-    sh = shutil.which('sh', path=BROKER_TRUSTED_PATH)
-    if not sh:
-        return {'ok': False, 'error': 'sh not found on trusted PATH'}
     timeout = min(int(req.get('timeout') or 6 * 3600), 6 * 3600)
+    argv = [sys.executable, '-I', TAK_CHECKED_RUN, _TAK58_JOBS[opname], '--timeout', str(timeout)]
     try:
-        proc = subprocess.run([sh, path], cwd='/',
+        proc = subprocess.run(argv, cwd='/', stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=timeout)
+                              timeout=timeout + 120, env={'PATH': BROKER_TRUSTED_PATH})
     except subprocess.TimeoutExpired:
         return {'ok': False, 'error': f'{opname} exceeded {timeout}s'}
     out = (proc.stdout or b'').decode(errors='replace')

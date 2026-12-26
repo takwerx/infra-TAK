@@ -272,6 +272,10 @@ import stat as _stat
 
 BROKER_SOCKET = os.environ.get('TAKWERX_BROKER_SOCKET', '/run/takwerx-broker.sock')
 _BROKER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'broker', 'takwerx_broker.py')
+# ops #2612 part 3: TAK's database scripts (db-utils upgrade-db.sh and takserver-setup-db.sh,
+# the Federation Hub scripts/db/configure.sh) run as a copy whose bytes match the package
+# database, in a private view of the folder. Stdlib only, so a remote host runs it from stdin.
+_TAK_CHECKED_RUN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'broker', 'tak_checked_run.py')
 # v10.2.2 W1: the light client every privileged exec goes through — same `exec --`
 # contract as `takwerx_broker.py exec`, without re-compiling the 3,300-line daemon
 # script on every call (test6: p50 213-230 ms -> 88 ms per call).
@@ -20152,12 +20156,12 @@ def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=N
         # root and NOT by the SSH user doing the test — the guard reported
         # NO_SETUP_DB_SCRIPT for a script that was sitting right there (dev5, 2026-09-04).
         # Same upstream packaging habit as the container bundle's missing execute bits.
-        # Run it through `sudo bash` so the mode does not matter, and with stdin closed so
-        # a prompt cannot hang the deploy.
-        _, _setup_out = _ssh_probe(s1, (
-            'if [ -f /opt/tak/db-utils/takserver-setup-db.sh ]; then '
-            'cd /opt/tak/db-utils && sudo bash ./takserver-setup-db.sh </dev/null 2>&1 | tail -14; '
-            'else echo NO_SETUP_DB_SCRIPT; fi'), timeout=600)
+        # The script runs under bash (its own #! line), so the mode does not matter, and with
+        # stdin closed so a prompt cannot hang the deploy.
+        # ops #2612 part 3: a checked copy, never the file `tak` owns (_tak_checked_run_remote).
+        _, _setup_out = _tak_checked_run_remote(
+            s1, 'tak-setup-db', '/opt/tak/db-utils/takserver-setup-db.sh', 480,
+            'NO_SETUP_DB_SCRIPT', tail=14)
         log.append('takserver-setup-db.sh: ' + (_setup_out or '')[:400])
         _, _need_out = _ssh_probe(s1, _need_sql, timeout=30)
         _need = [t for t in (_need_out or '').split() if t.isdigit()]
@@ -44389,7 +44393,8 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             # said "no", the step fell to SKIP and the log still said "configured". The test runs under
             # sudo now, and the log says what happened.
             db_script = f'{fh_dir}/scripts/db/configure.sh'
-            ok_dbcfg, dbcfg_out = _module_run(cfg, _fedhub_db_configure_cmd(db_script), timeout=60)
+            # ops #2612 part 3: a checked copy runs, never the file `tak` owns (_fedhub_db_configure_run).
+            ok_dbcfg, dbcfg_out = _fedhub_db_configure_run(cfg, db_script, timeout=60)
             for _ln in _fedhub_db_configure_report(ok_dbcfg, dbcfg_out, db_script):
                 plog(_ln)
 
@@ -44904,16 +44909,49 @@ def _fedhub_sudo_refusal_lines(action, step):
     ]
 
 
-def _fedhub_db_configure_cmd(db_script):
+def _fedhub_db_configure_cmd(db_script, timeout=60):
     """ops #2643 — shell text that runs the vendor `scripts/db/configure.sh` on the hub host and
     always prints one marker: `CFG_RC=<exit code>` when it ran, `CFG_SKIP` when it did not.
 
-    The vendor scripts are `-rwxr--r-- tak tak`, so the executable test must run under sudo: as
+    The vendor scripts are `-rwxr--r-- tak tak`, so the executable test must run as root: as
     the SSH user (not root, not `tak`) `test -x` is false and the step used to be skipped without
-    a word. On this console's own box `_module_run` drops a leading `sudo ` (broker shim), so the
-    local form is the bare `test -x` and `configure.sh` it always was."""
+    a word.
+
+    ops #2612 part 3: root no longer runs the file in place. `tak` owns it and could change it
+    between the check and the run. The command reads broker/tak_checked_run.py on its standard
+    input (see _fedhub_db_configure_run) and runs it with the host's python3: it compares the
+    folder with the package database and runs a matching copy. Root runs it as it is; any other
+    SSH user runs it with `sudo -n` (never a password prompt). stderr is kept, so a refused sudo
+    is named in the log."""
     q = shlex.quote(db_script)
-    return f'sudo test -x {q} && (sudo {q} 2>&1; echo CFG_RC=$?) || echo CFG_SKIP'
+    t = int(timeout)
+    return ('{ if [ "$(id -u)" = 0 ]; then S=; else S="sudo -n"; fi; '
+            f'if $S test -x {q}; then ($S python3 -I - fedhub-configure-db --timeout {t}; '
+            'echo CFG_RC=$?); else echo CFG_SKIP; fi; } 2>&1')
+
+
+def _fedhub_db_configure_run(cfg, db_script, timeout=60):
+    """ops #2612 part 3: run `_fedhub_db_configure_cmd` on the hub host with the checked runner
+    on its standard input. A remote host gets it over SSH; a local hub (root console, or the old
+    `sudo -n` path) gets it from this console. Returns (ok, output) with the CFG_ markers."""
+    try:
+        with open(_TAK_CHECKED_RUN, encoding='utf-8') as f:
+            src = f.read()
+    except OSError as e:
+        return False, f'the checked runner is not readable on the console: {e}'
+    cmd = _fedhub_db_configure_cmd(db_script, timeout)
+    if (cfg or {}).get('target_mode') == 'remote':
+        ok, out = _ssh_probe(cfg.get('remote', {}), cmd, timeout=timeout + 60, stdin_data=src)
+    else:
+        try:
+            r = subprocess.run(['sh', '-c', cmd], input=src, capture_output=True, text=True,
+                               timeout=timeout + 60)
+            ok, out = r.returncode == 0, (r.stdout or '') + (r.stderr or '')
+        except Exception as e:
+            ok, out = False, str(e)[:200]
+    if _fedhub_no_python3(out):
+        return False, _FEDHUB_NO_PYTHON3
+    return ok, out
 
 
 _FEDHUB_VENDOR_MASK_RE = re.compile(r'(?i)pwd|pass(?:word|wd)|createUser|secret|token')
@@ -121802,6 +121840,39 @@ def _tak58_heal_md5_scram(say):
     return True
 
 
+def _tak_checked_run_argv(job, timeout):
+    """ops #2612 part 3: argv that runs one TAK database script job of broker/tak_checked_run.py
+    as root on this box (root console: as it is; old non-root box with no broker: `sudo -n`).
+    The runner compares the script folder with the package database and runs a matching copy in
+    a private view of the folder, so the `tak` account cannot change what root runs. A broker
+    box takes the broker's own tak58_* op, which runs the same file."""
+    return _sudo_wrap([_sys.executable, '-I', _TAK_CHECKED_RUN, job, '--timeout', str(int(timeout))])
+
+
+def _tak_checked_run_remote_cmd(job, script, timeout, missing, tail=25):
+    """ops #2612 part 3: shell text for an SSH host (Server One) that runs one job of
+    broker/tak_checked_run.py, read from standard input, with the host's python3: root as it is,
+    any other SSH user with `sudo -n`. It prints the last `tail` lines of the output, then
+    `RC=<exit code>`; `missing` when `script` is not on the host. POSIX sh only."""
+    q = shlex.quote(script)
+    return (f'if [ -f {q} ]; then if [ "$(id -u)" = 0 ]; then S=; else S="sudo -n"; fi; '
+            f'out=$($S python3 -I - {job} --timeout {int(timeout)} 2>&1); rc=$?; '
+            f'printf "%s\\n" "$out" | tail -{int(tail)}; echo RC=$rc; '
+            f'else echo {missing}; fi')
+
+
+def _tak_checked_run_remote(host_cfg, job, script, timeout, missing, tail=25):
+    """Run `_tak_checked_run_remote_cmd` over SSH with the runner on standard input.
+    Returns (ok, output). The SSH limit is a little over the runner's own limit."""
+    try:
+        with open(_TAK_CHECKED_RUN, encoding='utf-8') as f:
+            src = f.read()
+    except OSError as e:
+        return False, f'the checked runner is not readable on the console: {e}'
+    return _ssh_probe(host_cfg, _tak_checked_run_remote_cmd(job, script, timeout, missing, tail),
+                      timeout=int(timeout) + 120, stdin_data=src)
+
+
 def _tak58_run_setup_db(timeout_sec=3600, say=None):
     """Run TAK's takserver-setup-db.sh (which runs SchemaManager). Returns exit code.
 
@@ -121821,8 +121892,10 @@ def _tak58_run_setup_db(timeout_sec=3600, say=None):
         except Exception:
             return 1
     else:
-        r = subprocess.run(_sudo_wrap(['sh', script]), capture_output=True, text=True,
-                           timeout=timeout_sec)
+        # ops #2612 part 3: a checked copy, never the file `tak` owns. It runs under bash, the
+        # script's own #! line (this step ran it with sh before).
+        r = subprocess.run(_tak_checked_run_argv('tak-setup-db', timeout_sec), cwd='/',
+                           capture_output=True, text=True, timeout=timeout_sec + 120)
         rc = r.returncode
         out = (r.stdout or '') + (r.stderr or '')
     why = _tak_schema_output_failure(out)
@@ -122509,8 +122582,9 @@ def _tak58_run_upgrade_db(timeout_sec=6 * 3600, log=None):
 
     if _broker_should_route() and _broker_available():
         # W4b: dedicated broker op, bounded to that one fixed path — no argv, no
-        # cwd, and the broker re-checks root-ownership and write permissions at
-        # call time before running it. The op is synchronous and returns the full
+        # cwd. The broker runs broker/tak_checked_run.py (ops #2612 part 3): it checks
+        # the db-utils folder against the package database and runs a copy, never the
+        # file in place. The op is synchronous and returns the full
         # combined output at the end, so nothing streams during the migration;
         # the operator is told to expect that rather than left watching a dead log.
         _L('  Running the migration through the privilege broker. Output arrives when it')
@@ -122531,7 +122605,11 @@ def _tak58_run_upgrade_db(timeout_sec=6 * 3600, log=None):
             _L('  ✗ ' + _why)
             return _rc or 1
         return _rc
-    argv = _sudo_wrap(['sh', _TAK58_UPGRADE_DB_SH])
+    # ops #2612 part 3: a checked copy of _TAK58_UPGRADE_DB_SH, never the file `tak` owns.
+    if not os.path.exists(_TAK58_UPGRADE_DB_SH):
+        _L('  %s is not on this box.' % _TAK58_UPGRADE_DB_SH)
+        return 127
+    argv = _tak_checked_run_argv('tak-upgrade-db', timeout_sec)
     proc = subprocess.Popen(argv, cwd='/', stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
     if proc.stdout is None:
@@ -122552,13 +122630,16 @@ def _tak58_run_upgrade_db(timeout_sec=6 * 3600, log=None):
     t = threading.Thread(target=_drain, daemon=True)
     t.start()
     try:
-        proc.wait(timeout=timeout_sec)
+        # The runner stops the script at timeout_sec itself (exit 124); this is the backstop.
+        proc.wait(timeout=timeout_sec + 120)
     except subprocess.TimeoutExpired:
         proc.kill()
         t.join(timeout=5)
         raise
     t.join(timeout=5)
     _rc = proc.returncode if proc.returncode is not None else 1
+    if _rc == 124:
+        _L('  ✗ upgrade-db.sh did not finish in %d s and was stopped.' % int(timeout_sec))
     if _seen:
         _L('  ✗ ' + _tak_schema_output_failure(''.join(_seen)))
         return _rc or 1
@@ -129107,16 +129188,16 @@ def _tak_remote_db_pkg_matches(s1_cfg, db_pkg_path):
 def _tak58_s1_run_upgrade_db(s1, say, timeout=6 * 3600):
     """Run TAK's own upgrade-db.sh on Server One. Returns its exit code (or None).
 
-    Mode 0544, so `sudo bash` rather than executing it directly — same packaging habit
+    Mode 0544, so it runs under bash rather than directly — same packaging habit
     that made the Server One repair look for a script it could not execute.
+
+    ops #2612 part 3: root runs a checked copy, never the file `tak` owns
+    (_tak_checked_run_remote). The runner stops it at `timeout` (exit 124).
     """
     say('  Running TAK\'s upgrade-db.sh on Server One. On a large database this takes a '
         'long time and prints nothing until it finishes.')
-    ok, out = _ssh_probe(s1, 'if [ -f %s ]; then cd /opt/tak/db-utils && sudo bash %s '
-                             '</dev/null 2>&1 | tail -25; echo RC=${PIPESTATUS[0]}; '
-                             'else echo NO_UPGRADE_DB_SH; fi'
-                             % (shlex.quote(_TAK58_UPGRADE_DB_SH), shlex.quote(_TAK58_UPGRADE_DB_SH)),
-                         timeout=timeout)
+    ok, out = _tak_checked_run_remote(s1, 'tak-upgrade-db', _TAK58_UPGRADE_DB_SH, timeout,
+                                      'NO_UPGRADE_DB_SH', tail=25)
     for line in (out or '').strip().splitlines()[-20:]:
         if line.strip():
             say('    ' + line.rstrip()[:180])
@@ -137038,13 +137119,40 @@ _OS_UPGRADE_SH_MONGO7 = (
     '  systemctl enable mongod >/dev/null 2>&1; systemctl start mongod || mfail "MongoDB 7.0 did not start (old data: $MOLD)"\n'
     '  for i in $(seq 1 30); do mongosh --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -qx 1 && break; sleep 2; done\n'
     '  mongosh --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -qx 1 || mfail "MongoDB 7.0 is not answering (old data: $MOLD)"\n'
-    '  if [ -x /opt/tak/federation-hub/scripts/db/configure.sh ]; then /opt/tak/federation-hub/scripts/db/configure.sh || mfail "the Federation Hub configure.sh failed against MongoDB 7.0"; fi\n'
+    # ops #2612 part 3: a checked copy of configure.sh, never the file `tak` owns (tak_checked_run
+    # is defined by _os_upgrade_sh_checked_run, earlier in the same job script).
+    '  if [ -x /opt/tak/federation-hub/scripts/db/configure.sh ]; then tak_checked_run fedhub-configure-db || mfail "the Federation Hub configure.sh failed against MongoDB 7.0"; fi\n'
     '  systemctl restart federation-hub 2>/dev/null\n'
     '  echo "[$(TS)] MongoDB $(dpkg-query -W -f=\'${Version}\' mongodb-org-server) active; Federation Hub restarted"\n'
     '  ;;\n'
     'esac\n'
     '\n'
 )
+
+_OS_UPGRADE_TCR_EOF = 'INFRATAK_TAK_CHECKED_RUN_EOF'
+
+
+def _os_upgrade_sh_checked_run():
+    """ops #2612 part 3: shell text that defines `tak_checked_run <job>` for a root job script:
+    it runs broker/tak_checked_run.py from a here-document with the host's python3 (no file is
+    written). The job script is copied to the host whole, so the runner goes with it.
+    If the console cannot read the runner, the function only fails with a reason: the job never
+    runs configure.sh in place instead."""
+    try:
+        with open(globals().get('_TAK_CHECKED_RUN') or '', encoding='utf-8') as f:
+            src = f.read()
+    except OSError:
+        src = ''
+    if not src or _OS_UPGRADE_TCR_EOF in src:
+        return ('tak_checked_run() {\n'
+                '  echo "tak_checked_run: the console could not read broker/tak_checked_run.py"\n'
+                '  return 1\n'
+                '}\n')
+    return ('tak_checked_run() {\n'
+            f'  python3 -I - "$1" --timeout 900 <<\'{_OS_UPGRADE_TCR_EOF}\'\n'
+            + src + ('' if src.endswith('\n') else '\n') +
+            f'{_OS_UPGRADE_TCR_EOF}\n'
+            '}\n')
 
 _OS_UPGRADE_SH_SNAPSHOT_HEAD = (
     # ---- 1. pre-snapshot ------------------------------------------------------
@@ -137835,6 +137943,7 @@ def _os_upgrade_script(install_dir, console_user, console_port, pg_expect=''):
             f'PG_EXPECT={q(pg_expect)}\n'
         ),
         _OS_UPGRADE_SH_FUNCS,
+        _os_upgrade_sh_checked_run(),         # ops #2612 part 3: used by _OS_UPGRADE_SH_MONGO7
         (
             'echo "[$(TS)] === infra-TAK OS upgrade 22.04 -> 24.04 starting (pid $$) ==="\n'
         ),
@@ -140307,6 +140416,7 @@ def _os_upgrade_remotehost_script():
             'PRE="$STATE_DIR/pre"\n'
         ),
         _OS_UPGRADE_SH_FUNCS,
+        _os_upgrade_sh_checked_run(),         # ops #2612 part 3: used by _OS_UPGRADE_SH_MONGO7
         'echo "[$(TS)] === infra-TAK remote host OS upgrade 22.04 -> 24.04 starting (pid $$) ==="\n',
         _OS_UPGRADE_SH_OS_CHECK,
         # Federation Hub's package is held like the core holds takserver: an OS flip must never

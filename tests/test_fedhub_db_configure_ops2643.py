@@ -22,6 +22,11 @@ the step fell to SKIP, MongoDB kept the package default (no login) and the log s
 "MongoDB configured".
 
 Now the test runs under sudo, and the log says "NOT configured" for a skip or a failure.
+
+ops #2612 part 3: root no longer runs the file in place. The step hands broker/tak_checked_run.py
+to the host's python3 on stdin (`python3 -I - fedhub-configure-db`), which checks the folder against
+the package database and runs a copy. Here a stand-in python3 keeps what it got on stdin and runs
+the script, so the shell text around it (markers, sudo, skip) is tested as it is.
 """
 
 import ast
@@ -75,8 +80,18 @@ SCRIPT = '/opt/tak/federation-hub/scripts/db/configure.sh'
 STAND_IN_SUDO = '''#!/bin/sh
 echo "$@" >> "$(dirname "$0")/sudo-calls.log"
 if [ -e "$(dirname "$0")/REFUSE" ]; then echo "sudo: a password is required" >&2; exit 1; fi
+[ "$1" = "-n" ] && shift
 if [ "$1" = "test" ] && [ "$2" = "-x" ]; then [ -e "$3" ]; exit $?; fi
-exec sh "$@"
+exec "$@"
+'''
+
+# Stand-in for the host's python3 running the checked runner: it keeps its stdin and its words,
+# then runs the configure script (the real runner runs a checked copy of it).
+STAND_IN_PYTHON3 = '''#!/bin/sh
+d="$(dirname "$0")"
+echo "$@" > "$d/python3-args.log"
+cat > "$d/python3-stdin.log"
+exec sh "$d/../configure.sh"
 '''
 
 
@@ -91,10 +106,14 @@ class Host:
         sudo = self.bin / 'sudo'
         sudo.write_text(STAND_IN_SUDO)
         sudo.chmod(0o755)
+        py = self.bin / 'python3'
+        py.write_text(STAND_IN_PYTHON3)
+        py.chmod(0o755)
 
-    def run(self, cmd):
+    def run(self, cmd, stdin='RUNNER SOURCE\n'):
         env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}')
-        r = subprocess.run(['sh', '-c', cmd], capture_output=True, text=True, env=env, timeout=30)
+        r = subprocess.run(['sh', '-c', cmd], input=stdin, capture_output=True, text=True, env=env,
+                           timeout=30)
         return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
 
 
@@ -152,20 +171,22 @@ def test_refused_sudo_is_named_not_called_configured(host):
     assert '✓ MongoDB configured' not in text
 
 
-def test_the_test_and_the_script_both_run_under_sudo(host):
+def test_the_test_and_the_runner_both_run_under_sudo(host):
     h = host()
-    h.run(NS['_fedhub_db_configure_cmd'](str(h.script)))
+    h.run(NS['_fedhub_db_configure_cmd'](str(h.script), 90))
     calls = (h.bin / 'sudo-calls.log').read_text().splitlines()
-    assert f'test -x {h.script}' in calls and str(h.script) in calls, calls
+    assert calls == [f'-n test -x {h.script}', '-n python3 -I - fedhub-configure-db --timeout 90'], calls
 
 
-def test_local_form_loses_only_the_sudo_words():
-    """On the console's own box _module_run strips a leading `sudo ` at each command start (broker
-    shim), so the local command must still read `test -x S && (S ...`: what the step ran before."""
+def test_the_runner_gets_its_source_on_stdin_and_the_script_is_not_run_in_place(host):
+    """ops #2612 part 3: the script path is never a word of the root command; the checked runner
+    (read from stdin) finds it in the package's folder and runs a copy."""
+    h = host()
+    h.run(NS['_fedhub_db_configure_cmd'](str(h.script)), stdin='THE RUNNER\n')
+    assert (h.bin / 'python3-stdin.log').read_text() == 'THE RUNNER\n'
     cmd = NS['_fedhub_db_configure_cmd'](SCRIPT)
-    stripped = re.sub(r'(^|[;&|`(]\s*)sudo\s+(?=[^-\s])', r'\1', cmd)
-    assert stripped.startswith(f'test -x {SCRIPT} && ({SCRIPT} 2>&1;'), stripped
-    assert 'sudo' not in stripped
+    assert f'sh {SCRIPT}' not in cmd and f'sudo {SCRIPT}' not in cmd
+    assert cmd.count(SCRIPT) == 1          # only in the `test -x`
 
 
 # --- the log text ----------------------------------------------------------------------------
@@ -190,7 +211,7 @@ def test_clean_run_prints_the_script_output_without_the_marker():
 
 def test_deploy_step_uses_the_helpers_and_no_longer_logs_configured_unconditionally():
     src = _func('_fedhub_run_remote_package_install')
-    assert '_fedhub_db_configure_cmd(db_script)' in src
+    assert '_fedhub_db_configure_run(cfg, db_script' in src
     assert '_fedhub_db_configure_report(' in src
     # PR 1223 (ops #2636) added a Python path that logs its own verdict, so look only at the shell path's step
     step = src[src.index('# --- Run vendor DB configure script ---'):src.index('# --- Certificate generation')]
