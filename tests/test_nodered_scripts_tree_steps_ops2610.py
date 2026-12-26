@@ -131,6 +131,8 @@ def _gate_script(box, live):
         'REPO_DIR=%s' % ROOT,
         head,
         'NR_CTX_GLOBAL=%s' % live_f,
+        'NR_CTX_FLOW_CFG=%s' % (box.top / 'nr_ctx_flow_cfg.json'),
+        _func(DEPLOY, '_ctx_lock'),
         'PERSISTENT_CTX_BACKUP=%s/nodered-ctx-backup.json' % box.tree,
         'PERSISTENT_CTX_READ="$PERSISTENT_CTX_BACKUP"',
         '_ctx_persist_done() { :; }',
@@ -150,9 +152,9 @@ def test_deploy_as_root_saves_the_snapshot(box):
     assert r.returncode == 0, r.stdout + r.stderr
     snap = box.tree / 'nodered-ctx-backup.json'
     assert snap.read_text() == VALID_CTX
-    assert _mode(snap) == 0o644
+    assert _mode(snap) == 0o600                  # ops #2548: it holds the Skydio token
     assert 'Persistent snapshot updated' in r.stdout
-    assert 'tak-tree -- install -m 644' in box.broker_calls()
+    assert 'tak-tree -- install -m 600' in box.broker_calls()
 
 
 def test_deploy_as_root_does_not_save_the_snapshot_to_a_link(box):

@@ -2852,10 +2852,21 @@ CLOUDTAK_MAX_MAJOR = 14
 # (ops #1813) and upstream fixed Stop, so the ceiling moved from 14.5.2 to 14.10.0 (tested Dec 7, 2026 on
 # Ubuntu 22.04, Rocky 9 and ARM64: fresh Deploy, Update from 14.5.2 with older Marketplace plugins installed,
 # all 17 Marketplace plugins, Go Live, video, console rollback). 14.10.0 adds database migrations 0234 and 0235.
+# ops #1523, Dec 24, 2026 (SECURITY): 14.10.0 -> 14.21.10. NEVER 14.21.3 to 14.21.8: GHSA-h89j-98gw-5vh3 (high, 8.9) is a
+# stored XSS through a Basemap attribution plus a blob route that serves an uploaded file as a same-origin script (it
+# defeats the CSP). It affects v14.18.0 to v14.21.8 and is fixed in 14.21.9 (14.21.10 is the newest tag). 14.10.0 has the
+# innerHTML sink only, so 14.21.3 would be worse than the old pin. Fallback: 14.21.2 only if 14.21.9 or later breaks
+# something we can show. 14.21.3 also closes the Docker Compose
+# hole where a signed-in user could make the server fetch internal addresses (SSRF; StackName=test turned the
+# address check off). Upstream fixed the events-worker file read and URL fetch
+# (GHSA-fw4q-9p2x-mxvg, 14.20.4), private basemap data (GHSA-8fg2-h3h3-r2hr, 14.21.1) and four DoS bugs (14.20.1 to
+# 14.20.3) only in newer versions. 14.16.0 lowercases usernames and merges accounts that differ only by case (no undo):
+# the Update button shows the count first (/api/cloudtak/update-preview) and moves old uploads afterwards
+# (_cloudtak_profile_prefix_move). 14.17.0 moves `channel` to `scim_group`. Box-test results are on ops #1523.
 # A box that already runs a newer CloudTAK is never downgraded (migrations only go forward): the
 # never-downgrade guards in Update and Deploy (ops #1134, #1334) end with "newer than the version we test".
 # Raise this only after the same tests pass for the next version. tests/test_cloudtak_max_version_ops1523.py
-CLOUDTAK_MAX_VERSION = "14.10.0"
+CLOUDTAK_MAX_VERSION = "14.21.10"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
@@ -66437,6 +66448,41 @@ def cloudtak_update_api():
                          daemon=True).start()
     return jsonify({'success': True, 'message': 'CloudTAK update started'})
 
+@app.route('/api/cloudtak/update-preview', methods=['GET'])
+@login_required
+def cloudtak_update_preview_api():
+    """ops #1523: what the Update button will do that cannot be undone. Read-only. Used by the button
+    before it asks "Update CloudTAK?". applies False = nothing extra to say."""
+    try:
+        settings = load_settings()
+        cfg = _get_cloudtak_deployment_config(settings)
+        is_remote = cfg.get('target_mode') == 'remote'
+        remote_cfg = cfg.get('remote', {}) if is_remote else None
+        if _cts.resolve(settings)['custom']:
+            return jsonify({'applies': False, 'lines': []})   # a fork's version is not known before the build
+        if is_remote:
+            if not (remote_cfg.get('host') or '').strip():
+                return jsonify({'applies': False, 'lines': []})
+            store_now = bool(_ssh_probe(remote_cfg, "test -d ~/CloudTAK/.docker-store && echo yes", timeout=20)[0])
+            installed = _cloudtak_running_version(None, remote_cfg=remote_cfg)
+        else:
+            store_now = os.path.isdir(os.path.expanduser('~/CloudTAK/.docker-store'))
+            installed = _cloudtak_running_version(os.path.expanduser('~/CloudTAK'))
+        if store_now:
+            # an old MinIO folder: this Update stops at the newest 13.x, the next one crosses 14.16.0
+            return jsonify({'applies': False, 'lines': []})
+        target = _get_cloudtak_target_release_tag(settings, use_cache=True, allow_fallback=False) or ''
+        pv = _cloudtak_username_merge_preview(installed, target, remote_cfg=remote_cfg)
+        blockers = _cloudtak_plugin_security_blockers(os.path.expanduser('~/CloudTAK'), target,
+                                                      remote_cfg=(remote_cfg if is_remote else None))
+        return jsonify({'applies': pv['applies'], 'installed': pv['installed'], 'target': pv['target'],
+                        'counts': pv['counts'], 'lines': pv['lines'],
+                        'plugin_blockers': blockers,
+                        'plugin_blocker_lines': _cloudtak_plugin_blocker_lines(blockers, target) if blockers else []})
+    except Exception:
+        return jsonify({'applies': False, 'lines': []})
+
+
 @app.route('/api/cloudtak/source', methods=['GET'])
 @login_required
 def cloudtak_source_get_api():
@@ -69419,6 +69465,131 @@ def _cloudtak_etl_layer_heal(plog=None, remote_cfg=None, wait=False):
         return False
     finally:
         _cloudtak_etl_heal_lock.release()
+
+
+# ops #1523 / #2677: CloudTAK 14.21.3 closes the Docker Compose SSRF hole. A video lease whose source
+# is a private address (a MediaMTX on this box's LAN address, rtsp://10.x.x.x:8554) is refused with
+# HTTP 400 "Blocked URL: blocked IP address" unless the host is in the CloudTAK setting
+# `media::proxy::allow`. infra-TAK runs CloudTAK with CLOUDTAK_Mode=docker-compose and no StackName,
+# so it has to write that setting itself. The setting lives in CloudTAK's database: it survives a
+# recreate, and writing it twice changes nothing. Entries the operator added stay; ours are appended.
+# The script runs inside the api container (node, global fetch) and reads its token from stdin.
+_CLOUDTAK_MEDIA_ALLOW_MIN_VERSION = (14, 21, 3)
+_CT_MEDIA_ALLOW_JS = r"""
+const TOKEN = __TOKEN__, WANT = __WANT__, MIN = __MIN__;
+const ver = String(require('/home/etl/api/package.json').version).split(/[-+]/)[0].split('.').map(Number);
+const older = (a, b) => { for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== b[i]) return (a[i] || 0) < b[i]; } return false; };
+(async () => {
+  if (older(ver, MIN)) { console.log('OLD'); return; }
+  const h = { Authorization: 'Bearer ' + TOKEN };
+  const url = 'http://localhost:5000/api/config';
+  let r = await fetch(url + '?keys=' + encodeURIComponent('media::proxy::allow'), { headers: h });
+  if (!r.ok) { console.log('FAIL GET ' + r.status); return; }
+  const cur = (await r.json())['media::proxy::allow'];
+  const list = Array.isArray(cur) ? cur.map(String) : [];
+  const add = WANT.filter(x => !list.includes(x));
+  if (!add.length) { console.log('OK'); return; }
+  r = await fetch(url, { method: 'PUT', headers: Object.assign({ 'Content-Type': 'application/json' }, h),
+                         body: JSON.stringify({ 'media::proxy::allow': list.concat(add) }) });
+  console.log(r.ok ? 'SET ' + add.join(',') : 'FAIL PUT ' + r.status);
+})().catch(e => console.log('FAIL ' + String(e && e.message).slice(0, 80)));
+"""
+_cloudtak_media_allow_lock = threading.Lock()
+
+
+def _cloudtak_media_allow_hosts(settings=None):
+    """The hosts a private-address video source can name: this box's own address (the one Caddy's
+    :9997 listener and MediaMTX use) and the loopback address. Only literal IP addresses."""
+    import ipaddress
+    hosts = []
+    try:
+        ip = _cloudtak_caddy_bind_ip(settings if settings is not None else load_settings())
+    except Exception:
+        ip = ''
+    for cand in (ip, '127.0.0.1'):
+        try:
+            cand = str(ipaddress.ip_address((cand or '').strip()))
+        except ValueError:
+            continue
+        if cand not in hosts:
+            hosts.append(cand)
+    return hosts
+
+
+def _cloudtak_media_allow_script(token, hosts):
+    return (_CT_MEDIA_ALLOW_JS.replace('__TOKEN__', json.dumps(token))
+            .replace('__WANT__', json.dumps(list(hosts)))
+            .replace('__MIN__', json.dumps(list(_CLOUDTAK_MEDIA_ALLOW_MIN_VERSION))))
+
+
+def _cloudtak_media_allow_heal(plog=None, remote_cfg=None, wait=False, settings=None):
+    """ops #1523: keep this box's own address in CloudTAK's `media::proxy::allow` so a video lease
+    with a private-address source plays on CloudTAK 14.21.3 and newer. Convergence like
+    _cloudtak_etl_layer_heal: it reads the setting first and writes only when one of our hosts is
+    missing (no restart, nothing else in the setting changes). CloudTAK older than 14.21.3 has no such
+    setting: nothing is written. `wait=True` waits for the api (use it right after `up -d`).
+    Returns True when converged (already there, written, or not needed), False on error or no api."""
+    def _log(m):
+        (plog or (lambda x: print(x, flush=True)))(m)
+    tries = 30 if wait else 1
+    hosts = _cloudtak_media_allow_hosts(settings)
+    if not hosts:
+        return True
+    if not _cloudtak_media_allow_lock.acquire(timeout=120):
+        _log("  ⚠ CloudTAK video allow-list: another run is still going; left for the next check")
+        return False
+    try:
+        out = 'NOCONTAINER'
+        if remote_cfg:
+            ok, sec = _ssh_probe(remote_cfg, "sed -n 's/^SigningSecret=//p' ~/CloudTAK/.env | head -n1", timeout=30)
+            secret = (sec or '').strip().splitlines()[0].strip() if ok and (sec or '').strip() else ''
+            if not secret:
+                _log("  ⚠ CloudTAK video allow-list not set: the remote CloudTAK's SigningSecret is not readable")
+                return False
+            script = _cloudtak_media_allow_script(_cloudtak_admin_token(secret, ttl=120), hosts)
+            cmd = (
+                "IFS= read -r B64; "
+                "for i in $(seq 1 %d); do "
+                "m=$(docker ps --filter name=cloudtak-api- --format '{{.Names}}' | head -n1); "
+                "[ -n \"$m\" ] && out=$(echo \"$B64\" | base64 -d | docker exec -i \"$m\" node - 2>/dev/null) "
+                "&& case \"$out\" in OK*|SET*|OLD*) break;; esac; sleep 3; done; "
+                "echo \"${out:-NOCONTAINER}\""
+            ) % tries
+            ok, res = _ssh_probe(remote_cfg, cmd, timeout=60 + 5 * tries,
+                                 stdin_data=_b64.b64encode(script.encode()).decode() + '\n')
+            out = ((res or '').strip().splitlines()[-1:] or [''])[0] if ok else 'FAIL ssh'
+        else:
+            secret = _cloudtak_signing_secret()
+            if not secret:
+                _log("  ⚠ CloudTAK video allow-list not set: CloudTAK's SigningSecret is not readable")
+                return False
+            script = _cloudtak_media_allow_script(_cloudtak_admin_token(secret, ttl=120), hosts)
+            for n in range(tries):
+                r = subprocess.run(
+                    _sudo_wrap(['docker', 'ps', '--filter', 'name=cloudtak-api-', '--format', '{{.Names}}']),
+                    capture_output=True, text=True, timeout=15)
+                names = [x for x in (r.stdout or '').split() if x.strip()]
+                if names:
+                    ap = subprocess.run(_sudo_wrap(['docker', 'exec', '-i', names[0], 'node', '-']),
+                                        input=script, capture_output=True, text=True, timeout=40)
+                    out = ((ap.stdout or '').strip().splitlines()[-1:] or [''])[0]
+                    if out.startswith(('OK', 'SET', 'OLD')):
+                        break
+                if n + 1 < tries:
+                    time.sleep(3)
+        if out.startswith('SET'):
+            _log("  ✓ CloudTAK video: this box's address is allowed as a private video source (media::proxy::allow)")
+            return True
+        if out.startswith(('OK', 'OLD')):
+            return True   # already there, or a CloudTAK without the setting: silent
+        if wait:
+            _log(f"  ⚠ CloudTAK video allow-list not set ({out or 'no answer'}); a video lease whose source is a private address may fail on CloudTAK 14.21.3")
+        return False
+    except Exception as e:
+        _log(f"  ⚠ CloudTAK video allow-list error (non-fatal): {e}")
+        return False
+    finally:
+        _cloudtak_media_allow_lock.release()
 
 
 def _compose_cmd(remote_cfg=None):
@@ -72687,6 +72858,13 @@ def _patch_cloudtak_tiles_arm64(cloudtak_dir=None):
         cur = f.read()
     new = re.sub(r'(?m)^FROM\s+node:([\w.\-]+)-alpine[\w.\-]*',
                  r'FROM node:\1-bookworm-slim', cur, count=1)
+    # ops #1523: CloudTAK 14.20.1+ adds `RUN apk add --no-cache gcompat` to this Dockerfile.
+    # Debian has no `apk` (exit 127), so the tiles build stopped on arm64 (fresh install on
+    # 14.21.2, Ubuntu 22.04 ARM64, 2026-12-24). gcompat only gives musl a glibc shim; on glibc
+    # it is not needed. Drop only that one line, and only once the base is glibc.
+    if re.search(r'(?m)^FROM\s+node:\S*bookworm-slim', new):
+        new = re.sub(r'(?m)^RUN[ \t]+apk[ \t]+add[ \t]+(?:--no-cache[ \t]+)?gcompat[ \t]*\n(?:[ \t]*\n)?',
+                     '', new)
     if new == cur:
         return False
     with open(path, 'w') as f:
@@ -72763,6 +72941,49 @@ def _patch_cloudtak_tiles_live_tests(cloudtak_dir=None):
     if 'test-skip-pattern' in cur:
         return False
     new = _CLOUDTAK_TILES_TEST_RE.sub(r'\1' + _CLOUDTAK_TILES_LIVE_SKIP + r'\2', cur, count=1)
+    if new == cur:
+        return False
+    with open(path, 'w') as f:
+        f.write(new)
+    return True
+
+
+# ops #1523 (CloudTAK 14.21.1 and 14.21.2): the tiles image runs `npm run test` inside the build,
+# and tasks/pmtiles/test/access.test.ts loads ../../../api/common/access.ts to compare the tiles
+# access rules with the API's. Upstream's Dockerfile.compose copies only derived-types.d.ts from
+# api/, so that import fails with ERR_MODULE_NOT_FOUND, the tiles build stops, and the Update
+# rolls back (verified 2026-12-24, Ubuntu 22.04 box, 14.10.0 -> 14.21.2). v14.21.0 and older have
+# no such test. access.ts has no imports, so one COPY line is enough. Only added when both the
+# test and the file exist, so older tags keep their Dockerfile. Tracked file: re-apply after
+# every checkout, like the other tiles patches.
+_CLOUDTAK_TILES_ACCESS_TEST = os.path.join('tasks', 'pmtiles', 'test', 'access.test.ts')
+_CLOUDTAK_TILES_ACCESS_SRC = os.path.join('api', 'common', 'access.ts')
+_CLOUDTAK_TILES_ACCESS_COPY = 'COPY api/common/access.ts $APP_ROOT/api/common/access.ts'
+_CLOUDTAK_TILES_DERIVED_RE = re.compile(r'(?m)^(COPY[ \t]+api/derived-types\.d\.ts[^\n]*)$')
+_CLOUDTAK_REMOTE_TILES_ACCESS_PERL = (
+    "cd ~/CloudTAK && f=" + _CLOUDTAK_TILES_DOCKERFILE + " && [ -f \"$f\" ] && "
+    "[ -f " + _CLOUDTAK_TILES_ACCESS_TEST + " ] && [ -f " + _CLOUDTAK_TILES_ACCESS_SRC + " ] && "
+    "! grep -q 'api/common/access.ts' \"$f\" && "
+    "perl -i -pe 's#^(COPY[ \\t]+api/derived-types\\.d\\.ts[^\\n]*)\\n#$1\\n"
+    "COPY api/common/access.ts \\$APP_ROOT/api/common/access.ts\\n#' \"$f\"; true"
+)
+
+
+def _patch_cloudtak_tiles_access_copy(cloudtak_dir=None):
+    """Let CloudTAK's tiles image build find api/common/access.ts for its own access test
+    (ops #1523, see the note above). Idempotent; returns True if the file changed."""
+    if cloudtak_dir is None:
+        cloudtak_dir = os.path.expanduser('~/CloudTAK')
+    path = os.path.join(cloudtak_dir, _CLOUDTAK_TILES_DOCKERFILE)
+    if not (os.path.isfile(path)
+            and os.path.isfile(os.path.join(cloudtak_dir, _CLOUDTAK_TILES_ACCESS_TEST))
+            and os.path.isfile(os.path.join(cloudtak_dir, _CLOUDTAK_TILES_ACCESS_SRC))):
+        return False
+    with open(path) as f:
+        cur = f.read()
+    if 'api/common/access.ts' in cur:
+        return False
+    new = _CLOUDTAK_TILES_DERIVED_RE.sub(r'\1\n' + _CLOUDTAK_TILES_ACCESS_COPY, cur, count=1)
     if new == cur:
         return False
     with open(path, 'w') as f:
@@ -73528,6 +73749,9 @@ def run_cloudtak_deploy(cfg=None):
             # ops #2721: and the events image's pmtiles download must match the host's CPU.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_PMTILES_ARCH_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote events build to fetch the right pmtiles for its CPU (non-fatal)")
+            # ops #1523: CloudTAK 14.21.1+ tiles test needs api/common/access.ts in the image.
+            if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_ACCESS_PERL, timeout=30)[0]:
+                plog("  ⚠ Could not set the remote tiles build to copy api/common/access.ts (non-fatal)")
             # ops #1924: TAK Server 5.9 moved the file-config endpoint; CloudTAK must try both.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_FILES_CONFIG_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote CloudTAK TAK Server 5.9 file-config fallback (non-fatal)")
@@ -73616,6 +73840,7 @@ def run_cloudtak_deploy(cfg=None):
             # v0.9.48 (Part B+C/D): self-heal cloudtak-media (HLS config + ephemeral-aware reaper) on the remote.
             _cloudtak_etl_layer_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #969
             _cloudtak_upload_limit_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #470
+            _cloudtak_media_allow_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #1523: private-address video source on 14.21.3
             _cloudtak_media_hls_heal(plog=plog, remote_cfg=remote_cfg, wait=True)
             _cloudtak_webrtc_remote_converge(settings, cfg, plog, caddy=False)   # ops #2122: Go Live's port on the remote host
             plog("✓ CloudTAK remote deployment complete")
@@ -73921,9 +74146,9 @@ def run_cloudtak_deploy(cfg=None):
             f.write(env_content)
         try:
             _pwfile = os.path.join(cloudtak_dir, '.postgres-password')
-            with open(_pwfile, 'w') as _pf:
+            # _open_secret_w: 0600 from the first byte, atomic (CodeQL flagged the plain open() + chmod)
+            with _open_secret_w(_pwfile) as _pf:
                 _pf.write(postgres_pass + '\n')
-            os.chmod(_pwfile, 0o600)
             plog(f"  postgis password saved to {_pwfile} (chmod 600)")
         except Exception as _pwe:
             plog(f"  WARNING: could not save .postgres-password: {_pwe}")
@@ -73970,6 +74195,11 @@ def run_cloudtak_deploy(cfg=None):
                     plog("  arm64: events image now fetches the arm64 pmtiles (GeoTIFF import)")
             except Exception as _te:
                 plog(f"  ⚠ events arm64 pmtiles patch skipped (non-fatal): {str(_te)[:100]}")
+            try:
+                if _patch_cloudtak_tiles_access_copy(cloudtak_dir):
+                    plog("  tiles build: copying api/common/access.ts into the image (CloudTAK 14.21.1+ tiles test needs it)")
+            except Exception as _te:
+                plog(f"  ⚠ tiles access.ts copy not applied (non-fatal): {str(_te)[:100]}")
             try:
                 if _patch_cloudtak_files_config(cloudtak_dir):
                     plog("  CloudTAK: added the TAK Server 5.9 file-config fallback (/Marti/api/files/config)")
@@ -74453,6 +74683,7 @@ def run_cloudtak_deploy(cfg=None):
         # reaper) — a fresh install creates the container from the image default.
         _cloudtak_etl_layer_heal(plog=plog, wait=True)   # ops #969
         _cloudtak_upload_limit_heal(plog=plog, wait=True)   # ops #470
+        _cloudtak_media_allow_heal(plog=plog, wait=True)   # ops #1523: private-address video source on 14.21.3
         _cloudtak_media_hls_heal(plog=plog, wait=True)
         _cloudtak_print_converge(cloudtak_dir, plog)   # ops #222: TAK Portal's Print + /print-api
 
@@ -74636,6 +74867,7 @@ def run_cloudtak_redeploy(cfg=None):
             # v0.9.48 (Part B+C/D): re-apply cloudtak-media self-heal (HLS + reaper) on remote.
             _cloudtak_etl_layer_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #969
             _cloudtak_upload_limit_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #470
+            _cloudtak_media_allow_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #1523: private-address video source on 14.21.3
             _cloudtak_media_hls_heal(plog=plog, remote_cfg=remote_cfg, wait=True)
             _cloudtak_webrtc_remote_converge(settings, cfg, plog, caddy=False)   # ops #2122: Go Live's port on the remote host
             plog("✓ Update config & restart done (remote)")
@@ -74757,6 +74989,7 @@ def run_cloudtak_redeploy(cfg=None):
         # default — re-apply the self-heal (HLS config + ephemeral-aware reaper).
         _cloudtak_etl_layer_heal(plog=plog, wait=True)   # ops #969
         _cloudtak_upload_limit_heal(plog=plog, wait=True)   # ops #470
+        _cloudtak_media_allow_heal(plog=plog, wait=True)   # ops #1523: private-address video source on 14.21.3
         _cloudtak_media_hls_heal(plog=plog, wait=True)
         _cloudtak_print_converge(cloudtak_dir, plog)   # ops #222: TAK Portal's Print + /print-api
         try:
@@ -75719,6 +75952,267 @@ def _cloudtak_update_db_moved_lines(guard):
     return lines
 
 
+# ── ops #1523: CloudTAK 14.16.0 made usernames case-insensitive ──
+# The new api, at its first start, lowercases every profile username and MERGES profiles that
+# differ only by case (migration 0239, no undo). User uploads in the object store sit under
+# profile/<username>/, which that migration cannot move: upstream ships a script for it
+# (migrations/v14.16.0). Two helpers: a count the operator sees BEFORE pressing Update, and the
+# prefix move that runs after the update (safe to repeat).
+_CT_USERNAME_CANON_VERSION = (14, 16, 0)
+_CT_MERGE_SQL = ("SELECT count(*), coalesce(sum(n - 1), 0) FROM (SELECT count(*) AS n FROM profile "
+                 "GROUP BY lower(btrim(username)) HAVING count(*) > 1) t")
+_CT_NONCANON_SQL = "SELECT count(*) FROM profile WHERE username <> lower(btrim(username))"
+_CT_PREFIX_SCRIPT_REL = 'migrations/v14.16.0/index.ts'
+_CT_PREFIX_SCRIPT_IN_CONTAINER = '/home/etl/api/profile-prefix-move.ts'
+
+
+def _cloudtak_version_tuple(v):
+    """(14, 16, 0) from '14.16.0' or 'v14.16.0-rc.1'; () when unreadable."""
+    m = re.match(r'v?(\d+)\.(\d+)\.(\d+)', (v or '').strip())
+    return tuple(int(x) for x in m.groups()) if m else ()
+
+
+def _cloudtak_username_merge_applies(installed, target):
+    """True when this update crosses 14.16.0: the box runs something older, the target is 14.16.0 or newer.
+    An unreadable version is False (nothing is claimed that we cannot back up)."""
+    have, want = _cloudtak_version_tuple(installed), _cloudtak_version_tuple(target)
+    return bool(have and want and have < _CT_USERNAME_CANON_VERSION <= want)
+
+
+def _cloudtak_username_merge_counts(remote_cfg=None):
+    """{'groups': n, 'accounts': n, 'mixed': n} from the CloudTAK database, or None when it cannot be read.
+    groups = names that more than one account shares once case is ignored; accounts = how many accounts
+    disappear into another one; mixed = accounts whose name is not lowercase (they are renamed).
+    Read-only. Never raises."""
+    try:
+        rc, out, _e = _cloudtak_psql(_CT_MERGE_SQL, remote_cfg)
+        m = re.fullmatch(r'(\d+)\|(\d+)', out or '')
+        if rc != 0 or not m:
+            return None
+        rc2, out2, _e2 = _cloudtak_psql(_CT_NONCANON_SQL, remote_cfg)
+        if rc2 != 0 or not re.fullmatch(r'\d+', out2 or ''):
+            return None
+        return {'groups': int(m.group(1)), 'accounts': int(m.group(2)), 'mixed': int(out2)}
+    except Exception:
+        return None
+
+
+def _cloudtak_username_merge_preview(installed, target, remote_cfg=None):
+    """What the operator must see before Update: {'applies', 'installed', 'target', 'counts', 'lines'}.
+    counts is None when the update does not cross 14.16.0, or the database could not be read."""
+    out = {'applies': False, 'installed': installed or '', 'target': target or '', 'counts': None, 'lines': []}
+    if not _cloudtak_username_merge_applies(installed, target):
+        return out
+    out['applies'] = True
+    c = _cloudtak_username_merge_counts(remote_cfg)
+    out['counts'] = c
+    if c is None:
+        out['lines'] = ["CloudTAK 14.16.0 and newer treat usernames in lowercase only, and merge accounts whose "
+                        "names differ only by case. There is no undo. The number of accounts that would merge "
+                        "could not be read."]
+    elif c['accounts'] == 0:
+        out['lines'] = [f"No accounts merge. {c['mixed']} account name(s) are renamed to lowercase."]
+    else:
+        out['lines'] = [f"{c['accounts']} account(s) would merge into another account "
+                        f"({c['groups']} name(s) are shared once case is ignored). There is no undo. "
+                        f"{c['mixed']} account name(s) are renamed to lowercase."]
+    return out
+
+
+# ── ops #1523: CloudTAK 14.21.1 removed the default login rule for API routes ──
+# Up to 14.21.0 every route that said nothing about `security` was protected by a default. From
+# 14.21.1 the api refuses to START when a route has no `security` line ("must declare security when
+# securityHandlers are set"). A Marketplace plugin route written for the old rule (cam-depot,
+# dispatcher, crosstak, print, terrain-data-downloader) passes lint and the image build, then the api
+# restarts in a loop and the whole of CloudTAK is down. Seen on a fresh Ubuntu box, 2026-12-24.
+# Update stops BEFORE it changes anything and names the plugin files.
+_CT_STRICT_SECURITY_VERSION = (14, 21, 1)
+# The rule (ops #1523, Plugins lead ask, Dec 24, 2026): a route is covered when its block, from the
+# `schema.get(` line to the next route (or the closing brace of the router at column 0), has a
+# `security:` key anywhere (not only at the start of a line) or spreads a call whose name has
+# "security" in it (`...routeSecurity()`) or a helper function of the same file whose body has
+# `security` (`...byeRouteOptions(AuthModule)`). Whole-line comments do not count. The first version
+# counted lines that start with `security:`; a fixed plugin writes `...routeSecurity()`, so it saw 0
+# and Update stopped on a box whose plugins were all fine. Python (local) and awk (remote) must agree:
+# tests/test_cloudtak_plugin_security_ops1523.py runs both on the same files.
+_CT_PLUGIN_ROUTE_RE = re.compile(r'schema\.(?:get|post|put|patch|delete)[ \t]*\(')
+_CT_PLUGIN_HELPER_DEF_RE = re.compile(
+    r'^(?:export[ \t]+)?(?:async[ \t]+)?(?:function[ \t]+|(?:const|let|var)[ \t]+)([A-Za-z_$][A-Za-z0-9_$]*)')
+_CT_PLUGIN_SPREAD_RE = re.compile(r'\.\.\.[ \t]*([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*\(')
+_CT_PLUGIN_ROUTES_SCAN_AWK = (
+    "function fin() { if (inblk && !ok) miss++; inblk = 0 } "
+    "FNR == NR { "
+    "if ($0 ~ /^(export[ \\t]+)?(async[ \\t]+)?function[ \\t]+[A-Za-z_$]/ || "
+    "$0 ~ /^(export[ \\t]+)?(const|let|var)[ \\t]+[A-Za-z_$]/) { "
+    "d = $0; sub(/^(export[ \\t]+)?(async[ \\t]+)?(function|const|let|var)[ \\t]+/, \"\", d); "
+    "sub(/[^A-Za-z0-9_$].*$/, \"\", d); cur = d } "
+    "if (cur != \"\" && $0 ~ /security/) fn[cur] = 1; "
+    "if ($0 ~ /^}/) cur = \"\"; next } "
+    "{ if ($0 ~ /^[ \\t]*\\/\\//) next; "
+    "if ($0 ~ /^}/) { fin(); next } "
+    "if ($0 ~ /schema\\.(get|post|put|patch|delete)[ \\t]*\\(/) { fin(); inblk = 1; ok = 0 } "
+    "if (inblk) { if ($0 ~ /security[ \\t]*:/) ok = 1; s = $0; "
+    "while (match(s, /\\.\\.\\.[ \\t]*[A-Za-z_$][A-Za-z0-9_$]*[ \\t]*\\(/)) { "
+    "t = substr(s, RSTART, RLENGTH); sub(/^\\.\\.\\.[ \\t]*/, \"\", t); sub(/[ \\t]*\\($/, \"\", t); "
+    "if (t ~ /[Ss]ecurity/ || (t in fn)) ok = 1; s = substr(s, RSTART + RLENGTH) } } } "
+    "END { fin(); if (miss > 0) print n }")
+_CT_PLUGIN_ROUTES_SCAN_SH = (
+    r"""for f in "$HOME"/CloudTAK/api/stateless/routes/plugin-*.ts; do [ -f "$f" ] || continue; """
+    r"""awk -v n="$(basename "$f")" '""" + _CT_PLUGIN_ROUTES_SCAN_AWK + r"""' "$f" "$f"; done; true""")
+
+
+def _cloudtak_plugin_file_lacks_security(txt):
+    """True when a plugin route file has a route with no security in its block (the rule above)."""
+    helpers = set()
+    cur = None
+    for line in txt.splitlines():
+        m = _CT_PLUGIN_HELPER_DEF_RE.match(line)
+        if m:
+            cur = m.group(1)
+        if cur and 'security' in line:
+            helpers.add(cur)
+        if line.startswith('}'):
+            cur = None
+    inblk = ok = False
+    missing = 0
+    for line in txt.splitlines():
+        if re.match(r'^[ \t]*//', line):
+            continue
+        if line.startswith('}'):
+            missing += 1 if inblk and not ok else 0
+            inblk = False
+            continue
+        if _CT_PLUGIN_ROUTE_RE.search(line):
+            missing += 1 if inblk and not ok else 0
+            inblk, ok = True, False
+        if inblk:
+            if re.search(r'security[ \t]*:', line):
+                ok = True
+            for name in _CT_PLUGIN_SPREAD_RE.findall(line):
+                if 'ecurity' in name or name in helpers:
+                    ok = True
+    missing += 1 if inblk and not ok else 0
+    return missing > 0
+
+
+def _cloudtak_plugin_routes_without_security(ct_dir, remote_cfg=None):
+    """Names of Marketplace plugins (plugin-NAME.ts route files in the tree) that have a route with no
+    security in its block (rule above). [] when none, or when the tree cannot be read. Never raises."""
+    try:
+        if remote_cfg:
+            ok, out = _ssh_probe(remote_cfg, _CT_PLUGIN_ROUTES_SCAN_SH, timeout=30)
+            files = (out or '').split() if ok else []
+        else:
+            base = os.path.join(ct_dir, 'api', 'stateless', 'routes')
+            files = []
+            for n in sorted(os.listdir(base)):
+                if not (n.startswith('plugin-') and n.endswith('.ts')):
+                    continue
+                with open(os.path.join(base, n), encoding='utf-8', errors='replace') as f:
+                    txt = f.read()
+                if _cloudtak_plugin_file_lacks_security(txt):
+                    files.append(n)
+        return [re.sub(r'^plugin-|\.ts$', '', n) for n in files if re.fullmatch(r'plugin-[\w.-]+\.ts', n)]
+    except Exception:
+        return []
+
+
+def _cloudtak_plugin_security_blockers(ct_dir, target, remote_cfg=None):
+    """Plugin names that would stop the api from starting on `target`, or [] (target older than 14.21.1)."""
+    want = _cloudtak_version_tuple(target)
+    if not want or want < _CT_STRICT_SECURITY_VERSION:
+        return []
+    return _cloudtak_plugin_routes_without_security(ct_dir, remote_cfg=remote_cfg)
+
+
+def _cloudtak_plugin_blocker_lines(names, target):
+    return [f"These CloudTAK plugins need a newer version before CloudTAK {target} can start: {', '.join(names)}. "
+            "Their API routes have no login rule, and CloudTAK 14.21.1 and newer refuse to start with such a route. "
+            "Update stops here and changes nothing. Remove the plugin in the TAK Portal Marketplace, "
+            "or wait for its new version, then press Update again."]
+
+
+def _cloudtak_log_username_merge(plog, from_ver, release_tag, remote_cfg=None):
+    """One plain-words line in the update log: how many accounts the new CloudTAK merges. The database copy
+    was taken just before. Never raises."""
+    try:
+        pv = _cloudtak_username_merge_preview(from_ver, release_tag, remote_cfg=remote_cfg)
+        if pv['applies']:
+            for _l in pv['lines']:
+                plog(f"  Usernames: {_l}")
+    except Exception:
+        pass
+
+
+def _cloudtak_parse_prefix_move_output(text):
+    """(prefixes, moved, failed) from the upstream script's stderr lines, or None when it printed no summary."""
+    prefixes = moved = failed = None
+    for line in (text or '').splitlines():
+        m = re.match(r'ok - (\d+) profile prefixes are not lowercase', line.strip())
+        if m:
+            prefixes = int(m.group(1))
+        m = re.match(r'ok - (\d+) objects (?:moved|copied), (\d+) failed', line.strip())
+        if m:
+            moved, failed = int(m.group(1)), int(m.group(2))
+    if prefixes is None or moved is None:
+        return None
+    return prefixes, moved, failed
+
+
+def _cloudtak_profile_prefix_move(cloudtak_dir, plog, remote_cfg=None):
+    """Run upstream's 14.16.0 script inside the api container (it has the S3 libraries and the store
+    keys in its environment): every profile/<Name>/ in the bucket moves to profile/<name>/. Safe to repeat.
+    Called after the update held. A failure is told in plain words and NEVER undoes the update.
+    Returns True when nothing is left to move (or there is nothing to do). Never raises."""
+    try:
+        if remote_cfg is not None:
+            has = _ssh_probe(remote_cfg, f'test -f "$HOME/CloudTAK/{_CT_PREFIX_SCRIPT_REL}" && echo yes', timeout=20)[0]
+        else:
+            has = os.path.isfile(os.path.join(cloudtak_dir, _CT_PREFIX_SCRIPT_REL))
+        if not has:
+            return True   # a CloudTAK older than 14.16.0 has no such script and no such need
+        rc, out = _cloudtak_compose_at(cloudtak_dir, ['ps', '-q', 'api'], remote_cfg=remote_cfg, timeout=30)
+        cid = (out.strip().splitlines() or [''])[0].strip() if rc == 0 else ''
+        if not re.fullmatch(r'[0-9a-f]{12,64}', cid):
+            plog("  ⚠ Old uploads were not checked: the CloudTAK API container was not found. Press Update again to retry.")
+            return False
+        plog("  Moving user uploads to lowercase folders (CloudTAK 14.16.0 and newer)…")
+        if remote_cfg is not None:
+            ok, o = _ssh_probe(remote_cfg, f'docker cp "$HOME/CloudTAK/{_CT_PREFIX_SCRIPT_REL}" '
+                                           f'{cid}:{_CT_PREFIX_SCRIPT_IN_CONTAINER}', timeout=60)
+            cprc, cperr = (0 if ok else 1), (o or '')
+        else:
+            cprc, _o, cperr = _cloudtak_docker(['docker', 'cp', os.path.join(cloudtak_dir, _CT_PREFIX_SCRIPT_REL),
+                                                f'{cid}:{_CT_PREFIX_SCRIPT_IN_CONTAINER}'], remote_cfg=None, timeout=60)
+        if cprc != 0:
+            plog(f"  ⚠ Old uploads were not moved: could not copy the script ({(cperr or '')[-120:].strip()}). Press Update again to retry.")
+            return False
+        try:
+            # AWS_REGION: the Garage store needs one set, the value is not used. Keep a real one if the container has it.
+            rc, so, se = _cloudtak_docker(['docker', 'exec', '-w', '/home/etl/api', cid, 'sh', '-c',
+                                           f'AWS_REGION="${{AWS_REGION:-us-east-1}}" exec node {_CT_PREFIX_SCRIPT_IN_CONTAINER}'],
+                                          remote_cfg=remote_cfg, timeout=1800)
+        finally:
+            _cloudtak_docker(['docker', 'exec', cid, 'rm', '-f', _CT_PREFIX_SCRIPT_IN_CONTAINER],
+                             remote_cfg=remote_cfg, timeout=30)
+        parsed = _cloudtak_parse_prefix_move_output((se or '') + '\n' + (so or ''))
+        if parsed is None:
+            plog(f"  ⚠ Old uploads were not moved: the script gave no result ({((se or so or '')[-160:]).strip()}). "
+                 "Press Update again to retry.")
+            return False
+        prefixes, moved, failed = parsed
+        if rc != 0 or failed:
+            plog(f"  ⚠ {moved} upload(s) moved, {failed} could not be moved. CloudTAK itself is fine. "
+                 "Press Update again to retry: the move is safe to repeat.")
+            return False
+        plog(f"  ✓ {prefixes} user folder(s) were not lowercase; {moved} upload(s) moved." if prefixes
+             else "  ✓ All user upload folders are lowercase already.")
+        return True
+    except Exception as e:
+        plog(f"  ⚠ Old uploads were not moved ({str(e)[:160]}). Press Update again to retry.")
+        return False
+
+
 def _cloudtak_update_failed_note(plog, hints=None):
     plog("  CloudTAK is still running on the previous build — nothing was removed.")
     if any(str(h).strip().startswith(_CT_PLUGIN_STEP_PREFIX) for h in (hints or ())):
@@ -76247,6 +76741,17 @@ def run_cloudtak_update():
                 plog("  Nothing was changed and CloudTAK is still running as before.")
                 cloudtak_deploy_status.update({'running': False, 'error': False})
                 return
+        # ops #1523: a plugin route with no `security` line stops the 14.21.1+ api from starting. Refuse
+        # BEFORE anything is checked out or built; say which plugins. A fork has no known version.
+        if not _src['custom']:
+            _sec_block = _cloudtak_plugin_security_blockers(os.path.expanduser('~/CloudTAK'), release_tag,
+                                                            remote_cfg=(remote_cfg if is_remote and remote_host else None))
+            if _sec_block:
+                for _l in _cloudtak_plugin_blocker_lines(_sec_block, release_tag):
+                    plog(f"✗ {_l}")
+                plog("  Nothing was changed and CloudTAK is still running as before.")
+                cloudtak_deploy_status.update({'running': False, 'error': True})
+                return
         # ops #983: refuse BEFORE anything is checked out or built when the disk cannot hold the
         # rebuild. A full disk used to fail the build after minutes and leave the checkout unwritable.
         _space = _cloudtak_update_space_problem(None if is_remote else os.path.expanduser('~/CloudTAK'),
@@ -76472,6 +76977,9 @@ def run_cloudtak_update():
             # ops #2721: and the events image's pmtiles download must match the host's CPU.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_PMTILES_ARCH_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote events build to fetch the right pmtiles for its CPU (non-fatal)")
+            # ops #1523: CloudTAK 14.21.1+ tiles test needs api/common/access.ts in the image.
+            if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_ACCESS_PERL, timeout=30)[0]:
+                plog("  ⚠ Could not set the remote tiles build to copy api/common/access.ts (non-fatal)")
             # ops #1924: and the TAK Server 5.9 file-config fallback.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_FILES_CONFIG_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote CloudTAK TAK Server 5.9 file-config fallback (non-fatal)")
@@ -76493,6 +77001,11 @@ def run_cloudtak_update():
                     plog("  arm64: events image now fetches the arm64 pmtiles (GeoTIFF import)")
             except Exception as _te:
                 plog(f"  ⚠ events arm64 pmtiles patch skipped (non-fatal): {str(_te)[:100]}")
+            try:
+                if _patch_cloudtak_tiles_access_copy(cloudtak_dir):
+                    plog("  tiles build: copying api/common/access.ts into the image (CloudTAK 14.21.1+ tiles test needs it)")
+            except Exception as _te:
+                plog(f"  ⚠ tiles access.ts copy not applied (non-fatal): {str(_te)[:100]}")
             try:
                 if _patch_cloudtak_files_config(cloudtak_dir):
                     plog("  re-applied the TAK Server 5.9 file-config fallback after checkout")
@@ -76571,6 +77084,7 @@ def run_cloudtak_update():
                 plog("  CloudTAK is still running on the previous version — nothing was changed. Fix the cause above, then press Update again.")
                 cloudtak_deploy_status.update({'running': False, 'error': True})
                 return
+            _cloudtak_log_username_merge(plog, from_ver, release_tag, remote_cfg=remote_cfg)   # ops #1523
             _r_store_sh = "test -d ~/CloudTAK/.docker-store && echo yes"
             _had_minio_store = _ssh_probe(remote_cfg, _r_store_sh, timeout=20)[0]
             if _cloudtak_remote_compose_is_garage(remote_cfg):
@@ -76712,6 +77226,7 @@ def run_cloudtak_update():
                 plog("  CloudTAK is still running on the previous version — nothing was changed. Fix the cause above, then press Update again.")
                 cloudtak_deploy_status.update({'running': False, 'error': True})
                 return
+            _cloudtak_log_username_merge(plog, from_ver, release_tag)   # ops #1523
             # v10.2.7: CloudTAK >= 13.102.0 keeps its files in Garage. Upstream's migrate-store
             # procedure, AFTER the build succeeded and BEFORE anything is recreated: the old
             # containers kept serving through the build, and if the move fails they are started
@@ -76778,6 +77293,7 @@ def run_cloudtak_update():
         # default — re-apply the self-heal (HLS config + ephemeral-aware reaper).
         _cloudtak_etl_layer_heal(plog=plog, remote_cfg=(remote_cfg if is_remote else None), wait=True)   # ops #969
         _cloudtak_upload_limit_heal(plog=plog, remote_cfg=(remote_cfg if is_remote else None), wait=True)   # ops #470
+        _cloudtak_media_allow_heal(plog=plog, remote_cfg=(remote_cfg if is_remote else None), wait=True)   # ops #1523: private-address video source on 14.21.3
         _cloudtak_media_hls_heal(plog=plog, remote_cfg=(remote_cfg if is_remote else None), wait=True)
         if not is_remote:
             _cloudtak_print_converge(cloudtak_dir, plog)   # ops #222: TAK Portal's Print + /print-api
@@ -76815,6 +77331,10 @@ def run_cloudtak_update():
             plog(f"✗ CloudTAK update failed: {_why_unstable}")
             cloudtak_deploy_status.update({'running': False, 'error': True})
             return
+        # ops #1523: CloudTAK 14.16.0 and newer read user uploads from lowercase folders. The update held, so
+        # move the old ones now. A problem here is told in words and never undoes the update.
+        _cloudtak_profile_prefix_move(None if is_remote else cloudtak_dir, plog,
+                                      remote_cfg=(remote_cfg if is_remote else None))
         _cloudtak_drop_rollback_pins(_ct_snap, remote_cfg=(remote_cfg if is_remote else None))
         # ops #1452: the build cache this Update just wrote (about 10 GB) is never read again:
         # every CloudTAK build is --no-cache. Give the disk back now, not at the next Update.
@@ -80649,6 +81169,13 @@ def nodered_uninstall():
             deploy_cfg['deployed'] = False
             settings['nodered_deployment'] = _normalize_module_deployment_config(deploy_cfg)
             save_settings(settings)
+            # ops #2548: the Skydio video block holds a Skydio token; it goes with the feed.
+            try:
+                _sk_st, _sk_msg = _mediamtx_converge_skydio_video()
+                if _sk_st in ('changed', 'failed'):
+                    steps.append('MediaMTX: ' + _sk_msg)
+            except Exception:
+                pass
         nodered_deploy_log.clear()
         nodered_deploy_status.update({'running': False, 'complete': False, 'error': False})
         if settings.get('fqdn'):
@@ -86041,7 +86568,21 @@ window.startRedeploy = function() {
 };
 
 window.startCloudtakUpdate = function() {
-  if (!confirm("Update CloudTAK to the latest stable release? This will rebuild images and restart containers. Your config and data are preserved.")) return;
+  // ops #1523: when this Update crosses CloudTAK 14.16.0, tell the operator how many accounts merge (no undo) BEFORE asking.
+  var base = "Update CloudTAK to the latest stable release? This will rebuild images and restart containers. Your config and data are preserved.";
+  fetch("/api/cloudtak/update-preview", {credentials: "same-origin"})
+    .then(function(r) { return r.ok ? r.json() : {}; })
+    .catch(function() { return {}; })
+    .then(function(pv) {
+      // ops #1523: plugins whose routes stop CloudTAK 14.21.1+ from starting. Update would refuse too.
+      if (pv && pv.plugin_blockers && pv.plugin_blockers.length) { alert((pv.plugin_blocker_lines || []).join(" ")); return; }
+      var extra = (pv && pv.applies && pv.lines && pv.lines.length) ? "\n\nUsernames: " + pv.lines.join(" ") + "\nA copy of the CloudTAK database is made first." : "";
+      if (!confirm(base + extra)) return;
+      window.runCloudtakUpdate();
+    });
+};
+
+window.runCloudtakUpdate = function() {
   var btn = document.getElementById("cloudtak-update-btn");
   var logCard = document.getElementById("log-card");
   var dyn = document.getElementById("deploy-log-dyn");
@@ -141113,7 +141654,9 @@ def _mediamtx_converge_simulator_publish(log=None, password='', path_re=''):
     patched = _mediamtx_simulator_publish_patch(cur, subnets, pass_hash, path_re)
     if patched == cur:
         return False
-    _write_priv(cfg_path + '.bak-simulator', cur)
+    # ops #2548: the old file can hold the Skydio token secret, so the copy is created 0600 and
+    # root-only before any content goes in (it was 0644 and readable by every local user).
+    _write_priv(cfg_path + '.bak-simulator', cur, perm=0o600, atomic=True)
     _write_priv(cfg_path, patched)
     st = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
                         capture_output=True, text=True, timeout=15)
@@ -141142,6 +141685,219 @@ def _mediamtx_converge_simulator_publish(log=None, password='', path_re=''):
     else:
         _log("  ✓ MediaMTX: Simulator publish access removed (the Simulator is not on this box)")
     return True
+
+
+# ops #2548: Skydio live video through the standalone MediaMTX. Node-RED's Skydio feed puts an
+# `rtsp://viewer:pass@<stream name>:8554/skydio_<serial>_<color|thermal>` link in the CoT. This
+# MediaMTX answers that name by pulling `rtsps://<token id>:<token secret>@stream.skydio.com:322/
+# <serial>/<color|thermal>` from Skydio, on demand, with ONE regex path (MediaMTX fills $G1 and $G2
+# from the path name). Two blocks, each found again by its marker line, as for the entries above:
+#   * a viewer user: `read` only, `path` limited to the Skydio names, hashed password
+#   * the path itself
+# No MediaMTX API user, no new listener, no new open port: viewers use RTSP 8554 as before.
+# Docs: https://apidocs.skydio.com/reference/rtsp-streaming.md (rtsps on 322, digest auth, the
+# token needs Live Streaming read access).
+# The Skydio token is in this file in plain text (the `source` URL has to carry it). The file is
+# 0640 and the same file already holds the other logins. The token is never logged or returned.
+_MTX_SKYDIO_USER_MARK = ('# infra-TAK: Skydio video viewer, read only, Skydio stream names only (ops #2548)')
+_MTX_SKYDIO_PATH_MARK = ('  # infra-TAK: Skydio live video, pulled on demand from stream.skydio.com (ops #2548)')
+_MTX_SKYDIO_PATH_KEY = "'~^skydio_([A-Za-z0-9-]+)_(color|thermal)$'"
+_MTX_SKYDIO_USER_PATH = "~^skydio_[A-Za-z0-9-]+_(color|thermal)$"
+_MTX_SKYDIO_PATH_NAME = '~^skydio_([A-Za-z0-9-]+)_(color|thermal)$'
+_MTX_SKYDIO_SECRET_RE = re.compile(r'[\x21-\x7e]{4,200}')        # printable, no space; written percent-encoded
+_MTX_SKYDIO_VIEWER_RE = re.compile(r'[A-Za-z0-9._~-]{1,64}')
+_MTX_SKYDIO_VIEWER_PASS_RE = re.compile(r'[A-Za-z0-9._~-]{8,128}')
+_MTX_SKYDIO_LOCK = threading.Lock()
+
+
+def _mediamtx_skydio_video_patch(text, token_id='', token_secret='', viewer_user='', viewer_pass=''):
+    """Return mediamtx.yml text with the Skydio video blocks set (removed when any value is
+    missing or malformed: never a half block, never an open entry). Only the blocks under our
+    marker lines are touched. No top-level `authInternalUsers:` list or no block-style `paths:`
+    -> text unchanged (the operator's own layout is never rewritten)."""
+    out = re.sub(r'(?m)^' + re.escape(_MTX_SKYDIO_USER_MARK) + r'\n- user: [^\n]*\n  pass: [^\n]*\n'
+                 r'  ips: \[[^\]\n]*\]\n  permissions:\n  - action: read\n    path: [^\n]*\n(?![ \t]+\S)', '', text)
+    out = re.sub(r'(?m)^' + re.escape(_MTX_SKYDIO_USER_MARK) + r'[ \t]*\n', '', out)
+    out = re.sub(r'(?m)^' + re.escape(_MTX_SKYDIO_PATH_MARK) + r'\n  [^\n ][^\n]*:\n(?:    [^\n]*\n)+', '', out)
+    out = re.sub(r'(?m)^' + re.escape(_MTX_SKYDIO_PATH_MARK) + r'[ \t]*\n', '', out)
+    if not (_MTX_SKYDIO_SECRET_RE.fullmatch(token_id or '') and _MTX_SKYDIO_SECRET_RE.fullmatch(token_secret or '')
+            and _MTX_SKYDIO_VIEWER_RE.fullmatch(viewer_user or '') and viewer_user.lower() != 'any'
+            and _MTX_SKYDIO_VIEWER_PASS_RE.fullmatch(viewer_pass or '')):
+        return out
+    m_p = re.search(r'(?m)^paths:[ \t]*(?:#[^\n]*)?\n', out)
+    if not m_p:
+        return text
+    src = 'rtsps://%s:%s@stream.skydio.com:322/$G1/$G2' % (
+        urllib.parse.quote(token_id, safe=''), urllib.parse.quote(token_secret, safe=''))
+    out = (out[:m_p.end()] + _MTX_SKYDIO_PATH_MARK + '\n  ' + _MTX_SKYDIO_PATH_KEY + ':\n'
+           '    source: ' + src + '\n    sourceOnDemand: yes\n'
+           '    sourceOnDemandStartTimeout: 15s\n    sourceOnDemandCloseAfter: 30s\n' + out[m_p.end():])
+    m_u = re.search(r'(?m)^authInternalUsers:[ \t]*(?:#[^\n]*)?\n(?=(?:[ \t]*(?:#[^\n]*)?\n)*- )', out)
+    if not m_u:
+        return text
+    pass_hash = 'sha256:' + _b64.b64encode(hashlib.sha256(viewer_pass.encode()).digest()).decode()
+    return (out[:m_u.end()] + _MTX_SKYDIO_USER_MARK + '\n- user: \'' + viewer_user + '\'\n  pass: ' + pass_hash + '\n'
+            "  ips: []\n  permissions:\n  - action: read\n    path: '" + _MTX_SKYDIO_USER_PATH + "'\n"
+            + out[m_u.end():])
+
+
+def _mediamtx_skydio_yaml_ok(cur, patched, enabled):
+    """ops #2548: True when `patched` parses as YAML, differs from `cur` only by our Skydio path
+    and user, and (when `enabled`) holds both. Checked BEFORE the file is written, so a bad block
+    never reaches disk, also when MediaMTX is stopped and a restart would not catch it."""
+    try:
+        import yaml as _yaml
+        new = _yaml.safe_load(patched) or {}
+        old = _yaml.safe_load(cur) or {}
+        if not isinstance(new, dict) or not isinstance(old, dict):
+            return False
+
+        def _ours(u):
+            return isinstance(u, dict) and any(isinstance(p, dict) and p.get('path') == _MTX_SKYDIO_USER_PATH
+                                               for p in (u.get('permissions') or []))
+
+        def _rest(d):
+            paths = d.get('paths') or {}
+            users = d.get('authInternalUsers') or []
+            other = {k: v for k, v in d.items() if k not in ('paths', 'authInternalUsers')}
+            return (other, {k: v for k, v in paths.items() if k != _MTX_SKYDIO_PATH_NAME},
+                    [u for u in users if not _ours(u)])
+        if _rest(new) != _rest(old):
+            return False
+        if enabled:
+            path = (new.get('paths') or {}).get(_MTX_SKYDIO_PATH_NAME)
+            return (isinstance(path, dict) and str(path.get('source', '')).startswith('rtsps://')
+                    and any(_ours(u) for u in (new.get('authInternalUsers') or [])))
+        return (_MTX_SKYDIO_PATH_NAME not in (new.get('paths') or {})
+                and not any(_ours(u) for u in (new.get('authInternalUsers') or [])))
+    except Exception:
+        return False
+
+
+def _mediamtx_converge_skydio_video(token_id='', token_secret='', viewer_user='', viewer_pass='', log=None):
+    """ops #2548: write (or, with no values, remove) the Skydio video blocks in the local
+    MediaMTX config. Returns (status, message); status is `changed`, `unchanged`, `skipped` or
+    `failed`. The old file is copied first (mode 0600, it can hold a token) and removed at the end; MediaMTX restarts only when
+    the file changed and it was running, and when it is not active afterwards the old text goes
+    back. Never logs or returns a secret. Never raises."""
+    _log = log or (lambda m: print(m, flush=True))
+    cfg_path = '/usr/local/etc/mediamtx.yml'
+    try:
+        if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
+            return 'skipped', 'MediaMTX is not installed on this box'
+        if _get_module_deployment_config(load_settings(), 'mediamtx_deployment').get('target_mode') == 'remote':
+            return 'skipped', 'MediaMTX runs on a remote host; this version writes the Skydio video block on this box only'
+        cur = _read_own_or_priv(cfg_path)
+        patched = _mediamtx_skydio_video_patch(cur, token_id, token_secret, viewer_user, viewer_pass)
+        if patched == cur:
+            if token_id and not (_MTX_SKYDIO_PATH_MARK in cur):
+                return 'failed', 'mediamtx.yml has no block-style `paths:` or `authInternalUsers:` list, so nothing was written'
+            return 'unchanged', 'MediaMTX already has this setting'
+        if not _mediamtx_skydio_yaml_ok(cur, patched, bool(token_id)):
+            return 'failed', 'The new mediamtx.yml did not pass the YAML check; nothing was written'
+        bak = cfg_path + '.bak-skydio'
+        _write_priv(bak, cur, perm=0o600)
+
+        def _drop_bak():            # the copy can hold an old token: never leave it behind
+            try:
+                subprocess.run(_sudo_wrap(['rm', '-f', bak]), capture_output=True, timeout=15)
+            except Exception:
+                pass
+        _write_priv(cfg_path, patched)
+        _mediamtx_chown_yml(cfg_path)
+        back = _read_own_or_priv(cfg_path)
+        if back != patched:
+            _write_priv(cfg_path, cur)
+            _mediamtx_chown_yml(cfg_path)
+            _drop_bak()
+            return 'failed', 'mediamtx.yml could not be written; left as it was'
+        st = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
+                            capture_output=True, text=True, timeout=15)
+        if (st.stdout or '').strip() != 'inactive':
+            subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True, timeout=60)
+            if not _mediamtx_active_for(10):
+                _write_priv(cfg_path, cur)
+                _mediamtx_chown_yml(cfg_path)
+                time.sleep(12)          # systemd start-limit-hit after back-to-back restarts (ops #1861)
+                subprocess.run(_sudo_wrap(['systemctl', 'reset-failed', 'mediamtx']), capture_output=True, timeout=15)
+                subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']), capture_output=True, timeout=60)
+                _log('  ✗ MediaMTX did not start with the Skydio video block; the old file is back')
+                _drop_bak()
+                return 'failed', 'MediaMTX did not start with the Skydio video block; the old file is back'
+        _drop_bak()
+        _log('  ✓ MediaMTX: Skydio video %s' % ('on' if token_id else 'removed'))
+        return 'changed', 'Skydio video is %s in MediaMTX' % ('on' if token_id else 'off')
+    except Exception as e:
+        return 'failed', 'Skydio video block failed: %s' % type(e).__name__
+
+
+@app.route('/api/mediamtx/skydio-video', methods=['POST'])
+@login_required
+def mediamtx_skydio_video_api():
+    """ops #2548: {enable: true, token_id, token_secret, viewer_user, viewer_pass} writes the
+    Skydio video blocks into the local MediaMTX; {enable: false} removes them. Answers with the
+    stream name and RTSP port clients use for the link (never a secret)."""
+    body = request.get_json(silent=True) or {}
+    enable = body.get('enable') is True
+    vals = {k: body.get(k) if isinstance(body.get(k), str) else '' for k in
+            ('token_id', 'token_secret', 'viewer_user', 'viewer_pass')}
+    if enable:
+        if not _MTX_SKYDIO_SECRET_RE.fullmatch(vals['token_id']) or not _MTX_SKYDIO_SECRET_RE.fullmatch(vals['token_secret']):
+            return jsonify({'error': 'Give the Skydio API token id and token secret (4 to 200 printable characters, no spaces).'}), 400
+        if not _MTX_SKYDIO_VIEWER_RE.fullmatch(vals['viewer_user']) or vals['viewer_user'].lower() == 'any':
+            return jsonify({'error': 'Viewer user: 1 to 64 characters, letters, digits and . _ ~ - only, and not "any".'}), 400
+        if not _MTX_SKYDIO_VIEWER_PASS_RE.fullmatch(vals['viewer_pass']):
+            return jsonify({'error': 'Viewer password: 8 to 128 characters, letters, digits and . _ ~ - only.'}), 400
+    else:
+        vals = {k: '' for k in vals}
+    if not _MTX_SKYDIO_LOCK.acquire(blocking=False):
+        return jsonify({'error': 'A Skydio video change is already running.'}), 409
+    try:
+        status, msg = _mediamtx_converge_skydio_video(vals['token_id'], vals['token_secret'],
+                                                      vals['viewer_user'], vals['viewer_pass'])
+    finally:
+        _MTX_SKYDIO_LOCK.release()
+    if status == 'skipped':
+        return jsonify({'error': msg}), 409
+    if status == 'failed':
+        return jsonify({'error': msg}), 500
+    settings = load_settings()
+    return jsonify({'ok': True, 'status': status, 'message': msg,
+                    'video_host': _get_service_domain(settings, 'mediamtx') or '', 'rtsp_port': 8554})
+
+
+def _mediamtx_skydio_video_state():
+    """ops #2548: what the Skydio video card shows. Reads the marker lines in the local
+    mediamtx.yml; never returns the token or a password (only on/off and the viewer user name)."""
+    cfg_path = '/usr/local/etc/mediamtx.yml'
+    st = {'installed': False, 'remote': False, 'on': False, 'viewer_user': ''}
+    try:
+        if _get_module_deployment_config(load_settings(), 'mediamtx_deployment').get('target_mode') == 'remote':
+            st['remote'] = True
+            return st
+        if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
+            return st
+        st['installed'] = True
+        cur = _read_own_or_priv(cfg_path)
+        m_u = re.search(r'(?m)^' + re.escape(_MTX_SKYDIO_USER_MARK) + r"\n- user: '?([A-Za-z0-9._~-]{1,64})'?[ \t]*\n", cur)
+        has_path = (_MTX_SKYDIO_PATH_MARK + '\n') in cur
+        if m_u and has_path:
+            st['on'] = True
+            st['viewer_user'] = m_u.group(1)
+    except Exception:
+        pass
+    return st
+
+
+@app.route('/api/mediamtx/skydio-video', methods=['GET'])
+@login_required
+def mediamtx_skydio_video_state_api():
+    """ops #2548: {installed, remote, on, viewer_user, video_host, rtsp_port} for the Skydio
+    video card on the Node-RED page. No secret is ever in the answer."""
+    st = _mediamtx_skydio_video_state()
+    st['video_host'] = (_get_service_domain(load_settings(), 'mediamtx') or '') if st['installed'] else ''
+    st['rtsp_port'] = 8554
+    return jsonify(st)
 
 
 def _startup_converge_mediamtx_moq():
@@ -143748,6 +144504,7 @@ def _startup_heal_cloudtak_etl_layer():
             if busy is None or busy:
                 return
             _cloudtak_etl_layer_heal()
+            _cloudtak_media_allow_heal()   # ops #1523: a box updated or moved outside this console
         except Exception as _e:
             print(f"Startup self-heal: CloudTAK ETL layer fix error (non-fatal): {_e}", flush=True)
     threading.Thread(target=_run, daemon=True, name='cloudtak-etl-heal').start()
