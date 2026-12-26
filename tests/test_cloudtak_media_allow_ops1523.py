@@ -260,9 +260,32 @@ def test_hosts_are_this_boxs_address_then_loopback_and_only_literal_addresses():
                      ('', ['127.0.0.1']),
                      ('not-an-ip; rm -rf /', ['127.0.0.1']),
                      ('127.0.0.1', ['127.0.0.1'])):
-        ns = {'_cloudtak_caddy_bind_ip': lambda s, ip=ip: ip, 'load_settings': lambda: {}}
+        ns = {'_cloudtak_caddy_bind_ip': lambda s, ip=ip: ip, 'load_settings': lambda: {},
+              '_cloudtak_stream_host_pin': lambda s: ''}
         exec(_func('_cloudtak_media_allow_hosts'), ns)
         assert ns['_cloudtak_media_allow_hosts']({}) == want
+
+
+def test_hosts_include_this_boxs_stream_name_when_the_media_container_pins_it():
+    """media-infra v9.19.0's source guard compares the NAMED host with the list before it resolves it.
+    The media container pins stream.<fqdn> to this box's address (ops #560), so a feed
+    rtsp://stream.<fqdn>:8554/... needs the name on the list, not only the address (ops #1523)."""
+    for pin, want in (('stream.example.org:10.10.10.206', ['10.10.10.206', '127.0.0.1', 'stream.example.org']),
+                      ('Stream.Example.ORG:10.10.10.206', ['10.10.10.206', '127.0.0.1', 'stream.example.org']),
+                      ('', ['10.10.10.206', '127.0.0.1']),                      # no local MediaMTX / remote CloudTAK
+                      ('bad host;rm:10.10.10.206', ['10.10.10.206', '127.0.0.1']),   # not a host name: left out
+                      ('nodots:10.10.10.206', ['10.10.10.206', '127.0.0.1'])):
+        ns = {'_cloudtak_caddy_bind_ip': lambda s: '10.10.10.206', 'load_settings': lambda: {},
+              '_cloudtak_stream_host_pin': lambda s, pin=pin: pin}
+        exec(_func('_cloudtak_media_allow_hosts'), ns)
+        assert ns['_cloudtak_media_allow_hosts']({}) == want, pin
+
+    def boom(s):
+        raise RuntimeError('settings unreadable')
+    ns = {'_cloudtak_caddy_bind_ip': lambda s: '10.10.10.206', 'load_settings': lambda: {},
+          '_cloudtak_stream_host_pin': boom}
+    exec(_func('_cloudtak_media_allow_hosts'), ns)
+    assert ns['_cloudtak_media_allow_hosts']({}) == ['10.10.10.206', '127.0.0.1']
 
 
 def test_heal_holds_a_lock():

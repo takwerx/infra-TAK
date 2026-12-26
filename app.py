@@ -68325,11 +68325,18 @@ _cloudtak_media_allow_lock = threading.Lock()
 
 def _cloudtak_media_allow_hosts(settings=None):
     """The hosts a private-address video source can name: this box's own address (the one Caddy's
-    :9997 listener and MediaMTX use) and the loopback address. Only literal IP addresses."""
+    :9997 listener and MediaMTX use), the loopback address, and this box's own stream name
+    (stream.<fqdn>). The stream name is there because the media container pins it to this box's
+    address (_cloudtak_stream_host_pin, ops #560), and the media server's source guard (media-infra
+    v9.19.0) compares the host a source NAMES with this list before it resolves it: a feed
+    rtsp://stream.<fqdn>:8554/... is refused as "resolves to a private address" when only the
+    address is listed (ops #1523: video check FAIL on all three platforms with v9.19.0)."""
     import ipaddress
+    import re
     hosts = []
+    s = settings if settings is not None else load_settings()
     try:
-        ip = _cloudtak_caddy_bind_ip(settings if settings is not None else load_settings())
+        ip = _cloudtak_caddy_bind_ip(s)
     except Exception:
         ip = ''
     for cand in (ip, '127.0.0.1'):
@@ -68339,6 +68346,15 @@ def _cloudtak_media_allow_hosts(settings=None):
             continue
         if cand not in hosts:
             hosts.append(cand)
+    # The name of this box's own MediaMTX: only when the pin exists (a local MediaMTX and a local CloudTAK).
+    try:
+        pin = _cloudtak_stream_host_pin(s)
+    except Exception:
+        pin = ''
+    name = pin.rsplit(':', 1)[0].strip().lower() if pin else ''
+    if name and name not in hosts and re.fullmatch(
+            r'[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+', name):
+        hosts.append(name)
     return hosts
 
 
