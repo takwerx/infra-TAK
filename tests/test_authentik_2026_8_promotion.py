@@ -45,7 +45,7 @@ _CONSTS = {'AUTHENTIK_VETTED_RELEASE', 'AUTHENTIK_DEV_RELEASE', 'AUTHENTIK_UPGRA
 
 # Upstream's own rule, from authentik/__init__.py + lifecycle/migrate.py at each tag: a
 # release starts only on a database from its own family or VERSION_FAMILY_PREVIOUS.
-UPSTREAM_FAMILY_PREVIOUS = {(2026, 8): (2026, 5)}
+UPSTREAM_FAMILY_PREVIOUS = {(2026, 8): (2026, 5), (2026, 11): (2026, 8)}   # 2026.11: VERSION_FAMILY_PREVIOUS = "2026.8" (ops #1742, read at tag version/2026.11.0)
 
 
 def _nodes():
@@ -81,19 +81,26 @@ def _family(v):
     return tuple(int(x) for x in re.findall(r'\d+', v))[:2]
 
 
-def test_pins_promoted_to_2026_8_7():
-    # ops #1276: same-minor SECURITY patch (8.6 -> 8.7), no migration named in the notes.
-    # ops #1290: the 2026.5 upgrade step moved with it, 5.7 -> 5.9 (also a same-minor patch, no migration).
+def test_pins_promoted_to_2026_11_1():
+    # ops #1742: the 2026.11 family is promoted; 2026.8.7 (ops #1276) and 2026.5.9 (ops #1290) become upgrade steps.
     ns = _ns()
-    assert ns['AUTHENTIK_VETTED_RELEASE'] == '2026.8.7'
-    assert ns['AUTHENTIK_DEV_RELEASE'] == '2026.8.7'
-    assert ns['AUTHENTIK_UPGRADE_STEPS'] == ('2026.5.9',)
+    assert ns['AUTHENTIK_VETTED_RELEASE'] == '2026.11.1'
+    assert ns['AUTHENTIK_DEV_RELEASE'] == '2026.11.1'
+    assert ns['AUTHENTIK_UPGRADE_STEPS'] == ('2026.5.9', '2026.8.7')
 
 
-@pytest.mark.parametrize('installed', ['2026.8.6', '2026.8.5', '2026.8.4', '2026.8.1', '2026.5.7'])
-def test_update_reaches_2026_8_7_in_one_press(installed):
+@pytest.mark.parametrize('installed', ['2026.8.7', '2026.8.6', '2026.8.5', '2026.8.4', '2026.8.1'])
+def test_update_reaches_2026_11_1_in_one_press(installed):
+    main = _ns({'update_channel': 'main'})['_get_authentik_target_release']
+    assert main(installed=installed) == '2026.11.1'
+
+
+@pytest.mark.parametrize('installed', ['2026.5.9', '2026.5.7', '2026.5.6'])
+def test_a_2026_5_box_stops_at_2026_8_7_first(installed):
+    # 2026.11 refuses a database that skipped 2026.8 (ops #1742): 5.x -> 8.7 -> 11.1, two presses.
     main = _ns({'update_channel': 'main'})['_get_authentik_target_release']
     assert main(installed=installed) == '2026.8.7'
+    assert main(installed='2026.8.7') == '2026.11.1'
 
 
 @pytest.mark.parametrize('installed,expected', [
@@ -102,6 +109,7 @@ def test_update_reaches_2026_8_7_in_one_press(installed):
     ('2025.10.3', '2026.5.9'),
     ('2026.5.6', '2026.8.4'),     # the previous family: straight through, as upstream allows
     ('2026.5.7', '2026.8.4'),
+    ('2026.5.9', '2026.8.4'),
     ('2026.8.1', '2026.8.4'),     # same family
     ('', '2026.8.4'),             # nothing readable → fresh DB, upstream lets it through
     ('latest', '2026.8.4'),
@@ -130,27 +138,30 @@ def test_every_hop_chain_satisfies_upstream_skip_guard(start):
         if floor:
             assert _family(cur) in (floor, _family(nxt)), f'{cur} -> {nxt} is a family skip'
         cur, presses = nxt, presses + 1
-        assert presses <= 3
-    assert presses <= 2
+        assert presses <= 4
+    # ops #1742: one press per upgrade step, plus the last one to the pin (5.9 -> 8.7 -> 11.1).
+    assert presses <= len(ns['AUTHENTIK_UPGRADE_STEPS']) + 1
 
 
 def test_target_release_main_and_dev_channels():
     main = _ns({'update_channel': 'main'})['_get_authentik_target_release']
-    assert main() == '2026.8.7'                           # fresh install: the pin itself
+    assert main() == '2026.11.1'                          # fresh install: the pin itself
     assert main(installed='2026.2.7') == '2026.5.9'
-    assert main(installed='2026.5.7') == '2026.8.7'
-    dev = _ns({'update_channel': 'dev'}, latest='2026.8.7')['_get_authentik_target_release']
-    assert dev() == '2026.8.7'                            # dev tracks upstream latest, not the pin
+    assert main(installed='2026.5.9') == '2026.8.7'
+    assert main(installed='2026.8.7') == '2026.11.1'
+    dev = _ns({'update_channel': 'dev'}, latest='2026.11.1')['_get_authentik_target_release']
+    assert dev() == '2026.11.1'                           # dev tracks upstream latest, not the pin
     assert dev(installed='2026.2.7') == '2026.5.9'
+    assert dev(installed='2026.5.9') == '2026.8.7'
     offline = _ns({'update_channel': 'dev'}, latest=None)['_get_authentik_target_release']
-    assert offline() == '2026.8.7'
+    assert offline() == '2026.11.1'
 
 
 # ops #1276: the oldest release of each family that carries no advisory we know of. Authentik
 # shipped a security release on 2026-11-25: 2026.8.7, and 2026.5.9 for the older line.
 # Raise a floor when a new advisory lands, in the same PR that moves the pin. A family with no
 # entry here fails the test below, so promoting a new family forces this table to be filled in.
-AUTHENTIK_SECURITY_FLOOR = {(2026, 8): (2026, 8, 7), (2026, 5): (2026, 5, 9)}
+AUTHENTIK_SECURITY_FLOOR = {(2026, 11): (2026, 11, 1), (2026, 8): (2026, 8, 7), (2026, 5): (2026, 5, 9)}
 
 
 def _ver(v):

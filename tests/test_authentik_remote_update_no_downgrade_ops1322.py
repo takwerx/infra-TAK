@@ -166,7 +166,7 @@ def run_update(fake, channel='main', dev_latest=None, live='same'):
 
 # ── the bug: a remote host that is NEWER than the target ──────────────────────
 
-@pytest.mark.parametrize('running', ['2026.11.0-rc2', '2026.8.8', '2026.9.1', '2027.2.0'])
+@pytest.mark.parametrize('running', ['2026.12.0-rc2', '2026.11.2', '2026.12.1', '2027.2.0'])
 def test_newer_running_remote_is_refused_and_nothing_is_changed(running):
     fake = FakeRemote(running=running, compose=running)
     body, status, _ = run_update(fake)
@@ -178,14 +178,14 @@ def test_newer_running_remote_is_refused_and_nothing_is_changed(running):
 
 
 def test_newer_running_remote_with_an_env_pin_is_refused():
-    fake = FakeRemote(running='2026.11.0-rc2', env='2026.11.0-rc2', compose='2026.11.0-rc2')
+    fake = FakeRemote(running='2026.12.0-rc2', env='2026.12.0-rc2', compose='2026.12.0-rc2')
     body, status, _ = run_update(fake)
     assert status == 409 and fake.mutations() == []
-    assert fake.env == '2026.11.0-rc2' and fake.running == '2026.11.0-rc2'
+    assert fake.env == '2026.12.0-rc2' and fake.running == '2026.12.0-rc2'
 
 
 def test_the_check_runs_before_the_first_write():
-    fake = FakeRemote(running='2026.11.0-rc2', compose='2026.11.0-rc2')
+    fake = FakeRemote(running='2026.12.0-rc2', compose='2026.12.0-rc2')
     run_update(fake)
     assert any('AKREAD_' in c for c in fake.cmds)
     ctrl = PARTS['authentik_control']
@@ -196,14 +196,14 @@ def test_the_check_runs_before_the_first_write():
 # ── a stopped stack: what compose would start decides ─────────────────────────
 
 def test_stopped_stack_with_a_newer_env_pin_is_refused():
-    fake = FakeRemote(running=None, env='2026.11.0-rc2', compose=VETTED)
+    fake = FakeRemote(running=None, env='2026.12.0-rc2', compose=VETTED)
     body, status, _ = run_update(fake)
     assert status == 409 and fake.mutations() == []
     assert '.env pin' in body['error']
 
 
 def test_stopped_stack_with_a_newer_compose_default_is_refused():
-    fake = FakeRemote(running=None, env=None, compose='2026.11.0-rc2')
+    fake = FakeRemote(running=None, env=None, compose='2026.12.0-rc2')
     body, status, _ = run_update(fake)
     assert status == 409 and fake.mutations() == []
     assert 'compose file pin' in body['error']
@@ -211,7 +211,7 @@ def test_stopped_stack_with_a_newer_compose_default_is_refused():
 
 def test_stopped_stack_env_pin_overrides_a_newer_compose_default():
     # compose resolves the .env value, so an older .env pin is what would start: update goes on
-    fake = FakeRemote(running=None, env='2026.8.4', compose='2026.11.0-rc2')
+    fake = FakeRemote(running=None, env='2026.8.4', compose='2026.12.0-rc2')
     body, status, _ = run_update(fake)
     assert status == 200 and body.get('success'), body
 
@@ -258,7 +258,7 @@ def test_floating_tag_message_says_what_to_do():
 
 def test_errors_never_use_the_codes_the_page_reads_as_still_running():
     # authentik.html treats 502 and 504 as "update still running": a refusal must show as red text
-    for fake in (FakeRemote(running='2026.11.0-rc2'), FakeRemote(ssh_down=True),
+    for fake in (FakeRemote(running='2026.12.0-rc2'), FakeRemote(ssh_down=True),
                  FakeRemote(running='latest')):
         _, status, _ = run_update(fake)
         assert status in (409, 500)
@@ -271,7 +271,7 @@ def test_errors_never_use_the_codes_the_page_reads_as_still_running():
     ('2026.8.6', VETTED),
     (VETTED, VETTED),                      # equal: nothing to refuse
     ('2026.8.7-rc1', VETTED),              # a release candidate of the same version is not newer
-    ('2026.5.7', VETTED),                  # 2026.5 to 2026.8 is one family: straight to the target
+    ('2026.5.7', '2026.8.7'),             # 2026.5 to 2026.11 is a family move: the 2026.8.7 step first
     ('2026.2.2', UPGRADE_STEP),            # old box: the next safe step first, as before
 ])
 def test_a_normal_update_still_pins_pulls_and_confirms(running, expect):
@@ -286,7 +286,7 @@ def test_a_normal_update_still_pins_pulls_and_confirms(running, expect):
 def test_half_finished_update_can_be_retried_the_running_tag_decides():
     # an earlier update wrote the new pin, then the console restarted before the pull: the old
     # container still runs. Update must be able to put the box back on the target.
-    fake = FakeRemote(running='2026.8.4', env='2026.11.0-rc2', compose='2026.11.0-rc2')
+    fake = FakeRemote(running='2026.8.4', env='2026.12.0-rc2', compose='2026.12.0-rc2')
     body, status, _ = run_update(fake)
     assert status == 200 and body.get('success'), body
     assert fake.running == VETTED and fake.env == VETTED
@@ -304,9 +304,9 @@ def test_env_line_spellings_are_read(line, tag):
 
 
 def test_dev_channel_release_candidate_moves_to_its_final_release():
-    fake = FakeRemote(running='2026.11.0-rc2', compose='2026.11.0-rc2')
-    body, status, _ = run_update(fake, channel='dev', dev_latest='2026.11.0')
-    assert status == 200 and body.get('success') and body['version'] == '2026.11.0', body
+    fake = FakeRemote(running='2026.11.1-rc1', compose='2026.11.1-rc1')
+    body, status, _ = run_update(fake, channel='dev', dev_latest='2026.11.1')
+    assert status == 200 and body.get('success') and body['version'] == '2026.11.1', body
 
 
 def test_dev_channel_box_ahead_of_upstream_latest_is_refused():
@@ -354,15 +354,15 @@ def _real_shell(tmp_path, running, env_text=None, compose_tag=VETTED, env_mode=0
 
 
 def test_real_shell_reads_the_running_image(tmp_path):
-    cur = _real_shell(tmp_path, running='2026.11.0-rc2', env_text='PG_PASS=x\nAUTHENTIK_TAG=2026.8.4\n')
-    assert cur['ok'] and cur['tag'] == '2026.11.0-rc2' and cur['tuple'] == (2026, 11, 0)
+    cur = _real_shell(tmp_path, running='2026.12.0-rc2', env_text='PG_PASS=x\nAUTHENTIK_TAG=2026.8.4\n')
+    assert cur['ok'] and cur['tag'] == '2026.12.0-rc2' and cur['tuple'] == (2026, 12, 0)
     assert cur['what'] == 'the running server image'
 
 
 def test_real_shell_reads_the_env_pin_of_a_stopped_stack(tmp_path):
     cur = _real_shell(tmp_path, running=None,
-                      env_text='PG_PASS=x\n# AUTHENTIK_TAG=2020.1.1\n\tAUTHENTIK_TAG=2026.11.0-rc2\n')
-    assert cur['ok'] and cur['tag'] == '2026.11.0-rc2' and cur['what'] == 'the .env pin'
+                      env_text='PG_PASS=x\n# AUTHENTIK_TAG=2020.1.1\n\tAUTHENTIK_TAG=2026.12.0-rc2\n')
+    assert cur['ok'] and cur['tag'] == '2026.12.0-rc2' and cur['what'] == 'the .env pin'
 
 
 def test_real_shell_falls_back_to_the_compose_pin(tmp_path):
