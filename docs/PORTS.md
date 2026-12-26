@@ -51,6 +51,7 @@ Reached only through Caddy on 443 via the public FQDN. Raw ports are NOT reachab
 | CloudTAK | 5002 | CloudTAK tiles |
 | CloudTAK | 18888 | CloudTAK media HLS |
 | CloudTAK | 9997 | CloudTAK media admin API (the container's own publish; the public side is Caddy's listener in Tier 1) |
+| TAK UAS Log *(when deployed)* | 8790 and up | One port per deployment (Caddy proxies `https://uaslog.example.com` with forward_auth; only the two device upload calls, which carry an upload key, skip it) |
 | CloudTAK | 9002 | MinIO web console (operator SSH-tunnels for bucket management) |
 
 ## Tier 4 — Docker-internal (no host port, **service reachable only on the Docker network**)
