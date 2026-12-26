@@ -105,6 +105,7 @@ from modules import guarddog_maintenance as _gdm   # ops #2276: Guard Dog mainte
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
 from modules import custom_modules as _cm   # Marketplace: custom modules from private GitHub repos
 from modules import etlrunner as _etl
+from modules import cloudtak_sso as _ctsso   # GH #154, ops #62: CloudTAK sign-in through Authentik
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
 from modules import takserver_sso as _sso
@@ -68746,6 +68747,11 @@ def cloudtak_uninstall():
                     _mediamtx_converge_cloudtak_read(cfg=settings['cloudtak_deployment'])
             except Exception as _rd_e:
                 print(f"cloudtak uninstall: MediaMTX read entry warning (continuing): {_rd_e}", flush=True)
+            # GH #154, ops #62: take the CloudTAK sign-in out of Authentik.
+            try:
+                _ct_sso_turn_off(lambda m: print(f'cloudtak uninstall: {m}', flush=True), reason='cloudtak uninstalled', cloudtak_gone=True, lock_wait=60)
+            except Exception:
+                pass
             cloudtak_deploy_log.clear()
             cloudtak_deploy_status.update({'running': False, 'complete': False, 'error': False})
             generate_caddyfile()
@@ -69742,6 +69748,15 @@ def _cloudtak_build_override_yml(settings):
     # ops #560: only the media container pulls feeds from the standalone MediaMTX by its public name.
     stream_pin = _cloudtak_stream_host_pin(settings)
     media_hosts_block = hosts_block + (f'\n      - "{stream_pin}"' if stream_pin else '')
+    # GH #154, ops #62: the sign-in settings are in .env (mode 600); CloudTAK's own compose file does not pass them on.
+    # The api container asks Authentik by its public name, so that name is pinned to this box like the video name.
+    ct_sso = settings.get('cloudtak_sso') or {}
+    ct_sso_env_block = ''
+    if ct_sso.get('managed') and _get_cloudtak_deployment_config(settings).get('target_mode') != 'remote':
+        ct_sso_env_block = _ctsso.compose_environment()
+        ak_pin_host, ak_pin_ip = (_get_authentik_host(settings) or '').strip(), _cloudtak_caddy_bind_ip(settings)
+        if ct_sso.get('enabled') and ak_pin_host and ak_pin_ip:
+            api_hosts_block += f'\n      - "{ak_pin_host}:{ak_pin_ip}"'
     # NOTE: We deliberately do NOT add cap_drop / no-new-privileges here.
     # CloudTAK's api container runs both nginx and Node in the same image;
     # cap_drop:ALL silently breaks nginx workers (can't write /dev/stdout)
@@ -69931,7 +69946,7 @@ services:
     extra_hosts:
 {api_hosts_block}
     environment:
-{tls_env_block}{_sim_env_block}{cert_vol_block}{_sim_net_block}
+{tls_env_block}{_sim_env_block}{ct_sso_env_block}{cert_vol_block}{_sim_net_block}
   tiles:
     # ops #392: CloudTAK 13.117.0's tile server loads each basemap from the API and defaults
     # to localhost:5001, which does not exist in Docker, so every basemap tile came back 500.
@@ -86642,6 +86657,9 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
         # none of its groups, and the dashboard host stays behind the forward-auth application. The
         # application has launch URL blank://blank, so it is not a tile on the users' launcher.
         user_visible_slugs.append('meshrelay-oidc')
+        # GH #154, ops #62: every user may sign in to CloudTAK, as with the password today. CloudTAK and TAK Server
+        # decide what the user sees there.
+        user_visible_slugs.append('cloudtak-sso')   # = cloudtak_sso.SLUG (tests/test_cloudtak_sso_ops62.py pins that)
         # Known admin-only slugs — kept only so the log says "restricted" rather than
         # "default-deny" for the ones we ship deliberately. Not a gate: the gate is the
         # allowlist above.
@@ -86778,6 +86796,18 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
                     ok = False
                     _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
                          f"regular users may not be able to sign in to TAK Server")
+
+            # The same for the CloudTAK sign-in: an older console on this box may have put the binding on it.
+            if app_slug == 'cloudtak-sso':
+                try:
+                    for _b in _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']:
+                        if ((_b.get('policy_obj') or {}).get('name') == policy_name):
+                            _api_delete(f'policies/bindings/{_b["pk"]}/')
+                            _log(f"  ✓ {app_name}: removed {policy_name!r}, the CloudTAK sign-in is for every user")
+                except Exception as _e:
+                    ok = False
+                    _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
+                         f"regular users may not be able to sign in to CloudTAK")
 
             # The same for MeshRelay's OIDC client: a box that ran default-deny after a MeshRelay
             # Deploy holds the admins binding on it. Only this slug, never 'meshrelay'.
@@ -109923,6 +109953,12 @@ def _tak_sso_turn_off(plog, reason='button', restart=True, lock_wait=0):
         st = _tak_sso_setting(settings)
         if not st.get('enabled'):
             return {'ok': True, 'changed': False, 'message': 'was off'}
+        # CloudTAK's sign-in needs this one (TAK Server gives it the certificates), so it goes off first.
+        if (settings.get('cloudtak_sso') or {}).get('enabled'):
+            res = _ct_sso_turn_off(plog, reason='TAK Server sign-in turned off', lock_wait=lock_wait or 60)
+            if not res.get('ok'):
+                plog('  ⚠ CloudTAK may still show the Authentik button; turn it off on the CloudTAK page')
+            settings = load_settings()
         changed = False
         try:
             cc = _read_coreconfig()
@@ -110071,6 +110107,230 @@ def takserver_sso_disable():
         return jsonify({'ok': False, 'error': 'Single sign-on is not turned on by infra-TAK.'}), 400
     if not _tak_sso_run_job('disable'):
         return jsonify({'ok': False, 'error': 'A single sign-on change is already running.'}), 409
+    return jsonify({'ok': True, 'started': True})
+
+
+# ── CloudTAK: sign in with Authentik (GH #154, ops #62) ───────────────────────────────────────────
+# The parts that need no box, and the reasons behind them, are in modules/cloudtak_sso.py.
+
+_ct_sso_lock = threading.Lock()
+_ct_sso_job = {'running': False, 'log': [], 'ok': None, 'message': '', 'action': ''}
+
+
+def _ct_sso_setting(settings=None):
+    """{'enabled': bool, 'managed': bool}. managed = the button was used at least once, so the compose override passes
+    the sign-in settings on. It stays set after "Turn off": CloudTAK keeps the last value it was given."""
+    return dict((settings if settings is not None else load_settings()).get('cloudtak_sso') or {})
+
+
+def _ct_sso_save(**kw):
+    s = load_settings()
+    s['cloudtak_sso'] = {**(s.get('cloudtak_sso') or {}), **kw}
+    save_settings(s)
+
+
+def _ct_sso_page_state(settings=None):
+    """What the CloudTAK page shows (see _ctsso.page_state). Never raises."""
+    settings = settings if settings is not None else load_settings()
+    on = bool(_ct_sso_setting(settings).get('enabled'))
+    try:
+        local = _get_cloudtak_deployment_config(settings).get('target_mode') != 'remote'
+        installed = bool((detect_modules() or {}).get('cloudtak', {}).get('installed'))
+        version = _get_cloudtak_version_info().get('version', '') if installed and local else ''
+        return _ctsso.page_state(installed, version, bool(_tak_sso_setting(settings).get('enabled')),
+                                 _get_service_domain(settings, 'cloudtak_map') or '', _get_authentik_host(settings) or '', on,
+                                 local=local, standard_port=_caddy_https_port(settings) == 443)
+    except Exception as e:
+        return {'state': 'drift' if on else 'unavailable', 'reason': 'unreadable', 'reason_text': _tak_sso_why(e)}
+
+
+def _ct_sso_apply(plog, env):
+    """Write the sign-in settings into CloudTAK's .env and recreate the api container if anything changed.
+    Returns (changed, error text or '')."""
+    ct_dir = os.path.expanduser('~/CloudTAK')
+    env_path = os.path.join(ct_dir, '.env')
+    have = _cloudtak_env_read(env_path)
+    changed = any(have.get(k) != v for k, v in env.items())
+    if changed:
+        _cloudtak_env_set(env_path, updates=env)
+    rewrote, msg = _cloudtak_refresh_override(plog)
+    if 'failed' in msg:
+        return True, msg[:200]
+    if changed and not rewrote:
+        plog('  Restarting CloudTAK (about a minute) ...')
+        r = _broker_compose(ct_dir, 'up -d --no-deps api', timeout=240)
+        if r.returncode != 0:
+            return True, 'the CloudTAK container did not start again'
+    return changed or rewrote, ''
+
+
+def _ct_sso_check_link(plog, ak_host, wait_s=180, sleep=None, run=None):
+    """After the restart: does CloudTAK's own sign-in link send the browser to Authentik?"""
+    sleep = sleep or time.sleep
+    run = run or (lambda: subprocess.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code} %{redirect_url}', '--max-time', '20',
+                                          'http://127.0.0.1:5000/api/login/oidc?challenge=' + 'A' * 43],
+                                         capture_output=True, text=True, timeout=40).stdout)
+    waited, code, loc = 0, '', ''
+    while True:
+        try:
+            code, _, loc = (run() or '').partition(' ')
+        except Exception as e:
+            plog(f'  ⚠ could not test the sign-in link: {_tak_sso_why(e)}')
+            return False
+        if code.startswith('30') or waited >= wait_s:
+            break
+        sleep(10)
+        waited += 10
+    ok = code.startswith('30') and loc.startswith(f'https://{ak_host}/')
+    plog(f"  {'✓' if ok else '✗'} CloudTAK's sign-in link answers HTTP {code or 'nothing'}"
+         + ('' if ok else ' (expected a redirect to Authentik)'))
+    return ok
+
+
+def _ct_sso_converge(plog, turn_on=False):
+    """Make Authentik and CloudTAK match the saved setting. Safe to run again; CloudTAK restarts only when a value
+    changed. A box where the button was never pressed is not touched. Returns {ok, changed, message}."""
+    if not _ct_sso_lock.acquire(blocking=False):
+        return {'ok': False, 'changed': False, 'message': 'another CloudTAK sign-in change is running'}
+    try:
+        settings = load_settings()
+        was_on = bool(_ct_sso_setting(settings).get('enabled'))
+        if not (was_on or turn_on):
+            return {'ok': True, 'changed': False, 'message': 'off'}
+        st = _ct_sso_page_state(settings)
+        if st.get('reason'):
+            plog(f"  ✗ {st.get('reason_text')}")
+            return {'ok': False, 'changed': False, 'message': st.get('reason_text')}
+        map_host, ak_host = _get_service_domain(settings, 'cloudtak_map'), _get_authentik_host(settings)
+        ak_url, headers = _tak_sso_ak(settings)
+        if not ak_url:
+            return {'ok': False, 'changed': False, 'message': 'Authentik: no API token on this box'}
+        try:
+            ids = _ctsso.converge(lambda m, p, b=None: _tak_sso_api(ak_url, headers, m, p, b), map_host)
+            _ensure_app_access_policies(ak_url, headers, plog)
+        except Exception as e:
+            plog(f'  ✗ Authentik side failed ({_tak_sso_why(e)}); CloudTAK not touched')
+            return {'ok': False, 'changed': False, 'message': f'Authentik: {_tak_sso_why(e)}'}
+        plog('  ✓ Authentik has the CloudTAK sign-in')
+        env = _ctsso.env_on(map_host, ak_host, ids['client_id'], ids['client_secret'])
+        _ct_sso_save(enabled=True, managed=True)       # before the write: the override asks this setting
+        changed, err = _ct_sso_apply(plog, env)
+        if err:
+            plog(f'  ✗ {err}')
+            return {'ok': False, 'changed': True, 'message': err}
+        if not changed:
+            plog('  ✓ CloudTAK already has these settings, not restarted')
+            return {'ok': True, 'changed': False, 'message': 'already on'}
+        ok = _ct_sso_check_link(plog, ak_host)
+        return {'ok': ok, 'changed': True, 'message': 'on' if ok else "CloudTAK's sign-in link did not answer; press Turn off if it stays this way"}
+    except Exception as e:
+        plog(f'  ✗ CloudTAK sign-in error: {_tak_sso_why(e)}')
+        return {'ok': False, 'changed': False, 'message': _tak_sso_why(e)}
+    finally:
+        _ct_sso_lock.release()
+
+
+def _ct_sso_turn_off(plog, reason='button', cloudtak_gone=False, lock_wait=0):
+    """Password login only, as before. Then take our objects out of Authentik. Returns {ok, changed, message}."""
+    got = _ct_sso_lock.acquire(timeout=lock_wait) if lock_wait else _ct_sso_lock.acquire(blocking=False)
+    if not got:
+        return {'ok': False, 'changed': False, 'message': 'another CloudTAK sign-in change is running'}
+    try:
+        settings = load_settings()
+        if not _ct_sso_setting(settings).get('enabled'):
+            return {'ok': True, 'changed': False, 'message': 'was off'}
+        if cloudtak_gone or not os.path.isfile(os.path.join(os.path.expanduser('~/CloudTAK'), '.env')):
+            _ct_sso_save(enabled=False, managed=False, disabled_reason=reason)
+        else:
+            _ct_sso_save(enabled=False, managed=True, disabled_reason=reason)
+            _changed, err = _ct_sso_apply(plog, _ctsso.env_off())
+            if err:
+                _ct_sso_save(enabled=True)             # CloudTAK may still offer it: the page must not say Off
+                plog(f'  ✗ {err}')
+                return {'ok': False, 'changed': True, 'message': err}
+        plog('  ✓ CloudTAK sign-in with Authentik is off; passwords work as before')
+        ak_url, headers = _tak_sso_ak(settings)
+        if ak_url:
+            try:
+                _ctsso.remove(lambda m, p, b=None: _tak_sso_api(ak_url, headers, m, p, b))
+                plog('  ✓ removed the CloudTAK sign-in from Authentik')
+            except Exception as e:
+                plog(f'  ⚠ Authentik clean-up incomplete ({_tak_sso_why(e)}); nothing uses it any more')
+        return {'ok': True, 'changed': True, 'message': 'off'}
+    except Exception as e:
+        plog(f'  ✗ turn off error: {_tak_sso_why(e)}')
+        return {'ok': False, 'changed': False, 'message': _tak_sso_why(e)}
+    finally:
+        _ct_sso_lock.release()
+
+
+def _ct_sso_boot_converge():
+    """Console start (Update Now ends here), in a thread: put the sign-in back to the saved setting, for example after
+    the box got a new domain. It waits for the TAK Server sign-in, which goes first and may restart TAK Server."""
+    def run():
+        try:
+            if not _ct_sso_setting().get('enabled'):
+                return
+            say = lambda m: print(f'Startup migration: CloudTAK sign-in: {m}', flush=True)
+            time.sleep(240)
+            for _attempt in range(8):
+                res = _ct_sso_converge(say)
+                if res.get('ok') or not str(res.get('message', '')).startswith('Authentik'):
+                    return
+                time.sleep(120)
+        except Exception as e:
+            print(f'Startup migration: CloudTAK sign-in error (non-fatal): {_tak_sso_why(e)}', flush=True)
+    threading.Thread(target=run, daemon=True, name='cloudtak-sso-converge').start()
+
+
+def _ct_sso_run_job(action):
+    """Runs in a thread; the page polls /api/cloudtak/sso/status. False when a job already runs."""
+    def plog(m):
+        _ct_sso_job['log'].append(str(m).rstrip()[:300])
+        del _ct_sso_job['log'][:-200]
+
+    def run():
+        try:
+            res = _ct_sso_converge(plog, turn_on=True) if action == 'enable' else _ct_sso_turn_off(plog)
+            _ct_sso_job.update({'ok': bool(res.get('ok')), 'message': res.get('message', '')})
+        except Exception as e:
+            _ct_sso_job.update({'ok': False, 'message': _tak_sso_why(e)})
+        finally:
+            _ct_sso_job['running'] = False
+    with _tak_sso_job_lock:
+        if _ct_sso_job['running'] or _tak_sso_job['running']:
+            return False
+        _ct_sso_job.update({'running': True, 'log': [], 'ok': None, 'message': '', 'action': action})
+    threading.Thread(target=run, daemon=True, name='cloudtak-sso-' + action).start()
+    return True
+
+
+@app.route('/api/cloudtak/sso/status')
+@login_required
+def cloudtak_sso_status():
+    job = {k: _ct_sso_job[k] for k in ('running', 'ok', 'message', 'action')}
+    job['log'] = list(_ct_sso_job['log'][-40:])
+    return jsonify({**_ct_sso_page_state(), 'job': job})
+
+
+@app.route('/api/cloudtak/sso/enable', methods=['POST'])
+@login_required
+def cloudtak_sso_enable():
+    st = _ct_sso_page_state()
+    if st.get('state') != 'off':
+        return jsonify({'ok': False, 'error': st.get('reason_text') or 'It is already on.'}), 400
+    if not _ct_sso_run_job('enable'):
+        return jsonify({'ok': False, 'error': 'A sign-in change is already running.'}), 409
+    return jsonify({'ok': True, 'started': True})
+
+
+@app.route('/api/cloudtak/sso/disable', methods=['POST'])
+@login_required
+def cloudtak_sso_disable():
+    if not _ct_sso_setting().get('enabled'):
+        return jsonify({'ok': False, 'error': 'It is not on.'}), 400
+    if not _ct_sso_run_job('disable'):
+        return jsonify({'ok': False, 'error': 'A sign-in change is already running.'}), 409
     return jsonify({'ok': True, 'started': True})
 
 
@@ -153911,6 +154171,10 @@ def _startup_migrations():
             _tak_sso_boot_converge()
         except Exception as _sso_err:
             print(f"Startup migration: single sign-on error (non-fatal): {_sso_err}")
+        try:
+            _ct_sso_boot_converge()        # GH #154, ops #62: the same for CloudTAK's button; nothing on a box that never used it
+        except Exception as _ct_sso_err:
+            print(f"Startup migration: CloudTAK sign-in error (non-fatal): {_ct_sso_err}")
 
         # v0.9.29 — self-heal mediamtx-webeditor writable paths on existing installs
         # that pre-date the deploy-time chown. The upstream mediamtx_config_editor.py
