@@ -140153,10 +140153,19 @@ def _mediamtx_converge_cloudtak_read(log=None, cfg=None, probe=True):
     # after CloudTAK, or CloudTAK updated from a release without the pin). A no-op when current.
     # (A remote CloudTAK has no local media container to pin.)
     if not remote_mode and not _hands_off_skip('cloudtak', 'the CloudTAK media override refresh'):
+        _ov_changed = False
         try:
-            _cloudtak_refresh_override(_log)
+            _ov_changed = bool(_cloudtak_refresh_override(_log)[0])
         except Exception as e:
             _log(f"  ⚠ CloudTAK override refresh skipped (non-fatal): {e}")
+        # ops #1523: the allow list names this box's stream name only while the pin exists, so it
+        # follows the pin. A fresh install deploys CloudTAK (and its allow list) before MediaMTX, so
+        # without this the list never gets stream.<fqdn> and media-infra v9.19.0 refuses the feed.
+        # It waits for the api only when the refresh just recreated containers.
+        try:
+            _cloudtak_media_allow_heal(plog=_log, wait=_ov_changed)
+        except Exception as e:
+            _log(f"  ⚠ CloudTAK video allow-list skipped (non-fatal): {e}")
     cfg_path = '/usr/local/etc/mediamtx.yml'
     if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
         return False

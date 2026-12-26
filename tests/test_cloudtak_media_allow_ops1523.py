@@ -313,6 +313,22 @@ def test_runs_after_every_console_start():
     assert '_cloudtak_stack_busy_procs()' in start
 
 
+def test_runs_after_the_stream_name_pin_is_made_by_the_mediamtx_link():
+    """ops #1523: a fresh install deploys CloudTAK before MediaMTX, so the allow list is first written
+    when there is no stream-name pin (no /usr/local/bin/mediamtx yet). The MediaMTX link converge
+    makes the pin (_cloudtak_refresh_override) and must then write the allow list again, or
+    media-infra v9.19.0 refuses rtsp://stream.<fqdn>:8554 (video check FAIL on all three platforms)."""
+    body = _func('_mediamtx_converge_cloudtak_read')
+    refresh = body.index('_cloudtak_refresh_override(_log)')
+    heal = body.index('_cloudtak_media_allow_heal(plog=_log, wait=_ov_changed)')
+    assert refresh < heal < body.index("cfg_path = '/usr/local/etc/mediamtx.yml'")
+    # local CloudTAK only, and never while the operator has hands off the module
+    guard = body.rindex('if not remote_mode', 0, refresh)
+    assert guard < refresh and '_hands_off_skip' in body[guard:refresh]
+    # a failure of the heal never stops the MediaMTX link
+    assert 'allow-list skipped (non-fatal)' in body
+
+
 def test_the_setting_is_written_through_the_config_api_with_only_this_key():
     js = _js()
     assert "'/api/config" in js or "/api/config'" in js
