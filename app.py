@@ -144610,8 +144610,18 @@ _CLOUDTAK_COMPOSE_BUSY_RE = re.compile(
 # stack. `marketplace-helper rebuild` builds, then recreates, inside one process; between those two
 # compose commands no compose process is running for a moment, and for the plugin copy and removal
 # verbs there is none at all.
+#
+# ops #2729: a container plugin (Print) does not go through the helper. TAK Portal runs its own
+# `.ctak-runtime-plugin.sh`, which starts the plugin with `docker compose -f <base> -f
+# docker-compose.plugin-<id>.yml up -d --build`. Without these two lines a Print install was a
+# plain compose run, not a Marketplace job: its repairs used the 3-an-hour loop budget instead of
+# the job budget, and the limit was hit after two or three installs. infra-TAK's own Print start
+# (base + plugin file + docker-compose.infratak-print.yml) is not a job and stays out.
 _CLOUDTAK_PORTAL_JOB_RE = re.compile(
-    r'tak-portal/marketplace-helper\s+(?:rebuild|install-plugin|rm-plugin|reclaim)(?:\s|$)')
+    r'tak-portal/marketplace-helper\s+(?:rebuild|install-plugin|rm-plugin|reclaim)(?:\s|$)'
+    r'|\.ctak-runtime-plugin\.sh(?:\s|$)'
+    r'|\bcompose\b.*\s-f\s+\S*docker-compose\.plugin-[\w.-]+\.yml(?:\s|$)'
+    r'(?!.*docker-compose\.infratak-print\.yml)')
 # ops #850: when a Marketplace job ends, repair at once instead of on Guard Dog's timer (its
 # two-strike check plus the api settle wait kept CloudTAK wrong for about 5 minutes).
 CLOUDTAK_JOBEND_POLL_S = 4       # how often the console looks at the process list
@@ -144811,6 +144821,15 @@ def _cloudtak_autorepair_request(settle_s=None, job=False):
             return {'state': 'failed', 'detail': f'no CloudTAK install in {ct_dir}'}
         if os.path.exists(os.path.join(ct_dir, 'COMPROMISE-DETECTED.txt')):
             return {'state': 'failed', 'detail': 'CloudTAK is held stopped for Remove + Reinstall (compromise banner)'}
+        # ops #2729: TAK Portal's marketplace job can rewrite CloudTAK's .env without COMPOSE_FILE
+        # (its CSP pin step drops infra-TAK's absolute entries when the overlay is not needed). The
+        # next recreate, TAK Portal's or an operator's bare `docker compose`, then skips the override:
+        # no console CA, no CONSOLE_URL, no extra_hosts, no sign-in vars. Put it back as soon as the
+        # stack is quiet, whether or not a container shows drift yet. Never while a job is running.
+        if _cloudtak_stack_busy_procs() == []:
+            _log_env = lambda m: print(f"[cloudtak-autorepair] {str(m).strip()}", flush=True)
+            if _cloudtak_ensure_custom_compose(ct_dir, _log_env):
+                print("[cloudtak-autorepair] COMPOSE_FILE in .env was missing infra-TAK's compose files: put back", flush=True)
         drift = _cloudtak_drift(ct_dir)
         if not drift['kind']:
             return {'state': 'ok', 'detail': _cloudtak_drift_summary(drift)}
