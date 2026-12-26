@@ -37,6 +37,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -81,9 +82,39 @@ SCRIPT = b'#!/bin/sh\necho "migrating with $(cat setup.sql)"\n'
 SQL = b'CREATE TABLE x;\n'
 
 
+def _no_shared_folder_on_the_way(path):
+    """True when no folder from / to `path` can be written by a group or by others."""
+    p = pathlib.Path(path).resolve()
+    return all(not os.stat(d).st_mode & 0o022 for d in [p, *p.parents])
+
+
 @pytest.fixture
-def box(tmp_path, monkeypatch):
+def base(tmp_path):
+    """A folder with no shared folder on the way. On Linux the temp folder is under /tmp
+    (mode 1777), which the fallback refuses on purpose, so the home folder is used there."""
+    if _no_shared_folder_on_the_way(tmp_path):
+        yield tmp_path
+        return
+    try:
+        d = tempfile.mkdtemp(prefix='.ops2612-test-', dir=str(pathlib.Path.home()))
+    except OSError:
+        yield tmp_path
+        return
+    try:
+        yield pathlib.Path(d).resolve()
+    finally:
+        for root, dirs, files in os.walk(d):
+            for n in dirs + files:
+                p = os.path.join(root, n)
+                if not os.path.islink(p):
+                    os.chmod(p, 0o700)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+@pytest.fixture
+def box(base, monkeypatch):
     """A stand-in db-utils folder, its package digests and a stage root."""
+    tmp_path = base
     folder = tmp_path / 'opt' / 'tak' / 'db-utils'
     folder.mkdir(parents=True)
     (folder / 'run.sh').write_bytes(SCRIPT)
@@ -158,20 +189,21 @@ def test_walk_finds_the_first_folder_a_non_root_account_owns(box):
     real = '/' + '/'.join(names)
     assert os.path.samefile(real, folder)
     if os.geteuid() != 0:
-        # the test's own temp folder is the first one not owned by root
+        # a folder the test's account owns is on the way: "top" is at or above it
         assert top is not None and top < len(names)
-        assert os.stat('/' + '/'.join(names[:top + 1])).st_uid == os.geteuid()
+        first = '/' + '/'.join(names[:top + 1])
+        assert not R._trusted(os.stat(first))
+        assert all(R._trusted(os.stat('/' + '/'.join(names[:i + 1]))) for i in range(top))
 
 
-def test_a_link_below_a_non_root_folder_is_refused(box, tmp_path):
+def test_a_link_below_a_non_root_folder_is_refused(box, base):
     if os.geteuid() == 0:
         pytest.skip('every folder here is root-owned when the test runs as root')
-    folder, _ = box
-    other = tmp_path / 'elsewhere'
+    other = base / 'elsewhere'
     other.mkdir()
-    (tmp_path / 'opt' / 'tak' / 'swap').symlink_to(other)
+    (base / 'opt' / 'tak' / 'swap').symlink_to(other)
     with pytest.raises(R.Refused, match='is a link'):
-        R.resolve_dir(str(tmp_path / 'opt' / 'tak' / 'swap'))
+        R.resolve_dir(str(base / 'opt' / 'tak' / 'swap'))
 
 
 def test_a_missing_folder_and_a_relative_path_are_refused(tmp_path):
@@ -348,8 +380,9 @@ def test_the_runner_works_when_read_from_stdin():
     r = subprocess.run([sys.executable, '-I', '-', 'nope'], input=src, capture_output=True,
                        text=True, timeout=60)
     assert r.returncode == 2 and 'usage' in r.stdout
+    stdlib = getattr(sys, 'stdlib_module_names', None)     # Python 3.10+
     for mod in re.findall(r'^import (\w+)', src, re.M):
-        assert mod in sys.stdlib_module_names, mod
+        assert stdlib is None or mod in stdlib, mod
 
 
 # --- the broker ---------------------------------------------------------------------------------
