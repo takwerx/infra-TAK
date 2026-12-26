@@ -73351,7 +73351,23 @@ def _cloudtak_build_failure_hint(lines, cloudtak_dir=None):
                 out.append('  %s' % ts_plugin[_n][:220])
             if owners:
                 out.append('  Plugin(s) to fix: %s' % ', '.join(owners))
-            out.append('  Fix: update (or remove) that plugin on the CloudTAK page, then retry.')
+            # ops #2665: the CloudTAK page lists only our own plugin (TAK Simulator). A Marketplace
+            # plugin (Dispatcher on CloudTAK 14.21.x) is not there, so give the TAK Portal step, the
+            # same line the lint hint gives (ops #1532). "Update it" is no way out until its author
+            # has fixed it, so only the uninstall is named.
+            _ours = set()
+            for _p in CLOUDTAK_PLUGINS:
+                _ours.update(x for x in (_p.get('name'), _p.get('install_dir'), _p.get('key')) if x)
+            _mp = [o for o in owners if o not in _ours]
+            if _mp:
+                out.append('  %s open TAK Portal → CloudTAK Marketplace, uninstall %s, then press Update again.'
+                           % (_CT_PLUGIN_STEP_PREFIX, ', '.join(_mp)))
+                out.append('  Install it again when its author supports this CloudTAK version.')
+                if len(_mp) < len(owners):
+                    out.append('  %s: update or remove it on the CloudTAK page.'
+                               % ', '.join(o for o in owners if o in _ours))
+            else:
+                out.append('  Fix: update (or remove) that plugin on the CloudTAK page, then retry.')
             out.append('  Your running CloudTAK was NOT touched - the old containers kept serving.')
         elif ts_other:
             out.append('')
@@ -75669,6 +75685,9 @@ def _cloudtak_api_plugin_preflight(cloudtak_dir, plog, release_tag=''):
 
 
 _CT_MODULE_MISSING_RE = re.compile(r"Cannot find (?:package|module) '([^']+)'")
+# ops #2665: a plugin route the new api cannot load (CloudTAK 14.21.2: `GET /cam-depot/states must
+# declare security ...` at stateless/routes/plugin-cam-depot.ts) crash-loops the api. Name the plugin.
+_CT_PLUGIN_ROUTE_LOG_RE = re.compile(r"stateless/routes/plugin-([A-Za-z0-9_.-]+?)\.(?:ts|js)\b")
 
 
 def _cloudtak_api_stability_watch(cloudtak_dir, plog, remote_cfg=None, seconds=120, interval=10,
@@ -75716,6 +75735,10 @@ def _cloudtak_api_stability_watch(cloudtak_dir, plog, remote_cfg=None, seconds=1
                         m = _CT_MODULE_MISSING_RE.search((lout or '') + '\n' + (lerr or ''))
                         if m:
                             why = f" It cannot find the package '{m.group(1)}'."
+                        else:
+                            pm = _CT_PLUGIN_ROUTE_LOG_RE.search((lout or '') + '\n' + (lerr or ''))
+                            if pm:   # ops #2665
+                                why = f" The plugin '{pm.group(1)}' (plugin-{pm.group(1)}.ts) fails to load."
                     except Exception:
                         pass
                     return False, bad + '.' + why
