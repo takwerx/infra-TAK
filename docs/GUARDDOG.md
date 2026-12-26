@@ -138,7 +138,7 @@ Guard Dog monitors **TAK Server** (port 8089, processes, PostgreSQL, CoT DB size
 
 The post-start orchestrator still waits for TAK Server and still opens the 8089 client gate, but neither restarts messaging nor recycles client sessions. Its unit still pulls `takserver.service` up at boot (`Wants=`), and TAK Server's boot sequencer still runs; a tool that decides when TAK Server starts should stop it with an `ExecCondition` drop-in or mask the unit, not only disable it.
 
-`/health` reports `"tak": "managed externally"` instead of the TAK Server checks, without the tool's name, since it needs no sign-in; on a two-server install it still checks the remote database, and `healthy` follows that. The CoT database size and retention alerts, the reboot detector, host checks (disk, network, certificates) and the other modules carry on as before.
+`/health` reports `"tak": "managed externally"` instead of the TAK Server checks, without the tool's name, since it needs no sign-in; on a two-server install it still checks the remote database, and `healthy` follows that. So `healthy` can be true while TAK Server is down: watch TAK Server itself with the outside tool, or point an uptime monitor at port 8089. The CoT database size and retention alerts, the reboot detector, host checks (disk, network, certificates) and the other modules carry on as before.
 
 ## Certificate Rotation Workflow
 
