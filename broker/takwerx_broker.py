@@ -1609,6 +1609,148 @@ def _do_gd_remove(req):
         os.close(dfd)
 
 
+# ---------------------------------------------------------------------------
+# ops #2749: the relay return-route script. wg-quick runs it as root (wg0.conf
+# PostUp/PostDown), so the console may not write it with a generic install (and
+# /usr/local/sbin stays closed as a prefix). This op writes, reads or removes that
+# ONE file, and writes only a text whose sha256 is one infra-TAK shipped (app.py
+# _CONN_RETURN_ROUTES_SCRIPT; a test keeps the current one in this set). The old
+# texts stay so the console can put back the script a box had before.
+# ---------------------------------------------------------------------------
+RELAY_RR_DIR = '/usr/local/sbin'
+RELAY_RR_NAME = 'takwerx-relay-return-routes'
+RELAY_RR_PATH = f'{RELAY_RR_DIR}/{RELAY_RR_NAME}'
+_RELAY_RR_MAX = 16384
+RELAY_RR_SHA256 = frozenset({
+    'c60810636f6e69210f44926bb1193de206605ca2e1e2290c4bd2088caa412527',  # ops #2095 first
+    '513a22f924701774d511e7c2f5ee42a66ed18ebe52a9ea058506c36a112b1749',
+    'e6330c2dc200a9c160e2f72875d1706e88b42ff50725df9c7d4d984d9b736d3f',  # ops #2258
+    'f3bcdc2221ff5b169bf72027c468c789a1de2c22cb969680e285fcdf1e841574',  # v10.5.0/v10.5.1
+    'e47c95b7d628cae423c05e74b9663cba27e46b1d3ad8722a08042401d8ad5609',  # ops #2242
+})
+
+
+def _relay_rr_bytes(req):
+    """The decoded script bytes of an install request, or Denied."""
+    b64 = req.get('content_b64')
+    if not isinstance(b64, str) or len(b64) > _RELAY_RR_MAX * 2:
+        raise Denied('relay_return_routes: content_b64 missing or too long')
+    try:
+        data = base64.b64decode(b64.encode('ascii'), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        raise Denied('relay_return_routes: content_b64 is not base64')
+    if len(data) > _RELAY_RR_MAX:
+        raise Denied('relay_return_routes: script too long')
+    if hashlib.sha256(data).hexdigest() not in RELAY_RR_SHA256:
+        raise Denied('relay_return_routes: not a return-route script infra-TAK shipped')
+    return data
+
+
+def _check_relay_return_routes(req):
+    action = req.get('action')
+    if action == 'install':
+        if set(req) - {'op', 'action', 'content_b64'}:
+            raise Denied('relay_return_routes install takes only content_b64')
+        _relay_rr_bytes(req)
+    elif action in ('read', 'remove'):
+        if set(req) - {'op', 'action'}:
+            raise Denied(f'relay_return_routes {action} takes no other keys')
+    else:
+        raise Denied(f'relay_return_routes: unknown action: {str(action)[:20]}')
+
+
+def _relay_rr_dir_ok(st):
+    return st.st_uid == 0 and not st.st_mode & 0o022
+
+
+def _relay_rr_dirfd():
+    """One fd of /usr/local/sbin (no link, root-owned, not group/other writable), or
+    an error dict. Everything after goes through this fd."""
+    try:
+        dfd = os.open(RELAY_RR_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, {'ok': False, 'code': 'DENIED', 'error': f'{RELAY_RR_DIR} is not a plain directory'}
+    if not _relay_rr_dir_ok(os.fstat(dfd)):
+        os.close(dfd)
+        return None, {'ok': False, 'code': 'DENIED',
+                      'error': f'{RELAY_RR_DIR} is not root-owned or is writable by others'}
+    return dfd, None
+
+
+def _do_relay_return_routes(req):
+    action = req['action']
+    if action == 'install':
+        data = _relay_rr_bytes(req)
+        if not os.path.lexists(RELAY_RR_DIR):
+            os.makedirs(RELAY_RR_DIR, mode=0o755, exist_ok=True)
+    dfd, err = _relay_rr_dirfd()
+    if err:
+        return err
+    if dfd is None:
+        if action == 'read':
+            return {'ok': True, 'exists': False}
+        if action == 'remove':
+            return {'ok': True, 'changed': False}
+        return {'ok': False, 'code': 'ENOENT', 'error': f'{RELAY_RR_DIR} is missing'}
+    try:
+        try:
+            st = os.stat(RELAY_RR_NAME, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            if action == 'remove' and stat.S_ISLNK(st.st_mode):
+                os.unlink(RELAY_RR_NAME, dir_fd=dfd)    # the link itself, never its target
+                return {'ok': True, 'changed': True}
+            return {'ok': False, 'code': 'DENIED', 'error': f'{RELAY_RR_PATH} is not a regular file'}
+        if action == 'remove':
+            if st is None:
+                return {'ok': True, 'changed': False}
+            os.unlink(RELAY_RR_NAME, dir_fd=dfd)
+            return {'ok': True, 'changed': True}
+        have = None
+        if st is not None:
+            fd = os.open(RELAY_RR_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return {'ok': False, 'code': 'DENIED', 'error': f'{RELAY_RR_PATH} is not a regular file'}
+                have = os.read(fd, _RELAY_RR_MAX + 1)
+                if action == 'install' and have == data:
+                    os.fchown(fd, 0, 0)
+                    os.fchmod(fd, 0o755)
+            finally:
+                os.close(fd)
+        if action == 'read':
+            if have is None:
+                return {'ok': True, 'exists': False}
+            if len(have) > _RELAY_RR_MAX:
+                return {'ok': False, 'code': 'DENIED', 'error': f'{RELAY_RR_PATH} is too large to read'}
+            return {'ok': True, 'exists': True,
+                    'content_b64': base64.b64encode(have).decode('ascii')}
+        if have == data:
+            return {'ok': True, 'changed': False}
+        tmp = f'.{RELAY_RR_NAME}.rr-{os.getpid()}-{threading.get_ident()}'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        try:
+            os.write(fd, data)
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o755)
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            os.unlink(tmp, dir_fd=dfd)
+            raise
+        os.close(fd)
+        os.replace(tmp, RELAY_RR_NAME, src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    # Rocky/RHEL: the file must carry the label of /usr/local/sbin (bin_t) so wg-quick
+    # (wireguard_t) may run it (ops #2258). Best effort; no SELinux means no restorecon.
+    _access_restorecon(RELAY_RR_PATH)
+    return {'ok': True, 'changed': True}
+
+
 def _check_exec_into_root_run(base, paths, link_args=None):
     """ops #645 W2: the coreutils path into root-run destinations.
     - cp/mv/install/tee into /etc/systemd/system: refused (only `write`, which
@@ -12482,6 +12624,8 @@ def _evaluate(req):
             _check_gd_render(req)           # ops #645 W2 part 2a
         elif op == 'gd_remove':
             _check_gd_remove(req)           # ops #645 W2 part 2b
+        elif op == 'relay_return_routes':
+            _check_relay_return_routes(req)  # ops #2749
         elif op == 'caddy_reload':
             _check_caddy_reload(req)        # ops #814
         elif op == 'unload_tls':
@@ -12607,7 +12751,7 @@ def _dispatch(req, peer):
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls', 'custom_module'):
+              'relay_return_routes', 'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls', 'custom_module'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
             summary = req.get('container', '')
@@ -12641,6 +12785,8 @@ def _dispatch(req, peer):
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]} keys={','.join(sorted(map(str, req.get('values') or {})))[:200]}"
         elif op == 'gd_remove':
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]}"
+        elif op == 'relay_return_routes':
+            summary = f"{RELAY_RR_PATH} action={str(req.get('action'))[:20]}"   # never the text
         elif op == 'caddy_reload':
             summary = CADDY_RELOAD_FILE
         elif op == 'unload_tls':
@@ -12703,6 +12849,8 @@ def _dispatch(req, peer):
             return _do_gd_render(req)
         if op == 'gd_remove':
             return _do_gd_remove(req)
+        if op == 'relay_return_routes':
+            return _do_relay_return_routes(req)
         if op == 'caddy_reload':
             return _do_caddy_reload(req)
         if op == 'unload_tls':
