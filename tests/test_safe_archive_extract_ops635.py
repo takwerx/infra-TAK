@@ -232,6 +232,9 @@ def test_no_raw_zip_or_tar_extraction_left_in_console_code():
 
 def test_uploaded_archives_go_through_the_helpers():
     assert APP.count('_safe_extract_zip(') >= 4          # def + cesium + 2 TAK bundle unpacks
-    snap = APP[APP.index("tmp_path = dest_path + '.tmp.tar.gz'"):]
-    snap = snap[:snap.index("['tar', '-xzf', tmp_path")]
+    # ops #2610: the snapshot upload unpacks in _tak_snapshot_unpack (no `tar -x`); the
+    # shared check still runs there before anything is written.
+    snap = _func_src('_tak_snapshot_unpack')
     assert '_safe_tar_check(tf, SNAPSHOT_DIR)' in snap
+    assert snap.index('_safe_tar_check(tf, SNAPSHOT_DIR)') < snap.index('os.mkdir(label')
+    assert '_tak_snapshot_unpack(tmp_path)' in _func_src('takserver_snapshot_upload_api')

@@ -210,7 +210,7 @@ def test_native_upgrade_carries_the_pre_install_values_in_place():
     changed = ns['_carry_cert_metadata']('/opt/tak', '/opt/tak', lambda m: None, old_text=OLD_META)
     assert set(changed) == {'STATE', 'CITY', 'ORGANIZATION', 'ORGANIZATIONAL_UNIT'}
     assert ns['_cert_metadata_literals'](files['/opt/tak/certs/cert-metadata.sh'])['CITY'] == 'SAC'
-    assert chains == [([['chown', 'tak:tak', '/opt/tak/certs/cert-metadata.sh'],
+    assert chains == [([['chown', '-h', 'tak:tak', '/opt/tak/certs/cert-metadata.sh'],
                         ['chmod', '600', '/opt/tak/certs/cert-metadata.sh']], 'and')]
     assert not log, 'native TAK runs makeCert as the host tak user, not the container uid'
 
@@ -257,7 +257,7 @@ def test_post_update_heals_before_reasserting_mode_and_container_gets_group0_640
     body = APP[APP.index('def _run_post_update():'):]
     body = body[:body.index('# Fix LDAP outpost AUTHENTIK_HOST')]
     assert body.index('_heal_cert_metadata_placeholders(') < body.index("_container_readable(_cm)")
-    assert "if _tak_is_container():" in body and "['chown', 'tak:tak', _cm]" in body
+    assert "if _tak_is_container():" in body and "['chown', '-h', 'tak:tak', _cm]" in body
     assert "target=_cloudtak_heal_after_ca_change" in body and 'daemon=True' in body   # v10.3.4: shared with Revoke
 
 

@@ -547,10 +547,12 @@ PATH_ALLOW_READONLY = (
 PATH_ALLOW_EXACT = (
     '/etc/fstab',
     '/etc/sysctl.conf',        # vm.overcommit_memory persistence (Redis BGSAVE fix)
-    '/etc/modprobe.d/99-infra-tak-hardened.conf',   # ops #1103 W8: nine `install NAME /bin/true`
+    '/etc/modprobe.d/99-infra-tak-hardened.conf',   # ops #1103 W8, #2412: ten `install NAME COMMAND`
                                                     # lines and nothing else (_check_modprobe_write)
     '/etc/docker/daemon.json',
     '/swapfile',
+    '/etc/mongod.conf',         # ops #2636: Federation Hub's MongoDB (auth on/off); exact path only,
+                                # root:root 644, 4 KB cap, no link followed (_check_mongod_conf_write)
     '/usr/sbin/ufw',            # ufw->firewalld shim (RHEL); see _check_install
     # Module binaries installed via `install`/`mv` to a system bin dir. EXACT
     # paths only (NOT the /usr/bin or /usr/local/bin PREFIX, which stay denied as
@@ -788,6 +790,7 @@ PATH_CLASS = {
     '/etc/sysctl.conf': DEST_VALIDATED,
     '/etc/docker/daemon.json': DEST_VALIDATED,
     '/swapfile': DEST_DATA,
+    '/etc/mongod.conf': DEST_DATA,               # ops #2636: mongod runs as `mongodb`, root never reads it
     '/usr/sbin/ufw': DEST_ASSET,
     '/usr/bin/caddy': DEST_ASSET,
     '/usr/local/bin/mediamtx': DEST_ASSET,
@@ -1287,12 +1290,19 @@ def _check_unit_write(path, content, mode):
 
 # ops #1103 W8: modprobe reads /etc/modprobe.d as root, and an `install NAME COMMAND` line
 # RUNS the command as root the next time something loads NAME. So the console may write exactly
-# one file there, and every line in it is either a comment or `install NAME /bin/true` for a
-# module on this list (file systems and protocols nothing of ours uses). Nothing else.
+# one file there, and every line in it is either a comment or `install NAME COMMAND` for a
+# module on this list (file systems and protocols nothing of ours uses), with the one command
+# that module is listed with. Nothing else.
+# ops #2412: `tls` (kernel TLS, CVE-2026-145930 "Dirty Wrap") joins with `/bin/false`, so that
+# `modprobe tls` exits non-zero. The nine old modules keep `/bin/true`. A dict, not a pattern
+# that takes either command for any module: a module can never get a command it is not listed with.
 MODPROBE_HARDEN_PATH = '/etc/modprobe.d/99-infra-tak-hardened.conf'
-MODPROBE_HARDEN_MODULES = frozenset({
-    'cramfs', 'freevxfs', 'hfs', 'hfsplus', 'jffs2', 'dccp', 'sctp', 'rds', 'tipc'})
-_MODPROBE_HARDEN_LINE_RE = re.compile(r'^install ([a-z0-9_]+) /bin/true$')
+MODPROBE_HARDEN_CMD = {
+    'cramfs': '/bin/true', 'freevxfs': '/bin/true', 'hfs': '/bin/true', 'hfsplus': '/bin/true',
+    'jffs2': '/bin/true', 'dccp': '/bin/true', 'sctp': '/bin/true', 'rds': '/bin/true',
+    'tipc': '/bin/true', 'tls': '/bin/false'}
+MODPROBE_HARDEN_MODULES = frozenset(MODPROBE_HARDEN_CMD)
+_MODPROBE_HARDEN_LINE_RE = re.compile(r'^install ([a-z0-9_]+) (/bin/true|/bin/false)$')
 
 
 def _check_modprobe_write(content):
@@ -1304,14 +1314,69 @@ def _check_modprobe_write(content):
         if not t or t.startswith('#'):
             continue
         m = _MODPROBE_HARDEN_LINE_RE.fullmatch(ln)
-        if not m or m.group(1) not in MODPROBE_HARDEN_MODULES:
-            raise Denied('modprobe: only `install NAME /bin/true` for the hardening list: %r' % t[:60])
+        if not m or MODPROBE_HARDEN_CMD.get(m.group(1)) != m.group(2):
+            raise Denied('modprobe: only `install NAME COMMAND` as the hardening list has it: %r' % t[:60])
+
+
+# ops #2636: Federation Hub's MongoDB. The console turns authorization on in /etc/mongod.conf
+# (the vendor's mongod-noauth.conf / mongod-auth.conf, about 600 bytes). mongod runs as
+# `mongodb` and no root unit reads this file, so it is data. Exact path: /etc/mongod*.*
+# and /etc/mongodb/ stay denied. Whole-file write only, small, root:root 644, written by
+# temp file + rename so a link at the name is replaced, never followed.
+MONGOD_CONF_PATH = '/etc/mongod.conf'
+MONGOD_CONF_MAX_BYTES = 4096
+
+
+def _check_mongod_conf_write(req):
+    if req.get('mode', 'w') not in ('w', 'wb'):
+        raise Denied('mongod.conf: write (not append) only')
+    content = base64.b64decode(req.get('content_b64') or '')
+    if not content or len(content) > MONGOD_CONF_MAX_BYTES:
+        raise Denied('mongod.conf: empty or longer than %d bytes' % MONGOD_CONF_MAX_BYTES)
+    if b'\x00' in content:
+        raise Denied('mongod.conf: NUL byte')
+
+
+def _mongod_conf_write(content):
+    """The broker runs as root: the new file is root:root 644 whatever the console asked."""
+    if len(content) > MONGOD_CONF_MAX_BYTES:
+        raise Denied('mongod.conf: longer than %d bytes' % MONGOD_CONF_MAX_BYTES)
+    try:
+        st = os.lstat(MONGOD_CONF_PATH)
+    except FileNotFoundError:
+        st = None
+    if st is not None and (not stat.S_ISREG(st.st_mode) or st.st_nlink > 1):
+        raise Denied('mongod.conf: not a plain file with one name; remove it by hand first')
+    tmp = os.path.join(os.path.dirname(MONGOD_CONF_PATH), '.mongod.conf.tmp-%d-%s' % (os.getpid(), os.urandom(4).hex()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o644)
+            if st is not None:
+                try:   # keep the SELinux label (Rocky), as _atomic_replace does
+                    os.setxattr(tmp, 'security.selinux', os.getxattr(MONGOD_CONF_PATH, 'security.selinux'))
+                except (OSError, AttributeError):
+                    pass
+            _write_all(fd, content)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, MONGOD_CONF_PATH)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _check_validated_write(req):
     """ops #645 W2: the `write` op into a validated destination whose parser is
     built. Others pass for now (PATH_CLASS_PENDING says which part brings them)."""
     p = _abs(req.get('path'))
+    if p == MONGOD_CONF_PATH:
+        _check_mongod_conf_write(req)
     if p == MODPROBE_HARDEN_PATH:
         if req.get('mode', 'w') not in ('w', 'wb'):
             raise Denied('modprobe: write (not append) only')
@@ -3544,7 +3609,29 @@ def _check_semodule(argv):
 # its CA/keystores, and the non-root console has no su/sudo. Allow ONLY
 # `runuser -u tak -- <X>` where X is a TAK cert script under /opt/tak/certs/ or
 # `keytool`. Any other target user (esp. root) or command stays denied.
-_TAK_CERT_SCRIPTS = ('/opt/tak/certs/makeRootCa.sh', '/opt/tak/certs/makeCert.sh')
+# ops #2632: the local Federation Hub has its own copy of the same two scripts. The deploy and the
+# cert rotation run them AS `tak` by absolute path. Exact paths only: a relative path, another
+# directory or another user stays denied.
+_TAK_CERT_SCRIPTS = ('/opt/tak/certs/makeRootCa.sh', '/opt/tak/certs/makeCert.sh',
+                     '/opt/tak/federation-hub/certs/makeRootCa.sh',
+                     '/opt/tak/federation-hub/certs/makeCert.sh')
+# ops #2645: the Federation Hub's admin-certificate step (deploy and cert rotation) runs the hub
+# manager jar AS `tak`, which authorizes webadmin-fed.pem as the hub admin. One fixed argv: the
+# console never passes anything else, so nothing else is allowed (not `java` in general).
+_FEDHUB_ADMIN_CERT_ARGV = ('java', '-jar', '/opt/tak/federation-hub/jars/federation-hub-manager.jar',
+                           '/opt/tak/federation-hub/certs/files/webadmin-fed.pem')
+# ops #2522: the 8446 keystore is in a folder of the `tak` account, so that account writes it
+# (never root in a folder another account owns). Exactly one shape: `sh -c` with this fixed
+# text, the keystore on stdin, and this one target name. The text makes a new 0600 file next
+# to the keystore and renames it in. app.py holds the same text (a test keeps them equal).
+# `tak` may already run `keytool` here, which writes keystores of its own: this hands the
+# caller nothing new.
+LE_JKS = '/opt/tak/certs/files/takserver-le.jks'
+LE_JKS_WRITE_SH = '''umask 077
+new=$(mktemp "${1%/*}/.takserver-le.jks.XXXXXXXX") || exit 1
+if cat > "$new" && mv -fT "$new" "$1"; then exit 0; fi
+rm -f "$new"
+exit 1'''
 # Postgres admin tooling run AS the postgres OS user (peer-auth) — the non-root
 # console has no `sudo -u postgres`, so TAK Server DB ops (health probes, vacuum/
 # reindex, db size/stats, snapshot pg_dump, rollback pg_restore, purge drop) route
@@ -3634,13 +3721,73 @@ def _check_psql_flags(args):
         i += 1
 
 
+# ops #2541: `runuser -u tak -- keytool ...` takes the `keytool` of the box's PATH (or that
+# name in a folder of BROKER_TRUSTED_PATH), and only the sub-commands and options the
+# console sends: list a truststore, import into one, delete an alias. Every other word is
+# refused. keytool has options that load code (-providerpath, -providerclass, -J-...) or
+# read a file of options or a password (-conf, -storepass:file); none is needed here.
+# The console gives the password on stdin; consoles before 10.4.13 gave it after
+# -storepass / -srcstorepass, so those stay.
+_TAK_KEYTOOL_CMDS = frozenset(('-list', '-import', '-importcert', '-importkeystore', '-delete'))
+_TAK_KEYTOOL_BOOL = frozenset(('-rfc', '-noprompt', '-trustcacerts'))
+_TAK_KEYTOOL_VALUE = frozenset(('-alias', '-srcalias', '-destalias', '-file',
+                                '-keystore', '-srckeystore', '-destkeystore',
+                                '-storepass', '-srcstorepass', '-deststorepass'))
+_TAK_KEYTOOL_TYPE = frozenset(('-storetype', '-srcstoretype', '-deststoretype'))
+_TAK_KEYTOOL_TYPES = frozenset(('JKS', 'PKCS12'))
+
+
+def _is_tak_keytool(cmd):
+    if cmd == 'keytool':
+        return True
+    folder, name = os.path.split(cmd)
+    return name == 'keytool' and folder in BROKER_TRUSTED_PATH.split(':')
+
+
+def _check_tak_keytool(args):
+    """Allow only the keytool sub-commands and options the console sends as `tak`."""
+    if not args or args[0] not in _TAK_KEYTOOL_CMDS:
+        raise Denied(f'runuser: keytool sub-command not allowed as tak: {(args[0] if args else "")[:40]!r}')
+    # The Java launcher takes a word that starts with -J as a JVM option wherever it stands,
+    # also in the place of an option's value.
+    if any(a.startswith('-J') for a in args):
+        raise Denied('runuser: keytool JVM option (-J...) not allowed as tak')
+    i = 1
+    while i < len(args):
+        a = args[i]
+        if a in _TAK_KEYTOOL_BOOL:
+            i += 1
+            continue
+        if a in _TAK_KEYTOOL_VALUE or a in _TAK_KEYTOOL_TYPE:
+            if i + 1 >= len(args):
+                raise Denied(f'runuser: keytool {a} needs a value')
+            if a in _TAK_KEYTOOL_TYPE and args[i + 1].upper() not in _TAK_KEYTOOL_TYPES:
+                raise Denied(f'runuser: keytool store type not allowed as tak: {args[i + 1][:20]!r}')
+            i += 2
+            continue
+        raise Denied(f'runuser: keytool option not allowed as tak: {a[:40]!r}')
+
+
 def _check_runuser(argv):
     # form: runuser -u <tak|postgres> -- CMD [args...]
     if len(argv) < 5 or argv[1] != '-u' or argv[3] != '--':
         raise Denied('runuser: only `runuser -u <tak|postgres> -- <cmd>` allowed')
     target, cmd = argv[2], argv[4]
     if target == 'tak':
-        if cmd in _TAK_CERT_SCRIPTS or os.path.basename(cmd) == 'keytool':
+        if cmd in _TAK_CERT_SCRIPTS:
+            return
+        if os.path.basename(cmd) == 'keytool':
+            if not _is_tak_keytool(cmd):
+                raise Denied(f'runuser: keytool path not allowed as tak: {cmd[:80]!r}')
+            _check_tak_keytool(argv[5:])
+            return
+        if argv[4:] == ['sh', '-c', LE_JKS_WRITE_SH, 'sh', LE_JKS]:
+            return
+        # ops #2645: the Federation Hub admin-certificate step. Exactly one argv, nothing else:
+        # `java` is NOT allowed as tak in general (Security, ops #2636). The jar and the one
+        # certificate it registers have fixed absolute paths; no other argument, no -cp, no
+        # output file, no relative path.
+        if argv[4:] == list(_FEDHUB_ADMIN_CERT_ARGV):
             return
         raise Denied(f'runuser: command not allowed as tak: {cmd}')
     if target == 'postgres':
@@ -4506,6 +4653,11 @@ def _do_exec(req):
         if '--allow-downgrades' in argv[1:]:
             _dpkg_force += ',downgrade'
         env.setdefault('DPKG_FORCE', _dpkg_force)
+    # ops #2545 (both modes): chown, chmod and tee on a path below the TAK Server
+    # folder never resolve a name there through a link.
+    tak = _tak_tree_exec(argv, cwd, input_bytes, timeout, env)
+    if tak is not None:
+        return tak
     if _docker_cp_needs_stage(argv):
         # ops #645 W0 (hardening, both modes): a docker cp whose host path is not on
         # the allowlist never lets root open that path; the console user does the
@@ -4615,6 +4767,1473 @@ def _atomic_replace(path, content, perm):
     return True
 
 
+# ---------------------------------------------------------------------------
+# ops #2545: file steps below the TAK Server folder.
+# The TAK Server account owns this folder and all below it, so a name there is
+# never resolved through a symbolic link when root writes it or changes its owner
+# or mode. The folder itself may be a link (a Docker install points it at the
+# bundle); it sits in root-owned /opt. Each name below it is opened one at a time,
+# relative to the folder above, without following a link.
+# ---------------------------------------------------------------------------
+TAK_TREE_ROOT = '/opt/tak'
+_PROC_FD_DIR = '/proc/self/fd'
+_HARDLINK_SYSCTL = '/proc/sys/fs/protected_hardlinks'
+
+
+def _tak_tree_norm(path):
+    """`path` with '.', doubled and trailing slashes removed ('..' is resolved as text)."""
+    return '/' + os.path.normpath(path).lstrip('/')
+
+
+def _tak_tree_roots():
+    """The names of the TAK folder: TAK_TREE_ROOT and, when that name is a link (a
+    container install points it at the unpacked bundle), the folder it points at.
+    Both names are the same tree, so a path below either one gets the same check."""
+    root = TAK_TREE_ROOT.rstrip('/')
+    try:
+        real = os.path.realpath(root)
+    except (OSError, ValueError):
+        real = root
+    return [root] if real in (root, '/', '') else [root, real]
+
+
+def _tak_tree_split(path):
+    """(the root name `path` is below, its names below that root), or (None, None)."""
+    for root in _tak_tree_roots():
+        if path.startswith(root + '/'):
+            parts = [c for c in path[len(root) + 1:].split('/') if c]
+            if parts:
+                return root, parts
+    return None, None
+
+
+def _tak_tree_parts(path):
+    """The names of `path` below the TAK folder, or None when it is not below it
+    (the folder itself is not 'below')."""
+    return _tak_tree_split(path)[1]
+
+
+def _hardlinks_protected():
+    """True when the kernel lets an account hard-link only files it could write."""
+    try:
+        with open(_HARDLINK_SYSCTL) as f:
+            return f.read().strip() == '1'
+    except OSError:
+        return False
+
+
+def _tak_tree_open_parent(path):
+    """Open the folder that holds the last name of `path` (which must be below
+    TAK_TREE_ROOT). Returns (dir_fd, last_name); the caller closes dir_fd. Raises
+    Denied when a name on the way is a symbolic link, OSError when one is missing
+    or is not a folder."""
+    at, parts = _tak_tree_split(path)
+    if not parts:
+        raise Denied(f'not below {TAK_TREE_ROOT}: {path}')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    fd = os.open(TAK_TREE_ROOT, flags)       # the same folder under either of its names
+    try:
+        for comp in parts[:-1]:
+            at += '/' + comp
+            try:
+                nfd = os.open(comp, flags | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+                    try:
+                        is_link = stat.S_ISLNK(os.stat(comp, dir_fd=fd,
+                                                       follow_symlinks=False).st_mode)
+                    except OSError:
+                        is_link = False
+                    if is_link:
+                        raise Denied(f'{at} is a symbolic link; not used') from None
+                raise
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, parts[-1]
+
+
+def _tak_tree_refuse_hardlink(st, path, word='changed'):
+    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and not _hardlinks_protected():
+        raise Denied(f'{path} has more than one hard link; not {word}')
+
+
+def _tak_tree_open_read_at(dfd, name, path, word='read'):
+    """Open the file `name` of the opened folder `dfd` for reading, never through a
+    link. ops #2610: a read as root of a name the TAK account owns gives out only the
+    file that is there. Denied for a link, for a file with a second hard link (on a
+    kernel that lets an account link a file it cannot read) and for a device or pipe."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=dfd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EMLINK):
+            raise Denied(f'{path} is a symbolic link; not {word}') from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, 'Is a directory')
+        if not stat.S_ISREG(st.st_mode):
+            raise Denied(f'{path} is not a regular file; not {word}')
+        _tak_tree_refuse_hardlink(st, path, word)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _tak_tree_open_read(path, word='read'):
+    """The same for a full path below the TAK folder: each folder name on the way is
+    opened without following a link."""
+    dfd, name = _tak_tree_open_parent(path)
+    try:
+        return _tak_tree_open_read_at(dfd, name, path, word)
+    finally:
+        os.close(dfd)
+
+
+def _tak_tree_replace(path, content):
+    """Give the file at `path` (below the TAK folder) the new `content`, as `sed -i`
+    does: a new file in the same opened folder, then one rename onto the name. The
+    new file gets the owner, the mode and the SELinux label of the old one. A link
+    or a file with a second hard link is refused and nothing is changed."""
+    dfd, name = _tak_tree_open_parent(path)
+    try:
+        old = _tak_tree_open_read_at(dfd, name, path, 'changed')
+        try:
+            st = os.fstat(old)
+            tmp = '.%s.tmp-%s' % (name[:60], os.urandom(8).hex())
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+            try:
+                try:
+                    try:
+                        os.fchown(fd, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass
+                    try:
+                        os.setxattr(fd, 'security.selinux',
+                                    os.getxattr(old, 'security.selinux'))
+                    except (OSError, AttributeError):
+                        pass
+                    _write_all(fd, content)
+                    os.fchmod(fd, stat.S_IMODE(st.st_mode))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            except BaseException:
+                try:
+                    os.unlink(tmp, dir_fd=dfd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(old)
+    finally:
+        os.close(dfd)
+
+
+def _tak_tree_open_file(dfd, name, path, append=False):
+    """Open the file `name` in the folder `dfd` for writing, never through a link.
+    Returns the fd, positioned for the write (emptied unless `append`)."""
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+             | (os.O_APPEND if append else 0))
+    try:
+        fd = os.open(name, flags, 0o644, dir_fd=dfd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EMLINK):
+            raise Denied(f'{path} is a symbolic link; not written') from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Denied(f'{path} is not a regular file; not written')
+        _tak_tree_refuse_hardlink(st, path)
+        if not append:
+            os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _tak_tree_write(path, content, append=False, perm=None, atomic=False):
+    """The `write` op for a path below TAK_TREE_ROOT. In place, like every other
+    write (same inode, owner, mode and label), but no name is resolved through a link."""
+    dfd, name = _tak_tree_open_parent(path)
+    try:
+        if atomic and not append:
+            # temp file + rename inside the folder that was opened above
+            anchored = ('%s/%d/%s' % (_PROC_FD_DIR, dfd, name)
+                        if os.path.isdir(_PROC_FD_DIR) else path)
+            if _atomic_replace(anchored, content, perm):
+                return
+        fd = _tak_tree_open_file(dfd, name, path, append)
+        try:
+            _write_all(fd, content)
+            if perm is not None:
+                os.fchmod(fd, int(perm))
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
+def _tak_tree_operands(base, argv, cwd):
+    """[(argv index, normalised absolute path)] for each path operand of a chown,
+    chmod or tee argv that is below TAK_TREE_ROOT. Raises Denied for an operand
+    there that cannot be handled without a risk ('..', an option that is not known)."""
+    base_cwd = cwd if (cwd and isinstance(cwd, str) and cwd.startswith('/')) else '/'
+    first_word = base in ('chmod', 'chown')      # the mode or the owner
+    known = _COREUTIL_FLAGS.get(base) or set()
+    odd, out, first_below, plain = None, [], False, False
+    for i, a in enumerate(argv[1:], 1):
+        if not isinstance(a, str):
+            return []
+        if a.startswith('-') and not plain:
+            if a == '--':
+                plain = True
+            elif a not in known and not (base == 'chown' and a.startswith('--from=')):
+                odd = a
+            continue
+        target = a if a.startswith('/') else os.path.join(base_cwd, a)
+        raw = '/' + target.lstrip('/')
+        p = _tak_tree_norm(target)
+        dotdot = '..' in target.split('/')
+        below = bool(_tak_tree_parts(p) or (dotdot and _tak_tree_parts(raw)))
+        if first_word:
+            # With an option that is not known (a mode such as -w, --reference=)
+            # the tool takes this word as a path, so remember where it points.
+            first_word = False
+            first_below = below
+            continue
+        if below:
+            if dotdot:
+                raise Denied(f'{base}: ".." in a path below {TAK_TREE_ROOT}: {a}')
+            if a.startswith('-'):
+                raise Denied(f'{base}: name not allowed below {TAK_TREE_ROOT}: {a}')
+            out.append((i, p))
+    if odd is not None and (out or first_below):
+        raise Denied(f'{base}: option not allowed for a path below {TAK_TREE_ROOT}: {odd}')
+    return out
+
+
+# ---------------------------------------------------------------------------
+# ops #2605: cp, mv, rm, mkdir, rmdir and install at or below the TAK Server
+# folder. These are done here, name by name inside opened folders, so no name
+# below the folder is resolved through a symbolic link. A command with no name
+# there is not handled (the caller runs the tool as before).
+#   - a link at a folder name on the way: refused
+#   - a link at the name that is copied to, moved, moved to or made: refused
+#   - rm takes a link away as a link (it is never followed)
+#   - a link inside a tree that is copied is copied as a link
+# ---------------------------------------------------------------------------
+_TAK_TREE_FILE_TOOLS = ('cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install')
+_TT_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+_TT_KEEP_P = ('mode', 'ownership', 'timestamps')
+_TT_KEEP_ALL = _TT_KEEP_P + ('xattr',)
+_TT_CP_LONG = {'--archive': 'a', '--recursive': 'r', '--force': 'f', '--no-clobber': 'n',
+               '--no-dereference': 'P', '--verbose': 'v', '--no-target-directory': 'T'}
+_TT_MV_LONG = {'--force': 'f', '--no-clobber': 'n', '--verbose': 'v',
+               '--no-target-directory': 'T'}
+_TT_RM_LONG = {'--force': 'f', '--recursive': 'r', '--verbose': 'v'}
+_TT_MKDIR_LONG = {'--parents': 'p', '--verbose': 'v'}
+
+
+def _tt_inside(p):
+    """True when `p` is the TAK folder or a name below it."""
+    return p in _tak_tree_roots() or bool(_tak_tree_parts(p))
+
+
+def _tt_resolve(base, a, base_cwd):
+    """(normalised path, True when it is at or below the TAK folder) for the name `a`."""
+    target = a if a.startswith('/') else os.path.join(base_cwd, a)
+    p = _tak_tree_norm(target)
+    dotdot = '..' in target.split('/')
+    inside = _tt_inside(p) or (dotdot and bool(_tak_tree_parts('/' + target.lstrip('/'))))
+    if inside and dotdot:
+        raise Denied(f'{base}: ".." in a path below {TAK_TREE_ROOT}: {a}')
+    return p, inside
+
+
+def _tt_option(base, a, o, nxt):
+    """Record the option `a` in `o`. Returns how many following words it used (0 or 1),
+    or None when the option is not one this code does."""
+    long_ = a.startswith('--')
+    letters = '' if long_ else a[1:]
+    if base == 'cp':
+        if a == '--preserve':
+            o['keep'].update(_TT_KEEP_P)
+            return 0
+        if a.startswith('--preserve=') or a.startswith('--no-preserve='):
+            for v in a.split('=', 1)[1].split(','):
+                what = _TT_KEEP_ALL if v == 'all' else (v,)
+                if a.startswith('--no'):
+                    o['keep'].difference_update(what)
+                else:
+                    o['keep'].update(what)
+            return 0
+        if long_:
+            letters = _TT_CP_LONG.get(a)
+        if not letters or not set(letters) <= _CP_SHORT:
+            return None
+        for c in letters:
+            if c == 'a':
+                o['recursive'] = o['no_deref'] = True
+                o['keep'].update(_TT_KEEP_ALL)
+            elif c in 'rR':
+                o['recursive'] = True
+            elif c == 'p':
+                o['keep'].update(_TT_KEEP_P)
+            elif c in 'Pd':
+                o['no_deref'] = True
+            elif c == 'n':
+                o['no_clobber'] = True
+            elif c == 'T':
+                o['no_dir'] = True
+        return 0
+    if base == 'mv':
+        if long_:
+            letters = _TT_MV_LONG.get(a)
+        if not letters or not set(letters) <= set('fnvT'):
+            return None
+        o['no_clobber'] = o['no_clobber'] or 'n' in letters
+        o['no_dir'] = o['no_dir'] or 'T' in letters
+        return 0
+    if base == 'rm':
+        if long_:
+            letters = _TT_RM_LONG.get(a)
+        if not letters or not set(letters) <= set('frRv'):
+            return None
+        o['force'] = o['force'] or 'f' in letters
+        o['recursive'] = o['recursive'] or 'r' in letters or 'R' in letters
+        return 0
+    if base == 'mkdir':
+        if a.startswith('--mode=') or (not long_ and a.startswith('-m') and len(a) > 2):
+            v = a.split('=', 1)[1] if long_ else a[2:]
+            if not re.fullmatch(r'[0-7]{3,4}', v):
+                return None
+            o['mode'] = int(v, 8)
+            return 0
+        if long_:
+            letters = _TT_MKDIR_LONG.get(a)
+        if not letters or not set(letters) <= set('pv'):
+            return None
+        o['parents'] = o['parents'] or 'p' in letters
+        return 0
+    if base == 'rmdir':
+        if a == '--ignore-fail-on-non-empty':
+            o['ignore_non_empty'] = True
+            return 0
+        return 0 if a in ('-v', '--verbose') else None
+    if base == 'install':
+        if a == '-D':
+            o['make_parents'] = True
+            return 0
+        if a in ('-m', '-o', '-g'):
+            if nxt is None:
+                return None
+            kind, v, used = a[1], nxt, 1
+        elif not long_ and len(a) > 2 and a[1] in 'mog':
+            kind, v, used = a[1], a[2:], 0
+        else:
+            return None
+        if kind == 'm':
+            if not _INSTALL_MODE_RE.fullmatch(v):
+                return None
+            o['mode'] = int(v, 8)
+        elif kind == 'o':
+            o['owner'] = v
+        else:
+            o['group'] = v
+        return used
+    return None
+
+
+def _tt_args(base, argv):
+    """(options, names, first option not known here) of the argv of one of the tools."""
+    o = {'recursive': False, 'keep': set(), 'no_deref': False, 'no_clobber': False,
+         'no_dir': False, 'force': False, 'parents': False, 'mode': None,
+         'ignore_non_empty': False, 'make_parents': False, 'owner': None, 'group': None}
+    names, odd, plain = [], None, False
+    args = list(argv[1:])
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if plain or a == '-' or not a.startswith('-'):
+            names.append(a)
+        elif a == '--':
+            plain = True
+        else:
+            used = _tt_option(base, a, o, args[i] if i < len(args) else None)
+            if used is None:
+                odd = odd or a
+            else:
+                i += used
+    return o, names, odd
+
+
+def _tt_lstat(dfd, name):
+    """The entry `name` of the folder `dfd` itself (a link is not followed), or None."""
+    try:
+        return os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _tt_refuse_link(st, path, word):
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        raise Denied(f'{path} is a symbolic link; not {word}')
+
+
+def _tt_parent(p):
+    """(dir_fd, last name) of `p`. Below the TAK folder each name is opened without
+    following a link; elsewhere the folder is opened as the tool would open it."""
+    if _tak_tree_parts(p):
+        return _tak_tree_open_parent(p)
+    head, name = os.path.split(p)
+    return os.open(head or '/', _TT_DIR), name
+
+
+def _tt_open_dir_at(dfd, name, path):
+    """Open the folder `name` of the folder `dfd`. Denied when the name is a link."""
+    try:
+        return os.open(name, _TT_DIR | os.O_NOFOLLOW, dir_fd=dfd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+            _tt_refuse_link(_tt_lstat(dfd, name), path, 'used')
+        raise
+
+
+def _tt_probe(p, word):
+    """Denied when a folder name of `p` is a link, or (with `word`) when its last
+    name is one. Looks only; a name that is missing is left for the step to report."""
+    try:
+        dfd, name = _tak_tree_open_parent(p)
+    except OSError:
+        return
+    try:
+        if word:
+            _tt_refuse_link(_tt_lstat(dfd, name), p, word)
+    finally:
+        os.close(dfd)
+
+
+def _tt_target(p, src_name, no_dir, many):
+    """Where a copy or a move of `src_name` to `p` lands: (dir_fd, name, shown path).
+    A folder at `p` takes the name inside it, as the tools do."""
+    inside = _tt_inside(p)
+    if p in _tak_tree_roots():
+        # the TAK folder itself (it may be a link, it sits in root-owned /opt)
+        if no_dir:
+            raise Denied(f'{TAK_TREE_ROOT} itself is not replaced')
+        return os.open(TAK_TREE_ROOT, _TT_DIR), src_name, p + '/' + src_name
+    dfd, name = _tt_parent(p)
+    try:
+        st = _tt_lstat(dfd, name)
+        if inside:
+            _tt_refuse_link(st, p, 'changed')
+        elif st is not None and stat.S_ISLNK(st.st_mode):
+            try:
+                st = os.stat(name, dir_fd=dfd)      # not in the TAK folder: as the tool does
+            except OSError:
+                st = None
+        if st is not None and stat.S_ISDIR(st.st_mode) and not no_dir:
+            nfd = os.open(name, _TT_DIR | (os.O_NOFOLLOW if inside else 0), dir_fd=dfd)
+            os.close(dfd)
+            dfd = nfd
+            return dfd, src_name, p + '/' + src_name
+        if many:
+            raise OSError(errno.ENOTDIR, 'Not a directory')
+        return dfd, name, p
+    except BaseException:
+        os.close(dfd)
+        raise
+
+
+def _tt_open_dst_file(dfd, name, path, mode, no_clobber, src_id):
+    """Open `name` of the folder `dfd` to copy into it. A new file gets `mode` (less
+    the umask); a file that is there is written in place, as cp does. Never through a
+    link. Returns None when the file is there and `no_clobber` is set."""
+    for _ in range(3):
+        try:
+            return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                           | os.O_CLOEXEC, mode, dir_fd=dfd)
+        except FileExistsError:
+            pass
+        if no_clobber:
+            return None
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=dfd)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.EMLINK):
+                raise Denied(f'{path} is a symbolic link; not changed') from None
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise Denied(f'{path} is not a regular file; not changed')
+            if (st.st_dev, st.st_ino) == src_id:
+                raise OSError(errno.EINVAL, 'source and destination are the same file')
+            _tak_tree_refuse_hardlink(st, path)
+            os.ftruncate(fd, 0)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    raise OSError(errno.EBUSY, 'the name keeps changing')
+
+
+def _tt_copy_data(sfd, dfd):
+    while True:
+        buf = os.read(sfd, 1 << 20)
+        if not buf:
+            return
+        _write_all(dfd, buf)
+
+
+def _tt_preserve(fd, st, keep, sfd=None):
+    """Give the open file or folder `fd` what `keep` names of the source `st`."""
+    mode = stat.S_IMODE(st.st_mode)
+    if 'ownership' in keep:
+        try:
+            os.fchown(fd, st.st_uid, st.st_gid)
+        except OSError:
+            mode &= ~0o6000
+    if 'xattr' in keep and sfd is not None and hasattr(os, 'listxattr'):
+        try:
+            for k in os.listxattr(sfd):
+                try:
+                    os.setxattr(fd, k, os.getxattr(sfd, k))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    if 'mode' in keep:
+        os.fchmod(fd, mode)
+    if 'timestamps' in keep:
+        try:
+            os.utime(fd, ns=(st.st_atime_ns, st.st_mtime_ns))
+        except (OSError, TypeError, NotImplementedError):
+            pass
+
+
+def _tt_copy_entry(sdfd, sname, spath, ddfd, dname, dpath, o, follow):
+    errs = []
+    keep = o['keep']
+    st = os.stat(sname, dir_fd=sdfd, follow_symlinks=follow)
+    if stat.S_ISLNK(st.st_mode):
+        target = os.readlink(sname, dir_fd=sdfd)
+        dst = _tt_lstat(ddfd, dname)
+        if dst is not None:
+            if o['no_clobber']:
+                return errs
+            if stat.S_ISDIR(dst.st_mode):
+                raise OSError(errno.EISDIR, 'Is a directory')
+            os.unlink(dname, dir_fd=ddfd)
+        os.symlink(target, dname, dir_fd=ddfd)
+        if 'ownership' in keep:
+            try:
+                os.chown(dname, st.st_uid, st.st_gid, dir_fd=ddfd, follow_symlinks=False)
+            except OSError:
+                pass
+        return errs
+    if stat.S_ISDIR(st.st_mode):
+        if not o['recursive']:
+            return ["cp: -r not specified; omitting directory '%s'" % spath]
+        sfd = os.open(sname, _TT_DIR | (0 if follow else os.O_NOFOLLOW), dir_fd=sdfd)
+        try:
+            sst = os.fstat(sfd)
+            ents = sorted(os.listdir(sfd))      # read before the copy is made
+            made = True
+            try:
+                os.mkdir(dname, stat.S_IMODE(sst.st_mode) | 0o700, dir_fd=ddfd)
+            except FileExistsError:
+                made = False
+            dfd = _tt_open_dir_at(ddfd, dname, dpath)
+            try:
+                dst = os.fstat(dfd)
+                if (dst.st_dev, dst.st_ino) == (sst.st_dev, sst.st_ino):
+                    raise OSError(errno.EINVAL, 'source and destination are the same folder')
+                for ent in ents:
+                    errs += _tt_copy(sfd, ent, spath + '/' + ent, dfd, ent,
+                                     dpath + '/' + ent, o)
+                if keep:
+                    _tt_preserve(dfd, sst, keep, sfd)
+                elif made and (sst.st_mode & 0o700) != 0o700:
+                    os.fchmod(dfd, stat.S_IMODE(dst.st_mode)
+                              & (stat.S_IMODE(sst.st_mode) | 0o077))
+            finally:
+                os.close(dfd)
+        finally:
+            os.close(sfd)
+        return errs
+    if not stat.S_ISREG(st.st_mode):
+        return ["cp: '%s' is not a file, a folder or a link; not copied" % spath]
+    sfd = os.open(sname, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
+                  | (0 if follow else os.O_NOFOLLOW), dir_fd=sdfd)
+    try:
+        sst = os.fstat(sfd)
+        if not stat.S_ISREG(sst.st_mode):
+            return ["cp: '%s' is not a file, a folder or a link; not copied" % spath]
+        if o.get('src_below'):
+            _tak_tree_refuse_hardlink(sst, spath, 'copied')
+        dfd = _tt_open_dst_file(ddfd, dname, dpath, stat.S_IMODE(sst.st_mode) & 0o777,
+                                o['no_clobber'], (sst.st_dev, sst.st_ino))
+        if dfd is None:
+            return errs
+        try:
+            _tt_copy_data(sfd, dfd)
+            if keep:
+                _tt_preserve(dfd, sst, keep, sfd)
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(sfd)
+    return errs
+
+
+def _tt_copy(sdfd, sname, spath, ddfd, dname, dpath, o, follow=False):
+    """Copy the entry `sname` of the folder `sdfd` to `dname` of the folder `ddfd`.
+    A link in the source is copied as a link and is never read through (`follow` is
+    for a named source outside the TAK folder only). Returns the messages of the
+    entries that failed."""
+    try:
+        return _tt_copy_entry(sdfd, sname, spath, ddfd, dname, dpath, o, follow)
+    except OSError as e:
+        return ["cp: cannot copy '%s' to '%s': %s" % (spath, dpath, e.strerror or e)]
+
+
+def _tt_remove(dfd, name, path, recursive, tool='rm'):
+    """Remove the entry `name` of the folder `dfd`. A link is removed as a link. A
+    folder is emptied through its own open handle, so nothing outside it is reached."""
+    errs = []
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if not stat.S_ISDIR(st.st_mode):
+            os.unlink(name, dir_fd=dfd)
+            return errs
+        if not recursive:
+            return ["%s: cannot remove '%s': Is a directory" % (tool, path)]
+        fd = os.open(name, _TT_DIR | os.O_NOFOLLOW, dir_fd=dfd)
+        try:
+            for ent in os.listdir(fd):
+                errs += _tt_remove(fd, ent, path + '/' + ent, True, tool)
+        finally:
+            os.close(fd)
+        os.rmdir(name, dir_fd=dfd)
+    except OSError as e:
+        errs.append("%s: cannot remove '%s': %s" % (tool, path, e.strerror or e))
+    return errs
+
+
+def _tt_mkdirs(p, mode=None):
+    """mkdir -p for `p` below the TAK folder. Denied when a name on the way is a link."""
+    at, parts = _tak_tree_split(p)
+    os.makedirs(TAK_TREE_ROOT, exist_ok=True)
+    fd = os.open(TAK_TREE_ROOT, _TT_DIR)
+    try:
+        for i, comp in enumerate(parts):
+            at += '/' + comp
+            made = True
+            try:
+                os.mkdir(comp, 0o777, dir_fd=fd)
+            except FileExistsError:
+                made = False
+            nfd = _tt_open_dir_at(fd, comp, at)
+            os.close(fd)
+            fd = nfd
+            if made and mode is not None and i == len(parts) - 1:
+                os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _tt_do_rm(ops, o):
+    errs = []
+    for p, _ in ops:
+        try:
+            dfd, name = _tt_parent(p)
+        except OSError as e:
+            if not (o['force'] and e.errno in (errno.ENOENT, errno.ENOTDIR)):
+                errs.append("rm: cannot remove '%s': %s" % (p, e.strerror or e))
+            continue
+        try:
+            if _tt_lstat(dfd, name) is None:
+                if not o['force']:
+                    errs.append("rm: cannot remove '%s': No such file or directory" % p)
+                continue
+            errs += _tt_remove(dfd, name, p, o['recursive'])
+        finally:
+            os.close(dfd)
+    return errs
+
+
+def _tt_do_mkdir(ops, o):
+    errs = []
+    for p, _ in ops:
+        try:
+            if not _tak_tree_parts(p):
+                there = os.path.isdir(p)
+                if o['parents']:
+                    os.makedirs(p, exist_ok=True)
+                else:
+                    os.mkdir(p)
+                if o['mode'] is not None and not there:
+                    os.chmod(p, o['mode'])
+            elif o['parents']:
+                _tt_mkdirs(p, o['mode'])
+            else:
+                dfd, name = _tak_tree_open_parent(p)
+                try:
+                    os.mkdir(name, 0o777, dir_fd=dfd)
+                    if o['mode'] is not None:
+                        fd = _tt_open_dir_at(dfd, name, p)
+                        try:
+                            os.fchmod(fd, o['mode'])
+                        finally:
+                            os.close(fd)
+                finally:
+                    os.close(dfd)
+        except OSError as e:
+            errs.append("mkdir: cannot create directory '%s': %s" % (p, e.strerror or e))
+    return errs
+
+
+def _tt_do_rmdir(ops, o):
+    errs = []
+    for p, _ in ops:
+        try:
+            dfd, name = _tt_parent(p)
+            try:
+                os.rmdir(name, dir_fd=dfd)
+            finally:
+                os.close(dfd)
+        except OSError as e:
+            if o['ignore_non_empty'] and e.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                continue
+            errs.append("rmdir: failed to remove '%s': %s" % (p, e.strerror or e))
+    return errs
+
+
+def _tt_follow_outside(ddfd, dname, shown):
+    """ops #2610: a copy from the TAK folder to a name that is not in it. When that
+    name is a link, cp writes to the file the link points at, so do the same: give
+    the (opened folder, name, path) of that file. A link whose file is in the TAK
+    folder gets the check of that folder. `ddfd` is closed when a new one is given."""
+    if _tt_inside(shown):
+        return ddfd, dname, shown
+    st = _tt_lstat(ddfd, dname)
+    if st is None or not stat.S_ISLNK(st.st_mode):
+        return ddfd, dname, shown
+    real = _tak_tree_norm(os.path.realpath(shown))
+    nfd, name = _tt_parent(real)
+    try:
+        if _tt_lstat(nfd, name) is None:
+            raise OSError(errno.ENOENT, 'not writing through a link to a missing file')
+    except BaseException:
+        os.close(nfd)
+        raise
+    os.close(ddfd)
+    return nfd, name, real
+
+
+def _tt_do_cp(ops, o):
+    errs = []
+    dp = ops[-1][0]
+    many = len(ops) > 2
+    dots = o.get('dots') or ()
+    for n, (sp, _) in enumerate(ops[:-1]):
+        below = bool(_tak_tree_parts(sp))
+        # `cp -a SRC/. DST`: what is in SRC goes into DST itself (ops #2610)
+        dot = n < len(dots) and dots[n]
+        try:
+            sdfd, sname = _tt_parent(sp)
+        except OSError as e:
+            errs.append("cp: cannot stat '%s': %s" % (sp, e.strerror or e))
+            continue
+        try:
+            if below:
+                _tt_refuse_link(_tt_lstat(sdfd, sname), sp, 'copied')
+            try:
+                ddfd, dname, shown = _tt_target(dp, sname, o['no_dir'] or dot,
+                                                many and not dot)
+            except OSError as e:
+                errs.append("cp: cannot create '%s': %s" % (dp, e.strerror or e))
+                continue
+            try:
+                try:
+                    ddfd, dname, shown = _tt_follow_outside(ddfd, dname, shown)
+                except OSError as e:
+                    errs.append("cp: cannot create '%s': %s" % (shown, e.strerror or e))
+                    continue
+                _tt_refuse_link(_tt_lstat(ddfd, dname), shown, 'changed')
+                follow = not below and not (o['recursive'] or o['no_deref'])
+                # a file from the TAK folder with a second hard link is not given out
+                errs += _tt_copy(sdfd, sname, sp, ddfd, dname, shown,
+                                 dict(o, src_below=below), follow)
+            finally:
+                os.close(ddfd)
+        finally:
+            os.close(sdfd)
+    return errs
+
+
+def _tt_install_one(sp, dp, o, uid, gid, many):
+    below = bool(_tak_tree_parts(sp))
+    sdfd, sname = _tt_parent(sp)
+    try:
+        if below:
+            _tt_refuse_link(_tt_lstat(sdfd, sname), sp, 'copied')
+        sfd = os.open(sname, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
+                      | (os.O_NOFOLLOW if below else 0), dir_fd=sdfd)
+    finally:
+        os.close(sdfd)
+    try:
+        sst = os.fstat(sfd)
+        if not stat.S_ISREG(sst.st_mode):
+            raise OSError(errno.EINVAL, 'not a regular file')
+        if below:
+            _tak_tree_refuse_hardlink(sst, sp, 'copied')
+        ddfd, dname, shown = _tt_target(dp, sname, False, many)
+        try:
+            dst = _tt_lstat(ddfd, dname)
+            if _tt_inside(shown):
+                _tt_refuse_link(dst, shown, 'changed')    # elsewhere: replaced, as install does
+            if dst is not None and stat.S_ISDIR(dst.st_mode):
+                raise OSError(errno.EISDIR, 'Is a directory')
+            # a new file under a name nobody can know, then one rename onto the name
+            tmp = '.%s.tmp-%s' % (dname[:60], os.urandom(8).hex())
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, 0o600, dir_fd=ddfd)
+            try:
+                try:
+                    _tt_copy_data(sfd, fd)
+                    if uid != -1 or gid != -1:
+                        os.fchown(fd, uid, gid)
+                    os.fchmod(fd, 0o755 if o['mode'] is None else o['mode'])
+                finally:
+                    os.close(fd)
+                os.rename(tmp, dname, src_dir_fd=ddfd, dst_dir_fd=ddfd)
+            except BaseException:
+                try:
+                    os.unlink(tmp, dir_fd=ddfd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(ddfd)
+    finally:
+        os.close(sfd)
+
+
+def _tt_do_install(ops, o):
+    dp = ops[-1][0]
+    uid = gid = -1
+    try:
+        if o['owner'] is not None:
+            uid = int(o['owner']) if o['owner'].isdigit() else pwd.getpwnam(o['owner']).pw_uid
+        if o['group'] is not None:
+            gid = int(o['group']) if o['group'].isdigit() else grp.getgrnam(o['group']).gr_gid
+    except KeyError:
+        return ['install: invalid user or group: %s:%s' % (o['owner'] or '', o['group'] or '')]
+    errs = []
+    for sp, _ in ops[:-1]:
+        try:
+            parent = os.path.dirname(dp)
+            if o['make_parents'] and _tak_tree_parts(parent):
+                _tt_mkdirs(parent)
+            _tt_install_one(sp, dp, o, uid, gid, len(ops) > 2)
+        except OSError as e:
+            errs.append("install: cannot install '%s' to '%s': %s" % (sp, dp, e.strerror or e))
+    return errs
+
+
+def _tt_move_across(sdfd, sname, sp, ddfd, dname, shown, o):
+    """A move to a different filesystem: a full copy under a name nobody can know,
+    one rename onto the name, then the source is removed."""
+    tmp = '.%s.mv-%s' % (dname[:60], os.urandom(8).hex())
+    errs = _tt_copy(sdfd, sname, sp, ddfd, tmp, shown, o)
+    if not errs:
+        try:
+            os.rename(tmp, dname, src_dir_fd=ddfd, dst_dir_fd=ddfd)
+        except OSError as e:
+            errs.append("mv: cannot move '%s' to '%s': %s" % (sp, shown, e.strerror or e))
+    if errs:
+        _tt_remove(ddfd, tmp, shown, True, 'mv')
+        return errs
+    return _tt_remove(sdfd, sname, sp, True, 'mv')
+
+
+def _tt_do_mv(ops, o):
+    errs = []
+    dp = ops[-1][0]
+    full = dict(o, recursive=True, keep=set(_TT_KEEP_ALL), no_clobber=False)
+    for sp, _ in ops[:-1]:
+        try:
+            sdfd, sname = _tt_parent(sp)
+            try:
+                sst = os.stat(sname, dir_fd=sdfd, follow_symlinks=False)
+                if _tak_tree_parts(sp):
+                    _tt_refuse_link(sst, sp, 'moved')
+                ddfd, dname, shown = _tt_target(dp, sname, o['no_dir'], len(ops) > 2)
+                try:
+                    dst = _tt_lstat(ddfd, dname)
+                    if _tt_inside(dp):
+                        _tt_refuse_link(dst, shown, 'changed')
+                    if dst is not None and o['no_clobber']:
+                        continue
+                    try:
+                        os.rename(sname, dname, src_dir_fd=sdfd, dst_dir_fd=ddfd)
+                    except OSError as e:
+                        if e.errno != errno.EXDEV:
+                            raise
+                        errs += _tt_move_across(sdfd, sname, sp, ddfd, dname, shown, full)
+                finally:
+                    os.close(ddfd)
+            finally:
+                os.close(sdfd)
+        except OSError as e:
+            errs.append("mv: cannot move '%s' to '%s': %s" % (sp, dp, e.strerror or e))
+    return errs
+
+
+def _tak_tree_file_step(base, argv, cwd):
+    """Do a cp, mv, rm, mkdir, rmdir or install that names the TAK folder or a path
+    below it. Returns the exec response, or None when the command is not such a one
+    (the caller then runs the tool as it is): cp and install when the name copied to
+    is there, the other tools when one of the names is.
+
+    Each link is looked for before the first change, so a refused command changes
+    nothing. The steps open each name again without following a link, so a name that
+    changes after the look is not followed."""
+    if any(not isinstance(a, str) for a in argv[1:]):
+        return None
+    base_cwd = cwd if (cwd and isinstance(cwd, str) and cwd.startswith('/')) else '/'
+    o, names, odd = _tt_args(base, argv)
+    ops = [_tt_resolve(base, a, base_cwd) for a in names]
+    if base in ('cp', 'install', 'mv'):
+        if base == 'mv':
+            mine = any(inside for _, inside in ops)
+        else:
+            # ops #2610: also when only a name that is copied FROM is below the folder
+            mine = bool(ops) and (ops[-1][1]
+                                  or any(_tak_tree_parts(p) for p, _ in ops[:-1]))
+        if mine and len(ops) < 2 and odd is None:
+            raise Denied(f'{base}: 2 names are needed for a path below {TAK_TREE_ROOT}')
+    else:
+        mine = any(_tak_tree_parts(p) for p, _ in ops)
+    if not mine:
+        return None
+    if odd is not None:
+        raise Denied(f'{base}: option not allowed for a path below {TAK_TREE_ROOT}: {odd}')
+    last = len(ops) - 1
+    for i, (p, _) in enumerate(ops):
+        if not _tak_tree_parts(p):
+            continue
+        if base in ('cp', 'install'):
+            word = 'changed' if i == last else 'copied'
+        elif base == 'mv':
+            word = 'changed' if i == last else 'moved'
+        elif base == 'mkdir':
+            word = 'used'
+        else:
+            word = None             # rm, rmdir: the name itself goes, it is not followed
+        _tt_probe(p, word)
+    if base == 'cp':
+        o = dict(o, dots=[a == '.' or a.rstrip('/').endswith('/.') for a in names])
+    errs = {'cp': _tt_do_cp, 'mv': _tt_do_mv, 'rm': _tt_do_rm, 'mkdir': _tt_do_mkdir,
+            'rmdir': _tt_do_rmdir, 'install': _tt_do_install}[base](ops, o)
+    text = ''.join(e + '\n' for e in errs).encode('utf-8', 'replace')
+    return {'ok': True, 'returncode': 1 if errs else 0, 'stdout_b64': '',
+            'stderr_b64': base64.b64encode(text).decode('ascii')}
+
+
+# ---------------------------------------------------------------------------
+# ops #2610: cat, sed, touch and ln -s on a name below the TAK Server folder.
+# Each one opens the folder of the name without following a link, then works on
+# that opened folder or on the opened file. A command with no name below the
+# folder is not handled (the caller runs the tool as before).
+#   - cat, sed: a link at the file name is refused (the file it points at is not
+#     read and not changed)
+#   - sed -i: the result goes to a new file in the opened folder, then one rename
+#   - touch: a link at the name is refused; a new file is made only where no name is
+#   - ln -s: the link is made in the opened folder; a link to a folder at the link
+#     name is not entered
+# ---------------------------------------------------------------------------
+def _tt_resp(rc, out=b'', err=b''):
+    return {'ok': True, 'returncode': rc,
+            'stdout_b64': base64.b64encode(out).decode('ascii'),
+            'stderr_b64': base64.b64encode(err).decode('ascii')}
+
+
+def _tt_base_cwd(cwd):
+    return cwd if (cwd and isinstance(cwd, str) and cwd.startswith('/')) else '/'
+
+
+def _tak_tree_cat(argv, cwd, input_bytes, timeout, env):
+    ops = dict(_tak_tree_operands('cat', argv, cwd))
+    if not ops:
+        return None
+    base_cwd = _tt_base_cwd(cwd)
+    flags, data, errs, plain = [], [], [], False
+    for i, a in enumerate(argv[1:], 1):
+        if a.startswith('-') and not plain:
+            if a == '--':
+                plain = True
+            else:
+                flags.append(a)
+            continue
+        try:
+            if i in ops:
+                fd = _tak_tree_open_read(ops[i])
+            else:
+                fd = os.open(a if a.startswith('/') else os.path.join(base_cwd, a),
+                             os.O_RDONLY | os.O_CLOEXEC)
+            with os.fdopen(fd, 'rb') as f:
+                data.append(f.read())
+        except OSError as e:
+            errs.append('cat: %s: %s\n' % (a, e.strerror or e))
+    rc, out, err = 0, b''.join(data), b''
+    if flags:                   # -n, -A ...: the tool does it, on the bytes read above
+        proc = subprocess.run([argv[0]] + flags, input=out, capture_output=True,
+                              timeout=timeout, env=env)
+        rc, out, err = proc.returncode, proc.stdout or b'', proc.stderr or b''
+    err += ''.join(errs).encode('utf-8', 'replace')
+    return _tt_resp(rc or (1 if errs else 0), out, err)
+
+
+_TT_SED_LONG = ('--quiet', '--silent', '--regexp-extended', '--separate', '--null-data',
+                '--unbuffered')
+
+
+def _tt_sed_args(argv):
+    """Split a sed argv into (in_place, keep, script_files, names, odd).
+    keep: the options and the script words to pass on (no -i, no file name).
+    odd: the first option this code does not do (a backup suffix for -i,
+    --follow-symlinks, an option that is not known), or None."""
+    keep, script_files, names, odd = [], [], [], None
+    in_place = has_script = plain = False
+    args = list(argv[1:])
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if plain or not a.startswith('-') or a == '-':
+            names.append(a)
+            continue
+        if a == '--':
+            plain = True
+            continue
+        if a.startswith('--'):
+            key, eq, val = a.partition('=')
+            if key in _TT_SED_LONG and not eq:
+                keep.append(a)
+            elif key == '--in-place' and not eq:
+                in_place = True
+            elif key in ('--expression', '--file'):
+                if not eq:
+                    if i >= len(args):
+                        odd = odd or a
+                        continue
+                    val = args[i]
+                    i += 1
+                has_script = True
+                if key == '--file':
+                    script_files.append(val)
+                keep += ['-f' if key == '--file' else '-e', val]
+            else:
+                odd = odd or a
+            continue
+        body = a[1:]
+        j = 0
+        while j < len(body):
+            c = body[j]
+            j += 1
+            if c in 'nErsuz':
+                keep.append('-' + c)
+            elif c == 'i' and j == len(body):
+                in_place = True
+            elif c in 'ef':
+                val = body[j:]
+                j = len(body)
+                if not val:
+                    if i >= len(args):
+                        odd = odd or a
+                        break
+                    val = args[i]
+                    i += 1
+                has_script = True
+                if c == 'f':
+                    script_files.append(val)
+                keep += ['-' + c, val]
+            else:                               # -i<suffix> (a backup file), not known
+                odd = odd or a
+                break
+    if not has_script and names:
+        keep += ['-e', names.pop(0)]
+    return in_place, keep, script_files, names, odd
+
+
+def _tak_tree_sed(argv, cwd, input_bytes, timeout, env):
+    """sed on a file below the TAK folder. The file is opened without following a link
+    and sed gets that open file. With -i the result is written by _tak_tree_replace
+    (new file in the opened folder, owner, mode and SELinux label kept, one rename).
+    Each file is opened before the first change, so a refused command changes nothing."""
+    if any(not isinstance(a, str) for a in argv[1:]):
+        return None
+    base_cwd = _tt_base_cwd(cwd)
+    in_place, keep, script_files, names, odd = _tt_sed_args(argv)
+    for f in script_files:
+        # root would run the commands of a file that the TAK account can write
+        if f not in ('-', '/dev/stdin') and _tt_resolve('sed', f, base_cwd)[1]:
+            raise Denied(f'sed: a script file below {TAK_TREE_ROOT} is not allowed: {f}')
+    ops = [(a, _tt_resolve('sed', a, base_cwd)[0]) for a in names]
+    below = [bool(_tak_tree_parts(p)) for _, p in ops]
+    if not any(below):
+        return None
+    if odd is not None:
+        raise Denied(f'sed: option not allowed for a path below {TAK_TREE_ROOT}: {odd}')
+    word = 'changed' if in_place else 'read'
+    fds, errs = {}, []
+    rc, out, err = 0, b'', b''
+    try:
+        for i, (a, p) in enumerate(ops):
+            if below[i]:
+                try:
+                    fds[i] = _tak_tree_open_read(p, word)
+                except OSError as e:
+                    errs.append("sed: can't read %s: %s\n" % (a, e.strerror or e))
+        if not in_place:
+            files, back = [], []
+            for i, (a, _) in enumerate(ops):
+                if not below[i]:
+                    files.append(a)
+                elif i in fds:
+                    files.append('/dev/fd/%d' % fds[i])
+                    back.append((files[-1], a))
+            if files:
+                proc = subprocess.run([argv[0]] + keep + ['--'] + files, input=input_bytes,
+                                      capture_output=True, timeout=timeout, cwd=cwd, env=env,
+                                      pass_fds=tuple(fds.values()))
+                rc, out, err = proc.returncode, proc.stdout or b'', proc.stderr or b''
+                for anchored, a in sorted(back, key=lambda t: -len(t[0])):
+                    pat = re.compile(re.escape(anchored.encode()) + rb'(?![0-9])')
+                    out, err = pat.sub(a.encode(), out), pat.sub(a.encode(), err)
+        else:
+            for i, (a, p) in enumerate(ops):
+                if i not in fds:
+                    continue
+                anchored = '/dev/fd/%d' % fds[i]
+                proc = subprocess.run([argv[0]] + keep + ['--', anchored], input=input_bytes,
+                                      capture_output=True, timeout=timeout, cwd=cwd, env=env,
+                                      pass_fds=(fds[i],))
+                err += (proc.stderr or b'').replace(anchored.encode(), a.encode())
+                if proc.returncode != 0:
+                    rc = rc or proc.returncode          # this file is left as it is
+                    continue
+                try:
+                    _tak_tree_replace(p, proc.stdout or b'')
+                except OSError as e:
+                    errs.append("sed: couldn't write %s: %s\n" % (a, e.strerror or e))
+            rest = [a for i, (a, _) in enumerate(ops) if not below[i]]
+            if rest:                                    # files that are not in the TAK folder
+                proc = subprocess.run([argv[0], '-i'] + keep + ['--'] + rest,
+                                      input=input_bytes, capture_output=True, timeout=timeout,
+                                      cwd=cwd, env=env)
+                rc = rc or proc.returncode
+                err += proc.stderr or b''
+    finally:
+        for f in fds.values():
+            os.close(f)
+    if errs:
+        err += ''.join(errs).encode('utf-8', 'replace')
+        rc = rc or 2
+    return _tt_resp(rc, out, err)
+
+
+def _tt_touch_one(p, no_create, only):
+    dfd, name = _tak_tree_open_parent(p)
+    try:
+        st = _tt_lstat(dfd, name)
+        _tt_refuse_link(st, p, 'changed')
+        if st is None:
+            if no_create:
+                return
+            try:
+                os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                                 | os.O_CLOEXEC, 0o666, dir_fd=dfd))
+                return
+            except FileExistsError:                 # a name came in between: look again
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                _tt_refuse_link(st, p, 'changed')
+        _tak_tree_refuse_hardlink(st, p)
+        if only is None:
+            os.utime(name, dir_fd=dfd, follow_symlinks=False)
+        else:
+            now = time.time_ns()
+            os.utime(name, ns=(now if only == 'a' else st.st_atime_ns,
+                               now if only == 'm' else st.st_mtime_ns),
+                     dir_fd=dfd, follow_symlinks=False)
+    finally:
+        os.close(dfd)
+
+
+def _tak_tree_touch(argv, cwd, input_bytes, timeout, env):
+    ops = dict(_tak_tree_operands('touch', argv, cwd))
+    if not ops:
+        return None
+    flags, rest, errs, plain = [], [], [], False
+    for i, a in enumerate(argv[1:], 1):
+        if a.startswith('-') and not plain:
+            if a == '--':
+                plain = True
+            else:
+                flags.append(a)
+        elif i not in ops:
+            rest.append(a)
+    no_create = '-c' in flags or '--no-create' in flags
+    only = None
+    if ('-a' in flags) != ('-m' in flags):
+        only = 'a' if '-a' in flags else 'm'
+    for i, a in enumerate(argv[1:], 1):
+        if i in ops:
+            try:
+                _tt_touch_one(ops[i], no_create, only)
+            except OSError as e:
+                errs.append("touch: cannot touch '%s': %s\n" % (a, e.strerror or e))
+    rc, err = 0, b''
+    if rest:                                        # names that are not in the TAK folder
+        proc = subprocess.run([argv[0]] + flags + ['--'] + rest, capture_output=True,
+                              timeout=timeout, cwd=cwd, env=env)
+        rc, err = proc.returncode, proc.stderr or b''
+    err += ''.join(errs).encode('utf-8', 'replace')
+    return _tt_resp(rc or (1 if errs else 0), b'', err)
+
+
+_TT_LN_LONG = {'--symbolic': 's', '--force': 'f', '--no-dereference': 'n',
+               '--no-target-directory': 'T'}
+
+
+def _tak_tree_ln(argv, cwd, input_bytes, timeout, env):
+    """`ln -s TARGET NAME` with NAME below the TAK folder. The TAK folder name itself
+    (`ln -sfn <bundle> /opt/tak`) is not handled: that name is in a folder of root."""
+    if any(not isinstance(a, str) for a in argv[1:]):
+        return None
+    base_cwd = _tt_base_cwd(cwd)
+    known = _COREUTIL_FLAGS.get('ln') or set()
+    flags, names, odd, plain = set(), [], None, False
+    for a in argv[1:]:
+        if a.startswith('-') and a != '-' and not plain:
+            if a == '--':
+                plain = True
+            elif a not in known:
+                odd = odd or a
+                # -t DIR, --target-directory=DIR, --suffix=...: a folder can be in the word
+                val = a.partition('=')[2] if a.startswith('--') else a[2:]
+                if val and _tt_resolve('ln', val, base_cwd)[1]:
+                    raise Denied(f'ln: option not allowed for a path below {TAK_TREE_ROOT}: {a}')
+            elif a.startswith('--'):
+                flags.add(_TT_LN_LONG[a])
+            else:
+                flags.update(a[1:])
+            continue
+        names.append(a)
+    if not names:
+        return None
+    where = [_tt_resolve('ln', a, base_cwd) for a in names]
+    if len(names) == 1:                             # `ln -s TARGET`: the link goes in cwd
+        lp = _tak_tree_norm(os.path.join(base_cwd, os.path.basename(names[0].rstrip('/'))))
+    else:
+        lp = where[-1][0]
+    mine = bool(_tak_tree_parts(lp))
+    if 's' not in flags and (mine or any(_tak_tree_parts(p) for p, _ in where[:-1])):
+        raise Denied(f'ln: only a symbolic link (-s) is made for a path below {TAK_TREE_ROOT}')
+    if odd is not None and (mine or any(inside for _, inside in where)):
+        raise Denied(f'ln: option not allowed for a path below {TAK_TREE_ROOT}: {odd}')
+    if not mine:
+        return None
+    if len(names) != 2:
+        raise Denied(f'ln: 2 names are needed for a path below {TAK_TREE_ROOT}')
+    target, shown = names[0], lp
+    dfd, name = _tak_tree_open_parent(lp)
+    try:
+        try:
+            st = _tt_lstat(dfd, name)
+            if st is not None and 'T' not in flags:
+                if stat.S_ISDIR(st.st_mode):        # the link goes into this folder
+                    nfd = _tt_open_dir_at(dfd, name, lp)
+                    os.close(dfd)
+                    dfd = nfd
+                    name = os.path.basename(target.rstrip('/'))
+                    if not name:
+                        raise OSError(errno.EINVAL, 'no name for the link')
+                    shown = lp + '/' + name
+                    st = _tt_lstat(dfd, name)
+                elif stat.S_ISLNK(st.st_mode) and 'n' not in flags:
+                    try:
+                        to_dir = stat.S_ISDIR(os.stat(name, dir_fd=dfd).st_mode)
+                    except OSError:
+                        to_dir = False
+                    if to_dir:                      # ln would go into the folder it points at
+                        raise Denied(f'ln: {lp} is a symbolic link; not used')
+            if st is not None and stat.S_ISDIR(st.st_mode):
+                return _tt_resp(1, b'', ("ln: '%s': cannot overwrite directory\n"
+                                         % shown).encode('utf-8', 'replace'))
+            if st is None:
+                os.symlink(target, name, dir_fd=dfd)
+            elif 'f' not in flags:
+                raise FileExistsError(errno.EEXIST, 'File exists')
+            else:
+                tmp = '.%s.tmp-%s' % (name[:60], os.urandom(8).hex())
+                os.symlink(target, tmp, dir_fd=dfd)
+                try:
+                    os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                except BaseException:
+                    try:
+                        os.unlink(tmp, dir_fd=dfd)
+                    except OSError:
+                        pass
+                    raise
+        except OSError as e:
+            return _tt_resp(1, b'', ("ln: failed to create symbolic link '%s': %s\n"
+                                     % (shown, e.strerror or e)).encode('utf-8', 'replace'))
+    finally:
+        os.close(dfd)
+    out = ("'%s' -> '%s'\n" % (shown, target)).encode('utf-8', 'replace') if 'v' in flags else b''
+    return _tt_resp(0, out, b'')
+
+
+def _tak_tree_exec(argv, cwd, input_bytes, timeout, env):
+    """Run a chown, chmod or tee that names a path below TAK_TREE_ROOT so that no
+    name there is resolved through a link. Returns the exec response, or None when
+    this argv is not such a command (the caller then runs it as it is).
+
+    chown: the operand becomes <opened parent folder>/<last name> and -h is added,
+           so the last name is never followed and the names before it cannot change.
+    chmod: the operand is opened without following a link and passed as that open
+           file; a link is refused (chmod has no option for links on every version).
+    tee:   done here with the same write as the `write` op.
+    cp, mv, rm, mkdir, rmdir, install (ops #2605): done here by _tak_tree_file_step,
+           on opened folders; a link at a name it would use is refused.
+    cat, sed, touch, ln -s (ops #2610): done by _tak_tree_cat, _tak_tree_sed,
+           _tak_tree_touch and _tak_tree_ln; a link at the name is refused.
+    An operand that is missing gets the tool's own message and exit status 1."""
+    base = os.path.basename(str(argv[0]))
+    if base in _TAK_TREE_FILE_TOOLS:
+        return _tak_tree_file_step(base, argv, cwd)
+    more = {'cat': _tak_tree_cat, 'sed': _tak_tree_sed, 'touch': _tak_tree_touch,
+            'ln': _tak_tree_ln}.get(base)
+    if more is not None:
+        return more(argv, cwd, input_bytes, timeout, env)
+    if base not in ('chown', 'chmod', 'tee'):
+        return None
+    ops = _tak_tree_operands(base, argv, cwd)
+    if not ops:
+        return None
+    if base == 'tee':
+        append = any(a in ('-a', '--append') for a in argv[1:])
+        data = input_bytes or b''
+        mine = dict(ops)
+        errs = []
+        for i, a in enumerate(argv[1:], 1):
+            if a.startswith('-'):
+                continue
+            try:
+                if i in mine:
+                    _tak_tree_write(mine[i], data, append=append)
+                else:
+                    with open(a if a.startswith('/') or not cwd else os.path.join(cwd, a),
+                              'ab' if append else 'wb') as f:
+                        f.write(data)
+            except OSError as e:
+                errs.append('tee: %s: %s\n' % (a, e.strerror or e))
+        return {'ok': True, 'returncode': 1 if errs else 0,
+                'stdout_b64': base64.b64encode(data).decode(),
+                'stderr_b64': base64.b64encode(''.join(errs).encode()).decode()}
+    use_proc = os.path.isdir(_PROC_FD_DIR)
+    new = list(argv)
+    fds, back, errs, drop = [], [], [], set()
+    try:
+        for i, p in ops:
+            try:
+                dfd, name = _tak_tree_open_parent(p)
+            except OSError as e:
+                errs.append("%s: cannot access '%s': %s\n" % (base, p, e.strerror or e))
+                drop.add(i)
+                continue
+            keep = None
+            try:
+                try:
+                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                except OSError as e:
+                    errs.append("%s: cannot access '%s': %s\n" % (base, p, e.strerror or e))
+                    drop.add(i)
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    raise Denied(f'{base}: {p} is a symbolic link; not changed')
+                _tak_tree_refuse_hardlink(st, p)
+                if not use_proc:
+                    new[i] = p                       # checked above; -h below for chown
+                elif base == 'chown':
+                    keep, dfd = dfd, None
+                    new[i] = '%s/%d/%s' % (_PROC_FD_DIR, keep, name)
+                else:
+                    keep = os.open(name, getattr(os, 'O_PATH', os.O_RDONLY) | os.O_NOFOLLOW
+                                   | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+                    st2 = os.fstat(keep)
+                    if stat.S_ISLNK(st2.st_mode):
+                        raise Denied(f'{base}: {p} is a symbolic link; not changed')
+                    _tak_tree_refuse_hardlink(st2, p)
+                    new[i] = '%s/%d' % (_PROC_FD_DIR, keep)
+                if keep is not None:
+                    fds.append(keep)
+                    back.append((new[i], p))
+                    keep = None
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.EMLINK):
+                    raise Denied(f'{base}: {p} is a symbolic link; not changed') from None
+                errs.append("%s: cannot access '%s': %s\n" % (base, p, e.strerror or e))
+                drop.add(i)
+            finally:
+                for f in (dfd, keep):
+                    if f is not None:
+                        os.close(f)
+        new = [a for i, a in enumerate(new) if i not in drop]
+        if base == 'chown' and not any(a in ('-h', '--no-dereference') for a in new[1:]):
+            new.insert(1, '-h')
+        # the mode/owner word plus one path at least, or there is nothing left to run
+        left = [a for a in new[1:] if not a.startswith('-')]
+        if len(left) >= 2:
+            proc = subprocess.run(new, input=input_bytes, capture_output=True, timeout=timeout,
+                                  cwd=cwd, env=env, pass_fds=tuple(fds))
+            rc, out, err = proc.returncode, proc.stdout or b'', proc.stderr or b''
+        else:
+            rc, out, err = 0, b'', b''
+    finally:
+        for f in fds:
+            os.close(f)
+    # the caller reads the names it sent, not the open-file names
+    for anchored, p in sorted(back, key=lambda t: -len(t[0])):
+        pat = re.compile(re.escape(anchored.encode()) + rb'(?![0-9])')
+        out, err = pat.sub(p.encode(), out), pat.sub(p.encode(), err)
+    if errs:
+        if not any(a in ('-f', '--silent', '--quiet') for a in argv[1:]):
+            err += ''.join(errs).encode()
+        rc = rc or 1
+    return {'ok': True, 'returncode': rc,
+            'stdout_b64': base64.b64encode(out).decode(),
+            'stderr_b64': base64.b64encode(err).decode()}
+
+
 def _do_write(req):
     # Decision made in _dispatch; here only normalize (reject NUL/traversal) so
     # permissive mode can still execute an off-allowlist write (console is root).
@@ -4628,6 +6247,18 @@ def _do_write(req):
     content = base64.b64decode(req.get('content_b64') or '')
     mode = req.get('mode', 'w')
     append = mode in ('a', 'ab')
+    if path == MONGOD_CONF_PATH:      # ops #2636: always root:root 644, temp file + rename, no link followed
+        if append:
+            raise Denied('mongod.conf: write (not append) only')
+        _mongod_conf_write(content)
+        return {'ok': True}
+    # ops #2545 (both modes): a path below the TAK Server folder is written without
+    # resolving any name there through a link.
+    tak_path = _tak_tree_norm(path)
+    if _tak_tree_parts(tak_path):
+        _tak_tree_write(tak_path, content, append=append, perm=req.get('perm'),
+                        atomic=req.get('atomic') is True)
+        return {'ok': True}
     # ops #666: `atomic` is the console asking for temp file + rename (scripts a running
     # process may be reading). Full-file writes only; append stays in place. Opt-in per
     # request because a rename breaks a single-file bind mount into a container and a log
@@ -4653,8 +6284,15 @@ def _do_write(req):
 def _do_read(req):
     path = _abs(req.get('path'))   # decision in _dispatch; normalize only here
     try:
-        with open(path, 'rb') as f:
-            data = f.read(MAX_MSG)
+        # ops #2610 (both modes): a path below the TAK Server folder is read without
+        # resolving any name there through a link.
+        tak_path = _tak_tree_norm(path)
+        if _tak_tree_parts(tak_path):
+            with os.fdopen(_tak_tree_open_read(tak_path), 'rb') as f:
+                data = f.read(MAX_MSG)
+        else:
+            with open(path, 'rb') as f:
+                data = f.read(MAX_MSG)
     except FileNotFoundError:
         # An allowlisted path that simply doesn't exist is a MISS, not a broker
         # ERROR — poll-before-exists reads (e.g. the kernel-patch log before any
@@ -7006,6 +8644,38 @@ def _do_caddy_reload(req):
     except OSError as e:
         return {'ok': False, 'error': f'caddy reload could not be run: {e}'}
     out = ((r.stdout or '') + (r.stderr or '')).strip()[-600:]
+    return {'ok': r.returncode == 0, 'rc': r.returncode,
+            **({} if r.returncode == 0 else {'error': out or f'rc={r.returncode}'})}
+
+
+# ops #2412: the kernel TLS module (`tls`, CVE-2026-145930 "Dirty Wrap") loads by itself on Ubuntu
+# 22.04 at the first TLS client call, so it is already loaded when Hardened writes the modprobe
+# file, and the file only stops later loads. This op takes it out of the running kernel. FIXED:
+# the argv is exactly `modprobe -r tls`. The request carries no module name, no flag, no path and
+# no text, so a hacked console cannot unload any other module. modprobe is the root-owned one, run
+# with the trusted PATH and a clean environment. It fails (and nothing else happens) when the module
+# is in use; the console then asks for a restart.
+UNLOAD_TLS_ARGV_TAIL = ('-r', 'tls')
+
+
+def _check_unload_tls(req):
+    if set(req) - {'op'}:
+        raise Denied('unload_tls: takes no fields')
+
+
+def _do_unload_tls(req):
+    modprobe = _sudoers_safe_binaries('modprobe')
+    if not modprobe:
+        return {'ok': False, 'error': 'no root-owned modprobe on this server'}
+    argv = [modprobe[0], *UNLOAD_TLS_ARGV_TAIL]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30, cwd='/',
+                           env={'PATH': BROKER_TRUSTED_PATH, 'LANG': 'C'})
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'error': 'modprobe -r tls did not return in 30s'}
+    except OSError as e:
+        return {'ok': False, 'error': f'modprobe -r tls could not be run: {e}'}
+    out = ((r.stdout or '') + (r.stderr or '')).strip()[-300:]
     return {'ok': r.returncode == 0, 'rc': r.returncode,
             **({} if r.returncode == 0 else {'error': out or f'rc={r.returncode}'})}
 
@@ -10677,12 +12347,16 @@ def _evaluate(req):
             _check_gd_remove(req)           # ops #645 W2 part 2b
         elif op == 'caddy_reload':
             _check_caddy_reload(req)        # ops #814
+        elif op == 'unload_tls':
+            _check_unload_tls(req)          # ops #2412
         elif op == 'wazuh_agent':
             _check_wazuh_agent(req)         # ops #1421
         elif op == 'wazuh_server':
             _check_wazuh_server(req)        # ops #1421 phase 2a
         elif op == 'access_harden':
             _check_access_harden(req)       # ops #1103 wave 2
+        elif op == 'custom_module':
+            _check_custom_module(req)       # Marketplace custom modules
         else:
             return ('DENY', f'unknown op: {op}')
         return ('ALLOW', '')
@@ -10796,7 +12470,7 @@ def _dispatch(req, peer):
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'access_harden', 'wazuh_agent', 'wazuh_server'):
+              'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls', 'custom_module'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
             summary = req.get('container', '')
@@ -10832,6 +12506,8 @@ def _dispatch(req, peer):
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]}"
         elif op == 'caddy_reload':
             summary = CADDY_RELOAD_FILE
+        elif op == 'unload_tls':
+            summary = 'modprobe -r tls'
         elif op == 'wazuh_agent':
             # never the password, the certificate text or any file text (ops #1421 C3)
             summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]}"
@@ -10841,6 +12517,9 @@ def _dispatch(req, peer):
             summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]} addresses={_n}"
         elif op == 'access_harden':
             summary = f"action={req.get('action')}"
+        elif op == 'custom_module':
+            # fields only, never file text (there is none)
+            summary = f"action={str(req.get('action'))[:20]} id={str(req.get('id'))[:20]}"
         else:
             summary = _summary(req)
         if verdict == 'DENY':
@@ -10889,12 +12568,16 @@ def _dispatch(req, peer):
             return _do_gd_remove(req)
         if op == 'caddy_reload':
             return _do_caddy_reload(req)
+        if op == 'unload_tls':
+            return _do_unload_tls(req)
         if op == 'wazuh_agent':
             return _do_wazuh_agent(req)
         if op == 'wazuh_server':
             return _do_wazuh_server(req)
         if op == 'access_harden':
             return _do_access_harden(req)
+        if op == 'custom_module':
+            return _do_custom_module(req)
         return _do_pgminer_scan(req)
     if op == 'etl':
         # The console reaches the same verb on the main socket (status, uninstall
@@ -11323,6 +13006,630 @@ def _do_meshrelay_account(req):
         return {'ok': False, 'code': 'ERROR', 'error': problem}
     pw = pwd.getpwnam(MESHRELAY_USER)
     return {'ok': True, 'created': created, 'uid': pw.pw_uid, 'gid': pw.pw_gid}
+
+
+# ── Custom modules (Marketplace → Custom modules) ─────────────────────────────
+# A module the operator installs from their own private GitHub repository. Root never runs
+# the module's code: each module has its own system user (infratak-mod-<id>: no login shell,
+# no group but its own), install.sh runs as that user in a sandboxed transient unit, and the
+# module's service runs as that user from a unit THIS file writes from validated fields. The
+# console never sends unit text, Caddy text or a script for root. The Caddy route is part of
+# the console's generated Caddyfile (modules/custom_modules.caddy_lines). One op, fixed
+# actions, each a small job:
+#   create_user  the account and /opt/infratak-mod-<id>/{src,data}
+#   install      unpack the console's download (git archive of the pinned commit, no .git)
+#                as the module user, then run install.sh as the module user; on failure the
+#                previous src/ comes back
+#   write_unit   /etc/systemd/system/infratak-mod-<id>.service, then (re)start it and check
+#                that it listens on 127.0.0.1 only
+#   service      start / stop / restart / status of that unit only
+#   remove       stop and delete the unit, the folder and the account
+# Every check here repeats modules/custom_modules.py (tests keep them in step).
+CMOD_USER_PREFIX = 'infratak-mod-'
+CMOD_ROOT = '/opt'
+CMOD_UNIT_DIR = '/etc/systemd/system'
+CMOD_LOG_DIR = '/var/log'
+CMOD_INSTALL_TIMEOUT = 1800                    # seconds; install.sh is killed after this
+CMOD_SETTLE_CHECKS = 3                         # listener checks (1 s apart) after the port is up
+_CMOD_ID_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,18}')
+_CMOD_REL_RE = re.compile(r'[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}')
+_CMOD_ARG_RE = re.compile(r'[A-Za-z0-9@+=:,./_-]{1,200}')
+_CMOD_ENV_KEY_RE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
+_CMOD_ENV_VALUE_RE = re.compile(r'[A-Za-z0-9@+=:,./_-]{0,200}')
+_CMOD_ENV_DENY_PREFIXES = ('INFRATAK_', 'LD_', 'SYSTEMD_')
+_CMOD_ENV_DENY = frozenset({'HOME', 'USER', 'LOGNAME', 'SHELL', 'PATH', 'NOTIFY_SOCKET'})
+_CMOD_PORT_MIN, _CMOD_PORT_MAX = 1025, 65535
+# Ports a module may never take, whatever the console says: SSH/HTTP(S), Caddy's admin API
+# and the loopback services of infra-TAK and the stacks it deploys.
+_CMOD_RESERVED_PORTS = frozenset((
+    2019, 3000, 5001, 5080, 5432, 6432, 8080, 8089, 8443, 8444, 8446, 8888, 9000, 9001,
+    9090, 9100, 9443, 9896, 9897, 9898, 9996, 9997, 9998, 9999, 1880, 18888))
+_CMOD_ACTIONS = {
+    'create_user': (set(), set()),
+    'install': ({'install', 'install_args', 'private_lan'}, set()),
+    'write_unit': ({'exec', 'env', 'port', 'private_lan'}, set()),
+    'service': ({'verb'}, set()),
+    'remove': (set(), set()),
+}
+_CMOD_VERBS = ('start', 'stop', 'restart', 'status')
+# Paths a module never sees, on top of ProtectHome= and the private /opt: the edge's
+# config and keys, the console's state, the broker's audit log, certificates, backups.
+_CMOD_HIDDEN = ('/etc/caddy', '/var/lib/caddy', '/var/lib/takwerx-console', '/var/log/takwerx-broker',
+                '/etc/letsencrypt', '/var/lib/infratak-backups', '/etc/takwerx', '/root')
+# Outbound addresses a module never reaches: the cloud metadata services (they hand out
+# instance credentials on a VPS) and the rest of link-local. 169.254.169.254 serves AWS, GCP,
+# Azure IMDS, DigitalOcean and others; fd00:ec2::254 is AWS's IPv6 one; 168.63.129.16 is
+# Azure's WireServer (a public address, so no range below covers it); 100.100.100.200 is
+# Alibaba's (inside 100.64/10, so private_lan=true would open it). The private LAN ranges
+# too, unless the manifest asked for them (the operator saw that before install). Loopback
+# stays reachable: Caddy reaches the module there, and the module can reach this server's
+# other loopback services (documented: a module is trusted code). The DNS servers in
+# /etc/resolv.conf are allowed by address, so name lookups work wherever they point, except a
+# metadata host (_CMOD_METADATA_HOSTS): systemd lets IPAddressAllow= win over IPAddressDeny=,
+# and the address cannot be opened for port 53 alone.
+_CMOD_METADATA_HOSTS = ('169.254.169.254', 'fd00:ec2::254', '168.63.129.16', '100.100.100.200')
+_CMOD_METADATA_DENY = ('169.254.0.0/16', 'fe80::/10', 'fd00:ec2::254/128', '168.63.129.16/32',
+                       '100.100.100.200/32')
+_CMOD_LAN_DENY = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7')
+CMOD_RESOLV_CONF = '/etc/resolv.conf'
+
+
+def _cmod_dns_servers(path=None):
+    """The nameserver addresses of resolv.conf, as host prefixes (max 3, like libc)."""
+    out = []
+    try:
+        with open(path or CMOD_RESOLV_CONF) as f:
+            for ln in f:
+                parts = ln.split()
+                if len(parts) >= 2 and parts[0] == 'nameserver':
+                    try:
+                        ip = ipaddress.ip_address(parts[1].split('%', 1)[0])
+                    except ValueError:
+                        continue
+                    if not ip.is_loopback:
+                        out.append(f'{ip}/{ip.max_prefixlen}')
+    except OSError:
+        pass
+    return out[:3]
+
+
+def _cmod_names(mod_id):
+    user = CMOD_USER_PREFIX + mod_id
+    return {'user': user, 'dir': f'{CMOD_ROOT}/{user}', 'unit': f'{user}.service',
+            'install_unit': f'{user}-install', 'log': f'{CMOD_LOG_DIR}/{user}.log'}
+
+
+def _cmod_rel_ok(v):
+    return (isinstance(v, str) and bool(_CMOD_REL_RE.fullmatch(v)) and not v.startswith('/')
+            and '..' not in v.split('/') and '//' not in v)
+
+
+def _cmod_port_ok(port):
+    return (isinstance(port, int) and not isinstance(port, bool)
+            and _CMOD_PORT_MIN <= port <= _CMOD_PORT_MAX and port not in _CMOD_RESERVED_PORTS)
+
+
+def _check_custom_module(req):
+    action = req.get('action')
+    if action not in _CMOD_ACTIONS:
+        raise Denied(f'custom_module: unknown action: {str(action)[:40]}')
+    required, optional = _CMOD_ACTIONS[action]
+    extra = set(req) - {'op', 'action', 'id', 'timeout'} - required - optional
+    if extra:
+        raise Denied(f'custom_module {action}: unexpected fields {sorted(extra)}')
+    missing = required - set(req)
+    if missing:
+        raise Denied(f'custom_module {action}: missing fields {sorted(missing)}')
+    mod_id = req.get('id')
+    if not isinstance(mod_id, str) or not _CMOD_ID_RE.fullmatch(mod_id):
+        raise Denied('custom_module: bad module id')
+    if 'private_lan' in req and not isinstance(req['private_lan'], bool):
+        raise Denied(f'custom_module {action}: private_lan must be true or false')
+    if action == 'install':
+        if not _cmod_rel_ok(req['install']):
+            raise Denied('custom_module install: the install script must be a path inside the repository')
+        args = req['install_args']
+        if not isinstance(args, list) or len(args) > 30 or not all(
+                isinstance(a, str) and _CMOD_ARG_RE.fullmatch(a) for a in args):
+            raise Denied('custom_module install: install_args must be plain words')
+    elif action == 'write_unit':
+        if not _cmod_port_ok(req['port']):
+            raise Denied(f'custom_module write_unit: port must be {_CMOD_PORT_MIN}-{_CMOD_PORT_MAX} '
+                         'and not one infra-TAK uses')
+        exe, env = req['exec'], req['env']
+        if not isinstance(exe, list) or not 1 <= len(exe) <= 30 or not _cmod_rel_ok(exe[0]) or not all(
+                isinstance(w, str) and _CMOD_ARG_RE.fullmatch(w) for w in exe[1:]):
+            raise Denied('custom_module write_unit: exec must be a program inside the module folder, '
+                         'then plain words')
+        if not isinstance(env, dict) or len(env) > 30:
+            raise Denied('custom_module write_unit: env must be an object')
+        for k, v in env.items():
+            if (not isinstance(k, str) or not _CMOD_ENV_KEY_RE.fullmatch(k) or k in _CMOD_ENV_DENY
+                    or k.startswith(_CMOD_ENV_DENY_PREFIXES)):
+                raise Denied(f'custom_module write_unit: env name not allowed: {str(k)[:64]}')
+            if not isinstance(v, str) or not _CMOD_ENV_VALUE_RE.fullmatch(v):
+                raise Denied(f'custom_module write_unit: env value of {k} must be a plain word')
+    elif action == 'service':
+        if req['verb'] not in _CMOD_VERBS:
+            raise Denied(f'custom_module service: verb must be one of {_CMOD_VERBS}')
+
+
+def _cmod_sandbox(mod_id, console_dir=None, private_lan=False, dns=None):
+    """systemd settings shared by the service and the install job: the module sees its own
+    folder under an empty /opt, no /home, none of _CMOD_HIDDEN, cannot gain privileges, and
+    cannot reach the metadata service (nor the private LAN unless private_lan)."""
+    n = _cmod_names(mod_id)
+    hidden = list(_CMOD_HIDDEN)
+    cdir = console_dir if console_dir is not None else _console_repo_dir()
+    if cdir and cdir.startswith('/') and not cdir.startswith(('/opt/', '/home/')) and cdir != '/nonexistent':
+        hidden.append(cdir)
+    return [('NoNewPrivileges', 'yes'), ('ProtectSystem', 'strict'), ('ProtectHome', 'yes'),
+            ('PrivateTmp', 'yes'), ('PrivateDevices', 'yes'), ('ProtectKernelTunables', 'yes'),
+            ('ProtectKernelModules', 'yes'), ('ProtectKernelLogs', 'yes'),
+            ('ProtectControlGroups', 'yes'), ('ProtectClock', 'yes'), ('ProtectHostname', 'yes'),
+            ('RestrictSUIDSGID', 'yes'), ('RestrictRealtime', 'yes'), ('RestrictNamespaces', 'yes'),
+            ('LockPersonality', 'yes'), ('CapabilityBoundingSet', ''), ('AmbientCapabilities', ''),
+            ('RestrictAddressFamilies', 'AF_INET AF_INET6 AF_UNIX'), ('UMask', '0077'),
+            ('TemporaryFileSystem', '/opt:ro'), ('BindPaths', n['dir']),
+            ('InaccessiblePaths', ' '.join('-' + p for p in hidden))] + _cmod_ip_rules(private_lan, dns)
+
+
+def _cmod_ip_rules(private_lan, dns=None):
+    deny = list(_CMOD_METADATA_DENY) + ([] if private_lan else list(_CMOD_LAN_DENY))
+    rules = [('IPAddressDeny', ' '.join(deny))]
+    allow = _cmod_dns_servers() if dns is None else list(dns)
+    allow = [a for a in allow if a.split('/', 1)[0] not in _CMOD_METADATA_HOSTS]
+    if allow:
+        rules.append(('IPAddressAllow', ' '.join(allow)))
+    return rules
+
+
+def _cmod_unit_text(mod_id, exe, env, port, console_dir=None, private_lan=False, dns=None):
+    """The whole unit, from fields. exe[0] is relative to src/; nothing in exe or env can
+    hold a space, quote, %, $, ; or backslash (_check_custom_module)."""
+    n = _cmod_names(mod_id)
+    src = n['dir'] + '/src'
+    lines = [f'# Written by infra-TAK for custom module {mod_id} from its infratak-module.json.',
+             '# Do not edit: infra-TAK rewrites it on every install and update.',
+             '[Unit]', f'Description=infra-TAK custom module {mod_id}',
+             'After=network-online.target', 'Wants=network-online.target', '',
+             '[Service]', 'Type=simple', f'User={n["user"]}', f'Group={n["user"]}',
+             f'WorkingDirectory={src}',
+             'ExecStart=' + ' '.join([f'{src}/{exe[0]}'] + list(exe[1:])),
+             f'Environment=HOME={n["dir"]}/data',
+             'Environment=PATH=/usr/local/bin:/usr/bin:/bin',
+             'Environment=INFRATAK_MODULE_HOST=127.0.0.1',
+             f'Environment=INFRATAK_MODULE_PORT={port}',
+             f'Environment=INFRATAK_MODULE_DATA={n["dir"]}/data']
+    lines += [f'Environment={k}={v}' for k, v in sorted(env.items())]
+    lines += ['Restart=on-failure', 'RestartSec=5',
+              f'StandardOutput=append:{n["log"]}', f'StandardError=append:{n["log"]}']
+    lines += [f'{k}={v}' for k, v in _cmod_sandbox(mod_id, console_dir, private_lan, dns)]
+    # The one port it may bind, where systemd can enforce it: SocketBind*= needs a systemd
+    # built with BPF_FRAMEWORK. Ubuntu 22.04 (249), 24.04 (255) and RHEL 9 (252) are not, so
+    # there the lines are accepted and do nothing. Where they do nothing, the only rule is the
+    # check _cmod_write_unit makes once, after each install and update: a listener other than
+    # 127.0.0.1:<port> stops the service. Nothing watches what the module binds later.
+    lines += [f'SocketBindAllow=tcp:{port}', 'SocketBindDeny=any', '',
+              '[Install]', 'WantedBy=multi-user.target', '']
+    return '\n'.join(lines)
+
+
+def _cmod_install_argv(mod_id, script, args, uid, gid, console_dir=None, private_lan=False, dns=None):
+    """systemd-run for install.sh as the module user: waits, sandboxed, killed after
+    CMOD_INSTALL_TIMEOUT, output appended to the module log."""
+    n = _cmod_names(mod_id)
+    src = n['dir'] + '/src'
+    argv = ['systemd-run', '--quiet', '--wait', '--collect', f'--unit={n["install_unit"]}',
+            f'--description=infra-TAK custom module {mod_id}: install.sh as {n["user"]}',
+            f'--uid={uid}', f'--gid={gid}', f'--working-directory={src}',
+            f'--property=RuntimeMaxSec={CMOD_INSTALL_TIMEOUT}',
+            f'--property=StandardOutput=append:{n["log"]}',
+            f'--property=StandardError=append:{n["log"]}',
+            f'--setenv=HOME={n["dir"]}/data', '--setenv=PATH=/usr/local/bin:/usr/bin:/bin',
+            '--setenv=LC_ALL=C.UTF-8', f'--setenv=INFRATAK_MODULE_DATA={n["dir"]}/data',
+            f'--setenv=INFRATAK_MODULE_ID={mod_id}']
+    argv += [f'--property={k}={v}' for k, v in _cmod_sandbox(mod_id, console_dir, private_lan, dns)]
+    return argv + ['--', '/bin/bash', f'{src}/{script}'] + list(args)
+
+
+def _cmod_user_problem(user):
+    """Why the account is unfit to run a module, or 'missing'/''. Exactly what create_user
+    makes: not uid/gid 0, no login shell, own group, in no other group."""
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return 'missing'
+    if pw.pw_uid == 0 or pw.pw_gid == 0:
+        return f'{user} is uid/gid 0'
+    if pw.pw_shell not in _NO_LOGIN_SHELLS:
+        return f'{user} has a login shell: {pw.pw_shell}'
+    try:
+        primary = grp.getgrgid(pw.pw_gid).gr_name
+    except KeyError:
+        return f'{user} has a primary group that does not exist'
+    if primary != user:
+        return f'{user} has primary group {primary}, not {user}'
+    extra = sorted(g.gr_name for g in grp.getgrall() if user in g.gr_mem and g.gr_name != user)
+    if extra:
+        return f'{user} is in other groups: {", ".join(extra)}'
+    return ''
+
+
+def _cmod_tool(name):
+    return shutil.which(name, path=BROKER_TRUSTED_PATH)
+
+
+def _cmod_run(argv, timeout=60, **kw):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd='/',
+                           env={'PATH': BROKER_TRUSTED_PATH, 'LC_ALL': 'C'}, **kw)
+        return r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()[-600:]
+    except subprocess.TimeoutExpired:
+        return 124, f'{os.path.basename(argv[0])} did not return in {timeout}s'
+    except OSError as e:
+        return 127, str(e)
+
+
+def _cmod_plain_dir(path, uid=0, gid=0):
+    """True when path is a real directory (not a link) owned by uid:gid."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid and st.st_gid == gid
+
+
+def _cmod_log(path, line):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return
+    try:
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o600)
+        os.write(fd, (line.rstrip('\n') + '\n').encode('utf-8', 'replace'))
+    finally:
+        os.close(fd)
+
+
+def _cmod_create_user(mod_id):
+    n = _cmod_names(mod_id)
+    user = n['user']
+    created = False
+    if _cmod_user_problem(user) == 'missing':
+        groupadd, useradd = _cmod_tool('groupadd'), _cmod_tool('useradd')
+        if not groupadd or not useradd:
+            return {'ok': False, 'code': 'ERROR', 'error': 'groupadd/useradd not found'}
+        try:
+            grp.getgrnam(user)
+        except KeyError:
+            _cmod_run([groupadd, '--system', user], timeout=30)
+        nologin = '/usr/sbin/nologin' if os.path.exists('/usr/sbin/nologin') else '/sbin/nologin'
+        rc, out = _cmod_run([useradd, '--system', '-g', user, '-M', '-d', n['dir'] + '/data',
+                             '-s', nologin, user], timeout=30)
+        if rc != 0 and _cmod_user_problem(user) == 'missing':
+            return {'ok': False, 'code': 'ERROR', 'error': f'useradd failed: {out[-200:]}'}
+        created = True
+    problem = _cmod_user_problem(user)
+    if problem:
+        return {'ok': False, 'code': 'ERROR', 'error': problem}
+    pw = pwd.getpwnam(user)
+    # /opt/infratak-mod-<id> is root's (the module cannot rename or replace what is in it);
+    # src/ and data/ are the module's, 0700, so other modules cannot read them either.
+    top = n['dir']
+    if os.path.lexists(top) and not _cmod_plain_dir(top):
+        return {'ok': False, 'code': 'DENIED',
+                'error': f'{top} exists and is not a root-owned folder: move it aside first'}
+    os.makedirs(top, mode=0o755, exist_ok=True)
+    os.chmod(top, 0o755)
+    for sub in ('src', 'data'):
+        p = f'{top}/{sub}'
+        if os.path.islink(p) or (os.path.lexists(p) and not os.path.isdir(p)):
+            return {'ok': False, 'code': 'DENIED', 'error': f'{p} is not a folder'}
+        if not os.path.lexists(p):
+            os.mkdir(p, 0o700)
+        fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchown(fd, pw.pw_uid, pw.pw_gid)
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    _cmod_log(n['log'], f'==> [infra-TAK] {user} ready ({"created" if created else "already there"})')
+    return {'ok': True, 'created': created, 'uid': pw.pw_uid, 'gid': pw.pw_gid, 'dir': top}
+
+
+def _cmod_download_fd(mod_id):
+    """Open the console's download <console>/.config/custom-modules/<id>/src.tar without
+    following a link at any step below the console folder. It must be a plain file the
+    console user owns."""
+    base = _console_repo_dir()
+    parts = ['.config', 'custom-modules', mod_id, 'src.tar']
+    try:
+        console_uid = pwd.getpwnam(BROKER_USER).pw_uid
+    except KeyError:
+        console_uid = None
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for i, part in enumerate(parts):
+            last = i == len(parts) - 1
+            flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_NONBLOCK if last else os.O_DIRECTORY)
+            nfd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError('not a file')
+        if console_uid is not None and st.st_uid not in (console_uid, 0):
+            raise OSError('not the console\'s file')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _cmod_rm_tree(path):
+    """rm never follows a link; the parent is root's, so nothing can be swapped under it."""
+    rm = _cmod_tool('rm')
+    if rm and os.path.lexists(path):
+        _cmod_run([rm, '-rf', '--one-file-system', '--', path], timeout=600)
+    return not os.path.lexists(path)
+
+
+def _cmod_install(req):
+    mod_id = req['id']
+    n = _cmod_names(mod_id)
+    problem = _cmod_user_problem(n['user'])
+    if problem:
+        return {'ok': False, 'code': 'DENIED',
+                'error': 'run create_user first' if problem == 'missing' else problem}
+    pw = pwd.getpwnam(n['user'])
+    top, src, prev = n['dir'], n['dir'] + '/src', n['dir'] + '/src.prev'
+    if not _cmod_plain_dir(top):
+        return {'ok': False, 'code': 'DENIED', 'error': f'{top} is not a root-owned folder'}
+    tar, systemd_run, systemctl = _cmod_tool('tar'), _cmod_tool('systemd-run'), _cmod_tool('systemctl')
+    if not (tar and systemd_run and systemctl):
+        return {'ok': False, 'code': 'ERROR', 'error': 'tar/systemd-run/systemctl not found'}
+    try:
+        tfd = _cmod_download_fd(mod_id)
+    except OSError as e:
+        return {'ok': False, 'code': 'DENIED', 'error': f'the console\'s download is missing or unusable: {e}'}
+    _cmod_log(n['log'], f'==> [infra-TAK] install {mod_id} '
+                        f'({time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})')
+    try:
+        _cmod_run([systemctl, 'stop', n['unit']], timeout=120)
+        _cmod_rm_tree(prev)
+        had_src = os.path.isdir(src) and not os.path.islink(src)
+        if had_src:
+            os.rename(src, prev)
+        elif os.path.lexists(src):
+            _cmod_rm_tree(src)
+        os.mkdir(src, 0o700)
+        os.chown(src, pw.pw_uid, pw.pw_gid, follow_symlinks=False)
+        # tar reads the download on stdin and writes as the module user: root never parses it.
+        try:
+            r = subprocess.run([tar, '-x', '-f', '-', '--no-same-owner', '--no-same-permissions', '-C', src],
+                               stdin=tfd, capture_output=True, text=True, timeout=600, cwd='/',
+                               user=pw.pw_uid, group=pw.pw_gid, extra_groups=[], umask=0o077,
+                               env={'PATH': BROKER_TRUSTED_PATH, 'LC_ALL': 'C'})
+            rc, out = r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()[-400:]
+        except subprocess.TimeoutExpired:
+            rc, out = 124, 'tar did not finish in 600s'
+        if rc != 0:
+            _cmod_log(n['log'], f'==> [infra-TAK] unpack failed: {out}')
+            return _cmod_rollback(n, had_src, f'unpacking the download failed: {out[-200:]}')
+        script = f'{src}/{req["install"]}'
+        if not os.path.isfile(script):
+            return _cmod_rollback(n, had_src, f'{req["install"]} is not in the repository')
+        _cmod_run([systemctl, 'reset-failed', n['install_unit']], timeout=30)
+        argv = [systemd_run] + _cmod_install_argv(mod_id, req['install'], req['install_args'],
+                                                  pw.pw_uid, pw.pw_gid,
+                                                  private_lan=req['private_lan'])[1:]
+        _cmod_log(n['log'], f'==> [infra-TAK] running {req["install"]} as {n["user"]}')
+        rc, out = _cmod_run(argv, timeout=CMOD_INSTALL_TIMEOUT + 120)
+        if rc != 0:
+            _cmod_log(n['log'], f'==> [infra-TAK] {req["install"]} failed (exit {rc}) {out}')
+            return _cmod_rollback(n, had_src, f'{req["install"]} failed (exit {rc}); see the log')
+        _cmod_log(n['log'], f'==> [infra-TAK] {req["install"]} finished')
+        return {'ok': True, 'rc': 0}
+    finally:
+        os.close(tfd)
+
+
+def _cmod_rollback(n, had_src, error):
+    """Put the previous src/ back and start the service again when there was one."""
+    src, prev = n['dir'] + '/src', n['dir'] + '/src.prev'
+    restored = False
+    if had_src and os.path.isdir(prev) and not os.path.islink(prev):
+        _cmod_rm_tree(src)
+        try:
+            os.rename(prev, src)
+            restored = True
+        except OSError:
+            pass
+    if restored and os.path.exists(f'{CMOD_UNIT_DIR}/{n["unit"]}'):
+        _cmod_run([_cmod_tool('systemctl') or 'systemctl', 'start', n['unit']], timeout=120)
+    _cmod_log(n['log'], f'==> [infra-TAK] {"previous version restored" if restored else "nothing to restore"}')
+    return {'ok': False, 'code': 'ERROR', 'error': error, 'restored': restored}
+
+
+def _cmod_listeners(uid, proc_net='/proc/net'):
+    """[(proto, ip, port)] of the sockets uid has bound for listening (TCP LISTEN, any UDP),
+    read from /proc/net/{tcp,tcp6,udp,udp6} (the uid column is the socket owner)."""
+    out = []
+    for name in ('tcp', 'tcp6', 'udp', 'udp6'):
+        try:
+            with open(os.path.join(proc_net, name)) as f:
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            cols = row.split()
+            if len(cols) < 8 or cols[7] != str(uid):
+                continue
+            if name.startswith('tcp') and cols[3] != '0A':
+                continue
+            addr, _, port = cols[1].partition(':')
+            try:
+                raw = bytes.fromhex(addr)
+                if len(raw) == 4:
+                    ip = str(ipaddress.IPv4Address(raw[::-1]))
+                else:
+                    words = b''.join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+                    ip6 = ipaddress.IPv6Address(words)
+                    ip = str(ip6.ipv4_mapped or ip6)
+                out.append((name.rstrip('6'), ip, int(port, 16)))
+            except ValueError:
+                continue
+    return out
+
+
+def _cmod_loopback(ip):
+    try:
+        return ipaddress.ip_address(ip).is_loopback
+    except ValueError:
+        return False
+
+
+def _cmod_bad_listeners(seen, port):
+    """The sockets that break the one-port rule: anything not on loopback, and any TCP listener
+    on a port other than the module's own (a loopback port it takes could be one that Authentik
+    or another stack needs after a reboot). SocketBindDeny= would refuse these in bind(2), but
+    not on every systemd (_cmod_unit_text). This check runs once, after each install and
+    update (_cmod_write_unit); it does not watch the module afterwards."""
+    return [s for s in seen if not _cmod_loopback(s[1]) or (s[0] == 'tcp' and s[2] != port)]
+
+
+def _cmod_write_unit(req, wait=15.0, sleep=time.sleep):
+    mod_id = req['id']
+    n = _cmod_names(mod_id)
+    problem = _cmod_user_problem(n['user'])
+    if problem:
+        return {'ok': False, 'code': 'DENIED', 'error': problem}
+    systemctl = _cmod_tool('systemctl')
+    if not systemctl:
+        return {'ok': False, 'code': 'ERROR', 'error': 'systemctl not found'}
+    exe_path = f'{n["dir"]}/src/{req["exec"][0]}'
+    if not os.path.isfile(exe_path):
+        return {'ok': False, 'code': 'ERROR', 'error': f'{req["exec"][0]} is not there after install.sh'}
+    text = _cmod_unit_text(mod_id, req['exec'], req['env'], req['port'], private_lan=req['private_lan'])
+    path = f'{CMOD_UNIT_DIR}/{n["unit"]}'
+    tmp = f'{CMOD_UNIT_DIR}/.{n["unit"]}.tmp{os.getpid()}'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        os.write(fd, text.encode())
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o644)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    for verb in (['daemon-reload'], ['enable', n['unit']], ['restart', n['unit']]):
+        rc, out = _cmod_run([systemctl] + verb, timeout=120)
+        if rc != 0:
+            return {'ok': False, 'code': 'ERROR', 'error': f'systemctl {verb[0]} failed: {out[-200:]}'}
+    uid = pwd.getpwnam(n['user']).pw_uid
+    deadline = time.monotonic() + wait
+    seen = []
+    settle = 0
+    while True:
+        seen = _cmod_listeners(uid)
+        bad = _cmod_bad_listeners(seen, req['port'])
+        if bad:
+            _cmod_run([systemctl, 'disable', '--now', n['unit']], timeout=120)
+            _cmod_log(n['log'], f'==> [infra-TAK] stopped: listens on {bad[0][1]}:{bad[0][2]}, '
+                                f'not 127.0.0.1:{req["port"]}')
+            return {'ok': False, 'code': 'DENIED',
+                    'error': f'the service listened on {bad[0][1]}:{bad[0][2]}; it must bind '
+                             f'127.0.0.1:{req["port"]} only. It was stopped.'}
+        # Once its port is up, keep looking a few more seconds: a module that opens a second
+        # port just after its first is caught too. Still bounded by `wait`.
+        if any(s[0] == 'tcp' and s[2] == req['port'] for s in seen):
+            settle += 1
+        if settle > CMOD_SETTLE_CHECKS or time.monotonic() >= deadline:
+            break
+        sleep(1.0)
+    listening = any(s[0] == 'tcp' and s[2] == req['port'] for s in seen)
+    rc, state = _cmod_run([systemctl, 'is-active', n['unit']], timeout=30)
+    return {'ok': True, 'active': state.strip() == 'active', 'listening': listening}
+
+
+def _cmod_service(req):
+    n = _cmod_names(req['id'])
+    systemctl = _cmod_tool('systemctl')
+    if not systemctl:
+        return {'ok': False, 'code': 'ERROR', 'error': 'systemctl not found'}
+    if not os.path.exists(f'{CMOD_UNIT_DIR}/{n["unit"]}'):
+        return {'ok': True, 'unit': False, 'active': False, 'state': 'not installed'}
+    if req['verb'] != 'status':
+        rc, out = _cmod_run([systemctl, req['verb'], n['unit']], timeout=120)
+        if rc != 0:
+            return {'ok': False, 'code': 'ERROR', 'error': f'systemctl {req["verb"]} failed: {out[-200:]}'}
+    rc, state = _cmod_run([systemctl, 'is-active', n['unit']], timeout=30)
+    return {'ok': True, 'unit': True, 'active': state.strip() == 'active', 'state': state.strip()[:40]}
+
+
+def _cmod_remove(req):
+    mod_id = req['id']
+    n = _cmod_names(mod_id)
+    systemctl = _cmod_tool('systemctl')
+    if not systemctl:
+        return {'ok': False, 'code': 'ERROR', 'error': 'systemctl not found'}
+    _cmod_log(n['log'], f'==> [infra-TAK] remove {mod_id}')
+    _cmod_run([systemctl, 'stop', n['install_unit']], timeout=120)
+    _cmod_run([systemctl, 'disable', '--now', n['unit']], timeout=120)
+    unit_path = f'{CMOD_UNIT_DIR}/{n["unit"]}'
+    if os.path.lexists(unit_path):
+        os.unlink(unit_path)
+    _cmod_run([systemctl, 'daemon-reload'], timeout=120)
+    _cmod_run([systemctl, 'reset-failed', n['unit']], timeout=30)
+    problem = _cmod_user_problem(n['user'])
+    if problem == '':
+        pkill = _cmod_tool('pkill')
+        if pkill:
+            _cmod_run([pkill, '-KILL', '-u', n['user']], timeout=30)
+    top = n['dir']
+    if os.path.lexists(top):
+        if os.path.islink(top) or not os.path.isdir(top):
+            return {'ok': False, 'code': 'DENIED', 'error': f'{top} is not a folder; left alone'}
+        # src.prev first, by name: it is the copy an update keeps for rollback.
+        for part in (top + '/src.prev', top):
+            if not _cmod_rm_tree(part):
+                return {'ok': False, 'code': 'ERROR', 'error': f'could not delete {part}'}
+    if problem != 'missing':
+        if problem:
+            # Not an account create_user made: leave it, say so.
+            return {'ok': False, 'code': 'DENIED', 'error': f'{problem}; the account was left alone'}
+        userdel, groupdel = _cmod_tool('userdel'), _cmod_tool('groupdel')
+        if userdel:
+            _cmod_run([userdel, n['user']], timeout=30)
+        try:
+            grp.getgrnam(n['user'])
+            if groupdel:
+                _cmod_run([groupdel, n['user']], timeout=30)
+        except KeyError:
+            pass
+    # Last: the module's log goes too (written to above while the remove ran).
+    log = n['log']
+    if os.path.lexists(log) and not os.path.isdir(log):
+        try:
+            os.unlink(log)
+        except OSError:
+            return {'ok': False, 'code': 'ERROR', 'error': f'could not delete {log}'}
+    return {'ok': True}
+
+
+def _do_custom_module(req):
+    action = req['action']
+    if action == 'create_user':
+        return _cmod_create_user(req['id'])
+    if action == 'install':
+        return _cmod_install(req)
+    if action == 'write_unit':
+        return _cmod_write_unit(req)
+    if action == 'service':
+        return _cmod_service(req)
+    return _cmod_remove(req)
 
 
 def _unlink_mediamtx_socket():
@@ -12918,15 +15225,67 @@ def _print_selftest(results):
     return 0 if allok else 1
 
 
+def cli_tak_tree(args):
+    """`takwerx_broker.py tak-tree -- <argv...>` (ops #2545). A console that runs as
+    root has no daemon to send its chown, chmod and tee to (and, from ops #2605, its
+    cp, mv, rm, mkdir, rmdir and install), so _sudo_wrap runs those through this command. It takes the same step as the daemon's `exec` op: a name
+    below TAK_TREE_ROOT is never resolved through a symbolic link, and a link there
+    is refused (exit 126, the `exec` exit for a DENIED). Any other argv runs as it is.
+    Root only: it runs the command with this process's own rights."""
+    if args and args[0] == '--':
+        args = args[1:]
+    if not args:
+        sys.stderr.write('takwerx_broker tak-tree: no command\n')
+        return 2
+    if os.geteuid() != 0:
+        sys.stderr.write('tak-tree must run as root\n')
+        return 2
+    stdin_data = None
+    tool = os.path.basename(str(args[0]))
+    # sed reads its script from stdin with `-f /dev/stdin` (ops #2610)
+    if tool == 'tee' or (tool == 'sed' and any(
+            str(a) in ('-', '/dev/stdin') or str(a).endswith('=/dev/stdin')
+            for a in args[1:])):
+        stdin_data = b''
+        try:
+            if sys.stdin is not None and not sys.stdin.isatty():
+                stdin_data = sys.stdin.buffer.read()
+        except Exception:
+            stdin_data = b''
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = '/'
+    try:
+        resp = _tak_tree_exec(args, cwd, stdin_data, None, None)
+    except Denied as d:
+        sys.stderr.write(f'takwerx_broker: DENIED: {d}\n')
+        return 126
+    if resp is None:
+        try:
+            return subprocess.run(args, input=stdin_data).returncode
+        except FileNotFoundError:
+            sys.stderr.write(f'takwerx_broker tak-tree: {args[0]}: command not found\n')
+            return 127
+    for stream, key in ((sys.stdout, 'stdout_b64'), (sys.stderr, 'stderr_b64')):
+        data = base64.b64decode(resp.get(key) or '')
+        if data:
+            stream.buffer.write(data)
+            stream.flush()
+    return int(resp.get('returncode', 1))
+
+
 def main(argv):
     if not argv:
-        sys.stderr.write('usage: takwerx_broker.py {serve|exec -- <cmd>|ping|selftest}\n')
+        sys.stderr.write('usage: takwerx_broker.py {serve|exec -- <cmd>|tak-tree -- <cmd>|ping|selftest}\n')
         return 2
     cmd = argv[0]
     if cmd == 'serve':
         return serve()
     if cmd == 'exec':
         return cli_exec(argv[1:])
+    if cmd == 'tak-tree':
+        return cli_tak_tree(argv[1:])
     if cmd == 'ping':
         try:
             r = client_send({'op': 'ping'})

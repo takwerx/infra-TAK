@@ -157,22 +157,22 @@ _OIDC_ISSUER_RE = re.compile(r'https://[A-Za-z0-9.-]+(:\d{1,5})?/application/o/'
 _OIDC_REDIRECT_RE = re.compile(r'https://[A-Za-z0-9.-]+(:\d{1,5})?' + re.escape(OIDC_CALLBACK))
 _OIDC_CLIENT_ID_RE = re.compile(r'[A-Za-z0-9._~-]{1,255}')
 
-# The pinned release: Ryan's public v4.16.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
-# Sat Dec 5, 2026, 7:42 PM PT; tag commit caf8e04a43d9f0c7fa7ea8a68dda7652b5f9e92e, not signed).
+# The pinned release: Ryan's public v4.20.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
+# Thu Dec 17, 2026, 8:48 AM PT; tag commit fbf5719a14b257c0657bca79d9f29837cd9b1916, not signed).
 # The SHA-256 values below were computed from files downloaded from the public release
-# (ops #1864) and match the release's SHA256SUMS and GitHub's own asset digests. Raise the
-# pin only in a PR, with every value re-checked the same way. An empty or wrong value
-# makes the install refuse (pin_problem).
+# (ops #2484; v4.16.0 was ops #1864) and match the release's SHA256SUMS and GitHub's own asset
+# digests. Raise the pin only in a PR, with every value re-checked the same way. An empty or
+# wrong value makes the install refuse (pin_problem).
 RELEASE = {
-    'tag': 'v4.16.0',
+    'tag': 'v4.20.0',
     'assets': {
         # arch -> (file name in the release, sha256)
         'amd64': ('ptt-server-linux',
-                  'e508f472995b585887426fce9acb62067c4451c74024ade213e7be50ac8f79aa'),
+                  'a54fbdfe0e537dcfd0a24c95f566cc618af0b360f3bb0ec153a0536c976018bf'),
         'arm64': ('ptt-server-linux-arm64',
-                  '1bf2447aebc613a4135c2e7d4ad82e55406a5d9184f6c8800eb4018094b14d0c'),
+                  '30ca5fc155a41f507f55890797065ed25df2efffe6329102af28c1041648dfce'),
     },
-    'web': ('web.tar.gz', '8f6310f0b402855ab1bf56e33bcf0eb90b3123cd8be237b3bec078a054eb1f72'),
+    'web': ('web.tar.gz', 'b4128d1f077c143e985d1d3aee69b496bf6371355cdfd1bfa61532936e321eaf'),
 }
 
 # Vetted vs Available (ops #1739), the same two words TAK Portal shows. Vetted is RELEASE above: the
@@ -486,8 +486,48 @@ def _oidc_callback_lines():
             "        }"]
 
 
+# Setup invites (MeshRelay v4.19.0 and later, the server's setup_invites.go). An admin makes a
+# one-use phone setup code and link on the Users page. The link opens /setup on the dashboard
+# host. A phone user has no session, so /setup and /setup/* skip forward_auth (ops #2484; the
+# release notes say a proxy must let these two paths through). Why this is safe:
+#   * /setup is a static page. The server answers exactly five files (the page, setup.js,
+#     setup.css, qrcode.js, logo.png), GET and HEAD only, and 404s every other /setup path. The
+#     page reads no session, no user file and no setting. Its script makes no network call, and the
+#     server sends connect-src 'none'.
+#   * The setup details (server, port, user, agency, code) travel in the part of the link after #.
+#     A browser never sends that part to the server or to Caddy, so it is in no log.
+#   * The code is checked only when a phone signs in on UDP 5000, never through Caddy.
+#   * GET and HEAD only here, so a POST to /setup is not matched and stays behind forward_auth.
+#   * Same path rules as /enroll: Caddy's `path` matcher compares the cleaned, decoded path
+#     (/setup/../api/users is /api/users; /setupx matches nothing). It is case-insensitive, so
+#     /SETUP passes; the server's routes are case-sensitive and answer it with its sign-in redirect.
+#   * /guest, /guest/* and /ws/guest (web guests, v4.17.0, off until an admin makes a guest event)
+#     are NOT opened. That is a separate decision.
+SETUP_MIN_VERSION = 'v4.19.0'
+SETUP_MATCHER = '@meshrelay_setup'
+SETUP_PATHS = ('/setup', '/setup/*')
+
+
+def setup_page_ok(settings, tag):
+    """True when MeshRelay `tag` has the setup invite page (/setup, v4.19.0 and later). Older
+    installs get no /setup block, byte for byte. The caller hands the answer to append_caddy_vhost."""
+    t, want = _tpv.version_tuple(tag), _tpv.version_tuple(SETUP_MIN_VERSION)
+    return bool(t and t >= want)
+
+
+def _setup_lines():
+    return ["        # MeshRelay setup invite page: a static page, GET and HEAD only (ops #2484)",
+            f"        {SETUP_MATCHER} {{",
+            "            method GET HEAD",
+            f"            path {' '.join(SETUP_PATHS)}",
+            "        }",
+            f"        handle {SETUP_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
 def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=(),
-                       enroll=False):
+                       enroll=False, setup=False):
     """Append the dashboard's Caddy site block to `lines` (Security condition 3).
 
     Phones use UDP 5000 only (the app's web router has no route a phone calls), so the whole
@@ -501,7 +541,11 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
     phone setup page, so /enroll and /enroll/* skip forward_auth (see ENROLL_PATHS), and so do
     GET /style.css and GET /logo.png, the two files that page loads (ENROLL_ASSET_PATHS), and
     GET /api/oidc/callback, where that page's sign-in comes back (OIDC_CALLBACK_MATCHER). Only with
-    Authentik; without it the host stays a 503."""
+    Authentik; without it the host stays a 503.
+
+    `setup` (setup_page_ok()): the installed MeshRelay is v4.19.0 or later, so GET and HEAD on
+    /setup and /setup/* skip forward_auth too (SETUP_PATHS). Same condition: only with Authentik.
+    /guest, /guest/* and /ws/guest stay behind forward_auth."""
     lines.append("# MeshRelay PTT server dashboard (ops #973)")
     lines.append(f"{host} {{")
     if authentik:
@@ -512,6 +556,8 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
         if enroll:
             lines.extend(_enroll_lines())
             lines.extend(_oidc_callback_lines())
+        if setup:
+            lines.extend(_setup_lines())
         lines.extend(forward_auth_lines)
         lines.append(f"        reverse_proxy 127.0.0.1:{WEB_PORT}")
         lines.append("    }")

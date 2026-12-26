@@ -304,6 +304,9 @@ LEGIT = [
     ['chmod', 'g+rwX', '/opt/tak/x'],
     ['chmod', '1777', '/opt/tak/x'],
     ['install', '-m', '644', '/tmp/nr_ctx_global.json', '/opt/tak/nodered-ctx-backup.json'],
+    # ops #2548: the snapshot holds the Skydio token: installed 600, read back through the broker
+    ['install', '-m', '600', '/tmp/nr_ctx_global.json', '/opt/tak/nodered-ctx-backup.json'],
+    ['cat', '/opt/tak/nodered-ctx-backup.json'],
     ['install', '-o', 'tak', '-g', 'tak', '-m', '640', '/tmp/takserver-le.jks',
      '/opt/tak/certs/files/takserver-le.jks'],
     ['cp', '-p', '/opt/tak/certs/files/ca.pem', '/opt/tak/certs/files/ca.pem.w1hold'],
@@ -545,6 +548,10 @@ KNOWN_GAPS = {
     # The MediaMTX editor login step (app.py, `runuser -u _MEDIAMTX_RUN_USER --`): the
     # scan cannot fill the user name. Same verdict on dev e5e7ef1 before this change.
     'runuser -u <var> -- <var>',
+    # The 8446 keystore write (app.py, ops #2522): the two <var> are the constants
+    # LE_JKS_WRITE_SH and LE_JKS, which the scan cannot read. The rulebook allows exactly
+    # that argv; tests/test_le_keystore_account_write_ops2522.py pins both sides.
+    'runuser -u tak -- sh -c <var> sh <var>',
     'sh <var>',
     'sysctl -w <var>',
     'systemctl <var>',

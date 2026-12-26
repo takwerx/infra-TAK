@@ -43,6 +43,7 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 PIN = re.search(r"^_AUTHENTIK_PGBOUNCER_IMAGE = '([^']+)'", APP, re.M).group(1)
 OTHER = 'edoburu/pgbouncer:v1.25.1-p0'     # what v10.2.23 put boxes back on
+SHIPPED = 'edoburu/pgbouncer:v1.26.1-p0'   # the pin of 10.2.25 to 10.5.1 (ops #151)
 SA_PASS = 'sa-secret-do-not-log'
 
 
@@ -154,9 +155,43 @@ RESTART_SEQ = [['docker', 'compose', 'restart', 'server', 'worker'], ['wait-heal
                ['docker', 'compose', 'restart', 'ldap']]
 
 
-def test_pin_is_1_26_1_after_ops_151():
+def test_pin_is_1_26_2_after_ops_2483():
     assert re.fullmatch(r'edoburu/pgbouncer:v\d+\.\d+\.\d+-p\d+', PIN), PIN
-    assert PIN == 'edoburu/pgbouncer:v1.26.1-p0'
+    assert PIN == 'edoburu/pgbouncer:v1.26.2-p0'
+
+
+def test_box_on_the_shipped_1_26_1_pin_is_moved_to_the_pin(tmp_path):
+    # ops #2483: most boxes hold v1.26.1-p0 (the pin of 10.2.25 to 10.5.1).
+    out, compose, calls, settings, _, _ = _run(tmp_path, SHIPPED)
+    assert out is True
+    assert compose['services']['pgbouncer']['image'] == PIN
+    assert [c for c in calls if c[:2] == ['docker', 'pull']] == [['docker', 'pull', PIN]]
+    assert settings['authentik_pgbouncer']['image'] == PIN
+    assert settings['authentik_pgbouncer']['image_last_outcome'] == 'applied'
+    assert _restarts(calls) == []
+
+
+def test_failed_swap_from_the_shipped_pin_rolls_back_to_it(tmp_path):
+    # ops #2483: a swap that does not come up puts the box back on v1.26.1-p0, not on 1.25.1.
+    out, compose, calls, settings, _, _ = _run(tmp_path, SHIPPED, inspect=f'{PIN} running unhealthy\n')
+    assert out is None
+    assert compose['services']['pgbouncer']['image'] == SHIPPED
+    assert settings['authentik_pgbouncer']['image_last_outcome'] == 'rolled-back'
+
+
+def test_pin_adds_no_published_port_and_no_new_auth_settings():
+    # ops #2483 reach check: the sidecar the console writes has no `ports:` key, so only
+    # containers on the Authentik compose network reach it. The console sets no AUTH_QUERY,
+    # AUTH_HBA_FILE, AUTH_USER or LISTEN_ADDR itself. The edoburu image still writes
+    # auth_user=authentik into pgbouncer.ini (seen on 4 boxes), so the PgBouncer 1.26.2
+    # auth_query fixes DO apply; the bump covers them (the reach is the compose network only).
+    src = _src('_ensure_authentik_pgbouncer')
+    block = re.search(r"services_root\['pgbouncer'\] = \{.*?\n        \}\n", src, re.S).group(0)
+    assert "'ports'" not in block
+    env = re.search(r"'environment': \{.*?\n            \},", block, re.S).group(0)
+    assert "'AUTH_TYPE': 'scram-sha-256'" in env
+    for key in ('AUTH_QUERY', 'AUTH_HBA_FILE', 'AUTH_USER', 'LISTEN_ADDR'):
+        assert key not in env
 
 
 def test_box_on_1_25_1_is_moved_to_the_pin(tmp_path):

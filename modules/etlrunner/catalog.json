@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "serial": 202612121034,
+  "serial": 202612230648,
   "entries": [
     {
       "prefix": "etl-active911",
@@ -464,19 +464,19 @@
     {
       "prefix": "etl-dji-flight-hub",
       "name": "DJI FlightHub 2",
-      "description": "Polls the DJI FlightHub 2 OpenAPI for aircraft, dock, and remote controller locations and posts them to the map as Cursor-on-Target.",
+      "description": "Polls the DJI FlightHub 2 OpenAPI for aircraft, dock, and remote controller locations and posts them to the map as Cursor-on-Target. After you create the layer, set its Timeout to 900 seconds by hand. The catalog compute value is not applied to layers.",
       "source": "dfpc-coe/etl-dji-flight-hub",
-      "ref": "v1.10.0",
-      "sha": "a713bb336c52aaf5614aadb36014c99c440bb9ce",
-      "version": "1.10.0",
+      "ref": "v1.12.0",
+      "sha": "3fc80221ae38890b9b5bbcad55681054509582e5",
+      "version": "1.12.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-dji-flight-hub/a713bb336c52aaf5614aadb36014c99c440bb9ce/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-dji-flight-hub/3fc80221ae38890b9b5bbcad55681054509582e5/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-dji-flight-hub",
       "compute": {
         "memory": 512,
-        "timeout": 60
+        "timeout": 900
       },
       "flags": {
         "schedule": true,
@@ -486,7 +486,7 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-16 ops #2328 security review"
     },
     {
       "prefix": "etl-drone-sense",
@@ -1115,12 +1115,12 @@
       "description": "Ingests map objects from a shared CalTopo map, or the live Shared Locations of a CalTopo Team Account, and posts them to the map. Optionally forwards TAK positions to CalTopo Trackable Devices and creates a CalTopo Map in a Team Account for every CoreEvent created.",
       "source": "clptak/etl-caltopo",
       "ref": "deploy",
-      "sha": "3df8f15fe53ebefb1accae3f00044c00e1a6ad91",
+      "sha": "3d8ad1767d61afb8e51ae240e54ed468dd66224a",
       "version": "5.19.1",
       "author": "Paul (clptak)",
       "community": true,
-      "logo": "https://raw.githubusercontent.com/clptak/etl-caltopo/3df8f15fe53ebefb1accae3f00044c00e1a6ad91/logo.png",
-      "readme": "https://raw.githubusercontent.com/clptak/etl-caltopo/3df8f15fe53ebefb1accae3f00044c00e1a6ad91/README.md",
+      "logo": "https://raw.githubusercontent.com/clptak/etl-caltopo/3d8ad1767d61afb8e51ae240e54ed468dd66224a/logo.png",
+      "readme": "https://raw.githubusercontent.com/clptak/etl-caltopo/3d8ad1767d61afb8e51ae240e54ed468dd66224a/README.md",
       "repo_url": "https://github.com/clptak/etl-caltopo",
       "compute": {
         "memory": 512,
@@ -1135,7 +1135,34 @@
       },
       "has_capabilities": true,
       "note": "Fork of COE CalTopo: adds TAK->CalTopo Mission Sync, PLI forwarding to CalTopo Trackable Devices, and CalTopo App Tracks as live positions. Pinned to a branch SHA because the fork has no release tag yet.",
-      "reviewed": "2026-11-08 /module-scan"
+      "reviewed": "2026-12-22 /module-scan (ops #2578; tree-identical to 3df8f15 except one doc line)"
+    },
+    {
+      "prefix": "etl-traccar",
+      "name": "Traccar",
+      "description": "Reads the devices and last positions from a Traccar server and posts each device to the map as a marker. The user picks the channel in CloudTAK.",
+      "source": "takwerx/etl-traccar",
+      "ref": "main",
+      "sha": "b9ff5576333d5eb29b5f587377e200c40570c2d0",
+      "version": "0.1.0",
+      "author": "takwerx",
+      "community": true,
+      "logo": null,
+      "readme": "https://raw.githubusercontent.com/takwerx/etl-traccar/b9ff5576333d5eb29b5f587377e200c40570c2d0/README.md",
+      "repo_url": "https://github.com/takwerx/etl-traccar",
+      "compute": {
+        "memory": 512,
+        "timeout": 60
+      },
+      "flags": {
+        "schedule": true,
+        "webhook": false,
+        "email": false,
+        "outgoing": true,
+        "installable": true
+      },
+      "has_capabilities": true,
+      "reviewed": "2026-12-17 /module-scan (ops #2227)"
     }
   ]
 }

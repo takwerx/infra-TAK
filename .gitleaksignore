@@ -1,5 +1,12 @@
+# gitleaks fingerprints (commit:file:rule:line) for made-up test markers (ops #2548).
+# Commit e68c46ab added these two lines before they carried `gitleaks:allow`; the next commit fixed
+# the file, but the secret check reads every commit, so the early commit still flags. The values are
+# test markers, not credentials. Never add a real secret here: rotate it.
+e68c46ab65d8b34ccf3b70fb9225386c18bd8091:tests/test_nodered_ctx_modes_ops2548.py:generic-api-key:37
+e68c46ab65d8b34ccf3b70fb9225386c18bd8091:tests/test_nodered_ctx_modes_ops2548.py:generic-api-key:38
+
 # Two false alarms, each one exact finding: commit, file, rule, line. Both lines only compare text with the
 # header words of an encrypted key file; no key is on them. The commit is already pushed, so a
-# `gitleaks:allow` comment on the line cannot reach it. Never add a real key here: rotate it.
+# `gitleaks:allow` comment on the line cannot reach it. Never add a real key here: rotate it (ops #2460).
 14a19d34db5adb78a90610cd831c40891b08b85a:app.py:private-key:129645
 14a19d34db5adb78a90610cd831c40891b08b85a:tests/test_ca_rotation_bridge_ops2460.py:private-key:355
