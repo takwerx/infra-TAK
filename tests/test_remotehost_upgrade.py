@@ -88,6 +88,8 @@ def _ns(settings=None, records=None, other_core_jobs=None, dbserver_rec=None):
           '_ssh_probe': _no_ssh, '_rhost_probe': _no_ssh}
     from _vendor_ns import load_vendor_helpers  # ops #1872
     load_vendor_helpers(ns)
+    from _rollback_ns import load_rollback_helpers  # ops #2461: the preflights / probe text use the rollback helpers
+    load_rollback_helpers(ns)
     exec(compile(OS_CONSTS, 'app.py:W4-consts', 'exec'), ns)
     exec(compile(PENDING, 'app.py:pending', 'exec'), ns)
     ns['_KERNEL_PATCH_TAK_PKGS'] = 'takserver takserver-fed-hub'

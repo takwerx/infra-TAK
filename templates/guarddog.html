@@ -83,6 +83,39 @@
     <span id="gd-docker-limits-msg" style="margin-left:12px;font-size:12px"></span>
   </div>
 
+  <!-- ops #2461 W1 — Rollback readiness: what can bring this box back after a bad upgrade.
+     Read-only; backend /api/guarddog/rollback-profile (platform, LVM, /boot, removable drives). -->
+  <div class="card" id="rbready-card">
+    <div class="card-title" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <span>Rollback readiness</span>
+      <button type="button" class="btn btn-ghost" style="padding:4px 12px;font-size:11px" onclick="rbreadyLoad()">Refresh</button>
+    </div>
+    <p style="font-size:12px;color:var(--text-dim);margin-bottom:8px">What can bring this box back if an upgrade goes wrong. Read off the box; nothing is changed.</p>
+    <div id="rbready-head" style="font-size:12px;color:var(--text-secondary);margin-bottom:6px">Checking&hellip;</div>
+    <ul id="rbready-lines" style="font-size:12px;color:var(--text-dim);line-height:1.6;margin:0 0 0 18px;padding:0"></ul>
+  </div>
+  <script>
+(function(){
+window.rbreadyLoad=async function(){
+    var head=document.getElementById('rbready-head'),ul=document.getElementById('rbready-lines');
+    if(!head||!ul)return;
+    head.textContent='Checking…'; head.style.color='var(--text-secondary)'; ul.innerHTML='';
+    var ctl=new AbortController(),t=setTimeout(function(){ctl.abort();},30000);
+    try{
+        var r=await fetch('/api/guarddog/rollback-profile',{credentials:'same-origin',cache:'no-store',signal:ctl.signal});
+        var d=await r.json(); var p=(d&&d.profile)||{}; var pl=p.platform||{};
+        var arch=pl.arch?' · '+pl.arch:'';
+        if(p.rollback_point_possible){ head.textContent='This box has room for an LVM rollback point'+arch; head.style.color='var(--green)'; }
+        else if(pl.kind==='cloud'||pl.kind==='hypervisor'){ head.textContent='Use a snapshot from '+(pl.label||'the platform')+arch; head.style.color='var(--cyan)'; }
+        else { head.textContent='No rollback point on this box'+arch; head.style.color='var(--yellow)'; }
+        (p.lines||[]).forEach(function(s){var li=document.createElement('li');li.textContent=s;ul.appendChild(li);});
+    }catch(e){ head.textContent='Could not check: '+(e.name==='AbortError'?'timed out':e.message); head.style.color='var(--red)'; }
+    finally{ clearTimeout(t); }
+};
+rbreadyLoad();
+})();
+</script>
+
   <!-- v10.3.1 — full-stack backups moved here from the console dashboard (collapsed by default).
      Backend: /api/console/stack-backup(s). Same-box restore is W12.d. -->
   <div class="card" id="stackbk-card">

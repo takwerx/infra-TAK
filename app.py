@@ -34843,12 +34843,21 @@ def _detect_disk_layout():
                 # whether the fold-in would actually be accepted.
                 out['fold_safe'] = home_used_b <= 2 * 1024 ** 3
 
-        has_free = vg_free_b >= 1024 ** 3
-        has_home = bool(out['home_lv']) and out['fold_safe'] and home_size_b >= 1024 ** 3
+        # ops #2461 W3: root never grows into the rollback reserve (start.sh and the
+        # broker's disk_reclaim keep it free), so the card must not promise it either.
+        # A /home fold-in fills the reserve first; only what is left past it reaches root.
+        reserve_b = _rollback_reserve_bytes(vg_size_b)
+        growable_b = max(0, vg_free_b - reserve_b)
+        out['rollback_reserve_gb'] = round(reserve_b / 1024 ** 3, 1)
+        out['growable_gb'] = round(growable_b / 1024 ** 3, 1)
+        has_free = growable_b >= 1024 ** 3
+        fold_gain_b = max(0, vg_free_b + home_size_b - reserve_b) - growable_b
+        has_home = (bool(out['home_lv']) and out['fold_safe'] and home_size_b >= 1024 ** 3
+                    and fold_gain_b >= 1024 ** 3)
         out['mode'] = ('both' if (has_free and has_home) else
                        'free_extents' if has_free else
                        'idle_home' if has_home else 'ok')
-        reclaimable_b = (vg_free_b if has_free else 0) + (home_size_b if has_home else 0)
+        reclaimable_b = (growable_b if has_free else 0) + (fold_gain_b if has_home else 0)
         out['reclaimable_gb'] = round(reclaimable_b / 1024 ** 3, 1)
         return out
     except Exception:
@@ -34860,6 +34869,374 @@ def _detect_disk_layout():
 def guarddog_disk_layout_api():
     """Read-only disk-layout report (WI-2). Drives the 'X GB reclaimable' card."""
     return jsonify({'success': True, 'layout': _detect_disk_layout()})
+
+
+# ---------------------------------------------------------------------------
+# ops #2461 W1/W3 — rollback readiness (PLAN-upgrade-rollback-and-offbox-backup).
+# What can bring THIS box back if an upgrade goes wrong: the platform (a provider or
+# hypervisor snapshot, or none on bare metal), whether root and TAK's data are on LVM
+# with room for a rollback point, separate /boot, and removable drives that could hold
+# a copy. Read-only everywhere. The same raw facts come from Server One / a remote
+# host through their SSH probes (_ROLLBACK_RAW_PY), and one parser reads both.
+# ---------------------------------------------------------------------------
+_ROLLBACK_RESERVE_MIN_VG = 100 * 1024 ** 3     # VG under 100 GiB → no reserve (W9)
+_ROLLBACK_RESERVE_MAX = 40 * 1024 ** 3
+_ROLLBACK_DATA_PATHS = ('/', '/var/lib/docker', '/opt/tak', '/var/lib/postgresql',
+                        '/var/lib/pgsql', '/opt/infratak', '/var/lib/infratak-backups')
+
+
+def _rollback_reserve_bytes(vg_size_b):
+    """Free VG space root is never grown into, so a rollback point (an LVM snapshot of
+    root, W4) has room before an upgrade. Fleet constant (hard rule 5), the SAME
+    arithmetic as start.sh _rollback_reserve_bytes() and the broker's (a test pins all
+    three): VG under 100 GiB → 0 (a small box needs every GB for TAK); otherwise 20 %
+    of the VG, at most 40 GiB. (The plan's 10 GiB floor never applies above 100 GiB.)"""
+    try:
+        v = int(vg_size_b)
+    except (TypeError, ValueError):
+        return 0
+    if v < _ROLLBACK_RESERVE_MIN_VG:
+        return 0
+    return min(v // 5, _ROLLBACK_RESERVE_MAX)
+
+
+# Substrings of DMI vendor/product/version/asset tag (lowercased, spaces removed) that
+# name a cloud whose console takes disk snapshots.
+_ROLLBACK_CLOUDS = (
+    ('amazon', 'AWS'), ('ec2', 'AWS'), ('google', 'Google Cloud'), ('digitalocean', 'DigitalOcean'),
+    ('hetzner', 'Hetzner Cloud'), ('linode', 'Akamai/Linode'), ('akamai', 'Akamai/Linode'),
+    ('vultr', 'Vultr'), ('oraclecloud', 'Oracle Cloud'), ('openstack', 'OpenStack cloud'),
+    ('scaleway', 'Scaleway'), ('alibaba', 'Alibaba Cloud'), ('upcloud', 'UpCloud'),
+    ('exoscale', 'Exoscale'),
+)
+_ROLLBACK_AZURE_TAG = '7783-7084-3265-9085-8269-3286-77'   # Azure's fixed chassis asset tag
+_ROLLBACK_HYPERVISORS = {
+    'vmware': 'VMware', 'oracle': 'VirtualBox', 'parallels': 'Parallels', 'bhyve': 'bhyve',
+    'apple': 'Apple Virtualization', 'microsoft': 'Hyper-V', 'qnx': 'QNX hypervisor',
+}
+_ROLLBACK_CONTAINERS = ('lxc', 'lxc-libvirt', 'openvz', 'docker', 'podman', 'systemd-nspawn',
+                        'rkt', 'wsl', 'proot', 'pouch')
+
+
+def _rollback_platform(raw):
+    """{kind, label, virt}. kind ∈ cloud | hypervisor | vps | bare_metal | unknown."""
+    virt = (raw.get('virt') or '').strip().lower()
+    dmi = raw.get('dmi') or {}
+    blob = ''.join((dmi.get(k) or '') for k in
+                   ('sys_vendor', 'product_name', 'product_version', 'chassis_asset_tag',
+                    'bios_vendor')).lower().replace(' ', '')
+    asset = (dmi.get('chassis_asset_tag') or '').strip()
+    vendor = (dmi.get('sys_vendor') or '').strip()
+    if not virt:
+        return {'kind': 'unknown', 'label': 'could not tell (systemd-detect-virt gave no answer)', 'virt': ''}
+    if virt == 'none':
+        model = (raw.get('dt_model') or '').strip() or ' '.join(
+            x for x in ((dmi.get('sys_vendor') or '').strip(), (dmi.get('product_name') or '').strip()) if x)
+        return {'kind': 'bare_metal', 'label': 'bare metal' + (f' ({model})' if model else ''), 'virt': virt}
+    if virt in _ROLLBACK_CONTAINERS:
+        return {'kind': 'vps', 'label': f'a {virt} container (only its host can snapshot it)', 'virt': virt}
+    if asset == _ROLLBACK_AZURE_TAG:
+        return {'kind': 'cloud', 'label': 'Azure', 'virt': virt}
+    for key, name in _ROLLBACK_CLOUDS:
+        if key in blob:
+            return {'kind': 'cloud', 'label': name, 'virt': virt}
+    if virt in _ROLLBACK_HYPERVISORS:
+        return {'kind': 'hypervisor', 'label': _ROLLBACK_HYPERVISORS[virt], 'virt': virt}
+    if virt in ('kvm', 'qemu') and (vendor.lower() == 'qemu' or 'proxmox' in blob or
+                                    'redhat' in blob or 'ovirt' in blob):
+        # Proxmox, libvirt, UTM and oVirt all report QEMU/Red Hat in DMI.
+        return {'kind': 'hypervisor', 'label': 'KVM/QEMU hypervisor (Proxmox, libvirt or similar)', 'virt': virt}
+    return {'kind': 'vps', 'label': f'a virtual machine ({virt}' + (f', {vendor}' if vendor else '') +
+                                    ') — the provider is unknown', 'virt': virt}
+
+
+def _rollback_src(s):
+    """findmnt SOURCE without a btrfs subvolume suffix (/dev/sda2[/@] → /dev/sda2)."""
+    return re.sub(r'\[.*\]$', '', (s or '').strip())
+
+
+def _rollback_profile_from_raw(raw):
+    """Pure parser: raw facts (from _rollback_raw_local() or the remote probe's
+    'rollback_raw') → the profile the Guard Dog card and the upgrade dialogs show."""
+    raw = raw or {}
+    gib = 1024 ** 3
+    plat = _rollback_platform(raw)
+    plat['arch'] = raw.get('arch') or ''
+
+    # LVM: lvs rows vg|lv|path|size|segtype|pool, plus realpath of each LV path so a
+    # /dev/mapper/vg-lv mount source maps to its LV without guessing dash escaping.
+    lvs = []
+    for line in (raw.get('lvs') or '').splitlines():
+        p = [x.strip() for x in line.split('|')]
+        if len(p) >= 5 and p[0] and p[1]:
+            lvs.append({'vg': p[0], 'lv': p[1], 'path': p[2], 'size': int(re.sub(r'\D', '', p[3]) or 0),
+                        'segtype': p[4], 'pool': p[5] if len(p) > 5 else ''})
+    real = raw.get('real') or {}
+    by_real = {}
+    for lv in lvs:
+        for k in (lv['path'], real.get(lv['path'])):
+            if k:
+                by_real[k] = lv
+    vgs = {}
+    for line in (raw.get('vgs') or '').splitlines():
+        p = [x.strip() for x in line.split('|')]
+        if len(p) >= 3 and p[0]:
+            vgs[p[0]] = {'size': int(re.sub(r'\D', '', p[1]) or 0), 'free': int(re.sub(r'\D', '', p[2]) or 0)}
+
+    def lv_for(src):
+        s = _rollback_src(src)
+        return by_real.get(s) or by_real.get(real.get(s) or '') or None
+
+    mounts = raw.get('mounts') or {}
+    root_lv = lv_for((mounts.get('/') or {}).get('source'))
+    paths = []
+    for path in _ROLLBACK_DATA_PATHS:
+        m = mounts.get(path)
+        if not m:
+            continue
+        lv = lv_for(m.get('source'))
+        paths.append({'path': path, 'mount': m.get('target') or '', 'source': _rollback_src(m.get('source')),
+                      'lv': f"{lv['vg']}/{lv['lv']}" if lv else '',
+                      'on_root': bool(root_lv and lv is root_lv)})
+    lvm = {'root_on_lvm': bool(root_lv), 'vg': '', 'root_lv': '', 'thin': False,
+           'vg_size_gb': 0, 'vg_free_gb': 0, 'reserve_gb': 0, 'snapshot_room': False,
+           'data_in_vg': False, 'paths': paths}
+    if root_lv:
+        vg = vgs.get(root_lv['vg']) or {'size': 0, 'free': 0}
+        reserve = _rollback_reserve_bytes(vg['size'])
+        thin = root_lv['segtype'] == 'thin'
+        lvm.update({'vg': root_lv['vg'], 'root_lv': root_lv['lv'], 'thin': thin,
+                    'vg_size_gb': round(vg['size'] / gib, 1), 'vg_free_gb': round(vg['free'] / gib, 1),
+                    'reserve_gb': round(reserve / gib, 1),
+                    # A thick snapshot needs free extents; 10 GiB is the plan's floor for
+                    # a useful one. A thin snapshot lives in the pool and needs none.
+                    'snapshot_room': thin or vg['free'] >= 10 * gib,
+                    'data_in_vg': all(p['lv'].split('/')[0] == root_lv['vg'] for p in paths if p['lv']) and
+                                  all(p['lv'] for p in paths)})
+    boot = {'boot_separate': bool((raw.get('boot') or {}).get('/boot')),
+            'efi_separate': bool((raw.get('boot') or {}).get('/boot/efi'))}
+
+    removable = []
+    try:
+        tree = json.loads(raw.get('lsblk') or '{}').get('blockdevices') or []
+    except Exception:
+        tree = []
+    for d in tree:
+        if (d.get('type') or '') != 'disk':
+            continue
+        rm = str(d.get('rm')).lower() in ('1', 'true')
+        hot = str(d.get('hotplug')).lower() in ('1', 'true')
+        tran = (d.get('tran') or '').lower()
+        if not (rm or hot or tran == 'usb'):
+            continue
+        free = 0
+        for c in [d] + list(d.get('children') or []):
+            try:
+                free += int(c.get('fsavail') or 0)
+            except (TypeError, ValueError):
+                pass
+        try:
+            size = int(d.get('size') or 0)
+        except (TypeError, ValueError):
+            size = 0
+        removable.append({'name': d.get('name') or '', 'tran': tran or ('removable' if rm else 'hotplug'),
+                          'size_gb': round(size / gib, 1), 'free_gb': round(free / gib, 1)})
+
+    # Plain lines for the card and the upgrade dialog (what can bring this box back).
+    lines = []
+    k = plat['kind']
+    if k == 'cloud':
+        lines.append(f"{plat['label']}: take a disk snapshot in the {plat['label']} console before an upgrade.")
+    elif k == 'hypervisor':
+        lines.append(f"{plat['label']}: take a VM snapshot on the hypervisor before an upgrade.")
+    elif k == 'vps':
+        lines.append(f"{plat['label']}: ask the provider whether a snapshot is possible.")
+    elif k == 'bare_metal':
+        lines.append('Bare metal: no provider snapshot exists. A disk image or a rollback point is the only way back.')
+    else:
+        lines.append('Platform unknown: check that a snapshot or disk image exists before an upgrade.')
+    if lvm['root_on_lvm']:
+        if lvm['snapshot_room']:
+            lines.append(f"Root is on LVM ({lvm['vg']}/{lvm['root_lv']}) with {lvm['vg_free_gb']} GB free: "
+                         'room for a rollback point.' + (' (thin pool)' if lvm['thin'] else ''))
+        else:
+            lines.append(f"Root is on LVM ({lvm['vg']}/{lvm['root_lv']}) but only {lvm['vg_free_gb']} GB is free: "
+                         'no room for a rollback point.')
+        off = [p['path'] for p in paths if not p['on_root']]
+        if off:
+            lines.append('Not on the root volume: ' + ', '.join(off) + '.')
+    else:
+        lines.append('Root is not on LVM: a rollback point is not possible on this box.')
+    if boot['boot_separate']:
+        lines.append('/boot is a separate partition' + (' (and /boot/efi)' if boot['efi_separate'] else '') +
+                     ': a rollback point must save it too.')
+    for r in removable:
+        lines.append(f"Removable drive {r['name']} ({r['tran']}, {r['size_gb']} GB, {r['free_gb']} GB free) "
+                     'can hold a copy.')
+    return {'platform': plat, 'lvm': lvm, 'boot': boot, 'removable': removable, 'lines': lines,
+            'rollback_point_possible': bool(lvm['root_on_lvm'] and lvm['snapshot_room'] and lvm['data_in_vg'])}
+
+
+# The remote collector (runs as root in the Server One / remote-host probes). Prints
+# nothing itself; the probe adds its result as out['rollback_raw']. Keep its keys in
+# step with _rollback_raw_local().
+_ROLLBACK_RAW_PY = r'''
+def _rb_raw():
+    import os, subprocess
+    def _r(argv, t=20):
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=t)
+            return (p.stdout or '').strip()
+        except Exception:
+            return ''
+    def _f(path):
+        try:
+            with open(path, 'rb') as fh:
+                return fh.read(256).decode('utf-8', 'replace').strip().strip('\x00')
+        except Exception:
+            return ''
+    raw = {'virt': _r(['systemd-detect-virt']), 'arch': os.uname().machine,
+           'dt_model': _f('/sys/firmware/devicetree/base/model'),
+           'dmi': {k: _f('/sys/class/dmi/id/' + k) for k in
+                   ('sys_vendor', 'product_name', 'product_version', 'chassis_asset_tag', 'bios_vendor')},
+           'lvs': _r(['lvs', '--noheadings', '--units', 'b', '--nosuffix', '--separator', '|',
+                      '-o', 'vg_name,lv_name,lv_path,lv_size,segtype,pool_lv']),
+           'vgs': _r(['vgs', '--noheadings', '--units', 'b', '--nosuffix', '--separator', '|',
+                      '-o', 'vg_name,vg_size,vg_free']),
+           'lsblk': (_r(['lsblk', '-J', '-b', '-o', 'NAME,RM,HOTPLUG,TRAN,SIZE,TYPE,FSAVAIL']) or
+                     _r(['lsblk', '-J', '-b', '-o', 'NAME,RM,HOTPLUG,TRAN,SIZE,TYPE'])),
+           'mounts': {}, 'boot': {}, 'real': {}}
+    for path in @@PATHS@@:
+        if not os.path.exists(path):
+            continue
+        o = _r(['findmnt', '-nr', '-o', 'SOURCE,TARGET', '-T', path]).split()
+        if len(o) >= 2:
+            raw['mounts'][path] = {'source': o[0], 'target': o[1]}
+    for path in ('/boot', '/boot/efi'):
+        raw['boot'][path] = bool(_r(['findmnt', '-n', '-o', 'SOURCE', path]))
+    for line in raw['lvs'].splitlines():
+        parts = [x.strip() for x in line.split('|')]
+        if len(parts) > 2 and parts[2]:
+            raw['real'][parts[2]] = os.path.realpath(parts[2])
+    for m in raw['mounts'].values():
+        s = m['source'].split('[')[0]
+        raw['real'][s] = os.path.realpath(s)
+    return raw
+'''.replace('@@PATHS@@', repr(_ROLLBACK_DATA_PATHS))
+
+
+def _rollback_raw_local():
+    """The same raw facts as _ROLLBACK_RAW_PY, collected on this box. Platform, mounts
+    and lsblk read unprivileged; lvs/vgs read PV metadata and go through the broker
+    (read-only allowlist), like _detect_disk_layout()."""
+    def _r(argv, priv=False, t=20):
+        try:
+            p = subprocess.run(_sudo_wrap(argv) if priv else argv, capture_output=True, text=True, timeout=t)
+            return (p.stdout or '').strip()
+        except Exception:
+            return ''
+
+    def _f(path):
+        try:
+            with open(path, 'rb') as fh:
+                return fh.read(256).decode('utf-8', 'replace').strip().strip('\x00')
+        except Exception:
+            return ''
+    raw = {'virt': _r(['systemd-detect-virt']), 'arch': os.uname().machine,
+           'dt_model': _f('/sys/firmware/devicetree/base/model'),
+           'dmi': {k: _f('/sys/class/dmi/id/' + k) for k in
+                   ('sys_vendor', 'product_name', 'product_version', 'chassis_asset_tag', 'bios_vendor')},
+           'lvs': _r(['lvs', '--noheadings', '--units', 'b', '--nosuffix', '--separator', '|',
+                      '-o', 'vg_name,lv_name,lv_path,lv_size,segtype,pool_lv'], priv=True),
+           'vgs': _r(['vgs', '--noheadings', '--units', 'b', '--nosuffix', '--separator', '|',
+                      '-o', 'vg_name,vg_size,vg_free'], priv=True),
+           # util-linux < 2.33 (Rocky/RHEL 8) has no FSAVAIL column: retry without it.
+           'lsblk': (_r(['lsblk', '-J', '-b', '-o', 'NAME,RM,HOTPLUG,TRAN,SIZE,TYPE,FSAVAIL']) or
+                     _r(['lsblk', '-J', '-b', '-o', 'NAME,RM,HOTPLUG,TRAN,SIZE,TYPE'])),
+           'mounts': {}, 'boot': {}, 'real': {}}
+    for path in _ROLLBACK_DATA_PATHS:
+        if not os.path.exists(path):
+            continue
+        o = _r(['findmnt', '-nr', '-o', 'SOURCE,TARGET', '-T', path]).split()
+        if len(o) >= 2:
+            raw['mounts'][path] = {'source': o[0], 'target': o[1]}
+    for path in ('/boot', '/boot/efi'):
+        raw['boot'][path] = bool(_r(['findmnt', '-n', '-o', 'SOURCE', path]))
+    for line in raw['lvs'].splitlines():
+        parts = [x.strip() for x in line.split('|')]
+        if len(parts) > 2 and parts[2]:
+            raw['real'][parts[2]] = os.path.realpath(parts[2])
+    for m in raw['mounts'].values():
+        s = _rollback_src(m['source'])
+        raw['real'][s] = os.path.realpath(s)
+    return raw
+
+
+def _rollback_profile():
+    """This box's rollback profile (read-only). Never raises."""
+    try:
+        return _rollback_profile_from_raw(_rollback_raw_local())
+    except Exception as e:
+        return {'platform': {'kind': 'unknown', 'label': f'detection failed: {str(e)[:100]}', 'virt': ''},
+                'lvm': {'root_on_lvm': False, 'paths': []}, 'boot': {}, 'removable': [],
+                'lines': ['Platform unknown: check that a snapshot or disk image exists before an upgrade.'],
+                'rollback_point_possible': False}
+
+
+# W2 — the typed acknowledgment fits the box. A cloud, hypervisor or VPS box keeps its
+# snapshot phrase (the old phrase stays valid, so scripts and runbooks keep working).
+# Bare metal has no provider snapshot, so "I have a snapshot" would be a false promise:
+# it gets a disk-image phrase. Every box can also take the honest "no rollback" phrase.
+_ROLLBACK_ACK_NONE = 'I have no rollback and accept rebuild and restore'
+_ROLLBACK_ACK_IMAGE = 'I have a disk image'
+
+
+def _rollback_ack_options(snapshot_phrase, profile):
+    """Phrases the upgrade's acknowledge check accepts for a box with this profile.
+    First item is the one the dialog shows first. Unknown platform → every phrase."""
+    kind = ((profile or {}).get('platform') or {}).get('kind') or 'unknown'
+    if kind == 'bare_metal':
+        return [_ROLLBACK_ACK_IMAGE, _ROLLBACK_ACK_NONE]
+    if kind in ('cloud', 'hypervisor', 'vps'):
+        return [snapshot_phrase, _ROLLBACK_ACK_NONE]
+    return [snapshot_phrase, _ROLLBACK_ACK_IMAGE, _ROLLBACK_ACK_NONE]
+
+
+def _rollback_ack_check(add, ack, snapshot_phrase, profile, what):
+    """The shared 'acknowledge' check for the three upgrade preflights."""
+    opts = _rollback_ack_options(snapshot_phrase, profile)
+    if ack in opts:
+        add('acknowledge', True, 'no rollback accepted: a failure means rebuild and restore'
+            if ack == _ROLLBACK_ACK_NONE else 'rollback acknowledged')
+        return
+    add('acknowledge', False, 'type exactly one of: ' + ' / '.join(f'"{o}"' for o in opts) +
+        f' — confirm what can bring {what} back')
+
+
+def _rollback_profile_remote(d):
+    """Profile from a Server One / remote-host probe answer (d['rollback_raw']); an older
+    or failed collector gives the 'unknown' profile (every phrase accepted)."""
+    raw = (d or {}).get('rollback_raw')
+    if not isinstance(raw, dict):
+        return {'platform': {'kind': 'unknown', 'label': 'could not tell (the probe gave no platform facts)',
+                             'virt': ''},
+                'lvm': {'root_on_lvm': False, 'paths': []}, 'boot': {}, 'removable': [],
+                'lines': ['Platform unknown: check that a snapshot or disk image exists before an upgrade.'],
+                'rollback_point_possible': False}
+    try:
+        return _rollback_profile_from_raw(raw)
+    except Exception as e:
+        return {'platform': {'kind': 'unknown', 'label': f'detection failed: {str(e)[:100]}', 'virt': ''},
+                'lvm': {'root_on_lvm': False, 'paths': []}, 'boot': {}, 'removable': [],
+                'lines': ['Platform unknown: check that a snapshot or disk image exists before an upgrade.'],
+                'rollback_point_possible': False}
+
+
+@app.route('/api/guarddog/rollback-profile')
+@login_required
+def guarddog_rollback_profile_api():
+    """ops #2461 W1 — read-only Rollback readiness report for this box."""
+    return jsonify({'success': True, 'profile': _rollback_profile()})
 
 
 @app.route('/api/console/disk/reclaim', methods=['POST'])
@@ -123562,6 +123939,75 @@ def _stack_backup_prune(keep_label, plog=None):
         save_settings(s)
 
 
+# W7 (ops #2461): what a rebuilt database server needs besides the cot dump. Runs on Server One as root,
+# read-only. The PostgreSQL folders belong to the postgres account, so a name there is opened without
+# following a link and only a normal file is read: root must not be sent to another file.
+_S1_PGCONFIG_PY = r'''
+import base64, json, os, stat, subprocess, sys
+LIMIT = 262144
+def run(argv):
+    try:
+        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, cwd="/")
+        return r.stdout.decode("utf-8", "replace").strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+def show(name):
+    return run(["runuser", "-u", "postgres", "--", "psql", "-X", "-q", "-tA", "-c", "SHOW " + name])
+files, missing = {}, []
+def take(name, path, needed):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > LIMIT:
+                raise OSError("not a normal file, or too large")
+            data = b""
+            while len(data) <= LIMIT:
+                part = os.read(fd, 65536)
+                if not part:
+                    break
+                data += part
+        finally:
+            os.close(fd)
+        if len(data) > LIMIT:
+            raise OSError("too large")
+        files[name] = base64.b64encode(data).decode()
+    except OSError:
+        if needed:
+            missing.append(name)
+conf, hba, data = show("config_file"), show("hba_file"), show("data_directory")
+for name, path in (("postgresql.conf", conf), ("pg_hba.conf", hba)):
+    take(name, path, True) if path.startswith("/") else missing.append(name)
+if data.startswith("/"):
+    for name in ("infratak-db.crt", "infratak-db.key"):
+        take(name, os.path.join(data, name), False)
+for name, path in (("ufw-user.rules", "/etc/ufw/user.rules"), ("firewalld-public.xml", "/etc/firewalld/zones/public.xml")):
+    take(name, path, False)
+print("INFRATAK-PGCONFIG " + json.dumps({"files": files, "missing": missing}))
+'''
+_S1_PGCONFIG_NAMES = ('postgresql.conf', 'pg_hba.conf', 'infratak-db.crt', 'infratak-db.key',
+                       'ufw-user.rules', 'firewalld-public.xml')
+
+
+def _stack_s1_pgconfig():
+    """Server One's PostgreSQL settings, TLS files and firewall rules as ({name: bytes}, [missing names]).
+    None when this is not a split install with its own database server. Raises when it cannot be read;
+    the text of the error never holds file content (the TLS key is in the answer)."""
+    s1, _why = _dbserver_target()
+    if not s1:
+        return None
+    ok, out = _ssh_probe(s1, _dbserver_priv(s1) + '/usr/bin/python3 -I -c ' + shlex.quote(_S1_PGCONFIG_PY), timeout=90)
+    line = next((ln for ln in reversed((out or '').splitlines()) if ln.startswith('INFRATAK-PGCONFIG ')), '')
+    if not line:
+        raise RuntimeError('the database server did not answer' if not ok else 'the database server sent no usable answer')
+    try:
+        d = json.loads(line[len('INFRATAK-PGCONFIG '):])
+        files = {n: _b64.b64decode(d['files'][n], validate=True) for n in _S1_PGCONFIG_NAMES if n in d['files']}
+        return files, [n for n in _S1_PGCONFIG_NAMES if n in d.get('missing', [])]
+    except Exception:
+        raise RuntimeError('the database server sent an unreadable answer') from None
+
+
 def _stack_backup(label=None, plog=None):
     """Take a full-stack backup. Returns (True, manifest) or (False, manifest|error).
 
@@ -123708,6 +124154,29 @@ def _stack_backup(label=None, plog=None):
             mtx += [(f'webeditor/{n}', src) for n, src in _files('/opt/mediamtx-webeditor')
                     if n.endswith(('.json', '.yml', '.yaml', '.conf'))]
             _tar_in('mediamtx-config', mtx)
+
+        # 3b. Split install: the database server's own config (W7, ops #2461). The cot dump is in the TAK
+        #     snapshot. Kind 'reference': kept for a rebuild by hand, a restore never writes it to the
+        #     live database server. A problem here is a warning: it must not turn a backup that was
+        #     complete before this step into a failed one (the OS upgrade refuses a failed backup).
+        if _installed('takserver'):
+            try:
+                got = _stack_s1_pgconfig()
+                if got and got[0]:
+                    tar_path = os.path.join(stage, 'serverone-pgconfig.tar.gz')
+                    with _tarfile.open(tar_path, 'w:gz') as tf:
+                        for n, data in got[0].items():
+                            ti = _tarfile.TarInfo(n)
+                            ti.size, ti.mode, ti.mtime = len(data), 0o600, int(time.time())
+                            tf.addfile(ti, _io.BytesIO(data))
+                    _copy_in(tar_path, 'serverone-pgconfig.tar.gz', 'reference',
+                             'database server config, for a rebuild by hand')
+                if got and (got[1] or not got[0]):
+                    raise RuntimeError('not read: ' + (', '.join(got[1]) or 'every file'))
+            except Exception as e:
+                manifest['warnings'] = [f'database server config: {str(e)[:200]}']
+                plog(f"  stack backup: WARNING — database server config: {str(e)[:200]} "
+                     "(the backup goes on; the database itself is in the TAK snapshot)")
 
         # 4. Node-RED — global context, config-backups/ (latest.json) and the flows, as
         #    data/... paths. Archived inside the container: `docker cp nodered:/data` fails
@@ -124380,6 +124849,9 @@ def _stack_restore(label, plog=None):
     except Exception as e:
         return False, f'verification failed, nothing was changed: {str(e)[:300]}'
     plog(f"  restore: all {len(parts)} parts verified")
+    for name, p in parts.items():
+        if p['kind'] == 'reference':
+            plog(f"  restore: {name} is kept for a rebuild by hand and is not written back ({os.path.join(dest, name)})")
 
     mods = detect_modules(fresh=True) or {}
     failed, stopped = [], []
@@ -135053,11 +135525,12 @@ def _os_upgrade_preflight(for_start=False, data=None):
     else:
         add('containers', True, f'{len(running)} running container(s) recorded as the baseline' + (': ' + ', '.join(running) if running else ''))
 
-    # 9. Typed acknowledgment — start only.
+    # 9. Typed acknowledgment — start only. ops #2461 W2: the phrase fits the platform.
+    rollback = _rollback_profile()
+    rollback['ack_options'] = _rollback_ack_options(_OS_UPGRADE_ACK, rollback)
     if for_start:
         ack = ((data or {}).get('acknowledge') or '').strip()
-        add('acknowledge', ack == _OS_UPGRADE_ACK, 'snapshot acknowledged' if ack == _OS_UPGRADE_ACK
-            else f'type exactly "{_OS_UPGRADE_ACK}" to confirm a VPS snapshot or off-box backup exists')
+        _rollback_ack_check(add, ack, _OS_UPGRADE_ACK, rollback, 'this box')
 
     services = _os_upgrade_service_baseline()
     baseline = {
@@ -135071,7 +135544,8 @@ def _os_upgrade_preflight(for_start=False, data=None):
             'irreversible': list(_OS_UPGRADE_IRREVERSIBLE), 'baseline': baseline,
             # the modal's Install updates / Reboot actions key off these (same as dbserver/rhost)
             'pending_count': None if pend is None else len(pend), 'reboot_required': bool(rb),
-            'os_type': os_type, 'os_name': os_name, 'from': _OS_UPGRADE_FROM, 'to': _OS_UPGRADE_TO}
+            'os_type': os_type, 'os_name': os_name, 'from': _OS_UPGRADE_FROM, 'to': _OS_UPGRADE_TO,
+            'rollback': rollback}
 
 
 def _os_upgrade_script(install_dir, console_user, console_port, pg_expect=''):
@@ -136165,10 +136639,22 @@ def _dbserver_probe_text(mode):
     if mode not in ('full', 'status'):
         raise ValueError(f'bad probe mode {mode!r}')
     jobs = {k: {'unit': v['unit'], 'dir': v['dir']} for k, v in _DBSERVER_JOBS.items()}
-    return (_DBSERVER_PROBE_PY.replace("'@@MODE@@'", repr(mode))
-            .replace('@@PENDING_PY@@', repr(_OS_UPGRADE_PENDING_PY))
-            .replace('@@SERVICES@@', repr(list(_DBSERVER_SERVICES)))
-            .replace('@@JOBS@@', repr(jobs)))
+    return _rollback_probe_hook(_DBSERVER_PROBE_PY.replace("'@@MODE@@'", repr(mode))
+                                .replace('@@PENDING_PY@@', repr(_OS_UPGRADE_PENDING_PY))
+                                .replace('@@SERVICES@@', repr(list(_DBSERVER_SERVICES)))
+                                .replace('@@JOBS@@', repr(jobs)))
+
+
+def _rollback_probe_hook(text):
+    """ops #2461 W1: a full probe of Server One or a remote host also returns the raw
+    rollback facts (out['rollback_raw']); _rollback_profile_from_raw() reads them. A
+    failure there leaves None and never breaks the probe."""
+    hook = (_ROLLBACK_RAW_PY + "\nif MODE == 'full':\n    try:\n        out['rollback_raw'] = _rb_raw()\n"
+            "    except Exception:\n        out['rollback_raw'] = None\n")
+    marker = "print('INFRATAK-PROBE "
+    if text.count(marker) != 1:
+        raise ValueError('probe text must print INFRATAK-PROBE exactly once')
+    return text.replace(marker, hook + marker)
 
 
 def _dbserver_routes_available(settings=None):
@@ -136687,11 +137173,13 @@ def _dbserver_preflight(for_start=False, data=None, settings=None, probe=None):
         f"{len(bl['hostssl'] or [])} hostssl rule(s), ufw {('%s, %d rule(s)' % (ufw.get('status') or '?', len(ufw.get('rules') or []))) if bl['ufw'] else 'not installed'}, "
         f"services: {', '.join(bl['services']) or 'none'}")
 
-    # 11. Typed acknowledgment — start only.
+    # 11. Typed acknowledgment — start only. ops #2461 W2: the phrase fits the platform.
+    rollback = _rollback_profile_remote(d)
+    rollback['ack_options'] = _rollback_ack_options(_DBSERVER_ACK, rollback)
+    res['rollback'] = rollback
     if for_start:
         ack = ((data or {}).get('acknowledge') or '').strip()
-        add('acknowledge', ack == _DBSERVER_ACK, 'snapshot acknowledged' if ack == _DBSERVER_ACK
-            else f'type exactly "{_DBSERVER_ACK}" to confirm a snapshot of the database server exists')
+        _rollback_ack_check(add, ack, _DBSERVER_ACK, rollback, 'the database server')
     res['ok'] = all(c['pass'] for c in checks)
     return res
 
@@ -137433,10 +137921,10 @@ def _rhost_probe_text(mode):
     if mode not in ('full', 'status'):
         raise ValueError(f'bad probe mode {mode!r}')
     jobs = {k: {'unit': v['unit'], 'dir': v['dir']} for k, v in _RHOST_JOBS.items()}
-    return (_RHOST_PROBE_PY.replace("'@@MODE@@'", repr(mode))
-            .replace('@@PENDING_PY@@', repr(_OS_UPGRADE_PENDING_PY))
-            .replace('@@SERVICES@@', repr(list(_RHOST_SERVICES)))
-            .replace('@@JOBS@@', repr(jobs)))
+    return _rollback_probe_hook(_RHOST_PROBE_PY.replace("'@@MODE@@'", repr(mode))
+                                .replace('@@PENDING_PY@@', repr(_OS_UPGRADE_PENDING_PY))
+                                .replace('@@SERVICES@@', repr(list(_RHOST_SERVICES)))
+                                .replace('@@JOBS@@', repr(jobs)))
 
 
 def _rhost_key(host):
@@ -137822,11 +138310,13 @@ def _rhost_preflight(key, for_start=False, data=None, settings=None, probe=None)
     add('baseline', True, f"{len(bl['containers'])} running container(s), {len(bl['ports'])} listening port(s), "
         f"services: {', '.join(bl['services']) or 'none'}")
 
-    # 10. Typed acknowledgment — start only.
+    # 10. Typed acknowledgment — start only. ops #2461 W2: the phrase fits the platform.
+    rollback = _rollback_profile_remote(d)
+    rollback['ack_options'] = _rollback_ack_options(_RHOST_ACK, rollback)
+    res['rollback'] = rollback
     if for_start:
         ack = ((data or {}).get('acknowledge') or '').strip()
-        add('acknowledge', ack == _RHOST_ACK, 'snapshot acknowledged' if ack == _RHOST_ACK
-            else f'type exactly "{_RHOST_ACK}" to confirm a snapshot of {entry["host"]} exists')
+        _rollback_ack_check(add, ack, _RHOST_ACK, rollback, entry['host'])
     res['ok'] = all(c['pass'] for c in checks)
     return res
 
