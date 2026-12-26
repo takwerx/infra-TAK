@@ -76,10 +76,19 @@ CONTAINER_OLD = ['container-v10.0.1', 'container-v10.1.67', 'container-v10.2.0',
 # Module-level names of app.py the pieces under test use. A name that is not there yet is
 # skipped, so the first test can also run against a tree from before this change.
 APP_NAMES = ('LE_RENEW_PASS_ENV', '_LE_RENEW_TOK', 'TAK_CONTAINER', 'LE_JKS', 'LE_JKS_WRITE_SH',
-             'LE_RENEW_NATIVE_WRITE', 'LE_JKS_IN_CONTAINER_SH', 'LE_RENEW_CONTAINER_MARK',
+             'LE_RENEW_AS_TAK_2522', 'LE_RENEW_AS_TAK', 'LE_RENEW_DOCKER_LIMIT',
+             'LE_RENEW_DOCKER_WRITE_LIMIT', '_LE_NATIVE_WRITE_FMT',
+             'LE_RENEW_NATIVE_WRITE', 'LE_RENEW_NATIVE_WRITE_2522', '_LE_NATIVE_READ_TAIL',
+             'LE_RENEW_NATIVE_READ_2522', 'LE_RENEW_NATIVE_READ', '_LE_NATIVE_LOG_LINE',
+             '_LE_CONTAINER_LOG_LINE', '_LE_JKS_DIR', '_LE_CLEAN_NOTE', 'LE_RENEW_NATIVE_CLEAN',
+             'LE_JKS_IN_CONTAINER_SH', 'LE_RENEW_CONTAINER_MARK', 'LE_RENEW_CONTAINER_CLEAN',
+             '_LE_CONTAINER_READ_2522', 'LE_RENEW_CONTAINER_READ', '_LE_CONTAINER_WRITE_2522',
+             'LE_RENEW_CONTAINER_WRITE',
              '_le_renew_container_tail', '_LE_NATIVE_LAST_RE', '_LE_WORK_LINES',
              '_le_renew_text_pass_from_env', '_le_renew_text_account_write_native',
-             '_le_renew_text_account_write_container', '_le_renew_text_account_write')
+             '_le_renew_text_account_write_container', '_le_renew_text_account_write',
+             '_le_renew_text_tighter_native', '_le_renew_text_tighter_container',
+             '_le_renew_text_tighter')
 
 
 def _seg(node):
@@ -147,6 +156,10 @@ def _mode(p):
 # Each stub writes "<name> AS:<root|tak> ARGV:<argv>" to a record. `runuser -u tak --` and
 # `docker exec` (the container runs as its own account) set AS to tak for what they start.
 # The file commands then run for real, so the files a script leaves can be checked.
+# A read of the keystore (`keytool -list`) adds a "keytool-read" line: who ran it, whether the
+# keystore password was in its environment, and whether it came on standard input.
+# `runuser` adds a "tak-child" line: the names of the environment variables it gives on.
+# A file "<record>.hang-read" or "<record>.hang-write" makes that step stay (a hung process).
 
 _REC = 'printf \'%s AS:%s ARGV:%s\\n\' "${0##*/}" "${LE_TEST_AS:-root}" "$*" >> "@REC@"\n'
 _REAL = 'PATH="@PATH@" exec "${0##*/}" "$@"\n'
@@ -158,6 +171,7 @@ STUBS = {
     'chown': _REC + 'exit 0\n',                 # a test account cannot give a file away
     # `mv -T` is GNU. On a system without it (a developer Mac) the same rename(2) is done here.
     'mv': _REC + r'''
+        [ ! -e "@REC@.hang-write" ] || PATH="@PATH@" exec sleep 600
         if [ "$1" = "-fT" ] && ! PATH="@PATH@" mv --version >/dev/null 2>&1; then
           exec "@PY@" -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$2" "$3"
         fi
@@ -175,7 +189,17 @@ STUBS = {
         exit 0
     ''',
     'keytool': _REC + r'''
-        case "$*" in *-importkeystore*) ;; *) exit 0 ;; esac
+        case "$*" in
+          *-list*)
+            pw=""
+            case "$*" in *-storepass*) ;; *) read -r pw || true ;; esac
+            printf 'keytool-read AS:%s ENVPASS:%s STDINPASS:%s\n' "${LE_TEST_AS:-root}" \
+              "${INFRATAK_STOREPASS:+yes}" "${pw:+yes}" >> "@REC@"
+            [ ! -e "@REC@.hang-read" ] || PATH="@PATH@" exec sleep 600
+            exit 0 ;;
+          *-importkeystore*) ;;
+          *) exit 0 ;;
+        esac
         if [ -n "${LE_TEST_KEYTOOL_FAIL-}" ]; then echo "keytool error: test" >&2; exit 1; fi
         [ -n "${INFRATAK_STOREPASS-}" ] || { echo "keytool: no password" >&2; exit 1; }
         dst=""; src=""; prev=""
@@ -205,6 +229,8 @@ STUBS = {
     'runuser': _REC + r'''
         [ "$1 $2 $3" = "-u tak --" ] || exit 64
         shift 3
+        printf 'tak-child ENVPASS:%s VARS:%s\n' "${INFRATAK_STOREPASS:+yes}" \
+          "$(env | cut -d= -f1 | sort | tr '\n' ' ')" >> "@REC@"
         LE_TEST_AS=tak exec "$@"
     ''',
     'setsid': _REC + r'''
@@ -212,6 +238,13 @@ STUBS = {
         shift
         exec "$@"
     ''',
+    # `timeout -k 10 N CMD`: the stub runs CMD with no limit (a Mac has no `timeout`).
+    'timeout': _REC + r'''
+        [ "$1" = "-k" ] || exit 64
+        shift 3
+        exec "$@"
+    ''',
+    'find': _REC + _REAL,
     'systemctl': _REC + 'exit 0\n',
     'sleep': 'exit 0\n',
     'date': 'case "$*" in *%s*) echo 1800000000 ;; *) echo 2026-12-21T08:00:00-08:00 ;; esac\n',
@@ -253,19 +286,20 @@ class StubBox:
         env = {k: v for k, v in os.environ.items() if k not in ('INFRATAK_STOREPASS', 'LE_TEST_AS')}
         env['PATH'] = f'{self.bin}{os.pathsep}{env["PATH"]}'
         env.update(env_extra)
-        return subprocess.run(['bash', str(script)], capture_output=True, text=True, env=env, timeout=60)
+        return subprocess.run(['bash', str(script)], capture_output=True, text=True, env=env, timeout=60,
+                              stdin=subprocess.DEVNULL)
 
     def record(self):
         return self.rec.read_text() if self.rec.exists() else ''
 
     def root_steps_in_files(self):
         """Record lines of a command root ran that names the TAK account's folder. Not counted:
-        a read of the keystore (`keytool -list`), and the launchers (`setsid`, `runuser`,
-        `docker exec`), which give the work to the account: what they start has its own line."""
+        the launchers (`setsid`, `timeout`, `runuser`, `docker exec`), which give the work to
+        the account: what they start has its own line."""
         hits = [ln for ln in self.record().splitlines()
                 if re.match(r'\w+ AS:root ARGV:', ln) and str(self.files) in ln]
         return [ln for ln in hits
-                if not re.match(r'(keytool AS:root ARGV:-list |(setsid|runuser|docker) AS:root ARGV:)', ln)]
+                if not re.match(r'(setsid|timeout|runuser|docker) AS:root ARGV:', ln)]
 
     def restarted(self):
         return [ln for ln in self.record().splitlines()
@@ -314,10 +348,12 @@ def test_daily_script_text_names_the_tak_folder_only_where_its_owner_works(kind)
     ns = _app_ns()
     if kind == 'native':
         rest = text.replace(ns['LE_RENEW_NATIVE_WRITE'], '').replace(f'JKS="{JKS}"', '')
+        rest = rest.replace(ns['LE_RENEW_NATIVE_CLEAN'], '')       # ops #2541: run by the TAK account
         assert text.count(ns['LE_RENEW_NATIVE_WRITE']) == 1
         assert text.index(ns['LE_RENEW_NATIVE_WRITE']) < text.index('systemctl restart takserver')
     else:
         rest = text.replace(ns['LE_JKS_IN_CONTAINER_SH'], '').replace(f'JKS={JKS}', '')
+        rest = rest.replace(ns['LE_RENEW_CONTAINER_CLEAN'], '')    # ops #2541: run in the container
         assert text.count(ns['LE_JKS_IN_CONTAINER_SH']) == 1
         assert ns['LE_RENEW_CONTAINER_MARK'] in text
         assert 'P12=' not in text and '$P12' not in text
@@ -399,7 +435,7 @@ class Console:
     """The start-up steps of app.py, run on files in a folder that stands for the box."""
 
     STEPS = ('_startup_heal_le_renewal_script', '_startup_le_renewal_pass_off_argv',
-             '_startup_le_renewal_account_write')
+             '_startup_le_renewal_account_write', '_startup_le_renewal_tighter')
 
     def __init__(self, root, path=NEW, verify_ok=True):
         self.root = pathlib.Path(root)
@@ -466,12 +502,13 @@ def test_start_up_gives_an_installed_script_the_new_last_write(tmp_path, name):
     # Root no longer names the TAK account's folder, apart from the JKS= line it reads.
     if name.startswith('native'):
         block = ns['LE_RENEW_NATIVE_WRITE']
-        rest = new.replace(block, '').replace(f'JKS="{JKS}"', '')
+        rest = new.replace(block, '').replace(f'JKS="{JKS}"', '').replace(ns['LE_RENEW_NATIVE_CLEAN'], '')
         assert new.index(block) < new.index('systemctl restart takserver')
         assert '/tmp/takserver-le.' not in new.replace('rm -f /tmp/takserver-le.p12 /tmp/takserver-le.jks\n', '')
     else:
         block = ns['LE_JKS_IN_CONTAINER_SH']
         rest = re.sub(r'(?m)^JKS="?%s"?$' % re.escape(JKS), '', new.replace(block, ''))
+        rest = rest.replace(ns['LE_RENEW_CONTAINER_CLEAN'], '')
         assert 'P12' not in new and 'TAK_UID' not in new
         assert new.index(block) < new.index('docker restart takserver')
     assert new.count(block) == 1
@@ -583,6 +620,7 @@ def test_start_up_step_runs_after_the_password_step_and_before_the_revive():
     calls = ['            _startup_heal_le_renewal_script()\n',
              '            _startup_le_renewal_pass_off_argv()      # ops #1530\n',
              '            _startup_le_renewal_account_write()      # ops #2522\n',
+             '            _startup_le_renewal_tighter()            # ops #2541\n',
              '            _startup_heal_missing_le_keystore()\n']
     at = [APP.index(c) for c in calls]
     assert all(APP.count(c) == 1 for c in calls) and at == sorted(at)
