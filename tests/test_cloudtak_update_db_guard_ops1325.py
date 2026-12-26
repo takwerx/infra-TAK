@@ -241,6 +241,7 @@ def _run_update(tmp_path, monkeypatch, **kw):
         '_CLOUDTAK_REMOTE_MEDIA_PERL': 'true',
         '_CLOUDTAK_REMOTE_TILES_LIVE_PERL': 'true',
         '_CLOUDTAK_REMOTE_FILES_CONFIG_PERL': 'true',   # ops #1924: the 5.9 file-config fallback
+        '_CLOUDTAK_REMOTE_PMTILES_ARCH_PERL': 'true',   # ops #2721: the events image's pmtiles download
     }
     for t in top:
         if t not in _REAL:
