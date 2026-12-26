@@ -11712,8 +11712,9 @@ def _hardening_control_w1():
 #                                              of ours uses (the broker accepts no other line)
 # ops #2412: `tls` (kernel TLS, CVE-2026-145930 "Dirty Wrap") is the 10th. It is the only one with
 # `/bin/false`: loading the module by name must FAIL, and `/bin/true` makes that exit 0. Nothing of ours uses kernel
-# TLS. The file stops new loads only: a tls that is loaded now stays until the next restart (the broker
-# has no rmmod), so verify says so. An old broker refuses the tls line: apply then writes the nine
+# TLS. The file stops new loads only. Apply asks the broker to unload a loaded tls and retries for
+# about a minute while a connection holds it; only when no retry runs does a loaded tls stay until
+# the next restart, and then verify says so (ops #2742). An old broker refuses the tls line: apply then writes the nine
 # old modules and records `tls_pending` (verify fails with that reason until the broker is current).
 # `sysctl -w` goes through the broker, which allows net., vm., fs. and dev. only: a kernel.
 # value is written to the file and takes effect at the next boot (Ubuntu already runs both
@@ -11845,7 +11846,7 @@ def _hh_unload_tls():
     The root broker's op `unload_tls` runs exactly `modprobe -r tls`: the console sends no module
     name or flag, so this cannot unload anything else. Never raises. It fails harmlessly when the
     module is in use or the broker is older than this console (it answers `unknown op`): the
-    caller then says 'restart to finish'."""
+    caller then retries for a minute, or says 'restart to finish' when no retry can start."""
     if not _sys.platform.startswith('linux'):
         return False, 'not Linux'
     if _broker_should_route() and _broker_available():
@@ -11912,11 +11913,28 @@ def _hh_unload_tls_until_free(tries=60, first=0.5, wait=1.0, sleep=time.sleep):
         return False
 
 
+def _hh_unload_running():
+    """True while the retry thread above is alive. Then a loaded tls goes by itself, within about
+    a minute, and the operator needs no restart (ops #2742). Never raises."""
+    try:
+        return any(t.name == 'hh-unload-tls' for t in threading.enumerate())
+    except Exception:
+        return False
+
+
+# What W8 says while tls is loaded (ops #2742). The first is true only while the retry runs
+# (about a minute at most); the second is true when no retry runs (it gave up, an old broker, no
+# broker route), because only a restart removes a loaded module then.
+_HH_TLS_WAIT = ('tls is loaded now: it unloads by itself within about a minute, no restart needed '
+                '(reload this page to see it green)')
+_HH_TLS_RESTART = 'tls is loaded now: restart the server to finish'
+
+
 def _hh_unload_tls_later(why=''):
     """Start the retry above in a thread, one at a time. The caller never waits for it: the
     request that asked may be the one holding tls. Returns True when a thread was started."""
     try:
-        if any(t.name == 'hh-unload-tls' for t in threading.enumerate()):
+        if _hh_unload_running():
             return False
         if any(t in (why or '') for t in _HH_UNLOAD_FINAL):
             return False
@@ -11990,11 +12008,12 @@ def _hh_apply(h, log):
             if ok_u and not _hh_tls_loaded():
                 tls_note = 'tls was loaded: unloaded now'
             else:
-                tls_note = 'tls is loaded now: restart the server to finish' + (
-                    ' (%s)' % why_u if why_u else '')
                 # A TLS connection (this request's own) holds it for now: try again in the background.
-                if _hh_unload_tls_later(why_u):
-                    tls_note += '; trying again for a minute'
+                # While that retry runs the module goes by itself: no restart (ops #2742).
+                if _hh_unload_tls_later(why_u) or _hh_unload_running():
+                    tls_note = _HH_TLS_WAIT
+                else:
+                    tls_note = _HH_TLS_RESTART + (' (%s)' % why_u if why_u else '')
         h.setdefault('applied', {})['W8_host'] = state
         log('W8: %d kernel settings, %d unused modules blocked%s' % (
             len(items), len(state_modules),
@@ -12066,7 +12085,7 @@ def _hh_verify(h):
     if st.get('tls_pending'):
         notes.append('tls NOT blocked yet: the root broker is older than the console')
     if 'tls' in (st.get('modules') or []) and _hh_tls_loaded():
-        notes.append('tls is loaded now: restart the server to finish')
+        notes.append(_HH_TLS_WAIT if _hh_unload_running() else _HH_TLS_RESTART)
     if problems or notes:
         return (False, '; '.join(problems + notes)[:300])
     return (True, '%d kernel settings, %d unused modules blocked%s' % (
