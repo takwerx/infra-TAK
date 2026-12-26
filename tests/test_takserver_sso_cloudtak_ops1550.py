@@ -78,6 +78,7 @@ def test_the_button_shows_only_when_everything_is_in_place():
 @pytest.mark.parametrize('change, state, reason', [
     ({'installed': False}, 'unavailable', 'ct-no-cloudtak'),
     ({'remote': True}, 'unavailable', 'ct-remote'),
+    ({'two_server': True, 'tak_sso_on': False}, 'unavailable', 'ct-two-server'),
     ({'tak_sso_on': False}, 'unavailable', 'ct-no-tak-sso'),
     ({'version': None}, 'unavailable', 'ct-unknown-version'),
     ({'version': (14, 19, 9)}, 'unavailable', 'ct-old'),
@@ -111,6 +112,7 @@ def test_on_states_follow_our_setting_and_name_what_is_missing():
     assert _state(enabled=True, version=(14, 19, 0))['reason'] == 'ct-old'
     assert _state(enabled=True, installed=False)['reason'] == 'ct-no-cloudtak'
     assert _state(enabled=True, remote=True)['reason'] == 'ct-remote'
+    assert _state(enabled=True, two_server=True, tak_sso_on=False)['reason'] == 'ct-two-server'
     # an operator's OpenID setting does not matter once the setting says we own it
     assert _state(enabled=True, operator_oidc=True)['state'] == 'on'
 
@@ -243,7 +245,8 @@ def test_the_new_slug_is_one_exact_name_not_a_wildcard():
 # ── the converge and the off-switch, on a fake box ───────────────────────────────────────────────
 
 class CtBox:
-    def __init__(self, tmp_path, tak_on=True, version=(14, 21, 10), remote=False, cert_ok=True, port=443, installed=True):
+    def __init__(self, tmp_path, tak_on=True, version=(14, 21, 10), remote=False, cert_ok=True, port=443, installed=True,
+                 two_server=False):
         self.dir = tmp_path / 'CloudTAK'
         self.dir.mkdir()
         (self.dir / 'docker-compose.yml').write_text('services: {}\n')
@@ -251,6 +254,7 @@ class CtBox:
         self.tmp = tmp_path
         self.settings = {'tak_sso': {'enabled': bool(tak_on)}}
         self.version, self.remote, self.cert_ok, self.port, self.installed = version, remote, cert_ok, port, installed
+        self.two_server = two_server
         self.logs, self.ak_calls, self.recreates, self.override_has_env = [], [], [], False
         self.recreate_fail = False
         self.ak_fail = None
@@ -321,6 +325,7 @@ class CtBox:
                  _tak_sso_why=lambda e: str(e)[:100], _TakSsoFail=RuntimeError,
                  detect_modules=lambda: {'cloudtak': {'installed': box.installed}},
                  _get_cloudtak_deployment_config=lambda s: {'target_mode': 'remote' if box.remote else 'local'},
+                 _get_tak_deployment_config=lambda s: {'mode': 'two_server' if box.two_server else 'single_server'},
                  _get_service_domain=lambda s, k: box.domain, _get_authentik_host=lambda s: AK_HOST,
                  _cloudtak_tree_version=lambda: box.version, _caddy_https_port=lambda s=None: box.port,
                  _tak_sso_cert_ok=lambda h, s: box.cert_ok, _read_priv=lambda p: open(p).read(),
@@ -477,6 +482,7 @@ def test_the_page_paints_needs_repair_for_the_lost_api_reason():
 
 @pytest.mark.parametrize('kw, reason', [
     ({'tak_on': False}, 'ct-no-tak-sso'), ({'version': (14, 19, 0)}, 'ct-old'), ({'remote': True}, 'ct-remote'),
+    ({'two_server': True, 'tak_on': False}, 'ct-two-server'),
     ({'cert_ok': False}, 'ct-no-cert'), ({'port': 8443}, 'ct-odd-port'), ({'installed': False}, 'ct-no-cloudtak'),
     ({'version': None}, 'ct-unknown-version')])
 def test_pressing_the_button_where_it_is_refused_changes_nothing(tmp_path, kw, reason):
@@ -762,3 +768,21 @@ def test_the_off_switch_and_turn_on_recreate_only_the_api():
     assert 'down' not in ' '.join(l for l in sect.splitlines() if '_broker_compose(' in l)
     assert 'enforced' not in sect.replace('never', ''), 'password sign-in stays on: we never set oidc::enforced' or True
     assert 'oidc_enforced' not in sect and 'oidc::enforced' not in sect
+
+
+def test_a_split_layout_is_never_told_to_turn_on_a_sign_in_that_cannot_be_turned_on():
+    """Ops #1550 split-box check: the TAK Server sign-in is never offered for two servers (ops PR 838), so
+    "Turn on the TAK Server sign-in above first" was a dead end there."""
+    r = _state(two_server=True, tak_sso_on=False)
+    assert (r['state'], r['reason']) == ('unavailable', 'ct-two-server')
+    assert 'turn on' not in r['reason_text'].lower() and 'another host' in r['reason_text']
+
+
+def test_a_split_layout_that_somehow_had_it_on_is_turned_off_cleanly(tmp_path):
+    box = CtBox(tmp_path)
+    ns, _ = _on(box)
+    box.two_server = True
+    box.settings['tak_sso']['enabled'] = False
+    assert ns['_ct_sso_state'](box.settings)['reason'] == 'ct-two-server'
+    r = ns['_ct_sso_converge'](box.plog, trigger='boot')
+    assert r['ok'] and box.settings['tak_sso_cloudtak']['enabled'] is False and not box.env.exists()

@@ -443,6 +443,8 @@ CT_ENV_KEYS = ('enabled', 'discovery', 'client', 'secret', 'name')
 CT_REASONS = {
     'ct-no-cloudtak': 'CloudTAK is not installed on this box.',
     'ct-remote': 'CloudTAK runs on another host here. Authentik sign-in for CloudTAK is not offered for that layout yet.',
+    'ct-two-server': ('TAK Server runs on another host here. Authentik sign-in for CloudTAK is not offered '
+                      'for that layout yet.'),
     'ct-no-tak-sso': ('Turn on the TAK Server sign-in above first. CloudTAK uses the same sign-in to get its '
                       'TAK Server certificate.'),
     'ct-unknown-version': 'infra-TAK could not read the CloudTAK version.',
@@ -541,8 +543,11 @@ def cloudtak_version_ok(version):
 
 
 def cloudtak_page_state(tak_sso_on, installed, remote, version, has_domain, cert_ok, standard_port, enabled,
-                        present=True, operator_oidc=False, api_has_vars=None):
+                        present=True, operator_oidc=False, api_has_vars=None, two_server=False):
     """{'state', 'reason', 'reason_text'} for the CloudTAK button under the TAK Server sign-in.
+
+    `two_server`: TAK Server runs on another host. The TAK Server sign-in is never offered then, so "turn it on
+    first" would be a dead end: say 'ct-two-server' instead (ops #1550, split-box check).
 
     state: 'unavailable' (no button; reason says why), 'off' (button: turn on), 'on' (button: turn off),
     'operator' (the operator's own OpenID setting; nothing is written), 'drift' (on, but a part is missing).
@@ -556,6 +561,8 @@ def cloudtak_page_state(tak_sso_on, installed, remote, version, has_domain, cert
         return {'state': state, 'reason': reason, 'reason_text': text}
 
     if enabled:
+        if two_server:
+            return out('drift', 'ct-two-server')
         if not tak_sso_on:
             return out('drift', 'ct-no-tak-sso')
         if not installed:
@@ -573,6 +580,8 @@ def cloudtak_page_state(tak_sso_on, installed, remote, version, has_domain, cert
         return out('unavailable', 'ct-no-cloudtak')
     if remote:
         return out('unavailable', 'ct-remote')
+    if two_server:
+        return out('unavailable', 'ct-two-server')
     if not tak_sso_on:
         return out('unavailable', 'ct-no-tak-sso')
     if not version:

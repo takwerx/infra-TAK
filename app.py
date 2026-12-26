@@ -110407,6 +110407,10 @@ def _ct_sso_state(settings=None, probe_cert=True, probe_api=False):
         map_host = (_get_service_domain(settings, 'cloudtak_map') or '').strip().lower()
         ak_host = (_get_authentik_host(settings) or '').strip().lower()
         tak_on = bool(_tak_sso_setting(settings).get('enabled'))
+        try:
+            two_server = (_get_tak_deployment_config(settings).get('mode') == 'two_server')
+        except Exception:
+            two_server = False
         version = _cloudtak_tree_version() if (installed and not remote) else None
         has_domain = _sso.is_public_host(map_host) and _sso.is_public_host(ak_host)
         standard = (_caddy_https_port(settings) == 443)
@@ -110419,7 +110423,8 @@ def _ct_sso_state(settings=None, probe_cert=True, probe_api=False):
         present = bool(text) and _sso.cloudtak_env_is_on(text) and not st.get('clearing')
         api_has = _ct_sso_api_has_vars() if (probe_api and enabled and present and installed and not remote) else None
         out = _sso.cloudtak_page_state(tak_on, installed, remote, version, has_domain, cert_ok, standard, enabled,
-                                       present=present, operator_oidc=operator, api_has_vars=api_has)
+                                       present=present, operator_oidc=operator, api_has_vars=api_has,
+                                       two_server=two_server)
         out['map_host'], out['authentik_host'] = map_host, ak_host
         out['note'] = _sso.CT_ON_NOTE if out['state'] in ('on', 'drift') else ''
         out['version'] = '.'.join(str(x) for x in version) if version else ''
@@ -110584,7 +110589,7 @@ def _ct_sso_converge(plog, trigger='boot', turn_on=False):
             if view['state'] != 'off':
                 plog(f"  ✗ CloudTAK sign-in: {view['reason_text']} Nothing written.")
                 return {'ok': False, 'changed': False, 'message': view['reason_text']}
-        elif view.get('reason') in ('ct-old', 'ct-no-tak-sso', 'ct-no-cloudtak', 'ct-remote'):
+        elif view.get('reason') in ('ct-old', 'ct-no-tak-sso', 'ct-no-cloudtak', 'ct-remote', 'ct-two-server'):
             plog(f"  CloudTAK sign-in is on but cannot stay on: {view['reason_text']} Turning it off.")
             return _ct_sso_turn_off_locked(plog, reason=view['reason'])
         map_host, ak_host = view['map_host'], view['authentik_host']
