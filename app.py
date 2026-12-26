@@ -24615,6 +24615,30 @@ def _conn_install_box_key_with_login(anchor, ssh_user, key_text):
             pass
 
 
+# ops #2722 (CodeQL py/stack-trace-exposure): the keep-source route answers a failed relay-login
+# upload from this fixed list, never with text built from an exception or from relay output.
+# Each line is a message `_conn_install_box_key_with_login` / `_conn_write_anchor_key` returns whole.
+# Any other reason gets the plain message below; the real reason goes to the console log.
+_CONN_BOX_KEY_LOGIN_REPLIES = (
+    'SSH username has invalid characters.',
+    'A provisioning run is already in progress.',
+    'No SSH key provided.',
+    'That does not look like an SSH private key (expected a "-----BEGIN … PRIVATE KEY-----" block, e.g. the Oracle .key file).',
+    'The key is passphrase-protected — re-export it without a passphrase and upload that.',
+    'Invalid or unsupported private key format.',
+    'The relay needs updating first (Update Relay on the first box).',
+)
+_CONN_BOX_KEY_LOGIN_PLAIN_REPLY = 'Could not hand the relay a box key with that login. The console log has the reason.'
+
+
+def _conn_box_key_login_reply(why):
+    """The text the keep-source route sends for a failed relay-login upload: a fixed message."""
+    for fixed in _CONN_BOX_KEY_LOGIN_REPLIES:
+        if why == fixed:
+            return fixed
+    return _CONN_BOX_KEY_LOGIN_PLAIN_REPLY
+
+
 @app.route('/api/connectivity/anchor/keep-source', methods=['POST'])
 @login_required
 def connectivity_anchor_keep_source_api():
@@ -24624,7 +24648,8 @@ def connectivity_anchor_keep_source_api():
         ok, why = _conn_install_box_key_with_login(anchor, (data.get('ssh_user') or 'ubuntu').strip(),
                                                    data.get('ssh_private_key') or '')
         if not ok:
-            return jsonify({'success': False, 'state': 'off', 'error': why}), 400
+            print('Keep client address: the relay-login upload failed: %s' % why, flush=True)
+            return jsonify({'success': False, 'state': 'off', 'error': _conn_box_key_login_reply(why)}), 400
     state, note = _conn_keep_source_enable()
     return jsonify({'success': state == 'on', 'state': state, 'message' if state == 'on' else 'error': note or 'Done.'}), \
         (200 if state == 'on' else 400)
