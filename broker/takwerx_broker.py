@@ -124,9 +124,10 @@ NOSUID_UNIT = '/etc/systemd/system/' + NOSUID_UNIT_NAME
 BROKER_ROOT_LAYOUT = 1
 # 1: W1 root layout. 2: W2 part 1 (unit checks, coreutils flags). 3: W2 part 2a
 # (root renders the Guard Dog scripts). 4: root keeps its own copy of the scripts
-# an operator runs as root (ops #1875). Keep this line as
+# an operator runs as root (ops #1875). 5: TAK's SELinux step runs as a checked copy
+# (ops #2612). Keep this line as
 # exactly `BROKER_SECURITY_LEVEL = <n>`: root parses it from candidate commits.
-BROKER_SECURITY_LEVEL = 4
+BROKER_SECURITY_LEVEL = 5
 ROOT_CODE_DIR = '/usr/local/lib/infratak-broker'
 ROOT_CODE_CURRENT = ROOT_CODE_DIR + '/current'
 ROOT_SRC_GIT = '/var/lib/takwerx-broker/src.git'
