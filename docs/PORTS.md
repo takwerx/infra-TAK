@@ -28,10 +28,33 @@ Back to the [README](../README.md).
 | TAK Video Restreamer *(when deployed)* | 1935 | RTMP | RTMP publishers |
 | MeshRelay *(when deployed)* | 5000 | UDP | Push-to-talk phones (the dashboard is Caddy-only, behind Authentik; its own web port 8187 listens on 127.0.0.1 only and stays closed in the firewall) |
 | ATLAS MDM *(when deployed)* | 8449 | TLS | Enrolled tablets' device channel (mutual TLS) — the provisioning QR points here |
+| Traccar *(when deployed)* | 5027 | TCP | Teltonika tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
+| Traccar *(when deployed)* | 5023 | TCP | GT06 tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
+| Traccar *(when deployed)* | 5013 | TCP | H02 tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
+| Traccar *(when deployed)* | 5004 | TCP | Queclink GL200 tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
+| Traccar *(when deployed)* | 5020 | TCP | Meitrack tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
+| Traccar *(when deployed)* | 5011 | TCP | Suntech tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
+| Traccar *(when deployed)* | 5093 | TCP | Watch tracker protocol — open only if you tick this brand in the module (the phone apps use HTTPS 443, no extra port) |
 | EUD Remote Assist *(when deployed)* | 8448 | HTTPS | Device API — the enrolment QR points here |
 | CoTURN — EUD Remote Assist *(when deployed)* | 3479 / 50000–50050 | TCP+UDP / UDP | TURN control / relayed media |
 
 > **Cloud servers and relays:** infra-TAK opens these ports in the server's own firewall, but it can't reach your cloud provider's firewall (AWS security group, Oracle security list, Azure NSG). Allow the ones you use there yourself, module ports included: a tablet that can't reach 8449 installs the ATLAS agent and then times out. On an Oracle relay, the paste-in rule block in [RELAY-SETUP.md](RELAY-SETUP.md#the-fast-way--cloud-shell-recommended) covers all of them.
+
+### Traccar tracker ports: where to open them
+
+Open only the ports of the brands you tick in the Traccar module. infra-TAK opens them in the box's own firewall (ufw or firewalld) when you deploy. The phone apps (Traccar Client, OwnTracks) use HTTPS 443 and need nothing here.
+
+| Brand | Port (TCP) | Cloud server (AWS security group, Oracle security list, Azure NSG) | Home server (router port forward to the box) | Behind a relay (relay's cloud firewall; the relay forwards it already) |
+|-------|------------|-------------------------------------------------------------------|----------------------------------------------|-------------------------------------------------------------------------|
+| Teltonika | 5027 | Allow 5027/tcp from anywhere | Forward 5027/tcp, see [DDNS-SETUP.md](DDNS-SETUP.md) | Allow 5027/tcp, see [RELAY-SETUP.md](RELAY-SETUP.md) |
+| GT06 | 5023 | Allow 5023/tcp from anywhere | Forward 5023/tcp | Allow 5023/tcp |
+| H02 | 5013 | Allow 5013/tcp from anywhere | Forward 5013/tcp | Allow 5013/tcp |
+| Queclink GL200 | 5004 | Allow 5004/tcp from anywhere | Forward 5004/tcp | Allow 5004/tcp |
+| Meitrack | 5020 | Allow 5020/tcp from anywhere | Forward 5020/tcp | Allow 5020/tcp |
+| Suntech | 5011 | Allow 5011/tcp from anywhere | Forward 5011/tcp | Allow 5011/tcp |
+| Watch | 5093 | Allow 5093/tcp from anywhere | Forward 5093/tcp | Allow 5093/tcp |
+
+A relay set up before Traccar came out gets the new forward rules when the console starts after the update. If a tracker connects to the relay and gets no answer, press **Update Relay** on the Connectivity page.
 
 > **Go Live (8189/8190) behind a relay:** a container-published port such as 8189 only answers from outside when the relay has the current script (press **Update Relay**) and the cloud firewall allows it. Firewall: open tcp and udp 8189 and 8190 in your cloud firewall (Oracle security list, AWS security group, Azure NSG). A relay set up before this release also needs **Update Relay** once, so forwarded container ports are not sent back into the tunnel (ops #2242).
 

@@ -304,6 +304,15 @@ Official: none found. This comes from reading the ATAK-CIV APKs and one enrollme
 - `openssl verify -CAfile roots.pem` is a faithful check only with the system store switched off. Debian and Ubuntu openssl also read `/etc/ssl/certs` (which has G5), so a G5 chain passes there. Use `-no-CApath -no-CAstore`. OpenSSL 1.1.1 and LibreSSL lack some of these options, so fall back (usage error text) to fewer options. RHEL showed no such bug (its hashed-link directory is empty).
 - `-partial_chain` is needed for the intermediate anchor and is absent in LibreSSL. Old openssl can exit 0 on a failed verify: also require the output to end with `: OK`. `-fingerprint` together with `-ext` fails on OpenSSL 4.1. macOS has no `timeout`.
 
+## Traccar 6.16: API and OIDC behavior the module depends on (ops #115, infra-TAK #184)
+
+**Source (official):** the Traccar 6.16 Docker image (`traccar/traccar:6.16`), the configuration reference (https://www.traccar.org/configuration-file/) and the API reference (https://www.traccar.org/api-reference/).
+- ✅ verified Dec 13, 2026 on fresh-install Ubuntu 22.04 (domain) and Ubuntu 22.04 arm64 boxes: `GET /api/session` reads only the session cookie. With HTTP Basic auth it answers 404, also for a good login. To check a login, use `GET /api/devices`: 200 for a good login, 401 for a bad one.
+- ✅ verified Dec 13, 2026: with `openid.issuerUrl` set, the web UI answered 500 on our Authentik. Set `openid.authUrl`, `openid.tokenUrl` and `openid.userInfoUrl` instead. With these, the full Authentik login worked, and Traccar still started while Authentik was down.
+- ✅ verified Dec 13, 2026: Traccar refuses a device `uniqueId` that has `/`. OwnTracks HTTP sends `user/device` as the id, so OwnTracks cannot report to Traccar. The module does not offer it.
+- ✅ verified Dec 13, 2026: a position is stored about 3 seconds after the tracker packet is acknowledged. A test must poll `GET /api/positions`, not read it once.
+- ✅ verified Dec 13, 2026: a fresh 6.16 install has `registration` false (`GET /api/server`). The module also sets it off and checks it.
+
 ## Rocky 9.9 and SELinux: a root console in /root needs `admin_home_t` rules (ops #2230)
 
 Official: none found. This comes from one box (Rocky-9-EC2-Base-9.9-20261112.0, selinux-policy 38.1.86, Enforcing) and the audit log.
