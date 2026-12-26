@@ -72889,6 +72889,45 @@ def _patch_cloudtak_tiles_arm64(cloudtak_dir=None):
     return True
 
 
+# ops #2721: CloudTAK's events image (tasks/events/Dockerfile) downloads the `pmtiles` tool
+# from go-pmtiles' releases and hard-codes the x86-64 file name (since CloudTAK 14.5.2). On
+# arm64 the binary then cannot run, and every GeoTIFF import fails with
+# `pmtiles convert failed to spawn`. go-pmtiles ships the same version as `Linux_arm64`
+# (✅ verified 2026-12-25: release v1.28.3 lists go-pmtiles_1.28.3_Linux_arm64.tar.gz).
+# The patch swaps the fixed `x86_64` for the build machine's own name, read in the build
+# with `uname -m` (x86_64 stays x86_64, aarch64 becomes arm64, the release's spelling).
+# The build then needs no arch decision in app.py, so it also holds for a remote CloudTAK
+# host whose arch the console has not probed. Tracked file: re-apply after every checkout.
+_CLOUDTAK_EVENTS_DOCKERFILE = os.path.join('tasks', 'events', 'Dockerfile')
+_CLOUDTAK_PMTILES_ARCH_SH = '$(uname -m | sed s/aarch64/arm64/)'
+_CLOUDTAK_PMTILES_X86_RE = re.compile(r'(go-pmtiles_[^\s"\']*_Linux_)x86_64')
+_CLOUDTAK_REMOTE_PMTILES_ARCH_PERL = (
+    "cd ~/CloudTAK && f=" + _CLOUDTAK_EVENTS_DOCKERFILE + " && [ -f \"$f\" ] && "
+    "perl -i -pe 's#(go-pmtiles_\\S*_Linux_)x86_64#${1}\\" + _CLOUDTAK_PMTILES_ARCH_SH + "#"
+    " unless /uname -m/' \"$f\"; true"
+)
+
+
+def _patch_cloudtak_events_pmtiles_arch(cloudtak_dir=None):
+    """arm64 only: make CloudTAK's events image fetch the arm64 `pmtiles` binary (ops #2721).
+    Idempotent; x86 keeps upstream's file untouched. Returns True if the file changed."""
+    if _host_arch() != 'arm64':
+        return False
+    if cloudtak_dir is None:
+        cloudtak_dir = os.path.expanduser('~/CloudTAK')
+    path = os.path.join(cloudtak_dir, _CLOUDTAK_EVENTS_DOCKERFILE)
+    if not os.path.isfile(path):
+        return False
+    with open(path) as f:
+        cur = f.read()
+    new = _CLOUDTAK_PMTILES_X86_RE.sub(lambda m: m.group(1) + _CLOUDTAK_PMTILES_ARCH_SH, cur)
+    if new == cur:
+        return False
+    with open(path, 'w') as f:
+        f.write(new)
+    return True
+
+
 # GH #384 (ops #439): the tiles image runs its unit tests inside the build, and since 13.117.0
 # a few of them, named "... (live network)", fetch real tiles from maps.six.nsw.gov.au and
 # sampleserver6.arcgisonline.com. A box whose network can't reach those (firewall, geo-block,
@@ -73740,6 +73779,9 @@ def run_cloudtak_deploy(cfg=None):
             # GH #384: the tiles build must not need outside map servers.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_LIVE_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote tiles build to skip live-network tests (non-fatal)")
+            # ops #2721: and the events image's pmtiles download must match the host's CPU.
+            if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_PMTILES_ARCH_PERL, timeout=30)[0]:
+                plog("  ⚠ Could not set the remote events build to fetch the right pmtiles for its CPU (non-fatal)")
             # ops #1523: CloudTAK 14.21.1+ tiles test needs api/common/access.ts in the image.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_ACCESS_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote tiles build to copy api/common/access.ts (non-fatal)")
@@ -74181,6 +74223,11 @@ def run_cloudtak_deploy(cfg=None):
                     plog("  tiles build: skipping CloudTAK's live-network tests (they need outside map servers)")
             except Exception as _te:
                 plog(f"  ⚠ tiles live-test skip not applied (non-fatal): {str(_te)[:100]}")
+            try:
+                if _patch_cloudtak_events_pmtiles_arch(cloudtak_dir):
+                    plog("  arm64: events image now fetches the arm64 pmtiles (GeoTIFF import)")
+            except Exception as _te:
+                plog(f"  ⚠ events arm64 pmtiles patch skipped (non-fatal): {str(_te)[:100]}")
             try:
                 if _patch_cloudtak_tiles_access_copy(cloudtak_dir):
                     plog("  tiles build: copying api/common/access.ts into the image (CloudTAK 14.21.1+ tiles test needs it)")
@@ -76967,6 +77014,9 @@ def run_cloudtak_update():
             # GH #384: and put back the tiles build's live-network test skip.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_LIVE_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote tiles build to skip live-network tests (non-fatal)")
+            # ops #2721: and the events image's pmtiles download must match the host's CPU.
+            if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_PMTILES_ARCH_PERL, timeout=30)[0]:
+                plog("  ⚠ Could not set the remote events build to fetch the right pmtiles for its CPU (non-fatal)")
             # ops #1523: CloudTAK 14.21.1+ tiles test needs api/common/access.ts in the image.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_TILES_ACCESS_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote tiles build to copy api/common/access.ts (non-fatal)")
@@ -76986,6 +77036,11 @@ def run_cloudtak_update():
                     plog("  tiles build: skipping CloudTAK's live-network tests (they need outside map servers)")
             except Exception as _te:
                 plog(f"  ⚠ tiles live-test skip not applied (non-fatal): {str(_te)[:100]}")
+            try:
+                if _patch_cloudtak_events_pmtiles_arch(cloudtak_dir):
+                    plog("  arm64: events image now fetches the arm64 pmtiles (GeoTIFF import)")
+            except Exception as _te:
+                plog(f"  ⚠ events arm64 pmtiles patch skipped (non-fatal): {str(_te)[:100]}")
             try:
                 if _patch_cloudtak_tiles_access_copy(cloudtak_dir):
                     plog("  tiles build: copying api/common/access.ts into the image (CloudTAK 14.21.1+ tiles test needs it)")
