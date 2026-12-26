@@ -357,8 +357,16 @@ def agency_host(plain_host, slug):
 #: deployment must not take it: the remaining ones would silently fall back
 #: to `main` and stop being offered the release they are actually running,
 #: which reads as "no update available" on a box that is mid-rollout.
+#:
+#: ⚠️ `atlas_remote_assist_secrets` (GH #1025 / ops #2036) is the box-wide record of the
+#: Remote Assist tenants we made, one per deployment. Its name starts with `atlas_`, so the
+#: *plain* deployment's teardown took it, and with it the way to find the tenants to take
+#: out of Remote Assist: tenant `atlas` and its shared secret stayed for good (found on a
+#: Rocky 9 box). The console's link run drops it itself once no tenant of ours is left.
+#: Same string as `atlas_remote_assist.SECRETS_KEY` (a test checks they match).
 BOX_SETTINGS_KEYS = frozenset({
-    'atlas_enabled', 'atlas_domain', 'atlas_channel', INSTANCES_KEY})
+    'atlas_enabled', 'atlas_domain', 'atlas_channel', INSTANCES_KEY,
+    'atlas_remote_assist_secrets'})
 
 
 def owned_settings_keys(instance, keys, instances=()):

@@ -126,6 +126,7 @@ def _run_move(tls_pem=PEM, confirm=None, tmp='/tmp'):
             'load_settings': lambda: settings, 'save_settings': lambda s: None,
             '_get_tak_deployment_config': lambda s: {'database': {}, 'server_one': {}},
             '_coreconfig_db_tls_converge': lambda cc, s: cc,
+            '_coreconfig_set_db_password': lambda cc, pw, count=0: __import__('re').sub(r'(<connection[^>]*password=")([^"]*)(")', lambda m: m.group(1) + pw + m.group(3), cc, count=count),  # ops #2255 stand-in
             '_sync_guarddog_remote_db_from_settings': lambda s: (True, 'ok'),
             '_deploy_health_agent_to_server_one': lambda s1: (True, 'health agent ok'),
             '_split_db_confirm_tak_connected': confirm or default_confirm,

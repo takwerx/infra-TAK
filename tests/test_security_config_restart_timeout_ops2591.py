@@ -157,14 +157,19 @@ def test_bad_value_is_refused_and_nothing_restarts(box, body):
     assert _validity(cc) == 730
 
 
-def test_no_change_is_refused_and_nothing_restarts(box):
+def test_no_change_is_answered_and_nothing_restarts(box):
+    """A save that changes nothing writes nothing and restarts nothing. Since ops #2561 the answer is
+    200 with `unchanged` and a plain note, not the old red 400 "No change applied"."""
     c, cc, state = box
     r = _save(c, 400)
     assert r.status_code == 200
     state['restart_calls'].clear()
     r = _save(c, 400)
-    assert r.status_code == 400 and r.get_json()['error'] == 'No change applied'
+    j = r.get_json()
+    assert r.status_code == 200 and j['success'] is True and j['unchanged'] is True, j
+    assert 'No change applied' not in r.get_data(as_text=True)
     assert state['restart_calls'] == []
+    assert _validity(cc) == 400
 
 
 def test_write_failure_is_an_error_and_nothing_restarts(box):
