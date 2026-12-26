@@ -950,6 +950,26 @@ def _repair_job(ctx, inst):
     _publish(ctx, plog)
 
 
+def _old_container_on(ctx, inst, d):
+    """True when the container this instance was taken over from still holds its volume.
+
+    Docker deletes no volume that any container uses, not even a stopped one. Anything else
+    on the volume is refused here, while the instance still runs."""
+    r = _docker(ctx, 'ps', '-a', '--filter', 'volume=' + d['volume'],
+                '--format', '{{.Names}} {{.State}}')
+    if r.returncode != 0:
+        raise UaslogError('the containers on the data volume could not be listed: ' + _tail(r))
+    found = False
+    for line in (r.stdout or '').splitlines():
+        name, _, state = line.partition(' ')
+        if name == LEGACY_CONTAINER and inst.get('adopted') and state in ('exited', 'created'):
+            found = True
+        elif name and name != d['container']:
+            raise UaslogError('the container "%s" (%s) also uses the flight data. Remove it first, '
+                              'or keep the data' % (name, state))
+    return found
+
+
 def remove_instance(ctx, inst, delete_data, plog):
     """Remove one instance. Returns the steps; the flight data stays unless asked."""
     steps = []
@@ -960,11 +980,18 @@ def remove_instance(ctx, inst, delete_data, plog):
 
     d = names.derive(inst)
     folder = instance_dir(inst)
+    old_container = delete_data and _old_container_on(ctx, inst, d)
     r = _docker(ctx, 'rm', '-f', d['container'], timeout=120)
     if r.returncode != 0 and 'No such container' not in (r.stderr or ''):
         raise UaslogError('the container could not be removed: ' + _tail(r))
     _docker(ctx, 'network', 'rm', d['project'] + '_default')
     done('%s: container removed' % d['label'])
+    if old_container:
+        r = _docker(ctx, 'rm', LEGACY_CONTAINER)        # no -f: it is stopped, or it stays
+        if r.returncode != 0:
+            raise UaslogError('the old container "%s" could not be removed: %s'
+                              % (LEGACY_CONTAINER, _tail(r)))
+        done('The old container "%s", kept since the take-over, removed' % LEGACY_CONTAINER)
     if delete_data:
         r = _docker(ctx, 'volume', 'rm', d['volume'])
         if r.returncode != 0 and 'no such volume' not in (r.stderr or '').lower():
@@ -997,13 +1024,27 @@ def _remove_job(ctx, inst, delete_data):
 def uninstall(ctx, job, params):
     if job_state(OPS)['running']:
         return {'success': False, 'error': 'Another TAK UAS Log job is running. Wait for it to finish.'}
-    steps = []
+    steps, failed = [], []
     delete = params.get('delete_data') is True
     for inst in load_instances(ctx['load_settings']()):
-        steps += remove_instance(ctx, inst, delete, lambda m: print('[uaslog] ' + m, flush=True))
+        try:
+            steps += remove_instance(ctx, inst, delete, lambda m: print('[uaslog] ' + m, flush=True))
+        except Exception as e:       # the other instances and the Caddy sites still need doing
+            failed.append('%s: %s' % (names.derive(inst)['label'], str(e)[:300]))
+            print('[uaslog]   ✗ ' + failed[-1], flush=True)
     ctx['generate_caddyfile'](ctx['load_settings']())
     ctx['_caddy_reload']()
+    if failed:
+        return {'success': False, 'steps': steps + ['⚠ Not removed: ' + f for f in failed],
+                'error': 'Not everything was removed. ' + '. '.join(failed)}
     steps.append('Caddy sites removed')
+    shutil.rmtree(os.path.join(base_dir(), 'source.git'), ignore_errors=True)
+    _docker(ctx, 'image', 'rm', COSIGN)
+    if delete:
+        # an instance removed earlier with its data kept is not in the settings any more
+        r = _docker(ctx, 'volume', 'ls', '--filter', 'name=uaslog-', '--format', '{{.Name}}')
+        steps += ['Flight data of an instance removed earlier is still kept in the Docker volume ' + v
+                  for v in (r.stdout or '').split() if re.fullmatch(r'uaslog-[a-z]+-data', v)]
     return {'success': True, 'steps': steps}
 
 

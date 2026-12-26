@@ -306,7 +306,7 @@ class Box:
         self.argv, self.compose, self.log = [], [], []
         self.volumes, self.broken, self.up = set(), set(), {}
         self.latest, self.legacy = '', None
-        self.attested = True
+        self.attested, self.old_runs, self.others = True, False, {}
         self.sign_in_fails = self.restore_needed = False
         monkeypatch.setattr(U, 'base_dir', lambda: str(tmp_path / 'uaslog'))
         monkeypatch.setattr(U, 'START_TIMEOUT', 0)
@@ -349,7 +349,15 @@ class Box:
         if args[:2] == ('volume', 'create'):
             self.volumes.add(args[2])
         if args[:2] == ('volume', 'rm'):
+            if any(self.holders(args[2])):
+                return self.result(1, err='remove %s: volume is in use - [acb60c8b]' % args[2])
             self.volumes.discard(args[2])
+        if args[:2] == ('volume', 'ls'):
+            return self.result(0, '\n'.join(sorted(self.volumes)))
+        if args[:2] == ('ps', '-a'):
+            return self.result(0, '\n'.join(self.holders(args[3].partition('=')[2])))
+        if args == ('rm', U.LEGACY_CONTAINER):
+            self.legacy = None
         if args[:2] == ('image', 'inspect'):
             return self.result(0, json.dumps([DIGEST]))
         if args[0] == 'run':
@@ -361,6 +369,12 @@ class Box:
         if args[0] == 'start' and args[-1] == U.LEGACY_CONTAINER and not self.restore_needed:
             self.up[8095] = '4.11.0'
         return self.result()
+
+    def holders(self, volume):
+        """`name state` of the containers made by hand that use this volume."""
+        mounted = self.legacy and self.legacy['Mounts'][0].get('Name') == volume
+        old = [U.LEGACY_CONTAINER + (' running' if 8095 in self.up and self.old_runs else ' exited')]
+        return (old if mounted else []) + self.others.get(volume, [])
 
     def run_compose(self, folder, action, timeout=0):
         self.compose.append(action)
@@ -583,6 +597,45 @@ def test_remove_keeps_the_flight_data_unless_asked(box):
     assert not box.volumes
 
 
+def _taken_over(box):
+    box.legacy, box.up[8095] = _legacy(), '4.11.0'
+    box.volumes.add('old_drone-data')
+    assert box.deploy(adopt=True, host='drones.example.com')['complete']
+
+
+def test_uninstall_with_delete_data_after_a_take_over(box):
+    _taken_over(box)
+    assert box.deploy(agency_specific=True, slug='corona')['complete']
+    os.makedirs(os.path.join(U.base_dir(), 'source.git'))
+    box.volumes.add('uaslog-tustin-data')                  # removed earlier, data kept
+    done = U.uninstall(box.ctx, {}, {'delete_data': True})
+    assert done['success'] and box.legacy is None and not box.settings['uaslog_instances']
+    assert box.volumes == {'uaslog-tustin-data'} and any('uaslog-tustin-data' in s for s in done['steps'])
+    assert os.listdir(U.base_dir()) == []
+
+
+def test_the_old_container_stays_when_the_data_is_kept(box):
+    _taken_over(box)
+    assert U.uninstall(box.ctx, {}, {})['success']
+    assert box.legacy and box.volumes == {'old_drone-data'}
+
+
+@pytest.mark.parametrize('running', [True, False])
+def test_data_in_use_elsewhere_stops_only_that_instance(box, running):
+    _taken_over(box)
+    assert box.deploy(agency_specific=True, slug='corona')['complete']
+    if running:
+        box.old_runs, name = True, U.LEGACY_CONTAINER
+    else:
+        box.others['old_drone-data'], name = ['report-tool exited'], 'report-tool'
+    del box.argv[:], box.log[:]
+    done = U.uninstall(box.ctx, {}, {'delete_data': True})
+    assert not done['success'] and name in done['error']
+    assert [N.instance_id(i) for i in box.settings['uaslog_instances']] == ['main']
+    assert box.volumes == {'old_drone-data'} and box.legacy and box.log == ['caddyfile']
+    assert ['docker', 'rm', '-f', 'uaslog-main'] not in box.argv       # it still runs
+
+
 # ── Files and commands ───────────────────────────────────────────────────────
 
 def test_the_web_port_is_local_and_secrets_are_private(box):
@@ -615,7 +668,7 @@ def test_the_broker_accepts_every_docker_command(box):
     box.legacy, box.up[8095] = _legacy(), '4.11.0'
     assert box.deploy(adopt=True, host='drones.example.com')['complete']
     assert box.deploy(agency_specific=True, slug='corona')['complete']
-    U.remove_instance(box.ctx, N.by_id(U.ready_instances(box.settings), 'corona'), True, _quiet)
+    assert U.uninstall(box.ctx, {}, {'delete_data': True})['success']
     box.argv += [U._control_argv(box.ctx, v) for v in ('start', 'stop', 'restart')]
     box.argv.append(['docker', 'logs', '--tail', '200', 'uaslog-main'])
     U.check_attestation(box.ctx, DIGEST, NEW)
