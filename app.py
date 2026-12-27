@@ -3010,7 +3010,8 @@ AUTHENTIK_DEV_RELEASE    = "2026.11.1"   # OFFLINE FALLBACK ONLY — dev channel
 # a breaking change for plugin server routes, which now live in api/stateless/routes/ with the
 # ConfigStateless contract. v10.1.4 migrated the dispatcher plugin + the installer to that
 # contract; pre-13.45 plugin installs are still refused (compatibility floor — unchanged).
-CLOUDTAK_VETTED_RELEASE = "13.127.0"    # OFFLINE FALLBACK ONLY since v10.1.17 — the CloudTAK version
+CLOUDTAK_VETTED_RELEASE = "14.21.12"    # ops #2661: 13.127.0 -> 14.21.12 (same tag as CLOUDTAK_MAX_VERSION). 13.127.0 is in the range of GHSA-fw4q-9p2x-mxvg (13.72.6 to 14.20.3).
+                                        # OFFLINE FALLBACK ONLY since v10.1.17 — the CloudTAK version
                                         # gate is REMOVED (operator decision 2026-08-02, reversing the
                                         # 2026-07-26 "the gate stays": dfpc-coe ships too fast to keep
                                         # bumping a pin by hand, and customers want the new builds).
@@ -39174,6 +39175,19 @@ KNOWN_SECURITY_RELEASES = (
     {'component': 'cloudtak', 'fixed_in': '13.108.1',
      'reason': 'handlebars security fixes GHSA-8r5x-fm3f-whwj and GHSA-p8wg-vrv2-v86f '
                '(a template library in the API)'},
+    # ops #2661: GHSA-fw4q-9p2x-mxvg (CVSS 6.5, CWE-73/200/918). A signed-in CloudTAK user could
+    # upload a renamed VRT map file (.shp, .gdb or .tif) that made the events worker read a text file
+    # on its own disk or fetch an internal web address, and then download the result. Affects
+    # 13.72.6 to 14.20.3; fixed in 14.20.4. Both pins we ship (CLOUDTAK_VETTED_RELEASE and
+    # CLOUDTAK_MAX_VERSION) are above it (tests/test_cloudtak_events_vrt_ops2661.py). CloudTAK publishes the advisory on GitHub, but the
+    # red card never asks GitHub, so a box on the old pin needs the line here to show it.
+    {'component': 'cloudtak', 'fixed_in': '14.20.4',
+     'reason': 'GHSA-fw4q-9p2x-mxvg (a signed-in user could upload a renamed map file that read files '
+               'and internal web addresses on the CloudTAK server)'},
+    # ops #2661 (same pin move): GHSA-8fg2-h3h3-r2hr (CVSS 4.3). Metadata of a private basemap was
+    # shown to other users. Fixed in 14.21.1.
+    {'component': 'cloudtak', 'fixed_in': '14.21.1',
+     'reason': 'GHSA-8fg2-h3h3-r2hr (details of a private basemap shown to other users)'},
     # ops #606: WebODM 4.0.0 replaces the end-of-life Django 2.2 that 3.x runs.
     {'component': 'webodm', 'fixed_in': '4.0.0',
      'reason': 'an end-of-life Django with known flaws'},
