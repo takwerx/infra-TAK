@@ -568,3 +568,203 @@ def test_the_hub_report_still_hides_a_vendor_line_with_a_password():
     lines = _hub_report()(True, "db.createUser({user: 'x', pwd: 'SECRET1'})\nCFG_RC=1\n",
                           '/opt/tak/federation-hub/scripts/db/configure.sh')
     assert 'SECRET1' not in '\n'.join(lines)
+
+
+# --- ops #2776 round 3: the check BEFORE the package install ------------------------------------
+# The 5.9 package's postinst runs setupDefaultPassword.sh and takserver-setup-db.sh as root, and
+# never goes through the runner. So the console runs the runner's check-only job first.
+
+@pytest.fixture
+def check_box(box, monkeypatch):
+    monkeypatch.setattr(R, 'CHECK_JOBS', {'chk': 'job'})
+    monkeypatch.setattr(R, 'spawn', lambda *a, **k: pytest.fail('a check-only job runs nothing'))
+    return box
+
+
+def test_the_check_job_is_listed_and_uses_the_core_config_input():
+    assert R.CHECK_JOBS['tak-check-coreconfig'] in R.JOBS
+    assert R.INPUTS[R.CHECK_JOBS['tak-check-coreconfig']] == ((R.CORECONFIG, 'coreconfig'),)
+    assert 'tak-check-coreconfig' not in R.JOBS          # it has no script folder and runs no script
+
+
+def test_the_check_job_passes_a_good_file_and_a_missing_file(check_box, capsys):
+    _, cc = check_box
+    assert R.run_check_job('chk') == 0                    # no file yet (a fresh database host)
+    assert 'nothing to check' in capsys.readouterr().out
+    cc.write_bytes(core())
+    assert R.run_check_job('chk') == 0
+    err = capsys.readouterr().out
+    assert 'checked before the package install' in err and PW not in err
+
+
+@pytest.mark.parametrize('pw', ["x'; touch /tmp/pwned; echo '", 'Ab1&amp;Cd2', 'a;b'])
+def test_the_check_job_refuses_a_password_the_script_would_misread(check_box, pw):
+    _, cc = check_box
+    cc.write_bytes(core(pw=pw))
+    with pytest.raises(R.Refused, match='CoreConfig.xml has a database password.*Use only letters'):
+        R.run_check_job('chk')
+
+
+def test_the_check_job_refuses_a_doctype_and_a_link(check_box, base):
+    _, cc = check_box
+    cc.write_bytes(core(before=b'<!DOCTYPE a>\n'))
+    with pytest.raises(R.Refused, match='DOCTYPE'):
+        R.run_check_job('chk')
+    cc.unlink()
+    (base / 'elsewhere').write_bytes(core())
+    cc.symlink_to(base / 'elsewhere')
+    with pytest.raises(R.Refused, match='is a link'):
+        R.run_check_job('chk')
+
+
+def test_main_runs_the_check_job_and_maps_a_refusal_to_exit_2(check_box, monkeypatch, capsys):
+    _, cc = check_box
+    monkeypatch.setattr(R.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(R.signal, 'signal', lambda *a: None)
+    assert R.main(['chk']) == 0
+    cc.write_bytes(core(pw='a;b'))
+    assert R.main(['chk', '--timeout', '30']) == 2
+    err = capsys.readouterr().out
+    assert 'tak-checked-run: ' in err and 'a;b' not in err
+    assert R.main(['nope']) == 2
+    monkeypatch.setattr(R.os, 'geteuid', lambda: 1000)
+    assert R.main(['chk']) == 126
+
+
+BROKER = REPO / 'broker' / 'takwerx_broker.py'
+
+
+def test_the_broker_op_runs_only_the_check_job_and_takes_no_arguments(monkeypatch):
+    B = _load(BROKER, 'takwerx_broker_ops2776_check')
+    assert B.BROKER_SECURITY_LEVEL >= 7
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen.update(argv=argv, kw=kw)
+        return types.SimpleNamespace(returncode=2, stdout=b'tak-checked-run: ' + REFUSAL.encode() + b'\n')
+
+    monkeypatch.setattr(B.subprocess, 'run', fake_run)
+    resp = B._do_tak_check_coreconfig({})
+    assert seen['argv'] == [B.sys.executable, '-I', B.TAK_CHECKED_RUN, 'tak-check-coreconfig']
+    assert seen['kw']['cwd'] == '/' and seen['kw']['env'] == {'PATH': B.BROKER_TRUSTED_PATH}
+    assert resp['ok'] is False and resp['returncode'] == 2 and REFUSAL in resp['output']
+    for bad in ({'argv': ['x']}, {'cwd': '/tmp'}, {'env': {'A': '1'}}):
+        with pytest.raises(B.Denied):
+            B._do_tak_check_coreconfig(bad)
+    assert B._evaluate({'op': 'tak_check_coreconfig'})[0] != 'DENY'
+    assert B._evaluate({'op': 'tak_check_coreconfig', 'argv': ['x']})[0] == 'DENY'
+
+
+_PRE = ['_tak_precheck_coreconfig', '_tak_coreconfig_check_once', '_tak_checked_run_refusal']
+
+
+def _pre(**kw):
+    base_kw = dict(_broker_should_route=lambda: True, _broker_available=lambda: True,
+                   _broker_request=lambda req, timeout=None: {'ok': True, 'returncode': 0, 'output': ''},
+                   _tak_checked_run_remote=lambda *a, **k: (True, 'RC=0'))
+    base_kw.update(kw)
+    return _app_ns(_PRE, ['_TAK_CHECKED_REFUSAL_RE'], **base_kw)['_tak_precheck_coreconfig']
+
+
+def test_precheck_passes_and_logs_the_line_to_find_in_the_update_log():
+    said, sent = [], []
+    pre = _pre(_broker_request=lambda req, timeout=None: sent.append(req) or {'ok': True, 'returncode': 0,
+                                                                          'output': 'tak-checked-run: fine'})
+    assert pre(said.append) is True
+    assert sent == [{'op': 'tak_check_coreconfig'}]
+    assert said == ['✓ CoreConfig.xml checked before the package install (this server)']
+
+
+def test_precheck_refuses_with_the_plain_message_and_says_nothing_was_changed():
+    said = []
+    out = 'tak-checked-run: ' + REFUSAL + '\n'
+    pre = _pre(_broker_request=lambda req, timeout=None: {'ok': False, 'returncode': 2, 'output': out})
+    assert pre(said.append) is False
+    assert said[0] == '✗ ' + REFUSAL
+    assert 'stopped before anything was changed' in said[1] and 'TAK Server is still running' in said[1]
+    assert len(said) == 2 and not any('✓' in s for s in said)
+
+
+def test_precheck_counts_a_check_that_could_not_run_as_a_refusal():
+    said = []
+
+    def boom(req, timeout=None):
+        raise OSError('broker socket gone')
+
+    assert _pre(_broker_request=boom)(said.append) is False
+    assert said[0].startswith('✗ CoreConfig.xml on this server could not be checked')
+    said.clear()
+    denied = {'ok': False, 'error': 'unknown op'}
+    assert _pre(_broker_request=lambda req, timeout=None: denied)(said.append) is False
+    assert 'unknown op' in said[0]
+
+
+def test_precheck_without_a_broker_runs_the_runner_as_root_or_sudo():
+    said, calls = [], []
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        return types.SimpleNamespace(returncode=2, stdout='', stderr='tak-checked-run: ' + REFUSAL + '\n')
+
+    pre = _pre(_broker_should_route=lambda: False, _broker_available=lambda: False,
+               _tak_checked_run_argv=lambda job, t: ['sudo', '-n', 'runner', job, str(t)],
+               subprocess=types.SimpleNamespace(run=fake_run))
+    assert pre(said.append) is False
+    assert calls == [['sudo', '-n', 'runner', 'tak-check-coreconfig', '120']]
+    assert said[0] == '✗ ' + REFUSAL
+
+
+def test_precheck_checks_server_one_too_and_a_missing_file_there_passes():
+    said, hosts = [], []
+
+    def remote(host, job, script, timeout, missing, tail=25):
+        hosts.append((host, job, script, missing))
+        return True, 'NO_CORECONFIG'
+
+    s1 = {'host': '10.0.0.2'}
+    assert _pre(_tak_checked_run_remote=remote)(said.append, s1) is True
+    assert hosts == [(s1, 'tak-check-coreconfig', '/opt/tak/CoreConfig.xml', 'NO_CORECONFIG')]
+    assert said == ['✓ CoreConfig.xml checked before the package install (this server)',
+                    '✓ CoreConfig.xml on Server One: not there yet, nothing to check before the package install']
+
+
+def test_precheck_stops_on_a_refusal_from_server_one():
+    said = []
+    out = 'tak-checked-run: ' + REFUSAL + '\nRC=2\n'
+    assert _pre(_tak_checked_run_remote=lambda *a, **k: (True, out))(said.append, {'host': 'h'}) is False
+    assert said[0].startswith('✓') and said[1] == '✗ ' + REFUSAL
+
+
+def test_precheck_stops_when_server_one_gives_no_exit_code():
+    said = []
+    assert _pre(_tak_checked_run_remote=lambda *a, **k: (False, 'ssh: no route'))(said.append, {'host': 'h'}) is False
+    assert 'could not be checked' in said[1] and 'Server One' in said[1]
+
+
+# the call sites: the check is the FIRST thing, before the snapshot, the backup, Java and the install
+
+def _func_src(name):
+    return _app_src(name, ast.FunctionDef)
+
+
+@pytest.mark.parametrize('name,first_change', [
+    ('run_takserver_upgrade', ['_tak_snapshot(', '_tak_ensure_java(', '_tak_upgrade_dpkg_configure_a(']),
+    ('run_takserver_upgrade_rhel', ['_tak_snapshot(', '_tak_ensure_java(', 'dnf install']),
+    ('run_takserver_upgrade_two_server', ['_tak58_s1_backup(', '_tak_ensure_java(', 'systemctl stop']),
+    ('run_takserver_upgrade_two_server_rhel', ['_tak58_s1_backup(', '_tak_ensure_java(', 'dnf ']),
+    ('run_takserver_59_rollback', ['_tak_ensure_java_major(', '_tak59_systemctl(', '_tak59_install_older_package(']),
+])
+def test_every_package_install_path_checks_core_config_first_and_stops_on_a_refusal(name, first_change):
+    src = _func_src(name)
+    at = src.index('if not _tak_precheck_coreconfig(')
+    fn = ast.parse(src).body[0]                        # skip the docstring: it names these words too
+    first = fn.body[0]
+    has_doc = isinstance(first, ast.Expr) and isinstance(getattr(first, 'value', None), ast.Constant)
+    body = len('\n'.join(src.split('\n')[:first.end_lineno])) if has_doc else 0
+    for marker in first_change:
+        assert marker in src[body:], f'{name}: {marker} moved; update this test'
+        assert at < src.index(marker, body), f'{name}: the check must come before {marker}'
+    after = src[at:at + 400]
+    assert 'if not _tak_precheck_coreconfig(' in src[at - 12:at + 60] and 'return' in after
+    if 'two_server' in name:
+        assert '_tak_precheck_coreconfig(ulog, s1_cfg)' in src       # Server One is checked as well

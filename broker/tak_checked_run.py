@@ -70,6 +70,13 @@ JOBS = {
                             ('federation-hub',)),
 }
 
+# Check-only jobs (ops #2776): read and check the input files, run nothing. The console runs
+# `tak-check-coreconfig` BEFORE it installs a TAK Server package, because the package's postinst
+# runs the database scripts as root (outside this runner) and reads CoreConfig.xml.
+CHECK_JOBS = {
+    'tak-check-coreconfig': 'tak-setup-db',
+}
+
 CORECONFIG = '/opt/tak/CoreConfig.xml'
 HUB_YML = '/opt/tak/federation-hub/configs/federation-hub-broker.yml'
 # job: the files its scripts read that a non-root account can write: (path, kind)
@@ -945,6 +952,18 @@ def run_job(job, timeout):
             shutil.rmtree(istage, ignore_errors=True)
 
 
+def run_check_job(job):
+    """Check the input files of a job and run nothing. 0 = fine (or no file yet), 2 = refused.
+    The password is never printed."""
+    for path, data in load_inputs(CHECK_JOBS[job]):
+        if data is None:
+            say(f'{path}: not there yet; nothing to check')
+        else:
+            say(f'{path}: checked before the package install; the database password is safe '
+                f'for the package scripts')
+    return 0
+
+
 def main(argv):
     args = list(argv)
     timeout = DEFAULT_TIMEOUT
@@ -956,14 +975,17 @@ def main(argv):
             say('usage: tak_checked_run.py <job> [--timeout SECONDS]')
             return 2
         del args[i:i + 2]
-    if len(args) != 1 or args[0] not in JOBS:
-        say('usage: tak_checked_run.py <job> [--timeout SECONDS]; jobs: ' + ', '.join(sorted(JOBS)))
+    if len(args) != 1 or (args[0] not in JOBS and args[0] not in CHECK_JOBS):
+        say('usage: tak_checked_run.py <job> [--timeout SECONDS]; jobs: '
+            + ', '.join(sorted(list(JOBS) + list(CHECK_JOBS))))
         return 2
     if os.geteuid() != 0:
         say('must run as root')
         return 126
     signal.signal(signal.SIGTERM, _on_term)
     try:
+        if args[0] in CHECK_JOBS:
+            return run_check_job(args[0])
         return run_job(args[0], timeout)
     except Refused as e:
         say(str(e))

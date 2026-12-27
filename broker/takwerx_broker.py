@@ -126,9 +126,11 @@ BROKER_ROOT_LAYOUT = 1
 # (root renders the Guard Dog scripts). 4: root keeps its own copy of the scripts
 # an operator runs as root (ops #1875). 5: TAK's SELinux step runs as a checked copy
 # (ops #2612). 6: TAK's database scripts run as a checked copy (ops #2612 part 3).
+# 7: the console checks CoreConfig.xml before a TAK package install (ops #2776,
+# op tak_check_coreconfig).
 # Keep this line as
 # exactly `BROKER_SECURITY_LEVEL = <n>`: root parses it from candidate commits.
-BROKER_SECURITY_LEVEL = 6
+BROKER_SECURITY_LEVEL = 7
 ROOT_CODE_DIR = '/usr/local/lib/infratak-broker'
 ROOT_CODE_CURRENT = ROOT_CODE_DIR + '/current'
 ROOT_SRC_GIT = '/var/lib/takwerx-broker/src.git'
@@ -6862,6 +6864,32 @@ def _do_tak58_upgrade_db(req):
     return _do_tak58_script(req, _TAK58_UPGRADE_DB, 'tak58_upgrade_db')
 
 
+# ops #2776: check /opt/tak/CoreConfig.xml BEFORE a TAK Server package is installed. The package's
+# postinst runs the database scripts as root, outside tak_checked_run.py, and reads that file,
+# which `tak` can write. This op runs the runner's check-only job: it reads the file once,
+# checks it, runs nothing else. A missing file is fine. Exit 2 is a refusal (the text says what
+# to change); the console then stops before it touches anything.
+def _check_tak_check_coreconfig(req):
+    if req.get('argv') or req.get('cwd') or req.get('env'):
+        raise Denied('tak_check_coreconfig: takes no argv/cwd/env')
+    if not os.path.isfile(TAK_CHECKED_RUN):
+        raise Denied(f'tak_check_coreconfig: {TAK_CHECKED_RUN} is missing from the broker install')
+    return True
+
+
+def _do_tak_check_coreconfig(req):
+    _check_tak_check_coreconfig(req)
+    argv = [sys.executable, '-I', TAK_CHECKED_RUN, 'tak-check-coreconfig']
+    try:
+        proc = subprocess.run(argv, cwd='/', stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=120, env={'PATH': BROKER_TRUSTED_PATH})
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'error': 'tak_check_coreconfig exceeded 120s'}
+    out = (proc.stdout or b'').decode(errors='replace')
+    return {'ok': proc.returncode == 0, 'returncode': proc.returncode, 'output': out[-8000:]}
+
+
 # ── TAK Server Java default (infra-TAK 10.5.0 T1) ───────────────────────────
 # TAK Server 5.9 needs Java 25. Its package scripts, db scripts and SchemaManager run a BARE
 # `java`, so the box-wide `java` alternative must already point at Java 25 when the package
@@ -12737,6 +12765,8 @@ def _evaluate(req):
             _check_tak58_upgrade_db(req)
         elif op == 'tak58_setup_db':
             _check_tak58_setup_db(req)
+        elif op == 'tak_check_coreconfig':
+            _check_tak_check_coreconfig(req)    # ops #2776
         elif op == 'tak_java_default':
             _check_tak_java_default(req)    # 10.5.0 T1
         elif op == 'java_cacerts_sync':
@@ -12887,7 +12917,7 @@ def _dispatch(req, peer):
         verdict, reason = _evaluate(inner)
         return {'ok': True, 'verdict': verdict, 'reason': reason, 'enforce': ENFORCE}
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
-              'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
+              'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_check_coreconfig', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
               'relay_return_routes', 'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls', 'custom_module'):
         verdict, reason = _evaluate(req)
@@ -12917,6 +12947,8 @@ def _dispatch(req, peer):
             summary = _TAK58_UPGRADE_DB
         elif op == 'tak58_setup_db':
             summary = _TAK58_SETUP_DB
+        elif op == 'tak_check_coreconfig':
+            summary = '/opt/tak/CoreConfig.xml (check only)'
         elif op == 'tak_java_default':
             summary = f"java -> {str(req.get('major'))[:8]}"
         elif op == 'gd_render':
@@ -12969,6 +13001,8 @@ def _dispatch(req, peer):
             return _do_tak58_upgrade_db(req)
         if op == 'tak58_setup_db':
             return _do_tak58_setup_db(req)
+        if op == 'tak_check_coreconfig':
+            return _do_tak_check_coreconfig(req)
         if op == 'tak_java_default':
             return _do_tak_java_default(req)
         if op == 'java_cacerts_sync':
