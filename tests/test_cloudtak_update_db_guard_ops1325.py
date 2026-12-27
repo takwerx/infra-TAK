@@ -231,6 +231,8 @@ def _run_update(tmp_path, monkeypatch, **kw):
         '_stack_backup_free_bytes': lambda: box.free,
         '_stack_pg_dump_priv': box.pg_dump_priv,
         '_cloudtak_api_stability_watch': box.watch,
+        # ops #2790: the update that cannot be undone first looks for a plugin that blocks the api; here none does
+        '_cloudtak_plugin_guard_run': lambda *a, **k: {'state': 'no_cause', 'plugins': [], 'detail': ''},
         '_cloudtak_rollback_after_failed_up': box.rollback,
         '_cloudtak_restore_images': lambda *a, **k: box.calls.append(('restore_images', None)) or True,
         '_cloudtak_revert_checkout': lambda *a, **k: box.calls.append(('revert_checkout', None)),
