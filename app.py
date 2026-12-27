@@ -45050,6 +45050,13 @@ def _fedhub_db_configure_report(ok, out, db_script):
     body = _fedhub_mask_vendor_lines(re.sub(r'^CFG_(RC=\d+|SKIP)\s*$', '', out, flags=re.M)).strip()
     tail = body[-1500:] if len(body) > 1500 else body
     lines = []
+    # ops #2776: the checked runner's refusal line names the file and the reason, never a value,
+    # but it says "password", so the mask above would hide it. Show it as it is.
+    refused = _tak_checked_run_refusal(out, int(m.group(1))) if m else ''
+    if refused:
+        lines.append(f'⚠ MongoDB was NOT configured: {refused} '
+                     'The Federation Hub still runs; MongoDB (used by MFDT only) has no login set up yet.')
+        return lines
     if m and m.group(1) == '0':
         if tail:
             lines.append(tail)
@@ -122013,6 +122020,20 @@ def _tak_checked_run_argv(job, timeout):
     return _sudo_wrap([_sys.executable, '-I', _TAK_CHECKED_RUN, job, '--timeout', str(int(timeout))])
 
 
+_TAK_CHECKED_REFUSAL_RE = re.compile(r'^tak-checked-run: (.+)$', re.M)
+
+
+def _tak_checked_run_refusal(out, rc):
+    """ops #2776: the one line `broker/tak_checked_run.py` prints when it refuses to run a job
+    (exit code 2), for example "/opt/tak/CoreConfig.xml has a database password that ... not run.".
+    Returns '' for any other exit code or when the line is not in `out`. The line names a file and
+    a reason, never a value from the file, so it is safe to show."""
+    if rc != 2:
+        return ''
+    found = _TAK_CHECKED_REFUSAL_RE.findall(out or '')
+    return found[-1].strip()[:400] if found else ''
+
+
 def _tak_checked_run_remote_cmd(job, script, timeout, missing, tail=25):
     """ops #2612 part 3: shell text for an SSH host (Server One) that runs one job of
     broker/tak_checked_run.py, read from standard input, with the host's python3: root as it is,
@@ -122062,6 +122083,11 @@ def _tak58_run_setup_db(timeout_sec=3600, say=None):
                            capture_output=True, text=True, timeout=timeout_sec + 120)
         rc = r.returncode
         out = (r.stdout or '') + (r.stderr or '')
+    refused = _tak_checked_run_refusal(out, rc)       # ops #2776: say why the script did not run
+    if refused:
+        if say:
+            say('✗ ' + refused)
+        return rc
     why = _tak_schema_output_failure(out)
     if why:
         if say:
