@@ -35,6 +35,7 @@ import pathlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -459,6 +460,7 @@ def test_the_fallback_leaves_a_bystander_of_the_same_account_running(box, monkey
     not sent, so the test cannot end anything."""
     folder, _ = box
     bystander = subprocess.Popen(['sleep', '60'], cwd='/')
+    real_kill = os.kill                              # the cleanup below must really end the sleep
     killed = []
 
     def fake_spawn(argv, cwd, timeout, names=None, top=None, stage=None):
@@ -476,7 +478,7 @@ def test_the_fallback_leaves_a_bystander_of_the_same_account_running(box, monkey
     except R.Refused:
         pass                                     # the old code never saw its list empty
     finally:
-        bystander.terminate()
+        real_kill(bystander.pid, signal.SIGTERM)
         bystander.wait()
     assert bystander.pid not in killed
     assert os.getpid() not in killed
