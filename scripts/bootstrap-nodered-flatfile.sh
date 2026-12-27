@@ -101,7 +101,7 @@ check_state() {
     echo "    UserAuth entry:     MISSING (will be added)"
   fi
   if [ -f "$USERMGR" ]; then
-    if java -jar "$USERMGR" listusers 2>/dev/null | grep -q '^nodered\b'; then
+    if sudo -u tak java -jar "$USERMGR" listusers 2>/dev/null | grep -q '^nodered\b'; then
       echo "    Loaded by TAK:      YES (UserManager.jar listusers shows nodered)"
     else
       echo "    Loaded by TAK:      NO (will be loaded after restart)"
@@ -256,7 +256,7 @@ fix_perms() {
 verify() {
   if [ -f "$USERMGR" ]; then
     echo "==> Verifying via UserManager.jar"
-    if java -jar "$USERMGR" listusers 2>/dev/null | grep -q '^nodered\b'; then
+    if sudo -u tak java -jar "$USERMGR" listusers 2>/dev/null | grep -q '^nodered\b'; then
       echo "    PASS: nodered is listed by UserManager.jar"
     else
       echo "    FAIL: nodered NOT listed by UserManager.jar — check XML schema or restart status" >&2

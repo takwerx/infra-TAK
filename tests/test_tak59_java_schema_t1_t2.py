@@ -113,6 +113,7 @@ def _setup_db_ns(resp=None, local=None):
                '_broker_should_route': lambda: resp is not None, '_broker_available': lambda: True,
                '_broker_request': lambda req, timeout=None: resp,
                '_sudo_wrap': lambda a: a,
+               '_tak_checked_run_argv': lambda job, timeout: ['tak_checked_run.py', job],   # ops #2612
                'subprocess': types.SimpleNamespace(run=lambda *a, **k: local)})
     exec(compile(_func('_tak58_run_setup_db'), 'app.py', 'exec'), ns)
     return ns['_tak58_run_setup_db']

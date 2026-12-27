@@ -272,6 +272,10 @@ import stat as _stat
 
 BROKER_SOCKET = os.environ.get('TAKWERX_BROKER_SOCKET', '/run/takwerx-broker.sock')
 _BROKER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'broker', 'takwerx_broker.py')
+# ops #2612 part 3: TAK's database scripts (db-utils upgrade-db.sh and takserver-setup-db.sh,
+# the Federation Hub scripts/db/configure.sh) run as a copy whose bytes match the package
+# database, in a private view of the folder. Stdlib only, so a remote host runs it from stdin.
+_TAK_CHECKED_RUN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'broker', 'tak_checked_run.py')
 # v10.2.2 W1: the light client every privileged exec goes through — same `exec --`
 # contract as `takwerx_broker.py exec`, without re-compiling the 3,300-line daemon
 # script on every call (test6: p50 213-230 ms -> 88 ms per call).
@@ -430,9 +434,10 @@ def _sudo_wrap(cmd):
         return ['flock', '-w', '90', _UFW_LOCK_PATH] + cmd
     if cmd and isinstance(cmd[0], str) and cmd[0].rsplit('/', 1)[-1] in (
             'chown', 'chmod', 'tee', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install',
-            'sed', 'cat', 'touch', 'ln'):
+            'sed', 'cat', 'touch', 'ln', 'bash'):
         # ops #2545, #2605, #2610: root console, no broker. One of these on a name below
         # /opt/tak runs through the broker's link-safe step, as on a broker box.
+        # ops #2612: so does `bash /opt/tak/apply-selinux.sh` (a checked root-only copy).
         return _tak_tree_root_wrap(cmd)
     return cmd
 
@@ -512,6 +517,9 @@ def _tak_tree_root_route(cmd):
     if not cmd or not isinstance(cmd[0], str):
         return False
     base = os.path.basename(cmd[0])
+    if base == 'bash':
+        # ops #2612: TAK's SELinux step only; the broker runs a checked root-only copy.
+        return list(cmd[1:]) == ['/opt/tak/apply-selinux.sh']
     if base not in ('chown', 'chmod', 'tee', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'install',
                     'sed', 'cat', 'touch', 'ln'):
         return False                             # ops #2605 added six, ops #2610 the last four
@@ -609,6 +617,23 @@ def _tak_file_line(cmd):
     Each other line, and each line on a console that is not root, comes back as it is."""
     argv = _tak_file_line_argv(cmd)
     return cmd if argv is None else shlex.join(argv)
+
+
+def _tak_apply_selinux(log):
+    """Run TAK's /opt/tak/apply-selinux.sh as root. ops #2612: on both console types the
+    broker runs a copy that matches the TAK Server package (it refuses a changed file).
+    A failure or a refusal goes to `log` with its last line, so the step is not silent."""
+    try:
+        r = subprocess.run(_sudo_wrap(['bash', '/opt/tak/apply-selinux.sh']), cwd='/opt/tak',
+                           capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"  ⚠ SELinux policy not applied: {e}")
+        return False
+    if r.returncode != 0:
+        last = ((r.stderr or '').strip().splitlines() or ['exit %d' % r.returncode])[-1]
+        log(f"  ⚠ SELinux policy not applied: {last[:300]}")
+        return False
+    return True
 
 
 _BROKER_SHIM_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.shims')
@@ -5461,6 +5486,35 @@ def _rotate_tak_cert_argv(argv, stdin=False):
     tak_real = os.path.realpath('/opt/tak')
     return (['docker', 'run', '--rm'] + (['-i'] if stdin else []) + ['-v', f'{tak_real}:/opt/tak:z',
             '--entrypoint', 'bash', TAK_CONTAINER, '-c', shlex.join(argv) + ' 2>&1'])
+
+def _tak_jar_argv(argv, cwd=None):
+    """ops #2612 P1: the argv that runs one of TAK's own jars (UserManager.jar, SchemaManager.jar)
+    on this host. The jars are owned by the tak account, so root must never run them: the tak
+    account can put any code in the file, and root would then run that code.
+      container       → `docker exec <TAK_CONTAINER> bash -c '<argv>'` (java lives in the image)
+      native, root    → `runuser -u tak -- <argv>` (the same account that owns the jar)
+      native, console → argv as is. A non-root console runs java as its own account; the broker
+                        has no java step, so no root step is in the path.
+    cwd: for a jar that reads CoreConfig.xml from the current folder (SchemaManager). The caller
+    also passes cwd= to subprocess.run (runuser keeps the folder); the container form changes to
+    that folder inside the image."""
+    argv = list(argv)
+    if _tak_is_container():
+        inner = shlex.join(argv)
+        if cwd:
+            inner = f'cd {shlex.quote(cwd)} && {inner}'
+        return ['docker', 'exec', TAK_CONTAINER, 'bash', '-c', inner]
+    if os.getuid() == 0:
+        return ['runuser', '-u', 'tak', '--'] + argv
+    return argv
+
+def _tak_schema_upgrade_run(timeout):
+    """ops #2612 P1: `java -jar SchemaManager.jar upgrade` from /opt/tak (it reads CoreConfig.xml
+    there), never as root (_tak_jar_argv). An argv list, no shell. stderr joins stdout, as the
+    old `2>&1` did. Returns the CompletedProcess."""
+    return subprocess.run(
+        _tak_jar_argv(['java', '-jar', '/opt/tak/db-utils/SchemaManager.jar', 'upgrade'], cwd='/opt/tak'),
+        cwd='/opt/tak', stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
 
 def _tak_systemctl(action):
     """Return a shell string for a TAK Server lifecycle action.
@@ -19883,16 +19937,24 @@ def _schema_manager_upgrade_sh(db_port, db_password, tail=8):
     a pipe whatever sshd handed the session, so /dev/stdin can be opened as a file.
 
     JCommander drops a line that starts with `#` and trims each line, so a password it could
-    not carry whole (a `#` first, any white space, a line break) keeps the old argument form."""
+    not carry whole (a `#` first, any white space, a line break) keeps the old argument form.
+
+    ops #2612 P1: the jar is owned by the tak account, so java runs as tak (sudo -u tak), never
+    as root. Only a host with no tak account (then the jar is not tak's) keeps root. In the stdin
+    form `cat |` runs as tak too (sh -c): tak cannot open /dev/stdin on a pipe another account
+    made."""
     pw = db_password or ''
     head = ('if [ -f /opt/tak/db-utils/SchemaManager.jar ]; then '
-            'cd /opt/tak/db-utils && ')
-    java = (f'sudo java -jar SchemaManager.jar '
+            'cd /opt/tak/db-utils && SM_AS=root; id -u tak >/dev/null 2>&1 && SM_AS=tak; ')
+    java = (f'java -jar SchemaManager.jar '
             f'-url jdbc:postgresql://127.0.0.1:{db_port}/cot -user martiuser ')
-    end = f'upgrade 2>&1 | tail -{int(tail)}; else echo NO_SCHEMA_MANAGER; fi'
+    tail_end = f' | tail -{int(tail)}; else echo NO_SCHEMA_MANAGER; fi'
     if not pw or pw.startswith('#') or re.search(r'\s', pw):
-        return head + java + f'-password {shlex.quote(pw)} ' + end, None
-    return head + 'cat | ' + java + '@/dev/stdin ' + end, '-password\n' + pw + '\n'
+        return (head + 'sudo -u "$SM_AS" ' + java + f'-password {shlex.quote(pw)} upgrade 2>&1'
+                + tail_end), None
+    inner = 'cat | ' + java + '@/dev/stdin upgrade 2>&1'
+    return (head + 'sudo -u "$SM_AS" sh -c ' + shlex.quote(inner) + tail_end,
+            '-password\n' + pw + '\n')
 
 
 def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=None):
@@ -20094,12 +20156,12 @@ def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=N
         # root and NOT by the SSH user doing the test — the guard reported
         # NO_SETUP_DB_SCRIPT for a script that was sitting right there (dev5, 2026-09-04).
         # Same upstream packaging habit as the container bundle's missing execute bits.
-        # Run it through `sudo bash` so the mode does not matter, and with stdin closed so
-        # a prompt cannot hang the deploy.
-        _, _setup_out = _ssh_probe(s1, (
-            'if [ -f /opt/tak/db-utils/takserver-setup-db.sh ]; then '
-            'cd /opt/tak/db-utils && sudo bash ./takserver-setup-db.sh </dev/null 2>&1 | tail -14; '
-            'else echo NO_SETUP_DB_SCRIPT; fi'), timeout=600)
+        # The script runs under bash (its own #! line), so the mode does not matter, and with
+        # stdin closed so a prompt cannot hang the deploy.
+        # ops #2612 part 3: a checked copy, never the file `tak` owns (_tak_checked_run_remote).
+        _, _setup_out = _tak_checked_run_remote(
+            s1, 'tak-setup-db', '/opt/tak/db-utils/takserver-setup-db.sh', 480,
+            'NO_SETUP_DB_SCRIPT', tail=14)
         log.append('takserver-setup-db.sh: ' + (_setup_out or '')[:400])
         _, _need_out = _ssh_probe(s1, _need_sql, timeout=30)
         _need = [t for t in (_need_out or '').split() if t.isdigit()]
@@ -44331,7 +44393,8 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             # said "no", the step fell to SKIP and the log still said "configured". The test runs under
             # sudo now, and the log says what happened.
             db_script = f'{fh_dir}/scripts/db/configure.sh'
-            ok_dbcfg, dbcfg_out = _module_run(cfg, _fedhub_db_configure_cmd(db_script), timeout=60)
+            # ops #2612 part 3: a checked copy runs, never the file `tak` owns (_fedhub_db_configure_run).
+            ok_dbcfg, dbcfg_out = _fedhub_db_configure_run(cfg, db_script, timeout=60)
             for _ln in _fedhub_db_configure_report(ok_dbcfg, dbcfg_out, db_script):
                 plog(_ln)
 
@@ -44846,16 +44909,49 @@ def _fedhub_sudo_refusal_lines(action, step):
     ]
 
 
-def _fedhub_db_configure_cmd(db_script):
+def _fedhub_db_configure_cmd(db_script, timeout=60):
     """ops #2643 — shell text that runs the vendor `scripts/db/configure.sh` on the hub host and
     always prints one marker: `CFG_RC=<exit code>` when it ran, `CFG_SKIP` when it did not.
 
-    The vendor scripts are `-rwxr--r-- tak tak`, so the executable test must run under sudo: as
+    The vendor scripts are `-rwxr--r-- tak tak`, so the executable test must run as root: as
     the SSH user (not root, not `tak`) `test -x` is false and the step used to be skipped without
-    a word. On this console's own box `_module_run` drops a leading `sudo ` (broker shim), so the
-    local form is the bare `test -x` and `configure.sh` it always was."""
+    a word.
+
+    ops #2612 part 3: root no longer runs the file in place. `tak` owns it and could change it
+    between the check and the run. The command reads broker/tak_checked_run.py on its standard
+    input (see _fedhub_db_configure_run) and runs it with the host's python3: it compares the
+    folder with the package database and runs a matching copy. Root runs it as it is; any other
+    SSH user runs it with `sudo -n` (never a password prompt). stderr is kept, so a refused sudo
+    is named in the log."""
     q = shlex.quote(db_script)
-    return f'sudo test -x {q} && (sudo {q} 2>&1; echo CFG_RC=$?) || echo CFG_SKIP'
+    t = int(timeout)
+    return ('{ if [ "$(id -u)" = 0 ]; then S=; else S="sudo -n"; fi; '
+            f'if $S test -x {q}; then ($S python3 -I - fedhub-configure-db --timeout {t}; '
+            'echo CFG_RC=$?); else echo CFG_SKIP; fi; } 2>&1')
+
+
+def _fedhub_db_configure_run(cfg, db_script, timeout=60):
+    """ops #2612 part 3: run `_fedhub_db_configure_cmd` on the hub host with the checked runner
+    on its standard input. A remote host gets it over SSH; a local hub (root console, or the old
+    `sudo -n` path) gets it from this console. Returns (ok, output) with the CFG_ markers."""
+    try:
+        with open(_TAK_CHECKED_RUN, encoding='utf-8') as f:
+            src = f.read()
+    except OSError as e:
+        return False, f'the checked runner is not readable on the console: {e}'
+    cmd = _fedhub_db_configure_cmd(db_script, timeout)
+    if (cfg or {}).get('target_mode') == 'remote':
+        ok, out = _ssh_probe(cfg.get('remote', {}), cmd, timeout=timeout + 60, stdin_data=src)
+    else:
+        try:
+            r = subprocess.run(['sh', '-c', cmd], input=src, capture_output=True, text=True,
+                               timeout=timeout + 60)
+            ok, out = r.returncode == 0, (r.stdout or '') + (r.stderr or '')
+        except Exception as e:
+            ok, out = False, str(e)[:200]
+    if _fedhub_no_python3(out):
+        return False, _FEDHUB_NO_PYTHON3
+    return ok, out
 
 
 _FEDHUB_VENDOR_MASK_RE = re.compile(r'(?i)pwd|pass(?:word|wd)|createUser|secret|token')
@@ -67458,9 +67554,10 @@ def _local_bootstrap_cert_ensure(settings):
         # ROLE_ADMIN flip — the entire point of this cert (assignAdminAllGroups
         # then feeds it every channel). Unlike the best-effort group assignment
         # in create-client-cert, a failure here is surfaced, not swallowed.
-        cmd = f'java -jar /opt/tak/utils/UserManager.jar certmod -A {shlex.quote(pem_path)}'
-        full = _tak_exec(cmd) if _tak_is_container() else (cmd + ' 2>&1')
-        gr = subprocess.run(full, shell=True, capture_output=True, text=True, timeout=60)
+        # ops #2612 P1: never root on the tak-owned jar (_tak_jar_argv); an argv list, no shell.
+        gr = subprocess.run(
+            _tak_jar_argv(['java', '-jar', '/opt/tak/utils/UserManager.jar', 'certmod', '-A', pem_path]),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         certmod_ok = gr.returncode == 0
         # Canary — never assume the jar wrote the UAF entry (native non-root
         # consoles can't write the tak-owned UAF from a bare java run).
@@ -68318,12 +68415,13 @@ def cloudtak_generate_bootstrap_cert_api():
         # Split deploy: certs + UserManager live on the remote TAK core. One SSH
         # round-trip: generate if missing, then (always) converge the admin flip.
         # CN is a fixed constant — nothing request-controlled enters the command.
+        # ops #2612 P1: the jar is tak's, so it runs as tak (sudo -u tak), never as root.
         cmd = (
             f'cd /opt/tak/certs && '
             f'if [ -f files/{cn}.p12 ]; then echo P12_EXISTS; else '
             f'echo y | sudo -u tak ./makeCert.sh client {cn} 2>&1; fi && '
             f'test -f files/{cn}.p12 && echo P12_OK && '
-            f'sudo java -jar /opt/tak/utils/UserManager.jar certmod -A /opt/tak/certs/files/{cn}.pem 2>&1 '
+            f'sudo -u tak java -jar /opt/tak/utils/UserManager.jar certmod -A /opt/tak/certs/files/{cn}.pem 2>&1 '
             f'&& echo CERTMOD_OK'
         )
         ok, out = _ssh_probe(s2, cmd, timeout=120)
@@ -101852,9 +101950,8 @@ def _tak_remove_flatfile_user(name):
     call for it (/user-management/api/delete-user) answers 404 when TAK's auth is LDAP. A Docker
     TAK has java and the jar only inside its container, so the call goes through `docker exec`,
     as for the certificate groups (create-client-cert). An argv list, never a shell string."""
-    argv = ['java', '-jar', '/opt/tak/utils/UserManager.jar', 'usermod', '-D', name]
-    full = (['docker', 'exec', TAK_CONTAINER, 'bash', '-c', shlex.join(argv)]
-            if _tak_is_container() else argv)
+    # ops #2612 P1: as the tak account on a root console (_tak_jar_argv).
+    full = _tak_jar_argv(['java', '-jar', '/opt/tak/utils/UserManager.jar', 'usermod', '-D', name])
     err = ''
     try:
         r = subprocess.run(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
@@ -114680,8 +114777,8 @@ def takserver_set_webadmin_password():
     if os.path.exists('/opt/tak/utils/UserManager.jar'):
         try:
             r = subprocess.run(
-                ['java', '-jar', '/opt/tak/utils/UserManager.jar',
-                 'usermod', '-A', '-p', pw, 'webadmin'],
+                _tak_jar_argv(['java', '-jar', '/opt/tak/utils/UserManager.jar',
+                               'usermod', '-A', '-p', pw, 'webadmin']),
                 capture_output=True, text=True, timeout=30)
             flatfile_ok = r.returncode == 0
         except Exception:
@@ -119483,8 +119580,8 @@ def takserver_create_client_cert():
             # (no host JDK), so run the group-assignment in-container (the same `docker exec ...
             # bash -c` form _tak_exec() builds). v10.2.26: an argv list with no host shell, so a
             # group name is always one word and never re-parsed.
-            full = (['docker', 'exec', TAK_CONTAINER, 'bash', '-c', shlex.join(argv)]
-                    if _tak_is_container() else argv)
+            # ops #2612 P1: _tak_jar_argv adds runuser -u tak on a root console.
+            full = _tak_jar_argv(argv)
             # v10.2.26: 15 s was a JVM start on an idle box. test12 under load took 16.1 s, the
             # TimeoutExpired fell to the outer except and the page said the create FAILED while
             # the cert existed with no groups. Give it room, and when the groups don't land, say
@@ -121743,6 +121840,39 @@ def _tak58_heal_md5_scram(say):
     return True
 
 
+def _tak_checked_run_argv(job, timeout):
+    """ops #2612 part 3: argv that runs one TAK database script job of broker/tak_checked_run.py
+    as root on this box (root console: as it is; old non-root box with no broker: `sudo -n`).
+    The runner compares the script folder with the package database and runs a matching copy in
+    a private view of the folder, so the `tak` account cannot change what root runs. A broker
+    box takes the broker's own tak58_* op, which runs the same file."""
+    return _sudo_wrap([_sys.executable, '-I', _TAK_CHECKED_RUN, job, '--timeout', str(int(timeout))])
+
+
+def _tak_checked_run_remote_cmd(job, script, timeout, missing, tail=25):
+    """ops #2612 part 3: shell text for an SSH host (Server One) that runs one job of
+    broker/tak_checked_run.py, read from standard input, with the host's python3: root as it is,
+    any other SSH user with `sudo -n`. It prints the last `tail` lines of the output, then
+    `RC=<exit code>`; `missing` when `script` is not on the host. POSIX sh only."""
+    q = shlex.quote(script)
+    return (f'if [ -f {q} ]; then if [ "$(id -u)" = 0 ]; then S=; else S="sudo -n"; fi; '
+            f'out=$($S python3 -I - {job} --timeout {int(timeout)} 2>&1); rc=$?; '
+            f'printf "%s\\n" "$out" | tail -{int(tail)}; echo RC=$rc; '
+            f'else echo {missing}; fi')
+
+
+def _tak_checked_run_remote(host_cfg, job, script, timeout, missing, tail=25):
+    """Run `_tak_checked_run_remote_cmd` over SSH with the runner on standard input.
+    Returns (ok, output). The SSH limit is a little over the runner's own limit."""
+    try:
+        with open(_TAK_CHECKED_RUN, encoding='utf-8') as f:
+            src = f.read()
+    except OSError as e:
+        return False, f'the checked runner is not readable on the console: {e}'
+    return _ssh_probe(host_cfg, _tak_checked_run_remote_cmd(job, script, timeout, missing, tail),
+                      timeout=int(timeout) + 120, stdin_data=src)
+
+
 def _tak58_run_setup_db(timeout_sec=3600, say=None):
     """Run TAK's takserver-setup-db.sh (which runs SchemaManager). Returns exit code.
 
@@ -121762,8 +121892,10 @@ def _tak58_run_setup_db(timeout_sec=3600, say=None):
         except Exception:
             return 1
     else:
-        r = subprocess.run(_sudo_wrap(['sh', script]), capture_output=True, text=True,
-                           timeout=timeout_sec)
+        # ops #2612 part 3: a checked copy, never the file `tak` owns. It runs under bash, the
+        # script's own #! line (this step ran it with sh before).
+        r = subprocess.run(_tak_checked_run_argv('tak-setup-db', timeout_sec), cwd='/',
+                           capture_output=True, text=True, timeout=timeout_sec + 120)
         rc = r.returncode
         out = (r.stdout or '') + (r.stderr or '')
     why = _tak_schema_output_failure(out)
@@ -122450,8 +122582,9 @@ def _tak58_run_upgrade_db(timeout_sec=6 * 3600, log=None):
 
     if _broker_should_route() and _broker_available():
         # W4b: dedicated broker op, bounded to that one fixed path — no argv, no
-        # cwd, and the broker re-checks root-ownership and write permissions at
-        # call time before running it. The op is synchronous and returns the full
+        # cwd. The broker runs broker/tak_checked_run.py (ops #2612 part 3): it checks
+        # the db-utils folder against the package database and runs a copy, never the
+        # file in place. The op is synchronous and returns the full
         # combined output at the end, so nothing streams during the migration;
         # the operator is told to expect that rather than left watching a dead log.
         _L('  Running the migration through the privilege broker. Output arrives when it')
@@ -122472,7 +122605,11 @@ def _tak58_run_upgrade_db(timeout_sec=6 * 3600, log=None):
             _L('  ✗ ' + _why)
             return _rc or 1
         return _rc
-    argv = _sudo_wrap(['sh', _TAK58_UPGRADE_DB_SH])
+    # ops #2612 part 3: a checked copy of _TAK58_UPGRADE_DB_SH, never the file `tak` owns.
+    if not os.path.exists(_TAK58_UPGRADE_DB_SH):
+        _L('  %s is not on this box.' % _TAK58_UPGRADE_DB_SH)
+        return 127
+    argv = _tak_checked_run_argv('tak-upgrade-db', timeout_sec)
     proc = subprocess.Popen(argv, cwd='/', stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
     if proc.stdout is None:
@@ -122493,13 +122630,16 @@ def _tak58_run_upgrade_db(timeout_sec=6 * 3600, log=None):
     t = threading.Thread(target=_drain, daemon=True)
     t.start()
     try:
-        proc.wait(timeout=timeout_sec)
+        # The runner stops the script at timeout_sec itself (exit 124); this is the backstop.
+        proc.wait(timeout=timeout_sec + 120)
     except subprocess.TimeoutExpired:
         proc.kill()
         t.join(timeout=5)
         raise
     t.join(timeout=5)
     _rc = proc.returncode if proc.returncode is not None else 1
+    if _rc == 124:
+        _L('  ✗ upgrade-db.sh did not finish in %d s and was stopped.' % int(timeout_sec))
     if _seen:
         _L('  ✗ ' + _tak_schema_output_failure(''.join(_seen)))
         return _rc or 1
@@ -122808,9 +122948,7 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
             if not os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
                 return fail('The 5.8 package did not provide SchemaManager.jar — cannot apply '
                             'the schema updates.', wedged=True)
-            _smr = subprocess.run(
-                'cd /opt/tak && java -jar /opt/tak/db-utils/SchemaManager.jar upgrade 2>&1',
-                shell=True, capture_output=True, text=True, timeout=3600)
+            _smr = _tak_schema_upgrade_run(3600)
             for _l in ((_smr.stdout or '') + (_smr.stderr or '')).strip().split('\n')[:40]:
                 if _l.strip():
                     _log.append('    %s' % _l.rstrip())
@@ -128165,7 +128303,7 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         _enf = subprocess.run('getenforce 2>/dev/null', shell=True, capture_output=True, text=True).stdout.strip()
         if _enf == 'Enforcing' and os.path.exists('/opt/tak/apply-selinux.sh'):
             ulog("Re-applying TAK Server SELinux policy...")
-            subprocess.run(_sudo_wrap(['bash', '/opt/tak/apply-selinux.sh']), cwd='/opt/tak', capture_output=True, text=True, timeout=120)
+            _tak_apply_selinux(ulog)
 
         ne_changed, ne_msg = _sanitize_coreconfig_name_entries()
         if ne_changed: ulog(f"NameEntry fix: {ne_msg}")
@@ -128183,8 +128321,7 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         # 'upgrade': "already up to date" on a no-op jump.
         if external_db and (external_db.get('host') or '').strip() and os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
             ulog("External DB: running SchemaManager against RDS (applying schema deltas)...")
-            _sm = subprocess.run('cd /opt/tak && java -jar /opt/tak/db-utils/SchemaManager.jar upgrade 2>&1',
-                                 shell=True, capture_output=True, text=True, timeout=300)
+            _sm = _tak_schema_upgrade_run(300)
             _smo = (_sm.stdout or '') + (_sm.stderr or '')
             for _ln in _smo.strip().split('\n')[-12:]:
                 if _ln.strip(): upgrade_log.append("  " + _ln)
@@ -129051,16 +129188,16 @@ def _tak_remote_db_pkg_matches(s1_cfg, db_pkg_path):
 def _tak58_s1_run_upgrade_db(s1, say, timeout=6 * 3600):
     """Run TAK's own upgrade-db.sh on Server One. Returns its exit code (or None).
 
-    Mode 0544, so `sudo bash` rather than executing it directly — same packaging habit
+    Mode 0544, so it runs under bash rather than directly — same packaging habit
     that made the Server One repair look for a script it could not execute.
+
+    ops #2612 part 3: root runs a checked copy, never the file `tak` owns
+    (_tak_checked_run_remote). The runner stops it at `timeout` (exit 124).
     """
     say('  Running TAK\'s upgrade-db.sh on Server One. On a large database this takes a '
         'long time and prints nothing until it finishes.')
-    ok, out = _ssh_probe(s1, 'if [ -f %s ]; then cd /opt/tak/db-utils && sudo bash %s '
-                             '</dev/null 2>&1 | tail -25; echo RC=${PIPESTATUS[0]}; '
-                             'else echo NO_UPGRADE_DB_SH; fi'
-                             % (shlex.quote(_TAK58_UPGRADE_DB_SH), shlex.quote(_TAK58_UPGRADE_DB_SH)),
-                         timeout=timeout)
+    ok, out = _tak_checked_run_remote(s1, 'tak-upgrade-db', _TAK58_UPGRADE_DB_SH, timeout,
+                                      'NO_UPGRADE_DB_SH', tail=25)
     for line in (out or '').strip().splitlines()[-20:]:
         if line.strip():
             say('    ' + line.rstrip()[:180])
@@ -130132,7 +130269,7 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         _enf = subprocess.run('getenforce 2>/dev/null', shell=True, capture_output=True, text=True).stdout.strip()
         if _enf == 'Enforcing' and os.path.exists('/opt/tak/apply-selinux.sh'):
             ulog("Re-applying TAK Server SELinux policy...")
-            subprocess.run(_sudo_wrap(['bash', '/opt/tak/apply-selinux.sh']), cwd='/opt/tak', capture_output=True, text=True, timeout=120)
+            _tak_apply_selinux(ulog)
 
         # Restore JDBC → Server One in CoreConfig (upgrade may reset it). Idempotent guard.
         if s1_host:
@@ -133258,10 +133395,9 @@ def run_takserver_deploy(config):
                     # v10.0.5 non-root: the script compiles + `semodule -i`s TAK's own
                     # SELinux policy and uses sudo internally -> must run as root. The
                     # non-root console routes it through the broker (gated to this exact
-                    # TAK script). cwd=/opt/tak so it finds takserver-policy.te.
+                    # TAK script). ops #2612: both console types run a checked copy.
                     log_step("Applying TAK Server SELinux policy...")
-                    subprocess.run(_sudo_wrap(['bash', '/opt/tak/apply-selinux.sh']),
-                                   cwd='/opt/tak', capture_output=True, text=True, timeout=120)
+                    _tak_apply_selinux(log_step)
                     _mod = _priv_pipe(['semodule', '-l'], ['grep', '-i', 'takserver']).stdout.strip()
                     if _mod:
                         log_step(f"  ✓ SELinux policy applied ({_mod.splitlines()[0]})")
@@ -133860,10 +133996,7 @@ def run_takserver_deploy(config):
         # already-patched CoreConfig.xml there rather than falling back to example.xml.
         if config.get('external_db') and os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
             log_step("External DB: running SchemaManager against RDS (ensuring schema is current)...")
-            sm_r = subprocess.run(
-                'cd /opt/tak && java -jar /opt/tak/db-utils/SchemaManager.jar upgrade 2>&1',
-                shell=True, capture_output=True, text=True, timeout=300
-            )
+            sm_r = _tak_schema_upgrade_run(300)
             sm_out = (sm_r.stdout or '') + (sm_r.stderr or '')
             for line in sm_out.strip().split('\n')[:30]:
                 if line.strip():
@@ -133942,7 +134075,10 @@ def run_takserver_deploy(config):
         log_step("\u2713 Initialization wait complete")
 
         log_step(""); log_step("━━━ Step 9/9: Promoting Admin ━━━")
-        run_cmd('java -jar /opt/tak/utils/UserManager.jar certmod -A /opt/tak/certs/files/admin.pem 2>&1', "Promoting admin certificate...", check=False)
+        # ops #2612 P1: _tak_jar_argv runs the tak-owned jar as tak on a root console.
+        run_cmd(shlex.join(_tak_jar_argv(['java', '-jar', '/opt/tak/utils/UserManager.jar', 'certmod', '-A',
+                                          '/opt/tak/certs/files/admin.pem'])) + ' 2>&1',
+                "Promoting admin certificate...", check=False)
         webadmin_pass = config.get('webadmin_password', '')
         settings_for_ak = load_settings()
         authentik_for_webadmin = bool(webadmin_pass and _get_authentik_env_content(settings_for_ak))
@@ -133955,8 +134091,10 @@ def run_takserver_deploy(config):
                 # value with shell metacharacters is safely literalized instead of
                 # being interpreted by bash. webadmin_pass should already pass
                 # _validate_cert_password upstream, but defense-in-depth.
+                # ops #2612: shlex.join quotes every word, the password too.
                 log_step("Creating webadmin user (flat-file)...")
-                run_cmd(f"java -jar /opt/tak/utils/UserManager.jar usermod -A -p {shlex.quote(webadmin_pass)} webadmin 2>&1", check=False)
+                run_cmd(shlex.join(_tak_jar_argv(['java', '-jar', '/opt/tak/utils/UserManager.jar', 'usermod',
+                                                  '-A', '-p', webadmin_pass, 'webadmin'])) + ' 2>&1', check=False)
                 log_step("✓ webadmin user created")
         # v10.0.1: sync the LDAP service-account (adm_ldapservice) password into
         # Authentik on this NATIVE (.deb/.rpm) deploy. Without it the SA password
@@ -136981,13 +137119,40 @@ _OS_UPGRADE_SH_MONGO7 = (
     '  systemctl enable mongod >/dev/null 2>&1; systemctl start mongod || mfail "MongoDB 7.0 did not start (old data: $MOLD)"\n'
     '  for i in $(seq 1 30); do mongosh --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -qx 1 && break; sleep 2; done\n'
     '  mongosh --quiet --eval "db.runCommand({ping:1}).ok" 2>/dev/null | grep -qx 1 || mfail "MongoDB 7.0 is not answering (old data: $MOLD)"\n'
-    '  if [ -x /opt/tak/federation-hub/scripts/db/configure.sh ]; then /opt/tak/federation-hub/scripts/db/configure.sh || mfail "the Federation Hub configure.sh failed against MongoDB 7.0"; fi\n'
+    # ops #2612 part 3: a checked copy of configure.sh, never the file `tak` owns (tak_checked_run
+    # is defined by _os_upgrade_sh_checked_run, earlier in the same job script).
+    '  if [ -x /opt/tak/federation-hub/scripts/db/configure.sh ]; then tak_checked_run fedhub-configure-db || mfail "the Federation Hub configure.sh failed against MongoDB 7.0"; fi\n'
     '  systemctl restart federation-hub 2>/dev/null\n'
     '  echo "[$(TS)] MongoDB $(dpkg-query -W -f=\'${Version}\' mongodb-org-server) active; Federation Hub restarted"\n'
     '  ;;\n'
     'esac\n'
     '\n'
 )
+
+_OS_UPGRADE_TCR_EOF = 'INFRATAK_TAK_CHECKED_RUN_EOF'
+
+
+def _os_upgrade_sh_checked_run():
+    """ops #2612 part 3: shell text that defines `tak_checked_run <job>` for a root job script:
+    it runs broker/tak_checked_run.py from a here-document with the host's python3 (no file is
+    written). The job script is copied to the host whole, so the runner goes with it.
+    If the console cannot read the runner, the function only fails with a reason: the job never
+    runs configure.sh in place instead."""
+    try:
+        with open(globals().get('_TAK_CHECKED_RUN') or '', encoding='utf-8') as f:
+            src = f.read()
+    except OSError:
+        src = ''
+    if not src or _OS_UPGRADE_TCR_EOF in src:
+        return ('tak_checked_run() {\n'
+                '  echo "tak_checked_run: the console could not read broker/tak_checked_run.py"\n'
+                '  return 1\n'
+                '}\n')
+    return ('tak_checked_run() {\n'
+            f'  python3 -I - "$1" --timeout 900 <<\'{_OS_UPGRADE_TCR_EOF}\'\n'
+            + src + ('' if src.endswith('\n') else '\n') +
+            f'{_OS_UPGRADE_TCR_EOF}\n'
+            '}\n')
 
 _OS_UPGRADE_SH_SNAPSHOT_HEAD = (
     # ---- 1. pre-snapshot ------------------------------------------------------
@@ -137778,6 +137943,7 @@ def _os_upgrade_script(install_dir, console_user, console_port, pg_expect=''):
             f'PG_EXPECT={q(pg_expect)}\n'
         ),
         _OS_UPGRADE_SH_FUNCS,
+        _os_upgrade_sh_checked_run(),         # ops #2612 part 3: used by _OS_UPGRADE_SH_MONGO7
         (
             'echo "[$(TS)] === infra-TAK OS upgrade 22.04 -> 24.04 starting (pid $$) ==="\n'
         ),
@@ -140250,6 +140416,7 @@ def _os_upgrade_remotehost_script():
             'PRE="$STATE_DIR/pre"\n'
         ),
         _OS_UPGRADE_SH_FUNCS,
+        _os_upgrade_sh_checked_run(),         # ops #2612 part 3: used by _OS_UPGRADE_SH_MONGO7
         'echo "[$(TS)] === infra-TAK remote host OS upgrade 22.04 -> 24.04 starting (pid $$) ==="\n',
         _OS_UPGRADE_SH_OS_CHECK,
         # Federation Hub's package is held like the core holds takserver: an OS flip must never
