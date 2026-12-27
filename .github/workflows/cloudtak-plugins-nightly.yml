@@ -11,10 +11,13 @@ name: CloudTAK plugins nightly
 # What runs (each is a real `docker build` of CloudTAK, the same one infra-TAK does):
 #   all plugins     every plugin in .github/ci/cloudtak_plugins/manifest.json, installed the way
 #                   infra-TAK installs them, with infra-TAK's own pre-build step from app.py
+#   Dispatcher dev  every plugin as above, but the Dispatcher from its dev branch (ops #2674)
 #   Dispatcher      the Dispatcher repo's own install.sh, for people running CloudTAK without infra-TAK
 #   canary          the Dispatcher's install.sh from BEFORE the fix. This one must come out RED in
 #                   the check; the job is green only when the check catches it. If the check ever
 #                   goes blind, the canary turns the run red.
+# ops #2674: it also loads the built API's route table (route_load_check.mjs, inside the image) because a green
+# build does not show that the API starts (ops #2668).
 # Each plugin's expected menu entry is read from the plugin's own source (see bundle_check.py).
 # ops #1414: it also reads every CloudTAK API call each plugin's browser code makes and checks that
 # CloudTAK still has that route (a plugin's main action, not only its menu entry).
@@ -63,6 +66,11 @@ jobs:
           # release, not after. On a PR run both use the PR's own code.
           - { name: 'all plugins (infra-TAK dev), latest CloudTAK release', ct: release, scenario: catalog, infra: dev }
           - { name: 'all plugins (infra-TAK dev), CloudTAK main',           ct: main,    scenario: catalog, infra: dev }
+          # ops #2674: every plugin as in the manifest, but the Dispatcher from its dev branch (what ships next).
+          # pref = `--plugin-ref KEY=REF` for install-catalog. A Dispatcher change on dev has to build with
+          # every other plugin before it is released, on the newest CloudTAK release and on CloudTAK main.
+          - { name: 'all plugins, Dispatcher dev, latest CloudTAK release', ct: release, scenario: catalog, infra: dev, pref: 'tak-dispatcher=dev' }
+          - { name: 'all plugins, Dispatcher dev, CloudTAK main',           ct: main,    scenario: catalog, infra: dev, pref: 'tak-dispatcher=dev' }
           # The Dispatcher's own install.sh, as people without infra-TAK run it. dref is the branch of
           # takwerx/cloudtak-dispatcher-plugin: main is what users get today, dev is what ships next.
           - { name: 'Dispatcher install.sh (main), latest release', ct: release, scenario: dispatcher, dref: main }
@@ -124,14 +132,19 @@ jobs:
           SCENARIO: ${{ matrix.scenario }}
           DREF: ${{ matrix.dref }}
           NO_SHIELD: ${{ matrix.no_shield && '--no-shield' || '' }}
+          PREF: ${{ matrix.pref }}
         run: |
           set -euo pipefail
           tool=.github/ci/cloudtak_plugins/bundle_check.py
           if [ "$SCENARIO" = catalog ]; then
-            python3 -I "$tool" install-catalog --ct "$RUNNER_TEMP/CloudTAK" --work "$RUNNER_TEMP/work" $NO_SHIELD
+            args=()
+            [ -z "$PREF" ] || args+=(--plugin-ref "$PREF")
+            python3 -I "$tool" install-catalog --ct "$RUNNER_TEMP/CloudTAK" --work "$RUNNER_TEMP/work" $NO_SHIELD "${args[@]}" | tee "$RUNNER_TEMP/install.txt"
           else
-            python3 -I "$tool" install-dispatcher --ct "$RUNNER_TEMP/CloudTAK" --work "$RUNNER_TEMP/work" --ref "$DREF"
+            python3 -I "$tool" install-dispatcher --ct "$RUNNER_TEMP/CloudTAK" --work "$RUNNER_TEMP/work" --ref "$DREF" | tee "$RUNNER_TEMP/install.txt"
           fi
+          # Which commit of each plugin went into this build (ops #2674: the Dispatcher dev legs must show 8425248c).
+          { echo; echo 'Plugins built into this image:'; echo '```'; grep -E '^(installed|SKIPPED|Dispatcher installer)' "$RUNNER_TEMP/install.txt" | cut -c1-200; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Make room on the runner
         run: |
@@ -173,6 +186,23 @@ jobs:
           set -o pipefail
           python3 -I .github/ci/cloudtak_plugins/bundle_check.py verify-routes --expect "$RUNNER_TEMP/work/expect.json" --ct "$RUNNER_TEMP/CloudTAK" | tee "$RUNNER_TEMP/routes.txt"
           { echo; echo "API calls the plugins make, against this CloudTAK's routes:"; echo '```'; cat "$RUNNER_TEMP/routes.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # ops #2674. A green docker build does not show that the API starts: ops #2668 built fine and then
+      # restarted in a loop ("must declare security when securityHandlers are set"). This runs CloudTAK's own
+      # route loader on the built image with a stand-in config (no database, no TAK Server). The canary
+      # right after it adds a route with no security and requires the load to fail.
+      - name: Check the built API loads its routes (the start-up fault of ops #2668)
+        if: ${{ !matrix.expect_red }}
+        run: |
+          set -o pipefail
+          timeout 300 docker run --rm --entrypoint node -v "$PWD/.github/ci/cloudtak_plugins/route_load_check.mjs:/check/route_load_check.mjs:ro" -w /home/etl/api cloudtak-nightly /check/route_load_check.mjs | tee "$RUNNER_TEMP/route-load.txt"
+          { echo; echo 'API route table, loaded from the built image:'; echo '```'; cat "$RUNNER_TEMP/route-load.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Canary - the API load check must catch a route with no security
+        if: ${{ !matrix.expect_red }}
+        run: |
+          set -o pipefail
+          timeout 300 docker run --rm --entrypoint node -v "$PWD/.github/ci/cloudtak_plugins/route_load_check.mjs:/check/route_load_check.mjs:ro" -w /home/etl/api cloudtak-nightly /check/route_load_check.mjs --canary | tee "$RUNNER_TEMP/route-load-canary.txt"
 
       - name: Canary - the route check must catch a route that is gone
         if: ${{ !matrix.expect_red }}
