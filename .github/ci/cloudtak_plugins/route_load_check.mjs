@@ -60,24 +60,53 @@ try {
     process.exit(1);
 }
 
-try {
-    await buildApi(stub());
-} catch (err) {
-    const msg = err && err.message ? err.message : String(err);
-    if (canary) {
-        if (/must declare security/i.test(msg)) {
-            console.log(`Good: the loader refused the route with no security: ${msg}`);
-            process.exit(0);
+// buildApi stops at the FIRST route that breaks. To name every route file that breaks (one run, one list), each
+// file that failed is moved out of the folder and the load is tried again. The files are only moved inside this
+// throw-away container.
+const bad = [];
+let lastMsg = '';
+for (let round = 0; round < 60; round++) {
+    try {
+        await buildApi(stub());
+        lastMsg = '';
+        break;
+    } catch (err) {
+        lastMsg = err && err.message ? err.message : String(err);
+        const m = /(?:Get|Post|Put|Patch|Delete|Head|Options):\s*(\S+)/i.exec(lastMsg);
+        const route = m ? m[1] : '';
+        // The route is a literal in the compiled file; for a path built at run time (`/plugins/x/${name}`) fall back
+        // to its shorter prefixes, but never shorter than two path segments.
+        let file;
+        const segs = route.replace(/\/:[^/]+/g, '').split('/').filter(Boolean);
+        for (let n = segs.length; !file && n >= 2; n--) {
+            const needle = '/' + segs.slice(0, n).join('/');
+            file = fs.readdirSync(routes).filter(f => f.endsWith('.js')).find(f =>
+                fs.readFileSync(path.join(routes, f), 'utf8').includes(needle));
         }
-        console.log(`FAIL  canary: the load failed, but not with the security error: ${msg}`);
-        process.exit(1);
+        if (!file) {
+            bad.push({ file: '(unknown route file)', msg: lastMsg });
+            break;
+        }
+        bad.push({ file, msg: lastMsg });
+        fs.mkdirSync(path.join(API, 'moved-routes'), { recursive: true });
+        fs.renameSync(path.join(routes, file), path.join(API, 'moved-routes', file));
+        lastMsg = 'again';
     }
-    console.log(`FAIL  the API route table does not load: ${msg}`);
-    process.exit(1);
 }
 
 if (canary) {
-    console.log('FAIL  canary: a route with no security loaded. This check cannot see the ops #2668 fault.');
+    const hit = bad.find(b => b.file === 'zz-canary-no-security.js' && /must declare security/i.test(b.msg));
+    if (hit) {
+        console.log(`Good: the loader refused the route with no security: ${hit.msg}`);
+        process.exit(0);
+    }
+    console.log(`FAIL  canary: the loader did not stop on the canary route with the security error. Saw: ${bad.map(b => `${b.file}: ${b.msg}`).join(' | ') || 'no error'}`);
+    process.exit(1);
+}
+
+if (bad.length) {
+    console.log(`FAIL  the API route table does not load. ${bad.length} route file(s) break it:`);
+    for (const b of bad) console.log(`FAIL  ${b.file}: ${b.msg}`);
     process.exit(1);
 }
 console.log(`ok    the API route table loads (${files.length} route files in dist/stateless/routes)`);

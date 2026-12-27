@@ -152,6 +152,7 @@ jobs:
           df -h / | tail -1
 
       - name: Build CloudTAK (docker build, as infra-TAK does)
+        id: build
         run: docker build -t cloudtak-nightly "$RUNNER_TEMP/CloudTAK"
 
       - name: Copy the built web app out of the image
@@ -187,23 +188,6 @@ jobs:
           python3 -I .github/ci/cloudtak_plugins/bundle_check.py verify-routes --expect "$RUNNER_TEMP/work/expect.json" --ct "$RUNNER_TEMP/CloudTAK" | tee "$RUNNER_TEMP/routes.txt"
           { echo; echo "API calls the plugins make, against this CloudTAK's routes:"; echo '```'; cat "$RUNNER_TEMP/routes.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      # ops #2674. A green docker build does not show that the API starts: ops #2668 built fine and then
-      # restarted in a loop ("must declare security when securityHandlers are set"). This runs CloudTAK's own
-      # route loader on the built image with a stand-in config (no database, no TAK Server). The canary
-      # right after it adds a route with no security and requires the load to fail.
-      - name: Check the built API loads its routes (the start-up fault of ops #2668)
-        if: ${{ !matrix.expect_red }}
-        run: |
-          set -o pipefail
-          timeout 300 docker run --rm --entrypoint node -v "$PWD/.github/ci/cloudtak_plugins/route_load_check.mjs:/check/route_load_check.mjs:ro" -w /home/etl/api cloudtak-nightly /check/route_load_check.mjs | tee "$RUNNER_TEMP/route-load.txt"
-          { echo; echo 'API route table, loaded from the built image:'; echo '```'; cat "$RUNNER_TEMP/route-load.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Canary - the API load check must catch a route with no security
-        if: ${{ !matrix.expect_red }}
-        run: |
-          set -o pipefail
-          timeout 300 docker run --rm --entrypoint node -v "$PWD/.github/ci/cloudtak_plugins/route_load_check.mjs:/check/route_load_check.mjs:ro" -w /home/etl/api cloudtak-nightly /check/route_load_check.mjs --canary | tee "$RUNNER_TEMP/route-load-canary.txt"
-
       - name: Canary - the route check must catch a route that is gone
         if: ${{ !matrix.expect_red }}
         run: |
@@ -221,6 +205,24 @@ jobs:
             exit 1
           fi
           grep -c '^FAIL' "$RUNNER_TEMP/routes-canary.txt" | sed 's/^/Good: the route check caught the canary on this many plugins: /'
+
+      # ops #2674. A green docker build does not show that the API starts: ops #2668 built fine and then
+      # restarted in a loop ("must declare security when securityHandlers are set"). This runs CloudTAK's own
+      # route loader on the built image with a stand-in config (no database, no TAK Server). The canary
+      # right after it adds a route with no security and requires the load to fail.
+      - name: Check the built API loads its routes (the start-up fault of ops #2668)
+        if: ${{ !matrix.expect_red }}
+        run: |
+          set -o pipefail
+          timeout 300 docker run --rm --entrypoint node -v "$PWD/.github/ci/cloudtak_plugins/route_load_check.mjs:/check/route_load_check.mjs:ro" -w /home/etl/api cloudtak-nightly /check/route_load_check.mjs | tee "$RUNNER_TEMP/route-load.txt"
+          { echo; echo 'API route table, loaded from the built image:'; echo '```'; cat "$RUNNER_TEMP/route-load.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # Runs even when the check above is red, so a red check and a blind check are told apart.
+      - name: Canary - the API load check must catch a route with no security
+        if: ${{ !cancelled() && !matrix.expect_red && steps.build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          timeout 300 docker run --rm --entrypoint node -v "$PWD/.github/ci/cloudtak_plugins/route_load_check.mjs:/check/route_load_check.mjs:ro" -w /home/etl/api cloudtak-nightly /check/route_load_check.mjs --canary | tee "$RUNNER_TEMP/route-load-canary.txt"
 
       - name: Canary - the check must catch it
         if: ${{ matrix.expect_red }}
