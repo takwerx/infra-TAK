@@ -69893,7 +69893,15 @@ MEDIA_PORT_SRT=18890
 # touches only the Dockerfile base-image args, package.json/lock and the changelog; mediamtx.yml, persist.ts and
 # payload.ts are unchanged. It moves the image off the ffmpeg and mbedtls3 versions of v9.15.1 that carry new
 # CVEs and ends the WebRTC audio-reorder panic of 1.22.0. amd64 + arm64 index checked 2026-12-07.
-MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.16.0'
+# ops #1523, Dec 25, 2026 (SECURITY): v9.19.0 is the media-server half of the camera-redirect SSRF fix
+# (BTY-2026-12-23-Media-Server-Camera-Redirect-SSRF; v9.17.0 and v9.18.0 close the HLS segment SSRF and the secure-lease
+# read check). MediaMTX is built with a source guard: a Video Lease source (RTSP, RTMP, SRT, outside HLS) is refused when it
+# points at an internal address, at connect time and after a redirect. Internal sources on CloudTAK's `media::proxy::allow`
+# list are allowed: the image reads `GET /api/video/proxy` on every sync. CloudTAK 14.21.12 and later has that route and
+# infra-TAK writes that list (private-address video). On a CloudTAK without the route every internal source is refused.
+# Upstream diff from v9.16.0: mediamtx.yml unchanged; persist.ts keeps `'ephemeral', 'all'`; payload.ts keeps
+# `source: path.proxy,` (both our patches still match). amd64 + arm64 index checked 2026-12-25.
+MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.19.0'
 MEDIA_INFRA_MULTIARCH = True
 
 # ops #110: the postgis image the CloudTAK override pins (wins over CloudTAK's own pin).
@@ -71799,11 +71807,18 @@ _cloudtak_media_allow_lock = threading.Lock()
 
 def _cloudtak_media_allow_hosts(settings=None):
     """The hosts a private-address video source can name: this box's own address (the one Caddy's
-    :9997 listener and MediaMTX use) and the loopback address. Only literal IP addresses."""
+    :9997 listener and MediaMTX use), the loopback address, and this box's own stream name
+    (stream.<fqdn>). The stream name is there because the media container pins it to this box's
+    address (_cloudtak_stream_host_pin, ops #560), and the media server's source guard (media-infra
+    v9.19.0) compares the host a source NAMES with this list before it resolves it: a feed
+    rtsp://stream.<fqdn>:8554/... is refused as "resolves to a private address" when only the
+    address is listed (ops #1523: video check FAIL on all three platforms with v9.19.0)."""
     import ipaddress
+    import re
     hosts = []
+    s = settings if settings is not None else load_settings()
     try:
-        ip = _cloudtak_caddy_bind_ip(settings if settings is not None else load_settings())
+        ip = _cloudtak_caddy_bind_ip(s)
     except Exception:
         ip = ''
     for cand in (ip, '127.0.0.1'):
@@ -71813,6 +71828,15 @@ def _cloudtak_media_allow_hosts(settings=None):
             continue
         if cand not in hosts:
             hosts.append(cand)
+    # The name of this box's own MediaMTX: only when the pin exists (a local MediaMTX and a local CloudTAK).
+    try:
+        pin = _cloudtak_stream_host_pin(s)
+    except Exception:
+        pin = ''
+    name = pin.rsplit(':', 1)[0].strip().lower() if pin else ''
+    if name and name not in hosts and re.fullmatch(
+            r'[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+', name):
+        hosts.append(name)
     return hosts
 
 
@@ -144396,10 +144420,19 @@ def _mediamtx_converge_cloudtak_read(log=None, cfg=None, probe=True):
     # after CloudTAK, or CloudTAK updated from a release without the pin). A no-op when current.
     # (A remote CloudTAK has no local media container to pin.)
     if not remote_mode and not _hands_off_skip('cloudtak', 'the CloudTAK media override refresh'):
+        _ov_changed = False
         try:
-            _cloudtak_refresh_override(_log)
+            _ov_changed = bool(_cloudtak_refresh_override(_log)[0])
         except Exception as e:
             _log(f"  ⚠ CloudTAK override refresh skipped (non-fatal): {e}")
+        # ops #1523: the allow list names this box's stream name only while the pin exists, so it
+        # follows the pin. A fresh install deploys CloudTAK (and its allow list) before MediaMTX, so
+        # without this the list never gets stream.<fqdn> and media-infra v9.19.0 refuses the feed.
+        # It waits for the api only when the refresh just recreated containers.
+        try:
+            _cloudtak_media_allow_heal(plog=_log, wait=_ov_changed)
+        except Exception as e:
+            _log(f"  ⚠ CloudTAK video allow-list skipped (non-fatal): {e}")
     cfg_path = '/usr/local/etc/mediamtx.yml'
     if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
         return False

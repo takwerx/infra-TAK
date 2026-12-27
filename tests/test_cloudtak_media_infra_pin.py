@@ -29,6 +29,9 @@ task that starts only when EIP_ALLOCATION_ID is set. v9.13.0 to v9.15.0 do not s
 dfpc-coe/media-infra#63); v9.15.1 installs it. Still an amd64 + arm64 index (2026-11-17).
 
 ops #1865: the pin moves to v9.16.0 (MediaMTX 1.22.1). Still an amd64 + arm64 index (2026-12-07).
+
+ops #1523: the pin moves to v9.19.0 (camera-redirect SSRF fix in the MediaMTX build; HLS segment SSRF and secure-lease
+read checks in v9.17.0 and v9.18.0). Still an amd64 + arm64 index (2026-12-25).
 """
 
 import ast
@@ -45,7 +48,7 @@ def _func(name):
 
 
 def test_single_multiarch_pin():
-    assert "MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.16.0'" in APP
+    assert "MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.19.0'" in APP
     assert 'MEDIA_INFRA_MULTIARCH = True' in APP
     body = _func('_cloudtak_build_override_yml')
     assert 'media_image = MEDIA_INFRA_IMAGE' in body
@@ -63,7 +66,7 @@ def test_arm64_source_build_is_skipped_for_a_multiarch_pin():
         if isinstance(n, ast.FunctionDef) and n.name == '_cloudtak_build_arm64_media'))
     ran, logs = [], []
     ns = {'_host_arch': lambda: 'arm64', 'MEDIA_INFRA_MULTIARCH': True,
-          'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.16.0',
+          'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.19.0',
           'subprocess': types.SimpleNamespace(run=lambda *a, **k: ran.append(a))}
     exec(compile(src, 'app.py', 'exec'), ns)
     assert ns['_cloudtak_build_arm64_media']('/nonexistent', plog=logs.append) is False
@@ -106,3 +109,17 @@ def test_pin_is_mediamtx_1_22_1_or_newer_ops1865():
     pin = re.search(r"^MEDIA_INFRA_IMAGE = 'ghcr\.io/dfpc-coe/media-infra:v(\d+)\.(\d+)\.(\d+)'", APP, re.M)
     assert pin, 'MEDIA_INFRA_IMAGE is not a plain vMAJOR.MINOR.PATCH tag'
     assert tuple(int(x) for x in pin.groups()) >= (9, 16, 0)
+
+
+def test_pin_has_the_camera_redirect_ssrf_fix_ops1523():
+    """v9.19.0 is the first media-infra whose MediaMTX refuses a Video Lease source that points (or redirects)
+    to an internal address (BTY-2026-12-23-Media-Server-Camera-Redirect-SSRF). Fails on the v9.16.0 pin."""
+    pin = re.search(r"^MEDIA_INFRA_IMAGE = 'ghcr\.io/dfpc-coe/media-infra:v(\d+)\.(\d+)\.(\d+)'", APP, re.M)
+    assert pin and tuple(int(x) for x in pin.groups()) >= (9, 19, 0)
+
+
+def test_media_patches_still_match_the_pinned_image_ops1523():
+    """v9.19.0 keeps the two lines our media patches rewrite: the reaper's `'ephemeral', 'all'` query and
+    `source: path.proxy,` in createPayload. The converger needs both (checked against the upstream tag)."""
+    apply = re.search(r"^_CT_MEDIA_APPLY_SH = r'''(.*?)'''", APP, re.S | re.M).group(1)
+    assert "'ephemeral', 'all'" in apply and 'source: path.proxy,' in apply
