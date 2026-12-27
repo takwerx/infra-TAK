@@ -73,10 +73,17 @@ for (let round = 0; round < 60; round++) {
     } catch (err) {
         lastMsg = err && err.message ? err.message : String(err);
         const m = /(?:Get|Post|Put|Patch|Delete|Head|Options):\s*(\S+)/i.exec(lastMsg);
-        const route = m ? m[1] : '';
+        const route = m ? m[1].replace(/:$/, '') : '';
         // The route is a literal in the compiled file; for a path built at run time (`/plugins/x/${name}`) fall back
         // to its shorter prefixes, but never shorter than two path segments.
         let file;
+        // First the whole path as a quoted literal. This also finds a route with one path segment (the canary).
+        if (route) {
+            file = fs.readdirSync(routes).filter(f => f.endsWith('.js')).find(f => {
+                const src = fs.readFileSync(path.join(routes, f), 'utf8');
+                return ["'", '"', '`'].some(q => src.includes(q + route + q));
+            });
+        }
         const segs = route.replace(/\/:[^/]+/g, '').split('/').filter(Boolean);
         for (let n = segs.length; !file && n >= 2; n--) {
             const needle = '/' + segs.slice(0, n).join('/');
