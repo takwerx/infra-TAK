@@ -331,9 +331,13 @@ def test_bundled_catalog_carries_the_signed_ops911_bumps():
             assert (e['sha'], e['ref']) == (sha, 'v' + ver), prefix
             assert e.get('reviewed', '').startswith('2026-11-17'), prefix
     arc = by['etl-arcgis']
-    assert (arc['version'], arc['sha'], arc['ref']) == (
-        '7.36.0', '910fc609a3f6e60735351e3c83d76870a14e1400', 'v7.36.0')
-    assert arc.get('reviewed', '').startswith('2026-11-18')
+    # Same rule as the loop above: "at least 7.36.0", never an exact pin. The catalog moved to
+    # 7.38.0 in serial 202612261907 (ops #2257), and an exact pin turned the copy PR red.
+    assert _v(arc['version']) >= _v('7.36.0')
+    if arc['version'] == '7.36.0':
+        assert (arc['sha'], arc['ref']) == (
+            '910fc609a3f6e60735351e3c83d76870a14e1400', 'v7.36.0')
+        assert arc.get('reviewed', '').startswith('2026-11-18')
 
 
 # v10.4.0 T&E (test12, nuc): "Check now" failed with "HTTP Error 403: rate limit exceeded".
