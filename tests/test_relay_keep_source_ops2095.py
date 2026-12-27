@@ -582,7 +582,10 @@ def _refresh_ns(have, fresh, installed, restarts):
     def install(script_text=None):
         installed.append(script_text)
         return True
-    ns = _ns({'_conn_refresh_return_routes_script', '_CONN_RETURN_ROUTES_PATH', '_CONN_RETURN_ROUTES_SCRIPT'},
+    # ops #2749: the read goes through _conn_read_return_routes_script; no broker here, so _read_priv.
+    ns = _ns({'_conn_refresh_return_routes_script', '_CONN_RETURN_ROUTES_PATH', '_CONN_RETURN_ROUTES_SCRIPT',
+              '_conn_read_return_routes_script', '_conn_rr_broker'},
+             _broker_should_route=lambda: False,
              _read_priv=lambda path: have, _conn_install_return_routes=install,
              _run_priv_chain=lambda cmds, **kw: restarts.append(cmds),
              _conn_tunnel_fresh=lambda *a, **k: fresh, _CONN_WG_IF='wg0')

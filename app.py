@@ -23786,16 +23786,79 @@ def _conn_ensure_iptables():
     return bool(shutil.which('iptables') or os.path.exists('/usr/sbin/iptables') or os.path.exists('/sbin/iptables'))
 
 
+def _conn_rr_broker(action, content=None):
+    """ops #2749: the return-route script through the broker's fixed op relay_return_routes.
+    wg-quick runs the script as root, so an enforcing broker denies a generic install, rm or
+    read of it (/usr/local/sbin stays closed); the op writes only a script text infra-TAK
+    shipped (sha256 checked by root). Returns the broker's answer, or None when there is no
+    broker to ask or it is older than the op (the caller then takes the old way).
+    Raises BrokerError when the broker refused."""
+    if not (_broker_should_route() and _broker_available()):
+        return None
+    req = {'op': 'relay_return_routes', 'action': action}
+    if content is not None:
+        req['content_b64'] = _b64.b64encode(content.encode()).decode('ascii')
+    resp = _broker_request(req)
+    if resp.get('ok'):
+        return resp
+    if str(resp.get('error') or '').startswith('unknown op'):
+        return None
+    raise BrokerError('return-route script (%s) refused: %s' % (action, str(resp.get('error'))[:200]))
+
+
+def _conn_read_return_routes_script():
+    """The return-route script on the box ('' when there is none), or None when it cannot be read."""
+    try:
+        resp = _conn_rr_broker('read')
+        if resp is not None:
+            if not resp.get('exists'):
+                return ''
+            return _b64.b64decode(resp.get('content_b64') or '').decode('utf-8')
+        return _read_priv(_CONN_RETURN_ROUTES_PATH)
+    except Exception:
+        return None
+
+
+def _conn_remove_return_routes():
+    """Take the return-route script off the box (relay disconnect, after wg-quick ran its
+    `down`). Best effort: returns True when it is gone, never raises."""
+    try:
+        resp = _conn_rr_broker('remove')
+        if resp is not None:
+            return True
+        if not os.path.lexists(_CONN_RETURN_ROUTES_PATH):
+            return True
+        if _broker_should_route():
+            # A broker older than the op denies this rm too on an enforcing box: the script
+            # stays (wg0.conf is gone, so nothing runs it).
+            r = subprocess.run(_sudo_wrap(['rm', '-f', _CONN_RETURN_ROUTES_PATH]),
+                               capture_output=True, text=True, timeout=20)
+            return r.returncode == 0
+        os.remove(_CONN_RETURN_ROUTES_PATH)
+        return True
+    except Exception:
+        return False
+
+
 def _conn_install_return_routes(script_text=None):
     """Put the return-route script on the box. Returns True when it is there; False means the
     caller writes the old tunnel file (no return routes) so the tunnel still comes up.
     `script_text` is only for putting an earlier script back."""
     if not _conn_ensure_iptables():
         return False
+    text = _CONN_RETURN_ROUTES_SCRIPT if script_text is None else script_text
+    try:
+        if _conn_rr_broker('install', text) is not None:
+            return True
+    except Exception as ex:
+        # A refusal (an unknown script text, a box whose /usr/local/sbin is not root's) or a
+        # broker that did not answer: no return routes, the caller keeps the tunnel up the old way.
+        print('[relay] return-route script not installed: %s' % str(ex)[:200], flush=True)
+        return False
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix='rr-', suffix='.sh')
-        os.write(fd, (_CONN_RETURN_ROUTES_SCRIPT if script_text is None else script_text).encode())
+        os.write(fd, text.encode())
         os.close(fd)
         os.chmod(tmp_path, 0o755)
         inst = _run_priv_chain([
@@ -23900,6 +23963,8 @@ def connectivity_anchor_disconnect_api():
         ['systemctl', 'stop', 'wg-quick@%s' % _CONN_WG_IF],
         ['rm', '-f', _conn_wg_conf_path()],
     ], mode='seq')
+    # ops #2749: the stop above ran the script's `down`; nothing runs it now.
+    _conn_remove_return_routes()
     settings = load_settings()
     settings.pop('connectivity_anchor', None)
     save_settings(settings)
@@ -24584,10 +24649,7 @@ def _conn_refresh_return_routes_script(log_fn):
     A different script is replaced and the tunnel restarted
     so the new `up` runs; if the tunnel does not come back the old script is put back.
     Returns (ok, why); a script that is already current changes nothing."""
-    try:
-        have = _read_priv(_CONN_RETURN_ROUTES_PATH)
-    except Exception:
-        have = None
+    have = _conn_read_return_routes_script()     # ops #2749: the broker op on an enforcing box
     if have == _CONN_RETURN_ROUTES_SCRIPT:
         return True, ''
     if not _conn_install_return_routes():
@@ -24603,12 +24665,32 @@ def _conn_refresh_return_routes_script(log_fn):
     return False, 'The tunnel did not come back with the new return-route script, so the old one was put back.'
 
 
+def _conn_write_tunnel_file(path, text):
+    """Write wg0.conf root:root 0600 (install from a private temp file). Returns True when written."""
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix='wg-', suffix='.conf')
+        os.write(fd, text.encode())
+        os.close(fd)
+        os.chmod(tmp, 0o600)
+        inst = _run_priv_chain([['install', '-D', '-m', '600', '-o', 'root', '-g', 'root', tmp, path]], mode='and')
+        return bool(inst and inst.returncode == 0)
+    except Exception:
+        return False
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
 def _conn_move_box_to_return_routes(log_fn):
     """Give this box's tunnel file the return routes. Returns (ok, why).
 
-    Only a file an earlier release wrote is rewritten. The old file is kept as
-    wg0.conf.pre-2095; if the tunnel does not come back after the restart, the old file is put
-    back and the tunnel restarted again."""
+    Only a file an earlier release wrote is rewritten. If the tunnel does not come back after
+    the restart, the old text (read before the change) is written back and the tunnel restarted
+    again. (ops #2749: no wg0.conf.pre-2095 copy any more; an enforcing broker denies that cp.)"""
     path = _conn_wg_conf_path()
     try:
         cur = _read_priv(path)
@@ -24623,31 +24705,16 @@ def _conn_move_box_to_return_routes(log_fn):
         return False, 'Could not put the return-route script on this box.'
     new = _conn_box_tunnel_conf(vals['box_wg_ip'], vals['priv'], vals['anchor_pubkey'],
                                 vals['anchor_ip'], vals['wg_port'], return_routes=True)
-    tmp = None
-    try:
-        fd, tmp = tempfile.mkstemp(prefix='wg-', suffix='.conf')
-        os.write(fd, new.encode())
-        os.close(fd)
-        os.chmod(tmp, 0o600)
-        bak = _run_priv_chain([['cp', '-p', path, path + '.pre-2095']], mode='and')
-        if not bak or bak.returncode != 0:
-            return False, 'Could not keep a copy of the old tunnel file.'
-        inst = _run_priv_chain([['install', '-D', '-m', '600', '-o', 'root', '-g', 'root', tmp, path]], mode='and')
-        if not inst or inst.returncode != 0:
-            return False, 'Could not write the new tunnel file.'
-    finally:
-        if tmp and os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except Exception:
-                pass
+    if not _conn_write_tunnel_file(path, new):
+        return False, 'Could not write the new tunnel file.'
     log_fn('Restarting the tunnel with return routes…')
     _run_priv_chain([['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
     if _conn_tunnel_fresh():
         return True, ''
     log_fn('The tunnel did not come back: putting the old tunnel file back.')
-    _run_priv_chain([['cp', '-p', path + '.pre-2095', path],
-                     ['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
+    if not _conn_write_tunnel_file(path, cur):
+        log_fn('Could not write the old tunnel file back.')
+    _run_priv_chain([['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
     return False, 'The tunnel did not come back with the return routes, so the old file was put back.'
 
 
