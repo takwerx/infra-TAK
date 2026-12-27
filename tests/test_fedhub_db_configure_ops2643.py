@@ -77,8 +77,10 @@ SCRIPT = '/opt/tak/federation-hub/scripts/db/configure.sh'
 # Stand-in for the SSH user's sudo: it sees what root sees. `test -x FILE` is true when the file
 # exists (root runs a file that has any execute bit; the vendor script has one, for `tak`), and a
 # command is run as is. Without sudo, `test -x` as the SSH user is false: the file is mode 0644 here.
+# The call is logged with printf, not echo: dash (/bin/sh on Ubuntu CI) reads a leading `-n` as
+# echo's no-newline flag, which dropped `-n` and joined the two calls into one line.
 STAND_IN_SUDO = '''#!/bin/sh
-echo "$@" >> "$(dirname "$0")/sudo-calls.log"
+printf '%s\\n' "$*" >> "$(dirname "$0")/sudo-calls.log"
 if [ -e "$(dirname "$0")/REFUSE" ]; then echo "sudo: a password is required" >&2; exit 1; fi
 [ "$1" = "-n" ] && shift
 if [ "$1" = "test" ] && [ "$2" = "-x" ]; then [ -e "$3" ]; exit $?; fi
