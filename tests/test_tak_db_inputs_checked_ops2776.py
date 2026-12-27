@@ -439,7 +439,7 @@ def test_a_missing_hub_user_and_password_are_written_before_the_script_runs(hub,
 
 
 def test_a_hub_yml_that_has_a_good_user_and_password_is_not_changed(hub, monkeypatch):
-    body = b'x: 1\ndbUsername: "martiuser"\ndbPassword: Abc123def456\n'
+    body = b'x: 1\ndbUsername: "martiuser"\ndbPassword: Abc123def456\n'  # gitleaks:allow (made-up test value)
     hub.write_bytes(body)
     before = os.stat(hub)
     monkeypatch.setattr(R, 'spawn', lambda *a, **k: 0)
