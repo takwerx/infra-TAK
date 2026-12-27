@@ -39,7 +39,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 
 import pytest
 
@@ -428,6 +427,21 @@ def test_a_stray_unit_process_is_found_even_when_the_unit_was_not_active(proc):
     assert R.pids_of({TAK_UID}, ('federation-hub',), ()) == []
 
 
+class FakeTime:
+    """The runner's own clock stand-in: no waiting, and each look at the clock moves it on."""
+
+    def __init__(self, step=0.01):
+        self.now = 0.0
+        self.step = step
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def monotonic(self):
+        self.now += self.step
+        return self.now
+
+
 def test_stop_processes_sends_the_signals_only_to_those_processes(proc, monkeypatch):
     sent = []
 
@@ -436,7 +450,7 @@ def test_stop_processes_sends_the_signals_only_to_those_processes(proc, monkeypa
         proc.remove(pid)                         # the process ends
 
     monkeypatch.setattr(os, 'kill', fake_kill)
-    monkeypatch.setattr(time, 'sleep', lambda s: None)
+    monkeypatch.setattr(R, 'time', FakeTime())
     assert R.stop_processes({TAK_UID}, ('takserver',), (FOLDER,)) is True
     assert sorted(pid for pid, _ in sent) == [601, 602, 603]
     assert {sig for _, sig in sent} == {R.signal.SIGTERM}
@@ -446,9 +460,7 @@ def test_stop_processes_sends_the_signals_only_to_those_processes(proc, monkeypa
 
 def test_stop_processes_says_false_when_a_unit_process_will_not_stop(proc, monkeypatch):
     monkeypatch.setattr(os, 'kill', lambda pid, sig: None)
-    monkeypatch.setattr(time, 'sleep', lambda s: None)
-    ticks = iter(range(0, 10000, 6))
-    monkeypatch.setattr(time, 'monotonic', lambda: next(ticks))
+    monkeypatch.setattr(R, 'time', FakeTime(step=6))
     assert R.stop_processes({TAK_UID}, ('takserver',), (FOLDER,)) is False
 
 
@@ -472,7 +484,7 @@ def test_the_fallback_leaves_a_bystander_of_the_same_account_running(box, monkey
     monkeypatch.setattr(R, 'active_units', lambda units: [])
     monkeypatch.setattr(R, '_systemctl', lambda *a: None)
     monkeypatch.setattr(os, 'kill', lambda pid, sig: killed.append(pid))
-    monkeypatch.setattr(time, 'sleep', lambda s: None)
+    monkeypatch.setattr(R, 'time', FakeTime())
     try:
         R.run_job('job', 30)
     except R.Refused:
