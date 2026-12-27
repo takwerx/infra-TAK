@@ -21,9 +21,12 @@ around them, owned by the `tak` account. Root does not run them in place:
    the real entries), so that no name on the way can be renamed out from under the
    mount by a non-root account. Then it runs the script by its usual path.
 4. When the namespace step is not possible, the fallback stops the job's TAK
-   services, ends every process of the accounts that own the folder, checks the
-   digests in place, runs the script in place, and logs that it used this weaker
-   method. Units that were active before are started again.
+   services, ends the processes that belong to them (what is left in their service
+   groups, and what runs from the script's folder as an account that owns it), checks
+   the digests in place, runs the script in place, and logs that it used this weaker
+   method. It never ends this program, its parents, or a login session of the same
+   account (the console user, an SSH login). Units that were active before are
+   started again. (ops #2775)
 
 Standard library only: the console also sends this file over SSH to a remote
 database or hub host, and runs it there with `python3 -I -`.
@@ -566,37 +569,122 @@ def active_units(units):
     return out
 
 
-def pids_of(uids):
-    """Process ids whose real, effective or saved uid is in `uids` (not this one)."""
-    me = os.getpid()
-    found = []
-    for d in os.listdir('/proc'):
-        if not d.isdigit() or int(d) == me:
+PROC = '/proc'
+NO_LOGIN = 4294967295          # /proc/<pid>/loginuid of a process that no login started
+
+
+def _readlink(path):
+    try:
+        return os.readlink(path)
+    except OSError:
+        return ''
+
+
+def _under(path, folder):
+    path = path.split(' (deleted)')[0]
+    return path == folder or path.startswith(folder.rstrip('/') + '/')
+
+
+def _unit_in_cgroup(cgroup_text, units):
+    """True when a service group in `cgroup_text` (the text of /proc/<pid>/cgroup) is one of `units`."""
+    want = {u if u.endswith('.service') else u + '.service' for u in units}
+    for line in cgroup_text.splitlines():
+        if want & set(line.split(':', 2)[-1].split('/')):
+            return True
+    return False
+
+
+def snapshot():
+    """One dict per process: pid, ppid, uids (real, effective, saved), cgroup, cwd, exe,
+    args and loginuid. A process that ends while it is read is left out."""
+    out = []
+    try:
+        names = os.listdir(PROC)
+    except OSError:
+        return out
+    for d in names:
+        if not d.isdigit():
             continue
+        base = f'{PROC}/{d}'
         try:
-            with open(f'/proc/{d}/status') as f:
+            ppid, uids = 0, ()
+            with open(f'{base}/status') as f:
                 for line in f:
-                    if line.startswith('Uid:'):
-                        if any(int(x) in uids for x in line.split()[1:4]):
-                            found.append(int(d))
-                        break
-        except (OSError, ValueError):
+                    if line.startswith('PPid:'):
+                        ppid = int(line.split()[1])
+                    elif line.startswith('Uid:'):
+                        uids = tuple(int(x) for x in line.split()[1:4])
+            if not uids:
+                continue
+        except (OSError, ValueError, IndexError):
             continue
+        info = {'pid': int(d), 'ppid': ppid, 'uids': uids, 'cgroup': '', 'cwd': _readlink(base + '/cwd'),
+                'exe': _readlink(base + '/exe'), 'args': [], 'loginuid': NO_LOGIN}
+        for key, name in (('cgroup', 'cgroup'), ('loginuid', 'loginuid')):
+            try:
+                with open(f'{base}/{name}') as f:
+                    text = f.read()
+                info[key] = int(text.strip()) if key == 'loginuid' else text
+            except (OSError, ValueError):
+                pass
+        try:
+            with open(f'{base}/cmdline', 'rb') as f:
+                info['args'] = [a.decode('utf-8', 'replace') for a in f.read().split(b'\0') if a]
+        except OSError:
+            pass
+        out.append(info)
+    return out
+
+
+def protected_pids(procs):
+    """This program and every parent of it (the SSH login or the broker that started it),
+    and every process a login started (loginuid is set)."""
+    by_pid = {p['pid']: p for p in procs}
+    keep, pid = set(), os.getpid()
+    while pid and pid not in keep:
+        keep.add(pid)
+        pid = by_pid[pid]['ppid'] if pid in by_pid else 0
+    keep.update(p['pid'] for p in procs if p['loginuid'] not in (NO_LOGIN, None))
+    return keep
+
+
+def pids_of(uids, units=(), folder=None):
+    """Process ids the fallback ends: a process whose real, effective or saved uid is in
+    `uids`, and that is either in a service group of one of `units` or runs from `folder`
+    (one folder or a list; its working folder, program or an argument is in it). Never this program, a parent of it, or a
+    process a login started: ending those ends the console or SSH session of the account."""
+    folders = (folder,) if isinstance(folder, str) else tuple(folder or ())
+    procs = snapshot()
+    keep = protected_pids(procs)
+    found = []
+    for p in procs:
+        if p['pid'] in keep or not any(u in uids for u in p['uids']):
+            continue
+        if _unit_in_cgroup(p['cgroup'], units) or any(
+                _under(p['cwd'], f) or _under(p['exe'], f) or any(_under(a, f) for a in p['args'])
+                for f in folders):
+            found.append(p['pid'])
     return found
 
 
-def stop_processes(uids):
-    """TERM, then KILL, every process of `uids`. True when none is left."""
+def left_running(uids):
+    """How many other processes of `uids` are still running (logins, parents, other work)."""
+    me = os.getpid()
+    return sum(1 for p in snapshot() if p['pid'] != me and any(u in uids for u in p['uids']))
+
+
+def stop_processes(uids, units=(), folder=None):
+    """TERM, then KILL, the processes `pids_of` names. True when none is left."""
     for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
-        for pid in pids_of(uids):
+        for pid in pids_of(uids, units, folder):
             try:
                 os.kill(pid, sig)
             except OSError:
                 pass
         end = time.monotonic() + wait
-        while time.monotonic() < end and pids_of(uids):
+        while time.monotonic() < end and pids_of(uids, units, folder):
             time.sleep(0.5)
-        if not pids_of(uids):
+        if not pids_of(uids, units, folder):
             return True
     return False
 
@@ -608,9 +696,13 @@ def run_in_place(job, names, top, digests, why, timeout):
     try:
         if was_active:
             _systemctl('stop', *was_active)
-        if uids and not stop_processes(uids):
-            raise Refused('processes of the account that owns ' + folder + ' did not stop; '
+        if uids and not stop_processes(uids, units, ('/' + '/'.join(names), folder)):
+            raise Refused('tak processes that use ' + folder + ' did not stop; '
                           'not run')
+        left = left_running(uids) if uids else 0
+        if left:
+            say(f'{left} other process(es) of the account that owns {folder} stay running '
+                '(a login session or work that is not part of TAK)')
         check_and_copy(names, folder, digests)          # digests again, now in place
         say(f'ran {script} in place after stopping the tak processes '
             f'(private mount namespace not available: {why}) - weaker method')

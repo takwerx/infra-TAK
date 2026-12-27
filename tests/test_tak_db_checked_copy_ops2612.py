@@ -21,8 +21,8 @@ root, but the package installs them (and their folder) owned by `tak`. Root no l
 in place. broker/tak_checked_run.py walks to the folder without following a link a non-root
 account can change, compares every file the package put there with the package database, copies
 the files it read into a root-only stage and runs the script through a private mount namespace.
-Without a namespace it stops the TAK service and the `tak` processes, checks again in place and
-says that it used the weaker method.
+Without a namespace it stops the TAK service and the processes that belong to it (not every
+process of the account: ops #2775), checks again in place and says that it used the weaker method.
 
 The namespace and the mounts need Linux and root, so here they are stand-ins; the rest is real.
 """
@@ -38,6 +38,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 import pytest
 
@@ -306,11 +307,12 @@ def test_without_a_namespace_the_fallback_stops_tak_checks_again_and_says_so(box
     monkeypatch.setattr(R, 'spawn', fake_spawn)
     monkeypatch.setattr(R, 'active_units', lambda units: list(units))
     monkeypatch.setattr(R, '_systemctl', lambda *a: calls.append(('systemctl',) + a))
-    monkeypatch.setattr(R, 'stop_processes', lambda uids: calls.append(('stop', tuple(sorted(uids)))) or True)
+    monkeypatch.setattr(R, 'stop_processes',
+                        lambda uids, units, folders: calls.append(('stop', tuple(sorted(uids)), tuple(units))) or True)
     assert R.run_job('job', 30) == 5
     assert calls[0] == ('spawn', calls[0][1]) and calls[0][1] is not None
     assert calls[1] == ('systemctl', 'stop', 'takserver')
-    assert calls[2] == ('stop', (os.geteuid(),))
+    assert calls[2] == ('stop', (os.geteuid(),), ('takserver',))
     assert calls[3] == ('spawn', None)              # in place, after the stop
     assert calls[4] == ('systemctl', 'start', 'takserver')
     out = capsys.readouterr().out
@@ -327,7 +329,7 @@ def test_the_fallback_checks_the_files_again_after_the_stop(box, monkeypatch):
             raise R.NamespaceError('no mount namespace')
         raise AssertionError('ran in place after a change')
 
-    def stop_and_change(uids):
+    def stop_and_change(uids, units, folders):
         (folder / 'setup.sql').write_bytes(b'changed while stopping\n')
         return True
 
@@ -339,6 +341,163 @@ def test_the_fallback_checks_the_files_again_after_the_stop(box, monkeypatch):
     with pytest.raises(R.Refused, match='md5 differs'):
         R.run_job('job', 30)
     assert started[-1] == ('start', 'takserver')    # the service comes back after a refusal
+
+
+# --- ops #2775: the fallback ends TAK's processes, not every process of the owner ------------------
+
+TAK_UID, POSTGRES_UID, CONSOLE_UID = 1001, 26, 1000
+FOLDER = '/opt/tak/db-utils'
+UNLOGGED = 4294967295
+
+
+class FakeProc:
+    """A /proc folder in a temp folder: one folder per process with the files the runner reads."""
+
+    def __init__(self, root):
+        self.root = root
+
+    def add(self, pid, ppid, uid, cgroup='0::/system.slice/cron.service', cwd='/', exe='/usr/bin/x',
+            args=('x',), loginuid=UNLOGGED):
+        d = self.root / str(pid)
+        d.mkdir()
+        (d / 'status').write_text(f'Name:\tx\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n')
+        (d / 'cgroup').write_text(cgroup + '\n')
+        (d / 'loginuid').write_text(f'{loginuid}\n')
+        (d / 'cmdline').write_bytes(b'\0'.join(a.encode() for a in args) + b'\0')
+        os.symlink(cwd, d / 'cwd')
+        os.symlink(exe, d / 'exe')
+
+    def remove(self, pid):
+        shutil.rmtree(self.root / str(pid))
+
+
+@pytest.fixture
+def proc(tmp_path, monkeypatch):
+    root = tmp_path / 'proc'
+    root.mkdir()
+    monkeypatch.setattr(R, 'PROC', str(root))
+    fake = FakeProc(root)
+    me = os.getpid()
+    # broker (a service of the TAK account, no login) -> this runner
+    fake.add(500, 1, TAK_UID, cgroup='0::/system.slice/takwerx-broker.service')
+    fake.add(me, 500, 0, cgroup='0::/system.slice/takwerx-broker.service', cwd='/')
+    # what the fallback must end
+    fake.add(601, 1, TAK_UID, cgroup='0::/system.slice/takserver.service', cwd='/opt/tak',
+             exe='/usr/lib/jvm/java/bin/java', args=('java', '-jar', '/opt/tak/takserver.war'))
+    fake.add(602, 1, TAK_UID, cwd=FOLDER, exe='/usr/bin/bash', args=('bash', FOLDER + '/upgrade-db.sh'))
+    fake.add(603, 1, TAK_UID, exe=FOLDER + '/helper', args=('helper',))
+    # what it must leave: a login of the same account (console user or SSH), a plain worker of the
+    # same account, other accounts, and the runner's own parents
+    fake.add(700, 1, TAK_UID, cgroup='0::/system.slice/ssh.service', args=('sshd: tak [priv]',), loginuid=TAK_UID)
+    fake.add(701, 700, TAK_UID, cgroup='0::/user.slice/user-1001.slice/session-3.scope', cwd=FOLDER,
+             args=('-bash',), loginuid=TAK_UID)
+    fake.add(702, 701, TAK_UID, cgroup='0::/user.slice/user-1001.slice/session-3.scope', cwd=FOLDER,
+             args=('vim', FOLDER + '/notes.txt'), loginuid=TAK_UID)
+    fake.add(710, 1, TAK_UID, cgroup='0::/system.slice/other.service', cwd='/home/tak', args=('worker',))
+    fake.add(720, 1, CONSOLE_UID, cgroup='0::/system.slice/takwerx-console.service', cwd='/home/takwerx',
+             args=('python3', 'app.py'))
+    fake.add(730, 1, POSTGRES_UID, cgroup='0::/system.slice/takserver.service', cwd='/var/lib/pgsql')
+    fake.add(731, 1, 0, cgroup='0::/system.slice/takserver.service', cwd=FOLDER)
+    return fake
+
+
+def test_the_fallback_ends_tak_processes_and_the_scripts_own_only(proc):
+    ends = R.pids_of({TAK_UID}, ('takserver',), (FOLDER,))
+    assert sorted(ends) == [601, 602, 603]
+
+
+def test_the_fallback_never_ends_a_login_of_the_owner_or_the_runners_parents(proc):
+    """ops #2775: the old code ended every process of the owner uid, so an SSH login or the
+    console user lost the session. A login (loginuid set), the broker and the runner stay."""
+    ends = R.pids_of({TAK_UID}, ('takserver',), (FOLDER,))
+    for pid in (500, os.getpid(), 700, 701, 702, 710):
+        assert pid not in ends
+    for pid in ends:
+        proc.remove(pid)
+    assert R.left_running({TAK_UID}) == 5        # the broker, the login (2 shells) and a plain worker
+
+
+def test_the_console_service_is_left_alone_when_the_console_user_owns_the_folder(proc):
+    assert R.pids_of({CONSOLE_UID}, ('takserver',), (FOLDER,)) == []
+
+
+def test_a_stray_unit_process_is_found_even_when_the_unit_was_not_active(proc):
+    assert R.pids_of({TAK_UID}, ('takserver',), ()) == [601]
+    assert R.pids_of({TAK_UID}, ('takserver.service',), ()) == [601]
+    assert R.pids_of({TAK_UID}, ('federation-hub',), ()) == []
+
+
+def test_stop_processes_sends_the_signals_only_to_those_processes(proc, monkeypatch):
+    sent = []
+
+    def fake_kill(pid, sig):
+        sent.append((pid, sig))
+        proc.remove(pid)                         # the process ends
+
+    monkeypatch.setattr(os, 'kill', fake_kill)
+    monkeypatch.setattr(time, 'sleep', lambda s: None)
+    assert R.stop_processes({TAK_UID}, ('takserver',), (FOLDER,)) is True
+    assert sorted(pid for pid, _ in sent) == [601, 602, 603]
+    assert {sig for _, sig in sent} == {R.signal.SIGTERM}
+    for pid in (500, 700, 701, 702, 710, 720, 730, 731):
+        assert (proc.root / str(pid)).exists()
+
+
+def test_stop_processes_says_false_when_a_unit_process_will_not_stop(proc, monkeypatch):
+    monkeypatch.setattr(os, 'kill', lambda pid, sig: None)
+    monkeypatch.setattr(time, 'sleep', lambda s: None)
+    ticks = iter(range(0, 10000, 6))
+    monkeypatch.setattr(time, 'monotonic', lambda: next(ticks))
+    assert R.stop_processes({TAK_UID}, ('takserver',), (FOLDER,)) is False
+
+
+@NON_ROOT_OWNER
+@pytest.mark.skipif(not os.path.isdir('/proc/self'), reason='needs Linux /proc')
+def test_the_fallback_leaves_a_bystander_of_the_same_account_running(box, monkeypatch):
+    """Real processes (ops #2775, red on the old code): a process of the owner uid that is not
+    a TAK service and does not run from the folder is not signalled. The signals are recorded,
+    not sent, so the test cannot end anything."""
+    folder, _ = box
+    bystander = subprocess.Popen(['sleep', '60'], cwd='/')
+    killed = []
+
+    def fake_spawn(argv, cwd, timeout, names=None, top=None, stage=None):
+        if stage is not None:
+            raise R.NamespaceError('no mount namespace')
+        return 0
+
+    monkeypatch.setattr(R, 'spawn', fake_spawn)
+    monkeypatch.setattr(R, 'active_units', lambda units: [])
+    monkeypatch.setattr(R, '_systemctl', lambda *a: None)
+    monkeypatch.setattr(os, 'kill', lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(time, 'sleep', lambda s: None)
+    try:
+        R.run_job('job', 30)
+    except R.Refused:
+        pass                                     # the old code never saw its list empty
+    finally:
+        bystander.terminate()
+        bystander.wait()
+    assert bystander.pid not in killed
+    assert os.getpid() not in killed
+
+
+def test_the_fallback_says_how_many_other_processes_stay(box, proc, monkeypatch, capsys):
+    folder, _ = box
+
+    def fake_spawn(argv, cwd, timeout, names=None, top=None, stage=None):
+        if stage is not None:
+            raise R.NamespaceError('no mount namespace')
+        return 0
+
+    monkeypatch.setattr(R, 'spawn', fake_spawn)
+    monkeypatch.setattr(R, 'active_units', lambda units: [])
+    monkeypatch.setattr(R, '_systemctl', lambda *a: None)
+    monkeypatch.setattr(R, 'writer_uids', lambda *a: {TAK_UID})
+    monkeypatch.setattr(R, 'stop_processes', lambda uids, units, folders: True)
+    assert R.run_job('job', 30) == 0
+    out = capsys.readouterr().out
+    assert 'stay running' in out and 'login session' in out
 
 
 def test_the_fallback_refuses_a_folder_a_group_can_write(box, monkeypatch):
