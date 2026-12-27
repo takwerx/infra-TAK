@@ -807,8 +807,10 @@ def test_remote_db_password_repair_keeps_the_new_password_off_the_command_line(t
     a = next(n for n, ln in enumerate(src) if ln.startswith("read -r -d '' _CC_PW_PY <<'PY'"))
     b = next(n for n in range(a, len(src)) if src[n] == 'PY')
     helper = '\n'.join(src[a:b + 1])
-    patch = [ln.strip() for ln in src if '"$CORE_CONFIG" 2>/dev/null' in ln and '| sudo ' in ln]
-    assert len(patch) == 1 and patch[0].startswith("printf '%s\\n' \"$FRESH_PW\" | sudo python3 -I -c "), patch
+    # The step keeps its one-line reason for the alert email (ops #2612), so it is an assignment.
+    patch = [ln.strip() for ln in src if '"$CORE_CONFIG" 2>&1 >/dev/null' in ln and '| sudo ' in ln]
+    assert len(patch) == 1 and patch[0].startswith(
+        "PATCH_WHY=$(printf '%s\\n' \"$FRESH_PW\" | sudo python3 -I -c "), patch
     bindir = tmp_path / 'bin'
     bindir.mkdir()
     rec = tmp_path / 'rec'

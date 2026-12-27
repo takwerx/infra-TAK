@@ -57,6 +57,13 @@ gd_tak_stop() { echo "tak-stop" >> "%(calls)s"; }
 gd_tak_start() { echo "tak-start" >> "%(calls)s"; }
 '''
 
+# ops #2612: the script clears the work folder and rotates the logs through
+# gd_tak_owner_run. The REAL function from the lib goes into the stub lib (a caller that is
+# not root runs the command as it is, so the sandbox needs no other account).
+_REAL_LIB = (REPO / 'scripts' / 'guarddog' / '_gd-tak-lib.sh').read_text()
+OWNER_RUN = re.search(r'^GD_TAK_DIR=[^\n]*\ngd_tak_owner_run\(\) \{\n.*?\n\}\n', _REAL_LIB,
+                      re.DOTALL | re.MULTILINE).group(0)
+
 
 @pytest.fixture
 def box(tmp_path):
@@ -77,7 +84,7 @@ def box(tmp_path):
     work = tmp_path / 'tak' / 'work'
     work.mkdir(parents=True)
 
-    (gd / '_gd-tak-lib.sh').write_text(LIB % {'calls': calls})
+    (gd / '_gd-tak-lib.sh').write_text(LIB % {'calls': calls} + OWNER_RUN)
     (gd / 'server_identifier').write_text('sandbox-box\n')
     alert = gd / 'send-alert-email.sh'
     alert.write_text('#!/bin/sh\necho "alert $1" >> %s\ncat > %s\n' % (calls, tmp_path / 'alert-body'))

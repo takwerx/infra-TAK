@@ -170,12 +170,43 @@ date +%s > "$LAST_RESTART_FILE"
 # Increment daily restart counter
 echo $((_daily + 1)) > "$DAILY_COUNT_FILE"
 
+# gd_tak_owner_run CMD...  -> run CMD as the account that owns the TAK folder, never as root
+# (ops #2612). Same function as in _gd-tak-lib.sh, word for word; see the notes there.
+GD_TAK_DIR="${GD_TAK_DIR:-/opt/tak}"
+gd_tak_owner_run() {
+  local ug uid gid
+  if [ "$(id -u)" != "0" ]; then
+    "$@"
+    return
+  fi
+  ug=$(stat -L -c '%u:%g' "$GD_TAK_DIR" 2>/dev/null) || return 1
+  case "$ug" in *:*:*) return 1 ;; *:*) ;; *) return 1 ;; esac
+  uid=${ug%%:*}
+  gid=${ug##*:}
+  case "$uid" in ''|*[!0-9]*) return 1 ;; esac
+  case "$gid" in ''|*[!0-9]*) return 1 ;; esac
+  if [ "$uid" = "0" ]; then
+    "$@"
+    return
+  fi
+  if command -v setpriv >/dev/null 2>&1; then
+    ( cd / && exec setpriv --reuid "$uid" --regid "$gid" --clear-groups -- "$@" )
+  else
+    ( cd / && exec python3 -I -c 'import os, sys
+os.setgroups([])
+os.setgid(int(sys.argv[2]))
+os.setuid(int(sys.argv[1]))
+os.execvp(sys.argv[3], sys.argv[3:])' "$uid" "$gid" "$@" )
+  fi
+}
+
 # Clean restart: stop → kill orphan Java processes → clear Ignite cache → start
 systemctl stop takserver
 sleep 2
 pkill -9 -u tak 2>/dev/null || true
 sleep 1
-rm -rf /opt/tak/work
+gd_tak_owner_run rm -rf "$GD_TAK_DIR/work" \
+  || logger -t takguard "could not clear $GD_TAK_DIR/work as the owner of $GD_TAK_DIR"
 systemctl start takserver
 
 # Wait 30 seconds then remove lock

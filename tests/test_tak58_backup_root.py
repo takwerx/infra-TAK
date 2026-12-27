@@ -142,7 +142,9 @@ def test_snapshot_branches_record_who_wrote_the_dump():
     body = _code(_func('_tak_snapshot'))
     root = body[body.index("['runuser', '-u', 'postgres', '--', 'pg_dump',"):]
     root = root[:root.index("meta['db_dump_toc'] = _toc_n") + 40]
-    assert "meta['db_dump_via'] = 'root'" in root and '_pg_restore_toc(pg_dump_path)' in root
+    assert "meta['db_dump_via'] = 'root'" in root
+    # ops #2612: the console checks the file it holds open, not the name again
+    assert '_pg_restore_toc(pg_dump_path, stdin_fd=_dump_fd)' in root
     broker = body[body.index('_pg_dump_priv(pg_dump_path'):]
     broker = broker[:broker.index('else:')]
     assert "meta['db_dump_via'] = 'broker'" in broker

@@ -46,7 +46,7 @@ Guard Dog is designed so that **a restart does not trigger another monitor to re
   All TAK Guard Dog scripts share a single restart counter (`tak_restart_count_24h`). After 3 restarts in 24 hours, Guard Dog logs `SKIP … manual intervention required` and stops. Prevents infinite loops from destroying the system.
 
 - **Clean restart**  
-  Instead of `systemctl restart takserver` (which orphans Java processes on TAK's LSB init script), Guard Dog does: `stop → pkill -9 -u tak → rm -rf /opt/tak/work → start`. This kills orphan Java processes and clears the Ignite cache.
+  Instead of `systemctl restart takserver` (which orphans Java processes on TAK's LSB init script), Guard Dog does: `stop → pkill -9 -u tak → rm -rf /opt/tak/work → start`. This kills orphan Java processes and clears the Ignite cache. The `rm` step, and the log rotation of the OOM watch, run as the account that owns `/opt/tak`, not as root.
 
 - **Boot sequencer (staggered start)**  
   When Guard Dog is deployed, it installs two systemd hooks that orchestrate the full boot sequence:
