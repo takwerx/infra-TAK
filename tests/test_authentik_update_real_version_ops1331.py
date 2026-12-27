@@ -262,19 +262,19 @@ def home(tmp_path):
 # ── 1. a floating tag on a NEWER build ───────────────────────────────────────
 
 def test_floating_tag_on_a_newer_build_is_refused_and_nothing_is_changed(home, monkeypatch):
-    box = Box(home, running='2026.8', real='2026.11.0-rc2', env='2026.8', compose='2026.8',
-              images={'2026.8': '2026.11.0-rc2'})
+    box = Box(home, running='2026.8', real='2026.12.0-rc2', env='2026.8', compose='2026.8',
+              images={'2026.8': '2026.12.0-rc2'})
     env_before = box.env_text()
     body, status, _ = run_update(box, monkeypatch, home)
     assert status == 409, body
-    assert 'Refusing to downgrade Authentik' in body['error'] and '2026.11.0' in body['error']
+    assert 'Refusing to downgrade Authentik' in body['error'] and '2026.12.0' in body['error']
     assert box.mutations() == []
     assert box.env_text() == env_before and box.pin() == '2026.8'
 
 
 def test_latest_tag_on_a_newer_build_is_refused(home, monkeypatch):
-    box = Box(home, running='latest', real='2026.11.0-rc2', env='latest', compose='latest',
-              images={'latest': '2026.11.0-rc2'})
+    box = Box(home, running='latest', real='2026.12.0-rc2', env='latest', compose='latest',
+              images={'latest': '2026.12.0-rc2'})
     body, status, _ = run_update(box, monkeypatch, home)
     assert status == 409 and box.mutations() == [], body
 
@@ -301,7 +301,8 @@ def test_full_version_tag_is_enough_when_the_server_will_not_answer(home, monkey
 
 
 def test_same_family_patch_update_takes_no_dump(home, monkeypatch):
-    box = Box(home, running='2026.8.4', real='2026.8.4', env='2026.8.4', compose='2026.8.4')
+    # ops #1742: the pin is in the 2026.11 family now, so the same-family patch starts on 2026.11.0
+    box = Box(home, running='2026.11.0', real='2026.11.0', env='2026.11.0', compose='2026.11.0')
     body, status, _ = run_update(box, monkeypatch, home)
     assert status == 200, body
     assert 'dump' not in box.events
@@ -310,8 +311,8 @@ def test_same_family_patch_update_takes_no_dump(home, monkeypatch):
 # ── 2. a STOPPED stack: the .env pin counts ───────────────────────────────────
 
 def test_stopped_stack_with_a_newer_env_pin_is_refused(home, monkeypatch):
-    box = Box(home, running=None, real='2026.11.0-rc2', env='2026.11.0-rc2', compose=VETTED,
-              images={'2026.11.0-rc2': '2026.11.0-rc2'})
+    box = Box(home, running=None, real='2026.12.0-rc2', env='2026.12.0-rc2', compose=VETTED,
+              images={'2026.12.0-rc2': '2026.12.0-rc2'})
     env_before = box.env_text()
     body, status, _ = run_update(box, monkeypatch, home)
     assert status == 409, body
@@ -338,20 +339,24 @@ def _target(installed, latest, channel='dev'):
 
 
 @pytest.mark.parametrize('installed,latest,expected', [
-    ('2026.5.7', '2026.11.0', VETTED),          # skips 2026.8 today
-    ('2026.5.9', '2026.11.0', VETTED),
-    ('2026.2.2', '2026.11.0', STEP),            # 2026.2 -> the 2026.5 step first (unchanged)
-    ('2026.8.4', '2026.11.0', VETTED),          # ops #1742: dev stops at the vetted family until 2026.11 passes
-    ('2026.8.7', '2026.11.0', VETTED),
+    # ops #1742: the pin is 2026.11.1 now. Dev stops at the vetted family when upstream latest is a
+    # LATER family (2027.2.0 stands for it); a latest inside the vetted family passes through.
+    ('2026.5.7', '2027.2.0', '2026.8.7'),       # skips 2026.8 today: the 2026.8 step first
+    ('2026.5.9', '2027.2.0', '2026.8.7'),
+    ('2026.2.2', '2027.2.0', STEP),             # 2026.2 -> the 2026.5 step first (unchanged)
+    ('2026.8.4', '2027.2.0', VETTED),           # dev stops at the vetted family until the next family passes
+    ('2026.8.7', '2027.2.0', VETTED),
+    ('2026.8.7', '2026.11.0', '2026.11.0'),     # latest inside the vetted family: passes through
     ('2026.5.7', '2026.8.9', '2026.8.9'),       # latest is the next family: unchanged
-    (None, '2026.11.0', VETTED),                # ops #1742: a fresh dev install is capped too
+    (None, '2027.2.0', VETTED),                 # a fresh dev install is capped too
 ])
 def test_dev_channel_passes_through_the_vetted_family(installed, latest, expected):
     assert _target(installed, latest) == expected
 
 
 def test_main_channel_is_unchanged():
-    assert _target('2026.5.7', '2026.11.0', channel='main') == VETTED
+    assert _target('2026.8.7', '2026.11.0', channel='main') == VETTED
+    assert _target('2026.5.7', '2026.11.0', channel='main') == '2026.8.7'   # the 2026.8 step first
 
 
 # ── 4. a family move dumps the database first ─────────────────────────────────

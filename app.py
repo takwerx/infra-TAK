@@ -2976,7 +2976,7 @@ def inject_source_url():
 # Dev-channel boxes (update_channel = 'dev' in settings.json) use AUTHENTIK_DEV_RELEASE —
 # the version currently under validation.  When vetting passes, promote DEV → VETTED and
 # bump VERSION to a new infra-TAK release.
-AUTHENTIK_VETTED_RELEASE = "2026.8.7"   # ops #1276: SECURITY, PENDING gated T&E (do not merge before it is green on every box): same-minor security release (upstream also shipped it as 2026.5.9 for the older line). Previous: 2026.8.6 — ops #1087: same-minor bugfix release, no security fix, no migration named in the notes; batches the task purge, limits task fetching, refreshes outpost channel groups on hello. Previous: 2026.8.5 — v10.2.29: same-minor bugfix release, no DB migrations (ops #207). Its certifi 2026.10.19 drops the distrusted eMudhra root (emSign ECC Root CA - G3) that 2026.8.4 still trusted inside the container (ops #202). Validated on test12: console Update 8.4 -> 8.5, LDAP SA bind + outpost restart, SSO on every module, pgbouncer reconnect, no Guard Dog restarts, and a clean rollback to 8.4. Previous: 2026.8.4 — v10.2.25: promoted to the 2026.8 line (there is no 2026.6/2026.7 upstream). 8.4 is the first 8.x that parses list env vars (our AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS) correctly (#26081), and it carries the 8.2 security backports plus the LDAP cached-searcher memory-leak fix (8.3). 2026.8 only honours X-Forwarded-* from trusted proxies, so remote-Authentik installs now also trust the console IP (_authentik_trusted_proxy_cidrs). Previous: 2026.5.7 — v10.2.7: SECURITY — 2026.5.7 fixes five HIGH advisories published 2026-09-09 (CVE-2026-94606 email-authenticator MFA bypass, -94609 delegated group/user privilege escalation, -94611 credentials readable with view permission, -94612 SAML source auth bypass, -94613 SAML DoS). Same-minor patch release.
+AUTHENTIK_VETTED_RELEASE = "2026.11.1"   # ops #1742: PENDING gated T&E (do not merge before it is green on every box): promotes the 2026.8 family to 2026.11.1 (2026.11.1 is the patch that caches only successful LDAP binds, upstream #28821, no migration over 2026.11.0; new family: one-way database migration, LDAP outpost image has no wget/curl so the compose healthcheck uses /ldap healthcheck (PR 926), OAuth2 refresh-token families revoked on reuse and tokens hashed at rest). 2026.8.7 and 2026.5.9 stay as upgrade steps. Previous: 2026.8.7 — ops #1276: SECURITY, PENDING gated T&E (do not merge before it is green on every box): same-minor security release (upstream also shipped it as 2026.5.9 for the older line). Previous: 2026.8.6 — ops #1087: same-minor bugfix release, no security fix, no migration named in the notes; batches the task purge, limits task fetching, refreshes outpost channel groups on hello. Previous: 2026.8.5 — v10.2.29: same-minor bugfix release, no DB migrations (ops #207). Its certifi 2026.10.19 drops the distrusted eMudhra root (emSign ECC Root CA - G3) that 2026.8.4 still trusted inside the container (ops #202). Validated on test12: console Update 8.4 -> 8.5, LDAP SA bind + outpost restart, SSO on every module, pgbouncer reconnect, no Guard Dog restarts, and a clean rollback to 8.4. Previous: 2026.8.4 — v10.2.25: promoted to the 2026.8 line (there is no 2026.6/2026.7 upstream). 8.4 is the first 8.x that parses list env vars (our AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS) correctly (#26081), and it carries the 8.2 security backports plus the LDAP cached-searcher memory-leak fix (8.3). 2026.8 only honours X-Forwarded-* from trusted proxies, so remote-Authentik installs now also trust the console IP (_authentik_trusted_proxy_cidrs). Previous: 2026.5.7 — v10.2.7: SECURITY — 2026.5.7 fixes five HIGH advisories published 2026-09-09 (CVE-2026-94606 email-authenticator MFA bypass, -94609 delegated group/user privilege escalation, -94611 credentials readable with view permission, -94612 SAML source auth bypass, -94613 SAML DoS). Same-minor patch release.
 
 # Operator-vetted MediaMTX binary (bluenviron/mediamtx).  Same contract as
 # AUTHENTIK_VETTED_RELEASE: update this ONLY after T&E on the new upstream version.
@@ -3004,8 +3004,8 @@ MEDIAMTX_VETTED_RELEASE = "1.22.1"      # ops #1743: 1.22.0 → 1.22.1 (WebRTC a
 # AUTHENTIK_SECURITY_FLOOR). Raise it in the same PR that raises the floor.
 # ops #1290: 2026.5.7 -> 2026.5.9 (same-minor security release for the 2026.5 line, no database
 # migration between the two; upstream compare 2026.5.7...2026.5.9 shows no migrations file).
-AUTHENTIK_UPGRADE_STEPS = ("2026.5.9",)
-AUTHENTIK_DEV_RELEASE    = "2026.8.7"   # OFFLINE FALLBACK ONLY — dev channel tracks upstream-latest live (_get_authentik_target_release); this value is used only when the GitHub lookup is unreachable. Bump it to the current latest when convenient, but it no longer gates what dev installs.
+AUTHENTIK_UPGRADE_STEPS = ("2026.5.9", "2026.8.7")   # ops #1742: 2026.8.7 is the last vetted patch of the family below the pin (2026.11 starts only on a 2026.8 or 2026.11 database: upstream VERSION_FAMILY_PREVIOUS)
+AUTHENTIK_DEV_RELEASE    = "2026.11.1"   # OFFLINE FALLBACK ONLY — dev channel tracks upstream-latest live (_get_authentik_target_release); this value is used only when the GitHub lookup is unreachable. Bump it to the current latest when convenient, but it no longer gates what dev installs.
 # CloudTAK version target. v13.45 split the server into hub (stateful) / api (stateless) modes —
 # a breaking change for plugin server routes, which now live in api/stateless/routes/ with the
 # ConfigStateless contract. v10.1.4 migrated the dispatcher plugin + the installer to that
@@ -3035,9 +3035,9 @@ CLOUDTAK_MAX_MAJOR = 14
 # (ops #1813) and upstream fixed Stop, so the ceiling moved from 14.5.2 to 14.10.0 (tested Dec 7, 2026 on
 # Ubuntu 22.04, Rocky 9 and ARM64: fresh Deploy, Update from 14.5.2 with older Marketplace plugins installed,
 # all 17 Marketplace plugins, Go Live, video, console rollback). 14.10.0 adds database migrations 0234 and 0235.
-# ops #1523, Dec 24, 2026 (SECURITY): 14.10.0 -> 14.21.10. NEVER 14.21.3 to 14.21.8: GHSA-h89j-98gw-5vh3 (high, 8.9) is a
+# ops #1523, Dec 24-25, 2026 (SECURITY): 14.10.0 -> 14.21.12. NEVER 14.21.3 to 14.21.8: GHSA-h89j-98gw-5vh3 (high, 8.9) is a
 # stored XSS through a Basemap attribution plus a blob route that serves an uploaded file as a same-origin script (it
-# defeats the CSP). It affects v14.18.0 to v14.21.8 and is fixed in 14.21.9 (14.21.10 is the newest tag). 14.10.0 has the
+# defeats the CSP). It affects v14.18.0 to v14.21.8 and is fixed in 14.21.9 (14.21.12 is the newest tag). 14.10.0 has the
 # innerHTML sink only, so 14.21.3 would be worse than the old pin. Fallback: 14.21.2 only if 14.21.9 or later breaks
 # something we can show. 14.21.3 also closes the Docker Compose
 # hole where a signed-in user could make the server fetch internal addresses (SSRF; StackName=test turned the
@@ -3049,7 +3049,10 @@ CLOUDTAK_MAX_MAJOR = 14
 # A box that already runs a newer CloudTAK is never downgraded (migrations only go forward): the
 # never-downgrade guards in Update and Deploy (ops #1134, #1334) end with "newer than the version we test".
 # Raise this only after the same tests pass for the next version. tests/test_cloudtak_max_version_ops1523.py
-CLOUDTAK_MAX_VERSION = "14.21.10"
+# 14.21.13 (Dec 25, 2026) is NOT usable: its own lint step fails (oxlint no-base-to-string in
+# api/stateless/routes/marti-mission-logs.ts:15), so the CloudTAK image never builds. Seen on Ubuntu and
+# ARM64 (fresh-install run fi-20261225-221533). Move past 14.21.12 only to a release that builds.
+CLOUDTAK_MAX_VERSION = "14.21.12"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
@@ -23845,16 +23848,79 @@ def _conn_ensure_iptables():
     return bool(shutil.which('iptables') or os.path.exists('/usr/sbin/iptables') or os.path.exists('/sbin/iptables'))
 
 
+def _conn_rr_broker(action, content=None):
+    """ops #2749: the return-route script through the broker's fixed op relay_return_routes.
+    wg-quick runs the script as root, so an enforcing broker denies a generic install, rm or
+    read of it (/usr/local/sbin stays closed); the op writes only a script text infra-TAK
+    shipped (sha256 checked by root). Returns the broker's answer, or None when there is no
+    broker to ask or it is older than the op (the caller then takes the old way).
+    Raises BrokerError when the broker refused."""
+    if not (_broker_should_route() and _broker_available()):
+        return None
+    req = {'op': 'relay_return_routes', 'action': action}
+    if content is not None:
+        req['content_b64'] = _b64.b64encode(content.encode()).decode('ascii')
+    resp = _broker_request(req)
+    if resp.get('ok'):
+        return resp
+    if str(resp.get('error') or '').startswith('unknown op'):
+        return None
+    raise BrokerError('return-route script (%s) refused: %s' % (action, str(resp.get('error'))[:200]))
+
+
+def _conn_read_return_routes_script():
+    """The return-route script on the box ('' when there is none), or None when it cannot be read."""
+    try:
+        resp = _conn_rr_broker('read')
+        if resp is not None:
+            if not resp.get('exists'):
+                return ''
+            return _b64.b64decode(resp.get('content_b64') or '').decode('utf-8')
+        return _read_priv(_CONN_RETURN_ROUTES_PATH)
+    except Exception:
+        return None
+
+
+def _conn_remove_return_routes():
+    """Take the return-route script off the box (relay disconnect, after wg-quick ran its
+    `down`). Best effort: returns True when it is gone, never raises."""
+    try:
+        resp = _conn_rr_broker('remove')
+        if resp is not None:
+            return True
+        if not os.path.lexists(_CONN_RETURN_ROUTES_PATH):
+            return True
+        if _broker_should_route():
+            # A broker older than the op denies this rm too on an enforcing box: the script
+            # stays (wg0.conf is gone, so nothing runs it).
+            r = subprocess.run(_sudo_wrap(['rm', '-f', _CONN_RETURN_ROUTES_PATH]),
+                               capture_output=True, text=True, timeout=20)
+            return r.returncode == 0
+        os.remove(_CONN_RETURN_ROUTES_PATH)
+        return True
+    except Exception:
+        return False
+
+
 def _conn_install_return_routes(script_text=None):
     """Put the return-route script on the box. Returns True when it is there; False means the
     caller writes the old tunnel file (no return routes) so the tunnel still comes up.
     `script_text` is only for putting an earlier script back."""
     if not _conn_ensure_iptables():
         return False
+    text = _CONN_RETURN_ROUTES_SCRIPT if script_text is None else script_text
+    try:
+        if _conn_rr_broker('install', text) is not None:
+            return True
+    except Exception as ex:
+        # A refusal (an unknown script text, a box whose /usr/local/sbin is not root's) or a
+        # broker that did not answer: no return routes, the caller keeps the tunnel up the old way.
+        print('[relay] return-route script not installed: %s' % str(ex)[:200], flush=True)
+        return False
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix='rr-', suffix='.sh')
-        os.write(fd, (_CONN_RETURN_ROUTES_SCRIPT if script_text is None else script_text).encode())
+        os.write(fd, text.encode())
         os.close(fd)
         os.chmod(tmp_path, 0o755)
         inst = _run_priv_chain([
@@ -23959,6 +24025,8 @@ def connectivity_anchor_disconnect_api():
         ['systemctl', 'stop', 'wg-quick@%s' % _CONN_WG_IF],
         ['rm', '-f', _conn_wg_conf_path()],
     ], mode='seq')
+    # ops #2749: the stop above ran the script's `down`; nothing runs it now.
+    _conn_remove_return_routes()
     settings = load_settings()
     settings.pop('connectivity_anchor', None)
     save_settings(settings)
@@ -24643,10 +24711,7 @@ def _conn_refresh_return_routes_script(log_fn):
     A different script is replaced and the tunnel restarted
     so the new `up` runs; if the tunnel does not come back the old script is put back.
     Returns (ok, why); a script that is already current changes nothing."""
-    try:
-        have = _read_priv(_CONN_RETURN_ROUTES_PATH)
-    except Exception:
-        have = None
+    have = _conn_read_return_routes_script()     # ops #2749: the broker op on an enforcing box
     if have == _CONN_RETURN_ROUTES_SCRIPT:
         return True, ''
     if not _conn_install_return_routes():
@@ -24662,12 +24727,32 @@ def _conn_refresh_return_routes_script(log_fn):
     return False, 'The tunnel did not come back with the new return-route script, so the old one was put back.'
 
 
+def _conn_write_tunnel_file(path, text):
+    """Write wg0.conf root:root 0600 (install from a private temp file). Returns True when written."""
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix='wg-', suffix='.conf')
+        os.write(fd, text.encode())
+        os.close(fd)
+        os.chmod(tmp, 0o600)
+        inst = _run_priv_chain([['install', '-D', '-m', '600', '-o', 'root', '-g', 'root', tmp, path]], mode='and')
+        return bool(inst and inst.returncode == 0)
+    except Exception:
+        return False
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
 def _conn_move_box_to_return_routes(log_fn):
     """Give this box's tunnel file the return routes. Returns (ok, why).
 
-    Only a file an earlier release wrote is rewritten. The old file is kept as
-    wg0.conf.pre-2095; if the tunnel does not come back after the restart, the old file is put
-    back and the tunnel restarted again."""
+    Only a file an earlier release wrote is rewritten. If the tunnel does not come back after
+    the restart, the old text (read before the change) is written back and the tunnel restarted
+    again. (ops #2749: no wg0.conf.pre-2095 copy any more; an enforcing broker denies that cp.)"""
     path = _conn_wg_conf_path()
     try:
         cur = _read_priv(path)
@@ -24682,31 +24767,16 @@ def _conn_move_box_to_return_routes(log_fn):
         return False, 'Could not put the return-route script on this box.'
     new = _conn_box_tunnel_conf(vals['box_wg_ip'], vals['priv'], vals['anchor_pubkey'],
                                 vals['anchor_ip'], vals['wg_port'], return_routes=True)
-    tmp = None
-    try:
-        fd, tmp = tempfile.mkstemp(prefix='wg-', suffix='.conf')
-        os.write(fd, new.encode())
-        os.close(fd)
-        os.chmod(tmp, 0o600)
-        bak = _run_priv_chain([['cp', '-p', path, path + '.pre-2095']], mode='and')
-        if not bak or bak.returncode != 0:
-            return False, 'Could not keep a copy of the old tunnel file.'
-        inst = _run_priv_chain([['install', '-D', '-m', '600', '-o', 'root', '-g', 'root', tmp, path]], mode='and')
-        if not inst or inst.returncode != 0:
-            return False, 'Could not write the new tunnel file.'
-    finally:
-        if tmp and os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except Exception:
-                pass
+    if not _conn_write_tunnel_file(path, new):
+        return False, 'Could not write the new tunnel file.'
     log_fn('Restarting the tunnel with return routes…')
     _run_priv_chain([['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
     if _conn_tunnel_fresh():
         return True, ''
     log_fn('The tunnel did not come back: putting the old tunnel file back.')
-    _run_priv_chain([['cp', '-p', path + '.pre-2095', path],
-                     ['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
+    if not _conn_write_tunnel_file(path, cur):
+        log_fn('Could not write the old tunnel file back.')
+    _run_priv_chain([['systemctl', 'restart', 'wg-quick@%s' % _CONN_WG_IF]], mode='seq')
     return False, 'The tunnel did not come back with the return routes, so the old file was put back.'
 
 
@@ -69921,7 +69991,15 @@ MEDIA_PORT_SRT=18890
 # touches only the Dockerfile base-image args, package.json/lock and the changelog; mediamtx.yml, persist.ts and
 # payload.ts are unchanged. It moves the image off the ffmpeg and mbedtls3 versions of v9.15.1 that carry new
 # CVEs and ends the WebRTC audio-reorder panic of 1.22.0. amd64 + arm64 index checked 2026-12-07.
-MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.16.0'
+# ops #1523, Dec 25, 2026 (SECURITY): v9.19.0 is the media-server half of the camera-redirect SSRF fix
+# (BTY-2026-12-23-Media-Server-Camera-Redirect-SSRF; v9.17.0 and v9.18.0 close the HLS segment SSRF and the secure-lease
+# read check). MediaMTX is built with a source guard: a Video Lease source (RTSP, RTMP, SRT, outside HLS) is refused when it
+# points at an internal address, at connect time and after a redirect. Internal sources on CloudTAK's `media::proxy::allow`
+# list are allowed: the image reads `GET /api/video/proxy` on every sync. CloudTAK 14.21.12 and later has that route and
+# infra-TAK writes that list (private-address video). On a CloudTAK without the route every internal source is refused.
+# Upstream diff from v9.16.0: mediamtx.yml unchanged; persist.ts keeps `'ephemeral', 'all'`; payload.ts keeps
+# `source: path.proxy,` (both our patches still match). amd64 + arm64 index checked 2026-12-25.
+MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.19.0'
 MEDIA_INFRA_MULTIARCH = True
 
 # ops #110: the postgis image the CloudTAK override pins (wins over CloudTAK's own pin).
@@ -71827,11 +71905,18 @@ _cloudtak_media_allow_lock = threading.Lock()
 
 def _cloudtak_media_allow_hosts(settings=None):
     """The hosts a private-address video source can name: this box's own address (the one Caddy's
-    :9997 listener and MediaMTX use) and the loopback address. Only literal IP addresses."""
+    :9997 listener and MediaMTX use), the loopback address, and this box's own stream name
+    (stream.<fqdn>). The stream name is there because the media container pins it to this box's
+    address (_cloudtak_stream_host_pin, ops #560), and the media server's source guard (media-infra
+    v9.19.0) compares the host a source NAMES with this list before it resolves it: a feed
+    rtsp://stream.<fqdn>:8554/... is refused as "resolves to a private address" when only the
+    address is listed (ops #1523: video check FAIL on all three platforms with v9.19.0)."""
     import ipaddress
+    import re
     hosts = []
+    s = settings if settings is not None else load_settings()
     try:
-        ip = _cloudtak_caddy_bind_ip(settings if settings is not None else load_settings())
+        ip = _cloudtak_caddy_bind_ip(s)
     except Exception:
         ip = ''
     for cand in (ip, '127.0.0.1'):
@@ -71841,6 +71926,15 @@ def _cloudtak_media_allow_hosts(settings=None):
             continue
         if cand not in hosts:
             hosts.append(cand)
+    # The name of this box's own MediaMTX: only when the pin exists (a local MediaMTX and a local CloudTAK).
+    try:
+        pin = _cloudtak_stream_host_pin(s)
+    except Exception:
+        pin = ''
+    name = pin.rsplit(':', 1)[0].strip().lower() if pin else ''
+    if name and name not in hosts and re.fullmatch(
+            r'[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+', name):
+        hosts.append(name)
     return hosts
 
 
@@ -144493,10 +144587,19 @@ def _mediamtx_converge_cloudtak_read(log=None, cfg=None, probe=True):
     # after CloudTAK, or CloudTAK updated from a release without the pin). A no-op when current.
     # (A remote CloudTAK has no local media container to pin.)
     if not remote_mode and not _hands_off_skip('cloudtak', 'the CloudTAK media override refresh'):
+        _ov_changed = False
         try:
-            _cloudtak_refresh_override(_log)
+            _ov_changed = bool(_cloudtak_refresh_override(_log)[0])
         except Exception as e:
             _log(f"  ⚠ CloudTAK override refresh skipped (non-fatal): {e}")
+        # ops #1523: the allow list names this box's stream name only while the pin exists, so it
+        # follows the pin. A fresh install deploys CloudTAK (and its allow list) before MediaMTX, so
+        # without this the list never gets stream.<fqdn> and media-infra v9.19.0 refuses the feed.
+        # It waits for the api only when the refresh just recreated containers.
+        try:
+            _cloudtak_media_allow_heal(plog=_log, wait=_ov_changed)
+        except Exception as e:
+            _log(f"  ⚠ CloudTAK video allow-list skipped (non-fatal): {e}")
     cfg_path = '/usr/local/etc/mediamtx.yml'
     if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
         return False
@@ -147710,8 +147813,18 @@ _CLOUDTAK_COMPOSE_BUSY_RE = re.compile(
 # stack. `marketplace-helper rebuild` builds, then recreates, inside one process; between those two
 # compose commands no compose process is running for a moment, and for the plugin copy and removal
 # verbs there is none at all.
+#
+# ops #2729: a container plugin (Print) does not go through the helper. TAK Portal runs its own
+# `.ctak-runtime-plugin.sh`, which starts the plugin with `docker compose -f <base> -f
+# docker-compose.plugin-<id>.yml up -d --build`. Without these two lines a Print install was a
+# plain compose run, not a Marketplace job: its repairs used the 3-an-hour loop budget instead of
+# the job budget, and the limit was hit after two or three installs. infra-TAK's own Print start
+# (base + plugin file + docker-compose.infratak-print.yml) is not a job and stays out.
 _CLOUDTAK_PORTAL_JOB_RE = re.compile(
-    r'tak-portal/marketplace-helper\s+(?:rebuild|install-plugin|rm-plugin|reclaim)(?:\s|$)')
+    r'tak-portal/marketplace-helper\s+(?:rebuild|install-plugin|rm-plugin|reclaim)(?:\s|$)'
+    r'|\.ctak-runtime-plugin\.sh(?:\s|$)'
+    r'|\bcompose\b.*\s-f\s+\S*docker-compose\.plugin-[\w.-]+\.yml(?:\s|$)'
+    r'(?!.*docker-compose\.infratak-print\.yml)')
 # ops #850: when a Marketplace job ends, repair at once instead of on Guard Dog's timer (its
 # two-strike check plus the api settle wait kept CloudTAK wrong for about 5 minutes).
 CLOUDTAK_JOBEND_POLL_S = 4       # how often the console looks at the process list
@@ -147913,6 +148026,15 @@ def _cloudtak_autorepair_request(settle_s=None, job=False):
             return {'state': 'failed', 'detail': f'no CloudTAK install in {ct_dir}'}
         if os.path.exists(os.path.join(ct_dir, 'COMPROMISE-DETECTED.txt')):
             return {'state': 'failed', 'detail': 'CloudTAK is held stopped for Remove + Reinstall (compromise banner)'}
+        # ops #2729: TAK Portal's marketplace job can rewrite CloudTAK's .env without COMPOSE_FILE
+        # (its CSP pin step drops infra-TAK's absolute entries when the overlay is not needed). The
+        # next recreate, TAK Portal's or an operator's bare `docker compose`, then skips the override:
+        # no console CA, no CONSOLE_URL, no extra_hosts, no sign-in vars. Put it back as soon as the
+        # stack is quiet, whether or not a container shows drift yet. Never while a job is running.
+        if _cloudtak_stack_busy_procs() == []:
+            _log_env = lambda m: print(f"[cloudtak-autorepair] {str(m).strip()}", flush=True)
+            if _cloudtak_ensure_custom_compose(ct_dir, _log_env):
+                print("[cloudtak-autorepair] COMPOSE_FILE in .env was missing infra-TAK's compose files: put back", flush=True)
         drift = _cloudtak_drift(ct_dir)
         if not drift['kind']:
             return {'state': 'ok', 'detail': _cloudtak_drift_summary(drift)}
