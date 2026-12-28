@@ -102,14 +102,19 @@ def agent(monkeypatch):
     _stop(server)
 
 
-def _ask(port, token=None, path='/health', method='GET'):
+def _ask_all(port, token=None, path='/health', method='GET'):
+    """(status, body, headers) of one request."""
     req = urllib.request.Request('http://127.0.0.1:%d%s' % (port, path), method=method,
                                  headers={} if token is None else {HEADER: token})
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
-            return r.status, r.read()
+            return r.status, r.read(), r.headers
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        return e.code, e.read(), e.headers
+
+
+def _ask(port, token=None, path='/health', method='GET'):
+    return _ask_all(port, token, path, method)[:2]
 
 
 def test_a_network_caller_without_the_token_gets_no_health_data(agent):
@@ -154,6 +159,44 @@ def test_a_refused_caller_learns_nothing_from_the_path_or_the_method(agent):
     # with the token everything is as before
     assert _ask(agent.port, token=TOKEN, path='/other')[0] == 404
     assert _ask(agent.port, token=TOKEN, method='HEAD')[0] == 200
+
+
+@pytest.mark.parametrize('method', ['POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'])
+def test_a_method_the_agent_does_not_serve_gets_the_same_refusal(agent, method):
+    agent.from_network()
+    assert _ask(agent.port, method=method) == _ask(agent.port)
+    assert _ask(agent.port, method=method)[0] == 401
+    assert _ask(agent.port, token=OTHER, method=method)[0] == 401
+    assert _ask(agent.port, token=TOKEN, method=method)[0] == 501      # with the token: as before
+
+
+def test_no_answer_names_the_python_version(agent):
+    agent.from_network()
+    for token, method, want in ((TOKEN, 'GET', 200), (None, 'GET', 401), (None, 'POST', 401), (TOKEN, 'POST', 501)):
+        status, _body, headers = _ask_all(agent.port, token=token, method=method)
+        assert status == want
+        server = headers.get('Server', '')
+        assert server == 'tak-db-health', server
+        assert 'Python' not in server and 'BaseHTTP' not in server
+
+
+def test_a_start_does_not_look_up_a_name_for_the_address(monkeypatch):
+    mod = _load_agent('tak_db_health_agent_ops2843_fqdn')
+
+    def no_lookup(*a, **kw):
+        raise AssertionError('the agent asked DNS for a name at its start')
+    monkeypatch.setattr(mod.socket, 'getfqdn', no_lookup)
+    monkeypatch.setattr(mod.socket, 'gethostbyaddr', no_lookup)
+    try:
+        servers = mod.make_servers(['127.0.0.1'], port=0)
+    finally:
+        monkeypatch.undo()
+    try:
+        assert [s.server_address[0] for s in servers] == ['127.0.0.1']
+        assert servers[0].server_port == servers[0].server_address[1]
+    finally:
+        for s in servers:
+            s.server_close()
 
 
 FILES_WITH_NO_TOKEN = {
@@ -307,7 +350,8 @@ class Console:
             '_module_stage_dir': lambda cfg, log=None: stage, '_module_stage_release': release,
             'load_settings': lambda: {}, '_fedhub_caddy_source_ip': lambda settings: '10.0.0.2',
             '_remotedb_host_port_from_tak_settings': lambda: (settings_host, 5432),
-            '_remote_healthagent_fw_step': lambda db_port, extra_src_ip='': 'true && ',
+            # The shape of the real step: an `if` that ends with `fi; `, not a link of a && chain.
+            '_remote_healthagent_fw_step': lambda db_port, extra_src_ip='': 'if false; then :; fi; ',
             '_fw_warn_text': lambda out: '',
             '_get_tak_deployment_config': lambda settings: {'mode': 'two_server', 'server_one': s1},
         }
@@ -613,6 +657,26 @@ def test_in_a_real_shell_update_brings_an_agent_from_an_older_version_along(shel
     assert json.loads(shell_s1.conf.read_text())['token'] == c2.token() != c.token()
 
 
+@pytest.mark.parametrize('broken', ['systemctl', 'chown'])
+def test_in_a_real_shell_a_failed_step_is_not_reported_as_deployed(shell_s1, tmp_path, broken):
+    (shell_s1.root / 'bin' / broken).write_text('#!/bin/bash\necho "%s: it failed" >&2\nexit 1\n' % broken)
+    c = shell_s1.console(tmp_path)
+    ok, msg = c.deploy({'host': '10.0.0.5'})
+    assert not ok and msg.startswith('Setup failed'), (ok, msg)
+    assert c.token() not in msg
+
+
+def test_in_a_real_shell_a_deploy_that_lost_its_token_installs_nothing(shell_s1, tmp_path):
+    def probe(cfg, cmd='echo ok', timeout=15, stdin_data=None):
+        return shell_s1.probe(cfg, cmd, timeout, stdin_data='' if stdin_data else stdin_data)
+    c = Console(tmp_path, probe, stage=str(shell_s1.stage), scp=shell_s1.scp)
+    ok, msg = c.deploy({'host': '10.0.0.5'})
+    assert not ok and msg.startswith('Setup failed'), (ok, msg)
+    assert not shell_s1.conf.exists()
+    assert not (shell_s1.opt / 'tak-db-health-agent.py').exists()
+    assert 'systemctl restart' not in (shell_s1.log.read_text() if shell_s1.log.exists() else '')
+
+
 def test_in_a_real_shell_no_token_on_standard_input_installs_nothing(shell_s1, tmp_path):
     c = shell_s1.console(tmp_path)
     cmd = 'IFS= read -r GDCONF; ' + c.ns['_gd_agent_conf_install_sh']() + 'echo WROTE'
@@ -648,7 +712,7 @@ NEVER = 'never asked'
     ((200, UNSET), NEVER, (True, 'token')),
     ((401, {}), (200, NEW), (True, 'token')),            # the agent holds another token
     ((401, {}), (200, UNSET), (True, 'token')),          # new agent, token never installed
-    ((401, {}), (None, {}), (None, 'token')),            # refused and no SSH: cannot tell
+    ((401, {}), (None, {}), (False, 'refused')),         # refused and no SSH: red, with the reason
     ((None, {}), (200, NEW), (True, '')),                # 8080 closed by a cloud firewall
     ((None, {}), (200, OLD), (True, 'old')),
     ((None, {}), (200, UNSET), (True, 'token')),
@@ -749,9 +813,11 @@ def test_a_box_with_no_remote_database_has_no_health_agent_answer(tmp_path):
 
 @pytest.mark.parametrize('note,healthy,shown', [
     ('old', True, True), ('token', True, True), ('token', None, True),
-    ('old', False, False), ('', True, False), ('', None, False),
+    ('old', False, False), ('token', False, False), ('', True, False), ('', None, False), ('', False, False),
+    # 'refused' is the reason of a red dot; with a value of another run it is not shown
+    ('refused', False, True), ('refused', True, False), ('refused', None, False),
 ])
-def test_the_page_gets_the_note_only_for_a_dot_that_is_not_red(tmp_path, note, healthy, shown):
+def test_the_page_gets_a_note_only_with_the_dot_colour_it_explains(tmp_path, note, healthy, shown):
     c = Console(tmp_path, probe=None)
     c.ns['_gd_agent_note']['note'] = note
     got = c.ns['_gd_monitor_health_notes']({'remotedb_agent': healthy, 'remotedb_tcp': True})
@@ -776,9 +842,14 @@ def test_the_page_shows_a_yellow_dot_and_says_what_to_click():
     page = (REPO / 'templates' / 'guarddog.html').read_text(encoding='utf-8')
     js = (REPO / 'static' / 'guarddog.js').read_text(encoding='utf-8')
     assert 'id="gd-agent-hint"' in page and '.guard-monitor-health.caution{' in page
-    assert "h[mid+'__note']" in js and "note?'caution'" in js
+    assert "h[mid+'__note']" in js
+    # yellow only when the dot is not red: a red dot with a note stays red and gets the line below it
+    assert "var warn=note&&v!==false;" in js and "(warn?'caution':" in js and "note?'caution'" not in js
     assert 'hint.textContent=gdAgentNoteText(note)' in js          # text, never HTML
+    assert "hint.style.display=note?'':'none'" in js
     assert 'Deploy health agent' in js
+    for note in ('old', 'token', 'refused'):                       # every note the console can send has a text
+        assert "if(note==='%s')return '" % note in js
 
 
 # console start: an installed agent is brought along
