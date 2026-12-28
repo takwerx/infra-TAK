@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later
+     infra-TAK — TAK Infrastructure Platform. Copyright (C) 2026 Andreas Johansson (TAKWERX).
+     The synthetic FMV render page (ops #2463). It is served only by simulator/fmv/render.py on
+     127.0.0.1 to a headless browser. Everything it loads comes from that server: CesiumJS (pinned
+     release), the AO pack and the pose list. No Cesium ion, no outside imagery, no network. -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>sim-fmv</title>
+<link rel="stylesheet" href="/cesium/Widgets/widgets.css">
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #000; }
+  #globe { position: absolute; left: 0; top: 0; }
+  #credits { display: none; }
+</style>
+<script src="/cesium/Cesium.js"></script>
+</head>
+<body>
+<div id="globe"></div>
+<div id="credits"></div>
+<script src="/page/render.js"></script>
+</body>
+</html>
