@@ -55,17 +55,22 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    # ops #2674: the six legs marked main_dispatcher build the Dispatcher from main (1.8.6), which stops at
+    # plugin-takcad.ts(273,70) TS2345 on CloudTAK 14.21.1+ until Dispatcher 1.8.7 is on main. On a PR run they may
+    # fail without blocking the merge. The nightly (schedule) and workflow_dispatch runs keep them red and honest.
+    # Remove main_dispatcher and this line when 1.8.7 is on main.
+    continue-on-error: ${{ github.event_name == 'pull_request' && matrix.main_dispatcher == true }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: 'all plugins, latest CloudTAK release', ct: release, scenario: catalog }
-          - { name: 'all plugins, CloudTAK main',           ct: main,    scenario: catalog }
+          - { name: 'all plugins, latest CloudTAK release', ct: release, scenario: catalog, main_dispatcher: true }
+          - { name: 'all plugins, CloudTAK main',           ct: main,    scenario: catalog, main_dispatcher: true }
           # ops #691: the legs above use the code the schedule runs from (main = what users have).
           # These two use infra-TAK dev (what ships next), so a plugin break shows up before a
           # release, not after. On a PR run both use the PR's own code.
-          - { name: 'all plugins (infra-TAK dev), latest CloudTAK release', ct: release, scenario: catalog, infra: dev }
-          - { name: 'all plugins (infra-TAK dev), CloudTAK main',           ct: main,    scenario: catalog, infra: dev }
+          - { name: 'all plugins (infra-TAK dev), latest CloudTAK release', ct: release, scenario: catalog, infra: dev, main_dispatcher: true }
+          - { name: 'all plugins (infra-TAK dev), CloudTAK main',           ct: main,    scenario: catalog, infra: dev, main_dispatcher: true }
           # ops #2674: every plugin as in the manifest, but the Dispatcher from its dev branch (what ships next).
           # pref = `--plugin-ref KEY=REF` for install-catalog. A Dispatcher change on dev has to build with
           # every other plugin before it is released, on the newest CloudTAK release and on CloudTAK main.
@@ -73,8 +78,8 @@ jobs:
           - { name: 'all plugins, Dispatcher dev, CloudTAK main',           ct: main,    scenario: catalog, infra: dev, pref: 'tak-dispatcher=dev' }
           # The Dispatcher's own install.sh, as people without infra-TAK run it. dref is the branch of
           # takwerx/cloudtak-dispatcher-plugin: main is what users get today, dev is what ships next.
-          - { name: 'Dispatcher install.sh (main), latest release', ct: release, scenario: dispatcher, dref: main }
-          - { name: 'Dispatcher install.sh (main), CloudTAK main',  ct: main,    scenario: dispatcher, dref: main }
+          - { name: 'Dispatcher install.sh (main), latest release', ct: release, scenario: dispatcher, dref: main, main_dispatcher: true }
+          - { name: 'Dispatcher install.sh (main), CloudTAK main',  ct: main,    scenario: dispatcher, dref: main, main_dispatcher: true }
           - { name: 'Dispatcher install.sh (dev), CloudTAK main',   ct: main,    scenario: dispatcher, dref: dev }
           # takwerx/cloudtak-dispatcher-plugin 15c1694 = the last commit before the 13.102 fix (ops #297):
           # its install.sh still copies into api/web/plugins. The check has to flag it.

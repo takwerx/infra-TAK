@@ -147,3 +147,67 @@ def test_build_step_canary_uses_the_dispatcher_from_dev():
     row = next(l for l in text.splitlines() if "canary: CloudTAK main without infra-TAK build step" in l)
     assert "pref: 'tak-dispatcher=dev'" in row
     assert 'expect_red: true' in row and 'no_shield: true' in row
+
+
+# --- The six Dispatcher-from-main legs may be red on a PR, never on the nightly (ops #2674, lead, Dec 27) -------
+
+def _job():
+    import yaml
+    return yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))['jobs']['build']
+
+
+def _continue_on_error(job, row, event):
+    """Evaluate the job's `continue-on-error` expression for one matrix row and one trigger.
+
+    The expression is `${{ github.event_name == 'pull_request' && matrix.main_dispatcher == true }}`. Reading it the way
+    Actions does, with a small evaluator, catches a dropped guard: without the `event_name` part the nightly would turn
+    green on a Dispatcher it cannot build.
+    """
+    expr = job['continue-on-error']
+    assert isinstance(expr, str) and expr.startswith('${{') and expr.endswith('}}'), expr
+    body = expr[3:-2].strip()
+    parts = [p.strip() for p in body.split('&&')]
+    allowed = {"github.event_name == 'pull_request'", 'matrix.main_dispatcher == true'}
+    assert set(parts) <= allowed, f'unexpected term in continue-on-error: {parts}'
+    ok = True
+    for part in parts:
+        if part == "github.event_name == 'pull_request'":
+            ok = ok and event == 'pull_request'
+        else:
+            ok = ok and row.get('main_dispatcher') is True
+    return ok
+
+
+def _is_dispatcher_from_main(row):
+    """A leg that builds the Dispatcher from main (1.8.6): an all-plugins leg with no plugin ref, or install.sh at main."""
+    if row.get('expect_red'):
+        return False
+    if row['scenario'] == 'catalog':
+        return not row.get('pref')
+    return row.get('dref') == 'main'
+
+
+def test_the_six_dispatcher_from_main_legs_are_marked_and_nothing_else():
+    rows = _job()['strategy']['matrix']['include']
+    marked = [r['name'] for r in rows if r.get('main_dispatcher')]
+    expected = [r['name'] for r in rows if _is_dispatcher_from_main(r)]
+    assert len(expected) == 6, expected
+    assert sorted(marked) == sorted(expected)
+
+
+@pytest.mark.parametrize('event', ['schedule', 'workflow_dispatch'])
+def test_nightly_and_manual_runs_keep_every_leg_red_when_it_fails(event):
+    """Proof test: red without the `github.event_name == 'pull_request'` guard, green with it."""
+    job = _job()
+    for row in job['strategy']['matrix']['include']:
+        assert _continue_on_error(job, row, event) is False, row['name']
+
+
+def test_pull_request_runs_tolerate_only_the_six_legs():
+    job = _job()
+    tolerated = [r['name'] for r in job['strategy']['matrix']['include'] if _continue_on_error(job, r, 'pull_request')]
+    assert len(tolerated) == 6, tolerated
+    for row in job['strategy']['matrix']['include']:
+        if row.get('pref') or row.get('expect_red') or row.get('dref') == 'dev':
+            # The Dispatcher-dev legs, the build canary, the old-installer canary and install.sh (dev) stay required.
+            assert row['name'] not in tolerated, row['name']
