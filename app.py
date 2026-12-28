@@ -119051,6 +119051,22 @@ def takserver_rotate_rootca():
                 except Exception as e:
                     log(f"  ⚠ 8446 Let's Encrypt check failed: {e}")
 
+            # ops #2825: the root rotation drops every old CA from the truststore, so the client
+            # certs that Node-RED and CloudTAK cached (admin.pem; cloudtak-svc-bootstrap in
+            # CloudTAK's database) are refused until each is swapped. Only the intermediate
+            # rotation did this, so CloudTAK stayed disconnected after a root rotation.
+            log("")
+            log("Refreshing integrations that hold a client certificate...")
+            _rotate_refresh_integrations(log)
+            # CloudTAK's per-user certs came from the dropped CA too (same state as Revoke Old CA).
+            try:
+                if _cloudtak_local_with_local_tak():
+                    _ct_reset = _cloudtak_reset_foreign_profile_certs(lambda m: log(f"  CloudTAK:{m}"))
+                    if _ct_reset:
+                        _cloudtak_signout_users(_ct_reset, lambda m: log(f"  CloudTAK:{m}"))
+            except Exception as e:
+                log(f"  ⚠ CloudTAK user cert check skipped: {str(e)[:160]}")
+
             log("")
             log("━━━ ROOT CA ROTATION COMPLETE ━━━")
             log(f"  New Root CA: {new_root_name}")
