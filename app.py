@@ -147911,9 +147911,12 @@ def _cloudtak_jobend_tick(st, now=None):
         st['retry_at'], st['portal_job'], ask = None, True, True
     if not ask:
         return None
-    if st.get('portal_job') and not st.get('guard_done'):
+    if not st.get('guard_done') and not _console_busy_reason():
         # ops #2790: a Marketplace plugin whose routes have no `security` keeps CloudTAK 14.21.1+ from
         # starting. Does the api hold? If not, remove that plugin and bring the api back, before the repair.
+        # Not tied to portal_job: on a fresh box TAK Portal's helper runs inside its container, so the host
+        # process list shows only the compose build (the box test of Dec 27 never started the guard).
+        # A healthy api costs one short watch. A console job in flight (Update, deploy) has its own guard.
         st['guard_done'] = True
         try:
             _g = _cloudtak_plugin_guard_run(os.path.expanduser('~/CloudTAK'),

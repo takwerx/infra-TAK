@@ -244,7 +244,7 @@ def _src(name):
 
 def test_marketplace_job_end_runs_the_guard_before_the_repair():
     src = _src('_cloudtak_jobend_tick')
-    assert "st.get('portal_job')" in src and '_cloudtak_plugin_guard_run' in src
+    assert '_cloudtak_plugin_guard_run' in src and "st.get('portal_job') and not st.get('guard_done')" not in src
     assert src.index('_cloudtak_plugin_guard_run') < src.index('_cloudtak_autorepair_request(')
     assert "st['guard_done'] = False" in src          # one look per busy spell, not one per retry
 
@@ -255,3 +255,62 @@ def test_update_that_cannot_be_undone_tries_the_guard_before_giving_up():
     assert src.index('_cloudtak_api_stability_watch') < i < src.index('✗ The update did not hold')
     before = ' '.join(src[max(0, i - 700):i].split())
     assert 'not _stable and not is_remote and ( _migrated_now or _cloudtak_update_db_moved' in before
+
+
+def _tick_ns(tmp_path, busy_seq, console_busy=None):
+    """The job-end tick and its step, cut out of app.py, with the stack, the guard and the repair faked."""
+    want = {'_cloudtak_jobend_tick', '_cloudtak_jobend_step'}
+    consts = {'CLOUDTAK_JOBEND_QUIET_S', 'CLOUDTAK_JOBEND_RETRY_S', 'CLOUDTAK_JOBEND_GIVEUP_S',
+              '_CLOUDTAK_PORTAL_JOB_RE'}
+    parts = []
+    for n in ast.parse(APP).body:
+        if isinstance(n, ast.FunctionDef) and n.name in want:
+            parts.append(ast.get_source_segment(APP, n))
+        elif isinstance(n, ast.Assign) and any(getattr(t, 'id', '') in consts for t in n.targets):
+            parts.append(ast.get_source_segment(APP, n))
+    seq = list(busy_seq)
+    events = []
+    ns = {'re': re, 'os': os, 'time': __import__('time'), 'events': events,
+          '_cloudtak_stack_busy_procs': lambda: seq.pop(0) if len(seq) > 1 else seq[0],
+          '_console_busy_reason': lambda: console_busy,
+          '_cloudtak_plugin_guard_run': lambda d, plog: events.append('guard') or {'state': 'recovered', 'detail': ''},
+          '_cloudtak_autorepair_request': lambda settle_s=None, job=False: events.append('repair') or {
+              'state': 'waiting' if ns['_console_busy_reason']() else 'ok', 'detail': ''},
+          '_cloudtak_autorepair_limit_note': lambda r: None}
+    exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
+    (tmp_path / 'CloudTAK').mkdir(exist_ok=True)
+    (tmp_path / 'CloudTAK' / '.env').write_text('X=1\n')
+    ns['os'] = type('O', (), {'path': type('P', (), {
+        'isfile': staticmethod(lambda p: True),
+        'join': staticmethod(os.path.join),
+        'expanduser': staticmethod(lambda p: str(tmp_path / 'CloudTAK'))})})
+    return ns
+
+
+def test_guard_runs_when_the_host_sees_only_a_compose_build_and_no_helper(tmp_path):
+    # Box test Dec 27 (ops #2790): TAK Portal's helper runs inside its container, so the host process list
+    # showed only `docker compose ... build`. portal_job stayed False, the guard never ran, the api looped.
+    build = ['docker compose -f /home/x/CloudTAK/docker-compose.yml build --no-cache api']
+    ns = _tick_ns(tmp_path, [build, build, []])
+    st = {}
+    ns['_cloudtak_jobend_tick'](st, now=1000)       # busy: nothing yet
+    ns['_cloudtak_jobend_tick'](st, now=1004)
+    assert ns['events'] == []
+    ns['_cloudtak_jobend_tick'](st, now=1030)       # quiet starts
+    ns['_cloudtak_jobend_tick'](st, now=1050)       # quiet for over 15 s: the guard, then the repair
+    assert not st.get('portal_job')
+    assert ns['events'] == ['guard', 'repair']
+
+
+def test_guard_waits_while_a_console_job_runs_and_runs_once_after(tmp_path):
+    build = ['docker compose build api']
+    ns = _tick_ns(tmp_path, [build, []], console_busy='cloudtak_deploy_status running')
+    st = {}
+    ns['_cloudtak_jobend_tick'](st, now=1000)
+    ns['_cloudtak_jobend_tick'](st, now=1030)       # quiet starts
+    ns['_cloudtak_jobend_tick'](st, now=1050)       # asked, but a console job is in flight (its own guard)
+    assert 'guard' not in ns['events'] and not st.get('guard_done')
+    ns['_console_busy_reason'] = lambda: None
+    ns['_cloudtak_jobend_tick'](st, now=1070)       # the retry, job over: the guard runs
+    ns['_cloudtak_jobend_tick'](st, now=1090)
+    assert ns['events'].count('guard') == 1
