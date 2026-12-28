@@ -16,11 +16,16 @@ import os
 import pathlib
 import re
 import shlex
+import sys
 import threading
 
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / 'tests'))
+
+import app_ns  # noqa: E402
 APP_SRC = (REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP_SRC)
 
@@ -35,13 +40,8 @@ def _node_source(name):
 
 
 def _ns(names, **extra):
-    ns = {'os': os, 're': re, 'ipaddress': ipaddress, 'shlex': shlex, 'threading': threading}
-    ns.update(extra)
-    for name in names:
-        src = _node_source(name)
-        assert src, f'{name} is not in app.py'
-        exec(src, ns)
-    return ns
+    # app_ns finds every other app.py name a function uses; a stub passed here always wins.
+    return app_ns.load(*names, os=os, re=re, ipaddress=ipaddress, shlex=shlex, threading=threading, **extra)
 
 
 NORM = ('_FEDHUB_FED_PORTS', '_FEDHUB_PEERS_MAX', '_fedhub_normalize_peers')
@@ -322,9 +322,8 @@ def _step(settings, registered, saved=None):
     def save(s):
         if saved is not None:
             saved.append(dict(s))
-    ns.update(load_settings=lambda: {}, save_settings=save)
-    for name in ('_fedhub_peers_mode', '_fedhub_federation_ports_step'):
-        exec(_node_source(name), ns)
+    app_ns.load('_fedhub_peers_mode', '_fedhub_federation_ports_step', ns=ns,
+                load_settings=lambda: {}, save_settings=save)
     result = ns['_fedhub_federation_ports_step']({}, settings, registered, logs.append)
     return result, ev, logs
 
