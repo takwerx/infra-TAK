@@ -85,6 +85,18 @@ async function engine(method: 'GET' | 'POST', path: string, body?: unknown): Pro
     return { status, body: { status, message, error: json.error, errors, details: errors.join('; ') } };
 }
 
+// CloudTAK 14.21.1 dropped the default `security` (bearer sign-in) that every route used to get (ops #2784, same
+// fault as ops #2663). Since then a route that declares none is refused when the API starts ("must declare
+// security when securityHandlers are set"), CloudTAK's API restarts in a loop, and the sign-in the route reads back
+// (Auth.is_auth, Auth.as_user) is only there for a route that declares it.
+// Auth.security() (users only) exists from CloudTAK 14.10; older CloudTAK has no such method and gives every route the
+// default itself, so nothing is declared there. Spread into each route's options. This only signs the user in; the
+// admin check for DIRECTOR_ADMIN_ONLY stays in the handler (Auth.as_user), as before.
+function routeSecurity(): { security?: Array<Record<string, Array<string>>> } {
+    const auth: any = Auth;
+    return typeof auth.security === 'function' ? { security: auth.security({}) } : {};
+}
+
 function tooLarge(body: unknown): boolean {
     try {
         return JSON.stringify(body ?? {}).length > MAX_BODY_BYTES;
@@ -101,6 +113,7 @@ export default async function router(schema: Schema, config: ConfigStateless) {
         name: 'TAK Simulator Status',
         group: 'TAKSim',
         description: 'Engine status: installed?, run state, lanes, default channel',
+        ...routeSecurity(),
         res: Type.Any(),
     }, async (req, res) => {
         try {
@@ -120,6 +133,7 @@ export default async function router(schema: Schema, config: ConfigStateless) {
         name: 'TAK Simulator State',
         group: 'TAKSim',
         description: 'Live entities and persistent objects of the current run (poll every 2 s)',
+        ...routeSecurity(),
         res: Type.Any(),
     }, async (req, res) => {
         try {
@@ -135,6 +149,7 @@ export default async function router(schema: Schema, config: ConfigStateless) {
         name: 'TAK Simulator Scenarios',
         group: 'TAKSim',
         description: 'Preset and uploaded scenarios on the box',
+        ...routeSecurity(),
         res: Type.Any(),
     }, async (req, res) => {
         try {
@@ -161,6 +176,7 @@ export default async function router(schema: Schema, config: ConfigStateless) {
             name: p.name,
             group: 'TAKSim',
             description: p.description,
+            ...routeSecurity(),
             body: bodySchema,
             res: Type.Any(),
         }, async (req, res) => {
