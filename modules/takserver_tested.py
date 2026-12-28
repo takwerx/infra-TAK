@@ -199,14 +199,17 @@ def record_for(installed, record):
     A file with a `lines` list answers per line: the record whose 5.x matches the installed 5.x, and
     None when the file has no record for that line, the top level included (the page and the mail then say nothing: a 5.8 box
     is never told to take 5.9 as if it were a patch). A file with no `lines` (every file before
-    ops #2852) is the old single record, used for every box, as before. The top-level record is also
+    ops #2852) is one record for its own line only (a box on another line hears nothing). The top-level record is also
     the 5.9 record in a file with `lines`, so a box on an older infra-TAK reads the same thing."""
     if not isinstance(record, dict):
         return None
     lines = record.get('lines')
-    if not isinstance(lines, list):
-        return record
     have = version_tuple(installed)
+    if not isinstance(lines, list):
+        # The old single record is for its own line only: a 5.7 box is never told about a 5.8 build.
+        # A box whose version cannot be read still gets it (the page shows the tested version, no state).
+        top = version_tuple(record.get('version'))
+        return record if have is None or top is None or top[:2] == have[:2] else None
     if have is None:
         return None
     for r in lines:

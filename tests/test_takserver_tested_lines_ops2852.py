@@ -63,9 +63,13 @@ def test_a_58_box_is_not_told_to_take_59_when_the_file_has_no_58_record():
     assert tst.pending_item('5.8-RELEASE105', _doc([R59]), 'how') is None
 
 
-def test_the_old_behaviour_is_the_same_for_a_file_with_no_lines():
-    st = tst.page_state('5.8-RELEASE105', _doc())
-    assert st['state'] == 'behind' and st['tested'] == '5.9-RELEASE43'
+def test_a_file_with_no_lines_speaks_for_its_own_line_only():
+    # one record, 5.9: a 5.9 box hears it, a 5.8 or 5.7 box is never pushed to another line
+    assert tst.page_state('5.9-RELEASE39', _doc())['state'] == 'behind'
+    for other in ('5.8-RELEASE105', '5.7-RELEASE43'):
+        st = tst.page_state(other, _doc())
+        assert st['state'] == 'unknown' and st['tested'] == ''
+        assert tst.pending_item(other, _doc(), 'how') is None
 
 
 def test_a_box_on_the_tested_build_or_newer_is_not_behind():

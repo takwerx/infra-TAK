@@ -163,15 +163,15 @@ REC = json.loads(_doc())
 
 
 @pytest.mark.parametrize('installed, state', [
-    ('5.8-RELEASE84', 'behind'), ('5.7-RELEASE43', 'behind'), ('5.8-RELEASE103', 'behind'),
+    ('5.8-RELEASE84', 'behind'), ('5.7-RELEASE43', 'unknown'), ('5.8-RELEASE103', 'behind'),     # ops #2852: another line hears nothing
     ('5.8-RELEASE104', 'current'), ('5.8-RELEASE-104', 'current'),
-    ('5.8-RELEASE105', 'newer'), ('5.9-RELEASE1', 'newer'),
+    ('5.8-RELEASE105', 'newer'), ('5.9-RELEASE1', 'unknown'),
     ('5.8-RELEASE104-ubuntu1', 'current'),         # a package suffix does not change the release
     ('', 'unknown'), ('not-a-version', 'unknown'), (None, 'unknown'),
 ])
 def test_page_state_compares_release_numbers_as_numbers(installed, state):
     got = _tst().page_state(installed, REC)
-    assert got['state'] == state and got['tested'] == V
+    assert got['state'] == state and got['tested'] == (V if state != 'unknown' or not installed or installed == 'not-a-version' else '')
 
 
 def test_release_104_is_newer_than_release_84_not_older():
