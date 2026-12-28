@@ -21,11 +21,10 @@ none. The console makes the token, installs it over SSH on standard input, sends
 its check, and tells an agent that needs an update from a database that is down.
 
 The agent tests start the real server from the shipped file and talk to it over real
-sockets. The console tests run the real functions from app.py; "Server One" is either a
-small fake, or a folder where the real SSH command text runs in a real shell."""
+sockets. The console tests run the real functions from app.py, loaded by name
+(tests/app_ns.py); "Server One" is either a small fake, or a folder where the real SSH
+command text runs in a real shell."""
 
-import ast
-import functools
 import hashlib
 import http.server
 import ipaddress
@@ -43,6 +42,8 @@ import urllib.error
 import urllib.request
 
 import pytest
+
+import app_ns
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 AGENT = REPO / 'scripts' / 'guarddog' / 'tak-db-health-agent.py'
@@ -308,24 +309,6 @@ CONSOLE_NAMES = frozenset({
 })
 
 
-@functools.lru_cache(maxsize=None)
-def _app_source(names):
-    """The top-level functions and assignments of app.py with these names."""
-    lines = APP.splitlines(keepends=True)
-    found, parts = set(), []
-    for node in ast.parse(APP).body:
-        name = None
-        if isinstance(node, ast.FunctionDef):
-            name = node.name
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            name = node.targets[0].id
-        if name in names:
-            found.add(name)
-            parts.append(''.join(lines[node.lineno - 1:node.end_lineno]))
-    assert found == set(names), 'not in app.py: %s' % sorted(set(names) - found)
-    return '\n\n'.join(parts)
-
-
 class Console:
     """The console side, with its .config in a temp folder and `probe` as its SSH."""
 
@@ -362,7 +345,8 @@ class Console:
             self.ns['urllib'] = types.SimpleNamespace(
                 request=types.SimpleNamespace(Request=request, urlopen=urllib.request.urlopen),
                 error=urllib.error)
-        exec(compile(_app_source(CONSOLE_NAMES), 'app.py:ops2843', 'exec'), self.ns)
+        # The real functions, by name (tests/app_ns.py). The names set above stay as they are.
+        app_ns.load(*sorted(CONSOLE_NAMES), ns=self.ns)
         self.token = self.ns['_gd_agent_token']
         self.deploy = self.ns['_deploy_health_agent_to_server_one']
         self.refresh = self.ns['_refresh_health_agent_on_server_one']
@@ -870,10 +854,9 @@ def _startup(monkeypatch, guarddog=True, mode='two_server', key=True, tmp_path=N
     fake_os = types.SimpleNamespace(path=types.SimpleNamespace(
         isdir=lambda p: guarddog and p == '/opt/tak-guarddog',
         exists=os.path.exists, expanduser=os.path.expanduser))
-    ns = {'os': fake_os, 'load_settings': lambda: {},
-          '_get_tak_deployment_config': lambda settings: {'mode': mode, 'server_one': s1},
-          '_refresh_health_agent_on_server_one': refresh}
-    exec(compile(_app_source(frozenset({'_startup_refresh_server_one_health_agent'})), 'app.py:startup', 'exec'), ns)
+    ns = app_ns.load('_startup_refresh_server_one_health_agent', os=fake_os, load_settings=lambda: {},
+                     _get_tak_deployment_config=lambda settings: {'mode': mode, 'server_one': s1},
+                     _refresh_health_agent_on_server_one=refresh)
     ns['_startup_refresh_server_one_health_agent']()
     return calls
 
