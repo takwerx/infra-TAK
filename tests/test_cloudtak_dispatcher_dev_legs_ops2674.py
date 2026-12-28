@@ -150,23 +150,29 @@ def test_build_step_canary_uses_the_dispatcher_from_dev():
 
 
 # --- The six Dispatcher-from-main legs may be red on a PR, never on the nightly (ops #2674, lead, Dec 27) -------
+# The first try put `continue-on-error` on the job. The run (52228821434) showed that keeps the workflow run green but
+# the leg's own check still reads "fail", and the merge guard reads the check. So the build step carries it, and
+# every step after the build runs only when the build passed (any other failure in those legs stays red).
 
 def _job():
     import yaml
     return yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))['jobs']['build']
 
 
-def _continue_on_error(job, row, event):
-    """Evaluate the job's `continue-on-error` expression for one matrix row and one trigger.
+def _build_step(job):
+    return next(s for s in job['steps'] if s.get('id') == 'build')
+
+
+def _build_continues_on_error(job, row, event):
+    """Evaluate the build step's `continue-on-error` expression for one matrix row and one trigger.
 
     The expression is `${{ github.event_name == 'pull_request' && matrix.main_dispatcher == true }}`. Reading it the way
     Actions does, with a small evaluator, catches a dropped guard: without the `event_name` part the nightly would turn
     green on a Dispatcher it cannot build.
     """
-    expr = job['continue-on-error']
+    expr = _build_step(job)['continue-on-error']
     assert isinstance(expr, str) and expr.startswith('${{') and expr.endswith('}}'), expr
-    body = expr[3:-2].strip()
-    parts = [p.strip() for p in body.split('&&')]
+    parts = [x.strip() for x in expr[3:-2].strip().split('&&')]
     allowed = {"github.event_name == 'pull_request'", 'matrix.main_dispatcher == true'}
     assert set(parts) <= allowed, f'unexpected term in continue-on-error: {parts}'
     ok = True
@@ -196,18 +202,35 @@ def test_the_six_dispatcher_from_main_legs_are_marked_and_nothing_else():
 
 
 @pytest.mark.parametrize('event', ['schedule', 'workflow_dispatch'])
-def test_nightly_and_manual_runs_keep_every_leg_red_when_it_fails(event):
+def test_nightly_and_manual_runs_keep_every_leg_red_when_the_build_fails(event):
     """Proof test: red without the `github.event_name == 'pull_request'` guard, green with it."""
     job = _job()
     for row in job['strategy']['matrix']['include']:
-        assert _continue_on_error(job, row, event) is False, row['name']
+        assert _build_continues_on_error(job, row, event) is False, row['name']
 
 
-def test_pull_request_runs_tolerate_only_the_six_legs():
+def test_pull_request_runs_tolerate_a_failed_build_in_only_the_six_legs():
     job = _job()
-    tolerated = [r['name'] for r in job['strategy']['matrix']['include'] if _continue_on_error(job, r, 'pull_request')]
+    tolerated = [r['name'] for r in job['strategy']['matrix']['include'] if _build_continues_on_error(job, r, 'pull_request')]
     assert len(tolerated) == 6, tolerated
     for row in job['strategy']['matrix']['include']:
         if row.get('pref') or row.get('expect_red') or row.get('dref') == 'dev':
             # The Dispatcher-dev legs, the build canary, the old-installer canary and install.sh (dev) stay required.
             assert row['name'] not in tolerated, row['name']
+
+
+def test_no_job_level_continue_on_error_because_it_leaves_the_leg_check_red():
+    assert 'continue-on-error' not in _job()
+
+
+def test_every_step_after_the_build_runs_only_when_the_build_passed():
+    """With a tolerated build failure the job is still green, so later steps need their own guard or they would fail on a missing image."""
+    steps = _job()['steps']
+    after = steps[[s.get('id') for s in steps].index('build') + 1:]
+    assert after, 'no steps after the build'
+    for s in after:
+        cond = s.get('if', '')
+        if s['name'].startswith('Say why this leg'):
+            assert "steps.build.outcome == 'failure'" in cond and "steps.build.conclusion == 'success'" in cond
+            continue
+        assert "steps.build.outcome == 'success'" in cond, s['name']

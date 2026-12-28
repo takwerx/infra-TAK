@@ -55,11 +55,6 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    # ops #2674: the six legs marked main_dispatcher build the Dispatcher from main (1.8.6), which stops at
-    # plugin-takcad.ts(273,70) TS2345 on CloudTAK 14.21.1+ until Dispatcher 1.8.7 is on main. On a PR run they may
-    # fail without blocking the merge. The nightly (schedule) and workflow_dispatch runs keep them red and honest.
-    # Remove main_dispatcher and this line when 1.8.7 is on main.
-    continue-on-error: ${{ github.event_name == 'pull_request' && matrix.main_dispatcher == true }}
     strategy:
       fail-fast: false
       matrix:
@@ -158,11 +153,26 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
           df -h / | tail -1
 
+      # ops #2674: the six legs marked main_dispatcher build the Dispatcher from main (1.8.6), which stops here with
+      # plugin-takcad.ts(273,70) TS2345 on CloudTAK 14.21.1+ until Dispatcher 1.8.7 is on main. On a PR run only, that
+      # one failure may pass, so the leg's own check is green and the merge is not blocked. A job-level
+      # continue-on-error does not do this: it keeps the run green but the leg's check stays red. Every step after the
+      # build runs only when the build passed, so any other failure in these legs still shows red. The nightly
+      # (schedule) and workflow_dispatch runs keep these legs red and honest.
+      # Remove main_dispatcher and this line when Dispatcher 1.8.7 is on main.
       - name: Build CloudTAK (docker build, as infra-TAK does)
         id: build
+        continue-on-error: ${{ github.event_name == 'pull_request' && matrix.main_dispatcher == true }}
         run: docker build -t cloudtak-nightly "$RUNNER_TEMP/CloudTAK"
 
+      - name: Say why this leg is red on its own but green on the PR
+        if: ${{ steps.build.outcome == 'failure' && steps.build.conclusion == 'success' }}
+        run: |
+          echo "::warning::The docker build failed. This leg builds the Dispatcher from main (1.8.6), so that is expected until 1.8.7 is on main. The nightly on main shows this leg red."
+          echo "The build failed here, and this PR run allows it (ops #2674). Read the build step above for the error. The nightly on main keeps this leg red until Dispatcher 1.8.7 is on main." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Copy the built web app out of the image
+        if: ${{ steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
           cid="$(docker create cloudtak-nightly)"
@@ -171,14 +181,14 @@ jobs:
           echo "web app: $(find "$RUNNER_TEMP/dist" -name '*.js' | wc -l) JS files"
 
       - name: Check each plugin's menu entry is in the built app
-        if: ${{ !matrix.expect_red }}
+        if: ${{ steps.build.outcome == 'success' && !matrix.expect_red }}
         run: |
           set -o pipefail
           python3 -I .github/ci/cloudtak_plugins/bundle_check.py verify --expect "$RUNNER_TEMP/work/expect.json" --dist "$RUNNER_TEMP/dist" | tee "$RUNNER_TEMP/verify.txt"
           { echo; echo '```'; cat "$RUNNER_TEMP/verify.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Look inside the image the way the infra-TAK console does
-        if: ${{ !matrix.expect_red }}
+        if: ${{ steps.build.outcome == 'success' && !matrix.expect_red }}
         run: |
           set -o pipefail
           python3 -I .github/ci/cloudtak_plugins/bundle_check.py verify-in-image --expect "$RUNNER_TEMP/work/expect.json" --image cloudtak-nightly | tee "$RUNNER_TEMP/in-image.txt"
@@ -189,14 +199,14 @@ jobs:
       # every CloudTAK API call each plugin's browser code makes and checks CloudTAK's own source (plus the
       # routes the plugin ships) still defines that route with that method. No TAK Server or login needed.
       - name: Check each plugin's CloudTAK API calls still have a route
-        if: ${{ !matrix.expect_red }}
+        if: ${{ steps.build.outcome == 'success' && !matrix.expect_red }}
         run: |
           set -o pipefail
           python3 -I .github/ci/cloudtak_plugins/bundle_check.py verify-routes --expect "$RUNNER_TEMP/work/expect.json" --ct "$RUNNER_TEMP/CloudTAK" | tee "$RUNNER_TEMP/routes.txt"
           { echo; echo "API calls the plugins make, against this CloudTAK's routes:"; echo '```'; cat "$RUNNER_TEMP/routes.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Canary - the route check must catch a route that is gone
-        if: ${{ !matrix.expect_red }}
+        if: ${{ steps.build.outcome == 'success' && !matrix.expect_red }}
         run: |
           set -u
           python3 -I - "$RUNNER_TEMP/work/expect.json" "$RUNNER_TEMP/work/expect-canary.json" <<'PY'
@@ -218,7 +228,7 @@ jobs:
       # route loader on the built image with a stand-in config (no database, no TAK Server). The canary
       # right after it adds a route with no security and requires the load to fail.
       - name: Check the built API loads its routes (the start-up fault of ops #2668)
-        if: ${{ !matrix.expect_red }}
+        if: ${{ steps.build.outcome == 'success' && !matrix.expect_red }}
         run: |
           set -o pipefail
           timeout 300 docker run --rm --entrypoint node -v "$PWD/.github/ci/cloudtak_plugins/route_load_check.mjs:/check/route_load_check.mjs:ro" -w /home/etl/api cloudtak-nightly /check/route_load_check.mjs | tee "$RUNNER_TEMP/route-load.txt"
@@ -232,7 +242,7 @@ jobs:
           timeout 300 docker run --rm --entrypoint node -v "$PWD/.github/ci/cloudtak_plugins/route_load_check.mjs:/check/route_load_check.mjs:ro" -w /home/etl/api cloudtak-nightly /check/route_load_check.mjs --canary | tee "$RUNNER_TEMP/route-load-canary.txt"
 
       - name: Canary - the check must catch it
-        if: ${{ matrix.expect_red }}
+        if: ${{ steps.build.outcome == 'success' && matrix.expect_red }}
         run: |
           if [ "${{ matrix.no_shield }}" = true ] && ! grep -q 'app/plugins' "$RUNNER_TEMP/CloudTAK/.dockerignore"; then
             echo "::notice::This CloudTAK no longer leaves app/plugins out of the build context, so there is nothing for this canary to catch."
