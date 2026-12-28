@@ -179,7 +179,8 @@ def test_herd_shares_the_http_restart_backoff(box):
     assert 'docker logs' not in calls                    # cooling down: logs are not even read
     box.age('authentik_last_restart', 1801)
     calls = box(STUCK)
-    assert 'docker compose down --timeout 30' in calls   # second in 6h escalates to full, like HTTP
+    # GH #1099: the second in 6h is server+worker again while postgres and redis are up, like HTTP
+    assert _restarts(calls) == ['docker compose restart -t 30 server worker']
     assert 'restart 2 in 6h; next allowed after 60 min' in box.log()
 
 

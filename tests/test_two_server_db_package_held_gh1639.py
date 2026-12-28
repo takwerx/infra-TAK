@@ -265,6 +265,7 @@ def _update(s1):
             '_tak_log_if_downgrade': lambda *a, **k: False,
             '_tak_upgrade_apt_install': lambda *a, **k: 0,
             '_tak_snapshot': lambda label, ulog: (True, {'db_dump': True}),
+            '_tak_precheck_coreconfig': lambda *a, **k: True,     # ops #2776: the CoreConfig check has its own tests
             'load_settings': lambda: {}, 'save_settings': lambda s: None,
             '_read_priv': lambda p: '', '_read_coreconfig': lambda: '', '_write_priv': lambda *a, **k: None,
             '_coreconfig_db_tls_converge': lambda cc, *a: cc,

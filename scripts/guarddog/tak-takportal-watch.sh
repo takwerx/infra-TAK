@@ -1,4 +1,8 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: TAK Portal health. On 3 consecutive failures: alert and recover.
 #
 # v10.1.59: TAK Portal is a Docker Compose PROJECT (web + worker + Postgres ...), not one
@@ -39,6 +43,12 @@ UPTIME_SECS=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
 # installs that do not match it and this watchdog exited 0 without ever watching.
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
 type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown tak-takportal-watch && exit 0
+# ops #2273: while the CPU is starved every docker call here only deepens the queue (this guard
+# used 13-41 s of CPU per run in public #1104). Skip the run, keep the failure count, and still
+# run at least every 5th minute. Nothing is changed or restarted by a skipped run. This comes
+# BEFORE gd_find_stack_dir: that function's first step is a `docker inspect`, one docker CLI call.
+# A box without TAK Portal skips too (and logs one back-off line per streak): the timer exists there.
+type gd_backoff_skip >/dev/null 2>&1 && gd_backoff_skip takportal && exit 0
 PORTAL_DIR="$(gd_find_stack_dir TAK-Portal tak-portal)"
 [ -z "$PORTAL_DIR" ] && exit 0
 
@@ -155,23 +165,131 @@ Check /var/log/takguard/restarts.log for history.
   exit 0
 fi
 
+type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-takportal-watch && exit 0   # ops #2276: re-check right before a change
 # Recover the WHOLE project. `up -d` starts whatever is missing (web, worker, Postgres)
 # and leaves running services and every volume alone.
-ACTION="docker compose up -d (in $PORTAL_DIR)"
-if [ -f "$PORTAL_DIR/docker-compose.yml" ] && (cd "$PORTAL_DIR" && docker compose up -d >>/var/log/takguard/restarts.log 2>&1); then
-  RESULT="ok"
-else
-  ACTION="docker start tak-portal (compose unavailable — web container only)"
-  if docker start tak-portal >>/var/log/takguard/restarts.log 2>&1; then RESULT="ok"; else RESULT="FAILED"; fi
-fi
-echo "$TS | restart | TAK Portal service(s) not running: ${DOWN}— recovered via ${ACTION}: ${RESULT}" >> /var/log/takguard/restarts.log
+#
+# ops #2272 (GH #1103): "ok" used to mean only that a command returned 0. `docker compose up -d`
+# failed (a leftover containerd task folder blocked the worker), the fallback `docker start tak-portal`
+# returned 0 because the web container was already running, and the mail said "restarted" while the
+# worker stayed down. Now: (1) the output of the start is kept; (2) the containerd "mkdir ...: file exists"
+# error (or its second form, "could not delete stale containerd task object" with an empty shim) is healed by
+# gd_heal_stale_tasks (every safety check is in the lib) and the start runs once more;
+# (3) after a short wait EVERY service that was down is checked again. Only then is the result "ok".
+RECOVER_LOG="$(mktemp /tmp/gd-takportal-recover.XXXXXX)"
+tp_service_running() {
+  local _svc="$1" _st
+  _st="$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT}" \
+                      --filter "label=com.docker.compose.service=${_svc}" \
+                      --filter "label=com.docker.compose.oneoff=False" \
+                      --format '{{.State}}' 2>/dev/null | head -1)"
+  if [ -z "$_st" ] && [ "$_svc" = "$WEB_SERVICE" ]; then
+    _st="$(docker ps -a --filter 'name=^tak-portal$' --format '{{.State}}' 2>/dev/null | head -1)"
+  fi
+  [ "$_st" = "running" ]
+}
+# Start one service's container directly (no compose), found by its compose labels like the check.
+# TAK Portal 1.x has no labels: the web service falls back to the container named tak-portal.
+tp_start_service() {
+  local _svc="$1" _cid
+  _cid="$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT}" \
+                      --filter "label=com.docker.compose.service=${_svc}" \
+                      --filter "label=com.docker.compose.oneoff=False" \
+                      --format '{{.ID}}' 2>/dev/null | head -1)"
+  if [ -z "$_cid" ] && [ "$_svc" = "$WEB_SERVICE" ]; then
+    _cid="$(docker ps -a --filter 'name=^tak-portal$' --format '{{.ID}}' 2>/dev/null | head -1)"
+  fi
+  if [ -z "$_cid" ]; then
+    echo "no container for ${_svc}: only docker compose can create it" >> "$RECOVER_LOG"
+    return 1
+  fi
+  docker start "$_cid" >>"$RECOVER_LOG" 2>&1
+}
+tp_recover() {
+  : > "$RECOVER_LOG"
+  ACTION="docker compose up -d (in $PORTAL_DIR)"
+  if [ -f "$PORTAL_DIR/docker-compose.yml" ] && (cd "$PORTAL_DIR" && docker compose up -d >>"$RECOVER_LOG" 2>&1); then
+    RESULT="ok"
+  else
+    # ops #2271 (GH #1102): compose failed. The old fallback started `tak-portal` (web) only, and
+    # that returns 0 while the web container already runs, so the worker stayed down. Start each
+    # service that was down by its own container instead, Postgres first. The check below decides ok.
+    ACTION="docker start per stopped service (docker compose up -d failed)"
+    RESULT="ok"
+    for _pass in db rest; do
+      _started=""
+      for _t in $DOWN; do
+        _s="${_t%%(*}"
+        case "$_s" in *postgres*|*-db|db) _kind=db;; *) _kind=rest;; esac
+        [ "$_kind" = "$_pass" ] || continue
+        tp_start_service "$_s" || RESULT="FAILED"
+        _started=1
+      done
+      [ "$_pass" = "db" ] && [ -n "$_started" ] && sleep 5
+    done
+  fi
+  cat "$RECOVER_LOG" >> /var/log/takguard/restarts.log 2>/dev/null
+  # The command returning 0 is not enough: wait, then look at every service that was down.
+  sleep 5
+  STILL_DOWN=""
+  for _t in $DOWN; do
+    _s="${_t%%(*}"
+    tp_service_running "$_s" || STILL_DOWN="${STILL_DOWN}${_s} "
+  done
+  if [ -n "$STILL_DOWN" ]; then RESULT="FAILED"; fi
+}
 
-SUBJ="Guard Dog: TAK Portal restarted on $SERVER_IDENTIFIER"
+HEAL_NOTE=""
+tp_recover
+if [ "$RESULT" != "ok" ] && type gd_heal_stale_tasks >/dev/null 2>&1 \
+   && grep -qE '/moby/[0-9a-f]{64}(: file exists|/log\.json: no such file or directory)' "$RECOVER_LOG" 2>/dev/null; then
+  type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-takportal-watch && exit 0   # ops #2276: re-check right before the heal removes anything
+  HEAL_OUT="$(gd_heal_stale_tasks "$(cat "$RECOVER_LOG")")"
+  HEAL_RC=$?
+  HEAL_NOTE="$(printf '%s' "$HEAL_OUT" | tr -d '\\' | cut -c1-300)"
+  printf '%s\n' "$HEAL_OUT" | while IFS= read -r _l; do
+    [ -n "$_l" ] && echo "$TS | takportal-watch | $_l" >> /var/log/takguard/restarts.log
+  done
+  if [ "$HEAL_RC" -eq 0 ]; then
+    type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-takportal-watch && exit 0   # ops #2276: re-check before the start
+    tp_recover   # the folder is gone (or the empty shim is stopped): start once more
+    # After the empty shim is stopped, runc may still hold its old state for the container id. That first start fails
+    # with "container with given ID already exists"; the failed start clears it and the next one works (ops #2272,
+    # test12, Mon Dec 21, 2026). One more start for that one error, never a third try.
+    if [ "$RESULT" != "ok" ] && grep -q 'container with given ID already exists' "$RECOVER_LOG" 2>/dev/null; then
+      echo "$TS | takportal-watch | retry | the start said the container id already exists (old runc state): starting once more" >> /var/log/takguard/restarts.log
+      type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-takportal-watch && exit 0   # ops #2276: re-check before the last start
+      tp_recover
+    fi
+  fi
+fi
+echo "$TS | restart | TAK Portal service(s) not running: ${DOWN}— recovered via ${ACTION}: ${RESULT}${STILL_DOWN:+ (still not running: ${STILL_DOWN% })}" >> /var/log/takguard/restarts.log
+
+if [ "$RESULT" = "ok" ]; then
+  SUBJ="Guard Dog: TAK Portal restarted on $SERVER_IDENTIFIER"
+  RESULT_LINE="${RESULT}"
+else
+  SUBJ="Guard Dog: could not restart TAK Portal on $SERVER_IDENTIFIER"
+  ERR_LINE="$(grep -E 'Error response from daemon|file exists|stale containerd task' "$RECOVER_LOG" 2>/dev/null | tail -n 1 | tr -d '\\' | cut -c1-400)"
+  RESULT_LINE="FAILED — still not running: ${STILL_DOWN:-unknown}"
+  [ -n "$ERR_LINE" ] && RESULT_LINE="${RESULT_LINE}
+Docker said: ${ERR_LINE}"
+  if grep -q '/moby/[0-9a-f]\{64\}: file exists' "$RECOVER_LOG" 2>/dev/null; then
+    RESULT_LINE="${RESULT_LINE}
+Cause: containerd left an old task folder for the container, so Docker cannot start it. ${HEAL_NOTE:-Guard Dog did not check the folder.}
+A person must clear it (see public issue #1103)."
+  elif grep -q 'stale containerd task object' "$RECOVER_LOG" 2>/dev/null; then
+    RESULT_LINE="${RESULT_LINE}
+Cause: containerd still lists a task for the container, but the task folder is gone and an empty containerd shim holds the task, so Docker cannot start it. ${HEAL_NOTE:-Guard Dog did not check the shim.}
+A person must stop that empty shim (containerd-shim-runc-v2 with the container id; kill -TERM) and start the container again (see public issue #1103)."
+  fi
+fi
+rm -f "$RECOVER_LOG"
 BODY="TAK Portal service(s) not running for $FAILS consecutive checks: ${DOWN}
 
 Server: $SERVER_IDENTIFIER
 Time (UTC): $TS
-Action: ${ACTION} — ${RESULT}
+Action: ${ACTION} — ${RESULT_LINE}
 
 Check /var/log/takguard/restarts.log for history.
 "
@@ -200,7 +318,7 @@ Restarting does not keep it up. Something is wrong that Guard Dog cannot fix.
 Last cause: TAK Portal service(s) not running: ${DOWN}
 Time (UTC): $TS
 
-This is the only loop alert. Guard Dog keeps restarting it, but sends no more mail about this loop.
+This is the only loop alert. Guard Dog keeps trying to restart it, at most every 15 minutes, and mails each time.
 The TAK Portal monitor on the Guard Dog page shows red until TAK Portal stays up.
 Look at: docker compose logs (in $PORTAL_DIR) and /var/log/takguard/restarts.log
 "

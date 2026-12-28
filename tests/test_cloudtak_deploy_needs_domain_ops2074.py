@@ -99,6 +99,7 @@ def _world(settings, body=None):
         'cloudtak_deploy_log': ['old line'],
         'threading': type('T', (), {'Thread': _Thread}),
         'run_cloudtak_deploy': lambda cfg: None,
+        '_cloudtak_plugin_guard_busy': lambda: '',   # ops #2797, tested on its own
     }
     exec(_const('SERVICE_DOMAIN_DEFAULTS'), ns)
     exec(ast.unparse(_func('_get_service_domain')), ns)

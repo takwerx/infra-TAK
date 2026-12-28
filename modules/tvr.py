@@ -746,7 +746,7 @@ def _run_update(ctx):
         r = _compose(ctx, dirpath, 'up -d --build', timeout=600)
         plog((r.stdout + r.stderr).strip()[-600:] or '(no output)')
         if r.returncode != 0:
-            raise RuntimeError(f'docker compose build failed: {r.stderr[:300]}')
+            raise RuntimeError(f'docker compose build failed: {(r.stderr or r.stdout or "").strip()[-300:]}')   # the reason is at the end
 
         plog('')
         plog('━━━ Step 4/4: Saving new SHA ━━━')

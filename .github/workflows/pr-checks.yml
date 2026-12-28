@@ -113,6 +113,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          # ops #2242: a push to dev/next gets the full history. tests/test_relay_forwards_module_ports.py
+          # fails when the relay bootstrap pin is not an ancestor of the branch (a squash merge orphans a
+          # branch commit and "Update Relay" then fetches a URL that 404s). A shallow clone cannot tell,
+          # so the test skips there. PR runs stay shallow (fast); the push run catches it.
+          fetch-depth: ${{ github.event_name == 'push' && 0 || 1 }}
       # tests/test_release_hygiene_ops354.py compares app.py's VERSION with the newest release tag. For a
       # PR into dev it reads only the PR's own README, never dev's live tip, so a release cut after the
       # PR branched can't turn it red (ops #435, ops #586).

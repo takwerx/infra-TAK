@@ -1,4 +1,9 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+# An operator-pressed Online Compact (repack_force) is a direct order: it is not a Guard Dog repair, so it still runs.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ ! -f /var/lib/takguard/repack_force ] && [ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: Online table repack for CoT database.
 # Uses pg_repack to reclaim actual disk space without locking tables
 # (unlike VACUUM FULL which requires exclusive lock / downtime).
@@ -275,6 +280,14 @@ ${RSUDO}dnf install -y -q pg_repack_${PG_VER} 2>&1" 2>&1)
   log_line "DB-REPACK: pg_repack installed successfully (${PG_REPACK_BIN})"
 fi
 
+# ops #2255: PG_REPACK_BIN is text the database host printed (command -v / ls), and the two-server
+# branch below puts it into an ssh command string. Accept only a plain absolute path.
+if ! [[ "$PG_REPACK_BIN" =~ ^/[A-Za-z0-9._+/-]+$ ]]; then
+  log_line "DB-REPACK: the pg_repack path the database host gave is not a plain absolute path, nothing was repacked"
+  [ "$FORCE_RUN" = "1" ] && exit 1
+  exit 0
+fi
+
 # Ensure extension is created in the database
 if [ "$TWO_SERVER_MODE" = "1" ]; then
   remote_cmd "sudo -n -u postgres psql -d cot -c 'CREATE EXTENSION IF NOT EXISTS pg_repack;'" >/dev/null 2>&1
@@ -290,7 +303,7 @@ SIZE_BEFORE=$COT_GB
 log_line "DB-REPACK: starting online repack of cot database (${SIZE_BEFORE}GB)"
 if [ "$TWO_SERVER_MODE" = "1" ]; then
   # Absolute path (see the PATH note above) — `sudo -u postgres` drops secure_path.
-  REPACK_OUTPUT=$(remote_cmd "sudo -n -u postgres ${PG_REPACK_BIN} -d cot --no-superuser-check --wait-timeout=30 2>&1")
+  REPACK_OUTPUT=$(remote_cmd "sudo -n -u postgres $(printf '%q' "$PG_REPACK_BIN") -d cot --no-superuser-check --wait-timeout=30 2>&1")
 else
   # native-local → sudo -u postgres <abs path>; container → docker exec -u postgres
   REPACK_OUTPUT=$(gd_db_pg "$PG_REPACK_BIN" -d cot --no-superuser-check --wait-timeout=30)

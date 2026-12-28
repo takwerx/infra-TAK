@@ -304,6 +304,9 @@ LEGIT = [
     ['chmod', 'g+rwX', '/opt/tak/x'],
     ['chmod', '1777', '/opt/tak/x'],
     ['install', '-m', '644', '/tmp/nr_ctx_global.json', '/opt/tak/nodered-ctx-backup.json'],
+    # ops #2548: the snapshot holds the Skydio token: installed 600, read back through the broker
+    ['install', '-m', '600', '/tmp/nr_ctx_global.json', '/opt/tak/nodered-ctx-backup.json'],
+    ['cat', '/opt/tak/nodered-ctx-backup.json'],
     ['install', '-o', 'tak', '-g', 'tak', '-m', '640', '/tmp/takserver-le.jks',
      '/opt/tak/certs/files/takserver-le.jks'],
     ['cp', '-p', '/opt/tak/certs/files/ca.pem', '/opt/tak/certs/files/ca.pem.w1hold'],

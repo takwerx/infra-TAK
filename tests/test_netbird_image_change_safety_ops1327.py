@@ -210,6 +210,7 @@ def _load(nb, monkeypatch, *, target=(_NEW, _DASH_NEW), settings=None, fake=None
         'NETBIRD_INSTALL_DIR': str(nb),
         'NETBIRD_SERVER_IMAGE': _OLD, 'NETBIRD_SERVER_DEV_IMAGE': _NEW,
         '_sudo_wrap': lambda argv: list(argv),
+        '_heal_netbird_sso_admins': lambda plog=None: [],  # ops #2348: tested in its own file
         '_get_netbird_target_images': lambda settings=None: target,
         '_read_priv': lambda p: pathlib.Path(p).read_text(),
         '_write_priv': lambda p, c, *a, **k: pathlib.Path(p).write_text(c),

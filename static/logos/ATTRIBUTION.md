@@ -42,3 +42,8 @@ for Traccar's own font (ops #115, Dec 14, 2026).
 The MeshRelay logo: a 128 px copy of `web/logo.png` from
 [RyanR3/MeshRelayServer](https://github.com/RyanR3/MeshRelayServer), supplied by the
 MeshRelay author for the MeshRelay module tile and sidebar link.
+
+## `uaslog-logo.png`
+
+The TAK UAS Log icon: an unmodified copy of `src/assets/icon-small.png` from
+[cfd2474/TAK_UAS_Log](https://github.com/cfd2474/TAK_UAS_Log), licensed **AGPL-3.0**.

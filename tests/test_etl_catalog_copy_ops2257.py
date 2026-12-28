@@ -256,6 +256,30 @@ def test_refused_pr_creation_exits_4_with_a_compare_link(keys):
 
 
 @needs_openssl
+def test_refused_pr_says_branch_ahead_no_pr_and_leaves_the_copy_on_the_branch(keys):
+    """Lead's fallback (ops #2257, Sun Dec 27): when GitHub refuses the PR the job ends RED with
+    the fixed words `branch ahead, no PR`, and the branch holds the live bytes so an agent run
+    can open the PR from it. The red-checks scan reads those words."""
+    gh = FakeGH(_cat(OLD))
+    gh.refuse_pr = True
+    (code, msg), live = _go(gh, keys)
+    assert code != copy.OK
+    assert 'branch ahead, no PR' in msg
+    assert gh.branches[copy.BRANCH]['file'] == live
+
+
+@needs_openssl
+def test_after_a_refused_pr_the_next_run_still_ends_red_and_never_opens_two(keys):
+    gh = FakeGH(_cat(OLD))
+    gh.refuse_pr = True
+    (c1, m1), _ = _go(gh, keys)
+    (c2, m2), _ = _go(gh, keys)
+    assert c1 == c2 == copy.PR_REFUSED
+    assert 'branch ahead, no PR' in m2
+    assert len(gh.prs) == 0
+
+
+@needs_openssl
 def test_dry_run_writes_nothing(keys):
     gh = FakeGH(_cat(OLD))
     (code, msg), _ = _go(gh, keys, dry_run=True)

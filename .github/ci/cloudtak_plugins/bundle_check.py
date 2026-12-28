@@ -551,9 +551,35 @@ def private_expectation(p):
             'menu': [], 'calls': [], 'unread': [], 'skipped': PRIVATE_NOTE}
 
 
+def parse_plugin_refs(items, plugins):
+    """--plugin-ref KEY=REF (repeatable) -> {key: ref}. A key must be a plugin that is cloned from its repo here:
+    a private plugin is skipped and a local one comes from this repo, so a ref for either would be ignored
+    without a word. That is an error, not a silent pass (ops #2674)."""
+    by_key = {p['key']: p for p in plugins}
+    refs = {}
+    for item in items or []:
+        key, sep, ref = item.partition('=')
+        key, ref = key.strip(), ref.strip()
+        if not sep or not key or not ref:
+            raise SystemExit(f'ERROR: --plugin-ref wants KEY=REF, got {item!r}')
+        if not re.fullmatch(r'[A-Za-z0-9._/-]+', ref):
+            raise SystemExit(f'ERROR: --plugin-ref {key}: odd ref {ref!r}')
+        p = by_key.get(key)
+        if p is None:
+            raise SystemExit(f"ERROR: --plugin-ref {key}: not a plugin in manifest.json ({', '.join(sorted(by_key))})")
+        if p.get('private') or p.get('local_path'):
+            raise SystemExit(f"ERROR: --plugin-ref {key}: this plugin is {'private' if p.get('private') else 'taken from this repo'}, "
+                             'so a ref would not be used')
+        if key in refs:
+            raise SystemExit(f'ERROR: --plugin-ref {key} given twice')
+        refs[key] = ref
+    return refs
+
+
 def cmd_install_catalog(a):
     ct, work = Path(a.ct), Path(a.work)
     plugins = load_manifest()
+    refs = parse_plugin_refs(a.plugin_ref, plugins)
     web = web_dir(ct)
     routes = ct / 'api' / 'stateless' / 'routes'
     if not (ct / 'app' / 'src').is_dir():
@@ -569,7 +595,7 @@ def cmd_install_catalog(a):
             server = REPO_ROOT / p['server_path'] if p.get('server_path') else None
         else:
             clone = work / 'src' / p['key']
-            sha = fetch(p['repo'], '', clone)
+            sha = fetch(p['repo'], refs.get(p['key'], ''), clone)
             src = clone / p['plugin_subpath'] if p.get('plugin_subpath') else clone
             server = clone / p['server_subpath'] if p.get('server_subpath') else None
         if not src.is_dir():
@@ -580,7 +606,8 @@ def cmd_install_catalog(a):
                 raise SystemExit(f"ERROR: {p['name']} ships server routes but {routes} does not exist in this CloudTAK")
             for f in sorted(server.glob('*.ts')):
                 shutil.copy2(f, routes / f.name)
-        print(f"installed {p['name']} ({p['key']}) from {sha or 'this repo'} into {web.relative_to(ct)}/plugins/{p['install_dir']}")
+        ref_note = f" ref {refs[p['key']]}" if p['key'] in refs else ''
+        print(f"installed {p['name']} ({p['key']}) from {sha or 'this repo'}{ref_note} into {web.relative_to(ct)}/plugins/{p['install_dir']}")
         expect.append(plugin_expectation(p, src, sha))
     if a.no_shield:
         print("NOT running infra-TAK's pre-build step (--no-shield): this is the canary for a CloudTAK that leaves plugin folders out of the build")
@@ -742,6 +769,9 @@ def main(argv=None):
             s.add_argument('--ref', default='', help='Dispatcher repo branch, tag or sha (default: its default branch)')
         else:
             s.add_argument('--no-shield', action='store_true', help="skip infra-TAK's pre-build step (canary only)")
+            s.add_argument('--plugin-ref', action='append', default=[], metavar='KEY=REF',
+                           help="build one plugin from this branch, tag or sha instead of its repo's default branch "
+                                '(repeat for more), e.g. tak-dispatcher=dev')
         s.set_defaults(fn=fn)
     s = sub.add_parser('verify-in-image')
     s.add_argument('--expect', required=True)
