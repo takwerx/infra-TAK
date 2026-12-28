@@ -10452,7 +10452,7 @@ _WSRV_ACTIONS = {
     'up': (set(), set()),
     'down': (set(), set()),
     'status': (set(), set()),
-    'enroll_open': ({'addresses'}, set()),
+    'enroll_open': ({'addresses'}, {'replace_agent'}),
     'enroll_close': (set(), set()),
     'allow': ({'addresses'}, set()),
     'read_alerts': (set(), set()),
@@ -10508,6 +10508,8 @@ def _check_wazuh_server(req):
     elif action == 'enroll_open':
         if not _wsrv_valid_addresses(req.get('addresses'), allow_empty=False):
             raise Denied('wazuh_server enroll_open: addresses must be 1 to 64 different IPv4 addresses')
+        if 'replace_agent' in req and not _wsrv_valid_agent_name(req['replace_agent']):
+            raise Denied('wazuh_server enroll_open: replace_agent must be one agent name (letters, digits, . _ -)')
     elif action == 'allow':
         if not _wsrv_valid_addresses(req.get('addresses')):
             raise Denied('wazuh_server allow: addresses must be a list of up to 64 different IPv4 addresses')
@@ -11465,6 +11467,36 @@ def _wsrv_status():
             'problems': problems}
 
 
+def _wsrv_valid_agent_name(v):
+    """One exact agent name: what the agent module itself makes (letters, digits, dot, underscore,
+    hyphen; up to 63 characters). Never a pattern, never a list, never an ID."""
+    return isinstance(v, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,62}', v) is not None
+
+
+def _wsrv_remove_agent(name):
+    """Remove the agent called exactly `name` from the manager's registry (Wazuh's own tool,
+    `manage_agents -r ID`, run inside the manager container). Other agents are never touched.
+    Returns (ok, text). A name that is not in the registry is fine: there is nothing to remove.
+    Why: an agent that was installed here before, then the server was removed without purge,
+    is still in the registry; Wazuh refuses a new agent with the same name for 1 hour after
+    its sign-up or while it counts as connected (auth <force> defaults, 4.14 docs)."""
+    r, err = _wsrv_docker(['exec', WSRV_CONTAINERS['manager'], 'cat', '/var/ossec/etc/client.keys'], 30)
+    if r is None:
+        return False, err
+    if r.returncode != 0:
+        return False, 'could not read the manager agent list'
+    ids = []
+    for line in (r.stdout or '').splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == name and re.fullmatch(r'\d{1,6}', parts[0]):
+            ids.append(parts[0])
+    for aid in ids:
+        r, err = _wsrv_docker(['exec', WSRV_CONTAINERS['manager'], '/var/ossec/bin/manage_agents', '-r', aid], 60)
+        if r is None or r.returncode != 0:
+            return False, 'could not remove the old agent ' + name
+    return True, ('removed %d' % len(ids)) if ids else 'none'
+
+
 def _wsrv_enroll_open(req):
     if not os.path.isfile(os.path.join(WSRV_HOME, 'secrets', '.complete')):
         return {'ok': False, 'error': 'the Wazuh server is not installed'}
@@ -11479,8 +11511,18 @@ def _wsrv_enroll_open(req):
         ok, why = _wsrv_restart_manager()
         if not ok:
             return {'ok': False, 'error': 'the manager did not restart: ' + why}
+    removed = None
+    mgr = _wsrv_containers().get(WSRV_CONTAINERS['manager']) or {}
+    if req.get('replace_agent') and mgr.get('state') == 'running':
+        ok, why = _wsrv_remove_agent(req['replace_agent'])
+        if not ok:
+            return {'ok': False, 'error': why}
+        removed = why
     cert = _wsrv_read('config/manager/etc/sslmanager.cert', 1 << 16) or ''
-    return {'ok': True, 'password': pw, 'certificate': cert, 'seconds': WSRV_WINDOW_SECONDS}
+    res = {'ok': True, 'password': pw, 'certificate': cert, 'seconds': WSRV_WINDOW_SECONDS}
+    if removed is not None:
+        res['old_agent'] = removed
+    return res
 
 
 def _wsrv_enroll_close(req):
