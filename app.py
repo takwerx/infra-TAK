@@ -28172,7 +28172,7 @@ def _s1_stage_health_agent(s1_cfg, agent_src):
 _GD_AGENT_TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{32,128}$')
 _gd_agent_token_lock = threading.Lock()
 _gd_agent_install_lock = threading.Lock()     # one install at a time (console start and a button)
-_gd_agent_note = {'note': ''}                 # what the last Health Agent check found: '', 'old', 'token'
+_gd_agent_note = {'note': ''}                 # the last Health Agent check: '', 'old', 'token', 'refused'
 
 
 def _gd_agent_token(create=False):
@@ -28328,9 +28328,11 @@ def _deploy_health_agent_to_server_one(s1_cfg):
             '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
             'sudo systemctl daemon-reload && '
             'sudo systemctl enable tak-db-health.service && '
-            'sudo systemctl restart tak-db-health.service && '
+            # AGENT_OK only when every step up to the restart worked. The firewall step ends
+            # with `fi; `, so a bare `echo` after it ran even after a failed step.
+            'sudo systemctl restart tak-db-health.service && { '
             + _fw_step +
-            'echo AGENT_OK'
+            'echo AGENT_OK; }'
         )
         try:
             _st_ok, _state, _st_out = _s1_health_agent_state(s1_cfg)
@@ -28446,11 +28448,14 @@ def _gd_agent_local_probe(s1_cfg):
 def _gd_agent_check(db_host, s1_cfg):
     """The Health Agent check of the Remote Database card. Returns (healthy, note).
 
-    healthy: True, False, or None (could not tell). note says why the operator should click
-    "Deploy health agent" although the database is fine:
+    healthy: True or False. note says why the operator should click "Deploy health agent".
+    With True (the database is fine, the dot is yellow):
       'old'   the agent is from an older version: it has no sign-in at all
       'token' the agent has no token, or not this console's token
-    An agent that needs an update is not a database that is down, so neither turns the dot red."""
+    An agent that needs an update is not a database that is down, so neither turns the dot red.
+    With False (the dot is red, with the reason):
+      'refused' the agent did not take our token and we cannot ask from the box itself, so
+                this console cannot see the database at all"""
     status, answer = _gd_agent_direct_probe(db_host, _gd_agent_token())
     if status == 200:
         # No mark: an old agent. 'unset': the agent has no token (this caller is on its own box).
@@ -28468,7 +28473,7 @@ def _gd_agent_check(db_host, s1_cfg):
         local_status, local = None, {}
     if local_status is None:
         # The agent is up but did not take our token, and we cannot ask from the box.
-        return (None, 'token') if refused else (False, '')
+        return False, 'refused' if refused else ''
     if local_status != 200:
         return False, ''
     mark = local.get('agent_auth')
@@ -36968,10 +36973,13 @@ def _monitor_health_check(monitor_id):
 
 
 def _gd_monitor_health_notes(subset):
-    """Beside a monitor's True/False, why its dot is yellow ("<id>__note"). Only the Health
-    Agent check has one: the agent on Server One needs an update."""
+    """Beside a monitor's True/False, the reason to show with it ("<id>__note"). Only the Health
+    Agent check has one: the agent on Server One needs an update (yellow dot), or it refused
+    this console's sign-in and the console has no other way to ask ('refused', red dot)."""
     note = _gd_agent_note.get('note') or ''
-    if note and 'remotedb_agent' in subset and subset['remotedb_agent'] is not False:
+    # The value can come from an older run than the note: show a note only with its own colour.
+    if note and 'remotedb_agent' in subset and \
+            (subset['remotedb_agent'] is False) == (note == 'refused'):
         subset['remotedb_agent__note'] = note
     return subset
 

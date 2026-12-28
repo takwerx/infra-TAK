@@ -30,7 +30,7 @@ file: a shared token and the addresses to listen on.
   every address of the box. With none it listens on every address, as before."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import subprocess, json, os, glob, hmac, ipaddress, shutil, socket, sys, threading, time
+import subprocess, json, os, glob, hmac, ipaddress, shutil, socket, socketserver, sys, threading, time
 
 PORT = 8080
 CONF_PATH = '/opt/tak-guarddog/db-health-agent.conf'
@@ -216,6 +216,10 @@ def cached_checks():
 class DBHealthHandler(BaseHTTPRequestHandler):
     timeout = REQUEST_TIMEOUT_S     # socket timeout, set by StreamRequestHandler.setup()
 
+    def version_string(self):
+        # The Server header of every answer, a refusal too. Not the Python version.
+        return 'tak-db-health'
+
     def setup(self):
         super().setup()
         # The socket timeout is per read, so a caller that sends one byte every few
@@ -257,7 +261,12 @@ class DBHealthHandler(BaseHTTPRequestHandler):
                 return
             mname = 'do_' + self.command
             if not hasattr(self, mname):
-                self.send_error(501, "Unsupported method (%r)" % self.command)
+                # Not GET or HEAD. A caller without the token gets the same 401 as for
+                # any other request, not a different answer for each method.
+                if not self._authorized():
+                    self._refuse()
+                else:
+                    self.send_error(501, "Unsupported method (%r)" % self.command)
                 return
             getattr(self, mname)()
             self.wfile.flush()
@@ -336,7 +345,11 @@ class DBHealthServer(ThreadingHTTPServer):
                 self.socket.setsockopt(socket.IPPROTO_IP, getattr(socket, 'IP_FREEBIND', 15), 1)
             except OSError:
                 pass
-        super().server_bind()
+        # Not HTTPServer.server_bind(): it also looks up a name for the address. For a named
+        # address that is a DNS query, and on a box with no resolver in reach the agent would
+        # answer nobody until it times out. Nothing here uses the name.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def process_request(self, request, client_address):
         if not take_slot(client_address[0]):
