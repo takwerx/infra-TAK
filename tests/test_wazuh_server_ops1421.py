@@ -49,9 +49,9 @@ HAS_OPENSSL = shutil.which('openssl') is not None
 
 # What Docker Hub's manifest lists said on Dec 1, 2026. A pin that moves must be a reviewed change.
 DIGESTS = {
-    'manager': 'sha256:3d0e5752ea98cb3b036530074cd9851dce6ab1fa01122e0d939226b766389a6d',
-    'indexer': 'sha256:6855bea0a883fda201cba1b9969a744d01559bb4ee05aa4703b937edee0c11e5',
-    'dashboard': 'sha256:38ad3289540e4c5d42a4e434c82299f092ae8aeb1e10bc28a472fdc268ffb752',
+    'manager': 'sha256:f7886406c49da4aa4fe3636f3e9e2d564c8b97c45e72c28d6c73f011114a2290',
+    'indexer': 'sha256:0f2510adb97bd9fb7032138728c4cb71bc296824f6f399a7fd3412ff37b5dfcf',
+    'dashboard': 'sha256:c4e3395ac49013d4d948ddbe90614927e6753462a6796c7deda393af94c3caf8',
 }
 DEFAULTS = ('admin', 'SecretPassword', 'kibanaserver', 'wazuh', 'wazuh-wui', 'MyS3cr37P450r.*-')
 
@@ -59,9 +59,9 @@ DEFAULTS = ('admin', 'SecretPassword', 'kibanaserver', 'wazuh', 'wazuh-wui', 'My
 # ── fixed constants: images, ports, no privileges ────────────────────────────────
 
 def test_the_three_images_are_pinned_by_version_and_digest():
-    assert B.WSRV_VERSION == '4.14.11'
+    assert B.WSRV_VERSION == '4.14.12'
     for k, d in DIGESTS.items():
-        assert B.WSRV_IMAGES[k].endswith(f':4.14.11@{d}')
+        assert B.WSRV_IMAGES[k].endswith(f':4.14.12@{d}')
 
 
 def _compose():

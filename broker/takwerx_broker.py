@@ -8837,7 +8837,7 @@ def _do_unload_tls(req):
 #   drop_password  delete the enrollment password file
 #   lock           set /var/ossec/etc root:wazuh 750 once the agent holds a key (770 only while it has none)
 #   uninstall      purge (Debian) or remove + rm /var/ossec (RPM), drop-in, SELinux module
-WAZUH_VERSION = '4.14.11'
+WAZUH_VERSION = '4.14.12'
 WAZUH_HOME = '/var/ossec'
 WAZUH_ETC = WAZUH_HOME + '/etc'
 WAZUH_OSSEC_CONF = WAZUH_ETC + '/ossec.conf'
@@ -8851,16 +8851,17 @@ WAZUH_DROPIN_DIR = '/etc/systemd/system/wazuh-agent.service.d'
 WAZUH_DROPIN = WAZUH_DROPIN_DIR + '/infratak.conf'
 WAZUH_UNIT = 'wazuh-agent'
 WAZUH_GROUP = 'wazuh'
-# C1: the four files Security hashed (Nov 27, 2026). Anything else named wazuh* is refused.
+# C1: the four files Security hashed (Nov 27, 2026; moved to 4.14.12 Dec 28, 2026, ops #2812: each
+# SHA-256 equals the signed apt InRelease / yum repomd entry). Anything else named wazuh* is refused.
 WAZUH_PKG_PINS = {
-    'wazuh-agent_4.14.11-1_amd64.deb':
-        'af1dd6e83350ecdb3e9c26a6467e3cc701766bf5519f63b3f213148dd5e8e89d',
-    'wazuh-agent_4.14.11-1_arm64.deb':
-        '28a57d4bb7cb0c441f7b8046b8f15afd37819f0d768663326b4367dd8a8e0318',
-    'wazuh-agent-4.14.11-1.x86_64.rpm':
-        '17362b1e88be0e53704c9c98664c5a92c560ab0abee8e08fcf6c95d6b7f4f316',
-    'wazuh-agent-4.14.11-1.aarch64.rpm':
-        '6e53002ecb212d35d13714c4efe87bf37d2ec1f8725852aad2f59346ded82684',
+    'wazuh-agent_4.14.12-1_amd64.deb':
+        '10400dd31d93939bf2720bf4d93db5818d067b23dc6cbe90d936b414ab020f6b',
+    'wazuh-agent_4.14.12-1_arm64.deb':
+        '6e535f6885faa6aea5f28e3d4d92c288b449ffdde49c379e94dfaecd829534b5',
+    'wazuh-agent-4.14.12-1.x86_64.rpm':
+        'e88574965576621ea5040526090f4d54a8f62d67dcbc6ec19097363787777f30',
+    'wazuh-agent-4.14.12-1.aarch64.rpm':
+        'f28c45071c251a034c0bd6e673b6942799d312b550986a402f11cfeabc9b6597',
 }
 # C7: the only log sources that can be ticked. Key -> (log_format, {family: exact file}).
 WAZUH_SOURCES = {
@@ -10410,7 +10411,7 @@ def _do_access_harden(req):
 # Fleet constants, never operator fields: image digests, memory limits, ports, retention, paths.
 # The operator fields are the allow-list addresses, the server address (certificate name) and
 # the typed `purge` flag. Each is validated here; the console's checks are not trusted.
-WSRV_VERSION = '4.14.11'
+WSRV_VERSION = '4.14.12'
 WSRV_HOME = '/opt/infratak-wazuh'
 WSRV_PROJECT = 'infratak-wazuh'
 WSRV_COMPOSE = WSRV_HOME + '/compose.yml'
@@ -10431,12 +10432,12 @@ WSRV_MAX_ALLOW = 64
 WSRV_ALERTS_MAX_BYTES = 256 * 1024
 WSRV_ALERTS_MAX_LINE = 16 * 1024
 WSRV_CONFIRM_PURGE = 'delete wazuh data'
-# manifest-list digests (amd64 + arm64), read from Docker Hub on Dec 1, 2026. The pin moves only
+# manifest-list digests (amd64 + arm64), read from Docker Hub on Dec 28, 2026 (4.14.12, ops #2812). The pin moves only
 # through an [upgrade] issue and a full test (Security Q5).
 WSRV_IMAGES = {
-    'manager': 'wazuh/wazuh-manager:4.14.11@sha256:3d0e5752ea98cb3b036530074cd9851dce6ab1fa01122e0d939226b766389a6d',
-    'indexer': 'wazuh/wazuh-indexer:4.14.11@sha256:6855bea0a883fda201cba1b9969a744d01559bb4ee05aa4703b937edee0c11e5',
-    'dashboard': 'wazuh/wazuh-dashboard:4.14.11@sha256:38ad3289540e4c5d42a4e434c82299f092ae8aeb1e10bc28a472fdc268ffb752',
+    'manager': 'wazuh/wazuh-manager:4.14.12@sha256:f7886406c49da4aa4fe3636f3e9e2d564c8b97c45e72c28d6c73f011114a2290',
+    'indexer': 'wazuh/wazuh-indexer:4.14.12@sha256:0f2510adb97bd9fb7032138728c4cb71bc296824f6f399a7fd3412ff37b5dfcf',
+    'dashboard': 'wazuh/wazuh-dashboard:4.14.12@sha256:c4e3395ac49013d4d948ddbe90614927e6753462a6796c7deda393af94c3caf8',
 }
 WSRV_CONTAINERS = {k: f'infratak-wazuh-{k}' for k in WSRV_IMAGES}
 # Passwords Wazuh ships (every user, not only the indexer admin; Security Q2.1). A generated
