@@ -42330,6 +42330,11 @@ def fedhub_peers_set_api():
             return jsonify({'success': False, 'error': ' '.join(errs)}), 400
     else:
         peers = old_peers
+    if action == 'open_all':
+        # "Open to all" never edits the peer list: the per-peer rules stay in the firewall, so the saved
+        # list must keep naming them. An emptied text box would leave orphan rules that a later Lock
+        # never removes (box test, ops #2844).
+        peers = old_peers
     if action == 'lock' and not peers and not data.get('allow_empty'):
         return jsonify({'success': False, 'needs_confirm': True,
                         'error': 'No peers are listed. Locking now closes 9101-9103 for everyone and every '

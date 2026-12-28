@@ -460,6 +460,16 @@ def test_both_peers_routes_need_login():
         assert '@login_required' in APP_SRC[max(0, i - 120):i]
 
 
+def test_open_all_keeps_the_saved_peer_list():
+    # box test: an emptied text box + "Open to all" cleared the list but left the per-peer rules in the
+    # firewall; a later Lock then never removed them
+    i = APP_SRC.index('def fedhub_peers_set_api(')
+    body = APP_SRC[i:APP_SRC.index("@app.route('/api/fedhub/control'", i)]
+    j = body.index("if action == 'open_all':")
+    assert 'peers = old_peers' in body[j:j + 400]
+    assert j < body.index("if action == 'lock' and not peers")
+
+
 def test_startup_thread_only_acts_on_a_locked_hub():
     body = _node_source('_startup_converge_fedhub_peer_rules')
     assert "fedhub_peers_mode') != 'locked'" in body
